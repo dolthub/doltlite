@@ -173,4 +173,30 @@ do_execsql_test 4.3 { SELECT rowid FROM v1 } {1 2}
 
 do_execsql_test 4.4 { PRAGMA integrity_check } {ok}
 
+#-------------------------------------------------------------------------
+# Rolling back the first insert into an empty vec1 table must clear the
+# cached vector dimension so a subsequent insert with a different dimension
+# succeeds.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 5.0 {
+  CREATE VIRTUAL TABLE v1 USING vec1(v);
+  BEGIN;
+    INSERT INTO v1(v) VALUES(random_vector(8));
+  ROLLBACK;
+}
+
+do_execsql_test 5.1 {
+  INSERT INTO v1(v) VALUES(random_vector(4));
+  SELECT count(*) FROM v1;
+} {1}
+
+do_catchsql_test 5.2 {
+  INSERT INTO v1(v) VALUES(random_vector(8));
+} {1 {vec1: unexpected vector blob size 32 bytes, expected 16}}
+
+do_execsql_test 5.3 { PRAGMA integrity_check } {ok}
+
 finish_test

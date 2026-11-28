@@ -288,6 +288,82 @@ do_execsql_test 6.5 {
   PRAGMA integrity_check;
 } {ok}
 
+#-------------------------------------------------------------------------
+# PRAGMA integrity_check inside an open write transaction after INSERT,
+# UPDATE, and DELETE on an indexed vec1 table (flushes buffered writes).
+#
+reset_db
+vec1_load db
+
+do_execsql_test 7.0 {
+  CREATE VIRTUAL TABLE v1 USING vec1(x, a);
+  WITH s(i) AS ( SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<20 )
+  INSERT INTO v1(rowid, x, a) SELECT i, random_vector(8), 'row'||i FROM s;
+  INSERT INTO v1(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+  PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 7.1 {
+  BEGIN;
+    INSERT INTO v1(rowid, x, a) VALUES(21, random_vector(8), 'row21');
+    PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 7.2 {
+    UPDATE v1 SET x = random_vector(8), a = 'updated5' WHERE rowid = 5;
+    PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 7.3 {
+    DELETE FROM v1 WHERE rowid = 10;
+    PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 7.4 {
+  COMMIT;
+  PRAGMA integrity_check;
+} {ok}
+
+#-------------------------------------------------------------------------
+# Tied PQ centroids with exact zero reconstruction error must pass
+# PRAGMA integrity_check (vec1FloatWithinTolerance(0.0f, 0.0f, tol) == 1).
+#
+reset_db
+vec1_load db
+
+do_execsql_test 8.0 {
+  CREATE VIRTUAL TABLE v_pq USING vec1(x);
+  WITH s(i) AS ( SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<512 )
+  INSERT INTO v_pq(x) SELECT vec1_from_json('[0,0,0,0,0,0,0,0]') FROM s;
+  INSERT INTO v_pq(cmd, arg) VALUES('rebuild', (
+    SELECT vec1_train(x, '{codesize:4}') FROM v_pq
+  ));
+  PRAGMA integrity_check;
+} {ok}
+
+# Ensure centroids 0 and 1 in codebook 0 are both [0.0, 0.0], then flip
+# entry 0's codebook-0 code in v_pq_idx between 0 and 1 so aEnc != aIdx
+# while both decode to [0,0,0,0,0,0,0,0] with exact 0.0 reconstruction error.
+proc tie_centroids_0_1 {model} {
+  return [string replace $model 24 39 [binary format f4 {0.0 0.0 0.0 0.0}]]
+}
+proc flip_first_pq_code {val} {
+  binary scan [string range $val 4 7] I nEntry
+  set iOff [expr {12 + $nEntry * 4}]
+  binary scan [string index $val $iOff] cu code
+  set newCode [expr {$code == 0 ? 1 : 0}]
+  return [string replace $val $iOff $iOff [binary format c $newCode]]
+}
+db func tie_centroids_0_1 tie_centroids_0_1
+db func flip_first_pq_code flip_first_pq_code
+
+do_execsql_test 8.1 {
+  UPDATE v_pq_model SET val = tie_centroids_0_1(val) WHERE id = 1;
+  UPDATE v_pq_idx SET val = flip_first_pq_code(val)
+    WHERE id = (SELECT min(id) FROM v_pq_idx);
+  PRAGMA integrity_check;
+} {ok}
+
 
 finish_test
 
