@@ -28,21 +28,43 @@ static int tableExists(sqlite3 *db, const char *zName){
   return found;
 }
 
+static int listHasName(char *const *az, int n, const char *zName){
+  int i;
+  if( !zName ) return 0;
+  for(i=0; i<n; i++){
+    if( az[i] && sqlite3_stricmp(az[i], zName)==0 ) return 1;
+  }
+  return 0;
+}
+
+static int isUserTableName(const char *zName){
+  if( !zName ) return 0;
+  if( sqlite3_strnicmp(zName, "sqlite_", 7)==0 ) return 0;
+  if( sqlite3_strnicmp(zName, "dolt_", 5)==0 ) return 0;
+  return 1;
+}
+
 static int collectChangedTables(
   sqlite3 *db,
   const ProllyHash *pAncCat,
   char ***pazOut,
-  int *pnOut
+  int *pnOut,
+  char ***pazDropped,
+  int *pnDropped
 ){
   struct TableEntry *aAnc = 0, *aCur = 0;
   int nAnc = 0, nCur = 0;
   char **az = 0;
   int n = 0, nAlloc = 0;
+  char **azDrop = 0;
+  int nDrop = 0, nDropAlloc = 0;
   sqlite3_stmt *pTbls = 0;
-  int rc, stepRc;
+  int rc, stepRc, i;
 
   *pazOut = 0;
   *pnOut = 0;
+  *pazDropped = 0;
+  *pnDropped = 0;
 
   if( pAncCat && !prollyHashIsEmpty(pAncCat) ){
     rc = doltliteLoadCatalog(db, pAncCat, &aAnc, &nAnc, 0);
@@ -101,32 +123,46 @@ static int collectChangedTables(
   }
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   sqlite3_finalize(pTbls);
+  for(i=0; rc==SQLITE_OK && i<nAnc; i++){
+    const char *zName = aAnc[i].zName;
+    if( !isUserTableName(zName) ) continue;
+    if( doltliteFindTableByName(aCur, nCur, zName) ) continue;
+    if( listHasName(azDrop, nDrop, zName) ) continue;
+    if( nDrop >= nDropAlloc ){
+      int nNew = nDropAlloc ? nDropAlloc*2 : 8;
+      char **azNew = sqlite3_realloc(azDrop, nNew * (int)sizeof(char*));
+      if( !azNew ){ rc = SQLITE_NOMEM; break; }
+      azDrop = azNew;
+      nDropAlloc = nNew;
+    }
+    azDrop[nDrop] = sqlite3_mprintf("%s", zName);
+    if( !azDrop[nDrop] ){ rc = SQLITE_NOMEM; break; }
+    nDrop++;
+  }
   doltliteFreeCatalog(aAnc, nAnc);
   doltliteFreeCatalog(aCur, nCur);
   if( rc!=SQLITE_OK ){
-    int i;
-    for(i=0; i<n; i++) sqlite3_free(az[i]);
-    sqlite3_free(az);
+    doltliteFreeNameList(az, n);
+    doltliteFreeNameList(azDrop, nDrop);
     return rc;
   }
   *pazOut = az;
   *pnOut = n;
+  *pazDropped = azDrop;
+  *pnDropped = nDrop;
   return SQLITE_OK;
-}
-
-static int listHasName(char **az, int n, const char *zName){
-  int i;
-  if( !zName ) return 0;
-  for(i=0; i<n; i++){
-    if( az[i] && sqlite3_stricmp(az[i], zName)==0 ) return 1;
-  }
-  return 0;
 }
 
 /* A parent edit can orphan rows in a child whose own root did not change.
 ** Append those direct children. Tables added here are not parents, so a
 ** grandchild is not pulled in just because its parent was added. */
-static int appendFkChildren(sqlite3 *db, char ***paz, int *pn){
+static int appendFkChildren(
+  sqlite3 *db,
+  char ***paz,
+  int *pn,
+  char *const *azDropped,
+  int nDropped
+){
   int nParents;
   int nAlloc;
   sqlite3_stmt *pTbls = 0;
@@ -135,7 +171,7 @@ static int appendFkChildren(sqlite3 *db, char ***paz, int *pn){
 
   nParents = *pn;
   nAlloc = *pn;
-  if( nParents<=0 ) return SQLITE_OK;
+  if( nParents<=0 && nDropped<=0 ) return SQLITE_OK;
 
   rc = sqlite3_prepare_v2(db,
       "SELECT name FROM main.sqlite_master WHERE type='table' "
@@ -170,7 +206,8 @@ static int appendFkChildren(sqlite3 *db, char ***paz, int *pn){
     }
     while( (fkStep = sqlite3_step(pFk))==SQLITE_ROW ){
       const char *zParent = (const char*)sqlite3_column_text(pFk, 2);
-      if( listHasName(*paz, nParents, zParent) ){
+      if( listHasName(*paz, nParents, zParent)
+       || listHasName(azDropped, nDropped, zParent) ){
         hit = 1;
         break;
       }
@@ -264,6 +301,8 @@ static void doltVerifyConstraintsFunc(
   int nArgAlloc = 0;
   char **azChanged = 0;
   int nChanged = 0;
+  char **azDropped = 0;
+  int nDropped = 0;
   const char **azScan = 0;
   int nScan = 0;
   int i;
@@ -350,12 +389,13 @@ static void doltVerifyConstraintsFunc(
     azScan = azArgTables;
     nScan = nArgTables;
   }else{
-    rc = collectChangedTables(db, &headCat, &azChanged, &nChanged);
+    rc = collectChangedTables(db, &headCat, &azChanged, &nChanged,
+                              &azDropped, &nDropped);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(context, rc);
       goto cleanup;
     }
-    rc = appendFkChildren(db, &azChanged, &nChanged);
+    rc = appendFkChildren(db, &azChanged, &nChanged, azDropped, nDropped);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(context, rc);
       goto cleanup;
@@ -462,6 +502,7 @@ detection_done:
 cleanup:
   sqlite3_free(zDetectErr);
   doltliteFreeNameList(azChanged, nChanged);
+  doltliteFreeNameList(azDropped, nDropped);
   sqlite3_free((void*)azArgTables);
   doltliteCmdArgsClear(&args);
 }

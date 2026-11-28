@@ -407,6 +407,7 @@ static char *buildFkViolationInfo(
   int fkid,
   char **azTo,
   int nCol,
+  int bParentMissing,
   int *pRc
 ){
   sqlite3_stmt *pStmt = 0;
@@ -448,7 +449,7 @@ static char *buildFkViolationInfo(
         zTo     = (const char*)sqlite3_column_text(pStmt, 4);
         if( !zTo ){
           int seq = sqlite3_column_int(pStmt, 1);
-          if( seq<0 || seq>=nCol || !azTo[seq] ){
+          if( seq<0 || seq>=nCol || (!azTo[seq] && !bParentMissing) ){
             *pRc = SQLITE_CORRUPT;
             break;
           }
@@ -562,6 +563,7 @@ static int detectFkViolationsForSpec(
   int nCol,
   MergeChangedRows *pRows,
   int bParentKeysRemoved,
+  int bParentMissing,
   int *pnFound,
   char **pzErrMsg
 ){
@@ -593,14 +595,16 @@ static int detectFkViolationsForSpec(
     if( i>0 ) sqlite3_str_appendall(pSql, " AND ");
     sqlite3_str_appendf(pSql, "c.\"%w\" IS NOT NULL", azFrom[i]);
   }
-  sqlite3_str_appendf(pSql, " AND NOT EXISTS (SELECT 1 FROM main.\"%w\" AS p WHERE ",
-      zParentTable);
-  for(int i=0; i<nCol; i++){
-    if( i>0 ) sqlite3_str_appendall(pSql, " AND ");
-    /* Only the parent key contributes comparison affinity. */
-    sqlite3_str_appendf(pSql, "p.\"%w\" = +c.\"%w\"", azTo[i], azFrom[i]);
+  if( !bParentMissing ){
+    sqlite3_str_appendf(pSql, " AND NOT EXISTS (SELECT 1 FROM main.\"%w\" AS p WHERE ",
+        zParentTable);
+    for(int i=0; i<nCol; i++){
+      if( i>0 ) sqlite3_str_appendall(pSql, " AND ");
+      /* Only the parent key contributes comparison affinity. */
+      sqlite3_str_appendf(pSql, "p.\"%w\" = +c.\"%w\"", azTo[i], azFrom[i]);
+    }
+    sqlite3_str_appendall(pSql, ")");
   }
-  sqlite3_str_appendall(pSql, ")");
   zQuery = sqlite3_str_finish(pSql);
   if( !zQuery ) return SQLITE_NOMEM;
 
@@ -638,7 +642,7 @@ static int detectFkViolationsForSpec(
         break;
       }
 
-      {
+      if( !bParentMissing ){
         int parentExists = 0;
         if( !parent.ready ){
           rc = fkParentLookupInit(db, aCur, nCur, zParentTable, azTo, nCol, &parent);
@@ -682,7 +686,8 @@ static int detectFkViolationsForSpec(
       }
 
       if( !zInfo ){
-        zInfo = buildFkViolationInfo(db, zChildTable, fkid, azTo, nCol, &rc);
+        zInfo = buildFkViolationInfo(db, zChildTable, fkid, azTo, nCol,
+                                     bParentMissing, &rc);
       }
       if( rc!=SQLITE_OK ){
         sqlite3_free(pKey);
@@ -739,27 +744,31 @@ static int fkCheckSpec(
   MergeConstraintWalk *pWalk
 ){
   int parentChanged = catalogTableChanged(aAnc, nAnc, aCur, nCur, zParent);
+  int bParentMissing;
   int keysKept = 1;
   int rc;
   const char *zSchema, *zTarget;
   if( !childChanged && !parentChanged ) return SQLITE_OK;
-  if( !doltliteFindTableByName(aCur, nCur, zParent)
-   && !doltliteNonlocalFkParent(db, zParent, &zSchema, &zTarget) ){
+  bParentMissing = !doltliteFindTableByName(aCur, nCur, zParent)
+      && !doltliteNonlocalFkParent(db, zParent, &zSchema, &zTarget);
+  if( bParentMissing ){
     FkSchemaConflict conflict = {zTable, 0};
     rc = doltliteForEachConflict(db, fkFindSchemaConflict, &conflict);
     if( rc!=SQLITE_OK || conflict.found ) return rc;
-  }
-  rc = backfillParentPk(db, zParent, azTo, nCol);
-  if( rc!=SQLITE_OK ) return rc;
-  if( parentChanged ){
-    rc = mergeParentKeysKept(db, zParent, azTo, nCol,
-                             aAnc, nAnc, aCur, nCur, &keysKept);
+    if( parentChanged ) keysKept = 0;
+  }else{
+    rc = backfillParentPk(db, zParent, azTo, nCol);
     if( rc!=SQLITE_OK ) return rc;
+    if( parentChanged ){
+      rc = mergeParentKeysKept(db, zParent, azTo, nCol,
+                               aAnc, nAnc, aCur, nCur, &keysKept);
+      if( rc!=SQLITE_OK ) return rc;
+    }
   }
   if( keysKept && !childChanged ) return SQLITE_OK;
   return detectFkViolationsForSpec(db, aCur, nCur, aAnc, nAnc,
       zTable, hasRowid, pChildPk, zParent, fkid, azFrom, azTo, nCol,
-      keysKept && pRows->bUsable ? pRows : 0, !keysKept,
+      keysKept && pRows->bUsable ? pRows : 0, !keysKept, bParentMissing,
       pWalk->pnFound, pWalk->pzErrMsg);
 }
 
