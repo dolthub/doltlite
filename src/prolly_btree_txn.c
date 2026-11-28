@@ -540,7 +540,11 @@ static int restoreTablesFromSavepoint(
     if( pBtree->cat.n==pState->nTables ){
       int bSameShape = 1;
       for(k=0; k<pState->nTables; k++){
-        if( pBtree->cat.a[k].iTable!=pState->aCatalogSnapshot[k].iTable ){
+        if( pBtree->cat.a[k].iTable!=pState->aCatalogSnapshot[k].iTable
+         || (pBtree->cat.a[k].zName==0)!=(pState->aCatalogSnapshot[k].zName==0)
+         || (pBtree->cat.a[k].zName
+             && strcmp(pBtree->cat.a[k].zName,
+                       pState->aCatalogSnapshot[k].zName)!=0) ){
           bSameShape = 0;
           break;
         }
@@ -2664,6 +2668,7 @@ int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
       }
       sqlite3_free(catData);
       if( rc!=SQLITE_OK ){
+        chunkStoreRollback(pBt->pStore);
         rollbackAbandonWriteTxn(p, pBt);
         return rc;
       }
