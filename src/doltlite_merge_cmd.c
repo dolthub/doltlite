@@ -1113,7 +1113,7 @@ static int mergeRestoreKeptText(sqlite3 *db, SchemaMergeAction *pAct){
   if( pAct->nKeepText==0 ) return SQLITE_OK;
   db->flags = (savedFlags & ~(u64)SQLITE_Defensive) | SQLITE_WriteSchema;
   rc = sqlite3_prepare_v2(db,
-      "UPDATE sqlite_master SET sql=?1 WHERE name=?2"
+      "UPDATE main.sqlite_master SET sql=?1 WHERE name=?2"
       " AND type IN ('view','trigger') AND sql IS NOT ?1", -1, &pUp, 0);
   for(i=0; rc==SQLITE_OK && i<pAct->nKeepText; i+=2){
     sqlite3_bind_text(pUp, 1, pAct->azKeepText[i+1], -1, SQLITE_STATIC);
@@ -1126,6 +1126,36 @@ static int mergeRestoreKeptText(sqlite3 *db, SchemaMergeAction *pAct){
   db->flags = savedFlags;
   if( rc==SQLITE_OK && nChange ) sqlite3ResetAllSchemasOfConnection(db);
   return rc;
+}
+
+static int mergeNextTok(const char **pp, int *pType){
+  int n;
+  while( (n = sqlite3GetToken((const u8*)*pp, pType))>0 && *pType==TK_SPACE ){
+    *pp += n;
+  }
+  return n;
+}
+
+static char *mergeQualifyCreateIndexMain(const char *zSql){
+  const char *p = zSql, *q;
+  int tt = 0, n = mergeNextTok(&p, &tt);
+  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
+  p += n; n = mergeNextTok(&p, &tt);
+  if( tt==TK_UNIQUE ){ p += n; n = mergeNextTok(&p, &tt); }
+  if( tt!=TK_INDEX ) return sqlite3_mprintf("%s", zSql);
+  p += n; n = mergeNextTok(&p, &tt);
+  if( tt==TK_IF ){
+    p += n; n = mergeNextTok(&p, &tt);
+    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
+    p += n; n = mergeNextTok(&p, &tt);
+    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
+    p += n; n = mergeNextTok(&p, &tt);
+  }
+  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
+  q = p + n;
+  mergeNextTok(&q, &tt);
+  if( tt==TK_DOT ) return sqlite3_mprintf("%s", zSql);
+  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
 }
 
 static int mergeApplySchemaActionsInTxn(
@@ -1148,7 +1178,7 @@ static int mergeApplySchemaActionsInTxn(
     char *zNew;
     if( !aSchemaActions[si].zRenameTable ) continue;
     zNew = mergeQuotedIfNeeded(aSchemaActions[si].zRenameTable);
-    zAlter = zNew ? sqlite3_mprintf("ALTER TABLE \"%w\" RENAME TO %s",
+    zAlter = zNew ? sqlite3_mprintf("ALTER TABLE main.\"%w\" RENAME TO %s",
                                     aSchemaActions[si].zTableName, zNew) : 0;
     sqlite3_free(zNew);
     if( !zAlter ) return SQLITE_NOMEM;
@@ -1168,7 +1198,7 @@ static int mergeApplySchemaActionsInTxn(
     }
     for(sj=0; sj<aSchemaActions[si].nAddColumns; sj++){
       int bWasSet = (db->mDbFlags & DBFLAG_MergeSchemaAdd)!=0;
-      char *zAlter = sqlite3_mprintf("ALTER TABLE \"%w\" ADD COLUMN %s",
+      char *zAlter = sqlite3_mprintf("ALTER TABLE main.\"%w\" ADD COLUMN %s",
                                       zTableName,
                                       aSchemaActions[si].azAddColumns[sj]);
       if( !zAlter ) return SQLITE_NOMEM;
@@ -1188,7 +1218,7 @@ static int mergeApplySchemaActionsInTxn(
     for(sj=0; rc==SQLITE_OK && sj+1<aSchemaActions[si].nRenameColumns; sj+=2){
       char *zNew = mergeQuotedIfNeeded(aSchemaActions[si].azRenameColumns[sj+1]);
       char *zAlter = zNew ? sqlite3_mprintf(
-          "ALTER TABLE \"%w\" RENAME COLUMN \"%w\" TO %s",
+          "ALTER TABLE main.\"%w\" RENAME COLUMN \"%w\" TO %s",
           zTableName,
           aSchemaActions[si].azRenameColumns[sj], zNew) : 0;
       sqlite3_free(zNew);
@@ -1197,7 +1227,7 @@ static int mergeApplySchemaActionsInTxn(
       sqlite3_free(zAlter);
     }
     for(sj=0; rc==SQLITE_OK && sj<aSchemaActions[si].nDropColumns; sj++){
-      char *zAlter = sqlite3_mprintf("ALTER TABLE \"%w\" DROP COLUMN \"%w\"",
+      char *zAlter = sqlite3_mprintf("ALTER TABLE main.\"%w\" DROP COLUMN \"%w\"",
                                       zTableName,
                                       aSchemaActions[si].azDropColumns[sj]);
       if( !zAlter ) return SQLITE_NOMEM;
@@ -1218,10 +1248,13 @@ static int mergeApplySchemaActionsInTxn(
     int sj;
     for(sj=0; rc==SQLITE_OK && sj<aSchemaActions[si].nCreateIndexes; sj++){
       int bWasSet = (db->mDbFlags & DBFLAG_MergeIndexNoUnique)!=0;
+      char *zCreate = mergeQualifyCreateIndexMain(
+          aSchemaActions[si].azCreateIndexes[sj]);
+      if( !zCreate ) return SQLITE_NOMEM;
       db->mDbFlags |= DBFLAG_MergeIndexNoUnique;
-      rc = sqlite3_exec(db, aSchemaActions[si].azCreateIndexes[sj], 0, 0,
-                        &zErr);
+      rc = sqlite3_exec(db, zCreate, 0, 0, &zErr);
       if( !bWasSet ) db->mDbFlags &= ~DBFLAG_MergeIndexNoUnique;
+      sqlite3_free(zCreate);
     }
   }
 
@@ -1331,7 +1364,7 @@ int doltliteRebuildVirtualTables(
 ){
   int i;
   int rc = SQLITE_OK;
-  (void)sqlite3_exec(db, "SELECT 1 FROM sqlite_master LIMIT 1", 0, 0, 0);
+  (void)sqlite3_exec(db, "SELECT 1 FROM main.sqlite_master LIMIT 1", 0, 0, 0);
   for(i=0; i<nRebuild && rc==SQLITE_OK; i++){
     const char *zOwner = azRebuild[i];
     Table *pTab = sqlite3FindTable(db, zOwner, "main");
@@ -1339,11 +1372,11 @@ int doltliteRebuildVirtualTables(
     if( pTab && IsVirtual(pTab) && pTab->u.vtab.nArg>0
      && sqlite3_stricmp(pTab->u.vtab.azArg[0], "vec1")!=0 ){
       zSql = sqlite3_mprintf(
-          "INSERT INTO \"%w\"(\"%w\") VALUES('rebuild')", zOwner, zOwner);
+          "INSERT INTO main.\"%w\"(\"%w\") VALUES('rebuild')", zOwner, zOwner);
     }else{
       zSql = sqlite3_mprintf(
-          "INSERT INTO \"%w\"(cmd, arg) VALUES('rebuild',"
-          " (SELECT val FROM \"%w_model\" WHERE id=1))", zOwner, zOwner);
+          "INSERT INTO main.\"%w\"(cmd, arg) VALUES('rebuild',"
+          " (SELECT val FROM main.\"%w_model\" WHERE id=1))", zOwner, zOwner);
     }
     if( !zSql ) return SQLITE_NOMEM;
     rc = sqlite3_exec(db, zSql, 0, 0, 0);
@@ -1467,7 +1500,7 @@ static int mergeRefInstallMergedCatalog(
       sqlite3_finalize(pProbe);
     }
     if( hasStat1 ){
-      (void)sqlite3_exec(db, "ANALYZE", 0, 0, 0);
+      (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
     }
   }
 

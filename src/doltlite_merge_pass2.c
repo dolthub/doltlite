@@ -732,9 +732,9 @@ static char *mergeDerivedShadowOwner(
       ** is present. A NULL rebuild arg keeps cached state. Uncompressed
       ** %_base stores buckets, not vectors; auto-resolve would drop them. */
       char *zQry = sqlite3_mprintf(
-          "SELECT (SELECT count(*) FROM \"%w_base\""
+          "SELECT (SELECT count(*) FROM main.\"%w_base\""
           "         WHERE typeof(vector)!='blob')=0"
-          " AND EXISTS(SELECT 1 FROM \"%w_model\""
+          " AND EXISTS(SELECT 1 FROM main.\"%w_model\""
           "             WHERE id=1 AND typeof(val)='blob' AND length(val)>0)",
           zOwner, zOwner);
       sqlite3_stmt *pStmt = 0;
