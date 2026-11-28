@@ -341,11 +341,121 @@ static void testReinsertDeleteOom(void){
         sqlite3_config(SQLITE_CONFIG_MALLOC, &oomOrigAlloc)==SQLITE_OK);
 }
 
+static void testHashGrowthThresholds(void){
+  ProllyMutMap mm;
+  int i;
+  prollyMutMapInitMode(&mm, 1, 0);
+  /* Insert keys in descending order so appendSorted becomes 0 and the hash
+  ** table is created on the second insert (nHashAlloc == 32). */
+  for(i=0; i<130; i++){
+    i64 k = 1000 - i;
+    int v = i;
+    check("hash growth insert succeeds",
+          prollyMutMapInsert(&mm, 0, 0, k, (const u8*)&v, sizeof(v))==SQLITE_OK);
+    if( mm.nEntries==2 ){
+      check("hash table initialized at 32", mm.nHashAlloc==32);
+    }else if( mm.nEntries==16 ){
+      check("hash table stays 32 at 16 entries", mm.nHashAlloc==32);
+    }else if( mm.nEntries==17 ){
+      check("hash table grows immediately to 64 at 17 entries", mm.nHashAlloc==64);
+    }else if( mm.nEntries==32 ){
+      check("hash table stays 64 at 32 entries", mm.nHashAlloc==64);
+    }else if( mm.nEntries==33 ){
+      check("hash table grows immediately to 128 at 33 entries", mm.nHashAlloc==128);
+    }else if( mm.nEntries==64 ){
+      check("hash table stays 128 at 64 entries", mm.nHashAlloc==128);
+    }else if( mm.nEntries==65 ){
+      check("hash table grows immediately to 256 at 65 entries", mm.nHashAlloc==256);
+    }else if( mm.nEntries==128 ){
+      check("hash table stays 256 at 128 entries", mm.nHashAlloc==256);
+    }else if( mm.nEntries==129 ){
+      check("hash table grows immediately to 512 at 129 entries", mm.nHashAlloc==512);
+    }
+  }
+  for(i=0; i<130; i++){
+    ProllyMutMapEntry *e = 0;
+    check("hash growth lookup succeeds",
+          prollyMutMapFindRc(&mm, 0, 0, 1000 - i, &e)==SQLITE_OK
+          && e && e->nVal==sizeof(i) && memcmp(e->pVal, &i, sizeof(i))==0);
+  }
+  prollyMutMapFree(&mm);
+}
+
+static void testOverflowBounds(void){
+  ProllyMutMap mm;
+  u8 val[4] = {1, 2, 3, 4};
+  u8 val2[4] = {5, 6, 7, 8};
+  int rc;
+
+  /* 1. ensureCapacity: nNew * sizeof(ProllyMutMapEntry) overflow */
+  prollyMutMapInitMode(&mm, 1, 0);
+  mm.nAlloc = (int)((i64)0x7fffffff / (i64)sizeof(ProllyMutMapEntry));
+  mm.nEntries = mm.nAlloc;
+  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  check("ensureCapacity rejects entry-size overflow", rc==SQLITE_NOMEM);
+  mm.nAlloc = 0x40000000;
+  mm.nEntries = mm.nAlloc;
+  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  check("ensureCapacity rejects 32-bit doubling overflow", rc==SQLITE_NOMEM);
+  mm.nEntries = 0;
+  mm.nAlloc = 0;
+  prollyMutMapFree(&mm);
+
+  /* 2. rebuildHash: nHash * sizeof(int) overflow (both minHash>maxHash and doubling) */
+  prollyMutMapInitMode(&mm, 1, 0);
+  mm.appendSorted = 0;
+  mm.nAlloc = 0x40000000;
+  mm.nEntries = (int)((i64)0x7fffffff / (i64)sizeof(int) / 2);
+  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  check("rebuildHash rejects minHash overflow", rc==SQLITE_NOMEM);
+  mm.nEntries = 1 << 27; /* minHash = 2^28 + 2 -> next pow2 is 2^29 > maxHash */
+  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  check("rebuildHash rejects power-of-2 doubling overflow", rc==SQLITE_NOMEM);
+  mm.nEntries = 0;
+  mm.nAlloc = 0;
+  prollyMutMapFree(&mm);
+
+  /* 3. mutmapSortOrder: both non-radix (<128) and radix (>=128) paths */
+  prollyMutMapInitMode(&mm, 1, 0);
+  mm.appendSorted = 0;
+  mm.orderDirty = 1;
+  mm.nEntries = 2;
+  mm.nAlloc = (int)((i64)0x7fffffff / 16) + 1;
+  rc = prollyMutMapEnsureOrder(&mm);
+  check("mutmapSortOrder rejects non-radix overflow", rc==SQLITE_NOMEM);
+  mm.nEntries = 128;
+  mm.nAlloc = (int)((i64)0x7fffffff / 32) + 1;
+  rc = prollyMutMapEnsureOrder(&mm);
+  check("mutmapSortOrder rejects radix overflow", rc==SQLITE_NOMEM);
+  mm.nEntries = 0;
+  mm.nAlloc = 0;
+  prollyMutMapFree(&mm);
+
+  /* 4. appendUndoRec: nNew * sizeof(ProllyMutMapUndoRec) overflow */
+  prollyMutMapInit(&mm, 1);
+  check("undo overflow setup insert",
+        prollyMutMapInsert(&mm, 0, 0, 1, val, sizeof(val))==SQLITE_OK);
+  prollyMutMapPushSavepoint(&mm, 1);
+  mm.nUndoAlloc = (int)((i64)0x7fffffff / (i64)sizeof(ProllyMutMapUndoRec));
+  mm.nUndo = mm.nUndoAlloc;
+  rc = prollyMutMapInsert(&mm, 0, 0, 1, val2, sizeof(val2));
+  check("appendUndoRec rejects undo-size overflow", rc==SQLITE_NOMEM);
+  mm.nUndoAlloc = 0x40000000;
+  mm.nUndo = mm.nUndoAlloc;
+  rc = prollyMutMapInsert(&mm, 0, 0, 1, val2, sizeof(val2));
+  check("appendUndoRec rejects 32-bit doubling overflow", rc==SQLITE_NOMEM);
+  mm.nUndo = 0;
+  mm.nUndoAlloc = 0;
+  prollyMutMapFree(&mm);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
   testReinsertDeleteOom();
   sqlite3_initialize();
+  testHashGrowthThresholds();
+  testOverflowBounds();
   testWritePhases(0);
   testWritePhases(1);
   check("empty keys compare equal", prollyKeyCmp(0, 0, 0, 0)==0);

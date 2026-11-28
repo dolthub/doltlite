@@ -240,25 +240,24 @@ static int mutmapSortOrder(ProllyMutMap *mm){
   int n = mm->nEntries;
   OrderPair *scratch;
   OrderPair *aux = 0;
-  int needBytes;
+  i64 nSlots;
+  i64 needBytes;
   int i;
   if( n <= 1 ){
     /* Single live entry is at slot 0; reset aOrder so a stale index cannot hit a removed slot. */
     if( n == 1 ) mm->aOrder[0] = 0;
     return SQLITE_OK;
   }
-  needBytes = (int)(mm->nAlloc * sizeof(OrderPair));
-  if( n >= MUTMAP_RADIX_SORT_MIN ){
-    if( mm->nAlloc > 0x7fffffff / (int)(2 * sizeof(OrderPair)) ){
-      return SQLITE_TOOBIG;
-    }
-    needBytes = (int)(mm->nAlloc * 2 * sizeof(OrderPair));
+  nSlots = n >= MUTMAP_RADIX_SORT_MIN ? (i64)mm->nAlloc * 2 : (i64)mm->nAlloc;
+  if( nSlots > (i64)0x7fffffff / (i64)sizeof(OrderPair) ){
+    return SQLITE_NOMEM;
   }
-  if( mm->nSortScratchBytes < needBytes ){
-    void *p = sqlite3_realloc(mm->aSortScratch, needBytes);
+  needBytes = nSlots * (i64)sizeof(OrderPair);
+  if( (i64)mm->nSortScratchBytes < needBytes ){
+    void *p = sqlite3_realloc64(mm->aSortScratch, (u64)needBytes);
     if( !p ) return SQLITE_NOMEM;
     mm->aSortScratch = p;
-    mm->nSortScratchBytes = needBytes;
+    mm->nSortScratchBytes = (int)needBytes;
   }
   scratch = (OrderPair*)mm->aSortScratch;
   for(i=0; i<n; i++){
@@ -369,7 +368,7 @@ static int replaceEntryValue(ProllyMutMap *mm, ProllyMutMapEntry *e,
     return SQLITE_OK;
   }
   if( e->nValAlloc < nVal ){
-    u8 *pNew = (u8*)sqlite3_realloc(e->bValHeap ? e->pVal : 0, nVal);
+    u8 *pNew = (u8*)sqlite3_realloc64(e->bValHeap ? e->pVal : 0, (u64)nVal);
     if( !pNew ) return SQLITE_NOMEM;
     mm->nBytes += nVal;
     e->pVal = pNew;
@@ -439,17 +438,23 @@ static int hashEntryMatches(
 
 static int rebuildHash(ProllyMutMap *mm){
   int i;
-  int nHash = MUTMAP_MIN_HASH;
-  while( nHash < (mm->nEntries > 0 ? mm->nEntries * 2 : 1) ) nHash *= 2;
-  if( nHash > mm->nHashAlloc ){
-    int *aNew = sqlite3_realloc(mm->aHash, nHash * sizeof(int));
+  i64 minHash = ((i64)mm->nEntries + 1) * 2;
+  i64 maxHash = (i64)0x7fffffff / (i64)sizeof(int);
+  i64 nHash = MUTMAP_MIN_HASH;
+  if( minHash > maxHash ) return SQLITE_NOMEM;
+  while( nHash < minHash ){
+    nHash *= 2;
+    if( nHash > maxHash ) return SQLITE_NOMEM;
+  }
+  if( nHash > (i64)mm->nHashAlloc ){
+    int *aNew = sqlite3_realloc64(mm->aHash, (u64)nHash * sizeof(int));
     if( !aNew ) return SQLITE_NOMEM;
     mm->aHash = aNew;
-    mm->nHashAlloc = nHash;
+    mm->nHashAlloc = (int)nHash;
   }else if( mm->nHashAlloc==0 ){
     return SQLITE_OK;
   }
-  memset(mm->aHash, 0, mm->nHashAlloc * sizeof(int));
+  memset(mm->aHash, 0, (size_t)mm->nHashAlloc * sizeof(int));
   for(i=0; i<mm->nEntries; i++){
     u32 h = mm->aEntries[i].keyHash;
     int mask = mm->nHashAlloc - 1;
@@ -470,7 +475,7 @@ static int ensureHashForInsert(ProllyMutMap *mm, const u8 *pKey, int nKey){
                          pKey, nKey, keyPrefix64(pKey, nKey))<0) ){
     return SQLITE_OK;
   }
-  if( mm->nHashAlloc==0 || (mm->nEntries + 1) * 2 > mm->nHashAlloc ){
+  if( mm->nHashAlloc==0 || ((i64)mm->nEntries + 1) * 2 > (i64)mm->nHashAlloc ){
     return rebuildHash(mm);
   }
   return SQLITE_OK;
@@ -573,11 +578,15 @@ static int ensureCapacity(ProllyMutMap *mm){
   assert( mm->nEntries>=0 && mm->nAlloc>=0 );
   assert( mm->nEntries<=mm->nAlloc );
   if( mm->nEntries >= mm->nAlloc ){
-    int nNew = mm->nAlloc ? mm->nAlloc * 2 : MUTMAP_INIT_CAP;
+    i64 nNew = mm->nAlloc ? (i64)mm->nAlloc * 2 : MUTMAP_INIT_CAP;
     ProllyMutMapEntry *aNew;
     int *aOrderNew;
     int *aPosNew;
-    aNew = sqlite3_realloc(mm->aEntries, nNew * sizeof(ProllyMutMapEntry));
+    if( nNew > (i64)0x7fffffff / (i64)sizeof(ProllyMutMapEntry) ){
+      return SQLITE_NOMEM;
+    }
+    aNew = sqlite3_realloc64(mm->aEntries,
+                             (u64)nNew * sizeof(ProllyMutMapEntry));
     if( !aNew ){
       return SQLITE_NOMEM;
     }
@@ -588,22 +597,22 @@ static int ensureCapacity(ProllyMutMap *mm){
       }
     }
     mm->aEntries = aNew;
-    aOrderNew = sqlite3_realloc(mm->aOrder, nNew * sizeof(int));
+    aOrderNew = sqlite3_realloc64(mm->aOrder, (u64)nNew * sizeof(int));
     if( !aOrderNew ){
       return SQLITE_NOMEM;
     }
     mm->aOrder = aOrderNew;
-    aPosNew = sqlite3_realloc(mm->aPos, nNew * sizeof(int));
+    aPosNew = sqlite3_realloc64(mm->aPos, (u64)nNew * sizeof(int));
     if( !aPosNew ){
       return SQLITE_NOMEM;
     }
     mm->aPos = aPosNew;
     if( !mm->orderDirty ){
-      memmove(&mm->aOrder[mm->iOrderGap+nNew-mm->nEntries],
+      memmove(&mm->aOrder[mm->iOrderGap+(int)nNew-mm->nEntries],
               &mm->aOrder[mm->iOrderGap+mm->nAlloc-mm->nEntries],
-              (mm->nEntries-mm->iOrderGap) * sizeof(int));
+              (size_t)(mm->nEntries-mm->iOrderGap) * sizeof(int));
     }
-    mm->nAlloc = nNew;
+    mm->nAlloc = (int)nNew;
   }
   return SQLITE_OK;
 }
@@ -714,12 +723,16 @@ static int appendUndoRec(ProllyMutMap *mm, int idx){
   ProllyMutMapEntry *e;
   ProllyMutMapUndoRec *rec;
   if( mm->nUndo >= mm->nUndoAlloc ){
-    int nNew = mm->nUndoAlloc ? mm->nUndoAlloc*2 : 8;
-    ProllyMutMapUndoRec *aNew = sqlite3_realloc(mm->aUndo,
-        nNew * sizeof(ProllyMutMapUndoRec));
+    i64 nNew = mm->nUndoAlloc ? (i64)mm->nUndoAlloc * 2 : 8;
+    ProllyMutMapUndoRec *aNew;
+    if( nNew > (i64)0x7fffffff / (i64)sizeof(ProllyMutMapUndoRec) ){
+      return SQLITE_NOMEM;
+    }
+    aNew = sqlite3_realloc64(mm->aUndo,
+        (u64)nNew * sizeof(ProllyMutMapUndoRec));
     if( !aNew ) return SQLITE_NOMEM;
     mm->aUndo = aNew;
-    mm->nUndoAlloc = nNew;
+    mm->nUndoAlloc = (int)nNew;
   }
   e = &mm->aEntries[idx];
   rec = &mm->aUndo[mm->nUndo];
@@ -730,7 +743,7 @@ static int appendUndoRec(ProllyMutMap *mm, int idx){
   rec->nPrevVal = e->nVal;
   rec->nPrevZeroTail = e->nZeroTail;
   if( e->nVal > 0 && e->pVal ){
-    rec->prevVal = (u8*)sqlite3_malloc(e->nVal);
+    rec->prevVal = (u8*)sqlite3_malloc64((u64)e->nVal);
     if( !rec->prevVal ) return SQLITE_NOMEM;
     mm->nBytes += e->nVal;
     memcpy(rec->prevVal, e->pVal, e->nVal);
@@ -1303,7 +1316,7 @@ void prollyMutMapClear(ProllyMutMap *mm){
   mm->appendSorted = 1;
   mm->generation++;
   if( mm->aHash && mm->nHashAlloc>0 ){
-    memset(mm->aHash, 0, mm->nHashAlloc * sizeof(int));
+    memset(mm->aHash, 0, (size_t)mm->nHashAlloc * sizeof(int));
   }
   for(i=0; i<mm->nUndo; i++){
     sqlite3_free(mm->aUndo[i].prevVal);
