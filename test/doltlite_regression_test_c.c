@@ -2843,8 +2843,10 @@ static void run_savepoint_catalog_restore(void){
       check("zname_savepoint_begin", execSql(db, "SAVEPOINT sp;")==SQLITE_OK);
       check("zname_touch_inside_sp",
           execSql(db, "INSERT INTO t1 VALUES(2, 'tmp');")==SQLITE_OK);
+      sqlite3_mutex_enter(db->mutex);
       check("zname_switch_catalog",
           doltliteSwitchCatalog(db, &otherCatHash)==SQLITE_OK);
+      sqlite3_mutex_leave(db->mutex);
       for(i=0; pBt && i<pBt->cat.n; i++){
         if( pBt->cat.a[i].iTable==2 ) zFoundMid = pBt->cat.a[i].zName;
       }
