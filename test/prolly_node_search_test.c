@@ -224,6 +224,27 @@ static void testProllyCheckSparseAndNullErr(void){
 }
 #endif
 
+static void testCompareKeysNullZeroLen(void){
+  static const u8 key[] = { 0x01, 0x02, 0x03 };
+  static const u8 key2[] = { 0x01, 0x02, 0x04 };
+  static const u8 empty[] = { 0 };
+
+  check("compare_null_vs_nonempty",
+        prollyCompareKeys(PROLLY_NODE_BLOBKEY, 0, 0, 0, key, 3, 0) < 0);
+  check("compare_nonempty_vs_null",
+        prollyCompareKeys(PROLLY_NODE_BLOBKEY, key, 3, 0, 0, 0, 0) > 0);
+  check("compare_null_vs_null",
+        prollyCompareKeys(PROLLY_NODE_BLOBKEY, 0, 0, 0, 0, 0, 0) == 0);
+  check("compare_null_vs_empty",
+        prollyCompareKeys(PROLLY_NODE_BLOBKEY, 0, 0, 0, empty, 0, 0) == 0);
+  check("compare_empty_vs_null",
+        prollyCompareKeys(PROLLY_NODE_BLOBKEY, empty, 0, 0, 0, 0, 0) == 0);
+  check("compare_nonempty_order",
+        prollyCompareKeys(PROLLY_NODE_BLOBKEY, key, 3, 0, key2, 3, 0) < 0);
+  check("compare_nonempty_eq",
+        prollyCompareKeys(PROLLY_NODE_BLOBKEY, key, 3, 0, key, 3, 0) == 0);
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -234,6 +255,7 @@ int main(void){
   testKeys(255, 64);
   testKeys(1024, 64);
   testFinishSparseOverflow();
+  testCompareKeysNullZeroLen();
 #ifdef DOLTLITE_PROLLY_CHECK
   testProllyCheckSparseAndNullErr();
 #endif
