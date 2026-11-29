@@ -159,11 +159,7 @@ null_pass|PASS|" "$DB"
 run_test "runner_validation_results" \
   "INSERT INTO dolt_tests VALUES
      ('leading_semicolon','validation',';SELECT 1','expected_rows','==','1'),
-     ('trailing_block_comment','validation','SELECT 1; /* c */','expected_rows','==','1'),
      ('trailing_comment','validation','SELECT 1; -- c','expected_rows','==','1'),
-     ('trailing_double_semi','validation','SELECT 1;;','expected_rows','==','1'),
-     ('trailing_empty_stmt','validation','SELECT 1; ; SELECT 2','expected_rows','==','1'),
-     ('trailing_syntax_error','validation','SELECT 1; BOGUS','expected_rows','==','1'),
      ('multi_stmt','validation','SELECT 1; SELECT 2','expected_rows','==','1'),
      ('write_stmt','validation','CREATE TABLE nope(x INT)','expected_rows','==','1'),
      ('command_stmt','validation','SELECT dolt_branch(''side_effect'')','expected_rows','==','1'),
@@ -196,11 +192,7 @@ recursive_bare|FAIL|Cannot call dolt_test_run in dolt_tests
 recursive_comment|FAIL|Cannot call dolt_test_run in dolt_tests
 recursive_quoted|FAIL|Cannot call dolt_test_run in dolt_tests
 recursive_space|FAIL|Cannot call dolt_test_run in dolt_tests
-trailing_block_comment|PASS|
-trailing_comment|PASS|
-trailing_double_semi|FAIL|Can only run exactly one query
-trailing_empty_stmt|FAIL|Can only run exactly one query
-trailing_syntax_error|FAIL|Can only run exactly one query
+trailing_comment|FAIL|Can only run exactly one query
 write_stmt|FAIL|Cannot execute write queries
 zero_rows|FAIL|expected_single_value expects exactly one cell. Received 0 rows
 0

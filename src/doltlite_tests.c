@@ -622,16 +622,7 @@ static int testPrepare(sqlite3 *db, const char *zQuery,
     *pzMessage = sqlite3_mprintf("Cannot execute write queries");
     return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
-  if( zTail ){
-    const u8 *zRest = (const u8*)zTail;
-    while( *zRest ){
-      int eToken;
-      i64 nToken = sqlite3GetToken(zRest, &eToken);
-      if( eToken!=TK_SPACE && eToken!=TK_COMMENT ) break;
-      zRest += nToken;
-    }
-    zTail = (const char*)zRest;
-  }
+  while( zTail && sqlite3Isspace(*zTail) ) zTail++;
   if( zTail && zTail[0] ){
     auth.hasCommand = 0;
     auth.hasPragma = 0;
