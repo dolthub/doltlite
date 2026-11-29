@@ -338,10 +338,12 @@ static char *testCompareNull(const char *zComparator,
     sqlite3_stmt *pStmt, int iCol){
   int isNull = sqlite3_column_type(pStmt, iCol)==SQLITE_NULL;
   if( strcmp(zComparator, "==")==0 ){
+    const char *z;
     if( isNull ) return sqlite3_mprintf("");
+    z = (const char*)sqlite3_column_text(pStmt, iCol);
+    if( !z ) return 0;
     return sqlite3_mprintf(
-        "Assertion failed: expected_single_value equal to NULL, got %s",
-        sqlite3_column_text(pStmt, iCol));
+        "Assertion failed: expected_single_value equal to NULL, got %s", z);
   }
   if( strcmp(zComparator, "!=")==0 ){
     if( !isNull ) return sqlite3_mprintf("");
@@ -365,7 +367,9 @@ static char *testCompareSingle(sqlite3_stmt *pStmt,
     if( eType==SQLITE_INTEGER ){
       actualBool = sqlite3_column_int64(pStmt, 0)==1;
     }else if( eType==SQLITE_TEXT ){
-      actualBool = strcmp((const char*)sqlite3_column_text(pStmt, 0), "1")==0;
+      const char *z = (const char*)sqlite3_column_text(pStmt, 0);
+      if( !z ) return 0;
+      actualBool = strcmp(z, "1")==0;
     }else{
       return sqlite3_mprintf("Could not convert value to boolean: "
           "unexpected SQLite type %d", eType);
@@ -394,6 +398,7 @@ static char *testCompareSingle(sqlite3_stmt *pStmt,
           "with %lld", zExpected, actual);
     }
     zActual = sqlite3_mprintf("%lld", actual);
+    if( !zActual ) return 0;
     zMessage = testCompareMessage("expected_single_value", zComparator,
         zExpected, zActual, actual<expected ? -1 : actual>expected ? 1 : 0);
     sqlite3_free(zActual);
@@ -410,6 +415,7 @@ static char *testCompareSingle(sqlite3_stmt *pStmt,
     scale = testDecimalScale(pStmt);
     zActual = scale>=0 ? sqlite3_mprintf("%.*f", scale, actual)
                        : sqlite3_mprintf("%g", actual);
+    if( !zActual ) return 0;
     zMessage = testCompareMessage("expected_single_value", zComparator,
         zExpected, zActual, actual<expected ? -1 : actual>expected ? 1 : 0);
     sqlite3_free(zActual);
@@ -417,7 +423,9 @@ static char *testCompareSingle(sqlite3_stmt *pStmt,
   }
   if( eType==SQLITE_TEXT ){
     const char *z = (const char*)sqlite3_column_text(pStmt, 0);
-    int c = strcmp(z, zExpected);
+    int c;
+    if( !z ) return 0;
+    c = strcmp(z, zExpected);
     return testCompareMessage("expected_single_value", zComparator,
         zExpected, z, c<0 ? -1 : c>0 ? 1 : 0);
   }
@@ -445,6 +453,7 @@ static char *testAssertRows(sqlite3_stmt *pStmt, const TestDef *pDef,
     return 0;
   }
   zActual = sqlite3_mprintf("%lld", actual);
+  if( !zActual ) return 0;
   zMessage = testCompareMessage("expected_rows", pDef->zComparator,
       pDef->zValue, zActual, actual<expected ? -1 : actual>expected ? 1 : 0);
   sqlite3_free(zActual);
@@ -472,6 +481,7 @@ static char *testAssertColumns(sqlite3_stmt *pStmt, const TestDef *pDef,
     return 0;
   }
   zActual = sqlite3_mprintf("%lld", actual);
+  if( !zActual ) return 0;
   zMessage = testCompareMessage("expected_columns", pDef->zComparator,
       pDef->zValue, zActual, actual<expected ? -1 : actual>expected ? 1 : 0);
   sqlite3_free(zActual);
@@ -495,6 +505,10 @@ static char *testAssertSingle(sqlite3_stmt *pStmt, const TestDef *pDef,
         "Received multiple columns");
   }
   zMessage = testCompareSingle(pStmt, pDef->zComparator, pDef->zValue);
+  if( !zMessage ){
+    *pRc = SQLITE_NOMEM;
+    return 0;
+  }
   rc = sqlite3_step(pStmt);
   if( rc==SQLITE_ROW ){
     sqlite3_free(zMessage);
@@ -571,7 +585,7 @@ static int testPrepare(sqlite3 *db, const char *zQuery,
   }
   if( *zFirst==';' ){
     *pzMessage = sqlite3_mprintf("Can only run exactly one query");
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   auth.db = db;
   auth.xAuth = db->xAuth;
@@ -587,25 +601,26 @@ static int testPrepare(sqlite3 *db, const char *zQuery,
   if( auth.hasPragma ){
     sqlite3_finalize(pStmt);
     *pzMessage = sqlite3_mprintf("Cannot execute PRAGMA queries");
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   if( rc!=SQLITE_OK ){
+    if( (rc & 0xff)==SQLITE_NOMEM ) return SQLITE_NOMEM;
     *pzMessage = testPrepareError(db);
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   if( auth.hasTestRun ){
     sqlite3_finalize(pStmt);
     *pzMessage = sqlite3_mprintf("Cannot call dolt_test_run in dolt_tests");
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   if( !pStmt ){
     *pzMessage = sqlite3_mprintf("Can only run exactly one query");
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   if( auth.hasCommand ){
     sqlite3_finalize(pStmt);
     *pzMessage = sqlite3_mprintf("Cannot execute write queries");
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   while( zTail && sqlite3Isspace(*zTail) ) zTail++;
   if( zTail && zTail[0] ){
@@ -619,6 +634,7 @@ static int testPrepare(sqlite3 *db, const char *zQuery,
     db->pAuthArg = auth.pAuthArg;
     sqlite3_finalize(pExtra);
     sqlite3_finalize(pStmt);
+    if( (rc & 0xff)==SQLITE_NOMEM ) return SQLITE_NOMEM;
     if( auth.hasPragma ){
       *pzMessage = sqlite3_mprintf("Cannot execute PRAGMA queries");
     }else if( rc==SQLITE_OK && auth.hasTestRun ){
@@ -626,12 +642,12 @@ static int testPrepare(sqlite3 *db, const char *zQuery,
     }else{
       *pzMessage = sqlite3_mprintf("Can only run exactly one query");
     }
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   if( !sqlite3_stmt_readonly(pStmt) ){
     sqlite3_finalize(pStmt);
     *pzMessage = sqlite3_mprintf("Cannot execute write queries");
-    return SQLITE_OK;
+    return *pzMessage ? SQLITE_OK : SQLITE_NOMEM;
   }
   *ppStmt = pStmt;
   return SQLITE_OK;
@@ -664,10 +680,18 @@ static int testRunOne(sqlite3 *db, const TestDef *pDef,
           pDef->zAssertion);
     }
   }
+  if( rc==SQLITE_OK && !zMessage ){
+    rc = SQLITE_NOMEM;
+  }
 test_run_done:
   if( pStmt ){
     int rcFinal = sqlite3_finalize(pStmt);
     if( rc==SQLITE_OK && rcFinal!=SQLITE_OK ) rc = rcFinal;
+  }
+  if( (rc & 0xff)==SQLITE_NOMEM ){
+    sqlite3_free(zMessage);
+    testResultClear(pResult);
+    return SQLITE_NOMEM;
   }
   if( rc!=SQLITE_OK ){
     sqlite3_free(zMessage);
@@ -677,11 +701,6 @@ test_run_done:
   if( rc!=SQLITE_OK ){
     testResultClear(pResult);
     return rc;
-  }
-  if( !zMessage ) zMessage = sqlite3_mprintf("");
-  if( !zMessage ){
-    testResultClear(pResult);
-    return SQLITE_NOMEM;
   }
   pResult->zStatus = sqlite3_mprintf("%s", zMessage[0] ? "FAIL" : "PASS");
   pResult->zMessage = zMessage;
