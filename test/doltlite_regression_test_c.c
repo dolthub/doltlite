@@ -24634,6 +24634,266 @@ static void run_catalog_wide_master_oom_no_leak(void){
   removeDbFiles(dbpath);
 }
 
+static int step_log_query(sqlite3 *db, int *pnRows){
+  sqlite3_stmt *stmt = 0;
+  int rc;
+  int nRows = 0;
+  rc = sqlite3_prepare_v2(db, "SELECT commit_hash FROM dolt_log;", -1, &stmt, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  while( (rc = sqlite3_step(stmt))==SQLITE_ROW ){
+    nRows++;
+  }
+  sqlite3_finalize(stmt);
+  if( pnRows ) *pnRows = nRows;
+  return rc;
+}
+
+static void run_log_cycle_detection(void){
+  sqlite3 *db = 0;
+  char dbpath[256];
+  ChunkStore *cs = 0;
+  ProllyHash headHash, baseHash, aHash, bHash;
+  ProllyHash shortcut1Hash, shortcut2Hash;
+  ProllyHash cycleAHash, cycleBHash, cycleMergeHash;
+  ProllyHash selfHash, selfMergeHash;
+  DoltliteCommit baseCommit, c;
+  u8 *pData = 0;
+  int nData = 0;
+  int nRows = 0;
+  int rc;
+
+  printf("=== Log Commit Height Cycle Detection Test ===\n\n");
+  make_dbpath(dbpath, sizeof(dbpath), "test_log_cycle_detection");
+  removeDbFiles(dbpath);
+  memset(&baseCommit, 0, sizeof(baseCommit));
+
+  check("log_cycle_open_db", open_db(dbpath, &db)==SQLITE_OK);
+  check("log_cycle_setup_diamond", execSql(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);"
+    "INSERT INTO t VALUES(1, 1);"
+    "SELECT dolt_commit('-Am', 'base');"
+    "SELECT dolt_checkout('-b', 'side');"
+    "INSERT INTO t VALUES(2, 2);"
+    "SELECT dolt_commit('-Am', 'side commit');"
+    "SELECT dolt_checkout('main');"
+    "INSERT INTO t VALUES(3, 3);"
+    "SELECT dolt_commit('-Am', 'main commit');"
+    "SELECT dolt_merge('side');")==SQLITE_OK);
+
+  /* Normal diamond merge DAG must succeed without false cycle detection. */
+  rc = step_log_query(db, &nRows);
+  check("log_cycle_diamond_ok", rc==SQLITE_DONE);
+  check("log_cycle_diamond_row_count", nRows==5);
+
+  doltliteGetSessionHead(db, &headHash);
+  check("log_cycle_load_head",
+        doltliteLoadCommit(db, &headHash, &baseCommit)==SQLITE_OK);
+  baseHash = headHash;
+  cs = doltliteGetChunkStore(db);
+  check("log_cycle_have_chunk_store", cs!=0);
+
+  if( cs ){
+    /* Build a valid transitive/shortcut DAG:
+    **   A -> base
+    **   B -> A
+    **   shortcut1 -> {A, B}
+    **   shortcut2 -> {B, A}
+    ** Both parent orderings must succeed without false cycle detection. */
+    memset(&c, 0, sizeof(c));
+    c.parentHash = baseHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 10;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("A");
+    c.nParents = 1;
+    c.aParents[0] = baseHash;
+    check("log_cycle_ser_a",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_a",
+          chunkStorePut(cs, pData, nData, &aHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = aHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 20;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("B");
+    c.nParents = 1;
+    c.aParents[0] = aHash;
+    check("log_cycle_ser_b",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_b",
+          chunkStorePut(cs, pData, nData, &bHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = aHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 30;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("shortcut1");
+    c.nParents = 2;
+    c.aParents[0] = aHash;
+    c.aParents[1] = bHash;
+    check("log_cycle_ser_s1",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_s1",
+          chunkStorePut(cs, pData, nData, &shortcut1Hash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = bHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 40;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("shortcut2");
+    c.nParents = 2;
+    c.aParents[0] = bHash;
+    c.aParents[1] = aHash;
+    check("log_cycle_ser_s2",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_s2",
+          chunkStorePut(cs, pData, nData, &shortcut2Hash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    /* Build a 2-node commit cycle reachable from a merge commit:
+    **   cycleA -> cycleB -> cycleA
+    **   cycleMerge -> {base, cycleA} */
+    memset(cycleAHash.data, 0xA1, PROLLY_HASH_SIZE);
+    memset(cycleBHash.data, 0xB2, PROLLY_HASH_SIZE);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = cycleBHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 50;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("cycleA");
+    c.nParents = 1;
+    c.aParents[0] = cycleBHash;
+    check("log_cycle_ser_cycle_a",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_cycle_a",
+          chunkStorePutHashed(cs, pData, nData, &cycleAHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = cycleAHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 60;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("cycleB");
+    c.nParents = 1;
+    c.aParents[0] = cycleAHash;
+    check("log_cycle_ser_cycle_b",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_cycle_b",
+          chunkStorePutHashed(cs, pData, nData, &cycleBHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = baseHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 70;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("cycleMerge");
+    c.nParents = 2;
+    c.aParents[0] = baseHash;
+    c.aParents[1] = cycleAHash;
+    check("log_cycle_ser_cycle_merge",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_cycle_merge",
+          chunkStorePut(cs, pData, nData, &cycleMergeHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    /* Build a self-loop commit reachable from a merge commit:
+    **   self -> self
+    **   selfMerge -> {base, self} */
+    memset(selfHash.data, 0xC3, PROLLY_HASH_SIZE);
+    memset(&c, 0, sizeof(c));
+    c.parentHash = selfHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 80;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("selfLoop");
+    c.nParents = 1;
+    c.aParents[0] = selfHash;
+    check("log_cycle_ser_self",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_self",
+          chunkStorePutHashed(cs, pData, nData, &selfHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = baseHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 90;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("selfMerge");
+    c.nParents = 2;
+    c.aParents[0] = baseHash;
+    c.aParents[1] = selfHash;
+    check("log_cycle_ser_self_merge",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("log_cycle_put_self_merge",
+          chunkStorePut(cs, pData, nData, &selfMergeHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    check("log_cycle_commit_chunks", chunkStoreCommit(cs)==SQLITE_OK);
+
+    /* Verify both transitive shortcut DAGs succeed. */
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    doltliteSetSessionHead(db, &shortcut1Hash);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    rc = step_log_query(db, &nRows);
+    check("log_cycle_shortcut1_ok", rc==SQLITE_DONE);
+    check("log_cycle_shortcut1_rows", nRows==8);
+
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    doltliteSetSessionHead(db, &shortcut2Hash);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    rc = step_log_query(db, &nRows);
+    check("log_cycle_shortcut2_ok", rc==SQLITE_DONE);
+    check("log_cycle_shortcut2_rows", nRows==8);
+
+    /* Verify 2-node cycle returns SQLITE_CORRUPT cleanly. */
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    doltliteSetSessionHead(db, &cycleMergeHash);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    rc = step_log_query(db, &nRows);
+    check("log_cycle_two_node_corrupt", rc==SQLITE_CORRUPT);
+
+    /* Verify self-loop returns SQLITE_CORRUPT cleanly. */
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    doltliteSetSessionHead(db, &selfMergeHash);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    rc = step_log_query(db, &nRows);
+    check("log_cycle_self_loop_corrupt", rc==SQLITE_CORRUPT);
+  }
+
+  doltliteCommitClear(&baseCommit);
+  sqlite3_close(db);
+  removeDbFiles(dbpath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -24951,7 +25211,8 @@ static const RegressionCase aCases[] = {
   { "sortkey_large_record_header", "Sortkey Large Record Header Test", run_sortkey_large_record_header },
   { "http_pending_refs_overlong_branch", "HTTP Pending Refs Overlong Branch Test", run_http_pending_refs_overlong_branch },
   { "catalog_wide_master_oom_no_leak", "Catalog Wide Master Record OOM No Leak Test", run_catalog_wide_master_oom_no_leak },
-  { "readonly_disk_branch_probes", "Readonly Disk Branch Probes Test", run_readonly_disk_branch_probes }
+  { "readonly_disk_branch_probes", "Readonly Disk Branch Probes Test", run_readonly_disk_branch_probes },
+  { "log_cycle_detection", "Log Commit Height Cycle Detection Test", run_log_cycle_detection }
 };
 
 static int run_case_by_name(const char *zName){
