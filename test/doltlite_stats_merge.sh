@@ -602,6 +602,96 @@ out=$("$DOLTLITE" -list "$DB" \
   "SELECT table_name||'|'||rows_deleted FROM dolt_diff_stat('HEAD~1','HEAD');" 2>&1)
 check "diff_stat_over_dropped_stat1" "sqlite_stat1|1" "$out"
 
+DB="$TMPROOT/attach_auto_main.db"
+AUX="$TMPROOT/attach_auto_aux.db"
+"$DOLTLITE" "$AUX" <<'EOF' >/dev/null 2>&1
+CREATE TABLE u(id INTEGER PRIMARY KEY, x INT);
+CREATE INDEX ux ON u(x);
+INSERT INTO u VALUES(1,10),(2,20);
+EOF
+"$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
+CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+CREATE INDEX iv ON t(v);
+INSERT INTO t VALUES(1,1);
+ANALYZE;
+SELECT dolt_commit('-A','-m','init');
+SELECT dolt_checkout('-b','feat');
+UPDATE t SET v=2 WHERE id=1;
+INSERT INTO t VALUES(2,20);
+SELECT dolt_commit('-A','-m','feat');
+SELECT dolt_checkout('main');
+UPDATE t SET v=3 WHERE id=1;
+INSERT INTO t VALUES(3,30);
+SELECT dolt_commit('-A','-m','main');
+BEGIN;
+SELECT dolt_merge('feat');
+SELECT dolt_conflicts_resolve('--ours','t');
+COMMIT;
+EOF
+err=$("$DOLTLITE" "$DB" 2>&1 <<EOF
+ATTACH '$AUX' AS aux;
+SELECT dolt_commit('-A','-m','resolved-autocommit');
+EOF
+)
+rc=$?
+check "attach_autocommit_exit_ok" "0" "$rc"
+out=$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;")
+check "attach_autocommit_msg" "resolved-autocommit" "$out"
+out=$("$DOLTLITE" "$AUX" "SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1';")
+check "attach_autocommit_aux_no_stat1" "0" "$out"
+out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
+case "$out" in
+  3\ *) pass=$((pass+1)) ;;
+  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES attach_autocommit_main_stat1_fresh"
+     echo "  FAIL: attach_autocommit_main_stat1_fresh"; echo "    got: $out" ;;
+esac
+
+DB="$TMPROOT/attach_tx_main.db"
+AUX="$TMPROOT/attach_tx_aux.db"
+"$DOLTLITE" "$AUX" <<'EOF' >/dev/null 2>&1
+CREATE TABLE u(id INTEGER PRIMARY KEY, x INT);
+CREATE INDEX ux ON u(x);
+INSERT INTO u VALUES(1,10),(2,20);
+EOF
+"$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
+CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+CREATE INDEX iv ON t(v);
+INSERT INTO t VALUES(1,1);
+ANALYZE;
+SELECT dolt_commit('-A','-m','init');
+SELECT dolt_checkout('-b','feat');
+UPDATE t SET v=2 WHERE id=1;
+INSERT INTO t VALUES(2,20);
+SELECT dolt_commit('-A','-m','feat');
+SELECT dolt_checkout('main');
+UPDATE t SET v=3 WHERE id=1;
+INSERT INTO t VALUES(3,30);
+SELECT dolt_commit('-A','-m','main');
+BEGIN;
+SELECT dolt_merge('feat');
+SELECT dolt_conflicts_resolve('--ours','t');
+COMMIT;
+EOF
+err=$("$DOLTLITE" "$DB" 2>&1 <<EOF
+ATTACH '$AUX' AS aux;
+BEGIN;
+SELECT dolt_commit('-A','-m','resolved-tx');
+COMMIT;
+EOF
+)
+rc=$?
+check "attach_tx_exit_ok" "0" "$rc"
+out=$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;")
+check "attach_tx_msg" "resolved-tx" "$out"
+out=$("$DOLTLITE" "$AUX" "SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1';")
+check "attach_tx_aux_no_stat1" "0" "$out"
+out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
+case "$out" in
+  3\ *) pass=$((pass+1)) ;;
+  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES attach_tx_main_stat1_fresh"
+     echo "  FAIL: attach_tx_main_stat1_fresh"; echo "    got: $out" ;;
+esac
+
 echo
 echo "doltlite_stats_merge: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
