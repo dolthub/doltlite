@@ -1381,7 +1381,7 @@ static void doltliteCommitFuncImpl(
       }
       if( hasStat1 ){
         ProllyHash refreshedCat;
-        (void)sqlite3_exec(db, "ANALYZE", 0, 0, 0);
+        (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
         if( doltliteFlushCatalogToHash(db, &refreshedCat)==SQLITE_OK ){
           rc = commitStageAnalyzedStats(db, context, &refreshedCat);
           if( rc!=SQLITE_OK ){
