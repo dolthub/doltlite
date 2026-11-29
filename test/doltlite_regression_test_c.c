@@ -2790,6 +2790,83 @@ static void run_savepoint_catalog_restore(void){
   sqlite3_free(aMid);
   sqlite3_free(aAfter);
   sqlite3_close(db);
+  removeDbFiles(dbpath);
+
+  printf("--- Test 2: savepoint rollback restores TableEntry.zName on same-shape swap ---\n");
+  {
+    Btree *pBt = 0;
+    ChunkStore *cs = 0;
+    ProllyHash otherCatHash;
+    int i;
+    const char *zFoundBefore = 0;
+    const char *zFoundMid = 0;
+    const char *zFoundAfter = 0;
+
+    memset(&otherCatHash, 0, sizeof(otherCatHash));
+    make_dbpath(dbpath, sizeof(dbpath), "test_savepoint_catalog_zname");
+    removeDbFiles(dbpath);
+    db = 0;
+    check("zname_open_db", sqlite3_open(dbpath, &db)==SQLITE_OK);
+    if( db ){
+      check("zname_empty_init_commit",
+          strlen(queryScalarText(db,
+              "SELECT dolt_commit('--allow-empty','-m','init')"))==40);
+      check("zname_create_other_branch",
+          strcmp(queryScalarText(db, "SELECT dolt_branch('other')"), "0")==0);
+      check("zname_create_t1", execSql(db,
+          "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);"
+          "INSERT INTO t1 VALUES(1, 'main');")==SQLITE_OK);
+      check("zname_commit_main",
+          strlen(queryScalarText(db,
+              "SELECT dolt_commit('-A','-m','main t1')"))==40);
+      check("zname_checkout_other",
+          strcmp(queryScalarText(db, "SELECT dolt_checkout('other')"), "0")==0);
+      check("zname_create_t2", execSql(db,
+          "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);"
+          "INSERT INTO t2 VALUES(1, 'other');")==SQLITE_OK);
+      check("zname_commit_other",
+          strlen(queryScalarText(db,
+              "SELECT dolt_commit('-A','-m','other t2')"))==40);
+      cs = doltliteGetChunkStore(db);
+      check("zname_get_other_cat",
+          cs!=0 && btreeReadWorkingCatalog(cs, "other", &otherCatHash, 0)==SQLITE_OK);
+      check("zname_checkout_main",
+          strcmp(queryScalarText(db, "SELECT dolt_checkout('main')"), "0")==0);
+
+      pBt = db->aDb[0].pBt;
+      for(i=0; pBt && i<pBt->cat.n; i++){
+        if( pBt->cat.a[i].iTable==2 ) zFoundBefore = pBt->cat.a[i].zName;
+      }
+      check("zname_before_is_t1",
+          zFoundBefore!=0 && strcmp(zFoundBefore, "t1")==0);
+
+      check("zname_savepoint_begin", execSql(db, "SAVEPOINT sp;")==SQLITE_OK);
+      check("zname_touch_inside_sp",
+          execSql(db, "INSERT INTO t1 VALUES(2, 'tmp');")==SQLITE_OK);
+      sqlite3_mutex_enter(db->mutex);
+      check("zname_switch_catalog",
+          doltliteSwitchCatalog(db, &otherCatHash)==SQLITE_OK);
+      sqlite3_mutex_leave(db->mutex);
+      for(i=0; pBt && i<pBt->cat.n; i++){
+        if( pBt->cat.a[i].iTable==2 ) zFoundMid = pBt->cat.a[i].zName;
+      }
+      check("zname_mid_is_t2",
+          zFoundMid!=0 && strcmp(zFoundMid, "t2")==0);
+
+      check("zname_rollback_to", execSql(db, "ROLLBACK TO sp;")==SQLITE_OK);
+      check("zname_release_sp", execSql(db, "RELEASE sp;")==SQLITE_OK);
+      for(i=0; pBt && i<pBt->cat.n; i++){
+        if( pBt->cat.a[i].iTable==2 ) zFoundAfter = pBt->cat.a[i].zName;
+      }
+      check("zname_after_restored_to_t1",
+          zFoundAfter!=0 && strcmp(zFoundAfter, "t1")==0);
+      check("zname_main_row_intact",
+          strcmp(queryScalarText(db, "SELECT v FROM t1 WHERE id=1"), "main")==0);
+
+      sqlite3_close(db);
+    }
+    removeDbFiles(dbpath);
+  }
 }
 
 static void checkLabeled(const char *zLabel, const char *zWhat, int cond){
@@ -2846,6 +2923,73 @@ static void rollbackPersistFaultCase(int iFault, const char *zLabel){
 static void run_rollback_persist_failure_ends_txn(void){
   printf("=== Rollback Persist Failure Ends Write Txn Test ===\n\n");
   rollbackPersistFaultCase(957, "rollback_working_set_fault");
+
+  printf("--- Test 2: baseline-persist commit failure rolls back chunk store staging and refs ---\n");
+  {
+    sqlite3 *db = 0;
+    char dbpath[256];
+    ChunkStore *cs = 0;
+    ProllyHash wsHashBefore;
+    ProllyHash wsHashAfter;
+    int rcBefore = SQLITE_NOTFOUND;
+    int rcAfter = SQLITE_NOTFOUND;
+    int rc;
+
+    make_dbpath(dbpath, sizeof(dbpath), "test_rollback_persist_commit_fail");
+    removeDbFiles(dbpath);
+    gFailSyncOnce = 0;
+    gFailWriteOnce = 0;
+    gFailHits = 0;
+
+    check("rollback_commit_fail_register_vfs", registerFailVfs()==SQLITE_OK);
+    check("rollback_commit_fail_open", open_fail_db(dbpath, &db)==SQLITE_OK);
+    if( db ){
+      cs = doltliteGetChunkStore(db);
+      check("rollback_commit_fail_has_store", cs!=0);
+      memset(&wsHashBefore, 0, sizeof(wsHashBefore));
+      if( cs ){
+        rcBefore = chunkStoreGetBranchWorkingSet(cs, "main", &wsHashBefore);
+      }
+      /* Fresh DB has no persisted working set matching the empty catalog, so
+      ** ROLLBACK enters the !bMatchesDisk path, stages catalog + working set
+      ** + refs, and calls commitChunkStore(pBt, 0). Fail xSync during commit. */
+      check("rollback_commit_fail_begin", execSql(db, "BEGIN")==SQLITE_OK);
+      check("rollback_commit_fail_write", execSql(db,
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+          "INSERT INTO t VALUES(1, 'pending');")==SQLITE_OK);
+
+      gFailHits = 0;
+      gFailSyncOnce = 1;
+      rc = execSqlSilent(db, "ROLLBACK");
+      gFailSyncOnce = 0;
+      (void)rc;
+
+      check("rollback_commit_fail_injected", gFailHits>0);
+      if( cs ){
+        check("rollback_commit_fail_no_staged_chunks",
+            cs->staging.nPending==0 && cs->staging.nWriteBuf==0
+            && cs->staging.nRecentUncommitted==0);
+        memset(&wsHashAfter, 0, sizeof(wsHashAfter));
+        rcAfter = chunkStoreGetBranchWorkingSet(cs, "main", &wsHashAfter);
+        check("rollback_commit_fail_refs_clean",
+            rcAfter==rcBefore
+            && (rcBefore!=SQLITE_OK
+                || prollyHashCompare(&wsHashBefore, &wsHashAfter)==0));
+      }
+      check("rollback_commit_fail_txn_ended",
+          db->aDb[0].pBt->inTrans==TRANS_NONE);
+
+      check("rollback_commit_fail_subsequent_write", execSql(db,
+          "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);"
+          "INSERT INTO t2 VALUES(1, 'ok');")==SQLITE_OK);
+      check("rollback_commit_fail_subsequent_commit",
+          strlen(queryScalarText(db,
+              "SELECT dolt_commit('-A','-m','after')"))==40);
+
+      sqlite3_close(db);
+    }
+    removeDbFiles(dbpath);
+  }
 }
 
 static void run_failed_statement_catalog_work(void){
