@@ -24894,6 +24894,134 @@ static void run_log_cycle_detection(void){
   removeDbFiles(dbpath);
 }
 
+static void run_reload_clears_corrupt_header(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  ChunkStore cs;
+  FILE *fp = 0;
+  unsigned char origByte = 0;
+  unsigned char badByte = 0;
+  int changed = 0;
+  int rc;
+
+  printf("=== Reload Clears Corrupt Header Test ===\n\n");
+
+  snprintf(zDb, sizeof(zDb), "%s/test_reload_corrupt_hdr_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  removeDbFiles(zDb);
+
+  rc = open_db(zDb, &db);
+  check("reload_corrupt_hdr: open initial", rc==SQLITE_OK && db!=0);
+  if( !db ) return;
+  rc = execSql(db,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(1, 'ok');");
+  check("reload_corrupt_hdr: seed table", rc==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Corrupt a byte inside the manifest seal (past the 16-byte magic) so open
+  ** records corruptHeader=1 rather than notADatabase=1. */
+  fp = fopen(zDb, "r+b");
+  check("reload_corrupt_hdr: open file for corruption", fp!=0);
+  if( fp ){
+    check("reload_corrupt_hdr: seek manifest tail",
+          fseek(fp, (long)(CHUNK_MANIFEST_SIZE - 1), SEEK_SET)==0);
+    check("reload_corrupt_hdr: read orig byte",
+          fread(&origByte, 1, 1, fp)==1);
+    badByte = (unsigned char)(origByte ^ 0xff);
+    check("reload_corrupt_hdr: seek back to corrupt",
+          fseek(fp, (long)(CHUNK_MANIFEST_SIZE - 1), SEEK_SET)==0);
+    check("reload_corrupt_hdr: write bad byte",
+          fwrite(&badByte, 1, 1, fp)==1);
+    fclose(fp);
+    fp = 0;
+  }
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), zDb,
+                      SQLITE_OPEN_READWRITE|SQLITE_OPEN_MAIN_DB);
+  check("reload_corrupt_hdr: open damaged store", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    check("reload_corrupt_hdr: corruptHeader set on open", cs.corruptHeader==1);
+    check("reload_corrupt_hdr: corruptMidStream set on open",
+          cs.corruptMidStream==1);
+    check("reload_corrupt_hdr: damage fingerprint captured", cs.bDamageFinger==1);
+
+    /* Repair the damaged byte in-place on disk without unlinking the open file. */
+    fp = fopen(zDb, "r+b");
+    check("reload_corrupt_hdr: open file for repair", fp!=0);
+    if( fp ){
+      check("reload_corrupt_hdr: seek to repair",
+            fseek(fp, (long)(CHUNK_MANIFEST_SIZE - 1), SEEK_SET)==0);
+      check("reload_corrupt_hdr: write orig byte",
+            fwrite(&origByte, 1, 1, fp)==1);
+      fclose(fp);
+      fp = 0;
+    }
+
+    rc = chunkStoreRefreshIfChanged(&cs, &changed);
+    check("reload_corrupt_hdr: refresh succeeds after repair", rc==SQLITE_OK);
+    check("reload_corrupt_hdr: refresh detected change", changed==1);
+    check("reload_corrupt_hdr: corruptHeader cleared on reload",
+          cs.corruptHeader==0);
+    check("reload_corrupt_hdr: corruptMidStream cleared on reload",
+          cs.corruptMidStream==0);
+    check("reload_corrupt_hdr: damage fingerprint cleared on reload",
+          cs.bDamageFinger==0);
+
+    chunkStoreClose(&cs);
+  }
+  removeDbFiles(zDb);
+}
+
+static void run_commit_plan_pending_index_overflow(void){
+  char zDb[256];
+  ChunkStore cs;
+  ProllyHash h1, h2;
+  int savedRecent = 0;
+  int rc;
+
+  printf("=== Commit Plan Pending Index Overflow Test ===\n\n");
+
+  snprintf(zDb, sizeof(zDb), "%s/test_commit_plan_ovf_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  removeDbFiles(zDb);
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), zDb,
+                      SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_MAIN_DB);
+  check("commit_plan_ovf: open disk store", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    rc = chunkStorePut(&cs, (const u8 *)"first", 5, &h1);
+    check("commit_plan_ovf: put first chunk", rc==SQLITE_OK);
+    rc = chunkStoreCommit(&cs);
+    check("commit_plan_ovf: commit first chunk", rc==SQLITE_OK);
+    check("commit_plan_ovf: first chunk landed in recent",
+          cs.staging.nRecent==1);
+
+    rc = chunkStorePut(&cs, (const u8 *)"second", 6, &h2);
+    check("commit_plan_ovf: put second chunk", rc==SQLITE_OK);
+    check("commit_plan_ovf: second chunk pending", cs.staging.nPending==1);
+
+    rc = chunkStoreLockAndRefresh(&cs);
+    check("commit_plan_ovf: lock store", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      savedRecent = cs.staging.nRecent;
+      cs.staging.nRecent = (int)(0x7fffffff / sizeof(ChunkIndexEntry));
+      rc = chunkStoreCommit(&cs);
+      check("commit_plan_ovf: oversized recent+pending returns SQLITE_TOOBIG",
+            rc==SQLITE_TOOBIG);
+      cs.staging.nRecent = savedRecent;
+      chunkStoreUnlock(&cs);
+    }
+
+    chunkStoreRollback(&cs);
+    chunkStoreClose(&cs);
+  }
+  removeDbFiles(zDb);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -25212,7 +25340,9 @@ static const RegressionCase aCases[] = {
   { "http_pending_refs_overlong_branch", "HTTP Pending Refs Overlong Branch Test", run_http_pending_refs_overlong_branch },
   { "catalog_wide_master_oom_no_leak", "Catalog Wide Master Record OOM No Leak Test", run_catalog_wide_master_oom_no_leak },
   { "readonly_disk_branch_probes", "Readonly Disk Branch Probes Test", run_readonly_disk_branch_probes },
-  { "log_cycle_detection", "Log Commit Height Cycle Detection Test", run_log_cycle_detection }
+  { "log_cycle_detection", "Log Commit Height Cycle Detection Test", run_log_cycle_detection },
+  { "reload_clears_corrupt_header", "Reload Clears Corrupt Header Test", run_reload_clears_corrupt_header },
+  { "commit_plan_pending_index_overflow", "Commit Plan Pending Index Overflow Test", run_commit_plan_pending_index_overflow }
 };
 
 static int run_case_by_name(const char *zName){
