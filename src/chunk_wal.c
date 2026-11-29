@@ -579,6 +579,7 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   pDst->wal.recoveredMidStream = pSrc->wal.recoveredMidStream;
   pDst->wal.cleanCloseMarker = pSrc->wal.cleanCloseMarker;
   pDst->corruptMidStream = pSrc->corruptMidStream;
+  pDst->corruptHeader = pSrc->corruptHeader;
   pDst->bDamageFinger = pSrc->bDamageFinger;
   pDst->nDamageFingerBytes = pSrc->nDamageFingerBytes;
   memcpy(pDst->aDamageFinger, pSrc->aDamageFinger, sizeof(pDst->aDamageFinger));

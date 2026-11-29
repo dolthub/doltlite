@@ -377,7 +377,7 @@ static int csCommitPlanPendingIndex(
 
   *pUseRecent = !crashWriteActive
              && cs->staging.nPending <= 32
-             && cs->staging.nRecent + cs->staging.nPending
+             && (i64)cs->staging.nRecent + (i64)cs->staging.nPending
                   <= CS_RECENT_FAST_PATH_MAX;
   if( *pUseRecent ){
     return csGrowRecent(cs, cs->staging.nPending);
@@ -389,17 +389,21 @@ static int csCommitPlanPendingIndex(
   }
 
   if( cs->staging.nRecent > 0 ){
-    *paMergePending = (ChunkIndexEntry*)sqlite3_malloc(
-      (cs->staging.nRecent + cs->staging.nPending) * (int)sizeof(ChunkIndexEntry)
+    i64 nMerge = (i64)cs->staging.nRecent + (i64)cs->staging.nPending;
+    if( nMerge > (i64)(0x7fffffff / sizeof(ChunkIndexEntry)) ){
+      return SQLITE_TOOBIG;
+    }
+    *paMergePending = (ChunkIndexEntry*)sqlite3_malloc64(
+      (sqlite3_uint64)nMerge * sizeof(ChunkIndexEntry)
     );
     if( !*paMergePending ) return SQLITE_NOMEM;
     memcpy(*paMergePending, cs->staging.aRecent,
-           cs->staging.nRecent * sizeof(ChunkIndexEntry));
+           (size_t)cs->staging.nRecent * sizeof(ChunkIndexEntry));
     memcpy(*paMergePending + cs->staging.nRecent, *paCommittedPending,
-           cs->staging.nPending * sizeof(ChunkIndexEntry));
+           (size_t)cs->staging.nPending * sizeof(ChunkIndexEntry));
     mergeView = *cs;
     mergeView.staging.aPending = *paMergePending;
-    mergeView.staging.nPending = cs->staging.nRecent + cs->staging.nPending;
+    mergeView.staging.nPending = (int)nMerge;
   }else{
     mergeView = *cs;
     mergeView.staging.aPending = *paCommittedPending;
