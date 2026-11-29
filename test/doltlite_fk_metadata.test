@@ -193,4 +193,69 @@ foreach key {INTEGER INT} {
   }
 }
 
+foreach refs {implicit explicit} {
+  set target [expr {$refs eq "explicit" ? "(id)" : ""}]
+  set expectedRefCols [expr {$refs eq "explicit" ? {["id"]} : {[""]}}]
+
+  reset_db
+  execsql "
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p$target);
+    INSERT INTO p VALUES(1);
+    SELECT dolt_commit('-Am', 'base');
+    PRAGMA foreign_keys=OFF;
+    DROP TABLE p;
+    PRAGMA foreign_keys=ON;
+  "
+  do_execsql_test fk-dropped-parent-empty-verify-$refs {
+    SELECT dolt_verify_constraints();
+    SELECT dolt_verify_constraints('--all');
+    SELECT count(*) FROM dolt_constraint_violations;
+  } {0 0 0}
+
+  reset_db
+  execsql "
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p$target);
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES(1, NULL);
+    SELECT dolt_commit('-Am', 'base');
+    PRAGMA foreign_keys=OFF;
+    DROP TABLE p;
+    PRAGMA foreign_keys=ON;
+  "
+  do_execsql_test fk-dropped-parent-null-verify-$refs {
+    SELECT dolt_verify_constraints();
+    SELECT dolt_verify_constraints('--all');
+    SELECT count(*) FROM dolt_constraint_violations;
+  } {0 0 0}
+
+  reset_db
+  execsql "
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p$target);
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES(1, 1), (2, NULL);
+    SELECT dolt_commit('-Am', 'base');
+    PRAGMA foreign_keys=OFF;
+    DROP TABLE p;
+    PRAGMA foreign_keys=ON;
+  "
+  do_execsql_test fk-dropped-parent-orphan-default-verify-$refs {
+    SELECT dolt_verify_constraints();
+    SELECT `table`, num_violations FROM dolt_constraint_violations;
+    SELECT violation_type, id, pid, json_valid(violation_info),
+           json_extract(violation_info, '$.ReferencedTable'),
+           json_extract(violation_info, '$.ReferencedColumns')
+      FROM dolt_constraint_violations_c;
+  } [list 1 c 1 {foreign key} 1 1 1 p $expectedRefCols]
+
+  do_execsql_test fk-dropped-parent-orphan-all-verify-$refs {
+    DELETE FROM dolt_constraint_violations_c;
+    SELECT dolt_verify_constraints('--all');
+    SELECT `table`, num_violations FROM dolt_constraint_violations;
+    SELECT violation_type, id, pid FROM dolt_constraint_violations_c;
+  } {1 c 1 {foreign key} 1 1}
+}
+
 finish_test

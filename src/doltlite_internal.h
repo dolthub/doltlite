@@ -1652,6 +1652,7 @@ int doltliteDetectConstraintViolationsFiltered(
   const char **azTables,
   int nTables,
   int bPersist,
+  int bAllowMissingParent,
   int *pnViolations,
   char **pzErr
 );
@@ -1810,7 +1811,8 @@ const sqlite3_module *doltliteConstraintViolationTableModule(void);
 /* nTables<=0 scans every user table. */
 int doltliteDetectMergeFkViolations(sqlite3 *db, const ProllyHash *pAncCatHash,
                                     char **pzErrMsg, int *pnFound,
-                                    const char **azTables, int nTables);
+                                    const char **azTables, int nTables,
+                                    int bAllowMissingParent);
 int doltliteDetectMergeUniqueViolations(sqlite3 *db, const ProllyHash *pAncCatHash,
                                         char **pzErrMsg, int *pnFound,
                                         const char **azTables, int nTables);

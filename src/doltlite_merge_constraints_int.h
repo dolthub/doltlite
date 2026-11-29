@@ -24,6 +24,7 @@ typedef struct MergeConstraintWalk MergeConstraintWalk;
 struct MergeConstraintWalk {
   char **pzErrMsg;
   int *pnFound;
+  int bAllowMissingParent;
 };
 
 void freeMergePkInfo(MergePkInfo *pPk);
