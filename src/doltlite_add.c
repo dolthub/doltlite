@@ -1178,7 +1178,9 @@ static int addStageNamedTables(
       }
     }
 
-    rc = doltliteResolveTableName(db, zTable, &iTable);
+    rc = (pLive && IsView(pLive))
+       ? SQLITE_ERROR
+       : doltliteResolveTableName(db, zTable, &iTable);
     if( rc!=SQLITE_OK ){
       int found = 0;
       Pgno iDroppedTable = 0;
@@ -1203,9 +1205,20 @@ static int addStageNamedTables(
         ** table with the same shape is not that delete. */
         if( pRenameMate && !bStageDrop ) continue;
       }
-      if( !found && findSchemaEntry(aStagedSchema, nStagedSchema, zTable) ){
+      if( !found
+       && doltliteSchemaEntryIsVtab(
+            findSchemaEntry(aStagedSchema, nStagedSchema, zTable)) ){
         /* Dropped vtab: staged schema row but no entry; master adoption stages removal. */
         found = 1;
+      }
+      if( !found ){
+        for(j=0; j<nTouched; j++){
+          if( sqlite3_stricmp(azTouched[j], zTable)==0 ){
+            found = 1;
+            break;
+          }
+        }
+        if( found ) continue;
       }
       if( found ){
         for(j=0; j<nStaged; ){
