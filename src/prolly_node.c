@@ -775,7 +775,7 @@ int prollyCompareKeys(
     return 0;
   }else{
     int n = nKey1 < nKey2 ? nKey1 : nKey2;
-    int c = memcmp(pKey1, pKey2, n);
+    int c = n>0 ? memcmp(pKey1, pKey2, n) : 0;
     if( c != 0 ) return c;
     if( nKey1 < nKey2 ) return -1;
     if( nKey1 > nKey2 ) return 1;
