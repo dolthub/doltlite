@@ -310,6 +310,64 @@ delete_unknown=400|400|0
 patch_refs=400|400|0
 get_bogus=404|404|0" "$result"
 
+echo "--- 0c. request line and chunk hash validation ---"
+reqline_hash=$("$DOLTLITE" "$TMP/srv/reqline.db" \
+  "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-Am','init');")
+result=$(python3 - "$SRV_PORT" "$reqline_hash" <<'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+chunk_hash = sys.argv[2].strip()
+assert len(chunk_hash) == 40, f"unexpected hash len: {chunk_hash!r}"
+
+def exchange(request):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while True:
+            try:
+                chunk = sock.recv(4096)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            response += chunk
+    head, _, body = response.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n", 1)[0].split(b" ", 2)[1].decode("ascii")
+    return status, len(body)
+
+cases = [
+    ("missing_version",
+     f"GET /reqline.db/chunk/{chunk_hash}\r\nHost: localhost\r\n\r\n"),
+    ("invalid_version",
+     "GET /reqline.db/refs HTTP/9.9\r\nHost: localhost\r\n\r\n"),
+    ("extra_spaces",
+     "GET /reqline.db/refs extra HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    ("trailing_hash",
+     f"GET /reqline.db/chunk/{chunk_hash}extra HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    ("valid_chunk",
+     f"GET /reqline.db/chunk/{chunk_hash} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    ("valid_http10",
+     f"GET /reqline.db/chunk/{chunk_hash} HTTP/1.0\r\nHost: localhost\r\n\r\n"),
+]
+for label, req in cases:
+    st, nbody = exchange(req.encode("ascii"))
+    if label.startswith("valid_"):
+        print(f"{label}={st}|{int(nbody > 0)}")
+    else:
+        print(f"{label}={st}")
+PY
+)
+check "malformed request lines and trailing chunk hash bytes rejected with 400" \
+"missing_version=400
+invalid_version=400
+extra_spaces=400
+trailing_hash=400
+valid_chunk=200|1
+valid_http10=200|1" "$result"
+
 cat >"$TMP/proxy.py" <<'PY'
 import re
 import socket

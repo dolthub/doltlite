@@ -444,29 +444,36 @@ static int parseRequestHeaders(
 
   p = aBuf;
   {
-    char *pSpace = strchr(p, ' ');
+    char *pLineEnd = strstr(aBuf, "\r\n");
+    char *pSpace;
     int len;
+    int nVer;
+    if( !pLineEnd ) return -1;
+
+    pSpace = (char*)memchr(p, ' ', (size_t)(pLineEnd - p));
     if( !pSpace ) return -1;
     len = (int)(pSpace - p);
-    if( len >= nMethodMax ) return -1;
+    if( len<=0 || len>=nMethodMax ) return -1;
     memcpy(zMethod, p, len);
     zMethod[len] = '\0';
     p = pSpace + 1;
-  }
-  {
-    char *pSpace = strchr(p, ' ');
-    int len;
+
+    pSpace = (char*)memchr(p, ' ', (size_t)(pLineEnd - p));
     if( !pSpace ) return -1;
     len = (int)(pSpace - p);
-    if( len >= nPathMax ) return -1;
+    if( len<=0 || len>=nPathMax ) return -1;
     memcpy(zPath, p, len);
     zPath[len] = '\0';
     p = pSpace + 1;
-  }
 
-  p = strstr(aBuf, "\r\n");
-  if( !p ) return -1;
-  p += 2;
+    nVer = (int)(pLineEnd - p);
+    if( nVer!=8
+     || (memcmp(p, "HTTP/1.1", 8)!=0 && memcmp(p, "HTTP/1.0", 8)!=0) ){
+      return -1;
+    }
+
+    p = pLineEnd + 2;
+  }
   while( p[0]!='\r' || p[1]!='\n' ){
     char *pEnd = strstr(p, "\r\n");
     char *pColon;
@@ -717,7 +724,7 @@ static void handleGetChunk(ChunkStore *pStore, DoltliteConn *fd, const char *zHe
   int nData = 0;
   int rc;
 
-  if( (int)strlen(zHexHash) < PROLLY_HASH_SIZE*2 ){
+  if( (int)strlen(zHexHash) != PROLLY_HASH_SIZE*2 ){
     sendBadRequest(fd);
     return;
   }
