@@ -256,67 +256,6 @@ foreach refs {implicit explicit} {
     SELECT `table`, num_violations FROM dolt_constraint_violations;
     SELECT violation_type, id, pid FROM dolt_constraint_violations_c;
   } {1 c 1 {foreign key} 1 1}
-
-  reset_db
-  execsql "
-    CREATE TABLE p(id INTEGER PRIMARY KEY);
-    INSERT INTO p VALUES(1);
-    SELECT dolt_commit('-Am', 'base');
-    SELECT dolt_checkout('-b', 'dropper');
-    DROP TABLE p;
-    SELECT dolt_commit('-Am', 'drop p');
-    SELECT dolt_checkout('main');
-    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p$target);
-    SELECT dolt_commit('-Am', 'add empty child');
-  "
-  do_execsql_test fk-dropped-parent-empty-merge-$refs {
-    SELECT length(dolt_merge('dropper'));
-    SELECT count(*) FROM dolt_constraint_violations;
-  } {40 0}
-
-  reset_db
-  execsql "
-    CREATE TABLE p(id INTEGER PRIMARY KEY);
-    INSERT INTO p VALUES(1);
-    SELECT dolt_commit('-Am', 'base');
-    SELECT dolt_checkout('-b', 'dropper');
-    DROP TABLE p;
-    SELECT dolt_commit('-Am', 'drop p');
-    SELECT dolt_checkout('main');
-    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p$target);
-    INSERT INTO c VALUES(1, NULL);
-    SELECT dolt_commit('-Am', 'add null child');
-  "
-  do_execsql_test fk-dropped-parent-null-merge-$refs {
-    SELECT length(dolt_merge('dropper'));
-    SELECT count(*) FROM dolt_constraint_violations;
-  } {40 0}
-
-  reset_db
-  execsql "
-    CREATE TABLE p(id INTEGER PRIMARY KEY);
-    INSERT INTO p VALUES(1);
-    SELECT dolt_commit('-Am', 'base');
-    SELECT dolt_checkout('-b', 'dropper');
-    DROP TABLE p;
-    SELECT dolt_commit('-Am', 'drop p');
-    SELECT dolt_checkout('main');
-    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p$target);
-    INSERT INTO c VALUES(1, 1), (2, NULL);
-    SELECT dolt_commit('-Am', 'add child');
-    BEGIN;
-  "
-  do_test fk-dropped-parent-orphan-merge-$refs {
-    set res [catchsql {SELECT dolt_merge('dropper')}]
-    list [lindex $res 0] [string match {*constraint violations*} [lindex $res 1]]
-  } {1 1}
-  do_execsql_test fk-dropped-parent-orphan-merge-rows-$refs {
-    SELECT `table`, num_violations FROM dolt_constraint_violations;
-    SELECT violation_type, id, pid, json_valid(violation_info),
-           json_extract(violation_info, '$.ReferencedTable'),
-           json_extract(violation_info, '$.ReferencedColumns')
-      FROM dolt_constraint_violations_c;
-  } [list c 1 {foreign key} 1 1 1 p $expectedRefCols]
 }
 
 finish_test

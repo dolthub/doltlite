@@ -462,7 +462,7 @@ static void doltVerifyConstraintsFunc(
   }
 
   rc = doltliteDetectConstraintViolationsFiltered(
-      db, pDetectAnc, azScan, nScan, !bOutputOnly, &nViolations, &zDetectErr);
+      db, pDetectAnc, azScan, nScan, !bOutputOnly, 1, &nViolations, &zDetectErr);
   if( !bOutputOnly ){
     int erc = doltliteConstraintViolationBatchEnd(db, rc==SQLITE_OK);
     if( rc==SQLITE_OK ) rc = erc;

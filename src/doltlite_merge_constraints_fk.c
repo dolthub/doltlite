@@ -755,8 +755,13 @@ static int fkCheckSpec(
     FkSchemaConflict conflict = {zTable, 0};
     rc = doltliteForEachConflict(db, fkFindSchemaConflict, &conflict);
     if( rc!=SQLITE_OK || conflict.found ) return rc;
-    if( parentChanged ) keysKept = 0;
-  }else{
+    if( pWalk->bAllowMissingParent ){
+      if( parentChanged ) keysKept = 0;
+    }else{
+      bParentMissing = 0;
+    }
+  }
+  if( !bParentMissing ){
     rc = backfillParentPk(db, zParent, azTo, nCol);
     if( rc!=SQLITE_OK ) return rc;
     if( parentChanged ){
@@ -901,11 +906,13 @@ int doltliteDetectMergeFkViolations(
   char **pzErrMsg,
   int *pnFound,
   const char **azTables,
-  int nTables
+  int nTables,
+  int bAllowMissingParent
 ){
   MergeConstraintWalk walk;
   walk.pnFound = pnFound;
   walk.pzErrMsg = pzErrMsg;
+  walk.bAllowMissingParent = bAllowMissingParent;
   if( pnFound ) *pnFound = 0;
   return walkMergeUserTables(db, pAncCatHash, pzErrMsg, azTables, nTables,
                              0, 0, fkWalkTable, &walk);

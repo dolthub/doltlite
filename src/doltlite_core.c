@@ -1353,7 +1353,7 @@ int doltliteDetectConstraintViolationsInTxn(
     if( vrc!=SQLITE_OK ) return doltliteMergeAutocommitTxnEnd(db, bOwnTxn, vrc);
   }
   vrc = doltliteDetectConstraintViolationsFiltered(
-      db, pAncCat, 0, 0, 1, pnViolations, pzErr);
+      db, pAncCat, 0, 0, 1, 0, pnViolations, pzErr);
   if( bOwnTxn ) vrc = doltliteMergeAutocommitTxnEnd(db, 1, vrc);
   return vrc;
 }
@@ -1406,6 +1406,7 @@ int doltliteDetectConstraintViolationsFiltered(
   const char **azTables,
   int nTables,
   int bPersist,
+  int bAllowMissingParent,
   int *pnViolations,
   char **pzErr
 ){
@@ -1467,7 +1468,8 @@ int doltliteDetectConstraintViolationsFiltered(
   if( rc==SQLITE_OK ){
     rc = doltliteDetectMergeFkViolations(db, pAncCatHash,
                                          &zDetectErrMsg, &nViolations,
-                                         azTables, nTables);
+                                         azTables, nTables,
+                                         bAllowMissingParent);
   }
   if( rc==SQLITE_OK ){
     rc = doltliteDetectMergeUniqueViolations(db, pAncCatHash,
