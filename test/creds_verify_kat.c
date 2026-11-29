@@ -292,6 +292,14 @@ int main(int argc, char **argv) {
   }
   check("tampered signature rejected",
         doltliteCredsVerifyBearer(tampered, AUD, authDir, MID, NULL) != 0);
+  {
+    size_t n = strlen(jwt);
+    strcpy(tampered, jwt);
+    /* Flip a trailing non-canonical padding bit of the 64-byte Ed25519 signature ('Q' -> 'R'). */
+    tampered[n - 1] = 'R';
+    check("non-canonical trailing signature bits rejected",
+          doltliteCredsVerifyBearer(tampered, AUD, authDir, MID, NULL) != 0);
+  }
 
   {
     char *otherKid = (char *)malloc(strlen(kid) + 1);

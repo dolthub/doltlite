@@ -1704,7 +1704,8 @@ static int httpValidUrlComponent(const char *z, int n){
   int i;
   for(i=0; i<n; i++){
     unsigned char c = (unsigned char)z[i];
-    if( c <= 0x20 || c == 0x7f || c == '?' || c == '#' ){
+    if( c <= 0x20 || c == 0x7f || c == '?' || c == '#' ||
+        c == '"' || c == '\\' ){
       return 0;
     }
   }

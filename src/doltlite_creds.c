@@ -101,9 +101,13 @@ static const char B64URL_ALPHABET[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 char *doltliteBase64UrlEncode(const unsigned char *in, size_t inlen) {
-  size_t outlen = ((inlen + 2) / 3) * 4;
-  char *out = (char *)sqlite3_malloc(outlen + 1);
+  size_t outlen;
+  char *out;
   size_t i = 0, o = 0;
+
+  if (inlen > (((size_t)0x7fffffff - 1) / 4) * 3) return NULL;
+  outlen = ((inlen + 2) / 3) * 4;
+  out = (char *)sqlite3_malloc((int)(outlen + 1));
 
   if (!out) return NULL;
   while (i + 3 <= inlen) {
@@ -148,8 +152,9 @@ int doltliteBase64UrlDecode(const char *in, unsigned char **out, size_t *outlen)
   int nbits = 0;
 
   if (inlen % 4 == 1) return 1;
+  if (inlen / 4 > ((size_t)0x7fffffff - 3) / 3) return 1;
   cap = inlen / 4 * 3 + 3;
-  buf = (unsigned char *)sqlite3_malloc(cap ? cap : 1);
+  buf = (unsigned char *)sqlite3_malloc((int)cap);
   if (!buf) return 1;
 
   for (i = 0; i < inlen; i++) {
@@ -181,6 +186,10 @@ int doltliteBase64UrlDecode(const char *in, unsigned char **out, size_t *outlen)
       nbits -= 8;
       buf[o++] = (unsigned char)((acc >> nbits) & 0xff);
     }
+  }
+  if (nbits > 0 && (acc & ((1u << nbits) - 1)) != 0) {
+    sqlite3_free(buf);
+    return 1;
   }
   *out = buf;
   *outlen = o;
@@ -273,23 +282,35 @@ int doltliteCredsBearerTokenAt(const DoltliteCreds *c, const char *audience,
   char *h64 = NULL, *c64 = NULL, *sig64 = NULL, *input = NULL, *token = NULL;
   unsigned char sig[DOLTLITE_SIG_LEN];
   int rc = 1;
-  size_t hn, cn, need;
+  size_t kidLen, audLen, hn, cn, h64Len, c64Len, inLen, s64Len, need;
+  const unsigned char *p;
 
   if( !c || !audience || !audience[0] || !jwtOut ) return 1;
   *jwtOut = 0;
 
+  for (p = (const unsigned char *)audience; *p; p++) {
+    if (*p < 0x20 || *p == 0x7f || *p == '"' || *p == '\\') {
+      return 1;
+    }
+  }
+
   kid = doltliteCredsKid(c);
   if (!kid) goto done;
 
-  hn = strlen(kid) + 96;
-  header = (char *)sqlite3_malloc(hn);
+  kidLen = strlen(kid);
+  audLen = strlen(audience);
+  if (kidLen > (size_t)0x7fffffff - 164) goto done;
+  if (audLen > (size_t)0x7fffffff - kidLen - 164) goto done;
+
+  hn = kidLen + 96;
+  header = (char *)sqlite3_malloc((int)hn);
   if (!header) goto done;
   snprintf(header, hn,
            "{\"alg\":\"EdDSA\",\"kid\":\"%s\",\"dolt_token_version\":\"%s\"}",
            kid, JWT_TOKEN_VERSION);
 
-  cn = strlen(kid) + strlen(audience) + 164;
-  claims = (char *)sqlite3_malloc(cn);
+  cn = kidLen + audLen + 164;
+  claims = (char *)sqlite3_malloc((int)cn);
   if (!claims) goto done;
   snprintf(claims, cn,
            "{\"iss\":\"%s\",\"sub\":\"%s%s\",\"aud\":[\"%s\"],\"iat\":%ld,\"exp\":%ld}",
@@ -300,8 +321,14 @@ int doltliteCredsBearerTokenAt(const DoltliteCreds *c, const char *audience,
   c64 = b64urlRaw((const unsigned char *)claims, strlen(claims));
   if (!h64 || !c64) goto done;
 
-  need = strlen(h64) + 1 + strlen(c64) + 1;
-  input = (char *)sqlite3_malloc(need);
+  h64Len = strlen(h64);
+  c64Len = strlen(c64);
+  if (h64Len > (size_t)0x7fffffff - 2 ||
+      c64Len > (size_t)0x7fffffff - 2 - h64Len) {
+    goto done;
+  }
+  need = h64Len + 1 + c64Len + 1;
+  input = (char *)sqlite3_malloc((int)need);
   if (!input) goto done;
   snprintf(input, need, "%s.%s", h64, c64);
 
@@ -309,8 +336,14 @@ int doltliteCredsBearerTokenAt(const DoltliteCreds *c, const char *audience,
   sig64 = b64urlRaw(sig, sizeof(sig));
   if (!sig64) goto done;
 
-  need = strlen(input) + 1 + strlen(sig64) + 1;
-  token = (char *)sqlite3_malloc(need);
+  inLen = strlen(input);
+  s64Len = strlen(sig64);
+  if (inLen > (size_t)0x7fffffff - 2 ||
+      s64Len > (size_t)0x7fffffff - 2 - inLen) {
+    goto done;
+  }
+  need = inLen + 1 + s64Len + 1;
+  token = (char *)sqlite3_malloc((int)need);
   if (!token) goto done;
   snprintf(token, need, "%s.%s", input, sig64);
 
@@ -1137,25 +1170,38 @@ static int credsFileContainsPrivateJwk(const char *dir, const char *name) {
   char *path = NULL;
   FILE *f = NULL;
   char *json = NULL;
-  size_t pathLen;
+  size_t dirLen, nameLen, pathLen;
   long sz = 0;
-  int found = 0;
+  int found = 1;
 #ifdef _WIN32
   DWORD attrs;
 #else
   struct stat st;
 #endif
 
-  pathLen = strlen(dir) + strlen(name) + 2;
-  path = (char *)sqlite3_malloc(pathLen);
-  if (!path) return 0;
+  dirLen = strlen(dir);
+  nameLen = strlen(name);
+  if (dirLen > (size_t)0x7fffffff - 2 ||
+      nameLen > (size_t)0x7fffffff - 2 - dirLen) {
+    return 1;
+  }
+  pathLen = dirLen + nameLen + 2;
+  path = (char *)sqlite3_malloc((int)pathLen);
+  if (!path) return 1;
   snprintf(path, pathLen, "%s/%s", dir, name);
 #ifdef _WIN32
   attrs = GetFileAttributesA(path);
-  if (attrs == INVALID_FILE_ATTRIBUTES ||
-      (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) goto done;
+  if (attrs == INVALID_FILE_ATTRIBUTES) goto done;
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    found = 0;
+    goto done;
+  }
 #else
-  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) goto done;
+  if (stat(path, &st) != 0) goto done;
+  if (!S_ISREG(st.st_mode)) {
+    found = 0;
+    goto done;
+  }
 #endif
   f = fopen(path, "rb");
   if (!f) goto done;
@@ -1163,7 +1209,7 @@ static int credsFileContainsPrivateJwk(const char *dir, const char *name) {
   sz = ftell(f);
   if (sz < 0 || sz > 1 << 20) goto done;
   if (fseek(f, 0, SEEK_SET) != 0) goto done;
-  json = (char *)sqlite3_malloc((size_t)sz + 1);
+  json = (char *)sqlite3_malloc((int)sz + 1);
   if (!json) goto done;
   if (fread(json, 1, (size_t)sz, f) != (size_t)sz) goto done;
   json[sz] = '\0';

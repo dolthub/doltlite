@@ -5,6 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 void sqlite3_free(void*);
 extern int sqlite3_alloc_stub_fail_after;
@@ -309,7 +315,14 @@ int main(int argc, char **argv) {
       "AAAA====",
       "=",
       "==",
-      "==="
+      "===",
+      "AB",
+      "AB==",
+      "AR",
+      "AQJ",
+      "AQJ=",
+      "AQK",
+      "AQL"
     };
     size_t k;
     for (k = 0; k < sizeof(validCases) / sizeof(validCases[0]); k++) {
@@ -411,6 +424,31 @@ int main(int argc, char **argv) {
                doltliteCredsBearerTokenAt(c, NULL, 1700000000L, &jwt) != 0);
     check_bool("empty audience rejected at mint",
                doltliteCredsBearerTokenAt(c, "", 1700000000L, &jwt) != 0);
+    {
+      static const struct {
+        const char *name;
+        const char *aud;
+      } badAudiences[] = {
+        { "audience with quote rejected at mint",
+          "example.com\",\"admin\":true,\"x\":\"" },
+        { "audience with backslash rejected at mint", "example.com\\foo" },
+        { "audience with LF rejected at mint", "example.com\nfoo" },
+        { "audience with CR rejected at mint", "example.com\rfoo" },
+        { "audience with NUL-adjacent ctrl 0x01 rejected at mint",
+          "example.com\x01" "foo" },
+        { "audience with DEL 0x7f rejected at mint", "example.com\x7f" "foo" }
+      };
+      size_t k;
+      for (k = 0; k < sizeof(badAudiences) / sizeof(badAudiences[0]); k++) {
+        jwt = NULL;
+        check_bool(badAudiences[k].name,
+                   doltliteCredsBearerTokenAt(c, badAudiences[k].aud,
+                                              1700000000L, &jwt) != 0 &&
+                   jwt == NULL);
+        sqlite3_free(jwt);
+        jwt = NULL;
+      }
+    }
     if (doltliteCredsBearerTokenAt(c, AUD, 1700000000L, &jwt) != 0 || !jwt) {
       failures++;
       printf("  FAIL  bearer token build\n");
@@ -436,6 +474,22 @@ int main(int argc, char **argv) {
                                     (const unsigned char *)jwt,
                                     (size_t)(d2 - jwt),
                                     pub) == 1);
+        }
+        {
+          size_t s64Len = strlen(d2 + 1);
+          char *mutSig = (char *)malloc(s64Len + 1);
+          unsigned char *mutDec = NULL;
+          size_t mutLen = 0;
+          if (mutSig) {
+            memcpy(mutSig, d2 + 1, s64Len + 1);
+            /* GOLDEN_JWT signature ends in 'Q' (0b010000); 'R' (0b010001) sets a non-zero trailing bit. */
+            mutSig[s64Len - 1] = 'R';
+            check_bool("mutated Ed25519 JWT signature with non-zero trailing bits rejected",
+                       doltliteBase64UrlDecode(mutSig, &mutDec, &mutLen) != 0 &&
+                       mutDec == NULL);
+            sqlite3_free(mutDec);
+            free(mutSig);
+          }
         }
         free(hdr);
         free(cls);
@@ -796,6 +850,66 @@ int main(int argc, char **argv) {
     free(savedUserProfile);
     free(savedAppData);
 #endif
+  }
+
+  {
+    const char *dir = (argc > 1) ? argv[1] : NULL;
+    if (dir) {
+      size_t baseLen = strlen(dir);
+      char *authDir = (char *)malloc(baseLen + 32);
+      char *subDir = (char *)malloc(baseLen + 48);
+      char *notePath = (char *)malloc(baseLen + 48);
+      char *bigPath = (char *)malloc(baseLen + 48);
+      if (authDir && subDir && notePath && bigPath) {
+        FILE *f;
+        size_t bigSize = (1u << 20) + 1;
+        unsigned char *zeros = (unsigned char *)calloc(1, bigSize);
+        snprintf(authDir, baseLen + 32, "%s/authdir_validate", dir);
+        snprintf(subDir, baseLen + 48, "%s/subdir", authDir);
+        snprintf(notePath, baseLen + 48, "%s/readme.txt", authDir);
+        snprintf(bigPath, baseLen + 48, "%s/oversized.dat", authDir);
+
+        check_bool("save public key into authdir_validate",
+                   doltliteCredsSavePublic(c, authDir) == 0);
+#ifdef _WIN32
+        _mkdir(subDir);
+#else
+        mkdir(subDir, 0700);
+#endif
+        check_bool("write small non-jwk file in authdir_validate",
+                   writeBytes(notePath, "hello\n", 6));
+        check_bool("validateAuthDir succeeds on normal directory and public key",
+                   doltliteCredsValidateAuthDir(authDir) == 0);
+
+        if (zeros) {
+          memset(zeros, 'A', bigSize);
+          f = fopen(bigPath, "wb");
+          if (f) {
+            check_bool("write >1 MiB non-jwk file in authdir_validate",
+                       fwrite(zeros, 1, bigSize, f) == bigSize);
+            fclose(f);
+          }
+          free(zeros);
+        }
+        check_bool("validateAuthDir fails closed on >1 MiB non-jwk file",
+                   doltliteCredsValidateAuthDir(authDir) != 0);
+
+        remove(bigPath);
+        check_bool("validateAuthDir succeeds again after removing oversized file",
+                   doltliteCredsValidateAuthDir(authDir) == 0);
+
+        remove(notePath);
+#ifdef _WIN32
+        _rmdir(subDir);
+#else
+        rmdir(subDir);
+#endif
+      }
+      free(authDir);
+      free(subDir);
+      free(notePath);
+      free(bigPath);
+    }
   }
 
   doltliteCredsFree(c);
