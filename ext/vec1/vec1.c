@@ -5240,6 +5240,7 @@ static void vec1TrainFinal(sqlite3_context *pCtx){
     vec1ResultErrorF(pCtx,
         "too few training vectors (have 0, require more than that)"
     );
+    p->rc = SQLITE_ERROR;
     goto train_final_out;
   }
   if( p->nBucket || bPQ ){
@@ -5250,6 +5251,7 @@ static void vec1TrainFinal(sqlite3_context *pCtx){
           "too few training vectors (require %d, have %d)",
           nReq, p->tv.nVec
       );
+      p->rc = SQLITE_ERROR;
       goto train_final_out;
     }
   }
@@ -12266,6 +12268,7 @@ static int vec1RenameMethod(sqlite3_vtab *pVtab, const char *zNew){
 
 static int vec1RollbackMethod(sqlite3_vtab *pVtab){
   Vec1Tab *pTab = (Vec1Tab*)pVtab;
+  vec1UnloadConfig(pTab);
   vec1UnloadModel(pTab);
   return vec1FinishWriter(pTab, 1);
 }
@@ -12404,6 +12407,7 @@ static int vec1IntegrityMetaValue(
 ** (fTol * max(f1, f2)). Or false if they differ by more than this.
 */
 static int vec1FloatWithinTolerance(float f1, float f2, float fTol){
+  if( f1==f2 ) return 1;
   if( f1==0.0 || f2==0.0 ) return 0;
   if( f2>f1 ){
     if( ((f2-f1) / f2) > fTol ) return 0;
@@ -12595,7 +12599,10 @@ static int vec1IntegrityMethod(
 
   UNUSED_PARAMETER2(mFlags, zSchema);
 
-  rc = vec1LoadConfig(pTab);
+  rc = vec1FinishWriter(pTab, 0);
+  if( rc==SQLITE_OK ){
+    rc = vec1LoadConfig(pTab);
+  }
   if( rc==SQLITE_OK && (pTab->mod.hdr.flags & VEC1_MODEL_INDEX) ){
     int bFlat = vec1ModelIsFlat(&pTab->mod);
     Vec1Model *pMod = &pTab->mod;

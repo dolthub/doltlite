@@ -362,5 +362,58 @@ do_execsql_test 10.3 {
   ) > 0 FROM data;
 } {1}
 
+#-------------------------------------------------------------------------
+# Failed training (0 vectors or fewer than required) must not invoke the
+# profile callback.
+#
+reset_db
+vec1_load db
+
+set ::profile_calls 0
+proc count_profile {args} {
+  incr ::profile_calls
+}
+db func count_profile count_profile
+
+do_execsql_test 11.0 {
+  CREATE TABLE empty_vecs(v);
+  CREATE TABLE few_vecs(v);
+  WITH s(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<12
+  ) INSERT INTO few_vecs SELECT random_vector(16) FROM s;
+}
+
+do_test 11.1 {
+  set ::profile_calls 0
+  set res [catchsql {
+    SELECT vec1_train(v, '{nbucket: 4, profile: "count_profile"}') FROM empty_vecs
+  }]
+  list $res $::profile_calls
+} {{1 {too few training vectors (have 0, require more than that)}} 0}
+
+do_test 11.2 {
+  set ::profile_calls 0
+  set res [catchsql {
+    SELECT vec1_train(v, '{quantizer: "pq", profile: "count_profile"}') FROM few_vecs
+  }]
+  list $res $::profile_calls
+} {{1 {too few training vectors (require 512, have 12)}} 0}
+
+do_test 11.3 {
+  set ::profile_calls 0
+  set res [catchsql {
+    SELECT vec1_train(v, '{nbucket: 4, profile: "count_profile"}') FROM few_vecs
+  }]
+  list $res $::profile_calls
+} {{1 {too few training vectors (require 16, have 12)}} 0}
+
+do_test 11.4 {
+  set ::profile_calls 0
+  set len [db one {
+    SELECT length(vec1_train(v, '{nbucket: 2, profile: "count_profile"}')) FROM few_vecs
+  }]
+  list [expr {$len > 0}] [expr {$::profile_calls > 0}]
+} {1 1}
+
 finish_test
 
