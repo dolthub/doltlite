@@ -174,4 +174,51 @@ DROP VIEW vv; CREATE TABLE vv(q); SELECT dolt_add('.');" \
   "SELECT dolt_reset('dolt_schemas');" \
   "cannot stage view 'vv': name conflicts with table 'vv' in staged schema; stage both changes together"
 
+DB7=/tmp/test_schemas_add_non_table_$$.db
+rm -f "$DB7"
+echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT);
+CREATE INDEX idx1 ON t(x);
+CREATE VIEW v1 AS SELECT id FROM t;
+CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END;
+CREATE VIRTUAL TABLE vt1 USING fts5(body);
+INSERT INTO vt1 VALUES('hello');
+SELECT dolt_commit('-Am','base');" | $DOLTLITE "$DB7" > /dev/null 2>&1
+
+run_test "add_live_view_rejected" \
+  "SELECT dolt_add('v1');" \
+  "Error near line 1: table not found: v1" "$DB7"
+run_test "add_live_trigger_rejected" \
+  "SELECT dolt_add('tr1');" \
+  "Error near line 1: table not found: tr1" "$DB7"
+run_test "add_live_index_rejected" \
+  "SELECT dolt_add('idx1');" \
+  "Error near line 1: table not found: idx1" "$DB7"
+
+echo "CREATE VIEW v_new AS SELECT 1;
+DROP VIEW v1;
+DROP TRIGGER tr1;
+DROP INDEX idx1;
+DROP TABLE vt1;" | $DOLTLITE "$DB7" > /dev/null 2>&1
+
+run_test "add_new_view_rejected" \
+  "SELECT dolt_add('v_new');" \
+  "Error near line 1: table not found: v_new" "$DB7"
+run_test "add_dropped_view_rejected" \
+  "SELECT dolt_add('v1');" \
+  "Error near line 1: table not found: v1" "$DB7"
+run_test "add_dropped_trigger_rejected" \
+  "SELECT dolt_add('tr1');" \
+  "Error near line 1: table not found: tr1" "$DB7"
+run_test "add_dropped_index_rejected" \
+  "SELECT dolt_add('idx1');" \
+  "Error near line 1: table not found: idx1" "$DB7"
+run_test "add_dropped_vtab_succeeds" \
+  "SELECT dolt_add('vt1');
+   SELECT dolt_commit('-m','drop vtab') IS NOT NULL;
+   SELECT count(*) FROM sqlite_master WHERE name='vt1' OR name LIKE 'vt1_%';" \
+  "0
+1
+0" "$DB7"
+rm -f "$DB7"
+
 dltest_finish
