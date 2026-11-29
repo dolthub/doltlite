@@ -94,7 +94,9 @@ static int logHeightMapPut(LogHeightMap *p, const ProllyHash *pHash, i64 val){
 }
 
 /* height(c) = 1 + max(height(parents)), matching Dolt's commit_order. Walked
-** iteratively: a deep history must not consume the C stack. */
+** iteratively: a deep history must not consume the C stack. Pushing at most
+** one unsettled parent per step keeps aStack a single active DFS path, so any
+** unsettled parent already in pushed indicates a cycle in the commit graph. */
 static int logCommitHeight(
   sqlite3 *db,
   LogHeightMap *pMap,
@@ -102,27 +104,33 @@ static int logCommitHeight(
   i64 *pOut
 ){
   ProllyHash *aStack = 0;
+  ProllyHashSet pushed;
   int nStack = 0, nAlloc = 0;
+  int pushedInit = 0;
   int rc = SQLITE_OK;
 
   if( logHeightMapFind(pMap, pHash, pOut) ) return SQLITE_OK;
+  rc = prollyHashSetInit(&pushed, 16);
+  if( rc!=SQLITE_OK ) return rc;
+  pushedInit = 1;
   aStack = sqlite3_malloc64(16 * sizeof(ProllyHash));
-  if( !aStack ) return SQLITE_NOMEM;
+  if( !aStack ){
+    rc = SQLITE_NOMEM;
+    goto done;
+  }
   nAlloc = 16;
+  rc = prollyHashSetAdd(&pushed, pHash);
+  if( rc!=SQLITE_OK ) goto done;
   aStack[nStack++] = *pHash;
 
   while( nStack>0 ){
     ProllyHash cur = aStack[nStack-1];
+    ProllyHash nextParent;
     DoltliteCommit commit;
     i64 best = 0;
-    int nPending = 0;
+    int hasNext = 0;
     int i, nParent;
-    i64 ignored;
 
-    if( logHeightMapFind(pMap, &cur, &ignored) ){
-      nStack--;
-      continue;
-    }
     memset(&commit, 0, sizeof(commit));
     rc = doltliteLoadCommit(db, &cur, &commit);
     if( rc!=SQLITE_OK ){
@@ -138,7 +146,18 @@ static int logCommitHeight(
         if( h>best ) best = h;
         continue;
       }
-      if( nStack+nPending >= nAlloc ){
+      if( prollyHashSetContains(&pushed, pParent) ){
+        rc = SQLITE_CORRUPT;
+        break;
+      }
+      nextParent = *pParent;
+      hasNext = 1;
+      break;
+    }
+    doltliteCommitClear(&commit);
+    if( rc!=SQLITE_OK ) break;
+    if( hasNext ){
+      if( nStack >= nAlloc ){
         i64 nNew = (i64)nAlloc * 2;
         ProllyHash *tmp;
         if( nNew > (i64)0x7fffffff/(i64)sizeof(ProllyHash) ){
@@ -150,13 +169,9 @@ static int logCommitHeight(
         aStack = tmp;
         nAlloc = (int)nNew;
       }
-      aStack[nStack + nPending] = *pParent;
-      nPending++;
-    }
-    doltliteCommitClear(&commit);
-    if( rc!=SQLITE_OK ) break;
-    if( nPending>0 ){
-      nStack += nPending;
+      rc = prollyHashSetAdd(&pushed, &nextParent);
+      if( rc!=SQLITE_OK ) break;
+      aStack[nStack++] = nextParent;
       continue;
     }
     rc = logHeightMapPut(pMap, &cur, best + 1);
@@ -164,6 +179,8 @@ static int logCommitHeight(
     nStack--;
   }
 
+done:
+  if( pushedInit ) prollyHashSetFree(&pushed);
   sqlite3_free(aStack);
   if( rc!=SQLITE_OK ) return rc;
   if( !logHeightMapFind(pMap, pHash, pOut) ) return SQLITE_CORRUPT;
