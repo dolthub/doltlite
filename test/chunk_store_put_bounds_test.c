@@ -682,6 +682,423 @@ static void testVerifyStoredHitsSwept(void){
   remove(zLock);
 }
 
+/* Minimal VFS wrapper for #5904: arms SQLITE_FCNTL_HAS_MOVED right after
+** csReloadFromDisk reopens the main DB file so csFileHasMovedNoFault fires
+** immediately after chunkStoreLockAndRefresh reloads disk refs. */
+typedef struct MovedVfsFile MovedVfsFile;
+struct MovedVfsFile {
+  sqlite3_file base;
+  sqlite3_file *pReal;
+};
+
+static sqlite3_vfs *gRealVfs = 0;
+static int gMovedArmOnMainOpen = 0;
+static int gMovedArmed = 0;
+
+static int movedClose(sqlite3_file *pFile){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xClose(p->pReal);
+}
+static int movedRead(sqlite3_file *pFile, void *zBuf, int iAmt, sqlite3_int64 iOfst){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xRead(p->pReal, zBuf, iAmt, iOfst);
+}
+static int movedWrite(sqlite3_file *pFile, const void *zBuf, int iAmt, sqlite3_int64 iOfst){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xWrite(p->pReal, zBuf, iAmt, iOfst);
+}
+static int movedTruncate(sqlite3_file *pFile, sqlite3_int64 size){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xTruncate(p->pReal, size);
+}
+static int movedSync(sqlite3_file *pFile, int flags){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xSync(p->pReal, flags);
+}
+static int movedFileSize(sqlite3_file *pFile, sqlite3_int64 *pSize){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xFileSize(p->pReal, pSize);
+}
+static int movedLock(sqlite3_file *pFile, int eLock){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xLock(p->pReal, eLock);
+}
+static int movedUnlock(sqlite3_file *pFile, int eLock){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xUnlock(p->pReal, eLock);
+}
+static int movedCheckReservedLock(sqlite3_file *pFile, int *pResOut){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xCheckReservedLock(p->pReal, pResOut);
+}
+static int movedFileControl(sqlite3_file *pFile, int op, void *pArg){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  if( op==SQLITE_FCNTL_HAS_MOVED && gMovedArmed ){
+    *(int*)pArg = 1;
+    return SQLITE_OK;
+  }
+  return p->pReal->pMethods->xFileControl(p->pReal, op, pArg);
+}
+static int movedSectorSize(sqlite3_file *pFile){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xSectorSize(p->pReal);
+}
+static int movedDeviceCharacteristics(sqlite3_file *pFile){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  return p->pReal->pMethods->xDeviceCharacteristics(p->pReal);
+}
+
+static const sqlite3_io_methods gMovedIoMethods = {
+  1, movedClose, movedRead, movedWrite, movedTruncate, movedSync,
+  movedFileSize, movedLock, movedUnlock, movedCheckReservedLock,
+  movedFileControl, movedSectorSize, movedDeviceCharacteristics,
+  0, 0, 0, 0, 0, 0
+};
+
+static int movedOpen(
+  sqlite3_vfs *pVfs,
+  const char *zName,
+  sqlite3_file *pFile,
+  int flags,
+  int *pOutFlags
+){
+  MovedVfsFile *p = (MovedVfsFile*)pFile;
+  int rc;
+  (void)pVfs;
+  p->pReal = (sqlite3_file*)((u8*)p + sizeof(MovedVfsFile));
+  rc = gRealVfs->xOpen(gRealVfs, zName, p->pReal, flags, pOutFlags);
+  if( rc==SQLITE_OK ){
+    p->base.pMethods = &gMovedIoMethods;
+    if( gMovedArmOnMainOpen && (flags & SQLITE_OPEN_MAIN_DB) ){
+      gMovedArmOnMainOpen = 0;
+      gMovedArmed = 1;
+    }
+  }
+  return rc;
+}
+static int movedDelete(sqlite3_vfs *pVfs, const char *zName, int syncDir){
+  (void)pVfs;
+  return gRealVfs->xDelete(gRealVfs, zName, syncDir);
+}
+static int movedAccess(sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOut){
+  (void)pVfs;
+  return gRealVfs->xAccess(gRealVfs, zName, flags, pResOut);
+}
+static int movedFullPathname(sqlite3_vfs *pVfs, const char *zName, int nOut, char *zOut){
+  (void)pVfs;
+  return gRealVfs->xFullPathname(gRealVfs, zName, nOut, zOut);
+}
+
+/* Regression test for #5904: when preserveRefs is true and
+** chunkStoreLockAndRefresh reloads disk refs before csFileHasMovedNoFault
+** fails the commit, csCommitWithBusyHandler must free the reloaded ref
+** allocations and restore cs->refs.committedRefsHash to baseRefsHash. */
+static void testCommitMovedRestoresCommittedRefsHash(void){
+  ChunkStore cs1, cs2;
+  ProllyHash h1, h2, h3, baseRefsHash, localRefsHash;
+  sqlite3_vfs movedVfs;
+  sqlite3_int64 memBaseline;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_commit_moved_refs.db";
+  char zLock[528];
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zPath);
+  remove(zLock);
+
+  gRealVfs = sqlite3_vfs_find(0);
+  check("c5904_find_vfs", gRealVfs!=0);
+  if( !gRealVfs ) return;
+  memset(&movedVfs, 0, sizeof(movedVfs));
+  movedVfs.iVersion = 1;
+  movedVfs.szOsFile = (int)sizeof(MovedVfsFile) + gRealVfs->szOsFile;
+  movedVfs.mxPathname = gRealVfs->mxPathname;
+  movedVfs.zName = "moved_commit_vfs";
+  movedVfs.xOpen = movedOpen;
+  movedVfs.xDelete = movedDelete;
+  movedVfs.xAccess = movedAccess;
+  movedVfs.xFullPathname = movedFullPathname;
+  rc = sqlite3_vfs_register(&movedVfs, 0);
+  check("c5904_reg_vfs", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  memBaseline = sqlite3_memory_used();
+  gMovedArmOnMainOpen = 0;
+  gMovedArmed = 0;
+
+  memset(&cs1, 0, sizeof(cs1));
+  memset(&cs2, 0, sizeof(cs2));
+  memset(&h1, 0x11, sizeof(h1));
+  memset(&h2, 0x22, sizeof(h2));
+  memset(&h3, 0x33, sizeof(h3));
+
+  rc = chunkStoreOpen(&cs1, &movedVfs, zPath,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("c5904_open1", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){
+    sqlite3_vfs_unregister(&movedVfs);
+    return;
+  }
+
+  rc = chunkStoreAddBranch(&cs1, "main", &h1);
+  check("c5904_add_main", rc==SQLITE_OK);
+  rc = chunkStoreSerializeRefs(&cs1);
+  check("c5904_ser_main", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs1);
+  check("c5904_commit_main", rc==SQLITE_OK);
+  baseRefsHash = cs1.refs.committedRefsHash;
+
+  /* Peer handle commits a new branch so disk refs advance beyond baseRefsHash. */
+  rc = chunkStoreOpen(&cs2, 0, zPath, SQLITE_OPEN_READWRITE);
+  check("c5904_open2", rc==SQLITE_OK);
+  rc = chunkStoreAddBranch(&cs2, "peer_branch", &h2);
+  check("c5904_add_peer", rc==SQLITE_OK);
+  rc = chunkStoreSerializeRefs(&cs2);
+  check("c5904_ser_peer", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs2);
+  check("c5904_commit_peer", rc==SQLITE_OK);
+  chunkStoreClose(&cs2);
+
+  /* Mutate local refs on cs1 so preserveRefs is true. */
+  rc = chunkStoreAddBranch(&cs1, "local_br", &h3);
+  check("c5904_add_local", rc==SQLITE_OK);
+  rc = chunkStoreSerializeRefs(&cs1);
+  check("c5904_ser_local", rc==SQLITE_OK);
+  localRefsHash = cs1.refs.refsHash;
+  check("c5904_refs_dirty",
+        prollyHashCompare(&localRefsHash, &baseRefsHash)!=0);
+
+  /* Arm HAS_MOVED when csReloadFromDisk reopens zPath during
+  ** chunkStoreLockAndRefresh so csFileHasMovedNoFault triggers after disk
+  ** refs have been loaded into cs1->refs. */
+  gMovedArmOnMainOpen = 1;
+  gMovedArmed = 0;
+  rc = chunkStoreCommit(&cs1);
+  gMovedArmOnMainOpen = 0;
+  gMovedArmed = 0;
+
+  check("c5904_commit_busy_snapshot", rc==SQLITE_BUSY_SNAPSHOT);
+  check("c5904_refs_hash_restored",
+        prollyHashCompare(&cs1.refs.refsHash, &localRefsHash)==0);
+  check("c5904_committed_hash_restored",
+        prollyHashCompare(&cs1.refs.committedRefsHash, &baseRefsHash)==0);
+
+  chunkStoreClose(&cs1);
+  check("c5904_no_leak", sqlite3_memory_used()==memBaseline);
+
+  sqlite3_vfs_unregister(&movedVfs);
+  remove(zPath);
+  remove(zLock);
+}
+
+/* Regression test for #5905: csIncrementalTailRefresh must clear
+** bTailTrusted and nTailStreak after replaying peer WAL commits. */
+static void testIncrementalTailRefreshClearsTailTrust(void){
+  ChunkStore cs1, cs2;
+  ProllyHash h1, h2;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_inc_tail_trust.db";
+  char zLock[528];
+  int changed = 0;
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zPath);
+  remove(zLock);
+
+  memset(&cs1, 0, sizeof(cs1));
+  memset(&cs2, 0, sizeof(cs2));
+
+  rc = chunkStoreOpen(&cs1, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("c5905_open1", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = chunkStorePut(&cs1, (const u8*)"chunk_one", 9, &h1);
+  check("c5905_put1", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs1);
+  check("c5905_commit1", rc==SQLITE_OK);
+  check("c5905_trusted_after_commit", cs1.bTailTrusted==1);
+
+  rc = chunkStoreOpen(&cs2, 0, zPath, SQLITE_OPEN_READWRITE);
+  check("c5905_open2", rc==SQLITE_OK);
+  rc = chunkStorePut(&cs2, (const u8*)"peer_chunk_two", 14, &h2);
+  check("c5905_put2", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs2);
+  check("c5905_commit2", rc==SQLITE_OK);
+
+  rc = chunkStoreRefreshIfChanged(&cs1, &changed);
+  check("c5905_refresh_ok", rc==SQLITE_OK && changed==1);
+  check("c5905_trust_cleared", cs1.bTailTrusted==0 && cs1.nTailStreak==0);
+
+  chunkStoreClose(&cs2);
+  chunkStoreClose(&cs1);
+  remove(zPath);
+  remove(zLock);
+}
+
+static int alwaysRefuseWriteGate(void *pArg){
+  (void)pArg;
+  return 1;
+}
+
+/* Regression test for #5906: csDrainPendingToWal must check
+** chunkStoreWriteRefused(cs) (honoring movedReadOnly and xWriteGate),
+** not just cs->readOnly. */
+static void testDrainPendingRespectsWriteRefused(void){
+  ChunkStore cs;
+  ProllyHash hInit, hBig1, hBig2;
+  u8 *pBig = 0;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_drain_write_refused.db";
+  char zLock[528];
+  i64 origSize;
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zPath);
+  remove(zLock);
+
+  pBig = (u8*)calloc(1, CS_PENDING_DRAIN_LIMIT);
+  check("c5906_alloc_big", pBig!=0);
+  if( !pBig ) return;
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("c5906_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){
+    free(pBig);
+    return;
+  }
+
+  rc = chunkStorePut(&cs, (const u8*)"init", 4, &hInit);
+  check("c5906_put_init", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("c5906_commit_init", rc==SQLITE_OK);
+
+  rc = chunkStoreLockAndRefresh(&cs);
+  check("c5906_lock", rc==SQLITE_OK);
+  origSize = cs.file.iFileSize;
+
+  /* 1) xWriteGate active: drain must not write to the WAL. */
+  memset(&hBig1, 0xa1, sizeof(hBig1));
+  cs.xWriteGate = alwaysRefuseWriteGate;
+  cs.pWriteGateArg = 0;
+  rc = chunkStorePutHashed(&cs, pBig, CS_PENDING_DRAIN_LIMIT, &hBig1);
+  check("c5906_gate_put_ok", rc==SQLITE_OK);
+  check("c5906_gate_no_drain",
+        cs.file.iFileSize==origSize && cs.staging.nRecentUncommitted==0);
+  cs.xWriteGate = 0;
+  chunkStoreRollback(&cs);
+
+  /* 2) movedReadOnly active: drain must not write to the WAL. */
+  memset(&hBig2, 0xb2, sizeof(hBig2));
+  cs.movedReadOnly = 1;
+  rc = chunkStorePutHashed(&cs, pBig, CS_PENDING_DRAIN_LIMIT, &hBig2);
+  check("c5906_moved_put_ok", rc==SQLITE_OK);
+  check("c5906_moved_no_drain",
+        cs.file.iFileSize==origSize && cs.staging.nRecentUncommitted==0);
+  cs.movedReadOnly = 0;
+  chunkStoreRollback(&cs);
+
+  chunkStoreUnlock(&cs);
+  chunkStoreClose(&cs);
+  free(pBig);
+  remove(zPath);
+  remove(zLock);
+}
+
+/* Regression test for #5916: gcSweep must reset iFailedTailEnd,
+** iFailedRootOff, bTailTrusted, and nTailStreak after replacing the file. */
+static void testGcSweepResetsTailAndFailedRootState(void){
+  sqlite3 *db = 0;
+  ChunkStore *cs = 0;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_gc_sweep_reset.db";
+  char zLock[528];
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zPath);
+  remove(zLock);
+
+  rc = sqlite3_open(zPath, &db);
+  check("c5916_open", rc==SQLITE_OK && db!=0);
+  if( rc!=SQLITE_OK ){
+    if( db ) sqlite3_close(db);
+    return;
+  }
+
+  rc = sqlite3_exec(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO t VALUES(1, 'alpha'), (2, 'beta');"
+    "UPDATE t SET v = 'gamma' WHERE id = 1;"
+    "DELETE FROM t WHERE id = 2;",
+    0, 0, 0);
+  check("c5916_dml", rc==SQLITE_OK);
+
+  cs = doltliteGetChunkStore(db);
+  check("c5916_get_cs", cs!=0);
+  if( cs ){
+    cs->iFailedTailEnd = 12345;
+    cs->iFailedRootOff = 0;
+    cs->bTailTrusted = 1;
+    cs->nTailStreak = 3;
+
+    rc = sqlite3_exec(db, "SELECT dolt_gc();", 0, 0, 0);
+    check("c5916_gc_ok", rc==SQLITE_OK);
+    check("c5916_reset_fields",
+          cs->iFailedTailEnd==0 && cs->iFailedRootOff==0
+          && cs->bTailTrusted==0 && cs->nTailStreak==0);
+  }
+
+  sqlite3_close(db);
+  remove(zPath);
+  remove(zLock);
+}
+
+/* Regression test for #5917: csRefreshIfChanged must preserve
+** adoptReplacement and movedReadOnly when csReloadFromDisk fails with
+** SQLITE_NOMEM, and clear them only after a successful reload. */
+static void testAdoptReplacementPreservedOnReloadNomem(void){
+  ChunkStore cs;
+  ProllyHash h1;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_adopt_nomem.db";
+  char zLock[528];
+  int changed = 0;
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zPath);
+  remove(zLock);
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("c5917_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = chunkStorePut(&cs, (const u8*)"adopt_payload", 13, &h1);
+  check("c5917_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("c5917_commit", rc==SQLITE_OK);
+
+  cs.adoptReplacement = 1;
+  cs.movedReadOnly = 1;
+
+  gFailMallocCountdown = 1;
+  rc = chunkStoreRefreshIfChanged(&cs, &changed);
+  gFailMallocCountdown = 0;
+  check("c5917_nomem", rc==SQLITE_NOMEM);
+  check("c5917_flags_preserved",
+        cs.adoptReplacement==1 && cs.movedReadOnly==1);
+
+  changed = 0;
+  rc = chunkStoreRefreshIfChanged(&cs, &changed);
+  check("c5917_retry_ok", rc==SQLITE_OK && changed==1);
+  check("c5917_flags_cleared",
+        cs.adoptReplacement==0 && cs.movedReadOnly==0);
+
+  chunkStoreClose(&cs);
+  remove(zPath);
+  remove(zLock);
+}
+
 int main(void){
   int rc;
 
@@ -711,6 +1128,11 @@ int main(void){
   testMergeIndexDedupPending();
   testRefsMergeCategoryOomNoLeak();
   testVerifyStoredHitsSwept();
+  testCommitMovedRestoresCommittedRefsHash();
+  testIncrementalTailRefreshClearsTailTrust();
+  testDrainPendingRespectsWriteRefused();
+  testGcSweepResetsTailAndFailedRootState();
+  testAdoptReplacementPreservedOnReloadNomem();
 
   printf("%d passed, %d failed\n", nPass, nFail);
   sqlite3_shutdown();

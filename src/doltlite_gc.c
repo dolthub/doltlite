@@ -1175,6 +1175,10 @@ static int gcSweep(
     aNewIndex = 0;
 
     chunkStagingResetAfterSweep(&cs->staging);
+    cs->iFailedTailEnd = 0;
+    cs->iFailedRootOff = 0;
+    cs->bTailTrusted = 0;
+    cs->nTailStreak = 0;
   }
 
   sqlite3_free(aNewIndex);

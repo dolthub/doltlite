@@ -890,8 +890,10 @@ static int csCommitWithBusyHandler(
     }
     if( rc!=SQLITE_OK ){
       if( preserveRefs ){
+        csFreeRefsState(cs);
         csRestoreSavedRefsState(cs, &savedRefs);
         cs->refs.refsHash = savedRefsHash;
+        cs->refs.committedRefsHash = baseRefsHash;
       }
       return rc;
     }

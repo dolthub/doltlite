@@ -1730,7 +1730,7 @@ static int csDrainPendingToWal(ChunkStore *cs){
   i64 writeOff;
   int bWrote = 0;
 
-  if( cs->isMemory || cs->readOnly || cs->corruptMidStream ){
+  if( cs->isMemory || chunkStoreWriteRefused(cs) || cs->corruptMidStream ){
     return SQLITE_OK;
   }
   if( cs->staging.nPending==0 ){
