@@ -789,8 +789,42 @@ static void existingFiles(void){
   sqlite3_close(db);
 }
 
+/* Issue #5954: doltlite_export_sqlite must execute stored DDL containing SQL
+** comments even when the destination disabled SQLITE_DBCONFIG_ENABLE_COMMENTS. */
+static void commentsDisabled(void){
+  sqlite3 *db = 0, *out = openStock();
+  char *error = 0;
+  int enabled = 1, rc;
+  check("comments-disabled source opens",sqlite3_open(":memory:",&db)==SQLITE_OK);
+  check("comments-disabled setup",sql(db,
+      "CREATE TABLE t(/* pk */ id INTEGER PRIMARY KEY, -- val\n v TEXT);"
+      "CREATE INDEX ti /* idx */ ON t(v);"
+      "CREATE VIEW v AS SELECT /* col */ id, v FROM t; -- view\n"
+      "CREATE TABLE log(x);"
+      "CREATE TRIGGER tr AFTER INSERT ON t BEGIN /* trig */ INSERT INTO log VALUES(new.id); END;"
+      "INSERT INTO t VALUES(1,'alpha'),(2,'beta');"
+      "SELECT dolt_commit('-Am','with comments');")==SQLITE_OK);
+  check("disable destination comments",
+      sqlite3_db_config(out,SQLITE_DBCONFIG_ENABLE_COMMENTS,0,&enabled)==SQLITE_OK
+      && enabled==0);
+  rc = doltlite_export_sqlite(db,"HEAD",out,&error);
+  check("export succeeds with destination comments disabled",rc==SQLITE_OK && !error);
+  check("export copied rows",number(out,"SELECT count(*) FROM t")==2);
+  check("export copied view",number(out,"SELECT count(*) FROM v")==2);
+  check("export copied index",number(out,
+      "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='ti'")==1);
+  check("export copied trigger",number(out,
+      "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='tr'")==1);
+  check("destination comments config preserved",
+      sqlite3_db_config(out,SQLITE_DBCONFIG_ENABLE_COMMENTS,-1,&enabled)==SQLITE_OK
+      && enabled==0);
+  sqlite3_free(error);
+  sqlite3_close(out);
+  sqlite3_close(db);
+}
+
 int main(void){
-  statistics(); danglingSchema(); danglingApplications(); existingFiles(); memoryDestinations(); values(); virtualTables(); destinationScope(); constraintStreams(); lateCancellation(); failures(); snapshot(); movingSnapshots(); legacyMeta();
+  statistics(); danglingSchema(); danglingApplications(); existingFiles(); memoryDestinations(); values(); virtualTables(); destinationScope(); constraintStreams(); lateCancellation(); failures(); snapshot(); movingSnapshots(); legacyMeta(); commentsDisabled();
 #ifndef SQLITE_OMIT_AUTHORIZATION
   authorization();
   materializedAuthorization();
