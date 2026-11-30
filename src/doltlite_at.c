@@ -1165,7 +1165,7 @@ Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
   if( db->nDb<=0 || !sqlite3BtreeIsDoltliteFormat(db->aDb[0].pBt) ){
     return 0;
   }
-  if( sqlite3_strnicmp(zName, "dolt_at_", 8)==0 && zName[8] ){
+  if( sqlite3_strnicmp(zName, "dolt_at_", 8)==0 ){
     zPrefix = "dolt_at_";
     nPrefix = 8;
     pModule = &atModule;
@@ -1239,7 +1239,7 @@ int doltliteHistoricalModuleStale(sqlite3 *db, Module *pMod){
       return 0;
     }
     return doltliteBlameModuleStale(db, pMod);
-  }else if( sqlite3_strnicmp(zName, "dolt_at_", 8)!=0 || zName[8]==0 ){
+  }else if( sqlite3_strnicmp(zName, "dolt_at_", 8)!=0 ){
     return 0;
   }
 

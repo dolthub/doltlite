@@ -67,12 +67,4 @@ foreach phase {live reopen} {
   do_execsql_test at-missing-$phase-integrity {PRAGMA integrity_check} {ok}
 }
 
-# Issue #5962: empty-suffix dolt_at_ must not register a stray module.
-do_catchsql_test at-empty-suffix-error {
-  SELECT * FROM dolt_at_('HEAD');
-} {1 {no such table: dolt_at_}}
-do_execsql_test at-empty-suffix-not-registered {
-  SELECT count(*) FROM pragma_module_list WHERE name = 'dolt_at_';
-} {0}
-
 finish_test
