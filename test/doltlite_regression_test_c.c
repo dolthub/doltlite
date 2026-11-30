@@ -25336,6 +25336,152 @@ static void run_blame_composite_pk_partial_bestindex(void){
   removeDbFiles(dbpath);
 }
 
+static int dump_null_type_sink(void *pCtx, const void *pData, int nData){
+  (void)pCtx;
+  (void)pData;
+  (void)nData;
+  return SQLITE_OK;
+}
+
+static int dump_null_type_replace_master_root(
+  ChunkStore *cs,
+  const ProllyHash *pBaseCat,
+  const ProllyHash *pOldMaster,
+  const ProllyHash *pNewMaster,
+  ProllyHash *pOutCat,
+  ProllyHash *pOutCommit
+){
+  u8 *pCatData = 0;
+  int nCatData = 0;
+  u8 *pCommitData = 0;
+  int nCommitData = 0;
+  int i, replaced = 0, rc;
+  DoltliteCommit commit;
+
+  rc = chunkStoreGet(cs, pBaseCat, &pCatData, &nCatData);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i+PROLLY_HASH_SIZE<=nCatData; i++){
+    if( memcmp(pCatData + i, pOldMaster->data, PROLLY_HASH_SIZE)==0 ){
+      memcpy(pCatData + i, pNewMaster->data, PROLLY_HASH_SIZE);
+      replaced = 1;
+      break;
+    }
+  }
+  if( !replaced ){
+    sqlite3_free(pCatData);
+    return SQLITE_NOTFOUND;
+  }
+  rc = chunkStorePut(cs, pCatData, nCatData, pOutCat);
+  sqlite3_free(pCatData);
+  if( rc!=SQLITE_OK ) return rc;
+
+  memset(&commit, 0, sizeof(commit));
+  commit.catalogHash = *pOutCat;
+  commit.zName = "test";
+  commit.zEmail = "test@example.com";
+  commit.zMessage = "synthetic";
+  rc = doltliteCommitSerialize(&commit, &pCommitData, &nCommitData);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = chunkStorePut(cs, pCommitData, nCommitData, pOutCommit);
+  sqlite3_free(pCommitData);
+  if( rc!=SQLITE_OK ) return rc;
+  return chunkStoreCommit(cs);
+}
+
+static void run_dump_null_schema_type(void){
+  sqlite3 *db = 0;
+  ChunkStore *cs = 0;
+  ProllyCache *pCache = 0;
+  ProllyHash headCatHash, masterRoot, phMasterRoot, badMasterRoot;
+  ProllyHash phCatHash, phCommitHash, badCatHash, badCommitHash;
+  u8 masterFlags = 0;
+  SchemaEntry *aSchema = 0;
+  int nSchema = 0;
+  SchemaEntry one;
+  int found = 0;
+  char zCommitHex[PROLLY_HASH_SIZE*2 + 1];
+  char *zErr = 0;
+  int rc;
+  /* Corrupt sqlite_master record:
+  **   col 0 (type):     NULL (serial type 0)
+  **   col 1 (name):     "bad" (serial type 13+2*3 = 19)
+  **   col 2 (tbl_name): "bad" (serial type 13+2*3 = 19)
+  **   col 3 (rootpage): 2 (serial type 1)
+  **   col 4 (sql):      "CREATE TABLE bad(id INT)" (serial type 13+2*24 = 61)
+  */
+  static const u8 badRec[37] = {
+    6, 0, 19, 19, 1, 61,
+    'b','a','d',
+    'b','a','d',
+    2,
+    'C','R','E','A','T','E',' ','T','A','B','L','E',' ','b','a','d','(','i','d',' ','I','N','T',')'
+  };
+  static const u8 placeholderRec[6] = { 6, 0, 0, 0, 0, 0 };
+
+  printf("=== Dump Null Schema Type Test ===\n\n");
+  check("dump_null_type_open", open_db(":memory:", &db)==SQLITE_OK);
+  check("dump_null_type_init",
+        execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY);"
+                    "SELECT dolt_commit('-A','-m','init');")==SQLITE_OK);
+
+  cs = doltliteGetChunkStore(db);
+  pCache = doltliteGetCache(db);
+  check("dump_null_type_handles", cs!=0 && pCache!=0);
+  check("dump_null_type_head_cat",
+        doltliteGetHeadCatalogHash(db, &headCatHash)==SQLITE_OK
+        && !prollyHashIsEmpty(&headCatHash));
+  check("dump_null_type_master_root",
+        doltliteLoadTableRootById(db, &headCatHash, 1, &masterRoot,
+                                  &masterFlags, 0)==SQLITE_OK
+        && !prollyHashIsEmpty(&masterRoot));
+
+  /* Part 1: 5-NULL placeholder row is skipped cleanly by loadSchemaFromCatalog
+  ** and doltlite_dump_sql. */
+  rc = prollyMutateInsert(cs, pCache, &masterRoot, masterFlags,
+                          0, 0, 998,
+                          placeholderRec, (int)sizeof(placeholderRec),
+                          &phMasterRoot);
+  check("dump_null_type_ph_mutate", rc==SQLITE_OK);
+  rc = dump_null_type_replace_master_root(cs, &headCatHash, &masterRoot,
+                                          &phMasterRoot,
+                                          &phCatHash, &phCommitHash);
+  check("dump_null_type_ph_cat", rc==SQLITE_OK);
+  rc = loadSchemaFromCatalog(db, cs, pCache, &phCatHash, &aSchema, &nSchema);
+  check("dump_null_type_ph_load_ok", rc==SQLITE_OK && nSchema==1);
+  freeSchemaEntries(aSchema, nSchema);
+  aSchema = 0; nSchema = 0;
+  doltliteHashToHex(&phCommitHash, zCommitHex);
+  rc = doltlite_dump_sql(db, zCommitHex, dump_null_type_sink, 0, &zErr);
+  check("dump_null_type_ph_dump_ok", rc==SQLITE_OK);
+  sqlite3_free(zErr);
+  zErr = 0;
+
+  /* Part 2: corrupt sqlite_master row with type=NULL and name='bad' must
+  ** return SQLITE_CORRUPT instead of crashing with SIGSEGV. */
+  rc = prollyMutateInsert(cs, pCache, &masterRoot, masterFlags,
+                          0, 0, 999,
+                          badRec, (int)sizeof(badRec),
+                          &badMasterRoot);
+  check("dump_null_type_bad_mutate", rc==SQLITE_OK);
+  rc = dump_null_type_replace_master_root(cs, &headCatHash, &masterRoot,
+                                          &badMasterRoot,
+                                          &badCatHash, &badCommitHash);
+  check("dump_null_type_bad_cat", rc==SQLITE_OK);
+  rc = loadSchemaFromCatalog(db, cs, pCache, &badCatHash, &aSchema, &nSchema);
+  check("dump_null_type_load_corrupt",
+        rc==SQLITE_CORRUPT && aSchema==0 && nSchema==0);
+  rc = loadSchemaEntryFromCatalog(db, cs, pCache, &badCatHash, "bad", &one, &found);
+  check("dump_null_type_entry_corrupt",
+        rc==SQLITE_CORRUPT && found==0);
+  doltliteHashToHex(&badCommitHash, zCommitHex);
+  rc = doltlite_dump_sql(db, zCommitHex, dump_null_type_sink, 0, &zErr);
+  check("dump_null_type_dump_corrupt", rc==SQLITE_CORRUPT);
+  sqlite3_free(zErr);
+  zErr = 0;
+
+  sqlite3_close(db);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -25659,7 +25805,8 @@ static const RegressionCase aCases[] = {
   { "commit_plan_pending_index_overflow", "Commit Plan Pending Index Overflow Test", run_commit_plan_pending_index_overflow },
   { "commit_pinned_moved_inode", "Commit Pinned Moved Inode Test", run_commit_pinned_moved_inode },
   { "blame_cycle_detection", "Blame Commit Cycle Detection Test", run_blame_cycle_detection },
-  { "blame_composite_pk_partial_bestindex", "Blame Composite WITHOUT ROWID PK Partial BestIndex Test", run_blame_composite_pk_partial_bestindex }
+  { "blame_composite_pk_partial_bestindex", "Blame Composite WITHOUT ROWID PK Partial BestIndex Test", run_blame_composite_pk_partial_bestindex },
+  { "dump_null_schema_type", "Dump Null Schema Type Test", run_dump_null_schema_type }
 };
 
 static int run_case_by_name(const char *zName){

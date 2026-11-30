@@ -207,6 +207,13 @@ static int loadSchemaFromCatalogMode(
         }
 
         if( zName ){
+          if( !zType ){
+            sqlite3_free(zName);
+            sqlite3_free(zTblName);
+            sqlite3_free(zSql);
+            rc = SQLITE_CORRUPT;
+            goto load_schema_done;
+          }
           rc = appendSchemaEntry(&aEntries, &nEntries, &nAlloc,
                                  zName, zTblName, zSql, zType,
                                  (Pgno)iRootpage);
@@ -379,6 +386,9 @@ int loadSchemaEntryFromMaster(
         if( rc==SQLITE_OK ){
           iRootpage = dlRecordIntField(pVal, nVal, &ri, 3);
           rc = dlRecordTextField(pVal, nVal, &ri, 4, &zSql);
+        }
+        if( rc==SQLITE_OK && !zType ){
+          rc = SQLITE_CORRUPT;
         }
         if( rc!=SQLITE_OK ){
           sqlite3_free(zType);
