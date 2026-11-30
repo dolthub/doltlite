@@ -247,6 +247,153 @@ for {set ii 0} {$ii<6} {incr ii} {
   } [db eval { SELECT rowid FROM x1 WHERE (rowid%7)==$ii }]
 }
 
+#-------------------------------------------------------------------------
+# Regression test for #5941: flat-index rebuild with >= 64 rows, TEXT/BLOB
+# metadata, and rowid = 9223372036854775807 (INT64_MAX) must not corrupt
+# the 64th row's vector/metadata or overflow iFirstInRange = id + 1.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 8.0 {
+  CREATE VIRTUAL TABLE v5941 USING vec1(v, mtxt, mblob);
+  WITH RECURSIVE s(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<63
+  )
+  INSERT INTO v5941(rowid, v, mtxt, mblob)
+  SELECT i,
+         vec1_from_json(printf('[%d, 0, 0, 0]', i)),
+         printf('text-meta-value-%04d', i),
+         CAST(printf('blob-meta-value-%04d', i) AS BLOB)
+  FROM s;
+  INSERT INTO v5941(rowid, v, mtxt, mblob) VALUES(
+    9223372036854775807,
+    vec1_from_json('[64, 0, 0, 0]'),
+    'text-meta-value-0064-max',
+    CAST('blob-meta-value-0064-max' AS BLOB)
+  );
+  INSERT INTO v5941(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+  PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 8.1 {
+  SELECT rowid, mtxt, CAST(mblob AS TEXT)
+  FROM v5941(vec1_from_json('[64, 0, 0, 0]'), 1);
+} {9223372036854775807 text-meta-value-0064-max blob-meta-value-0064-max}
+
+do_execsql_test 8.2 {
+  SELECT rowid FROM v5941(vec1_from_json('[64, 0, 0, 0]'), 1)
+  WHERE mtxt = 'text-meta-value-0064-max'
+    AND mblob = CAST('blob-meta-value-0064-max' AS BLOB);
+} {9223372036854775807}
+
+do_execsql_test 8.3 {
+  CREATE VIRTUAL TABLE v5941b USING vec1(v, mtxt, mblob);
+  WITH RECURSIVE s(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<130
+  )
+  INSERT INTO v5941b(rowid, v, mtxt, mblob)
+  SELECT i,
+         vec1_from_json(printf('[%d, 0, 0, 0]', i)),
+         printf('text-meta-value-%04d', i),
+         CAST(printf('blob-meta-value-%04d', i) AS BLOB)
+  FROM s;
+  INSERT INTO v5941b(rowid, v, mtxt, mblob) VALUES(
+    9223372036854775807,
+    vec1_from_json('[131, 0, 0, 0]'),
+    'text-meta-value-0131-max',
+    CAST('blob-meta-value-0131-max' AS BLOB)
+  );
+  INSERT INTO v5941b(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+  PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 8.4 {
+  SELECT rowid FROM v5941b(vec1_from_json('[64, 0, 0, 0]'), 1)
+  WHERE mtxt = 'text-meta-value-0064'
+    AND mblob = CAST('blob-meta-value-0064' AS BLOB);
+} {64}
+
+do_execsql_test 8.5 {
+  SELECT rowid FROM v5941b(vec1_from_json('[128, 0, 0, 0]'), 1)
+  WHERE mtxt = 'text-meta-value-0128'
+    AND mblob = CAST('blob-meta-value-0128' AS BLOB);
+} {128}
+
+do_execsql_test 8.6 {
+  SELECT rowid FROM v5941b(vec1_from_json('[131, 0, 0, 0]'), 1)
+  WHERE mtxt = 'text-meta-value-0131-max'
+    AND mblob = CAST('blob-meta-value-0131-max' AS BLOB);
+} {9223372036854775807}
+
+#-------------------------------------------------------------------------
+# Regression test for #5942: corrupted truncated VEC1_META_GENERIC %_meta
+# during delete compression must return VEC1_CORRUPT without OOB read.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 9.0 {
+  CREATE VIRTUAL TABLE v5942 USING vec1(v, m);
+  INSERT INTO v5942(rowid, v, m) VALUES
+    (1, vec1_from_json('[1, 0, 0, 0]'), 'alpha'),
+    (2, vec1_from_json('[0, 1, 0, 0]'), 'beta');
+  INSERT INTO v5942(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+} {}
+
+# Truncate %_meta to just the 8-byte header (aMetaIn == pMeta->buf.n)
+do_execsql_test 9.1 {
+  UPDATE v5942_meta SET val = substr(val, 1, 8);
+} {}
+
+do_catchsql_test 9.2 {
+  DELETE FROM v5942 WHERE rowid = 1;
+} {1 {database disk image is malformed}}
+
+# Truncate %_meta to the 8-byte header + unterminated multi-byte varint 0x81
+do_execsql_test 9.3 {
+  UPDATE v5942_meta SET val = substr(val, 1, 8) || X'81';
+} {}
+
+do_catchsql_test 9.4 {
+  DELETE FROM v5942 WHERE rowid = 1;
+} {1 {database disk image is malformed}}
+
+#-------------------------------------------------------------------------
+# Regression test for #5959: corrupted nTombstone = 0x7FFFFFFF / 0xFFFFFFFF
+# in %_idx must be rejected as corrupt on DELETE without signed int overflow.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 10.0 {
+  CREATE VIRTUAL TABLE v5959 USING vec1(v);
+  INSERT INTO v5959(rowid, v) VALUES
+    (1, vec1_from_json('[1, 0, 0, 0]')),
+    (2, vec1_from_json('[0, 1, 0, 0]')),
+    (3, vec1_from_json('[0, 0, 1, 0]')),
+    (4, vec1_from_json('[0, 0, 0, 1]'));
+  INSERT INTO v5959(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+} {}
+
+do_execsql_test 10.1 {
+  UPDATE v5959_idx
+  SET val = substr(val, 1, 8) || X'ffffff7f' || substr(val, 13);
+} {}
+
+do_catchsql_test 10.2 {
+  DELETE FROM v5959 WHERE rowid = 1;
+} {1 {database disk image is malformed}}
+
+do_execsql_test 10.3 {
+  UPDATE v5959_idx
+  SET val = substr(val, 1, 8) || X'ffffffff' || substr(val, 13);
+} {}
+
+do_catchsql_test 10.4 {
+  DELETE FROM v5959 WHERE rowid = 1;
+} {1 {database disk image is malformed}}
+
 
 finish_test
 
