@@ -881,7 +881,7 @@ proc emit_doltlite_engine_block {} {
   set auth_system_headers {
     dirent.h errno.h fcntl.h inttypes.h limits.h stdarg.h stddef.h stdint.h
     stdio.h stdlib.h string.h sys/socket.h sys/stat.h sys/time.h time.h
-    unistd.h netinet/in.h arpa/inet.h netdb.h poll.h
+    unistd.h netinet/in.h arpa/inet.h netdb.h poll.h pthread.h
   }
   foreach hdr $auth_system_headers {
     unset -nocomplain seen_hdr($hdr)
@@ -926,7 +926,7 @@ proc emit_doltlite_engine_block {} {
     sha1.c sha256.c sha512.c ssl_ciphersuites.c ssl_client.c
     ssl_debug_helpers_generated.c ssl_msg.c ssl_tls.c ssl_tls12_client.c
     ssl_tls13_client.c ssl_tls13_generic.c ssl_tls13_keys.c
-    x509.c x509_crt.c
+    threading.c x509.c x509_crt.c
   }
   foreach name $mbedtls_emitted {
     set f $srcdir/mbedtls_library/$name
