@@ -97,6 +97,7 @@ static const char *dumpToken(const char *z, int *type, int *length){
 static char *dumpMainSql(const SchemaEntry *e){
   const char *z = e->zSql, *name;
   int type = 0, n = 0, kind;
+  if( !e->zType ) return sqlite3_mprintf("%s",z);
   if( !strcmp(e->zType,"table") ) kind = TK_TABLE;
   else if( !strcmp(e->zType,"index") ) kind = TK_INDEX;
   else if( !strcmp(e->zType,"view") ) kind = TK_VIEW;
@@ -155,7 +156,7 @@ static int dumpSchema(DlDump *p){
       SchemaEntry *e = &p->aSchema[i];
       Table *t;
       if( dumpSkip(e->zName) || !e->zSql || !e->zSql[0]
-       || strcmp(e->zType,"table") || dumpVirtual(e)!=(pass==0) ) continue;
+       || !e->zType || strcmp(e->zType,"table") || dumpVirtual(e)!=(pass==0) ) continue;
       t = sqlite3FindTable(p->out, e->zName, "main");
       if( t && (t->tabFlags & TF_Shadow)!=0 ) continue;
       rc = dumpCreate(p, e);
@@ -528,7 +529,7 @@ static int dumpObjects(DlDump *p){
     SchemaEntry *e = &p->aSchema[i];
     char *z;
     if( dumpSkip(e->zName) || dumpSkip(e->zTblName)
-     || !e->zSql || !e->zSql[0] || !strcmp(e->zType,"table") ) continue;
+     || !e->zSql || !e->zSql[0] || !e->zType || !strcmp(e->zType,"table") ) continue;
     rc = dumpExec(p,e->zName,e->zSql);
     z = dumpStatement(e->zSql);
     if( rc==SQLITE_OK ) rc = dumpWrite(p,z);
@@ -578,7 +579,7 @@ static int dumpDoltliteTable(DlDump *p, const char *z, const char *zDb){
   if( !z || sqlite3_strnicmp(z,"dolt_",5) ) return 0;
   if( zDb && sqlite3_stricmp(zDb,"main") ) return 1;
   table = findSchemaEntry(p->aSchema,p->nSchema,z);
-  return !table || strcmp(table->zType,"table") || dumpVirtual(table)
+  return !table || !table->zType || strcmp(table->zType,"table") || dumpVirtual(table)
       || dumpSkip(z);
 }
 
@@ -868,7 +869,7 @@ static int dumpRun(DlDump *p){
       SchemaEntry *e = &p->aSchema[i];
       Table *t;
       char *z = 0;
-      if( dumpSkip(e->zName) || strcmp(e->zType,"table") || !e->zSql
+      if( dumpSkip(e->zName) || !e->zType || strcmp(e->zType,"table") || !e->zSql
        || !e->zSql[0] || dumpVirtual(e)!=(pass==0) ) continue;
       t = sqlite3FindTable(p->out,e->zName,"main");
       if( !t ) { rc = SQLITE_CORRUPT; break; }
