@@ -591,6 +591,9 @@ int doltliteTablePkSignature(
   tmp->mDbFlags |= DBFLAG_DoltliteDump;
   rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
+  /* Force schema load into tmp->aDb[0].pSchema before sqlite3FindTable(). */
+  rc = sqlite3_exec(tmp, "SELECT 1 FROM main.sqlite_master LIMIT 0", 0, 0, 0);
+  if( rc!=SQLITE_OK ) goto done;
 
   sqlite3_mutex_enter(tmp->mutex);
   pTab = sqlite3FindTable(tmp, zTableName, "main");
