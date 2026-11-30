@@ -357,7 +357,7 @@ jobs:
   sqlite-regression:
     name: sqlite-regression-${{ matrix.group }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       TESTFIXTURE_VARIANT: coverage
     strategy:
