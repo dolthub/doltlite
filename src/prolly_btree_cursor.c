@@ -958,7 +958,7 @@ int prollyBtCursorEof(BtCursor *pCur){
     int rc = materializeDeferredMergedSeekBackward(pCur);
     if( rc!=SQLITE_OK ){
       pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = rc;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
       return 1;
     }
   }
@@ -1013,7 +1013,7 @@ int sqlite3BtreeProllyIndexRowid(BtCursor *pCur, i64 *pRowid){
   }
   if( pCur->isTableRoot ){
     *pRowid = sqlite3BtreeSqlRowid(pCur);
-    if( pCur->eState==CURSOR_FAULT ) return pCur->skipNext;
+    if( pCur->eState==CURSOR_FAULT ) return doltliteBtreeCursorFaultCode(pCur);
     return SQLITE_OK;
   }
 

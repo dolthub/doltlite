@@ -2296,7 +2296,7 @@ int doltliteInCommandTxn(sqlite3 *db){
 
 int sqlite3BtreeCommitPhaseTwo(Btree *p, int bCleanup){
   if( !p ) return SQLITE_OK;
-  return p->pOps->xCommitPhaseTwo(p, bCleanup);
+  return btreeReadResult(p, p->pOps->xCommitPhaseTwo(p, bCleanup));
 }
 
 int prollyBtreeCommit(Btree *p){
@@ -2309,7 +2309,7 @@ int prollyBtreeCommit(Btree *p){
 }
 int sqlite3BtreeCommit(Btree *p){
   if( !p ) return SQLITE_OK;
-  return p->pOps->xCommit(p);
+  return btreeReadResult(p, p->pOps->xCommit(p));
 }
 
 static int restoreFromCommitted(Btree *p){
@@ -2681,7 +2681,7 @@ int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
 }
 int sqlite3BtreeRollback(Btree *p, int tripCode, int writeOnly){
   if( !p ) return SQLITE_OK;
-  return p->pOps->xRollback(p, tripCode, writeOnly);
+  return btreeReadResult(p, p->pOps->xRollback(p, tripCode, writeOnly));
 }
 
 int prollyBtreeBeginStmt(Btree *p, int iStatement){
@@ -3033,7 +3033,7 @@ int prollyBtreeSavepoint(Btree *p, int op, int iSavepoint){
 }
 int sqlite3BtreeSavepoint(Btree *p, int op, int iSavepoint){
   if( !p ) return SQLITE_OK;
-  return p->pOps->xSavepoint(p, op, iSavepoint);
+  return btreeReadResult(p, p->pOps->xSavepoint(p, op, iSavepoint));
 }
 
 
