@@ -208,6 +208,47 @@ do_faultsim_test 8 -faults oom* -prep {
   faultsim_test_result {0 {}}
 }
 
+#-------------------------------------------------------------------------
+# Regression test for #5915: OOM during sqlite3_bind_value in
+# vec1UpdateMethod must not insert a row with NULL metadata into %_base
+# while writing real metadata into %_meta.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 9.0 {
+  CREATE VIRTUAL TABLE mtab USING vec1(v, txt, raw);
+  WITH s(i) AS ( SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<32 )
+  INSERT INTO mtab(v, txt, raw)
+    SELECT random_vector(8), printf('row-%d', i), zeroblob(16) FROM s;
+  INSERT INTO mtab(cmd, arg) VALUES('rebuild', (
+    SELECT vec1_train(v, '{nbucket: 2}') FROM mtab
+  ));
+} {}
+
+set ::big_txt [string repeat "abcdef0123456789" 128]
+set ::big_blob [binary format a* [string repeat "XYZ!" 512]]
+set ::ins_vec [db one { SELECT random_vector(8) }]
+
+do_faultsim_test 9 -faults oom-* -prep {
+  sqlite3 db test.db
+  vec1_load db
+  execsql { PRAGMA table_info = mtab }
+} -body {
+  execsql {
+    INSERT INTO mtab(v, txt, raw) VALUES($::ins_vec, $::big_txt, $::big_blob);
+  }
+} -test {
+  faultsim_test_result {0 {}}
+  set bad [db one { SELECT count(*) FROM mtab WHERE txt IS NULL OR raw IS NULL }]
+  if {$bad != 0} {
+    error "mtab has $bad rows with NULL metadata after INSERT"
+  }
+  set ic [db one { PRAGMA integrity_check }]
+  if {$ic ne "ok"} {
+    error "integrity_check failed: $ic"
+  }
+}
 
 finish_test
 
