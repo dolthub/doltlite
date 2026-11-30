@@ -478,5 +478,48 @@ do_test 12.3 {
   list $res $::progress_calls $::profile_calls
 } {{1 {vec1_train: bad argument}} 0 0}
 
+#-------------------------------------------------------------------------
+# Regression test for #5901: OPQ training on large finite vectors (~1e20)
+# must not overflow float32 in covariance accumulation, hang in KMeans++
+# init, or silently pass SVD self-test with NaN.
+#
+reset_db
+vec1_load db
+
+proc large_vector {n i} {
+  set vals [list]
+  for {set j 0} {$j < $n} {incr j} {
+    set s [expr {((($i * 17 + $j * 31) % 19) - 9) * 1.0e20}]
+    lappend vals $s
+  }
+  binary format f* $vals
+}
+db func large_vector large_vector
+
+do_execsql_test 13.0 {
+  CREATE TABLE large_vecs(id INTEGER PRIMARY KEY, v BLOB);
+  WITH RECURSIVE s(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<600
+  )
+  INSERT INTO large_vecs SELECT i, large_vector(16, i) FROM s;
+  CREATE TABLE large_mod(b BLOB);
+  INSERT INTO large_mod
+    SELECT vec1_train(v, '{nbucket: 4, codesize: 4, opq: true, svd_verify: true, distance: "l2"}')
+    FROM large_vecs;
+  SELECT length(b) > 0 FROM large_mod;
+} {1}
+
+do_execsql_test 13.1 {
+  CREATE TABLE large_mod_flat(b BLOB);
+  INSERT INTO large_mod_flat
+    SELECT vec1_train(v, '{nbucket: 0, codesize: 4, opq: true, svd_verify: true, distance: "l2"}')
+    FROM large_vecs;
+  CREATE VIRTUAL TABLE vt_large USING vec1(v);
+  INSERT INTO vt_large(rowid, v) SELECT id, v FROM large_vecs WHERE id<=64;
+  INSERT INTO vt_large(cmd, arg) VALUES('rebuild', (SELECT b FROM large_mod_flat));
+  PRAGMA integrity_check;
+  SELECT count(*) FROM vt_large((SELECT v FROM large_vecs WHERE id=1), '{k: 5}');
+} {ok 5}
+
 finish_test
 

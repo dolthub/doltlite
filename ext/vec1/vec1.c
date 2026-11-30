@@ -129,6 +129,11 @@
 # define INFINITY HUGE_VAL
 #endif
 
+/* Portable C89/MSVC finiteness check for double values. */
+static int vec1DoubleIsFinite(double x){
+  return (x==x) && ((x - x)==0.0);
+}
+
 /* Standard sized types. */
 typedef sqlite3_int64  i64;
 typedef sqlite3_uint64 u64;
@@ -584,7 +589,10 @@ static void vec1RotateVector(
 */
 static void vec1NormalizeVector(float *aElem, int nElem){
   int ii;
-  double fSum = vec1DotProduct(nElem, aElem, aElem);
+  double fSum = 0.0;
+  for(ii=0; ii<nElem; ii++){
+    fSum += (double)aElem[ii] * (double)aElem[ii];
+  }
   if( fSum==0.0 ) return;
   fSum = 1.0 / sqrt(fSum);
   for(ii=0; ii<nElem; ii++){
@@ -2103,6 +2111,7 @@ static int vec1BestMatchSimple(
 ** close enough that rounding differences could account for the difference.
 */
 static int vec1BucketIsNearTie(double fBest, double fDist){
+  if( fBest==fDist ) return (fBest==fBest);
   return (fDist - fBest) <= (fBest * VEC1_BUCKET_TOLERANCE);
 }
 
@@ -2333,9 +2342,13 @@ static int vec1KMeansInitOne(
       vv = vec1RandomNext(&rnd) % pVec->nVec;
       for(cc=0; cc<nNewCentroid; cc++){
         while( 1 ){
-          u32 iRnd = vec1RandomNext(&rnd);
-          u32 w = (aWeight ? aWeight[vv] : 1);
-          double fRnd = ((double)iRnd * fTotalMin) / (double)0x7FFFFFFF;
+          u32 iRnd;
+          u32 w;
+          double fRnd;
+          if( !(fTotalMin>0.0) || !vec1DoubleIsFinite(fTotalMin) ) break;
+          iRnd = vec1RandomNext(&rnd);
+          w = (aWeight ? aWeight[vv] : 1);
+          fRnd = ((double)iRnd * fTotalMin) / (double)0x7FFFFFFF;
           if( fRnd<=((double)aMin[vv] * nNewCentroid * w) ) break;
           vv = (vv + 1) % pVec->nVec;
         }
@@ -3806,7 +3819,12 @@ static int vec1JacobiDoOnePair(
     gamma += Ap[r] * Aq[r];
   }
 
-  if( gamma!=0.0 && fabs(gamma)>=fTol*sqrt(alpha*beta) ){
+  if( gamma!=0.0
+   && vec1DoubleIsFinite(alpha)
+   && vec1DoubleIsFinite(beta)
+   && vec1DoubleIsFinite(gamma)
+   && fabs(gamma)>=fTol*sqrt(alpha)*sqrt(beta)
+  ){
     double zeta = (beta - alpha) / (2.0 * gamma);
     double t, c, s;
     double *Vtp, *Vtq;
@@ -4290,6 +4308,9 @@ static double vec1TestReconstruction(
     }
   }
 
+  if( nrm==0.0 ){
+    return (err==0.0 ? 0.0 : INFINITY);
+  }
   return sqrt(err/nrm);
 }
 
@@ -4319,7 +4340,10 @@ static int vec1SVDSelfTest(
 
   /* COVERAGE: These three branches are difficult to hit, as the SVD
   ** computation always works.  */
-  if( fOrthU>threshold || fOrthVT>threshold || fReconstruction>threshold ){
+  if( !(fOrthU<=threshold)
+   || !(fOrthVT<=threshold)
+   || !(fReconstruction<=threshold)
+  ){
     vec1ResultErrorF(pCtx, "vec1: SVD error - "
         "fOrthU=%f, fOrthVT=%f, fReconstruction=%f", 
         fOrthU, fOrthVT, fReconstruction
@@ -4412,36 +4436,6 @@ static Vec1CovarianceJob *vec1CovarianceAlloc(
   return aJob;
 }
 
-#if defined(VEC1_HAVE_AVX2)
-/*
-** Convert each element of the 8-float vector fVec to a double, and add
-** each scalar value to the corresponding aOut[] element.
-*/
-static void vec1AddToDoubleArrayAVX2(double *aOut, __m256 fVec){
-  __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(fVec) );
-  __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(fVec, 1));
-  __m256d lo1 = LOADU64(&aOut[0]);
-  __m256d hi1 = LOADU64(&aOut[4]);
-  _mm256_storeu_pd(&aOut[0], _mm256_add_pd(lo, lo1));
-  _mm256_storeu_pd(&aOut[4], _mm256_add_pd(hi, hi1));
-}
-#endif
-
-#if defined(VEC1_HAVE_NEON)
-/*
-** Convert each element of the 4-float vector fVec to a double, and add
-** each scalar value to the corresponding aOut[] element.
-*/
-static void vec1AddToDoubleArrayNEON(double *aOut, float32x4_t fVec){
-  float64x2_t lo = vcvt_f64_f32(vget_low_f32(fVec));
-  float64x2_t hi = vcvt_high_f64_f32(fVec);
-  float64x2_t lo1 = vld1q_f64(&aOut[0]);
-  float64x2_t hi1 = vld1q_f64(&aOut[2]);
-  vst1q_f64(&aOut[0], vaddq_f64(lo, lo1));
-  vst1q_f64(&aOut[2], vaddq_f64(hi, hi1));
-}
-#endif
-
 /*
 ** For each vv in (0..VEC1_COVAR_NVEC-1), and each ii in
 ** (0..nElem-1), do the following:
@@ -4459,35 +4453,35 @@ static void vec1CovarianceAccumulateN(
 
 #ifdef VEC1_HAVE_AVX2
 #define VEC1_COVAR_NACC 8
-  __m256 vs[VEC1_COVAR_NVEC];
+  __m256d vs[VEC1_COVAR_NVEC];
   for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
-    vs[vv] = _mm256_set1_ps(aScalar[vv]);
+    vs[vv] = _mm256_set1_pd((double)aScalar[vv]);
   }
 
-  for(; ii<=(nElem-(8*VEC1_COVAR_NACC)); ii+=(8*VEC1_COVAR_NACC)){
-    __m256 aAcc[VEC1_COVAR_NACC];
+  for(; ii<=(nElem-(4*VEC1_COVAR_NACC)); ii+=(4*VEC1_COVAR_NACC)){
+    __m256d aAcc[VEC1_COVAR_NACC];
     int aa;
     for(aa=0; aa<VEC1_COVAR_NACC; aa++){
-      aAcc[aa] = _mm256_set1_ps(0.0f);
+      aAcc[aa] = LOADU64(&aOut[ii+4*aa]);
     }
     for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
       for(aa=0; aa<VEC1_COVAR_NACC; aa++){
-        __m256 vf = LOADU(&aIn[vv][ii+8*aa]);
-        aAcc[aa] = FMADD(vs[vv], vf, aAcc[aa]);
+        __m256d vd = _mm256_cvtps_pd(_mm_loadu_ps(&aIn[vv][ii+4*aa]));
+        aAcc[aa] = FMADD64(vs[vv], vd, aAcc[aa]);
       }
     }
     for(aa=0; aa<VEC1_COVAR_NACC; aa++){
-      vec1AddToDoubleArrayAVX2(&aOut[ii+8*aa], aAcc[aa]);
+      _mm256_storeu_pd(&aOut[ii+4*aa], aAcc[aa]);
     }
   }
 
-  for(; ii<=(nElem-8); ii+=8){
-    __m256 acc = _mm256_set1_ps(0.0f);
+  for(; ii<=(nElem-4); ii+=4){
+    __m256d acc = LOADU64(&aOut[ii]);
     for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
-      __m256 vf = LOADU(&aIn[vv][ii]);
-      acc = FMADD(vs[vv], vf, acc);
+      __m256d vd = _mm256_cvtps_pd(_mm_loadu_ps(&aIn[vv][ii]));
+      acc = FMADD64(vs[vv], vd, acc);
     }
-    vec1AddToDoubleArrayAVX2(&aOut[ii], acc);
+    _mm256_storeu_pd(&aOut[ii], acc);
   }
 #endif /* VEC1_HAVE_AVX2 */
 #ifdef VEC1_HAVE_NEON
@@ -4495,42 +4489,42 @@ static void vec1CovarianceAccumulateN(
 ** stays comfortably within the 24 caller-saved NEON vector registers,
 ** to avoid spilling vs[] to the stack inside the hot loop. */
 #define VEC1_COVAR_NACC_NEON (16/VEC1_COVAR_MULTIMATCH_MULT)
-  float32x4_t vs[VEC1_COVAR_NVEC];
+  float64x2_t vs[VEC1_COVAR_NVEC];
   for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
-    vs[vv] = vdupq_n_f32(aScalar[vv]);
+    vs[vv] = vdupq_n_f64((double)aScalar[vv]);
   }
 
-  for(; ii<=(nElem-(4*VEC1_COVAR_NACC_NEON)); ii+=(4*VEC1_COVAR_NACC_NEON)){
-    float32x4_t aAcc[VEC1_COVAR_NACC_NEON];
+  for(; ii<=(nElem-(2*VEC1_COVAR_NACC_NEON)); ii+=(2*VEC1_COVAR_NACC_NEON)){
+    float64x2_t aAcc[VEC1_COVAR_NACC_NEON];
     int aa;
     for(aa=0; aa<VEC1_COVAR_NACC_NEON; aa++){
-      aAcc[aa] = vdupq_n_f32(0.0f);
+      aAcc[aa] = vld1q_f64(&aOut[ii+2*aa]);
     }
     for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
       for(aa=0; aa<VEC1_COVAR_NACC_NEON; aa++){
-        float32x4_t vf = vld1q_f32(&aIn[vv][ii+4*aa]);
-        aAcc[aa] = vfmaq_f32(aAcc[aa], vs[vv], vf);
+        float64x2_t vd = vcvt_f64_f32(vld1_f32(&aIn[vv][ii+2*aa]));
+        aAcc[aa] = vfmaq_f64(aAcc[aa], vs[vv], vd);
       }
     }
     for(aa=0; aa<VEC1_COVAR_NACC_NEON; aa++){
-      vec1AddToDoubleArrayNEON(&aOut[ii+4*aa], aAcc[aa]);
+      vst1q_f64(&aOut[ii+2*aa], aAcc[aa]);
     }
   }
 
-  for(; ii<=(nElem-4); ii+=4){
-    float32x4_t acc = vdupq_n_f32(0.0f);
+  for(; ii<=(nElem-2); ii+=2){
+    float64x2_t acc = vld1q_f64(&aOut[ii]);
     for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
-      float32x4_t vf = vld1q_f32(&aIn[vv][ii]);
-      acc = vfmaq_f32(acc, vs[vv], vf);
+      float64x2_t vd = vcvt_f64_f32(vld1_f32(&aIn[vv][ii]));
+      acc = vfmaq_f64(acc, vs[vv], vd);
     }
-    vec1AddToDoubleArrayNEON(&aOut[ii], acc);
+    vst1q_f64(&aOut[ii], acc);
   }
 #endif /* VEC1_HAVE_NEON */
 
   for(; ii<nElem; ii++){
     double acc = aOut[ii];
     for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
-      acc += (double)aScalar[vv] * aIn[vv][ii];
+      acc += (double)aScalar[vv] * (double)aIn[vv][ii];
     }
     aOut[ii] = acc;
   }
@@ -4632,7 +4626,7 @@ static void vec1CovarianceWork(void *pArg){
       double *aMCol = &pJob->aM[(kk+iSubOff) * nElem];
       int iVec;
       for(iVec=0; iVec<nElem; iVec++){
-        aMCol[iVec] += subhat_kk * aVec[iVec];
+        aMCol[iVec] += (double)subhat_kk * (double)aVec[iVec];
       }
     }
   }
@@ -5491,6 +5485,15 @@ static int vec1DecodeModel(
     *pzErr = sqlite3_mprintf(
         "vec1: model size mismatch: have %d, expected %d", nByte, (pCsr-aBlob)
     );
+    return SQLITE_ERROR;
+  }
+
+  if( vec1VectorIsNonFinite(
+        (const float*)(aBlob + VEC1_HEADER_SIZE),
+        (nByte - VEC1_HEADER_SIZE) / sizeof_f32
+      )
+  ){
+    *pzErr = sqlite3_mprintf("vec1: model contains non-finite value");
     return SQLITE_ERROR;
   }
 
@@ -8292,13 +8295,16 @@ static void vec1EncodeVectorBit(
   u8 *aCode                       /* OUT: Encoded vector */
 ){
   const int nElem = (int)pMod->hdr.nElem;
+  double norm2 = 0.0;
   float norm;
   int ii;
   u8 *pOut;
 
   assert( pMod->hdr.flags & VEC1_MODEL_BITQUANT );
-  norm = (float)vec1VectorNorm2(aVec, nElem);
-  norm = (float)sqrt(norm);
+  for(ii=0; ii<nElem; ii++){
+    norm2 += (double)aVec[ii] * (double)aVec[ii];
+  }
+  norm = (float)sqrt(norm2);
   memcpy(aCode, &norm, sizeof_f32);
 
   assert( pMod->nCodeElem==8 || pMod->nCodeElem==16 );
@@ -8391,7 +8397,7 @@ static void vec1DecodeVector(
     /* The reconstructed vector uses the following value as the magnitude 
     ** of each dimension. The value is -ve if the corresponding bit is clear,
     ** or +ve if it is set.  */
-    fVal = (float)sqrt((fNorm*fNorm) / nElem);
+    fVal = (float)(fabs((double)fNorm) / sqrt((double)nElem));
 
     assert( pMod->nCodeElem==8 || pMod->nCodeElem==16 );
     for(ii=0; ii<nElem; ii++){
@@ -8495,6 +8501,7 @@ static void vec1ScanBlocked(
       /* If all 16 distances sums are already greater than the required
       ** minimum, quit processing this block early.  */
       if( iBook>=iEarly && (iBook & 0x03)==0x03
+       && pHeap->nRes>=pHeap->nMax
        && vec1AnyLessThan(aAcc, (float)pHeap->fMin)==0
       ){
         goto skip;
@@ -8513,8 +8520,9 @@ static void vec1ScanBlocked(
     for(ii=0; ii<nSlot; ii++){
       float dist = aAcc[ii];
 
-      if( dist<pHeap->fMin 
-      && (aMask==0 || (aMask[(iBlk*VEC1_PQ_BLOCKSIZE+ii)/8] & (1 << (ii%8)))==0)
+      if( (dist==dist)
+       && (dist<pHeap->fMin || pHeap->nRes<pHeap->nMax || pHeap->bStreaming)
+       && (aMask==0 || (aMask[(iBlk*VEC1_PQ_BLOCKSIZE+ii)/8] & (1 << (ii%8)))==0)
       ){
         i64 iRowid = 0; 
         if( szRowid==4 ){
@@ -12163,19 +12171,27 @@ static int vec1UpdateMethod(
         rc = vec1GetSql(pTab, VEC1_SQL_INSERT_BASE, &pInsert);
         if( rc==SQLITE_OK ){
           int ii;
-          sqlite3_bind_value(pInsert, 1, argv[1]);
-          if( vec1ModelIsFlat(&pTab->mod) ){
-            sqlite3_bind_int(pInsert, 2, iBucket);
-          }else{
-            sqlite3_bind_blob(pInsert, 2, aVec, nVec, SQLITE_STATIC);
+          rc = sqlite3_bind_value(pInsert, 1, argv[1]);
+          if( rc==SQLITE_OK ){
+            if( vec1ModelIsFlat(&pTab->mod) ){
+              rc = sqlite3_bind_int(pInsert, 2, iBucket);
+            }else{
+              rc = sqlite3_bind_blob(pInsert, 2, aVec, nVec, SQLITE_STATIC);
+            }
           }
-          for(ii=0; ii<pTab->nMeta; ii++){
-            sqlite3_bind_value(pInsert, 3+ii, argv[2+VEC1_COLUMN_VECTOR+1+ii]);
+          for(ii=0; rc==SQLITE_OK && ii<pTab->nMeta; ii++){
+            rc = sqlite3_bind_value(
+                pInsert, 3+ii, argv[2+VEC1_COLUMN_VECTOR+1+ii]
+            );
           }
 
-          sqlite3_step(pInsert);
-          rc = sqlite3_reset(pInsert);
-          *pRowid = sqlite3_last_insert_rowid(pTab->db);
+          if( rc==SQLITE_OK ){
+            sqlite3_step(pInsert);
+            rc = sqlite3_reset(pInsert);
+            *pRowid = sqlite3_last_insert_rowid(pTab->db);
+          }else{
+            sqlite3_reset(pInsert);
+          }
         }
       }
 
