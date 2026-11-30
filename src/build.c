@@ -4489,7 +4489,15 @@ static void sqlite3RefillIndex(Parse *pParse, Index *pIndex, int memRootPage){
     ** a different order from the main table.
     ** See ticket: https://sqlite.org/src/info/bba7b69f9849b5bf
     */
+#ifdef DOLTLITE_PROLLY
+    extern int pagerShimIsShim(const Pager*);
+    if( IsPrimaryKeyIndex(pIndex)
+     || !pagerShimIsShim(sqlite3BtreePager(db->aDb[iDb].pBt)) ){
+      sqlite3VdbeAddOp1(v, OP_SeekEnd, iIdx);
+    }
+#else
     sqlite3VdbeAddOp1(v, OP_SeekEnd, iIdx);
+#endif
   }
   sqlite3VdbeAddOp2(v, OP_IdxInsert, iIdx, regRecord);
   sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
