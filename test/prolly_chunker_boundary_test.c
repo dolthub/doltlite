@@ -1116,6 +1116,14 @@ static void test_xxh32_golden(void){
     sqlite3_snprintf(sizeof(zName), zName, "xxh32 key=%d", aXxh[i].key);
     check(zName, got==aXxh[i].h);
   }
+  {
+    u32 hNull = prollyXXH32(0, 0, 0);
+    u32 hEmpty = prollyXXH32((const u8*)"", 0, 0);
+    check("xxh32(NULL, 0, 0) == 0x02CC5D05", hNull==0x02CC5D05U);
+    check("xxh32(NULL, 0, 0) == xxh32(\"\", 0, 0)", hNull==hEmpty);
+    check("xxh32(NULL, 0, seed) == xxh32(\"\", 0, seed)",
+        prollyXXH32(0, 0, 0x12345678U)==prollyXXH32((const u8*)"", 0, 0x12345678U));
+  }
 }
 
 static void test_weibull_golden(void){

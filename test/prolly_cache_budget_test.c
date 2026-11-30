@@ -4,6 +4,7 @@
 #include "doltlite_remotesrv.h"
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 #include <unistd.h>
 #include "lib/test_tmpdir.h"
 
@@ -1774,6 +1775,70 @@ static void testWideReleaseScanAccounting(void){
   prollyCacheFree(&cache);
 }
 
+static void testOwnedBounds(void){
+  ProllyCache cache;
+  ProllyHash hash = nodeHash(9001);
+  ProllyCacheEntry *p;
+  u8 *pData;
+  int rc;
+  sqlite3_int64 nBefore;
+
+  check("init owned-bounds cache", prollyCacheInit(&cache, 64*1024)==SQLITE_OK);
+  nBefore = sqlite3_memory_used();
+
+  pData = (u8*)sqlite3_malloc(16);
+  check("alloc owned INT_MAX buf", pData!=0);
+  rc = SQLITE_OK;
+  p = prollyCachePutOwned(&cache, &hash, pData, INT_MAX, &rc);
+  check("putOwned rejects INT_MAX without double-free",
+      p==0 && rc==SQLITE_TOOBIG && sqlite3_memory_used()==nBefore);
+
+  pData = (u8*)sqlite3_malloc(16);
+  check("alloc owned overflow-edge buf", pData!=0);
+  rc = SQLITE_OK;
+  p = prollyCachePutOwned(&cache, &hash, pData,
+      INT_MAX - PROLLY_NODE_BUFFER_SLOP + 1, &rc);
+  check("putOwned rejects INT_MAX-SLOP+1 without double-free",
+      p==0 && rc==SQLITE_TOOBIG && sqlite3_memory_used()==nBefore);
+
+  pData = (u8*)sqlite3_malloc(16);
+  check("alloc owned negative buf", pData!=0);
+  rc = SQLITE_OK;
+  p = prollyCachePutOwned(&cache, &hash, pData, -1, &rc);
+  check("putOwned rejects -1 without double-free",
+      p==0 && rc==SQLITE_CORRUPT && sqlite3_memory_used()==nBefore);
+
+  pData = (u8*)sqlite3_malloc(16);
+  check("alloc transient INT_MAX buf", pData!=0);
+  rc = SQLITE_OK;
+  p = prollyCachePutTransientOwned(&hash, pData, INT_MAX, INT_MAX, &rc);
+  check("putTransientOwned rejects INT_MAX without double-free",
+      p==0 && rc==SQLITE_TOOBIG && sqlite3_memory_used()==nBefore);
+
+  pData = (u8*)sqlite3_malloc(16);
+  check("alloc transient phys INT_MAX buf", pData!=0);
+  rc = SQLITE_OK;
+  p = prollyCachePutTransientOwned(&hash, pData, 16, INT_MAX, &rc);
+  check("putTransientOwned rejects phys INT_MAX without double-free",
+      p==0 && rc==SQLITE_TOOBIG && sqlite3_memory_used()==nBefore);
+
+  pData = (u8*)sqlite3_malloc(16);
+  check("alloc transient negative nData buf", pData!=0);
+  rc = SQLITE_OK;
+  p = prollyCachePutTransientOwned(&hash, pData, -1, 16, &rc);
+  check("putTransientOwned rejects nData=-1 without double-free",
+      p==0 && rc==SQLITE_CORRUPT && sqlite3_memory_used()==nBefore);
+
+  pData = (u8*)sqlite3_malloc(16);
+  check("alloc transient negative nDataPhys buf", pData!=0);
+  rc = SQLITE_OK;
+  p = prollyCachePutTransientOwned(&hash, pData, 16, -1, &rc);
+  check("putTransientOwned rejects nDataPhys=-1 without double-free",
+      p==0 && rc==SQLITE_CORRUPT && sqlite3_memory_used()==nBefore);
+
+  prollyCacheFree(&cache);
+}
+
 int main(void){
   char zPath[160];
   sqlite3 *db = 0;
@@ -1889,6 +1954,7 @@ int main(void){
   testSharedPrefixes();
   testPointReadLeavesNotCompacted();
   testWideReleaseScanAccounting();
+  testOwnedBounds();
   printf("%d passed, %d failed\n", nPass, nFail);
   return nFail!=0;
 }

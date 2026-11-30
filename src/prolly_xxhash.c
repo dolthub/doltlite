@@ -28,41 +28,47 @@ static u32 xxh_round(u32 acc, u32 input){
 }
 
 u32 prollyXXH32(const u8 *p, int n, u32 seed){
-  const u8 *end = p + n;
   u32 h32;
 
-  if( n >= 16 ){
-    const u8 *limit = end - 16;
-    u32 v1 = seed + XXH_PRIME32_1 + XXH_PRIME32_2;
-    u32 v2 = seed + XXH_PRIME32_2;
-    u32 v3 = seed + 0;
-    u32 v4 = seed - XXH_PRIME32_1;
-
-    do {
-      v1 = xxh_round(v1, xxh_read32_le(p)); p += 4;
-      v2 = xxh_round(v2, xxh_read32_le(p)); p += 4;
-      v3 = xxh_round(v3, xxh_read32_le(p)); p += 4;
-      v4 = xxh_round(v4, xxh_read32_le(p)); p += 4;
-    } while( p <= limit );
-
-    h32 = xxh_rotl32(v1, 1)  + xxh_rotl32(v2, 7)
-        + xxh_rotl32(v3, 12) + xxh_rotl32(v4, 18);
-  } else {
+  if( n <= 0 ){
     h32 = seed + XXH_PRIME32_5;
-  }
+    h32 += (u32)n;
+  } else {
+    const u8 *end = p + n;
 
-  h32 += (u32)n;
+    if( end - p >= 16 ){
+      const u8 *limit = end - 16;
+      u32 v1 = seed + XXH_PRIME32_1 + XXH_PRIME32_2;
+      u32 v2 = seed + XXH_PRIME32_2;
+      u32 v3 = seed + 0;
+      u32 v4 = seed - XXH_PRIME32_1;
 
-  while( p + 4 <= end ){
-    h32 += xxh_read32_le(p) * XXH_PRIME32_3;
-    h32 = xxh_rotl32(h32, 17) * XXH_PRIME32_4;
-    p += 4;
-  }
+      do {
+        v1 = xxh_round(v1, xxh_read32_le(p)); p += 4;
+        v2 = xxh_round(v2, xxh_read32_le(p)); p += 4;
+        v3 = xxh_round(v3, xxh_read32_le(p)); p += 4;
+        v4 = xxh_round(v4, xxh_read32_le(p)); p += 4;
+      } while( p <= limit );
 
-  while( p < end ){
-    h32 += (u32)(*p) * XXH_PRIME32_5;
-    h32 = xxh_rotl32(h32, 11) * XXH_PRIME32_1;
-    p++;
+      h32 = xxh_rotl32(v1, 1)  + xxh_rotl32(v2, 7)
+          + xxh_rotl32(v3, 12) + xxh_rotl32(v4, 18);
+    } else {
+      h32 = seed + XXH_PRIME32_5;
+    }
+
+    h32 += (u32)n;
+
+    while( end - p >= 4 ){
+      h32 += xxh_read32_le(p) * XXH_PRIME32_3;
+      h32 = xxh_rotl32(h32, 17) * XXH_PRIME32_4;
+      p += 4;
+    }
+
+    while( p < end ){
+      h32 += (u32)(*p) * XXH_PRIME32_5;
+      h32 = xxh_rotl32(h32, 11) * XXH_PRIME32_1;
+      p++;
+    }
   }
 
   h32 ^= h32 >> 15;

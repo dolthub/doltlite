@@ -4,6 +4,7 @@
 #include "prolly_cursor.h"
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 static void cacheNoteLargeScan(ProllyCacheEntry *pEntry, ProllyCursor *cur){
   if( cur->bLargeScan ){
@@ -82,10 +83,13 @@ static int cacheReadAheadNode(
   ProllyCursor *cur = (ProllyCursor*)pCtx;
   ProllyCache *pCache = cur->pCache;
   ProllyCacheEntry *pEntry;
-  u8 *pCopy = sqlite3_malloc(nData+PROLLY_NODE_BUFFER_SLOP);
+  u8 *pCopy;
   int rc = SQLITE_OK;
+  if( nData<0 ) return SQLITE_CORRUPT;
+  if( nData>INT_MAX-PROLLY_NODE_BUFFER_SLOP ) return SQLITE_TOOBIG;
+  pCopy = sqlite3_malloc64((u64)nData + PROLLY_NODE_BUFFER_SLOP);
   if( !pCopy ) return SQLITE_NOMEM;
-  memcpy(pCopy, pData, nData);
+  if( nData>0 ) memcpy(pCopy, pData, nData);
   pEntry = prollyCachePutOwned(pCache, pHash, pCopy, nData, &rc);
   if( pEntry ){
     pEntry->bAllowPrefix = cur->bAllowPrefix;

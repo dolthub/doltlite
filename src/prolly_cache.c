@@ -7,6 +7,7 @@
 #include "sortkey.h"
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 /* Wide leaves are cached only as their compacted rows: a blob is read from
 ** disk each time it is needed, so full wide leaves never crowd out the
@@ -123,6 +124,17 @@ static ProllyCacheEntry *cacheEntryNewOwned(
   int rc;
 
   if( pRc ) *pRc = SQLITE_OK;
+  if( nData<0 || nDataPhys<0 ){
+    sqlite3_free(pData);
+    if( pRc ) *pRc = SQLITE_CORRUPT;
+    return 0;
+  }
+  if( nData>INT_MAX-PROLLY_NODE_BUFFER_SLOP
+   || nDataPhys>INT_MAX-PROLLY_NODE_BUFFER_SLOP ){
+    sqlite3_free(pData);
+    if( pRc ) *pRc = SQLITE_TOOBIG;
+    return 0;
+  }
   pEntry = (ProllyCacheEntry *)sqlite3_malloc(sizeof(ProllyCacheEntry));
   if( pEntry==0 ){
     sqlite3_free(pData);
@@ -132,8 +144,8 @@ static ProllyCacheEntry *cacheEntryNewOwned(
   memset(pEntry, 0, sizeof(*pEntry));
 
   {
-    u8 *pPadded = (u8*)sqlite3_realloc(
-        pData, nDataPhys + PROLLY_NODE_BUFFER_SLOP);
+    u8 *pPadded = (u8*)sqlite3_realloc64(
+        pData, (u64)nDataPhys + PROLLY_NODE_BUFFER_SLOP);
     if( pPadded==0 ){
       sqlite3_free(pData);
       sqlite3_free(pEntry);
@@ -915,6 +927,13 @@ static ProllyCacheEntry *cacheInsert(
 
   if( pRc ) *pRc = SQLITE_OK;
 
+  if( nData<0 || nData>INT_MAX-PROLLY_NODE_BUFFER_SLOP ){
+    if( pBorrow ) chunkStoreBorrowRelease(pBorrow);
+    else sqlite3_free(pData);
+    if( pRc ) *pRc = nData<0 ? SQLITE_CORRUPT : SQLITE_TOOBIG;
+    return 0;
+  }
+
   /* Existence check for a chunk the caller already looked up or just built.
   ** Counting it as a miss doubles every cold load. */
   pEntry = cacheGet(cache, hash, 0, 0);
@@ -925,8 +944,8 @@ static ProllyCacheEntry *cacheInsert(
   }
 
   pEntry = 0;
-  if( cache->nByte + (pBorrow ? 0 : nData + PROLLY_NODE_BUFFER_SLOP)
-      + sizeof(ProllyCacheEntry)>cache->nMaxByte ){
+  if( cache->nByte + (pBorrow ? 0 : (i64)nData + PROLLY_NODE_BUFFER_SLOP)
+      + (i64)sizeof(ProllyCacheEntry)>cache->nMaxByte ){
     pEntry = cacheEvictOne(cache);
   }
 
@@ -942,7 +961,8 @@ static ProllyCacheEntry *cacheInsert(
   }
 
   if( !pBorrow ){
-    u8 *pPadded = (u8*)sqlite3_realloc(pData, nData + PROLLY_NODE_BUFFER_SLOP);
+    u8 *pPadded = (u8*)sqlite3_realloc64(
+        pData, (u64)nData + PROLLY_NODE_BUFFER_SLOP);
     if( pPadded==0 ){
       sqlite3_free(pData);
       sqlite3_free(pEntry);
