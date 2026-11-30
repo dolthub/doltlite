@@ -285,21 +285,70 @@ if [ -n "${TESTFIXTURE_PRELUDE:-}" ]; then
   fixture_args+=("$TESTFIXTURE_PRELUDE")
 fi
 
-for test in "$@"; do
-  expected_specs="$(expected_for "$test")"
-  termination_contracts="$(termination_contracts_for "$test")"
+suite_file_for() {
   # Extension suites run from their own directory so they source their
   # *_common.tcl helper; lint_orphaned_suites.sh keeps basenames unique.
-  suite_file="$SCRIPT_DIR/${test}.test"
-  if [ ! -f "$suite_file" ]; then
-    for candidate in "$SCRIPT_DIR"/../ext/*/test/"${test}.test" "$SCRIPT_DIR"/../ext/*/"${test}.test"; do
+  local file="$SCRIPT_DIR/$1.test" candidate
+  if [ ! -f "$file" ]; then
+    for candidate in "$SCRIPT_DIR"/../ext/*/test/"$1.test" "$SCRIPT_DIR"/../ext/*/"$1.test"; do
       if [ -f "$candidate" ]; then
-        suite_file="$candidate"
+        file="$candidate"
         break
       fi
     done
   fi
-  if [ -n "$termination_contracts" ]; then
+  printf '%s\n' "$file"
+}
+
+# TESTFIXTURE_JOBS=n runs n suites at a time. Suites share scratch file names,
+# so each runs in a directory of its own holding links to the build's
+# executables; results are still reported in argument order.
+JOBS="${TESTFIXTURE_JOBS:-1}"
+case "$JOBS" in ''|*[!0-9]*|0) echo "ERROR: TESTFIXTURE_JOBS must be a positive integer: $JOBS"; exit 1 ;; esac
+BUILD_DIR="$PWD"
+RESULT_DIR=""
+if [ "$JOBS" -gt 1 ]; then
+  RESULT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/doltlite-testfixture-results.XXXXXX")
+  trap 'rm -rf "$RESULT_DIR"' EXIT
+  run_suite_isolated() {
+    local idx="$1" test="$2" dir entry status
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/doltlite-testfixture.XXXXXX")
+    for entry in "$BUILD_DIR"/*; do
+      if [ -f "$entry" ] && [ -x "$entry" ]; then ln -s "$entry" "$dir/$(basename "$entry")"; fi
+    done
+    (cd "$dir" && run_with_timeout "$TIMEOUT" "${fixture_args[@]}" "$(suite_file_for "$test")") \
+      > "$RESULT_DIR/$idx.out" 2>&1 9<&-
+    status=$?
+    rm -rf "$dir"
+    echo "$status" > "$RESULT_DIR/$idx.tmp"
+    mv "$RESULT_DIR/$idx.tmp" "$RESULT_DIR/$idx.status"
+  }
+  (
+    mkfifo "$RESULT_DIR/slots"
+    exec 9<>"$RESULT_DIR/slots"
+    for ((i = 0; i < JOBS; i++)); do echo >&9; done
+    idx=0
+    for test in "$@"; do
+      read -r -u 9
+      ( run_suite_isolated "$idx" "$test"; echo >&9 ) &
+      idx=$((idx + 1))
+    done
+    wait
+  ) &
+fi
+
+suite_index=-1
+for test in "$@"; do
+  suite_index=$((suite_index + 1))
+  expected_specs="$(expected_for "$test")"
+  termination_contracts="$(termination_contracts_for "$test")"
+  suite_file="$(suite_file_for "$test")"
+  if [ -n "$RESULT_DIR" ]; then
+    while [ ! -f "$RESULT_DIR/$suite_index.status" ]; do sleep 0.2; done
+    out=$(cat "$RESULT_DIR/$suite_index.out")
+    process_status=$(cat "$RESULT_DIR/$suite_index.status")
+    rm -f "$RESULT_DIR/$suite_index.out" "$RESULT_DIR/$suite_index.status"
+  elif [ -n "$termination_contracts" ]; then
     test_workdir=$(mktemp -d "${TMPDIR:-/tmp}/doltlite-testfixture.XXXXXX")
     ln -s "$TESTFIXTURE_BIN" "$test_workdir/testfixture"
     if out=$(cd "$test_workdir" && run_with_timeout "$TIMEOUT" "${fixture_args[@]}" "$suite_file" 2>&1); then
