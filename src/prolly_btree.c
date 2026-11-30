@@ -2287,7 +2287,7 @@ int prollyBtreeClearTable(Btree *p, int iTable, i64 *pnChange){
 }
 int sqlite3BtreeClearTable(Btree *p, int iTable, i64 *pnChange){
   if( !p ) return SQLITE_OK;
-  return p->pOps->xClearTable(p, iTable, pnChange);
+  return btreeReadResult(p, p->pOps->xClearTable(p, iTable, pnChange));
 }
 
 int prollyBtCursorClearTableOfCursor(BtCursor *pCur){
@@ -2705,6 +2705,7 @@ int sqlite3SchemaMutexHeld(sqlite3 *db, int iDb, Schema *pSchema){
 int sqlite3BtreeTripAllCursors(Btree *p, int errCode, int writeOnly){
   BtCursor *pCur;
   BtShared *pBt;
+  int rc = SQLITE_OK;
 
   if( !p ) return SQLITE_OK;
   if( p->pOrigBtree ){
@@ -2715,19 +2716,25 @@ int sqlite3BtreeTripAllCursors(Btree *p, int errCode, int writeOnly){
   if( !pBt ) return SQLITE_OK;
 
   for(pCur=pBt->pCursor; pCur; pCur=pCur->pNext){
-    if( writeOnly && !(pCur->curFlags & BTCF_WriteFlag) ){
-      continue;
+    if( writeOnly && (pCur->curFlags & BTCF_WriteFlag)==0 ){
+      if( pCur->eState==CURSOR_VALID || pCur->eState==CURSOR_SKIPNEXT ){
+        rc = saveCursorPosition(pCur);
+        if( rc!=SQLITE_OK ){
+          (void)sqlite3BtreeTripAllCursors(p, rc, 0);
+          break;
+        }
+      }
+    }else{
+      prollyBtCursorClearCursor(pCur);
+      pCur->pMutMap = 0;
+      if( errCode ){
+        pCur->eState = CURSOR_FAULT;
+        pCur->skipNext = errCode;
+      }
     }
-    if( pCur->eState==CURSOR_VALID || pCur->eState==CURSOR_SKIPNEXT ){
-      int rc = saveCursorPosition(pCur);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-    if( errCode ){
-      pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = errCode;
-    }
+    prollyCursorReleaseAll(&pCur->pCur);
   }
-  return SQLITE_OK;
+  return rc;
 }
 static int btreeGenericTransferRow(BtCursor *pDest, BtCursor *pSrc, i64 iKey){
   int rc;

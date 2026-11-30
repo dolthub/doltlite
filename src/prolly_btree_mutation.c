@@ -1746,7 +1746,8 @@ int sqlite3BtreeInsert(
   if( pCur->pCurOps!=&prollyCursorOps ){
     flags &= ~(BTREE_ISUPDATE|BTREE_REWRITE);
   }
-  return pCur->pCurOps->xInsert(pCur, pPayload, flags, seekResult);
+  return btreeReadResult(pCur->pBtree,
+      pCur->pCurOps->xInsert(pCur, pPayload, flags, seekResult));
 }
 
 int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
@@ -1762,7 +1763,7 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
   int hasSavedKey = 0;
   ProllyMutMapEntry *pDelEntry = 0;
 
-  if( pCur->eState==CURSOR_FAULT && pCur->bCatalogGone ){
+  if( pCur->eState==CURSOR_FAULT ){
     return doltliteBtreeCursorFaultCode(pCur);
   }
   pCur->deferredMergedSeek = 0;
@@ -2043,7 +2044,7 @@ delete_cleanup:
 }
 int sqlite3BtreeDelete(BtCursor *pCur, u8 flags){
   if( !pCur ) return SQLITE_OK;
-  return pCur->pCurOps->xDelete(pCur, flags);
+  return btreeReadResult(pCur->pBtree, pCur->pCurOps->xDelete(pCur, flags));
 }
 
 int prollyBtCursorTransferRow(BtCursor *pDest, BtCursor *pSrc, i64 iKey){
@@ -2248,7 +2249,8 @@ int prollyBtCursorPutData(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   return rc;
 }
 int sqlite3BtreePutData(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
-  return pCur->pCurOps->xPutData(pCur, offset, amt, pBuf);
+  return btreeReadResult(pCur->pBtree,
+      pCur->pCurOps->xPutData(pCur, offset, amt, pBuf));
 }
 
 void prollyBtCursorIncrblobCursor(BtCursor *pCur){

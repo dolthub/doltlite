@@ -378,4 +378,76 @@ foreach boundary {autocommit begin} {
   } {0 0}
 }
 
+# Regression test for #5899: sqlite3BtreeProllyIndexMovetoExact must wrap
+# prollyIndexMoveto in btreeReadResult so swept chunks report SQLITE_BUSY
+# instead of raw SQLITE_NOTFOUND.
+reset_db
+db eval {
+  CREATE TABLE tw(id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+  INSERT INTO tw VALUES('main','m');
+  SELECT dolt_commit('-Am','main');
+  SELECT dolt_checkout('-b','feat');
+  INSERT INTO tw VALUES('feat','f');
+  SELECT dolt_commit('-am','feat');
+}
+do_test deleted-branch-without-rowid-exact.opcode {
+  expr {[lsearch [db eval {EXPLAIN SELECT 1 WHERE 'feat' IN (SELECT id FROM tw)}] NotFound]>=0}
+} 1
+exec $engine -bail [file normalize test.db] {
+  SELECT dolt_branch('-D','feat'); SELECT dolt_gc();
+}
+db eval {PRAGMA shrink_memory; BEGIN}
+do_test deleted-branch-without-rowid-exact.refused {
+  list [catch {db eval {SELECT 1 WHERE 'feat' IN (SELECT id FROM tw)}} msg] \
+    [expr {[db errorcode]&255}]
+} {1 5}
+if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
+do_execsql_test deleted-branch-without-rowid-exact.recover {
+  SELECT dolt_checkout('main');
+  SELECT id, v FROM tw ORDER BY id;
+  PRAGMA integrity_check;
+} {0 main m ok}
+
+# Regression test for #5913: sqlite3BtreeInsert, sqlite3BtreeDelete,
+# sqlite3BtreePutData, and sqlite3BtreeClearTable must wrap errors in
+# btreeReadResult so swept chunks during an active write txn report
+# SQLITE_BUSY instead of raw SQLITE_NOTFOUND.
+foreach {mode op} {
+  insert {db eval {INSERT INTO t VALUES(3,'new')}}
+  delete {db eval {DELETE FROM t WHERE id=2}}
+  clear  {db eval {DELETE FROM t}}
+  putdata {
+    set fd [db incrblob t b 2]
+    puts -nonewline $fd "XXXX"
+    close $fd
+  }
+} {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+    CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, zeroblob(64));
+    INSERT INTO other VALUES(1, 'main');
+    SELECT dolt_commit('-Am','main');
+    SELECT dolt_checkout('-b','feat');
+    INSERT INTO t VALUES(2, zeroblob(64));
+    SELECT dolt_commit('-am','feat');
+  }
+  exec $engine -bail [file normalize test.db] {
+    SELECT dolt_branch('-D','feat'); SELECT dolt_gc();
+  }
+  db eval {PRAGMA shrink_memory; BEGIN}
+  do_test deleted-branch-write-$mode.refused {
+    set rc [catch $op msg]
+    if {[info exists fd]} {catch {close $fd}; unset fd}
+    list $rc [expr {[db errorcode]&255}]
+  } {1 5}
+  if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
+  do_execsql_test deleted-branch-write-$mode.recover {
+    SELECT dolt_checkout('main');
+    SELECT id FROM t ORDER BY id;
+    PRAGMA integrity_check;
+  } {0 1 ok}
+}
+
 finish_test

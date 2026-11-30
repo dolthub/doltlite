@@ -1425,7 +1425,8 @@ int sqlite3BtreeProllyIndexMovetoExact(
   int *pRes
 ){
   if( pCur && pCur->pCurOps==&prollyCursorOps ){
-    return prollyIndexMoveto(pCur, pIdxKey, pRes, 1);
+    return btreeReadResult(pCur->pBtree,
+        prollyIndexMoveto(pCur, pIdxKey, pRes, 1));
   }
   return sqlite3BtreeIndexMoveto(pCur, pIdxKey, pRes);
 }
