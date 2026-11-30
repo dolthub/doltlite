@@ -104,9 +104,9 @@ static char *mergeStatusSourceName(
 ** unspecified. Empty must not use sqlite3_str_finish: NULL looks like OOM. */
 static int mergeStatusUnmergedTables(sqlite3 *db, char **pzOut){
   static const char *zSql =
-    "SELECT \"table\" FROM dolt_conflicts"
-    " UNION SELECT \"table\" FROM dolt_constraint_violations"
-    " UNION SELECT table_name FROM dolt_schema_conflicts"
+    "SELECT \"table\" FROM main.dolt_conflicts"
+    " UNION SELECT \"table\" FROM main.dolt_constraint_violations"
+    " UNION SELECT table_name FROM main.dolt_schema_conflicts"
     " ORDER BY 1";
   sqlite3_stmt *pStmt = 0;
   sqlite3_str *pStr;
