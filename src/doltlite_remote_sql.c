@@ -2529,8 +2529,12 @@ static int remFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite
   if( !cs ) return SQLITE_OK;
   refsTableGetRemotes(&cs->refs, &nRm, &aRm);
   if( n==1 && a==1 ){
-    const char *zName = (const char*)sqlite3_value_text(v[0]);
-    int i = csFindNamedRef(aRm, nRm, (int)sizeof(RemoteRef), zName);
+    const char *zName;
+    int i;
+    if( sqlite3_value_type(v[0])==SQLITE_NULL ) return SQLITE_OK;
+    zName = (const char*)sqlite3_value_text(v[0]);
+    if( !zName ) return SQLITE_NOMEM;
+    i = csFindNamedRef(aRm, nRm, (int)sizeof(RemoteRef), zName);
     if( i<0 ) return SQLITE_OK;
     aRm += i;
     nRm = 1;

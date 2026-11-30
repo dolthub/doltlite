@@ -1,5 +1,11 @@
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include "sqlite3.h"
 #include "doltlite_remotesrv.h"
 
@@ -7,6 +13,10 @@ extern int doltliteRemoteSrvInitForTest(
   const DoltliteServeOpts *o,
   int *pMutexInit,
   int *pCondInit
+);
+extern int doltliteRemoteSrvListenNonBlockForTest(
+  const DoltliteServeOpts *o,
+  int *pNonBlock
 );
 
 typedef struct FaultAllocator FaultAllocator;
@@ -242,6 +252,51 @@ int main(void){
   check("async_directory_copy_oom_injected", gFault.triggered);
   check("async_directory_copy_oom_frees_allocations",
         gFault.nOutstanding==nBaseline);
+
+  /* Regression test for #5908: listenFd must be non-blocking so a client
+  ** abort/RST between poll() and accept() cannot stall serverLoop() or
+  ** deadlock doltliteServerStop(). */
+  setFailure(-1);
+  {
+    int nonBlock = 0;
+    DoltliteServer *pSrv;
+    rc = doltliteRemoteSrvListenNonBlockForTest(&opts, &nonBlock);
+    check("listen_fd_init_ok", rc==SQLITE_OK);
+    check("listen_fd_is_nonblocking", nonBlock==1);
+    check("listen_fd_test_frees_allocations",
+          gFault.nOutstanding==nBaseline);
+
+    pSrv = doltliteServeAsyncOpts(&opts);
+    check("async_serve_for_rst_starts", pSrv!=0);
+    if( pSrv ){
+#ifndef _WIN32
+      int port = doltliteServerPort(pSrv);
+      int k;
+      for(k=0; k<8; k++){
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if( fd>=0 ){
+          struct sockaddr_in sa;
+          struct linger lg;
+          memset(&sa, 0, sizeof(sa));
+          sa.sin_family = AF_INET;
+          sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+          sa.sin_port = htons((unsigned short)port);
+          lg.l_onoff = 1;
+          lg.l_linger = 0;
+          setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+          if( connect(fd, (struct sockaddr*)&sa, sizeof(sa))==0 ){
+            close(fd);
+          }else{
+            close(fd);
+          }
+        }
+      }
+#endif
+      doltliteServerStop(pSrv);
+    }
+    check("async_serve_after_rst_frees_allocations",
+          gFault.nOutstanding==nBaseline);
+  }
 
   setFailure(-1);
   sqlite3_shutdown();
