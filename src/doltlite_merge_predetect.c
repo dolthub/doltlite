@@ -298,42 +298,6 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
   return SQLITE_OK;
 }
 
-static int mergeIsIdentifierToken(const char *z, int type);
-static int mergeIdentifiersEqual(
-  const char *a, int nA, const char *b, int nB, int bToken
-);
-
-/* Identifier scan, quoted or bare (SQLite may quote). Indexes start
-** at the column list so the index name cannot match. Over-matches by
-** design: an expression index or view naming it breaks the same way. */
-static int mergeSqlNamesColumn(const char *zSql, const char *zType,
-                               const char *zColumn){
-  const char *z;
-  int nCol;
-
-  if( !zSql || !zType || !zColumn || !zColumn[0] ) return 0;
-  nCol = (int)strlen(zColumn);
-  z = zSql;
-  if( strcmp(zType, "index")==0 ){
-    while( *z ){
-      int type, nTok = sqlite3GetToken((const u8*)z, &type);
-      if( nTok<=0 ) return 0;
-      z += nTok;
-      if( type==TK_LP ) break;
-    }
-    if( !*z ) return 0;
-  }
-  while( *z ){
-    int type, nTok = sqlite3GetToken((const u8*)z, &type);
-    if( nTok<=0 ) break;
-    if( mergeIsIdentifierToken(z, type)
-     && mergeIdentifiersEqual(z, nTok, zColumn, nCol, 0) ){
-      return 1;
-    }
-    z += nTok;
-  }
-  return 0;
-}
 
 static int mergeSideRenamedColumnTo(const char *zAncSql, const char *zSideSql,
                                     const char *zColumn, char **pzNew){
@@ -681,9 +645,6 @@ static int mergePass1CheckIndexOverDivergentAdd(MergePass1Ctx *c){
 ** an index cannot name a column the adopted table does not have.
 ** Position-stable renames, including a swap: same count, each slot's
 ** definition matches. Adds, drops, and type changes are not. */
-static int mergeTextsEqualModuloRenames(
-  const char *zAnc, const char *zSide, char **azPairs, int nPairs
-);
 static int mergePureRenamePairs(
   const char *zAncSql,
   const char *zSideSql,
@@ -805,70 +766,6 @@ static const char *mergeRenameMapLookup(char **az, int n, const char *zOld){
   return 0;
 }
 
-static int mergeIsIdentifierToken(const char *z, int type){
-  return type==TK_ID || (sqlite3Isalpha(*z) && type!=TK_BLOB);
-}
-
-static int mergeIdentifiersEqual(
-  const char *a, int nA,
-  const char *b, int nB,
-  int bToken
-){
-  char aQuote = 0, bQuote = 0;
-  if( nA>=2 && (*a=='"' || *a=='`' || *a=='[') ){
-    aQuote = *a=='[' ? ']' : *a;
-    a++; nA -= 2;
-  }
-  if( bToken && nB>=2 && (*b=='"' || *b=='`' || *b=='[') ){
-    bQuote = *b=='[' ? ']' : *b;
-    b++; nB -= 2;
-  }
-  while( nA>0 && nB>0 ){
-    u8 ca = (u8)*a++, cb = (u8)*b++;
-    nA--; nB--;
-    if( aQuote && aQuote!=']' && ca==aQuote && nA>0 && *a==aQuote ){
-      a++; nA--;
-    }
-    if( bQuote && bQuote!=']' && cb==bQuote && nB>0 && *b==bQuote ){
-      b++; nB--;
-    }
-    if( sqlite3UpperToLower[ca]!=sqlite3UpperToLower[cb] ) return 0;
-  }
-  return nA==0 && nB==0;
-}
-
-static int mergeTextsEqualModuloRenames(
-  const char *zAnc,
-  const char *zSide,
-  char **azPairs, int nPairs
-){
-  const char *a = zAnc;
-  const char *s = zSide;
-
-  if( !zAnc || !zSide ) return 0;
-  while( *a && *s ){
-    int aType, sType, i;
-    int nA = sqlite3GetToken((const u8*)a, &aType);
-    int nS = sqlite3GetToken((const u8*)s, &sType);
-    if( nA==nS && memcmp(a, s, nA)==0 ){
-      a += nA; s += nS;
-      continue;
-    }
-    if( !mergeIsIdentifierToken(a, aType)
-     || !mergeIsIdentifierToken(s, sType) ) return 0;
-    if( !mergeIdentifiersEqual(a, nA, s, nS, 1) ){
-      for(i=0; i+1<nPairs; i+=2){
-        if( mergeIdentifiersEqual(a, nA, azPairs[i],
-                                   (int)strlen(azPairs[i]), 0)
-         && mergeIdentifiersEqual(s, nS, azPairs[i+1],
-                                   (int)strlen(azPairs[i+1]), 0) ) break;
-      }
-      if( i+1>=nPairs ) return 0;
-    }
-    a += nA; s += nS;
-  }
-  return *a==0 && *s==0;
-}
 
 static int mergeTableTextHasColumn(const char *zTblSql, const char *zName){
   ParsedColumn *aCols = 0;
@@ -903,51 +800,6 @@ static int mergeSetEntryText(SchemaEntry *pSe, const char *zSql){
   return SQLITE_OK;
 }
 
-/* Pairs are (ancestor, side). One pass maps a post-rename index back. */
-static char *mergeRewriteInverse(const char *zSql, char **az, int n){
-  sqlite3_str *pOut = sqlite3_str_new(0);
-  const char *z = zSql ? zSql : "";
-  if( !pOut ) return 0;
-  while( *z ){
-    int type, i;
-    int nTok = sqlite3GetToken((const u8*)z, &type);
-    const char *zRep = 0;
-    if( mergeIsIdentifierToken(z, type) ){
-      for(i=0; i+1<n; i+=2){
-        if( mergeIdentifiersEqual(z, nTok, az[i+1], (int)strlen(az[i+1]), 0) ){
-          zRep = az[i];
-          break;
-        }
-      }
-    }
-    if( zRep ){
-      int newType;
-      int nNew = sqlite3GetToken((const u8*)zRep, &newType);
-      if( *z!='"' && *z!='`' && *z!='[' && newType==TK_ID
-       && (sqlite3Isalpha(*zRep) || *zRep=='_')
-       && nNew==(int)strlen(zRep) ){
-        sqlite3_str_appendall(pOut, zRep);
-      }else{
-        sqlite3_str_appendf(pOut, "\"%w\"", zRep);
-      }
-    }else{
-      sqlite3_str_append(pOut, z, nTok);
-    }
-    z += nTok;
-  }
-  return sqlite3_str_finish(pOut);
-}
-
-static char *mergeRewriteIdent(
-  const char *zSql,
-  const char *zOld,
-  const char *zNew
-){
-  char *az[2];
-  az[0] = (char*)zNew;
-  az[1] = (char*)zOld;
-  return mergeRewriteInverse(zSql, az, 2);
-}
 
 /* Emit renames whose target is free. A cycle is broken with a temp name.
 ** limit stays at the initial pair count; n shrinks as renames are emitted. */
@@ -1648,9 +1500,9 @@ int mergePreNormalizeRenamedDependents(
             char *zBack = 0, *zKeep = 0;
             if( pPick && pPick->zSql && !pDepAnc ){
               if( pDepTheirs && !pDepOurs && c!=2 && nRenT>0 )
-                zBack = mergeRewriteInverse(pPick->zSql, azRenT, nRenT);
+                zBack = mergeRewriteInverse(pPick->zSql, pPick->zType, azRenT, nRenT);
               else if( pDepOurs && !pDepTheirs && c!=1 && nRenO>0 )
-                zBack = mergeRewriteInverse(pPick->zSql, azRenO, nRenO);
+                zBack = mergeRewriteInverse(pPick->zSql, pPick->zType, azRenO, nRenO);
               if( zBack ){ zKeep = pPick->zSql; pPick->zSql = zBack; }
             }
             if( !pPick || !mergeDependentCoherent(pPick, azCand[c], azUni, nUni) ) bOk = 0;
@@ -1741,7 +1593,7 @@ int mergePreNormalizeRenamedDependents(
           pNew = pDepTheirs; azMap = azRenT; nMap = nRenT;
         }
         if( pNew && nMap>0 && pNew->zSql ){
-          zBack = mergeRewriteInverse(pNew->zSql, azMap, nMap);
+          zBack = mergeRewriteInverse(pNew->zSql, pNew->zType, azMap, nMap);
           if( !zBack ){ rc = SQLITE_NOMEM; goto table_done; }
           sqlite3_free(pNew->zSql);
           pNew->zSql = zBack;

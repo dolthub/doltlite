@@ -733,4 +733,14 @@ void mergeVbConflictChange(
   const ThreeWayChange *p, const MergeVbSides *pSides, ThreeWayChange *pOut
 );
 
+int mergeSqlNamesColumn(const char *zSql, const char *zType,
+                        const char *zColumn);
+int mergeTextsEqualModuloRenames(
+  const char *zAnc, const char *zSide, char **azPairs, int nPairs
+);
+char *mergeRewriteInverse(
+  const char *zSql, const char *zType, char **az, int n
+);
+char *mergeRewriteIdent(const char *zSql, const char *zOld, const char *zNew);
+
 #endif /* DOLTLITE_MERGE_INT_H */
