@@ -256,7 +256,7 @@ static int hasRecordedViolations(
 
   *pFound = 0;
   rc = sqlite3_prepare_v2(db,
-      "SELECT \"table\" FROM dolt_constraint_violations "
+      "SELECT \"table\" FROM main.dolt_constraint_violations "
       "WHERE num_violations>0", -1, &pStmt, 0);
   if( rc!=SQLITE_OK ) return rc;
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){

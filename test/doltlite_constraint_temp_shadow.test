@@ -117,4 +117,130 @@ foreach kind {notnull strict} {
   } {40 0 0 3 99 9 ok}
 }
 
+# Regression tests for #5861: TEMP tables named dolt_conflicts,
+# dolt_constraint_violations, or dolt_schema_conflicts must not shadow
+# main.dolt_* virtual tables inside dolt_merge_status or
+# dolt_verify_constraints (hasRecordedViolations).
+proc create_temp_dolt_shadow {name coldef} {
+  db config defensive 0
+  execsql "CREATE TEMP TABLE _shadow_tmp($coldef)"
+  execsql "PRAGMA writable_schema=ON"
+  execsql [string map [list @NAME@ $name @COLDEF@ $coldef] {
+    UPDATE temp.sqlite_master
+       SET name='@NAME@', tbl_name='@NAME@',
+           sql='CREATE TABLE @NAME@(@COLDEF@)'
+     WHERE name='_shadow_tmp'
+  }]
+  execsql "PRAGMA writable_schema=RESET"
+}
+
+# 1. dolt_merge_status with data conflict, constraint violation, and schema
+#    conflict shadowed by TEMP tables (incompatible schema and bogus rows).
+do_test merge-status-temp-shadow-vtabs {
+  reset_db
+  execsql {
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, pid INT REFERENCES parent(id));
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE s(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO parent VALUES(1);
+    INSERT INTO t VALUES(1,'base');
+    INSERT INTO s VALUES(1,'base');
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('src');
+    SELECT dolt_checkout('src');
+    INSERT INTO child VALUES(11,1);
+    UPDATE t SET v='theirs' WHERE id=1;
+    ALTER TABLE s ADD COLUMN c1 INT DEFAULT 1;
+    SELECT dolt_commit('-Am','theirs');
+    SELECT dolt_checkout('main');
+    DELETE FROM parent WHERE id=1;
+    UPDATE t SET v='ours' WHERE id=1;
+    ALTER TABLE s ADD COLUMN c1 TEXT DEFAULT 'x';
+    SELECT dolt_commit('-Am','ours');
+  }
+  # Shadow all three system vtabs with incompatible schemas first.
+  create_temp_dolt_shadow dolt_conflicts {x INT}
+  create_temp_dolt_shadow dolt_constraint_violations {x INT}
+  create_temp_dolt_shadow dolt_schema_conflicts {x INT}
+  execsql {BEGIN}
+  catchsql {SELECT dolt_merge('src')}
+  set r1 [execsql {SELECT is_merging, unmerged_tables FROM dolt_merge_status}]
+  execsql {
+    ROLLBACK;
+    DROP TABLE temp.dolt_conflicts;
+    DROP TABLE temp.dolt_constraint_violations;
+    DROP TABLE temp.dolt_schema_conflicts;
+  }
+  create_temp_dolt_shadow dolt_conflicts {"table" TEXT}
+  create_temp_dolt_shadow dolt_constraint_violations {"table" TEXT}
+  create_temp_dolt_shadow dolt_schema_conflicts {table_name TEXT}
+  execsql {
+    INSERT INTO temp.dolt_conflicts VALUES('fake_conflict');
+    INSERT INTO temp.dolt_constraint_violations VALUES('fake_cv');
+    INSERT INTO temp.dolt_schema_conflicts VALUES('fake_schema');
+    BEGIN;
+  }
+  catchsql {SELECT dolt_merge('src')}
+  set r2 [execsql {SELECT is_merging, unmerged_tables FROM dolt_merge_status}]
+  execsql {ROLLBACK}
+  list $r1 $r2
+} {{1 {child, s, t}} {1 {child, s, t}}}
+
+# 2. dolt_verify_constraints (hasRecordedViolations) shadowed by TEMP table
+#    dolt_constraint_violations (incompatible schema, empty shadowing real
+#    violations, and fake rows shadowing clean state).
+do_test verify-constraints-temp-shadow-vtab {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b INT);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, b INT);
+    INSERT INTO t VALUES(1,7);
+    INSERT INTO u VALUES(1,1);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('feature');
+    SELECT dolt_checkout('feature');
+    INSERT INTO t VALUES(2,NULL);
+    SELECT dolt_commit('-Am','feature');
+    SELECT dolt_checkout('main');
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, b INT NOT NULL);
+    INSERT INTO t2 SELECT * FROM t;
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+    SELECT dolt_commit('-Am','main');
+  }
+
+  # Clean state: fake TEMP dolt_constraint_violations must not report 1.
+  create_temp_dolt_shadow dolt_constraint_violations {"table" TEXT, num_violations INT}
+  execsql {
+    INSERT INTO temp.dolt_constraint_violations VALUES('u', 99);
+  }
+  set clean_all [execsql {SELECT dolt_verify_constraints()}]
+  set clean_u   [execsql {SELECT dolt_verify_constraints('u')}]
+
+  # Incompatible schema TEMP dolt_constraint_violations must not error.
+  execsql {DROP TABLE temp.dolt_constraint_violations}
+  create_temp_dolt_shadow dolt_constraint_violations {x INT}
+  set incompat_clean [execsql {SELECT dolt_verify_constraints()}]
+
+  # Recorded violation on t: delete the violating row in main.t so main.t
+  # matches HEAD (nChanged==0 -> skips scan and hits hasRecordedViolations
+  # directly), while the recorded violation remains in
+  # main.dolt_constraint_violations.
+  execsql {BEGIN}
+  catchsql {SELECT dolt_merge('feature')}
+  execsql {DELETE FROM main.t WHERE id=2}
+  set incompat_dirty [execsql {SELECT dolt_verify_constraints()}]
+  set incompat_u     [execsql {SELECT dolt_verify_constraints('u')}]
+  execsql {DROP TABLE temp.dolt_constraint_violations}
+  create_temp_dolt_shadow dolt_constraint_violations {"table" TEXT, num_violations INT}
+  set empty_dirty [execsql {SELECT dolt_verify_constraints()}]
+  set empty_t     [execsql {SELECT dolt_verify_constraints('t')}]
+  set empty_u     [execsql {SELECT dolt_verify_constraints('u')}]
+  execsql {ROLLBACK}
+
+  list $clean_all $clean_u $incompat_clean $incompat_dirty $incompat_u \
+       $empty_dirty $empty_t $empty_u
+} {0 0 0 1 0 1 1 0}
+
 finish_test
