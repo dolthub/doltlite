@@ -358,18 +358,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: fault-fuzz
-            bucket: fault-fuzz core-sql shell ddl-schema
-          - group: fts5
-            bucket: fts5
-          - group: storage
-            bucket: storage fts4-core rtree
-          - group: fts5-fault
-            bucket: fts5-fault vec1
+          - group: core
+            bucket: fault-fuzz core-sql shell ddl-schema storage fts4-core rtree vec1 vec1-fault
+          - group: fts
+            bucket: fts5 fts5-fault fts4-merge fts3
           - group: ported
             bucket: ported
-          - group: fts-misc
-            bucket: fts4-merge fts3 vec1-fault
           - group: slow-plain
             bucket: slow-plain
     steps:
