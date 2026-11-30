@@ -615,9 +615,12 @@ cleanup:
 #ifndef _WIN32
 static volatile sig_atomic_t gPollEintrCount = 0;
 static int gPollWakeFd = -1;
+static long long gPollArmedMs = 0;
+static volatile long long gPollFirstSigMs = -1;
 
 static void onPollTestAlarm(int sig) {
   (void)sig;
+  if (gPollEintrCount == 0) gPollFirstSigMs = doltliteMonotonicMs() - gPollArmedMs;
   gPollEintrCount++;
   if (gPollEintrCount >= 2 && gPollWakeFd >= 0) {
     char b = 'x';
@@ -632,6 +635,8 @@ static int testPollUntilEintr(void) {
   struct itimerval itv, zeroItv;
   doltlite_pollfd pfd;
   long long start, elapsed;
+  long long timeoutFirstMs = -1;
+  int timeoutSigs = 0;
   char drain;
   int rc = 1;
   int pollRc;
@@ -687,22 +692,28 @@ static int testPollUntilEintr(void) {
 
   gPollEintrCount = 0;
   gPollWakeFd = -1;
+  gPollFirstSigMs = -1;
+  gPollArmedMs = doltliteMonotonicMs();
   if (setitimer(ITIMER_REAL, &itv, NULL) != 0) {
     printf("FAIL  testPollUntilEintr: setitimer (timeout) failed\n");
     goto cleanup;
   }
 
+  /* The window is far longer than the timer period because hosted macOS
+  ** runners have delivered the first SIGALRM more than 120 ms late. */
   pfd.fd = fds[0];
   pfd.events = POLLIN;
   pfd.revents = 0;
   start = doltliteMonotonicMs();
-  pollRc = doltlitePollUntil(&pfd, start + 120);
+  pollRc = doltlitePollUntil(&pfd, start + 1000);
   elapsed = doltliteMonotonicMs() - start;
   setitimer(ITIMER_REAL, &zeroItv, NULL);
+  timeoutSigs = (int)gPollEintrCount;
+  timeoutFirstMs = gPollFirstSigMs;
 
-  if (pollRc != 0 || gPollEintrCount < 1 || elapsed < 100 || elapsed > 2000) {
-    printf("FAIL  testPollUntilEintr: timeout case pollRc=%d sigs=%d elapsed=%lldms\n",
-           pollRc, (int)gPollEintrCount, elapsed);
+  if (pollRc != 0 || timeoutSigs < 1 || elapsed < 980 || elapsed > 3000) {
+    printf("FAIL  testPollUntilEintr: timeout case pollRc=%d sigs=%d first=%lldms elapsed=%lldms\n",
+           pollRc, timeoutSigs, timeoutFirstMs, elapsed);
     goto cleanup;
   }
 
@@ -731,7 +742,8 @@ static int testPollUntilEintr(void) {
     goto cleanup;
   }
 
-  printf("  PASS  doltlitePollUntil retries across EINTR and honors deadline\n");
+  printf("  PASS  doltlitePollUntil retries across EINTR and honors deadline"
+         " (%d signals, first after %lldms)\n", timeoutSigs, timeoutFirstMs);
   rc = 0;
 
 cleanup:
