@@ -127,4 +127,56 @@ foreach storage {file memory} {
   }
 }
 
+# Regression tests for #5911: dolt_checkout('--', '<name>') must check out the
+# table even when <name> matches the current branch or a tag, while
+# dolt_checkout('<name>') without '--' preserves branch/tag semantics.
+foreach storage {file memory} {
+  set prefix checkout-dashdash-branch-$storage
+  reset_db
+  if {$storage eq "memory"} {
+    db close
+    sqlite3 db :memory:
+  }
+  db eval {
+    CREATE TABLE main(id INT PRIMARY KEY, v TEXT);
+    INSERT INTO main VALUES(1, 'orig');
+    SELECT dolt_commit('-Am', 'init main table');
+    UPDATE main SET v = 'dirty' WHERE id = 1;
+  }
+  do_execsql_test $prefix.without-dashdash-noop {
+    SELECT dolt_checkout('main');
+    SELECT id, v FROM main ORDER BY id;
+  } {0 1 dirty}
+  do_execsql_test $prefix.with-dashdash-reverts {
+    SELECT dolt_checkout('--', 'main');
+    SELECT id, v FROM main ORDER BY id;
+    SELECT count(*) FROM dolt_status;
+  } {0 1 orig 0}
+
+  set prefix checkout-dashdash-tag-$storage
+  reset_db
+  if {$storage eq "memory"} {
+    db close
+    sqlite3 db :memory:
+  }
+  db eval {
+    CREATE TABLE v1(id INT PRIMARY KEY, v TEXT);
+    INSERT INTO v1 VALUES(1, 'orig');
+    SELECT dolt_commit('-Am', 'init v1 table');
+    SELECT dolt_tag('v1');
+    UPDATE v1 SET v = 'dirty' WHERE id = 1;
+  }
+  do_catchsql_test $prefix.without-dashdash-detached-error {
+    SELECT dolt_checkout('v1');
+  } {1 {dolt does not support a detached head state. To create a branch at this commit instead, run SELECT dolt_checkout(<start_point>, '-b', <new_branch_name>)}}
+  do_execsql_test $prefix.still-dirty-after-error {
+    SELECT id, v FROM v1 ORDER BY id;
+  } {1 dirty}
+  do_execsql_test $prefix.with-dashdash-reverts {
+    SELECT dolt_checkout('--', 'v1');
+    SELECT id, v FROM v1 ORDER BY id;
+    SELECT count(*) FROM dolt_status;
+  } {0 1 orig 0}
+}
+
 finish_test
