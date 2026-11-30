@@ -95,4 +95,45 @@ do_execsql_test order-memo-rollback-to-numeric {
   COMMIT;
 } {1 2 12 13 2}
 
+# Regression test for #5940: restoreFromCommitted pCatalogCache fast path must
+# call doltliteBtreeDropOrderMemos so prepared statements compiled against an
+# empty in-txn tree are expired on ROLLBACK.
+reset_db
+do_execsql_test order-memo-rollback-fastpath-nocase-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE);
+  CREATE INDEX ia ON t(a);
+  INSERT INTO t VALUES (1,'a'), (2,'b'), (10,'a'||char(0)||'c'),
+                       (11,'a'||char(0)||'bb'), (12,'a'||char(0)||'b');
+}
+do_test order-memo-rollback-fastpath-nocase {
+  db eval {BEGIN; DELETE FROM t;}
+  set stmt [sqlite3_prepare_v2 db {SELECT id FROM t WHERE a >= 'a' ORDER BY a, id} -1 TAIL]
+  set empty_res [run_stmt $stmt]
+  db eval {ROLLBACK;}
+  set after_res [run_stmt $stmt]
+  set fresh_res [db eval {SELECT id FROM t WHERE a >= 'a' ORDER BY a, id}]
+  sqlite3_finalize $stmt
+  list $empty_res $after_res $fresh_res
+} {{} {1 10 12 11 2} {1 10 12 11 2}}
+
+reset_db
+do_execsql_test order-memo-rollback-fastpath-numeric-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+  CREATE INDEX tab ON t(a, b DESC);
+  INSERT INTO t VALUES (1, 5, 1),
+                       (11, 9007199254740992, 1),
+                       (12, 9007199254740993, 1),
+                       (13, 9007199254740994, 1);
+}
+do_test order-memo-rollback-fastpath-numeric {
+  db eval {BEGIN; DELETE FROM t;}
+  set stmt [sqlite3_prepare_v2 db {SELECT count(*) FROM t WHERE a >= 9007199254740992} -1 TAIL]
+  set empty_res [run_stmt $stmt]
+  db eval {ROLLBACK;}
+  set after_res [run_stmt $stmt]
+  set fresh_res [db eval {SELECT count(*) FROM t WHERE a >= 9007199254740992}]
+  sqlite3_finalize $stmt
+  list $empty_res $after_res $fresh_res
+} {0 3 3}
+
 finish_test

@@ -450,4 +450,73 @@ foreach {mode op} {
   } {0 1 ok}
 }
 
+# Regression test for #5950: prollyBtCursorTransferRow,
+# sqlite3BtreeProllyIndexHasWideNumericDesc, and
+# sqlite3BtreeProllyIndexHasNocaseNul must wrap errors in btreeReadResult so
+# GC-swept deleted branches report SQLITE_BUSY instead of raw SQLITE_NOTFOUND.
+foreach {mode ddl idx ins query} {
+  wide-numeric-desc
+    {CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT)}
+    {CREATE INDEX tab ON t(a, b DESC)}
+    {INSERT INTO t VALUES(2, 10, 20)}
+    {SELECT id FROM t WHERE a >= 1 ORDER BY a, b DESC}
+  nocase-nul
+    {CREATE TABLE t(id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE)}
+    {CREATE INDEX tc ON t(c)}
+    {INSERT INTO t VALUES(2, 'feat')}
+    {SELECT id FROM t WHERE c >= 'a' ORDER BY c}
+} {
+  reset_db
+  db eval $ddl
+  db eval $idx
+  db eval {
+    SELECT dolt_commit('-Am','main');
+    SELECT dolt_checkout('-b','feat');
+  }
+  db eval $ins
+  db eval {SELECT dolt_commit('-am','feat')}
+  exec $engine -bail [file normalize test.db] {
+    SELECT dolt_branch('-D','feat'); SELECT dolt_gc();
+  }
+  db eval {BEGIN; SELECT count(*) FROM sqlite_schema; PRAGMA shrink_memory}
+  do_test deleted-branch-order-memo-$mode.refused {
+    list [catch {db eval $query} msg] [expr {[db errorcode]&255}]
+  } {1 5}
+  if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
+  do_execsql_test deleted-branch-order-memo-$mode.recover {
+    SELECT dolt_checkout('main');
+    SELECT count(*) FROM t;
+    PRAGMA integrity_check;
+  } {0 0 ok}
+}
+
+reset_db
+db eval {
+  CREATE TABLE src(id INTEGER PRIMARY KEY, b BLOB);
+  CREATE TABLE dst(id INTEGER PRIMARY KEY, b BLOB);
+  SELECT dolt_commit('-Am','main');
+  SELECT dolt_checkout('-b','feat');
+  INSERT INTO src VALUES(1, randomblob(65536));
+  SELECT dolt_commit('-am','feat');
+}
+# Cache the leaf chunk without fetching the overflow blob chunk, then delete
+# and GC the branch so First succeeds and TransferRow's getCursorPayload hits
+# the swept overflow chunk.
+db eval {SELECT id FROM src}
+exec $engine -bail [file normalize test.db] {
+  SELECT dolt_branch('-D','feat'); SELECT dolt_gc();
+}
+db eval {BEGIN}
+do_test deleted-branch-transfer-row.refused {
+  list [catch {db eval {INSERT INTO dst SELECT * FROM src}} msg] \
+    [expr {[db errorcode]&255}]
+} {1 5}
+if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
+do_execsql_test deleted-branch-transfer-row.recover {
+  SELECT dolt_checkout('main');
+  SELECT count(*) FROM src;
+  SELECT count(*) FROM dst;
+  PRAGMA integrity_check;
+} {0 0 0 ok}
+
 finish_test

@@ -56,4 +56,60 @@ do_execsql_test 2.0 {
   SELECT group_concat(c2) FROM (SELECT c2 FROM r WHERE (c2,c0) >= ('k1','a') ORDER BY c2 DESC);
 } {9,7,6,5,3,1 k9,k7,k6,k5,k3,k1}
 
+# Regression test for #5939: WITHOUT ROWID table with NOT NULL non-key column
+# uses OP_SeekGT / OP_SeekLT where pIdxKey->nField > pKeyInfo->nKeyField.
+# Prefix-match shortcuts must not skip sqlite3VdbeRecordCompare when
+# nSeekKeyField < pIdxKey->nField.
+do_execsql_test 3.0 {
+  CREATE TABLE wn(pk INT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+  INSERT INTO wn VALUES (1,'z'),(3,'a'),(5,'k'),(6,'z'),(9,'b');
+  CREATE TABLE mn(k1 INT, k2 INT, v TEXT NOT NULL, PRIMARY KEY(k1, k2)) WITHOUT ROWID;
+  INSERT INTO mn VALUES (1,1,'m'),(1,2,'a'),(3,1,'k'),(3,2,'z'),(5,1,'b');
+}
+do_test 3.1-opcodes {
+  set ge [expr {[lsearch [execsql {EXPLAIN SELECT pk FROM wn WHERE (pk,v) > (1,'a')}] SeekGE]>=0}]
+  set le [expr {[lsearch [execsql {EXPLAIN SELECT pk FROM wn WHERE (pk,v) < (9,'z') ORDER BY pk DESC}] SeekLE]>=0}]
+  list $ge $le
+} {1 1}
+
+foreach phase {committed pending} {
+  if {$phase eq "pending"} {
+    execsql {
+      BEGIN;
+      INSERT INTO wn VALUES (2,'m'),(7,'d');
+      INSERT INTO mn VALUES (2,1,'x'),(4,1,'c');
+    }
+  }
+  set m 0
+  foreach b {{1 'a'} {1 'z'} {1 'zz'} {3 'a'} {5 'a'} {5 'k'} {5 'z'} {9 'a'} {9 'b'} {9 'z'} {4 'x'}} {
+    lassign $b k v
+    foreach op {> >= < <=} {
+      set gl [string index $op 0]
+      set rv "(pk,v) $op ($k,$v)"
+      set plain "(+pk $gl $k OR (+pk = $k AND v $op $v))"
+      foreach order {{ORDER BY pk} {ORDER BY pk DESC}} {
+        incr m
+        set q "SELECT pk FROM wn WHERE %s $order"
+        do_test 3.$phase.$m [list execsql [format $q $rv]] [execsql [format $q $plain]]
+      }
+    }
+  }
+  foreach b {{1 1 'a'} {1 1 'm'} {1 1 'z'} {1 2 'a'} {3 1 'k'} {3 2 'a'} {5 1 'a'} {5 1 'z'}} {
+    lassign $b k1 k2 v
+    foreach op {> >= < <=} {
+      set gl [string index $op 0]
+      set rv "(k1,k2,v) $op ($k1,$k2,$v)"
+      set plain "(+k1 $gl $k1 OR (+k1 = $k1 AND (+k2 $gl $k2 OR (+k2 = $k2 AND v $op $v))))"
+      foreach order {{ORDER BY k1, k2} {ORDER BY k1 DESC, k2 DESC}} {
+        incr m
+        set q "SELECT k1, k2 FROM mn WHERE %s $order"
+        do_test 3.$phase.$m [list execsql [format $q $rv]] [execsql [format $q $plain]]
+      }
+    }
+  }
+  if {$phase eq "pending"} {
+    execsql {ROLLBACK}
+  }
+}
+
 finish_test

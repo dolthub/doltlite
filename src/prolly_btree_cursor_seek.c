@@ -810,7 +810,8 @@ static int indexMovetoScanTreeLeaf(
           }
           break;
         }
-        if( nSeekKeyField>0 && prefixCmp==0 && nSK>=nSortKey
+        if( nSeekKeyField>0 && nSeekKeyField==(int)pIdxKey->nField
+         && prefixCmp==0 && nSK>=nSortKey
          && (nSK==nSortKey || sortKeyByteStartsField(pSK[nSortKey])) ){
           if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
             ProllyMutMapEntry *mmE = 0;
@@ -1168,7 +1169,8 @@ static int prollyIndexMoveto(
         pCur, pIdxKey, nSeekKeyField, exactMutMapKey, pRes, &done);
     if( rc!=SQLITE_OK || done ) return rc;
 
-    if( nSeekKeyField>0 && pIdxKey->default_rc<0 ){
+    if( nSeekKeyField>0 && nSeekKeyField==(int)pIdxKey->nField
+     && pIdxKey->default_rc<0 ){
       return indexMovetoPrefixLast(
           pCur, pIdxKey, pSortKey, nSortKey, nSeekKeyField, pRes);
     }

@@ -253,7 +253,7 @@ int sqlite3BtreeProllyIndexHasWideNumericDesc(
     pTE->numericDescState = *pHas ? 2 : 1;
     orderedPlanNote(pTE, ORDERED_PLAN_NUMERIC, *pHas);
   }
-  return rc;
+  return btreeReadResult(pBtree, rc);
 }
 
 int sqlite3BtreeProllyIndexHasNocaseNul(
@@ -334,7 +334,7 @@ int sqlite3BtreeProllyIndexHasNocaseNul(
     pTE->nocaseNulMaskValid = (u8)ok;
     orderedPlanNote(pTE, ORDERED_PLAN_NOCASE, *pHas);
   }
-  return rc;
+  return btreeReadResult(pBtree, rc);
 }
 
 /* A flush makes the new tree the old one plus these edits, so a memo saying
