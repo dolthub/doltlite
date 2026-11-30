@@ -62,6 +62,13 @@ case "$1" in
     echo '0 errors out of 1 tests'
     exit 0
     ;;
+  *scratch_slow.test|*scratch_fast.test)
+    [ -e scratch.db ] && { echo 'scratch-1.0 found another suite in its directory' >&2; exit 3; }
+    : > scratch.db
+    case "$1" in *slow.test) sleep 1 ;; esac
+    echo '0 errors out of 2 tests'
+    exit 0
+    ;;
 esac
 count=$(wc -w <<< "$names" | tr -d ' ')
 echo "$count errors out of 10 tests"
@@ -204,5 +211,38 @@ expect_failure skipped "a file that skipped itself"
 
 printf '%s\n' 'skipped class=unsupported  # needs a feature' > "$TMP_DIR/vacuous"
 expect_pass skipped "a listed file that skipped itself"
+
+run_parallel() {
+  (
+    cd "$TMP_DIR/build"
+    TESTFIXTURE_JOBS=2 DIVERGENCE_FILE="$TMP_DIR/divergences" \
+      TERMINATION_FILE="$TMP_DIR/terminations" \
+      VACUOUS_FILE="$TMP_DIR/vacuous" \
+      "$BASH" "$RUNNER" self-test 10 "$@"
+  ) >"$TMP_DIR/run.out" 2>&1
+}
+
+: > "$TMP_DIR/divergences"
+: > "$TMP_DIR/vacuous"
+if ! run_parallel scratch_slow scratch_fast; then
+  echo "ERROR: parallel suites shared a directory"
+  cat "$TMP_DIR/run.out"
+  exit 1
+fi
+if [ "$(grep '^OK: ' "$TMP_DIR/run.out" | tr '\n' ' ')" != \
+     "OK: scratch_slow (2 tests) OK: scratch_fast (2 tests) " ]; then
+  echo "ERROR: parallel results were not reported in argument order"
+  cat "$TMP_DIR/run.out"
+  exit 1
+fi
+if [ -e "$TMP_DIR/build/scratch.db" ]; then
+  echo "ERROR: a parallel suite wrote into the build directory"
+  exit 1
+fi
+if run_parallel scratch_fast three; then
+  echo "ERROR: parallel runner accepted an unexpected failure"
+  cat "$TMP_DIR/run.out"
+  exit 1
+fi
 
 echo "OK: testfixture runner self-test"
