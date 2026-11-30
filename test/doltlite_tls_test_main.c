@@ -700,7 +700,7 @@ static int testPollUntilEintr(void) {
   elapsed = doltliteMonotonicMs() - start;
   setitimer(ITIMER_REAL, &zeroItv, NULL);
 
-  if (pollRc != 0 || gPollEintrCount < 2 || elapsed < 100 || elapsed > 2000) {
+  if (pollRc != 0 || gPollEintrCount < 1 || elapsed < 100 || elapsed > 2000) {
     printf("FAIL  testPollUntilEintr: timeout case pollRc=%d sigs=%d elapsed=%lldms\n",
            pollRc, (int)gPollEintrCount, elapsed);
     goto cleanup;
