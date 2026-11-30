@@ -261,16 +261,18 @@ int sqlite3OsReplaceFile(
   sqlite3_vfs *pVfs,
   const char *zTmp,
   const char *zDest,
-  int *pRetainTmp
+  int *pRetainTmp,
+  int *pReplaced
 ){
 #if SQLITE_OS_WIN \
  || (SQLITE_OS_UNIX && !defined(SQLITE_WASM) && !defined(__EMSCRIPTEN__))
-  return sqlite3OsReplaceFileNative(pVfs, zTmp, zDest, pRetainTmp);
+  return sqlite3OsReplaceFileNative(pVfs, zTmp, zDest, pRetainTmp, pReplaced);
 #elif defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
   UNUSED_PARAMETER(pVfs);
   UNUSED_PARAMETER(zTmp);
   UNUSED_PARAMETER(zDest);
   *pRetainTmp = 0;
+  *pReplaced = 0;
   return SQLITE_NOTFOUND;
 #else
   sqlite3_file *pIn = 0;
@@ -281,6 +283,7 @@ int sqlite3OsReplaceFile(
   int rc;
 
   *pRetainTmp = 0;
+  *pReplaced = 0;
   rc = sqlite3OsOpenMalloc(pVfs, zTmp, &pIn,
                            SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB, 0);
   if( rc!=SQLITE_OK ) goto wasm_replace_done;
@@ -317,6 +320,7 @@ wasm_replace_done:
   if( pIn ) sqlite3OsCloseFree(pIn);
   if( pOut ) sqlite3OsCloseFree(pOut);
   if( rc==SQLITE_OK ){
+    *pReplaced = 1;
     (void)sqlite3OsDelete(pVfs, zTmp, 0);
   }else{
     *pRetainTmp = 1;

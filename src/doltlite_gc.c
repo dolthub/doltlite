@@ -897,6 +897,11 @@ static int gcWriteCompactedTo(
     }
     if( rc != SQLITE_OK ){
       if( pTmpFile ) sqlite3OsCloseFree(pTmpFile);
+      if( bDeleteExisting ){
+        sqlite3BeginBenignMalloc();
+        sqlite3OsDelete(pOutVfs, zPath, 0);
+        sqlite3EndBenignMalloc();
+      }
       sqlite3_free(aNewIndex);
       return rc;
     }
@@ -926,6 +931,11 @@ static int gcWriteCompactedTo(
     w.aBuf = sqlite3_malloc(2*GC_WRITER_BUF);
     if( !w.aBuf ){
       sqlite3OsCloseFree(pTmpFile);
+      if( bDeleteExisting ){
+        sqlite3BeginBenignMalloc();
+        sqlite3OsDelete(pOutVfs, zPath, 0);
+        sqlite3EndBenignMalloc();
+      }
       sqlite3_free(aNewIndex);
       return SQLITE_NOMEM;
     }
@@ -1051,6 +1061,7 @@ static int gcRewriteFile(
     {
       sqlite3_file *pOldFile = chunkFileGetHandle(&cs->file);
       sqlite3_file *pNewFile = 0;
+      int replaced = 0;
 
 #if SQLITE_OS_WIN
       /* Windows will not reliably replace an open file. Close both before
@@ -1066,8 +1077,21 @@ static int gcRewriteFile(
 #endif
 
       GC_CRASH_CHECK();
-      rc = chunkStoreReplaceLockedFile(cs, zTmp, &retainTmp);
-      if( rc!=SQLITE_OK ){
+      rc = chunkStoreReplaceLockedFile(cs, zTmp, &retainTmp, &replaced);
+      if( replaced ){
+        *pReplaced = 1;
+#if !SQLITE_OS_WIN
+        sqlite3OsCloseFree(pTmpFile);
+        pTmpFile = 0;
+#endif
+        if( pOldFile ){
+          sqlite3OsCloseFree(pOldFile);
+          pOldFile = 0;
+        }
+        chunkFileSetHandle(&cs->file, 0);
+        chunkFileSetSize(&cs->file, 0);
+        walStateSetDataSize(&cs->wal, 0);
+      }else{
 #if SQLITE_OS_WIN
         if( chunkFileGetHandle(&cs->file)==0 ){
           int restoreRc = gcReopenChunkFile(cs, 0);
@@ -1079,47 +1103,34 @@ static int gcRewriteFile(
           sqlite3OsDelete(chunkFileGetVfs(&cs->file), zTmp, 0);
           sqlite3EndBenignMalloc();
         }
-      }else{
-        *pReplaced = 1;
-#if !SQLITE_OS_WIN
-        sqlite3OsCloseFree(pTmpFile);
-        pTmpFile = 0;
-#endif
       }
 
       if( *pReplaced ){
-        if( pOldFile ){
-          sqlite3OsCloseFree(pOldFile);
-        }
-        chunkFileSetHandle(&cs->file, 0);
-        chunkFileSetSize(&cs->file, 0);
-      }
-
-      if( rc==SQLITE_OK ){
+        int reopenRc = SQLITE_OK;
         int reopenAttempt;
         for(reopenAttempt=0; reopenAttempt<3; reopenAttempt++){
           pNewFile = 0;
-          rc = gcReopenChunkFile(cs, &pNewFile);
-          if( rc==SQLITE_OK ) break;
+          reopenRc = gcReopenChunkFile(cs, &pNewFile);
+          if( reopenRc==SQLITE_OK ) break;
           if( pNewFile ){
             sqlite3OsCloseFree(pNewFile);
             pNewFile = 0;
           }
           /* Retrying would mask an allocation failure as success. */
-          if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ) break;
+          if( reopenRc==SQLITE_NOMEM || reopenRc==SQLITE_IOERR_NOMEM ) break;
         }
-      }
-
-      if( rc==SQLITE_OK ){
-        chunkFileSetHandle(&cs->file, pNewFile);
-        chunkFileSetSize(&cs->file, finalSize);
-        walStateSetDataSize(&cs->wal, 0);
-      }else{
-        if( pNewFile ){
-          sqlite3OsCloseFree(pNewFile);
-        }
-        if( chunkFileGetHandle(&cs->file)==0 ){
-          cs->openPending = 1;
+        if( reopenRc==SQLITE_OK ){
+          chunkFileSetHandle(&cs->file, pNewFile);
+          chunkFileSetSize(&cs->file, finalSize);
+          pNewFile = 0;
+        }else{
+          if( rc==SQLITE_OK ) rc = reopenRc;
+          if( pNewFile ){
+            sqlite3OsCloseFree(pNewFile);
+          }
+          if( chunkFileGetHandle(&cs->file)==0 ){
+            cs->openPending = 1;
+          }
         }
       }
     }
@@ -1149,7 +1160,8 @@ static int gcSweep(
     else removed++;
   }
 
-  if( removed==0 && chunkStagingRecentCount(&cs->staging)==0 ){
+  if( removed==0 && chunkStagingRecentCount(&cs->staging)==0
+   && walStateGetDataSize(&cs->wal)==0 ){
     *pKept = kept;
     *pRemoved = 0;
     return SQLITE_OK;

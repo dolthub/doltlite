@@ -134,7 +134,7 @@ static int csWasmReplacementLock(ChunkStore *cs){
 }
 
 int csWasmReplaceLockedFile(
-  ChunkStore *cs, const char *zTmp, int *pRetainTmp
+  ChunkStore *cs, const char *zTmp, int *pRetainTmp, int *pReplaced
 ){
   sqlite3_file *pIn = 0;
   sqlite3_file *pJournal = 0;
@@ -146,7 +146,8 @@ int csWasmReplaceLockedFile(
   int rc;
 
   PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
-  *pRetainTmp = 0;
+  if( pRetainTmp ) *pRetainTmp = 0;
+  if( pReplaced ) *pReplaced = 0;
   rc = csWasmReplacementLock(cs);
   if( rc!=SQLITE_OK ) return rc;
   rc = csOpenFile(cs->file.pVfs, zTmp, &pIn,
@@ -173,7 +174,7 @@ int csWasmReplaceLockedFile(
   }
   if( rc==SQLITE_OK ) rc = sqlite3OsTruncate(pJournal, 0);
   if( rc==SQLITE_OK ){
-    *pRetainTmp = 1;
+    if( pRetainTmp ) *pRetainTmp = 1;
     rc = sqlite3OsWrite(pJournal, record, sizeof(record), 0);
   }
   if( rc==SQLITE_OK ) rc = sqlite3OsSync(pJournal, SQLITE_SYNC_FULL);
@@ -181,7 +182,8 @@ int csWasmReplaceLockedFile(
   if( pIn ) sqlite3OsCloseFree(pIn);
   if( pJournal ) sqlite3OsCloseFree(pJournal);
   if( rc==SQLITE_OK ){
-    *pRetainTmp = 0;
+    if( pRetainTmp ) *pRetainTmp = 0;
+    if( pReplaced ) *pReplaced = 1;
     (void)sqlite3OsDelete(cs->file.pVfs, zTmp, 0);
     (void)sqlite3OsDelete(cs->file.pVfs, zJournal, 0);
   }

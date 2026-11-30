@@ -392,37 +392,53 @@ int chunkStoreOwnFileHandles(const ChunkStore *cs){
   return n;
 }
 
-int chunkStoreReplaceLockedFile(ChunkStore *cs, const char *zTmp, int *pRetainTmp){
+int chunkStoreReplaceLockedFile(
+  ChunkStore *cs,
+  const char *zTmp,
+  int *pRetainTmp,
+  int *pReplaced
+){
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
   if( cs->isMemory || cs->isBuffer || !CS_GRAPH_LOCK(cs) ){
     if( pRetainTmp ) *pRetainTmp = 0;
+    if( pReplaced ) *pReplaced = 0;
     return SQLITE_MISUSE;
   }
-  return csWasmReplaceLockedFile(cs, zTmp, pRetainTmp);
+  return csWasmReplaceLockedFile(cs, zTmp, pRetainTmp, pReplaced);
 #else
   int rc;
+  int retainTmp = 0;
+  int replaced = 0;
 #if SQLITE_OS_UNIX
   sqlite3_file *pGuard = 0;
   char *zGuard = 0;
   CsFileLock pLock = CS_GRAPH_LOCK(cs);
   if( cs->isMemory || cs->isBuffer || !pLock ){
     if( pRetainTmp ) *pRetainTmp = 0;
+    if( pReplaced ) *pReplaced = 0;
     return SQLITE_MISUSE;
   }
   PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
-  *pRetainTmp = 0;
+  if( pRetainTmp ) *pRetainTmp = 0;
+  if( pReplaced ) *pReplaced = 0;
   /* Both inodes stay locked across rename, even if the sidecar is unlinked. */
   rc = csGuardOpen(cs->file.pVfs, zTmp, 0, &pGuard, &zGuard);
   if( rc!=SQLITE_OK ) return rc;
 #else
   if( cs->isMemory || cs->isBuffer || !CS_GRAPH_LOCK(cs) ){
     if( pRetainTmp ) *pRetainTmp = 0;
+    if( pReplaced ) *pReplaced = 0;
     return SQLITE_MISUSE;
   }
+  if( pRetainTmp ) *pRetainTmp = 0;
+  if( pReplaced ) *pReplaced = 0;
 #endif
-  rc = sqlite3OsReplaceFile(cs->file.pVfs, zTmp, cs->file.zFilename, pRetainTmp);
+  rc = sqlite3OsReplaceFile(cs->file.pVfs, zTmp, cs->file.zFilename,
+                            &retainTmp, &replaced);
+  if( pRetainTmp ) *pRetainTmp = retainTmp;
+  if( pReplaced ) *pReplaced = replaced;
 #if SQLITE_OS_UNIX
-  if( !*pRetainTmp ){
+  if( replaced ){
     sqlite3OsCloseFree(pLock->pGuard);
     pLock->pGuard = pGuard;
     sqlite3_free(pLock->zGuard);

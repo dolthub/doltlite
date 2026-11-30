@@ -54,6 +54,7 @@ struct ChunkStoreReloadState {
 
 void walStateSetOffset(WalState *w, i64 iOffset);
 void walStateSetDataSize(WalState *w, i64 nData);
+i64 walStateGetDataSize(const WalState *w);
 
 struct ChunkStore;
 int csReplayWalSkipping(struct ChunkStore *cs, i64 iSkipStart, i64 iSkipEnd,

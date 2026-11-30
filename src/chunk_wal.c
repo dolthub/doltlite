@@ -30,6 +30,11 @@ void walStateSetDataSize(WalState *w, i64 nData){
   w->nWalData = nData;
 }
 
+i64 walStateGetDataSize(const WalState *w){
+  assert( w!=0 );
+  return w->nWalData;
+}
+
 static int csReadCheckpointStamp(
   const u8 *aManifest,
   i64 iRootOffset,

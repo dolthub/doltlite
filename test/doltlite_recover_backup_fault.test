@@ -99,4 +99,102 @@ do_test 2.2 {
   list $rc $msg [expr {$hit>0}] [dbState] [fileState bak.db]
 } {1 {cannot open source database: disk I/O error} 1 {{4 15 one,two,three,nine} ok} {ok {0 {6 21 one,two,three,onex,twox,threex}}}}
 
+# Issue #5947: OOM during file-backed backup must neither leak *-backup-tmp on
+# pre-rename failure nor latch movedReadOnly on post-rename failure.
+do_faultsim_test backup-file-oom -faults {oom-transient} -prep {
+  catch {dest close}
+  catch {src close}
+  forcedelete bak_src.db bak_dst.db bak_dst.db-backup-tmp
+  sqlite3 src bak_src.db
+  src eval {
+    CREATE TABLE t1(a PRIMARY KEY, b);
+    INSERT INTO t1 VALUES(1, 'one'), (2, 'two');
+    SELECT dolt_commit('-Am', 'src');
+  }
+  sqlite3 dest bak_dst.db
+  dest eval {
+    CREATE TABLE t1(a PRIMARY KEY, b);
+    INSERT INTO t1 VALUES(9, 'old');
+    SELECT dolt_commit('-Am', 'old');
+  }
+} -body {
+  sqlite3_backup B dest main src main
+  set s [B step -1]
+  set f [B finish]
+  if {$s ne "SQLITE_DONE" || $f ne "SQLITE_OK"} {
+    error "backup failed: $s $f"
+  }
+} -test {
+  if {$testrc} {
+    if {!$testnfail} {error "unexpected backup failure: $testresult"}
+  }
+  if {[glob -nocomplain bak_dst.db-backup-*] ne {}} {
+    error "leaked backup temp file: [glob -nocomplain bak_dst.db-backup-*]"
+  }
+  set rows [dest eval {SELECT a, b FROM t1 ORDER BY a}]
+  if {$rows ne {9 old} && $rows ne {1 one 2 two}} {
+    error "corrupt destination rows: $rows"
+  }
+  if {[dest one {PRAGMA integrity_check}] ne "ok"} {
+    error "destination integrity check failed"
+  }
+  # Destination must remain writable (never latched movedReadOnly).
+  dest eval {INSERT INTO t1 VALUES(99, 'after')}
+  dest close
+  src close
+  forcedelete bak_src.db bak_dst.db
+}
+
+# Issue #5948: OOM during backup into shared-memory or memdb buffer destinations
+# must not truncate/destroy the live destination before replacement completes.
+foreach {::tag ::uri} {
+  sharedmem {file:backup_oom_shm?mode=memory&cache=shared}
+  memdb     {file:/backup_oom_buf?vfs=memdb}
+} {
+  do_faultsim_test backup-$::tag-oom -faults {oom-transient} -prep {
+    catch {dest close}
+    catch {src close}
+    forcedelete bak_src.db
+    sqlite3 src bak_src.db
+    src eval {
+      CREATE TABLE t1(a PRIMARY KEY, b);
+      INSERT INTO t1 VALUES(1, 'one'), (2, 'two');
+      SELECT dolt_commit('-Am', 'src');
+    }
+    sqlite3 dest $::uri -uri 1
+    dest eval {
+      CREATE TABLE t1(a PRIMARY KEY, b);
+      INSERT INTO t1 VALUES(9, 'old');
+      SELECT dolt_commit('-Am', 'old');
+    }
+  } -body {
+    sqlite3_backup B dest main src main
+    set s [B step -1]
+    set f [B finish]
+    if {$s ne "SQLITE_DONE" || $f ne "SQLITE_OK"} {
+      error "backup failed: $s $f"
+    }
+  } -test {
+    if {$testrc} {
+      if {!$testnfail} {error "unexpected $::tag backup failure: $testresult"}
+      set rows [dest eval {SELECT a, b FROM t1 ORDER BY a}]
+      if {$rows ne {9 old}} {
+        error "$::tag destination clobbered on OOM: $rows"
+      }
+    } else {
+      set rows [dest eval {SELECT a, b FROM t1 ORDER BY a}]
+      if {$rows ne {1 one 2 two}} {
+        error "$::tag destination wrong after success: $rows"
+      }
+    }
+    if {[dest one {PRAGMA integrity_check}] ne "ok"} {
+      error "$::tag destination integrity check failed"
+    }
+    dest eval {INSERT INTO t1 VALUES(99, 'after')}
+    dest close
+    src close
+    forcedelete bak_src.db
+  }
+}
+
 finish_test
