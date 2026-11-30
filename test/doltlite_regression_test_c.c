@@ -25096,6 +25096,246 @@ static void run_commit_pinned_moved_inode(void){
 #endif
 }
 
+static int step_query_count(sqlite3 *db, const char *zSql, int *pnRows){
+  sqlite3_stmt *stmt = 0;
+  int rc;
+  int nRows = 0;
+  rc = sqlite3_prepare_v2(db, zSql, -1, &stmt, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  while( (rc = sqlite3_step(stmt))==SQLITE_ROW ){
+    nRows++;
+  }
+  sqlite3_finalize(stmt);
+  if( pnRows ) *pnRows = nRows;
+  return rc;
+}
+
+static void run_blame_cycle_detection(void){
+  sqlite3 *db = 0;
+  char dbpath[256];
+  ChunkStore *cs = 0;
+  ProllyHash headHash, cycleAHash, cycleBHash, selfHash;
+  DoltliteCommit baseCommit, c;
+  u8 *pData = 0;
+  int nData = 0;
+  int nRows = 0;
+  int rc;
+
+  printf("=== Blame Commit Cycle Detection Test ===\n\n");
+  make_dbpath(dbpath, sizeof(dbpath), "test_blame_cycle_detection");
+  removeDbFiles(dbpath);
+  memset(&baseCommit, 0, sizeof(baseCommit));
+
+  check("blame_cycle_open_db", open_db(dbpath, &db)==SQLITE_OK);
+  check("blame_cycle_setup", execSql(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);"
+    "INSERT INTO t VALUES(1, 1);"
+    "CREATE VIEW v AS SELECT id, v FROM t;"
+    "SELECT dolt_commit('-Am', 'base');")==SQLITE_OK);
+
+  rc = step_query_count(db, "SELECT * FROM dolt_blame_t", &nRows);
+  check("blame_cycle_normal_table_ok", rc==SQLITE_DONE && nRows==1);
+  rc = step_query_count(db, "SELECT * FROM dolt_blame_dolt_schemas", &nRows);
+  check("blame_cycle_normal_schemas_ok", rc==SQLITE_DONE && nRows==1);
+
+  doltliteGetSessionHead(db, &headHash);
+  check("blame_cycle_load_head",
+        doltliteLoadCommit(db, &headHash, &baseCommit)==SQLITE_OK);
+  cs = doltliteGetChunkStore(db);
+  check("blame_cycle_have_chunk_store", cs!=0);
+
+  if( cs ){
+    /* Build a 2-node cycle with identical catalogHash so blame keeps walking:
+    **   cycleA -> cycleB -> cycleA */
+    memset(cycleAHash.data, 0xD1, PROLLY_HASH_SIZE);
+    memset(cycleBHash.data, 0xD2, PROLLY_HASH_SIZE);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = cycleBHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 10;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("cycleA");
+    c.nParents = 1;
+    c.aParents[0] = cycleBHash;
+    check("blame_cycle_ser_a",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("blame_cycle_put_a",
+          chunkStorePutHashed(cs, pData, nData, &cycleAHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    memset(&c, 0, sizeof(c));
+    c.parentHash = cycleAHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 20;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("cycleB");
+    c.nParents = 1;
+    c.aParents[0] = cycleAHash;
+    check("blame_cycle_ser_b",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("blame_cycle_put_b",
+          chunkStorePutHashed(cs, pData, nData, &cycleBHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    /* Build a self-loop commit: self -> self */
+    memset(selfHash.data, 0xD3, PROLLY_HASH_SIZE);
+    memset(&c, 0, sizeof(c));
+    c.parentHash = selfHash;
+    c.catalogHash = baseCommit.catalogHash;
+    c.timestamp = baseCommit.timestamp + 30;
+    c.zName = sqlite3_mprintf("tester");
+    c.zEmail = sqlite3_mprintf("tester@test");
+    c.zMessage = sqlite3_mprintf("selfLoop");
+    c.nParents = 1;
+    c.aParents[0] = selfHash;
+    check("blame_cycle_ser_self",
+          doltliteCommitSerialize(&c, &pData, &nData)==SQLITE_OK);
+    check("blame_cycle_put_self",
+          chunkStorePutHashed(cs, pData, nData, &selfHash)==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+    doltliteCommitClear(&c);
+
+    check("blame_cycle_commit_chunks", chunkStoreCommit(cs)==SQLITE_OK);
+
+    /* 2-node cycle returns SQLITE_CORRUPT for both table and schema blame. */
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    doltliteSetSessionHead(db, &cycleAHash);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+
+    rc = step_query_count(db, "SELECT * FROM dolt_blame_t", &nRows);
+    check("blame_cycle_2node_table_corrupt", rc==SQLITE_CORRUPT);
+    rc = step_query_count(db, "SELECT * FROM dolt_blame_dolt_schemas", &nRows);
+    check("blame_cycle_2node_schemas_corrupt", rc==SQLITE_CORRUPT);
+
+    /* Self-loop returns SQLITE_CORRUPT for both table and schema blame. */
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    doltliteSetSessionHead(db, &selfHash);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+
+    rc = step_query_count(db, "SELECT * FROM dolt_blame_t", &nRows);
+    check("blame_cycle_self_table_corrupt", rc==SQLITE_CORRUPT);
+    rc = step_query_count(db, "SELECT * FROM dolt_blame_dolt_schemas", &nRows);
+    check("blame_cycle_self_schemas_corrupt", rc==SQLITE_CORRUPT);
+  }
+
+  doltliteCommitClear(&baseCommit);
+  if( db ) sqlite3_close(db);
+  removeDbFiles(dbpath);
+}
+
+static int explain_vfilter_argc(sqlite3 *db, const char *zSql){
+  char *zExplain = sqlite3_mprintf("EXPLAIN %s", zSql);
+  sqlite3_stmt *stmt = 0;
+  int aRegVal[64];
+  int vfilterArgc = -1;
+  int i;
+  if( !zExplain ) return -1;
+  for(i=0; i<64; i++) aRegVal[i] = -1;
+  if( sqlite3_prepare_v2(db, zExplain, -1, &stmt, 0)==SQLITE_OK ){
+    while( sqlite3_step(stmt)==SQLITE_ROW ){
+      const char *zOp = (const char*)sqlite3_column_text(stmt, 1);
+      int p1 = sqlite3_column_int(stmt, 2);
+      int p2 = sqlite3_column_int(stmt, 3);
+      int p3 = sqlite3_column_int(stmt, 4);
+      if( zOp && strcmp(zOp, "Integer")==0 && p2>=0 && p2<64 ){
+        aRegVal[p2] = p1;
+      }else if( zOp && strcmp(zOp, "VFilter")==0 && p3>=0 && p3+1<64 ){
+        vfilterArgc = aRegVal[p3+1];
+        break;
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_free(zExplain);
+  return vfilterArgc;
+}
+
+static int explain_query_plan_contains(sqlite3 *db, const char *zSql,
+                                       const char *zNeedle){
+  char *zEqp = sqlite3_mprintf("EXPLAIN QUERY PLAN %s", zSql);
+  sqlite3_stmt *stmt = 0;
+  int found = 0;
+  if( !zEqp ) return 0;
+  if( sqlite3_prepare_v2(db, zEqp, -1, &stmt, 0)==SQLITE_OK ){
+    while( sqlite3_step(stmt)==SQLITE_ROW ){
+      const char *zDetail = (const char*)sqlite3_column_text(stmt, 3);
+      if( zDetail && strstr(zDetail, zNeedle)!=0 ){
+        found = 1;
+        break;
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_free(zEqp);
+  return found;
+}
+
+static void run_blame_composite_pk_partial_bestindex(void){
+  sqlite3 *db = 0;
+  char dbpath[256];
+
+  printf("=== Blame Composite WITHOUT ROWID PK Partial BestIndex Test ===\n\n");
+  make_dbpath(dbpath, sizeof(dbpath), "test_blame_composite_pk_partial");
+  removeDbFiles(dbpath);
+
+  check("blame_comp_pk_open", open_db(dbpath, &db)==SQLITE_OK);
+  check("blame_comp_pk_setup", execSql(db,
+    "CREATE TABLE t(k1 INT, k2 INT, v TEXT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;"
+    "INSERT INTO t VALUES(1, 1, 'a'), (1, 2, 'b'), (2, 1, 'c');"
+    "SELECT dolt_commit('-Am', 'init');"
+    "UPDATE t SET v = 'b2' WHERE k1 = 1 AND k2 = 2;"
+    "SELECT dolt_commit('-am', 'upd');")==SQLITE_OK);
+
+  /* Partial PK constraint (k1 only) must fall back to idxNum=0 with argc=0. */
+  check("blame_comp_pk_partial_argc_zero",
+        explain_vfilter_argc(db, "SELECT * FROM dolt_blame_t WHERE k1 = 1")==0);
+
+  check("blame_comp_pk_partial_eqp",
+        explain_query_plan_contains(db,
+          "SELECT * FROM dolt_blame_t WHERE k1 = 1",
+          "VIRTUAL TABLE INDEX 0:"));
+
+  check("blame_comp_pk_partial_query",
+        strcmp(queryScalarText(db,
+          "SELECT group_concat(k1 || ':' || k2 || ':' || message, ',') "
+          "FROM (SELECT k1, k2, message FROM dolt_blame_t WHERE k1 = 1 ORDER BY k1, k2)"),
+          "1:1:init,1:2:upd")==0);
+
+  /* Full composite PK constraint (k1 and k2) uses idxNum=1 with argc=2. */
+  check("blame_comp_pk_full_argc_two",
+        explain_vfilter_argc(db,
+          "SELECT * FROM dolt_blame_t WHERE k1 = 1 AND k2 = 2")==2);
+
+  check("blame_comp_pk_full_eqp",
+        explain_query_plan_contains(db,
+          "SELECT * FROM dolt_blame_t WHERE k1 = 1 AND k2 = 2",
+          "VIRTUAL TABLE INDEX 1:"));
+
+  check("blame_comp_pk_full_query",
+        strcmp(queryScalarText(db,
+          "SELECT k1 || ':' || k2 || ':' || message "
+          "FROM dolt_blame_t WHERE k1 = 1 AND k2 = 2"),
+          "1:2:upd")==0);
+
+  /* Second PK column only also falls back cleanly to idxNum=0 with argc=0. */
+  check("blame_comp_pk_second_only_argc_zero",
+        explain_vfilter_argc(db, "SELECT * FROM dolt_blame_t WHERE k2 = 1")==0);
+
+  check("blame_comp_pk_second_only_query",
+        strcmp(queryScalarText(db,
+          "SELECT group_concat(k1 || ':' || k2 || ':' || message, ',') "
+          "FROM (SELECT k1, k2, message FROM dolt_blame_t WHERE k2 = 1 ORDER BY k1, k2)"),
+          "1:1:init,2:1:init")==0);
+
+  if( db ) sqlite3_close(db);
+  removeDbFiles(dbpath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -25417,7 +25657,9 @@ static const RegressionCase aCases[] = {
   { "log_cycle_detection", "Log Commit Height Cycle Detection Test", run_log_cycle_detection },
   { "reload_clears_corrupt_header", "Reload Clears Corrupt Header Test", run_reload_clears_corrupt_header },
   { "commit_plan_pending_index_overflow", "Commit Plan Pending Index Overflow Test", run_commit_plan_pending_index_overflow },
-  { "commit_pinned_moved_inode", "Commit Pinned Moved Inode Test", run_commit_pinned_moved_inode }
+  { "commit_pinned_moved_inode", "Commit Pinned Moved Inode Test", run_commit_pinned_moved_inode },
+  { "blame_cycle_detection", "Blame Commit Cycle Detection Test", run_blame_cycle_detection },
+  { "blame_composite_pk_partial_bestindex", "Blame Composite WITHOUT ROWID PK Partial BestIndex Test", run_blame_composite_pk_partial_bestindex }
 };
 
 static int run_case_by_name(const char *zName){

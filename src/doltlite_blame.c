@@ -3,6 +3,7 @@
 
 #include "sqliteInt.h"
 #include "prolly_hash.h"
+#include "prolly_hashset.h"
 #include "prolly_cursor.h"
 #include "prolly_cache.h"
 #include "prolly_diff.h"
@@ -831,10 +832,15 @@ static int blameWalk(
   const char *zTableName
 ){
   ProllyHash walk;
-  int rc;
+  ProllyHashSet visited;
+  int rc = SQLITE_OK;
 
   doltliteGetSessionHead(db, &walk);
   if( prollyHashIsEmpty(&walk) ) return SQLITE_OK;
+
+  memset(&visited, 0, sizeof(visited));
+  rc = prollyHashSetInit(&visited, 64);
+  if( rc!=SQLITE_OK ) return rc;
 
   while( !prollyHashIsEmpty(&walk) && blameUnresolvedCount(pCur)>0 ){
     DoltliteCommit commit;
@@ -842,9 +848,16 @@ static int blameWalk(
     u8 curFlags = 0;
     int haveCurTable = 0;
 
+    if( prollyHashSetContains(&visited, &walk) ){
+      rc = SQLITE_CORRUPT;
+      goto done;
+    }
+    rc = prollyHashSetAdd(&visited, &walk);
+    if( rc!=SQLITE_OK ) goto done;
+
     memset(&commit, 0, sizeof(commit));
     rc = doltliteLoadCommit(db, &walk, &commit);
-    if( rc!=SQLITE_OK ) return rc;
+    if( rc!=SQLITE_OK ) goto done;
 
     rc = doltliteLoadTableRootByName(db, &commit.catalogHash, zTableName,
                                      &curTableRoot, &curFlags, &curSchemaHash);
@@ -853,11 +866,11 @@ static int blameWalk(
       rc = doltliteVtabMapChunkSourceError(pCur->base.pVtab, db, rc, SQLITE_OK);
       if( rc!=SQLITE_OK ){
         doltliteCommitClear(&commit);
-        return rc;
+        goto done;
       }
     }else{
       doltliteCommitClear(&commit);
-      return rc;
+      goto done;
     }
 
     if( doltliteCommitParentCount(&commit) >= 2 ){
@@ -866,7 +879,7 @@ static int blameWalk(
       rc = blameFindAllParentMergeBase(pCur, db, &commit, &baseHash);
       if( rc!=SQLITE_OK ){
         doltliteCommitClear(&commit);
-        return rc;
+        goto done;
       }
 
       /* The first parent had no work of its own, so the rows came from
@@ -886,7 +899,7 @@ static int blameWalk(
                                       &secondCatHash, &walk, &commit);
         }
         doltliteCommitClear(&commit);
-        if( rc!=SQLITE_OK ) return rc;
+        if( rc!=SQLITE_OK ) goto done;
         walk = second;
         continue;
       }
@@ -904,7 +917,7 @@ static int blameWalk(
         }
         if( rc!=SQLITE_OK ){
           doltliteCommitClear(&commit);
-          return rc;
+          goto done;
         }
       }else if( haveCurTable ){
         rc = blameCompareAgainstRef(db, pCur, zTableName,
@@ -914,7 +927,7 @@ static int blameWalk(
                                     0, &walk, &commit);
         if( rc!=SQLITE_OK ){
           doltliteCommitClear(&commit);
-          return rc;
+          goto done;
         }
       }
     }else{
@@ -932,7 +945,7 @@ static int blameWalk(
         }
         if( rc!=SQLITE_OK ){
           doltliteCommitClear(&commit);
-          return rc;
+          goto done;
         }
       }else if( haveCurTable ){
         rc = blameCompareAgainstRef(db, pCur, zTableName,
@@ -942,7 +955,7 @@ static int blameWalk(
                                     0, &walk, &commit);
         if( rc!=SQLITE_OK ){
           doltliteCommitClear(&commit);
-          return rc;
+          goto done;
         }
       }
     }
@@ -958,7 +971,9 @@ static int blameWalk(
     doltliteCommitClear(&commit);
   }
 
-  return SQLITE_OK;
+done:
+  prollyHashSetFree(&visited);
+  return rc;
 }
 
 static int bmConnect(sqlite3 *db, void *pAux, int argc,
@@ -1071,6 +1086,7 @@ static int bmBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   BlameVtab *v = (BlameVtab*)pVtab;
   Table *pTab;
   Index *pPk;
+  int *aEq = 0;
   int i, j, nArg = 0;
 
   if( blameIntPkEnabled(v) ){
@@ -1087,6 +1103,8 @@ static int bmBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   pTab = sqlite3FindTable(v->db, v->zTableName, "main");
   pPk = pTab ? sqlite3PrimaryKeyIndex(pTab) : 0;
   if( !pPk || pPk->nKeyCol!=v->nPkCols ) return SQLITE_OK;
+  aEq = sqlite3_malloc64((sqlite3_int64)v->nPkCols * sizeof(int));
+  if( !aEq ) return SQLITE_NOMEM;
   for(i=0; i<v->nPkCols; i++){
     int iEq = -1;
     for(j=0; j<pInfo->nConstraint; j++){
@@ -1099,10 +1117,17 @@ static int bmBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
         break;
       }
     }
-    if( iEq<0 ) return SQLITE_OK;
-    pInfo->aConstraintUsage[iEq].argvIndex = ++nArg;
-    pInfo->aConstraintUsage[iEq].omit = 0;
+    if( iEq<0 ){
+      sqlite3_free(aEq);
+      return SQLITE_OK;
+    }
+    aEq[i] = iEq;
   }
+  for(i=0; i<v->nPkCols; i++){
+    pInfo->aConstraintUsage[aEq[i]].argvIndex = ++nArg;
+    pInfo->aConstraintUsage[aEq[i]].omit = 0;
+  }
+  sqlite3_free(aEq);
   pInfo->idxNum = BLAME_IDX_PK_EQ;
   pInfo->estimatedCost = 10.0;
   pInfo->estimatedRows = 1;
