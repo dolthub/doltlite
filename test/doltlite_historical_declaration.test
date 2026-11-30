@@ -137,4 +137,21 @@ do_execsql_test historical-declaration-sequence {
   SELECT name,seq FROM dolt_at_sqlite_sequence('HEAD');
 } {sequenced 100}
 
+# Issue #5952: dolt_diff_<t> evaluates VIRTUAL generated columns for present
+# sides and returns NULL for absent sides (added/removed).
+reset_db
+do_execsql_test diff-virtual-generated-columns {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT,
+                 v INT GENERATED ALWAYS AS (a * 2) VIRTUAL);
+  INSERT INTO t(id, a) VALUES(1, 5);
+  SELECT length(dolt_commit('-Am', 'add', '--date', '2020-01-01T00:00:00'))>0;
+  UPDATE t SET a = 10 WHERE id = 1;
+  SELECT length(dolt_commit('-am', 'mod', '--date', '2020-01-02T00:00:00'))>0;
+  DELETE FROM t WHERE id = 1;
+  SELECT length(dolt_commit('-am', 'del', '--date', '2020-01-03T00:00:00'))>0;
+  SELECT diff_type, quote(from_a), quote(from_v), quote(to_a), quote(to_v)
+    FROM dolt_diff_t
+   ORDER BY to_commit_date;
+} {1 1 1 added NULL NULL 5 10 modified 5 10 10 20 removed 10 20 NULL NULL}
+
 finish_test

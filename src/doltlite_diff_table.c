@@ -1232,11 +1232,12 @@ static int dtColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   int nCols = pVtab->cols.nCol;
 
   if( nCols > 0 && col < nCols ){
-    doltliteResultSideCol(ctx, &c->toSide, &pVtab->cols,
-                          r->pNewVal, r->nNewVal,
-                          r->intKey, r->keyIsIntKey, col,
-                          doltliteHistoricalColAffinity(&c->toSide,
-                                                        &pVtab->cols, col));
+    doltliteResultHistoricalCol(ctx, &c->toSide, &pVtab->cols,
+                                r->pNewVal, r->nNewVal,
+                                r->intKey, r->keyIsIntKey, col,
+                                doltliteHistoricalColAffinity(&c->toSide,
+                                                              &pVtab->cols,
+                                                              col));
   }else if( nCols > 0 && col == nCols ){
 
     sqlite3_result_text(ctx, r->zToCommit, -1, SQLITE_TRANSIENT);
@@ -1248,11 +1249,12 @@ static int dtColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
     }
   }else if( nCols > 0 && col < 2*nCols+2 ){
     int colIdx = col - nCols - 2;
-    doltliteResultSideCol(ctx, &c->fromSide, &pVtab->cols,
-                          r->pOldVal, r->nOldVal,
-                          r->intKey, r->keyIsIntKey, colIdx,
-                          doltliteHistoricalColAffinity(&c->fromSide,
-                                                        &pVtab->cols, colIdx));
+    doltliteResultHistoricalCol(ctx, &c->fromSide, &pVtab->cols,
+                                r->pOldVal, r->nOldVal,
+                                r->intKey, r->keyIsIntKey, colIdx,
+                                doltliteHistoricalColAffinity(&c->fromSide,
+                                                              &pVtab->cols,
+                                                              colIdx));
   }else if( nCols > 0 && col == 2*nCols+2 ){
 
     sqlite3_result_text(ctx, r->zFromCommit, -1, SQLITE_TRANSIENT);

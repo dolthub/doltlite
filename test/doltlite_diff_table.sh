@@ -387,7 +387,7 @@ SELECT dolt_commit('-am','upd','--date','2020-01-02T00:00:00');" | $DOLTLITE "$D
 
 run_test "gencol_diff_sides" \
   "SELECT to_gs || '/' || from_gs || '/' || ifnull(to_gv,'~') || '/' || ifnull(from_gv,'~') || '/' || to_c || '/' || from_c FROM dolt_diff_g WHERE diff_type='modified';" \
-  "xS/xS/~/~/c2/c1" "$DBG1"
+  "xS/xS/xV/xV/c2/c1" "$DBG1"
 run_test "gencol_live_matches_diff" "SELECT c FROM g;" "c2" "$DBG1"
 run_test "gencol_history" \
   "SELECT group_concat(gs || ':' || gv, ',') FROM (SELECT gs, gv FROM dolt_history_g ORDER BY commit_date);" \
@@ -472,8 +472,8 @@ run_test "gencol_stored_workspace" \
   "SELECT to_a||','||to_s||','||to_b||','||from_a||','||from_s||','||from_b FROM dolt_workspace_t WHERE diff_type='modified';" \
   "11,13,7,10,12,7" "$DBGW"
 
-# VIRTUAL columns are named. Diff and workspace leave the cells null.
-# History and AS OF compute the expression from that commit's schema.
+# VIRTUAL columns are named. Workspace leaves the cells null.
+# Diff, history, and AS OF compute the expression from that commit's schema.
 DBGV=/tmp/test_dt_gencol_virt_$$.db; rm -f "$DBGV"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT,
                s INT GENERATED ALWAYS AS (a+2) VIRTUAL, b INT);
@@ -482,9 +482,9 @@ SELECT dolt_commit('-Am','base','--date','2020-01-01T00:00:00');
 UPDATE t SET a=11 WHERE pk=1;
 SELECT dolt_commit('-am','upd','--date','2020-01-02T00:00:00');" | $DOLTLITE "$DBGV" > /dev/null 2>&1
 
-run_test "gencol_virtual_diff_blank" \
+run_test "gencol_virtual_diff" \
   "SELECT to_a||','||ifnull(to_s,'~')||','||from_a||','||ifnull(from_s,'~') FROM dolt_diff_t WHERE diff_type='modified';" \
-  "11,~,10,~" "$DBGV"
+  "11,13,10,12" "$DBGV"
 run_test "gencol_virtual_stat" \
   "SELECT rows_modified||','||cells_modified||','||old_cell_count||','||new_cell_count FROM dolt_diff_stat('HEAD~1','HEAD','t');" \
   "1,1,4,4" "$DBGV"
@@ -554,9 +554,9 @@ run_test "gencol_vexpr_history" \
 run_test "gencol_vexpr_at" \
   "SELECT s FROM dolt_at_t WHERE commit_ref='HEAD~1';" \
   "5" "$DBGVE"
-run_test "gencol_vexpr_diff_blank" \
-  "SELECT count(*) FROM dolt_diff_t WHERE to_s IS NOT NULL OR from_s IS NOT NULL;" \
-  "0" "$DBGVE"
+run_test "gencol_vexpr_diff" \
+  "SELECT ifnull(from_s,'~')||','||ifnull(to_s,'~') FROM dolt_diff_t WHERE diff_type='added';" \
+  "~,5" "$DBGVE"
 
 # A later virtual column may read an earlier stored or virtual column.
 DBGC=/tmp/test_dt_gencol_chain_$$.db; rm -f "$DBGC"
@@ -574,7 +574,7 @@ run_test "gencol_chain_history" \
   "10,12,13,14|11,13,14,15" "$DBGC"
 run_test "gencol_chain_diff" \
   "SELECT to_gs||'/'||from_gs||'/'||ifnull(to_v,'~')||'/'||ifnull(from_v,'~')||'/'||ifnull(to_w,'~')||'/'||ifnull(from_w,'~') FROM dolt_diff_t WHERE diff_type='modified';" \
-  "13/12/~/~/~/~" "$DBGC"
+  "13/12/14/13/15/14" "$DBGC"
 run_test "gencol_chain_at" \
   "SELECT gs||','||v||','||w FROM dolt_at_t WHERE commit_ref='HEAD~1';" \
   "12,13,14" "$DBGC"
