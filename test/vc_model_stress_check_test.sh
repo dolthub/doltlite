@@ -62,6 +62,19 @@ printf '%s\n' \
   $'C\tm_13\tmain\t4000\t4500\t1' > "$d/log.0"
 check reset_other_victim_lost 1 "$d"
 
+d=$(newdir multiline_amend)
+"$DOLTLITE" "$d/db.db" "INSERT INTO w VALUES(100000012,'acked');
+SELECT dolt_commit('-am','previous' || char(9,13,10) || 'line');
+SELECT dolt_revert('HEAD');
+INSERT INTO w VALUES(100000012,'acked');" >/dev/null
+if "$BIN" --record-amend "$d" > "$d/amend.log" \
+ && grep -Eq $'^X\t4\tmain\t[0-9]+\t[0-9]+\tamend\tRevert "previous   line"  This reverts commit [0-9a-f]{40}[.]\tm_0_0_1$' "$d/amend.log"; then
+  echo "ok multiline_amend_records_new_message"
+else
+  echo "FAIL multiline_amend_records_new_message"
+  cat "$d/amend.log"
+  fails=$((fails+1))
+fi
 
 for swapped in 0 1; do
   for victim in m_d m_unrelated; do

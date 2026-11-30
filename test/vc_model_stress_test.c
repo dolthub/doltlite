@@ -368,7 +368,9 @@ static void readVictim(Conn *c){
   sqlite3_finalize(st); st = 0;
   if( sqlite3_prepare_v2(c->db, "SELECT message FROM dolt_log WHERE commit_hash=dolt_hashof('HEAD')", -1, &st, 0)==SQLITE_OK
    && sqlite3_step(st)==SQLITE_ROW && sqlite3_column_text(st,0) ){
+    char *z = gVictim;
     snprintf(gVictim, sizeof(gVictim), "%s", (const char*)sqlite3_column_text(st,0));
+    while( (z = strpbrk(z, "\t\r\n"))!=0 ) *z++ = ' ';
   }
   sqlite3_finalize(st);
 }
@@ -515,10 +517,10 @@ static void logRemoved(RemovedRows *p){
 
 static const char *otherBranch(void){ return azBr[rn(4)]; }
 
-static void opCommit(Conn *c){
+static int commitWithKind(Conn *c, int kind){
   char sql[256], msg[64], br[128];
   long long S, E;
-  int rc, tries, kind = rn(10); if( kind>3 ) kind = rn(3);
+  int rc, tries;
   snprintf(msg, sizeof(msg), "m_%d_%d_%d", gSeed, gW, ++ctrMsg);
   if( kind==0 ) snprintf(sql, sizeof(sql), "SELECT dolt_commit('-am','%s')", msg);
   else if( kind==1 ) snprintf(sql, sizeof(sql), "SELECT dolt_commit('-Am','%s')", msg);
@@ -538,11 +540,17 @@ static void opCommit(Conn *c){
       logf_("OK\tcommit_vc\t%s\t%lld\t%lld", br, S, E);
       if( kind==3 ) logf_("X\t%d\t%s\t%lld\t%lld\tamend\t%s\t%s", excuseFlags(FM, br), br, gVictimS, E, gVictim, msg);
       logf_("C\t%s\t%s\t%lld\t%lld\t%d", msg, br, S, E, !wasTxn ? 1 : 0);
-      return;
+      return SQLITE_OK;
     }
-    if( c->inTxn || !isBusy(rc, gErr) || otherLocalTxn(c) ) return;
+    if( c->inTxn || !isBusy(rc, gErr) || otherLocalTxn(c) ) return rc;
     usleep(rn(30000));
   }
+  return rc;
+}
+
+static void opCommit(Conn *c){
+  int kind = rn(10);
+  commitWithKind(c, kind>3 ? rn(3) : kind);
 }
 
 static int expectInt(Conn *c, const char *zOp, const char *zSql, int want){
@@ -1642,6 +1650,17 @@ int main(int argc, char **argv){
   int wedgeSec = 120;
   sqlite3_config(SQLITE_CONFIG_LOG, sqliteLog, 0);
   if( argc<3 ){ fprintf(stderr, "usage: %s SEED DIR [NPROC NCONN NPHASE OPS]\n", argv[0]); return 2; }
+  if( !strcmp(argv[1], "--record-amend") && argc==3 ){
+    Conn *c = &aC[0];
+    int rc;
+    snprintf(zDb, sizeof(zDb), "%s/db.db", argv[2]);
+    gLog = stdout;
+    rngState = 2;
+    rc = sqlite3_open(zDb, &c->db);
+    if( rc==SQLITE_OK ) rc = commitWithKind(c, 3);
+    sqlite3_close(c->db);
+    return rc!=SQLITE_OK;
+  }
   if( !strcmp(argv[1], "--record-hard-reset") && argc==3 ){
     Conn *c = &aC[0];
     sqlite3 *peer = 0;
