@@ -13,15 +13,13 @@ jobs:
       matrix:
         include:
           - suite: oracles
-            bucket: remotes-recovery
+            bucket: remotes-recovery feature-interaction
           - suite: oracles-vc
             bucket: refs-workspace diff-history-data
           - suite: oracles-merge
             bucket: merge-replay
           - suite: oracles-schema-merge
             bucket: schema-merge
-          - suite: oracles-features
-            bucket: feature-interaction
           # Every DoltLite shell suite (sanitizer manifest set), in two
           # shards, and the correctness tests, gated C tests and C corpus.
           - suite: native-shell-1
