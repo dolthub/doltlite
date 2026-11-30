@@ -121,6 +121,4 @@ int scanMergeColumnFlagViolations(
   u8 cvType, int *pnFound, char **pzErrMsg
 );
 
-int dlEndsWithLineComment(const char *z, int n);
-
 #endif /* DOLTLITE_MERGE_CONSTRAINTS_INT_H */
