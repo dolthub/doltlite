@@ -5,6 +5,7 @@
 #include "doltlite_internal.h"
 #include "doltlite_ignore.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct CleanNames CleanNames;
@@ -80,32 +81,27 @@ static int cleanLoadStagedNames(
   return rc;
 }
 
-static int cleanResolveLiveName(
-  sqlite3 *db,
-  const char *zName,
-  char **pzResolved
-){
+static int cleanNameCmp(const void *pA, const void *pB){
+  const char *zA = *(const char * const *)pA;
+  const char *zB = *(const char * const *)pB;
+  return strcmp(zA, zB);
+}
+
+static int cleanHasSchemas(sqlite3 *db, int *pHas){
   sqlite3_stmt *pStmt = 0;
   int rc;
-  *pzResolved = 0;
-  if( !zName || cleanIsSystemName(zName) ) return SQLITE_NOTFOUND;
+  *pHas = 0;
   rc = sqlite3_prepare_v2(db,
-      "SELECT name FROM pragma_table_list "
-      "WHERE schema='main' AND name=? COLLATE NOCASE "
-      "AND type IN ('table','virtual') "
-      "UNION SELECT 'dolt_schemas' WHERE ?1='dolt_schemas' COLLATE NOCASE "
-      "AND EXISTS (SELECT 1 FROM main.sqlite_master "
-                  "WHERE type IN ('view','trigger'))",
+      "SELECT 1 FROM main.sqlite_master "
+      "WHERE type IN ('view','trigger') LIMIT 1",
       -1, &pStmt, 0);
-  if( rc==SQLITE_OK ) rc = sqlite3_bind_text(pStmt, 1, zName, -1, SQLITE_STATIC);
   if( rc==SQLITE_OK ){
     rc = sqlite3_step(pStmt);
     if( rc==SQLITE_ROW ){
-      const char *zFound = (const char*)sqlite3_column_text(pStmt, 0);
-      *pzResolved = zFound ? sqlite3_mprintf("%s", zFound) : 0;
-      rc = *pzResolved ? SQLITE_OK : SQLITE_NOMEM;
+      *pHas = 1;
+      rc = SQLITE_OK;
     }else if( rc==SQLITE_DONE ){
-      rc = SQLITE_NOTFOUND;
+      rc = SQLITE_OK;
     }
   }
   {
@@ -115,26 +111,93 @@ static int cleanResolveLiveName(
   return rc;
 }
 
+static int cleanIsLiveTableType(const char *zType){
+  return zType && (strcmp(zType, "table")==0 || strcmp(zType, "virtual")==0);
+}
+
+static int cleanResolveLiveName(
+  sqlite3 *db,
+  const char *zName,
+  char **pzResolved
+){
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+  *pzResolved = 0;
+  if( !zName || cleanIsSystemName(zName) ) return SQLITE_NOTFOUND;
+  /* Use PRAGMA main.table_list directly instead of the pragma_table_list
+  ** eponymous virtual table so a user table or view named pragma_table_list
+  ** in temp, main, or an attached database cannot shadow it. */
+  rc = sqlite3_prepare_v2(db, "PRAGMA main.table_list", -1, &pStmt, 0);
+  if( rc==SQLITE_OK ){
+    int found = 0;
+    while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+      const char *zSchema = (const char*)sqlite3_column_text(pStmt, 0);
+      const char *zTab = (const char*)sqlite3_column_text(pStmt, 1);
+      const char *zType = (const char*)sqlite3_column_text(pStmt, 2);
+      if( zSchema && sqlite3_stricmp(zSchema, "main")==0
+       && zTab && cleanIsLiveTableType(zType)
+       && sqlite3_stricmp(zTab, zName)==0 ){
+        *pzResolved = sqlite3_mprintf("%s", zTab);
+        rc = *pzResolved ? SQLITE_OK : SQLITE_NOMEM;
+        found = 1;
+        break;
+      }
+    }
+    if( !found && rc==SQLITE_DONE ) rc = SQLITE_NOTFOUND;
+  }
+  {
+    int rc2 = sqlite3_finalize(pStmt);
+    if( rc==SQLITE_OK ) rc = rc2;
+  }
+  if( rc==SQLITE_NOTFOUND && sqlite3_stricmp(zName, "dolt_schemas")==0 ){
+    int hasSchemas = 0;
+    rc = cleanHasSchemas(db, &hasSchemas);
+    if( rc==SQLITE_OK ){
+      if( hasSchemas ){
+        *pzResolved = sqlite3_mprintf("dolt_schemas");
+        rc = *pzResolved ? SQLITE_OK : SQLITE_NOMEM;
+      }else{
+        rc = SQLITE_NOTFOUND;
+      }
+    }
+  }
+  return rc;
+}
+
 static int cleanLoadAllLiveNames(sqlite3 *db, CleanNames *pNames){
   sqlite3_stmt *pStmt = 0;
-  int rc = sqlite3_prepare_v2(db,
-      "SELECT name FROM pragma_table_list "
-      "WHERE schema='main' AND type IN ('table','virtual') "
-      "AND substr(name,1,7)!='sqlite_' AND substr(name,1,5)!='dolt_' "
-      "UNION SELECT 'dolt_schemas' WHERE EXISTS "
-      "(SELECT 1 FROM main.sqlite_master WHERE type IN ('view','trigger')) "
-      "ORDER BY name",
-      -1, &pStmt, 0);
-  while( rc==SQLITE_OK && (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
-    const char *zName = (const char*)sqlite3_column_text(pStmt, 0);
-    if( zName && !cleanIsSystemName(zName) ){
-      rc = cleanNamesAppend(pNames, zName);
+  int hasSchemas = 0;
+  int rc = sqlite3_prepare_v2(db, "PRAGMA main.table_list", -1, &pStmt, 0);
+  while( rc==SQLITE_OK ){
+    rc = sqlite3_step(pStmt);
+    if( rc!=SQLITE_ROW ) break;
+    {
+      const char *zSchema = (const char*)sqlite3_column_text(pStmt, 0);
+      const char *zName = (const char*)sqlite3_column_text(pStmt, 1);
+      const char *zType = (const char*)sqlite3_column_text(pStmt, 2);
+      if( zSchema && sqlite3_stricmp(zSchema, "main")==0
+       && zName && cleanIsLiveTableType(zType)
+       && !cleanIsSystemName(zName)
+       && sqlite3_stricmp(zName, "dolt_schemas")!=0 ){
+        rc = cleanNamesAppend(pNames, zName);
+      }else{
+        rc = SQLITE_OK;
+      }
     }
   }
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   {
     int rc2 = sqlite3_finalize(pStmt);
     if( rc==SQLITE_OK ) rc = rc2;
+  }
+  if( rc==SQLITE_OK ){
+    rc = cleanHasSchemas(db, &hasSchemas);
+    if( rc==SQLITE_OK && hasSchemas ){
+      rc = cleanNamesAppend(pNames, "dolt_schemas");
+    }
+  }
+  if( rc==SQLITE_OK && pNames->n>1 ){
+    qsort(pNames->az, (size_t)pNames->n, sizeof(pNames->az[0]), cleanNameCmp);
   }
   return rc;
 }

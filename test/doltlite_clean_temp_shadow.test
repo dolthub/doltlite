@@ -49,4 +49,65 @@ foreach kind {table virtual} {
   }
 }
 
+# Regression test for #5859: user tables/views named pragma_table_list in temp
+# or main must not shadow dolt_clean()'s internal table-list inspection.
+foreach mode {named all} {
+  reset_db
+  execsql {
+    CREATE TABLE keep(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO keep VALUES(1, 'tracked');
+    SELECT dolt_commit('-Am', 'base');
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES(10);
+    CREATE TABLE pragma_table_list(x INT);
+    INSERT INTO main.pragma_table_list VALUES(1);
+    CREATE TEMP TABLE pragma_table_list(x INT);
+    INSERT INTO temp.pragma_table_list VALUES(99);
+  }
+  set name clean-pragma-table-list-shadow-$mode
+  do_execsql_test $name-dry-run {
+    SELECT dolt_clean('--dry-run');
+    SELECT count(*) FROM main.t;
+    SELECT x FROM main.pragma_table_list;
+    SELECT x FROM temp.pragma_table_list;
+  } {0 1 1 99}
+  if {$mode eq "named"} {
+    do_execsql_test $name-clean-t {
+      SELECT dolt_clean('t');
+      SELECT count(*) FROM main.sqlite_master WHERE name='t';
+      SELECT x FROM main.pragma_table_list;
+      SELECT x FROM temp.pragma_table_list;
+    } {0 0 1 99}
+    do_execsql_test $name-clean-ptl {
+      SELECT dolt_clean('pragma_table_list');
+      SELECT count(*) FROM main.sqlite_master WHERE name='pragma_table_list';
+      SELECT x FROM temp.pragma_table_list;
+      SELECT v FROM main.keep;
+    } {0 0 99 tracked}
+  } else {
+    do_execsql_test $name-clean-all {
+      SELECT dolt_clean();
+      SELECT count(*) FROM main.sqlite_master WHERE name IN ('t','pragma_table_list');
+      SELECT x FROM temp.pragma_table_list;
+      SELECT v FROM main.keep;
+    } {0 0 99 tracked}
+  }
+}
+
+# Temp view named pragma_table_list must not break dolt_clean() either.
+reset_db
+execsql {
+  CREATE TABLE keep(id INTEGER PRIMARY KEY);
+  SELECT dolt_commit('-Am', 'base');
+  CREATE TABLE t(id INTEGER PRIMARY KEY);
+  CREATE TEMP VIEW pragma_table_list AS SELECT 42 AS x;
+}
+do_execsql_test clean-pragma-table-list-temp-view {
+  SELECT dolt_clean('t');
+  CREATE TABLE t2(id INTEGER PRIMARY KEY);
+  SELECT dolt_clean();
+  SELECT count(*) FROM main.sqlite_master WHERE name IN ('t','t2');
+  SELECT x FROM temp.pragma_table_list;
+} {0 0 0 42}
+
 finish_test
