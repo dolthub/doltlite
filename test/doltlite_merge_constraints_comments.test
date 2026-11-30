@@ -1,0 +1,351 @@
+# Regression tests for SQL comment handling in merge constraint DDL rewriting
+# (GitHub issues #5862 and #5863).
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+# Helper: reopen the database to confirm sqlite_master.sql parses cleanly.
+proc verify_reopen {expected_rows} {
+  db close
+  sqlite3 db test.db
+  set rows [execsql {SELECT * FROM t ORDER BY id}]
+  set ic [execsql {PRAGMA integrity_check}]
+  if {$rows ne $expected_rows} {
+    error "unexpected rows: got {$rows}, expected {$expected_rows}"
+  }
+  if {$ic ne "ok"} {
+    error "integrity_check failed: $ic"
+  }
+  return "ok"
+}
+
+# ---------------------------------------------------------------------------
+# Issue #5862: dlCutCheck when a SQL comment precedes a dropped CHECK
+# ---------------------------------------------------------------------------
+
+foreach {tag comment} {
+  line-comment  "-- check comment\n  "
+  block-comment "/* check comment */ "
+} {
+  reset_db
+  execsql "
+    CREATE TABLE t (
+      id INTEGER PRIMARY KEY,
+      a INT,
+      b INT,
+      ${comment}CHECK (a > 0)
+    );
+    INSERT INTO t VALUES (1, 5, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    CREATE TABLE n (id INTEGER PRIMARY KEY, a INT, b INT);
+    INSERT INTO n SELECT * FROM t;
+    DROP TABLE t;
+    ALTER TABLE n RENAME TO t;
+    SELECT dolt_commit('-Am', 'drop check');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    SELECT dolt_commit('-Am', 'rename b');
+  "
+
+  do_test merge-5862-drop-check-$tag {
+    set h [execsql {SELECT dolt_merge('feat')}]
+    list \
+      [string length [lindex $h 0]] \
+      [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+      [verify_reopen {1 5 10}] \
+      [execsql {SELECT name FROM pragma_table_info('t') ORDER BY cid}] \
+      [execsql {INSERT INTO t VALUES (2, -5, 20); SELECT id, a, b2 FROM t ORDER BY id}]
+  } {40 0 ok {id a b2} {1 5 10 2 -5 20}}
+}
+
+# ---------------------------------------------------------------------------
+# Issue #5862: dlCutRaw when a SQL comment precedes an edited named CHECK
+# ---------------------------------------------------------------------------
+
+foreach {tag comment} {
+  line-comment  "-- named check comment\n  "
+  block-comment "/* named check comment */ "
+} {
+  reset_db
+  execsql "
+    CREATE TABLE t (
+      id INTEGER PRIMARY KEY,
+      a INT,
+      b INT,
+      ${comment}CONSTRAINT ck1 CHECK (a > 0)
+    );
+    INSERT INTO t VALUES (1, 20, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    CREATE TABLE n (
+      id INTEGER PRIMARY KEY,
+      a INT,
+      b INT,
+      CONSTRAINT ck1 CHECK (a > 10)
+    );
+    INSERT INTO n SELECT * FROM t;
+    DROP TABLE t;
+    ALTER TABLE n RENAME TO t;
+    SELECT dolt_commit('-Am', 'tighten check');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    SELECT dolt_commit('-Am', 'rename b');
+  "
+
+  do_test merge-5862-edit-check-$tag {
+    set h [execsql {SELECT dolt_merge('feat')}]
+    set bad [catchsql {INSERT INTO t VALUES (2, 5, 1)}]
+    list \
+      [string length [lindex $h 0]] \
+      [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+      [verify_reopen {1 20 10}] \
+      [lindex $bad 0] \
+      [string match {*CHECK constraint failed*} [lindex $bad 1]] \
+      [execsql {INSERT INTO t VALUES (2, 15, 2); SELECT id, a, b2 FROM t ORDER BY id}]
+  } {40 0 ok 1 1 {1 20 10 2 15 2}}
+}
+
+# ---------------------------------------------------------------------------
+# Issue #5862: dlCutRaw when a SQL comment precedes a dropped FOREIGN KEY
+# ---------------------------------------------------------------------------
+
+foreach {tag comment} {
+  line-comment  "-- fk comment\n  "
+  block-comment "/* fk comment */ "
+} {
+  reset_db
+  execsql "
+    CREATE TABLE p (pid INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES (1), (2);
+    CREATE TABLE t (
+      id INTEGER PRIMARY KEY,
+      a INT,
+      b INT,
+      ${comment}FOREIGN KEY (a) REFERENCES p(pid)
+    );
+    INSERT INTO t VALUES (1, 1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    CREATE TABLE n (id INTEGER PRIMARY KEY, a INT, b INT);
+    INSERT INTO n SELECT * FROM t;
+    DROP TABLE t;
+    ALTER TABLE n RENAME TO t;
+    SELECT dolt_commit('-Am', 'drop fk');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    SELECT dolt_commit('-Am', 'rename b');
+  "
+
+  do_test merge-5862-drop-fk-$tag {
+    set h [execsql {SELECT dolt_merge('feat')}]
+    list \
+      [string length [lindex $h 0]] \
+      [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+      [verify_reopen {1 1 10}] \
+      [execsql {SELECT "from" FROM pragma_foreign_key_list('t')}] \
+      [execsql {SELECT name FROM pragma_table_info('t') ORDER BY cid}]
+  } {40 0 ok {} {id a b2}}
+}
+
+# Dropping the second of two FKs when a comment sits between them.
+reset_db
+execsql "
+  CREATE TABLE p (pid INTEGER PRIMARY KEY);
+  INSERT INTO p VALUES (1), (2);
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT,
+    c INT,
+    FOREIGN KEY (a) REFERENCES p(pid),
+    -- second fk comment
+    FOREIGN KEY (b) REFERENCES p(pid)
+  );
+  INSERT INTO t VALUES (1, 1, 2, 3);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT,
+    c INT,
+    FOREIGN KEY (a) REFERENCES p(pid)
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'drop second fk');
+  SELECT dolt_checkout('main');
+  ALTER TABLE t RENAME COLUMN c TO c2;
+  SELECT dolt_commit('-Am', 'rename c');
+"
+
+do_test merge-5862-drop-second-fk-line-comment {
+  set h [execsql {SELECT dolt_merge('feat')}]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    [verify_reopen {1 1 2 3}] \
+    [execsql {SELECT "from" FROM pragma_foreign_key_list('t') ORDER BY 1}]
+} {40 0 ok a}
+
+# ---------------------------------------------------------------------------
+# Issue #5863: dlRewriteColumns when columns end with -- line comments
+# ---------------------------------------------------------------------------
+
+reset_db
+execsql "
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY -- pk comment
+    ,
+    a INT CHECK (a > 0) -- col a comment
+    ,
+    b INT -- col b comment
+  );
+  INSERT INTO t VALUES (1, 5, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY -- pk comment
+    ,
+    a INT DEFAULT 7 CHECK (a > 0) -- col a comment
+    ,
+    b INT -- col b comment
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat default');
+  SELECT dolt_checkout('main');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY -- pk comment
+    ,
+    a INT CHECK (a > 0) CHECK (a < 100) -- col a comment
+    ,
+    b INT -- col b comment
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'main check');
+"
+
+do_test merge-5863-rewrite-columns-line-comments {
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set bad [catchsql {INSERT INTO t (id, a, b) VALUES (3, 200, 1)}]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    [verify_reopen {1 5 10}] \
+    [lindex $bad 0] \
+    [string match {*CHECK constraint failed*} [lindex $bad 1]] \
+    [execsql {INSERT INTO t (id, b) VALUES (2, 20); SELECT id, a, b FROM t ORDER BY id}]
+} {40 0 ok 1 1 {1 5 10 2 7 20}}
+
+# ---------------------------------------------------------------------------
+# Issue #5863: dlNeutralSql when table constraints (kind==2) end with -- comment
+# ---------------------------------------------------------------------------
+
+reset_db
+execsql "
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT,
+    UNIQUE (a) -- unique a comment
+    ,
+    UNIQUE (b) -- unique b comment
+  );
+  INSERT INTO t VALUES (1, 10, 20);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT,
+    UNIQUE (a) -- unique a comment
+    ,
+    UNIQUE (b) -- unique b comment
+    ,
+    CHECK (b > 0)
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat check b');
+  SELECT dolt_checkout('main');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT,
+    UNIQUE (a) -- unique a comment
+    ,
+    UNIQUE (b) -- unique b comment
+    ,
+    CHECK (a > 0)
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'main check a');
+"
+
+do_test merge-5863-neutral-sql-unique-line-comments {
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set bad_a [catchsql {INSERT INTO t VALUES (2, -1, 5)}]
+  set bad_b [catchsql {INSERT INTO t VALUES (3, 5, -1)}]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    [verify_reopen {1 10 20}] \
+    [lindex $bad_a 0] \
+    [lindex $bad_b 0] \
+    [execsql {INSERT INTO t VALUES (2, 11, 21); SELECT * FROM t ORDER BY id}]
+} {40 0 ok 1 1 {1 10 20 2 11 21}}
+
+# ---------------------------------------------------------------------------
+# Issue #5863: block comments at end of pieces remain valid without corruption
+# ---------------------------------------------------------------------------
+
+reset_db
+execsql "
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY /* pk */,
+    a INT CHECK (a > 0) /* col a */,
+    b INT /* col b */
+  );
+  INSERT INTO t VALUES (1, 5, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY /* pk */,
+    a INT DEFAULT 9 CHECK (a > 0) /* col a */,
+    b INT /* col b */
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat default');
+  SELECT dolt_checkout('main');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY /* pk */,
+    a INT CHECK (a > 0) CHECK (a < 50) /* col a */,
+    b INT /* col b */
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'main check');
+"
+
+do_test merge-5863-rewrite-columns-block-comments {
+  set h [execsql {SELECT dolt_merge('feat')}]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    [verify_reopen {1 5 10}] \
+    [execsql {INSERT INTO t (id, b) VALUES (2, 20); SELECT id, a, b FROM t ORDER BY id}]
+} {40 0 ok {1 5 10 2 9 20}}
+
+finish_test

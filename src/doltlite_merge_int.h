@@ -400,6 +400,7 @@ int dlRefClass(
   const char *zCols, char **azMerged, int nMerged,
   ParsedColumn *aWin, int nWin
 );
+int dlCutSpan(char **pzSql, const char *hit, const char *end);
 int dlCutRaw(char **pzSql, const char *zRaw);
 const char *dlFindClause(const char *zSql, const char *zRaw);
 int dlRewriteColumns(

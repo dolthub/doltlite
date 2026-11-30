@@ -775,23 +775,8 @@ static int dlCheckIsNew(const DlCheck *p, DlCheck *aAnc, int nAnc){
 
 static int dlCutCheck(char **pzSql, const DlCheck *p){
   char *zSql = *pzSql;
-  char *start = zSql + p->iOffset;
-  char *end = start + strlen(p->zRaw);
-  char *zNew;
-  while( start>zSql && sqlite3Isspace(start[-1]) ) start--;
-  if( start>zSql && start[-1]==',' ){
-    start--;
-  }else if( start>zSql && start[-1]=='(' ){
-    while( *end && sqlite3Isspace(*end) ) end++;
-    if( *end==',' ) end++;
-  }else{
-    start = zSql + p->iOffset;
-  }
-  zNew = sqlite3_mprintf("%.*s%s", (int)(start-zSql), zSql, end);
-  if( !zNew ) return SQLITE_NOMEM;
-  sqlite3_free(zSql);
-  *pzSql = zNew;
-  return SQLITE_OK;
+  const char *hit = zSql + p->iOffset;
+  return dlCutSpan(pzSql, hit, hit + strlen(p->zRaw));
 }
 
 static int dlHalfGone(DlCheck *aAnc, int nAnc, DlCheck *aA, int nA,
