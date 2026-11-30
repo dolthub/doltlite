@@ -1726,6 +1726,7 @@ int doltliteCheckoutDot(
   char **pzMissing
 );
 int doltliteCheckoutIndexOwner(sqlite3*, const char*, const char*, int*);
+char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok);
 int doltliteCatalogRenameMate(
   sqlite3 *db,
   const struct TableEntry *aBase, int nBase,

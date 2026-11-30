@@ -186,18 +186,24 @@ int doltliteCheckoutIndexOwner(
 ){
   sqlite3_stmt *pStmt = 0;
   char *zOwner = 0;
+  int stepRc;
+  int finRc;
   int rc = sqlite3_prepare_v2(db,
       "SELECT tbl_name FROM sqlite_master WHERE type='index'"
       " AND name=?1 COLLATE NOCASE", -1, &pStmt, 0);
   *pExists = 0;
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_bind_text(pStmt, 1, zIndex, -1, SQLITE_STATIC);
-  if( sqlite3_step(pStmt)==SQLITE_ROW ){
+  stepRc = sqlite3_step(pStmt);
+  if( stepRc==SQLITE_ROW ){
     zOwner = sqlite3_mprintf("%s", sqlite3_column_text(pStmt, 0));
     if( !zOwner ) rc = SQLITE_NOMEM;
+  }else if( stepRc!=SQLITE_DONE ){
+    rc = stepRc;
   }
-  sqlite3_finalize(pStmt);
-  if( zOwner && sqlite3_stricmp(zOwner, zTable)!=0 ){
+  finRc = sqlite3_finalize(pStmt);
+  if( rc==SQLITE_OK && finRc!=SQLITE_OK ) rc = finRc;
+  if( rc==SQLITE_OK && zOwner && sqlite3_stricmp(zOwner, zTable)!=0 ){
     sqlite3ErrorWithMsg(db, SQLITE_ERROR,
         "cannot check out table %s: its index %s is now an index of "
         "table %s; drop that index and retry", zTable, zIndex, zOwner);
@@ -335,7 +341,8 @@ static int keepTableDependents(
   }
   if( sqlite3FindTable(db, "sqlite_sequence", "main")==0 ) return SQLITE_OK;
   rc = sqlite3_prepare_v2(db,
-      "SELECT seq FROM main.sqlite_sequence WHERE name=?1", -1, &pStmt, 0);
+      "SELECT seq FROM main.sqlite_sequence WHERE name=?1 COLLATE NOCASE",
+      -1, &pStmt, 0);
   if( rc!=SQLITE_OK ){
     keptClear(p);
     return rc;
@@ -355,6 +362,46 @@ static int keepTableDependents(
   return SQLITE_OK;
 }
 
+static int dotAdvanceTok(const char **pp, int prevLen, int *pType){
+  int n;
+  *pp += prevLen;
+  while( (n = (int)sqlite3GetToken((const u8*)*pp, pType))>0
+      && (*pType==TK_SPACE || *pType==TK_COMMENT) ){
+    *pp += n;
+  }
+  return n;
+}
+
+/* Stored index and trigger DDL omits the schema qualifier. Without main., a
+** TEMP table with the same name causes SQLite to bind the object into temp
+** instead of main. */
+char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok){
+  const char *p = zSql, *q;
+  int tt = 0, n = dotAdvanceTok(&p, 0, &tt);
+  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
+  n = dotAdvanceTok(&p, n, &tt);
+  if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
+    n = dotAdvanceTok(&p, n, &tt);
+  }else if( wantTok==TK_TRIGGER && tt==TK_TEMP ){
+    return sqlite3_mprintf("%s", zSql);
+  }
+  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
+  n = dotAdvanceTok(&p, n, &tt);
+  if( tt==TK_IF ){
+    n = dotAdvanceTok(&p, n, &tt);
+    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
+    n = dotAdvanceTok(&p, n, &tt);
+    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
+    n = dotAdvanceTok(&p, n, &tt);
+  }
+  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
+  q = p;
+  if( dotAdvanceTok(&q, n, &tt)>0 && tt==TK_DOT ){
+    return sqlite3_mprintf("%s", zSql);
+  }
+  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
+}
+
 static int restoreTableDependents(
   sqlite3 *db,
   const char *zName,
@@ -364,7 +411,11 @@ static int restoreTableDependents(
   int i;
   int rc = SQLITE_OK;
   for(i=0; rc==SQLITE_OK && i<p->nTrigger; i++){
-    rc = doltliteExecStoredSql(db, p->azTrigger[i]);
+    char *zCreate = doltliteCheckoutQualifyCreateMain(
+        p->azTrigger[i], TK_TRIGGER);
+    if( !zCreate ) return SQLITE_NOMEM;
+    rc = doltliteExecStoredSql(db, zCreate);
+    sqlite3_free(zCreate);
   }
   if( rc!=SQLITE_OK || !p->hasSeq ) return rc;
   pTab = sqlite3FindTable(db, zName, "main");
@@ -375,7 +426,7 @@ static int restoreTableDependents(
         "INSERT INTO main.sqlite_sequence(name, seq) VALUES(?1, ?2)",
         -1, &pStmt, 0);
     if( rc!=SQLITE_OK ) return rc;
-    sqlite3_bind_text(pStmt, 1, zName, -1, SQLITE_STATIC);
+    sqlite3_bind_text(pStmt, 1, pTab->zName, -1, SQLITE_STATIC);
     sqlite3_bind_int64(pStmt, 2, p->seq);
     rc = sqlite3_step(pStmt);
     sqlite3_finalize(pStmt);

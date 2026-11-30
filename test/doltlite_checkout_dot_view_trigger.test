@@ -155,6 +155,78 @@ do_test 2.5-temp-shadow-index-name-holder {
     [db eval {PRAGMA integrity_check}]
 } {0 {index ix} temp_ix 0 ok}
 
+# #5943: Restoring dropped/modified indexes on main.t must qualify main. even
+# when a shadowing TEMP TABLE t exists and even with SQL comments in DDL.
+do_test 2.6-temp-table-shadow-restore-index {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT);
+    CREATE /* c */ INDEX ix_a ON t(a);
+    CREATE UNIQUE /* u */ INDEX ix_b ON t(b);
+    INSERT INTO t VALUES(1,'a1',10);
+    SELECT dolt_commit('-Am','base');
+    DROP INDEX ix_a;
+    DROP INDEX ix_b;
+    CREATE INDEX ix_b ON t(a);
+    CREATE TEMP TABLE t(a TEXT, b INT);
+    INSERT INTO temp.t VALUES('tmp', 99);
+  }
+  list \
+    [db eval {SELECT dolt_checkout('t')}] \
+    [db eval {SELECT name, tbl_name FROM main.sqlite_master WHERE type='index' AND tbl_name='t' ORDER BY name}] \
+    [db eval {SELECT count(*) FROM sqlite_temp_master WHERE type='index' AND tbl_name='t'}] \
+    [db eval {SELECT a, b FROM temp.t}] \
+    [db eval {SELECT count(*) FROM dolt_status}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 {ix_a t ix_b t} 0 {tmp 99} 0 ok}
+
+# #5944: Rebuilding main.t must preserve its triggers in main (not temp) even
+# when a shadowing TEMP TABLE t exists and even with SQL comments in DDL.
+do_test 2.7-temp-table-shadow-restore-trigger {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+    CREATE TABLE log(v TEXT);
+    CREATE /* c */ TRIGGER tr_t AFTER INSERT ON t BEGIN
+      INSERT INTO log VALUES(new.a);
+    END;
+    INSERT INTO t VALUES(1,'orig');
+    SELECT dolt_commit('-Am','base');
+    ALTER TABLE t ADD COLUMN b INT;
+    INSERT INTO t VALUES(2,'mod',9);
+    CREATE TEMP TABLE t(a TEXT);
+    INSERT INTO temp.t VALUES('tmp');
+  }
+  list \
+    [db eval {SELECT dolt_checkout('t')}] \
+    [db eval {SELECT name, tbl_name FROM main.sqlite_master WHERE type='trigger' AND tbl_name='t'}] \
+    [db eval {SELECT count(*) FROM sqlite_temp_master WHERE type='trigger'}] \
+    [db eval {INSERT INTO main.t VALUES(3,'after'); SELECT v FROM log ORDER BY rowid}] \
+    [db eval {SELECT a FROM temp.t}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 {tr_t t} 0 {orig mod after} tmp ok}
+
+# #5945: AUTOINCREMENT sequence must be preserved with canonical table name
+# when dolt_checkout is called with different letter case on a schema-changed
+# table.
+do_test 2.8-autoincrement-case-insensitive-checkout {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT);
+    INSERT INTO t(a) VALUES('one'), ('two'), ('three');
+    DELETE FROM t WHERE id=3;
+    SELECT dolt_commit('-Am','base');
+    ALTER TABLE t ADD COLUMN b INT;
+    INSERT INTO t(a, b) VALUES('four', 4);
+  }
+  list \
+    [db eval {SELECT dolt_checkout('T')}] \
+    [db eval {SELECT name, seq FROM main.sqlite_sequence WHERE name='t'}] \
+    [db eval {SELECT count(*) FROM main.sqlite_sequence WHERE name='T'}] \
+    [db eval {INSERT INTO t(a) VALUES('five'); SELECT max(id) FROM t}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 {t 4} 0 5 ok}
+
 # Non-constant argument expression for dolt_checkout('.') and missing table errors.
 do_test 3.1-nonconst-dot-and-missing {
   reset_db

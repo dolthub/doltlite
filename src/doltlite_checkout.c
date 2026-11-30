@@ -784,7 +784,11 @@ static int checkoutReconcileTableIndexes(
                                     &exists);
     if( rc!=SQLITE_OK ) return rc;
     if( !exists ){
-      rc = doltliteExecStoredSql(db, aSourceSchema[j].zSql);
+      char *zCreate = doltliteCheckoutQualifyCreateMain(
+          aSourceSchema[j].zSql, TK_INDEX);
+      if( !zCreate ) return SQLITE_NOMEM;
+      rc = doltliteExecStoredSql(db, zCreate);
+      sqlite3_free(zCreate);
       if( rc!=SQLITE_OK ) return rc;
     }
   }
