@@ -307,4 +307,48 @@ do_test deferred-seek-drop-table {
   list $r1 [db eval {SELECT count(*) FROM td}] [db eval {PRAGMA integrity_check}]
 } {SQLITE_ROW 3 ok}
 
+# 5) Regression test for #5938: prollyBtCursorFirst and prollyBtCursorLast
+#    must clear BTCF_ValidNKey (and Last must clear BTCF_AtLast on empty
+#    tables) so a pending write after TableMoveto -> First/Last does not cause
+#    Next/Previous to jump to a stale cachedIntKey and skip rows.
+reset_db
+do_execsql_test first-last-stale-nkey-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),
+                       (6,'f'),(7,'g'),(8,'h'),(9,'i'),(10,'j');
+  CREATE TABLE q_asc(ord INTEGER PRIMARY KEY, bound);
+  INSERT INTO q_asc VALUES (1, 5), (2, -1e30);
+  CREATE TABLE q_desc(ord INTEGER PRIMARY KEY, bound);
+  INSERT INTO q_desc VALUES (1, 5), (2, 1e30);
+}
+do_test first-stale-nkey-next {
+  set out {}
+  set wrote 0
+  db eval {BEGIN}
+  db eval {SELECT q.ord, t.id FROM q_asc q CROSS JOIN t ON t.id >= q.bound} row {
+    lappend out "$row(ord):$row(id)"
+    if {$row(ord)==2 && !$wrote} {
+      set wrote 1
+      db eval {INSERT INTO t VALUES (99, 'pending')}
+    }
+  }
+  db eval {ROLLBACK}
+  set out
+} {1:5 1:6 1:7 1:8 1:9 1:10 2:1 2:2 2:3 2:4 2:5 2:6 2:7 2:8 2:9 2:10 2:99}
+
+do_test last-stale-nkey-prev {
+  set out {}
+  set wrote 0
+  db eval {BEGIN}
+  db eval {SELECT q.ord, t.id FROM q_desc q CROSS JOIN t ON t.id <= q.bound ORDER BY q.ord, t.id DESC} row {
+    lappend out "$row(ord):$row(id)"
+    if {$row(ord)==2 && !$wrote} {
+      set wrote 1
+      db eval {INSERT INTO t VALUES (0, 'pending')}
+    }
+  }
+  db eval {ROLLBACK}
+  set out
+} {1:5 1:4 1:3 1:2 1:1 2:10 2:9 2:8 2:7 2:6 2:5 2:4 2:3 2:2 2:1 2:0}
+
 finish_test

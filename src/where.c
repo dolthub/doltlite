@@ -4520,14 +4520,22 @@ static int whereLoopAddBtree(
             break;
           }
         }
-        if( rc!=SQLITE_OK ) break;
+        if( rc!=SQLITE_OK ){
+          sqlite3ErrorMsg(pWInfo->pParse, "%s", sqlite3ErrStr(rc));
+          pWInfo->pParse->rc = rc;
+          break;
+        }
         /* Ask every time rather than latch the first positive answer: the
         ** key that made it positive can be deleted, and the index is then
         ** ordered again. The btree memoises this, so asking is cheap. */
         rc = sqlite3BtreeProllyIndexHasNocaseNul(
             db->aDb[iDb].pBt, pProbe->tnum, nOrderCol,
             pProbe->azColl, &hasNocaseNul);
-        if( rc!=SQLITE_OK ) break;
+        if( rc!=SQLITE_OK ){
+          sqlite3ErrorMsg(pWInfo->pParse, "%s", sqlite3ErrStr(rc));
+          pWInfo->pParse->rc = rc;
+          break;
+        }
         if( bOwnWrite ){
           int iCol;
           for(iCol=0; iCol<nOrderCol; iCol++){

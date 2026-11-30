@@ -2426,6 +2426,7 @@ static int restoreFromCommitted(Btree *p){
         if( rc==SQLITE_OK && q!=p->pCatalogCache+p->nCatalogCache ){
           rc = SQLITE_CORRUPT;
         }
+        if( rc==SQLITE_OK ) doltliteBtreeDropOrderMemos(p);
       }
     }
     if( rc==SQLITE_NOTFOUND ){

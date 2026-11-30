@@ -2061,7 +2061,7 @@ int prollyBtCursorTransferRow(BtCursor *pDest, BtCursor *pSrc, i64 iKey){
     int nVal;
     rc = getCursorPayload(pSrc, &pVal, &nVal);
     if( rc!=SQLITE_OK ){
-      return rc;
+      return btreeReadResult(pSrc->pBtree, rc);
     }
     payload.nKey = iKey;
     payload.pData = pVal;
@@ -2072,7 +2072,7 @@ int prollyBtCursorTransferRow(BtCursor *pDest, BtCursor *pSrc, i64 iKey){
     int nKey;
     rc = getCursorPayload(pSrc, &pKey, &nKey);
     if( rc!=SQLITE_OK ){
-      return rc;
+      return btreeReadResult(pSrc->pBtree, rc);
     }
     payload.pKey = pKey;
     payload.nKey = nKey;
