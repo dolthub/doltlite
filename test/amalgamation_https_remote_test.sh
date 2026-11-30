@@ -20,9 +20,9 @@ if ! command -v openssl >/dev/null 2>&1; then
   exit 0
 fi
 
-for source in ssl_tls13_client.c ssl_tls13_generic.c ssl_tls13_keys.c; do
+for source in ssl_tls13_client.c ssl_tls13_generic.c ssl_tls13_keys.c threading.c; do
   if ! grep -q "Begin file $source" ./sqlite3.c; then
-    echo "FAIL: TLS 1.3 client source missing from amalgamation: $source"
+    echo "FAIL: TLS 1.3 / threading source missing from amalgamation: $source"
     exit 1
   fi
 done
@@ -97,5 +97,74 @@ fi
 DOLTLITE_CA_FILE="$tmp/cert.pem" DOLTLITE_CREDS_DIR="$tmp/creds" \
   "$probe" "$tmp/src.db" "$tmp/clone.db" \
   "https://localhost:$port/repo.db"
+
+# Verify amalgamation MbedTLS threading and PSA key slot configuration (#5855, #5856).
+cat >"$tmp/mbedtls_cfg_check.c" <<'EOF'
+#include "sqlite3.c"
+#if !defined(MBEDTLS_PSA_KEY_SLOT_COUNT) || MBEDTLS_PSA_KEY_SLOT_COUNT < 256
+#error "MBEDTLS_PSA_KEY_SLOT_COUNT must be >= 256"
+#endif
+#if defined(EXPECT_THREADING)
+#if !defined(MBEDTLS_THREADING_C) || !defined(MBEDTLS_THREADING_PTHREAD)
+#error "expected MBEDTLS_THREADING_C and MBEDTLS_THREADING_PTHREAD in threadsafe POSIX amalgamation"
+#endif
+#else
+#if defined(MBEDTLS_THREADING_C) || defined(MBEDTLS_THREADING_PTHREAD)
+#error "expected MBEDTLS_THREADING_C/PTHREAD disabled"
+#endif
+#endif
+int mbedtls_cfg_check_ok(void) { return MBEDTLS_PSA_KEY_SLOT_COUNT; }
+EOF
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    "$cc_bin" -Wno-comment -I. -DSQLITE_THREADSAFE=1 \
+      -c "$tmp/mbedtls_cfg_check.c" -o "$tmp/mbedtls_cfg_check.o"
+    ;;
+  *)
+    "$cc_bin" -Wno-comment -I. -DSQLITE_THREADSAFE=1 -DEXPECT_THREADING=1 \
+      -c "$tmp/mbedtls_cfg_check.c" -o "$tmp/mbedtls_cfg_check_mt.o"
+    "$cc_bin" -Wno-comment -I. -DSQLITE_THREADSAFE=0 \
+      -c "$tmp/mbedtls_cfg_check.c" -o "$tmp/mbedtls_cfg_check_st.o"
+    ;;
+esac
+
+# Verify >16 concurrent TLS 1.3 connections do not exhaust PSA key slots (#5856).
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$port" "$tmp/cert.pem" <<'PY'
+import concurrent.futures
+import socket
+import ssl
+import sys
+
+port = int(sys.argv[1])
+cafile = sys.argv[2]
+n_conns = 24
+
+ctx = ssl.create_default_context(cafile=cafile)
+if hasattr(ssl, "TLSVersion"):
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+
+def open_conn(_):
+    raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+    tls = ctx.wrap_socket(raw, server_hostname="localhost")
+    return tls
+
+conns = []
+try:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_conns) as ex:
+        conns = list(ex.map(open_conn, range(n_conns)))
+    assert len(conns) == n_conns, f"expected {n_conns} TLS connections, got {len(conns)}"
+    for tls in conns:
+        tls.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        resp = tls.recv(256)
+        assert resp.startswith(b"HTTP/1.1 "), f"unexpected response: {resp!r}"
+finally:
+    for tls in conns:
+        try:
+            tls.close()
+        except Exception:
+            pass
+PY
+fi
 
 echo "amalgamation TLS 1.3 HTTPS remote: PASS"
