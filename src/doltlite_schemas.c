@@ -4,6 +4,7 @@
 
 #include "sqliteInt.h"
 #include "prolly_hash.h"
+#include "prolly_hashset.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
 #include "doltlite_ancestor.h"
@@ -695,10 +696,12 @@ static int shBlame(ShCursor *pCur, sqlite3 *db){
   u8 *aDone = 0;
   int nLeft;
   ProllyHash cur;
+  ProllyHashSet visited;
   DoltliteCommit commit;
   int rc;
   doltliteGetSessionHead(db, &cur);
   if( prollyHashIsEmpty(&cur) ) return SQLITE_OK;
+  memset(&visited, 0, sizeof(visited));
   memset(&commit, 0, sizeof(commit));
   rc = doltliteLoadCommit(db, &cur, &commit);
   if( rc!=SQLITE_OK ) return rc;
@@ -709,6 +712,9 @@ static int shBlame(ShCursor *pCur, sqlite3 *db){
     if( !aDone ) rc = SQLITE_NOMEM;
     else memset(aDone, 0, (size_t)nHead);
   }
+  if( rc==SQLITE_OK && nHead>0 ){
+    rc = prollyHashSetInit(&visited, 64);
+  }
   while( rc==SQLITE_OK && nLeft>0 ){
     const ProllyHash *pParent = doltliteCommitParentHash(&commit, 0);
     ProllyHash parentHash;
@@ -717,6 +723,12 @@ static int shBlame(ShCursor *pCur, sqlite3 *db){
     int nParAll = 0, nPar = 0;
     char zHex[PROLLY_HASH_SIZE*2+1];
     int i, j;
+    if( prollyHashSetContains(&visited, &cur) ){
+      rc = SQLITE_CORRUPT;
+      break;
+    }
+    rc = prollyHashSetAdd(&visited, &cur);
+    if( rc!=SQLITE_OK ) break;
     memset(&parent, 0, sizeof(parent));
     if( pParent ){
       parentHash = *pParent;
@@ -752,6 +764,7 @@ static int shBlame(ShCursor *pCur, sqlite3 *db){
     if( !pParent ) break;
     cur = parentHash;
   }
+  prollyHashSetFree(&visited);
   doltliteCommitClear(&commit);
   freeSchemaEntries(aHead, nHeadAll);
   sqlite3_free(aDone);
