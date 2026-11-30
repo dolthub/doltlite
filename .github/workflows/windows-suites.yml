@@ -4,8 +4,8 @@ on:
   workflow_call:
 
 jobs:
-  # The Windows suite set runs about 20 minutes serially; three shards keep
-  # it off the critical path. Shard k runs every third suite from k.
+  # The Windows suite set runs about 20 minutes serially; two shards keep
+  # it off the critical path. Shard k runs every second suite from k.
   windows-suites:
     name: shard-${{ matrix.shard }}
     runs-on: windows-latest
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
 
     steps:
     - uses: actions/checkout@v4
@@ -59,6 +59,6 @@ jobs:
         export DOLTLITE_SYSTEM_NULL=NUL
         export DOLTLITE_REGRESSION_PREBUILT=1
         DOLTLITE_BUILD_DIR="$PWD" DOLTLITE_SUITE_SET=windows \
-          DOLTLITE_SUITE_SHARD=${{ matrix.shard }}/3 \
+          DOLTLITE_SUITE_SHARD=${{ matrix.shard }}/2 \
           bash ../test/run_doltlite_tests.sh
       timeout-minutes: 35

@@ -186,16 +186,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Grouped so each job runs under about ten minutes; the stock
-          # SQLite oracles ride with the shortest Dolt buckets.
           - group: merge
-            bucket: merge-replay
-          - group: schema-merge
-            bucket: schema-merge
-          - group: refs-diff
-            bucket: refs-workspace diff-history-data
-          - group: features-sql
-            bucket: feature-interaction remotes-recovery
+            bucket: merge-replay schema-merge
+          - group: refs-features-sql
+            bucket: refs-workspace diff-history-data feature-interaction remotes-recovery
             sql: true
 
     steps:
