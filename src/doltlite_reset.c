@@ -690,24 +690,37 @@ static int doltlitePreserveUntrackedOnHardReset(
         -1, &pStmt, 0);
     if( rc==SQLITE_OK ){
       for(j=0; j<nUntracked; j++){
-        int keep = findSchemaEntry(aTargetSchema, nTargetSchema,
+        int keep = rc==SQLITE_OK
+                && findSchemaEntry(aTargetSchema, nTargetSchema,
                                    azUntracked[j])==0;
-        sqlite3_bind_text(pStmt, 1, azUntracked[j], -1, SQLITE_STATIC);
-        while( keep && sqlite3_step(pStmt)==SQLITE_ROW ){
-          const char *zIdx = (const char*)sqlite3_column_text(pStmt, 0);
-          if( zIdx && findSchemaEntry(aTargetSchema, nTargetSchema, zIdx) ){
-            keep = 0;
+        if( keep ){
+          int stepRc = SQLITE_DONE;
+          int resetRc;
+          sqlite3_bind_text(pStmt, 1, azUntracked[j], -1, SQLITE_STATIC);
+          while( keep && (stepRc = sqlite3_step(pStmt))==SQLITE_ROW ){
+            const char *zIdx = (const char*)sqlite3_column_text(pStmt, 0);
+            if( zIdx && findSchemaEntry(aTargetSchema, nTargetSchema, zIdx) ){
+              keep = 0;
+            }
+          }
+          resetRc = sqlite3_reset(pStmt);
+          if( stepRc!=SQLITE_ROW && stepRc!=SQLITE_DONE ){
+            rc = stepRc;
+          }else if( resetRc!=SQLITE_OK ){
+            rc = resetRc;
           }
         }
-        sqlite3_reset(pStmt);
-        if( keep ){
+        if( keep && rc==SQLITE_OK ){
           azUntracked[nKeep++] = azUntracked[j];
         }else{
           sqlite3_free(azUntracked[j]);
         }
       }
       nUntracked = nKeep;
-      sqlite3_finalize(pStmt);
+      {
+        int finRc = sqlite3_finalize(pStmt);
+        if( rc==SQLITE_OK && finRc!=SQLITE_OK ) rc = finRc;
+      }
       pStmt = 0;
     }
   }
