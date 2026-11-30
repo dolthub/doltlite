@@ -1279,7 +1279,7 @@ static double vec1CosDist(
   ** perfectly orthogonal. */
   if( a1s==0.0 || a2s==0.0 ) return 1.0;
 
-  return 1.0 - (dot / sqrt(a1s * a2s));
+  return 1.0 - ((double)dot / sqrt((double)a1s * (double)a2s));
 }
 
 /*
@@ -3439,12 +3439,14 @@ static void vec1TrainStep(
 
   /* Check the vector is a valid size. */
   if( vec1CheckVectorSize(n, &zErr) ){
+    p->rc = SQLITE_ERROR;
     vec1ResultErrorF(pCtx, "vec1_train: %z", zErr);
     return;
   }
 
   /* Check there are no Inf or Nan values in the vector. */
   if( vec1VectorIsNonFinite((const float*)a, (n/sizeof_f32)) ){
+    p->rc = SQLITE_ERROR;
     sqlite3_result_error(pCtx, 
         "vec1_train: non-finite value not allowed in vector", -1
     );
@@ -3454,6 +3456,7 @@ static void vec1TrainStep(
   /* Unless this is the first training vector, check that it is the same
   ** size as all the other vectors in the training set.  */
   if( p->tv.nElem!=0 && p->tv.nElem!=(int)(n/sizeof_f32) ){
+    p->rc = SQLITE_ERROR;
     sqlite3_result_error(pCtx, "vec1_train: bad argument", -1);
     return;
   }
@@ -4698,11 +4701,15 @@ static void vec1PqFindRotation(
     }
     END_TRAINING_TIMER(p, VEC1_TRAINING_ROT_COVARIANCE);
   
-    START_TRAINING_TIMER(p, VEC1_TRAINING_ROT_JACOBI);
-    memcpy(aW, aM, sizeof(double)*nElem2);
-    vec1JacobiSVD(p, pQueue, aW, p->tv.nElem, aU, aS, aVT, 50, 1e-14);
-    END_TRAINING_TIMER(p, VEC1_TRAINING_ROT_JACOBI);
-    vec1MatrixMultiply(aRotation, aU, aVT, p->tv.nElem);
+    if( p->rc==SQLITE_OK ){
+      START_TRAINING_TIMER(p, VEC1_TRAINING_ROT_JACOBI);
+      memcpy(aW, aM, sizeof(double)*nElem2);
+      vec1JacobiSVD(p, pQueue, aW, p->tv.nElem, aU, aS, aVT, 50, 1e-14);
+      END_TRAINING_TIMER(p, VEC1_TRAINING_ROT_JACOBI);
+      if( p->rc==SQLITE_OK ){
+        vec1MatrixMultiply(aRotation, aU, aVT, p->tv.nElem);
+      }
+    }
   
     if( p->rc==SQLITE_OK && p->bSvdVerify ){
       p->rc = vec1SVDSelfTest(p->pCtx, aM, aU, aS, aVT, p->tv.nElem);
@@ -5281,7 +5288,10 @@ static void vec1TrainFinal(sqlite3_context *pCtx){
   }
 
   aByte = (u8*)vec1ContextMalloc(pCtx, nByte);
-  if( aByte==0 ) goto train_final_out;
+  if( aByte==0 ){
+    p->rc = SQLITE_NOMEM;
+    goto train_final_out;
+  }
   pCsr = (float*)&aByte[VEC1_HEADER_SIZE];
   if( bPQ ){
     aBook = pCsr;
@@ -5304,6 +5314,7 @@ static void vec1TrainFinal(sqlite3_context *pCtx){
   if( p->nThread>1 ){
     pQueue = vec1JobQueueNew(p->nThread-1);
     if( pQueue==0 ){
+      p->rc = SQLITE_NOMEM;
       sqlite3_result_error_nomem(pCtx);
       goto train_final_out;
     }
@@ -12407,6 +12418,9 @@ static int vec1IntegrityMetaValue(
 ** (fTol * max(f1, f2)). Or false if they differ by more than this.
 */
 static int vec1FloatWithinTolerance(float f1, float f2, float fTol){
+  if( vec1VectorIsNonFinite(&f1, 1) || vec1VectorIsNonFinite(&f2, 1) ){
+    return 0;
+  }
   if( f1==f2 ) return 1;
   if( f1==0.0 || f2==0.0 ) return 0;
   if( f2>f1 ){
