@@ -69,7 +69,7 @@ static char *dumpStatement(const char *zSql){
 }
 
 static int dumpExec(DlDump *p, const char *zObject, const char *zSql){
-  int rc = sqlite3_exec(p->out, zSql, 0, 0, 0);
+  int rc = doltliteExecStoredSql(p->out, zSql);
   if( rc!=SQLITE_OK ) return dumpError(p, rc, zObject, sqlite3_errmsg(p->out));
   return rc;
 }
@@ -389,7 +389,7 @@ static int dumpTable(DlDump *p, const char *zName){
   if( rc==SQLITE_OK && (!zNames || !zParams || !zReadNames) ) rc = SQLITE_NOMEM;
   if( rc==SQLITE_OK ){
     if( p->working ) zFrom = sqlite3_mprintf("main.\"%w\" AS src",zName);
-    else zFrom = sqlite3_mprintf("\"dolt_at_%w\"(%Q) AS src",zName,p->zRef);
+    else zFrom = sqlite3_mprintf("main.\"dolt_at_%w\"(%Q) AS src",zName,p->zRef);
     if( bSplit ) zOrder = sqlite3_mprintf(" ORDER BY src.\"%w\"",zRowid);
     if( !zFrom || (bSplit && !zOrder) ) rc = SQLITE_NOMEM;
   }
@@ -771,7 +771,7 @@ static int dumpCheckBindings(DlDump *p){
   if( !findSchemaEntry(p->aSchema,p->nSchema,"dolt_nonlocal_tables") ) return SQLITE_OK;
   sql = p->working
       ? sqlite3_mprintf("SELECT 1 FROM main.dolt_nonlocal_tables LIMIT 1")
-      : sqlite3_mprintf("SELECT 1 FROM dolt_at_dolt_nonlocal_tables(%Q) LIMIT 1",p->zRef);
+      : sqlite3_mprintf("SELECT 1 FROM main.dolt_at_dolt_nonlocal_tables(%Q) LIMIT 1",p->zRef);
   if( !sql ) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(p->db,sql,-1,&q,0);
   sqlite3_free(sql);

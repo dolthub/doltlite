@@ -803,4 +803,65 @@ do_test dump-buffered-output {
 } {0 3000 4501500 259960 1}
 do_test dump-buffered-output.no-temp {glob -nocomplain *-dump-*} {}
 
+# Issue #5953: TEMP tables must not shadow main.dolt_at_* during historical dump.
+proc create_temp_dolt_shadow {name coldef} {
+  db config defensive 0
+  db eval "CREATE TEMP TABLE _shadow_tmp($coldef)"
+  db eval "PRAGMA writable_schema=ON"
+  db eval [string map [list @NAME@ $name @COLDEF@ $coldef] {
+    UPDATE temp.sqlite_master
+       SET name='@NAME@', tbl_name='@NAME@',
+           sql='CREATE TABLE @NAME@(@COLDEF@)'
+     WHERE name='_shadow_tmp'
+  }]
+  db eval "PRAGMA writable_schema=RESET"
+}
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES(1, 'committed');
+  SELECT dolt_commit('-Am', 'base');
+  INSERT INTO dolt_nonlocal_tables VALUES('other', 'main', NULL, 'immediate');
+  DELETE FROM dolt_nonlocal_tables;
+  SELECT dolt_commit('-Am', 'empty nonlocal');
+  UPDATE t SET v = 'working';
+}
+create_temp_dolt_shadow dolt_at_t {x TEXT}
+db eval {INSERT INTO temp.dolt_at_t VALUES('shadow')}
+create_temp_dolt_shadow dolt_at_dolt_nonlocal_tables {x TEXT}
+foreach format {sql sqlite} {
+  set path dump-temp-shadow.$format
+  forcedelete $path
+  do_test dump-temp-shadow-$format.result {
+    db one {SELECT dolt_dump('--file-name', $path, '-r', $format, '--ref', 'HEAD')}
+  } 0
+  if {$format eq "sql"} {
+    set fd [open $path r]
+    fconfigure $fd -encoding utf-8 -translation lf
+    set sql [read $fd]
+    close $fd
+    sqlite3 out file::memory:?doltlite_engine=sqlite -uri 1
+    out eval $sql
+  } else {
+    sqlite3 out file:$path?doltlite_engine=sqlite -uri 1
+  }
+  do_test dump-temp-shadow-$format.rows {
+    out eval {SELECT id, v FROM t ORDER BY id}
+  } {1 committed}
+  out close
+  forcedelete $path
+}
+# An empty TEMP table dolt_at_dolt_nonlocal_tables must not bypass the nonlocal check.
+db eval {
+  SELECT dolt_checkout('-b', 'with-binding');
+  DROP TABLE t;
+  INSERT INTO dolt_nonlocal_tables VALUES('t', 'main', NULL, 'immediate');
+  SELECT dolt_commit('-Am', 'add binding');
+}
+do_test dump-temp-shadow-binding-detected {
+  forcedelete dump-temp-shadow-binding.sqlite
+  set res [catchsql {SELECT dolt_dump('--file-name', 'dump-temp-shadow-binding.sqlite', '-r', 'sqlite', '--ref', 'HEAD')}]
+  list [lindex $res 0] [string match {*nonlocal table bindings*} [lindex $res 1]]
+} {1 1}
+
 finish_test
