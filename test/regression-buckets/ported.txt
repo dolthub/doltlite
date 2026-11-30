@@ -91,6 +91,7 @@ doltlite_failed_command_vtab
 doltlite_vtab_wide_table
 doltlite_merge_check_columns
 doltlite_merge_default_check
+doltlite_merge_constraints_comments
 doltlite_constraint_temp_shadow
 doltlite_constraint_rowid
 doltlite_clean_temp_shadow
