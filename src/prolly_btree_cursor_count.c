@@ -541,7 +541,8 @@ int sqlite3BtreeCountRange(
   i64 *pnEntry
 ){
   if( !pCur ) return SQLITE_OK;
-  return pCur->pCurOps->xCountRange(db, pCur, iLower, iUpper, pnEntry);
+  return btreeReadResult(pCur->pBtree,
+      pCur->pCurOps->xCountRange(db, pCur, iLower, iUpper, pnEntry));
 }
 
 int sqlite3BtreeCountIndexRange(
