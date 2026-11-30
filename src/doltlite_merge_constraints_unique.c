@@ -647,7 +647,7 @@ static int detectUniqueViolationsForIndex(
     }
   }
   if( !zQuery ){ rc = SQLITE_NOMEM; goto unique_done; }
-  rc = sqlite3_prepare_v2(db, zQuery, -1, &pScan, 0);
+  rc = doltlitePrepareStoredSql(db, zQuery, &pScan);
   if( rc!=SQLITE_OK ) goto unique_done;
 
   while( (rc = sqlite3_step(pScan))==SQLITE_ROW ){
@@ -1051,7 +1051,7 @@ static int detectUniqueExprViolationsWithoutRowid(
         pPk->zPkCols, zSelect, zTable);
   }
   if( !zQuery ){ rc = SQLITE_NOMEM; goto expr_wo_done; }
-  rc = sqlite3_prepare_v2(db, zQuery, -1, &pScan, 0);
+  rc = doltlitePrepareStoredSql(db, zQuery, &pScan);
   if( rc!=SQLITE_OK ) goto expr_wo_done;
 
   while( (rc = sqlite3_step(pScan))==SQLITE_ROW ){
