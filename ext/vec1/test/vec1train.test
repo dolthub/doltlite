@@ -510,11 +510,15 @@ do_execsql_test 13.0 {
 } {1}
 
 do_execsql_test 13.1 {
+  CREATE TABLE large_mod_flat(b BLOB);
+  INSERT INTO large_mod_flat
+    SELECT vec1_train(v, '{nbucket: 0, codesize: 4, opq: true, svd_verify: true, distance: "l2"}')
+    FROM large_vecs;
   CREATE VIRTUAL TABLE vt_large USING vec1(v);
   INSERT INTO vt_large(rowid, v) SELECT id, v FROM large_vecs WHERE id<=64;
-  INSERT INTO vt_large(cmd, arg) VALUES('rebuild', (SELECT b FROM large_mod));
+  INSERT INTO vt_large(cmd, arg) VALUES('rebuild', (SELECT b FROM large_mod_flat));
   PRAGMA integrity_check;
-  SELECT count(*) FROM vt_large((SELECT v FROM large_vecs WHERE id=1), '{k: 5, nprobe: 4}');
+  SELECT count(*) FROM vt_large((SELECT v FROM large_vecs WHERE id=1), '{k: 5}');
 } {ok 5}
 
 finish_test

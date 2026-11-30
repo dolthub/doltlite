@@ -2111,6 +2111,7 @@ static int vec1BestMatchSimple(
 ** close enough that rounding differences could account for the difference.
 */
 static int vec1BucketIsNearTie(double fBest, double fDist){
+  if( fBest==fDist ) return (fBest==fBest);
   return (fDist - fBest) <= (fBest * VEC1_BUCKET_TOLERANCE);
 }
 
