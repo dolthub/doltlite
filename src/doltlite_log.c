@@ -500,6 +500,7 @@ static int doltliteLogFilter(
   cs = doltliteGetChunkStore(pVtab->db);
   if( !cs ){
     if( doltliteIsStockSqliteDb(pVtab->db) ){
+      sqlite3_free(pCursor->pVtab->zErrMsg);
       pCursor->pVtab->zErrMsg = sqlite3_mprintf("%s",
           doltliteVcUnavailableMessage(pVtab->db));
       return pCursor->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;

@@ -106,4 +106,15 @@ foreach filename {test.db fresh.db} {
 rename doltlite_test_engine {}
 rename sqlite_file::actual_engine doltlite_test_engine
 
+# Regression test for #5961: repeated xFilter failures on dolt_log and
+# dolt_status on a stock SQLite DB must free any prior pVtab->zErrMsg
+# before assigning the new error message (no memory leak).
+do_test $testprefix-repeated-vtab-filter-error {
+  set r1 [catchsql {SELECT * FROM dolt_log}]
+  set r2 [catchsql {SELECT * FROM dolt_log}]
+  set r3 [catchsql {SELECT * FROM dolt_status}]
+  set r4 [catchsql {SELECT * FROM dolt_status}]
+  list [lindex $r1 0] [lindex $r2 0] [lindex $r3 0] [lindex $r4 0]
+} {1 1 1 1}
+
 finish_test

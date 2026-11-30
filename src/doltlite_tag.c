@@ -331,9 +331,13 @@ static int tagFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
   if( !cs ) return SQLITE_OK;
   refsTableGetTags(&cs->refs, &nTg, &aTg);
   if( idxNum==1 && argc==1 ){
-    const char *zName = (const char*)sqlite3_value_text(argv[0]);
-    int i = csFindNamedRef(cs->refs.aTags, cs->refs.nTags,
-                           (int)sizeof(TagRef), zName);
+    const char *zName;
+    int i;
+    if( sqlite3_value_type(argv[0])==SQLITE_NULL ) return SQLITE_OK;
+    zName = (const char*)sqlite3_value_text(argv[0]);
+    if( !zName ) return SQLITE_NOMEM;
+    i = csFindNamedRef(cs->refs.aTags, cs->refs.nTags,
+                       (int)sizeof(TagRef), zName);
     if( i<0 ) return SQLITE_OK;
     aTg += i;
     nTg = 1;

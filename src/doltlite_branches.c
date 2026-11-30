@@ -117,9 +117,13 @@ static int brFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3
   if( !cs ) return SQLITE_OK;
   refsTableGetBranches(&cs->refs, &nBr, &aBr);
   if( n==1 ){
-    const char *zName = (const char*)sqlite3_value_text(v[0]);
-    int i = csFindNamedRef(cs->refs.aBranches, cs->refs.nBranches,
-                           (int)sizeof(BranchRef), zName);
+    const char *zName;
+    int i;
+    if( sqlite3_value_type(v[0])==SQLITE_NULL ) return SQLITE_OK;
+    zName = (const char*)sqlite3_value_text(v[0]);
+    if( !zName ) return SQLITE_NOMEM;
+    i = csFindNamedRef(cs->refs.aBranches, cs->refs.nBranches,
+                       (int)sizeof(BranchRef), zName);
     if( i<0 ) return SQLITE_OK;
     aBr += i;
     nBr = 1;
@@ -337,8 +341,9 @@ static int rbFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3
   if( !cs ) return SQLITE_OK;
   refsTableGetTracking(&cs->refs, &nTr, &aTr);
   if( n==1 ){
+    if( sqlite3_value_type(v[0])==SQLITE_NULL ) return SQLITE_OK;
     zName = (const char*)sqlite3_value_text(v[0]);
-    if( !zName ) return SQLITE_OK;
+    if( !zName ) return SQLITE_NOMEM;
   }
   if( nTr<=0 ) return SQLITE_OK;
   pCur->aSnap = (BranchRef*)sqlite3_malloc64(

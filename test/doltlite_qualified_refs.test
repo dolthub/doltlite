@@ -102,6 +102,59 @@ do_execsql_test qualified-refs-head-mutation {
   SELECT v FROM dolt_at_t('from-head');
 } {0 40}
 
+# Regression test for #5955: OOM in sqlite3_value_text() inside brFilter,
+# rbFilter, and tagFilter must return SQLITE_NOMEM rather than silently
+# returning 0 rows, while WHERE <col> = NULL returns 0 rows cleanly.
+do_execsql_test qualified-refs-filter-null {
+  SELECT name FROM dolt_branches WHERE name IS NULL;
+  SELECT name FROM dolt_branches WHERE name = NULL;
+  SELECT name FROM dolt_remote_branches WHERE name IS NULL;
+  SELECT name FROM dolt_remote_branches WHERE name = NULL;
+  SELECT tag_name FROM dolt_tags WHERE tag_name IS NULL;
+  SELECT tag_name FROM dolt_tags WHERE tag_name = NULL;
+} {}
+
+if {[info commands sqlite3_memdebug_fail] ne ""} {
+  foreach {tname tbl col expected hex16} {
+    branches dolt_branches name main 006d00610069006e
+    remote-branches dolt_remote_branches name remotes/origin/main 00720065006d006f007400650073002f006f0072006900670069006e002f006d00610069006e
+    tags dolt_tags tag_name v1 00760031
+  } {
+    do_test qualified-refs-filter-oom-$tname {
+      sqlite3 oomdb test.db
+      sqlite3_db_config_lookaside oomdb 0 0 0
+      set silent_empty 0
+      set saw_nomem 0
+      for {set i 1} {$i <= 50} {incr i} {
+        set stmt [sqlite3_prepare_v2 oomdb \
+            "SELECT $col FROM $tbl WHERE $col = hex_to_utf16be('$hex16')" \
+            -1 dummy]
+        sqlite3_memdebug_fail $i -repeat 0
+        set rc [sqlite3_step $stmt]
+        set pending [sqlite3_memdebug_pending]
+        sqlite3_memdebug_fail -1
+        set val ""
+        if {$rc eq "SQLITE_ROW"} {
+          set val [sqlite3_column_text $stmt 0]
+        }
+        set frc [sqlite3_finalize $stmt]
+        if {$rc eq "SQLITE_NOMEM" || $frc eq "SQLITE_NOMEM"} {
+          set saw_nomem 1
+        } elseif {$rc eq "SQLITE_DONE"} {
+          set silent_empty $i
+          break
+        } elseif {$rc eq "SQLITE_ROW" && $val ne $expected} {
+          set silent_empty "badval:$i:$val"
+          break
+        }
+        if {$pending > 0} break
+      }
+      oomdb close
+      list $silent_empty $saw_nomem
+    } {0 1}
+  }
+}
+
 db close
 forcedelete $remote
 sqlite3 db test.db
