@@ -305,6 +305,7 @@ void doltliteFreeColInfo(DoltliteColInfo *ci){
   for(i=0; i<ci->nCol; i++){
     sqlite3_free(ci->azName[i]);
     if( ci->azDecl ) sqlite3_free(ci->azDecl[i]);
+    if( ci->aDefault ) sqlite3_free((void*)ci->aDefault[i].p);
   }
   genEvalFree(ci->pGenEval);
   sqlite3_free(ci->azName);
@@ -312,6 +313,7 @@ void doltliteFreeColInfo(DoltliteColInfo *ci){
   sqlite3_free(ci->aAffinity);
   sqlite3_free(ci->aColToRec);
   sqlite3_free(ci->aGenerated);
+  sqlite3_free(ci->aDefault);
   sqlite3_free(ci->aPkSortFlags);
   if( ci->azPkColl ){
     for(i=0; i<ci->nPk; i++) sqlite3_free(ci->azPkColl[i]);
@@ -324,6 +326,7 @@ void doltliteFreeColInfo(DoltliteColInfo *ci){
   ci->aAffinity = 0;
   ci->aColToRec = 0;
   ci->aGenerated = 0;
+  ci->aDefault = 0;
   ci->aPkSortFlags = 0;
   ci->azPkColl = 0;
   ci->zCreateSql = 0;
@@ -332,6 +335,69 @@ void doltliteFreeColInfo(DoltliteColInfo *ci){
   ci->nCol = 0;
   ci->nPk = 0;
   ci->bHasRowid = 0;
+}
+
+static int loadColumnDefault(
+  sqlite3 *db,
+  Table *pTab,
+  int iTabCol,
+  DoltliteSerialValue *pOut
+){
+  Column *pCol;
+  Expr *pDflt;
+  sqlite3_value *pVal = 0;
+  int eType, rc;
+
+  memset(pOut, 0, sizeof(*pOut));
+  pOut->eType = SQLITE_NULL;
+  if( !db || !pTab || iTabCol<0 || iTabCol>=pTab->nCol ) return SQLITE_OK;
+  pCol = &pTab->aCol[iTabCol];
+  if( !pCol->iDflt || (pCol->colFlags & COLFLAG_GENERATED)!=0 ){
+    return SQLITE_OK;
+  }
+  pDflt = sqlite3ColumnExpr(pTab, pCol);
+  if( !pDflt ) return SQLITE_OK;
+  rc = sqlite3ValueFromExpr(db, pDflt, SQLITE_UTF8, pCol->affinity, &pVal);
+  if( rc!=SQLITE_OK ){
+    sqlite3ValueFree(pVal);
+    return rc;
+  }
+  if( !pVal ) return SQLITE_OK;
+  eType = sqlite3_value_type(pVal);
+  if( eType==SQLITE_INTEGER ){
+#ifndef SQLITE_OMIT_FLOATING_POINT
+    if( pCol->affinity==SQLITE_AFF_REAL ){
+      pOut->eType = SQLITE_FLOAT;
+      pOut->r = sqlite3_value_double(pVal);
+    }else
+#endif
+    {
+      pOut->eType = SQLITE_INTEGER;
+      pOut->i = sqlite3_value_int64(pVal);
+    }
+  }else if( eType==SQLITE_FLOAT ){
+    pOut->eType = SQLITE_FLOAT;
+    pOut->r = sqlite3_value_double(pVal);
+  }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
+    const void *pSrc = eType==SQLITE_TEXT
+        ? (const void*)sqlite3_value_text(pVal)
+        : sqlite3_value_blob(pVal);
+    int n = sqlite3_value_bytes(pVal);
+    u8 *pCopy = sqlite3_malloc64((sqlite3_uint64)n + 1);
+    if( !pCopy ){
+      sqlite3ValueFree(pVal);
+      return SQLITE_NOMEM;
+    }
+    if( n>0 && pSrc ) memcpy(pCopy, pSrc, (size_t)n);
+    pCopy[n] = 0;
+    pOut->eType = eType;
+    pOut->p = pCopy;
+    pOut->n = n;
+  }else{
+    pOut->eType = SQLITE_NULL;
+  }
+  sqlite3ValueFree(pVal);
+  return SQLITE_OK;
 }
 
 static int columnNamesLoadCreateSql(sqlite3 *db, DoltliteColInfo *ci){
@@ -488,7 +554,9 @@ static int columnNamesLoad(
   ** INTEGER pk as an alias yields raw key bytes and drops xBestIndex pk
   ** constraints. */
   {
-    Table *pTab = sqlite3FindTable(db, zTable, zSchema);
+    Table *pTab;
+    sqlite3_mutex_enter(db->mutex);
+    pTab = sqlite3FindTable(db, zTable, zSchema);
     if( pTab ){
       ci->bHasRowid = HasRowid(pTab);
       if( ci->bHasRowid && pTab->iPKey>=0 ){
@@ -521,6 +589,7 @@ static int columnNamesLoad(
             }
           }
           if( rc!=SQLITE_OK ){
+            sqlite3_mutex_leave(db->mutex);
             sqlite3_free(aPk);
             sqlite3_free(aRecPos);
             sqlite3_free(aStoredPk);
@@ -532,9 +601,39 @@ static int columnNamesLoad(
           }
         }
       }
+      if( ci->nCol>0 ){
+        ci->aDefault = sqlite3_malloc64(
+            (sqlite3_uint64)ci->nCol * sizeof(DoltliteSerialValue));
+        if( !ci->aDefault ){
+          rc = SQLITE_NOMEM;
+        }else{
+          memset(ci->aDefault, 0,
+                 (size_t)ci->nCol * sizeof(DoltliteSerialValue));
+          for(i=0; i<ci->nCol; i++){
+            ci->aDefault[i].eType = SQLITE_NULL;
+          }
+          rc = SQLITE_OK;
+          for(i=0; rc==SQLITE_OK && i<ci->nCol; i++){
+            int iTabCol = sqlite3ColumnIndex(pTab, ci->azName[i]);
+            rc = loadColumnDefault(db, pTab, iTabCol, &ci->aDefault[i]);
+          }
+        }
+        if( rc!=SQLITE_OK ){
+          sqlite3_mutex_leave(db->mutex);
+          sqlite3_free(aPk);
+          sqlite3_free(aRecPos);
+          sqlite3_free(aStoredPk);
+          sqlite3_free(aStoredDecl);
+          sqlite3_free(aGen);
+          doltliteFreeColInfo(ci);
+          sqlite3_finalize(pStmt);
+          return rc;
+        }
+      }
     }else{
       ci->bHasRowid = 1;
     }
+    sqlite3_mutex_leave(db->mutex);
   }
 
   if( ci->nCol>0 ){
@@ -711,6 +810,32 @@ void doltliteResultField(
   sqlite3_result_null(ctx);
 }
 
+static void resultSerialValue(
+  sqlite3_context *ctx,
+  const DoltliteSerialValue *v,
+  u8 affinity
+){
+  switch( v->eType ){
+    case SQLITE_INTEGER:
+      if( affinity==SQLITE_AFF_REAL ){
+        sqlite3_result_double(ctx, (double)v->i);
+      }else{
+        sqlite3_result_int64(ctx, v->i);
+      }
+      return;
+    case SQLITE_FLOAT:
+      sqlite3_result_double(ctx, v->r);
+      return;
+    case SQLITE_TEXT:
+      sqlite3_result_text(ctx, (const char*)v->p, v->n, SQLITE_TRANSIENT);
+      return;
+    case SQLITE_BLOB:
+      sqlite3_result_blob(ctx, v->p, v->n, SQLITE_TRANSIENT);
+      return;
+  }
+  sqlite3_result_null(ctx);
+}
+
 static void resultUserCol(
   sqlite3_context *ctx,
   const DoltliteColInfo *ci,
@@ -742,10 +867,17 @@ static void resultUserCol(
     return;
   }
 
-  doltliteParseRecord(pRec, nRec, &ri);
+  if( doltliteParseRecordStrict(pRec, nRec, &ri)!=SQLITE_OK ){
+    sqlite3_result_null(ctx);
+    return;
+  }
   if( iRecField>=ri.nField ){
     doltliteRecordInfoClear(&ri);
-    sqlite3_result_null(ctx);
+    if( ci->aDefault ){
+      resultSerialValue(ctx, &ci->aDefault[iDeclaredCol], affinity);
+    }else{
+      sqlite3_result_null(ctx);
+    }
     return;
   }
   if( affinity==SQLITE_AFF_REAL ){
@@ -891,8 +1023,16 @@ static void resultVirtualCol(
       continue;
     }
     iField = ci->aColToRec ? ci->aColToRec[iColBind] : iColBind;
-    if( iField<0 || iField>=ri.nField ){
+    if( iField<0 ){
       rc = sqlite3_bind_null(ev->pIns, i+1);
+      continue;
+    }
+    if( iField>=ri.nField ){
+      if( ci->aDefault ){
+        rc = genBindValue(ev->pIns, i+1, &ci->aDefault[iColBind]);
+      }else{
+        rc = sqlite3_bind_null(ev->pIns, i+1);
+      }
       continue;
     }
     rc = doltliteSerialValueFromField(pRec, nRec, &ri, iField, &v);

@@ -498,8 +498,9 @@ static int atAppendMissingColumns(
   char **azName, **azDecl;
   u8 *aAffinity;
   u8 *aGenerated;
+  DoltliteSerialValue *aDefault;
   int *aColToRec;
-  int nameWasNull, declWasNull, affWasNull, recWasNull, genWasNull;
+  int nameWasNull, declWasNull, affWasNull, recWasNull, genWasNull, dfltWasNull;
 
   if( !pSrc || pSrc->nCol<=0 || !pSrc->azName ) return SQLITE_OK;
   nAdd = 0;
@@ -524,12 +525,16 @@ static int atAppendMissingColumns(
   affWasNull = pDst->aAffinity==0;
   recWasNull = pDst->aColToRec==0;
   genWasNull = pDst->aGenerated==0;
+  dfltWasNull = pDst->aDefault==0;
   azName = sqlite3_realloc(pDst->azName, nOut*(int)sizeof(char*));
   azDecl = sqlite3_realloc(pDst->azDecl, nOut*(int)sizeof(char*));
   aAffinity = sqlite3_realloc(pDst->aAffinity, nOut);
   aColToRec = sqlite3_realloc(pDst->aColToRec, nOut*(int)sizeof(int));
   aGenerated = genWasNull ? 0 : sqlite3_realloc(pDst->aGenerated, nOut);
-  if( !azName || !azDecl || !aAffinity || !aColToRec || (!genWasNull && !aGenerated) ){
+  aDefault = dfltWasNull ? 0 : sqlite3_realloc64(
+      pDst->aDefault, (sqlite3_uint64)nOut * sizeof(DoltliteSerialValue));
+  if( !azName || !azDecl || !aAffinity || !aColToRec
+   || (!genWasNull && !aGenerated) || (!dfltWasNull && !aDefault) ){
     if( azName ){
       if( nameWasNull ) sqlite3_free(azName);
       else pDst->azName = azName;
@@ -547,6 +552,7 @@ static int atAppendMissingColumns(
       else pDst->aColToRec = aColToRec;
     }
     if( aGenerated ) pDst->aGenerated = aGenerated;
+    if( aDefault ) pDst->aDefault = aDefault;
     return SQLITE_NOMEM;
   }
   pDst->azName = azName;
@@ -554,6 +560,7 @@ static int atAppendMissingColumns(
   pDst->aAffinity = aAffinity;
   pDst->aColToRec = aColToRec;
   pDst->aGenerated = aGenerated;
+  pDst->aDefault = aDefault;
   if( nameWasNull ){
     for(i=0; i<nOld; i++) pDst->azName[i] = 0;
   }
@@ -572,6 +579,10 @@ static int atAppendMissingColumns(
     pDst->aAffinity[i] = SQLITE_AFF_BLOB;
     pDst->aColToRec[i] = -1;
     if( pDst->aGenerated ) pDst->aGenerated[i] = DOLTLITE_GEN_NONE;
+    if( pDst->aDefault ){
+      memset(&pDst->aDefault[i], 0, sizeof(pDst->aDefault[i]));
+      pDst->aDefault[i].eType = SQLITE_NULL;
+    }
   }
 
   nOut = nOld;

@@ -823,4 +823,88 @@ run_test "at_cross_join_usable_and_unusable_ref" \
 
 rm -f "$DBJOIN"
 
+DBADDFLT=/tmp/test_at_add_col_default_$$.db; rm -f "$DBADDFLT"
+$DOLTLITE "$DBADDFLT" <<'SQL' >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, v INT GENERATED ALWAYS AS (a * 2) VIRTUAL);
+INSERT INTO t(id, a) VALUES (1, 5);
+SELECT dolt_commit('-Am', 'c1');
+ALTER TABLE t ADD COLUMN b INT NOT NULL DEFAULT 10;
+SELECT dolt_commit('-Am', 'c2');
+INSERT INTO t(id, a, b) VALUES (2, 7, 20);
+UPDATE t SET a = 6 WHERE id = 1;
+SELECT dolt_commit('-Am', 'c3');
+SQL
+
+run_test "at_virtual_add_not_null_default_c2" \
+  "SELECT id, a, v, b FROM dolt_at_t('HEAD~1') ORDER BY id;" \
+  "1|5|10|10" "$DBADDFLT"
+
+run_test "at_virtual_add_not_null_default_head" \
+  "SELECT id, a, v, b FROM dolt_at_t('HEAD') ORDER BY id;" \
+  "1|6|12|10
+2|7|14|20" "$DBADDFLT"
+
+run_test "history_virtual_add_not_null_default" \
+  "SELECT h.id, h.a, h.v, coalesce(h.b, 'NULL'), l.message
+     FROM dolt_history_t h JOIN dolt_log l ON l.commit_hash = h.commit_hash
+    ORDER BY l.message, h.id;" \
+  "1|5|10|NULL|c1
+1|5|10|10|c2
+1|6|12|10|c3
+2|7|14|20|c3" "$DBADDFLT"
+
+run_test "diff_add_not_null_default_from_side" \
+  "SELECT from_id, from_a, from_b, to_id, to_a, to_b, diff_type
+     FROM dolt_diff_t('HEAD~1', 'HEAD')
+    ORDER BY coalesce(to_id, from_id);" \
+  "1|5|10|1|6|10|modified
+|||2|7|20|added" "$DBADDFLT"
+
+DBADDFLT2=/tmp/test_at_add_col_default_types_$$.db; rm -f "$DBADDFLT2"
+$DOLTLITE "$DBADDFLT2" <<'SQL' >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+INSERT INTO t(id, a) VALUES (1, 5);
+SELECT dolt_commit('-Am', 'c1');
+ALTER TABLE t ADD COLUMN b INT NOT NULL DEFAULT 10;
+ALTER TABLE t ADD COLUMN s TEXT NOT NULL DEFAULT 'hi';
+ALTER TABLE t ADD COLUMN r REAL NOT NULL DEFAULT 3;
+ALTER TABLE t ADD COLUMN bl BLOB NOT NULL DEFAULT x'beef';
+ALTER TABLE t ADD COLUMN v INT GENERATED ALWAYS AS (a + b) VIRTUAL;
+SELECT dolt_commit('-Am', 'c2');
+UPDATE t SET a = 8 WHERE id = 1;
+SELECT dolt_commit('-Am', 'c3');
+SQL
+
+run_test "at_virtual_refs_added_default_types" \
+  "SELECT id, a, b, s, r, typeof(r), hex(bl), v FROM dolt_at_t('HEAD~1');" \
+  "1|5|10|hi|3.0|real|BEEF|15" "$DBADDFLT2"
+
+run_test "history_virtual_refs_added_default_types" \
+  "SELECT h.id, h.a, coalesce(h.b, 'NULL'), coalesce(h.s, 'NULL'), coalesce(h.v, 'NULL'), l.message
+     FROM dolt_history_t h JOIN dolt_log l ON l.commit_hash = h.commit_hash
+    ORDER BY l.message;" \
+  "1|5|NULL|NULL|NULL|c1
+1|5|10|hi|15|c2
+1|8|10|hi|18|c3" "$DBADDFLT2"
+
+run_test "diff_added_default_types_from_side" \
+  "SELECT from_a, from_b, from_s, from_r, typeof(from_r), hex(from_bl), to_a, to_b, to_s
+     FROM dolt_diff_t('HEAD~1', 'HEAD');" \
+  "5|10|hi|3.0|real|BEEF|8|10|hi" "$DBADDFLT2"
+
+DBADDFLT3=/tmp/test_at_add_col_default_wor_$$.db; rm -f "$DBADDFLT3"
+$DOLTLITE "$DBADDFLT3" <<'SQL' >/dev/null
+CREATE TABLE w(k TEXT PRIMARY KEY, a INT, v INT GENERATED ALWAYS AS (a * 3) VIRTUAL) WITHOUT ROWID;
+INSERT INTO w(k, a) VALUES ('x', 4);
+SELECT dolt_commit('-Am', 'c1');
+ALTER TABLE w ADD COLUMN b INT NOT NULL DEFAULT 9;
+SELECT dolt_commit('-Am', 'c2');
+SQL
+
+run_test "at_wor_virtual_add_not_null_default" \
+  "SELECT k, a, v, b FROM dolt_at_w('HEAD');" \
+  "x|4|12|9" "$DBADDFLT3"
+
+rm -f "$DBADDFLT" "$DBADDFLT2" "$DBADDFLT3"
+
 dltest_finish
