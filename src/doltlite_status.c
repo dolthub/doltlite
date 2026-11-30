@@ -1599,6 +1599,7 @@ static int statusFilter(sqlite3_vtab_cursor *pCursor,
 
   if( !cs ){
     if( doltliteIsStockSqliteDb(db) ){
+      sqlite3_free(pCursor->pVtab->zErrMsg);
       pCursor->pVtab->zErrMsg = sqlite3_mprintf("%s",
           doltliteVcUnavailableMessage(db));
       return pCursor->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
