@@ -2625,11 +2625,11 @@ static void doltCredsUseFunc(sqlite3_context *ctx, int argc, sqlite3_value **arg
   }
   name = (const char*)sqlite3_value_text(argv[0]);
   if( argc==2 ) scope = (const char*)sqlite3_value_text(argv[1]);
+  if( !name || (argc==2 && !scope) ){ sqlite3_result_error_nomem(ctx); return; }
   if( scope && strcmp(scope, "session") ){
     sqlite3_result_error(ctx, "credential scope must be 'session'", -1);
     return;
   }
-  if( !name ){ sqlite3_result_error_nomem(ctx); return; }
   if( strcmp(name, "anonymous")==0 ) kid = sqlite3_mprintf("anonymous");
   else{
     if( doltliteCredsLoadNamed(0, name, &cred) ){
@@ -2655,10 +2655,13 @@ static void doltCredsUseFunc(sqlite3_context *ctx, int argc, sqlite3_value **arg
 static void doltCredsImportFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   const char *path;
   DoltliteCreds *cred = 0;
-  if( argc==2 && sqlite3_value_type(argv[0])==SQLITE_TEXT
-   && sqlite3_stricmp((const char*)sqlite3_value_text(argv[0]), "--no-profile")==0 ){
-    argc--;
-    argv++;
+  if( argc==2 && sqlite3_value_type(argv[0])==SQLITE_TEXT ){
+    const char *opt = (const char*)sqlite3_value_text(argv[0]);
+    if( !opt ){ sqlite3_result_error_nomem(ctx); return; }
+    if( sqlite3_stricmp(opt, "--no-profile")==0 ){
+      argc--;
+      argv++;
+    }
   }
   if( argc!=1 || sqlite3_value_type(argv[0])!=SQLITE_TEXT ){
     sqlite3_result_error(ctx, "usage: dolt_creds_import(['--no-profile',] jwk_filename)", -1);
@@ -2721,7 +2724,9 @@ static void doltCredsBindFunc(sqlite3_context *ctx, int argc, sqlite3_value **ar
     sqlite3_result_error(ctx, "usage: dolt_creds_bind(remote_or_https_url, key)", -1);
     return;
   }
-  url = credsSqlRemoteUrl(db, (const char*)sqlite3_value_text(argv[0]));
+  name = (const char*)sqlite3_value_text(argv[0]);
+  if( !name ){ sqlite3_result_error_nomem(ctx); return; }
+  url = credsSqlRemoteUrl(db, name);
   if( !url ){
     sqlite3_result_error(ctx, "unknown remote or HTTPS URL required", -1);
     return;
@@ -2960,8 +2965,9 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   const char *action = "list";
 
-  if( argc>=1 && sqlite3_value_text(argv[0]) ){
+  if( argc>=1 && sqlite3_value_type(argv[0])!=SQLITE_NULL ){
     action = (const char*)sqlite3_value_text(argv[0]);
+    if( !action ){ sqlite3_result_error_nomem(ctx); return; }
   }
 
   if( strcmp(action, "use")==0 ){
