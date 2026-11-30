@@ -415,7 +415,11 @@ static int retargetRelayoutIndexBeforeActions(
         rc = parseColumns(pSource->zSql, &aSrcCol, &nSrcCol);
         if( rc!=SQLITE_OK ) goto done;
         rc = sqlite3_open(":memory:", &tmp);
-        if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp, pSource->zSql, 0, 0, 0);
+        if( rc==SQLITE_OK ){
+          /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+          tmp->mDbFlags |= DBFLAG_DoltliteDump;
+          rc = sqlite3_exec(tmp, pSource->zSql, 0, 0, 0);
+        }
         if( rc!=SQLITE_OK ) goto done;
       }
       rc = sqlite3_exec(tmp, "SELECT 1 FROM sqlite_schema LIMIT 1", 0, 0, 0);
@@ -497,13 +501,16 @@ static int appendMergedSchemaCatalogRecord(
 static int tableSqlLacksIndex(const char *zSql, const char *zIndex){
   sqlite3 *tmp = 0;
   int bLacks = 0;
-  if( sqlite3_open(":memory:", &tmp)==SQLITE_OK
-   && sqlite3_exec(tmp, zSql, 0, 0, 0)==SQLITE_OK
-   && sqlite3_exec(tmp, "SELECT 1 FROM sqlite_schema LIMIT 1", 0, 0, 0)
-        ==SQLITE_OK ){
-    sqlite3_mutex_enter(tmp->mutex);
-    bLacks = sqlite3FindIndex(tmp, zIndex, "main")==0;
-    sqlite3_mutex_leave(tmp->mutex);
+  if( sqlite3_open(":memory:", &tmp)==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
+    if( sqlite3_exec(tmp, zSql, 0, 0, 0)==SQLITE_OK
+     && sqlite3_exec(tmp, "SELECT 1 FROM sqlite_schema LIMIT 1", 0, 0, 0)
+          ==SQLITE_OK ){
+      sqlite3_mutex_enter(tmp->mutex);
+      bLacks = sqlite3FindIndex(tmp, zIndex, "main")==0;
+      sqlite3_mutex_leave(tmp->mutex);
+    }
   }
   sqlite3_close(tmp);
   return bLacks;
@@ -997,6 +1004,8 @@ int mergeColDefaultsLoad(
   rc = sqlite3_open(":memory:", &tmp);
   if( tmp ) sqlite3_mutex_enter(tmp->mutex);
   if( rc!=SQLITE_OK ) goto done;
+  /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+  tmp->mDbFlags |= DBFLAG_DoltliteDump;
   rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
 
@@ -1239,7 +1248,11 @@ static int mergeRecordLayoutLoad(
   Table *pTab;
   int i, rc;
   rc = sqlite3_open(":memory:", &tmp);
-  if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
+  if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
+    rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
+  }
   if( rc==SQLITE_OK ) rc = doltlitePrimeSchemaCache(tmp);
   if( rc==SQLITE_OK ){
     pTab = sqlite3FindTable(tmp, zTable, "main");

@@ -84,7 +84,11 @@ int mergeLoadReaderColumns(
   memset(ci, 0, sizeof(*ci));
   if( !zSql || !zTable ) return SQLITE_OK;
   rc = sqlite3_open(":memory:", &tmp);
-  if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
+  if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
+    rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
+  }
   if( rc==SQLITE_OK ) rc = doltliteGetReaderColumnNames(tmp, zTable, ci);
   if( tmp ) sqlite3_close(tmp);
   return rc;
@@ -1018,7 +1022,11 @@ int schemaUniqueSideChoice(
   for(i=0; i<3 && rc==SQLITE_OK; i++){
     sqlite3_stmt *pStmt = 0;
     rc = sqlite3_open(":memory:", &aDb[i]);
-    if( rc==SQLITE_OK ) rc = sqlite3_exec(aDb[i], azSql[i], 0, 0, 0);
+    if( rc==SQLITE_OK ){
+      /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+      aDb[i]->mDbFlags |= DBFLAG_DoltliteDump;
+      rc = sqlite3_exec(aDb[i], azSql[i], 0, 0, 0);
+    }
     if( rc==SQLITE_OK ){
       rc = sqlite3_prepare_v2(aDb[i],
           "SELECT name FROM sqlite_schema WHERE type='table'"
@@ -1113,7 +1121,11 @@ int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB){
   for(i=0; i<2 && rc==SQLITE_OK; i++){
     sqlite3_stmt *pStmt = 0;
     rc = sqlite3_open(":memory:", &aDb[i]);
-    if( rc==SQLITE_OK ) rc = sqlite3_exec(aDb[i], azSql[i], 0, 0, 0);
+    if( rc==SQLITE_OK ){
+      /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+      aDb[i]->mDbFlags |= DBFLAG_DoltliteDump;
+      rc = sqlite3_exec(aDb[i], azSql[i], 0, 0, 0);
+    }
     if( rc==SQLITE_OK ){
       rc = sqlite3_prepare_v2(aDb[i],
           "SELECT name FROM sqlite_schema WHERE type='table'"

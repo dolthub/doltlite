@@ -514,6 +514,8 @@ static int patchSchemaLoad(const SchemaEntry *pEntry, PatchSchema *pOut){
   if( !pEntry || !pEntry->zSql ) return SQLITE_NOTFOUND;
   rc = sqlite3_open(":memory:", &pOut->db);
   if( rc!=SQLITE_OK ) goto done;
+  /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+  pOut->db->mDbFlags |= DBFLAG_DoltliteDump;
   rc = sqlite3_exec(pOut->db, pEntry->zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
   /* Omit generated columns. SQLite rejects INSERT/UPDATE of a GENERATED
@@ -938,6 +940,8 @@ static int patchNativeAlter(
   if( !zAlter ) return isCandidate ? SQLITE_NOMEM : SQLITE_OK;
   rc = sqlite3_open(":memory:",&tmp);
   if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
     rc = sqlite3_exec(tmp,pTable->pFromSchema->zSql,0,0,0);
   }
   if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp,zAlter,0,0,0);

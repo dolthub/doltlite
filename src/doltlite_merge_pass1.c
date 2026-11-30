@@ -587,6 +587,8 @@ int doltliteTablePkSignature(
   *pzSig = 0;
   rc = sqlite3_open(":memory:", &tmp);
   if( rc!=SQLITE_OK ) goto done;
+  /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+  tmp->mDbFlags |= DBFLAG_DoltliteDump;
   rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
 

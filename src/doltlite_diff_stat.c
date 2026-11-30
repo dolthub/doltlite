@@ -66,6 +66,8 @@ static int dsLoadColInfo(sqlite3 *db,
 
   rc = sqlite3_open(":memory:", &tmp);
   if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
     rc = sqlite3_exec(tmp, zAliased ? zAliased : entry.zSql, 0, 0, 0);
   }
   if( rc==SQLITE_OK ){

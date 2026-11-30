@@ -23,7 +23,11 @@ int mergeRowTable(
       : findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
   if( !pSchema || !pSchema->zSql ) return SQLITE_CORRUPT;
   rc = sqlite3_open(":memory:", &tmp);
-  if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp, pSchema->zSql, 0, 0, &zErr);
+  if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
+    rc = sqlite3_exec(tmp, pSchema->zSql, 0, 0, &zErr);
+  }
   for(i=0; rc==SQLITE_OK && c->pnSchemaActions && i<*c->pnSchemaActions; i++){
     SchemaMergeAction *pAction = &(*c->ppSchemaActions)[i];
     if( sqlite3_stricmp(pAction->zTableName, zName)!=0 ) continue;
