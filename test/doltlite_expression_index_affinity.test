@@ -9,6 +9,35 @@ do_execsql_test expression-affinity-json {
     FROM t WHERE CAST(json_extract(d,'$.price') AS REAL)>1;
 } 6.0
 
+do_test expression-affinity-create-index-seek-end {
+  expr {"SeekEnd" in [execsql {EXPLAIN CREATE INDEX i2 ON t(length(d))}]}
+} 0
+
+do_test expression-affinity-reindex-seek-end {
+  expr {"SeekEnd" in [execsql {EXPLAIN REINDEX i}]}
+} 0
+
+do_execsql_test expression-affinity-temp-refill-setup {
+  CREATE TEMP TABLE temp_t(id INTEGER PRIMARY KEY, d TEXT);
+  CREATE INDEX temp_i ON temp_t(length(d));
+} {}
+
+do_test expression-affinity-temp-create-index-seek-end {
+  expr {"SeekEnd" in [execsql {EXPLAIN CREATE INDEX temp_i2 ON temp_t(length(d))}]}
+} 1
+
+do_test expression-affinity-temp-reindex-seek-end {
+  expr {"SeekEnd" in [execsql {EXPLAIN REINDEX temp_i}]}
+} 1
+
+do_execsql_test expression-affinity-primary-key-refill-setup {
+  CREATE TABLE refill_pk(k TEXT PRIMARY KEY, d TEXT) WITHOUT ROWID;
+} {}
+
+do_test expression-affinity-primary-key-reindex-seek-end {
+  expr {"SeekEnd" in [execsql {EXPLAIN REINDEX refill_pk}]}
+} 1
+
 foreach {layout key suffix} {
   rowid {INTEGER PRIMARY KEY} {}
   clustered {INT PRIMARY KEY} {}
