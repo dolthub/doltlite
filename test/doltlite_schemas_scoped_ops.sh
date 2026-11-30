@@ -19,7 +19,6 @@ seed() { # $1=db  $2=mutation
   printf '%s\n%s\n' "$BASE" "$2" | $DOLTLITE "$1" > /dev/null 2>&1
 }
 
-# --- checkout reverts the whole set, whatever the change was ---
 for case_name in added_view dropped_view modified_trigger dropped_trigger unchanged; do
   case $case_name in
     added_view)       MUT="CREATE VIEW v2 AS SELECT 1;" ;;
@@ -40,7 +39,6 @@ for case_name in added_view dropped_view modified_trigger dropped_trigger unchan
   rm -f "$DBC"
 done
 
-# --- add stages only the view/trigger set, not pending row changes ---
 DB2=/tmp/test_schemas_add_$$.db
 seed "$DB2" "DROP TRIGGER tr;
 CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.id*100); END;
@@ -62,7 +60,6 @@ run_test "commit_left_row_change_pending" \
   "1" "$DB2"
 rm -f "$DB2"
 
-# --- reset unstages it again ---
 DB3=/tmp/test_schemas_reset_$$.db
 seed "$DB3" "DROP TRIGGER tr;
 CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.id*100); END;"

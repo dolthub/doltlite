@@ -493,17 +493,9 @@ static BlameRow *blameFindRow(
   return 0;
 }
 
-/* Unresolved rows match the current root, so "differs from the ref" is
-** exactly "this key is in the diff". The diff skips
-** subtrees the two roots share, so a commit that touched little costs little.
-**
-** Stepping a change costs far more than skipping an already-blamed row, so
-** past roughly a thousandth of the unattributed rows the scan below is the
-** cheaper answer: measured at 100k rows and 200 commits, the diff runs 0.10x
-** the scan at one changed row per commit and 1.41x at two hundred. Give up
-** once the commit has produced more changes than that and let the caller
-** scan. Rows blamed before giving up stay blamed: each was a real
-** difference, and the scan skips them. */
+/* Unattributed rows match the current root, so the diff can skip shared
+** subtrees. Switch to a scan when stepping changes costs more. Rows already
+** attributed by the diff stay attributed. */
 #define BLAME_DIFF_BUDGET 128
 static int blameCompareByDiff(
   sqlite3 *db,

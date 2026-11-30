@@ -1,20 +1,5 @@
 #!/bin/bash
-#
-# Build doltlite.xcframework from the doltlite amalgamation for the Apple
-# platforms a Swift Package needs: iOS device, iOS simulator, macOS, and Mac
-# Catalyst. Each slice compiles sqlite3.c (the doltlite-woven amalgamation, so
-# the dolt_* version-control functions are built in and auto-registered) as a
-# single translation unit and archives it into a static library; the slices are
-# combined with `xcodebuild -create-xcframework`. Emits a zipped xcframework and
-# its SwiftPM checksum (the zip's SHA-256).
-#
-# Requires full Xcode (xcodebuild + the iOS SDKs) -- it does not run with the
-# Command Line Tools alone. Run from the repo root after the amalgamation exists
-# (`make sqlite3.c sqlite3.h`).
-#
-# Usage: build-xcframework.sh <version> [out_dir]
-#   version  release version without the leading "v" (e.g. 0.11.17)
-#   out_dir  directory for the .xcframework and zip (default: ./build-swift)
+# Requires full Xcode with the iOS SDKs and a generated DoltLite amalgamation.
 
 set -euo pipefail
 
@@ -82,8 +67,6 @@ IOS_SIM_LIB="$(compile_slice    iossim     iphonesimulator -mios-simulator-versi
 MACOS_LIB="$(compile_slice      macos      macosx          -mmacosx-version-min=11.0        arm64 x86_64)"
 CATALYST_LIB="$(compile_slice   maccatalyst macosx         ''                               arm64 x86_64)"
 
-# Shared headers + module map for every slice. The C module is CDoltlite; it
-# exposes the sqlite3_* C API (the dolt_* functions are reached through SQL).
 HDRS="$WORK/headers"
 mkdir -p "$HDRS"
 cp sqlite3.h "$HDRS/doltlite.h"
@@ -108,13 +91,11 @@ ZIP="$OUT_DIR/doltlite-${VERSION}.xcframework.zip"
 # unpacks to doltlite.xcframework/ at its root, as SwiftPM expects.
 ( cd "$OUT_DIR" && zip -ryq "doltlite-${VERSION}.xcframework.zip" "doltlite.xcframework" )
 
-# SwiftPM's binaryTarget checksum is the zip's SHA-256.
 CHECKSUM="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
 
 echo "xcframework: $XCF"
 echo "zip:         $ZIP"
 echo "checksum:    $CHECKSUM"
-# Machine-readable outputs for CI.
 echo "$CHECKSUM" > "$OUT_DIR/checksum.txt"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"

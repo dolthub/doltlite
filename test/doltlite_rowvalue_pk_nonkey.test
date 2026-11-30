@@ -56,10 +56,8 @@ do_execsql_test 2.0 {
   SELECT group_concat(c2) FROM (SELECT c2 FROM r WHERE (c2,c0) >= ('k1','a') ORDER BY c2 DESC);
 } {9,7,6,5,3,1 k9,k7,k6,k5,k3,k1}
 
-# Regression test for #5939: WITHOUT ROWID table with NOT NULL non-key column
-# uses OP_SeekGT / OP_SeekLT where pIdxKey->nField > pKeyInfo->nKeyField.
-# Prefix-match shortcuts must not skip sqlite3VdbeRecordCompare when
-# nSeekKeyField < pIdxKey->nField.
+# A matching primary-key prefix still requires a record comparison when
+# the seek tuple includes a non-key column.
 do_execsql_test 3.0 {
   CREATE TABLE wn(pk INT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
   INSERT INTO wn VALUES (1,'z'),(3,'a'),(5,'k'),(6,'z'),(9,'b');

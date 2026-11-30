@@ -1,14 +1,4 @@
 #!/bin/bash
-#
-# Stage the @dolthub/doltlite-wasm npm package into an output directory ready
-# for `npm publish`. Copies the WASM distributables produced by
-# `make -C ext/wasm npm` (they land in ext/wasm/jswasm) alongside this
-# directory's package.json/index.mjs/README, stamps the version, and drops in
-# the repo LICENSE.
-#
-# Usage: assemble.sh <version> <out_dir>
-#   version  release version without the leading "v" (e.g. 0.11.15)
-#   out_dir  directory to create and populate (e.g. dist/npm)
 
 set -euo pipefail
 

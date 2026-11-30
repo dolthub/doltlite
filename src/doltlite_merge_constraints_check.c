@@ -761,7 +761,6 @@ int schemaApplyDisjointCheckUnions(
   return rc;
 }
 
-/* ---- retained CHECK / FOREIGN KEY / DEFAULT composition ---- */
 
 
 static DlCheck *dlCheckByName(DlCheck *a, int n, const char *zName){

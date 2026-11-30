@@ -1,16 +1,4 @@
 #!/bin/bash
-#
-# Stage and pack the DoltHub.Doltlite NuGet package. Copies this directory's
-# csproj/src/README alongside the shared library `make doltlite-lib` produced
-# (placed under runtimes/<rid>/native/ where NativeLibrary.Load resolves it)
-# and runs `dotnet pack` with the version.
-#
-# Usage: assemble.sh <version> <out_dir> <build_dir>
-#   version    release version without the leading "v" (e.g. 0.11.57)
-#   out_dir    directory to create and populate; the .nupkg lands in it
-#   build_dir  build directory containing libdoltlite.{so,dylib,dll}
-# Use <asset_dir> --release-assets in place of <build_dir> to pack all runtimes
-# from the four release library ZIPs.
 
 set -euo pipefail
 

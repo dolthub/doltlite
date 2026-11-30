@@ -1,15 +1,4 @@
 #!/bin/bash
-#
-# Stage the doltlite-driver module into an output directory ready to push to the
-# distribution repo. Copies this directory's module source and vendors the
-# amalgamation the build produced (build/sqlite3.c is genuinely doltlite --
-# mksqlite3c.tcl --doltlite weaves the prolly engine and version control into
-# it), which cgo compiles as part of the package.
-#
-# Usage: assemble.sh <version> <out_dir> <build_dir>
-#   version    release version without the leading "v" (e.g. 0.50.2)
-#   out_dir    directory to create and populate
-#   build_dir  build directory containing sqlite3.c and sqlite3.h
 
 set -euo pipefail
 

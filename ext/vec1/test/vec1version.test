@@ -113,7 +113,6 @@ do_catchsql_test 3.5 {
   SELECT rowid FROM v3(random_vector(128), 4);
 } {1 {vec1: unrecognized model version}}
 
-#--------------------------------------------------------------------------
 
 do_execsql_test 4.0 {
   CREATE VIRTUAL TABLE v4 USING vec1;

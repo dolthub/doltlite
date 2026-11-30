@@ -699,12 +699,9 @@ int rebuildDisjointSchemaRows(
     }
   }
 
-  /* Every surviving index writes its row from the merge's own arrays. An
-  ** unchanged index used to ride on the serializer's live-schema top-up,
-  ** which resurrects this connection's pre-merge text; when the merge has
-  ** normalized a rename away, that text names a column the merged table
-  ** does not have. Survival is judged by name — a rootpage number can be
-  ** reused by a drop-and-recreate on the other side. */
+  /* Build surviving index rows from the merged arrays so a live-schema
+  ** top-up cannot restore pre-merge column names. Match by name
+  ** because a drop and recreate can reuse a rootpage. */
   for(i=0; i<nOursSchema; i++){
     SchemaEntry *pSe = &aOursSchema[i];
     if( !pSe->zName || !pSe->zType || !pSe->zSql ) continue;
@@ -820,12 +817,8 @@ int rebuildDisjointSchemaRows(
         continue;
       }
     }
-    /* Rootpage numbers are per-branch: once histories renumber, theirs'
-    ** number can be a different object here. The remap table records where
-    ** pass 2 actually placed their entry, so a mapping is authoritative.
-    ** Without one, an index we also hold by name was adopted by pass 1
-    ** into our-numbered entry, so the row must carry our number; theirs'
-    ** raw number is only trustworthy when neither side relocated it. */
+    /* Rootpages are branch-local. Use the pass-2 remap first, then our
+    ** number for an index already adopted by name in pass 1. */
     {
       int bMapped = 0;
       int j;

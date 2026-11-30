@@ -878,13 +878,8 @@ static int sqlite3Step(Vdbe *p){
           rc = sqlite3VdbeTransferError(p);
 #ifdef DOLTLITE_PROLLY
         }else{
-          /* Legacy sqlite3_prepare (v1): record the error on the db handle so
-          ** sqlite3_errcode()/sqlite3_errmsg() reflect it. DoltLite marks the
-          ** statement expired on a same-connection schema change, taking this
-          ** path; stock instead reaches the error through OP_Transaction's
-          ** cookie check (which sets db->errCode at end_of_step, skipped here
-          ** by the goto). Without this, errmsg() returns "not an error" even
-          ** though step returned SQLITE_ERROR (#1268). */
+          /* Legacy sqlite3_prepare() reports the expired statement through the database
+          ** handle. This path skips end_of_step, which normally records that error. */
           sqlite3Error(db, rc);
 #endif
         }

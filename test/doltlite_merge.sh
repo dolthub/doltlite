@@ -862,7 +862,7 @@ run_test "ff_nocommit_noff_abort_merging" \
   "SELECT is_merging FROM dolt_merge_status;" "0" "$DB53"
 
 # Persisted --no-commit merge: a refused second merge must not wedge the
-# next dolt_commit in that session (#2539).
+# next dolt_commit in that session.
 DB54=/tmp/test_merge54_$$.db; rm -f "$DB54"
 echo "CREATE TABLE t(a INT PRIMARY KEY, b INT);
 INSERT INTO t VALUES(1,1);

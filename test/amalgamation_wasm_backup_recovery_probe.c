@@ -295,7 +295,6 @@ int main(void){
     return fail("sqlite3_vfs_register");
   }
 
-  /* Create source and destination databases. */
   if( sqlite3_open(zSrc, &db)!=SQLITE_OK ) return fail("create src");
   if( probeExecSql(db, "CREATE TABLE t(x TEXT); INSERT INTO t VALUES('from_backup');")!=SQLITE_OK
    || probeExecSql(db, "SELECT dolt_commit('-Am', 'src1');")!=SQLITE_OK ){

@@ -115,11 +115,8 @@ foreach {tn a2 bErr} {
 do_execsql_test 6.0 { SELECT vec1_from_json(NULL) } {{}}
 do_execsql_test 6.1 { SELECT vec1_from_json(NULL) IS NULL } {1}
 
-#-------------------------------------------------------------------------
-# Regression test for #5865: vec1CosDist must not underflow/overflow
-# 32-bit float when computing sqrt(a1s * a2s) for very small (1e-12) or
-# very large (1e10) normal float32 vectors.
-#
+# The product of the squared norms can exceed float32's range even when
+# each input and the cosine distance are representable.
 do_execsql_test 7.0 {
   SELECT
     abs(vec1_cos_distance(

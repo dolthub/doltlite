@@ -49,7 +49,6 @@ do_test 2.2 {
 SELECT count(*) FROM sqlite_master;}
 } {0 0}
 
-# 3: .open --zip
 do_test 3.1 {
   forcedelete z.zip hello.txt
   set fd [open hello.txt w]; puts $fd hello; close $fd
@@ -66,7 +65,6 @@ SELECT 1+1;}]
   list [regexp {substitute in-memory database} $res] [regexp {(^|\n)2(\n|$)} [lindex $res 1]]
 } {1 1}
 
-# 5: db@branch opens the branch and a missing branch is an error
 do_test 5.1 {
   catchcmd "br.db" {CREATE TABLE b(x);
 SELECT dolt_commit('-Am','init');

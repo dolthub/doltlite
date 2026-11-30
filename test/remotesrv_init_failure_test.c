@@ -253,7 +253,7 @@ int main(void){
   check("async_directory_copy_oom_frees_allocations",
         gFault.nOutstanding==nBaseline);
 
-  /* Regression test for #5908: listenFd must be non-blocking so a client
+  /* ListenFd must be non-blocking so a client
   ** abort/RST between poll() and accept() cannot stall serverLoop() or
   ** deadlock doltliteServerStop(). */
   setFailure(-1);

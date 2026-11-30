@@ -242,7 +242,6 @@ jobs:
         bash ../test/doltlite_pragma_page_count.sh
       timeout-minutes: 5
 
-    # -- Doltlite feature tests ------------------------------
 
     - name: Doltlite feature tests
       if: matrix.platform == 'macos'
@@ -463,7 +462,6 @@ jobs:
         bash ../test/amalgamation_generation_atomic_test.sh .
       timeout-minutes: 5
 
-    # -- C/Python/Go integration tests -----------------------
 
     - name: C integration tests
       if: matrix.platform != 'windows'

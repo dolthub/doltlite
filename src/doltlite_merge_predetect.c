@@ -496,9 +496,7 @@ static int mergePass1CheckTriggerOverRenamedTable(MergePass1Ctx *c){
         }
         freeColumns(aAncCols, nAncCols);
       }
-      /* Dropped, not renamed: the trigger follows its table out of the
-      ** merge. MySQL drops triggers with their table; Dolt keeps an
-      ** orphan no loadable catalog can hold (dolthub/dolt#11588). */
+      /* Dropping a table drops its triggers, so the merged catalog can load. */
       if( !bRenamed ) continue;
       if( c->pzErrMsg ){
         sqlite3_free(*c->pzErrMsg);

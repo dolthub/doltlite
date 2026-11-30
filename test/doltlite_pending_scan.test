@@ -307,10 +307,8 @@ do_test deferred-seek-drop-table {
   list $r1 [db eval {SELECT count(*) FROM td}] [db eval {PRAGMA integrity_check}]
 } {SQLITE_ROW 3 ok}
 
-# 5) Regression test for #5938: prollyBtCursorFirst and prollyBtCursorLast
-#    must clear BTCF_ValidNKey (and Last must clear BTCF_AtLast on empty
-#    tables) so a pending write after TableMoveto -> First/Last does not cause
-#    Next/Previous to jump to a stale cachedIntKey and skip rows.
+# After First or Last, a write can force cursor restoration. Reusing the
+# cached point-seek key would skip rows.
 reset_db
 do_execsql_test first-last-stale-nkey-setup {
   CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);

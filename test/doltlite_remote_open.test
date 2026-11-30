@@ -150,7 +150,7 @@ foreach action {remove rm} {
   }
 }
 
-# Regression test for #5919: OOM in sqlite3_value_text(v[0]) inside
+# OOM in sqlite3_value_text(v[0]) inside
 # remFilter must return SQLITE_NOMEM rather than silently returning 0 rows,
 # while WHERE name = NULL returns 0 rows cleanly.
 reset_db

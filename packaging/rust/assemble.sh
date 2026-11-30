@@ -1,15 +1,4 @@
 #!/bin/bash
-#
-# Stage the doltlite crate into an output directory ready for `cargo publish`.
-# Copies this directory's manifest/src/README and vendors the amalgamation the
-# build produced (build/sqlite3.c is genuinely doltlite -- mksqlite3c.tcl
-# --doltlite weaves the prolly engine and version control into it), then stamps
-# the version.
-#
-# Usage: assemble.sh <version> <out_dir> <build_dir>
-#   version    release version without the leading "v" (e.g. 0.50.1)
-#   out_dir    directory to create and populate
-#   build_dir  build directory containing sqlite3.c and sqlite3.h
 
 set -euo pipefail
 

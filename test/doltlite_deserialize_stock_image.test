@@ -85,7 +85,6 @@ do_test 1.7 {
 } {3 ok}
 db close
 
-# 2: into a connection whose main is a stock file
 sqlite3 dbm file:stockmain.db?doltlite_engine=sqlite -uri 1
 dbm eval { CREATE TABLE z(q) }
 do_test 2.1 {

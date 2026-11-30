@@ -1,12 +1,6 @@
 <?php
 
-/*
-** Package-level smoke test for dolthub/doltlite-php. Runs from a consumer
-** project against the installed package (vendor/autoload.php), covering the
-** binding surface end to end: DDL/DML, prepared statements across every
-** value type, result modes, error paths, and a version-control round trip
-** (commit, branch, checkout, merge, dolt_log/dolt_diff reads).
-*/
+/* Exercise the installed package from the consumer project. */
 
 declare(strict_types=1);
 
@@ -46,7 +40,6 @@ if (($engine = getenv('DOLTLITE_EXPECT_VERSION')) !== false) {
 $v = Doltlite3::version();
 check('version reports a string', is_string($v['versionString']) && $v['versionString'] !== '', true);
 
-// exec: multi-statement, then simple reads.
 $db->exec("
     CREATE TABLE t(pk INTEGER PRIMARY KEY, s TEXT, f REAL, b BLOB);
     INSERT INTO t(pk, s, f, b) VALUES (1, 'one', 1.5, x'00ff10');
@@ -54,7 +47,6 @@ $db->exec("
 check('changes after insert', $db->changes(), 1);
 check('lastInsertRowID', $db->lastInsertRowID(), 1);
 
-// Prepared statements: every bind type, named and positional.
 $stmt = $db->prepare('INSERT INTO t(pk, s, f, b) VALUES (:pk, :s, :f, :b)');
 check('paramCount', $stmt->paramCount(), 4);
 $stmt->bindValue(':pk', 2);
@@ -71,7 +63,6 @@ $stmt->bindValue(4, null);
 $stmt->execute()->finalize();
 $stmt->close();
 
-// Result modes and typed round trips.
 $row = $db->querySingle('SELECT s, f, b FROM t WHERE pk = 2', true);
 check('text round trip (utf8)', $row['s'], 'twö');
 check('float round trip', $row['f'], 2.25);
@@ -96,7 +87,6 @@ while ($res->fetchArray() !== false) {
 check('row count', $n, 3);
 $res->finalize();
 
-// Error paths raise Doltlite\Exception with the engine message.
 try {
     $db->exec('SELECT * FROM missing_table');
     check('bad SQL throws', 'no exception', 'exception');
@@ -105,7 +95,6 @@ try {
     check('lastErrorCode set', $db->lastErrorCode() !== 0, true);
 }
 
-// Version control is plain SQL through the same connection.
 $commit = $db->querySingle("SELECT dolt_commit('-A', '-m', 'first commit')");
 check('dolt_commit', is_string($commit) && $commit !== '', true);
 check('dolt_branch', $db->querySingle("SELECT dolt_branch('feature')"), 0);

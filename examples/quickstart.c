@@ -55,7 +55,6 @@ int main(int argc, char **argv){
     return 1;
   }
 
-  /* ---- 1. Create schema and make the first commit ---- */
   printf("== Create schema and first commit ==\n\n");
   exec(db,
     "CREATE TABLE employees("
@@ -72,7 +71,6 @@ int main(int argc, char **argv){
   printf("Log after first commit:\n");
   exec(db, "SELECT commit_hash, message FROM dolt_log");
 
-  /* ---- 2. Create a branch and make changes ---- */
   printf("== Branch and modify ==\n\n");
   exec(db, "SELECT dolt_branch('feature')");
   exec(db, "SELECT dolt_checkout('feature')");
@@ -83,7 +81,6 @@ int main(int argc, char **argv){
   );
   exec(db, "SELECT dolt_commit('-A', '-m', 'Rename Tim, add Daylon')");
 
-  /* ---- 3. Point-in-time query: see main without switching ---- */
   printf("== Point-in-time query (main vs feature) ==\n\n");
 
   printf("Employees on feature (current branch):\n");
@@ -94,7 +91,6 @@ int main(int argc, char **argv){
     "SELECT * FROM dolt_at_employees('main') ORDER BY id"
   );
 
-  /* ---- 4. Switch back to main and merge ---- */
   printf("== Merge feature into main ==\n\n");
   exec(db, "SELECT dolt_checkout('main')");
   exec(db, "SELECT dolt_merge('feature')");
@@ -102,23 +98,19 @@ int main(int argc, char **argv){
   printf("Employees on main after merge:\n");
   exec(db, "SELECT id, first_name, last_name FROM employees ORDER BY id");
 
-  /* ---- 5. View the diff (audit log) ---- */
   printf("== Audit log: all changes to employees ==\n\n");
   exec(db,
     "SELECT diff_type, to_id, to_first_name, to_last_name"
     "  FROM dolt_diff_employees"
   );
 
-  /* ---- 6. View commit log ---- */
   printf("== Full commit log ==\n\n");
   exec(db, "SELECT commit_hash, message FROM dolt_log");
 
-  /* ---- 7. Tag the release ---- */
   printf("== Tag current state ==\n\n");
   exec(db, "SELECT dolt_tag('v1.0')");
   exec(db, "SELECT tag_name, tag_hash FROM dolt_tags");
 
-  /* ---- Cleanup ---- */
   sqlite3_close(db);
   remove(dbpath);
   { char walpath[256]; snprintf(walpath,sizeof(walpath),"%s-wal",dbpath); remove(walpath); }

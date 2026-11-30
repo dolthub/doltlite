@@ -125,7 +125,7 @@ do_execsql_test patch-system.stat-untouched-without-drop {
   SELECT count(*) FROM dolt_patch('sb','sc') WHERE table_name='sqlite_stat1';
 } {1 0}
 
-# Regression test for #5895: scratch :memory: connections must set
+# Scratch :memory: connections must set
 # DBFLAG_DoltliteDump so VC queries and exports work on dolt_docs and
 # dolt_ignore.
 reset_db

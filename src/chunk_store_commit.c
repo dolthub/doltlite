@@ -543,13 +543,8 @@ static int csCommitToFile(
           if( rc!=SQLITE_BUSY ) break;
         }
         publicationRetries++;
-        /* A few tight spins keep PENDING. For the short sleeps after them,
-        ** drop to SHARED so a reader arriving mid-wait reads the pre-commit
-        ** snapshot instead of waiting; that also releases RESERVED, and a
-        ** peer that takes it just makes this attempt wait again. A longer
-        ** wait keeps PENDING, as stock SQLite does: readers that open one
-        ** after another would otherwise hold SHARED forever and starve the
-        ** writer. */
+        /* Drop to SHARED during short waits so readers can use the pre-commit
+        ** snapshot. Keep PENDING on long waits to prevent writer starvation. */
         if( publicationRetries<=8 && haveReserved ) continue;
         if( publicationRetries<=40 ){
           rc = sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_SHARED);

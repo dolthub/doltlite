@@ -288,7 +288,6 @@ do_execsql_test 6.5 {
   PRAGMA integrity_check;
 } {ok}
 
-#-------------------------------------------------------------------------
 # PRAGMA integrity_check inside an open write transaction after INSERT,
 # UPDATE, and DELETE on an indexed vec1 table (flushes buffered writes).
 #
@@ -327,7 +326,6 @@ do_execsql_test 7.4 {
 #-------------------------------------------------------------------------
 # Tied PQ centroids with exact zero reconstruction error must pass
 # PRAGMA integrity_check (vec1FloatWithinTolerance(0.0f, 0.0f, tol) == 1).
-#
 reset_db
 vec1_load db
 
@@ -364,10 +362,7 @@ do_execsql_test 8.1 {
   PRAGMA integrity_check;
 } {ok}
 
-#-------------------------------------------------------------------------
-# Regression test for #5866: vec1FloatWithinTolerance must reject NaN and
-# +/-Infinity norms stored in a corrupt BQ %_idx table.
-#
+# Integrity checking rejects non-finite norms in BQ %_idx.
 reset_db
 vec1_load db
 

@@ -73,7 +73,6 @@ CREATE TABLE t(old_col TEXT)" "$DB2"
   run_test "rename_col_integrity" "PRAGMA integrity_check;" "ok" "$DB2"
 fi
 
-# 3. DROP COLUMN with shadowing TEMP TABLE t
 DB3="$TDIR/drop_col.db"
 SETUP3="
 CREATE TABLE t(id INTEGER PRIMARY KEY, drop_me TEXT, keep_me INT);
@@ -101,7 +100,6 @@ still_here|42" "$DB3"
   run_test "drop_col_integrity" "PRAGMA integrity_check;" "ok" "$DB3"
 fi
 
-# 4. RENAME TABLE with shadowing TEMP TABLE t
 DB4="$TDIR/rename_tbl.db"
 SETUP4="
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);

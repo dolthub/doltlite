@@ -37,9 +37,8 @@ namespace DoltHub.Doltlite
                 }
                 string source;
                 IntPtr lib = LoadNativeLibrary(out source);
-                // Without this, a library that loads but cannot back the API
-                // fails as a null dereference inside the provider, naming
-                // neither the library nor what was missing.
+                // Report an incompatible library before the provider invokes a missing
+                // entry point.
                 if (!NativeLibrary.TryGetExport(lib, Marker, out IntPtr _))
                 {
                     throw new EntryPointNotFoundException(

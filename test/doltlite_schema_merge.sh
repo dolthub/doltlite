@@ -807,7 +807,6 @@ run_test "drop_col_merge_cols" \
 run_test "drop_col_merge_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-# Mirror: we dropped the column, so our rows move into the merged layout.
 DB=/tmp/test_drop_col_merge_rev_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
@@ -854,7 +853,6 @@ run_test "drop_col_merge_mod_conflicts" \
   "SELECT count(*) FROM dolt_conflicts;" "0" "$DB"
 rm -f "$DB"
 
-# Both sides change columns; ancestor also read at merged positions.
 DB=/tmp/test_drop_col_merge_dual_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
@@ -1060,7 +1058,6 @@ run_test "merge_keeps_view_dropped" \
   "SELECT count(*) FROM sqlite_master WHERE name='v';" "0" "$DB"
 run_test "merge_keeps_trigger_dropped" \
   "SELECT count(*) FROM sqlite_master WHERE name='tg';" "0" "$DB"
-# A resurrected trigger would rewrite this row.
 run_test "merge_dropped_trigger_stays_silent" \
   "INSERT INTO t VALUES(3,'kept'); SELECT b FROM t WHERE a=3;" "kept" "$DB"
 rm -f "$DB"
@@ -1173,7 +1170,6 @@ EOF
   rm -f "$DB"
 done
 
-# Expression index over a surviving column stays, even with abs().
 DB=/tmp/test_merge_idx_expr_survives_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
@@ -1322,7 +1318,6 @@ run_test "merge_partial_index_surviving_predicate_kept" \
   "SELECT group_concat(name) FROM sqlite_master WHERE type='index';" "ix" "$DB"
 rm -f "$DB"
 
-# Indexes over surviving columns stay, including an index over a column their side added.
 DB=/tmp/test_merge_idx_survives_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
@@ -1441,7 +1436,6 @@ run_test "merge_dual_rename_quoting_matches_plain_rename" \
   "CREATE TABLE t(k INTEGER PRIMARY KEY, a2 TEXT, b2 TEXT, n INTEGER)" "$DB"
 rm -f "$DB"
 
-# RENAME of an indexed column vs DROP of a different column: Dolt merges.
 DB=/tmp/test_merge_rename_ix_vs_drop_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
@@ -1578,7 +1572,6 @@ EOF
   rm -f "$DB"
 done
 
-# Unique index: retargeted the same way, and the constraint still enforces.
 DB=/tmp/test_merge_ux_over_rename_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
@@ -1669,8 +1662,7 @@ run_test "merge_index_row_unaffected_keeps_both" \
   "ix,ix0" "$DB"
 rm -f "$DB"
 
-# Trigger added beside a table rename: the trigger follows the table to its
-# new name. Dolt keeps a dangling name instead (dolthub/dolt#11588).
+# An added trigger follows its table through a concurrent rename.
 for dir in ours theirs; do
   DB=/tmp/test_merge_trig_ren_${dir}_$$.db; rm -f "$DB"
   if [ "$dir" = ours ]; then
@@ -2375,12 +2367,9 @@ run_test "merge_retarget_reopen_lookup" \
 run_test "merge_retarget_reopen_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-# Triggers follow their table through a merge, by decree. Dolt keeps an
-# orphaned trigger that errors introspection and rebinds to any future
-# table with the old name (dolthub/dolt#11588); we diverge deliberately.
+# Dolt keeps an orphaned trigger that can rebind to a future table.
+# DoltLite binds trigger lifetime to its table.
 
-# One side adds a trigger, the other renames the table: the trigger lands
-# on the renamed table and fires there.
 for dir in ours theirs; do
   DB=/tmp/test_merge_trig_follows_rename_${dir}_$$.db; rm -f "$DB"
   TRIG="CREATE TRIGGER tg0 AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.k,'saw it'); END;"
@@ -2411,7 +2400,6 @@ EOF
   rm -f "$DB"
 done
 
-# Row edits merge across the rename rather than being lost to drop-plus-add.
 DB=/tmp/test_merge_trig_rename_rows_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, n INTEGER);
@@ -2493,7 +2481,6 @@ EOF
   rm -f "$DB"
 done
 
-# Rename plus row edit on one side, row insert on the other: full compose.
 DB=/tmp/test_merge_ren_tbl_bothedit_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
@@ -2515,7 +2502,6 @@ run_test "merge_table_rename_and_edit_data" \
   "1:x1,3:c" "$DB"
 rm -f "$DB"
 
-# Schema changes compose across the rename too.
 DB=/tmp/test_merge_ren_tbl_addcol_$$.db; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);

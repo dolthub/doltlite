@@ -1,14 +1,4 @@
 #!/bin/bash
-#
-# Package-level smoke test for DoltHub.Doltlite. Packs the package from a
-# build directory's shared library, installs it into a throwaway consumer
-# project from a local NuGet feed, and runs the smoke test against the
-# installed package. This exercises the real package payload -- the managed
-# init assembly and the runtimes/<rid>/native library resolution -- not just
-# the raw source files. Dependencies (SQLitePCLRaw, Microsoft.Data.Sqlite.Core)
-# restore from nuget.org.
-#
-# Usage: test-package.sh [build_dir]   (default: ./build)
 
 set -euo pipefail
 

@@ -107,7 +107,7 @@ ROLLBACK;
 2" "$DB"
 
 # Uncommitted insert smaller than every committed key: SeekLE below all keys
-# must not return the committed first row (issue 3013).
+# must not return the committed first row.
 run_test "pending_insert_below_all_seekle" "
 CREATE TABLE tle(k INTEGER PRIMARY KEY, v);
 CREATE INDEX tlev ON tle(v);

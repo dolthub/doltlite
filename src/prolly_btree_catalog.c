@@ -2556,14 +2556,9 @@ void initDefaultMeta(Btree *pBtree){
 
 }
 
-/* Schema cookie over the schema-bearing catalog bytes only. Table roots
-** change on every data commit; hashing them expired every prepared
-** statement on every peer (and own) commit. The master entry's root
-** (iTable<=1) carries the sqlite_master rows, so it stays in. Any walk
-** disagreement falls back to the whole blob — over-invalidation is safe,
-** under-invalidation is not. OOM must fail the load: falling back would
-** publish a different cookie value than a fault-free run of the same
-** bytes. */
+/* Exclude data roots so data-only commits retain the schema cookie. Keep
+** the root carrying sqlite_master. An invalid walk hashes the whole
+** blob, but OOM must fail so identical bytes always give one cookie. */
 static int catalogSchemaCookie(
   const u8 *data, int nData,
   int iFormat, int nTables, const u8 *pEntries,

@@ -88,9 +88,7 @@ do_faultsim_test 3.1 -faults oom-transient -prep {
   faultsim_integrity_check
 }
 
-# 4. Regression test for #5898: sqlite3BtreeTripAllCursors must save read
-# cursor positions when writeOnly=1 and trip write cursors without calling
-# saveCursorPosition on cursors being faulted.
+# Save readers' positions before faulting write cursors.
 reset_db
 do_execsql_test 4.0 {
   CREATE TABLE t5(id INTEGER PRIMARY KEY, v TEXT);
@@ -154,10 +152,8 @@ do_faultsim_test 4.3 -faults oom-transient -prep {
   faultsim_integrity_check
 }
 
-# 5. Regression test for #5900: prollyBtCursorPayloadSizeSlow and
-# prollyBtCursorPayloadFetchSlow must fault the cursor when getCursorPayload
-# fails with a non-OOM error (such as SQLITE_IOERR), instead of silently
-# returning 0/empty.
+# A payload read error faults the cursor even when it can return only a size
+# or pointer.
 reset_db
 set payloadIoArmed 0
 set payloadIoHits 0
@@ -200,9 +196,7 @@ db close
 payloadio delete
 sqlite3 db test.db
 
-# 6. Regression test for #5920: prollyBtCursorDelete on a CURSOR_FAULT
-# cursor (without bCatalogGone) must return the cursor fault code
-# (SQLITE_ABORT_ROLLBACK), not SQLITE_CORRUPT.
+# Delete propagates a cursor's stored fault while its catalog still exists.
 reset_db
 do_execsql_test 6.0 {
   CREATE TABLE t7(id INTEGER PRIMARY KEY, v TEXT);

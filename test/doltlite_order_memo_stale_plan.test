@@ -95,9 +95,7 @@ do_execsql_test order-memo-rollback-to-numeric {
   COMMIT;
 } {1 2 12 13 2}
 
-# Regression test for #5940: restoreFromCommitted pCatalogCache fast path must
-# call doltliteBtreeDropOrderMemos so prepared statements compiled against an
-# empty in-txn tree are expired on ROLLBACK.
+# Rollback must expire plans compiled while the in-transaction tree was empty.
 reset_db
 do_execsql_test order-memo-rollback-fastpath-nocase-setup {
   CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE);

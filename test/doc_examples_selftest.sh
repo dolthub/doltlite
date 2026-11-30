@@ -43,7 +43,6 @@ expect_fail "engine exits 23" "" bash "$RUNNER" "$TMP/exit23"
 printf '#!/bin/bash\nif [ $# -eq 1 ] && [ ! -t 0 ]; then in=$(cat); case "$in" in *Fixture*) echo "Error: setup" >&2; exit 1;; esac; printf %%s "$in" | exec "%s" "$@"; fi\nexec "%s" "$@"\n' "$DOLTLITE" "$DOLTLITE" > "$TMP/fixfail"; chmod +x "$TMP/fixfail"
 expect_fail "fixture fails" "" bash "$RUNNER" "$TMP/fixfail"
 
-# 2. Shell escapes inside a sql block.
 M="$TMP/marker"
 tree_with_page "$TMP/t1" $'```sql\n.shell touch '"$M"$'\n```'
 expect_fail "dot-command" "$M" bash "$TMP/t1/test/oracle_doc_examples_test.sh" "$DOLTLITE" x dolt_tag.md
