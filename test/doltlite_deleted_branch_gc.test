@@ -77,6 +77,8 @@ foreach key {INTEGER INT} {
     reverse {SELECT * FROM t ORDER BY id DESC}
     seek {SELECT * FROM t WHERE id=2}
     count {SELECT count(*) FROM t}
+    count_range {SELECT count(*) FROM t WHERE id BETWEEN 1 AND 2}
+    count_index_range {SELECT count(*) FROM t WHERE v BETWEEN 'a' AND 'z'}
     index {SELECT * FROM t INDEXED BY tv WHERE v='feat'}
     insert {INSERT INTO t VALUES(3,'rejected')}
   } {
@@ -90,6 +92,11 @@ foreach key {INTEGER INT} {
       CREATE TABLE feat_only(id INTEGER PRIMARY KEY);
       INSERT INTO t VALUES(2,'feat');
       SELECT dolt_commit('-Am','feat');
+    }
+    if {$key eq "INTEGER" && $mode eq "count_range"} {
+      do_test deleted-branch-read-$key.$mode.opcode {
+        expr {[lsearch [db eval "EXPLAIN $sql"] CountRange]>=0}
+      } 1
     }
     exec $engine -bail [file normalize test.db] {
       SELECT dolt_branch('-D','feat'); SELECT dolt_gc();
