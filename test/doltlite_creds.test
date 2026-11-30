@@ -43,6 +43,67 @@ do_test 7 {
   db one {SELECT kid FROM dolt_creds_ls() WHERE active=true}
 } $second
 
+do_test 7.1 {
+  list [catchsql {SELECT dolt_creds_use($first, NULL)}] \
+       [catchsql {SELECT dolt_creds_use(NULL, 'session')}] \
+       [catchsql {SELECT dolt_creds_use($first, 'global')}] \
+       [other one {SELECT kid FROM dolt_creds_ls() WHERE active=true}]
+} [list \
+  {1 {usage: dolt_creds_use(key [, 'session'])}} \
+  {1 {usage: dolt_creds_use(key [, 'session'])}} \
+  {1 {credential scope must be 'session'}} \
+  $second]
+
+# Regression test for #5872: OOM in sqlite3_value_text(argv[1]) on
+# dolt_creds_use(key, 'session') must return SQLITE_NOMEM and never
+# fall through to overwrite the global creds config file.
+if {[info commands sqlite3_memdebug_fail] ne ""} {
+  do_test 7.2 {
+    sqlite3 sessdb :memory:
+    sqlite3_db_config_lookaside sessdb 0 0 0
+    set cfgfile [file join $::env(DOLTLITE_CREDS_DIR) config]
+    set cfg_before ""
+    if {[file exists $cfgfile]} {
+      set fd [open $cfgfile r]
+      set cfg_before [read $fd]
+      close $fd
+    }
+    set mutated 0
+    set saw_nomem 0
+    foreach key [list anonymous $first] {
+      for {set i 1} {$i <= 50} {incr i} {
+        set stmt [sqlite3_prepare_v2 sessdb \
+            "SELECT dolt_creds_use(?, hex_to_utf16be('00730065007300730069006f006e'))" \
+            -1 dummy]
+        sqlite3_bind_text $stmt 1 $key -1
+        sqlite3_memdebug_fail $i -repeat 0
+        set rc [sqlite3_step $stmt]
+        set pending [sqlite3_memdebug_pending]
+        sqlite3_memdebug_fail -1
+        set frc [sqlite3_finalize $stmt]
+        if {$rc eq "SQLITE_NOMEM" || $frc eq "SQLITE_NOMEM"} {
+          set saw_nomem 1
+        }
+        set global_active [other one {SELECT kid FROM dolt_creds_ls() WHERE active=true}]
+        set cfg_after ""
+        if {[file exists $cfgfile]} {
+          set fd [open $cfgfile r]
+          set cfg_after [read $fd]
+          close $fd
+        }
+        if {$global_active ne $second || $cfg_after ne $cfg_before} {
+          set mutated "$key:$i"
+          break
+        }
+        if {$pending > 0} break
+      }
+      if {$mutated ne "0"} break
+    }
+    sessdb close
+    list $mutated $saw_nomem
+  } {0 1}
+}
+
 do_test 8 {
   set ::env(DOLTLITE_CREDS_KID) $first
   set active [db one {SELECT kid FROM dolt_creds_ls() WHERE active=true}]
