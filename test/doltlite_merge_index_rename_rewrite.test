@@ -1,0 +1,278 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+# Regression tests for #5864:
+# mergeRewriteInverse must not rewrite index names, table names,
+# collation names after COLLATE, or function names followed by '('
+# when normalizing a one-sided index across column renames.
+
+# 1. One-sided index whose index name matches a renamed column name.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+    INSERT INTO t VALUES(1, 'x', 'p');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    INSERT INTO t VALUES(2, 'y', 'q');
+    SELECT dolt_commit('-Am', 'main rename b');
+
+    SELECT dolt_checkout('side');
+    ALTER TABLE t RENAME COLUMN a TO a2;
+    CREATE INDEX a2 ON t(a2);
+    INSERT INTO t VALUES(3, 'z', 'r');
+    SELECT dolt_commit('-Am', 'side rename a and add index a2');
+  }
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+    set target side
+    set branch main
+  } else {
+    set target main
+    set branch side
+  }
+  set prefix merge-idx-name-matches-col-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT name, sql FROM sqlite_master WHERE type='index' ORDER BY name;
+      SELECT id, a2, b2 FROM t INDEXED BY a2 ORDER BY a2;
+      PRAGMA integrity_check;
+    } {a2 {CREATE INDEX a2 ON t(a2)} 1 x p 2 y q 3 z r ok}
+  }
+}
+
+# 2. One-sided index whose table name matches a renamed column name.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE a2(id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+    INSERT INTO a2 VALUES(1, 'x', 'p');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    ALTER TABLE a2 RENAME COLUMN b TO b2;
+    INSERT INTO a2 VALUES(2, 'y', 'q');
+    SELECT dolt_commit('-Am', 'main rename b');
+
+    SELECT dolt_checkout('side');
+    ALTER TABLE a2 RENAME COLUMN a TO a2;
+    CREATE INDEX idx_t ON a2(a2);
+    INSERT INTO a2 VALUES(3, 'z', 'r');
+    SELECT dolt_commit('-Am', 'side rename a to table name and add index');
+  }
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+    set target side
+    set branch main
+  } else {
+    set target main
+    set branch side
+  }
+  set prefix merge-tbl-name-matches-col-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' ORDER BY name;
+      SELECT id, a2, b2 FROM a2 INDEXED BY idx_t ORDER BY a2;
+      PRAGMA integrity_check;
+    } {idx_t a2 {CREATE INDEX idx_t ON a2(a2)} 1 x p 2 y q 3 z r ok}
+  }
+}
+
+# 3a. One-sided index with COLLATE matching a renamed column name.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c TEXT, b TEXT);
+    INSERT INTO t VALUES(1, 'Alpha', 'p');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    INSERT INTO t VALUES(2, 'beta', 'q');
+    SELECT dolt_commit('-Am', 'main rename b');
+
+    SELECT dolt_checkout('side');
+    ALTER TABLE t RENAME COLUMN c TO nocase;
+    CREATE INDEX idx_col ON t(nocase COLLATE NOCASE);
+    INSERT INTO t VALUES(3, 'GAMMA', 'r');
+    SELECT dolt_commit('-Am', 'side rename c to nocase and add collate index');
+  }
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+    set target side
+    set branch main
+  } else {
+    set target main
+    set branch side
+  }
+  set prefix merge-collate-matches-col-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT name, sql FROM sqlite_master WHERE type='index' ORDER BY name;
+      SELECT id, nocase, b2 FROM t INDEXED BY idx_col WHERE nocase COLLATE NOCASE = 'alpha';
+      PRAGMA integrity_check;
+    } {idx_col {CREATE INDEX idx_col ON t(nocase COLLATE NOCASE)} 1 Alpha p ok}
+  }
+}
+
+# 3b. Both sides rename columns to builtin collation names and create
+# one-sided indexes using the other side's collation (including a SQL comment
+# between COLLATE and the collation name).
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c1 TEXT, c2 TEXT);
+    INSERT INTO t VALUES(1, 'a ', 'Alpha');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    ALTER TABLE t RENAME COLUMN c2 TO rtrim;
+    CREATE INDEX idx_m ON t(rtrim COLLATE /* keep */ NOCASE);
+    INSERT INTO t VALUES(2, 'b ', 'beta');
+    SELECT dolt_commit('-Am', 'main rename c2 to rtrim and add index');
+
+    SELECT dolt_checkout('side');
+    ALTER TABLE t RENAME COLUMN c1 TO nocase;
+    CREATE INDEX idx_s ON t(nocase COLLATE RTRIM);
+    INSERT INTO t VALUES(3, 'c ', 'GAMMA');
+    SELECT dolt_commit('-Am', 'side rename c1 to nocase and add index');
+  }
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+    set target side
+    set branch main
+  } else {
+    set target main
+    set branch side
+  }
+  set prefix merge-dual-collate-matches-col-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT name FROM sqlite_master WHERE type='index' ORDER BY name;
+      SELECT id FROM t INDEXED BY idx_m WHERE rtrim COLLATE NOCASE = 'alpha';
+      SELECT id FROM t INDEXED BY idx_s WHERE nocase COLLATE RTRIM = 'a';
+      PRAGMA integrity_check;
+    } {idx_m idx_s 1 1 ok}
+  }
+}
+
+# 4a. One-sided expression index using function name matching a renamed column.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, f TEXT, b TEXT);
+    INSERT INTO t VALUES(1, 'Alpha', 'p');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    INSERT INTO t VALUES(2, 'Beta', 'q');
+    SELECT dolt_commit('-Am', 'main rename b');
+
+    SELECT dolt_checkout('side');
+    ALTER TABLE t RENAME COLUMN f TO lower;
+    CREATE INDEX idx_fn ON t(lower(lower));
+    INSERT INTO t VALUES(3, 'Gamma', 'r');
+    SELECT dolt_commit('-Am', 'side rename f to lower and add expr index');
+  }
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+    set target side
+    set branch main
+  } else {
+    set target main
+    set branch side
+  }
+  set prefix merge-func-lower-matches-col-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT name, sql FROM sqlite_master WHERE type='index' ORDER BY name;
+      SELECT id, lower, b2 FROM t INDEXED BY idx_fn WHERE lower(lower) = 'beta';
+      PRAGMA integrity_check;
+    } {idx_fn {CREATE INDEX idx_fn ON t(lower(lower))} 2 Beta q ok}
+  }
+}
+
+# 4b. Expression + partial index with function name matching renamed column
+# and SQL comment before '('.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, b INT);
+    INSERT INTO t VALUES(1, -10, 1);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    INSERT INTO t VALUES(2, -20, 2);
+    SELECT dolt_commit('-Am', 'main rename b');
+
+    SELECT dolt_checkout('side');
+    ALTER TABLE t RENAME COLUMN x TO abs;
+    CREATE INDEX idx_abs ON t(abs /* c */ (abs)) WHERE abs(abs) > 0;
+    INSERT INTO t VALUES(3, -30, 3);
+    SELECT dolt_commit('-Am', 'side rename x to abs and add partial expr index');
+  }
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+    set target side
+    set branch main
+  } else {
+    set target main
+    set branch side
+  }
+  set prefix merge-func-abs-partial-matches-col-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT name FROM sqlite_master WHERE type='index' ORDER BY name;
+      SELECT id, abs, b2 FROM t INDEXED BY idx_abs WHERE abs(abs) = 20 AND abs(abs) > 0;
+      PRAGMA integrity_check;
+    } {idx_abs 2 -20 2 ok}
+  }
+}
+
+finish_test

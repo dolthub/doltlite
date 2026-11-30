@@ -867,4 +867,214 @@ int mergeFilterDerivedShadowConflicts(
   return SQLITE_OK;
 }
 
+static int mergeIsIdentifierToken(const char *z, int type){
+  return type==TK_ID || (sqlite3Isalpha(*z) && type!=TK_BLOB);
+}
+
+static int mergeIdentifiersEqual(
+  const char *a, int nA,
+  const char *b, int nB,
+  int bToken
+){
+  char aQuote = 0, bQuote = 0;
+  if( nA>=2 && (*a=='"' || *a=='`' || *a=='[') ){
+    aQuote = *a=='[' ? ']' : *a;
+    a++; nA -= 2;
+  }
+  if( bToken && nB>=2 && (*b=='"' || *b=='`' || *b=='[') ){
+    bQuote = *b=='[' ? ']' : *b;
+    b++; nB -= 2;
+  }
+  while( nA>0 && nB>0 ){
+    u8 ca = (u8)*a++, cb = (u8)*b++;
+    nA--; nB--;
+    if( aQuote && aQuote!=']' && ca==aQuote && nA>0 && *a==aQuote ){
+      a++; nA--;
+    }
+    if( bQuote && bQuote!=']' && cb==bQuote && nB>0 && *b==bQuote ){
+      b++; nB--;
+    }
+    if( sqlite3UpperToLower[ca]!=sqlite3UpperToLower[cb] ) return 0;
+  }
+  return nA==0 && nB==0;
+}
+
+static int mergeNextNonTriviaType(const char *z){
+  int nextType = 0;
+  if( mergeIndexNextToken(&z, &nextType)>0 ) return nextType;
+  return 0;
+}
+
+/* Identifier scan, quoted or bare (SQLite may quote). Indexes start
+** at the column list so the index/table name cannot match; collation
+** names after COLLATE and function names before '(' are skipped. */
+int mergeSqlNamesColumn(const char *zSql, const char *zType,
+                        const char *zColumn){
+  const char *z;
+  int nCol;
+  int afterCollate = 0;
+
+  if( !zSql || !zType || !zColumn || !zColumn[0] ) return 0;
+  nCol = (int)strlen(zColumn);
+  z = zSql;
+  if( strcmp(zType, "index")==0 ){
+    while( *z ){
+      int type, nTok = sqlite3GetToken((const u8*)z, &type);
+      if( nTok<=0 ) return 0;
+      z += nTok;
+      if( type==TK_LP ) break;
+    }
+    if( !*z ) return 0;
+  }
+  while( *z ){
+    int type, nTok = sqlite3GetToken((const u8*)z, &type);
+    if( nTok<=0 ) break;
+    if( type==TK_SPACE || type==TK_COMMENT ){
+      z += nTok;
+      continue;
+    }
+    if( afterCollate ){
+      afterCollate = 0;
+      z += nTok;
+      continue;
+    }
+    if( type==TK_COLLATE ){
+      afterCollate = 1;
+      z += nTok;
+      continue;
+    }
+    if( mergeIsIdentifierToken(z, type)
+     && mergeIdentifiersEqual(z, nTok, zColumn, nCol, 0)
+     && mergeNextNonTriviaType(z + nTok)!=TK_LP ){
+      return 1;
+    }
+    z += nTok;
+  }
+  return 0;
+}
+
+int mergeTextsEqualModuloRenames(
+  const char *zAnc,
+  const char *zSide,
+  char **azPairs, int nPairs
+){
+  const char *a = zAnc;
+  const char *s = zSide;
+
+  if( !zAnc || !zSide ) return 0;
+  while( *a && *s ){
+    int aType, sType, i;
+    int nA = sqlite3GetToken((const u8*)a, &aType);
+    int nS = sqlite3GetToken((const u8*)s, &sType);
+    if( nA==nS && memcmp(a, s, nA)==0 ){
+      a += nA; s += nS;
+      continue;
+    }
+    if( !mergeIsIdentifierToken(a, aType)
+     || !mergeIsIdentifierToken(s, sType) ) return 0;
+    if( !mergeIdentifiersEqual(a, nA, s, nS, 1) ){
+      for(i=0; i+1<nPairs; i+=2){
+        if( mergeIdentifiersEqual(a, nA, azPairs[i],
+                                   (int)strlen(azPairs[i]), 0)
+         && mergeIdentifiersEqual(s, nS, azPairs[i+1],
+                                   (int)strlen(azPairs[i+1]), 0) ) break;
+      }
+      if( i+1>=nPairs ) return 0;
+    }
+    a += nA; s += nS;
+  }
+  return *a==0 && *s==0;
+}
+
+static char *mergeRewriteTokens(
+  const char *zSql,
+  int bColRewrite,
+  int bIndexHeader,
+  char **az,
+  int n
+){
+  sqlite3_str *pOut = sqlite3_str_new(0);
+  const char *z = zSql ? zSql : "";
+  int inBody = !bIndexHeader;
+  int afterCollate = 0;
+  if( !pOut ) return 0;
+  while( *z ){
+    int type, i;
+    int nTok = sqlite3GetToken((const u8*)z, &type);
+    const char *zRep = 0;
+    if( nTok<=0 ) break;
+    if( !inBody ){
+      sqlite3_str_append(pOut, z, nTok);
+      if( type==TK_LP ) inBody = 1;
+      z += nTok;
+      continue;
+    }
+    if( bColRewrite ){
+      if( type==TK_SPACE || type==TK_COMMENT ){
+        sqlite3_str_append(pOut, z, nTok);
+        z += nTok;
+        continue;
+      }
+      if( afterCollate ){
+        afterCollate = 0;
+        sqlite3_str_append(pOut, z, nTok);
+        z += nTok;
+        continue;
+      }
+      if( type==TK_COLLATE ){
+        afterCollate = 1;
+        sqlite3_str_append(pOut, z, nTok);
+        z += nTok;
+        continue;
+      }
+    }
+    if( mergeIsIdentifierToken(z, type)
+     && (!bColRewrite || mergeNextNonTriviaType(z + nTok)!=TK_LP) ){
+      for(i=0; i+1<n; i+=2){
+        if( mergeIdentifiersEqual(z, nTok, az[i+1], (int)strlen(az[i+1]), 0) ){
+          zRep = az[i];
+          break;
+        }
+      }
+    }
+    if( zRep ){
+      int newType;
+      int nNew = sqlite3GetToken((const u8*)zRep, &newType);
+      if( *z!='"' && *z!='`' && *z!='[' && newType==TK_ID
+       && (sqlite3Isalpha(*zRep) || *zRep=='_')
+       && nNew==(int)strlen(zRep) ){
+        sqlite3_str_appendall(pOut, zRep);
+      }else{
+        sqlite3_str_appendf(pOut, "\"%w\"", zRep);
+      }
+    }else{
+      sqlite3_str_append(pOut, z, nTok);
+    }
+    z += nTok;
+  }
+  return sqlite3_str_finish(pOut);
+}
+
+/* Pairs are (ancestor, side). One pass maps a post-rename dependent back. */
+char *mergeRewriteInverse(
+  const char *zSql,
+  const char *zType,
+  char **az,
+  int n
+){
+  int bIndexHeader = zType && strcmp(zType, "index")==0;
+  return mergeRewriteTokens(zSql, 1, bIndexHeader, az, n);
+}
+
+char *mergeRewriteIdent(
+  const char *zSql,
+  const char *zOld,
+  const char *zNew
+){
+  char *az[2];
+  az[0] = (char*)zNew;
+  az[1] = (char*)zOld;
+  return mergeRewriteTokens(zSql, 0, 0, az, 2);
+}
+
 #endif
