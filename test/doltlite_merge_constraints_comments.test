@@ -633,4 +633,90 @@ do_test merge-5910-unique-expr-partial-comments-disabled {
     $still_disabled
 } {1 1 {t t_wo} 1 1}
 
+# ---------------------------------------------------------------------------
+# Issue #5946: trailing -- line comment in schemaEmitKeptSegment
+# (schemaSqlWithoutChecks) must not swallow subsequent columns or options.
+# ---------------------------------------------------------------------------
+
+# 5946a: trailing -- line comment on last column before ) STRICT vs non-STRICT.
+reset_db
+execsql "
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT -- trailing comment
+  );
+  INSERT INTO t VALUES (1, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT CHECK (a < 100) -- trailing comment
+  ) STRICT;
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat check + strict');
+  SELECT dolt_checkout('main');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT CHECK (a > 0) -- trailing comment
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'main check');
+"
+
+do_test merge-5946-trailing-line-comment-before-strict {
+  execsql {BEGIN}
+  set mrc [catchsql {SELECT dolt_merge('feat')}]
+  set nsc [execsql {SELECT count(*) FROM dolt_schema_conflicts}]
+  execsql {ROLLBACK}
+  list [lindex $mrc 0] $nsc
+} {1 1}
+
+# 5946b: trailing -- line comment on a column before a following column whose
+# type/default differs between branches.
+reset_db
+execsql "
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT -- comment on a
+    ,
+    b INT
+  );
+  INSERT INTO t VALUES (1, 10, 20);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT CHECK (a < 100) -- comment on a
+    ,
+    b TEXT DEFAULT 'x'
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat check + change b');
+  SELECT dolt_checkout('main');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT CHECK (a > 0) -- comment on a
+    ,
+    b INT
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'main check');
+"
+
+do_test merge-5946-trailing-line-comment-before-changed-col {
+  execsql {BEGIN}
+  set mrc [catchsql {SELECT dolt_merge('feat')}]
+  set nsc [execsql {SELECT count(*) FROM dolt_schema_conflicts}]
+  execsql {ROLLBACK}
+  list [lindex $mrc 0] $nsc
+} {1 1}
+
 finish_test

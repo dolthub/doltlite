@@ -151,9 +151,9 @@ struct MergeLayout {
   int nAnc;
 };
 
-/* Stored record slot of a parsed column, or -1 for VIRTUAL. The INTEGER
-** PRIMARY KEY still occupies its NULL placeholder slot. */
-int mergeStoredFieldIndex(ParsedColumn *aCols, int iCol);
+/* 1 when z[0..n) ends with a -- line comment (so appending SQL without a
+** newline would comment it out). */
+int dlEndsWithLineComment(const char *z, int n);
 
 /* Side dropped a column and renamed another onto that name. *pzReused is
 ** a malloc'd copy of the reused name, or NULL when the kept rows still

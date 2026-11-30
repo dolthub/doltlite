@@ -579,8 +579,8 @@ int doltliteTablePkSignature(
   char **pzSig
 ){
   sqlite3 *tmp = 0;
-  sqlite3_stmt *pStmt = 0;
-  char *zQuery = 0;
+  Table *pTab;
+  Index *pPk;
   char *zSig = 0;
   int rc;
 
@@ -592,50 +592,36 @@ int doltliteTablePkSignature(
   rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
 
-  zQuery = sqlite3_mprintf(
-      "SELECT x.name, i.type, x.coll, x.desc "
-      "FROM pragma_index_list(%Q) AS l "
-      "JOIN pragma_index_xinfo(l.name) AS x "
-      "LEFT JOIN pragma_table_info(%Q) AS i ON i.name = x.name "
-      "WHERE l.origin='pk' AND x.key=1 ORDER BY x.seqno",
-      zTableName, zTableName);
-  if( !zQuery ){ rc = SQLITE_NOMEM; goto done; }
-  rc = sqlite3_prepare_v2(tmp, zQuery, -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
-    rc = mergePass1AppendSigRow(&zSig,
-             (const char*)sqlite3_column_text(pStmt, 0),
-             (const char*)sqlite3_column_text(pStmt, 1),
-             (const char*)sqlite3_column_text(pStmt, 2),
-             sqlite3_column_int(pStmt, 3));
-    if( rc!=SQLITE_OK ) goto done;
-  }
-  if( rc!=SQLITE_DONE ) goto done;
-  sqlite3_finalize(pStmt);
-  pStmt = 0;
-  sqlite3_free(zQuery);
-  zQuery = 0;
-
-  if( !zSig ){
-    zQuery = sqlite3_mprintf(
-        "SELECT name, type FROM pragma_table_info(%Q) WHERE pk>0 ORDER BY pk",
-        zTableName);
-    if( !zQuery ){ rc = SQLITE_NOMEM; goto done; }
-    rc = sqlite3_prepare_v2(tmp, zQuery, -1, &pStmt, 0);
-    if( rc!=SQLITE_OK ) goto done;
-    while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
-      rc = mergePass1AppendSigRow(&zSig,
-               (const char*)sqlite3_column_text(pStmt, 0),
-               (const char*)sqlite3_column_text(pStmt, 1),
-               0, 0);
-      if( rc!=SQLITE_OK ) goto done;
+  sqlite3_mutex_enter(tmp->mutex);
+  pTab = sqlite3FindTable(tmp, zTableName, "main");
+  if( pTab ){
+    pPk = sqlite3PrimaryKeyIndex(pTab);
+    if( pPk ){
+      int i;
+      for(i=0; i<pPk->nKeyCol; i++){
+        int iCol = pPk->aiColumn[i];
+        const char *zColName = (iCol>=0 && iCol<pTab->nCol)
+            ? pTab->aCol[iCol].zCnName : 0;
+        const char *zType = (iCol>=0 && iCol<pTab->nCol)
+            ? sqlite3ColumnType(&pTab->aCol[iCol], "") : 0;
+        rc = mergePass1AppendSigRow(&zSig, zColName, zType,
+                 pPk->azColl[i], pPk->aSortOrder[i] & KEYINFO_ORDER_DESC);
+        if( rc!=SQLITE_OK ) break;
+      }
+    }else{
+      int i;
+      for(i=0; i<pTab->nCol; i++){
+        if( pTab->aCol[i].colFlags & COLFLAG_PRIMKEY ){
+          rc = mergePass1AppendSigRow(&zSig, pTab->aCol[i].zCnName,
+                   sqlite3ColumnType(&pTab->aCol[i], ""), 0, 0);
+          if( rc!=SQLITE_OK ) break;
+        }
+      }
     }
   }
-  rc = rc==SQLITE_DONE ? SQLITE_OK : rc;
+  sqlite3_mutex_leave(tmp->mutex);
 
 done:
-  if( pStmt ) sqlite3_finalize(pStmt);
-  sqlite3_free(zQuery);
   if( tmp ) sqlite3_close(tmp);
   if( rc!=SQLITE_OK ){
     sqlite3_free(zSig);

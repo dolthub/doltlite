@@ -243,4 +243,81 @@ do_test verify-constraints-temp-shadow-vtab {
        $empty_dirty $empty_t $empty_u
 } {0 0 0 1 0 1 1 0}
 
+# ---------------------------------------------------------------------------
+# Issue #5936: pragma_* eponymous vtabs shadowed by TEMP or main tables/views
+# ---------------------------------------------------------------------------
+
+# 1. TEMP tables shadowing pragma_table_list and pragma_table_xinfo must not
+#    break NOT NULL or STRICT constraint detection during dolt_merge.
+foreach kind {notnull strict} {
+  do_test pragma-shadow-5936-$kind {
+    constraint_temp_shadow_setup INTEGER $kind
+    execsql {
+      CREATE TEMP TABLE pragma_table_list(x INT);
+      CREATE TEMP TABLE pragma_table_xinfo(x INT);
+      BEGIN;
+    }
+    set mrc [catchsql {SELECT dolt_merge('feature')}]
+    set vtype [execsql {SELECT violation_type, id FROM dolt_constraint_violations_t}]
+    execsql {ROLLBACK}
+    set expected [expr {$kind eq "notnull" ? [list "not null" 2] : [list "strict type" 2]}]
+    list [lindex $mrc 0] \
+        [string match {*constraint violations*} [lindex $mrc 1]] \
+        [expr {$vtype eq $expected}]
+  } {1 1 1}
+}
+
+# 2. TEMP tables shadowing pragma_foreign_key_check / pragma_foreign_key_list
+#    must not break dolt_conflicts_resolve FK violation detection.
+do_test pragma-shadow-5936-conflicts-fk {
+  reset_db
+  execsql {
+    CREATE TABLE parent(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, pid INT REFERENCES parent(id), v TEXT);
+    INSERT INTO parent VALUES(1, 'p1'), (2, 'p2');
+    INSERT INTO child VALUES(10, 1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('feat');
+    SELECT dolt_checkout('feat');
+    UPDATE child SET v='theirs' WHERE id=10;
+    SELECT dolt_commit('-Am', 'theirs');
+    SELECT dolt_checkout('main');
+    UPDATE child SET v='ours' WHERE id=10;
+    SELECT dolt_commit('-Am', 'ours');
+    CREATE TEMP TABLE pragma_foreign_key_check(x INT);
+    CREATE TEMP TABLE pragma_foreign_key_list(x INT);
+    BEGIN;
+  }
+  catchsql {SELECT dolt_merge('feat')}
+  set rrc [catchsql {SELECT dolt_conflicts_resolve('--theirs', 'child')}]
+  set v [execsql {SELECT v FROM main.child WHERE id=10}]
+  execsql {ROLLBACK}
+  list [lindex $rrc 0] $v
+} {0 theirs}
+
+# 3. Main user tables named pragma_index_list, pragma_index_xinfo,
+#    pragma_table_info, pragma_table_xinfo must not shadow pragma vtabs in
+#    scratch :memory: DBs during PK signature or default-value loading.
+foreach tname {pragma_index_list pragma_index_xinfo pragma_table_info pragma_table_xinfo} {
+  do_test pragma-shadow-5936-main-table-$tname {
+    reset_db
+    execsql "
+      CREATE TABLE ${tname}(id INT PRIMARY KEY, a INT);
+      INSERT INTO $tname VALUES(1, 10), (2, 20);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_branch('feat');
+      SELECT dolt_checkout('feat');
+      ALTER TABLE $tname ADD COLUMN b INT DEFAULT 42;
+      SELECT dolt_commit('-Am', 'add col');
+      SELECT dolt_checkout('main');
+      UPDATE $tname SET a=99 WHERE id=1;
+      SELECT dolt_commit('-Am', 'update row');
+    "
+    set res [catchsql {SELECT dolt_merge('feat')}]
+    list [lindex $res 0] [string length [lindex $res 1]] \
+        [execsql "SELECT id, a, b FROM $tname ORDER BY id"] \
+        [execsql {PRAGMA integrity_check}]
+  } {0 40 {1 99 42 2 20 42} ok}
+}
+
 finish_test

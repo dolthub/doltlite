@@ -1009,9 +1009,7 @@ int mergeColDefaultsLoad(
   rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
 
-  zQuery = sqlite3_mprintf(
-      "SELECT cid, dflt_value FROM pragma_table_xinfo(%Q) ORDER BY cid",
-      zTable);
+  zQuery = sqlite3_mprintf("PRAGMA main.table_xinfo(\"%w\")", zTable);
   if( !zQuery ){ rc = SQLITE_NOMEM; goto done; }
   rc = sqlite3_prepare_v2(tmp, zQuery, -1, &pStmt, 0);
   if( rc!=SQLITE_OK ) goto done;
@@ -1039,7 +1037,7 @@ int mergeColDefaultsLoad(
 
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
     int cid = sqlite3_column_int(pStmt, 0);
-    const char *zDflt = (const char*)sqlite3_column_text(pStmt, 1);
+    const char *zDflt = (const char*)sqlite3_column_text(pStmt, 4);
     sqlite3_stmt *pEval = 0;
     char *zEval;
     if( cid<0 || cid>=pOut->nCol ) continue;

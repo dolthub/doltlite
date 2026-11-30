@@ -18,27 +18,11 @@ static const char *strictAllowedTypeof(const char *zDecl){
 }
 
 static int tableIsStrict(sqlite3 *db, const char *zTable, int *pStrict){
-  sqlite3_stmt *pQ = 0;
-  char *zSql;
-  int rc;
-  int stepRc;
-
+  Table *pTab = sqlite3FindTable(db, zTable, "main");
   *pStrict = 0;
-  zSql = sqlite3_mprintf(
-      "SELECT strict FROM pragma_table_list WHERE schema='main' AND name=%Q",
-      zTable);
-  if( !zSql ) return SQLITE_NOMEM;
-  rc = sqlite3_prepare_v2(db, zSql, -1, &pQ, 0);
-  sqlite3_free(zSql);
-  if( rc!=SQLITE_OK ) return rc;
-  stepRc = sqlite3_step(pQ);
-  if( stepRc==SQLITE_ROW ){
-    *pStrict = sqlite3_column_int(pQ, 0);
-    rc = SQLITE_OK;
-  }else{
-    rc = stepRc==SQLITE_DONE ? SQLITE_NOTFOUND : stepRc;
-  }
-  return finishConstraintStmt(pQ, rc);
+  if( !pTab ) return SQLITE_NOTFOUND;
+  *pStrict = (pTab->tabFlags & TF_Strict) ? 1 : 0;
+  return SQLITE_OK;
 }
 
 static int loadStrictColumns(
@@ -60,19 +44,18 @@ static int loadStrictColumns(
   *pazCols = 0;
   *pazAllowed = 0;
   *pnCols = 0;
-  zSql = sqlite3_mprintf(
-      "SELECT name, type FROM pragma_table_xinfo(%Q, 'main') WHERE hidden!=1",
-      zTable);
+  zSql = sqlite3_mprintf("PRAGMA main.table_xinfo(\"%w\")", zTable);
   if( !zSql ) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(db, zSql, -1, &pQ, 0);
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ) return rc;
 
   while( (stepRc = sqlite3_step(pQ))==SQLITE_ROW ){
-    const char *zName = (const char*)sqlite3_column_text(pQ, 0);
-    const char *zType = (const char*)sqlite3_column_text(pQ, 1);
+    const char *zName = (const char*)sqlite3_column_text(pQ, 1);
+    const char *zType = (const char*)sqlite3_column_text(pQ, 2);
+    int hidden = sqlite3_column_int(pQ, 6);
     const char *zAllowed;
-    if( !zName || !zType ) continue;
+    if( !zName || !zType || hidden==1 ) continue;
     zAllowed = strictAllowedTypeof(zType);
     if( !zAllowed ) continue;
     if( n==nAlloc ){

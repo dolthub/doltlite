@@ -1439,23 +1439,39 @@ static void conflictsFreeFkCounts(ConflictsFkCount *a, int n){
   sqlite3_free(a);
 }
 
+static int conflictsAppendCheckTable(
+  char ***paz, int *pn, const char *zName
+){
+  int i;
+  char **aNew;
+  char *zCopy;
+  if( !zName ) return SQLITE_OK;
+  for(i=0; i<*pn; i++){
+    if( sqlite3_stricmp((*paz)[i], zName)==0 ) return SQLITE_OK;
+  }
+  zCopy = sqlite3_mprintf("%s", zName);
+  if( !zCopy ) return SQLITE_NOMEM;
+  aNew = sqlite3_realloc64(*paz, sizeof(char*)*(u64)(*pn + 1));
+  if( !aNew ){
+    sqlite3_free(zCopy);
+    return SQLITE_NOMEM;
+  }
+  *paz = aNew;
+  (*paz)[(*pn)++] = zCopy;
+  return SQLITE_OK;
+}
+
 static int conflictsCountFkViolations(
   sqlite3 *db,
   const char *zTable,
   ConflictsFkCount **paOut,
   int *pnOut
 ){
-  static const char *zSql =
-    "SELECT k.\"table\"||char(31)||k.parent||char(31)||k.fkid, count(*)"
-    " FROM main.sqlite_schema m, pragma_foreign_key_check(m.name,'main') k"
-    " WHERE m.type='table' AND (m.name=?1 COLLATE NOCASE OR EXISTS("
-    "   SELECT 1 FROM pragma_foreign_key_list(m.name,'main') f"
-    "   WHERE f.\"table\"=?1 COLLATE NOCASE))"
-    " GROUP BY 1";
-  sqlite3_stmt *pStmt = 0;
   ConflictsFkCount *a = 0;
+  char **azTables = 0;
   Table *pTab;
-  int n = 0, rc;
+  FKey *pFk;
+  int n = 0, nTables = 0, i, rc = SQLITE_OK;
 
   *paOut = 0;
   *pnOut = 0;
@@ -1464,21 +1480,56 @@ static int conflictsCountFkViolations(
    || (!pTab->u.tab.pFKey && !sqlite3FkReferences(pTab)) ){
     return SQLITE_OK;
   }
-  rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  sqlite3_bind_text(pStmt, 1, zTable, -1, SQLITE_STATIC);
-  while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
-    ConflictsFkCount *aNew = sqlite3_realloc64(a, sizeof(*a)*(n+1));
-    if( !aNew ){ rc = SQLITE_NOMEM; break; }
-    a = aNew;
-    a[n].zKey = sqlite3_mprintf("%s", sqlite3_column_text(pStmt, 0));
-    a[n].n = sqlite3_column_int64(pStmt, 1);
-    if( !a[n++].zKey ){ rc = SQLITE_NOMEM; break; }
+  if( pTab->u.tab.pFKey ){
+    rc = conflictsAppendCheckTable(&azTables, &nTables, pTab->zName);
   }
-  sqlite3_finalize(pStmt);
-  if( rc!=SQLITE_DONE ){
+  for(pFk = sqlite3FkReferences(pTab); rc==SQLITE_OK && pFk; pFk = pFk->pNextTo){
+    if( pFk->pFrom && IsOrdinaryTable(pFk->pFrom) ){
+      rc = conflictsAppendCheckTable(&azTables, &nTables, pFk->pFrom->zName);
+    }
+  }
+  for(i=0; rc==SQLITE_OK && i<nTables; i++){
+    sqlite3_stmt *pStmt = 0;
+    char *zPragma = sqlite3_mprintf(
+        "PRAGMA main.foreign_key_check(\"%w\")", azTables[i]);
+    if( !zPragma ){ rc = SQLITE_NOMEM; break; }
+    rc = sqlite3_prepare_v2(db, zPragma, -1, &pStmt, 0);
+    sqlite3_free(zPragma);
+    if( rc!=SQLITE_OK ) break;
+    while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+      const char *zT = (const char*)sqlite3_column_text(pStmt, 0);
+      const char *zP = (const char*)sqlite3_column_text(pStmt, 2);
+      i64 fkid = sqlite3_column_int64(pStmt, 3);
+      char *zKey = sqlite3_mprintf("%s\x1f%s\x1f%lld",
+                                   zT ? zT : "", zP ? zP : "", fkid);
+      int j, found = 0;
+      if( !zKey ){ rc = SQLITE_NOMEM; break; }
+      for(j=0; j<n; j++){
+        if( strcmp(a[j].zKey, zKey)==0 ){
+          a[j].n++;
+          sqlite3_free(zKey);
+          found = 1;
+          break;
+        }
+      }
+      if( !found ){
+        ConflictsFkCount *aNew = sqlite3_realloc64(a, sizeof(*a)*(u64)(n+1));
+        if( !aNew ){ sqlite3_free(zKey); rc = SQLITE_NOMEM; break; }
+        a = aNew;
+        a[n].zKey = zKey;
+        a[n].n = 1;
+        n++;
+      }
+    }
+    sqlite3_finalize(pStmt);
+    if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+    else if( rc==SQLITE_ROW ) rc = SQLITE_ERROR;
+  }
+  for(i=0; i<nTables; i++) sqlite3_free(azTables[i]);
+  sqlite3_free(azTables);
+  if( rc!=SQLITE_OK ){
     conflictsFreeFkCounts(a, n);
-    return rc==SQLITE_ROW ? SQLITE_ERROR : rc;
+    return rc;
   }
   *paOut = a;
   *pnOut = n;

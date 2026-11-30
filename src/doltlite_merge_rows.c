@@ -1288,18 +1288,6 @@ done:
   return rc;
 }
 
-/* Record fields skip VIRTUAL columns, so a later column's stored
-** index is the count of non-VIRTUAL columns before it, not its
-** CREATE TABLE ordinal. A VIRTUAL column has no stored value. */
-int mergeStoredFieldIndex(ParsedColumn *aCols, int iCol){
-  int i, n = 0;
-  if( iCol<0 || parsedColumnIsVirtual(&aCols[iCol]) ) return -1;
-  for(i=0; i<iCol; i++){
-    if( !parsedColumnIsVirtual(&aCols[i]) ) n++;
-  }
-  return n;
-}
-
 static int colInfoIndex(const DoltliteColInfo *ci, const char *zName){
   int i;
   if( !ci || !zName ) return -1;

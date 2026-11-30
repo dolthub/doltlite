@@ -22,17 +22,17 @@ static int loadNotNullColumns(
 
   *pazCols = 0;
   *pnCols = 0;
-  zSql = sqlite3_mprintf(
-      "SELECT name FROM pragma_table_xinfo(%Q, 'main') "
-      "WHERE \"notnull\"=1 AND hidden!=1", zTable);
+  zSql = sqlite3_mprintf("PRAGMA main.table_xinfo(\"%w\")", zTable);
   if( !zSql ) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(db, zSql, -1, &pQ, 0);
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ) return rc;
 
   while( (stepRc = sqlite3_step(pQ))==SQLITE_ROW ){
-    const char *zName = (const char*)sqlite3_column_text(pQ, 0);
-    if( !zName ) continue;
+    const char *zName = (const char*)sqlite3_column_text(pQ, 1);
+    int notNull = sqlite3_column_int(pQ, 3);
+    int hidden = sqlite3_column_int(pQ, 6);
+    if( !zName || !notNull || hidden==1 ) continue;
     if( n==nAlloc ){
       int nNew = nAlloc ? nAlloc*2 : 4;
       char **azNew = sqlite3_realloc(az, nNew*(int)sizeof(char*));
