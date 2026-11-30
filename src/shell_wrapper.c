@@ -25,16 +25,25 @@ int main(int argc, char **argv){
   pthread_t th;
   pthread_attr_t attr;
   struct ShellArgs sa;
+  int rc;
 
   sa.argc = argc;
   sa.argv = argv;
   sa.rc = 0;
 
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, 256 * 1024 * 1024);
-  pthread_create(&th, &attr, shell_thread, &sa);
-  pthread_join(th, NULL);
+  if( pthread_attr_init(&attr)!=0 ){
+    return sqlite3_shell_main(argc, argv);
+  }
+  if( pthread_attr_setstacksize(&attr, (size_t)256 * 1024 * 1024)!=0 ){
+    pthread_attr_destroy(&attr);
+    return sqlite3_shell_main(argc, argv);
+  }
+  rc = pthread_create(&th, &attr, shell_thread, &sa);
   pthread_attr_destroy(&attr);
+  if( rc!=0 ){
+    return sqlite3_shell_main(argc, argv);
+  }
+  pthread_join(th, NULL);
 
   return sa.rc;
 }
