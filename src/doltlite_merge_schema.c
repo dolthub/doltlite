@@ -1699,8 +1699,21 @@ static int schemaEmitKeptSegment(
   }
   if( *pnKept ) sqlite3_str_appendall(pOut, ",");
   (*pnKept)++;
-  if( !isConstraint ) return schemaAppendSansChecks(pOut, ts, te);
-  sqlite3_str_append(pOut, ts, (int)(te-ts));
+  {
+    int nBefore = sqlite3_str_length(pOut);
+    const char *zCur;
+    if( !isConstraint ){
+      rc = schemaAppendSansChecks(pOut, ts, te);
+      if( rc!=SQLITE_OK ) return rc;
+    }else{
+      sqlite3_str_append(pOut, ts, (int)(te-ts));
+    }
+    zCur = sqlite3_str_value(pOut);
+    if( zCur && dlEndsWithLineComment(zCur + nBefore,
+                                      sqlite3_str_length(pOut) - nBefore) ){
+      sqlite3_str_appendchar(pOut, 1, '\n');
+    }
+  }
   return SQLITE_OK;
 }
 

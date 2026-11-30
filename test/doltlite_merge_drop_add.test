@@ -111,4 +111,57 @@ foreach {column value} {{x INT} {} {x INT DEFAULT 9} 9} {
     catchsql {SELECT id,a,c,x FROM t; PRAGMA integrity_check}
   } [list 0 [list 2 2 2 $value ok]]
 }
+# ---------------------------------------------------------------------------
+# Issue #5935: WITHOUT ROWID record field mapping in drop-vs-edit pre-detection
+# ---------------------------------------------------------------------------
+foreach {tag def drop_col edit_col expect_err} {
+  wo-drop-edit-same       {a INT, b INT, k INT PRIMARY KEY}               a a 1
+  wo-drop-edit-other      {a INT, b INT, k INT PRIMARY KEY}               b a 0
+  wo-comp-drop-edit-same  {a INT, k2 INT, b INT, k1 INT, PRIMARY KEY(k1,k2)} a a 1
+  wo-comp-drop-edit-other {a INT, k2 INT, b INT, k1 INT, PRIMARY KEY(k1,k2)} b a 0
+} {
+  foreach schema_side {main feature} {
+    reset_db
+    execsql "CREATE TABLE t($def) WITHOUT ROWID"
+    if {[string match "*k1*" $def]} {
+      execsql {
+        INSERT INTO t(k1,k2,a,b) VALUES(1,10,100,200),(2,20,300,400);
+      }
+      set where_clause "k1=1 AND k2=10"
+      set order_clause "k1,k2"
+    } else {
+      execsql {
+        INSERT INTO t(k,a,b) VALUES(1,100,200),(2,300,400);
+      }
+      set where_clause "k=1"
+      set order_clause "k"
+    }
+    execsql {
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('feature');
+    }
+    execsql "SELECT dolt_checkout('$schema_side')"
+    execsql "ALTER TABLE t DROP COLUMN $drop_col"
+    execsql {SELECT dolt_commit('-Am','drop col')}
+    set edit_side [expr {$schema_side eq "main" ? "feature" : "main"}]
+    execsql "SELECT dolt_checkout('$edit_side')"
+    execsql "UPDATE t SET $edit_col=999 WHERE $where_clause"
+    execsql {
+      SELECT dolt_commit('-Am','edit col');
+      SELECT dolt_checkout('main');
+    }
+    do_test merge-5935-$tag-$schema_side {
+      set res [catchsql {SELECT dolt_merge('feature')}]
+      if {$expect_err} {
+        list [lindex $res 0] \
+            [string match "*column '$drop_col' of table 't' was dropped*" [lindex $res 1]]
+      } else {
+        list [lindex $res 0] [string length [lindex $res 1]] \
+            [execsql "SELECT $edit_col FROM t ORDER BY $order_clause"] \
+            [execsql {PRAGMA integrity_check}]
+      }
+    } [expr {$expect_err ? {1 1} : {0 40 {999 300} ok}}]
+  }
+}
+
 finish_test

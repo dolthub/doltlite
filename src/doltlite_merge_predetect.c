@@ -153,8 +153,12 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
       ParsedColumn *aAncCols = 0;
       ParsedColumn *aDropCols = 0;
       ParsedColumn *aEditCols = 0;
+      DoltliteColInfo ancCi, editCi;
+      int bLoadedCi = 0;
       int *aHeld = 0;
       int nAncCols = 0, nDropCols = 0, nEditCols = 0;
+      memset(&ancCi, 0, sizeof(ancCi));
+      memset(&editCi, 0, sizeof(editCi));
 
       if( !zTable || !c->aAncSchema[i].zType ) continue;
       if( strcmp(c->aAncSchema[i].zType, "table")!=0 ) continue;
@@ -242,7 +246,23 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
          && parsedColumnDefinitionsMatch(&aDropCols[j], &aAncCols[j]) ){
           continue;
         }
-        iField = mergeStoredFieldIndex(aAncCols, j);
+        if( !bLoadedCi ){
+          rc = mergeLoadReaderColumns(c->aAncSchema[i].zSql, zTable, &ancCi);
+          if( rc==SQLITE_OK && aEditCols ){
+            rc = mergeLoadReaderColumns(pEditSe->zSql, zTable, &editCi);
+          }
+          if( rc!=SQLITE_OK ){
+            doltliteFreeColInfo(&ancCi);
+            doltliteFreeColInfo(&editCi);
+            sqlite3_free(aHeld);
+            freeColumns(aAncCols, nAncCols);
+            freeColumns(aDropCols, nDropCols);
+            freeColumns(aEditCols, nEditCols);
+            return rc;
+          }
+          bLoadedCi = 1;
+        }
+        iField = mergeReaderRecordSlot(&ancCi, j);
         if( iField<0 ) continue;
         iEditField = iField;
         if( aEditCols ){
@@ -252,7 +272,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
           if( k<0 || !parsedColumnDefinitionsMatch(&aEditCols[k], &aAncCols[j]) ){
             continue;
           }
-          iEditField = mergeStoredFieldIndex(aEditCols, k);
+          iEditField = mergeReaderRecordSlot(&editCi, k);
           if( iEditField<0 ) continue;
         }
         rc = mergeRowEditsColumn(c->db, &pAncCat->root, &pEditCatEnt->root,
@@ -260,6 +280,8 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
                                  iField, iEditField,
                                  !c->bBranchMerge && side==1, &bEdited);
         if( rc!=SQLITE_OK ){
+          doltliteFreeColInfo(&ancCi);
+          doltliteFreeColInfo(&editCi);
           sqlite3_free(aHeld);
           freeColumns(aAncCols, nAncCols);
           freeColumns(aDropCols, nDropCols);
@@ -282,6 +304,8 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
                   aAncCols[j].zName, zTable);
             }
           }
+          doltliteFreeColInfo(&ancCi);
+          doltliteFreeColInfo(&editCi);
           sqlite3_free(aHeld);
           freeColumns(aAncCols, nAncCols);
           freeColumns(aDropCols, nDropCols);
@@ -289,6 +313,8 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
           return SQLITE_ERROR;
         }
       }
+      doltliteFreeColInfo(&ancCi);
+      doltliteFreeColInfo(&editCi);
       sqlite3_free(aHeld);
       freeColumns(aAncCols, nAncCols);
       freeColumns(aDropCols, nDropCols);

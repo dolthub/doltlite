@@ -554,27 +554,11 @@ int isRowPreExisting(
 }
 
 int tableHasRowid(sqlite3 *db, const char *zTable, int *pHasRowid){
-  sqlite3_stmt *pStmt = 0;
-  char *zQuery;
-  int rc;
-  int stepRc;
-
+  Table *pTab = sqlite3FindTable(db, zTable, "main");
   *pHasRowid = 0;
-  zQuery = sqlite3_mprintf(
-      "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=%Q",
-      zTable);
-  if( !zQuery ) return SQLITE_NOMEM;
-  rc = sqlite3_prepare_v2(db, zQuery, -1, &pStmt, 0);
-  sqlite3_free(zQuery);
-  if( rc!=SQLITE_OK ) return rc;
-  stepRc = sqlite3_step(pStmt);
-  if( stepRc==SQLITE_ROW ){
-    *pHasRowid = !sqlite3_column_int(pStmt, 0);
-    rc = SQLITE_OK;
-  }else{
-    rc = stepRc==SQLITE_DONE ? SQLITE_NOTFOUND : stepRc;
-  }
-  return finishConstraintStmt(pStmt, rc);
+  if( !pTab ) return SQLITE_NOTFOUND;
+  *pHasRowid = HasRowid(pTab) ? 1 : 0;
+  return SQLITE_OK;
 }
 
 int loadMergeRowidSql(
