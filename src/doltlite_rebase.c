@@ -3200,6 +3200,7 @@ static void doltliteRebaseInteractiveContinue(
   int rebaseActive = 1;
   int i;
   int bPlanDropped = 0;
+  int bEditPlanDropped = 0;
   int dirty = 0;
   int keepEmpty = 0;
   int bKeepTxn = 0;
@@ -3381,6 +3382,7 @@ static void doltliteRebaseInteractiveContinue(
       sqlite3_result_error_code(context, rc);
       goto abort_err_silent;
     }
+    bEditPlanDropped = 1;
     rc = rebaseCommitEditedStaged(db);
     if( rc!=SQLITE_OK ){
       (void)rebaseWritePlanRows(db, aPlan, nPlan);
@@ -3391,10 +3393,12 @@ static void doltliteRebaseInteractiveContinue(
 
   rc = rebaseHasUncommittedChanges(db, &dirty);
   if( rc!=SQLITE_OK ){
+    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
     sqlite3_result_error_code(context, rc);
     goto abort_err_silent;
   }
   if( dirty ){
+    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
     sqlite3_result_error(context,
       "cannot start a rebase with uncommitted changes", -1);
     goto abort_err_silent;
@@ -3407,7 +3411,10 @@ static void doltliteRebaseInteractiveContinue(
     sqlite3_result_error(context, "no rebase in progress", -1);
     goto abort_err_silent;
   }
-  if( rc!=SQLITE_OK ) goto abort_err;
+  if( rc!=SQLITE_OK ){
+    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
+    goto abort_err;
+  }
   bPlanDropped = 1;
 
   /* Peer may still read main.dolt_rebase; a transient lock on DROP must

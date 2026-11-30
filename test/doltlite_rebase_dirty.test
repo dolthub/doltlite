@@ -73,4 +73,73 @@ foreach mode {autocommit transaction savepoint nested} {
   }
 }
 
+# Continuing from an edit pause with a dirty working set must preserve
+# main.dolt_rebase so a subsequent --continue succeeds after cleaning up.
+foreach mode {autocommit transaction savepoint nested} {
+  foreach {change dirty repair} {
+    unstaged {UPDATE t SET v='DIRTY' WHERE id=1} {
+      UPDATE t SET v='a' WHERE id=1;
+    }
+    untracked {CREATE TABLE scratch(x INTEGER)} {
+      DROP TABLE scratch;
+    }
+    staged_and_unstaged {
+      UPDATE t SET v='staged' WHERE id=1;
+      SELECT dolt_add('t');
+      UPDATE t SET v='DIRTY' WHERE id=1;
+    } {
+      UPDATE t SET v='a' WHERE id=1;
+      SELECT dolt_reset('t');
+    }
+  } {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+      INSERT INTO t VALUES(1,'a');
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_checkout('-b','feat');
+      INSERT INTO t VALUES(2,'f1');
+      SELECT dolt_commit('-Am','feat1');
+      INSERT INTO t VALUES(3,'f2');
+      SELECT dolt_commit('-Am','feat2');
+      SELECT dolt_checkout('main');
+      INSERT INTO t VALUES(4,'m');
+      SELECT dolt_commit('-Am','mainrow');
+      SELECT dolt_checkout('feat');
+      SELECT dolt_rebase('-i','main');
+      UPDATE dolt_rebase SET action='edit' WHERE commit_message='feat1';
+    }
+    set name rebase-dirty-edit-$mode-$change
+    do_test $name-pause {
+      string match {*edit action paused*} [execsql {SELECT dolt_rebase('--continue')}]
+    } 1
+    set plan [execsql {SELECT action, commit_message FROM dolt_rebase ORDER BY rebase_order}]
+    switch $mode {
+      transaction {execsql {BEGIN}}
+      savepoint {execsql {SAVEPOINT outer}}
+      nested {execsql {BEGIN; SAVEPOINT inner}}
+    }
+    execsql $dirty
+    set autocommit [sqlite3_get_autocommit db]
+    do_test $name-reject {
+      lindex [catchsql {SELECT dolt_rebase('--continue')}] 0
+    } 1
+    do_test $name-preserved {
+      list [db one {SELECT active_branch()}] \
+           [expr {$autocommit == [sqlite3_get_autocommit db]}] \
+           [expr {$plan eq [execsql {
+             SELECT action, commit_message FROM dolt_rebase ORDER BY rebase_order
+           }]}]
+    } {dolt_rebase_feat 1 1}
+    do_test $name-retry {
+      execsql $repair
+      execsql {SELECT dolt_rebase('--continue')}
+      list [db one {SELECT active_branch()}] \
+           [execsql {SELECT id,v FROM t ORDER BY id}] \
+           [db one {SELECT count(*) FROM dolt_status}] \
+           [db one {SELECT count(*) FROM sqlite_schema WHERE name='dolt_rebase'}]
+    } {feat {1 a 2 f1 3 f2 4 m} 0 0}
+  }
+}
+
 finish_test
