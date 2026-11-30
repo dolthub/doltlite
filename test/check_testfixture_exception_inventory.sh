@@ -1,18 +1,6 @@
 #!/usr/bin/env bash
-#
-# Every gated testfixture divergence and expected crash must carry a
-# disposition. The disposition lives on the gate's own line as class=, so a gate
-# without a reason is a parse error on that line rather than a set difference
-# against a second list that has to be kept in step.
-#
-# Keyed per gate, not per suite. A suite-level label blankets every assertion in
-# the file (incrvacuum alone gates 1000), and real bugs have hidden behind a
-# plausible suite-level "intentional" before (#1155, #1156, #1157), so
-# recategorising one assertion has to be expressible.
-#
-# Issue references are validated for shape only, which is all this can do
-# offline; check_testfixture_inventory_issues_alive.sh resolves them on a
-# schedule.
+# Each divergence or crash carries its own disposition. A suite-level class
+# can hide engine gaps. The scheduled check resolves issue references.
 
 set -euo pipefail
 

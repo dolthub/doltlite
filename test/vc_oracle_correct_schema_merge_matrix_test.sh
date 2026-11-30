@@ -13,11 +13,8 @@ trap "rm -rf $TMPROOT" EXIT
 pass=0; fail=0; gaps=0; corrupt=0; differs=0; skipped=0; FAILED_NAMES=""; GAP_NAMES=""; CORRUPT_NAMES=""; DIFFER_NAMES=""; SKIP_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
-# Refuse while Dolt merges. A pair that starts merging fails here.
-# Triggers follow their table through renames and drops by decree, a
-# deliberate divergence from Dolt, which keeps an orphaned trigger that
-# errors introspection and rebinds by name (dolthub/dolt#11588). Those
-# pairs skip as not-comparable: Dolt cannot read its own result back.
+# Dolt can leave an orphaned trigger after a rename or drop. Those cases are
+# incomparable because Dolt cannot introspect the result.
 REFUSE_WHERE_DOLT_MERGES="
 "
 
@@ -25,9 +22,8 @@ REFUSE_WHERE_DOLT_MERGES="
 MERGE_WHERE_DOLT_REFUSES="
 "
 
-# Merge while Dolt conflicts, by decree: a pure table rename is a rename,
-# not a drop plus a create, so the other side's changes compose with it.
-# Dolt cannot tell the two apart (dolthub/dolt#2016-class) and conflicts.
+# A pure table rename composes with the other side’s edits in DoltLite.
+# Dolt treats it as a drop and create and reports a conflict.
 MERGE_WHERE_DOLT_CONFLICTS_BY_DECREE="
 add_d:ren_tbl:a table rename composes with the other side, where Dolt sees a drop and conflicts
 bidx:drop_b:ren_tbl:a table rename composes with the other side, where Dolt sees a drop and conflicts
@@ -203,11 +199,8 @@ dt_state() {
       FROM information_schema.statistics WHERE table_name='$tbl' AND index_name<>'PRIMARY'
       GROUP BY index_name ORDER BY index_name) q;" 2>/dev/null | tail -n +2 | tr -d '"')
   echo "idx=$idx"
-  # Triggers come from SHOW TRIGGERS, not information_schema.triggers: that
-  # view resolves the trigger body and fails outright once a rename has left it
-  # naming a column that is gone (dolthub/dolt#11587), which took five
-  # comparable cases out of the suite. SHOW TRIGGERS returns the stored
-  # definition without resolving it. The unreadable guard stays as a backstop.
+  # SHOW TRIGGERS returns stored definitions. information_schema.triggers
+  # resolves them and can fail when a column was renamed.
   dep_trg=$(cd "$repo" && "$DOLT" sql -r csv -q "SHOW TRIGGERS;" 2>&1)
   case "$(printf '%s' "$dep_trg" | tr 'A-Z' 'a-z')" in
     *error*|*"table not found"*|*malformed*) dep=UNREADABLE;;

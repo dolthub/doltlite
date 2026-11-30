@@ -736,7 +736,6 @@ SRC = \
   $(TOP)/src/whereInt.h \
   $(TOP)/src/window.c
 
-# Prolly tree engine source files
 SRC += \
   $(TOP)/src/prolly_hash.c \
   $(TOP)/src/prolly_hash.h \
@@ -1010,7 +1009,6 @@ HDR = \
    $(TOP)/src/vxworks.h \
    $(TOP)/src/whereInt.h \
    sqlite_cfg.h
-# Prolly tree engine headers
 HDR += \
    $(TOP)/src/doltlite_catalog_types.h \
    $(TOP)/src/doltlite_remote.h \
@@ -1344,7 +1342,6 @@ btmutex.o:	$(TOP)/src/btmutex.c $(DEPS_OBJ_COMMON)
 btree.o:	$(TOP)/src/btree.c $(DEPS_OBJ_COMMON) $(TOP)/src/pager.h
 	$(T.cc.sqlite) -c $(TOP)/src/btree.c
 
-# Prolly tree engine compilation rules
 prolly_hash.o:	$(TOP)/src/prolly_hash.c $(DEPS_OBJ_COMMON) \
 		$(TOP)/ext/blake3/blake3.h
 	$(T.cc.sqlite) -I$(TOP)/ext/blake3 -c $(TOP)/src/prolly_hash.c
@@ -2414,7 +2411,6 @@ TESTFIXTURE_FLAGS += -DSQLITE_STATIC_RANDOMJSON
 TESTFIXTURE_FLAGS += -DSQLITE_STRICT_SUBTYPE=1
 
 ifeq ($(DOLTLITE_PROLLY),1)
-  # Filter out files replaced by prolly engine from test sources
   TESTSRC2_FILTERED = $(filter-out %/btree.c %/pager.c %/wal.c %/backup.c,$(TESTSRC2))
   TESTFIXTURE_SRC0 = $(TESTSRC2_FILTERED) $(libsqlite3.LIB)
 else
@@ -2850,17 +2846,7 @@ crash_recovery_test_sqlite_test$(T.exe): $(T.tcl.env.sh) has_tclsh85 $(TOP)/test
 		-L/usr/local/lib -L/opt/homebrew/lib \
 		-lz -lpthread -lm
 
-#
-# Doltlite orphan C tests
-#
-# These adversarial C tests live under test/ but were historically not built
-# or run by any CI job. They link directly against libdoltlite.a and call into
-# the SQLite C API. See test/run_c_tests.sh for the deterministic coverage and
-# specialized stress split.
-#
-# All of these share a simple compile recipe: link against the static
-# libdoltlite.a, with -lz/-lpthread/-lm.
-#
+# These C probes link directly against libdoltlite.a.
 DOLTLITE_C_TESTS = \
 	ancestor_test$(T.exe) \
 	sql_transaction_test$(T.exe) \
@@ -3295,9 +3281,6 @@ libdoltlite$(T.dll):	$(LIBOBJS0) $(libdoltlite.exports.file) $(libdoltlite.deffi
 doltlite-lib: libdoltlite$(T.lib) libdoltlite$(T.dll) doltlite.h
 all: doltlite-lib
 
-#
-# doltlite-remotesrv: standalone HTTP server for serving doltlite databases.
-#
 doltlite-remotesrv$(T.exe):	$(TOP)/src/remotesrv_main.c \
 		$(TOP)/src/doltlite_parse.h $(LIBOBJS0)
 	$(T.link) -o $@ $(TOP)/src/remotesrv_main.c $(LIBOBJS0) \

@@ -6,8 +6,6 @@
 #    May you do good and not evil.
 #    May you find forgiveness for yourself and forgive others.
 #    May you share freely, never taking more than you give.
-#
-#***********************************************************************
 
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -91,7 +89,7 @@ do_execsql_test doltlite_identifier_case-4.3 {
   ROLLBACK;
 } {1 0 20}
 
-# Regression test for #5903: case-insensitive sqlite_master lookup preserves
+# Case-insensitive sqlite_master lookup preserves
 # VIRTUAL generated column evaluation when queried with different casing.
 reset_db
 

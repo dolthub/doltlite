@@ -1,12 +1,4 @@
 #!/bin/bash
-#
-# Stage the dolthub/doltlite-php Composer package into an output directory.
-# Copies this directory's composer.json/src/README alongside the shared
-# library `make doltlite-lib` produced (placed under lib/<os>-<arch>/ where
-# src/Lib.php resolves it), stamps the version, and drops in the repo LICENSE.
-#
-# Usage: assemble.sh <version> <out_dir> <build_dir>
-#        assemble.sh <version> <out_dir> --release-assets <artifact_dir>
 
 set -euo pipefail
 

@@ -1373,7 +1373,6 @@ int chunkStoreAdoptDiskState(ChunkStore *cs){
   int wasPinned;
   if( cs->isMemory || cs->isBuffer ) return SQLITE_OK;
   if( cs->movedReadOnly ) return SQLITE_READONLY;
-  /* Only the outermost lock holder reloads. */
   if( cs->lockDepth != 1 + cs->nOuterLockHold ) return SQLITE_OK;
   if( cs->staging.nRecentUncommitted>0 ) return SQLITE_BUSY_SNAPSHOT;
   /* Same sealed tail and no local ref edit: nothing to adopt. */

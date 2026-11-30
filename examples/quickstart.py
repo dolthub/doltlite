@@ -33,7 +33,6 @@ def main():
     db = sqlite3.connect(DB_PATH)
     cur = db.cursor()
 
-    # ---- 1. Create schema and first commit ----
     print("== Create schema and first commit ==\n")
     cur.executescript("""
         CREATE TABLE employees(
@@ -53,7 +52,6 @@ def main():
         print(f"  {row[1]} ({row[0][:12]}...)")
     print()
 
-    # ---- 2. Create a branch and make changes ----
     print("== Branch and modify ==\n")
     cur.execute("SELECT dolt_branch('feature')")
     cur.execute("SELECT dolt_checkout('feature')")
@@ -65,7 +63,6 @@ def main():
     cur.execute("SELECT dolt_commit('-A', '-m', 'Rename Tim, add Daylon')")
     print(f"  commit: {cur.fetchone()[0]}\n")
 
-    # ---- 3. Point-in-time query ----
     print("== Point-in-time query (main vs feature) ==\n")
 
     print("Employees on feature (current branch):")
@@ -78,7 +75,6 @@ def main():
         print(f"  {row[0]}: {row[1]} {row[2]}")
     print()
 
-    # ---- 4. Merge ----
     print("== Merge feature into main ==\n")
     cur.execute("SELECT dolt_checkout('main')")
     cur.execute("SELECT dolt_merge('feature')")
@@ -88,7 +84,6 @@ def main():
         print(f"  {row[0]}: {row[1]} {row[2]}")
     print()
 
-    # ---- 5. Audit log ----
     print("== Audit log: all changes to employees ==\n")
     for row in cur.execute(
         "SELECT diff_type, to_id, to_first_name, to_last_name FROM dolt_diff_employees"
@@ -96,13 +91,11 @@ def main():
         print(f"  {row[0]:10s} id={row[1]} {row[2]} {row[3]}")
     print()
 
-    # ---- 6. Commit log ----
     print("== Full commit log ==\n")
     for row in cur.execute("SELECT commit_hash, message FROM dolt_log"):
         print(f"  {row[0][:12]}... {row[1]}")
     print()
 
-    # ---- 7. Tag ----
     print("== Tag current state ==\n")
     cur.execute("SELECT dolt_tag('v1.0')")
     for row in cur.execute("SELECT tag_name, tag_hash FROM dolt_tags"):

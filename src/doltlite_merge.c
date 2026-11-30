@@ -1060,13 +1060,9 @@ static int recordMergeConflicts(
   return doltliteSetSessionConflictsCatalog(db, &conflictsHash);
 }
 
-/* An index one branch created over a column only it added cannot be
-** adopted with the table: the table's text gains that column from a
-** replayed ADD COLUMN, after the merged schema has loaded. Take the index
-** out of that branch's arrays so the merge never sees it, and queue its
-** CREATE INDEX to run once the columns exist. An index that also names a
-** column the other branch renamed or dropped, or sits on a table whose
-** rename is replayed, stays put and the pass-1 check refuses it. */
+/* Defer indexes over newly added columns until replayed ADD COLUMN runs.
+** Pass 1 still checks indexes affected by other-side column changes
+** or a replayed table rename. */
 static int mergePreLiftIndexOverAddedColumn(
   struct TableEntry *aOurs, int *pnOurs,
   struct TableEntry *aTheirs, int *pnTheirs,

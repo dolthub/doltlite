@@ -1,7 +1,3 @@
-// Package-level smoke test for the doltlite crate. Runs from a consumer
-// project against the packaged crate, covering the surface end to end: the
-// bundled engine, every value type, error paths, and a version-control round
-// trip (commit, branch, checkout, merge, dolt_log reads).
 
 use doltlite::{Connection, OpenFlags, Value};
 
@@ -185,7 +181,6 @@ fn main() -> std::process::ExitCode {
         ),
     }
 
-    // Version control is plain SQL on the same connection.
     let commit = db
         .query_row("SELECT dolt_commit('-A', '-m', 'first commit')", &[])
         .expect("commit")

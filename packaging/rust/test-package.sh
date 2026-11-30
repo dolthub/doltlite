@@ -1,13 +1,4 @@
 #!/bin/bash
-#
-# Package-level smoke test for the doltlite crate. Stages the crate, packages
-# it the way `cargo publish` would (honoring the manifest's include list),
-# extracts that package, and builds the smoke test against the extracted copy.
-# This exercises the real published payload -- notably whether the vendored
-# amalgamation is actually included -- not just the working tree.
-#
-# Usage: test-package.sh [build_dir]
-#        test-package.sh --staged <version> <crate_dir>
 
 set -euo pipefail
 

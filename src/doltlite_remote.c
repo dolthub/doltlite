@@ -221,11 +221,8 @@ static int remoteValidateGraphEx(
   return rc;
 }
 
-/* Hashes whose closure the store already holds complete: every chunk under
-** the anchors' trees, without their commit history. Every installed ref was
-** validated or built locally, and gc keeps what refs reach, so a transferred
-** graph only needs reading where it differs. Leaves are named by their
-** level-1 parents, so the build reads about one chunk in a node's fanout. */
+/* Installed refs keep their validated graphs live through GC. Read only
+** new parts of the transferred graph and use level-1 parents to name leaves. */
 static int remoteBuildTrustedSet(
   ChunkStore *pStore,
   const ProllyHash *aAnchors,
@@ -1024,10 +1021,8 @@ static int localEnsureLocked(LocalAsRemote *p){
   return SQLITE_OK;
 }
 
-/* Commit staged chunks. The commit takes the graph lock, adopts the peer's
-** refs (a pinned snapshot and this handle's uncommitted ref edits included),
-** and drops the lock before returning. A caller that already holds the lock
-** keeps it; their own commit publishes the batch. */
+/* The commit adopts peer refs under the graph lock. A caller already
+** holding the lock publishes the batch in its own commit. */
 static int localFlushChunks(LocalAsRemote *p){
   ChunkStore *cs;
   int rc;
@@ -1796,7 +1791,6 @@ static int remoteValidateScopedRefsUpdate(
     goto done;
   }
 
-  /* Every other current branch must survive unchanged (name, commit, working set). */
   for(i=0; i<nCur; i++){
     if( strcmp(aCur[i].zName, zRef)==0 ) continue;
     for(j=0; j<nInc; j++){
@@ -1810,7 +1804,6 @@ static int remoteValidateScopedRefsUpdate(
     }
   }
 
-  /* Push may not introduce any branch other than the declared one. */
   for(j=0; j<nInc; j++){
     if( strcmp(aInc[j].zName, zRef)==0 ) continue;
     for(i=0; i<nCur; i++){
@@ -1822,7 +1815,6 @@ static int remoteValidateScopedRefsUpdate(
     }
   }
 
-  /* Tags, remotes, and tracking are immutable over push. */
   if( !scopedTagsMatch(aCurTag, nCurTag, aIncTag, nIncTag)
    || !scopedRemotesMatch(aCurRem, nCurRem, aIncRem, nIncRem)
    || !scopedTrackingMatch(aCurTrk, nCurTrk, aIncTrk, nIncTrk)

@@ -1,7 +1,3 @@
-# Regression tests for SQL comment handling in merge constraint DDL rewriting
-# and merge SQL execution (GitHub issues #5862, #5863, #5896, #5897, #5909,
-# #5910).
-
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
 
@@ -20,9 +16,7 @@ proc verify_reopen {expected_rows} {
   return "ok"
 }
 
-# ---------------------------------------------------------------------------
-# Issue #5862: dlCutCheck when a SQL comment precedes a dropped CHECK
-# ---------------------------------------------------------------------------
+# A leading SQL comment must survive removal of a CHECK.
 
 foreach {tag comment} {
   line-comment  "-- check comment\n  "
@@ -60,9 +54,7 @@ foreach {tag comment} {
   } {40 0 ok {id a b2} {1 5 10 2 -5 20}}
 }
 
-# ---------------------------------------------------------------------------
-# Issue #5862: dlCutRaw when a SQL comment precedes an edited named CHECK
-# ---------------------------------------------------------------------------
+# A named CHECK edit must preserve the preceding SQL comment.
 
 foreach {tag comment} {
   line-comment  "-- named check comment\n  "
@@ -107,9 +99,7 @@ foreach {tag comment} {
   } {40 0 ok 1 1 {1 20 10 2 15 2}}
 }
 
-# ---------------------------------------------------------------------------
-# Issue #5862: dlCutRaw when a SQL comment precedes a dropped FOREIGN KEY
-# ---------------------------------------------------------------------------
+# Dropping a foreign key must preserve the preceding SQL comment.
 
 foreach {tag comment} {
   line-comment  "-- fk comment\n  "
@@ -191,9 +181,7 @@ do_test merge-5862-drop-second-fk-line-comment {
     [execsql {SELECT "from" FROM pragma_foreign_key_list('t') ORDER BY 1}]
 } {40 0 ok a}
 
-# ---------------------------------------------------------------------------
-# Issue #5863: dlRewriteColumns when columns end with -- line comments
-# ---------------------------------------------------------------------------
+# Keep the newline after a line comment when rewriting a column.
 
 reset_db
 execsql "
@@ -244,9 +232,7 @@ do_test merge-5863-rewrite-columns-line-comments {
     [execsql {INSERT INTO t (id, b) VALUES (2, 20); SELECT id, a, b FROM t ORDER BY id}]
 } {40 0 ok 1 1 {1 5 10 2 7 20}}
 
-# ---------------------------------------------------------------------------
-# Issue #5863: dlNeutralSql when table constraints (kind==2) end with -- comment
-# ---------------------------------------------------------------------------
+# Keep the newline after a line comment on a table constraint.
 
 reset_db
 execsql "
@@ -305,9 +291,6 @@ do_test merge-5863-neutral-sql-unique-line-comments {
     [execsql {INSERT INTO t VALUES (2, 11, 21); SELECT * FROM t ORDER BY id}]
 } {40 0 ok 1 1 {1 10 20 2 11 21}}
 
-# ---------------------------------------------------------------------------
-# Issue #5863: block comments at end of pieces remain valid without corruption
-# ---------------------------------------------------------------------------
 
 reset_db
 execsql "
@@ -349,9 +332,7 @@ do_test merge-5863-rewrite-columns-block-comments {
     [execsql {INSERT INTO t (id, b) VALUES (2, 20); SELECT id, a, b FROM t ORDER BY id}]
 } {40 0 ok {1 5 10 2 9 20}}
 
-# ---------------------------------------------------------------------------
-# Issue #5896: dlMergeColumnChecks when other branch's column ends with --
-# ---------------------------------------------------------------------------
+# Keep the newline when bringing in a column with a trailing line comment.
 
 reset_db
 execsql "
@@ -400,9 +381,7 @@ do_test merge-5896-merge-column-checks-trailing-line-comment {
     [execsql {INSERT INTO t (id, b) VALUES (2, 20); SELECT id, a, b FROM t ORDER BY id}]
 } {40 0 ok 1 1 1 1 {1 5 10 2 7 20}}
 
-# ---------------------------------------------------------------------------
-# Issue #5897: dlSpliceChecks when spliced/deferred table-level FK ends with --
-# ---------------------------------------------------------------------------
+# Keep the newline after a line comment on a deferred foreign key.
 
 reset_db
 execsql "
@@ -491,9 +470,6 @@ do_test merge-5897-splice-two-fks-trailing-line-comments {
     [lindex $bad_b 0]
 } {40 0 ok {a b} 1 1}
 
-# ---------------------------------------------------------------------------
-# Issue #5909: mergeQualifyCreateIndexMain skips comments in CREATE INDEX
-# ---------------------------------------------------------------------------
 
 reset_db
 execsql "
@@ -528,9 +504,6 @@ do_test merge-5909-qualify-create-index-with-comments-and-temp-shadow {
     [verify_reopen {1 10 20 3}]
 } {40 0 {idx_a idx_b} {} ok}
 
-# ---------------------------------------------------------------------------
-# Issue #5910: merge / verify_constraints with ENABLE_COMMENTS = 0
-# ---------------------------------------------------------------------------
 
 # 5910a: ADD COLUMN and deferred CREATE INDEX containing SQL comments
 reset_db

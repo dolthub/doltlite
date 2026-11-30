@@ -1355,14 +1355,8 @@ static void codeDeferredSeek(
 }
 
 #ifdef DOLTLITE_PROLLY
-/*
-** A rowid table clustered by its primary key, scanned through one of its
-** indexes, seeks the table row only when a column needs it, as
-** codeDeferredSeek() does for the rowid table it replaces; a read-only scan
-** that filters most index entries then skips most of those seeks. Explicit
-** WITHOUT ROWID tables keep SQLite's eager seek. P4 lists the index record
-** slot of each primary-key column.
-*/
+/* Secondary scans on clustered rowid tables can defer table seeks.
+** P4 maps each primary-key column to its index record slot. */
 static int codeDeferredPkSeek(
   WhereInfo *pWInfo,
   Index *pIdx,

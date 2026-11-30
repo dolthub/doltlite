@@ -64,7 +64,7 @@ echo "truncated here"
 exit 0
 SH
 
-# The #2865 shape: set -u, no set -e, arithmetic over non-numeric engine output.
+# With set -u and no set -e, arithmetic on nonnumeric engine output can abort a suite with status zero.
 cat > "$tmp/dies_midway.sh" <<'SH'
 set -u
 fail=0

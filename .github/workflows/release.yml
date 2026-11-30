@@ -9,7 +9,6 @@ permissions:
   contents: write
 
 jobs:
-  # ── Source artifacts (run once on Linux) ──────────────────
   source:
     runs-on: ubuntu-latest
     env:
@@ -124,7 +123,6 @@ jobs:
           doltlite-autoconf-*.tar.gz
           doltlite-wasm-*.zip
 
-  # ── Binary builds (per-platform) ─────────────────────────
   build:
     strategy:
       fail-fast: false
@@ -478,7 +476,6 @@ jobs:
     - name: Frozen storage format contract
       run: bash test/storage_format_contract_test.sh build/doltlite
 
-  # ── Create GitHub release ─────────────────────────────────
   release:
     if: github.event_name != 'workflow_dispatch'
     needs: [source, build, package-smoke-deb, compat]
@@ -1022,7 +1019,6 @@ jobs:
           fi
         fi
 
-  # ── Publish the .NET NuGet package ───────────────────────
   nuget-package:
     if: github.event_name != 'workflow_dispatch'
     needs: release
@@ -1116,7 +1112,6 @@ jobs:
         cd dist/rust
         cargo publish --allow-dirty --locked
 
-  # ── Publish the WASM npm package ──────────────────────────
   wasm-npm-candidate:
     runs-on: ubuntu-24.04
     permissions:
@@ -1243,7 +1238,6 @@ jobs:
           npm publish --access public "$tarball"
         fi
 
-  # ── Build the Swift XCFramework ──────────────────────────
   swift-xcframework:
     uses: ./.github/workflows/swift-xcframework.yml
     with:

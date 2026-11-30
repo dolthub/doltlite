@@ -341,7 +341,7 @@ run_test_error_match "table_schema_conflict_still_refused" \
 SELECT dolt_conflicts_resolve('--theirs','t');" \
   "Unable to automatically resolve schema conflicts" "$DBV"
 
-# Repeated 'dolt_schemas' arguments must expand at most once (issue #5797).
+# Repeated 'dolt_schemas' arguments must expand at most once.
 MULTI_BASE="CREATE TABLE log(x);
 CREATE VIEW v1 AS SELECT id FROM t;
 CREATE VIEW v2 AS SELECT v FROM t;
@@ -445,7 +445,7 @@ SELECT dolt_conflicts_resolve('--theirs','parent');
 ROLLBACK;" \
   "resolving conflicts for table parent created foreign key violations" "$DBFK2"
 
-# Regression (#5854): resolving a trigger conflict while a TEMP TABLE shadows
+# Resolving a trigger conflict while a TEMP TABLE shadows
 # the target table must recreate the trigger in main, not temp.
 DBTR=/tmp/test_conf_trig_shadow_$$.db; rm -f "$DBTR"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);

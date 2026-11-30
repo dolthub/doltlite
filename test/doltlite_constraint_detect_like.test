@@ -41,7 +41,6 @@ foreach {label nnSql} {
   execsql ROLLBACK
 }
 
-# 2. CREATE UNIQUE INDEX with extra whitespace / newline
 foreach {label idxSql} {
   spaces  "CREATE  UNIQUE INDEX iu ON t(v)"
   newline "CREATE\nUNIQUE\tINDEX iu ON t(v)"

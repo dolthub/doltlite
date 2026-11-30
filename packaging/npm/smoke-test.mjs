@@ -1,10 +1,3 @@
-// Smoke test for the installed @dolthub/doltlite-wasm package.
-//
-// Run from a directory where the package has been `npm install`ed. Resolves the
-// Node entry and the wasm binary through the package's exports map (so a broken
-// "exports" subpath or a file missing from "files" fails here), instantiates
-// the module, and exercises a real dolt_commit -> dolt_log round-trip to prove
-// the dolt_* functions are registered in the published artifact.
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
@@ -46,7 +39,6 @@ try {
   db.exec("insert into t values(1, 'a')");
   db.exec("select dolt_commit('-A', '-m', 'c1')");
 
-  // Initial commit plus c1 => 2 rows in dolt_log, matching the native smoke test.
   const commits = db.selectValue('select count(*) from dolt_log');
   if (commits !== 2) fail(`expected 2 commits in dolt_log, got ${commits}`);
 

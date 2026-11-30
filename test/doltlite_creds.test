@@ -54,7 +54,7 @@ do_test 7.1 {
   {1 {credential scope must be 'session'}} \
   $second]
 
-# Regression test for #5872: OOM in sqlite3_value_text(argv[1]) on
+# OOM in sqlite3_value_text(argv[1]) on
 # dolt_creds_use(key, 'session') must return SQLITE_NOMEM and never
 # fall through to overwrite the global creds config file.
 if {[info commands sqlite3_memdebug_fail] ne ""} {

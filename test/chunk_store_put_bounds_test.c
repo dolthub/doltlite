@@ -685,9 +685,7 @@ static void testVerifyStoredHitsSwept(void){
   remove(zLock);
 }
 
-/* Minimal VFS wrapper for #5904: arms SQLITE_FCNTL_HAS_MOVED right after
-** csReloadFromDisk reopens the main DB file so csFileHasMovedNoFault fires
-** immediately after chunkStoreLockAndRefresh reloads disk refs. */
+/* Arm HAS_MOVED on reopen to fail the commit after it reloads refs. */
 typedef struct MovedVfsFile MovedVfsFile;
 struct MovedVfsFile {
   sqlite3_file base;
@@ -792,10 +790,7 @@ static int movedFullPathname(sqlite3_vfs *pVfs, const char *zName, int nOut, cha
   return gRealVfs->xFullPathname(gRealVfs, zName, nOut, zOut);
 }
 
-/* Regression test for #5904: when preserveRefs is true and
-** chunkStoreLockAndRefresh reloads disk refs before csFileHasMovedNoFault
-** fails the commit, csCommitWithBusyHandler must free the reloaded ref
-** allocations and restore cs->refs.committedRefsHash to baseRefsHash. */
+/* A failed commit after a peer ref refresh must restore the original ref basis. */
 static void testCommitMovedRestoresCommittedRefsHash(void){
   ChunkStore cs1, cs2;
   ProllyHash h1, h2, h3, baseRefsHash, localRefsHash;
@@ -894,8 +889,7 @@ static void testCommitMovedRestoresCommittedRefsHash(void){
   remove(zLock);
 }
 
-/* Regression test for #5905: csIncrementalTailRefresh must clear
-** bTailTrusted and nTailStreak after replaying peer WAL commits. */
+/* Replaying peer WAL commits invalidates the cached tail proof. */
 static void testIncrementalTailRefreshClearsTailTrust(void){
   ChunkStore cs1, cs2;
   ProllyHash h1, h2;
@@ -943,9 +937,7 @@ static int alwaysRefuseWriteGate(void *pArg){
   return 1;
 }
 
-/* Regression test for #5906: csDrainPendingToWal must check
-** chunkStoreWriteRefused(cs) (honoring movedReadOnly and xWriteGate),
-** not just cs->readOnly. */
+/* WAL drain must honor the moved-file and write-gate checks. */
 static void testDrainPendingRespectsWriteRefused(void){
   ChunkStore cs;
   ProllyHash hInit, hBig1, hBig2;
@@ -1008,8 +1000,7 @@ static void testDrainPendingRespectsWriteRefused(void){
   remove(zLock);
 }
 
-/* Regression test for #5916: gcSweep must reset iFailedTailEnd,
-** iFailedRootOff, bTailTrusted, and nTailStreak after replacing the file. */
+/* GC replaces the file and invalidates the cached tail proof. */
 static void testGcSweepResetsTailAndFailedRootState(void){
   sqlite3 *db = 0;
   ChunkStore *cs = 0;
@@ -1056,9 +1047,7 @@ static void testGcSweepResetsTailAndFailedRootState(void){
   remove(zLock);
 }
 
-/* Regression test for #5917: csRefreshIfChanged must preserve
-** adoptReplacement and movedReadOnly when csReloadFromDisk fails with
-** SQLITE_NOMEM, and clear them only after a successful reload. */
+/* A failed reload must preserve the pending replacement and write refusal. */
 static void testAdoptReplacementPreservedOnReloadNomem(void){
   ChunkStore cs;
   ProllyHash h1;
@@ -1102,11 +1091,8 @@ static void testAdoptReplacementPreservedOnReloadNomem(void){
   remove(zLock);
 }
 
-/* Regression test for #5937: when snapshotPinned is set and lockDepth == 0,
-** csCommitWithBusyHandler detaches local refs before chunkStoreLockAndRefresh,
-** which skips reloading disk refs. If a peer advanced disk refs,
-** csRestoreOrMergeLocalRefs must return SQLITE_BUSY_SNAPSHOT and reinstate
-** all local branches/refs rather than merging onto an empty cs->refs. */
+/* A pinned snapshot can skip the refs reload. A peer advance must then
+** reject the commit and restore the detached refs. */
 static void testPinnedSnapshotPreserveRefsBusySnapshot(void){
   ChunkStore cs1, cs2;
   ProllyHash hMain, hKeep, hPeer, hLocal, baseRefsHash, gotHash;
@@ -1198,8 +1184,6 @@ static void testPinnedSnapshotPreserveRefsBusySnapshot(void){
 }
 
 #ifndef _WIN32
-/* Regression test for #5957: csCommitResolveAppendPoint must reject a
-** deferred 0-byte file that has multiple hard links with SQLITE_READONLY. */
 static void testZeroByteHardLinkSmallCommitReadOnly(void){
   ChunkStore cs;
   ProllyHash h1;
@@ -1375,8 +1359,6 @@ static int spyCurrentTime(sqlite3_vfs *pVfs, double *prNow){
   return gSpyParentVfs->xCurrentTime(gSpyParentVfs, prNow);
 }
 
-/* Regression test for #5958: csReloadFromDisk must propagate cs->noReadLock
-** so a mode=ro&nolock=1 connection does not acquire a POSIX SHARED lock. */
 static void testNoReadLockPreservedAcrossReload(void){
   sqlite3_vfs spyVfs;
   sqlite3 *dbWriter = 0;

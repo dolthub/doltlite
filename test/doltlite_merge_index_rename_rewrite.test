@@ -1,10 +1,7 @@
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
 
-# Regression tests for #5864:
-# mergeRewriteInverse must not rewrite index names, table names,
-# collation names after COLLATE, or function names followed by '('
-# when normalizing a one-sided index across column renames.
+# Rename normalization rewrites column references only.
 
 # 1. One-sided index whose index name matches a renamed column name.
 foreach direction {forward reverse} {

@@ -947,7 +947,6 @@ static void test_save_cursor_deferred_merged_seek(void){
   sqlite3_finalize(st);
   execSql(db, "ROLLBACK");
 
-  /* Case 2: delete-masked first row on forward scan. */
   execSql(db, "CREATE TABLE t1f(id INTEGER PRIMARY KEY, v INT)");
   execSql(db, "INSERT INTO t1f VALUES(3, 30),(5, 50)");
   rc = sqlite3_prepare_v2(db,

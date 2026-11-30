@@ -1,7 +1,3 @@
-// Package-level smoke test for doltlite-driver. Runs from a consumer module
-// against the staged package, covering the driver surface end to end: every
-// value type, transactions, error paths, and a version-control round trip
-// (commit, branch, checkout, merge, dolt_log reads).
 package main
 
 import (
@@ -159,7 +155,6 @@ func main() {
 	_, err = db.Exec(`DELETE FROM m; DELETE FROM m WHERE pk = ?`, 1, 2)
 	check("multi-statement exec with extra args errors", err != nil, true)
 
-	// Transactions.
 	tx, err := db.Begin()
 	must(err)
 	_, err = tx.Exec(`INSERT INTO t(pk, s) VALUES (?, ?)`, 4, "rolled back")
@@ -177,7 +172,6 @@ func main() {
 	must(db.QueryRow(`SELECT count(*) FROM t WHERE pk = 5`).Scan(&c))
 	check("commit persists", c, 1)
 
-	// Version control is plain SQL on the same connection.
 	var commit string
 	must(db.QueryRow(`SELECT dolt_commit('-A', '-m', ?)`, "first commit").Scan(&commit))
 	check("dolt_commit", commit != "", true)

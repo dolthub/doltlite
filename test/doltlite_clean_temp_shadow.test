@@ -49,8 +49,7 @@ foreach kind {table virtual} {
   }
 }
 
-# Regression test for #5859: user tables/views named pragma_table_list in temp
-# or main must not shadow dolt_clean()'s internal table-list inspection.
+# dolt_clean() needs the built-in table list even when a table shadows its name.
 foreach mode {named all} {
   reset_db
   execsql {

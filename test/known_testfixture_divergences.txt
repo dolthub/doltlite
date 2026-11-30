@@ -11,41 +11,10 @@
 # only an open investigation keeps it from becoming a permanent blind spot.
 # Prefer it to crash-listing the whole file, which drops every other assertion.
 #
-# These tests fail when run by run_testfixture.sh against doltlite's
-# testfixture build, but the failures are not bugs — they're cases
-# where upstream sqlite tests assume rowid-based semantics that
-# doltlite intentionally cannot match.
+# History-independent keys use PK values. Allocation-order rowids cannot
+# identify rows across branches.
 #
-# Background: doltlite keys user-table rows in its prolly tree by the
-# user's primary key columns rather than by sqlite's auto-allocated
-# rowid (since #358, tracked as #1840), because rowid is allocation-order-
-# dependent and therefore history-dependent — a hard incompatibility with
-# the Dolt model where two branches that independently insert identical rows
-# must produce identical row identities. Tests that rely on rowid
-# behavior in any of these forms produce different (but correct under
-# doltlite's model) results:
-#
-#   * `WHERE rowid = N` against explicit WITHOUT ROWID tables, where
-#     rowid is hidden. Auto-converted clustered PK tables still expose
-#     a read-only SQL rowid for SELECT / last_insert_rowid (the integer
-#     PK, or a hash of a non-integer PK). INSERT and UPDATE of rowid
-#     are rejected like explicit WITHOUT ROWID; there is no stored
-#     rowid column.
-#   * Unordered SELECT relying on insertion order (sqlite returns
-#     rowid order, doltlite returns user-PK order)
-#   * `pragma table_info` reporting non-PK columns differently for
-#     auto-converted WITHOUT-ROWID tables
-#   * PK columns of auto-converted clustered tables are NOT NULL
-#     (`pragma table_info` notnull=1, INSERT NULL rejected), matching
-#     explicit WITHOUT ROWID rather than SQLite rowid tables
-#   * AUTOINCREMENT / sqlite_sequence behavior tied to rowid
-#     allocation
-#   * Foreign key SET NULL / SET DEFAULT actions whose triggering
-#     DELETE addresses parent rows by rowid
-#   * Collation tests that exercise the rowid column itself
-#   * `pragma integrity_check` tests that inject corruption via
-#     test_control hooks that don't reach prolly storage
-#
+
 # The runner (test/run_testfixture.sh) enforces strict equality:
 # every entry here MUST still actually fail, and any actual failure
 # NOT listed here is a regression. If you fix one of these, remove
@@ -59,11 +28,7 @@
 # categories; the totals are ratcheted by
 # known_testfixture_exception_ratchet.txt.
 #
-# Many entries below are downstream of PRAGMAs that DoltLite accepts and then
-# ignores -- journal_mode, auto_vacuum, secure_delete, journal_size_limit,
-# mmap_size, writable_schema -- plus the synthetic page_count/freelist_count/
-# schema_version values. That whole class is described once in #2493 rather than
-# restated per suite; gates naming one of those PRAGMAs cite it.
+# Pager PRAGMAs and page metrics diverge because the engine stores chunks.
 
 # ── storage corruption probes ──
 # Stock hexio byte-flips assume a contiguous SQLite page file (btree cells,
@@ -78,7 +43,7 @@ corrupt corrupt-8.1 class=intentional  # hexio lands on CTLD bytes, not btree ce
 corrupt corrupt-8.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 
 # ── canonical adoption ──
-# sqlite_master is a projection of the prolly catalog (#1852): CREATE text is
+# sqlite_master is a projection of the prolly catalog: CREATE text is
 # canonicalized on schema commit and row order follows the catalog, not DDL
 # order. That is the storage model, not an engine-gap.
 altercol altercol-1.13.4 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
@@ -123,13 +88,7 @@ insert insert-5.4 class=intentional  # test asserts literal rootpage numbers; do
 istrue istrue-841 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 select1 select1-2.23 class=intentional  # NULL into non-integer PRIMARY KEY (WITHOUT ROWID clustering key) rejected
 
-# ── where ──
-# where-5.* tests use count{} which asserts an exact number of internal
-# btree seeks. PR #999 ("Optimize rowid IN integer literal lookups")
-# replaces N per-literal seeks with a single range scan, so the operation
-# count drops below the upstream-expected value. The returned rows still
-# match — only the seek-count assertion diverges. Six tests below; rows
-# all correct, counts all lower than the upstream expectation.
+
 selectH selectH-4.2 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 table table-1.1 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 table table-3.1 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
@@ -336,12 +295,12 @@ pragma pragma-3.9c class=intentional  # hexio integrity poke → chunk-store fai
 pragma pragma-4.6 class=intentional
 pragma pragma-6.2.2 class=intentional
 pragma pragma-6.8 class=intentional
-pragma pragma-8.1.2 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-pragma pragma-8.1.3 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-pragma pragma-8.1.4 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-pragma pragma-8.1.6 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-pragma pragma-8.1.12 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-pragma pragma-8.1.13 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
+pragma pragma-8.1.2 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+pragma pragma-8.1.3 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+pragma pragma-8.1.4 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+pragma pragma-8.1.6 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+pragma pragma-8.1.12 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+pragma pragma-8.1.13 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
 pragma pragma-8.1.10 class=intentional
 pragma pragma-8.1.16 class=intentional
 pragma pragma-8.1.17 class=intentional
@@ -472,7 +431,7 @@ shared2 shared2-1.3 class=unsupported issue=1837
 
 # ── crash7 ──
 # crash7 verifies crash recovery during VACUUM. Since VACUUM is a no-op
-# for doltlite (#322), the simulated crashes that the test framework
+# for doltlite, the simulated crashes that the test framework
 # triggers don't fire (the child process exits cleanly because there's
 # no VACUUM work to crash inside of). The test file has 294 cases:
 # 148 pass (the non-VACUUM-specific setup/teardown paths) and 146
@@ -644,15 +603,6 @@ without_rowid7 without_rowid7-3.5.1 class=intentional
 without_rowid7 without_rowid7-3.5.2 class=intentional
 without_rowid7 without_rowid7-3.6 class=intentional
 
-# ---------------------------------------------------------------------------
-# Real-doltlite divergences surfaced when the amalgamation became genuine
-# doltlite (PR #1116). Until then testfixture was built from the stock
-# amalgamation, so these were never exercised in CI. They are doltlite's
-# documented incompatibilities: raw on-disk-format pokes (hexio_write/page
-# layout — doltlite uses the prolly format, not sqlite pages), and rowid/PK
-# identity semantics. Captured from CI run 26832495839. Tracked for granular
-# review in https://github.com/dolthub/doltlite/issues/1119
-# ---------------------------------------------------------------------------
 attach attach-10.2 class=intentional  # The rejected locked ATTACH in 8.3 succeeds under MVCC, shifting database_list sequence numbers.
 attach attach-8.3 class=intentional  # MVCC allows ATTACH while a peer holds BEGIN EXCLUSIVE; no SQLite pager exclusive-read lock.
 attach attach-8.4 class=intentional  # Successful MVCC ATTACH reports SQLITE_OK rather than the expected SQLITE_BUSY.
@@ -679,8 +629,7 @@ misc7 misc7-22.4 class=intentional issue=1840  # same: SQLITE_OK, not SQLITE_REA
 # CREATE TABLE/INDEX SQL from its structural catalog on schema reload, collapsing
 # the original whitespace, so the multi-line CHECK error diverges from stock's
 # verbatim source. check-4.6 (same error string) passes because it runs before the
-# reload that check-4.8's integrity_check/ignore_check_constraints forces. Rows and
-# enforcement are correct; this is schema-text fidelity only. Tracked: #1200.
+# reload that check-4.8's integrity_check/ignore_check_constraints forces.
 collate4 collate4-2.1.2 class=intentional  # sqlite_search_count plan metric; rows match
 enc enc-12.1 class=unsupported issue=1838  # doltlite-format ignores non-UTF-8 database encodings
 enc enc-12.3 class=unsupported issue=1838  # doltlite-format ignores non-UTF-8 database encodings
@@ -753,21 +702,8 @@ select2 select2-3.3 class=intentional  # sqlite_search_count metric; SELECT f1 W
 # intact) are identical to stock — rowid-order artifact only.
 where where-1.1.1 class=intentional issue=1840  # sqlite_search_count metric; SELECT x,y,w WHERE w=10 returns 3|121|10 on both
 
-# --- Large/Additional/Crash-recovery divergences (full local capture via the
-# object testfixture; PR #1116 / issue #1119). Same classes: raw stock on-disk
-# format (boundary*/hexio), rowid/PK identity, and unsupported PRAGMA/VACUUM. ---
-# crash3 (re-triaged once canonical store names let crashsql actually
-# crash-simulate the chunk store): the remaining entries are journal-sidecar
-# divergences — crashsql -file test.db-journal never fires because doltlite
-# writes no rollback journal, so the child completes instead of crashing and
-# the test sees the committed state where stock expects a journal rollback
-# (crash3-1.odd.3 post-commit signature). The test.db crash simulations
-# themselves (crash3 even, crash4, crash6) pass clean. crash2 and savepoint4
-# are quarantined whole (known_testfixture_crashes.txt, issue #2072): crash2
-# adds the same journal-sidecar divergence across its 2.* block, and both
-# suites carry an assertion that moves with the WAL layout because a crash
-# torn during a commit's own sync may legitimately recover the committed
-# state. #2072 tracks narrowing that to per-assertion gates.
+# DoltLite writes no rollback journal, so crashsql -file test.db-journal
+# never injects a crash. A torn commit sync can recover either consistent state.
 crash3 crash3-1.41.3 class=intentional  # Crash recovery setup and fault indices exercise SQLite pager journals rather than chunk-store transactions.
 crash3 crash3-1.43.3 class=intentional
 crash3 crash3-1.45.3 class=intentional
@@ -829,7 +765,7 @@ tkt-2d1a5c67d tkt-2d1a5c67d-3.6 class=intentional  # A raw SQLite WAL-file copy 
 # "database is locked" (doltlite has no pager write-lock), 1.5/2.4/2.5 ride on that
 # locked state. The single-connection row data (1|2 3|4 1|2 3|4) matches stock.
 # Multi-file writes are rejected (README / contract transaction.multifile_write).
-# These assertions expect SQLite super-journal 2PC; that is unsupported (#2490),
+# These assertions expect SQLite super-journal 2PC; that is unsupported,
 # not an engine-gap to implement later.
 altercol altercol-18.0 class=unsupported issue=2490
 attach2 attach2-4.13 class=unsupported issue=2490
@@ -940,17 +876,9 @@ fordelete fordelete-1.2 class=intentional  # sqlite_autoindex naming
 fordelete fordelete-1.3 class=intentional  # sqlite_autoindex naming
 fordelete fordelete-1.4 class=intentional  # sqlite_autoindex naming
 
-# fkey_malloc — DELETE ... WHERE rowid uses the rowid column, which doltlite's
-# WITHOUT-ROWID tables don't expose, so these assertions diverge ("no such
-# column: rowid" / different affected-row count). Recovered into the gate after
-# the OOM crashes (#1212/#1216) were fixed; fault-iteration numbers are
-# deterministic on the CI build.
+# fkey_malloc deletes by rowid, which explicit WITHOUT ROWID tables do not expose.
 
-# cffault — sqlite3_db_cacheflush fault tests scan updated rows without an
-# ORDER BY. SQLite observes rowid/insertion order; DoltLite observes user-PK
-# order from prolly storage, so the injected-fault iteration sees a different
-# row order/visible row set. Recovered into the gate once #1223 stopped OOM
-# payload reconstruction from returning a NULL payload pointer.
+# An unordered cacheflush scan visits user-PK order, shifting fault indices.
 cffault cffault-2.1-cantopen-persistent.1 class=intentional  # cacheflush fault during unordered scan
 cffault cffault-2.1-cantopen-transient.1 class=intentional  # cacheflush fault during unordered scan
 cffault cffault-2.1-full.1 class=intentional  # cacheflush fault during unordered scan
@@ -982,7 +910,6 @@ shared9 shared9-3.4 class=unsupported issue=1837  # "database is locked" not sur
 shared9 shared9-3.5 class=unsupported issue=1837  # shared-cache locking-model divergence
 shared9 shared9-3.6 class=unsupported issue=1837  # shared-cache locking-model divergence
 
-# interrupt2 — checkpoint and cursor-step interrupts are honored after #1228.
 # The remaining failures are separate WAL behavior gaps exposed by the same
 # fixture: close-time WAL artifact handling differs, and DoltLite does not
 # maintain SQLite WAL frame counts for autocheckpoint growth assertions.
@@ -1035,14 +962,14 @@ alter2 alter2-10.1 class=intentional  # stock file-format header poke (offset 40
 alter2 alter2-10.2 class=intentional  # stock file-format header poke (offset 40/44) breaks the sealed header; test.db is malformed from there on
 alter2 alter2-10.3 class=intentional  # stock file-format header poke (offset 40/44) breaks the sealed header; test.db is malformed from there on
 alter2 alter2-10.4 class=intentional  # stock file-format header poke (offset 40/44) breaks the sealed header; test.db is malformed from there on
-alter3 alter3-3.4 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-alter3 alter3-4.4 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-alter3 alter3-5.4 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-alter3 alter3-5.8 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-alter4 alter4-3.4 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-alter4 alter4-4.4 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-alter4 alter4-5.4 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
-alter4 alter4-5.8 class=intentional  # schema_version is the schema content hash on every connection (#4355); +1 arithmetic and set values do not survive the commit
+alter3 alter3-3.4 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+alter3 alter3-4.4 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+alter3 alter3-5.4 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+alter3 alter3-5.8 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+alter4 alter4-3.4 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+alter4 alter4-4.4 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+alter4 alter4-5.4 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
+alter4 alter4-5.8 class=intentional  # schema_version is the schema content hash on every connection; +1 arithmetic and set values do not survive the commit
 alter3 alter3-3.3 class=intentional  # get_file_format byte (chunk store has no SQLite header)
 alter3 alter3-4.3 class=intentional  # get_file_format byte (chunk store has no SQLite header)
 alter3 alter3-5.5 class=intentional  # get_file_format byte, main+aux (chunk store has no SQLite header)
@@ -1103,24 +1030,23 @@ limit2 limit2-110.3 class=intentional  # sqlite_search_count scan-count metric; 
 
 # notnull — notnull-6.5 (do_uses_op_next_test) checks whether the plan for
 # `SELECT * FROM t5 WHERE a IS ?` uses OP_Next, expecting yes for t5(a PRIMARY
-# KEY). DoltLite treats a non-integer PRIMARY KEY as WITHOUT ROWID (#1176), so
+# KEY). DoltLite treats a non-integer PRIMARY KEY as WITHOUT ROWID, so
 # the PK is unique-and-NOT-NULL and the planner uses a single seek (no OP_Next),
 # matching t8 (explicit WITHOUT ROWID, expects 0). Verified row semantics are
-# correct; only the plan differs. WITHOUT-ROWID-PK plan divergence (#1176).
-notnull notnull-6.5 class=intentional  # plan uses a seek not OP_Next: non-integer PK is WITHOUT ROWID (#1176)
+# correct; only the plan differs. WITHOUT-ROWID-PK plan divergence.
+notnull notnull-6.5 class=intentional  # plan uses a seek not OP_Next: non-integer PK is WITHOUT ROWID
 
 # update2 — update2-2.3 runs `UPDATE t3 SET c=1 WHERE rowid=?` on
 # t3(a PRIMARY KEY,b,c). DoltLite stores a non-integer PRIMARY KEY as WITHOUT
-# ROWID (#1176), so there is no rowid column → "no such column: rowid". The
+# ROWID, so there is no rowid column → "no such column: rowid". The
 # non-rowid UPDATE (2.2, WHERE b=?) passes. WITHOUT-ROWID-PK divergence.
 
 # without_rowid5 — the file contrasts a normal (rowid) table against a WITHOUT
 # ROWID one. -1.1 selects rowid/_rowid_/oid from t1(a PRIMARY KEY,b,c) expecting
 # the rowid alias to exist, but DoltLite stores a non-integer PK as WITHOUT ROWID
-# (#1176) → no rowid. -5.5 expects a NULL insert into the PK to succeed, but a
-# WITHOUT-ROWID PK is implicitly NOT NULL. Both are the #1176 surface.
-without_rowid5 without_rowid5-1.1 class=intentional issue=1840  # rowid alias absent: non-integer PK is WITHOUT ROWID (#1176)
-without_rowid5 without_rowid5-5.5 class=intentional issue=1840  # WITHOUT-ROWID PK is implicitly NOT NULL (#1176)
+# A WITHOUT ROWID primary key is implicitly NOT NULL.
+without_rowid5 without_rowid5-1.1 class=intentional issue=1840  # rowid alias absent: non-integer PK is WITHOUT ROWID
+without_rowid5 without_rowid5-5.5 class=intentional issue=1840  # WITHOUT-ROWID PK is implicitly NOT NULL
 
 # window6 — window6-3.1 creates an index using a user-defined collation
 # (`CREATE INDEX window ON x1(x COLLATE window)`). DoltLite does not support
@@ -1139,7 +1065,7 @@ misc1 misc1-14.2b class=intentional  # no rollback-journal file: doltlite has no
 # not stock SQLite page images. Generated-column behavior itself is correct.
 gencol1 gencol1-21.1 class=intentional  # canonicalized text shortens the raw type span below sqlite3AddColumn's 16-char GENERATED-trim threshold; declared type string differs, affinity unchanged
 
-# enc2 — UTF-16 encoding tests (#1164). DoltLite is locked to UTF-8: it ignores
+# enc2 — UTF-16 encoding tests. DoltLite is locked to UTF-8: it ignores
 # PRAGMA encoding=utf16le/be and reports UTF-8, so tests that read back the
 # connection encoding (directly, via a custom collation/function result, or a
 # CAST of UTF-16 bytes) diverge. The collation/function/row data itself is
@@ -1154,61 +1080,61 @@ enc2 enc2-2.8 class=unsupported issue=1838  # unordered SELECT: PK-order vs inse
 enc2 enc2-3.3 class=unsupported issue=1838  # unordered SELECT: PK-order vs insertion order (multiset equal)
 enc2 enc2-3.7 class=unsupported issue=1838  # unordered SELECT: PK-order vs insertion order (multiset equal)
 enc2 enc2-3.8 class=unsupported issue=1838  # unordered SELECT: PK-order vs insertion order (multiset equal)
-enc2 enc2-2.0.1 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-2.0.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-2.0.3 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-2.0.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-2.10 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-3.0.1 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-3.0.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-3.0.3 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-3.0.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-3.10 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-4.3 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-5.5 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-5.6 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-5.9 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-5.10 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-5.13 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-6.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-6.8 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-7.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-9.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-9.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
-enc2 enc2-9.5 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings (#1164)
+enc2 enc2-2.0.1 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-2.0.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-2.0.3 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-2.0.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-2.10 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-3.0.1 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-3.0.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-3.0.3 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-3.0.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-3.10 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-4.3 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-5.5 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-5.6 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-5.9 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-5.10 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-5.13 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-6.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-6.8 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-7.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-9.2 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-9.4 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
+enc2 enc2-9.5 class=unsupported issue=1838  # reports UTF-8: doltlite ignores non-UTF-8 encodings
 
-# enc3 — UTF-16 encoding (#1164). PRAGMA encoding ignored (UTF-8); 2.2/2.3 CAST a
+# enc3 — UTF-16 encoding. PRAGMA encoding ignored (UTF-8); 2.2/2.3 CAST a
 # UTF-16le byte blob to text: stock reads UTF-16 ('abcde'), doltlite reads UTF-8
 # (NUL-truncated). Stored bytes intact; encoding-only.
-enc3 enc3-1.1 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings (#1164)
-enc3 enc3-2.1 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings (#1164)
-enc3 enc3-2.2 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings (#1164)
-enc3 enc3-2.3 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings (#1164)
-enc3 enc3-3.2 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings (#1164)
+enc3 enc3-1.1 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings
+enc3 enc3-2.1 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings
+enc3 enc3-2.2 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings
+enc3 enc3-2.3 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings
+enc3 enc3-3.2 class=unsupported issue=1838  # doltlite ignores non-UTF-8 encodings
 
 # like3 — the like3-8.* subtests assert the connection encoding is UTF-16le/be
-# after PRAGMA encoding; doltlite reports UTF-8 (#1164). LIKE behavior is correct.
-like3 like3-8.utf16le.1.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16le.2.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16le.3.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16le.4.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16le.5.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16le.6.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16le.7.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16le.8.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.1.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.2.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.3.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.4.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.5.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.6.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.7.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-like3 like3-8.utf16be.8.2 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
+# after PRAGMA encoding; doltlite reports UTF-8. LIKE behavior is correct.
+like3 like3-8.utf16le.1.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16le.2.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16le.3.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16le.4.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16le.5.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16le.6.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16le.7.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16le.8.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.1.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.2.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.3.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.4.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.5.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.6.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.7.2 class=intentional  # doltlite ignores non-UTF-8 encodings
+like3 like3-8.utf16be.8.2 class=intentional  # doltlite ignores non-UTF-8 encodings
 
 # numcast — numcast-utf16{le,be}.0 assert the connection encoding; doltlite reports
-# utf8 (#1164). The numeric CAST behavior is correct.
-numcast numcast-utf16le.0 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
-numcast numcast-utf16be.0 class=intentional  # doltlite ignores non-UTF-8 encodings (#1164)
+# utf8. The numeric CAST behavior is correct.
+numcast numcast-utf16le.0 class=intentional  # doltlite ignores non-UTF-8 encodings
+numcast numcast-utf16be.0 class=intentional  # doltlite ignores non-UTF-8 encodings
 
 # dbpage — the sqlite_dbpage vtable exposes raw SQLite page images and lets
 # tests poke page bytes (corruption injection, page counts). DoltLite stores a
@@ -1431,7 +1357,7 @@ orderby5 orderby5-2.4 class=intentional  # plan shape: table scan and sort inste
 # plan shape, or rowid availability differs:
 #   * where4-5.2/5.3: `SELECT rowid FROM t4` where t4 has a composite PRIMARY
 #     KEY. DoltLite stores composite/non-integer-PK tables WITHOUT ROWID
-#     (#1176), so `rowid` is not a column -> "no such column: rowid" (same
+# This layout has no `rowid` column (same
 #     class as without_rowid1-7.x).
 #   * whereD-3.4.*: assert sqlite_search_count (internal btree-step metric).
 #     The query results match; only the step count differs under prolly.
@@ -1448,16 +1374,16 @@ whereD whereD-3.4.4 class=intentional  # sqlite_search_count plan metric; rows m
 # `INSERT INTO t1 VALUES(NULL,...)`. Stock treats `INT PRIMARY KEY` (not the
 # `INTEGER PRIMARY KEY` rowid alias) as an ordinary PK on a rowid table, where
 # a NULL PK is allowed. DoltLite stores non-INTEGER / composite PK tables
-# WITHOUT ROWID (#1176), so the PK is NOT NULL and the NULL insert is rejected
+# WITHOUT ROWID, so the PK is NOT NULL and the NULL insert is rejected
 # with "NOT NULL constraint failed: t1.i". Same storage-model class as
 # without_rowid1-7.x and where4-5.2.
-tkt-3a77c9714e tkt-3a77c9714e-3.0 class=intentional  # INT PRIMARY KEY stored WITHOUT ROWID (#1176); NULL PK rejected
+tkt-3a77c9714e tkt-3a77c9714e-3.0 class=intentional  # INT PRIMARY KEY stored WITHOUT ROWID; NULL PK rejected
 
 # without_rowid1-7.2 remains gated; 7.1 (CHECK(rowid) CREATE) now passes
 # because clustered PKs expose a SQL rowid.
 without_rowid1 without_rowid1-7.2 class=intentional issue=1840  # cascade: t70a was never created
 # rowvalue9 — section 1 INSERTs into / SELECTs `rowid` on a1, which has a
-# composite PRIMARY KEY(a, b) and is therefore stored WITHOUT ROWID (#1176):
+# composite PRIMARY KEY(a, b) and is therefore stored WITHOUT ROWID:
 # "table a1 has no column named rowid". Row-value semantics themselves are
 # correct (sections 2+ pass).
 rowvalue9 rowvalue9-1.0.1 class=intentional issue=1840  # rowid on composite-PK (WITHOUT ROWID) table
@@ -1477,8 +1403,8 @@ rowvalue9 rowvalue9-1.6.1 class=intentional issue=1840  # rowid on composite-PK 
 rowvalue9 rowvalue9-1.6.2 class=intentional issue=1840  # rowid on composite-PK (WITHOUT ROWID) table
 
 # skipscan1 section-6 t1(c1..c4, PRIMARY KEY(c4,c3)) NULL-into-PK rejection
-# (#1176). Row results match wherever the query runs.
-skipscan1 skipscan1-3.1 class=intentional  # NULL into PK column of implicit WITHOUT ROWID table (#1176)
+# Row results match wherever the query runs.
+skipscan1 skipscan1-3.1 class=intentional  # NULL into PK column of implicit WITHOUT ROWID table
 skipscan1 skipscan1-3.2 class=intentional  # cascade of 3.1 (rows missing from failed insert)
 
 # autoindex3 / autoindex5 — EXPLAIN QUERY PLAN shape for automatic-index
@@ -1488,9 +1414,9 @@ autoindex3 autoindex3-310 class=intentional  # EQP plan shape
 # pragma6-1.0 deserializes a stock SQLite page image, not a DoltLite image.
 
 # windowC-2.0/2.1 — PRAGMA encoding=UTF16le/be ignored, locked to UTF-8
-# (#1164); randstr text read back as UTF-8 bytes.
-windowC windowC-2.0 class=intentional  # PRAGMA encoding=UTF16 ignored (#1164)
-windowC windowC-2.1 class=intentional  # PRAGMA encoding=UTF16 ignored (#1164)
+# randstr text read back as UTF-8 bytes.
+windowC windowC-2.0 class=intentional  # PRAGMA encoding=UTF16 ignored
+windowC windowC-2.1 class=intentional  # PRAGMA encoding=UTF16 ignored
 
 # windowE — CREATE INDEX with a tcl-registered custom collation is explicitly
 # rejected ("doltlite does not support indexes with custom collation");
@@ -1504,8 +1430,8 @@ windowE windowE-1.3 class=intentional  # cascade: matches stock's no-index resul
 # doltlite has its own chunk-store locking and supports concurrent writers,
 # so lock states read unlocked and the blocked operations succeed. 2.4
 # expects an encoding-mismatch ATTACH error that cannot fire when every
-# database is UTF-8 (#1164).
-attach2 attach2-2.4 class=intentional  # ATTACH encoding-mismatch check unfirable under UTF-8-only (#1164)
+# database is UTF-8.
+attach2 attach2-2.4 class=intentional  # ATTACH encoding-mismatch check unfirable under UTF-8-only
 attach2 attach2-4.2.1 class=intentional issue=2493  # PRAGMA lock_status: doltlite locking model
 attach2 attach2-4.3.1 class=intentional issue=2493  # PRAGMA lock_status: doltlite locking model
 attach2 attach2-4.4 class=intentional  # write not blocked: doltlite supports concurrent writers
@@ -1531,7 +1457,7 @@ attach2 attach2-4.12 class=intentional issue=2493  # PRAGMA lock_status: doltlit
 
 
 # Parent-dir Access probe adds allocations on multi-component open/ATTACH
-# paths, shifting OOM fault indices (same #1859 brittleness as backup_malloc).
+# paths, shifting OOM fault indices (as in backup_malloc).
 # vec1's built-in registration adds ~25 allocations at connection open,
 # shifting every entry by +25. The dolt_tests and dolt_test_run module
 # registrations add four more. The dolt_ignore module registration adds
@@ -1555,16 +1481,16 @@ zeroblob zeroblob-1.1.1 class=intentional  # sqlite3_max_blobsize allocation met
 
 # echo-vtab cluster — the echo test module (src/test8.c) reads its backing
 # table via "SELECT rowid, * FROM <real-table>". Any echo vtab over a table
-# with a non-INTEGER PRIMARY KEY (stored WITHOUT ROWID, #1176 surface) fails
+# with a non-INTEGER PRIMARY KEY (stored WITHOUT ROWID) fails
 # that internal query ("SQL logic error" / "vtable constructor failed"), and
 # the files' later assertions cascade off the poisoned setup. The vtab layer
 # itself is fine: echo over rowid tables passes throughout these files.
 
-# vtab2-5.3 — UTF-16 + hex-encoded names: PRAGMA encoding ignored (#1164) so
+# vtab2-5.3 — UTF-16 + hex-encoded names: PRAGMA encoding ignored so
 # the %C8/%C9 byte names decode differently and the "already exists" malformed
 # -schema reparse path never fires; the injected row reparses as a plain
 # missing module instead.
-vtab2 vtab2-5.3 class=intentional  # encoding-dependent corruption-injection error text (#1164)
+vtab2 vtab2-5.3 class=intentional  # encoding-dependent corruption-injection error text
 
 # vtab4 — treal(a PRIMARY KEY) is WITHOUT ROWID, so every echo read/write of
 # it hits the module's internal rowid query; 1.2's extra leading xConnect is
@@ -1578,7 +1504,7 @@ vtab4 vtab4-1.2 class=intentional issue=1840  # adoption schema reset triggers v
 # vtabH-1.1 — extra leading xConnect (schema reload reconnects the vtab);
 # the xBestIndex/xFilter content matches stock.
 
-# -- feature-gap sweep wave 2 (#1208): 38 completing files, every failing
+# -- feature-gap sweep wave 2: 38 completing files, every failing
 # assertion reproduced and its mechanism verified (rejection message, header
 # offset, sidecar absence, snapshot-concurrency contract, or fault shift).
 autovacuum2 autovacuum2-1.0 class=intentional issue=2493  # auto_vacuum pragma rejected; freelist/page metrics + cascade
@@ -1727,7 +1653,7 @@ walsetlk_recover walsetlk_recover-1.5.2 class=unsupported issue=1836  # no WAL l
 walshared walshared-1.2 class=unsupported issue=1836  # shared-cache WAL table locks not raised; snapshot reads proceed
 walshared walshared-1.3 class=unsupported issue=1836  # shared-cache WAL table locks not raised; snapshot reads proceed
 
-# -- feature-gap sweep wave 3 (#1208): 44 completing files (6-100 failures),
+# -- feature-gap sweep wave 3: 44 completing files (6-100 failures),
 # every file's failure set reproduced and classified by verified mechanism.
 backup2 backup2-4 class=unsupported issue=2491  # backup format/file hash and error-text differ; in-memory backup rejected
 backup2 backup2-5 class=unsupported issue=2491  # backup format/file hash and error-text differ; in-memory backup rejected
@@ -2177,7 +2103,7 @@ walprotocol walprotocol-2.1 class=unsupported issue=1836  # WAL locking protocol
 walprotocol walprotocol-2.6 class=unsupported issue=1836  # WAL locking protocol: recovery-lock contention not reproduced
 walprotocol walprotocol-2.8 class=unsupported issue=1836  # WAL locking protocol: recovery-lock contention not reproduced
 
-# -- feature-gap sweep final (#1208): fault-saturated heavies; failure sets
+# -- feature-gap sweep final: fault-saturated heavies; failure sets
 # captured per-file, classes as recorded.
 # corruptF — stock freelist/page-layout probes (file size == N*1024, freelist
 # header fields, freelist trunk pokes that alias leaf pages). Chunk-store
@@ -5315,9 +5241,9 @@ vec1stream vec1stream-1.1 unstable class=harness issue=4604  # random training o
 # ── rtree, intck, expert, recover and unbucketed upstream files ──
 rtree8 rtree8-1.3.1 class=intentional issue=1840  # %_node ids keep counting after DELETE, so max(nodeno) is higher
 rtree8 rtree8-2.1.1 class=intentional issue=1840  # %_node ids keep counting after DELETE, so max(nodeno) is higher
-rtreeC rtreeC-5.2 class=intentional issue=1840  # plan shape: t1(x INT PRIMARY KEY) is clustered (#1176), so the planner seeks t1 inside rt
-rtreeC rtreeC-5.6 class=intentional issue=1840  # plan shape: t1(x INT PRIMARY KEY) is clustered (#1176), so the planner seeks t1 inside rt
-rtreeC rtreeC-5.8 class=intentional issue=1840  # plan shape: t1(x INT PRIMARY KEY) is clustered (#1176), so the planner seeks t1 inside rt
+rtreeC rtreeC-5.2 class=intentional issue=1840  # plan shape: t1(x INT PRIMARY KEY) is clustered, so the planner seeks t1 inside rt
+rtreeC rtreeC-5.6 class=intentional issue=1840  # plan shape: t1(x INT PRIMARY KEY) is clustered, so the planner seeks t1 inside rt
+rtreeC rtreeC-5.8 class=intentional issue=1840  # plan shape: t1(x INT PRIMARY KEY) is clustered, so the planner seeks t1 inside rt
 rtreeD rtreeD-1.1.4 class=intentional  # second connection expects "database is locked"; there is no pager write-lock
 rtreeD rtreeD-1.2.4 class=intentional  # second connection expects "database is locked"; there is no pager write-lock
 rtreedoc rtreedoc-1-5.2 class=intentional issue=1840  # rowids continue after DELETE; an earlier max-int64 id leaves only random allocation

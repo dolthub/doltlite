@@ -1,11 +1,4 @@
 #!/bin/bash
-#
-# Package-level smoke test for doltlite-driver. Stages the module, then builds the
-# smoke test against the staged copy through a module replace, so the test
-# exercises what would actually be pushed -- notably whether the vendored
-# amalgamation is present -- rather than the working tree.
-#
-# Usage: test-package.sh [build_dir]   (default: ./build)
 
 set -euo pipefail
 

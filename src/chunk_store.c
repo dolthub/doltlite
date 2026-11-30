@@ -835,12 +835,9 @@ static int csOpen(
       chunkStoreClose(cs);
       return SQLITE_CANTOPEN;
     }
-    /* Missing parent -> CANTOPEN at open, not on first write. Probe the
-    ** parent rather than CREATE (WASM/node VFSes may reject eager CREATE).
-    ** Parent is OK if ACCESS_READWRITE or ACCESS_EXISTS succeeds: Windows
-    ** EXISTS treats size-0 dirs as missing; some WASM VFSes reject
-    ** READWRITE on dirs that still pass EXISTS. Probe IOERR is
-    ** inconclusive — only a definitive absent parent is CANTOPEN. */
+    /* Report a missing parent at open. Probe both access modes: Windows can
+    ** miss an empty directory and WASM VFSes can reject READWRITE on one.
+    ** An I/O error is inconclusive. */
     {
       const char *zPath = cs->file.zFilename;
       const char *zSlash = strrchr(zPath, '/');

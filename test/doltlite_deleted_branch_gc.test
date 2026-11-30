@@ -378,9 +378,7 @@ foreach boundary {autocommit begin} {
   } {0 0}
 }
 
-# Regression test for #5899: sqlite3BtreeProllyIndexMovetoExact must wrap
-# prollyIndexMoveto in btreeReadResult so swept chunks report SQLITE_BUSY
-# instead of raw SQLITE_NOTFOUND.
+# Exact seeks report swept chunks as SQLITE_BUSY.
 reset_db
 db eval {
   CREATE TABLE tw(id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
@@ -408,10 +406,7 @@ do_execsql_test deleted-branch-without-rowid-exact.recover {
   PRAGMA integrity_check;
 } {0 main m ok}
 
-# Regression test for #5913: sqlite3BtreeInsert, sqlite3BtreeDelete,
-# sqlite3BtreePutData, and sqlite3BtreeClearTable must wrap errors in
-# btreeReadResult so swept chunks during an active write txn report
-# SQLITE_BUSY instead of raw SQLITE_NOTFOUND.
+# Writes in a pinned transaction report swept chunks as SQLITE_BUSY.
 foreach {mode op} {
   insert {db eval {INSERT INTO t VALUES(3,'new')}}
   delete {db eval {DELETE FROM t WHERE id=2}}
@@ -450,10 +445,7 @@ foreach {mode op} {
   } {0 1 ok}
 }
 
-# Regression test for #5950: prollyBtCursorTransferRow,
-# sqlite3BtreeProllyIndexHasWideNumericDesc, and
-# sqlite3BtreeProllyIndexHasNocaseNul must wrap errors in btreeReadResult so
-# GC-swept deleted branches report SQLITE_BUSY instead of raw SQLITE_NOTFOUND.
+# Row transfers and index-order probes report swept chunks as SQLITE_BUSY.
 foreach {mode ddl idx ins query} {
   wide-numeric-desc
     {CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT)}

@@ -1568,12 +1568,8 @@ static void gcVacuumIntoDiscardEphemeral(sqlite3_vfs *pVfs, const char *zPath){
   csLockSidecarDelete(pVfs, zPath);
 }
 
-/* VACUUM INTO for a doltlite-format database: write a compacted copy of
-** the store — the same image gc would swap in, so same committed data and
-** current working state, dead chunks dropped — to zOut. The source store
-** is only read; nothing is swapped or adopted. Stock's contract for the
-** target is kept: it must not exist unless it is an empty file. zOut is
-** parsed the same way ATTACH parses a filename. */
+/* Build the compacted image from a source snapshot, including its working
+** state. The destination must be empty or absent and uses ATTACH filename rules. */
 int doltliteGcVacuumInto(
   sqlite3 *db,
   int iDb,

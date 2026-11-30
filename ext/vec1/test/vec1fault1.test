@@ -208,11 +208,7 @@ do_faultsim_test 8 -faults oom* -prep {
   faultsim_test_result {0 {}}
 }
 
-#-------------------------------------------------------------------------
-# Regression test for #5915: OOM during sqlite3_bind_value in
-# vec1UpdateMethod must not insert a row with NULL metadata into %_base
-# while writing real metadata into %_meta.
-#
+# A bind OOM must leave metadata consistent across %_base and %_meta.
 reset_db
 vec1_load db
 

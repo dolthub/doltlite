@@ -33,7 +33,6 @@ cte() { echo "WITH RECURSIVE c(i) AS (SELECT $1 UNION ALL SELECT i+1 FROM c WHER
 
 echo "=== Large Merge Tests ==="
 
-# ── S1: non-overlapping inserts — feat and main add disjoint 10K ranges ──
 echo "--- S1: non-overlapping inserts (10K + 10K) ---"
 DB="$TMP/s1.db"; rm -f "$DB"
 run "$DB" "
@@ -52,7 +51,6 @@ check "s1_feat_value"   "$(dl "$DB" "SELECT v FROM t WHERE id=5000;")" "feat_500
 check "s1_main_value"   "$(dl "$DB" "SELECT v FROM t WHERE id=15000;")" "main_15000"
 check "s1_no_conflicts" "$(dl "$DB" "SELECT count(*) FROM dolt_conflicts;")" "0"
 
-# ── S2: disjoint updates — feat updates odd ids, main updates even ids ──
 echo "--- S2: disjoint updates of 10K base rows ---"
 DB="$TMP/s2.db"; rm -f "$DB"
 run "$DB" "
@@ -71,7 +69,6 @@ check "s2_no_conflicts"  "$(dl "$DB" "SELECT count(*) FROM dolt_conflicts;")" "0
 check "s2_odd_from_feat" "$(dl "$DB" "SELECT v FROM t WHERE id=4001;")" "feat_4001"
 check "s2_even_from_main" "$(dl "$DB" "SELECT v FROM t WHERE id=4000;")" "main_4000"
 
-# ── S3: conflicting updates — both sides change the SAME 5K rows ──
 echo "--- S3: conflicting updates (5K rows, both sides) ---"
 DB="$TMP/s3.db"; rm -f "$DB"
 run "$DB" "

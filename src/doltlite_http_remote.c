@@ -683,13 +683,9 @@ static int httpParseResponse(
   return SQLITE_OK;
 }
 
-/* Emscripten has no usable sockets: connect() is emulated as a WebSocket dial,
-** so the socket client above cannot reach an ordinary HTTP server from a
-** browser or from node. Requests go through the host's own HTTP stack
-** instead, which also hands TLS to the host and makes https remotes work
-** without mbedtls. The call has to block, because it runs inside a SQL
-** statement: XHR in synchronous mode where it exists, and a worker signalled
-** through Atomics.wait under node. */
+/* Emscripten sockets use WebSockets. Plain HTTP and HTTPS use the host
+** stack. SQL needs a synchronous result: XHR where available or a Node
+** worker signalled through Atomics.wait. */
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
 

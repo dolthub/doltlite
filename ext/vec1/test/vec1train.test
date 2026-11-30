@@ -415,11 +415,7 @@ do_test 11.4 {
   list [expr {$len > 0}] [expr {$::profile_calls > 0}]
 } {1 1}
 
-#-------------------------------------------------------------------------
-# Regression test for #5867: vec1TrainStep error returns must set p->rc so
-# vec1TrainFinal does not run training or invoke progress/profile callbacks
-# on a failed query.
-#
+# A step error must reach finalization before it can train or invoke callbacks.
 set ::progress_calls 0
 proc count_progress {pct msg} {
   incr ::progress_calls
@@ -478,11 +474,9 @@ do_test 12.3 {
   list $res $::progress_calls $::profile_calls
 } {{1 {vec1_train: bad argument}} 0 0}
 
-#-------------------------------------------------------------------------
-# Regression test for #5901: OPQ training on large finite vectors (~1e20)
+# OPQ training on large finite vectors (~1e20)
 # must not overflow float32 in covariance accumulation, hang in KMeans++
 # init, or silently pass SVD self-test with NaN.
-#
 reset_db
 vec1_load db
 

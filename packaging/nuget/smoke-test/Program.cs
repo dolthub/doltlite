@@ -1,8 +1,3 @@
-// Package-level smoke test for DoltHub.Doltlite. Runs from a consumer
-// project against the installed package, covering the surface end to end:
-// provider init, DDL/DML through Microsoft.Data.Sqlite.Core, parameters and
-// column values across every type, error paths, and a version-control round
-// trip (commit, branch, checkout, merge, dolt_log reads).
 
 using DoltHub.Doltlite;
 using Microsoft.Data.Sqlite;
@@ -182,7 +177,6 @@ using (var conn = new SqliteConnection($"Data Source={dbPath}"))
         Check("bad SQL throws", e.Message.Contains("missing_table"), true);
     }
 
-    // Version control is plain SQL through the same connection.
     Check("dolt_commit", ((string?)Scalar("SELECT dolt_commit('-A', '-m', 'first commit')"))?.Length > 0, true);
     Check("dolt_branch", Scalar("SELECT dolt_branch('feature')"), 0L);
     Check("dolt_checkout feature", Scalar("SELECT dolt_checkout('feature')"), 0L);

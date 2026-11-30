@@ -205,7 +205,6 @@ run_test "schema_conflict_autocommit_status_clean" \
 run_test "schema_conflict_autocommit_reset_succeeds" \
   "SELECT dolt_reset('--soft');" "0" "$DB17"
 
-# Open merge with conflicts resolved reports empty unmerged_tables, not NULL.
 DB11=/tmp/test_ms_resolved_$$.db; rm -f "$DB11"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'b'); SELECT dolt_commit('-Am','base'); SELECT dolt_branch('src');" | $DOLTLITE "$DB11" > /dev/null 2>&1
 echo "UPDATE t SET v='t'; SELECT dolt_commit('-Am','theirs');" | $DOLTLITE "$DB11/src" > /dev/null 2>&1

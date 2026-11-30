@@ -2051,14 +2051,9 @@ static void commandForgetBranch(Btree *p){
   p->bCommandBranchSaved = 0;
 }
 
-/* Open the write transaction a VC command runs in. Its statements commit
-** into it and its publishes stage, so the command reads one snapshot under
-** one lock and publishes once, when doltliteBtreeEndCommandTxn ends it.
-** Waiting for the lock happens here, before the command reads anything: a
-** command that waited later would hold a read lock the lock holder's
-** publish waits on. A command that may change nothing does not wait at
-** all, so it cannot block on a peer's transaction; if the lock is held it
-** takes it only when it writes. */
+/* Stage the command under one lock and publish once at its end. Take
+** the lock before reading so the current holder can publish. A command
+** that may do nothing waits only if it writes. */
 int doltliteBtreeBeginCommandTxn(Btree *p, int bWait){
   BusyHandler saved;
   int rc;
@@ -2198,12 +2193,9 @@ static void commandDiscard(Btree *p, BtShared *pBt){
   (void)btreeRefreshSharedWorkingState(p);
 }
 
-/* What the command staged is what it means to publish, and nothing is
-** durable before then: a failed command is discarded and has taken no
-** effect. A command that left the session invalidated, or on a branch that
-** no longer exists, has no session working set to write back. Only a command that writes rows
-** is an SQL transaction to the hooks; one that only moves refs fires
-** neither. */
+/* Discard a failed command before publication. An invalidated or deleted
+** session branch has no working set to save. Ref-only commands fire
+** neither SQL transaction hook. */
 static int commandEnd(Btree *p, int bFailed, int bPublished);
 
 int doltliteBtreeEndCommandTxn(Btree *p, int bFailed, int bPublished){

@@ -393,10 +393,7 @@ jobs:
         echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%8m.profraw" >> "$GITHUB_ENV"
         echo "FIXTURE_DIR=build-coverage" >> "$GITHUB_ENV"
 
-    # The slow-plain lane exists for files whose runtime cannot absorb the
-    # coverage-instrumentation multiplier inside the 600s per-file budget
-    # (issue 2397: bigsort). A plain build keeps them fast and the budget
-    # meaningful; their line coverage is exercised by the other buckets.
+    # These suites exceed the per-file budget under coverage instrumentation.
     - name: Free disk for large sort regression
       if: matrix.group == 'slow-plain'
       run: |
@@ -415,20 +412,9 @@ jobs:
         echo "FIXTURE_DIR=build-plain" >> "$GITHUB_ENV"
         echo "TESTFIXTURE_VARIANT=plain" >> "$GITHUB_ENV"
 
-    # Inherited upstream SQLite .test files that pass clean (or only with
-    # already-recorded divergences) against doltlite, swept and gated under
-    # issue #1208. Split into semantic buckets (test/regression-buckets/)
-    # so the jobs parallelize and a red bucket names the broken area. The
-    # "ported" bucket holds doltlite-native rewrites of gated divergences
-    # (#1313): zero-divergence files asserting the intent the upstream
-    # entries lost. The "shell" bucket runs the upstream shell*.test files
-    # and doltlite's own CLI tests against the doltlite CLI (aliased below);
-    # shell1 stays in core-sql until issue 2709's stale read is fixed.
-    # A file appears in exactly one bucket; the guard below enforces it.
-    # lint_orphaned_suites.sh requires every upstream *.test to be in a
-    # bucket, in known_testfixture_crashes.txt, or in
-    # known_testfixture_unrun.txt with a reason, and every bucket to appear
-    # in this matrix.
+    # Each suite belongs to one bucket. The ported bucket covers upstream intent with
+    # DoltLite-native tests. The shell bucket uses the DoltLite CLI, except shell1,
+    # which remains in core-sql while its stale-read case is unresolved.
     - name: Check regression coverage manifests
       run: |
         dups=$(cat test/regression-buckets/*.txt | sort | uniq -d)

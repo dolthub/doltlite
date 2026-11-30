@@ -1,27 +1,4 @@
-#
-# doltlite.mk -- prolly engine and version-control layer build definitions.
-#
-# Kept out of main.mk so upstream SQLite changes to main.mk merge without
-# stepping on doltlite's additions. Included from main.mk at the point
-# where these lines append to LIBOBJS0 and OPT_FEATURE_FLAGS, so ordering
-# is identical to having them inline.
-#
-#
-# Prolly tree engine objects (when DOLTLITE_PROLLY=1)
-#
-#
-# BLAKE3 SIMD object selection. The vendored BLAKE3 ships a runtime
-# dispatcher that picks the best path on the current CPU; we only need
-# to compile the SIMD source files that are valid for the target
-# architecture. We probe via $(CC) (not $(B.cc)) because the wasm
-# cross-compile path overrides only CC on the make command line, while
-# B.cc stays bound to the host's cc from the autoconf-generated
-# Makefile. Pass $(CFLAGS) into the probe too: an Apple-clang macOS
-# cross-build keeps CC but selects the target arch via `-arch x86_64`
-# in CFLAGS, and `cc -arch x86_64 -dumpmachine` reports the x86_64
-# triple — without the flag the probe would report the host's arm64
-# and wrongly pick blake3_neon.o.
-#
+# Keep DoltLite build rules here to reduce upstream main.mk conflicts.
 BLAKE3_TARGET_TRIPLE := $(shell $(CC) $(CFLAGS) -dumpmachine 2>/dev/null)
 ifneq (,$(findstring wasm,$(BLAKE3_TARGET_TRIPLE))$(findstring emscripten,$(BLAKE3_TARGET_TRIPLE)))
   # emcc/wasm32: SIMD intrinsics need -msimd128, which we don't want
@@ -94,7 +71,6 @@ ifneq ($(DOLTLITE_ENABLE_CHUNK_SOURCE),1)
 endif
 LIBOBJS0 := $(filter-out vec1.o,$(LIBOBJS0))
 ifeq ($(DOLTLITE_PROLLY),1)
-  # Replace btree.o/pager.o/wal.o/btmutex.o/backup.o with prolly engine
   LIBOBJS0 := $(filter-out btree.o pager.o wal.o btmutex.o backup.o,$(LIBOBJS0))
   LIBOBJS0 += $(PROLLY_OBJS)
   ifeq ($(DOLTLITE_VEC1),1)
@@ -108,7 +84,6 @@ ifeq ($(DOLTLITE_PROLLY),1)
   OPT_FEATURE_FLAGS += -DDOLTLITE_ENABLE_CHUNK_SOURCE=$(DOLTLITE_ENABLE_CHUNK_SOURCE)
   OPT_FEATURE_FLAGS += -DMBEDTLS_THREADING_C -DMBEDTLS_THREADING_PTHREAD \
                        -DMBEDTLS_PSA_KEY_SLOT_COUNT=256
-  # Generate a real doltlite amalgamation (prolly engine + VC layer woven in).
   AMALGAMATION_GEN_FLAGS += --doltlite
   # Source headers and the portable BLAKE3 sources that aren't in $(SRC) but the
   # amalgamation must inline; copied into tsrc by the .target_source rule.
@@ -126,7 +101,6 @@ ifeq ($(DOLTLITE_PROLLY),1)
     $(wildcard $(TOP)/ext/mbedtls/include/psa/*.h) \
     $(wildcard $(TOP)/ext/mbedtls/library/*.c) \
     $(wildcard $(TOP)/ext/mbedtls/library/*.h)
-  # Files the amalgamation needs that do not match those patterns.
   DOLTLITE_EXTRA_TSRC = \
     $(TOP)/src/record_codec.h \
     $(TOP)/src/btree_orig_prefix.h $(TOP)/src/btree_orig_api.h \

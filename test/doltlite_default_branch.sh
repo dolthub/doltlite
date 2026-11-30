@@ -117,7 +117,6 @@ SELECT dolt_commit('-A','-m','init');
 SELECT dolt_branch('feat');
 EOF
 
-# 1. Write-statement guard: 1-arg rejected, 0-arg allowed
 err=$("$DOLTLITE" "$GDB" "INSERT INTO t SELECT dolt_default_branch('feat');" 2>&1)
 case "$err" in *"write statement"*) pass=$((pass+1)) ;;
   *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES write_stmt_setter_rejected"

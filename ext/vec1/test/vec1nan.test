@@ -102,8 +102,7 @@ do_execsql_test 2.2 {
   PRAGMA integrity_check;
 } {33 ok}
 
-# Regression test for #5922: vec1ScanBlocked must not silently drop rows
-# whose quantized L2 distance overflows float to +INFINITY.
+# A full scan includes rows whose quantized L2 distance is +INFINITY.
 do_execsql_test 2.3 {
   SELECT count(*) FROM v3(
     vec1_from_json('[2e19,2e19,2e19,2e19,2e19,2e19,2e19,2e19]'),
@@ -120,8 +119,7 @@ do_execsql_test 2.4 {
   );
 } {4}
 
-# Regression test for #5902: vec1DecodeModel must reject model blobs
-# containing NaN or Inf floats in their payload.
+# Model blobs with non-finite payload values are invalid.
 do_test 3.0 {
   set mod [db one { SELECT b FROM m3 }]
   set hdr [string range $mod 0 23]
@@ -135,8 +133,7 @@ do_test 3.0 {
     [catchsql { INSERT INTO v3(cmd, arg) VALUES('rebuild', $mod_inf) }]
 } {{1 {vec1: model contains non-finite value}} {1 {vec1: model contains non-finite value}}}
 
-# Regression test for #5914: vec1NormalizeVector must not overflow on 1e20
-# or underflow on 1e-25 vectors under cosine distance.
+# Cosine normalization must handle both 1e20 and 1e-25 inputs.
 reset_db
 vec1_load db
 do_execsql_test 4.0 {
@@ -173,7 +170,7 @@ do_execsql_test 4.2 {
   ORDER BY rowid;
 } {2 4}
 
-# Regression test for #5921: BQ encode/decode must not overflow float32
+# BQ encode/decode must not overflow float32
 # norm-squared on 1e20 vectors.
 reset_db
 vec1_load db

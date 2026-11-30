@@ -109,7 +109,6 @@ jobs:
         tar -xzf crash-build.tar.gz
         tar -xzf fuzz-build.tar.gz
 
-    # ── 1) crash-sqlite ──────────────────────────────────────────────
     - name: Native crash recovery test (SQLITE_TEST)
       run: |
         cd build-crash
@@ -120,13 +119,11 @@ jobs:
         cd build-crash
         bash ../test/crash_injection_test.sh ./doltlite-crashtest
 
-    # ── 2) history-independence ──────────────────────────────────────
     - name: History independence tests
       run: |
         cd build
         bash ../test/history_independence_test.sh ./doltlite
 
-    # ── 3) fuzz-replaywal ────────────────────────────────────────────
     - name: Run csReplayWal fuzzer (1m)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0

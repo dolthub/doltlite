@@ -467,7 +467,7 @@ src close
 forcedelete backup-shm-src.db
 
 # A failed sqlite3_backup_step must remove both the staged -backup-tmp file
-# and its hidden .-backup-tmp-lock sidecar (issue #5868).
+# and its hidden .-backup-tmp-lock sidecar.
 testvfs backup_fail_vfs
 backup_fail_vfs filter xWrite
 proc backup_fail_write {method file args} {

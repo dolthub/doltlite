@@ -50,7 +50,6 @@ func main() {
 	// Force a single connection so branch state is preserved across queries.
 	db.SetMaxOpenConns(1)
 
-	// ---- 1. Create schema and first commit ----
 	fmt.Println("== Create schema and first commit ==\n")
 	exec(db, `CREATE TABLE employees(
 		id INTEGER PRIMARY KEY,
@@ -74,7 +73,6 @@ func main() {
 	rows.Close()
 	fmt.Println()
 
-	// ---- 2. Create a branch and make changes ----
 	fmt.Println("== Branch and modify ==\n")
 	exec(db, "SELECT dolt_branch('feature')")
 	exec(db, "SELECT dolt_checkout('feature')")
@@ -85,7 +83,6 @@ func main() {
 	hash = queryVal(db, "SELECT dolt_commit('-A', '-m', 'Rename Tim, add Daylon')")
 	fmt.Printf("  commit: %s\n\n", hash)
 
-	// ---- 3. Point-in-time query ----
 	fmt.Println("== Point-in-time query (main vs feature) ==\n")
 
 	fmt.Println("Employees on feature (current branch):")
@@ -110,7 +107,6 @@ func main() {
 	rows.Close()
 	fmt.Println()
 
-	// ---- 4. Merge ----
 	fmt.Println("== Merge feature into main ==\n")
 	exec(db, "SELECT dolt_checkout('main')")
 	exec(db, "SELECT dolt_merge('feature')")
@@ -126,7 +122,6 @@ func main() {
 	rows.Close()
 	fmt.Println()
 
-	// ---- 5. Audit log ----
 	fmt.Println("== Audit log: all changes to employees ==\n")
 	rows, _ = db.Query("SELECT diff_type, to_id, to_first_name, to_last_name FROM dolt_diff_employees")
 	for rows.Next() {
@@ -138,7 +133,6 @@ func main() {
 	rows.Close()
 	fmt.Println()
 
-	// ---- 6. Commit log ----
 	fmt.Println("== Full commit log ==\n")
 	rows, _ = db.Query("SELECT commit_hash, message FROM dolt_log")
 	for rows.Next() {
@@ -149,7 +143,6 @@ func main() {
 	rows.Close()
 	fmt.Println()
 
-	// ---- 7. Tag ----
 	fmt.Println("== Tag current state ==\n")
 	exec(db, "SELECT dolt_tag('v1.0')")
 	rows, _ = db.Query("SELECT tag_name, tag_hash FROM dolt_tags")

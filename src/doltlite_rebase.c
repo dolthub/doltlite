@@ -512,7 +512,6 @@ static int doltliteRebaseCollectReplaySet(
     doltliteCommitClear(&c);
   }
 
-  /* BFS from HEAD: walk all parents, replay only non-merge commits. */
   qHead = qTail = 0;
   queue[qTail++] = *pHeadHash;
 

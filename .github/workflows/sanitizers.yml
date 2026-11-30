@@ -120,8 +120,7 @@ jobs:
         ./oom_dolt_fault_test
       timeout-minutes: 15
 
-    # The C regression corpus (~310k checks) under ASan/UBSan with leak
-    # detection — where the #1325/#1328 use-after-frees and leaks lived.
+    # Run the C regression suite with leak detection.
     - name: C regression corpus (ASan/UBSan)
       if: matrix.suite == 'native-c'
       run: cd build && ./doltlite_regression_test_c all

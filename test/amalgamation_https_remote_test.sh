@@ -98,7 +98,7 @@ DOLTLITE_CA_FILE="$tmp/cert.pem" DOLTLITE_CREDS_DIR="$tmp/creds" \
   "$probe" "$tmp/src.db" "$tmp/clone.db" \
   "https://localhost:$port/repo.db"
 
-# Verify amalgamation MbedTLS threading and PSA key slot configuration (#5855, #5856).
+# Verify amalgamation MbedTLS threading and PSA key slot configuration.
 cat >"$tmp/mbedtls_cfg_check.c" <<'EOF'
 #include "sqlite3.c"
 #if !defined(MBEDTLS_PSA_KEY_SLOT_COUNT) || MBEDTLS_PSA_KEY_SLOT_COUNT < 256
@@ -128,7 +128,7 @@ case "$(uname -s)" in
     ;;
 esac
 
-# Verify >16 concurrent TLS 1.3 connections do not exhaust PSA key slots (#5856).
+# Verify >16 concurrent TLS 1.3 connections do not exhaust PSA key slots.
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$port" "$tmp/cert.pem" <<'PY'
 import concurrent.futures

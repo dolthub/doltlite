@@ -117,7 +117,7 @@ foreach kind {notnull strict} {
   } {40 0 0 3 99 9 ok}
 }
 
-# Regression tests for #5861: TEMP tables named dolt_conflicts,
+# TEMP tables named dolt_conflicts,
 # dolt_constraint_violations, or dolt_schema_conflicts must not shadow
 # main.dolt_* virtual tables inside dolt_merge_status or
 # dolt_verify_constraints (hasRecordedViolations).

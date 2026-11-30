@@ -24874,7 +24874,6 @@ static void run_log_cycle_detection(void){
     check("log_cycle_shortcut2_ok", rc==SQLITE_DONE);
     check("log_cycle_shortcut2_rows", nRows==8);
 
-    /* Verify 2-node cycle returns SQLITE_CORRUPT cleanly. */
     sqlite3_mutex_enter(sqlite3_db_mutex(db));
     doltliteSetSessionHead(db, &cycleMergeHash);
     sqlite3_mutex_leave(sqlite3_db_mutex(db));
@@ -25182,7 +25181,6 @@ static void run_blame_cycle_detection(void){
     sqlite3_free(pData); pData = 0;
     doltliteCommitClear(&c);
 
-    /* Build a self-loop commit: self -> self */
     memset(selfHash.data, 0xD3, PROLLY_HASH_SIZE);
     memset(&c, 0, sizeof(c));
     c.parentHash = selfHash;

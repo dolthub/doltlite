@@ -1,14 +1,4 @@
 #!/bin/bash
-#
-# Package-level smoke test for dolthub/doltlite-php. Stages the package from
-# a build directory's shared library, installs it into a throwaway consumer
-# project through Composer (path repository, offline), and runs
-# smoke-test.php against the installed package. This exercises the real
-# package metadata -- autoload map, bundled library resolution -- not just
-# the raw source files.
-#
-# Usage: test-package.sh [build_dir]
-#        test-package.sh --staged <version> <package_dir> <engine_version>
 
 set -euo pipefail
 

@@ -105,7 +105,6 @@ type Error struct {
 
 func (e *Error) Error() string { return fmt.Sprintf("doltlite: %s (code %d)", e.Msg, e.Code) }
 
-// Driver implements driver.Driver.
 type Driver struct{}
 
 func (Driver) Open(name string) (driver.Conn, error) {
@@ -279,14 +278,12 @@ func dl_go_get_chunks(h C.uintptr_t, n C.int, hashes *C.uchar, outBytes **C.ucha
 	return C.DOLTLITE_SOURCE_OK
 }
 
-// errConnClosed is returned by run once the connection is torn down.
 var errConnClosed = errors.New("doltlite: connection is closed")
 
 func newConn() *conn {
 	return &conn{stmts: map[*stmt]struct{}{}}
 }
 
-// run performs an engine call unless the connection is already torn down.
 func (c *conn) run(fn func()) error {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
@@ -297,8 +294,7 @@ func (c *conn) run(fn func()) error {
 	return nil
 }
 
-// stop marks the connection torn down. Serialized with run, so a call already
-// under way finishes first.
+// Serialize retirement with run so in-flight calls finish first.
 func (c *conn) stop() {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
@@ -320,9 +316,8 @@ func (c *conn) Close() error {
 		return nil
 	}
 	c.closed = true
-	// Finalize what is still open before the handle goes. sqlite3_close_v2
-	// would otherwise keep it alive waiting for statements that will never be
-	// finalized, because their Close short-circuits on a closed connection.
+	// Finalize before retiring the connection. Otherwise sqlite3_close_v2
+	// leaves a zombie handle because statement Close skips retired connections.
 	live := make([]*stmt, 0, len(c.stmts))
 	for s := range c.stmts {
 		live = append(live, s)
@@ -524,7 +519,6 @@ func (c *conn) Begin() (driver.Tx, error) {
 	return &tx{c: c}, nil
 }
 
-// exec runs a statement that takes no parameters and returns no rows.
 func (c *conn) exec(query string) error {
 	s, err := c.Prepare(query)
 	if err != nil {

@@ -19,9 +19,8 @@ from performance_hotspot_search import CHOICES, Search, VERSION, family_fingerpr
 
 TEST_DIR = Path(__file__).resolve().parent
 TIMER = re.compile(r"Run Time: real ([0-9.]+) user [0-9.]+ sys [0-9.]+")
-# A confirmed finding is re-checked with a cache that holds the whole table.
-# If the gap then closes, it is the verify-on-read cost of re-reading chunks
-# (#3408), which is known and not filed.
+# A gap that closes when the cache holds the whole table is verify-on-read
+# overhead from rereading chunks. That cost is already tracked.
 CACHED_CHECK_KIB = 1048576
 UNCACHED_READS_ISSUE = 3408
 PENDING_EDITS_ISSUE = 3418
