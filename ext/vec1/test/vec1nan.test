@@ -200,5 +200,38 @@ do_execsql_test 5.0 {
   );
 } {ok 5}
 
+# Regression test for #5960: corrupted NaN in flat %_idx must not wedge
+# the KANN result heap; finite candidates must still be returned.
+foreach {tn dist} {
+  1 l2
+  2 cos
+} {
+  reset_db
+  vec1_load db
+  do_execsql_test 6.$tn.0 "
+    CREATE VIRTUAL TABLE v5960 USING vec1(v);
+    INSERT INTO v5960(rowid, v) VALUES
+      (1, vec1_from_json('\[1, 0, 0, 0\]')),
+      (2, vec1_from_json('\[0, 1, 0, 0\]')),
+      (3, vec1_from_json('\[0, 0, 1, 0\]')),
+      (4, vec1_from_json('\[0, 0, 0, 1\]'));
+    INSERT INTO v5960(cmd, arg) VALUES('rebuild', '{index:\"flat\", distance:\"$dist\"}');
+  " {}
+
+  # Overwrite the first vector's 16 bytes (offset 12 + 4*4 = 28 -> 1-based 29..44)
+  # with quiet NaN float32 values (0x7fc00000 -> LE 00 00 c0 7f).
+  do_execsql_test 6.$tn.1 {
+    UPDATE v5960_idx
+    SET val = substr(val, 1, 28)
+           || X'0000c07f0000c07f0000c07f0000c07f'
+           || substr(val, 45);
+  } {}
+
+  do_execsql_test 6.$tn.2 {
+    SELECT rowid FROM v5960(vec1_from_json('[0, 0, 0, 1]'), '{k: 3}')
+    ORDER BY rowid;
+  } {2 3 4}
+}
+
 finish_test
 

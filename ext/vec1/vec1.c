@@ -1056,7 +1056,9 @@ static int vec1ParseJsonConfig(
 
       case SQLITE_FLOAT:
         fVal = sqlite3_column_double(pStmt, 1);
-        if( fVal==(double)(i64)fVal ){
+        if( fVal>=-9223372036854775808.0 && fVal<9223372036854775808.0
+         && fVal==(double)(i64)fVal
+        ){
           iVal = (i64)fVal;
           eType = SQLITE_INTEGER;
         }
@@ -6637,12 +6639,13 @@ static int vec1CheckIdxSize(Vec1Tab *p, const u8 *aBlob, i64 nBlob){
   /* If the blob is smaller than 8 bytes, it must be corrupt */
   if( nBlob>=VEC1_LIST_SZHDR ){
 
-    /* Read the flags and number-of-entries fields */
+    /* Read the flags, number-of-entries, and tombstone-count fields */
     u32 flags = vec1GetU32(&aBlob[0]);
     i64 nEntry = (int)vec1GetU32(&aBlob[4]);
+    u32 nTombstone = vec1GetU32(&aBlob[8]);
     const i64 szRowid = ((flags & VEC1_LIST_64BIT) ? 8 : 4);
 
-    if( nEntry>=0 ){
+    if( nEntry>=0 && (i64)nTombstone<=nEntry ){
       if( p->mod.hdr.nCodebook>0 ){
         const i64 nBlk = ((nEntry+VEC1_PQ_BLOCKSIZE-1) / VEC1_PQ_BLOCKSIZE);
         const i64 szBlk = VEC1_PQ_BLOCKSIZE * vec1EncodedVectorSize(&p->mod);
@@ -8672,7 +8675,7 @@ static int vec1DoKANNBucket(
           fDist = vec1L2Dist(pQuery->aVector, aFull, nElem);
         }
 
-        vec1HeapInsert(pHeap, iRowid, fDist);
+        if( fDist==fDist ) vec1HeapInsert(pHeap, iRowid, fDist);
       }
     }
     VEC1_QINSTR_STOP(pTab, VEC1_QINSTR_PQSCAN);
@@ -8976,7 +8979,7 @@ static int vec1ParseQueryParamCb(
         break;
   
       case 2: assert( sqlite3_stricmp("streaming", zOpt)==0 );
-        pQuery->bStreaming = ((int)fVal) ? 1 : 0;
+        pQuery->bStreaming = (fVal!=0.0) ? 1 : 0;
         break;
   
       default: assert( sqlite3_stricmp("nprobe_slack", zOpt)==0 );
@@ -9138,7 +9141,11 @@ static int vecIsIntegerValue(sqlite3_value *pVal){
   if( sqlite3_value_numeric_type(pVal)==SQLITE_INTEGER ) return 1;
   if( sqlite3_value_numeric_type(pVal)==SQLITE_FLOAT ){
     double fVal = sqlite3_value_double(pVal);
-    if( fVal==(double)((i64)fVal) ) return 1;
+    if( fVal>=-9223372036854775808.0 && fVal<9223372036854775808.0
+     && fVal==(double)((i64)fVal)
+    ){
+      return 1;
+    }
   }
   return 0;
 }
@@ -10133,10 +10140,12 @@ static int vec1WriteMeta(
 }
 
 /*
-** A serialized meta-value is stored in buffer aBuf. Return the size in
-** bytes of the meta value.
+** A serialized meta-value is stored in buffer aBuf of size nBuf bytes.
+** Return the size in bytes of the meta value, or -1 if the buffer is
+** truncated or corrupt.
 */
-static i64 vec1MetaValueSize(const u8 *aBuf){
+static i64 vec1MetaValueSize(const u8 *aBuf, i64 nBuf){
+  if( nBuf<=0 ) return -1;
   switch( aBuf[0] ){
     case 0: return 1;               /* NULL */
     case 1: return 2;               /* 1-byte integer */
@@ -10150,9 +10159,26 @@ static i64 vec1MetaValueSize(const u8 *aBuf){
       **   text (odd V values) : V = (2N + 5)  ->  N = (V - 5) / 2
       **   blob (even V values): V = (2N + 6)  ->  N = (V - 6) / 2
       */
-      i64 V = 0;
-      int n = vec1GetVarint(aBuf, (u64*)&V);
-      return (((V-5)/2) & (i64)0xFFFFFFFF) + n;
+      u64 V = 0;
+      int n = 0;
+      if( aBuf[0] & 0x80 ){
+        int ii;
+        int nLim = (nBuf < 9) ? (int)nBuf : 9;
+        V = (aBuf[0] & 0x7F);
+        for(ii=1; ii<nLim; ii++){
+          V = (V<<7) + (aBuf[ii] & 0x7F);
+          if( (aBuf[ii] & 0x80)==0 ){
+            n = ii + 1;
+            break;
+          }
+        }
+        if( n==0 ) return -1;
+      }else{
+        V = aBuf[0];
+        n = 1;
+      }
+      if( V<5 ) return -1;
+      return (i64)(((V-5)/2) & (u64)0xFFFFFFFF) + n;
     }
   }
 }
@@ -10441,8 +10467,15 @@ static int vec1ListBuilderCompress(
       u8 *a = pMeta->buf.a;
 
       if( pMeta->format==VEC1_META_GENERIC ){
-        i64 nIn = vec1MetaValueSize(&a[aMetaIn[iMeta]]);
-        if( nIn<=0 || nIn>pMeta->buf.n-aMetaIn[iMeta] ){
+        i64 nRem;
+        i64 nIn;
+        if( aMetaIn[iMeta]>=pMeta->buf.n ){
+          sqlite3_free(aMetaIn);
+          return VEC1_CORRUPT;
+        }
+        nRem = pMeta->buf.n - aMetaIn[iMeta];
+        nIn = vec1MetaValueSize(&a[aMetaIn[iMeta]], nRem);
+        if( nIn<=0 || nIn>nRem ){
           sqlite3_free(aMetaIn);
           return VEC1_CORRUPT;
         }
@@ -11059,8 +11092,10 @@ static int vec1WriterMetaFromPacked(
   int iOff = *piOff;
   for(ii=0; ii<pWriter->pTab->nMeta; ii++){
     Vec1MetaBuilder *pTo = &pWriter->aBld[iBucket].aMeta[ii];
-    i64 n = vec1MetaValueSize(&pBuf->a[iOff]);
-    int rc = vec1BufferGrow(&pTo->buf, n);
+    i64 n = vec1MetaValueSize(&pBuf->a[iOff], pBuf->n - iOff);
+    int rc;
+    if( n<=0 || n>(pBuf->n - iOff) ) return VEC1_CORRUPT;
+    rc = vec1BufferGrow(&pTo->buf, n);
     vec1MetaValueUpdateFlags(&pBuf->a[iOff], &pTo->flags);
     if( rc!=SQLITE_OK ) return rc;
     memcpy(&pTo->buf.a[pTo->buf.n], &pBuf->a[iOff], n);
@@ -11368,6 +11403,7 @@ static int vec1RebuildIndex(Vec1Tab *pTab, int nThread){
   Vec1JobQueue *pQueue = 0;       /* Job queue for multi-threaded rebuilds */
   Vec1QuantizeJob *pQJ = 0;
   int nRow = 0;
+  int bBaseDone = 0;
   i64 iFirstInRange = VEC1_SMALLEST_INT64;
 
   assert( pTab->cfg.nElem==(int)pTab->mod.hdr.nElem || pTab->mod.hdr.nElem==0 );
@@ -11411,14 +11447,6 @@ static int vec1RebuildIndex(Vec1Tab *pTab, int nThread){
     int nVec = 0;
     const float *aVec = 0;
 
-    nRow++;
-    if( bZeroBase && nRow==VEC1_ROWS_PER_BASE_UPDATE ){
-      rc = vec1UpdateBaseRows(pTab, iFirstInRange, id);
-      if( rc!=SQLITE_OK ) break;
-      iFirstInRange = id+1;
-      nRow = 0;
-    }
-
     nVec = sqlite3_column_bytes(pStmt, 1);
     aVec = (const float*)sqlite3_column_blob(pStmt, 1);
 
@@ -11433,6 +11461,16 @@ static int vec1RebuildIndex(Vec1Tab *pTab, int nThread){
         rc = vec1WriterVector(p, id, aVec, &iBucket);
         if( rc==SQLITE_OK ){
           rc = vec1WriterMetaFromStmt(p, iBucket, pStmt);
+        }
+        nRow++;
+        if( rc==SQLITE_OK && nRow==VEC1_ROWS_PER_BASE_UPDATE ){
+          rc = vec1UpdateBaseRows(pTab, iFirstInRange, id);
+          if( id<VEC1_LARGEST_INT64 ){
+            iFirstInRange = id+1;
+          }else{
+            bBaseDone = 1;
+          }
+          nRow = 0;
         }
       }else{
         if( pQJ==0 ){
@@ -11477,7 +11515,7 @@ static int vec1RebuildIndex(Vec1Tab *pTab, int nThread){
     }
   }
 
-  if( rc==SQLITE_OK && bZeroBase ){
+  if( rc==SQLITE_OK && bZeroBase && !bBaseDone ){
     rc = vec1UpdateBaseRows(pTab, iFirstInRange, VEC1_LARGEST_INT64);
   }
 
@@ -11998,7 +12036,7 @@ static int vec1DeleteByRowid(Vec1Tab *pTab, i64 iRowid){
         if( loc.pList==0 && loc.pBlob==0 ){
           /* Missing row. This is an error. */
           rc = VEC1_CORRUPT;
-        }else if( (loc.nTombstone+1) > VEC1_TOMBSTONE_THRESHOLD(loc.nEntry) ){
+        }else if( ((i64)loc.nTombstone+1) > VEC1_TOMBSTONE_THRESHOLD(loc.nEntry) ){
           /* This delete would cause the list's tombstone count to exceed
           ** the threshold. So reorganize the list and remove iRowid in
           ** one go.  */

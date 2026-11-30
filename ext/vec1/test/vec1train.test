@@ -521,5 +521,52 @@ do_execsql_test 13.1 {
   SELECT count(*) FROM vt_large((SELECT v FROM large_vecs WHERE id=1), '{k: 5}');
 } {ok 5}
 
+#-------------------------------------------------------------------------
+# Regression test for #5951: out-of-range float JSON args (1e30,
+# 9223372036854775808.0) must not invoke float-to-i64 / float-to-int UB.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 14.0 {
+  CREATE VIRTUAL TABLE v5951 USING vec1(v);
+  INSERT INTO v5951(rowid, v) VALUES
+    (1, vec1_from_json('[1, 0, 0, 0]')),
+    (2, vec1_from_json('[0, 1, 0, 0]')),
+    (3, vec1_from_json('[0, 0, 1, 0]')),
+    (4, vec1_from_json('[0, 0, 0, 1]'));
+  INSERT INTO v5951(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+} {}
+
+do_catchsql_test 14.1 {
+  SELECT vec1_train(v, '{nbucket: 1e30}') FROM v5951;
+} {1 {vec1: nbucket must be set to an integer value between 0 and 65536, or 0}}
+
+do_catchsql_test 14.2 {
+  SELECT vec1_train(v, '{nbucket: 9223372036854775808.0}') FROM v5951;
+} {1 {vec1: nbucket must be set to an integer value between 0 and 65536, or 0}}
+
+do_catchsql_test 14.3 {
+  SELECT rowid FROM v5951(vec1_from_json('[1, 0, 0, 0]'), '{k: 1e30}');
+} {1 {vec1: K must be an integer value between 0 and 33554432}}
+
+do_catchsql_test 14.4 {
+  SELECT rowid FROM v5951(vec1_from_json('[1, 0, 0, 0]'), '{k: 9223372036854775808.0}');
+} {1 {vec1: K must be an integer value between 0 and 33554432}}
+
+do_catchsql_test 14.5 {
+  SELECT rowid FROM v5951(vec1_from_json('[1, 0, 0, 0]'), 1e30);
+} {1 {vec1: K must be an integer value between 0 and 33554432}}
+
+do_catchsql_test 14.6 {
+  SELECT rowid FROM v5951(vec1_from_json('[1, 0, 0, 0]'), 9223372036854775808.0);
+} {1 {vec1: K must be an integer value between 0 and 33554432}}
+
+do_execsql_test 14.7 {
+  SELECT count(*) FROM v5951(vec1_from_json('[1, 0, 0, 0]'), '{k: 2, streaming: 1e30}');
+  SELECT count(*) FROM v5951(vec1_from_json('[1, 0, 0, 0]'), '{k: 2, streaming: -1e30}');
+  SELECT count(*) FROM v5951(vec1_from_json('[1, 0, 0, 0]'), '{k: 2, streaming: 0.0}');
+} {4 4 2}
+
 finish_test
 
