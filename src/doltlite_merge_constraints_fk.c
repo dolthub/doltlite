@@ -1184,6 +1184,24 @@ static int dlParsePieces(
   return rc;
 }
 
+static int dlEndsWithLineComment(const char *z, int n){
+  const char *p = z;
+  const char *e = z + n;
+  int lastLineComment = 0;
+  while( p<e ){
+    int type, k = (int)sqlite3GetToken((const u8*)p, &type);
+    if( k<=0 ) break;
+    if( p+k>e ) k = (int)(e - p);
+    if( type==TK_COMMENT && k>=2 && p[0]=='-' && p[1]=='-' ){
+      lastLineComment = 1;
+    }else{
+      lastLineComment = 0;
+    }
+    p += k;
+  }
+  return lastLineComment;
+}
+
 static int dlNeutralSql(const char *zSql, char **pzOut){
   DlPiece *a = 0;
   const char *zHead = 0, *zTail = 0;
@@ -1202,6 +1220,9 @@ static int dlNeutralSql(const char *zSql, char **pzOut){
     nKept++;
     if( a[i].kind==2 ){
       sqlite3_str_append(pStr, a[i].z, a[i].n);
+      if( dlEndsWithLineComment(a[i].z, a[i].n) ){
+        sqlite3_str_appendchar(pStr, 1, '\n');
+      }
       continue;
     }
     zPiece = sqlite3_mprintf("%.*s", a[i].n, a[i].z);
@@ -1379,7 +1400,7 @@ const char *dlFindClause(const char *zSql, const char *zRaw){
   for(p=zSql; *p; ){
     int type, n = sqlite3GetToken((const u8*)p, &type);
     if( n<=0 ) return 0;
-    if( type!=TK_SPACE && strncmp(p, zRaw, nRaw)==0 ){
+    if( type!=TK_SPACE && type!=TK_COMMENT && strncmp(p, zRaw, nRaw)==0 ){
       const char *q = p;
       while( q<p+nRaw ){
         int t2, m = sqlite3GetToken((const u8*)q, &t2);
@@ -1393,28 +1414,51 @@ const char *dlFindClause(const char *zSql, const char *zRaw){
   return 0;
 }
 
-int dlCutRaw(char **pzSql, const char *zRaw){
-  char *zSql, *hit, *start, *end, *zNew;
-  if( !pzSql || !*pzSql || !zRaw || !zRaw[0] ) return SQLITE_OK;
+int dlCutSpan(char **pzSql, const char *hit, const char *end){
+  char *zSql, *zNew;
+  const char *p, *prevPos = 0, *start = hit;
+  int prevType = 0;
+  if( !pzSql || !*pzSql || !hit || !end || hit>end ) return SQLITE_OK;
   zSql = *pzSql;
-  hit = (char*)dlFindClause(zSql, zRaw);
-  if( !hit ) return SQLITE_OK;
-  start = hit;
-  end = hit + strlen(zRaw);
-  while( start>zSql && isspace((unsigned char)start[-1]) ) start--;
-  if( start>zSql && start[-1]==',' ){
-    start--;
-  }else if( start>zSql && start[-1]=='(' ){
-    while( *end && isspace((unsigned char)*end) ) end++;
-    if( *end==',' ) end++;
-  }else{
-    start = hit;
+  for(p=zSql; p<hit; ){
+    int type, n = (int)sqlite3GetToken((const u8*)p, &type);
+    if( n<=0 || p+n>hit ) break;
+    if( type!=TK_SPACE && type!=TK_COMMENT ){
+      prevPos = p;
+      prevType = type;
+    }
+    p += n;
+  }
+  if( prevPos && prevType==TK_COMMA ){
+    start = prevPos;
+  }else if( prevPos && prevType==TK_LP ){
+    const char *q = end;
+    while( *q ){
+      int type, n = (int)sqlite3GetToken((const u8*)q, &type);
+      if( n<=0 ) break;
+      if( type==TK_SPACE || type==TK_COMMENT ){
+        q += n;
+        continue;
+      }
+      if( type==TK_COMMA ){
+        end = q + n;
+      }
+      break;
+    }
   }
   zNew = sqlite3_mprintf("%.*s%s", (int)(start-zSql), zSql, end);
   if( !zNew ) return SQLITE_NOMEM;
   sqlite3_free(zSql);
   *pzSql = zNew;
   return SQLITE_OK;
+}
+
+int dlCutRaw(char **pzSql, const char *zRaw){
+  const char *hit;
+  if( !pzSql || !*pzSql || !zRaw || !zRaw[0] ) return SQLITE_OK;
+  hit = dlFindClause(*pzSql, zRaw);
+  if( !hit ) return SQLITE_OK;
+  return dlCutSpan(pzSql, hit, hit + strlen(zRaw));
 }
 
 int dlRewriteColumns(
@@ -1454,6 +1498,9 @@ int dlRewriteColumns(
     if( nKept ) sqlite3_str_appendchar(pStr, 1, ',');
     nKept++;
     sqlite3_str_append(pStr, zEmit, nEmit);
+    if( dlEndsWithLineComment(zEmit, nEmit) ){
+      sqlite3_str_appendchar(pStr, 1, '\n');
+    }
   }
   if( rc==SQLITE_OK && zTail ) sqlite3_str_appendall(pStr, zTail);
   sqlite3_free(a);
