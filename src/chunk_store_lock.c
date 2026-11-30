@@ -1199,6 +1199,8 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
   rc = csReplayWalTail(cs, cs->file.iFileSize);
   if( rc!=SQLITE_OK ) return rc;
   csMarkRefsCommitted(cs);
+  cs->bTailTrusted = 0;
+  cs->nTailStreak = 0;
 
   /* Fold a grown recent set into the eager index in memory: a sorted
   ** merge every few thousand commits, instead of reopening the store.
@@ -1249,10 +1251,10 @@ static int csRefreshIfChanged(ChunkStore *cs, int *pChanged){
   /* Caller installed this path; adopt it. Heuristic detect cannot bless
   ** foreign content. */
   if( cs->adoptReplacement ){
-    cs->adoptReplacement = 0;
-    cs->movedReadOnly = 0;
     rc = csReloadFromDisk(cs);
     if( rc!=SQLITE_OK ) return rc;
+    cs->adoptReplacement = 0;
+    cs->movedReadOnly = 0;
     *pChanged = 1;
     return SQLITE_OK;
   }
