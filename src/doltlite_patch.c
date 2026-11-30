@@ -484,11 +484,15 @@ static int patchLoadColumnDefault(
     pOut->eType = SQLITE_FLOAT;
     pOut->r = sqlite3_value_double(pVal);
   }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    const void *pSrc = eType==SQLITE_TEXT
-        ? (const void*)sqlite3_value_text(pVal)
-        : sqlite3_value_blob(pVal);
-    int n = sqlite3_value_bytes(pVal);
-    u8 *pCopy = sqlite3_malloc(n ? n : 1);
+    const void *pSrc = 0;
+    int n = 0;
+    u8 *pCopy;
+    int rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
+    if( rc!=SQLITE_OK ){
+      sqlite3ValueFree(pVal);
+      return rc;
+    }
+    pCopy = sqlite3_malloc(n ? n : 1);
     if( !pCopy ){
       sqlite3ValueFree(pVal);
       return SQLITE_NOMEM;
@@ -1764,15 +1768,26 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
   (void)idxStr;
   patchRowsClear(pCur);
   if( !cs ) return SQLITE_OK;
-  if( (idxNum&1) && iArg<argc ) zArg1=(const char*)sqlite3_value_text(argv[iArg++]);
-  if( (idxNum&2) && iArg<argc ) zArg2=(const char*)sqlite3_value_text(argv[iArg++]);
-  if( (idxNum&4) && iArg<argc ) zArg3=(const char*)sqlite3_value_text(argv[iArg++]);
+  if( (idxNum&1) && iArg<argc ){
+    rc = doltliteValueText(argv[iArg++], &zArg1);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( (idxNum&2) && iArg<argc ){
+    rc = doltliteValueText(argv[iArg++], &zArg2);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( (idxNum&4) && iArg<argc ){
+    rc = doltliteValueText(argv[iArg++], &zArg3);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   nTvArgs=iArg;
   if( (idxNum&8) && iArg<argc ){
     sqlite3_value *pTypeVal=argv[iArg++];
-    if( sqlite3_value_type(pTypeVal)!=SQLITE_NULL
-     && !doltliteValueHasNul(pTypeVal) ){
-      zTypeFilter=(const char*)sqlite3_value_text(pTypeVal);
+    const char *zType = 0;
+    rc = doltliteValueText(pTypeVal, &zType);
+    if( rc!=SQLITE_OK ) return rc;
+    if( zType && !doltliteValueHasNul(pTypeVal) ){
+      zTypeFilter = zType;
     }
   }
   if( !zArg1 || ((idxNum&2) && !zArg2) || ((idxNum&4) && !zArg3) ){

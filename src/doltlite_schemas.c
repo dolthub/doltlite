@@ -635,8 +635,9 @@ static int shSliceEnd(
   sqlite3_value *pArg,
   ShEnd *pEnd
 ){
-  const char *zRef = sqlite3_value_type(pArg)==SQLITE_NULL
-      ? 0 : (const char*)sqlite3_value_text(pArg);
+  const char *zRef = 0;
+  int rc = doltliteValueText(pArg, &zRef);
+  if( rc!=SQLITE_OK ) return rc;
   return shSliceEndText(db, pVtab, zRef, doltliteValueHasNul(pArg), pEnd);
 }
 
@@ -649,21 +650,23 @@ static int shRangeEnds(
   ShEnd *pFrom,
   ShEnd *pTo
 ){
+  const char *zSpec = 0;
   char *zLeft = 0;
   char *zRight = 0;
   int rangeType = DOLTLITE_RANGE_NONE;
   int rc;
-  if( sqlite3_value_type(pArg)==SQLITE_NULL || doltliteValueHasNul(pArg) ){
-    return shSliceEnd(db, pVtab, pArg, pFrom);
+  rc = doltliteValueText(pArg, &zSpec);
+  if( rc!=SQLITE_OK ) return rc;
+  if( !zSpec || doltliteValueHasNul(pArg) ){
+    return shSliceEndText(db, pVtab, zSpec, doltliteValueHasNul(pArg), pFrom);
   }
-  rc = doltliteSplitRevisionRange((const char*)sqlite3_value_text(pArg),
-                                  &zLeft, &zRight, &rangeType);
+  rc = doltliteSplitRevisionRange(zSpec, &zLeft, &zRight, &rangeType);
   if( rc==SQLITE_NOTFOUND || rc==SQLITE_ERROR || rc==SQLITE_MISMATCH ){
     sqlite3_free(pVtab->zErrMsg);
     pVtab->zErrMsg = sqlite3_mprintf(rc==SQLITE_ERROR
         ? "dolt_diff_dolt_schemas: invalid revision range '%s'"
         : "dolt_diff_dolt_schemas requires both a from and a to revision",
-        (const char*)sqlite3_value_text(pArg));
+        zSpec);
     return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
   }
   if( rc!=SQLITE_OK ) return rc;

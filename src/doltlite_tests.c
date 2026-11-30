@@ -805,14 +805,16 @@ static int testRunFilter(sqlite3_vtab_cursor *pCursor,
     rc = testLoadArgument(pVtab->db, "*", &aDef, &nDef);
   }else{
     for(i=0; i<argc && rc==SQLITE_OK; i++){
-      const unsigned char *z = sqlite3_value_text(argv[i]);
+      const char *z = 0;
       int nBefore = nDef;
-      rc = testLoadArgument(pVtab->db, z ? (const char*)z : "NULL",
+      rc = doltliteValueText(argv[i], &z);
+      if( rc!=SQLITE_OK ) break;
+      rc = testLoadArgument(pVtab->db, z ? z : "NULL",
           &aDef, &nDef);
       if( rc==SQLITE_OK && nDef==nBefore ){
         sqlite3_free(pVtab->base.zErrMsg);
         pVtab->base.zErrMsg = sqlite3_mprintf(
-            "could not find tests for argument: %s", z ? z : (const unsigned char*)"NULL");
+            "could not find tests for argument: %s", z ? z : "NULL");
         rc = SQLITE_ERROR;
       }
     }

@@ -539,9 +539,11 @@ static int cvsFilter(sqlite3_vtab_cursor *cur, int n, const char *s, int a, sqli
   c->nTables = 0;
   c->iRow = 0;
   if( n==1 && a>=1 ){
-    const char *zTable = (const char*)sqlite3_value_text(v[0]);
+    const char *zTable;
     ConstraintViolationTable table;
     int found = 0;
+    rc = doltliteValueText(v[0], &zTable);
+    if( rc!=SQLITE_OK ) return rc;
     if( !zTable ) return SQLITE_OK;
     rc = loadViolationTable(vt->db, doltliteGetChunkStore(vt->db),
                             zTable, &table, &found);

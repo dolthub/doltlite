@@ -1165,10 +1165,14 @@ static int dtFilter(sqlite3_vtab_cursor *cur,
     }
     if( zBadRef ) rc = dtRefError(pVtab, zBadRef, rc);
   }else if( (idxNum & DT_IDX_RANGE_SPEC)!=0 && argc>=1 ){
-    const char *zSpec = (const char*)sqlite3_value_text(argv[0]);
-    int bNul = doltliteValueHasNul(argv[0]);
-    rc = bNul ? dtArgText(pVtab, argv[0], &zSpec)
-              : buildRangeSpecDiffPair(c, db, pVtab->zTableName, zSpec);
+    const char *zSpec = 0;
+    int bNul = 0;
+    rc = doltliteValueText(argv[0], &zSpec);
+    if( rc==SQLITE_OK ){
+      bNul = doltliteValueHasNul(argv[0]);
+      rc = bNul ? dtArgText(pVtab, argv[0], &zSpec)
+                : buildRangeSpecDiffPair(c, db, pVtab->zTableName, zSpec);
+    }
     if( bNul ){
       /* dtArgText reported the argument. */
     }else if( rc==SQLITE_MISMATCH ){

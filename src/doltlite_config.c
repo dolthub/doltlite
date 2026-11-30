@@ -30,7 +30,13 @@ static void doltliteConfigFunc(sqlite3_context *context, int argc, sqlite3_value
       "too many positional arguments to dolt_config", -1);
     return;
   }
-  zKey = (const char*)sqlite3_value_text(argv[0]);
+  {
+    int rc = doltliteValueText(argv[0], &zKey);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      return;
+    }
+  }
   if( !zKey ){
     sqlite3_result_error(context, "key required", -1);
     return;
@@ -116,7 +122,11 @@ static void doltliteDefaultBranchFunc(
         "dolt_default_branch(name): name must be text");
       return;
     }
-    zNew = (const char*)sqlite3_value_text(argv[0]);
+    rc = doltliteValueText(argv[0], &zNew);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return;
+    }
     if( !zNew || !zNew[0] ){
       doltliteVcResultError(ctx, db, "branch name required");
       return;
@@ -182,9 +192,13 @@ static void doltliteInternalMaterializeDefaultColumnFunc(
     sqlite3_result_int(ctx, 0);
     return;
   }
-  zDb = (const char*)sqlite3_value_text(argv[0]);
-  zTable = (const char*)sqlite3_value_text(argv[1]);
-  zColumn = (const char*)sqlite3_value_text(argv[2]);
+  rc = doltliteValueText(argv[0], &zDb);
+  if( rc==SQLITE_OK ) rc = doltliteValueText(argv[1], &zTable);
+  if( rc==SQLITE_OK ) rc = doltliteValueText(argv[2], &zColumn);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(ctx, rc);
+    return;
+  }
   if( !zDb || !zTable || !zColumn ){
     sqlite3_result_null(ctx);
     return;

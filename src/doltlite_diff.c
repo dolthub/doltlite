@@ -1028,21 +1028,19 @@ static int diffFilter(sqlite3_vtab_cursor *pCursor,
   memset(&startHash, 0, sizeof(startHash));
 
   if( (idxNum & DIFF_IDX_COMMIT_HASH) && argIdx<argc ){
-    if( doltliteValueHasNul(argv[argIdx]) ) return SQLITE_OK;
-    zHashArg = (const char*)sqlite3_value_text(argv[argIdx++]);
-    if( zHashArg ){
-      if( strcmp(zHashArg, "WORKING")==0 ){
-        workingOnly = 1;
-        pCur->pseudoFilter = 1;
-      }else if( strcmp(zHashArg, "STAGED")==0 ){
-        workingOnly = 1;
-        pCur->pseudoFilter = 2;
-      }else if( doltliteHexToHash(zHashArg, &startHash)==SQLITE_OK
-                && !prollyHashIsEmpty(&startHash) ){
-        useStart = 1;
-      }else{
-        return SQLITE_OK;
-      }
+    rc = doltliteValueText(argv[argIdx], &zHashArg);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !zHashArg || doltliteValueHasNul(argv[argIdx]) ) return SQLITE_OK;
+    argIdx++;
+    if( strcmp(zHashArg, "WORKING")==0 ){
+      workingOnly = 1;
+      pCur->pseudoFilter = 1;
+    }else if( strcmp(zHashArg, "STAGED")==0 ){
+      workingOnly = 1;
+      pCur->pseudoFilter = 2;
+    }else if( doltliteHexToHash(zHashArg, &startHash)==SQLITE_OK
+              && !prollyHashIsEmpty(&startHash) ){
+      useStart = 1;
     }else{
       return SQLITE_OK;
     }
@@ -1051,13 +1049,12 @@ static int diffFilter(sqlite3_vtab_cursor *pCursor,
   if( (idxNum & DIFF_IDX_TABLE_NAME) && argIdx<argc ){
     const char *z;
     /* NULL name matches no table. Unset filter would mean "no filter"; xBestIndex omits it. */
-    if( sqlite3_value_type(argv[argIdx])==SQLITE_NULL ) return SQLITE_OK;
-    if( doltliteValueHasNul(argv[argIdx]) ) return SQLITE_OK;
-    z = (const char*)sqlite3_value_text(argv[argIdx++]);
-    if( z ){
-      pCur->zFilterTable = sqlite3_mprintf("%s", z);
-      if( !pCur->zFilterTable ) return SQLITE_NOMEM;
-    }
+    rc = doltliteValueText(argv[argIdx], &z);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !z || doltliteValueHasNul(argv[argIdx]) ) return SQLITE_OK;
+    argIdx++;
+    pCur->zFilterTable = sqlite3_mprintf("%s", z);
+    if( !pCur->zFilterTable ) return SQLITE_NOMEM;
   }
 
   cs = doltliteGetChunkStore(db);

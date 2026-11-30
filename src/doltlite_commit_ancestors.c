@@ -173,7 +173,8 @@ static int caFilter(
   if( idxNum & CA_IDX_COMMIT_EQ ){
     const char *z;
     if( argc<=0 ) return SQLITE_OK;
-    z = (const char*)sqlite3_value_text(argv[0]);
+    rc = doltliteValueText(argv[0], &z);
+    if( rc!=SQLITE_OK ) return rc;
     if( !z || doltliteValueHasNul(argv[0])
         || doltliteHexToHash(z, &head)!=SQLITE_OK
         || prollyHashIsEmpty(&head) ){

@@ -436,7 +436,8 @@ static int cfFilter(sqlite3_vtab_cursor *cur, int n, const char *s, int a, sqlit
   c->aTables = 0;
   c->nTables = 0;
   if( n==1 && a>=1 ){
-    zTable = (const char*)sqlite3_value_text(v[0]);
+    rc = doltliteValueText(v[0], &zTable);
+    if( rc!=SQLITE_OK ) return rc;
     if( !zTable ) return SQLITE_OK;
   }
   rc = loadAllConflicts(vt->db, doltliteGetChunkStore(vt->db),

@@ -394,7 +394,11 @@ static int htFilter(sqlite3_vtab_cursor *cur,
     }
   }
   if( idxNum & HIST_IDX_COMMIT_EQ ){
-    const char *zHash = iArg<argc ? (const char*)sqlite3_value_text(argv[iArg]) : 0;
+    const char *zHash = 0;
+    if( iArg<argc ){
+      rc = doltliteValueText(argv[iArg], &zHash);
+      if( rc!=SQLITE_OK ) return rc;
+    }
     if( !zHash || doltliteValueHasNul(argv[iArg])
      || doltliteHexToHash(zHash, &startHash)!=SQLITE_OK
      || prollyHashIsEmpty(&startHash) ){

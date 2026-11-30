@@ -1059,12 +1059,16 @@ int mergeColDefaultsLoad(
           break;
         case SQLITE_TEXT:
         case SQLITE_BLOB: {
-          int isText = sqlite3_value_type(pVal)==SQLITE_TEXT;
-          const void *p = isText
-              ? (const void*)sqlite3_value_text(pVal)
-              : sqlite3_value_blob(pVal);
-          int n = sqlite3_value_bytes(pVal);
+          int eValType = sqlite3_value_type(pVal);
+          const void *p = 0;
+          int n = 0;
           u8 *pCopy = 0;
+          rc = doltliteValueTextOrBlob(pVal, eValType, &p, &n);
+          if( rc!=SQLITE_OK ){
+            sqlite3_finalize(pEval);
+            sqlite3_free(zEval);
+            goto done;
+          }
           if( n>0 ){
             pCopy = sqlite3_malloc(n);
             if( !pCopy ){
@@ -1076,7 +1080,7 @@ int mergeColDefaultsLoad(
             memcpy(pCopy, p, n);
           }
           pOut->apOwned[cid] = pCopy;
-          m->eType = isText ? SQLITE_TEXT : SQLITE_BLOB;
+          m->eType = eValType;
           m->p = pCopy;
           m->n = n;
           break;
@@ -1178,16 +1182,11 @@ static int relayoutApplyAffinity(
     }else if( eType==SQLITE_FLOAT ){
       m->r = sqlite3_value_double(pVal);
     }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-      if( eType==SQLITE_TEXT ) p = sqlite3_value_text(pVal);
-      else p = sqlite3_value_blob(pVal);
-      n = sqlite3_value_bytes(pVal);
-      if( n>0 ){
-        if( !p ) rc = SQLITE_NOMEM;
-        else{
-          pCopy = sqlite3_malloc(n);
-          if( !pCopy ) rc = SQLITE_NOMEM;
-          else memcpy(pCopy, p, n);
-        }
+      rc = doltliteValueTextOrBlob(pVal, eType, &p, &n);
+      if( rc==SQLITE_OK && n>0 ){
+        pCopy = sqlite3_malloc(n);
+        if( !pCopy ) rc = SQLITE_NOMEM;
+        else memcpy(pCopy, p, n);
       }
       if( rc==SQLITE_OK ){
         m->p = pCopy;

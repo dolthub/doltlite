@@ -120,4 +120,52 @@ db1 close
 db2 close
 forcedelete test_hashof_peer.db
 
+if {[info commands sqlite3_memdebug_fail] ne ""} {
+  sqlite3 db test.db
+  set expected_head [db one {SELECT dolt_hashof('HEAD')}]
+  set expected_db_head2 [db one {SELECT dolt_hashof_db('HEAD')}]
+  set expected_user [db one {SELECT dolt_config('user.name')}]
+  db close
+
+  foreach {tname sql expected} [list \
+    hashof      "SELECT dolt_hashof(hex_to_utf16be('0048004500410044'))" $expected_head \
+    hashof_db   "SELECT dolt_hashof_db(hex_to_utf16be('0048004500410044'))" $expected_db_head2 \
+    merge_base  "SELECT dolt_merge_base(hex_to_utf16be('0048004500410044'), 'HEAD')" $expected_head \
+    config      "SELECT dolt_config(hex_to_utf16be('0075007300650072002e006e0061006d0065'))" $expected_user \
+  ] {
+    do_test 3.utf16-oom-$tname {
+      sqlite3 oomdb test.db
+      sqlite3_db_config_lookaside oomdb 0 0 0
+      set bad ""
+      set saw_nomem 0
+      for {set i 1} {$i <= 50} {incr i} {
+        set stmt [sqlite3_prepare_v2 oomdb $sql -1 dummy]
+        sqlite3_memdebug_fail $i -repeat 0
+        set rc [sqlite3_step $stmt]
+        set pending [sqlite3_memdebug_pending]
+        sqlite3_memdebug_fail -1
+        set val ""
+        set typ ""
+        if {$rc eq "SQLITE_ROW"} {
+          set typ [sqlite3_column_type $stmt 0]
+          set val [sqlite3_column_text $stmt 0]
+        }
+        set frc [sqlite3_finalize $stmt]
+        if {$rc eq "SQLITE_NOMEM" || $frc eq "SQLITE_NOMEM"} {
+          set saw_nomem 1
+        } elseif {$rc ne "SQLITE_ROW"} {
+          set bad "rc:$i:$rc:$frc"
+          break
+        } elseif {$typ eq "NULL" || $val ne $expected} {
+          set bad "val:$i:$typ:$val"
+          break
+        }
+        if {$pending > 0} break
+      }
+      oomdb close
+      list $bad $saw_nomem
+    } {{} 1}
+  }
+}
+
 finish_test

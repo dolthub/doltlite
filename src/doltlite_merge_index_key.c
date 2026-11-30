@@ -198,11 +198,15 @@ int doltliteColumnDefaultSerialValue(
     pOut->eType = SQLITE_FLOAT;
     pOut->r = sqlite3_value_double(pVal);
   }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    const void *pSrc = eType==SQLITE_TEXT
-        ? (const void*)sqlite3_value_text(pVal)
-        : sqlite3_value_blob(pVal);
-    int n = sqlite3_value_bytes(pVal);
-    u8 *pCopy = sqlite3_malloc(n ? n : 1);
+    const void *pSrc = 0;
+    int n = 0;
+    u8 *pCopy;
+    rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
+    if( rc!=SQLITE_OK ){
+      sqlite3ValueFree(pVal);
+      return rc;
+    }
+    pCopy = sqlite3_malloc(n ? n : 1);
     if( !pCopy ){
       sqlite3ValueFree(pVal);
       return SQLITE_NOMEM;
@@ -346,16 +350,19 @@ static int evalExprOnRecord(
     pOut->eType = SQLITE_FLOAT;
     pOut->r = sqlite3_value_double(pVal);
   }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    n = sqlite3_value_bytes(pVal);
+    const void *pSrc = 0;
+    rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
+    if( rc!=SQLITE_OK ){
+      sqlite3_finalize(pStmt);
+      return rc;
+    }
     *ppKeep = sqlite3_malloc(n ? n : 1);
     if( !*ppKeep ){
       sqlite3_finalize(pStmt);
       return SQLITE_NOMEM;
     }
     if( n>0 ){
-      memcpy(*ppKeep, eType==SQLITE_TEXT
-             ? (const void*)sqlite3_value_text(pVal)
-             : sqlite3_value_blob(pVal), n);
+      memcpy(*ppKeep, pSrc, n);
     }
     pOut->eType = eType;
     pOut->p = *ppKeep;

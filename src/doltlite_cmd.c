@@ -634,7 +634,12 @@ static void doltliteAtomicCommandFunc(
     eScope = DOLTLITE_CMD_SCOPED;
   }
   if( argc==1 && sqlite3_value_type(argv[0])==SQLITE_TEXT ){
-    const char *z = (const char*)sqlite3_value_text(argv[0]);
+    const char *z;
+    int rc = doltliteValueText(argv[0], &z);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return;
+    }
     if( z && strcmp(z, "--abort")==0 ) eScope = DOLTLITE_CMD_SCOPED;
   }
   doltliteRunCommand(ctx, argc, argv, eScope);

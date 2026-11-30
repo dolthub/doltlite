@@ -116,6 +116,47 @@ static SQLITE_INLINE int doltliteValueHasNul(sqlite3_value *pValue){
   return z && memchr(z, 0, (size_t)sqlite3_value_bytes(pValue))!=0;
 }
 
+/* Extract a UTF-8 C string from pVal, distinguishing SQL NULL (*pzOut = 0,
+** SQLITE_OK) from OOM during encoding conversion (SQLITE_NOMEM). */
+static SQLITE_INLINE int doltliteValueText(
+  sqlite3_value *pVal,
+  const char **pzOut
+){
+  const char *z;
+  if( !pVal || sqlite3_value_type(pVal)==SQLITE_NULL ){
+    *pzOut = 0;
+    return SQLITE_OK;
+  }
+  z = (const char*)sqlite3_value_text(pVal);
+  if( !z ) return SQLITE_NOMEM;
+  *pzOut = z;
+  return SQLITE_OK;
+}
+
+/* Extract raw bytes of a SQLITE_TEXT or SQLITE_BLOB value, returning
+** SQLITE_NOMEM if text conversion or blob materialization fails on OOM. */
+static SQLITE_INLINE int doltliteValueTextOrBlob(
+  sqlite3_value *pVal,
+  int eType,
+  const void **ppOut,
+  int *pnOut
+){
+  const void *p;
+  int n;
+  if( eType==SQLITE_TEXT ){
+    p = (const void*)sqlite3_value_text(pVal);
+    if( !p ) return SQLITE_NOMEM;
+    n = sqlite3_value_bytes(pVal);
+  }else{
+    p = sqlite3_value_blob(pVal);
+    n = sqlite3_value_bytes(pVal);
+    if( n>0 && !p ) return SQLITE_NOMEM;
+  }
+  *ppOut = p;
+  *pnOut = n;
+  return SQLITE_OK;
+}
+
 static SQLITE_INLINE int doltliteSplitRevisionRange(
   const char *zSpec,
   char **pzLeft,

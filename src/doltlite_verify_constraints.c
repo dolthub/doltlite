@@ -328,7 +328,12 @@ static void doltVerifyConstraintsFunc(
   if( doltliteCmdRejectDetached(context) ) return;
   if( doltliteCmdRejectReadOnly(context) ) return;
   for(i=0; i<argc; i++){
-    const char *zArg = (const char*)sqlite3_value_text(argv[i]);
+    const char *zArg = 0;
+    rc = doltliteValueText(argv[i], &zArg);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      goto cleanup;
+    }
     if( !zArg || !zArg[0] ){
       sqlite3_result_error(context, "invalid empty argument", -1);
       goto cleanup;

@@ -1593,7 +1593,8 @@ static int statusFilter(sqlite3_vtab_cursor *pCursor,
   }
   if( idxNum & STATUS_IDX_TABLE_EQ ){
     if( iArg>=argc ) return SQLITE_OK;
-    zTableFilter = (const char*)sqlite3_value_text(argv[iArg++]);
+    rc = doltliteValueText(argv[iArg++], &zTableFilter);
+    if( rc!=SQLITE_OK ) return rc;
     if( !zTableFilter ) return SQLITE_OK;
   }
 

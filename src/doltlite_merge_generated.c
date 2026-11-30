@@ -620,20 +620,22 @@ int mergeDefaultRecordInit(sqlite3 *db, Table *pTab, u8 **ppRec, int *pnRec){
         hasNonNull = 1;
         break;
       case SQLITE_TEXT:
-        aMem[i].eType = SQLITE_TEXT;
-        aMem[i].p = sqlite3_value_text(apVal[i]);
-        aMem[i].n = sqlite3_value_bytes(apVal[i]);
+      case SQLITE_BLOB: {
+        int eType = sqlite3_value_type(apVal[i]);
+        const void *pSrc = 0;
+        int nSrc = 0;
+        rc = doltliteValueTextOrBlob(apVal[i], eType, &pSrc, &nSrc);
+        if( rc!=SQLITE_OK ) break;
+        aMem[i].eType = eType;
+        aMem[i].p = (const u8*)pSrc;
+        aMem[i].n = nSrc;
         hasNonNull = 1;
         break;
-      case SQLITE_BLOB:
-        aMem[i].eType = SQLITE_BLOB;
-        aMem[i].p = sqlite3_value_blob(apVal[i]);
-        aMem[i].n = sqlite3_value_bytes(apVal[i]);
-        hasNonNull = 1;
-        break;
+      }
       default:
         break;
     }
+    if( rc!=SQLITE_OK ) break;
   }
 
   if( rc==SQLITE_OK && hasNonNull ){
