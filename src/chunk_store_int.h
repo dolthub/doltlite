@@ -59,6 +59,8 @@ int csFileSizeByName(sqlite3_vfs *pVfs, const char *zPath, i64 *pSize);
 int csDiskStateMatchesMemory(ChunkStore *cs);
 int csOpenFile(sqlite3_vfs *pVfs, const char *zPath, sqlite3_file **ppFile,
                int flags, int *pOutFlags);
+int csOpenWithOptions(ChunkStore *cs, sqlite3_vfs *pVfs,
+                      const char *zFilename, int flags, int noReadLock);
 int csSyncFile(ChunkStore *cs);
 int csClampedSectorSize(sqlite3_file *pFile);
 int csZeroTailProbeSize(sqlite3_file *pFile);

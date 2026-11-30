@@ -556,7 +556,13 @@ int csRestoreOrMergeLocalRefs(
     cs->refs.refsHash = *pSavedRefsHash;
     return SQLITE_OK;
   }
-  {
+  if( diskMoved
+   && prollyHashCompare(&cs->refs.committedRefsHash, pBaseRefsHash)==0 ){
+    /* Disk moved while refresh was skipped (e.g. snapshotPinned), so cs->refs
+    ** was detached and never reloaded from disk. Merging onto empty cs->refs
+    ** would drop untouched local and peer refs; reject and reinstate pSaved. */
+    rc = SQLITE_BUSY_SNAPSHOT;
+  }else{
     u8 *baseData = 0;
     int nBaseData = 0;
     ChunkStore baseView;
@@ -873,8 +879,9 @@ static int csMovedFileMatchesRefs(
     rc = SQLITE_OK;
   }
   if( rc==SQLITE_OK ){
-    rc = chunkStoreOpen(&cand, cs->file.pVfs, cs->file.zFilename,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
+    rc = csOpenWithOptions(&cand, cs->file.pVfs, cs->file.zFilename,
+                           SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
+                           cs->noReadLock);
   }
   if( rc==SQLITE_OK ){
     rc = csStoreHasAnyBranchTip(&cand, aBranches, nBranches, pIsOurs);
@@ -1401,7 +1408,8 @@ static int csReloadFromDisk(ChunkStore *cs){
     int openFlags = SQLITE_OPEN_MAIN_DB;
     if( cs->readOnly ) openFlags |= SQLITE_OPEN_READONLY;
     else openFlags |= SQLITE_OPEN_READWRITE;
-    rc = chunkStoreOpen(&tmp, cs->file.pVfs, cs->file.zFilename, openFlags);
+    rc = csOpenWithOptions(&tmp, cs->file.pVfs, cs->file.zFilename,
+                           openFlags, cs->noReadLock);
   }
   if( rc!=SQLITE_OK ) return rc;
 

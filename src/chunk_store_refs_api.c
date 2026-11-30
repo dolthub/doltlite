@@ -329,8 +329,9 @@ int chunkStoreReadDiskBranchTip(ChunkStore *cs, const char *zName,
     return SQLITE_OK;
   }
 
-  rc = chunkStoreOpen(&tmp, cs->file.pVfs, cs->file.zFilename,
-                      SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
+  rc = csOpenWithOptions(&tmp, cs->file.pVfs, cs->file.zFilename,
+                         SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
+                         cs->noReadLock);
   if( rc!=SQLITE_OK ) return rc;
   if( chunkStoreFindBranch(&tmp, zName, pTip)==SQLITE_OK ) *pFound = 1;
   chunkStoreClose(&tmp);
@@ -340,8 +341,9 @@ int chunkStoreReadDiskBranchTip(ChunkStore *cs, const char *zName,
 static int csOpenDiskBranchWorkingSet(ChunkStore *cs, const char *zName,
                                       ProllyHash *pWorkingSet, int *pFound){
   ChunkStore tmp;
-  int rc = chunkStoreOpen(&tmp, cs->file.pVfs, cs->file.zFilename,
-                      SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
+  int rc = csOpenWithOptions(&tmp, cs->file.pVfs, cs->file.zFilename,
+                             SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
+                             cs->noReadLock);
   if( rc!=SQLITE_OK ) return rc;
   if( chunkStoreGetBranchWorkingSet(&tmp, zName, pWorkingSet)==SQLITE_OK ){
     *pFound = 1;

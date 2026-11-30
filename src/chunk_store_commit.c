@@ -240,6 +240,12 @@ static int csCommitResolveAppendPoint(
     if( rc != SQLITE_OK ){
       return (rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM) ? rc : SQLITE_CANTOPEN;
     }
+    if( sqlite3OsDoltliteHasMultipleLinks(cs->file.pFile) ){
+      sqlite3OsCloseFree(cs->file.pFile);
+      cs->file.pFile = 0;
+      cs->readOnly = 1;
+      return SQLITE_READONLY;
+    }
     /* No journal sidecar syncs this directory for us; without it a new
     ** database can vanish after power loss despite acknowledged commits. */
     sqlite3OsDoltliteRequestDirSync(cs->file.pFile);
