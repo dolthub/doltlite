@@ -91,4 +91,22 @@ do_execsql_test doltlite_identifier_case-4.3 {
   ROLLBACK;
 } {1 0 20}
 
+# Regression test for #5903: case-insensitive sqlite_master lookup preserves
+# VIRTUAL generated column evaluation when queried with different casing.
+reset_db
+
+do_execsql_test doltlite_identifier_case-5.1 {
+  CREATE TABLE MyTable(
+    id INTEGER PRIMARY KEY,
+    a INT,
+    v INT GENERATED ALWAYS AS (a * 2) VIRTUAL
+  );
+  INSERT INTO MyTable(id, a) VALUES(1, 5);
+  SELECT length(dolt_commit('-Am', 'gen'));
+  SELECT id, a, v FROM dolt_at_mytable('HEAD');
+  SELECT id, a, v FROM dolt_history_mytable;
+  SELECT id, a, v FROM dolt_at_MYTABLE('HEAD');
+  SELECT id, a, v FROM dolt_history_MYTABLE;
+} {40 1 5 10 1 5 10 1 5 10 1 5 10}
+
 finish_test

@@ -407,7 +407,8 @@ static int columnNamesLoadCreateSql(sqlite3 *db, DoltliteColInfo *ci){
   const char *zCreate;
 
   zSql = sqlite3_mprintf(
-      "SELECT sql FROM main.sqlite_master WHERE type='table' AND name=%Q",
+      "SELECT sql FROM main.sqlite_master"
+      " WHERE type='table' AND name=%Q COLLATE NOCASE",
       ci->zTable);
   if( !zSql ) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
@@ -936,6 +937,8 @@ static int genEvalCreate(DoltliteColInfo *ci){
   memset(ev->apSel, 0, (size_t)ci->nCol * sizeof(sqlite3_stmt*));
   rc = sqlite3_open(":memory:", &ev->db);
   if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    ev->db->mDbFlags |= DBFLAG_DoltliteDump;
     rc = sqlite3_exec(ev->db,
         "PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;",
         0, 0, 0);

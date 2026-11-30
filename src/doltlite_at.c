@@ -153,7 +153,8 @@ static int sideColsDeclaredSchemaMatches(
 
   *pbMatch = 0;
   zQ = sqlite3_mprintf(
-      "SELECT sql FROM main.sqlite_master WHERE type='table' AND name=%Q",
+      "SELECT sql, name FROM main.sqlite_master"
+      " WHERE type='table' AND name=%Q COLLATE NOCASE",
       zTable);
   if( !zQ ) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(db, zQ, -1, &pStmt, 0);
@@ -161,8 +162,10 @@ static int sideColsDeclaredSchemaMatches(
   if( rc!=SQLITE_OK ) return rc;
   if( sqlite3_step(pStmt)==SQLITE_ROW ){
     const char *zSql = (const char*)sqlite3_column_text(pStmt, 0);
+    const char *zActualName = (const char*)sqlite3_column_text(pStmt, 1);
     if( zSql && zSql[0] ){
-      char *zCanon = doltliteCanonicalizeSchemaSql(zSql, zTable);
+      char *zCanon = doltliteCanonicalizeSchemaSql(
+          zSql, zActualName ? zActualName : zTable);
       if( zCanon ){
         ProllyHash h;
         prollyHashCompute((const u8*)zCanon, (int)strlen(zCanon), &h);
@@ -181,6 +184,10 @@ static int atOpenSchemaDb(sqlite3 *db, sqlite3 **ppTmp){
   int i, rc;
   *ppTmp = 0;
   rc = sqlite3_open(":memory:", &tmp);
+  if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
+  }
   sqlite3_mutex_enter(db->mutex);
   for(pElem=sqliteHashFirst(&db->aCollSeq); rc==SQLITE_OK && pElem;
       pElem=sqliteHashNext(pElem)){

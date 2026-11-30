@@ -125,4 +125,47 @@ do_execsql_test patch-system.stat-untouched-without-drop {
   SELECT count(*) FROM dolt_patch('sb','sc') WHERE table_name='sqlite_stat1';
 } {1 0}
 
+# Regression test for #5895: scratch :memory: connections must set
+# DBFLAG_DoltliteDump so VC queries and exports work on dolt_docs and
+# dolt_ignore.
+reset_db
+do_test patch-system.dolt-system-tables-setup {
+  execsql {
+    INSERT INTO dolt_docs(doc_name, doc_text) VALUES('README.md', 'v1');
+    INSERT INTO dolt_ignore(pattern, ignored) VALUES('tmp_*', 1);
+    SELECT dolt_commit('-Am', 'd1');
+    SELECT dolt_tag('d1');
+    UPDATE dolt_docs SET doc_text = 'v2' WHERE doc_name = 'README.md';
+    INSERT INTO dolt_ignore(pattern, ignored) VALUES('bak_*', 1);
+    SELECT dolt_commit('-Am', 'd2');
+    SELECT dolt_tag('d2');
+  }
+  execsql {SELECT count(*) FROM dolt_patch('d1','d2')}
+} {2}
+
+do_execsql_test patch-system.dolt-system-tables-vc {
+  SELECT table_name, diff_type FROM dolt_patch('d1','d2')
+   ORDER BY table_name, statement_order;
+  SELECT table_name, rows_added, rows_modified
+    FROM dolt_diff_stat('d1','d2') ORDER BY table_name;
+  SELECT to_table_name, diff_type, data_change, schema_change
+    FROM dolt_diff_summary('d1','d2') ORDER BY to_table_name;
+  SELECT doc_name, doc_text FROM dolt_at_dolt_docs('d1')
+   WHERE doc_name='README.md';
+  SELECT doc_name, doc_text FROM dolt_at_dolt_docs('d2')
+   WHERE doc_name='README.md';
+  SELECT count(*) FROM dolt_history_dolt_docs WHERE doc_name='README.md';
+  SELECT diff_type, from_doc_text, to_doc_text
+    FROM dolt_diff_dolt_docs WHERE diff_type='modified';
+} {dolt_docs data dolt_ignore data dolt_docs 0 1 dolt_ignore 1 0 dolt_docs modified 1 0 dolt_ignore modified 1 0 README.md v1 README.md v2 2 modified v1 v2}
+
+do_test patch-system.dolt-system-tables-dump {
+  set path patch-sys-dump.sql
+  forcedelete $path
+  execsql {SELECT dolt_dump('--ref', 'HEAD', '--file-name', $path, '-r', 'sql')}
+  set exists [file exists $path]
+  forcedelete $path
+  set exists
+} {1}
+
 finish_test
