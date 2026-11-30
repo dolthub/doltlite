@@ -998,7 +998,7 @@ static void resultVirtualCol(
   int i, rc;
 
   if( !ci || !ci->zCreateSql || !ci->zTable || !ci->aGenerated
-   || iCol<0 || iCol>=ci->nCol ){
+   || iCol<0 || iCol>=ci->nCol || !pRec || nRec<=0 ){
     sqlite3_result_null(ctx);
     return;
   }

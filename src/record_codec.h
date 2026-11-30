@@ -113,8 +113,8 @@ void doltliteResultSideCol(sqlite3_context *ctx,
     const DoltliteColInfo *pDeclared,
     const u8 *pRec, int nRec,
     i64 intKey, int bRootIntKey, int iDeclaredCol, u8 affinity);
-/* History and AS OF. VIRTUAL columns are computed from that side's
-** CREATE TABLE. Diff and workspace stay on doltliteResultSideCol, which
+/* History, AS OF, and diff. VIRTUAL columns are computed from that side's
+** CREATE TABLE. Workspace and conflicts stay on doltliteResultSideCol, which
 ** leaves VIRTUAL cells NULL. */
 void doltliteResultHistoricalCol(sqlite3_context *ctx,
     const DoltliteSideCols *pSide,
