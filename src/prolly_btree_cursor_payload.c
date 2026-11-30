@@ -460,8 +460,13 @@ static SQLITE_NOINLINE u32 prollyBtCursorPayloadSizeSlow(BtCursor *pCur){
       return (u32)nVal;
     }
   }
-  if( getCursorPayload(pCur, &pData, &nData)!=SQLITE_OK ){
-    return 0;
+  {
+    int rc = getCursorPayload(pCur, &pData, &nData);
+    if( rc!=SQLITE_OK ){
+      pCur->eState = CURSOR_FAULT;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
+      return 0;
+    }
   }
   return (u32)nData;
 }
@@ -622,9 +627,14 @@ static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchSlow(
       return (const void*)pData;
     }
   }
-  if( getCursorPayload(pCur, &pData, &nData)!=SQLITE_OK ){
-    if( pAmt ) *pAmt = 0;
-    return 0;
+  {
+    int rc = getCursorPayload(pCur, &pData, &nData);
+    if( rc!=SQLITE_OK ){
+      pCur->eState = CURSOR_FAULT;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
+      if( pAmt ) *pAmt = 0;
+      return 0;
+    }
   }
 
   if( pAmt ) *pAmt = (u32)nData;

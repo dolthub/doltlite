@@ -88,4 +88,142 @@ do_faultsim_test 3.1 -faults oom-transient -prep {
   faultsim_integrity_check
 }
 
+# 4. Regression test for #5898: sqlite3BtreeTripAllCursors must save read
+# cursor positions when writeOnly=1 and trip write cursors without calling
+# saveCursorPosition on cursors being faulted.
+reset_db
+do_execsql_test 4.0 {
+  CREATE TABLE t5(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t5 VALUES(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+}
+do_test 4.1 {
+  set seen {}
+  db eval {BEGIN; SAVEPOINT sp;}
+  db eval {SELECT id, v FROM t5 ORDER BY id} {
+    lappend seen "$id:$v"
+    if {$id == 2} {
+      db eval {
+        INSERT INTO t5 VALUES(5, 'e');
+        ROLLBACK TO sp;
+      }
+    }
+  }
+  db eval {RELEASE sp; COMMIT;}
+  set seen
+} {1:a 2:b 3:c 4:d}
+
+# Schema change inside savepoint (writeOnly=0) trips all cursors cleanly.
+do_test 4.2 {
+  db eval {BEGIN; SAVEPOINT sp;}
+  set rc [catch {
+    db eval {SELECT id FROM t5 ORDER BY id} {
+      if {$id == 1} {
+        db eval {
+          CREATE TABLE t5_tmp(x INTEGER PRIMARY KEY);
+          ROLLBACK TO sp;
+        }
+      }
+    }
+  } msg]
+  set ec [expr {[db errorcode]&255}]
+  db eval {RELEASE sp; COMMIT;}
+  list $rc $ec
+} {1 4}
+
+# OOM fault injection during ROLLBACK TO savepoint with open read cursor.
+faultsim_save_and_close
+do_faultsim_test 4.3 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  set seen {}
+  db eval {BEGIN; SAVEPOINT sp;}
+  db eval {SELECT id FROM t5 ORDER BY id} {
+    lappend seen $id
+    if {$id == 2} {
+      db eval {
+        INSERT INTO t5 VALUES(6, 'f');
+        ROLLBACK TO sp;
+      }
+    }
+  }
+  db eval {RELEASE sp; COMMIT;}
+  set seen
+} -test {
+  faultsim_test_result {0 {1 2 3 4}} {1 {out of memory}} {1 {disk I/O error}} {1 {abort due to ROLLBACK}}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+# 5. Regression test for #5900: prollyBtCursorPayloadSizeSlow and
+# prollyBtCursorPayloadFetchSlow must fault the cursor when getCursorPayload
+# fails with a non-OOM error (such as SQLITE_IOERR), instead of silently
+# returning 0/empty.
+reset_db
+set payloadIoArmed 0
+set payloadIoHits 0
+proc payload_io_cb {method filename args} {
+  if {$::payloadIoArmed && [file tail $filename] eq "test.db"} {
+    incr ::payloadIoHits
+    return SQLITE_IOERR
+  }
+  return SQLITE_OK
+}
+testvfs payloadio
+payloadio filter {xRead}
+payloadio script payload_io_cb
+db close
+sqlite3 db test.db -vfs payloadio
+do_execsql_test 5.0 {
+  CREATE TABLE t6(id INTEGER PRIMARY KEY, b BLOB);
+  INSERT INTO t6 VALUES(1, randomblob(16384));
+  INSERT INTO t6 VALUES(2, randomblob(16384));
+}
+db eval {PRAGMA shrink_memory}
+set payloadIoHits 0
+set payloadIoArmed 1
+do_test 5.1 {
+  set rc [catch {db eval {SELECT length(b) FROM t6 WHERE id=2}} msg]
+  set ec [expr {[db errorcode]&255}]
+  set ::payloadIoArmed 0
+  list $rc $ec [expr {$::payloadIoHits > 0}]
+} {1 10 1}
+db eval {PRAGMA shrink_memory}
+set payloadIoHits 0
+set payloadIoArmed 1
+do_test 5.2 {
+  set rc [catch {db eval {SELECT hex(substr(b, 1, 8)) FROM t6 WHERE id=2}} msg]
+  set ec [expr {[db errorcode]&255}]
+  set ::payloadIoArmed 0
+  list $rc $ec [expr {$::payloadIoHits > 0}]
+} {1 10 1}
+db close
+payloadio delete
+sqlite3 db test.db
+
+# 6. Regression test for #5920: prollyBtCursorDelete on a CURSOR_FAULT
+# cursor (without bCatalogGone) must return the cursor fault code
+# (SQLITE_ABORT_ROLLBACK), not SQLITE_CORRUPT.
+reset_db
+do_execsql_test 6.0 {
+  CREATE TABLE t7(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t7 VALUES(1, 'a'), (2, 'b'), (3, 'c');
+}
+db function trip_sp_rb {
+  db eval {ROLLBACK TO sp}
+  return 1
+}
+do_test 6.1 {
+  db eval {BEGIN; SAVEPOINT sp;}
+  set rc [catch {
+    db eval {DELETE FROM t7 WHERE id = 2 AND trip_sp_rb()}
+  } msg]
+  set ec [db errorcode]
+  catch {db eval {ROLLBACK}}
+  list $rc [expr {$ec & 255}] [expr {$ec != 11}]
+} {1 4 1}
+do_execsql_test 6.2 {
+  SELECT id, v FROM t7 ORDER BY id;
+  PRAGMA integrity_check;
+} {1 a 2 b 3 c ok}
+
 finish_test
