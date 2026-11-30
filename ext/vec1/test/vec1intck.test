@@ -364,6 +364,47 @@ do_execsql_test 8.1 {
   PRAGMA integrity_check;
 } {ok}
 
+#-------------------------------------------------------------------------
+# Regression test for #5866: vec1FloatWithinTolerance must reject NaN and
+# +/-Infinity norms stored in a corrupt BQ %_idx table.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 9.0 {
+  CREATE VIRTUAL TABLE v_bq USING vec1(x);
+  WITH s(i) AS ( SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<64 )
+  INSERT INTO v_bq(x) SELECT random_vector(16) FROM s;
+  INSERT INTO v_bq(cmd, arg) VALUES('rebuild', (
+    SELECT vec1_train(x, '{quantizer:"bq"}') FROM v_bq
+  ));
+  PRAGMA integrity_check;
+} {ok}
+
+proc corrupt_first_bq_norm {val fval} {
+  binary scan [string range $val 4 7] I nEntry
+  set iOff [expr {12 + $nEntry * 4}]
+  return [string replace $val $iOff [expr {$iOff + 3}] [binary format f $fval]]
+}
+db func corrupt_first_bq_norm corrupt_first_bq_norm
+
+do_execsql_test 9.1 {
+  UPDATE v_bq_idx SET val = corrupt_first_bq_norm(val, 'NaN')
+    WHERE id = (SELECT min(id) FROM v_bq_idx);
+  PRAGMA integrity_check;
+} {{v_bq: %_idx BQ does not match calculated BQ for row 1}}
+
+do_execsql_test 9.2 {
+  UPDATE v_bq_idx SET val = corrupt_first_bq_norm(val, 'Inf')
+    WHERE id = (SELECT min(id) FROM v_bq_idx);
+  PRAGMA integrity_check;
+} {{v_bq: %_idx BQ does not match calculated BQ for row 1}}
+
+do_execsql_test 9.3 {
+  UPDATE v_bq_idx SET val = corrupt_first_bq_norm(val, '-Inf')
+    WHERE id = (SELECT min(id) FROM v_bq_idx);
+  PRAGMA integrity_check;
+} {{v_bq: %_idx BQ does not match calculated BQ for row 1}}
 
 finish_test
 
