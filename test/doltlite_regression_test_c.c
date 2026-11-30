@@ -25022,6 +25022,80 @@ static void run_commit_plan_pending_index_overflow(void){
   removeDbFiles(zDb);
 }
 
+static void run_commit_pinned_moved_inode(void){
+#ifndef _WIN32
+  sqlite3 *dbPeer = 0;
+  ChunkStore cs;
+  ChunkStore reopened;
+  ProllyHash hChunk, hFound;
+  char dbpath[256];
+  int rc;
+  int bMoved = 0;
+  int hasChunk = 0;
+
+  printf("=== Commit Pinned Moved Inode Test ===\n\n");
+  memset(&cs, 0, sizeof(cs));
+  memset(&reopened, 0, sizeof(reopened));
+  memset(&hChunk, 0, sizeof(hChunk));
+  memset(&hFound, 0, sizeof(hFound));
+  make_dbpath(dbpath, sizeof(dbpath), "test_commit_pinned_moved_inode");
+  removeDbFiles(dbpath);
+
+  check("pinned_moved_open_peer", open_db(dbpath, &dbPeer)==SQLITE_OK);
+  check("pinned_moved_seed", execSql(dbPeer,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO t VALUES(1, 'base');"
+    "SELECT dolt_commit('-Am', 'base');"
+    "SELECT dolt_branch('tmp');"
+    "SELECT dolt_checkout('tmp');"
+    "INSERT INTO t VALUES(2, 'garbage');"
+    "SELECT dolt_commit('-Am', 'tmp');"
+    "SELECT dolt_checkout('main');"
+    "SELECT dolt_branch('-D', 'tmp');")==SQLITE_OK);
+
+  check("pinned_moved_open_cs",
+        chunkStoreOpen(&cs, sqlite3_vfs_find(0), dbpath,
+          SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+  cs.snapshotPinned = 1;
+
+  check("pinned_moved_peer_gc", execSql(dbPeer, "SELECT dolt_gc()")==SQLITE_OK);
+  check("pinned_moved_has_moved_rc",
+        sqlite3OsFileControl(cs.file.pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved)==SQLITE_OK);
+  check("pinned_moved_file_was_replaced", bMoved!=0);
+
+  check("pinned_moved_put_chunk",
+        chunkStorePut(&cs, (const u8 *)"pinned-update", 13, &hChunk)==SQLITE_OK);
+  check("pinned_moved_add_branch",
+        chunkStoreAddBranch(&cs, "pinned_branch", &hChunk)==SQLITE_OK);
+  check("pinned_moved_serialize_refs",
+        chunkStoreSerializeRefs(&cs)==SQLITE_OK);
+  check("pinned_moved_lock_depth_zero", cs.lockDepth==0);
+
+  rc = chunkStoreCommit(&cs);
+  check("pinned_moved_commit_busy_snapshot", rc==SQLITE_BUSY_SNAPSHOT);
+  check("pinned_moved_unlocked_after_fail", cs.lockDepth==0);
+  check("pinned_moved_not_readonly", cs.movedReadOnly==0);
+  check("pinned_moved_local_branch_restored",
+        chunkStoreFindBranch(&cs, "pinned_branch", &hFound)==SQLITE_OK
+        && prollyHashCompare(&hFound, &hChunk)==0);
+
+  chunkStoreRollback(&cs);
+  chunkStoreClose(&cs);
+  sqlite3_close(dbPeer);
+
+  check("pinned_moved_reopen",
+        chunkStoreOpen(&reopened, sqlite3_vfs_find(0), dbpath,
+          SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+  check("pinned_moved_reopen_no_chunk_rc",
+        chunkStoreHas(&reopened, &hChunk, &hasChunk)==SQLITE_OK);
+  check("pinned_moved_reopen_no_chunk", hasChunk==0);
+  check("pinned_moved_reopen_no_branch",
+        chunkStoreFindBranch(&reopened, "pinned_branch", &hFound)!=SQLITE_OK);
+  chunkStoreClose(&reopened);
+  removeDbFiles(dbpath);
+#endif
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -25342,7 +25416,8 @@ static const RegressionCase aCases[] = {
   { "readonly_disk_branch_probes", "Readonly Disk Branch Probes Test", run_readonly_disk_branch_probes },
   { "log_cycle_detection", "Log Commit Height Cycle Detection Test", run_log_cycle_detection },
   { "reload_clears_corrupt_header", "Reload Clears Corrupt Header Test", run_reload_clears_corrupt_header },
-  { "commit_plan_pending_index_overflow", "Commit Plan Pending Index Overflow Test", run_commit_plan_pending_index_overflow }
+  { "commit_plan_pending_index_overflow", "Commit Plan Pending Index Overflow Test", run_commit_plan_pending_index_overflow },
+  { "commit_pinned_moved_inode", "Commit Pinned Moved Inode Test", run_commit_pinned_moved_inode }
 };
 
 static int run_case_by_name(const char *zName){

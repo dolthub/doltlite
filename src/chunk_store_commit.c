@@ -884,6 +884,10 @@ static int csCommitWithBusyHandler(
       rc = chunkStoreLockAndRefresh(cs);
     }while( rc==SQLITE_BUSY && xBusy && xBusy(pBusyArg) );
     cs->pDetachedRefs = 0;
+    if( rc==SQLITE_OK && csFileHasMovedNoFault(cs) ){
+      chunkStoreUnlock(cs);
+      rc = cs->movedReadOnly ? SQLITE_READONLY : SQLITE_BUSY_SNAPSHOT;
+    }
     if( rc!=SQLITE_OK ){
       if( preserveRefs ){
         csRestoreSavedRefsState(cs, &savedRefs);
