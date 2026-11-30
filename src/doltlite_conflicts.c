@@ -1503,6 +1503,44 @@ static int conflictsFkViolationsAdded(
   return 0;
 }
 
+static int conflictsNextTok(const char **pp, int *pType){
+  int n;
+  while( (n = (int)sqlite3GetToken((const u8*)*pp, pType))>0
+      && (*pType==TK_SPACE || *pType==TK_COMMENT) ){
+    *pp += n;
+  }
+  return n;
+}
+
+/* Stored trigger and view DDL omits the schema qualifier. Without main., a
+** TEMP table with the same name as a trigger's target causes SQLite to bind
+** the trigger into temp.sqlite_temp_master instead of main. */
+static char *conflictsQualifySchemaObjectMain(const char *zSql, u8 eObject){
+  const char *p = zSql, *q;
+  int tt = 0, n = conflictsNextTok(&p, &tt);
+  int wantTok = eObject==CF_SCHEMA_OBJECT_VIEW ? TK_VIEW : TK_TRIGGER;
+  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
+  p += n; n = conflictsNextTok(&p, &tt);
+  if( tt==TK_TEMP ){
+    return sqlite3_mprintf("%s", zSql);
+  }
+  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
+  p += n; n = conflictsNextTok(&p, &tt);
+  if( tt==TK_IF ){
+    p += n; n = conflictsNextTok(&p, &tt);
+    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
+    p += n; n = conflictsNextTok(&p, &tt);
+    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
+    p += n; n = conflictsNextTok(&p, &tt);
+  }
+  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
+  q = p + n;
+  if( conflictsNextTok(&q, &tt)>0 && tt==TK_DOT ){
+    return sqlite3_mprintf("%s", zSql);
+  }
+  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
+}
+
 static void conflictsResolveParsedFunc(
   sqlite3_context *ctx,
   int useOurs,
@@ -1643,7 +1681,10 @@ static void conflictsResolveParsedFunc(
       rc = zDrop ? sqlite3_exec(db, zDrop, 0, 0, 0) : SQLITE_NOMEM;
       sqlite3_free(zDrop);
       if( rc==SQLITE_OK && azSideView[i] ){
-        rc = sqlite3_exec(db, azSideView[i], 0, 0, 0);
+        char *zCreate = conflictsQualifySchemaObjectMain(
+            azSideView[i], aObject[i]);
+        rc = zCreate ? doltliteExecStoredSql(db, zCreate) : SQLITE_NOMEM;
+        sqlite3_free(zCreate);
       }
       if( rc!=SQLITE_OK ){
         zError = "failed to apply the chosen schema definition";

@@ -445,6 +445,41 @@ SELECT dolt_conflicts_resolve('--theirs','parent');
 ROLLBACK;" \
   "resolving conflicts for table parent created foreign key violations" "$DBFK2"
 
-rm -f "$DBFK1" "$DBFK2"
+# Regression (#5854): resolving a trigger conflict while a TEMP TABLE shadows
+# the target table must recreate the trigger in main, not temp.
+DBTR=/tmp/test_conf_trig_shadow_$$.db; rm -f "$DBTR"
+echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+CREATE TABLE lg(x INT);
+CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.v); END;
+SELECT dolt_commit('-Am','base');
+SELECT dolt_branch('theirs');
+DROP TRIGGER tr;
+CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.v + 10); END;
+SELECT dolt_commit('-Am','ours');
+SELECT dolt_checkout('theirs');
+DROP TRIGGER tr;
+CREATE TRIGGER tr /* comment */ AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.v + 20); END;
+SELECT dolt_commit('-Am','theirs');
+SELECT dolt_checkout('main');" | $DOLTLITE "$DBTR" > /dev/null 2>&1
+
+run_test_error_output_match "trigger_conflict_resolve_theirs_with_temp_shadow" \
+  "BEGIN; SELECT dolt_merge('theirs');
+CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INT);
+SELECT dolt_conflicts_resolve('--theirs','tr');
+INSERT INTO main.t VALUES(1, 5);
+SELECT 'TR_THEIRS|' || (SELECT count(*) FROM main.sqlite_master WHERE type='trigger' AND name='tr') || '|' || (SELECT count(*) FROM sqlite_temp_master WHERE type='trigger' AND name='tr') || '|' || (SELECT x FROM main.lg) || '|' || (SELECT count(*) FROM dolt_conflicts);
+ROLLBACK;" \
+  "^TR_THEIRS\\|1\\|0\\|25\\|0$" "$DBTR" 'Merge has [1-9][0-9]* conflict\(s\)'
+
+run_test_error_output_match "trigger_conflict_resolve_ours_with_temp_shadow" \
+  "BEGIN; SELECT dolt_merge('theirs');
+CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INT);
+SELECT dolt_conflicts_resolve('--ours','tr');
+INSERT INTO main.t VALUES(1, 5);
+SELECT 'TR_OURS|' || (SELECT count(*) FROM main.sqlite_master WHERE type='trigger' AND name='tr') || '|' || (SELECT count(*) FROM sqlite_temp_master WHERE type='trigger' AND name='tr') || '|' || (SELECT x FROM main.lg) || '|' || (SELECT count(*) FROM dolt_conflicts);
+ROLLBACK;" \
+  "^TR_OURS\\|1\\|0\\|15\\|0$" "$DBTR" 'Merge has [1-9][0-9]* conflict\(s\)'
+
+rm -f "$DBFK1" "$DBFK2" "$DBTR"
 rm -f "$DB" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DB12" "$DB13" "$DB14"
 dltest_finish
