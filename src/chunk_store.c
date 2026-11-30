@@ -766,6 +766,7 @@ static int csOpen(
       return SQLITE_OK;
     }
     if( rc != SQLITE_OK ){
+      csReadUnlock(cs, pReadLock);
       chunkStoreClose(cs);
       return rc;
     }
@@ -774,6 +775,7 @@ static int csOpen(
       rc = csReadOpenBoundary(cs, &iSnapshotEnd, &snapshotRefs);
       if( rc==SQLITE_OK && iSnapshotEnd>=0 ) rc = csReadUnlock(cs, pReadLock);
       if( rc!=SQLITE_OK ){
+        csReadUnlock(cs, pReadLock);
         chunkStoreClose(cs);
         return rc;
       }
@@ -799,16 +801,19 @@ static int csOpen(
            || cs->wal.nWalData!=iSnapshotEnd-cs->wal.iWalOffset
            || prollyHashCompare(&snapshotRefs, &cs->refs.refsHash)!=0))) ){
         *pRetryLocked = 1;
+        csReadUnlock(cs, pReadLock);
         chunkStoreClose(cs);
         return SQLITE_BUSY;
       }
     }
     if( rc != SQLITE_OK ){
+      csReadUnlock(cs, pReadLock);
       chunkStoreClose(cs);
       return rc;
     }
 
     if( prollyHashIsEmpty(&cs->refs.refsHash) && cs->index.nIndexSize>0 ){
+      csReadUnlock(cs, pReadLock);
       chunkStoreClose(cs);
       return SQLITE_CORRUPT;
     }
@@ -821,12 +826,14 @@ static int csOpen(
         sqlite3_free(refsData);
       }
       if( rc!=SQLITE_OK ){
+        csReadUnlock(cs, pReadLock);
         chunkStoreClose(cs);
         return rc;
       }
     }
     rc = csEnsureDefaultBranch(cs);
     if( rc!=SQLITE_OK ){
+      csReadUnlock(cs, pReadLock);
       chunkStoreClose(cs);
       return rc;
     }

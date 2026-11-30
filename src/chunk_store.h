@@ -415,7 +415,7 @@ int chunkStoreOwnFileHandles(const ChunkStore *cs);
        || ((cs)->pGraphLockFile!=0 && (cs)->lockDepth>0) ); \
 }while(0)
 int chunkStoreHasExternalChanges(ChunkStore *cs, int *pChanged);
-int chunkStoreReplaceLockedFile(ChunkStore *cs, const char *zTmp, int *pRetainTmp);
+int chunkStoreReplaceLockedFile(ChunkStore *cs, const char *zTmp, int *pRetainTmp, int *pReplaced);
 int chunkStorePublishPathReplacementProof(
   ChunkStore *cs,
   const ProllyHash *pFrom,

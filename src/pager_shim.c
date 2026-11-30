@@ -1192,6 +1192,113 @@ static void adoptReplacementStore(ChunkStore *destCs, ChunkStore *pTmp){
   memset(pTmp, 0, sizeof(*pTmp));
 }
 
+static int backupWriteBufferToFile(
+  sqlite3_file *pFile,
+  const u8 *aData,
+  i64 nData
+){
+  i64 iOff = 0;
+  while( iOff<nData ){
+    i64 rem = nData - iOff;
+    int nChunk = rem > 0x7fffffff ? 0x7fffffff : (int)rem;
+    int rc = sqlite3OsWrite(pFile, aData + iOff, nChunk, iOff);
+    if( rc!=SQLITE_OK ) return rc;
+    iOff += nChunk;
+  }
+  return SQLITE_OK;
+}
+
+static int backupReadFileToBuffer(
+  sqlite3_file *pFile,
+  u8 *aData,
+  i64 nData
+){
+  i64 iOff = 0;
+  while( iOff<nData ){
+    i64 rem = nData - iOff;
+    int nChunk = rem > 0x7fffffff ? 0x7fffffff : (int)rem;
+    int rc = sqlite3OsRead(pFile, aData + iOff, nChunk, iOff);
+    if( rc!=SQLITE_OK ) return rc;
+    iOff += nChunk;
+  }
+  return SQLITE_OK;
+}
+
+/* Stage srcCs into a private memdb image before mutating pHold so an OOM or
+** source error leaves the destination untouched and consistent with destCs. */
+static int backupStageAndReplaceInPlace(
+  ChunkStore *srcCs,
+  sqlite3_vfs *pDestVfs,
+  sqlite3_file *pHold,
+  const char *zName,
+  int openFlags,
+  ChunkStore *pTmpStore,
+  int *pTmpStoreOpen
+){
+  ChunkStore stageStore;
+  sqlite3_vfs *pStageVfs = 0;
+  u8 *pStageData = 0;
+  sqlite3_int64 nStageData = 0;
+  u8 *pOldData = 0;
+  i64 oldSize = 0;
+  int rc;
+
+  memset(&stageStore, 0, sizeof(stageStore));
+  pStageVfs = sqlite3MemdbCreatePrivateVfs(
+      0, 0, 0,
+      SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);
+  if( !pStageVfs ) return SQLITE_NOMEM;
+  rc = chunkStoreOpen(&stageStore, pStageVfs, "x\0",
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB);
+  if( rc!=SQLITE_OK ){
+    sqlite3MemdbDestroyPrivateVfs(pStageVfs);
+    return rc;
+  }
+  stageStore.pOwnedVfs = pStageVfs;
+  rc = chunkStoreCopyIntoEmpty(srcCs, &stageStore);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3MemdbPrivateVfsData(pStageVfs, &pStageData, &nStageData, 1);
+  }
+  chunkStoreClose(&stageStore);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(pStageData);
+    return rc;
+  }
+
+  rc = sqlite3OsFileSize(pHold, &oldSize);
+  if( rc==SQLITE_OK && oldSize>0 ){
+    pOldData = sqlite3_malloc64((sqlite3_uint64)oldSize);
+    if( !pOldData ){
+      rc = SQLITE_NOMEM;
+    }else{
+      rc = backupReadFileToBuffer(pHold, pOldData, oldSize);
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(pOldData);
+    sqlite3_free(pStageData);
+    return rc;
+  }
+
+  rc = backupWriteBufferToFile(pHold, pStageData, nStageData);
+  if( rc==SQLITE_OK && nStageData<oldSize ){
+    rc = sqlite3OsTruncate(pHold, nStageData);
+  }
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreOpen(pTmpStore, pDestVfs, zName, openFlags);
+    if( rc==SQLITE_OK ) *pTmpStoreOpen = 1;
+  }
+  if( rc!=SQLITE_OK ){
+    if( oldSize>0 ){
+      (void)backupWriteBufferToFile(pHold, pOldData, oldSize);
+    }
+    (void)sqlite3OsTruncate(pHold, oldSize);
+  }
+  sqlite3_free(pOldData);
+  sqlite3_free(pStageData);
+  return rc;
+}
+
 int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
   DoltliteBackup *p = (DoltliteBackup*)pBackup;
   ChunkStore *srcCs = 0;
@@ -1204,6 +1311,7 @@ int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
   char *zPreparedBranch = 0;
   ProllyHash replacementProofTip;
   int retainTmp = 0;
+  int replaced = 0;
   int rc;
   int openFlags;
   int closeSrcTxn = 0;
@@ -1365,56 +1473,10 @@ int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
     goto backup_step_done;
   }
 
-  if( destCs->isSharedMemory ){
-    /* A named memory file cannot be renamed over. Empty it through a
-    ** second handle, which keeps the name alive while the store reopens,
-    ** and copy into it. */
-    sqlite3_file *pHold = 0;
-    char *zName = 0;
-    int expectedHandles;
-    openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-              | SQLITE_OPEN_MAIN_DB;
-    rc = chunkStoreDupFilenameDoubleNul(
-        chunkFileGetFilename(&destCs->file), &zName);
-    if( rc==SQLITE_OK ){
-      rc = sqlite3OsOpenMalloc(pDestVfs, zName, &pHold, openFlags, 0);
-    }
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zName);
-      goto backup_step_done;
-    }
-    /* Another connection reads this file through its own store, which
-    ** would not notice the contents being replaced under it. */
-    expectedHandles = 1 + chunkStoreOwnFileHandles(destCs);
-    if( sqlite3DoltliteSharedMemHandles(pHold)>expectedHandles ){
-      sqlite3OsCloseFree(pHold);
-      sqlite3_free(zName);
-      sqlite3ErrorWithMsg(p->pDestDb, SQLITE_BUSY,
-                          "destination database is in use");
-      rc = SQLITE_BUSY;
-      goto backup_step_done;
-    }
-    chunkStoreUnlock(destCs);
-    destLocked = 0;
-    rc = sqlite3OsTruncate(pHold, 0);
-    if( rc==SQLITE_OK ){
-      rc = chunkStoreOpen(&tmpStore, pDestVfs, zName, openFlags);
-      if( rc==SQLITE_OK ) tmpStoreOpen = 1;
-    }
-    sqlite3OsCloseFree(pHold);
-    sqlite3_free(zName);
-    if( rc==SQLITE_OK ) rc = chunkStoreCopyIntoEmpty(srcCs, &tmpStore);
-    if( rc!=SQLITE_OK ) goto backup_step_done;
-    adoptReplacementStore(destCs, &tmpStore);
-    tmpStoreOpen = 0;
-    memoryAdopted = 1;
-    doltliteBtreeInstallBackupBranch(pDestBt, zPreparedBranch);
-    zPreparedBranch = 0;
-    doltliteInvalidateBtreeWorkingState(pDestBt);
-    goto backup_step_done;
-  }
-
-  if( destCs->isBuffer ){
+  if( destCs->isSharedMemory || destCs->isBuffer ){
+    /* A named memory or buffer file cannot be renamed over. Hold it open so
+    ** the name stays alive, stage the source image in a private buffer before
+    ** mutating it, and keep destCs locked until replacement succeeds. */
     sqlite3_file *pHold = 0;
     char *zName = 0;
     openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
@@ -1428,17 +1490,26 @@ int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
       sqlite3_free(zName);
       goto backup_step_done;
     }
-    chunkStoreUnlock(destCs);
-    destLocked = 0;
-    rc = sqlite3OsTruncate(pHold, 0);
-    if( rc==SQLITE_OK ){
-      rc = chunkStoreOpen(&tmpStore, pDestVfs, zName, openFlags);
-      if( rc==SQLITE_OK ) tmpStoreOpen = 1;
+    if( destCs->isSharedMemory ){
+      /* Another connection reads this file through its own store, which
+      ** would not notice the contents being replaced under it. */
+      int expectedHandles = 1 + chunkStoreOwnFileHandles(destCs);
+      if( sqlite3DoltliteSharedMemHandles(pHold)>expectedHandles ){
+        sqlite3OsCloseFree(pHold);
+        sqlite3_free(zName);
+        sqlite3ErrorWithMsg(p->pDestDb, SQLITE_BUSY,
+                            "destination database is in use");
+        rc = SQLITE_BUSY;
+        goto backup_step_done;
+      }
     }
+    rc = backupStageAndReplaceInPlace(srcCs, pDestVfs, pHold, zName, openFlags,
+                                      &tmpStore, &tmpStoreOpen);
     sqlite3OsCloseFree(pHold);
     sqlite3_free(zName);
-    if( rc==SQLITE_OK ) rc = chunkStoreCopyIntoEmpty(srcCs, &tmpStore);
     if( rc!=SQLITE_OK ) goto backup_step_done;
+    chunkStoreUnlock(destCs);
+    destLocked = 0;
     adoptReplacementStore(destCs, &tmpStore);
     tmpStoreOpen = 0;
     memoryAdopted = 1;
@@ -1488,21 +1559,20 @@ int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
     csCloseFile(chunkFileGetHandle(&destCs->file));
     chunkFileSetHandle(&destCs->file, 0);
 #endif
-    rc = chunkStoreReplaceLockedFile(destCs, zTmpFile, &retainTmp);
-    if( rc==SQLITE_OK ){
+    rc = chunkStoreReplaceLockedFile(destCs, zTmpFile, &retainTmp, &replaced);
+    if( replaced ){
       /* The temporary store is gone under its own name; its graph-lock
       ** sidecar would otherwise outlive it. A delete that fails here (an
       ** injected OOM among them) fails the backup, exactly like the
       ** pre-replace delete of the same name above. */
-      rc = csLockSidecarDelete(pDestVfs, zTmpFile);
-      if( rc==SQLITE_OK ){
-        doltliteBtreeInstallBackupBranch(pDestBt, zPreparedBranch);
-        zPreparedBranch = 0;
-        sqlite3BeginBenignMalloc();
-        (void)chunkStorePublishPathReplacementProof(
-            destCs, &destCs->refs.committedRefsHash, &replacementProofTip);
-        sqlite3EndBenignMalloc();
-      }
+      int rcDel = csLockSidecarDelete(pDestVfs, zTmpFile);
+      if( rc==SQLITE_OK ) rc = rcDel;
+      doltliteBtreeInstallBackupBranch(pDestBt, zPreparedBranch);
+      zPreparedBranch = 0;
+      sqlite3BeginBenignMalloc();
+      (void)chunkStorePublishPathReplacementProof(
+          destCs, &destCs->refs.committedRefsHash, &replacementProofTip);
+      sqlite3EndBenignMalloc();
     }
 #if SQLITE_OS_WIN
     {
@@ -1523,7 +1593,7 @@ backup_step_done:
   if( tmpStoreOpen ) chunkStoreClose(&tmpStore);
   sqlite3_free(zPreparedBranch);
   if( zTmpFile ){
-    if( rc!=SQLITE_OK && !retainTmp ){
+    if( rc!=SQLITE_OK && !replaced && !retainTmp ){
       (void)sqlite3OsDelete(pDestVfs, zTmpFile, 0);
       (void)csLockSidecarDelete(pDestVfs, zTmpFile);
     }
@@ -1535,7 +1605,7 @@ backup_step_done:
     destLocked = 0;
   }
 
-  if( rc == SQLITE_OK && !memoryAdopted ){
+  if( (rc == SQLITE_OK || replaced) && !memoryAdopted ){
     int rcRefresh;
     /* The copied file is already installed. This refresh only re-reads its
     ** manifest into the destination connection. A disk I/O error leaves that
@@ -1553,7 +1623,8 @@ backup_step_done:
       ** LockAndRefresh released the lock. */
       destCs->adoptReplacement = 1;
     }else{
-      rc = rcRefresh;
+      destCs->adoptReplacement = 1;
+      if( rc==SQLITE_OK ) rc = rcRefresh;
     }
   }
 

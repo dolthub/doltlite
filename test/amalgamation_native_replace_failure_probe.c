@@ -71,6 +71,7 @@ int main(void){
   char zDest[160];
   sqlite3_vfs *pVfs;
   int retainTmp;
+  int replaced;
   int rc;
 
   sqlite3_snprintf(sizeof(zDir), zDir, "doltlite-replace-%ld", (long)getpid());
@@ -83,22 +84,25 @@ int main(void){
 
   if( resetFiles(zTmp, zDest) ) return fail("rename setup");
   gFailRename = 1;
-  retainTmp = 0;
-  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp);
-  if( rc==SQLITE_OK || !retainTmp || !fileEquals(zTmp, "new database")
+  retainTmp = 1;
+  replaced = 1;
+  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp, &replaced);
+  if( rc==SQLITE_OK || retainTmp || replaced || !fileEquals(zTmp, "new database")
    || !fileEquals(zDest, "old database") ) return fail("rename failure");
 
   if( resetFiles(zTmp, zDest) ) return fail("sync setup");
   gFailFsync = 1;
   retainTmp = 1;
-  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp);
-  if( rc==SQLITE_OK || retainTmp || fileExists(zTmp)
+  replaced = 0;
+  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp, &replaced);
+  if( rc==SQLITE_OK || retainTmp || !replaced || fileExists(zTmp)
    || !fileEquals(zDest, "new database") ) return fail("sync failure");
 
   if( resetFiles(zTmp, zDest) ) return fail("success setup");
   retainTmp = 1;
-  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp);
-  if( rc!=SQLITE_OK || retainTmp || fileExists(zTmp)
+  replaced = 0;
+  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp, &replaced);
+  if( rc!=SQLITE_OK || retainTmp || !replaced || fileExists(zTmp)
    || !fileEquals(zDest, "new database") ) return fail("success");
 
   unlink(zDest);

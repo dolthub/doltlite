@@ -169,6 +169,72 @@ do_faultsim_test compacted-refresh-fault -faults {oom-* ioerr-*} -prep {
   if {$rows ne {1 one 2 two 3 three}} {error "stale retry: $rows"}
   db eval {INSERT INTO t VALUES(4,'retry')}
 }
+
+# Issue #5947: OOM during dolt_gc() file replacement must neither leak *-gc-tmp
+# on pre-rename failure nor leave cs->file on the unlinked old inode after
+# rename succeeds.
+do_faultsim_test gc-replace-oom -faults {oom-transient} -prep {
+  catch {peer close}
+  catch {fresh close}
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'one');
+    SELECT dolt_commit('-Am', 'c1');
+    INSERT INTO t VALUES(2, 'two');
+    SELECT dolt_commit('-am', 'c2');
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  }
+} -body {
+  db eval {SELECT dolt_gc()}
+} -test {
+  if {$testrc} {
+    if {!$testnfail} {error "unexpected gc failure: $testresult"}
+  }
+  if {[glob -nocomplain test.db-gc-tmp*] ne {}} {
+    error "leaked gc temp file: [glob -nocomplain test.db-gc-tmp*]"
+  }
+  set rows [db eval {SELECT id, v FROM t ORDER BY id}]
+  if {$rows ne {1 one}} {error "unexpected rows after gc fault: $rows"}
+  if {[db one {PRAGMA integrity_check}] ne "ok"} {
+    error "integrity_check failed after gc fault"
+  }
+  # Subsequent write + commit must land in the live path, not an unlinked inode.
+  db eval {INSERT INTO t VALUES(3, 'after'); SELECT dolt_commit('-am', 'after')}
+  sqlite3 fresh test.db
+  set freshRows [fresh eval {SELECT id, v FROM t ORDER BY id}]
+  set freshIc [fresh one {PRAGMA integrity_check}]
+  fresh close
+  if {$freshRows ne {1 one 3 after} || $freshIc ne "ok"} {
+    error "post-gc write lost from live file: rows=$freshRows ic=$freshIc"
+  }
+}
+
+# Issue #5949: dolt_gc() on a fresh connection (nRecent==0, removed==0) must
+# still compact a non-empty WAL into the flat index.
+do_test gc-fresh-wal-compact.1 {
+  catch {peer close}
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'v1');
+    SELECT dolt_commit('-Am', 'c1');
+  }
+  for {set i 2} {$i <= 12} {incr i} {
+    db eval "INSERT INTO t VALUES($i, 'v$i'); SELECT dolt_commit('-am', 'c$i')"
+  }
+  db close
+  set sizeBefore [file size test.db]
+  sqlite3 db test.db
+  db eval {SELECT dolt_gc()}
+  db close
+  set sizeAfter [file size test.db]
+  sqlite3 db test.db
+  set ic [db one {PRAGMA integrity_check}]
+  set cnt [db one {SELECT count(*) FROM t}]
+  list [expr {$sizeAfter < $sizeBefore}] $cnt $ic
+} {1 12 ok}
+
 catch {peer close}
 catch {db close}
 finish_test

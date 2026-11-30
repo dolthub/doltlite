@@ -230,6 +230,7 @@ static int fail(const char *zName){
 int main(void){
   int rc;
   int retainTmp;
+  int replaced;
 
   memset(&gVfs, 0, sizeof(gVfs));
   gVfs.iVersion = 1;
@@ -245,21 +246,24 @@ int main(void){
   resetFiles();
   gFailOpenDest = 1;
   retainTmp = 0;
-  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp);
-  if( rc==SQLITE_OK || !retainTmp || !oldDestinationIsIntact()
+  replaced = 1;
+  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp, &replaced);
+  if( rc==SQLITE_OK || !retainTmp || replaced || !oldDestinationIsIntact()
    || !replacementIsIntact() ) return fail("destination open failure");
 
   resetFiles();
   gFailWriteDest = 1;
   retainTmp = 0;
-  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp);
-  if( rc==SQLITE_OK || !retainTmp || !oldDestinationIsIntact()
+  replaced = 1;
+  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp, &replaced);
+  if( rc==SQLITE_OK || !retainTmp || replaced || !oldDestinationIsIntact()
    || !replacementIsIntact() ) return fail("destination write failure");
 
   resetFiles();
   retainTmp = 0;
-  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp);
-  if( rc!=SQLITE_OK || retainTmp || gTmp.exists
+  replaced = 0;
+  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp, &replaced);
+  if( rc!=SQLITE_OK || retainTmp || !replaced || gTmp.exists
    || !newDestinationIsIntact() ) return fail("successful replacement");
 
   puts("amalgamation replacement failure recovery: PASS");
