@@ -158,7 +158,7 @@ int doltlitePartialIndexWhereSql(sqlite3 *db, Index *pIdx, char **pzWhere){
   if( !pIdx || !pIdx->pPartIdxWhere ) return SQLITE_OK;
   if( !pIdx->zName ) return SQLITE_CORRUPT;
   rc = sqlite3_prepare_v2(db,
-      "SELECT sql FROM main.sqlite_master WHERE type='index' AND name=?1",
+      "SELECT sql FROM main.sqlite_master WHERE type='index' AND name=?1 COLLATE NOCASE",
       -1, &pStmt, 0);
   if( rc!=SQLITE_OK ) return rc;
   rc = sqlite3_bind_text(pStmt, 1, pIdx->zName, -1, SQLITE_STATIC);
@@ -891,7 +891,7 @@ static int uniqueIndexKeyExprs(
 
   *pazExpr = 0;
   rc = sqlite3_prepare_v2(db,
-      "SELECT sql FROM main.sqlite_master WHERE type='index' AND name=?1",
+      "SELECT sql FROM main.sqlite_master WHERE type='index' AND name=?1 COLLATE NOCASE",
       -1, &pStmt, 0);
   if( rc!=SQLITE_OK ) return rc;
   rc = sqlite3_bind_text(pStmt, 1, pIdx->zName, -1, SQLITE_STATIC);

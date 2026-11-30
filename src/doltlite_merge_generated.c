@@ -129,7 +129,7 @@ int mergeRowAddedDefaults(
   shared = 0;
   if( !zShared ){ rc = SQLITE_NOMEM; goto done; }
   rc = sqlite3_prepare_v2(pSchemaDb,
-      "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",
+      "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=? COLLATE NOCASE",
       -1, &stmt, 0);
   if( rc==SQLITE_OK ) rc = sqlite3_bind_text(stmt, 1, zName, -1, SQLITE_STATIC);
   if( rc==SQLITE_OK ){

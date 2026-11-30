@@ -453,7 +453,7 @@ int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
     int stepRc;
     int finalizeRc;
     rc = sqlite3_prepare_v2(db,
-      "SELECT 1 FROM sqlite_master "
+      "SELECT 1 FROM main.sqlite_master "
       "WHERE type='table' "
       "AND substr(lower(name),1,7)!='sqlite_' "
       "AND substr(lower(name),1,5)!='dolt_' "
@@ -596,13 +596,13 @@ int doltliteLoadLiveSchemaSql(
   if( zTblName && zTblName[0] ){
     zQuery = sqlite3_mprintf(
       "SELECT sql FROM \"%w\".sqlite_master "
-      "WHERE type=%Q AND name=%Q AND tbl_name=%Q",
+      "WHERE type=%Q AND name=%Q COLLATE NOCASE AND tbl_name=%Q COLLATE NOCASE",
       zDb ? zDb : "main", zType, zName, zTblName
     );
   }else{
     zQuery = sqlite3_mprintf(
       "SELECT sql FROM \"%w\".sqlite_master "
-      "WHERE type=%Q AND name=%Q",
+      "WHERE type=%Q AND name=%Q COLLATE NOCASE",
       zDb ? zDb : "main", zType, zName
     );
   }

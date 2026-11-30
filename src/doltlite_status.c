@@ -779,7 +779,7 @@ static int statusLoadLiveTableSql(
   *pFound = 0;
   *pzSql = 0;
   zQuery = sqlite3_mprintf(
-    "SELECT sql FROM sqlite_master WHERE type='table' AND tbl_name='%q'",
+    "SELECT sql FROM main.sqlite_master WHERE type='table' AND tbl_name='%q' COLLATE NOCASE",
     zName
   );
   if( !zQuery ) return SQLITE_NOMEM;

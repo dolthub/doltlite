@@ -1113,7 +1113,7 @@ static int mergeRestoreKeptText(sqlite3 *db, SchemaMergeAction *pAct){
   if( pAct->nKeepText==0 ) return SQLITE_OK;
   db->flags = (savedFlags & ~(u64)SQLITE_Defensive) | SQLITE_WriteSchema;
   rc = sqlite3_prepare_v2(db,
-      "UPDATE main.sqlite_master SET sql=?1 WHERE name=?2"
+      "UPDATE main.sqlite_master SET sql=?1 WHERE name=?2 COLLATE NOCASE"
       " AND type IN ('view','trigger') AND sql IS NOT ?1", -1, &pUp, 0);
   for(i=0; rc==SQLITE_OK && i<pAct->nKeepText; i+=2){
     sqlite3_bind_text(pUp, 1, pAct->azKeepText[i+1], -1, SQLITE_STATIC);

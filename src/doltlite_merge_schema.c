@@ -1029,7 +1029,7 @@ int schemaUniqueSideChoice(
     }
     if( rc==SQLITE_OK ){
       rc = sqlite3_prepare_v2(aDb[i],
-          "SELECT name FROM sqlite_schema WHERE type='table'"
+          "SELECT name FROM main.sqlite_schema WHERE type='table'"
           " AND name<>'sqlite_sequence' LIMIT 1", -1, &pStmt, 0);
     }
     if( rc==SQLITE_OK ){
@@ -1128,7 +1128,7 @@ int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB){
     }
     if( rc==SQLITE_OK ){
       rc = sqlite3_prepare_v2(aDb[i],
-          "SELECT name FROM sqlite_schema WHERE type='table'"
+          "SELECT name FROM main.sqlite_schema WHERE type='table'"
           " AND name<>'sqlite_sequence' LIMIT 1", -1, &pStmt, 0);
     }
     if( rc==SQLITE_OK ){

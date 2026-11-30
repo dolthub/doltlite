@@ -189,7 +189,7 @@ int doltliteCheckoutIndexOwner(
   int stepRc;
   int finRc;
   int rc = sqlite3_prepare_v2(db,
-      "SELECT tbl_name FROM sqlite_master WHERE type='index'"
+      "SELECT tbl_name FROM main.sqlite_master WHERE type='index'"
       " AND name=?1 COLLATE NOCASE", -1, &pStmt, 0);
   *pExists = 0;
   if( rc!=SQLITE_OK ) return rc;
@@ -372,9 +372,9 @@ static int dotAdvanceTok(const char **pp, int prevLen, int *pType){
   return n;
 }
 
-/* Stored index and trigger DDL omits the schema qualifier. Without main., a
-** TEMP table with the same name causes SQLite to bind the object into temp
-** instead of main. */
+/* Stored index, view, and trigger DDL omits the schema qualifier. Without
+** main., a TEMP table with the same name causes SQLite to bind the object
+** into temp instead of main. */
 char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok){
   const char *p = zSql, *q;
   int tt = 0, n = dotAdvanceTok(&p, 0, &tt);
@@ -382,7 +382,7 @@ char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok){
   n = dotAdvanceTok(&p, n, &tt);
   if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
     n = dotAdvanceTok(&p, n, &tt);
-  }else if( wantTok==TK_TRIGGER && tt==TK_TEMP ){
+  }else if( (wantTok==TK_TRIGGER || wantTok==TK_VIEW) && tt==TK_TEMP ){
     return sqlite3_mprintf("%s", zSql);
   }
   if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);

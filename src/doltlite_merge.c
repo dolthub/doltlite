@@ -1400,7 +1400,7 @@ int doltliteReindexNamedIndexes(sqlite3 *db, char **az, int n,
   int i, rc = SQLITE_OK;
   if( n>0 ){
     /* Reload schema so FindIndex sees the just-switched catalog. */
-    rc = sqlite3_exec(db, "SELECT 1 FROM sqlite_master LIMIT 1", 0, 0, 0);
+    rc = sqlite3_exec(db, "SELECT 1 FROM main.sqlite_master LIMIT 1", 0, 0, 0);
     if( rc!=SQLITE_OK ) return rc;
   }
   for(i=0; i<n && rc==SQLITE_OK; i++){

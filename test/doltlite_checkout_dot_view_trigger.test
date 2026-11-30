@@ -227,6 +227,37 @@ do_test 2.8-autoincrement-case-insensitive-checkout {
     [db eval {PRAGMA integrity_check}]
 } {0 {t 4} 0 5 ok}
 
+# Reverting dolt_schemas must qualify CREATE VIEW/TRIGGER with main. so a
+# shadowing TEMP TABLE cannot hijack restored triggers/views into temp.
+do_test 2.9-temp-table-shadow-revert-views-triggers {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+    CREATE TABLE log(v TEXT);
+    CREATE /* c */ VIEW v AS SELECT id FROM t;
+    CREATE /* c */ TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log VALUES(new.a);
+    END;
+    SELECT dolt_commit('-Am','base');
+    DROP VIEW v;
+    DROP TRIGGER tr;
+    CREATE TEMP TABLE t(a TEXT);
+    INSERT INTO temp.t VALUES('tmp_t');
+    CREATE TEMP TABLE v(x TEXT);
+    INSERT INTO temp.v VALUES('tmp_v');
+  }
+  list \
+    [db eval {SELECT dolt_checkout('dolt_schemas')}] \
+    [db eval {SELECT count(*) FROM dolt_status}] \
+    [db eval {SELECT type, name, tbl_name FROM main.sqlite_master WHERE type IN ('view','trigger') ORDER BY name}] \
+    [db eval {SELECT count(*) FROM sqlite_temp_master WHERE type IN ('view','trigger')}] \
+    [db eval {INSERT INTO temp.t VALUES('tmp_t2'); SELECT count(*) FROM log}] \
+    [db eval {INSERT INTO main.t VALUES(1,'main_a'); SELECT v FROM log}] \
+    [db eval {SELECT a FROM temp.t ORDER BY a}] \
+    [db eval {SELECT x FROM temp.v}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 0 {trigger tr t view v v} 0 0 main_a {tmp_t tmp_t2} tmp_v ok}
+
 # Non-constant argument expression for dolt_checkout('.') and missing table errors.
 do_test 3.1-nonconst-dot-and-missing {
   reset_db

@@ -947,7 +947,7 @@ static int patchNativeAlter(
   if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp,zAlter,0,0,0);
   if( rc==SQLITE_OK ){
     rc = sqlite3_prepare_v2(tmp,
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+        "SELECT sql FROM main.sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE",
         -1,&pStmt,0);
   }
   if( rc==SQLITE_OK ){
