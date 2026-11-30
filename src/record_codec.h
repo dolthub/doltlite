@@ -4,6 +4,7 @@
 #include "prolly_record.h"
 #include "prolly_hash.h"
 
+typedef struct DoltliteSerialValue DoltliteSerialValue;
 typedef struct DoltliteColInfo DoltliteColInfo;
 struct DoltliteColInfo {
   char **azName;
@@ -24,6 +25,11 @@ struct DoltliteColInfo {
   /* aGenerated[i] is DOLTLITE_GEN_*. NULL when this ColInfo omitted
   ** generated columns (merge and patch). Readers allocate it. */
   u8 *aGenerated;
+  /* Default values for ordinary columns (same index as azName), used
+  ** when a record predating ALTER TABLE ADD COLUMN has fewer fields than
+  ** aColToRec[i]. Owned TEXT/BLOB buffers in p are freed by
+  ** doltliteFreeColInfo. */
+  DoltliteSerialValue *aDefault;
   /* CREATE TABLE text and table name, so a VIRTUAL column can be
   ** computed from the schema that stored the row. */
   char *zCreateSql;
@@ -146,7 +152,6 @@ int doltliteDiffRecordsEqual(void*, const u8*, int, const u8*, int, int*);
 /* A SQLite value to be encoded into a record. eType is one of the
 ** SQLITE_* type codes; i/r/p+n carry the integer, real and text/blob
 ** payloads respectively. */
-typedef struct DoltliteSerialValue DoltliteSerialValue;
 struct DoltliteSerialValue {
   int eType;
   i64 i;
