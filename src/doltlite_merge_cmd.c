@@ -1130,7 +1130,8 @@ static int mergeRestoreKeptText(sqlite3 *db, SchemaMergeAction *pAct){
 
 static int mergeNextTok(const char **pp, int *pType){
   int n;
-  while( (n = sqlite3GetToken((const u8*)*pp, pType))>0 && *pType==TK_SPACE ){
+  while( (n = sqlite3GetToken((const u8*)*pp, pType))>0
+      && (*pType==TK_SPACE || *pType==TK_COMMENT) ){
     *pp += n;
   }
   return n;
@@ -1207,7 +1208,7 @@ static int mergeApplySchemaActionsInTxn(
         rc = SQLITE_BUSY;
         zErr = sqlite3_mprintf("%s", sqlite3ErrStr(rc));
       }else{
-        rc = sqlite3_exec(db, zAlter, 0, 0, &zErr);
+        rc = doltliteExecStoredSqlErr(db, zAlter, &zErr);
       }
       if( !bWasSet ) db->mDbFlags &= ~DBFLAG_MergeSchemaAdd;
       sqlite3_free(zAlter);
@@ -1252,7 +1253,7 @@ static int mergeApplySchemaActionsInTxn(
           aSchemaActions[si].azCreateIndexes[sj]);
       if( !zCreate ) return SQLITE_NOMEM;
       db->mDbFlags |= DBFLAG_MergeIndexNoUnique;
-      rc = sqlite3_exec(db, zCreate, 0, 0, &zErr);
+      rc = doltliteExecStoredSqlErr(db, zCreate, &zErr);
       if( !bWasSet ) db->mDbFlags &= ~DBFLAG_MergeIndexNoUnique;
       sqlite3_free(zCreate);
     }

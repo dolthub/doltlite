@@ -142,7 +142,7 @@ static int checkWalkTable(
       rc = SQLITE_NOMEM;
       break;
     }
-    rc = sqlite3_prepare_v2(db, zQuery, -1, &pQ, 0);
+    rc = doltlitePrepareStoredSql(db, zQuery, &pQ);
     sqlite3_free(zQuery);
     if( rc != SQLITE_OK ){
       setConstraintError(db, pWalk->pzErrMsg, rc);
@@ -571,6 +571,9 @@ static int dlSpliceChecks(const char *zSql, DlCheck *a, int n, char **pzOut){
   for(i=0; i<n; i++){
     sqlite3_str_appendall(pAdd, ", ");
     sqlite3_str_appendall(pAdd, a[i].zRaw ? a[i].zRaw : "");
+    if( a[i].zRaw && dlEndsWithLineComment(a[i].zRaw, (int)strlen(a[i].zRaw)) ){
+      sqlite3_str_appendchar(pAdd, 1, '\n');
+    }
   }
   if( sqlite3_str_errcode(pAdd) ){
     sqlite3_free(sqlite3_str_finish(pAdd));
@@ -681,8 +684,15 @@ static int dlMergeColumnChecks(
   }
   if( rc==SQLITE_OK ){
     sqlite3_str_appendall(pStr, zCore);
+    if( nChecks>0 && dlEndsWithLineComment(zCore, (int)strlen(zCore)) ){
+      sqlite3_str_appendchar(pStr, 1, '\n');
+    }
     for(i=0; i<nChecks; i++){
       sqlite3_str_appendf(pStr, " %s", aChecks[i].zRaw);
+      if( i+1<nChecks && aChecks[i].zRaw
+       && dlEndsWithLineComment(aChecks[i].zRaw, (int)strlen(aChecks[i].zRaw)) ){
+        sqlite3_str_appendchar(pStr, 1, '\n');
+      }
     }
     rc = sqlite3_str_errcode(pStr);
   }

@@ -1184,7 +1184,7 @@ static int dlParsePieces(
   return rc;
 }
 
-static int dlEndsWithLineComment(const char *z, int n){
+int dlEndsWithLineComment(const char *z, int n){
   const char *p = z;
   const char *e = z + n;
   int lastLineComment = 0;

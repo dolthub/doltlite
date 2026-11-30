@@ -1,5 +1,6 @@
 # Regression tests for SQL comment handling in merge constraint DDL rewriting
-# (GitHub issues #5862 and #5863).
+# and merge SQL execution (GitHub issues #5862, #5863, #5896, #5897, #5909,
+# #5910).
 
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -347,5 +348,289 @@ do_test merge-5863-rewrite-columns-block-comments {
     [verify_reopen {1 5 10}] \
     [execsql {INSERT INTO t (id, b) VALUES (2, 20); SELECT id, a, b FROM t ORDER BY id}]
 } {40 0 ok {1 5 10 2 9 20}}
+
+# ---------------------------------------------------------------------------
+# Issue #5896: dlMergeColumnChecks when other branch's column ends with --
+# ---------------------------------------------------------------------------
+
+reset_db
+execsql "
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT CHECK (a > 0),
+    b INT
+  );
+  INSERT INTO t VALUES (1, 5, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT DEFAULT 7 CHECK (a > 0) -- feat col a comment
+    ,
+    b INT
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat default with trailing line comment');
+  SELECT dolt_checkout('main');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT CHECK (a > 0) CHECK (a < 100),
+    b INT
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'main adds upper bound check');
+"
+
+do_test merge-5896-merge-column-checks-trailing-line-comment {
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set bad_low [catchsql {INSERT INTO t (id, a, b) VALUES (2, -5, 1)}]
+  set bad_high [catchsql {INSERT INTO t (id, a, b) VALUES (3, 200, 1)}]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    [verify_reopen {1 5 10}] \
+    [lindex $bad_low 0] \
+    [string match {*CHECK constraint failed*} [lindex $bad_low 1]] \
+    [lindex $bad_high 0] \
+    [string match {*CHECK constraint failed*} [lindex $bad_high 1]] \
+    [execsql {INSERT INTO t (id, b) VALUES (2, 20); SELECT id, a, b FROM t ORDER BY id}]
+} {40 0 ok 1 1 1 1 {1 5 10 2 7 20}}
+
+# ---------------------------------------------------------------------------
+# Issue #5897: dlSpliceChecks when spliced/deferred table-level FK ends with --
+# ---------------------------------------------------------------------------
+
+reset_db
+execsql "
+  CREATE TABLE p (pid INTEGER PRIMARY KEY);
+  INSERT INTO p VALUES (1), (2);
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT
+  );
+  INSERT INTO t VALUES (1, 1, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT,
+    FOREIGN KEY (a) REFERENCES p(pid) -- trailing fk line comment
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat adds fk with trailing line comment');
+  SELECT dolt_checkout('main');
+  ALTER TABLE t ADD COLUMN c INT DEFAULT 99;
+  SELECT dolt_commit('-Am', 'main adds col c');
+"
+
+do_test merge-5897-splice-fk-trailing-line-comment {
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set reopen [verify_reopen {1 1 10 99}]
+  execsql {PRAGMA foreign_keys = ON}
+  set bad_fk [catchsql {INSERT INTO t VALUES (2, 999, 20, 1)}]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    $reopen \
+    [execsql {SELECT "from", "table", "to" FROM pragma_foreign_key_list('t')}] \
+    [lindex $bad_fk 0] \
+    [string match {*FOREIGN KEY constraint failed*} [lindex $bad_fk 1]] \
+    [execsql {INSERT INTO t VALUES (2, 2, 20, 1); SELECT id, a, b, c FROM t ORDER BY id}]
+} {40 0 ok {a p pid} 1 1 {1 1 10 99 2 2 20 1}}
+
+# Two spliced table-level FKs where both end with -- line comments.
+reset_db
+execsql "
+  CREATE TABLE p (pid INTEGER PRIMARY KEY);
+  INSERT INTO p VALUES (1), (2);
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT
+  );
+  INSERT INTO t VALUES (1, 1, 2);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE TABLE n (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    b INT,
+    FOREIGN KEY (a) REFERENCES p(pid) -- fk a comment
+    ,
+    FOREIGN KEY (b) REFERENCES p(pid) -- fk b comment
+  );
+  INSERT INTO n SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE n RENAME TO t;
+  SELECT dolt_commit('-Am', 'feat adds two fks with trailing line comments');
+  SELECT dolt_checkout('main');
+  ALTER TABLE t ADD COLUMN c INT DEFAULT 5;
+  SELECT dolt_commit('-Am', 'main adds col c');
+"
+
+do_test merge-5897-splice-two-fks-trailing-line-comments {
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set reopen [verify_reopen {1 1 2 5}]
+  execsql {PRAGMA foreign_keys = ON}
+  set bad_a [catchsql {INSERT INTO t VALUES (2, 999, 2, 5)}]
+  set bad_b [catchsql {INSERT INTO t VALUES (3, 1, 999, 5)}]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    $reopen \
+    [execsql {SELECT "from" FROM pragma_foreign_key_list('t') ORDER BY 1}] \
+    [lindex $bad_a 0] \
+    [lindex $bad_b 0]
+} {40 0 ok {a b} 1 1}
+
+# ---------------------------------------------------------------------------
+# Issue #5909: mergeQualifyCreateIndexMain skips comments in CREATE INDEX
+# ---------------------------------------------------------------------------
+
+reset_db
+execsql "
+  CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, b INT);
+  INSERT INTO t VALUES (1, 10, 20);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE /* idx comment */ INDEX idx_a ON t(a);
+  CREATE /* u */ UNIQUE /* i */ INDEX idx_b ON t(b);
+  SELECT dolt_commit('-Am', 'feat adds commented indexes');
+  SELECT dolt_checkout('main');
+  ALTER TABLE t ADD COLUMN c INT DEFAULT 3;
+  SELECT dolt_commit('-Am', 'main adds col c');
+"
+
+do_test merge-5909-qualify-create-index-with-comments-and-temp-shadow {
+  execsql {CREATE TEMP TABLE t (x INT)}
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set idx_main [execsql {
+    SELECT name FROM main.sqlite_master
+    WHERE type='index' AND tbl_name='t' ORDER BY name
+  }]
+  set idx_temp [execsql {
+    SELECT name FROM sqlite_temp_master
+    WHERE type='index' AND tbl_name='t' ORDER BY name
+  }]
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    $idx_main \
+    $idx_temp \
+    [verify_reopen {1 10 20 3}]
+} {40 0 {idx_a idx_b} {} ok}
+
+# ---------------------------------------------------------------------------
+# Issue #5910: merge / verify_constraints with ENABLE_COMMENTS = 0
+# ---------------------------------------------------------------------------
+
+# 5910a: ADD COLUMN and deferred CREATE INDEX containing SQL comments
+reset_db
+execsql "
+  CREATE TABLE t (id INTEGER PRIMARY KEY, a INT);
+  INSERT INTO t VALUES (1, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  ALTER TABLE t ADD COLUMN c INT /* add col comment */ DEFAULT 7;
+  CREATE /* idx comment */ INDEX idx_c ON t(c);
+  SELECT dolt_commit('-Am', 'feat adds commented col and index');
+  SELECT dolt_checkout('main');
+  ALTER TABLE t ADD COLUMN d INT DEFAULT 2;
+  SELECT dolt_commit('-Am', 'main adds col d');
+"
+
+do_test merge-5910-add-column-and-index-comments-disabled {
+  sqlite3_db_config db COMMENTS 0
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set still_disabled [lindex [catchsql {SELECT 1 /* still off */}] 0]
+  sqlite3_db_config db COMMENTS 1
+  list \
+    [string length [lindex $h 0]] \
+    [execsql {SELECT count(*) FROM dolt_schema_conflicts}] \
+    $still_disabled \
+    [execsql {SELECT name FROM main.sqlite_master WHERE type='index' AND name='idx_c'}] \
+    [verify_reopen {1 10 2 7}]
+} {40 0 1 idx_c ok}
+
+# 5910b: CHECK constraint containing SQL comments during merge & verify_constraints
+reset_db
+execsql "
+  CREATE TABLE t (
+    id INTEGER PRIMARY KEY,
+    a INT,
+    CHECK (/* ck comment */ a > 0)
+  );
+  INSERT INTO t VALUES (1, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES (2, 20);
+  SELECT dolt_commit('-Am', 'feat row');
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES (3, 30);
+  SELECT dolt_commit('-Am', 'main row');
+"
+
+do_test merge-5910-check-constraint-comments-disabled {
+  sqlite3_db_config db COMMENTS 0
+  set h [execsql {SELECT dolt_merge('feat')}]
+  set vc [execsql {SELECT dolt_verify_constraints('--all')}]
+  set still_disabled [lindex [catchsql {SELECT 1 /* still off */}] 0]
+  sqlite3_db_config db COMMENTS 1
+  list \
+    [string length [lindex $h 0]] \
+    $vc \
+    $still_disabled \
+    [execsql {SELECT count(*) FROM dolt_constraint_violations}] \
+    [verify_reopen {1 10 2 20 3 30}]
+} {40 0 1 0 ok}
+
+# 5910c: Partial/expression UNIQUE INDEX with comments (rowid & WITHOUT ROWID)
+reset_db
+execsql "
+  CREATE TABLE t (id INTEGER PRIMARY KEY, a INT);
+  CREATE UNIQUE INDEX u_expr ON t((a + /* expr comment */ 0))
+    WHERE /* partial comment */ a IS NOT NULL;
+  CREATE TABLE t_wo (k INT PRIMARY KEY, a INT) WITHOUT ROWID;
+  CREATE UNIQUE INDEX u_wo_expr ON t_wo((a + /* wo expr */ 0))
+    WHERE /* wo partial */ a IS NOT NULL;
+  INSERT INTO t VALUES (1, 10);
+  INSERT INTO t_wo VALUES (1, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES (2, 20);
+  INSERT INTO t_wo VALUES (2, 20);
+  SELECT dolt_commit('-Am', 'feat rows');
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES (3, 20);
+  INSERT INTO t_wo VALUES (3, 20);
+  SELECT dolt_commit('-Am', 'main conflicting rows');
+"
+
+do_test merge-5910-unique-expr-partial-comments-disabled {
+  sqlite3_db_config db COMMENTS 0
+  execsql {BEGIN}
+  set mrc [catchsql {SELECT dolt_merge('feat')}]
+  set cv_tables [execsql {
+    SELECT "table" FROM dolt_constraint_violations ORDER BY "table"
+  }]
+  set vc [execsql {SELECT dolt_verify_constraints('--all')}]
+  execsql {ROLLBACK}
+  set still_disabled [lindex [catchsql {SELECT 1 /* still off */}] 0]
+  sqlite3_db_config db COMMENTS 1
+  list \
+    [lindex $mrc 0] \
+    [string match {*constraint violations*} [lindex $mrc 1]] \
+    $cv_tables \
+    $vc \
+    $still_disabled
+} {1 1 {t t_wo} 1 1}
 
 finish_test

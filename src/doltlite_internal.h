@@ -1669,6 +1669,10 @@ int doltliteSavepointIsTopLevelTxn(sqlite3 *db);
 void doltliteFinishAutocommitWrite(sqlite3 *db);
 int doltliteVcSealTopLevelSavepointTxn(sqlite3 *db);
 int doltliteExecStoredSql(sqlite3 *db, const char *zSql);
+int doltliteExecStoredSqlErr(sqlite3 *db, const char *zSql, char **pzErr);
+int doltlitePrepareStoredSql(
+  sqlite3 *db, const char *zSql, sqlite3_stmt **ppStmt
+);
 
 typedef DoltliteNameIndex AddNameIndex;
 int addNameIndexInit(

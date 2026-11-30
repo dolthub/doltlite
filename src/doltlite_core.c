@@ -1535,11 +1535,26 @@ void doltliteFinishAutocommitWrite(sqlite3 *db){
 
 /* Stored definitions keep their comments, which the schema loader accepts
 ** whatever SQLITE_DBCONFIG_ENABLE_COMMENTS says. */
-int doltliteExecStoredSql(sqlite3 *db, const char *zSql){
+int doltliteExecStoredSqlErr(sqlite3 *db, const char *zSql, char **pzErr){
   u64 saved = db->flags & SQLITE_Comments;
   int rc;
   db->flags |= SQLITE_Comments;
-  rc = sqlite3_exec(db, zSql, 0, 0, 0);
+  rc = sqlite3_exec(db, zSql, 0, 0, pzErr);
+  db->flags = (db->flags & ~(u64)SQLITE_Comments) | saved;
+  return rc;
+}
+
+int doltliteExecStoredSql(sqlite3 *db, const char *zSql){
+  return doltliteExecStoredSqlErr(db, zSql, 0);
+}
+
+int doltlitePrepareStoredSql(
+  sqlite3 *db, const char *zSql, sqlite3_stmt **ppStmt
+){
+  u64 saved = db->flags & SQLITE_Comments;
+  int rc;
+  db->flags |= SQLITE_Comments;
+  rc = sqlite3_prepare_v2(db, zSql, -1, ppStmt, 0);
   db->flags = (db->flags & ~(u64)SQLITE_Comments) | saved;
   return rc;
 }
