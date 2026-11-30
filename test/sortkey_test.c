@@ -504,6 +504,185 @@ static void testMemZeroOom(void){
   sqlite3_free(pDesc);
 }
 
+static void checkRecordCorrupt(
+  const char *zName,
+  const u8 *pRec,
+  int nRec,
+  int nKeyField,
+  const KeyInfo *pKeyInfo
+){
+  u8 *pKey = 0;
+  int nKey = -1;
+  int rc = sortKeyFromRecordPrefixColl(pRec, nRec, nKeyField, pKeyInfo, &pKey, &nKey);
+  check(zName, rc==SQLITE_CORRUPT && nKey==0);
+  sqlite3_free(pKey);
+}
+
+static void testVarint32Overflow(void){
+  u8 aFlagDesc[1] = { KEYINFO_ORDER_DESC };
+  KeyInfo *pDesc = allocKeyInfo(1, aFlagDesc);
+
+  check("alloc_keyinfo_varint32", pDesc!=0);
+  if( !pDesc ) return;
+
+  /* Valid 1-byte and 5-byte varints <= 0xffffffffu decode identically. */
+  {
+    /* [hdr=2, st=0 (NULL)] vs [hdr=6, st=5-byte(0)] */
+    static const u8 aNull1[] = { 0x02, 0x00 };
+    static const u8 aNull5[] = { 0x06, 0x80, 0x80, 0x80, 0x80, 0x00 };
+    /* [hdr=5-byte(6), st=0 (NULL)] */
+    static const u8 aHdr5Null[] = { 0x80, 0x80, 0x80, 0x80, 0x06, 0x00 };
+    /* [hdr=2, st=15 (1-byte TEXT "a")] vs [hdr=6, st=5-byte(15), 'a'] */
+    static const u8 aText1[] = { 0x02, 0x0f, 'a' };
+    static const u8 aText5[] = { 0x06, 0x80, 0x80, 0x80, 0x80, 0x0f, 'a' };
+    u8 *pK1 = 0, *pK2 = 0, *pK3 = 0;
+    int nK1 = 0, nK2 = 0, nK3 = 0;
+
+    check("varint32_valid_null_1b",
+          sortKeyFromRecord(aNull1, sizeof(aNull1), &pK1, &nK1)==SQLITE_OK);
+    check("varint32_valid_null_5b",
+          sortKeyFromRecord(aNull5, sizeof(aNull5), &pK2, &nK2)==SQLITE_OK);
+    check("varint32_valid_hdr_5b",
+          sortKeyFromRecord(aHdr5Null, sizeof(aHdr5Null), &pK3, &nK3)==SQLITE_OK);
+    check("varint32_valid_null_eq",
+          nK1==nK2 && nK1==nK3
+          && memcmp(pK1, pK2, (size_t)nK1)==0
+          && memcmp(pK1, pK3, (size_t)nK1)==0);
+    sqlite3_free(pK1);
+    sqlite3_free(pK2);
+    sqlite3_free(pK3);
+
+    pK1 = pK2 = 0;
+    nK1 = nK2 = 0;
+    check("varint32_valid_text_1b",
+          sortKeyFromRecord(aText1, sizeof(aText1), &pK1, &nK1)==SQLITE_OK);
+    check("varint32_valid_text_5b",
+          sortKeyFromRecord(aText5, sizeof(aText5), &pK2, &nK2)==SQLITE_OK);
+    check("varint32_valid_text_eq",
+          nK1==nK2 && memcmp(pK1, pK2, (size_t)nK1)==0);
+    sqlite3_free(pK1);
+    sqlite3_free(pK2);
+  }
+
+  /* 5-byte varints >= 2^32 in serialType (previously wrapped modulo 2^32):
+  ** 0x100000000ULL -> wrapped to 0 (NULL)
+  ** 0x100000001ULL -> wrapped to 1 (1-byte int)
+  ** 0x10000000dULL -> wrapped to 13 (empty TEXT, hits single-field fast path)
+  ** 0x10000000cULL -> wrapped to 12 (empty BLOB, hits single-field fast path)
+  */
+  {
+    static const u8 aWrapNull[] = { 0x06, 0x90, 0x80, 0x80, 0x80, 0x00 };
+    static const u8 aWrapInt1[] = { 0x06, 0x90, 0x80, 0x80, 0x80, 0x01, 0x2a };
+    static const u8 aWrapText0[] = { 0x06, 0x90, 0x80, 0x80, 0x80, 0x0d };
+    static const u8 aWrapBlob0[] = { 0x06, 0x90, 0x80, 0x80, 0x80, 0x0c };
+    /* 2-field record so sortKeyFromSingleBinaryFieldFast defers to sortKeyEncode */
+    static const u8 aWrap2Field[] = { 0x07, 0x00, 0x90, 0x80, 0x80, 0x80, 0x00 };
+
+    checkRecordCorrupt("varint32_overflow_st_2p32_asc",
+                       aWrapNull, sizeof(aWrapNull), 0, 0);
+    checkRecordCorrupt("varint32_overflow_st_2p32_desc",
+                       aWrapNull, sizeof(aWrapNull), 0, pDesc);
+    checkRecordCorrupt("varint32_overflow_st_2p32_plus1_asc",
+                       aWrapInt1, sizeof(aWrapInt1), 0, 0);
+    checkRecordCorrupt("varint32_overflow_st_2p32_plus1_desc",
+                       aWrapInt1, sizeof(aWrapInt1), 0, pDesc);
+    checkRecordCorrupt("varint32_overflow_st_fast_text",
+                       aWrapText0, sizeof(aWrapText0), 0, 0);
+    checkRecordCorrupt("varint32_overflow_st_fast_blob",
+                       aWrapBlob0, sizeof(aWrapBlob0), 0, 0);
+    checkRecordCorrupt("varint32_overflow_st_2field",
+                       aWrap2Field, sizeof(aWrap2Field), 0, 0);
+  }
+
+  /* 5-byte varint >= 2^32 in hdrSize (previously wrapped to hdrSize=6): */
+  {
+    static const u8 aWrapHdr[] = { 0x90, 0x80, 0x80, 0x80, 0x06, 0x00 };
+    static const u8 aWrapHdrFast[] = { 0x90, 0x80, 0x80, 0x80, 0x06, 0x0d };
+    checkRecordCorrupt("varint32_overflow_hdr_asc",
+                       aWrapHdr, sizeof(aWrapHdr), 0, 0);
+    checkRecordCorrupt("varint32_overflow_hdr_desc",
+                       aWrapHdr, sizeof(aWrapHdr), 0, pDesc);
+    checkRecordCorrupt("varint32_overflow_hdr_fast",
+                       aWrapHdrFast, sizeof(aWrapHdrFast), 0, 0);
+  }
+
+  /* 9-byte varints (0xffffffffffffffffULL and (1ULL<<57)+1 wrapping to 1): */
+  {
+    static const u8 aMaxU64Hdr[] = {
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00
+    };
+    static const u8 aMaxU64St[] = {
+      0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+    };
+    static const u8 aWrap9bSt[] = {
+      0x0a, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x2a
+    };
+    static const u8 aWrap9bHdr[] = {
+      0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x0a, 0x00
+    };
+    checkRecordCorrupt("varint32_9b_maxu64_hdr",
+                       aMaxU64Hdr, sizeof(aMaxU64Hdr), 0, 0);
+    checkRecordCorrupt("varint32_9b_maxu64_st",
+                       aMaxU64St, sizeof(aMaxU64St), 0, 0);
+    checkRecordCorrupt("varint32_9b_wrap_st_asc",
+                       aWrap9bSt, sizeof(aWrap9bSt), 0, 0);
+    checkRecordCorrupt("varint32_9b_wrap_st_desc",
+                       aWrap9bSt, sizeof(aWrap9bSt), 0, pDesc);
+    checkRecordCorrupt("varint32_9b_wrap_hdr",
+                       aWrap9bHdr, sizeof(aWrap9bHdr), 0, 0);
+  }
+
+  /* Valid 5-byte max u32 (0xffffffffu) serialType does not wrap to small type;
+  ** payload length exceeds record size so it returns SQLITE_CORRUPT. */
+  {
+    static const u8 aMaxU32St[] = { 0x06, 0x8f, 0xff, 0xff, 0xff, 0x7f };
+    checkRecordCorrupt("varint32_max_u32_st_oob",
+                       aMaxU32St, sizeof(aMaxU32St), 0, 0);
+  }
+
+  /* Truncated varints in hdrSize and serialType still return SQLITE_CORRUPT. */
+  {
+    static const u8 aTruncHdr1[] = { 0x80 };
+    static const u8 aTruncHdr8[] = {
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80
+    };
+    static const u8 aTruncSt[] = { 0x03, 0x80, 0x80 };
+    checkRecordCorrupt("varint32_trunc_hdr_1b",
+                       aTruncHdr1, sizeof(aTruncHdr1), 0, 0);
+    checkRecordCorrupt("varint32_trunc_hdr_8b",
+                       aTruncHdr8, sizeof(aTruncHdr8), 0, 0);
+    checkRecordCorrupt("varint32_trunc_st_asc",
+                       aTruncSt, sizeof(aTruncSt), 0, 0);
+    checkRecordCorrupt("varint32_trunc_st_desc",
+                       aTruncSt, sizeof(aTruncSt), 0, pDesc);
+  }
+
+  /* sortKeyRecordNeedsPayload: valid serialType 7 returns 1, while
+  ** overflowing (1ULL<<32)+7 and overflowing hdrSize return 0. */
+  {
+    static const u8 aRealValid[] = {
+      0x02, 0x07, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    static const u8 aRealOverflowSt[] = {
+      0x06, 0x90, 0x80, 0x80, 0x80, 0x07, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    static const u8 aRealOverflowHdr[] = {
+      0x90, 0x80, 0x80, 0x80, 0x06, 0x07, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    static const u8 aRealTrunc[] = { 0x03, 0x80, 0x80 };
+    check("varint32_needs_payload_valid",
+          sortKeyRecordNeedsPayload(aRealValid, sizeof(aRealValid), 0)==1);
+    check("varint32_needs_payload_overflow_st",
+          sortKeyRecordNeedsPayload(aRealOverflowSt, sizeof(aRealOverflowSt), 0)==0);
+    check("varint32_needs_payload_overflow_hdr",
+          sortKeyRecordNeedsPayload(aRealOverflowHdr, sizeof(aRealOverflowHdr), 0)==0);
+    check("varint32_needs_payload_trunc",
+          sortKeyRecordNeedsPayload(aRealTrunc, sizeof(aRealTrunc), 0)==0);
+  }
+
+  sqlite3_free(pDesc);
+}
+
 int main(void){
   check("install_oom_getmalloc",
         sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK);
@@ -516,6 +695,7 @@ int main(void){
   testSerialTypeOverflowHelper();
   testMemSerialTypeOverflow();
   testMemZeroOom();
+  testVarint32Overflow();
   printf("sortkey_test: %d passed, %d failed\n", nPass, nFail);
   return nFail ? 1 : 0;
 }
