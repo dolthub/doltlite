@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#ifndef _WIN32
+# include <unistd.h>
+#endif
 
 static int nPass = 0;
 static int nFail = 0;
@@ -1099,6 +1102,372 @@ static void testAdoptReplacementPreservedOnReloadNomem(void){
   remove(zLock);
 }
 
+/* Regression test for #5937: when snapshotPinned is set and lockDepth == 0,
+** csCommitWithBusyHandler detaches local refs before chunkStoreLockAndRefresh,
+** which skips reloading disk refs. If a peer advanced disk refs,
+** csRestoreOrMergeLocalRefs must return SQLITE_BUSY_SNAPSHOT and reinstate
+** all local branches/refs rather than merging onto an empty cs->refs. */
+static void testPinnedSnapshotPreserveRefsBusySnapshot(void){
+  ChunkStore cs1, cs2;
+  ProllyHash hMain, hKeep, hPeer, hLocal, baseRefsHash, gotHash;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_pinned_preserve_refs.db";
+  char zLock[528];
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zPath);
+  remove(zLock);
+
+  memset(&cs1, 0, sizeof(cs1));
+  memset(&cs2, 0, sizeof(cs2));
+
+  rc = chunkStoreOpen(&cs1, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("c5937_open1", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = chunkStorePut(&cs1, (const u8*)"main_commit", 11, &hMain);
+  check("c5937_put_main", rc==SQLITE_OK);
+  rc = chunkStorePut(&cs1, (const u8*)"keep_commit", 11, &hKeep);
+  check("c5937_put_keep", rc==SQLITE_OK);
+  rc = chunkStoreAddBranch(&cs1, "main", &hMain);
+  check("c5937_add_main", rc==SQLITE_OK);
+  rc = chunkStoreAddBranch(&cs1, "keep", &hKeep);
+  check("c5937_add_keep", rc==SQLITE_OK);
+  rc = chunkStoreSerializeRefs(&cs1);
+  check("c5937_ser1", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs1);
+  check("c5937_commit1", rc==SQLITE_OK);
+  baseRefsHash = cs1.refs.committedRefsHash;
+
+  /* Peer opens and commits a new branch on disk. */
+  rc = chunkStoreOpen(&cs2, 0, zPath, SQLITE_OPEN_READWRITE);
+  check("c5937_open2", rc==SQLITE_OK);
+  rc = chunkStorePut(&cs2, (const u8*)"peer_commit", 11, &hPeer);
+  check("c5937_put_peer", rc==SQLITE_OK);
+  rc = chunkStoreAddBranch(&cs2, "peer", &hPeer);
+  check("c5937_add_peer", rc==SQLITE_OK);
+  rc = chunkStoreSerializeRefs(&cs2);
+  check("c5937_ser2", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs2);
+  check("c5937_commit2", rc==SQLITE_OK);
+
+  /* cs1 has snapshotPinned set and an uncommitted local ref change. */
+  cs1.snapshotPinned = 1;
+  rc = chunkStorePut(&cs1, (const u8*)"local_commit", 12, &hLocal);
+  check("c5937_put_local", rc==SQLITE_OK);
+  rc = chunkStoreAddBranch(&cs1, "local", &hLocal);
+  check("c5937_add_local", rc==SQLITE_OK);
+  rc = chunkStoreSerializeRefs(&cs1);
+  check("c5937_ser_local", rc==SQLITE_OK);
+
+  rc = chunkStoreCommit(&cs1);
+  check("c5937_commit_busy_snapshot", rc==SQLITE_BUSY_SNAPSHOT);
+  check("c5937_base_hash_intact",
+        prollyHashCompare(&cs1.refs.committedRefsHash, &baseRefsHash)==0);
+
+  /* All local branches (untouched and newly added) must still be present. */
+  rc = chunkStoreFindBranch(&cs1, "main", &gotHash);
+  check("c5937_main_preserved",
+        rc==SQLITE_OK && prollyHashCompare(&gotHash, &hMain)==0);
+  rc = chunkStoreFindBranch(&cs1, "keep", &gotHash);
+  check("c5937_keep_preserved",
+        rc==SQLITE_OK && prollyHashCompare(&gotHash, &hKeep)==0);
+  rc = chunkStoreFindBranch(&cs1, "local", &gotHash);
+  check("c5937_local_preserved",
+        rc==SQLITE_OK && prollyHashCompare(&gotHash, &hLocal)==0);
+
+  /* Disk state must remain untouched with peer branch intact. */
+  chunkStoreClose(&cs2);
+  memset(&cs2, 0, sizeof(cs2));
+  rc = chunkStoreOpen(&cs2, 0, zPath, SQLITE_OPEN_READONLY);
+  check("c5937_reopen_disk", rc==SQLITE_OK);
+  rc = chunkStoreFindBranch(&cs2, "main", &gotHash);
+  check("c5937_disk_main",
+        rc==SQLITE_OK && prollyHashCompare(&gotHash, &hMain)==0);
+  rc = chunkStoreFindBranch(&cs2, "keep", &gotHash);
+  check("c5937_disk_keep",
+        rc==SQLITE_OK && prollyHashCompare(&gotHash, &hKeep)==0);
+  rc = chunkStoreFindBranch(&cs2, "peer", &gotHash);
+  check("c5937_disk_peer",
+        rc==SQLITE_OK && prollyHashCompare(&gotHash, &hPeer)==0);
+
+  chunkStoreClose(&cs2);
+  chunkStoreClose(&cs1);
+  remove(zPath);
+  remove(zLock);
+}
+
+#ifndef _WIN32
+/* Regression test for #5957: csCommitResolveAppendPoint must reject a
+** deferred 0-byte file that has multiple hard links with SQLITE_READONLY. */
+static void testZeroByteHardLinkSmallCommitReadOnly(void){
+  ChunkStore cs;
+  ProllyHash h1;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_hardlink_zero.db";
+  const char *zLink = DOLTLITE_TEST_TMPDIR "/cs_hardlink_zero_alias.db";
+  char zLock[528];
+  FILE *f;
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zLink);
+  remove(zPath);
+  remove(zLock);
+
+  f = fopen(zPath, "wb");
+  check("c5957_create_zero", f!=0);
+  if( !f ) return;
+  fclose(f);
+
+  rc = link(zPath, zLink);
+  check("c5957_link", rc==0);
+  if( rc!=0 ){
+    remove(zPath);
+    return;
+  }
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("c5957_open", rc==SQLITE_OK && cs.file.pFile==0);
+  if( rc==SQLITE_OK ){
+    rc = chunkStorePut(&cs, (const u8*)"small_payload", 13, &h1);
+    check("c5957_put", rc==SQLITE_OK);
+    rc = chunkStoreCommit(&cs);
+    check("c5957_commit_readonly", rc==SQLITE_READONLY);
+    check("c5957_marked_readonly", cs.readOnly==1 && cs.file.pFile==0);
+    chunkStoreClose(&cs);
+  }
+
+  remove(zLink);
+  remove(zPath);
+  remove(zLock);
+}
+#endif
+
+typedef struct SpyFile SpyFile;
+struct SpyFile {
+  sqlite3_file base;
+  sqlite3_file *pReal;
+  int isMainDb;
+};
+
+static sqlite3_vfs *gSpyParentVfs = 0;
+static int gSpyMainDbLockCount = 0;
+
+static int spyClose(sqlite3_file *p){
+  SpyFile *sf = (SpyFile*)p;
+  int rc = sf->pReal->pMethods->xClose(sf->pReal);
+  sqlite3_free(sf->pReal);
+  sf->pReal = 0;
+  return rc;
+}
+static int spyRead(sqlite3_file *p, void *zBuf, int iAmt, sqlite3_int64 iOfst){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xRead(sf->pReal, zBuf, iAmt, iOfst);
+}
+static int spyWrite(sqlite3_file *p, const void *zBuf, int iAmt, sqlite3_int64 iOfst){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xWrite(sf->pReal, zBuf, iAmt, iOfst);
+}
+static int spyTruncate(sqlite3_file *p, sqlite3_int64 size){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xTruncate(sf->pReal, size);
+}
+static int spySync(sqlite3_file *p, int flags){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xSync(sf->pReal, flags);
+}
+static int spyFileSize(sqlite3_file *p, sqlite3_int64 *pSize){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xFileSize(sf->pReal, pSize);
+}
+static int spyLock(sqlite3_file *p, int eLock){
+  SpyFile *sf = (SpyFile*)p;
+  if( sf->isMainDb && eLock >= SQLITE_LOCK_SHARED ){
+    gSpyMainDbLockCount++;
+  }
+  return sf->pReal->pMethods->xLock(sf->pReal, eLock);
+}
+static int spyUnlock(sqlite3_file *p, int eLock){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xUnlock(sf->pReal, eLock);
+}
+static int spyCheckReservedLock(sqlite3_file *p, int *pResOut){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xCheckReservedLock(sf->pReal, pResOut);
+}
+static int spyFileControl(sqlite3_file *p, int op, void *pArg){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xFileControl(sf->pReal, op, pArg);
+}
+static int spySectorSize(sqlite3_file *p){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xSectorSize(sf->pReal);
+}
+static int spyDeviceCharacteristics(sqlite3_file *p){
+  SpyFile *sf = (SpyFile*)p;
+  return sf->pReal->pMethods->xDeviceCharacteristics(sf->pReal);
+}
+
+static const sqlite3_io_methods gSpyIoMethods = {
+  1,
+  spyClose,
+  spyRead,
+  spyWrite,
+  spyTruncate,
+  spySync,
+  spyFileSize,
+  spyLock,
+  spyUnlock,
+  spyCheckReservedLock,
+  spyFileControl,
+  spySectorSize,
+  spyDeviceCharacteristics,
+  0, 0, 0, 0, 0, 0
+};
+
+static int spyOpen(
+  sqlite3_vfs *pVfs,
+  sqlite3_filename zName,
+  sqlite3_file *pFile,
+  int flags,
+  int *pOutFlags
+){
+  SpyFile *sf = (SpyFile*)pFile;
+  sqlite3_file *pReal = (sqlite3_file*)sqlite3_malloc(gSpyParentVfs->szOsFile);
+  int rc;
+  (void)pVfs;
+  memset(sf, 0, sizeof(*sf));
+  if( !pReal ) return SQLITE_NOMEM;
+  memset(pReal, 0, (size_t)gSpyParentVfs->szOsFile);
+  rc = gSpyParentVfs->xOpen(gSpyParentVfs, zName, pReal, flags, pOutFlags);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(pReal);
+    return rc;
+  }
+  sf->base.pMethods = &gSpyIoMethods;
+  sf->pReal = pReal;
+  sf->isMainDb = (flags & SQLITE_OPEN_MAIN_DB)!=0;
+  return SQLITE_OK;
+}
+static int spyDelete(sqlite3_vfs *pVfs, const char *zName, int syncDir){
+  (void)pVfs;
+  return gSpyParentVfs->xDelete(gSpyParentVfs, zName, syncDir);
+}
+static int spyAccess(sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOut){
+  (void)pVfs;
+  return gSpyParentVfs->xAccess(gSpyParentVfs, zName, flags, pResOut);
+}
+static int spyFullPathname(sqlite3_vfs *pVfs, const char *zName, int nOut, char *zOut){
+  (void)pVfs;
+  return gSpyParentVfs->xFullPathname(gSpyParentVfs, zName, nOut, zOut);
+}
+static int spyRandomness(sqlite3_vfs *pVfs, int nByte, char *zOut){
+  (void)pVfs;
+  return gSpyParentVfs->xRandomness(gSpyParentVfs, nByte, zOut);
+}
+static int spySleep(sqlite3_vfs *pVfs, int microseconds){
+  (void)pVfs;
+  return gSpyParentVfs->xSleep(gSpyParentVfs, microseconds);
+}
+static int spyCurrentTime(sqlite3_vfs *pVfs, double *prNow){
+  (void)pVfs;
+  return gSpyParentVfs->xCurrentTime(gSpyParentVfs, prNow);
+}
+
+/* Regression test for #5958: csReloadFromDisk must propagate cs->noReadLock
+** so a mode=ro&nolock=1 connection does not acquire a POSIX SHARED lock. */
+static void testNoReadLockPreservedAcrossReload(void){
+  sqlite3_vfs spyVfs;
+  sqlite3 *dbWriter = 0;
+  sqlite3 *dbReader = 0;
+  ChunkStore *cs = 0;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_nolock_reload.db";
+  char zUri[640];
+  char zLock[528];
+  int changed = 0;
+  int rc;
+
+  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
+  remove(zPath);
+  remove(zLock);
+
+  gSpyParentVfs = sqlite3_vfs_find(0);
+  check("c5958_parent_vfs", gSpyParentVfs!=0);
+  if( !gSpyParentVfs ) return;
+
+  memset(&spyVfs, 0, sizeof(spyVfs));
+  spyVfs.iVersion = 1;
+  spyVfs.szOsFile = (int)sizeof(SpyFile);
+  spyVfs.mxPathname = gSpyParentVfs->mxPathname;
+  spyVfs.zName = "doltlite_nolock_spy";
+  spyVfs.xOpen = spyOpen;
+  spyVfs.xDelete = spyDelete;
+  spyVfs.xAccess = spyAccess;
+  spyVfs.xFullPathname = spyFullPathname;
+  spyVfs.xRandomness = spyRandomness;
+  spyVfs.xSleep = spySleep;
+  spyVfs.xCurrentTime = spyCurrentTime;
+
+  rc = sqlite3_vfs_register(&spyVfs, 0);
+  check("c5958_vfs_register", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = sqlite3_open(zPath, &dbWriter);
+  check("c5958_open_writer", rc==SQLITE_OK && dbWriter!=0);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_exec(dbWriter,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(1, 'one');",
+      0, 0, 0);
+    check("c5958_writer_dml", rc==SQLITE_OK);
+  }
+
+  /* Sanity check: a normal read-only open DOES acquire a SHARED lock. */
+  gSpyMainDbLockCount = 0;
+  snprintf(zUri, sizeof(zUri), "file:%s?mode=ro", zPath);
+  rc = sqlite3_open_v2(zUri, &dbReader,
+                       SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+                       "doltlite_nolock_spy");
+  check("c5958_ro_open", rc==SQLITE_OK && dbReader!=0);
+  check("c5958_ro_takes_lock", gSpyMainDbLockCount > 0);
+  if( dbReader ){
+    sqlite3_close(dbReader);
+    dbReader = 0;
+  }
+
+  /* Open with mode=ro&nolock=1: neither open nor reload may take a lock. */
+  gSpyMainDbLockCount = 0;
+  snprintf(zUri, sizeof(zUri), "file:%s?mode=ro&nolock=1", zPath);
+  rc = sqlite3_open_v2(zUri, &dbReader,
+                       SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+                       "doltlite_nolock_spy");
+  check("c5958_nolock_open", rc==SQLITE_OK && dbReader!=0);
+  check("c5958_nolock_open_no_lock", gSpyMainDbLockCount == 0);
+
+  if( dbReader ){
+    cs = doltliteGetChunkStore(dbReader);
+    check("c5958_nolock_flag_set", cs!=0 && cs->noReadLock==1);
+    if( cs ){
+      /* Force csReloadFromDisk via adoptReplacement. */
+      cs->adoptReplacement = 1;
+      changed = 0;
+      rc = chunkStoreRefreshIfChanged(cs, &changed);
+      check("c5958_reload_ok", rc==SQLITE_OK && changed==1);
+      check("c5958_reload_no_lock", gSpyMainDbLockCount == 0);
+      check("c5958_nolock_still_set", cs->noReadLock==1);
+    }
+    sqlite3_close(dbReader);
+    dbReader = 0;
+  }
+
+  if( dbWriter ) sqlite3_close(dbWriter);
+  sqlite3_vfs_unregister(&spyVfs);
+  gSpyParentVfs = 0;
+  remove(zPath);
+  remove(zLock);
+}
+
 int main(void){
   int rc;
 
@@ -1133,6 +1502,11 @@ int main(void){
   testDrainPendingRespectsWriteRefused();
   testGcSweepResetsTailAndFailedRootState();
   testAdoptReplacementPreservedOnReloadNomem();
+  testPinnedSnapshotPreserveRefsBusySnapshot();
+#ifndef _WIN32
+  testZeroByteHardLinkSmallCommitReadOnly();
+#endif
+  testNoReadLockPreservedAcrossReload();
 
   printf("%d passed, %d failed\n", nPass, nFail);
   sqlite3_shutdown();

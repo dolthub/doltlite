@@ -577,6 +577,7 @@ static int csOpen(
   const char *zFilename,
   int flags,
   int deferBusy,
+  int noReadLock,
   CsReadLock *pReadLock,
   int *pRetryLocked
 ){
@@ -601,9 +602,10 @@ static int csOpen(
     return SQLITE_NOMEM;
   }
   cs->lockDepth = 0;
-  cs->noReadLock = (flags & SQLITE_OPEN_URI)!=0
-               && (flags & SQLITE_OPEN_READONLY)!=0
-               && sqlite3_uri_boolean(zFilename, "nolock", 0);
+  cs->noReadLock = noReadLock
+               || ((flags & SQLITE_OPEN_URI)!=0
+                   && (flags & SQLITE_OPEN_READONLY)!=0
+                   && sqlite3_uri_boolean(zFilename, "nolock", 0));
 
   if( zFilename==0 || zFilename[0]=='\0'
    || strcmp(zFilename, ":memory:")==0
@@ -976,7 +978,8 @@ static int csOpenUnlocked(
   sqlite3_vfs *pVfs,
   const char *zFilename,
   int flags,
-  int deferBusy
+  int deferBusy,
+  int noReadLock
 ){
   CsReadLock readLock = {0, 0};
   int nTry = 0;
@@ -988,15 +991,18 @@ static int csOpenUnlocked(
     int retryLocked = 0;
     int *pRetry = deferBusy && (flags & SQLITE_OPEN_READONLY)!=0
                 ? &retryLocked : 0;
-    rc = csOpen(cs, pVfs, zFilename, flags, deferBusy, &readLock, pRetry);
+    rc = csOpen(cs, pVfs, zFilename, flags, deferBusy, noReadLock,
+                &readLock, pRetry);
     rc2 = csReadUnlock(cs, &readLock);
     if( retryLocked && rc2==SQLITE_OK ){
-      rc = csOpen(cs, pVfs, zFilename, flags, deferBusy, &readLock, 0);
+      rc = csOpen(cs, pVfs, zFilename, flags, deferBusy, noReadLock,
+                  &readLock, 0);
       rc2 = csReadUnlock(cs, &readLock);
     }
   }while( rc==SQLITE_IOERR_SHORT_READ && ++nTry<CS_NOLOCK_READ_RETRIES
-       && (flags & SQLITE_OPEN_URI)!=0 && (flags & SQLITE_OPEN_READONLY)!=0
-       && sqlite3_uri_boolean(zFilename, "nolock", 0) );
+       && (noReadLock
+           || ((flags & SQLITE_OPEN_URI)!=0 && (flags & SQLITE_OPEN_READONLY)!=0
+               && sqlite3_uri_boolean(zFilename, "nolock", 0))) );
   if( rc==SQLITE_OK && rc2!=SQLITE_OK ){
     rc = rc2;
     chunkStoreClose(cs);
@@ -1004,14 +1010,19 @@ static int csOpenUnlocked(
   return rc;
 }
 
+int csOpenWithOptions(ChunkStore *cs, sqlite3_vfs *pVfs,
+                      const char *zFilename, int flags, int noReadLock){
+  return csOpenUnlocked(cs, pVfs, zFilename, flags, 0, noReadLock);
+}
+
 int chunkStoreOpen(ChunkStore *cs, sqlite3_vfs *pVfs,
                    const char *zFilename, int flags){
-  return csOpenUnlocked(cs, pVfs, zFilename, flags, 0);
+  return csOpenUnlocked(cs, pVfs, zFilename, flags, 0, 0);
 }
 
 int chunkStoreOpenDeferred(ChunkStore *cs, sqlite3_vfs *pVfs,
                            const char *zFilename, int flags){
-  return csOpenUnlocked(cs, pVfs, zFilename, flags, 1);
+  return csOpenUnlocked(cs, pVfs, zFilename, flags, 1, 0);
 }
 
 /* The last record this handle knows ends in a sealed root. A file put back
