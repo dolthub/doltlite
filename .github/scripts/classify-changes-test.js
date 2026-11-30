@@ -48,6 +48,7 @@ expect(['.github/workflows/swift-xcframework.yml'], ['suites']);
 expect(['.github/workflows/nightly-macos.yml', '.github/workflows/macos-build.yml',
   '.github/workflows/macos-test.yml'], ['suites']);
 expect(['.github/workflows/nuget-package.yml'], ['suites', 'platforms']);
+expect(['.github/workflows/nuget-package-dev.yml'], ['suites']);
 expect(['.dolt-oracle-version'], ['suites']);
 
 let docs = expect(['doc/doltlite/merge.md', 'AGENTS.md'], []);

@@ -21,6 +21,7 @@ const OFF_PR_WORKFLOWS = new Set([
   'nightly-performance.yml',
   'nightly-scale.yml',
   'nightly-stress.yml',
+  'nuget-package-dev.yml',
   'nuget-package.yml',
   'release.yml',
   'ruby-gems.yml',
