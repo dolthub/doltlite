@@ -466,6 +466,51 @@ if {[info commands sqlite3_memdebug_fail] ne ""} {
 src close
 forcedelete backup-shm-src.db
 
+# A failed sqlite3_backup_step must remove both the staged -backup-tmp file
+# and its hidden .-backup-tmp-lock sidecar (issue #5868).
+testvfs backup_fail_vfs
+backup_fail_vfs filter xWrite
+proc backup_fail_write {method file args} {
+  if {$::backupFailArmed && [string match *-backup-tmp $file]} {
+    set ::backupFailArmed 0
+    return SQLITE_IOERR
+  }
+  return SQLITE_OK
+}
+backup_fail_vfs script backup_fail_write
+set ::backupFailArmed 0
+
+do_test backup-step-error-cleans-tmp-lock-sidecar {
+  forcedelete backup-fail-src.db backup-fail-dest.db \
+              backup-fail-dest.db-backup-tmp .backup-fail-dest.db-backup-tmp-lock
+  sqlite3 src backup-fail-src.db
+  src eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'alpha'), (2, 'beta');
+    SELECT dolt_commit('-Am', 'src');
+  }
+  sqlite3 dest backup-fail-dest.db -vfs backup_fail_vfs
+  dest eval {
+    CREATE TABLE keep(id INTEGER PRIMARY KEY);
+    INSERT INTO keep VALUES(42);
+  }
+  sqlite3_backup B dest main src main
+  set ::backupFailArmed 1
+  set step_rc [B step -1]
+  set ::backupFailArmed 0
+  set fin_rc [B finish]
+  set kept [dest eval {SELECT id FROM keep}]
+  dest close
+  src close
+  set leftovers [lsort [concat \
+    [glob -nocomplain backup-fail-dest.db-backup-tmp*] \
+    [glob -nocomplain .backup-fail-dest.db-backup-tmp*]]]
+  forcedelete backup-fail-src.db backup-fail-dest.db \
+              backup-fail-dest.db-backup-tmp .backup-fail-dest.db-backup-tmp-lock
+  list $step_rc $fin_rc $kept $leftovers
+} {SQLITE_IOERR SQLITE_IOERR 42 {}}
+backup_fail_vfs delete
+
 sqlite3 db test.db
 
 finish_test

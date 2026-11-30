@@ -1525,6 +1525,7 @@ backup_step_done:
   if( zTmpFile ){
     if( rc!=SQLITE_OK && !retainTmp ){
       (void)sqlite3OsDelete(pDestVfs, zTmpFile, 0);
+      (void)csLockSidecarDelete(pDestVfs, zTmpFile);
     }
     sqlite3_free(zTmpFile);
   }
