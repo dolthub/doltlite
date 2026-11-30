@@ -120,6 +120,16 @@ static inline int doltliteSocketSetBlocking(int fd, int blocking) {
 #endif
 }
 
+static inline int doltliteSocketIsNonBlocking(int fd) {
+#ifdef _WIN32
+  (void)fd;
+  return 1;
+#else
+  int flags = fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && (flags & O_NONBLOCK) != 0;
+#endif
+}
+
 /* >0 bytes, 0 on EOF, -1 on error, -2 if the nonblocking socket would wait. */
 static inline int doltliteSocketRecv(int fd, void *buf, int nBuf) {
 #ifdef _WIN32

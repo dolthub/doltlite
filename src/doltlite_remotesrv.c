@@ -1914,6 +1914,10 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
     serverCleanup(pSrv);
     return SQLITE_ERROR;
   }
+  if( doltliteSocketSetBlocking(pSrv->listenFd, 0)!=0 ){
+    serverCleanup(pSrv);
+    return SQLITE_ERROR;
+  }
 
   addrLen = sizeof(addr);
   if( getsockname(pSrv->listenFd, (struct sockaddr*)&addr, &addrLen)==0 ){
@@ -2311,6 +2315,24 @@ int doltliteRemoteSrvInitForTest(
   *pMutexInit = server.mutexInit;
   *pCondInit = server.condInit;
   if( rc==SQLITE_OK ){
+    serverRequestStop(&server);
+    serverJoinWorkers(&server);
+  }
+  serverCleanup(&server);
+  return rc;
+}
+
+int doltliteRemoteSrvListenNonBlockForTest(
+  const DoltliteServeOpts *o,
+  int *pNonBlock
+){
+  DoltliteServer server;
+  int rc;
+
+  *pNonBlock = 0;
+  rc = serverInit(&server, o);
+  if( rc==SQLITE_OK ){
+    *pNonBlock = doltliteSocketIsNonBlocking(server.listenFd);
     serverRequestStop(&server);
     serverJoinWorkers(&server);
   }

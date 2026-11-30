@@ -150,6 +150,52 @@ foreach action {remove rm} {
   }
 }
 
+# Regression test for #5919: OOM in sqlite3_value_text(v[0]) inside
+# remFilter must return SQLITE_NOMEM rather than silently returning 0 rows,
+# while WHERE name = NULL returns 0 rows cleanly.
+reset_db
+execsql "SELECT dolt_remote('add','origin','file://$remote')"
+do_execsql_test remote-open-filter-null {
+  SELECT name, url FROM dolt_remotes WHERE name IS NULL;
+  SELECT name, url FROM dolt_remotes WHERE name = NULL;
+} {}
+
+if {[info commands sqlite3_memdebug_fail] ne ""} {
+  do_test remote-open-filter-oom {
+    sqlite3 oomdb :memory:
+    sqlite3_db_config_lookaside oomdb 0 0 0
+    oomdb eval "SELECT dolt_remote('add','origin','file://$remote')"
+    set silent_empty 0
+    set saw_nomem 0
+    for {set i 1} {$i <= 50} {incr i} {
+      set stmt [sqlite3_prepare_v2 oomdb \
+          "SELECT name FROM dolt_remotes WHERE name = hex_to_utf16be('006f0072006900670069006e')" \
+          -1 dummy]
+      sqlite3_memdebug_fail $i -repeat 0
+      set rc [sqlite3_step $stmt]
+      set pending [sqlite3_memdebug_pending]
+      sqlite3_memdebug_fail -1
+      set val ""
+      if {$rc eq "SQLITE_ROW"} {
+        set val [sqlite3_column_text $stmt 0]
+      }
+      set frc [sqlite3_finalize $stmt]
+      if {$rc eq "SQLITE_NOMEM" || $frc eq "SQLITE_NOMEM"} {
+        set saw_nomem 1
+      } elseif {$rc eq "SQLITE_DONE"} {
+        set silent_empty $i
+        break
+      } elseif {$rc eq "SQLITE_ROW" && $val ne "origin"} {
+        set silent_empty "badval:$i:$val"
+        break
+      }
+      if {$pending > 0} break
+    }
+    oomdb close
+    list $silent_empty $saw_nomem
+  } {0 1}
+}
+
 db close
 forcedelete $remoteDir
 sqlite3 db test.db
