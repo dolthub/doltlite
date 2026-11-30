@@ -9,32 +9,14 @@
 #include <string.h>
 
 static int skGetVarint32(const u8 *p, const u8 *pEnd, u32 *pVal){
-  u32 a;
-  if( p >= pEnd ){
+  u64 v = 0;
+  int n = dlReadVarint(p, pEnd, &v);
+  if( n == 0 || v > 0xffffffffu ){
     *pVal = 0;
     return 0;
   }
-  a = *p;
-  if( !(a & 0x80) ){
-    *pVal = a;
-    return 1;
-  }
-
-  {
-    u32 v = a & 0x7f;
-    int i = 1;
-    do {
-      if( p + i >= pEnd ){
-        *pVal = 0;
-        return 0;
-      }
-      a = p[i];
-      v = (v << 7) | (a & 0x7f);
-      i++;
-    } while( (a & 0x80) && i < 9 );
-    *pVal = v;
-    return i;
-  }
+  *pVal = (u32)v;
+  return n;
 }
 
 static sqlite3_int64 skRecordHeaderSize(sqlite3_int64 nHdrBody){
