@@ -358,16 +358,19 @@ static int uniqueEvalVirtualColumn(
     pOut->eType = SQLITE_FLOAT;
     pOut->r = sqlite3_value_double(pVal);
   }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    n = sqlite3_value_bytes(pVal);
+    const void *pSrc = 0;
+    rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
+    if( rc!=SQLITE_OK ){
+      sqlite3_finalize(pStmt);
+      return rc;
+    }
     *ppOwned = sqlite3_malloc(n ? n : 1);
     if( !*ppOwned ){
       sqlite3_finalize(pStmt);
       return SQLITE_NOMEM;
     }
     if( n>0 ){
-      memcpy(*ppOwned, eType==SQLITE_TEXT
-             ? (const void*)sqlite3_value_text(pVal)
-             : sqlite3_value_blob(pVal), (size_t)n);
+      memcpy(*ppOwned, pSrc, (size_t)n);
     }
     pOut->eType = eType;
     pOut->p = *ppOwned;

@@ -485,8 +485,12 @@ static void doltMergeBaseFunc(
     return;
   }
 
-  zRef1 = (const char*)sqlite3_value_text(argv[0]);
-  zRef2 = (const char*)sqlite3_value_text(argv[1]);
+  rc = doltliteValueText(argv[0], &zRef1);
+  if( rc==SQLITE_OK ) rc = doltliteValueText(argv[1], &zRef2);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(ctx, rc);
+    return;
+  }
   if( !zRef1 || !zRef2 ){
     sqlite3_result_error(ctx, "invalid arguments", -1);
     return;

@@ -122,4 +122,63 @@ foreach {layout key constraint suffix} {
   }
 }
 
+if {[info commands sqlite3_memdebug_fail] ne ""} {
+  proc utf16be_hex {s} {
+    set out ""
+    foreach ch [split $s ""] {
+      scan $ch %c code
+      append out [format %04x $code]
+    }
+    return $out
+  }
+
+  set head_hash [execsql {SELECT dolt_hashof('HEAD')}]
+  set head_hex16 [utf16be_hex $head_hash]
+  set working_hex16 [utf16be_hex "WORKING"]
+  set t_hex16 [utf16be_hex "t"]
+  set head_ref_hex16 [utf16be_hex "HEAD"]
+
+  foreach {tname sql expected} [list \
+    diff-table-name   "SELECT table_name FROM dolt_diff WHERE table_name = hex_to_utf16be('$t_hex16') LIMIT 1" t \
+    diff-commit-hash  "SELECT commit_hash FROM dolt_diff WHERE commit_hash = hex_to_utf16be('$working_hex16') LIMIT 1" WORKING \
+    status-table-name "SELECT table_name FROM dolt_status WHERE table_name = hex_to_utf16be('$t_hex16') LIMIT 1" t \
+    log-commit-hash   "SELECT commit_hash FROM dolt_log WHERE commit_hash = hex_to_utf16be('$head_hex16')" $head_hash \
+    log-revision      "SELECT commit_hash FROM dolt_log(hex_to_utf16be('$head_ref_hex16')) LIMIT 1" $head_hash \
+  ] {
+    do_test diff-filter-utf16-oom-$tname {
+      sqlite3 oomdb test.db
+      sqlite3_db_config_lookaside oomdb 0 0 0
+      set bad ""
+      set saw_nomem 0
+      for {set i 1} {$i <= 50} {incr i} {
+        set stmt [sqlite3_prepare_v2 oomdb $sql -1 dummy]
+        sqlite3_memdebug_fail $i -repeat 0
+        set rc [sqlite3_step $stmt]
+        set pending [sqlite3_memdebug_pending]
+        sqlite3_memdebug_fail -1
+        set val ""
+        if {$rc eq "SQLITE_ROW"} {
+          set val [sqlite3_column_text $stmt 0]
+        }
+        set frc [sqlite3_finalize $stmt]
+        if {$rc eq "SQLITE_NOMEM" || $frc eq "SQLITE_NOMEM"} {
+          set saw_nomem 1
+        } elseif {$rc eq "SQLITE_DONE"} {
+          set bad "silent_empty:$i"
+          break
+        } elseif {$rc ne "SQLITE_ROW"} {
+          set bad "rc:$i:$rc:$frc"
+          break
+        } elseif {$val ne $expected} {
+          set bad "val:$i:$val"
+          break
+        }
+        if {$pending > 0} break
+      }
+      oomdb close
+      list $bad $saw_nomem
+    } {{} 1}
+  }
+}
+
 finish_test

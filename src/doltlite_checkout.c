@@ -574,7 +574,8 @@ void doltConnectBranchFunc(
     sqlite3_result_error(ctx, doltliteVcUnavailableMessage(db), -1);
     return;
   }
-  zBranch = (const char*)sqlite3_value_text(argv[0]);
+  rc = doltliteValueText(argv[0], &zBranch);
+  if( rc!=SQLITE_OK ){ sqlite3_result_error_code(ctx, rc); return; }
   if( branchNameEmpty(zBranch) ){
     sqlite3_result_error(ctx, "branch name required", -1);
     return;

@@ -126,7 +126,11 @@ static void doltliteHashofFunc(sqlite3_context *ctx, int argc, sqlite3_value **a
     return;
   }
   if( hashofUnavailable(ctx) ) return;
-  zRef = (const char*)sqlite3_value_text(argv[0]);
+  rc = doltliteValueText(argv[0], &zRef);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(ctx, rc);
+    return;
+  }
   if( !zRef ){
     sqlite3_result_null(ctx);
     return;
@@ -917,11 +921,11 @@ static int hashofResolveRefCatalog(
   char zErr[64];
   int rc;
 
-  if( sqlite3_value_type(pRefArg)==SQLITE_NULL ){
-    sqlite3_result_null(ctx);
+  rc = doltliteValueText(pRefArg, &zRef);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(ctx, rc);
     return 1;
   }
-  zRef = (const char*)sqlite3_value_text(pRefArg);
   if( !zRef ){
     sqlite3_result_null(ctx);
     return 1;

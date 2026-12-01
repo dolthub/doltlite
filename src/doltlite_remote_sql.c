@@ -572,8 +572,12 @@ static void doltRemoteFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 
   memset(&m, 0, sizeof(m));
 
-  zAction = (const char*)sqlite3_value_text(argv[0]);
-  zName = (const char*)sqlite3_value_text(argv[1]);
+  rc = doltliteValueText(argv[0], &zAction);
+  if( rc==SQLITE_OK ) rc = doltliteValueText(argv[1], &zName);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(ctx, rc);
+    return;
+  }
   if( !zAction || !zName ){
     doltliteVcResultError(ctx, db, "action and name required");
     return;
@@ -592,7 +596,11 @@ static void doltRemoteFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
       doltliteVcResultError(ctx, db, "too many arguments");
       return;
     }
-    zUrl = (const char*)sqlite3_value_text(argv[2]);
+    rc = doltliteValueText(argv[2], &zUrl);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return;
+    }
     if( !zUrl ){
       doltliteVcResultError(ctx, db, "url required for add");
       return;
@@ -2690,7 +2698,12 @@ static void doltCredsRmFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv
     return;
   }
   for(i=0; i<argc; i++){
-    const char *name = (const char*)sqlite3_value_text(argv[i]);
+    const char *name = 0;
+    int rc = doltliteValueText(argv[i], &name);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return;
+    }
     if( !name || doltliteCredsExists(0, name) ){
       sqlite3_result_error(ctx, "no such credential or failed to remove credential", -1);
       return;
@@ -2926,15 +2939,26 @@ static void doltCredsNewFunc(sqlite3_context *ctx, int argc, sqlite3_value **arg
 
 static void doltCredsExportFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
-  const char *kid;
+  const char *kid = 0;
+  const char *dir = 0;
   DoltliteCreds *cred = 0;
-  if( argc<1 || argc>2 || !sqlite3_value_text(argv[0]) ||
-      (argc==2 && !sqlite3_value_text(argv[1])) ){
+  int rc;
+  if( argc<1 || argc>2 ){
     doltliteVcResultError(ctx, db,
         "usage: dolt_creds('export', <kid> [, <authorized-keys-dir>])");
     return;
   }
-  kid = (const char*)sqlite3_value_text(argv[0]);
+  rc = doltliteValueText(argv[0], &kid);
+  if( rc==SQLITE_OK && argc==2 ) rc = doltliteValueText(argv[1], &dir);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(ctx, rc);
+    return;
+  }
+  if( !kid || (argc==2 && !dir) ){
+    doltliteVcResultError(ctx, db,
+        "usage: dolt_creds('export', <kid> [, <authorized-keys-dir>])");
+    return;
+  }
   if( doltliteCredsLoadNamed(0, kid, &cred)!=0 ){
     doltliteVcResultError(ctx, db, "no such credential");
     return;
@@ -2948,7 +2972,6 @@ static void doltCredsExportFunc(sqlite3_context *ctx, int argc, sqlite3_value **
       doltliteVcResultError(ctx, db, "out of memory");
     }
   }else{
-    const char *dir = (const char*)sqlite3_value_text(argv[1]);
     if( doltliteCredsSavePublic(cred, dir)!=0 ){
       doltliteVcResultError(ctx, db, "failed to export public credential");
     }else{
@@ -3018,12 +3041,21 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     sqlite3_free(activeKid);
     doltliteCredsFreeList(kids, n);
   }else if( strcmp(action, "rm")==0 || strcmp(action, "remove")==0 ){
-    const char *kid;
-    if( argc<2 || !sqlite3_value_text(argv[1]) ){
+    const char *kid = 0;
+    int rc;
+    if( argc<2 ){
       doltliteVcResultError(ctx, db, "usage: dolt_creds('rm', <kid>)");
       return;
     }
-    kid = (const char*)sqlite3_value_text(argv[1]);
+    rc = doltliteValueText(argv[1], &kid);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return;
+    }
+    if( !kid ){
+      doltliteVcResultError(ctx, db, "usage: dolt_creds('rm', <kid>)");
+      return;
+    }
     if( doltliteCredsRemove(0, kid)!=0 ){
       doltliteVcResultError(ctx, db, "no such credential");
     }else{

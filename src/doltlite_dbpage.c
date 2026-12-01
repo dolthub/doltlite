@@ -227,7 +227,9 @@ static int dlDbpageFilter(sqlite3_vtab_cursor *pCursor,
   pCur->bStock = 0;
 
   if( idxNum & 2 ){
-    const char *zSchema = (const char*)sqlite3_value_text(argv[0]);
+    const char *zSchema;
+    rc = doltliteValueText(argv[0], &zSchema);
+    if( rc!=SQLITE_OK ) return rc;
     iDb = sqlite3FindDbName(pVtab->db, zSchema);
   }
 
@@ -322,7 +324,10 @@ static int dlDbpageUpdate(sqlite3_vtab *pBase, int argc,
   DbpageVtab *pVtab = (DbpageVtab*)pBase;
   int iDb = 0;
   if( argc>4 && sqlite3_value_type(argv[4])!=SQLITE_NULL ){
-    iDb = sqlite3FindDbName(pVtab->db, (const char*)sqlite3_value_text(argv[4]));
+    const char *zSchema;
+    int rc = doltliteValueText(argv[4], &zSchema);
+    if( rc!=SQLITE_OK ) return rc;
+    iDb = sqlite3FindDbName(pVtab->db, zSchema);
   }
   if( pVtab->pStock && pVtab->pStock->xUpdate
    && (iDb<0 || dlDbpageStockSchema(pVtab->db, iDb)) ){
