@@ -132,7 +132,7 @@ class BenchmarkCompareTest(unittest.TestCase):
         jobs = dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:|\Z)",
                                workflow, re.MULTILINE | re.DOTALL))
         for job, individual, floor in (("sysbench-relative", 1.25, 10000),
-                                       ("vc-relative", 1.50, 50000),
+                                       ("vc-relative", 1.25, 10000),
                                        ("hotspots", 1.25, 10000),
                                        ("relative-report", 1.25, 10000)):
             with self.subTest(job=job):
@@ -155,7 +155,7 @@ class BenchmarkCompareTest(unittest.TestCase):
                 analysis = benchmark_compare.analyze(measurements[:1], individual, 1.15, 10000, overrides)
                 self.assertFalse(analysis["individual_failures"])
                 self.assertIn((suite, "reads"), analysis["section_failures"])
-        self.assertIn('--suite-individual "vc=1.50:50000"', jobs["relative-report"])
+        self.assertNotIn("--suite-individual", jobs["relative-report"])
         self.assertIn("BENCH_BASELINE_KIND: doltlite", jobs["sysbench-relative"])
         self.assertIn("BENCH_CANDIDATE_KIND: doltlite", jobs["sysbench-relative"])
         self.assertIn("BENCH_GATE_MODE: none", jobs["sysbench-relative"])
