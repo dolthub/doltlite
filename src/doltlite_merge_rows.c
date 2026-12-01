@@ -967,52 +967,74 @@ record_conflict:
       if( ctx->pVbCollect && ctx->pTable && !ctx->pPolicy ){
         return vbKeepBase(ctx, pChange, pForced);
       }
-      rc = DOLTLITE_GROW_ARRAY(&ctx->aConflicts, &ctx->nConflictsAlloc,
-                                ctx->nConflicts + 1, 16);
-      if( rc!=SQLITE_OK ) return rc;
       {
-        DoltliteConflictRow *cr = &ctx->aConflicts[ctx->nConflicts];
-        memset(cr, 0, sizeof(*cr));
-        cr->intKey = pChange->intKey;
-        if( pChange->pKey && pChange->nKey>0 ){
-          rc = doltliteDupBytes(pChange->pKey, pChange->nKey, &cr->pKey);
-          if( rc!=SQLITE_OK ) return rc;
-          cr->nKey = pChange->nKey;
-        }
-        if( pChange->pBaseVal && pChange->nBaseVal>0 ){
-          rc = copyConflictRecord(ctx->pPolicy,
-              pChange->pBaseVal, pChange->nBaseVal,
-              &cr->pBaseVal, &cr->nBaseVal);
-          if( rc!=SQLITE_OK ){
-            sqlite3_free(cr->pKey);
-            memset(cr, 0, sizeof(*cr));
-            return rc;
+        const u8 *pBase = pChange->pBaseVal;
+        const u8 *pOurs = pChange->pOurVal;
+        const u8 *pTheirs = pChange->pTheirVal;
+        int nBase = pChange->nBaseVal;
+        int nOurs = pChange->nOurVal;
+        int nTheirs = pChange->nTheirVal;
+        u8 *pBaseOwned = 0, *pOursOwned = 0, *pTheirsOwned = 0;
+
+        if( ctx->pGeneratedTable ){
+          rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+              &ctx->pGeneratedStmt, pChange->intKey,
+              &pBase, &nBase, &pBaseOwned);
+          if( rc==SQLITE_OK ){
+            rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+                &ctx->pGeneratedStmt, pChange->intKey,
+                &pOurs, &nOurs, &pOursOwned);
+          }
+          if( rc==SQLITE_OK ){
+            rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+                &ctx->pGeneratedStmt, pChange->intKey,
+                &pTheirs, &nTheirs, &pTheirsOwned);
+          }
+          if( rc==SQLITE_OK && pOurs && nOurs>0
+           && (nOurs!=pChange->nOurVal
+            || memcmp(pOurs, pChange->pOurVal, nOurs)!=0) ){
+            rc = prollyMutMapInsert(ctx->pEdits,
+                pChange->pKey, pChange->nKey, pChange->intKey, pOurs, nOurs);
+            if( rc==SQLITE_OK ){
+              rc = mergeIndexRowDelta(ctx, pChange,
+                  1, pChange->pOurVal, pChange->nOurVal, 1, pOurs, nOurs);
+            }
           }
         }
-        if( pChange->pOurVal && pChange->nOurVal>0 ){
-          rc = copyConflictRecord(ctx->pPolicy,
-              pChange->pOurVal, pChange->nOurVal,
-              &cr->pOurVal, &cr->nOurVal);
-          if( rc!=SQLITE_OK ){
-            sqlite3_free(cr->pKey);
-            sqlite3_free(cr->pBaseVal);
-            memset(cr, 0, sizeof(*cr));
-            return rc;
+        if( rc==SQLITE_OK ){
+          rc = DOLTLITE_GROW_ARRAY(&ctx->aConflicts, &ctx->nConflictsAlloc,
+                                    ctx->nConflicts + 1, 16);
+        }
+        if( rc==SQLITE_OK ){
+          DoltliteConflictRow *cr = &ctx->aConflicts[ctx->nConflicts];
+          memset(cr, 0, sizeof(*cr));
+          cr->intKey = pChange->intKey;
+          if( pChange->pKey && pChange->nKey>0 ){
+            rc = doltliteDupBytes(pChange->pKey, pChange->nKey, &cr->pKey);
+            if( rc==SQLITE_OK ) cr->nKey = pChange->nKey;
+          }
+          if( rc==SQLITE_OK && pBase && nBase>0 ){
+            rc = copyConflictRecord(ctx->pPolicy, pBase, nBase,
+                &cr->pBaseVal, &cr->nBaseVal);
+          }
+          if( rc==SQLITE_OK && pOurs && nOurs>0 ){
+            rc = copyConflictRecord(ctx->pPolicy, pOurs, nOurs,
+                &cr->pOurVal, &cr->nOurVal);
+          }
+          if( rc==SQLITE_OK && pTheirs && nTheirs>0 ){
+            rc = copyConflictRecord(ctx->pPolicy, pTheirs, nTheirs,
+                &cr->pTheirVal, &cr->nTheirVal);
+          }
+          if( rc==SQLITE_OK ){
+            ctx->nConflicts++;
+          }else{
+            doltliteConflictRowFree(cr);
           }
         }
-        if( pChange->pTheirVal && pChange->nTheirVal>0 ){
-          rc = copyConflictRecord(ctx->pPolicy,
-              pChange->pTheirVal, pChange->nTheirVal,
-              &cr->pTheirVal, &cr->nTheirVal);
-          if( rc!=SQLITE_OK ){
-            sqlite3_free(cr->pKey);
-            sqlite3_free(cr->pBaseVal);
-            sqlite3_free(cr->pOurVal);
-            memset(cr, 0, sizeof(*cr));
-            return rc;
-          }
-        }
-        ctx->nConflicts++;
+        sqlite3_free(pBaseOwned);
+        sqlite3_free(pOursOwned);
+        sqlite3_free(pTheirsOwned);
+        if( rc!=SQLITE_OK ) return rc;
       }
       break;
     }

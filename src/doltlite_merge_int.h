@@ -106,13 +106,15 @@ int mergeShadowHasVtabSchemaConflict(
 );
 int mergeNoteAuxSchemaConflicts(MergePass1Ctx *c);
 int mergeNoteRedefinedIndex(MergePass1Ctx *c, const char *zIndex);
+int mergeTriggerIsInsteadOf(const char *zSql);
 int mergeTriggerTargetSurvives(
   struct TableEntry *aMerged, int nMerged,
   SchemaEntry *aAncSchema, int nAncSchema,
   SchemaEntry *aOursSchema, int nOursSchema,
   SchemaEntry *aTheirsSchema, int nTheirsSchema,
   MergeConflictTable *aConflictTables, int nConflictTables,
-  const char *zTblName
+  const char *zTblName,
+  const char *zTriggerSql
 );
 int rebuildDisjointSchemaRows(
   sqlite3 *db,

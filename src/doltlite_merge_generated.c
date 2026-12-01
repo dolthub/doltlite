@@ -28,10 +28,25 @@ int mergeRowTable(
     tmp->mDbFlags |= DBFLAG_DoltliteDump;
     rc = sqlite3_exec(tmp, pSchema->zSql, 0, 0, &zErr);
   }
+  /* Bind pre-rename indexes first so RENAME COLUMN rewrites them alongside the
+  ** table, then retry after actions for indexes already using post-rename names. */
+  for(i=0; rc==SQLITE_OK && i<c->nOursSchema; i++){
+    SchemaEntry *pSe = &c->aOursSchema[i];
+    if( !pSe->zType || strcmp(pSe->zType, "index")!=0 ) continue;
+    if( !pSe->zSql || !pSe->zTblName ) continue;
+    if( sqlite3_stricmp(pSe->zTblName, zName)!=0 ) continue;
+    sqlite3_exec(tmp, pSe->zSql, 0, 0, 0);
+  }
   for(i=0; rc==SQLITE_OK && c->pnSchemaActions && i<*c->pnSchemaActions; i++){
     SchemaMergeAction *pAction = &(*c->ppSchemaActions)[i];
     if( sqlite3_stricmp(pAction->zTableName, zName)!=0 ) continue;
-    /* Relayout appends added fields; drops and renames run after row merge. */
+    for(j=0; j+1<pAction->nRenameColumns && rc==SQLITE_OK; j+=2){
+      char *zSql = sqlite3_mprintf("ALTER TABLE \"%w\" RENAME COLUMN \"%w\" TO \"%w\"",
+                                    zName, pAction->azRenameColumns[j],
+                                    pAction->azRenameColumns[j+1]);
+      rc = zSql ? sqlite3_exec(tmp, zSql, 0, 0, &zErr) : SQLITE_NOMEM;
+      sqlite3_free(zSql);
+    }
     for(j=0; j<pAction->nAddColumns && rc==SQLITE_OK; j++){
       char *zSql = sqlite3_mprintf("ALTER TABLE \"%w\" ADD COLUMN %s",
                                     zName, pAction->azAddColumns[j]);
@@ -39,11 +54,6 @@ int mergeRowTable(
       sqlite3_free(zSql);
     }
   }
-  /* Row merge maintains our indexes over records in the merged layout, so
-  ** their column numbers have to come from this table, not the live one.
-  ** SQLite refuses to drop an indexed column, so the only index this cannot
-  ** define is one our side added on a column their side dropped; it is left
-  ** unbound here and pass 2 drops it from the merged catalog. */
   for(i=0; rc==SQLITE_OK && i<c->nOursSchema; i++){
     SchemaEntry *pSe = &c->aOursSchema[i];
     if( !pSe->zType || strcmp(pSe->zType, "index")!=0 ) continue;
@@ -311,10 +321,42 @@ static int mergeIndexColumnSemanticsChanged(Table *pOurs, Table *pMerged){
     const char *zOldColl, *zNewColl;
     if( j<0 ) continue;
     if( pOld->affinity!=pMerged->aCol[j].affinity ) return 1;
+    if( (pOld->colFlags & COLFLAG_GENERATED)
+     != (pMerged->aCol[j].colFlags & COLFLAG_GENERATED) ){
+      return 1;
+    }
+    if( (pOld->colFlags & COLFLAG_GENERATED)!=0
+     && sqlite3ExprCompare(0, sqlite3ColumnExpr(pOurs, pOld),
+                           sqlite3ColumnExpr(pMerged, &pMerged->aCol[j]),
+                           -1)!=0 ){
+      return 1;
+    }
     zOldColl = sqlite3ColumnColl(pOld);
     zNewColl = sqlite3ColumnColl(&pMerged->aCol[j]);
     if( sqlite3_stricmp(zOldColl ? zOldColl : "BINARY",
                        zNewColl ? zNewColl : "BINARY")!=0 ) return 1;
+  }
+  return 0;
+}
+
+static int mergeIndexDefChanged(Index *pOld, Index *pNew){
+  int i;
+  if( pOld->nKeyCol!=pNew->nKeyCol ) return 1;
+  for(i=0; i<pOld->nKeyCol; i++){
+    int cOld = pOld->aiColumn[i];
+    int cNew = pNew->aiColumn[i];
+    if( (cOld<0)!=(cNew<0) ) return 1;
+    if( cOld>=0 && cOld<pOld->pTable->nCol
+     && cNew>=0 && cNew<pNew->pTable->nCol
+     && sqlite3_stricmp(pOld->pTable->aCol[cOld].zCnName,
+                        pNew->pTable->aCol[cNew].zCnName)!=0 ){
+      return 1;
+    }
+    if( pOld->aSortOrder[i]!=pNew->aSortOrder[i] ) return 1;
+    if( sqlite3_stricmp(pOld->azColl[i] ? pOld->azColl[i] : "BINARY",
+                        pNew->azColl[i] ? pNew->azColl[i] : "BINARY")!=0 ){
+      return 1;
+    }
   }
   return 0;
 }
@@ -344,7 +386,8 @@ int mergeRebindIndexes(
       }
     }
     if( !pMerged ) continue;
-    if( mergeIndexColumnSemanticsChanged(mi->pIdx->pTable, pTab) ){
+    if( mergeIndexColumnSemanticsChanged(mi->pIdx->pTable, pTab)
+     || mergeIndexDefChanged(mi->pIdx, pMerged) ){
       rc = mergeAppendReindexName(c->pazReindex, c->pnReindex, pMerged->zName);
       if( rc!=SQLITE_OK ) return rc;
     }

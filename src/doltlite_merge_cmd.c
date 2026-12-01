@@ -1194,7 +1194,20 @@ static int mergeApplySchemaActionsInTxn(
         zTableName = aSchemaActions[sj].zRenameTable;
       }
     }
-    for(sj=0; sj<aSchemaActions[si].nAddColumns; sj++){
+    /* Run RENAME COLUMN before ADD COLUMN so added GENERATED/CHECK clauses
+    ** can reference the renamed column and reuses of the old name succeed. */
+    for(sj=0; rc==SQLITE_OK && sj+1<aSchemaActions[si].nRenameColumns; sj+=2){
+      char *zNew = mergeQuotedIfNeeded(aSchemaActions[si].azRenameColumns[sj+1]);
+      char *zAlter = zNew ? sqlite3_mprintf(
+          "ALTER TABLE main.\"%w\" RENAME COLUMN \"%w\" TO %s",
+          zTableName,
+          aSchemaActions[si].azRenameColumns[sj], zNew) : 0;
+      sqlite3_free(zNew);
+      if( !zAlter ) return SQLITE_NOMEM;
+      rc = sqlite3_exec(db, zAlter, 0, 0, &zErr);
+      sqlite3_free(zAlter);
+    }
+    for(sj=0; rc==SQLITE_OK && sj<aSchemaActions[si].nAddColumns; sj++){
       int bWasSet = (db->mDbFlags & DBFLAG_MergeSchemaAdd)!=0;
       char *zAlter = sqlite3_mprintf("ALTER TABLE main.\"%w\" ADD COLUMN %s",
                                       zTableName,
@@ -1210,19 +1223,6 @@ static int mergeApplySchemaActionsInTxn(
       if( !bWasSet ) db->mDbFlags &= ~DBFLAG_MergeSchemaAdd;
       sqlite3_free(zAlter);
       if( rc!=SQLITE_OK ) break;
-    }
-    /* Adopted schema still uses the old name; RENAME COLUMN rewrites no
-    ** rows and retargets dependent indexes and views. */
-    for(sj=0; rc==SQLITE_OK && sj+1<aSchemaActions[si].nRenameColumns; sj+=2){
-      char *zNew = mergeQuotedIfNeeded(aSchemaActions[si].azRenameColumns[sj+1]);
-      char *zAlter = zNew ? sqlite3_mprintf(
-          "ALTER TABLE main.\"%w\" RENAME COLUMN \"%w\" TO %s",
-          zTableName,
-          aSchemaActions[si].azRenameColumns[sj], zNew) : 0;
-      sqlite3_free(zNew);
-      if( !zAlter ) return SQLITE_NOMEM;
-      rc = sqlite3_exec(db, zAlter, 0, 0, &zErr);
-      sqlite3_free(zAlter);
     }
     for(sj=0; rc==SQLITE_OK && sj<aSchemaActions[si].nDropColumns; sj++){
       char *zAlter = sqlite3_mprintf("ALTER TABLE main.\"%w\" DROP COLUMN \"%w\"",
