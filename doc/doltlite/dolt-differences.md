@@ -64,10 +64,9 @@ Only command functions are direct-only; `dolt_hashof` and `dolt_version` are not
 - **Nonlocal tables are partial.** [dolt_nonlocal_tables](dolt_nonlocal_tables.md)
   redirects and lists names as Dolt does, but `@@dolt_multi_branch_commit`
   is not implemented; use `dolt_commit_all`.
-- **Deleting an absent remote branch succeeds.** `dolt_push(remote, ':branch')`
-  returns 0 when that branch is already gone, including when this database
-  has no tracking ref for it. Dolt reports an error and leaves the remote
-  unchanged, which is the same end state.
+- **DoltLite supports `--force-with-lease`.** A leased push checks the
+  destination against its local remote-tracking ref. Dolt offers `--force`
+  for forced updates. See [push options](dolt_remote.md#push-options).
 
 ## Same as Dolt, in case you wondered
 

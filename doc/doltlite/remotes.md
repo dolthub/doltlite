@@ -7,6 +7,7 @@ Git-like push / fetch / pull / clone between databases.
 ```sql
 SELECT dolt_remote('add', 'origin', 'file:///path/to/remote.doltlite');
 SELECT dolt_push('origin', 'main');
+SELECT dolt_push('origin', 'main', '--force-with-lease');
 SELECT dolt_push('origin', 'v1.0');       -- push one tag
 SELECT dolt_push('origin', '--tags');     -- push all tags
 SELECT dolt_push('--all', 'origin');      -- every local branch, not tags
@@ -36,6 +37,9 @@ SELECT dolt_clone('--remote', 'upstream', '--single-branch',
 SELECT dolt_clone('--lazy', '--revision', 'main~1',
                   'file:///path/to/source.doltlite');
 ```
+
+Use `--force-with-lease` for a history rewrite that requires the remote tip to
+match your local remote-tracking ref. See the [push options](dolt_remote.md#push-options).
 
 A push, including a force push, is refused if the target branch has
 uncommitted working or staged changes. Commit or reset the target database

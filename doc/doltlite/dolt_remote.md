@@ -12,6 +12,7 @@ SELECT dolt_clone('http://host:8080/mydb.db');   -- into an empty database; reco
 SELECT dolt_remote('add', 'backup', 'file:///data/remote.db');
 SELECT dolt_remote('remove', 'backup');
 SELECT dolt_push('origin', 'main');
+SELECT dolt_push('origin', 'main', '--force-with-lease');
 SELECT dolt_push('origin', 'main', '--force');
 SELECT dolt_push('origin', 'main:feature/x');    -- local main, remote branch feature/x
 SELECT dolt_push('origin', 'HEAD:hh');           -- checked-out branch, remote branch hh
@@ -64,9 +65,9 @@ SELECT dolt_clone('--remote', 'bad/name', 'http://host:8080/mydb.db'); -- error:
 | Function | Arguments | Notes |
 |---|---|---|
 | `dolt_remote` | `'add', name, url` or `'remove', name` | `file://` or `http(s)://...` URL naming the database file. A `file://` path is stored absolute |
-| `dolt_push` | `remote, branch [, '--force']` or `remote, 'src:dst'` or `remote, tag` or `remote, '--tags'` or `'--all', remote` | Non-fast-forward is refused without `--force`. `src:dst` pushes revision `src` as remote branch `dst`. `HEAD` as `src` is the checked-out branch's tip; any other `src` is a revision. `--all` pushes every local branch and not tags; the remote name is required |
+| `dolt_push` | `remote, refspec [, refspec ...]` or `remote, '--tags'` or `'--all', remote` | Refspecs select branches, tags, or remote destinations. See [Push options](#push-options) |
 | `dolt_fetch` | `remote [, branch or refspec] [, '--prune']` | Updates `remotes/<remote>/<branch>` tracking refs and tags. A refspec maps `refs/heads/<pat>` onto `refs/remotes/<name>/<pat>`. `--prune` / `-p` drops tracking refs the remote no longer has, and is refused together with a refspec |
-| `dolt_pull` | `[remote [, branch]]` or `'--prune'` | With no branch, fetches every remote branch and tag, then fast-forwards or merges the current branch. With a branch, fetches only that branch. `--prune` / `-p` is allowed with a branch and drops tracking refs the remote no longer has |
+| `dolt_pull` | `[remote [, branch]] [, options ...]` | With no branch, fetches every remote branch and tag, then integrates the upstream into the current branch. With a branch, fetches only that branch. See [Pull options](#pull-options) |
 | `dolt_clone` | `['--lazy'] ['--revision', rev] ['--branch', name] ['--remote', name] ['--single-branch'] url` | Only into an empty database. `--remote` names the remote (default `origin`). `--single-branch` tracks and checks out one branch |
 
 All return `0` on success. `dolt_pull` behaves like [dolt_merge](dolt_merge.md)
@@ -86,13 +87,43 @@ when it cannot fast-forward, conflicts included.
 | `unsupported mapping: '<refspec>'` | `src:dst` destination is under `refs/tags/` |
 | `invalid fetch spec: '<spec>'` | fetch refspec is not a branch mapped onto a remote-tracking branch, or a glob matches nothing |
 | `fetch failed: invalid ref spec: '<branch>'` | `dolt_fetch` refspec names a branch the remote does not have. Nothing is fetched |
-| `not a fast-forward of the remote branch (use force to overwrite)` | remote moved; add `--force` |
+| `not a fast-forward of the remote branch (use force to overwrite)` | The push would replace remote branch history. For an intentional rewrite, use the [push options](#push-options) |
+| `push rejected (stale info)` | The remote ref differs from the lease |
 | `fetch failed: branch not found on remote` | `dolt_pull` of a missing branch |
 | `cannot merge with uncommitted changes` | working or staged changes, other than an untracked table matched by `dolt_ignore`, on a fast-forward, a merge, or a pull that is already up to date. A local branch that is already ahead of the remote keeps those changes and the pull returns 0 |
 | `database is not empty — clone into a fresh database` | `dolt_clone` into a database with tables or commits |
 | `clone failed (graph changed during install; retry)` | a peer collected the synced chunks before the clone installed its refs. Retry the clone |
 | `clone failed` | source unreachable or not a DoltLite database |
 | `DoltLite remotes are disabled in this build` | built with `DOLTLITE_ENABLE_REMOTES=0` |
+
+## Push options
+
+| Option | Effect |
+|---|---|
+| `--force` | Allow non-fast-forward updates. Takes precedence when combined with `--force-with-lease`. |
+| `--force-with-lease` | Allow a rewrite only when the remote branch tip matches the local tracking ref for the destination, `remotes/<remote>/<branch>`. |
+| `--all` | Push every local branch. Requires a remote name and is incompatible with explicit refspecs or `--tags`. |
+| `--tags` | Push every local tag. Requires a remote name and is incompatible with explicit refspecs. |
+
+A push with a lease expects the destination branch to be absent when there
+is no tracking ref. Up-to-date refs succeed. Both branch updates and
+deletions check the lease, including races during the push. After a stale
+lease rejection, fetch the branch and review the remote changes before
+retrying the rewrite.
+
+With multiple refspecs, `--all`, or `--tags`, the lease applies to each
+destination independently. Other refs can still be pushed when a lease is
+rejected. For tags, a leased push creates missing tags, accepts identical tags,
+and rejects replacement or deletion of an existing tag.
+
+## Pull options
+
+| Option | Effect |
+|---|---|
+| `--ff-only` | Refuse integration when the histories have diverged. This option is incompatible with `--no-ff` and `--squash`. |
+| `--no-ff` | Create a merge commit when integrating new commits, even when a fast-forward is possible. |
+| `--squash` | Apply the same squash behavior as [`dolt_merge`](dolt_merge.md). |
+| `-p`, `--prune` | Drop tracking refs for branches the remote has deleted. Can be used with an explicit branch. |
 
 ## Behaviour
 
@@ -138,12 +169,11 @@ when it cannot fast-forward, conflicts included.
   cloned branches start clean, and a push is refused while the **target**
   database's branch has uncommitted changes.
 - `dolt_push(remote, ':branch')` deletes that remote branch and its local
-  tracking ref. The remote default branch cannot be deleted. Deleting a
-  branch that is already absent returns 0, including when this database
-  never fetched a tracking ref for it. Dolt errors in that case; the remote
-  branch list is unchanged either way. A read-only connection, or another
-  connection holding a write transaction, is refused before the remote ref
-  moves.
+  tracking ref. The remote default branch cannot be deleted. An ordinary
+  delete of an already-absent branch succeeds when it clears a local tracking
+  ref. A leased delete using `:refs/heads/<branch>` succeeds when both the
+  branch and tracking ref are absent. A read-only connection, or another
+  connection holding a write transaction, is refused before the remote ref moves.
 - A lazy clone installs refs without copying chunks and fetches them on
   demand from `origin`. Reopen it with `?lazy_origin=1` to keep that
   behaviour in a new process; `--revision` picks the branch to check out, or a
@@ -152,8 +182,8 @@ when it cannot fast-forward, conflicts included.
 - Fetch and pull install remote tags whose commits were fetched, replacing a
   same-named local tag when the remote value differs.
 - `dolt_push('--all', remote)` pushes every local branch to that remote.
-  Tags are not included; use `--tags` for those. `--force` applies to each
-  branch. The remote name is required. A branch or other refspec is
+  Use `--tags` to push tags. Both force options apply to each branch.
+  The remote name is required. A branch or other refspec is
   `fatal: --all can't be combined with refspecs`, and `--tags` is
   `--all cannot be combined with --tags`. A non-fast-forward among several
   branches is reported with the other rejected names, the same way a
