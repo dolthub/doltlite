@@ -330,6 +330,7 @@ doltlite_prolly_btree_error_paths
 doltlite_merge_cv_oom
 doltlite_constraint_violation_json
 doltlite_vc_oom
+doltlite_vc_faultsim
 doltlite_savecursor_deletekey
 doltlite_merge_state_guards
 doltlite_catalog_name_limit

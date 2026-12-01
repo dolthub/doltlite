@@ -364,6 +364,53 @@ static int opDiffTable(sqlite3 *db){
     "SELECT to_a, to_b, diff_type FROM dolt_diff_t LIMIT 16");
 }
 
+static int setupGc(sqlite3 *db){
+  int rc;
+  rc = execSilent(db, "SELECT dolt_checkout('-b','tmp_gc')");
+  if( rc ) return rc;
+  rc = execSilent(db, "INSERT INTO t VALUES(90,'garbage')");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_add('-A')");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_commit('-m','trash')");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_checkout('main')");
+  if( rc ) return rc;
+  return execSilent(db, "SELECT dolt_branch('-D','tmp_gc')");
+}
+
+static int opGc(sqlite3 *db){
+  return execSilent(db, "SELECT dolt_gc()");
+}
+
+static int setupPatch(sqlite3 *db){
+  int rc;
+  rc = execSilent(db, "INSERT INTO t VALUES(4,'four')");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_add('-A')");
+  if( rc ) return rc;
+  return execSilent(db, "SELECT dolt_commit('-m','iter')");
+}
+
+static int opPatch(sqlite3 *db){
+  return runQuerySilent(db,
+    "SELECT statement_order, diff_type, table_name, statement "
+    "FROM dolt_patch('HEAD~1','HEAD') ORDER BY statement_order");
+}
+
+static int setupRevert(sqlite3 *db){
+  int rc;
+  rc = execSilent(db, "INSERT INTO t VALUES(4,'reverted')");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_add('-A')");
+  if( rc ) return rc;
+  return execSilent(db, "SELECT dolt_commit('-m','to-revert')");
+}
+
+static int opRevert(sqlite3 *db){
+  return execSilent(db, "SELECT dolt_revert('HEAD')");
+}
+
 static int setupSavepointState(sqlite3 *db){
   int rc;
   rc = doltliteGetHeadCatalogHash(db, &gSavepointPreRebase);
@@ -459,6 +506,7 @@ typedef struct OpEntry {
   const char *zStateInvariantSql;
   int iOptionalRow3;
   const char *zOptionalValue3;
+  const char *zOptionalHeadMessagePrefix;
 } OpEntry;
 
 static OpEntry kOps[] = {
@@ -495,6 +543,19 @@ static OpEntry kOps[] = {
     "FROM dolt_log LIMIT 1", 0, 0 },
   { "dolt_diff_table",     opDiffTable, 0,
     0, 50, "diffed", 0, 0, 0, 0, 0 },
+  { "dolt_gc",             opGc, setupGc,
+    0, 0, 0, 0, 0, 0, 0, 0 },
+  { "dolt_patch",          opPatch, setupPatch,
+    0, 4, "four", 0, 0, "iter", 0, 0 },
+  { "dolt_revert",         opRevert, setupRevert,
+    0, 4, "reverted", 0, 0, "to-revert", 0, 0, 0,
+    "SELECT ("
+      "(message='to-revert' AND EXISTS("
+        "SELECT 1 FROM t WHERE a=4 AND b='reverted')) OR "
+      "(message LIKE 'Revert \"to-revert\"%' AND "
+        "NOT EXISTS(SELECT 1 FROM t WHERE a=4))"
+      ") AND NOT EXISTS(SELECT 1 FROM dolt_status) "
+    "FROM dolt_log LIMIT 1", 0, 0, "Revert \"to-revert\"" },
   { "savepoint_vc_state",  opSavepointState, setupSavepointState,
     0, 4, "four", 0, 0, 0, 0, 1 },
   { "rebase_state_set",    opRebaseStateSet, setupSavepointState,
@@ -674,7 +735,10 @@ static int verifyReopenedState(
    && (!op->zOptionalHeadMessage
        || strcmp(zText, op->zOptionalHeadMessage)!=0)
    && (!op->zOptionalHeadMessage2
-       || strcmp(zText, op->zOptionalHeadMessage2)!=0) ){
+       || strcmp(zText, op->zOptionalHeadMessage2)!=0)
+   && (!op->zOptionalHeadMessagePrefix
+       || strncmp(zText, op->zOptionalHeadMessagePrefix,
+                  strlen(op->zOptionalHeadMessagePrefix))!=0) ){
     *pzInvariant = "allowed HEAD message";
     return SQLITE_CORRUPT;
   }
@@ -1343,6 +1407,262 @@ static int sweepHardResetRestore(void){
   return opBugs;
 }
 
+static int setupConflictsResolve(sqlite3 *db){
+  int rc;
+  int n = 0;
+  rc = execSilent(db, "SELECT dolt_checkout('-b','feat')");
+  if( rc ) return rc;
+  rc = execSilent(db, "UPDATE t SET b='feat-one' WHERE a=1");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_commit('-Am','feat-conflict')");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_checkout('main')");
+  if( rc ) return rc;
+  rc = execSilent(db, "UPDATE t SET b='main-one' WHERE a=1");
+  if( rc ) return rc;
+  rc = execSilent(db, "SELECT dolt_commit('-Am','main-conflict')");
+  if( rc ) return rc;
+  rc = execSilent(db, "BEGIN");
+  if( rc ) return rc;
+  (void)execSilent(db, "SELECT dolt_merge('feat')");
+  rc = querySingleInt(db, "SELECT count(*) FROM dolt_conflicts", &n);
+  if( rc!=SQLITE_OK || n!=1 ) return SQLITE_CORRUPT;
+  return SQLITE_OK;
+}
+
+static int childConflictsResolveCase(long long failAt){
+  sqlite3 *db = 0;
+  sqlite3 *verifyDb = 0;
+  char zText[128];
+  int orc;
+  int crc;
+  int rc;
+  int n = 0;
+  int nConflicts = -1;
+  int triggered;
+  int bug = 0;
+
+  cleanupFiles(kDbBase);
+  disableOom();
+  if( sqlite3_open(kDbBase, &db)!=SQLITE_OK
+   || setupBase(db)!=SQLITE_OK
+   || setupConflictsResolve(db)!=SQLITE_OK ){
+    if( db ) sqlite3_close(db);
+    cleanupFiles(kDbBase);
+    return CHILD_BUG;
+  }
+
+  if( failAt<=0 ){
+    char zPath[512];
+    FILE *f;
+    resetOom(0);
+    orc = execSilent(db, "SELECT dolt_conflicts_resolve('--theirs','t')");
+    n = (int)gOom.nCall;
+    disableOom();
+    (void)execSilent(db, "ROLLBACK");
+    sqlite3_close(db);
+    cleanupFiles(kDbBase);
+    if( orc!=SQLITE_OK ) return CHILD_BUG;
+    snprintf(zPath, sizeof(zPath), "%s.ncall", kDbBase);
+    f = fopen(zPath, "w");
+    if( !f ) return CHILD_BUG;
+    fprintf(f, "%d\n", n);
+    fclose(f);
+    return CHILD_OK;
+  }
+
+  resetOom(failAt);
+  orc = execSilent(db, "SELECT dolt_conflicts_resolve('--theirs','t')");
+  triggered = gOom.triggered;
+  disableOom();
+
+  if( !isAcceptableErr(orc) ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: rc=%d (not acceptable)\n",
+        failAt, orc);
+    (void)execSilent(db, "ROLLBACK");
+    sqlite3_close(db);
+    cleanupFiles(kDbBase);
+    return CHILD_BUG;
+  }
+  if( !triggered && orc!=SQLITE_OK ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: rc=%d without injected OOM\n",
+        failAt, orc);
+    (void)execSilent(db, "ROLLBACK");
+    sqlite3_close(db);
+    cleanupFiles(kDbBase);
+    return CHILD_BUG;
+  }
+
+  /* Verify live transaction invariants before closing/reopening. */
+  rc = querySingleInt(db,
+      "SELECT count(*) FROM dolt_conflicts", &nConflicts);
+  if( rc!=SQLITE_OK
+   || (orc==SQLITE_OK && nConflicts!=0)
+   || (orc!=SQLITE_OK && nConflicts!=0 && nConflicts!=1) ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: bad conflict count "
+        "(orc=%d rc=%d nConflicts=%d)\n", failAt, orc, rc, nConflicts);
+    bug = 1;
+  }
+  zText[0] = 0;
+  rc = querySingleText(db,
+      "SELECT b FROM t WHERE a=1", zText, sizeof(zText));
+  if( rc!=SQLITE_OK
+   || (nConflicts==0 && strcmp(zText, "feat-one")!=0)
+   || (nConflicts==1 && strcmp(zText, "main-one")!=0) ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: bad row a=1 "
+        "(orc=%d nConflicts=%d rc=%d b='%s')\n",
+        failAt, orc, nConflicts, rc, zText);
+    bug = 1;
+  }
+  if( !bug && orc==SQLITE_OK ){
+    rc = execSilent(db, "COMMIT");
+    if( rc!=SQLITE_OK ){
+      fprintf(stderr,
+          "  BUG[dolt_conflicts_resolve,N=%lld]: COMMIT failed rc=%d\n",
+          failAt, rc);
+      bug = 1;
+    }
+  }else{
+    (void)execSilent(db, "ROLLBACK");
+  }
+
+  crc = sqlite3_close(db);
+  if( crc!=SQLITE_OK ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: close rc=%d after op rc=%d\n",
+        failAt, crc, orc);
+    cleanupFiles(kDbBase);
+    return CHILD_BUG;
+  }
+
+  rc = sqlite3_open(kDbBase, &verifyDb);
+  if( rc!=SQLITE_OK ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: reopen rc=%d after op rc=%d\n",
+        failAt, rc, orc);
+    if( verifyDb ) sqlite3_close(verifyDb);
+    cleanupFiles(kDbBase);
+    return CHILD_BUG;
+  }
+
+  zText[0] = 0;
+  rc = querySingleText(verifyDb, "PRAGMA integrity_check", zText, sizeof(zText));
+  if( rc!=SQLITE_OK || strcmp(zText, "ok")!=0 ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: integrity_check failed "
+        "(rc=%d res='%s')\n", failAt, rc, zText);
+    bug = 1;
+  }
+  rc = querySingleInt(verifyDb,
+      "SELECT count(*) FROM t WHERE "
+      "(a=2 AND b='two') OR (a=3 AND b='three')", &n);
+  if( rc!=SQLITE_OK || n!=2 ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: untouched rows damaged "
+        "(rc=%d n=%d)\n", failAt, rc, n);
+    bug = 1;
+  }
+  if( orc==SQLITE_OK ){
+    zText[0] = 0;
+    rc = querySingleText(verifyDb,
+        "SELECT b FROM t WHERE a=1", zText, sizeof(zText));
+    if( rc!=SQLITE_OK || strcmp(zText, "feat-one")!=0 ){
+      fprintf(stderr,
+          "  BUG[dolt_conflicts_resolve,N=%lld]: persisted row a=1 mismatch "
+          "(rc=%d b='%s')\n", failAt, rc, zText);
+      bug = 1;
+    }
+  }
+
+  crc = sqlite3_close(verifyDb);
+  cleanupFiles(kDbBase);
+  if( crc!=SQLITE_OK ) return CHILD_BUG;
+  if( bug ) return CHILD_BUG;
+  if( !triggered ) return CHILD_SWEPT;
+  return orc==SQLITE_OK ? CHILD_OK : CHILD_ERR_OK;
+}
+
+static int runConflictsResolveChild(long long failAt){
+  pid_t pid;
+  int status = 0;
+  fflush(stdout);
+  fflush(stderr);
+  pid = fork();
+  if( pid<0 ){
+    fprintf(stderr, "  fork failed at N=%lld\n", failAt);
+    return -1;
+  }
+  if( pid==0 ){
+    int rc = childConflictsResolveCase(failAt);
+    fflush(stdout);
+    fflush(stderr);
+    _exit(rc);
+  }
+  if( waitpid(pid, &status, 0)<0 ){
+    fprintf(stderr, "  waitpid failed at N=%lld\n", failAt);
+    return -1;
+  }
+  if( WIFSIGNALED(status) ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve,N=%lld]: child killed by signal %d\n",
+        failAt, WTERMSIG(status));
+    return CHILD_BUG;
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : CHILD_BUG;
+}
+
+static int sweepConflictsResolve(void){
+  int opBugs = 0;
+  int nOk = 0;
+  int nErrOk = 0;
+  long long nTotal = 0;
+  long long nEnd;
+  long long n;
+
+  if( runConflictsResolveChild(0)!=CHILD_OK ){
+    fprintf(stderr,
+        "  BUG[dolt_conflicts_resolve]: allocation measure run failed\n");
+    return 1;
+  }
+  {
+    char zPath[512];
+    FILE *f;
+    snprintf(zPath, sizeof(zPath), "%s.ncall", kDbBase);
+    f = fopen(zPath, "r");
+    if( !f || fscanf(f, "%lld", &nTotal)!=1 || nTotal<=0 ){
+      if( f ) fclose(f);
+      fprintf(stderr,
+          "  BUG[dolt_conflicts_resolve]: bad allocation count\n");
+      return 1;
+    }
+    fclose(f);
+    remove(zPath);
+  }
+  nEnd = nTotal + 2;
+  if( nEnd > MAX_FAIL_N ) nEnd = MAX_FAIL_N;
+
+  for( n=1; n<=nEnd; n++ ){
+    int ec = runConflictsResolveChild(n);
+    if( ec<0 ) return 1;
+    if( ec==CHILD_BUG ){
+      opBugs++;
+    }else if( ec==CHILD_ERR_OK ){
+      nErrOk++;
+    }else{
+      nOk++;
+    }
+  }
+  printf("  [dolt_conflicts_resolve] swept N=1..%lld of %lld, "
+         "ok=%d, errOk=%d, bugs=%d\n",
+         nEnd, nTotal, nOk, nErrOk, opBugs);
+  fflush(stdout);
+  return opBugs;
+}
+
 int main(void){
   const char *zOnlyOp = getenv("OOM_DOLT_OP");
   int rc = installOomAllocator();
@@ -1395,6 +1715,17 @@ int main(void){
         nPass++;
       }
       totalBugs += hrBugs;
+    }
+    if( !zOnlyOp || strcmp(zOnlyOp, "dolt_conflicts_resolve")==0 ){
+      int crBugs;
+      printf("[extra] sweeping op: dolt_conflicts_resolve\n");
+      crBugs = sweepConflictsResolve();
+      if( crBugs>0 ){
+        nFail++;
+      }else{
+        nPass++;
+      }
+      totalBugs += crBugs;
     }
     printf("\n%d ops passed, %d ops surfaced bugs\n", nPass, nFail);
     printf("Total fault-iterations that surfaced bugs: %d\n", totalBugs);
