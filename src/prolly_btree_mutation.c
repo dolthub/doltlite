@@ -926,6 +926,11 @@ static int prollyTableFieldAbsentIsNull(void *pCtx, int iField){
   return columnAbsentIsNull(p->pTab, pCol);
 }
 
+static int cursorCanonicalRowWrite(BtCursor *pCur){
+  u32 mask = DBFLAG_InternalDml | DBFLAG_CanonicalInternalDml;
+  return (pCur->pBtree->db->mDbFlags & mask) != DBFLAG_InternalDml;
+}
+
 /* Drop trailing NULLs that an absent field would already read as NULL.
 ** *ppOut is a new buffer when the record shrinks, otherwise left alone.
 ** The caller frees it. A record that does not parse is returned unchanged. */
@@ -1170,7 +1175,7 @@ static int btCursorInsertImpl(
     if( nData<0 || pPayload->nZero<0 || nTotal64 > 0x7fffffff ){
       return SQLITE_TOOBIG;
     }
-    if( (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0 ){
+    if( cursorCanonicalRowWrite(pCur) ){
       int nCanon = 0;
       pTab = cursorRowTable(pCur);
       absentCtx.pTab = pTab;
@@ -1186,7 +1191,7 @@ static int btCursorInsertImpl(
         }
       }
     }
-    if( (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
+    if( cursorCanonicalRowWrite(pCur)
      && pPayload->nZero==0 && pCur->eState==CURSOR_VALID
      && !(flags & BTREE_REWRITE)
      && !pCur->deferredMergedSeek ){
@@ -1220,7 +1225,7 @@ static int btCursorInsertImpl(
         }
       }
     }
-    if( (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
+    if( cursorCanonicalRowWrite(pCur)
      && pPayload->nZero==0 && !(flags & BTREE_REWRITE)
      && (pData==(const u8*)pPayload->pData
          || (ppCanon && *ppCanon && pData==*ppCanon)) ){
@@ -1346,7 +1351,7 @@ static int btCursorInsertImpl(
         }
       }
       if( rc==SQLITE_OK && storePayload && !isIndex
-       && (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0 ){
+       && cursorCanonicalRowWrite(pCur) ){
         Index *pPk;
         int nCanon = 0;
         pTab = cursorRowTable(pCur);
@@ -1379,7 +1384,7 @@ static int btCursorInsertImpl(
         bKeyOnly = 0;
       }
       if( rc==SQLITE_OK
-       && (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
+       && cursorCanonicalRowWrite(pCur)
        && storePayload && pCurrentKey
        && !(flags & BTREE_REWRITE)
        && nCurrentKey==nSortKey
@@ -1443,7 +1448,7 @@ static int btCursorInsertImpl(
       }
       if( rc==SQLITE_OK && storePayload
        && !(flags & BTREE_REWRITE)
-       && (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
+       && cursorCanonicalRowWrite(pCur)
        && (pStoredPayload==(const u8*)pPayload->pKey
            || (ppCanon && *ppCanon && pStoredPayload==*ppCanon)) ){
         int nKeep = 0;

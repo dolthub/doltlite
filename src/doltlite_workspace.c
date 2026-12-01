@@ -1402,7 +1402,7 @@ static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab){
   char *zHiddenRowid = 0;
   char *zSql;
   int nRec, i, nCol = 0, rc;
-  int bWasInternal = (db->mDbFlags & DBFLAG_InternalDml)!=0;
+  u32 savedDmlFlags = db->mDbFlags & (DBFLAG_InternalDml|DBFLAG_CanonicalInternalDml);
   i64 nChange = db->nChange;
   i64 nTotalChange = db->nTotalChange;
   i64 lastRowid = db->lastRowid;
@@ -1478,7 +1478,7 @@ static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab){
   }
 
   /* Discards must enforce constraints without firing user triggers or row hooks. */
-  db->mDbFlags |= DBFLAG_InternalDml;
+  db->mDbFlags |= DBFLAG_InternalDml | DBFLAG_CanonicalInternalDml;
   db->pInternalRowidTable = pTab;
   db->zInternalRowid = zHiddenRowid;
   doltliteAuthShieldEnter(db, &shield);
@@ -1506,7 +1506,8 @@ static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab){
   db->pInternalRowidTable = pSavedRowidTable;
   db->zInternalRowid = zSavedRowid;
   sqlite3_free(zHiddenRowid);
-  if( !bWasInternal ) db->mDbFlags &= ~DBFLAG_InternalDml;
+  db->mDbFlags = (db->mDbFlags & ~(DBFLAG_InternalDml|DBFLAG_CanonicalInternalDml))
+               | savedDmlFlags;
   db->nChange = nChange;
   db->nTotalChange = nTotalChange;
   db->lastRowid = lastRowid;
