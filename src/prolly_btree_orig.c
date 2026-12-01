@@ -186,8 +186,9 @@ struct Pager *origBtreePagerVt(Btree *p){
 }
 #ifdef SQLITE_DEBUG
 int origBtreeClosesWithCursorVt(Btree *p, BtCursor *pCur){
-  (void)p; (void)pCur;
-  return 1;
+  if( !p || !p->pOrigBtree || !pCur || !pCur->pOrigCursor ) return 0;
+  if( pCur->pBtree!=p ) return 0;
+  return origBtreeCursorIsLastOnSingle(pCur->pOrigCursor);
 }
 #endif
 
