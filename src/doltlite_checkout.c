@@ -1607,7 +1607,8 @@ static void doltCheckoutParsedFunc(
     ProllyHash sourceRef;
     if( iEndOptions!=0
      && doltliteResolveRef(db, zBranch, &sourceRef)==SQLITE_OK ){
-      if( doltliteRefuseShadowTableArgs(ctx, db, argv, 1, argc-1) ) return;
+      if( doltliteRefuseShadowTableArgsFromRef(ctx, db, zBranch, argv,
+                                               1, argc-1) ) return;
       rc = doltliteCheckoutTables(db, ctx, zBranch, argv, 1, argc-1,
                                   &zMissing, 0, 0);
     }else{

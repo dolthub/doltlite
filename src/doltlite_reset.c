@@ -80,6 +80,14 @@ static int resetNameIsTablePath(
   int rc;
 
   *pFound = 0;
+  if( !DbHasProperty(db, 0, DB_SchemaLoaded) ){
+    rc = doltlitePrimeSchemaCache(db);
+    if( rc!=SQLITE_OK ){
+      if( doltliteCmdSourceResultError(context, cs, &rc) ) return rc;
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
+  }
   pLive = sqlite3FindTable(db, zName, "main");
   if( sqlite3_stricmp(zName, "dolt_database")==0
    || (pLive && IsVirtual(pLive))
@@ -205,7 +213,7 @@ static int resetCollectVtabShadows(
   sqlite3 *db,
   Table *pLiveVtab,
   int bUseLiveMatch,
-  const char *zVtab,
+  const SchemaEntry *pVtab,
   SchemaEntry *aSchema,
   int nSchema,
   struct TableEntry *aCatalog,
@@ -213,10 +221,8 @@ static int resetCollectVtabShadows(
   char ***pazShadows,
   int *pnShadows
 ){
-  size_t nPrefix;
   int i;
-  if( !zVtab || !aSchema ) return SQLITE_OK;
-  nPrefix = strlen(zVtab);
+  if( !pVtab || !pVtab->zName || !aSchema ) return SQLITE_OK;
   for(i=0; i<nSchema; i++){
     const char *zName = aSchema[i].zName;
     int isShadow;
@@ -228,8 +234,7 @@ static int resetCollectVtabShadows(
     if( bUseLiveMatch && pLiveVtab ){
       isShadow = sqlite3IsShadowTableOf(db, pLiveVtab, zName);
     }else{
-      isShadow = sqlite3_strnicmp(zName, zVtab, (int)nPrefix)==0
-              && zName[nPrefix]=='_';
+      isShadow = doltliteVtabShadowNameMatch(db, pVtab, zName);
     }
     if( isShadow ){
       int rc = resetAppendNameUnique(pazShadows, pnShadows, zName, 0);
@@ -466,13 +471,13 @@ static int resetStageNamedPaths(
       int s;
       if( pHeadVtab ){
         rc = resetCollectVtabShadows(db, pLiveVtab, bUseLiveMatch,
-                                     pHeadVtab->zName,
+                                     pHeadVtab,
                                      aHeadSchema, nHeadSchema, aHead, nHead,
                                      &azShadows, &nShadows);
       }
       if( rc==SQLITE_OK && pStagedVtab ){
         rc = resetCollectVtabShadows(db, pLiveVtab, bUseLiveMatch,
-                                     pStagedVtab->zName,
+                                     pStagedVtab,
                                      aStagedSchema, nStagedSchema,
                                      aStaged, nStaged,
                                      &azShadows, &nShadows);
@@ -573,6 +578,43 @@ done:
   return rc;
 }
 
+static Table *resetFindLiveShadowParent(sqlite3 *db, const char *zName){
+  HashElem *k;
+  if( !db || db->nDb<=0 || !db->aDb[0].pSchema || !zName ) return 0;
+  for(k=sqliteHashFirst(&db->aDb[0].pSchema->tblHash); k; k=sqliteHashNext(k)){
+    Table *pTab = sqliteHashData(k);
+    if( pTab && IsVirtual(pTab) && sqlite3IsShadowTableOf(db, pTab, zName) ){
+      return pTab;
+    }
+  }
+  return 0;
+}
+
+static int resetIsRenamedTarget(
+  char **azRenamed,
+  int nRenamed,
+  const char *zName
+){
+  int k;
+  int nName = sqlite3Strlen30(zName);
+  for(k=0; k<nRenamed; k++){
+    int nPair = sqlite3Strlen30(azRenamed[k]);
+    if( nPair>=nName+4 && strcmp(&azRenamed[k][nPair-nName], zName)==0
+     && memcmp(&azRenamed[k][nPair-nName-4], " -> ", 4)==0 ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int resetNameInList(char **az, int n, const char *zName){
+  int i;
+  for(i=0; i<n; i++){
+    if( az[i] && sqlite3_stricmp(az[i], zName)==0 ) return 1;
+  }
+  return 0;
+}
+
 static int doltlitePreserveUntrackedOnHardReset(
   sqlite3 *db,
   ChunkStore *cs,
@@ -639,6 +681,7 @@ static int doltlitePreserveUntrackedOnHardReset(
     while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
       const char *zName = (const char*)sqlite3_column_text(pStmt, 0);
       const char *zType = (const char*)sqlite3_column_text(pStmt, 1);
+      Table *pLive;
       int inStaged = 0;
       if( !zName ) continue;
       if( zType && strcmp(zType, "table")!=0 ){
@@ -646,17 +689,23 @@ static int doltlitePreserveUntrackedOnHardReset(
         if( !stagedSchemas ) preserveSchemas = 1;
         continue;
       }
-      for(k=0; k<nRenamed; k++){
-        int nPair = sqlite3Strlen30(azRenamed[k]);
-        int nName = sqlite3Strlen30(zName);
-        if( nPair>=nName+4 && strcmp(&azRenamed[k][nPair-nName], zName)==0
-         && memcmp(&azRenamed[k][nPair-nName-4], " -> ", 4)==0 ) break;
-      }
-      if( k<nRenamed ) continue;
-      for(k=0; k<nStaged; k++){
-        if( aStaged[k].zName && strcmp(aStaged[k].zName, zName)==0 ){
-          inStaged = 1;
-          break;
+      if( resetIsRenamedTarget(azRenamed, nRenamed, zName) ) continue;
+      pLive = sqlite3FindTable(db, zName, "main");
+      if( pLive && IsVirtual(pLive) ){
+        if( findSchemaEntry(aStagedSchema, nStagedSchema, zName)!=0 ){
+          continue;
+        }
+      }else{
+        Table *pParent = resetFindLiveShadowParent(db, zName);
+        if( pParent && (resetIsRenamedTarget(azRenamed, nRenamed, pParent->zName)
+         || findSchemaEntry(aStagedSchema, nStagedSchema, pParent->zName)!=0) ){
+          continue;
+        }
+        for(k=0; k<nStaged; k++){
+          if( aStaged[k].zName && strcmp(aStaged[k].zName, zName)==0 ){
+            inStaged = 1;
+            break;
+          }
         }
       }
       if( !inStaged ){
@@ -684,45 +733,93 @@ static int doltlitePreserveUntrackedOnHardReset(
     }
   }
   if( rc==SQLITE_OK && nUntracked>0 ){
+    u8 *aDrop = sqlite3_malloc64((sqlite3_uint64)nUntracked);
     int nKeep = 0;
-    rc = sqlite3_prepare_v2(db,
-        "SELECT name FROM main.sqlite_master"
-        " WHERE type='index' AND tbl_name=? COLLATE NOCASE",
-        -1, &pStmt, 0);
-    if( rc==SQLITE_OK ){
-      for(j=0; j<nUntracked; j++){
-        int keep = rc==SQLITE_OK
-                && findSchemaEntry(aTargetSchema, nTargetSchema,
-                                   azUntracked[j])==0;
-        if( keep ){
-          int stepRc = SQLITE_DONE;
-          int resetRc;
-          sqlite3_bind_text(pStmt, 1, azUntracked[j], -1, SQLITE_STATIC);
-          while( keep && (stepRc = sqlite3_step(pStmt))==SQLITE_ROW ){
-            const char *zIdx = (const char*)sqlite3_column_text(pStmt, 0);
-            if( zIdx && findSchemaEntry(aTargetSchema, nTargetSchema, zIdx) ){
-              keep = 0;
+    if( !aDrop ){
+      rc = SQLITE_NOMEM;
+    }else{
+      memset(aDrop, 0, (size_t)nUntracked);
+      rc = sqlite3_prepare_v2(db,
+          "SELECT name FROM main.sqlite_master"
+          " WHERE type='index' AND tbl_name=? COLLATE NOCASE",
+          -1, &pStmt, 0);
+      if( rc==SQLITE_OK ){
+        for(j=0; j<nUntracked; j++){
+          int keep = rc==SQLITE_OK
+                  && findSchemaEntry(aTargetSchema, nTargetSchema,
+                                     azUntracked[j])==0;
+          if( keep ){
+            int stepRc = SQLITE_DONE;
+            int resetRc;
+            sqlite3_bind_text(pStmt, 1, azUntracked[j], -1, SQLITE_STATIC);
+            while( keep && (stepRc = sqlite3_step(pStmt))==SQLITE_ROW ){
+              const char *zIdx = (const char*)sqlite3_column_text(pStmt, 0);
+              if( zIdx && findSchemaEntry(aTargetSchema, nTargetSchema, zIdx) ){
+                keep = 0;
+              }
+            }
+            resetRc = sqlite3_reset(pStmt);
+            if( stepRc!=SQLITE_ROW && stepRc!=SQLITE_DONE ){
+              rc = stepRc;
+            }else if( resetRc!=SQLITE_OK ){
+              rc = resetRc;
             }
           }
-          resetRc = sqlite3_reset(pStmt);
-          if( stepRc!=SQLITE_ROW && stepRc!=SQLITE_DONE ){
-            rc = stepRc;
-          }else if( resetRc!=SQLITE_OK ){
-            rc = resetRc;
+          if( !keep ) aDrop[j] = 1;
+        }
+        {
+          int finRc = sqlite3_finalize(pStmt);
+          if( rc==SQLITE_OK && finRc!=SQLITE_OK ) rc = finRc;
+        }
+        pStmt = 0;
+      }
+      /* An untracked virtual table and its shadow tables are an atomic unit:
+      ** if the parent vtab or any of its shadow tables collides with the
+      ** target (or is missing a shadow table), drop the entire group. */
+      if( rc==SQLITE_OK && db->nDb>0 && db->aDb[0].pSchema ){
+        for(j=0; j<nUntracked; j++){
+          Table *pLive;
+          HashElem *h;
+          if( aDrop[j] ) continue;
+          pLive = sqlite3FindTable(db, azUntracked[j], "main");
+          if( !pLive || !IsVirtual(pLive) ) continue;
+          for(h=sqliteHashFirst(&db->aDb[0].pSchema->tblHash);
+              h; h=sqliteHashNext(h)){
+            Table *pOther = sqliteHashData(h);
+            if( pOther && IsOrdinaryTable(pOther)
+             && sqlite3IsShadowTableOf(db, pLive, pOther->zName)
+             && !resetNameInList(azUntracked, nUntracked, pOther->zName) ){
+              aDrop[j] = 1;
+              break;
+            }
           }
         }
-        if( keep && rc==SQLITE_OK ){
+        for(j=0; j<nUntracked; j++){
+          Table *pLive;
+          Table *pGroup;
+          int m;
+          if( !aDrop[j] ) continue;
+          pLive = sqlite3FindTable(db, azUntracked[j], "main");
+          pGroup = (pLive && IsVirtual(pLive))
+                 ? pLive : resetFindLiveShadowParent(db, azUntracked[j]);
+          if( !pGroup ) continue;
+          for(m=0; m<nUntracked; m++){
+            if( sqlite3_stricmp(azUntracked[m], pGroup->zName)==0
+             || sqlite3IsShadowTableOf(db, pGroup, azUntracked[m]) ){
+              aDrop[m] = 1;
+            }
+          }
+        }
+      }
+      for(j=0; j<nUntracked; j++){
+        if( !aDrop[j] && rc==SQLITE_OK ){
           azUntracked[nKeep++] = azUntracked[j];
         }else{
           sqlite3_free(azUntracked[j]);
         }
       }
       nUntracked = nKeep;
-      {
-        int finRc = sqlite3_finalize(pStmt);
-        if( rc==SQLITE_OK && finRc!=SQLITE_OK ) rc = finRc;
-      }
-      pStmt = 0;
+      sqlite3_free(aDrop);
     }
   }
 
@@ -862,14 +959,14 @@ static int doltlitePreserveUntrackedOnHardReset(
       u8 *buf = 0;
       int nBuf = 0;
       ProllyHash mergedHash;
-      /* An untracked virtual table survives with its shadow tables; one the
-      ** staged set or the target knows is restored from the target. */
+      /* Only untracked virtual tables that survived collision filtering remain
+      ** in aWorkSchema; tracked or colliding virtual tables are cleared so
+      ** the target catalog wins cleanly. */
       for(k=0; k<nWorkSchema; k++){
         SchemaEntry *p = &aWorkSchema[k];
         if( p->zName && p->zType && strcmp(p->zType, "table")==0
          && p->iRootpage==0
-         && (findSchemaEntry(aStagedSchema, nStagedSchema, p->zName)
-          || findSchemaEntry(aTargetSchema, nTargetSchema, p->zName)) ){
+         && !resetNameInList(azUntracked, nUntracked, p->zName) ){
           clearSchemaEntry(p);
         }
       }

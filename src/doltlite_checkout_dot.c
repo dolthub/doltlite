@@ -459,16 +459,57 @@ int doltliteCheckoutSqlIsVtab(const char *zSql){
   return zSql && sqlite3_strnicmp(zSql, "CREATE VIRTUAL", 14)==0;
 }
 
-/* A virtual table is consistent only with all its shadow tables from one
-** snapshot, so a command may not move one of them on its own. */
-int doltliteRefuseShadowTableArg(
+static int refuseShadowInCatalog(
   sqlite3_context *context,
   sqlite3 *db,
+  const ProllyHash *pCatHash,
+  const char *zName
+){
+  SchemaEntry *aSchema = 0;
+  int nSchema = 0;
+  int i, rc;
+  int refused = 0;
+  if( prollyHashIsEmpty(pCatHash) ) return 0;
+  rc = loadSchemaFromCatalog(db, doltliteGetChunkStore(db),
+                             doltliteGetCache(db), pCatHash,
+                             &aSchema, &nSchema);
+  if( rc==SQLITE_NOMEM ){
+    sqlite3_result_error_nomem(context);
+    return 1;
+  }
+  if( rc!=SQLITE_OK ) return 0;
+  for(i=0; i<nSchema; i++){
+    if( doltliteVtabShadowNameMatch(db, &aSchema[i], zName) ){
+      char *zErr = sqlite3_mprintf(
+          "'%s' is a shadow table of virtual table '%s': name '%s' instead",
+          zName, aSchema[i].zName, aSchema[i].zName);
+      if( zErr ){
+        sqlite3_result_error(context, zErr, -1);
+        sqlite3_free(zErr);
+      }else{
+        sqlite3_result_error_nomem(context);
+      }
+      refused = 1;
+      break;
+    }
+  }
+  freeSchemaEntries(aSchema, nSchema);
+  return refused;
+}
+
+/* A virtual table is consistent only with all its shadow tables from one
+** snapshot, so a command may not move one of them on its own. */
+static int refuseShadowTableArgImpl(
+  sqlite3_context *context,
+  sqlite3 *db,
+  const char *zSourceRef,
   const char *zName
 ){
   const char *zTail;
   char *zErr;
-  if( !zName ) return 0;
+  ChunkStore *cs;
+  ProllyHash stagedHash, headHash;
+  if( !zName || !strchr(zName, '_') ) return 0;
   if( !DbHasProperty(db, 0, DB_SchemaLoaded) ){
     char *zInitErr = 0;
     sqlite3BtreeEnterAll(db);
@@ -476,18 +517,85 @@ int doltliteRefuseShadowTableArg(
     sqlite3BtreeLeaveAll(db);
     sqlite3DbFree(db, zInitErr);
   }
-  if( !sqlite3ShadowTableName(db, zName, "main") ) return 0;
-  zTail = strrchr(zName, '_');
-  zErr = sqlite3_mprintf(
-      "'%s' is a shadow table of virtual table '%.*s': name '%.*s' instead",
-      zName, (int)(zTail-zName), zName, (int)(zTail-zName), zName);
-  if( zErr ){
-    sqlite3_result_error(context, zErr, -1);
-    sqlite3_free(zErr);
-  }else{
-    sqlite3_result_error_nomem(context);
+  if( sqlite3ShadowTableName(db, zName, "main") ){
+    zTail = strrchr(zName, '_');
+    zErr = sqlite3_mprintf(
+        "'%s' is a shadow table of virtual table '%.*s': name '%.*s' instead",
+        zName, (int)(zTail-zName), zName, (int)(zTail-zName), zName);
+    if( zErr ){
+      sqlite3_result_error(context, zErr, -1);
+      sqlite3_free(zErr);
+    }else{
+      sqlite3_result_error_nomem(context);
+    }
+    return 1;
   }
-  return 1;
+  if( db->nDb>0 && db->aDb[0].pSchema ){
+    HashElem *k;
+    for(k=sqliteHashFirst(&db->aDb[0].pSchema->tblHash); k; k=sqliteHashNext(k)){
+      Table *pTab = sqliteHashData(k);
+      if( pTab && IsVirtual(pTab) && sqlite3IsShadowTableOf(db, pTab, zName) ){
+        zErr = sqlite3_mprintf(
+            "'%s' is a shadow table of virtual table '%s': name '%s' instead",
+            zName, pTab->zName, pTab->zName);
+        if( zErr ){
+          sqlite3_result_error(context, zErr, -1);
+          sqlite3_free(zErr);
+        }else{
+          sqlite3_result_error_nomem(context);
+        }
+        return 1;
+      }
+    }
+  }
+  cs = doltliteGetChunkStore(db);
+  if( !cs ) return 0;
+  memset(&stagedHash, 0, sizeof(stagedHash));
+  memset(&headHash, 0, sizeof(headHash));
+  doltliteGetSessionStaged(db, &stagedHash);
+  if( refuseShadowInCatalog(context, db, &stagedHash, zName) ) return 1;
+  if( doltliteGetHeadCatalogHash(db, &headHash)==SQLITE_OK
+   && !prollyHashIsEmpty(&headHash)
+   && prollyHashCompare(&headHash, &stagedHash)!=0 ){
+    if( refuseShadowInCatalog(context, db, &headHash, zName) ) return 1;
+  }
+  if( zSourceRef ){
+    ProllyHash commitHash, refCatHash;
+    memset(&commitHash, 0, sizeof(commitHash));
+    memset(&refCatHash, 0, sizeof(refCatHash));
+    if( doltliteResolveRef(db, zSourceRef, &commitHash)==SQLITE_OK
+     && doltliteCommitCatalogHash(db, &commitHash, &refCatHash)==SQLITE_OK
+     && !prollyHashIsEmpty(&refCatHash)
+     && prollyHashCompare(&refCatHash, &stagedHash)!=0
+     && prollyHashCompare(&refCatHash, &headHash)!=0 ){
+      if( refuseShadowInCatalog(context, db, &refCatHash, zName) ) return 1;
+    }
+  }
+  return 0;
+}
+
+int doltliteRefuseShadowTableArg(
+  sqlite3_context *context,
+  sqlite3 *db,
+  const char *zName
+){
+  return refuseShadowTableArgImpl(context, db, 0, zName);
+}
+
+int doltliteRefuseShadowTableArgsFromRef(
+  sqlite3_context *context,
+  sqlite3 *db,
+  const char *zSourceRef,
+  sqlite3_value **argv,
+  int iFirstName,
+  int nNames
+){
+  int i;
+  for(i=0; i<nNames; i++){
+    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName+i]);
+    if( refuseShadowTableArgImpl(context, db, zSourceRef, zName) ) return 1;
+  }
+  return 0;
 }
 
 int doltliteRefuseShadowTableArgs(
@@ -497,12 +605,8 @@ int doltliteRefuseShadowTableArgs(
   int iFirstName,
   int nNames
 ){
-  int i;
-  for(i=0; i<nNames; i++){
-    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName+i]);
-    if( doltliteRefuseShadowTableArg(context, db, zName) ) return 1;
-  }
-  return 0;
+  return doltliteRefuseShadowTableArgsFromRef(context, db, 0, argv,
+                                              iFirstName, nNames);
 }
 
 /* Replace table zName with zSourceSql (or drop it when zSourceSql is 0),
