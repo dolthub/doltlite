@@ -1,6 +1,11 @@
 name: Development All-Debug build
-description: Build every All-Debug target with cached compiler objects.
+description: Build All-Debug targets with cached compiler objects.
 inputs:
+  scope:
+    description: >-
+      "engine" builds testfixture and the shell; "all" also builds the
+      fuzzcheck and sessionfuzz harnesses.
+    default: all
   seed:
     description: Only populate a missing compiler cache.
     default: 'false'
@@ -63,7 +68,11 @@ runs:
       else
         ../configure
       fi
-      tclsh ../test/testrunner.tcl --buildonly --jobs 4 --config All-Debug mdevtest
+      # A pattern only the Tcl tests match keeps testrunner from scheduling
+      # the fuzz harness builds, each of which recompiles the whole engine.
+      patterns=()
+      if [ "${{ inputs.scope }}" = engine ]; then patterns=('*.test'); fi
+      tclsh ../test/testrunner.tcl --buildonly --jobs 4 --config All-Debug mdevtest "${patterns[@]}"
       bash ../.github/scripts/check-compiler-cache.sh
 
   - name: Report development build timings

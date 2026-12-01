@@ -24,6 +24,8 @@ jobs:
 
     - uses: ./.github/actions/development-debug-build
       if: matrix.configuration == 'All-Debug'
+      with:
+        scope: engine
 
     - name: Install dependencies
       if: matrix.configuration != 'All-Debug'
