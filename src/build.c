@@ -785,6 +785,9 @@ void sqlite3ResetAllSchemasOfConnection(sqlite3 *db){
         sqlite3SchemaClear(pDb->pSchema);
       }else{
         DbSetProperty(db, i, DB_ResetWanted);
+#ifdef DOLTLITE_PROLLY
+        db->bPendingSchemaReset = 1;
+#endif
       }
     }
   }

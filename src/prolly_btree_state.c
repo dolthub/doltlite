@@ -802,14 +802,15 @@ void btreeMaybeResetPeerSchema(
   int bFullReload
 ){
   int bHeadMoved;
-  int bCatChanged;
+  int bCatUnchanged;
   if( !p || !p->db || p->db->init.busy ) return;
   if( !btreeHasConnectedVtab(p) ) return;
   bHeadMoved = pOldHead && !prollyHashIsEmpty(pOldHead)
             && prollyHashCompare(pOldHead, &p->headCommit)!=0;
-  bCatChanged = pOldCat && !prollyHashIsEmpty(pOldCat)
-            && prollyHashCompare(pOldCat, &p->committedCatalogHash)!=0;
-  if( bFullReload || (bHeadMoved && bCatChanged) ){
+  bCatUnchanged = pOldCat && !prollyHashIsEmpty(pOldCat)
+               && !prollyHashIsEmpty(&p->committedCatalogHash)
+               && prollyHashCompare(pOldCat, &p->committedCatalogHash)==0;
+  if( bFullReload || (bHeadMoved && !bCatUnchanged) ){
     resetConnectionSchema(p);
   }
 }

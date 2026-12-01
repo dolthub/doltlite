@@ -939,6 +939,16 @@ static int sqlite3LockAndPrepare(
     ** reset is considered a permanent error. */
     rc = sqlite3Prepare(db, zSql, nBytes, prepFlags, pOld, ppStmt, pzTail);
     assert( rc==SQLITE_OK || *ppStmt==0 );
+#ifdef DOLTLITE_PROLLY
+    if( rc==SQLITE_OK && bTopLevel && db->bPendingSchemaReset
+     && db->nSchemaLock==0 && cnt==0 ){
+      if( *ppStmt ){
+        sqlite3VdbeFinalize((Vdbe*)*ppStmt);
+        *ppStmt = 0;
+      }
+      rc = SQLITE_SCHEMA;
+    }
+#endif
     if( rc==SQLITE_OK || db->mallocFailed ) break;
     cnt++;
   }while( (rc==SQLITE_ERROR_RETRY && ALWAYS(cnt<=SQLITE_MAX_PREPARE_RETRY))

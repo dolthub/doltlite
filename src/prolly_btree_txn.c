@@ -1551,7 +1551,6 @@ static void commitPhaseTwoAdoptReloadedCatalog(
     memset(&pReload->cat, 0, sizeof(pReload->cat));
     *pbHaveReload = 0;
   }
-  invalidateSchema(p);
   if( p->db ){
     doltliteResetSchemasPreserveExpiry(p->db);
     /* Next load is this commit's schema refresh, not a peer schema change. */
@@ -1559,6 +1558,8 @@ static void commitPhaseTwoAdoptReloadedCatalog(
       p->bPreserveDeferFks = 1;
       p->preserveDeferFkCatalog = p->committedCatalogHash;
     }
+  }else{
+    invalidateSchema(p);
   }
 }
 
@@ -2455,7 +2456,6 @@ static void rollbackAbandonWriteTxn(Btree *p, BtShared *pBt){
 }
 
 static void rollbackResetSchema(Btree *p, int bImmediate){
-  invalidateSchema(p);
   if( p->db ){
     Vdbe *pV;
     u32 schemaChange = p->db->mDbFlags & DBFLAG_SchemaChange;
@@ -2468,6 +2468,8 @@ static void rollbackResetSchema(Btree *p, int bImmediate){
     }
     doltliteResetSchemasPreserveExpiry(p->db);
     p->db->mDbFlags |= schemaChange;
+  }else{
+    invalidateSchema(p);
   }
 }
 
