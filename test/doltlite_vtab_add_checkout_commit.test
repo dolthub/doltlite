@@ -1,0 +1,516 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+ifcapable !fts5||!rtree {
+  finish_test
+  return
+}
+
+# Vectors: V1=[1,0,0,0], V2=[0,1,0,0], V3=[0,0,1,0]
+set V1 "x'0000803f000000000000000000000000'"
+set V2 "x'000000000000803f0000000000000000'"
+set V3 "x'00000000000000000000803f00000000'"
+
+#-----------------------------------------------------------------------
+# Issue #5986: dolt_checkout('<ref>', '--', '<vtab>') and '--', '.'
+#-----------------------------------------------------------------------
+
+reset_db
+execsql {
+  CREATE TABLE base(id INTEGER PRIMARY KEY);
+  INSERT INTO base VALUES(1);
+  CREATE VIRTUAL TABLE f_mod USING fts5(body);
+  INSERT INTO f_mod VALUES('main alpha');
+  CREATE VIRTUAL TABLE f_drop USING fts5(body);
+  INSERT INTO f_drop VALUES('will be dropped on feat');
+  SELECT dolt_commit('-Am', 'base');
+
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE VIRTUAL TABLE f_new USING fts5(body);
+  INSERT INTO f_new VALUES('feat omega');
+  INSERT INTO f_mod VALUES('feat beta');
+  DROP TABLE f_drop;
+  SELECT dolt_commit('-Am', 'feat changes');
+
+  SELECT dolt_checkout('main');
+}
+
+# 1a: checkout newly added vtab from ref
+do_execsql_test vtab-5986-checkout-new-vtab {
+  SELECT dolt_checkout('feat', '--', 'f_new');
+  SELECT length(dolt_commit('-m', 'bring f_new from feat'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5986-checkout-new-vtab-verify {
+  SELECT body FROM f_new WHERE f_new MATCH 'omega';
+  INSERT INTO f_new(f_new) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{feat omega} ok}
+
+# 1b: checkout modified vtab from ref
+do_execsql_test vtab-5986-checkout-mod-vtab {
+  SELECT dolt_checkout('feat', '--', 'f_mod');
+  SELECT length(dolt_commit('-m', 'bring f_mod from feat'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5986-checkout-mod-vtab-verify {
+  SELECT body FROM f_mod WHERE f_mod MATCH 'beta';
+  INSERT INTO f_mod(f_mod) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{feat beta} ok}
+
+# 1c: checkout '.' from ref (adds f_new, modifies f_mod, drops f_drop)
+reset_db
+execsql {
+  CREATE TABLE base(id INTEGER PRIMARY KEY);
+  INSERT INTO base VALUES(1);
+  CREATE VIRTUAL TABLE f_mod USING fts5(body);
+  INSERT INTO f_mod VALUES('main alpha');
+  CREATE VIRTUAL TABLE f_drop USING fts5(body);
+  INSERT INTO f_drop VALUES('main drop');
+  SELECT dolt_commit('-Am', 'base');
+
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE VIRTUAL TABLE f_new USING fts5(body);
+  INSERT INTO f_new VALUES('feat omega');
+  INSERT INTO f_mod VALUES('feat beta');
+  DROP TABLE f_drop;
+  SELECT dolt_commit('-Am', 'feat');
+
+  SELECT dolt_checkout('main');
+}
+
+do_execsql_test vtab-5986-checkout-dot {
+  SELECT dolt_checkout('feat', '--', '.');
+  SELECT length(dolt_commit('-m', 'checkout dot from feat'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5986-checkout-dot-verify {
+  SELECT body FROM f_new WHERE f_new MATCH 'omega';
+  SELECT body FROM f_mod WHERE f_mod MATCH 'beta';
+  SELECT name FROM sqlite_master WHERE name LIKE 'f_drop%';
+  INSERT INTO f_new(f_new) VALUES('integrity-check');
+  INSERT INTO f_mod(f_mod) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{feat omega} {feat beta} ok}
+
+#-----------------------------------------------------------------------
+# Issue #5987: dolt_add inside explicit BEGIN / SAVEPOINT syncs vtabs
+#-----------------------------------------------------------------------
+
+reset_db
+execsql {
+  CREATE VIRTUAL TABLE f5 USING fts5(body);
+  INSERT INTO f5 VALUES('initial doc');
+  SELECT dolt_commit('-Am', 'init f5');
+}
+
+# 2a: dolt_add('<vtab>') inside explicit BEGIN
+do_execsql_test vtab-5987-fts5-begin-named {
+  BEGIN;
+  INSERT INTO f5 VALUES('zebra quartz');
+  SELECT dolt_add('f5');
+  COMMIT;
+  SELECT length(dolt_commit('-m', 'fts5 added in BEGIN'));
+} {0 40}
+
+# Reload committed HEAD snapshot to verify STAGED captured synced index
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5987-fts5-begin-named-verify {
+  SELECT body FROM f5 WHERE f5 MATCH 'zebra';
+  INSERT INTO f5(f5) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{zebra quartz} ok}
+
+# 2b: dolt_add('-A') inside nested SAVEPOINT
+do_execsql_test vtab-5987-fts5-savepoint-all {
+  BEGIN;
+  SAVEPOINT sp1;
+  INSERT INTO f5 VALUES('mango kiwi');
+  SELECT dolt_add('-A');
+  RELEASE sp1;
+  COMMIT;
+  SELECT length(dolt_commit('-m', 'fts5 added in SAVEPOINT'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5987-fts5-savepoint-all-verify {
+  SELECT body FROM f5 WHERE f5 MATCH 'mango';
+  INSERT INTO f5(f5) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{mango kiwi} ok}
+
+# 2c: vec1 inside explicit BEGIN
+reset_db
+execsql "
+  CREATE VIRTUAL TABLE v USING vec1(vector);
+  INSERT INTO v(rowid, vector) VALUES (1, $V1);
+  INSERT INTO v(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');
+  SELECT dolt_commit('-Am', 'init vec1');
+"
+
+do_execsql_test vtab-5987-vec1-begin "
+  BEGIN;
+  INSERT INTO v(rowid, vector) VALUES (2, $V2);
+  SELECT dolt_add('v');
+  COMMIT;
+  SELECT length(dolt_commit('-m', 'vec1 added in BEGIN'));
+" {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5987-vec1-begin-verify "
+  SELECT rowid FROM v($V2, '{k: 1}');
+  PRAGMA integrity_check;
+" {2 ok}
+
+#-----------------------------------------------------------------------
+# Issue #5988: dolt_commit('-a') when tracked vtab changes module or
+# expands shadow set or changes kind
+#-----------------------------------------------------------------------
+
+# 3a: contentless fts5 -> normal fts5 (expanded shadow set)
+reset_db
+execsql {
+  CREATE VIRTUAL TABLE v USING fts5(body, content='');
+  INSERT INTO v(rowid, body) VALUES(1, 'contentless');
+  SELECT dolt_commit('-Am', 'contentless fts5');
+  DROP TABLE v;
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('normal full text');
+}
+
+do_execsql_test vtab-5988-expand-shadows {
+  SELECT length(dolt_commit('-am', 'expand to normal fts5'));
+} {40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5988-expand-shadows-verify {
+  SELECT name FROM sqlite_master WHERE name='v_content';
+  SELECT body FROM v WHERE v MATCH 'normal';
+  INSERT INTO v(v) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {v_content {normal full text} ok}
+
+# 3b: fts5 -> rtree (module swap)
+reset_db
+execsql {
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('text row');
+  SELECT dolt_commit('-Am', 'fts5 base');
+  DROP TABLE v;
+  CREATE VIRTUAL TABLE v USING rtree(id, x1, x2, y1, y2);
+  INSERT INTO v VALUES(1, 0, 10, 0, 10);
+}
+
+do_execsql_test vtab-5988-fts5-to-rtree {
+  SELECT length(dolt_commit('-am', 'swap fts5 to rtree'));
+} {40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5988-fts5-to-rtree-verify {
+  SELECT name FROM sqlite_master WHERE name LIKE 'v_%' ORDER BY name;
+  SELECT id FROM v WHERE x1 >= 0 AND x2 <= 10;
+  PRAGMA integrity_check;
+} {v_node v_parent v_rowid 1 ok}
+
+# 3c: fts5 -> vec1 (module swap)
+reset_db
+execsql "
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('text row');
+  SELECT dolt_commit('-Am', 'fts5 base');
+  DROP TABLE v;
+  CREATE VIRTUAL TABLE v USING vec1(vector);
+  INSERT INTO v(rowid, vector) VALUES (1, $V1), (2, $V2);
+"
+
+do_execsql_test vtab-5988-fts5-to-vec1 {
+  SELECT length(dolt_commit('-am', 'swap fts5 to vec1'));
+} {40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5988-fts5-to-vec1-verify "
+  SELECT rowid FROM v($V1, '{k: 1}');
+  SELECT name FROM sqlite_master WHERE name IN ('v_data','v_content','v_docsize');
+  PRAGMA integrity_check;
+" {1 ok}
+
+# 3d: tracked vtab -> regular table and regular table -> vtab with -a
+reset_db
+execsql {
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('vtab row');
+  SELECT dolt_commit('-Am', 'vtab base');
+  DROP TABLE v;
+  CREATE TABLE v(id INTEGER PRIMARY KEY, val TEXT);
+  INSERT INTO v VALUES(1, 'plain row');
+}
+
+do_execsql_test vtab-5988-vtab-to-regular {
+  SELECT length(dolt_commit('-am', 'vtab to regular'));
+} {40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5988-vtab-to-regular-verify {
+  SELECT name FROM sqlite_master WHERE name LIKE 'v_%';
+  SELECT * FROM v;
+  PRAGMA integrity_check;
+} {1 {plain row} ok}
+
+execsql {
+  DROP TABLE v;
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('back to vtab');
+}
+
+do_execsql_test vtab-5988-regular-to-vtab {
+  SELECT length(dolt_commit('-am', 'regular to vtab'));
+} {40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5988-regular-to-vtab-verify {
+  SELECT body FROM v WHERE v MATCH 'back';
+  INSERT INTO v(v) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{back to vtab} ok}
+
+#-----------------------------------------------------------------------
+# Issue #5993: dolt_add('<vtab>') cleans up obsolete shadow tables and
+# handles regular <-> vtab kind changes
+#-----------------------------------------------------------------------
+
+# 4a: normal fts5 -> contentless fts5 (shrinking shadow set)
+reset_db
+execsql {
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('full row');
+  SELECT dolt_commit('-Am', 'normal fts5');
+  DROP TABLE v;
+  CREATE VIRTUAL TABLE v USING fts5(body, content='');
+  INSERT INTO v(rowid, body) VALUES(1, 'slim row');
+}
+
+do_execsql_test vtab-5993-shrink-shadows {
+  SELECT dolt_add('v');
+  SELECT length(dolt_commit('-m', 'shrink shadows'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5993-shrink-shadows-verify {
+  SELECT name FROM sqlite_master WHERE name='v_content';
+  SELECT rowid FROM v WHERE v MATCH 'slim';
+  PRAGMA integrity_check;
+} {1 ok}
+
+# 4b: fts5 -> rtree via dolt_add('v')
+reset_db
+execsql {
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('fts row');
+  SELECT dolt_commit('-Am', 'fts5');
+  DROP TABLE v;
+  CREATE VIRTUAL TABLE v USING rtree(id, x1, x2, y1, y2);
+  INSERT INTO v VALUES(7, 1, 2, 3, 4);
+}
+
+do_execsql_test vtab-5993-module-swap-named {
+  SELECT dolt_add('v');
+  SELECT length(dolt_commit('-m', 'module swap named'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5993-module-swap-named-verify {
+  SELECT name FROM sqlite_master WHERE name LIKE 'v_%' ORDER BY name;
+  SELECT id FROM v WHERE x1 >= 1 AND x2 <= 2;
+  PRAGMA integrity_check;
+} {v_node v_parent v_rowid 7 ok}
+
+# 4c: regular table (with index) -> vtab via dolt_add('v')
+reset_db
+execsql {
+  CREATE TABLE v(id INTEGER PRIMARY KEY, x TEXT);
+  CREATE INDEX v_x ON v(x);
+  INSERT INTO v VALUES(1, 'reg');
+  SELECT dolt_commit('-Am', 'regular base');
+  DROP TABLE v;
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('now virtual');
+}
+
+do_execsql_test vtab-5993-regular-to-vtab-named {
+  SELECT dolt_add('v');
+  SELECT length(dolt_commit('-m', 'regular to vtab named'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5993-regular-to-vtab-named-verify {
+  SELECT body FROM v WHERE v MATCH 'virtual';
+  INSERT INTO v(v) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{now virtual} ok}
+
+# 4d: vtab -> regular table via dolt_add('v')
+execsql {
+  DROP TABLE v;
+  CREATE TABLE v(id INTEGER PRIMARY KEY, x TEXT);
+  INSERT INTO v VALUES(2, 'back to regular');
+}
+
+do_execsql_test vtab-5993-vtab-to-regular-named {
+  SELECT dolt_add('v');
+  SELECT length(dolt_commit('-m', 'vtab to regular named'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-5993-vtab-to-regular-named-verify {
+  SELECT name FROM sqlite_master WHERE name LIKE 'v_%';
+  SELECT * FROM v;
+  PRAGMA integrity_check;
+} {2 {back to regular} ok}
+
+#-----------------------------------------------------------------------
+# Issue #6004: dolt_add('-A') / dolt_add('.') shadow tables follow parent
+# vtab's dolt_ignore status
+#-----------------------------------------------------------------------
+
+# 5a: dolt_ignore matches shadow suffix ('%_data') with dolt_add('-A')
+reset_db
+execsql {
+  CREATE TABLE keep(id INTEGER PRIMARY KEY);
+  INSERT INTO keep VALUES(1);
+  INSERT INTO dolt_ignore VALUES('%_data', 1);
+  SELECT dolt_commit('-Am', 'base with ignore');
+
+  CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+  INSERT INTO docs_fts VALUES('indexed term');
+  CREATE TABLE other_data(id INTEGER PRIMARY KEY);
+  INSERT INTO other_data VALUES(99);
+}
+
+do_execsql_test vtab-6004-ignore-shadow-all {
+  SELECT dolt_add('-A');
+  SELECT length(dolt_commit('-m', 'add vtab despite shadow ignore rule'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-6004-ignore-shadow-all-verify {
+  SELECT body FROM docs_fts WHERE docs_fts MATCH 'indexed';
+  INSERT INTO docs_fts(docs_fts) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{indexed term} ok}
+
+do_catchsql_test vtab-6004-regular-still-ignored {
+  SELECT * FROM dolt_at_other_data('HEAD');
+} {1 {table not found: other_data at HEAD}}
+
+# 5b: dolt_add('.') with shadow ignore pattern
+reset_db
+execsql {
+  CREATE TABLE keep(id INTEGER PRIMARY KEY);
+  INSERT INTO keep VALUES(1);
+  INSERT INTO dolt_ignore VALUES('%_data', 1);
+  SELECT dolt_commit('-Am', 'base');
+
+  CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+  INSERT INTO docs_fts VALUES('dot stage term');
+  CREATE TABLE other_data(id INTEGER PRIMARY KEY);
+  INSERT INTO other_data VALUES(42);
+}
+
+do_execsql_test vtab-6004-ignore-shadow-dot {
+  SELECT dolt_add('.');
+  SELECT length(dolt_commit('-m', 'add dot despite shadow ignore rule'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-6004-ignore-shadow-dot-verify {
+  SELECT body FROM docs_fts WHERE docs_fts MATCH 'dot';
+  INSERT INTO docs_fts(docs_fts) VALUES('integrity-check');
+  PRAGMA integrity_check;
+} {{dot stage term} ok}
+
+# 5c: parent vtab itself is ignored -> vtab and all shadows are ignored
+execsql {
+  INSERT INTO dolt_ignore VALUES('ign_%', 1);
+  CREATE VIRTUAL TABLE ign_fts USING fts5(body);
+  INSERT INTO ign_fts VALUES('should be ignored');
+  INSERT INTO keep VALUES(2);
+  SELECT dolt_add('-A');
+  SELECT dolt_commit('-m', 'parent ignored');
+}
+
+do_catchsql_test vtab-6004-parent-ignored-no-shadow {
+  SELECT * FROM dolt_at_ign_fts_data('HEAD');
+} {1 {table not found: ign_fts_data at HEAD}}
+
+# 5d: dropping tracked vtab when shadow matches dolt_ignore cleanly stages drop
+execsql {
+  DROP TABLE docs_fts;
+  SELECT dolt_add('-A');
+  SELECT dolt_commit('-m', 'drop docs_fts');
+}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-6004-drop-with-shadow-ignore {
+  SELECT name FROM sqlite_master WHERE name LIKE 'docs_fts%';
+  PRAGMA integrity_check;
+} {ok}
+
+finish_test
