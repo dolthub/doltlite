@@ -27,7 +27,52 @@ permissions:
   issues: write
 
 jobs:
+  fuzz-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh tcl-dev build-essential zlib1g-dev clang
+
+    - name: Configure libFuzzer build (build-fuzz)
+      run: |
+        mkdir -p build-fuzz && cd build-fuzz
+        TCL_CONFIG=$(find /usr -path '/usr/share/miniconda/*' -prune -o -name tclConfig.sh -print 2>/dev/null | head -1)
+        if [ -n "$TCL_CONFIG" ]; then
+          ../configure --with-tcl="$(dirname "$TCL_CONFIG")"
+        else
+          ../configure
+        fi
+
+    - name: Build libdoltlite.a with libFuzzer + ASan
+      run: |
+        cd build-fuzz
+        make CC=clang \
+          CFLAGS="-O1 -g -fsanitize=fuzzer-no-link,address -fno-omit-frame-pointer -fno-sanitize-recover=address" \
+          LDFLAGS="-fsanitize=fuzzer-no-link,address" \
+          libdoltlite.a
+
+    - name: Package fuzz build
+      run: |
+        bash .github/scripts/package-ci-build.sh nightly-fuzz-build.tar.gz \
+          build-fuzz/libdoltlite.a build-fuzz/*.h
+
+    - name: Upload fuzz build
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-fuzz-build
+        path: nightly-fuzz-build.tar.gz
+        compression-level: 0
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 7
+
   fuzz:
+    needs: fuzz-build
     runs-on: ubuntu-24.04
     # Starts at 1h/target (the `duration` input); the timeout is left with
     # headroom so the run time can be raised later — up to GitHub's 6h job
@@ -54,25 +99,15 @@ jobs:
 
     - name: Install dependencies
       run: |
-        bash .github/scripts/install-apt-deps.sh tcl-dev build-essential zlib1g-dev clang
+        bash .github/scripts/install-apt-deps.sh build-essential zlib1g-dev clang
 
-    - name: Configure libFuzzer build (build-fuzz)
-      run: |
-        mkdir -p build-fuzz && cd build-fuzz
-        TCL_CONFIG=$(find /usr -path '/usr/share/miniconda/*' -prune -o -name tclConfig.sh -print 2>/dev/null | head -1)
-        if [ -n "$TCL_CONFIG" ]; then
-          ../configure --with-tcl=$(dirname "$TCL_CONFIG")
-        else
-          ../configure
-        fi
+    - name: Download fuzz build
+      uses: actions/download-artifact@v4
+      with:
+        name: nightly-fuzz-build
 
-    - name: Build libdoltlite.a with libFuzzer + ASan
-      run: |
-        cd build-fuzz
-        make CC=clang \
-          CFLAGS="-O1 -g -fsanitize=fuzzer-no-link,address -fno-omit-frame-pointer -fno-sanitize-recover=address" \
-          LDFLAGS="-fsanitize=fuzzer-no-link,address" \
-          libdoltlite.a
+    - name: Extract fuzz build
+      run: tar -xzf nightly-fuzz-build.tar.gz
 
     - name: Compile ${{ matrix.target }} harness
       run: |
@@ -387,7 +422,7 @@ jobs:
   # the run survives. A whole-run cancellation kills this job too, which is
   # what the weekly nightly-heartbeat exists to catch.
   watchdog:
-    needs: [fuzz, differential, dump-roundtrip]
+    needs: [fuzz-build, fuzz, differential, dump-roundtrip]
     if: failure() || cancelled()
     runs-on: ubuntu-24.04
     steps:

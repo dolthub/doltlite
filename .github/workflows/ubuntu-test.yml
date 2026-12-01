@@ -50,12 +50,6 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: No orphaned test suites
-      run: bash test/lint_orphaned_suites.sh
-
-    - name: Orphaned-suite guard self-test
-      run: bash test/lint_orphaned_suites_test.sh
-
     - name: Suite completion guard self-test
       run: bash test/run_guarded_suite_test.sh
 

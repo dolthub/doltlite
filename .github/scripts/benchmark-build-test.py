@@ -86,18 +86,25 @@ def main():
         (root / "bin/git").write_text("#!/bin/sh\nprintf '%040d\\n' 1\n")
         (root / "bin/git").chmod(0o755)
         (root / "build/unused.o").write_bytes(b"unused" * 1000)
-        subprocess.run(["bash", "-e", "-c", step("Package")], cwd=root, env=env, check=True)
-        with tarfile.open(root / "benchmark-build.tar.gz") as archive:
-            expected = {"build/doltlite", "build/bench_timer_doltlite", "benchmark-baseline/doltlite",
-                        "benchmark-baseline/bench_timer_doltlite", "benchmark-candidate-sha", "benchmark-baseline-sha"}
-            assert set(archive.getnames()) == expected
-            for entry in archive:
-                assert archive.extractfile(entry).read() == (root / entry.name).read_bytes()
-                assert entry.mode == (root / entry.name).stat().st_mode & 0o777
-            archive.extractall(root / "consumer", filter="data")
-        for path in sorted(expected - {"benchmark-candidate-sha", "benchmark-baseline-sha"}):
-            subprocess.run([str(root / "consumer" / path)], check=True, capture_output=True)
-        checks += 1
+        candidate = {"build/doltlite", "build/bench_timer_doltlite", "benchmark-candidate-sha"}
+        baseline = {"benchmark-baseline/doltlite", "benchmark-baseline/bench_timer_doltlite", "benchmark-baseline-sha"}
+        for include_baseline in ("true", "false"):
+            if include_baseline == "false":
+                shutil.rmtree(base)
+                (root / "benchmark-baseline-sha").unlink()
+            expected = candidate | baseline if include_baseline == "true" else candidate
+            consumer = root / f"consumer-{include_baseline}"
+            subprocess.run(["bash", "-e", "-c", step("Package")], cwd=root,
+                           env=dict(env, INCLUDE_BASELINE=include_baseline), check=True)
+            with tarfile.open(root / "benchmark-build.tar.gz") as archive:
+                assert set(archive.getnames()) == expected
+                for entry in archive:
+                    assert archive.extractfile(entry).read() == (root / entry.name).read_bytes()
+                    assert entry.mode == (root / entry.name).stat().st_mode & 0o777
+                archive.extractall(consumer, filter="data")
+            for path in sorted(expected - {"benchmark-candidate-sha", "benchmark-baseline-sha"}):
+                subprocess.run([str(consumer / path)], check=True, capture_output=True)
+            checks += 1
     print(f"Benchmark builds, cached validation and runtime archive: {checks} checks passed")
 
 

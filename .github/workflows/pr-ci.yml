@@ -4,6 +4,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.run_attempt == 1 && github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: true
+
 permissions:
   actions: read
   contents: read
@@ -12,7 +16,7 @@ permissions:
 
 jobs:
   classify:
-    name: Classify changes
+    name: Classify changes and check test manifests
     runs-on: ubuntu-24.04
     outputs:
       docs_changed: ${{ steps.files.outputs.docs_changed }}
@@ -24,13 +28,29 @@ jobs:
       wasm: ${{ steps.files.outputs.wasm }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github/scripts
       - id: files
         uses: actions/github-script@v7
         with:
           script: |
             await require('./.github/scripts/classify-changes.js').run({github, context, core});
+      - name: No orphaned test suites
+        if: steps.files.outputs.suites == 'true' || steps.files.outputs.platforms == 'true'
+        run: |
+          bash test/lint_orphaned_suites.sh
+          bash test/lint_orphaned_suites_test.sh
+      - name: Check regression coverage manifests
+        if: steps.files.outputs.suites == 'true'
+        run: |
+          dups=$(cat test/regression-buckets/*.txt | sort | uniq -d)
+          if [ -n "$dups" ]; then
+            echo "::error::files in more than one regression bucket:"; echo "$dups"; exit 1
+          fi
+          bash test/check_testfixture_crash_coverage.sh
+          bash test/check_testfixture_crash_coverage_test.sh
+          bash test/check_testfixture_exception_inventory.sh
+          bash test/check_testfixture_exception_inventory_test.sh
+          bash test/run_testfixture_test.sh
+          bash test/check_testfixture_inventory_issues_alive_test.sh
 
   doc_links:
     name: Docs validation

@@ -209,6 +209,7 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Check out PR base
+      if: inputs.benchmarks
       uses: actions/checkout@v4
       with:
         ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
@@ -220,12 +221,14 @@ jobs:
           build-essential tcl-dev zlib1g-dev
 
     - name: Identify base build cache
+      if: inputs.benchmarks
       id: base-key
       run: |
         key=$(bash .github/scripts/benchmark-cache-key.sh benchmark-base)
         echo "key=$key" >> "$GITHUB_OUTPUT"
 
     - name: Restore base build
+      if: inputs.benchmarks
       id: base-cache
       uses: actions/cache@v4
       with:
@@ -236,7 +239,7 @@ jobs:
       run: bash .github/scripts/build-optimized-benchmark.sh .
 
     - name: Build base
-      if: steps.base-cache.outputs.cache-hit != 'true'
+      if: inputs.benchmarks && steps.base-cache.outputs.cache-hit != 'true'
       run: |
         rm -rf benchmark-baseline
         bash .github/scripts/build-optimized-benchmark.sh benchmark-base
@@ -245,6 +248,7 @@ jobs:
           benchmark-base/build/build.log benchmark-baseline/
 
     - name: Validate base build
+      if: inputs.benchmarks
       run: |
         test -x benchmark-baseline/doltlite
         test -x benchmark-baseline/bench_timer_doltlite
@@ -255,13 +259,16 @@ jobs:
         fi
 
     - name: Package
+      env:
+        INCLUDE_BASELINE: ${{ inputs.benchmarks }}
       run: |
         git rev-parse HEAD > benchmark-candidate-sha
-        git -C benchmark-base rev-parse HEAD > benchmark-baseline-sha
-        bash .github/scripts/package-ci-build.sh benchmark-build.tar.gz \
-          build/doltlite build/bench_timer_doltlite \
-          benchmark-baseline/doltlite benchmark-baseline/bench_timer_doltlite \
-          benchmark-candidate-sha benchmark-baseline-sha
+        files=(build/doltlite build/bench_timer_doltlite benchmark-candidate-sha)
+        if [ "$INCLUDE_BASELINE" = true ]; then
+          git -C benchmark-base rev-parse HEAD > benchmark-baseline-sha
+          files+=(benchmark-baseline/doltlite benchmark-baseline/bench_timer_doltlite benchmark-baseline-sha)
+        fi
+        bash .github/scripts/package-ci-build.sh benchmark-build.tar.gz "${files[@]}"
 
     - name: Upload
       uses: actions/upload-artifact@v4
@@ -272,6 +279,7 @@ jobs:
         retention-days: 1
 
     - name: Upload build metadata
+      if: inputs.benchmarks
       uses: actions/upload-artifact@v4
       with:
         name: benchmark-build-metadata

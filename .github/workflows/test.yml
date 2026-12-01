@@ -406,22 +406,6 @@ jobs:
         echo "FIXTURE_DIR=build-plain" >> "$GITHUB_ENV"
         echo "TESTFIXTURE_VARIANT=plain" >> "$GITHUB_ENV"
 
-    # Each suite belongs to one bucket. The ported bucket covers upstream intent with
-    # DoltLite-native tests. The shell bucket uses the DoltLite CLI, except shell1,
-    # which remains in core-sql while its stale-read case is unresolved.
-    - name: Check regression coverage manifests
-      run: |
-        dups=$(cat test/regression-buckets/*.txt | sort | uniq -d)
-        if [ -n "$dups" ]; then
-          echo "::error::files in more than one regression bucket:"; echo "$dups"; exit 1
-        fi
-        bash test/check_testfixture_crash_coverage.sh
-        bash test/check_testfixture_crash_coverage_test.sh
-        bash test/check_testfixture_exception_inventory.sh
-        bash test/check_testfixture_exception_inventory_test.sh
-        bash test/run_testfixture_test.sh
-        bash test/check_testfixture_inventory_issues_alive_test.sh
-
     # The shell bucket drives the doltlite CLI through tester.tcl's catchcmd,
     # which looks for a `sqlite3` next to the testfixture. No other bucket
     # gets the alias, so their shell*.test files keep skipping as before.
