@@ -760,6 +760,11 @@ static int statusIndexTableSeenBefore(
 ){
   int i;
   for(i=0; i<n && aPos[i]<iBefore; i++){
+    /* Autoindex rows are never compared, so they cannot stand in for the
+    ** table's first compared row. */
+    if( a[i].zName && strncmp(a[i].zName, "sqlite_autoindex_", 17)==0 ){
+      continue;
+    }
     if( strcmp(a[i].zTblName, zTbl)==0 ) return 1;
   }
   return 0;
