@@ -1,0 +1,236 @@
+# Regression tests for virtual table lifecycle across:
+# - #5998: sqlite3_backup_step resetting destination schemas / disconnecting vtabs
+# - #5999: doltliteVcScanSwapCheck detecting CURTYPE_VTAB cursors on main
+# - #6007: peer connection branch-tip moves resetting connection schema
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+# 4-dim float32 vectors: [1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1]
+set V4_1 "x'0000803f000000000000000000000000'"
+set V4_2 "x'000000000000803f0000000000000000'"
+set V4_3 "x'00000000000000000000803f00000000'"
+set V4_4 "x'0000000000000000000000000000803f'"
+
+# 2-dim float32 vectors: [1,0], [0,1], [0.8,0.2], [0.2,0.8]
+set V2_1 "x'0000803f00000000'"
+set V2_2 "x'000000000000803f'"
+set V2_3 "x'cdcc4c3fcccc4c3e'"
+set V2_4 "x'cccc4c3ecdcc4c3f'"
+
+# -------------------------------------------------------------------------
+# Issue #5998: sqlite3_backup_step must reset destination schemas and
+# disconnect virtual tables even when sqlite_master is identical.
+# -------------------------------------------------------------------------
+foreach destKind {file memory} {
+  reset_db
+  forcedelete backup-vtab-src.db backup-vtab-dest.db
+
+  sqlite3 src backup-vtab-src.db
+  src eval "
+    CREATE VIRTUAL TABLE t USING vec1(vector);
+    INSERT INTO t(rowid, vector) VALUES
+      (1, $V4_1), (2, $V4_2), (3, $V4_3), (4, $V4_4),
+      (5, $V4_1), (6, $V4_2), (7, $V4_3), (8, $V4_4);
+    CREATE TABLE m(id INTEGER PRIMARY KEY, v BLOB);
+    INSERT INTO m SELECT 1, vec1_train(vector, '{nbucket: 2, distance: \"l2\"}') FROM t_base;
+    INSERT INTO t(cmd, arg) VALUES ('rebuild', (SELECT v FROM m));
+    SELECT dolt_commit('-Am', 'src 4d model');
+  "
+
+  if {$destKind eq "file"} {
+    sqlite3 dst backup-vtab-dest.db
+  } else {
+    sqlite3 dst :memory:
+  }
+  dst eval "
+    CREATE VIRTUAL TABLE t USING vec1(vector);
+    INSERT INTO t(rowid, vector) VALUES
+      (10, $V2_1), (20, $V2_2), (30, $V2_3), (40, $V2_4),
+      (50, $V2_1), (60, $V2_2), (70, $V2_3), (80, $V2_4);
+    CREATE TABLE m(id INTEGER PRIMARY KEY, v BLOB);
+    INSERT INTO m SELECT 1, vec1_train(vector, '{nbucket: 2, distance: \"l2\"}') FROM t_base;
+    INSERT INTO t(cmd, arg) VALUES ('rebuild', (SELECT v FROM m));
+    SELECT dolt_commit('-Am', 'dst 2d model');
+  "
+
+  # Connect vec1 on dst so VEC1_CONFIG_MODEL = 1 (2-dim) is cached in memory.
+  do_test vtab-backup-$destKind.1.dst-before "
+    dst eval {SELECT rowid FROM t($V2_2, '{k: 1, nprobe: 2}')}
+  " {20}
+
+  # Also open a peer connection on disk destination with cached 2-dim model.
+  if {$destKind eq "file"} {
+    sqlite3 peer backup-vtab-dest.db
+    do_test vtab-backup-$destKind.1b.peer-before "
+      peer eval {SELECT rowid FROM t($V2_2, '{k: 1, nprobe: 2}')}
+    " {20}
+  }
+
+  # Backup src (4-dim model) over dst (2-dim model).
+  sqlite3_backup B dst main src main
+  do_test vtab-backup-$destKind.2.step { B step -1 } SQLITE_DONE
+  do_test vtab-backup-$destKind.3.finish { B finish } SQLITE_OK
+
+  # dst must have disconnected the stale 2-dim vtab and now query the 4-dim model.
+  do_test vtab-backup-$destKind.4.dst-after "
+    list \[dst eval {SELECT rowid FROM t($V4_3, '{k: 1, nprobe: 2}')}\] \
+         \[dst one {PRAGMA integrity_check}\]
+  " {3 ok}
+
+  if {$destKind eq "file"} {
+    do_test vtab-backup-$destKind.5.peer-after "
+      list \[peer eval {SELECT rowid FROM t($V4_4, '{k: 1, nprobe: 2}')}\] \
+           \[peer one {PRAGMA integrity_check}\]
+    " {4 ok}
+    peer close
+  }
+
+  src close
+  dst close
+  forcedelete backup-vtab-src.db backup-vtab-dest.db
+}
+
+# -------------------------------------------------------------------------
+# Issue #5999: doltliteVcScanSwapCheck must detect open CURTYPE_VTAB cursors
+# on main schema virtual tables (FTS5, RTree, vec1), while still allowing
+# VC commands driven from eponymous dolt_* system virtual tables.
+# -------------------------------------------------------------------------
+reset_db
+do_test vtab-scan-swap.1.setup "
+  db eval {
+    CREATE VIRTUAL TABLE f5 USING fts5(body);
+    INSERT INTO f5(rowid, body) VALUES (1, 'alpha one'), (2, 'beta two');
+    CREATE VIRTUAL TABLE rt USING rtree(id, minX, maxX, minY, maxY);
+    INSERT INTO rt VALUES (1, 0, 10, 0, 10), (2, 20, 30, 20, 30);
+    CREATE VIRTUAL TABLE v USING vec1(vector);
+    INSERT INTO v(rowid, vector) VALUES (1, $V4_1), (2, $V4_2);
+    SELECT dolt_commit('-Am', 'base vtabs');
+
+    SELECT dolt_checkout('-b', 'other');
+    INSERT INTO f5(rowid, body) VALUES (3, 'gamma three');
+    INSERT INTO rt VALUES (3, 40, 50, 40, 50);
+    INSERT INTO v(rowid, vector) VALUES (3, $V4_3);
+    SELECT dolt_commit('-Am', 'other branch');
+
+    SELECT dolt_checkout('main');
+  }
+  db one {SELECT active_branch()}
+" {main}
+
+do_test vtab-scan-swap.2.fts5-refused {
+  set rc [catch {db eval {SELECT dolt_checkout('other') FROM f5}} msg]
+  list $rc [string match {*cannot run dolt_checkout while the same statement is reading a table it would replace*} $msg] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT rowid FROM f5 ORDER BY rowid}]
+} {1 1 main {1 2}}
+
+do_test vtab-scan-swap.3.rtree-refused {
+  set rc [catch {db eval {SELECT dolt_checkout('other') FROM rt}} msg]
+  list $rc [string match {*cannot run dolt_checkout while the same statement is reading a table it would replace*} $msg] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT id FROM rt ORDER BY id}]
+} {1 1 main {1 2}}
+
+do_test vtab-scan-swap.4.vec1-refused {
+  set rc [catch {db eval {SELECT dolt_checkout('other') FROM v}} msg]
+  list $rc [string match {*cannot run dolt_checkout while the same statement is reading a table it would replace*} $msg] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT rowid FROM v ORDER BY rowid}]
+} {1 1 main {1 2}}
+
+# Eponymous dolt_* system vtabs must still be allowed to drive VC commands.
+do_execsql_test vtab-scan-swap.5.dolt-status-allowed {
+  CREATE TABLE plain(id INTEGER PRIMARY KEY, x TEXT);
+  INSERT INTO plain VALUES (1, 'dirty');
+  SELECT dolt_add(table_name) FROM dolt_status WHERE table_name='plain';
+  SELECT staged, status FROM dolt_status WHERE table_name='plain';
+  SELECT dolt_reset('--hard');
+} {0 1 {new table} 0}
+
+do_execsql_test vtab-scan-swap.6.dolt-branches-allowed {
+  SELECT dolt_checkout(name) FROM dolt_branches WHERE name='other';
+  SELECT active_branch();
+  SELECT rowid FROM f5 ORDER BY rowid;
+} {0 other 1 2 3}
+
+# -------------------------------------------------------------------------
+# Issue #6007: Peer connection branch-tip moves (dolt_merge, dolt_reset)
+# with identical sqlite_master must reset peer connection schema and
+# disconnect stale connected virtual tables.
+# -------------------------------------------------------------------------
+reset_db
+forcedelete peer-vtab.db
+
+sqlite3 db1 peer-vtab.db
+sqlite3 db2 peer-vtab.db
+
+db1 eval "
+  CREATE VIRTUAL TABLE t USING vec1(vector);
+  CREATE TABLE m(id INTEGER PRIMARY KEY, v BLOB);
+  SELECT dolt_commit('-Am', 'c0 empty vtab');
+
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t(rowid, vector) VALUES
+    (10, $V4_1), (20, $V4_2), (30, $V4_3), (40, $V4_4),
+    (50, $V4_1), (60, $V4_2), (70, $V4_3), (80, $V4_4);
+  INSERT INTO m SELECT 1, vec1_train(vector, '{nbucket: 2, distance: \"l2\"}') FROM t_base;
+  INSERT INTO t(cmd, arg) VALUES ('rebuild', (SELECT v FROM m));
+  SELECT dolt_commit('-Am', 'c2 4d model');
+
+  SELECT dolt_checkout('main');
+  INSERT INTO t(rowid, vector) VALUES
+    (1, $V2_1), (2, $V2_2), (3, $V2_3), (4, $V2_4),
+    (5, $V2_1), (6, $V2_2), (7, $V2_3), (8, $V2_4);
+  INSERT INTO m SELECT 1, vec1_train(vector, '{nbucket: 2, distance: \"l2\"}') FROM t_base;
+  INSERT INTO t(cmd, arg) VALUES ('rebuild', (SELECT v FROM m));
+  SELECT dolt_commit('-Am', 'c1 2d model');
+"
+set c1Hash [db1 one {SELECT dolt_hashof('main')}]
+set c0Hash [db1 one {SELECT dolt_hashof('main~1')}]
+
+# db2 connects vec1 on c1 (2-dim model).
+do_test vtab-peer-tip.1.db2-initial "
+  db2 eval {SELECT rowid FROM t($V2_2, '{k: 1, nprobe: 2}')}
+" {2}
+
+# db1 resets main to feat (4-dim model, identical sqlite_master / schema cookie).
+do_test vtab-peer-tip.2.db1-reset-to-4d {
+  db1 eval {SELECT dolt_reset('--hard', 'feat')}
+} {0}
+
+# db2 reads t: must disconnect stale 2-dim model and use 4-dim model.
+do_test vtab-peer-tip.3.db2-after-reset-4d "
+  list \[db2 eval {SELECT rowid FROM t($V4_3, '{k: 1, nprobe: 2}')}\] \
+       \[db2 one {PRAGMA integrity_check}\]
+" {30 ok}
+
+# db1 resets main back to c1 (2-dim model).
+do_test vtab-peer-tip.4.db1-reset-to-2d {
+  db1 eval "SELECT dolt_reset('--hard', '$c1Hash')"
+} {0}
+
+# db2 reads t: must disconnect stale 4-dim model and use 2-dim model.
+do_test vtab-peer-tip.5.db2-after-reset-2d "
+  list \[db2 eval {SELECT rowid FROM t($V2_1, '{k: 1, nprobe: 2}')}\] \
+       \[db2 one {PRAGMA integrity_check}\]
+" {1 ok}
+
+# db1 resets to c0 and fast-forward merges feat (4-dim model); db2 immediately
+# WRITES to t without reading first (exercises prollyBtreeBeginTrans write path).
+do_test vtab-peer-tip.6.db1-ff-merge {
+  db1 eval "SELECT dolt_reset('--hard', '$c0Hash'); SELECT dolt_merge('feat')"
+  expr {[db1 one {SELECT dolt_hashof('main')}] eq [db1 one {SELECT dolt_hashof('feat')}]}
+} {1}
+
+do_test vtab-peer-tip.7.db2-write-after-merge "
+  db2 eval {INSERT INTO t(rowid, vector) VALUES (90, $V4_4)}
+  list \[db2 eval {SELECT count(*) FROM t_base}\] \
+       \[db2 one {PRAGMA integrity_check}\]
+" {9 ok}
+
+db1 close
+db2 close
+forcedelete peer-vtab.db
+
+finish_test

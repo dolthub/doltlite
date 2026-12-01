@@ -828,6 +828,7 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   if( wrFlag ){
     int bStoreChanged = 0;
     int nSavepointStart = p->nSavepoint;
+    u32 oldReloadGen = pBt->pStore->reloadGen;
     if( p->isDetached || (pBt->btsFlags & BTS_READ_ONLY)
      || (p->db && (p->db->flags & SQLITE_QueryOnly)!=0) ){
       return SQLITE_READONLY;
@@ -942,6 +943,8 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
        || bPeerWrite
        || p->bForceCatalogReload
        || (prollyHashIsEmpty(&p->committedCatalogHash) && p->cat.n>1) ){
+        ProllyHash oldHead = p->headCommit;
+        ProllyHash oldCat = p->committedCatalogHash;
         memset(&loadedCatHash, 0, sizeof(loadedCatHash));
         rc = btreeReloadBranchWorkingStateInto(p, 1, &loadedCatHash);
         if( rc!=SQLITE_OK ){
@@ -955,6 +958,8 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
           p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion;
           btreeBumpExternalDataVersion(p);
         }
+        btreeMaybeResetPeerSchema(p, &oldHead, &oldCat,
+                                  oldReloadGen!=pBt->pStore->reloadGen);
       }
     }
     btreeStoreCommittedFromCurrent(p, 0);

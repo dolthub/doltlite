@@ -185,11 +185,14 @@ int doltliteVcScanSwapCheck(sqlite3 *db, const ProllyHash *catHash){
   if( !pVdbe || db->nDb<=0 || !(pBtree = db->aDb[0].pBt) ) return SQLITE_OK;
   for(i=0; i<pVdbe->nCursor; i++){
     VdbeCursor *pC = pVdbe->apCsr[i];
-    BtCursor *pCur;
-    if( !pC || pC->eCurType!=CURTYPE_BTREE ) continue;
-    pCur = pC->uc.pCursor;
-    if( pCur && pCur->pBt==pBtree->pBt
-     && pCur->eState!=CURSOR_INVALID && pCur->eState!=CURSOR_FAULT ) break;
+    if( !pC ) continue;
+    if( pC->eCurType==CURTYPE_BTREE ){
+      BtCursor *pCur = pC->uc.pCursor;
+      if( pCur && pCur->pBt==pBtree->pBt
+       && pCur->eState!=CURSOR_INVALID && pCur->eState!=CURSOR_FAULT ) break;
+    }else if( pC->eCurType==CURTYPE_VTAB && btreeIsMainSchemaVtabCursor(db, pC) ){
+      break;
+    }
   }
   if( i>=pVdbe->nCursor ) return SQLITE_OK;
   rc = doltliteFlushAndSerializeBtreeCatalog(pBtree, &catData, &nCatData);

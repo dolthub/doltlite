@@ -1636,6 +1636,10 @@ backup_step_done:
     if( rc==SQLITE_OK ) rc = rcClose;
   }
 
+  if( memoryAdopted || replaced ){
+    sqlite3ResetAllSchemasOfConnection(p->pDestDb);
+  }
+
   sqlite3_mutex_leave(p->pDestDb->mutex);
   sqlite3BtreeLeave(p->pSrcBt);
   sqlite3_mutex_leave(p->pSrcDb->mutex);

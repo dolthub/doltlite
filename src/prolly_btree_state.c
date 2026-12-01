@@ -779,9 +779,73 @@ int btreeReadResult(Btree *p, int rc){
   return !found ? SQLITE_BUSY_SNAPSHOT : rc;
 }
 
+static int btreeHasConnectedVtab(Btree *p){
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+  Schema *pSchema = p ? (Schema*)p->pSchema : 0;
+  HashElem *pElem;
+  if( !pSchema ) return 0;
+  for(pElem=sqliteHashFirst(&pSchema->tblHash);
+      pElem; pElem=sqliteHashNext(pElem)){
+    Table *pTab = (Table*)sqliteHashData(pElem);
+    if( pTab && IsVirtual(pTab) && pTab->u.vtab.p!=0 ) return 1;
+  }
+#else
+  (void)p;
+#endif
+  return 0;
+}
+
+void btreeMaybeResetPeerSchema(
+  Btree *p,
+  const ProllyHash *pOldHead,
+  const ProllyHash *pOldCat,
+  int bFullReload
+){
+  int bHeadMoved;
+  int bCatChanged;
+  if( !p || !p->db || p->db->init.busy ) return;
+  if( !btreeHasConnectedVtab(p) ) return;
+  bHeadMoved = pOldHead && !prollyHashIsEmpty(pOldHead)
+            && prollyHashCompare(pOldHead, &p->headCommit)!=0;
+  bCatChanged = pOldCat && !prollyHashIsEmpty(pOldCat)
+            && prollyHashCompare(pOldCat, &p->committedCatalogHash)!=0;
+  if( bFullReload || (bHeadMoved && bCatChanged) ){
+    resetConnectionSchema(p);
+  }
+}
+
+int btreeIsMainSchemaVtabCursor(sqlite3 *db, VdbeCursor *pC){
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+  Schema *pSchema;
+  HashElem *pElem;
+  sqlite3_vtab *pVtab;
+  if( !db || db->nDb<=0 || !pC || pC->eCurType!=CURTYPE_VTAB
+   || !pC->uc.pVCur ){
+    return 0;
+  }
+  pVtab = pC->uc.pVCur->pVtab;
+  pSchema = db->aDb[0].pSchema;
+  if( !pVtab || !pSchema ) return 0;
+  for(pElem=sqliteHashFirst(&pSchema->tblHash);
+      pElem; pElem=sqliteHashNext(pElem)){
+    Table *pTab = (Table*)sqliteHashData(pElem);
+    VTable *pV;
+    if( !pTab || !IsVirtual(pTab) ) continue;
+    for(pV=pTab->u.vtab.p; pV; pV=pV->pNext){
+      if( pV->db==db && pV->pVtab==pVtab ) return 1;
+    }
+  }
+#else
+  (void)db;
+  (void)pC;
+#endif
+  return 0;
+}
+
 int btreeRefreshSharedWorkingState(Btree *p){
   BtShared *pBt;
   ProllyHash loadedCatHash;
+  ProllyHash oldHead, oldCat;
   int rc;
   assert( p!=0 && p->pBt!=0 );
   if( p->isDetached ) return SQLITE_OK;
@@ -791,6 +855,8 @@ int btreeRefreshSharedWorkingState(Btree *p){
    && (p->inTrans!=TRANS_NONE || !btreeWorkingSetMoved(p)) ){
     return SQLITE_OK;
   }
+  oldHead = p->headCommit;
+  oldCat = p->committedCatalogHash;
   memset(&loadedCatHash, 0, sizeof(loadedCatHash));
   rc = btreeReloadBranchWorkingStateInto(p, 1, &loadedCatHash);
   if( rc!=SQLITE_OK ) return rc;
@@ -798,6 +864,7 @@ int btreeRefreshSharedWorkingState(Btree *p){
   p->bCatalogDropped = 0;
   p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion;
   btreeBumpExternalDataVersion(p);
+  btreeMaybeResetPeerSchema(p, &oldHead, &oldCat, 0);
   return SQLITE_OK;
 }
 
@@ -961,19 +1028,25 @@ int btreeRefreshFromDisk(Btree *p){
     }
   }
 
-  memset(&loadedCatHash, 0, sizeof(loadedCatHash));
-  rc = btreeReloadBranchWorkingStateInto(p, 1, &loadedCatHash);
-  if( rc!=SQLITE_OK ){
-    /* The store adopted the change but this session's view did not load.
-    ** The change signal is spent, so leave the version marker behind:
-    ** the next shared-working-state refresh retries the load once the
-    ** failure (OOM, transient IO) clears. */
-    p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
-    return rc;
-  }
+  {
+    ProllyHash oldHead = p->headCommit;
+    ProllyHash oldCat = p->committedCatalogHash;
+    memset(&loadedCatHash, 0, sizeof(loadedCatHash));
+    rc = btreeReloadBranchWorkingStateInto(p, 1, &loadedCatHash);
+    if( rc!=SQLITE_OK ){
+      /* The store adopted the change but this session's view did not load.
+      ** The change signal is spent, so leave the version marker behind:
+      ** the next shared-working-state refresh retries the load once the
+      ** failure (OOM, transient IO) clears. */
+      p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
+      return rc;
+    }
 
-  btreeStoreCommittedFromCurrent(p, &loadedCatHash);
-  btreeMarkWorkingStateChanged(p, 0);
+    btreeStoreCommittedFromCurrent(p, &loadedCatHash);
+    btreeMarkWorkingStateChanged(p, 0);
+    btreeMaybeResetPeerSchema(p, &oldHead, &oldCat,
+                              oldReloadGen!=pBt->pStore->reloadGen);
+  }
 
   return SQLITE_OK;
 }
