@@ -105,4 +105,116 @@ do_test row-conflict-still-reported {
                           "$STORED ; UPDATE t SET a=12 WHERE id=1"] 0 34
 } {cannot merge: conflicts detected, a}
 
+# Empty ancestor table: theirs adds a STORED generated column (root stays
+# empty) while ours inserts rows. Merged rows must compute the STORED column.
+reset_db
+do_execsql_test empty-table-theirs-stored-1.0 {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c INT);
+  SELECT dolt_commit('-Am','base') IS NOT NULL;
+  SELECT dolt_branch('br');
+  INSERT INTO t VALUES (1,10,1),(2,20,2);
+  SELECT dolt_commit('-Am','ours') IS NOT NULL;
+  SELECT dolt_checkout('br');
+  CREATE TABLE t9(id INTEGER PRIMARY KEY, a INT, c INT,
+                  s INT GENERATED ALWAYS AS (a+c) STORED);
+  DROP TABLE t;
+  ALTER TABLE t9 RENAME TO t;
+  SELECT dolt_commit('-Am','theirs') IS NOT NULL;
+  SELECT dolt_checkout('main');
+  SELECT dolt_merge('br') IS NOT NULL;
+  SELECT id, a, c, s FROM t ORDER BY id;
+  SELECT count(*) FROM t WHERE s IS NOT a+c;
+  PRAGMA integrity_check;
+} {1 0 1 0 1 0 1 1 10 1 11 2 20 2 22 0 ok}
+
+do_test empty-table-theirs-stored-reopen {
+  db close
+  sqlite3 db test.db
+  db eval {
+    SELECT id, a, c, s FROM t ORDER BY id;
+    PRAGMA integrity_check;
+  }
+} {1 10 1 11 2 20 2 22 ok}
+
+# Conflicted rows after one branch adds a STORED generated column must hold
+# the computed STORED value in dolt_conflicts_<t>, in the working table, and
+# after dolt_conflicts_resolve('--ours' / '--theirs').
+foreach resolve_mode {--ours --theirs} {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c INT);
+    INSERT INTO t VALUES (1,10,1);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('br');
+    UPDATE t SET a=20 WHERE id=1;
+    SELECT dolt_commit('-Am','ours');
+    SELECT dolt_checkout('br');
+    CREATE TABLE t9(id INTEGER PRIMARY KEY, a INT, c INT,
+                    s INT GENERATED ALWAYS AS (a+c) STORED);
+    INSERT INTO t9(id,a,c) SELECT id,a,c FROM t;
+    DROP TABLE t;
+    ALTER TABLE t9 RENAME TO t;
+    UPDATE t SET a=30 WHERE id=1;
+    SELECT dolt_commit('-Am','theirs');
+    SELECT dolt_checkout('main');
+    BEGIN;
+  }
+  do_test stored-conflict-$resolve_mode-merge {
+    set rc [catch {db eval {SELECT dolt_merge('br')}} msg]
+    list $rc [string match {*conflict*} $msg]
+  } {1 1}
+  do_execsql_test stored-conflict-$resolve_mode-inspect {
+    SELECT base_a, base_s, our_a, our_s, their_a, their_s FROM dolt_conflicts_t;
+    SELECT id, a, c, s FROM t;
+    PRAGMA integrity_check;
+  } {10 11 20 21 30 31 1 20 1 21 ok}
+  set want [expr {$resolve_mode eq "--ours" ? {1 20 1 21} : {1 30 1 31}}]
+  do_execsql_test stored-conflict-$resolve_mode-resolve "
+    SELECT dolt_conflicts_resolve('$resolve_mode', 't');
+    SELECT id, a, c, s FROM t;
+    SELECT count(*) FROM t WHERE s IS NOT a+c;
+    PRAGMA integrity_check;
+    COMMIT;
+  " [concat 0 $want 0 ok]
+  do_test stored-conflict-$resolve_mode-reopen {
+    db close
+    sqlite3 db test.db
+    db eval {
+      SELECT id, a, c, s FROM t;
+      PRAGMA integrity_check;
+    }
+  } [concat $want ok]
+}
+
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c INT);
+  INSERT INTO t VALUES (1,10,1);
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_branch('br');
+  CREATE TABLE t9(id INTEGER PRIMARY KEY, a INT, c INT,
+                  s INT GENERATED ALWAYS AS (a+c) STORED);
+  INSERT INTO t9(id,a,c) SELECT id,a,c FROM t;
+  DROP TABLE t;
+  ALTER TABLE t9 RENAME TO t;
+  UPDATE t SET a=20 WHERE id=1;
+  SELECT dolt_commit('-Am','ours');
+  SELECT dolt_checkout('br');
+  UPDATE t SET a=30 WHERE id=1;
+  SELECT dolt_commit('-Am','theirs');
+  SELECT dolt_checkout('main');
+  BEGIN;
+}
+do_test stored-conflict-ours-added-merge {
+  set rc [catch {db eval {SELECT dolt_merge('br')}} msg]
+  list $rc [string match {*conflict*} $msg]
+} {1 1}
+do_execsql_test stored-conflict-ours-added-inspect {
+  SELECT base_a, base_s, our_a, our_s, their_a, their_s FROM dolt_conflicts_t;
+  SELECT dolt_conflicts_resolve('--ours', 't');
+  SELECT id, a, c, s FROM t;
+  PRAGMA integrity_check;
+  COMMIT;
+} {10 11 20 21 30 31 0 1 20 1 21 ok}
+
 finish_test

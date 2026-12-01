@@ -80,4 +80,78 @@ do_execsql_test adopt-1.0 {
   PRAGMA integrity_check;
 } {1 0 1 0 1 0 1 view 1 ok}
 
+# Table/view replacement must drop triggers incompatible with the surviving
+# target kind (BEFORE/AFTER on a view or INSTEAD OF on a table), and drops
+# must also drop triggers whose name matches their target table or view.
+foreach {case base left right expect_type} {
+  tbl-to-view-ours-trig
+    {CREATE TABLE t(id INTEGER PRIMARY KEY, a INT); CREATE TABLE log(x INT);}
+    {CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END;}
+    {DROP TABLE t; CREATE VIEW t AS SELECT 1 AS id;}
+    view
+  tbl-to-view-theirs-trig
+    {CREATE TABLE t(id INTEGER PRIMARY KEY, a INT); CREATE TABLE log(x INT);}
+    {DROP TABLE t; CREATE VIEW t AS SELECT 1 AS id;}
+    {CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END;}
+    view
+  view-to-tbl-ours-trig
+    {CREATE VIEW t AS SELECT 1 AS id; CREATE TABLE log(x INT);}
+    {CREATE TRIGGER tr INSTEAD OF INSERT ON t BEGIN INSERT INTO log VALUES(new.id); END;}
+    {DROP VIEW t; CREATE TABLE t(id INTEGER PRIMARY KEY);}
+    table
+  view-to-tbl-theirs-trig
+    {CREATE VIEW t AS SELECT 1 AS id; CREATE TABLE log(x INT);}
+    {DROP VIEW t; CREATE TABLE t(id INTEGER PRIMARY KEY);}
+    {CREATE TRIGGER tr INSTEAD OF INSERT ON t BEGIN INSERT INTO log VALUES(new.id); END;}
+    table
+  same-name-drop-ours
+    {CREATE TABLE t(id INTEGER PRIMARY KEY, a INT); CREATE TABLE log(x INT);}
+    {DROP TABLE t;}
+    {CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END;}
+    {}
+  same-name-drop-theirs
+    {CREATE TABLE t(id INTEGER PRIMARY KEY, a INT); CREATE TABLE log(x INT);}
+    {CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END;}
+    {DROP TABLE t;}
+    {}
+  same-name-view-drop-ours
+    {CREATE VIEW t AS SELECT 1 AS id; CREATE TABLE log(x INT);}
+    {DROP VIEW t;}
+    {CREATE TRIGGER t INSTEAD OF INSERT ON t BEGIN INSERT INTO log VALUES(new.id); END;}
+    {}
+} {
+  reset_db
+  do_test trigger-$case-merge {
+    db eval $base
+    db eval {
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('br');
+    }
+    db eval $left
+    db eval {
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('br');
+    }
+    db eval $right
+    db eval {
+      SELECT dolt_commit('-Am','theirs');
+      SELECT dolt_checkout('main');
+    }
+    set rc [catch {db eval {SELECT length(dolt_merge('br'))>0}} res]
+    list $rc $res \
+      [db eval {SELECT type FROM sqlite_master WHERE name='t'}] \
+      [db eval {SELECT count(*) FROM sqlite_master WHERE type='trigger'}] \
+      [db eval {PRAGMA integrity_check}]
+  } [list 0 1 $expect_type 0 ok]
+
+  do_test trigger-$case-reopen {
+    db close
+    sqlite3 db test.db
+    list \
+      [db eval {SELECT type FROM sqlite_master WHERE name='t'}] \
+      [db eval {SELECT count(*) FROM sqlite_master WHERE type='trigger'}] \
+      [db eval {PRAGMA integrity_check}]
+  } [list $expect_type 0 ok]
+}
+
 finish_test

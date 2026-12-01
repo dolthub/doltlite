@@ -1152,10 +1152,6 @@ static int uniqueWalkTable(
     if( !zIdxRaw ) continue;
 
     zOrigin = (const char*)sqlite3_column_text(pIdxList, 3);
-    /* A clustered key is the table tree; a rowid table's key (one named
-    ** rowid cannot be clustered) is a separate index that can collide. */
-    if( zOrigin && strcmp(zOrigin, "pk")==0 && !hasRowid ) continue;
-
     zIdx = sqlite3_mprintf("%s", zIdxRaw);
     if( !zIdx ){
       rc = SQLITE_NOMEM;
@@ -1166,6 +1162,13 @@ static int uniqueWalkTable(
       sqlite3_free(zIdx);
       rc = SQLITE_CORRUPT;
       break;
+    }
+    /* A BINARY clustered key is unique by sortkey bytes; non-BINARY collations
+    ** (e.g. NOCASE with embedded NUL) can collapse distinct sortkeys. */
+    if( zOrigin && strcmp(zOrigin, "pk")==0 && !hasRowid
+     && !doltliteIndexHasNonBinaryCollation(pIdx) ){
+      sqlite3_free(zIdx);
+      continue;
     }
 
     pColList = sqlite3_str_new(0);

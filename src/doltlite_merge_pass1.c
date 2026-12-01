@@ -1199,7 +1199,13 @@ static int mergePass1BothSides(
     rc = mergePass1RelayoutOneSidedSchema(c, zName, 0, &c->aOurs[iOurs],
         ancEntry, theirsEntry, &oursAdj.root, &ancNormRoot, &bRelaid);
     if( rc!=SQLITE_OK ) return rc;
-    if( bRelaid ) pMergeOurs = &oursAdj;
+    if( bRelaid ){
+      pMergeOurs = &oursAdj;
+      ancAdj = *ancEntry;
+      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
+      pMergeAnc = &ancAdj;
+      pMergeTheirsRoot = &ancAdj.root;
+    }
   }
 
   /* Both index roots moved though at most one side changed the table's
@@ -1225,7 +1231,10 @@ static int mergePass1BothSides(
   }
 
   /* Identical schemas still merge when a NULL add left the data root unchanged. */
-  if( bDualAddColMerge || (oursChanged && theirsChanged)
+  if( bDualAddColMerge
+   || (oursChanged && theirsChanged)
+   || (zName && theirSchemaChanged
+       && prollyHashCompare(&c->aOurs[iOurs].root, &ancEntry->root)!=0)
    || (ourSchemaChanged && theirSchemaChanged &&
        !prollyHashCompare(&c->aOurs[iOurs].schemaHash, &theirsEntry->schemaHash)) ){
     return mergePass1MergeTableData(

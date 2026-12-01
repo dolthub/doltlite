@@ -576,16 +576,21 @@ int mergeTriggerTargetSurvives(
   SchemaEntry *aOursSchema, int nOursSchema,
   SchemaEntry *aTheirsSchema, int nTheirsSchema,
   MergeConflictTable *aConflictTables, int nConflictTables,
-  const char *zTblName
+  const char *zTblName,
+  const char *zTriggerSql
 ){
   SchemaEntry *pTarget;
+  int bInsteadOf;
   int i;
   if( !zTblName ) return 0;
+  bInsteadOf = mergeTriggerIsInsteadOf(zTriggerSql);
   for(i=0; i<nMerged; i++){
-    if( aMerged[i].zName && sqlite3_stricmp(aMerged[i].zName, zTblName)==0 ){
-      return 1;
+    if( aMerged[i].iTable>1 && aMerged[i].zName
+     && sqlite3_stricmp(aMerged[i].zName, zTblName)==0 ){
+      return !bInsteadOf;
     }
   }
+  if( !bInsteadOf ) return 0;
   pTarget = mergedSchemaChoice(0, aAncSchema, nAncSchema,
                                aOursSchema, nOursSchema,
                                aTheirsSchema, nTheirsSchema,
@@ -628,13 +633,12 @@ static int appendMergedAuxSchemaRow(
   ** resolved lazily and stay, matching how a plain DROP TABLE leaves them. */
   if( strcmp(pSe->zType, "trigger")==0
    && pSe->zTblName
-   && sqlite3_stricmp(pSe->zTblName, pSe->zName)!=0
    && !mergeTriggerTargetSurvives(aMerged, nMerged,
                                   aAncSchema, nAncSchema,
                                   aOursSchema, nOursSchema,
                                   aTheirsSchema, nTheirsSchema,
                                   aConflictTables, nConflictTables,
-                                  pSe->zTblName) ){
+                                  pSe->zTblName, pSe->zSql) ){
     return SQLITE_OK;
   }
 
@@ -1677,9 +1681,10 @@ mapped:
       if( aMem[k].eType!=SQLITE_NULL && k+1>nEmit ) nEmit = k+1;
     }
 
-    /* A PK-covering row stores an empty record; once a filled default
-    ** makes the record non-empty its key columns must be spelled out too. */
-    if( nEmit>0 && nVal==0 && sideCiInit ){
+    /* A PK-covering row stores an empty record; once a filled default or
+    ** synthetic ancestor gap makes the record non-empty its key columns
+    ** must be spelled out too. */
+    if( (nEmit>0 || bAncestorGap) && nVal==0 && sideCiInit ){
       int nKeyRec = 0;
       rc = doltliteRecordFromClusteredKeyCols(db, &sideCi, pKey, nKey,
                                               &pKeyRec, &nKeyRec);
@@ -1715,17 +1720,17 @@ mapped:
 
     /* A field before the last emitted one is stored, not omitted: a slot
     ** this row never supplied must hold the default a reader would see. */
-    for(k=0; k<nOurs && k<oursDefaults.nCol; k++){
-      int tgt = aMergedRecord[k];
-      if( tgt<0 || tgt>=nEmit || aSupplied[tgt] ) continue;
-      if( aMem[tgt].eType!=SQLITE_NULL ) continue;
-      aMem[tgt] = oursDefaults.aVal[k];
+    k = bAncestorGap ? nMergedRecord : nEmit;
+    for(j=0; j<nOurs && j<oursDefaults.nCol; j++){
+      int tgt = aMergedRecord[j];
+      if( tgt<0 || tgt>=k || aSupplied[tgt] || aMem[tgt].eType!=SQLITE_NULL ){
+        continue;
+      }
+      aMem[tgt] = oursDefaults.aVal[j];
     }
     for(j=0; j<nTheirs; j++){
-      int tgt;
-      if( aMap[j]<0 || j>=theirsDefaults.nCol ) continue;
-      tgt = aMergedRecord[aMap[j]];
-      if( tgt<0 || tgt>=nEmit || aSupplied[tgt] ) continue;
+      int tgt = (aMap[j]>=0 && j<theirsDefaults.nCol) ? aMergedRecord[aMap[j]] : -1;
+      if( tgt<0 || tgt>=k || aSupplied[tgt] ) continue;
       aMem[tgt] = theirsDefaults.aVal[j];
     }
 

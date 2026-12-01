@@ -70,4 +70,46 @@ foreach {tag pk} {text VARCHAR(20) int INT} {
   } {1 1 1 ok}
 }
 
+# WITHOUT ROWID ancestor row with nVal==0 (all non-PK columns NULL) plus
+# bAncestorGap (both branches add a NOT NULL column with no default) must
+# still decode its PK columns so base_<pk> is not NULL in dolt_conflicts_<t>.
+foreach {tag pk_ddl pk_suffix pk_cols pk_ins sel_base} {
+  single    {k TEXT PRIMARY KEY, v INT} {}
+            {k, v} {'k1', NULL} {base_k, our_k, their_k}
+  composite {k1 TEXT, k2 INT, v INT} {, PRIMARY KEY(k1, k2)}
+            {k1, k2, v} {'k1', 7, NULL} {base_k1, base_k2, our_k1, our_k2, their_k1, their_k2}
+} {
+  reset_db
+  execsql "CREATE TABLE t($pk_ddl$pk_suffix) WITHOUT ROWID"
+  execsql "INSERT INTO t VALUES ($pk_ins)"
+  execsql {
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('br');
+  }
+  execsql "CREATE TABLE t2($pk_ddl, c INT NOT NULL$pk_suffix) WITHOUT ROWID"
+  execsql "INSERT INTO t2 SELECT $pk_cols, 10 FROM t"
+  execsql {
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+    SELECT dolt_commit('-Am','ours');
+    SELECT dolt_checkout('br');
+  }
+  execsql "CREATE TABLE t2($pk_ddl, c INT NOT NULL$pk_suffix) WITHOUT ROWID"
+  execsql "INSERT INTO t2 SELECT $pk_cols, 20 FROM t"
+  execsql {
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+    SELECT dolt_commit('-Am','theirs');
+    SELECT dolt_checkout('main');
+    BEGIN;
+  }
+  set want_pk [expr {$tag eq "single" ? {k1 k1 k1} : {k1 7 k1 7 k1 7}}]
+  do_test key-only-ancestor-gap-$tag {
+    set res [catchsql {SELECT dolt_merge('br')}]
+    set conflict [execsql "SELECT $sel_base, our_c, their_c FROM dolt_conflicts_t"]
+    execsql {ROLLBACK}
+    list [lindex $res 0] $conflict
+  } [list 1 [concat $want_pk 10 20]]
+}
+
 finish_test

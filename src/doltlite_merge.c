@@ -6,6 +6,39 @@
 ** reads added columns at the right ordinal. Missing fields take declared
 ** defaults; encoded NULLs stay NULL. */
 
+static int mergeNextSqlTok(const unsigned char **pz, int *pType){
+  int n;
+  while( **pz ){
+    n = sqlite3GetToken(*pz, pType);
+    if( n<=0 || *pType==TK_ILLEGAL ) return 0;
+    *pz += n;
+    if( *pType!=TK_SPACE && *pType!=TK_COMMENT ) return 1;
+  }
+  return 0;
+}
+
+int mergeTriggerIsInsteadOf(const char *zSql){
+  const unsigned char *z = (const unsigned char*)zSql;
+  int tt = 0;
+  if( !z ) return 0;
+  if( !mergeNextSqlTok(&z, &tt) || tt!=TK_CREATE ) return 0;
+  if( !mergeNextSqlTok(&z, &tt) ) return 0;
+  if( tt==TK_TEMP && !mergeNextSqlTok(&z, &tt) ) return 0;
+  if( tt!=TK_TRIGGER ) return 0;
+  if( !mergeNextSqlTok(&z, &tt) ) return 0;
+  if( tt==TK_IF ){
+    if( !mergeNextSqlTok(&z, &tt) || tt!=TK_NOT ) return 0;
+    if( !mergeNextSqlTok(&z, &tt) || tt!=TK_EXISTS ) return 0;
+    if( !mergeNextSqlTok(&z, &tt) ) return 0;
+  }
+  if( !mergeNextSqlTok(&z, &tt) ) return 0;
+  if( tt==TK_DOT ){
+    if( !mergeNextSqlTok(&z, &tt) ) return 0;
+    if( !mergeNextSqlTok(&z, &tt) ) return 0;
+  }
+  return tt==TK_INSTEAD;
+}
+
 static int serializeMergedCatalog(
   sqlite3 *db,
   struct TableEntry *aMerged,
@@ -1557,13 +1590,12 @@ int doltliteMergeCatalogs(
         /* Triggers follow their target table or view. */
         if( pT->zType && strcmp(pT->zType, "trigger")==0
          && pT->zTblName && pT->zName
-         && sqlite3_stricmp(pT->zTblName, pT->zName)!=0
          && !mergeTriggerTargetSurvives(aMerged, nMerged,
                                         aAncSchema, nAncSchema,
                                         aOursSchema, nOursSchema,
                                         aTheirsSchema, nTheirsSchema,
                                         aConflictTables, nConflictTables,
-                                        pT->zTblName) ){
+                                        pT->zTblName, pT->zSql) ){
           continue;
         }
         aKept[nFallback++] = *pT;

@@ -1358,6 +1358,17 @@ int doltliteDetectConstraintViolationsInTxn(
   return vrc;
 }
 
+int doltliteIndexHasNonBinaryCollation(const Index *pIdx){
+  int i;
+  if( !pIdx || !pIdx->azColl ) return 0;
+  for(i=0; i<pIdx->nKeyCol; i++){
+    if( pIdx->azColl[i] && sqlite3_stricmp(pIdx->azColl[i], "BINARY")!=0 ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int schemaNeedsConstraintDetection(sqlite3 *db, int *pNeeds){
   HashElem *e;
   *pNeeds = 0;
@@ -1391,7 +1402,8 @@ static int schemaNeedsConstraintDetection(sqlite3 *db, int *pNeeds){
     }
     for(pIdx=p->pIndex; pIdx; pIdx=pIdx->pNext){
       if( IsUniqueIndex(pIdx)
-       && (HasRowid(p) || !IsPrimaryKeyIndex(pIdx)) ){
+       && (HasRowid(p) || !IsPrimaryKeyIndex(pIdx)
+        || doltliteIndexHasNonBinaryCollation(pIdx)) ){
         *pNeeds = 1;
         return SQLITE_OK;
       }

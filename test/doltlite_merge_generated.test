@@ -283,4 +283,50 @@ foreach kind {unique evaluation} {
   } {1 1}
 }
 
+# Changing a VIRTUAL generated column's expression on theirs while index SQL
+# stays identical must rebuild the secondary index rather than patching it.
+foreach theirs_writes {0 1} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT,
+                   g INT GENERATED ALWAYS AS (a*2) VIRTUAL);
+    CREATE INDEX idx_g ON t(g);
+    CREATE INDEX idx_g_expr ON t(g + 1);
+    INSERT INTO t(id, a) VALUES (1, 10), (2, 20);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('feature');
+    INSERT INTO t(id, a) VALUES (3, 30);
+    SELECT dolt_commit('-Am','ours');
+    SELECT dolt_checkout('feature');
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, a INT,
+                    g INT GENERATED ALWAYS AS (a*3) VIRTUAL);
+    INSERT INTO t2(id, a) SELECT id, a FROM t;
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+    CREATE INDEX idx_g ON t(g);
+    CREATE INDEX idx_g_expr ON t(g + 1);
+  }
+  if {$theirs_writes} {
+    execsql {INSERT INTO t(id, a) VALUES (4, 40)}
+  }
+  execsql {
+    SELECT dolt_commit('-Am','theirs');
+    SELECT dolt_checkout('main');
+  }
+  set want [expr {$theirs_writes ? {1 30 2 60 3 90 4 120} : {1 30 2 60 3 90}}]
+  set name "doltlite_merge_generated-virtual-expr-change-$theirs_writes"
+  do_execsql_test $name.1 {
+    SELECT length(dolt_merge('feature'))>0;
+    SELECT id, g FROM t INDEXED BY idx_g ORDER BY g;
+    SELECT id, g FROM t INDEXED BY idx_g_expr ORDER BY g + 1;
+    PRAGMA integrity_check;
+  } [concat 1 $want $want ok]
+  db close
+  sqlite3 db test.db
+  do_execsql_test $name.2 {
+    SELECT id, g FROM t INDEXED BY idx_g ORDER BY g;
+    PRAGMA integrity_check;
+  } [concat $want ok]
+}
+
 finish_test

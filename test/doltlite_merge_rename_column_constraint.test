@@ -56,4 +56,70 @@ foreach {layout key suffix} {
   }
 }
 
+# One branch renames a -> x and adds GENERATED / CHECK columns referencing x,
+# while the other renames b -> y. RENAME COLUMN must run before ADD COLUMN.
+foreach direction {forward reverse} {
+  foreach kind {virtual stored check} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+      INSERT INTO t VALUES (1, 10, 20);
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('br');
+      ALTER TABLE t RENAME COLUMN b TO y;
+      INSERT INTO t VALUES (2, 30, 40);
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('br');
+    }
+    if {$kind eq "virtual"} {
+      execsql {
+        ALTER TABLE t RENAME COLUMN a TO x;
+        ALTER TABLE t ADD COLUMN g INT GENERATED ALWAYS AS (x * 2) VIRTUAL;
+        INSERT INTO t(id, x, b) VALUES (3, 50, 60);
+      }
+      set expected {1 10 20 20 2 30 40 60 3 50 60 100 ok}
+    } elseif {$kind eq "stored"} {
+      execsql {
+        CREATE TABLE t2(id INTEGER PRIMARY KEY, x INT, b INT,
+                        g INT GENERATED ALWAYS AS (x * 2) STORED);
+        INSERT INTO t2(id, x, b) SELECT id, a, b FROM t;
+        DROP TABLE t;
+        ALTER TABLE t2 RENAME TO t;
+        INSERT INTO t(id, x, b) VALUES (3, 50, 60);
+      }
+      set expected {1 10 20 20 2 30 40 60 3 50 60 100 ok}
+    } else {
+      execsql {
+        ALTER TABLE t RENAME COLUMN a TO x;
+        ALTER TABLE t ADD COLUMN g INT DEFAULT 1 CHECK (x > 0);
+        INSERT INTO t(id, x, b, g) VALUES (3, 50, 60, 7);
+      }
+      set expected {1 10 20 1 2 30 40 1 3 50 60 7 ok}
+    }
+    execsql {SELECT dolt_commit('-Am','theirs')}
+    if {$direction eq "forward"} {
+      execsql {SELECT dolt_checkout('main')}
+      set target br
+      set reopen [file normalize test.db]
+    } else {
+      set target main
+      set reopen "[file normalize test.db]/br"
+    }
+    set prefix rename-and-add-$kind-$direction
+    do_test $prefix.merge {
+      lindex [catchsql "SELECT dolt_merge('$target')"] 0
+    } 0
+    do_execsql_test $prefix.rows {
+      SELECT id, x, y, g FROM t ORDER BY id;
+      PRAGMA integrity_check;
+    } $expected
+    db close
+    sqlite3 db $reopen
+    do_execsql_test $prefix.reopen {
+      SELECT id, x, y, g FROM t ORDER BY id;
+      PRAGMA integrity_check;
+    } $expected
+  }
+}
+
 finish_test

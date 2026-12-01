@@ -104,4 +104,63 @@ foreach keymode {integer clustered without-rowid composite} {
   }
 }
 
+# Clustered / WITHOUT ROWID primary keys with COLLATE NOCASE and embedded NUL
+# compare equal in SQLite ('a\0X' == 'a\0Y') despite distinct sortkeys. A
+# 3-way merge must detect the duplicate primary keys instead of committing them.
+foreach {shape ddl} {
+  without-rowid {CREATE TABLE t(k TEXT COLLATE NOCASE PRIMARY KEY, v INT) WITHOUT ROWID}
+  clustered     {CREATE TABLE t(k TEXT COLLATE NOCASE PRIMARY KEY, v INT)}
+  composite     {CREATE TABLE t(a INT, k TEXT COLLATE NOCASE, v INT, PRIMARY KEY(a, k)) WITHOUT ROWID}
+} {
+  reset_db
+  execsql $ddl
+  execsql {
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('br');
+  }
+  if {$shape eq "composite"} {
+    execsql {
+      INSERT INTO t VALUES (1, 'a'||char(0)||'X', 1);
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('br');
+      INSERT INTO t VALUES (1, 'a'||char(0)||'Y', 2);
+      SELECT dolt_commit('-Am','theirs');
+      SELECT dolt_checkout('main');
+    }
+  } else {
+    execsql {
+      INSERT INTO t VALUES ('a'||char(0)||'X', 1);
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('br');
+      INSERT INTO t VALUES ('a'||char(0)||'Y', 2);
+      SELECT dolt_commit('-Am','theirs');
+      SELECT dolt_checkout('main');
+    }
+  }
+  do_test nocase-nul-pk-$shape-autocommit {
+    set res [catchsql {SELECT dolt_merge('br')}]
+    list [lindex $res 0] \
+         [string match {*constraint violation*} [lindex $res 1]] \
+         [execsql {SELECT count(*) FROM t}]
+  } {1 1 1}
+
+  do_test nocase-nul-pk-$shape-in-txn {
+    execsql {BEGIN}
+    set res [catchsql {SELECT dolt_merge('br')}]
+    set summary [execsql {SELECT "table", num_violations FROM dolt_constraint_violations}]
+    set rows [execsql {SELECT violation_type, hex(k), v FROM dolt_constraint_violations_t ORDER BY v}]
+    execsql {DELETE FROM dolt_constraint_violations_t}
+    set verified [execsql {SELECT dolt_verify_constraints('--all')}]
+    set rescan [execsql {SELECT num_violations FROM dolt_constraint_violations}]
+    execsql {
+      DELETE FROM t WHERE v = 2;
+      DELETE FROM dolt_constraint_violations_t;
+    }
+    set clean [execsql {SELECT dolt_verify_constraints('--all')}]
+    execsql {COMMIT}
+    list [lindex $res 0] $summary $rows $verified $rescan $clean \
+         [execsql {SELECT hex(k), v FROM t}] [execsql {PRAGMA integrity_check}]
+  } {1 {t 2} {{unique index} 610058 1 {unique index} 610059 2} 1 2 0 {610058 1} ok}
+}
+
 finish_test

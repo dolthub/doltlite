@@ -1880,6 +1880,7 @@ int doltliteDetectMergeFkViolations(sqlite3 *db, const ProllyHash *pAncCatHash,
                                     char **pzErrMsg, int *pnFound,
                                     const char **azTables, int nTables,
                                     int bAllowMissingParent);
+int doltliteIndexHasNonBinaryCollation(const Index *pIdx);
 int doltliteDetectMergeUniqueViolations(sqlite3 *db, const ProllyHash *pAncCatHash,
                                         char **pzErrMsg, int *pnFound,
                                         const char **azTables, int nTables);
