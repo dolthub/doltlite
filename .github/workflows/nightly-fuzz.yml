@@ -1,7 +1,7 @@
 name: Nightly fuzz
 
 # Runs the on-disk-format libFuzzer harnesses for hours each night — far
-# longer than the 1-minute per-PR smoke run — to actually explore the input
+# longer than the 30-second per-PR smoke run — to actually explore the input
 # space. Silent when clean; on a crash it uploads the reproducers and
 # opens/updates a per-target `fuzz-crash-<target>` issue via the shared
 # report-failure-issue action (GitHub then emails repo watchers).

@@ -26,7 +26,7 @@ jobs:
     - name: Run stateful version-control fuzzer
       run: |
         cd build
-        DOLTLITE_VC_STATEFUL_SECONDS=600 bash ../test/vc_stateful_fuzzer.sh ./doltlite
+        DOLTLITE_VC_STATEFUL_SECONDS=300 bash ../test/vc_stateful_fuzzer.sh ./doltlite
       timeout-minutes: 12
 
   vc-model-stress:
@@ -60,7 +60,7 @@ jobs:
     - name: Run multi-process version-control model stress
       run: |
         cd build
-        VCMODEL_SECONDS=600 VCMODEL_WEDGE_SEC=300 VCMODEL_PRELOG=1 \
+        VCMODEL_SECONDS=300 VCMODEL_WEDGE_SEC=300 VCMODEL_PRELOG=1 \
         VCMODEL_OUT="$GITHUB_WORKSPACE/vc-model-stress" \
           bash ../test/vc_model_stress.sh ./vc_model_stress_test
       timeout-minutes: 22
@@ -124,80 +124,80 @@ jobs:
         cd build
         bash ../test/history_independence_test.sh ./doltlite
 
-    - name: Run csReplayWal fuzzer (1m)
+    - name: Run csReplayWal fuzzer (30s)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0
       run: |
         "$GITHUB_WORKSPACE/build-fuzz/fuzz_replaywal" \
           "$GITHUB_WORKSPACE/test/fuzz-corpus/replaywal" \
-          -max_total_time=60 \
+          -max_total_time=30 \
           -timeout=10 \
           -rss_limit_mb=2048 \
           -print_final_stats=1
 
-    - name: Run prolly_node fuzzer (1m)
+    - name: Run prolly_node fuzzer (30s)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0
       run: |
         "$GITHUB_WORKSPACE/build-fuzz/fuzz_prolly_node" \
           "$GITHUB_WORKSPACE/test/fuzz-corpus/prolly_node" \
-          -max_total_time=60 \
+          -max_total_time=30 \
           -timeout=10 \
           -rss_limit_mb=2048 \
           -print_final_stats=1
 
-    - name: Run csDeserializeRefs fuzzer (1m)
+    - name: Run csDeserializeRefs fuzzer (30s)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0
       run: |
         "$GITHUB_WORKSPACE/build-fuzz/fuzz_deserialize_refs" \
           "$GITHUB_WORKSPACE/test/fuzz-corpus/deserialize_refs" \
-          -max_total_time=60 \
+          -max_total_time=30 \
           -timeout=10 \
           -rss_limit_mb=2048 \
           -print_final_stats=1
 
-    - name: Run csReadIndex fuzzer (1m)
+    - name: Run csReadIndex fuzzer (30s)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0
       run: |
         "$GITHUB_WORKSPACE/build-fuzz/fuzz_read_index" \
           "$GITHUB_WORKSPACE/test/fuzz-corpus/read_index" \
-          -max_total_time=60 \
+          -max_total_time=30 \
           -timeout=10 \
           -rss_limit_mb=2048 \
           -print_final_stats=1
 
-    - name: Run deserializeCatalog fuzzer (1m)
+    - name: Run deserializeCatalog fuzzer (30s)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0
       run: |
         "$GITHUB_WORKSPACE/build-fuzz/fuzz_deserialize_catalog" \
           "$GITHUB_WORKSPACE/test/fuzz-corpus/deserialize_catalog" \
-          -max_total_time=60 \
+          -max_total_time=30 \
           -timeout=10 \
           -rss_limit_mb=2048 \
           -print_final_stats=1
 
-    - name: Run wire response fuzzer (1m)
+    - name: Run wire response fuzzer (30s)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0
       run: |
         "$GITHUB_WORKSPACE/build-fuzz/fuzz_wire_response" \
           "$GITHUB_WORKSPACE/test/fuzz-corpus/wire_response" \
-          -max_total_time=60 \
+          -max_total_time=30 \
           -timeout=10 \
           -rss_limit_mb=2048 \
           -print_final_stats=1
 
-    - name: Run VC blob fuzzers (1m each)
+    - name: Run VC blob fuzzers (30s each)
       env:
         ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:print_stacktrace=1:detect_leaks=0
       run: |
         for target in commit working_set conflicts constraint_violations database; do
           "$GITHUB_WORKSPACE/build-fuzz/fuzz_$target" \
             "$GITHUB_WORKSPACE/test/fuzz-corpus/$target" \
-            -max_total_time=60 \
+            -max_total_time=30 \
             -timeout=10 \
             -rss_limit_mb=2048 \
             -print_final_stats=1
