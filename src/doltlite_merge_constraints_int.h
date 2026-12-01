@@ -47,6 +47,7 @@ int catalogTableSchemaMatches(
 int mergeConstraintPrepareNoStrict(
   sqlite3 *db,
   const char *zTable1,
+  const char *zSchema2,
   const char *zTable2,
   const char *zSql,
   int bStoredSql,

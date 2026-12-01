@@ -92,7 +92,8 @@ int doltliteCreateShieldedFunc(
 struct DoltliteNonlocal **doltliteNonlocalSlot(sqlite3 *db);
 int doltliteNonlocalRegister(sqlite3 *db);
 int doltliteNonlocalMatches(sqlite3 *db, const char *zName);
-struct TableEntry *doltliteBtreeTableEntry(Btree *p, Pgno iTable);
+int doltliteBtreeTableLiveRoot(Btree *p, Pgno iTable, ProllyHash *pRoot,
+                               u8 *pFlags);
 int doltliteNonlocalCatalogClaims(sqlite3*, const ProllyHash*, const char*,
                                   int*);
 int doltliteNonlocalFkParent(sqlite3 *db, const char *zTo,
@@ -1378,6 +1379,7 @@ int dlFramedDropTable(
 
 ChunkStore *doltliteGetChunkStore(sqlite3 *db);
 ChunkStore *doltliteBtreeChunkStore(Btree *p);
+ProllyCache *doltliteBtreeCache(Btree *p);
 int doltliteGcCompactStore(sqlite3 *db, ChunkStore *cs);
 int doltliteGcCompactDbWithPhase(sqlite3 *db, int iDb, const char **pzPhase);
 int doltliteGcVacuumInto(sqlite3 *db, int iDb, const char *zOut,

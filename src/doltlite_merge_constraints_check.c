@@ -144,7 +144,7 @@ static int checkWalkTable(
       rc = SQLITE_NOMEM;
       break;
     }
-    rc = mergeConstraintPrepareNoStrict(db, zTable, 0, zQuery, 1, &pQ);
+    rc = mergeConstraintPrepareNoStrict(db, zTable, 0, 0, zQuery, 1, &pQ);
     sqlite3_free(zQuery);
     if( rc != SQLITE_OK ){
       setConstraintError(db, pWalk->pzErrMsg, rc);

@@ -1209,8 +1209,35 @@ const char *doltliteBtreeBranchName(Btree *p){
   return p->zBranch ? p->zBranch : "main";
 }
 
-struct TableEntry *doltliteBtreeTableEntry(Btree *p, Pgno iTable){
-  return btreeIsProlly(p) ? findTable(p, iTable) : 0;
+int doltliteBtreeTableLiveRoot(
+  Btree *p,
+  Pgno iTable,
+  ProllyHash *pRoot,
+  u8 *pFlags
+){
+  struct TableEntry *pTE;
+  ProllyMutMap *pMap;
+  if( !btreeIsProlly(p) ) return SQLITE_NOTFOUND;
+  pTE = findTable(p, iTable);
+  if( !pTE ) return SQLITE_NOTFOUND;
+  *pFlags = pTE->flags;
+  pMap = (ProllyMutMap*)pTE->pPending;
+  if( pMap && !prollyMutMapIsEmpty(pMap) ){
+    ProllyMutator mut;
+    int rc;
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = p->pBt->pStore;
+    mut.pCache = &p->pBt->cache;
+    mut.oldRoot = pTE->root;
+    mut.pEdits = pMap;
+    mut.flags = pTE->flags;
+    rc = prollyMutateFlush(&mut);
+    if( rc!=SQLITE_OK ) return rc;
+    *pRoot = mut.newRoot;
+    return SQLITE_OK;
+  }
+  *pRoot = pTE->root;
+  return SQLITE_OK;
 }
 
 int doltliteBtreeTableStamp(Btree *p, Pgno iTable, ProllyHash *pRoot,
