@@ -46,10 +46,15 @@ foreach {layout key suffix} {
     do_execsql_test $name-resolve {
       SELECT dolt_conflicts_resolve('--theirs','t');
       SELECT count(*) FROM dolt_conflicts;
-    } {0 0}
+      SELECT count(*) FROM dolt_constraint_violations_t
+        WHERE violation_type='unique index';
+    } {0 0 2}
+    do_catchsql_test $name-commit-blocked {
+      SELECT dolt_commit('-Am','resolved');
+    } {1 {cannot commit: unresolved entries in dolt_constraint_violations. Resolve them (DELETE from the per-table vtable) then retry, or pass --force to commit anyway.}}
     foreach state {transaction committed reopened checkout} {
       switch $state {
-        committed {execsql {SELECT dolt_commit('-Am','resolved')}}
+        committed {execsql {SELECT dolt_commit('-f','-Am','resolved')}}
         reopened {
           db close
           sqlite3 db test.db

@@ -1039,7 +1039,7 @@ int doltliteCanonicalRowValue(
   }
   if( bIntKey ) return SQLITE_OK;
   pPk = sqlite3PrimaryKeyIndex(pTab);
-  if( !pPk || pPk->nKeyCol>=pPk->nColumn ) return SQLITE_OK;
+  if( !pPk ) return SQLITE_OK;
   for(i=0; i<pPk->nColumn; i++){
     const char *zColl = pPk->azColl[i];
     if( zColl && (sqlite3StrICmp(zColl, "NOCASE")==0

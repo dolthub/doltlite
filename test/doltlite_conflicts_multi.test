@@ -321,4 +321,278 @@ if {$has_vec1} {
   }
 }
 
+# View and trigger conflicts during cherry-pick, revert, and rebase must appear
+# folded under dolt_schemas in dolt_conflicts, leave dolt_schema_conflicts empty,
+# not be pruned for trigger-only conflicts, and resolve cleanly via
+# dolt_conflicts_resolve.
+foreach op {cherry-pick revert rebase} {
+  foreach {target mode wantView wantLog} {
+    dolt_schemas theirs 10 2
+    dolt_schemas ours   1  1
+    .            theirs 10 2
+    by-name      theirs 10 2
+  } {
+    reset_db
+    if {$op eq "revert"} {
+      execsql {
+        CREATE TABLE t(id INT PRIMARY KEY, v INT);
+        CREATE TABLE log(x INT);
+        INSERT INTO t VALUES(1, 10);
+        CREATE VIEW vv AS SELECT v AS x FROM t;
+        CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(2); END;
+        SELECT dolt_commit('-Am', 'c1');
+        DROP VIEW vv; CREATE VIEW vv AS SELECT id + v AS x FROM t;
+        DROP TRIGGER tr; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(3); END;
+        SELECT dolt_commit('-Am', 'c2');
+        DROP VIEW vv; CREATE VIEW vv AS SELECT id AS x FROM t;
+        DROP TRIGGER tr; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(1); END;
+        SELECT dolt_commit('-Am', 'c3');
+        BEGIN;
+      }
+      set r [catchsql {SELECT dolt_revert('HEAD~1')}]
+    } else {
+      execsql {
+        CREATE TABLE t(id INT PRIMARY KEY, v INT);
+        CREATE TABLE log(x INT);
+        INSERT INTO t VALUES(1, 10);
+        SELECT dolt_commit('-Am', 'base');
+        SELECT dolt_checkout('-b', 'side');
+        CREATE VIEW vv AS SELECT v AS x FROM t;
+        CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(2); END;
+        SELECT dolt_commit('-Am', 'side_vt');
+        SELECT dolt_checkout('main');
+        CREATE VIEW vv AS SELECT id AS x FROM t;
+        CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(1); END;
+        SELECT dolt_commit('-Am', 'main_vt');
+      }
+      if {$op eq "rebase"} {
+        execsql {SELECT dolt_checkout('side'); BEGIN;}
+        set r [catchsql {SELECT dolt_rebase('main')}]
+      } else {
+        execsql {BEGIN;}
+        set r [catchsql {SELECT dolt_cherry_pick('side')}]
+      }
+    }
+    set tname [string map {. dot} $target]
+    set prefix replay-vt-$op-$tname-$mode
+    do_test $prefix-conflict {
+      list [lindex $r 0] \
+           [execsql {SELECT "table", num_conflicts FROM dolt_conflicts}] \
+           [db one {SELECT count(*) FROM dolt_schema_conflicts}] \
+           [execsql {SELECT table_name, status FROM dolt_status WHERE table_name='dolt_schemas'}]
+    } {1 {dolt_schemas 2} 0 {dolt_schemas conflict}}
+    do_test $prefix-resolve {
+      if {$target eq "by-name"} {
+        execsql "SELECT dolt_conflicts_resolve('--$mode', 'tr', 'vv')"
+      } else {
+        execsql "SELECT dolt_conflicts_resolve('--$mode', '$target')"
+      }
+      execsql {INSERT INTO t VALUES(2, 20)}
+      list [db one {SELECT count(*) FROM dolt_conflicts}] \
+           [db one {SELECT x FROM vv WHERE x = 1 OR x = 10 LIMIT 1}] \
+           [db one {SELECT x FROM log}]
+    } [list 0 $wantView $wantLog]
+    do_test $prefix-continue {
+      execsql {SELECT dolt_add('-A')}
+      if {$op eq "cherry-pick"} {
+        set c [db one {SELECT dolt_cherry_pick('--continue')}]
+        set ok [expr {[string length $c] == 40}]
+      } elseif {$op eq "revert"} {
+        set c [db one {SELECT dolt_revert('--continue')}]
+        set ok [expr {[string length $c] == 40}]
+      } else {
+        set c [db one {SELECT dolt_rebase('--continue')}]
+        set ok [string match {Successfully rebased*} $c]
+      }
+      execsql {COMMIT}
+      list $ok [db one {SELECT count(*) FROM dolt_conflicts}] \
+           [db one {PRAGMA integrity_check}]
+    } {1 0 ok}
+  }
+}
+
+# Trigger-only conflict during cherry-pick must not be pruned by dolt_conflicts.
+reset_db
+execsql {
+  CREATE TABLE t(id INT PRIMARY KEY, v INT);
+  CREATE TABLE log(x INT);
+  INSERT INTO t VALUES(1, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'side');
+  CREATE TRIGGER tr_only AFTER INSERT ON t BEGIN INSERT INTO log VALUES(2); END;
+  SELECT dolt_commit('-Am', 'side_tr');
+  SELECT dolt_checkout('main');
+  CREATE TRIGGER tr_only AFTER INSERT ON t BEGIN INSERT INTO log VALUES(1); END;
+  SELECT dolt_commit('-Am', 'main_tr');
+  BEGIN;
+}
+do_catchsql_test replay-trigger-only-cherry-pick {
+  SELECT dolt_cherry_pick('side');
+} {1 {Cherry-pick has 1 conflict(s). Resolve and then commit with dolt_commit.}}
+do_execsql_test replay-trigger-only-resolve {
+  SELECT "table", num_conflicts FROM dolt_conflicts;
+  SELECT dolt_conflicts_resolve('--theirs', 'tr_only');
+  SELECT count(*) FROM dolt_conflicts;
+  INSERT INTO t VALUES(2, 20);
+  SELECT x FROM log;
+  ROLLBACK;
+} {dolt_schemas 1 0 0 2}
+
+# Resolving view conflicts must preserve non-conflicting INSTEAD OF triggers and
+# order views before triggers even when a conflicting trigger precedes its view.
+foreach mode {ours theirs} {
+  foreach resolveArgs { {'a_trig','v'} {'dolt_schemas'} {'.'} } {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INT PRIMARY KEY, a INT);
+      CREATE TABLE log(msg TEXT);
+      INSERT INTO t VALUES(1, 10);
+      CREATE VIEW v AS SELECT id, a FROM t;
+      CREATE TRIGGER tr_keep INSTEAD OF INSERT ON v
+        BEGIN INSERT INTO log VALUES('keep'); END;
+      CREATE TRIGGER a_trig INSTEAD OF DELETE ON v
+        BEGIN INSERT INTO log VALUES('base_del'); END;
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      DROP VIEW v;
+      CREATE VIEW v AS SELECT id, a + 2 AS a FROM t;
+      CREATE TRIGGER tr_keep INSTEAD OF INSERT ON v
+        BEGIN INSERT INTO log VALUES('keep'); END;
+      CREATE TRIGGER a_trig INSTEAD OF DELETE ON v
+        BEGIN INSERT INTO log VALUES('side_del'); END;
+      SELECT dolt_commit('-Am', 'side');
+      SELECT dolt_checkout('main');
+      DROP VIEW v;
+      CREATE VIEW v AS SELECT id, a + 1 AS a FROM t;
+      CREATE TRIGGER tr_keep INSTEAD OF INSERT ON v
+        BEGIN INSERT INTO log VALUES('keep'); END;
+      CREATE TRIGGER a_trig INSTEAD OF DELETE ON v
+        BEGIN INSERT INTO log VALUES('main_del'); END;
+      SELECT dolt_commit('-Am', 'main');
+      BEGIN;
+    }
+    set r [catchsql {SELECT dolt_merge('side')}]
+    if {[lindex $r 0] != 1} { error "expected conflict: $r" }
+    set tag [string map {' {} , _ . dot} $resolveArgs]
+    set wantA [expr {$mode eq "ours" ? 11 : 12}]
+    set wantDel [expr {$mode eq "ours" ? "main_del" : "side_del"}]
+    do_test instead-of-trigger-$mode-$tag {
+      execsql "SELECT dolt_conflicts_resolve('--$mode', $resolveArgs)"
+      execsql {
+        INSERT INTO v VALUES(2, 20);
+        DELETE FROM v WHERE id = 1;
+      }
+      list [db one {SELECT count(*) FROM dolt_conflicts}] \
+           [db one {SELECT a FROM v}] \
+           [execsql {SELECT msg FROM log ORDER BY rowid}]
+    } [list 0 $wantA [list keep $wantDel]]
+    execsql {ROLLBACK}
+  }
+}
+
+# Resolving a delete-vs-modify conflict on both a view and its INSTEAD OF trigger
+# where ours dropped both and theirs modified both must recreate the view first.
+reset_db
+execsql {
+  CREATE TABLE t(id INT PRIMARY KEY, a INT);
+  CREATE TABLE log(msg TEXT);
+  INSERT INTO t VALUES(1, 10);
+  CREATE VIEW v AS SELECT id, a FROM t;
+  CREATE TRIGGER a_trig INSTEAD OF INSERT ON v
+    BEGIN INSERT INTO log VALUES('base'); END;
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'side');
+  DROP VIEW v;
+  CREATE VIEW v AS SELECT id, a + 5 AS a FROM t;
+  CREATE TRIGGER a_trig INSTEAD OF INSERT ON v
+    BEGIN INSERT INTO log VALUES('side'); END;
+  SELECT dolt_commit('-Am', 'side');
+  SELECT dolt_checkout('main');
+  DROP VIEW v;
+  SELECT dolt_commit('-Am', 'main_drop');
+  BEGIN;
+}
+do_catchsql_test instead-of-drop-modify-merge {
+  SELECT dolt_merge('side');
+} {1 {Merge has 2 conflict(s). Resolve and then commit with dolt_commit.}}
+do_execsql_test instead-of-drop-modify-resolve {
+  SELECT dolt_conflicts_resolve('--theirs', 'a_trig', 'v');
+  SELECT count(*) FROM dolt_conflicts;
+  SELECT a FROM v;
+  INSERT INTO v VALUES(2, 20);
+  SELECT msg FROM log;
+  ROLLBACK;
+} {0 0 15 side}
+
+# dolt_conflicts_resolve('--theirs') must detect and record CHECK, NOT NULL,
+# and STRICT constraint violations so dolt_commit without --force is blocked.
+foreach {kind setupSql wantType wantVal} {
+  check {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT CHECK(v > 0));
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'side');
+    PRAGMA ignore_check_constraints = ON;
+    UPDATE t SET v = -5 WHERE id = 1;
+    PRAGMA ignore_check_constraints = OFF;
+    SELECT dolt_commit('-am', 'side');
+    SELECT dolt_checkout('main');
+    UPDATE t SET v = 20 WHERE id = 1;
+    SELECT dolt_commit('-am', 'main');
+  } {check constraint} -5
+  notnull {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
+    INSERT INTO t VALUES(1, 1, 5);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'side');
+    UPDATE t SET v = NULL WHERE id = 1;
+    SELECT dolt_commit('-am', 'side');
+    SELECT dolt_checkout('main');
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT NOT NULL, w INT);
+    INSERT INTO t2 SELECT * FROM t;
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+    UPDATE t SET v = 2 WHERE id = 1;
+    SELECT dolt_commit('-Am', 'main');
+  } {not null} NULL
+  strict {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
+    INSERT INTO t VALUES(1, 1, 5);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'side');
+    UPDATE t SET v = 'bad' WHERE id = 1;
+    SELECT dolt_commit('-am', 'side');
+    SELECT dolt_checkout('main');
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT, w INT) STRICT;
+    INSERT INTO t2 SELECT * FROM t;
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+    UPDATE t SET v = 2 WHERE id = 1;
+    SELECT dolt_commit('-Am', 'main');
+  } {strict type} bad
+} {
+  reset_db
+  execsql $setupSql
+  execsql {BEGIN; SAVEPOINT before_res;}
+  do_catchsql_test resolve-theirs-cv-$kind-merge {
+    SELECT dolt_merge('side');
+  } {1 {Merge has 1 conflict(s). Resolve and then commit with dolt_commit.}}
+  do_execsql_test resolve-theirs-cv-$kind-resolve {
+    SELECT count(*) FROM dolt_constraint_violations;
+    SELECT dolt_conflicts_resolve('--theirs', 't');
+    SELECT count(*) FROM dolt_conflicts;
+    SELECT "table", num_violations FROM dolt_constraint_violations;
+    SELECT violation_type, id, coalesce(v, 'NULL') FROM dolt_constraint_violations_t;
+  } [list 0 0 0 t 1 $wantType 1 $wantVal]
+  do_catchsql_test resolve-theirs-cv-$kind-commit-blocked {
+    SELECT dolt_commit('-Am', 'should fail');
+  } {1 {cannot commit: unresolved entries in dolt_constraint_violations. Resolve them (DELETE from the per-table vtable) then retry, or pass --force to commit anyway.}}
+  do_execsql_test resolve-theirs-cv-$kind-rollback {
+    ROLLBACK TO before_res;
+    SELECT count(*) FROM dolt_constraint_violations;
+    RELEASE before_res;
+    ROLLBACK;
+  } {0}
+}
+
 finish_test
