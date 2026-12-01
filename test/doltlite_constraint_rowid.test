@@ -227,4 +227,234 @@ foreach {name decl} {
   execsql ROLLBACK
 }
 
+# WITHOUT ROWID tables with integral REAL primary keys (0.0, 1.0, 42.0) compact
+# to integer serial types on disk while SELECT returns SQLITE_FLOAT. All five
+# constraint detectors must match those rows instead of dropping violations.
+foreach kind {check fk expression notnull strict} {
+  reset_db
+  set extra {}
+  if {$kind eq "check"} {set extra {, CHECK(v<=w)}}
+  if {$kind eq "fk"} {
+    execsql {PRAGMA foreign_keys=ON; CREATE TABLE p(id INTEGER PRIMARY KEY);
+             INSERT INTO p VALUES(1),(2)}
+    set extra {, FOREIGN KEY(v) REFERENCES p(id)}
+  }
+  execsql "CREATE TABLE t(id REAL PRIMARY KEY, v INT, w INT $extra) WITHOUT ROWID"
+  if {$kind eq "expression"} {
+    execsql {INSERT INTO t VALUES(0.0,1,5),(1.0,2,5),(42.0,3,5),(1.5,4,5)}
+  } else {
+    execsql {INSERT INTO t VALUES(0.0,1,5),(1.0,1,5),(42.0,1,5),(1.5,1,5)}
+  }
+  if {$kind eq "expression"} {
+    execsql {CREATE UNIQUE INDEX iu ON t(abs(v))}
+  }
+  execsql {SELECT dolt_commit('-Am','base'); SELECT dolt_checkout('-b','side')}
+  switch $kind {
+    check {execsql {UPDATE t SET v=4 WHERE id IN (0.0, 1.0, 42.0)}}
+    fk {execsql {UPDATE t SET v=2 WHERE id IN (0.0, 1.0, 42.0)}}
+    expression {execsql {UPDATE t SET v=9 WHERE id=1.0}}
+    notnull {execsql {UPDATE t SET v=NULL WHERE id IN (0.0, 1.0, 42.0)}}
+    strict {execsql {UPDATE t SET v='bad' WHERE id IN (0.0, 1.0, 42.0)}}
+  }
+  execsql {SELECT dolt_commit('-Am','side'); SELECT dolt_checkout('main')}
+  switch $kind {
+    check {execsql {UPDATE t SET w=2 WHERE id IN (0.0, 1.0, 42.0)}}
+    fk {execsql {DELETE FROM p WHERE id=2}}
+    expression {execsql {UPDATE t SET v=9 WHERE id=0.0}}
+    notnull - strict {
+      set constraint [expr {$kind eq "notnull" ? "NOT NULL" : ""}]
+      set opts [expr {$kind eq "strict" ? "WITHOUT ROWID, STRICT" : "WITHOUT ROWID"}]
+      execsql "CREATE TABLE t2(id REAL PRIMARY KEY, v INT $constraint, w INT) $opts"
+      execsql {INSERT INTO t2 SELECT * FROM t; DROP TABLE t;
+               ALTER TABLE t2 RENAME TO t}
+    }
+  }
+  execsql {SELECT dolt_commit('-Am','main')}
+  set expectedIds [expr {$kind eq "expression" ? {0 1} : {0 1 42}}]
+  set expectedType [dict get {check {check constraint} fk {foreign key}
+      expression {unique index} notnull {not null} strict {strict type}} $kind]
+  execsql BEGIN
+  do_test real-pk-without-rowid-$kind-merge {
+    set res [catchsql {SELECT dolt_merge('side')}]
+    list [lindex $res 0] [string match {*constraint violations*} [lindex $res 1]]
+  } {1 1}
+  do_execsql_test real-pk-without-rowid-$kind-recorded {
+    SELECT id FROM dolt_constraint_violations_t ORDER BY id;
+    SELECT DISTINCT violation_type FROM dolt_constraint_violations_t;
+  } [concat $expectedIds [list $expectedType]]
+  execsql {DELETE FROM dolt_constraint_violations_t}
+  do_execsql_test real-pk-without-rowid-$kind-verify {
+    SELECT dolt_verify_constraints('--all');
+    SELECT id FROM dolt_constraint_violations_t ORDER BY id;
+  } [concat 1 $expectedIds]
+  execsql ROLLBACK
+}
+
+# STRICT tables with a violating VIRTUAL generated column must not abort FK,
+# UNIQUE, or CHECK detectors with SQLITE_CONSTRAINT_DATATYPE before STRICT
+# detection records the violation.
+foreach shape {rowid without_rowid} {
+  reset_db
+  set suffix [expr {$shape eq "without_rowid" ? "WITHOUT ROWID" : ""}]
+  execsql "
+    CREATE TABLE p(id INT PRIMARY KEY, x ANY, pv INT AS (x) VIRTUAL) $suffix;
+    INSERT INTO p VALUES(1, 10);
+    CREATE TABLE t(
+      id INT PRIMARY KEY,
+      pid INT REFERENCES p(id),
+      x ANY,
+      v INT AS (x) VIRTUAL,
+      CHECK(id > 0)
+    ) $suffix;
+    CREATE UNIQUE INDEX iu ON t(v);
+    CREATE UNIQUE INDEX iue ON t(v + 0);
+    INSERT INTO t(id, pid, x) VALUES(1, 1, 100);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    INSERT INTO t(id, pid, x) VALUES(2, 1, 'not_an_int');
+    INSERT INTO p(id, x) VALUES(2, 'bad_parent');
+    SELECT dolt_commit('-Am','side');
+    SELECT dolt_checkout('main');
+    CREATE TABLE p2(id INT PRIMARY KEY, x ANY, pv INT AS (x) VIRTUAL) STRICT[expr {$suffix ne "" ? ", $suffix" : ""}];
+    INSERT INTO p2(id, x) SELECT id, x FROM p;
+    DROP TABLE p;
+    ALTER TABLE p2 RENAME TO p;
+    CREATE TABLE t2(
+      id INT PRIMARY KEY,
+      pid INT REFERENCES p(id),
+      x ANY,
+      v INT AS (x) VIRTUAL,
+      CHECK(id > 0)
+    ) STRICT[expr {$suffix ne "" ? ", $suffix" : ""}];
+    INSERT INTO t2(id, pid, x) SELECT id, pid, x FROM t;
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+    CREATE UNIQUE INDEX iu ON t(v);
+    CREATE UNIQUE INDEX iue ON t(v + 0);
+    SELECT dolt_commit('-Am','main');
+  "
+  execsql BEGIN
+  do_test strict-virtual-$shape-merge {
+    set res [catchsql {SELECT dolt_merge('side')}]
+    list [lindex $res 0] [string match {*constraint violations*} [lindex $res 1]]
+  } {1 1}
+  do_execsql_test strict-virtual-$shape-violations {
+    SELECT "table", num_violations FROM dolt_constraint_violations ORDER BY "table";
+    SELECT violation_type, id, x FROM dolt_constraint_violations_t ORDER BY id;
+    SELECT violation_type, id, x FROM dolt_constraint_violations_p ORDER BY id;
+  } {p 1 t 1 {strict type} 2 not_an_int {strict type} 2 bad_parent}
+  execsql {DELETE FROM dolt_constraint_violations_t; DELETE FROM dolt_constraint_violations_p}
+  do_execsql_test strict-virtual-$shape-verify {
+    SELECT dolt_verify_constraints('--all');
+    SELECT "table", num_violations FROM dolt_constraint_violations ORDER BY "table";
+  } {1 p 1 t 1}
+  execsql ROLLBACK
+}
+
+# DELETE FROM dolt_constraint_violations_<table> and dolt_verify_constraints()
+# participate in explicit transactions and savepoints.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT CHECK(v > 0));
+  INSERT INTO t VALUES(1, 10);
+  SELECT dolt_commit('-Am','base');
+  PRAGMA ignore_check_constraints=ON;
+  INSERT INTO t VALUES(2, -5);
+  PRAGMA ignore_check_constraints=OFF;
+  SELECT dolt_verify_constraints('--all');
+}
+do_execsql_test cv-txn-initial {
+  SELECT count(*) FROM dolt_constraint_violations_t;
+} {1}
+
+do_test cv-txn-delete-begin-rollback {
+  execsql {
+    BEGIN;
+    DELETE FROM dolt_constraint_violations_t;
+  }
+  set inTxn [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  sqlite3 db2 test.db
+  set peer [db2 eval {SELECT count(*) FROM dolt_constraint_violations_t}]
+  db2 close
+  execsql ROLLBACK
+  set after [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  list $inTxn $peer $after [sqlite3_get_autocommit db]
+} {0 1 1 1}
+
+do_test cv-txn-delete-nested-savepoint-rollback {
+  execsql {
+    BEGIN;
+    SAVEPOINT sp;
+    DELETE FROM dolt_constraint_violations_t;
+  }
+  set inSp [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  execsql {ROLLBACK TO sp; RELEASE sp; COMMIT;}
+  set after [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  list $inSp $after [sqlite3_get_autocommit db]
+} {0 1 1}
+
+do_test cv-txn-delete-toplevel-savepoint-rollback {
+  execsql {
+    SAVEPOINT sp;
+    DELETE FROM dolt_constraint_violations_t;
+  }
+  set inSp [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  sqlite3 db2 test.db
+  set peer [db2 eval {SELECT count(*) FROM dolt_constraint_violations_t}]
+  db2 close
+  execsql {ROLLBACK TO sp; RELEASE sp;}
+  set after [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  list $inSp $peer $after [sqlite3_get_autocommit db]
+} {0 1 1 1}
+
+do_test cv-txn-delete-commit-reopen {
+  execsql {
+    BEGIN;
+    DELETE FROM dolt_constraint_violations_t;
+    COMMIT;
+  }
+  db close
+  sqlite3 db test.db
+  list [execsql {SELECT count(*) FROM dolt_constraint_violations_t}] \
+       [sqlite3_get_autocommit db]
+} {0 1}
+
+do_test cv-txn-verify-begin-rollback {
+  execsql {
+    BEGIN;
+    SELECT dolt_verify_constraints('--all');
+  }
+  set inTxn [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  sqlite3 db2 test.db
+  set peer [db2 eval {SELECT count(*) FROM dolt_constraint_violations_t}]
+  db2 close
+  execsql ROLLBACK
+  set after [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  list $inTxn $peer $after [sqlite3_get_autocommit db]
+} {1 0 0 1}
+
+do_test cv-txn-verify-savepoint-rollback {
+  execsql {
+    SAVEPOINT sp;
+    SELECT dolt_verify_constraints('--all');
+  }
+  set inSp [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  execsql {ROLLBACK TO sp; RELEASE sp;}
+  set after [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  list $inSp $after [sqlite3_get_autocommit db]
+} {1 0 1}
+
+do_test cv-txn-verify-autocommit-and-delete-autocommit {
+  execsql {SELECT dolt_verify_constraints('--all')}
+  set afterVerify [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  set ac1 [sqlite3_get_autocommit db]
+  execsql {DELETE FROM dolt_constraint_violations_t}
+  set afterDel [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+  set ac2 [sqlite3_get_autocommit db]
+  db close
+  sqlite3 db test.db
+  list $afterVerify $ac1 $afterDel $ac2 \
+       [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
+} {1 1 0 1 0}
+
 finish_test
