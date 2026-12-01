@@ -2264,6 +2264,7 @@ int doltliteMergeCatalogs(sqlite3 *db,
     char ***pazReindex, int *pnReindex,
     char ***pazRebuildVtabs, int *pnRebuildVtabs);
 void doltliteFreeNameList(char **az, int n);
+int doltliteFtsIsContentless(Table *pTab);
 int doltliteRebuildVirtualTables(sqlite3 *db, char **azRebuild, int nRebuild);
 int doltliteTablePkSignature(const char *zSql, const char *zTableName,
                              char **pzSig);
