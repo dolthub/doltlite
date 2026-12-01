@@ -611,6 +611,53 @@ SELECT (SELECT group_concat(table_name) FROM dolt_schema_conflicts)
     ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
 ROLLBACK;" "$DB" | tail -n 1)"
 
+scenario "raw base edit merged with rebuilt flat index is refused in both directions"
+newdb
+run_sql "CREATE VIRTUAL TABLE v USING vec1(vector);
+INSERT INTO v(rowid, vector) VALUES (1, $V1), (2, $V2), (3, $V3), (4, $V4);
+SELECT dolt_commit('-Am','raw base');
+SELECT dolt_branch('side');
+INSERT INTO v(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');
+INSERT INTO v(rowid, vector) VALUES (5, $V1);
+SELECT dolt_commit('-Am','main flat rebuild+insert');
+SELECT dolt_checkout('side');
+INSERT INTO v(rowid, vector) VALUES (6, $V2);
+SELECT dolt_commit('-Am','side raw insert');" "$DB" > /dev/null
+result=$(run_sql "SELECT dolt_checkout('main'); SELECT dolt_merge('side');" "$DB")
+case "$result" in
+  *"cannot be rebuilt"*) PASS=$((PASS+1));;
+  *) note_fail "vec1_raw_into_flat_refused" "expected cannot be rebuilt, got: $result";;
+esac
+check "vec1_raw_into_flat_integrity" "ok" \
+  "$(run_sql "PRAGMA integrity_check;" "$DB")"
+result=$(run_sql "SELECT dolt_checkout('side'); SELECT dolt_merge('main');" "$DB")
+case "$result" in
+  *"cannot be rebuilt"*) PASS=$((PASS+1));;
+  *) note_fail "vec1_flat_into_raw_refused" "expected cannot be rebuilt, got: $result";;
+esac
+check "vec1_flat_into_raw_integrity" "ok" \
+  "$(run_sql "PRAGMA integrity_check;" "$DB/side")"
+
+scenario "raw base edit merged with PQ rebuild auto-rebuilds losslessly"
+newdb
+gen600 "$TDIR/pq_asym.sql"
+run_sql "CREATE VIRTUAL TABLE t USING vec1(vector);
+.read $TDIR/pq_asym.sql
+SELECT dolt_commit('-Am','raw 600');
+SELECT dolt_branch('side');
+$PQ_BUILD
+INSERT INTO t(rowid, vector) VALUES (7001, x'0000803f0000803f0000803f0000803f0000803f0000803f0000803f0000803f');
+SELECT dolt_commit('-Am','main pq rebuild+insert');
+SELECT dolt_checkout('side');
+INSERT INTO t(rowid, vector) VALUES (8001, x'0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f');
+SELECT dolt_commit('-Am','side raw insert');" "$DB" > /dev/null
+check "vec1_raw_into_pq_auto_rebuilds" "602|2|ok" \
+  "$(run_sql "SELECT dolt_checkout('main');
+SELECT dolt_merge('side');
+SELECT (SELECT count(*) FROM t_base)
+    ||'|'||(SELECT count(*) FROM t_base WHERE id IN (7001, 8001))
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB" | tail -n 1)"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"
 if [ $FAIL -gt 0 ]; then

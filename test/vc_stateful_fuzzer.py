@@ -2,6 +2,7 @@
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,26 @@ MERGE_ROLLED_BACK = (
 
 def sql_quote(s):
     return "'" + s.replace("'", "''") + "'"
+
+
+def vec4_literal(rng):
+    """4-dim float32 vector hex literal for vec1."""
+    vals = [rng.uniform(-2.0, 2.0) for _ in range(4)]
+    if all(abs(v) < 0.05 for v in vals):
+        vals[0] = 1.0
+    return "x'" + struct.pack("<4f", *vals).hex() + "'"
+
+
+def maybe_comment_ddl(sql, rng, step):
+    """Occasionally inject SQL line or block comments into DDL."""
+    roll = rng.randrange(3)
+    if roll == 0:
+        return sql
+    if roll == 1:
+        return "-- ddl %d\n%s" % (step, sql)
+    if sql.startswith("CREATE "):
+        return "CREATE /* ddl %d */ " % step + sql[len("CREATE "):]
+    return "/* ddl %d */ %s" % (step, sql)
 
 
 def resolve_engine(path):
@@ -560,6 +581,9 @@ def check_invariants(doltlite, db_path, branches, tags, model, rng):
         assert_triggers_fire(doltlite, db_path, branch)
     if rng.randrange(4) == 0:
         assert_shadow_tables_consistent(doltlite, db_path, branch)
+        assert_vtabs_consistent(doltlite, db_path, branch)
+    if rng.randrange(3) == 0:
+        assert_wor_row_value_seeks(doltlite, db_path, branch, rng)
     if rng.randrange(8) == 0:
         assert_reindex_preserves_answers(doltlite, db_path, branch)
 
@@ -731,6 +755,159 @@ def assert_shadow_tables_consistent(doltlite, db_path, branch):
         )
 
 
+def mutate_vtabs(doltlite, db_path, branch, rng, step):
+    """Mutate RTree (boxes) and vec1 (vecs) virtual tables on one branch."""
+    base = branch_base(branch)
+    action = rng.choice((
+        "box_insert", "box_insert", "box_delete",
+        "vec_insert", "vec_insert", "vec_delete",
+        "vec_rebuild_flat", "vec_train_rebuild", "vec_knn",
+    ))
+    if action == "box_insert":
+        bid = base + 300 + rng.randrange(40)
+        x0 = float(rng.randrange(0, 80))
+        x1 = x0 + float(rng.randrange(1, 20))
+        y0 = float(rng.randrange(0, 80))
+        y1 = y0 + float(rng.randrange(1, 20))
+        sql = (
+            "DELETE FROM boxes WHERE id=%d;\n"
+            "INSERT INTO boxes(id, x0, x1, y0, y1) VALUES(%d, %.1f, %.1f, %.1f, %.1f);"
+            % (bid, bid, x0, x1, y0, y1)
+        )
+    elif action == "box_delete":
+        bid = base + 300 + rng.randrange(40)
+        sql = "DELETE FROM boxes WHERE id=%d;" % bid
+    elif action == "vec_insert":
+        vid = base + 400 + rng.randrange(40)
+        sql = (
+            "DELETE FROM vecs WHERE rowid=%d;\n"
+            "INSERT INTO vecs(rowid, vector) VALUES(%d, %s);"
+            % (vid, vid, vec4_literal(rng))
+        )
+    elif action == "vec_delete":
+        vid = base + 400 + rng.randrange(40)
+        sql = "DELETE FROM vecs WHERE rowid=%d;" % vid
+    elif action == "vec_rebuild_flat":
+        sql = "INSERT INTO vecs(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');"
+    elif action == "vec_train_rebuild":
+        raw_count = query_scalar(
+            doltlite, db_path, branch,
+            "SELECT count(*) FROM vecs_base WHERE length(vector)=16;",
+            "vec_raw_count_%s" % branch,
+        )
+        if not raw_count.isdigit() or int(raw_count) < 8:
+            sql = "INSERT INTO vecs(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');"
+        else:
+            sql = (
+                "INSERT INTO vecs(cmd, arg) VALUES ('rebuild', "
+                "(SELECT vec1_train(vector, '{nbucket: 2, distance: \"l2\"}') "
+                "FROM vecs_base WHERE length(vector)=16));"
+            )
+    else:
+        sql = "SELECT rowid FROM vecs(%s, '{k: 3, nprobe: 2}');" % vec4_literal(rng)
+
+    run_sql(
+        doltlite,
+        db_for_branch(db_path, branch),
+        sql,
+        "mutate_vtabs_%s_%s" % (action, branch),
+        allowed_errors=("too few training vectors",),
+    )
+
+
+def assert_vtabs_consistent(doltlite, db_path, branch):
+    """Verify RTree (boxes) integrity/range consistency and vec1 (vecs) queryability."""
+    sql = (
+        ".mode list\n"
+        ".separator |\n"
+        "SELECT 'RTREE_CHK|' || rtreecheck('boxes');\n"
+        "SELECT 'BOX_CNT|' || (SELECT count(*) FROM boxes) || '|' || "
+        "(SELECT count(*) FROM boxes_rowid);\n"
+        "SELECT 'BOX_IDX|' || coalesce(group_concat(id), '') FROM "
+        "(SELECT id FROM boxes WHERE x1 >= 10.0 AND x0 <= 60.0 "
+        "AND y1 >= 10.0 AND y0 <= 60.0 ORDER BY id);\n"
+        "SELECT 'BOX_SCAN|' || coalesce(group_concat(id), '') FROM "
+        "(SELECT id FROM boxes WHERE +x1 >= 10.0 AND +x0 <= 60.0 "
+        "AND +y1 >= 10.0 AND +y0 <= 60.0 ORDER BY id);\n"
+        "SELECT 'VEC_BASE|' || count(*) FROM vecs_base;\n"
+        "SELECT 'VEC_KNN|' || count(*) FROM "
+        "vecs(x'0000803f000000000000000000000000', '{k: 3, nprobe: 2}');\n"
+    )
+    out = run_sql(doltlite, db_for_branch(db_path, branch), sql, "vtab_check_%s" % branch)
+    vals = {}
+    for line in out.splitlines():
+        tag, _, rest = line.partition("|")
+        vals[tag] = rest
+    if vals.get("RTREE_CHK") != "ok":
+        raise AssertionError("rtreecheck('boxes') on %s returned %r" % (branch, vals.get("RTREE_CHK")))
+    box_cnt, rowid_cnt = vals.get("BOX_CNT", "|").split("|", 1)
+    if box_cnt != rowid_cnt:
+        raise AssertionError(
+            "boxes count mismatch on %s: boxes=%s boxes_rowid=%s"
+            % (branch, box_cnt, rowid_cnt)
+        )
+    if vals.get("BOX_IDX") != vals.get("BOX_SCAN"):
+        raise AssertionError(
+            "boxes range query disagrees with scan on %s: idx=%r scan=%r"
+            % (branch, vals.get("BOX_IDX"), vals.get("BOX_SCAN"))
+        )
+    vec_base = int(vals["VEC_BASE"])
+    vec_knn = int(vals["VEC_KNN"])
+    if vec_knn < 0 or vec_knn > 3 or (vec_base > 0 and vec_knn == 0):
+        raise AssertionError(
+            "vecs KNN count invalid on %s: base=%d knn=%d"
+            % (branch, vec_base, vec_knn)
+        )
+
+
+def assert_wor_row_value_seeks(doltlite, db_path, branch, rng):
+    """Composite-PK WITHOUT ROWID row-value seeks must match full-table scans."""
+    sample = query_list(
+        doltlite, db_path, branch,
+        ".mode list\n.separator |\n"
+        "SELECT a, b FROM t_wor_comp ORDER BY a, b LIMIT 20;\n",
+        "wor_sample_%s" % branch,
+    )
+    if sample:
+        pa, pb_s = rng.choice(sample).split("|", 1)
+        pb = int(pb_s)
+        pa2, pb2_s = rng.choice(sample).split("|", 1)
+        pb2 = int(pb2_s)
+    else:
+        pa, pb = "a0", 0
+        pa2, pb2 = "a1", 5
+    qa, qa2 = sql_quote(pa), sql_quote(pa2)
+    sql = (
+        ".mode list\n"
+        ".separator |\n"
+        "SELECT 'GE_IDX|' || coalesce(group_concat(a || ':' || b || ':' || coalesce(v,'')), '') "
+        "FROM (SELECT a, b, v FROM t_wor_comp WHERE (a, b) >= (%s, %d) ORDER BY a, b);\n"
+        "SELECT 'GE_SCAN|' || coalesce(group_concat(a || ':' || b || ':' || coalesce(v,'')), '') "
+        "FROM (SELECT a, b, v FROM t_wor_comp NOT INDEXED WHERE (+a, +b) >= (%s, %d) ORDER BY a, b);\n"
+        "SELECT 'GT_IDX|' || coalesce(group_concat(a || ':' || b || ':' || coalesce(v,'')), '') "
+        "FROM (SELECT a, b, v FROM t_wor_comp WHERE (a, b) > (%s, %d) ORDER BY a, b);\n"
+        "SELECT 'GT_SCAN|' || coalesce(group_concat(a || ':' || b || ':' || coalesce(v,'')), '') "
+        "FROM (SELECT a, b, v FROM t_wor_comp NOT INDEXED WHERE (+a, +b) > (%s, %d) ORDER BY a, b);\n"
+        "SELECT 'IN_IDX|' || coalesce(group_concat(a || ':' || b || ':' || coalesce(v,'')), '') "
+        "FROM (SELECT a, b, v FROM t_wor_comp WHERE (a, b) IN ((%s, %d), (%s, %d)) ORDER BY a, b);\n"
+        "SELECT 'IN_SCAN|' || coalesce(group_concat(a || ':' || b || ':' || coalesce(v,'')), '') "
+        "FROM (SELECT a, b, v FROM t_wor_comp NOT INDEXED WHERE (+a, +b) IN ((%s, %d), (%s, %d)) ORDER BY a, b);\n"
+        % (qa, pb, qa, pb, qa, pb, qa, pb, qa, pb, qa2, pb2, qa, pb, qa2, pb2)
+    )
+    out = run_sql(doltlite, db_for_branch(db_path, branch), sql, "wor_seek_%s" % branch)
+    vals = {}
+    for line in out.splitlines():
+        tag, _, rest = line.partition("|")
+        vals[tag] = rest
+    for op in ("GE", "GT", "IN"):
+        if vals.get(op + "_IDX") != vals.get(op + "_SCAN"):
+            raise AssertionError(
+                "WITHOUT ROWID row-value %s seek disagrees with scan on %s "
+                "(pivot=(%r,%d),(%r,%d))\nidx=%r\nscan=%r"
+                % (op, branch, pa, pb, pa2, pb2, vals.get(op + "_IDX"), vals.get(op + "_SCAN"))
+            )
+
+
 def secondary_index_hashes(doltlite, db_path, branch):
     """Hash of every CREATE INDEX / UNIQUE INDEX, labeled by name.
 
@@ -861,11 +1038,22 @@ def mutate_schema_objects(doltlite, db_path, branch, rng, step):
               "AFTER DELETE ON child", "AFTER INSERT ON parent")
 
     if action == "create_view":
-        sql = "CREATE VIEW %s AS %s;" % (vname, rng.choice(selects))
+        comment = "-- view %d\n" % step if rng.randrange(3) == 0 else ""
+        sql = maybe_comment_ddl(
+            "CREATE VIEW %s AS %s%s;" % (vname, comment, rng.choice(selects)),
+            rng, step,
+        )
         expect = ("view", vname, True)
     elif action == "replace_view":
         vname = rng.choice(views)
-        sql = "DROP VIEW %s; CREATE VIEW %s AS %s;" % (vname, vname, rng.choice(selects))
+        comment = "/* view %d */ " % step if rng.randrange(3) == 0 else ""
+        sql = "DROP VIEW %s; %s" % (
+            vname,
+            maybe_comment_ddl(
+                "CREATE VIEW %s AS %s%s;" % (vname, comment, rng.choice(selects)),
+                rng, step,
+            ),
+        )
         expect = ("view", vname, True)
     elif action == "drop_view":
         vname = rng.choice(views)
@@ -874,20 +1062,27 @@ def mutate_schema_objects(doltlite, db_path, branch, rng, step):
     elif action == "create_trigger":
         event = rng.choice(events)
         ref = "old" if "DELETE" in event else "new"
-        sql = (
-            "CREATE TRIGGER %s %s BEGIN INSERT INTO audit(id, note) "
+        body_comment = "-- tr %d\n" % step if rng.randrange(3) == 0 else ""
+        sql = maybe_comment_ddl(
+            "CREATE TRIGGER %s %s BEGIN %sINSERT INTO audit(id, note) "
             "SELECT %s.id, %s WHERE NOT EXISTS (SELECT 1 FROM audit WHERE id = %s.id); END;"
-            % (tname, event, ref, sql_quote(tname), ref)
+            % (tname, event, body_comment, ref, sql_quote(tname), ref),
+            rng, step,
         )
         expect = ("trigger", tname, True)
     elif action == "replace_trigger":
         tname = rng.choice(triggers)
         event = rng.choice(events)
         ref = "old" if "DELETE" in event else "new"
-        sql = (
-            "DROP TRIGGER %s; CREATE TRIGGER %s %s BEGIN INSERT INTO audit(id, note) "
-            "SELECT %s.id, %s WHERE NOT EXISTS (SELECT 1 FROM audit WHERE id = %s.id); END;"
-            % (tname, tname, event, ref, sql_quote(tname + "b"), ref)
+        body_comment = "/* tr %d */ " % step if rng.randrange(3) == 0 else ""
+        sql = "DROP TRIGGER %s; %s" % (
+            tname,
+            maybe_comment_ddl(
+                "CREATE TRIGGER %s %s BEGIN %sINSERT INTO audit(id, note) "
+                "SELECT %s.id, %s WHERE NOT EXISTS (SELECT 1 FROM audit WHERE id = %s.id); END;"
+                % (tname, event, body_comment, ref, sql_quote(tname + "b"), ref),
+                rng, step,
+            ),
         )
         expect = ("trigger", tname, True)
     else:
@@ -1236,7 +1431,7 @@ def connect_branch(doltlite, db_path, branches, model, rng, step):
         raise AssertionError("connect did not activate %s: %r" % (target, out))
 
 
-def aux_create_sql(name, rng):
+def aux_create_sql(name, rng, step=0):
     templates = (
         "CREATE TABLE {n}(id INTEGER PRIMARY KEY, payload TEXT, n INTEGER);",
         "CREATE TABLE {n}(k TEXT PRIMARY KEY, payload TEXT, n INTEGER);",
@@ -1244,10 +1439,14 @@ def aux_create_sql(name, rng):
         "CREATE TABLE {n}(k TEXT PRIMARY KEY, payload TEXT, n INTEGER) WITHOUT ROWID;",
         "CREATE TABLE {n}(id INTEGER NOT NULL, payload TEXT, n INTEGER, PRIMARY KEY(id DESC)) WITHOUT ROWID;",
         "CREATE TABLE {n}(id INTEGER PRIMARY KEY, n INTEGER, g INTEGER GENERATED ALWAYS AS (n + 1) STORED);",
+        "CREATE TABLE {n}(id INTEGER PRIMARY KEY, n INTEGER, g INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL);",
         "CREATE TABLE {n}(id INTEGER PRIMARY KEY, n INTEGER CHECK (n >= 0), payload TEXT);",
         "CREATE TABLE {n}(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), payload TEXT);",
     )
-    return rng.choice(templates).format(n=name)
+    sql = rng.choice(templates).format(n=name)
+    if rng.randrange(3) == 0:
+        sql = sql.replace("(", "(/* col %d */ " % step, 1)
+    return maybe_comment_ddl(sql, rng, step)
 
 
 def extra_columns(doltlite, db_path, branch, table):
@@ -1259,6 +1458,18 @@ def extra_columns(doltlite, db_path, branch, table):
         "table_info_%s" % table,
     )
     return [c for c in cols if c.startswith("xcol_")]
+
+
+def extra_generated_columns(doltlite, db_path, branch, table):
+    cols = query_list(
+        doltlite,
+        db_path,
+        branch,
+        "SELECT name FROM pragma_table_xinfo(%s) WHERE hidden IN (2, 3) ORDER BY cid;"
+        % sql_quote(table),
+        "table_xinfo_%s" % table,
+    )
+    return [c for c in cols if c.startswith("xgen_")]
 
 
 def data_columns(doltlite, db_path, branch, table):
@@ -1304,17 +1515,20 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
     tables = [line.split("|", 2)[1] for line in schema if line.startswith("table|aux_")]
     indexes = [line.split("|", 2)[1] for line in schema if line.startswith("index|aux_idx_")]
     shape_targets = list(SHAPE_TABLES) + tables
-    actions = ["create_table"]
+    actions = ["create_table", "add_column_generated"]
     if tables:
         actions.extend((
             "add_column", "add_column_default", "add_column_notnull",
             "rename_table", "drop_table",
             "create_index", "create_partial_index", "add_unique",
         ))
-    if extra_columns(doltlite, db_path, branch, rng.choice(shape_targets) if shape_targets else "kv"):
+    probe_target = rng.choice(shape_targets) if shape_targets else "kv"
+    if extra_columns(doltlite, db_path, branch, probe_target):
         actions.extend(("drop_column", "rename_column"))
     else:
         actions.extend(("add_column_default", "add_column_notnull"))
+    if extra_generated_columns(doltlite, db_path, branch, probe_target):
+        actions.append("drop_generated_column")
     # Data and indexed columns, not only the fuzzer's xcol_* extras.
     actions.extend((
         "drop_data_column", "rename_data_column", "rename_swap",
@@ -1326,7 +1540,7 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
     name = "aux_%d" % step
     sql = ""
     if action == "create_table":
-        sql = aux_create_sql(name, rng)
+        sql = aux_create_sql(name, rng, step)
     elif action == "add_column":
         sql = "ALTER TABLE %s ADD COLUMN xcol_%d TEXT;" % (rng.choice(shape_targets), step)
     elif action == "add_column_default":
@@ -1339,6 +1553,20 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
             "ALTER TABLE %s ADD COLUMN xcol_%d INTEGER NOT NULL DEFAULT 0;"
             % (rng.choice(shape_targets), step)
         )
+    elif action == "add_column_generated":
+        target = rng.choice(shape_targets)
+        cols = data_columns(doltlite, db_path, branch, target)
+        if cols:
+            sql = (
+                "ALTER TABLE %s ADD COLUMN xgen_%d INTEGER "
+                "GENERATED ALWAYS AS (length(coalesce(%s, '')) + 1) VIRTUAL;"
+                % (target, step, cols[0])
+            )
+    elif action == "drop_generated_column":
+        target = rng.choice(shape_targets)
+        gens = extra_generated_columns(doltlite, db_path, branch, target)
+        if gens:
+            sql = "ALTER TABLE %s DROP COLUMN %s;" % (target, rng.choice(gens))
     elif action == "drop_column":
         target = rng.choice(shape_targets)
         extras = extra_columns(doltlite, db_path, branch, target)
@@ -1378,17 +1606,19 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
         cols = flex_data_columns(doltlite, db_path, branch)
         if cols:
             col = rng.choice(cols)
-            sql = (
+            sql = maybe_comment_ddl(
                 "CREATE UNIQUE INDEX flex_xu_%d ON t_flex("
-                "length(coalesce(%s, '')));" % (step, col)
+                "length(coalesce(%s, '')));" % (step, col),
+                rng, step,
             )
     elif action == "partial_unique":
         cols = flex_data_columns(doltlite, db_path, branch)
         if cols:
             col = rng.choice(cols)
-            sql = (
+            sql = maybe_comment_ddl(
                 "CREATE UNIQUE INDEX flex_pu_%d ON t_flex(%s) "
-                "WHERE %s IS NOT NULL;" % (step, col, col)
+                "WHERE %s IS NOT NULL;" % (step, col, col),
+                rng, step,
             )
     elif action == "rename_table":
         sql = "ALTER TABLE %s RENAME TO %s;" % (rng.choice(tables), name)
@@ -1400,20 +1630,27 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
             doltlite, db_path, branch, target
         )
         if cols:
-            sql = "CREATE INDEX aux_idx_%d ON %s(%s);" % (step, target, cols[0])
+            sql = maybe_comment_ddl(
+                "CREATE INDEX aux_idx_%d ON %s(%s);" % (step, target, cols[0]),
+                rng, step,
+            )
     elif action == "create_partial_index":
         target = rng.choice(tables)
         cols = data_columns(doltlite, db_path, branch, target)
         if cols:
-            sql = (
+            sql = maybe_comment_ddl(
                 "CREATE INDEX aux_idx_%d ON %s(%s) WHERE %s IS NOT NULL;"
-                % (step, target, cols[0], cols[0])
+                % (step, target, cols[0], cols[0]),
+                rng, step,
             )
     elif action == "add_unique":
         target = rng.choice(tables)
         cols = extra_columns(doltlite, db_path, branch, target)
         if cols:
-            sql = "CREATE UNIQUE INDEX aux_idx_%d ON %s(%s);" % (step, target, cols[0])
+            sql = maybe_comment_ddl(
+                "CREATE UNIQUE INDEX aux_idx_%d ON %s(%s);" % (step, target, cols[0]),
+                rng, step,
+            )
     else:
         sql = "DROP INDEX %s;" % rng.choice(indexes)
     if not sql:
@@ -1434,7 +1671,7 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
     )
     changed = query_schema(doltlite, db_path, branch)
     if sql and changed == schema and action not in (
-        "drop_column", "rename_column", "add_unique",
+        "drop_column", "drop_generated_column", "rename_column", "add_unique",
     ):
         # drop/rename/unique can no-op when there is no extra column.
         if action == "create_table" or action.startswith("add_column"):
@@ -1451,11 +1688,15 @@ def mutate_shapes(doltlite, db_path, branch, rng, step):
     val = "%s_%05d" % (branch, step)
     n = rng.randrange(1000)
     k = "k%d" % key
+    wor_a = "a%d" % (branch_base(branch) + rng.randrange(1, 6))
+    wor_b = rng.randrange(1, 16)
     if action == "delete":
         if table in ("t_text", "t_wor"):
             sql = "DELETE FROM %s WHERE k=%s;" % (table, sql_quote(k))
         elif table == "t_comp":
             sql = "DELETE FROM t_comp WHERE a=%d AND b=%d;" % (key, branch_base(branch))
+        elif table == "t_wor_comp":
+            sql = "DELETE FROM t_wor_comp WHERE a=%s AND b=%d;" % (sql_quote(wor_a), wor_b)
         else:
             sql = "DELETE FROM %s WHERE id=%d;" % (table, key)
     elif table == "t_int":
@@ -1481,6 +1722,12 @@ def mutate_shapes(doltlite, db_path, branch, rng, step):
             "INSERT INTO t_wor(k, v, n) VALUES(%s, %s, %d) "
             "ON CONFLICT(k) DO UPDATE SET v=excluded.v, n=excluded.n;"
             % (sql_quote(k), sql_quote(val), n)
+        )
+    elif table == "t_wor_comp":
+        sql = (
+            "INSERT INTO t_wor_comp(a, b, v) VALUES(%s, %d, %s) "
+            "ON CONFLICT(a, b) DO UPDATE SET v=excluded.v;"
+            % (sql_quote(wor_a), wor_b, sql_quote(val))
         )
     elif table == "t_desc":
         sql = (
@@ -1776,7 +2023,7 @@ def revert_branch(doltlite, db_path, branch, model, step):
         doltlite, db_for_branch(db_path, branch), "SELECT dolt_revert('HEAD');",
         "revert_%s" % branch,
     )
-    if rc != 0 and refused(output, ("conflict", "nothing to commit", "merge commit")):
+    if rc != 0 and refused(output, ("conflict", "nothing to commit", "merge commit") + MERGE_ROLLED_BACK):
         outcomes.append(("refused", pre))
     expect_one_of(doltlite, db_path, branch, model, outcomes, "revert HEAD", output)
 
@@ -2268,6 +2515,202 @@ def reset_remote_config(doltlite, db_path, remote_path):
     )
 
 
+def temp_shadow(doltlite, db_path, branch, branches, model, rng, step):
+    """Create a TEMP TABLE shadowing kv or docs, exercise VC ops, verify main.kv."""
+    commit_branch(doltlite, db_path, branch, model, step)
+    target = rng.choice(("kv", "docs"))
+    other = rng.choice([b for b in branches if b != branch]) if len(branches) > 1 else None
+    shadow_id = 999999
+    if target == "kv":
+        create_sql = (
+            "CREATE TEMP TABLE kv(id INTEGER PRIMARY KEY, v TEXT, n INTEGER);\n"
+            "INSERT INTO temp.kv VALUES(%d, 'shadow_%d', 42);\n"
+            % (shadow_id, step)
+        )
+    else:
+        create_sql = (
+            "CREATE TEMP TABLE docs(body TEXT);\n"
+            "INSERT INTO temp.docs VALUES('shadow_%d doc');\n" % step
+        )
+    checkout_sql = ""
+    if other:
+        checkout_sql = (
+            "SELECT dolt_checkout(%s);\n"
+            "SELECT dolt_checkout(%s);\n"
+            % (sql_quote(other), sql_quote(branch))
+        )
+    sql = (
+        ".mode list\n"
+        ".separator |\n"
+        + create_sql
+        + "SELECT count(*) FROM dolt_status;\n"
+        + "SELECT count(*) FROM dolt_diff_kv;\n"
+        + "SELECT dolt_add('kv');\n"
+        + "SELECT dolt_reset('--soft');\n"
+        + checkout_sql
+        + "SELECT dolt_reset('--hard');\n"
+        + "SELECT 'MAIN_KV_CNT|' || count(*) FROM main.kv;\n"
+        + "SELECT 'SHADOW_LEAK|' || count(*) FROM main.kv WHERE id=%d;\n" % shadow_id
+        + "DROP TABLE temp.%s;\n" % target
+    )
+    out = run_sql(
+        doltlite,
+        db_for_branch(db_path, branch),
+        sql,
+        "temp_shadow_%s_%s" % (target, branch),
+        timeout=30,
+    )
+    vals = {}
+    for line in out.splitlines():
+        if "|" in line:
+            tag, _, rest = line.partition("|")
+            vals[tag] = rest
+    expected_cnt = str(len(model[branch]["working"]))
+    if vals.get("MAIN_KV_CNT") != expected_cnt:
+        raise AssertionError(
+            "TEMP %s shadow corrupted main.kv count on %s: expected=%s actual=%r"
+            % (target, branch, expected_cnt, vals.get("MAIN_KV_CNT"))
+        )
+    if vals.get("SHADOW_LEAK") != "0":
+        raise AssertionError(
+            "TEMP %s shadow leaked row into main.kv on %s" % (target, branch)
+        )
+    assert_rows(doltlite, db_path, branch, model)
+
+
+def assert_patch_and_dump(doltlite, db_path, branches, rng, tmp_dir, step):
+    """Periodically check dolt_patch('HEAD~1','HEAD') replay and dolt_dump replay."""
+    candidates = list(branches)
+    rng.shuffle(candidates)
+    chosen = None
+    for b in candidates:
+        if status_counts(doltlite, db_path, b) != (0, 0):
+            continue
+        parents = query_scalar(
+            doltlite, db_path, b,
+            "SELECT count(*) FROM dolt_commit_ancestors "
+            "WHERE commit_hash = dolt_hashof('HEAD') AND parent_hash IS NOT NULL;",
+            "patch_head_parents",
+        )
+        if parents == "0":
+            continue
+        parent_hash = branch_hash(doltlite, db_path, b, "HEAD~1")
+        grandparents = query_scalar(
+            doltlite, db_path, b,
+            "SELECT count(*) FROM dolt_commit_ancestors "
+            "WHERE commit_hash = %s AND parent_hash IS NOT NULL;" % sql_quote(parent_hash),
+            "patch_parent_parents",
+        )
+        if grandparents == "0":
+            continue
+        chosen = b
+        break
+    if chosen is None:
+        return
+
+    patch_sql = run_sql(
+        doltlite,
+        db_for_branch(db_path, chosen),
+        ".mode list\nSELECT statement FROM dolt_patch('HEAD~1', 'HEAD');\n",
+        "dolt_patch_%s" % chosen,
+        timeout=30,
+    )
+    head_kv = query_rows(doltlite, db_path, chosen)
+    head_boxes = query_scalar(
+        doltlite, db_path, chosen, "SELECT count(*) FROM boxes;", "dump_head_boxes"
+    )
+
+    work_dir = tempfile.mkdtemp(prefix="patch-dump-%d-" % step, dir=tmp_dir)
+    try:
+        # 1. Replay dolt_patch('HEAD~1', 'HEAD') onto a temp copy reset to HEAD~1.
+        patch_db = os.path.join(work_dir, "patch.db")
+        shutil.copyfile(db_path, patch_db)
+        run_sql(
+            doltlite,
+            db_for_branch(patch_db, chosen),
+            "SELECT dolt_reset('--hard', 'HEAD~1');\n",
+            "patch_reset_%s" % chosen,
+            timeout=30,
+        )
+        if patch_sql.strip():
+            run_sql(
+                doltlite,
+                db_for_branch(patch_db, chosen),
+                patch_sql + "\n",
+                "patch_replay_%s" % chosen,
+                timeout=30,
+            )
+        patched_kv = query_rows(doltlite, patch_db, chosen)
+        if patched_kv != head_kv:
+            raise AssertionError(
+                "dolt_patch replay kv mismatch on %s\nexpected=%r\nactual=%r\npatch:\n%s"
+                % (chosen, head_kv, patched_kv, patch_sql)
+            )
+
+        # 2. dolt_dump must cleanly reject vec1 when vecs is present.
+        reject_sql_file = os.path.join(work_dir, "reject.sql")
+        rc, out = run_script(
+            doltlite,
+            db_for_branch(db_path, chosen),
+            "SELECT dolt_dump('--file-name', %s, '--result-format', 'sql');\n"
+            % sql_quote(reject_sql_file),
+            "dump_reject_vec1_%s" % chosen,
+            timeout=30,
+        )
+        if rc == 0 or "virtual-table module is not part of ordinary SQLite" not in out:
+            raise AssertionError(
+                "dolt_dump with vec1 did not cleanly reject on %s (rc=%d):\n%s"
+                % (chosen, rc, out)
+            )
+
+        # 3. On a temp copy with vecs dropped, dolt_dump must succeed and replay cleanly.
+        dump_db = os.path.join(work_dir, "dump.db")
+        dump_file = os.path.join(work_dir, "dump.sql")
+        replayed_db = os.path.join(work_dir, "replayed.db")
+        shutil.copyfile(db_path, dump_db)
+        run_sql(
+            doltlite,
+            db_for_branch(dump_db, chosen),
+            "DROP TABLE IF EXISTS vecs;\n"
+            "SELECT dolt_dump('--file-name', %s, '--result-format', 'sql');\n"
+            % sql_quote(dump_file),
+            "dolt_dump_%s" % chosen,
+            timeout=30,
+        )
+        with open(dump_file, "r", encoding="utf-8") as f:
+            dumped_sql = f.read()
+        run_sql(
+            doltlite,
+            replayed_db,
+            dumped_sql + "\n",
+            "dolt_dump_replay_%s" % chosen,
+            timeout=30,
+        )
+        replayed_kv = query_rows(doltlite, replayed_db, "main")
+        if replayed_kv != head_kv:
+            raise AssertionError(
+                "dolt_dump replay kv mismatch on %s\nexpected=%r\nactual=%r"
+                % (chosen, head_kv, replayed_kv)
+            )
+        replayed_boxes = query_scalar(
+            doltlite, replayed_db, "main", "SELECT count(*) FROM boxes;", "dump_replay_boxes"
+        )
+        if replayed_boxes != head_boxes:
+            raise AssertionError(
+                "dolt_dump replay boxes count mismatch on %s: expected=%s actual=%s"
+                % (chosen, head_boxes, replayed_boxes)
+            )
+        integrity = query_scalar(
+            doltlite, replayed_db, "main", "PRAGMA integrity_check;", "dump_replay_integrity"
+        )
+        if integrity != "ok":
+            raise AssertionError(
+                "dolt_dump replay integrity_check failed on %s: %r" % (chosen, integrity)
+            )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 # kv is modelled row by row. The related tables below are not: they carry the
 # shapes whose index maintenance runs outside the VDBE (a foreign key, a plain
 # index, two partial indexes and an fts5 virtual table's shadow tables) and are
@@ -2280,7 +2723,7 @@ SEED_PARENTS = 8
 # Several PK shapes live in the same repo so one run exercises integer, TEXT,
 # composite, WITHOUT ROWID and DESC keys together. Generated columns are
 # checked after every operation with `g IS NOT <expr>`.
-SHAPE_TABLES = ("t_int", "t_text", "t_comp", "t_wor", "t_desc", "t_gen")
+SHAPE_TABLES = ("t_int", "t_text", "t_comp", "t_wor", "t_wor_comp", "t_desc", "t_gen")
 
 SHAPE_SCHEMA = (
     "CREATE TABLE t_int(\n"
@@ -2299,6 +2742,13 @@ SHAPE_SCHEMA = (
     "  PRIMARY KEY(a, b)\n"
     ");\n"
     "CREATE TABLE t_wor(k TEXT PRIMARY KEY, v TEXT, n INTEGER) WITHOUT ROWID;\n"
+    "CREATE TABLE t_wor_comp(\n"
+    "  a TEXT NOT NULL,\n"
+    "  b INTEGER NOT NULL,\n"
+    "  v TEXT,\n"
+    "  PRIMARY KEY(a, b)\n"
+    ") WITHOUT ROWID;\n"
+    "CREATE INDEX t_wor_comp_v ON t_wor_comp(v);\n"
     # PRIMARY KEY(id DESC) on a rowid table corrupts merge; WITHOUT ROWID is the
     # DESC clustered-PK shape that still round-trips.
     "CREATE TABLE t_desc(\n"
@@ -2317,6 +2767,7 @@ SHAPE_SCHEMA = (
     "INSERT INTO t_text VALUES('k0', 'base', 0);\n"
     "INSERT INTO t_comp VALUES(0, 0, 'base', 0);\n"
     "INSERT INTO t_wor VALUES('k0', 'base', 0);\n"
+    "INSERT INTO t_wor_comp VALUES('a0', 0, 'base');\n"
     "INSERT INTO t_desc VALUES(0, 'base', 0);\n"
     "INSERT INTO t_gen(id, n) VALUES(0, 0);\n"
     "CREATE TABLE t_flex(\n"
@@ -2354,6 +2805,18 @@ RELATED_SCHEMA = (
     "CREATE UNIQUE INDEX child_without_parent ON child(grp, name)\n"
     "  WHERE parent_id IS NULL;\n"
     "CREATE VIRTUAL TABLE docs USING fts5(body);\n"
+    "CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1, y0, y1);\n"
+    "INSERT INTO boxes VALUES(1, 0.0, 10.0, 0.0, 10.0);\n"
+    "CREATE VIRTUAL TABLE vecs USING vec1(vector);\n"
+    "INSERT INTO vecs(rowid, vector) VALUES\n"
+    "  (1, x'0000803f000000000000000000000000'),\n"
+    "  (2, x'000000000000803f0000000000000000'),\n"
+    "  (3, x'00000000000000000000803f00000000'),\n"
+    "  (4, x'0000000000000000000000000000803f'),\n"
+    "  (5, x'00000040000000000000000000000000'),\n"
+    "  (6, x'00000000000000400000000000000000'),\n"
+    "  (7, x'00000000000000000000004000000000'),\n"
+    "  (8, x'00000000000000000000000000000040');\n"
     "CREATE TABLE audit(id INTEGER PRIMARY KEY, note TEXT NOT NULL);\n"
     "CREATE VIEW v_seed AS SELECT id, v FROM kv;\n"
     "CREATE TRIGGER tr_seed AFTER INSERT ON child BEGIN\n"
@@ -2405,11 +2868,12 @@ def setup_repo(doltlite, db_path, remote_path=None):
 OPERATIONS = (
     ["mutate"] * 4
     + ["mutate_related"] * 3
+    + ["mutate_vtabs"] * 2
     + ["mutate_shapes"] * 3
     + ["mutate_flex"] * 2
     + ["schema_objects"] * 2
     + ["ddl"] * 3
-    + ["wrap_vc_rollback"]
+    + ["wrap_vc_rollback", "temp_shadow"]
     + ["commit_flagged", "reset_to_ref", "readonly_reset",
        "workspace_write", "clean_untracked", "merge_resolve"]
     + [
@@ -2673,12 +3137,16 @@ def main():
                 mutate_branch(doltlite, db_path, branch, model, rng, step)
             elif op == "mutate_related":
                 mutate_related(doltlite, db_path, branch, rng, step)
+            elif op == "mutate_vtabs":
+                mutate_vtabs(doltlite, db_path, branch, rng, step)
             elif op == "mutate_shapes":
                 mutate_shapes(doltlite, db_path, branch, rng, step)
             elif op == "mutate_flex":
                 mutate_flex(doltlite, db_path, branch, rng, step)
             elif op == "wrap_vc_rollback":
                 wrap_vc_rollback(doltlite, db_path, branch, model)
+            elif op == "temp_shadow":
+                temp_shadow(doltlite, db_path, branch, branches, model, rng, step)
             elif op == "schema_objects":
                 mutate_schema_objects(doltlite, db_path, branch, rng, step)
             elif op == "reindex":
@@ -2773,6 +3241,8 @@ def main():
                 run_sql(doltlite, db_path, "SELECT dolt_gc();", "gc", timeout=30)
 
             check_invariants(doltlite, db_path, branches, tags, model, rng)
+            if step % 30 == 0:
+                assert_patch_and_dump(doltlite, db_path, branches, rng, tmp, step)
             if step % 25 == 0:
                 print(
                     "  steps=%d branches=%d operations=%d"
