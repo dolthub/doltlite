@@ -1,0 +1,287 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix doltlite-vtab-reset-guards
+
+ifcapable !fts5 {
+  finish_test
+  return
+}
+
+# ---------------------------------------------------------------------------
+# #5994: doltliteRefuseShadowTableArg checks STAGED, HEAD, and source ref
+#        when the parent virtual table is absent from live main schema.
+# ---------------------------------------------------------------------------
+
+do_test 5994-after-drop-working {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE fts USING fts5(body);
+    CREATE TABLE fts_archive(id INTEGER PRIMARY KEY, note TEXT);
+    INSERT INTO fts(rowid, body) VALUES(1, 'hello');
+    INSERT INTO fts_archive VALUES(1, 'keep');
+    SELECT dolt_commit('-Am', 'base');
+    DROP TABLE fts;
+    UPDATE fts_archive SET note='changed';
+  }
+  set res {}
+  foreach sql {
+    {SELECT dolt_add('fts_data')}
+    {SELECT dolt_reset('fts_data')}
+    {SELECT dolt_checkout('--', 'fts_data')}
+    {SELECT dolt_checkout('fts_data')}
+  } {
+    lappend res [list [catch {db eval $sql} msg] $msg]
+  }
+  # Unrelated table sharing fts_ prefix is still allowed.
+  lappend res [db eval {SELECT dolt_add('fts_archive')}]
+  lappend res [db eval {SELECT table_name FROM dolt_status WHERE staged=1}]
+  set res
+} [list \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  0 \
+  fts_archive]
+
+do_test 5994-staged-drop-head-only {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE fts USING fts5(body);
+    INSERT INTO fts(rowid, body) VALUES(1, 'hello');
+    SELECT dolt_commit('-Am', 'base');
+    DROP TABLE fts;
+    SELECT dolt_add('fts');
+  }
+  set r1 [list [catch {db eval {SELECT dolt_reset('fts_data')}} m1] $m1]
+  set r2 [list [catch {db eval {SELECT dolt_checkout('HEAD', '--', 'fts_data')}} m2] $m2]
+  set r3 [db eval {SELECT dolt_reset('fts')}]
+  set r4 [db eval {SELECT count(*) FROM dolt_status WHERE staged=1}]
+  list $r1 $r2 $r3 $r4
+} [list \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  0 \
+  0]
+
+do_test 5994-staged-only-vtab {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'init');
+    CREATE VIRTUAL TABLE fts USING fts5(body);
+    INSERT INTO fts(rowid, body) VALUES(1, 'hello');
+    SELECT dolt_add('fts');
+    DROP TABLE fts;
+  }
+  set res {}
+  foreach sql {
+    {SELECT dolt_add('fts_data')}
+    {SELECT dolt_reset('fts_data')}
+    {SELECT dolt_checkout('--', 'fts_data')}
+  } {
+    lappend res [list [catch {db eval $sql} msg] $msg]
+  }
+  set res
+} [list \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}}]
+
+do_test 5994-from-other-ref {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'init');
+    SELECT dolt_checkout('-b', 'other');
+    CREATE VIRTUAL TABLE fts USING fts5(body);
+    INSERT INTO fts(rowid, body) VALUES(1, 'from other');
+    SELECT dolt_commit('-Am', 'add fts on other');
+    SELECT dolt_checkout('main');
+  }
+  set r1 [list [catch {db eval {SELECT dolt_checkout('other', '--', 'fts_data')}} m1] $m1]
+  set r2 [list [catch {db eval {SELECT dolt_checkout('other', 'fts_data')}} m2] $m2]
+  # Whole vtab checkout from other ref still works.
+  set r3 [db eval {SELECT dolt_checkout('other', '--', 'fts')}]
+  set r4 [db eval {SELECT body FROM fts WHERE fts MATCH 'other'}]
+  list $r1 $r2 $r3 $r4
+} [list \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  {1 {'fts_data' is a shadow table of virtual table 'fts': name 'fts' instead}} \
+  0 \
+  {{from other}}]
+
+# ---------------------------------------------------------------------------
+# #5995: dolt_reset('--hard', '<ref>') groups untracked vtabs with their
+#        shadow tables so collisions never leave orphans or corrupt vtabs.
+# ---------------------------------------------------------------------------
+
+do_test 5995-parent-name-collision {
+  reset_db
+  db eval {
+    CREATE TABLE v(id INTEGER PRIMARY KEY, val TEXT);
+    INSERT INTO v VALUES(1, 'regular-v');
+    SELECT dolt_commit('-Am', 'c1');
+    DROP TABLE v;
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE VIRTUAL TABLE v USING fts5(body);
+    INSERT INTO v(rowid, body) VALUES(1, 'untracked-vtab');
+    CREATE TABLE keep_me(id INTEGER PRIMARY KEY, x TEXT);
+    INSERT INTO keep_me VALUES(1, 'kept');
+  }
+  do_execsql_test 5995-parent-reset {
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  } {0}
+  set check_sql {
+    SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;
+    SELECT id, val FROM v;
+    SELECT id, x FROM keep_me;
+    SELECT count(*) FROM dolt_status WHERE table_name LIKE 'v%';
+    PRAGMA integrity_check;
+  }
+  set expected {keep_me v 1 regular-v 1 kept 0 ok}
+  set live [db eval $check_sql]
+  db close
+  sqlite3 db test.db
+  set reopen [db eval $check_sql]
+  list $live $reopen
+} [list {keep_me v 1 regular-v 1 kept 0 ok} {keep_me v 1 regular-v 1 kept 0 ok}]
+
+do_test 5995-shadow-name-collision {
+  reset_db
+  db eval {
+    CREATE TABLE v_data(id INTEGER PRIMARY KEY, val TEXT);
+    INSERT INTO v_data VALUES(1, 'regular-v-data');
+    SELECT dolt_commit('-Am', 'c1');
+    DROP TABLE v_data;
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE VIRTUAL TABLE v USING fts5(body);
+    INSERT INTO v(rowid, body) VALUES(1, 'untracked-vtab');
+    CREATE TABLE keep_me(id INTEGER PRIMARY KEY, x TEXT);
+    INSERT INTO keep_me VALUES(1, 'kept');
+  }
+  do_execsql_test 5995-shadow-reset {
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  } {0}
+  set check_sql {
+    SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;
+    SELECT id, val FROM v_data;
+    SELECT id, x FROM keep_me;
+    SELECT count(*) FROM dolt_status WHERE table_name LIKE 'v%';
+    PRAGMA integrity_check;
+  }
+  set expected {keep_me v_data 1 regular-v-data 1 kept 0 ok}
+  set live [db eval $check_sql]
+  db close
+  sqlite3 db test.db
+  set reopen [db eval $check_sql]
+  list $live $reopen
+} [list {keep_me v_data 1 regular-v-data 1 kept 0 ok} {keep_me v_data 1 regular-v-data 1 kept 0 ok}]
+
+do_test 5995-noncolliding-untracked-vtab-survives {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'c1');
+    UPDATE t SET a=20;
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE VIRTUAL TABLE u USING fts5(body);
+    INSERT INTO u(rowid, body) VALUES(1, 'survives reset');
+  }
+  db eval {SELECT dolt_reset('--hard', 'HEAD~1')}
+  db close
+  sqlite3 db test.db
+  list [db eval {SELECT a FROM t}] \
+       [db eval {SELECT body FROM u WHERE u MATCH 'survives'}] \
+       [db eval {INSERT INTO u(u) VALUES('integrity-check')}] \
+       [db eval {PRAGMA integrity_check}]
+} {10 {{survives reset}} {} ok}
+
+# ---------------------------------------------------------------------------
+# #6003: dolt_reset('<vtab>') must not unstage unrelated '<vtab>_' tables
+#        when the vtab is newly created, dropped, or altered.
+# ---------------------------------------------------------------------------
+
+do_test 6003-new-vtab-prefix-table {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'init');
+    CREATE VIRTUAL TABLE docs USING fts5(body);
+    INSERT INTO docs(rowid, body) VALUES(1, 'hello');
+    CREATE TABLE docs_archive(id INTEGER PRIMARY KEY, note TEXT);
+    INSERT INTO docs_archive VALUES(1, 'archived');
+    SELECT dolt_add('-A');
+    SELECT dolt_reset('docs');
+  }
+  db eval {
+    SELECT table_name, status FROM dolt_status WHERE staged=1 ORDER BY table_name;
+  }
+} {docs_archive {new table}}
+
+do_test 6003-dropped-vtab-prefix-table {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE docs USING fts5(body);
+    INSERT INTO docs(rowid, body) VALUES(1, 'hello');
+    CREATE TABLE docs_archive(id INTEGER PRIMARY KEY, note TEXT);
+    INSERT INTO docs_archive VALUES(1, 'v1');
+    SELECT dolt_commit('-Am', 'init');
+    DROP TABLE docs;
+    UPDATE docs_archive SET note='v2';
+    SELECT dolt_add('-A');
+    SELECT dolt_reset('docs');
+  }
+  db eval {
+    SELECT table_name, status FROM dolt_status WHERE staged=1 ORDER BY table_name;
+  }
+} {docs_archive modified}
+
+do_test 6003-altered-vtab-prefix-table {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE docs USING fts5(body);
+    INSERT INTO docs(rowid, body) VALUES(1, 'hello');
+    CREATE TABLE docs_archive(id INTEGER PRIMARY KEY, note TEXT);
+    INSERT INTO docs_archive VALUES(1, 'v1');
+    SELECT dolt_commit('-Am', 'init');
+    DROP TABLE docs;
+    CREATE VIRTUAL TABLE docs USING fts5(title, body);
+    INSERT INTO docs(rowid, title, body) VALUES(1, 't', 'hello');
+    UPDATE docs_archive SET note='v2';
+    SELECT dolt_add('-A');
+    SELECT dolt_reset('docs');
+  }
+  db eval {
+    SELECT table_name, status FROM dolt_status WHERE staged=1 ORDER BY table_name;
+  }
+} {docs_archive modified}
+
+# ---------------------------------------------------------------------------
+# #6009: resetNameIsTablePath ensures DB_SchemaLoaded so an untracked vtab
+#        on a fresh connection beats a same-named branch/tag ref.
+# ---------------------------------------------------------------------------
+
+do_test 6009-fresh-conn-untracked-vtab-beats-ref {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x INT);
+    INSERT INTO t VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_branch('v');
+    UPDATE t SET x=2;
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE VIRTUAL TABLE v USING fts5(body);
+    INSERT INTO v(rowid, body) VALUES(1, 'untracked');
+  }
+  set head_before [db one {SELECT commit_hash FROM dolt_log LIMIT 1}]
+  db close
+  sqlite3 db test.db
+  # First statement on the fresh connection (DB_SchemaLoaded is 0):
+  set rc [catch {db eval {SELECT dolt_reset('v')}} msg]
+  set head_after [db one {SELECT commit_hash FROM dolt_log LIMIT 1}]
+  list $rc $msg [expr {$head_before eq $head_after}] [db one {SELECT x FROM t}]
+} {1 {table not found} 1 2}
+
+finish_test

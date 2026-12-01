@@ -585,7 +585,8 @@ check "rtree_refusal_keeps_first_merge" "1001" \
   "$(run_sql "SELECT group_concat(id) FROM rt2 WHERE id>1000;" "$DBR")"
 rm -f "$DBR"
 
-# A checkout naming a vtab together with its shadow tables, as "." does.
+# A checkout restoring dropped vtabs via "." (which expands shadows internally)
+# or by naming the virtual tables directly; explicit shadow args are refused.
 DBC=$(mktemp -u)
 CO_BASE="CREATE TABLE base(id INTEGER PRIMARY KEY);
 INSERT INTO base VALUES(1);
@@ -602,8 +603,7 @@ INSERT INTO ft(ft) VALUES('integrity-check');
 SELECT rtreecheck('rt');
 PRAGMA integrity_check;"
 i=0
-for args in "'.'" "'HEAD','--','.'" "'ft','ft_data','rt','base'" \
-            "'ft_data','rt_node','ft','rt','base'"; do
+for args in "'.'" "'HEAD','--','.'" "'ft','rt','base'"; do
   i=$((i+1))
   rm -f "$DBC"
   run_sql "$CO_BASE
@@ -616,6 +616,20 @@ DROP TABLE ft; DROP TABLE rt; DELETE FROM base;" "$DBC" > /dev/null
 ok
 ok" "$(run_sql "SELECT dolt_checkout($args);
 $CO_CHECK" "$DBC")"
+done
+for args in "'ft','ft_data','rt','base'" "'ft_data','rt_node','ft','rt','base'"; do
+  i=$((i+1))
+  rm -f "$DBC"
+  run_sql "$CO_BASE
+DROP TABLE ft; DROP TABLE rt; DELETE FROM base;" "$DBC" > /dev/null
+  out=$(run_sql "SELECT dolt_checkout($args);" "$DBC")
+  if echo "$out" | grep -q "'ft_data' is a shadow table of virtual table 'ft': name 'ft' instead"; then
+    PASS=$((PASS+1))
+  else
+    FAIL=$((FAIL+1))
+    echo "  FAIL: checkout_dropped_vtab_shadow_refused_$i"
+    ERRORS="$ERRORS\nFAIL: checkout_dropped_vtab_shadow_refused_$i\n  expected shadow refusal, got: $out"
+  fi
 done
 rm -f "$DBC"
 run_sql "$CO_BASE
