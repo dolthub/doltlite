@@ -77,6 +77,7 @@ void catFree(Catalog *cat){
 
 void invalidateSchema(Btree *pBtree){
   assert( pBtree!=0 );
+  if( pBtree->db && pBtree->db->nSchemaLock>0 ) return;
   if( pBtree->pSchema && pBtree->xFreeSchema ){
     pBtree->xFreeSchema(pBtree->pSchema);
   }
@@ -84,10 +85,11 @@ void invalidateSchema(Btree *pBtree){
 
 void resetConnectionSchema(Btree *pBtree){
   assert( pBtree!=0 );
-  invalidateSchema(pBtree);
   if( pBtree->db ){
     sqlite3ExpirePreparedStatements(pBtree->db, 0);
     sqlite3ResetAllSchemasOfConnection(pBtree->db);
+  }else{
+    invalidateSchema(pBtree);
   }
 }
 
