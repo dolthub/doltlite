@@ -79,4 +79,105 @@ do_test canonical-large-blob-serial-type {
   }
 } {1 2 blob 134217722 10 ok}
 
+# Resolving --theirs on WITHOUT ROWID rows whose non-PK columns are all NULL
+# stores the canonical empty clustered value so hashes and diffs match.
+foreach {name schema pk1 pk2} {
+  without-rowid-int  {CREATE TABLE t(id INT PRIMARY KEY, a INT) WITHOUT ROWID} 1 2
+  without-rowid-text {CREATE TABLE t(id VARCHAR(20) PRIMARY KEY, a INT)} 'k1' 'k2'
+  without-rowid-idx  {CREATE TABLE t(id INT PRIMARY KEY, a INT) WITHOUT ROWID; CREATE INDEX ta ON t(a)} 1 2
+} {
+  reset_db
+  execsql $schema
+  execsql "
+    INSERT INTO t VALUES($pk1, 10), ($pk2, 20);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'b1');
+    UPDATE t SET a = NULL WHERE id = $pk1;
+    SELECT dolt_commit('-am', 'b1');
+  "
+  set b1_hash [db one {SELECT dolt_hashof_table('t')}]
+  execsql "
+    SELECT dolt_checkout('main');
+    UPDATE t SET a = 99 WHERE id = $pk1;
+    SELECT dolt_commit('-am', 'main');
+    BEGIN;
+  "
+  do_catchsql_test canonical-resolve-theirs-$name-merge {
+    SELECT dolt_merge('b1');
+  } {1 {Merge has 1 conflict(s). Resolve and then commit with dolt_commit.}}
+  do_test canonical-resolve-theirs-$name-hash {
+    execsql {
+      SELECT dolt_conflicts_resolve('--theirs', 't');
+      COMMIT;
+      SELECT dolt_commit('-Am', 'resolved');
+    }
+    list [expr {[db one {SELECT dolt_hashof_table('t')}] eq $b1_hash}] \
+         [db one {SELECT count(*) FROM dolt_diff_t WHERE from_commit = dolt_hashof('b1') AND to_commit = dolt_hashof('HEAD')}]
+  } {1 0}
+  do_test canonical-resolve-theirs-$name-reinsert {
+    execsql "
+      DELETE FROM t WHERE id = $pk1;
+      INSERT INTO t VALUES($pk1, NULL);
+    "
+    list [expr {[db one {SELECT dolt_hashof_table('t')}] eq $b1_hash}] \
+         [db one {SELECT count(*) FROM dolt_status}] \
+         [db one {PRAGMA integrity_check}]
+  } {1 0 ok}
+}
+
+# Dropping the last non-PK column in a 3-way merge leaves an all-PK WITHOUT ROWID
+# table whose rows must be stored canonically as empty clustered values.
+foreach {side schema} {
+  theirs {CREATE TABLE t(id INT PRIMARY KEY, a INT) WITHOUT ROWID}
+  ours   {CREATE TABLE t(id INT PRIMARY KEY, a INT) WITHOUT ROWID}
+  text   {CREATE TABLE t(id VARCHAR(20) PRIMARY KEY, a INT)}
+} {
+  reset_db
+  execsql $schema
+  execsql {
+    ALTER TABLE t DROP COLUMN a;
+    INSERT INTO t VALUES(1), (2), (3);
+  }
+  set want_hash [db one {SELECT dolt_hashof_table('t')}]
+
+  reset_db
+  execsql $schema
+  execsql {
+    INSERT INTO t VALUES(1, 10), (2, 20);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'b1');
+  }
+  if {$side eq "ours"} {
+    execsql {
+      INSERT INTO t VALUES(3, 30);
+      SELECT dolt_commit('-am', 'add 3');
+      SELECT dolt_checkout('main');
+      ALTER TABLE t DROP COLUMN a;
+      SELECT dolt_commit('-am', 'drop a');
+    }
+  } else {
+    execsql {
+      ALTER TABLE t DROP COLUMN a;
+      SELECT dolt_commit('-am', 'drop a');
+      SELECT dolt_checkout('main');
+      INSERT INTO t VALUES(3, 30);
+      SELECT dolt_commit('-am', 'add 3');
+    }
+  }
+  do_test canonical-drop-last-nonpk-$side-hash {
+    execsql {SELECT dolt_merge('b1')}
+    list [expr {[db one {SELECT dolt_hashof_table('t')}] eq $want_hash}] \
+         [execsql {SELECT id FROM t ORDER BY id}]
+  } {1 {1 2 3}}
+  do_test canonical-drop-last-nonpk-$side-reinsert {
+    execsql {
+      DELETE FROM t WHERE id = 1;
+      INSERT INTO t VALUES(1);
+    }
+    list [expr {[db one {SELECT dolt_hashof_table('t')}] eq $want_hash}] \
+         [db one {SELECT count(*) FROM dolt_status}] \
+         [db one {PRAGMA integrity_check}]
+  } {1 0 ok}
+}
+
 finish_test

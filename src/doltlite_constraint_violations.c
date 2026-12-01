@@ -324,14 +324,30 @@ static int cvAppendRow(
   ConstraintViolationTable **paTables, int *pnTables,
   const char *zTable, u8 violationType, i64 intKey,
   const u8 *pKey, int nKey, const u8 *pVal, int nVal,
-  const char *zInfoJson
+  const char *zInfoJson,
+  int *pAdded
 ){
   ConstraintViolationTable *pT;
   ConstraintViolationRow *pRow, *aNew;
-  int rc;
+  int i, rc;
 
+  if( pAdded ) *pAdded = 0;
   pT = findOrCreateViolationTable(paTables, pnTables, zTable);
   if( !pT ) return SQLITE_NOMEM;
+
+  for(i=0; i<pT->nRows; i++){
+    ConstraintViolationRow *pEx = &pT->aRows[i];
+    if( pEx->violationType==violationType
+     && pEx->intKey==intKey
+     && pEx->nKey==nKey
+     && (nKey==0 || (pEx->pKey && pKey && memcmp(pEx->pKey, pKey, (size_t)nKey)==0))
+     && pEx->nVal==nVal
+     && (nVal==0 || (pEx->pVal && pVal && memcmp(pEx->pVal, pVal, (size_t)nVal)==0))
+     && ((!pEx->zInfo && !zInfoJson)
+      || (pEx->zInfo && zInfoJson && strcmp(pEx->zInfo, zInfoJson)==0)) ){
+      return SQLITE_OK;
+    }
+  }
 
   aNew = sqlite3_realloc(pT->aRows,
       (pT->nRows + 1) * (int)sizeof(ConstraintViolationRow));
@@ -354,6 +370,7 @@ static int cvAppendRow(
     return rc;
   }
   pT->nRows++;
+  if( pAdded ) *pAdded = 1;
   return SQLITE_OK;
 }
 
@@ -472,18 +489,23 @@ int doltliteAppendConstraintViolation(
 
   pBatch = (ConstraintViolationBatch*)doltliteGetCvBatch(db);
   if( pBatch ){
+    int added = 0;
     rc = cvAppendRow(&pBatch->aTables, &pBatch->nTables, zTable,
-                     violationType, intKey, pKey, nKey, pVal, nVal, zInfoJson);
-    if( rc==SQLITE_OK ) pBatch->nAppended++;
+                     violationType, intKey, pKey, nKey, pVal, nVal, zInfoJson,
+                     &added);
+    if( rc==SQLITE_OK && added ) pBatch->nAppended++;
     return rc;
   }
 
   rc = loadAllViolations(db, cs, &aTables, &nTables);
   if( rc!=SQLITE_OK ) return rc;
-  rc = cvAppendRow(&aTables, &nTables, zTable, violationType, intKey,
-                   pKey, nKey, pVal, nVal, zInfoJson);
-  if( rc==SQLITE_OK ){
-    rc = storeUpdatedViolations(db, cs, aTables, nTables);
+  {
+    int added = 0;
+    rc = cvAppendRow(&aTables, &nTables, zTable, violationType, intKey,
+                     pKey, nKey, pVal, nVal, zInfoJson, &added);
+    if( rc==SQLITE_OK && added ){
+      rc = storeUpdatedViolations(db, cs, aTables, nTables);
+    }
   }
   freeViolationTables(aTables, nTables);
   return rc;

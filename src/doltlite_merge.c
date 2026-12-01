@@ -156,6 +156,53 @@ int hasAnySchemaConflict(
   return 0;
 }
 
+static int mergeSchemaObjectIsViewOrTrigger(
+  SchemaEntry *aAnc, int nAnc,
+  SchemaEntry *aOurs, int nOurs,
+  SchemaEntry *aTheirs, int nTheirs,
+  const char *zName
+){
+  SchemaEntry *aSide[3];
+  int k, eType = 0;
+  if( !zName ) return 0;
+  aSide[0] = findSchemaEntry(aAnc, nAnc, zName);
+  aSide[1] = findSchemaEntry(aOurs, nOurs, zName);
+  aSide[2] = findSchemaEntry(aTheirs, nTheirs, zName);
+  for(k=0; k<3; k++){
+    int e;
+    if( !aSide[k] ) continue;
+    if( aSide[k]->zType && strcmp(aSide[k]->zType, "view")==0 ){
+      e = 1;
+    }else if( aSide[k]->zType && strcmp(aSide[k]->zType, "trigger")==0 ){
+      e = 2;
+    }else{
+      return 0;
+    }
+    if( eType && eType!=e ) return 0;
+    eType = e;
+  }
+  return eType!=0;
+}
+
+static int hasAnyTableSchemaConflict(
+  MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  SchemaEntry *aAnc, int nAnc,
+  SchemaEntry *aOurs, int nOurs,
+  SchemaEntry *aTheirs, int nTheirs
+){
+  int i;
+  for(i=0; i<nConflictTables; i++){
+    if( aConflictTables[i].nSchemaObjects>0
+     && !mergeSchemaObjectIsViewOrTrigger(
+            aAnc, nAnc, aOurs, nOurs, aTheirs, nTheirs,
+            aConflictTables[i].zName) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int mergeShadowHasVtabSchemaConflict(
   sqlite3 *db,
   SchemaEntry *aSchema,
@@ -1408,7 +1455,11 @@ int doltliteMergeCatalogs(
                           pzErrMsg);
   if( rc!=SQLITE_OK ) goto merge_cleanup;
 
-  if( !bBranchMerge && hasAnySchemaConflict(aConflictTables, nConflictTables) ){
+  if( !bBranchMerge && hasAnyTableSchemaConflict(
+        aConflictTables, nConflictTables,
+        aAncSchema, nAncSchema,
+        aOursSchema, nOursSchema,
+        aTheirsSchema, nTheirsSchema) ){
     if( pzErrMsg ){
       sqlite3_free(*pzErrMsg);
       *pzErrMsg = sqlite3_mprintf("cannot apply: schema conflicts detected");

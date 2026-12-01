@@ -5,6 +5,7 @@
 #include "doltlite_ancestor.h"
 #include "doltlite_internal.h"
 #include "doltlite_merge_int.h"
+#include "doltlite_constraint_violations.h"
 #include "vdbeInt.h"
 #include <string.h>
 
@@ -405,13 +406,23 @@ static int cfClose(sqlite3_vtab_cursor *cur){
   sqlite3_free(c); return SQLITE_OK;
 }
 
+static int cfMainSchemaObjectExists(sqlite3 *db, const char *zName){
+  if( !zName ) return 0;
+  if( sqlite3FindTable(db, zName, "main")!=0 ) return 1;
+  if( db && db->nDb>0 && db->aDb[0].pSchema
+   && sqlite3HashFind(&db->aDb[0].pSchema->trigHash, zName)!=0 ){
+    return 1;
+  }
+  return 0;
+}
+
 /* Schema conflicts appear here only if the table still exists in the working root. */
 static void cfPruneDeletedSchemaConflicts(sqlite3 *db, ConflictsCur *c){
   int i;
   int nOut = 0;
   for(i=0; i<c->nTables; i++){
     ConflictTableInfo *p = &c->aTables[i];
-    if( p->nConflicts==0 && sqlite3FindTable(db, p->zName, "main")==0 ){
+    if( p->nConflicts==0 && !cfMainSchemaObjectExists(db, p->zName) ){
       freeConflictTable(p);
       continue;
     }
@@ -664,45 +675,80 @@ static char *schemaConflictDescription(
 ** schema conflict compares. */
 static int schemaConflictsLoadSides(
   sqlite3 *db,
-  const ProllyHash *pTheirHead,
+  int *pbHasSides,
   SchemaEntry **paBase, int *pnBase,
   SchemaEntry **paOurs, int *pnOurs,
   SchemaEntry **paTheirs, int *pnTheirs
 ){
-  ProllyHash ourHead, ancestorHash, baseCatalog;
+  ProllyHash ourHead, theirHead, ancestorHash;
+  ProllyHash baseCatalog, theirCatalog, sourceCommit;
   DoltliteCommit ourCommit, theirCommit, ancestorCommit;
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyCache *pCache = doltliteGetCache(db);
-  int rc;
+  u8 isMerging = 0;
+  int rc = SQLITE_OK;
 
+  *pbHasSides = 0;
+  *paBase = 0; *pnBase = 0;
+  *paOurs = 0; *pnOurs = 0;
+  *paTheirs = 0; *pnTheirs = 0;
   memset(&ourCommit, 0, sizeof(ourCommit));
   memset(&theirCommit, 0, sizeof(theirCommit));
   memset(&ancestorCommit, 0, sizeof(ancestorCommit));
-  doltliteGetSessionHead(db, &ourHead);
+
+  doltliteGetSessionMergeState(db, &isMerging, &theirHead, 0);
   doltliteGetSessionConflictsBaseCatalog(db, &baseCatalog);
-  rc = SQLITE_OK;
-  if( prollyHashIsEmpty(&baseCatalog) ){
-    rc = doltliteFindAncestor(db, &ourHead, pTheirHead, &ancestorHash);
+  doltliteGetSessionConflictsTheirCatalog(db, &theirCatalog);
+  doltliteGetSessionConflictsSourceCommit(db, &sourceCommit);
+
+  if( !(isMerging && !prollyHashIsEmpty(&theirHead))
+   && prollyHashIsEmpty(&baseCatalog)
+   && prollyHashIsEmpty(&theirCatalog) ){
+    return SQLITE_OK;
+  }
+
+  doltliteGetSessionHead(db, &ourHead);
+  if( prollyHashIsEmpty(&baseCatalog) && !prollyHashIsEmpty(&theirHead) ){
+    rc = doltliteFindAncestor(db, &ourHead, &theirHead, &ancestorHash);
     if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, &ancestorHash, &ancestorCommit);
     if( rc==SQLITE_OK ) baseCatalog = ancestorCommit.catalogHash;
   }
-  if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, &ourHead, &ourCommit);
-  if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, pTheirHead, &theirCommit);
-  if( rc==SQLITE_OK ){
+  if( rc==SQLITE_OK && prollyHashIsEmpty(&theirCatalog) ){
+    const ProllyHash *pTheir = !prollyHashIsEmpty(&theirHead) ? &theirHead
+        : (!prollyHashIsEmpty(&sourceCommit) ? &sourceCommit : 0);
+    if( pTheir ){
+      rc = doltliteLoadCommit(db, pTheir, &theirCommit);
+      if( rc==SQLITE_OK ) theirCatalog = theirCommit.catalogHash;
+    }
+  }
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&ourHead) ){
+    rc = doltliteLoadCommit(db, &ourHead, &ourCommit);
+  }
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&baseCatalog) ){
     rc = loadSchemaFromCatalog(db, cs, pCache, &baseCatalog,
                                paBase, pnBase);
   }
-  if( rc==SQLITE_OK ){
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&ourCommit.catalogHash) ){
     rc = loadSchemaFromCatalog(db, cs, pCache, &ourCommit.catalogHash,
                                paOurs, pnOurs);
   }
-  if( rc==SQLITE_OK ){
-    rc = loadSchemaFromCatalog(db, cs, pCache, &theirCommit.catalogHash,
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&theirCatalog) ){
+    rc = loadSchemaFromCatalog(db, cs, pCache, &theirCatalog,
                                paTheirs, pnTheirs);
   }
   doltliteCommitClear(&ourCommit);
   doltliteCommitClear(&theirCommit);
   doltliteCommitClear(&ancestorCommit);
+  if( rc==SQLITE_OK ){
+    *pbHasSides = 1;
+  }else{
+    freeSchemaEntries(*paBase, *pnBase);
+    freeSchemaEntries(*paOurs, *pnOurs);
+    freeSchemaEntries(*paTheirs, *pnTheirs);
+    *paBase = 0; *pnBase = 0;
+    *paOurs = 0; *pnOurs = 0;
+    *paTheirs = 0; *pnTheirs = 0;
+  }
   return rc;
 }
 
@@ -749,17 +795,15 @@ static int conflictsFoldSchemaObjects(
   int n = *pnTables;
   SchemaEntry *aBase = 0, *aOurs = 0, *aTheirs = 0;
   int nBase = 0, nOurs = 0, nTheirs = 0;
-  ProllyHash theirHead;
-  u8 isMerging = 0;
+  int hasSides = 0;
   int i, nOut = 0, nObjects = 0;
   int rc;
 
   for(i=0; i<n && a[i].nConflicts!=0; i++){}
   if( i>=n ) return SQLITE_OK;
-  doltliteGetSessionMergeState(db, &isMerging, &theirHead, 0);
-  if( !isMerging || prollyHashIsEmpty(&theirHead) ) return SQLITE_OK;
-  rc = schemaConflictsLoadSides(db, &theirHead, &aBase, &nBase,
+  rc = schemaConflictsLoadSides(db, &hasSides, &aBase, &nBase,
                                 &aOurs, &nOurs, &aTheirs, &nTheirs);
+  if( rc!=SQLITE_OK || !hasSides ) return rc;
   for(i=0; rc==SQLITE_OK && i<n; i++){
     if( a[i].nConflicts==0 && a[i].zName
      && schemaObjectConflictType(aBase, nBase, aOurs, nOurs,
@@ -810,16 +854,13 @@ int doltliteForEachConflictAsDolt(
 static int schemaConflictsLoadRows(SchemaConflictsCur *pCur, sqlite3 *db){
   ConflictTableInfo *aTables = 0;
   int nTables = 0;
-  ProllyHash theirHead;
   SchemaEntry *aBase = 0, *aOurs = 0, *aTheirs = 0;
   int nBase = 0, nOurs = 0, nTheirs = 0;
   ChunkStore *cs = doltliteGetChunkStore(db);
-  u8 isMerging = 0;
+  int hasSides = 0;
   int i, nSchemaRows = 0;
   int rc;
 
-  doltliteGetSessionMergeState(db, &isMerging, &theirHead, 0);
-  if( !isMerging || prollyHashIsEmpty(&theirHead) ) return SQLITE_OK;
   rc = loadAllConflicts(db, cs, &aTables, &nTables);
   if( rc!=SQLITE_OK ) goto done;
   for(i=0; i<nTables; i++){
@@ -827,9 +868,9 @@ static int schemaConflictsLoadRows(SchemaConflictsCur *pCur, sqlite3 *db){
   }
   if( nSchemaRows==0 ) goto done;
 
-  rc = schemaConflictsLoadSides(db, &theirHead, &aBase, &nBase,
+  rc = schemaConflictsLoadSides(db, &hasSides, &aBase, &nBase,
                                 &aOurs, &nOurs, &aTheirs, &nTheirs);
-  if( rc!=SQLITE_OK ) goto done;
+  if( rc!=SQLITE_OK || !hasSides ) goto done;
 
   pCur->aRows = sqlite3_malloc(nSchemaRows*(int)sizeof(SchemaConflictRow));
   if( !pCur->aRows ){ rc = SQLITE_NOMEM; goto done; }
@@ -1256,17 +1297,14 @@ static int conflictsSchemaObjectConflict(
 ){
   SchemaEntry *aBase = 0, *aOurs = 0, *aTheirs = 0;
   int nBase = 0, nOurs = 0, nTheirs = 0;
-  ProllyHash theirHead;
-  u8 isMerging = 0;
+  int hasSides = 0;
   int rc;
 
   *peType = 0;
   *pzSide = 0;
-  doltliteGetSessionMergeState(db, &isMerging, &theirHead, 0);
-  if( !isMerging || prollyHashIsEmpty(&theirHead) ) return SQLITE_OK;
-  rc = schemaConflictsLoadSides(db, &theirHead, &aBase, &nBase,
+  rc = schemaConflictsLoadSides(db, &hasSides, &aBase, &nBase,
                                 &aOurs, &nOurs, &aTheirs, &nTheirs);
-  if( rc==SQLITE_OK ){
+  if( rc==SQLITE_OK && hasSides ){
     SchemaEntry *pSide = useOurs ? findSchemaEntry(aOurs, nOurs, zName)
                                  : findSchemaEntry(aTheirs, nTheirs, zName);
     *peType = schemaObjectConflictType(aBase, nBase, aOurs, nOurs,
@@ -1924,6 +1962,129 @@ static char *conflictsQualifySchemaObjectMain(const char *zSql, u8 eObject){
   return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
 }
 
+static int conflictsSaveViewTriggers(
+  sqlite3 *db,
+  const char *zView,
+  char **azTables,
+  const u8 *aObject,
+  int nTables,
+  char ***pazTrigs,
+  int *pnTrigs
+){
+  sqlite3_stmt *pStmt = 0;
+  char **az = 0;
+  int n = 0;
+  int rc;
+
+  *pazTrigs = 0;
+  *pnTrigs = 0;
+  rc = sqlite3_prepare_v2(db,
+      "SELECT name, sql FROM main.sqlite_master "
+      "WHERE type='trigger' AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL",
+      -1, &pStmt, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = sqlite3_bind_text(pStmt, 1, zView, -1, SQLITE_STATIC);
+  if( rc==SQLITE_OK ){
+    int stepRc;
+    while( (stepRc = sqlite3_step(pStmt))==SQLITE_ROW ){
+      const char *zName = (const char*)sqlite3_column_text(pStmt, 0);
+      const char *zSql = (const char*)sqlite3_column_text(pStmt, 1);
+      int k, skip = 0;
+      if( !zName || !zSql ) continue;
+      for(k=0; k<nTables; k++){
+        if( aObject[k]==CF_SCHEMA_OBJECT_TRIGGER && azTables[k]
+         && sqlite3_stricmp(azTables[k], zName)==0 ){
+          skip = 1;
+          break;
+        }
+      }
+      if( skip ) continue;
+      {
+        char *zCopy = sqlite3_mprintf("%s", zSql);
+        char **aNew;
+        if( !zCopy ){ rc = SQLITE_NOMEM; break; }
+        aNew = sqlite3_realloc64(az, sizeof(char*)*(sqlite3_uint64)(n + 1));
+        if( !aNew ){
+          sqlite3_free(zCopy);
+          rc = SQLITE_NOMEM;
+          break;
+        }
+        az = aNew;
+        az[n++] = zCopy;
+      }
+    }
+    if( rc==SQLITE_OK && stepRc!=SQLITE_DONE ) rc = stepRc;
+  }
+  {
+    int finRc = sqlite3_finalize(pStmt);
+    if( rc==SQLITE_OK ) rc = finRc;
+  }
+  if( rc!=SQLITE_OK ){
+    doltliteFreeStringArray(az, n);
+    return rc;
+  }
+  *pazTrigs = az;
+  *pnTrigs = n;
+  return SQLITE_OK;
+}
+
+static int conflictsTableNeedsRowConstraintCheck(sqlite3 *db, const char *zTable){
+  Table *pTab = sqlite3FindTable(db, zTable, "main");
+  Index *pIdx;
+  int i;
+  if( !pTab || !IsOrdinaryTable(pTab) ) return 0;
+  if( pTab->pCheck || (pTab->tabFlags & TF_Strict)!=0 ) return 1;
+  for(i=0; i<pTab->nCol; i++){
+    if( pTab->aCol[i].notNull ) return 1;
+  }
+  for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+    if( IsUniqueIndex(pIdx) && (HasRowid(pTab) || !IsPrimaryKeyIndex(pIdx)) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int conflictsDetectRowConstraintViolations(
+  sqlite3 *db,
+  const ProllyHash *pPreCat,
+  const char **azApplied,
+  int nApplied,
+  char **pzErr
+){
+  int nUnique = 0, nCheck = 0, nNotNull = 0, nStrict = 0;
+  int bOwnBatch = 0;
+  int rc;
+
+  if( nApplied<=0 ) return SQLITE_OK;
+  bOwnBatch = !doltliteConstraintViolationBatchActive(db);
+  rc = bOwnBatch ? doltliteConstraintViolationBatchBegin(db) : SQLITE_OK;
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeUniqueViolations(
+        db, pPreCat, pzErr, &nUnique, azApplied, nApplied);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeCheckViolations(
+        db, pPreCat, pzErr, &nCheck, azApplied, nApplied);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeNotNullViolations(
+        db, pPreCat, pzErr, &nNotNull, azApplied, nApplied);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeStrictViolations(
+        db, pPreCat, pzErr, &nStrict, azApplied, nApplied);
+  }
+  if( bOwnBatch ){
+    int erc = doltliteConstraintViolationBatchEnd(db, rc==SQLITE_OK);
+    if( rc==SQLITE_OK ) rc = erc;
+  }
+  if( rc==SQLITE_OK && (nUnique + nCheck + nNotNull + nStrict)>0 ){
+    rc = doltliteRefreshConstraintViolationTables(db);
+  }
+  return rc;
+}
+
 static void conflictsResolveParsedFunc(
   sqlite3_context *ctx,
   int useOurs,
@@ -1935,7 +2096,7 @@ static void conflictsResolveParsedFunc(
   ConflictTableInfo table;
   int found = 0;
   int needsSeal = 0;
-  int i, j, rc;
+  int i, j, pass, rc;
   int nTables = 0;
   char **azTables = 0;
   u8 *aObject = 0;
@@ -1948,11 +2109,14 @@ static void conflictsResolveParsedFunc(
   char **azRebuild = 0;
   int nRebuild = 0;
   char *zOwnedError = 0;
+  ProllyHash preResolveCat;
+  int bNeedRowCvCheck = 0;
 
   int bBegan = 0;
   int bSp = 0;
   const char *zError = 0;
 
+  memset(&preResolveCat, 0, sizeof(preResolveCat));
   if(!cs){ sqlite3_result_error(ctx,"no database",-1); return; }
 
   rc = conflictsExpandSchemasName(db, nArg, azArg, &nTables, &azTables);
@@ -2057,21 +2221,53 @@ static void conflictsResolveParsedFunc(
       rc = conflictsCountFkViolations(db, azTables[i],
                                       &aaFkBefore[i], &anFkBefore[i]);
       if( rc!=SQLITE_OK ) goto resolve_error;
+      if( !bNeedRowCvCheck
+       && conflictsTableNeedsRowConstraintCheck(db, azTables[i]) ){
+        bNeedRowCvCheck = 1;
+      }
+    }
+    if( bNeedRowCvCheck ){
+      rc = doltliteFlushCatalogToHash(db, &preResolveCat);
+      if( rc!=SQLITE_OK ) goto resolve_error;
     }
   }
 
+  for(pass=0; pass<2; pass++)
   for(i=0; i<nTables; i++){
+    int isTrig = aObject[i]==CF_SCHEMA_OBJECT_TRIGGER;
+    if( pass==0 && isTrig ) continue;
+    if( pass==1 && !isTrig ) continue;
     if( aObject[i] ){
-      char *zDrop = sqlite3_mprintf("DROP %s IF EXISTS main.\"%w\"",
-          aObject[i]==CF_SCHEMA_OBJECT_VIEW ? "VIEW" : "TRIGGER", azTables[i]);
-      rc = zDrop ? sqlite3_exec(db, zDrop, 0, 0, 0) : SQLITE_NOMEM;
-      sqlite3_free(zDrop);
+      char **azKeepTrigs = 0;
+      int nKeepTrigs = 0;
+      int k;
+      if( aObject[i]==CF_SCHEMA_OBJECT_VIEW && azSideView[i] ){
+        rc = conflictsSaveViewTriggers(db, azTables[i], azTables, aObject,
+                                       nTables, &azKeepTrigs, &nKeepTrigs);
+        if( rc!=SQLITE_OK ){
+          zError = "failed to apply the chosen schema definition";
+          goto resolve_error;
+        }
+      }
+      {
+        char *zDrop = sqlite3_mprintf("DROP %s IF EXISTS main.\"%w\"",
+            aObject[i]==CF_SCHEMA_OBJECT_VIEW ? "VIEW" : "TRIGGER", azTables[i]);
+        rc = zDrop ? sqlite3_exec(db, zDrop, 0, 0, 0) : SQLITE_NOMEM;
+        sqlite3_free(zDrop);
+      }
       if( rc==SQLITE_OK && azSideView[i] ){
         char *zCreate = conflictsQualifySchemaObjectMain(
             azSideView[i], aObject[i]);
         rc = zCreate ? doltliteExecStoredSql(db, zCreate) : SQLITE_NOMEM;
         sqlite3_free(zCreate);
       }
+      for(k=0; rc==SQLITE_OK && k<nKeepTrigs; k++){
+        char *zCreate = conflictsQualifySchemaObjectMain(
+            azKeepTrigs[k], CF_SCHEMA_OBJECT_TRIGGER);
+        rc = zCreate ? doltliteExecStoredSql(db, zCreate) : SQLITE_NOMEM;
+        sqlite3_free(zCreate);
+      }
+      doltliteFreeStringArray(azKeepTrigs, nKeepTrigs);
       if( rc!=SQLITE_OK ){
         zError = "failed to apply the chosen schema definition";
         goto resolve_error;
@@ -2090,16 +2286,28 @@ static void conflictsResolveParsedFunc(
       if( rc!=SQLITE_OK ) goto resolve_error;
       if( found ){
         {
+          static const u8 zEmptyVal = 0;
+          Table *pTab = sqlite3FindTable(db, azTables[i], "main");
+          int bIntKey = pTab ? (HasRowid(pTab)!=0) : 1;
           DoltliteRawRow *aRow = sqlite3_malloc64(
               sizeof(DoltliteRawRow)*(u64)(table.nConflicts+1));
           rc = aRow ? SQLITE_OK : SQLITE_NOMEM;
-          for(j=0; aRow && j<table.nConflicts; j++){
+          for(j=0; rc==SQLITE_OK && j<table.nConflicts; j++){
             DoltliteConflictRow *cr = &table.aRows[j];
             aRow[j].pKey = cr->pKey;
             aRow[j].nKey = cr->nKey;
             aRow[j].intKey = cr->intKey;
-            aRow[j].pVal = cr->pTheirVal;
-            aRow[j].nVal = cr->nTheirVal;
+            if( cr->pTheirVal && cr->nTheirVal>0 && pTab ){
+              int nCanon = cr->nTheirVal;
+              rc = doltliteCanonicalRowValue(
+                  pTab, bIntKey, &cr->pTheirVal, &nCanon);
+              cr->nTheirVal = nCanon;
+              aRow[j].pVal = cr->pTheirVal ? cr->pTheirVal : &zEmptyVal;
+              aRow[j].nVal = cr->nTheirVal;
+            }else{
+              aRow[j].pVal = cr->pTheirVal;
+              aRow[j].nVal = cr->nTheirVal;
+            }
           }
           if( rc==SQLITE_OK ){
             rc = doltliteApplyRawRowMutations(db, azTables[i],
@@ -2138,6 +2346,30 @@ static void conflictsResolveParsedFunc(
                                       "created foreign key violations",
                                       azTables[i]);
         rc = zOwnedError ? SQLITE_CONSTRAINT_FOREIGNKEY : SQLITE_NOMEM;
+        zError = zOwnedError;
+        goto resolve_error;
+      }
+    }
+    if( bNeedRowCvCheck ){
+      const char **azCheck = sqlite3_malloc64(
+          sizeof(const char*)*(sqlite3_uint64)(nTables + 1));
+      int nCheck = 0;
+      if( !azCheck ){
+        rc = SQLITE_NOMEM;
+        goto resolve_error;
+      }
+      for(i=0; i<nTables; i++){
+        if( aApplied[i]
+         && conflictsTableNeedsRowConstraintCheck(db, azTables[i]) ){
+          azCheck[nCheck++] = azTables[i];
+        }
+      }
+      if( nCheck>0 ){
+        rc = conflictsDetectRowConstraintViolations(
+            db, &preResolveCat, azCheck, nCheck, &zOwnedError);
+      }
+      sqlite3_free((void*)azCheck);
+      if( rc!=SQLITE_OK ){
         zError = zOwnedError;
         goto resolve_error;
       }
