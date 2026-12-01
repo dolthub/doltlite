@@ -650,6 +650,108 @@ static int statusIndexRootsDifferForTable(
 
 static int statusHideRebasePlan(sqlite3 *db, const char *zName);
 
+/* The index schema rows of one catalog, grouped by table name (ASCII
+** case-insensitive) and in schema order within a table, so the per-table
+** comparisons read one table's rows instead of the whole schema. */
+typedef struct StatusIndexRows StatusIndexRows;
+struct StatusIndexRows {
+  SchemaEntry *a;
+  int *aPos;
+  int n;
+};
+
+typedef struct StatusIndexKey StatusIndexKey;
+struct StatusIndexKey {
+  const char *zTbl;
+  int iPos;
+};
+
+static int statusIndexKeyCmp(const void *pA, const void *pB){
+  const StatusIndexKey *a = (const StatusIndexKey*)pA;
+  const StatusIndexKey *b = (const StatusIndexKey*)pB;
+  int c = sqlite3_stricmp(a->zTbl, b->zTbl);
+  return c ? c : a->iPos - b->iPos;
+}
+
+static void statusIndexRowsFree(StatusIndexRows *p){
+  sqlite3_free(p->a);
+  sqlite3_free(p->aPos);
+  memset(p, 0, sizeof(*p));
+}
+
+static int statusIndexRowsInit(
+  StatusIndexRows *p,
+  const SchemaEntry *aSchema, int nSchema
+){
+  StatusIndexKey *aKey;
+  int i, n = 0;
+  memset(p, 0, sizeof(*p));
+  for(i=0; i<nSchema; i++){
+    if( aSchema[i].zType && strcmp(aSchema[i].zType, "index")==0
+     && aSchema[i].zTblName ){
+      n++;
+    }
+  }
+  if( n==0 ) return SQLITE_OK;
+  aKey = sqlite3_malloc64((sqlite3_uint64)n * sizeof(StatusIndexKey));
+  p->a = sqlite3_malloc64((sqlite3_uint64)n * sizeof(SchemaEntry));
+  p->aPos = sqlite3_malloc64((sqlite3_uint64)n * sizeof(int));
+  if( !aKey || !p->a || !p->aPos ){
+    sqlite3_free(aKey);
+    statusIndexRowsFree(p);
+    return SQLITE_NOMEM;
+  }
+  n = 0;
+  for(i=0; i<nSchema; i++){
+    if( aSchema[i].zType && strcmp(aSchema[i].zType, "index")==0
+     && aSchema[i].zTblName ){
+      aKey[n].zTbl = aSchema[i].zTblName;
+      aKey[n].iPos = i;
+      n++;
+    }
+  }
+  qsort(aKey, (size_t)n, sizeof(StatusIndexKey), statusIndexKeyCmp);
+  for(i=0; i<n; i++){
+    p->a[i] = aSchema[aKey[i].iPos];
+    p->aPos[i] = aKey[i].iPos;
+  }
+  p->n = n;
+  sqlite3_free(aKey);
+  return SQLITE_OK;
+}
+
+static int statusIndexRowsFor(
+  const StatusIndexRows *p,
+  const char *zTbl,
+  SchemaEntry **pa,
+  int **paPos
+){
+  int lo = 0, hi = p->n, n = 0;
+  while( lo<hi ){
+    int mid = lo + (hi - lo)/2;
+    if( sqlite3_stricmp(p->a[mid].zTblName, zTbl)<0 ){
+      lo = mid + 1;
+    }else{
+      hi = mid;
+    }
+  }
+  while( lo+n<p->n && sqlite3_stricmp(p->a[lo+n].zTblName, zTbl)==0 ) n++;
+  *pa = p->a ? &p->a[lo] : 0;
+  if( paPos ) *paPos = p->aPos ? &p->aPos[lo] : 0;
+  return n;
+}
+
+static int statusIndexTableSeenBefore(
+  const SchemaEntry *a, const int *aPos, int n,
+  const char *zTbl, int iBefore
+){
+  int i;
+  for(i=0; i<n && aPos[i]<iBefore; i++){
+    if( strcmp(a[i].zTblName, zTbl)==0 ) return 1;
+  }
+  return 0;
+}
+
 static int statusCompareIndexSchemaObjects(
   DoltliteStatusCursor *pCur,
   sqlite3 *db,
@@ -662,13 +764,22 @@ static int statusCompareIndexSchemaObjects(
   int staged,
   const char *zFilter
 ){
-  int i, j;
-  int rc = SQLITE_OK;
+  int i;
+  int rc;
+  StatusIndexRows fromRows, toRows;
+
+  memset(&toRows, 0, sizeof(toRows));
+  rc = statusIndexRowsInit(&fromRows, aFrom, nFrom);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = statusIndexRowsInit(&toRows, aTo, nTo);
+  if( rc!=SQLITE_OK ) goto index_schema_done;
 
   /* One comparison per parent table; rename pairs attribute changes to the new name. */
   for(i=0; i<nFrom+nTo; i++){
     const SchemaEntry *pRow = i<nFrom ? &aFrom[i] : &aTo[i-nFrom];
-    int seen = 0;
+    SchemaEntry *aF, *aT, *aMate;
+    int *aFPos, *aTPos;
+    int nF, nT, nMate;
     struct TableEntry *pFromEnt;
     struct TableEntry *pToEnt;
     struct TableEntry *pMate = 0;
@@ -683,16 +794,14 @@ static int statusCompareIndexSchemaObjects(
      || doltliteFindShadowOwner(db, aFromVtab, nFromVtab, pRow->zTblName) ){
       continue;
     }
-    for(j=0; j<i; j++){
-      const SchemaEntry *pPrev = j<nFrom ? &aFrom[j] : &aTo[j-nFrom];
-      if( pPrev->zType && strcmp(pPrev->zType, "index")==0
-       && pPrev->zTblName
-       && strcmp(pPrev->zTblName, pRow->zTblName)==0 ){
-        seen = 1;
-        break;
-      }
+    nF = statusIndexRowsFor(&fromRows, pRow->zTblName, &aF, &aFPos);
+    nT = statusIndexRowsFor(&toRows, pRow->zTblName, &aT, &aTPos);
+    if( statusIndexTableSeenBefore(aF, aFPos, nF, pRow->zTblName,
+                                   i<nFrom ? i : nFrom)
+     || (i>=nFrom && statusIndexTableSeenBefore(aT, aTPos, nT,
+                                                pRow->zTblName, i-nFrom)) ){
+      continue;
     }
-    if( seen ) continue;
     if( statusHideRebasePlan(db, pRow->zTblName) ) continue;
     pFromEnt = doltliteFindTableByName(aFromEnt, nFromEnt, pRow->zTblName);
     pToEnt = doltliteFindTableByName(aToEnt, nToEnt, pRow->zTblName);
@@ -703,8 +812,9 @@ static int statusCompareIndexSchemaObjects(
                                      pFromEnt, 1, &pMate);
       if( rc!=SQLITE_OK ) goto index_schema_done;
       if( pMate ){
-        if( !statusIndexNameSetsMatch(aFrom, nFrom, pRow->zTblName,
-                                      aTo, nTo, pMate->zName) ){
+        nMate = statusIndexRowsFor(&toRows, pMate->zName, &aMate, 0);
+        if( !statusIndexNameSetsMatch(aF, nF, pRow->zTblName,
+                                      aMate, nMate, pMate->zName) ){
           rc = statusMaybeAddParentSchemaChange(pCur, pMate->zName,
                                                 staged, zFilter);
           if( rc!=SQLITE_OK ) goto index_schema_done;
@@ -718,8 +828,9 @@ static int statusCompareIndexSchemaObjects(
                                      pToEnt, 0, &pMate);
       if( rc!=SQLITE_OK ) goto index_schema_done;
       if( pMate ){
-        if( !statusIndexNameSetsMatch(aFrom, nFrom, pMate->zName,
-                                      aTo, nTo, pRow->zTblName) ){
+        nMate = statusIndexRowsFor(&fromRows, pMate->zName, &aMate, 0);
+        if( !statusIndexNameSetsMatch(aMate, nMate, pMate->zName,
+                                      aT, nT, pRow->zTblName) ){
           rc = statusMaybeAddParentSchemaChange(pCur, pRow->zTblName,
                                                 staged, zFilter);
           if( rc!=SQLITE_OK ) goto index_schema_done;
@@ -742,11 +853,10 @@ static int statusCompareIndexSchemaObjects(
       if( rc!=SQLITE_OK ) goto index_schema_done;
       if( ignored ) continue;
     }
-    if( doltliteIndexSchemaRowsDifferForTable(aFrom, nFrom, aTo, nTo,
-                                              pRow->zTblName)
-     || statusIndexRootsDifferForTable(aFrom, nFrom, aFromEnt, nFromEnt,
+    if( doltliteIndexSchemaRowsDifferForTable(aF, nF, aT, nT, pRow->zTblName)
+     || statusIndexRootsDifferForTable(aF, nF, aFromEnt, nFromEnt,
                                        pRow->zTblName,
-                                       aTo, nTo, aToEnt, nToEnt,
+                                       aT, nT, aToEnt, nToEnt,
                                        pRow->zTblName) ){
       rc = statusMaybeAddParentSchemaChange(pCur, pRow->zTblName,
                                             staged, zFilter);
@@ -755,6 +865,8 @@ static int statusCompareIndexSchemaObjects(
   }
 
 index_schema_done:
+  statusIndexRowsFree(&fromRows);
+  statusIndexRowsFree(&toRows);
   return rc;
 }
 
