@@ -227,6 +227,7 @@ static int csCommitResolveAppendPoint(
   i64 *pOrigFileSize,
   i64 *pDurableTo,
   i64 *pBatchStart,
+  i64 *pPendingStart,
   int *pSectorSize
 ){
   int rc = SQLITE_OK;
@@ -323,11 +324,20 @@ static int csCommitResolveAppendPoint(
   }
   *pFileSize = fileSize;
   *pOrigFileSize = fileSize;
-  *pDurableTo = fileSize > 0 ? fileSize : (i64)CHUNK_MANIFEST_SIZE;
-  *pBatchStart = *pDurableTo;
-  if( fileSize > 0 && sectorSize > 1 && (*pBatchStart % sectorSize)!=0 ){
-    *pBatchStart += sectorSize - 1;
-    *pBatchStart -= *pBatchStart % sectorSize;
+  if( cs->staging.nRecentUncommitted > 0 && cs->staging.iUncommittedStart > 0 ){
+    *pDurableTo = cs->staging.iUncommittedStart;
+    *pBatchStart = cs->staging.iUncommittedBatchStart > 0
+                 ? cs->staging.iUncommittedBatchStart
+                 : cs->staging.iUncommittedStart;
+    *pPendingStart = fileSize;
+  }else{
+    *pDurableTo = fileSize > 0 ? fileSize : (i64)CHUNK_MANIFEST_SIZE;
+    *pBatchStart = *pDurableTo;
+    if( fileSize > 0 && sectorSize > 1 && (*pBatchStart % sectorSize)!=0 ){
+      *pBatchStart += sectorSize - 1;
+      *pBatchStart -= *pBatchStart % sectorSize;
+    }
+    *pPendingStart = *pBatchStart;
   }
   *pSectorSize = sectorSize;
   return SQLITE_OK;
@@ -456,6 +466,7 @@ static void csCommitPublishStaging(
 
   cs->staging.nRecentUncommitted = 0;
   cs->staging.iUncommittedStart = 0;
+  cs->staging.iUncommittedBatchStart = 0;
   cs->staging.nWriteBuf = 0;
   if( cs->staging.nWriteBufAlloc > CS_WRITEBUF_RETAIN_MAX ){
     sqlite3_free(cs->staging.pWriteBuf);
@@ -481,6 +492,7 @@ static int csCommitToFile(
   i64 writeOff = 0;
   i64 durableTo = 0;
   i64 batchStart = 0;
+  i64 pendingStart = 0;
   i64 contentEnd = 0;
   int sectorSize = 1;
   CsFileLock lockFd = CS_FILE_LOCK_INIT;
@@ -501,7 +513,8 @@ static int csCommitToFile(
 
   rc = csCommitResolveAppendPoint(
       cs, hadFile, lockHeld, &lockFd, &lockName,
-      &fileSize, &origFileSize, &durableTo, &batchStart, &sectorSize);
+      &fileSize, &origFileSize, &durableTo, &batchStart, &pendingStart,
+      &sectorSize);
   if( rc!=SQLITE_OK ){
     /* Open-before-lock never held the commit lock; unlock is a no-op. */
     if( !lockHeld ) csFileUnlock(lockFd, &lockName);
@@ -514,7 +527,7 @@ static int csCommitToFile(
   if( rc!=SQLITE_OK ) goto commit_done;
 
   rc = csCommitPlanPendingIndex(
-      cs, batchStart, crashWriteActive,
+      cs, pendingStart, crashWriteActive,
       aSmallCommittedPending,
       (int)(sizeof(aSmallCommittedPending)/sizeof(aSmallCommittedPending[0])),
       &aCommittedPending, &aMergePending, &aMerged, &nMerged, &useRecent);
@@ -593,7 +606,8 @@ static int csCommitToFile(
       }
       if( bRecord && !cs->isBuffer ){
         int bSealed = 0;
-        rc = csTailHasSealedRoot(cs, fileSize, physFileSize, sectorSize,
+        rc = csTailHasSealedRoot(cs, fileSize, physFileSize,
+                                 csClampedSectorSize(cs->file.pFile),
                                  &bSealed);
         if( rc==SQLITE_OK && bSealed ) rc = SQLITE_BUSY_SNAPSHOT;
         if( rc!=SQLITE_OK ) goto commit_done;
@@ -615,15 +629,15 @@ static int csCommitToFile(
       }
       if( nNeed>CS_ZERO_TAIL_MAX_COMMIT ){
         cs->nTailStreak = 0;
-      }else if( physFileSize<batchStart+nNeed ){
+      }else if( physFileSize<pendingStart+nNeed ){
         if( cs->nTailStreak==0 ){
           cs->nTailStreak = 1;
-        }else if( !csZeroFillWithinLimit(batchStart + CS_ZERO_TAIL_BYTES) ){
+        }else if( !csZeroFillWithinLimit(pendingStart + CS_ZERO_TAIL_BYTES) ){
           cs->bTailFull = 1;
         }else{
           static const u8 aZeroTail[65536];
-          i64 iZero = physFileSize>batchStart ? physFileSize : batchStart;
-          i64 iZeroEnd = batchStart + CS_ZERO_TAIL_BYTES;
+          i64 iZero = physFileSize>pendingStart ? physFileSize : pendingStart;
+          i64 iZeroEnd = pendingStart + CS_ZERO_TAIL_BYTES;
           while( iZero<iZeroEnd && rc==SQLITE_OK ){
             int n = (int)MIN(iZeroEnd-iZero, (i64)sizeof(aZeroTail));
             rc = sqlite3OsWrite(cs->file.pFile, aZeroTail, n, iZero);
@@ -669,7 +683,7 @@ static int csCommitToFile(
     if( rc != SQLITE_OK ) goto commit_done;
   }
 
-  writeOff = batchStart;
+  writeOff = pendingStart;
 
   /* Chunks before the root; recovery ignores them until a later valid root. */
   if( cs->staging.nPending > 0 ){
@@ -985,6 +999,7 @@ void chunkStoreRollback(ChunkStore *cs){
         sqlite3EndBenignMalloc();
       }
       cs->staging.iUncommittedStart = 0;
+      cs->staging.iUncommittedBatchStart = 0;
     }
     cs->staging.nWriteBuf = 0;
   }

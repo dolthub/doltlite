@@ -28,6 +28,7 @@ struct ChunkStaging {
   int nRecentAlloc;
   int nRecentUncommitted;
   i64 iUncommittedStart;
+  i64 iUncommittedBatchStart;
   int *aRecentHT;
   int *aRecentHTNext;
   int nRecentHTBuilt;

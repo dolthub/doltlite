@@ -63,7 +63,6 @@ int csOpenWithOptions(ChunkStore *cs, sqlite3_vfs *pVfs,
                       const char *zFilename, int flags, int noReadLock);
 int csSyncFile(ChunkStore *cs);
 int csClampedSectorSize(sqlite3_file *pFile);
-int csZeroTailProbeSize(sqlite3_file *pFile);
 int csTailHasRecord(ChunkStore *cs, i64 physSize, int *pHas);
 int csTailHasRecordAt(ChunkStore *cs, i64 iOff, i64 physSize, int *pHas);
 int csTailHasSealedRoot(ChunkStore *cs, i64 iFrom, i64 physSize,
@@ -80,6 +79,11 @@ int csManifestHashStateOffsetless(const u8 *aBuf);
 int csValidateWalRootManifest(const ChunkStore *cs, const u8 *aBuf,
                               i64 iRootOffset);
 int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut);
+void csCaptureDamageFinger(ChunkStore *cs);
 int csDamageFingerDiffers(ChunkStore *cs);
+int csStoreHasAnyBranchTipOrAncestor(ChunkStore *pSrc,
+                                     const ProllyHash *pSrcRefsHash,
+                                     ChunkStore *pCand,
+                                     const BranchRef *aBr, int nBr, int *pHas);
 
 #endif /* CHUNK_STORE_INT_H */

@@ -86,24 +86,41 @@ int csDiskStateMatchesMemory(ChunkStore *cs){
 static int csSkipZeroTail(ChunkStore *cs, i64 *pSize){
   i64 iPos = cs->file.iFileSize;
   i64 iEnd = *pSize;
+  int sectorSize = csClampedSectorSize(cs->file.pFile);
+  int bSkipped = 0;
   u8 a[1 + CHUNK_MANIFEST_SIZE];
   if( cs->wal.iWalOffset<=0 || iPos<=0 || iPos>=iEnd ) return SQLITE_OK;
   if( sqlite3OsRead(cs->file.pFile, a, 1, iEnd-1)!=SQLITE_OK ) return SQLITE_IOERR;
   if( a[0] ) return SQLITE_OK;
   while( iPos<iEnd ){
+    int n = (int)MIN(iEnd - iPos, (i64)sizeof(a));
     i64 iNext;
-    int rc = sqlite3OsRead(cs->file.pFile, a, (int)sizeof(a), iPos);
-    if( rc==SQLITE_IOERR_SHORT_READ ) rc = SQLITE_OK;
+    int rc = sqlite3OsRead(cs->file.pFile, a, n, iPos);
+    if( rc==SQLITE_IOERR_SHORT_READ ) break;
     if( rc!=SQLITE_OK ) return rc;
-    if( a[0]==CS_WAL_TAG_CHUNK ){
+    if( a[0]==CS_WAL_TAG_CHUNK && n>=CS_WAL_CHUNK_HDR_SIZE ){
       iNext = iPos + CS_WAL_CHUNK_HDR_SIZE
             + (i64)CS_READ_U32(a + CS_WAL_CHUNK_LEN_OFF);
-    }else if( a[0]==CS_WAL_TAG_ROOT ){
+    }else if( a[0]==CS_WAL_TAG_ROOT && n==(int)sizeof(a) ){
+      int hashState = csManifestHashState(a + 1, iPos);
+      if( hashState==CS_MANIFEST_HASH_BAD ){
+        hashState = csManifestHashStateOffsetless(a + 1);
+      }
+      if( CS_READ_U32(a + 1)!=CHUNK_STORE_MAGIC
+       || hashState!=CS_MANIFEST_HASH_OK
+       || csValidateWalRootManifest(cs, a + 1, iPos)!=SQLITE_OK ){
+        break;
+      }
       iNext = iPos + (i64)sizeof(a);
       *pSize = iNext;
       if( CS_READ_I64(a + 1 + CS_MANIFEST_NEXT_OFF_OFF)>iNext ){
         iNext = CS_READ_I64(a + 1 + CS_MANIFEST_NEXT_OFF_OFF);
       }
+      bSkipped = 0;
+    }else if( a[0]==0 && sectorSize>1 && !bSkipped
+           && (iPos % sectorSize)!=0 ){
+      iNext = iPos + (sectorSize - (iPos % sectorSize));
+      bSkipped = 1;
     }else{
       break;
     }
@@ -118,6 +135,8 @@ static int csSkipZeroTail(ChunkStore *cs, i64 *pSize){
 int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut){
   i64 physSize = 0;
   u8 aRoot[1 + CHUNK_MANIFEST_SIZE];
+  int bMoved = 0;
+  int rcMoved;
   int hashState;
 
   if( cs->bPublishDeferred ){
@@ -126,6 +145,13 @@ int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut){
   }
   memset(pOut, 0, sizeof(*pOut));
   if( cs->file.pFile==0 ) return 0;
+  rcMoved = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED,
+                                 &bMoved);
+  if( rcMoved==SQLITE_NOTFOUND ){
+    bMoved = 0;
+  }else if( rcMoved!=SQLITE_OK || bMoved ){
+    return 0;
+  }
   /* Tail from the file, not WAL bookkeeping: a peer may have appended. */
   if( csContentFileSize(cs, &physSize)!=SQLITE_OK ) return 0;
   if( csSkipZeroTail(cs, &physSize)!=SQLITE_OK ) return 0;
@@ -529,19 +555,14 @@ int chunkStoreReadPublishedBranchWorkingSet(
   int bHas = 0;
   int rc;
 
+  *pFound = 0;
+  memset(pWorkingSet, 0, sizeof(*pWorkingSet));
   if( cs->isMemory || cs->isBuffer || !cs->file.zFilename ){
     return chunkStoreReadDiskBranchWorkingSet(cs, zName, pWorkingSet, pFound);
   }
   if( !csReadDiskRefsHash(cs, &refsHash) ){
-    /* Not the in-memory refs: they carry this command's own unpublished
-    ** working set. The committed refs are the last state seen on disk. */
-    if( prollyHashIsEmpty(&cs->refs.committedRefsHash) ){
-      return chunkStoreReadDiskBranchWorkingSet(cs, zName, pWorkingSet, pFound);
-    }
-    refsHash = cs->refs.committedRefsHash;
+    return csOpenDiskBranchWorkingSet(cs, zName, pWorkingSet, pFound);
   }
-  *pFound = 0;
-  memset(pWorkingSet, 0, sizeof(*pWorkingSet));
   /* A peer's refs blob enters this handle's index when the handle reloads,
   ** which a lock taken under a pinned snapshot or inside another hold does
   ** not do. */
