@@ -1516,20 +1516,11 @@ static void doltCheckoutParsedFunc(
   }
 
   {
-    u8 isMerging = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( isMerging ){
-      doltliteVcResultError(ctx, db, "unresolved merge conflicts \xe2\x80\x94 commit or abort first");
-      return;
-    }
-    if( doltliteSessionHasUnresolvedConflicts(db) ){
-      doltliteVcResultError(ctx, db, "unresolved conflicts \xe2\x80\x94 resolve them or roll back first");
-      return;
-    }
-    if( doltliteSessionHasConstraintViolations(db) ){
-      doltliteVcResultError(ctx, db, "unresolved constraint violations \xe2\x80\x94 resolve them or roll back first");
-      return;
-    }
+    u8 isMerging = 0; ProllyHash mergeCommit;
+    doltliteGetSessionMergeState(db, &isMerging, &mergeCommit, 0);
+    if( isMerging ){ doltliteVcResultError(ctx, db, "unresolved merge conflicts \xe2\x80\x94 commit or abort first"); return; }
+    if( doltliteSessionHasUnresolvedConflicts(db) ){ doltliteVcResultError(ctx, db, "unresolved conflicts \xe2\x80\x94 resolve them or roll back first"); return; }
+    if( !prollyHashIsEmpty(&mergeCommit) && doltliteSessionHasConstraintViolations(db) ){ doltliteVcResultError(ctx, db, "unresolved constraint violations \xe2\x80\x94 resolve them or abort first"); return; }
     if( doltliteSessionHasPendingReplayCommit(db) ){
       u8 replayKind = 0;
       doltliteGetSessionReplayState(db, &replayKind, 0, 0, 0, 0);

@@ -884,75 +884,54 @@ int rebuildDisjointSchemaRows(
 
   for(i=0; i<nAncSchema; i++){
     rc = appendMergedHiddenIndexRow(db, &root, pMaster->flags, &iNextRowid,
-                                    aMerged, nMerged,
-                                    aAncSchema, nAncSchema,
-                                    aOursSchema, nOursSchema,
-                                    aTheirsSchema, nTheirsSchema,
-                                    aConflictTables, nConflictTables,
-                                    aRemap, nRemap,
-                                    aAncSchema[i].zName);
+        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+        aRemap, nRemap, aAncSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
   for(i=0; i<nOursSchema; i++){
     if( findSchemaEntry(aAncSchema, nAncSchema, aOursSchema[i].zName) ) continue;
     rc = appendMergedHiddenIndexRow(db, &root, pMaster->flags, &iNextRowid,
-                                    aMerged, nMerged,
-                                    aAncSchema, nAncSchema,
-                                    aOursSchema, nOursSchema,
-                                    aTheirsSchema, nTheirsSchema,
-                                    aConflictTables, nConflictTables,
-                                    aRemap, nRemap,
-                                    aOursSchema[i].zName);
+        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+        aRemap, nRemap, aOursSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
   for(i=0; i<nTheirsSchema; i++){
     if( findSchemaEntry(aAncSchema, nAncSchema, aTheirsSchema[i].zName) ) continue;
     if( findSchemaEntry(aOursSchema, nOursSchema, aTheirsSchema[i].zName) ) continue;
     rc = appendMergedHiddenIndexRow(db, &root, pMaster->flags, &iNextRowid,
-                                    aMerged, nMerged,
-                                    aAncSchema, nAncSchema,
-                                    aOursSchema, nOursSchema,
-                                    aTheirsSchema, nTheirsSchema,
-                                    aConflictTables, nConflictTables,
-                                    aRemap, nRemap,
-                                    aTheirsSchema[i].zName);
+        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+        aRemap, nRemap, aTheirsSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
 
   for(i=0; i<nAncSchema; i++){
     rc = appendMergedAuxSchemaRow(db, &root, pMaster->flags, &iNextRowid,
-                                  aMerged, nMerged, aAncSchema, nAncSchema,
-                                  aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
-                                  aConflictTables, nConflictTables, aRemap, nRemap,
-                                  aAncSchema[i].zType, aAncSchema[i].zName);
+        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+        aRemap, nRemap, aAncSchema[i].zType, aAncSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
   for(i=0; i<nOursSchema; i++){
     if( findSchemaEntryInNamespace(aAncSchema, nAncSchema,
-                                   aOursSchema[i].zType, aOursSchema[i].zName) ){
-      continue;
-    }
+                                   aOursSchema[i].zType, aOursSchema[i].zName) ) continue;
     rc = appendMergedAuxSchemaRow(db, &root, pMaster->flags, &iNextRowid,
-                                  aMerged, nMerged, aAncSchema, nAncSchema,
-                                  aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
-                                  aConflictTables, nConflictTables, aRemap, nRemap,
-                                  aOursSchema[i].zType, aOursSchema[i].zName);
+        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+        aRemap, nRemap, aOursSchema[i].zType, aOursSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
   for(i=0; i<nTheirsSchema; i++){
     if( findSchemaEntryInNamespace(aAncSchema, nAncSchema,
-                                   aTheirsSchema[i].zType, aTheirsSchema[i].zName) ){
-      continue;
-    }
+                                   aTheirsSchema[i].zType, aTheirsSchema[i].zName) ) continue;
     if( findSchemaEntryInNamespace(aOursSchema, nOursSchema,
-                                   aTheirsSchema[i].zType, aTheirsSchema[i].zName) ){
-      continue;
-    }
+                                   aTheirsSchema[i].zType, aTheirsSchema[i].zName) ) continue;
     rc = appendMergedAuxSchemaRow(db, &root, pMaster->flags, &iNextRowid,
-                                  aMerged, nMerged, aAncSchema, nAncSchema,
-                                  aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
-                                  aConflictTables, nConflictTables, aRemap, nRemap,
-                                  aTheirsSchema[i].zType, aTheirsSchema[i].zName);
+        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+        aRemap, nRemap, aTheirsSchema[i].zType, aTheirsSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
 
