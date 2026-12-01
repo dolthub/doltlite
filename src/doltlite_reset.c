@@ -615,6 +615,89 @@ static int resetNameInList(char **az, int n, const char *zName){
   return 0;
 }
 
+static int resetTriggerIsInsteadOf(const char *zSql){
+  const char *p = zSql;
+  int tt = 0;
+  int n;
+  if( !zSql ) return 0;
+  n = doltliteAdvanceSqlToken(&p, 0, &tt);
+  if( tt!=TK_CREATE ) return 0;
+  n = doltliteAdvanceSqlToken(&p, n, &tt);
+  if( tt==TK_TEMP ) n = doltliteAdvanceSqlToken(&p, n, &tt);
+  if( tt!=TK_TRIGGER ) return 0;
+  n = doltliteAdvanceSqlToken(&p, n, &tt);
+  if( tt==TK_IF ){
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+    if( tt!=TK_NOT ) return 0;
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+    if( tt!=TK_EXISTS ) return 0;
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+  }
+  if( n<=0 ) return 0;
+  n = doltliteAdvanceSqlToken(&p, n, &tt);
+  if( tt==TK_DOT ){
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+    if( n<=0 ) return 0;
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+  }
+  return n>0 && tt==TK_INSTEAD;
+}
+
+static const SchemaEntry *resetFindTableOrView(
+  const SchemaEntry *a,
+  int n,
+  const char *zName
+){
+  int i;
+  for(i=0; zName && i<n; i++){
+    if( a[i].zName && a[i].zType
+     && (strcmp(a[i].zType, "table")==0 || strcmp(a[i].zType, "view")==0)
+     && sqlite3_stricmp(a[i].zName, zName)==0 ){
+      return &a[i];
+    }
+  }
+  return 0;
+}
+
+static int resetTriggerTargetValid(
+  sqlite3 *db,
+  const SchemaEntry *pTrig,
+  const SchemaEntry *aTargetSchema,
+  int nTargetSchema,
+  const SchemaEntry *aWorkSchema,
+  int nWorkSchema,
+  char **azUntracked,
+  int nUntracked
+){
+  const SchemaEntry *pTarget;
+  const SchemaEntry *pOwner;
+  int isInsteadOf;
+  if( !pTrig->zTblName || !pTrig->zSql ) return 0;
+  if( sqlite3_strnicmp(pTrig->zTblName, "sqlite_", 7)==0 ) return 0;
+  isInsteadOf = resetTriggerIsInsteadOf(pTrig->zSql);
+  pTarget = resetFindTableOrView(aTargetSchema, nTargetSchema, pTrig->zTblName);
+  if( pTarget ){
+    if( strcmp(pTarget->zType, "view")==0 ) return isInsteadOf;
+    if( doltliteSchemaEntryIsVtab(pTarget) ) return 0;
+    if( doltliteFindShadowOwner(db, aTargetSchema, nTargetSchema,
+                                pTrig->zTblName) ){
+      return 0;
+    }
+    return !isInsteadOf;
+  }
+  pTarget = resetFindTableOrView(aWorkSchema, nWorkSchema, pTrig->zTblName);
+  if( !pTarget ) return 0;
+  if( strcmp(pTarget->zType, "view")==0 ) return isInsteadOf;
+  if( !resetNameInList(azUntracked, nUntracked, pTarget->zName) ) return 0;
+  if( doltliteSchemaEntryIsVtab(pTarget) ) return 0;
+  pOwner = doltliteFindShadowOwner(db, aWorkSchema, nWorkSchema,
+                                   pTrig->zTblName);
+  if( pOwner && resetNameInList(azUntracked, nUntracked, pOwner->zName) ){
+    return 0;
+  }
+  return !isInsteadOf;
+}
+
 static int doltlitePreserveUntrackedOnHardReset(
   sqlite3 *db,
   ChunkStore *cs,
@@ -895,6 +978,15 @@ static int doltlitePreserveUntrackedOnHardReset(
         }
       }
       clearSchemaEntry(p);
+    }
+    for(k=0; rc==SQLITE_OK && k<nWorkSchema && preserveSchemas; k++){
+      SchemaEntry *p = &aWorkSchema[k];
+      if( !p->zType || !p->zName || strcmp(p->zType, "trigger")!=0 ) continue;
+      if( !resetTriggerTargetValid(db, p, aTargetSchema, nTargetSchema,
+                                   aWorkSchema, nWorkSchema,
+                                   azUntracked, nUntracked) ){
+        clearSchemaEntry(p);
+      }
     }
     /* Build FROM the target so dropped tracked tables are restored, then
     ** append untracked entries past the target range (working numbers can

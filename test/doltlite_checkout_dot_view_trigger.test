@@ -352,4 +352,138 @@ do_faultsim_test 3.6-oom-checkout-nonconst-missing -faults oom-transient -prep {
   faultsim_integrity_check
 }
 
+# #6046: dolt_checkout('<ref>', '--', '.') and dolt_checkout('--', 'dolt_schemas', '<tbl>')
+# drop views/triggers before table drops/creates and restore them afterward.
+do_test 4.1-checkout-ref-dot-view-over-table {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    CREATE VIEW v AS SELECT 1 AS x;
+    SELECT dolt_commit('-Am', 'with view');
+    SELECT dolt_branch('has_view');
+    DROP VIEW v;
+    CREATE TABLE v(id INTEGER PRIMARY KEY, y TEXT);
+    INSERT INTO v VALUES(1, 'table-row');
+    SELECT dolt_commit('-Am', 'with table');
+  }
+  list \
+    [db eval {SELECT dolt_checkout('has_view', '--', '.')}] \
+    [db eval {SELECT type FROM sqlite_master WHERE name='v'}] \
+    [db eval {SELECT x FROM v}] \
+    [db eval {SELECT length(dolt_commit('-m', 'restore view'))}] \
+    [db eval {SELECT count(*) FROM dolt_status}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 view 1 40 0 ok}
+
+do_test 4.2-checkout-ref-dot-table-over-view {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    CREATE TABLE v(id INTEGER PRIMARY KEY, y TEXT);
+    INSERT INTO v VALUES(1, 'table-row');
+    SELECT dolt_commit('-Am', 'with table');
+    SELECT dolt_branch('has_table');
+    DROP TABLE v;
+    CREATE VIEW v AS SELECT 1 AS x;
+    SELECT dolt_commit('-Am', 'with view');
+  }
+  list \
+    [db eval {SELECT dolt_checkout('has_table', '--', '.')}] \
+    [db eval {SELECT type FROM sqlite_master WHERE name='v'}] \
+    [db eval {SELECT id, y FROM v}] \
+    [db eval {SELECT length(dolt_commit('-m', 'restore table'))}] \
+    [db eval {SELECT count(*) FROM dolt_status}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 table {1 table-row} 40 0 ok}
+
+do_test 4.3-checkout-schemas-before-dropped-table {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+    CREATE TABLE log(v TEXT);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log VALUES(NEW.a);
+    END;
+    INSERT INTO t VALUES(1, 'orig');
+    SELECT dolt_commit('-Am', 'base');
+    DROP TABLE t;
+  }
+  list \
+    [db eval {SELECT dolt_checkout('--', 'dolt_schemas', 't')}] \
+    [db eval {SELECT id, a FROM t}] \
+    [db eval {SELECT name FROM sqlite_master WHERE type='trigger'}] \
+    [db eval {INSERT INTO t VALUES(2, 'fired'); SELECT v FROM log ORDER BY rowid}] \
+    [db eval {SELECT count(*) FROM dolt_status WHERE table_name IN ('t','dolt_schemas')}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 {1 orig} tr {orig fired} 1 ok}
+
+do_test 4.4-checkout-dot-staged-table-drop-with-trigger {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+    CREATE TABLE log(v TEXT);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log VALUES(NEW.a);
+    END;
+    INSERT INTO t VALUES(1, 'orig');
+    SELECT dolt_commit('-Am', 'base');
+    DROP TABLE t;
+    SELECT dolt_add('t');
+  }
+  list \
+    [db eval {SELECT dolt_checkout('--', '.')}] \
+    [db eval {SELECT id, a FROM t}] \
+    [db eval {SELECT name FROM sqlite_master WHERE type='trigger'}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 {1 orig} tr ok}
+
+# #6062: dolt_commit('-am') succeeds when a staged new table is replaced
+# by a view while dolt_schemas is tracked.
+do_test 4.5-commit-am-staged-table-replaced-by-view {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    CREATE VIEW v0 AS SELECT 1 AS n;
+    SELECT dolt_commit('-Am', 'track schemas');
+    CREATE TABLE x(id INTEGER PRIMARY KEY, a INT);
+    CREATE INDEX ix_x ON x(a);
+    INSERT INTO x VALUES(1, 2);
+    SELECT dolt_add('x');
+    DROP TABLE x;
+    CREATE VIEW x AS SELECT 42 AS answer;
+  }
+  set h [db one {SELECT dolt_commit('-am', 'replace staged table with view')}]
+  db close
+  sqlite3 db test.db
+  list \
+    [string length $h] \
+    [db eval {SELECT type, name FROM sqlite_master WHERE name IN ('x','ix_x') ORDER BY name}] \
+    [db eval {SELECT answer FROM x}] \
+    [db eval {SELECT count(*) FROM dolt_status}] \
+    [db eval {PRAGMA integrity_check}]
+} {40 {view x} 42 0 ok}
+
+do_test 4.6-commit-am-staged-table-replaced-by-view-case {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    CREATE VIEW v0 AS SELECT 1 AS n;
+    SELECT dolt_commit('-Am', 'track schemas');
+    CREATE TABLE Foo(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO Foo VALUES(1, 2);
+    SELECT dolt_add('Foo');
+    DROP TABLE Foo;
+    CREATE VIEW foo AS SELECT 99 AS answer;
+  }
+  set h [db one {SELECT dolt_commit('-am', 'replace staged Foo with view foo')}]
+  db close
+  sqlite3 db test.db
+  list \
+    [string length $h] \
+    [db eval {SELECT type, name FROM sqlite_master WHERE lower(name)='foo'}] \
+    [db eval {SELECT answer FROM foo}] \
+    [db eval {SELECT count(*) FROM dolt_status}] \
+    [db eval {PRAGMA integrity_check}]
+} {40 {view foo} 99 0 ok}
+
 finish_test

@@ -452,7 +452,7 @@ static int ignoreSetLoadCatalog(
   return rc;
 }
 
-int doltliteIgnoreSetLoad(
+static int doltliteIgnoreSetLoad(
   sqlite3 *db,
   const ProllyHash *pCatalog,
   DoltliteIgnoreSet **ppSet,
@@ -475,7 +475,7 @@ int doltliteIgnoreSetLoad(
   return SQLITE_OK;
 }
 
-int doltliteIgnoreSetCheck(
+static int doltliteIgnoreSetCheck(
   const DoltliteIgnoreSet *p,
   const char *zTable,
   int *pIgnored,
@@ -621,6 +621,38 @@ int doltliteVtabSkipIgnored(
   if( rc!=SQLITE_OK ) return rc;
   *pSkip = ignored;
   return SQLITE_OK;
+}
+
+int doltliteCheckIgnoreContextAt(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const char *zName,
+  int *pIgnored,
+  const ProllyHash *pCatalog,
+  DoltliteIgnoreSet **ppSet
+){
+  DoltliteIgnoreSet *pOwn = 0;
+  char *zIgnErr = 0;
+  int rc = SQLITE_OK;
+  *pIgnored = 0;
+  if( !ppSet ) ppSet = &pOwn;
+  if( !*ppSet ) rc = doltliteIgnoreSetLoad(db, pCatalog, ppSet, &zIgnErr);
+  if( rc==SQLITE_OK ){
+    rc = doltliteIgnoreSetCheck(*ppSet, zName, pIgnored, &zIgnErr);
+  }
+  doltliteIgnoreSetFree(pOwn);
+  if( rc==SQLITE_CONSTRAINT ){
+    if( zIgnErr ){
+      sqlite3_result_error(context, zIgnErr, -1);
+      sqlite3_free(zIgnErr);
+    }else{
+      sqlite3_result_error(context, "dolt_ignore conflict", -1);
+    }
+  }else if( rc!=SQLITE_OK ){
+    sqlite3_free(zIgnErr);
+    sqlite3_result_error_code(context, rc);
+  }
+  return rc;
 }
 
 int doltliteIgnoreRegister(sqlite3 *db){

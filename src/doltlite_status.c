@@ -455,6 +455,19 @@ static int statusCompareDoltSchemas(
   rc = statusSchemaHasViewOrTrigger(db, pNewRoot, flags, &newHas);
   if( rc!=SQLITE_OK ) return rc;
   if( !oldHas && newHas ){
+    if( staged==0 ){
+      int ignored = 0;
+      char *zIgnErr = 0;
+      int irc = statusCheckIgnoreObject(db, "dolt_schemas", &ignored, &zIgnErr);
+      if( irc==SQLITE_CONSTRAINT ){
+        sqlite3_free(pCur->base.pVtab->zErrMsg);
+        pCur->base.pVtab->zErrMsg = zIgnErr;
+        return SQLITE_ERROR;
+      }
+      sqlite3_free(zIgnErr);
+      if( irc!=SQLITE_OK ) return irc;
+      if( ignored ) return SQLITE_OK;
+    }
     return addRow(pCur, "dolt_schemas", staged, "new table");
   }
   if( oldHas && !newHas ){

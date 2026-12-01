@@ -922,15 +922,32 @@ int doltliteSchemasRegister(sqlite3 *db){
   return rc;
 }
 
-int doltliteRevertViewsAndTriggers(
-  sqlite3 *db,
-  SchemaEntry *aSourceSchema,
-  int nSourceSchema
-){
+int doltliteAdvanceSqlToken(const char **pp, int prevLen, int *pType){
+  int n;
+  *pp += prevLen;
+  while( (n = (int)sqlite3GetToken((const u8*)*pp, pType))>0
+      && (*pType==TK_SPACE || *pType==TK_COMMENT) ){
+    *pp += n;
+  }
+  return n;
+}
+
+int doltliteSchemaHasViewOrTrigger(const SchemaEntry *aSchema, int nSchema){
+  int i;
+  for(i=0; i<nSchema; i++){
+    const char *zType = aSchema[i].zType;
+    if( zType && (strcmp(zType, "view")==0 || strcmp(zType, "trigger")==0) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int doltliteDropViewsAndTriggers(sqlite3 *db){
   sqlite3_stmt *pStmt = 0;
   char **azDrop = 0;
   int nDrop = 0;
-  int i, rc, bTrigger;
+  int i, rc;
 
   /* Collect first: dropping while the statement walks the schema would
   ** invalidate it. */
@@ -964,7 +981,16 @@ int doltliteRevertViewsAndTriggers(
   }
   for(i=0; i<nDrop; i++) sqlite3_free(azDrop[i]);
   sqlite3_free(azDrop);
-  if( rc!=SQLITE_OK ) return rc;
+  return rc;
+}
+
+int doltliteRestoreViewsAndTriggers(
+  sqlite3 *db,
+  SchemaEntry *aSourceSchema,
+  int nSourceSchema
+){
+  int i, bTrigger;
+  int rc = SQLITE_OK;
 
   /* Views first: an INSTEAD OF trigger needs its view to exist. */
   for(bTrigger=0; rc==SQLITE_OK && bTrigger<2; bTrigger++)

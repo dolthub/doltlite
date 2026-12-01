@@ -1999,8 +1999,17 @@ int doltliteSortKeyFromPkValues(sqlite3 *db, const char *zTable,
     int nVal, sqlite3_value **apVal, u8 **ppKey, int *pnKey);
 int doltliteLoadLiveTableSql(sqlite3 *db, const char *zName,
                              int *pFound, char **pzSql);
-int doltliteRevertViewsAndTriggers(sqlite3 *db, struct SchemaEntry *aSourceSchema,
+int doltliteDropViewsAndTriggers(sqlite3 *db);
+int doltliteRestoreViewsAndTriggers(sqlite3 *db,
+                                    struct SchemaEntry *aSourceSchema,
+                                    int nSourceSchema);
+int doltliteCheckoutDropSchemas(sqlite3 *db, sqlite3_context *context);
+int doltliteCheckoutRestoreSchemas(sqlite3 *db, sqlite3_context *context,
+                                   struct SchemaEntry *aSourceSchema,
                                    int nSourceSchema);
+int doltliteSchemaHasViewOrTrigger(const struct SchemaEntry *aSchema,
+                                   int nSchema);
+int doltliteAdvanceSqlToken(const char **pp, int prevLen, int *pType);
 int doltliteMasterViewTriggerRowsDiffer(sqlite3 *db, const ProllyHash *pOldRoot,
                                         const ProllyHash *pNewRoot, u8 flags,
                                         int *pDiffer);

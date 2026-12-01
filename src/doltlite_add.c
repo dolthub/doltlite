@@ -27,15 +27,6 @@ static void addFreeEntries(
   doltliteFreeCatalog(aNew, nNew);
 }
 
-static void addResultIgnoreConflict(sqlite3_context *context, char *zIgnErr){
-  if( zIgnErr ){
-    sqlite3_result_error(context, zIgnErr, -1);
-    sqlite3_free(zIgnErr);
-  }else{
-    sqlite3_result_error(context, "dolt_ignore conflict", -1);
-  }
-}
-
 static int addCheckIgnoreAt(
   sqlite3 *db,
   sqlite3_context *context,
@@ -44,23 +35,8 @@ static int addCheckIgnoreAt(
   const ProllyHash *pCatalog,
   DoltliteIgnoreSet **ppSet
 ){
-  DoltliteIgnoreSet *pOwn = 0;
-  char *zIgnErr = 0;
-  int rc = SQLITE_OK;
-  *pIgnored = 0;
-  if( !ppSet ) ppSet = &pOwn;
-  if( !*ppSet ) rc = doltliteIgnoreSetLoad(db, pCatalog, ppSet, &zIgnErr);
-  if( rc==SQLITE_OK ){
-    rc = doltliteIgnoreSetCheck(*ppSet, zName, pIgnored, &zIgnErr);
-  }
-  doltliteIgnoreSetFree(pOwn);
-  if( rc==SQLITE_CONSTRAINT ){
-    addResultIgnoreConflict(context, zIgnErr);
-  }else if( rc!=SQLITE_OK ){
-    sqlite3_free(zIgnErr);
-    sqlite3_result_error_code(context, rc);
-  }
-  return rc;
+  return doltliteCheckIgnoreContextAt(db, context, zName, pIgnored,
+                                      pCatalog, ppSet);
 }
 
 static int addCheckIgnore(
@@ -314,6 +290,7 @@ static int addComposeStageAllMaster(
   const SchemaEntry *aStagedSchema,
   int nStagedSchema,
   const u8 *aKeepStagedVtab,
+  int bStageSchemas,
   struct TableEntry *aNew,
   int nNew
 ){
@@ -363,7 +340,7 @@ static int addComposeStageAllMaster(
             &pWorkingMaster->root, pWorkingMaster->flags,
             pStagedMaster ? &pStagedMaster->root : 0,
             pStagedMaster ? pStagedMaster->flags : 0,
-            azTouched, nTouched, aNew, nNew, 1, &composedRoot, 0);
+            azTouched, nTouched, aNew, nNew, bStageSchemas, &composedRoot, 0);
     if( rc==SQLITE_OK ){
       pNewMaster->root = composedRoot;
       pNewMaster->schemaHash = pWorkingMaster->schemaHash;
@@ -569,7 +546,7 @@ static int addStageAllTables(
   int nWorkSchema = 0;
   int nStagedSchema = 0;
   int k;
-  int useWorkingHash = 1;
+  int useWorkingHash = 1, bStageSchemas = 1;
   int rc;
   AddNameIndex workingIdx;
   DoltliteIgnoreSet *pIgnore = 0;
@@ -622,6 +599,15 @@ static int addStageAllTables(
   rc = addNameIndexInit(&workingIdx, aWorking, nWorking);
   if( rc!=SQLITE_OK ) goto stage_all_done;
   workingIdxInit = 1;
+
+  if( !bForce && doltliteSchemaHasViewOrTrigger(aWorkSchema, nWorkSchema)
+   && !doltliteSchemaHasViewOrTrigger(aStagedSchema, nStagedSchema) ){
+    int ignored = 0;
+    rc = addCheckIgnoreAt(db, context, "dolt_schemas", &ignored,
+        pStagedOut ? pWorkingHash : 0, &pIgnore);
+    if( rc!=SQLITE_OK ) goto stage_all_done;
+    if( ignored ){ bStageSchemas = 0; useWorkingHash = 0; }
+  }
 
   for(k=0; k<nWorkSchema; k++){
     int ignored = 0;
@@ -770,7 +756,7 @@ static int addStageAllTables(
   rc = addComposeStageAllMaster(db,
       aWorking, nWorking, aUseWorking, aStaged, nStaged, aKeepStaged,
       aWorkSchema, nWorkSchema, aUseWorkVtab,
-      aStagedSchema, nStagedSchema, aKeepStagedVtab,
+      aStagedSchema, nStagedSchema, aKeepStagedVtab, bStageSchemas,
       aNew, nNew);
   if( rc==SQLITE_OK ) rc = addWriteStagedCatalog(db, cs, aNew, nNew, pStagedOut,
       pStagedOut ? pWorkingHash : 0);
@@ -1145,6 +1131,12 @@ static int addStageNamedTables(
     }
     if( sqlite3_stricmp(zTable, "dolt_schemas")==0
      && !sqlite3FindTable(db, zTable, "main") ){
+      if( !bForce && !doltliteSchemaHasViewOrTrigger(aStagedSchema, nStagedSchema) ){
+        int ignored = 0;
+        rc = addCheckIgnore(db, context, "dolt_schemas", &ignored);
+        if( rc!=SQLITE_OK ){ ADDNAMED_FREE_ALL(); return rc; }
+        if( ignored ) continue;
+      }
       stageSchemas = 1;
       updateMaster = 1;
       continue;
