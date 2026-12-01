@@ -1323,15 +1323,148 @@ static int conflictsNamesInConflict(
   return SQLITE_OK;
 }
 
+static int conflictsAppendUniqueName(
+  char ***paz,
+  int *pn,
+  const char *zName
+){
+  int i;
+  char **aNew;
+  char *zCopy;
+  if( !zName ) return SQLITE_OK;
+  for(i=0; i<*pn; i++){
+    if( sqlite3_stricmp((*paz)[i], zName)==0 ) return SQLITE_OK;
+  }
+  zCopy = sqlite3_mprintf("%s", zName);
+  if( !zCopy ) return SQLITE_NOMEM;
+  aNew = sqlite3_realloc64(*paz, sizeof(char*)*(sqlite3_uint64)(*pn + 1));
+  if( !aNew ){
+    sqlite3_free(zCopy);
+    return SQLITE_NOMEM;
+  }
+  *paz = aNew;
+  (*paz)[(*pn)++] = zCopy;
+  return SQLITE_OK;
+}
+
+static int conflictsLoadWorkVtabs(
+  sqlite3 *db,
+  SchemaEntry **paOut,
+  int *pnOut
+){
+  sqlite3_stmt *pStmt = 0;
+  SchemaEntry *a = 0;
+  int n = 0;
+  int rc;
+
+  *paOut = 0;
+  *pnOut = 0;
+  rc = sqlite3_prepare_v2(db,
+      "SELECT type, name, tbl_name, sql FROM main.sqlite_master "
+      "WHERE type='table' AND rootpage=0 AND sql IS NOT NULL",
+      -1, &pStmt, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+    const char *zType = (const char*)sqlite3_column_text(pStmt, 0);
+    const char *zName = (const char*)sqlite3_column_text(pStmt, 1);
+    const char *zTbl = (const char*)sqlite3_column_text(pStmt, 2);
+    const char *zSql = (const char*)sqlite3_column_text(pStmt, 3);
+    SchemaEntry probe;
+    SchemaEntry *aNew;
+    memset(&probe, 0, sizeof(probe));
+    probe.zType = (char*)zType;
+    probe.zName = (char*)zName;
+    probe.zTblName = (char*)zTbl;
+    probe.zSql = (char*)zSql;
+    probe.iRootpage = 0;
+    if( !doltliteSchemaEntryIsVtab(&probe) ) continue;
+    aNew = sqlite3_realloc64(a, sizeof(SchemaEntry)*(sqlite3_uint64)(n + 1));
+    if( !aNew ){ rc = SQLITE_NOMEM; break; }
+    a = aNew;
+    memset(&a[n], 0, sizeof(a[n]));
+    a[n].zType = sqlite3_mprintf("%s", zType);
+    a[n].zName = sqlite3_mprintf("%s", zName);
+    a[n].zTblName = sqlite3_mprintf("%s", zTbl ? zTbl : zName);
+    a[n].zSql = sqlite3_mprintf("%s", zSql);
+    a[n].iRootpage = 0;
+    n++;
+    if( !a[n-1].zType || !a[n-1].zName || !a[n-1].zTblName || !a[n-1].zSql ){
+      rc = SQLITE_NOMEM;
+      break;
+    }
+  }
+  sqlite3_finalize(pStmt);
+  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+  else if( rc==SQLITE_ROW ) rc = SQLITE_ERROR;
+  if( rc!=SQLITE_OK ){
+    freeSchemaEntries(a, n);
+    return rc;
+  }
+  *paOut = a;
+  *pnOut = n;
+  return SQLITE_OK;
+}
+
+static const SchemaEntry *conflictsFindVtabEntry(
+  const SchemaEntry *aWork, int nWork,
+  const SchemaEntry *aTheir, int nTheir,
+  const char *zName
+){
+  int i;
+  if( !zName ) return 0;
+  for(i=0; i<nWork; i++){
+    if( doltliteSchemaEntryIsVtab(&aWork[i])
+     && sqlite3_stricmp(aWork[i].zName, zName)==0 ){
+      return &aWork[i];
+    }
+  }
+  for(i=0; i<nTheir; i++){
+    if( doltliteSchemaEntryIsVtab(&aTheir[i])
+     && sqlite3_stricmp(aTheir[i].zName, zName)==0 ){
+      return &aTheir[i];
+    }
+  }
+  return 0;
+}
+
+static const SchemaEntry *conflictsFindShadowOwnerEntry(
+  sqlite3 *db,
+  const SchemaEntry *aWork, int nWork,
+  const SchemaEntry *aTheir, int nTheir,
+  const char *zShadow
+){
+  int i;
+  if( !zShadow || !strchr(zShadow, '_') ) return 0;
+  for(i=0; i<nWork; i++){
+    if( doltliteVtabShadowNameMatch(db, &aWork[i], zShadow) ){
+      return &aWork[i];
+    }
+  }
+  for(i=0; i<nTheir; i++){
+    if( doltliteVtabShadowNameMatch(db, &aTheir[i], zShadow) ){
+      return &aTheir[i];
+    }
+  }
+  return 0;
+}
+
 /* Dolt reports view and trigger conflicts under dolt_schemas, so that name
-** stands for every one of them in the merge. A lone "." is every conflict. */
+** stands for every one of them in the merge. A lone "." is every conflict.
+** Naming a virtual table (or any of its shadow tables) expands atomically to
+** every conflicted shadow table owned by that virtual table so sibling shadow
+** tables cannot be resolved half-ours / half-theirs. */
 static int conflictsExpandSchemasName(
   sqlite3 *db,
   int nIn, const char **azIn,
   int *pnOut, char ***pazOut
 ){
+  ChunkStore *cs = doltliteGetChunkStore(db);
   ConflictTableInfo *aAll = 0;
   int nAll = 0;
+  SchemaEntry *aWorkVtabs = 0;
+  int nWorkVtabs = 0;
+  SchemaEntry *aTheirSchema = 0;
+  int nTheirSchema = 0;
   char **azOut = 0;
   int nOut = 0;
   int bExpandedSchemas = 0;
@@ -1342,18 +1475,22 @@ static int conflictsExpandSchemasName(
   if( nIn==1 && azIn[0] && strcmp(azIn[0], ".")==0 ){
     return conflictsNamesInConflict(db, pnOut, pazOut);
   }
-  for(i=0; i<nIn && sqlite3_stricmp(azIn[i], "dolt_schemas")!=0; i++){}
-  if( i<nIn ){
-    rc = loadAllConflicts(db, doltliteGetChunkStore(db), &aAll, &nAll);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  azOut = sqlite3_malloc64(sizeof(char*)*(sqlite3_uint64)(nIn+nAll+1));
-  if( !azOut ){
-    freeConflictTables(aAll, nAll);
-    return SQLITE_NOMEM;
+  rc = loadAllConflicts(db, cs, &aAll, &nAll);
+  if( rc!=SQLITE_OK ) return rc;
+  if( nAll>0 ){
+    ProllyHash theirCat;
+    rc = conflictsLoadWorkVtabs(db, &aWorkVtabs, &nWorkVtabs);
+    if( rc==SQLITE_OK ){
+      doltliteGetSessionConflictsTheirCatalog(db, &theirCat);
+      if( !prollyHashIsEmpty(&theirCat) ){
+        rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &theirCat,
+                                   &aTheirSchema, &nTheirSchema);
+      }
+    }
   }
   for(i=0; rc==SQLITE_OK && i<nIn; i++){
     int nViews = 0;
+    const SchemaEntry *pVtab = 0;
     if( sqlite3_stricmp(azIn[i], "dolt_schemas")==0 ){
       if( bExpandedSchemas ) continue;
       for(j=0; rc==SQLITE_OK && j<nAll; j++){
@@ -1364,8 +1501,7 @@ static int conflictsExpandSchemasName(
                                            &zTheirs);
         sqlite3_free(zTheirs);
         if( rc==SQLITE_OK && eType ){
-          azOut[nOut] = sqlite3_mprintf("%s", aAll[j].zName);
-          if( !azOut[nOut++] ) rc = SQLITE_NOMEM;
+          rc = conflictsAppendUniqueName(&azOut, &nOut, aAll[j].zName);
           nViews++;
         }
       }
@@ -1375,9 +1511,32 @@ static int conflictsExpandSchemasName(
         continue;
       }
     }
-    azOut[nOut] = sqlite3_mprintf("%s", azIn[i]);
-    if( !azOut[nOut++] ) rc = SQLITE_NOMEM;
+    if( nAll>0 ){
+      pVtab = conflictsFindVtabEntry(aWorkVtabs, nWorkVtabs,
+                                     aTheirSchema, nTheirSchema, azIn[i]);
+      if( !pVtab ){
+        pVtab = conflictsFindShadowOwnerEntry(db, aWorkVtabs, nWorkVtabs,
+                                              aTheirSchema, nTheirSchema,
+                                              azIn[i]);
+      }
+    }
+    if( pVtab ){
+      int nMatched = 0;
+      for(j=0; rc==SQLITE_OK && j<nAll; j++){
+        if( !aAll[j].zName ) continue;
+        if( sqlite3_stricmp(aAll[j].zName, pVtab->zName)==0
+         || doltliteVtabShadowNameMatch(db, pVtab, aAll[j].zName) ){
+          rc = conflictsAppendUniqueName(&azOut, &nOut, aAll[j].zName);
+          nMatched++;
+        }
+      }
+      if( rc!=SQLITE_OK ) break;
+      if( nMatched>0 ) continue;
+    }
+    rc = conflictsAppendUniqueName(&azOut, &nOut, azIn[i]);
   }
+  freeSchemaEntries(aWorkVtabs, nWorkVtabs);
+  freeSchemaEntries(aTheirSchema, nTheirSchema);
   freeConflictTables(aAll, nAll);
   if( rc!=SQLITE_OK ){
     doltliteFreeStringArray(azOut, nOut);
@@ -1385,6 +1544,178 @@ static int conflictsExpandSchemasName(
   }
   *pnOut = nOut;
   *pazOut = azOut;
+  return SQLITE_OK;
+}
+
+static int conflictsVec1IsRebuildable(
+  sqlite3 *db,
+  const char *zOwner,
+  int *pbRebuildable
+){
+  char *zBase = 0;
+  char *zModel = 0;
+  char *zSql = 0;
+  sqlite3_stmt *pStmt = 0;
+  int hasModel = 0;
+  int hasNonBlob = 0;
+  int rc = SQLITE_OK;
+
+  *pbRebuildable = 0;
+  zBase = sqlite3_mprintf("%s_base", zOwner);
+  zModel = sqlite3_mprintf("%s_model", zOwner);
+  if( !zBase || !zModel ){
+    rc = SQLITE_NOMEM;
+    goto vec1_done;
+  }
+  if( !sqlite3FindTable(db, zBase, "main")
+   || !sqlite3FindTable(db, zModel, "main") ){
+    goto vec1_done;
+  }
+  zSql = sqlite3_mprintf(
+      "SELECT 1 FROM main.\"%w_model\" "
+      "WHERE id=1 AND typeof(val)='blob' AND length(val)>0 LIMIT 1",
+      zOwner);
+  if( !zSql ){ rc = SQLITE_NOMEM; goto vec1_done; }
+  rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
+  sqlite3_free(zSql);
+  zSql = 0;
+  if( rc!=SQLITE_OK ) goto vec1_done;
+  rc = sqlite3_step(pStmt);
+  if( rc==SQLITE_ROW ){
+    hasModel = 1;
+    rc = SQLITE_OK;
+  }else if( rc==SQLITE_DONE ){
+    rc = SQLITE_OK;
+  }
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+  if( rc!=SQLITE_OK || !hasModel ) goto vec1_done;
+
+  zSql = sqlite3_mprintf(
+      "SELECT 1 FROM main.\"%w_base\" "
+      "WHERE typeof(vector)!='blob' LIMIT 1",
+      zOwner);
+  if( !zSql ){ rc = SQLITE_NOMEM; goto vec1_done; }
+  rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
+  sqlite3_free(zSql);
+  zSql = 0;
+  if( rc!=SQLITE_OK ) goto vec1_done;
+  rc = sqlite3_step(pStmt);
+  if( rc==SQLITE_ROW ){
+    hasNonBlob = 1;
+    rc = SQLITE_OK;
+  }else if( rc==SQLITE_DONE ){
+    rc = SQLITE_OK;
+  }
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+  if( rc==SQLITE_OK && !hasNonBlob ){
+    *pbRebuildable = 1;
+  }
+
+vec1_done:
+  sqlite3_free(zSql);
+  sqlite3_free(zBase);
+  sqlite3_free(zModel);
+  return rc;
+}
+
+static int conflictsVtabIsRebuildable(
+  sqlite3 *db,
+  const char *zOwner,
+  int *pbRebuildable
+){
+  Table *pTab = sqlite3FindTable(db, zOwner, "main");
+  const char *zModule;
+  *pbRebuildable = 0;
+  if( !pTab || !IsVirtual(pTab) || pTab->u.vtab.nArg<=0 ){
+    return SQLITE_OK;
+  }
+  zModule = pTab->u.vtab.azArg[0];
+  if( sqlite3_stricmp(zModule, "fts5")==0
+   || sqlite3_stricmp(zModule, "fts4")==0
+   || sqlite3_stricmp(zModule, "fts3")==0 ){
+    *pbRebuildable = !doltliteFtsIsContentless(pTab);
+    return SQLITE_OK;
+  }
+  if( sqlite3_stricmp(zModule, "vec1")==0 ){
+    return conflictsVec1IsRebuildable(db, zOwner, pbRebuildable);
+  }
+  return SQLITE_OK;
+}
+
+/* Collect rebuildable virtual tables that had at least one shadow conflict
+** resolved in this call and now have zero remaining shadow conflicts. */
+static int conflictsCollectRebuildVtabs(
+  sqlite3 *db,
+  ChunkStore *cs,
+  char **azTables,
+  const u8 *aResolved,
+  int nTables,
+  char ***pazRebuild,
+  int *pnRebuild
+){
+  SchemaEntry *aWorkVtabs = 0;
+  int nWorkVtabs = 0;
+  ConflictTableInfo *aRem = 0;
+  int nRem = 0;
+  char **azRebuild = 0;
+  int nRebuild = 0;
+  int anyResolved = 0;
+  int i, j, k, rc = SQLITE_OK;
+
+  *pazRebuild = 0;
+  *pnRebuild = 0;
+  for(i=0; i<nTables; i++){
+    if( aResolved && aResolved[i] ){ anyResolved = 1; break; }
+  }
+  if( !anyResolved ) return SQLITE_OK;
+
+  rc = conflictsLoadWorkVtabs(db, &aWorkVtabs, &nWorkVtabs);
+  if( rc!=SQLITE_OK || nWorkVtabs==0 ){
+    freeSchemaEntries(aWorkVtabs, nWorkVtabs);
+    return rc;
+  }
+  rc = loadAllConflicts(db, cs, &aRem, &nRem);
+  if( rc!=SQLITE_OK ){
+    freeSchemaEntries(aWorkVtabs, nWorkVtabs);
+    return rc;
+  }
+
+  for(i=0; rc==SQLITE_OK && i<nTables; i++){
+    if( !aResolved[i] || !azTables[i] ) continue;
+    for(k=0; rc==SQLITE_OK && k<nWorkVtabs; k++){
+      int bHasRem = 0;
+      int bRebuildable = 0;
+      if( !doltliteVtabShadowNameMatch(db, &aWorkVtabs[k], azTables[i]) ){
+        continue;
+      }
+      for(j=0; j<nRem; j++){
+        if( aRem[j].zName
+         && (sqlite3_stricmp(aRem[j].zName, aWorkVtabs[k].zName)==0
+          || doltliteVtabShadowNameMatch(db, &aWorkVtabs[k], aRem[j].zName)) ){
+          bHasRem = 1;
+          break;
+        }
+      }
+      if( bHasRem ) break;
+      rc = conflictsVtabIsRebuildable(db, aWorkVtabs[k].zName, &bRebuildable);
+      if( rc==SQLITE_OK && bRebuildable ){
+        rc = conflictsAppendUniqueName(&azRebuild, &nRebuild,
+                                       aWorkVtabs[k].zName);
+      }
+      break;
+    }
+  }
+
+  freeConflictTables(aRem, nRem);
+  freeSchemaEntries(aWorkVtabs, nWorkVtabs);
+  if( rc!=SQLITE_OK ){
+    doltliteFreeStringArray(azRebuild, nRebuild);
+    return rc;
+  }
+  *pazRebuild = azRebuild;
+  *pnRebuild = nRebuild;
   return SQLITE_OK;
 }
 
@@ -1613,6 +1944,9 @@ static void conflictsResolveParsedFunc(
   int *anFkBefore = 0;
   u8 *aHasConflict = 0;
   u8 *aApplied = 0;
+  u8 *aResolved = 0;
+  char **azRebuild = 0;
+  int nRebuild = 0;
   char *zOwnedError = 0;
 
   int bBegan = 0;
@@ -1625,10 +1959,12 @@ static void conflictsResolveParsedFunc(
   if( rc==SQLITE_OK && nTables>0 ){
     aObject = sqlite3_malloc(nTables);
     azSideView = sqlite3_malloc64(sizeof(char*)*(sqlite3_uint64)nTables);
-    if( !aObject || !azSideView ) rc = SQLITE_NOMEM;
+    aResolved = sqlite3_malloc(nTables);
+    if( !aObject || !azSideView || !aResolved ) rc = SQLITE_NOMEM;
     else{
       memset(aObject, 0, nTables);
       memset(azSideView, 0, sizeof(char*)*nTables);
+      memset(aResolved, 0, (size_t)nTables);
     }
     if( rc==SQLITE_OK && !useOurs ){
       aaFkBefore = sqlite3_malloc64(sizeof(ConflictsFkCount*)*(sqlite3_uint64)nTables);
@@ -1750,6 +2086,7 @@ static void conflictsResolveParsedFunc(
     if( useOurs ){
       rc = removeConflictTableFromCatalog(db, cs, azTables[i], &found);
       if( rc!=SQLITE_OK ) goto resolve_error;
+      if( found ) aResolved[i] = 1;
     }else{
       rc = loadConflictTable(db, cs, azTables[i], &table, &found);
       if( rc!=SQLITE_OK ) goto resolve_error;
@@ -1779,6 +2116,7 @@ static void conflictsResolveParsedFunc(
         }
         freeConflictTable(&table);
         aApplied[i] = 1;
+        aResolved[i] = 1;
         rc = removeConflictTableFromCatalog(db, cs, azTables[i], &found);
         if( rc!=SQLITE_OK ) goto resolve_error;
       }else{
@@ -1805,6 +2143,17 @@ static void conflictsResolveParsedFunc(
         zError = zOwnedError;
         goto resolve_error;
       }
+    }
+  }
+  rc = conflictsCollectRebuildVtabs(db, cs, azTables, aResolved, nTables,
+                                    &azRebuild, &nRebuild);
+  if( rc!=SQLITE_OK ) goto resolve_error;
+  if( nRebuild>0 ){
+    rc = doltliteRebuildVirtualTables(db, azRebuild, nRebuild);
+    if( rc==SQLITE_OK ) rc = sqlite3VtabSync(db, ctx->pVdbe);
+    if( rc!=SQLITE_OK ){
+      zError = "failed to rebuild virtual table";
+      goto resolve_error;
     }
   }
   if( AtomicLoad(&db->u1.isInterrupted)
@@ -1857,6 +2206,8 @@ resolve_free:
   sqlite3_free(anFkBefore);
   sqlite3_free(aHasConflict);
   sqlite3_free(aApplied);
+  sqlite3_free(aResolved);
+  doltliteFreeStringArray(azRebuild, nRebuild);
   sqlite3_free(zOwnedError);
   if( azSideView ) doltliteFreeStringArray(azSideView, nTables);
   sqlite3_free(aObject);

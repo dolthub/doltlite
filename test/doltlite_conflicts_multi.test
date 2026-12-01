@@ -117,4 +117,208 @@ do_execsql_test conflicts-multi-autocommit-after-busy {
   PRAGMA integrity_check;
 } {0 0 ok}
 
+# Virtual-table and shadow-table conflict resolution (#5985):
+# 1. Resolving by virtual table name expands to its conflicted shadow tables.
+# 2. Resolving by a single shadow table atomically resolves all sibling shadow
+#    tables so half-ours / half-theirs corruption cannot occur.
+# 3. Rebuildable virtual tables (FTS5 with content, eligible vec1) rebuild
+#    derived shadow tables after resolution so integrity checks and queries stay
+#    in sync with the resolved content.
+ifcapable fts5 {
+  proc conflicts_fts5_setup {} {
+    reset_db
+    execsql {
+      CREATE VIRTUAL TABLE f USING fts5(body);
+      INSERT INTO f(rowid, body) VALUES(1, 'base doc');
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      UPDATE f SET body='side alpha' WHERE rowid=1;
+      INSERT INTO f(rowid, body) VALUES(2, 'side extra');
+      SELECT dolt_commit('-am', 'side');
+      SELECT dolt_checkout('main');
+      UPDATE f SET body='main omega' WHERE rowid=1;
+      INSERT INTO f(rowid, body) VALUES(3, 'main extra');
+      SELECT dolt_commit('-am', 'main');
+      BEGIN;
+    }
+    set r [catchsql {SELECT dolt_merge('side')}]
+    if {[lindex $r 0] != 1 || [db one {SELECT count(*) FROM dolt_conflicts}] < 1} {
+      error "expected fts5 merge conflict: $r"
+    }
+  }
+
+  foreach target {f f_content .} {
+    set tname [string map {. dot} $target]
+    foreach {mode wantToken dropToken wantBody} {
+      ours   omega alpha {main omega}
+      theirs alpha omega {side alpha}
+    } {
+      conflicts_fts5_setup
+      execsql {SAVEPOINT before_vtab_resolve}
+      do_test conflicts-vtab-fts5-$tname-$mode-resolve {
+        execsql "SELECT dolt_conflicts_resolve('--$mode', '$target')"
+      } {0}
+      do_execsql_test conflicts-vtab-fts5-$tname-$mode-check {
+        SELECT count(*) FROM dolt_conflicts;
+        INSERT INTO f(f) VALUES('integrity-check');
+        SELECT body FROM f WHERE rowid=1;
+        SELECT rowid FROM f WHERE f MATCH $wantToken;
+        SELECT rowid FROM f WHERE f MATCH $dropToken;
+        SELECT rowid FROM f WHERE f MATCH 'extra' ORDER BY rowid;
+      } [list 0 $wantBody 1 2 3]
+      do_execsql_test conflicts-vtab-fts5-$tname-$mode-rollback {
+        ROLLBACK TO before_vtab_resolve;
+        SELECT count(*) FROM dolt_conflicts;
+        SELECT body FROM f WHERE rowid=1;
+        INSERT INTO f(f) VALUES('integrity-check');
+      } {1 {main omega}}
+      do_test conflicts-vtab-fts5-$tname-$mode-commit {
+        execsql "SELECT dolt_conflicts_resolve('--$mode', '$target')"
+        execsql {
+          COMMIT;
+          SELECT dolt_commit('-Am', 'resolved fts5');
+        }
+        execsql {
+          INSERT INTO f(f) VALUES('integrity-check');
+          SELECT body FROM f WHERE rowid=1;
+          SELECT rowid FROM f WHERE f MATCH $wantToken;
+          SELECT rowid FROM f WHERE f MATCH $dropToken;
+          SELECT count(*) FROM dolt_conflicts;
+        }
+      } [list $wantBody 1 0]
+    }
+  }
+
+  # Resolving a clean virtual table is a valid no-op.
+  reset_db
+  execsql {
+    CREATE VIRTUAL TABLE f USING fts5(body);
+    INSERT INTO f(rowid, body) VALUES(1, 'hello');
+  }
+  do_execsql_test conflicts-vtab-fts5-clean {
+    SELECT dolt_conflicts_resolve('--ours', 'f');
+    INSERT INTO f(f) VALUES('integrity-check');
+  } {0}
+}
+
+# vec1 virtual-table conflict resolution:
+# (a) non-eligible flat vec1 with multiple conflicted shadow tables resolves
+#     all sibling shadow tables atomically whether named by vtab or by shadow.
+# (b) eligible PQ vec1 rebuilds its derived index after resolving v_base.
+set has_vec1 [expr {[lindex [catchsql {SELECT vec1_version()}] 0] == 0 ||
+                    [lindex [catchsql {CREATE VIRTUAL TABLE _vec1_probe USING vec1(vector); DROP TABLE _vec1_probe;}] 0] == 0}]
+if {$has_vec1} {
+  proc vec1_blob {vals} {
+    set hex ""
+    foreach v $vals {
+      binary scan [binary format f $v] H8 h
+      append hex $h
+    }
+    return "x'$hex'"
+  }
+
+  proc conflicts_vec1_flat_setup {} {
+    reset_db
+    set v1 [vec1_blob {1.0 0.0 0.0 0.0}]
+    set v2 [vec1_blob {0.0 1.0 0.0 0.0}]
+    set v3 [vec1_blob {0.0 0.0 1.0 0.0}]
+    set v4 [vec1_blob {0.0 0.0 0.0 1.0}]
+    execsql "
+      CREATE VIRTUAL TABLE v USING vec1(vector, tag);
+      INSERT INTO v(rowid, vector, tag) VALUES(1, $v1, 'a'), (2, $v2, 'b');
+      INSERT INTO v(cmd, arg) VALUES('rebuild', '{index:\"flat\", distance:\"l2\"}');
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      INSERT INTO v(rowid, vector, tag) VALUES(10, $v3, 'side');
+      SELECT dolt_commit('-am', 'side');
+      SELECT dolt_checkout('main');
+      INSERT INTO v(rowid, vector, tag) VALUES(20, $v4, 'main');
+      SELECT dolt_commit('-am', 'main');
+      BEGIN;
+    "
+    set r [catchsql {SELECT dolt_merge('side')}]
+    if {[lindex $r 0] != 1 || [db one {SELECT count(*) FROM dolt_conflicts}] < 2} {
+      error "expected >=2 flat vec1 shadow conflicts: $r"
+    }
+  }
+
+  foreach mode {ours theirs} {
+    # Named by virtual table: resolves every conflicted shadow atomically.
+    conflicts_vec1_flat_setup
+    do_test conflicts-vtab-vec1-flat-by-vtab-$mode {
+      execsql "SELECT dolt_conflicts_resolve('--$mode', 'v')"
+      execsql {SELECT count(*) FROM dolt_conflicts}
+    } {0}
+
+    # Named by a single shadow table: resolves ALL sibling shadows atomically
+    # so half-ours / half-theirs corruption across siblings cannot happen.
+    conflicts_vec1_flat_setup
+    do_test conflicts-vtab-vec1-flat-by-shadow-$mode {
+      set firstShadow [db one {SELECT "table" FROM dolt_conflicts ORDER BY "table" LIMIT 1}]
+      execsql "SELECT dolt_conflicts_resolve('--$mode', '$firstShadow')"
+      execsql {SELECT count(*) FROM dolt_conflicts}
+    } {0}
+  }
+
+  # Eligible PQ vec1: conflict on v_base resolved via 'v', 'v_base', or '.'
+  # rebuilds v_idx / v_meta so KNN search reflects the resolved vector.
+  proc conflicts_vec1_pq_setup {} {
+    reset_db
+    execsql {CREATE VIRTUAL TABLE v USING vec1(vector);}
+    set sql ""
+    for {set i 1} {$i <= 520} {incr i} {
+      set a [expr {(($i * 17) % 100) / 100.0}]
+      set b [expr {(($i * 31) % 100) / 100.0}]
+      set c [expr {(($i * 47) % 100) / 100.0}]
+      set d [expr {(($i * 61) % 100) / 100.0}]
+      set bblob [vec1_blob [list $a $b $c $d 0.1 0.2 0.3 0.4]]
+      append sql "INSERT INTO v(rowid, vector) VALUES($i, $bblob);\n"
+    }
+    execsql $sql
+    set vBase  [vec1_blob {0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0}]
+    set vMain  [vec1_blob {10.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0}]
+    set vSide  [vec1_blob {0.0 10.0 0.0 0.0 0.0 0.0 0.0 0.0}]
+    execsql "
+      UPDATE v_base SET vector = $vBase WHERE id = 1;
+      INSERT INTO v(cmd, arg) VALUES('rebuild',
+        (SELECT vec1_train(vector, '{nbucket: 4, codesize: 4, distance: \"l2\"}') FROM v_base));
+      SELECT dolt_commit('-Am', 'pq base');
+      SELECT dolt_checkout('-b', 'side');
+      DELETE FROM v WHERE rowid = 1;
+      INSERT INTO v(rowid, vector) VALUES(1, $vSide);
+      SELECT dolt_commit('-am', 'pq side');
+      SELECT dolt_checkout('main');
+      DELETE FROM v WHERE rowid = 1;
+      INSERT INTO v(rowid, vector) VALUES(1, $vMain);
+      SELECT dolt_commit('-am', 'pq main');
+      BEGIN;
+    "
+    set r [catchsql {SELECT dolt_merge('side')}]
+    if {[lindex $r 0] != 1 || [db one {SELECT "table" FROM dolt_conflicts}] ne "v_base"} {
+      error "expected v_base conflict: $r / [db eval {SELECT \"table\" FROM dolt_conflicts}]"
+    }
+  }
+
+  set vMainQ [vec1_blob {10.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0}]
+  set vSideQ [vec1_blob {0.0 10.0 0.0 0.0 0.0 0.0 0.0 0.0}]
+  foreach target {v v_base .} {
+    set tname [string map {. dot} $target]
+    foreach {mode queryVec} [list ours $vMainQ theirs $vSideQ] {
+      conflicts_vec1_pq_setup
+      do_test conflicts-vtab-vec1-pq-$tname-$mode {
+        execsql "SELECT dolt_conflicts_resolve('--$mode', '$target')"
+        execsql {
+          COMMIT;
+          SELECT dolt_commit('-Am', 'resolved pq');
+        }
+        execsql "
+          SELECT count(*) FROM dolt_conflicts;
+          SELECT rowid FROM v($queryVec, '{k: 1}');
+          SELECT vector = $queryVec FROM v_base WHERE id = 1;
+        "
+      } {0 1 1}
+    }
+  }
+}
+
 finish_test

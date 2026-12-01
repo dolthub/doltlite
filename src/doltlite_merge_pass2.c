@@ -652,7 +652,7 @@ int mergeCatalogPass2(
 }
 
 /* Contentless FTS has no source to rebuild from; fts5 refuses 'rebuild'. */
-static int mergeFtsIsContentless(Table *pTab){
+int doltliteFtsIsContentless(Table *pTab){
   int i;
   for(i=3; i<pTab->u.vtab.nArg; i++){
     const char *z = pTab->u.vtab.azArg[i];
@@ -801,7 +801,7 @@ static char *mergeDerivedShadowOwner(
      || sqlite3_stricmp(zModule, "fts4")==0
      || sqlite3_stricmp(zModule, "fts3")==0 ){
       /* Rebuild from merged content; contentless has none. */
-      *pbRebuildable = mergeFtsIsContentless(pTab)
+      *pbRebuildable = doltliteFtsIsContentless(pTab)
           ? MERGE_DERIVED_REFUSE : MERGE_DERIVED_REBUILD;
       return zOwner;
     }
