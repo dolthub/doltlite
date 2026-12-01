@@ -54,7 +54,7 @@ do_test reset-fts5 {
   db eval {SELECT dolt_add('f')}
   list [catch {db eval {SELECT dolt_reset('f_data')}} msg] $msg \
        [db eval {SELECT count(*) FROM dolt_status WHERE staged}]
-} {1 {'f_data' is a shadow table of virtual table 'f': name 'f' instead} 4}
+} {1 {'f_data' is a shadow table of virtual table 'f': name 'f' instead} 1}
 
 do_test whole-vtab-add-commit-reset {
   fresh
@@ -97,7 +97,7 @@ do_test new-vtab-add-reset {
   list $n [db eval {SELECT count(*) FROM dolt_status WHERE staged}] \
        [db eval {SELECT rowid FROM g WHERE g MATCH 'alpha'}] \
        [db eval {INSERT INTO g(g) VALUES('integrity-check')}]
-} {5 0 1 {}}
+} {1 0 1 {}}
 
 do_test ordinary-table-with-shadow-like-name {
   fresh
@@ -108,5 +108,278 @@ do_test ordinary-table-with-shadow-like-name {
     SELECT id FROM p_data;
   }
 } {0 0 0 1}
+
+# ---------------------------------------------------------------------------
+# #5996: dolt_status collapses owned shadow tables into parent virtual table
+# ---------------------------------------------------------------------------
+
+do_test 5996-status-vtab-lifecycle {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'init');
+    CREATE VIRTUAL TABLE v USING fts5(body);
+    INSERT INTO v(rowid, body) VALUES(1, 'hello');
+    CREATE TABLE v_notes(id INTEGER PRIMARY KEY, note TEXT);
+    INSERT INTO v_notes VALUES(1, 'sibling');
+  }
+  set s1 [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged}]
+  set s1_v [db eval {SELECT table_name, staged, status FROM dolt_status WHERE table_name='v'}]
+  set s1_sh [db eval {SELECT count(*) FROM dolt_status WHERE table_name='v_data'}]
+
+  db eval {SELECT dolt_add('v')}
+  set s2 [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged}]
+  set s2_v [db eval {SELECT table_name, staged, status FROM dolt_status WHERE table_name='v'}]
+
+  db eval {INSERT INTO v(rowid, body) VALUES(2, 'world')}
+  set s3 [db eval {SELECT table_name, staged, status FROM dolt_status WHERE table_name='v' ORDER BY staged}]
+
+  db eval {SELECT dolt_commit('-Am', 'add v')}
+  set s4 [db eval {SELECT count(*) FROM dolt_status}]
+
+  db eval {INSERT INTO v(rowid, body) VALUES(3, 'mod')}
+  set s5 [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}]
+  set s5_v [db eval {SELECT table_name, staged, status FROM dolt_status WHERE table_name='v'}]
+
+  db eval {SELECT dolt_add('v')}
+  set s6 [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}]
+
+  db eval {SELECT dolt_commit('-m', 'mod v')}
+
+  # DDL-only change (empty recreated vtab with different columns)
+  db eval {
+    DROP TABLE v;
+    CREATE VIRTUAL TABLE v USING fts5(title, body);
+  }
+  set s7 [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}]
+  db eval {SELECT dolt_add('v'); SELECT dolt_commit('-m', 'redef v')}
+
+  # Delete vtab (unstaged then staged)
+  db eval {DROP TABLE v}
+  set s8 [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}]
+  set s8_v [db eval {SELECT table_name, staged, status FROM dolt_status WHERE table_name='v'}]
+  set s8_sh [db eval {SELECT count(*) FROM dolt_status WHERE table_name='v_data'}]
+
+  db eval {SELECT dolt_add('v')}
+  set s9 [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}]
+
+  list $s1 $s1_v $s1_sh $s2 $s2_v $s3 $s4 $s5 $s5_v $s6 $s7 $s8 $s8_v $s8_sh $s9
+} [list \
+  {v 0 {new table} v_notes 0 {new table}} \
+  {v 0 {new table}} \
+  0 \
+  {v 1 {new table} v_notes 0 {new table}} \
+  {v 1 {new table}} \
+  {v 0 modified v 1 {new table}} \
+  0 \
+  {v 0 modified} \
+  {v 0 modified} \
+  {v 1 modified} \
+  {v 0 modified} \
+  {v 0 deleted} \
+  {v 0 deleted} \
+  0 \
+  {v 1 deleted}]
+
+do_test 5996-status-vtab-dolt-ignore {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    INSERT INTO dolt_ignore VALUES('ign_vtab', 1);
+    SELECT dolt_commit('-Am', 'init');
+    CREATE VIRTUAL TABLE ign_vtab USING fts5(body);
+    INSERT INTO ign_vtab(rowid, body) VALUES(1, 'hidden');
+    CREATE VIRTUAL TABLE vis_vtab USING fts5(body);
+    INSERT INTO vis_vtab(rowid, body) VALUES(1, 'visible');
+  }
+  list \
+    [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}] \
+    [db eval {SELECT count(*) FROM dolt_status WHERE table_name='ign_vtab'}] \
+    [db eval {SELECT count(*) FROM dolt_status WHERE table_name='ign_vtab_data'}] \
+    [db eval {SELECT table_name, status FROM dolt_status WHERE table_name='vis_vtab'}]
+} [list \
+  {vis_vtab 0 {new table}} \
+  0 \
+  0 \
+  {vis_vtab {new table}}]
+
+# ---------------------------------------------------------------------------
+# #6005: dolt_diff, dolt_diff_stat, dolt_diff_summary, dolt_schema_diff
+#        collapse shadow tables, accept vtab names, and respect dolt_ignore
+# ---------------------------------------------------------------------------
+
+do_test 6005-diff-stat-summary-schema-diff-vtab {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'c0');
+  }
+  set c0 [db one {SELECT dolt_hashof('HEAD')}]
+
+  db eval {
+    CREATE VIRTUAL TABLE fts USING fts5(body);
+    INSERT INTO fts(rowid, body) VALUES(1, 'hello world');
+    SELECT dolt_commit('-Am', 'c1');
+  }
+  set c1 [db one {SELECT dolt_hashof('HEAD')}]
+
+  db eval {
+    INSERT INTO fts(rowid, body) VALUES(2, 'second doc');
+    SELECT dolt_commit('-Am', 'c2');
+  }
+  set c2 [db one {SELECT dolt_hashof('HEAD')}]
+
+  db eval {
+    DROP TABLE fts;
+    CREATE VIRTUAL TABLE fts USING fts5(title, body);
+    INSERT INTO fts(rowid, title, body) VALUES(1, 't', 'hello');
+    SELECT dolt_commit('-Am', 'c3');
+  }
+  set c3 [db one {SELECT dolt_hashof('HEAD')}]
+
+  db eval {
+    DROP TABLE fts;
+    SELECT dolt_commit('-Am', 'c4');
+  }
+  set c4 [db one {SELECT dolt_hashof('HEAD')}]
+
+  # dolt_diff unfiltered & filtered
+  set diff_all [db eval {
+    SELECT table_name, data_change, schema_change
+    FROM dolt_diff
+    WHERE table_name != 'base'
+    ORDER BY commit_hash, table_name
+  }]
+  set diff_fts_cnt [db one {SELECT count(*) FROM dolt_diff WHERE table_name='fts'}]
+  set diff_sh_cnt  [db one {SELECT count(*) FROM dolt_diff WHERE table_name LIKE 'fts_%'}]
+  set diff_sh_eq   [db one {SELECT count(*) FROM dolt_diff WHERE table_name='fts_data'}]
+
+  # dolt_diff_summary unfiltered & filtered
+  set sum_add [db eval "SELECT from_table_name, to_table_name, diff_type, data_change, schema_change FROM dolt_diff_summary('$c0','$c1')"]
+  set sum_add_f [db eval "SELECT from_table_name, to_table_name, diff_type, data_change, schema_change FROM dolt_diff_summary('$c0','$c1','fts')"]
+  set sum_add_sh [db one "SELECT count(*) FROM dolt_diff_summary('$c0','$c1','fts_data')"]
+  set sum_mod [db eval "SELECT from_table_name, to_table_name, diff_type, data_change, schema_change FROM dolt_diff_summary('$c1','$c2')"]
+  set sum_redef [db eval "SELECT from_table_name, to_table_name, diff_type, schema_change FROM dolt_diff_summary('$c2','$c3')"]
+  set sum_drop [db eval "SELECT from_table_name, to_table_name, diff_type, data_change, schema_change FROM dolt_diff_summary('$c3','$c4')"]
+
+  # dolt_diff_stat unfiltered & filtered
+  set stat_add [db eval "SELECT table_name, rows_added > 0 FROM dolt_diff_stat('$c0','$c1')"]
+  set stat_add_f [db eval "SELECT table_name, rows_added > 0 FROM dolt_diff_stat('$c0','$c1','fts')"]
+  set stat_add_sh [list [catch {db eval "SELECT * FROM dolt_diff_stat('$c0','$c1','fts_data')"} em] $em]
+  set stat_mod_f [db eval "SELECT table_name, (rows_added + rows_modified + rows_deleted) > 0 FROM dolt_diff_stat('$c1','$c2','fts')"]
+  set stat_drop_f [db eval "SELECT table_name, rows_deleted > 0 FROM dolt_diff_stat('$c3','$c4','fts')"]
+
+  # dolt_schema_diff unfiltered & filtered
+  set sd_add [db eval "SELECT from_table_name, to_table_name, from_create_statement, to_create_statement FROM dolt_schema_diff('$c0','$c1')"]
+  set sd_add_f [db eval "SELECT from_table_name, to_table_name, to_create_statement FROM dolt_schema_diff('$c0','$c1','fts')"]
+  set sd_add_sh [db one "SELECT count(*) FROM dolt_schema_diff('$c0','$c1','fts_data')"]
+  set sd_redef [db eval "SELECT from_table_name, to_table_name, from_create_statement, to_create_statement FROM dolt_schema_diff('$c2','$c3')"]
+  set sd_drop [db eval "SELECT from_table_name, to_table_name, from_create_statement, to_create_statement FROM dolt_schema_diff('$c3','$c4')"]
+
+  list \
+    $diff_fts_cnt $diff_sh_cnt $diff_sh_eq \
+    $sum_add $sum_add_f $sum_add_sh $sum_mod $sum_redef $sum_drop \
+    $stat_add $stat_add_f $stat_add_sh $stat_mod_f $stat_drop_f \
+    $sd_add $sd_add_f $sd_add_sh $sd_redef $sd_drop
+} [list \
+  4 0 0 \
+  {{} fts added 1 1} \
+  {{} fts added 1 1} \
+  0 \
+  {fts fts modified 1 0} \
+  {fts fts modified 1} \
+  {fts {} dropped 1 1} \
+  {fts 1} \
+  {fts 1} \
+  {1 {table not found: fts_data}} \
+  {fts 1} \
+  {fts 1} \
+  {{} fts {} {CREATE VIRTUAL TABLE fts USING fts5(body)}} \
+  {{} fts {CREATE VIRTUAL TABLE fts USING fts5(body)}} \
+  0 \
+  {fts fts {CREATE VIRTUAL TABLE fts USING fts5(body)} {CREATE VIRTUAL TABLE fts USING fts5(title, body)}} \
+  {fts {} {CREATE VIRTUAL TABLE fts USING fts5(title, body)} {}}]
+
+do_test 6005-schema-diff-vtab-rename-no-shadows {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE fts USING fts5(body);
+    INSERT INTO fts(rowid, body) VALUES(1, 'hello');
+    SELECT dolt_commit('-Am', 'c0');
+    ALTER TABLE fts RENAME TO fts2;
+    SELECT dolt_commit('-Am', 'c1');
+  }
+  db eval {
+    SELECT from_table_name, to_table_name
+    FROM dolt_schema_diff('HEAD~1', 'HEAD')
+    ORDER BY from_table_name, to_table_name
+  }
+} {{} fts2 fts {}}
+
+do_test 6005-ignored-vtab-does-not-leak-shadows-in-diff {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    INSERT INTO dolt_ignore VALUES('ign_v', 1);
+    SELECT dolt_commit('-Am', 'init');
+    CREATE VIRTUAL TABLE ign_v USING fts5(body);
+    INSERT INTO ign_v(rowid, body) VALUES(1, 'secret');
+    CREATE VIRTUAL TABLE keep_v USING fts5(body);
+    INSERT INTO keep_v(rowid, body) VALUES(1, 'public');
+  }
+  list \
+    [db eval {SELECT table_name FROM dolt_diff WHERE commit_hash='WORKING' ORDER BY table_name}] \
+    [db one {SELECT count(*) FROM dolt_diff WHERE commit_hash='WORKING' AND table_name='ign_v'}] \
+    [db one {SELECT count(*) FROM dolt_diff WHERE commit_hash='WORKING' AND table_name='ign_v_data'}] \
+    [db eval {SELECT to_table_name, diff_type FROM dolt_diff_summary('HEAD','WORKING') ORDER BY to_table_name}] \
+    [db one {SELECT count(*) FROM dolt_diff_summary('HEAD','WORKING','ign_v')}] \
+    [db one {SELECT count(*) FROM dolt_diff_summary('HEAD','WORKING','ign_v_data')}]
+} [list \
+  keep_v \
+  0 \
+  0 \
+  {keep_v added} \
+  0 \
+  0]
+
+do_test 5996-6005-shadowless-and-rtree-vtab {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE src USING fts5(body);
+    INSERT INTO src(rowid, body) VALUES(1, 'alpha beta');
+    SELECT dolt_commit('-Am', 'c0');
+    CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1);
+    INSERT INTO rt VALUES(1, 0.0, 1.0);
+    CREATE VIRTUAL TABLE fv USING fts5vocab(src, row);
+  }
+  set st_new [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}]
+  set st_fv [db eval {SELECT table_name, staged, status FROM dolt_status WHERE table_name='fv'}]
+  set st_rt_sh [db one {SELECT count(*) FROM dolt_status WHERE table_name='rt_node'}]
+
+  db eval {SELECT dolt_commit('-Am', 'c1')}
+  set sum_c1 [db eval {SELECT to_table_name, diff_type, data_change, schema_change FROM dolt_diff_summary('HEAD~1','HEAD') ORDER BY to_table_name}]
+  set stat_c1 [db eval {SELECT table_name FROM dolt_diff_stat('HEAD~1','HEAD') ORDER BY table_name}]
+  set sd_c1 [db eval {SELECT to_table_name FROM dolt_schema_diff('HEAD~1','HEAD') ORDER BY to_table_name}]
+
+  db eval {
+    DROP TABLE fv;
+    DROP TABLE rt;
+  }
+  set st_del [db eval {SELECT table_name, staged, status FROM dolt_status ORDER BY table_name}]
+  db eval {SELECT dolt_commit('-Am', 'c2')}
+  set sum_c2 [db eval {SELECT from_table_name, diff_type FROM dolt_diff_summary('HEAD~1','HEAD') ORDER BY from_table_name}]
+  set sd_c2 [db eval {SELECT from_table_name FROM dolt_schema_diff('HEAD~1','HEAD') ORDER BY from_table_name}]
+
+  list $st_new $st_fv $st_rt_sh $sum_c1 $stat_c1 $sd_c1 $st_del $sum_c2 $sd_c2
+} [list \
+  {fv 0 {new table} rt 0 {new table}} \
+  {fv 0 {new table}} \
+  0 \
+  {fv added 0 1 rt added 1 1} \
+  {fv rt} \
+  {fv rt} \
+  {fv 0 deleted rt 0 deleted} \
+  {fv dropped rt dropped} \
+  {fv rt}]
 
 finish_test

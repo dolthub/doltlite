@@ -563,8 +563,12 @@ static int computeSchemaDiff(
     struct TableEntry *toTE;
 
     if( sdIsSqliteAutoindex(&aTo[i]) ) continue;
+    if( doltliteFindShadowOwner(db, aTo, nTo, aTo[i].zName) ) continue;
     fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zName);
-    if( fromEntry ) continue;
+    if( fromEntry
+     && !doltliteFindShadowOwner(db, aFrom, nFrom, fromEntry->zName) ){
+      continue;
+    }
 
     toTE = addNameIndexFind(&toTableIdx, aTo[i].zName);
     if( !toTE || toTE->iTable==0 ) continue;
@@ -577,6 +581,7 @@ static int computeSchemaDiff(
                               aToTables, nToTables, toTE, 0, &rc);
       if( rc!=SQLITE_OK ) goto done;
       if( !pMate || !pMate->zName ) continue;
+      if( doltliteFindShadowOwner(db, aFrom, nFrom, pMate->zName) ) continue;
       if( addNameIndexFind(&toTableIdx, pMate->zName) ) continue;
 
       dropped = sdSchemaIndexFind(&fromSchemaIdx, pMate->zName);
@@ -597,7 +602,12 @@ static int computeSchemaDiff(
     SchemaEntry *fromEntry;
     if( toConsumed && toConsumed[i] ) continue;
     if( sdIsSqliteAutoindex(&aTo[i]) ) continue;
+    if( doltliteFindShadowOwner(db, aTo, nTo, aTo[i].zName) ) continue;
     fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zName);
+    if( fromEntry
+     && doltliteFindShadowOwner(db, aFrom, nFrom, fromEntry->zName) ){
+      fromEntry = 0;
+    }
 
     if( !fromEntry ){
 
@@ -617,7 +627,12 @@ static int computeSchemaDiff(
     SchemaEntry *toEntry;
     if( fromConsumed && fromConsumed[i] ) continue;
     if( sdIsSqliteAutoindex(&aFrom[i]) ) continue;
+    if( doltliteFindShadowOwner(db, aFrom, nFrom, aFrom[i].zName) ) continue;
     toEntry = sdSchemaIndexFind(&toSchemaIdx, aFrom[i].zName);
+    if( toEntry
+     && doltliteFindShadowOwner(db, aTo, nTo, toEntry->zName) ){
+      toEntry = 0;
+    }
     if( !toEntry ){
 
       rc = appendSchemaDiffRow(pCur, aFrom[i].zName, "",
@@ -705,6 +720,7 @@ static int computeSchemaDiffFiltered(
   struct TableEntry *aToTables, int nToTables,
   const char *zFilter
 ){
+  sqlite3 *db = ((SdVtab*)pCur->base.pVtab)->db;
   SchemaEntry *pFrom;
   SchemaEntry *pTo;
   int renamed = 0;
@@ -716,13 +732,20 @@ static int computeSchemaDiffFiltered(
                              aToTables, nToTables);
   }
 
+  pFrom = findSchemaEntry(aFrom, nFrom, zFilter);
+  if( pFrom && doltliteFindShadowOwner(db, aFrom, nFrom, pFrom->zName) ){
+    pFrom = 0;
+  }
+  pTo = findSchemaEntry(aTo, nTo, zFilter);
+  if( pTo && doltliteFindShadowOwner(db, aTo, nTo, pTo->zName) ){
+    pTo = 0;
+  }
+  if( !pFrom && !pTo ) return SQLITE_OK;
+
   rc = sdAppendRenameIfMatches(pCur, aFrom, nFrom, aTo, nTo,
                                aFromTables, nFromTables,
                                aToTables, nToTables, zFilter, &renamed);
   if( rc!=SQLITE_OK ) return rc;
-
-  pFrom = findSchemaEntry(aFrom, nFrom, zFilter);
-  pTo = findSchemaEntry(aTo, nTo, zFilter);
 
   if( pTo ){
     if( !pFrom ){
@@ -1101,7 +1124,7 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   rc = doltliteLoadCatalog(db, &toCatHash, &aToTables, &nToTables, 0);
   if( rc!=SQLITE_OK ) goto sd_filter_done;
 
-  if( zTableFilter ){
+  if( zTableFilter && !strchr(zTableFilter, '_') ){
     rc = sdLoadFilteredSchemas(db, cs, pCache, &fromCatHash, &toCatHash,
                                aFromTables, nFromTables, aToTables, nToTables,
                                zTableFilter, &aFrom, &nFrom, &aTo, &nTo);

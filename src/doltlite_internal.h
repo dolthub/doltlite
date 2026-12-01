@@ -1734,6 +1734,18 @@ int doltliteSchemaEntryIsVtab(const SchemaEntry *p);
 int doltliteVtabShadowNameMatch(
   sqlite3 *db, const SchemaEntry *pVtab, const char *zShadow
 );
+const SchemaEntry *doltliteFindShadowOwner(
+  sqlite3 *db, const SchemaEntry *aSchema, int nSchema, const char *zShadow
+);
+const SchemaEntry *doltliteFindVtabSchemaByName(
+  const SchemaEntry *aSchema, int nSchema, const char *zName
+);
+void doltliteVtabCompareShadows(
+  sqlite3 *db,
+  const SchemaEntry *pFromVtab, struct TableEntry *aFrom, int nFrom,
+  const SchemaEntry *pToVtab, struct TableEntry *aTo, int nTo,
+  int *pbDataChanged, int *pbSchemaChanged
+);
 void addRemoveIndexEntriesOfTable(
   struct TableEntry *aStaged, int *pnStaged,
   SchemaEntry *aStagedSchema, int nStagedSchema, const char *zTable

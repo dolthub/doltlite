@@ -1041,4 +1041,99 @@ int doltliteLoadLiveTableSql(
   return rc;
 }
 
+const SchemaEntry *doltliteFindShadowOwner(
+  sqlite3 *db,
+  const SchemaEntry *aSchema,
+  int nSchema,
+  const char *zShadow
+){
+  int i;
+  if( !aSchema || !zShadow ) return 0;
+  for(i=0; i<nSchema; i++){
+    if( doltliteVtabShadowNameMatch(db, &aSchema[i], zShadow) ){
+      return &aSchema[i];
+    }
+  }
+  return 0;
+}
+
+const SchemaEntry *doltliteFindVtabSchemaByName(
+  const SchemaEntry *aSchema,
+  int nSchema,
+  const char *zName
+){
+  int i;
+  if( !aSchema || !zName ) return 0;
+  for(i=0; i<nSchema; i++){
+    if( doltliteSchemaEntryIsVtab(&aSchema[i])
+     && sqlite3_stricmp(aSchema[i].zName, zName)==0 ){
+      return &aSchema[i];
+    }
+  }
+  return 0;
+}
+
+void doltliteVtabCompareShadows(
+  sqlite3 *db,
+  const SchemaEntry *pFromVtab, struct TableEntry *aFrom, int nFrom,
+  const SchemaEntry *pToVtab, struct TableEntry *aTo, int nTo,
+  int *pbDataChanged, int *pbSchemaChanged
+){
+  int dataChanged = 0;
+  int schemaChanged = 0;
+  int i;
+
+  if( pFromVtab && pToVtab ){
+    if( (pFromVtab->zSql && pToVtab->zSql
+         && strcmp(pFromVtab->zSql, pToVtab->zSql)!=0)
+     || (!pFromVtab->zSql != !pToVtab->zSql) ){
+      schemaChanged = 1;
+    }
+  }
+
+  if( pToVtab ){
+    for(i=0; i<nTo; i++){
+      struct TableEntry *pFrom;
+      if( aTo[i].iTable<=1 || !aTo[i].zName ) continue;
+      if( !doltliteVtabShadowNameMatch(db, pToVtab, aTo[i].zName) ) continue;
+      pFrom = pFromVtab
+          ? doltliteFindTableByName(aFrom, nFrom, aTo[i].zName) : 0;
+      if( pFrom && !doltliteVtabShadowNameMatch(db, pFromVtab, pFrom->zName) ){
+        pFrom = 0;
+      }
+      if( !pFrom ){
+        dataChanged = 1;
+      }else{
+        if( prollyHashCompare(&pFrom->root, &aTo[i].root)!=0 ){
+          dataChanged = 1;
+        }
+        if( !prollyHashIsEmpty(&pFrom->schemaHash)
+         && !prollyHashIsEmpty(&aTo[i].schemaHash)
+         && prollyHashCompare(&pFrom->schemaHash, &aTo[i].schemaHash)!=0 ){
+          schemaChanged = 1;
+        }
+      }
+    }
+  }
+
+  if( pFromVtab ){
+    for(i=0; i<nFrom; i++){
+      struct TableEntry *pTo;
+      if( aFrom[i].iTable<=1 || !aFrom[i].zName ) continue;
+      if( !doltliteVtabShadowNameMatch(db, pFromVtab, aFrom[i].zName) ) continue;
+      pTo = pToVtab
+          ? doltliteFindTableByName(aTo, nTo, aFrom[i].zName) : 0;
+      if( pTo && !doltliteVtabShadowNameMatch(db, pToVtab, pTo->zName) ){
+        pTo = 0;
+      }
+      if( !pTo ){
+        dataChanged = 1;
+      }
+    }
+  }
+
+  if( pbDataChanged ) *pbDataChanged = dataChanged;
+  if( pbSchemaChanged ) *pbSchemaChanged = schemaChanged;
+}
+
 #endif
