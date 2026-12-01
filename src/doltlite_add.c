@@ -274,8 +274,8 @@ int doltliteSchemaSqlIsVirtualTable(const char *zSql){
 }
 
 int doltliteSchemaEntryIsVtab(const SchemaEntry *p){
-  return p && p->zType && strcmp(p->zType, "table")==0
-      && p->zName && p->iRootpage==0
+  return p && p->iRootpage==0 && p->zName
+      && p->zType && strcmp(p->zType, "table")==0
       && doltliteSchemaSqlIsVirtualTable(p->zSql);
 }
 
