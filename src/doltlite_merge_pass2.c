@@ -828,15 +828,39 @@ static char *mergeDerivedShadowOwner(
   return 0;
 }
 
-static int mergeTableInConflicts(
+static int mergeVtabHasConflict(
+  sqlite3 *db,
   const MergeConflictTable *aConflictTables,
   int nConflictTables,
-  const char *zName
+  const char *zOwner
 ){
+  Table *pTab = sqlite3FindTable(db, zOwner, "main");
   int i;
+  if( !pTab || !IsVirtual(pTab) ) return 0;
   for(i=0; i<nConflictTables; i++){
     if( aConflictTables[i].nConflicts>0 && aConflictTables[i].zName
-     && strcmp(aConflictTables[i].zName, zName)==0 ){
+     && sqlite3IsShadowTableOf(db, pTab, aConflictTables[i].zName) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int mergeVtabAnyShadowChangedOnSide(
+  sqlite3 *db,
+  struct TableEntry *aAnc, int nAnc,
+  struct TableEntry *aSide, int nSide,
+  const char *zOwner
+){
+  Table *pTab = sqlite3FindTable(db, zOwner, "main");
+  int i;
+  if( !pTab || !IsVirtual(pTab) ) return 0;
+  for(i=0; i<nAnc; i++){
+    struct TableEntry *pSide;
+    if( !aAnc[i].zName ) continue;
+    if( !sqlite3IsShadowTableOf(db, pTab, aAnc[i].zName) ) continue;
+    pSide = doltliteFindTableByName(aSide, nSide, aAnc[i].zName);
+    if( pSide && prollyHashCompare(&aAnc[i].root, &pSide->root)!=0 ){
       return 1;
     }
   }
@@ -859,26 +883,41 @@ int mergeScheduleChangedDerivedShadows(
     struct TableEntry *pOurs;
     struct TableEntry *pTheirs;
     char *zOwner;
+    int bOursChanged;
+    int bTheirsChanged;
     int bRebuildable;
     int rc;
     if( !aAnc[i].zName ) continue;
     pOurs = doltliteFindTableByName(aOurs, nOurs, aAnc[i].zName);
     pTheirs = doltliteFindTableByName(aTheirs, nTheirs, aAnc[i].zName);
-    if( !pOurs || !pTheirs
-     || prollyHashCompare(&aAnc[i].root, &pOurs->root)==0
-     || prollyHashCompare(&aAnc[i].root, &pTheirs->root)==0 ){
-      continue;
-    }
+    if( !pOurs || !pTheirs ) continue;
+    bOursChanged = prollyHashCompare(&aAnc[i].root, &pOurs->root)!=0;
+    bTheirsChanged = prollyHashCompare(&aAnc[i].root, &pTheirs->root)!=0;
+    if( !bOursChanged && !bTheirsChanged ) continue;
     zOwner = mergeDerivedShadowOwner(db, aMerged, nMerged,
                                      aAnc[i].zName, &bRebuildable);
     if( !zOwner ) continue;
+    /* One side may rebuild a vtab's derived shadow while the other only
+    ** edits its authoritative base table (e.g. vec1 raw %_base insert vs
+    ** flat/trained rebuild). Taking the derived shadow without rebuilding
+    ** or refusing would leave %_base and %_idx/%_meta out of sync. */
+    if( !bOursChanged
+     && !mergeVtabAnyShadowChangedOnSide(db, aAnc, nAnc, aOurs, nOurs, zOwner) ){
+      sqlite3_free(zOwner);
+      continue;
+    }
+    if( !bTheirsChanged
+     && !mergeVtabAnyShadowChangedOnSide(db, aAnc, nAnc, aTheirs, nTheirs, zOwner) ){
+      sqlite3_free(zOwner);
+      continue;
+    }
     if( hasSchemaConflictObject((MergeConflictTable*)aConflictTables,
                                 nConflictTables, zOwner) ){
       sqlite3_free(zOwner);
       continue;
     }
     if( bRebuildable==MERGE_DERIVED_KEEP_CONFLICT
-     && mergeTableInConflicts(aConflictTables, nConflictTables, aAnc[i].zName) ){
+     && mergeVtabHasConflict(db, aConflictTables, nConflictTables, zOwner) ){
       sqlite3_free(zOwner);
       continue;
     }
