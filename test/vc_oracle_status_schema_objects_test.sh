@@ -225,6 +225,42 @@ DROP INDEX idx_t_v ON t;
 CREATE INDEX idx_t_w ON t(w);
 "
 
+oracle_status "create_index_on_unique_column_table_unstaged" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v INT);
+INSERT INTO t VALUES (1, 10, 100);
+SELECT dolt_commit('-Am', 'base');
+CREATE INDEX idx_t_v ON t(v);
+"
+
+oracle_status "create_index_on_unique_column_table_staged" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v INT);
+INSERT INTO t VALUES (1, 10, 100);
+SELECT dolt_commit('-Am', 'base');
+CREATE INDEX idx_t_v ON t(v);
+SELECT dolt_add('t');
+"
+
+oracle_status "create_index_on_varchar_pk_table_unstaged" "
+CREATE TABLE t(k VARCHAR(20) PRIMARY KEY, v INT);
+INSERT INTO t VALUES ('a', 10);
+SELECT dolt_commit('-Am', 'base');
+CREATE INDEX idx_t_v ON t(v);
+"
+
+oracle_status_dual "drop_index_on_unique_column_table_unstaged" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v INT);
+CREATE INDEX idx_t_v ON t(v);
+INSERT INTO t VALUES (1, 10, 100);
+SELECT dolt_commit('-Am', 'base');
+DROP INDEX idx_t_v;
+" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v INT);
+CREATE INDEX idx_t_v ON t(v);
+INSERT INTO t VALUES (1, 10, 100);
+SELECT dolt_commit('-Am', 'base');
+DROP INDEX idx_t_v ON t;
+"
+
 oracle_status "unique_index_unstaged" "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 10);
