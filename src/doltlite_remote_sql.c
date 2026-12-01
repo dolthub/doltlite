@@ -693,6 +693,20 @@ static int pushAcquireLocal(sqlite3 *db, ChunkStore *cs){
   return rc;
 }
 
+static int pushBranch(
+  ChunkStore *cs,
+  DoltliteRemote *pRemote,
+  const PushTrackingMutation *p,
+  const char *zRef,
+  int bForce,
+  int bLease
+){
+  ProllyHash expected = {{0}};
+  if( bLease ) chunkStoreFindTracking(cs, p->zRemote, p->zBranch, &expected);
+  return doltlitePushAs(cs, pRemote, 0, zRef, bForce,
+                       p->bDelete ? 0 : &p->commit, bLease ? &expected : 0);
+}
+
 static int remoteSqlRefreshLocal(sqlite3 *db, ChunkStore *cs){
   int changed = 0;
   int rc;
@@ -742,6 +756,7 @@ static int doltPushParsedFunc(
   const char *zRemoteName,
   const char *zRefSpec,
   int bForce,
+  int bLease,
   int bTags,
   int *pbRejected
 ){
@@ -844,16 +859,22 @@ static int doltPushParsedFunc(
   }
 
   if( bTagDelete ){
-    rc = doltliteDeleteRemoteTag(pRemote, zRef);
+    rc = doltliteDeleteRemoteTag(pRemote, zRef, bLease);
   }else if( bTags ){
     const TagRef *aTag = 0;
     int nTag = 0;
+    int bStale = 0;
     int i;
     refsTableGetTags(&cs->refs, &nTag, &aTag);
     rc = SQLITE_OK;
     for(i=0; i<nTag && rc==SQLITE_OK; i++){
-      rc = doltlitePushTag(cs, pRemote, aTag[i].zName);
+      rc = doltlitePushTag(cs, pRemote, aTag[i].zName, bLease);
+      if( bLease && rc==SQLITE_MISMATCH ){
+        bStale = 1;
+        rc = SQLITE_OK;
+      }
     }
+    if( rc==SQLITE_OK && bStale ) rc = SQLITE_MISMATCH;
   }else if( zSrc ){
     mutation.zRemote = zRemoteName;
     mutation.bDelete = 0;
@@ -868,7 +889,7 @@ static int doltPushParsedFunc(
       rc = pushResolveSrcCommit(db, cs, zSrc, &srcCommit);
       if( rc==SQLITE_OK ){
         memcpy(&mutation.commit, &srcCommit, sizeof(mutation.commit));
-        rc = doltlitePushAs(cs, pRemote, 0, zRef, bForce, &srcCommit);
+        rc = pushBranch(cs, pRemote, &mutation, zRef, bForce, bLease);
       }
     }
   }else if( !bTagRef
@@ -883,17 +904,15 @@ static int doltPushParsedFunc(
     }else{
       bLocalLock = 1;
       doltliteNoteSessionMissedDiskTip(db);
-      if( mutation.bDelete ){
-        rc = doltlitePush(cs, pRemote, zRef, bForce);
-      }else{
+      if( !mutation.bDelete ){
         rc = chunkStoreFindBranch(cs, zRef, &mutation.commit);
-        if( rc==SQLITE_OK ){
-          rc = doltlitePushAs(cs, pRemote, 0, zRef, bForce, &mutation.commit);
-        }
+      }
+      if( rc==SQLITE_OK ){
+        rc = pushBranch(cs, pRemote, &mutation, zRef, bForce, bLease);
       }
     }
   }else{
-    rc = doltlitePushTag(cs, pRemote, zRef);
+    rc = doltlitePushTag(cs, pRemote, zRef, bLease);
   }
   if( bPrecondition ){
     pRemote->xClose(pRemote);
@@ -904,15 +923,19 @@ static int doltPushParsedFunc(
     return rc;
   }
   if( bBranch && mutation.bDelete && rc==SQLITE_NOTFOUND
-   && chunkStoreFindTracking(cs, zRemoteName, mutation.zBranch, 0)==SQLITE_OK ){
+   && ((bLease && zDelete)
+    || chunkStoreFindTracking(cs, zRemoteName, mutation.zBranch, 0)==SQLITE_OK) ){
     rc = SQLITE_OK;
   }
   if( rc!=SQLITE_OK ){
     const char *zMsg = remoteSqlRemoteMsg(pRemote, rc);
     char *zOwned;
-    int bRejected = pbRejected && bBranch && !mutation.bDelete
-                  && rc==SQLITE_CONSTRAINT;
-    if( bBranch && mutation.bDelete && rc==SQLITE_CONSTRAINT ){
+    int bStale = bLease && rc==SQLITE_MISMATCH;
+    int bRejected = pbRejected && (bStale ||
+        (bBranch && !mutation.bDelete && rc==SQLITE_CONSTRAINT));
+    if( bStale ){
+      zMsg = "push rejected (stale info)";
+    }else if( bBranch && mutation.bDelete && rc==SQLITE_CONSTRAINT ){
       zMsg = "cannot delete the remote default branch";
     }else if( bBranch && mutation.bDelete && rc==SQLITE_MISUSE ){
       zMsg = "push failed: branch name required after ':'";
@@ -944,7 +967,7 @@ static int doltPushParsedFunc(
       return rc;
     }
     (void)doltliteVcSealSavepointError(db);
-    remoteSqlResultError(ctx, rc, zOwned);
+    remoteSqlResultError(ctx, bStale ? SQLITE_CONSTRAINT : rc, zOwned);
     sqlite3_free(zOwned);
     return rc;
   }
@@ -973,7 +996,8 @@ static int doltPushParsedFunc(
 static int pushEveryLocalBranch(
   sqlite3_context *ctx,
   const char *zRemoteName,
-  int bForce
+  int bForce,
+  int bLease
 ){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   ChunkStore *cs = doltliteGetChunkStore(db);
@@ -1016,15 +1040,16 @@ static int pushEveryLocalBranch(
   for(i=0; i<nBr; i++){
     int bRejected = 0;
     int pushRc = doltPushParsedFunc(
-        ctx, zRemoteName, azBranch[i], bForce, 0,
+        ctx, zRemoteName, azBranch[i], bForce, bLease, 0,
         nBr>1 ? &bRejected : 0);
     if( pushRc==SQLITE_OK ) continue;
     if( !bRejected ){
       rc = pushRc;
       break;
     }
-    zRejected = sqlite3_mprintf("%z%s%s", zRejected,
-        zRejected ? ", " : "", azBranch[i]);
+    zRejected = sqlite3_mprintf("%z%s%s%s", zRejected,
+        zRejected ? ", " : "", azBranch[i],
+        pushRc==SQLITE_MISMATCH ? " (stale info)" : "");
     if( !zRejected ){
       rc = SQLITE_NOMEM;
       sqlite3_result_error_nomem(ctx);
@@ -1052,10 +1077,12 @@ static void doltPushFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   DoltliteCmdArgs args;
   int bForce = 0;
+  int bLease = 0;
   int bTags = 0;
   int bAll = 0;
   DoltliteCmdOption aOption[] = {
     { "force", 0, DOLTLITE_CMD_OPTION_FLAG, &bForce, 0 },
+    { "force-with-lease", 0, DOLTLITE_CMD_OPTION_FLAG, &bLease, 0 },
     { "tags", 0, DOLTLITE_CMD_OPTION_FLAG, &bTags, 0 },
     { "all", 0, DOLTLITE_CMD_OPTION_FLAG, &bAll, 0 }
   };
@@ -1063,7 +1090,7 @@ static void doltPushFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
 
   if( argc<1 ){
     doltliteVcResultError(ctx, db,
-        "usage: dolt_push(remote, branch [, '--force']) or "
+        "usage: dolt_push(remote, branch [, '--force' or '--force-with-lease']) or "
         "dolt_push('--all', remote) or "
         "dolt_push(remote, '--tags')");
     return;
@@ -1101,25 +1128,28 @@ static void doltPushFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     doltliteVcResultError(ctx, db, "--tags cannot be combined with a branch");
     return;
   }
+  if( bForce ) bLease = 0;
   if( bAll ){
-    rc = pushEveryLocalBranch(ctx, args.azPositional[0], bForce);
+    rc = pushEveryLocalBranch(ctx, args.azPositional[0], bForce, bLease);
   }else if( bTags ){
-    rc = doltPushParsedFunc(ctx, args.azPositional[0], 0, bForce, bTags, 0);
+    rc = doltPushParsedFunc(ctx, args.azPositional[0], 0,
+                           bForce, bLease, bTags, 0);
   }else{
     char *zRejected = 0;
     int i;
     for(i=1, rc=SQLITE_OK; i<args.nPositional; i++){
       int bRejected = 0;
       int pushRc = doltPushParsedFunc(
-          ctx, args.azPositional[0], args.azPositional[i], bForce, 0,
+          ctx, args.azPositional[0], args.azPositional[i], bForce, bLease, 0,
           args.nPositional>2 ? &bRejected : 0);
       if( pushRc==SQLITE_OK ) continue;
       if( !bRejected ){
         rc = pushRc;
         break;
       }
-      zRejected = sqlite3_mprintf("%z%s%s", zRejected,
-          zRejected ? ", " : "", args.azPositional[i]);
+      zRejected = sqlite3_mprintf("%z%s%s%s", zRejected,
+          zRejected ? ", " : "", args.azPositional[i],
+          pushRc==SQLITE_MISMATCH ? " (stale info)" : "");
       if( !zRejected ){
         rc = SQLITE_NOMEM;
         sqlite3_result_error_nomem(ctx);

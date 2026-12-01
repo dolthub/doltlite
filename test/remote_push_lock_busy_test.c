@@ -261,7 +261,7 @@ static void test_push_ref_race(int stage, int sameBranch, int noOp,
     remote->xGetRefs = racingGetRefs;
     remote->xSetRefsIf = racingSetRefs;
     remote->xCommit = racingCommit;
-    rc = tagging ? doltlitePushTag(local, remote, "release")
+    rc = tagging ? doltlitePushTag(local, remote, "release", 0)
                  : doltlitePush(local, remote, deleting ? ":main" : "main", force);
     if( rc!=SQLITE_OK && !sameBranch && nRaces<64 ){
       fprintf(stderr, "race stage=%d noOp=%d delete=%d rc=%d\n",

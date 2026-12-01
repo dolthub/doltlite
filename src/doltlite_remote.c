@@ -2219,7 +2219,7 @@ int doltlitePush(
   const char *zRef,
   int bForce
 ){
-  return doltlitePushAs(pLocal, pRemote, 0, zRef, bForce, 0);
+  return doltlitePushAs(pLocal, pRemote, 0, zRef, bForce, 0, 0);
 }
 
 static void remotePushRetryDelay(int attempt){
@@ -2239,7 +2239,8 @@ int doltlitePushAs(
   const char *zLocal,
   const char *zRef,
   int bForce,
-  const ProllyHash *pSrcCommit
+  const ProllyHash *pSrcCommit,
+  const ProllyHash *pExpectedTip
 ){
   const int bDelete = zRef[0]==':';
   const char *zBranch = zRef + bDelete;
@@ -2250,6 +2251,7 @@ int doltlitePushAs(
   int rc;
 
   if( !zBranch[0] ) return SQLITE_MISUSE;
+  if( pExpectedTip ) bForce = 1;
   if( !bDelete ){
     if( pSrcCommit ){
       memcpy(&localCommit, pSrcCommit, sizeof(localCommit));
@@ -2277,16 +2279,22 @@ int doltlitePushAs(
     }
     if( rc!=SQLITE_OK ) goto push_done;
     exists = chunkStoreFindBranch(&refs, zBranch, &remoteCommit)==SQLITE_OK;
+    noOp = !bDelete && exists
+        && prollyHashCompare(&remoteCommit, &localCommit)==0;
     if( attempt==0 ){
       originalExists = exists;
       originalCommit = remoteCommit;
+      if( pExpectedTip && !noOp
+       && prollyHashCompare(&remoteCommit, pExpectedTip)!=0 ){
+        rc = SQLITE_MISMATCH;
+        goto push_done;
+      }
       if( bDelete && !exists ){
         rc = SQLITE_NOTFOUND;
         goto push_done;
       }
-      if( !bDelete && exists && !bForce
-       && !prollyHashIsEmpty(&remoteCommit)
-       && prollyHashCompare(&remoteCommit, &localCommit)!=0 ){
+      if( !bDelete && exists && !bForce && !noOp
+       && !prollyHashIsEmpty(&remoteCommit) ){
         int isAnc = 0;
         rc = syncIsAncestor(pLocal, &remoteCommit, &localCommit, &isAnc, 0);
         if( rc==SQLITE_OK && !isAnc ) rc = SQLITE_CONSTRAINT;
@@ -2294,13 +2302,10 @@ int doltlitePushAs(
       }
     }else if( exists!=originalExists
            || prollyHashCompare(&remoteCommit, &originalCommit)!=0 ){
-      rc = SQLITE_BUSY_SNAPSHOT;
       sqlite3_free(refsData);
       chunkStoreClose(&refs);
-      return rc;
+      return pExpectedTip ? SQLITE_MISMATCH : SQLITE_BUSY_SNAPSHOT;
     }
-    noOp = !bDelete && exists
-        && prollyHashCompare(&remoteCommit, &localCommit)==0;
     if( noOp ){
       rc = pRemote->xCheckRefsIf(pRemote, &expectedRefsHash, zRef, bForce,
                                   refsData, nRefsData);
@@ -2381,7 +2386,8 @@ static const TagRef *remoteFindTag(ChunkStore *pRefs, const char *zTag){
 int doltlitePushTag(
   ChunkStore *pLocal,
   DoltliteRemote *pRemote,
-  const char *zTag
+  const char *zTag,
+  int bLease
 ){
   const TagRef *pLocalTag = remoteFindTag(pLocal, zTag);
   const TagRef *pOriginalTag;
@@ -2406,6 +2412,10 @@ int doltlitePushTag(
   if( rc!=SQLITE_OK ) goto tag_done;
   pOriginalTag = remoteFindTag(&originalRefs, zTag);
   if( pOriginalTag && scopedTagsMatch(pLocalTag, 1, pOriginalTag, 1) ){
+    goto tag_done;
+  }
+  if( bLease && pOriginalTag ){
+    rc = SQLITE_MISMATCH;
     goto tag_done;
   }
 
@@ -2443,7 +2453,7 @@ int doltlitePushTag(
     if( !scopedTagsMatch(pOriginalTag, pOriginalTag!=0,
                          pCurrentTag, pCurrentTag!=0) ){
       targetChanged = 1;
-      rc = SQLITE_BUSY_SNAPSHOT;
+      rc = bLease ? SQLITE_MISMATCH : SQLITE_BUSY_SNAPSHOT;
       goto tag_attempt_done;
     }
     if( pCurrentTag ) rc = chunkStoreDeleteTag(&nextRefs, zTag);
@@ -2491,7 +2501,11 @@ tag_done:
 ** a compare-and-swap scoped to the tag: it is retried when other refs change
 ** and refused when the tag itself moves. SQLITE_NOTFOUND if the remote has no
 ** such tag. */
-int doltliteDeleteRemoteTag(DoltliteRemote *pRemote, const char *zTag){
+int doltliteDeleteRemoteTag(
+  DoltliteRemote *pRemote,
+  const char *zTag,
+  int bLease
+){
   const TagRef *pOriginalTag;
   ChunkStore originalRefs;
   u8 *refsData = 0;
@@ -2510,6 +2524,10 @@ int doltliteDeleteRemoteTag(DoltliteRemote *pRemote, const char *zTag){
   refsData = 0;
   if( rc!=SQLITE_OK ) goto delete_tag_done;
   pOriginalTag = remoteFindTag(&originalRefs, zTag);
+  if( bLease ){
+    rc = pOriginalTag ? SQLITE_MISMATCH : SQLITE_OK;
+    goto delete_tag_done;
+  }
   if( !pOriginalTag ){
     rc = SQLITE_NOTFOUND;
     goto delete_tag_done;

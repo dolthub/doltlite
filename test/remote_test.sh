@@ -2691,6 +2691,66 @@ check "push --force --all returns 0" "0" "$result"
 result=$("$DB" "$PA/remote.db" "SELECT message FROM dolt_log LIMIT 1;")
 check "push --force --all updates the rejected branch" "src-main" "$result"
 
+echo "=== Push --force-with-lease ==="
+LEASE="$TMPDIR/lease"
+mkdir -p "$LEASE"
+"$DB" "$LEASE/a.db" <<ENDSQL >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY);
+INSERT INTO t VALUES(1);
+SELECT dolt_commit('-Am','base');
+SELECT dolt_remote('add','origin','file://$LEASE/remote.db');
+ENDSQL
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin','main','--force-with-lease');" 2>&1)
+check "lease allows creating a branch without a tracking ref" "0" "$result"
+"$DB" "$LEASE/b.db" "SELECT dolt_clone('file://$LEASE/remote.db'); INSERT INTO t VALUES(2); SELECT dolt_commit('-am','peer'); SELECT dolt_branch('unknown'); SELECT dolt_tag('release'); SELECT dolt_push('origin','main','unknown','release');" >/dev/null
+"$DB" "$LEASE/a.db" "INSERT INTO t VALUES(3); SELECT dolt_commit('-am','local'); SELECT dolt_branch('new-branch'); SELECT dolt_tag('release'); SELECT dolt_tag('new-tag');" >/dev/null
+
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin','main','--all','--force-with-lease');" 2>&1)
+check_match "leased push --all still rejects explicit refspecs" "can't be combined with refspecs" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('--all','origin','--force-with-lease');" 2>&1)
+check_match "leased push --all reports the stale branch" "rejected: main.*stale info" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT name, latest_commit_message FROM dolt_remote_branches ORDER BY name;")
+check "leased push --all publishes the new branch and preserves the stale lease" "remotes/origin/main|base
+remotes/origin/new-branch|local" "$result"
+result=$("$DB" "$LEASE/remote.db" "SELECT message FROM dolt_log LIMIT 1;")
+check "file remote main stays at the peer tip" "peer" "$result"
+
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin','--tags','--force-with-lease');" 2>&1)
+check_match "leased tags push rejects replacement of a remote tag" "stale info" "$result"
+result=$("$DB" "$LEASE/remote.db" "SELECT tag_name FROM dolt_tags ORDER BY tag_name; SELECT dolt_hashof('release')=dolt_hashof('main');")
+check "leased tags push publishes its new tag and preserves the peer tag" "new-tag
+release
+1" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin','new-tag','--force-with-lease');")
+check "a leased tag already up to date succeeds" "0" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin',':refs/tags/release','--force-with-lease');" 2>&1)
+check_match "lease protects an existing remote tag from deletion" "stale info" "$result"
+
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin','HEAD:refs/heads/unknown','--force-with-lease');" 2>&1)
+check_match "a refspec with no lease cannot overwrite an existing destination" "stale info" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin',':unknown','--force-with-lease');" 2>&1)
+check_match "an existing branch cannot be deleted without its lease" "stale info" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_fetch('origin','unknown'); SELECT dolt_push('origin',':unknown','--force-with-lease');" 2>&1)
+check "lease allows deleting a tracked branch" "0
+0" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin',':refs/heads/unknown','--force-with-lease');" 2>&1)
+check "lease accepts a qualified deletion when the ref is already absent" "0" "$result"
+"$DB" "$LEASE/b.db" "SELECT dolt_push('origin',':new-branch');" >/dev/null
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin','new-branch','--force-with-lease');" 2>&1)
+check_match "a stale lease refuses to recreate a branch deleted by a peer" "stale info" "$result"
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_fetch('origin','main'); SELECT dolt_push('origin','HEAD:refs/heads/main','--force-with-lease');" 2>&1)
+check "matching destination lease allows a divergent refspec" "0
+0" "$result"
+result=$("$DB" "$LEASE/remote.db" "SELECT message FROM dolt_log LIMIT 1;")
+check "matching file lease publishes the local tip" "local" "$result"
+
+result=$("$DB" "$LEASE/b.db" "SELECT dolt_push('origin','main','--force-with-lease','--force');" 2>&1)
+check "explicit force overrides a stale lease" "0" "$result"
+peer_tip=$("$DB" "$LEASE/b.db" "SELECT dolt_hashof('main');")
+result=$("$DB" "$LEASE/a.db" "SELECT dolt_push('origin','$peer_tip:main','--force-with-lease'); SELECT latest_commit_message FROM dolt_remote_branches WHERE name='remotes/origin/main';" 2>&1)
+check "a leased push already up to date refreshes tracking" "0
+peer" "$result"
+
 echo "=== Bare pull and fetch use the sole non-origin remote ==="
 SR="$TMPDIR/sole_remote"
 mkdir -p "$SR"

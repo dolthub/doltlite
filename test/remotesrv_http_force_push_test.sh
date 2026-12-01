@@ -90,6 +90,10 @@ SQL
 b_head=$("$DB" "$B" "SELECT commit_hash FROM dolt_log LIMIT 1;")
 result=$("$DB" "$B" "SELECT dolt_push('origin','main');" 2>&1)
 check_match "stale normal push rejects" "reject|fetch|behind|fast|stale|ERROR|Error|push failed" "$result"
+result=$("$DB" "$B" "SELECT dolt_push('origin','main','--force-with-lease');" 2>&1)
+check_match "stale HTTP lease rejects the push" "stale info" "$result"
+result=$("$DB" "$B" "SELECT latest_commit_message FROM dolt_remote_branches WHERE name='remotes/origin/main';")
+check "rejected HTTP lease preserves the local tracking tip" "base" "$result"
 result=$("$DB" "$TMP/clone_before_force.db" "SELECT dolt_clone('$URL'); SELECT commit_hash FROM dolt_log LIMIT 1; SELECT group_concat(v, ',') FROM t ORDER BY id;" 2>&1)
 check "remote still has a-side tip before force" "0
 $a_head
@@ -137,6 +141,14 @@ check "feature tracking ref moves to forced tip" "0
 0
 $feature_head
 base,feature-forced" "$result"
+
+result=$("$DB" "$A" "SELECT dolt_push('origin','feature','--force-with-lease');" 2>&1)
+check_match "stale HTTP lease rejects a non-default branch rewind" "stale info" "$result"
+result=$("$DB" "$A" "SELECT dolt_fetch('origin','feature'); SELECT dolt_push('origin','feature','--force-with-lease');" 2>&1)
+check "HTTP lease allows the rewind after fetch" "0
+0" "$result"
+result=$("$DB" "$TMP/srv/repo.db/feature" "SELECT message FROM dolt_log LIMIT 1;")
+check "HTTP lease publishes the rewound tip" "feature a" "$result"
 
 echo ""
 echo "======================================="
