@@ -107,9 +107,9 @@ export default
     const s = sIMS.urlParams.get(key);
     //console.warn("sIMS.getPathArgument(",key,")",s);
     if( !s ) return s;
-    if( s.indexOf(':')>=0 || s.indexOf('//')>=0 ){
+    if( s.indexOf(':')>=0 || s.indexOf('//')>=0 || s.indexOf('\\')>=0 ){
       console.warn(
-        "Rejecting path string",key," because it does not look",
+        "Rejecting path string",key,"because it does not look",
         "like a local path:",s
       );
       return null;

@@ -370,7 +370,7 @@ do_test doltlite_default_materialization-13.1 {
   }]
   list $result [expr {$before eq [db one {SELECT dolt_hashof_table('t')}]}] \
        [db one {SELECT count(*) FROM pragma_table_info('t')}]
-} {{1 {NOT NULL constraint failed: t.x}} 1 2}
+} {{1 {Cannot add a NOT NULL column with default value NULL}} 1 2}
 
 source $testdir/malloc_common.tcl
 reset_db

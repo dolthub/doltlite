@@ -44,6 +44,7 @@ fts5corrupt8
 fts5corrupt9
 fts5corruptA
 fts5corruptB
+fts5corruptC
 fts5corruptbig
 fts5delete
 fts5detail
@@ -102,6 +103,7 @@ fts5secure5
 fts5secure6
 fts5secure7
 fts5secure8
+fts5secure9
 fts5simple
 fts5simple2
 fts5simple3
@@ -113,6 +115,7 @@ fts5tokendata
 fts5tokenizer
 fts5tokenizer2
 fts5tokenizer3
+fts5tokfail
 fts5trigram
 fts5trigram2
 fts5ubsan

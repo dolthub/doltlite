@@ -3032,7 +3032,6 @@ int sqlite3BtreeIntegrityCheck(
   int i;
   int nErr = 0;
   int rc;
-  int bCount = 1;
 
   if( !p ){
     if( pnErr ) *pnErr = 0;
@@ -3052,18 +3051,6 @@ int sqlite3BtreeIntegrityCheck(
   }
   pBt = p->pBt;
 
-  /* pragma.c only compares these tallies against each other, so they mean
-  ** something only when every tree is counted from the same committed state;
-  ** one unflushed edit would make every other tree look wrong. */
-  for(i=0; aCnt && i<nRoot; i++){
-    struct TableEntry *pTE = findTable(p, aRoot[i]);
-    ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
-    if( pMap && !prollyMutMapIsEmpty(pMap) ){
-      bCount = 0;
-      break;
-    }
-  }
-
   memset(&ctx, 0, sizeof(ctx));
   ctx.pBt = pBt;
   ctx.mxErr = mxErr;
@@ -3078,10 +3065,17 @@ int sqlite3BtreeIntegrityCheck(
   for(i=0; i<nRoot; i++){
 
     if( aCnt ){
-      /* A tree too damaged to count is reported by the graph walk below, so
+      /* pragma.c compares these tallies against each other and against
+      ** the rows it scans, so each one includes the tree's unflushed edits.
+      ** A tree too damaged to count is reported by the graph walk below, so
       ** a failed count leaves the tally at zero rather than aborting. */
       i64 nRow = 0;
-      if( bCount ) (void)countTreeEntries(p, aRoot[i], &nRow);
+      rc = countTreeEntriesLive(p, aRoot[i], &nRow);
+      if( (rc&0xff)==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+        goto integrity_done;
+      }
+      if( rc!=SQLITE_OK ) nRow = 0;
+      rc = SQLITE_OK;
       sqlite3VdbeMemSetInt64(&aCnt[i], nRow);
     }
     if( nErr>=mxErr ) continue;

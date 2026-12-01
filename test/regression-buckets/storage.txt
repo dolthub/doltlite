@@ -1,6 +1,7 @@
 altercorrupt
 atomic
 atomic2
+atomic3
 autovacuum
 autovacuum2
 avtrans
@@ -8,6 +9,7 @@ backup
 backup2
 backup4
 backup5
+backupnpage
 bigfile
 bigfile2
 busy

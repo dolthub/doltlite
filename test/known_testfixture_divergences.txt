@@ -1060,11 +1060,6 @@ window6 window6-3.1 class=intentional  # index with user-defined collation unsup
 # (journal absent) pass. Rollback-journal feature divergence.
 misc1 misc1-14.2b class=intentional  # no rollback-journal file: doltlite has no -journal
 
-# gencol1 — gencol1-15.10/15.20 use `db deserialize [decode_hexdb ...]` to load a
-# raw SQLite page image. DoltLite deserialize accepts native DoltLite images,
-# not stock SQLite page images. Generated-column behavior itself is correct.
-gencol1 gencol1-21.1 class=intentional  # canonicalized text shortens the raw type span below sqlite3AddColumn's 16-char GENERATED-trim threshold; declared type string differs, affinity unchanged
-
 # enc2 — UTF-16 encoding tests. DoltLite is locked to UTF-8: it ignores
 # PRAGMA encoding=utf16le/be and reports UTF-8, so tests that read back the
 # connection encoding (directly, via a custom collation/function result, or a
@@ -3026,13 +3021,6 @@ memsubsys1 memsubsys1-4.5 class=intentional
 # re-executing the schema SQL, so the malformed CREATE text written via
 # writable_schema is not reparsed and the "unrecognized token" error
 # stock raises from VACUUM's schema replay never happens.
-
-# ── mjournal ──
-# A transaction spanning two file databases is expected to open a
-# super-journal (*mj* file, observed via a testvfs xOpen hook). doltlite
-# commits each chunk store through its internal WAL and never uses the
-# super-journal protocol, so no *mj* file is opened.
-mjournal mjournal-2.1 class=intentional  # A transaction spanning two file databases is expected to open a super-journal (*mj* file, observed via a testvfs xOpen hook). doltlite commits each chunk store through its internal WAL and never uses the super-journal protocol, so no *mj* file is opened.
 
 # ── mutex1 ──
 # The per-mode mutex inventory differs from stock in all three
@@ -5091,9 +5079,7 @@ filefmt filefmt-2.2.2 class=intentional  # SQLite page-header/format bytes; CTLD
 # sqlite_master is a catalog projection: .schema/.dump list objects in
 # catalog (name) order and print canonical CREATE text; the prompt is
 # "doltlite> " (SQLITE_PS1 override).
-shellB shellB-dotcmd01.sql class=intentional  # .schema lists sqlite_stat1 before t1 (catalog order)
-shellB shellB-import01.sql class=intentional  # canonical CREATE text for the .import-created table
-shellB shellB-shell-prompt.sql class=intentional  # doltlite prompt template
+shellB shellB-shell-prompt.clitest class=intentional  # doltlite prompt template
 
 bind bind-1.8 class=intentional  # shared rowid allocation does not restart after DELETE
 bind bind-1.9 class=intentional  # shared rowid allocation does not restart after DELETE
@@ -5259,3 +5245,91 @@ intckbusy intckbusy-1.4 class=intentional  # expects SQLITE_BUSY from a peer's w
 intckcorrupt intckcorrupt-3.2.a class=intentional  # hexio_write at a rootpage offset; the chunk store has no page layout
 intckcorrupt intckcorrupt-3.2.b class=intentional  # hexio_write at a rootpage offset; the chunk store has no page layout
 altercons3 altercons3-5.2 class=intentional  # CREATE TABLE text is canonicalized (trailing space dropped)
+
+# ── added by the upstream merge through c4a7aa7fbf ──
+alterdropcol3 alterdropcol3-4.0 class=intentional issue=1840  # joins on t1.rowid=1..3; a table keyed by a non-INTEGER PRIMARY KEY has no allocation-order rowid
+altertrig altertrig-6.4.2.1 class=intentional issue=1852  # canonical CREATE TABLE text drops the redundant identifier quotes
+altertrig altertrig-6.5.2.1 class=intentional issue=1852  # canonical CREATE TABLE text drops the redundant identifier quotes
+index6 index6-21.31 class=intentional  # integrity_check visits tables in catalog order, so the same three reports arrive in another order
+cast cast-11.1 class=intentional  # locked to UTF-8: PRAGMA encoding reports UTF-8
+stat stat-11.1 class=unsupported issue=2508  # dbstat requires SQLite page layout
+strict1 strict1-10.4.1 class=intentional  # ADD COLUMN with a non-NULL default writes it into every row, so the whole table is read
+fts5limits fts5limits-2.3.2 class=intentional  # virtual-table writes run under a statement journal, so SQLITE_TOOBIG undoes the statement and the transaction stays open
+dbdata dbdata-1.1 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-1.2 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-1.3 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-1.5 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-2.1 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-2.2 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-2.3 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-3.5 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+busy busy-4.4 class=unsupported issue=2490  # the trigger writes an ATTACHed second file in the same statement
+busy busy-4.5 class=unsupported issue=2490  # the trigger writes an ATTACHed second file in the same statement
+corruptN corruptN-8.1.1 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.1.size class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.2 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.2.size class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.3 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.3.size class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.4 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.4.size class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.5 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.5.size class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.6 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.1.6.size class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.2.1.1 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.2.2.1 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+corruptN corruptN-8.2.3.1 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
+mmap1 mmap1-7.1 class=intentional issue=2493  # mmap_size reads back 0
+securedel2 securedel2-2.1 class=intentional  # freed space not zeroed in place (content-addressed; GC reclaims)
+securedel2 securedel2-2.2 class=intentional  # freed space not zeroed in place (content-addressed; GC reclaims)
+securedel2 securedel2-3.1.1 class=intentional  # freed space not zeroed in place (content-addressed; GC reclaims)
+securedel2 securedel2-3.2.1 class=intentional  # freed space not zeroed in place (content-addressed; GC reclaims)
+securedel2 securedel2-3.3.1 class=intentional  # freed space not zeroed in place (content-addressed; GC reclaims)
+securedel2 securedel2-3.4.1 class=intentional  # freed space not zeroed in place (content-addressed; GC reclaims)
+doltlite_cli_sql clisql-dotcmd01-110 class=intentional  # .schema lists sqlite_stat1 before t1 (catalog order)
+doltlite_cli_sql clisql-dotcmd01-300 class=intentional  # .schema lists sqlite_stat1 before t1 (catalog order)
+doltlite_cli_sql clisql-import01-141 class=intentional  # canonical CREATE text for the .import-created table
+doltlite_cli_sql clisql-misc001-410 class=unsupported issue=947  # the .dump schema path reads sqlite_dbpage beyond page 1
+doltlite_cli_sql clisql-misc001-700 class=intentional  # locked to UTF-8: PRAGMA encoding=UTF-16be is ignored
+doltlite_cli_sql clisql-misc001-710 class=intentional  # locked to UTF-8: PRAGMA encoding=UTF-16be is ignored
+doltlite_cli_sql clisql-misc001-720 class=intentional  # locked to UTF-8: PRAGMA encoding=UTF-16be is ignored
+doltlite_cli_sql clisql-misc001-730 class=intentional  # locked to UTF-8: PRAGMA encoding=UTF-16be is ignored
+doltlite_cli_sql clisql-misc001-740 class=intentional  # locked to UTF-8: PRAGMA encoding=UTF-16be is ignored
+doltlite_cli_sql clisql-misc001-750 class=intentional  # locked to UTF-8: PRAGMA encoding=UTF-16be is ignored
+doltlite_cli_sql clisql-misc001-760 class=intentional  # locked to UTF-8: PRAGMA encoding=UTF-16be is ignored
+doltlite_cli_sql clisql-misc002-2940 class=intentional issue=2493  # page_count: chunk-page accounting
+doltlite_cli_sql clisql-misc002-3400 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3410 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3420 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3430 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3450 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3460 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3470 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3480 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3490 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3500 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3510 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3620 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc002-3640 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc003-810 class=intentional  # shared rowid allocation does not restart after DELETE; integrity_check is ok
+doltlite_cli_sql clisql-misc003-820 class=intentional  # shared rowid allocation does not restart after DELETE; integrity_check is ok
+doltlite_cli_sql clisql-misc003-830 class=intentional  # shared rowid allocation does not restart after DELETE; integrity_check is ok
+doltlite_cli_sql clisql-misc003-900 class=unsupported issue=2407  # VACUUM INTO from an in-memory database is refused
+doltlite_cli_sql clisql-misc003-901 class=unsupported issue=2407  # VACUUM INTO from an in-memory database is refused
+doltlite_cli_sql clisql-misc003-1310 class=intentional  # the directory listing also shows the .db-lock sidecar
+doltlite_cli_sql clisql-misc003-1932 class=intentional  # locked to UTF-8: the fts5vocab term order is the UTF-8 one
+doltlite_cli_sql clisql-misc004-910 class=intentional  # indexes with the custom collation 'decimal' are rejected
+doltlite_cli_sql clisql-misc004-920 class=intentional  # indexes with the custom collation 'decimal' are rejected
+doltlite_cli_sql clisql-misc004-930 class=intentional  # indexes with the custom collation 'decimal' are rejected
+doltlite_cli_sql clisql-misc004-940 class=intentional  # indexes with the custom collation 'decimal' are rejected
+doltlite_cli_sql clisql-misc004-950 class=intentional  # indexes with the custom collation 'decimal' are rejected
+doltlite_cli_sql clisql-misc004-1200 class=intentional  # no rollback-journal file: doltlite has no -journal
+doltlite_cli_sql clisql-misc004-1800 class=intentional  # reserve_bytes has no meaning without SQLite pages
+doltlite_cli_sql clisql-misc004-1810 class=intentional  # reserve_bytes has no meaning without SQLite pages
+doltlite_cli_sql clisql-misc004-1820 class=intentional  # reserve_bytes has no meaning without SQLite pages
+doltlite_cli_sql clisql-misc004-1830 class=intentional  # reserve_bytes has no meaning without SQLite pages
+doltlite_cli_sql clisql-misc004-2100 class=unsupported issue=1837  # shared-cache table locks
+doltlite_cli_sql clisql-misc004-2110 class=unsupported issue=1837  # shared-cache table locks
+doltlite_cli_sql clisql-misc005-130 class=intentional  # the hostile virtual sqlite_stat1 is never queried, so the statement succeeds instead of raising the expected error
+doltlite_cli_sql clisql-misc005-220 class=intentional  # sqlite_stat1 is a reserved name in an attached database, so the hostile schema never forms

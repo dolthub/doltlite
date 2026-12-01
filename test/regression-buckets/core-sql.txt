@@ -378,6 +378,7 @@ types3
 unhex
 unionall
 unionall2
+unionall3
 unionvtab
 unordered
 upfrom1
@@ -426,6 +427,7 @@ window8
 window9
 windowA
 windowB
+winrange
 windowC
 windowD
 windowE

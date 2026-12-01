@@ -263,8 +263,8 @@ do_execsql_test 8.1 {
 } [expr 8*4096*4 + 24]
 
 #-------------------------------------------------------------------------
-# Training chunk array bounds: exactly VEC1_TRAINING_MAXCHUNK chunks
-# succeeds; exceeding VEC1_TRAINING_MAXCHUNK returns SQLITE_TOOBIG cleanly.
+# The training chunk array grows on demand: 1024 chunks and 1025 chunks
+# both train.
 #
 reset_db
 vec1_load db
@@ -278,14 +278,14 @@ do_execsql_test 9.0 {
   SELECT length( vec1_train(v, '{nbucket: 4, test_chunk_size: 64}') ) FROM data;
 } [expr 4*16*4 + 24]
 
-do_catchsql_test 9.1 {
+do_execsql_test 9.1 {
   WITH data(i, v) AS (
     SELECT 1, random_vector(16)
       UNION ALL
     SELECT i+1, random_vector(16) FROM data WHERE i<1025
   )
   SELECT length( vec1_train(v, '{nbucket: 4, test_chunk_size: 64}') ) FROM data;
-} {1 {string or blob too big}}
+} [expr 4*16*4 + 24]
 
 do_execsql_test 9.2 {
   WITH data(i, v) AS (
@@ -296,14 +296,14 @@ do_execsql_test 9.2 {
   SELECT length( vec1_train(v, '{nbucket: 4, test_chunk_size: 128}') ) FROM data;
 } [expr 4*16*4 + 24]
 
-do_catchsql_test 9.3 {
+do_execsql_test 9.3 {
   WITH data(i, v) AS (
     SELECT 1, random_vector(16)
       UNION ALL
     SELECT i+1, random_vector(16) FROM data WHERE i<2049
   )
   SELECT length( vec1_train(v, '{nbucket: 4, test_chunk_size: 128}') ) FROM data;
-} {1 {string or blob too big}}
+} [expr 4*16*4 + 24]
 
 do_catchsql_test 9.4 {
   WITH data(i, v) AS (
@@ -317,14 +317,14 @@ do_catchsql_test 9.4 {
 proc train_prof {args} {}
 db func train_prof train_prof
 
-do_catchsql_test 9.5 {
+do_execsql_test 9.5 {
   WITH data(i, v) AS (
     SELECT 1, random_vector(16)
       UNION ALL
     SELECT i+1, random_vector(16) FROM data WHERE i<1025
   )
   SELECT length( vec1_train(v, '{nbucket: 4, test_chunk_size: 64, profile: "train_prof"}') ) FROM data;
-} {1 {string or blob too big}}
+} [expr 4*16*4 + 24]
 
 #-------------------------------------------------------------------------
 # Training allocation arithmetic must not overflow 32-bit signed integers
@@ -561,6 +561,33 @@ do_execsql_test 14.7 {
   SELECT count(*) FROM v5951(vec1_from_json('[1, 0, 0, 0]'), '{k: 2, streaming: -1e30}');
   SELECT count(*) FROM v5951(vec1_from_json('[1, 0, 0, 0]'), '{k: 2, streaming: 0.0}');
 } {4 4 2}
+
+#-------------------------------------------------------------------------
+# Train on a data set consisting of many copies of a single vector.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 15.0 {
+  CREATE TABLE one(v);
+  INSERT INTO one VALUES(random_vector(16));
+  CREATE TABLE t1(v);
+  WITH s(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<1000
+  ) INSERT INTO t1 SELECT (SELECT v FROM one) FROM s;
+}
+
+do_execsql_test 15.1 {
+  SELECT length( vec1_train(v, '{nbucket: 8}') ) FROM t1;
+} [expr 8*16*4 + 24]
+
+do_execsql_test 15.2 {
+  CREATE VIRTUAL TABLE v1 USING vec1(a);
+  INSERT INTO v1 SELECT v FROM t1;
+  INSERT INTO v1(cmd, arg) VALUES('rebuild', (
+    SELECT vec1_train(a, '{quantizer:"pq", codesize: 8}') FROM v1
+  ));
+}
 
 finish_test
 

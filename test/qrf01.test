@@ -337,6 +337,20 @@ do_test 1.71 {
 <td>Ἀμήν
 </tr>
 }
+do_test 1.71.1 {
+  set result "\n[db format -style html -null XX {SELECT * FROM t1}]"
+} {
+<tr>
+<td>1
+<td>2.5
+<td>three
+</tr>
+<tr>
+<td>BLOB
+<td>XX
+<td>Ἀμήν
+</tr>
+}
 do_test 1.72 {
   set result "\n[db format -style html {
      SELECT 'ab<cd' AS a, 'ab&cd' as b,
@@ -444,6 +458,22 @@ do_test 1.86 {
 } {
 INSERT INTO "drop"("a-b",b,"123") VALUES(1,2.5,'three');
 INSERT INTO "drop"("a-b",b,"123") VALUES(x'424c4f42',NULL,'Ἀμήν');
+/* 2 rows inserted */
+}
+do_test 1.87 {
+  set result "\n[db format -style insert -multiinsert 100 \
+      -rowcount on {SELECT a FROM t1}]"
+} {
+INSERT INTO tab VALUES(1),
+  (x'424c4f42');
+/* 2 rows inserted */
+}
+do_test 1.88 {
+  set result "\n[db format -style insert -multiinsert 1 \
+      -rowcount on {SELECT a FROM t1}]"
+} {
+INSERT INTO tab VALUES(1);
+INSERT INTO tab VALUES(x'424c4f42');
 /* 2 rows inserted */
 }
 

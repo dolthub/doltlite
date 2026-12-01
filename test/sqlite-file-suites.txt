@@ -9,6 +9,7 @@ altercons
 altercons2
 alterdropcol
 alterdropcol2
+alterdropcol3
 altertab
 altertab2
 analyze3
@@ -26,6 +27,7 @@ autoinc
 autovacuum
 autovacuum2
 backup
+backupnpage
 blob
 busy
 busy2
@@ -174,3 +176,9 @@ without_rowid4
 without_rowid5
 without_rowid6
 zeroblob
+cast
+corruptN
+dbdata
+mjournal
+securedel2
+stat

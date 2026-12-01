@@ -31,6 +31,7 @@ fts3corrupt4
 fts3corrupt5
 fts3corrupt6
 fts3corrupt7
+fts3corrupt8
 fts3cov
 fts3d
 fts3defer
