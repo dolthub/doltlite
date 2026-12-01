@@ -529,6 +529,8 @@ static int computeSchemaDiff(
   u8 *fromConsumed = 0, *toConsumed = 0;
   SdSchemaIndex fromSchemaIdx, toSchemaIdx;
   SdTableIndex fromTableIdx, toTableIdx;
+  SchemaEntry *aFromVtab = 0, *aToVtab = 0;
+  int nFromVtab = 0, nToVtab = 0;
   int rc = SQLITE_OK;
 
   memset(&fromSchemaIdx, 0, sizeof(fromSchemaIdx));
@@ -557,16 +559,20 @@ static int computeSchemaDiff(
   if( rc!=SQLITE_OK ) goto done;
   rc = sdTableIndexInit(&toTableIdx, aToTables, nToTables);
   if( rc!=SQLITE_OK ) goto done;
+  rc = doltliteSchemaVtabView(aFrom, nFrom, &aFromVtab, &nFromVtab);
+  if( rc!=SQLITE_OK ) goto done;
+  rc = doltliteSchemaVtabView(aTo, nTo, &aToVtab, &nToVtab);
+  if( rc!=SQLITE_OK ) goto done;
 
   for(i=0; i<nTo; i++){
     SchemaEntry *fromEntry;
     struct TableEntry *toTE;
 
     if( sdIsSqliteAutoindex(&aTo[i]) ) continue;
-    if( doltliteFindShadowOwner(db, aTo, nTo, aTo[i].zName) ) continue;
+    if( doltliteFindShadowOwner(db, aToVtab, nToVtab, aTo[i].zName) ) continue;
     fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zName);
     if( fromEntry
-     && !doltliteFindShadowOwner(db, aFrom, nFrom, fromEntry->zName) ){
+     && !doltliteFindShadowOwner(db, aFromVtab, nFromVtab, fromEntry->zName) ){
       continue;
     }
 
@@ -581,7 +587,7 @@ static int computeSchemaDiff(
                               aToTables, nToTables, toTE, 0, &rc);
       if( rc!=SQLITE_OK ) goto done;
       if( !pMate || !pMate->zName ) continue;
-      if( doltliteFindShadowOwner(db, aFrom, nFrom, pMate->zName) ) continue;
+      if( doltliteFindShadowOwner(db, aFromVtab, nFromVtab, pMate->zName) ) continue;
       if( addNameIndexFind(&toTableIdx, pMate->zName) ) continue;
 
       dropped = sdSchemaIndexFind(&fromSchemaIdx, pMate->zName);
@@ -602,10 +608,10 @@ static int computeSchemaDiff(
     SchemaEntry *fromEntry;
     if( toConsumed && toConsumed[i] ) continue;
     if( sdIsSqliteAutoindex(&aTo[i]) ) continue;
-    if( doltliteFindShadowOwner(db, aTo, nTo, aTo[i].zName) ) continue;
+    if( doltliteFindShadowOwner(db, aToVtab, nToVtab, aTo[i].zName) ) continue;
     fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zName);
     if( fromEntry
-     && doltliteFindShadowOwner(db, aFrom, nFrom, fromEntry->zName) ){
+     && doltliteFindShadowOwner(db, aFromVtab, nFromVtab, fromEntry->zName) ){
       fromEntry = 0;
     }
 
@@ -627,10 +633,10 @@ static int computeSchemaDiff(
     SchemaEntry *toEntry;
     if( fromConsumed && fromConsumed[i] ) continue;
     if( sdIsSqliteAutoindex(&aFrom[i]) ) continue;
-    if( doltliteFindShadowOwner(db, aFrom, nFrom, aFrom[i].zName) ) continue;
+    if( doltliteFindShadowOwner(db, aFromVtab, nFromVtab, aFrom[i].zName) ) continue;
     toEntry = sdSchemaIndexFind(&toSchemaIdx, aFrom[i].zName);
     if( toEntry
-     && doltliteFindShadowOwner(db, aTo, nTo, toEntry->zName) ){
+     && doltliteFindShadowOwner(db, aToVtab, nToVtab, toEntry->zName) ){
       toEntry = 0;
     }
     if( !toEntry ){
@@ -642,6 +648,8 @@ static int computeSchemaDiff(
   }
 
 done:
+  sqlite3_free(aFromVtab);
+  sqlite3_free(aToVtab);
   sdSchemaIndexClear(&fromSchemaIdx);
   sdSchemaIndexClear(&toSchemaIdx);
   sdTableIndexClear(&fromTableIdx);
