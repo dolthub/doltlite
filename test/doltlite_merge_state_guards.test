@@ -182,4 +182,126 @@ do_execsql_test merge-guard-revert-abort {
   SELECT id, v FROM t ORDER BY id;
 } {0 1 v3}
 
+# 4. Pre-existing unresolved dolt_constraint_violations must block merge,
+# cherry-pick, revert, and rebase, while standalone (non-merging) CVs still
+# allow branch-switching dolt_checkout and survive a checkout roundtrip.
+reset_db
+execsql {
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id));
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO p VALUES(1);
+  INSERT INTO c VALUES(1, 1);
+  INSERT INTO t VALUES(1, 'base');
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'other');
+  INSERT INTO t VALUES(2, 'other');
+  SELECT dolt_commit('-am', 'other');
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES(3, 'main');
+  SELECT dolt_commit('-am', 'main');
+  PRAGMA foreign_keys = OFF;
+  INSERT INTO c VALUES(2, 999);
+  PRAGMA foreign_keys = ON;
+}
+do_execsql_test cv-guard-populate {
+  SELECT dolt_verify_constraints('--all');
+  SELECT count(*) FROM dolt_constraint_violations;
+} {1 1}
+do_catchsql_test cv-guard-merge {
+  SELECT dolt_merge('other');
+} {1 {cannot merge with unresolved constraint violations}}
+do_catchsql_test cv-guard-cherry-pick {
+  SELECT dolt_cherry_pick('other');
+} {1 {cannot cherry-pick with unresolved constraint violations}}
+do_catchsql_test cv-guard-revert {
+  SELECT dolt_revert('HEAD');
+} {1 {cannot revert with unresolved constraint violations}}
+do_catchsql_test cv-guard-rebase {
+  SELECT dolt_rebase('other');
+} {1 {cannot rebase with unresolved constraint violations}}
+do_catchsql_test cv-guard-rebase-interactive {
+  SELECT dolt_rebase('-i', 'other');
+} {1 {cannot rebase with unresolved constraint violations}}
+do_execsql_test cv-guard-standalone-checkout-roundtrip {
+  SELECT dolt_commit('--force', '-am', 'forced with cv') IS NOT NULL;
+  SELECT dolt_checkout('other');
+  SELECT active_branch(), count(*) FROM dolt_constraint_violations;
+  SELECT dolt_checkout('main');
+  SELECT active_branch(), count(*) FROM dolt_constraint_violations;
+} {1 0 other 0 0 main 1}
+
+# 5. dolt_merge('--squash') with constraint violations blocks branch-switch
+# and other VC ops, and allows dolt_merge('--abort') to recover cleanly.
+reset_db
+execsql {
+  CREATE TABLE u(id INTEGER PRIMARY KEY, a INT UNIQUE);
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES(1, 'base');
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'other');
+  INSERT INTO t VALUES(2, 'other');
+  SELECT dolt_commit('-am', 'other');
+  SELECT dolt_checkout('-b', 'feat', 'main');
+  INSERT INTO u VALUES(1, 10);
+  SELECT dolt_commit('-am', 'feat');
+  SELECT dolt_checkout('main');
+  INSERT INTO u VALUES(2, 10);
+  SELECT dolt_commit('-am', 'main');
+  BEGIN;
+}
+do_test squash-cv-merge {
+  list [lindex [catchsql {SELECT dolt_merge('--squash', 'feat')}] 0] \
+       [db one {SELECT is_merging FROM dolt_merge_status}] \
+       [db one {SELECT count(*) FROM dolt_constraint_violations}]
+} {1 0 1}
+do_catchsql_test squash-cv-blocks-merge {
+  SELECT dolt_merge('other');
+} {1 {cannot merge with unresolved constraint violations}}
+do_catchsql_test squash-cv-blocks-cherry-pick {
+  SELECT dolt_cherry_pick('other');
+} {1 {cannot cherry-pick with unresolved constraint violations}}
+do_catchsql_test squash-cv-blocks-revert {
+  SELECT dolt_revert('HEAD');
+} {1 {cannot revert with unresolved constraint violations}}
+do_catchsql_test squash-cv-blocks-rebase {
+  SELECT dolt_rebase('other');
+} {1 {cannot rebase with unresolved constraint violations}}
+do_test squash-cv-blocks-checkout {
+  set res [catchsql {SELECT dolt_checkout('other')}]
+  list [lindex $res 0] [string match {*unresolved constraint violations*} [lindex $res 1]]
+} {1 1}
+do_execsql_test squash-cv-abort {
+  SELECT dolt_merge('--abort');
+  COMMIT;
+  SELECT count(*) FROM dolt_constraint_violations;
+  SELECT is_merging FROM dolt_merge_status;
+  SELECT id, a FROM u ORDER BY id;
+  SELECT dolt_checkout('other');
+  SELECT active_branch();
+  PRAGMA integrity_check;
+} {0 0 0 2 10 0 other ok}
+
+# Force-committing a squash merge with CVs clears merge state so branch
+# checkout roundtrips and dolt_merge('--abort') reports no merge in progress.
+execsql {
+  SELECT dolt_checkout('main');
+  BEGIN;
+}
+do_test squash-cv-force-commit-setup {
+  list [lindex [catchsql {SELECT dolt_merge('--squash', 'feat')}] 0] \
+       [db one {SELECT count(*) FROM dolt_constraint_violations}]
+} {1 1}
+do_execsql_test squash-cv-force-commit-roundtrip {
+  SELECT dolt_commit('--force', '-am', 'forced squash') IS NOT NULL;
+  COMMIT;
+  SELECT dolt_checkout('other');
+  SELECT active_branch(), count(*) FROM dolt_constraint_violations;
+  SELECT dolt_checkout('main');
+  SELECT active_branch(), count(*) FROM dolt_constraint_violations;
+} {1 0 other 0 0 main 1}
+do_catchsql_test squash-cv-force-commit-no-abort {
+  SELECT dolt_merge('--abort');
+} {1 {no merge in progress}}
+
 finish_test

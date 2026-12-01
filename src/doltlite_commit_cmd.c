@@ -1550,8 +1550,9 @@ static void doltliteCommitFuncImpl(
 
   {
     u8 wasMerging = 0;
-    doltliteGetSessionMergeState(db, &wasMerging, 0, 0);
-    if( wasMerging ){
+    ProllyHash mergeCommit;
+    doltliteGetSessionMergeState(db, &wasMerging, &mergeCommit, 0);
+    if( wasMerging || !prollyHashIsEmpty(&mergeCommit) ){
       rc = doltliteClearSessionMergeState(db);
       if( rc!=SQLITE_OK ){
         sqlite3_result_error_code(context,

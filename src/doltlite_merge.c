@@ -196,25 +196,35 @@ static int mergeSchemaObjectIsViewOrTrigger(
   const char *zName
 ){
   SchemaEntry *aSide[3];
+  SchemaEntry *pTB, *pTO, *pTT;
   int k, eType = 0;
   if( !zName ) return 0;
   aSide[0] = findSchemaEntry(aAnc, nAnc, zName);
   aSide[1] = findSchemaEntry(aOurs, nOurs, zName);
   aSide[2] = findSchemaEntry(aTheirs, nTheirs, zName);
   for(k=0; k<3; k++){
-    int e;
     if( !aSide[k] ) continue;
     if( aSide[k]->zType && strcmp(aSide[k]->zType, "view")==0 ){
-      e = 1;
-    }else if( aSide[k]->zType && strcmp(aSide[k]->zType, "trigger")==0 ){
-      e = 2;
+      eType = 1;
     }else{
-      return 0;
+      eType = -1;
+      break;
     }
-    if( eType && eType!=e ) return 0;
-    eType = e;
   }
-  return eType!=0;
+  if( eType==1 ) return 1;
+  pTB = findSchemaEntryByType(aAnc, nAnc, "trigger", zName);
+  pTO = findSchemaEntryByType(aOurs, nOurs, "trigger", zName);
+  pTT = findSchemaEntryByType(aTheirs, nTheirs, "trigger", zName);
+  if( pTB || pTO || pTT ){
+    if( eType==0 ) return 1;
+    if( !doltliteSchemaEntriesSame(pTO, pTT)
+     && !doltliteSchemaEntriesSame(pTB, pTO)
+     && !doltliteSchemaEntriesSame(pTB, pTT)
+     && doltliteSchemaEntriesSame(aSide[1], aSide[2]) ){
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static int hasAnyTableSchemaConflict(
@@ -336,25 +346,30 @@ int mergeNoteAuxSchemaConflicts(MergePass1Ctx *c){
       SchemaEntry *pOurs;
       SchemaEntry *pTheirs;
       const char *zName = a[i].zName;
+      const char *zType = a[i].zType;
       int oursChanged;
       int theirsChanged;
       int added = 0;
       if( !mergeIsAuxSchemaEntry(&a[i]) || !zName ) continue;
-      pOurs = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
+      pOurs = findSchemaEntryInNamespace(c->aOursSchema, c->nOursSchema,
+                                         zType, zName);
       if( side==1 && mergeIsAuxSchemaEntry(pOurs) ){
         continue;
       }
-      pAnc = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
-      pTheirs = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
+      pAnc = findSchemaEntryInNamespace(c->aAncSchema, c->nAncSchema,
+                                        zType, zName);
+      pTheirs = findSchemaEntryInNamespace(c->aTheirsSchema, c->nTheirsSchema,
+                                           zType, zName);
       if( !pOurs && !pTheirs ) continue;
       if( pOurs && pTheirs && mergeAuxSchemaSame(pOurs, pTheirs) ){
         continue;
       }
-      oursChanged = schemaEntryChangedByName(
-          c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema, zName);
-      theirsChanged = schemaEntryChangedByName(
+      oursChanged = schemaEntryChangedByType(
+          c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema,
+          zType, zName);
+      theirsChanged = schemaEntryChangedByType(
           c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
-          zName);
+          zType, zName);
       if( !oursChanged && pAnc && pOurs ){
         if( doltliteSchemaEntryIsVtab(pAnc) ){
           oursChanged = mergeVtabAnyShadowChanged(
@@ -648,13 +663,14 @@ int recordSchemaAddColumns(
                                    azAddCols, nAddCols, 0, 0, 0, 0);
 }
 
-int schemaEntryChangedByName(
+int schemaEntryChangedByType(
   SchemaEntry *aAnc, int nAnc,
   SchemaEntry *aSide, int nSide,
+  const char *zType,
   const char *zName
 ){
-  SchemaEntry *pAnc = findSchemaEntry(aAnc, nAnc, zName);
-  SchemaEntry *pSide = findSchemaEntry(aSide, nSide, zName);
+  SchemaEntry *pAnc = findSchemaEntryInNamespace(aAnc, nAnc, zType, zName);
+  SchemaEntry *pSide = findSchemaEntryInNamespace(aSide, nSide, zType, zName);
   if( pAnc==0 && pSide==0 ) return 0;
   if( pAnc==0 || pSide==0 ) return 1;
   if( pAnc->zType && pSide->zType
@@ -664,6 +680,14 @@ int schemaEntryChangedByName(
   if( (pAnc->zSql==0) != (pSide->zSql==0) ) return 1;
   if( pAnc->zSql && strcmp(pAnc->zSql, pSide->zSql)!=0 ) return 1;
   return 0;
+}
+
+int schemaEntryChangedByName(
+  SchemaEntry *aAnc, int nAnc,
+  SchemaEntry *aSide, int nSide,
+  const char *zName
+){
+  return schemaEntryChangedByType(aAnc, nAnc, aSide, nSide, 0, zName);
 }
 
 static int hasSchemaObject(
@@ -855,17 +879,19 @@ static int schemaChangesOverlapByName(
   int i;
   for(i=0; i<nOurs; i++){
     const char *zName = aOurs[i].zName;
+    const char *zType = aOurs[i].zType;
     if( !zName ) continue;
-    if( schemaEntryChangedByName(aAnc, nAnc, aOurs, nOurs, zName)
-     && schemaEntryChangedByName(aAnc, nAnc, aTheirs, nTheirs, zName) ){
+    if( schemaEntryChangedByType(aAnc, nAnc, aOurs, nOurs, zType, zName)
+     && schemaEntryChangedByType(aAnc, nAnc, aTheirs, nTheirs, zType, zName) ){
       return 1;
     }
   }
   for(i=0; i<nAnc; i++){
     const char *zName = aAnc[i].zName;
+    const char *zType = aAnc[i].zType;
     if( !zName ) continue;
-    if( findSchemaEntry(aOurs, nOurs, zName) ) continue;
-    if( schemaEntryChangedByName(aAnc, nAnc, aTheirs, nTheirs, zName) ){
+    if( findSchemaEntryInNamespace(aOurs, nOurs, zType, zName) ) continue;
+    if( schemaEntryChangedByType(aAnc, nAnc, aTheirs, nTheirs, zType, zName) ){
       return 1;
     }
   }
@@ -896,8 +922,9 @@ static int catalogHasDisjointSchemaChanges(
 
   for(i=0; i<nOursSchema; i++){
     if( aOursSchema[i].zName
-     && schemaEntryChangedByName(aAncSchema, nAncSchema,
+     && schemaEntryChangedByType(aAncSchema, nAncSchema,
                                  aOursSchema, nOursSchema,
+                                 aOursSchema[i].zType,
                                  aOursSchema[i].zName) ){
       sawOursChanged = 1;
       break;
@@ -906,7 +933,9 @@ static int catalogHasDisjointSchemaChanges(
   if( !sawOursChanged ){
     for(i=0; i<nAncSchema; i++){
       if( aAncSchema[i].zName
-       && !findSchemaEntry(aOursSchema, nOursSchema, aAncSchema[i].zName) ){
+       && !findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                      aAncSchema[i].zType,
+                                      aAncSchema[i].zName) ){
         sawOursChanged = 1;
         break;
       }
@@ -915,8 +944,9 @@ static int catalogHasDisjointSchemaChanges(
 
   for(i=0; i<nTheirsSchema; i++){
     if( aTheirsSchema[i].zName
-     && schemaEntryChangedByName(aAncSchema, nAncSchema,
+     && schemaEntryChangedByType(aAncSchema, nAncSchema,
                                  aTheirsSchema, nTheirsSchema,
+                                 aTheirsSchema[i].zType,
                                  aTheirsSchema[i].zName) ){
       sawTheirsChanged = 1;
       break;
@@ -925,7 +955,9 @@ static int catalogHasDisjointSchemaChanges(
   if( !sawTheirsChanged ){
     for(i=0; i<nAncSchema; i++){
       if( aAncSchema[i].zName
-       && !findSchemaEntry(aTheirsSchema, nTheirsSchema, aAncSchema[i].zName) ){
+       && !findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
+                                      aAncSchema[i].zType,
+                                      aAncSchema[i].zName) ){
         sawTheirsChanged = 1;
         break;
       }
@@ -1568,8 +1600,10 @@ int doltliteMergeCatalogs(
         SchemaEntry *pAnc;
         if( pT->zType && pT->zName
          && strcmp(pT->zType, "table")!=0 && strcmp(pT->zType, "index")!=0
-         && findSchemaEntry(aOursSchema, nOursSchema, pT->zName)==0
-         && (pAnc = findSchemaEntry(aAncSchema, nAncSchema, pT->zName))!=0
+         && findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                       pT->zType, pT->zName)==0
+         && (pAnc = findSchemaEntryInNamespace(aAncSchema, nAncSchema,
+                                               pT->zType, pT->zName))!=0
          && pAnc->zType && strcmp(pAnc->zType, pT->zType)==0
          && (pAnc->zSql==0)==(pT->zSql==0)
          && (pAnc->zSql==0 || strcmp(pAnc->zSql, pT->zSql)==0) ){

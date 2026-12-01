@@ -380,15 +380,23 @@ int loadSchemaEntryFromMaster(
       if( rc!=SQLITE_OK ) goto load_schema_entry_done;
       if( zEntryName && sqlite3_stricmp(zEntryName, zName)==0 ){
         rc = dlRecordTextField(pVal, nVal, &ri, 0, &zType);
+        if( rc==SQLITE_OK && !zType ){
+          rc = SQLITE_CORRUPT;
+        }
+        if( rc==SQLITE_OK && sqlite3_stricmp(zType, "trigger")==0 ){
+          sqlite3_free(zType);
+          sqlite3_free(zEntryName);
+          doltliteRecordInfoClear(&ri);
+          rc = prollyCursorNext(&cur);
+          if( rc!=SQLITE_OK ) break;
+          continue;
+        }
         if( rc==SQLITE_OK ){
           rc = dlRecordTextField(pVal, nVal, &ri, 2, &zTblName);
         }
         if( rc==SQLITE_OK ){
           iRootpage = dlRecordIntField(pVal, nVal, &ri, 3);
           rc = dlRecordTextField(pVal, nVal, &ri, 4, &zSql);
-        }
-        if( rc==SQLITE_OK && !zType ){
-          rc = SQLITE_CORRUPT;
         }
         if( rc!=SQLITE_OK ){
           sqlite3_free(zType);
@@ -439,19 +447,74 @@ void freeSchemaEntries(SchemaEntry *a, int n){
   sqlite3_free(a);
 }
 
+static int schemaEntryIsTrigger(const char *zType){
+  return zType && sqlite3_stricmp(zType, "trigger")==0;
+}
+
 SchemaEntry *findSchemaEntry(SchemaEntry *a, int n, const char *zName){
   int i;
+  if( !zName ) return 0;
   for(i=0; i<n; i++){
-    if( a[i].zName && sqlite3_stricmp(a[i].zName, zName)==0 ) return &a[i];
+    if( a[i].zName && !schemaEntryIsTrigger(a[i].zType)
+     && sqlite3_stricmp(a[i].zName, zName)==0 ){
+      return &a[i];
+    }
   }
   return 0;
 }
 
-typedef DoltliteNameIndex SdSchemaIndex;
+SchemaEntry *findSchemaEntryByType(
+  SchemaEntry *a, int n, const char *zType, const char *zName
+){
+  int i;
+  if( !zType || !zName ) return 0;
+  for(i=0; i<n; i++){
+    if( a[i].zType && a[i].zName
+     && sqlite3_stricmp(a[i].zType, zType)==0
+     && sqlite3_stricmp(a[i].zName, zName)==0 ){
+      return &a[i];
+    }
+  }
+  return 0;
+}
+
+SchemaEntry *findSchemaEntryInNamespace(
+  SchemaEntry *a, int n, const char *zType, const char *zName
+){
+  int isTrig;
+  int i;
+  if( !zName ) return 0;
+  isTrig = schemaEntryIsTrigger(zType);
+  for(i=0; i<n; i++){
+    if( a[i].zName && schemaEntryIsTrigger(a[i].zType)==isTrig
+     && sqlite3_stricmp(a[i].zName, zName)==0 ){
+      return &a[i];
+    }
+  }
+  return 0;
+}
+
+typedef struct SdSchemaIndex SdSchemaIndex;
+struct SdSchemaIndex {
+  int *aSlot;
+  int nSlot;
+  SchemaEntry *aSchema;
+};
 typedef DoltliteNameIndex SdTableIndex;
 
+static unsigned sdSchemaHash(const char *zType, const char *zName){
+  unsigned h = schemaEntryIsTrigger(zType) ? 0x811c9dc5u ^ 0x9e3779b9u
+                                           : 0x811c9dc5u;
+  while( zName && *zName ){
+    h ^= (unsigned)sqlite3UpperToLower[(u8)*zName++];
+    h *= 16777619u;
+  }
+  return h;
+}
+
 static void sdSchemaIndexClear(SdSchemaIndex *pIdx){
-  doltliteNameIndexFree(pIdx);
+  sqlite3_free(pIdx->aSlot);
+  memset(pIdx, 0, sizeof(*pIdx));
 }
 
 static int sdSchemaIndexInit(
@@ -459,17 +522,59 @@ static int sdSchemaIndexInit(
   SchemaEntry *aSchema,
   int nSchema
 ){
-  return doltliteNameIndexInit(pIdx, aSchema, nSchema,
-                               (int)sizeof(SchemaEntry),
-                               (int)offsetof(SchemaEntry, zName));
+  int nSlot = 16;
+  int i;
+  memset(pIdx, 0, sizeof(*pIdx));
+  pIdx->aSchema = aSchema;
+  if( nSchema<=0 ) return SQLITE_OK;
+  while( nSlot < nSchema*2 ) nSlot *= 2;
+  pIdx->aSlot = (int*)sqlite3_malloc(nSlot * (int)sizeof(int));
+  if( !pIdx->aSlot ) return SQLITE_NOMEM;
+  memset(pIdx->aSlot, 0, nSlot * (int)sizeof(int));
+  pIdx->nSlot = nSlot;
+  for(i=0; i<nSchema; i++){
+    unsigned slot;
+    int isTrig;
+    if( !aSchema[i].zName ) continue;
+    isTrig = schemaEntryIsTrigger(aSchema[i].zType);
+    slot = sdSchemaHash(aSchema[i].zType, aSchema[i].zName)
+         & (unsigned)(nSlot - 1);
+    while( pIdx->aSlot[slot] ){
+      SchemaEntry *pEx = &aSchema[pIdx->aSlot[slot] - 1];
+      if( schemaEntryIsTrigger(pEx->zType)==isTrig
+       && sqlite3_stricmp(pEx->zName, aSchema[i].zName)==0 ){
+        break;
+      }
+      slot = (slot + 1) & (unsigned)(nSlot - 1);
+    }
+    if( !pIdx->aSlot[slot] ) pIdx->aSlot[slot] = i + 1;
+  }
+  return SQLITE_OK;
 }
 
 static SchemaEntry *sdSchemaIndexFind(
   const SdSchemaIndex *pIdx,
+  const char *zType,
   const char *zName
 ){
-  int r = doltliteNameIndexFind(pIdx, zName);
-  return r<0 ? 0 : (SchemaEntry*)(pIdx->aBase + (size_t)r*pIdx->stride);
+  unsigned slot;
+  int isTrig;
+  int i;
+  if( !zName || pIdx->nSlot==0 ) return 0;
+  isTrig = schemaEntryIsTrigger(zType);
+  slot = sdSchemaHash(zType, zName) & (unsigned)(pIdx->nSlot - 1);
+  for(i=0; i<pIdx->nSlot; i++){
+    int row = pIdx->aSlot[slot];
+    SchemaEntry *pEx;
+    if( !row ) return 0;
+    pEx = &pIdx->aSchema[row - 1];
+    if( schemaEntryIsTrigger(pEx->zType)==isTrig
+     && sqlite3_stricmp(pEx->zName, zName)==0 ){
+      return pEx;
+    }
+    slot = (slot + 1) & (unsigned)(pIdx->nSlot - 1);
+  }
+  return 0;
 }
 
 static void sdTableIndexClear(SdTableIndex *pIdx){
@@ -569,8 +674,9 @@ static int computeSchemaDiff(
     struct TableEntry *toTE;
 
     if( sdIsSqliteAutoindex(&aTo[i]) ) continue;
+    if( schemaEntryIsTrigger(aTo[i].zType) ) continue;
     if( doltliteFindShadowOwner(db, aToVtab, nToVtab, aTo[i].zName) ) continue;
-    fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zName);
+    fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zType, aTo[i].zName);
     if( fromEntry
      && !doltliteFindShadowOwner(db, aFromVtab, nFromVtab, fromEntry->zName) ){
       continue;
@@ -590,7 +696,7 @@ static int computeSchemaDiff(
       if( doltliteFindShadowOwner(db, aFromVtab, nFromVtab, pMate->zName) ) continue;
       if( addNameIndexFind(&toTableIdx, pMate->zName) ) continue;
 
-      dropped = sdSchemaIndexFind(&fromSchemaIdx, pMate->zName);
+      dropped = sdSchemaIndexFind(&fromSchemaIdx, "table", pMate->zName);
       if( !dropped ) continue;
 
       rc = appendSchemaDiffRow(pCur, dropped->zName, aTo[i].zName,
@@ -608,9 +714,12 @@ static int computeSchemaDiff(
     SchemaEntry *fromEntry;
     if( toConsumed && toConsumed[i] ) continue;
     if( sdIsSqliteAutoindex(&aTo[i]) ) continue;
-    if( doltliteFindShadowOwner(db, aToVtab, nToVtab, aTo[i].zName) ) continue;
-    fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zName);
-    if( fromEntry
+    if( !schemaEntryIsTrigger(aTo[i].zType)
+     && doltliteFindShadowOwner(db, aToVtab, nToVtab, aTo[i].zName) ){
+      continue;
+    }
+    fromEntry = sdSchemaIndexFind(&fromSchemaIdx, aTo[i].zType, aTo[i].zName);
+    if( fromEntry && !schemaEntryIsTrigger(fromEntry->zType)
      && doltliteFindShadowOwner(db, aFromVtab, nFromVtab, fromEntry->zName) ){
       fromEntry = 0;
     }
@@ -633,9 +742,12 @@ static int computeSchemaDiff(
     SchemaEntry *toEntry;
     if( fromConsumed && fromConsumed[i] ) continue;
     if( sdIsSqliteAutoindex(&aFrom[i]) ) continue;
-    if( doltliteFindShadowOwner(db, aFromVtab, nFromVtab, aFrom[i].zName) ) continue;
-    toEntry = sdSchemaIndexFind(&toSchemaIdx, aFrom[i].zName);
-    if( toEntry
+    if( !schemaEntryIsTrigger(aFrom[i].zType)
+     && doltliteFindShadowOwner(db, aFromVtab, nFromVtab, aFrom[i].zName) ){
+      continue;
+    }
+    toEntry = sdSchemaIndexFind(&toSchemaIdx, aFrom[i].zType, aFrom[i].zName);
+    if( toEntry && !schemaEntryIsTrigger(toEntry->zType)
      && doltliteFindShadowOwner(db, aToVtab, nToVtab, toEntry->zName) ){
       toEntry = 0;
     }
@@ -731,8 +843,10 @@ static int computeSchemaDiffFiltered(
   sqlite3 *db = ((SdVtab*)pCur->base.pVtab)->db;
   SchemaEntry *pFrom;
   SchemaEntry *pTo;
+  SchemaEntry *pTrigFrom;
+  SchemaEntry *pTrigTo;
   int renamed = 0;
-  int rc;
+  int rc = SQLITE_OK;
 
   if( !zFilter ){
     return computeSchemaDiff(pCur, aFrom, nFrom, aTo, nTo,
@@ -748,27 +862,44 @@ static int computeSchemaDiffFiltered(
   if( pTo && doltliteFindShadowOwner(db, aTo, nTo, pTo->zName) ){
     pTo = 0;
   }
-  if( !pFrom && !pTo ) return SQLITE_OK;
+  pTrigFrom = findSchemaEntryByType(aFrom, nFrom, "trigger", zFilter);
+  pTrigTo = findSchemaEntryByType(aTo, nTo, "trigger", zFilter);
+  if( !pFrom && !pTo && !pTrigFrom && !pTrigTo ) return SQLITE_OK;
 
-  rc = sdAppendRenameIfMatches(pCur, aFrom, nFrom, aTo, nTo,
-                               aFromTables, nFromTables,
-                               aToTables, nToTables, zFilter, &renamed);
-  if( rc!=SQLITE_OK ) return rc;
+  if( pFrom || pTo ){
+    rc = sdAppendRenameIfMatches(pCur, aFrom, nFrom, aTo, nTo,
+                                 aFromTables, nFromTables,
+                                 aToTables, nToTables, zFilter, &renamed);
+    if( rc!=SQLITE_OK ) return rc;
 
-  if( pTo ){
-    if( !pFrom ){
-      if( !renamed ){
-        return appendSchemaDiffRow(pCur, "", pTo->zName, "", pTo->zSql);
-      }
-    }else if( pFrom->zSql && pTo->zSql && strcmp(pFrom->zSql, pTo->zSql)!=0 ){
-      return appendSchemaDiffRow(pCur, pTo->zName, pTo->zName,
+    if( pTo ){
+      if( !pFrom ){
+        if( !renamed ){
+          rc = appendSchemaDiffRow(pCur, "", pTo->zName, "", pTo->zSql);
+        }
+      }else if( pFrom->zSql && pTo->zSql && strcmp(pFrom->zSql, pTo->zSql)!=0 ){
+        rc = appendSchemaDiffRow(pCur, pTo->zName, pTo->zName,
                                  pFrom->zSql, pTo->zSql);
+      }
+    }else if( pFrom && !renamed ){
+      rc = appendSchemaDiffRow(pCur, pFrom->zName, "", pFrom->zSql, "");
     }
-  }else if( pFrom && !renamed ){
-    return appendSchemaDiffRow(pCur, pFrom->zName, "", pFrom->zSql, "");
+    if( rc!=SQLITE_OK ) return rc;
   }
 
-  return SQLITE_OK;
+  if( pTrigTo ){
+    if( !pTrigFrom ){
+      rc = appendSchemaDiffRow(pCur, "", pTrigTo->zName, "", pTrigTo->zSql);
+    }else if( pTrigFrom->zSql && pTrigTo->zSql
+           && strcmp(pTrigFrom->zSql, pTrigTo->zSql)!=0 ){
+      rc = appendSchemaDiffRow(pCur, pTrigTo->zName, pTrigTo->zName,
+                               pTrigFrom->zSql, pTrigTo->zSql);
+    }
+  }else if( pTrigFrom ){
+    rc = appendSchemaDiffRow(pCur, pTrigFrom->zName, "", pTrigFrom->zSql, "");
+  }
+
+  return rc;
 }
 
 static int sdAppendSchemaEntryByName(
@@ -780,33 +911,102 @@ static int sdAppendSchemaEntryByName(
   SchemaEntry **paEntry,
   int *pnEntry
 ){
-  SchemaEntry entry;
-  SchemaEntry *aNew;
-  int found = 0;
-  int i, rc;
+  ProllyHash masterRoot;
+  u8 masterFlags = 0;
+  ProllyCursor cur;
+  DoltliteRecordInfo ri = {0};
+  int res, rc;
 
-  if( !zName ) return SQLITE_OK;
-  for(i=0; i<*pnEntry; i++){
-    if( (*paEntry)[i].zName && strcmp((*paEntry)[i].zName, zName)==0 ){
-      return SQLITE_OK;
+  if( !zName || prollyHashIsEmpty(pCatHash) ) return SQLITE_OK;
+  rc = doltliteLoadTableRootById(db, pCatHash, 1, &masterRoot, &masterFlags, 0);
+  if( rc==SQLITE_NOTFOUND ){
+    struct TableEntry *aTables = 0;
+    int nTables = 0;
+    rc = doltliteLoadCatalog(db, pCatHash, &aTables, &nTables, 0);
+    doltliteFreeCatalog(aTables, nTables);
+    if( rc!=SQLITE_OK ) return rc;
+    return nTables>0 ? SQLITE_CORRUPT : SQLITE_OK;
+  }
+  if( rc!=SQLITE_OK || prollyHashIsEmpty(&masterRoot) ) return rc;
+
+  prollyCursorInit(&cur, cs, pCache, &masterRoot, masterFlags);
+  rc = prollyCursorFirst(&cur, &res);
+  if( rc!=SQLITE_OK || res ){
+    prollyCursorClose(&cur);
+    return rc;
+  }
+
+  while( prollyCursorIsValid(&cur) ){
+    const u8 *pVal; int nVal;
+    prollyCursorValue(&cur, &pVal, &nVal);
+    if( pVal && nVal > 0 ){
+      char *zEntryName = 0;
+      doltliteParseRecord(pVal, nVal, &ri);
+      if( ri.nField < 5 ){
+        rc = SQLITE_CORRUPT;
+        break;
+      }
+      rc = dlRecordTextField(pVal, nVal, &ri, 1, &zEntryName);
+      if( rc!=SQLITE_OK ) break;
+      if( zEntryName && sqlite3_stricmp(zEntryName, zName)==0 ){
+        char *zType = 0, *zTblName = 0, *zSql = 0;
+        i64 iRootpage = 0;
+        int dup = 0, i;
+        rc = dlRecordTextField(pVal, nVal, &ri, 0, &zType);
+        if( rc==SQLITE_OK && !zType ) rc = SQLITE_CORRUPT;
+        if( rc==SQLITE_OK ){
+          for(i=0; i<*pnEntry; i++){
+            if( (*paEntry)[i].zName && (*paEntry)[i].zType
+             && sqlite3_stricmp((*paEntry)[i].zName, zEntryName)==0
+             && schemaEntryIsTrigger((*paEntry)[i].zType)
+                ==schemaEntryIsTrigger(zType) ){
+              dup = 1;
+              break;
+            }
+          }
+        }
+        if( rc==SQLITE_OK && !dup ){
+          rc = dlRecordTextField(pVal, nVal, &ri, 2, &zTblName);
+          if( rc==SQLITE_OK ){
+            iRootpage = dlRecordIntField(pVal, nVal, &ri, 3);
+            rc = dlRecordTextField(pVal, nVal, &ri, 4, &zSql);
+          }
+          if( rc==SQLITE_OK ){
+            SchemaEntry *aNew = sqlite3_realloc(*paEntry,
+                                   (*pnEntry + 1) * (int)sizeof(SchemaEntry));
+            if( !aNew ){
+              rc = SQLITE_NOMEM;
+            }else{
+              *paEntry = aNew;
+              memset(&(*paEntry)[*pnEntry], 0, sizeof(SchemaEntry));
+              (*paEntry)[*pnEntry].zName = zEntryName;
+              (*paEntry)[*pnEntry].zTblName = zTblName;
+              (*paEntry)[*pnEntry].zSql = zSql;
+              (*paEntry)[*pnEntry].zType = zType;
+              (*paEntry)[*pnEntry].iRootpage = (Pgno)iRootpage;
+              (*pnEntry)++;
+              zEntryName = zType = zTblName = zSql = 0;
+            }
+          }
+        }
+        sqlite3_free(zType);
+        sqlite3_free(zTblName);
+        sqlite3_free(zSql);
+        if( rc!=SQLITE_OK ){
+          sqlite3_free(zEntryName);
+          break;
+        }
+      }
+      sqlite3_free(zEntryName);
+      doltliteRecordInfoClear(&ri);
     }
+    rc = prollyCursorNext(&cur);
+    if( rc!=SQLITE_OK ) break;
   }
 
-  rc = loadSchemaEntryFromCatalog(db, cs, pCache, pCatHash, zName,
-                                  &entry, &found);
-  if( rc!=SQLITE_OK ) return rc;
-  if( !found ) return SQLITE_OK;
-
-  aNew = sqlite3_realloc(*paEntry,
-                         (*pnEntry + 1) * (int)sizeof(SchemaEntry));
-  if( !aNew ){
-    clearSchemaEntry(&entry);
-    return SQLITE_NOMEM;
-  }
-  *paEntry = aNew;
-  (*paEntry)[*pnEntry] = entry;
-  (*pnEntry)++;
-  return SQLITE_OK;
+  doltliteRecordInfoClear(&ri);
+  prollyCursorClose(&cur);
+  return rc;
 }
 
 static int sdLoadFilteredSchemas(

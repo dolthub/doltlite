@@ -2242,6 +2242,10 @@ int loadSchemaEntryFromMaster(ChunkStore *cs, ProllyCache *pCache,
                               const char *zName, SchemaEntry *pEntry,
                               int *pFound);
 SchemaEntry *findSchemaEntry(SchemaEntry *a, int n, const char *zName);
+SchemaEntry *findSchemaEntryByType(SchemaEntry *a, int n, const char *zType,
+                                   const char *zName);
+SchemaEntry *findSchemaEntryInNamespace(SchemaEntry *a, int n, const char *zType,
+                                        const char *zName);
 void clearSchemaEntry(SchemaEntry *pEntry);
 void freeSchemaEntries(SchemaEntry *a, int n);
 char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName);

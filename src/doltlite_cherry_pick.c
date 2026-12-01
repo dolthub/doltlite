@@ -998,6 +998,11 @@ static void doltliteCherryPickFunc(
   }
   doltliteCmdArgsClear(&args);
 
+  if( doltliteSessionHasConstraintViolations(db) ){
+    sqlite3_result_error(context,
+      "cannot cherry-pick with unresolved constraint violations", -1);
+    return;
+  }
   if( doltliteSessionHasPendingReplayCommit(db) ){
     sqlite3_result_error(context, "a replay is already in progress", -1);
     return;

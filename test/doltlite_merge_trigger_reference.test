@@ -90,4 +90,189 @@ foreach table {u2 select {select data} {odd"name}} {
   }
 }
 
+# Triggers sharing a name with a table, view, or index must survive 3-way merge,
+# detect conflicts properly, not corrupt sqlite_master on column-rename merge,
+# and diff/patch accurately.
+foreach side {theirs ours} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    CREATE TABLE audit(id INTEGER PRIMARY KEY, tag TEXT);
+    CREATE VIEW v AS SELECT id FROM t;
+    CREATE INDEX ix ON t(a);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+  }
+  if {$side eq "theirs"} {
+    execsql {
+      CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id * 10 + 1, 'trig_t'); END;
+      CREATE TRIGGER v AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id * 10 + 2, 'trig_v'); END;
+      CREATE TRIGGER ix AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id * 10 + 3, 'trig_ix'); END;
+      SELECT dolt_commit('-Am', 'add triggers');
+      SELECT dolt_checkout('main');
+      INSERT INTO t VALUES(2, 20);
+      SELECT dolt_commit('-am', 'main row');
+    }
+  } else {
+    execsql {
+      INSERT INTO t VALUES(2, 20);
+      SELECT dolt_commit('-am', 'feat row');
+      SELECT dolt_checkout('main');
+      CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id * 10 + 1, 'trig_t'); END;
+      CREATE TRIGGER v AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id * 10 + 2, 'trig_v'); END;
+      CREATE TRIGGER ix AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id * 10 + 3, 'trig_ix'); END;
+      SELECT dolt_commit('-Am', 'add triggers');
+    }
+  }
+  do_test trigger-same-name-merge-$side {
+    string length [execsql {SELECT dolt_merge('feat')}]
+  } 40
+  do_execsql_test trigger-same-name-merge-$side-check {
+    SELECT type, name FROM sqlite_master WHERE type='trigger' ORDER BY name;
+    INSERT INTO t VALUES(3, 30);
+    SELECT tag FROM audit ORDER BY id;
+    PRAGMA integrity_check;
+  } {trigger ix trigger t trigger v trig_t trig_v trig_ix ok}
+  db close
+  sqlite3 db test.db
+  do_execsql_test trigger-same-name-merge-$side-reopen {
+    SELECT type, name FROM sqlite_master WHERE type='trigger' ORDER BY name;
+    PRAGMA integrity_check;
+  } {trigger ix trigger t trigger v ok}
+}
+
+# Conflicting trigger sharing a name with an unchanged table.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+  CREATE TABLE audit(id INTEGER PRIMARY KEY, tag TEXT);
+  CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id, 'base'); END;
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  DROP TRIGGER t;
+  CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id, 'feat'); END;
+  SELECT dolt_commit('-Am', 'feat trig');
+  SELECT dolt_checkout('main');
+  DROP TRIGGER t;
+  CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id, 'main'); END;
+  SELECT dolt_commit('-Am', 'main trig');
+  BEGIN;
+}
+do_test trigger-same-name-conflict {
+  list [lindex [catchsql {SELECT dolt_merge('feat')}] 0] \
+       [execsql {SELECT "table", num_conflicts FROM dolt_conflicts}]
+} {1 {dolt_schemas 1}}
+do_execsql_test trigger-same-name-conflict-resolve {
+  SELECT dolt_conflicts_resolve('--theirs', 'dolt_schemas');
+  SELECT count(*) FROM dolt_conflicts;
+  SELECT length(dolt_commit('-Am', 'resolved'));
+  COMMIT;
+  INSERT INTO t VALUES(1, 1);
+  SELECT tag FROM audit;
+  PRAGMA integrity_check;
+} {0 0 40 feat ok}
+
+# Dropping table t on one branch must also drop trigger named t on table t.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY);
+  CREATE TABLE other(id INTEGER PRIMARY KEY);
+  CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO other VALUES(NEW.id); END;
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  DROP TABLE t;
+  SELECT dolt_commit('-Am', 'drop t');
+  SELECT dolt_checkout('main');
+  INSERT INTO other VALUES(1);
+  SELECT dolt_commit('-am', 'main row');
+}
+do_test trigger-same-name-target-dropped {
+  string length [execsql {SELECT dolt_merge('feat')}]
+} 40
+do_execsql_test trigger-same-name-target-dropped-check {
+  SELECT count(*) FROM sqlite_master WHERE name='t';
+  PRAGMA integrity_check;
+} {0 ok}
+
+# Column-rename mergeRestoreKeptText must not corrupt a view/trigger sharing a name.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+  CREATE TABLE other(id INTEGER PRIMARY KEY, x INT);
+  INSERT INTO t VALUES(1, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  CREATE VIEW same AS SELECT x FROM other;
+  CREATE TRIGGER same AFTER INSERT ON other BEGIN SELECT 1; END;
+  INSERT INTO t VALUES(2, 20);
+  SELECT dolt_commit('-Am', 'feat view and trigger');
+  SELECT dolt_checkout('main');
+  ALTER TABLE t RENAME COLUMN a TO b;
+  SELECT dolt_commit('-Am', 'rename col');
+}
+do_test trigger-same-name-keep-text-merge {
+  string length [execsql {SELECT dolt_merge('feat')}]
+} 40
+do_execsql_test trigger-same-name-keep-text-check {
+  SELECT type, sql LIKE 'CREATE VIEW%' FROM sqlite_master WHERE name='same' ORDER BY type;
+  SELECT type, sql LIKE 'CREATE TRIGGER%' FROM sqlite_master WHERE name='same' ORDER BY type;
+  PRAGMA integrity_check;
+} {trigger 0 view 1 trigger 1 view 0 ok}
+db close
+sqlite3 db test.db
+do_execsql_test trigger-same-name-keep-text-reopen {
+  SELECT type, name FROM sqlite_master WHERE name='same' ORDER BY type;
+  PRAGMA integrity_check;
+} {trigger same view same ok}
+
+# dolt_schema_diff (unfiltered & filtered) and dolt_patch with same-named trigger.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+  CREATE TABLE audit(id INTEGER PRIMARY KEY, tag TEXT);
+  SELECT dolt_commit('-Am', 'c1');
+  SELECT dolt_tag('c1');
+  CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id, 'v1'); END;
+  SELECT dolt_commit('-Am', 'c2');
+  SELECT dolt_tag('c2');
+  DROP TRIGGER t;
+  CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id, 'v2'); END;
+  SELECT dolt_commit('-Am', 'c3');
+  SELECT dolt_tag('c3');
+  DROP TRIGGER t;
+  SELECT dolt_commit('-Am', 'c4');
+  SELECT dolt_tag('c4');
+}
+do_execsql_test trigger-same-name-schema-diff-add {
+  SELECT from_table_name, to_table_name, from_create_statement,
+         to_create_statement LIKE 'CREATE TRIGGER t%'
+    FROM dolt_schema_diff('c1', 'c2');
+  SELECT from_table_name, to_table_name, from_create_statement,
+         to_create_statement LIKE 'CREATE TRIGGER t%'
+    FROM dolt_schema_diff('c1', 'c2', 't');
+} {{} t {} 1 {} t {} 1}
+do_execsql_test trigger-same-name-schema-diff-mod {
+  SELECT from_table_name, to_table_name,
+         from_create_statement LIKE '%v1%', to_create_statement LIKE '%v2%'
+    FROM dolt_schema_diff('c2', 'c3');
+  SELECT from_table_name, to_table_name,
+         from_create_statement LIKE '%v1%', to_create_statement LIKE '%v2%'
+    FROM dolt_schema_diff('c2', 'c3', 't');
+} {t t 1 1 t t 1 1}
+do_execsql_test trigger-same-name-schema-diff-drop {
+  SELECT from_table_name, to_table_name,
+         from_create_statement LIKE 'CREATE TRIGGER t%', to_create_statement
+    FROM dolt_schema_diff('c3', 'c4');
+  SELECT from_table_name, to_table_name,
+         from_create_statement LIKE 'CREATE TRIGGER t%', to_create_statement
+    FROM dolt_schema_diff('c3', 'c4', 't');
+} {t {} 1 {} t {} 1 {}}
+do_execsql_test trigger-same-name-patch {
+  SELECT count(*) FROM dolt_patch('c1', 'c2') WHERE statement LIKE 'CREATE TRIGGER t%';
+  SELECT count(*) FROM dolt_patch('c2', 'c3') WHERE statement LIKE 'DROP TRIGGER%';
+  SELECT count(*) FROM dolt_patch('c2', 'c3') WHERE statement LIKE 'CREATE TRIGGER t%v2%';
+  SELECT count(*) FROM dolt_patch('c3', 'c4') WHERE statement LIKE 'DROP TRIGGER%';
+} {1 1 1 1}
+
 finish_test
