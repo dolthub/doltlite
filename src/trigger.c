@@ -203,7 +203,9 @@ void sqlite3BeginTrigger(
   ** then set iDb to 1 to create the trigger in the temporary database.
   ** If sqlite3SrcListLookup() returns 0, indicating the table does not
   ** exist, the error is caught by the block below.
-  */
+  **
+  ** Do not do this if ALTER TABLE is reparsing an existing trigger. In
+  ** that case iDb is already set correctly. */
 #ifdef DOLTLITE_PROLLY
   /* CREATE TRIGGER binds the session's table. With none, a nonlocal rule
   ** names the table whose rows fire it, and the trigger is still stored
@@ -248,19 +250,21 @@ void sqlite3BeginTrigger(
     }
   }
 #endif
+  if( !IN_RENAME_OBJECT ){
 #ifdef DOLTLITE_PROLLY
-  /* An unqualified name never resolves into a nonlocal schema, so while
-  ** that schema loads, this lookup would fail for want of a same-named
-  ** table in main or temp. The qualified lookup below finds the table. */
-  if( db->init.busy && iDb>1
-   && doltliteNonlocalIsSchema(db->aDb[iDb].zDbSName) ){
-    pTab = 0;
-  }else
+    /* An unqualified name never resolves into a nonlocal schema, so while
+    ** that schema loads, this lookup would fail for want of a same-named
+    ** table in main or temp. The qualified lookup below finds the table. */
+    if( db->init.busy && iDb>1
+     && doltliteNonlocalIsSchema(db->aDb[iDb].zDbSName) ){
+      pTab = 0;
+    }else
 #endif
-  pTab = sqlite3SrcListLookup(pParse, pTableName);
-  if( db->init.busy==0 && pName2->n==0 && pTab
-        && pTab->pSchema==db->aDb[1].pSchema ){
-    iDb = 1;
+    pTab = sqlite3SrcListLookup(pParse, pTableName);
+    if( db->init.busy==0 && pName2->n==0 && pTab
+          && pTab->pSchema==db->aDb[1].pSchema ){
+      iDb = 1;
+    }
   }
 
   /* Ensure the table name matches database name and that the table exists */
@@ -439,6 +443,7 @@ void sqlite3FinishTrigger(
   iDb = sqlite3SchemaToIndex(pParse->db, pTrig->pSchema);
   assert( iDb>=00 && iDb<db->nDb );
   pTrig->step_list = pStepList;
+  pTrig->nSelect = pParse->nSelect;
   for(n=0; pStepList; n++){
     pStepList->pTrig = pTrig;
     pStepList = pStepList->pNext;
@@ -893,7 +898,7 @@ void sqlite3UnlinkAndDeleteTrigger(sqlite3 *db, int iDb, const char *zName){
 */
 static int checkColumnOverlap(IdList *pIdList, ExprList *pEList){
   int e;
-  if( pIdList==0 || NEVER(pEList==0) ) return 1;
+  if( pIdList==0 || pEList==0 ) return 1;
   for(e=0; e<pEList->nExpr; e++){
     if( sqlite3IdListIndex(pIdList, pEList->a[e].zEName)>=0 ) return 1;
   }
@@ -1105,13 +1110,17 @@ static int sqlite3ReturningSubqueryVarSelect(Walker *NotUsed, Expr *pExpr){
 
 
 /*
-** If the SELECT references the table pWalker->u.pTab, then do two things:
+** If the SELECT directly references the table pWalker->u.pTab, then do
+** two things:
 **
 **    (1) Mark the SELECT as as SF_Correlated.
 **    (2) Set pWalker->eCode to non-zero so that the caller will know
 **        that (1) has happened.
 */
-static int sqlite3ReturningSubqueryCorrelated(Walker *pWalker, Select *pSelect){
+static int sqlite3ReturningSubqueryCorrelated1(
+  Walker *pWalker,
+  Select *pSelect
+){
   int i;
   SrcList *pSrc;
   assert( pSelect!=0 );
@@ -1124,6 +1133,27 @@ static int sqlite3ReturningSubqueryCorrelated(Walker *pWalker, Select *pSelect){
       pWalker->eCode = 1;
       break;
     }
+  }
+  return WRC_Continue;
+}
+
+/*
+** Mark the SELECT as SF_Correlated if it, or any subquery nested inside
+** it, references the table pWalker->u.pTab.  This way, an outer subquery
+** that merely contains a correlated subquery is not treated as constant.
+*/
+static int sqlite3ReturningSubqueryCorrelated(
+  Walker *pWalker,
+  Select *pSelect
+){
+  Walker w2;
+  w2 = *pWalker;
+  w2.eCode = 0;
+  w2.xSelectCallback = sqlite3ReturningSubqueryCorrelated1;
+  sqlite3WalkSelect(&w2, pSelect);
+  if( w2.eCode ){
+    pSelect->selFlags |= SF_Correlated;
+    pWalker->eCode = 1;
   }
   return WRC_Continue;
 }
@@ -1431,6 +1461,7 @@ static TriggerPrg *codeRowTrigger(
   sSubParse.pTriggerTab = pTab;
   sSubParse.pToplevel = pTop;
   sSubParse.pTrigCoded = pTrigger;
+  sSubParse.nSelect = pTrigger->nSelect;
   sSubParse.zAuthContext = pTrigger->zName;
   sSubParse.eTriggerOp = pTrigger->op;
   sSubParse.nQueryLoop = pParse->nQueryLoop;
@@ -1535,6 +1566,13 @@ static TriggerPrg *getRowTrigger(
   if( !pPrg ){
     pPrg = codeRowTrigger(pParse, pTrigger, pTab, orconf);
     pParse->db->errByteOffset = -1;
+  }else{
+    /* Check if this trigger is being called recursively. If it is, then
+    ** the VM might hit the trigger nesting limit. */
+    Parse *p;
+    for(p=pParse; p; p=p->pOuterParse){
+      if( pTrigger==p->pTrigCoded ) sqlite3MayAbort(pParse);
+    }
   }
 
   return pPrg;

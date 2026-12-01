@@ -413,7 +413,8 @@ ok" "$result"
 
 scenario "named indexes on shadow tables reconcile through vtab checkout"
 newdb
-run_sql "CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES('one doc');
+run_sql ".dbconfig defensive off
+CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES('one doc');
 CREATE INDEX live_only ON ft_content(c0);
 SELECT dolt_commit('-Am','base');
 SELECT dolt_checkout('-b','source');

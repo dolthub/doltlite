@@ -50,6 +50,7 @@ struct Fts5Storage {
   i64 *aTotalSize;                /* Total sizes of each column */ 
   sqlite3_stmt *pSavedRow;
   sqlite3_stmt *aStmt[12];
+  int bTokenizeError;             /* True if a tokenizer error has occurred */
 };
 
 
@@ -198,7 +199,7 @@ static int fts5StorageGetStmt(
     if( zSql==0 ){
       rc = SQLITE_NOMEM;
     }else{
-      int f = SQLITE_PREPARE_PERSISTENT;
+      int f = SQLITE_PREPARE_PERSISTENT|SQLITE_PREPARE_FROM_DDL;
       if( eStmt>FTS5_STMT_LOOKUP2 ) f |= SQLITE_PREPARE_NO_VTAB;
       p->pConfig->bLock++;
       rc = sqlite3_prepare_v3(pC->db, zSql, -1, f, &p->aStmt[eStmt], 0);
@@ -586,6 +587,7 @@ static int fts5StorageDeleteFromIndex(
         rc = sqlite3Fts5Tokenize(pConfig, FTS5_TOKENIZE_DOCUMENT, 
             pText, nText, (void*)&ctx, fts5StorageInsertCallback
         );
+        if( rc!=SQLITE_OK ) p->bTokenizeError = 1;
         p->aTotalSize[iCol-1] -= (i64)ctx.szCol;
         if( rc==SQLITE_OK && p->aTotalSize[iCol-1]<0 ){
           rc = FTS5_CORRUPT;
@@ -625,6 +627,17 @@ void sqlite3Fts5StorageReleaseDeleteRow(Fts5Storage *pStorage){
 }
 
 /*
+** Return true if a tokenizer error has occurred while tokenizing a 
+** document to add it to or remove it from the FTS index since the most
+** recent call to this function. Clear the flag before returning.
+*/
+int sqlite3Fts5StorageTokenizeError(Fts5Storage *p){
+  int bRet = p->bTokenizeError;
+  p->bTokenizeError = 0;
+  return bRet;
+}
+
+/*
 ** Load the contents of the "averages" record from disk into the 
 ** p->nTotalRow and p->aTotalSize[] variables. If successful, and if
 ** argument bCache is true, set the p->bTotalsValid flag to indicate
@@ -638,7 +651,9 @@ static int fts5StorageLoadTotals(Fts5Storage *p, int bCache){
   int rc = SQLITE_OK;
   if( p->bTotalsValid==0 ){
     rc = sqlite3Fts5IndexGetAverages(p->pIndex, &p->nTotalRow, p->aTotalSize);
-    p->bTotalsValid = bCache;
+    if( rc==SQLITE_OK ){
+      p->bTotalsValid = bCache;
+    }
   }
   return rc;
 }
@@ -764,10 +779,12 @@ static int fts5StorageInsertDocsize(
       }
     }
     if( rc==SQLITE_OK ){
-      sqlite3_bind_blob(pReplace, 2, pBuf->p, pBuf->n, SQLITE_STATIC);
-      sqlite3_step(pReplace);
-      rc = sqlite3_reset(pReplace);
-      sqlite3_bind_null(pReplace, 2);
+      rc = sqlite3_bind_blob(pReplace, 2, pBuf->p, pBuf->n, SQLITE_STATIC);
+      if( rc==SQLITE_OK ){
+        sqlite3_step(pReplace);
+        rc = sqlite3_reset(pReplace);
+        sqlite3_bind_null(pReplace, 2);
+      }
     }
   }
   return rc;
@@ -843,14 +860,17 @@ int sqlite3Fts5StorageDeleteAll(Fts5Storage *p){
   int rc;
 
   p->bTotalsValid = 0;
+  rc = sqlite3Fts5IndexReadCookie(p->pIndex, &pConfig->iCookie);
 
   /* Delete the contents of the %_data and %_docsize tables. */
-  rc = fts5ExecPrintf(pConfig->db, 0,
-      "DELETE FROM %Q.'%q_data';" 
-      "DELETE FROM %Q.'%q_idx';",
-      pConfig->zDb, pConfig->zName,
-      pConfig->zDb, pConfig->zName
-  );
+  if( rc==SQLITE_OK ){
+    rc = fts5ExecPrintf(pConfig->db, 0,
+        "DELETE FROM %Q.'%q_data';" 
+        "DELETE FROM %Q.'%q_idx';",
+        pConfig->zDb, pConfig->zName,
+        pConfig->zDb, pConfig->zName
+    );
+  }
   if( rc==SQLITE_OK && pConfig->bColumnsize ){
     rc = fts5ExecPrintf(pConfig->db, 0,
         "DELETE FROM %Q.'%q_docsize';", pConfig->zDb, pConfig->zName
@@ -864,8 +884,10 @@ int sqlite3Fts5StorageDeleteAll(Fts5Storage *p){
   }
 
   /* Reinitialize the %_data table. This call creates the initial structure
-  ** and averages records.  */
+  ** and averages records. The cookie value is incremented first so that the
+  ** new structure record contains a new cookie value.  */
   if( rc==SQLITE_OK ){
+    pConfig->iCookie++;
     rc = sqlite3Fts5IndexReinit(p->pIndex);
   }
   if( rc==SQLITE_OK ){
@@ -928,6 +950,7 @@ int sqlite3Fts5StorageRebuild(Fts5Storage *p){
               (void*)&ctx,
               fts5StorageInsertCallback
           );
+          if( rc!=SQLITE_OK ) p->bTokenizeError = 1;
           sqlite3Fts5ClearLocale(pConfig);
         }
       }
@@ -1124,6 +1147,7 @@ int sqlite3Fts5StorageIndexInsert(
             FTS5_TOKENIZE_DOCUMENT, pText, nText, (void*)&ctx,
             fts5StorageInsertCallback
         );
+        if( rc!=SQLITE_OK ) p->bTokenizeError = 1;
         sqlite3Fts5ClearLocale(pConfig);
       }
     }
@@ -1153,7 +1177,9 @@ static int fts5StorageCount(Fts5Storage *p, const char *zSuffix, i64 *pnRow){
     rc = SQLITE_NOMEM;
   }else{
     sqlite3_stmt *pCnt = 0;
-    rc = sqlite3_prepare_v2(pConfig->db, zSql, -1, &pCnt, 0);
+    rc = sqlite3_prepare_v3(
+        pConfig->db, zSql, -1, SQLITE_PREPARE_FROM_DDL, &pCnt, 0
+    );
     if( rc==SQLITE_OK ){
       if( SQLITE_ROW==sqlite3_step(pCnt) ){
         *pnRow = sqlite3_column_int64(pCnt, 0);

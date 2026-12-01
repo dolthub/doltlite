@@ -23,33 +23,6 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
   const capi = sqlite3.capi, wasm = sqlite3.wasm, util = sqlite3.util;
   WhWasmUtilInstaller(wasm)/*injected via preprocessor*/;
 
-//#define sqlite3_set_auxdata:dtor 0
-//#if sqlite3_set_auxdata:dtor
-  /**
-     The problem [tag:sqlite3_set_auxdata:dtor] attempts to address is
-     the lifetime of WASM functions created via automatic conversion
-     from JSON functions, specifically those in the final argument to
-     sqlite3_set_auxdata().  We can, with only slight acrobatics,
-     scope them to the (sqlite3_context*) object. The problem is
-     auxdata may be finalized and recreated for every column of every
-     row in which the associated UDF is called, making conversion
-     extraordinarily expensive in that it keeps all of those alive
-     until the sqlite3_context is destroyed. Potentially tens of
-     thousands or more errant WASM function bindings.
-
-     Another alternative is to have such conversions uninstall
-     themselves when called (see branch [wasm-auxdata-dtor]). It's
-     still expensive, in that it creates and destroys just as many
-     function bindings as the aforementioned approach, but it has far
-     fewer bindings active at any given time: one per use in a given
-     query, as opposed to one per use per row.
-
-     Management summary: it's far too expensive and foot-gunny
-     (performance- and memory-wise) to allow automatic JS-to-WASM
-     function conversion here.
-  */
-  let __contextScopedWasmFuncs/*Map((sqlite3_context*)=>Set(wasm func ptr)*/;
-//#/if
 //#if 0
   /**
      Please keep this block around as a maintenance reminder
@@ -297,15 +270,11 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
          working.  Rather than fix it, it was removed because testing
          the fix brought the huge potential for memory leaks to the
          forefront.
+
+
       */
       ["sqlite3_set_auxdata", undefined, [
-        "sqlite3_context*", "int", "*",
-//#if sqlite3_set_auxdata:dtor
-        "sqlite3_set_auxdata:dtor"
-//#else
-        "*"
-//#/if
-      ]],
+        "sqlite3_context*", "int", "*","*"]],
       ['sqlite3_set_errmsg', 'int', 'sqlite3*', 'int', 'string'],
       ["sqlite3_shutdown", undefined],
       ["sqlite3_sourceid", "string"],
@@ -894,30 +863,6 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
       );
     }
 
-//#if sqlite3_set_auxdata:dtor
-    wasm.xWrap.argAdapter('sqlite3_set_auxdata:dtor', (v, argv, argIndex)=>{
-      /* We're using the xWrap-internal version of ----^^^^^^ this
-         interface, rather than the public interface. We need this to
-         get the (sqlite3_context*) object in argv[0], without which
-         we cannot manage these function binding lifetimes. */
-      //sqlite3.config.warn("Auto-converting auxdata dtor function",v);
-      if( !(v instanceof Function) ) return wasm.xWrap.resultAdapter('*')(v);
-      const pCx = argv[0];
-      if( !wasm.isPtr(pCx) ){
-        toss("Cannot convert JS Function:",
-             "invalid sqlite3_context argument");
-      }
-      __contextScopedWasmFuncs ??= new Map;
-      const fp = wasm.installFunction('v(p)', v);
-      let set = __contextScopedWasmFuncs.get(pCx);
-      if( !set ){
-        __contextScopedWasmFuncs.set(pCx, (set = new Set));
-      }
-      set.add(fp)/*cleaned up via SQLITE_DISPOSAL_NOTIFIER for pCx*/;
-      return fp;
-    });
-//#/if
-
     /**
        Alias `T*` to `*` for return type conversions for common T
        types, primarily to improve legibility of their binding
@@ -1002,20 +947,11 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
            "static buffer size!");
     }
     const j = wasm.cstrToJs(cJson);
+    //sqlite3.config.error("cJson JSON length:",j.length);
     wasm.ctype = JSON.parse(j);
-
-    const WSN = wasm.ctype.structs.find(v=>v.name==='WasmDisposalNotifier');
-    if( WSN ){
+    if( wasm.exports.sqlite3__wasm_disposal_notifier ){
     /* Redirect the SQLITE_DISPOSAL_NOTIFIER callback installed by
-       sqlite3-wasm.c to JS by (A) creating a JS/C struct proxy which
-       wraps the C-side singleton instance of WasmDisposalNotifier and
-       (B) connecting our own function to its $callback method. */
-      //sqlite3.config.warn("WARNING: installing WasmDisposalNotifier");
-      const ctor = sqlite3.StructBinder(WSN);
-      const w = new ctor(
-        wasm.exports.sqlite3__wasm_disposal_notifier()
-        /* ^^^ ptr to the singleton WasmDisposalNotifier instance */
-      );
+       sqlite3-wasm.c to JS. */
       util.disposers = Object.assign(Object.create(null),{
         /* Lists of disposer callbacks which are passed the WASM pointer
            of an object which is currently being finalized from
@@ -1024,54 +960,33 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
            ensures that these callbacks are never passed NULL.
            Downstream library bootstrapping code may append callbacks to
            these (e.g. oo1 does so). */
-        db: [], stmt: [], context: []
+        db: [], stmt: []
       });
       /* Map type IDs to names to simplify $callback() below. */
       util.disposers[1] = util.disposers.db;
       util.disposers[2] = util.disposers.stmt;
-      util.disposers[3] = util.disposers.context;
-      try {
-        w.$callback = wasm.installFunction("v(ip)", (tid,ptr)=>{
-          //sqlite3.config.debug("WasmDisposalNotifier:",tid,ptr);
-          const li = util.disposers[tid]
-                ?? toss("Internal bug: invalid disposal type ID",tid);
-          for(const d of li){
-            try{d(ptr)}
-            catch(e){
-              sqlite3.config.error("on-dispose handler type",
-                                   tid,"threw:",e);
-            }
+      const funcNr = wasm.installFunction("v(ip)", (tid,ptr)=>{
+        //sqlite3.config.debug("WasmDisposalNotifier:",tid,ptr);
+        const li = util.disposers[tid]
+              ?? toss("Internal bug: invalid disposal type ID",tid);
+        for(const d of li){
+          try{d(ptr)}
+          catch(e){
+            sqlite3.config.error("on-dispose handler type",
+                                 tid,"threw:",e,d);
           }
-        });
-      }finally{
-        w.dispose(/*only needed for the $callback assignment*/);
-        /* The irony that we permanently leak a function which is itself
-           responsible for cleanup is not lost on us. */
-      }
+        }
+      });
+      wasm.pokePtr(wasm.exports.sqlite3__wasm_disposal_notifier(), funcNr);
 //#if 0
       // Just for testing...
       util.disposers.stmt.push((p)=>sqlite3.config.warn("disposing stmt",p));
       util.disposers.db.push((p)=>sqlite3.config.warn("disposing db",p));
-      util.disposers.context.push((p)=>sqlite3.config.warn("disposing context",p));
-//#/if
-//#if sqlite3_set_auxdata:dtor
-      util.disposers.context.push((p)=>{
-        const set = __contextScopedWasmFuncs?.get?.(p);
-        //sqlite3.config.warn("disposing context",p, set);
-        if( !set ) return;
-        __contextScopedWasmFuncs.delete(p);
-        //sqlite3.config.warn("Disposing of WASM function bindings",set);
-        for(const fp of set){
-          try{wasm.uninstallFunction(fp)}
-          catch(e){/*ignore*/}
-        }
-      });
 //#/if
     }else{
       toss("Expecting WasmDisposalNotifier to have been exported.");
     }
 
-    //sqlite3.config.error("cJson JSON length:",j.length);
     // Groups of SQLITE_xyz macros...
     const defineGroups = ['access', 'authorizer',
                           'blobFinalizers', 'changeset',
@@ -1318,8 +1233,9 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
   }/*__dbCleanupMap.cleanup()*/;
 
   util.disposers.db.push(
-    /* When a db is disposed from C, this will clean up the
-       various state we've bound in __dbCleanupMap */
+    /* When a db is disposed from C, this will clean up the various
+       state we've bound in __dbCleanupMap, e.g. JS-to-WASM function
+       conversions for the tracer. */
     __dbCleanupMap.cleanup
   );
 
@@ -1459,7 +1375,7 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
                 callback(pCtx, ...capi.sqlite3_values_to_js(argc, pArgv))
               );
             }catch(e){
-              //console.error('xFunc() caught:',e);
+              //sqlite3.config.error('xFunc() caught:',e);
               capi.sqlite3_result_error_js(pCtx, e);
             }
           };
@@ -1471,7 +1387,7 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
         callProxy: (callback)=>{
           return (pVoid)=>{
             try{ callback(pVoid) }
-            catch(e){ console.error("UDF xDestroy method threw:",e) }
+            catch(e){ sqlite3.config.error("UDF xDestroy(",pVoid,") threw:",e) }
           };
         }
       }
@@ -1529,7 +1445,7 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
         }
         return rc;
       }catch(e){
-        console.error("sqlite3_create_function_v2() setup threw:",e);
+        sqlite3.config.error("sqlite3_create_function_v2() setup threw:",e);
         return util.sqlite3__wasm_db_error(pDb, e, "Creation of UDF threw: "+e);
       }
     };
@@ -1575,7 +1491,7 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
           }
           return rc;
         }catch(e){
-          console.error("sqlite3_create_window_function() setup threw:",e);
+          sqlite3.config.error("sqlite3_create_window_function() setup threw:",e);
           return util.sqlite3__wasm_db_error(pDb, e, "Creation of UDF threw: "+e);
         }
       };
@@ -1906,77 +1822,89 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
   }/* auto-extension */
 
   {/* sqlite3_js_on_pointer_dispose() */
-    const __jsOnDisposeTypes = Object.assign(Object.create(null),{
-      /* Lazily populated with Map(ptr, Set<function>) */
-      "sqlite3*": null,
-      "sqlite3_stmt*": null,
-      "sqlite3_context*": null
-    });
-    (function callee(disposerKey, typeName){
-      /* Call all callbacks queued for the given ptr/typeName
-         combination and clear that queue. */
-      util.disposers[disposerKey].push((ptr)=>{
-        const di = __jsOnDisposeTypes[typeName];
-        const set = di?.get?.(ptr);
-        if( !set ) return;
-        //sqlite3.config.warn("jopd",ptr,di,set);
-        di.delete(ptr);
-        for(const f of set){
-          try{f(ptr)} catch(e){
-            sqlite3.config.error(
-              "sqlite3_js_on_pointer_dispose(",
-              t,ptr,f,") callback threw", e
-            );
-          }
-        }
+    const __jsOnDisposeTypes = (()=>{
+      /* Map of type names to Map(ptr, Set<Function>) */
+      const jodt = util.nu({
+        /* Lazily populated. */
+        "sqlite3*": null,
+        "sqlite3_stmt*": null
       });
-      return callee;
-    })('db', 'sqlite3*')
-    ('stmt', 'sqlite3_stmt*')
-    ('context', 'sqlite3_context*');
+      for( const e of [['db','sqlite3*'], ['stmt','sqlite3_stmt*']] ){
+        const [disposerKey, typeName] = e;
+        util.disposers[disposerKey].push((ptr)=>{
+          /* Call all callbacks queued for the given ptr/typeName
+             combination and clear that queue. */
+          const di = jodt[typeName];
+          const set = di?.get?.(ptr);
+          if( !set /* pointers for _all_ disposals come through here
+                      but we only act on the ones in our Set. */ ) return;
+          //sqlite3.config.debug("jopd",ptr,di,set);
+          di.delete(ptr);
+          for(const f of set){
+            try{f(ptr)} catch(e){
+              sqlite3.config.error(
+                "sqlite3_js_on_pointer_dispose(",
+                t,ptr,f,") callback threw", e
+              );
+            }
+          }
+        });
+      }
+      return jodt;
+    })();
 
     /**
        Sets up the given callback to be called when the given WASM
-       pointer is finalized by the library. The purposes of this
-       is to provide JS code with a way to map state to native
+       pointer is finalized by the library. The purposes of this is to
+       provide client code with a way to map JS state to native
        pointers in such a way that the state can be cleaned up
-       regardless of how the natives get finalized.
+       regardless of how the natives are finalized.
 
        typeName describes what data type ptr is. It must be one of:
 
-       "sqlite3*", "sqlite3_stmt*", "sqlite3_context*"
+       "sqlite3*", "sqlite3_stmt*"
 
-       and the ptr argument must be a non-0 pointer to that type.
+       and the ptr argument must be a non-null pointer to that type.
 
-       It is legal to call this multiple times for a given pointer.
-       Each callback will be added to the queue, but only once for
-       each distinct callback reference. That is, calling it N times
-       with the same ptr/callback combination will only install the
-       callback once, but N calls with N distinct callbacks will
-       install all N.
+       The callback must be either a Function or a WASM function
+       pointer[^1] to a function with the signature `void(*)(void*)`,
+       a.k.a. "v(p)" in the library's function-binding parlance.
 
-       When used in loops, user-defined SQL functions, or client
-       functions which may see the same pointer multiple times, it is
-       generally important to **not pass function literals**, as each
-       such literal is a different instance, so an identical callback
-       may be added N times for a given pointer. Functions should be
-       assigned to symbols and those symbols should be passed in so
-       that callback deduplication works:
+       It is legal to call this multiple times for a given combination
+       of pointer and callback. Each callback will be added to the
+       queue only once for each distinct callback reference, with the
+       caveat noted below regarding callback references. That is,
+       calling it N times with the same ptr/callback combination will
+       only install the callback once, but N calls with N distinct
+       callbacks will install all N.
+
+       When used in loops or client functions which may see the same
+       pointer multiple times, it is generally important to **not pass
+       function literals**, as each such literal is a different
+       instance, so an identical callback may be added N times for a
+       given pointer. Functions should be assigned to symbols and
+       those symbols should be passed in so that callback
+       deduplication works:
 
        ```
        // NO:
        sqlite3_js_on_pointer_dispose(..., (x)=>...);
        // YES:
        const myFunc = (x)=>...;
+       ...
        sqlite3_js_on_pointer_dispose(..., myFunc);
+       // Also YES:
+       let myFunc;
+       ...
+       sqlite3_js_on_pointer_dispose(..., (myFunc ??= (x)=>...));
        ```
 
-       For one-call cases, e.g. when passing a newly-initialized db or
-       statement, a function literal is fine. Within user-defined SQL
-       functions, in particular, function literals will cause grief in
-       the form of potentially registering (C x R) callbacks, where C
-       is the number of distinct contexts in the query and R the
-       number of rows.
+       For single-call cases, e.g. when passing a newly-initialized db
+       or statement, a function literal is perfectly fine. Within
+       loops and client-defined functions which are called more than
+       once per native instance, function literals will cause grief in
+       the form of potentially registering a separate callback for
+       each invocation of the SQL function.
 
        On success it returns an unspecified truthy value. On error
        (argument validation issues) it returns an unspecified falsy
@@ -1992,50 +1920,67 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
        finalization process, it must observe certain limitations:
 
        - It absolutely must not finalize the object, or results are
-       well and truly undefined (best case, a WASM crash).
+       well and truly undefined. Best case, a WASM crash.
 
-       - Any exceptions are ignored.
+       - Because multiple on-dispose listeners may be installed for
+       any given pointer, the callback must not leave the object in an
+       unusable state.
 
        - It should not perform "real work" with the pointer. e.g. a
        finalizing statement must not be stepped nor its columns
        fetched. A finalizing db should probably not run new
-       queries. In the case of "sqlite3_context*", no guarantees
-       whatsoever are made about which operations are legal during
-       their finalization.
+       queries.
 
-       - The _only legal use_ for sqlite3_context pointers from these
-       callbacks is as an opaque key. Ideally clients should restrict
-       use of the other types similarly, though they are not quite so
-       strict in that regard.
+       - Any exceptions are ignored but may trigger an alert via
+       sqlite3.config.error().
 
        Ideally, such callbacks do nothing more than remove any state
        which they have mapped to the given pointer value, without
        actually trying to use the object referred to by that pointer.
-       That's not always a realistic goal, however.
+       Sometimes, however, cleanup work may be necessary which
+       involves judicious use of that type's methods.
 
        Added in 3.55.0.
+
+       Design note: ideally we could support `sqlite3_context*`, as
+       that would neatly tie in cleanup for user-defined SQL
+       functions.  However, the C APIs do not guaranty stability of
+       those pointers across calls. It currently provides
+       _unguaranteed_ stability in two cases but does not for any
+       aggregate-specific cases, making it unsuitable for the problem
+       this API addresses (pun not intended).
+
+       [^1]: Though callback may be a WASM function pointer, that is
+         actually less efficient than passing a JS function. The
+         on-dispose dispatching is called from native code, invoking a
+         JS function which the library connects to it during
+         bootstrapping.  sqlite3_js_on_pointer_dispose() receives the
+         notifications "second hand" through that mechanism.  If
+         callback is a WASM function, invoking it adds one more step
+         from JS-space into C-space and back.
     */
     capi.sqlite3_js_on_pointer_dispose = function(typeName, ptr, callback){
-//#if 1
       if( !ptr || !wasm.isPtr(ptr) ) return null;
-      else if( !(callback instanceof Function) ) return undefined;
+      else if( !(callback instanceof Function)
+               && !(callback = wasm.functionEntry(callback)) ){
+        return undefined;
+      }
       else if( !Object.prototype.hasOwnProperty.call(__jsOnDisposeTypes, typeName) ){
         return false;
       }
-      const di = __jsOnDisposeTypes[typeName] ??= new Map;
-//#else
-      if( !ptr || !wasm.isPtr(ptr) ) toss("Expecting a WASM pointer for arg[1]");
-      if( !(callback instanceof Function) ) toss("Expecting a Function-type callback");
-      const di = Object.prototype.hasOwnProperty.call(__jsOnDisposeTypes, typeName)
-            ? (__jsOnDisposeTypes[typeName] ??= new Map)
-            : toss("Expecting a typeName of 'sqlite3*',",
-                   "'sqlite3_stmt*', or 'sqlite3_context*'");
-//#/if
-      if( !di.get(ptr)?.add?.(callback) ){
-        di.set(ptr, new Set([callback]));
+      const map = __jsOnDisposeTypes[typeName] ??= new Map;
+      if( !map.get(ptr)?.add?.(callback) ){
+        map.set(ptr, new Set([callback]));
       }
-      //console.debug("jopd di",di);
-      // Potential TODO: return the Set.size (number of callbacks)
+//#if 0
+      //sqlite3.config.debug("jopd map",map);
+      /* Potential TODO: return the Set.size (number of callbacks). It
+         does not provide any actionable info except possibly for
+         detecting errant cases of the function-literal problem
+         described in the API docs. Catching that would, however,
+         require that clients check the result code, which they don't
+         need to do if they'll apply the suggestion from the docs. */
+//#/if
       return true;
     };
   }
@@ -2068,7 +2013,8 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
      thing as this one, permitting calls to be chained.
 
      If called with only 1 arg, it has no side effects but returns a
-     func with the same signature as described above.
+     func proxying this one which takes (name,func) arguments and
+     curries the other two.
 
      ACHTUNG: because we cannot generically know how to transform JS
      exceptions into result codes, the installed functions do no
@@ -2087,13 +2033,13 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
   const installMethod = function callee(
     tgt, name, func, applyArgcCheck = callee.installMethodArgcCheck
   ){
-    if(!(tgt instanceof StructBinder.StructType)){
-      toss("Usage error: target object is-not-a StructType.");
-    }else if(!(func instanceof Function) && !wasm.isPtr(func)){
-      toss("Usage error: expecting a Function or WASM pointer to one.");
-    }
     if(1===arguments.length){
       return (n,f)=>callee(tgt, n, f, applyArgcCheck);
+    }
+    if(!(tgt instanceof StructBinder.StructType)){
+      toss("Usage error: target object is-not-a StructType.");
+    }else if(!(func instanceof Function) && !wasm.functionEntry(func)){
+      toss("Usage error: expecting a Function or WASM pointer to one.");
     }
     if(!callee.argcProxy){
       callee.argcProxy = function(tgt, funcName, func,sig){
@@ -2106,8 +2052,9 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
           return func.apply(this, args);
         }
       };
-      /* An ondispose() callback for use with
-         StructBinder-created types. */
+      /* An ondispose() callback for use with StructBinder-created
+         instances. It removes all WASM functions which were installed
+         as proxies into `this` by installMethod(). */
       callee.removeFuncList = function(){
         if(this.ondispose.__removeFuncList){
           this.ondispose.__removeFuncList.forEach(
@@ -2137,14 +2084,14 @@ sqlite3ApiBootstrap.initializers.push(function(sqlite3){
           ? callee.argcProxy(tgt, memKey, func, sigN)
           : func;
     if(wasm.isPtr(fProxy)){
-      if(fProxy && !wasm.functionEntry(fProxy)){
+      if(!fProxy || !wasm.functionEntry(fProxy)){
         toss("Pointer",fProxy,"is not a WASM function table entry.");
       }
       tgt[memKey] = fProxy;
     }else{
       const pFunc = wasm.installFunction(fProxy, sigN);
       tgt[memKey] = pFunc;
-      if(!tgt.ondispose || !tgt.ondispose.__removeFuncList){
+      if( !tgt.ondispose?.__removeFuncList ){
         tgt.addOnDispose('ondispose.__removeFuncList handler',
                          callee.removeFuncList);
         tgt.ondispose.__removeFuncList = [];

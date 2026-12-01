@@ -9,6 +9,7 @@ altercons
 altercons2
 alterdropcol
 alterdropcol2
+alterdropcol3
 alterlegacy
 alterqf
 altertab

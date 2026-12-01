@@ -21,6 +21,32 @@ int countTreeEntries(Btree *pBtree, Pgno iTable, i64 *pCount){
   return rc;
 }
 
+/* Counts the tree as a reader sees it. Unflushed edits are applied to a
+** scratch root, because a positioned cursor still reads the live one. */
+int countTreeEntriesLive(Btree *pBtree, Pgno iTable, i64 *pCount){
+  struct TableEntry *pTE = findTable(pBtree, iTable);
+  ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+  if( pMap && !prollyMutMapIsEmpty(pMap) ){
+    ProllyMutator mut;
+    ProllyHash live;
+    int rc;
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = pBtree->pBt->pStore;
+    mut.pCache = &pBtree->pBt->cache;
+    mut.oldRoot = pTE->root;
+    mut.pEdits = pMap;
+    mut.flags = pTE->flags;
+    rc = prollyMutateFlush(&mut);
+    if( rc!=SQLITE_OK ) return rc;
+    live = pTE->root;
+    pTE->root = mut.newRoot;
+    rc = countTreeEntries(pBtree, iTable, pCount);
+    pTE->root = live;
+    return rc;
+  }
+  return countTreeEntries(pBtree, iTable, pCount);
+}
+
 static int countCursorLeftSiblings(
   ChunkStore *pStore,
   ProllyCache *pCache,

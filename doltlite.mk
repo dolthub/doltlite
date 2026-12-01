@@ -71,6 +71,8 @@ ifneq ($(DOLTLITE_ENABLE_CHUNK_SOURCE),1)
 endif
 LIBOBJS0 := $(filter-out vec1.o,$(LIBOBJS0))
 ifeq ($(DOLTLITE_PROLLY),1)
+  # A stock build compiles upstream's sources as they are.
+  T.cc.sqlite.extras += -Wdeclaration-after-statement
   LIBOBJS0 := $(filter-out btree.o pager.o wal.o btmutex.o backup.o,$(LIBOBJS0))
   LIBOBJS0 += $(PROLLY_OBJS)
   ifeq ($(DOLTLITE_VEC1),1)

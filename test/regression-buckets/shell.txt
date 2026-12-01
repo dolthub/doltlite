@@ -10,3 +10,4 @@ shellA
 shellB
 doltlite_shell_open
 doltlite_shell_dump
+doltlite_cli_sql

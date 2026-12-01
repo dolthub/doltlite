@@ -146,7 +146,7 @@ const reportFinalTestStatus = function(pass){
     let e = document.querySelector('#color-target');
     e.classList.add(pass ? 'tests-pass' : 'tests-fail');
     e = document.querySelector('title');
-    e.innerText = (pass ? 'PASS' : 'FAIL') + ': ' + e.innerText;
+    e.innerText = (pass ? '✅PASS' : '🔥FAIL') + ': ' + e.innerText;
   }else{
     postMessage({type:'test-result', payload:{pass}});
   }
@@ -790,7 +790,9 @@ T.g('C/WASM Utilities')
       T.assert(ip(0))
         .assert(!ip(-1))
         .assert(!ip(1.1))
-        .assert(!ip(0xffffffff))
+        .assert(ip(0xffffffff))
+        /* 4GB is okay, but 4GB+1 is not */
+        .assert(!ip(0x100000000))
         .assert(ip(0x7fffffff))
         .assert(!ip())
         .assert(!ip(null)/*might change: under consideration*/)
@@ -848,8 +850,12 @@ T.g('C/WASM Utilities')
     {
       const scope = w.scopedAllocPush();
       try {
-        let cStr = w.scopedAllocCString("hello");
+        let cStr = w.scopedAllocCString("");
+        T.assert(0===w.cstrlen(cStr))
+          .assert(null===w.cstrlen(3.1));
+        cStr = w.scopedAllocCString("hello");
         const n = w.cstrlen(cStr);
+        T.assert( 5===n );
         const nPtr = w.ptr.coerce(n);
         let cpy = w.scopedAlloc(n+10);
         let rc = w.cstrncpy(cpy, cStr, n+10);
@@ -895,47 +901,51 @@ T.g('C/WASM Utilities')
       const alloc = w.alloc, dealloc = w.dealloc;
       w.alloc = w.dealloc = null;
       T.assert(!w.scopedAlloc.level)
-        .mustThrowMatching(()=>w.scopedAlloc(1), /^No scopedAllocPush/)
+        .mustThrowMatching(()=>w.scopedAlloc(1), /No scopedAllocPush/)
         .mustThrowMatching(()=>w.scopedAllocPush(), /missing alloc/);
       w.alloc = alloc;
       T.mustThrowMatching(()=>w.scopedAllocPush(), /missing alloc/);
       w.dealloc = dealloc;
-      T.mustThrowMatching(()=>w.scopedAllocPop(), /^Invalid state/)
-        .mustThrowMatching(()=>w.scopedAlloc(1), /^No scopedAllocPush/)
+      T.mustThrowMatching(()=>w.scopedAllocPop(), /Invalid state/)
+        .mustThrowMatching(()=>w.scopedAlloc(1), /No scopedAllocPush/)
         .mustThrowMatching(()=>w.scopedAlloc.level=0, /read-only/);
       const asc = w.scopedAllocPush();
-      let asc2;
+      let asc2, reachedEnd = false;
       try {
         const p1 = w.scopedAlloc(16),
               p2 = w.scopedAlloc(16);
         T.assert(1===w.scopedAlloc.level)
           .assert(looksLikePtr(p1))
           .assert(looksLikePtr(p2))
-          .assert(asc[0] === p1)
-          .assert(asc[1]===p2);
+          .assert(asc.ptr[0] === p1/*API internals*/)
+          .assert(asc.ptr[1]===p2/*API internals*/);
         asc2 = w.scopedAllocPush();
         const p3 = w.scopedAlloc(16);
         T.assert(2===w.scopedAlloc.level)
           .assert(looksLikePtr(p3))
-          .assert(2===asc.length)
-          .assert(p3===asc2[0]);
+          .assert(2===asc.ptr.length/*API internals*/)
+          .assert(p3===asc2.ptr[0]/*API internals*/);
 
         const [z1, z2, z3] = w.scopedAllocPtr(3);
         T.assert(typeof w.ptr.null===typeof z1).assert(z2>z1).assert(z3>z2)
           .assert(w.ptr.null===w.peekPtr(z1), 'allocPtr() must zero the targets')
           .assert(w.ptr.null===w.peekPtr(z3));
+        reachedEnd = true;
       }finally{
         // Pop them in "incorrect" order to make sure they behave:
         w.scopedAllocPop(asc);
-        T.assert(0===asc.length);
+        T.assert(!asc.ptr/*API internals*/);
         T.mustThrowMatching(()=>w.scopedAllocPop(asc),
-                            /^Invalid state object/);
+                            /Invalid state object/);
         if(asc2){
-          T.assert(2===asc2.length,'Should be p3 and z1');
+          if( reachedEnd ){
+            T.assert(2===asc2.ptr.length/*API internals*/,
+                     'Should be p3 and z1');
+          }
           w.scopedAllocPop(asc2);
-          T.assert(0===asc2.length);
+          T.assert(!asc2.ptr/*API internals*/);
           T.mustThrowMatching(()=>w.scopedAllocPop(asc2),
-                              /^Invalid state object/);
+                              /Invalid state object/);
         }
       }
       T.assert(0===w.scopedAlloc.level);
@@ -998,7 +1008,7 @@ T.g('C/WASM Utilities')
           .assert( 3 === fw.length )
           .assert( 6 === fw(1,2,3) );
         T.mustThrowMatching( ()=>w.jsFuncToWasm('x()', function(){}),
-                             'Invalid signature letter: x');
+                             /Invalid signature letter: x/);
       }
 
       // xWrap(Function,...)
@@ -1111,7 +1121,7 @@ T.g('C/WASM Utilities')
       //K.debugFlags(0x03);
       T.mustThrowMatching(()=>K(), /via 'new'/).
         mustThrowMatching(()=>new K('hi'), (err)=>{
-          return /^Invalid pointer/.test(err.message)/*32-bit*/
+          return /Invalid pointer/.test(err.message)/*32-bit*/
             || /.*bigint.*/i.test(err.message)/*64-bit*/;
         });
       const k1 = new K(), k2 = new K();
@@ -1147,7 +1157,7 @@ T.g('C/WASM Utilities')
         T.assert(Array.isArray(k1.ondispose)).
           assert(k1.ondispose[0] === k1.$cstr).
           assert(looksLikePtr(k1.$cstr)).
-          assert('A C-string.' === k1.memberToJsString('cstr'));
+          assert('A C-string.' === k1.memberToJsString('$cstr'));
         k1.$pP = k2;
         T.assert(k1.$pP === k2.pointer);
         k1.$pP = null/*null is special-cased to 0.*/;
@@ -1237,7 +1247,7 @@ T.g('C/WASM Utilities')
         /** The 3rd call to wtsFunc throw from JS, which is called
             from C, which is called from JS. Let's ensure that
             that exception propagates back here... */
-        T.mustThrowMatching(()=>testFunc(wts.pointer),/^Testing/);
+        T.mustThrowMatching(()=>testFunc(wts.pointer),/Testing/);
         W.uninstallFunction(wts.$xFunc);
         wts.$xFunc = 0;
         wts.$ppV = 0;
@@ -2474,7 +2484,7 @@ T.g('sqlite3.oo1')
                 /* Strange but true. */);
       T.mustThrowMatching(()=>{
         db.exec({sql:'', returnValue: 'nope'});
-      }, /^Invalid returnValue/);
+      }, /Invalid returnValue/);
 
       db.exec("DROP TABLE twin");
     }
@@ -4147,8 +4157,9 @@ T.g('@vfsName@: @label@',
 ;/* end OPFS tests */
 //#/query
 ////////////////////////////////////////////////////////////////////////
-T.g('OPFS SyncAccessHandle Pool VFS',
-    (sqlite3)=>((isWorker() && !!sqlite3.installOpfsSAHPoolVfs) || "requires OPFS SAH Pool APIs"))
+T.g('"opfs-sahpool" VFS',
+    (sqlite3)=>((isWorker() && !!sqlite3.installOpfsSAHPoolVfs)
+                || 'requires "opfs-sahpool" VFS'))
   .t({
     name: 'SAH sanity checks',
     test: async function(sqlite3){
@@ -4217,7 +4228,7 @@ T.g('OPFS SyncAccessHandle Pool VFS',
           ()=>u1.pauseVfs(),
           (err)=>{
             return capi.SQLITE_MISUSE===err.resultCode
-              && /^SQLITE_MISUSE: Cannot pause VFS /.test(err.message);
+              && /SQLITE_MISUSE: Cannot pause VFS /.test(err.message);
           },
           "Cannot pause VFS with opened db."
         );
@@ -4328,7 +4339,7 @@ T.g('OPFS SyncAccessHandle Pool VFS',
   }/*OPFS SAH Pool sanity checks*/)
 //#if enable-see
   .t({
-    name: 'OPFS SAHPool with SEE encryption',
+    name: '"opfs-sahpool" VFS with SEE encryption',
     test: async function(sqlite3){
       const inst = sqlite3.installOpfsSAHPoolVfs,
             catcher = (e)=>{
@@ -4420,7 +4431,7 @@ T.g('Misc. APIs')
             }
           }
         });
-      }, /^Operation is illegal when statement is locked.*/)
+      }, /Operation is illegal when statement is locked.*/)
     };
     try{
       checkOp('bind');
@@ -4503,23 +4514,41 @@ T.g('Misc. APIs')
     /* Added in 3.55.0 */
     const jopd = sqlite3.capi.sqlite3_js_on_pointer_dispose;
     const seenD = new Set() /* distinct pointers passed to onDispose() */;
-    const seenCx = new Set() /* distinct sqlite3_context* */;
-    const onDispose = function(p){
-      //sqlite3.config.debug("onDispose",p);
+    const onDispose = function callee(p){
+      ++callee.nCall;
       seenD.add(p);
     };
-    const db = new sqlite3.oo1.DB();
-    const udf = function callee(pCx,a){
-      T.assert( jopd('sqlite3_context*', pCx, onDispose) );
-      seenCx.add(pCx);
+    onDispose.nCall = 0;
+    /* A second onDispose which we manually convert to wasm to test
+       jopd's handling of these. We "could" just install a wasm
+       wrapper for onDispose but we want a separate per-invocation
+       state for test purposes. */
+    const onDispose2 = function callee(p){
       ++callee.nCall;
+      seenD.add(p);
     };
-    udf.nCall = 0 /* number of times udf is called */;
+    onDispose2.nCall = 0;
+    let wOnDispose = wasm.installFunction("v(p)", onDispose2);
+    const udf = function callee(pCx,a){++callee.nCall;};
+    udf.nCall = 0;
+    const db = new sqlite3.oo1.DB();
+    T.assert( jopd('sqlite3*', db.pointer, wOnDispose) );
+    T.assert( jopd('sqlite3*', db.pointer, ()=>{
+      wasm.uninstallFunction(wOnDispose);
+      wOnDispose = null
+    }) );
+    const db2 = sqlite3.oo1.DB.wrapHandle(
+      db.pointer
+      /* This object must also be disconnected when db is closed. */
+    );
+    let q2;
     try{
-      T.assert( jopd('sqlite3*', db.pointer, onDispose) )
-      /* jopd returns "an unespecified falsy value" on error, but for
-         the sake of testing we can differentiate the possible
-         validation errors... */
+      T.assert( wOnDispose )
+        .assert( jopd('sqlite3*', db.pointer, onDispose) )
+        .assert( jopd('sqlite3*', db.pointer, onDispose2) )
+      /* jopd returns "an unespecified falsy value" for arg validation
+         errors, but for the sake of testing we can differentiate
+         them... */
         .assert( false===jopd('nope', db.pointer, onDispose),
                  "Type ID validation failed." )
         .assert( null===jopd('sqlite3*', 'nope', onDispose),
@@ -4530,24 +4559,48 @@ T.g('Misc. APIs')
                "insert into t(a) values(1),(2),(3)"]);
       db.createFunction("foo", udf);
       const q = db.prepare("select foo(1), foo(a) from t");
-      T.assert( jopd('sqlite3_stmt*', q.pointer, onDispose) );
-      while( q.step() );
-      // do not q.finalize(), for test purposes
+      T.assert( jopd('sqlite3_stmt*', q.pointer, onDispose) )
+        .assert( jopd('sqlite3_stmt*', db.pointer, onDispose2) )
+      q2 = sqlite3.oo1.Stmt.wrapHandle(
+        /* This object must also be disconnected when db is closed. */
+        db, q.pointer, false
+      );
+      while( q2.step() );
+      T.assert( db.isOpen() )
+        .assert( db2.isOpen() );
+      /*
+        Do not finalize() q or q2, for test purposes. q will be
+        cleaned up when a jopd event triggers for db (when it's
+        closed), and q2 will be unplugged when that happens. We assert
+        that below.
+      */
     }finally{
-      db.close();
+      sqlite3.capi.sqlite3_close_v2(
+        /* As of 3.55.0 this will cleanly disconnect the oo1 db object
+           instead of leaving it pointing to a stale pointer. */
+        db
+      );
     }
-    T.assert( 6===udf.nCall, "2 UDF call points times 3 rows" )
-      .assert( 2===seenCx.size, "One cx per UDF call point" )
-      .assert( seenCx.size + 2 === seenD.size, "(2x cx) + db + stmt" );
+    T.assert( !db.isOpen(), "Expecting db to be disconnected" )
+      .assert( !db2.isOpen(), "Expecting db2 to be disconnected" )
+      .assert( !q2.pointer, "Lingering q2.pointer" )
+      .assert( !wOnDispose, "Lingering wasm func installation")
+      .assert( seenD.size  === 2, "db + stmt" )
+      .assert( udf.nCall   === 6, "2 UDF call points, 3 rows" )
+      .assert( onDispose.nCall  === seenD.size, "db + stmt" )
+      .assert( onDispose2.nCall === seenD.size, "db + stmt" );
   })
 
 ////////////////////////////////////////////////////////////////////
   .t("interrupt", function(sqlite3){
     const db = new sqlite3.oo1.DB();
-    T.assert( 0===capi.sqlite3_is_interrupted(db) );
-    capi.sqlite3_interrupt(db);
-    T.assert( 0!==capi.sqlite3_is_interrupted(db) );
-    db.close();
+    try {
+      T.assert( 0===capi.sqlite3_is_interrupted(db) );
+      capi.sqlite3_interrupt(db);
+      T.assert( 0!==capi.sqlite3_is_interrupted(db) );
+    }finally{
+      db.close();
+    }
   })
 
 ////////////////////////////////////////////////////////////////////
@@ -4621,7 +4674,7 @@ T.g('Bug Reports')
   })
   .t({
     name: 'r/o connection recovery from write op error',
-    predicate: ()=>hasOpfs() || "Requires OPFS to reproduce",
+    predicate: ()=>hasOpfs() || 'requires "opfs" VFS',
     //predicate: ()=>false,
     test: async function(sqlite3){
       /* https://sqlite.org/forum/forumpost/cf37d5ff1182c31081
@@ -4737,156 +4790,6 @@ T.g('Bug Reports')
         .assert(pAuxDestructed===nAuxSet);
     }
   })
-//#define ? sqlite3_set_auxdata:dtor 0
-//#if sqlite3_set_auxdata:dtor
-/* Full details: search sqlite3-api-glue.c-pp.js for
-   [tag:sqlite3_set_auxdata:dtor]. */
-  .t({
-    /* https://github.com/sqlite/sqlite-wasm/issues/92 */
-    name: 'sqlite3_set_auxdata() binding part two',
-    predicate: ()=>{
-      return wasm.xWrap.argAdapter('sqlite3_set_auxdata:dtor')
-        ? true
-        : "Requires sqlite3_set_auxdata:dtor conversion"
-    },
-    test: function(sqlite3){
-      const db = new sqlite3.oo1.DB();
-      const pAux = db.pointer; // any pointer will do
-      let pAuxDestructed = 0;
-      const cxSeen = new Set;
-      const pAuxDtor = (ptr)=>{
-        //log("freeing auxdata");
-        ++pAuxDestructed;
-      };
-      let nAuxSet = 0 /* how many times we set aux data */;
-      let nAuxReused = 0 /* how many times we reused aux data */;
-      try{
-        db.createFunction("auxtest",{
-          xFunc: function(pCx, x, y){
-            T.assert(wasm.isPtr(pCx));
-            cxSeen.add(pCx);
-            const localAux = capi.sqlite3_get_auxdata(pCx, 0);
-            if( !localAux ){
-              //log("setting auxdata");
-              ++nAuxSet;
-              capi.sqlite3_set_auxdata(pCx, 0, pAux, pAuxDtor);
-            }else{
-              //log("reusing auxdata",localAux);
-              T.assert(pAux===localAux);
-              ++nAuxReused;
-            }
-            return x;
-          }
-        });
-        console.error("Before 2x UDF w/ aux data for 4 rows");
-        db.exec([
-          "create table t(a);",
-          "insert into t(a) values(1),(2),(-1),(-2);",
-          "select auxtest(1,a), auxtest(1,a) from t order by a"
-        ]);
-        T.assert( 2===cxSeen.size, "Else my understanding here is wrong:",
-                  cxSeen.size );
-        console.error("After 2x UDF w/ aux data for 4 rows.",
-                      "pAuxDestructed",pAuxDestructed);
-      }finally{
-        db.close();
-      }
-      T.assert(2==nAuxSet)
-        .assert(6===nAuxReused)
-        .assert(pAuxDestructed===nAuxSet);
-    }
-  })
-  .t({
-    name: 'sqlite3_set_auxdata() dtor conversion lifetime part 3',
-    predicate: ()=>{
-      return wasm.xWrap.argAdapter('sqlite3_set_auxdata:dtor')
-        ? true
-        : "Requires sqlite3_set_auxdata:dtor conversion"
-    },
-    test: function(sqlite3){
-      const db = new sqlite3.oo1.DB();
-      const pAux = db.pointer /* pointer to bind */;
-      let nAuxDestructed = 0 /* how many times auxDtor is called */;
-      let nAuxSet = 0 /* how many times we set aux data */;
-      let nAuxReused = 0 /* how many times we reused aux data */;
-      let nPeakAux = 0 /* highest number bound at once */;
-      const auxDtor = (ptr)=>{
-        //log("freeing auxdata");
-        T.assert( pAux === ptr );
-        ++nAuxDestructed;
-      };
-      try{
-        db.createFunction("auxtest",{
-          xFunc: function(pCx, x, y){
-            T.assert(wasm.isPtr(pCx));
-            const localAux = capi.sqlite3_get_auxdata(pCx, 0);
-            if( !localAux ){
-              //log("setting auxdata");
-              /**
-                 The full details of when an auxdata dtor might be
-                 called are in:
-
-                 https://sqlite.org/c3ref/get_auxdata.html
-
-                 The automated conversion of the 4th argument to
-                 sqlite3_set_auxdata() happens precisely as often as
-                 we need new auxdata values. Each such conversion creates
-                 an entry in the WASM indirect function table.
-
-                 Best case (depending on how we concretely handle the
-                 conversion), this can lead to many JS/WASM proxy
-                 bindings being installed and uninstalled in rapid
-                 succession. Worst case (depending on the conversion
-                 impl), all such bindings are live until pCx is
-                 finalized.
-
-                 The way around that is to follow the pattern used in
-                 the variant of his test function two above this
-                 one. It demonstrates how to manually manage these
-                 safely and efficiently. We currently have no good way
-                 to automate that level of efficiency, however.
-              */
-              ++nAuxSet;
-              if( nAuxSet - nAuxDestructed>nPeakAux ){
-                nPeakAux = nAuxSet - nAuxDestructed;
-              }
-              capi.sqlite3_set_auxdata(pCx, 0, pAux, auxDtor);
-            }else{
-              //log("reusing auxdata",localAux);
-              T.assert(pAux===localAux);
-              ++nAuxReused;
-            }
-            return x;
-          }
-        });
-        db.exec([
-          "create table t(a);",
-          "insert into t(a) values(1),(2),(-1),(-2);",
-          "select auxtest(1,a) + auxtest(2,a), auxtest(3,a) ",
-          "from t order by a;"
-        ]);
-        /* The following numbers are very specific to the rules of
-           when auxdata dtors are called. */
-        T.assert(3===nAuxSet)
-          .assert(nAuxSet===nPeakAux)
-          .assert(9===nAuxReused)
-          .assert(nAuxDestructed===nAuxSet);
-        db.exec("select auxtest(1,a), auxtest(2,a) from t order by a;");
-        T.assert(5===nAuxSet)
-          .assert(3===nPeakAux)
-          .assert(15===nAuxReused)
-          .assert(nAuxDestructed===nAuxSet);
-        db.exec("select auxtest(1*a,a), auxtest(2+a,a) from t order by a;");
-        T.assert(13===nAuxSet/*twice per row*/)
-          .assert(3===nPeakAux)
-          .assert(15===nAuxReused/*unchanged!*/)
-          .assert(nAuxDestructed===nAuxSet);
-      }finally{
-        db.close();
-      }
-    }
-  })
-//#/if sqlite3_set_auxdata:dtor
 ;/*end of Bug Reports group*/;
 
 ////////////////////////////////////////////////////////////////////////

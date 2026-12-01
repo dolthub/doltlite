@@ -219,9 +219,9 @@ INSERT INTO r VALUES(1, 0.0);
 SELECT dolt_commit('-A','-m','c1');
 UPDATE r SET v = -0.0 WHERE id=1;" | $DOLTLITE "$DB15" > /dev/null 2>&1
 
-run_test "diff_real_pos_neg_zero_no_diff" \
+run_test "diff_real_pos_neg_zero_modified" \
   "SELECT count(*) FROM dolt_diff_r WHERE to_commit='WORKING';" \
-  "0" "$DB15"
+  "1" "$DB15"
 
 DB16=/tmp/test_diff16_$$.db; rm -f "$DB16"
 echo "CREATE TABLE r(id INTEGER PRIMARY KEY, v REAL);
@@ -240,9 +240,9 @@ SELECT dolt_commit('-A','-m','c1');
 UPDATE r SET v = -0.0 WHERE id=1;
 SELECT dolt_commit('-A','-m','c2');" | $DOLTLITE "$DB17" > /dev/null 2>&1
 
-run_test "diff_stat_real_pos_neg_zero_no_diff" \
+run_test "diff_stat_real_pos_neg_zero_modified" \
   "SELECT rows_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 'r');" \
-  "0" "$DB17"
+  "1" "$DB17"
 
 DB18=/tmp/test_diff18_$$.db; rm -f "$DB18"
 echo "CREATE TABLE baseline(id INTEGER PRIMARY KEY);

@@ -1,0 +1,37 @@
+# Runs every upstream CLI test script (test/*.sql) through the doltlite
+# shell. Upstream's testrunner.tcl schedules these itself; nothing else in
+# this tree's CI does. A failed .check becomes its own assertion, named for
+# the script and testcase, so a divergent testcase is gated individually.
+# Needs the CLI next to the testfixture; tester.tcl skips otherwise.
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set CLI [test_cli_invocation]
+db close
+
+# DoltLite fixtures that are not CLI test scripts.
+set not_tests {empty_name_v12_fixture.sql}
+
+foreach path [lsort [glob -nocomplain -directory $testdir *.sql]] {
+  set file [file tail $path]
+  if {[lsearch -exact $not_tests $file]>=0} continue
+  set name [file rootname $file]
+  catch {exec {*}$CLI --noinit $path .q 2>@1} out
+  set ntest -1
+  set nerr -1
+  regexp {(\d+) tests? run with (\d+) errors?} $out -> ntest nerr
+  set failed {}
+  foreach line [split $out "\n"] {
+    if {[regexp {: \.check failed for testcase (\S+)} $line -> tc]} {
+      lappend failed $tc
+    }
+  }
+  do_test clisql-$name-ran {
+    expr {$ntest>0 && $nerr==[llength $failed]}
+  } 1
+  foreach tc $failed {
+    do_test clisql-$name-$tc {set {} failed} {}
+  }
+}
+
+finish_test
