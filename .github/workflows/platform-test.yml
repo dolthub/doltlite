@@ -62,7 +62,12 @@ jobs:
 
     - name: Extract checked build
       if: matrix.platform != 'windows'
-      run: tar -xzf checked-build-${{ matrix.platform }}.tar.gz
+      run: |
+        if [ "${{ matrix.platform }}" = ubuntu ]; then
+          tar --zstd -xf checked-build-ubuntu.tar.zst
+        else
+          tar -xzf checked-build-${{ matrix.platform }}.tar.gz
+        fi
 
     - name: Extract checked Windows build
       if: matrix.platform == 'windows'

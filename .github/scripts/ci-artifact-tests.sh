@@ -17,6 +17,11 @@ tar -xzf "$work/fast.tar.gz" -C "$work/fast"
 diff -r "$work/original" "$work/fast"
 [ -x "$work/fast/payload/nested/file" ]
 [ "$(readlink "$work/fast/payload/link")" = nested/file ]
+bash "$script_dir/package-ci-build.sh" "$work/long.tar.zst" -C "$work" payload
+mkdir "$work/long"
+tar --zstd -xf "$work/long.tar.zst" -C "$work/long"
+diff -r "$work/original" "$work/long"
+[ "$(readlink "$work/long/payload/link")" = nested/file ]
 if bash "$script_dir/package-ci-build.sh" "$work/missing.tar.gz" \
     -C "$work" missing > "$work/package.log" 2>&1; then
   echo 'FAIL: packaging accepted a missing input'
