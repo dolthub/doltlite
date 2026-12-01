@@ -589,6 +589,28 @@ case "$result" in
   *) note_fail "vec1_theirs_missing_model_not_auto_merged" "expected refusal or conflict, got: $result";;
 esac
 
+scenario "delete/modify merge conflict on vec1 keeps vtab DDL and unmodified shadows (#5992)"
+newdb
+run_sql "CREATE VIRTUAL TABLE v USING vec1(vector);
+INSERT INTO v(rowid, vector) VALUES (1, $V1), (2, $V2);
+SELECT dolt_commit('-Am','base');
+SELECT dolt_checkout('-b','side');
+DROP TABLE v;
+SELECT dolt_commit('-Am','drop v');
+SELECT dolt_checkout('main');
+INSERT INTO v(rowid, vector) VALUES (3, $V3);
+SELECT dolt_commit('-Am','modify v');" "$DB" > /dev/null
+check "vec1_delete_modify_preserves_config_and_model" "v|1|1|1|3|ok" \
+  "$(run_sql "BEGIN;
+SELECT dolt_merge('side');
+SELECT (SELECT group_concat(table_name) FROM dolt_schema_conflicts)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='v' AND rootpage=0)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='v_config')
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='v_model')
+    ||'|'||(SELECT count(*) FROM v_base)
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
+ROLLBACK;" "$DB" | tail -n 1)"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"
 if [ $FAIL -gt 0 ]; then
