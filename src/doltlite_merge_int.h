@@ -483,6 +483,13 @@ int schemaEntryChangedByName(
   const char *zName
 );
 
+int schemaEntryChangedByType(
+  SchemaEntry *aAnc, int nAnc,
+  SchemaEntry *aSide, int nSide,
+  const char *zType,
+  const char *zName
+);
+
 int hasSchemaConflictObject(
   MergeConflictTable *aConflictTables,
   int nConflictTables,

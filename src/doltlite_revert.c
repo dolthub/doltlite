@@ -20,6 +20,35 @@
 
 
 
+static int revertSchemaEntriesDiffer(
+  const SchemaEntry *pA,
+  const SchemaEntry *pB
+){
+  if( (pA==0) != (pB==0) ) return 1;
+  if( !pA ) return 0;
+  if( (pA->zType==0) != (pB->zType==0) ) return 1;
+  if( pA->zType && sqlite3_stricmp(pA->zType, pB->zType)!=0 ) return 1;
+  if( (pA->zTblName==0) != (pB->zTblName==0) ) return 1;
+  if( pA->zTblName && sqlite3_stricmp(pA->zTblName, pB->zTblName)!=0 ) return 1;
+  if( (pA->zSql==0) != (pB->zSql==0) ) return 1;
+  if( pA->zSql && strcmp(pA->zSql, pB->zSql)!=0 ) return 1;
+  return 0;
+}
+
+static int revertTouchesSchemaObject(
+  SchemaEntry *aCommitSchema, int nCommitSchema,
+  SchemaEntry *aParentSchema, int nParentSchema,
+  const char *zType,
+  const char *zName
+){
+  SchemaEntry *pInCommit;
+  SchemaEntry *pInParent;
+  if( !zType || !zName ) return 0;
+  pInCommit = findSchemaEntryByType(aCommitSchema, nCommitSchema, zType, zName);
+  pInParent = findSchemaEntryByType(aParentSchema, nParentSchema, zType, zName);
+  return revertSchemaEntriesDiffer(pInCommit, pInParent);
+}
+
 static int revertTouchesTable(
   struct TableEntry *aCommit, int nCommit,
   struct TableEntry *aParent, int nParent,
@@ -37,6 +66,52 @@ static int revertTouchesTable(
       aCommitSchema, nCommitSchema, aParentSchema, nParentSchema, zName);
 }
 
+static int revertSchemaEntryConflicts(
+  struct TableEntry *aCommit, int nCommit,
+  struct TableEntry *aParent, int nParent,
+  SchemaEntry *aCommitSchema, int nCommitSchema,
+  SchemaEntry *aParentSchema, int nParentSchema,
+  SchemaEntry *aWorkingSchema, int nWorkingSchema,
+  SchemaEntry *aCompareSchema, int nCompareSchema,
+  const SchemaEntry *pSe
+){
+  if( !pSe || !pSe->zType || !pSe->zName ) return 0;
+  if( strcmp(pSe->zType, "view")==0 ){
+    return revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
+                                     aParentSchema, nParentSchema,
+                                     "view", pSe->zName)
+        || revertTouchesTable(aCommit, nCommit, aParent, nParent,
+                              aCommitSchema, nCommitSchema,
+                              aParentSchema, nParentSchema, pSe->zName);
+  }
+  if( strcmp(pSe->zType, "trigger")==0 ){
+    if( revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
+                                  aParentSchema, nParentSchema,
+                                  "trigger", pSe->zName) ){
+      return 1;
+    }
+    if( pSe->zTblName ){
+      int inCommit = doltliteFindTableByName(aCommit, nCommit, pSe->zTblName)!=0
+                  || findSchemaEntryByType(aCommitSchema, nCommitSchema,
+                                           "view", pSe->zTblName)!=0;
+      int inParent = doltliteFindTableByName(aParent, nParent, pSe->zTblName)!=0
+                  || findSchemaEntryByType(aParentSchema, nParentSchema,
+                                           "view", pSe->zTblName)!=0;
+      if( inCommit!=inParent ) return 1;
+    }
+    return 0;
+  }
+  if( strcmp(pSe->zType, "index")==0 && pSe->zTblName ){
+    return doltliteIndexSchemaRowsDifferForTable(
+               aWorkingSchema, nWorkingSchema,
+               aCompareSchema, nCompareSchema, pSe->zTblName)
+        && revertTouchesTable(aCommit, nCommit, aParent, nParent,
+                              aCommitSchema, nCommitSchema,
+                              aParentSchema, nParentSchema, pSe->zTblName);
+  }
+  return 0;
+}
+
 static int doltliteRevertCheckDirty(
   sqlite3 *db,
   const ProllyHash *pCommitCat,
@@ -49,9 +124,11 @@ static int doltliteRevertCheckDirty(
   struct TableEntry *aCommit = 0, *aParent = 0;
   struct TableEntry *aWorking = 0, *aCompare = 0;
   SchemaEntry *aCommitSchema = 0, *aParentSchema = 0;
+  SchemaEntry *aWorkingSchema = 0, *aCompareSchema = 0;
   int nCommit = 0, nParent = 0;
   int nWorking = 0, nCompare = 0;
   int nCommitSchema = 0, nParentSchema = 0;
+  int nWorkingSchema = 0, nCompareSchema = 0;
   int i, rc;
 
   *pConflict = 0;
@@ -92,6 +169,14 @@ static int doltliteRevertCheckDirty(
   rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pParentCat,
                              &aParentSchema, &nParentSchema);
   if( rc!=SQLITE_OK ) goto done;
+  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingCatHash,
+                             &aWorkingSchema, &nWorkingSchema);
+  if( rc!=SQLITE_OK ) goto done;
+  if( !prollyHashIsEmpty(&headCatHash) ){
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &headCatHash,
+                               &aCompareSchema, &nCompareSchema);
+    if( rc!=SQLITE_OK ) goto done;
+  }
 
   for(i=0; i<nWorking; i++){
     struct TableEntry *pCmp;
@@ -101,7 +186,10 @@ static int doltliteRevertCheckDirty(
     if( revertTouchesTable(aCommit, nCommit, aParent, nParent,
                            aCommitSchema, nCommitSchema,
                            aParentSchema, nParentSchema,
-                           aWorking[i].zName) ){
+                           aWorking[i].zName)
+     || revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
+                                  aParentSchema, nParentSchema,
+                                  "view", aWorking[i].zName) ){
       *pConflict = 1;
       goto done;
     }
@@ -112,7 +200,52 @@ static int doltliteRevertCheckDirty(
     if( revertTouchesTable(aCommit, nCommit, aParent, nParent,
                            aCommitSchema, nCommitSchema,
                            aParentSchema, nParentSchema,
-                           aCompare[i].zName) ){
+                           aCompare[i].zName)
+     || revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
+                                  aParentSchema, nParentSchema,
+                                  "view", aCompare[i].zName) ){
+      *pConflict = 1;
+      goto done;
+    }
+  }
+  for(i=0; i<nWorkingSchema; i++){
+    SchemaEntry *pSe = &aWorkingSchema[i];
+    SchemaEntry *pCmp;
+    if( !pSe->zType || !pSe->zName ) continue;
+    if( strcmp(pSe->zType, "view")!=0
+     && strcmp(pSe->zType, "trigger")!=0
+     && strcmp(pSe->zType, "index")!=0 ){
+      continue;
+    }
+    pCmp = findSchemaEntryByType(aCompareSchema, nCompareSchema,
+                                 pSe->zType, pSe->zName);
+    if( !revertSchemaEntriesDiffer(pCmp, pSe) ) continue;
+    if( revertSchemaEntryConflicts(aCommit, nCommit, aParent, nParent,
+                                   aCommitSchema, nCommitSchema,
+                                   aParentSchema, nParentSchema,
+                                   aWorkingSchema, nWorkingSchema,
+                                   aCompareSchema, nCompareSchema, pSe) ){
+      *pConflict = 1;
+      goto done;
+    }
+  }
+  for(i=0; i<nCompareSchema; i++){
+    SchemaEntry *pSe = &aCompareSchema[i];
+    if( !pSe->zType || !pSe->zName ) continue;
+    if( strcmp(pSe->zType, "view")!=0
+     && strcmp(pSe->zType, "trigger")!=0
+     && strcmp(pSe->zType, "index")!=0 ){
+      continue;
+    }
+    if( findSchemaEntryByType(aWorkingSchema, nWorkingSchema,
+                              pSe->zType, pSe->zName) ){
+      continue;
+    }
+    if( revertSchemaEntryConflicts(aCommit, nCommit, aParent, nParent,
+                                   aCommitSchema, nCommitSchema,
+                                   aParentSchema, nParentSchema,
+                                   aWorkingSchema, nWorkingSchema,
+                                   aCompareSchema, nCompareSchema, pSe) ){
       *pConflict = 1;
       goto done;
     }
@@ -125,6 +258,8 @@ done:
   doltliteFreeCatalog(aCompare, nCompare);
   freeSchemaEntries(aCommitSchema, nCommitSchema);
   freeSchemaEntries(aParentSchema, nParentSchema);
+  freeSchemaEntries(aWorkingSchema, nWorkingSchema);
+  freeSchemaEntries(aCompareSchema, nCompareSchema);
   return rc;
 }
 
@@ -330,6 +465,11 @@ static void doltliteRevertFunc(
       if( rc==SQLITE_OK ) rc = revertSeriesRun(context, &series, zName, zEmail);
       if( rc!=SQLITE_OK && !context->isError ) sqlite3_result_error_code(context, rc);
     }
+    goto done;
+  }
+  if( doltliteSessionHasConstraintViolations(db) ){
+    sqlite3_result_error(context,
+      "cannot revert with unresolved constraint violations", -1);
     goto done;
   }
   if( doltliteSessionHasPendingReplayCommit(db) ){

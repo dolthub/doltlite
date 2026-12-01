@@ -575,6 +575,7 @@ static char *schemaConflictSql(
   }
   if( nAdded==0 ){
     SchemaEntry *p = findSchemaEntry(aSchema, nSchema, zTable);
+    if( !p ) p = findSchemaEntryByType(aSchema, nSchema, "trigger", zTable);
     if( p && p->zSql ){
       sqlite3_str_appendall(pStr, p->zSql);
       nAdded++;
@@ -764,24 +765,34 @@ static int schemaObjectConflictType(
   const char *zName
 ){
   SchemaEntry *aSide[3];
+  SchemaEntry *pTB, *pTO, *pTT;
   int k, eType = 0;
   aSide[0] = findSchemaEntry(aBase, nBase, zName);
   aSide[1] = findSchemaEntry(aOurs, nOurs, zName);
   aSide[2] = findSchemaEntry(aTheirs, nTheirs, zName);
   for(k=0; k<3; k++){
-    int e;
     if( !aSide[k] ) continue;
     if( aSide[k]->zType && strcmp(aSide[k]->zType, "view")==0 ){
-      e = CF_SCHEMA_OBJECT_VIEW;
-    }else if( aSide[k]->zType && strcmp(aSide[k]->zType, "trigger")==0 ){
-      e = CF_SCHEMA_OBJECT_TRIGGER;
+      eType = CF_SCHEMA_OBJECT_VIEW;
     }else{
-      return 0;
+      eType = -1;
+      break;
     }
-    if( eType && eType!=e ) return 0;
-    eType = e;
   }
-  return eType;
+  if( eType==CF_SCHEMA_OBJECT_VIEW ) return eType;
+  pTB = findSchemaEntryByType(aBase, nBase, "trigger", zName);
+  pTO = findSchemaEntryByType(aOurs, nOurs, "trigger", zName);
+  pTT = findSchemaEntryByType(aTheirs, nTheirs, "trigger", zName);
+  if( pTB || pTO || pTT ){
+    if( eType==0 ) return CF_SCHEMA_OBJECT_TRIGGER;
+    if( !doltliteSchemaEntriesSame(pTO, pTT)
+     && !doltliteSchemaEntriesSame(pTB, pTO)
+     && !doltliteSchemaEntriesSame(pTB, pTT)
+     && doltliteSchemaEntriesSame(aSide[1], aSide[2]) ){
+      return CF_SCHEMA_OBJECT_TRIGGER;
+    }
+  }
+  return 0;
 }
 
 /* Replace the view and trigger conflicts in a[] with one dolt_schemas entry
@@ -1305,10 +1316,16 @@ static int conflictsSchemaObjectConflict(
   rc = schemaConflictsLoadSides(db, &hasSides, &aBase, &nBase,
                                 &aOurs, &nOurs, &aTheirs, &nTheirs);
   if( rc==SQLITE_OK && hasSides ){
-    SchemaEntry *pSide = useOurs ? findSchemaEntry(aOurs, nOurs, zName)
-                                 : findSchemaEntry(aTheirs, nTheirs, zName);
+    SchemaEntry *pSide;
     *peType = schemaObjectConflictType(aBase, nBase, aOurs, nOurs,
                                        aTheirs, nTheirs, zName);
+    if( *peType==CF_SCHEMA_OBJECT_TRIGGER ){
+      pSide = useOurs ? findSchemaEntryByType(aOurs, nOurs, "trigger", zName)
+                      : findSchemaEntryByType(aTheirs, nTheirs, "trigger", zName);
+    }else{
+      pSide = useOurs ? findSchemaEntry(aOurs, nOurs, zName)
+                      : findSchemaEntry(aTheirs, nTheirs, zName);
+    }
     if( *peType && pSide && pSide->zSql ){
       *pzSide = sqlite3_mprintf("%s", pSide->zSql);
       if( !*pzSide ) rc = SQLITE_NOMEM;

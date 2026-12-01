@@ -394,4 +394,104 @@ foreach kind {cherry_pick revert} {
   } [list 0 1 {*}$expectedT ok]
 }
 
+# dolt_revert dirty-tree check must reject uncommitted working edits to views
+# and triggers touched by the reverted commit, while allowing unrelated ones.
+foreach kind {view trigger} {
+  foreach edit {modify drop} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+      CREATE TABLE audit(id INTEGER PRIMARY KEY, tag TEXT);
+      INSERT INTO t VALUES(1, 1);
+      SELECT dolt_commit('-Am', 'base');
+    }
+    if {$kind eq "view"} {
+      execsql {
+        CREATE VIEW v1 AS SELECT v FROM t;
+        SELECT dolt_commit('-Am', 'add view');
+        SELECT dolt_tag('target');
+      }
+      if {$edit eq "modify"} {
+        execsql {DROP VIEW v1; CREATE VIEW v1 AS SELECT v * 10 AS v FROM t;}
+      } else {
+        execsql {DROP VIEW v1;}
+      }
+    } else {
+      execsql {
+        CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id, 'v1'); END;
+        SELECT dolt_commit('-Am', 'add trig');
+        SELECT dolt_tag('target');
+      }
+      if {$edit eq "modify"} {
+        execsql {
+          DROP TRIGGER tr1;
+          CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id, 'dirty'); END;
+        }
+      } else {
+        execsql {DROP TRIGGER tr1;}
+      }
+    }
+    set head [execsql {SELECT dolt_hashof('HEAD')}]
+    do_test revert-dirty-$kind-$edit-refused {
+      set res [catchsql {SELECT dolt_revert('target')}]
+      list [lindex $res 0] \
+           [string match {*local changes would be overwritten by revert*} [lindex $res 1]] \
+           [db one {SELECT dolt_hashof('HEAD')}]
+    } [list 1 1 $head]
+    if {$kind eq "view" && $edit eq "modify"} {
+      do_execsql_test revert-dirty-view-modify-kept {SELECT v FROM v1} {10}
+    } elseif {$kind eq "trigger" && $edit eq "modify"} {
+      do_execsql_test revert-dirty-trigger-modify-kept {
+        INSERT INTO t VALUES(2, 2);
+        SELECT tag FROM audit;
+      } {dirty}
+    } else {
+      do_execsql_test revert-dirty-$kind-drop-kept {
+        SELECT count(*) FROM sqlite_master WHERE name IN ('v1', 'tr1');
+      } {0}
+    }
+  }
+}
+
+# Recreated uncommitted view colliding with a reverted DROP VIEW.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  CREATE VIEW v1 AS SELECT v FROM t;
+  SELECT dolt_commit('-Am', 'base');
+  DROP VIEW v1;
+  SELECT dolt_commit('-Am', 'drop view');
+  SELECT dolt_tag('drop_v');
+  CREATE VIEW v1 AS SELECT v + 5 AS v FROM t;
+}
+do_test revert-dirty-recreated-view-refused {
+  set res [catchsql {SELECT dolt_revert('drop_v')}]
+  list [lindex $res 0] \
+       [string match {*local changes would be overwritten by revert*} [lindex $res 1]]
+} {1 1}
+
+# Unrelated uncommitted view and trigger stay intact when reverting a table commit.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  CREATE TABLE audit(id INTEGER PRIMARY KEY);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  INSERT INTO t VALUES(2, 2);
+  SELECT dolt_commit('-am', 'row2');
+  SELECT dolt_tag('row2');
+  CREATE VIEW v_unrelated AS SELECT 42 AS x;
+  CREATE TRIGGER tr_unrelated AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.id); END;
+}
+do_test revert-unrelated-view-trigger-allowed {
+  lindex [catchsql {SELECT dolt_revert('row2')}] 0
+} 0
+do_execsql_test revert-unrelated-view-trigger-kept {
+  SELECT id FROM t ORDER BY id;
+  SELECT x FROM v_unrelated;
+  SELECT type, name FROM sqlite_master WHERE name IN ('v_unrelated', 'tr_unrelated') ORDER BY name;
+  SELECT table_name, staged, status FROM dolt_status;
+  PRAGMA integrity_check;
+} {1 42 trigger tr_unrelated view v_unrelated dolt_schemas 0 {new table} ok}
+
 finish_test

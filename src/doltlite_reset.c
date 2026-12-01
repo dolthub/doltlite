@@ -967,7 +967,10 @@ static int doltlitePreserveUntrackedOnHardReset(
       if( strcmp(p->zType, "view")!=0 && strcmp(p->zType, "trigger")!=0 ){
         continue;
       }
-      if( !findSchemaEntry(aTargetSchema, nTargetSchema, p->zName) ) continue;
+      if( !findSchemaEntryInNamespace(aTargetSchema, nTargetSchema,
+                                      p->zType, p->zName) ){
+        continue;
+      }
       if( strcmp(p->zType, "view")==0 ){
         for(j=0; j<nWorkSchema; j++){
           SchemaEntry *q = &aWorkSchema[j];

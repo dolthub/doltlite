@@ -485,7 +485,8 @@ static int mergePass1CheckTriggerOverRenamedTable(MergePass1Ctx *c){
       if( !aTrig[i].zName || !zTable ) continue;
       /* Ancestor trigger already followed the rename; only one added
       ** beside the rename has nowhere to land. */
-      if( findSchemaEntry(c->aAncSchema, c->nAncSchema, aTrig[i].zName) ){
+      if( findSchemaEntryByType(c->aAncSchema, c->nAncSchema, "trigger",
+                                aTrig[i].zName) ){
         continue;
       }
       if( !findSchemaEntry(c->aAncSchema, c->nAncSchema, zTable) ) continue;
@@ -1095,7 +1096,8 @@ static int mergePreNormalizeTableRename(
         int mechanical;
         if( pDep==pNewT || !pDep->zType || !pDep->zName ) continue;
         if( strcmp(pDep->zType, "table")==0 ) continue;
-        pDepAnc = findSchemaEntry(aAncSchema, nAncSchema, pDep->zName);
+        pDepAnc = findSchemaEntryInNamespace(aAncSchema, nAncSchema,
+                                             pDep->zType, pDep->zName);
         mechanical = pDepAnc && pDepAnc->zSql && pDep->zSql
           && mergeTextsEqualModuloRenames(pDepAnc->zSql, pDep->zSql,
                                           azPair, 2);
@@ -1454,8 +1456,10 @@ int mergePreNormalizeRenamedDependents(
       }else if( strcmp(pDepAnc->zType, "view")!=0 ){
         continue;
       }
-      pDepOurs = findSchemaEntry(aOursSchema, nOursSchema, pDepAnc->zName);
-      pDepTheirs = findSchemaEntry(aTheirsSchema, nTheirsSchema, pDepAnc->zName);
+      pDepOurs = findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                            pDepAnc->zType, pDepAnc->zName);
+      pDepTheirs = findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
+                                              pDepAnc->zType, pDepAnc->zName);
       if( (pDepOurs!=0)==(pDepTheirs!=0) ) continue;
       pSurvivor = pDepOurs ? pDepOurs : pDepTheirs;
       azRen = pDepOurs ? azRenO : azRenT;
@@ -1496,12 +1500,16 @@ int mergePreNormalizeRenamedDependents(
           if( !pSide->zName ) continue;
           /* Each dependent once: ours' array wins when present on both. */
           if( i>=nOursSchema
-           && findSchemaEntry(aOursSchema, nOursSchema, pSide->zName) ){
+           && findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                         pSide->zType, pSide->zName) ){
             continue;
           }
-          pDepAnc = findSchemaEntry(aAncSchema, nAncSchema, pSide->zName);
-          pDepOurs = findSchemaEntry(aOursSchema, nOursSchema, pSide->zName);
-          pDepTheirs = findSchemaEntry(aTheirsSchema, nTheirsSchema, pSide->zName);
+          pDepAnc = findSchemaEntryInNamespace(aAncSchema, nAncSchema,
+                                               pSide->zType, pSide->zName);
+          pDepOurs = findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                                pSide->zType, pSide->zName);
+          pDepTheirs = findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
+                                                  pSide->zType, pSide->zName);
           if( pDepAnc==pAncT ) continue;
           q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
                                     azRenO, nRenO, azRenT, nRenT, &bMech);
@@ -1597,12 +1605,16 @@ int mergePreNormalizeRenamedDependents(
       int bMech = 0, q;
       if( !pSide->zName ) continue;
       if( i>=nOursSchema
-       && findSchemaEntry(aOursSchema, nOursSchema, pSide->zName) ){
+       && findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                     pSide->zType, pSide->zName) ){
         continue;
       }
-      pDepAnc = findSchemaEntry(aAncSchema, nAncSchema, pSide->zName);
-      pDepOurs = findSchemaEntry(aOursSchema, nOursSchema, pSide->zName);
-      pDepTheirs = findSchemaEntry(aTheirsSchema, nTheirsSchema, pSide->zName);
+      pDepAnc = findSchemaEntryInNamespace(aAncSchema, nAncSchema,
+                                           pSide->zType, pSide->zName);
+      pDepOurs = findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                            pSide->zType, pSide->zName);
+      pDepTheirs = findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
+                                              pSide->zType, pSide->zName);
       if( pDepAnc==pAncT ) continue;
       q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
                                 azRenO, nRenO, azRenT, nRenT, &bMech);

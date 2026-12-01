@@ -668,6 +668,11 @@ static int doltliteRebaseLinearReplay(
         "rebase already in progress; use --continue or --abort", -1);
       return SQLITE_ERROR;
     }
+    if( doltliteSessionHasConstraintViolations(db) ){
+      sqlite3_result_error(context,
+        "cannot rebase with unresolved constraint violations", -1);
+      return SQLITE_ERROR;
+    }
   }
 
   rc = doltliteHasUncommittedChanges(db, &dirty);
@@ -1378,6 +1383,7 @@ static int rebaseCreateAndPopulatePlanTable(
 ** on disk before the pin. */
 static int rebaseAnchorPauseBaseline(sqlite3 *db){
   ProllyHash savedConflicts;
+  ProllyHash savedViolations;
   ProllyHash empty;
   ProllyHash cleanCat;
   ChunkStore *cs;
@@ -1386,12 +1392,22 @@ static int rebaseAnchorPauseBaseline(sqlite3 *db){
 
   if( db->autoCommit ) return SQLITE_OK;
   memset(&savedConflicts, 0, sizeof(savedConflicts));
+  memset(&savedViolations, 0, sizeof(savedViolations));
   memset(&empty, 0, sizeof(empty));
   memset(&cleanCat, 0, sizeof(cleanCat));
   rc = doltliteGetSessionConflictsCatalog(db, &savedConflicts);
   if( rc!=SQLITE_OK ) return rc;
+  doltliteGetSessionConstraintViolationsCatalog(db, &savedViolations);
   rc = doltliteSetSessionConflictsCatalog(db, &empty);
-  if( rc!=SQLITE_OK ) return rc;
+  if( rc==SQLITE_OK ){
+    rc = doltliteSetSessionConstraintViolationsCatalog(db, &empty);
+  }
+  if( rc!=SQLITE_OK ){
+    if( !prollyHashIsEmpty(&savedConflicts) ){
+      (void)doltliteSetSessionConflictsCatalog(db, &savedConflicts);
+    }
+    return rc;
+  }
   rc = doltliteFlushCatalogToHash(db, &cleanCat);
   cs = doltliteGetChunkStore(db);
   if( rc==SQLITE_OK && !cs ) rc = SQLITE_ERROR;
@@ -1401,6 +1417,10 @@ static int rebaseAnchorPauseBaseline(sqlite3 *db){
   if( rc==SQLITE_OK ) doltliteAdoptRollbackBaseline(db, &cleanCat);
   if( !prollyHashIsEmpty(&savedConflicts) ){
     rc2 = doltliteSetSessionConflictsCatalog(db, &savedConflicts);
+    if( rc==SQLITE_OK ) rc = rc2;
+  }
+  if( !prollyHashIsEmpty(&savedViolations) ){
+    rc2 = doltliteSetSessionConstraintViolationsCatalog(db, &savedViolations);
     if( rc==SQLITE_OK ) rc = rc2;
   }
   return rc;
@@ -3360,6 +3380,36 @@ static void doltliteRebaseInteractiveContinue(
     }
   }
 
+  if( doltliteSessionHasUnresolvedConflicts(db) ){
+    char *zNames = 0;
+    char *zErr = 0;
+    rc = rebaseFormatConflictTables(db, &zNames);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      goto abort_err_silent;
+    }
+    zErr = sqlite3_mprintf(
+        "conflicts detected in tables %s; resolve conflicts before "
+        "continuing the rebase",
+        (zNames && zNames[0]) ? zNames : "?");
+    sqlite3_free(zNames);
+    if( zErr ){
+      sqlite3_result_error(context, zErr, -1);
+      sqlite3_free(zErr);
+    }else{
+      sqlite3_result_error_nomem(context);
+    }
+    goto abort_err_silent;
+  }
+
+  if( doltliteSessionHasConstraintViolations(db) ){
+    sqlite3_result_error(context,
+        "constraint violations remain; resolve them and remove them from "
+        "the dolt_constraint_violations_<table> tables before continuing "
+        "the rebase", -1);
+    goto abort_err_silent;
+  }
+
   if( (doltliteGetSessionRebaseFlags(db) & WS_REBASE_FLAG_EDIT)!=0 ){
     int unstaged = 0;
     rc = rebaseHasUnstagedResolution(db, &unstaged);
@@ -3754,6 +3804,12 @@ static void doltliteRebaseFunc(
       sqlite3_result_error(context,
         "unable to start rebase while a merge is in progress; "
         "abort the current merge before proceeding", -1);
+      keepTopLevelSavepoint = 1;
+      goto rebase_cleanup;
+    }
+    if( doltliteSessionHasConstraintViolations(db) ){
+      sqlite3_result_error(context,
+        "cannot rebase with unresolved constraint violations", -1);
       keepTopLevelSavepoint = 1;
       goto rebase_cleanup;
     }

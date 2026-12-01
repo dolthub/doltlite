@@ -655,10 +655,11 @@ static int mergeOwnerSame(
       SchemaEntry *pOther;
       struct TableEntry *pA, *pB;
       if( !z || sqlite3_stricmp(z,zOwner)!=0 ) continue;
-      if( schemaEntryChangedByName(aFrom,nFrom,aTo,nTo,aFrom[i].zName) ){
+      if( schemaEntryChangedByType(aFrom,nFrom,aTo,nTo,
+                                   aFrom[i].zType,aFrom[i].zName) ){
         return 0;
       }
-      pOther = findSchemaEntry(aTo,nTo,aFrom[i].zName);
+      pOther = findSchemaEntryInNamespace(aTo,nTo,aFrom[i].zType,aFrom[i].zName);
       if( aFrom[i].iRootpage<=1 || !pOther ) continue;
       pA = doltliteFindTableByNumber(side ? aB : aA,
           side ? nB : nA,aFrom[i].iRootpage);
@@ -1090,15 +1091,17 @@ int doltliteMergeRenameKeepText(
          || sqlite3_stricmp(p->zTblName, pAct->zTableName)==0) ){
       continue;
     }
-    if( findSchemaEntry(aSide, nSide, p->zName) ) continue;
+    if( findSchemaEntryInNamespace(aSide, nSide, p->zType, p->zName) ) continue;
     az = sqlite3_realloc(pAct->azKeepText,
-                         (pAct->nKeepText+2)*(int)sizeof(char*));
+                         (pAct->nKeepText+3)*(int)sizeof(char*));
     if( !az ) return SQLITE_NOMEM;
     pAct->azKeepText = az;
-    az[pAct->nKeepText] = sqlite3_mprintf("%s", p->zName);
-    az[pAct->nKeepText+1] = sqlite3_mprintf("%s", p->zSql);
-    pAct->nKeepText += 2;
-    if( !az[pAct->nKeepText-2] || !az[pAct->nKeepText-1] ) return SQLITE_NOMEM;
+    az[pAct->nKeepText] = sqlite3_mprintf("%s", p->zType);
+    az[pAct->nKeepText+1] = sqlite3_mprintf("%s", p->zName);
+    az[pAct->nKeepText+2] = sqlite3_mprintf("%s", p->zSql);
+    pAct->nKeepText += 3;
+    if( !az[pAct->nKeepText-3] || !az[pAct->nKeepText-2]
+     || !az[pAct->nKeepText-1] ) return SQLITE_NOMEM;
   }
   return SQLITE_OK;
 }
@@ -1110,11 +1113,12 @@ static int mergeRestoreKeptText(sqlite3 *db, SchemaMergeAction *pAct){
   if( pAct->nKeepText==0 ) return SQLITE_OK;
   db->flags = (savedFlags & ~(u64)SQLITE_Defensive) | SQLITE_WriteSchema;
   rc = sqlite3_prepare_v2(db,
-      "UPDATE main.sqlite_master SET sql=?1 WHERE name=?2 COLLATE NOCASE"
-      " AND type IN ('view','trigger') AND sql IS NOT ?1", -1, &pUp, 0);
-  for(i=0; rc==SQLITE_OK && i<pAct->nKeepText; i+=2){
-    sqlite3_bind_text(pUp, 1, pAct->azKeepText[i+1], -1, SQLITE_STATIC);
+      "UPDATE main.sqlite_master SET sql=?1 WHERE type=?2 COLLATE NOCASE"
+      " AND name=?3 COLLATE NOCASE AND sql IS NOT ?1", -1, &pUp, 0);
+  for(i=0; rc==SQLITE_OK && i<pAct->nKeepText; i+=3){
+    sqlite3_bind_text(pUp, 1, pAct->azKeepText[i+2], -1, SQLITE_STATIC);
     sqlite3_bind_text(pUp, 2, pAct->azKeepText[i], -1, SQLITE_STATIC);
+    sqlite3_bind_text(pUp, 3, pAct->azKeepText[i+1], -1, SQLITE_STATIC);
     sqlite3_step(pUp);
     rc = sqlite3_reset(pUp);
     nChange += sqlite3_changes(db);
@@ -1952,6 +1956,10 @@ int doltliteMergeRef(
 
   doltliteGetSessionMergeState(db, &activeMerge, 0, 0);
   doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
+  if( doltliteSessionHasConstraintViolations(db) ){
+    return mergeRefAbortAfterWriteTxn(db, context,
+      "cannot merge with unresolved constraint violations", rc);
+  }
   if( doltliteSessionHasPendingReplayCommit(db) ){
     return mergeRefAbortAfterWriteTxn(db, context,
       "a replay is already in progress", rc);
@@ -2313,11 +2321,16 @@ static void doltliteMergeFunc(
       doltliteCmdArgsClear(&args);
       return;
     }
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( !isMerging ){
-      sqlite3_result_error(context, "no merge in progress", -1);
-      doltliteCmdArgsClear(&args);
-      return;
+    {
+      ProllyHash mergeHead;
+      doltliteGetSessionMergeState(db, &isMerging, &mergeHead, 0);
+      if( !isMerging && (prollyHashIsEmpty(&mergeHead)
+       || (!doltliteSessionHasUnresolvedConflicts(db)
+        && !doltliteSessionHasConstraintViolations(db))) ){
+        sqlite3_result_error(context, "no merge in progress", -1);
+        doltliteCmdArgsClear(&args);
+        return;
+      }
     }
     rc = mergeAbortInPlace(db);
     if( rc!=SQLITE_OK ){

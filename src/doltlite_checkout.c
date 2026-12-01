@@ -1523,8 +1523,11 @@ static void doltCheckoutParsedFunc(
       return;
     }
     if( doltliteSessionHasUnresolvedConflicts(db) ){
-      doltliteVcResultError(ctx, db,
-        "unresolved conflicts \xe2\x80\x94 resolve them or roll back first");
+      doltliteVcResultError(ctx, db, "unresolved conflicts \xe2\x80\x94 resolve them or roll back first");
+      return;
+    }
+    if( doltliteSessionHasConstraintViolations(db) ){
+      doltliteVcResultError(ctx, db, "unresolved constraint violations \xe2\x80\x94 resolve them or roll back first");
       return;
     }
     if( doltliteSessionHasPendingReplayCommit(db) ){

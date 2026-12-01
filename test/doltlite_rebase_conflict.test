@@ -348,4 +348,40 @@ foreach has_tail {1 0} {
   }
 }
 
+# Rebase pause inside BEGIN must not pin constraintViolationsHash across ROLLBACK.
+reset_db
+execsql {
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id));
+  INSERT INTO p VALUES(1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO c VALUES(1, 1);
+  SELECT dolt_commit('-am', 'feat child');
+  SELECT dolt_checkout('main');
+  DELETE FROM p WHERE id = 1;
+  SELECT dolt_commit('-am', 'main drop parent');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+}
+do_test rebase-cv-rollback-pause {
+  list [lindex [catchsql {SELECT dolt_rebase('main')}] 0] \
+       [db one {SELECT count(*) FROM dolt_constraint_violations}] \
+       [sqlite3_get_autocommit db]
+} {1 1 0}
+do_execsql_test rebase-cv-rollback-clears-cv {
+  ROLLBACK;
+  SELECT count(*) FROM dolt_constraint_violations;
+} {0}
+db close
+sqlite3 db test.db/dolt_rebase_feat
+do_execsql_test rebase-cv-rollback-reopen {
+  SELECT count(*) FROM dolt_constraint_violations;
+  SELECT dolt_rebase('--abort');
+  SELECT active_branch();
+  SELECT count(*) FROM dolt_constraint_violations;
+  PRAGMA integrity_check;
+} {0 {Interactive rebase aborted} feat 0 ok}
+
 finish_test

@@ -172,4 +172,53 @@ foreach action {fixup squash} {
     } {f 0 0 0 ok}
   }
 }
+
+# Interactive rebase edit pause --continue must reject unresolved
+# dolt_constraint_violations instead of committing staged edits.
+reset_db
+execsql {
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id));
+  INSERT INTO p VALUES(1);
+  INSERT INTO c VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'f');
+  INSERT INTO p VALUES(2);
+  SELECT dolt_commit('-am', 'f1');
+  INSERT INTO p VALUES(3);
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_rebase('-i', 'main');
+  UPDATE dolt_rebase SET action = 'edit' WHERE commit_message = 'f1';
+}
+do_test rebase-edit-cv-pause {
+  string match {*edit action paused*} [execsql {SELECT dolt_rebase('--continue')}]
+} 1
+execsql {
+  PRAGMA foreign_keys = OFF;
+  INSERT INTO c VALUES(2, 999);
+  PRAGMA foreign_keys = ON;
+  SELECT dolt_add('c');
+}
+do_execsql_test rebase-edit-cv-verify {
+  SELECT dolt_verify_constraints('--all');
+  SELECT "table", num_violations FROM dolt_constraint_violations;
+} {1 c 1}
+do_test rebase-edit-cv-continue-blocked {
+  set res [catchsql {SELECT dolt_rebase('--continue')}]
+  list [lindex $res 0] \
+       [string match {*constraint violations remain*} [lindex $res 1]] \
+       [db one {SELECT active_branch()}] \
+       [db one {SELECT count(*) FROM dolt_rebase}]
+} {1 1 dolt_rebase_f 1}
+do_execsql_test rebase-edit-cv-resolve-and-continue {
+  INSERT INTO p VALUES(999);
+  DELETE FROM dolt_constraint_violations_c;
+  SELECT dolt_add('.');
+  SELECT dolt_rebase('--continue') LIKE '%Successfully rebased%';
+  SELECT active_branch();
+  SELECT count(*) FROM dolt_constraint_violations;
+  SELECT id, pid FROM c ORDER BY id;
+  PRAGMA integrity_check;
+} {0 1 f 0 1 1 2 999 ok}
+
 finish_test
