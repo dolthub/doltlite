@@ -511,4 +511,87 @@ do_execsql_test deleted-branch-transfer-row.recover {
   PRAGMA integrity_check;
 } {0 0 0 ok}
 
+# COMMIT, ROLLBACK, and ROLLBACK TO <savepoint> on a GC-swept deleted branch
+# never leak raw SQLITE_NOTFOUND and leave the connection recoverable.
+foreach {mode boundary op finish} {
+  commit-after-write    {BEGIN}               {INSERT INTO t VALUES(3, 'new')}  {COMMIT}
+  rollback-after-write  {BEGIN}               {INSERT INTO t VALUES(3, 'new')}  {ROLLBACK}
+  savepoint-rollback-to {BEGIN; SAVEPOINT sp} {INSERT INTO t VALUES(3, 'new')}  {ROLLBACK TO sp; RELEASE sp; COMMIT}
+  savepoint-after-read  {BEGIN; SAVEPOINT sp} {SELECT * FROM t}                 {ROLLBACK TO sp; ROLLBACK}
+} {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'main');
+    SELECT dolt_commit('-Am', 'main');
+    SELECT dolt_checkout('-b', 'feat');
+    INSERT INTO t VALUES(2, 'feat');
+    SELECT dolt_commit('-am', 'feat');
+  }
+  exec $engine -bail [file normalize test.db] {
+    SELECT dolt_branch('-D', 'feat'); SELECT dolt_gc();
+  }
+  db eval "PRAGMA shrink_memory; $boundary"
+  do_test deleted-branch-txn-$mode.refused {
+    list [catch {db eval $op} msg] [expr {[db errorcode]&255}]
+  } {1 5}
+  do_test deleted-branch-txn-$mode.finish {
+    set rc [catch {db eval $finish} msg]
+    expr {$rc==0 || ([db errorcode]&255)==5}
+  } 1
+  if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
+  do_execsql_test deleted-branch-txn-$mode.recover {
+    SELECT dolt_checkout('main');
+    SELECT id, v FROM t ORDER BY id;
+    PRAGMA integrity_check;
+  } {0 1 main ok}
+}
+
+# Reverse/descending index and WITHOUT ROWID scans on a GC-swept deleted branch
+# report SQLITE_BUSY rather than SQLITE_CORRUPT or raw SQLITE_NOTFOUND.
+foreach {mode ddl idx ins_main ins_feat query} {
+  intkey-index-desc
+    {CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)}
+    {CREATE INDEX tv ON t(v)}
+    {INSERT INTO t VALUES(1, 'main')}
+    {INSERT INTO t VALUES(2, 'feat')}
+    {SELECT id, v FROM t INDEXED BY tv WHERE v<='feat' ORDER BY v DESC}
+  nonintkey-index-desc
+    {CREATE TABLE t(id INT PRIMARY KEY, v TEXT)}
+    {CREATE INDEX tv ON t(v)}
+    {INSERT INTO t VALUES(1, 'main')}
+    {INSERT INTO t VALUES(2, 'feat')}
+    {SELECT id, v FROM t INDEXED BY tv WHERE v<='feat' ORDER BY v DESC}
+  without-rowid-desc
+    {CREATE TABLE t(id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID}
+    {}
+    {INSERT INTO t VALUES('main', 'm')}
+    {INSERT INTO t VALUES('feat', 'f')}
+    {SELECT id, v FROM t WHERE id<='feat' ORDER BY id DESC}
+} {
+  reset_db
+  db eval $ddl
+  if {$idx ne ""} {db eval $idx}
+  db eval $ins_main
+  db eval {
+    SELECT dolt_commit('-Am', 'main');
+    SELECT dolt_checkout('-b', 'feat');
+  }
+  db eval $ins_feat
+  db eval {SELECT dolt_commit('-am', 'feat')}
+  exec $engine -bail [file normalize test.db] {
+    SELECT dolt_branch('-D', 'feat'); SELECT dolt_gc();
+  }
+  db eval {PRAGMA shrink_memory; BEGIN}
+  do_test deleted-branch-desc-$mode.refused {
+    list [catch {db eval $query} msg] [expr {[db errorcode]&255}]
+  } {1 5}
+  if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
+  do_execsql_test deleted-branch-desc-$mode.recover {
+    SELECT dolt_checkout('main');
+    SELECT count(*) FROM t;
+    PRAGMA integrity_check;
+  } {0 1 ok}
+}
+
 finish_test

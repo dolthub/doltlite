@@ -125,7 +125,7 @@ static SQLITE_NOINLINE i64 prollyBtCursorIntegerKeySlow(BtCursor *pCur){
     int rc = materializeDeferredMergedSeekBackward(pCur);
     if( rc!=SQLITE_OK ){
       pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = rc;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
       return 0;
     }
     if( pCur->eState!=CURSOR_VALID ) return 0;
@@ -188,7 +188,7 @@ static SQLITE_NOINLINE i64 prollyBtCursorSyntheticRowid(BtCursor *pCur){
     int rc = materializeDeferredMergedSeekBackward(pCur);
     if( rc!=SQLITE_OK ){
       pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = rc;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
       return 0;
     }
     if( pCur->eState!=CURSOR_VALID ) return 0;
@@ -429,7 +429,7 @@ static SQLITE_NOINLINE u32 prollyBtCursorPayloadSizeSlow(BtCursor *pCur){
     int rc = materializeDeferredMergedSeekBackward(pCur);
     if( rc!=SQLITE_OK ){
       pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = rc;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
       return 0;
     }
     if( pCur->eState!=CURSOR_VALID ) return 0;
@@ -584,7 +584,7 @@ static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchSlow(
     int rc = materializeDeferredMergedSeekBackward(pCur);
     if( rc!=SQLITE_OK ){
       pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = rc;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
       if( pAmt ) *pAmt = 0;
       return 0;
     }
