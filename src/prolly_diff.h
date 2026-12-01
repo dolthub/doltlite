@@ -36,7 +36,16 @@ struct ProllyDiffChange {
   int nNewVal;
 };
 
-int prollyValuesInterchangeable(const u8*, int, const u8*, int, int, int*);
+typedef int (*ProllyFieldAbsentIsNull)(void *pCtx, int iField);
+
+int prollyValuesInterchangeable(
+  const u8 *pOld, int nOld,
+  const u8 *pNew, int nNew,
+  int nSchemaField,
+  ProllyFieldAbsentIsNull xAbsentIsNull,
+  void *pAbsentCtx,
+  int *pOk
+);
 
 int prollyValuesEqual(
   const u8 *pA, int nA,

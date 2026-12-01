@@ -422,4 +422,159 @@ foreach {case type value} {
   }
 }
 
+reset_db
+do_execsql_test doltlite_default_materialization-14.1 {
+  CREATE TABLE tw(id TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+  INSERT INTO tw VALUES('a', 10), ('b', 20), ('c', 30);
+  SELECT length(dolt_commit('-Am', 'init tw'));
+  BEGIN;
+  ALTER TABLE tw ADD COLUMN c INT DEFAULT 99;
+  CREATE INDEX idx_tw_c ON tw(c);
+  DELETE FROM tw WHERE id='a';
+  INSERT INTO tw VALUES('a', 10, NULL);
+  REPLACE INTO tw VALUES('b', 20, NULL);
+  COMMIT;
+  SELECT id, v, quote(c) FROM tw ORDER BY id;
+  SELECT id FROM tw INDEXED BY idx_tw_c WHERE c IS NULL ORDER BY id;
+  PRAGMA integrity_check;
+} {40 a 10 NULL b 20 NULL c 30 99 a b ok}
+
+reset_db
+do_execsql_test doltlite_default_materialization-14.2 {
+  CREATE TABLE tr(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO tr VALUES(1, 10), (2, 20), (3, 30);
+  ALTER TABLE tr ADD COLUMN pad INT;
+  SELECT length(dolt_commit('-Am', 'init tr'));
+  BEGIN;
+  ALTER TABLE tr ADD COLUMN c INT DEFAULT 99;
+  CREATE INDEX idx_tr_c ON tr(c);
+  DELETE FROM tr WHERE id=1;
+  INSERT INTO tr VALUES(1, 10, NULL, NULL);
+  REPLACE INTO tr VALUES(2, 20, NULL, NULL);
+  COMMIT;
+  SELECT id, v, quote(pad), quote(c) FROM tr ORDER BY id;
+  SELECT id FROM tr INDEXED BY idx_tr_c WHERE c IS NULL ORDER BY id;
+  PRAGMA integrity_check;
+} {40 1 10 NULL NULL 2 20 NULL NULL 3 30 NULL 99 1 2 ok}
+
+reset_db
+do_test doltlite_default_materialization-14.3 {
+  db config defensive 0
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 10), (2, 20);
+    PRAGMA writable_schema = ON;
+    UPDATE sqlite_master
+       SET sql = 'CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, c INT DEFAULT 99)'
+     WHERE name = 't';
+    PRAGMA writable_schema = RESET;
+    CREATE INDEX idx_t_c ON t(c);
+    SELECT dolt_commit('-Am', 'c1_short_row');
+    UPDATE t SET c = NULL WHERE id = 1;
+  }
+  set res [list \
+    [execsql {SELECT id, v, quote(c) FROM t ORDER BY id}] \
+    [execsql {SELECT id FROM t INDEXED BY idx_t_c WHERE c IS NULL}] \
+    [db one {PRAGMA integrity_check}] \
+    [execsql {SELECT diff_type, from_id, quote(from_c), to_id, quote(to_c)
+                FROM dolt_diff_t WHERE to_commit='WORKING'}] \
+    [execsql {SELECT rows_modified, cells_modified
+                FROM dolt_diff_stat('HEAD', 'WORKING', 't')}] \
+    [execsql {SELECT diff_type, data_change, schema_change
+                FROM dolt_diff_summary('HEAD', 'WORKING', 't')}] \
+    [execsql {SELECT staged, diff_type, from_id, quote(from_c), to_id, quote(to_c)
+                FROM dolt_workspace_t}] \
+    [execsql {SELECT statement FROM dolt_patch('HEAD', 'WORKING')}] \
+  ]
+  execsql {SELECT dolt_commit('-Am', 'c2_set_null')}
+  lappend res [execsql {SELECT id, message FROM dolt_blame_t ORDER BY id}]
+  set res
+} {{1 10 NULL 2 20 99} 1 ok {modified 1 99 1 NULL} {1 1} {modified 1 0} {0 modified 1 99 1 NULL} {{UPDATE "t" SET "c"=NULL WHERE "id"=1;}} {1 c2_set_null 2 c1_short_row}}
+
+reset_db
+do_test doltlite_default_materialization-14.4 {
+  db config defensive 0
+  execsql {
+    CREATE TABLE tw(id TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+    INSERT INTO tw VALUES('a', 10), ('b', 20);
+    PRAGMA writable_schema = ON;
+    UPDATE sqlite_master
+       SET sql = 'CREATE TABLE tw(id TEXT PRIMARY KEY, v INT, c INT DEFAULT 99) WITHOUT ROWID'
+     WHERE name = 'tw';
+    PRAGMA writable_schema = RESET;
+    CREATE INDEX idx_tw_c ON tw(c);
+    SELECT dolt_commit('-Am', 'c1_short_tw');
+    UPDATE tw SET c = NULL WHERE id = 'a';
+  }
+  set res [list \
+    [execsql {SELECT id, v, quote(c) FROM tw ORDER BY id}] \
+    [execsql {SELECT id FROM tw INDEXED BY idx_tw_c WHERE c IS NULL}] \
+    [db one {PRAGMA integrity_check}] \
+    [execsql {SELECT diff_type, from_id, quote(from_c), to_id, quote(to_c)
+                FROM dolt_diff_tw WHERE to_commit='WORKING'}] \
+    [execsql {SELECT staged, diff_type, from_id, quote(from_c), to_id, quote(to_c)
+                FROM dolt_workspace_tw}] \
+    [execsql {SELECT statement FROM dolt_patch('HEAD', 'WORKING')}] \
+  ]
+  execsql {SELECT dolt_commit('-Am', 'c2_tw_set_null')}
+  lappend res [execsql {SELECT id, message FROM dolt_blame_tw ORDER BY id}]
+  set res
+} {{a 10 NULL b 20 99} a ok {modified a 99 a NULL} {0 modified a 99 a NULL} {{UPDATE "tw" SET "c"=NULL WHERE "id"='a';}} {a c2_tw_set_null b c1_short_tw}}
+
+foreach {sub idx_sql} {
+  5 {}
+  6 {CREATE INDEX idx_m_c ON tm(c);}
+} {
+  reset_db
+  do_test doltlite_default_materialization-14.$sub {
+    db config defensive 0
+    execsql {
+      CREATE TABLE tm(id INTEGER PRIMARY KEY, v INT);
+      INSERT INTO tm VALUES(1, 10), (2, 20);
+      PRAGMA writable_schema = ON;
+      UPDATE sqlite_master
+         SET sql = 'CREATE TABLE tm(id INTEGER PRIMARY KEY, v INT, c INT DEFAULT 99)'
+       WHERE name = 'tm';
+      PRAGMA writable_schema = RESET;
+    }
+    if {$idx_sql ne ""} { execsql $idx_sql }
+    execsql {
+      SELECT dolt_commit('-Am', 'c1');
+      SELECT dolt_branch('br');
+      UPDATE tm SET v = 22 WHERE id = 2;
+      SELECT dolt_commit('-Am', 'main_edit_2');
+      SELECT dolt_checkout('br');
+      UPDATE tm SET c = NULL WHERE id = 1;
+      SELECT dolt_commit('-Am', 'br_set_null');
+      SELECT dolt_checkout('main');
+      SELECT dolt_merge('br');
+    }
+    list [execsql {SELECT id, v, quote(c) FROM tm ORDER BY id}] \
+         [db one {SELECT count(*) FROM dolt_conflicts}] \
+         [db one {PRAGMA integrity_check}]
+  } {{1 10 NULL 2 22 99} 0 ok}
+}
+
+reset_db
+do_test doltlite_default_materialization-14.7 {
+  execsql {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES(10);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT REFERENCES p(id));
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'c1');
+    ALTER TABLE t ADD COLUMN c INT;
+    SELECT dolt_commit('-Am', 'c2');
+  }
+  set h0 [db one {SELECT dolt_hashof_table('t')}]
+  execsql {
+    UPDATE t SET c = 5 WHERE id = 1;
+    DELETE FROM dolt_workspace_t WHERE from_id = 1;
+  }
+  list [expr {$h0 eq [db one {SELECT dolt_hashof_table('t')}]}] \
+       [db one {SELECT count(*) FROM dolt_status}] \
+       [db one {SELECT count(*) FROM dolt_workspace_t}]
+} {1 0 0}
+
 finish_test

@@ -71,6 +71,8 @@ static int diffIterCopyKey(
 static int diffRecordsEqualFieldwise(
   const u8 *pA, int nA,
   const u8 *pB, int nB,
+  ProllyFieldAbsentIsNull xAbsentIsNull,
+  void *pAbsentCtx,
   int *pEqual,
   int *pnFieldA,
   int *pnFieldB
@@ -104,8 +106,11 @@ static int diffRecordsEqualFieldwise(
     }else if( pnFieldA ){
       *pnFieldA = pInfo->nField;
     }
+    if( pInfo->nField > 0 && !xAbsentIsNull ) goto diff_eq_done;
     for(i=0; i<pInfo->nField; i++){
-      if( pInfo->aType[i]!=0 ) goto diff_eq_done;
+      if( pInfo->aType[i]!=0 || !xAbsentIsNull(pAbsentCtx, i) ){
+        goto diff_eq_done;
+      }
     }
     *pEqual = 1;
     goto diff_eq_done;
@@ -130,12 +135,25 @@ static int diffRecordsEqualFieldwise(
   if( pnFieldA ) *pnFieldA = aInfo.nField;
   if( pnFieldB ) *pnFieldB = bInfo.nField;
 
+  if( aInfo.nField != bInfo.nField && !xAbsentIsNull ){
+    goto diff_eq_done;
+  }
+
   nField = aInfo.nField > bInfo.nField ? aInfo.nField : bInfo.nField;
   for(i=0; i<nField; i++){
-    int stA = i<aInfo.nField ? aInfo.aType[i] : 0;
-    int stB = i<bInfo.nField ? bInfo.aType[i] : 0;
+    int hasA = i < aInfo.nField;
+    int hasB = i < bInfo.nField;
+    int stA = hasA ? aInfo.aType[i] : 0;
+    int stB = hasB ? bInfo.aType[i] : 0;
     int szA;
     int szB;
+
+    if( hasA != hasB ){
+      if( (hasA ? stA : stB)!=0 || !xAbsentIsNull(pAbsentCtx, i) ){
+        goto diff_eq_done;
+      }
+      continue;
+    }
 
     if( stA != stB ){
       if( dlSerialIsInt(stA) && dlSerialIsInt(stB) ){
@@ -169,11 +187,15 @@ diff_eq_done:
 ** dropped column in storage for the next ADD COLUMN to read back.
 ** nSchemaField is the current record width (0 if unknown). A stored row no
 ** wider than that still belongs to this schema, so its explicit trailing
-** NULLs may stand in for a shorter write of the same values. */
+** NULLs may stand in for a shorter write of the same values.
+** When field counts differ, trailing fields are matched against NULL only when
+** xAbsentIsNull confirms an absent field reads as NULL (not a non-NULL default). */
 int prollyValuesInterchangeable(
   const u8 *pOld, int nOld,
   const u8 *pNew, int nNew,
   int nSchemaField,
+  ProllyFieldAbsentIsNull xAbsentIsNull,
+  void *pAbsentCtx,
   int *pOk
 ){
   int equal = 0;
@@ -182,8 +204,9 @@ int prollyValuesInterchangeable(
   int rc;
 
   *pOk = 0;
-  rc = diffRecordsEqualFieldwise(pOld, nOld, pNew, nNew, &equal,
-                                 &nFieldOld, &nFieldNew);
+  rc = diffRecordsEqualFieldwise(pOld, nOld, pNew, nNew,
+                                 xAbsentIsNull, pAbsentCtx,
+                                 &equal, &nFieldOld, &nFieldNew);
   if( rc!=SQLITE_OK ) return rc;
   if( !equal ) return SQLITE_OK;
   if( nFieldOld<=nFieldNew
@@ -205,13 +228,13 @@ int prollyValuesEqual(
       return SQLITE_OK;
     }
     if( memcmp(pA, pB, nA)==0 ){
-      rc = diffRecordsEqualFieldwise(pA, nA, pB, nB, pEqual, 0, 0);
+      rc = diffRecordsEqualFieldwise(pA, nA, pB, nB, 0, 0, pEqual, 0, 0);
       if( rc!=SQLITE_OK ) return rc;
       if( *pEqual ) return SQLITE_OK;
       return SQLITE_CORRUPT;
     }
   }
-  return diffRecordsEqualFieldwise(pA, nA, pB, nB, pEqual, 0, 0);
+  return diffRecordsEqualFieldwise(pA, nA, pB, nB, 0, 0, pEqual, 0, 0);
 }
 
 static int diffValuesEqual(ProllyDiffIter *pIter, int *pEqual){

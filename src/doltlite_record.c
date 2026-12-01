@@ -196,6 +196,94 @@ int doltliteFieldValuesEqual(
   return memcmp(pA+aOff, pB+bOff, aLen)==0;
 }
 
+static int serialValuesEqual(
+  const DoltliteSerialValue *pA,
+  const DoltliteSerialValue *pB
+){
+  if( pA->eType != pB->eType ) return 0;
+  switch( pA->eType ){
+    case SQLITE_NULL:
+      return 1;
+    case SQLITE_INTEGER:
+      return pA->i == pB->i;
+    case SQLITE_FLOAT: {
+      u64 aBits = 0, bBits = 0;
+      memcpy(&aBits, &pA->r, 8);
+      memcpy(&bBits, &pB->r, 8);
+      return aBits == bBits;
+    }
+    case SQLITE_TEXT:
+    case SQLITE_BLOB:
+      if( pA->n != pB->n ) return 0;
+      return pA->n==0 || memcmp(pA->p, pB->p, (size_t)pA->n)==0;
+    default:
+      return 0;
+  }
+}
+
+static int copySerialValue(
+  const DoltliteSerialValue *pSrc,
+  DoltliteSerialValue *pDst
+){
+  memset(pDst, 0, sizeof(*pDst));
+  if( !pSrc ){
+    pDst->eType = SQLITE_NULL;
+    return SQLITE_OK;
+  }
+  *pDst = *pSrc;
+  pDst->p = 0;
+  if( (pSrc->eType==SQLITE_TEXT || pSrc->eType==SQLITE_BLOB) && pSrc->n>0 ){
+    void *pCopy = sqlite3_malloc(pSrc->n);
+    if( !pCopy ) return SQLITE_NOMEM;
+    memcpy(pCopy, pSrc->p, (size_t)pSrc->n);
+    pDst->p = pCopy;
+  }
+  return SQLITE_OK;
+}
+
+int doltliteRecordColValuesEqual(
+  const DoltliteColInfo *pFromCi, int fromCol,
+  const DoltliteRecordInfo *pFromRi, const u8 *pFromRec, int nFromRec,
+  const DoltliteColInfo *pToCi, int toCol,
+  const DoltliteRecordInfo *pToRi, const u8 *pToRec, int nToRec
+){
+  int fromRec = (pFromCi && pFromCi->aColToRec
+                 && fromCol>=0 && fromCol<pFromCi->nCol)
+                ? pFromCi->aColToRec[fromCol] : fromCol;
+  int toRec = (pToCi && pToCi->aColToRec
+               && toCol>=0 && toCol<pToCi->nCol)
+              ? pToCi->aColToRec[toCol] : toCol;
+  DoltliteSerialValue vFrom, vTo;
+
+  if( fromRec>=0 && fromRec<pFromRi->nField
+   && toRec>=0 && toRec<pToRi->nField ){
+    return doltliteFieldValuesEqual(
+        pFromRi->aType[fromRec], pFromRec, nFromRec, pFromRi->aOffset[fromRec],
+        pToRi->aType[toRec],     pToRec,   nToRec,   pToRi->aOffset[toRec]);
+  }
+  memset(&vFrom, 0, sizeof(vFrom));
+  vFrom.eType = SQLITE_NULL;
+  if( fromRec>=0 && fromRec<pFromRi->nField ){
+    if( doltliteSerialValueFromField(pFromRec, nFromRec, pFromRi, fromRec,
+                                     &vFrom)!=SQLITE_OK ){
+      return 0;
+    }
+  }else if( pFromCi && pFromCi->aDefault && fromCol>=0 && fromCol<pFromCi->nCol ){
+    vFrom = pFromCi->aDefault[fromCol];
+  }
+  memset(&vTo, 0, sizeof(vTo));
+  vTo.eType = SQLITE_NULL;
+  if( toRec>=0 && toRec<pToRi->nField ){
+    if( doltliteSerialValueFromField(pToRec, nToRec, pToRi, toRec,
+                                     &vTo)!=SQLITE_OK ){
+      return 0;
+    }
+  }else if( pToCi && pToCi->aDefault && toCol>=0 && toCol<pToCi->nCol ){
+    vTo = pToCi->aDefault[toCol];
+  }
+  return serialValuesEqual(&vFrom, &vTo);
+}
+
 int doltliteDiffLayoutInit(
   DoltliteDiffLayout *pLayout,
   const DoltliteColInfo *pFrom,
@@ -206,6 +294,7 @@ int doltliteDiffLayoutInit(
   if( pFrom->nCol==0 || pTo->nCol==0 ) return SQLITE_OK;
   pLayout->aSlot = sqlite3_malloc64(pTo->nCol * sizeof(*pLayout->aSlot));
   if( !pLayout->aSlot ) return SQLITE_NOMEM;
+  memset(pLayout->aSlot, 0, (size_t)pTo->nCol * sizeof(*pLayout->aSlot));
   for(i=0; i<pTo->nCol; i++){
     int iTo = pTo->aColToRec ? pTo->aColToRec[i] : i;
     if( iTo<0 || i==pTo->iPkCol || (!pTo->bHasRowid && iTo<pTo->nPk) ){
@@ -213,13 +302,24 @@ int doltliteDiffLayoutInit(
     }
     for(j=0; j<pFrom->nCol; j++){
       int iFrom;
+      int rc;
       if( sqlite3_stricmp(pFrom->azName[j], pTo->azName[i])!=0 ) continue;
       iFrom = pFrom->aColToRec ? pFrom->aColToRec[j] : j;
       if( iFrom<0 || j==pFrom->iPkCol
        || (!pFrom->bHasRowid && iFrom<pFrom->nPk) ) break;
       pLayout->aSlot[pLayout->nSlot].iFrom = iFrom;
       pLayout->aSlot[pLayout->nSlot].iTo = iTo;
+      rc = copySerialValue(pFrom->aDefault ? &pFrom->aDefault[j] : 0,
+                           &pLayout->aSlot[pLayout->nSlot].fromDflt);
+      if( rc==SQLITE_OK ){
+        rc = copySerialValue(pTo->aDefault ? &pTo->aDefault[i] : 0,
+                             &pLayout->aSlot[pLayout->nSlot].toDflt);
+      }
       pLayout->nSlot++;
+      if( rc!=SQLITE_OK ){
+        doltliteDiffLayoutClear(pLayout);
+        return rc;
+      }
       moved |= iFrom!=iTo;
       break;
     }
@@ -229,7 +329,14 @@ int doltliteDiffLayoutInit(
 }
 
 void doltliteDiffLayoutClear(DoltliteDiffLayout *pLayout){
-  sqlite3_free(pLayout->aSlot);
+  int i;
+  if( pLayout->aSlot ){
+    for(i=0; i<pLayout->nSlot; i++){
+      sqlite3_free((void*)pLayout->aSlot[i].fromDflt.p);
+      sqlite3_free((void*)pLayout->aSlot[i].toDflt.p);
+    }
+    sqlite3_free(pLayout->aSlot);
+  }
   memset(pLayout, 0, sizeof(*pLayout));
 }
 
@@ -249,11 +356,30 @@ static int doltliteDiffSharedValuesEqual(
   for(i=0; *pEqual && i<pLayout->nSlot; i++){
     int f = pLayout->aSlot[i].iFrom;
     int t = pLayout->aSlot[i].iTo;
-    *pEqual = doltliteFieldValuesEqual(
-        f<from.nField ? from.aType[f] : 0, pFrom, nFrom,
-        f<from.nField ? from.aOffset[f] : 0,
-        t<to.nField ? to.aType[t] : 0, pTo, nTo,
-        t<to.nField ? to.aOffset[t] : 0);
+    if( f<from.nField && t<to.nField ){
+      *pEqual = doltliteFieldValuesEqual(
+          from.aType[f], pFrom, nFrom, from.aOffset[f],
+          to.aType[t], pTo, nTo, to.aOffset[t]);
+    }else{
+      DoltliteSerialValue vFrom, vTo;
+      if( f<from.nField ){
+        if( doltliteSerialValueFromField(pFrom, nFrom, &from, f, &vFrom)!=SQLITE_OK ){
+          *pEqual = 0;
+          break;
+        }
+      }else{
+        vFrom = pLayout->aSlot[i].fromDflt;
+      }
+      if( t<to.nField ){
+        if( doltliteSerialValueFromField(pTo, nTo, &to, t, &vTo)!=SQLITE_OK ){
+          *pEqual = 0;
+          break;
+        }
+      }else{
+        vTo = pLayout->aSlot[i].toDflt;
+      }
+      *pEqual = serialValuesEqual(&vFrom, &vTo);
+    }
   }
   doltliteRecordInfoClear(&from);
   doltliteRecordInfoClear(&to);

@@ -588,6 +588,8 @@ int prollyBaseBytesOverPendingDelete(BtCursor *pCur,
                                      const u8 *pNew, int nNew,
                                      int nSchemaField, int bTrimmed,
                                      int bOverwrite,
+                                     int (*xAbsentIsNull)(void*, int),
+                                     void *pAbsentCtx,
                                      u8 **ppKeep, int *pnKeep);
 int prollyBtCursorCurrentSortKey(BtCursor *pCur, const u8 **ppKey, int *pnKey);
 int prollyIndexMovetoExactSortKey(BtCursor *pCur, const u8 *pKey, int nKey,
