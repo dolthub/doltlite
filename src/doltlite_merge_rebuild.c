@@ -215,6 +215,7 @@ static u8 *mergeBuildSchemaCatalogRecord(
 }
 
 static SchemaEntry *mergedSchemaChoice(
+  sqlite3 *db,
   SchemaEntry *aAncSchema, int nAncSchema,
   SchemaEntry *aOursSchema, int nOursSchema,
   SchemaEntry *aTheirsSchema, int nTheirsSchema,
@@ -229,7 +230,11 @@ static SchemaEntry *mergedSchemaChoice(
   int theirsChanged = schemaEntryChangedByName(aAncSchema, nAncSchema,
                                                aTheirsSchema, nTheirsSchema, zName);
   if( hasSchemaConflictObject(aConflictTables, nConflictTables, zName)
-   || hasSchemaConflictTable(aConflictTables, nConflictTables, zName) ){
+   || hasSchemaConflictTable(aConflictTables, nConflictTables, zName)
+   || mergeShadowHasVtabSchemaConflict(db, aOursSchema, nOursSchema,
+                                       aConflictTables, nConflictTables, zName)
+   || mergeShadowHasVtabSchemaConflict(db, aTheirsSchema, nTheirsSchema,
+                                       aConflictTables, nConflictTables, zName) ){
     return pOurs;
   }
   if( oursChanged && !theirsChanged ) return pOurs;
@@ -535,7 +540,7 @@ static int appendMergedHiddenIndexRow(
   struct TableEntry *pTable;
 
   if( !zName ) return SQLITE_OK;
-  pSe = mergedSchemaChoice(aAncSchema, nAncSchema,
+  pSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
                            aOursSchema, nOursSchema,
                            aTheirsSchema, nTheirsSchema,
                            aConflictTables, nConflictTables,
@@ -554,7 +559,7 @@ static int appendMergedHiddenIndexRow(
   }
   pTable = doltliteFindTableByName(aMerged, nMerged, pSe->zTblName);
   if( iRootpage==pTable->iTable ) return SQLITE_OK;
-  pTblSe = mergedSchemaChoice(aAncSchema, nAncSchema,
+  pTblSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
                               aOursSchema, nOursSchema,
                               aTheirsSchema, nTheirsSchema,
                               aConflictTables, nConflictTables,
@@ -581,7 +586,7 @@ int mergeTriggerTargetSurvives(
       return 1;
     }
   }
-  pTarget = mergedSchemaChoice(aAncSchema, nAncSchema,
+  pTarget = mergedSchemaChoice(0, aAncSchema, nAncSchema,
                                aOursSchema, nOursSchema,
                                aTheirsSchema, nTheirsSchema,
                                aConflictTables, nConflictTables,
@@ -606,7 +611,7 @@ static int appendMergedAuxSchemaRow(
   Pgno iRootpage;
 
   if( !zName ) return SQLITE_OK;
-  pSe = mergedSchemaChoice(aAncSchema, nAncSchema,
+  pSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
                            aOursSchema, nOursSchema,
                            aTheirsSchema, nTheirsSchema,
                            aConflictTables, nConflictTables,
@@ -672,7 +677,7 @@ int rebuildDisjointSchemaRows(
     char *zAuto = 0;
 
     if( aMerged[i].iTable<=1 || !zName ) continue;
-    pSe = mergedSchemaChoice(aAncSchema, nAncSchema,
+    pSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
                              aOursSchema, nOursSchema,
                              aTheirsSchema, nTheirsSchema,
                              aConflictTables, nConflictTables,
@@ -749,7 +754,7 @@ int rebuildDisjointSchemaRows(
     {
       SchemaEntry *pSrcTbl = findSchemaEntry(aOursSchema, nOursSchema, pSe->zTblName);
       SchemaEntry *pWinTbl = mergedSchemaChoice(
-          aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+          db, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
           aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
           pSe->zTblName);
       char *zSql;
@@ -848,7 +853,7 @@ int rebuildDisjointSchemaRows(
     {
       SchemaEntry *pSrcTbl = findSchemaEntry(aTheirsSchema, nTheirsSchema, pSe->zTblName);
       SchemaEntry *pWinTbl = mergedSchemaChoice(
-          aAncSchema, nAncSchema, aOursSchema, nOursSchema,
+          db, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
           aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
           pSe->zTblName);
       char *zSql;

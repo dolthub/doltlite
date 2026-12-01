@@ -1300,7 +1300,10 @@ static int mergePass1MergeOursEntry(MergePass1Ctx *c, int iOurs){
   if( hasSchemaConflictObject(*c->ppConflictTables, *c->pnConflictTables,
                               zSchemaMergeName)
    || (zName && hasSchemaConflictTable(*c->ppConflictTables,
-                                       *c->pnConflictTables, zName)) ){
+                                       *c->pnConflictTables, zName))
+   || (zName && mergeShadowHasVtabSchemaConflict(
+          c->db, c->aOursSchema, c->nOursSchema,
+          *c->ppConflictTables, *c->pnConflictTables, zName)) ){
     c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
     return SQLITE_OK;
   }
@@ -1403,6 +1406,11 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
       }
       continue;
     }
+    if( mergeShadowHasVtabSchemaConflict(
+          c->db, c->aTheirsSchema, c->nTheirsSchema,
+          *c->ppConflictTables, *c->pnConflictTables, c->aTheirs[i].zName) ){
+      continue;
+    }
     rc = mergePass1NoteSchemaConflict(c, zTable, zObject);
     if( rc!=SQLITE_OK ) return rc;
   }
@@ -1482,60 +1490,6 @@ static void mergePass1FreeRowPolicy(MergeRowPolicy *pPolicy){
   pPolicy->nDeleteCompareFields = 0;
 }
 
-static int mergePass1IsAuxSchemaType(const char *zType){
-  return zType && (strcmp(zType, "view")==0 || strcmp(zType, "trigger")==0);
-}
-
-static int mergePass1AuxSchemaSame(const SchemaEntry *pA, const SchemaEntry *pB){
-  const char *zASql;
-  const char *zBSql;
-  const char *zATbl;
-  const char *zBTbl;
-  if( !pA || !pB ) return 0;
-  zASql = pA->zSql ? pA->zSql : "";
-  zBSql = pB->zSql ? pB->zSql : "";
-  zATbl = pA->zTblName ? pA->zTblName : "";
-  zBTbl = pB->zTblName ? pB->zTblName : "";
-  return strcmp(zASql, zBSql)==0 && sqlite3_stricmp(zATbl, zBTbl)==0;
-}
-
-/* Views/triggers are catalog-only; competing defs are schema conflicts. */
-static int mergePass1NoteAuxSchemaConflicts(MergePass1Ctx *c){
-  int side, i, rc;
-
-  for(side=0; side<2; side++){
-    SchemaEntry *a = side==0 ? c->aOursSchema : c->aTheirsSchema;
-    int n = side==0 ? c->nOursSchema : c->nTheirsSchema;
-    for(i=0; i<n; i++){
-      SchemaEntry *pOurs;
-      SchemaEntry *pTheirs;
-      const char *zName = a[i].zName;
-      int oursChanged;
-      int theirsChanged;
-      if( !mergePass1IsAuxSchemaType(a[i].zType) || !zName ) continue;
-      if( side==1
-       && findSchemaEntry(c->aOursSchema, c->nOursSchema, zName) ){
-        continue;
-      }
-      pOurs = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-      pTheirs = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
-      if( !pOurs && !pTheirs ) continue;
-      if( pOurs && pTheirs && mergePass1AuxSchemaSame(pOurs, pTheirs) ){
-        continue;
-      }
-      oursChanged = schemaEntryChangedByName(
-          c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema, zName);
-      theirsChanged = schemaEntryChangedByName(
-          c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
-          zName);
-      if( !oursChanged || !theirsChanged ) continue;
-      rc = mergePass1NoteSchemaConflict(c, zName, zName);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-  }
-  return SQLITE_OK;
-}
-
 static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
   struct TableEntry *ancEntry;
   struct TableEntry *theirsEntry;
@@ -1560,12 +1514,6 @@ static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
     ** are already merged; keep ours and let the schema rebuild write the
     ** rows. A root mismatch is not a failure by itself. */
     c->aMerged[(*c->pnMerged)++] = c->aOurs[iTable1Idx];
-    if( theirsEntry
-     && (prollyHashCompare(&c->aOurs[iTable1Idx].root, &theirsEntry->root)!=0
-      || prollyHashCompare(&c->aOurs[iTable1Idx].schemaHash,
-                           &theirsEntry->schemaHash)!=0) ){
-      return mergePass1NoteAuxSchemaConflicts(c);
-    }
     return SQLITE_OK;
   }
   if( !theirsEntry ){
@@ -1584,14 +1532,11 @@ static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
                             && *c->pnSchemaActions > 0);
     if( bPreferOurMasterHere ){
       c->aMerged[(*c->pnMerged)++] = c->aOurs[iTable1Idx];
-      rc = mergePass1NoteAuxSchemaConflicts(c);
-      if( rc!=SQLITE_OK ) return rc;
       return SQLITE_DONE;
     }
     if( oursChanged && theirsChanged
      && (hasSchemaActions || c->bDisjointSchemaChanges) ){
       c->aMerged[(*c->pnMerged)++] = c->aOurs[iTable1Idx];
-      rc = mergePass1NoteAuxSchemaConflicts(c);
     }else if( oursChanged && theirsChanged ){
       ProllyHash mergedTableRoot;
       int nConflicts = 0;
@@ -1629,8 +1574,6 @@ static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
       }
 
       freeConflictRows(aConflictRows, nConflicts);
-      rc = mergePass1NoteAuxSchemaConflicts(c);
-      if( rc!=SQLITE_OK ) return rc;
       if( nConflicts>0
        && !hasAnySchemaConflict(*c->ppConflictTables, *c->pnConflictTables) ){
         rc = mergePromoteMasterSchemaConflicts(
@@ -1686,8 +1629,14 @@ static int mergePass1KeepSchemaConflictRoots(MergePass1Ctx *c){
         if( rc!=SQLITE_OK ) return rc;
       }
     }
-    if( !zTable || !hasSchemaConflictTable(
-          *c->ppConflictTables, *c->pnConflictTables, zTable) ) continue;
+    if( !zTable
+     || (!hasSchemaConflictTable(*c->ppConflictTables,
+                                 *c->pnConflictTables, zTable)
+      && !mergeShadowHasVtabSchemaConflict(
+             c->db, c->aOursSchema, c->nOursSchema,
+             *c->ppConflictTables, *c->pnConflictTables, zTable)) ){
+      continue;
+    }
     for(k=0; k<*c->pnMerged; k++){
       if( c->aMerged[k].iTable==pOur->iTable ) break;
     }
@@ -1743,6 +1692,15 @@ int mergeCatalogPass1(
   c.pazReindex = pazReindex; c.pnReindex = pnReindex;
 
   rc = mergePass1RunChecks(&c);
+  if( rc!=SQLITE_OK ){
+    mergePass1Free(&c);
+    return rc;
+  }
+
+  /* Detect catalog-only schema conflicts (views, triggers, virtual tables,
+  ** table-vs-vtab collisions, and vtab delete/modify) before merging table
+  ** entries so shadow tables of conflicted vtabs stay intact on ours. */
+  rc = mergeNoteAuxSchemaConflicts(&c);
   if( rc!=SQLITE_OK ){
     mergePass1Free(&c);
     return rc;

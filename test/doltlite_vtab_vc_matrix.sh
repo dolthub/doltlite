@@ -1092,6 +1092,152 @@ SELECT (SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id))
     ||'|'||(SELECT count(*) FROM ign_ft WHERE ign_ft MATCH 'ignored')
     ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB")"
 
+scenario "regular table vs virtual table with same name records schema conflict (#5990)"
+# Direction 1: ours = virtual table v, theirs = regular table v.
+newdb
+run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+INSERT INTO seed VALUES(1);
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+CREATE TABLE v(id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO v VALUES(1, 'from regular');
+SELECT dolt_commit('-Am', 'theirs regular');
+SELECT dolt_checkout('main');
+CREATE VIRTUAL TABLE v USING fts5(body);
+INSERT INTO v(rowid, body) VALUES(1, 'from virtual');
+SELECT dolt_commit('-Am', 'ours virtual');" "$DB" > /dev/null
+check "vtab_vs_regular_ours_vtab" "v|1|0|1|ok" \
+  "$(run_sql "BEGIN;
+SELECT dolt_merge('side');
+INSERT INTO v(v) VALUES('integrity-check');
+SELECT (SELECT group_concat(table_name) FROM dolt_schema_conflicts)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='v')
+    ||'|'||(SELECT rootpage FROM sqlite_master WHERE name='v')
+    ||'|'||(SELECT count(*) FROM v WHERE v MATCH 'virtual')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
+ROLLBACK;" "$DB" | tail -n 1)"
+
+# Direction 2: ours = regular table v, theirs = virtual table v.
+newdb
+run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+INSERT INTO seed VALUES(1);
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+CREATE VIRTUAL TABLE v USING fts5(body);
+INSERT INTO v(rowid, body) VALUES(1, 'from virtual');
+SELECT dolt_commit('-Am', 'theirs virtual');
+SELECT dolt_checkout('main');
+CREATE TABLE v(id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO v VALUES(1, 'from regular');
+SELECT dolt_commit('-Am', 'ours regular');" "$DB" > /dev/null
+check "vtab_vs_regular_ours_regular" "v|1|0|from regular|ok" \
+  "$(run_sql "BEGIN;
+SELECT dolt_merge('side');
+SELECT (SELECT group_concat(table_name) FROM dolt_schema_conflicts)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='v' AND rootpage>0)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name LIKE 'v\_%' ESCAPE '\')
+    ||'|'||(SELECT body FROM v WHERE id=1)
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
+ROLLBACK;" "$DB" | tail -n 1)"
+
+scenario "dual-add of virtual table with incompatible options records schema conflict (#5991)"
+newdb
+run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+INSERT INTO seed VALUES(1);
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+CREATE VIRTUAL TABLE f USING fts5(body, tokenize='porter');
+INSERT INTO f(rowid, body) VALUES(1, 'running');
+SELECT dolt_commit('-Am', 'side porter');
+SELECT dolt_checkout('main');
+CREATE VIRTUAL TABLE f USING fts5(body, tokenize='ascii');
+INSERT INTO f(rowid, body) VALUES(1, 'walking');
+SELECT dolt_commit('-Am', 'main ascii');" "$DB" > /dev/null
+check "vtab_dual_add_incompatible_options" "f|1|walking|ok" \
+  "$(run_sql "BEGIN;
+SELECT dolt_merge('side');
+INSERT INTO f(f) VALUES('integrity-check');
+SELECT (SELECT group_concat(table_name) FROM dolt_schema_conflicts)
+    ||'|'||(SELECT sql LIKE '%ascii%' FROM sqlite_master WHERE name='f')
+    ||'|'||(SELECT body FROM f WHERE rowid=1)
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
+ROLLBACK;" "$DB" | tail -n 1)"
+
+scenario "delete/modify merge conflict on virtual table preserves all shadows and vtab DDL (#5992)"
+# Direction 1: ours modifies fts5 and rtree, theirs drops both.
+newdb
+run_sql "CREATE VIRTUAL TABLE f USING fts5(body);
+INSERT INTO f(rowid, body) VALUES(1, 'alpha');
+CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, y0, y1);
+INSERT INTO r VALUES(1, 0,1, 0,1);
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+DROP TABLE f;
+DROP TABLE r;
+SELECT dolt_commit('-Am', 'drop vtabs');
+SELECT dolt_checkout('main');
+INSERT INTO f(rowid, body) VALUES(2, 'bravo');
+INSERT INTO r VALUES(2, 2,3, 2,3);
+SELECT dolt_commit('-Am', 'modify vtabs');" "$DB" > /dev/null
+check "vtab_delete_modify_ours_modifies" "f,r|1|1|1|1|2|2|ok" \
+  "$(run_sql "BEGIN;
+SELECT dolt_merge('side');
+INSERT INTO f(f) VALUES('integrity-check');
+SELECT (SELECT group_concat(table_name) FROM (SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name))
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='f' AND rootpage=0)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='f_config')
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='r' AND rootpage=0)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='r_parent')
+    ||'|'||(SELECT count(*) FROM f)
+    ||'|'||(SELECT count(*) FROM r)
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
+ROLLBACK;" "$DB" | tail -n 1)"
+
+# Direction 2: ours drops fts5, theirs modifies fts5.
+newdb
+run_sql "CREATE VIRTUAL TABLE f USING fts5(body);
+INSERT INTO f(rowid, body) VALUES(1, 'alpha');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+INSERT INTO f(rowid, body) VALUES(2, 'bravo');
+SELECT dolt_commit('-Am', 'modify f');
+SELECT dolt_checkout('main');
+DROP TABLE f;
+SELECT dolt_commit('-Am', 'drop f');" "$DB" > /dev/null
+check "vtab_delete_modify_ours_deletes" "f|0|0|ok" \
+  "$(run_sql "BEGIN;
+SELECT dolt_merge('side');
+SELECT (SELECT group_concat(table_name) FROM dolt_schema_conflicts)
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name='f')
+    ||'|'||(SELECT count(*) FROM sqlite_master WHERE name LIKE 'f\_%' ESCAPE '\')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
+ROLLBACK;" "$DB" | tail -n 1)"
+
+scenario "conflicted cherry-pick reverts all sibling vtab shadows in STAGED (#6002)"
+newdb
+run_sql "CREATE TABLE clean(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO clean VALUES(1, 'base');
+CREATE VIRTUAL TABLE f USING fts5(body);
+INSERT INTO f(rowid, body) VALUES(1, 'base');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+UPDATE clean SET v='side' WHERE id=1;
+UPDATE f SET body='side one two' WHERE rowid=1;
+INSERT INTO f(rowid, body) VALUES(2, 'side extra');
+SELECT dolt_commit('-Am', 'side');
+SELECT dolt_checkout('main');
+UPDATE f SET body='main one' WHERE rowid=1;
+SELECT dolt_commit('-Am', 'main');" "$DB" > /dev/null
+side_hash=$(run_sql "SELECT dolt_hashof('side');" "$DB" | tr -d '[:space:]')
+check "cherry_pick_conflicted_vtab_no_split_staged" "1|0|0|ok" \
+  "$(run_sql "BEGIN;
+SELECT dolt_cherry_pick('$side_hash');
+SELECT (SELECT count(*) FROM dolt_status WHERE staged=1 AND table_name='clean')
+    ||'|'||(SELECT count(*) FROM dolt_status WHERE staged=1 AND table_name='f')
+    ||'|'||(SELECT count(*) FROM dolt_status WHERE staged=1 AND table_name LIKE 'f\_%' ESCAPE '\')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
+ROLLBACK;" "$DB" | tail -n 1)"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"
 if [ $FAIL -gt 0 ]; then

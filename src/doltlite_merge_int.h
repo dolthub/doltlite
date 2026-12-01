@@ -96,6 +96,15 @@ struct MergePass1Ctx {
 };
 
 int mergePass1RunChecks(MergePass1Ctx *c);
+int mergeShadowHasVtabSchemaConflict(
+  sqlite3 *db,
+  SchemaEntry *aSchema,
+  int nSchema,
+  MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  const char *zShadow
+);
+int mergeNoteAuxSchemaConflicts(MergePass1Ctx *c);
 int mergeNoteRedefinedIndex(MergePass1Ctx *c, const char *zIndex);
 int mergeTriggerTargetSurvives(
   struct TableEntry *aMerged, int nMerged,

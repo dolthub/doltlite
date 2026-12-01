@@ -250,6 +250,40 @@ static int applyStageCleanTables(
     if( aBaseSchema[i].iRootpage>1 ) aBaseSchema[i].iRootpage += offset;
   }
 
+  /* If any shadow table (or the vtab itself) is conflicted, expand the
+  ** revert list to every sibling shadow table so STAGED never splits one
+  ** virtual table across base and merged. */
+  {
+    int nOrig = names.n;
+    int s, k;
+    for(s=0; s<2; s++){
+      SchemaEntry *aSch = s==0 ? aMergedSchema : aBaseSchema;
+      int nSch = s==0 ? nMergedSchema : nBaseSchema;
+      for(i=0; i<nSch; i++){
+        if( !doltliteSchemaEntryIsVtab(&aSch[i]) ) continue;
+        if( !applyVtabConflicted(db, &aSch[i], names.az, nOrig) ) continue;
+        for(k=0; k<nMerged; k++){
+          if( aMerged[k].iTable<=1 || !aMerged[k].zName ) continue;
+          if( !doltliteVtabShadowNameMatch(db, &aSch[i], aMerged[k].zName) ){
+            continue;
+          }
+          if( applyNameInList(names.az, names.n, aMerged[k].zName) ) continue;
+          rc = applyCollectTableName(&names, aMerged[k].zName, 0);
+          if( rc!=SQLITE_OK ) goto stage_done;
+        }
+        for(k=0; k<nBase; k++){
+          if( aBase[k].iTable<=1 || !aBase[k].zName ) continue;
+          if( !doltliteVtabShadowNameMatch(db, &aSch[i], aBase[k].zName) ){
+            continue;
+          }
+          if( applyNameInList(names.az, names.n, aBase[k].zName) ) continue;
+          rc = applyCollectTableName(&names, aBase[k].zName, 0);
+          if( rc!=SQLITE_OK ) goto stage_done;
+        }
+      }
+    }
+  }
+
   for(i=0; i<names.n; i++){
     struct TableEntry *pMergedEntry;
     const char *zName = names.az[i];

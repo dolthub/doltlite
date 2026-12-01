@@ -575,7 +575,10 @@ int mergeCatalogPass2(
       continue;
     }
 
-    if( hasSchemaConflictObject(aConflictTables, nConflictTables, zName) ){
+    if( hasSchemaConflictObject(aConflictTables, nConflictTables, zName)
+     || mergeShadowHasVtabSchemaConflict(db, aTheirsSchema, nTheirsSchema,
+                                         aConflictTables, nConflictTables,
+                                         zName) ){
       continue;
     }
     oursEntry = doltliteFindTableByName(aOurs, nOurs, zName);
@@ -869,6 +872,11 @@ int mergeScheduleChangedDerivedShadows(
     zOwner = mergeDerivedShadowOwner(db, aMerged, nMerged,
                                      aAnc[i].zName, &bRebuildable);
     if( !zOwner ) continue;
+    if( hasSchemaConflictObject((MergeConflictTable*)aConflictTables,
+                                nConflictTables, zOwner) ){
+      sqlite3_free(zOwner);
+      continue;
+    }
     if( bRebuildable==MERGE_DERIVED_KEEP_CONFLICT
      && mergeTableInConflicts(aConflictTables, nConflictTables, aAnc[i].zName) ){
       sqlite3_free(zOwner);

@@ -156,6 +156,155 @@ int hasAnySchemaConflict(
   return 0;
 }
 
+int mergeShadowHasVtabSchemaConflict(
+  sqlite3 *db,
+  SchemaEntry *aSchema,
+  int nSchema,
+  MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  const char *zShadow
+){
+  int i;
+  if( !db || !zShadow ) return 0;
+  for(i=0; i<nSchema; i++){
+    if( doltliteVtabShadowNameMatch(db, &aSchema[i], zShadow)
+     && hasSchemaConflictObject(aConflictTables, nConflictTables,
+                                aSchema[i].zName) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int mergeIsAuxSchemaEntry(const SchemaEntry *p){
+  if( !p || !p->zType ) return 0;
+  return strcmp(p->zType, "view")==0
+      || strcmp(p->zType, "trigger")==0
+      || doltliteSchemaEntryIsVtab(p);
+}
+
+static int mergeAuxSchemaSame(const SchemaEntry *pA, const SchemaEntry *pB){
+  const char *zAType;
+  const char *zBType;
+  const char *zASql;
+  const char *zBSql;
+  const char *zATbl;
+  const char *zBTbl;
+  if( !pA || !pB ) return 0;
+  zAType = pA->zType ? pA->zType : "";
+  zBType = pB->zType ? pB->zType : "";
+  zASql = pA->zSql ? pA->zSql : "";
+  zBSql = pB->zSql ? pB->zSql : "";
+  zATbl = pA->zTblName ? pA->zTblName : "";
+  zBTbl = pB->zTblName ? pB->zTblName : "";
+  return strcmp(zAType, zBType)==0
+      && (pA->iRootpage==0)==(pB->iRootpage==0)
+      && strcmp(zASql, zBSql)==0
+      && sqlite3_stricmp(zATbl, zBTbl)==0;
+}
+
+static int mergeVtabAnyShadowChanged(
+  sqlite3 *db,
+  const SchemaEntry *pVtab,
+  struct TableEntry *aAnc, int nAnc,
+  struct TableEntry *aSide, int nSide
+){
+  int i;
+  if( !doltliteSchemaEntryIsVtab(pVtab) ) return 0;
+  for(i=0; i<nSide; i++){
+    struct TableEntry *pAnc;
+    if( aSide[i].iTable<=1 || !aSide[i].zName ) continue;
+    if( !doltliteVtabShadowNameMatch(db, pVtab, aSide[i].zName) ) continue;
+    pAnc = doltliteFindTableByName(aAnc, nAnc, aSide[i].zName);
+    if( !pAnc
+     || prollyHashCompare(&aSide[i].root, &pAnc->root)!=0
+     || prollyHashCompare(&aSide[i].schemaHash, &pAnc->schemaHash)!=0 ){
+      return 1;
+    }
+  }
+  for(i=0; i<nAnc; i++){
+    if( aAnc[i].iTable<=1 || !aAnc[i].zName ) continue;
+    if( !doltliteVtabShadowNameMatch(db, pVtab, aAnc[i].zName) ) continue;
+    if( !doltliteFindTableByName(aSide, nSide, aAnc[i].zName) ) return 1;
+  }
+  return 0;
+}
+
+static int mergeRegularTableDataChanged(
+  struct TableEntry *aAnc, int nAnc,
+  struct TableEntry *aSide, int nSide,
+  const char *zName
+){
+  struct TableEntry *pAnc = doltliteFindTableByName(aAnc, nAnc, zName);
+  struct TableEntry *pSide = doltliteFindTableByName(aSide, nSide, zName);
+  if( !pAnc || !pSide ) return 0;
+  return prollyHashCompare(&pSide->root, &pAnc->root)!=0
+      || prollyHashCompare(&pSide->schemaHash, &pAnc->schemaHash)!=0;
+}
+
+/* Views, triggers, and virtual tables are catalog-only; competing defs
+** (including table-vs-vtab collisions and vtab delete/modify) are schema
+** conflicts. */
+int mergeNoteAuxSchemaConflicts(MergePass1Ctx *c){
+  int side, i, rc;
+
+  for(side=0; side<2; side++){
+    SchemaEntry *a = side==0 ? c->aOursSchema : c->aTheirsSchema;
+    int n = side==0 ? c->nOursSchema : c->nTheirsSchema;
+    for(i=0; i<n; i++){
+      SchemaEntry *pAnc;
+      SchemaEntry *pOurs;
+      SchemaEntry *pTheirs;
+      const char *zName = a[i].zName;
+      int oursChanged;
+      int theirsChanged;
+      int added = 0;
+      if( !mergeIsAuxSchemaEntry(&a[i]) || !zName ) continue;
+      pOurs = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
+      if( side==1 && mergeIsAuxSchemaEntry(pOurs) ){
+        continue;
+      }
+      pAnc = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
+      pTheirs = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
+      if( !pOurs && !pTheirs ) continue;
+      if( pOurs && pTheirs && mergeAuxSchemaSame(pOurs, pTheirs) ){
+        continue;
+      }
+      oursChanged = schemaEntryChangedByName(
+          c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema, zName);
+      theirsChanged = schemaEntryChangedByName(
+          c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
+          zName);
+      if( !oursChanged && pAnc && pOurs ){
+        if( doltliteSchemaEntryIsVtab(pAnc) ){
+          oursChanged = mergeVtabAnyShadowChanged(
+              c->db, pAnc, c->aAnc, c->nAnc, c->aOurs, c->nOurs);
+        }else if( !mergeIsAuxSchemaEntry(pAnc)
+               && !mergeIsAuxSchemaEntry(pOurs) ){
+          oursChanged = mergeRegularTableDataChanged(
+              c->aAnc, c->nAnc, c->aOurs, c->nOurs, zName);
+        }
+      }
+      if( !theirsChanged && pAnc && pTheirs ){
+        if( doltliteSchemaEntryIsVtab(pAnc) ){
+          theirsChanged = mergeVtabAnyShadowChanged(
+              c->db, pAnc, c->aAnc, c->nAnc, c->aTheirs, c->nTheirs);
+        }else if( !mergeIsAuxSchemaEntry(pAnc)
+               && !mergeIsAuxSchemaEntry(pTheirs) ){
+          theirsChanged = mergeRegularTableDataChanged(
+              c->aAnc, c->nAnc, c->aTheirs, c->nTheirs, zName);
+        }
+      }
+      if( !oursChanged || !theirsChanged ) continue;
+      rc = appendSchemaConflict(c->ppConflictTables, c->pnConflictTables,
+                                zName, zName, &added);
+      if( rc!=SQLITE_OK ) return rc;
+      if( added ) (*c->pTotalConflicts)++;
+    }
+  }
+  return SQLITE_OK;
+}
+
 int mergePromoteMasterSchemaConflicts(
   struct TableEntry *aAnc, int nAnc,
   SchemaEntry *aAncSchema, int nAncSchema,
@@ -1342,10 +1491,16 @@ int doltliteMergeCatalogs(
          && (pAnc->zSql==0 || strcmp(pAnc->zSql, pT->zSql)==0) ){
           continue;
         }
-        /* They put a view where the merge kept a table. Two rows of one
-        ** name do not load; the schema conflict on the table reports it. */
+        /* They put a view or virtual table where the merge kept a table
+        ** or recorded a schema conflict on that name. */
         if( pT->zType && pT->zName && strcmp(pT->zType, "view")==0
          && doltliteFindTableByName(aMerged, nMerged, pT->zName) ){
+          continue;
+        }
+        if( doltliteSchemaEntryIsVtab(pT)
+         && (doltliteFindTableByName(aMerged, nMerged, pT->zName)
+          || hasSchemaConflictObject(aConflictTables, nConflictTables,
+                                     pT->zName)) ){
           continue;
         }
         /* Triggers follow their target table or view. */
