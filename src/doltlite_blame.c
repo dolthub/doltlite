@@ -993,6 +993,18 @@ static int bmConnect(sqlite3 *db, void *pAux, int argc,
   }
   if( !v->zTableName ){ sqlite3_free(v); return SQLITE_NOMEM; }
 
+  pTab = sqlite3FindTable(db, v->zTableName, "main");
+  if( pTab && IsVirtual(pTab) ){
+    if( pzErr ){
+      *pzErr = sqlite3_mprintf(
+          "virtual table '%s' is not supported by dolt_blame_%s",
+          v->zTableName, v->zTableName);
+    }
+    sqlite3_free(v->zTableName);
+    sqlite3_free(v);
+    return SQLITE_ERROR;
+  }
+
   rc = blameLoadPkColumns(db, v->zTableName,
                           &v->azPkNames, &v->azPkColl, &v->aPkColIdx, &v->nPkCols,
                           &v->intPkCid);

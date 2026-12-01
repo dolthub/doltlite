@@ -502,6 +502,10 @@ static int columnNamesLoad(
     int pk = sqlite3_column_int(pStmt, 5);
     int hidden = sqlite3_column_int(pStmt, 6);
 
+    if( hidden==1 ){
+      /* Virtual table hidden column: not a stored table column. */
+      continue;
+    }
     if( hidden==2 && !includeGen ){
       /* Virtual: absent from the record and from this name list. */
       continue;

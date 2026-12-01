@@ -468,18 +468,25 @@ static int atLoadSchemaColumns(
   ProllyCache *pCache,
   const ProllyHash *pCatalog,
   const char *zTableName,
-  DoltliteColInfo *pCols
+  DoltliteColInfo *pCols,
+  int *pbIsVtab
 ){
   SchemaEntry entry;
   int found = 0;
   sqlite3 *tmp = 0;
   int rc;
 
+  if( pbIsVtab ) *pbIsVtab = 0;
   memset(&entry, 0, sizeof(entry));
   if( prollyHashIsEmpty(pCatalog) ) return SQLITE_OK;
   rc = loadSchemaEntryFromCatalog(db, cs, pCache, pCatalog,
                                   zTableName, &entry, &found);
   if( rc==SQLITE_OK && found && entry.zSql ){
+    if( doltliteSchemaEntryIsVtab(&entry) ){
+      if( pbIsVtab ) *pbIsVtab = 1;
+      clearSchemaEntry(&entry);
+      return SQLITE_ERROR;
+    }
     rc = atOpenSchemaDb(db, &tmp);
     if( rc==SQLITE_OK ) rc = atCreateSchemaTable(tmp, &entry);
     if( rc==SQLITE_OK ) rc = doltliteGetReaderColumnNames(tmp, zTableName, pCols);
@@ -641,7 +648,7 @@ static int atMergeCommittedHeadColumns(
   rc = doltliteResolveCatalogHashForRef(db, "HEAD", &headCat);
   if( rc==SQLITE_NOTFOUND ) return SQLITE_OK;
   if( rc!=SQLITE_OK ) return rc;
-  rc = atLoadSchemaColumns(db, cs, pCache, &headCat, zTable, &head);
+  rc = atLoadSchemaColumns(db, cs, pCache, &headCat, zTable, &head, 0);
   if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
   if( rc==SQLITE_OK ) rc = atAppendMissingColumns(pCols, &head);
   doltliteFreeColInfo(&head);
@@ -665,6 +672,7 @@ int doltliteLoadHistoricalTableColumns(
   int scoped = 0;
   int skipLive = 0;
   int staged = 0;
+  int isVtab = 0;
   int has;
   int i;
   int rc;
@@ -699,7 +707,14 @@ int doltliteLoadHistoricalTableColumns(
                              &nRef, &scoped, pzErr);
   for(i=0; rc==SQLITE_OK && i<nRef && pCols->nCol<=0; i++){
     rc = atLoadSchemaColumns(
-        db, cs, pCache, &aCatalog[i], zTableName, pCols);
+        db, cs, pCache, &aCatalog[i], zTableName, pCols, &isVtab);
+    if( isVtab ){
+      if( pzErr ){
+        *pzErr = sqlite3_mprintf("virtual table '%s' is not supported by %s",
+                                 zTableName, zModule ? zModule : "");
+      }
+      return SQLITE_ERROR;
+    }
     if( rc==SQLITE_NOTFOUND ){
       if( !atTakeChunkSourceError(cs, pzErr, &rc) ) rc = SQLITE_OK;
     }else if( rc!=SQLITE_OK ){
@@ -742,9 +757,17 @@ int doltliteLoadHistoricalTableColumns(
     if( rc==SQLITE_OK ) rc = doltliteCommitQueueEnqueueParents(&q, &commit);
     if( rc==SQLITE_OK ){
       rc = atLoadSchemaColumns(
-          db, cs, pCache, &commit.catalogHash, zTableName, pCols);
+          db, cs, pCache, &commit.catalogHash, zTableName, pCols, &isVtab);
     }
     doltliteCommitClear(&commit);
+    if( isVtab ){
+      doltliteCommitQueueClear(&q);
+      if( pzErr ){
+        *pzErr = sqlite3_mprintf("virtual table '%s' is not supported by %s",
+                                 zTableName, zModule ? zModule : "");
+      }
+      return SQLITE_ERROR;
+    }
     if( rc==SQLITE_NOTFOUND ){
       if( !atTakeChunkSourceError(cs, pzErr, &rc) ) rc = SQLITE_OK;
     }else if( rc!=SQLITE_OK ){

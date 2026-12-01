@@ -157,4 +157,60 @@ ifcapable fts5 {
   }
 }
 
+# -------------------------------------------------------------------------
+# Issue #6006: dolt_dump must recognize CREATE VIRTUAL TABLE with extra
+# whitespace, newlines, or leading comments, and emit DEFENSIVE-safe
+# replayable SQL (no direct DELETE/INSERT on FTS5/RTree shadow tables).
+# -------------------------------------------------------------------------
+ifcapable fts5 {
+  reset_db
+  db eval {
+    CREATE  VIRTUAL TABLE ft_sp USING fts5(body);
+    INSERT INTO ft_sp(rowid, body) VALUES (1, 'space variant');
+
+    CREATE
+    VIRTUAL
+    TABLE ft_nl USING fts5(body);
+    INSERT INTO ft_nl(rowid, body) VALUES (2, 'newline variant');
+
+    CREATE /* comment */ VIRTUAL TABLE ft_cm USING fts5(body);
+    INSERT INTO ft_cm(rowid, body) VALUES (3, 'comment variant');
+
+    CREATE TABLE ext_src(id INTEGER PRIMARY KEY, body TEXT);
+    INSERT INTO ext_src VALUES (10, 'external row');
+    CREATE VIRTUAL TABLE ft_ext USING fts5(body, content='ext_src', content_rowid='id');
+    INSERT INTO ft_ext(ft_ext) VALUES('rebuild');
+
+    CREATE VIRTUAL TABLE rt_def USING rtree(id, minX, maxX, minY, maxY);
+    INSERT INTO rt_def VALUES (1, 0.0, 5.0, 0.0, 5.0), (2, 10.0, 20.0, 10.0, 20.0);
+
+    SELECT dolt_commit('-Am', 'defensive vtab dump');
+  }
+  foreach ref {WORKING HEAD} {
+    set path dump-defensive-$ref.sql
+    forcedelete $path
+    do_test dump-defensive-$ref.replay {
+      db one {SELECT dolt_dump('--file-name', $path, '-r', 'sql', '--ref', $ref)}
+      set fd [open $path rb]; set text [read $fd]; close $fd
+      sqlite3 out file::memory:?doltlite_engine=sqlite -uri 1
+      sqlite3_db_config out DEFENSIVE 1
+      out eval $text
+      out eval {INSERT INTO ft_sp(ft_sp) VALUES('integrity-check')}
+      out eval {INSERT INTO ft_nl(ft_nl) VALUES('integrity-check')}
+      out eval {INSERT INTO ft_cm(ft_cm) VALUES('integrity-check')}
+      out eval {INSERT INTO ft_ext(ft_ext) VALUES('integrity-check')}
+      set res [list \
+        [out eval {SELECT rowid, body FROM ft_sp WHERE ft_sp MATCH 'space'}] \
+        [out eval {SELECT rowid, body FROM ft_nl WHERE ft_nl MATCH 'newline'}] \
+        [out eval {SELECT rowid, body FROM ft_cm WHERE ft_cm MATCH 'comment'}] \
+        [out eval {SELECT rowid, body FROM ft_ext WHERE ft_ext MATCH 'external'}] \
+        [out eval {SELECT id FROM rt_def WHERE minX>=0 ORDER BY id}] \
+        [out one {PRAGMA integrity_check}]]
+      out close
+      forcedelete $path
+      set res
+    } {{1 {space variant}} {2 {newline variant}} {3 {comment variant}} {10 {external row}} {1 2} ok}
+  }
+}
+
 finish_test
