@@ -76,6 +76,8 @@ typedef struct Conn {
   int nSp;
   int aSpMark[16];
   char zOpenAs[64];
+  int defensive;
+  int noComments;
 } Conn;
 
 static Conn aC[8];
@@ -670,6 +672,149 @@ abort:
   txnAbort(c);
 }
 
+static void configureWorkerConn(Conn *c, int idx){
+  c->defensive = ((gW + idx) % 2) == 1;
+  c->noComments = ((gW + idx) % 3) == 2;
+  if( c->defensive ){
+    sqlite3_db_config(c->db, SQLITE_DBCONFIG_DEFENSIVE, 1, (int*)0);
+  }
+  if( c->noComments ){
+    sqlite3_db_config(c->db, SQLITE_DBCONFIG_ENABLE_COMMENTS, 0, (int*)0);
+  }
+}
+
+static int vtabMutateOne(Conn *c){
+  char sql[256];
+  if( rn(2)==0 ){
+    int id = 1 + rn(64);
+    int t1 = rn(6), t2 = rn(6);
+    int m = rn(4);
+    if( m==0 ){
+      snprintf(sql, sizeof(sql),
+               "INSERT OR REPLACE INTO model_fts(rowid, body) VALUES(%d, 'tok%d tok%d')",
+               id, t1, t2);
+      return ex(c, "fts_upsert", sql);
+    }else if( m==1 ){
+      snprintf(sql, sizeof(sql),
+               "UPDATE model_fts SET body='tok%d tok%d' WHERE rowid=%d",
+               t1, t2, id);
+      return ex(c, "fts_update", sql);
+    }else if( m==2 ){
+      snprintf(sql, sizeof(sql), "DELETE FROM model_fts WHERE rowid=%d", id);
+      return ex(c, "fts_delete", sql);
+    }else{
+      snprintf(sql, sizeof(sql),
+               "SELECT count(*) FROM model_fts WHERE model_fts MATCH 'tok%d'", t1);
+      return ex(c, "fts_match", sql);
+    }
+  }else{
+    int id = 1 + rn(64);
+    int x0 = rn(80), x1 = x0 + 1 + rn(20);
+    int y0 = rn(80), y1 = y0 + 1 + rn(20);
+    int m = rn(4);
+    if( m==0 ){
+      snprintf(sql, sizeof(sql),
+               "INSERT OR REPLACE INTO model_rtree(id, x0, x1, y0, y1) VALUES(%d, %d, %d, %d, %d)",
+               id, x0, x1, y0, y1);
+      return ex(c, "rtree_upsert", sql);
+    }else if( m==1 ){
+      snprintf(sql, sizeof(sql),
+               "UPDATE model_rtree SET x0=%d, x1=%d, y0=%d, y1=%d WHERE id=%d",
+               x0, x1, y0, y1, id);
+      return ex(c, "rtree_update", sql);
+    }else if( m==2 ){
+      snprintf(sql, sizeof(sql), "DELETE FROM model_rtree WHERE id=%d", id);
+      return ex(c, "rtree_delete", sql);
+    }else{
+      return ex(c, "rtree_query",
+                "SELECT count(*) FROM model_rtree WHERE x0<=50 AND x1>=10 AND y0<=50 AND y1>=10");
+    }
+  }
+}
+
+static void opVtab(Conn *c){
+  if( c->inTxn ){
+    if( vtabMutateOne(c) ) txnAbort(c);
+    return;
+  }
+  if( !sqlite3_get_autocommit(c->db) ) return;
+  if( rn(2)==0 ){
+    vtabMutateOne(c);
+    return;
+  }
+  if( ex(c, "vtab_begin", rn(2) ? "BEGIN" : "BEGIN IMMEDIATE") ) return;
+  if( vtabMutateOne(c) ) goto abort;
+  if( rn(2) ){
+    if( ex(c, "vtab_sp", "SAVEPOINT sp_vt") ) goto abort;
+    if( vtabMutateOne(c) ) goto abort;
+    if( rn(2) ){
+      if( ex(c, "vtab_rbsp", "ROLLBACK TO sp_vt") ) goto abort;
+    }
+    if( ex(c, "vtab_relsp", "RELEASE sp_vt") ) goto abort;
+  }
+  if( rn(3)==0 ){
+    ex(c, "vtab_rollback", "ROLLBACK");
+  }else if( ex(c, "vtab_commit", "COMMIT") ){
+    if( !sqlite3_get_autocommit(c->db) ) ex(c, "vtab_rollback", "ROLLBACK");
+  }
+  return;
+abort:
+  if( !sqlite3_get_autocommit(c->db) ) ex(c, "vtab_rollback", "ROLLBACK");
+}
+
+static void opWor(Conn *c){
+  static const char *azK[] = { "a", "b", "c", "d", "e", "f" };
+  char sql[256];
+  const char *k1 = azK[rn(6)];
+  int k2 = 1 + rn(16);
+  int v = rn(101) - 50;
+  int m = rn(10);
+  int rc;
+  if( m<3 ){
+    snprintf(sql, sizeof(sql),
+             "INSERT OR REPLACE INTO model_wor(k1, k2, v) VALUES('%s', %d, %d)",
+             k1, k2, v);
+    rc = ex(c, "wor_upsert", sql);
+  }else if( m<5 ){
+    snprintf(sql, sizeof(sql),
+             "UPDATE model_wor SET v=%d WHERE k1='%s' AND k2=%d",
+             v, k1, k2);
+    rc = ex(c, "wor_update", sql);
+  }else if( m==5 ){
+    snprintf(sql, sizeof(sql),
+             "DELETE FROM model_wor WHERE k1='%s' AND k2=%d",
+             k1, k2);
+    rc = ex(c, "wor_delete", sql);
+  }else if( m<8 ){
+    snprintf(sql, sizeof(sql),
+             "SELECT count(*) FROM model_wor WHERE (k1, k2) >= ('%s', %d)",
+             k1, k2);
+    rc = ex(c, "wor_rowval", sql);
+  }else if( m==8 ){
+    snprintf(sql, sizeof(sql),
+             "ALTER TABLE model_wor ADD COLUMN d TEXT DEFAULT 'def'%s",
+             (!c->noComments && rn(2)) ? " /* seam add */" : "");
+    rc = ex(c, "wor_add_col", sql);
+  }else{
+    snprintf(sql, sizeof(sql),
+             "ALTER TABLE model_wor DROP COLUMN d%s",
+             (!c->noComments && rn(2)) ? " /* seam drop */" : "");
+    rc = ex(c, "wor_drop_col", sql);
+  }
+  if( rc && c->inTxn ) txnAbort(c);
+}
+
+static void opTempShadow(Conn *c){
+  if( c->inTxn || !sqlite3_get_autocommit(c->db) ) return;
+  if( ex(c, "temp_create", "CREATE TEMP TABLE w(id INT)")==SQLITE_OK ){
+    ex(c, "temp_insert", "INSERT INTO temp.w VALUES(1),(2)");
+    ex(c, "temp_status", "SELECT count(*) FROM dolt_status");
+    ex(c, "temp_diff", "SELECT count(*) FROM dolt_diff_w('HEAD','WORKING')");
+    ex(c, "temp_hash", "SELECT dolt_hashof_table('w')");
+  }
+  ex(c, "temp_drop", "DROP TABLE IF EXISTS temp.w");
+}
+
 static void opVc(Conn *c){
   char sql[512], br[128];
   RemovedRows removed;
@@ -820,15 +965,19 @@ static void workerStep(void){
     snprintf(path, sizeof(path), "%s%s", zDb, r->zOpenAs);
     sqlite3_open(path, &r->db);
     sqlite3_busy_timeout(r->db, 10 + rn(gBusyMax));
+    configureWorkerConn(r, (int)(r-aC));
     gErr[0] = 0;
   }
-  k = rn(112);
+  k = rn(124);
   if( c->inTxn && --c->nTxnOps<=0 ){
     if( rn(4) ) txnCommit(c); else txnAbort(c);
     return;
   }
-  if( k>=106 ) opIgnored(c);
-  else if( k>=100 ) opNonlocal(c);
+  if( k>=118 ) opIgnored(c);
+  else if( k>=112 ) opNonlocal(c);
+  else if( k>=107 ) opVtab(c);
+  else if( k>=102 ) opWor(c);
+  else if( k>=100 ) opTempShadow(c);
   else if( k<30 ) opInsert(c);
   else if( k<35 ) opUpdate(c);
   else if( k<38 ) opDelete(c);
@@ -1019,6 +1168,7 @@ static void runWorker(int w, int rfd, int wfd){
       logf_("E\t%d\topen\t%s\tFATAL", sqlite3_errcode(c->db), sqlite3_errmsg(c->db));
     }
     sqlite3_busy_timeout(c->db, 10 + rn(gBusyMax));
+    configureWorkerConn(c, i);
   }
   for(ph=0; ph<nPhase; ph++){
     char ch;
@@ -1455,6 +1605,150 @@ static void checkPolicyCommits(sqlite3 *db, const char *br, StrSet *logm){
   }
 }
 
+static int schemaHas(sqlite3 *db, const char *zType, const char *zName){
+  sqlite3_stmt *st = 0;
+  int found = 0;
+  if( sqlite3_prepare_v2(db,
+        "SELECT 1 FROM main.sqlite_schema WHERE type=? AND name=?",
+        -1, &st, 0)==SQLITE_OK ){
+    sqlite3_bind_text(st, 1, zType, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, zName, -1, SQLITE_STATIC);
+    if( sqlite3_step(st)==SQLITE_ROW ) found = 1;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+static void checkVtabAndWor(sqlite3 *bd, int ph, const char *br){
+  if( schemaHas(bd, "table", "model_fts") ){
+    char *zE = 0;
+    int t;
+    if( sqlite3_exec(bd, "INSERT INTO model_fts(model_fts) VALUES('integrity-check')",
+                     0, 0, &zE)!=SQLITE_OK ){
+      viol("phase %d model_fts integrity-check %s: %s", ph, br,
+           zE ? zE : sqlite3_errmsg(bd));
+    }
+    sqlite3_free(zE);
+    for(t=0; t<6; t++){
+      char qMatch[128], qScan[128];
+      IdSet cMatch = {0}, cScan = {0};
+      snprintf(qMatch, sizeof(qMatch),
+               "SELECT count(*) FROM model_fts WHERE model_fts MATCH 'tok%d'", t);
+      snprintf(qScan, sizeof(qScan),
+               "SELECT count(*) FROM model_fts WHERE body LIKE '%%tok%d%%'", t);
+      if( readIds(bd, qMatch, &cMatch)==SQLITE_OK
+       && readIds(bd, qScan, &cScan)==SQLITE_OK ){
+        if( cMatch.n!=1 || cScan.n!=1 || cMatch.a[0]!=cScan.a[0] ){
+          viol("phase %d model_fts MATCH mismatch %s tok%d: match=%lld scan=%lld",
+               ph, br, t, cMatch.n ? cMatch.a[0] : -1, cScan.n ? cScan.a[0] : -1);
+        }
+      }
+      free(cMatch.a);
+      free(cScan.a);
+    }
+  }
+  if( schemaHas(bd, "table", "model_rtree") ){
+    IdSet cnt = {0}, rangeCnt = {0}, bad = {0};
+    readIds(bd, "SELECT count(*) FROM model_rtree", &cnt);
+    readIds(bd, "SELECT count(*) FROM model_rtree WHERE x0<=50 AND x1>=10 AND y0<=50 AND y1>=10", &rangeCnt);
+    if( readIds(bd, "SELECT count(*) FROM model_rtree WHERE x0>x1 OR y0>y1", &bad)==SQLITE_OK ){
+      if( bad.n!=1 || bad.a[0]!=0 ){
+        viol("phase %d model_rtree inverted bounds %s: %lld", ph, br, bad.n ? bad.a[0] : -1);
+      }
+    }
+    free(cnt.a);
+    free(rangeCnt.a);
+    free(bad.a);
+  }
+  if( schemaHas(bd, "table", "model_wor") ){
+    IdSet badGen = {0}, idxCnt = {0}, scanCnt = {0};
+    if( readIds(bd,
+          "SELECT count(*) FROM model_wor "
+          "WHERE gv != v * 2 OR gs != v + 1 OR (v IS NOT NULL AND (gv IS NULL OR gs IS NULL))",
+          &badGen)==SQLITE_OK ){
+      if( badGen.n!=1 || badGen.a[0]!=0 ){
+        viol("phase %d model_wor generated column mismatch %s: %lld",
+             ph, br, badGen.n ? badGen.a[0] : -1);
+      }
+    }
+    if( readIds(bd,
+          schemaHas(bd, "index", "idx_model_wor_gv")
+            ? "SELECT count(*) FROM model_wor INDEXED BY idx_model_wor_gv WHERE gv >= 0"
+            : "SELECT count(*) FROM model_wor WHERE gv >= 0",
+          &idxCnt)==SQLITE_OK
+     && readIds(bd,
+          "SELECT count(*) FROM model_wor NOT INDEXED WHERE gv >= 0",
+          &scanCnt)==SQLITE_OK ){
+      if( idxCnt.n!=1 || scanCnt.n!=1 || idxCnt.a[0]!=scanCnt.a[0] ){
+        viol("phase %d model_wor index vs scan mismatch %s: idx=%lld scan=%lld",
+             ph, br, idxCnt.n ? idxCnt.a[0] : -1, scanCnt.n ? scanCnt.a[0] : -1);
+      }
+    }
+    free(badGen.a);
+    free(idxCnt.a);
+    free(scanCnt.a);
+  }
+}
+
+static void checkBackup(int ph){
+  sqlite3 *src = 0, *dst = 0;
+  sqlite3_backup *pBak;
+  if( sqlite3_open(zDb, &src)!=SQLITE_OK ){
+    viol("phase %d backup open src: %s", ph, sqlite3_errmsg(src));
+    sqlite3_close(src);
+    return;
+  }
+  sqlite3_busy_timeout(src, 5000);
+  if( sqlite3_open(":memory:", &dst)!=SQLITE_OK ){
+    viol("phase %d backup open dst: %s", ph, sqlite3_errmsg(dst));
+    sqlite3_close(dst);
+    sqlite3_close(src);
+    return;
+  }
+  pBak = sqlite3_backup_init(dst, "main", src, "main");
+  if( !pBak ){
+    viol("phase %d backup init: %s", ph, sqlite3_errmsg(dst));
+  }else{
+    int rcStep = sqlite3_backup_step(pBak, -1);
+    int rcFin = sqlite3_backup_finish(pBak);
+    if( rcStep!=SQLITE_DONE || rcFin!=SQLITE_OK ){
+      viol("phase %d backup step=%d finish=%d: %s",
+           ph, rcStep, rcFin, sqlite3_errmsg(dst));
+    }else{
+      StrSet ic = {0};
+      readStrs(dst, "PRAGMA integrity_check", &ic);
+      if( ic.n!=1 || strcmp(ic.a[0], "ok") ){
+        viol("phase %d backup integrity_check: %s", ph, ic.n ? ic.a[0] : "(none)");
+      }
+      free(ic.a);
+      if( schemaHas(dst, "table", "model_fts") ){
+        char *zE = 0;
+        if( sqlite3_exec(dst,
+              "INSERT INTO model_fts(model_fts) VALUES('integrity-check')",
+              0, 0, &zE)!=SQLITE_OK ){
+          viol("phase %d backup model_fts integrity-check: %s", ph,
+               zE ? zE : sqlite3_errmsg(dst));
+        }
+        sqlite3_free(zE);
+      }
+      if( schemaHas(src, "table", "w") ){
+        IdSet liveCnt = {0}, bakCnt = {0};
+        if( readIds(src, "SELECT count(*) FROM w", &liveCnt)==SQLITE_OK
+         && readIds(dst, "SELECT count(*) FROM w", &bakCnt)==SQLITE_OK ){
+          if( liveCnt.n!=1 || bakCnt.n!=1 || liveCnt.a[0]!=bakCnt.a[0] ){
+            viol("phase %d backup count(w) mismatch: live=%lld backup=%lld",
+                 ph, liveCnt.n ? liveCnt.a[0] : -1, bakCnt.n ? bakCnt.a[0] : -1);
+          }
+        }
+        free(liveCnt.a);
+        free(bakCnt.a);
+      }
+    }
+  }
+  sqlite3_close(dst);
+  sqlite3_close(src);
+}
+
 static void checkModel(int ph){
   sqlite3 *db = 0;
   StrSet branches = {0}, tags = {0}, logm = {0};
@@ -1499,6 +1793,7 @@ static void checkModel(int ph){
       readStrs(bd, "PRAGMA integrity_check", &ic);
       if( ic.n!=1 || strcmp(ic.a[0], "ok") ) viol("phase %d integrity_check %s: %s", ph, br, ic.n ? ic.a[0] : "(none)");
     }
+    checkVtabAndWor(bd, ph, br);
     sqlite3_close(bd);
     /* phantom rows */
     for(j=0;j<ws.n;j++){
@@ -1543,6 +1838,7 @@ static void checkModel(int ph){
       }
     }
   }
+  checkBackup(ph);
   printf("  verified rows=%d (excused %d) commits=%d (excused %d) headrows=%d (excused %d)\n", stRow, stRowEx, stCm, stCmEx, stHead, stHeadEx);
   stRow=stRowEx=stCm=stCmEx=stHead=stHeadEx=0;
   if( nKnownParked ) printf("  known: %d CORRUPT errors on connections parked on a deleted branch\n", nKnownParked);
@@ -1573,6 +1869,18 @@ static void buildDb(void){
   if( rc ){ fprintf(stderr, "build failed: %s\n", zE); exit(2); }
   rc = sqlite3_exec(db,
     "INSERT INTO w VALUES(1,'a'),(2,'b'),(3,'c');"
+    "CREATE VIRTUAL TABLE model_fts USING fts5(body);"
+    "CREATE VIRTUAL TABLE model_rtree USING rtree(id, x0, x1, y0, y1);"
+    "INSERT INTO model_fts(rowid, body) VALUES(1,'tok0 tok1'),(2,'tok1 tok2');"
+    "INSERT INTO model_rtree(id, x0, x1, y0, y1) VALUES(1,0,10,0,10),(2,20,30,20,30);"
+    "CREATE TABLE /* seam comment */ model_wor("
+      "k1 TEXT, k2 INT, v INT, "
+      "gv INT GENERATED ALWAYS AS (v * 2) VIRTUAL, "
+      "gs INT GENERATED ALWAYS AS (v + 1) STORED, "
+      "PRIMARY KEY(k1, k2)"
+    ") WITHOUT ROWID;"
+    "CREATE INDEX /* seam idx comment */ idx_model_wor_gv ON model_wor(gv);"
+    "INSERT INTO model_wor(k1, k2, v) VALUES('a',1,10),('b',2,20);"
     "SELECT dolt_commit('-Am','init');"
     "INSERT INTO w VALUES(4,'d');"
     "SELECT dolt_commit('-am','base1');"
