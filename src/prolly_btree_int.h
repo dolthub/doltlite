@@ -852,6 +852,9 @@ void btreeBumpLocalDataVersion(Btree*);
 void btreeBumpExternalDataVersion(Btree*);
 int btreeRefreshFromDisk(Btree*);
 int btreeRefreshSharedWorkingState(Btree*);
+void btreeMaybeResetPeerSchema(Btree*, const ProllyHash*, const ProllyHash*,
+                               int);
+int btreeIsMainSchemaVtabCursor(sqlite3*, struct VdbeCursor*);
 int btreeReadResult(Btree*, int);
 int btreeReloadBranchWorkingStateInto(Btree*, int, ProllyHash*);
 int doltliteBtreeHydrateDeferred(Btree*);
