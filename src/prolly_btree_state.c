@@ -779,6 +779,22 @@ int btreeReadResult(Btree *p, int rc){
   return !found ? SQLITE_BUSY_SNAPSHOT : rc;
 }
 
+static int btreeHasConnectedVtab(Btree *p){
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+  Schema *pSchema = p ? (Schema*)p->pSchema : 0;
+  HashElem *pElem;
+  if( !pSchema ) return 0;
+  for(pElem=sqliteHashFirst(&pSchema->tblHash);
+      pElem; pElem=sqliteHashNext(pElem)){
+    Table *pTab = (Table*)sqliteHashData(pElem);
+    if( pTab && IsVirtual(pTab) && pTab->u.vtab.p!=0 ) return 1;
+  }
+#else
+  (void)p;
+#endif
+  return 0;
+}
+
 void btreeMaybeResetPeerSchema(
   Btree *p,
   const ProllyHash *pOldHead,
@@ -788,6 +804,7 @@ void btreeMaybeResetPeerSchema(
   int bHeadMoved;
   int bCatChanged;
   if( !p || !p->db || p->db->init.busy ) return;
+  if( !btreeHasConnectedVtab(p) ) return;
   bHeadMoved = pOldHead && !prollyHashIsEmpty(pOldHead)
             && prollyHashCompare(pOldHead, &p->headCommit)!=0;
   bCatChanged = pOldCat && !prollyHashIsEmpty(pOldCat)
