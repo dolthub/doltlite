@@ -3022,6 +3022,23 @@ memsubsys1 memsubsys1-4.5 class=intentional
 # writable_schema is not reparsed and the "unrecognized token" error
 # stock raises from VACUUM's schema replay never happens.
 
+# ── mjournal ──
+# A transaction spanning two file databases is expected to open a
+# super-journal (*mj* file, observed via a testvfs xOpen hook). doltlite
+# commits each chunk store through its internal WAL and never uses the
+# super-journal protocol, so no *mj* file is opened.
+mjournal mjournal-2.1 class=intentional  # A transaction spanning two file databases is expected to open a super-journal (*mj* file, observed via a testvfs xOpen hook). doltlite commits each chunk store through its internal WAL and never uses the super-journal protocol, so no *mj* file is opened.
+# The stale-journal cases save test.db-journal mid-transaction and replay
+# it later. doltlite has no rollback journal, so neither copy has a source.
+mjournal mjournal-5.1.0 class=intentional  # copies test.db-journal mid-transaction; doltlite never creates a rollback journal
+mjournal mjournal-5.1.1 class=intentional  # replays the saved rollback journal, which was never created
+mjournal mjournal-5.2.0 class=intentional  # copies test.db-journal mid-transaction; doltlite never creates a rollback journal
+mjournal mjournal-5.2.1 class=intentional  # replays the saved rollback journal, which was never created
+mjournal mjournal-5.3.0 class=intentional  # copies test.db-journal mid-transaction; doltlite never creates a rollback journal
+mjournal mjournal-5.3.1 class=intentional  # replays the saved rollback journal, which was never created
+mjournal mjournal-5.4.0 class=intentional  # copies test.db-journal mid-transaction; doltlite never creates a rollback journal
+mjournal mjournal-5.4.1 class=intentional  # replays the saved rollback journal, which was never created
+
 # ── mutex1 ──
 # The per-mode mutex inventory differs from stock in all three
 # threading modes: the chunk store allocates and enters a recursive

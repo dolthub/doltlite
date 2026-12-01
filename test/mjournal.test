@@ -377,6 +377,7 @@ foreach {tn jmode excl} {
 # checksum means the journal is stale and is ignored, while an invalid
 # checksum means the journal is rolled back.
 #
+if {!$sqlite_options(doltlite)} {
 reset_db
 do_test 6.0 {
   db eval {
@@ -431,6 +432,7 @@ foreach {tn cksum bStale} [list \
     db eval {UPDATE t1 SET val='COMMITTED'||hex(zeroblob(750))}
     db close
   }
+}
 }
 
 finish_test
