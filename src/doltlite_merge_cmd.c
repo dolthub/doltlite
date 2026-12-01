@@ -80,12 +80,9 @@ static const char *mergeVirtualOwner(
   int i;
   if( !zName ) return 0;
   for(i=0; i<nSchema; i++){
-    Table *pTab;
     if( !mergeSchemaIsVirtual(&aSchema[i]) || !aSchema[i].zName ) continue;
     if( strcmp(aSchema[i].zName, zName)==0 ) return zName;
-    pTab = sqlite3FindTable(db, aSchema[i].zName, "main");
-    if( pTab && IsVirtual(pTab)
-     && sqlite3IsShadowTableOf(db, pTab, zName) ){
+    if( doltliteVtabShadowNameMatch(db, &aSchema[i], zName) ){
       return aSchema[i].zName;
     }
   }
@@ -1478,9 +1475,9 @@ static int mergeRefInstallMergedCatalog(
   *pnReindex = 0;
   if( rc!=SQLITE_OK ) goto install_sql_done;
 
-  /* Rebuild derived vtab shadows from merged %_base while the catalog
-  ** is live. Populated only on otherwise conflict-free merges. */
-  if( *pnRebuildVtabs>0 && nMergeConflicts==0 ){
+  /* Rebuild derived vtab shadows from merged content while the catalog
+  ** is live, including rebuildable vtabs alongside unrelated conflicts. */
+  if( *pnRebuildVtabs>0 ){
     rc = doltliteRebuildVirtualTables(
         db, *pazRebuildVtabs, *pnRebuildVtabs);
   }
@@ -1517,6 +1514,8 @@ install_sql_done:
     return rc;
   }
 
+  rc = sqlite3VtabSync(db, db->pVcCommand);
+  if( rc!=SQLITE_OK ) return rc;
   rc = doltliteFlushCatalogToHash(db, pWorkingCat);
   if( rc==SQLITE_OK ){
     *pMergedCat = *pWorkingCat;
@@ -2199,31 +2198,6 @@ int doltliteMergeRef(
     bHaveSaved = 0;
     doltliteFreeCatalog(aLocal, nLocal);
     return SQLITE_ERROR;
-  }
-
-  if( !noCommit ){
-    ProllyHash trackedBase = mergedCatHash;
-    ProllyHash ignoredOut;
-    char *zSplitErr = 0;
-    rc = sqlite3VtabSync(db, context->pVdbe);
-    if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &workingCatHash);
-    if( rc==SQLITE_OK ){
-      mergedCatHash = workingCatHash;
-      if( !prollyHashIsEmpty(&ignoredCatHash) ){
-        rc = mergeSplitWorkingCatalog(db, &ignoredCatHash, &trackedBase, 1,
-                                      &mergedCatHash, &ignoredOut, &zSplitErr);
-      }
-    }
-    sqlite3_free(zSplitErr);
-    if( rc==SQLITE_OK && nLocal>0 ){
-      rc = mergeCopyLocalTables(db, &trackedBase, &mergedCatHash,
-                                aLocal, nLocal, &mergedCatHash, &zOwnedErr);
-    }
-    if( rc==SQLITE_OK ) rc = doltliteSwitchCatalog(db, &workingCatHash);
-    if( rc!=SQLITE_OK ){
-      bRestoreOnFail = 1;
-      goto merge_fail;
-    }
   }
 
   rc = doltliteSetSessionStaged(db, &mergedCatHash);

@@ -641,6 +641,7 @@ int tryResolveSchemaDivergence(
 
 int mergeAppendReindexName(char ***paz, int *pn, const char *zName);
 int mergeFilterDerivedShadowConflicts(sqlite3 *db,
+    struct TableEntry *aMerged, int nMerged,
     MergeConflictTable *aConflictTables, int *pnConflictTables,
     int *pTotalConflicts, char ***pazRebuild, int *pnRebuild,
     char **pzRefuse);
@@ -648,6 +649,8 @@ int mergeScheduleChangedDerivedShadows(sqlite3 *db,
     struct TableEntry *aAnc, int nAnc,
     struct TableEntry *aOurs, int nOurs,
     struct TableEntry *aTheirs, int nTheirs,
+    struct TableEntry *aMerged, int nMerged,
+    const MergeConflictTable *aConflictTables, int nConflictTables,
     char ***pazRebuild, int *pnRebuild, char **pzRefuse);
 
 int mergeCatalogPass1(

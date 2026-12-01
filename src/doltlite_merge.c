@@ -1150,6 +1150,8 @@ int doltliteMergeCatalogs(
 
   assert( db!=0 && ancestor!=0 && ours!=0 && theirs!=0 && pMergedHash!=0 );
   if( sqlite3FaultSim(963) ) return SQLITE_NOMEM;
+  rc = doltlitePrimeSchemaCache(db);
+  if( rc!=SQLITE_OK ) return rc;
   rc = loadMergeCatalogs(db, ancestor, ours, theirs,
                          &aAnc, &nAnc, &iNextAnc,
                          &aOurs, &nOurs, &iNextOurs,
@@ -1283,7 +1285,7 @@ int doltliteMergeCatalogs(
 
   if( rc==SQLITE_OK && nConflictTables>0 && pazRebuildVtabs ){
     char *zRefuse = 0;
-    rc = mergeFilterDerivedShadowConflicts(db,
+    rc = mergeFilterDerivedShadowConflicts(db, aMerged, nMerged,
         aConflictTables, &nConflictTables, &totalConflicts,
         pazRebuildVtabs, pnRebuildVtabs, &zRefuse);
     if( rc==SQLITE_OK && zRefuse ){
@@ -1298,10 +1300,11 @@ int doltliteMergeCatalogs(
   }
   if( rc!=SQLITE_OK ) goto merge_cleanup;
 
-  if( totalConflicts==0 && pazRebuildVtabs ){
+  if( pazRebuildVtabs ){
     char *zRefuse = 0;
     rc = mergeScheduleChangedDerivedShadows(db,
         aAnc, nAnc, aOurs, nOurs, aTheirs, nTheirs,
+        aMerged, nMerged, aConflictTables, nConflictTables,
         pazRebuildVtabs, pnRebuildVtabs, &zRefuse);
     if( rc==SQLITE_OK && zRefuse ){
       if( pzErrMsg ){

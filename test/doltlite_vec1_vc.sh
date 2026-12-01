@@ -543,6 +543,52 @@ check "vec1_meta_columns_auto_merge" "0
 8001
 ok" "$result"
 
+scenario "uncompressed vec1 non-conflicting dual shadow edits are refused"
+newdb
+run_sql "CREATE VIRTUAL TABLE t USING vec1(vector);
+INSERT INTO t(rowid, vector) VALUES
+  (1, $V1), (2, $V1), (3, $V1), (4, $V1),
+  (5, $V4), (6, $V4), (7, $V4), (8, $V4);
+CREATE TABLE m(id INTEGER PRIMARY KEY, v BLOB);
+INSERT INTO m SELECT 1, vec1_train(vector, '{nbucket: 2, distance: \"l2\"}') FROM t_base;
+INSERT INTO t(cmd, arg) VALUES ('rebuild', (SELECT v FROM m));
+SELECT dolt_commit('-Am','trained uncompressed');
+SELECT dolt_checkout('-b','left');
+INSERT INTO t(rowid, vector) VALUES (10, $V1);
+SELECT dolt_commit('-am','left');
+SELECT dolt_checkout('main'); SELECT dolt_checkout('-b','right');
+INSERT INTO t(rowid, vector) VALUES (20, $V4);
+SELECT dolt_commit('-am','right');" "$DB" > /dev/null
+# Uncompressed trained vec1 touches different buckets (0 conflicts) and must refuse
+# rather than silently committing a row-merged index.
+result=$(run_sql "SELECT dolt_checkout('left'); SELECT dolt_merge('right');" "$DB")
+case "$result" in
+  *"cannot be rebuilt"*) PASS=$((PASS+1));;
+  *) note_fail "vec1_uncompressed_no_silent_merge" "expected refusal, got: $result";;
+esac
+
+scenario "eligibility checks merged catalog when theirs removes stored model"
+newdb
+gen600 "$TDIR/w600m.sql"
+run_sql "CREATE VIRTUAL TABLE t USING vec1(vector);
+.read $TDIR/w600m.sql
+$PQ_BUILD
+SELECT dolt_commit('-Am','built');
+SELECT dolt_checkout('-b','left');
+INSERT INTO t(rowid, vector) VALUES (7001, x'0000803f0000803f0000803f0000803f0000803f0000803f0000803f0000803f');
+SELECT dolt_commit('-am','left keeps model');
+SELECT dolt_checkout('main'); SELECT dolt_checkout('-b','right');
+INSERT INTO t(rowid, vector) VALUES (8001, x'0000803f0000803f0000803f0000803f0000803f0000803f0000803f0000803f');
+.dbconfig defensive off
+DELETE FROM t_model WHERE id=1;
+SELECT dolt_commit('-am','right removes model');" "$DB" > /dev/null
+# ours (left) still has t_model id=1, but merged catalog lacks it -> must NOT auto-merge.
+result=$(run_sql "SELECT dolt_checkout('left'); SELECT dolt_merge('right');" "$DB")
+case "$result" in
+  *"cannot be rebuilt"*|*"conflict"*) PASS=$((PASS+1));;
+  *) note_fail "vec1_theirs_missing_model_not_auto_merged" "expected refusal or conflict, got: $result";;
+esac
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"
 if [ $FAIL -gt 0 ]; then
