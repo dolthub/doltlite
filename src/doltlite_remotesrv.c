@@ -40,6 +40,7 @@ extern char **environ;
 #define SERVER_WORKERS 4
 #define SERVER_QUEUE_SIZE 16
 #define SERVER_PENDING_MAX 64
+#define SERVER_LISTEN_BACKLOG 128
 #define SERVER_DEFAULT_TIMEOUT_MS 30000
 #define SERVER_HEADER_TIMEOUT_MS 2000
 #define SERVER_DB_CACHE_MAX 32
@@ -1910,7 +1911,7 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
     serverCleanup(pSrv);
     return SQLITE_ERROR;
   }
-  if( listen(pSrv->listenFd, 5) < 0 ){
+  if( listen(pSrv->listenFd, SERVER_LISTEN_BACKLOG) < 0 ){
     serverCleanup(pSrv);
     return SQLITE_ERROR;
   }
@@ -2241,11 +2242,14 @@ static void serverLoop(DoltliteServer *pSrv){
     if( nReady<0 ) continue;
 
     if( (aPoll[0].revents & POLLIN)!=0 ){
-      clientFd = (int)accept(pSrv->listenFd, 0, 0);
-      if( clientFd>=0
-       && pendingAdd(pSrv, aPending, &nPending, clientFd)==0
-       && pendingIngest(pSrv, &aPending[nPending-1]) ){
-        nPending--;
+      int nAccept;
+      for(nAccept=0; nAccept<SERVER_PENDING_MAX; nAccept++){
+        clientFd = (int)accept(pSrv->listenFd, 0, 0);
+        if( clientFd<0 ) break;
+        if( pendingAdd(pSrv, aPending, &nPending, clientFd)==0
+         && pendingIngest(pSrv, &aPending[nPending-1]) ){
+          nPending--;
+        }
       }
     }
 

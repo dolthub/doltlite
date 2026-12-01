@@ -135,6 +135,7 @@ import concurrent.futures
 import socket
 import ssl
 import sys
+import time
 
 port = int(sys.argv[1])
 cafile = sys.argv[2]
@@ -144,8 +145,12 @@ ctx = ssl.create_default_context(cafile=cafile)
 if hasattr(ssl, "TLSVersion"):
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 
+connect_secs = []
+
 def open_conn(_):
+    start = time.monotonic()
     raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+    connect_secs.append(time.monotonic() - start)
     tls = ctx.wrap_socket(raw, server_hostname="localhost")
     return tls
 
@@ -154,6 +159,9 @@ try:
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_conns) as ex:
         conns = list(ex.map(open_conn, range(n_conns)))
     assert len(conns) == n_conns, f"expected {n_conns} TLS connections, got {len(conns)}"
+    # A loopback connect is instant unless the listen queue overflowed and the
+    # kernel made the client retry, which takes at least a second.
+    assert max(connect_secs) < 0.9, f"a TCP connect waited {max(connect_secs):.2f}s for the listen queue"
     for tls in conns:
         tls.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         resp = tls.recv(256)
