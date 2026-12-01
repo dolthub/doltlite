@@ -243,6 +243,48 @@ static int amSchemasTracked(
   return rc;
 }
 
+static int amSchemaHasVtabName(
+  const SchemaEntry *aSchema,
+  int nSchema,
+  const char *zName
+){
+  int i;
+  for(i=0; zName && i<nSchema; i++){
+    if( doltliteSchemaEntryIsVtab(&aSchema[i])
+     && sqlite3_stricmp(aSchema[i].zName, zName)==0 ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int amIsShadowOfTrackedVtab(
+  sqlite3 *db,
+  const SchemaEntry *aWorkSchema,
+  int nWorkSchema,
+  const SchemaEntry *aOldSchema,
+  int nOldSchema,
+  const SchemaEntry *aHeadSchema,
+  int nHeadSchema,
+  const AddNameIndex *pHeadIdx,
+  const AddNameIndex *pStagedIdx,
+  const char *zShadow
+){
+  int i;
+  for(i=0; zShadow && i<nWorkSchema; i++){
+    const char *zVtab;
+    if( !doltliteVtabShadowNameMatch(db, &aWorkSchema[i], zShadow) ) continue;
+    zVtab = aWorkSchema[i].zName;
+    if( amSchemaHasVtabName(aOldSchema, nOldSchema, zVtab)
+     || amSchemaHasVtabName(aHeadSchema, nHeadSchema, zVtab)
+     || addNameIndexFind(pHeadIdx, zVtab)
+     || addNameIndexFind(pStagedIdx, zVtab) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int doltliteCommitStageModifiedOnly(
   sqlite3 *db,
   sqlite3_context *context,
@@ -291,7 +333,8 @@ static int doltliteCommitStageModifiedOnly(
     workingHash = pBranch->working;
     rc = SQLITE_OK;
   }else{
-    rc = doltliteFlushCatalogToHash(db, &workingHash);
+    rc = sqlite3VtabSync(db, db->pVcCommand);
+    if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &workingHash);
   }
   if( rc!=SQLITE_OK ){
     doltliteVcResultErrorCode(context, sqlite3_context_db_handle(context),
@@ -347,6 +390,33 @@ static int doltliteCommitStageModifiedOnly(
     return rc;
   }
 
+  {
+    const ProllyHash *pOldSrcHash =
+        !prollyHashIsEmpty(&stagedHash) ? &stagedHash : &headCatHash;
+    int i2;
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingHash,
+                               &aWorkSchema, &nWorkSchema);
+    if( rc==SQLITE_OK && !prollyHashIsEmpty(pOldSrcHash) ){
+      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pOldSrcHash,
+                                 &aOldSchema, &nOldSchema);
+    }
+    if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash)
+     && prollyHashCompare(&headCatHash, pOldSrcHash)!=0 ){
+      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &headCatHash,
+                                 &aHeadSchema, &nHeadSchema);
+    }
+    if( rc!=SQLITE_OK ){
+      doltliteVcResultErrorCode(context, db, "failed to load schema for staging", rc);
+      FREE_ADD_MODIFIED_CATALOGS();
+      return rc;
+    }
+    for(i2=0; i2<nOldSchema; i2++){
+      if( aOldSchema[i2].iRootpage>1 ){
+        aOldSchema[i2].iRootpage += stagedOffset;
+      }
+    }
+  }
+
   nStagedAlloc = nStaged + nWorking + 1;
   if( nStagedAlloc>0 ){
     struct TableEntry *aNewStaged = sqlite3_realloc(
@@ -377,7 +447,9 @@ static int doltliteCommitStageModifiedOnly(
 
   /* Master rows that follow WORKING: tables overlaid from working and
   ** staged deletions. Rename-kept and staged-only keep prior rows. */
-  azTouched = sqlite3_malloc((nWorking+nHead+1)*(int)sizeof(char*));
+  azTouched = sqlite3_malloc(
+      (nWorking + nHead + nStaged + nOldSchema + nHeadSchema + 1)
+      * (int)sizeof(char*));
   if( !azTouched ){
     sqlite3_result_error_nomem(context);
     FREE_ADD_MODIFIED_CATALOGS();
@@ -390,10 +462,19 @@ static int doltliteCommitStageModifiedOnly(
     char *zDup;
     struct TableEntry *pStaged;
     if( aWorking[j].iTable==1 ) continue;
-    /* As in Dolt, -a covers every tracked table: one in HEAD, or one
-    ** already staged as new. */
+    /* As in Dolt, -a covers every tracked table: one in HEAD, one already
+    ** staged as new, or any working shadow table of a tracked virtual table
+    ** (including module swaps or expanded shadow sets). */
     if( !addNameIndexFind(&headIdx, zName)
-     && !addNameIndexFind(&stagedIdx, zName) ) continue;
+     && !addNameIndexFind(&stagedIdx, zName)
+     && !amSchemaHasVtabName(aOldSchema, nOldSchema, zName)
+     && !amSchemaHasVtabName(aHeadSchema, nHeadSchema, zName)
+     && !amIsShadowOfTrackedVtab(db, aWorkSchema, nWorkSchema,
+                                 aOldSchema, nOldSchema,
+                                 aHeadSchema, nHeadSchema,
+                                 &headIdx, &stagedIdx, zName) ){
+      continue;
+    }
 
     azTouched[nTouched++] = zName;
     pStaged = addNameIndexFind(&stagedIdx, zName);
@@ -449,6 +530,34 @@ static int doltliteCommitStageModifiedOnly(
       if( j2>=0 && j2<nStaged ) aRemoveStaged[j2] = 1;
     }
   }
+  /* Also remove staged-only entries that were superseded in WORKING by a
+  ** vtab kind change or a vtab module/shadow-set change. */
+  for(k=0; k<nStaged; k++){
+    const char *zName = aStaged[k].zName;
+    int i2;
+    if( aRemoveStaged[k] || aStaged[k].iTable<=1 || !zName ) continue;
+    if( addNameIndexFind(&workingIdx, zName) ) continue;
+    for(i2=0; i2<nWorkSchema; i2++){
+      if( doltliteSchemaEntryIsVtab(&aWorkSchema[i2])
+       && sqlite3_stricmp(aWorkSchema[i2].zName, zName)==0 ){
+        aRemoveStaged[k] = 1;
+        azTouched[nTouched++] = aWorkSchema[i2].zName;
+        break;
+      }
+    }
+    if( aRemoveStaged[k] ) continue;
+    for(i2=0; i2<nOldSchema; i2++){
+      if( doltliteVtabShadowNameMatch(db, &aOldSchema[i2], zName)
+       && findSchemaEntry(aWorkSchema, nWorkSchema, aOldSchema[i2].zName) ){
+        SchemaEntry *pOldRow = findSchemaEntry(aOldSchema, nOldSchema, zName);
+        aRemoveStaged[k] = 1;
+        if( pOldRow && pOldRow->zName ){
+          azTouched[nTouched++] = pOldRow->zName;
+        }
+        break;
+      }
+    }
+  }
   for(k=0; k<nStaged; ){
     if( aRemoveStaged[k] ){
       sqlite3_free(aStaged[k].zName);
@@ -469,32 +578,7 @@ static int doltliteCommitStageModifiedOnly(
   ** theirs, deleted tables drop them. Parents resolve through each catalog's
   ** own schema rows. */
   {
-    const ProllyHash *pOldSrcHash =
-        !prollyHashIsEmpty(&stagedHash) ? &stagedHash : &headCatHash;
     int i2, k2, nAppend = 0;
-
-    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingHash,
-                               &aWorkSchema, &nWorkSchema);
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(pOldSrcHash) ){
-      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pOldSrcHash,
-                                 &aOldSchema, &nOldSchema);
-    }
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash)
-     && prollyHashCompare(&headCatHash, pOldSrcHash)!=0 ){
-      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &headCatHash,
-                                 &aHeadSchema, &nHeadSchema);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteVcResultErrorCode(context, db, "failed to load schema for staging", rc);
-      FREE_ADD_MODIFIED_CATALOGS();
-      return rc;
-    }
-
-    for(i2=0; i2<nOldSchema; i2++){
-      if( aOldSchema[i2].iRootpage>1 ){
-        aOldSchema[i2].iRootpage += stagedOffset;
-      }
-    }
 
     for(k2=0; k2<nStaged; ){
       const char *zParent = 0;
@@ -565,18 +649,6 @@ static int doltliteCommitStageModifiedOnly(
     }
 
     {
-      int nVtabExtra = nOldSchema + nHeadSchema;
-      if( nVtabExtra>0 ){
-        const char **azGrown = sqlite3_realloc(
-            (void*)azTouched,
-            (nWorking + nHead + nVtabExtra + 1) * (int)sizeof(char*));
-        if( !azGrown ){
-          sqlite3_result_error_nomem(context);
-          FREE_ADD_MODIFIED_CATALOGS();
-          return SQLITE_NOMEM;
-        }
-        azTouched = azGrown;
-      }
       for(i2=0; i2<nOldSchema+nHeadSchema; i2++){
         const SchemaEntry *pRow = i2<nOldSchema
             ? &aOldSchema[i2] : &aHeadSchema[i2-nOldSchema];
