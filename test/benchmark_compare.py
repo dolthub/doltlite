@@ -684,13 +684,6 @@ def main(argv=None):
     parser.add_argument("--aggregate-ratio", type=float, default=1.15)
     parser.add_argument("--min-delta-us", type=int, default=5000)
     parser.add_argument(
-        "--suite-individual",
-        action="append",
-        default=[],
-        metavar="SUITE=RATIO:MIN_DELTA_US",
-        help="Override the individual gate for one suite; may be repeated",
-    )
-    parser.add_argument(
         "--attempt-history",
         action="append",
         default=[],
@@ -743,23 +736,11 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    individual_overrides = {}
-    try:
-        for spec in args.suite_individual:
-            suite, value = spec.split("=", 1)
-            ratio, delta = value.split(":", 1)
-            individual_overrides[suite] = (float(ratio), int(delta))
-    except ValueError:
-        parser.error(
-            "--suite-individual must be SUITE=RATIO:MIN_DELTA_US"
-        )
-
     analysis = analyze(
         results,
         args.individual_ratio,
         args.aggregate_ratio,
         args.min_delta_us,
-        individual_overrides,
     )
     if attempt_histories:
         try:
@@ -779,9 +760,8 @@ def main(argv=None):
         args.individual_ratio,
         args.aggregate_ratio,
         args.min_delta_us,
-        individual_overrides,
-        attempt_histories,
-        remote,
+        attempt_histories=attempt_histories,
+        remote=remote,
     )
     pathlib.Path(args.output).write_text(report, encoding="utf-8")
     print(report, end="")
