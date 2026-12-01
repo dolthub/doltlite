@@ -232,14 +232,12 @@ int doltliteCheckoutDot(
 ){
   DotName *aName = 0;
   char **azPrimary = 0;
-  char **azFallback = 0;
   ProllyHash staged;
   ProllyHash head;
   ProllyHash commit;
   ProllyHash commitCat;
   int nName = 0;
   int nPrimary = 0;
-  int nFallback = 0;
   int rc;
 
   memset(&staged, 0, sizeof(staged));
@@ -283,21 +281,29 @@ int doltliteCheckoutDot(
                   pzMissing);
     }
   }else if( rc==SQLITE_OK ){
-    rc = dotFill(aName, nName, DOT_PRIMARY, 0, &azPrimary, &nPrimary);
+    int i;
+    int headOnlySchemas = 0;
+    for(i=0; i<nName; i++){
+      if( sqlite3_stricmp(aName[i].z, "dolt_schemas")==0
+       && (aName[i].bits & DOT_PRIMARY)==0
+       && (aName[i].bits & DOT_OTHER)!=0 ){
+        aName[i].bits = 0;
+        headOnlySchemas = 1;
+        break;
+      }
+    }
+    rc = dotFill(aName, nName, DOT_PRIMARY|DOT_OTHER, 0,
+                 &azPrimary, &nPrimary);
     if( rc==SQLITE_OK ){
       rc = dotRun(db, context, 0, azPrimary, nPrimary, 0, 0, pzMissing);
     }
-    if( rc==SQLITE_OK ){
-      rc = dotFill(aName, nName, DOT_OTHER, DOT_PRIMARY,
-                   &azFallback, &nFallback);
-    }
-    if( rc==SQLITE_OK ){
-      rc = dotRun(db, context, 0, azFallback, nFallback, 1, 0, pzMissing);
+    if( rc==SQLITE_OK && headOnlySchemas ){
+      char *zSchemas = "dolt_schemas";
+      rc = dotRun(db, context, 0, &zSchemas, 1, 1, 0, pzMissing);
     }
   }
 
   sqlite3_free(azPrimary);
-  sqlite3_free(azFallback);
   dotFreeNames(aName, nName);
   return rc;
 }
@@ -362,41 +368,31 @@ static int keepTableDependents(
   return SQLITE_OK;
 }
 
-static int dotAdvanceTok(const char **pp, int prevLen, int *pType){
-  int n;
-  *pp += prevLen;
-  while( (n = (int)sqlite3GetToken((const u8*)*pp, pType))>0
-      && (*pType==TK_SPACE || *pType==TK_COMMENT) ){
-    *pp += n;
-  }
-  return n;
-}
-
 /* Stored index, view, and trigger DDL omits the schema qualifier. Without
 ** main., a TEMP table with the same name causes SQLite to bind the object
 ** into temp instead of main. */
 char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok){
   const char *p = zSql, *q;
-  int tt = 0, n = dotAdvanceTok(&p, 0, &tt);
+  int tt = 0, n = doltliteAdvanceSqlToken(&p, 0, &tt);
   if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
-  n = dotAdvanceTok(&p, n, &tt);
+  n = doltliteAdvanceSqlToken(&p, n, &tt);
   if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
-    n = dotAdvanceTok(&p, n, &tt);
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
   }else if( (wantTok==TK_TRIGGER || wantTok==TK_VIEW) && tt==TK_TEMP ){
     return sqlite3_mprintf("%s", zSql);
   }
   if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
-  n = dotAdvanceTok(&p, n, &tt);
+  n = doltliteAdvanceSqlToken(&p, n, &tt);
   if( tt==TK_IF ){
-    n = dotAdvanceTok(&p, n, &tt);
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
     if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
-    n = dotAdvanceTok(&p, n, &tt);
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
     if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
-    n = dotAdvanceTok(&p, n, &tt);
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
   }
   if( n<=0 ) return sqlite3_mprintf("%s", zSql);
   q = p;
-  if( dotAdvanceTok(&q, n, &tt)>0 && tt==TK_DOT ){
+  if( doltliteAdvanceSqlToken(&q, n, &tt)>0 && tt==TK_DOT ){
     return sqlite3_mprintf("%s", zSql);
   }
   return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
@@ -456,7 +452,7 @@ int doltliteResumeForeignKeys(sqlite3 *db, int wasOn, int rc){
 }
 
 int doltliteCheckoutSqlIsVtab(const char *zSql){
-  return zSql && sqlite3_strnicmp(zSql, "CREATE VIRTUAL", 14)==0;
+  return doltliteSchemaSqlIsVirtualTable(zSql);
 }
 
 static int refuseShadowInCatalog(
@@ -634,7 +630,7 @@ int doltliteCheckoutRebuildTable(
   if( bView ) hasCurrent = 1;
   if( hasCurrent ){
     char *zDrop;
-    if( zSourceSql && !bView ){
+    if( zSourceSql && !bView && !doltliteCheckoutSqlIsVtab(zSourceSql) ){
       rc = keepTableDependents(db, zName, &kept);
       if( rc!=SQLITE_OK ) return rc;
     }
@@ -651,6 +647,29 @@ int doltliteCheckoutRebuildTable(
     if( rc==SQLITE_OK ) rc = restoreTableDependents(db, zName, &kept);
   }
   keptClear(&kept);
+  return rc;
+}
+
+int doltliteCheckoutDropSchemas(sqlite3 *db, sqlite3_context *context){
+  int rc = doltliteDropViewsAndTriggers(db);
+  if( rc!=SQLITE_OK ){
+    const char *zMsg = sqlite3_errmsg(db);
+    if( zMsg && zMsg[0] ) sqlite3_result_error(context, zMsg, -1);
+  }
+  return rc;
+}
+
+int doltliteCheckoutRestoreSchemas(
+  sqlite3 *db,
+  sqlite3_context *context,
+  SchemaEntry *aSourceSchema,
+  int nSourceSchema
+){
+  int rc = doltliteRestoreViewsAndTriggers(db, aSourceSchema, nSourceSchema);
+  if( rc!=SQLITE_OK ){
+    const char *zMsg = sqlite3_errmsg(db);
+    if( zMsg && zMsg[0] ) sqlite3_result_error(context, zMsg, -1);
+  }
   return rc;
 }
 

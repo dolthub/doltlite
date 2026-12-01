@@ -1077,7 +1077,7 @@ static int checkoutTablesInTxn(
   int nHeadSource = 0, nHeadSchema = 0;
   int sourceIsStaged = 0, headLoaded = 0;
   int fkeys = 0;
-  int restoreDatabase = 0;
+  int restoreDatabase = 0, restoreSchemas = 0;
   DoltliteTxnState savedState;
   int hasSavedState = 0;
   int i, j;
@@ -1175,7 +1175,7 @@ static int checkoutTablesInTxn(
       continue;
     }
     if( sqlite3_stricmp(zName, CHECKOUT_SCHEMAS_NAME)==0 ){
-      aSchema[i].isSchemas = 1;
+      aSchema[i].isSchemas = restoreSchemas = 1;
       continue;
     }
     rc = doltliteLoadLiveTableSql(db, zName,
@@ -1223,6 +1223,9 @@ static int checkoutTablesInTxn(
   hasSavedState = 1;
 
   rc = doltliteSuspendForeignKeys(db, &fkeys);
+  if( rc==SQLITE_OK && restoreSchemas ){
+    rc = doltliteCheckoutDropSchemas(db, context);
+  }
   /* Virtual tables go first: they create and drop their own shadow tables,
   ** which the rebuild of a named shadow then leaves alone. */
   for(j=0; rc==SQLITE_OK && j<2*nNames; j++){
@@ -1234,20 +1237,9 @@ static int checkoutTablesInTxn(
     aRestoreSchema = aSchema[i].fromHead ? aHeadSchema : aSourceSchema;
     nRestoreSchema = aSchema[i].fromHead ? nHeadSchema : nSourceSchema;
     zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
-    if( !zName || aSchema[i].isDatabase ) continue;
+    if( !zName || aSchema[i].isDatabase || aSchema[i].isSchemas ) continue;
     if( (j<nNames)!=(doltliteCheckoutSqlIsVtab(aSchema[i].zSourceSql)
                   || doltliteCheckoutSqlIsVtab(aSchema[i].zCurrentSql)) ) continue;
-    if( aSchema[i].isSchemas ){
-      rc = doltliteRevertViewsAndTriggers(db, aSourceSchema, nSourceSchema);
-      if( rc!=SQLITE_OK ){
-        const char *zMsg = sqlite3_errmsg(db);
-        /* Seal below runs more SQL and would replace this string. The
-        ** result keeps it; error_code leaves a message already set. */
-        if( zMsg && zMsg[0] ) sqlite3_result_error(context, zMsg, -1);
-        break;
-      }
-      continue;
-    }
     bSchemaChanged =
       (aSchema[i].hasCurrent != aSchema[i].hasSource)
       || (aSchema[i].hasCurrent && aSchema[i].hasSource
@@ -1272,6 +1264,10 @@ static int checkoutTablesInTxn(
         break;
       }
     }
+  }
+  if( rc==SQLITE_OK && restoreSchemas ){
+    rc = doltliteCheckoutRestoreSchemas(db, context, aSourceSchema,
+                                        nSourceSchema);
   }
   rc = doltliteResumeForeignKeys(db, fkeys, rc);
   if( rc!=SQLITE_OK ) goto checkout_tables_done;

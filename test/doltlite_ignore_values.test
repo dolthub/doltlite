@@ -139,4 +139,90 @@ foreach {variant create_sql rewrite_sql insert_sql} {
   } {1 1}
 }
 
+# #6060: dolt_ignore handling for dolt_schemas is consistent across
+# dolt_status, dolt_clean, dolt_add('.'), and dolt_add('dolt_schemas').
+do_test ignore-dolt-schemas-consistency {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    INSERT INTO dolt_ignore VALUES('dolt_schemas', 1);
+    SELECT dolt_commit('-Am', 'base with ignore');
+    CREATE VIEW v1 AS SELECT 1 AS x;
+    CREATE TRIGGER tr1 AFTER INSERT ON base BEGIN SELECT 1; END;
+  }
+  set res {}
+  # Untracked dolt_schemas is hidden in dolt_status (full and filtered).
+  lappend res [db eval {SELECT count(*) FROM dolt_status WHERE table_name='dolt_schemas'}]
+  lappend res [db eval {SELECT count(*) FROM dolt_status}]
+  # dolt_clean() preserves ignored dolt_schemas.
+  lappend res [db eval {SELECT dolt_clean()}]
+  lappend res [db eval {SELECT count(*) FROM sqlite_master WHERE type IN ('view','trigger')}]
+  # dolt_add('.'), dolt_add('-A'), and dolt_add('dolt_schemas') skip ignored dolt_schemas.
+  lappend res [db eval {SELECT dolt_add('.')}]
+  lappend res [db eval {SELECT count(*) FROM dolt_status WHERE staged=1}]
+  lappend res [db eval {SELECT dolt_add('-A')}]
+  lappend res [db eval {SELECT count(*) FROM dolt_status WHERE staged=1}]
+  lappend res [db eval {SELECT dolt_add('dolt_schemas')}]
+  lappend res [db eval {SELECT count(*) FROM dolt_status WHERE staged=1}]
+  # -f stages ignored dolt_schemas (both named and -A).
+  lappend res [db eval {SELECT dolt_add('-f', 'dolt_schemas')}]
+  lappend res [db eval {SELECT table_name, staged, status FROM dolt_status}]
+  db eval {SELECT dolt_reset('dolt_schemas')}
+  lappend res [db eval {SELECT dolt_add('-A', '-f')}]
+  lappend res [db eval {SELECT table_name, staged, status FROM dolt_status}]
+  # Commit so dolt_schemas is now tracked.
+  db eval {SELECT dolt_commit('-m', 'force track schemas')}
+  db eval {CREATE VIEW v2 AS SELECT 2 AS y}
+  # Already-tracked dolt_schemas is reported in dolt_status and staged without -f.
+  lappend res [db eval {SELECT table_name, staged, status FROM dolt_status}]
+  lappend res [db eval {SELECT dolt_add('dolt_schemas')}]
+  lappend res [db eval {SELECT table_name, staged, status FROM dolt_status}]
+  db eval {SELECT dolt_reset('dolt_schemas')}
+  lappend res [db eval {SELECT dolt_add('.')}]
+  lappend res [db eval {SELECT table_name, staged, status FROM dolt_status}]
+  lappend res [db eval {PRAGMA integrity_check}]
+  set res
+} [list \
+  0 0 0 2 \
+  0 0 0 0 0 0 \
+  0 {dolt_schemas 1 {new table}} \
+  0 {dolt_schemas 1 {new table}} \
+  {dolt_schemas 0 modified} \
+  0 {dolt_schemas 1 modified} \
+  0 {dolt_schemas 1 modified} \
+  ok]
+
+do_test ignore-dolt-schemas-clean-include-ignored {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    INSERT INTO dolt_ignore VALUES('dolt_schemas', 1);
+    SELECT dolt_commit('-Am', 'base');
+    CREATE VIEW v1 AS SELECT 1 AS x;
+  }
+  list \
+    [db eval {SELECT dolt_clean('-x')}] \
+    [db eval {SELECT count(*) FROM sqlite_master WHERE type='view'}] \
+    [db eval {PRAGMA integrity_check}]
+} {0 0 ok}
+
+do_test ignore-dolt-schemas-conflict-errors {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    INSERT INTO dolt_ignore VALUES('dolt_*', 1), ('*_schemas', 0);
+    SELECT dolt_commit('-Am', 'base');
+    CREATE VIEW v1 AS SELECT 1 AS x;
+  }
+  set r1 [catchsql {SELECT * FROM dolt_status}]
+  set r2 [catchsql {SELECT dolt_add('.')}]
+  set r3 [catchsql {SELECT dolt_add('dolt_schemas')}]
+  set r4 [catchsql {SELECT dolt_clean()}]
+  list \
+    [list [lindex $r1 0] [string match {*conflicting patterns*} [lindex $r1 1]]] \
+    [list [lindex $r2 0] [string match {*conflicting patterns*} [lindex $r2 1]]] \
+    [list [lindex $r3 0] [string match {*conflicting patterns*} [lindex $r3 1]]] \
+    [list [lindex $r4 0] [string match {*conflicting patterns*} [lindex $r4 1]]]
+} {{1 1} {1 1} {1 1} {1 1}}
+
 finish_test

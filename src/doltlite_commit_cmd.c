@@ -219,30 +219,6 @@ static int amNameListed(const char **az, int n, const char *zName){
   return 0;
 }
 
-/* dolt_schemas is tracked once a view or trigger is in HEAD or staged. */
-static int amSchemasTracked(
-  sqlite3 *db,
-  const ProllyHash *pCatalog,
-  int *pTracked
-){
-  SchemaEntry *aSchema = 0;
-  int nSchema = 0;
-  int i, rc;
-  if( *pTracked || prollyHashIsEmpty(pCatalog) ) return SQLITE_OK;
-  rc = loadSchemaFromCatalog(db, doltliteGetChunkStore(db),
-                             doltliteGetCache(db), pCatalog,
-                             &aSchema, &nSchema);
-  for(i=0; rc==SQLITE_OK && i<nSchema; i++){
-    const char *zType = aSchema[i].zType;
-    if( zType && (strcmp(zType, "view")==0 || strcmp(zType, "trigger")==0) ){
-      *pTracked = 1;
-      break;
-    }
-  }
-  freeSchemaEntries(aSchema, nSchema);
-  return rc;
-}
-
 static int amSchemaHasVtabName(
   const SchemaEntry *aSchema,
   int nSchema,
@@ -309,6 +285,7 @@ static int doltliteCommitStageModifiedOnly(
   Pgno stagedOffset = 0;
   SchemaEntry *aWorkSchema = 0, *aOldSchema = 0, *aHeadSchema = 0;
   int nWorkSchema = 0, nOldSchema = 0, nHeadSchema = 0;
+  int bSchemas = 0;
 
   memset(&workingIdx, 0, sizeof(workingIdx));
   memset(&headIdx, 0, sizeof(headIdx));
@@ -448,7 +425,7 @@ static int doltliteCommitStageModifiedOnly(
   /* Master rows that follow WORKING: tables overlaid from working and
   ** staged deletions. Rename-kept and staged-only keep prior rows. */
   azTouched = sqlite3_malloc(
-      (nWorking + nHead + nStaged + nOldSchema + nHeadSchema + 1)
+      (nWorking + nHead + nStaged + nWorkSchema + nOldSchema + nHeadSchema + 1)
       * (int)sizeof(char*));
   if( !azTouched ){
     sqlite3_result_error_nomem(context);
@@ -530,18 +507,32 @@ static int doltliteCommitStageModifiedOnly(
       if( j2>=0 && j2<nStaged ) aRemoveStaged[j2] = 1;
     }
   }
+  bSchemas = doltliteSchemaHasViewOrTrigger(aOldSchema, nOldSchema)
+          || doltliteSchemaHasViewOrTrigger(aHeadSchema, nHeadSchema);
   /* Also remove staged-only entries that were superseded in WORKING by a
-  ** vtab kind change or a vtab module/shadow-set change. */
+  ** vtab kind change, a vtab module/shadow-set change, or a view when
+  ** dolt_schemas is tracked. */
   for(k=0; k<nStaged; k++){
     const char *zName = aStaged[k].zName;
     int i2;
     if( aRemoveStaged[k] || aStaged[k].iTable<=1 || !zName ) continue;
     if( addNameIndexFind(&workingIdx, zName) ) continue;
     for(i2=0; i2<nWorkSchema; i2++){
-      if( doltliteSchemaEntryIsVtab(&aWorkSchema[i2])
+      int isVtab = doltliteSchemaEntryIsVtab(&aWorkSchema[i2]);
+      int isView = bSchemas && aWorkSchema[i2].zType
+                && strcmp(aWorkSchema[i2].zType, "view")==0;
+      if( (isVtab || isView) && aWorkSchema[i2].zName
        && sqlite3_stricmp(aWorkSchema[i2].zName, zName)==0 ){
+        SchemaEntry *pOldRow = findSchemaEntry(aOldSchema, nOldSchema, zName);
         aRemoveStaged[k] = 1;
-        azTouched[nTouched++] = aWorkSchema[i2].zName;
+        if( pOldRow && pOldRow->zName ){
+          azTouched[nTouched++] = pOldRow->zName;
+          if( isVtab && strcmp(pOldRow->zName, aWorkSchema[i2].zName)!=0 ){
+            azTouched[nTouched++] = aWorkSchema[i2].zName;
+          }
+        }else{
+          azTouched[nTouched++] = aWorkSchema[i2].zName;
+        }
         break;
       }
     }
@@ -690,22 +681,24 @@ static int doltliteCommitStageModifiedOnly(
         doltliteFindTableByNumber(aStaged, nStaged, 1);
     if( pWorkingMaster && pStagedMaster ){
       ProllyHash composedRoot;
-      int bSchemas = 0;
-      rc = amSchemasTracked(db, &headCatHash, &bSchemas);
-      if( rc==SQLITE_OK ) rc = amSchemasTracked(db, &stagedHash, &bSchemas);
-      if( rc==SQLITE_OK ){
-        rc = doltliteBuildNamedStageMasterRoot(db,
-                &pWorkingMaster->root, pWorkingMaster->flags,
-                &pStagedMaster->root, pStagedMaster->flags,
-                azTouched, nTouched,
-                aStaged, nStaged, bSchemas,
-                &composedRoot, 0);
-      }
+      char *zErr = 0;
+      rc = doltliteBuildNamedStageMasterRoot(db,
+              &pWorkingMaster->root, pWorkingMaster->flags,
+              &pStagedMaster->root, pStagedMaster->flags,
+              azTouched, nTouched,
+              aStaged, nStaged, bSchemas,
+              &composedRoot, &zErr);
       if( rc!=SQLITE_OK ){
-        sqlite3_result_error_code(context, rc);
+        if( zErr ){
+          sqlite3_result_error(context, zErr, -1);
+          sqlite3_free(zErr);
+        }else{
+          sqlite3_result_error_code(context, rc);
+        }
         FREE_ADD_MODIFIED_CATALOGS();
         return rc;
       }
+      sqlite3_free(zErr);
       pStagedMaster->root = composedRoot;
       pStagedMaster->schemaHash = pWorkingMaster->schemaHash;
       pStagedMaster->flags = pWorkingMaster->flags;

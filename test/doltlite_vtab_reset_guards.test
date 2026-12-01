@@ -284,4 +284,168 @@ do_test 6009-fresh-conn-untracked-vtab-beats-ref {
   list $rc $msg [expr {$head_before eq $head_after}] [db one {SELECT x FROM t}]
 } {1 {table not found} 1 2}
 
+# ---------------------------------------------------------------------------
+# #6032: dolt_reset('--hard', '<ref>') drops untracked triggers whose target
+#        is missing or replaced by an incompatible kind in the post-reset catalog.
+# ---------------------------------------------------------------------------
+
+do_test 6032-hard-reset-drops-dangling-trigger {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    CREATE TABLE log(msg TEXT);
+    SELECT dolt_commit('-Am', 'c1');
+    CREATE TABLE doomed(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE TABLE untracked_t(id INTEGER PRIMARY KEY);
+    CREATE VIEW untracked_v AS SELECT id FROM base;
+    CREATE TRIGGER tr_doomed AFTER INSERT ON doomed BEGIN
+      INSERT INTO log VALUES('doomed');
+    END;
+    CREATE TRIGGER tr_base AFTER INSERT ON base BEGIN
+      INSERT INTO log VALUES('base');
+    END;
+    CREATE TRIGGER tr_untracked AFTER INSERT ON untracked_t BEGIN
+      INSERT INTO log VALUES('untracked');
+    END;
+    CREATE TRIGGER tr_view INSTEAD OF INSERT ON untracked_v BEGIN
+      INSERT INTO log VALUES('view');
+    END;
+  }
+  do_execsql_test 6032-dangling-reset {
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  } {0}
+  set check_sql {
+    SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name;
+    PRAGMA integrity_check;
+  }
+  set live [db eval $check_sql]
+  db close
+  sqlite3 db test.db
+  set reopen [db eval $check_sql]
+  db eval {
+    INSERT INTO base VALUES(1);
+    INSERT INTO untracked_t VALUES(1);
+    INSERT INTO untracked_v VALUES(2);
+  }
+  set logs [db eval {SELECT msg FROM log ORDER BY rowid}]
+  list $live $reopen $logs
+} [list {tr_base tr_untracked tr_view ok} {tr_base tr_untracked tr_view ok} {base untracked view}]
+
+do_test 6032-hard-reset-drops-trigger-on-vtab-target {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE v USING fts5(body);
+    INSERT INTO v(rowid, body) VALUES(1, 'from-c1');
+    SELECT dolt_commit('-Am', 'c1');
+    DROP TABLE v;
+    CREATE TABLE v(id INTEGER PRIMARY KEY, x TEXT);
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE TRIGGER tr_v AFTER INSERT ON v BEGIN SELECT 1; END;
+  }
+  do_execsql_test 6032-vtab-reset {
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  } {0}
+  db close
+  sqlite3 db test.db
+  list [db eval {SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='tr_v'}] \
+       [db eval {SELECT body FROM v WHERE v MATCH 'from'}] \
+       [db eval {INSERT INTO v(rowid, body) VALUES(2, 'more'); SELECT count(*) FROM v}] \
+       [db eval {PRAGMA integrity_check}]
+} {0 from-c1 2 ok}
+
+do_test 6032-hard-reset-drops-trigger-on-shadow-target {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE v USING fts5(body);
+    INSERT INTO v(rowid, body) VALUES(1, 'from-c1');
+    SELECT dolt_commit('-Am', 'c1');
+    DROP TABLE v;
+    CREATE TABLE v_data(id INTEGER PRIMARY KEY, x TEXT);
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE TRIGGER tr_shadow AFTER INSERT ON v_data BEGIN SELECT 1; END;
+  }
+  do_execsql_test 6032-shadow-reset {
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  } {0}
+  db close
+  sqlite3 db test.db
+  list [db eval {SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='tr_shadow'}] \
+       [db eval {SELECT body FROM v WHERE v MATCH 'from'}] \
+       [db eval {PRAGMA integrity_check}]
+} {0 from-c1 ok}
+
+do_test 6032-hard-reset-drops-trigger-on-dropped-untracked-table {
+  reset_db
+  db eval {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, x INT);
+    CREATE INDEX ix_collide ON a(x);
+    SELECT dolt_commit('-Am', 'c1');
+    DROP INDEX ix_collide;
+    SELECT dolt_commit('-Am', 'c2');
+    CREATE TABLE u(id INTEGER PRIMARY KEY, y INT);
+    CREATE INDEX ix_collide ON u(y);
+    CREATE TRIGGER tr_u AFTER INSERT ON u BEGIN SELECT 1; END;
+  }
+  do_execsql_test 6032-untracked-drop-reset {
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  } {0}
+  db close
+  sqlite3 db test.db
+  list [db eval {SELECT count(*) FROM sqlite_master WHERE name IN ('u','tr_u')}] \
+       [db eval {SELECT tbl_name FROM sqlite_master WHERE type='index' AND name='ix_collide'}] \
+       [db eval {PRAGMA integrity_check}]
+} {0 a ok}
+
+# ---------------------------------------------------------------------------
+# #6059: dolt_checkout('--', '<vtab>') succeeds when restoring a virtual
+#        table over a working ordinary table that has a trigger.
+# ---------------------------------------------------------------------------
+
+do_test 6059-checkout-vtab-over-table-with-trigger {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE docs USING fts5(body);
+    INSERT INTO docs(rowid, body) VALUES(1, 'hello');
+    SELECT dolt_commit('-Am', 'c1');
+    DROP TABLE docs;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE TABLE log(v TEXT);
+    CREATE TRIGGER tr_docs AFTER INSERT ON docs BEGIN
+      INSERT INTO log VALUES(NEW.body);
+    END;
+  }
+  do_execsql_test 6059-checkout {
+    SELECT dolt_checkout('--', 'docs');
+  } {0}
+  db close
+  sqlite3 db test.db
+  list [db eval {SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='tr_docs'}] \
+       [db eval {SELECT body FROM docs WHERE docs MATCH 'hello'}] \
+       [db eval {INSERT INTO docs(rowid, body) VALUES(2, 'world'); SELECT count(*) FROM docs}] \
+       [db eval {PRAGMA integrity_check}]
+} {0 hello 2 ok}
+
+do_test 6059-checkout-ref-vtab-over-table-with-trigger {
+  reset_db
+  db eval {
+    CREATE VIRTUAL TABLE docs USING fts5(body);
+    INSERT INTO docs(rowid, body) VALUES(1, 'vtab-branch');
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_branch('has_vtab');
+    DROP TABLE docs;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE TRIGGER tr_docs AFTER INSERT ON docs BEGIN SELECT 1; END;
+    SELECT dolt_commit('-Am', 'c2');
+  }
+  do_execsql_test 6059-checkout-ref {
+    SELECT dolt_checkout('has_vtab', '--', 'docs');
+  } {0}
+  db close
+  sqlite3 db test.db
+  list [db eval {SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='tr_docs'}] \
+       [db eval {SELECT body FROM docs WHERE docs MATCH 'vtab'}] \
+       [db eval {PRAGMA integrity_check}]
+} {0 vtab-branch ok}
+
 finish_test
