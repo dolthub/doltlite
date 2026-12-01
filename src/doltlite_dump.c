@@ -81,7 +81,51 @@ static int dumpSkip(const char *z){
 }
 
 static int dumpVirtual(const SchemaEntry *e){
-  return e->zSql && sqlite3_strnicmp(e->zSql, "CREATE VIRTUAL TABLE", 20)==0;
+  return e && e->zSql && doltliteSchemaSqlIsVirtualTable(e->zSql);
+}
+
+#define DUMP_VTAB_NONE         0
+#define DUMP_VTAB_RTREE        1
+#define DUMP_VTAB_FTS_CONTENT  2
+#define DUMP_VTAB_FTS_EXTERNAL 3
+#define DUMP_VTAB_SHADOW       4
+
+static int dumpVtabContentMode(const Table *t){
+  const char *zMod;
+  int i;
+  if( !t || !IsVirtual(t) || t->u.vtab.nArg<1 || !t->u.vtab.azArg[0] ){
+    return DUMP_VTAB_NONE;
+  }
+  zMod = t->u.vtab.azArg[0];
+  if( sqlite3_stricmp(zMod,"rtree")==0
+   || sqlite3_stricmp(zMod,"rtree_i32")==0 ){
+    return DUMP_VTAB_RTREE;
+  }
+  if( sqlite3_stricmp(zMod,"fts3")==0
+   || sqlite3_stricmp(zMod,"fts4")==0
+   || sqlite3_stricmp(zMod,"fts5")==0 ){
+    for(i=3; i<t->u.vtab.nArg; i++){
+      const char *z = t->u.vtab.azArg[i];
+      if( !z ) continue;
+      while( sqlite3Isspace(*z) ) z++;
+      if( sqlite3_strnicmp(z,"content",7)!=0 ) continue;
+      z += 7;
+      while( sqlite3Isspace(*z) ) z++;
+      if( *z!='=' ) continue;
+      z++;
+      while( sqlite3Isspace(*z) ) z++;
+      if( *z=='\0' ) return DUMP_VTAB_SHADOW;
+      if( *z=='\'' || *z=='"' || *z=='`' || *z=='[' ){
+        char closeCh = (*z=='[') ? ']' : *z;
+        const char *zEnd = z + 1;
+        while( *zEnd && *zEnd!=closeCh ) zEnd++;
+        if( zEnd==z+1 ) return DUMP_VTAB_SHADOW;
+      }
+      return DUMP_VTAB_FTS_EXTERNAL;
+    }
+    return DUMP_VTAB_FTS_CONTENT;
+  }
+  return DUMP_VTAB_NONE;
 }
 
 static const char *dumpToken(const char *z, int *type, int *length){
@@ -523,6 +567,122 @@ table_done:
   return rc;
 }
 
+static int dumpVtabShadowsSilent(
+  DlDump *p,
+  const SchemaEntry *pVtab,
+  u8 *aShadowHandled
+){
+  int (*savedWrite)(void*, const void*, int) = p->xWrite;
+  int j, rc = SQLITE_OK;
+  p->xWrite = 0;
+  for(j=0; j<p->nSchema && rc==SQLITE_OK; j++){
+    SchemaEntry *se = &p->aSchema[j];
+    if( dumpSkip(se->zName) || !se->zType || strcmp(se->zType,"table")
+     || !se->zSql || !se->zSql[0] || p->aCreated[j] || aShadowHandled[j] ){
+      continue;
+    }
+    if( !doltliteVtabShadowNameMatch(p->out, pVtab, se->zName) ) continue;
+    {
+      char *zDel = sqlite3_mprintf("DELETE FROM main.\"%w\";\n", se->zName);
+      if( !zDel ) rc = SQLITE_NOMEM;
+      else rc = dumpExec(p, se->zName, zDel);
+      sqlite3_free(zDel);
+    }
+    if( rc==SQLITE_OK ) rc = dumpTable(p, se->zName);
+    aShadowHandled[j] = 1;
+  }
+  p->xWrite = savedWrite;
+  return rc;
+}
+
+static int dumpVtabRows(DlDump *p, const char *zName, int bIncludeRowid){
+  sqlite3_stmt *cols = 0, *read = 0;
+  sqlite3_str *names = 0;
+  char *zNames = 0, *zRead = 0, *zPrefix = 0;
+  const char *zRowid = 0;
+  int nCol = 0, i, rc = SQLITE_OK;
+  if( !p->xWrite ) return SQLITE_OK;
+  names = sqlite3_str_new(p->db);
+  if( !names ) return SQLITE_NOMEM;
+  {
+    char *zPragma = sqlite3_mprintf("PRAGMA main.table_info(\"%w\")", zName);
+    if( !zPragma ){ rc = SQLITE_NOMEM; goto vtab_done; }
+    rc = sqlite3_prepare_v2(p->out, zPragma, -1, &cols, 0);
+    sqlite3_free(zPragma);
+    if( rc!=SQLITE_OK ){
+      dumpError(p, rc, zName, sqlite3_errmsg(p->out));
+      goto vtab_done;
+    }
+  }
+  if( bIncludeRowid ){
+    Table *t = sqlite3FindTable(p->out, zName, "main");
+    static const char *const aliases[] = { "rowid", "_rowid_", "oid" };
+    for(i=0; i<3; i++){
+      if( !t || sqlite3ColumnIndex(t, aliases[i])<0 ){
+        zRowid = aliases[i];
+        break;
+      }
+    }
+    if( zRowid ){
+      sqlite3_str_appendf(names, "\"%w\"", zRowid);
+      nCol++;
+    }
+  }
+  while( (rc = sqlite3_step(cols))==SQLITE_ROW ){
+    const char *zCol = (const char*)sqlite3_column_text(cols, 1);
+    if( !zCol ) continue;
+    sqlite3_str_appendf(names, "%s\"%w\"", nCol ? "," : "", zCol);
+    nCol++;
+  }
+  if( rc!=SQLITE_DONE ){
+    dumpError(p, rc, zName, sqlite3_errmsg(p->out));
+    goto vtab_done;
+  }
+  rc = sqlite3_finalize(cols);
+  cols = 0;
+  if( rc!=SQLITE_OK ) goto vtab_done;
+  zNames = sqlite3_str_finish(names);
+  names = 0;
+  if( !zNames ){ rc = SQLITE_NOMEM; goto vtab_done; }
+  if( nCol<=0 ) goto vtab_done;
+  if( zRowid ){
+    zRead = sqlite3_mprintf("SELECT %s FROM main.\"%w\" ORDER BY \"%w\"",
+                            zNames, zName, zRowid);
+  }else{
+    zRead = sqlite3_mprintf("SELECT %s FROM main.\"%w\"", zNames, zName);
+  }
+  zPrefix = sqlite3_mprintf("INSERT INTO main.\"%w\"(%s) VALUES(",
+                            zName, zNames);
+  if( !zRead || !zPrefix ){ rc = SQLITE_NOMEM; goto vtab_done; }
+  rc = sqlite3_prepare_v2(p->out, zRead, -1, &read, 0);
+  if( rc!=SQLITE_OK ){
+    dumpError(p, rc, zName, sqlite3_errmsg(p->out));
+    goto vtab_done;
+  }
+  while( rc==SQLITE_OK ){
+    int step = sqlite3_step(read);
+    if( step==SQLITE_DONE ) break;
+    if( step!=SQLITE_ROW ){
+      rc = dumpError(p, step, zName, sqlite3_errmsg(p->out));
+      break;
+    }
+    rc = dumpWrite(p, zPrefix);
+    for(i=0; i<nCol && rc==SQLITE_OK; i++){
+      if( i>0 ) rc = dumpWrite(p, ",");
+      if( rc==SQLITE_OK ) rc = dumpValue(p, read, i);
+    }
+    if( rc==SQLITE_OK ) rc = dumpWrite(p, ");\n");
+  }
+vtab_done:
+  if( names ) sqlite3_free(sqlite3_str_finish(names));
+  sqlite3_finalize(cols);
+  sqlite3_finalize(read);
+  sqlite3_free(zNames);
+  sqlite3_free(zRead);
+  sqlite3_free(zPrefix);
+  return rc;
+}
+
 static int dumpObjects(DlDump *p){
   int i, rc = SQLITE_OK;
   for(i=0; i<p->nSchema && rc==SQLITE_OK; i++){
@@ -790,6 +950,8 @@ static int dumpRun(DlDump *p){
   Btree *bt = p->db->aDb[0].pBt;
   int i, pass, rc, pinned = 0, ownedRead, fk = 0;
   int transaction = 0, haveFk = 0;
+  u8 *aShadowHandled = 0;
+  u8 *aRebuild = 0;
 #ifndef SQLITE_OMIT_AUTHORIZATION
   DumpAuth auth;
   int haveAuth = 0;
@@ -862,24 +1024,62 @@ static int dumpRun(DlDump *p){
   }
   if( rc==SQLITE_OK ) rc = dumpSchema(p);
   if( rc!=SQLITE_OK ) goto dump_done;
+  aShadowHandled = sqlite3_malloc64((sqlite3_uint64)p->nSchema + 1);
+  aRebuild = sqlite3_malloc64((sqlite3_uint64)p->nSchema + 1);
+  if( !aShadowHandled || !aRebuild ){
+    rc = SQLITE_NOMEM;
+    goto dump_done;
+  }
+  memset(aShadowHandled, 0, (size_t)p->nSchema + 1);
+  memset(aRebuild, 0, (size_t)p->nSchema + 1);
   rc = dumpWrite(p,"PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
   if( rc==SQLITE_OK ) rc = dumpMeta(p,&cat);
-  for(pass=0; pass<2 && rc==SQLITE_OK; pass++){
+  /* Pass 0: ordinary tables. Pass 1: virtual tables (using logical INSERTs
+  ** or deferred rebuild so replay works under SQLITE_DBCONFIG_DEFENSIVE).
+  ** Pass 2: fallback shadow tables for contentless FTS virtual tables. */
+  for(pass=0; pass<3 && rc==SQLITE_OK; pass++){
     for(i=0; i<p->nSchema && rc==SQLITE_OK; i++){
       SchemaEntry *e = &p->aSchema[i];
       Table *t;
       char *z = 0;
       if( dumpSkip(e->zName) || !e->zType || strcmp(e->zType,"table") || !e->zSql
-       || !e->zSql[0] || dumpVirtual(e)!=(pass==0) ) continue;
+       || !e->zSql[0] ) continue;
+      if( pass==0 && (!p->aCreated[i] || dumpVirtual(e)) ) continue;
+      if( pass==1 && !dumpVirtual(e) ) continue;
+      if( pass==2 && (p->aCreated[i] || aShadowHandled[i] || dumpVirtual(e)) ) continue;
       t = sqlite3FindTable(p->out,e->zName,"main");
       if( !t ) { rc = SQLITE_CORRUPT; break; }
-      if( !p->aCreated[i] ){
+      if( pass==0 ){
+        z = dumpStatement(e->zSql);
+        rc = dumpWrite(p,z);
+        sqlite3_free(z);
+        if( rc==SQLITE_OK ) rc = dumpTable(p,e->zName);
+      }else if( pass==1 ){
+        int mode = dumpVtabContentMode(t);
+        z = dumpStatement(e->zSql);
+        rc = dumpWrite(p,z);
+        sqlite3_free(z);
+        if( rc==SQLITE_OK
+         && (mode==DUMP_VTAB_RTREE || mode==DUMP_VTAB_FTS_CONTENT
+          || mode==DUMP_VTAB_FTS_EXTERNAL) ){
+          rc = dumpVtabShadowsSilent(p, e, aShadowHandled);
+        }
+        if( rc==SQLITE_OK ){
+          if( mode==DUMP_VTAB_RTREE ){
+            rc = dumpVtabRows(p, e->zName, 0);
+          }else if( mode==DUMP_VTAB_FTS_CONTENT ){
+            rc = dumpVtabRows(p, e->zName, 1);
+          }else if( mode==DUMP_VTAB_FTS_EXTERNAL ){
+            aRebuild[i] = 1;
+          }
+        }
+      }else{
         z = sqlite3_mprintf("DELETE FROM main.\"%w\";\n",e->zName);
         if( z ) rc = dumpExec(p,e->zName,z);
-      }else z = dumpStatement(e->zSql);
-      if( rc==SQLITE_OK ) rc = dumpWrite(p,z);
-      sqlite3_free(z);
-      if( rc==SQLITE_OK && !IsVirtual(t) ) rc = dumpTable(p,e->zName);
+        if( rc==SQLITE_OK ) rc = dumpWrite(p,z);
+        sqlite3_free(z);
+        if( rc==SQLITE_OK ) rc = dumpTable(p,e->zName);
+      }
     }
   }
   if( rc==SQLITE_OK ){
@@ -907,6 +1107,15 @@ static int dumpRun(DlDump *p){
     }
   }
   if( rc==SQLITE_OK ) rc = dumpObjects(p);
+  for(i=0; i<p->nSchema && rc==SQLITE_OK; i++){
+    if( aRebuild[i] ){
+      char *zReb = sqlite3_mprintf(
+          "INSERT INTO main.\"%w\"(\"%w\") VALUES('rebuild');\n",
+          p->aSchema[i].zName, p->aSchema[i].zName);
+      rc = dumpWrite(p, zReb);
+      sqlite3_free(zReb);
+    }
+  }
   if( rc==SQLITE_OK ) rc = dumpStats(p);
   if( rc==SQLITE_OK ) rc = dumpValidate(p);
   if( rc==SQLITE_OK ) rc = dumpWrite(p,"COMMIT;\n");
@@ -922,6 +1131,8 @@ dump_done:
   if( haveAuth ) sqlite3_set_authorizer(p->out,auth.callback,auth.ctx);
 #endif
   if( haveFk ) sqlite3_db_config(p->out,SQLITE_DBCONFIG_ENABLE_FKEY,fk,0);
+  sqlite3_free(aShadowHandled);
+  sqlite3_free(aRebuild);
   freeSchemaEntries(p->aSchema,p->nSchema);
   sqlite3_free(p->aCreated);
   if( pinned ){

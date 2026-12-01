@@ -233,4 +233,61 @@ db1 close
 db2 close
 forcedelete peer-vtab.db
 
+# -------------------------------------------------------------------------
+# Issue #5997: Per-table system virtual tables (dolt_diff_<vtab>,
+# dolt_history_<vtab>, dolt_workspace_<vtab>, dolt_at_<vtab>,
+# dolt_blame_<vtab>) must cleanly reject virtual tables at xConnect
+# instead of leaking hidden==1 columns, silently returning 0 rows, or
+# returning raw SQLITE_NOTFOUND ("unknown operation").
+# -------------------------------------------------------------------------
+reset_db
+execsql {
+  CREATE VIRTUAL TABLE fv USING fts5(body);
+  INSERT INTO fv(rowid, body) VALUES (1, 'alpha beta'), (2, 'beta gamma');
+  CREATE VIRTUAL TABLE rv USING rtree(id, minX, maxX, minY, maxY);
+  INSERT INTO rv VALUES (1, 0.0, 10.0, 0.0, 10.0);
+  CREATE VIRTUAL TABLE vv USING vec1(vector);
+  INSERT INTO vv(rowid, vector) VALUES (1, X'0000803f00000000');
+  SELECT dolt_commit('-Am', 'vtabs c1');
+  INSERT INTO fv(rowid, body) VALUES (3, 'gamma delta');
+  INSERT INTO rv VALUES (2, 5.0, 15.0, 5.0, 15.0);
+  SELECT dolt_commit('-Am', 'vtabs c2');
+}
+
+foreach vt {fv rv vv} {
+  foreach {op query} [list \
+    diff      "SELECT * FROM dolt_diff_$vt" \
+    history   "SELECT * FROM dolt_history_$vt" \
+    workspace "SELECT * FROM dolt_workspace_$vt" \
+    at        "SELECT * FROM dolt_at_${vt}('HEAD')" \
+    blame     "SELECT * FROM dolt_blame_$vt" \
+  ] {
+    do_test vtab-per-table-reject.live-$vt-$op {
+      set res [catchsql $query]
+      list [lindex $res 0] \
+           [string match "*virtual table '$vt' is not supported by dolt_${op}_${vt}*" [lindex $res 1]]
+    } {1 1}
+  }
+}
+
+# Dropped virtual tables queried historically must also be rejected cleanly.
+execsql {
+  DROP TABLE fv;
+  DROP TABLE rv;
+  SELECT dolt_commit('-Am', 'drop vtabs');
+}
+foreach vt {fv rv} {
+  foreach {op query} [list \
+    diff    "SELECT * FROM dolt_diff_$vt" \
+    history "SELECT * FROM dolt_history_$vt" \
+    at      "SELECT * FROM dolt_at_${vt}('HEAD~1')" \
+  ] {
+    do_test vtab-per-table-reject.dropped-$vt-$op {
+      set res [catchsql $query]
+      list [lindex $res 0] \
+           [string match "*virtual table '$vt' is not supported by dolt_${op}_${vt}*" [lindex $res 1]]
+    } {1 1}
+  }
+}
+
 finish_test

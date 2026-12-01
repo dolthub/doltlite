@@ -279,6 +279,18 @@ static SQLITE_INLINE int doltliteVtabConnectTable(
     return SQLITE_NOMEM;
   }
 
+  {
+    Table *pLiveTab = sqlite3FindTable(db, v->zTableName, "main");
+    if( pLiveTab && IsVirtual(pLiveTab) ){
+      if( pzErr ){
+        *pzErr = sqlite3_mprintf("virtual table '%s' is not supported by %s",
+                                 v->zTableName, zMod ? zMod : zPrefix);
+      }
+      doltliteVtabCommonDisconnect(&v->base);
+      return SQLITE_ERROR;
+    }
+  }
+
   if( historical ){
     rc = doltliteLoadHistoricalTableColumns(db, zMod, v->zTableName,
                                              &v->cols, pzErr);
@@ -286,7 +298,9 @@ static SQLITE_INLINE int doltliteVtabConnectTable(
     rc = doltliteLoadUserTableColumns(db, v->zTableName, &v->cols, pzErr);
   }
   if( rc==SQLITE_OK && v->cols.nCol<=0 ) rc = SQLITE_NOTFOUND;
-  if( rc==SQLITE_NOTFOUND || (rc==SQLITE_ERROR && v->cols.nCol<=0) ){
+  if( rc==SQLITE_NOTFOUND
+   || (rc==SQLITE_ERROR && v->cols.nCol<=0
+    && !(pzErr && *pzErr && strncmp(*pzErr, "virtual table ", 14)==0)) ){
     if( pzErr ){
       sqlite3_free(*pzErr);
       *pzErr = sqlite3_mprintf("no such table: %s", zMod);

@@ -1729,6 +1729,7 @@ static SQLITE_INLINE struct TableEntry *addNameIndexFind(
 int amTableStagedByName(
   struct TableEntry *aStaged, int nStaged, const char *zTbl
 );
+int doltliteSchemaSqlIsVirtualTable(const char *zSql);
 int doltliteSchemaEntryIsVtab(const SchemaEntry *p);
 int doltliteVtabShadowNameMatch(
   sqlite3 *db, const SchemaEntry *pVtab, const char *zShadow

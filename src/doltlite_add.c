@@ -250,10 +250,33 @@ static int addWriteStagedCatalog(
 
 static Module *addVtabModuleFromSql(sqlite3 *db, const char *zSql);
 
+static const char *addSkipSqlSpace(const char *z, int *pType, int *pLen){
+  while( *z ){
+    *pLen = sqlite3GetToken((const u8*)z, pType);
+    if( *pType!=TK_SPACE ) return z;
+    z += *pLen;
+  }
+  *pType = 0;
+  *pLen = 0;
+  return z;
+}
+
+int doltliteSchemaSqlIsVirtualTable(const char *zSql){
+  int type = 0, len = 0;
+  const char *z = zSql;
+  if( !z ) return 0;
+  z = addSkipSqlSpace(z, &type, &len);
+  if( type!=TK_CREATE ) return 0;
+  z = addSkipSqlSpace(z + len, &type, &len);
+  if( type!=TK_VIRTUAL ) return 0;
+  z = addSkipSqlSpace(z + len, &type, &len);
+  return type==TK_TABLE;
+}
+
 int doltliteSchemaEntryIsVtab(const SchemaEntry *p){
   return p && p->zType && strcmp(p->zType, "table")==0
       && p->zName && p->iRootpage==0
-      && p->zSql && sqlite3_strnicmp(p->zSql, "CREATE VIRTUAL", 14)==0;
+      && doltliteSchemaSqlIsVirtualTable(p->zSql);
 }
 
 int doltliteVtabShadowNameMatch(

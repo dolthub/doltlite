@@ -168,4 +168,116 @@ do_test patch-system.dolt-system-tables-dump {
   set exists
 } {1}
 
+# -------------------------------------------------------------------------
+# Issue #5989: dolt_patch with virtual tables (FTS5, external-content FTS5,
+# RTree) must emit CREATE VIRTUAL TABLE / DROP TABLE <vtab> / logical DML
+# rather than raw shadow-table DDL/DML, support filtering by <vtab> name,
+# and replay cleanly including under SQLITE_DBCONFIG_DEFENSIVE.
+# -------------------------------------------------------------------------
+ifcapable fts5 {
+  reset_db
+  execsql {
+    CREATE TABLE base_docs(id INTEGER PRIMARY KEY, body TEXT);
+    INSERT INTO base_docs VALUES (1, 'hello world'), (2, 'second doc');
+    SELECT dolt_commit('-Am', 'c0 base');
+    SELECT dolt_tag('v0');
+
+    CREATE VIRTUAL TABLE ft USING fts5(title, body);
+    INSERT INTO ft(rowid, title, body) VALUES
+      (1, 'first', 'alpha beta'),
+      (2, 'second', 'beta gamma');
+    CREATE VIRTUAL TABLE ext_ft USING fts5(body, content='base_docs', content_rowid='id');
+    INSERT INTO ext_ft(ext_ft) VALUES('rebuild');
+    CREATE VIRTUAL TABLE rt USING rtree(id, minX, maxX, minY, maxY);
+    INSERT INTO rt VALUES (10, 1.0, 2.0, 3.0, 4.0), (20, 5.0, 6.0, 7.0, 8.0);
+    SELECT dolt_commit('-Am', 'c1 add vtabs');
+    SELECT dolt_tag('v1');
+
+    INSERT INTO ft(rowid, title, body) VALUES (3, 'third', 'gamma delta');
+    DELETE FROM ft WHERE rowid=1;
+    INSERT INTO base_docs VALUES (3, 'third world');
+    INSERT INTO ext_ft(ext_ft) VALUES('rebuild');
+    INSERT INTO rt VALUES (30, 9.0, 10.0, 11.0, 12.0);
+    DELETE FROM rt WHERE id=10;
+    SELECT dolt_commit('-Am', 'c2 modify vtabs');
+    SELECT dolt_tag('v2');
+
+    DROP TABLE ft;
+    DROP TABLE ext_ft;
+    DROP TABLE rt;
+    SELECT dolt_commit('-Am', 'c3 drop vtabs');
+    SELECT dolt_tag('v3');
+  }
+
+  # 1. Filtered dolt_patch on virtual table names must find them (not fail
+  #    with "table '<vtab>' does not exist") and emit no shadow-table entries.
+  foreach vt {ft ext_ft rt} {
+    do_test patch-vtab.filter-add-$vt {
+      set tbls [db eval {SELECT DISTINCT table_name FROM dolt_patch('v0', 'v1', $vt)}]
+      list $tbls [db eval {
+        SELECT count(*) FROM dolt_patch('v0', 'v1', $vt)
+         WHERE diff_type='schema' AND statement LIKE 'CREATE VIRTUAL TABLE%'
+      }]
+    } [list $vt 1]
+
+    do_test patch-vtab.filter-drop-$vt {
+      db eval {
+        SELECT table_name, diff_type, statement
+          FROM dolt_patch('v2', 'v3', $vt)
+      }
+    } [list $vt schema "DROP TABLE \"$vt\";"]
+  }
+
+  # 2. Unfiltered patch must never reference shadow tables directly.
+  do_test patch-vtab.no-shadow-tables {
+    db eval {
+      SELECT count(*) FROM dolt_patch('v0', 'v1')
+       WHERE table_name LIKE 'ft\_%' ESCAPE '\'
+          OR table_name LIKE 'ext\_ft\_%' ESCAPE '\'
+          OR table_name LIKE 'rt\_%' ESCAPE '\'
+    }
+  } {0}
+
+  # 3. Replay v0->v1, v1->v2, v2->v3 sequentially on a DEFENSIVE connection!
+  do_test patch-vtab.replay-defensive {
+    sqlite3 replay file::memory:?doltlite_engine=sqlite -uri 1
+    sqlite3_db_config replay DEFENSIVE 1
+    replay eval {
+      CREATE TABLE base_docs(id INTEGER PRIMARY KEY, body TEXT);
+      INSERT INTO base_docs VALUES (1, 'hello world'), (2, 'second doc');
+    }
+    foreach stmt [db eval {SELECT statement FROM dolt_patch('v0', 'v1') ORDER BY statement_order}] {
+      replay eval $stmt
+    }
+    replay eval {INSERT INTO ft(ft) VALUES('integrity-check')}
+    replay eval {INSERT INTO ext_ft(ext_ft) VALUES('integrity-check')}
+    set r1 [list \
+      [replay eval {SELECT rowid, title, body FROM ft WHERE ft MATCH 'beta' ORDER BY rowid}] \
+      [replay eval {SELECT rowid FROM ext_ft WHERE ext_ft MATCH 'world' ORDER BY rowid}] \
+      [replay eval {SELECT id FROM rt WHERE minX>=0 ORDER BY id}] \
+      [replay one {PRAGMA integrity_check}]]
+
+    foreach stmt [db eval {SELECT statement FROM dolt_patch('v1', 'v2') ORDER BY statement_order}] {
+      replay eval $stmt
+    }
+    replay eval {INSERT INTO ft(ft) VALUES('integrity-check')}
+    replay eval {INSERT INTO ext_ft(ext_ft) VALUES('integrity-check')}
+    set r2 [list \
+      [replay eval {SELECT rowid, title FROM ft WHERE ft MATCH 'gamma' ORDER BY rowid}] \
+      [replay eval {SELECT rowid FROM ext_ft WHERE ext_ft MATCH 'world' ORDER BY rowid}] \
+      [replay eval {SELECT id FROM rt WHERE minX>=0 ORDER BY id}] \
+      [replay one {PRAGMA integrity_check}]]
+
+    foreach stmt [db eval {SELECT statement FROM dolt_patch('v2', 'v3') ORDER BY statement_order}] {
+      replay eval $stmt
+    }
+    set r3 [list \
+      [replay eval {SELECT name FROM sqlite_master WHERE type='table' ORDER BY name}] \
+      [replay one {PRAGMA integrity_check}]]
+
+    replay close
+    list $r1 $r2 $r3
+  } {{{1 first {alpha beta} 2 second {beta gamma}} 1 {10 20} ok} {{2 second 3 third} {1 3} {20 30} ok} {base_docs ok}}
+}
+
 finish_test
