@@ -762,17 +762,9 @@ static int changeIsSchemaOnly(
       if( toRec<toRi.nField && toRi.aType[toRec]!=0 ) goto changed;
       continue;
     }
-    if( toRec>=toRi.nField ){
-      if( fromRec<fromRi.nField && fromRi.aType[fromRec]!=0 ) goto changed;
-      continue;
-    }
-    if( fromRec>=fromRi.nField ){
-      if( toRi.aType[toRec]!=0 ) goto changed;
-      continue;
-    }
-    if( !doltliteFieldValuesEqual(
-            fromRi.aType[fromRec], pFromRec, nFromRec, fromRi.aOffset[fromRec],
-            toRi.aType[toRec],     pToRec,   nToRec,   toRi.aOffset[toRec]) ){
+    if( !doltliteRecordColValuesEqual(
+            pFromCi, fromIdx, &fromRi, pFromRec, nFromRec,
+            pToCi,   i,       &toRi,   pToRec,   nToRec) ){
       goto changed;
     }
   }

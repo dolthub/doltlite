@@ -912,6 +912,20 @@ static int recordFieldColumn(
   return 1;
 }
 
+typedef struct ProllyAbsentNullCtx ProllyAbsentNullCtx;
+struct ProllyAbsentNullCtx {
+  Table *pTab;
+  int bIntKey;
+};
+
+static int prollyTableFieldAbsentIsNull(void *pCtx, int iField){
+  ProllyAbsentNullCtx *p = (ProllyAbsentNullCtx*)pCtx;
+  Column *pCol = 0;
+  if( !p || !p->pTab ) return 0;
+  if( !recordFieldColumn(p->pTab, p->bIntKey, iField, &pCol) ) return 0;
+  return columnAbsentIsNull(p->pTab, pCol);
+}
+
 /* Drop trailing NULLs that an absent field would already read as NULL.
 ** *ppOut is a new buffer when the record shrinks, otherwise left alone.
 ** The caller frees it. A record that does not parse is returned unchanged. */
@@ -1150,13 +1164,16 @@ static int btCursorInsertImpl(
     const u8 *pData = (const u8*)pPayload->pData;
     int nData = pPayload->nData;
     i64 nTotal64 = (i64)nData + (i64)pPayload->nZero;
+    Table *pTab = 0;
+    ProllyAbsentNullCtx absentCtx = {0, 1};
 
     if( nData<0 || pPayload->nZero<0 || nTotal64 > 0x7fffffff ){
       return SQLITE_TOOBIG;
     }
-    if( (pCur->pBtree->db->mDbFlags & DBFLAG_InternalDml)==0 ){
-      Table *pTab = cursorRowTable(pCur);
+    if( (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0 ){
       int nCanon = 0;
+      pTab = cursorRowTable(pCur);
+      absentCtx.pTab = pTab;
       if( pTab ){
         nSchemaField = pTab->nNVCol;
         rc = pPayload->nZero>0
@@ -1169,7 +1186,7 @@ static int btCursorInsertImpl(
         }
       }
     }
-    if( (pCur->pBtree->db->mDbFlags & DBFLAG_InternalDml)==0
+    if( (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
      && pPayload->nZero==0 && pCur->eState==CURSOR_VALID
      && !(flags & BTREE_REWRITE)
      && !pCur->deferredMergedSeek ){
@@ -1193,7 +1210,9 @@ static int btCursorInsertImpl(
         rc = getCursorPayload(pCur, &pOld, &nOld);
         if( rc!=SQLITE_OK ) return rc;
         rc = prollyValuesInterchangeable(pOld, nOld, pData, nData,
-                                        nSchemaField, &equal);
+                                        nSchemaField,
+                                        pTab ? prollyTableFieldAbsentIsNull : 0,
+                                        &absentCtx, &equal);
         if( rc!=SQLITE_OK ) return rc;
         if( equal ){
           pData = pOld;
@@ -1201,7 +1220,7 @@ static int btCursorInsertImpl(
         }
       }
     }
-    if( (pCur->pBtree->db->mDbFlags & DBFLAG_InternalDml)==0
+    if( (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
      && pPayload->nZero==0 && !(flags & BTREE_REWRITE)
      && (pData==(const u8*)pPayload->pData
          || (ppCanon && *ppCanon && pData==*ppCanon)) ){
@@ -1209,6 +1228,8 @@ static int btCursorInsertImpl(
       rc = prollyBaseBytesOverPendingDelete(pCur, 0, 0, pPayload->nKey,
                                             pData, nData, nSchemaField,
                                             ppCanon && *ppCanon, 0,
+                                            pTab ? prollyTableFieldAbsentIsNull : 0,
+                                            &absentCtx,
                                             ppKeep, &nKeep);
       if( rc!=SQLITE_OK ) return rc;
       if( *ppKeep ){
@@ -1308,6 +1329,8 @@ static int btCursorInsertImpl(
     if( rc==SQLITE_OK ){
       const u8 *pCurrentKey = 0;
       int nCurrentKey = 0;
+      Table *pTab = 0;
+      ProllyAbsentNullCtx absentCtx = {0, 0};
       if( pCur->eState==CURSOR_VALID ){
         if( pCur->mmActive
          && (pCur->mergeSrc==MERGE_SRC_MUT
@@ -1323,10 +1346,11 @@ static int btCursorInsertImpl(
         }
       }
       if( rc==SQLITE_OK && storePayload && !isIndex
-       && (pCur->pBtree->db->mDbFlags & DBFLAG_InternalDml)==0 ){
-        Table *pTab = cursorRowTable(pCur);
+       && (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0 ){
         Index *pPk;
         int nCanon = 0;
+        pTab = cursorRowTable(pCur);
+        absentCtx.pTab = pTab;
         if( pTab && (pPk = sqlite3PrimaryKeyIndex(pTab))!=0 ){
           nSchemaField = pPk->nColumn;
           rc = trimTrailingAbsentNulls(pTab, 0, pStoredPayload, nStoredPayload,
@@ -1355,7 +1379,7 @@ static int btCursorInsertImpl(
         bKeyOnly = 0;
       }
       if( rc==SQLITE_OK
-       && (pCur->pBtree->db->mDbFlags & DBFLAG_InternalDml)==0
+       && (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
        && storePayload && pCurrentKey
        && !(flags & BTREE_REWRITE)
        && nCurrentKey==nSortKey
@@ -1367,7 +1391,8 @@ static int btCursorInsertImpl(
         if( rc==SQLITE_OK ){
           rc = prollyValuesInterchangeable(
               pOld, nOld, pStoredPayload, nStoredPayload,
-              nSchemaField, &equal);
+              nSchemaField,
+              pTab ? prollyTableFieldAbsentIsNull : 0, &absentCtx, &equal);
         }
         if( rc==SQLITE_OK && equal && bKeyOnly ){
           /* The payload of a row stored with no record is rebuilt from its
@@ -1418,7 +1443,7 @@ static int btCursorInsertImpl(
       }
       if( rc==SQLITE_OK && storePayload
        && !(flags & BTREE_REWRITE)
-       && (pCur->pBtree->db->mDbFlags & DBFLAG_InternalDml)==0
+       && (pCur->pBtree->db->mDbFlags & DBFLAG_MaterializeDefault)==0
        && (pStoredPayload==(const u8*)pPayload->pKey
            || (ppCanon && *ppCanon && pStoredPayload==*ppCanon)) ){
         int nKeep = 0;
@@ -1427,6 +1452,7 @@ static int btCursorInsertImpl(
         rc = prollyBaseBytesOverPendingDelete(pCur, pSortKey, nSortKey, 0,
                  pStoredPayload, nStoredPayload, nSchemaField,
                  ppCanon && *ppCanon, bKeyOnly ? 2 : seekResult==0,
+                 pTab ? prollyTableFieldAbsentIsNull : 0, &absentCtx,
                  ppKeep, &nKeep);
         if( rc==SQLITE_OK && *ppKeep ){
           pStoredPayload = *ppKeep;

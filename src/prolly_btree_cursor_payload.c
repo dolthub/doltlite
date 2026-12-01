@@ -759,6 +759,8 @@ int prollyBaseBytesOverPendingDelete(
   int nSchemaField,
   int bTrimmed,
   int bOverwrite,
+  ProllyFieldAbsentIsNull xAbsentIsNull,
+  void *pAbsentCtx,
   u8 **ppKeep, int *pnKeep
 ){
   ProllyMutMapEntry *pEntry = 0;
@@ -789,7 +791,8 @@ int prollyBaseBytesOverPendingDelete(
   if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&base) ){
     prollyCursorValue(&base, &pOld, &nOld);
     rc = prollyValuesInterchangeable(pOld, nOld, pNew, nNew,
-                                    nSchemaField, &equal);
+                                    nSchemaField, xAbsentIsNull, pAbsentCtx,
+                                    &equal);
     if( rc==SQLITE_OK && equal && nOld>0 ){
       *ppKeep = sqlite3_malloc(nOld);
       if( *ppKeep ){

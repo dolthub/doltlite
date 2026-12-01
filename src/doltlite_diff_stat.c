@@ -168,6 +168,7 @@ struct DsColMap {
   /* Indices are record-field indices via aColToRec, not declared column indices. */
   int *aToRecTo;
   int *aToRecFrom;
+  int *aToColFrom;
   int *aFromRec;
   u8 *aFromMatched;
   int nTo;
@@ -184,6 +185,7 @@ static int dsMapRec(const DoltliteColInfo *ci, int i){
 static void dsFreeColMap(DsColMap *pMap){
   sqlite3_free(pMap->aToRecTo);
   sqlite3_free(pMap->aToRecFrom);
+  sqlite3_free(pMap->aToColFrom);
   sqlite3_free(pMap->aFromRec);
   sqlite3_free(pMap->aFromMatched);
   memset(pMap, 0, sizeof(*pMap));
@@ -201,7 +203,8 @@ static int dsBuildColMap(
   if( pTo->nCol>0 ){
     pMap->aToRecTo = sqlite3_malloc(pTo->nCol * (int)sizeof(int));
     pMap->aToRecFrom = sqlite3_malloc(pTo->nCol * (int)sizeof(int));
-    if( !pMap->aToRecTo || !pMap->aToRecFrom ){
+    pMap->aToColFrom = sqlite3_malloc(pTo->nCol * (int)sizeof(int));
+    if( !pMap->aToRecTo || !pMap->aToRecFrom || !pMap->aToColFrom ){
       dsFreeColMap(pMap);
       return SQLITE_NOMEM;
     }
@@ -221,9 +224,11 @@ static int dsBuildColMap(
   for(i=0; i<pTo->nCol; i++){
     pMap->aToRecTo[i] = dsMapRec(pTo, i);
     pMap->aToRecFrom[i] = -1;
+    pMap->aToColFrom[i] = -1;
     for(j=0; j<pFrom->nCol; j++){
       if( strcmp(pFrom->azName[j], pTo->azName[i])==0 ){
         pMap->aToRecFrom[i] = pMap->aFromRec[j];
+        pMap->aToColFrom[i] = j;
         pMap->aFromMatched[j] = 1;
         break;
       }
@@ -264,6 +269,8 @@ static int dsInPlaceColumnChange(
 static void dsCountChangedCells(
   const u8 *pFromRec, int nFromRec,
   const u8 *pToRec,   int nToRec,
+  const DoltliteColInfo *pFromCi,
+  const DoltliteColInfo *pToCi,
   const DsColMap *pColMap,
   int *pnDiffer,
   int *pnModified
@@ -282,7 +289,7 @@ static void dsCountChangedCells(
   for(i=0; i<pColMap->nTo; i++){
     int toRec = pColMap->aToRecTo ? pColMap->aToRecTo[i] : i;
     int fromRec = pColMap->aToRecFrom ? pColMap->aToRecFrom[i] : -1;
-    int fromType, fromOffset, toType, toOffset;
+    int fromCol = pColMap->aToColFrom ? pColMap->aToColFrom[i] : -1;
     /* VIRTUAL on either side is not a stored cell. -2 marks that. */
     if( toRec==-2 && fromRec==-2 ) continue;
     if( toRec==-2 ) continue;
@@ -292,13 +299,9 @@ static void dsCountChangedCells(
       continue;
     }
     if( toRec<0 ) continue;
-    fromType = fromRec<fromRi.nField ? fromRi.aType[fromRec] : 0;
-    fromOffset = fromRec<fromRi.nField ? fromRi.aOffset[fromRec] : 0;
-    toType = toRec<toRi.nField ? toRi.aType[toRec] : 0;
-    toOffset = toRec<toRi.nField ? toRi.aOffset[toRec] : 0;
-    if( !doltliteFieldValuesEqual(
-            fromType, pFromRec, nFromRec, fromOffset,
-            toType,   pToRec,   nToRec,   toOffset) ){
+    if( !doltliteRecordColValuesEqual(
+            pFromCi, fromCol, &fromRi, pFromRec, nFromRec,
+            pToCi,   i,       &toRi,   pToRec,   nToRec) ){
       nDiffer++;
       nModified++;
     }
@@ -357,7 +360,8 @@ static int dsCountModifiedRow(
     }
   }
   if( rc==SQLITE_OK ){
-    dsCountChangedCells(pOld, nOld, pNew, nNew, pColMap, pnDiffer, pnModified);
+    dsCountChangedCells(pOld, nOld, pNew, nNew, pFromCi, pToCi,
+                        pColMap, pnDiffer, pnModified);
   }
   sqlite3_free(pOldOwned);
   sqlite3_free(pNewOwned);
