@@ -598,12 +598,20 @@ static sqlite3_module doltliteIgnoreModule = {
 int doltliteVtabSkipIgnored(
   sqlite3 *db, sqlite3_vtab *pVtab, const char *zName, int *pSkip
 ){
+  const char *zTail;
+  char *zOwner = 0;
   char *zErr = 0;
   int ignored = 0;
   int rc;
   *pSkip = 0;
   if( !zName ) return SQLITE_OK;
-  rc = doltliteCheckIgnore(db, zName, &ignored, &zErr);
+  zTail = strrchr(zName, '_');
+  if( zTail && sqlite3ShadowTableName(db, zName, "main") ){
+    zOwner = sqlite3_mprintf("%.*s", (int)(zTail - zName), zName);
+    if( !zOwner ) return SQLITE_NOMEM;
+  }
+  rc = doltliteCheckIgnore(db, zOwner ? zOwner : zName, &ignored, &zErr);
+  sqlite3_free(zOwner);
   if( rc==SQLITE_CONSTRAINT ){
     sqlite3_free(pVtab->zErrMsg);
     pVtab->zErrMsg = zErr;
