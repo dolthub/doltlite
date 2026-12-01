@@ -525,6 +525,8 @@ static int diffFilteredTableRoots(
   ProllyHash parentSchema;
   SchemaEntry *aChildRows = 0, *aParentRows = 0;
   int nChildRows = 0, nParentRows = 0;
+  SchemaEntry *aChildVtab = 0, *aParentVtab = 0;
+  int nChildVtab = 0, nParentVtab = 0;
   int childFound;
   int parentFound;
   int rc;
@@ -536,9 +538,14 @@ static int diffFilteredTableRoots(
   if( rc!=SQLITE_OK ) goto filtered_done;
   rc = loadIndexSchemaRows(db, pParentCat, &aParentRows, &nParentRows);
   if( rc!=SQLITE_OK ) goto filtered_done;
+  rc = doltliteSchemaVtabView(aChildRows, nChildRows, &aChildVtab, &nChildVtab);
+  if( rc!=SQLITE_OK ) goto filtered_done;
+  rc = doltliteSchemaVtabView(aParentRows, nParentRows,
+                              &aParentVtab, &nParentVtab);
+  if( rc!=SQLITE_OK ) goto filtered_done;
 
-  if( doltliteFindVtabSchemaByName(aChildRows, nChildRows, pCur->zFilterTable)
-   || doltliteFindVtabSchemaByName(aParentRows, nParentRows,
+  if( doltliteFindVtabSchemaByName(aChildVtab, nChildVtab, pCur->zFilterTable)
+   || doltliteFindVtabSchemaByName(aParentVtab, nParentVtab,
                                    pCur->zFilterTable) ){
     struct TableEntry *aChild = 0, *aParent = 0;
     int nChild = 0, nParent = 0;
@@ -548,7 +555,7 @@ static int diffFilteredTableRoots(
     }
     if( rc==SQLITE_OK ){
       rc = diffCompareVtabs(pCur, db, aChild, nChild, aParent, nParent,
-                            aChildRows, nChildRows, aParentRows, nParentRows,
+                            aChildVtab, nChildVtab, aParentVtab, nParentVtab,
                             zHex, pCommit, pCur->zFilterTable);
     }
     doltliteFreeCatalog(aChild, nChild);
@@ -567,7 +574,7 @@ static int diffFilteredTableRoots(
     childFound = 1;
   }
   if( childFound
-   && doltliteFindShadowOwner(db, aChildRows, nChildRows, pCur->zFilterTable) ){
+   && doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pCur->zFilterTable) ){
     childFound = 0;
   }
   if( !childFound ){
@@ -586,7 +593,7 @@ static int diffFilteredTableRoots(
     parentFound = 1;
   }
   if( parentFound
-   && doltliteFindShadowOwner(db, aParentRows, nParentRows, pCur->zFilterTable) ){
+   && doltliteFindShadowOwner(db, aParentVtab, nParentVtab, pCur->zFilterTable) ){
     parentFound = 0;
   }
   if( !parentFound ){
@@ -618,7 +625,7 @@ static int diffFilteredTableRoots(
         doltliteFreeCatalog(aParent, nParent);
         goto filtered_done;
       }
-      if( pRen && !doltliteFindShadowOwner(db, aParentRows, nParentRows, pRen->zName) ){
+      if( pRen && !doltliteFindShadowOwner(db, aParentVtab, nParentVtab, pRen->zName) ){
         dataChange = prollyHashCompare(&e->root,&pRen->root)!=0;
         rc = batchAppend(pCur,zHex,e->zName,pCommit,dataChange,1);
         doltliteFreeCatalog(aChild, nChild);
@@ -638,7 +645,7 @@ static int diffFilteredTableRoots(
       struct TableEntry *pMate =
           diffRenamePartner(db,aParent,nParent,aChild,nChild,p,1,&rc);
       if( rc!=SQLITE_OK
-       || (pMate && !doltliteFindShadowOwner(db, aChildRows, nChildRows, pMate->zName)) ){
+       || (pMate && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pMate->zName)) ){
         doltliteFreeCatalog(aChild, nChild);
         doltliteFreeCatalog(aParent, nParent);
         goto filtered_done;
@@ -668,6 +675,8 @@ static int diffFilteredTableRoots(
   }
 
 filtered_done:
+  sqlite3_free(aChildVtab);
+  sqlite3_free(aParentVtab);
   freeSchemaEntries(aChildRows, nChildRows);
   freeSchemaEntries(aParentRows, nParentRows);
   return rc;
@@ -748,6 +757,8 @@ static int diffCatalogPair(
   int rc = SQLITE_OK, i;
   DiffNameIndex childIdx;
   DiffNameIndex parentIdx;
+  SchemaEntry *aChildVtab = 0, *aParentVtab = 0;
+  int nChildVtab = 0, nParentVtab = 0;
   memset(&childIdx, 0, sizeof(childIdx));
   memset(&parentIdx, 0, sizeof(parentIdx));
 
@@ -756,6 +767,11 @@ static int diffCatalogPair(
                               zHex, pCommit);
   }
 
+  rc = doltliteSchemaVtabView(aChildRows, nChildRows, &aChildVtab, &nChildVtab);
+  if( rc!=SQLITE_OK ) goto diff_done;
+  rc = doltliteSchemaVtabView(aParentRows, nParentRows,
+                              &aParentVtab, &nParentVtab);
+  if( rc!=SQLITE_OK ) goto diff_done;
   rc = diffNameIndexInit(&childIdx, aChild, nChild);
   if( rc!=SQLITE_OK ) goto diff_done;
   rc = diffNameIndexInit(&parentIdx, aParent, nParent);
@@ -788,17 +804,17 @@ static int diffCatalogPair(
       }
       continue;
     }
-    if( doltliteFindShadowOwner(db, aChildRows, nChildRows, e->zName) ){
+    if( doltliteFindShadowOwner(db, aChildVtab, nChildVtab, e->zName) ){
       continue;
     }
     p = addNameIndexFind(&parentIdx, e->zName);
-    if( p && doltliteFindShadowOwner(db, aParentRows, nParentRows, p->zName) ){
+    if( p && doltliteFindShadowOwner(db, aParentVtab, nParentVtab, p->zName) ){
       p = 0;
     }
     if( !p ){
       p = diffRenamePartner(db,aParent,nParent,aChild,nChild,e,0,&rc);
       if( rc!=SQLITE_OK ) goto diff_done;
-      if( p && doltliteFindShadowOwner(db, aParentRows, nParentRows, p->zName) ){
+      if( p && doltliteFindShadowOwner(db, aParentVtab, nParentVtab, p->zName) ){
         p = 0;
       }
       if( p ){
@@ -834,16 +850,16 @@ static int diffCatalogPair(
     struct TableEntry *pRen;
     u8 dataChange;
     if( !p->zName ) continue;
-    if( doltliteFindShadowOwner(db, aParentRows, nParentRows, p->zName) ){
+    if( doltliteFindShadowOwner(db, aParentVtab, nParentVtab, p->zName) ){
       continue;
     }
     eChild = addNameIndexFind(&childIdx, p->zName);
-    if( eChild && !doltliteFindShadowOwner(db, aChildRows, nChildRows, eChild->zName) ){
+    if( eChild && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, eChild->zName) ){
       continue;
     }
     pRen = diffRenamePartner(db,aParent,nParent,aChild,nChild,p,1,&rc);
     if( rc!=SQLITE_OK ) goto diff_done;
-    if( pRen && !doltliteFindShadowOwner(db, aChildRows, nChildRows, pRen->zName) ){
+    if( pRen && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pRen->zName) ){
       continue;
     }
     rc = diffRootHasRows(db, &p->root, &dataChange);
@@ -852,9 +868,11 @@ static int diffCatalogPair(
     if( rc!=SQLITE_OK ) goto diff_done;
   }
   rc = diffCompareVtabs(pCur, db, aChild, nChild, aParent, nParent,
-                        aChildRows, nChildRows, aParentRows, nParentRows,
+                        aChildVtab, nChildVtab, aParentVtab, nParentVtab,
                         zHex, pCommit, 0);
 diff_done:
+  sqlite3_free(aChildVtab);
+  sqlite3_free(aParentVtab);
   diffNameIndexFree(&childIdx);
   diffNameIndexFree(&parentIdx);
   return rc;

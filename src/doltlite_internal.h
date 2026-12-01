@@ -1734,6 +1734,11 @@ int doltliteSchemaEntryIsVtab(const SchemaEntry *p);
 int doltliteVtabShadowNameMatch(
   sqlite3 *db, const SchemaEntry *pVtab, const char *zShadow
 );
+/* Shallow copies of the virtual-table rows of aSchema: the strings stay owned
+** by aSchema, so release *paVtab with sqlite3_free() before aSchema. */
+int doltliteSchemaVtabView(
+  const SchemaEntry *aSchema, int nSchema, SchemaEntry **paVtab, int *pnVtab
+);
 const SchemaEntry *doltliteFindShadowOwner(
   sqlite3 *db, const SchemaEntry *aSchema, int nSchema, const char *zShadow
 );

@@ -1041,6 +1041,31 @@ int doltliteLoadLiveTableSql(
   return rc;
 }
 
+int doltliteSchemaVtabView(
+  const SchemaEntry *aSchema,
+  int nSchema,
+  SchemaEntry **paVtab,
+  int *pnVtab
+){
+  SchemaEntry *a;
+  int i, n = 0;
+  *paVtab = 0;
+  *pnVtab = 0;
+  for(i=0; i<nSchema; i++){
+    if( doltliteSchemaEntryIsVtab(&aSchema[i]) ) n++;
+  }
+  if( n==0 ) return SQLITE_OK;
+  a = sqlite3_malloc64((sqlite3_uint64)n * sizeof(SchemaEntry));
+  if( !a ) return SQLITE_NOMEM;
+  n = 0;
+  for(i=0; i<nSchema; i++){
+    if( doltliteSchemaEntryIsVtab(&aSchema[i]) ) a[n++] = aSchema[i];
+  }
+  *paVtab = a;
+  *pnVtab = n;
+  return SQLITE_OK;
+}
+
 const SchemaEntry *doltliteFindShadowOwner(
   sqlite3 *db,
   const SchemaEntry *aSchema,
