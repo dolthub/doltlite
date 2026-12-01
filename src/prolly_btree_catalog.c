@@ -3194,46 +3194,6 @@ void doltliteFreeCatalog(struct TableEntry *a, int n){
   sqlite3_free(a);
 }
 
-int doltliteGetHeadCatalogHash(sqlite3 *db, ProllyHash *pCatHash){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyHash headHash;
-  u8 *data = 0;
-  int nData = 0;
-  int rc;
-  DoltliteCommit commit;
-
-  if( !cs ) return SQLITE_ERROR;
-
-  doltliteGetSessionHead(db, &headHash);
-  if( prollyHashIsEmpty(&headHash) ){
-    memset(pCatHash, 0, sizeof(ProllyHash));
-    return SQLITE_OK;
-  }
-
-  rc = chunkStoreGet(cs, &headHash, &data, &nData);
-  if( rc==SQLITE_NOTFOUND && !db->aDb[0].pBt->isDetached ){
-    Btree *p = db->aDb[0].pBt;
-    rc = chunkStoreEnsureRefsFresh(cs);
-    if( rc!=SQLITE_OK ) return rc;
-    if( chunkStoreFindBranch(cs, p->zBranch ? p->zBranch : "main", 0)
-        ==SQLITE_NOTFOUND ){
-      sqlite3_free(chunkStoreSourceTakeError(cs, 0));
-      doltliteBtreeNoteMissingWriteBranch(p);
-      return SQLITE_BUSY;
-    }
-    return SQLITE_NOTFOUND;
-  }
-  if( rc!=SQLITE_OK ) return rc;
-
-  rc = doltliteCommitDeserialize(data, nData, &commit);
-  sqlite3_free(data);
-  if( rc!=SQLITE_OK ) return rc;
-
-  memcpy(pCatHash, &commit.catalogHash, sizeof(ProllyHash));
-  doltliteCommitClear(&commit);
-  return SQLITE_OK;
-}
-
 int doltliteGetWorkingTableState(sqlite3 *db, const char *zTable,
                                  ProllyHash *pRoot, u8 *pFlags,
                                  ProllyHash *pSchemaHash){

@@ -189,6 +189,37 @@ SQL
   rm -f "$DB5" "$SQLDB"
 fi
 
-rm -f "$DB1" "$DB2" "$DB3" "$DB4"
+# Issue #6117: Catalogs with >10,000 entries must survive GC, VACUUM, and VACUUM INTO.
+DB6=/tmp/test_gc6_large_cat_$$.db; rm -f "$DB6"
+DB6_OUT=/tmp/test_gc6_large_cat_out_$$.db; rm -f "$DB6_OUT"
+LARGE_CAT_SQL=$(awk -v q="'" 'BEGIN {
+  print "BEGIN;"
+  for (i = 0; i < 1005; i++) {
+    printf "CREATE TABLE t%d(a INT, b INT);\n", i
+    for (j = 0; j < 9; j++) {
+      printf "CREATE INDEX t%d_i%d ON t%d(b);\n", i, j, i
+    }
+  }
+  print "COMMIT;"
+  printf "SELECT dolt_commit(%s-Am%s,%slarge catalog%s);\n", q, q, q, q
+  print "SELECT dolt_gc();"
+  print "VACUUM;"
+}')
+dltest_require_slow "gc_large_catalog_setup" "$DB6" "$LARGE_CAT_SQL
+VACUUM INTO '$DB6_OUT';"
+
+run_test "gc_large_catalog_count" \
+  "SELECT count(*) FROM sqlite_master;" \
+  "10050" "$DB6"
+
+run_test "gc_large_catalog_vacuum_into_count" \
+  "SELECT count(*) FROM sqlite_master;" \
+  "10050" "$DB6_OUT"
+
+run_test "gc_large_catalog_vacuum_into_log" \
+  "SELECT count(*) FROM dolt_log;" \
+  "2" "$DB6_OUT"
+
+rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB6" "$DB6_OUT"
 
 dltest_finish

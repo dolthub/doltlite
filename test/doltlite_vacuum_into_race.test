@@ -1,5 +1,6 @@
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
+source $testdir/malloc_common.tcl
 
 # VACUUM INTO checked the destination for emptiness and then streamed output
 # through the same handle. A peer could commit a whole database at that path
@@ -225,6 +226,185 @@ peer close
 db close
 resetbusyvfs delete
 forcedelete vir_reset.db .vir_reset.db-lock
+
+# --- Issue #6100: Attached DoltLite DB during VACUUM aux, VACUUM aux INTO,
+# and PRAGMA aux.wal_checkpoint after peer writes (stock main and DoltLite main) ---
+foreach {main_mode main_uri} {
+  stock    {file:vir_main_stock.db?doltlite_engine=sqlite}
+  doltlite {file:vir_main_dl.db}
+} {
+  forcedelete vir_main_stock.db vir_main_dl.db vir_aux.db vir_aux_out.db
+  forcedelete .vir_main_dl.db-lock .vir_aux.db-lock .vir_aux_out.db-lock
+
+  sqlite3 aux_init vir_aux.db
+  aux_init eval {
+    CREATE TABLE items(id INT PRIMARY KEY, v TEXT);
+    INSERT INTO items VALUES(1, 'v1');
+    SELECT dolt_commit('-Am', 'init');
+  }
+  aux_init close
+
+  sqlite3 db $main_uri -uri 1
+  if {$main_mode eq "stock"} {
+    db eval {CREATE TABLE m(id INT PRIMARY KEY); INSERT INTO m VALUES(10);}
+  } else {
+    db eval {CREATE TABLE m(id INT PRIMARY KEY); INSERT INTO m VALUES(10); SELECT dolt_commit('-Am', 'm');}
+  }
+  db eval {ATTACH 'vir_aux.db' AS aux}
+
+  # Prime aux working state cache on db.
+  do_test doltlite_vacuum_into_race-5.$main_mode.prime {
+    db eval {SELECT id, v FROM aux.items ORDER BY id}
+  } {1 v1}
+
+  # Peer writes and supersedes working catalog chunks on aux.db.
+  sqlite3 peer vir_aux.db
+  peer eval {
+    INSERT INTO items VALUES(2, 'peer1');
+    UPDATE items SET v='peer1_updated' WHERE id=1;
+  }
+  peer close
+
+  # VACUUM aux must not SIGSEGV (stock main) and must invalidate aux's working state.
+  do_test doltlite_vacuum_into_race-5.$main_mode.vacuum_aux {
+    db eval {VACUUM aux}
+    list [db eval {SELECT id, v FROM aux.items ORDER BY id}] \
+         [db eval {PRAGMA aux.integrity_check}]
+  } {{1 peer1_updated 2 peer1} ok}
+
+  # Another peer write followed by VACUUM aux INTO.
+  sqlite3 peer vir_aux.db
+  peer eval {
+    INSERT INTO items VALUES(3, 'peer2');
+    UPDATE items SET v='peer2_updated' WHERE id=2;
+  }
+  peer close
+
+  do_test doltlite_vacuum_into_race-5.$main_mode.vacuum_aux_into {
+    db eval {VACUUM aux INTO 'vir_aux_out.db'}
+    sqlite3 chk vir_aux_out.db
+    set out_rows [chk eval {SELECT id, v FROM items ORDER BY id}]
+    set out_ic [chk eval {PRAGMA integrity_check}]
+    chk close
+    list $out_rows $out_ic \
+         [db eval {SELECT id, v FROM aux.items ORDER BY id}]
+  } {{1 peer1_updated 2 peer2_updated 3 peer2} ok {1 peer1_updated 2 peer2_updated 3 peer2}}
+
+  # Another peer write followed by PRAGMA aux.wal_checkpoint.
+  sqlite3 peer vir_aux.db
+  peer eval {
+    INSERT INTO items VALUES(4, 'peer3');
+    UPDATE items SET v='peer3_updated' WHERE id=3;
+  }
+  peer close
+
+  do_test doltlite_vacuum_into_race-5.$main_mode.wal_checkpoint_aux {
+    db eval {PRAGMA aux.wal_checkpoint}
+    list [db eval {SELECT id, v FROM aux.items ORDER BY id}] \
+         [db eval {PRAGMA aux.integrity_check}]
+  } {{1 peer1_updated 2 peer2_updated 3 peer3_updated 4 peer3} ok}
+
+  db close
+  forcedelete vir_main_stock.db vir_main_dl.db vir_aux.db vir_aux_out.db
+  forcedelete .vir_main_dl.db-lock .vir_aux.db-lock .vir_aux_out.db-lock
+}
+
+# --- Issue #6106: VACUUM INTO memdb mode=ro / immutable=1, PRAGMA query_only=1,
+# and no leaked 0-byte orphan file on OOM ---
+sqlite3 db vir_source.db -uri 1
+
+do_test doltlite_vacuum_into_race-6.memdb_ro {
+  set rc [catch {db eval {VACUUM INTO 'file:/vir_ro_mem?vfs=memdb&mode=ro'}} msg]
+  list $rc [db errorcode] $msg
+} {1 8 {attempt to write a readonly database}}
+
+do_test doltlite_vacuum_into_race-6.memdb_immutable {
+  set rc [catch {db eval {VACUUM INTO 'file:/vir_imm_mem?vfs=memdb&immutable=1'}} msg]
+  list $rc [db errorcode] $msg
+} {1 8 {attempt to write a readonly database}}
+
+# Existing shared memdb must not be clobbered by mode=ro or immutable=1.
+sqlite3 mkeep {file:/vir_ro_existing?vfs=memdb} -uri 1
+mkeep eval {CREATE TABLE mk(x INT); INSERT INTO mk VALUES(99);}
+do_test doltlite_vacuum_into_race-6.memdb_ro_existing_intact {
+  set rc1 [catch {db eval {VACUUM INTO 'file:/vir_ro_existing?vfs=memdb&mode=ro'}} msg1]
+  set rc2 [catch {db eval {VACUUM INTO 'file:/vir_ro_existing?vfs=memdb&immutable=1'}} msg2]
+  list $rc1 $msg1 $rc2 $msg2 [mkeep eval {SELECT x FROM mk}]
+} {1 {attempt to write a readonly database} 1 {attempt to write a readonly database} 99}
+mkeep close
+
+# PRAGMA query_only=1 must reject VACUUM INTO consistently on both >=1-table and 0-table DBs.
+forcedelete vir_qo_out1.db vir_qo_out0.db vir_empty_qo.db
+forcedelete .vir_qo_out1.db-lock .vir_qo_out0.db-lock .vir_empty_qo.db-lock
+do_test doltlite_vacuum_into_race-6.query_only_nonempty {
+  db eval {PRAGMA query_only=1}
+  set rc [catch {db eval {VACUUM INTO 'vir_qo_out1.db'}} msg]
+  db eval {PRAGMA query_only=0}
+  list $rc $msg [file exists vir_qo_out1.db]
+} {1 {attempt to write a readonly database} 0}
+db close
+
+sqlite3 db_empty vir_empty_qo.db
+do_test doltlite_vacuum_into_race-6.query_only_empty {
+  db_empty eval {PRAGMA query_only=1}
+  set rc [catch {db_empty eval {VACUUM INTO 'vir_qo_out0.db'}} msg]
+  db_empty eval {PRAGMA query_only=0}
+  list $rc $msg [file exists vir_qo_out0.db]
+} {1 {attempt to write a readonly database} 0}
+db_empty close
+forcedelete vir_qo_out1.db vir_qo_out0.db vir_empty_qo.db
+forcedelete .vir_qo_out1.db-lock .vir_qo_out0.db-lock .vir_empty_qo.db-lock
+
+# OOM faultsim during VACUUM INTO must never leak a 0-byte or partial output file.
+sqlite3 db vir_source.db
+do_faultsim_test doltlite_vacuum_into_race-6.oom -faults {oom-transient} -prep {
+  forcedelete vir_oom_out.db .vir_oom_out.db-lock
+} -body {
+  db eval {VACUUM INTO 'vir_oom_out.db'}
+} -test {
+  if {$testrc!=0} {
+    if {[file exists vir_oom_out.db]} {
+      error "VACUUM INTO leaked output file on OOM (size=[file size vir_oom_out.db])"
+    }
+  } else {
+    if {![file exists vir_oom_out.db] || [file size vir_oom_out.db]<=0} {
+      error "VACUUM INTO succeeded without writing output"
+    }
+  }
+  forcedelete vir_oom_out.db .vir_oom_out.db-lock
+}
+db close
+
+# --- Issue #6115: VACUUM INTO on an empty 0-byte read-only DB must produce a
+# valid 0-byte DB that reopens cleanly without SQLITE_CORRUPT ---
+foreach {mode uri_suffix} {ro {mode=ro} immutable {immutable=1}} {
+  forcedelete vir_zero_src.db vir_zero_out.db
+  forcedelete .vir_zero_src.db-lock .vir_zero_out.db-lock
+  close [open vir_zero_src.db w]
+  sqlite3 zro "file:vir_zero_src.db?$uri_suffix" -uri 1
+  do_test doltlite_vacuum_into_race-7.$mode.vacuum_into {
+    zro eval {VACUUM INTO 'vir_zero_out.db'}
+    list [file exists vir_zero_out.db] [file size vir_zero_out.db]
+  } {1 0}
+  zro close
+
+  # Reopen read-only and read-write: must not fail with SQLITE_CORRUPT.
+  sqlite3 zchk_ro "file:vir_zero_out.db?mode=ro" -uri 1
+  do_test doltlite_vacuum_into_race-7.$mode.reopen_ro {
+    list [zchk_ro eval {SELECT count(*) FROM sqlite_master}] \
+         [zchk_ro eval {PRAGMA integrity_check}]
+  } {0 ok}
+  zchk_ro close
+
+  sqlite3 zchk_rw vir_zero_out.db
+  do_test doltlite_vacuum_into_race-7.$mode.reopen_rw {
+    zchk_rw eval {CREATE TABLE t(a INT PRIMARY KEY); INSERT INTO t VALUES(5);}
+    list [zchk_rw eval {SELECT a FROM t}] [zchk_rw eval {PRAGMA integrity_check}]
+  } {5 ok}
+  zchk_rw close
+  forcedelete vir_zero_src.db vir_zero_out.db
+  forcedelete .vir_zero_src.db-lock .vir_zero_out.db-lock
+}
 
 forcedelete vir_source.db vir_target.db vir_plain.db vir_busy.db
 forcedelete .vir_source.db-lock .vir_target.db-lock

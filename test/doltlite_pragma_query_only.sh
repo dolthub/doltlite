@@ -42,6 +42,9 @@ run_test_error_match "qo_dolt_checkout_b_refused" "$QO SELECT dolt_checkout('-b'
 run_test_error_match "qo_dolt_reset_hard_refused" "$QO SELECT dolt_reset('--hard');" "$RO" "$DB"
 run_test_error_match "qo_dolt_remote_add_refused" "$QO SELECT dolt_remote('add','o','file:///nonexistent');" "$RO" "$DB"
 run_test_error_match "qo_dolt_gc_refused" "$QO SELECT dolt_gc();" "$RO" "$DB"
+run_test_error_match "qo_vacuum_into_refused" "$QO VACUUM INTO '$ROOT/qo_out.db';" "$RO" "$DB"
+: > "$ROOT/qo_empty.db"
+run_test_error_match "qo_vacuum_into_empty_refused" "$QO VACUUM INTO '$ROOT/qo_empty_out.db';" "$RO" "$ROOT/qo_empty.db"
 
 run_test "qo_reads_ok" "$QO
 SELECT count(*) FROM t;

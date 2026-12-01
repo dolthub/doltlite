@@ -251,6 +251,14 @@ SQLITE_NOINLINE int sqlite3RunVacuum(
                        "cannot VACUUM - SQL statements in progress");
       return SQLITE_ERROR;
     }
+    if( pOut && sqlite3_value_type(pOut)!=SQLITE_TEXT ){
+      sqlite3SetString(pzErrMsg, db, "non-text filename");
+      return SQLITE_ERROR;
+    }
+    if( (db->flags & SQLITE_QueryOnly)!=0 ){
+      sqlite3SetString(pzErrMsg, db, "attempt to write a readonly database");
+      return SQLITE_READONLY;
+    }
     if( (db->flags & SQLITE_ResetDatabase)!=0 && pOut==0 ){
       /* Empty the current branch working catalog, then GC. Other branches
       ** and HEAD history stay. VACUUM INTO copies the store and does not
@@ -266,10 +274,6 @@ SQLITE_NOINLINE int sqlite3RunVacuum(
       const char *zPhase = 0;
       const char *zInto;
       int rcInto;
-      if( sqlite3_value_type(pOut)!=SQLITE_TEXT ){
-        sqlite3SetString(pzErrMsg, db, "non-text filename");
-        return SQLITE_ERROR;
-      }
       zInto = (const char*)sqlite3_value_text(pOut);
       rcInto = doltliteGcVacuumInto(db, iDb, zInto, &zPhase);
       if( rcInto!=SQLITE_OK ){

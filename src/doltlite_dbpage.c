@@ -22,6 +22,7 @@ struct DbpageVtab {
 typedef struct DlDbpageCursor DlDbpageCursor;
 struct DlDbpageCursor {
   sqlite3_vtab_cursor base;
+  int iDb;
   int iRow;
   int hasRow;
   sqlite3_vtab_cursor *pStockCur;
@@ -57,8 +58,10 @@ static void put4byteBE(unsigned char *p, unsigned int v){
 
 
 
-static int synthesizeHeader(DbpageVtab *pVtab, unsigned char *aPage){
+static int synthesizeHeader(DbpageVtab *pVtab, int iDb, unsigned char *aPage){
   sqlite3 *db = pVtab->db;
+  Btree *pBt = db->aDb[iDb].pBt;
+  ChunkStore *cs = doltliteBtreeChunkStore(pBt);
   ProllyHash headHash;
   ProllyHash catHash;
   struct TableEntry *aTables = 0;
@@ -68,7 +71,10 @@ static int synthesizeHeader(DbpageVtab *pVtab, unsigned char *aPage){
   unsigned int schemaCookie = 0;
   unsigned int pageCount = 0;
   unsigned int largestRoot = 0;
+  u32 userVersion = 0;
+  u32 applicationId = 0;
   unsigned char *aHdr = aPage;
+  int ownedRead = 0;
   int rc;
   int i;
 
@@ -83,7 +89,15 @@ static int synthesizeHeader(DbpageVtab *pVtab, unsigned char *aPage){
   aHdr[22] = 32;
   aHdr[23] = 32;
 
-  doltliteGetSessionHead(db, &headHash);
+  if( sqlite3BtreeTxnState(pBt)==SQLITE_TXN_NONE ){
+    rc = sqlite3BtreeBeginTrans(pBt, 0, 0);
+    if( rc!=SQLITE_OK ){
+      return doltliteVtabMapChunkSourceError(&pVtab->base, pVtab->db, rc, SQLITE_OK);
+    }
+    ownedRead = 1;
+  }
+
+  doltliteBtreeGetHead(pBt, &headHash);
   if( !prollyHashIsEmpty(&headHash) ){
     for(i=0; i<4; i++){
       changeCounter = (changeCounter << 8) | headHash.data[i];
@@ -91,15 +105,20 @@ static int synthesizeHeader(DbpageVtab *pVtab, unsigned char *aPage){
   }
   put4byteBE(aHdr + 24, changeCounter);
 
-  rc = doltliteGetHeadCatalogHash(db, &catHash);
+  sqlite3BtreeGetMeta(pBt, BTREE_USER_VERSION, &userVersion);
+  sqlite3BtreeGetMeta(pBt, BTREE_APPLICATION_ID, &applicationId);
+
+  rc = doltliteBtreeGetHeadCatalogHash(pBt, &catHash);
   if( rc!=SQLITE_OK ){
+    if( ownedRead ) sqlite3BtreeCommit(pBt);
     return doltliteVtabMapChunkSourceError(&pVtab->base, pVtab->db, rc, SQLITE_OK);
   }
   if( !prollyHashIsEmpty(&catHash) ){
     int userTables = 0;
-    rc = doltliteLoadCatalog(db, &catHash, &aTables, &nTables, &iNextTable);
+    rc = doltliteLoadCatalogFromStore(cs, &catHash, &aTables, &nTables, &iNextTable);
     if( rc!=SQLITE_OK ){
       doltliteFreeCatalog(aTables, nTables);
+      if( ownedRead ) sqlite3BtreeCommit(pBt);
       return doltliteVtabMapChunkSourceError(&pVtab->base, pVtab->db, rc, SQLITE_OK);
     }
     for(i=0; i<nTables; i++){
@@ -116,6 +135,7 @@ static int synthesizeHeader(DbpageVtab *pVtab, unsigned char *aPage){
     }
     doltliteFreeCatalog(aTables, nTables);
   }
+  if( ownedRead ) sqlite3BtreeCommit(pBt);
 
   put4byteBE(aHdr + 28, pageCount);
 
@@ -124,6 +144,8 @@ static int synthesizeHeader(DbpageVtab *pVtab, unsigned char *aPage){
 
   put4byteBE(aHdr + 52, largestRoot);
   put4byteBE(aHdr + 56, 1);
+  put4byteBE(aHdr + 60, userVersion);
+  put4byteBE(aHdr + 68, applicationId);
 
   put4byteBE(aHdr + 92, changeCounter);
   put4byteBE(aHdr + 96, SQLITE_VERSION_NUMBER);
@@ -244,10 +266,18 @@ static int dlDbpageFilter(sqlite3_vtab_cursor *pCursor,
         pVtab->pStock->xFilter(pCur->pStockCur, idxNum, idxStr, argc, argv));
   }
 
-  if( iDb!=0 ) return SQLITE_OK;
+  if( iDb<0 || iDb>=pVtab->db->nDb || !pVtab->db->aDb[iDb].pBt
+   || !sqlite3BtreeIsDoltliteFormat(pVtab->db->aDb[iDb].pBt) ){
+    return SQLITE_OK;
+  }
 
   if( idxNum & 1 ){
-    sqlite3_int64 pgno = sqlite3_value_int64(argv[idxNum>>1]);
+    sqlite3_value *pPgno = argv[idxNum>>1];
+    sqlite3_int64 pgno;
+    if( sqlite3_value_numeric_type(pPgno)!=SQLITE_INTEGER ){
+      return SQLITE_OK;
+    }
+    pgno = sqlite3_value_int64(pPgno);
     if( pgno!=1 ){
       sqlite3_free(pVtab->base.zErrMsg);
       pVtab->base.zErrMsg = sqlite3_mprintf(
@@ -257,7 +287,8 @@ static int dlDbpageFilter(sqlite3_vtab_cursor *pCursor,
     }
   }
 
-  rc = synthesizeHeader(pVtab, pCur->aPage);
+  pCur->iDb = iDb;
+  rc = synthesizeHeader(pVtab, iDb, pCur->aPage);
   if( rc!=SQLITE_OK ) return rc;
   pCur->hasRow = 1;
   return SQLITE_OK;
@@ -298,9 +329,14 @@ static int dlDbpageColumn(sqlite3_vtab_cursor *pCursor,
       sqlite3_result_blob(ctx, pCur->aPage, DOLTLITE_DBPAGE_PAGE_BYTES,
                           SQLITE_TRANSIENT);
       break;
-    case 2:
-      sqlite3_result_text(ctx, "main", -1, SQLITE_STATIC);
+    case 2: {
+      DbpageVtab *pVtab = (DbpageVtab*)pCursor->pVtab;
+      const char *zName = (pCur->iDb>=0 && pCur->iDb<pVtab->db->nDb
+                           && pVtab->db->aDb[pCur->iDb].zDbSName)
+                          ? pVtab->db->aDb[pCur->iDb].zDbSName : "main";
+      sqlite3_result_text(ctx, zName, -1, SQLITE_TRANSIENT);
       break;
+    }
     default:
       sqlite3_result_null(ctx);
       break;

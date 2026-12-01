@@ -52,13 +52,59 @@ run_test "unknown_schema_argument" \
 run_test "null_schema" \
   "SELECT count(*) FROM sqlite_dbpage(NULL) WHERE pgno=1;" "0" "$DB"
 
-run_test "attached_schema_unsupported" \
+run_test "attached_memory_schema_supported" \
   "ATTACH ':memory:' AS aux;
-SELECT count(*) FROM sqlite_dbpage('aux') WHERE pgno=1;" "0" "$DB"
+CREATE TABLE aux.x(a);
+SELECT count(*), quote(schema) FROM sqlite_dbpage('aux') WHERE pgno=1;" "1|'aux'" "$DB"
 
 run_test "unknown_schema_precedes_page_check" \
   "SELECT count(*) FROM sqlite_dbpage('nosuch') WHERE pgno=99;" "0" "$DB"
 
+# Issue #6107: user_version (bytes 60-63) and application_id (bytes 68-71) in
+# synthesized page 1 on main and attached DoltLite databases, plus exact pgno.
+AUX=/tmp/test_dbpage_aux_$$.db; db_rm "$AUX"
+echo "PRAGMA user_version=305419896;
+PRAGMA application_id=19088743;" | $DOLTLITE "$DB" > /dev/null 2>&1
+echo "CREATE TABLE a1(id INTEGER PRIMARY KEY);
+PRAGMA user_version=1985229328;
+PRAGMA application_id=1145324612;
+SELECT dolt_commit('-Am','aux init');" | $DOLTLITE "$AUX" > /dev/null 2>&1
+
+run_test "main_user_version_and_app_id" \
+  "SELECT hex(substr(data, 61, 4)), hex(substr(data, 69, 4)) FROM sqlite_dbpage WHERE pgno=1;" \
+  "12345678|01234567" "$DB"
+
+run_test "attached_doltlite_page1" \
+  "ATTACH '$AUX' AS aux;
+SELECT pgno, length(data), quote(schema), hex(substr(data, 61, 4)), hex(substr(data, 69, 4)) FROM sqlite_dbpage('aux') WHERE pgno=1;" \
+  "1|4096|'aux'|76543210|44444444" "$DB"
+
+run_test "attached_doltlite_where_schema" \
+  "ATTACH '$AUX' AS aux;
+SELECT count(*), quote(schema) FROM sqlite_dbpage WHERE schema='aux' AND pgno=1;" \
+  "1|'aux'" "$DB"
+
+run_test_error_match "attached_doltlite_page2_rejected" \
+  "ATTACH '$AUX' AS aux;
+SELECT length(data) FROM sqlite_dbpage('aux') WHERE pgno=2;" \
+  "doltlite: sqlite_dbpage only supports pgno=1" "$DB"
+
+run_test "pgno_non_integer_float_empty" \
+  "SELECT count(*) FROM sqlite_dbpage WHERE pgno=1.5;" "0" "$DB"
+
+run_test "pgno_non_integer_float_whole_empty" \
+  "SELECT count(*) FROM sqlite_dbpage WHERE pgno=1.0;" "0" "$DB"
+
+run_test "pgno_non_integer_text_empty" \
+  "SELECT count(*) FROM sqlite_dbpage WHERE pgno='1abc';" "0" "$DB"
+
+run_test "pgno_null_empty" \
+  "SELECT count(*) FROM sqlite_dbpage WHERE pgno IS NULL;" "0" "$DB"
+
+run_test "pgno_numeric_string_matches" \
+  "SELECT count(*) FROM sqlite_dbpage WHERE pgno='1';" "1" "$DB"
+
+db_rm "$AUX"
 db_rm "$DB"
 
 dltest_finish

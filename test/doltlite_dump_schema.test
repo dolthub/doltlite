@@ -115,5 +115,63 @@ foreach {name definition pattern} {
     }
   }
 }
+# Issue #6105: user-defined views named dolt_* must dump cleanly, while a
+# dolt_* view that references a DoltLite system table must still be rejected.
+reset_db
+db eval {
+  CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO items VALUES(1,'a'),(2,'b');
+}
+sqlite3_db_config db DEFENSIVE 0
+db eval {
+  PRAGMA writable_schema=ON;
+  INSERT INTO sqlite_master VALUES(
+    'view','dolt_summary','dolt_summary',0,
+    'CREATE VIEW dolt_summary AS SELECT count(*) AS n FROM items');
+  PRAGMA writable_schema=RESET;
+  CREATE VIEW outer_summary AS SELECT n FROM dolt_summary;
+  SELECT dolt_commit('-Am','dolt_view');
+}
+foreach ref {WORKING HEAD} {
+  do_test dump-schema-dolt-view-$ref-sqlite {
+    dump_schema_open $ref sqlite
+    set res [list [out eval {SELECT n FROM dolt_summary}] \
+                  [out eval {SELECT n FROM outer_summary}]]
+    catch {out close}
+    set res
+  } {2 2}
+
+  do_test dump-schema-dolt-view-$ref-sql {
+    set path dump-schema.sql
+    forcedelete $path
+    db eval {SELECT dolt_dump('--file-name',$path,'-r','sql','--ref',$ref)}
+    set fd [open $path rb]; set text [read $fd]; close $fd
+    list [string match {*CREATE VIEW main.dolt_summary*} $text] \
+         [string match {*CREATE VIEW main.outer_summary*} $text]
+  } {1 1}
+}
+
+reset_db
+db eval {CREATE TABLE items(id INTEGER PRIMARY KEY);}
+sqlite3_db_config db DEFENSIVE 0
+db eval {
+  PRAGMA writable_schema=ON;
+  INSERT INTO sqlite_master VALUES(
+    'view','dolt_bad_summary','dolt_bad_summary',0,
+    'CREATE VIEW dolt_bad_summary AS SELECT * FROM dolt_log');
+  PRAGMA writable_schema=RESET;
+  SELECT dolt_commit('-Am','dolt_bad_view');
+}
+foreach ref {WORKING HEAD} {
+  foreach format {sql sqlite} {
+    set path dump-schema.$format
+    forcedelete $path
+    do_test dump-schema-dolt-bad-view-$ref-$format {
+      set result [catchsql {SELECT dolt_dump('--file-name',$path,'-r',$format,'--ref',$ref)}]
+      list [lindex $result 0] [file exists $path]
+    } {1 0}
+  }
+}
+
 do_test dump-schema.no-temp {glob -nocomplain *-dump-*} {}
 finish_test
