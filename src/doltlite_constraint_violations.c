@@ -255,6 +255,12 @@ static int storeUpdatedViolations(
   int totalRows = 0;
   int rc;
   int i;
+  DoltliteVcTxnMode mode;
+
+  rc = doltliteEnsureWriteTxnAndSavepoints(db);
+  if( rc!=SQLITE_OK ) return rc;
+  mode = db->autoCommit
+      ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN;
   for(i=0; i<nTables; i++) totalRows += aTables[i].nRows;
 
   if( totalRows==0 ){
@@ -267,7 +273,7 @@ static int storeUpdatedViolations(
     rc = doltliteSetSessionConstraintViolationsCatalog(db, &newHash);
   }
   if( rc!=SQLITE_OK ) return rc;
-  return doltlitePersistOrSaveWorkingSet(db);
+  return doltlitePersistOrSaveWorkingSetAs(db, mode);
 }
 
 static int storeViolationBytes(
@@ -278,6 +284,12 @@ static int storeViolationBytes(
   int nTables
 ){
   int rc;
+  DoltliteVcTxnMode mode;
+
+  rc = doltliteEnsureWriteTxnAndSavepoints(db);
+  if( rc!=SQLITE_OK ) return rc;
+  mode = db->autoCommit
+      ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN;
   if( nTables==0 ){
     static const ProllyHash emptyHash = {{0}};
     rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
@@ -288,7 +300,7 @@ static int storeViolationBytes(
     rc = doltliteSetSessionConstraintViolationsCatalog(db, &newHash);
   }
   if( rc!=SQLITE_OK ) return rc;
-  return doltlitePersistOrSaveWorkingSet(db);
+  return doltlitePersistOrSaveWorkingSetAs(db, mode);
 }
 
 static int deleteViolationRowsFromCatalog(
@@ -491,9 +503,12 @@ int doltliteAppendConstraintViolation(
 
 int doltliteClearAllConstraintViolations(sqlite3 *db){
   static const ProllyHash emptyHash = {{0}};
-  int rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
+  int rc = doltliteEnsureWriteTxnAndSavepoints(db);
   if( rc!=SQLITE_OK ) return rc;
-  return doltlitePersistOrSaveWorkingSet(db);
+  rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
+  if( rc!=SQLITE_OK ) return rc;
+  return doltlitePersistOrSaveWorkingSetAs(
+      db, db->autoCommit ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN);
 }
 
 typedef struct CvSumVtab CvSumVtab;

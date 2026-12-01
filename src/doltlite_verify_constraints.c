@@ -54,6 +54,11 @@ static int collectChangedTables(
 ){
   struct TableEntry *aAnc = 0, *aCur = 0;
   int nAnc = 0, nCur = 0;
+  SchemaEntry *aAncSchema = 0, *aCurSchema = 0;
+  int nAncSchema = 0, nCurSchema = 0;
+  ProllyHash curHash;
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *pCache = doltliteGetCache(db);
   char **az = 0;
   int n = 0, nAlloc = 0;
   char **azDrop = 0;
@@ -65,21 +70,38 @@ static int collectChangedTables(
   *pnOut = 0;
   *pazDropped = 0;
   *pnDropped = 0;
+  memset(&curHash, 0, sizeof(curHash));
 
   if( pAncCat && !prollyHashIsEmpty(pAncCat) ){
     rc = doltliteLoadCatalog(db, pAncCat, &aAnc, &nAnc, 0);
     if( rc!=SQLITE_OK ) return rc;
   }
-  {
-    ProllyHash curHash;
-    rc = doltliteFlushCatalogToHash(db, &curHash);
-    if( rc!=SQLITE_OK ){
-      doltliteFreeCatalog(aAnc, nAnc);
-      return rc;
+  rc = doltliteFlushCatalogToHash(db, &curHash);
+  if( rc!=SQLITE_OK ){
+    doltliteFreeCatalog(aAnc, nAnc);
+    return rc;
+  }
+  rc = doltliteLoadCatalog(db, &curHash, &aCur, &nCur, 0);
+  if( rc!=SQLITE_OK ){
+    doltliteFreeCatalog(aAnc, nAnc);
+    return rc;
+  }
+  if( pAncCat && !prollyHashIsEmpty(pAncCat) ){
+    if( !cs || !pCache ){
+      rc = SQLITE_ERROR;
+    }else{
+      rc = loadSchemaFromCatalog(db, cs, pCache, pAncCat,
+                                 &aAncSchema, &nAncSchema);
+      if( rc==SQLITE_OK ){
+        rc = loadSchemaFromCatalog(db, cs, pCache, &curHash,
+                                   &aCurSchema, &nCurSchema);
+      }
     }
-    rc = doltliteLoadCatalog(db, &curHash, &aCur, &nCur, 0);
     if( rc!=SQLITE_OK ){
+      freeSchemaEntries(aAncSchema, nAncSchema);
+      freeSchemaEntries(aCurSchema, nCurSchema);
       doltliteFreeCatalog(aAnc, nAnc);
+      doltliteFreeCatalog(aCur, nCur);
       return rc;
     }
   }
@@ -90,6 +112,8 @@ static int collectChangedTables(
       "AND substr(lower(name),1,5)!='dolt_'",
       -1, &pTbls, 0);
   if( rc!=SQLITE_OK ){
+    freeSchemaEntries(aAncSchema, nAncSchema);
+    freeSchemaEntries(aCurSchema, nCurSchema);
     doltliteFreeCatalog(aAnc, nAnc);
     doltliteFreeCatalog(aCur, nCur);
     return rc;
@@ -103,7 +127,9 @@ static int collectChangedTables(
     pC = doltliteFindTableByName(aCur, nCur, zName);
     if( pA && pC
      && prollyHashCompare(&pA->root, &pC->root)==0
-     && prollyHashCompare(&pA->schemaHash, &pC->schemaHash)==0 ){
+     && prollyHashCompare(&pA->schemaHash, &pC->schemaHash)==0
+     && !doltliteIndexSchemaRowsDifferForTable(
+            aAncSchema, nAncSchema, aCurSchema, nCurSchema, zName) ){
       continue;
     }
     if( !pA && !pC ) continue;
@@ -139,6 +165,8 @@ static int collectChangedTables(
     if( !azDrop[nDrop] ){ rc = SQLITE_NOMEM; break; }
     nDrop++;
   }
+  freeSchemaEntries(aAncSchema, nAncSchema);
+  freeSchemaEntries(aCurSchema, nCurSchema);
   doltliteFreeCatalog(aAnc, nAnc);
   doltliteFreeCatalog(aCur, nCur);
   if( rc!=SQLITE_OK ){

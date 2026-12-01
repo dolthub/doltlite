@@ -83,6 +83,8 @@ static int checkWalkTable(
   MergeConstraintWalk *pWalk = (MergeConstraintWalk*)pCtx;
   int offset = 0;
   int hasRowid = 1;
+  int bSchemaUnchanged = aAnc
+      && catalogTableSchemaMatches(aAnc, nAnc, aCur, nCur, zTable);
   MergePkInfo pkInfo;
   MergeChangedRows rows;
   char *zRowid = 0;
@@ -142,7 +144,7 @@ static int checkWalkTable(
       rc = SQLITE_NOMEM;
       break;
     }
-    rc = doltlitePrepareStoredSql(db, zQuery, &pQ);
+    rc = mergeConstraintPrepareNoStrict(db, zTable, 0, zQuery, 1, &pQ);
     sqlite3_free(zQuery);
     if( rc != SQLITE_OK ){
       setConstraintError(db, pWalk->pzErrMsg, rc);
@@ -182,7 +184,7 @@ static int checkWalkTable(
           break;
         }
 
-        if( aAnc ){
+        if( bSchemaUnchanged ){
           u8 *pAncVal = 0; int nAncVal = 0;
           int ancRc = hasRowid
               ? fetchAncestorRowByName(db, aAnc, nAnc, zTable,
@@ -192,6 +194,12 @@ static int checkWalkTable(
           int preExisting = (ancRc==SQLITE_OK)
               && isRowPreExisting(pVal, nVal, pAncVal, nAncVal);
           sqlite3_free(pAncVal);
+          if( ancRc!=SQLITE_OK && ancRc!=SQLITE_NOTFOUND ){
+            sqlite3_free(pKey);
+            sqlite3_free(pVal);
+            rc = ancRc;
+            break;
+          }
           if( preExisting ){
             sqlite3_free(pKey);
             sqlite3_free(pVal);

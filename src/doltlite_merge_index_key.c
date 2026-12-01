@@ -86,6 +86,32 @@ int doltliteColumnIsVirtual(const Table *pTab, int iCol){
 #endif
 }
 
+#ifndef SQLITE_OMIT_GENERATED_COLUMNS
+static int indexExprMarkNeededVirtual(Walker *pWalker, Expr *pExpr){
+  if( pExpr->op==TK_COLUMN && pExpr->iColumn>=0 ){
+    Table *pTab = pWalker->u.pTab;
+    if( pExpr->iColumn<pTab->nCol ){
+      Column *pCol = &pTab->aCol[pExpr->iColumn];
+      if( (pCol->colFlags & (COLFLAG_VIRTUAL|COLFLAG_NOTAVAIL))==COLFLAG_VIRTUAL ){
+        pCol->colFlags |= COLFLAG_NOTAVAIL;
+        pWalker->eCode = 1;
+      }
+    }
+  }
+  return WRC_Continue;
+}
+
+static int indexExprColFlagUnion(Walker *pWalker, Expr *pExpr){
+  if( pExpr->op==TK_COLUMN && pExpr->iColumn>=0 ){
+    Table *pTab = pWalker->u.pTab;
+    if( pExpr->iColumn<pTab->nCol ){
+      pWalker->eCode |= pTab->aCol[pExpr->iColumn].colFlags;
+    }
+  }
+  return WRC_Continue;
+}
+#endif
+
 int doltlitePrepareIndexExpr(
   sqlite3 *db,
   Table *pTab,
@@ -97,6 +123,7 @@ int doltlitePrepareIndexExpr(
   Vdbe *v;
   int regOut = pTab->nCol+2;
   int i, iParam = 1, rc;
+  u32 savedStrict;
 
   *ppStmt = 0;
   sqlite3ParseObjectInit(&sParse, db);
@@ -109,18 +136,73 @@ int doltlitePrepareIndexExpr(
   sParse.nMem = regOut;
   sqlite3VdbeAddOp2(v, OP_Variable, sParse.nVar, 1);
   for(i=0; i<pTab->nCol; i++){
-    if( doltliteColumnIsVirtual(pTab, i) ){
-      pTab->aCol[i].colFlags |= COLFLAG_NOTAVAIL;
-    }else{
+    if( !doltliteColumnIsVirtual(pTab, i) ){
       sqlite3VdbeAddOp2(v, OP_Variable, iParam++,
           2+sqlite3TableColumnToStorage(pTab, i));
     }
   }
+  savedStrict = pTab->tabFlags & TF_Strict;
+  if( savedStrict ) pTab->tabFlags &= ~TF_Strict;
   sParse.iSelfTab = -2;
 #ifndef SQLITE_OMIT_GENERATED_COLUMNS
+  if( pTab->tabFlags & TF_HasVirtual ){
+    Walker w;
+    Column *pRedo;
+    int eProgress;
+    Expr *pRoot = iGenerated>=0
+        ? sqlite3ColumnExpr(pTab, &pTab->aCol[iGenerated]) : pExpr;
+    memset(&w, 0, sizeof(w));
+    w.u.pTab = pTab;
+    w.xExprCallback = indexExprMarkNeededVirtual;
+    if( iGenerated>=0 && doltliteColumnIsVirtual(pTab, iGenerated) ){
+      pTab->aCol[iGenerated].colFlags |= COLFLAG_NOTAVAIL;
+    }
+    if( pRoot ) sqlite3WalkExpr(&w, pRoot);
+    do{
+      w.eCode = 0;
+      for(i=0; i<pTab->nCol; i++){
+        if( pTab->aCol[i].colFlags & COLFLAG_NOTAVAIL ){
+          Expr *pColExpr = sqlite3ColumnExpr(pTab, &pTab->aCol[i]);
+          if( pColExpr ) sqlite3WalkExpr(&w, pColExpr);
+        }
+      }
+    }while( w.eCode );
+
+    w.xExprCallback = indexExprColFlagUnion;
+    do{
+      eProgress = 0;
+      pRedo = 0;
+      for(i=0; i<pTab->nCol; i++){
+        Column *pCol = pTab->aCol + i;
+        if( (pCol->colFlags & COLFLAG_NOTAVAIL)!=0 ){
+          int x;
+          pCol->colFlags |= COLFLAG_BUSY;
+          w.eCode = 0;
+          sqlite3WalkExpr(&w, sqlite3ColumnExpr(pTab, pCol));
+          pCol->colFlags &= ~COLFLAG_BUSY;
+          if( w.eCode & COLFLAG_NOTAVAIL ){
+            pRedo = pCol;
+            continue;
+          }
+          eProgress = 1;
+          x = 2 + sqlite3TableColumnToStorage(pTab, i);
+          sqlite3ExprCodeGeneratedColumn(&sParse, pTab, pCol, x);
+          pCol->colFlags &= ~COLFLAG_NOTAVAIL;
+        }
+      }
+    }while( pRedo && eProgress );
+    if( pRedo ){
+      sqlite3ErrorMsg(&sParse, "generated column loop on \"%s\"", pRedo->zCnName);
+    }
+  }
   if( iGenerated>=0 ){
-    sqlite3ExprCodeGeneratedColumn(&sParse, pTab,
-        &pTab->aCol[iGenerated], regOut);
+    if( doltliteColumnIsVirtual(pTab, iGenerated) ){
+      sqlite3VdbeAddOp2(v, OP_SCopy,
+          2 + sqlite3TableColumnToStorage(pTab, iGenerated), regOut);
+    }else{
+      sqlite3ExprCodeGeneratedColumn(&sParse, pTab,
+          &pTab->aCol[iGenerated], regOut);
+    }
   }else
 #else
   UNUSED_PARAMETER(iGenerated);
@@ -134,6 +216,7 @@ int doltlitePrepareIndexExpr(
     }
   }
   sParse.iSelfTab = 0;
+  if( savedStrict ) pTab->tabFlags |= savedStrict;
   sqlite3VdbeAddOp2(v, OP_ResultRow, regOut, 1);
   sqlite3VdbeSetNumCols(v, 1);
   sqlite3FinishCoding(&sParse);

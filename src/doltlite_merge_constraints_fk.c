@@ -537,11 +537,15 @@ static int fkParentExistedInAncestor(
   }
   pA = doltliteFindTableByName(aAnc, nAnc, zParentTable);
   pC = doltliteFindTableByName(aCur, nCur, zParentTable);
+  if( !pA && pC && pC->iTable>1 ){
+    pA = doltliteFindTableByNumber(aAnc, nAnc, pC->iTable);
+  }
   if( !pA ){
     *pExisted = 0;
     return SQLITE_OK;
   }
   if( !pC || pA->flags!=pC->flags
+   || (pA->zName && sqlite3_stricmp(pA->zName, zParentTable)!=0)
    || prollyHashCompare(&pA->schemaHash, &pC->schemaHash)!=0 ){
     return SQLITE_OK;
   }
@@ -581,6 +585,8 @@ static int detectFkViolationsForSpec(
   int rc;
   int stepRc = SQLITE_DONE;
   int iRow;
+  int bChildSchemaUnchanged = aAnc
+      && catalogTableSchemaMatches(aAnc, nAnc, aCur, nCur, zChildTable);
 
   if( hasRowid ){
     rc = loadMergeRowidSql(db, zChildTable, &zRowid, pzErrMsg);
@@ -611,7 +617,8 @@ static int detectFkViolationsForSpec(
   zQuery = sqlite3_str_finish(pSql);
   if( !zQuery ) return SQLITE_NOMEM;
 
-  rc = sqlite3_prepare_v2(db, zQuery, -1, &pStmt, 0);
+  rc = mergeConstraintPrepareNoStrict(
+      db, zChildTable, bParentMissing ? 0 : zParentTable, zQuery, 0, &pStmt);
   sqlite3_free(zQuery);
   if( rc!=SQLITE_OK ) return rc;
   nKeyCol = hasRowid ? 1 : pChildPk->nPk;
@@ -661,7 +668,7 @@ static int detectFkViolationsForSpec(
         }
       }
 
-      if( aAnc ){
+      if( bChildSchemaUnchanged ){
         u8 *pAncVal = 0; int nAncVal = 0;
         int ancRc = hasRowid
             ? fetchAncestorRowByName(db, aAnc, nAnc, zChildTable,
@@ -672,6 +679,12 @@ static int detectFkViolationsForSpec(
             && isRowPreExisting(pVal, nVal, pAncVal, nAncVal);
         int existed = 0;
         sqlite3_free(pAncVal);
+        if( ancRc!=SQLITE_OK && ancRc!=SQLITE_NOTFOUND ){
+          sqlite3_free(pKey);
+          sqlite3_free(pVal);
+          rc = ancRc;
+          break;
+        }
         if( preExisting && bParentKeysRemoved ){
           rc = fkParentExistedInAncestor(db, aAnc, nAnc, aCur, nCur,
               zParentTable, azTo, nCol, &ancParent, pStmt, nKeyCol, &existed);

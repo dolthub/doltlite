@@ -39,6 +39,19 @@ int catalogTableChanged(
   struct TableEntry *aCur, int nCur,
   const char *zTable
 );
+int catalogTableSchemaMatches(
+  struct TableEntry *aAnc, int nAnc,
+  struct TableEntry *aCur, int nCur,
+  const char *zTable
+);
+int mergeConstraintPrepareNoStrict(
+  sqlite3 *db,
+  const char *zTable1,
+  const char *zTable2,
+  const char *zSql,
+  int bStoredSql,
+  sqlite3_stmt **ppStmt
+);
 typedef int (*MergeUserTableWalk)(
   sqlite3 *db,
   const char *zTable,

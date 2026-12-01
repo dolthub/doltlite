@@ -75,4 +75,215 @@ do_test doltlite_merge_constraint_prune-2.1 {
   }
 } {1 {Committing this transaction resulted in a working set with constraint violations, transaction rolled back.}}
 
+# VIRTUAL generated columns referenced in short-circuiting CASE/AND/OR index
+# and FK expressions must be eagerly computed rather than left NULL.
+reset_db
+do_test doltlite_merge_constraint_prune-3.1 {
+  execsql {
+    CREATE TABLE t(
+      id INT PRIMARY KEY,
+      a INT,
+      b INT,
+      v INT AS (b * 2) VIRTUAL
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX i_case ON t(CASE WHEN a > 0 THEN v ELSE v + 10 END);
+    CREATE UNIQUE INDEX i_part ON t(b) WHERE (a > 0 AND v > 0) OR v = 20;
+    INSERT INTO t(id, a, b) VALUES(1, 1, 5);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    INSERT INTO t(id, a, b) VALUES(2, 0, 10);
+    SELECT dolt_commit('-Am','side');
+    SELECT dolt_checkout('main');
+    INSERT INTO t(id, a, b) VALUES(3, 0, 15);
+    SELECT dolt_commit('-Am','main');
+  }
+  list [string length [execsql {SELECT dolt_merge('side')}]] \
+       [execsql {
+         SELECT id FROM t INDEXED BY i_case
+          WHERE (CASE WHEN a > 0 THEN v ELSE v + 10 END)=30;
+         SELECT id FROM t INDEXED BY i_part
+          WHERE (a > 0 AND v > 0) OR v = 20 ORDER BY id;
+         PRAGMA integrity_check;
+       }]
+} {40 {2 1 2 ok}}
+
+reset_db
+do_test doltlite_merge_constraint_prune-3.2 {
+  execsql {
+    CREATE TABLE t(
+      id INT PRIMARY KEY,
+      a INT,
+      b INT,
+      v INT AS (b * 2) VIRTUAL
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX i_case ON t(CASE WHEN a > 0 THEN v ELSE v + 10 END);
+    CREATE UNIQUE INDEX i_part ON t(b) WHERE (a > 0 AND v > 0) OR v = 20;
+    INSERT INTO t(id, a, b) VALUES(1, 0, 5);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    INSERT INTO t(id, a, b) VALUES(2, 0, 10);
+    SELECT dolt_commit('-Am','side');
+    SELECT dolt_checkout('main');
+    INSERT INTO t(id, a, b) VALUES(3, 0, 10);
+    SELECT dolt_commit('-Am','main');
+  }
+  execsql BEGIN
+  set res [catchsql {SELECT dolt_merge('side')}]
+  set ids [execsql {SELECT id FROM dolt_constraint_violations_t ORDER BY id}]
+  set types [execsql {SELECT DISTINCT violation_type FROM dolt_constraint_violations_t}]
+  execsql ROLLBACK
+  list [lindex $res 0] [string match {*constraint violations*} [lindex $res 1]] \
+       $ids $types
+} {1 1 {2 2 3 3} {{unique index}}}
+
+reset_db
+do_test doltlite_merge_constraint_prune-3.3 {
+  execsql {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(
+      id INT PRIMARY KEY,
+      a INT,
+      b INT,
+      v1 INT AS (b * 2) VIRTUAL,
+      v2 INT AS (CASE WHEN a > 0 THEN v1 ELSE v1 + 10 END) VIRTUAL
+    );
+    CREATE UNIQUE INDEX ip ON p(v2);
+    CREATE TABLE c(id INT PRIMARY KEY, ref INT REFERENCES p(v2));
+    INSERT INTO p(id, a, b) VALUES(1, 0, 5), (2, 1, 12);
+    INSERT INTO c VALUES(1, 20);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    INSERT INTO c VALUES(2, 20);
+    SELECT dolt_commit('-Am','side');
+    SELECT dolt_checkout('main');
+    INSERT INTO p(id, a, b) VALUES(3, 0, 15);
+    SELECT dolt_commit('-Am','main');
+  }
+  list [string length [execsql {SELECT dolt_merge('side')}]] \
+       [execsql {SELECT count(*) FROM c; PRAGMA integrity_check}]
+} {40 {2 ok}}
+
+# CREATE UNIQUE INDEX changes index schema rows without changing TableEntry.schemaHash;
+# both default dolt_verify_constraints() and merge/cherry-pick unique detection
+# must inspect the table.
+reset_db
+do_test doltlite_merge_constraint_prune-4.1 {
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 10), (2, 10);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','idx');
+    DELETE FROM t WHERE id=2;
+    SELECT dolt_commit('-Am','del');
+    CREATE UNIQUE INDEX uq ON t(v);
+    SELECT dolt_commit('-Am','add_uq');
+    SELECT dolt_checkout('main');
+  }
+  execsql BEGIN
+  set cp [catchsql {SELECT dolt_cherry_pick('idx')}]
+  set mergedIds [execsql {SELECT id FROM dolt_constraint_violations_t ORDER BY id}]
+  execsql {DELETE FROM dolt_constraint_violations_t}
+  set defVerify [execsql {SELECT dolt_verify_constraints()}]
+  set defIds [execsql {SELECT id FROM dolt_constraint_violations_t ORDER BY id}]
+  execsql ROLLBACK
+  list [lindex $cp 0] [string match {*constraint violations*} [lindex $cp 1]] \
+       $mergedIds $defVerify $defIds
+} {1 1 {1 2} 1 {1 2}}
+
+# Unchanged row bytes must not be skipped as pre-existing when table schemaHash
+# changed (e.g. ALTER TABLE ADD COLUMN with a violating DEFAULT).
+reset_db
+do_test doltlite_merge_constraint_prune-5.1 {
+  execsql {
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES(1), (999);
+    CREATE TABLE c(id INTEGER PRIMARY KEY);
+    INSERT INTO c VALUES(1);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    ALTER TABLE c ADD COLUMN pid INT DEFAULT 999 REFERENCES p(id);
+    SELECT dolt_commit('-Am','add_fk_col');
+    SELECT dolt_checkout('main');
+    DELETE FROM p WHERE id=999;
+    SELECT dolt_commit('-Am','del_parent');
+  }
+  execsql BEGIN
+  set res [catchsql {SELECT dolt_merge('side')}]
+  set rows [execsql {SELECT violation_type, id, pid FROM dolt_constraint_violations_c}]
+  execsql ROLLBACK
+  list [lindex $res 0] [string match {*constraint violations*} [lindex $res 1]] $rows
+} {1 1 {{foreign key} 1 999}}
+
+reset_db
+do_test doltlite_merge_constraint_prune-5.2 {
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    PRAGMA ignore_check_constraints=ON;
+    ALTER TABLE t ADD COLUMN b INT DEFAULT -5 CHECK(b > 0);
+    PRAGMA ignore_check_constraints=OFF;
+    SELECT dolt_commit('-Am','add_check_col');
+    SELECT dolt_checkout('main');
+    INSERT INTO t VALUES(2, 20);
+    SELECT dolt_commit('-Am','main_row');
+  }
+  execsql BEGIN
+  set res [catchsql {SELECT dolt_merge('side')}]
+  set rows [execsql {SELECT violation_type, id, b FROM dolt_constraint_violations_t ORDER BY id}]
+  execsql ROLLBACK
+  list [lindex $res 0] [string match {*constraint violations*} [lindex $res 1]] $rows
+} {1 1 {{check constraint} 1 -5 {check constraint} 2 -5}}
+
+# Renamed FK parent table must still be recognized as existing in ancestor.
+reset_db
+do_test doltlite_merge_constraint_prune-5.3 {
+  execsql {
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id));
+    INSERT INTO p VALUES(1), (2);
+    INSERT INTO c VALUES(1, 1), (2, 2);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    ALTER TABLE p RENAME TO p2;
+    DELETE FROM p2 WHERE id=2;
+    SELECT dolt_commit('-Am','rename_and_del');
+    SELECT dolt_checkout('main');
+    INSERT INTO c VALUES(3, 1);
+    SELECT dolt_commit('-Am','main_child');
+  }
+  execsql BEGIN
+  set res [catchsql {SELECT dolt_merge('side')}]
+  set rows [execsql {SELECT violation_type, id, pid FROM dolt_constraint_violations_c}]
+  execsql ROLLBACK
+  list [lindex $res 0] [string match {*constraint violations*} [lindex $res 1]] $rows
+} {1 1 {{foreign key} 2 2}}
+
+# Untouched pre-existing WITHOUT ROWID rows stored with nVal==0 must not be
+# falsely flagged as newly introduced FK or CHECK violations during merge.
+reset_db
+do_test doltlite_merge_constraint_prune-6.1 {
+  execsql {
+    CREATE TABLE p(id INT PRIMARY KEY);
+    INSERT INTO p VALUES(1), (2);
+    CREATE TABLE c(
+      id INT,
+      pid INT,
+      PRIMARY KEY(id, pid),
+      FOREIGN KEY(pid) REFERENCES p(id)
+    ) WITHOUT ROWID;
+    INSERT INTO c VALUES(1, 1), (10, 999);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_checkout('-b','side');
+    INSERT INTO c VALUES(2, 1);
+    SELECT dolt_commit('-Am','side_row');
+    SELECT dolt_checkout('main');
+    DELETE FROM p WHERE id=2;
+    SELECT dolt_commit('-Am','del_unused_parent');
+  }
+  list [string length [execsql {SELECT dolt_merge('side')}]] \
+       [execsql {SELECT id, pid FROM c ORDER BY id; SELECT count(*) FROM dolt_constraint_violations}]
+} {40 {1 1 2 1 10 999 0}}
+
 finish_test
