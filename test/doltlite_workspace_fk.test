@@ -359,4 +359,63 @@ do_execsql_test workspace-fk-counters-failure-state {
   SELECT count(*) FROM dolt_workspace_t;
 } {0 0 44 0 2}
 
+# WITHOUT ROWID tables with PK-level COLLATE NOCASE/RTRIM/BINARY under FK=ON:
+# discarding case-only or trailing-space-only PK edits must match using the
+# PK collation rather than the column's default collation.
+reset_db
+do_execsql_test workspace-fk-without-rowid-pk-nocase {
+  PRAGMA foreign_keys=ON;
+  CREATE TABLE ref(v TEXT PRIMARY KEY);
+  INSERT INTO ref VALUES('old'),('new');
+  CREATE TABLE p(k TEXT, v TEXT REFERENCES ref(v),
+                 PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID;
+  INSERT INTO p VALUES('abc','old');
+  SELECT length(dolt_commit('-Am','base'));
+  UPDATE p SET k='ABC', v='new' WHERE k='abc' COLLATE NOCASE;
+  SELECT diff_type, from_k, to_k FROM dolt_workspace_p;
+  DELETE FROM dolt_workspace_p;
+  SELECT k, v FROM p;
+  SELECT count(*) FROM dolt_workspace_p;
+  PRAGMA foreign_key_check;
+  PRAGMA integrity_check;
+} {40 modified abc ABC abc old 0 ok}
+
+reset_db
+do_execsql_test workspace-fk-without-rowid-pk-rtrim {
+  PRAGMA foreign_keys=ON;
+  CREATE TABLE ref(v TEXT PRIMARY KEY);
+  INSERT INTO ref VALUES('old'),('new');
+  CREATE TABLE p(k TEXT, v TEXT REFERENCES ref(v),
+                 PRIMARY KEY(k COLLATE RTRIM)) WITHOUT ROWID;
+  INSERT INTO p VALUES('abc','old');
+  SELECT length(dolt_commit('-Am','base'));
+  UPDATE p SET k='abc   ', v='new' WHERE k='abc' COLLATE RTRIM;
+  SELECT diff_type, length(from_k), length(to_k) FROM dolt_workspace_p;
+  DELETE FROM dolt_workspace_p;
+  SELECT k, length(k), v FROM p;
+  SELECT count(*) FROM dolt_workspace_p;
+  PRAGMA foreign_key_check;
+  PRAGMA integrity_check;
+} {40 modified 3 6 abc 3 old 0 ok}
+
+reset_db
+do_execsql_test workspace-fk-without-rowid-pk-binary-on-nocase-col {
+  PRAGMA foreign_keys=ON;
+  CREATE TABLE ref(v TEXT PRIMARY KEY);
+  INSERT INTO ref VALUES('v1'),('v1-new'),('v2'),('v3');
+  CREATE TABLE p(
+    k TEXT COLLATE NOCASE, v TEXT REFERENCES ref(v),
+    PRIMARY KEY(k COLLATE BINARY)
+  ) WITHOUT ROWID;
+  INSERT INTO p VALUES('abc','v1'),('ABC','v2');
+  SELECT length(dolt_commit('-Am','base'));
+  UPDATE p SET v='v1-new' WHERE k='abc' COLLATE BINARY;
+  INSERT INTO p VALUES('def','v3');
+  DELETE FROM dolt_workspace_p;
+  SELECT k, v FROM p ORDER BY k COLLATE BINARY;
+  SELECT count(*) FROM dolt_workspace_p;
+  PRAGMA foreign_key_check;
+  PRAGMA integrity_check;
+} {40 ABC v2 abc v1 0 ok}
+
 finish_test

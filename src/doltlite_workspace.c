@@ -711,8 +711,109 @@ static Pgno wsFindStagedIndexRootpage(
   return 0;
 }
 
+static int wsRecordFieldCount(const DoltliteColInfo *ci){
+  int i;
+  int n = 0;
+  if( !ci || ci->nCol<=0 ) return 0;
+  if( ci->aColToRec ){
+    for(i=0; i<ci->nCol; i++){
+      if( ci->aColToRec[i]>=n ) n = ci->aColToRec[i]+1;
+    }
+    return n;
+  }
+  if( ci->bHasRowid && ci->iPkCol>=0 ) return ci->nCol-1;
+  return ci->nCol;
+}
+
+/* Narrower staged schema on a newly staged table (absent in HEAD) is safe for
+** wsProjectRecord only when working merely appended trailing columns to the
+** exact staged column prefix with identical key shape and record slots. */
+static int wsSchemaIsPureTrailingAdd(
+  sqlite3 *db,
+  const ProllyHash *pStagedCat,
+  const ProllyHash *pStagedSchema,
+  const ProllyHash *pWorkCat,
+  const ProllyHash *pWorkSchema,
+  const char *zTable,
+  const DoltliteColInfo *pDeclared,
+  int *pbTrailingAdd
+){
+  DoltliteSideCols stagedSide, workSide;
+  const DoltliteColInfo *s, *w;
+  int nKeep, i, rc;
+
+  *pbTrailingAdd = 0;
+  memset(&stagedSide, 0, sizeof(stagedSide));
+  memset(&workSide, 0, sizeof(workSide));
+  rc = doltliteSideColsLoad(db, pStagedCat, pStagedSchema, zTable,
+                            pDeclared, 1, &stagedSide);
+  if( rc==SQLITE_OK ){
+    rc = doltliteSideColsLoad(db, pWorkCat, pWorkSchema, zTable,
+                              pDeclared, 1, &workSide);
+  }
+  if( rc!=SQLITE_OK || !stagedSide.valid || !workSide.valid ){
+    doltliteSideColsClear(&stagedSide);
+    doltliteSideColsClear(&workSide);
+    return rc;
+  }
+  s = &stagedSide.ci;
+  w = &workSide.ci;
+  if( s->bHasRowid!=w->bHasRowid
+   || s->iPkCol!=w->iPkCol
+   || s->nPk!=w->nPk
+   || s->nCol<=0
+   || s->nCol>=w->nCol
+   || !s->azName || !w->azName
+   || !s->aColToRec || !w->aColToRec
+   || !s->aAffinity || !w->aAffinity
+   || !s->aGenerated || !w->aGenerated ){
+    goto trailing_done;
+  }
+  if( !s->bHasRowid && s->nPk>0 ){
+    if( !s->aPkSortFlags || !w->aPkSortFlags
+     || !s->azPkColl || !w->azPkColl ){
+      goto trailing_done;
+    }
+    for(i=0; i<s->nPk; i++){
+      if( s->aPkSortFlags[i]!=w->aPkSortFlags[i]
+       || !s->azPkColl[i] || !w->azPkColl[i]
+       || sqlite3_stricmp(s->azPkColl[i], w->azPkColl[i])!=0 ){
+        goto trailing_done;
+      }
+    }
+  }
+  nKeep = wsRecordFieldCount(s);
+  for(i=0; i<s->nCol; i++){
+    const char *zDeclS = s->azDecl ? s->azDecl[i] : 0;
+    const char *zDeclW = w->azDecl ? w->azDecl[i] : 0;
+    if( !s->azName[i] || !w->azName[i]
+     || sqlite3_stricmp(s->azName[i], w->azName[i])!=0
+     || s->aColToRec[i]!=w->aColToRec[i]
+     || s->aAffinity[i]!=w->aAffinity[i]
+     || s->aGenerated[i]!=w->aGenerated[i] ){
+      goto trailing_done;
+    }
+    if( (zDeclS==0)!=(zDeclW==0)
+     || (zDeclS && strcmp(zDeclS, zDeclW)!=0) ){
+      goto trailing_done;
+    }
+  }
+  for(i=s->nCol; i<w->nCol; i++){
+    if( w->aColToRec[i]>=0 && w->aColToRec[i]<nKeep ){
+      goto trailing_done;
+    }
+  }
+  *pbTrailingAdd = 1;
+
+trailing_done:
+  doltliteSideColsClear(&stagedSide);
+  doltliteSideColsClear(&workSide);
+  return SQLITE_OK;
+}
+
 static int wsTableSchemaChanged(
-  sqlite3 *db, const char *zTable, int *pChanged
+  sqlite3 *db, const char *zTable, const DoltliteColInfo *pDeclared,
+  int *pChanged
 ){
   ProllyHash headHash, headCat, stagedCat, workCat;
   ProllyHash headRoot, stagedRoot, workRoot;
@@ -748,12 +849,26 @@ static int wsTableSchemaChanged(
   }
   if( headRc==SQLITE_NOTFOUND && workRc==SQLITE_OK ){
     if( hasSeparateStaged && stagedRc==SQLITE_OK ){
+      if( prollyHashCompare(&stagedSchema, &workSchema)!=0 ){
+        int bTrailingAdd = 0;
+        rc = wsSchemaIsPureTrailingAdd(db, &stagedCat, &stagedSchema,
+                                       &workCat, &workSchema, zTable,
+                                       pDeclared, &bTrailingAdd);
+        if( rc!=SQLITE_OK ) return rc;
+        if( !bTrailingAdd ){
+          *pChanged = 1;
+          return SQLITE_OK;
+        }
+      }
       return wsIndexSchemaChangedBetween(db, &stagedCat, &workCat, zTable,
                                          pChanged);
     }
     return SQLITE_OK;
   }
-  if( headRc==SQLITE_NOTFOUND && workRc==SQLITE_NOTFOUND ) return SQLITE_OK;
+  if( headRc==SQLITE_NOTFOUND && workRc==SQLITE_NOTFOUND ){
+    if( hasSeparateStaged && stagedRc==SQLITE_OK ) *pChanged = 1;
+    return SQLITE_OK;
+  }
   if( headRc==SQLITE_NOTFOUND || workRc==SQLITE_NOTFOUND ){
     *pChanged = 1;
     return SQLITE_OK;
@@ -857,20 +972,6 @@ static int wsEnsureEmptyStagedTable(
   freeSchemaEntries(aWorkSchema, nWorkSchema);
   doltliteFreeCatalog(aWork, nWork);
   return rc;
-}
-
-static int wsRecordFieldCount(const DoltliteColInfo *ci){
-  int i;
-  int n = 0;
-  if( !ci || ci->nCol<=0 ) return 0;
-  if( ci->aColToRec ){
-    for(i=0; i<ci->nCol; i++){
-      if( ci->aColToRec[i]>=n ) n = ci->aColToRec[i]+1;
-    }
-    return n;
-  }
-  if( ci->bHasRowid && ci->iPkCol>=0 ) return ci->nCol-1;
-  return ci->nCol;
 }
 
 static int wsProjectRecord(
@@ -1185,7 +1286,7 @@ static int wsRefuseSchemaChange(WorkspaceVtab *p){
   int rc;
   if( !pChanges ) return SQLITE_NOMEM;
   if( pChanges->pSchemaChecked==p ) return SQLITE_OK;
-  rc = wsTableSchemaChanged(p->db, p->zTableName, &schemaChanged);
+  rc = wsTableSchemaChanged(p->db, p->zTableName, &p->cols, &schemaChanged);
   if( rc!=SQLITE_OK ) return rc;
   if( schemaChanged ){
     p->base.zErrMsg = sqlite3_mprintf(
@@ -1465,8 +1566,14 @@ static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab){
       Index *pPk = sqlite3PrimaryKeyIndex(pTab);
       for(i=0; i<pPk->nKeyCol; i++){
         int col = pPk->aiColumn[i];
-        sqlite3_str_appendf(pSql, "%s\"%w\" IS ?%d",
-            i ? " AND " : "", pCols->azName[col], col+1);
+        const char *zColl = pPk->azColl ? pPk->azColl[i] : 0;
+        if( zColl && zColl[0] ){
+          sqlite3_str_appendf(pSql, "%s\"%w\" COLLATE \"%w\" IS ?%d",
+              i ? " AND " : "", pCols->azName[col], zColl, col+1);
+        }else{
+          sqlite3_str_appendf(pSql, "%s\"%w\" IS ?%d",
+              i ? " AND " : "", pCols->azName[col], col+1);
+        }
       }
     }
   }

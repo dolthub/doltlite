@@ -178,4 +178,56 @@ foreach encoding {UTF-8 UTF-16le UTF-16be} {
   } {0}
 }
 
+# Newly created table staged in STAGED (absent in HEAD), then altered in WORKING:
+# workspace mutations must reject staging/discarding across non-trailing schema
+# changes (drop/rename/replace columns) that would shift staged column slots.
+foreach {name alter_sql insert_sql} {
+  drop_col {ALTER TABLE t DROP COLUMN b}
+           {INSERT INTO t VALUES(2,'a2')}
+  drop_and_add {ALTER TABLE t DROP COLUMN b; ALTER TABLE t ADD COLUMN c TEXT}
+               {INSERT INTO t VALUES(2,'a2','c2')}
+  drop_and_add2 {ALTER TABLE t DROP COLUMN b; ALTER TABLE t ADD COLUMN c TEXT; ALTER TABLE t ADD COLUMN d TEXT}
+                {INSERT INTO t VALUES(2,'a2','c2','d2')}
+  rename_col {ALTER TABLE t RENAME COLUMN b TO b2}
+             {INSERT INTO t VALUES(2,'a2','b2')}
+  rename_and_add {ALTER TABLE t RENAME COLUMN b TO b2; ALTER TABLE t ADD COLUMN c TEXT}
+                 {INSERT INTO t VALUES(2,'a2','b2','c2')}
+} {
+  reset_db
+  execsql {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am','init');
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+    INSERT INTO t VALUES(1,'a1','b1');
+    SELECT dolt_add('t');
+  }
+  execsql $alter_sql
+  execsql $insert_sql
+  do_catchsql_test workspace-new-staged-alter-$name-stage {
+    UPDATE dolt_workspace_t SET staged=1;
+  } {1 {dolt_workspace_t table is not modifiable due to schema change}}
+  do_catchsql_test workspace-new-staged-alter-$name-discard {
+    DELETE FROM dolt_workspace_t WHERE staged=0;
+  } {1 {dolt_workspace_t table is not modifiable due to schema change}}
+  do_execsql_test workspace-new-staged-alter-$name-intact {
+    SELECT id, a, b FROM dolt_at_t('STAGED') ORDER BY id;
+    PRAGMA integrity_check;
+  } {1 a1 b1 ok}
+}
+
+# Positive control: newly created & staged table without ALTER TABLE still
+# allows staging additional rows via dolt_workspace_<t>.
+reset_db
+do_execsql_test workspace-new-staged-no-alter-ok {
+  CREATE TABLE base(id INTEGER PRIMARY KEY);
+  SELECT length(dolt_commit('-Am','init'));
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+  INSERT INTO t VALUES(1,'a1','b1');
+  SELECT dolt_add('t');
+  INSERT INTO t VALUES(2,'a2','b2');
+  UPDATE dolt_workspace_t SET staged=1;
+  SELECT id, a, b FROM dolt_at_t('STAGED') ORDER BY id;
+  PRAGMA integrity_check;
+} {40 0 1 a1 b1 2 a2 b2 ok}
+
 finish_test
