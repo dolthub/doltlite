@@ -141,7 +141,7 @@ static int schemasFilter(sqlite3_vtab_cursor *pCursor,
   pSql = sqlite3_str_new(pVtab->db);
   if( !pSql ) return SQLITE_NOMEM;
   sqlite3_str_appendall(pSql,
-    "SELECT type, name, sql FROM sqlite_schema "
+    "SELECT type, name, sql FROM main.sqlite_schema "
     "WHERE type IN ('view','trigger')");
   if( idxNum & SCHEMAS_IDX_TYPE_EQ ){
     sqlite3_str_appendall(pSql, " AND type=?");
@@ -967,11 +967,16 @@ int doltliteRevertViewsAndTriggers(
   for(bTrigger=0; rc==SQLITE_OK && bTrigger<2; bTrigger++)
   for(i=0; rc==SQLITE_OK && i<nSourceSchema; i++){
     const char *zType = aSourceSchema[i].zType;
+    char *zCreate = 0;
     char *zDetail = 0;
     char *zMsg = 0;
     if( !zType || !aSourceSchema[i].zSql ) continue;
     if( strcmp(zType, bTrigger ? "trigger" : "view")!=0 ) continue;
-    rc = doltliteExecStoredSql(db, aSourceSchema[i].zSql);
+    zCreate = doltliteCheckoutQualifyCreateMain(
+        aSourceSchema[i].zSql, bTrigger ? TK_TRIGGER : TK_VIEW);
+    if( !zCreate ){ rc = SQLITE_NOMEM; break; }
+    rc = doltliteExecStoredSql(db, zCreate);
+    sqlite3_free(zCreate);
     if( rc==SQLITE_OK || rc==SQLITE_NOMEM ) continue;
     /* Copy first: ErrorWithMsg replaces the connection string this reads. */
     zDetail = sqlite3_mprintf("%s", sqlite3_errmsg(db));

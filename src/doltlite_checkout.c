@@ -722,7 +722,7 @@ static int checkoutReconcileTableIndexes(
   int i, j, rc;
 
   rc = sqlite3_prepare_v2(db,
-      "SELECT name, sql FROM sqlite_master"
+      "SELECT name, sql FROM main.sqlite_master"
       " WHERE type='index' AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL",
       -1, &pStmt, 0);
   if( rc!=SQLITE_OK ) return rc;

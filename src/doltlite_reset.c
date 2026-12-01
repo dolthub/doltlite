@@ -630,7 +630,7 @@ static int doltlitePreserveUntrackedOnHardReset(
   }
   if( rc==SQLITE_OK ){
     rc = sqlite3_prepare_v2(db,
-        "SELECT m.name, m.type FROM sqlite_master AS m "
+        "SELECT m.name, m.type FROM main.sqlite_master AS m "
         "WHERE m.type IN ('table','view','trigger') "
         "AND (substr(lower(m.name),1,7)!='sqlite_' OR m.name='sqlite_sequence')",
         -1, &pStmt, 0);
@@ -686,7 +686,8 @@ static int doltlitePreserveUntrackedOnHardReset(
   if( rc==SQLITE_OK && nUntracked>0 ){
     int nKeep = 0;
     rc = sqlite3_prepare_v2(db,
-        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?",
+        "SELECT name FROM main.sqlite_master"
+        " WHERE type='index' AND tbl_name=? COLLATE NOCASE",
         -1, &pStmt, 0);
     if( rc==SQLITE_OK ){
       for(j=0; j<nUntracked; j++){
@@ -728,7 +729,8 @@ static int doltlitePreserveUntrackedOnHardReset(
   /* An untracked table's indexes carry their own catalog entries. */
   if( rc==SQLITE_OK && nUntracked>0 ){
     rc = sqlite3_prepare_v2(db,
-        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?",
+        "SELECT name FROM main.sqlite_master"
+        " WHERE type='index' AND tbl_name=? COLLATE NOCASE",
         -1, &pStmt, 0);
     for(j=0; rc==SQLITE_OK && j<nUntracked; j++){
       int stepRc;

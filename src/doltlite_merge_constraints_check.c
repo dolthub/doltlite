@@ -1397,7 +1397,7 @@ int schemaInstallDeferredClauses(
   int i, nAdd = 0, nChange = 0, rc;
   if( nClauses<=0 || !zTable ) return SQLITE_OK;
   rc = sqlite3_prepare_v2(db,
-      "SELECT sql FROM sqlite_master"
+      "SELECT sql FROM main.sqlite_master"
       " WHERE type='table' AND name=? COLLATE NOCASE",
       -1, &pSel, 0);
   if( rc!=SQLITE_OK ) return rc;
@@ -1440,7 +1440,7 @@ int schemaInstallDeferredClauses(
   savedFlags = db->flags;
   db->flags = (savedFlags & ~(u64)SQLITE_Defensive) | SQLITE_WriteSchema;
   rc = sqlite3_prepare_v2(db,
-      "UPDATE sqlite_master SET sql=?"
+      "UPDATE main.sqlite_master SET sql=?"
       " WHERE type='table' AND name=? COLLATE NOCASE",
       -1, &pUp, 0);
   if( rc==SQLITE_OK ){

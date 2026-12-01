@@ -422,7 +422,7 @@ static int retargetRelayoutIndexBeforeActions(
         }
         if( rc!=SQLITE_OK ) goto done;
       }
-      rc = sqlite3_exec(tmp, "SELECT 1 FROM sqlite_schema LIMIT 1", 0, 0, 0);
+      rc = sqlite3_exec(tmp, "SELECT 1 FROM main.sqlite_schema LIMIT 1", 0, 0, 0);
       if( rc!=SQLITE_OK ) goto done;
       pSrcTable = sqlite3FindTable(tmp, pIndex->zTblName, "main");
       if( !pSrcTable ){ rc = SQLITE_CORRUPT; goto done; }
@@ -443,7 +443,7 @@ static int retargetRelayoutIndexBeforeActions(
   }
   if( bRewrite ){
     rc = sqlite3_prepare_v2(tmp,
-        "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?",
+        "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name=? COLLATE NOCASE",
         -1, &stmt, 0);
     if( rc==SQLITE_OK ) rc = sqlite3_bind_text(stmt, 1, pIndex->zName, -1, SQLITE_STATIC);
     if( rc==SQLITE_OK ){
@@ -505,7 +505,7 @@ static int tableSqlLacksIndex(const char *zSql, const char *zIndex){
     /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
     tmp->mDbFlags |= DBFLAG_DoltliteDump;
     if( sqlite3_exec(tmp, zSql, 0, 0, 0)==SQLITE_OK
-     && sqlite3_exec(tmp, "SELECT 1 FROM sqlite_schema LIMIT 1", 0, 0, 0)
+     && sqlite3_exec(tmp, "SELECT 1 FROM main.sqlite_schema LIMIT 1", 0, 0, 0)
           ==SQLITE_OK ){
       sqlite3_mutex_enter(tmp->mutex);
       bLacks = sqlite3FindIndex(tmp, zIndex, "main")==0;
