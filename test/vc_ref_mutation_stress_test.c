@@ -1206,7 +1206,7 @@ static void runConcurrentGcPeerStress(void){
 
     for(i=0; i<nBranches; i++){
       char sql[256];
-      snprintf(sql, sizeof(sql), "SELECT dolt_checkout('%s')", branches[i]);
+      snprintf(sql, sizeof(sql), "SELECT dolt_checkout('%.63s')", branches[i]);
       rc = queryTextStrict(db, sql, out, sizeof(out), err, sizeof(err));
       check("gc_peer_verify_checkout_surviving",
             rc==SQLITE_OK && !isForbiddenRcOrMsg(rc, err));
