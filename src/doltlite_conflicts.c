@@ -1960,12 +1960,10 @@ static void conflictsResolveParsedFunc(
     aObject = sqlite3_malloc(nTables);
     azSideView = sqlite3_malloc64(sizeof(char*)*(sqlite3_uint64)nTables);
     aResolved = sqlite3_malloc(nTables);
+    if( aObject ) memset(aObject, 0, (size_t)nTables);
+    if( azSideView ) memset(azSideView, 0, sizeof(char*)*(sqlite3_uint64)nTables);
+    if( aResolved ) memset(aResolved, 0, (size_t)nTables);
     if( !aObject || !azSideView || !aResolved ) rc = SQLITE_NOMEM;
-    else{
-      memset(aObject, 0, nTables);
-      memset(azSideView, 0, sizeof(char*)*nTables);
-      memset(aResolved, 0, (size_t)nTables);
-    }
     if( rc==SQLITE_OK && !useOurs ){
       aaFkBefore = sqlite3_malloc64(sizeof(ConflictsFkCount*)*(sqlite3_uint64)nTables);
       anFkBefore = sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)nTables);

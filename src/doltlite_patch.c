@@ -676,11 +676,15 @@ static int patchSchemaLoad(const SchemaEntry *pEntry, PatchSchema *pOut){
     Table *pTab = sqlite3FindTable(pOut->db, pEntry->zName, "main");
     pOut->aDflt = sqlite3_malloc64(
         (sqlite3_uint64)pOut->col.nCol * sizeof(PatchValue));
+    if( pOut->aDflt ){
+      memset(pOut->aDflt, 0, (size_t)pOut->col.nCol * sizeof(PatchValue));
+    }
     pOut->apDfltKeep = sqlite3_malloc64(
         (sqlite3_uint64)pOut->col.nCol * sizeof(u8*));
+    if( pOut->apDfltKeep ){
+      memset(pOut->apDfltKeep, 0, (size_t)pOut->col.nCol * sizeof(u8*));
+    }
     if( !pOut->aDflt || !pOut->apDfltKeep ){ rc = SQLITE_NOMEM; goto done; }
-    memset(pOut->aDflt, 0, (size_t)pOut->col.nCol * sizeof(PatchValue));
-    memset(pOut->apDfltKeep, 0, (size_t)pOut->col.nCol * sizeof(u8*));
     for(i=0; i<pOut->col.nCol; i++){
       int iTabCol = pTab ? sqlite3ColumnIndex(pTab, pOut->col.azName[i]) : -1;
       rc = patchLoadColumnDefault(pOut->db, pTab, iTabCol,

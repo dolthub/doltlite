@@ -1,0 +1,559 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+source $testdir/malloc_common.tcl
+
+set testprefix doltlite_vc_faultsim
+
+# Helper: verify that a faultsim trial either produced the exact expected
+# success result or failed cleanly only when a fault was injected.
+proc vc_faultsim_check {expected} {
+  upvar testrc testrc testresult testresult testnfail testnfail
+  if {$testrc == 0} {
+    if {$testresult ne $expected} {
+      error "unexpected success result: got {$testresult} expected {$expected} (nfail=$testnfail)"
+    }
+  } else {
+    if {$testnfail == 0} {
+      error "unprovoked failure (nfail=0): $testresult"
+    }
+  }
+}
+
+#-------------------------------------------------------------------------
+# 1. dolt_gc() under oom-transient:
+#    Verify DB stays intact, PRAGMA integrity_check == ok, and all
+#    committed branch rows survive.
+#-------------------------------------------------------------------------
+do_test 1.0 {
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'm1'), (2, 'm2');
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_branch('side');
+    SELECT dolt_checkout('side');
+    INSERT INTO t VALUES(3, 's3');
+    SELECT dolt_commit('-Am', 'side-c1');
+    SELECT dolt_checkout('main');
+    SELECT dolt_checkout('-b', 'trash');
+    INSERT INTO t VALUES(99, 'garbage');
+    SELECT dolt_commit('-Am', 'trash-c1');
+    SELECT dolt_checkout('main');
+    SELECT dolt_branch('-D', 'trash');
+  }
+  set {} {}
+} {}
+faultsim_save_and_close
+
+do_faultsim_test 1.1 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_gc() LIKE '%chunks removed, %chunks kept' }
+} -test {
+  vc_faultsim_check {1}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+  set main_rows [db eval { SELECT id, v FROM t ORDER BY id }]
+  if {$main_rows ne {1 m1 2 m2}} {
+    error "main branch rows corrupted after dolt_gc: $main_rows"
+  }
+  set side_rows [db eval { SELECT id, v FROM dolt_at_t('side') ORDER BY id }]
+  if {$side_rows ne {1 m1 2 m2 3 s3}} {
+    error "side branch rows corrupted after dolt_gc: $side_rows"
+  }
+}
+
+#-------------------------------------------------------------------------
+# 2. dolt_patch('HEAD~1', 'HEAD') under oom-transient:
+#    Covers regular table + FTS5 + RTree virtual tables.
+#-------------------------------------------------------------------------
+faultsim_restore_and_reopen
+do_test 2.0 {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'a');
+  }
+  ifcapable fts5 {
+    execsql {
+      CREATE VIRTUAL TABLE docs USING fts5(body);
+      INSERT INTO docs(rowid, body) VALUES(1, 'alpha');
+    }
+  }
+  ifcapable rtree {
+    execsql {
+      CREATE VIRTUAL TABLE box USING rtree(id, minX, maxX, minY, maxY);
+      INSERT INTO box VALUES(1, 0.0, 10.0, 0.0, 10.0);
+    }
+  }
+  execsql {
+    SELECT dolt_commit('-Am', 'c1');
+    INSERT INTO t VALUES(2, 'b');
+  }
+  ifcapable fts5 {
+    execsql {
+      INSERT INTO docs(rowid, body) VALUES(2, 'beta');
+    }
+  }
+  ifcapable rtree {
+    execsql {
+      INSERT INTO box VALUES(2, 5.0, 15.0, 5.0, 15.0);
+    }
+  }
+  execsql {
+    SELECT dolt_commit('-Am', 'c2');
+  }
+  set ::patch_expected [db eval {
+    SELECT count(*), sum(length(statement)) FROM dolt_patch('HEAD~1', 'HEAD')
+  }]
+  expr {[lindex $::patch_expected 0] >= 1}
+} {1}
+faultsim_save_and_close
+
+faultsim_restore_and_reopen
+do_faultsim_test 2.1 -faults oom-transient -prep {} -body {
+  db eval {
+    SELECT count(*), sum(length(statement)) FROM dolt_patch('HEAD~1', 'HEAD')
+  }
+} -test {
+  vc_faultsim_check $::patch_expected
+  catchsql ROLLBACK
+}
+do_test 2.2 { faultsim_integrity_check } {}
+
+#-------------------------------------------------------------------------
+# 3. dolt_revert('HEAD') under oom-transient:
+#    Verify clean rollback or clean revert + PRAGMA integrity_check == ok.
+#-------------------------------------------------------------------------
+faultsim_restore_and_reopen
+do_test 3.0 {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'orig');
+    SELECT dolt_commit('-Am', 'c1');
+    UPDATE t SET v = 'changed' WHERE id = 1;
+    INSERT INTO t VALUES(2, 'added');
+    SELECT dolt_commit('-Am', 'c2');
+  }
+  set {} {}
+} {}
+faultsim_save_and_close
+
+do_faultsim_test 3.1 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT length(dolt_revert('HEAD')) }
+} -test {
+  vc_faultsim_check {40}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+  set rows [db eval { SELECT id, v FROM t ORDER BY id }]
+  set msg [db one { SELECT message FROM dolt_log LIMIT 1 }]
+  if {$testrc == 0} {
+    if {$rows ne {1 orig}} {
+      error "reverted rows mismatch: $rows"
+    }
+    if {![string match {Revert "c2"*} $msg]} {
+      error "unexpected revert commit message: $msg"
+    }
+  } else {
+    set valid_rolled_back [expr {$rows eq {1 changed 2 added} && $msg eq "c2"}]
+    set valid_reverted [expr {$rows eq {1 orig} && [string match {Revert "c2"*} $msg]}]
+    if {!$valid_rolled_back && !$valid_reverted} {
+      error "inconsistent state after failed dolt_revert: msg={$msg} rows={$rows}"
+    }
+  }
+}
+
+#-------------------------------------------------------------------------
+# 4. dolt_conflicts_resolve('--ours', 'fts') and ('--theirs', '.')
+#    under oom-transient with FTS5 virtual table conflicts +
+#    FTS5 integrity-check post-recovery.
+#-------------------------------------------------------------------------
+ifcapable fts5 {
+  faultsim_restore_and_reopen
+  do_test 4.0 {
+    reset_db
+    execsql {
+      CREATE VIRTUAL TABLE fts USING fts5(body);
+      INSERT INTO fts(rowid, body) VALUES(1, 'base text');
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      UPDATE fts SET body = 'side alpha' WHERE rowid = 1;
+      INSERT INTO fts(rowid, body) VALUES(2, 'side extra');
+      SELECT dolt_commit('-Am', 'side');
+      SELECT dolt_checkout('main');
+      UPDATE fts SET body = 'main omega' WHERE rowid = 1;
+      INSERT INTO fts(rowid, body) VALUES(3, 'main extra');
+      SELECT dolt_commit('-Am', 'main');
+    }
+    set {} {}
+  } {}
+  faultsim_save_and_close
+
+  do_faultsim_test 4.1 -faults oom-transient -prep {
+    faultsim_restore_and_reopen
+    db eval { BEGIN }
+    set mr [catchsql { SELECT dolt_merge('side') }]
+    if {[lindex $mr 0] != 1 || [db one {SELECT count(*) FROM dolt_conflicts}] < 1} {
+      error "expected fts5 merge conflict in prep: $mr"
+    }
+  } -body {
+    db eval { SELECT dolt_conflicts_resolve('--ours', 'fts') }
+  } -test {
+    vc_faultsim_check {0}
+    if {$testrc == 0} {
+      set nc [db one { SELECT count(*) FROM dolt_conflicts }]
+      set b1 [db one { SELECT body FROM fts WHERE rowid = 1 }]
+      if {$nc != 0 || $b1 ne "main omega"} {
+        error "bad resolved state (--ours fts): nc=$nc b1={$b1}"
+      }
+      db eval { INSERT INTO fts(fts) VALUES('integrity-check') }
+    }
+    catchsql ROLLBACK
+    faultsim_integrity_check
+    db eval { INSERT INTO fts(fts) VALUES('integrity-check') }
+  }
+
+  do_faultsim_test 4.2 -faults oom-transient -prep {
+    faultsim_restore_and_reopen
+    db eval { BEGIN }
+    set mr [catchsql { SELECT dolt_merge('side') }]
+    if {[lindex $mr 0] != 1 || [db one {SELECT count(*) FROM dolt_conflicts}] < 1} {
+      error "expected fts5 merge conflict in prep: $mr"
+    }
+  } -body {
+    db eval { SELECT dolt_conflicts_resolve('--theirs', '.') }
+  } -test {
+    vc_faultsim_check {0}
+    if {$testrc == 0} {
+      set nc [db one { SELECT count(*) FROM dolt_conflicts }]
+      set b1 [db one { SELECT body FROM fts WHERE rowid = 1 }]
+      if {$nc != 0 || $b1 ne "side alpha"} {
+        error "bad resolved state (--theirs .): nc=$nc b1={$b1}"
+      }
+      db eval { INSERT INTO fts(fts) VALUES('integrity-check') }
+    }
+    catchsql ROLLBACK
+    faultsim_integrity_check
+    db eval { INSERT INTO fts(fts) VALUES('integrity-check') }
+  }
+}
+
+#-------------------------------------------------------------------------
+# 5. dolt_rebase('-i', ...) and dolt_rebase('--abort') under oom-transient.
+#-------------------------------------------------------------------------
+faultsim_restore_and_reopen
+do_test 5.0 {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    INSERT INTO t VALUES(2, 'feat1');
+    SELECT dolt_commit('-Am', 'feat1');
+    SELECT dolt_checkout('main');
+    INSERT INTO t VALUES(3, 'main1');
+    SELECT dolt_commit('-Am', 'main1');
+  }
+  set {} {}
+} {}
+faultsim_save_and_close
+
+do_faultsim_test 5.1 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+  db eval { SELECT dolt_checkout('feat') }
+} -body {
+  db eval { SELECT dolt_rebase('-i', 'main') LIKE 'interactive rebase started%' }
+} -test {
+  vc_faultsim_check {1}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+do_faultsim_test 5.2 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+  db eval {
+    SELECT dolt_checkout('feat');
+    SELECT dolt_rebase('-i', 'main');
+  }
+} -body {
+  db eval { SELECT dolt_rebase('--abort') }
+} -test {
+  vc_faultsim_check {{Interactive rebase aborted}}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+  if {$testrc == 0} {
+    set rows [db eval { SELECT id, v FROM t ORDER BY id }]
+    if {$rows ne {1 base 2 feat1}} {
+      error "unexpected rows after dolt_rebase('--abort'): $rows"
+    }
+  }
+}
+
+#-------------------------------------------------------------------------
+# 6. dolt_verify_constraints('--all'), dolt_clean(), dolt_schema_diff,
+#    dolt_diff_summary, dolt_history_<t>, dolt_blame_<t>, dolt_workspace_<t>
+#    under oom-transient.
+#-------------------------------------------------------------------------
+faultsim_restore_and_reopen
+do_test 6.0 {
+  reset_db
+  execsql {
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE t(
+      id INTEGER PRIMARY KEY,
+      pid INTEGER REFERENCES p(id),
+      v TEXT CHECK(length(v) > 0)
+    );
+    INSERT INTO p VALUES(1), (2);
+    INSERT INTO t VALUES(1, 1, 'a'), (2, 2, 'b');
+    SELECT dolt_commit('-Am', 'c1');
+    ALTER TABLE t ADD COLUMN extra TEXT;
+    UPDATE t SET v = 'a2', extra = 'x' WHERE id = 1;
+    INSERT INTO t VALUES(3, 2, 'c', 'y');
+    SELECT dolt_commit('-Am', 'c2');
+    UPDATE t SET v = 'staged_v' WHERE id = 2;
+    SELECT dolt_add('t');
+    UPDATE t SET v = 'working_v' WHERE id = 3;
+    CREATE TABLE untracked_tmp(k INTEGER PRIMARY KEY);
+    INSERT INTO untracked_tmp VALUES(42);
+  }
+  set {} {}
+} {}
+faultsim_save_and_close
+
+do_faultsim_test 6.1 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_verify_constraints('--all') }
+} -test {
+  vc_faultsim_check {0}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+do_faultsim_test 6.2 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_clean() }
+} -test {
+  vc_faultsim_check {0}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+  if {$testrc == 0} {
+    set still_there [db one {
+      SELECT count(*) FROM sqlite_master WHERE name = 'untracked_tmp'
+    }]
+    if {$still_there != 0} {
+      error "untracked_tmp not removed after dolt_clean()"
+    }
+  }
+}
+
+faultsim_restore_and_reopen
+do_faultsim_test 6.3 -faults oom-transient -prep {} -body {
+  db eval {
+    SELECT from_table_name, to_table_name
+    FROM dolt_schema_diff('HEAD~1', 'HEAD')
+    ORDER BY to_table_name
+  }
+} -test {
+  vc_faultsim_check {t t}
+  catchsql ROLLBACK
+}
+
+do_faultsim_test 6.4 -faults oom-transient -prep {} -body {
+  db eval {
+    SELECT from_table_name, to_table_name, diff_type, data_change, schema_change
+    FROM dolt_diff_summary('HEAD~1', 'HEAD')
+    ORDER BY to_table_name
+  }
+} -test {
+  vc_faultsim_check {t t modified 1 1}
+  catchsql ROLLBACK
+}
+
+do_faultsim_test 6.5 -faults oom-transient -prep {} -body {
+  db eval {
+    SELECT count(*) FROM dolt_history_t
+  }
+} -test {
+  vc_faultsim_check {5}
+  catchsql ROLLBACK
+}
+
+do_faultsim_test 6.6 -faults oom-transient -prep {} -body {
+  db eval {
+    SELECT id, message FROM dolt_blame_t ORDER BY id
+  }
+} -test {
+  vc_faultsim_check {1 c2}
+  catchsql ROLLBACK
+}
+
+do_faultsim_test 6.7 -faults oom-transient -prep {} -body {
+  db eval {
+    SELECT staged, diff_type, to_id FROM dolt_workspace_t ORDER BY staged, to_id
+  }
+} -test {
+  vc_faultsim_check {0 modified 3 1 modified 2}
+  catchsql ROLLBACK
+}
+do_test 6.8 { faultsim_integrity_check } {}
+
+#-------------------------------------------------------------------------
+# 7. Local file:// remote dolt_push / dolt_fetch / dolt_pull under
+#    oom-transient.
+#-------------------------------------------------------------------------
+set remote_path [file normalize "test_vc_faultsim_remote.db"]
+set remote_bak  "${remote_path}.bak"
+
+proc restore_remote_db {} {
+  foreach suffix {{} -journal -wal -shm -chunks} {
+    forcedelete "${::remote_path}${suffix}"
+  }
+  file copy -force $::remote_bak $::remote_path
+}
+
+faultsim_restore_and_reopen
+do_test 7.0 {
+  reset_db
+  foreach suffix {{} .bak -journal -wal -shm -chunks} {
+    forcedelete "${remote_path}${suffix}"
+  }
+  sqlite3 rdb $remote_path
+  rdb eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'init');
+    SELECT dolt_commit('-Am', 'r1');
+  }
+  rdb close
+  file copy -force $remote_path $remote_bak
+
+  execsql "SELECT dolt_clone('file://$remote_path')"
+  execsql {
+    INSERT INTO t VALUES(2, 'local');
+    SELECT dolt_commit('-Am', 'local-c2');
+  }
+  set {} {}
+} {}
+faultsim_save_and_close
+
+do_faultsim_test 7.1 -faults oom-transient -prep {
+  restore_remote_db
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_push('origin', 'main') }
+} -test {
+  vc_faultsim_check {0}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+# Set up remote ahead of local for dolt_fetch and dolt_pull.
+restore_remote_db
+faultsim_restore_and_reopen
+do_test 7.2 {
+  execsql {
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  }
+  sqlite3 rdb $remote_path
+  rdb eval {
+    INSERT INTO t VALUES(10, 'from-remote');
+    SELECT dolt_commit('-Am', 'remote-c2');
+  }
+  rdb close
+  file copy -force $remote_path $remote_bak
+  set {} {}
+} {}
+faultsim_save_and_close
+
+do_faultsim_test 7.3 -faults oom-transient -prep {
+  restore_remote_db
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_fetch('origin') }
+} -test {
+  vc_faultsim_check {0}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+do_faultsim_test 7.4 -faults oom-transient -prep {
+  restore_remote_db
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_pull('origin') }
+} -test {
+  vc_faultsim_check {0}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+  if {$testrc == 0} {
+    set rows [db eval { SELECT id, v FROM t ORDER BY id }]
+    if {$rows ne {1 init 10 from-remote}} {
+      error "unexpected rows after dolt_pull: $rows"
+    }
+  }
+}
+
+foreach suffix {{} .bak -journal -wal -shm -chunks} {
+  forcedelete "${remote_path}${suffix}"
+}
+
+#-------------------------------------------------------------------------
+# 8. ioerr-transient on key write paths (dolt_commit, dolt_gc,
+#    dolt_reset('--hard')) verifying PRAGMA integrity_check == ok
+#    after recovery.
+#-------------------------------------------------------------------------
+faultsim_restore_and_reopen
+do_test 8.0 {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'v1');
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_checkout('-b', 'trash');
+    INSERT INTO t VALUES(99, 'junk');
+    SELECT dolt_commit('-Am', 'trash');
+    SELECT dolt_checkout('main');
+    SELECT dolt_branch('-D', 'trash');
+    UPDATE t SET v = 'v2' WHERE id = 1;
+    INSERT INTO t VALUES(2, 'new');
+  }
+  set {} {}
+} {}
+faultsim_save_and_close
+
+do_faultsim_test 8.1 -faults ioerr-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT length(dolt_commit('-Am', 'c2')) }
+} -test {
+  vc_faultsim_check {40}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+do_faultsim_test 8.2 -faults ioerr-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_gc() LIKE '%chunks removed, %chunks kept' }
+} -test {
+  vc_faultsim_check {1}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+do_faultsim_test 8.3 -faults ioerr-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT dolt_reset('--hard') }
+} -test {
+  vc_faultsim_check {0}
+  catchsql ROLLBACK
+  faultsim_integrity_check
+}
+
+finish_test
