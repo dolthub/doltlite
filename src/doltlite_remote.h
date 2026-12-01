@@ -56,8 +56,6 @@ int doltliteSyncChunks(
   int nRoots
 );
 
-int doltlitePush(ChunkStore *pLocal, DoltliteRemote *pRemote,
-                 const char *zBranch, int bForce);
 /* pExpectedTip is the leased remote tip. A zero hash expects an absent ref. */
 int doltlitePushAs(ChunkStore *pLocal, DoltliteRemote *pRemote,
                    const char *zLocal, const char *zRef, int bForce,

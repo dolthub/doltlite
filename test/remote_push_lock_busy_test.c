@@ -262,7 +262,8 @@ static void test_push_ref_race(int stage, int sameBranch, int noOp,
     remote->xSetRefsIf = racingSetRefs;
     remote->xCommit = racingCommit;
     rc = tagging ? doltlitePushTag(local, remote, "release", 0)
-                 : doltlitePush(local, remote, deleting ? ":main" : "main", force);
+                 : doltlitePushAs(local, remote, 0, deleting ? ":main" : "main",
+                                 force, 0, 0);
     if( rc!=SQLITE_OK && !sameBranch && nRaces<64 ){
       fprintf(stderr, "race stage=%d noOp=%d delete=%d rc=%d\n",
               stage, noOp, deleting, rc);
@@ -449,7 +450,7 @@ static void test_fetch_pull_wait_for_local_busy_timeout(void){
 int main(void){
   sqlite3_initialize();
   check("empty_delete_target_is_misuse",
-        doltlitePush(0, 0, ":", 0)==SQLITE_MISUSE);
+        doltlitePushAs(0, 0, 0, ":", 0, 0, 0)==SQLITE_MISUSE);
   test_lock_busy_not_refs_changed();
   test_push_waits_for_busy_timeout();
   test_fetch_pull_wait_for_local_busy_timeout();

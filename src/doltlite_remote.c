@@ -2213,15 +2213,6 @@ static int remoteTagsWouldInstall(
   return SQLITE_OK;
 }
 
-int doltlitePush(
-  ChunkStore *pLocal,
-  DoltliteRemote *pRemote,
-  const char *zRef,
-  int bForce
-){
-  return doltlitePushAs(pLocal, pRemote, 0, zRef, bForce, 0, 0);
-}
-
 static void remotePushRetryDelay(int attempt){
   if( attempt ){
     u8 jitter;
