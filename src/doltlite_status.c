@@ -655,6 +655,8 @@ static int statusCompareIndexSchemaObjects(
   sqlite3 *db,
   SchemaEntry *aFrom, int nFrom,
   SchemaEntry *aTo, int nTo,
+  const SchemaEntry *aFromVtab, int nFromVtab,
+  const SchemaEntry *aToVtab, int nToVtab,
   struct TableEntry *aFromEnt, int nFromEnt,
   struct TableEntry *aToEnt, int nToEnt,
   int staged,
@@ -677,8 +679,8 @@ static int statusCompareIndexSchemaObjects(
     if( pRow->zName && strncmp(pRow->zName, "sqlite_autoindex_", 17)==0 ){
       continue;
     }
-    if( doltliteFindShadowOwner(db, aTo, nTo, pRow->zTblName)
-     || doltliteFindShadowOwner(db, aFrom, nFrom, pRow->zTblName) ){
+    if( doltliteFindShadowOwner(db, aToVtab, nToVtab, pRow->zTblName)
+     || doltliteFindShadowOwner(db, aFromVtab, nFromVtab, pRow->zTblName) ){
       continue;
     }
     for(j=0; j<i; j++){
@@ -1426,6 +1428,7 @@ static int compareCatalogs(
   if( rc!=SQLITE_OK ) goto compare_done;
   rc = statusCompareIndexSchemaObjects(pCur, db, aFromSchema, nFromSchema,
                                        aToSchema, nToSchema,
+                                       aFromVtab, nFromVtab, aToVtab, nToVtab,
                                        aFrom, nFrom, aTo, nTo,
                                        staged, 0);
 
@@ -1686,6 +1689,7 @@ check_deleted:
   if( rc!=SQLITE_OK ) goto filtered_done;
   rc = statusCompareIndexSchemaObjects(pCur, db, aFromSchema, nFromSchema,
                                        aToSchema, nToSchema,
+                                       aFromVtab, nFromVtab, aToVtab, nToVtab,
                                        aFrom, nFrom, aTo, nTo,
                                        staged, zFilter);
 
