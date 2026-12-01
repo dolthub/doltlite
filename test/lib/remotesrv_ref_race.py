@@ -178,15 +178,19 @@ def main():
             check("only the target branch is deleted", sql(server_db,
                 "SELECT count(*) FROM dolt_branches WHERE name='feature';")[1] == "0")
 
-            for force in (False, True):
-                branch = "race_force" if force else "race"
+            for branch, flag in (("race", ""), ("race_force", ",'--force'"),
+                                 ("race_lease", ",'--force-with-lease'")):
                 sql(client, "SELECT dolt_checkout('-b','%s'); SELECT dolt_push('origin','%s'); "
                     "INSERT INTO t(v) VALUES('local race'); SELECT dolt_commit('-am','local race');" % (branch, branch))
                 peer = "SELECT dolt_checkout('%s'); INSERT INTO t(v) VALUES('peer race'); "
                 peer = peer % branch + "SELECT dolt_commit('-am','peer race');"
-                command = "SELECT dolt_push('origin','%s'%s);" % (branch, ",'--force'" if force else "")
+                command = "SELECT dolt_push('origin','%s'%s);" % (branch, flag)
                 result, reads = push(client, command, peer, once=True)
-                check("same-branch advance refuses push even with force", result[0] != 0)
+                if branch == "race_lease":
+                    check("same-branch advance invalidates the push lease",
+                          result[0] != 0 and "stale info" in result[1])
+                else:
+                    check("same-branch advance refuses push even with force", result[0] != 0)
                 check("same-branch peer commit survives", sql(server_db + "/" + branch,
                     "SELECT message FROM dolt_log LIMIT 1;")[1] == "peer race")
 

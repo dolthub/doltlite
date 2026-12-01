@@ -56,18 +56,16 @@ int doltliteSyncChunks(
   int nRoots
 );
 
-int doltlitePush(ChunkStore *pLocal, DoltliteRemote *pRemote,
-                 const char *zBranch, int bForce);
-/* pSrcCommit, when set, is the commit pushed to zRef. Otherwise zLocal,
-** or zRef, names the local branch whose tip is pushed. */
+/* pExpectedTip is the leased remote tip. A zero hash expects an absent ref. */
 int doltlitePushAs(ChunkStore *pLocal, DoltliteRemote *pRemote,
                    const char *zLocal, const char *zRef, int bForce,
-                   const ProllyHash *pSrcCommit);
+                   const ProllyHash *pSrcCommit,
+                   const ProllyHash *pExpectedTip);
 
 int doltlitePushTag(ChunkStore *pLocal, DoltliteRemote *pRemote,
-                    const char *zTag);
-/* Delete tag zTag from the remote; SQLITE_NOTFOUND if it has none. */
-int doltliteDeleteRemoteTag(DoltliteRemote *pRemote, const char *zTag);
+                    const char *zTag, int bLease);
+int doltliteDeleteRemoteTag(DoltliteRemote *pRemote, const char *zTag,
+                            int bLease);
 
 /* Allow only the declared branch or tag update; every other ref must match. */
 /* Optional *pbMissing: set when the update failed because the store lacks
