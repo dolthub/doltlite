@@ -871,6 +871,213 @@ SELECT rowid||'|'||body FROM docs WHERE docs MATCH 'picked';
 SELECT v FROM t WHERE id=1;
 PRAGMA integrity_check;" "$DB/$tip")"
 
+scenario "fresh-connection merge/cherry-pick/rebase/revert primes schema cache for vtab protections"
+newdb
+run_sql "CREATE VIRTUAL TABLE ft USING fts5(body);
+INSERT INTO ft(rowid, body) VALUES(1, 'base');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+INSERT INTO ft(rowid, body) VALUES(10, 'side doc');
+SELECT dolt_commit('-Am', 'side');
+SELECT dolt_checkout('main');
+INSERT INTO ft(rowid, body) VALUES(20, 'main doc');
+SELECT dolt_commit('-Am', 'main');" "$DB" > /dev/null
+# Fresh connection runs dolt_merge without touching any table first.
+result=$(run_sql "SELECT length(dolt_merge('side'))=40;" "$DB")
+check "fresh_conn_fts5_merge_rebuilds" "1" "$result"
+check "fresh_conn_fts5_merge_integrity" "20|10|ok" \
+  "$(run_sql "INSERT INTO ft(ft) VALUES('integrity-check');
+SELECT (SELECT group_concat(rowid) FROM ft WHERE ft MATCH 'main')
+    ||'|'||(SELECT group_concat(rowid) FROM ft WHERE ft MATCH 'side')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB")"
+
+# Fresh connection refuses RTree 3-way merge.
+newdb
+run_sql "CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1, y0, y1);
+INSERT INTO rt VALUES(1, 0,1, 0,1);
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+INSERT INTO rt VALUES(10, 2,3, 2,3);
+SELECT dolt_commit('-Am', 'side');
+SELECT dolt_checkout('main');
+INSERT INTO rt VALUES(20, 4,5, 4,5);
+SELECT dolt_commit('-Am', 'main');" "$DB" > /dev/null
+result=$(run_sql "SELECT dolt_merge('side');" "$DB")
+case "$result" in
+  *"cannot be rebuilt"*) PASS=$((PASS+1));;
+  *) note_fail "fresh_conn_rtree_merge_refused" "expected refusal, got: $result";;
+esac
+
+# Fresh connection cherry-pick and rebase onto colliding fts5 rebuilds cleanly.
+newdb
+run_sql "CREATE VIRTUAL TABLE ft USING fts5(body);
+INSERT INTO ft(rowid, body) VALUES(1, 'base');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+INSERT INTO ft(rowid, body) VALUES(10, 'side one');
+SELECT dolt_commit('-Am', 'side1');
+INSERT INTO ft(rowid, body) VALUES(11, 'side two');
+SELECT dolt_commit('-Am', 'side2');
+SELECT dolt_checkout('main');
+INSERT INTO ft(rowid, body) VALUES(20, 'main one');
+SELECT dolt_commit('-Am', 'main1');" "$DB" > /dev/null
+side1=$(run_sql "SELECT dolt_hashof('side~1');" "$DB" | tr -d '[:space:]')
+result=$(run_sql "SELECT length(dolt_cherry_pick('$side1'))=40;" "$DB")
+check "fresh_conn_fts5_cherry_pick_rebuilds" "1" "$result"
+check "fresh_conn_fts5_cherry_pick_integrity" "10|20|ok" \
+  "$(run_sql "INSERT INTO ft(ft) VALUES('integrity-check');
+SELECT (SELECT group_concat(rowid) FROM ft WHERE ft MATCH 'side')
+    ||'|'||(SELECT group_concat(rowid) FROM ft WHERE ft MATCH 'main')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB")"
+
+# Rebase colliding fts5 commits on a fresh connection.
+newdb
+run_sql "CREATE VIRTUAL TABLE ft USING fts5(body);
+INSERT INTO ft(rowid, body) VALUES(1, 'base');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+INSERT INTO ft(rowid, body) VALUES(10, 'side one');
+SELECT dolt_commit('-Am', 'side1');
+INSERT INTO ft(rowid, body) VALUES(11, 'side two');
+SELECT dolt_commit('-Am', 'side2');
+SELECT dolt_checkout('main');
+INSERT INTO ft(rowid, body) VALUES(20, 'main one');
+SELECT dolt_commit('-Am', 'main1');" "$DB" > /dev/null
+result=$(run_sql "SELECT dolt_rebase('main');" "$DB/side")
+case "$result" in
+  *"Successfully rebased"*) PASS=$((PASS+1));;
+  *) note_fail "fresh_conn_fts5_rebase_ok" "expected rebase success, got: $result";;
+esac
+check "fresh_conn_fts5_rebase_integrity" "10,11|20|ok" \
+  "$(run_sql "INSERT INTO ft(ft) VALUES('integrity-check');
+SELECT (SELECT group_concat(rowid) FROM (SELECT rowid FROM ft WHERE ft MATCH 'side' ORDER BY rowid))
+    ||'|'||(SELECT group_concat(rowid) FROM ft WHERE ft MATCH 'main')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB/side")"
+
+scenario "mixed regular-table conflict still refuses unrebuildable vtabs and rebuilds fts5"
+# Regular table conflict + RTree conflict -> refused.
+newdb
+run_sql "CREATE TABLE a_reg(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO a_reg VALUES(1, 'base');
+CREATE VIRTUAL TABLE z_rt USING rtree(id, x0, x1, y0, y1);
+INSERT INTO z_rt VALUES(1, 0,1, 0,1);
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+UPDATE a_reg SET v='side' WHERE id=1;
+INSERT INTO z_rt VALUES(10, 2,3, 2,3);
+SELECT dolt_commit('-Am', 'side');
+SELECT dolt_checkout('main');
+UPDATE a_reg SET v='main' WHERE id=1;
+INSERT INTO z_rt VALUES(20, 4,5, 4,5);
+SELECT dolt_commit('-Am', 'main');" "$DB" > /dev/null
+result=$(run_sql "SELECT dolt_merge('side');" "$DB")
+case "$result" in
+  *"cannot be rebuilt"*) PASS=$((PASS+1));;
+  *) note_fail "mixed_conflict_refuses_rtree" "expected refusal, got: $result";;
+esac
+
+# Regular table conflict + contentless FTS5 conflict -> refused.
+newdb
+run_sql "CREATE TABLE a_reg(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO a_reg VALUES(1, 'base');
+CREATE VIRTUAL TABLE z_ftc USING fts5(body, content='');
+INSERT INTO z_ftc(rowid, body) VALUES(1, 'seed');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+UPDATE a_reg SET v='side' WHERE id=1;
+INSERT INTO z_ftc(rowid, body) VALUES(10, 'apple');
+SELECT dolt_commit('-Am', 'side');
+SELECT dolt_checkout('main');
+UPDATE a_reg SET v='main' WHERE id=1;
+INSERT INTO z_ftc(rowid, body) VALUES(20, 'banana');
+SELECT dolt_commit('-Am', 'main');" "$DB" > /dev/null
+result=$(run_sql "SELECT dolt_merge('side');" "$DB")
+case "$result" in
+  *"cannot be rebuilt"*) PASS=$((PASS+1));;
+  *) note_fail "mixed_conflict_refuses_contentless_fts5" "expected refusal, got: $result";;
+esac
+
+# Regular table conflict + rebuildable FTS5 -> a_reg stays conflicted, f5 is rebuilt cleanly.
+newdb
+run_sql "CREATE TABLE a_reg(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO a_reg VALUES(1, 'base');
+CREATE VIRTUAL TABLE z_f5 USING fts5(body);
+INSERT INTO z_f5(rowid, body) VALUES(1, 'seed');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_checkout('-b', 'side');
+UPDATE a_reg SET v='side' WHERE id=1;
+INSERT INTO z_f5(rowid, body) VALUES(10, 'side doc');
+SELECT dolt_commit('-Am', 'side');
+SELECT dolt_checkout('main');
+UPDATE a_reg SET v='main' WHERE id=1;
+INSERT INTO z_f5(rowid, body) VALUES(20, 'main doc');
+SELECT dolt_commit('-Am', 'main');" "$DB" > /dev/null
+run_sql "BEGIN;
+SELECT dolt_merge('side');
+SELECT dolt_conflicts_resolve('--ours', 'a_reg');
+SELECT dolt_commit('-Am', 'resolved a_reg');
+COMMIT;" "$DB" > /dev/null
+tip=$(run_sql "SELECT dolt_hashof('HEAD');" "$DB" | tr -d '[:space:]')
+check "mixed_conflict_rebuilds_fts5_cleanly" "0|main|10|20|ok" \
+  "$(run_sql "SELECT (SELECT count(*) FROM dolt_conflicts)
+    ||'|'||(SELECT v FROM a_reg WHERE id=1)
+    ||'|'||(SELECT group_concat(rowid) FROM z_f5 WHERE z_f5 MATCH 'side')
+    ||'|'||(SELECT group_concat(rowid) FROM z_f5 WHERE z_f5 MATCH 'main')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB/$tip")"
+check "mixed_conflict_fts5_integrity" "" \
+  "$(run_sql "INSERT INTO z_f5(z_f5) VALUES('integrity-check');" "$DB")"
+
+scenario "in-transaction merge --no-commit and --squash sync rebuilt fts5 before staging"
+for flag in "'--no-commit'" "'--squash'"; do
+  newdb
+  run_sql "CREATE VIRTUAL TABLE docs USING fts5(body);
+INSERT INTO docs(rowid, body) VALUES(1, 'base doc');
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('feat');
+INSERT INTO docs(rowid, body) VALUES(2, 'main doc');
+SELECT dolt_commit('-Am', 'main');
+SELECT dolt_checkout('feat');
+INSERT INTO docs(rowid, body) VALUES(3, 'feat doc');
+SELECT dolt_commit('-Am', 'feat');
+SELECT dolt_checkout('main');
+BEGIN;
+SELECT dolt_merge($flag, 'feat');
+COMMIT;" "$DB" > /dev/null
+  # Commit staged catalog in a fresh session to verify STAGED had synced fts5 writes.
+  run_sql "SELECT dolt_commit('-m', 'commit staged merge');" "$DB" > /dev/null
+  cp "$DB" "$DB.headcopy"
+  run_sql "SELECT dolt_reset('--hard');" "$DB.headcopy" > /dev/null
+  tag=$(echo "$flag" | tr -cd 'a-z')
+  check "in_txn_merge_${tag}_stages_synced_fts5" "base doc,feat doc,main doc|ok" \
+    "$(run_sql "INSERT INTO docs(docs) VALUES('integrity-check');
+SELECT (SELECT group_concat(body, ',') FROM (SELECT body FROM docs WHERE docs MATCH 'doc' ORDER BY body))
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB.headcopy")"
+  rm -f "$DB.headcopy"
+done
+
+scenario "dolt_merge with dolt_ignore maps vtab shadows without primed schema cache"
+newdb
+run_sql "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES(1, 'base');
+INSERT INTO dolt_ignore VALUES('ign_*', 1);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_checkout('-b', 'side');
+INSERT INTO t VALUES(2, 'side');
+SELECT dolt_commit('-Am', 'side');
+SELECT dolt_checkout('main');
+INSERT INTO t VALUES(3, 'main');
+SELECT dolt_commit('-Am', 'main');
+CREATE VIRTUAL TABLE ign_ft USING fts5(body);
+INSERT INTO ign_ft(rowid, body) VALUES(1, 'ignored text');" "$DB" > /dev/null
+# Fresh connection (unprimed schema cache) merges side while ign_ft is untracked & ignored.
+result=$(run_sql "SELECT length(dolt_merge('side'))=40;" "$DB")
+check "unprimed_merge_respects_ignored_vtab" "1" "$result"
+check "unprimed_merge_preserves_ignored_vtab" "1,2,3|1|ok" \
+  "$(run_sql "INSERT INTO ign_ft(ign_ft) VALUES('integrity-check');
+SELECT (SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id))
+    ||'|'||(SELECT count(*) FROM ign_ft WHERE ign_ft MATCH 'ignored')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB")"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"
 if [ $FAIL -gt 0 ]; then

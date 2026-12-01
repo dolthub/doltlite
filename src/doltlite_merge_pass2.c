@@ -677,8 +677,95 @@ static int mergeFtsIsContentless(Table *pTab){
 
 /* Derived shadow of a vtab (not %_content/%_base). Sets *pbRebuildable
 ** if the owner can regenerate it. Authoritative shadows stay loud. */
+#define MERGE_DERIVED_REFUSE        0
+#define MERGE_DERIVED_REBUILD       1
+#define MERGE_DERIVED_KEEP_CONFLICT 2
+
+static int mergeVec1Field1SerialType(const u8 *pVal, int nVal, u32 *pSt){
+  u32 hdrSize = 0, st0 = 0, st1 = 0;
+  int off = 0, n;
+  if( !pVal || nVal<=0 ) return 0;
+  n = getVarint32(pVal, hdrSize);
+  if( n<=0 || (int)hdrSize>nVal ) return 0;
+  off += n;
+  if( off>=(int)hdrSize ) return 0;
+  n = getVarint32(pVal + off, st0);
+  if( n<=0 ) return 0;
+  off += n;
+  if( off>=(int)hdrSize ) return 0;
+  n = getVarint32(pVal + off, st1);
+  if( n<=0 || off+n>(int)hdrSize ) return 0;
+  *pSt = st1;
+  return 1;
+}
+
+static int mergeVec1IsEligibleInCatalog(
+  sqlite3 *db,
+  struct TableEntry *aMerged,
+  int nMerged,
+  const char *zOwner
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *pCache = doltliteGetCache(db);
+  char *zBase = sqlite3_mprintf("%s_base", zOwner);
+  char *zModel = sqlite3_mprintf("%s_model", zOwner);
+  struct TableEntry *pBase = zBase
+      ? doltliteFindTableByName(aMerged, nMerged, zBase) : 0;
+  struct TableEntry *pModel = zModel
+      ? doltliteFindTableByName(aMerged, nMerged, zModel) : 0;
+  int bEligible = 0;
+
+  if( cs && pCache && pBase && pModel && !prollyHashIsEmpty(&pModel->root) ){
+    ProllyCursor cur;
+    int res = 0;
+    int rc;
+    prollyCursorInit(&cur, cs, pCache, &pModel->root, pModel->flags);
+    rc = prollyCursorSeekInt(&cur, 1, &res);
+    if( rc==SQLITE_OK && res==0 ){
+      const u8 *pVal = 0;
+      int nVal = 0;
+      u32 st = 0;
+      prollyCursorValue(&cur, &pVal, &nVal);
+      if( mergeVec1Field1SerialType(pVal, nVal, &st)
+       && st>=14 && (st & 1)==0 ){
+        bEligible = 1;
+      }
+    }
+    prollyCursorClose(&cur);
+  }
+
+  if( bEligible && !prollyHashIsEmpty(&pBase->root) ){
+    ProllyCursor cur;
+    int res = 0;
+    int rc;
+    prollyCursorInit(&cur, cs, pCache, &pBase->root, pBase->flags);
+    rc = prollyCursorFirst(&cur, &res);
+    while( rc==SQLITE_OK && res==0 ){
+      const u8 *pVal = 0;
+      int nVal = 0;
+      u32 st = 0;
+      prollyCursorValue(&cur, &pVal, &nVal);
+      if( !mergeVec1Field1SerialType(pVal, nVal, &st)
+       || st<12 || (st & 1)!=0 ){
+        bEligible = 0;
+        break;
+      }
+      rc = prollyCursorNext(&cur);
+      if( rc==SQLITE_OK && !prollyCursorIsValid(&cur) ) break;
+    }
+    if( rc!=SQLITE_OK ) bEligible = 0;
+    prollyCursorClose(&cur);
+  }
+
+  sqlite3_free(zBase);
+  sqlite3_free(zModel);
+  return bEligible;
+}
+
 static char *mergeDerivedShadowOwner(
   sqlite3 *db,
+  struct TableEntry *aMerged,
+  int nMerged,
   const char *zTable,
   int *pbRebuildable
 ){
@@ -691,7 +778,7 @@ static char *mergeDerivedShadowOwner(
   unsigned int i;
   size_t nTable = strlen(zTable);
 
-  *pbRebuildable = 0;
+  *pbRebuildable = MERGE_DERIVED_REFUSE;
   for(i=0; i<sizeof(azSuffix)/sizeof(azSuffix[0]); i++){
     size_t nSfx = strlen(azSuffix[i]);
     const char *zModule;
@@ -714,44 +801,40 @@ static char *mergeDerivedShadowOwner(
      || sqlite3_stricmp(zModule, "fts4")==0
      || sqlite3_stricmp(zModule, "fts3")==0 ){
       /* Rebuild from merged content; contentless has none. */
-      *pbRebuildable = !mergeFtsIsContentless(pTab);
+      *pbRebuildable = mergeFtsIsContentless(pTab)
+          ? MERGE_DERIVED_REFUSE : MERGE_DERIVED_REBUILD;
       return zOwner;
     }
     if( sqlite3_stricmp(zModule, "rtree")==0
      || sqlite3_stricmp(zModule, "rtree_i32")==0 ){
       /* r-tree coordinates live in %_node; no rebuild. */
-      *pbRebuildable = 0;
+      *pbRebuildable = MERGE_DERIVED_REFUSE;
       return zOwner;
     }
     if( sqlite3_stricmp(zModule, "vec1")!=0 ){
       sqlite3_free(zOwner);
       return 0;
     }
-    {
-      /* Rebuild only if %_base holds raw vectors and the model row
-      ** is present. A NULL rebuild arg keeps cached state. Uncompressed
-      ** %_base stores buckets, not vectors; auto-resolve would drop them. */
-      char *zQry = sqlite3_mprintf(
-          "SELECT (SELECT count(*) FROM main.\"%w_base\""
-          "         WHERE typeof(vector)!='blob')=0"
-          " AND EXISTS(SELECT 1 FROM main.\"%w_model\""
-          "             WHERE id=1 AND typeof(val)='blob' AND length(val)>0)",
-          zOwner, zOwner);
-      sqlite3_stmt *pStmt = 0;
-      int bEligible = 0;
-      if( zQry && sqlite3_prepare_v2(db, zQry, -1, &pStmt, 0)==SQLITE_OK ){
-        bEligible = sqlite3_step(pStmt)==SQLITE_ROW
-                 && sqlite3_column_int(pStmt, 0)==1;
-      }
-      sqlite3_finalize(pStmt);
-      sqlite3_free(zQry);
-      if( bEligible ){
-        *pbRebuildable = 1;
-        return zOwner;
-      }
-      /* Ineligible vec1 stays resolvable; not reported as derived. */
-      sqlite3_free(zOwner);
-      return 0;
+    /* Rebuild only if merged %_base holds raw vectors and %_model id=1
+    ** is present. Otherwise keep shadow conflicts loud, and refuse
+    ** non-conflicting dual shadow edits instead of row-merging them. */
+    *pbRebuildable = mergeVec1IsEligibleInCatalog(db, aMerged, nMerged, zOwner)
+        ? MERGE_DERIVED_REBUILD : MERGE_DERIVED_KEEP_CONFLICT;
+    return zOwner;
+  }
+  return 0;
+}
+
+static int mergeTableInConflicts(
+  const MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  const char *zName
+){
+  int i;
+  for(i=0; i<nConflictTables; i++){
+    if( aConflictTables[i].nConflicts>0 && aConflictTables[i].zName
+     && strcmp(aConflictTables[i].zName, zName)==0 ){
+      return 1;
     }
   }
   return 0;
@@ -762,6 +845,8 @@ int mergeScheduleChangedDerivedShadows(
   struct TableEntry *aAnc, int nAnc,
   struct TableEntry *aOurs, int nOurs,
   struct TableEntry *aTheirs, int nTheirs,
+  struct TableEntry *aMerged, int nMerged,
+  const MergeConflictTable *aConflictTables, int nConflictTables,
   char ***pazRebuild,
   int *pnRebuild,
   char **pzRefuse
@@ -781,9 +866,15 @@ int mergeScheduleChangedDerivedShadows(
      || prollyHashCompare(&aAnc[i].root, &pTheirs->root)==0 ){
       continue;
     }
-    zOwner = mergeDerivedShadowOwner(db, aAnc[i].zName, &bRebuildable);
+    zOwner = mergeDerivedShadowOwner(db, aMerged, nMerged,
+                                     aAnc[i].zName, &bRebuildable);
     if( !zOwner ) continue;
-    if( !bRebuildable ){
+    if( bRebuildable==MERGE_DERIVED_KEEP_CONFLICT
+     && mergeTableInConflicts(aConflictTables, nConflictTables, aAnc[i].zName) ){
+      sqlite3_free(zOwner);
+      continue;
+    }
+    if( bRebuildable!=MERGE_DERIVED_REBUILD ){
       if( pzRefuse && *pzRefuse==0 ){
         *pzRefuse = sqlite3_mprintf(
             "cannot merge: '%s' indexes data that cannot be rebuilt from the "
@@ -801,10 +892,12 @@ int mergeScheduleChangedDerivedShadows(
   return SQLITE_OK;
 }
 
-/* If every conflict is a rebuildable derived shadow, drop them and
-** return owners to rebuild. Any non-derived conflict keeps all loud. */
+/* Refuse unrebuildable derived-shadow conflicts even alongside other
+** conflicts; drop rebuildable derived-shadow conflicts and schedule
+** their owning vtabs for rebuild. */
 int mergeFilterDerivedShadowConflicts(
   sqlite3 *db,
+  struct TableEntry *aMerged, int nMerged,
   MergeConflictTable *aConflictTables,
   int *pnConflictTables,
   int *pTotalConflicts,
@@ -812,23 +905,32 @@ int mergeFilterDerivedShadowConflicts(
   int *pnRebuild,
   char **pzRefuse
 ){
-  int i, j, rc = SQLITE_OK;
+  int i, iOut, rc = SQLITE_OK;
+  int nOrig = *pnConflictTables;
   char **azOwner = 0;
+  u8 *aMode = 0;
 
-  azOwner = sqlite3_malloc((*pnConflictTables)*(int)sizeof(char*));
-  if( !azOwner ) return SQLITE_NOMEM;
-  memset(azOwner, 0, (*pnConflictTables)*sizeof(char*));
+  azOwner = sqlite3_malloc(nOrig*(int)sizeof(char*));
+  aMode = sqlite3_malloc(nOrig*(int)sizeof(u8));
+  if( !azOwner || !aMode ){
+    sqlite3_free(azOwner);
+    sqlite3_free(aMode);
+    return SQLITE_NOMEM;
+  }
+  memset(azOwner, 0, nOrig*sizeof(char*));
+  memset(aMode, 0, nOrig*sizeof(u8));
 
-  for(i=0; i<*pnConflictTables; i++){
-    int bRebuildable = 0;
+  for(i=0; i<nOrig; i++){
+    int bRebuildable = MERGE_DERIVED_REFUSE;
     if( aConflictTables[i].nSchemaObjects>0
-     || aConflictTables[i].nConflicts<=0
-     || (azOwner[i] = mergeDerivedShadowOwner(
-            db, aConflictTables[i].zName, &bRebuildable))==0 ){
-      doltliteFreeNameList(azOwner, *pnConflictTables);
-      return SQLITE_OK;
+     || aConflictTables[i].nConflicts<=0 ){
+      continue;
     }
-    if( !bRebuildable ){
+    azOwner[i] = mergeDerivedShadowOwner(
+        db, aMerged, nMerged, aConflictTables[i].zName, &bRebuildable);
+    if( !azOwner[i] ) continue;
+    aMode[i] = (u8)bRebuildable;
+    if( bRebuildable==MERGE_DERIVED_REFUSE ){
       /* Neither resolution is valid: the discarded side cannot be
       ** regenerated. Refuse rather than commit a disagreeing index. */
       if( pzRefuse && *pzRefuse==0 ){
@@ -838,32 +940,40 @@ int mergeFilterDerivedShadowConflicts(
             "drop and recreate '%s' after merging",
             azOwner[i], azOwner[i]);
       }
-      doltliteFreeNameList(azOwner, *pnConflictTables);
+      doltliteFreeNameList(azOwner, nOrig);
+      sqlite3_free(aMode);
       return SQLITE_OK;
     }
   }
 
-  for(i=0; i<*pnConflictTables && rc==SQLITE_OK; i++){
-    int seen = 0;
-    for(j=0; j<i; j++){
-      if( strcmp(azOwner[j], azOwner[i])==0 ){ seen = 1; break; }
-    }
-    if( !seen ){
+  for(i=0; i<nOrig && rc==SQLITE_OK; i++){
+    if( azOwner[i] && aMode[i]==MERGE_DERIVED_REBUILD ){
       rc = mergeAppendReindexName(pazRebuild, pnRebuild, azOwner[i]);
     }
   }
-  doltliteFreeNameList(azOwner, *pnConflictTables);
-  if( rc!=SQLITE_OK ) return rc;
-
-  for(i=0; i<*pnConflictTables; i++){
-    sqlite3_free(aConflictTables[i].zName);
-    aConflictTables[i].zName = 0;
-    freeConflictRows(aConflictTables[i].aRows, aConflictTables[i].nConflicts);
-    aConflictTables[i].aRows = 0;
-    aConflictTables[i].nConflicts = 0;
+  if( rc!=SQLITE_OK ){
+    doltliteFreeNameList(azOwner, nOrig);
+    sqlite3_free(aMode);
+    return rc;
   }
-  *pnConflictTables = 0;
-  *pTotalConflicts = 0;
+
+  iOut = 0;
+  for(i=0; i<nOrig; i++){
+    if( azOwner[i] && aMode[i]==MERGE_DERIVED_REBUILD ){
+      *pTotalConflicts -= aConflictTables[i].nConflicts;
+      sqlite3_free(aConflictTables[i].zName);
+      freeConflictRows(aConflictTables[i].aRows, aConflictTables[i].nConflicts);
+    }else{
+      if( iOut!=i ) aConflictTables[iOut] = aConflictTables[i];
+      iOut++;
+    }
+  }
+  for(i=iOut; i<nOrig; i++){
+    memset(&aConflictTables[i], 0, sizeof(aConflictTables[i]));
+  }
+  *pnConflictTables = iOut;
+  doltliteFreeNameList(azOwner, nOrig);
+  sqlite3_free(aMode);
   return SQLITE_OK;
 }
 
