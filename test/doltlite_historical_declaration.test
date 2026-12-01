@@ -154,4 +154,72 @@ do_execsql_test diff-virtual-generated-columns {
    ORDER BY to_commit_date;
 } {1 1 1 added NULL NULL 5 10 modified 5 10 10 20 removed 10 20 NULL NULL}
 
+# VIRTUAL generated columns on tables with custom collations.
+reset_db
+proc my_fold {a b} { string compare -nocase $a $b }
+db collate my_fold my_fold
+do_execsql_test virtual-col-custom-collation {
+  CREATE TABLE tv_coll(
+    id INTEGER PRIMARY KEY,
+    a TEXT COLLATE my_fold,
+    v INT GENERATED ALWAYS AS (a = 'hello') VIRTUAL
+  );
+  INSERT INTO tv_coll(id, a) VALUES(1, 'HELLO'), (2, 'world');
+  SELECT length(dolt_commit('-Am', 'c1', '--date', '2020-01-01T00:00:00'))>0;
+  UPDATE tv_coll SET a = 'HeLLo' WHERE id = 2;
+  SELECT length(dolt_commit('-am', 'c2', '--date', '2020-01-02T00:00:00'))>0;
+  SELECT id, a, v FROM dolt_at_tv_coll('HEAD~1') ORDER BY id;
+  SELECT id, a, v FROM dolt_at_tv_coll('HEAD') ORDER BY id;
+  SELECT id, v FROM dolt_history_tv_coll ORDER BY commit_date, id;
+  SELECT diff_type, quote(from_v), quote(to_v)
+    FROM dolt_diff_tv_coll ORDER BY to_commit_date, coalesce(to_id, from_id);
+} {1 1 1 HELLO 1 2 world 0 1 HELLO 1 2 HeLLo 1 1 1 2 0 1 1 2 1 added NULL 1 added NULL 0 modified 0 1}
+
+# VIRTUAL generated columns on committed rows carrying NOT NULL and STRICT violations.
+reset_db
+forcedelete virtual-strict-dump.sql
+do_execsql_test virtual-col-notnull-strict-violations-setup {
+  CREATE TABLE tv_viol(
+    id INTEGER PRIMARY KEY,
+    x INT,
+    v TEXT GENERATED ALWAYS AS (coalesce(x, 'null') || ':' || typeof(x)) VIRTUAL
+  );
+  INSERT INTO tv_viol(id, x) VALUES(1, 5);
+  SELECT length(dolt_commit('-Am', 'base', '--date', '2020-01-01T00:00:00'))>0;
+  SELECT dolt_branch('feature');
+  DROP TABLE tv_viol;
+  CREATE TABLE tv_viol(
+    id INTEGER PRIMARY KEY,
+    x INT NOT NULL,
+    v TEXT GENERATED ALWAYS AS (coalesce(x, 'null') || ':' || typeof(x)) VIRTUAL NOT NULL
+  ) STRICT;
+  INSERT INTO tv_viol(id, x) VALUES(1, 5);
+  SELECT length(dolt_commit('-Am', 'strict', '--date', '2020-01-02T00:00:00'))>0;
+  SELECT dolt_dump('--file-name', 'virtual-strict-dump.sql', '--ref', 'HEAD');
+  SELECT dolt_checkout('feature');
+  INSERT INTO tv_viol(id, x) VALUES(2, NULL), (3, 'oops');
+  SELECT length(dolt_commit('-am', 'bad', '--date', '2020-01-03T00:00:00'))>0;
+  SELECT dolt_checkout('main');
+} {1 0 1 0 0 1 0}
+forcedelete virtual-strict-dump.sql
+
+do_test virtual-col-notnull-strict-violations-merge {
+  execsql {BEGIN}
+  set rc [catchsql {SELECT dolt_merge('feature')}]
+  if {[lindex $rc 0] != 1} { error "expected merge constraint violation, got: $rc" }
+  execsql {
+    DELETE FROM dolt_constraint_violations_tv_viol;
+    COMMIT;
+    SELECT length(dolt_commit('-Am', 'viol', '--date', '2020-01-04T00:00:00'))>0;
+  }
+} {1}
+
+do_execsql_test virtual-col-notnull-strict-violations-reads {
+  SELECT id, quote(x), v FROM dolt_at_tv_viol('HEAD') ORDER BY id;
+  SELECT id, v FROM dolt_history_tv_viol
+   WHERE commit_hash = dolt_hashof('HEAD') ORDER BY id;
+  SELECT diff_type, to_id, to_v FROM dolt_diff_tv_viol
+   WHERE to_commit = dolt_hashof('HEAD') ORDER BY to_id;
+} {1 5 5:integer 2 NULL null:null 3 'oops' oops:text 1 5:integer 2 null:null 3 oops:text added 2 null:null added 3 oops:text}
+
 finish_test

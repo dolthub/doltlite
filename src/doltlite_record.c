@@ -923,10 +923,43 @@ static int genBindValue(sqlite3_stmt *pStmt, int iParam,
   return sqlite3_bind_blob(pStmt, iParam, v->p, v->n, SQLITE_TRANSIENT);
 }
 
+static int genEvalCopyCollations(sqlite3 *src, sqlite3 *dst){
+  HashElem *pElem;
+  int i, rc = SQLITE_OK;
+  if( !src ) return SQLITE_OK;
+  sqlite3_mutex_enter(src->mutex);
+  for(pElem=sqliteHashFirst(&src->aCollSeq); rc==SQLITE_OK && pElem;
+      pElem=sqliteHashNext(pElem)){
+    CollSeq *aColl = sqliteHashData(pElem);
+    for(i=0; i<3 && rc==SQLITE_OK; i++){
+      CollSeq *pColl = &aColl[i];
+      int enc = pColl->enc & SQLITE_UTF16_ALIGNED
+          ? SQLITE_UTF16_ALIGNED : pColl->enc;
+      if( !pColl->xCmp ) continue;
+      /* Caller owns collation contexts; scratch db only borrows them. */
+      rc = sqlite3_create_collation(dst, pColl->zName, enc,
+                                    pColl->pUser, pColl->xCmp);
+    }
+  }
+  sqlite3_mutex_leave(src->mutex);
+  return rc;
+}
+
+static void genEvalRelaxTable(sqlite3 *db, const char *zTable){
+  Table *pTab = sqlite3FindTable(db, zTable, "main");
+  if( pTab ){
+    int i;
+    pTab->tabFlags &= ~(TF_Strict | TF_HasNotNull);
+    for(i=0; i<pTab->nCol; i++){
+      pTab->aCol[i].notNull = OE_None;
+    }
+  }
+}
+
 /* Rebuild one row in a scratch database whose CREATE TABLE is this
 ** commit's, then read the VIRTUAL column. STORED generated columns are
 ** recomputed by that CREATE TABLE; only ordinary columns are bound. */
-static int genEvalCreate(DoltliteColInfo *ci){
+static int genEvalCreate(sqlite3 *db, DoltliteColInfo *ci){
   GenEval *ev;
   sqlite3_str *pSql;
   char *zSql;
@@ -947,6 +980,9 @@ static int genEvalCreate(DoltliteColInfo *ci){
   if( rc==SQLITE_OK ){
     /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
     ev->db->mDbFlags |= DBFLAG_DoltliteDump;
+    rc = genEvalCopyCollations(db, ev->db);
+  }
+  if( rc==SQLITE_OK ){
     rc = sqlite3_exec(ev->db,
         "PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;",
         0, 0, 0);
@@ -959,6 +995,11 @@ static int genEvalCreate(DoltliteColInfo *ci){
       rc = sqlite3_prepare_v2(ev->db, zSql, -1, &ev->pDel, 0);
       sqlite3_free(zSql);
     }
+  }
+  if( rc==SQLITE_OK ){
+    /* Preparing pDel ensures the post-DDL schema is loaded before clearing
+    ** STRICT / NOT NULL checks so rows with committed violations still load. */
+    genEvalRelaxTable(ev->db, ci->zTable);
   }
   pSql = sqlite3_str_new(0);
   sqlite3_str_appendf(pSql, "INSERT INTO \"%w\"(", ci->zTable);
@@ -982,7 +1023,9 @@ static int genEvalCreate(DoltliteColInfo *ci){
     return SQLITE_ERROR;
   }
   if( rc==SQLITE_OK ){
+    ev->db->mDbFlags |= DBFLAG_MaterializeDefault;
     rc = sqlite3_prepare_v2(ev->db, zSql, -1, &ev->pIns, 0);
+    ev->db->mDbFlags &= ~DBFLAG_MaterializeDefault;
   }
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ){
@@ -1011,7 +1054,7 @@ static void resultVirtualCol(
     return;
   }
   if( !ci->pGenEval ){
-    rc = genEvalCreate(ci);
+    rc = genEvalCreate(sqlite3_context_db_handle(ctx), ci);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(ctx, rc);
       return;
@@ -1065,6 +1108,7 @@ static void resultVirtualCol(
       sqlite3_result_error_nomem(ctx);
       return;
     }
+    genEvalRelaxTable(ev->db, ci->zTable);
     rc = sqlite3_prepare_v2(ev->db, zSql, -1, &ev->apSel[iCol], 0);
     sqlite3_free(zSql);
     if( rc!=SQLITE_OK ){
@@ -1329,11 +1373,30 @@ int doltliteSortKeyFromPkValues(
     return SQLITE_NOMEM;
   }
   for(i=0; i<nVal; i++){
+    const char *zColl = pPk->azColl ? pPk->azColl[i] : 0;
+    if( zColl
+     && sqlite3_stricmp(zColl, "BINARY")!=0
+     && sqlite3_stricmp(zColl, "NOCASE")!=0
+     && sqlite3_stricmp(zColl, "RTRIM")!=0 ){
+      goto sortkey_done;
+    }
     aMem[i].db = db;
     rc = sqlite3VdbeMemCopy(&aMem[i], (const Mem*)apVal[i]);
     if( rc!=SQLITE_OK ) goto sortkey_done;
     sqlite3ValueApplyAffinity(&aMem[i],
         pTab->aCol[pPk->aiColumn[i]].affinity, ENC(db));
+    if( (aMem[i].flags & MEM_Str)!=0 ){
+      rc = sqlite3VdbeChangeEncoding(&aMem[i], SQLITE_UTF8);
+      if( rc!=SQLITE_OK ) goto sortkey_done;
+      if( zColl && sqlite3_stricmp(zColl, "NOCASE")==0
+       && aMem[i].n>0 && aMem[i].z
+       && memchr(aMem[i].z, 0, (size_t)aMem[i].n)!=0 ){
+        /* SQLite NOCASE stops at the first NUL and compares lengths, while
+        ** sort keys encode post-NUL bytes too; leave *ppKey NULL so callers
+        ** fall back to scanning and let SQLite's WHERE filter match. */
+        goto sortkey_done;
+      }
+    }
   }
   rc = sortKeyFromMemPrefixCollBuffer(aMem, nVal, nVal, pKI,
                                       ppKey, &nAlloc, pnKey);

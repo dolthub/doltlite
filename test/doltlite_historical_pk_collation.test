@@ -92,4 +92,57 @@ foreach {name schema values queries} {
   }
 }
 
+# WITHOUT ROWID COLLATE NOCASE PKs with embedded NUL bytes: SQLite NOCASE stops
+# at the first NUL and compares lengths, so equality pushdown must fall back to
+# scanning rather than missing rows whose post-NUL bytes differ.
+foreach {name schema values queries} {
+  nocase_col {k TEXT COLLATE NOCASE PRIMARY KEY, v TEXT}
+      {('a'||char(0)||'x','v1'),('b','v2')} {
+    diff_tail {k=('a'||char(0)||'y')}
+    diff_case_tail {k=('A'||char(0)||'Z')}
+    exact_nul {k=('a'||char(0)||'x')}
+    diff_len {k=('a'||char(0)||'yy')}
+    plain {k='b'}
+  }
+  nocase_pk {k TEXT, v TEXT, PRIMARY KEY(k COLLATE NOCASE)}
+      {('a'||char(0)||'x','v1'),('b','v2')} {
+    diff_tail {k=('a'||char(0)||'y') COLLATE NOCASE}
+    diff_case_tail {k=('A'||char(0)||'Z') COLLATE NOCASE}
+    exact_nul {k=('a'||char(0)||'x') COLLATE NOCASE}
+    diff_len {k=('a'||char(0)||'yy') COLLATE NOCASE}
+    plain {k='b' COLLATE NOCASE}
+  }
+  nocase_composite {a INT, k TEXT COLLATE NOCASE, v TEXT, PRIMARY KEY(a, k)}
+      {(1,'a'||char(0)||'x','v1'),(1,'b','v2')} {
+    diff_tail {a=1 AND k=('a'||char(0)||'y')}
+    diff_case_tail {a=1 AND k=('A'||char(0)||'Z')}
+    diff_len {a=1 AND k=('a'||char(0)||'yy')}
+    plain {a=1 AND k='b'}
+  }
+} {
+  reset_db
+  do_execsql_test historical-pk-collation-nul-$name-setup "
+    CREATE TABLE t($schema) WITHOUT ROWID;
+    INSERT INTO t VALUES $values;
+    SELECT length(dolt_commit('-Am','base'));
+    UPDATE t SET v='v1-updated' WHERE k=('a'||char(0)||'x') COLLATE NOCASE;
+    SELECT length(dolt_commit('-am','update'));
+  " {40 40}
+  foreach {predicate where} $queries {
+    set exp_head [db onecolumn "SELECT count(*) FROM t WHERE $where"]
+    foreach {surface source exp_mult} {
+      at_head dolt_at_t('HEAD') 1
+      at_prev dolt_at_t('HEAD~1') 1
+      history dolt_history_t 2
+      blame dolt_blame_t 1
+    } {
+      set exp_cnt [expr {$exp_head * $exp_mult}]
+      do_execsql_test historical-pk-collation-nul-$name-$surface-$predicate "
+        SELECT count(*) FROM $source WHERE $where;
+        SELECT count(*) FROM (SELECT * FROM $source LIMIT -1) WHERE $where;
+      " [list $exp_cnt $exp_cnt]
+    }
+  }
+}
+
 finish_test
