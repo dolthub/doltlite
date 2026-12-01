@@ -253,4 +253,92 @@ do_execsql_test cv-col-collision-case-select-and-delete {
 } {{check constraint} 1 4 2 1 0}
 execsql ROLLBACK
 
+# 8. Regression tests for #6086:
+# DELETE FROM dolt_constraint_violations_<table> must not prematurely persist
+# to disk before FK checks / sqlite3_commit_hook in autocommit mode, and
+# dolt_verify_constraints() must reject being called inside a write statement.
+reset_db
+execsql {
+  PRAGMA foreign_keys = OFF;
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));
+  CREATE TABLE c2(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));
+  CREATE TABLE log(x INT);
+  INSERT INTO p VALUES(1);
+  INSERT INTO c VALUES(1, 999);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_verify_constraints('--all');
+}
+do_execsql_test cv-6086-initial-violation {
+  SELECT id, pid FROM dolt_constraint_violations_c;
+} {1 999}
+
+# 8a. Commit hook veto on autocommit DELETE FROM dolt_constraint_violations_c
+# must roll back and leave the violation durable on disk.
+db commit_hook {return 1}
+do_catchsql_test cv-6086-delete-commit-hook-veto {
+  DELETE FROM dolt_constraint_violations_c;
+} {1 {constraint failed}}
+db commit_hook {}
+do_test cv-6086-delete-commit-hook-veto-durable {
+  set in_session [execsql {SELECT id, pid FROM dolt_constraint_violations_c}]
+  sqlite3 peer test.db
+  set on_disk [peer eval {SELECT id, pid FROM dolt_constraint_violations_c}]
+  peer close
+  list $in_session $on_disk
+} {{1 999} {1 999}}
+
+# 8b. Trigger calling DELETE FROM dolt_constraint_violations_c during an
+# FK-violating INSERT in autocommit must not publish either write to disk.
+execsql {
+  PRAGMA foreign_keys = ON;
+  CREATE TRIGGER tr_clear_cv AFTER INSERT ON c2 BEGIN
+    DELETE FROM dolt_constraint_violations_c;
+  END;
+}
+do_catchsql_test cv-6086-trigger-fk-fail {
+  INSERT INTO c2 VALUES(1, 999);
+} {1 {FOREIGN KEY constraint failed}}
+do_test cv-6086-trigger-fk-fail-durable {
+  set in_session [execsql {
+    SELECT count(*) FROM c2;
+    SELECT id, pid FROM dolt_constraint_violations_c;
+  }]
+  sqlite3 peer test.db
+  set on_disk [peer eval {
+    SELECT count(*) FROM c2;
+    SELECT id, pid FROM dolt_constraint_violations_c;
+  }]
+  peer close
+  list $in_session $on_disk
+} {{0 1 999} {0 1 999}}
+
+# 8c. dolt_verify_constraints() inside a write statement must be rejected.
+do_catchsql_test cv-6086-verify-in-write-stmt {
+  INSERT INTO log SELECT dolt_verify_constraints('--all');
+} {1 {cannot verify constraints while a write statement is active}}
+do_catchsql_test cv-6086-verify-output-only-in-write-stmt {
+  INSERT INTO log SELECT dolt_verify_constraints('--all', '--output-only');
+} {1 {cannot verify constraints while a write statement is active}}
+do_execsql_test cv-6086-verify-in-write-stmt-unchanged {
+  SELECT count(*) FROM log;
+  SELECT id, pid FROM dolt_constraint_violations_c;
+} {0 1 999}
+
+# 8d. Standalone autocommit DELETE FROM dolt_constraint_violations_c persists
+# cleanly across reopen when approved.
+do_execsql_test cv-6086-standalone-autocommit-delete {
+  DELETE FROM dolt_constraint_violations_c;
+  SELECT count(*) FROM dolt_constraint_violations_c;
+} {0}
+do_test cv-6086-standalone-autocommit-reopen {
+  db close
+  sqlite3 db test.db
+  execsql {
+    SELECT count(*) FROM dolt_constraint_violations_c;
+    SELECT count(*) FROM dolt_constraint_violations;
+    PRAGMA integrity_check;
+  }
+} {0 0 ok}
+
 finish_test

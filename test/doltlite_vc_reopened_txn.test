@@ -136,5 +136,96 @@ do_execsql_test vc-branch-move-precheck-hook-state {
   SELECT active_branch();
   SELECT name FROM dolt_branches ORDER BY name;
 } {main main}
+do_test vc-branch-move-precheck-hook-autocommit {
+  list [sqlite3_get_autocommit db] [execsql {SELECT count(*) FROM t}]
+} {1 0}
+
+# Regression tests for #6088: cmdScopeEnd must NOT reopen a phantom BEGIN
+# transaction when sqlite3_commit_hook vetoes and rolls back a VC command
+# inside BEGIN.
+foreach {name dirty cmd} {
+  commit         1 {SELECT dolt_commit('-am','vetoed')}
+  branch-create  1 {SELECT dolt_branch('vetoed_b')}
+  tag-create     1 {SELECT dolt_tag('vetoed_t')}
+  default-branch 1 {SELECT dolt_default_branch('side')}
+  merge          0 {SELECT dolt_merge('side')}
+  cherry-pick    0 {SELECT dolt_cherry_pick('side')}
+} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES(1);
+    SELECT dolt_commit('-Am','init');
+    SELECT dolt_checkout('-b','side');
+    INSERT INTO t VALUES(2);
+    SELECT dolt_commit('-am','side');
+    SELECT dolt_checkout('main');
+    BEGIN;
+  }
+  if {$dirty} {
+    execsql {INSERT INTO t VALUES(99)}
+  }
+  db commit_hook {return 1}
+  do_test vc-6088-veto-$name {
+    set r [catchsql $cmd]
+    list [lindex $r 0] [sqlite3_get_autocommit db]
+  } {1 1}
+  db commit_hook {}
+  do_execsql_test vc-6088-veto-$name-clean {
+    SELECT id FROM t ORDER BY id;
+    BEGIN;
+    INSERT INTO t VALUES(100);
+    COMMIT;
+    SELECT id FROM t ORDER BY id;
+  } {1 1 100}
+}
+
+# Regression tests for #6090: dolt_branch, dolt_tag, and dolt_default_branch
+# must validate ref preconditions BEFORE invoking sqlite3_commit_hook, so
+# invalid ref commands inside BEGIN never fire the commit hook or roll back
+# the caller's open transaction.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY);
+  INSERT INTO t VALUES(1);
+  SELECT dolt_commit('-Am','init');
+  SELECT dolt_tag('existing_tag');
+  SELECT dolt_checkout('-b','unmerged');
+  INSERT INTO t VALUES(2);
+  SELECT dolt_commit('-am','unmerged');
+  SELECT dolt_checkout('main');
+}
+foreach {hookMode hookRet} {allow 0 veto 1} {
+  execsql {
+    BEGIN;
+    INSERT INTO t VALUES(50);
+  }
+  set ::hook_6090_calls 0
+  db commit_hook "incr ::hook_6090_calls; return $hookRet"
+  foreach {cname cmd expectedErr} {
+    branch-exists      {SELECT dolt_branch('main')}                  {branch already exists}
+    branch-del-missing {SELECT dolt_branch('-d','missing')}          {branch not found}
+    branch-del-unmerg  {SELECT dolt_branch('-d','unmerged')}         {branch is not fully merged}
+    branch-cp-missing  {SELECT dolt_branch('-c','missing','dst')}    {source branch not found}
+    branch-cp-exists   {SELECT dolt_branch('-c','main','unmerged')}  {branch already exists}
+    branch-mv-missing  {SELECT dolt_branch('-m','missing','dst')}    {source branch not found}
+    branch-mv-exists   {SELECT dolt_branch('-m','unmerged','main')}  {destination already exists}
+    tag-exists         {SELECT dolt_tag('existing_tag')}             {tag already exists}
+    tag-bad-ref        {SELECT dolt_tag('new_tag','no_such_ref')}    {commit not found}
+    tag-del-missing    {SELECT dolt_tag('-d','no_such_tag')}         {tag not found}
+    default-missing    {SELECT dolt_default_branch('missing')}       {branch 'missing' not found}
+  } {
+    do_test vc-6090-$hookMode-$cname {
+      set r [catchsql $cmd]
+      list [lindex $r 0] [lindex $r 1] $::hook_6090_calls \
+           [sqlite3_get_autocommit db] [execsql {SELECT id FROM t ORDER BY id}]
+    } [list 1 $expectedErr 0 0 {1 50}]
+  }
+  db commit_hook {}
+  do_execsql_test vc-6090-$hookMode-still-open {
+    ROLLBACK;
+    SELECT id FROM t ORDER BY id;
+  } {1}
+}
 
 finish_test

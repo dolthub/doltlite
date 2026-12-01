@@ -418,4 +418,124 @@ do_execsql_test workspace-fk-without-rowid-pk-binary-on-nocase-col {
   PRAGMA integrity_check;
 } {40 ABC v2 abc v1 0 ok}
 
+# Regression tests for #6087: statement atomicity for DELETE FROM
+# dolt_workspace_<table> under PRAGMA foreign_keys=ON in BEGIN, top-level
+# SAVEPOINT, nested SAVEPOINT, ON DELETE CASCADE, mixed deferred+immediate FK,
+# and triggers.
+reset_db
+execsql {
+  PRAGMA foreign_keys=ON;
+  CREATE TABLE p(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+  CREATE TABLE c_cas(id INTEGER PRIMARY KEY, code TEXT REFERENCES p(code) ON DELETE CASCADE);
+  CREATE TABLE c_res(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));
+  CREATE TABLE other(x INT);
+  CREATE TABLE trig_src(x INT);
+  INSERT INTO p VALUES(1,'a'),(2,'b');
+  INSERT INTO c_cas VALUES(10,'a');
+  INSERT INTO c_res VALUES(20,2);
+  SELECT dolt_commit('-Am','base');
+  INSERT INTO p VALUES(3,'c'),(4,'d');
+  INSERT INTO c_cas VALUES(30,'c');
+  INSERT INTO c_res VALUES(40,4);
+}
+# BEGIN without prior writes: row id=3 would delete p(3) + cascade c_cas(30),
+# row id=4 fails FK on c_res(40); both must roll back atomically.
+execsql {BEGIN}
+do_catchsql_test workspace-fk-6087-begin-nowrite {
+  DELETE FROM dolt_workspace_p;
+} {1 {FOREIGN KEY constraint failed}}
+do_execsql_test workspace-fk-6087-begin-nowrite-state {
+  SELECT id FROM p ORDER BY id;
+  SELECT id FROM c_cas ORDER BY id;
+  SELECT count(*) FROM dolt_workspace_p;
+  ROLLBACK;
+} {1 2 3 4 10 30 2}
+
+# Top-level SAVEPOINT with prior write: earlier row discard + cascade must roll
+# back while keeping the savepoint's prior write intact.
+execsql {
+  SAVEPOINT top_sp;
+  INSERT INTO other VALUES(77);
+}
+do_catchsql_test workspace-fk-6087-top-savepoint {
+  DELETE FROM dolt_workspace_p;
+} {1 {FOREIGN KEY constraint failed}}
+do_execsql_test workspace-fk-6087-top-savepoint-state {
+  SELECT id FROM p ORDER BY id;
+  SELECT id FROM c_cas ORDER BY id;
+  SELECT x FROM other;
+  ROLLBACK TO top_sp;
+  RELEASE top_sp;
+  SELECT count(*) FROM other;
+} {1 2 3 4 10 30 77 0}
+
+# Nested SAVEPOINT inside BEGIN with prior edits to parent and cascaded child.
+execsql {
+  BEGIN;
+  INSERT INTO c_cas VALUES(31,'c');
+  SAVEPOINT nested_sp;
+  INSERT INTO p VALUES(5,'e');
+  INSERT INTO c_cas VALUES(50,'e');
+}
+do_catchsql_test workspace-fk-6087-nested-savepoint {
+  DELETE FROM dolt_workspace_p;
+} {1 {FOREIGN KEY constraint failed}}
+do_execsql_test workspace-fk-6087-nested-savepoint-state {
+  SELECT id FROM p ORDER BY id;
+  SELECT id FROM c_cas ORDER BY id;
+  ROLLBACK TO nested_sp;
+  SELECT id FROM p ORDER BY id;
+  SELECT id FROM c_cas ORDER BY id;
+  ROLLBACK;
+} {1 2 3 4 5 10 30 31 50 1 2 3 4 10 30 31}
+
+# Trigger invoking DELETE FROM dolt_workspace_p inside BEGIN must roll back
+# the entire triggering statement atomically.
+execsql {
+  CREATE TRIGGER tr_ws_del AFTER INSERT ON trig_src BEGIN
+    DELETE FROM dolt_workspace_p;
+  END;
+  BEGIN;
+}
+do_catchsql_test workspace-fk-6087-trigger {
+  INSERT INTO trig_src VALUES(1);
+} {1 {FOREIGN KEY constraint failed}}
+do_execsql_test workspace-fk-6087-trigger-state {
+  SELECT count(*) FROM trig_src;
+  SELECT id FROM p ORDER BY id;
+  SELECT id FROM c_cas ORDER BY id;
+  ROLLBACK;
+} {0 1 2 3 4 10 30}
+
+# Mixed deferred + immediate FK failure inside BEGIN/SAVEPOINT must restore
+# deferred FK counters so a subsequent COMMIT succeeds.
+reset_db
+execsql {
+  PRAGMA foreign_keys=ON;
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c2(
+    id INTEGER PRIMARY KEY,
+    pid1 INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED,
+    pid2 INTEGER REFERENCES p(id)
+  );
+  INSERT INTO p VALUES(1),(2);
+  INSERT INTO c2 VALUES(1,2,1),(2,1,2);
+  SELECT dolt_commit('-Am','base');
+  DELETE FROM c2;
+  DELETE FROM p WHERE id=2;
+  BEGIN;
+  SAVEPOINT sp;
+}
+do_catchsql_test workspace-fk-6087-mixed-deferred-immediate {
+  DELETE FROM dolt_workspace_c2;
+} {1 {FOREIGN KEY constraint failed}}
+do_execsql_test workspace-fk-6087-mixed-deferred-commit {
+  SELECT count(*) FROM c2;
+  RELEASE sp;
+  COMMIT;
+  SELECT count(*) FROM c2;
+  PRAGMA foreign_key_check;
+  PRAGMA integrity_check;
+} {0 0 ok}
+
 finish_test

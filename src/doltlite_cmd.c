@@ -276,7 +276,11 @@ int doltliteVcSealPrecheck(sqlite3_context *ctx, int *pbHookApproved){
   return SQLITE_OK;
 }
 
-static int cmdEndAtomicJoined(Btree *p, sqlite3_context *ctx){
+static int cmdEndAtomicJoined(
+  Btree *p,
+  sqlite3_context *ctx,
+  int *pbInstalled
+){
   AtomicJoinedCommand *s = p->pAtomicCommand;
   BtShared *pBt = p->pBt;
   ChunkStore *cs = pBt->pStore;
@@ -290,6 +294,7 @@ static int cmdEndAtomicJoined(Btree *p, sqlite3_context *ctx){
   int rc = SQLITE_OK;
   int restoreRc;
   int sealError = s && s->bSealOnError && ctx->isError==SQLITE_ERROR;
+  if( pbInstalled ) *pbInstalled = 0;
   if( !s ) return SQLITE_OK;
   if( (!ctx->isError || sealError) && p->bAtomicCommandSeal ){
     rc = sqlite3VtabSync(db, ctx->pVdbe);
@@ -366,6 +371,7 @@ static int cmdEndAtomicJoined(Btree *p, sqlite3_context *ctx){
     sqlite3_result_error(ctx, sqlite3ErrStr(rc), -1);
     sqlite3_result_error_code(ctx, rc);
   }
+  if( pbInstalled ) *pbInstalled = installed;
   return rc;
 }
 
@@ -376,7 +382,7 @@ int doltliteCheckpointCommand(sqlite3_context *context){
   int rc = doltliteLockAndRefreshBusy(db, cs);
   if( rc!=SQLITE_OK ) return rc;
   if( p->pAtomicCommand ){
-    rc = cmdEndAtomicJoined(p, context);
+    rc = cmdEndAtomicJoined(p, context, 0);
     if( rc==SQLITE_OK && context->isError ) rc = context->isError;
     if( rc==SQLITE_OK && db->autoCommit ) rc = sqlite3_exec(db, "BEGIN", 0, 0, 0);
     if( rc==SQLITE_OK ) rc = cmdBeginAtomicJoined(p);
@@ -476,8 +482,9 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   Btree *pMain = db->nDb>0 ? db->aDb[0].pBt : 0;
   ChunkStore *cs = doltliteGetChunkStore(db);
+  int bAtomicInstalled = 0;
   if( pScope->bAtomic ){
-    int rc = cmdEndAtomicJoined(pMain, ctx);
+    int rc = cmdEndAtomicJoined(pMain, ctx, &bAtomicInstalled);
     if( rc!=SQLITE_OK && !ctx->isError ){
       sqlite3_result_error(ctx, sqlite3ErrStr(rc), -1);
       sqlite3_result_error_code(ctx, rc);
@@ -497,8 +504,10 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
     chunkStoreUnlock(cs);
   }
   /* As in Dolt, a command that commits the caller's BEGIN leaves it in a
-  ** new transaction: what follows still rolls back with ROLLBACK. */
-  if( pScope->bInBegin && db->autoCommit ){
+  ** new transaction: what follows still rolls back with ROLLBACK. Do not
+  ** reopen a transaction when an error or commit-hook veto rolled it back. */
+  if( pScope->bInBegin && db->autoCommit
+   && (!ctx->isError || bAtomicInstalled) ){
     int rc = sqlite3_exec(db, "BEGIN", 0, 0, 0);
     if( rc==SQLITE_OK ) db->bVcReopenedTxn = 1;
     if( rc!=SQLITE_OK && !ctx->isError ){

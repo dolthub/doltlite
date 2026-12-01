@@ -2470,6 +2470,7 @@ static void conflictsResolveFunc(sqlite3_context *ctx, int argc, sqlite3_value *
   };
   int rc;
 
+  if( doltliteCmdRejectInWriteStatement(ctx, "resolve conflicts") ) return;
   if( doltliteCmdRejectDetached(ctx) ) return;
   if( doltliteCmdRejectReadOnly(ctx) ) return;
   rc = doltliteCmdParseArgs(ctx, argc, argv, aOption, ArraySize(aOption),

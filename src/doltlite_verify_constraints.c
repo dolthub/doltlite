@@ -353,6 +353,7 @@ static void doltVerifyConstraintsFunc(
   memset(&headHash, 0, sizeof(headHash));
   memset(&args, 0, sizeof(args));
 
+  if( doltliteCmdRejectInWriteStatement(context, "verify constraints") ) return;
   if( doltliteCmdRejectDetached(context) ) return;
   if( doltliteCmdRejectReadOnly(context) ) return;
   for(i=0; i<argc; i++){

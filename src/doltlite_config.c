@@ -113,6 +113,7 @@ static void doltliteDefaultBranchFunc(
     const char *zNew;
     int hadExplicitTxn = !db->autoCommit;
     int bHookApproved = 0;
+    int bPrecheckFailed = 0;
     int rc;
     if( doltliteCmdRejectInWriteStatement(ctx, "set default branch") ) return;
     if( doltliteCmdRejectDetached(ctx) ) return;
@@ -131,11 +132,14 @@ static void doltliteDefaultBranchFunc(
       doltliteVcResultError(ctx, db, "branch name required");
       return;
     }
-    if( hadExplicitTxn && doltliteVcSealPrecheck(ctx, &bHookApproved) ){
+    rc = doltlitePrecheckRefMutation(
+        ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+        mutateDefaultBranch, (void*)zNew);
+    if( bPrecheckFailed ){
       (void)doltliteVcSealSavepointError(db);
       return;
     }
-    rc = doltliteMutateRefs(db, mutateDefaultBranch, (void*)zNew);
+    if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateDefaultBranch, (void*)zNew);
     if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
       doltliteVcResultError(ctx, db,
         "cannot update refs: unresolved merge conflicts");

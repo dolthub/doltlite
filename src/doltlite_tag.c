@@ -102,6 +102,7 @@ static void doltTagParsedFunc(
   char *zParsedEmail = 0;
   int hadExplicitTxn = !db->autoCommit;
   int bHookApproved = 0;
+  int bPrecheckFailed = 0;
   int rc;
 
   if( !cs ){
@@ -117,11 +118,14 @@ static void doltTagParsedFunc(
     TagDeleteCtx d;
     d.nName = nPositional;
     d.azName = azPositional;
-    if( hadExplicitTxn && doltliteVcSealPrecheck(ctx, &bHookApproved) ){
+    rc = doltlitePrecheckRefMutation(
+        ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+        mutateTagDelete, &d);
+    if( bPrecheckFailed ){
       tagSealSavepointError(ctx);
       return;
     }
-    rc = doltliteMutateRefs(db, mutateTagDelete, &d);
+    if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateTagDelete, &d);
     if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
       doltliteVcResultError(ctx, db,
         "cannot update refs: unresolved merge conflicts");
@@ -166,15 +170,18 @@ static void doltTagParsedFunc(
   m.zMessage = zMessage ? zMessage : "";
   m.zName = arg0;
 
-  if( hadExplicitTxn && doltliteVcSealPrecheck(ctx, &bHookApproved) ){
-    sqlite3_free(zParsedTagger);
-    sqlite3_free(zParsedEmail);
+  rc = doltlitePrecheckRefMutation(
+      ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+      mutateTagRef, &m);
+  if( !bPrecheckFailed && rc==SQLITE_OK ){
+    rc = doltliteMutateRefs(db, mutateTagRef, &m);
+  }
+  sqlite3_free(zParsedTagger);
+  sqlite3_free(zParsedEmail);
+  if( bPrecheckFailed ){
     tagSealSavepointError(ctx);
     return;
   }
-  rc = doltliteMutateRefs(db, mutateTagRef, &m);
-  sqlite3_free(zParsedTagger);
-  sqlite3_free(zParsedEmail);
   if( m.resolveRc!=SQLITE_OK ){
     tagSealSavepointError(ctx);
     doltliteRefResultError(ctx, m.resolveRc,
