@@ -105,4 +105,44 @@ do_test gc-active-memory-continues {sqlite3_step $stmt} SQLITE_ROW
 sqlite3_finalize $stmt
 memory close
 
+# Regression #6113: autocommit SELECT on main must not unpin snapshotPinned
+# while an attached sibling branch holds an active TRANS_READ cursor during
+# a concurrent peer update + dolt_gc().
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+  INSERT INTO t VALUES(1, randomblob(3000)), (2, randomblob(3000));
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feature');
+  WITH RECURSIVE n(x) AS (VALUES(10) UNION ALL SELECT x+1 FROM n WHERE x<40)
+  INSERT INTO t SELECT x, randomblob(3000) FROM n;
+  SELECT dolt_commit('-am', 'feat-data');
+  SELECT dolt_checkout('main');
+}
+db eval "ATTACH '[file normalize test.db]/feature' AS feat"
+do_test gc-active-sibling-cursor-pinned-across-main-select {
+  set stmt [sqlite3_prepare_v2 db {SELECT id, length(v) FROM feat.t ORDER BY id} -1 tail]
+  set rc [sqlite3_step $stmt]
+  set count 0
+  if {$rc eq "SQLITE_ROW"} {incr count}
+  # Peer overwrites all rows on feature and runs dolt_gc() to sweep old chunks
+  # and swap the store file inode.
+  sqlite3 peer "[file normalize test.db]/feature"
+  peer eval {
+    UPDATE t SET v = randomblob(3000);
+    SELECT dolt_commit('-am', 'peer-overwrite');
+    SELECT dolt_gc();
+  }
+  peer close
+  # Autocommit SELECT on main must NOT unpin snapshotPinned while feat has an
+  # active read cursor.
+  set main_cnt [db one {SELECT count(*) FROM main.t}]
+  while {[set rc [sqlite3_step $stmt]] eq "SQLITE_ROW"} {
+    incr count
+  }
+  sqlite3_finalize $stmt
+  list $rc $count $main_cnt [db one {SELECT count(*) FROM feat.t}] \
+       [db one {PRAGMA integrity_check}]
+} {SQLITE_DONE 33 2 33 ok}
+
 finish_test

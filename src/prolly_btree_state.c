@@ -610,6 +610,8 @@ int btreeReloadBranchWorkingStateInto(
   BtShared *pBt;
   BtreeBranchState state;
   const char *zBr;
+  int bPeerMoved;
+  int bPreserveReplay;
   int rc;
 
   assert( p!=0 && p->pBt!=0 );
@@ -620,7 +622,23 @@ int btreeReloadBranchWorkingStateInto(
   if( rc!=SQLITE_OK ) return rc;
   rc = btreeLoadBranchState(pBt->pStore, zBr, 0, &state);
   if( rc!=SQLITE_OK ) return rc;
+  bPeerMoved = btreeWorkingSetMoved(p)
+      || chunkStoreWorkingSetMovedFromBasis(pBt->pStore, zBr);
   chunkStoreAdoptWorkingSetBasis(pBt->pStore, zBr);
+  bPreserveReplay = !bPeerMoved
+      && !p->bCatalogDropped
+      && !p->bForceCatalogReload
+      && !prollyHashIsEmpty(&p->committedCatalogHash)
+      && prollyHashCompare(&state.headCommit, &p->headCommit)==0
+      && prollyHashCompare(&state.catalog, &p->committedCatalogHash)==0
+      && prollyHashCompare(&state.stagedCatalog, &p->vc.stagedCatalog)==0
+      && state.isMerging==p->vc.isMerging
+      && prollyHashCompare(&state.mergeCommit, &p->vc.mergeCommitHash)==0
+      && prollyHashCompare(&state.conflictsCatalog,
+                           &p->vc.conflictsCatalogHash)==0
+      && prollyHashCompare(&state.constraintViolations,
+                           &p->vc.constraintViolationsHash)==0
+      && state.isRebasing==p->isRebasing;
 
   if( bLoadCatalog
    && !prollyHashIsEmpty(&state.catalog)
@@ -660,7 +678,9 @@ int btreeReloadBranchWorkingStateInto(
 
   p->vc.stagedCatalog = state.stagedCatalog;
   p->vc.isMerging = state.isMerging;
-  p->vc.pendingReplayCommit = 0;
+  if( !bPreserveReplay ){
+    btreeClearReplayState(p);
+  }
   p->vc.mergeCommitHash = state.mergeCommit;
   p->vc.conflictsCatalogHash = state.conflictsCatalog;
   p->isRebasing = state.isRebasing;
@@ -975,7 +995,8 @@ int btreeRefreshFromDisk(Btree *p){
   oldRefreshGen = pBt->pStore->refreshGen;
   snapshotPinned = pBt->pStore->snapshotPinned;
   bAutocommitBoundary = p->inTrans==TRANS_NONE
-    && p->db && p->db->autoCommit && !p->db->pSavepoint;
+    && p->db && p->db->autoCommit && !p->db->pSavepoint
+    && !btreeStoreSiblingInTxn(pBt);
 
   memset(&oldTip, 0, sizeof(oldTip));
   memset(&oldWs, 0, sizeof(oldWs));

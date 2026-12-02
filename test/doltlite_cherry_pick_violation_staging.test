@@ -132,4 +132,112 @@ foreach storage {file memory} {
   } {0 0}
 }
 
+# Regression #6083: upgrading TRANS_READ -> TRANS_WRITE during a paused
+# dolt_cherry_pick or dolt_revert (after committing the violation pause)
+# must preserve in-memory pendingReplayCommit when nothing changed externally,
+# and still clear it if a peer modifies the branch on disk.
+foreach op {cherry_pick revert} {
+  foreach action {continue abort} {
+    reset_db
+    if {$op eq "cherry_pick"} {
+      execsql {
+        CREATE TABLE t(a INTEGER PRIMARY KEY, cb INT);
+        SELECT dolt_commit('-Am', 'base');
+        SELECT dolt_branch('source');
+        INSERT INTO t VALUES(1, 5);
+        SELECT dolt_commit('-am', 'main-row');
+        SELECT dolt_checkout('source');
+        CREATE UNIQUE INDEX ixa ON t(cb);
+        INSERT INTO t VALUES(2, 5);
+        SELECT dolt_commit('-Am', 'source-unique');
+        SELECT dolt_checkout('main');
+      }
+      set target [db one {SELECT dolt_hashof('source')}]
+      set fn dolt_cherry_pick
+    } else {
+      execsql {
+        CREATE TABLE t(a INTEGER PRIMARY KEY, cb INT);
+        CREATE UNIQUE INDEX ixa ON t(cb);
+        INSERT INTO t VALUES(1, 5);
+        SELECT dolt_commit('-Am', 'base');
+        DELETE FROM t WHERE a=1;
+        SELECT dolt_commit('-am', 'del-1');
+        INSERT INTO t VALUES(2, 5);
+        SELECT dolt_commit('-am', 'add-2');
+      }
+      set target [db one {SELECT commit_hash FROM dolt_log WHERE message='del-1'}]
+      set fn dolt_revert
+    }
+    set head [db one {SELECT dolt_hashof('HEAD')}]
+    set prefix replay-read-to-write-$op-$action
+    do_test $prefix-pause {
+      db eval BEGIN
+      set rc [lindex [catchsql "SELECT ${fn}('$target')"] 0]
+      db eval COMMIT
+      list $rc [db one {SELECT count(*)>0 FROM dolt_constraint_violations_t}]
+    } {1 1}
+    do_test $prefix-upgrade-and-$action {
+      db eval {
+        BEGIN;
+        SELECT * FROM dolt_constraint_violations;
+        DELETE FROM dolt_constraint_violations_t;
+      }
+      if {$action eq "continue"} {
+        db eval {
+          DELETE FROM t WHERE a=2;
+          SELECT dolt_add('t');
+        }
+        set r [catchsql "SELECT ${fn}('--continue')"]
+        db eval COMMIT
+        list [lindex $r 0] [string length [lindex $r 1]] \
+             [db one {SELECT count(*) FROM dolt_status}] \
+             [db one {PRAGMA integrity_check}]
+      } else {
+        set r [catchsql "SELECT ${fn}('--abort')"]
+        db eval COMMIT
+        list [lindex $r 0] [lindex $r 1] \
+             [expr {[db one {SELECT dolt_hashof('HEAD')}] eq $head}] \
+             [db one {SELECT count(*) FROM dolt_status}] \
+             [db one {PRAGMA integrity_check}]
+      }
+    } [expr {$action eq "continue" ? {0 40 0 ok} : {0 0 1 0 ok}}]
+  }
+}
+
+# Peer modification on disk must still clear in-memory pendingReplayCommit.
+reset_db
+execsql {
+  CREATE TABLE t(a INTEGER PRIMARY KEY, cb INT);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_branch('source');
+  INSERT INTO t VALUES(1, 5);
+  SELECT dolt_commit('-am', 'main-row');
+  SELECT dolt_checkout('source');
+  CREATE UNIQUE INDEX ixa ON t(cb);
+  INSERT INTO t VALUES(2, 5);
+  SELECT dolt_commit('-Am', 'source-unique');
+  SELECT dolt_checkout('main');
+}
+set cp_target [db one {SELECT dolt_hashof('source')}]
+do_test replay-peer-change-clears-state {
+  db eval BEGIN
+  catchsql "SELECT dolt_cherry_pick('$cp_target')"
+  db eval COMMIT
+  sqlite3 peer test.db
+  peer eval {
+    DELETE FROM dolt_constraint_violations_t;
+    DELETE FROM t WHERE a=2;
+    SELECT dolt_commit('-am', 'peer-resolved');
+  }
+  peer close
+  db eval {
+    BEGIN;
+    SELECT count(*) FROM t;
+    INSERT INTO t VALUES(9, 9);
+  }
+  set r [catchsql {SELECT dolt_cherry_pick('--abort')}]
+  db eval ROLLBACK
+  set r
+} {1 {no cherry-pick in progress}}
+
 finish_test

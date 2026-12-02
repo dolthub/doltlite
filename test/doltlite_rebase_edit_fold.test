@@ -221,4 +221,49 @@ do_execsql_test rebase-edit-cv-resolve-and-continue {
   PRAGMA integrity_check;
 } {0 1 f 0 1 1 2 999 ok}
 
+# Regression #6091: rebaseEditCommit must be captured and restored across
+# savepoint rollbacks during an interactive rebase edit pause.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'f');
+  INSERT INTO t VALUES(2, 2);
+  SELECT dolt_commit('-am', 'f1-orig');
+  INSERT INTO t VALUES(3, 3);
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_rebase('-i', 'main');
+  UPDATE dolt_rebase SET action = 'edit' WHERE commit_message = 'f1-orig';
+}
+do_test rebase-edit-savepoint-pause {
+  string match {*edit action paused*} [execsql {SELECT dolt_rebase('--continue')}]
+} 1
+# Amend HEAD so HEAD's commit message differs from rebaseEditCommit ('f1-orig').
+execsql {
+  UPDATE t SET a = 20 WHERE id = 2;
+  SELECT dolt_commit('--amend', '-am', 'f1-amended');
+}
+# Inside a savepoint, checkout main (whose working set lacks WS_REBASE_FLAG_EDIT,
+# zeroing in-memory rebaseEditCommit) and return to dolt_rebase_f, then ROLLBACK TO s1.
+# Restoring s1 must restore rebaseEditCommit so staging a further edit and running
+# dolt_rebase('--continue') reuses 'f1-orig' instead of falling back to 'f1-amended'.
+do_test rebase-edit-savepoint-rollback-preserves-edit-commit {
+  db eval {
+    BEGIN;
+    SAVEPOINT s1;
+    SELECT dolt_checkout('main');
+    SELECT dolt_checkout('dolt_rebase_f');
+    ROLLBACK TO s1;
+    RELEASE s1;
+    COMMIT;
+    UPDATE t SET a = 25 WHERE id = 2;
+    SELECT dolt_add('t');
+  }
+  set fin [catchsql {SELECT dolt_rebase('--continue')}]
+  list [lindex $fin 0] \
+       [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+       [db one {PRAGMA integrity_check}]
+} {0 {f2 f1-orig f1-amended base} ok}
+
 finish_test

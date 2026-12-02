@@ -431,6 +431,7 @@ struct Btree {
     u8 isRebasing;
     ProllyHash preRebaseWorkingCat;
     ProllyHash rebaseOntoCommit;
+    ProllyHash rebaseEditCommit;
     char *zRebaseOrigBranch;
     char *zRebaseReturnBranch;
     u32 aMeta[16];
@@ -853,6 +854,7 @@ int btreeWriteWorkingState(ChunkStore*, const char*, const ProllyHash*,
 void btreeBumpLocalDataVersion(Btree*);
 void btreeBumpExternalDataVersion(Btree*);
 int btreeRefreshFromDisk(Btree*);
+int btreeStoreSiblingInTxn(BtShared*);
 int btreeRefreshSharedWorkingState(Btree*);
 void btreeMaybeResetPeerSchema(Btree*, const ProllyHash*, const ProllyHash*,
                                int);

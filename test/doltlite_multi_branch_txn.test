@@ -1168,4 +1168,94 @@ do_test multi-branch-6095-duplicate-branch-rejected {
 } {{1 {database is already attached}} {0 {}} {1 {database is already attached}} {1 {database is already attached}} {1 {database is already attached}} {1 {database is already attached}} {1:base,2:feat_h ok} {1:base,3:head_h ok}}
 
 sqlite3 db test.db
+
+# Regression #6085: top-level SAVEPOINT rollback across attached sibling
+# branches must reset bTxnWrote/schema flags, avoid committing uncommitted
+# sibling writes/staging to disk, and leave sibling read cursors intact.
+mb_reset
+do_test top-savepoint-resets-sibling-dirty-flags {
+  db eval {
+    SAVEPOINT s1;
+    INSERT INTO f.t VALUES(100, 'feat-undone');
+    CREATE TABLE f.temp_tbl(x INT);
+    ROLLBACK TO s1;
+    INSERT INTO main.t VALUES(200, 'main-kept');
+  }
+  set c [db one {SELECT length(dolt_commit('-Am', 'main-only'))}]
+  list $c [mb_disk main] [mb_disk feat] \
+       [db one {SELECT count(*) FROM f.sqlite_schema WHERE name='temp_tbl'}]
+} {40 {1:base,200:main-kept ok} {1:base ok} 0}
+
+mb_reset
+do_test top-savepoint-does-not-commit-sibling-writes {
+  db eval {
+    SAVEPOINT s1;
+    INSERT INTO main.t VALUES(10, 'main-undone');
+    WITH RECURSIVE cnt(x) AS (VALUES(100) UNION ALL SELECT x+1 FROM cnt WHERE x<140)
+    INSERT INTO f.t SELECT x, printf('feat-%04d', x) FROM cnt;
+    ROLLBACK TO s1;
+  }
+  set mid_main [mb_disk main]
+  set mid_feat [mb_disk feat]
+  db eval {RELEASE s1}
+  list $mid_main $mid_feat [mb_disk main] [mb_disk feat]
+} {{1:base ok} {1:base ok} {1:base ok} {1:base ok}}
+
+mb_reset
+do_test top-savepoint-preserves-sibling-read-cursor {
+  db eval {
+    INSERT INTO f.t VALUES(2,'f2'),(3,'f3');
+  }
+  set stmt [sqlite3_prepare_v2 db {SELECT id FROM f.t ORDER BY id} -1 tail]
+  set rows {}
+  lappend rows [sqlite3_step $stmt] [sqlite3_column_int $stmt 0]
+  db eval {
+    SAVEPOINT s1;
+    INSERT INTO main.t VALUES(99, 'main-undone');
+    ROLLBACK TO s1;
+    RELEASE s1;
+  }
+  while {[set rc [sqlite3_step $stmt]] eq "SQLITE_ROW"} {
+    lappend rows $rc [sqlite3_column_int $stmt 0]
+  }
+  lappend rows $rc
+  sqlite3_finalize $stmt
+  lappend rows [mb_disk main] [mb_disk feat]
+} {SQLITE_ROW 1 SQLITE_ROW 2 SQLITE_ROW 3 SQLITE_DONE {1:base ok} {1:base,2:f2,3:f3 ok}}
+
+# Shared-cache sibling Btree on the same BtShared: top-level SAVEPOINT rollback
+# on db1 must not fault db2's active read cursor on another table.
+do_test top-savepoint-preserves-shared-cache-sibling-cursor {
+  db close
+  forcedelete test.db
+  set prev_sc [sqlite3_enable_shared_cache 1]
+  sqlite3 db test.db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1,'a');
+    INSERT INTO t2 VALUES(1,'x'),(2,'y'),(3,'z');
+  }
+  sqlite3 db2 test.db
+  set stmt [sqlite3_prepare_v2 db2 {SELECT id FROM t2 ORDER BY id} -1 tail]
+  set rows {}
+  lappend rows [sqlite3_step $stmt] [sqlite3_column_int $stmt 0]
+  db eval {
+    SAVEPOINT s1;
+    INSERT INTO t VALUES(2,'undone');
+    ROLLBACK TO s1;
+    RELEASE s1;
+  }
+  while {[set rc [sqlite3_step $stmt]] eq "SQLITE_ROW"} {
+    lappend rows $rc [sqlite3_column_int $stmt 0]
+  }
+  lappend rows $rc
+  sqlite3_finalize $stmt
+  db2 close
+  db close
+  sqlite3_enable_shared_cache $prev_sc
+  sqlite3 db test.db
+  lappend rows [db eval {SELECT id FROM t ORDER BY id}]
+} {SQLITE_ROW 1 SQLITE_ROW 2 SQLITE_ROW 3 SQLITE_DONE 1}
+
 finish_test

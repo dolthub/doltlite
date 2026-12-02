@@ -142,7 +142,12 @@ static int cmdBeginAtomicJoined(Btree *p){
     sqlite3_free(s);
     return rc;
   }
-  rc = doltliteSaveTxnState(db, &s->state);
+  {
+    DoltliteAuthShield shield;
+    doltliteAuthShieldEnter(db, &shield);
+    rc = doltliteSaveTxnState(db, &s->state);
+    doltliteAuthShieldLeave(&shield);
+  }
   if( rc!=SQLITE_OK ){
     db->nVcInterruptMask++;
     (void)sqlite3_exec(db, "RELEASE doltlite_command", 0, 0, 0);
@@ -350,7 +355,12 @@ static int cmdEndAtomicJoined(
     rc = sqlite3VtabSync(db, ctx->pVdbe);
     if( rc==SQLITE_OK ) rc = cmdCommitRefusal(ctx);
     if( rc==SQLITE_OK && db->nVdbeWrite>0 ) rc = SQLITE_BUSY;
-    if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &catalog);
+    if( rc==SQLITE_OK ){
+      DoltliteAuthShield shield;
+      doltliteAuthShieldEnter(db, &shield);
+      rc = doltliteFlushCatalogToHash(db, &catalog);
+      doltliteAuthShieldLeave(&shield);
+    }
     if( rc==SQLITE_OK ) rc = doltliteSaveWorkingSetWithHash(db, &catalog);
     if( rc==SQLITE_OK ) rc = doltliteStageStoreSiblings(p, &pSiblings);
     if( rc==SQLITE_OK ) rc = chunkStoreSerializeRefs(cs);
