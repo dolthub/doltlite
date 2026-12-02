@@ -1067,6 +1067,130 @@ int main(int argc, char **argv) {
     sqlite3_free(kid);
   }
 
+  {
+    static const struct {
+      const char *name;
+      const char *a;
+      const char *b;
+      int expectEqual;
+    } keyPairs[] = {
+      { "remote key normalizes scheme and host case",
+        "HTTPS://Example.COM/Org/Repo",
+        "https://example.com/Org/Repo", 1 },
+      { "remote key preserves path case",
+        "https://example.com/Org/Repo",
+        "https://example.com/org/repo", 0 },
+      { "remote key strips trailing slashes",
+        "https://example.com/repo///",
+        "https://example.com/repo", 1 },
+      { "remote key strips default https :443",
+        "https://example.com:443/repo",
+        "https://example.com/repo", 1 },
+      { "remote key strips leading-zero default https :0443",
+        "https://example.com:0443/repo",
+        "https://example.com/repo", 1 },
+      { "remote key strips multi-leading-zero default https :000443",
+        "HTTPS://EXAMPLE.COM:000443/repo/",
+        "https://example.com/repo", 1 },
+      { "remote key normalizes leading-zero non-default https port",
+        "https://example.com:08443/repo",
+        "https://example.com:8443/repo", 1 },
+      { "remote key keeps non-default https :80 distinct",
+        "https://example.com:080/repo",
+        "https://example.com:80/repo", 1 },
+      { "remote key does not strip :80 on https",
+        "https://example.com:80/repo",
+        "https://example.com/repo", 0 },
+      { "remote key strips default http :80",
+        "http://example.com:80/repo",
+        "http://example.com/repo", 1 },
+      { "remote key strips leading-zero default http :080",
+        "HTTP://EXAMPLE.COM:080/repo",
+        "http://example.com/repo", 1 },
+      { "remote key normalizes leading-zero non-default http port",
+        "http://example.com:08080/repo",
+        "http://example.com:8080/repo", 1 },
+      { "remote key does not strip :443 on http",
+        "http://example.com:443/repo",
+        "http://example.com/repo", 0 },
+      { "remote key normalizes IPv6 default :0443",
+        "https://[::1]:0443/repo",
+        "https://[::1]/repo", 1 },
+      { "remote key lowercases IPv6 hex and strips :0443",
+        "https://[2001:DB8::1]:0443/repo",
+        "https://[2001:db8::1]/repo", 1 },
+      { "remote key normalizes IPv6 non-default :08443",
+        "https://[2001:DB8::1]:08443/repo",
+        "https://[2001:db8::1]:8443/repo", 1 },
+      { "remote key allows @ in path",
+        "https://example.com:0443/@org/repo/",
+        "https://example.com/@org/repo", 1 },
+    };
+    static const struct {
+      const char *name;
+      const char *url;
+    } badUrls[] = {
+      { "remote key rejects NULL", NULL },
+      { "remote key rejects empty string", "" },
+      { "remote key rejects missing scheme", "example.com/repo" },
+      { "remote key rejects empty scheme", "://example.com/repo" },
+      { "remote key rejects userinfo @ in host",
+        "https://trusted.host@evil.example/repo" },
+      { "remote key rejects user:pass@ in host",
+        "https://user:pass@evil.example/repo" },
+      { "remote key rejects user:port@ in host",
+        "https://user:443@evil.example/repo" },
+      { "remote key rejects @ inside IPv6 brackets",
+        "https://[user@::1]/repo" },
+      { "remote key rejects port 0", "https://example.com:0/repo" },
+      { "remote key rejects port 00", "https://example.com:00/repo" },
+      { "remote key rejects port 65536", "https://example.com:65536/repo" },
+      { "remote key rejects non-numeric port", "https://example.com:abc/repo" },
+      { "remote key rejects trailing port junk", "https://example.com:443x/repo" },
+      { "remote key rejects empty port", "https://example.com:/repo" },
+      { "remote key rejects empty host", "https:///repo" },
+      { "remote key rejects empty host with port", "https://:443/repo" },
+      { "remote key rejects unclosed IPv6 bracket", "https://[::1/repo" },
+      { "remote key rejects empty IPv6 brackets", "https://[]/repo" },
+      { "remote key rejects junk after IPv6 bracket", "https://[::1]junk/repo" },
+      { "remote key rejects stray bracket in host", "https://foo[1]/repo" },
+      { "remote key rejects query string", "https://example.com/repo?q=1" },
+      { "remote key rejects fragment", "https://example.com/repo#frag" },
+    };
+    size_t k;
+    for (k = 0; k < sizeof(keyPairs) / sizeof(keyPairs[0]); k++) {
+      char *ka = doltliteCredsRemoteKey(keyPairs[k].a);
+      char *kb = doltliteCredsRemoteKey(keyPairs[k].b);
+      int eq = (ka != NULL && kb != NULL && strcmp(ka, kb) == 0);
+      check_bool(keyPairs[k].name,
+                 ka != NULL && kb != NULL &&
+                 (keyPairs[k].expectEqual ? eq : !eq));
+      sqlite3_free(ka);
+      sqlite3_free(kb);
+    }
+    for (k = 0; k < sizeof(badUrls) / sizeof(badUrls[0]); k++) {
+      char *key = doltliteCredsRemoteKey(badUrls[k].url);
+      check_bool(badUrls[k].name, key == NULL);
+      sqlite3_free(key);
+    }
+    {
+      const char *dir = (argc > 1) ? argv[1] : NULL;
+      DoltliteCreds *resolved = NULL;
+      char *source = NULL;
+      char *error = NULL;
+      int rc = doltliteCredsResolve(dir, NULL,
+                                    "https://trusted.host@evil.example/repo",
+                                    &resolved, &source, &error);
+      check_bool("resolve with userinfo URL returns non-OOM error",
+                 rc == DOLTLITE_CREDS_ERROR && resolved == NULL &&
+                 error != NULL && strstr(error, "out of memory") == NULL &&
+                 strstr(error, "invalid remote URL") != NULL);
+      doltliteCredsFree(resolved);
+      sqlite3_free(source);
+      sqlite3_free(error);
+    }
+  }
+
   doltliteCredsFree(c);
   doltliteCredsFree(c2);
 

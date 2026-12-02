@@ -1260,10 +1260,14 @@ static int httpRequest(
 #ifdef DOLTLITE_HAVE_AUTH
   if( p->useTls && p->cred ){
     char *jwt = 0;
-    if( doltliteCredsBearerToken(p->cred, p->zAudience, &jwt)==0 && jwt ){
-      zAuth = sqlite3_mprintf("Bearer %s", jwt);
+    if( doltliteCredsBearerToken(p->cred, p->zAudience, &jwt)!=0 || !jwt ){
+      sqlite3_free(jwt);
+      sqlite3_free(zUrl);
+      httpSetLastError(p, "failed to create bearer token");
+      return SQLITE_AUTH;
     }
-    if( jwt ) sqlite3_free(jwt);
+    zAuth = sqlite3_mprintf("Bearer %s", jwt);
+    sqlite3_free(jwt);
     if( !zAuth ){ sqlite3_free(zUrl); return SQLITE_NOMEM; }
   }
 #endif
@@ -1395,10 +1399,13 @@ static int httpRequestOnce(
 #ifdef DOLTLITE_HAVE_AUTH
   if( p->useTls && p->cred ){
     char *jwt = 0;
-    if( doltliteCredsBearerToken(p->cred, p->zAudience, &jwt)==0 && jwt ){
-      zAuth = sqlite3_mprintf("Authorization: Bearer %s\r\n", jwt);
+    if( doltliteCredsBearerToken(p->cred, p->zAudience, &jwt)!=0 || !jwt ){
+      sqlite3_free(jwt);
+      httpSetLastError(p, "failed to create bearer token");
+      return SQLITE_AUTH;
     }
-    if( jwt ) sqlite3_free(jwt);
+    zAuth = sqlite3_mprintf("Authorization: Bearer %s\r\n", jwt);
+    sqlite3_free(jwt);
     if( !zAuth ) return SQLITE_NOMEM;
   }
 #endif
@@ -2049,12 +2056,21 @@ static int httpPrepareAuth(HttpRemote *p, const char *method, const char *path){
     }
     sqlite3_free(error);
     if( p->cred ){
+      const unsigned char *q;
       aud = getenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE");
       if( aud && *aud ) p->zAudience = sqlite3_mprintf("%s", aud);
       else if( strncmp(p->zHost, "doltliteremoteapi.", 18)==0 ){
         p->zAudience = sqlite3_mprintf("doltremoteapi.%s", p->zHost+18);
       }else p->zAudience = sqlite3_mprintf("%s", p->zHost);
       if( !p->zAudience ) return SQLITE_NOMEM;
+      for(q=(const unsigned char*)p->zAudience; *q; q++){
+        if( *q<0x20 || *q==0x7f || *q=='"' || *q=='\\' ){
+          sqlite3_free(p->zAudience);
+          p->zAudience = 0;
+          httpSetLastError(p, "invalid JWT audience");
+          return SQLITE_AUTH;
+        }
+      }
     }
     p->authResolved = 1;
   }
@@ -2080,12 +2096,58 @@ void doltliteHttpRemoteSetConnection(DoltliteRemote *remote, sqlite3 *db){
 #endif
 }
 
+int doltliteHttpRemotePrepareAuthForTest(
+  DoltliteRemote *pRemote,
+  char **ppHost,
+  char **ppAudience
+){
+  HttpRemote *p = (HttpRemote*)pRemote;
+  char *zHostCopy = 0;
+  char *zAudCopy = 0;
+  if( ppHost ) *ppHost = 0;
+  if( ppAudience ) *ppAudience = 0;
+  if( !p || p->base.xClose!=httpClose ) return SQLITE_MISUSE;
+#ifdef DOLTLITE_HAVE_AUTH
+  {
+    int rc = httpPrepareAuth(p, "GET", "/refs");
+    if( rc!=SQLITE_OK ) return rc;
+    if( ppAudience && p->zAudience ){
+      zAudCopy = sqlite3_mprintf("%s", p->zAudience);
+      if( !zAudCopy ) return SQLITE_NOMEM;
+    }
+  }
+#endif
+  if( ppHost ){
+    zHostCopy = sqlite3_mprintf("%s", p->zHost);
+    if( !zHostCopy ){
+      sqlite3_free(zAudCopy);
+      return SQLITE_NOMEM;
+    }
+    *ppHost = zHostCopy;
+  }
+  if( ppAudience ) *ppAudience = zAudCopy;
+  return SQLITE_OK;
+}
+
 static int httpValidUrlComponent(const char *z, int n){
   int i;
   for(i=0; i<n; i++){
     unsigned char c = (unsigned char)z[i];
     if( c <= 0x20 || c == 0x7f || c == '?' || c == '#' ||
         c == '"' || c == '\\' ){
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int httpValidHost(const char *z, int n){
+  int i;
+  if( n<=0 ) return 0;
+  for(i=0; i<n; i++){
+    unsigned char c = (unsigned char)z[i];
+    if( c <= 0x20 || c == 0x7f || c == '?' || c == '#' ||
+        c == '"' || c == '\\' || c == '@' || c == '[' || c == ']' ){
       return 0;
     }
   }
@@ -2108,7 +2170,7 @@ DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
 
   if( !zUrl ) return 0;
 
-  if( strncmp(zUrl, "https://", 8) == 0 ){
+  if( sqlite3_strnicmp(zUrl, "https://", 8) == 0 ){
 #ifndef DOLTLITE_HAVE_AUTH
     return 0;
 #else
@@ -2116,7 +2178,7 @@ DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
     port = 443;
     zAfterScheme = zUrl + 8;
 #endif
-  }else if( strncmp(zUrl, "http://", 7) == 0 ){
+  }else if( sqlite3_strnicmp(zUrl, "http://", 7) == 0 ){
     useTls = 0;
     port = 80;
     zAfterScheme = zUrl + 7;
@@ -2158,8 +2220,7 @@ DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
     }
   }
 
-  if( nHost <= 0 ) return 0;
-  if( !httpValidUrlComponent(zHostStart, nHost) ) return 0;
+  if( !httpValidHost(zHostStart, nHost) ) return 0;
 
   nUserPath = 0;
   if( zPathStart ){
@@ -2180,8 +2241,15 @@ DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
     sqlite3_free(p);
     return 0;
   }
-  memcpy(p->zHost, zHostStart, nHost);
-  p->zHost[nHost] = 0;
+  {
+    int i;
+    for(i=0; i<nHost; i++){
+      unsigned char ch = (unsigned char)zHostStart[i];
+      if( ch>='A' && ch<='Z' ) ch = (unsigned char)(ch + ('a' - 'A'));
+      p->zHost[i] = (char)ch;
+    }
+    p->zHost[nHost] = 0;
+  }
 
   p->port = port;
   timeoutMs = HTTP_TIMEOUT_MS;
