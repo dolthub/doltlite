@@ -30,6 +30,12 @@ static int doltliteLoadCommitFromStore(
   return rc;
 }
 
+static int doltliteFindTrackingRef(
+  ChunkStore *cs,
+  const char *zRef,
+  ProllyHash *pCommit
+);
+
 static int doltliteOpenRevisionBase(
   ChunkStore *cs,
   const char *zRef,
@@ -53,6 +59,10 @@ static int doltliteOpenRevisionBase(
     if( !*pzBranch ) return SQLITE_NOMEM;
   }else{
     rc = chunkStoreFindTag(cs, zRef, pCommit);
+    if( rc==SQLITE_NOTFOUND ){
+      rc = doltliteFindTrackingRef(cs, zRef, pCommit);
+      if( rc==SQLITE_NOMEM ) return SQLITE_NOMEM;
+    }
     if( rc!=SQLITE_OK && strlen(zRef)==PROLLY_HASH_SIZE*2 ){
       rc = doltliteHexToHash(zRef, pCommit);
       eMissing = OPEN_REVISION_MISSING_HASH;

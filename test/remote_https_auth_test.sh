@@ -357,6 +357,16 @@ result=$(env -u DOLT_OVERRIDE_GRPC_JWT_AUDIENCE DOLTLITE_CREDS_DIR="$TMP/cc" \
   "SELECT dolt_clone('https://LOCALHOST:$PORT/repo.db'); SELECT count(*) FROM users;" 2>&1)
 check "mixed-case host HTTPS clone without aud override succeeds" $'0\n3' "$result"
 
+result=$(env -u DOLT_OVERRIDE_GRPC_JWT_AUDIENCE DOLTLITE_CREDS_DIR="$TMP/cc" \
+  "$DOLTLITE" "$TMP/upper_scheme_clone.db" \
+  "SELECT dolt_clone('HTTPS://LOCALHOST:$PORT/repo.db'); SELECT count(*) FROM users;" 2>&1)
+check "uppercase HTTPS:// scheme and host clone without aud override succeeds" $'0\n3' "$result"
+
+result=$(env -u DOLT_OVERRIDE_GRPC_JWT_AUDIENCE DOLTLITE_CREDS_DIR="$TMP/cc" \
+  "$DOLTLITE" "$TMP/src.db" \
+  "SELECT dolt_remote('add','upper_https','HTTPS://LOCALHOST:$PORT/repo.db'); SELECT dolt_push('upper_https','main');" 2>&1)
+check "uppercase HTTPS:// scheme and host push without aud override succeeds" $'0\n0' "$result"
+
 DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" :memory: "SELECT dolt_creds_use('$other');" >/dev/null || exit 1
 DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" :memory: \
   "SELECT dolt_creds_bind('https://localhost:0$PORT/repo.db','$kid');" >/dev/null || exit 1

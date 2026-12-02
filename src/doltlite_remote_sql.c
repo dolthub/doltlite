@@ -734,13 +734,56 @@ static const char *remoteSqlStripPrefix(const char *z, const char *zPrefix){
   return strncmp(z, zPrefix, n)==0 ? z + n : z;
 }
 
+static int remoteSqlIsSelfFileUrl(
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zUrl,
+  int *pbSame
+){
+  sqlite3_vfs *pLocalVfs;
+  sqlite3_vfs *pRemoteVfs;
+  char *zLocalCanon = 0;
+  char *zRemoteCanon = 0;
+  int rc;
+
+  *pbSame = 0;
+  if( !cs || !zUrl || strncmp(zUrl, "file://", 7)!=0 ) return SQLITE_OK;
+  if( cs->isMemory || cs->isBuffer || cs->isSharedMemory
+   || !cs->file.zFilename || !cs->file.zFilename[0] ){
+    return SQLITE_OK;
+  }
+  pLocalVfs = chunkFileGetVfs(&cs->file);
+  pRemoteVfs = doltliteRemoteFileVfs(db, cs);
+  if( !pLocalVfs || !pRemoteVfs ) return SQLITE_OK;
+  rc = chunkStoreCanonicalFilename(pLocalVfs, cs->file.zFilename,
+                                   &zLocalCanon, 0);
+  if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ) return rc;
+  if( rc!=SQLITE_OK ) return SQLITE_OK;
+  rc = chunkStoreCanonicalFilename(pRemoteVfs, zUrl + 7,
+                                   &zRemoteCanon, 0);
+  if( rc==SQLITE_OK ){
+#if SQLITE_OS_WIN
+    *pbSame = sqlite3_stricmp(zLocalCanon, zRemoteCanon)==0;
+#else
+    *pbSame = strcmp(zLocalCanon, zRemoteCanon)==0;
+#endif
+  }else if( rc!=SQLITE_NOMEM && rc!=SQLITE_IOERR_NOMEM ){
+    rc = SQLITE_OK;
+  }
+  sqlite3_free(zLocalCanon);
+  sqlite3_free(zRemoteCanon);
+  return rc;
+}
+
 static int pushResolveSrcCommit(
   sqlite3 *db,
   ChunkStore *cs,
   const char *zSrc,
   ProllyHash *pCommit
 ){
-  const char *zSrcName = remoteSqlStripPrefix(zSrc, REMOTE_HEADS_PREFIX);
+  int bHeadRef = strncmp(zSrc, REMOTE_HEADS_PREFIX,
+                         strlen(REMOTE_HEADS_PREFIX))==0;
+  const char *zSrcName = bHeadRef ? zSrc + strlen(REMOTE_HEADS_PREFIX) : zSrc;
   int rc;
   memset(pCommit, 0, sizeof(*pCommit));
   if( strcmp(zSrcName, "HEAD")==0 ){
@@ -750,6 +793,11 @@ static int pushResolveSrcCommit(
      || prollyHashIsEmpty(pCommit) ){
       return SQLITE_NOTFOUND;
     }
+    return SQLITE_OK;
+  }
+  if( bHeadRef ){
+    rc = chunkStoreFindBranch(cs, zSrcName, pCommit);
+    if( rc!=SQLITE_OK || prollyHashIsEmpty(pCommit) ) return SQLITE_NOTFOUND;
     return SQLITE_OK;
   }
   rc = doltliteResolveRef(db, zSrcName, pCommit);
@@ -780,6 +828,7 @@ static int doltPushParsedFunc(
   ProllyHash srcCommit;
   PushTrackingMutation mutation;
   int bBranch = 0;
+  int bHeadRef = 0;
   int bTagRef = 0;
   int bTagDelete = 0;
   int bLocalLock = 0;
@@ -832,8 +881,9 @@ static int doltPushParsedFunc(
     }else if( strncmp(zRef, REMOTE_TAGS_PREFIX, strlen(REMOTE_TAGS_PREFIX))==0 ){
       bTagRef = 1;
       zRef += strlen(REMOTE_TAGS_PREFIX);
-    }else{
-      zRef = remoteSqlStripPrefix(zRef, REMOTE_HEADS_PREFIX);
+    }else if( strncmp(zRef, REMOTE_HEADS_PREFIX, strlen(REMOTE_HEADS_PREFIX))==0 ){
+      bHeadRef = 1;
+      zRef += strlen(REMOTE_HEADS_PREFIX);
     }
   }
 
@@ -857,6 +907,25 @@ static int doltPushParsedFunc(
       sqlite3_free(zSrc);
       doltliteVcResultError(ctx, db, "push failed: branch or tag not found");
       return SQLITE_NOTFOUND;
+    }
+  }
+
+  if( chunkStoreFindRemote(cs, zRemoteName, &zUrl)==SQLITE_OK && zUrl ){
+    int bSameFile = 0;
+    rc = remoteSqlIsSelfFileUrl(db, cs, zUrl, &bSameFile);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(zSrc);
+      sqlite3_free(zDelete);
+      (void)doltliteVcSealSavepointError(db);
+      remoteSqlResultError(ctx, rc, 0);
+      return rc;
+    }
+    if( bSameFile ){
+      sqlite3_free(zSrc);
+      sqlite3_free(zDelete);
+      doltliteVcResultError(ctx, db,
+          "cannot push to remote pointing to the same database");
+      return SQLITE_ERROR;
     }
   }
 
@@ -937,6 +1006,8 @@ static int doltPushParsedFunc(
         rc = pushBranch(cs, pRemote, &mutation, zRef, bForce, bLease);
       }
     }
+  }else if( bHeadRef ){
+    rc = SQLITE_NOTFOUND;
   }else{
     rc = doltlitePushTag(cs, pRemote, zRef, bLease);
   }
@@ -1495,6 +1566,15 @@ static int fetchSpecParseColon(
     *pzDstPat = 0;
     return SQLITE_NOMEM;
   }
+  if( !remoteSqlNameIsValid(*pzRemote) ){
+    sqlite3_free(*pzRemote);
+    sqlite3_free(*pzSrcPat);
+    sqlite3_free(*pzDstPat);
+    *pzRemote = 0;
+    *pzSrcPat = 0;
+    *pzDstPat = 0;
+    return SQLITE_ERROR;
+  }
   *pbGlob = nSrcStar==1;
   return SQLITE_OK;
 }
@@ -1659,14 +1739,28 @@ static void doltFetchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
         rc = fetchSpecResultInvalid(ctx, db, "invalid fetch spec: '%s'", zSpec);
       }else if( bGlob ){
         int bSeen = 0;
-        for(k=0; k<nNames; k++){
+        for(k=0; k<nNames && rc==SQLITE_OK; k++){
           const char *zCap = 0;
           int nCap = 0;
-          if( fetchPatMatch(zSrcPat, azNames[k], &zCap, &nCap) ) bSeen = 1;
+          if( fetchPatMatch(zSrcPat, azNames[k], &zCap, &nCap) ){
+            char *zTrack = fetchPatApply(zDstPat, zCap, nCap);
+            if( !zTrack ){
+              rc = SQLITE_NOMEM;
+              sqlite3_result_error_nomem(ctx);
+            }else if( !doltliteUserRefNameIsValid(zTrack) ){
+              rc = fetchSpecResultInvalid(ctx, db,
+                  "invalid fetch spec: '%s'", zSpec);
+            }else{
+              bSeen = 1;
+            }
+            sqlite3_free(zTrack);
+          }
         }
-        if( !bSeen ){
+        if( rc==SQLITE_OK && !bSeen ){
           rc = fetchSpecResultInvalid(ctx, db, "invalid fetch spec: '%s'", zSpec);
         }
+      }else if( !doltliteUserRefNameIsValid(zDstPat) ){
+        rc = fetchSpecResultInvalid(ctx, db, "invalid fetch spec: '%s'", zSpec);
       }else if( !fetchSpecNamePresent(azNames, nNames, zSrcPat) ){
         rc = fetchSpecResultInvalid(ctx, db,
             "fetch failed: invalid ref spec: '%s'", zSrcPat);
@@ -2221,6 +2315,12 @@ static void doltPullFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
         "--ff-only cannot be combined with --no-ff or --squash");
     return;
   }
+  if( bSquash && bNoFf ){
+    doltliteCmdArgsClear(&args);
+    doltliteVcResultError(ctx, db,
+        "flags '--squash' and '--no-ff' cannot be used together");
+    return;
+  }
   /* No upstream is stored. Prefer origin; otherwise use the only configured
   ** remote, which is what dolt_clone('--remote', name) recorded. With no
   ** branch argument every remote branch is fetched first. */
@@ -2510,6 +2610,21 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
       zPreparedBranch = 0;
     }
     sqlite3_free(zPreparedBranch);
+    if( rc==SQLITE_OK && zBranchOpt ){
+      int nBr;
+      const BranchRef *aBr;
+      rc = chunkStoreSetDefaultBranch(cs, zBranchOpt);
+      while( rc==SQLITE_OK ){
+        int k;
+        refsTableGetBranches(&cs->refs, &nBr, &aBr);
+        for(k=0; k<nBr && strcmp(aBr[k].zName, zBranchOpt)==0; k++){}
+        if( k>=nBr ) break;
+        rc = chunkStoreDeleteBranch(cs, aBr[k].zName);
+      }
+      if( rc==SQLITE_OK ){
+        rc = doltliteRemotePersistRefs(cs);
+      }
+    }
     if( rc!=SQLITE_OK ){
       pBtree->bDeferredOpen = savedDeferredOpen;
       if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);

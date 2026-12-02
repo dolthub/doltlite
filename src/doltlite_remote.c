@@ -3079,6 +3079,22 @@ static int cloneBranchKept(
   return 0;
 }
 
+static int cloneKeepBaseLen(const char *zKeep){
+  int nBase;
+  if( !zKeep ) return 0;
+  nBase = (int)strlen(zKeep);
+  for(;;){
+    int q = nBase;
+    while( q>0 && zKeep[q-1]>='0' && zKeep[q-1]<='9' ) q--;
+    if( q>0 && (zKeep[q-1]=='~' || zKeep[q-1]=='^') ){
+      nBase = q - 1;
+    }else{
+      break;
+    }
+  }
+  return nBase;
+}
+
 static int remotePrepareCloneRefs(
   ChunkStore *pStore,
   const char *zUrl,
@@ -3087,12 +3103,22 @@ static int remotePrepareCloneRefs(
   int bSingle
 ){
   const BranchRef *aBranch;
+  char *zKeepOwned = 0;
   int nBranch;
   int rc;
   int i;
   int bKeepIsBranch;
 
   if( !zRemoteName || !zRemoteName[0] ) zRemoteName = "origin";
+  if( zKeep && zKeep[0] ){
+    int nKeep = (int)strlen(zKeep);
+    int nBase = cloneKeepBaseLen(zKeep);
+    if( nBase>0 && nBase<nKeep ){
+      zKeepOwned = sqlite3_mprintf("%.*s", nBase, zKeep);
+      if( !zKeepOwned ) return SQLITE_NOMEM;
+      zKeep = zKeepOwned;
+    }
+  }
   csFreeRemotes(pStore);
   csFreeTracking(pStore);
   rc = chunkStoreAddRemote(pStore, zRemoteName, zUrl);
@@ -3141,6 +3167,7 @@ static int remotePrepareCloneRefs(
       if( zCheckout ) rc = chunkStoreSetDefaultBranch(pStore, zCheckout);
     }
   }
+  sqlite3_free(zKeepOwned);
   return rc;
 }
 
