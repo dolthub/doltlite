@@ -79,12 +79,31 @@ check_match "connect_two_args_errors" "wrong number of arguments" "$res"
 res=$("$DOLTLITE" "$DB" "SELECT dolt_connect_branch('v1');" 2>&1 || true)
 check_match "connect_to_tag_rejected" "branch not found" "$res"
 
-res=$("$DOLTLITE" "$DB" "BEGIN; SELECT dolt_connect_branch('feat'); ROLLBACK; SELECT active_branch(); SELECT v FROM t WHERE id=1;")
-check_eq "connect_inside_txn_then_rollback_keeps_feat" $'0\nfeat\nfeat' "$res"
+res=$("$DOLTLITE" "$DB" "BEGIN; SELECT dolt_connect_branch('feat');" 2>&1 || true)
+check_match "connect_inside_txn_rejected" "cannot connect_branch inside an active transaction" "$res"
+res=$("$DOLTLITE" "$DB" "SELECT active_branch(); SELECT v FROM t WHERE id=1;")
+check_eq "connect_inside_txn_rejected_leaves_main" $'main\nmain' "$res"
 
 setup_db "$DB"
-res=$("$DOLTLITE" "$DB" "SAVEPOINT sp; SELECT dolt_connect_branch('feat'); ROLLBACK TO sp; SELECT active_branch(); SELECT v FROM t WHERE id=1;")
-check_eq "connect_inside_savepoint_then_rollback_keeps_feat" $'0\nfeat\nfeat' "$res"
+res=$("$DOLTLITE" "$DB" "SAVEPOINT sp; SELECT dolt_connect_branch('feat');" 2>&1 || true)
+check_match "connect_inside_savepoint_rejected" "cannot connect_branch inside an active transaction" "$res"
+res=$("$DOLTLITE" "$DB" "SELECT active_branch(); SELECT v FROM t WHERE id=1;")
+check_eq "connect_inside_savepoint_rejected_leaves_main" $'main\nmain' "$res"
+
+# Issue #6092: dolt_connect_branch must adopt the target branch's rollback
+# baseline so explicit ROLLBACK or autocommit constraint errors never overwrite
+# the connected branch with the previous branch's catalog.
+setup_db "$DB"
+res=$("$DOLTLITE" "$DB" "SELECT dolt_connect_branch('feat'); BEGIN; INSERT INTO t VALUES(99,'tmp'); ROLLBACK; SELECT active_branch(); SELECT id, v FROM t ORDER BY id;")
+check_eq "connect_then_rollback_keeps_feat_session" $'0\nfeat\n1|feat\n2|feat2' "$res"
+res=$("$DOLTLITE" "$DB/feat" "SELECT id, v FROM t ORDER BY id;")
+check_eq "connect_then_rollback_keeps_feat_disk" $'1|feat\n2|feat2' "$res"
+
+setup_db "$DB"
+res=$("$DOLTLITE" "$DB" "SELECT dolt_connect_branch('feat'); INSERT INTO t VALUES(1,'dup');" 2>&1 || true)
+check_match "connect_then_pk_err_errors" "UNIQUE constraint failed" "$res"
+res=$("$DOLTLITE" "$DB/feat" "SELECT id, v FROM t ORDER BY id;")
+check_eq "connect_then_pk_err_keeps_feat_disk" $'1|feat\n2|feat2' "$res"
 
 setup_db "$DB"
 res=$("$DOLTLITE" "$DB" "INSERT INTO t VALUES(99,'dirty'); SELECT dolt_connect_branch('feat'); SELECT count(*) FROM t WHERE id=99; SELECT v FROM t WHERE id=1;")

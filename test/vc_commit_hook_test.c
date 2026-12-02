@@ -78,7 +78,6 @@ static void siblingHooks(void){
     int rc, before = nFail;
     snprintf(path,sizeof(path),DOLTLITE_TEST_TMPDIR "/sibling_hook_%d_%d_%d_%d_%d_%d.db",
         (int)getpid(),op,veto,mainWrite,mode,siblings);
-    if( mode==2 && op==2 ) continue;
     remove(path);
     check("sibling hook opens",sqlite3_open(path,&db)==SQLITE_OK);
     check("sibling hook setup",exec(db,
@@ -284,6 +283,72 @@ int main(void){
   check("branch beside rows keeps both", scalarInt(db,
       "SELECT count(*) FROM dolt_branches WHERE name='kept_branch'")==1
       && scalarInt(db, "SELECT count(*) FROM t WHERE a=81")==1);
+
+  /* Issue #6082: Top-level SAVEPOINT must defer VC publication until commit
+  ** hook approval so a vetoed hook never publishes branch advances, new
+  ** branches, resets, or table checkouts to disk. */
+  {
+    static const char *const azSpOp[] = {
+      "SELECT dolt_merge('side')",
+      "SELECT dolt_checkout('-b','sp_veto_branch')",
+      "SELECT dolt_checkout('side')",
+      "SELECT dolt_checkout('t')",
+      "SELECT dolt_reset('--hard','HEAD~1')",
+      "SELECT dolt_cherry_pick('side')",
+      "SELECT dolt_revert('HEAD')",
+    };
+    int i;
+    for(i=0; i<(int)(sizeof(azSpOp)/sizeof(azSpOp[0])); i++){
+      char zName[128];
+      char zSpPath[256];
+      sqlite3 *spDb = 0, *spPeer = 0;
+      int nLog, nRows;
+      snprintf(zSpPath, sizeof(zSpPath),
+               DOLTLITE_TEST_TMPDIR "/vc_sp_hook_%d_%d.db", (int)getpid(), i);
+      remove(zSpPath);
+      check("sp veto open", sqlite3_open(zSpPath, &spDb)==SQLITE_OK);
+      check("sp veto seed", exec(spDb,
+          "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
+          "INSERT INTO t VALUES(1,'x');"
+          "SELECT dolt_commit('-Am','c0');"
+          "INSERT INTO t VALUES(2,'y');"
+          "SELECT dolt_commit('-am','c1');"
+          "SELECT dolt_checkout('-b','side');"
+          "INSERT INTO t VALUES(9,'side');"
+          "SELECT dolt_commit('-am','on side');"
+          "SELECT dolt_checkout('main');")==SQLITE_OK);
+      if( i==3 ){
+        check("sp veto dirty t", exec(spDb, "INSERT INTO t VALUES(5,'dirty')")==SQLITE_OK);
+      }
+      nLog = scalarInt(spDb, "SELECT count(*) FROM dolt_log");
+      nRows = scalarInt(spDb, "SELECT count(*) FROM t");
+      sqlite3_extended_result_codes(spDb, 1);
+      check("sp veto begin", exec(spDb, "SAVEPOINT sp")==SQLITE_OK);
+      if( i==1 || i==2 ){
+        check("sp veto write", exec(spDb, "INSERT INTO t VALUES(77,'sp')")==SQLITE_OK);
+      }
+      sqlite3_commit_hook(spDb, rejectCommit, 0);
+      nCommit = 0;
+      snprintf(zName, sizeof(zName), "sp veto refuses: %s", azSpOp[i]);
+      check(zName, exec(spDb, azSpOp[i])==SQLITE_CONSTRAINT_COMMITHOOK);
+      sqlite3_commit_hook(spDb, 0, 0);
+      snprintf(zName, sizeof(zName), "sp veto autocommit restored: %s", azSpOp[i]);
+      check(zName, sqlite3_get_autocommit(spDb)==1);
+      snprintf(zName, sizeof(zName), "sp veto session intact: %s", azSpOp[i]);
+      check(zName, scalarInt(spDb, "SELECT active_branch()='main'")==1
+          && scalarInt(spDb, "SELECT count(*) FROM dolt_branches WHERE name='sp_veto_branch'")==0
+          && scalarInt(spDb, "SELECT count(*) FROM dolt_log")==nLog
+          && scalarInt(spDb, "SELECT count(*) FROM t")==nRows);
+      check("sp veto peer open", sqlite3_open_v2(zSpPath, &spPeer, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+      snprintf(zName, sizeof(zName), "sp veto disk intact: %s", azSpOp[i]);
+      check(zName, scalarInt(spPeer, "SELECT count(*) FROM dolt_branches WHERE name='sp_veto_branch'")==0
+          && scalarInt(spPeer, "SELECT count(*) FROM dolt_log")==nLog
+          && scalarInt(spPeer, "SELECT count(*) FROM t")==nRows);
+      sqlite3_close(spPeer);
+      sqlite3_close(spDb);
+      remove(zSpPath);
+    }
+  }
 
   sqlite3_commit_hook(db, 0, 0);
   sqlite3_rollback_hook(db, 0, 0);

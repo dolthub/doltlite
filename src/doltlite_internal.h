@@ -50,11 +50,15 @@ int doltliteBtreeBeginJoinedCommand(Btree*);
 int doltliteBtreePrepareJoinedCatalog(Btree*, const ProllyHash*, void**);
 void doltliteBtreeFinishJoinedCommand(Btree*, const ProllyHash*, void*);
 int doltliteDeferJoinedCommandSeal(sqlite3*);
+int doltliteDeferJoinedCommandSealOnError(sqlite3*);
 int doltlitePrepareJoinedCommit(sqlite3*);
 int doltliteVcSealPrecheck(sqlite3_context*, int*);
 int doltliteInAtomicCommand(sqlite3*);
+int doltliteAtomicCommandIsTopLevelSavepoint(sqlite3*);
 int doltliteCommandHasUserSavepoint(sqlite3*);
 int doltliteDeferJoinedSavepointRelease(sqlite3*);
+void *doltliteSaveRollbackBaseline(sqlite3*);
+void doltliteRestoreRollbackBaseline(sqlite3*, void*);
 int doltliteLockAndRefreshBusy(sqlite3*, ChunkStore*);
 void doltliteBtreeEndJoinedCommand(Btree*);
 int doltliteStageStoreSiblings(Btree*, void**);
@@ -1787,7 +1791,6 @@ int doltliteCheckoutDot(
   sqlite3 *db, sqlite3_context *context, const char *zSourceRef,
   char **pzMissing
 );
-int doltliteCheckoutIndexOwner(sqlite3*, const char*, const char*, int*);
 char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok);
 int doltliteCatalogRenameMate(
   sqlite3 *db,
@@ -1943,6 +1946,25 @@ int applyMergedCatalogAndCommit(
   char **pzApplyErr,
   char *hexBuf
 );
+int applyMergedCatalogAndCommitNoSeal(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const ProllyHash *ancCatHash,
+  const ProllyHash *ourCatHash,
+  const ProllyHash *theirCatHash,
+  const ProllyHash *ourHead,
+  const ProllyHash *pCommitOurCatHash,
+  const char *zMessage,
+  const char *zAuthorName,
+  const char *zAuthorEmail,
+  int bPreferOurMaster,
+  int bRejectUnchanged,
+  const ProllyHash *pTheirCommit,
+  int *pnConflicts,
+  int *pnViolations,
+  char **pzApplyErr,
+  char *hexBuf
+);
 
 int doltliteCommitCatalogHash(sqlite3 *db, const ProllyHash *pCommit,
                               ProllyHash *pCatHash);
@@ -2008,6 +2030,12 @@ int doltliteCheckoutDropSchemas(sqlite3 *db, sqlite3_context *context);
 int doltliteCheckoutRestoreSchemas(sqlite3 *db, sqlite3_context *context,
                                    struct SchemaEntry *aSourceSchema,
                                    int nSourceSchema);
+int doltliteCheckoutReconcileTableIndexes(
+  sqlite3 *db,
+  struct SchemaEntry *aSourceSchema,
+  int nSourceSchema,
+  const char *zTable
+);
 int doltliteSchemaHasViewOrTrigger(const struct SchemaEntry *aSchema,
                                    int nSchema);
 int doltliteAdvanceSqlToken(const char **pp, int prevLen, int *pType);

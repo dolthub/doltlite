@@ -103,10 +103,12 @@ struct AtomicJoinedCommand {
   ProllyHash committedCatalogShape;
   DoltVcState committedVc;
   u32 committedAMeta[16];
+  u8 bTopLevelSavepoint;
   u8 bUserSavepoint;
   u8 bReleaseSavepoints;
   u8 bSqlWrite;
   u8 bSealOnError;
+  u8 bSealTopLevelOnError;
 };
 
 static int cmdBeginAtomicJoined(Btree *p){
@@ -127,6 +129,7 @@ static int cmdBeginAtomicJoined(Btree *p){
   s = sqlite3_malloc64(sizeof(*s));
   if( !s ) return SQLITE_NOMEM;
   memset(s, 0, sizeof(*s));
+  s->bTopLevelSavepoint = doltliteSavepointIsTopLevelTxn(db);
   s->bUserSavepoint = db->pSavepoint!=0;
   s->bSqlWrite = p->inTrans==TRANS_WRITE;
   /* Opening the savepoint makes a virtual table write out what it buffered
@@ -173,6 +176,13 @@ int doltliteDeferJoinedCommandSeal(sqlite3 *db){
   return 1;
 }
 
+int doltliteDeferJoinedCommandSealOnError(sqlite3 *db){
+  Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
+  if( !p || !p->pAtomicCommand ) return 0;
+  ((AtomicJoinedCommand*)p->pAtomicCommand)->bSealTopLevelOnError = 1;
+  return 1;
+}
+
 int doltlitePrepareJoinedCommit(sqlite3 *db){
   Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
   int rc = SQLITE_OK;
@@ -192,6 +202,46 @@ int doltlitePrepareJoinedCommit(sqlite3 *db){
 int doltliteInAtomicCommand(sqlite3 *db){
   Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
   return p && p->pAtomicCommand;
+}
+
+int doltliteAtomicCommandIsTopLevelSavepoint(sqlite3 *db){
+  Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
+  return p && p->pAtomicCommand
+      && ((AtomicJoinedCommand*)p->pAtomicCommand)->bTopLevelSavepoint;
+}
+
+typedef struct DoltliteSavedBaseline DoltliteSavedBaseline;
+struct DoltliteSavedBaseline {
+  ProllyHash committedCatalogHash;
+  ProllyHash committedCatalogShape;
+  DoltVcState committedVc;
+  u32 committedAMeta[16];
+};
+
+void *doltliteSaveRollbackBaseline(sqlite3 *db){
+  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
+  DoltliteSavedBaseline *s;
+  if( !p ) return 0;
+  s = sqlite3_malloc64(sizeof(*s));
+  if( !s ) return 0;
+  s->committedCatalogHash = p->committedCatalogHash;
+  s->committedCatalogShape = p->committedCatalogShape;
+  s->committedVc = p->committedVc;
+  memcpy(s->committedAMeta, p->committedAMeta, sizeof(s->committedAMeta));
+  return s;
+}
+
+void doltliteRestoreRollbackBaseline(sqlite3 *db, void *pSaved){
+  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
+  DoltliteSavedBaseline *s = (DoltliteSavedBaseline*)pSaved;
+  if( !s ) return;
+  if( p ){
+    p->committedCatalogHash = s->committedCatalogHash;
+    p->committedCatalogShape = s->committedCatalogShape;
+    p->committedVc = s->committedVc;
+    memcpy(p->committedAMeta, s->committedAMeta, sizeof(p->committedAMeta));
+  }
+  sqlite3_free(s);
 }
 
 int doltliteCommandHasUserSavepoint(sqlite3 *db){
@@ -362,12 +412,25 @@ static int cmdEndAtomicJoined(
   if( s->bReleaseSavepoints && !ctx->isError && rc==SQLITE_OK ){
     rc = doltliteVcSealActiveSavepoints(db);
   }
+  if( s->bSealTopLevelOnError && !installed && rc==SQLITE_OK
+   && doltliteSavepointIsTopLevelTxn(db) ){
+    int sealRc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
+    if( sealRc!=SQLITE_OK ){
+      int extRc = sqlite3_extended_errcode(db);
+      if( (extRc&0xff)==(sealRc&0xff) ) sealRc = extRc;
+      rc = sealRc;
+      if( ctx->isError!=sealRc ){
+        sqlite3_result_error(ctx, sqlite3_errmsg(db), -1);
+        sqlite3_result_error_code(ctx, sealRc);
+      }
+    }
+  }
   if( vetoed ) (void)sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
   doltliteTxnStateClear(&s->state);
   sqlite3_free(s);
   doltliteEndBranchCommits(db, installed);
   doltliteBtreeFinishJoinedCommand(p, installed ? &catalog : 0, preparedCatalog);
-  if( sealError && rc!=SQLITE_OK ){
+  if( sealError && rc!=SQLITE_OK && ctx->isError!=rc ){
     sqlite3_result_error(ctx, sqlite3ErrStr(rc), -1);
     sqlite3_result_error_code(ctx, rc);
   }
@@ -398,10 +461,6 @@ int doltliteCheckpointCommand(sqlite3_context *context){
 #define DOLTLITE_CMD_SCOPED   1
 #define DOLTLITE_CMD_NOWAIT   2
 #define DOLTLITE_CMD_ATOMIC   3
-/* Atomic also when a top-level SAVEPOINT opened the transaction: the
-** command commits branches the savepoint's writes touched, so it must
-** publish them in one root and end the savepoint. */
-#define DOLTLITE_CMD_ATOMIC_ALL 4
 
 /* A missing branch, a command that needs no transaction, and a read-only
 ** database are reported by the command itself. A lock busy is not. */
@@ -455,9 +514,8 @@ static int cmdScopeBegin(
   }
   pScope->bJoined = rc==SQLITE_OK;
   pScope->bInBegin = pScope->bJoined && !doltliteSavepointIsTopLevelTxn(db);
-  if( (pScope->bInBegin
-       && (eScope==DOLTLITE_CMD_ATOMIC || eScope==DOLTLITE_CMD_NOWAIT))
-   || (pScope->bJoined && eScope==DOLTLITE_CMD_ATOMIC_ALL) ){
+  if( pScope->bJoined
+   && (eScope==DOLTLITE_CMD_ATOMIC || eScope==DOLTLITE_CMD_NOWAIT) ){
     rc = cmdBeginAtomicJoined(pMain);
     pScope->bAtomic = rc==SQLITE_OK;
     if( rc!=SQLITE_OK && rc!=SQLITE_DONE ){
@@ -637,8 +695,7 @@ static void doltliteAtomicCommandFunc(
   int argc,
   sqlite3_value **argv
 ){
-  int eScope = sqlite3_stricmp(ctx->pFunc->zName, "dolt_commit_all")==0
-             ? DOLTLITE_CMD_ATOMIC_ALL : DOLTLITE_CMD_ATOMIC;
+  int eScope = DOLTLITE_CMD_ATOMIC;
   if( sqlite3_context_db_handle(ctx)->nVdbeWrite>0 ){
     eScope = DOLTLITE_CMD_SCOPED;
   }

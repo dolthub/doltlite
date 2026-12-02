@@ -408,6 +408,7 @@ static int applyMergedCatalogAndCommitInTxn(
   int bPreferOurMaster,
   int bRejectUnchanged,
   const ProllyHash *pTheirCommit,
+  int bSealTxn,
   int *pnConflicts,
   int *pnViolations,
   char **pzApplyErr,
@@ -670,16 +671,20 @@ static int applyMergedCatalogAndCommitInTxn(
       db, ourHead, pCleanWorkingSet, &commitHash, &commitCatHash,
       commitSplit ? &liveMergedCatHash : 0);
   if( rc!=SQLITE_OK ) goto apply_rollback;
-  doltliteAdoptRollbackBaseline(db, &liveMergedCatHash);
+  if( bSealTxn ){
+    doltliteAdoptRollbackBaseline(db, &liveMergedCatHash);
+  }
 
   if( graphLocked ){
     chunkStoreUnlock(cs);
     graphLocked = 0;
   }
-  rc = doltliteVcSealEnclosingTxn(db);
-  if( rc!=SQLITE_OK ){
-    doltliteTxnStateClear(&savedState);
-    return rc;
+  if( bSealTxn ){
+    rc = doltliteVcSealEnclosingTxn(db);
+    if( rc!=SQLITE_OK ){
+      doltliteTxnStateClear(&savedState);
+      return rc;
+    }
   }
   doltliteTxnStateClear(&savedState);
   doltliteHashToHex(&commitHash, hexBuf);
@@ -690,6 +695,58 @@ apply_rollback:
     chunkStoreUnlock(cs);
   }
   return cherryPickRestoreAndPersist(db, &savedState, &commitHash, rc);
+}
+
+static int applyMergedCatalogAndCommitImpl(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const ProllyHash *ancCatHash,
+  const ProllyHash *ourCatHash,
+  const ProllyHash *theirCatHash,
+  const ProllyHash *ourHead,
+  const ProllyHash *pCommitOurCatHash,
+  const char *zMessage,
+  const char *zAuthorName,
+  const char *zAuthorEmail,
+  int bPreferOurMaster,
+  int bRejectUnchanged,
+  const ProllyHash *pTheirCommit,
+  int bSealCallerTxn,
+  int *pnConflicts,
+  int *pnViolations,
+  char **pzApplyErr,
+  char *hexBuf
+){
+  int bOwnTxn = db->autoCommit;
+  int rc = SQLITE_OK;
+  if( bOwnTxn ){
+    ChunkStore *cs = doltliteGetChunkStore(db);
+    rc = doltliteRefreshAndConfirmHead(db, cs, ourHead);
+    if( rc!=SQLITE_OK ) return rc;
+    chunkStoreUnlock(cs);
+    /* Keep nested SQL private while retaining autocommit conflict handling. */
+    rc = sqlite3_exec(db, "SAVEPOINT doltlite_apply", 0, 0, 0);
+  }
+  if( rc==SQLITE_OK ){
+    rc = applyMergedCatalogAndCommitInTxn(db, context, ancCatHash,
+        ourCatHash, theirCatHash, ourHead, pCommitOurCatHash, zMessage,
+        zAuthorName, zAuthorEmail, bPreferOurMaster, bRejectUnchanged,
+        pTheirCommit, bSealCallerTxn || bOwnTxn,
+        pnConflicts, pnViolations, pzApplyErr, hexBuf);
+  }
+  if( bOwnTxn && !db->autoCommit ){
+    int erc;
+    db->nVcInterruptMask++;
+    erc = sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+    if( erc!=SQLITE_OK ){
+      sqlite3RollbackAll(db, SQLITE_OK);
+      sqlite3CloseSavepoints(db);
+      db->autoCommit = 1;
+      rc = erc;
+    }
+    db->nVcInterruptMask--;
+  }
+  return rc;
 }
 
 int applyMergedCatalogAndCommit(
@@ -711,35 +768,35 @@ int applyMergedCatalogAndCommit(
   char **pzApplyErr,
   char *hexBuf
 ){
-  int bOwnTxn = db->autoCommit;
-  int rc = SQLITE_OK;
-  if( bOwnTxn ){
-    ChunkStore *cs = doltliteGetChunkStore(db);
-    rc = doltliteRefreshAndConfirmHead(db, cs, ourHead);
-    if( rc!=SQLITE_OK ) return rc;
-    chunkStoreUnlock(cs);
-    /* Keep nested SQL private while retaining autocommit conflict handling. */
-    rc = sqlite3_exec(db, "SAVEPOINT doltlite_apply", 0, 0, 0);
-  }
-  if( rc==SQLITE_OK ){
-    rc = applyMergedCatalogAndCommitInTxn(db, context, ancCatHash,
-        ourCatHash, theirCatHash, ourHead, pCommitOurCatHash, zMessage,
-        zAuthorName, zAuthorEmail, bPreferOurMaster, bRejectUnchanged,
-        pTheirCommit, pnConflicts, pnViolations, pzApplyErr, hexBuf);
-  }
-  if( bOwnTxn && !db->autoCommit ){
-    int erc;
-    db->nVcInterruptMask++;
-    erc = sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
-    if( erc!=SQLITE_OK ){
-      sqlite3RollbackAll(db, SQLITE_OK);
-      sqlite3CloseSavepoints(db);
-      db->autoCommit = 1;
-      rc = erc;
-    }
-    db->nVcInterruptMask--;
-  }
-  return rc;
+  return applyMergedCatalogAndCommitImpl(db, context, ancCatHash,
+      ourCatHash, theirCatHash, ourHead, pCommitOurCatHash, zMessage,
+      zAuthorName, zAuthorEmail, bPreferOurMaster, bRejectUnchanged,
+      pTheirCommit, 1, pnConflicts, pnViolations, pzApplyErr, hexBuf);
+}
+
+int applyMergedCatalogAndCommitNoSeal(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const ProllyHash *ancCatHash,
+  const ProllyHash *ourCatHash,
+  const ProllyHash *theirCatHash,
+  const ProllyHash *ourHead,
+  const ProllyHash *pCommitOurCatHash,
+  const char *zMessage,
+  const char *zAuthorName,
+  const char *zAuthorEmail,
+  int bPreferOurMaster,
+  int bRejectUnchanged,
+  const ProllyHash *pTheirCommit,
+  int *pnConflicts,
+  int *pnViolations,
+  char **pzApplyErr,
+  char *hexBuf
+){
+  return applyMergedCatalogAndCommitImpl(db, context, ancCatHash,
+      ourCatHash, theirCatHash, ourHead, pCommitOurCatHash, zMessage,
+      zAuthorName, zAuthorEmail, bPreferOurMaster, bRejectUnchanged,
+      pTheirCommit, 0, pnConflicts, pnViolations, pzApplyErr, hexBuf);
 }
 
 void doltliteReplayFinish(
