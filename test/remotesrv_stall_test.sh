@@ -17,6 +17,7 @@ fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-remotesrv-stall.XXXXXX")"
 export DOLTLITE_CREDS_DIR="$TMP/creds"
+export DOLTLITE_CREDS_KID=anonymous
 mkdir -p "$DOLTLITE_CREDS_DIR"
 SRV_PID=""
 CLIENT_PID=""
