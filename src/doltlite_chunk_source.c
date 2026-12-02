@@ -24,6 +24,29 @@ static int csNoteMissingChunk(ChunkStore *cs, const ProllyHash *pHash){
   return SQLITE_NOTFOUND;
 }
 
+#if DOLTLITE_ENABLE_REMOTES
+static int remoteVfsIsMemdb(const sqlite3_vfs *pVfs){
+  if( !pVfs || !pVfs->zName ) return 0;
+  return strcmp(pVfs->zName, "memdb")==0
+      || strcmp(pVfs->zName, "doltlite-memdb")==0
+      || strcmp(pVfs->zName, "doltlite-shmem")==0;
+}
+
+/* Resolve an OS VFS for file:// remotes even when the local ChunkStore is
+** backed by a shared-memory or sqlite3_deserialize in-memory VFS. */
+sqlite3_vfs *doltliteRemoteFileVfs(sqlite3 *db, ChunkStore *cs){
+  sqlite3_vfs *pVfs = cs ? chunkFileGetVfs(&cs->file) : 0;
+  if( !pVfs || (cs && (cs->isBuffer || cs->isSharedMemory))
+   || remoteVfsIsMemdb(pVfs) ){
+    pVfs = db ? db->pVfs : 0;
+    if( !pVfs || remoteVfsIsMemdb(pVfs) ){
+      pVfs = sqlite3_vfs_find(0);
+    }
+  }
+  return pVfs;
+}
+#endif
+
 #if DOLTLITE_ENABLE_CHUNK_SOURCE
 
 #define CS_SOURCE_CACHE_BUCKETS 256
@@ -107,7 +130,7 @@ static int SQLITE_CALLBACK csOriginGetMany(
   }
   pRemote = p->pOriginRemote;
   if( !pRemote ){
-    pRemote = doltliteRemoteOpenReadOnly(chunkFileGetVfs(&cs->file), zUrl);
+    pRemote = doltliteRemoteOpenReadOnly(doltliteRemoteFileVfs(p->db, cs), zUrl);
     if( !pRemote ) return DOLTLITE_SOURCE_IOERR;
     if( pRemote->bCacheForChunkSource ){
       p->zOriginUrl = sqlite3_mprintf("%s", zUrl);
