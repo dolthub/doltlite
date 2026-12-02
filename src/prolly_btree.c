@@ -1124,18 +1124,20 @@ static BtShared *btreeFindStoreOwner(
   sqlite3_vfs *pVfs,
   const char *zOpenFilename,
   const char *zBranch,
-  int vfsFlags
+  int vfsFlags,
+  int *pbAlreadyAttached
 ){
   int i;
-  if( !db || !zBranch || !zBranch[0] ) return 0;
+  if( pbAlreadyAttached ) *pbAlreadyAttached = 0;
+  if( !db ) return 0;
   if( (vfsFlags & SQLITE_OPEN_READONLY)!=0 ) return 0;
   for(i=0; i<db->nDb; i++){
     Btree *q = db->aDb[i].pBt;
     BtShared *pOwner;
+    const char *zTarget;
     int j;
     if( !q || q->pOps!=&prollyBtreeOps || !q->pBt ) continue;
-    pOwner = q->pBt;
-    if( pOwner->pStoreOwner ) continue;
+    pOwner = q->pBt->pStoreOwner ? q->pBt->pStoreOwner : q->pBt;
     if( pOwner->pStore->readOnly || pOwner->pStore->openPending
      || pOwner->pStore->isMemory || pOwner->pStore->isBuffer
      || q->bDeferredOpen || q->isDetached
@@ -1143,12 +1145,21 @@ static BtShared *btreeFindStoreOwner(
      || !btreeSameFile(pVfs, pOwner->pStore->file.zFilename, zOpenFilename) ){
       continue;
     }
-    if( chunkStoreFindBranch(pOwner->pStore, zBranch, 0)!=SQLITE_OK ) return 0;
+    zTarget = (!zBranch || !zBranch[0]
+               || strcmp(zBranch, "HEAD")==0 || strcmp(zBranch, "head")==0)
+            ? chunkStoreGetDefaultBranch(pOwner->pStore)
+            : zBranch;
+    if( !zTarget || !zTarget[0] ) zTarget = "main";
+    if( chunkStoreFindBranch(pOwner->pStore, zTarget, 0)!=SQLITE_OK ) return 0;
     for(j=0; j<db->nDb; j++){
       Btree *r = db->aDb[j].pBt;
       if( r && r->pOps==&prollyBtreeOps && r->pBt
        && r->pBt->pStore==pOwner->pStore
-       && strcmp(r->zBranch ? r->zBranch : "main", zBranch)==0 ){
+       && !r->isDetached
+       && strcmp(r->zBranch ? r->zBranch : "main", zTarget)==0 ){
+        if( pbAlreadyAttached && zBranch && zBranch[0] ){
+          *pbAlreadyAttached = 1;
+        }
         return 0;
       }
     }
@@ -1349,8 +1360,16 @@ static int prollyBtreeOpenImpl(
   }
 
   if( !useOriginSource ){
+    int bAlreadyAttached = 0;
     pBt->pStoreOwner = btreeFindStoreOwner(db, pVfs, zOpenFilename,
-                                           zBranchFromPath, vfsFlags);
+                                           zBranchFromPath, vfsFlags,
+                                           &bAlreadyAttached);
+    if( bAlreadyAttached ){
+      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
+      sqlite3_free(pBt);
+      sqlite3_free(p);
+      return SQLITE_CONSTRAINT;
+    }
   }
   if( pBt->pStoreOwner ){
     pBt->pStore = pBt->pStoreOwner->pStore;
@@ -1768,6 +1787,8 @@ int prollyBtreeClose(Btree *p){
     prollyCacheFree(&pBt->cache);
     btreeCloseStore(pBt);
     sqlite3_free(pBt);
+  }else if( !pBt->pStoreOwner ){
+    chunkStoreDetachWsSession(pBt->pStore, &pBt->pStore->wsMain);
   }
 
   sqlite3_free(p->zBranch);
@@ -2107,10 +2128,10 @@ const char *sqlite3BtreeGetFilename(Btree *p){
 
 const char *prollyBtreeGetJournalname(Btree *p){
   (void)p;
-  return "";
+  return 0;
 }
 const char *sqlite3BtreeGetJournalname(Btree *p){
-  if( !p ) return "";
+  if( !p ) return 0;
   return p->pOps->xGetJournalname(p);
 }
 

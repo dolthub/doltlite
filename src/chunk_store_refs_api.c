@@ -467,6 +467,14 @@ void chunkStoreAttachWsSession(ChunkStore *cs, CsWsSession *pSession){
 
 void chunkStoreDetachWsSession(ChunkStore *cs, CsWsSession *pSession){
   CsWsSession *w;
+  if( pSession==&cs->wsMain ){
+    CsWsSession *pNext = cs->wsMain.pNext;
+    csFreeWsSession(&cs->wsMain);
+    memset(&cs->wsMain, 0, sizeof(cs->wsMain));
+    cs->wsMain.pNext = pNext;
+    if( cs->pWs==pSession ) cs->pWs = 0;
+    return;
+  }
   for(w=&cs->wsMain; w; w=w->pNext){
     if( w->pNext==pSession ){
       w->pNext = pSession->pNext;
