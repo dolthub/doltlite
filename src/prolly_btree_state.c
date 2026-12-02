@@ -646,6 +646,30 @@ int btreeReloadBranchWorkingStateInto(
         return rc;
       }
     }
+  }else if( bLoadCatalog && prollyHashIsEmpty(&state.catalog)
+         && (refsTableBranchCount(&pBt->pStore->refs)==0
+             || !prollyHashIsEmpty(&state.headCommit)) ){
+    if( p->cat.n>1
+     || (p->cat.n==1 && !prollyHashIsEmpty(&p->cat.a[0].root))
+     || !prollyHashIsEmpty(&p->committedCatalogHash) ){
+      Catalog catEmpty;
+      memset(&catEmpty, 0, sizeof(catEmpty));
+      catEmpty.iNextTable = 2;
+      if( !catAdd(&catEmpty, 1, BTREE_INTKEY) ){
+        btreeClearBranchState(&state);
+        return SQLITE_NOMEM;
+      }
+      btreeFreeCatalogTables(p);
+      p->cat = catEmpty;
+      p->aMeta[BTREE_SCHEMA_VERSION] = 0;
+      p->aMeta[BTREE_USER_VERSION] = 0;
+      p->aMeta[BTREE_APPLICATION_ID] = 0;
+      memset(&p->committedCatalogHash, 0, sizeof(p->committedCatalogHash));
+    }
+    if( refsTableBranchCount(&pBt->pStore->refs)==0 ){
+      memset(&p->headCommit, 0, sizeof(p->headCommit));
+    }
+    p->bForceCatalogReload = 0;
   }
   /* Adopt head with catalog. A stale head is persisted into later working
   ** sets, then discarded by the load gate. An empty tip means the branch is
@@ -1080,7 +1104,17 @@ int doltliteBtreePrepareBackupBranch(
   if( sqlite3FaultSim(962) ) return SQLITE_NOMEM;
   *pzPrepared = sqlite3_mprintf("%s", zDef);
   if( !*pzPrepared ) return SQLITE_NOMEM;
-  return pTip ? chunkStoreFindBranch(cs, zDef, pTip) : SQLITE_OK;
+  if( !pTip ) return SQLITE_OK;
+  rc = chunkStoreFindBranch(cs, zDef, pTip);
+  if( rc==SQLITE_NOTFOUND && refsTableBranchCount(&cs->refs)==0 ){
+    memset(pTip, 0, sizeof(*pTip));
+    return SQLITE_OK;
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(*pzPrepared);
+    *pzPrepared = 0;
+  }
+  return rc;
 }
 
 void doltliteBtreeInstallBackupBranch(Btree *p, char *zPrepared){

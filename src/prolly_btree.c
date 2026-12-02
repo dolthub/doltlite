@@ -1230,6 +1230,7 @@ static int prollyBtreeOpenImpl(
        || (((vfsFlags & SQLITE_OPEN_SHAREDCACHE)!=0
             || ((vfsFlags & SQLITE_OPEN_PRIVATECACHE)==0
                 && sqlite3GlobalConfig.sharedCacheEnabled))
+           && (vfsFlags & SQLITE_OPEN_URI)!=0
            && ((vfsFlags & SQLITE_OPEN_MEMORY)!=0
                || strcmp(zFilename, ":memory:")==0))) ){
     int n = sqlite3Strlen30(zFilename);
@@ -2788,7 +2789,15 @@ void sqlite3BtreeClearCursor(BtCursor *pCur){
 }
 
 void sqlite3BtreeClearCache(Btree *p){
-  (void)p;
+  if( !p ) return;
+  if( p->pOrigBtree ){
+    origBtreeClearCache(p->pOrigBtree);
+    return;
+  }
+  if( p->pBt && p->inTrans==TRANS_NONE ){
+    if( p->pBt->pStore ) csIndexCacheFree(p->pBt->pStore);
+    prollyCacheShrink(&p->pBt->cache);
+  }
 }
 
 struct Pager *prollyBtreePager(Btree *p){
@@ -3213,7 +3222,8 @@ ProllyCache *doltliteBtreeCache(Btree *p){
 int doltliteBtreeSerialize(
   Btree *p,
   const char *zBranch,
-  const void *pLiveCat,
+  const u8 *pLiveCatData,
+  int nLiveCatData,
   unsigned char **ppData,
   sqlite3_int64 *pnData
 ){
@@ -3250,21 +3260,23 @@ int doltliteBtreeSerialize(
     rc = chunkStoreCopyIntoEmptyNoCommit(pSrc, &dest);
   }
   if( locked ) chunkStoreUnlock(pSrc);
-  /* Stock serialize captures dirty pages; the image's working set follows
-  ** the live catalog so uncommitted writes deserialize as content. */
-  /* Stock serialize captures dirty pages; the image's working set follows
-  ** the live catalog so uncommitted writes deserialize as content. The
+  /* Stock serialize captures dirty pages; when the source holds an active
+  ** write transaction, stage the live catalog directly into dest so
+  ** uncommitted writes deserialize as content without mutating pSrc. The
   ** loader only adopts a working set whose commit binding matches the
   ** branch tip, and the write must precede the single commit below or the
   ** refs update never reaches the image bytes. */
-  if( rc==SQLITE_OK && zBranch && pLiveCat ){
+  if( rc==SQLITE_OK && zBranch && pLiveCatData && nLiveCatData>0 ){
+    ProllyHash liveCat;
     ProllyHash headCommit;
     const ProllyHash *pCommit = 0;
-    if( chunkStoreFindBranch(&dest, zBranch, &headCommit)==SQLITE_OK ){
-      pCommit = &headCommit;
+    rc = chunkStorePut(&dest, pLiveCatData, nLiveCatData, &liveCat);
+    if( rc==SQLITE_OK ){
+      if( chunkStoreFindBranch(&dest, zBranch, &headCommit)==SQLITE_OK ){
+        pCommit = &headCommit;
+      }
+      rc = btreeWriteWorkingState(&dest, zBranch, &liveCat, pCommit);
     }
-    rc = btreeWriteWorkingState(&dest, zBranch,
-                                (const ProllyHash*)pLiveCat, pCommit);
     /* The manifest points at a serialized refs blob; re-serialize so the
     ** branch mutation reaches the image instead of the copied blob. */
     if( rc==SQLITE_OK ){

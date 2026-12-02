@@ -845,22 +845,11 @@ unsigned char *sqlite3_serialize(
   iDb = sqlite3FindDbName(db, zSchema);
   if( piSize ) *piSize = -1;
   if( iDb<0 ) goto serialize_out;
-  if( p ){
-    MemStore *pStore = p->pStore;
-    assert( pStore->pMutex==0 );
-    if( piSize ) *piSize = pStore->sz;
-    if( mFlags & SQLITE_SERIALIZE_NOCOPY ){
-      pOut = pStore->aData;
-    }else{
-      pOut = sqlite3_malloc64( pStore->sz );
-      if( pOut ) memcpy(pOut, pStore->aData, pStore->sz);
-    }
-    goto serialize_out;
-  }
-  pBt = db->aDb[iDb].pBt;
-  if( pBt==0 ) goto serialize_out;
 #ifdef DOLTLITE_PROLLY
-  if( sqlite3BtreeIsDoltliteFormat(pBt) ){
+  pBt = db->aDb[iDb].pBt;
+  if( pBt && sqlite3BtreeIsDoltliteFormat(pBt)
+   && (p==0 || (sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE
+                && sqlite3BtreeHasPendingChanges(pBt))) ){
     rc = doltliteSerializeDb(db, pBt, &pOut, &sz);
     if( rc==SQLITE_OK ){
       if( piSize ) *piSize = sz;
@@ -876,6 +865,20 @@ unsigned char *sqlite3_serialize(
     goto serialize_out;
   }
 #endif
+  if( p ){
+    MemStore *pStore = p->pStore;
+    assert( pStore->pMutex==0 );
+    if( piSize ) *piSize = pStore->sz;
+    if( mFlags & SQLITE_SERIALIZE_NOCOPY ){
+      pOut = pStore->aData;
+    }else{
+      pOut = sqlite3_malloc64( pStore->sz );
+      if( pOut ) memcpy(pOut, pStore->aData, pStore->sz);
+    }
+    goto serialize_out;
+  }
+  pBt = db->aDb[iDb].pBt;
+  if( pBt==0 ) goto serialize_out;
   szPage = sqlite3BtreeGetPageSize(pBt);
   zSql = sqlite3_mprintf("PRAGMA \"%w\".page_count", zSchema);
   rc = zSql ? sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0) : SQLITE_NOMEM;
@@ -946,6 +949,19 @@ static int doltliteImageIsSqliteHeader(const unsigned char *p, sqlite3_int64 n){
 
 static int doltliteImageIsDoltlite(const unsigned char *p, sqlite3_int64 n){
   return n>=4 && p!=0 && memcmp(p, "CTLD", 4)==0;
+}
+
+static void doltliteDetachTempTriggers(sqlite3 *db, Schema *pSchema){
+  HashElem *pEntry;
+  if( db->nDb<2 || db->aDb[1].pSchema==0 ) return;
+  pEntry = sqliteHashFirst(&db->aDb[1].pSchema->trigHash);
+  while( pEntry ){
+    Trigger *pTrig = (Trigger*)sqliteHashData(pEntry);
+    if( pTrig->pTabSchema==pSchema ){
+      pTrig->pTabSchema = pTrig->pSchema;
+    }
+    pEntry = sqliteHashNext(pEntry);
+  }
 }
 #endif
 
@@ -1018,9 +1034,14 @@ int sqlite3_deserialize(
 #ifndef SQLITE_OMIT_VIRTUALTABLE
     sqlite3VtabEponymousSchemaClear(db, db->aDb[iDb].pSchema);
 #endif
+    doltliteDetachTempTriggers(db, db->aDb[iDb].pSchema);
     sqlite3BtreeClose(db->aDb[iDb].pBt);
     db->aDb[iDb].pBt = pNewBt;
     db->aDb[iDb].pSchema = pNewSchema;
+    if( iDb==0 ){
+      sqlite3VtabEponymousTableClearAll(db);
+    }
+    sqlite3ExpirePreparedStatements(db, 1);
     db->mDbFlags &= ~DBFLAG_SchemaKnownOk;
     rc = SQLITE_OK;
     goto end_deserialize;

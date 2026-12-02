@@ -916,16 +916,23 @@ int doltliteFlushCatalogToHash(sqlite3 *db, ProllyHash *pHash){
 int doltliteSerializeDb(sqlite3 *db, Btree *pBt,
                         unsigned char **ppData, sqlite3_int64 *pnData){
   const char *zBranch = 0;
-  ProllyHash liveHash;
-  const void *pLive = 0;
+  u8 *catData = 0;
+  int nCatData = 0;
+  int rc;
   UNUSED_PARAMETER(db);
-  if( pBt && sqlite3BtreeIsDoltliteFormat(pBt) ){
-    int rc = doltliteFlushBtreeCatalogToHash(pBt, &liveHash);
-    if( rc!=SQLITE_OK ) return rc;
+  if( pBt && sqlite3BtreeIsDoltliteFormat(pBt)
+   && pBt->inTrans==TRANS_WRITE && !pBt->isDetached
+   && sqlite3BtreeHasPendingChanges(pBt) ){
+    rc = doltliteFlushAndSerializeBtreeCatalog(pBt, &catData, &nCatData);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(catData);
+      return rc;
+    }
     zBranch = pBt->zBranch ? pBt->zBranch : "main";
-    pLive = &liveHash;
   }
-  return doltliteBtreeSerialize(pBt, zBranch, pLive, ppData, pnData);
+  rc = doltliteBtreeSerialize(pBt, zBranch, catData, nCatData, ppData, pnData);
+  sqlite3_free(catData);
+  return rc;
 }
 
 void freeSchemaMergeActions(SchemaMergeAction *a, int n){

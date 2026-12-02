@@ -892,6 +892,7 @@ static void cacheRehash(ProllyCache *cache, int nBucket){
 }
 
 void prollyCacheShrink(ProllyCache *cache){
+  if( cache->aBucket==0 ) return;
   cacheTrim(cache, 0);
   if( cache->nUsed==0 && cache->nBucket>16 ) cacheRehash(cache, 16);
 }

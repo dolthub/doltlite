@@ -173,7 +173,7 @@ do_test doltlite_recover_locking_1-6.2 {
 
 do_test doltlite_recover_locking_1-7.1 {
   list [sqlite3_enable_shared_cache 1] [sqlite3_enable_shared_cache]
-} {0 0}
+} {0 1}
 do_test doltlite_recover_locking_1-7.2 {
   execsql {CREATE TABLE c1(a PRIMARY KEY, b); INSERT INTO c1 VALUES(1,2);}
   sqlite3 db2 rloc1.db
@@ -298,6 +298,8 @@ do_test doltlite_recover_locking_1-7.21 {
 do_test doltlite_recover_locking_1-7.22 {
   execsql {DETACH aux}
   db2 close
+  sqlite3_enable_shared_cache 0
+  list
 } {}
 
 do_test doltlite_recover_locking_1-8.1 {
