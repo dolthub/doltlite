@@ -91,9 +91,10 @@ static void branchNamedResultError(
 }
 
 static int resetBranchRef(sqlite3 *db, ChunkStore *cs, const char *zName,
-                          const ProllyHash *pCommit){
+                          const ProllyHash *pCommit, int dryRun){
   ProllyHash catalog;
   int rc = doltliteCommitCatalogHash(db, pCommit, &catalog);
+  if( dryRun ) return rc;
   if( rc==SQLITE_OK ) rc = chunkStoreUpdateBranch(cs, zName, pCommit);
   if( rc==SQLITE_OK ){
     rc = doltliteWriteBranchCleanWorkingState(db, zName, &catalog, pCommit);
@@ -135,7 +136,7 @@ int mutateBranchRef(sqlite3 *db, ChunkStore *cs, void *pArg){
 
   if( !doltliteUserRefNameIsValid(p->zName) ) return SQLITE_CONSTRAINT;
   if( p->force && chunkStoreFindBranch(cs, p->zName, 0)==SQLITE_OK ){
-    return resetBranchRef(db, cs, p->zName, &p->head);
+    return resetBranchRef(db, cs, p->zName, &p->head, p->dryRun);
   }
   if( branchNameTakenIgnoringCase(cs, p->zName, 0) ) return SQLITE_ERROR;
   return chunkStoreAddBranch(cs, p->zName, &p->head);
@@ -181,6 +182,7 @@ struct BranchCopyCtx {
   const char *zSrc;
   const char *zDest;
   int force;
+  int dryRun;
 };
 
 static int mutateBranchCopy(sqlite3 *db, ChunkStore *cs, void *pArg){
@@ -194,7 +196,7 @@ static int mutateBranchCopy(sqlite3 *db, ChunkStore *cs, void *pArg){
   if( !doltliteUserRefNameIsValid(p->zDest) ) return SQLITE_CONSTRAINT;
   if( p->force ){
     if( chunkStoreFindBranch(cs, p->zDest, 0)==SQLITE_OK ){
-      return resetBranchRef(db, cs, p->zDest, &srcCommit);
+      return resetBranchRef(db, cs, p->zDest, &srcCommit, p->dryRun);
     }
   }
   if( branchNameTakenIgnoringCase(cs, p->zDest, 0) ) return SQLITE_ERROR;
@@ -353,6 +355,7 @@ static void doltBranchParsedFunc(
   int hadExplicitTxn = !db->autoCommit;
   int hadSavepoint = db->pSavepoint!=0;
   int bHookApproved = 0;
+  int bPrecheckFailed = 0;
   int rc;
 
   if( !cs ){ branchError(ctx, hadSavepoint, doltliteVcUnavailableMessage(db)); return; }
@@ -378,11 +381,14 @@ static void doltBranchParsedFunc(
       m.nName = nPositional;
       m.azName = aPositional;
       m.force = force;
-      if( hadExplicitTxn && doltliteVcSealPrecheck(ctx, &bHookApproved) ){
+      rc = doltlitePrecheckRefMutation(
+          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+          mutateBranchDelete, &m);
+      if( bPrecheckFailed ){
         branchSealSavepointsOnError(ctx, hadSavepoint);
         return;
       }
-      rc = doltliteMutateRefs(db, mutateBranchDelete, &m);
+      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchDelete, &m);
       if( rc==SQLITE_CONSTRAINT ){
         if( doltliteSessionHasUnresolvedConflicts(db) ){
           branchError(ctx, hadSavepoint,
@@ -447,11 +453,16 @@ static void doltBranchParsedFunc(
       m.zSrc = aPositional[0];
       m.zDest = aPositional[1];
       m.force = force;
-      if( hadExplicitTxn && doltliteVcSealPrecheck(ctx, &bHookApproved) ){
+      m.dryRun = 1;
+      rc = doltlitePrecheckRefMutation(
+          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+          mutateBranchCopy, &m);
+      m.dryRun = 0;
+      if( bPrecheckFailed ){
         branchSealSavepointsOnError(ctx, hadSavepoint);
         return;
       }
-      rc = doltliteMutateRefs(db, mutateBranchCopy, &m);
+      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchCopy, &m);
       if( rc!=SQLITE_OK ){
         branchNamedResultError(ctx, hadSavepoint, rc,
           "source branch not found", "branch already exists");
@@ -526,12 +537,15 @@ static void doltBranchParsedFunc(
           return;
         }
       }
-      if( hadExplicitTxn && doltliteVcSealPrecheck(ctx, &bHookApproved) ){
+      rc = doltlitePrecheckRefMutation(
+          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+          mutateBranchMove, &m);
+      if( bPrecheckFailed ){
         sqlite3_free(zPreparedBranch);
         branchSealSavepointsOnError(ctx, hadSavepoint);
         return;
       }
-      rc = doltliteMutateRefs(db, mutateBranchMove, &m);
+      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchMove, &m);
       if( rc!=SQLITE_OK && m.inUse ){
         sqlite3_free(zPreparedBranch);
         branchError(ctx, hadSavepoint, zBranchInUse);
@@ -580,11 +594,16 @@ static void doltBranchParsedFunc(
         return;
       }
       if( force && branchHeldBySibling(ctx, hadSavepoint, zName) ) return;
-      if( hadExplicitTxn && doltliteVcSealPrecheck(ctx, &bHookApproved) ){
+      m.ref.dryRun = 1;
+      rc = doltlitePrecheckRefMutation(
+          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+          mutateBranchCreate, &m);
+      m.ref.dryRun = 0;
+      if( bPrecheckFailed ){
         branchSealSavepointsOnError(ctx, hadSavepoint);
         return;
       }
-      rc = doltliteMutateRefs(db, mutateBranchCreate, &m);
+      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchCreate, &m);
       if( rc!=SQLITE_OK ){
         if( (rc&0xff)==SQLITE_BUSY && (m.resolveRc&0xff)==SQLITE_BUSY
          && db->nDb>0

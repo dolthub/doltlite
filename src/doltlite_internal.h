@@ -2203,6 +2203,14 @@ int doltliteMutateRefsExpected(
   void *pArg
 );
 int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg);
+int doltlitePrecheckRefMutation(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int *pbHookApproved,
+  int *pbPrecheckFailed,
+  DoltliteRefsMutation xValidate,
+  void *pArg
+);
 void doltliteTestCrashFinalize(const char *zOperation);
 void doltliteTestFailNextVcSeal(void);
 void doltliteTestSetBeforeRefInstallHook(void (*xHook)(void*), void *pArg);

@@ -12,6 +12,7 @@ struct BranchMutationCtx {
   ProllyHash head;
   int isDelete;
   int force;
+  int dryRun;
 };
 
 int branchNameEmpty(const char *zName);

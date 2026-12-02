@@ -259,7 +259,7 @@ static int storeUpdatedViolations(
 
   rc = doltliteEnsureWriteTxnAndSavepoints(db);
   if( rc!=SQLITE_OK ) return rc;
-  mode = db->autoCommit
+  mode = (db->autoCommit && db->nVdbeWrite==0)
       ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN;
   for(i=0; i<nTables; i++) totalRows += aTables[i].nRows;
 
@@ -284,12 +284,9 @@ static int storeViolationBytes(
   int nTables
 ){
   int rc;
-  DoltliteVcTxnMode mode;
 
   rc = doltliteEnsureWriteTxnAndSavepoints(db);
   if( rc!=SQLITE_OK ) return rc;
-  mode = db->autoCommit
-      ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN;
   if( nTables==0 ){
     static const ProllyHash emptyHash = {{0}};
     rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
@@ -300,7 +297,10 @@ static int storeViolationBytes(
     rc = doltliteSetSessionConstraintViolationsCatalog(db, &newHash);
   }
   if( rc!=SQLITE_OK ) return rc;
-  return doltlitePersistOrSaveWorkingSetAs(db, mode);
+  /* Called from doltliteConstraintViolationsFinishStatement() before
+  ** sqlite3VdbeHalt() runs FK checks and vdbeCommit()/xCommitCallback.
+  ** Save into the open write txn so vdbeCommit() publishes atomically. */
+  return doltlitePersistOrSaveWorkingSetAs(db, DOLTLITE_VC_TXN_PLAIN);
 }
 
 static int deleteViolationRowsFromCatalog(
@@ -530,7 +530,8 @@ int doltliteClearAllConstraintViolations(sqlite3 *db){
   rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
   if( rc!=SQLITE_OK ) return rc;
   return doltlitePersistOrSaveWorkingSetAs(
-      db, db->autoCommit ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN);
+      db, (db->autoCommit && db->nVdbeWrite==0)
+          ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN);
 }
 
 typedef struct CvSumVtab CvSumVtab;
