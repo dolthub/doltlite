@@ -38,6 +38,7 @@ e_walauto class=intentional  # skips itself under ifcapable doltlite: pager, WAL
 fts3expr4 class=unsupported  # needs SQLITE_ENABLE_ICU
 fts4merge3 class=harness  # needs older sqlite binaries to compare against (bc_find_binaries)
 fts5corruptbig class=unsupported  # needs SQLITE_MAX_LENGTH=0x7FFFFFFF
+fuzz4 class=intentional  # upstream skips it from 00:00Z to 01:59Z; it runs in full at any other hour
 func6 class=unsupported  # needs SQLITE_ENABLE_OFFSET_SQL_FUNC in the testfixture
 hidden class=unsupported  # needs SQLITE_ENABLE_HIDDEN_COLUMNS
 hook2 class=unsupported  # needs SQLITE_ENABLE_PREUPDATE_HOOK
