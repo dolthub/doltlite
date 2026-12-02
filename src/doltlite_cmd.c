@@ -590,12 +590,13 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
 ** without the lock: the rest runs as a scoped command would. */
 int doltliteCommandScopeEnter(sqlite3_context *ctx, DoltliteCmdScope *pScope){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
+  int eScope = db->nVdbeWrite>0 ? DOLTLITE_CMD_SCOPED : DOLTLITE_CMD_ATOMIC;
   int rc;
   if( db->bVcNestedCommand ){
     memset(pScope, 0, sizeof(*pScope));
     return SQLITE_OK;
   }
-  rc = cmdScopeBegin(db, DOLTLITE_CMD_SCOPED, pScope, 0);
+  rc = cmdScopeBegin(db, eScope, pScope, 0);
   if( rc!=SQLITE_OK ) cmdScopeResultBeginError(ctx, rc);
   return rc;
 }

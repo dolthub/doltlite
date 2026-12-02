@@ -25480,6 +25480,678 @@ static void run_dump_null_schema_type(void){
   sqlite3_close(db);
 }
 
+/* #6136: file:// remotes and lazy-origin hydration on shared-memory (mode=memory&cache=shared /
+** vfs=memdb) and sqlite3_deserialize DBs must use the OS VFS instead of the in-memory VFS. */
+static void run_remote_file_vfs_memdb_deserialize(void){
+  char zRemShm[256], zRemMemdb[256], zRemDeser[256];
+  char zUri[512], zSql[1024];
+  char zHeadMain[64], zHeadDev[64], zRemHead[64];
+  sqlite3 *db = 0, *db2 = 0, *dbRem = 0;
+  struct stat st;
+  int rc;
+
+  printf("=== Remote File VFS On Memdb And Deserialize Test ===\n\n");
+  make_dbpath(zRemShm, sizeof(zRemShm), "r6136_shm_remote");
+  make_dbpath(zRemMemdb, sizeof(zRemMemdb), "r6136_memdb_remote");
+  make_dbpath(zRemDeser, sizeof(zRemDeser), "r6136_deser_remote");
+  removeDbFiles(zRemShm);
+  removeDbFiles(zRemMemdb);
+  removeDbFiles(zRemDeser);
+
+  /* 1) Shared-memory DB: push to disk file:// remote, clone back, fetch/pull, lazy-origin hydrate. */
+  snprintf(zUri, sizeof(zUri), "file:shm_6136_src_%d?mode=memory&cache=shared", (int)getpid());
+  check("6136_shm_open", open_db_uri(zUri, &db)==SQLITE_OK);
+  check("6136_shm_seed", execSql(db,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(1,'a'),(2,'b');"
+      "SELECT dolt_commit('-Am','c1');")==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql),
+      "SELECT dolt_remote('add','origin','file://%s');"
+      "SELECT dolt_push('origin','main');", zRemShm);
+  check("6136_shm_push", execSql(db, zSql)==SQLITE_OK);
+  check("6136_shm_disk_created", stat(zRemShm, &st)==0 && st.st_size>0);
+  check("6136_shm_open_disk_remote", open_db(zRemShm, &dbRem)==SQLITE_OK);
+  check("6136_shm_disk_rows", queryInt64(dbRem, "SELECT count(*) FROM t")==2);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Full clone into a shared-memory DB, then advance remote on disk and pull. */
+  snprintf(zUri, sizeof(zUri), "file:shm_6136_clone_%d?mode=memory&cache=shared", (int)getpid());
+  check("6136_shm_clone_open", open_db_uri(zUri, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zRemShm);
+  check("6136_shm_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6136_shm_clone_rows", queryInt64(db, "SELECT count(*) FROM t")==2);
+  check("6136_disk_advance", execSql(dbRem,
+      "INSERT INTO t VALUES(3,'c'); SELECT dolt_commit('-am','c2');")==SQLITE_OK);
+  check("6136_shm_fetch", execSql(db, "SELECT dolt_fetch('origin');")==SQLITE_OK);
+  check("6136_shm_pull", execSql(db, "SELECT dolt_pull('origin','main');")==SQLITE_OK);
+  check("6136_shm_pull_rows", queryInt64(db, "SELECT count(*) FROM t")==3);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Lazy clone + lazy_origin hydration into a shared-memory DB. */
+  snprintf(zUri, sizeof(zUri), "file:shm_6136_lazy_%d?mode=memory&cache=shared&lazy_origin=1",
+           (int)getpid());
+  check("6136_shm_lazy_open", open_db_uri(zUri, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('--lazy','file://%s');", zRemShm);
+  check("6136_shm_lazy_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6136_shm_lazy_hydrate", queryInt64(db, "SELECT count(*) FROM t")==3);
+  sqlite3_close(db);
+  db = 0;
+  sqlite3_close(dbRem);
+  dbRem = 0;
+
+  /* 2) vfs=memdb DB: push to disk remote and lazy-origin hydrate from disk remote. */
+  snprintf(zUri, sizeof(zUri), "file:/memdb_6136_src_%d?vfs=memdb", (int)getpid());
+  check("6136_memdb_open", open_db_uri(zUri, &db)==SQLITE_OK);
+  check("6136_memdb_seed", execSql(db,
+      "CREATE TABLE m(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO m VALUES(10,'ten');"
+      "SELECT dolt_commit('-Am','m1');")==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql),
+      "SELECT dolt_remote('add','origin','file://%s');"
+      "SELECT dolt_push('origin','main');", zRemMemdb);
+  check("6136_memdb_push", execSql(db, zSql)==SQLITE_OK);
+  check("6136_memdb_disk_created", stat(zRemMemdb, &st)==0 && st.st_size>0);
+  sqlite3_close(db);
+  db = 0;
+
+  snprintf(zUri, sizeof(zUri), "file:/memdb_6136_lazy_%d?vfs=memdb&lazy_origin=1", (int)getpid());
+  check("6136_memdb_lazy_open", open_db_uri(zUri, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('--lazy','file://%s');", zRemMemdb);
+  check("6136_memdb_lazy_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6136_memdb_lazy_hydrate", queryInt64(db, "SELECT count(*) FROM m")==1);
+  sqlite3_close(db);
+  db = 0;
+
+  /* 3) sqlite3_deserialize DB: push dev:main to disk remote without corrupting local main. */
+  {
+    sqlite3_int64 sz = 0;
+    unsigned char *pSer = 0;
+    unsigned char *pCopy = 0;
+    check("6136_deser_src_open", open_db(":memory:", &db)==SQLITE_OK);
+    check("6136_deser_src_seed", execSql(db,
+        "CREATE TABLE d(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO d VALUES(1,'main_v');"
+        "SELECT dolt_commit('-Am','main_c');"
+        "SELECT dolt_checkout('-b','dev');"
+        "INSERT INTO d VALUES(2,'dev_v');"
+        "SELECT dolt_commit('-am','dev_c');"
+        "SELECT dolt_checkout('main');")==SQLITE_OK);
+    snprintf(zHeadMain, sizeof(zHeadMain), "%s",
+        queryScalarText(db, "SELECT hash FROM dolt_branches WHERE name='main'"));
+    snprintf(zHeadDev, sizeof(zHeadDev), "%s",
+        queryScalarText(db, "SELECT hash FROM dolt_branches WHERE name='dev'"));
+    check("6136_deser_branches_differ", strcmp(zHeadMain, zHeadDev)!=0);
+    pSer = sqlite3_serialize(db, "main", &sz, 0);
+    check("6136_deser_serialize", pSer!=0 && sz>0);
+    pCopy = sqlite3_malloc64((sqlite3_uint64)sz);
+    check("6136_deser_copy_alloc", pCopy!=0);
+    if( pSer && pCopy ){
+      memcpy(pCopy, pSer, (size_t)sz);
+    }
+    sqlite3_free(pSer);
+    sqlite3_close(db);
+    db = 0;
+
+    check("6136_deser_open", open_db(":memory:", &db2)==SQLITE_OK);
+    rc = sqlite3_deserialize(db2, "main", pCopy, sz, sz,
+        SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);
+    check("6136_deser_attach", rc==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql),
+        "SELECT dolt_remote('add','origin','file://%s');"
+        "SELECT dolt_push('origin','dev:main');", zRemDeser);
+    check("6136_deser_push", execSql(db2, zSql)==SQLITE_OK);
+    check("6136_deser_local_main_intact",
+        strcmp(queryScalarText(db2, "SELECT hash FROM dolt_branches WHERE name='main'"),
+               zHeadMain)==0);
+    check("6136_deser_local_rows_intact", queryInt64(db2, "SELECT count(*) FROM d")==1);
+    check("6136_deser_disk_created", stat(zRemDeser, &st)==0 && st.st_size>0);
+    check("6136_deser_open_disk", open_db(zRemDeser, &dbRem)==SQLITE_OK);
+    snprintf(zRemHead, sizeof(zRemHead), "%s",
+        queryScalarText(dbRem, "SELECT hash FROM dolt_branches WHERE name='main'"));
+    check("6136_deser_disk_has_dev", strcmp(zRemHead, zHeadDev)==0);
+    check("6136_deser_disk_rows", queryInt64(dbRem, "SELECT count(*) FROM d")==2);
+    sqlite3_close(dbRem);
+    sqlite3_close(db2);
+  }
+
+  removeDbFiles(zRemShm);
+  removeDbFiles(zRemMemdb);
+  removeDbFiles(zRemDeser);
+}
+
+/* #6138: dolt_pull fast-forward and up-to-date paths must refuse active merge, rebase,
+** unresolved conflicts, constraint violations, and pending replay state. */
+static void run_pull_precondition_guards(void){
+  char zRem[256], zLoc[256], zSql[512], zErr[256];
+  char zHeadBefore[64];
+  sqlite3 *dbRem = 0, *db = 0;
+  int pass;
+
+  printf("=== Pull Precondition Guards Test ===\n\n");
+  make_dbpath(zRem, sizeof(zRem), "r6138_rem");
+  make_dbpath(zLoc, sizeof(zLoc), "r6138_loc");
+
+  for(pass=0; pass<2; pass++){
+    /* pass==0: remote ahead (fast-forward); pass==1: remote equal (up-to-date). */
+    const char *zMode = pass==0 ? "ff" : "uptodate";
+    char zTag[96];
+
+    /* Subtest A & B: unresolved conflicts & active merge (resolved --ours, clean tree). */
+    removeDbFiles(zRem);
+    removeDbFiles(zLoc);
+    check("6138_ab_open_rem", open_db(zRem, &dbRem)==SQLITE_OK);
+    check("6138_ab_seed_rem", execSql(dbRem,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t VALUES(1,'base');"
+        "SELECT dolt_commit('-Am','base');"
+        "SELECT dolt_checkout('-b','other');"
+        "UPDATE t SET v='other' WHERE id=1;"
+        "SELECT dolt_commit('-am','other');"
+        "SELECT dolt_checkout('main');"
+        "UPDATE t SET v='main1' WHERE id=1;"
+        "SELECT dolt_commit('-am','main1');")==SQLITE_OK);
+    check("6138_ab_open_loc", open_db(zLoc, &db)==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zRem);
+    check("6138_ab_clone", execSql(db, zSql)==SQLITE_OK);
+    if( pass==0 ){
+      check("6138_ab_rem_adv", execSql(dbRem,
+          "INSERT INTO t VALUES(2,'rem2'); SELECT dolt_commit('-am','rem2');")==SQLITE_OK);
+    }
+    snprintf(zHeadBefore, sizeof(zHeadBefore), "%s",
+        queryScalarText(db, "SELECT dolt_hashof('HEAD')"));
+
+    /* Start conflicting merge inside BEGIN so conflicts stay active. */
+    check("6138_ab_begin_merge",
+        execSql(db, "BEGIN;")==SQLITE_OK
+        && execErr(db, "SELECT dolt_merge('origin/other');", zErr, sizeof(zErr))!=SQLITE_OK
+        && strstr(zErr, "conflict")!=0);
+    check("6138_ab_has_conflicts",
+        queryInt64(db, "SELECT count(*) FROM dolt_conflicts_t")>0);
+
+    snprintf(zTag, sizeof(zTag), "6138_%s_unresolved_conflicts_refused", zMode);
+    check(zTag, execErr(db, "SELECT dolt_pull('origin','main');", zErr, sizeof(zErr))!=SQLITE_OK
+        && strstr(zErr, "unresolved conflicts")!=0);
+    snprintf(zTag, sizeof(zTag), "6138_%s_unresolved_conflicts_head_kept", zMode);
+    check(zTag, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+
+    /* Resolve with --ours so working/staged match HEAD while isMerging == 1. */
+    check("6138_ab_resolve_ours", execSql(db,
+        "SELECT dolt_conflicts_resolve('--ours','t');")==SQLITE_OK);
+    snprintf(zTag, sizeof(zTag), "6138_%s_active_merge_refused", zMode);
+    check(zTag, execErr(db, "SELECT dolt_pull('origin','main');", zErr, sizeof(zErr))!=SQLITE_OK
+        && strstr(zErr, "merge is in progress")!=0);
+    snprintf(zTag, sizeof(zTag), "6138_%s_active_merge_head_kept", zMode);
+    check(zTag, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    execSqlSilent(db, "ROLLBACK;");
+    sqlite3_close(db); db = 0;
+    sqlite3_close(dbRem); dbRem = 0;
+
+    /* Subtest C: active rebase. */
+    removeDbFiles(zRem);
+    removeDbFiles(zLoc);
+    check("6138_c_open_rem", open_db(zRem, &dbRem)==SQLITE_OK);
+    check("6138_c_seed_rem", execSql(dbRem,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t VALUES(1,'base');"
+        "SELECT dolt_commit('-Am','base');"
+        "SELECT dolt_checkout('-b','feat');"
+        "UPDATE t SET v='feat1' WHERE id=1;"
+        "SELECT dolt_commit('-am','feat1');"
+        "SELECT dolt_checkout('main');"
+        "UPDATE t SET v='main1' WHERE id=1;"
+        "SELECT dolt_commit('-am','main1');")==SQLITE_OK);
+    check("6138_c_open_loc", open_db(zLoc, &db)==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zRem);
+    check("6138_c_clone", execSql(db, zSql)==SQLITE_OK);
+    check("6138_c_checkout_feat", execSql(db,
+        "SELECT dolt_checkout('-b','feat','origin/feat');")==SQLITE_OK);
+    if( pass==0 ){
+      check("6138_c_rem_adv", execSql(dbRem,
+          "SELECT dolt_checkout('feat');"
+          "INSERT INTO t VALUES(2,'rem_feat2');"
+          "SELECT dolt_commit('-am','rem_feat2');")==SQLITE_OK);
+    }
+    /* Start interactive rebase (enters isRebasing==1 with clean tree). */
+    check("6138_c_start_rebase",
+        execSql(db, "SELECT dolt_rebase('-i','main');")==SQLITE_OK);
+    snprintf(zHeadBefore, sizeof(zHeadBefore), "%s",
+        queryScalarText(db, "SELECT dolt_hashof('HEAD')"));
+    snprintf(zTag, sizeof(zTag), "6138_%s_active_rebase_refused", zMode);
+    check(zTag, execErr(db, "SELECT dolt_pull('origin','feat');", zErr, sizeof(zErr))!=SQLITE_OK
+        && strstr(zErr, "rebase is in progress")!=0);
+    snprintf(zTag, sizeof(zTag), "6138_%s_active_rebase_head_kept", zMode);
+    check(zTag, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    sqlite3_close(db); db = 0;
+    sqlite3_close(dbRem); dbRem = 0;
+
+    /* Subtest D: unresolved constraint violations. */
+    removeDbFiles(zRem);
+    removeDbFiles(zLoc);
+    check("6138_d_open_rem", open_db(zRem, &dbRem)==SQLITE_OK);
+    check("6138_d_seed_rem", execSql(dbRem,
+        "PRAGMA foreign_keys=OFF;"
+        "CREATE TABLE p(id INTEGER PRIMARY KEY);"
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));"
+        "INSERT INTO p VALUES(1);"
+        "INSERT INTO c VALUES(1,999);"
+        "SELECT dolt_commit('-Am','bad_fk');")==SQLITE_OK);
+    check("6138_d_open_loc", open_db(zLoc, &db)==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zRem);
+    check("6138_d_clone", execSql(db, zSql)==SQLITE_OK);
+    if( pass==0 ){
+      check("6138_d_rem_adv", execSql(dbRem,
+          "INSERT INTO p VALUES(2); SELECT dolt_commit('-am','p2');")==SQLITE_OK);
+    }
+    check("6138_d_verify_cv", execSql(db, "SELECT dolt_verify_constraints('--all');")==SQLITE_OK);
+    check("6138_d_has_cv",
+        queryInt64(db, "SELECT count(*) FROM dolt_constraint_violations_c")>0);
+    snprintf(zHeadBefore, sizeof(zHeadBefore), "%s",
+        queryScalarText(db, "SELECT dolt_hashof('HEAD')"));
+    snprintf(zTag, sizeof(zTag), "6138_%s_constraint_violations_refused", zMode);
+    check(zTag, execErr(db, "SELECT dolt_pull('origin','main');", zErr, sizeof(zErr))!=SQLITE_OK
+        && strstr(zErr, "unresolved constraint violations")!=0);
+    snprintf(zTag, sizeof(zTag), "6138_%s_constraint_violations_head_kept", zMode);
+    check(zTag, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    sqlite3_close(db); db = 0;
+    sqlite3_close(dbRem); dbRem = 0;
+
+    /* Subtest E: pending replay state (cherry-pick conflict resolved --ours). */
+    removeDbFiles(zRem);
+    removeDbFiles(zLoc);
+    check("6138_e_open_rem", open_db(zRem, &dbRem)==SQLITE_OK);
+    check("6138_e_seed_rem", execSql(dbRem,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t VALUES(1,'base');"
+        "SELECT dolt_commit('-Am','base');"
+        "SELECT dolt_checkout('-b','cp');"
+        "UPDATE t SET v='cp1' WHERE id=1;"
+        "SELECT dolt_commit('-am','cp1');"
+        "SELECT dolt_checkout('main');"
+        "UPDATE t SET v='main1' WHERE id=1;"
+        "SELECT dolt_commit('-am','main1');")==SQLITE_OK);
+    check("6138_e_open_loc", open_db(zLoc, &db)==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zRem);
+    check("6138_e_clone", execSql(db, zSql)==SQLITE_OK);
+    if( pass==0 ){
+      check("6138_e_rem_adv", execSql(dbRem,
+          "INSERT INTO t VALUES(2,'rem2'); SELECT dolt_commit('-am','rem2');")==SQLITE_OK);
+    }
+    snprintf(zHeadBefore, sizeof(zHeadBefore), "%s",
+        queryScalarText(db, "SELECT dolt_hashof('HEAD')"));
+    check("6138_e_begin_cp",
+        execSql(db, "BEGIN;")==SQLITE_OK
+        && execErr(db, "SELECT dolt_cherry_pick('origin/cp');", zErr, sizeof(zErr))!=SQLITE_OK
+        && strstr(zErr, "conflict")!=0);
+    check("6138_e_resolve_ours", execSql(db,
+        "SELECT dolt_conflicts_resolve('--ours','t');")==SQLITE_OK);
+    snprintf(zTag, sizeof(zTag), "6138_%s_pending_replay_refused", zMode);
+    check(zTag, execErr(db, "SELECT dolt_pull('origin','main');", zErr, sizeof(zErr))!=SQLITE_OK
+        && strstr(zErr, "replay is already in progress")!=0);
+    snprintf(zTag, sizeof(zTag), "6138_%s_pending_replay_head_kept", zMode);
+    check(zTag, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    execSqlSilent(db, "ROLLBACK;");
+    sqlite3_close(db); db = 0;
+    sqlite3_close(dbRem); dbRem = 0;
+  }
+
+  removeDbFiles(zRem);
+  removeDbFiles(zLoc);
+}
+
+static int pull6139CommitHook(void *pArg){
+  int *pVeto = (int*)pArg;
+  return *pVeto;
+}
+
+/* #6139: dolt_pull integration inside BEGIN must be atomic with commit hooks,
+** deferred FK checks, and multi-DB commit checks before publishing branch tip to disk. */
+static void run_pull_atomic_begin_commit_checks(void){
+  char zRem[256], zLoc[256], zAux[256], zSql[512], zErr[256];
+  char zHeadBefore[64];
+  sqlite3 *dbRem = 0, *db = 0, *dbPeer = 0;
+  int pass;
+
+  printf("=== Pull Atomic Begin Commit Checks Test ===\n\n");
+  make_dbpath(zRem, sizeof(zRem), "r6139_rem");
+  make_dbpath(zLoc, sizeof(zLoc), "r6139_loc");
+  make_dbpath(zAux, sizeof(zAux), "r6139_aux");
+
+  for(pass=0; pass<2; pass++){
+    /* pass==0: fast-forward pull; pass==1: 3-way merge pull. */
+    const char *zMode = pass==0 ? "ff" : "merge";
+    char zTag[96];
+    int veto = 1;
+    int rc;
+
+    removeDbFiles(zRem);
+    removeDbFiles(zLoc);
+    removeDbFiles(zAux);
+    check("6139_open_rem", open_db(zRem, &dbRem)==SQLITE_OK);
+    check("6139_seed_rem", execSql(dbRem,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t VALUES(1,'base');"
+        "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
+    check("6139_open_loc", open_db(zLoc, &db)==SQLITE_OK);
+    sqlite3_extended_result_codes(db, 1);
+    snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zRem);
+    check("6139_clone", execSql(db, zSql)==SQLITE_OK);
+    if( pass==1 ){
+      check("6139_local_diverge", execSql(db,
+          "INSERT INTO t VALUES(10,'local'); SELECT dolt_commit('-am','local');")==SQLITE_OK);
+    }
+    check("6139_rem_adv", execSql(dbRem,
+        "INSERT INTO t VALUES(2,'remote'); SELECT dolt_commit('-am','remote');")==SQLITE_OK);
+    snprintf(zHeadBefore, sizeof(zHeadBefore), "%s",
+        queryScalarText(db, "SELECT dolt_hashof('HEAD')"));
+
+    /* 1) Commit hook veto inside BEGIN. */
+    check("6139_begin_hook", execSql(db, "BEGIN;")==SQLITE_OK);
+    veto = 1;
+    sqlite3_commit_hook(db, pull6139CommitHook, &veto);
+    rc = execErr(db, "SELECT dolt_pull('origin','main');", zErr, sizeof(zErr));
+    sqlite3_commit_hook(db, 0, 0);
+    snprintf(zTag, sizeof(zTag), "6139_%s_hook_veto_rc", zMode);
+    check(zTag, rc==SQLITE_CONSTRAINT_COMMITHOOK);
+    snprintf(zTag, sizeof(zTag), "6139_%s_hook_veto_autocommit", zMode);
+    check(zTag, sqlite3_get_autocommit(db)==1);
+    snprintf(zTag, sizeof(zTag), "6139_%s_hook_veto_session_head", zMode);
+    check(zTag, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    check("6139_peer_open1", open_db(zLoc, &dbPeer)==SQLITE_OK);
+    snprintf(zTag, sizeof(zTag), "6139_%s_hook_veto_disk_head", zMode);
+    check(zTag, strcmp(queryScalarText(dbPeer, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    sqlite3_close(dbPeer); dbPeer = 0;
+
+    /* 2) Deferred FK violation inside BEGIN (on TEMP table so main is clean). */
+    check("6139_fk_setup", execSql(db,
+        "PRAGMA foreign_keys=ON;"
+        "CREATE TEMP TABLE tp(id INTEGER PRIMARY KEY);"
+        "CREATE TEMP TABLE tc(id INTEGER PRIMARY KEY,"
+        "  pid INTEGER REFERENCES tp(id) DEFERRABLE INITIALLY DEFERRED);"
+        "BEGIN;"
+        "INSERT INTO tc VALUES(1, 999);")==SQLITE_OK);
+    rc = execErr(db, "SELECT dolt_pull('origin','main');", zErr, sizeof(zErr));
+    snprintf(zTag, sizeof(zTag), "6139_%s_deferred_fk_rc", zMode);
+    check(zTag, (rc&0xff)==SQLITE_CONSTRAINT);
+    check("6139_peer_open2", open_db(zLoc, &dbPeer)==SQLITE_OK);
+    snprintf(zTag, sizeof(zTag), "6139_%s_deferred_fk_disk_head", zMode);
+    check(zTag, strcmp(queryScalarText(dbPeer, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    sqlite3_close(dbPeer); dbPeer = 0;
+    check("6139_fk_rollback", execSql(db, "ROLLBACK; DROP TABLE temp.tc; DROP TABLE temp.tp;")==SQLITE_OK);
+
+    /* 3) Multi-DB write refusal inside BEGIN. */
+    snprintf(zSql, sizeof(zSql), "ATTACH '%s' AS aux; CREATE TABLE aux.a(x INT);", zAux);
+    check("6139_aux_setup", execSql(db, zSql)==SQLITE_OK);
+    check("6139_aux_begin", execSql(db, "BEGIN; INSERT INTO aux.a VALUES(1);")==SQLITE_OK);
+    rc = execErr(db, "SELECT dolt_pull('origin','main');", zErr, sizeof(zErr));
+    snprintf(zTag, sizeof(zTag), "6139_%s_multidb_rc", zMode);
+    check(zTag, rc!=SQLITE_OK && strstr(zErr, "multiple file-backed databases")!=0);
+    check("6139_peer_open3", open_db(zLoc, &dbPeer)==SQLITE_OK);
+    snprintf(zTag, sizeof(zTag), "6139_%s_multidb_disk_head", zMode);
+    check(zTag, strcmp(queryScalarText(dbPeer, "SELECT dolt_hashof('HEAD')"), zHeadBefore)==0);
+    sqlite3_close(dbPeer); dbPeer = 0;
+    check("6139_aux_cleanup", execSql(db, "ROLLBACK; DETACH aux;")==SQLITE_OK);
+
+    /* 4) Allowing commit hook succeeds, advances HEAD, and reopens BEGIN. */
+    veto = 0;
+    sqlite3_commit_hook(db, pull6139CommitHook, &veto);
+    check("6139_allow_pull", execSql(db, "BEGIN; SELECT dolt_pull('origin','main');")==SQLITE_OK);
+    sqlite3_commit_hook(db, 0, 0);
+    snprintf(zTag, sizeof(zTag), "6139_%s_allow_reopened_begin", zMode);
+    check(zTag, sqlite3_get_autocommit(db)==0);
+    check("6139_allow_rollback", execSql(db, "ROLLBACK;")==SQLITE_OK);
+    snprintf(zTag, sizeof(zTag), "6139_%s_allow_head_advanced", zMode);
+    check(zTag, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHeadBefore)!=0);
+    snprintf(zTag, sizeof(zTag), "6139_%s_allow_rows", zMode);
+    check(zTag, queryInt64(db, "SELECT count(*) FROM t")==(pass==0 ? 2 : 3));
+
+    sqlite3_close(db); db = 0;
+    sqlite3_close(dbRem); dbRem = 0;
+  }
+
+  removeDbFiles(zRem);
+  removeDbFiles(zLoc);
+  removeDbFiles(zAux);
+}
+
+/* #6140: dolt_clone inside BEGIN / SAVEPOINT must seal and adopt rollback baseline,
+** and dolt_push / dolt_fetch must seal top-level autocommit savepoints. */
+static void run_clone_push_fetch_txn_sealing(void){
+  char zSrc[256], zLoc[256], zSql[512], zErr[256];
+  sqlite3 *dbSrc = 0, *db = 0;
+  int veto = 1;
+  int rc;
+
+  printf("=== Clone Push Fetch Txn Sealing Test ===\n\n");
+  make_dbpath(zSrc, sizeof(zSrc), "r6140_src");
+  make_dbpath(zLoc, sizeof(zLoc), "r6140_loc");
+  removeDbFiles(zSrc);
+  removeDbFiles(zLoc);
+
+  check("6140_open_src", open_db(zSrc, &dbSrc)==SQLITE_OK);
+  check("6140_seed_src", execSql(dbSrc,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(1,'one'),(2,'two');"
+      "SELECT dolt_commit('-Am','c1');")==SQLITE_OK);
+
+  /* 1) Full dolt_clone inside BEGIN + ROLLBACK keeps cloned tables and rolls back post-clone writes. */
+  check("6140_begin_open", open_db(zLoc, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "BEGIN; SELECT dolt_clone('file://%s');", zSrc);
+  check("6140_begin_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6140_begin_reopened", sqlite3_get_autocommit(db)==0);
+  check("6140_begin_post_insert_rollback", execSql(db,
+      "INSERT INTO t VALUES(99,'discard'); ROLLBACK;")==SQLITE_OK);
+  check("6140_begin_tables_intact", queryInt64(db, "SELECT count(*) FROM t")==2);
+  sqlite3_close(db); db = 0;
+  removeDbFiles(zLoc);
+
+  /* 2) Full dolt_clone inside top-level SAVEPOINT seals savepoint. */
+  check("6140_sp_open", open_db(zLoc, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SAVEPOINT sp1; SELECT dolt_clone('file://%s');", zSrc);
+  check("6140_sp_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6140_sp_sealed", sqlite3_get_autocommit(db)==1);
+  check("6140_sp_rollback_gone",
+      execErr(db, "ROLLBACK TO sp1;", zErr, sizeof(zErr))!=SQLITE_OK);
+  check("6140_sp_tables_intact", queryInt64(db, "SELECT count(*) FROM t")==2);
+  sqlite3_close(db); db = 0;
+  removeDbFiles(zLoc);
+
+  /* 3) Full dolt_clone inside BEGIN + SAVEPOINT seals savepoint and reopens BEGIN. */
+  check("6140_bsp_open", open_db(zLoc, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "BEGIN; SAVEPOINT sp1; SELECT dolt_clone('file://%s');", zSrc);
+  check("6140_bsp_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6140_bsp_sp_gone",
+      execErr(db, "ROLLBACK TO sp1;", zErr, sizeof(zErr))!=SQLITE_OK);
+  check("6140_bsp_rollback", execSql(db, "ROLLBACK;")==SQLITE_OK);
+  check("6140_bsp_tables_intact", queryInt64(db, "SELECT count(*) FROM t")==2);
+  sqlite3_close(db); db = 0;
+  removeDbFiles(zLoc);
+
+  /* 4) Lazy dolt_clone inside BEGIN + ROLLBACK and top-level SAVEPOINT. */
+  snprintf(zSql, sizeof(zSql), "file:%s?lazy_origin=1", zLoc);
+  check("6140_lazy_begin_open", open_db_uri(zSql, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "BEGIN; SELECT dolt_clone('--lazy','file://%s');", zSrc);
+  check("6140_lazy_begin_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6140_lazy_begin_rollback", execSql(db, "ROLLBACK;")==SQLITE_OK);
+  check("6140_lazy_begin_rows", queryInt64(db, "SELECT count(*) FROM t")==2);
+  sqlite3_close(db); db = 0;
+  removeDbFiles(zLoc);
+
+  snprintf(zSql, sizeof(zSql), "file:%s?lazy_origin=1", zLoc);
+  check("6140_lazy_sp_open", open_db_uri(zSql, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SAVEPOINT sp1; SELECT dolt_clone('--lazy','file://%s');", zSrc);
+  check("6140_lazy_sp_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6140_lazy_sp_sealed", sqlite3_get_autocommit(db)==1);
+  check("6140_lazy_sp_rows", queryInt64(db, "SELECT count(*) FROM t")==2);
+  sqlite3_close(db); db = 0;
+  removeDbFiles(zLoc);
+
+  /* 5) dolt_clone precheck honors sqlite3_commit_hook veto before installing cloned refs. */
+  check("6140_veto_open", open_db(zLoc, &db)==SQLITE_OK);
+  sqlite3_extended_result_codes(db, 1);
+  check("6140_veto_temp", execSql(db,
+      "BEGIN; CREATE TEMP TABLE tmp(x INT); INSERT INTO tmp VALUES(1);")==SQLITE_OK);
+  veto = 1;
+  sqlite3_commit_hook(db, pull6139CommitHook, &veto);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zSrc);
+  rc = execErr(db, zSql, zErr, sizeof(zErr));
+  sqlite3_commit_hook(db, 0, 0);
+  check("6140_veto_rc", rc==SQLITE_CONSTRAINT_COMMITHOOK);
+  check("6140_veto_empty", queryInt64(db, "SELECT count(*) FROM dolt_remotes")==0
+      && queryInt64(db, "SELECT count(*) FROM sqlite_master WHERE type='table'")==0);
+  sqlite3_close(db); db = 0;
+  removeDbFiles(zLoc);
+
+  /* 6) dolt_push and dolt_fetch seal top-level autocommit SAVEPOINTs. */
+  check("6140_pf_open", open_db(zLoc, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zSrc);
+  check("6140_pf_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6140_pf_commit", execSql(db,
+      "INSERT INTO t VALUES(3,'three'); SELECT dolt_commit('-am','c2');")==SQLITE_OK);
+  check("6140_sp_push", execSql(db,
+      "SAVEPOINT sp_push; SELECT dolt_push('origin','main');")==SQLITE_OK);
+  check("6140_sp_push_sealed", sqlite3_get_autocommit(db)==1);
+  check("6140_sp_fetch", execSql(db,
+      "SAVEPOINT sp_fetch; SELECT dolt_fetch('origin');")==SQLITE_OK);
+  check("6140_sp_fetch_sealed", sqlite3_get_autocommit(db)==1);
+  sqlite3_close(db); db = 0;
+  sqlite3_close(dbSrc); dbSrc = 0;
+
+  removeDbFiles(zSrc);
+  removeDbFiles(zLoc);
+}
+
+/* #6141 + #6151: PRAGMA query_only=1, SQLITE_OPEN_READONLY, detached HEAD, and
+** active write statement guards on dolt_push, dolt_fetch, dolt_clone, dolt_remote. */
+static void run_remote_sql_guards_readonly_detached_write_stmt(void){
+  char zSrc[256], zLoc[256], zEmpty[256], zSql[512], zErr[256];
+  sqlite3 *dbSrc = 0, *db = 0, *dbRo = 0;
+  int rc;
+
+  printf("=== Remote SQL Guards Readonly Detached Write-Stmt Test ===\n\n");
+  make_dbpath(zSrc, sizeof(zSrc), "r6141_src");
+  make_dbpath(zLoc, sizeof(zLoc), "r6141_loc");
+  make_dbpath(zEmpty, sizeof(zEmpty), "r6141_empty");
+  removeDbFiles(zSrc);
+  removeDbFiles(zLoc);
+  removeDbFiles(zEmpty);
+
+  check("6141_open_src", open_db(zSrc, &dbSrc)==SQLITE_OK);
+  check("6141_seed_src", execSql(dbSrc,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(1,'a');"
+      "SELECT dolt_commit('-Am','c1');"
+      "SELECT dolt_tag('v1');"
+      "INSERT INTO t VALUES(2,'b');"
+      "SELECT dolt_commit('-am','c2');")==SQLITE_OK);
+
+  check("6141_open_loc", open_db(zLoc, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zSrc);
+  check("6141_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6141_local_tag", execSql(db, "SELECT dolt_tag('v2');")==SQLITE_OK);
+
+  /* 1) PRAGMA query_only = 1 refuses push (tags, --tags, tag delete, branch, --all),
+  **    fetch (including up-to-date!), remote add/remove, and clone. */
+  check("6141_qo_on", execSql(db, "PRAGMA query_only=1;")==SQLITE_OK);
+  check("6141_qo_push_tag",
+      (execErr(db, "SELECT dolt_push('origin','v2');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_qo_push_tags",
+      (execErr(db, "SELECT dolt_push('origin','--tags');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_qo_push_tag_del",
+      (execErr(db, "SELECT dolt_push('origin',':refs/tags/v1');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_qo_push_branch",
+      (execErr(db, "SELECT dolt_push('origin','main');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_qo_push_all",
+      (execErr(db, "SELECT dolt_push('--all','origin');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_qo_fetch_uptodate",
+      (execErr(db, "SELECT dolt_fetch('origin');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_qo_remote_rm",
+      (execErr(db, "SELECT dolt_remote('remove','origin');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_qo_remote_unchanged",
+      queryInt64(dbSrc, "SELECT count(*) FROM dolt_tags WHERE tag_name='v2'")==0
+      && queryInt64(dbSrc, "SELECT count(*) FROM dolt_tags WHERE tag_name='v1'")==1);
+  check("6141_qo_off", execSql(db, "PRAGMA query_only=0;")==SQLITE_OK);
+
+  /* Also verify query_only=1 on fresh DB refuses dolt_clone. */
+  check("6141_empty_open", open_db(zEmpty, &dbRo)==SQLITE_OK);
+  check("6141_empty_qo", execSql(dbRo, "PRAGMA query_only=1;")==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zSrc);
+  check("6141_qo_clone", (execErr(dbRo, zSql, zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  sqlite3_close(dbRo); dbRo = 0;
+
+  /* 2) SQLITE_OPEN_READONLY refuses all remote mutations upfront. */
+  check("6141_ro_open", sqlite3_open_v2(zLoc, &dbRo, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+  check("6141_ro_push_tags",
+      (execErr(dbRo, "SELECT dolt_push('origin','--tags');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_ro_fetch",
+      (execErr(dbRo, "SELECT dolt_fetch('origin');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  check("6141_ro_remote_add",
+      (execErr(dbRo, "SELECT dolt_remote('add','r2','file:///tmp/x');", zErr, sizeof(zErr))&0xff)==SQLITE_READONLY);
+  sqlite3_close(dbRo); dbRo = 0;
+
+  /* 3) Write statement rejects remote, push, fetch, clone. */
+  check("6141_wstmt_remote",
+      execErr(db, "INSERT INTO t VALUES(90, dolt_remote('add','w','file:///tmp/w'));",
+              zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "write statement is active")!=0);
+  check("6141_wstmt_push",
+      execErr(db, "INSERT INTO t VALUES(91, dolt_push('origin','main'));",
+              zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "write statement is active")!=0);
+  check("6141_wstmt_fetch",
+      execErr(db, "INSERT INTO t VALUES(92, dolt_fetch('origin'));",
+              zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "write statement is active")!=0);
+  snprintf(zSql, sizeof(zSql),
+      "INSERT INTO t VALUES(93, dolt_clone('file://%s'));", zSrc);
+  check("6141_wstmt_clone",
+      execErr(db, zSql, zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "write statement is active")!=0);
+  sqlite3_close(db); db = 0;
+
+  /* 4) Detached HEAD via lazy clone --revision rejects fetch, fetch --prune, push, remote, clone. */
+  removeDbFiles(zEmpty);
+  snprintf(zSql, sizeof(zSql), "file:%s?lazy_origin=1", zEmpty);
+  check("6141_det_open", open_db_uri(zSql, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql),
+      "SELECT dolt_clone('--lazy','--revision','v1','file://%s');", zSrc);
+  check("6141_det_clone", execSql(db, zSql)==SQLITE_OK);
+  check("6141_det_is_detached", doltliteIsDetached(db)!=0);
+  check("6141_det_fetch",
+      execErr(db, "SELECT dolt_fetch('origin');", zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "detached head")!=0);
+  check("6141_det_fetch_prune",
+      execErr(db, "SELECT dolt_fetch('--prune','origin');", zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "detached head")!=0);
+  check("6141_det_push",
+      execErr(db, "SELECT dolt_push('origin','main');", zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "detached head")!=0);
+  check("6141_det_push_tags",
+      execErr(db, "SELECT dolt_push('origin','--tags');", zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "detached head")!=0);
+  check("6141_det_remote_add",
+      execErr(db, "SELECT dolt_remote('add','r2','file:///tmp/x');", zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "detached head")!=0);
+  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zSrc);
+  check("6141_det_clone_again",
+      execErr(db, zSql, zErr, sizeof(zErr))!=SQLITE_OK
+      && strstr(zErr, "detached head")!=0);
+  sqlite3_close(db); db = 0;
+
+  /* 5) #6151: Uppercase HTTP:// / HTTPS:// scheme dispatches to HTTP remote (not invalid scheme). */
+  check("6151_scheme_open", open_db(":memory:", &db)==SQLITE_OK);
+  rc = execErr(db, "SELECT dolt_clone('HTTP://127.0.0.1:1/repo');", zErr, sizeof(zErr));
+  check("6151_upper_http_dispatched",
+      rc!=SQLITE_OK && strstr(zErr, "URL must start with")==0);
+  sqlite3_close(db); db = 0;
+
+  sqlite3_close(dbSrc);
+  removeDbFiles(zSrc);
+  removeDbFiles(zLoc);
+  removeDbFiles(zEmpty);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -25804,7 +26476,12 @@ static const RegressionCase aCases[] = {
   { "commit_pinned_moved_inode", "Commit Pinned Moved Inode Test", run_commit_pinned_moved_inode },
   { "blame_cycle_detection", "Blame Commit Cycle Detection Test", run_blame_cycle_detection },
   { "blame_composite_pk_partial_bestindex", "Blame Composite WITHOUT ROWID PK Partial BestIndex Test", run_blame_composite_pk_partial_bestindex },
-  { "dump_null_schema_type", "Dump Null Schema Type Test", run_dump_null_schema_type }
+  { "dump_null_schema_type", "Dump Null Schema Type Test", run_dump_null_schema_type },
+  { "remote_file_vfs_memdb_deserialize", "Remote File VFS On Memdb And Deserialize Test", run_remote_file_vfs_memdb_deserialize },
+  { "pull_precondition_guards", "Pull Precondition Guards Test", run_pull_precondition_guards },
+  { "pull_atomic_begin_commit_checks", "Pull Atomic Begin Commit Checks Test", run_pull_atomic_begin_commit_checks },
+  { "clone_push_fetch_txn_sealing", "Clone Push Fetch Txn Sealing Test", run_clone_push_fetch_txn_sealing },
+  { "remote_sql_guards_readonly_detached_write_stmt", "Remote SQL Guards Readonly Detached Write-Stmt Test", run_remote_sql_guards_readonly_detached_write_stmt }
 };
 
 static int run_case_by_name(const char *zName){

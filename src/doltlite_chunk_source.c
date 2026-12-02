@@ -71,6 +71,24 @@ static doltlite_chunk_source *csSourceActive(DoltliteChunkSourceState *p){
 }
 
 #if DOLTLITE_ENABLE_REMOTES
+static int csOriginIsMemVfs(const sqlite3_vfs *pVfs){
+  return sqlite3IsMemdb(pVfs)
+      || sqlite3IsDoltliteMemdb(pVfs)
+      || sqlite3IsDoltliteSharedMemVfs(pVfs);
+}
+
+static sqlite3_vfs *csOriginFileVfs(sqlite3 *db, ChunkStore *cs){
+  sqlite3_vfs *pVfs = cs ? chunkFileGetVfs(&cs->file) : 0;
+  if( !pVfs || (cs && (cs->isBuffer || cs->isSharedMemory))
+   || csOriginIsMemVfs(pVfs) ){
+    pVfs = db ? db->pVfs : 0;
+    if( !pVfs || csOriginIsMemVfs(pVfs) ){
+      pVfs = sqlite3_vfs_find(0);
+    }
+  }
+  return pVfs;
+}
+
 static void csOriginRemoteClose(DoltliteChunkSourceState *p){
   if( p->pOriginRemote ) p->pOriginRemote->xClose(p->pOriginRemote);
   p->pOriginRemote = 0;
@@ -107,7 +125,7 @@ static int SQLITE_CALLBACK csOriginGetMany(
   }
   pRemote = p->pOriginRemote;
   if( !pRemote ){
-    pRemote = doltliteRemoteOpenReadOnly(chunkFileGetVfs(&cs->file), zUrl);
+    pRemote = doltliteRemoteOpenReadOnly(csOriginFileVfs(p->db, cs), zUrl);
     if( !pRemote ) return DOLTLITE_SOURCE_IOERR;
     if( pRemote->bCacheForChunkSource ){
       p->zOriginUrl = sqlite3_mprintf("%s", zUrl);
