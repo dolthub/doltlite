@@ -114,6 +114,7 @@ void doltliteRemoteSetBusyHandler(DoltliteRemote *p, int (*xBusy)(void*),
 
 DoltliteRemote *doltliteRemoteOpenReadOnly(sqlite3_vfs *pVfs,
                                            const char *zUrl);
+sqlite3_vfs *doltliteRemoteFileVfs(sqlite3 *db, ChunkStore *cs);
 
 DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl);
 void doltliteHttpRemoteSetConnection(DoltliteRemote*, sqlite3*);

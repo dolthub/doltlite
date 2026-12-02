@@ -331,6 +331,25 @@ int doltliteVcSealPrecheck(sqlite3_context *ctx, int *pbHookApproved){
   return SQLITE_OK;
 }
 
+int doltliteVcSealExplicitOrSavepoint(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int bHookApproved
+){
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  int rc;
+  if( hadExplicitTxn ){
+    int (*xHook)(void*) = db->xCommitCallback;
+    if( bHookApproved ) db->xCommitCallback = 0;
+    rc = doltliteVcSealBranchStyleTxn(db);
+    db->xCommitCallback = xHook;
+  }else{
+    rc = doltliteVcSealAutocommitSavepoint(db);
+  }
+  if( rc!=SQLITE_OK ) doltliteVcResultSealError(ctx, db, rc);
+  return rc;
+}
+
 static int cmdEndAtomicJoined(
   Btree *p,
   sqlite3_context *ctx,

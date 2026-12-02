@@ -77,27 +77,6 @@ static int remoteSqlBusyHandler(void *pArg){
   return sqlite3InvokeBusyHandler(&db->busyHandler);
 }
 
-static int remoteSqlIsMemVfs(const sqlite3_vfs *pVfs){
-  if( !pVfs || !pVfs->zName ) return 0;
-  return strcmp(pVfs->zName, "memdb")==0
-      || strcmp(pVfs->zName, "doltlite-memdb")==0
-      || strcmp(pVfs->zName, "doltlite-shmem")==0;
-}
-
-/* Resolve an OS VFS for file:// remotes even when the local ChunkStore is
-** backed by a shared-memory or sqlite3_deserialize in-memory VFS. */
-static sqlite3_vfs *remoteSqlFileVfs(sqlite3 *db, ChunkStore *cs){
-  sqlite3_vfs *pVfs = cs ? chunkFileGetVfs(&cs->file) : 0;
-  if( !pVfs || (cs && (cs->isBuffer || cs->isSharedMemory))
-   || remoteSqlIsMemVfs(pVfs) ){
-    pVfs = db ? db->pVfs : 0;
-    if( !pVfs || remoteSqlIsMemVfs(pVfs) ){
-      pVfs = sqlite3_vfs_find(0);
-    }
-  }
-  return pVfs;
-}
-
 static DoltliteRemote *openRemoteByUrl(
   sqlite3 *db,
   sqlite3_vfs *pVfs,
@@ -400,7 +379,7 @@ static int remoteSqlOpenNamedRemote(
     return SQLITE_NOTFOUND;
   }
 
-  *ppRemote = openRemoteByUrl(db, remoteSqlFileVfs(db, cs), *pzUrl, bWrite);
+  *ppRemote = openRemoteByUrl(db, doltliteRemoteFileVfs(db, cs), *pzUrl, bWrite);
   if( !*ppRemote ){
     return remoteSqlOpenErrorCode(*pzUrl);
   }
@@ -643,7 +622,7 @@ static void doltRemoteFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
       return;
     }
     if( strncmp(zUrl, "file://", 7)==0 ){
-      zUrlOwned = remoteSqlAbsoluteFileUrl(remoteSqlFileVfs(db, cs), zUrl);
+      zUrlOwned = remoteSqlAbsoluteFileUrl(doltliteRemoteFileVfs(db, cs), zUrl);
       if( !zUrlOwned ){
         sqlite3_free(zOwnedName);
         doltliteVcResultError(ctx, db, "failed to resolve remote URL");
@@ -1340,7 +1319,7 @@ static int remoteSqlFetchBranch(
   char **pzErr
 ){
   DoltliteRemote *pRemote = pOpen ? pOpen
-      : openRemoteByUrl(db, remoteSqlFileVfs(db, cs), zUrl, 0);
+      : openRemoteByUrl(db, doltliteRemoteFileVfs(db, cs), zUrl, 0);
   int rc;
   int missingBranch = 0;
   if( pbMissingBranch ) *pbMissingBranch = 0;
@@ -2276,25 +2255,6 @@ static void doltPullFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   doltliteCmdArgsClear(&args);
 }
 
-static int cloneSealTxn(
-  sqlite3_context *ctx,
-  int hadExplicitTxn,
-  int bHookApproved
-){
-  sqlite3 *db = sqlite3_context_db_handle(ctx);
-  int rc;
-  if( hadExplicitTxn ){
-    int (*xHook)(void*) = db->xCommitCallback;
-    if( bHookApproved ) db->xCommitCallback = 0;
-    rc = doltliteVcSealBranchStyleTxn(db);
-    db->xCommitCallback = xHook;
-  }else{
-    rc = doltliteVcSealAutocommitSavepoint(db);
-  }
-  if( rc!=SQLITE_OK ) doltliteVcResultSealError(ctx, db, rc);
-  return rc;
-}
-
 static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   ChunkStore *cs = doltliteGetChunkStore(db);
@@ -2426,7 +2386,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }
 
   if( zUrl && strncmp(zUrl, "file://", 7)==0 ){
-    zUrlOwned = remoteSqlAbsoluteFileUrl(remoteSqlFileVfs(db, cs), zUrl);
+    zUrlOwned = remoteSqlAbsoluteFileUrl(doltliteRemoteFileVfs(db, cs), zUrl);
     if( !zUrlOwned ){
       sqlite3_free(zRemoteOwned);
       remoteSqlRestoreAndReport(ctx, db, cs, &savedState, SQLITE_CANTOPEN,
@@ -2436,7 +2396,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     zUrl = zUrlOwned;
   }
 
-  pRemote = openRemoteByUrl(db, remoteSqlFileVfs(db, cs), zUrl, 0);
+  pRemote = openRemoteByUrl(db, doltliteRemoteFileVfs(db, cs), zUrl, 0);
   if( !pRemote ){
     int openRc = remoteSqlOpenErrorCode(zUrl);
     const char *zMsg = openRc==SQLITE_CANTOPEN ? "failed to open remote"
@@ -2579,7 +2539,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     }
     remoteSqlExpireCurrentStatement(db);
     doltliteTxnStateClear(&savedState);
-    if( cloneSealTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
+    if( doltliteVcSealExplicitOrSavepoint(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
     sqlite3_result_int(ctx, 0);
     return;
   }
@@ -2641,7 +2601,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }
   remoteSqlExpireCurrentStatement(db);
   doltliteTxnStateClear(&savedState);
-  if( cloneSealTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
+  if( doltliteVcSealExplicitOrSavepoint(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
   sqlite3_result_int(ctx, 0);
 }
 
