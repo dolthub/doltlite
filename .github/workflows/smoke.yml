@@ -21,7 +21,7 @@ jobs:
         name: checked-build-ubuntu
 
     - name: Extract checked build
-      run: tar -xzf checked-build-ubuntu.tar.gz
+      run: tar --zstd -xf checked-build-ubuntu.tar.zst
 
     - name: Run stateful version-control fuzzer
       run: |
@@ -46,7 +46,7 @@ jobs:
         name: checked-build-ubuntu
 
     - name: Extract checked build
-      run: tar -xzf checked-build-ubuntu.tar.gz
+      run: tar --zstd -xf checked-build-ubuntu.tar.zst
 
     # A wedged worker is attached to by gdb from a sibling process.
     - name: Allow stack capture of wedged workers
@@ -105,7 +105,7 @@ jobs:
 
     - name: Extract prebuilt binaries
       run: |
-        tar -xzf checked-build-ubuntu.tar.gz
+        tar --zstd -xf checked-build-ubuntu.tar.zst
         tar -xzf crash-build.tar.gz
         tar -xzf fuzz-build.tar.gz
 

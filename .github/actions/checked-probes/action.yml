@@ -158,7 +158,10 @@ runs:
       fi
   - name: Package checked build
     if: inputs.platform != 'windows'
-    run: bash .github/scripts/package-ci-build.sh checked-build-${{ inputs.platform }}.tar.gz build
+    run: |
+      ext=gz
+      if [ "${{ inputs.platform }}" = ubuntu ]; then ext=zst; fi
+      bash .github/scripts/package-ci-build.sh "checked-build-${{ inputs.platform }}.tar.$ext" build
     shell: bash -e {0}
   - name: Package checked Windows build
     if: inputs.platform == 'windows'
@@ -168,7 +171,7 @@ runs:
     uses: actions/upload-artifact@v4
     with:
       name: checked-build-${{ inputs.platform }}
-      path: checked-build-${{ inputs.platform }}.tar.gz
+      path: checked-build-${{ inputs.platform }}.tar.*
       compression-level: 0
       retention-days: 1
   - name: Package generated headers

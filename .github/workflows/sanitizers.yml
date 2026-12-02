@@ -45,7 +45,7 @@ jobs:
         name: asan-ubsan-ubuntu
 
     - name: Extract ASan/UBSan build
-      run: tar -xzf asan-ubsan-ubuntu.tar.gz
+      run: tar --zstd -xf asan-ubsan-ubuntu.tar.zst
 
     # ASan options: log to stderr, abort on error, leak detection
     # on. A suppressions file (build/lsan.supp) is created right

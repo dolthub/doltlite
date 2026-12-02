@@ -49,7 +49,7 @@ jobs:
         name: checked-build-ubuntu
 
     - name: Extract checked build
-      run: tar -xzf checked-build-ubuntu.tar.gz
+      run: tar --zstd -xf checked-build-ubuntu.tar.zst
 
     - name: Run concurrency stress
       run: |
@@ -74,7 +74,7 @@ jobs:
         name: checked-build-ubuntu
 
     - name: Extract checked build
-      run: tar -xzf checked-build-ubuntu.tar.gz
+      run: tar --zstd -xf checked-build-ubuntu.tar.zst
 
     - name: Run prolly txn stress (loop)
       run: |
@@ -132,7 +132,7 @@ jobs:
         name: checked-build-ubuntu
 
     - name: Extract checked build
-      run: tar -xzf checked-build-ubuntu.tar.gz
+      run: tar --zstd -xf checked-build-ubuntu.tar.zst
 
     - name: Run version-control concurrency stress
       run: |
@@ -702,7 +702,7 @@ jobs:
 
     - name: Extract prebuilt binaries
       run: |
-        tar -xzf checked-build-ubuntu.tar.gz
+        tar --zstd -xf checked-build-ubuntu.tar.zst
         tar -xzf compat-build.tar.gz
 
     - name: Cross-version compatibility tests

@@ -75,7 +75,9 @@ runs:
     run: |
       shopt -s nullglob
       extra=(build/*_test)
-      bash .github/scripts/package-ci-build.sh asan-ubsan-${{ inputs.platform }}.tar.gz \
+      ext=gz
+      if [ "${{ inputs.platform }}" = ubuntu ]; then ext=zst; fi
+      bash .github/scripts/package-ci-build.sh "asan-ubsan-${{ inputs.platform }}.tar.$ext" \
         build/doltlite build/sqlite3 build/doltlite_regression_test_c \
         build/libdoltlite.a build/sqlite3.h build/build.log \
         "${extra[@]}"
@@ -84,6 +86,6 @@ runs:
     uses: actions/upload-artifact@v4
     with:
       name: asan-ubsan-${{ inputs.platform }}
-      path: asan-ubsan-${{ inputs.platform }}.tar.gz
+      path: asan-ubsan-${{ inputs.platform }}.tar.*
       compression-level: 0
       retention-days: 1
