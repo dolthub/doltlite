@@ -1634,6 +1634,9 @@ int doltliteGcVacuumInto(
   const char **pzPhase
 ){
   ChunkStore *cs;
+  ChunkStore *pCompactSrc;
+  ChunkStore stageStore;
+  int stageOpen = 0;
   GcMarks marked;
   GcMarkTrace markTrace;
   ChunkIndexEntry *aNewIndex = 0;
@@ -1813,8 +1816,43 @@ int doltliteGcVacuumInto(
     return rc;
   }
   if( bRefreshed ) doltliteInvalidateStoreWorkingState(db, cs);
-  rc = gcMarksInit(&marked, cs);
+  pCompactSrc = cs;
+  if( cs->pChunkSource ){
+    int stageFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+                   | SQLITE_OPEN_MEMORY | SQLITE_OPEN_MAIN_DB;
+    memset(&stageStore, 0, sizeof(stageStore));
+    rc = chunkStoreOpen(&stageStore, chunkFileGetVfs(&cs->file), ":memory:",
+                        stageFlags);
+    if( rc==SQLITE_OK ){
+      stageStore.fullFsync = cs->fullFsync;
+      stageOpen = 1;
+      rc = chunkStoreCopyIntoEmpty(cs, &stageStore);
+    }
+    if( rc!=SQLITE_OK ){
+      int srcRc = SQLITE_OK;
+      char *zSrcErr = chunkStoreSourceTakeError(cs, &srcRc);
+      if( stageOpen ) chunkStoreClose(&stageStore);
+      chunkStoreUnlock(cs);
+      gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
+                              bDestSidecar);
+      if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
+      sqlite3_free(zPath);
+      sqlite3_free(zOwnedOut);
+      if( zSrcErr ){
+        if( srcRc!=SQLITE_OK ) rc = srcRc;
+        sqlite3ErrorWithMsg(db, rc, "%s", zSrcErr);
+        *pzPhase = sqlite3_errmsg(db);
+        sqlite3_free(zSrcErr);
+      }else{
+        *pzPhase = "vacuum into mark phase failed";
+      }
+      return rc;
+    }
+    pCompactSrc = &stageStore;
+  }
+  rc = gcMarksInit(&marked, pCompactSrc);
   if( rc!=SQLITE_OK ){
+    if( stageOpen ) chunkStoreClose(&stageStore);
     chunkStoreUnlock(cs);
     gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
                             bDestSidecar);
@@ -1824,26 +1862,37 @@ int doltliteGcVacuumInto(
     *pzPhase = "vacuum into mark phase failed";
     return rc;
   }
-  rc = gcMarkReachable(db, cs, &marked, &markTrace);
+  rc = gcMarkReachable(db, pCompactSrc, &marked, &markTrace);
   if( rc!=SQLITE_OK ){
+    int srcRc = SQLITE_OK;
+    char *zSrcErr = chunkStoreSourceTakeError(cs, &srcRc);
     gcMarksFree(&marked);
+    if( stageOpen ) chunkStoreClose(&stageStore);
     chunkStoreUnlock(cs);
     gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
                             bDestSidecar);
     if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
     sqlite3_free(zPath);
     sqlite3_free(zOwnedOut);
-    *pzPhase = "vacuum into mark phase failed";
+    if( zSrcErr ){
+      if( srcRc!=SQLITE_OK ) rc = srcRc;
+      sqlite3ErrorWithMsg(db, rc, "%s", zSrcErr);
+      *pzPhase = sqlite3_errmsg(db);
+      sqlite3_free(zSrcErr);
+    }else{
+      *pzPhase = "vacuum into mark phase failed";
+    }
     return rc;
   }
 
   if( rc==SQLITE_OK ){
     int bTargetNonEmpty = 0;
-    rc = gcWriteCompactedTo(cs, &marked, pVfs, zPath, 0, &bTargetNonEmpty,
-                            &pOutFile, &finalSize,
+    rc = gcWriteCompactedTo(pCompactSrc, &marked, pVfs, zPath, 0,
+                            &bTargetNonEmpty, &pOutFile, &finalSize,
                             &aNewIndex, &nNewIndex, &nNewData);
     if( bTargetNonEmpty ){
       gcMarksFree(&marked);
+      if( stageOpen ) chunkStoreClose(&stageStore);
       chunkStoreUnlock(cs);
       gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
                               bDestSidecar);
@@ -1855,6 +1904,7 @@ int doltliteGcVacuumInto(
     }
   }
   gcMarksFree(&marked);
+  if( stageOpen ) chunkStoreClose(&stageStore);
   chunkStoreUnlock(cs);
   if( rc!=SQLITE_OK ){
     gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,

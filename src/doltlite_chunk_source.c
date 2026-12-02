@@ -389,38 +389,41 @@ static int csSourceGraphLockHeld(
   return p->writerOpen && p->writer.lockDepth>0;
 }
 
+static int csSourceIsReadOnlyRc(int rc){
+  int base = rc & 0xff;
+  return base==SQLITE_READONLY || base==SQLITE_PERM;
+}
+
 static int csSourceOpenWriter(
   ChunkStore *cs,
   DoltliteChunkSourceState *p
 ){
+  int bMoved = 0;
   int rc;
   if( p->writerOpen || p->memoryOnly ) return SQLITE_OK;
   if( cs->readOnly || cs->isMemory || cs->isBuffer || cs->movedReadOnly ){
     p->memoryOnly = 1;
     return SQLITE_OK;
   }
+  if( chunkStoreWriteRefused(cs) ) return SQLITE_OK;
   if( cs->file.pFile==0 ) return SQLITE_OK;
   if( cs->lockDepth>0 ) return SQLITE_BUSY;
-  rc = chunkStoreLockAndRefresh(cs);
-  if( rc==SQLITE_READONLY && cs->movedReadOnly ){
+  rc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
+  if( rc==SQLITE_OK && bMoved ) return SQLITE_OK;
+  if( rc!=SQLITE_OK && rc!=SQLITE_NOTFOUND ) return rc;
+  rc = chunkStoreOpen(&p->writer, chunkFileGetVfs(&cs->file),
+                      chunkFileGetFilename(&cs->file),
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  if( csSourceIsReadOnlyRc(rc) ){
     p->memoryOnly = 1;
     return SQLITE_OK;
   }
-  if( rc!=SQLITE_OK ) return rc;
-  if( cs->movedReadOnly ){
+  if( rc==SQLITE_OK && (p->writer.readOnly || p->writer.movedReadOnly) ){
+    chunkStoreClose(&p->writer);
     p->memoryOnly = 1;
-  }else{
-    rc = chunkStoreOpen(&p->writer, chunkFileGetVfs(&cs->file),
-                        chunkFileGetFilename(&cs->file),
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
-    if( rc==SQLITE_OK && (p->writer.readOnly || p->writer.movedReadOnly) ){
-      chunkStoreClose(&p->writer);
-      p->memoryOnly = 1;
-    }else if( rc==SQLITE_OK ){
-      p->writerOpen = 1;
-    }
+  }else if( rc==SQLITE_OK ){
+    p->writerOpen = 1;
   }
-  chunkStoreUnlock(cs);
   return rc;
 }
 
@@ -436,25 +439,30 @@ static int csSourcePersistMany(
   int nPut = 0;
   int rc;
   int i;
-  if( p->memoryOnly ) return SQLITE_OK;
+  if( p->memoryOnly || chunkStoreWriteRefused(cs) ) return SQLITE_OK;
   for(i=0; i<nHash && !apData[i]; i++){}
   if( i==nHash ) return SQLITE_OK;
   rc = csSourceOpenWriter(cs, p);
   if( (rc&0xff)==SQLITE_BUSY ) return SQLITE_OK;
   if( rc!=SQLITE_OK || !p->writerOpen ) return rc;
   rc = chunkStoreLockAndRefresh(&p->writer);
-  if( (rc==SQLITE_OK || rc==SQLITE_READONLY) && p->writer.movedReadOnly ){
+  if( (rc==SQLITE_OK && p->writer.movedReadOnly) || csSourceIsReadOnlyRc(rc) ){
+    if( rc==SQLITE_OK ) chunkStoreUnlock(&p->writer);
+    chunkStoreSourceCloseWriter(cs);
     p->memoryOnly = 1;
-    rc = SQLITE_OK;
+    return SQLITE_OK;
   }
-  if( rc==SQLITE_OK && !p->memoryOnly ){
-    rc = chunkStoreForceRefresh(&p->writer);
-    if( rc==SQLITE_READONLY && p->writer.movedReadOnly ){
-      p->memoryOnly = 1;
-      rc = SQLITE_OK;
-    }
+  if( rc!=SQLITE_OK ){
+    return (rc&0xff)==SQLITE_BUSY ? SQLITE_OK : rc;
   }
-  for(i=0; rc==SQLITE_OK && !p->memoryOnly && i<nHash; i++){
+  rc = chunkStoreForceRefresh(&p->writer);
+  if( (rc==SQLITE_OK && p->writer.movedReadOnly) || csSourceIsReadOnlyRc(rc) ){
+    chunkStoreUnlock(&p->writer);
+    chunkStoreSourceCloseWriter(cs);
+    p->memoryOnly = 1;
+    return SQLITE_OK;
+  }
+  for(i=0; rc==SQLITE_OK && i<nHash; i++){
     int has = 0;
     if( !apData[i] ) continue;
     rc = chunkStoreHas(&p->writer, &aHash[i], &has);
@@ -467,11 +475,16 @@ static int csSourcePersistMany(
       if( rc==SQLITE_OK ) nPut++;
     }
   }
-  if( rc==SQLITE_OK && !p->memoryOnly && nPut>0 ){
+  if( rc==SQLITE_OK && nPut>0 ){
     rc = chunkStoreCommit(&p->writer);
   }
   if( rc!=SQLITE_OK ) chunkStoreRollback(&p->writer);
   chunkStoreUnlock(&p->writer);
+  if( csSourceIsReadOnlyRc(rc) ){
+    chunkStoreSourceCloseWriter(cs);
+    p->memoryOnly = 1;
+    return SQLITE_OK;
+  }
   return (rc&0xff)==SQLITE_BUSY ? SQLITE_OK : rc;
 }
 
@@ -499,6 +512,7 @@ int chunkStoreSourceGet(
   u8 **ppData,
   int *pnData
 ){
+  ProllyHash hash = *pHash;
   DoltliteChunkSourceState *p = cs->pChunkSource;
   doltlite_chunk_source *pSource;
   u8 *pData = 0;
@@ -508,16 +522,16 @@ int chunkStoreSourceGet(
   int sourceRc;
   int rc;
   if( !p ){
-    if( csHasOrigin(cs) ) return csSourceSetModeError(cs, pHash);
-    return csNoteMissingChunk(cs, pHash);
+    if( csHasOrigin(cs) ) return csSourceSetModeError(cs, &hash);
+    return csNoteMissingChunk(cs, &hash);
   }
   csSourceClearError(p);
-  rc = csSourceCacheGet(p, pHash, ppData, pnData);
+  rc = csSourceCacheGet(p, &hash, ppData, pnData);
   if( rc!=SQLITE_NOTFOUND ) return rc;
   if( p->writerOpen ){
-    rc = chunkStoreGet(&p->writer, pHash, ppData, pnData);
+    rc = chunkStoreGet(&p->writer, &hash, ppData, pnData);
     if( rc==SQLITE_OK ){
-      rc = csSourceCachePut(p, pHash, *ppData, *pnData);
+      rc = csSourceCachePut(p, &hash, *ppData, *pnData);
       if( rc!=SQLITE_OK ){
         sqlite3_free(*ppData);
         *ppData = 0;
@@ -530,35 +544,35 @@ int chunkStoreSourceGet(
   pSource = csSourceActive(p);
   if( !pSource ){
     if( csHasOrigin(cs) && !p->originEnabled ){
-      return csSourceSetModeError(cs, pHash);
+      return csSourceSetModeError(cs, &hash);
     }
-    return csNoteMissingChunk(cs, pHash);
+    return csNoteMissingChunk(cs, &hash);
   }
-  sourceRc = pSource->xGet(pSource->pCtx, pHash->data, &pData, &nData);
+  sourceRc = pSource->xGet(pSource->pCtx, hash.data, &pData, &nData);
   if( sourceRc==DOLTLITE_SOURCE_NOTFOUND ){
     sqlite3_free(pData);
     csSourceSetHashError(
-        p, SQLITE_NOTFOUND, "chunk source did not contain", pHash);
+        p, SQLITE_NOTFOUND, "chunk source did not contain", &hash);
     return SQLITE_NOTFOUND;
   }
   if( sourceRc!=DOLTLITE_SOURCE_OK || !pData || nData<0 ){
     sqlite3_free(pData);
     csSourceSetHashError(
-        p, SQLITE_IOERR_CHUNK_SOURCE, "chunk source I/O error for", pHash);
+        p, SQLITE_IOERR_CHUNK_SOURCE, "chunk source I/O error for", &hash);
     return SQLITE_IOERR_CHUNK_SOURCE;
   }
-  rc = chunkStoreVerifyChunk(pHash, &pData, &nData, 0);
+  rc = chunkStoreVerifyChunk(&hash, &pData, &nData, 0);
   if( rc!=SQLITE_OK ){
     csSourceSetHashError(
-        p, rc, "chunk source returned corrupt bytes for", pHash);
+        p, rc, "chunk source returned corrupt bytes for", &hash);
     return rc;
   }
   apData[0] = pData;
   anData[0] = nData;
   if( !csSourceGraphLockHeld(cs, p) ){
-    rc = csSourcePersistMany(cs, p, pHash, apData, anData, 1);
+    rc = csSourcePersistMany(cs, p, &hash, apData, anData, 1);
   }
-  if( rc==SQLITE_OK ) rc = csSourceCachePut(p, pHash, pData, nData);
+  if( rc==SQLITE_OK ) rc = csSourceCachePut(p, &hash, pData, nData);
   if( rc!=SQLITE_OK ){
     sqlite3_free(pData);
     return rc;

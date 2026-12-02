@@ -75,6 +75,8 @@ static int execSql(sqlite3 *db, const char *zSql){
   return rc;
 }
 
+static int runToError(sqlite3 *db, const char *zSql, char **pzErr);
+
 static int openDb(const char *zPath, int flags, sqlite3 **ppDb){
   int rc = sqlite3_open_v2(zPath, ppDb, flags, 0);
   if( *ppDb ){
@@ -720,19 +722,43 @@ static void testLocalGc(
 
   sourceResetCounters(pCtx);
   zSql = sqlite3_mprintf("VACUUM INTO %Q", zCopy);
+  {
+    char *zVacErr = 0;
+    rc = zSql ? runToError(db, zSql, &zVacErr) : SQLITE_NOMEM;
+    check("VACUUM INTO refuses incomplete partial store offline", rc!=SQLITE_OK);
+    check("VACUUM INTO offline error names missing source chunk",
+          zVacErr && strstr(zVacErr, "chunk source did not contain")!=0);
+    sqlite3_free(zVacErr);
+  }
+  removeStore(zCopy);
+
+  pCtx->mode = SOURCE_NORMAL;
+  sourceResetCounters(pCtx);
   rc = zSql ? execSql(db, zSql) : SQLITE_NOMEM;
-  check("VACUUM INTO copies partial store offline", rc==SQLITE_OK);
-  check("VACUUM INTO never requests source chunks",
-        pCtx->nGet==0 && pCtx->nGetMany==0 && pCtx->nRequest==0);
+  check("VACUUM INTO materializes partial store when source online", rc==SQLITE_OK);
+  check("VACUUM INTO fetches missing source chunks when materializing",
+        pCtx->nGet>0 || pCtx->nGetMany>0);
   if( rc!=SQLITE_OK ) goto local_gc_done;
   sqlite3_close(db);
   db = 0;
   rc = openDb(zCopy, SQLITE_OPEN_READWRITE, &db);
-  if( rc==SQLITE_OK ) rc = doltlite_set_chunk_source(db, "main", pApi);
+  check("reopen materialized VACUUM INTO copy without chunk source",
+        rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    char *zCheck = 0;
+    rc = queryText(db, "PRAGMA integrity_check", &zCheck);
+    check("materialized VACUUM INTO copy passes integrity_check",
+          rc==SQLITE_OK && zCheck && strcmp(zCheck, "ok")==0);
+    sqlite3_free(zCheck);
+  }
   if( rc==SQLITE_OK ) rc = getDbChunk(db, &cachedRoot, &pData, &nData);
-  check("compacted copy keeps cached descendant offline", rc==SQLITE_OK && nData>0);
-  check("reading compacted copy needs no source callbacks",
-        pCtx->nGet==0 && pCtx->nGetMany==0 && pCtx->nRequest==0);
+  check("materialized VACUUM INTO copy keeps cached descendant standalone",
+        rc==SQLITE_OK && nData>0);
+  if( rc==SQLITE_OK ){
+    rc = queryInt64(db, "SELECT sum(id) FROM local_work", &value);
+    check("materialized VACUUM INTO copy keeps local work standalone",
+          rc==SQLITE_OK && value==85);
+  }
 
 local_gc_done:
   sqlite3_free(zSql);
@@ -3501,6 +3527,790 @@ rev_done:
   removeStore(zOrigin);
 }
 
+/* Issue #6137: csSourceOpenWriter must not call chunkStoreLockAndRefresh(cs)
+** inside chunkStoreGet/PrefetchMany while callers hold pointers into
+** cs->refs.aBranches or cs->refs.aTags. */
+static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
+  sqlite3 *orig = 0, *other = 0, *c1 = 0, *c2 = 0;
+  char zOrig[192], zOther[192], zLazy[192], zUri[256];
+  char *zSql = 0;
+  char *zErr = 0;
+  int rc;
+
+  snprintf(zOrig, sizeof(zOrig), "%s_6137_orig.db", zPrefix);
+  snprintf(zOther, sizeof(zOther), "%s_6137_other.db", zPrefix);
+  snprintf(zLazy, sizeof(zLazy), "%s_6137_lazy.db", zPrefix);
+  removeStore(zOrig);
+  removeStore(zOther);
+  removeStore(zLazy);
+
+  /* Build a 1-commit origin with multiple tags and a push destination. */
+  rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
+  if( rc==SQLITE_OK ){
+    rc = execSql(orig,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t VALUES(1,'a'),(2,'b');"
+        "SELECT dolt_commit('-Am','c1');"
+        "SELECT dolt_tag('tag1');"
+        "SELECT dolt_tag('tag2');"
+        "SELECT dolt_tag('tag3');");
+  }
+  if( rc==SQLITE_OK ){
+    rc = openDb(zOther, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &other);
+  }
+  if( rc==SQLITE_OK ){
+    rc = execSql(other,
+        "CREATE TABLE seed(id INTEGER PRIMARY KEY);"
+        "SELECT dolt_commit('-Am','seed');");
+  }
+  sqlite3_close(other);
+  other = 0;
+  check("6137 setup origin and push target", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6137;
+
+  /* 1) dolt_clone() on occupied 1-commit lazy DB after peer ref update. */
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zLazy);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &c1);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(c1, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  sqlite3_close(c1);
+  c1 = 0;
+  check("6137 create lazy clone", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6137;
+
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c1);
+  if( rc==SQLITE_OK ){
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c2);
+  }
+  if( rc==SQLITE_OK ){
+    /* Peer commits a ref update while c1 has writerOpen==0. */
+    zSql = sqlite3_mprintf("SELECT dolt_remote('add','other','file://%s');", zOther);
+    rc = zSql ? execSql(c2, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  check("6137 peer commits ref update before c1 first hydration", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6137;
+
+  /* Occupied clone target check passes &aBr[0].commitHash to chunkStoreGet. */
+  zSql = sqlite3_mprintf("SELECT dolt_clone('file://%s');", zOrig);
+  rc = zSql ? runToError(c1, zSql, &zErr) : SQLITE_NOMEM;
+  sqlite3_free(zSql);
+  zSql = 0;
+  check("6137 dolt_clone on occupied lazy DB rejects cleanly without UAF",
+        rc!=SQLITE_OK);
+  sqlite3_free(zErr);
+  zErr = 0;
+  sqlite3_close(c1);
+  c1 = 0;
+  sqlite3_close(c2);
+  c2 = 0;
+
+  /* 2) dolt_push('other', '--tags') after peer ref update before first hydration. */
+  removeStore(zLazy);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &c1);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf(
+        "SELECT dolt_clone('--lazy','file://%s');"
+        "SELECT dolt_remote('add','other','file://%s');", zOrig, zOther);
+    rc = zSql ? execSql(c1, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  sqlite3_close(c1);
+  c1 = 0;
+  if( rc==SQLITE_OK ){
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c1);
+  }
+  if( rc==SQLITE_OK ){
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c2);
+  }
+  if( rc==SQLITE_OK ){
+    rc = execSql(c2, "SELECT dolt_remote('add','peer_r','file:///unused');");
+  }
+  if( rc==SQLITE_OK ){
+    rc = execSql(c1, "SELECT dolt_push('other','--tags');");
+  }
+  check("6137 dolt_push --tags after peer ref update succeeds without UAF",
+        rc==SQLITE_OK);
+  sqlite3_close(c1);
+  c1 = 0;
+  sqlite3_close(c2);
+  c2 = 0;
+
+  /* 3) dolt_fetch('origin') with multiple remote tags after peer ref update. */
+  if( rc==SQLITE_OK ){
+    rc = execSql(orig,
+        "INSERT INTO t VALUES(3,'c');"
+        "SELECT dolt_commit('-Am','c2');"
+        "SELECT dolt_tag('tag4');"
+        "SELECT dolt_tag('tag5');");
+  }
+  removeStore(zLazy);
+  if( rc==SQLITE_OK ){
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &c1);
+  }
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(c1, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  sqlite3_close(c1);
+  c1 = 0;
+  if( rc==SQLITE_OK ){
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c1);
+  }
+  if( rc==SQLITE_OK ){
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c2);
+  }
+  if( rc==SQLITE_OK ){
+    rc = execSql(c2, "SELECT dolt_remote('add','peer_r2','file:///unused');");
+  }
+  if( rc==SQLITE_OK ){
+    rc = execSql(c1, "SELECT dolt_fetch('origin');");
+  }
+  check("6137 dolt_fetch with multiple tags after peer ref update succeeds without UAF",
+        rc==SQLITE_OK);
+
+done_6137:
+  sqlite3_free(zSql);
+  sqlite3_free(zErr);
+  if( c1 ) sqlite3_close(c1);
+  if( c2 ) sqlite3_close(c2);
+  if( other ) sqlite3_close(other);
+  if( orig ) sqlite3_close(orig);
+  removeStore(zOrig);
+  removeStore(zOther);
+  removeStore(zLazy);
+}
+
+static int backupDbToFile(sqlite3 *pSrc, const char *zDestPath){
+  sqlite3 *pDest = 0;
+  sqlite3_backup *pBak = 0;
+  int rc;
+  removeStore(zDestPath);
+  rc = openDb(zDestPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &pDest);
+  if( rc!=SQLITE_OK ) return rc;
+  pBak = sqlite3_backup_init(pDest, "main", pSrc, "main");
+  if( !pBak ){
+    rc = sqlite3_errcode(pDest);
+    sqlite3_close(pDest);
+    return rc ? rc : SQLITE_ERROR;
+  }
+  rc = sqlite3_backup_step(pBak, -1);
+  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+  {
+    int rcFin = sqlite3_backup_finish(pBak);
+    if( rc==SQLITE_OK ) rc = rcFin;
+  }
+  sqlite3_close(pDest);
+  return rc;
+}
+
+static void checkStandaloneExport(
+  const char *zLabel,
+  const char *zPath,
+  sqlite3_int64 expectT1,
+  sqlite3_int64 expectT2
+){
+  sqlite3 *db = 0;
+  char *zCheck = 0;
+  sqlite3_int64 v1 = -1, v2 = -1, nLog = -1;
+  char zMsg[192];
+  int rc = openDb(zPath, SQLITE_OPEN_READWRITE, &db);
+  snprintf(zMsg, sizeof(zMsg), "%s: open standalone", zLabel);
+  check(zMsg, rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done;
+  rc = queryText(db, "PRAGMA integrity_check", &zCheck);
+  snprintf(zMsg, sizeof(zMsg), "%s: integrity_check ok", zLabel);
+  check(zMsg, rc==SQLITE_OK && zCheck && strcmp(zCheck, "ok")==0);
+  rc = queryInt64(db, "SELECT count(*) FROM t1", &v1);
+  snprintf(zMsg, sizeof(zMsg), "%s: t1 complete", zLabel);
+  check(zMsg, rc==SQLITE_OK && v1==expectT1);
+  rc = queryInt64(db, "SELECT count(*) FROM t2", &v2);
+  snprintf(zMsg, sizeof(zMsg), "%s: t2 complete", zLabel);
+  check(zMsg, rc==SQLITE_OK && v2==expectT2);
+  rc = queryInt64(db, "SELECT count(*) FROM dolt_log", &nLog);
+  snprintf(zMsg, sizeof(zMsg), "%s: dolt_log complete", zLabel);
+  check(zMsg, rc==SQLITE_OK && nLog>=2);
+done:
+  sqlite3_free(zCheck);
+  if( db ) sqlite3_close(db);
+}
+
+static void checkSerializedExport(
+  const char *zLabel,
+  unsigned char *pImg,
+  sqlite3_int64 nImg,
+  sqlite3_int64 expectT1,
+  sqlite3_int64 expectT2
+){
+  sqlite3 *db = 0;
+  char *zCheck = 0;
+  sqlite3_int64 v1 = -1, v2 = -1;
+  char zMsg[192];
+  int rc;
+  snprintf(zMsg, sizeof(zMsg), "%s: serialize returned bytes", zLabel);
+  check(zMsg, pImg!=0 && nImg>0);
+  if( !pImg || nImg<=0 ) return;
+  rc = openDb(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_deserialize(db, "main", pImg, nImg, nImg,
+                             SQLITE_DESERIALIZE_FREEONCLOSE
+                           | SQLITE_DESERIALIZE_RESIZEABLE);
+    if( rc==SQLITE_OK ) pImg = 0;
+  }
+  snprintf(zMsg, sizeof(zMsg), "%s: deserialize ok", zLabel);
+  check(zMsg, rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    rc = queryText(db, "PRAGMA integrity_check", &zCheck);
+    snprintf(zMsg, sizeof(zMsg), "%s: integrity_check ok", zLabel);
+    check(zMsg, rc==SQLITE_OK && zCheck && strcmp(zCheck, "ok")==0);
+    rc = queryInt64(db, "SELECT count(*) FROM t1", &v1);
+    snprintf(zMsg, sizeof(zMsg), "%s: t1 complete", zLabel);
+    check(zMsg, rc==SQLITE_OK && v1==expectT1);
+    rc = queryInt64(db, "SELECT count(*) FROM t2", &v2);
+    snprintf(zMsg, sizeof(zMsg), "%s: t2 complete", zLabel);
+    check(zMsg, rc==SQLITE_OK && v2==expectT2);
+  }
+  sqlite3_free(pImg);
+  sqlite3_free(zCheck);
+  if( db ) sqlite3_close(db);
+}
+
+/* Issue #6145: sqlite3_backup, sqlite3_serialize, and VACUUM INTO on a lazy
+** clone must materialize all reachable chunks (including memory-only cache
+** and un-hydrated tables) or fail cleanly when hydration is unavailable. */
+static void testLazyExportMaterialization(const char *zPrefix){
+  sqlite3 *orig = 0, *lazy = 0;
+  char zOrig[192], zOrigAway[208], zLazy[192], zLazyRo[192];
+  char zBakOut[192], zVacOut[192], zRoBakOut[192], zRoVacOut[192];
+  char zMemBakOut[192], zNoLazyBak[192], zNoLazyVac[192];
+  char zOffBak[192], zOffVac[192];
+  char zUri[256];
+  char *zSql = 0;
+  char *zErr = 0;
+  unsigned char *pImg = 0;
+  sqlite3_int64 nImg = 0, cnt = 0;
+  struct stat stBefore, stAfter;
+  int rc;
+
+  snprintf(zOrig, sizeof(zOrig), "%s_6145_orig.db", zPrefix);
+  snprintf(zOrigAway, sizeof(zOrigAway), "%s_6145_orig.db.away", zPrefix);
+  snprintf(zLazy, sizeof(zLazy), "%s_6145_lazy.db", zPrefix);
+  snprintf(zLazyRo, sizeof(zLazyRo), "%s_6145_lazy_ro.db", zPrefix);
+  snprintf(zBakOut, sizeof(zBakOut), "%s_6145_bak.db", zPrefix);
+  snprintf(zVacOut, sizeof(zVacOut), "%s_6145_vac.db", zPrefix);
+  snprintf(zRoBakOut, sizeof(zRoBakOut), "%s_6145_ro_bak.db", zPrefix);
+  snprintf(zRoVacOut, sizeof(zRoVacOut), "%s_6145_ro_vac.db", zPrefix);
+  snprintf(zMemBakOut, sizeof(zMemBakOut), "%s_6145_mem_bak.db", zPrefix);
+  snprintf(zNoLazyBak, sizeof(zNoLazyBak), "%s_6145_nolazy_bak.db", zPrefix);
+  snprintf(zNoLazyVac, sizeof(zNoLazyVac), "%s_6145_nolazy_vac.db", zPrefix);
+  snprintf(zOffBak, sizeof(zOffBak), "%s_6145_off_bak.db", zPrefix);
+  snprintf(zOffVac, sizeof(zOffVac), "%s_6145_off_vac.db", zPrefix);
+  removeStore(zOrig);
+  removeStore(zOrigAway);
+  removeStore(zLazy);
+  removeStore(zLazyRo);
+  removeStore(zBakOut);
+  removeStore(zVacOut);
+  removeStore(zRoBakOut);
+  removeStore(zRoVacOut);
+  removeStore(zMemBakOut);
+  removeStore(zNoLazyBak);
+  removeStore(zNoLazyVac);
+  removeStore(zOffBak);
+  removeStore(zOffVac);
+
+  rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
+  if( rc==SQLITE_OK ){
+    rc = execSql(orig,
+        "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);"
+        "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t1 VALUES(1,'a'),(2,'b'),(3,'c');"
+        "SELECT dolt_commit('-Am','c1');"
+        "SELECT dolt_tag('v1');"
+        "INSERT INTO t2 VALUES(10,'x'),(20,'y'),(30,'z'),(40,'w');"
+        "SELECT dolt_commit('-Am','c2');");
+  }
+  sqlite3_close(orig);
+  orig = 0;
+  check("6145 setup origin with t1 and t2", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6145;
+
+  /* 1) RW lazy clone: read t1 only, then export via backup, serialize, VACUUM INTO. */
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zLazy);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t1", &cnt);
+  check("6145 rw lazy read t1 only", rc==SQLITE_OK && cnt==3);
+  if( rc!=SQLITE_OK ) goto done_6145;
+
+  rc = backupDbToFile(lazy, zBakOut);
+  check("6145 rw lazy sqlite3_backup succeeds", rc==SQLITE_OK);
+  pImg = sqlite3_serialize(lazy, "main", &nImg, 0);
+  checkSerializedExport("6145 rw lazy serialize", pImg, nImg, 3, 4);
+  pImg = 0;
+  zSql = sqlite3_mprintf("VACUUM INTO %Q", zVacOut);
+  rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+  sqlite3_free(zSql);
+  zSql = 0;
+  check("6145 rw lazy VACUUM INTO succeeds", rc==SQLITE_OK);
+  sqlite3_close(lazy);
+  lazy = 0;
+
+  /* 2) mode=ro lazy clone (memoryOnly): read t1 only, export via all three. */
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zLazyRo);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  sqlite3_close(lazy);
+  lazy = 0;
+  check("6145 create lazy clone for mode=ro export", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6145;
+  rc = stat(zLazyRo, &stBefore);
+  check("6145 stat lazy_ro before exports", rc==0);
+
+  snprintf(zUri, sizeof(zUri), "file:%s?mode=ro&lazy_origin=1", zLazyRo);
+  rc = openDb(zUri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t1", &cnt);
+  check("6145 mode=ro lazy read t1 only", rc==SQLITE_OK && cnt==3);
+  if( rc==SQLITE_OK ){
+    rc = backupDbToFile(lazy, zRoBakOut);
+    check("6145 mode=ro lazy sqlite3_backup succeeds", rc==SQLITE_OK);
+    pImg = sqlite3_serialize(lazy, "main", &nImg, 0);
+    checkSerializedExport("6145 mode=ro lazy serialize", pImg, nImg, 3, 4);
+    pImg = 0;
+    zSql = sqlite3_mprintf("VACUUM INTO %Q", zRoVacOut);
+    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+    check("6145 mode=ro lazy VACUUM INTO succeeds", rc==SQLITE_OK);
+  }
+  sqlite3_close(lazy);
+  lazy = 0;
+  rc = stat(zLazyRo, &stAfter);
+  check("6145 mode=ro lazy file untouched by exports",
+        rc==0 && stBefore.st_size==stAfter.st_size);
+
+  /* 3) :memory: lazy clone: read t1 only, export via backup and serialize. */
+  snprintf(zUri, sizeof(zUri), "file:mem6145_%ld?mode=memory&lazy_origin=1",
+           (long)getpid());
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t1", &cnt);
+  check("6145 :memory: lazy read t1 only", rc==SQLITE_OK && cnt==3);
+  if( rc==SQLITE_OK ){
+    rc = backupDbToFile(lazy, zMemBakOut);
+    check("6145 :memory: lazy sqlite3_backup succeeds", rc==SQLITE_OK);
+    pImg = sqlite3_serialize(lazy, "main", &nImg, 0);
+    checkSerializedExport("6145 :memory: lazy serialize", pImg, nImg, 3, 4);
+    pImg = 0;
+  }
+  sqlite3_close(lazy);
+  lazy = 0;
+
+  /* 4) Active write txn on lazy clone: serialize captures dirty t1 AND un-hydrated t2. */
+  removeStore(zLazy);
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zLazy);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  if( rc==SQLITE_OK ){
+    rc = execSql(lazy, "BEGIN; INSERT INTO t1 VALUES(999,'dirty');");
+  }
+  check("6145 open dirty write txn on un-hydrated lazy clone", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    pImg = sqlite3_serialize(lazy, "main", &nImg, 0);
+    checkSerializedExport("6145 dirty write txn lazy serialize", pImg, nImg, 4, 4);
+    pImg = 0;
+    (void)execSql(lazy, "ROLLBACK;");
+  }
+  sqlite3_close(lazy);
+  lazy = 0;
+
+  /* Move origin offline so standalone verification proves zero origin dependency. */
+  rc = rename(zOrig, zOrigAway);
+  check("6145 move origin offline for standalone verification", rc==0);
+  if( rc==0 ){
+    checkStandaloneExport("6145 rw backup", zBakOut, 3, 4);
+    checkStandaloneExport("6145 rw vacuum into", zVacOut, 3, 4);
+    checkStandaloneExport("6145 mode=ro backup", zRoBakOut, 3, 4);
+    checkStandaloneExport("6145 mode=ro vacuum into", zRoVacOut, 3, 4);
+    checkStandaloneExport("6145 :memory: backup", zMemBakOut, 3, 4);
+
+    /* 5) Offline origin with lazy_origin=1 must fail all three exports cleanly. */
+    snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zLazyRo);
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &lazy);
+    if( rc==SQLITE_OK ){
+      rc = backupDbToFile(lazy, zOffBak);
+      check("6145 offline origin sqlite3_backup fails cleanly", rc!=SQLITE_OK);
+      pImg = sqlite3_serialize(lazy, "main", &nImg, 0);
+      check("6145 offline origin sqlite3_serialize fails cleanly", pImg==0);
+      sqlite3_free(pImg);
+      pImg = 0;
+      zSql = sqlite3_mprintf("VACUUM INTO %Q", zOffVac);
+      rc = zSql ? runToError(lazy, zSql, &zErr) : SQLITE_NOMEM;
+      sqlite3_free(zSql);
+      zSql = 0;
+      check("6145 offline origin VACUUM INTO fails cleanly", rc!=SQLITE_OK);
+      sqlite3_free(zErr);
+      zErr = 0;
+    }
+    sqlite3_close(lazy);
+    lazy = 0;
+    (void)rename(zOrigAway, zOrig);
+  }
+
+  /* 6) Lazy clone opened WITHOUT lazy_origin=1 must fail all three exports cleanly. */
+  rc = openDb(zLazyRo, SQLITE_OPEN_READWRITE, &lazy);
+  if( rc==SQLITE_OK ){
+    rc = backupDbToFile(lazy, zNoLazyBak);
+    check("6145 no lazy_origin sqlite3_backup fails cleanly", rc!=SQLITE_OK);
+    pImg = sqlite3_serialize(lazy, "main", &nImg, 0);
+    check("6145 no lazy_origin sqlite3_serialize fails cleanly", pImg==0);
+    sqlite3_free(pImg);
+    pImg = 0;
+    zSql = sqlite3_mprintf("VACUUM INTO %Q", zNoLazyVac);
+    rc = zSql ? runToError(lazy, zSql, &zErr) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+    check("6145 no lazy_origin VACUUM INTO fails cleanly", rc!=SQLITE_OK);
+    check("6145 no lazy_origin VACUUM INTO error mentions lazy_origin=1",
+          zErr && strstr(zErr, "lazy_origin=1")!=0);
+    sqlite3_free(zErr);
+    zErr = 0;
+  }
+
+done_6145:
+  sqlite3_free(zSql);
+  sqlite3_free(zErr);
+  sqlite3_free(pImg);
+  if( lazy ) sqlite3_close(lazy);
+  if( orig ) sqlite3_close(orig);
+  removeStore(zOrig);
+  removeStore(zOrigAway);
+  removeStore(zLazy);
+  removeStore(zLazyRo);
+  removeStore(zBakOut);
+  removeStore(zVacOut);
+  removeStore(zRoBakOut);
+  removeStore(zRoVacOut);
+  removeStore(zMemBakOut);
+  removeStore(zNoLazyBak);
+  removeStore(zNoLazyVac);
+  removeStore(zOffBak);
+  removeStore(zOffVac);
+}
+
+/* Issue #6159: concurrent dolt_gc() or VACUUM on an un-hydrated lazy clone
+** must not wedge peer connections into permanent movedReadOnly=1. */
+static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
+  sqlite3 *orig = 0, *cA = 0, *cB = 0;
+  char zOrig[192], zLazy[192], zUri[256];
+  char *zSql = 0;
+  sqlite3_int64 cnt = 0;
+  int rc;
+
+  snprintf(zOrig, sizeof(zOrig), "%s_6159_orig.db", zPrefix);
+  snprintf(zLazy, sizeof(zLazy), "%s_6159_lazy.db", zPrefix);
+  removeStore(zOrig);
+  removeStore(zLazy);
+
+  rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
+  if( rc==SQLITE_OK ){
+    rc = execSql(orig,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t VALUES(1,'one'),(2,'two');"
+        "SELECT dolt_commit('-Am','c1');");
+  }
+  sqlite3_close(orig);
+  orig = 0;
+  check("6159 setup origin", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6159;
+
+  /* 1) Concurrent dolt_gc() by conn A; conn B has not hydrated C1. */
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zLazy);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &cA);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(cA, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  if( rc==SQLITE_OK ){
+    rc = openDb(zLazy, SQLITE_OPEN_READWRITE, &cB);
+  }
+  if( rc==SQLITE_OK ){
+    ProllyHash tip;
+    int has = 1;
+    rc = chunkStoreFindBranch(doltliteGetChunkStore(cB), "main", &tip);
+    if( rc==SQLITE_OK ){
+      rc = chunkStoreHas(doltliteGetChunkStore(cB), &tip, &has);
+    }
+    check("6159 peer B opens un-hydrated lazy clone (branch tip absent)",
+          rc==SQLITE_OK && !has);
+  }
+  if( rc==SQLITE_OK ) rc = execSql(cA, "SELECT dolt_gc();");
+  check("6159 conn A runs dolt_gc() on un-hydrated lazy clone", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    /* Verify cB's store lock+refresh adopts the GC'd inode (not movedReadOnly). */
+    ChunkStore *pCsB = doltliteGetChunkStore(cB);
+    rc = chunkStoreLockAndRefresh(pCsB);
+    check("6159 peer B lock+refresh after conn A dolt_gc() not movedReadOnly",
+          rc==SQLITE_OK && !pCsB->movedReadOnly);
+    if( rc==SQLITE_OK ) chunkStoreUnlock(pCsB);
+  }
+  sqlite3_close(cB);
+  cB = 0;
+
+  /* 2) Concurrent VACUUM by conn A; peer B (un-hydrated before VACUUM)
+  ** adopts the vacuumed inode and can enable lazy_origin and write. */
+  {
+    char zLazy2[192], zUri2[256];
+    sqlite3 *cA2 = 0, *cB2 = 0;
+    snprintf(zLazy2, sizeof(zLazy2), "%s_6159_lazy2.db", zPrefix);
+    snprintf(zUri2, sizeof(zUri2), "file:%s?lazy_origin=1", zLazy2);
+    removeStore(zLazy2);
+    rc = openDb(zUri2, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &cA2);
+    if( rc==SQLITE_OK ){
+      zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+      rc = zSql ? execSql(cA2, zSql) : SQLITE_NOMEM;
+      sqlite3_free(zSql);
+      zSql = 0;
+    }
+    if( rc==SQLITE_OK ) rc = openDb(zLazy2, SQLITE_OPEN_READWRITE, &cB2);
+    if( rc==SQLITE_OK ){
+      ProllyHash tip;
+      int has = 1;
+      rc = chunkStoreFindBranch(doltliteGetChunkStore(cB2), "main", &tip);
+      if( rc==SQLITE_OK ){
+        rc = chunkStoreHas(doltliteGetChunkStore(cB2), &tip, &has);
+      }
+      check("6159 peer B2 has un-hydrated tip before VACUUM",
+            rc==SQLITE_OK && !has);
+    }
+    if( rc==SQLITE_OK ) rc = execSql(cA2, "VACUUM;");
+    check("6159 conn A2 runs VACUUM on un-hydrated lazy clone", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      ChunkStore *pCsB2 = doltliteGetChunkStore(cB2);
+      rc = chunkStoreLockAndRefresh(pCsB2);
+      check("6159 peer B2 lock+refresh after conn A2 VACUUM not movedReadOnly",
+            rc==SQLITE_OK && !pCsB2->movedReadOnly);
+      if( rc==SQLITE_OK ) chunkStoreUnlock(pCsB2);
+    }
+    if( rc==SQLITE_OK ){
+      int changed = 0;
+      rc = doltliteOriginSourceEnable(doltliteGetChunkStore(cB2), cB2, &changed);
+    }
+    if( rc==SQLITE_OK ){
+      rc = execSql(cB2, "SELECT dolt_remote('add','peer_r','file:///unused');");
+    }
+    check("6159 peer B2 dolt_remote write after conn A2 VACUUM succeeds",
+          rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      rc = execSql(cB2,
+          "INSERT INTO t VALUES(3,'three');"
+          "SELECT dolt_commit('-Am','peer write after vacuum');");
+    }
+    check("6159 peer B2 INSERT+commit after conn A2 VACUUM succeeds", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ) rc = queryInt64(cA2, "SELECT count(*) FROM t", &cnt);
+    check("6159 conn A2 sees peer B2 commit after VACUUM", rc==SQLITE_OK && cnt==3);
+    if( cB2 ) sqlite3_close(cB2);
+    if( cA2 ) sqlite3_close(cA2);
+    removeStore(zLazy2);
+  }
+
+done_6159:
+  sqlite3_free(zSql);
+  if( cB ) sqlite3_close(cB);
+  if( cA ) sqlite3_close(cA);
+  if( orig ) sqlite3_close(orig);
+  removeStore(zOrig);
+  removeStore(zLazy);
+}
+
+/* Issue #6160: csSourceOpenWriter must fall back to memoryOnly in a read-only
+** directory and respect PRAGMA query_only=1. */
+static void testLazyReadOnlyDirAndQueryOnly(const char *zPrefix){
+  sqlite3 *orig = 0, *lazy = 0;
+  char zOrig[192], zRoDir[192], zRoLazy[224], zQoLazy[192], zUri[280];
+  char *zSql = 0;
+  sqlite3_int64 cnt = 0;
+  struct stat st1, st2, st3;
+  int rc;
+
+  snprintf(zOrig, sizeof(zOrig), "%s_6160_orig.db", zPrefix);
+  snprintf(zRoDir, sizeof(zRoDir), "%s_6160_rodir", zPrefix);
+  snprintf(zRoLazy, sizeof(zRoLazy), "%s/lazy.db", zRoDir);
+  snprintf(zQoLazy, sizeof(zQoLazy), "%s_6160_qo.db", zPrefix);
+  chmod(zRoDir, 0755);
+  removeStore(zRoLazy);
+  rmdir(zRoDir);
+  removeStore(zOrig);
+  removeStore(zQoLazy);
+
+  rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
+  if( rc==SQLITE_OK ){
+    rc = execSql(orig,
+        "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);"
+        "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);"
+        "CREATE TABLE t3(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t1 VALUES(1,'a'),(2,'b');"
+        "INSERT INTO t2 VALUES(10,'x'),(20,'y'),(30,'z');"
+        "INSERT INTO t3 VALUES(100,'p'),(200,'q'),(300,'r'),(400,'s');"
+        "SELECT dolt_commit('-Am','init');");
+  }
+  sqlite3_close(orig);
+  orig = 0;
+  check("6160 setup origin", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6160;
+
+  /* 1) Writable lazy.db (0644) inside a 0555 read-only directory. */
+  rc = mkdir(zRoDir, 0755);
+  check("6160 mkdir rodir", rc==0);
+  if( rc==0 ){
+    snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zRoLazy);
+    rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
+    if( rc==SQLITE_OK ){
+      zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+      rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+      sqlite3_free(zSql);
+      zSql = 0;
+    }
+    sqlite3_close(lazy);
+    lazy = 0;
+    check("6160 create lazy.db inside rodir", rc==SQLITE_OK);
+    if( rc==SQLITE_OK && geteuid()!=0 ){
+      (void)chmod(zRoLazy, 0644);
+      rc = chmod(zRoDir, 0555);
+      check("6160 chmod rodir 0555", rc==0);
+      if( rc==0 ){
+        rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &lazy);
+        if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t1", &cnt);
+        check("6160 SELECT t1 succeeds in 0555 dir via memoryOnly fallback",
+              rc==SQLITE_OK && cnt==2);
+        if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t2", &cnt);
+        check("6160 SELECT t2 succeeds in 0555 dir via memoryOnly fallback",
+              rc==SQLITE_OK && cnt==3);
+        sqlite3_close(lazy);
+        lazy = 0;
+        (void)chmod(zRoDir, 0755);
+      }
+    }
+  }
+
+  /* 2) PRAGMA query_only=1 before first hydration must not persist t1 to disk. */
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zQoLazy);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ){
+    zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    sqlite3_free(zSql);
+    zSql = 0;
+  }
+  sqlite3_close(lazy);
+  lazy = 0;
+  check("6160 create lazy clone for query_only test", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_6160;
+
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ) rc = execSql(lazy, "PRAGMA query_only = 1;");
+  check("6160 set PRAGMA query_only=1 before SELECT", rc==SQLITE_OK);
+  rc = stat(zQoLazy, &st1);
+  check("6160 stat after PRAGMA query_only=1", rc==0);
+  if( rc==0 ) rc = queryInt64(lazy, "SELECT count(*) FROM t1", &cnt);
+  check("6160 SELECT t1 under PRAGMA query_only=1 succeeds",
+        rc==SQLITE_OK && cnt==2);
+  rc = stat(zQoLazy, &st2);
+  check("6160 PRAGMA query_only=1 does not grow file during SELECT t1",
+        rc==0 && st1.st_size==st2.st_size);
+  sqlite3_close(lazy);
+  lazy = 0;
+  {
+    sqlite3 *checkDb = 0;
+    char *zQoErr = 0;
+    rc = openDb(zQoLazy, SQLITE_OPEN_READWRITE, &checkDb);
+    if( rc==SQLITE_OK ){
+      rc = runToError(checkDb, "SELECT count(*) FROM t1", &zQoErr);
+    }
+    check("6160 t1 was NOT persisted to disk under PRAGMA query_only=1",
+          rc!=SQLITE_OK && zQoErr && strstr(zQoErr, "lazy_origin=1")!=0);
+    sqlite3_free(zQoErr);
+    if( checkDb ) sqlite3_close(checkDb);
+  }
+
+  /* 3) PRAGMA query_only=1 AFTER writer is already open must also not persist
+  ** t2 to disk, and turning PRAGMA query_only=0 resumes persisting t3. */
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &lazy);
+  if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t1", &cnt);
+  check("6160 hydrate t1 normally (opens writer)", rc==SQLITE_OK && cnt==2);
+  if( rc==SQLITE_OK ) rc = execSql(lazy, "PRAGMA query_only = 1;");
+  if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t2", &cnt);
+  check("6160 SELECT t2 under PRAGMA query_only=1 after writer open succeeds",
+        rc==SQLITE_OK && cnt==3);
+  if( rc==SQLITE_OK ) rc = execSql(lazy, "PRAGMA query_only = 0;");
+  if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t3", &cnt);
+  check("6160 SELECT t3 after PRAGMA query_only=0 succeeds",
+        rc==SQLITE_OK && cnt==4);
+  sqlite3_close(lazy);
+  lazy = 0;
+  {
+    sqlite3 *checkDb = 0;
+    char *zQoErr = 0;
+    rc = openDb(zQoLazy, SQLITE_OPEN_READWRITE, &checkDb);
+    check("6160 reopen without lazy_origin=1 to verify disk persistence",
+          rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      rc = queryInt64(checkDb, "SELECT count(*) FROM t1", &cnt);
+      check("6160 t1 IS persisted to disk", rc==SQLITE_OK && cnt==2);
+      rc = runToError(checkDb, "SELECT count(*) FROM t2", &zQoErr);
+      check("6160 t2 was NOT persisted to disk while PRAGMA query_only=1",
+            rc!=SQLITE_OK && zQoErr && strstr(zQoErr, "lazy_origin=1")!=0);
+      sqlite3_free(zQoErr);
+      zQoErr = 0;
+      rc = queryInt64(checkDb, "SELECT count(*) FROM t3", &cnt);
+      check("6160 t3 IS persisted to disk after PRAGMA query_only=0",
+            rc==SQLITE_OK && cnt==4);
+    }
+    if( checkDb ) sqlite3_close(checkDb);
+  }
+  (void)st3;
+
+done_6160:
+  sqlite3_free(zSql);
+  if( lazy ) sqlite3_close(lazy);
+  if( orig ) sqlite3_close(orig);
+  chmod(zRoDir, 0755);
+  removeStore(zRoLazy);
+  rmdir(zRoDir);
+  removeStore(zOrig);
+  removeStore(zQoLazy);
+}
+
 int main(void){
   sqlite3 *sourceDb = 0;
   SourceCtx source;
@@ -3633,6 +4443,10 @@ int main(void){
   testRegistrationRefreshesPeerAdvance(zSource, sourceDb, &source, &api);
   testCatalogMissSurfaces(zPrefix, zSource, sourceDb, &source, &api);
   testLazyRevisionOpens(zPrefix);
+  testLazyHydrationPeerRefreshNoUaf(zPrefix);
+  testLazyExportMaterialization(zPrefix);
+  testLazyConcurrentGcPeerNotWedged(zPrefix);
+  testLazyReadOnlyDirAndQueryOnly(zPrefix);
 
 test_done:
   sourceClose(&source);

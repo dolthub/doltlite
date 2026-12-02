@@ -3,6 +3,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "chunk_store_int.h"
+#include "prolly_chunk_walk.h"
 #include "../ext/blake3/blake3.h"
 #include <sys/stat.h>
 
@@ -1918,6 +1919,15 @@ int csStoreHasAnyBranchTipOrAncestor(
       return SQLITE_OK;
     }
   }
+  if( pSrcRefsHash && !prollyHashIsEmpty(pSrcRefsHash) ){
+    int has = 0;
+    rc = chunkStoreHas(pCand, pSrcRefsHash, &has);
+    if( rc!=SQLITE_OK ) return rc;
+    if( has ){
+      *pHas = 1;
+      return SQLITE_OK;
+    }
+  }
 
   if( !pSrc || !pSrcRefsHash || pSrc->notADatabase || pSrc->corruptMidStream
    || !pSrc->file.pFile ){
@@ -2564,6 +2574,154 @@ static int csCopyEntries(
   return SQLITE_OK;
 }
 
+typedef struct CsCopyWalkCtx CsCopyWalkCtx;
+struct CsCopyWalkCtx {
+  ProllyHash *aVisited;
+  int *aHT;
+  int nVisited;
+  int nAlloc;
+  int nHT;
+};
+
+static int csCopyVisitedAdd(CsCopyWalkCtx *p, const ProllyHash *pHash){
+  u32 mask, slot;
+  if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  if( p->nHT > 0 ){
+    mask = (u32)(p->nHT - 1);
+    slot = CS_READ_U32(pHash->data) & mask;
+    while( p->aHT[slot] >= 0 ){
+      if( prollyHashCompare(&p->aVisited[p->aHT[slot]], pHash)==0 ){
+        return SQLITE_OK;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+  if( p->nVisited >= p->nAlloc ){
+    int nNew;
+    int nHTNew = 128;
+    ProllyHash *aNewV;
+    int *aNewHT;
+    int i;
+    if( p->nVisited >= INT_MAX / 4 ) return SQLITE_NOMEM;
+    nNew = p->nAlloc ? (p->nAlloc * 2) : 64;
+    while( nHTNew < nNew * 2 ) nHTNew *= 2;
+    aNewV = (ProllyHash*)sqlite3_realloc64(p->aVisited,
+              (sqlite3_uint64)nNew * sizeof(ProllyHash));
+    if( !aNewV ) return SQLITE_NOMEM;
+    p->aVisited = aNewV;
+    p->nAlloc = nNew;
+    aNewHT = (int*)sqlite3_malloc64((sqlite3_uint64)nHTNew * sizeof(int));
+    if( !aNewHT ) return SQLITE_NOMEM;
+    memset(aNewHT, 0xff, (size_t)nHTNew * sizeof(int));
+    mask = (u32)(nHTNew - 1);
+    for(i=0; i<p->nVisited; i++){
+      slot = CS_READ_U32(p->aVisited[i].data) & mask;
+      while( aNewHT[slot] >= 0 ) slot = (slot + 1) & mask;
+      aNewHT[slot] = i;
+    }
+    sqlite3_free(p->aHT);
+    p->aHT = aNewHT;
+    p->nHT = nHTNew;
+  }
+  mask = (u32)(p->nHT - 1);
+  slot = CS_READ_U32(pHash->data) & mask;
+  while( p->aHT[slot] >= 0 ) slot = (slot + 1) & mask;
+  p->aVisited[p->nVisited] = *pHash;
+  p->aHT[slot] = p->nVisited++;
+  return SQLITE_OK;
+}
+
+static int csCopyWalkChildCb(void *pCtx, const ProllyHash *pHash){
+  return csCopyVisitedAdd((CsCopyWalkCtx*)pCtx, pHash);
+}
+
+static int csCopyDrainWalk(
+  ChunkStore *pSrc,
+  ChunkStore *pDest,
+  CsCopyWalkCtx *pWalk
+){
+  int head = 0;
+  int rc = SQLITE_OK;
+  while( rc==SQLITE_OK && head < pWalk->nVisited ){
+    ProllyHash cur = pWalk->aVisited[head++];
+    int has = 0;
+    u8 *pData = 0;
+    int nData = 0;
+    int nPhys = 0;
+    rc = chunkStoreHas(pDest, &cur, &has);
+    if( rc!=SQLITE_OK ) break;
+    if( has ){
+      rc = chunkStoreGetSparse(pDest, &cur, &pData, &nData, &nPhys);
+      if( rc!=SQLITE_OK ) break;
+      if( nPhys==nData ){
+        rc = doltliteEnumerateChunkChildren(pData, nData,
+                                            csCopyWalkChildCb, pWalk);
+      }
+      sqlite3_free(pData);
+    }else{
+      rc = chunkStoreGet(pSrc, &cur, &pData, &nData);
+      if( rc==SQLITE_NOTFOUND ) rc = SQLITE_CORRUPT;
+      if( rc!=SQLITE_OK ) break;
+      rc = chunkStorePutChecked(pDest, &cur, pData, nData);
+      if( rc==SQLITE_OK ){
+        rc = doltliteEnumerateChunkChildren(pData, nData,
+                                            csCopyWalkChildCb, pWalk);
+      }
+      sqlite3_free(pData);
+    }
+  }
+  return rc;
+}
+
+static int csCopyReachableIntoDest(ChunkStore *pSrc, ChunkStore *pDest){
+  CsCopyWalkCtx walk;
+  int nBr = 0, nTg = 0, nTk = 0;
+  const BranchRef *aBr = 0;
+  const TagRef *aTg = 0;
+  const TrackingBranch *aTk = 0;
+  int i, rc = SQLITE_OK;
+
+  memset(&walk, 0, sizeof(walk));
+  refsTableGetBranches(&pDest->refs, &nBr, &aBr);
+  for(i=0; rc==SQLITE_OK && i<nBr; i++){
+    rc = csCopyVisitedAdd(&walk, &aBr[i].commitHash);
+    if( rc==SQLITE_OK ) rc = csCopyVisitedAdd(&walk, &aBr[i].workingSetHash);
+  }
+  refsTableGetTags(&pDest->refs, &nTg, &aTg);
+  for(i=0; rc==SQLITE_OK && i<nTg; i++){
+    rc = csCopyVisitedAdd(&walk, &aTg[i].commitHash);
+  }
+  refsTableGetTracking(&pDest->refs, &nTk, &aTk);
+  for(i=0; rc==SQLITE_OK && i<nTk; i++){
+    rc = csCopyVisitedAdd(&walk, &aTk[i].commitHash);
+  }
+  if( rc==SQLITE_OK ){
+    rc = csCopyDrainWalk(pSrc, pDest, &walk);
+  }
+  sqlite3_free(walk.aVisited);
+  sqlite3_free(walk.aHT);
+  return rc;
+}
+
+int chunkStoreMaterializeChunkIntoDest(
+  ChunkStore *pSrc,
+  ChunkStore *pDest,
+  const u8 *pChunk,
+  int nChunk
+){
+  CsCopyWalkCtx walk;
+  int rc;
+  if( !pChunk || nChunk<=0 ) return SQLITE_OK;
+  memset(&walk, 0, sizeof(walk));
+  rc = doltliteEnumerateChunkChildren(pChunk, nChunk, csCopyWalkChildCb, &walk);
+  if( rc==SQLITE_OK ){
+    rc = csCopyDrainWalk(pSrc, pDest, &walk);
+  }
+  sqlite3_free(walk.aVisited);
+  sqlite3_free(walk.aHT);
+  return rc;
+}
+
 int chunkStoreCopyIntoEmptyNoCommit(ChunkStore *pSrc, ChunkStore *pDest){
   const ChunkIndexEntry *aEntry = 0;
   u8 *pRefs = 0;
@@ -2591,6 +2749,9 @@ int chunkStoreCopyIntoEmptyNoCommit(ChunkStore *pSrc, ChunkStore *pDest){
     rc = chunkStoreInstallRefsBlob(pDest, pRefs, nRefs);
   }
   sqlite3_free(pRefs);
+  if( rc==SQLITE_OK ){
+    rc = csCopyReachableIntoDest(pSrc, pDest);
+  }
   return rc;
 }
 

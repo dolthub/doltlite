@@ -3290,6 +3290,9 @@ int doltliteBtreeSerialize(
   if( rc==SQLITE_OK ){
     rc = chunkStoreCopyIntoEmptyNoCommit(pSrc, &dest);
   }
+  if( rc==SQLITE_OK && zBranch && pLiveCatData && nLiveCatData>0 ){
+    rc = chunkStoreMaterializeChunkIntoDest(pSrc, &dest, pLiveCatData, nLiveCatData);
+  }
   if( locked ) chunkStoreUnlock(pSrc);
   /* Stock serialize captures dirty pages; when the source holds an active
   ** write transaction, stage the live catalog directly into dest so
