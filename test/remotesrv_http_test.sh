@@ -368,6 +368,264 @@ trailing_hash=400
 valid_chunk=200|1
 valid_http10=200|1" "$result"
 
+echo "--- 0d. POST /<db>/commit checks existence, no-ops when clean, and preserves local writes (#6167) ---"
+result=$(python3 - "$SRV_PORT" "$TMP/srv" "$DOLTLITE" "$reqline_hash" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+
+port = int(sys.argv[1])
+srv_dir = sys.argv[2]
+doltlite = sys.argv[3]
+chunk_hex = sys.argv[4].strip()
+
+def exchange(method, path, body=b""):
+    req = (
+        f"{method} {path} HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(req)
+        resp = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            resp += chunk
+    head, _, rbody = resp.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n", 1)[0].split(b" ", 2)[1].decode("ascii")
+    return status, rbody
+
+# 1. Missing DB: POST /commit must return 404 and create neither db nor lock.
+st_missing, _ = exchange("POST", "/commit-missing.db/commit")
+missing_created = int(
+    os.path.exists(os.path.join(srv_dir, "commit-missing.db"))
+    or os.path.exists(os.path.join(srv_dir, ".commit-missing.db-lock"))
+)
+st_missing_refs, _ = exchange("GET", "/commit-missing.db/refs")
+
+# 2. Chunks-only DB (no refs yet): POST /commit is a 200 OK no-op and must not
+#    write an empty refs blob chunk.
+st_ch, chunk_bytes = exchange("GET", f"/reqline.db/chunk/{chunk_hex}")
+assert st_ch == "200" and len(chunk_bytes) > 0
+chunk_rec = bytes.fromhex(chunk_hex) + len(chunk_bytes).to_bytes(4, "little") + chunk_bytes
+st_put_ch, _ = exchange("POST", "/chunks-only.db/chunks", chunk_rec)
+st_refs_before, _ = exchange("GET", "/chunks-only.db/refs")
+size_before = os.path.getsize(os.path.join(srv_dir, "chunks-only.db"))
+st_commit_clean, _ = exchange("POST", "/chunks-only.db/commit")
+st_refs_after, _ = exchange("GET", "/chunks-only.db/refs")
+size_after = os.path.getsize(os.path.join(srv_dir, "chunks-only.db"))
+
+# 3. Existing DB updated externally by a local writer: POST /commit must not
+#    serialize stale cached refs over the local commit.
+st_root_before, root_before = exchange("GET", "/reqline.db/root")
+assert st_root_before == "200" and len(root_before) == 20
+local_commit = subprocess.check_output(
+    [doltlite, os.path.join(srv_dir, "reqline.db"),
+     "INSERT INTO t VALUES(2); SELECT dolt_commit('-Am','external local');"],
+    stderr=subprocess.STDOUT,
+).decode("utf-8").strip().splitlines()[-1].strip()
+st_commit_existing, _ = exchange("POST", "/reqline.db/commit")
+st_root_after, root_after = exchange("GET", "/reqline.db/root")
+assert st_root_after == "200" and len(root_after) == 20
+integrity = subprocess.check_output(
+    [doltlite, os.path.join(srv_dir, "reqline.db"), "PRAGMA integrity_check;"],
+    stderr=subprocess.STDOUT,
+).decode("utf-8").strip()
+
+print(f"missing={st_missing}|{missing_created}|{st_missing_refs}")
+print(f"chunks_only={st_put_ch}|{st_refs_before}|{st_commit_clean}|{st_refs_after}|{int(size_after == size_before)}")
+print(f"local_preserved={st_commit_existing}|{int(root_after.hex() == local_commit)}|{int(root_after != root_before)}|{integrity}")
+PY
+)
+check "POST /commit rejects missing DB, no-ops when clean, and preserves local writes" \
+"missing=404|0|404
+chunks_only=200|404|200|404|1
+local_preserved=200|1|1|ok" "$result"
+
+echo "--- 0e. get-chunks/get-chunk response memory budget and zero double-buffering (#6153) ---"
+mkdir -p "$TMP/budget_srv"
+budget_hash=$("$DOLTLITE" "$TMP/budget_srv/budget.db" \
+  "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); INSERT INTO t VALUES(1, randomblob(32768)); SELECT dolt_commit('-Am','budget');")
+DOLTLITE_REMOTESRV_RESP_BUFFER_MAX=10485760 \
+  "$REMOTESRV" --timeout-ms 15000 -p 0 --bind 127.0.0.1 "$TMP/budget_srv" >"$TMP/budget_srv.log" 2>&1 &
+BUDGET_SRV_PID=$!
+BUDGET_PORT=""
+for _ in $(seq 1 50); do
+  BUDGET_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/budget_srv.log" | head -1)"
+  [ -n "$BUDGET_PORT" ] && break
+  sleep 0.1
+done
+if [ -z "$BUDGET_PORT" ]; then
+  echo "FAIL: budget server did not start"; cat "$TMP/budget_srv.log"; fail=$((fail+1))
+else
+  result=$(python3 - "$BUDGET_PORT" "$budget_hash" <<'PY'
+import json
+import socket
+import sys
+import threading
+import time
+
+port = int(sys.argv[1])
+commit_hex = sys.argv[2].strip()
+
+def exchange(method, path, body=b"", timeout=15):
+    req = (
+        f"{method} {path} HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(req)
+        resp = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            resp += chunk
+    head, sep, rbody = resp.partition(b"\r\n\r\n")
+    assert sep, resp[:80]
+    status = head.split(b"\r\n", 1)[0].split(b" ", 2)[1].decode("ascii")
+    return status, rbody
+
+root_bytes = bytes.fromhex(commit_hex)
+st_one, one_body = exchange("POST", "/budget.db/get-chunks", root_bytes)
+assert st_one == "200" and len(one_body) >= 4
+unit = len(one_body)
+# Build a ~6 MiB response (> half of 10 MiB budget, proving no double copy)
+# and an ~11 MiB response (> 10 MiB budget, triggering 503).
+rep_6m = (6 * 1024 * 1024 + unit - 1) // unit
+rep_11m = (11 * 1024 * 1024 + unit - 1) // unit
+payload_6m = root_bytes * rep_6m
+payload_11m = root_bytes * rep_11m
+expected_6m = rep_6m * unit
+
+# 1. Single 6 MiB response fits within 10 MiB budget (double-buffering needs 12 MiB).
+st_6m, body_6m = exchange("POST", "/budget.db/get-chunks", payload_6m)
+assert st_6m == "200" and len(body_6m) == expected_6m, (st_6m, len(body_6m), expected_6m)
+
+# 2. Single 11 MiB response exceeds 10 MiB budget -> 503, no reservation leak.
+st_11m, body_11m = exchange("POST", "/budget.db/get-chunks", payload_11m)
+err_11m = json.loads(body_11m.decode("utf-8"))
+st_after_err, body_after_err = exchange("POST", "/budget.db/get-chunks", payload_6m)
+assert st_after_err == "200" and len(body_after_err) == expected_6m
+
+# 3. Hold one 6 MiB response open in a slow reader; a concurrent 6 MiB response
+#    must hit the shared 10 MiB budget (503), while GET /root still returns 200.
+ready = threading.Event()
+release = threading.Event()
+holder_err = []
+
+def holder():
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        req = (
+            f"POST /budget.db/get-chunks HTTP/1.1\r\n"
+            f"Host: localhost\r\n"
+            f"Content-Length: {len(payload_6m)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + payload_6m
+        sock.sendall(req)
+        sock.settimeout(10)
+        hdr = b""
+        while b"\r\n\r\n" not in hdr:
+            ch = sock.recv(1)
+            if not ch:
+                raise AssertionError("holder eof before headers")
+            hdr += ch
+        if not hdr.startswith(b"HTTP/1.1 200 "):
+            holder_err.append(f"holder status {hdr!r}")
+        ready.set()
+        release.wait(timeout=15)
+        sock.close()
+    except Exception as exc:
+        holder_err.append(repr(exc))
+        ready.set()
+
+t = threading.Thread(target=holder)
+t.start()
+assert ready.wait(timeout=10), "holder never got headers"
+assert not holder_err, holder_err
+
+st_conc, body_conc = exchange("POST", "/budget.db/get-chunks", payload_6m)
+st_root, body_root = exchange("GET", "/budget.db/root")
+release.set()
+t.join(timeout=10)
+
+# Wait briefly for worker to notice peer close and release reservation.
+st_recover = "0"
+for _ in range(30):
+    st_recover, body_rec = exchange("POST", "/budget.db/get-chunks", payload_6m)
+    if st_recover == "200" and len(body_rec) == expected_6m:
+        break
+    time.sleep(0.1)
+
+print(f"single_6m={st_6m}")
+print(f"over_11m={st_11m}|{err_11m.get('code')}")
+print(f"after_over={st_after_err}")
+print(f"concurrent_over={st_conc}|root_ok={st_root}|{len(body_root)}")
+print(f"recovered={st_recover}")
+PY
+  )
+  check "shared response memory budget prevents double-buffering and leaks" \
+"single_6m=200
+over_11m=503|busy
+after_over=200
+concurrent_over=503|root_ok=200|20
+recovered=200" "$result"
+fi
+stop_process "$BUDGET_SRV_PID" 2>/dev/null || true
+wait "$BUDGET_SRV_PID" 2>/dev/null || true
+
+# Also verify GET /<db>/chunk/<hash> enforces the response memory budget cleanly.
+DOLTLITE_REMOTESRV_RESP_BUFFER_MAX=64 \
+  "$REMOTESRV" --timeout-ms 5000 -p 0 --bind 127.0.0.1 "$TMP/budget_srv" >"$TMP/budget_small.log" 2>&1 &
+BUDGET_SMALL_PID=$!
+BUDGET_SMALL_PORT=""
+for _ in $(seq 1 50); do
+  BUDGET_SMALL_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/budget_small.log" | head -1)"
+  [ -n "$BUDGET_SMALL_PORT" ] && break
+  sleep 0.1
+done
+if [ -z "$BUDGET_SMALL_PORT" ]; then
+  echo "FAIL: small-budget server did not start"; cat "$TMP/budget_small.log"; fail=$((fail+1))
+else
+  result=$(python3 - "$BUDGET_SMALL_PORT" "$budget_hash" <<'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+commit_hex = sys.argv[2].strip()
+
+def status_of(path):
+    req = f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(req)
+        resp = b""
+        while True:
+            ch = sock.recv(4096)
+            if not ch:
+                break
+            resp += ch
+    return resp.split(b"\r\n", 1)[0].split(b" ", 2)[1].decode("ascii")
+
+print(f"chunk_over={status_of(f'/budget.db/chunk/{commit_hex}')}")
+print(f"root_small={status_of('/budget.db/root')}")
+PY
+  )
+  check "GET /chunk/<hash> enforces global response memory budget" \
+"chunk_over=503
+root_small=200" "$result"
+fi
+stop_process "$BUDGET_SMALL_PID" 2>/dev/null || true
+wait "$BUDGET_SMALL_PID" 2>/dev/null || true
+
 cat >"$TMP/proxy.py" <<'PY'
 import re
 import socket

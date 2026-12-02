@@ -75,10 +75,50 @@ static int connIoResult(DoltliteConn *c, int n) {
 static int connSend(void *pCtx, const unsigned char *pBuf, size_t nBuf) {
   DoltliteConn *c = (DoltliteConn*)pCtx;
   int flags = 0, n;
-  if (connApplyDeadline(c)) return MBEDTLS_ERR_SSL_TIMEOUT;
+  if (nBuf == 0) return 0;
 #ifdef MSG_NOSIGNAL
   flags = MSG_NOSIGNAL;
 #endif
+#if !defined(_WIN32) && defined(MSG_DONTWAIT)
+  /* On a blocking socket with a deadline, avoid kernel SO_SNDTIMEO loops that
+  ** reset on trickling peer reads: send non-blockingly and bound waits with
+  ** poll() against c->deadlineMs. */
+  if (c->deadlineMs != 0 && !doltliteSocketIsNonBlocking(c->net.fd)) {
+    size_t nSend = nBuf > 65536 ? 65536 : nBuf;
+    for (;;) {
+      long long remaining = c->deadlineMs - doltliteMonotonicMs();
+      if (remaining <= 0) {
+        c->timedOut = 1;
+        return MBEDTLS_ERR_SSL_TIMEOUT;
+      }
+      n = (int)send(c->net.fd, pBuf, nSend, flags | MSG_DONTWAIT);
+      if (n > 0) {
+        connIoResult(c, n);
+        return n;
+      }
+      if (n == 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        doltlite_pollfd pfd;
+        int prc;
+        pfd.fd = c->net.fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        prc = doltlitePollUntil(&pfd, c->deadlineMs);
+        if (prc == 0) {
+          c->timedOut = 1;
+          return MBEDTLS_ERR_SSL_TIMEOUT;
+        }
+        if (prc < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+        continue;
+      }
+      connIoResult(c, n);
+      return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+  }
+#endif
+  if (connApplyDeadline(c)) return MBEDTLS_ERR_SSL_TIMEOUT;
+  if (c->deadlineMs != 0 && nBuf > 16384) nBuf = 16384;
 #ifdef _WIN32
   n = send(c->net.fd, (const char *)pBuf, (int)nBuf, flags);
 #else
@@ -334,7 +374,9 @@ int doltliteConnIsStale(DoltliteConn *c) {
 void doltliteConnClose(DoltliteConn *c) {
   if (!c) return;
   if (c->useTls) {
-    mbedtls_ssl_close_notify(&c->ssl);
+    if (!c->timedOut) {
+      mbedtls_ssl_close_notify(&c->ssl);
+    }
     mbedtls_ssl_free(&c->ssl);
 
     if (c->ownsConf) {

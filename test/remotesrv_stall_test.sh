@@ -16,6 +16,9 @@ if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-remotesrv-stall.XXXXXX")"
+export DOLTLITE_CREDS_DIR="$TMP/creds"
+export DOLTLITE_CREDS_KID=anonymous
+mkdir -p "$DOLTLITE_CREDS_DIR"
 SRV_PID=""
 CLIENT_PID=""
 BLACKHOLE_PID=""
@@ -639,6 +642,173 @@ SQL
 check_stalled_bodies "$TMP/body-clone.db"
 stop_server_with_stalled_clients "$PORT" body
 
+check_trickling_response_readers() {
+  local log="$1"
+  local cert="${2:-}"
+  shift
+  [ $# -gt 0 ] && shift
+  rm -rf "$TMP/srv"
+  mkdir -p "$TMP/srv"
+  "$DOLTLITE" "$TMP/srv/repo.db" <<SQL >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+INSERT INTO t VALUES (1, randomblob(32768));
+SELECT dolt_commit('-A','-m','seed');
+SQL
+  start_server "$log" 1500 "$@"
+  python3 - "$PORT" "$cert" <<'PY'
+import socket
+import ssl
+import sys
+import threading
+import time
+
+port = int(sys.argv[1])
+cert = sys.argv[2]
+ctx = ssl.create_default_context(cafile=cert) if cert else None
+
+def connect(timeout=10):
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    if ctx:
+        s = ctx.wrap_socket(s, server_hostname="localhost")
+    return s
+
+def exchange(method, path, body=b"", timeout=10):
+    s = connect(timeout=timeout)
+    s.settimeout(timeout)
+    head = (
+        "%s %s HTTP/1.1\r\nHost: localhost\r\n"
+        "Content-Length: %d\r\nConnection: close\r\n\r\n"
+        % (method, path, len(body))
+    ).encode("ascii")
+    s.sendall(head + body)
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    h, sep, b = data.partition(b"\r\n\r\n")
+    assert sep, data[:80]
+    status = int(h.split(b"\r\n", 1)[0].split(b" ")[1])
+    return status, b
+
+st, root = exchange("GET", "/repo.db/root")
+assert st == 200 and len(root) == 20
+st, one = exchange("POST", "/repo.db/get-chunks", root)
+assert st == 200 and len(one) >= 4
+unit = len(one)
+target = 8 * 1024 * 1024
+payload = root * max(1, (target + unit - 1) // unit)
+req = (
+    "POST /repo.db/get-chunks HTTP/1.1\r\nHost: localhost\r\n"
+    "Content-Length: %d\r\nConnection: close\r\n\r\n" % len(payload)
+).encode("ascii") + payload
+
+# Four trickling readers (filling all SERVER_WORKERS) drain 1 byte every 0.4s
+# (faster than timeoutMs=1.5s). Without a response write deadline + rate check,
+# all four workers stay pinned indefinitely and the four concurrent healthy
+# probes below cannot complete until the tricklers stop.
+started = threading.Barrier(5)
+stop_trickle = threading.Event()
+total_bytes = [0] * 4
+errors = []
+
+def trickler(idx):
+    try:
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s = ctx.wrap_socket(raw, server_hostname="localhost") if ctx else raw
+        s.settimeout(10)
+        s.sendall(req)
+        hdr = b""
+        while b"\r\n\r\n" not in hdr:
+            ch = s.recv(1)
+            if not ch:
+                raise AssertionError("eof before headers")
+            hdr += ch
+        assert hdr.startswith(b"HTTP/1.1 200 "), hdr
+        started.wait(timeout=10)
+        got = 0
+        # Dribble 1 byte every 0.4s while healthy probes test worker recovery.
+        while not stop_trickle.is_set():
+            try:
+                ch = s.recv(1)
+            except OSError:
+                break
+            if not ch:
+                break
+            got += len(ch)
+            stop_trickle.wait(timeout=0.4)
+        # Drain whatever remained in the local socket buffer and verify the
+        # server aborted the response well before sending the full 8 MiB.
+        s.settimeout(3)
+        while True:
+            try:
+                ch = s.recv(65536)
+            except OSError:
+                break
+            if not ch:
+                break
+            got += len(ch)
+        total_bytes[idx] = got
+        s.close()
+    except Exception as exc:
+        errors.append((idx, repr(exc)))
+        try:
+            started.wait(timeout=1)
+        except Exception:
+            pass
+
+threads = [threading.Thread(target=trickler, args=(i,)) for i in range(4)]
+for t in threads:
+    t.start()
+started.wait(timeout=10)
+
+# Give the workers a moment to fill kernel buffers and block on the 4 tricklers,
+# then run 4 concurrent healthy probes; workers must be reclaimed promptly.
+trickle_t0 = time.monotonic()
+time.sleep(0.2)
+probe_t0 = time.monotonic()
+probe_res = [None] * 4
+def run_probe(i):
+    try:
+        probe_res[i] = exchange("GET", "/repo.db/root", timeout=10)
+    except Exception as exc:
+        probe_res[i] = (0, repr(exc))
+probes = [threading.Thread(target=run_probe, args=(i,)) for i in range(4)]
+for p in probes:
+    p.start()
+for p in probes:
+    p.join(timeout=12)
+probe_elapsed = time.monotonic() - probe_t0
+# Keep all 4 tricklers dribbling past timeoutMs (1.5s) before draining so every
+# worker has timed out rather than finishing the response at full speed.
+rem_wait = 2.5 - (time.monotonic() - trickle_t0)
+if rem_wait > 0:
+    time.sleep(rem_wait)
+stop_trickle.set()
+for t in threads:
+    t.join(timeout=12)
+
+assert not errors, errors
+for i, res in enumerate(probe_res):
+    assert res is not None and res[0] == 200 and len(res[1]) == 20, (i, res)
+assert probe_elapsed < 8.0, "healthy probes blocked on trickling readers: %.2fs" % probe_elapsed
+for i, nb in enumerate(total_bytes):
+    assert nb < target, "trickling reader %d was not cut short (%d >= %d)" % (i, nb, target)
+label = "HTTPS" if cert else "HTTP"
+print("  PASS: four trickling %s response readers cut promptly (probes %.2fs, max bytes %d < %d)" % (
+    label, probe_elapsed, max(total_bytes), target))
+PY
+  stop_process "$SRV_PID" 2>/dev/null || true
+  wait "$SRV_PID" 2>/dev/null || true
+  SRV_PID=""
+}
+
+echo "=== plaintext trickling response readers do not exhaust workers (#6152) ==="
+check_trickling_response_readers "$TMP/plain-trickle.log" ""
+
 if ! command -v openssl >/dev/null 2>&1; then
   tls_unavailable "openssl not available; TLS stall checks skipped"
 fi
@@ -692,6 +862,60 @@ SQL
 start_server "$TMP/tls-body.log" 30000 --cert "$TMP/cert.pem" --key "$TMP/key.pem"
 check_stalled_bodies "$TMP/tls-body-clone.db" "$TMP/cert.pem"
 stop_server_with_stalled_clients "$PORT"
+
+echo "=== TLS trickling response readers do not exhaust workers (#6152) ==="
+check_trickling_response_readers "$TMP/tls-trickle.log" "$TMP/cert.pem" \
+  --cert "$TMP/cert.pem" --key "$TMP/key.pem"
+
+echo "=== TLS response write deadline starts after hook/commit (#6152) ==="
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "  SKIP: --pre-receive is not supported on Windows"
+    ;;
+  *)
+    rm -rf "$TMP/srv"
+    mkdir -p "$TMP/srv"
+    cat >"$TMP/slow-hook.sh" <<EOF
+#!/bin/sh
+echo "hit" >> "$TMP/hook-hits.log"
+sleep 1.8
+exit 0
+EOF
+    chmod +x "$TMP/slow-hook.sh"
+    rm -f "$TMP/hook-hits.log"
+    start_server "$TMP/tls-hook.log" 1200 \
+      --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
+      --pre-receive "$TMP/slow-hook.sh" --pre-receive-timeout-ms 5000
+    "$DOLTLITE" "$TMP/tls_hook_src.db" <<SQL >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES (1, 'after-slow-hook');
+SELECT dolt_commit('-A','-m','slow hook push');
+SELECT dolt_remote('add','origin','https://127.0.0.1:$PORT/hook.db');
+SQL
+    push_out="$(DOLTLITE_CA_FILE="$TMP/cert.pem" "$DOLTLITE" "$TMP/tls_hook_src.db" \
+      "SELECT dolt_push('origin','main');" 2>&1 || true)"
+    if [ "$push_out" != "0" ]; then
+      echo "FAIL: HTTPS push with slow pre-receive hook failed: $push_out"
+      cat "$TMP/tls-hook.log"
+      exit 1
+    fi
+    hook_hits="$(wc -l < "$TMP/hook-hits.log" | tr -d ' ')"
+    if [ "$hook_hits" != "1" ]; then
+      echo "FAIL: expected 1 hook invocation (no silent response loss/retry), got $hook_hits"
+      exit 1
+    fi
+    clone_val="$(DOLTLITE_CA_FILE="$TMP/cert.pem" "$DOLTLITE" "$TMP/tls_hook_clone.db" \
+      "SELECT dolt_clone('https://127.0.0.1:$PORT/hook.db'); SELECT v FROM t;" | tail -1)"
+    if [ "$clone_val" != "after-slow-hook" ]; then
+      echo "FAIL: cloned value mismatch after HTTPS slow-hook push: $clone_val"
+      exit 1
+    fi
+    echo "  PASS: HTTPS response succeeds after pre-receive hook exceeds --timeout-ms (1 hook hit)"
+    stop_process "$SRV_PID" 2>/dev/null || true
+    wait "$SRV_PID" 2>/dev/null || true
+    SRV_PID=""
+    ;;
+esac
 
 echo "=== rapid connect/disconnect during shutdown ==="
 for cycle in 1 2 3 4 5; do
