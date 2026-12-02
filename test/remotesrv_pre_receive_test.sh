@@ -87,6 +87,29 @@ case "\$(cat "$TMP/policy" 2>/dev/null)" in
     [ -z "\$DOLTLITE_NEW" ] && { echo "deleting \$DOLTLITE_REF is not allowed"; exit 1; } ;;
   silent) exit 9 ;;
   slow) sleep 30 ;;
+  grandchild-stdout)
+    sleep 30 &
+    echo \$! >"$TMP/grandchild.pid"
+    exit 0 ;;
+  no-repo-db)
+    [ "\$DOLTLITE_DB" = repo.db ] && { echo "repo.db is protected"; exit 1; } ;;
+  check-fd-1050)
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import os, sys
+try:
+    os.fstat(1050)
+    print("leaked fd 1050")
+    sys.exit(1)
+except OSError:
+    pass
+data = sys.stdin.read()
+if data != "":
+    print("unexpected stdin")
+    sys.exit(1)
+' || exit 1
+    fi
+    echo "fd-check-refused-cleanly"
+    exit 1 ;;
   crash) kill -9 \$\$ ;;
   read-new)
     "$DOLTLITE" -readonly "\$DOLTLITE_DB_PATH" \\
@@ -284,6 +307,107 @@ elif [ "${DOLTLITE_REQUIRE_TLS:-0}" = 1 ]; then
   check "openssl available for the key id case" "yes" "no"
 else
   echo "  SKIP: openssl unavailable, cannot build a certificate"
+fi
+
+echo "=== 16. grandchild holding stdout open past timeout still refuses push (#6165) ==="
+start_server "$TMP/srv-grandchild.log" --pre-receive "$HOOK" --pre-receive-timeout-ms 500
+URL="http://127.0.0.1:$SRV_PORT/repo.db"
+"$DOLTLITE" "$A" "SELECT dolt_remote('remove','origin'); SELECT dolt_remote('add','origin','$URL'); INSERT INTO t VALUES(7,'seven'); SELECT dolt_commit('-A','-m','seven');" >/dev/null
+c6_before=$(remote_head main)
+rm -f "$TMP/grandchild.pid"
+echo grandchild-stdout >"$TMP/policy"
+start=$(date +%s)
+result=$("$DOLTLITE" "$A" "SELECT dolt_push('origin','main');" 2>&1)
+elapsed=$(( $(date +%s) - start ))
+check_match "grandchild stdout timeout refuses push" "pre-receive hook timed out" "$result"
+if [ "$elapsed" -lt 15 ]; then
+  check "grandchild timeout did not wait 30s" "fast" "fast"
+else
+  check "grandchild timeout did not wait 30s" "fast" "${elapsed}s"
+fi
+check "remote did not advance after grandchild timeout" "$c6_before" "$(remote_head main)"
+if [ -s "$TMP/grandchild.pid" ]; then
+  gpid=$(cat "$TMP/grandchild.pid")
+  sleep 0.1
+  if kill -0 "$gpid" 2>/dev/null; then
+    kill -9 "$gpid" 2>/dev/null || true
+    check "grandchild process group was killed" "dead" "alive ($gpid)"
+  else
+    check "grandchild process group was killed" "dead" "dead"
+  fi
+fi
+
+echo "=== 17. case-insensitive DB alias cannot bypass DOLTLITE_DB policy (#6154) ==="
+if [ -f "$TMP/srv/REPO.DB" ]; then
+  start_server "$TMP/srv-case.log" --pre-receive "$HOOK"
+  ALIAS_URL="http://127.0.0.1:$SRV_PORT/REPO.DB"
+  URL="http://127.0.0.1:$SRV_PORT/repo.db"
+  "$DOLTLITE" "$A" "SELECT dolt_remote('remove','origin'); SELECT dolt_remote('add','origin','$ALIAS_URL');" >/dev/null
+  echo no-repo-db >"$TMP/policy"
+  result=$("$DOLTLITE" "$A" "SELECT dolt_push('origin','main');" 2>&1)
+  check_match "aliased uppercase push refused by policy" "repo.db is protected" "$result"
+  check_match "hook saw canonical lowercase DOLTLITE_DB and path" \
+    "^db=repo.db path=/.*/srv/repo.db ref=refs/heads/main " "$(last_hook)"
+  check "remote did not advance via case alias" "$c6_before" "$(remote_head main)"
+else
+  echo "  SKIP: filesystem is case-sensitive"
+fi
+
+echo "=== 18. hook does not inherit fds >= 1024 and survives closed stdin in server (#6165) ==="
+if command -v python3 >/dev/null 2>&1; then
+  stop_server
+  : >"$TMP/srv-fd.log"
+  python3 - "$REMOTESRV" "$HOOK" "$TMP/srv" "$TMP/srv-fd.log" "$TMP/srv-fd.pid" <<'PY'
+import os
+import resource
+import sys
+
+remotesrv, hook, srv_dir, log_path, pid_path = sys.argv[1:6]
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if soft < 2048:
+    target = 2048 if (hard == resource.RLIM_INFINITY or hard >= 2048) else hard
+    if target > soft:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+pid = os.fork()
+if pid == 0:
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(log_fd)
+    leak_fd = os.open("/dev/null", os.O_RDONLY)
+    if leak_fd != 1050:
+        os.dup2(leak_fd, 1050)
+        os.close(leak_fd)
+    os.set_inheritable(1050, True)
+    # Close stdin (fd 0) to simulate a daemonized host where pipe() allocates fd 0.
+    os.close(0)
+    os.execv(remotesrv, [remotesrv, "-p", "0", "--bind", "127.0.0.1",
+                         "--pre-receive", hook, srv_dir])
+    os._exit(127)
+with open(pid_path, "w") as f:
+    f.write(str(pid))
+PY
+  SRV_PID="$(cat "$TMP/srv-fd.pid")"
+  SRV_PORT=""
+  for _ in $(seq 1 50); do
+    SRV_PORT="$(sed -n 's#.*://[a-z0-9.]*:\([0-9][0-9]*\).*#\1#p' "$TMP/srv-fd.log" | head -1)"
+    [ -n "$SRV_PORT" ] && break
+    sleep 0.1
+  done
+  if [ -z "$SRV_PORT" ]; then
+    check "daemonized server with fd 1050 started" "started" "failed"
+    cat "$TMP/srv-fd.log"
+  else
+    URL="http://127.0.0.1:$SRV_PORT/repo.db"
+    "$DOLTLITE" "$A" "SELECT dolt_remote('remove','origin'); SELECT dolt_remote('add','origin','$URL');" >/dev/null
+    echo check-fd-1050 >"$TMP/policy"
+    result=$("$DOLTLITE" "$A" "SELECT dolt_push('origin','main');" 2>&1)
+    check_match "hook had no leaked fd 1050 and preserved stdout message with closed stdin" \
+      "fd-check-refused-cleanly" "$result"
+  fi
+else
+  echo "  SKIP: python3 unavailable"
 fi
 
 echo ""

@@ -42,12 +42,17 @@ raw_matches() {
 # xOpen of a missing path logs through wrapper VFSes. A host stat separates
 # those two without that log. The VFS has no size-by-name that stays quiet,
 # and a host open would drop the process's POSIX locks when it closed.
+# doltlite_remotesrv: stat validates the served directory at startup (VFS
+# xAccess cannot distinguish a directory from a file) and records (dev, ino)
+# for pDbCache deduplication without opening DB files; fcntl sets FD_CLOEXEC
+# and relocates pipe descriptors for pre-receive hooks, not database files.
 raw_matches \
   | grep -Ev '^src/doltlite_creds\.c:' \
   | grep -Ev '^src/(doltlite_gc|chunk_store_commit)\.c:[0-9]+:#include <unistd\.h>' \
   | grep -Ev '^src/doltlite_net\.h:[0-9]+:#include <(unistd|fcntl)\.h>' \
   | grep -Ev '^src/doltlite_net\.h:[0-9]+:.*\bfcntl[[:space:]]*\(' \
-  | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:.*\b(read|close)[[:space:]]*\(' \
+  | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:.*\b(read|close|fcntl|stat)[[:space:]]*\(' \
+  | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:#include <sys/stat\.h>' \
   | grep -Ev '^src/doltlite_http_remote\.c:[0-9]+:.*\b(read|close)[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_http_remote\.c:[0-9]+:.*\bxhr\.open[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_remote\.c:[0-9]+:.*\bwrite[[:space:]]*\(' \

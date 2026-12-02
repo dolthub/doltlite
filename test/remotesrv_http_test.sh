@@ -310,6 +310,60 @@ delete_unknown=400|400|0
 patch_refs=400|400|0
 get_bogus=404|404|0" "$result"
 
+echo "--- 0b2. trailing-dot and Windows reserved device DB names are rejected (#6154) ---"
+result=$(python3 - "$SRV_PORT" "$TMP/srv" <<'PY'
+import os
+import socket
+import sys
+
+port = int(sys.argv[1])
+srv_dir = sys.argv[2]
+
+def status_of(request):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while True:
+            try:
+                chunk = sock.recv(4096)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            response += chunk
+    line = response.split(b"\r\n", 1)[0]
+    return line.split(b" ", 2)[1].decode("ascii")
+
+names = [
+    "prod.db.",
+    "a.",
+    "CON",
+    "con.db",
+    "PRN.db",
+    "AUX",
+    "NUL",
+    "nul.db",
+    "COM1",
+    "com9.db",
+    "LPT1.db",
+    "LPT9",
+]
+bad = []
+for db in names:
+    req = (
+        f"POST /{db}/chunks HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Length: 0\r\n\r\n"
+    ).encode("ascii")
+    st = status_of(req)
+    if st != "404":
+        bad.append(f"{db}:{st}")
+print("ok" if not bad else ",".join(bad))
+PY
+)
+check "trailing-dot and Windows device DB names return 404" "ok" "$result"
+
 echo "--- 0c. request line and chunk hash validation ---"
 reqline_hash=$("$DOLTLITE" "$TMP/srv/reqline.db" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-Am','init');")

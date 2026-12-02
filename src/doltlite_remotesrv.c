@@ -25,12 +25,17 @@ int doltliteServerPort(DoltliteServer *s){ (void)s; return 0; }
 #include <errno.h>
 #ifndef _WIN32
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #ifdef __APPLE__
+#include <sys/attr.h>
 /* A shared library on macOS cannot name environ directly. */
 #include <crt_externs.h>
 #define environ (*_NSGetEnviron())
 #else
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 extern char **environ;
 #endif
 #endif
@@ -112,6 +117,11 @@ struct RemoteDbHandle {
   int bWritable;
   int nReservations;
   i64 lastUseMs;
+#ifndef _WIN32
+  dev_t dev;
+  ino_t ino;
+  int hasIno;
+#endif
   pthread_mutex_t mu;
   int muInit;
   RemoteDbHandle *pNext;
@@ -148,6 +158,7 @@ struct DoltliteServer {
 
   RemoteDbHandle *pDbCache;
   int nDbCache;
+  int bCaseInsensitive;
 };
 
 /* One assembled HTTP response for the worker that is inside handleRequest.
@@ -772,12 +783,30 @@ static int parsePath(
   return 0;
 }
 
+static int isWindowsDeviceBase(const char *zName, int nBase){
+  if( nBase==3 ){
+    return sqlite3_strnicmp(zName, "CON", 3)==0
+        || sqlite3_strnicmp(zName, "PRN", 3)==0
+        || sqlite3_strnicmp(zName, "AUX", 3)==0
+        || sqlite3_strnicmp(zName, "NUL", 3)==0;
+  }
+  if( nBase==4 ){
+    return (sqlite3_strnicmp(zName, "COM", 3)==0
+         || sqlite3_strnicmp(zName, "LPT", 3)==0)
+        && zName[3]>='1' && zName[3]<='9';
+  }
+  return 0;
+}
+
 static int isSafeDbName(const char *zDbName){
   int i;
+  int nBase = -1;
+  if( !zDbName || !zDbName[0] ) return 0;
   /* Reject leading-dot names (., .., and dotfiles). */
   if( zDbName[0]=='.' ) return 0;
   for(i=0; zDbName[i]; i++){
     char c = zDbName[i];
+    if( c=='.' && nBase<0 ) nBase = i;
     if( (c>='a' && c<='z')
      || (c>='A' && c<='Z')
      || (c>='0' && c<='9')
@@ -786,7 +815,82 @@ static int isSafeDbName(const char *zDbName){
     }
     return 0;
   }
+  /* Reject trailing dots (silently stripped on Windows). */
+  if( zDbName[i-1]=='.' ) return 0;
+  if( nBase<0 ) nBase = i;
+  if( isWindowsDeviceBase(zDbName, nBase) ) return 0;
   return 1;
+}
+
+/* Canonicalize zDbName to the exact on-disk directory entry name when the
+** file already exists, so case-insensitive filesystems (APFS, NTFS) cannot
+** alias pDbCache entries or bypass DOLTLITE_DB pre-receive policies. Never
+** opens the database file itself (a host open+close on POSIX would drop
+** fcntl locks held by other workers in this process). */
+static int remoteSrvCanonicalizeDbName(
+  const char *zDir,
+  char *zDbName,
+  int nDbNameMax,
+  char *zDbPath,
+  int nDbPathMax
+){
+#ifdef _WIN32
+  WIN32_FIND_DATAA ffd;
+  HANDLE hFind = FindFirstFileA(zDbPath, &ffd);
+  if( hFind!=INVALID_HANDLE_VALUE ){
+    FindClose(hFind);
+    if( ffd.cFileName[0] && strcmp(ffd.cFileName, zDbName)!=0 ){
+      size_t nCanon = strlen(ffd.cFileName);
+      if( !isSafeDbName(ffd.cFileName)
+       || (int)nCanon>=nDbNameMax
+       || strlen(zDir) + 1 + nCanon >= (size_t)nDbPathMax ){
+        return SQLITE_ERROR;
+      }
+      memcpy(zDbName, ffd.cFileName, nCanon + 1);
+      sqlite3_snprintf(nDbPathMax, zDbPath, "%s/%s", zDir, zDbName);
+    }
+  }
+  return SQLITE_OK;
+#elif defined(__APPLE__)
+  struct attrlist al;
+  struct {
+    u_int32_t length;
+    attrreference_t nameRef;
+    char aName[1024];
+  } buf;
+  memset(&al, 0, sizeof(al));
+  al.bitmapcount = ATTR_BIT_MAP_COUNT;
+  al.commonattr = ATTR_CMN_NAME;
+  if( getattrlist(zDbPath, &al, &buf, sizeof(buf), FSOPT_NOFOLLOW)==0 ){
+    size_t baseOff = (size_t)((const char*)&buf.nameRef - (const char*)&buf);
+    if( buf.nameRef.attr_dataoffset>=0
+     && baseOff + (size_t)buf.nameRef.attr_dataoffset < sizeof(buf) ){
+      const char *zOnDisk = (const char*)&buf.nameRef
+                          + buf.nameRef.attr_dataoffset;
+      size_t nAvail = sizeof(buf)
+                    - (baseOff + (size_t)buf.nameRef.attr_dataoffset);
+      size_t nCanon = 0;
+      while( nCanon<nAvail && zOnDisk[nCanon] ) nCanon++;
+      if( nCanon>0 && nCanon<nAvail && strcmp(zOnDisk, zDbName)!=0 ){
+        if( !isSafeDbName(zOnDisk)
+         || (int)nCanon>=nDbNameMax
+         || strlen(zDir) + 1 + nCanon >= (size_t)nDbPathMax ){
+          return SQLITE_ERROR;
+        }
+        memcpy(zDbName, zOnDisk, nCanon + 1);
+        sqlite3_snprintf(nDbPathMax, zDbPath, "%s/%s", zDir, zDbName);
+      }
+    }
+  }
+  return SQLITE_OK;
+#else
+  (void)zDir;
+  (void)zDbName;
+  (void)nDbNameMax;
+  (void)zDbPath;
+  (void)nDbPathMax;
+  return SQLITE_OK;
+#endif
 }
 
 static int remoteSrvResolveRoot(ChunkStore *pStore, ProllyHash *pRoot){
@@ -1080,6 +1184,36 @@ struct RemoteSrvHook {
 };
 
 #ifndef _WIN32
+static int remoteSrvMakePipe(int aFd[2]){
+  if( pipe(aFd)!=0 ) return -1;
+  if( fcntl(aFd[0], F_SETFD, FD_CLOEXEC)!=0
+   || fcntl(aFd[1], F_SETFD, FD_CLOEXEC)!=0 ){
+    close(aFd[0]);
+    close(aFd[1]);
+    return -1;
+  }
+  return 0;
+}
+
+static void remoteSrvCloseFrom(int lowFd, long maxFd){
+#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  (void)maxFd;
+  closefrom(lowFd);
+#else
+  long fd;
+#if defined(__linux__) && defined(SYS_close_range)
+  if( syscall(SYS_close_range, (unsigned int)lowFd, ~0U, 0U)==0 ){
+    return;
+  }
+#endif
+  if( maxFd<=0 || maxFd>65536 ) maxFd = 65536;
+  if( maxFd<1024 ) maxFd = 1024;
+  for(fd=lowFd; fd<maxFd; fd++){
+    close((int)fd);
+  }
+#endif
+}
+
 /* Runs the hook with azEnv and waits for it. Returns 0 only when it exited
 ** with status 0 inside the time allowed: a hook that cannot be started,
 ** crashes or hangs must not let the push through. */
@@ -1088,12 +1222,13 @@ static int remoteSrvRunHook(RemoteSrvHook *p, char **azEnv){
   char aBuf[512];
   struct pollfd pfd;
   int aIn[2], aOut[2];
-  int nMsg = 0, bLine = 0, bEof = 0, status = 0, bReaped = 0;
+  int nMsg = 0, bLine = 0, bEof = 0, bTimedOut = 0, status = 0, bReaped = 0;
+  long maxFd = sysconf(_SC_OPEN_MAX);
   i64 deadline = doltliteMonotonicMs() + p->timeoutMs;
   pid_t pid;
 
-  if( pipe(aIn)!=0 ) return 1;
-  if( pipe(aOut)!=0 ){
+  if( remoteSrvMakePipe(aIn)!=0 ) return 1;
+  if( remoteSrvMakePipe(aOut)!=0 ){
     close(aIn[0]);
     close(aIn[1]);
     return 1;
@@ -1111,14 +1246,28 @@ static int remoteSrvRunHook(RemoteSrvHook *p, char **azEnv){
   if( pid==0 ){
     /* Only async-signal-safe calls from here: other threads of the server
     ** may have held any lock at the fork. */
-    int fd;
+    int inFd = aIn[0];
+    int outFd = aOut[1];
+    int bPipeOnFd2 = (aIn[0]==2 || aIn[1]==2 || aOut[0]==2 || aOut[1]==2);
     setpgid(0, 0);
-    dup2(aIn[0], 0);
-    dup2(aOut[1], 1);
-    for(fd=3; fd<1024; fd++) close(fd);
+    /* Relocate pipe ends above fd 2 before dup2 so closed 0/1/2 in a daemon
+    ** cannot cause collisions or leave FD_CLOEXEC set when old==new. */
+    if( inFd<=2 ){
+      inFd = fcntl(inFd, F_DUPFD, 3);
+      if( inFd<0 ) _exit(127);
+    }
+    if( outFd<=2 ){
+      outFd = fcntl(outFd, F_DUPFD, 3);
+      if( outFd<0 ) _exit(127);
+    }
+    if( dup2(inFd, 0)<0 ) _exit(127);
+    if( dup2(outFd, 1)<0 ) _exit(127);
+    if( bPipeOnFd2 ) close(2);
+    remoteSrvCloseFrom(3, maxFd);
     execve(p->zProgram, azArg, azEnv);
     _exit(127);
   }
+  (void)setpgid(pid, pid);
   close(aIn[0]);
   close(aIn[1]);
   close(aOut[1]);
@@ -1127,14 +1276,20 @@ static int remoteSrvRunHook(RemoteSrvHook *p, char **azEnv){
   while( !bEof ){
     i64 left = deadline - doltliteMonotonicMs();
     int n;
-    if( left<=0 ) break;
+    if( left<=0 ){
+      bTimedOut = 1;
+      break;
+    }
     pfd.revents = 0;
     n = doltlitePoll(&pfd, 1, (int)(left>1000 ? 1000 : left));
     if( n<0 && errno!=EINTR ) break;
     if( n<=0 ) continue;
     n = (int)read(aOut[0], aBuf, sizeof(aBuf));
-    if( n<0 && errno==EINTR ) continue;
-    if( n<=0 ){
+    if( n<0 ){
+      if( errno==EINTR ) continue;
+      break;
+    }
+    if( n==0 ){
       bEof = 1;
     }else{
       int i;
@@ -1153,6 +1308,16 @@ static int remoteSrvRunHook(RemoteSrvHook *p, char **azEnv){
   }
   close(aOut[0]);
   p->zMessage[nMsg] = 0;
+  if( !bEof ){
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    while( waitpid(pid, &status, 0)<0 && errno==EINTR ){}
+    if( bTimedOut || doltliteMonotonicMs()>=deadline ){
+      sqlite3_snprintf(sizeof(p->zMessage), p->zMessage,
+                       "pre-receive hook timed out");
+    }
+    return 1;
+  }
   while( !bReaped ){
     pid_t r = waitpid(pid, &status, WNOHANG);
     if( r==pid ){
@@ -1546,16 +1711,28 @@ static void handleCommit(ChunkStore *pStore, DoltliteConn *fd){
   sendOk(fd, 0, 0);
 }
 
-static void remoteDbHandleCloseStore(RemoteDbHandle *h){
+static void remoteDbHandleCloseStore(DoltliteServer *pSrv, RemoteDbHandle *h){
   if( h->bOpen ){
     chunkStoreClose(&h->store);
     memset(&h->store, 0, sizeof(h->store));
     h->bOpen = 0;
     h->bWritable = 0;
   }
+#ifndef _WIN32
+  if( pSrv ){
+    pthread_mutex_lock(&pSrv->mutex);
+    h->hasIno = 0;
+    pthread_mutex_unlock(&pSrv->mutex);
+  }else{
+    h->hasIno = 0;
+  }
+#else
+  (void)pSrv;
+#endif
 }
 
 static int remoteDbHandleOpenStore(
+  DoltliteServer *pSrv,
   RemoteDbHandle *h,
   const char *zPath,
   int bWritable,
@@ -1578,13 +1755,30 @@ static int remoteDbHandleOpenStore(
         csIndexCacheBudgetFor(&h->store, SERVER_INDEX_CACHE_BYTES));
     h->bOpen = 1;
     h->bWritable = bWritable ? 1 : 0;
+#ifndef _WIN32
+    {
+      struct stat st;
+      int hasIno = (stat(zPath, &st)==0);
+      pthread_mutex_lock(&pSrv->mutex);
+      if( hasIno ){
+        h->dev = st.st_dev;
+        h->ino = st.st_ino;
+        h->hasIno = 1;
+      }else{
+        h->hasIno = 0;
+      }
+      pthread_mutex_unlock(&pSrv->mutex);
+    }
+#else
+    (void)pSrv;
+#endif
   }
   return rc;
 }
 
 static void remoteDbHandleFree(RemoteDbHandle *h){
   if( !h ) return;
-  remoteDbHandleCloseStore(h);
+  remoteDbHandleCloseStore(0, h);
   if( h->muInit ){
     pthread_mutex_destroy(&h->mu);
     h->muInit = 0;
@@ -1642,11 +1836,27 @@ static int remoteDbAcquire(
 ){
   RemoteDbHandle *h = 0;
   int rc;
+#ifndef _WIN32
+  struct stat st;
+  int hasIno = (stat(zPath, &st)==0);
+#endif
 
   *ppOut = 0;
   pthread_mutex_lock(&pSrv->mutex);
   for(h=pSrv->pDbCache; h; h=h->pNext){
     if( strcmp(h->zPath, zPath)==0 ) break;
+    if( pSrv->bCaseInsensitive && sqlite3_stricmp(h->zPath, zPath)==0 ) break;
+#ifndef _WIN32
+    if( hasIno && h->hasIno && h->dev==st.st_dev && h->ino==st.st_ino ) break;
+#endif
+  }
+  if( h && h->nReservations==0 && pSrv->bCaseInsensitive
+   && strcmp(h->zPath, zPath)!=0 && sqlite3_stricmp(h->zPath, zPath)==0 ){
+    char *zNewPath = sqlite3_mprintf("%s", zPath);
+    if( zNewPath ){
+      sqlite3_free(h->zPath);
+      h->zPath = zNewPath;
+    }
   }
   if( !h ){
     while( pSrv->nDbCache >= SERVER_DB_CACHE_MAX ){
@@ -1667,6 +1877,13 @@ static int remoteDbAcquire(
       pthread_mutex_unlock(&pSrv->mutex);
       return SQLITE_NOMEM;
     }
+#ifndef _WIN32
+    if( hasIno ){
+      h->dev = st.st_dev;
+      h->ino = st.st_ino;
+      h->hasIno = 1;
+    }
+#endif
     h->muInit = 1;
     h->pNext = pSrv->pDbCache;
     pSrv->pDbCache = h;
@@ -1685,19 +1902,19 @@ static int remoteDbAcquire(
   }
 
   if( h->bOpen && bWritable && !h->bWritable ){
-    remoteDbHandleCloseStore(h);
+    remoteDbHandleCloseStore(pSrv, h);
   }
 
   if( !h->bOpen ){
-    rc = remoteDbHandleOpenStore(h, zPath, bWritable, bCreate);
+    rc = remoteDbHandleOpenStore(pSrv, h, h->zPath, bWritable, bCreate);
     if( rc!=SQLITE_OK ) goto acquire_error;
   }else if( bWritable ){
     rc = remoteSrvLockAndForceRefresh(&h->store);
     if( rc==SQLITE_OK ){
       chunkStoreUnlock(&h->store);
     }else if( h->store.movedReadOnly ){
-      remoteDbHandleCloseStore(h);
-      rc = remoteDbHandleOpenStore(h, zPath, bWritable, bCreate);
+      remoteDbHandleCloseStore(pSrv, h);
+      rc = remoteDbHandleOpenStore(pSrv, h, h->zPath, bWritable, bCreate);
       if( rc!=SQLITE_OK ) goto acquire_error;
     }else{
       goto acquire_error;
@@ -1706,8 +1923,8 @@ static int remoteDbAcquire(
     int changed = 0;
     rc = chunkStoreRefreshIfChanged(&h->store, &changed);
     if( rc!=SQLITE_OK || h->store.movedReadOnly ){
-      remoteDbHandleCloseStore(h);
-      rc = remoteDbHandleOpenStore(h, zPath, bWritable, bCreate);
+      remoteDbHandleCloseStore(pSrv, h);
+      rc = remoteDbHandleOpenStore(pSrv, h, h->zPath, bWritable, bCreate);
       if( rc!=SQLITE_OK ) goto acquire_error;
     }
   }
@@ -1717,7 +1934,7 @@ static int remoteDbAcquire(
 
 acquire_error:
 #if SQLITE_OS_WIN
-  remoteDbHandleCloseStore(h);
+  remoteDbHandleCloseStore(pSrv, h);
 #endif
   pthread_mutex_unlock(&h->mu);
   pthread_mutex_lock(&pSrv->mutex);
@@ -1734,7 +1951,7 @@ static void remoteDbRelease(DoltliteServer *pSrv, RemoteDbHandle *h){
   }
 #if SQLITE_OS_WIN
   /* An idle open handle prevents a Windows peer from replacing the file. */
-  remoteDbHandleCloseStore(h);
+  remoteDbHandleCloseStore(pSrv, h);
 #endif
   pthread_mutex_unlock(&h->mu);
   pthread_mutex_lock(&pSrv->mutex);
@@ -1865,6 +2082,12 @@ static void handleRequest(
     sendSqliteError(fd, rc);
     return;
   }
+  if( exists
+   && remoteSrvCanonicalizeDbName(pSrv->zDir, zDbName, sizeof(zDbName),
+                                  zDbPath, sizeof(zDbPath))!=SQLITE_OK ){
+    sendBadRequest(fd);
+    return;
+  }
   if( !exists && isHasChunksEndpoint ){
     handleHasChunks(pSrv, 0, fd, pBody, nBody);
     return;
@@ -1888,12 +2111,6 @@ static void handleRequest(
     memset(&hook, 0, sizeof(hook));
     hook.zProgram = pSrv->zPreReceive;
     hook.timeoutMs = pSrv->preReceiveTimeoutMs;
-    hook.zDb = zDbName;
-    hook.zDbPath = zDbPath;
-    if( pVfs->xFullPathname(pVfs, zDbPath, sizeof(zHookPath), zHookPath)
-          ==SQLITE_OK ){
-      hook.zDbPath = zHookPath;
-    }
     hook.zKid = zKid;
     pHook = &hook;
   }
@@ -1914,6 +2131,16 @@ static void handleRequest(
     return;
   }
   pStore = &pHandle->store;
+  if( pHook ){
+    const char *zHookDbPath = pHandle->zPath;
+    const char *zSlash = strrchr(zHookDbPath, '/');
+    hook.zDb = (zSlash && zSlash[1]) ? zSlash + 1 : zDbName;
+    hook.zDbPath = zHookDbPath;
+    if( pVfs->xFullPathname(pVfs, zHookDbPath, sizeof(zHookPath), zHookPath)
+          ==SQLITE_OK ){
+      hook.zDbPath = zHookPath;
+    }
+  }
 
   memset(&pending, 0, sizeof(pending));
   pending.pSrv = pSrv;
@@ -2091,18 +2318,81 @@ static char *dupStr(const char *z){
   return s;
 }
 
+static int remoteSrvIsDirectory(const char *zDir){
+#ifdef _WIN32
+  int nWide = MultiByteToWideChar(CP_UTF8, 0, zDir, -1, 0, 0);
+  WCHAR *wPath;
+  DWORD attrs;
+  int i;
+  if( nWide<=0 ){
+    attrs = GetFileAttributesA(zDir);
+    return attrs != INVALID_FILE_ATTRIBUTES
+        && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  }
+  wPath = sqlite3_malloc64((sqlite3_uint64)nWide * sizeof(WCHAR));
+  if( !wPath ) return 0;
+  MultiByteToWideChar(CP_UTF8, 0, zDir, -1, wPath, nWide);
+  for(i=0; i<nWide; i++){
+    if( wPath[i]==L'/' ) wPath[i] = L'\\';
+  }
+  attrs = GetFileAttributesW(wPath);
+  if( attrs==INVALID_FILE_ATTRIBUTES
+   && !(wPath[0]==L'\\' && wPath[1]==L'\\' && wPath[2]==L'?' && wPath[3]==L'\\') ){
+    if( wPath[0] && wPath[1]==L':' && wPath[2]==L'\\' ){
+      WCHAR *wExt = sqlite3_malloc64(((sqlite3_uint64)nWide + 4) * sizeof(WCHAR));
+      if( wExt ){
+        wExt[0] = L'\\'; wExt[1] = L'\\'; wExt[2] = L'?'; wExt[3] = L'\\';
+        memcpy(wExt + 4, wPath, (size_t)nWide * sizeof(WCHAR));
+        attrs = GetFileAttributesW(wExt);
+        sqlite3_free(wExt);
+      }
+    }else if( wPath[0]==L'\\' && wPath[1]==L'\\' && wPath[2] ){
+      WCHAR *wExt = sqlite3_malloc64(((sqlite3_uint64)nWide + 6) * sizeof(WCHAR));
+      if( wExt ){
+        memcpy(wExt, L"\\\\?\\UNC\\", 8 * sizeof(WCHAR));
+        memcpy(wExt + 8, wPath + 2, (size_t)(nWide - 2) * sizeof(WCHAR));
+        attrs = GetFileAttributesW(wExt);
+        sqlite3_free(wExt);
+      }
+    }
+  }
+  sqlite3_free(wPath);
+  return attrs != INVALID_FILE_ATTRIBUTES
+      && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+  struct stat st;
+  return stat(zDir, &st)==0 && S_ISDIR(st.st_mode);
+#endif
+}
+
 static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
   struct sockaddr_in addr;
   socklen_t addrLen;
   struct in_addr bindIn;
   int opt = 1;
   int i;
-  const char *zBindAddr = o->zBindAddr;
-  int hasCert = (o->certFile!=0 && o->certFile[0]!='\0');
-  int hasKey = (o->keyFile!=0 && o->keyFile[0]!='\0');
+  const char *zBindAddr;
+  int hasCert;
+  int hasKey;
 
   memset(pSrv, 0, sizeof(*pSrv));
   pSrv->listenFd = -1;
+  if( !o || !o->zDir || !o->zDir[0] ) return SQLITE_ERROR;
+  if( o->port < 0 || o->port > 65535 ) return SQLITE_ERROR;
+  if( !remoteSrvIsDirectory(o->zDir) ) return SQLITE_ERROR;
+  if( (!o->authKeysDir || !o->authKeysDir[0])
+   && (o->audience && o->audience[0]) ){
+    return SQLITE_ERROR;
+  }
+
+  zBindAddr = o->zBindAddr;
+  hasCert = (o->certFile!=0 && o->certFile[0]!='\0');
+  hasKey = (o->keyFile!=0 && o->keyFile[0]!='\0');
+#ifdef _WIN32
+  pSrv->bCaseInsensitive = 1;
+#elif defined(__APPLE__)
+  pSrv->bCaseInsensitive = (pathconf(o->zDir, _PC_CASE_SENSITIVE)==0);
+#endif
   pSrv->timeoutMs = o->timeoutMs>0 ? o->timeoutMs
                                    : SERVER_DEFAULT_TIMEOUT_MS;
   pSrv->nRespBufferMax = SERVER_RESP_BUFFER_MAX;
@@ -2620,6 +2910,15 @@ int doltliteRemoteSrvInitForTest(
   }
   serverCleanup(&server);
   return rc;
+}
+
+int doltliteRemoteSrvDbCacheCountForTest(DoltliteServer *pSrv){
+  int n;
+  if( !pSrv ) return 0;
+  pthread_mutex_lock(&pSrv->mutex);
+  n = pSrv->nDbCache;
+  pthread_mutex_unlock(&pSrv->mutex);
+  return n;
 }
 
 int doltliteRemoteSrvListenNonBlockForTest(
