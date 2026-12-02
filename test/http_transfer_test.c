@@ -42,6 +42,7 @@ struct TransferServer {
   pthread_mutex_t mutex;
   pthread_t thread;
   DoltliteTlsServer *tls;
+  sqlite3 *cancelDb;
 };
 static int stopped(TransferServer *s){
   int stop;
@@ -79,6 +80,10 @@ static void handle(TransferServer *s, DoltliteConn *c){
     isUpload = strcmp(method, "POST")==0 && strcmp(path, "/repo.db/chunks")==0;
     if( isUpload ) s->uploads++;
     if( isUpload && s->mode==STALL_UPLOAD ){
+      if( s->cancelDb ){
+        sqlite3_sleep(50);
+        sqlite3_interrupt(s->cancelDb);
+      }
       while( !stopped(s) ) sqlite3_sleep(10);
       return;
     }
@@ -139,6 +144,10 @@ static void handle(TransferServer *s, DoltliteConn *c){
           if( reply(c, 200, 0, 24) ) return;
           if( s->mode==STALL_READ ){
             char ignored;
+            if( s->cancelDb ){
+              sqlite3_sleep(50);
+              sqlite3_interrupt(s->cancelDb);
+            }
             doltliteConnRead(c, &ignored, 1);
             return;
           }
@@ -243,12 +252,14 @@ static void *serve(void *arg){
   }
   return 0;
 }
-static int start(TransferServer *s, int mode, DoltliteTlsServer *tls){
+static int start(TransferServer *s, int mode, DoltliteTlsServer *tls,
+                 sqlite3 *cancelDb){
   struct sockaddr_in addr;
   socklen_t len = sizeof(addr);
   memset(s, 0, sizeof(*s));
   s->mode = mode;
   s->tls = tls;
+  s->cancelDb = cancelDb;
   pthread_mutex_init(&s->mutex, 0);
   s->fd = socket(AF_INET, SOCK_STREAM, 0);
   memset(&addr, 0, sizeof(addr));
@@ -274,7 +285,7 @@ static void runCase(int mode, const char *name, DoltliteTlsServer *tls){
   int before = failures, rc = SQLITE_ERROR, n = 0;
   unsigned char *data = 0, *out = 0;
   ProllyHash hash;
-  check("start test server", start(&s, mode, tls));
+  check("start test server", start(&s, mode, tls, 0));
   if( failures!=before ) return;
   snprintf(url, sizeof(url), "%s://localhost:%d/repo.db", tls ? "https" : "http", s.port);
   r = doltliteHttpRemoteOpen(url);
@@ -409,6 +420,54 @@ static void runCase(int mode, const char *name, DoltliteTlsServer *tls){
   if( mode==DROP_UPLOAD || mode==DROP_ACK ) check("upload retried once", s.uploads==2 && s.stored==1 && s.commits==1);
   free(s.body);
   printf("%s %s: %s\n", tls ? "HTTPS" : "HTTP", name, failures==before ? "PASS" : "FAIL");
+}
+
+static void testInterruptSocket(DoltliteTlsServer *tls, int upload){
+  TransferServer s;
+  sqlite3 *db = 0;
+  DoltliteRemote *r = 0;
+  char url[128], sql[192];
+  long long began;
+  int before = failures;
+  int rc = SQLITE_ERROR;
+  check("interrupt: open database", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  if( failures!=before ){ sqlite3_close(db); return; }
+  check("interrupt: start server", start(&s, upload ? STALL_UPLOAD : STALL_READ,
+                                         tls, db));
+  if( failures!=before ){ sqlite3_close(db); return; }
+  snprintf(url, sizeof(url), "%s://localhost:%d/repo.db", tls ? "HTTPS" : "HTTP", s.port);
+  began = doltliteMonotonicMs();
+  if( upload ){
+    int nData = 16*1024*1024;
+    u8 *data = sqlite3_malloc(nData);
+    ProllyHash hash;
+    r = doltliteHttpRemoteOpen(url);
+    check("interrupt: open upload and allocate chunk", r && data);
+    if( r && data ){
+      r->db = db;
+      memset(data, 'x', nData);
+      prollyHashCompute(data, nData, &hash);
+      rc = r->xPutChunk(r, &hash, data, nData);
+      if( rc==SQLITE_OK ) rc = r->xCommit(r);
+    }
+    sqlite3_free(data);
+  }else{
+    sqlite3_snprintf(sizeof(sql), sql, "SELECT dolt_clone(%Q)", url);
+    rc = sqlite3_exec(db, sql, 0, 0, 0);
+  }
+  check(upload ? "stalled socket write is interrupted"
+               : "stalled clone read returns SQLITE_INTERRUPT",
+        rc==SQLITE_INTERRUPT && doltliteMonotonicMs()-began<3000);
+  if( r ) r->xClose(r);
+  stop(&s);
+  check("interrupt: request reached server once",
+        upload ? s.uploads==1 && s.refs==0 : s.reads==1);
+  check("interrupt: connection is usable",
+        sqlite3_get_autocommit(db)
+        && sqlite3_exec(db, "CREATE TABLE reuse(id INTEGER PRIMARY KEY)", 0, 0, 0)==SQLITE_OK);
+  sqlite3_close(db);
+  printf("%s interrupt %s: %s\n", tls ? "HTTPS" : "HTTP",
+         upload ? "write" : "read", failures==before ? "PASS" : "FAIL");
 }
 static void testHostHeaderFormat(void){
   static const struct {
@@ -739,7 +798,7 @@ static void testTcpConnectBudget(void){
     ai2.ai_addr = (struct sockaddr*)&srvAddr;
     ai2.ai_addrlen = sizeof(srvAddr);
 
-    cliFd = doltliteTcpConnectAddrs(&ai1, 1000);
+    cliFd = doltliteTcpConnectAddrs(&ai1, 1000, 0, 0);
     check("fallback past refused address connects", cliFd>=0);
     if( cliFd>=0 ){
       accFd = accept(srvFd, 0, 0);
@@ -757,7 +816,7 @@ static void testTcpConnectBudget(void){
     ai1.ai_addrlen = sizeof(blackholeAddr);
 
     t0 = doltliteMonotonicMs();
-    cliFd = doltliteTcpConnectAddrs(&ai1, 1000);
+    cliFd = doltliteTcpConnectAddrs(&ai1, 1000, 0, 0);
     elapsed = doltliteMonotonicMs() - t0;
     check("fallback past blackhole/unreachable address connects within timeout",
           cliFd>=0 && elapsed<1000);
@@ -912,7 +971,7 @@ static void testUrlAuthNormalization(DoltliteTlsServer *tls){
   /* Live request with uppercase scheme, mixed-case host, and leading-zero port. */
   {
     TransferServer s;
-    if( start(&s, STALE_UPLOAD, tls) ){
+    if( start(&s, STALE_UPLOAD, tls, 0) ){
       char url[128];
       DoltliteRemote *r;
       unsigned char *out = 0;
@@ -1005,6 +1064,9 @@ int main(int argc, char **argv){
   setenv("DOLTLITE_HTTP_TIMEOUT_MS", "2000", 1);
   testUrlAuthNormalization(tls);
   for(i=SLOW_READ; i<=CHUNKED_PREMATURE_EOF; i++) runCase(i, names[i], tls);
+  setenv("DOLTLITE_HTTP_TIMEOUT_MS", "6000", 1);
+  testInterruptSocket(tls, 0);
+  testInterruptSocket(tls, 1);
   if( tls ) doltliteTlsServerFree(tls);
   printf("http_transfer_test: %d failures\n", failures);
   return failures!=0;

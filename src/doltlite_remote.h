@@ -40,6 +40,7 @@ struct DoltliteRemote {
   ** instead of honouring busy_timeout. */
   int (*xBusy)(void*);
   void *pBusyArg;
+  sqlite3 *db;
   char zMissingChunkError[96];
 };
 
@@ -55,6 +56,9 @@ int doltliteSyncChunks(
   ProllyHash *aRoots,
   int nRoots
 );
+
+int doltliteRemoteInterrupted(DoltliteRemote *p);
+void doltliteRemoteInstalled(DoltliteRemote *p);
 
 /* pExpectedTip is the leased remote tip. A zero hash expects an absent ref. */
 int doltlitePushAs(ChunkStore *pLocal, DoltliteRemote *pRemote,

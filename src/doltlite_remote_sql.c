@@ -74,6 +74,9 @@ static int mutateRemoteRef(sqlite3 *db, ChunkStore *cs, void *pArg){
 ** they wait exactly as long as this connection's busy_timeout allows. */
 static int remoteSqlBusyHandler(void *pArg){
   sqlite3 *db = (sqlite3*)pArg;
+  if( sqlite3_is_interrupted(db) && !doltliteVcInterruptDeferred(db, 0) ){
+    return 0;
+  }
   return sqlite3InvokeBusyHandler(&db->busyHandler);
 }
 
@@ -87,18 +90,16 @@ static DoltliteRemote *openRemoteByUrl(
   if( strncmp(zUrl, "file://", 7)==0 ){
     pRemote = bWrite ? doltliteFsRemoteOpen(pVfs, zUrl + 7)
                     : doltliteRemoteOpenReadOnly(pVfs, zUrl);
-    doltliteRemoteSetBusyHandler(pRemote, remoteSqlBusyHandler, db);
-    return pRemote;
-  }
-  if( sqlite3_strnicmp(zUrl, "http://", 7)==0
-   || sqlite3_strnicmp(zUrl, "https://", 8)==0 ){
+  }else if( sqlite3_strnicmp(zUrl, "http://", 7)==0
+         || sqlite3_strnicmp(zUrl, "https://", 8)==0 ){
     pRemote = doltliteHttpRemoteOpen(zUrl);
     doltliteHttpRemoteSetConnection(pRemote, db);
-    doltliteRemoteSetBusyHandler(pRemote, remoteSqlBusyHandler, db);
-    return pRemote;
   }
-
-  return 0;
+  if( pRemote ){
+    pRemote->db = db;
+    doltliteRemoteSetBusyHandler(pRemote, remoteSqlBusyHandler, db);
+  }
+  return pRemote;
 }
 
 static int remoteSqlOpenErrorCode(const char *zUrl){
@@ -282,6 +283,7 @@ static void remoteSqlResultError(
   int rc,
   const char *zMsg
 ){
+  if( rc==SQLITE_INTERRUPT ) zMsg = 0;
   /* NOTFOUND is how this file reports a missing remote or branch to itself.
   ** It is not a result code, and callers test for SQLITE_ERROR. */
   if( rc==SQLITE_NOTFOUND ) rc = SQLITE_ERROR;
@@ -344,7 +346,9 @@ static void remoteSqlRestoreAndReport(
 ){
   int restoreRc;
   (void)cs;
+  db->nVcInterruptMask++;
   restoreRc = doltliteRestoreTxnState(db, pSavedState);
+  db->nVcInterruptMask--;
   doltliteTxnStateClear(pSavedState);
   if( restoreRc!=SQLITE_OK ){
     sqlite3_result_error_code(ctx, restoreRc);
@@ -698,7 +702,7 @@ static int pushAcquireLocal(sqlite3 *db, ChunkStore *cs){
   if( chunkStoreWriteRefused(cs) ) return SQLITE_READONLY;
   do {
     rc = chunkStoreLockAndRefresh(cs);
-  }while( rc==SQLITE_BUSY && sqlite3InvokeBusyHandler(&db->busyHandler) );
+  }while( rc==SQLITE_BUSY && remoteSqlBusyHandler(db) );
   return rc;
 }
 
@@ -721,7 +725,7 @@ static int remoteSqlRefreshLocal(sqlite3 *db, ChunkStore *cs){
   int rc;
   do {
     rc = chunkStoreRefreshIfChangedOrBusy(cs, &changed);
-  }while( rc==SQLITE_BUSY && sqlite3InvokeBusyHandler(&db->busyHandler) );
+  }while( rc==SQLITE_BUSY && remoteSqlBusyHandler(db) );
   if( rc==SQLITE_OK && changed ) doltliteNoteSessionMissedDiskTip(db);
   return rc;
 }

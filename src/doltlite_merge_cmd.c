@@ -997,7 +997,10 @@ static int mergeFastForward(
   }
   /* Past this point the branch ref moves and the result is durable. Honour a
   ** pending interrupt here, while stopping still leaves the branch alone. */
-  if( rc==SQLITE_OK && AtomicLoad(&db->u1.isInterrupted) ) rc = SQLITE_INTERRUPT;
+  if( rc==SQLITE_OK && AtomicLoad(&db->u1.isInterrupted)
+   && !doltliteVcInterruptDeferred(db, 0) ){
+    rc = SQLITE_INTERRUPT;
+  }
   if( squash ){
     if( rc==SQLITE_OK ){
       rc = doltliteSetSessionStaged(db, &theirCommit.catalogHash);

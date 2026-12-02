@@ -31,6 +31,17 @@ static int execErr(sqlite3 *db, const char *zSql, char **pzErr){
   return sqlite3_exec(db, zSql, 0, 0, pzErr);
 }
 
+static int value(sqlite3 *db, const char *zSql){
+  sqlite3_stmt *st = 0;
+  int result = -1;
+  if( sqlite3_prepare_v2(db, zSql, -1, &st, 0)==SQLITE_OK
+   && sqlite3_step(st)==SQLITE_ROW ){
+    result = sqlite3_column_int(st, 0);
+  }
+  sqlite3_finalize(st);
+  return result;
+}
+
 static void rm(const char *zPath){
   char zBuf[512];
   const char *zSlash = strrchr(zPath, '/');
@@ -49,6 +60,11 @@ static void rm(const char *zPath){
 }
 
 /* A peer holding the remote graph lock must not be reported as a ref race. */
+static int interruptOnBusy(void *pArg, int nBusy){
+  sqlite3_interrupt((sqlite3*)pArg);
+  return nBusy==0;
+}
+
 static void test_lock_busy_not_refs_changed(void){
   char zRemote[256], zSrc[256], zUrl[512];
   sqlite3 *dbRemote = 0, *dbSrc = 0;
@@ -94,7 +110,15 @@ static void test_lock_busy_not_refs_changed(void){
         zErr && strstr(zErr, "refs changed")==0);
   sqlite3_free(zErr);
 
+  sqlite3_busy_handler(dbSrc, interruptOnBusy, dbSrc);
+  check("interrupted file push releases the local write lock",
+        exec(dbSrc, "SELECT dolt_push('origin','main');")==SQLITE_INTERRUPT
+        && sqlite3_get_autocommit(dbSrc)
+        && doltliteGetChunkStore(dbSrc)->lockDepth==0);
+  sqlite3_busy_handler(dbSrc, 0, 0);
   if( cs ) chunkStoreUnlock(cs);
+  check("interrupted file push keeps the old remote tip",
+        value(dbRemote, "SELECT count(*) FROM t")==1);
   zErr = 0;
   rc = execErr(dbSrc, "SELECT dolt_push('origin','main');", &zErr);
   check("lock: push succeeds after unlock", rc==SQLITE_OK);
@@ -104,6 +128,90 @@ static void test_lock_busy_not_refs_changed(void){
   sqlite3_close(dbRemote);
   rm(zRemote);
   rm(zSrc);
+}
+
+static void interruptBeforeInstall(void *pArg){
+  sqlite3_interrupt((sqlite3*)pArg);
+}
+
+static void test_file_download_interrupt(void){
+  const char *aSql[] = {
+    "SELECT dolt_fetch('origin','main');",
+    "SELECT dolt_pull('origin','main');"
+  };
+  char zRemote[256], zSrc[256], zClone[256], zSql[512];
+  sqlite3 *dbRemote = 0, *dbSrc = 0, *dbClone = 0;
+  int i;
+  snprintf(zRemote, sizeof(zRemote), DOLTLITE_TEST_TMPDIR "/interrupt_remote_%d.db", (int)getpid());
+  snprintf(zSrc, sizeof(zSrc), DOLTLITE_TEST_TMPDIR "/interrupt_src_%d.db", (int)getpid());
+  snprintf(zClone, sizeof(zClone), DOLTLITE_TEST_TMPDIR "/interrupt_clone_%d.db", (int)getpid());
+  rm(zRemote);
+  rm(zSrc);
+  rm(zClone);
+  check("interrupt: open remote", sqlite3_open(zRemote, &dbRemote)==SQLITE_OK);
+  check("interrupt: seed remote", exec(dbRemote,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);"
+      "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
+  sqlite3_snprintf(sizeof(zSql), zSql, "SELECT dolt_clone('file://%s');", zRemote);
+  check("interrupt: open source", sqlite3_open(zSrc, &dbSrc)==SQLITE_OK);
+  check("interrupt: clone old tip", exec(dbSrc, zSql)==SQLITE_OK);
+  check("interrupt: advance remote", exec(dbRemote,
+      "INSERT INTO t VALUES(2); SELECT dolt_commit('-Am','peer');")==SQLITE_OK);
+  for(i=0; i<2; i++){
+    int rc;
+    doltliteTestSetBeforeRefInstallHook(interruptBeforeInstall, dbSrc);
+    rc = exec(dbSrc, aSql[i]);
+    doltliteTestSetBeforeRefInstallHook(0, 0);
+    check(i ? "file pull stops before installing refs"
+            : "file fetch stops before installing refs", rc==SQLITE_INTERRUPT);
+    check("interrupted download leaves tracking and working refs untouched",
+          sqlite3_get_autocommit(dbSrc)
+          && value(dbSrc, "SELECT count(*) FROM t")==1
+          && value(dbSrc, "SELECT latest_commit_message='base' FROM "
+                          "dolt_remote_branches WHERE name='remotes/origin/main'")==1);
+  }
+  check("fetch and pull retry after interruption",
+        exec(dbSrc, aSql[0])==SQLITE_OK && exec(dbSrc, aSql[1])==SQLITE_OK
+        && value(dbSrc, "SELECT count(*) FROM t")==2);
+  check("interrupt: open clone target", sqlite3_open(zClone, &dbClone)==SQLITE_OK);
+  doltliteTestSetBeforeRefInstallHook(interruptBeforeInstall, dbClone);
+  check("file clone stops before installing refs", exec(dbClone, zSql)==SQLITE_INTERRUPT);
+  doltliteTestSetBeforeRefInstallHook(0, 0);
+  check("interrupted clone leaves the target empty",
+        sqlite3_get_autocommit(dbClone)
+        && value(dbClone, "SELECT count(*) FROM dolt_remotes")==0);
+  check("file clone can retry on the same connection",
+        exec(dbClone, zSql)==SQLITE_OK && value(dbClone, "SELECT count(*) FROM t")==2);
+  sqlite3_close(dbClone);
+  rm(zClone);
+  check("resume: add a second remote root",
+        exec(dbRemote, "SELECT dolt_branch('other','HEAD~1');")==SQLITE_OK);
+  check("resume: open partial clone", sqlite3_open(zClone, &dbClone)==SQLITE_OK);
+  {
+    ChunkStore *src = doltliteGetChunkStore(dbRemote);
+    ChunkStore *dst = doltliteGetChunkStore(dbClone);
+    ProllyHash tip, stored;
+    u8 *data = 0;
+    int nData = 0;
+    check("resume: read one root", chunkStoreFindBranch(src, "main", &tip)==SQLITE_OK
+        && chunkStoreGet(src, &tip, &data, &nData)==SQLITE_OK);
+    check("resume: persist the root without any descendants",
+          chunkStoreLockAndRefresh(dst)==SQLITE_OK
+          && chunkStorePut(dst, data, nData, &stored)==SQLITE_OK
+          && chunkStoreCommit(dst)==SQLITE_OK);
+    chunkStoreUnlock(dst);
+    sqlite3_free(data);
+  }
+  check("clone resumes with a partial root and a missing root",
+        exec(dbClone, zSql)==SQLITE_OK
+        && value(dbClone, "SELECT count(*) FROM dolt_remote_branches")==2
+        && value(dbClone, "SELECT count(*) FROM t")==2);
+  sqlite3_close(dbClone);
+  sqlite3_close(dbSrc);
+  sqlite3_close(dbRemote);
+  rm(zClone);
+  rm(zSrc);
+  rm(zRemote);
 }
 
 /* Diverged tips are a fast-forward refusal, not lock contention. */
@@ -452,6 +560,7 @@ int main(void){
   check("empty_delete_target_is_misuse",
         doltlitePushAs(0, 0, 0, ":", 0, 0, 0)==SQLITE_MISUSE);
   test_lock_busy_not_refs_changed();
+  test_file_download_interrupt();
   test_push_waits_for_busy_timeout();
   test_fetch_pull_wait_for_local_busy_timeout();
   test_diverged_is_not_lock();

@@ -579,6 +579,9 @@ static int syncChunks(
   int rc, i;
 
   pSrc->zMissingChunkError[0] = 0;
+  if( doltliteRemoteInterrupted(pSrc) || doltliteRemoteInterrupted(pDst) ){
+    return SQLITE_INTERRUPT;
+  }
   pB = sqlite3_malloc64(sizeof(*pB));
   if( !pB ) return SQLITE_NOMEM;
 
@@ -605,6 +608,10 @@ static int syncChunks(
   while( rc==SQLITE_OK && syncQueuePending(&queue) > 0 ){
     int nBatch = 0;
 
+    if( doltliteRemoteInterrupted(pSrc) || doltliteRemoteInterrupted(pDst) ){
+      rc = SQLITE_INTERRUPT;
+      break;
+    }
     while( nBatch < SYNC_BATCH_SIZE
         && syncQueuePop(&queue, &pB->aBatch[nBatch]) ){
       nBatch++;
@@ -703,6 +710,10 @@ static int syncChunks(
   prollyHashSetFree(&seen);
   syncQueueFree(&queue);
   sqlite3_free(pB);
+  if( rc==SQLITE_OK
+   && (doltliteRemoteInterrupted(pSrc) || doltliteRemoteInterrupted(pDst)) ){
+    rc = SQLITE_INTERRUPT;
+  }
   return rc;
 }
 
@@ -754,6 +765,7 @@ static int remoteGetChunks(DoltliteRemote *pRemote, const ProllyHash *aHash,
   memset(anData, 0, nHash*sizeof(*anData));
   while( i<nHash && rc==SQLITE_OK ){
     int nRead;
+    if( doltliteRemoteInterrupted(pRemote) ) return SQLITE_INTERRUPT;
     /* A lazy store faults each absent chunk with its own origin request;
     ** fetch this batch's absent chunks in one batched request first. */
     if( pStore->pChunkSource && i>=iPrefetched ){
@@ -810,9 +822,19 @@ void doltliteRemoteSetBusyHandler(
   p->pBusyArg = pBusyArg;
 }
 
+int doltliteRemoteInterrupted(DoltliteRemote *p){
+  return p && p->db && sqlite3_is_interrupted(p->db)
+      && !doltliteVcInterruptDeferred(p->db, 0);
+}
+
+void doltliteRemoteInstalled(DoltliteRemote *p){
+  if( p->db ) doltliteVcCommandInstalled(p->db);
+}
+
 /* A remote opened outside a connection has no busy handler to consult; keep
 ** the fixed schedule for it rather than failing on the first contention. */
 static int fsBusyRetry(DoltliteRemote *pRemote, int nBusy){
+  if( doltliteRemoteInterrupted(pRemote) ) return 0;
   if( pRemote && pRemote->xBusy ) return pRemote->xBusy(pRemote->pBusyArg);
   if( nBusy>=20 ) return 0;
   sqlite3_sleep(50);
@@ -822,9 +844,13 @@ static int fsBusyRetry(DoltliteRemote *pRemote, int nBusy){
 static int localLockWithBusy(DoltliteRemote *pRemote, ChunkStore *cs){
   int nBusy = 0;
   int rc;
+  if( doltliteRemoteInterrupted(pRemote) ) return SQLITE_INTERRUPT;
   do {
     rc = chunkStoreLockAndRefresh(cs);
   }while( rc==SQLITE_BUSY && fsBusyRetry(pRemote, nBusy++) );
+  if( rc==SQLITE_BUSY && doltliteRemoteInterrupted(pRemote) ){
+    rc = SQLITE_INTERRUPT;
+  }
   return rc;
 }
 
@@ -844,6 +870,7 @@ static int fsLockAndForceRefresh(DoltliteRemote *pRemote, ChunkStore *cs){
 
 static int fsEnsureLocked(FsRemote *p){
   int rc;
+  if( doltliteRemoteInterrupted(&p->base) ) return SQLITE_INTERRUPT;
   if( p->locked ) return SQLITE_OK;
   rc = fsLockAndForceRefresh(&p->base, &p->store);
   if( rc!=SQLITE_OK ) return rc;
@@ -863,6 +890,7 @@ static int fsGetRefs(DoltliteRemote *pRemote, u8 **ppData, int *pnData){
   FsRemote *p = (FsRemote*)pRemote;
   int changed = 0;
   int rc;
+  if( doltliteRemoteInterrupted(pRemote) ) return SQLITE_INTERRUPT;
   if( p->locked ){
     return remoteGetRefs(pRemote, ppData, pnData);
   }
@@ -950,7 +978,9 @@ static int fsCheckRefsIf(
 
 static int fsCommit(DoltliteRemote *pRemote){
   FsRemote *p = (FsRemote*)pRemote;
-  int rc = doltliteRemotePersistRefs(&p->store);
+  int rc = doltliteRemoteInterrupted(pRemote) ? SQLITE_INTERRUPT
+         : doltliteRemotePersistRefs(&p->store);
+  if( rc==SQLITE_OK ) doltliteRemoteInstalled(pRemote);
   if( p->locked ){
     if( rc!=SQLITE_OK ) chunkStoreRollback(&p->store);
     chunkStoreUnlock(&p->store);
@@ -1231,6 +1261,7 @@ static int localPutChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
   LocalAsRemote *p = (LocalAsRemote*)pRemote;
   int rc;
 
+  if( doltliteRemoteInterrupted(pRemote) ) return SQLITE_INTERRUPT;
   /* Chunks are content-addressed and unreferenced until the tracking ref is
   ** installed, so the download itself does not hold the graph lock. */
   rc = remotePutChunk(pRemote, pHash, pData, nData);
@@ -1349,6 +1380,7 @@ static DoltliteRemote *doltliteLocalAsRemote(ChunkStore *pLocal,
   if( pPeer ){
     p->base.xBusy = pPeer->xBusy;
     p->base.pBusyArg = pPeer->pBusyArg;
+    p->base.db = pPeer->db;
   }
 
   p->base.xGetChunk = remoteGetChunk;
@@ -2920,7 +2952,11 @@ static int installFetchedRefs(
     refsDetached = 1;
     rc = chunkStoreInstallRefsBlob(pLocal, nextData, nNextData);
   }
-  if( rc==SQLITE_OK && commitRefs ) rc = chunkStoreCommit(pLocal);
+  if( rc==SQLITE_OK && commitRefs ){
+    rc = doltliteRemoteInterrupted(pRemote) ? SQLITE_INTERRUPT
+         : chunkStoreCommit(pLocal);
+    if( rc==SQLITE_OK ) doltliteRemoteInstalled(pRemote);
+  }
 
   if( refsDetached ){
     if( rc==SQLITE_OK ){
@@ -3315,7 +3351,9 @@ int doltliteCloneLazy(
     rc = chunkStoreInstallRefsBlob(pLocal, pLocalRefs, nLocalRefs);
   }
   if( rc==SQLITE_OK ){
-    rc = chunkStoreCommit(pLocal);
+    rc = doltliteRemoteInterrupted(pRemote) ? SQLITE_INTERRUPT
+         : chunkStoreCommit(pLocal);
+    if( rc==SQLITE_OK ) doltliteRemoteInstalled(pRemote);
   }
   if( haveSnapshot ){
     if( rc==SQLITE_OK ){
@@ -3516,10 +3554,12 @@ int doltliteClone(
     goto clone_restore_refs;
   }
 
-  rc = chunkStoreCommit(pLocal);
+  rc = doltliteRemoteInterrupted(pRemote) ? SQLITE_INTERRUPT
+       : chunkStoreCommit(pLocal);
   if( rc!=SQLITE_OK ){
     goto clone_restore_refs;
   }
+  doltliteRemoteInstalled(pRemote);
 
   if( refsDetached ) csFreeSavedRefsState(&savedRefs);
   if( locked ) chunkStoreUnlock(pLocal);

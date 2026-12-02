@@ -676,7 +676,7 @@ static int testPollUntilEintr(void) {
   pfd.fd = fds[0];
   pfd.events = POLLIN;
   pfd.revents = 0;
-  pollRc = doltlitePollUntil(&pfd, doltliteMonotonicMs() + 2000);
+  pollRc = doltlitePollUntil(&pfd, doltliteMonotonicMs() + 2000, 0, 0);
   setitimer(ITIMER_REAL, &zeroItv, NULL);
   gPollWakeFd = -1;
 
@@ -705,7 +705,7 @@ static int testPollUntilEintr(void) {
   pfd.events = POLLIN;
   pfd.revents = 0;
   start = doltliteMonotonicMs();
-  pollRc = doltlitePollUntil(&pfd, start + 1000);
+  pollRc = doltlitePollUntil(&pfd, start + 1000, 0, 0);
   elapsed = doltliteMonotonicMs() - start;
   setitimer(ITIMER_REAL, &zeroItv, NULL);
   timeoutSigs = (int)gPollEintrCount;
@@ -731,7 +731,7 @@ static int testPollUntilEintr(void) {
     goto cleanup;
   }
   snprintf(portStr, sizeof(portStr), "%u", (unsigned)ntohs(addr.sin_port));
-  cliFd = doltliteTcpConnect("127.0.0.1", portStr, 2000);
+  cliFd = doltliteTcpConnect("127.0.0.1", portStr, 2000, 0, 0);
   if (cliFd < 0) {
     printf("FAIL  testPollUntilEintr: doltliteTcpConnect loopback failed\n");
     goto cleanup;
@@ -839,7 +839,7 @@ static int testSlowDripHandshakeDeadline(const char *caFile) {
   }
 
   start = doltliteMonotonicMs();
-  c = doltliteConnOpenTimeout("127.0.0.1", port, 1, 400);
+  c = doltliteConnOpenTimeout("127.0.0.1", port, 1, 400, 0, 0);
   elapsed = doltliteMonotonicMs() - start;
 
   if (caFile && caFile[0] != '\0') {

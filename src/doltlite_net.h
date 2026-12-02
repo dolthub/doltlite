@@ -163,18 +163,23 @@ static inline int doltliteSocketConnectPending(void) {
 #endif
 }
 
-static inline int doltlitePollUntil(doltlite_pollfd *pfd, long long deadline) {
+static inline int doltlitePollUntil(
+  doltlite_pollfd *pfd, long long deadline, int (*xCancel)(void*), void *pArg
+) {
   for (;;) {
     long long remaining = deadline - doltliteMonotonicMs();
     int waitMs;
     int rc;
+    if (xCancel && xCancel(pArg)) return -1;
     if (remaining <= 0) return 0;
     waitMs = remaining > 0x7fffffff ? 0x7fffffff : (int)remaining;
+    if (xCancel && waitMs > 100) waitMs = 100;
     pfd->revents = 0;
     rc = doltlitePoll(pfd, 1, waitMs);
 #ifndef _WIN32
     if (rc < 0 && errno == EINTR) continue;
 #endif
+    if (rc == 0 && xCancel) continue;
     return rc;
   }
 }
@@ -216,7 +221,9 @@ static inline long long doltliteConnectAttemptDeadline(
 
 static inline int doltliteTcpConnectAddrs(
   const struct addrinfo *res,
-  int timeoutMs
+  int timeoutMs,
+  int (*xCancel)(void*),
+  void *pArg
 ) {
   const struct addrinfo *ai;
   long long deadline = timeoutMs > 0
@@ -229,6 +236,7 @@ static inline int doltliteTcpConnectAddrs(
   for (ai = res; ai != NULL; ai = ai->ai_next, nRemaining--) {
     int connected = 0;
     int rc;
+    if (xCancel && xCancel(pArg)) break;
     fd = (int)socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (fd < 0) continue;
 
@@ -251,7 +259,7 @@ static inline int doltliteTcpConnectAddrs(
         pfd.fd = fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
-        if (doltlitePollUntil(&pfd, attemptDeadline) > 0
+        if (doltlitePollUntil(&pfd, attemptDeadline, xCancel, pArg) > 0
          && getsockopt(fd, SOL_SOCKET, SO_ERROR,
 #ifdef _WIN32
                        (char *)&soError,
@@ -278,7 +286,9 @@ static inline int doltliteTcpConnectAddrs(
 static inline int doltliteTcpConnect(
   const char *host,
   const char *port,
-  int timeoutMs
+  int timeoutMs,
+  int (*xCancel)(void*),
+  void *pArg
 ) {
   struct addrinfo hints;
   struct addrinfo *res = NULL;
@@ -290,7 +300,7 @@ static inline int doltliteTcpConnect(
   hints.ai_socktype = SOCK_STREAM;
   if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
 
-  fd = doltliteTcpConnectAddrs(res, timeoutMs);
+  fd = doltliteTcpConnectAddrs(res, timeoutMs, xCancel, pArg);
   freeaddrinfo(res);
   return fd;
 }
