@@ -6,8 +6,8 @@
 # Counts are per gate -- one divergent assertion, or one expected crash.
 # Lowering a number is the point. Raising one is a deliberate act that belongs
 # in a PR description.
-gates 4839
+gates 4840
 intentional 3719
-unsupported 1101
+unsupported 1102
 harness 18
 engine-gap 1

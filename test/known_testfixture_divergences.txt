@@ -5280,6 +5280,7 @@ dbdata dbdata-2.1 class=unsupported issue=947  # sqlite_dbdata decodes stock pag
 dbdata dbdata-2.2 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
 dbdata dbdata-2.3 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
 dbdata dbdata-3.5 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
+dbdata dbdata-3.6 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
 busy busy-4.4 class=unsupported issue=2490  # the trigger writes an ATTACHed second file in the same statement
 busy busy-4.5 class=unsupported issue=2490  # the trigger writes an ATTACHed second file in the same statement
 corruptN corruptN-8.1.1 class=intentional  # stock SQLite serialization is not a DoltLite image; the suite runs against SQLite files
