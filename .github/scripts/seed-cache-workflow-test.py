@@ -168,6 +168,45 @@ def macos_watchdog_reports_failures():
     checks += 1
 
 
+# A cache saved on a pull request ref is invisible to every other pull request.
+# These two have no build to key on, so the only copy PRs can share is the one
+# seeded on the default branch, and it has to land under the key PRs ask for.
+def shared_caches_are_seeded():
+    global checks
+    seed = jobs('seed-ci-caches.yml')
+    key = re.compile(r'^        key: (playwright-.+)$', re.M)
+    consumer = (workflows / 'test-embeddings.yml').read_text()
+    used = key.search(consumer)
+    assert used, 'test-embeddings no longer restores a Playwright cache'
+    assert key.search(seed['playwright'][0])[1] == used[1], \
+        'the seeded Playwright cache key differs from the one PR CI restores'
+    step = consumer[:used.start()].rsplit('- uses: ', 1)[1].split('\n', 1)[0]
+    assert step == 'actions/cache/restore@v4', \
+        'PR CI must only restore the Playwright cache; a PR-saved copy is per-PR'
+    checks += 1
+
+    def packages(text, where):
+        lines = text.split('\n')
+        at = next((i for i, line in enumerate(lines)
+                   if line.lstrip().startswith('install: ')), None)
+        assert at is not None, f'{where} no longer installs MSYS2 packages'
+        indent = len(lines[at]) - len(lines[at].lstrip())
+        words = lines[at].split('install: ', 1)[1].split()
+        for line in lines[at + 1:]:
+            if not line.strip() or len(line) - len(line.lstrip()) <= indent:
+                break
+            words += line.split()
+        return ' '.join(words)
+
+    seeded = packages(seed['msys2-packages'][0], 'the seed job')
+    lists = {packages((repo / '.github' / path).read_text(), path)
+             for path in ('workflows/platform-test.yml', 'workflows/windows-suites.yml',
+                          'actions/checked-build/action.yml')}
+    assert lists == {seeded}, \
+        f'the seeded MSYS2 package list must match PR CI exactly: {sorted(lists)} vs {seeded}'
+    checks += 1
+
+
 for value, expected in (
     ('45', 45),
     ("${{ inputs.platform == 'windows' && 30 || 45 }}", 45),
@@ -183,4 +222,5 @@ scheduled_workflows_report()
 heartbeat_covers_every_watchdog()
 watchdog_arms_on_every_bad_end()
 macos_watchdog_reports_failures()
+shared_caches_are_seeded()
 print(f'Seed cache budgets and scheduled-workflow reporting: {checks} checks passed')
