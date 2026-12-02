@@ -107,6 +107,8 @@ def alter_response(response, mode):
         lines[length_index] = f"Content-Length: {length + 1}".encode()
     elif mode == "transfer":
         lines.append(b"Transfer-Encoding: chunked")
+    elif mode == "te-gzip":
+        lines[length_index] = b"Transfer-Encoding: gzip"
     return b"\r\n".join(lines) + sep + body
 
 def keepalive_response(response):
@@ -120,10 +122,33 @@ def keepalive_response(response):
     lines.append(b"Connection: keep-alive")
     return b"\r\n".join(lines) + sep + body
 
+def chunked_keepalive_response(response):
+    head, sep, body = response.partition(b"\r\n\r\n")
+    if not sep:
+        return response
+    lines = [
+        line for line in head.split(b"\r\n")
+        if not line.lower().startswith(b"connection:")
+        and not line.lower().startswith(b"content-length:")
+        and not line.lower().startswith(b"transfer-encoding:")
+    ]
+    lines.append(b"Transfer-Encoding: chunked")
+    lines.append(b"Connection: keep-alive")
+    chunks = []
+    step = max(1, len(body) // 3) if body else 1
+    off = 0
+    while off < len(body):
+        part = body[off:off + step]
+        ext = b";ext=test" if off == 0 else b""
+        chunks.append(f"{len(part):x}".encode() + ext + b"\r\n" + part + b"\r\n")
+        off += len(part)
+    chunks.append(b"0;done=1\r\nX-Proxy-Trailer: ok\r\n\r\n")
+    return b"\r\n".join(lines) + sep + b"".join(chunks)
+
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         global budget_get_count
-        keepalive = response_mode() in ("keepalive", "stale", "budget")
+        keepalive = response_mode() in ("keepalive", "stale", "budget", "chunked", "interim100")
         if keepalive:
             with open(connection_log, "a") as f:
                 f.write("connection\n")
@@ -195,15 +220,31 @@ class Handler(socketserver.BaseRequestHandler):
                 return
             if mode == "budget" and budget_request == 3:
                 time.sleep(0.65)
-            if mode in ("keepalive", "stale", "budget"):
+            if mode == "304-cl":
+                try:
+                    self.request.sendall(
+                        b"HTTP/1.1 304 Not Modified\r\n"
+                        b"Content-Length: 1000\r\n"
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    time.sleep(2.5)
+                except OSError:
+                    pass
+                return
+            if mode == "chunked":
+                response = chunked_keepalive_response(response)
+            elif mode in ("keepalive", "stale", "budget", "interim100"):
                 response = keepalive_response(response)
             else:
                 response = alter_response(response, mode)
             try:
+                if mode == "interim100":
+                    self.request.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    time.sleep(0.01)
                 self.request.sendall(response)
             except OSError:
                 return
-            if mode not in ("keepalive", "budget"):
+            if mode not in ("keepalive", "budget", "chunked", "interim100"):
                 return
 
 class Server(socketserver.ThreadingTCPServer):
@@ -346,7 +387,7 @@ finally:
 PY
 echo "http remote rejected unsafe URL characters: PASS"
 
-for mode in invalid duplicate overflow over-cap truncated transfer; do
+for mode in invalid duplicate overflow over-cap truncated transfer te-gzip; do
   printf '%s\n' "$mode" >"$TMP/response-mode"
   if "$DOLTLITE" "$TMP/bad-response-$mode.db" \
       "SELECT dolt_clone('$URL');" >"$TMP/bad-response-$mode.out" 2>&1; then
@@ -426,5 +467,87 @@ if elapsed > 1.8:
     sys.exit(1)
 PY
 echo "http remote retry deadline: PASS"
+
+printf '%s\n' chunked >"$TMP/response-mode"
+: >"$TMP/connections"
+: >"$TMP/requests"
+result=$("$DOLTLITE" "$TMP/chunked-clone.db" \
+  "SELECT dolt_clone('$URL'); SELECT count(*) FROM users;" \
+  2>&1 | tr -d '\r') || {
+  echo "FAIL: chunked clone failed: $result"
+  exit 1
+}
+if [ "$result" != $'0\n3' ]; then
+  echo "FAIL: unexpected chunked clone result: $result"
+  exit 1
+fi
+result=$("$DOLTLITE" "$TMP/chunked-clone.db" \
+  "INSERT INTO users VALUES(4,'dana'); SELECT dolt_commit('-Am','add dana'); SELECT dolt_push('origin','main');" \
+  2>&1 | tr -d '\r') || {
+  echo "FAIL: chunked push failed: $result"
+  exit 1
+}
+echo "http remote chunked keep-alive clone/push: PASS"
+
+printf '%s\n' interim100 >"$TMP/response-mode"
+result=$("$DOLTLITE" "$TMP/interim-clone.db" \
+  "SELECT dolt_clone('$URL'); SELECT count(*) FROM users;" \
+  2>&1 | tr -d '\r') || {
+  echo "FAIL: 100 Continue clone failed: $result"
+  exit 1
+}
+if [ "$result" != $'0\n4' ]; then
+  echo "FAIL: unexpected 100 Continue clone result: $result"
+  exit 1
+fi
+echo "http remote 100 Continue keep-alive clone: PASS"
+
+printf '%s\n' stale >"$TMP/response-mode"
+result=$("$DOLTLITE" "$TMP/interim-clone.db" \
+  "INSERT INTO users VALUES(5,'eve'); SELECT dolt_commit('-Am','add eve'); SELECT dolt_push('origin','main');" \
+  2>&1 | tr -d '\r') || {
+  echo "FAIL: stale keep-alive push failed: $result"
+  exit 1
+}
+result=$("$DOLTLITE" "$TMP/stale-verify.db" \
+  "SELECT dolt_clone('$URL'); SELECT count(*) FROM users;" \
+  2>&1 | tr -d '\r') || {
+  echo "FAIL: verify clone after stale push failed: $result"
+  exit 1
+}
+if [ "$result" != $'0\n5' ]; then
+  echo "FAIL: unexpected count after stale push: $result"
+  exit 1
+fi
+echo "http remote stale keep-alive push: PASS"
+
+printf '%s\n' 304-cl >"$TMP/response-mode"
+python3 - "$DOLTLITE" "$TMP/not-modified.db" "$URL" <<'PY'
+import os
+import subprocess
+import sys
+import time
+
+doltlite, db_path, url = sys.argv[1:]
+env = os.environ.copy()
+env["DOLTLITE_HTTP_TIMEOUT_MS"] = "3000"
+start = time.monotonic()
+proc = subprocess.run(
+    [doltlite, db_path, f"SELECT dolt_clone('{url}');"],
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    timeout=6,
+    text=True,
+)
+elapsed = time.monotonic() - start
+if proc.returncode == 0:
+    print("FAIL: 304 clone unexpectedly succeeded")
+    sys.exit(1)
+if elapsed > 1.5:
+    print(f"FAIL: 304 Not Modified with Content-Length hung ({elapsed:.2f}s)")
+    sys.exit(1)
+PY
+echo "http remote 304 Not Modified with Content-Length: PASS"
 
 echo "http remote empty POST Content-Length: PASS"

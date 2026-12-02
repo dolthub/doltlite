@@ -297,6 +297,40 @@ int doltliteConnTimeoutRemaining(DoltliteConn *c) {
   return remaining > 0x7fffffff ? 0x7fffffff : (int)remaining;
 }
 
+int doltliteConnIsStale(DoltliteConn *c) {
+  short revents = 0;
+  if (!c || c->net.fd < 0) return 1;
+  if (c->useTls && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0) return 1;
+  if (!doltliteSocketPollIdle(c->net.fd, &revents)) return 0;
+  if (revents == 0 || (revents & (POLLERR | POLLHUP | POLLNVAL))) return 1;
+  if (!c->useTls) return 1;
+  if (revents & POLLIN) {
+    long long savedDeadline = c->deadlineMs;
+    int savedIdle = c->idleTimeoutMs;
+    int savedTimedOut = c->timedOut;
+    unsigned char b;
+    int r;
+    int restoreRc;
+    c->deadlineMs = 0;
+    c->idleTimeoutMs = 0;
+    c->timedOut = 0;
+    if (doltliteSocketSetBlocking(c->net.fd, 0) != 0) {
+      c->deadlineMs = savedDeadline;
+      c->idleTimeoutMs = savedIdle;
+      c->timedOut = savedTimedOut;
+      return 1;
+    }
+    r = connReadOnce(c, &b, 1);
+    restoreRc = doltliteSocketSetBlocking(c->net.fd, 1);
+    c->deadlineMs = savedDeadline;
+    c->idleTimeoutMs = savedIdle;
+    c->timedOut = savedTimedOut;
+    if (restoreRc != 0) return 1;
+    if (r == -2 && mbedtls_ssl_get_bytes_avail(&c->ssl) == 0) return 0;
+  }
+  return 1;
+}
+
 void doltliteConnClose(DoltliteConn *c) {
   if (!c) return;
   if (c->useTls) {
