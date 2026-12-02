@@ -1431,12 +1431,17 @@ db eval {
 db close
 foreach {name open} {
   uri-mode-ro {sqlite3 db file:[file normalize test.db]/exp?mode=ro -uri 1}
+  uri-immutable {sqlite3 db file:[file normalize test.db]/exp?immutable=1 -uri 1}
+  uri-mode-ro-nolock {sqlite3 db file:[file normalize test.db]/exp?mode=ro&nolock=1 -uri 1}
   open-readonly {sqlite3 db [file normalize test.db]/exp -readonly 1}
 } {
   eval $open
   do_execsql_test readonly-$name.read {
     SELECT id, name FROM users;
   } {1 a}
+  do_test readonly-$name.attached-readonly {
+    sqlite3_db_readonly db dolt_nonlocal:main
+  } 1
   foreach {op sql} {
     local {INSERT INTO loc VALUES(10,'ro')}
     insert {INSERT INTO users VALUES(10,'ro')}
@@ -1455,5 +1460,337 @@ foreach {name open} {
   db close
 }
 sqlite3 db test.db
+
+# Transient nonlocalAttach error (e.g. attach limit temporarily exhausted)
+# marks state stale so subsequent statements retry and recover cleanly.
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  SELECT dolt_commit('-Am','rule');
+}
+db close
+sqlite3 db [file normalize test.db]/other
+do_test nonlocal-attach-retry-after-error {
+  set old_lim [sqlite3_limit db SQLITE_LIMIT_ATTACHED 0]
+  set r1 [catchsql {SELECT id, name FROM users}]
+  set r2 [catchsql {SELECT count(*) FROM notes}]
+  sqlite3_limit db SQLITE_LIMIT_ATTACHED $old_lim
+  set r3 [catchsql {SELECT id, name FROM users}]
+  list [lindex $r1 0] $r2 $r3
+} {1 {0 0} {0 {1 base}}}
+
+# Deferred DETACH (during active VDBE or open transaction on the target)
+# retries once idle instead of leaking a hidden ATTACH slot.
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  INSERT INTO notes VALUES(1,'n1');
+  SELECT dolt_commit('-Am','rule');
+}
+do_test nonlocal-deferred-detach-txn {
+  db eval {
+    BEGIN;
+    SELECT id FROM users;
+    DELETE FROM dolt_nonlocal_tables;
+    COMMIT;
+  }
+  set old_lim [sqlite3_limit db SQLITE_LIMIT_ATTACHED 1]
+  set r1 [catchsql {SELECT count(*) FROM notes}]
+  set r2 [catchsql {ATTACH ':memory:' AS a1; DETACH a1;}]
+  sqlite3_limit db SQLITE_LIMIT_ATTACHED $old_lim
+  list $r1 $r2
+} {{0 1} {0 {}}}
+
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  INSERT INTO notes VALUES(1,'n1');
+  SELECT dolt_commit('-Am','rule');
+}
+do_test nonlocal-deferred-detach-drop-table {
+  db eval {
+    BEGIN;
+    SELECT id FROM users;
+    DROP TABLE dolt_nonlocal_tables;
+    COMMIT;
+  }
+  set old_lim [sqlite3_limit db SQLITE_LIMIT_ATTACHED 1]
+  set r1 [catchsql {SELECT count(*) FROM notes}]
+  set r2 [catchsql {ATTACH ':memory:' AS a1; DETACH a1;}]
+  sqlite3_limit db SQLITE_LIMIT_ATTACHED $old_lim
+  list $r1 $r2
+} {{0 1} {0 {}}}
+
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  INSERT INTO notes VALUES(1,'n1');
+  SELECT dolt_commit('-Am','rule');
+}
+do_test nonlocal-deferred-detach-active-vdbe {
+  db eval {SELECT id FROM users}
+  db eval {SELECT id FROM notes} {
+    db eval {DELETE FROM dolt_nonlocal_tables}
+  }
+  set old_lim [sqlite3_limit db SQLITE_LIMIT_ATTACHED 1]
+  set r1 [catchsql {SELECT count(*) FROM notes}]
+  set r2 [catchsql {ATTACH ':memory:' AS a1; DETACH a1;}]
+  sqlite3_limit db SQLITE_LIMIT_ATTACHED $old_lim
+  list $r1 $r2
+} {{0 1} {0 {}}}
+
+# doltliteNonlocalYield handles @branch and file: URI query syntax.
+foreach {yname yspec} {
+  at-branch {[file normalize test.db]@main}
+  uri-slash {file:[file normalize test.db]/main?mode=rw}
+  uri-at    {file:[file normalize test.db]@main?mode=rw}
+} {
+  nl_reset
+  db eval {
+    INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+    SELECT dolt_commit('-Am','rule');
+  }
+  db close
+  sqlite3 db file:[file normalize test.db]/other -uri 1
+  set path [subst $yspec]
+  do_test nonlocal-yield-$yname.handover {
+    db eval {SELECT id FROM users}
+    db eval "ATTACH '$path' AS m"
+    db eval {
+      BEGIN;
+      INSERT INTO users VALUES(2,'via-nl');
+      INSERT INTO m.users VALUES(3,'via-m');
+      INSERT INTO notes VALUES(1,'local');
+      COMMIT;
+      DETACH m;
+    }
+    db eval {SELECT id, name FROM users ORDER BY id}
+  } {1 base 2 via-nl 3 via-m}
+  do_test nonlocal-yield-$yname.target {
+    nl_disk main {SELECT id, name FROM users ORDER BY id}
+  } {1 base 2 via-nl 3 via-m}
+}
+
+# Internal nonlocal sync, ATTACH, DETACH, and yield are shielded from user authorizers.
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  SELECT dolt_commit('-Am','rule');
+}
+db close
+sqlite3 db [file normalize test.db]/other
+do_test nonlocal-auth-shield {
+  proc nl_auth {code arg1 arg2 arg3 arg4} {
+    if {$code eq "SQLITE_ATTACH" || $code eq "SQLITE_DETACH"} {
+      return SQLITE_DENY
+    }
+    if {$code eq "SQLITE_READ" && $arg1 eq "dolt_nonlocal_tables"} {
+      return SQLITE_DENY
+    }
+    return SQLITE_OK
+  }
+  db authorizer nl_auth
+  set r1 [catchsql {SELECT id, name FROM users}]
+  set r2 [catchsql {INSERT INTO users VALUES(2,'auth')}]
+  db authorizer {}
+  db eval {DELETE FROM dolt_nonlocal_tables}
+  db authorizer nl_auth
+  set old_lim [sqlite3_limit db SQLITE_LIMIT_ATTACHED 1]
+  set r3 [catchsql {SELECT count(*) FROM notes}]
+  db authorizer {}
+  set r4 [catchsql {ATTACH ':memory:' AS a1; DETACH a1;}]
+  sqlite3_limit db SQLITE_LIMIT_ATTACHED $old_lim
+  list $r1 $r2 $r3 $r4
+} {{0 {1 base}} {0 {}} {0 0} {0 {}}}
+
+# CREATE TEMP TRIGGER on a nonlocal table (with no local table of that name)
+# and firing of existing TEMP triggers on nonlocal tables.
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  INSERT INTO dolt_nonlocal_tables VALUES('staff','main','users','immediate');
+  SELECT dolt_commit('-Am','rules');
+  CREATE TEMP TABLE audit(tag TEXT, id INT, name TEXT);
+}
+do_execsql_test nonlocal-temp-trigger.create-and-fire {
+  CREATE TEMP TRIGGER tr_u_ins AFTER INSERT ON users BEGIN
+    INSERT INTO audit VALUES('ins', NEW.id, NEW.name);
+  END;
+  CREATE TEMP TRIGGER tr_u_upd AFTER UPDATE ON users BEGIN
+    INSERT INTO audit VALUES('upd', NEW.id, NEW.name);
+  END;
+  CREATE TEMP TRIGGER tr_u_del AFTER DELETE ON users BEGIN
+    INSERT INTO audit VALUES('del', OLD.id, OLD.name);
+  END;
+  INSERT INTO users VALUES(2,'bob');
+  UPDATE users SET name='bobby' WHERE id=2;
+  DELETE FROM users WHERE id=2;
+  SELECT tag, id, name FROM audit ORDER BY rowid;
+} {ins 2 bob upd 2 bobby del 2 bobby}
+
+do_execsql_test nonlocal-temp-trigger.alias-and-qualified {
+  DELETE FROM audit;
+  CREATE TEMP TRIGGER tr_staff AFTER INSERT ON staff BEGIN
+    INSERT INTO audit VALUES('staff', NEW.id, NEW.name);
+  END;
+  CREATE TRIGGER temp.tr_main_qual AFTER INSERT ON main.users BEGIN
+    INSERT INTO audit VALUES('qual', NEW.id, NEW.name);
+  END;
+  INSERT INTO staff VALUES(3,'carol');
+  INSERT INTO users VALUES(4,'dave');
+  SELECT tag, id, name FROM audit ORDER BY rowid;
+} {staff 3 carol ins 4 dave qual 4 dave}
+
+do_execsql_test nonlocal-temp-trigger.both-main-and-temp {
+  DELETE FROM audit;
+  CREATE TABLE local_log(id INT, name TEXT);
+  CREATE TRIGGER tr_main_u AFTER INSERT ON users BEGIN
+    INSERT INTO local_log VALUES(NEW.id, NEW.name);
+  END;
+  INSERT INTO users VALUES(5,'eve');
+  SELECT tag, id, name FROM audit ORDER BY rowid;
+  SELECT id, name FROM local_log ORDER BY rowid;
+} {ins 5 eve qual 5 eve 5 eve}
+
+# Existing TEMP trigger created while table was local keeps firing after
+# checkout onto a branch where the table is nonlocal (no local table).
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  SELECT dolt_commit('-Am','rule');
+  SELECT dolt_checkout('main');
+  CREATE TEMP TABLE audit(tag TEXT, id INT, name TEXT);
+  CREATE TEMP TRIGGER tr_pre AFTER INSERT ON users BEGIN
+    INSERT INTO audit VALUES('pre', NEW.id, NEW.name);
+  END;
+  SELECT dolt_checkout('other');
+}
+do_execsql_test nonlocal-temp-trigger.existing-after-checkout {
+  INSERT INTO users VALUES(6,'frank');
+  SELECT tag, id, name FROM audit ORDER BY rowid;
+} {pre 6 frank}
+do_test nonlocal-temp-trigger.existing-landed {
+  nl_disk main {SELECT id, name FROM users ORDER BY id}
+} {1 base 6 frank}
+
+# A TEMP table shadowing a nonlocal name still binds TEMP triggers locally,
+# while explicit main.<name> binds to the nonlocal table.
+nl_reset
+db eval {
+  INSERT INTO dolt_nonlocal_tables VALUES('users','main',NULL,'immediate');
+  SELECT dolt_commit('-Am','rule');
+  CREATE TEMP TABLE audit(tag TEXT, id INT, name TEXT);
+  CREATE TEMP TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+}
+do_execsql_test nonlocal-temp-trigger.temp-table-shadows {
+  CREATE TEMP TRIGGER tr_t AFTER INSERT ON users BEGIN
+    INSERT INTO audit VALUES('temp', NEW.id, NEW.name);
+  END;
+  CREATE TEMP TRIGGER tr_m AFTER INSERT ON main.users BEGIN
+    INSERT INTO audit VALUES('main', NEW.id, NEW.name);
+  END;
+  INSERT INTO users VALUES(99,'in-temp');
+  INSERT INTO main.users VALUES(7,'in-main');
+  SELECT tag, id, name FROM audit ORDER BY rowid;
+  SELECT id, name FROM temp.users;
+  SELECT id, name FROM main.users ORDER BY id;
+} {temp 99 in-temp main 7 in-main 99 in-temp 1 base 7 in-main}
+
+# FK verification against a nonlocal parent sees unflushed pPending writes
+# in the same transaction (including when the nonlocal parent started empty).
+reset_db
+db eval {
+  CREATE TABLE np(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE UNIQUE);
+  SELECT dolt_commit('-Am','init');
+  SELECT dolt_checkout('-b','other');
+  DROP TABLE np;
+  INSERT INTO dolt_nonlocal_tables VALUES('np','main',NULL,'immediate');
+  CREATE TABLE c(id INTEGER PRIMARY KEY, k TEXT REFERENCES np(k));
+  SELECT dolt_commit('-Am','child');
+}
+do_execsql_test nonlocal-fk-unflushed-pending {
+  BEGIN;
+  INSERT INTO np VALUES(1, 'A'||char(0)||'x');
+  PRAGMA foreign_keys=OFF;
+  INSERT INTO c VALUES(1, 'a'||char(0)||'y'), (2, 'missing');
+  PRAGMA foreign_keys=ON;
+  SELECT dolt_verify_constraints('--all');
+  SELECT id FROM dolt_constraint_violations_c ORDER BY id;
+  ROLLBACK;
+} {1 2}
+
+do_execsql_test nonlocal-fk-unflushed-pending-clean {
+  BEGIN;
+  INSERT INTO np VALUES(1, 'A'||char(0)||'x');
+  PRAGMA foreign_keys=OFF;
+  INSERT INTO c VALUES(1, 'a'||char(0)||'y');
+  PRAGMA foreign_keys=ON;
+  SELECT dolt_verify_constraints('--all');
+  SELECT count(*) FROM dolt_constraint_violations;
+  ROLLBACK;
+} {0 0}
+
+# FK verification against a detached tag nonlocal parent uses the attached
+# btree's own ChunkStore and ProllyCache.
+reset_db
+db eval {
+  CREATE TABLE np(k TEXT COLLATE NOCASE PRIMARY KEY);
+  INSERT INTO np VALUES('alpha');
+  SELECT dolt_commit('-Am','v1');
+  SELECT dolt_tag('v1');
+  DELETE FROM np;
+  INSERT INTO np VALUES('beta');
+  SELECT dolt_commit('-Am','v2');
+  SELECT dolt_checkout('-b','other');
+  DROP TABLE np;
+  INSERT INTO dolt_nonlocal_tables VALUES('np','v1',NULL,'immediate');
+  CREATE TABLE c(id INTEGER PRIMARY KEY, k TEXT REFERENCES np(k));
+  PRAGMA foreign_keys=OFF;
+  INSERT INTO c VALUES(1,'ALPHA'),(2,'beta');
+  PRAGMA foreign_keys=ON;
+  SELECT dolt_commit('-Am','child');
+}
+db close
+sqlite3 db [file normalize test.db]/other
+do_execsql_test nonlocal-fk-detached-tag-parent {
+  SELECT dolt_verify_constraints('--all');
+  SELECT id FROM dolt_constraint_violations_c ORDER BY id;
+} {1 2}
+
+# FK verification against a STRICT nonlocal parent with a violating VIRTUAL
+# column suppresses TF_Strict on the nonlocal schema instead of aborting.
+reset_db
+db eval {
+  CREATE TABLE p(id INT PRIMARY KEY, x ANY, pv INT AS (x) VIRTUAL);
+  INSERT INTO p(id, x) VALUES(1, 10);
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_checkout('-b','side');
+  INSERT INTO p(id, x) VALUES(2, 'not_an_int');
+  SELECT dolt_commit('-Am','side');
+  SELECT dolt_checkout('main');
+  CREATE TABLE p2(id INT PRIMARY KEY, x ANY, pv INT AS (x) VIRTUAL) STRICT;
+  INSERT INTO p2(id, x) SELECT id, x FROM p;
+  DROP TABLE p;
+  ALTER TABLE p2 RENAME TO p;
+  SELECT dolt_commit('-Am','strict');
+}
+db eval {BEGIN}
+catchsql {SELECT dolt_merge('side')}
+db eval {
+  DELETE FROM dolt_constraint_violations_p;
+  COMMIT;
+  SELECT dolt_commit('-Am','merged-strict');
+  SELECT dolt_checkout('-b','other');
+  DROP TABLE p;
+  INSERT INTO dolt_nonlocal_tables VALUES('p','main',NULL,'immediate');
+  CREATE TABLE c(id INT PRIMARY KEY, pid INT REFERENCES p(id), pv INT REFERENCES p(pv));
+  PRAGMA foreign_keys=OFF;
+  INSERT INTO c VALUES(1, 1, 10), (2, 2, 10), (3, 99, 10);
+  PRAGMA foreign_keys=ON;
+}
+do_execsql_test nonlocal-fk-strict-parent {
+  SELECT dolt_verify_constraints('--all');
+  SELECT id FROM dolt_constraint_violations_c ORDER BY id;
+} {1 3}
 
 finish_test

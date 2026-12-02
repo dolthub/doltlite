@@ -130,11 +130,13 @@ static const NonlocalRule *nonlocalMatch(DoltliteNonlocal *p, const char *zName)
 }
 
 static int nonlocalLoadRules(sqlite3 *db, DoltliteNonlocal *p){
+  DoltliteAuthShield shield;
   sqlite3_stmt *pStmt = 0;
   int rc;
   nonlocalRulesClear(p);
   p->zBranch = sqlite3_mprintf("%s", doltliteGetSessionBranch(db));
   if( !p->zBranch ) return SQLITE_NOMEM;
+  doltliteAuthShieldEnter(db, &shield);
   rc = sqlite3_prepare_v2(db,
       "SELECT table_name, target_ref, ref_table, options "
       "FROM main.dolt_nonlocal_tables ORDER BY table_name", -1, &pStmt, 0);
@@ -165,6 +167,7 @@ static int nonlocalLoadRules(sqlite3 *db, DoltliteNonlocal *p){
     int rc2 = sqlite3_finalize(pStmt);
     if( rc==SQLITE_OK ) rc = rc2;
   }
+  doltliteAuthShieldLeave(&shield);
   if( rc==SQLITE_OK ){
     p->bLoaded = 1;
   }else{
@@ -213,22 +216,69 @@ static const char *nonlocalSchemaFor(sqlite3 *db, DoltliteNonlocal *p,
   return 0;
 }
 
+static void nonlocalAppendUriPart(sqlite3_str *pStr, const char *z){
+  for(; *z; z++){
+    if( *z=='%' ){
+      sqlite3_str_appendall(pStr, "%25");
+    }else if( *z=='?' ){
+      sqlite3_str_appendall(pStr, "%3F");
+    }else if( *z=='#' ){
+      sqlite3_str_appendall(pStr, "%23");
+    }else{
+      sqlite3_str_appendchar(pStr, 1, *z);
+    }
+  }
+}
+
+static char *nonlocalAttachSql(
+  const char *zFile,
+  const char *zTarget,
+  const char *zSchema,
+  int bNoLock
+){
+  if( !zSchema ) return 0;
+  if( !bNoLock ){
+    return sqlite3_mprintf("ATTACH '%q/%q' AS \"%w\"", zFile, zTarget, zSchema);
+  }else{
+    sqlite3_str *pUri = sqlite3_str_new(0);
+    char *zUri;
+    char *zSql;
+    if( !pUri ) return 0;
+    sqlite3_str_appendall(pUri, "file:");
+    nonlocalAppendUriPart(pUri, zFile);
+    sqlite3_str_appendchar(pUri, 1, '/');
+    nonlocalAppendUriPart(pUri, zTarget);
+    sqlite3_str_appendall(pUri, "?mode=ro&nolock=1");
+    zUri = sqlite3_str_finish(pUri);
+    if( !zUri ) return 0;
+    zSql = sqlite3_mprintf("ATTACH '%q' AS \"%w\"", zUri, zSchema);
+    sqlite3_free(zUri);
+    return zSql;
+  }
+}
+
 static int nonlocalAttach(sqlite3 *db, DoltliteNonlocal *p, const char *zRef){
   const char *zFile = sqlite3_db_filename(db, "main");
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  DoltliteAuthShield shield;
   NonlocalAttach *aNew;
   char *zRefCopy;
   char *zSchema;
   char *zTarget;
   char *zSql;
+  u32 savedOpenFlags;
+  int bReadonly;
+  int bNoLock;
   int rc;
-  if( !zFile || !zFile[0] ) return SQLITE_OK;
+  if( !zFile || !zFile[0] || strcmp(zFile, ":memory:")==0 ) return SQLITE_OK;
+  bReadonly = sqlite3BtreeIsReadonly(db->aDb[0].pBt)
+           || nonlocalIsCommitRef(db, zRef);
+  bNoLock = bReadonly && cs && cs->noReadLock;
   zTarget = nonlocalTarget(db, zRef);
   if( !zTarget ) return SQLITE_NOMEM;
   zRefCopy = sqlite3_mprintf("%s", zRef);
   zSchema = sqlite3_mprintf(NONLOCAL_SCHEMA_PREFIX "%s", zRef);
-  zSql = zSchema
-      ? sqlite3_mprintf("ATTACH '%q/%q' AS \"%w\"", zFile, zTarget, zSchema)
-      : 0;
+  zSql = nonlocalAttachSql(zFile, zTarget, zSchema, bNoLock);
   if( !zRefCopy || !zSchema || !zSql ){
     sqlite3_free(zTarget);
     sqlite3_free(zRefCopy);
@@ -245,7 +295,16 @@ static int nonlocalAttach(sqlite3 *db, DoltliteNonlocal *p, const char *zRef){
     return SQLITE_NOMEM;
   }
   p->aAttach = aNew;
+  savedOpenFlags = db->openFlags;
+  if( bReadonly ){
+    db->openFlags &= ~(u32)(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    db->openFlags |= SQLITE_OPEN_READONLY;
+    if( bNoLock ) db->openFlags |= SQLITE_OPEN_URI;
+  }
+  doltliteAuthShieldEnter(db, &shield);
   rc = sqlite3_exec(db, zSql, 0, 0, 0);
+  doltliteAuthShieldLeave(&shield);
+  db->openFlags = savedOpenFlags;
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ){
     sqlite3_free(zTarget);
@@ -290,19 +349,30 @@ static int nonlocalDetachUnused(sqlite3 *db, DoltliteNonlocal *p){
       sqlite3_free(zNow);
     }
     if( iDb>=0 && !bKeep ){
+      DoltliteAuthShield shield;
       char *zSql;
+      int rc;
       if( db->nVdbeActive>0
        || sqlite3BtreeTxnState(db->aDb[iDb].pBt)!=SQLITE_TXN_NONE ){
+        p->bStale = 1;
         i++;
         continue;
       }
       zSql = sqlite3_mprintf("DETACH \"%w\"", a->zSchema);
-      if( !zSql || sqlite3_exec(db, zSql, 0, 0, 0)!=SQLITE_OK ){
-        sqlite3_free(zSql);
+      if( !zSql ){
+        p->bStale = 1;
         i++;
         continue;
       }
+      doltliteAuthShieldEnter(db, &shield);
+      rc = sqlite3_exec(db, zSql, 0, 0, 0);
+      doltliteAuthShieldLeave(&shield);
       sqlite3_free(zSql);
+      if( rc!=SQLITE_OK ){
+        p->bStale = 1;
+        i++;
+        continue;
+      }
       iDb = -1;
       nDetached++;
     }
@@ -401,6 +471,7 @@ static int nonlocalSync(sqlite3 *db){
   ProllyHash stamp;
   const ProllyHash *pRefs;
   int bPending = 0;
+  int bRuleChanged;
   int bReload;
   int nAttach;
   int nMissing;
@@ -434,13 +505,14 @@ static int nonlocalSync(sqlite3 *db){
   pTab = sqlite3FindTable(db, "dolt_nonlocal_tables", "main");
   if( !pTab || IsVirtual(pTab) ){
     if( p && (p->nRule>0 || p->nAttach>0) ){
+      int bHadRules = p->nRule>0;
       p->bSyncing = 1;
       nonlocalRulesClear(p);
       nonlocalMissingClear(p);
-      nonlocalDetachUnused(db, p);
-      nonlocalResetViews(db);
+      nDetached = nonlocalDetachUnused(db, p);
+      if( bHadRules || nDetached>0 ) nonlocalResetViews(db);
       p->bSyncing = 0;
-      return 1;
+      return bHadRules || nDetached>0;
     }
     pNo->pSchema = db->aDb[0].pSchema;
     pNo->iCookie = pNo->pSchema->schema_cookie;
@@ -463,9 +535,11 @@ static int nonlocalSync(sqlite3 *db){
   if( !p ) p = nonlocalState(db, 1);
   if( !p ) return 0;
   pRefs = refsTableGetHash(&cs->refs);
-  bReload = !p->bLoaded || p->bStale || bPending
-         || prollyHashCompare(&p->stamp, &stamp)!=0
-         || !p->zBranch || strcmp(p->zBranch, doltliteGetSessionBranch(db))!=0;
+  bRuleChanged = !p->bLoaded || bPending
+              || prollyHashCompare(&p->stamp, &stamp)!=0
+              || !p->zBranch
+              || strcmp(p->zBranch, doltliteGetSessionBranch(db))!=0;
+  bReload = bRuleChanged || p->bStale;
   if( !bReload
    && (p->nRule==0 || prollyHashCompare(&p->refsSeen, pRefs)==0) ){
     /* The refresh above reloads a target's schema without moving refs. */
@@ -489,16 +563,22 @@ static int nonlocalSync(sqlite3 *db){
          || nonlocalSchemaFor(db, p, zRef) ){
           continue;
         }
-        if( nonlocalAttach(db, p, zRef)==SQLITE_NOMEM ) p->bStale = 1;
+        if( nonlocalAttach(db, p, zRef)!=SQLITE_OK ) p->bStale = 1;
       }
     }else{
+      p->bStale = 1;
       nDetached = nonlocalDetachUnused(db, p);
     }
   }
   nonlocalResetViews(db);
   p->bSyncing = 0;
-  if( bReload ) return !bPending || db->nDb!=nAttach || nDetached>0;
-  return db->nDb!=nAttach || nDetached>0 || nMissing!=0 || p->nMissing!=0;
+  if( bReload ){
+    return (bRuleChanged && !bPending) || db->nDb!=nAttach || nDetached>0
+        || nMissing!=0 || p->nMissing!=0
+        || !DbHasProperty(db, 0, DB_SchemaLoaded);
+  }
+  return db->nDb!=nAttach || nDetached>0 || nMissing!=0 || p->nMissing!=0
+      || !DbHasProperty(db, 0, DB_SchemaLoaded);
 }
 
 /* Statements compiled against the old redirects recompile before they
@@ -523,36 +603,61 @@ void doltliteNonlocalDetached(sqlite3 *db){
 void doltliteNonlocalYield(sqlite3 *db, const char *zFile){
   DoltliteNonlocal *p = nonlocalState(db, 0);
   const char *zMain;
-  int nFile = sqlite3Strlen30(zFile);
+  unsigned int flags;
+  sqlite3_vfs *pVfs = 0;
+  char *zPath = 0;
+  char *zErr = 0;
+  int nFile;
   int i;
   if( !p || p->bSyncing || p->nAttach==0 || db->nDb<1 ) return;
   zMain = sqlite3_db_filename(db, "main");
   if( !zMain || !zMain[0] ) return;
+  flags = db->openFlags;
+  if( sqlite3ParseUri(db->pVfs->zName, zFile, &flags, &pVfs, &zPath, &zErr)
+      !=SQLITE_OK ){
+    sqlite3_free(zErr);
+    return;
+  }
+  if( !pVfs ) pVfs = db->pVfs;
+  nFile = zPath ? sqlite3Strlen30(zPath) : 0;
   for(i=0; i<p->nAttach; i++){
     NonlocalAttach *a = &p->aAttach[i];
     int nRef = sqlite3Strlen30(a->zRef);
-    int nPath = db->pVfs->mxPathname + 1;
+    int nPath = pVfs->mxPathname + 1;
     char *zFull;
     char *zSql;
+    char sep;
     int bSame;
     if( strcmp(a->zRef, a->zTarget)!=0 || nFile<nRef+2
-     || zFile[nFile-nRef-1]!='/' || strcmp(&zFile[nFile-nRef], a->zRef)!=0
+     || strcmp(&zPath[nFile-nRef], a->zRef)!=0
      || sqlite3FindDbName(db, a->zSchema)<0 ){
       continue;
     }
+    sep = zPath[nFile-nRef-1];
+    if( sep!='/' && sep!='\\' && sep!='@' ) continue;
+    if( (sep=='/' || sep=='\\')
+     && (zPath[nFile-nRef-2]=='/' || zPath[nFile-nRef-2]=='\\') ){
+      continue;
+    }
     zFull = sqlite3_malloc64(nPath + (sqlite3_int64)nFile);
-    if( !zFull ) return;
-    memcpy(&zFull[nPath], zFile, nFile-nRef-1);
+    if( !zFull ) break;
+    memcpy(&zFull[nPath], zPath, nFile-nRef-1);
     zFull[nPath+nFile-nRef-1] = 0;
-    bSame = sqlite3OsFullPathname(db->pVfs, &zFull[nPath], nPath, zFull)
+    bSame = sqlite3OsFullPathname(pVfs, &zFull[nPath], nPath, zFull)
               ==SQLITE_OK && strcmp(zFull, zMain)==0;
     sqlite3_free(zFull);
     if( !bSame ) continue;
     zSql = sqlite3_mprintf("DETACH \"%w\"", a->zSchema);
-    if( zSql ) (void)sqlite3_exec(db, zSql, 0, 0, 0);
+    if( zSql ){
+      DoltliteAuthShield shield;
+      doltliteAuthShieldEnter(db, &shield);
+      (void)sqlite3_exec(db, zSql, 0, 0, 0);
+      doltliteAuthShieldLeave(&shield);
+    }
     sqlite3_free(zSql);
-    return;
+    break;
   }
+  sqlite3_free_filename(zPath);
 }
 
 static void nonlocalListName(

@@ -3205,6 +3205,11 @@ ChunkStore *doltliteBtreeChunkStore(Btree *p){
   return p->pBt->pStore;
 }
 
+ProllyCache *doltliteBtreeCache(Btree *p){
+  if( !p || !sqlite3BtreeIsDoltliteFormat(p) || !p->pBt ) return 0;
+  return &p->pBt->cache;
+}
+
 int doltliteBtreeSerialize(
   Btree *p,
   const char *zBranch,

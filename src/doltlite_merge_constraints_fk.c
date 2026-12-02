@@ -172,10 +172,12 @@ static int fkEvalVirtualColumn(
 typedef struct FkParentLookup FkParentLookup;
 struct FkParentLookup {
   int ready;
+  int hasParent;
   int isIntPk;
   int cursorOpen;
   int nCol;
-  struct TableEntry *pParent;
+  ProllyHash parentRoot;
+  u8 parentFlags;
   Table *pTab;
   int *aiDecl;      /* Index in Table.aCol, collation and affinity */
   ProllyCursor cur;
@@ -199,7 +201,7 @@ static void fkParentLookupClear(sqlite3 *db, FkParentLookup *p){
     sqlite3DbFree(db, p->pProbe);
   }
   sqlite3KeyInfoUnref(p->pKeyInfo);
-  if( p->ready && p->pParent ) prollyCursorClose(&p->cur);
+  if( p->ready && p->hasParent ) prollyCursorClose(&p->cur);
   sqlite3_free(p->aiDecl);
 }
 
@@ -225,19 +227,37 @@ static int fkParentLookupInit(
   ** connection sees it, not one in the catalog under check. */
   if( doltliteNonlocalFkParent(db, zParentTable, &zSchema, &zTable) ){
     int iDb = sqlite3FindDbName(db, zSchema);
+    Btree *pBt = iDb>=0 ? db->aDb[iDb].pBt : 0;
     pTab = iDb>=0 ? sqlite3FindTable(db, zTable, zSchema) : 0;
-    p->pParent = pTab
-        ? doltliteBtreeTableEntry(db->aDb[iDb].pBt, pTab->tnum) : 0;
+    if( pBt && pTab ){
+      cs = doltliteBtreeChunkStore(pBt);
+      pCache = doltliteBtreeCache(pBt);
+      rc = doltliteBtreeTableLiveRoot(pBt, pTab->tnum, &p->parentRoot,
+                                      &p->parentFlags);
+      if( rc==SQLITE_NOTFOUND ){
+        rc = SQLITE_OK;
+      }else if( rc!=SQLITE_OK ){
+        return rc;
+      }else{
+        p->hasParent = 1;
+      }
+    }
   }else{
-    p->pParent = doltliteFindTableByName(aCur, nCur, zParentTable);
+    struct TableEntry *pParent = doltliteFindTableByName(aCur, nCur,
+                                                         zParentTable);
+    if( pParent ){
+      p->parentRoot = pParent->root;
+      p->parentFlags = pParent->flags;
+      p->hasParent = 1;
+    }
   }
-  if( !p->pParent || prollyHashIsEmpty(&p->pParent->root) ){
-    p->pParent = 0;
+  if( !p->hasParent || prollyHashIsEmpty(&p->parentRoot) ){
+    p->hasParent = 0;
     p->ready = 1;
     return SQLITE_OK;
   }
   if( !cs || !pCache ) return SQLITE_ERROR;
-  prollyCursorInit(&p->cur, cs, pCache, &p->pParent->root, p->pParent->flags);
+  prollyCursorInit(&p->cur, cs, pCache, &p->parentRoot, p->parentFlags);
   p->ready = 1;
   p->nCol = nCol;
   pTab = sqlite3FindTable(db, zTable, zSchema);
@@ -265,7 +285,7 @@ static int fkParentLookupInit(
   for(int i=0; i<nCol; i++){
     sqlite3VdbeMemInit(&p->pProbe->aMem[i], db, MEM_Null);
   }
-  p->isIntPk = nCol==1 && (p->pParent->flags & PROLLY_NODE_INTKEY)
+  p->isIntPk = nCol==1 && (p->parentFlags & PROLLY_NODE_INTKEY)
       && pTab->iPKey==p->aiDecl[0];
   if( p->isIntPk ) return SQLITE_OK;
 
@@ -309,7 +329,7 @@ static int fkParentLookupInit(
   while( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&p->cur) ){
     const u8 *pVal;
     int nVal;
-    int bHasRowid = (p->pParent->flags & PROLLY_NODE_INTKEY)!=0;
+    int bHasRowid = (p->parentFlags & PROLLY_NODE_INTKEY)!=0;
     i64 intKey = bHasRowid ? prollyCursorIntKey(&p->cur) : 0;
     u8 *pDecoded = 0;
     u8 *pRecord = 0;
@@ -382,7 +402,7 @@ static int fkParentExistsInCatalog(
   int rc = SQLITE_OK;
   int res = 0;
   *pExists = 0;
-  if( !p->pParent ) return SQLITE_OK;
+  if( !p->hasParent ) return SQLITE_OK;
   for(int i=0; i<p->nCol; i++){
     Mem *pValue = &p->pProbe->aMem[i];
     rc = sqlite3VdbeMemCopy(pValue, (Mem*)sqlite3_column_value(pStmt, iFirst+i));
@@ -617,8 +637,17 @@ static int detectFkViolationsForSpec(
   zQuery = sqlite3_str_finish(pSql);
   if( !zQuery ) return SQLITE_NOMEM;
 
-  rc = mergeConstraintPrepareNoStrict(
-      db, zChildTable, bParentMissing ? 0 : zParentTable, zQuery, 0, &pStmt);
+  {
+    const char *zParentSchema = "main";
+    const char *zParentTarget = zParentTable;
+    if( !bParentMissing ){
+      (void)doltliteNonlocalFkParent(db, zParentTable,
+                                     &zParentSchema, &zParentTarget);
+    }
+    rc = mergeConstraintPrepareNoStrict(
+        db, zChildTable, zParentSchema,
+        bParentMissing ? 0 : zParentTarget, zQuery, 0, &pStmt);
+  }
   sqlite3_free(zQuery);
   if( rc!=SQLITE_OK ) return rc;
   nKeyCol = hasRowid ? 1 : pChildPk->nPk;

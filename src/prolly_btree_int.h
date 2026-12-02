@@ -927,6 +927,7 @@ void doltliteVcCommandInstalled(sqlite3*);
 void doltliteTestPause(const char *zEnv);
 ChunkStore *doltliteGetChunkStore(sqlite3*);
 ChunkStore *doltliteBtreeChunkStore(Btree*);
+ProllyCache *doltliteBtreeCache(Btree*);
 void doltliteBtreeBackupStart(Btree*);
 void doltliteBtreeBackupFinish(Btree*);
 void doltliteInvalidateBtreeWorkingState(Btree*);

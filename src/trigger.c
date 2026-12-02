@@ -81,6 +81,8 @@ Trigger *sqlite3TriggerList(Parse *pParse, Table *pTab){
   HashElem *p;              /* Loop variable for TEMP triggers */
 #ifdef DOLTLITE_PROLLY
   Table *pOn;
+  Schema *pOnSchema;
+  const char *zOnName;
 #endif
 
   assert( pParse->disableTriggers==0 );
@@ -89,13 +91,20 @@ Trigger *sqlite3TriggerList(Parse *pParse, Table *pTab){
   pList = pTab->pTrigger;
 #ifdef DOLTLITE_PROLLY
   pList = doltliteTableTriggers(pParse, pTab, &pOn);
+  if( pOn ){
+    pOnSchema = pOn->pSchema;
+    zOnName = pOn->zName;
+  }else{
+    pOnSchema = pParse->db->aDb[0].pSchema;
+    zOnName = doltliteNonlocalLocalName(pParse, pTab);
+  }
 #endif
   while( p ){
     Trigger *pTrig = (Trigger *)sqliteHashData(p);
 #ifdef DOLTLITE_PROLLY
-    if( pOn && pTrig->pTabSchema==pOn->pSchema
+    if( zOnName && pTrig->pTabSchema==pOnSchema
      && pTrig->table
-     && 0==sqlite3StrICmp(pTrig->table, pOn->zName)
+     && 0==sqlite3StrICmp(pTrig->table, zOnName)
 #else
     if( pTrig->pTabSchema==pTab->pSchema
      && pTrig->table
@@ -213,8 +222,16 @@ void sqlite3BeginTrigger(
   pParse->bLocalNames = 1;
   if( db->init.busy ){
     const char *zTab = pTableName->a[0].zName;
-    if( iDb!=1 && !sqlite3BtreeUsesOrig(db->aDb[iDb].pBt)
-     && sqlite3FindTable(db, zTab, db->aDb[iDb].zDbSName)==0
+    const char *zTabDb = pTableName->a[0].u4.zDatabase;
+    int bNonlocalTemp = iDb==1
+        && !sqlite3BtreeUsesOrig(db->aDb[0].pBt)
+        && (zTabDb==0 || sqlite3StrICmp(zTabDb, "main")==0)
+        && sqlite3FindTable(db, zTab, "main")==0
+        && (zTabDb || sqlite3FindTable(db, zTab, "temp")==0)
+        && doltliteNonlocalMatches(db, zTab);
+    if( bNonlocalTemp
+     || (iDb!=1 && !sqlite3BtreeUsesOrig(db->aDb[iDb].pBt)
+         && sqlite3FindTable(db, zTab, db->aDb[iDb].zDbSName)==0)
     ){
       /* The schema loads before the rules do. */
       zName = sqlite3NameFromToken(db, pName);
@@ -229,7 +246,8 @@ void sqlite3BeginTrigger(
       zName = 0;
       pTrigger->table = sqlite3DbStrDup(db, zTab);
       pTrigger->pSchema = db->aDb[iDb].pSchema;
-      pTrigger->pTabSchema = db->aDb[iDb].pSchema;
+      pTrigger->pTabSchema = bNonlocalTemp
+          ? db->aDb[0].pSchema : db->aDb[iDb].pSchema;
       pTrigger->op = (u8)op;
       pTrigger->tr_tm = tr_tm==TK_AFTER ? TRIGGER_AFTER : TRIGGER_BEFORE;
       pTrigger->pWhen = sqlite3ExprDup(db, pWhen, EXPRDUP_REDUCE);
@@ -238,7 +256,7 @@ void sqlite3BeginTrigger(
       pParse->pNewTrigger = pTrigger;
       goto trigger_cleanup;
     }
-  }else if( iDb==0 && !isTemp && !sqlite3BtreeUsesOrig(db->aDb[0].pBt) ){
+  }else if( (iDb==0 || iDb==1) && !sqlite3BtreeUsesOrig(db->aDb[0].pBt) ){
     const char *zTab = pTableName->a[0].zName;
     const char *zTabDb = pTableName->a[0].u4.zDatabase;
     if( (zTabDb==0 || sqlite3StrICmp(zTabDb, "main")==0)
@@ -374,7 +392,7 @@ void sqlite3BeginTrigger(
   pTrigger->pTabSchema = pTab->pSchema;
 #ifdef DOLTLITE_PROLLY
   if( !pParse->bLocalNames && pTab->pSchema!=db->aDb[1].pSchema ){
-    pTrigger->pTabSchema = pTrigger->pSchema;
+    pTrigger->pTabSchema = db->aDb[0].pSchema;
   }
 #endif
   pTrigger->op = (u8)op;

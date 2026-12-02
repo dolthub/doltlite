@@ -114,13 +114,15 @@ int catalogTableSchemaMatches(
 int mergeConstraintPrepareNoStrict(
   sqlite3 *db,
   const char *zTable1,
+  const char *zSchema2,
   const char *zTable2,
   const char *zSql,
   int bStoredSql,
   sqlite3_stmt **ppStmt
 ){
+  const char *zDb2 = zSchema2 ? zSchema2 : "main";
   Table *pTab1 = zTable1 ? sqlite3FindTable(db, zTable1, "main") : 0;
-  Table *pTab2 = zTable2 ? sqlite3FindTable(db, zTable2, "main") : 0;
+  Table *pTab2 = zTable2 ? sqlite3FindTable(db, zTable2, zDb2) : 0;
   u32 saved1 = pTab1 ? (pTab1->tabFlags & TF_Strict) : 0;
   u32 saved2 = (pTab2 && pTab2!=pTab1) ? (pTab2->tabFlags & TF_Strict) : 0;
   int rc;
@@ -139,7 +141,7 @@ int mergeConstraintPrepareNoStrict(
     if( pTab1 ) pTab1->tabFlags |= saved1;
   }
   if( saved2 ){
-    pTab2 = sqlite3FindTable(db, zTable2, "main");
+    pTab2 = sqlite3FindTable(db, zTable2, zDb2);
     if( pTab2 ) pTab2->tabFlags |= saved2;
   }
   return rc;
@@ -1074,7 +1076,7 @@ int scanMergeColumnFlagViolations(
   }
   sqlite3_str_appendall(pStr, ")");
   zQuery = sqlite3_str_finish(pStr);
-  rc = mergeConstraintPrepareNoStrict(db, zTable, 0, zQuery, 0, &pQ);
+  rc = mergeConstraintPrepareNoStrict(db, zTable, 0, 0, zQuery, 0, &pQ);
   sqlite3_free(zQuery);
   if( rc!=SQLITE_OK ){
     freeMergePkInfo(&pkInfo);
