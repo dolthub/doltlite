@@ -378,7 +378,7 @@ static void test_origin_remote_error_and_ancestor_detection(void){
   snprintf(zSql, sizeof(zSql),
       "SELECT dolt_clone('file://%s');"
       "WITH RECURSIVE c(i) AS (SELECT 10 UNION ALL SELECT i+1 FROM c WHERE i<2000)"
-      " INSERT INTO t SELECT i, printf('row-%d', i) FROM c;"
+      " INSERT INTO t SELECT i, printf('row-%%d', i) FROM c;"
       "SELECT dolt_commit('-am','src_c2');", zOrigin);
   check("6147: src commit c2", execSqlQuiet(db, zSql, &zErr)==SQLITE_OK);
   sqlite3_free(zErr);
