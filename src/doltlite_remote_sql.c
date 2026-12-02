@@ -78,9 +78,10 @@ static int remoteSqlBusyHandler(void *pArg){
 }
 
 static int remoteSqlIsMemVfs(const sqlite3_vfs *pVfs){
-  return sqlite3IsMemdb(pVfs)
-      || sqlite3IsDoltliteMemdb(pVfs)
-      || sqlite3IsDoltliteSharedMemVfs(pVfs);
+  if( !pVfs || !pVfs->zName ) return 0;
+  return strcmp(pVfs->zName, "memdb")==0
+      || strcmp(pVfs->zName, "doltlite-memdb")==0
+      || strcmp(pVfs->zName, "doltlite-shmem")==0;
 }
 
 /* Resolve an OS VFS for file:// remotes even when the local ChunkStore is

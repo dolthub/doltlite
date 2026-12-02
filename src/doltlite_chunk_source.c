@@ -72,9 +72,10 @@ static doltlite_chunk_source *csSourceActive(DoltliteChunkSourceState *p){
 
 #if DOLTLITE_ENABLE_REMOTES
 static int csOriginIsMemVfs(const sqlite3_vfs *pVfs){
-  return sqlite3IsMemdb(pVfs)
-      || sqlite3IsDoltliteMemdb(pVfs)
-      || sqlite3IsDoltliteSharedMemVfs(pVfs);
+  if( !pVfs || !pVfs->zName ) return 0;
+  return strcmp(pVfs->zName, "memdb")==0
+      || strcmp(pVfs->zName, "doltlite-memdb")==0
+      || strcmp(pVfs->zName, "doltlite-shmem")==0;
 }
 
 static sqlite3_vfs *csOriginFileVfs(sqlite3 *db, ChunkStore *cs){
