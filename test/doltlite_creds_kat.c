@@ -8,6 +8,8 @@
 #ifdef _WIN32
 #include <direct.h>
 #else
+#include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -910,6 +912,159 @@ int main(int argc, char **argv) {
       free(notePath);
       free(bigPath);
     }
+  }
+
+  /* #6161: doltliteCredsConfigSet symlink safety, no temp leak, OOM safety */
+  {
+    const char *dir = (argc > 1) ? argv[1] : NULL;
+    char *kid = doltliteCredsKid(c);
+    if (dir && kid) {
+      size_t baseLen = strlen(dir);
+      char *cfgDir = (char *)malloc(baseLen + 32);
+      char *cfgPath = (char *)malloc(baseLen + 48);
+      char *lockPath = (char *)malloc(baseLen + 48);
+      if (cfgDir && cfgPath && lockPath) {
+        int step, succeeded = 0, leaked = 0, leftoverTmp = 0;
+        snprintf(cfgDir, baseLen + 32, "%s/cfg_safety", dir);
+        snprintf(cfgPath, baseLen + 48, "%s/config", cfgDir);
+        snprintf(lockPath, baseLen + 48, "%s/config.lock", cfgDir);
+#ifdef _WIN32
+        _mkdir(cfgDir);
+#else
+        mkdir(cfgDir, 0700);
+#endif
+
+        /* OOM sweep on doltliteCredsConfigSet: zero leaks, zero temp files. */
+        for (step = 0; step < 64; step++) {
+          int liveBefore = sqlite3_alloc_stub_live;
+          int rc;
+          sqlite3_alloc_stub_fail_after = step;
+          rc = doltliteCredsConfigSet(cfgDir, "user.creds", kid, 0);
+          sqlite3_alloc_stub_fail_after = -1;
+          if (sqlite3_alloc_stub_live != liveBefore) leaked = 1;
+          if (rc == 0) {
+            succeeded = 1;
+            break;
+          }
+        }
+#ifndef _WIN32
+        {
+          DIR *d = opendir(cfgDir);
+          if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+              if (strncmp(e->d_name, "config.", 7) == 0 &&
+                  strcmp(e->d_name, "config.lock") != 0) {
+                leftoverTmp = 1;
+              }
+            }
+            closedir(d);
+          }
+        }
+#endif
+        check_bool("config set OOM sweep reaches success", succeeded);
+        check_bool("config set OOM sweep has zero memory leaks", !leaked);
+        check_bool("config set OOM sweep leaves no temp files", !leftoverTmp);
+
+#ifndef _WIN32
+        {
+          char *tmpLink = (char *)malloc(baseLen + 48);
+          char *target1 = (char *)malloc(baseLen + 48);
+          char *target2 = (char *)malloc(baseLen + 48);
+          char *dangling = (char *)malloc(baseLen + 48);
+          if (tmpLink && target1 && target2 && dangling) {
+            struct stat st;
+            FILE *tf;
+            char rbuf[64];
+            size_t rn;
+
+            snprintf(tmpLink, baseLen + 48, "%s/config.tmp", cfgDir);
+            snprintf(target1, baseLen + 48, "%s/symlink_target1", dir);
+            snprintf(target2, baseLen + 48, "%s/symlink_target2", dir);
+            snprintf(dangling, baseLen + 48, "%s/symlink_dangling", dir);
+
+            /* Pre-placed symlink at config.tmp must not be followed or chmod'd. */
+            check_bool("create target1 for config.tmp symlink test",
+                       writeBytes(target1, "sentinel\n", 9) &&
+                       chmod(target1, 0644) == 0);
+            remove(tmpLink);
+            check_bool("create config.tmp symlink",
+                       symlink(target1, tmpLink) == 0);
+            check_bool("config set succeeds with pre-placed config.tmp symlink",
+                       doltliteCredsConfigSet(cfgDir, "user.creds", "anonymous", 0) == 0);
+            rbuf[0] = '\0';
+            rn = 0;
+            tf = fopen(target1, "rb");
+            if (tf) {
+              rn = fread(rbuf, 1, sizeof(rbuf) - 1, tf);
+              rbuf[rn] = '\0';
+              fclose(tf);
+            }
+            check_bool("config.tmp symlink target contents preserved",
+                       rn == 9 && strcmp(rbuf, "sentinel\n") == 0);
+            check_bool("config.tmp symlink target mode preserved (0644)",
+                       stat(target1, &st) == 0 && (st.st_mode & 0777) == 0644);
+            check_bool("config.tmp symlink itself left untouched",
+                       lstat(tmpLink, &st) == 0 && S_ISLNK(st.st_mode));
+            remove(tmpLink);
+
+            /* Pre-placed symlink at config.lock must be rejected via O_NOFOLLOW. */
+            check_bool("create target2 for config.lock symlink test",
+                       writeBytes(target2, "lock-sentinel\n", 14) &&
+                       chmod(target2, 0644) == 0);
+            remove(lockPath);
+            check_bool("create config.lock symlink",
+                       symlink(target2, lockPath) == 0);
+            check_bool("config set rejects symlink at config.lock",
+                       doltliteCredsConfigSet(cfgDir, "user.creds", kid, 0) != 0);
+            rbuf[0] = '\0';
+            rn = 0;
+            tf = fopen(target2, "rb");
+            if (tf) {
+              rn = fread(rbuf, 1, sizeof(rbuf) - 1, tf);
+              rbuf[rn] = '\0';
+              fclose(tf);
+            }
+            check_bool("config.lock symlink target contents preserved",
+                       rn == 14 && strcmp(rbuf, "lock-sentinel\n") == 0);
+            check_bool("config.lock symlink target mode preserved (0644)",
+                       stat(target2, &st) == 0 && (st.st_mode & 0777) == 0644);
+
+            /* Dangling symlink at config.lock must also be rejected and not created. */
+            remove(lockPath);
+            remove(dangling);
+            check_bool("create dangling config.lock symlink",
+                       symlink(dangling, lockPath) == 0);
+            check_bool("config set rejects dangling symlink at config.lock",
+                       doltliteCredsConfigSet(cfgDir, "user.creds", kid, 0) != 0);
+            check_bool("dangling config.lock target not created",
+                       lstat(dangling, &st) != 0 && errno == ENOENT);
+
+            remove(lockPath);
+            remove(target1);
+            remove(target2);
+            remove(dangling);
+          }
+          free(tmpLink);
+          free(target1);
+          free(target2);
+          free(dangling);
+        }
+#endif
+
+        remove(cfgPath);
+        remove(lockPath);
+#ifdef _WIN32
+        _rmdir(cfgDir);
+#else
+        rmdir(cfgDir);
+#endif
+      }
+      free(cfgDir);
+      free(cfgPath);
+      free(lockPath);
+    }
+    sqlite3_free(kid);
   }
 
   doltliteCredsFree(c);
