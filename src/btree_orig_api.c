@@ -114,6 +114,7 @@ int origBtreeCursor(void *p, Pgno iTable, int wrFlag,
 }
 int origBtreeCloseCursor(void *pCur){ return orig_sqlite3BtreeCloseCursor(C(pCur)); }
 void origBtreeClearCursor(void *pCur){ orig_sqlite3BtreeClearCursor(C(pCur)); }
+void origBtreeClearCache(void *p){ orig_sqlite3BtreeClearCache(B(p)); }
 int origBtreeCursorIsLastOnSingle(void *pCur){
   BtCursor *c = C(pCur);
   BtShared *pBt;

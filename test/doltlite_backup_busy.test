@@ -511,6 +511,188 @@ do_test backup-step-error-cleans-tmp-lock-sidecar {
 } {SQLITE_IOERR SQLITE_IOERR 42 {}}
 backup_fail_vfs delete
 
+# #6102: Backup into a PRAGMA query_only=ON destination must fail with
+# SQLITE_READONLY in both backup_init and backup_step.
+do_test backup-dest-query-only-init {
+  forcedelete backup-qo-src.db backup-qo-dest.db
+  sqlite3 src backup-qo-src.db
+  src eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'from-src');
+  }
+  sqlite3 dest backup-qo-dest.db
+  dest eval {
+    CREATE TABLE keep(id INTEGER PRIMARY KEY);
+    INSERT INTO keep VALUES(77);
+    PRAGMA query_only = ON;
+  }
+  set rc [catch {sqlite3_backup B dest main src main} msg]
+  set err [sqlite3_errcode dest]
+  set kept [dest eval {SELECT id FROM keep}]
+  dest close
+  src close
+  forcedelete backup-qo-src.db backup-qo-dest.db
+  list $rc $err $kept
+} {1 SQLITE_READONLY 77}
+
+do_test backup-dest-query-only-step {
+  forcedelete backup-qo-src.db backup-qo-dest.db
+  sqlite3 src backup-qo-src.db
+  src eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'from-src');
+  }
+  sqlite3 dest backup-qo-dest.db
+  dest eval {
+    CREATE TABLE keep(id INTEGER PRIMARY KEY);
+    INSERT INTO keep VALUES(88);
+  }
+  sqlite3_backup B dest main src main
+  dest eval {PRAGMA query_only = ON;}
+  set step_rc [B step -1]
+  set fin_rc [B finish]
+  set kept [dest eval {SELECT id FROM keep}]
+  dest close
+  src close
+  forcedelete backup-qo-src.db backup-qo-dest.db
+  list $step_rc $fin_rc $kept
+} {SQLITE_READONLY SQLITE_READONLY 88}
+
+# #6102: Backup into a detached-HEAD destination (tag or commit hash) must fail
+# with SQLITE_READONLY without corrupting the detached session or disk store.
+do_test backup-dest-detached-head-tag {
+  forcedelete backup-det-src.db backup-det-dest.db
+  sqlite3 src backup-det-src.db
+  src eval {
+    CREATE TABLE s(x INTEGER PRIMARY KEY);
+    INSERT INTO s VALUES(999);
+  }
+  sqlite3 seed backup-det-dest.db
+  seed eval {
+    CREATE TABLE d(x INTEGER PRIMARY KEY);
+    INSERT INTO d VALUES(1);
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_tag('v1');
+    INSERT INTO d VALUES(2);
+    SELECT dolt_commit('-Am', 'c2');
+  }
+  set h1 [seed one {SELECT dolt_hashof('v1')}]
+  seed close
+  sqlite3 dest backup-det-dest.db/v1
+  set rc1 [catch {sqlite3_backup B dest main src main} msg]
+  set err1 [sqlite3_errcode dest]
+  set det_rows1 [dest eval {SELECT x FROM d ORDER BY x}]
+  dest close
+  sqlite3 dest2 "backup-det-dest.db@$h1"
+  set rc2 [catch {sqlite3_backup B2 dest2 main src main} msg2]
+  set err2 [sqlite3_errcode dest2]
+  set det_rows2 [dest2 eval {SELECT x FROM d ORDER BY x}]
+  dest2 close
+  sqlite3 chk backup-det-dest.db
+  set disk_rows [chk eval {SELECT x FROM d ORDER BY x}]
+  set ic [chk one {PRAGMA integrity_check}]
+  chk close
+  src close
+  forcedelete backup-det-src.db backup-det-dest.db
+  list $rc1 $err1 $det_rows1 $rc2 $err2 $det_rows2 $disk_rows $ic
+} {1 SQLITE_READONLY 1 1 SQLITE_READONLY 1 {1 2} ok}
+
+# #6104: Backing up an empty (0-branch) DoltLite source (brand-new attached DB,
+# 0-byte read-only file, or empty deserialized buffer) must succeed and reset
+# a previously non-empty destination to an empty usable database.
+do_test backup-empty-zero-branch-attached-src {
+  forcedelete backup-empty-main.db backup-empty-aux.db backup-empty-dest.db
+  sqlite3 src backup-empty-main.db
+  src eval {ATTACH 'backup-empty-aux.db' AS esrc;}
+  sqlite3 dest backup-empty-dest.db
+  dest eval {
+    CREATE TABLE oldt(id INTEGER PRIMARY KEY);
+    INSERT INTO oldt VALUES(1), (2);
+    SELECT dolt_commit('-Am', 'old');
+  }
+  sqlite3_backup B dest main src esrc
+  set step_rc [B step -1]
+  set fin_rc [B finish]
+  set ntabs [dest one {SELECT count(*) FROM sqlite_master}]
+  set ic [dest one {PRAGMA integrity_check}]
+  dest eval {
+    CREATE TABLE fresh(id INTEGER PRIMARY KEY);
+    INSERT INTO fresh VALUES(5);
+  }
+  set got [dest eval {SELECT id FROM fresh}]
+  dest close
+  src close
+  forcedelete backup-empty-main.db backup-empty-aux.db backup-empty-dest.db
+  list $step_rc $fin_rc $ntabs $ic $got
+} {SQLITE_DONE SQLITE_OK 0 ok 5}
+
+do_test backup-empty-zero-byte-readonly-src {
+  forcedelete backup-zero-ro.db backup-zero-dest.db
+  set fd [open backup-zero-ro.db w]
+  close $fd
+  sqlite3 src backup-zero-ro.db -readonly 1
+  sqlite3 dest backup-zero-dest.db
+  dest eval {
+    CREATE TABLE oldt(id INTEGER PRIMARY KEY);
+    INSERT INTO oldt VALUES(1);
+    SELECT dolt_commit('-Am', 'old');
+  }
+  sqlite3_backup B dest main src main
+  set step_rc [B step -1]
+  set fin_rc [B finish]
+  set ntabs [dest one {SELECT count(*) FROM sqlite_master}]
+  set ic [dest one {PRAGMA integrity_check}]
+  dest close
+  src close
+  forcedelete backup-zero-ro.db backup-zero-dest.db
+  list $step_rc $fin_rc $ntabs $ic
+} {SQLITE_DONE SQLITE_OK 0 ok}
+
+do_test backup-empty-deserialized-buffer-src {
+  forcedelete backup-zero-buf-dest.db
+  sqlite3 src :memory:
+  src deserialize main ""
+  sqlite3 dest backup-zero-buf-dest.db
+  dest eval {
+    CREATE TABLE oldt(id INTEGER PRIMARY KEY);
+    INSERT INTO oldt VALUES(1);
+    SELECT dolt_commit('-Am', 'old');
+  }
+  sqlite3_backup B dest main src main
+  set step_rc [B step -1]
+  set fin_rc [B finish]
+  set ntabs [dest one {SELECT count(*) FROM sqlite_master}]
+  set ic [dest one {PRAGMA integrity_check}]
+  dest close
+  src close
+  forcedelete backup-zero-buf-dest.db
+  list $step_rc $fin_rc $ntabs $ic
+} {SQLITE_DONE SQLITE_OK 0 ok}
+
+# #6108: PRAGMA wal_checkpoint(NOOP) must not run GC compaction or rewrite the file.
+do_test pager-wal-checkpoint-noop-no-gc {
+  forcedelete ckpt-noop.db
+  sqlite3 cdb ckpt-noop.db
+  cdb eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+    INSERT INTO t VALUES(1, zeroblob(32768));
+    UPDATE t SET v = zeroblob(32768) WHERE id = 1;
+    UPDATE t SET v = zeroblob(32768) WHERE id = 1;
+    DELETE FROM t;
+  }
+  set sz_before [file size ckpt-noop.db]
+  sqlite3_db_status cdb CACHE_WRITE 1
+  set noop_res [cdb eval {PRAGMA wal_checkpoint(NOOP)}]
+  set cw_noop [lindex [sqlite3_db_status cdb CACHE_WRITE 0] 1]
+  set sz_after_noop [file size ckpt-noop.db]
+  set trunc_res [cdb eval {PRAGMA wal_checkpoint(TRUNCATE)}]
+  set sz_after_trunc [file size ckpt-noop.db]
+  cdb close
+  forcedelete ckpt-noop.db
+  list $noop_res $cw_noop [expr {$sz_after_noop == $sz_before}] \
+       $trunc_res [expr {$sz_after_trunc < $sz_before}]
+} {{0 0 0} 0 1 {0 0 0} 1}
+
 sqlite3 db test.db
 
 finish_test

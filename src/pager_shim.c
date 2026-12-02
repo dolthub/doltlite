@@ -168,9 +168,8 @@ static const sqlite3_io_methods dummyIoMethods = {
   dummySectorSize,
   dummyDevChar
 };
-static sqlite3_file dummyFileObj;
+static sqlite3_file dummyFileObj = { &dummyIoMethods };
 static sqlite3_file *pagerShimDummyFile(void){
-  dummyFileObj.pMethods = &dummyIoMethods;
   return &dummyFileObj;
 }
 
@@ -276,7 +275,13 @@ static void shimPagerTruncateImage(Pager *p, Pgno nPage){
   (void)p; (void)nPage;
 }
 static int shimPagerMemUsed(Pager *p){
-  (void)p; return 0;
+  PagerShim *s = SHIM(p);
+  if( s->pCache ){
+    i64 nByte = s->pCache->nByte;
+    if( nByte<=0 ) return 0;
+    return nByte > INT_MAX ? INT_MAX : (int)nByte;
+  }
+  return 0;
 }
 static sqlite3_file *shimPagerJrnlFile(Pager *p){
   (void)p; return 0;
@@ -375,10 +380,10 @@ static int shimPagerCheckpoint(Pager *p, sqlite3 *db, int eMode,
                                int *pnLog, int *pnCkpt){
   ChunkStore *pCs = (ChunkStore*)SHIM(p)->pStore;
   int rc = SQLITE_OK;
-  (void)eMode;
   if( pnLog ) *pnLog = 0;
   if( pnCkpt ) *pnCkpt = 0;
   if( db && AtomicLoad(&db->u1.isInterrupted) ) return SQLITE_INTERRUPT;
+  if( eMode==SQLITE_CHECKPOINT_NOOP ) return SQLITE_OK;
   if( pCs ){
     if( pCs->checkpointActive ) return SQLITE_BUSY;
     pCs->checkpointActive = 1;
@@ -883,7 +888,7 @@ int sqlite3PagerCloseWal(Pager *pPager, sqlite3 *db){
 
 #ifndef SQLITE_OMIT_SHARED_CACHE
 int sqlite3_enable_shared_cache(int enable){
-  (void)enable;
+  sqlite3GlobalConfig.sharedCacheEnabled = enable;
   return SQLITE_OK;
 }
 #endif
@@ -1082,7 +1087,9 @@ static sqlite3_backup *backupInitLocked(sqlite3 *pDest, const char *zDestDb,
     sqlite3ErrorWithMsg(pDest, SQLITE_ERROR, "destination database is not backed by a file");
     return 0;
   }
-  if( destCs->readOnly ){
+  if( destCs->readOnly || sqlite3BtreeIsReadonly(pDest->aDb[iDest].pBt)
+   || chunkStoreWriteRefused(destCs)
+   || (pDest->flags & SQLITE_QueryOnly)!=0 ){
     sqlite3Error(pDest, SQLITE_READONLY);
     return 0;
   }
@@ -1369,7 +1376,9 @@ int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
     rc = SQLITE_ERROR;
     goto backup_step_done;
   }
-  if( destCs->readOnly ){
+  if( destCs->readOnly || sqlite3BtreeIsReadonly(pDestBt)
+   || chunkStoreWriteRefused(destCs)
+   || (p->pDestDb->flags & SQLITE_QueryOnly)!=0 ){
     rc = SQLITE_READONLY;
     sqlite3Error(p->pDestDb, rc);
     goto backup_step_done;
@@ -1464,6 +1473,7 @@ int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
 
     chunkStoreUnlock(destCs);
     destLocked = 0;
+    sqlite3BtreeClearCache(pDestBt);
     adoptReplacementStore(destCs, &tmpStore);
     tmpStoreOpen = 0;
     memoryAdopted = 1;
@@ -1510,6 +1520,7 @@ int sqlite3_backup_step(sqlite3_backup *pBackup, int nPage){
     if( rc!=SQLITE_OK ) goto backup_step_done;
     chunkStoreUnlock(destCs);
     destLocked = 0;
+    sqlite3BtreeClearCache(pDestBt);
     adoptReplacementStore(destCs, &tmpStore);
     tmpStoreOpen = 0;
     memoryAdopted = 1;
@@ -1637,6 +1648,7 @@ backup_step_done:
   }
 
   if( memoryAdopted || replaced ){
+    sqlite3BtreeClearCache(pDestBt);
     sqlite3ResetAllSchemasOfConnection(p->pDestDb);
   }
 

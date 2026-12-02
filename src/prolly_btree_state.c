@@ -1080,7 +1080,17 @@ int doltliteBtreePrepareBackupBranch(
   if( sqlite3FaultSim(962) ) return SQLITE_NOMEM;
   *pzPrepared = sqlite3_mprintf("%s", zDef);
   if( !*pzPrepared ) return SQLITE_NOMEM;
-  return pTip ? chunkStoreFindBranch(cs, zDef, pTip) : SQLITE_OK;
+  if( !pTip ) return SQLITE_OK;
+  rc = chunkStoreFindBranch(cs, zDef, pTip);
+  if( rc==SQLITE_NOTFOUND && refsTableBranchCount(&cs->refs)==0 ){
+    memset(pTip, 0, sizeof(*pTip));
+    return SQLITE_OK;
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(*pzPrepared);
+    *pzPrepared = 0;
+  }
+  return rc;
 }
 
 void doltliteBtreeInstallBackupBranch(Btree *p, char *zPrepared){

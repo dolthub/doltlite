@@ -54,6 +54,7 @@ int origBtreeCursor(void *p, Pgno iTable, int wrFlag,
                     struct KeyInfo *pKeyInfo, void *pCur);
 int origBtreeCloseCursor(void *pCur);
 void origBtreeClearCursor(void *pCur);
+void origBtreeClearCache(void *p);
 int origBtreeCursorHasMoved(void *pCur);
 int origBtreeCursorRestore(void *pCur, int *pDifferentRow);
 int origBtreeFirst(void *pCur, int *pRes);
