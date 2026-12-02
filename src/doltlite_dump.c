@@ -685,12 +685,15 @@ vtab_done:
 
 static int dumpObjects(DlDump *p){
   int i, rc = SQLITE_OK;
+  int wasDump = (p->out->mDbFlags & DBFLAG_DoltliteDump)!=0;
   for(i=0; i<p->nSchema && rc==SQLITE_OK; i++){
     SchemaEntry *e = &p->aSchema[i];
     char *z;
     if( dumpSkip(e->zName) || dumpSkip(e->zTblName)
      || !e->zSql || !e->zSql[0] || !e->zType || !strcmp(e->zType,"table") ) continue;
+    p->out->mDbFlags |= DBFLAG_DoltliteDump;
     rc = dumpExec(p,e->zName,e->zSql);
+    if( !wasDump ) p->out->mDbFlags &= ~DBFLAG_DoltliteDump;
     z = dumpStatement(e->zSql);
     if( rc==SQLITE_OK ) rc = dumpWrite(p,z);
     sqlite3_free(z);
@@ -739,7 +742,9 @@ static int dumpDoltliteTable(DlDump *p, const char *z, const char *zDb){
   if( !z || sqlite3_strnicmp(z,"dolt_",5) ) return 0;
   if( zDb && sqlite3_stricmp(zDb,"main") ) return 1;
   table = findSchemaEntry(p->aSchema,p->nSchema,z);
-  return !table || !table->zType || strcmp(table->zType,"table") || dumpVirtual(table)
+  return !table || !table->zType
+      || (strcmp(table->zType,"table")!=0 && strcmp(table->zType,"view")!=0)
+      || dumpVirtual(table)
       || dumpSkip(z);
 }
 

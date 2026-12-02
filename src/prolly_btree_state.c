@@ -1201,9 +1201,63 @@ int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail){
   return replaceSessionString(&p->zAuthorEmail, zEmail);
 }
 
+void doltliteBtreeGetHead(Btree *p, ProllyHash *pHead){
+  if( p && sqlite3BtreeIsDoltliteFormat(p) ){
+    memcpy(pHead, &p->headCommit, sizeof(ProllyHash));
+  }else{
+    memset(pHead, 0, sizeof(ProllyHash));
+  }
+}
+
+int doltliteBtreeGetHeadCatalogHash(Btree *p, ProllyHash *pCatHash){
+  ChunkStore *cs;
+  ProllyHash headHash;
+  u8 *data = 0;
+  int nData = 0;
+  int rc;
+  DoltliteCommit commit;
+
+  if( !p || !sqlite3BtreeIsDoltliteFormat(p) ) return SQLITE_ERROR;
+  cs = doltliteBtreeChunkStore(p);
+  if( !cs ) return SQLITE_ERROR;
+
+  memcpy(&headHash, &p->headCommit, sizeof(ProllyHash));
+  if( prollyHashIsEmpty(&headHash) ){
+    memset(pCatHash, 0, sizeof(ProllyHash));
+    return SQLITE_OK;
+  }
+
+  rc = chunkStoreGet(cs, &headHash, &data, &nData);
+  if( rc==SQLITE_NOTFOUND && !p->isDetached ){
+    rc = chunkStoreEnsureRefsFresh(cs);
+    if( rc!=SQLITE_OK ) return rc;
+    if( chunkStoreFindBranch(cs, p->zBranch ? p->zBranch : "main", 0)
+        ==SQLITE_NOTFOUND ){
+      sqlite3_free(chunkStoreSourceTakeError(cs, 0));
+      doltliteBtreeNoteMissingWriteBranch(p);
+      return SQLITE_BUSY;
+    }
+    return SQLITE_NOTFOUND;
+  }
+  if( rc!=SQLITE_OK ) return rc;
+
+  rc = doltliteCommitDeserialize(data, nData, &commit);
+  sqlite3_free(data);
+  if( rc!=SQLITE_OK ) return rc;
+
+  memcpy(pCatHash, &commit.catalogHash, sizeof(ProllyHash));
+  doltliteCommitClear(&commit);
+  return SQLITE_OK;
+}
+
+int doltliteGetHeadCatalogHash(sqlite3 *db, ProllyHash *pCatHash){
+  if( !db || db->nDb<=0 ) return SQLITE_ERROR;
+  return doltliteBtreeGetHeadCatalogHash(db->aDb[0].pBt, pCatHash);
+}
+
 void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead){
   if( db && db->nDb>0 && db->aDb[0].pBt ){
-    memcpy(pHead, &db->aDb[0].pBt->headCommit, sizeof(ProllyHash));
+    doltliteBtreeGetHead(db->aDb[0].pBt, pHead);
   }else{
     memset(pHead, 0, sizeof(ProllyHash));
   }
@@ -1216,8 +1270,24 @@ void doltliteSetSessionHead(sqlite3 *db, const ProllyHash *pHead){
 }
 
 void doltliteInvalidateSessionWorkingState(sqlite3 *db){
-  if( db && db->nDb>0 && db->aDb[0].pBt && !db->aDb[0].pBt->isDetached ){
+  if( db && db->nDb>0 ){
     Btree *p = db->aDb[0].pBt;
+    if( p && sqlite3BtreeIsDoltliteFormat(p) && p->pBt && !p->isDetached ){
+      p->iLoadedWorkingStateVersion = p->pBt->iWorkingStateVersion - 1;
+      /* A refresh may have advanced committedCatalogHash to the peer's catalog
+      ** while the live one stayed stale; the reload must not skip it as equal. */
+      p->bForceCatalogReload = 1;
+    }
+  }
+}
+
+void doltliteInvalidateStoreWorkingState(sqlite3 *db, ChunkStore *cs){
+  int i;
+  if( !db || !cs ) return;
+  for(i=0; i<db->nDb; i++){
+    Btree *p = db->aDb[i].pBt;
+    if( !p || !sqlite3BtreeIsDoltliteFormat(p) || !p->pBt ) continue;
+    if( p->pBt->pStore!=cs || p->isDetached ) continue;
     p->iLoadedWorkingStateVersion = p->pBt->iWorkingStateVersion - 1;
     /* A refresh may have advanced committedCatalogHash to the peer's catalog
     ** while the live one stayed stale; the reload must not skip it as equal. */

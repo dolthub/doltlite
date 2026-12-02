@@ -881,6 +881,7 @@ static int gcWriteCompactedTo(
     sqlite3_file *pTmpFile = 0;
     int tmpFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
                  | SQLITE_OPEN_MAIN_DB;
+    int bExisted = 0;
     GcFileWriter w, indexWriter;
     GcSlots offsets;
 
@@ -888,6 +889,10 @@ static int gcWriteCompactedTo(
       /* Best-effort stale-tmp removal; failure here must not fail GC. */
       sqlite3BeginBenignMalloc();
       sqlite3OsDelete(pOutVfs, zPath, 0);
+      sqlite3EndBenignMalloc();
+    }else{
+      sqlite3BeginBenignMalloc();
+      (void)sqlite3OsAccess(pOutVfs, zPath, SQLITE_ACCESS_EXISTS, &bExisted);
       sqlite3EndBenignMalloc();
     }
 
@@ -897,7 +902,7 @@ static int gcWriteCompactedTo(
     }
     if( rc != SQLITE_OK ){
       if( pTmpFile ) sqlite3OsCloseFree(pTmpFile);
-      if( bDeleteExisting ){
+      if( bDeleteExisting || !bExisted ){
         sqlite3BeginBenignMalloc();
         sqlite3OsDelete(pOutVfs, zPath, 0);
         sqlite3EndBenignMalloc();
@@ -918,11 +923,48 @@ static int gcWriteCompactedTo(
         rc = SQLITE_ERROR;
       }
       if( rc!=SQLITE_OK ){
-        sqlite3OsCloseFree(pTmpFile);
+        if( !*pbTargetNonEmpty && !bExisted ){
+#if !SQLITE_OS_UNIX
+          sqlite3OsCloseFree(pTmpFile);
+          pTmpFile = 0;
+#endif
+          sqlite3BeginBenignMalloc();
+          sqlite3OsDelete(pOutVfs, zPath, 0);
+          sqlite3EndBenignMalloc();
+        }
+        if( pTmpFile ) sqlite3OsCloseFree(pTmpFile);
         sqlite3_free(aNewIndex);
         return rc;
       }
       sqlite3OsDoltliteRequestDirSync(pTmpFile);
+    }
+
+    if( pbTargetNonEmpty && kept==0 && prollyHashIsEmpty(&cs->refs.refsHash) ){
+      /* An empty store has no chunks or refs; writing an empty manifest would
+      ** reopen with chunkIndexCount==0 and poison WAL replay state. Leave the
+      ** destination as a valid 0-byte empty database file. */
+      GC_CRASH_CHECK();
+      rc = sqlite3OsSync(pTmpFile,
+          cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
+      if( rc!=SQLITE_OK ){
+#if !SQLITE_OS_UNIX
+        sqlite3OsCloseFree(pTmpFile);
+#endif
+        sqlite3BeginBenignMalloc();
+        sqlite3OsDelete(pOutVfs, zPath, 0);
+        sqlite3EndBenignMalloc();
+#if SQLITE_OS_UNIX
+        sqlite3OsCloseFree(pTmpFile);
+#endif
+        sqlite3_free(aNewIndex);
+        return rc;
+      }
+      *ppFileOut = pTmpFile;
+      *pFinalSize = 0;
+      *ppNewIndex = aNewIndex;
+      *pnNewIndex = 0;
+      *pnNewData = 0;
+      return SQLITE_OK;
     }
 
     w.pFile = pTmpFile;
@@ -930,12 +972,15 @@ static int gcWriteCompactedTo(
     w.nBuf = 0;
     w.aBuf = sqlite3_malloc(2*GC_WRITER_BUF);
     if( !w.aBuf ){
+#if !SQLITE_OS_UNIX
       sqlite3OsCloseFree(pTmpFile);
-      if( bDeleteExisting ){
-        sqlite3BeginBenignMalloc();
-        sqlite3OsDelete(pOutVfs, zPath, 0);
-        sqlite3EndBenignMalloc();
-      }
+#endif
+      sqlite3BeginBenignMalloc();
+      sqlite3OsDelete(pOutVfs, zPath, 0);
+      sqlite3EndBenignMalloc();
+#if SQLITE_OS_UNIX
+      sqlite3OsCloseFree(pTmpFile);
+#endif
       sqlite3_free(aNewIndex);
       return SQLITE_NOMEM;
     }
@@ -1302,7 +1347,7 @@ static int gcRun(
   ** would reload the session on; without it, it reads the catalog it had,
   ** which may be a peer-superseded one this sweep collects. */
   if( bRefreshed || cs->reloadGen!=reloadGen ){
-    doltliteInvalidateSessionWorkingState(db);
+    doltliteInvalidateStoreWorkingState(db, cs);
   }
 
   rc = gcMarksInit(&marked, cs);
@@ -1695,8 +1740,8 @@ int doltliteGcVacuumInto(
       return rc;
     }
   }
-  if( !bMem
-   && ((openFlags & SQLITE_OPEN_READONLY) || bImmutable) ){
+  if( (openFlags & SQLITE_OPEN_READONLY)
+   || (bImmutable && (openFlags & SQLITE_OPEN_MEMORY)==0) ){
     rc = gcVacuumIntoReadonly(db, pVfs, zPath, zOut, openFlags, bImmutable,
                               pzPhase);
     sqlite3_free(zPath);
@@ -1767,7 +1812,7 @@ int doltliteGcVacuumInto(
     *pzPhase = "failed to acquire lock for vacuum into";
     return rc;
   }
-  if( bRefreshed ) doltliteInvalidateSessionWorkingState(db);
+  if( bRefreshed ) doltliteInvalidateStoreWorkingState(db, cs);
   rc = gcMarksInit(&marked, cs);
   if( rc!=SQLITE_OK ){
     chunkStoreUnlock(cs);

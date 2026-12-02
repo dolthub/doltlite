@@ -1272,6 +1272,7 @@ int sqlite3CheckObjectName(
     }
 #ifdef DOLTLITE_PROLLY
     if( pParse->nested==0 && !IN_RENAME_OBJECT
+     && (db->mDbFlags & DBFLAG_DoltliteDump)==0
      && sqlite3StrNICmp(zName, "dolt_", 5)==0 ){
       int bPlanTable = (db->mDbFlags & DBFLAG_RebasePlan)!=0
         && sqlite3StrICmp(zType, "table")==0

@@ -1404,6 +1404,7 @@ int doltliteSerializeCatalogEntriesKeepVirtual(
     sqlite3 *db, struct TableEntry *aTables, int nTables,
     SchemaEntry *aFallbackSchema, int nFallbackSchema,
     u8 **ppOut, int *pnOut);
+int doltliteBtreeGetHeadCatalogHash(Btree *p, ProllyHash *pCatHash);
 int doltliteGetHeadCatalogHash(sqlite3 *db, ProllyHash *pCatHash);
 int doltliteFlushAndSerializeCatalog(sqlite3 *db, u8 **ppOut, int *pnOut);
 int doltliteDeserializeCatalogForTest(sqlite3 *db, const u8 *data, int nData);
@@ -2070,9 +2071,11 @@ int doltlitePrepareSessionBranch(sqlite3 *db, const char *zBranch,
                                  char **pzPrepared);
 void doltliteInstallPreparedSessionBranch(sqlite3 *db, char *zPrepared);
 int doltliteSetSessionBranch(sqlite3 *db, const char *zBranch);
+void doltliteBtreeGetHead(Btree *p, ProllyHash *pHead);
 void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead);
 void doltliteSetSessionHead(sqlite3 *db, const ProllyHash *pHead);
 void doltliteInvalidateSessionWorkingState(sqlite3 *db);
+void doltliteInvalidateStoreWorkingState(sqlite3 *db, ChunkStore *cs);
 int doltliteReloadSessionWorkingState(sqlite3 *db);
 int doltliteRefreshAutocommitWorkingState(sqlite3 *db);
 int doltliteBeginReadSnapshot(sqlite3 *db);

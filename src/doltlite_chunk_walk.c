@@ -142,17 +142,23 @@ static int enumerateCatalogChildren(
 ){
   int nTables;
   int iFormat;
+  int minEntrySize;
   const u8 *p;
+  const u8 *pEnd;
   int i;
   int rc = SQLITE_OK;
 
   if( !catalogParseHeaderEx(data, nData, &iFormat, &nTables, &p) ) return SQLITE_CORRUPT;
-  if( nTables < 0 || nTables >= 10000 ) return SQLITE_CORRUPT;
+  pEnd = data + nData;
+  minEntrySize = (iFormat!=CATALOG_FORMAT_V3)
+                 ? CAT_ENTRY_FIXED_SIZE_V4 : CAT_ENTRY_FIXED_SIZE_V3;
+  if( nTables < 0 || nTables > (int)((pEnd - p) / minEntrySize) ){
+    return SQLITE_CORRUPT;
+  }
   for(i=0; i<nTables && rc==SQLITE_OK; i++){
     ProllyHash tableRoot;
-    const u8 *pEnd = data + nData;
 
-    if( p + (iFormat!=CATALOG_FORMAT_V3 ? CAT_ENTRY_FIXED_SIZE_V4 : CAT_ENTRY_FIXED_SIZE_V3) > pEnd ){
+    if( pEnd - p < minEntrySize ){
       return SQLITE_CORRUPT;
     }
 
@@ -166,17 +172,17 @@ static int enumerateCatalogChildren(
        + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE;
     if( iFormat!=CATALOG_FORMAT_V3 ){
       int nType, nName, nTbl;
-      if( p + 6 > pEnd ) return SQLITE_CORRUPT;
+      if( pEnd - p < 6 ) return SQLITE_CORRUPT;
       nType = p[0] | (p[1]<<8); p += 2;
       nName = p[0] | (p[1]<<8); p += 2;
       nTbl = p[0] | (p[1]<<8); p += 2;
-      if( p + nType + nName + nTbl > pEnd ) return SQLITE_CORRUPT;
+      if( pEnd - p < nType + nName + nTbl ) return SQLITE_CORRUPT;
       p += nType + nName + nTbl;
     }else{
       int nameLen;
-      if( p + 2 > pEnd ) return SQLITE_CORRUPT;
+      if( pEnd - p < 2 ) return SQLITE_CORRUPT;
       nameLen = p[0] | (p[1]<<8);
-      if( p + 2 + nameLen > pEnd ) return SQLITE_CORRUPT;
+      if( pEnd - p < 2 + nameLen ) return SQLITE_CORRUPT;
       p += 2 + nameLen;
     }
   }
