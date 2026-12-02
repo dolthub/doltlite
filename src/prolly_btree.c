@@ -3360,11 +3360,49 @@ void doltliteBtreeBackupFinish(Btree *p){
   p->nBackup--;
 }
 
+static void btreeResetCatalogInPlace(Btree *p){
+  int k;
+  BtCursor *pC;
+  if( !p || p->inTrans!=TRANS_NONE ) return;
+  sqlite3BtreeClearSqlRowidCache(p, 0);
+  for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
+    if( pC->pBtree!=p ) continue;
+    pC->pMutMap = 0;
+    CLEAR_CACHED_PAYLOAD(pC);
+    clearMergeCursorState(pC);
+  }
+  for(k=0; k<p->cat.n; k++){
+    sqlite3_free(p->cat.a[k].zName);
+    if( p->cat.a[k].pPending ){
+      ProllyMutMap *pMap = (ProllyMutMap*)p->cat.a[k].pPending;
+      prollyMutMapFree(pMap);
+      sqlite3_free(pMap);
+      p->cat.a[k].pPending = 0;
+    }
+  }
+  if( p->cat.a && p->cat.nAlloc>0 ){
+    memset(&p->cat.a[0], 0, sizeof(p->cat.a[0]));
+    p->cat.a[0].iTable = 1;
+    p->cat.a[0].flags = BTREE_INTKEY;
+    p->cat.n = 1;
+  }else{
+    p->cat.n = 0;
+  }
+  p->cat.iNextTable = 2;
+  p->aMeta[BTREE_SCHEMA_VERSION] = 0;
+  p->aMeta[BTREE_USER_VERSION] = 0;
+  p->aMeta[BTREE_APPLICATION_ID] = 0;
+  memset(&p->headCommit, 0, sizeof(p->headCommit));
+  memset(&p->committedCatalogHash, 0, sizeof(p->committedCatalogHash));
+  p->bForceCatalogReload = 1;
+}
+
 void doltliteInvalidateBtreeWorkingState(Btree *p){
   BtShared *pBt = p ? p->pBt : 0;
   sqlite3 *db;
   int i;
   if( !pBt ) return;
+  btreeResetCatalogInPlace(p);
   pBt->iWorkingStateVersion++;
   if( pBt->iWorkingStateVersion==0 ) pBt->iWorkingStateVersion = 1;
   db = pBt->db;
@@ -3372,6 +3410,7 @@ void doltliteInvalidateBtreeWorkingState(Btree *p){
     Btree *q = db->aDb[i].pBt;
     if( q && q->pOps==&prollyBtreeOps && q->pBt
      && q->pBt!=pBt && q->pBt->pStore==pBt->pStore ){
+      btreeResetCatalogInPlace(q);
       q->pBt->iWorkingStateVersion++;
       if( q->pBt->iWorkingStateVersion==0 ) q->pBt->iWorkingStateVersion = 1;
     }
