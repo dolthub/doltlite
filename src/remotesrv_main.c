@@ -78,16 +78,40 @@ int main(int argc, char **argv){
       o.port = (int)value;
     }else if( strcmp(argv[i], "--bind")==0 && i+1<argc ){
       o.zBindAddr = argv[++i];
+      if( !o.zBindAddr[0] ){
+        fprintf(stderr, "Error: --bind requires a non-empty address\n");
+        return 1;
+      }
     }else if( strcmp(argv[i], "--cert")==0 && i+1<argc ){
       o.certFile = argv[++i];
+      if( !o.certFile[0] ){
+        fprintf(stderr, "Error: --cert requires a non-empty file path\n");
+        return 1;
+      }
     }else if( strcmp(argv[i], "--key")==0 && i+1<argc ){
       o.keyFile = argv[++i];
+      if( !o.keyFile[0] ){
+        fprintf(stderr, "Error: --key requires a non-empty file path\n");
+        return 1;
+      }
     }else if( strcmp(argv[i], "--auth-keys")==0 && i+1<argc ){
       o.authKeysDir = argv[++i];
+      if( !o.authKeysDir[0] ){
+        fprintf(stderr, "Error: --auth-keys requires a non-empty directory\n");
+        return 1;
+      }
     }else if( strcmp(argv[i], "--audience")==0 && i+1<argc ){
       o.audience = argv[++i];
+      if( !o.audience[0] ){
+        fprintf(stderr, "Error: --audience requires a non-empty value\n");
+        return 1;
+      }
     }else if( strcmp(argv[i], "--pre-receive")==0 && i+1<argc ){
       hooks.zPreReceive = argv[++i];
+      if( !hooks.zPreReceive[0] ){
+        fprintf(stderr, "Error: --pre-receive requires a non-empty program path\n");
+        return 1;
+      }
     }else if( strcmp(argv[i], "--pre-receive-timeout-ms")==0 && i+1<argc ){
       uint64_t value;
       const char *z = argv[++i];
@@ -101,7 +125,7 @@ int main(int argc, char **argv){
       uint64_t value;
       const char *z = argv[++i];
       if( doltliteParseDecimal(z, z+strlen(z), 0x7fffffff, &value)
-          !=DOLTLITE_DECIMAL_OK ){
+          !=DOLTLITE_DECIMAL_OK || value==0 ){
         fprintf(stderr, "Error: invalid timeout: %s\n", z);
         return 1;
       }
@@ -114,11 +138,21 @@ int main(int argc, char **argv){
       usage(argv[0]);
       return 1;
     }else{
+      if( !argv[i][0] ){
+        fprintf(stderr, "Error: directory argument must not be empty\n\n");
+        usage(argv[0]);
+        return 1;
+      }
+      if( o.zDir ){
+        fprintf(stderr, "Error: unexpected extra argument: %s\n\n", argv[i]);
+        usage(argv[0]);
+        return 1;
+      }
       o.zDir = argv[i];
     }
   }
 
-  if( !o.zDir ){
+  if( !o.zDir || !o.zDir[0] ){
     fprintf(stderr, "Error: directory argument required\n\n");
     usage(argv[0]);
     return 1;
@@ -129,6 +163,10 @@ int main(int argc, char **argv){
   }
   if( o.authKeysDir && (!o.audience || !o.audience[0]) ){
     fprintf(stderr, "Error: --audience is required with --auth-keys\n");
+    return 1;
+  }
+  if( o.audience && !o.authKeysDir ){
+    fprintf(stderr, "Error: --audience requires --auth-keys\n");
     return 1;
   }
   if( o.authKeysDir && doltliteCredsValidateAuthDir(o.authKeysDir)!=0 ){

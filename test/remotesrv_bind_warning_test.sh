@@ -136,6 +136,32 @@ else
   echo "  SKIP: needs both a certificate and a credential"
 fi
 
+echo "=== 7. Startup CLI argument validation (#6166) ==="
+expect_cli_fail() {
+  local desc="$1"; shift
+  local err="$TMP/cli-err.txt" out="$TMP/cli-out.txt" rc
+  : >"$err"; : >"$out"
+  "$REMOTESRV" "$@" >"$out" 2>"$err"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    check "$desc" "nonzero" "nonzero"
+  else
+    check "$desc" "nonzero" "0 (stdout: $(cat "$out"))"
+  fi
+}
+
+: >"$TMP/regular-file"
+expect_cli_fail "empty DIRECTORY is rejected" ""
+expect_cli_fail "nonexistent DIRECTORY is rejected" "$TMP/no-such-dir"
+expect_cli_fail "regular file DIRECTORY is rejected" "$TMP/regular-file"
+expect_cli_fail "duplicate positional DIRECTORY is rejected" "$TMP/srv" "$TMP/srv"
+expect_cli_fail "empty --bind is rejected" --bind "" "$TMP/srv"
+expect_cli_fail "empty --cert and --key are rejected" --cert "" --key "" "$TMP/srv"
+expect_cli_fail "empty --auth-keys is rejected" --auth-keys "" --audience localhost "$TMP/srv"
+expect_cli_fail "--audience without --auth-keys is rejected" --audience localhost "$TMP/srv"
+expect_cli_fail "empty --pre-receive is rejected" --pre-receive "" "$TMP/srv"
+expect_cli_fail "--timeout-ms 0 is rejected" --timeout-ms 0 "$TMP/srv"
+
 echo ""
 echo "======================================="
 echo "Results: $pass passed, $fail failed"
