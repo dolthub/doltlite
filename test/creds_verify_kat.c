@@ -32,6 +32,48 @@ static char *encodeRaw(const unsigned char *p, size_t n) {
   return z;
 }
 
+static int writeRawFile(const char *path, const void *data, size_t len) {
+  FILE *f = fopen(path, "wb");
+  int ok;
+  if (!f) return 0;
+  ok = (len == 0 || fwrite(data, 1, len, f) == len);
+  if (fclose(f) != 0) ok = 0;
+  return ok;
+}
+
+static char *tokenFromRawSegments(
+  const DoltliteCreds *c,
+  const unsigned char *hdr,
+  size_t hdrLen,
+  const unsigned char *claims,
+  size_t claimsLen
+) {
+  char *h64 = encodeRaw(hdr, hdrLen);
+  char *c64 = encodeRaw(claims, claimsLen);
+  char *input = NULL, *s64 = NULL, *token = NULL;
+  unsigned char sig[DOLTLITE_SIG_LEN];
+  size_t n;
+
+  if (!h64 || !c64) goto done;
+  n = strlen(h64) + strlen(c64) + 2;
+  input = (char *)malloc(n);
+  if (!input) goto done;
+  snprintf(input, n, "%s.%s", h64, c64);
+  doltliteCredsSign(c, (const unsigned char *)input, strlen(input), sig);
+  s64 = encodeRaw(sig, sizeof(sig));
+  if (!s64) goto done;
+  n = strlen(input) + strlen(s64) + 2;
+  token = (char *)malloc(n);
+  if (token) snprintf(token, n, "%s.%s", input, s64);
+
+done:
+  sqlite3_free(h64);
+  sqlite3_free(c64);
+  free(input);
+  sqlite3_free(s64);
+  return token;
+}
+
 static char *tokenWithClaims(
   const DoltliteCreds *c,
   const char *kid,
@@ -359,8 +401,169 @@ int main(int argc, char **argv) {
           rename(from, to) == 0);
     check("disguised private credential invalidates authorization directory",
           doltliteCredsValidateAuthDir(disguisedDir) != 0);
+    remove(to);
     free(from);
     free(to);
+  }
+
+  /* #6163: embedded NUL and JWK Set private-key guards */
+  {
+    char *pubJwk = doltliteCredsToPublicJwk(c);
+    char *jwkPath = (char *)malloc(strlen(disguisedDir) + strlen(kid) + 8);
+    char *extraPath = (char *)malloc(strlen(disguisedDir) + 32);
+    if (pubJwk && jwkPath && extraPath) {
+      size_t pubLen = strlen(pubJwk);
+      const char *tailD = ",\"d\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}";
+      size_t tailDLen = strlen(tailD);
+      unsigned char *nulBuf = (unsigned char *)malloc(pubLen + 1 + tailDLen);
+
+      snprintf(jwkPath, strlen(disguisedDir) + strlen(kid) + 8,
+               "%s/%s.jwk", disguisedDir, kid);
+      snprintf(extraPath, strlen(disguisedDir) + 32,
+               "%s/check.json", disguisedDir);
+
+      if (nulBuf) {
+        /* 1. Embedded NUL before "d" in <kid>.jwk */
+        memcpy(nulBuf, pubJwk, pubLen);
+        nulBuf[pubLen] = '\0';
+        memcpy(nulBuf + pubLen + 1, tailD, tailDLen);
+        check("write pubkey JWK with embedded NUL before d",
+              writeRawFile(jwkPath, nulBuf, pubLen + 1 + tailDLen));
+        check("loadPubKey rejects embedded-NUL JWK with trailing d",
+              doltliteCredsLoadPubKey(disguisedDir, kid, pub) != 0);
+        check("validateAuthDir rejects embedded-NUL <kid>.jwk",
+              doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+        /* 2. Embedded NUL without "d" in <kid>.jwk */
+        check("write pubkey JWK with trailing NUL byte",
+              writeRawFile(jwkPath, nulBuf, pubLen + 1));
+        check("loadPubKey rejects pubkey JWK with trailing NUL byte",
+              doltliteCredsLoadPubKey(disguisedDir, kid, pub) != 0);
+        check("validateAuthDir rejects pubkey JWK with trailing NUL byte",
+              doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+        /* 3. Hybrid <kid>.jwk with nested keys[].d */
+        {
+          char nested[512];
+          /* Strip trailing '}' from pubJwk and append nested keys with "d". */
+          snprintf(nested, sizeof(nested),
+                   "%.*s,\"keys\":[{\"d\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}]}",
+                   (int)(pubLen - 1), pubJwk);
+          check("write pubkey JWK with nested keys[].d",
+                writeRawFile(jwkPath, nested, strlen(nested)));
+          check("loadPubKey rejects nested keys[].d",
+                doltliteCredsLoadPubKey(disguisedDir, kid, pub) != 0);
+          check("validateAuthDir rejects <kid>.jwk with nested keys[].d",
+                doltliteCredsValidateAuthDir(disguisedDir) != 0);
+        }
+
+        /* Replace <kid>.jwk with a clean public key for non-.jwk auth-dir tests. */
+        remove(jwkPath);
+        check("save clean public key into disguisedDir",
+              doltliteCredsSavePublic(c, disguisedDir) == 0);
+        check("clean disguisedDir passes validateAuthDir",
+              doltliteCredsValidateAuthDir(disguisedDir) == 0);
+
+        /* 4. Embedded NUL before "d" in non-.jwk file */
+        check("write non-.jwk file with embedded NUL before d",
+              writeRawFile(extraPath, nulBuf, pubLen + 1 + tailDLen));
+        check("validateAuthDir rejects non-.jwk file with embedded NUL",
+              doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+        /* 5. Embedded NUL in plain non-.jwk file */
+        check("write non-.jwk file with benign embedded NUL",
+              writeRawFile(extraPath, "note\0tail", 9));
+        check("validateAuthDir fails closed on any embedded NUL in auth dir",
+              doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+        /* 6. JWK Set with private key "d" inside "keys" array */
+        {
+          const char *jwksFull =
+              "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\","
+              "\"x\":\"A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\","
+              "\"d\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}]}";
+          const char *jwksMin = "{\"keys\":[{\"d\":\"secret\"}]}";
+          const char *jwksSecond =
+              "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\","
+              "\"x\":\"A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\"},"
+              "{\"d\":\"secret\"}]}";
+          const char *jwksEscaped = "{\"keys\":[{\"\\u0064\":\"secret\"}]}";
+          const char *jwksPubOnly =
+              "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\","
+              "\"x\":\"A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\"}]}";
+
+          check("write private JWK Set",
+                writeRawFile(extraPath, jwksFull, strlen(jwksFull)));
+          check("validateAuthDir rejects private JWK Set in auth dir",
+                doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+          check("write minimal private JWK Set",
+                writeRawFile(extraPath, jwksMin, strlen(jwksMin)));
+          check("validateAuthDir rejects minimal JWK Set with keys[].d",
+                doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+          check("write multi-entry JWK Set with second private key",
+                writeRawFile(extraPath, jwksSecond, strlen(jwksSecond)));
+          check("validateAuthDir rejects second private key in JWK Set",
+                doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+          check("write JWK Set with unicode-escaped d key",
+                writeRawFile(extraPath, jwksEscaped, strlen(jwksEscaped)));
+          check("validateAuthDir rejects unicode-escaped d in JWK Set",
+                doltliteCredsValidateAuthDir(disguisedDir) != 0);
+
+          check("write public-only JWK Set",
+                writeRawFile(extraPath, jwksPubOnly, strlen(jwksPubOnly)));
+          check("validateAuthDir accepts public-only JWK Set",
+                doltliteCredsValidateAuthDir(disguisedDir) == 0);
+        }
+
+        remove(extraPath);
+        free(nulBuf);
+      }
+    }
+    sqlite3_free(pubJwk);
+    free(jwkPath);
+    free(extraPath);
+  }
+
+  /* #6163: embedded NUL in decoded JWT header / claims */
+  {
+    char hdrValid[256], clsValid[512];
+    unsigned char hdrNul[300], clsNul[560];
+    size_t hdrLen, clsLen;
+    char *tokHdrNul, *tokClsNul;
+
+    snprintf(hdrValid, sizeof(hdrValid),
+             "{\"alg\":\"EdDSA\",\"kid\":\"%s\",\"dolt_token_version\":\"2023.01\"}",
+             kid);
+    snprintf(clsValid, sizeof(clsValid),
+             "{\"iss\":\"dolt-client.dolthub.com\","
+             "\"sub\":\"doltClientCredentials/%s\","
+             "\"aud\":[\"" AUD "\"],\"iat\":1700000000,\"exp\":1700000030}",
+             kid);
+    hdrLen = strlen(hdrValid);
+    clsLen = strlen(clsValid);
+
+    memcpy(hdrNul, hdrValid, hdrLen);
+    hdrNul[hdrLen] = '\0';
+    memcpy(hdrNul + hdrLen + 1, "{\"alg\":\"none\"}", 14);
+    tokHdrNul = tokenFromRawSegments(c, hdrNul, hdrLen + 1 + 14,
+                                     (const unsigned char *)clsValid, clsLen);
+    check("signed JWT with embedded NUL in header rejected",
+          tokHdrNul &&
+          doltliteCredsVerifyBearer(tokHdrNul, AUD, authDir, MID, NULL) != 0);
+    free(tokHdrNul);
+
+    memcpy(clsNul, clsValid, clsLen);
+    clsNul[clsLen] = '\0';
+    memcpy(clsNul + clsLen + 1, "{\"admin\":true}", 14);
+    tokClsNul = tokenFromRawSegments(c, (const unsigned char *)hdrValid, hdrLen,
+                                     clsNul, clsLen + 1 + 14);
+    check("signed JWT with embedded NUL in claims rejected",
+          tokClsNul &&
+          doltliteCredsVerifyBearer(tokClsNul, AUD, authDir, MID, NULL) != 0);
+    free(tokClsNul);
   }
 
   sqlite3_free(jwt);

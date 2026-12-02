@@ -93,6 +93,34 @@ run_test "creds_import_full_disk_still_readable" "SELECT error IS NULL AND publi
 LEFT=$(find "$DOLTLITE_CREDS_DIR" \( -name '*.jwk.*' -o -name '*.tmp' \) -print | wc -l | tr -d '[:space:]')
 dltest_assert_equal "creds_import_full_disk_no_temp" "$LEFT" "0"
 rm -f "$SRC"
+# Same zero file-size limit on config update (dolt_creds_use): config must
+# stay intact and no temporary file (config.tmp or config.XXXXXX) may leak.
+cp "$CONFIG" "$CONFIG.kept"
+USE_RC=0
+USE_OUT=$(python3 -c '
+import resource, signal, subprocess, sys
+def pre():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+r = subprocess.run([sys.argv[1], sys.argv[2], sys.argv[3]],
+                   capture_output=True, text=True, preexec_fn=pre)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr)
+raise SystemExit(r.returncode)
+' "$DOLTLITE" "$DB" "SELECT dolt_creds_use('$OTHER');" 2>&1) || USE_RC=$?
+if [ "$USE_RC" -ne 0 ]; then
+  dltest_pass
+else
+  dltest_fail "creds_use_full_disk" "  expected failure, got rc=0: $USE_OUT"
+fi
+if cmp -s "$CONFIG.kept" "$CONFIG"; then
+  dltest_pass
+else
+  dltest_fail "creds_use_full_disk_preserves_config" "  config file changed"
+fi
+rm -f "$CONFIG.kept"
+LEFT_CFG=$(find "$DOLTLITE_CREDS_DIR" -name 'config.*' ! -name 'config.lock' -print | wc -l | tr -d '[:space:]')
+dltest_assert_equal "creds_use_full_disk_no_temp" "$LEFT_CFG" "0"
 "$DOLTLITE" "$DB" "SELECT dolt_creds_new(); SELECT dolt_creds_new();" >/dev/null
 EXTRA=$("$DOLTLITE" "$DB" "SELECT kid FROM dolt_creds_ls() WHERE kid NOT IN ('$KID','$OTHER') ORDER BY kid;")
 EXTRA=${EXTRA//$'\r'/}
