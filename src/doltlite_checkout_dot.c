@@ -178,7 +178,7 @@ static void dotFreeNames(DotName *aName, int nName){
 ** with the owning table rather than as "index already exists". A table or
 ** view holding the name is not in the source, which has the index, and
 ** gives the name back as it does on a hard reset. */
-int doltliteCheckoutIndexOwner(
+static int doltliteCheckoutIndexOwner(
   sqlite3 *db,
   const char *zTable,
   const char *zIndex,
@@ -671,6 +671,93 @@ int doltliteCheckoutRestoreSchemas(
     if( zMsg && zMsg[0] ) sqlite3_result_error(context, zMsg, -1);
   }
   return rc;
+}
+
+/* Restored table indexes follow it: drop working-only named indexes,
+** (re)create the source's, replace differing defs. Entry roots after flush. */
+int doltliteCheckoutReconcileTableIndexes(
+  sqlite3 *db,
+  SchemaEntry *aSourceSchema,
+  int nSourceSchema,
+  const char *zTable
+){
+  sqlite3_stmt *pStmt = 0;
+  char **azDrop = 0;
+  int nDrop = 0;
+  int i, j, rc;
+
+  rc = sqlite3_prepare_v2(db,
+      "SELECT name, sql FROM main.sqlite_master"
+      " WHERE type='index' AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL",
+      -1, &pStmt, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  sqlite3_bind_text(pStmt, 1, zTable, -1, SQLITE_STATIC);
+  while( sqlite3_step(pStmt)==SQLITE_ROW ){
+    const char *zName = (const char*)sqlite3_column_text(pStmt, 0);
+    const char *zSql = (const char*)sqlite3_column_text(pStmt, 1);
+    int keep = 0;
+    if( !zName ) continue;
+    for(j=0; j<nSourceSchema; j++){
+      if( aSourceSchema[j].zType && strcmp(aSourceSchema[j].zType, "index")==0
+       && aSourceSchema[j].zTblName
+       && sqlite3_stricmp(aSourceSchema[j].zTblName, zTable)==0
+       && aSourceSchema[j].zName
+       && sqlite3_stricmp(aSourceSchema[j].zName, zName)==0
+       && aSourceSchema[j].zSql ){
+        char *zLiveCanon = doltliteCanonicalizeSchemaSql(zSql ? zSql : "", zName);
+        char *zSrcCanon = doltliteCanonicalizeSchemaSql(aSourceSchema[j].zSql, zName);
+        keep = zLiveCanon && zSrcCanon && strcmp(zLiveCanon, zSrcCanon)==0;
+        sqlite3_free(zLiveCanon);
+        sqlite3_free(zSrcCanon);
+        break;
+      }
+    }
+    if( !keep ){
+      char **azNew = sqlite3_realloc((void*)azDrop, (nDrop+1)*(int)sizeof(char*));
+      char *zOwn = azNew ? sqlite3_mprintf("%s", zName) : 0;
+      if( azNew ) azDrop = azNew;
+      if( !azNew || !zOwn ){
+        sqlite3_finalize(pStmt);
+        doltliteFreeNameList(azDrop, nDrop);
+        return SQLITE_NOMEM;
+      }
+      azDrop[nDrop++] = zOwn;
+    }
+  }
+  rc = sqlite3_finalize(pStmt);
+  if( rc!=SQLITE_OK ){
+    doltliteFreeNameList(azDrop, nDrop);
+    return rc;
+  }
+
+  for(i=0; i<nDrop && rc==SQLITE_OK; i++){
+    char *zSql = sqlite3_mprintf("DROP INDEX main.\"%w\"", azDrop[i]);
+    if( !zSql ){ rc = SQLITE_NOMEM; break; }
+    rc = sqlite3_exec(db, zSql, 0, 0, 0);
+    sqlite3_free(zSql);
+  }
+  doltliteFreeNameList(azDrop, nDrop);
+  if( rc!=SQLITE_OK ) return rc;
+
+  for(j=0; j<nSourceSchema; j++){
+    int exists;
+    if( !aSourceSchema[j].zType || strcmp(aSourceSchema[j].zType, "index")!=0 ) continue;
+    if( !aSourceSchema[j].zTblName
+     || sqlite3_stricmp(aSourceSchema[j].zTblName, zTable)!=0 ) continue;
+    if( !aSourceSchema[j].zName || !aSourceSchema[j].zSql ) continue;
+    rc = doltliteCheckoutIndexOwner(db, zTable, aSourceSchema[j].zName,
+                                    &exists);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !exists ){
+      char *zCreate = doltliteCheckoutQualifyCreateMain(
+          aSourceSchema[j].zSql, TK_INDEX);
+      if( !zCreate ) return SQLITE_NOMEM;
+      rc = doltliteExecStoredSql(db, zCreate);
+      sqlite3_free(zCreate);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+  return SQLITE_OK;
 }
 
 #endif

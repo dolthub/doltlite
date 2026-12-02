@@ -1304,6 +1304,8 @@ static void doltliteCommitFuncImpl(
       sqlite3_result_error_code(context, rc);
       return;
     }
+  }else if( doltliteSavepointIsTopLevelTxn(db) && !db->bVcNestedCommand ){
+    (void)doltliteDeferJoinedCommandSealOnError(db);
   }
 
   if( parseRc!=SQLITE_OK ) return;

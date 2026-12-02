@@ -549,4 +549,142 @@ foreach end {COMMIT ROLLBACK} {
   sqlite3 db test.db
 }
 
+# Issue #6082: Top-level SAVEPOINT must defer publication via bDeferPublish so
+# deferred FK failures during seal never publish branches, advances, resets,
+# or FK-violating working sets to disk.
+proc top_savepoint_fk_setup {} {
+  reset_db
+  db eval {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(
+      id INTEGER PRIMARY KEY,
+      pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+    );
+    CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO parent VALUES(1);
+    INSERT INTO other VALUES(1, 'v1');
+    SELECT dolt_commit('-Am', 'c1');
+    UPDATE other SET v = 'v2' WHERE id = 1;
+    SELECT dolt_commit('-Am', 'c2');
+    SELECT dolt_checkout('-b', 'feat');
+    INSERT INTO other VALUES(2, 'feat');
+    SELECT dolt_commit('-Am', 'feat1');
+    SELECT dolt_checkout('main');
+  }
+}
+
+foreach {label sql pre_sql} {
+  checkout-new-branch {SELECT dolt_checkout('-b', 'new_feat')} {}
+  checkout-existing-branch {SELECT dolt_checkout('feat')} {}
+  checkout-table {SELECT dolt_checkout('other')} {UPDATE other SET v = 'dirty' WHERE id = 1}
+  reset-hard {SELECT dolt_reset('--hard', 'HEAD~1')} {}
+  merge-ff {SELECT dolt_merge('feat')} {}
+  revert {SELECT dolt_revert('HEAD')} {}
+  commit {SELECT dolt_commit('-Am', 'bad fk')} {}
+} {
+  top_savepoint_fk_setup
+  set head_before [db one {SELECT dolt_hashof('HEAD')}]
+  set branches_before [db eval {SELECT name FROM dolt_branches ORDER BY name}]
+  set other_before [db eval {SELECT id, v FROM other ORDER BY id}]
+  if {$pre_sql ne ""} {
+    db eval $pre_sql
+    set other_before [db eval {SELECT id, v FROM other ORDER BY id}]
+  }
+  do_test top-savepoint-fk.$label.fails {
+    db eval {
+      SAVEPOINT sp;
+      INSERT INTO child VALUES(1, 999);
+    }
+    set res [catchsql $sql]
+    list [lindex $res 0] [sqlite3_extended_errcode db] \
+         [db one {SELECT active_branch()}] \
+         [db eval {SELECT name FROM dolt_branches ORDER BY name}]
+  } [list 1 SQLITE_CONSTRAINT_FOREIGNKEY main $branches_before]
+
+  # Peer must NOT see new branch, branch advance, reset, or (1,999).
+  do_test top-savepoint-fk.$label.peer {
+    sqlite3 peer test.db
+    set st [list [peer one {SELECT active_branch()}] \
+                 [peer one {SELECT dolt_hashof('HEAD')}] \
+                 [peer eval {SELECT name FROM dolt_branches ORDER BY name}] \
+                 [peer eval {SELECT id, pid FROM child ORDER BY id}] \
+                 [peer eval {SELECT id, v FROM other ORDER BY id}] \
+                 [peer one {PRAGMA integrity_check}]]
+    peer close
+    set st
+  } [list main $head_before $branches_before {} $other_before ok]
+
+  do_test top-savepoint-fk.$label.rollback {
+    db eval {ROLLBACK TO sp; RELEASE sp;}
+    list [sqlite3_get_autocommit db] \
+         [db one {SELECT active_branch()}] \
+         [db one {SELECT dolt_hashof('HEAD')}] \
+         [db eval {SELECT name FROM dolt_branches ORDER BY name}] \
+         [db eval {SELECT id, pid FROM child ORDER BY id}] \
+         [db eval {SELECT id, v FROM other ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } [list 1 main $head_before $branches_before {} $other_before ok]
+
+  db close
+  sqlite3 db test.db
+  do_test top-savepoint-fk.$label.reopen {
+    list [db one {SELECT active_branch()}] \
+         [db one {SELECT dolt_hashof('HEAD')}] \
+         [db eval {SELECT name FROM dolt_branches ORDER BY name}] \
+         [db eval {SELECT id, pid FROM child ORDER BY id}] \
+         [db eval {SELECT id, v FROM other ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } [list main $head_before $branches_before {} $other_before ok]
+}
+
+# Top-level SAVEPOINT with dolt_cherry_pick and a deferred FK violation in a
+# TEMP table (so main working tree is clean for cherry-pick) must not publish
+# the cherry-pick commit when seal fails on deferred FK.
+top_savepoint_fk_setup
+do_test top-savepoint-fk.cherry-pick {
+  set head_before [db one {SELECT dolt_hashof('HEAD')}]
+  db eval {
+    CREATE TEMP TABLE tp(id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE tc(id INTEGER PRIMARY KEY, pid INT REFERENCES tp(id) DEFERRABLE INITIALLY DEFERRED);
+    SAVEPOINT sp;
+    INSERT INTO tc VALUES(1, 999);
+  }
+  set res [catchsql {SELECT dolt_cherry_pick('feat')}]
+  set err [sqlite3_extended_errcode db]
+  sqlite3 peer test.db
+  set peer_head [peer one {SELECT dolt_hashof('HEAD')}]
+  set peer_other [peer eval {SELECT id, v FROM other ORDER BY id}]
+  peer close
+  db eval {ROLLBACK TO sp; RELEASE sp;}
+  list [lindex $res 0] $err \
+       [expr {$peer_head eq $head_before}] \
+       [expr {[db one {SELECT dolt_hashof('HEAD')}] eq $head_before}] \
+       $peer_other \
+       [db one {PRAGMA integrity_check}]
+} {1 SQLITE_CONSTRAINT_FOREIGNKEY 1 1 {1 v2} ok}
+
+# Top-level SAVEPOINT with dolt_clean keeps savepoint open (never publishes
+# before RELEASE) so deferred FK violation blocks publication cleanly.
+top_savepoint_fk_setup
+do_test top-savepoint-fk.clean {
+  db eval {
+    CREATE TABLE untracked(x INT);
+    INSERT INTO untracked VALUES(42);
+    SAVEPOINT sp;
+    INSERT INTO child VALUES(1, 999);
+    SELECT dolt_clean();
+  }
+  set ac [sqlite3_get_autocommit db]
+  sqlite3 peer test.db
+  set peer_state [list [peer eval {SELECT x FROM untracked}] \
+                       [peer eval {SELECT id, pid FROM child}]]
+  peer close
+  set rel [catchsql {RELEASE sp}]
+  set rel_err [sqlite3_extended_errcode db]
+  db eval {ROLLBACK TO sp; RELEASE sp;}
+  list $ac $peer_state [lindex $rel 0] $rel_err \
+       [db eval {SELECT x FROM untracked}] [db eval {SELECT id, pid FROM child}]
+} {0 {42 {}} 1 SQLITE_CONSTRAINT_FOREIGNKEY 42 {}}
+
 finish_test

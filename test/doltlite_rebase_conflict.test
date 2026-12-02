@@ -384,4 +384,125 @@ do_execsql_test rebase-cv-rollback-reopen {
   PRAGMA integrity_check;
 } {0 {Interactive rebase aborted} feat 0 ok}
 
+# Issue #6084: Linear dolt_rebase inside BEGIN / nested SAVEPOINT must not
+# issue mid-replay SQL COMMITs that destroy caller savepoints or prematurely
+# commit prior TEMP / attached / dolt_ignore writes when a later commit aborts.
+proc setup_two_commit_rebase {conflict_second} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO dolt_ignore VALUES('ign_*', true);
+    INSERT INTO t VALUES(1, 1), (2, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    INSERT INTO t VALUES(3, 30);
+    SELECT dolt_commit('-am', 'feat clean');
+  }
+  if {$conflict_second} {
+    execsql {
+      UPDATE t SET v = 20 WHERE id = 2;
+      SELECT dolt_commit('-am', 'feat conflict');
+    }
+  } else {
+    execsql {
+      INSERT INTO t VALUES(4, 40);
+      SELECT dolt_commit('-am', 'feat clean 2');
+    }
+  }
+  execsql {
+    SELECT dolt_checkout('main');
+    UPDATE t SET v = 90 WHERE id = 2;
+    SELECT dolt_commit('-am', 'main diverge');
+    SELECT dolt_checkout('feat');
+  }
+}
+
+# 1. Nested SAVEPOINT + commit #1 clean + commit #2 conflicts -> aborts cleanly,
+#    SAVEPOINT s1 survives, TEMP and attached DB writes roll back cleanly.
+setup_two_commit_rebase 1
+forcedelete aux_rebase_6084.db
+set feat_head [db one {SELECT dolt_hashof('HEAD')}]
+do_test rebase-6084-nested-savepoint-abort {
+  execsql {
+    ATTACH 'aux_rebase_6084.db' AS aux;
+    CREATE TABLE aux.a(x INT);
+    CREATE TEMP TABLE tmp(x INT);
+    BEGIN;
+    INSERT INTO tmp VALUES(100);
+    INSERT INTO aux.a VALUES(100);
+    SAVEPOINT s1;
+    INSERT INTO tmp VALUES(200);
+    INSERT INTO aux.a VALUES(200);
+  }
+  set res [catchsql {SELECT dolt_rebase('main')}]
+  list [lindex $res 0] \
+       [string match {*conflict rebasing*} [lindex $res 1]] \
+       [sqlite3_get_autocommit db] \
+       [db one {SELECT active_branch()}] \
+       [expr {[db one {SELECT dolt_hashof('HEAD')}] eq $feat_head}] \
+       [db one {SELECT count(*) FROM dolt_branches WHERE name='dolt_rebase_feat'}] \
+       [db eval {SELECT x FROM tmp ORDER BY x}] \
+       [db eval {SELECT x FROM aux.a ORDER BY x}]
+} {1 1 0 feat 1 0 {100 200} {100 200}}
+
+do_test rebase-6084-nested-savepoint-rollback-to-s1 {
+  execsql {ROLLBACK TO s1}
+  list [sqlite3_get_autocommit db] \
+       [db eval {SELECT x FROM tmp ORDER BY x}] \
+       [db eval {SELECT x FROM aux.a ORDER BY x}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}]
+} {0 100 100 {1 1 2 20 3 30}}
+
+do_test rebase-6084-nested-savepoint-rollback {
+  execsql {ROLLBACK}
+  list [sqlite3_get_autocommit db] \
+       [db eval {SELECT x FROM tmp ORDER BY x}] \
+       [db eval {SELECT x FROM aux.a ORDER BY x}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {1 {} {} {1 1 2 20 3 30} ok}
+execsql {DETACH aux}
+forcedelete aux_rebase_6084.db
+
+# 2. Plain BEGIN + commit #1 clean + commit #2 conflicts (pauses in BEGIN):
+#    prior TEMP writes must NOT have been committed after commit #1.
+setup_two_commit_rebase 1
+do_test rebase-6084-plain-begin-pause-preserves-uncommitted-temp {
+  execsql {
+    CREATE TEMP TABLE tmp(x INT);
+    BEGIN;
+    INSERT INTO tmp VALUES(100);
+  }
+  set res [catchsql {SELECT dolt_rebase('main')}]
+  set ac [sqlite3_get_autocommit db]
+  set nc [db one {SELECT count(*) FROM dolt_conflicts}]
+  execsql {ROLLBACK}
+  set tmp_after [db eval {SELECT x FROM tmp}]
+  execsql {SELECT dolt_rebase('--abort')}
+  list [lindex $res 0] $ac $nc $tmp_after [db one {SELECT active_branch()}] \
+       [db one {PRAGMA integrity_check}]
+} {1 0 1 {} feat ok}
+
+# 3. Nested SAVEPOINT + all commits succeed -> seals once at end cleanly.
+setup_two_commit_rebase 0
+do_test rebase-6084-nested-savepoint-success {
+  execsql {
+    CREATE TEMP TABLE tmp(x INT);
+    BEGIN;
+    INSERT INTO tmp VALUES(100);
+    SAVEPOINT s1;
+    INSERT INTO tmp VALUES(200);
+  }
+  set res [catchsql {SELECT dolt_rebase('main')}]
+  set ac [sqlite3_get_autocommit db]
+  execsql {ROLLBACK}
+  list [lindex $res 0] \
+       [string match {*Successfully rebased*} [lindex $res 1]] \
+       $ac \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT x FROM tmp ORDER BY x}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {0 1 0 feat {100 200} {1 1 2 90 3 30 4 40} ok}
+
 finish_test

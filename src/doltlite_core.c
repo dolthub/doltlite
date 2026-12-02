@@ -1600,6 +1600,10 @@ int doltliteDetectConstraintViolationsFiltered(
 int doltliteSavepointIsTopLevelTxn(sqlite3 *db){
   assert( db!=0 );
   assert( db->nSavepoint>=0 );
+  if( doltliteInAtomicCommand(db) ){
+    return db->isTransactionSavepoint
+        && doltliteAtomicCommandIsTopLevelSavepoint(db);
+  }
   return db->pSavepoint!=0 && db->nSavepoint==0;
 }
 
@@ -1649,6 +1653,7 @@ int doltlitePrepareStoredSql(
 
 int doltliteVcSealTopLevelSavepointTxn(sqlite3 *db){
   if( doltliteSavepointIsTopLevelTxn(db) ){
+    if( doltliteDeferJoinedCommandSealOnError(db) ) return SQLITE_OK;
     return sqlite3_exec(db, "COMMIT", 0, 0, 0);
   }
   return SQLITE_OK;
@@ -1704,6 +1709,7 @@ int doltliteVcSealEnclosingTxn(sqlite3 *db){
 ** savepoints across ref-only commands and failed commands. */
 int doltliteVcSealAutocommitSavepoint(sqlite3 *db){
   if( doltliteSavepointIsTopLevelTxn(db) ){
+    if( doltliteDeferJoinedCommandSealOnError(db) ) return SQLITE_OK;
     return doltliteVcSealActiveSavepoints(db);
   }
   return SQLITE_OK;

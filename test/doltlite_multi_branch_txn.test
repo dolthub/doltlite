@@ -629,4 +629,140 @@ if {[info commands sqlite3_memdebug_fail] ne ""} {
   sqlite3 db test.db
 }
 
+# Issue #6092: dolt_connect_branch() adopts rollback baseline, rejects active
+# transactions, and refreshes ChunkStore for peer-created branches and peer edits.
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES(1, 'main');
+  SELECT dolt_commit('-Am', 'init');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 'feat' WHERE id = 1;
+  INSERT INTO t VALUES(2, 'feat2');
+  SELECT dolt_commit('-Am', 'feat');
+  SELECT dolt_checkout('main');
+}
+do_test connect-branch-6092-rollback-baseline {
+  db eval {SELECT dolt_connect_branch('feat')}
+  db eval {BEGIN; INSERT INTO t VALUES(99, 'tmp'); ROLLBACK}
+  set c_err [catchsql {INSERT INTO t VALUES(1, 'dup')}]
+  sqlite3 peer test.db/feat
+  set disk [peer eval {SELECT id, v FROM t ORDER BY id}]
+  peer close
+  list [lindex $c_err 0] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       $disk \
+       [db one {PRAGMA integrity_check}]
+} {1 feat {1 feat 2 feat2} {1 feat 2 feat2} ok}
+
+do_test connect-branch-6092-rejects-active-txn {
+  db eval {SELECT dolt_connect_branch('main')}
+  db eval {BEGIN}
+  set r1 [catchsql {SELECT dolt_connect_branch('feat')}]
+  db eval {ROLLBACK}
+  db eval {SAVEPOINT sp}
+  set r2 [catchsql {SELECT dolt_connect_branch('feat')}]
+  db eval {RELEASE sp}
+  list $r1 $r2 [db one {SELECT active_branch()}]
+} {{1 {cannot connect_branch inside an active transaction}} {1 {cannot connect_branch inside an active transaction}} main}
+
+do_test connect-branch-6092-peer-refresh {
+  sqlite3 peer test.db
+  peer eval {
+    SELECT dolt_checkout('-b', 'peer_new');
+    INSERT INTO t VALUES(10, 'from_peer_new');
+    SELECT dolt_commit('-Am', 'peer new');
+    SELECT dolt_checkout('feat');
+    INSERT INTO t VALUES(3, 'peer_edit');
+    SELECT dolt_commit('-Am', 'peer feat edit');
+  }
+  peer close
+  db eval {SELECT dolt_connect_branch('peer_new')}
+  set r_new [list [db one {SELECT active_branch()}] [db eval {SELECT id, v FROM t ORDER BY id}]]
+  db eval {SELECT dolt_connect_branch('feat')}
+  set r_feat [list [db one {SELECT active_branch()}] [db eval {SELECT id, v FROM t ORDER BY id}]]
+  list $r_new $r_feat [db one {PRAGMA integrity_check}]
+} {{peer_new {1 main 10 from_peer_new}} {feat {1 feat 2 feat2 3 peer_edit}} ok}
+
+# Issue #6096: dolt_rebase must refuse switching main onto a branch that is
+# attached in the same connection, without corrupting rebase state.
+proc setup_rebase_attached_6096 {with_conflict} {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+  }
+  if {$with_conflict} {
+    db eval {
+      UPDATE t SET v = 'feat' WHERE id = 1;
+      SELECT dolt_commit('-Am', 'feat1');
+      SELECT dolt_checkout('main');
+      UPDATE t SET v = 'main' WHERE id = 1;
+      SELECT dolt_commit('-Am', 'main1');
+      SELECT dolt_checkout('feat');
+    }
+  } else {
+    db eval {
+      INSERT INTO t VALUES(2, 'feat2');
+      SELECT dolt_commit('-Am', 'feat1');
+      SELECT dolt_checkout('main');
+      INSERT INTO t VALUES(3, 'main3');
+      SELECT dolt_commit('-Am', 'main1');
+      SELECT dolt_checkout('feat');
+    }
+  }
+}
+
+# Interactive rebase pause -> ATTACH feat -> --abort and --continue refused,
+# rebase state preserved -> DETACH -> --continue succeeds cleanly.
+setup_rebase_attached_6096 0
+do_test rebase-6096-interactive-attached-orig {
+  db eval {SELECT dolt_rebase('-i', 'main')}
+  db eval "ATTACH '[file normalize test.db]/feat' AS f"
+  set r_abort [catchsql {SELECT dolt_rebase('--abort')}]
+  set r_cont [catchsql {SELECT dolt_rebase('--continue')}]
+  set still_active [list [db one {SELECT active_branch()}] \
+                         [db one {SELECT count(*) FROM dolt_rebase}]]
+  db eval {DETACH f}
+  set r_ok [catchsql {SELECT dolt_rebase('--continue')}]
+  list $r_abort $r_cont $still_active \
+       [lindex $r_ok 0] [string match {*Successfully rebased*} [lindex $r_ok 1]] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {{1 {branch 'feat' is attached in this connection}} {1 {branch 'feat' is attached in this connection}} {dolt_rebase_feat 1} 0 1 feat {1 base 2 feat2 3 main3} ok}
+
+# Conflict-paused linear rebase -> reopen on dolt_rebase_feat -> ATTACH feat ->
+# --abort and --continue refused, pause state preserved -> DETACH -> --abort succeeds.
+setup_rebase_attached_6096 1
+do_test rebase-6096-paused-attached-orig {
+  db eval {BEGIN}
+  catchsql {SELECT dolt_rebase('main')}
+  db eval {SELECT dolt_conflicts_resolve('--theirs', 't'); SELECT dolt_add('.'); COMMIT}
+  db eval "ATTACH '[file normalize test.db]/feat' AS f"
+  set r_abort [catchsql {SELECT dolt_rebase('--abort')}]
+  set r_cont [catchsql {SELECT dolt_rebase('--continue')}]
+  set still_active [db one {SELECT active_branch()}]
+  db eval {DETACH f}
+  set r_ok [catchsql {SELECT dolt_rebase('--abort')}]
+  list $r_abort $r_cont $still_active $r_ok \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {{1 {branch 'feat' is attached in this connection}} {1 {branch 'feat' is attached in this connection}} dolt_rebase_feat {0 {{Interactive rebase aborted}}} feat {1 feat} ok}
+
+# Starting linear or interactive rebase when dolt_rebase_<branch> is attached.
+setup_rebase_attached_6096 0
+do_test rebase-6096-start-attached-working {
+  db eval {SELECT dolt_branch('dolt_rebase_feat')}
+  db eval "ATTACH '[file normalize test.db]/dolt_rebase_feat' AS r"
+  set r_lin [catchsql {SELECT dolt_rebase('main')}]
+  set r_int [catchsql {SELECT dolt_rebase('-i', 'main')}]
+  db eval {DETACH r; SELECT dolt_branch('-D', 'dolt_rebase_feat')}
+  list $r_lin $r_int [db one {SELECT active_branch()}]
+} {{1 {branch 'dolt_rebase_feat' is attached in this connection}} {1 {branch 'dolt_rebase_feat' is attached in this connection}} feat}
+
 finish_test
