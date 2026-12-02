@@ -416,13 +416,22 @@ jobs:
       if: steps.sweep.outputs.diverged == '1'
       run: exit 1
 
+  # PR CI compiles only the All-Debug testfixture and shell. The fuzzcheck and
+  # sessionfuzz harnesses of that configuration are compiled here.
+  development-debug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/development-debug-build
+
   # A red or cancelled night must never be silent. Specific failures above
   # cut their own issues; this catches the classes they cannot: a setup or
   # build step failing before the reporter arms, or a job cancelled while
   # the run survives. A whole-run cancellation kills this job too, which is
   # what the weekly nightly-heartbeat exists to catch.
   watchdog:
-    needs: [fuzz-build, fuzz, differential, dump-roundtrip]
+    needs: [fuzz-build, fuzz, differential, dump-roundtrip, development-debug]
     if: failure() || cancelled()
     runs-on: ubuntu-24.04
     steps:

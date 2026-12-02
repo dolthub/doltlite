@@ -93,8 +93,14 @@ check("if: matrix.configuration == 'All-Debug'" in job, 'All-Debug must use the 
 check(job.count("if: matrix.configuration != 'All-Debug'") == 3,
       'All-O0 must retain its install, configure and compile steps')
 action = (repo / '.github/actions/development-debug-build/action.yml').read_text()
-check('--buildonly --jobs 4 --config All-Debug mdevtest' in action,
+check('--buildonly --jobs 4 --config All-Debug mdevtest "${patterns[@]}"' in action,
       'development targets or worker limit changed')
+check('scope: engine' in job, 'PR All-Debug build must skip the fuzz harnesses')
+nightly = (repo / '.github/workflows/nightly-fuzz.yml').read_text()
+nightly_job = nightly.split('  development-debug:\n', 1)[1].split('\n  watchdog:\n', 1)[0]
+check('uses: ./.github/actions/development-debug-build' in nightly_job
+      and 'scope:' not in nightly_job, 'nightly must compile every All-Debug target')
+check('dump-roundtrip, development-debug]' in nightly, 'nightly All-Debug failure is not watched')
 check("DOLTLITE_SPLIT_TEST_COMPILE: '1'" in action and 'CC: ccache cc' in action,
       'compilations do not reach the cache')
 check('check-compiler-cache.sh' in action, 'cache health check missing')
@@ -110,15 +116,16 @@ check('needs: [benchmark, compatibility, sqllogictest, development-debug,' in se
       'cache seeding failure is not watched')
 
 if '--scheduler' in sys.argv:
-    for configuration, expected in (
-            ('All-Debug', ['fuzzcheck-asan', 'fuzzcheck-ubsan', 'testfixture',
-                           'fuzzcheck', 'sessionfuzz', 'sqlite3']),
-            ('All-O0', ['testfixture', 'fuzzcheck', 'sessionfuzz', 'sqlite3'])):
+    for configuration, patterns, expected in (
+            ('All-Debug', [], ['fuzzcheck-asan', 'fuzzcheck-ubsan', 'testfixture',
+                               'fuzzcheck', 'sessionfuzz', 'sqlite3']),
+            ('All-Debug', ['*.test'], ['testfixture', 'sqlite3']),
+            ('All-O0', [], ['testfixture', 'fuzzcheck', 'sessionfuzz', 'sqlite3'])):
         for workers in (1, 4):
             with tempfile.TemporaryDirectory() as temp:
                 result = subprocess.run([
                     'tclsh', str(repo / 'test/testrunner.tcl'), '--dryrun', '--buildonly',
-                    '--jobs', str(workers), '--config', configuration, 'mdevtest',
+                    '--jobs', str(workers), '--config', configuration, 'mdevtest', *patterns,
                 ], cwd=temp, text=True, capture_output=True)
                 check(result.returncode == 0, result.stdout + result.stderr)
                 log = (Path(temp) / 'testrunner.log').read_text()
