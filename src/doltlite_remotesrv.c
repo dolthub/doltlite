@@ -2320,7 +2320,43 @@ static char *dupStr(const char *z){
 
 static int remoteSrvIsDirectory(const char *zDir){
 #ifdef _WIN32
-  DWORD attrs = GetFileAttributesA(zDir);
+  int nWide = MultiByteToWideChar(CP_UTF8, 0, zDir, -1, 0, 0);
+  WCHAR *wPath;
+  DWORD attrs;
+  int i;
+  if( nWide<=0 ){
+    attrs = GetFileAttributesA(zDir);
+    return attrs != INVALID_FILE_ATTRIBUTES
+        && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  }
+  wPath = sqlite3_malloc64((sqlite3_uint64)nWide * sizeof(WCHAR));
+  if( !wPath ) return 0;
+  MultiByteToWideChar(CP_UTF8, 0, zDir, -1, wPath, nWide);
+  for(i=0; i<nWide; i++){
+    if( wPath[i]==L'/' ) wPath[i] = L'\\';
+  }
+  attrs = GetFileAttributesW(wPath);
+  if( attrs==INVALID_FILE_ATTRIBUTES
+   && !(wPath[0]==L'\\' && wPath[1]==L'\\' && wPath[2]==L'?' && wPath[3]==L'\\') ){
+    if( wPath[0] && wPath[1]==L':' && wPath[2]==L'\\' ){
+      WCHAR *wExt = sqlite3_malloc64(((sqlite3_uint64)nWide + 4) * sizeof(WCHAR));
+      if( wExt ){
+        wExt[0] = L'\\'; wExt[1] = L'\\'; wExt[2] = L'?'; wExt[3] = L'\\';
+        memcpy(wExt + 4, wPath, (size_t)nWide * sizeof(WCHAR));
+        attrs = GetFileAttributesW(wExt);
+        sqlite3_free(wExt);
+      }
+    }else if( wPath[0]==L'\\' && wPath[1]==L'\\' && wPath[2] ){
+      WCHAR *wExt = sqlite3_malloc64(((sqlite3_uint64)nWide + 6) * sizeof(WCHAR));
+      if( wExt ){
+        memcpy(wExt, L"\\\\?\\UNC\\", 8 * sizeof(WCHAR));
+        memcpy(wExt + 8, wPath + 2, (size_t)(nWide - 2) * sizeof(WCHAR));
+        attrs = GetFileAttributesW(wExt);
+        sqlite3_free(wExt);
+      }
+    }
+  }
+  sqlite3_free(wPath);
   return attrs != INVALID_FILE_ATTRIBUTES
       && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 #else
