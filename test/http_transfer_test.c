@@ -1,7 +1,14 @@
 #include "sqlite3.h"
 #include "doltlite_remote.h"
+#include "doltlite_creds.h"
 #include "doltlite_tls.h"
 #include "doltlite_net.h"
+
+extern int doltliteHttpRemotePrepareAuthForTest(
+  DoltliteRemote *pRemote,
+  char **ppHost,
+  char **ppAudience
+);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -766,6 +773,212 @@ static void testTcpConnectBudget(void){
   printf("TCP connect dual-stack budget: %s\n", failures==before ? "PASS" : "FAIL");
 }
 
+static void testUrlAuthNormalization(DoltliteTlsServer *tls){
+  static const char *validUrls[] = {
+    "HTTP://LOCALHOST:8080/mydb",
+    "HtTp://Example.COM:080/mydb",
+    "HTTPS://LOCALHOST:8443/mydb",
+    "HtTpS://Example.COM:0443/mydb",
+    "HTTPS://[2001:DB8::1]:0443/mydb",
+    "https://example.com:08443/mydb",
+    "https://example.com/@org/repo.db",
+  };
+  static const char *invalidUrls[] = {
+    "https://trusted.host@evil.example/repo.db",
+    "http://user@127.0.0.1:8080/repo.db",
+    "https://user:pass@evil.example/repo.db",
+    "https://user:443@evil.example/repo.db",
+    "https://@evil.example/repo.db",
+    "https://trusted.host@/repo.db",
+    "https://[user@::1]/repo.db",
+    "https://foo[1]/repo.db",
+    "https://foo]1/repo.db",
+    "https://example.com:0/repo.db",
+    "https://example.com:00/repo.db",
+    "https://example.com:65536/repo.db",
+    "https://example.com:/repo.db",
+    "https://example.com:abc/repo.db",
+  };
+  static const struct {
+    const char *zName;
+    const char *zUrl;
+    const char *zWantHost;
+    const char *zWantAud;
+  } authCases[] = {
+    { "mixed-case doltliteremoteapi rewrite",
+      "https://DoltLiteRemoteApi.DoltHub.COM/org/repo",
+      "doltliteremoteapi.dolthub.com",
+      "doltremoteapi.dolthub.com" },
+    { "uppercase HTTPS scheme and mixed-case host",
+      "HTTPS://LOCALHOST:8443/repo.db",
+      "localhost",
+      "localhost" },
+    { "mixed-case IPv6 hex host with leading-zero port",
+      "HtTpS://[2001:DB8::1]:0443/repo.db",
+      "2001:db8::1",
+      "2001:db8::1" },
+  };
+  static const char *badAudiences[] = {
+    "bad\"aud",
+    "bad\\aud",
+    "bad\naud",
+    "bad\x7f" "aud",
+  };
+  int i;
+  int before = failures;
+  const char *savedAud = getenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE");
+  const char *savedCredsDir = getenv("DOLTLITE_CREDS_DIR");
+  const char *savedCredsKid = getenv("DOLTLITE_CREDS_KID");
+  char *savedAudCopy = savedAud ? strdup(savedAud) : 0;
+  char *savedCredsDirCopy = savedCredsDir ? strdup(savedCredsDir) : 0;
+  char *savedCredsKidCopy = savedCredsKid ? strdup(savedCredsKid) : 0;
+  char credsDirBuf[] = "/tmp/dl_http_norm_creds_XXXXXX";
+  char *credsDir = mkdtemp(credsDirBuf);
+  char *credKid = 0;
+
+  check("create temp creds dir for auth normalization test", credsDir!=0);
+  if( credsDir ){
+    DoltliteCreds *cred = 0;
+    check("generate test credential", doltliteCredsGenerate(&cred)==0 && cred!=0);
+    if( cred ){
+      credKid = doltliteCredsKid(cred);
+      check("save test credential", doltliteCredsSave(cred, credsDir)==0);
+      doltliteCredsFree(cred);
+    }
+    setenv("DOLTLITE_CREDS_DIR", credsDir, 1);
+    unsetenv("DOLTLITE_CREDS_KID");
+  }
+
+  for(i=0; i<(int)(sizeof(validUrls)/sizeof(validUrls[0])); i++){
+    DoltliteRemote *r = doltliteHttpRemoteOpen(validUrls[i]);
+    if( !r ){
+      fprintf(stderr, "expected valid normalized URL to open: %s\n", validUrls[i]);
+    }
+    check("open valid normalized URL", r!=0);
+    if( r ) r->xClose(r);
+  }
+  for(i=0; i<(int)(sizeof(invalidUrls)/sizeof(invalidUrls[0])); i++){
+    DoltliteRemote *r = doltliteHttpRemoteOpen(invalidUrls[i]);
+    if( r ){
+      fprintf(stderr, "expected invalid URL to fail: %s\n", invalidUrls[i]);
+      r->xClose(r);
+    }
+    check("reject invalid userinfo/port URL", r==0);
+  }
+
+  unsetenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE");
+  for(i=0; i<(int)(sizeof(authCases)/sizeof(authCases[0])); i++){
+    DoltliteRemote *r = doltliteHttpRemoteOpen(authCases[i].zUrl);
+    char *zHost = 0;
+    char *zAud = 0;
+    int rc;
+    check(authCases[i].zName, r!=0);
+    if( r ){
+      rc = doltliteHttpRemotePrepareAuthForTest(r, &zHost, &zAud);
+      check(authCases[i].zName,
+            rc==SQLITE_OK && zHost!=0 && strcmp(zHost, authCases[i].zWantHost)==0
+            && zAud!=0 && strcmp(zAud, authCases[i].zWantAud)==0);
+      if( rc!=SQLITE_OK || !zHost || strcmp(zHost, authCases[i].zWantHost)!=0
+       || !zAud || strcmp(zAud, authCases[i].zWantAud)!=0 ){
+        fprintf(stderr, "%s: rc=%d host='%s' aud='%s'\n",
+                authCases[i].zName, rc, zHost ? zHost : "(null)",
+                zAud ? zAud : "(null)");
+      }
+      sqlite3_free(zHost);
+      sqlite3_free(zAud);
+      r->xClose(r);
+    }
+  }
+
+  for(i=0; i<(int)(sizeof(badAudiences)/sizeof(badAudiences[0])); i++){
+    DoltliteRemote *r;
+    char *zHost = 0;
+    char *zAud = 0;
+    int rc;
+    setenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE", badAudiences[i], 1);
+    r = doltliteHttpRemoteOpen("https://localhost:8443/repo.db");
+    check("open remote for bad audience test", r!=0);
+    if( r ){
+      rc = doltliteHttpRemotePrepareAuthForTest(r, &zHost, &zAud);
+      check("bad override audience returns SQLITE_AUTH not SQLITE_NOMEM",
+            rc==SQLITE_AUTH && rc!=SQLITE_NOMEM);
+      sqlite3_free(zHost);
+      sqlite3_free(zAud);
+      r->xClose(r);
+    }
+  }
+  unsetenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE");
+
+  /* Live request with uppercase scheme, mixed-case host, and leading-zero port. */
+  {
+    TransferServer s;
+    if( start(&s, STALE_UPLOAD, tls) ){
+      char url[128];
+      DoltliteRemote *r;
+      unsigned char *out = 0;
+      int n = 0;
+      int rc;
+      snprintf(url, sizeof(url), "%s://LOCALHOST:0%d/repo.db",
+               tls ? "HTTPS" : "HTTP", s.port);
+      r = doltliteHttpRemoteOpen(url);
+      check("open uppercase scheme + mixed-case host + leading-zero port", r!=0);
+      if( r ){
+        rc = r->xGetRefs(r, &out, &n);
+        check("GET refs with normalized scheme/host/port succeeds",
+              rc==SQLITE_OK && n==1 && out && out[0]=='x');
+        sqlite3_free(out);
+        r->xClose(r);
+      }
+      if( tls ){
+        setenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE", "bad\"aud", 1);
+        r = doltliteHttpRemoteOpen(url);
+        check("open TLS remote for live bad audience test", r!=0);
+        if( r ){
+          out = 0;
+          n = 0;
+          rc = r->xGetRefs(r, &out, &n);
+          check("live GET refs with bad override audience returns SQLITE_AUTH",
+                rc==SQLITE_AUTH);
+          sqlite3_free(out);
+          r->xClose(r);
+        }
+        unsetenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE");
+      }
+      stop(&s);
+      check("normalized request sent canonical Host header", s.bad==0);
+    }else{
+      check("start normalization test server", 0);
+    }
+  }
+
+  if( savedAudCopy ){
+    setenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE", savedAudCopy, 1);
+    free(savedAudCopy);
+  }else{
+    unsetenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE");
+  }
+  if( savedCredsDirCopy ){
+    setenv("DOLTLITE_CREDS_DIR", savedCredsDirCopy, 1);
+    free(savedCredsDirCopy);
+  }else{
+    unsetenv("DOLTLITE_CREDS_DIR");
+  }
+  if( savedCredsKidCopy ){
+    setenv("DOLTLITE_CREDS_KID", savedCredsKidCopy, 1);
+    free(savedCredsKidCopy);
+  }else{
+    unsetenv("DOLTLITE_CREDS_KID");
+  }
+  if( credsDir ){
+    if( credKid ){
+      doltliteCredsRemove(credsDir, credKid);
+      sqlite3_free(credKid);
+    }
+    rmdir(credsDir);
+  }
+  printf("URL/host/auth normalization: %s\n", failures==before ? "PASS" : "FAIL");
+}
+
 int main(int argc, char **argv){
   DoltliteTlsServer *tls = 0;
   int i;
@@ -790,6 +1003,7 @@ int main(int argc, char **argv){
     if( !tls ){ fprintf(stderr, "cannot initialize test TLS server\n"); return 1; }
   }
   setenv("DOLTLITE_HTTP_TIMEOUT_MS", "2000", 1);
+  testUrlAuthNormalization(tls);
   for(i=SLOW_READ; i<=CHUNKED_PREMATURE_EOF; i++) runCase(i, names[i], tls);
   if( tls ) doltliteTlsServerFree(tls);
   printf("http_transfer_test: %d failures\n", failures);

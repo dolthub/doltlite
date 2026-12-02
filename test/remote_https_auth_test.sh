@@ -223,10 +223,30 @@ tls_request() {
       -CAfile "$TMP/cert.pem" 2>/dev/null || true
 }
 
+tls_auth_value_request() {
+  local auth_value="$1"
+  printf 'GET /repo.db/refs HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nConnection: close\r\n\r\n' \
+    "$auth_value" | \
+    openssl s_client -quiet -connect "localhost:$PORT" -servername localhost \
+      -CAfile "$TMP/cert.pem" 2>/dev/null || true
+}
+
 result=$(tls_request "aUtHoRiZaTiOn" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
 check "mixed-case Authorization is accepted" "200" "$result"
 result=$(tls_request "X-Authorization" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
 check "X-Authorization is not treated as Authorization" "401" "$result"
+result=$(tls_auth_value_request "bearer $token" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
+check "lowercase bearer scheme is accepted" "200" "$result"
+result=$(tls_auth_value_request "BEARER $token" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
+check "uppercase BEARER scheme is accepted" "200" "$result"
+result=$(tls_auth_value_request "$(printf 'bEaReR\t%s' "$token")" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
+check "mixed-case Bearer with tab separator is accepted" "200" "$result"
+result=$(tls_auth_value_request "$token" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
+check "bare JWT without Bearer scheme is rejected" "401" "$result"
+result=$(tls_auth_value_request "Bearer$token" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
+check "Bearer without whitespace separator is rejected" "401" "$result"
+result=$(tls_auth_value_request "Basic $token" | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p')
+check "non-Bearer auth scheme is rejected" "401" "$result"
 
 echo "=== 8. Multi-key selection and push authentication ==="
 for _ in $(seq 1 84); do
@@ -330,6 +350,37 @@ check "explicit anonymous HTTPS push remains available" $'0\n0' "$result"
 result=$(DOLTLITE_CREDS_DIR="$TMP/reader" "$DOLTLITE" "$TMP/public_clone.db" \
   "SELECT dolt_clone('$PUBLIC_URL'); SELECT count(*) FROM users;")
 check "public HTTPS clone works without credentials" $'0\n3' "$result"
+
+echo "=== 10. Mixed-case host, leading-zero port binding, bad audience, userinfo rejection ==="
+result=$(env -u DOLT_OVERRIDE_GRPC_JWT_AUDIENCE DOLTLITE_CREDS_DIR="$TMP/cc" \
+  "$DOLTLITE" "$TMP/mixed_clone.db" \
+  "SELECT dolt_clone('https://LOCALHOST:$PORT/repo.db'); SELECT count(*) FROM users;" 2>&1)
+check "mixed-case host HTTPS clone without aud override succeeds" $'0\n3' "$result"
+
+DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" :memory: "SELECT dolt_creds_use('$other');" >/dev/null || exit 1
+DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" :memory: \
+  "SELECT dolt_creds_bind('https://localhost:0$PORT/repo.db','$kid');" >/dev/null || exit 1
+result=$(env -u DOLT_OVERRIDE_GRPC_JWT_AUDIENCE DOLTLITE_CREDS_DIR="$TMP/cc" \
+  "$DOLTLITE" "$TMP/src.db" "SELECT dolt_push('origin','main');" 2>&1)
+check "leading-zero port binding matches canonical remote URL" "0" "$result"
+result=$(env -u DOLT_OVERRIDE_GRPC_JWT_AUDIENCE DOLTLITE_CREDS_DIR="$TMP/cc" \
+  "$DOLTLITE" "$TMP/lz_clone.db" \
+  "SELECT dolt_clone('https://LOCALHOST:0$PORT/repo.db'); SELECT count(*) FROM users;" 2>&1)
+check "clone with mixed-case host and leading-zero port matches binding" $'0\n3' "$result"
+DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" :memory: "SELECT dolt_creds_use('$kid');" >/dev/null || exit 1
+
+bad_aud_out=$(DOLT_OVERRIDE_GRPC_JWT_AUDIENCE='bad"aud' DOLTLITE_CREDS_DIR="$TMP/cc" \
+  "$DOLTLITE" "$TMP/src.db" "SELECT dolt_push('origin','main');" 2>&1)
+case "$bad_aud_out" in
+  *"out of memory"*) check "bad override audience does not report out of memory" "auth error" "$bad_aud_out" ;;
+  *"invalid JWT audience"*|*"unauthorized"*|*"bearer token"*) check "bad override audience reports auth error" yes yes ;;
+  *) check "bad override audience reports auth error" "auth error" "$bad_aud_out" ;;
+esac
+
+userinfo_out=$(DOLTLITE_CREDS_DIR="$TMP/cc" \
+  "$DOLTLITE" "$TMP/userinfo_clone.db" \
+  "SELECT dolt_clone('https://localhost@127.0.0.1:$PORT/repo.db');" 2>&1)
+check_ne "userinfo @ in HTTPS host is rejected" "0" "$userinfo_out"
 
 echo ""
 echo "======================================="

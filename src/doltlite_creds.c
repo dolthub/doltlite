@@ -1470,6 +1470,22 @@ int doltliteCredsValidateAuthDir(const char *dir) {
   return rc;
 }
 
+static int credsAsciiLower(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ? (int)(c + ('a' - 'A')) : (int)c;
+}
+
+static int credsAsciiStartsWithNoCase(const char *s, const char *prefix) {
+  while (*prefix) {
+    if (credsAsciiLower((unsigned char)*s) !=
+        credsAsciiLower((unsigned char)*prefix)) {
+      return 0;
+    }
+    s++;
+    prefix++;
+  }
+  return 1;
+}
+
 int doltliteCredsVerifyBearer(const char *authValue, const char *expectedAudience,
                               const char *authKeysDir, long now, char **kidOut) {
   const char *jwt;
@@ -1491,8 +1507,11 @@ int doltliteCredsVerifyBearer(const char *authValue, const char *expectedAudienc
   if (now < 0) return 1;
 
   jwt = authValue;
-  if (strncmp(jwt, "Bearer ", 7) == 0) jwt += 7;
-  while (*jwt == ' ') jwt++;
+  if (!credsAsciiStartsWithNoCase(jwt, "bearer")) return 1;
+  jwt += 6;
+  if (*jwt != ' ' && *jwt != '\t') return 1;
+  while (*jwt == ' ' || *jwt == '\t') jwt++;
+  if (!*jwt) return 1;
 
   dot1 = strchr(jwt, '.');
   if (!dot1) return 1;
@@ -1761,30 +1780,157 @@ done:
   return rc;
 }
 
-char *doltliteCredsRemoteKey(const char *url) {
-  char *canonical = dlStrDup(url);
-  char *end, *p, *key, *hash;
-  unsigned char digest[DOLTLITE_KID_RAW_LEN];
-  if (!canonical) return NULL;
-  end = strstr(canonical, "://");
-  if (!end) { sqlite3_free(canonical); return NULL; }
-  end = strchr(end + 3, '/');
-  if (!end) end = canonical + strlen(canonical);
-  for (p = canonical; p < end; p++) {
-    if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+static int credsValidUrlComponent(const char *z, size_t n, int allowAt) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)z[i];
+    if (c <= 0x20 || c == 0x7f || c == '?' || c == '#' ||
+        c == '"' || c == '\\' || (!allowAt && c == '@')) {
+      return 0;
+    }
   }
-  if (end-canonical >= 4 && !strncmp(canonical, "https://", 8) &&
-      !memcmp(end-4, ":443", 4)) memmove(end-4, end, strlen(end)+1);
-  p = canonical + strlen(canonical);
-  while (p > canonical && p[-1] == '/') *--p = 0;
-  doltliteSha512_224((const unsigned char*)canonical, strlen(canonical), digest);
+  return 1;
+}
+
+static char *credsRemoteKey(const char *url, int *pOom) {
+  const char *sep;
+  const char *authStart;
+  const char *authEnd;
+  size_t schemeLen, urlLen, pathLen, outLen;
+  int isHttps = 0, isHttp = 0;
+  char *canonical = NULL;
+  char *key = NULL, *hash = NULL;
+  unsigned char digest[DOLTLITE_KID_RAW_LEN];
+
+  if (pOom) *pOom = 0;
+  if (!url) return NULL;
+  sep = strstr(url, "://");
+  if (!sep || sep == url) return NULL;
+
+  schemeLen = (size_t)(sep - url);
+  urlLen = strlen(url);
+  if (urlLen > (size_t)0x7fffffff - 1) return NULL;
+
+  isHttps = (schemeLen == 5 && credsAsciiStartsWithNoCase(url, "https"));
+  isHttp = (schemeLen == 4 && credsAsciiStartsWithNoCase(url, "http"));
+
+  authStart = sep + 3;
+  authEnd = strchr(authStart, '/');
+  if (!authEnd) authEnd = url + urlLen;
+
+  if (isHttps || isHttp) {
+    const char *hostStart = authStart;
+    const char *hostEnd;
+    const char *p = authStart;
+    int bracketed = 0;
+    int hasPort = 0;
+    uint64_t portVal = 0;
+    uint64_t defaultPort = isHttps ? 443 : 80;
+    size_t hostLen, i;
+    char *dst;
+
+    if (p >= authEnd) return NULL;
+    if (*p == '[') {
+      bracketed = 1;
+      p++;
+      hostStart = p;
+      while (p < authEnd && *p != ']' && *p != '[') p++;
+      if (p >= authEnd || *p != ']') return NULL;
+      hostEnd = p;
+      p++;
+      if (p < authEnd && *p != ':') return NULL;
+    } else {
+      while (p < authEnd && *p != ':') {
+        if (*p == '[' || *p == ']') return NULL;
+        p++;
+      }
+      hostEnd = p;
+    }
+    hostLen = (size_t)(hostEnd - hostStart);
+    if (hostLen == 0 || !credsValidUrlComponent(hostStart, hostLen, 0)) {
+      return NULL;
+    }
+    if (p < authEnd) {
+      if (doltliteParseDecimal(p + 1, authEnd, 65535, &portVal)
+              != DOLTLITE_DECIMAL_OK ||
+          portVal == 0) {
+        return NULL;
+      }
+      hasPort = 1;
+    }
+
+    pathLen = (size_t)((url + urlLen) - authEnd);
+    if (pathLen > 0 && !credsValidUrlComponent(authEnd, pathLen, 1)) {
+      return NULL;
+    }
+    while (pathLen > 0 && authEnd[pathLen - 1] == '/') pathLen--;
+
+    canonical = (char *)sqlite3_malloc((int)(urlLen + 1));
+    if (!canonical) {
+      if (pOom) *pOom = 1;
+      return NULL;
+    }
+    dst = canonical;
+    for (i = 0; i < schemeLen; i++) {
+      *dst++ = (char)credsAsciiLower((unsigned char)url[i]);
+    }
+    memcpy(dst, "://", 3);
+    dst += 3;
+    if (bracketed) *dst++ = '[';
+    for (i = 0; i < hostLen; i++) {
+      *dst++ = (char)credsAsciiLower((unsigned char)hostStart[i]);
+    }
+    if (bracketed) *dst++ = ']';
+    if (hasPort && portVal != defaultPort) {
+      int nPort = snprintf(dst, (size_t)((canonical + urlLen + 1) - dst),
+                           ":%u", (unsigned int)portVal);
+      if (nPort < 0) {
+        sqlite3_free(canonical);
+        return NULL;
+      }
+      dst += nPort;
+    }
+    if (pathLen > 0) {
+      memcpy(dst, authEnd, pathLen);
+      dst += pathLen;
+    }
+    *dst = '\0';
+    outLen = (size_t)(dst - canonical);
+  } else {
+    size_t i;
+    canonical = dlStrDup(url);
+    if (!canonical) {
+      if (pOom) *pOom = 1;
+      return NULL;
+    }
+    for (i = 0; i < (size_t)(authEnd - url); i++) {
+      canonical[i] = (char)credsAsciiLower((unsigned char)canonical[i]);
+    }
+    outLen = strlen(canonical);
+    while (outLen > 0 && canonical[outLen - 1] == '/') {
+      canonical[--outLen] = '\0';
+    }
+  }
+
+  doltliteSha512_224((const unsigned char *)canonical, outLen, digest);
   sqlite3_free(canonical);
   hash = doltliteBase32Encode(digest, sizeof(digest));
-  if (!hash) return NULL;
-  key = sqlite3_malloc(strlen(hash)+8);
-  if (key) sprintf(key, "remote.%s", hash);
+  if (!hash) {
+    if (pOom) *pOom = 1;
+    return NULL;
+  }
+  key = (char *)sqlite3_malloc((int)(strlen(hash) + 8));
+  if (key) {
+    sprintf(key, "remote.%s", hash);
+  } else if (pOom) {
+    *pOom = 1;
+  }
   sqlite3_free(hash);
   return key;
+}
+
+char *doltliteCredsRemoteKey(const char *url) {
+  return credsRemoteKey(url, NULL);
 }
 
 static char *credsResolveKid(const char *name) {
@@ -1880,8 +2026,14 @@ int doltliteCredsResolve(
     }
     sqlite3_free(path);
     if (url && strstr(url, "://")) {
-      key = doltliteCredsRemoteKey(url);
-      if (!key) goto oom;
+      int keyOom = 0;
+      key = credsRemoteKey(url, &keyOom);
+      if (!key) {
+        if (keyOom) goto oom;
+        *error = dlStrDup("invalid remote URL");
+        if (!*error) goto oom;
+        goto done;
+      }
       for (setting = settings; setting; setting = setting->next) {
         if (!strcmp(setting->key, key)) {
           selected = dlStrDup(setting->value);

@@ -146,6 +146,23 @@ static char *tokenForKid(
   return tokenWithAudJson(c, kid, "\"" AUD "\"", exp);
 }
 
+static int verifyJwt(const char *jwt, const char *expectedAudience,
+                     const char *authKeysDir, long now, char **kidOut) {
+  char *hdr;
+  int rc;
+  if (!jwt) {
+    return doltliteCredsVerifyBearer(NULL, expectedAudience, authKeysDir, now,
+                                     kidOut);
+  }
+  hdr = (char *)malloc(strlen(jwt) + 8);
+  if (!hdr) return 1;
+  sprintf(hdr, "Bearer %s", jwt);
+  rc = doltliteCredsVerifyBearer(hdr, expectedAudience, authKeysDir, now,
+                                 kidOut);
+  free(hdr);
+  return rc;
+}
+
 int main(int argc, char **argv) {
   const char *authDir = argc > 1 ? argv[1] : ".";
   const char *emptyDir = argc > 2 ? argv[2] : ".";
@@ -193,20 +210,53 @@ int main(int argc, char **argv) {
   }
 
   kidOut = NULL;
-  check("valid token accepted",
-        doltliteCredsVerifyBearer(jwt, AUD, authDir, MID, &kidOut) == 0);
+  check("valid Bearer token accepted",
+        verifyJwt(jwt, AUD, authDir, MID, &kidOut) == 0);
   check("kidOut matches", kidOut && kid && strcmp(kidOut, kid) == 0);
   sqlite3_free(kidOut);
 
-  bearer = (char *)malloc(strlen(jwt) + 8);
+  bearer = (char *)malloc(strlen(jwt) + 32);
   sprintf(bearer, "Bearer %s", jwt);
   check("\"Bearer \" prefix accepted",
         doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) == 0);
+  sprintf(bearer, "bearer %s", jwt);
+  check("lowercase \"bearer \" prefix accepted",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) == 0);
+  sprintf(bearer, "BEARER %s", jwt);
+  check("uppercase \"BEARER \" prefix accepted",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) == 0);
+  sprintf(bearer, "bEaReR\t%s", jwt);
+  check("mixed-case \"bEaReR\\t\" prefix accepted",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) == 0);
+  sprintf(bearer, "bearer \t %s", jwt);
+  check("multiple ASCII spaces/tabs after Bearer accepted",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) == 0);
+  check("bare JWT without Bearer scheme rejected",
+        doltliteCredsVerifyBearer(jwt, AUD, authDir, MID, NULL) != 0);
+  sprintf(bearer, "Bearer%s", jwt);
+  check("Bearer without whitespace separator rejected",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) != 0);
+  sprintf(bearer, "Basic %s", jwt);
+  check("non-Bearer scheme rejected",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) != 0);
+  sprintf(bearer, "Bearer\r\n%s", jwt);
+  check("CRLF after Bearer rejected",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) != 0);
+  sprintf(bearer, "Bearer %s extra", jwt);
+  check("trailing text after Bearer token rejected",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) != 0);
+  sprintf(bearer, "Bearer %s ", jwt);
+  check("trailing space after Bearer token rejected",
+        doltliteCredsVerifyBearer(bearer, AUD, authDir, MID, NULL) != 0);
+  check("empty Bearer value rejected",
+        doltliteCredsVerifyBearer("Bearer ", AUD, authDir, MID, NULL) != 0);
+  check("empty auth header rejected",
+        doltliteCredsVerifyBearer("", AUD, authDir, MID, NULL) != 0);
 
   check("null expected-audience rejected",
-        doltliteCredsVerifyBearer(jwt, NULL, authDir, MID, NULL) != 0);
+        verifyJwt(jwt, NULL, authDir, MID, NULL) != 0);
   check("empty expected-audience rejected",
-        doltliteCredsVerifyBearer(jwt, "", authDir, MID, NULL) != 0);
+        verifyJwt(jwt, "", authDir, MID, NULL) != 0);
 
   {
     char *arrayJwt = tokenWithAudJson(c, kid, "[\"" AUD "\"]", "1700000030");
@@ -216,16 +266,16 @@ int main(int argc, char **argv) {
     char *emptyArr = tokenWithAudJson(c, kid, "[]", "1700000030");
     check("Dolt array aud accepted",
           arrayJwt &&
-              doltliteCredsVerifyBearer(arrayJwt, AUD, authDir, MID, NULL) == 0);
+              verifyJwt(arrayJwt, AUD, authDir, MID, NULL) == 0);
     check("aud array containing expected accepted",
           multiJwt &&
-              doltliteCredsVerifyBearer(multiJwt, AUD, authDir, MID, NULL) == 0);
+              verifyJwt(multiJwt, AUD, authDir, MID, NULL) == 0);
     check("aud array without expected rejected",
           wrongArr &&
-              doltliteCredsVerifyBearer(wrongArr, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(wrongArr, AUD, authDir, MID, NULL) != 0);
     check("empty aud array rejected",
           emptyArr &&
-              doltliteCredsVerifyBearer(emptyArr, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(emptyArr, AUD, authDir, MID, NULL) != 0);
     free(arrayJwt);
     free(multiJwt);
     free(wrongArr);
@@ -233,18 +283,18 @@ int main(int argc, char **argv) {
   }
 
   check("expired token rejected",
-        doltliteCredsVerifyBearer(jwt, AUD, authDir, LATE, NULL) != 0);
+        verifyJwt(jwt, AUD, authDir, LATE, NULL) != 0);
 
   check("iat at positive clock-skew boundary accepted",
-        doltliteCredsVerifyBearer(jwt, AUD, authDir, IAT - 60, NULL) == 0);
+        verifyJwt(jwt, AUD, authDir, IAT - 60, NULL) == 0);
   check("iat beyond positive clock-skew boundary rejected",
-        doltliteCredsVerifyBearer(jwt, AUD, authDir, IAT - 61, NULL) != 0);
+        verifyJwt(jwt, AUD, authDir, IAT - 61, NULL) != 0);
   check("token accepted at exp",
-        doltliteCredsVerifyBearer(jwt, AUD, authDir, IAT + 30, NULL) == 0);
+        verifyJwt(jwt, AUD, authDir, IAT + 30, NULL) == 0);
   check("token accepted at negative clock-skew boundary",
-        doltliteCredsVerifyBearer(jwt, AUD, authDir, IAT + 90, NULL) == 0);
+        verifyJwt(jwt, AUD, authDir, IAT + 90, NULL) == 0);
   check("token rejected beyond negative clock-skew boundary",
-        doltliteCredsVerifyBearer(jwt, AUD, authDir, IAT + 91, NULL) != 0);
+        verifyJwt(jwt, AUD, authDir, IAT + 91, NULL) != 0);
 
   {
     char *missingIat = tokenWithClaims(c, kid, "\"" AUD "\"", NULL, NULL,
@@ -269,34 +319,34 @@ int main(int argc, char **argv) {
                                        "1700000000", NULL, NULL);
     check("missing iat accepted for Dolt compatibility",
           missingIat &&
-              doltliteCredsVerifyBearer(missingIat, AUD, authDir, MID, NULL) == 0);
+              verifyJwt(missingIat, AUD, authDir, MID, NULL) == 0);
     check("nbf at positive clock-skew boundary accepted",
           futureNbf &&
-              doltliteCredsVerifyBearer(futureNbf, AUD, authDir, IAT, NULL) == 0);
+              verifyJwt(futureNbf, AUD, authDir, IAT, NULL) == 0);
     check("nbf beyond positive clock-skew boundary rejected",
           tooFutureNbf &&
-              doltliteCredsVerifyBearer(tooFutureNbf, AUD, authDir, IAT, NULL) != 0);
+              verifyJwt(tooFutureNbf, AUD, authDir, IAT, NULL) != 0);
     check("malformed iat rejected",
           invalidIat &&
-              doltliteCredsVerifyBearer(invalidIat, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(invalidIat, AUD, authDir, MID, NULL) != 0);
     check("malformed nbf rejected",
           invalidNbf &&
-              doltliteCredsVerifyBearer(invalidNbf, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(invalidNbf, AUD, authDir, MID, NULL) != 0);
     check("token lifetime above 30 seconds rejected",
           longTtl &&
-              doltliteCredsVerifyBearer(longTtl, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(longTtl, AUD, authDir, MID, NULL) != 0);
     check("exp before iat rejected",
           reversed &&
-              doltliteCredsVerifyBearer(reversed, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(reversed, AUD, authDir, MID, NULL) != 0);
     check("missing-iat token above maximum remaining lifetime rejected",
           longRemaining &&
-              doltliteCredsVerifyBearer(longRemaining, AUD, authDir, IAT, NULL) != 0);
+              verifyJwt(longRemaining, AUD, authDir, IAT, NULL) != 0);
     check("nbf after exp rejected",
           nbfAfterExp &&
-              doltliteCredsVerifyBearer(nbfAfterExp, AUD, authDir, IAT, NULL) != 0);
+              verifyJwt(nbfAfterExp, AUD, authDir, IAT, NULL) != 0);
     check("missing exp rejected",
           missingExp &&
-              doltliteCredsVerifyBearer(missingExp, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(missingExp, AUD, authDir, MID, NULL) != 0);
     free(missingIat);
     free(futureNbf);
     free(tooFutureNbf);
@@ -310,21 +360,21 @@ int main(int argc, char **argv) {
   }
 
   check("wrong audience rejected",
-        doltliteCredsVerifyBearer(jwt, "evil.example.com", authDir, MID, NULL) != 0);
+        verifyJwt(jwt, "evil.example.com", authDir, MID, NULL) != 0);
   check("unknown key (empty authorized dir) rejected",
-        doltliteCredsVerifyBearer(jwt, AUD, emptyDir, MID, NULL) != 0);
+        verifyJwt(jwt, AUD, emptyDir, MID, NULL) != 0);
   check("missing token rejected", doltliteCredsVerifyBearer(NULL, AUD, authDir, MID, NULL) != 0);
   check("malformed token rejected",
-        doltliteCredsVerifyBearer("not-a-jwt", AUD, authDir, MID, NULL) != 0);
+        verifyJwt("not-a-jwt", AUD, authDir, MID, NULL) != 0);
 
   invalidExp = tokenForKid(c, kid, "1700000030x");
   check("signed token with trailing exp text rejected",
         invalidExp &&
-        doltliteCredsVerifyBearer(invalidExp, AUD, authDir, MID, NULL) != 0);
+        verifyJwt(invalidExp, AUD, authDir, MID, NULL) != 0);
   overflowExp = tokenForKid(c, kid, "999999999999999999999999");
   check("signed token with overflowing exp rejected",
         overflowExp &&
-        doltliteCredsVerifyBearer(overflowExp, AUD, authDir, MID, NULL) != 0);
+        verifyJwt(overflowExp, AUD, authDir, MID, NULL) != 0);
 
   tampered = (char *)malloc(strlen(jwt) + 1);
   strcpy(tampered, jwt);
@@ -333,14 +383,14 @@ int main(int argc, char **argv) {
     tampered[n - 1] = (tampered[n - 1] == 'A') ? 'B' : 'A';
   }
   check("tampered signature rejected",
-        doltliteCredsVerifyBearer(tampered, AUD, authDir, MID, NULL) != 0);
+        verifyJwt(tampered, AUD, authDir, MID, NULL) != 0);
   {
     size_t n = strlen(jwt);
     strcpy(tampered, jwt);
     /* Flip a trailing non-canonical padding bit of the 64-byte Ed25519 signature ('Q' -> 'R'). */
     tampered[n - 1] = 'R';
     check("non-canonical trailing signature bits rejected",
-          doltliteCredsVerifyBearer(tampered, AUD, authDir, MID, NULL) != 0);
+          verifyJwt(tampered, AUD, authDir, MID, NULL) != 0);
   }
 
   {
@@ -382,7 +432,7 @@ int main(int argc, char **argv) {
     traversalJwt = tokenForKid(c, traversalKid, "1700000030");
     check("signed token cannot traverse auth-key directory",
           traversalJwt &&
-              doltliteCredsVerifyBearer(traversalJwt, AUD, authDir, MID, NULL) != 0);
+              verifyJwt(traversalJwt, AUD, authDir, MID, NULL) != 0);
     free(traversalKid);
     free(traversalJwt);
   }
@@ -552,7 +602,7 @@ int main(int argc, char **argv) {
                                      (const unsigned char *)clsValid, clsLen);
     check("signed JWT with embedded NUL in header rejected",
           tokHdrNul &&
-          doltliteCredsVerifyBearer(tokHdrNul, AUD, authDir, MID, NULL) != 0);
+          verifyJwt(tokHdrNul, AUD, authDir, MID, NULL) != 0);
     free(tokHdrNul);
 
     memcpy(clsNul, clsValid, clsLen);
@@ -562,7 +612,7 @@ int main(int argc, char **argv) {
                                      clsNul, clsLen + 1 + 14);
     check("signed JWT with embedded NUL in claims rejected",
           tokClsNul &&
-          doltliteCredsVerifyBearer(tokClsNul, AUD, authDir, MID, NULL) != 0);
+          verifyJwt(tokClsNul, AUD, authDir, MID, NULL) != 0);
     free(tokClsNul);
   }
 

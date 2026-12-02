@@ -135,6 +135,12 @@ DUP=$("$DOLTLITE" "$DB" "SELECT kid FROM dolt_creds_ls() WHERE kid NOT IN ('$KID
 DUP=${DUP//$'\r'/}
 run_test "creds_rm_duplicate_name" "SELECT dolt_creds_rm('$DUP','$DUP'); SELECT count(*) FROM dolt_creds_ls() WHERE kid='$DUP';" "0
 0" "$DB"
+run_test "creds_bind_leading_zero_port" "SELECT dolt_creds_bind('https://example.com:0443/repo','$KID');" "0" "$DB"
+run_test "creds_bind_at_in_path" "SELECT dolt_creds_bind('https://example.com/@org/repo','$KID');" "0" "$DB"
+run_test_error_match "creds_bind_rejects_userinfo_at" "SELECT dolt_creds_bind('https://trusted.host@evil.example/repo','$KID');" "failed to save remote credential binding" "$DB"
+run_test_error_match "creds_bind_rejects_zero_port" "SELECT dolt_creds_bind('https://example.com:0/repo','$KID');" "failed to save remote credential binding" "$DB"
+run_test_error_match "creds_bind_rejects_overflow_port" "SELECT dolt_creds_bind('https://example.com:99999/repo','$KID');" "failed to save remote credential binding" "$DB"
+run_test_error_match "creds_bind_rejects_nonnumeric_port" "SELECT dolt_creds_bind('https://example.com:abc/repo','$KID');" "failed to save remote credential binding" "$DB"
 run_test "creds_remove_by_public_key" "SELECT dolt_creds_rm('$PUB');" "0" "$DB"
 run_test_match "creds_rm" "SELECT dolt_creds('rm', '$KID');" "Removed credential $KID" "$DB"
 run_test_error_match "creds_rm_unknown" "SELECT dolt_creds('rm', '$KID');" "no such credential" "$DB"
