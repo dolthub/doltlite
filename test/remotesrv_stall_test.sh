@@ -16,6 +16,8 @@ if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-remotesrv-stall.XXXXXX")"
+export DOLTLITE_CREDS_DIR="$TMP/creds"
+mkdir -p "$DOLTLITE_CREDS_DIR"
 SRV_PID=""
 CLIENT_PID=""
 BLACKHOLE_PID=""
