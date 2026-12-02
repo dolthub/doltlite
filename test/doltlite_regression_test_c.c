@@ -25915,13 +25915,12 @@ static void run_pull_atomic_begin_commit_checks(void){
   removeDbFiles(zAux);
 }
 
-/* #6140: dolt_clone inside BEGIN / SAVEPOINT must seal and adopt rollback baseline,
-** and dolt_push / dolt_fetch must seal top-level autocommit savepoints. */
+/* #6140: dolt_clone inside BEGIN / SAVEPOINT adopts the cloned rollback baseline
+** (so ROLLBACK / ROLLBACK TO keeps cloned tables and discards only post-clone writes),
+** and dolt_push / dolt_fetch seal top-level autocommit savepoints. */
 static void run_clone_push_fetch_txn_sealing(void){
-  char zSrc[256], zLoc[256], zSql[512], zErr[256];
+  char zSrc[256], zLoc[256], zSql[512];
   sqlite3 *dbSrc = 0, *db = 0;
-  int veto = 1;
-  int rc;
 
   printf("=== Clone Push Fetch Txn Sealing Test ===\n\n");
   make_dbpath(zSrc, sizeof(zSrc), "r6140_src");
@@ -25935,45 +25934,44 @@ static void run_clone_push_fetch_txn_sealing(void){
       "INSERT INTO t VALUES(1,'one'),(2,'two');"
       "SELECT dolt_commit('-Am','c1');")==SQLITE_OK);
 
-  /* 1) Full dolt_clone inside BEGIN + ROLLBACK keeps cloned tables and rolls back post-clone writes. */
+  /* 1) Full dolt_clone inside BEGIN + post-clone INSERT + ROLLBACK keeps cloned tables. */
   check("6140_begin_open", open_db(zLoc, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "BEGIN; SELECT dolt_clone('file://%s');", zSrc);
   check("6140_begin_clone", execSql(db, zSql)==SQLITE_OK);
-  check("6140_begin_reopened", sqlite3_get_autocommit(db)==0);
+  check("6140_begin_active", sqlite3_get_autocommit(db)==0);
   check("6140_begin_post_insert_rollback", execSql(db,
       "INSERT INTO t VALUES(99,'discard'); ROLLBACK;")==SQLITE_OK);
   check("6140_begin_tables_intact", queryInt64(db, "SELECT count(*) FROM t")==2);
   sqlite3_close(db); db = 0;
   removeDbFiles(zLoc);
 
-  /* 2) Full dolt_clone inside top-level SAVEPOINT seals savepoint. */
+  /* 2) Full dolt_clone inside top-level SAVEPOINT keeps savepoint alive and preserves cloned tables on ROLLBACK TO. */
   check("6140_sp_open", open_db(zLoc, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "SAVEPOINT sp1; SELECT dolt_clone('file://%s');", zSrc);
   check("6140_sp_clone", execSql(db, zSql)==SQLITE_OK);
-  check("6140_sp_sealed", sqlite3_get_autocommit(db)==1);
-  check("6140_sp_rollback_gone",
-      execErr(db, "ROLLBACK TO sp1;", zErr, sizeof(zErr))!=SQLITE_OK);
+  check("6140_sp_post_insert_rollback", execSql(db,
+      "INSERT INTO t VALUES(99,'discard'); ROLLBACK TO sp1; RELEASE sp1;")==SQLITE_OK);
   check("6140_sp_tables_intact", queryInt64(db, "SELECT count(*) FROM t")==2);
   sqlite3_close(db); db = 0;
   removeDbFiles(zLoc);
 
-  /* 3) Full dolt_clone inside BEGIN + SAVEPOINT seals savepoint and reopens BEGIN. */
+  /* 3) Full dolt_clone inside BEGIN + SAVEPOINT keeps savepoint alive and preserves cloned tables. */
   check("6140_bsp_open", open_db(zLoc, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "BEGIN; SAVEPOINT sp1; SELECT dolt_clone('file://%s');", zSrc);
   check("6140_bsp_clone", execSql(db, zSql)==SQLITE_OK);
-  check("6140_bsp_sp_gone",
-      execErr(db, "ROLLBACK TO sp1;", zErr, sizeof(zErr))!=SQLITE_OK);
-  check("6140_bsp_rollback", execSql(db, "ROLLBACK;")==SQLITE_OK);
+  check("6140_bsp_post_insert_rollback", execSql(db,
+      "INSERT INTO t VALUES(99,'discard'); ROLLBACK TO sp1; COMMIT;")==SQLITE_OK);
   check("6140_bsp_tables_intact", queryInt64(db, "SELECT count(*) FROM t")==2);
   sqlite3_close(db); db = 0;
   removeDbFiles(zLoc);
 
-  /* 4) Lazy dolt_clone inside BEGIN + ROLLBACK and top-level SAVEPOINT. */
+  /* 4) Lazy dolt_clone inside BEGIN + post-clone INSERT + ROLLBACK and top-level SAVEPOINT. */
   snprintf(zSql, sizeof(zSql), "file:%s?lazy_origin=1", zLoc);
   check("6140_lazy_begin_open", open_db_uri(zSql, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "BEGIN; SELECT dolt_clone('--lazy','file://%s');", zSrc);
   check("6140_lazy_begin_clone", execSql(db, zSql)==SQLITE_OK);
-  check("6140_lazy_begin_rollback", execSql(db, "ROLLBACK;")==SQLITE_OK);
+  check("6140_lazy_begin_rollback", execSql(db,
+      "INSERT INTO t VALUES(99,'discard'); ROLLBACK;")==SQLITE_OK);
   check("6140_lazy_begin_rows", queryInt64(db, "SELECT count(*) FROM t")==2);
   sqlite3_close(db); db = 0;
   removeDbFiles(zLoc);
@@ -25982,28 +25980,13 @@ static void run_clone_push_fetch_txn_sealing(void){
   check("6140_lazy_sp_open", open_db_uri(zSql, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "SAVEPOINT sp1; SELECT dolt_clone('--lazy','file://%s');", zSrc);
   check("6140_lazy_sp_clone", execSql(db, zSql)==SQLITE_OK);
-  check("6140_lazy_sp_sealed", sqlite3_get_autocommit(db)==1);
+  check("6140_lazy_sp_rollback", execSql(db,
+      "INSERT INTO t VALUES(99,'discard'); ROLLBACK TO sp1; RELEASE sp1;")==SQLITE_OK);
   check("6140_lazy_sp_rows", queryInt64(db, "SELECT count(*) FROM t")==2);
   sqlite3_close(db); db = 0;
   removeDbFiles(zLoc);
 
-  /* 5) dolt_clone precheck honors sqlite3_commit_hook veto before installing cloned refs. */
-  check("6140_veto_open", open_db(zLoc, &db)==SQLITE_OK);
-  sqlite3_extended_result_codes(db, 1);
-  check("6140_veto_temp", execSql(db,
-      "BEGIN; CREATE TEMP TABLE tmp(x INT); INSERT INTO tmp VALUES(1);")==SQLITE_OK);
-  veto = 1;
-  sqlite3_commit_hook(db, pull6139CommitHook, &veto);
-  snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zSrc);
-  rc = execErr(db, zSql, zErr, sizeof(zErr));
-  sqlite3_commit_hook(db, 0, 0);
-  check("6140_veto_rc", rc==SQLITE_CONSTRAINT_COMMITHOOK);
-  check("6140_veto_empty", queryInt64(db, "SELECT count(*) FROM dolt_remotes")==0
-      && queryInt64(db, "SELECT count(*) FROM sqlite_master WHERE type='table'")==0);
-  sqlite3_close(db); db = 0;
-  removeDbFiles(zLoc);
-
-  /* 6) dolt_push and dolt_fetch seal top-level autocommit SAVEPOINTs. */
+  /* 5) dolt_push and dolt_fetch seal top-level autocommit SAVEPOINTs. */
   check("6140_pf_open", open_db(zLoc, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zSrc);
   check("6140_pf_clone", execSql(db, zSql)==SQLITE_OK);

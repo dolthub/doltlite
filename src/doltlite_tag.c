@@ -26,6 +26,24 @@ static void tagSealSavepointError(sqlite3_context *ctx){
   (void)doltliteVcSealSavepointError(db);
 }
 
+/* A tag change ends the enclosing transaction, as a branch change does. */
+static int tagSealTxn(
+  sqlite3_context *ctx, int hadExplicitTxn, int bHookApproved
+){
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  int rc;
+  if( hadExplicitTxn ){
+    int (*xHook)(void*) = db->xCommitCallback;
+    if( bHookApproved ) db->xCommitCallback = 0;
+    rc = doltliteVcSealBranchStyleTxn(db);
+    db->xCommitCallback = xHook;
+  }else{
+    rc = doltliteVcSealAutocommitSavepoint(db);
+  }
+  if( rc!=SQLITE_OK ) doltliteVcResultSealError(ctx, db, rc);
+  return rc;
+}
+
 static int mutateTagRef(sqlite3 *db, ChunkStore *cs, void *pArg){
   TagMutationCtx *p = (TagMutationCtx*)pArg;
   if( !doltliteUserRefNameIsValid(p->zName) ) return SQLITE_CONSTRAINT;
@@ -118,7 +136,7 @@ static void doltTagParsedFunc(
       doltliteRefResultError(ctx, rc, "tag not found", 0);
       return;
     }
-    if( doltliteVcSealExplicitOrSavepoint(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
+    if( tagSealTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
     sqlite3_result_int(ctx, 0);
     return;
   }
@@ -180,7 +198,7 @@ static void doltTagParsedFunc(
     doltliteRefResultError(ctx, rc, "tag not found", "tag already exists");
     return;
   }
-  if( doltliteVcSealExplicitOrSavepoint(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
+  if( tagSealTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
   sqlite3_result_int(ctx, 0);
 }
 

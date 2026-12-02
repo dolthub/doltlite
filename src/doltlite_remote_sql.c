@@ -2276,8 +2276,6 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   char *zRemoteOwned = 0;
   DoltliteTxnState savedState;
   ProllyHash clonedCatHash;
-  int hadExplicitTxn = !db->autoCommit;
-  int bHookApproved = 0;
   int bLazy = 0;
   int bEnabledOrigin = 0;
   int bSingle = 0;
@@ -2427,24 +2425,6 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     }
   }
 
-  if( hadExplicitTxn ){
-    rc = doltliteVcSealPrecheck(ctx, &bHookApproved);
-    if( rc!=SQLITE_OK ){
-      int restoreRc;
-      pRemote->xClose(pRemote);
-      sqlite3_free(zRemoteOwned);
-      sqlite3_free(zUrlOwned);
-      restoreRc = doltliteRestoreTxnState(db, &savedState);
-      doltliteTxnStateClear(&savedState);
-      if( restoreRc!=SQLITE_OK ){
-        sqlite3_result_error_code(ctx, restoreRc);
-      }else{
-        (void)doltliteVcSealSavepointError(db);
-      }
-      return;
-    }
-  }
-
   if( !chunkStoreIsEmpty(cs) ){
     chunkStoreClearRefs(cs);
   }
@@ -2537,9 +2517,43 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
                                     "failed to initialize lazy clone");
       return;
     }
+    if( pBtree->bDeferredOpen
+     && (pBtree->inTrans!=TRANS_NONE || pBtree->inTransaction!=TRANS_NONE) ){
+      /* Already inside an active transaction/savepoint: leaving bDeferredOpen=1
+      ** would cause doltliteBtreeHydrateDeferred() to fail with SQLITE_BUSY on
+      ** every subsequent statement (including ROLLBACK). Hydrate the cloned
+      ** branch catalog in memory now and adopt it as the rollback baseline. */
+      ProllyHash lazyCommit;
+      const char *zBr = pBtree->zBranch ? pBtree->zBranch
+                                        : chunkStoreGetDefaultBranch(cs);
+      memset(&lazyCommit, 0, sizeof(lazyCommit));
+      if( zBr ) rc = chunkStoreFindBranch(cs, zBr, &lazyCommit);
+      if( rc==SQLITE_OK && zBr && !prollyHashIsEmpty(&lazyCommit) ){
+        pBtree->bDeferredOpen = 0;
+        rc = doltliteCommitCatalogHash(db, &lazyCommit, &clonedCatHash);
+        if( rc==SQLITE_OK ) rc = doltliteSetSessionBranch(db, zBr);
+        if( rc==SQLITE_OK ) rc = doltliteSwitchCatalog(db, &clonedCatHash);
+        if( rc==SQLITE_OK ){
+          doltliteSetSessionHead(db, &lazyCommit);
+          rc = doltliteSetSessionStaged(db, &clonedCatHash);
+        }
+        if( rc==SQLITE_OK && !prollyHashIsEmpty(&clonedCatHash) ){
+          doltliteAdoptRollbackBaseline(db, &clonedCatHash);
+        }
+        if( rc==SQLITE_OK ){
+          chunkStoreAdoptWorkingSetBasis(cs, zBr);
+        }
+      }
+      if( rc!=SQLITE_OK ){
+        pBtree->bDeferredOpen = savedDeferredOpen;
+        if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
+        remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
+                                      "failed to initialize lazy clone");
+        return;
+      }
+    }
     remoteSqlExpireCurrentStatement(db);
     doltliteTxnStateClear(&savedState);
-    if( doltliteVcSealExplicitOrSavepoint(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
     sqlite3_result_int(ctx, 0);
     return;
   }
@@ -2601,7 +2615,6 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }
   remoteSqlExpireCurrentStatement(db);
   doltliteTxnStateClear(&savedState);
-  if( doltliteVcSealExplicitOrSavepoint(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
   sqlite3_result_int(ctx, 0);
 }
 
