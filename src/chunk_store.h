@@ -592,6 +592,8 @@ int chunkStoreStoredHitSwept(ChunkStore *cs, int *pSwept);
 
 int chunkStoreCopyIntoEmpty(ChunkStore *pSrc, ChunkStore *pDest);
 int chunkStoreCopyIntoEmptyNoCommit(ChunkStore *pSrc, ChunkStore *pDest);
+int chunkStoreMaterializeChunkIntoDest(ChunkStore *pSrc, ChunkStore *pDest,
+                                       const u8 *pChunk, int nChunk);
 
 void chunkStoreRollback(ChunkStore *cs);
 int chunkStoreEnsureRefsFresh(ChunkStore *cs);
