@@ -740,39 +740,16 @@ static int remoteSqlIsSelfFileUrl(
   const char *zUrl,
   int *pbSame
 ){
-  sqlite3_vfs *pLocalVfs;
-  sqlite3_vfs *pRemoteVfs;
-  char *zLocalCanon = 0;
-  char *zRemoteCanon = 0;
-  int rc;
-
   *pbSame = 0;
   if( !cs || !zUrl || strncmp(zUrl, "file://", 7)!=0 ) return SQLITE_OK;
   if( cs->isMemory || cs->isBuffer || cs->isSharedMemory
    || !cs->file.zFilename || !cs->file.zFilename[0] ){
     return SQLITE_OK;
   }
-  pLocalVfs = chunkFileGetVfs(&cs->file);
-  pRemoteVfs = doltliteRemoteFileVfs(db, cs);
-  if( !pLocalVfs || !pRemoteVfs ) return SQLITE_OK;
-  rc = chunkStoreCanonicalFilename(pLocalVfs, cs->file.zFilename,
-                                   &zLocalCanon, 0);
-  if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ) return rc;
-  if( rc!=SQLITE_OK ) return SQLITE_OK;
-  rc = chunkStoreCanonicalFilename(pRemoteVfs, zUrl + 7,
-                                   &zRemoteCanon, 0);
-  if( rc==SQLITE_OK ){
-#if SQLITE_OS_WIN
-    *pbSame = sqlite3_stricmp(zLocalCanon, zRemoteCanon)==0;
-#else
-    *pbSame = strcmp(zLocalCanon, zRemoteCanon)==0;
-#endif
-  }else if( rc!=SQLITE_NOMEM && rc!=SQLITE_IOERR_NOMEM ){
-    rc = SQLITE_OK;
-  }
-  sqlite3_free(zLocalCanon);
-  sqlite3_free(zRemoteCanon);
-  return rc;
+  return chunkStorePathsAreSameFile(chunkFileGetVfs(&cs->file),
+                                    cs->file.zFilename,
+                                    doltliteRemoteFileVfs(db, cs),
+                                    zUrl + 7, pbSame);
 }
 
 static int pushResolveSrcCommit(

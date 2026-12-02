@@ -620,6 +620,9 @@ int chunkStoreAdoptDiskState(ChunkStore *cs);
 int chunkStoreDupFilenameDoubleNul(const char *z, char **pzOut);
 int chunkStoreCanonicalFilename(sqlite3_vfs *pVfs, const char *zFilename,
                                 char **pzOut, int flags);
+int chunkStorePathsAreSameFile(sqlite3_vfs *pLocalVfs, const char *zLocalPath,
+                               sqlite3_vfs *pRemoteVfs, const char *zRemotePath,
+                               int *pbSame);
 int chunkStoreHostFileIsZero(const char *zPath);
 int chunkStoreHostFileIsShort(const char *zPath, i64 nMin);
 int chunkStorePathIsDirectory(sqlite3_vfs *pVfs, const char *zPath, int *pIsDir);

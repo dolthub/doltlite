@@ -3140,7 +3140,20 @@ check_match "refspec push to self-remote fails immediately" "cannot push to remo
 result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('--all', 'self');" 2>&1)
 check_match "push --all to self-remote fails immediately" "cannot push to remote pointing to the same database" "$result"
 
-if ln -s "$SP/self.db" "$SP/self_link.db" 2>/dev/null; then
+(cd "$SP" && "$DB_ABS" "$SP/self.db" "SELECT dolt_remote('add', 'selfrel', 'file://../self_push_6158/self.db');" >/dev/null)
+t0=$(date +%s)
+result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('selfrel', 'main');" 2>&1)
+t1=$(date +%s)
+check_match "push to relative self-remote fails with clear error" "cannot push to remote pointing to the same database" "$result"
+if [ $((t1 - t0)) -lt 4 ]; then
+  echo "  PASS: push to relative self-remote failed immediately ($((t1 - t0))s)"
+  pass=$((pass+1))
+else
+  echo "  FAIL: push to relative self-remote blocked for $((t1 - t0))s"
+  fail=$((fail+1))
+fi
+
+if ln -s "$SP/self.db" "$SP/self_link.db" 2>/dev/null && [ -L "$SP/self_link.db" ]; then
   "$DB" "$SP/self.db" "SELECT dolt_remote('add', 'selflink', 'file://$SP/self_link.db');" >/dev/null
   t0=$(date +%s)
   result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('selflink', 'main');" 2>&1)

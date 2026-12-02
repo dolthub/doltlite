@@ -6,6 +6,9 @@
 #include "prolly_chunk_walk.h"
 #include "../ext/blake3/blake3.h"
 #include <sys/stat.h>
+#if SQLITE_OS_WIN
+#include "os_win.h"
+#endif
 
 /* unix VFS asserts a 128KiB read cap; writers already slice. */
 #define CS_IO_SLICE 65536
@@ -91,6 +94,13 @@ int csFileSizeByName(sqlite3_vfs *pVfs, const char *zPath, i64 *pSize){
   return rc;
 }
 
+static int csHostStat(const char *zPath, struct stat *pOut){
+  struct stat st;
+  if( stat(zPath, &st)!=0 ) return 0;
+  *pOut = st;
+  return 1;
+}
+
 /* xAccess reports a 0-byte regular file as absent. Distinguish that from a
 ** missing path without xOpen: a failed open is logged by the VFS, including
 ** wrapper VFSes, even when this connection goes on to create the database.
@@ -98,14 +108,91 @@ int csFileSizeByName(sqlite3_vfs *pVfs, const char *zPath, i64 *pSize){
 ** process holds on the file, including another connection's. */
 int chunkStoreHostFileIsZero(const char *zPath){
   struct stat st;
-  if( stat(zPath, &st)!=0 ) return 0;
+  if( !csHostStat(zPath, &st) ) return 0;
   return (st.st_mode & S_IFMT)==S_IFREG && st.st_size==0;
 }
 
 int chunkStoreHostFileIsShort(const char *zPath, i64 nMin){
   struct stat st;
-  if( stat(zPath, &st)!=0 ) return 0;
+  if( !csHostStat(zPath, &st) ) return 0;
   return (st.st_mode & S_IFMT)==S_IFREG && st.st_size>0 && st.st_size<nMin;
+}
+
+#if SQLITE_OS_WIN
+static HANDLE csWinOpenMetaHandle(const char *zPath){
+  int nWide;
+  WCHAR *wPath = 0;
+  HANDLE h = INVALID_HANDLE_VALUE;
+  int i;
+
+  if( !zPath || !zPath[0] ) return INVALID_HANDLE_VALUE;
+  nWide = MultiByteToWideChar(CP_UTF8, 0, zPath, -1, NULL, 0);
+  if( nWide<=1 ) return INVALID_HANDLE_VALUE;
+  wPath = (WCHAR*)sqlite3_malloc64((sqlite3_uint64)nWide * sizeof(WCHAR));
+  if( !wPath ) return INVALID_HANDLE_VALUE;
+  if( MultiByteToWideChar(CP_UTF8, 0, zPath, -1, wPath, nWide)<=0 ){
+    sqlite3_free(wPath);
+    return INVALID_HANDLE_VALUE;
+  }
+  for(i=0; wPath[i]; i++){
+    if( wPath[i]==L'/' ) wPath[i] = L'\\';
+  }
+  h = CreateFileW(wPath, 0,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if( h==INVALID_HANDLE_VALUE
+   && !(wPath[0]==L'\\' && wPath[1]==L'\\'
+        && (wPath[2]==L'?' || wPath[2]==L'.') && wPath[3]==L'\\') ){
+    int nLen = nWide - 1;
+    if( nLen>=MAX_PATH ){
+      int bUnc = (wPath[0]==L'\\' && wPath[1]==L'\\');
+      int nPrefix = bUnc ? 8 : 4;
+      int nSkip = bUnc ? 2 : 0;
+      WCHAR *wLong = (WCHAR*)sqlite3_malloc64(
+          (sqlite3_uint64)(nPrefix + (nLen - nSkip) + 1) * sizeof(WCHAR));
+      if( wLong ){
+        memcpy(wLong, bUnc ? L"\\\\?\\UNC\\" : L"\\\\?\\",
+               (size_t)nPrefix * sizeof(WCHAR));
+        memcpy(wLong + nPrefix, wPath + nSkip,
+               (size_t)(nLen - nSkip + 1) * sizeof(WCHAR));
+        h = CreateFileW(wLong, 0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        sqlite3_free(wLong);
+      }
+    }
+  }
+  sqlite3_free(wPath);
+  return h;
+}
+#endif
+
+static int csHostPathsAreSameFile(const char *zA, const char *zB){
+#if SQLITE_OS_WIN
+  HANDLE hA = csWinOpenMetaHandle(zA);
+  HANDLE hB;
+  BY_HANDLE_FILE_INFORMATION infoA, infoB;
+  int same = 0;
+  if( hA==INVALID_HANDLE_VALUE ) return 0;
+  hB = csWinOpenMetaHandle(zB);
+  if( hB!=INVALID_HANDLE_VALUE ){
+    if( GetFileInformationByHandle(hA, &infoA)
+     && GetFileInformationByHandle(hB, &infoB) ){
+      same = (infoA.dwVolumeSerialNumber==infoB.dwVolumeSerialNumber
+           && infoA.nFileIndexHigh==infoB.nFileIndexHigh
+           && infoA.nFileIndexLow==infoB.nFileIndexLow);
+    }
+    CloseHandle(hB);
+  }
+  CloseHandle(hA);
+  return same;
+#else
+  struct stat stA, stB;
+  if( csHostStat(zA, &stA) && csHostStat(zB, &stB) ){
+    return stA.st_dev==stB.st_dev && stA.st_ino==stB.st_ino;
+  }
+  return 0;
+#endif
 }
 
 int chunkStoreDupFilenameDoubleNul(const char *z, char **pzOut){
@@ -163,6 +250,44 @@ int chunkStoreCanonicalFilename(
     return rc;
   }
   sqlite3_free(zFull);
+  return rc;
+}
+
+int chunkStorePathsAreSameFile(
+  sqlite3_vfs *pLocalVfs,
+  const char *zLocalPath,
+  sqlite3_vfs *pRemoteVfs,
+  const char *zRemotePath,
+  int *pbSame
+){
+  char *zLocalCanon = 0;
+  char *zRemoteCanon = 0;
+  int rc;
+
+  *pbSame = 0;
+  if( !pLocalVfs || !pRemoteVfs
+   || !zLocalPath || !zLocalPath[0]
+   || !zRemotePath || !zRemotePath[0] ){
+    return SQLITE_OK;
+  }
+  rc = chunkStoreCanonicalFilename(pLocalVfs, zLocalPath, &zLocalCanon, 0);
+  if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ) return rc;
+  if( rc!=SQLITE_OK ) return SQLITE_OK;
+  rc = chunkStoreCanonicalFilename(pRemoteVfs, zRemotePath, &zRemoteCanon, 0);
+  if( rc==SQLITE_OK ){
+#if SQLITE_OS_WIN
+    *pbSame = sqlite3_stricmp(zLocalCanon, zRemoteCanon)==0;
+#else
+    *pbSame = strcmp(zLocalCanon, zRemoteCanon)==0;
+#endif
+    if( !*pbSame ){
+      *pbSame = csHostPathsAreSameFile(zLocalCanon, zRemoteCanon);
+    }
+  }else if( rc!=SQLITE_NOMEM && rc!=SQLITE_IOERR_NOMEM ){
+    rc = SQLITE_OK;
+  }
+  sqlite3_free(zLocalCanon);
+  sqlite3_free(zRemoteCanon);
   return rc;
 }
 
