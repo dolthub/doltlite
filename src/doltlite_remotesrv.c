@@ -52,6 +52,17 @@ extern char **environ;
 #define SERVER_HOOK_MESSAGE_MAX 160
 #define MAX_HEADER_SIZE 4096
 
+/* Unauthenticated protocol caps. Response matches HTTP_RESP_MAX_BYTES so
+** batch get-chunks cannot materialize an unbounded reply. */
+#define MAX_CHUNK_BYTES    ((i64)1024 * 1024 * 1024)
+#define MAX_REQUEST_BYTES  MAX_CHUNK_BYTES
+#define MAX_RESPONSE_BYTES MAX_REQUEST_BYTES
+
+#define SERVER_BODY_MIN_RATE     (64 * 1024)
+#define SERVER_BODY_BUFFER_MAX   (MAX_REQUEST_BYTES * SERVER_WORKERS)
+#define SERVER_RESP_BUFFER_MAX   MAX_RESPONSE_BYTES
+#define SERVER_RESP_WRITE_SLICE  16384
+
 typedef struct DoltliteWorkerArg DoltliteWorkerArg;
 typedef struct RemoteDbHandle RemoteDbHandle;
 typedef struct PendingConn PendingConn;
@@ -126,6 +137,8 @@ struct DoltliteServer {
   int timeoutMs;
   PendingConn *aPending;
   i64 nBodyAlloc;
+  i64 nRespAlloc;
+  i64 nRespBufferMax;
 
   DoltliteTlsServer *tls;
   char *authKeysDir;
@@ -138,12 +151,18 @@ struct DoltliteServer {
 };
 
 /* One assembled HTTP response for the worker that is inside handleRequest.
-** Filled while h->mu is held; flushed after remoteDbRelease. */
+** Filled while h->mu is held; flushed after remoteDbRelease. Large bodies
+** transfer ownership instead of copying into a second buffer. */
 typedef struct RemoteSrvPending RemoteSrvPending;
 struct RemoteSrvPending {
-  u8 *pMsg;
-  int nMsg;
-  int bFail;
+  DoltliteServer *pSrv;
+  char zHeader[384];
+  int nHeader;
+  u8 aSmallBody[512];
+  u8 *pBody;
+  int nBody;
+  i64 nBodyAlloc;
+  int failRc;
 };
 
 #if defined(_MSC_VER)
@@ -152,39 +171,154 @@ struct RemoteSrvPending {
 #define REMOTESRV_TLS __thread
 #endif
 static REMOTESRV_TLS RemoteSrvPending *remotesrvPending;
+static REMOTESRV_TLS DoltliteServer *remotesrvCurrent;
 
-/* Copy one slice of the response. Header and body are separate calls.
-** A failed copy drops the partial message; the caller sends 500 after
-** the database lock is released. */
-static int remotesrvPendingAdd(const void *p, int n){
-  RemoteSrvPending *pend = remotesrvPending;
-  u8 *pNew;
-  i64 nNew;
+static int remoteSrvRespReserve(DoltliteServer *pSrv, i64 nDelta){
+  if( !pSrv || nDelta<=0 ) return SQLITE_OK;
+  pthread_mutex_lock(&pSrv->mutex);
+  if( nDelta > pSrv->nRespBufferMax - pSrv->nRespAlloc ){
+    pthread_mutex_unlock(&pSrv->mutex);
+    return SQLITE_BUSY;
+  }
+  pSrv->nRespAlloc += nDelta;
+  pthread_mutex_unlock(&pSrv->mutex);
+  return SQLITE_OK;
+}
 
-  if( !pend || pend->bFail ) return 1;
-  if( n<=0 ) return 0;
-  /* Callers cap the body. This only rejects a header+body that cannot fit
-  ** in the int length passed to the socket write. */
-  if( pend->nMsg > 0x7fffffff - n ){
-    sqlite3_free(pend->pMsg);
-    pend->pMsg = 0;
-    pend->nMsg = 0;
-    pend->bFail = 1;
-    return 1;
+static void remoteSrvRespRelease(DoltliteServer *pSrv, i64 nDelta){
+  if( !pSrv || nDelta<=0 ) return;
+  pthread_mutex_lock(&pSrv->mutex);
+  pSrv->nRespAlloc -= nDelta;
+  assert( pSrv->nRespAlloc >= 0 );
+  pthread_mutex_unlock(&pSrv->mutex);
+}
+
+/* Enforce both an idle timeout (timeoutMs) and a minimum sustained drain rate
+** (SERVER_BODY_MIN_RATE) uniformly for plain HTTP and HTTPS response writes.
+** Clamping *pBudgetMs to now + timeoutMs prevents kernel send-buffer fills or
+** fast prefixes from banking unbounded credit for a later trickle. */
+static int remoteSrvWriteSlice(
+  DoltliteConn *conn,
+  const u8 *pBuf,
+  int nBuf,
+  int timeoutMs,
+  i64 *pBudgetMs,
+  i64 *pCreditNum
+){
+  int off = 0;
+  while( off < nBuf ){
+    i64 now = doltliteMonotonicMs();
+    i64 rem = *pBudgetMs - now;
+    int chunk = nBuf - off;
+    int sliceMs;
+    if( rem <= 0 ) return 1;
+    if( chunk > SERVER_RESP_WRITE_SLICE ) chunk = SERVER_RESP_WRITE_SLICE;
+    sliceMs = rem > 0x7fffffff ? 0x7fffffff : (int)rem;
+    if( doltliteConnSetTimeout(conn, sliceMs)!=0 ) return 1;
+    if( doltliteConnWriteAll(conn, pBuf + off, chunk)!=0 ) return 1;
+    off += chunk;
+    now = doltliteMonotonicMs();
+    *pCreditNum += (i64)chunk * 1000;
+    *pBudgetMs += *pCreditNum / SERVER_BODY_MIN_RATE;
+    *pCreditNum %= SERVER_BODY_MIN_RATE;
+    if( *pBudgetMs > now + timeoutMs ){
+      *pBudgetMs = now + timeoutMs;
+      *pCreditNum = 0;
+    }
   }
-  nNew = (i64)pend->nMsg + (i64)n;
-  pNew = (u8*)sqlite3_realloc64(pend->pMsg, (sqlite3_uint64)nNew);
-  if( !pNew ){
-    sqlite3_free(pend->pMsg);
-    pend->pMsg = 0;
-    pend->nMsg = 0;
-    pend->bFail = 1;
-    return 1;
-  }
-  memcpy(pNew + pend->nMsg, p, (size_t)n);
-  pend->pMsg = pNew;
-  pend->nMsg = (int)nNew;
   return 0;
+}
+
+static int remoteSrvWriteResponse(
+  DoltliteServer *pSrv,
+  DoltliteConn *conn,
+  const char *zHeader,
+  int nHeader,
+  const u8 *pBody,
+  int nBody
+){
+  int timeoutMs = (pSrv && pSrv->timeoutMs>0)
+                  ? pSrv->timeoutMs : SERVER_DEFAULT_TIMEOUT_MS;
+  i64 budgetMs = doltliteMonotonicMs() + timeoutMs;
+  i64 creditNum = 0;
+
+  if( nHeader>0 && pBody && nBody>0 && nHeader + nBody <= 896 ){
+    u8 aSmall[896];
+    memcpy(aSmall, zHeader, (size_t)nHeader);
+    memcpy(aSmall + nHeader, pBody, (size_t)nBody);
+    return remoteSrvWriteSlice(conn, aSmall, nHeader + nBody,
+                               timeoutMs, &budgetMs, &creditNum);
+  }
+  if( nHeader>0
+   && remoteSrvWriteSlice(conn, (const u8*)zHeader, nHeader,
+                          timeoutMs, &budgetMs, &creditNum)!=0 ){
+    return 1;
+  }
+  if( pBody && nBody>0
+   && remoteSrvWriteSlice(conn, pBody, nBody,
+                          timeoutMs, &budgetMs, &creditNum)!=0 ){
+    return 1;
+  }
+  return 0;
+}
+
+static int formatResponseHeader(
+  char *zHeader,
+  int nHeaderMax,
+  int status,
+  const char *zStatus,
+  const char *zContentType,
+  int nBody
+){
+  if( zContentType && zContentType[0] ){
+    sqlite3_snprintf(nHeaderMax, zHeader,
+      "HTTP/1.1 %d %s\r\n"
+      "Content-Type: %s\r\n"
+      "Content-Length: %d\r\n"
+      "Connection: close\r\n"
+      "\r\n",
+      status, zStatus, zContentType, nBody);
+  }else{
+    sqlite3_snprintf(nHeaderMax, zHeader,
+      "HTTP/1.1 %d %s\r\n"
+      "Content-Length: %d\r\n"
+      "Connection: close\r\n"
+      "\r\n",
+      status, zStatus, nBody);
+  }
+  return (int)strlen(zHeader);
+}
+
+/* Takes ownership of pBody and its nBodyAlloc reservation in pSrv->nRespAlloc. */
+static void sendResponseOwned(
+  DoltliteConn *fd,
+  int status,
+  const char *zStatus,
+  const char *zContentType,
+  u8 *pBody,
+  int nBody,
+  i64 nBodyAlloc
+){
+  char zHeader[384];
+  int nHeader = formatResponseHeader(zHeader, (int)sizeof(zHeader),
+                                     status, zStatus, zContentType, nBody);
+  if( remotesrvPending ){
+    RemoteSrvPending *pend = remotesrvPending;
+    if( pend->failRc || pend->nHeader>0 ){
+      sqlite3_free(pBody);
+      remoteSrvRespRelease(pend->pSrv, nBodyAlloc);
+      return;
+    }
+    memcpy(pend->zHeader, zHeader, (size_t)nHeader);
+    pend->nHeader = nHeader;
+    pend->pBody = pBody;
+    pend->nBody = nBody;
+    pend->nBodyAlloc = nBodyAlloc;
+    return;
+  }
+  remoteSrvWriteResponse(remotesrvCurrent, fd, zHeader, nHeader, pBody, nBody);
+  sqlite3_free(pBody);
+  remoteSrvRespRelease(remotesrvCurrent, nBodyAlloc);
 }
 
 static void sendResponseEx(
@@ -196,36 +330,43 @@ static void sendResponseEx(
   int nBody
 ){
   char zHeader[384];
-  int nHeader;
-  if( zContentType && zContentType[0] ){
-    sqlite3_snprintf(sizeof(zHeader), zHeader,
-      "HTTP/1.1 %d %s\r\n"
-      "Content-Type: %s\r\n"
-      "Content-Length: %d\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-      status, zStatus, zContentType, nBody);
-  }else{
-    sqlite3_snprintf(sizeof(zHeader), zHeader,
-      "HTTP/1.1 %d %s\r\n"
-      "Content-Length: %d\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-      status, zStatus, nBody);
-  }
-  nHeader = (int)strlen(zHeader);
+  int nHeader = formatResponseHeader(zHeader, (int)sizeof(zHeader),
+                                     status, zStatus, zContentType, nBody);
   /* Database handle is still locked. Keep the bytes and let handleRequest
   ** write them after remoteDbRelease. */
   if( remotesrvPending ){
-    if( remotesrvPendingAdd(zHeader, nHeader)==0 && pBody && nBody>0 ){
-      remotesrvPendingAdd(pBody, nBody);
+    RemoteSrvPending *pend = remotesrvPending;
+    if( pend->failRc || pend->nHeader>0 ) return;
+    if( pBody && nBody>0 ){
+      if( nBody <= (int)sizeof(pend->aSmallBody) ){
+        memcpy(pend->aSmallBody, pBody, (size_t)nBody);
+        pend->pBody = 0;
+        pend->nBody = nBody;
+        pend->nBodyAlloc = 0;
+      }else{
+        int rc = remoteSrvRespReserve(pend->pSrv, nBody);
+        u8 *pCopy;
+        if( rc!=SQLITE_OK ){
+          pend->failRc = rc;
+          return;
+        }
+        pCopy = (u8*)sqlite3_malloc64((sqlite3_uint64)nBody);
+        if( !pCopy ){
+          remoteSrvRespRelease(pend->pSrv, nBody);
+          pend->failRc = SQLITE_NOMEM;
+          return;
+        }
+        memcpy(pCopy, pBody, (size_t)nBody);
+        pend->pBody = pCopy;
+        pend->nBody = nBody;
+        pend->nBodyAlloc = nBody;
+      }
     }
+    memcpy(pend->zHeader, zHeader, (size_t)nHeader);
+    pend->nHeader = nHeader;
     return;
   }
-  if( doltliteConnWriteAll(fd, zHeader, nHeader)!=0 ) return;
-  if( pBody && nBody>0 ){
-    doltliteConnWriteAll(fd, pBody, nBody);
-  }
+  remoteSrvWriteResponse(remotesrvCurrent, fd, zHeader, nHeader, pBody, nBody);
 }
 
 static void sendResponse(DoltliteConn *fd, int status, const char *zStatus,
@@ -235,6 +376,10 @@ static void sendResponse(DoltliteConn *fd, int status, const char *zStatus,
 
 static void sendOk(DoltliteConn *fd, const u8 *pBody, int nBody){
   sendResponse(fd, 200, "OK", pBody, nBody);
+}
+
+static void sendOkOwned(DoltliteConn *fd, u8 *pBody, int nBody, i64 nBodyAlloc){
+  sendResponseOwned(fd, 200, "OK", 0, pBody, nBody, nBodyAlloc);
 }
 
 /* Structured error body: {"code","sqlite","message"}. */
@@ -332,6 +477,11 @@ static void sendPayloadTooLarge(DoltliteConn *fd){
                       "payload too large");
 }
 
+static void sendResponseBudgetExceeded(DoltliteConn *fd){
+  sendStructuredError(fd, 503, "Service Unavailable", "busy", SQLITE_BUSY,
+                      "server response buffer limit reached; retry");
+}
+
 static void sendUnauthorized(DoltliteConn *fd){
   sendStructuredError(fd, 401, "Unauthorized", "unauthorized", SQLITE_AUTH,
                       "unauthorized");
@@ -355,15 +505,6 @@ static int remoteSrvCommitPending(ChunkStore *pStore){
   return rc;
 }
 
-/* Unauthenticated protocol caps. Response matches HTTP_RESP_MAX_BYTES so
-** batch get-chunks cannot materialize an unbounded reply. */
-#define MAX_CHUNK_BYTES    ((i64)1024 * 1024 * 1024)
-#define MAX_REQUEST_BYTES  MAX_CHUNK_BYTES
-#define MAX_RESPONSE_BYTES MAX_REQUEST_BYTES
-
-#define SERVER_BODY_MIN_RATE     (64 * 1024)
-#define SERVER_BODY_BUFFER_MAX   (MAX_REQUEST_BYTES * SERVER_WORKERS)
-
 /* Grow *pp to need bytes, capped at MAX_RESPONSE_BYTES (realloc64). */
 static int remoteSrvGrowBuf(u8 **pp, i64 *pnAlloc, i64 need){
   i64 nNew;
@@ -384,6 +525,57 @@ static int remoteSrvGrowBuf(u8 **pp, i64 *pnAlloc, i64 need){
 
   pTmp = (u8*)sqlite3_realloc64(*pp, (sqlite3_uint64)nNew);
   if( !pTmp ) return SQLITE_NOMEM;
+  *pp = pTmp;
+  *pnAlloc = nNew;
+  return SQLITE_OK;
+}
+
+/* Grow a response buffer while accounting its allocation against the shared
+** global response-buffer budget across workers. */
+static int remoteSrvGrowRespBuf(
+  DoltliteServer *pSrv,
+  u8 **pp,
+  i64 *pnAlloc,
+  i64 need
+){
+  i64 nOld = *pnAlloc;
+  i64 nNew;
+  i64 nDelta = 0;
+  u8 *pTmp;
+
+  if( need<0 || need>MAX_RESPONSE_BYTES ) return SQLITE_TOOBIG;
+  if( need<=nOld ) return SQLITE_OK;
+
+  nNew = nOld>0 ? nOld : (i64)4096;
+  while( nNew<need ){
+    if( nNew > MAX_RESPONSE_BYTES/2 ){
+      nNew = MAX_RESPONSE_BYTES;
+      break;
+    }
+    nNew *= 2;
+  }
+  if( nNew<need ) return SQLITE_TOOBIG;
+
+  if( pSrv ){
+    pthread_mutex_lock(&pSrv->mutex);
+    if( nNew - nOld > pSrv->nRespBufferMax - pSrv->nRespAlloc ){
+      i64 nMinDelta = need - nOld;
+      if( nMinDelta > pSrv->nRespBufferMax - pSrv->nRespAlloc ){
+        pthread_mutex_unlock(&pSrv->mutex);
+        return SQLITE_BUSY;
+      }
+      nNew = need;
+    }
+    nDelta = nNew - nOld;
+    pSrv->nRespAlloc += nDelta;
+    pthread_mutex_unlock(&pSrv->mutex);
+  }
+
+  pTmp = (u8*)sqlite3_realloc64(*pp, (sqlite3_uint64)nNew);
+  if( !pTmp ){
+    remoteSrvRespRelease(pSrv, nDelta);
+    return SQLITE_NOMEM;
+  }
   *pp = pTmp;
   *pnAlloc = nNew;
   return SQLITE_OK;
@@ -621,8 +813,8 @@ static void handleGetRoot(ChunkStore *pStore, DoltliteConn *fd){
   else sendSqliteError(fd, rc);
 }
 
-static void handleHasChunks(ChunkStore *pStore, DoltliteConn *fd,
-                            const u8 *pBody, int nBody){
+static void handleHasChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+                            DoltliteConn *fd, const u8 *pBody, int nBody){
   int nHashes;
   u8 *aResult;
   int rc;
@@ -637,15 +829,19 @@ static void handleHasChunks(ChunkStore *pStore, DoltliteConn *fd,
     return;
   }
 
+  if( remoteSrvRespReserve(pSrv, nHashes)!=SQLITE_OK ){
+    sendResponseBudgetExceeded(fd);
+    return;
+  }
   aResult = (u8*)sqlite3_malloc64((sqlite3_uint64)nHashes);
   if( !aResult ){
+    remoteSrvRespRelease(pSrv, nHashes);
     sendSqliteError(fd, SQLITE_NOMEM);
     return;
   }
   memset(aResult, 0, (size_t)nHashes);
   if( !pStore ){
-    sendOk(fd, aResult, nHashes);
-    sqlite3_free(aResult);
+    sendOkOwned(fd, aResult, nHashes, nHashes);
     return;
   }
 
@@ -653,19 +849,21 @@ static void handleHasChunks(ChunkStore *pStore, DoltliteConn *fd,
                          nHashes, aResult);
   if( rc!=SQLITE_OK ){
     sqlite3_free(aResult);
+    remoteSrvRespRelease(pSrv, nHashes);
     sendSqliteError(fd, rc);
     return;
   }
-  sendOk(fd, aResult, nHashes);
-  sqlite3_free(aResult);
+  sendOkOwned(fd, aResult, nHashes, nHashes);
 }
 
 /* Body is N concatenated hashes; reply is per-hash [u32be len][bytes],
-** 0xFFFFFFFF if absent. Capped at MAX_RESPONSE_BYTES (413). */
-static void handleGetChunks(ChunkStore *pStore, DoltliteConn *fd,
-                            const u8 *pBody, int nBody){
+** 0xFFFFFFFF if absent. Capped at MAX_RESPONSE_BYTES (413) and bounded
+** globally across workers by pSrv->nRespBufferMax (503). */
+static void handleGetChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+                            DoltliteConn *fd, const u8 *pBody, int nBody){
   int nHashes, i, j, rc = SQLITE_OK;
   int bTooLarge = 0;
+  int bBudgetExceeded = 0;
   u8 *pOut = 0;
   u8 *apData[CHUNK_READ_BATCH_MAX] = {0};
   int anData[CHUNK_READ_BATCH_MAX];
@@ -693,9 +891,10 @@ static void handleGetChunks(ChunkStore *pStore, DoltliteConn *fd,
         bTooLarge = 1;
         goto get_chunks_done;
       }
-      rc = remoteSrvGrowBuf(&pOut, &nAlloc, nOut+add);
+      rc = remoteSrvGrowRespBuf(pSrv, &pOut, &nAlloc, nOut+add);
       if( rc!=SQLITE_OK ){
-        bTooLarge = rc==SQLITE_TOOBIG;
+        bTooLarge = (rc==SQLITE_TOOBIG);
+        bBudgetExceeded = (rc==SQLITE_BUSY);
         goto get_chunks_done;
       }
       pOut[nOut++] = (u8)(len >> 24);
@@ -713,13 +912,25 @@ static void handleGetChunks(ChunkStore *pStore, DoltliteConn *fd,
   }
 get_chunks_done:
   for(j=0; j<CHUNK_READ_BATCH_MAX; j++) sqlite3_free(apData[j]);
-  if( bTooLarge ) sendPayloadTooLarge(fd);
-  else if( rc!=SQLITE_OK ) sendSqliteError(fd, rc);
-  else sendOk(fd, pOut, (int)nOut);
-  sqlite3_free(pOut);
+  if( bTooLarge ){
+    sqlite3_free(pOut);
+    remoteSrvRespRelease(pSrv, nAlloc);
+    sendPayloadTooLarge(fd);
+  }else if( bBudgetExceeded ){
+    sqlite3_free(pOut);
+    remoteSrvRespRelease(pSrv, nAlloc);
+    sendResponseBudgetExceeded(fd);
+  }else if( rc!=SQLITE_OK ){
+    sqlite3_free(pOut);
+    remoteSrvRespRelease(pSrv, nAlloc);
+    sendSqliteError(fd, rc);
+  }else{
+    sendOkOwned(fd, pOut, (int)nOut, nAlloc);
+  }
 }
 
-static void handleGetChunk(ChunkStore *pStore, DoltliteConn *fd, const char *zHexHash){
+static void handleGetChunk(DoltliteServer *pSrv, ChunkStore *pStore,
+                           DoltliteConn *fd, const char *zHexHash){
   ProllyHash hash;
   u8 *pData = 0;
   int nData = 0;
@@ -749,9 +960,13 @@ static void handleGetChunk(ChunkStore *pStore, DoltliteConn *fd, const char *zHe
     sendPayloadTooLarge(fd);
     return;
   }
+  if( nData>0 && remoteSrvRespReserve(pSrv, nData)!=SQLITE_OK ){
+    sqlite3_free(pData);
+    sendResponseBudgetExceeded(fd);
+    return;
+  }
 
-  sendOk(fd, pData, nData);
-  sqlite3_free(pData);
+  sendOkOwned(fd, pData, nData, nData);
 }
 
 static int remoteSrvStoreChunkBatch(
@@ -818,7 +1033,8 @@ static void handlePostChunks(ChunkStore *pStore, DoltliteConn *fd,
   sendOk(fd, 0, 0);
 }
 
-static void handleGetRefs(ChunkStore *pStore, DoltliteConn *fd){
+static void handleGetRefs(DoltliteServer *pSrv, ChunkStore *pStore,
+                          DoltliteConn *fd){
   u8 *pData = 0;
   int nData = 0;
   int rc;
@@ -837,9 +1053,18 @@ static void handleGetRefs(ChunkStore *pStore, DoltliteConn *fd){
     sendSqliteError(fd, rc);
     return;
   }
+  if( nData<0 || (i64)nData>MAX_RESPONSE_BYTES ){
+    sqlite3_free(pData);
+    sendPayloadTooLarge(fd);
+    return;
+  }
+  if( nData>0 && remoteSrvRespReserve(pSrv, nData)!=SQLITE_OK ){
+    sqlite3_free(pData);
+    sendResponseBudgetExceeded(fd);
+    return;
+  }
 
-  sendOk(fd, pData, nData);
-  sqlite3_free(pData);
+  sendOkOwned(fd, pData, nData, nData);
 }
 
 /* One ref update put to the pre-receive hook. zMessage carries the first
@@ -1045,10 +1270,55 @@ static int remoteSrvPreReceive(
 }
 #endif
 
+static int remoteSrvLockAndForceRefresh(ChunkStore *pStore){
+  int nBusy = 0;
+  int rc;
+  do {
+    rc = chunkStoreLockAndRefresh(pStore);
+  }while( rc==SQLITE_BUSY && remoteSrvBusyRetry(nBusy++) );
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreForceRefresh(pStore);
+    if( rc==SQLITE_CANTOPEN || rc==SQLITE_NOTADB ) rc = SQLITE_OK;
+  }
+  if( rc!=SQLITE_OK ) chunkStoreUnlock(pStore);
+  return rc;
+}
+
+static int remoteSrvStoreHasPendingWork(const ChunkStore *pStore){
+  return pStore->staging.nPending > 0
+      || pStore->staging.nRecentUncommitted > 0
+      || prollyHashCompare(&pStore->refs.refsHash,
+                           &pStore->refs.committedRefsHash) != 0;
+}
+
 static int remoteSrvPersistRefs(ChunkStore *pStore){
-  int rc = chunkStoreSerializeRefs(pStore);
-  if( rc==SQLITE_OK ) rc = remoteSrvCommitPending(pStore);
-  else chunkStoreRollback(pStore);
+  int rc;
+  int bHasRefs;
+  if( !remoteSrvStoreHasPendingWork(pStore) ){
+    return SQLITE_OK;
+  }
+  rc = remoteSrvLockAndForceRefresh(pStore);
+  if( rc!=SQLITE_OK ) return rc;
+  if( !remoteSrvStoreHasPendingWork(pStore) ){
+    chunkStoreUnlock(pStore);
+    return SQLITE_OK;
+  }
+  bHasRefs = !prollyHashIsEmpty(&pStore->refs.refsHash)
+          || !prollyHashIsEmpty(&pStore->refs.committedRefsHash)
+          || pStore->refs.nBranches>0
+          || pStore->refs.nTags>0
+          || pStore->refs.nRemotes>0
+          || pStore->refs.nTracking>0
+          || pStore->refs.nSequences>0;
+  if( bHasRefs ){
+    rc = chunkStoreSerializeRefs(pStore);
+  }
+  if( rc==SQLITE_OK ){
+    rc = remoteSrvCommitPending(pStore);
+  }else{
+    chunkStoreRollback(pStore);
+  }
+  chunkStoreUnlock(pStore);
   return rc;
 }
 
@@ -1085,20 +1355,6 @@ static int remoteSrvApplyRefsLocked(ChunkStore *pStore, const char *zBranch,
     return rc;
   }
   return remoteSrvCommitPending(pStore);
-}
-
-static int remoteSrvLockAndForceRefresh(ChunkStore *pStore){
-  int nBusy = 0;
-  int rc;
-  do {
-    rc = chunkStoreLockAndRefresh(pStore);
-  }while( rc==SQLITE_BUSY && remoteSrvBusyRetry(nBusy++) );
-  if( rc==SQLITE_OK ){
-    rc = chunkStoreForceRefresh(pStore);
-    if( rc==SQLITE_CANTOPEN || rc==SQLITE_NOTADB ) rc = SQLITE_OK;
-  }
-  if( rc!=SQLITE_OK ) chunkStoreUnlock(pStore);
-  return rc;
 }
 
 static int remoteSrvApplyRefs(ChunkStore *pStore, const char *zBranch,
@@ -1302,7 +1558,8 @@ static void remoteDbHandleCloseStore(RemoteDbHandle *h){
 static int remoteDbHandleOpenStore(
   RemoteDbHandle *h,
   const char *zPath,
-  int bWritable
+  int bWritable,
+  int bCreate
 ){
   sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
   int flags;
@@ -1310,7 +1567,9 @@ static int remoteDbHandleOpenStore(
 
   if( !pVfs ) return SQLITE_ERROR;
   flags = bWritable
-        ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB)
+        ? (SQLITE_OPEN_READWRITE
+           | (bCreate ? SQLITE_OPEN_CREATE : 0)
+           | SQLITE_OPEN_MAIN_DB)
         : (SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
   memset(&h->store, 0, sizeof(h->store));
   rc = chunkStoreOpen(&h->store, pVfs, zPath, flags);
@@ -1378,6 +1637,7 @@ static int remoteDbAcquire(
   DoltliteServer *pSrv,
   const char *zPath,
   int bWritable,
+  int bCreate,
   RemoteDbHandle **ppOut
 ){
   RemoteDbHandle *h = 0;
@@ -1429,7 +1689,7 @@ static int remoteDbAcquire(
   }
 
   if( !h->bOpen ){
-    rc = remoteDbHandleOpenStore(h, zPath, bWritable);
+    rc = remoteDbHandleOpenStore(h, zPath, bWritable, bCreate);
     if( rc!=SQLITE_OK ) goto acquire_error;
   }else if( bWritable ){
     rc = remoteSrvLockAndForceRefresh(&h->store);
@@ -1437,7 +1697,7 @@ static int remoteDbAcquire(
       chunkStoreUnlock(&h->store);
     }else if( h->store.movedReadOnly ){
       remoteDbHandleCloseStore(h);
-      rc = remoteDbHandleOpenStore(h, zPath, bWritable);
+      rc = remoteDbHandleOpenStore(h, zPath, bWritable, bCreate);
       if( rc!=SQLITE_OK ) goto acquire_error;
     }else{
       goto acquire_error;
@@ -1447,7 +1707,7 @@ static int remoteDbAcquire(
     rc = chunkStoreRefreshIfChanged(&h->store, &changed);
     if( rc!=SQLITE_OK || h->store.movedReadOnly ){
       remoteDbHandleCloseStore(h);
-      rc = remoteDbHandleOpenStore(h, zPath, bWritable);
+      rc = remoteDbHandleOpenStore(h, zPath, bWritable, bCreate);
       if( rc!=SQLITE_OK ) goto acquire_error;
     }
   }
@@ -1539,6 +1799,7 @@ static void handleRequest(
   int route;
   int isReadOnlyEndpoint = 0;
   int isHasChunksEndpoint = 0;
+  int isCommitEndpoint = 0;
   int exists = 0;
   int contentLength = 0;
   int contentRc = 0;
@@ -1592,6 +1853,7 @@ static void handleRequest(
   }
   sqlite3_snprintf(sizeof(zDbPath), zDbPath, "%s/%s", pSrv->zDir, zDbName);
   isHasChunksEndpoint = (route==REMOTE_ROUTE_POST_HAS_CHUNKS);
+  isCommitEndpoint = (route==REMOTE_ROUTE_POST_COMMIT);
   isReadOnlyEndpoint = (route==REMOTE_ROUTE_GET_ROOT
                      || route==REMOTE_ROUTE_GET_CHUNK
                      || route==REMOTE_ROUTE_GET_REFS
@@ -1604,10 +1866,10 @@ static void handleRequest(
     return;
   }
   if( !exists && isHasChunksEndpoint ){
-    handleHasChunks(0, fd, pBody, nBody);
+    handleHasChunks(pSrv, 0, fd, pBody, nBody);
     return;
   }
-  if( !exists && isReadOnlyEndpoint ){
+  if( !exists && (isReadOnlyEndpoint || isCommitEndpoint) ){
     sendNotFound(fd);
     return;
   }
@@ -1636,15 +1898,25 @@ static void handleRequest(
     pHook = &hook;
   }
 
-  rc = remoteDbAcquire(pSrv, zDbPath, !isReadOnlyEndpoint, &pHandle);
+  rc = remoteDbAcquire(pSrv, zDbPath, !isReadOnlyEndpoint,
+                       !isReadOnlyEndpoint && !isCommitEndpoint, &pHandle);
   if( rc!=SQLITE_OK ){
     sqlite3_free(zKid);
+    if( isCommitEndpoint && rc==SQLITE_CANTOPEN ){
+      int stillExists = 0;
+      if( pVfs->xAccess(pVfs, zDbPath, SQLITE_ACCESS_EXISTS,
+                        &stillExists)==SQLITE_OK && !stillExists ){
+        sendNotFound(fd);
+        return;
+      }
+    }
     sendSqliteError(fd, rc);
     return;
   }
   pStore = &pHandle->store;
 
   memset(&pending, 0, sizeof(pending));
+  pending.pSrv = pSrv;
   remotesrvPending = &pending;
 
   switch( route ){
@@ -1652,16 +1924,16 @@ static void handleRequest(
       handleGetRoot(pStore, fd);
       break;
     case REMOTE_ROUTE_GET_CHUNK:
-      handleGetChunk(pStore, fd, zEndpoint + 6);
+      handleGetChunk(pSrv, pStore, fd, zEndpoint + 6);
       break;
     case REMOTE_ROUTE_GET_REFS:
-      handleGetRefs(pStore, fd);
+      handleGetRefs(pSrv, pStore, fd);
       break;
     case REMOTE_ROUTE_POST_HAS_CHUNKS:
-      handleHasChunks(pStore, fd, pBody, nBody);
+      handleHasChunks(pSrv, pStore, fd, pBody, nBody);
       break;
     case REMOTE_ROUTE_POST_GET_CHUNKS:
-      handleGetChunks(pStore, fd, pBody, nBody);
+      handleGetChunks(pSrv, pStore, fd, pBody, nBody);
       break;
     case REMOTE_ROUTE_POST_CHUNKS:
       handlePostChunks(pStore, fd, pBody, nBody);
@@ -1683,12 +1955,20 @@ static void handleRequest(
   remotesrvPending = 0;
   remoteDbRelease(pSrv, pHandle);
   sqlite3_free(zKid);
-  if( pending.bFail ){
-    sqlite3_free(pending.pMsg);
-    sendSqliteError(fd, SQLITE_NOMEM);
-  }else if( pending.pMsg && pending.nMsg>0 ){
-    doltliteConnWriteAll(fd, pending.pMsg, pending.nMsg);
-    sqlite3_free(pending.pMsg);
+  if( pending.failRc ){
+    sqlite3_free(pending.pBody);
+    remoteSrvRespRelease(pSrv, pending.nBodyAlloc);
+    if( pending.failRc==SQLITE_BUSY ){
+      sendResponseBudgetExceeded(fd);
+    }else{
+      sendSqliteError(fd, pending.failRc);
+    }
+  }else if( pending.nHeader>0 ){
+    const u8 *pRespBody = pending.pBody ? pending.pBody : pending.aSmallBody;
+    remoteSrvWriteResponse(pSrv, fd, pending.zHeader, pending.nHeader,
+                           pRespBody, pending.nBody);
+    sqlite3_free(pending.pBody);
+    remoteSrvRespRelease(pSrv, pending.nBodyAlloc);
   }
 }
 
@@ -1718,8 +1998,10 @@ static void *serverWorkerEntry(void *pArg){
 
     conn = job.conn ? job.conn : doltliteConnFromFd(job.fd);
     if( conn ){
+      remotesrvCurrent = pSrv;
       handleRequest(pSrv, conn, job.zPrefix, job.nPrefix, job.nHeader,
                     job.pBody, job.nBody, job.requestStatus);
+      remotesrvCurrent = 0;
     }
     sqlite3_free(job.zPrefix);
     sqlite3_free(job.pBody);
@@ -1823,6 +2105,18 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
   pSrv->listenFd = -1;
   pSrv->timeoutMs = o->timeoutMs>0 ? o->timeoutMs
                                    : SERVER_DEFAULT_TIMEOUT_MS;
+  pSrv->nRespBufferMax = SERVER_RESP_BUFFER_MAX;
+  {
+    const char *zEnv = getenv("DOLTLITE_REMOTESRV_RESP_BUFFER_MAX");
+    uint64_t nVal = 0;
+    if( zEnv && zEnv[0]
+     && doltliteParseDecimal(zEnv, zEnv + strlen(zEnv),
+                             (uint64_t)SERVER_RESP_BUFFER_MAX, &nVal)
+          == DOLTLITE_DECIMAL_OK
+     && nVal > 0 ){
+      pSrv->nRespBufferMax = (i64)nVal;
+    }
+  }
   for(i=0; i<SERVER_WORKERS; i++) pSrv->activeFd[i] = -1;
   if( pthread_mutex_init(&pSrv->mutex, 0)!=0 ) return SQLITE_ERROR;
   pSrv->mutexInit = 1;
@@ -2069,9 +2363,10 @@ static int pendingPromote(
   if( !zCopy ) return -1;
   memcpy(zCopy, p->aBuf, (size_t)nPrefix);
   zCopy[nPrefix] = 0;
-  if( doltliteSocketSetBlocking(p->fd, 1)!=0
-   || (p->conn ? doltliteConnSetTimeout(p->conn, pSrv->timeoutMs)
-               : doltliteSocketSetTimeout(p->fd, pSrv->timeoutMs))!=0 ){
+  /* Response write deadlines start inside handleRequest right before writing,
+  ** uniformly for plain HTTP and HTTPS, so queueing/locking/hooks do not eat
+  ** into the write budget. */
+  if( doltliteSocketSetBlocking(p->fd, 1)!=0 ){
     sqlite3_free(zCopy);
     return -1;
   }
@@ -2278,6 +2573,7 @@ static void serverLoop(DoltliteServer *pSrv){
 }
 
 static void serverCleanup(DoltliteServer *pSrv){
+  assert( pSrv->nRespAlloc == 0 );
   if( pSrv->listenFd >= 0 ){
     doltliteCloseSocket(pSrv->listenFd);
     pSrv->listenFd = -1;
