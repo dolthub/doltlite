@@ -706,15 +706,6 @@ static int syncChunks(
   return rc;
 }
 
-int doltliteSyncChunks(
-  DoltliteRemote *pSrc,
-  DoltliteRemote *pDst,
-  ProllyHash *aRoots,
-  int nRoots
-){
-  return syncChunks(pSrc, pDst, aRoots, nRoots, 0, 0);
-}
-
 /* FsRemote and LocalAsRemote both start with the vtable then ChunkStore*,
 ** so chunk/refs reads can use one cast. */
 typedef struct RemoteStoreHdr RemoteStoreHdr;
@@ -738,6 +729,17 @@ struct FsRemote {
 static int remoteGetChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
                           u8 **ppData, int *pnData){
   return chunkStoreGet(((RemoteStoreHdr*)pRemote)->pStore, pHash, ppData, pnData);
+}
+
+int doltliteSyncChunks(
+  DoltliteRemote *pSrc,
+  DoltliteRemote *pDst,
+  ProllyHash *aRoots,
+  int nRoots
+){
+  ChunkStore *pDstRefs = (pDst && pDst->xGetChunk==remoteGetChunk)
+      ? ((RemoteStoreHdr*)pDst)->pStore : 0;
+  return syncChunks(pSrc, pDst, aRoots, nRoots, pDstRefs, 0);
 }
 
 static int remoteGetChunks(DoltliteRemote *pRemote, const ProllyHash *aHash,
@@ -3037,7 +3039,7 @@ int doltliteFetchInto(
         return SQLITE_NOMEM;
       }
 
-      rc = syncChunks(pRemote, pLocalDst, &remoteCommit, 1, pLocal, 0);
+      rc = doltliteSyncChunks(pRemote, pLocalDst, &remoteCommit, 1);
 
       if( rc==SQLITE_OK ) rc = pLocalDst->xCommit(pLocalDst);
       pLocalDst->xClose(pLocalDst);
