@@ -554,6 +554,8 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   pDst->staging.nRecentAlloc = 0;
   pDst->staging.nRecentUncommitted = 0;
   pDst->staging.iUncommittedStart = 0;
+  pDst->staging.iUncommittedBatchStart = 0;
+  chunkStagingCloseSpill(&pDst->staging);
   csRecentHTClear(pDst);
 
   pDst->file.pFile = pSrc->file.pFile;
@@ -972,8 +974,7 @@ static int csReplayWalFrom(
       nRootRecordsSeen++;
 
     } else if( tag == 0 && csWalTailIsZero(cs, recPos, walSize,
-                 bTailMode ? (i64)csZeroTailProbeSize(cs->file.pFile)+1
-                           : CS_WAL_SCAN_MAX) ){
+                 CS_WAL_SCAN_MAX) ){
       /* SIZE_HINT/prealloc zero-extends past commit; treat as absent. */
       break;
 

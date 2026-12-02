@@ -846,26 +846,9 @@ void chunkStoreUnlock(ChunkStore *cs){
   if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
 }
 
-static int csStoreHasAnyBranchTip(ChunkStore *pCand, const BranchRef *aBr,
-                                  int nBr, int *pHas){
-  int i;
-  *pHas = 0;
-  for(i=0; i<nBr; i++){
-    const ProllyHash *pTip = &aBr[i].commitHash;
-    int rc, has = 0;
-    if( prollyHashIsEmpty(pTip) ) continue;
-    rc = chunkStoreHas(pCand, pTip, &has);
-    if( rc!=SQLITE_OK ) return rc;
-    if( has ){
-      *pHas = 1;
-      return SQLITE_OK;
-    }
-  }
-  return SQLITE_OK;
-}
-
 static int csMovedFileMatchesRefs(
   ChunkStore *cs,
+  ChunkStore *pSrc,
   const BranchRef *aBranches,
   int nBranches,
   const ProllyHash *pCommittedRefsHash,
@@ -876,6 +859,7 @@ static int csMovedFileMatchesRefs(
   ProllyHash to;
   int acquired = 0;
   int lockBusy = 0;
+  int lockUnavailable = 0;
   int valid = 0;
   int rc;
 
@@ -888,10 +872,16 @@ static int csMovedFileMatchesRefs(
   }
 
   rc = csLockForReplacementProof(cs, &acquired);
-  /* A peer holding the lock only blocks the replacement-proof record; the
-  ** branch-tip check reads the candidate as any fresh open does. */
+  /* A peer holding the lock or an unwritable lock sidecar/directory only
+  ** blocks the replacement-proof record; branch/ancestor matching reads the
+  ** candidate as any fresh read-only open does. */
   if( rc==SQLITE_BUSY ){
     lockBusy = 1;
+    rc = SQLITE_OK;
+  }else if( (rc & 0xff)==SQLITE_READONLY
+         || (rc & 0xff)==SQLITE_CANTOPEN
+         || (rc & 0xff)==SQLITE_PERM ){
+    lockUnavailable = 1;
     rc = SQLITE_OK;
   }
   if( rc==SQLITE_OK ){
@@ -900,10 +890,11 @@ static int csMovedFileMatchesRefs(
                            cs->noReadLock);
   }
   if( rc==SQLITE_OK ){
-    rc = csStoreHasAnyBranchTip(&cand, aBranches, nBranches, pIsOurs);
+    rc = csStoreHasAnyBranchTipOrAncestor(pSrc, pCommittedRefsHash, &cand,
+                                          aBranches, nBranches, pIsOurs);
     if( rc==SQLITE_OK && !*pIsOurs && lockBusy ){
       rc = SQLITE_BUSY;
-    }else if( rc==SQLITE_OK && !*pIsOurs ){
+    }else if( rc==SQLITE_OK && !*pIsOurs && !lockUnavailable ){
       rc = csReadReplacementProof(cs, &from, &to, &valid);
       if( rc==SQLITE_OK && valid
        && prollyHashCompare(pCommittedRefsHash, &from)==0 ){
@@ -925,17 +916,18 @@ static int csMovedFileMatchesRefs(
 }
 
 /* Proof the path still holds our DB: candidate contains one of our branch
-** tips or the sanctioned replacement proof. Empty files are never moved.
-** Working-set roots are not proof — a peer WS advance lets GC sweep the one
-** we remember. No proof: upstream read-only. */
+** tips (or an ancestor commit from our held store) or the sanctioned
+** replacement proof. Empty files are never moved. Working-set roots are not
+** proof — a peer WS advance lets GC sweep the one we remember. No proof:
+** upstream read-only. */
 static int csMovedFileIsOurs(ChunkStore *cs, int *pIsOurs){
   /* A commit detaches its local refs across the lock; they are still ours. */
   if( cs->pDetachedRefs ){
-    return csMovedFileMatchesRefs(cs, cs->pDetachedRefs->aBranches,
+    return csMovedFileMatchesRefs(cs, cs, cs->pDetachedRefs->aBranches,
                                   cs->pDetachedRefs->nBranches,
                                   &cs->refs.committedRefsHash, pIsOurs);
   }
-  return csMovedFileMatchesRefs(cs, cs->refs.aBranches, cs->refs.nBranches,
+  return csMovedFileMatchesRefs(cs, cs, cs->refs.aBranches, cs->refs.nBranches,
                                 &cs->refs.committedRefsHash, pIsOurs);
 }
 
@@ -954,7 +946,8 @@ static int csMovedFileIsOursAfterTail(ChunkStore *cs, int *pIsOurs){
   if( rc==SQLITE_MISMATCH ) return SQLITE_OK;
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashCompare(&tail.refs.refsHash, &cs->refs.committedRefsHash)!=0 ){
-    rc = csMovedFileMatchesRefs(cs, tail.refs.aBranches, tail.refs.nBranches,
+    rc = csMovedFileMatchesRefs(cs, &tail, tail.refs.aBranches,
+                                tail.refs.nBranches,
                                 &tail.refs.refsHash, pIsOurs);
   }
   tail.file.pFile = 0;
@@ -1221,9 +1214,14 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
 
   rc = csReplayWalTail(cs, cs->file.iFileSize);
   if( rc!=SQLITE_OK ) return rc;
+  if( cs->wal.recoveredMidStream ){
+    cs->corruptMidStream = 1;
+    csCaptureDamageFinger(cs);
+  }
   csMarkRefsCommitted(cs);
   cs->bTailTrusted = 0;
   cs->nTailStreak = 0;
+  if( cs->corruptMidStream ) return SQLITE_OK;
 
   /* Fold a grown recent set into the eager index in memory: a sorted
   ** merge every few thousand commits, instead of reopening the store.

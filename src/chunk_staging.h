@@ -28,6 +28,9 @@ struct ChunkStaging {
   int nRecentAlloc;
   int nRecentUncommitted;
   i64 iUncommittedStart;
+  i64 iUncommittedBatchStart;
+  sqlite3_file *pSpillFile; /* temp spill file for drains on an empty DB */
+  i64 nSpillSize;           /* bytes written to pSpillFile */
   int *aRecentHT;
   int *aRecentHTNext;
   int nRecentHTBuilt;
@@ -54,6 +57,7 @@ int chunkStagingPendingCount(const ChunkStaging *st);
 int chunkStagingRecentCount(const ChunkStaging *st);
 
 void chunkStagingResetAfterSweep(ChunkStaging *st);
+void chunkStagingCloseSpill(ChunkStaging *st);
 
 #include "prolly_hash.h"
 
