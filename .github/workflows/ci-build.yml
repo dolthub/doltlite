@@ -36,6 +36,13 @@ jobs:
       with:
         platform: ${{ matrix.platform }}
 
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
+
   sqllogictest-build:
     name: sqllogictest
     if: inputs.suites
@@ -89,6 +96,13 @@ jobs:
         path: sqllogictest-build.tar.gz
         compression-level: 0
         retention-days: 1
+
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
 
   coverage-build:
     name: coverage
@@ -198,6 +212,13 @@ jobs:
         compression-level: 0
         retention-days: 1
 
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
+
   benchmark-build:
     name: optimized-benchmark
     if: inputs.suites || inputs.benchmarks
@@ -288,6 +309,13 @@ jobs:
           benchmark-baseline-sha
         retention-days: 1
 
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
+
   asan-ubsan-build:
     name: asan-ubsan-${{ matrix.platform }}
     if: inputs.suites
@@ -309,6 +337,13 @@ jobs:
     - uses: ./.github/actions/asan-build
       with:
         platform: ${{ matrix.platform }}
+
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
 
   tsan-build:
     name: tsan
@@ -372,6 +407,13 @@ jobs:
         compression-level: 0
         retention-days: 1
 
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
+
   crash-build:
     name: crash
     if: inputs.suites
@@ -422,6 +464,13 @@ jobs:
         path: crash-build.tar.gz
         compression-level: 0
         retention-days: 1
+
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
 
   fuzz-build:
     name: libfuzzer
@@ -484,6 +533,13 @@ jobs:
         compression-level: 0
         retention-days: 1
 
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
+
   compat-build:
     name: compatibility-references
     if: inputs.suites
@@ -512,6 +568,13 @@ jobs:
         path: compat-build.tar.gz
         compression-level: 0
         retention-days: 1
+
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
 
   assert-build:
     name: assert-enabled
@@ -571,3 +634,10 @@ jobs:
         path: development-build.tar.gz
         compression-level: 0
         retention-days: 1
+
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
