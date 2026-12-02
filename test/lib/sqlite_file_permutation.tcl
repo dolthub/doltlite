@@ -21,6 +21,10 @@ trace add execution source leave sqlite_file::source_done
 
 set testdir [file dirname $suite]
 source $testdir/tester.tcl
+proc execsql {sql {db db}} {
+  set sql [sqlite_file::rewrite_memdb_attach $db $sql]
+  uplevel [list $db eval $sql]
+}
 proc crashsql [info args crashsql] [string map [list \
   {puts $f "autoinstall_test_functions"} \
   {puts $f "autoinstall_test_functions"

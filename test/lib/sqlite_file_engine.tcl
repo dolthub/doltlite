@@ -3,6 +3,8 @@ namespace eval sqlite_file {
   variable opened 0
   variable attached 0
   variable active 0
+  variable memdb
+  array set memdb {}
 }
 if {$sqlite_file::mode ni {sqlite mixed}} {
   error "invalid SQLITE_FILE_TEST_MODE"
@@ -44,6 +46,14 @@ proc sqlite3 {args} {
     set invalid [expr {[read $fd 16] ne "SQLite format 3\x00"}]
     close $fd
   }
+  set is_memdb 0
+  for {set i 2} {$i < [llength $args]-1} {incr i} {
+    if {[lindex $args $i] eq "-vfs" && [lindex $args [expr {$i+1}]] eq "memdb"} {
+      set is_memdb 1
+      break
+    }
+  }
+  set sqlite_file::memdb($handle) $is_memdb
   if {$stock && $filename ne ""} {
     set args [lreplace $args 1 1 [sqlite_file::uri $filename]]
     lappend args -uri 1
@@ -63,11 +73,27 @@ proc sqlite3 {args} {
   return $res
 }
 
+proc sqlite_file::rewrite_memdb_attach {handle sql} {
+  variable mode
+  variable memdb
+  if {$mode ne "sqlite" || ![info exists memdb($handle)] || !$memdb($handle)} {
+    return $sql
+  }
+  if {![regexp -nocase {\mATTACH\M} $sql]} {
+    return $sql
+  }
+  return [regsub -all -nocase -expanded {
+    (\mATTACH\s+(?:DATABASE\s+)?)'([^'/:]+)'(\s+AS\M)
+  } $sql {\1'file:\2?doltlite_engine=sqlite'\3}]
+}
+
 proc sqlite_file::sql_trace {command args} {
   variable active
   variable mode
   variable attached
+  variable memdb
   if {$active} return
+  set handle [lindex $command 0]
   if {$mode eq "sqlite" && [lindex $command 1] eq "backup"} {
     set filename [lindex $command end]
     if {![file exists $filename] || [file size $filename]==0} {
@@ -88,7 +114,7 @@ proc sqlite_file::sql_trace {command args} {
   trace add execution [lindex $command 0] leave sqlite_file::attach_done
   set active 1
   try {
-    if {$mode eq "sqlite"} {
+    if {$mode eq "sqlite" && (![info exists memdb($handle)] || !$memdb($handle))} {
       foreach {match filename schema} [regexp -all -inline -nocase -expanded {
         \mATTACH\s+(?:DATABASE\s+)?'([^']+)'\s+AS\M(?:\s+(\w+))?
       } $sql] {
