@@ -3040,6 +3040,9 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
       if( db->aDb[i].safety_level!=PAGER_SYNCHRONOUS_OFF
        && aMJNeeded[sqlite3PagerGetJournalMode(pPager)]
        && sqlite3PagerIsMemdb(pPager)==0
+#ifdef DOLTLITE_PROLLY
+       && !sqlite3BtreeIsDoltliteFormat(pBt)
+#endif
       ){
         assert( i!=1 );
         nTrans++;
@@ -3082,9 +3085,61 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   */
   if( 0==sqlite3Strlen30(sqlite3BtreeGetFilename(db->aDb[0].pBt))
    || nTrans<=1
+#ifdef DOLTLITE_PROLLY
+   || hasDoltliteWrite
+#endif
   ){
 #ifdef DOLTLITE_PROLLY
     if( needXcommit ) doltliteJoinStoreCommits(db);
+    if( hasDoltliteWrite || nFileWrite==0 ){
+      /* File-backed DoltLite btrees perform their fallible flush/CAS publish
+      ** in CommitPhaseTwo. Run DoltLite PhaseOne conflict checks and publish
+      ** file-backed DoltLite btrees before committing :memory:/temp/other
+      ** btrees so a SQLITE_BUSY or SQLITE_IOERR leaves them able to retry or
+      ** roll back atomically. */
+      if( needXcommit ){
+        for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
+          Btree *pBt = db->aDb[i].pBt;
+          if( sqlite3BtreeIsDoltliteFormat(pBt)
+           && sqlite3BtreeTxnState(pBt)>=SQLITE_TXN_WRITE ){
+            rc = sqlite3BtreeCommitPhaseOne(pBt, 0);
+          }
+        }
+      }
+      for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
+        Btree *pBt = db->aDb[i].pBt;
+        int txn = sqlite3BtreeTxnState(pBt);
+        if( txn!=SQLITE_TXN_NONE
+         && i!=1
+         && sqlite3BtreeIsDoltliteFormat(pBt)
+         && !sqlite3PagerIsMemdb(sqlite3BtreePager(pBt))
+        ){
+          assert( needXcommit || txn==SQLITE_TXN_READ );
+          rc = sqlite3BtreeCommitPhaseTwo(pBt, 0);
+        }
+      }
+      if( needXcommit ){
+        for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
+          Btree *pBt = db->aDb[i].pBt;
+          if( !sqlite3BtreeIsDoltliteFormat(pBt)
+           && sqlite3BtreeTxnState(pBt)>=SQLITE_TXN_WRITE ){
+            rc = sqlite3BtreeCommitPhaseOne(pBt, 0);
+          }
+        }
+      }
+      for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
+        Btree *pBt = db->aDb[i].pBt;
+        int txn = sqlite3BtreeTxnState(pBt);
+        if( txn!=SQLITE_TXN_NONE
+         && (i==1
+             || !sqlite3BtreeIsDoltliteFormat(pBt)
+             || sqlite3PagerIsMemdb(sqlite3BtreePager(pBt)))
+        ){
+          assert( needXcommit || txn==SQLITE_TXN_READ );
+          rc = sqlite3BtreeCommitPhaseTwo(pBt, 0);
+        }
+      }
+    }else{
 #endif
     if( needXcommit ){
       for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
@@ -3109,6 +3164,7 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
       }
     }
 #ifdef DOLTLITE_PROLLY
+    }
     if( needXcommit ) doltliteEndStoreCommits(db);
 #endif
     if( rc==SQLITE_OK ){

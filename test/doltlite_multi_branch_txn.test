@@ -765,4 +765,407 @@ do_test rebase-6096-start-attached-working {
   list $r_lin $r_int [db one {SELECT active_branch()}]
 } {{1 {branch 'dolt_rebase_feat' is attached in this connection}} {1 {branch 'dolt_rebase_feat' is attached in this connection}} feat}
 
+# -------------------------------------------------------------------------
+# #6093: Two stock SQLite files (DELETE journal mode) + attached DoltLite
+# branches under BEGIN IMMEDIATE. Writing only to DoltLite must NOT enter
+# the super-journal branch (no assert(zFile[0]!=0), joined publish runs,
+# CommitPhaseTwo errors are not swallowed). Writing only to the two stock
+# files with DoltLite attached must also skip DoltLite cleanly in the
+# super-journal loop.
+# -------------------------------------------------------------------------
+proc mb_make_stock_db {path tbl} {
+  forcedelete $path ${path}-journal ${path}-wal ${path}-shm
+  sqlite3 sdb "file:${path}?doltlite_engine=sqlite" -uri 1
+  sdb eval "PRAGMA journal_mode=DELETE; CREATE TABLE ${tbl}(id INTEGER PRIMARY KEY, v TEXT);"
+  sdb close
+}
+
+mb_reset
+db close
+file copy -force test.db mb-6093-base.db
+mb_make_stock_db mb-s1.db s1
+mb_make_stock_db mb-s2.db s2
+
+do_test multi-branch-6093-immediate-doltlite-joined {
+  forcedelete test.db
+  file copy -force mb-6093-base.db test.db
+  sqlite3 db mb-s1.db
+  db eval "ATTACH '[file normalize mb-s2.db]' AS s2"
+  db eval "ATTACH '[file normalize test.db]' AS d1"
+  db eval "ATTACH '[file normalize test.db]/feat' AS d2"
+  db eval {
+    BEGIN IMMEDIATE;
+    INSERT INTO d1.t VALUES(2,'d1');
+    INSERT INTO d2.t VALUES(3,'d2');
+    COMMIT;
+  }
+  db close
+  list [mb_disk main] [mb_disk feat]
+} {{1:base,2:d1 ok} {1:base,3:d2 ok}}
+
+do_test multi-branch-6093-immediate-stock-superjournal {
+  forcedelete test.db
+  file copy -force mb-6093-base.db test.db
+  mb_make_stock_db mb-s1.db s1
+  mb_make_stock_db mb-s2.db s2
+  sqlite3 db mb-s1.db
+  db eval "ATTACH '[file normalize mb-s2.db]' AS s2"
+  db eval "ATTACH '[file normalize test.db]' AS d1"
+  db eval "ATTACH '[file normalize test.db]/feat' AS d2"
+  db eval {
+    BEGIN IMMEDIATE;
+    INSERT INTO main.s1 VALUES(10,'one');
+    INSERT INTO s2.s2 VALUES(20,'two');
+    COMMIT;
+  }
+  set res [db eval {SELECT id, v FROM main.s1; SELECT id, v FROM s2.s2;}]
+  db close
+  lappend res [mb_disk main] [mb_disk feat]
+} {10 one 20 two {1:base ok} {1:base ok}}
+
+set armed6093 0
+set fault6093_mode ""
+proc mb_6093_fault {method filename args} {
+  if {$::armed6093 && [file tail $filename] eq "test.db"} {
+    if {$::fault6093_mode eq "ioerr" && ($method eq "xWrite" || $method eq "xSync")} {
+      incr ::calls6093
+      if {$::calls6093 == $::target6093} {
+        incr ::hits6093
+        return SQLITE_IOERR
+      }
+    } elseif {$::fault6093_mode eq "busy" && $method eq "xLock"} {
+      incr ::hits6093
+      return SQLITE_BUSY
+    }
+  }
+  return SQLITE_OK
+}
+testvfs mb6093vfs
+mb6093vfs filter {xWrite xSync xLock}
+mb6093vfs script mb_6093_fault
+
+do_test multi-branch-6093-ioerr-not-swallowed {
+  set failed 0
+  set fault6093_mode ioerr
+  for {set target6093 1} {$target6093 <= 50} {incr target6093} {
+    forcedelete test.db
+    file copy -force mb-6093-base.db test.db
+    mb_make_stock_db mb-s1.db s1
+    mb_make_stock_db mb-s2.db s2
+    sqlite3 db mb-s1.db -vfs mb6093vfs
+    db eval "ATTACH '[file normalize mb-s2.db]' AS s2"
+    db eval "ATTACH '[file normalize test.db]' AS d1"
+    db eval "ATTACH '[file normalize test.db]/feat' AS d2"
+    db eval {
+      BEGIN IMMEDIATE;
+      INSERT INTO d1.t VALUES(2,'d1');
+      INSERT INTO d2.t VALUES(3,'d2');
+    }
+    set calls6093 0
+    set hits6093 0
+    set armed6093 1
+    set res [catchsql COMMIT]
+    set armed6093 0
+    if {[lindex $res 0]} {
+      incr failed
+      if {![sqlite3_get_autocommit db]} {catchsql ROLLBACK}
+    }
+    db close
+    set st [list [mb_disk main] [mb_disk feat]]
+    if {![lindex $res 0]} {
+      # If COMMIT returned SQLITE_OK, both branches MUST have persisted.
+      if {$st ne {{1:base,2:d1 ok} {1:base,3:d2 ok}}} {
+        error "COMMIT returned OK at fault $target6093 but disk state was $st"
+      }
+    } else {
+      if {$st ne {{1:base ok} {1:base ok}} && $st ne {{1:base,2:d1 ok} {1:base,3:d2 ok}}} {
+        error "Non-atomic disk state at fault $target6093: $st"
+      }
+    }
+    if {$hits6093 == 0} break
+  }
+  expr {$failed > 0}
+} 1
+
+do_test multi-branch-6093-busy-not-swallowed {
+  forcedelete test.db
+  file copy -force mb-6093-base.db test.db
+  mb_make_stock_db mb-s1.db s1
+  mb_make_stock_db mb-s2.db s2
+  sqlite3 db mb-s1.db -vfs mb6093vfs
+  db eval "ATTACH '[file normalize mb-s2.db]' AS s2"
+  db eval "ATTACH '[file normalize test.db]' AS d1"
+  db eval {
+    BEGIN IMMEDIATE;
+    INSERT INTO d1.t VALUES(2,'d1');
+  }
+  set fault6093_mode busy
+  set hits6093 0
+  set armed6093 1
+  set res [catchsql COMMIT]
+  set armed6093 0
+  set auto [sqlite3_get_autocommit db]
+  catchsql ROLLBACK
+  db close
+  list [lindex $res 0] [lindex $res 1] $auto [expr {$hits6093 > 0}] [mb_disk main]
+} {1 {database is locked} 0 1 {1:base ok}}
+
+# -------------------------------------------------------------------------
+# #6094: Atomicity across :memory: main + TEMP + attached DoltLite aux when
+# aux fails with SQLITE_IOERR or SQLITE_BUSY in CommitPhaseTwo.
+# -------------------------------------------------------------------------
+do_test multi-branch-6094-ioerr-atomic-mem-temp {
+  set failed 0
+  set fault6093_mode ioerr
+  for {set target6093 1} {$target6093 <= 50} {incr target6093} {
+    forcedelete test.db
+    file copy -force mb-6093-base.db test.db
+    sqlite3 db :memory: -vfs mb6093vfs
+    db eval {
+      CREATE TABLE mt(id INTEGER PRIMARY KEY, v TEXT);
+      INSERT INTO mt VALUES(1,'mbase');
+      CREATE TEMP TABLE tt(id INTEGER PRIMARY KEY, v TEXT);
+      INSERT INTO tt VALUES(1,'tbase');
+    }
+    db eval "ATTACH '[file normalize test.db]' AS aux"
+    db eval {
+      BEGIN;
+      INSERT INTO main.mt VALUES(2,'mnew');
+      INSERT INTO temp.tt VALUES(2,'tnew');
+      INSERT INTO aux.t VALUES(2,'anew');
+    }
+    set calls6093 0
+    set hits6093 0
+    set armed6093 1
+    set res [catchsql COMMIT]
+    set armed6093 0
+    if {[lindex $res 0]} {
+      incr failed
+      if {![sqlite3_get_autocommit db]} {catchsql ROLLBACK}
+      set mstate [db eval {SELECT id||':'||v FROM main.mt ORDER BY id}]
+      set tstate [db eval {SELECT id||':'||v FROM temp.tt ORDER BY id}]
+      db close
+      set astate [mb_disk main]
+      if {$mstate ne "1:mbase" || $tstate ne "1:tbase"} {
+        error "IOERR at fault $target6093 leaked mem/temp: main=$mstate temp=$tstate aux=$astate"
+      }
+      if {$astate ne "1:base ok"} {
+        error "IOERR at fault $target6093 left unexpected aux state: $astate"
+      }
+    } else {
+      set mstate [db eval {SELECT id||':'||v FROM main.mt ORDER BY id}]
+      set tstate [db eval {SELECT id||':'||v FROM temp.tt ORDER BY id}]
+      db close
+      set astate [mb_disk main]
+      if {$mstate ne {1:mbase 2:mnew} || $tstate ne {1:tbase 2:tnew} || $astate ne {1:base,2:anew ok}} {
+        error "Successful commit at fault $target6093 incomplete: main=$mstate temp=$tstate aux=$astate"
+      }
+    }
+    if {$hits6093 == 0} break
+  }
+  expr {$failed > 0}
+} 1
+
+do_test multi-branch-6094-busy-rollback-and-retry {
+  # Part A: SQLITE_BUSY on COMMIT followed by ROLLBACK reverts main, temp, aux
+  forcedelete test.db
+  file copy -force mb-6093-base.db test.db
+  sqlite3 db :memory: -vfs mb6093vfs
+  db eval {
+    CREATE TABLE mt(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO mt VALUES(1,'mbase');
+    CREATE TEMP TABLE tt(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO tt VALUES(1,'tbase');
+  }
+  db eval "ATTACH '[file normalize test.db]' AS aux"
+  db eval {
+    BEGIN;
+    INSERT INTO main.mt VALUES(2,'mnew');
+    INSERT INTO temp.tt VALUES(2,'tnew');
+    INSERT INTO aux.t VALUES(2,'anew');
+  }
+  set fault6093_mode busy
+  set hits6093 0
+  set armed6093 1
+  set r1 [catchsql COMMIT]
+  set armed6093 0
+  set ac1 [sqlite3_get_autocommit db]
+  db eval ROLLBACK
+  set m1 [db eval {SELECT id||':'||v FROM main.mt ORDER BY id}]
+  set t1 [db eval {SELECT id||':'||v FROM temp.tt ORDER BY id}]
+  db close
+  set a1 [mb_disk main]
+
+  # Part B: SQLITE_BUSY on COMMIT followed by retry COMMIT persists all three
+  forcedelete test.db
+  file copy -force mb-6093-base.db test.db
+  sqlite3 db :memory: -vfs mb6093vfs
+  db eval {
+    CREATE TABLE mt(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO mt VALUES(1,'mbase');
+    CREATE TEMP TABLE tt(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO tt VALUES(1,'tbase');
+  }
+  db eval "ATTACH '[file normalize test.db]' AS aux"
+  db eval {
+    BEGIN;
+    INSERT INTO main.mt VALUES(2,'mnew');
+    INSERT INTO temp.tt VALUES(2,'tnew');
+    INSERT INTO aux.t VALUES(2,'anew');
+  }
+  set armed6093 1
+  set r2 [catchsql COMMIT]
+  set armed6093 0
+  set r2retry [catchsql COMMIT]
+  set m2 [db eval {SELECT id||':'||v FROM main.mt ORDER BY id}]
+  set t2 [db eval {SELECT id||':'||v FROM temp.tt ORDER BY id}]
+  db close
+  set a2 [mb_disk main]
+
+  list $r1 $ac1 $m1 $t1 $a1 $r2 $r2retry $m2 $t2 $a2
+} {{1 {database is locked}} 0 1:mbase 1:tbase {1:base ok} {1 {database is locked}} {0 {}} {1:mbase 2:mnew} {1:tbase 2:tnew} {1:base,2:anew ok}}
+
+do_test multi-branch-6094-busy-joined-and-stock-mem {
+  # Joined multi-branch aux (d1 + d2) + :memory: main + TEMP under SQLITE_BUSY:
+  # rollback reverts all four, and retry commits all four atomically.
+  forcedelete test.db
+  file copy -force mb-6093-base.db test.db
+  sqlite3 db "file::memory:?doltlite_engine=sqlite" -uri 1 -vfs mb6093vfs
+  db eval {
+    CREATE TABLE mt(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO mt VALUES(1,'mbase');
+    CREATE TEMP TABLE tt(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO tt VALUES(1,'tbase');
+  }
+  db eval "ATTACH '[file normalize test.db]' AS d1"
+  db eval "ATTACH '[file normalize test.db]/feat' AS d2"
+  db eval {
+    BEGIN;
+    INSERT INTO main.mt VALUES(2,'mnew');
+    INSERT INTO temp.tt VALUES(2,'tnew');
+    INSERT INTO d1.t VALUES(2,'d1new');
+    INSERT INTO d2.t VALUES(3,'d2new');
+  }
+  set fault6093_mode busy
+  set hits6093 0
+  set armed6093 1
+  set r1 [catchsql COMMIT]
+  set armed6093 0
+  db eval ROLLBACK
+  set m1 [db eval {SELECT id||':'||v FROM main.mt ORDER BY id}]
+  set t1 [db eval {SELECT id||':'||v FROM temp.tt ORDER BY id}]
+  db eval {
+    BEGIN;
+    INSERT INTO main.mt VALUES(2,'mnew');
+    INSERT INTO temp.tt VALUES(2,'tnew');
+    INSERT INTO d1.t VALUES(2,'d1new');
+    INSERT INTO d2.t VALUES(3,'d2new');
+  }
+  set armed6093 1
+  set r2 [catchsql COMMIT]
+  set armed6093 0
+  set r2ok [catchsql COMMIT]
+  set m2 [db eval {SELECT id||':'||v FROM main.mt ORDER BY id}]
+  set t2 [db eval {SELECT id||':'||v FROM temp.tt ORDER BY id}]
+  db close
+  list $r1 $m1 $t1 $r2 $r2ok $m2 $t2 [mb_disk main] [mb_disk feat]
+} {{1 {database is locked}} 1:mbase 1:tbase {1 {database is locked}} {0 {}} {1:mbase 2:mnew} {1:tbase 2:tnew} {1:base,2:d1new ok} {1:base,3:d2new ok}}
+
+mb6093vfs delete
+forcedelete mb-6093-base.db mb-s1.db mb-s1.db-journal mb-s2.db mb-s2.db-journal
+
+# -------------------------------------------------------------------------
+# #6095: btreeFindStoreOwner after DETACH of owner, unqualified ATTACH when
+# main is on a non-default branch, and branch-qualified duplicate ATTACH.
+# -------------------------------------------------------------------------
+proc mb_6095_setup {} {
+  catch {db close}
+  forcedelete test.db
+  sqlite3 db test.db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1,'base');
+    SELECT dolt_commit('-Am','init');
+    SELECT dolt_branch('b1');
+    SELECT dolt_branch('b2');
+    SELECT dolt_branch('b3');
+    SELECT dolt_branch('feat');
+  }
+  db close
+}
+
+mb_6095_setup
+do_test multi-branch-6095-detach-owner-shares-store {
+  sqlite3 db :memory:
+  set p [file normalize test.db]
+  db eval "ATTACH '$p/b1' AS d1"
+  db eval "ATTACH '$p/b2' AS d2"
+  db eval {DETACH d1}
+  # d2 holds orphaned store owner; d3 must share it for atomic multi-branch commit.
+  db eval "ATTACH '$p/b3' AS d3"
+  db eval {
+    BEGIN;
+    INSERT INTO d2.t VALUES(20,'b2');
+    INSERT INTO d3.t VALUES(30,'b3');
+    COMMIT;
+  }
+  # Duplicate branch attach after owner DETACH must still be rejected.
+  set dup [catchsql "ATTACH '$p/b2' AS d2b"]
+  # Peer writes to detached branch b1; re-attaching b1 must share store and see peer row.
+  sqlite3 peer "$p/b1"
+  peer eval {INSERT INTO t VALUES(10,'peer_b1')}
+  peer close
+  db eval "ATTACH '$p/b1' AS d1b"
+  set b1seen [db eval {SELECT group_concat(id||':'||v) FROM (SELECT * FROM d1b.t ORDER BY id)}]
+  db eval {
+    BEGIN;
+    INSERT INTO d1b.t VALUES(11,'local_b1');
+    INSERT INTO d2.t VALUES(21,'b2_again');
+    COMMIT;
+  }
+  db close
+  list $dup $b1seen [mb_disk b1] [mb_disk b2] [mb_disk b3]
+} {{1 {database is already attached}} 1:base,10:peer_b1 {1:base,10:peer_b1,11:local_b1 ok} {1:base,20:b2,21:b2_again ok} {1:base,30:b3 ok}}
+
+mb_6095_setup
+do_test multi-branch-6095-unqualified-attach-shares-store {
+  set p [file normalize test.db]
+  sqlite3 db "$p/feat"
+  # Unqualified ATTACH targets default branch ('main'), sharing feat's store.
+  db eval "ATTACH '$p' AS aux"
+  db eval {
+    BEGIN;
+    INSERT INTO main.t VALUES(2,'from_feat');
+    INSERT INTO aux.t VALUES(3,'from_main');
+    COMMIT;
+  }
+  set co [catchsql {SELECT dolt_checkout('main')}]
+  db close
+  list $co [mb_disk feat] [mb_disk main]
+} {{1 {branch 'main' is attached in this connection}} {1:base,2:from_feat ok} {1:base,3:from_main ok}}
+
+mb_6095_setup
+do_test multi-branch-6095-duplicate-branch-rejected {
+  set p [file normalize test.db]
+  sqlite3 db "$p/feat"
+  set r1 [catchsql "ATTACH '$p/feat' AS f2"]
+  # HEAD resolves to default branch ('main'), which is not open -> shares store.
+  set r2 [catchsql "ATTACH '$p/HEAD' AS h"]
+  set r3 [catchsql "ATTACH '$p/main' AS m2"]
+  set r4 [catchsql "ATTACH '$p/HEAD' AS h2"]
+  db eval {
+    BEGIN;
+    INSERT INTO main.t VALUES(2,'feat_h');
+    INSERT INTO h.t VALUES(3,'head_h');
+    COMMIT;
+  }
+  db close
+  sqlite3 db "$p"
+  set r5 [catchsql "ATTACH '$p/main' AS m3"]
+  set r6 [catchsql "ATTACH '$p/HEAD' AS h3"]
+  db close
+  list $r1 $r2 $r3 $r4 $r5 $r6 [mb_disk feat] [mb_disk main]
+} {{1 {database is already attached}} {0 {}} {1 {database is already attached}} {1 {database is already attached}} {1 {database is already attached}} {1 {database is already attached}} {1:base,2:feat_h ok} {1:base,3:head_h ok}}
+
+sqlite3 db test.db
 finish_test
