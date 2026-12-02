@@ -67,6 +67,7 @@ static int httpPrepareAuth(HttpRemote*, const char*, const char*);
 
 #define HTTP_RESP_MAX_BYTES ((i64)1024 * 1024 * 1024)
 #define HTTP_HEADER_MAX_BYTES ((i64)64 * 1024)
+#define HTTP_MAX_INTERIM_RESPONSES 8
 #define HTTP_UPLOAD_BATCH_MAX ((i64)32 * 1024 * 1024)
 #define HTTP_TIMEOUT_MS 30000
 #define HTTP_BUSY_RETRY_MAX 20
@@ -291,6 +292,7 @@ char *doltliteHttpFormatHostHeader(const char *zHost, int port, int useTls){
 #define httpConnRead(C,B,N) doltliteConnRead((C),(B),(N))
 #define httpConnSetTimeout(C,M,I) doltliteConnSetIdleTimeout((C),(M),(I))
 #define httpConnTimeoutRemaining(C) doltliteConnTimeoutRemaining((C))
+#define httpConnIsStale(C) doltliteConnIsStale((C))
 #define httpConnClose(C) doltliteConnClose((C))
 #else
 struct HttpConn {
@@ -401,6 +403,10 @@ static int httpConnTimeoutRemaining(HttpConn *pConn){
   return remaining>0x7fffffff ? 0x7fffffff : (int)remaining;
 }
 
+static int httpConnIsStale(HttpConn *pConn){
+  return !pConn || doltliteSocketPollIdle(pConn->fd, 0);
+}
+
 static void httpConnClose(HttpConn *pConn){
   if( pConn ){
     doltliteCloseSocket(pConn->fd);
@@ -414,6 +420,7 @@ struct HttpResponseInfo {
   int status;
   int bodyStart;
   int contentLength;
+  int chunked;
   int closeConnection;
 };
 
@@ -450,6 +457,7 @@ static int httpParseResponseHeaders(
   int i = 0;
   int seenContentLength = 0;
   int seenTransferEncoding = 0;
+  int isHttp11 = 0;
   int statusStart;
   int statusEnd;
   int versionEnd;
@@ -462,7 +470,9 @@ static int httpParseResponseHeaders(
   while( i<nRaw && pRaw[i]!=' ' && pRaw[i]!='\r' && pRaw[i]!='\n' ) i++;
   if( i>=nRaw || pRaw[i]!=' ' ) return SQLITE_PROTOCOL;
   versionEnd = i;
-  if( versionEnd!=8 || memcmp(pRaw, "HTTP/1.1", 8)!=0 ){
+  if( versionEnd==8 && memcmp(pRaw, "HTTP/1.1", 8)==0 ){
+    isHttp11 = 1;
+  }else{
     pInfo->closeConnection = 1;
   }
   statusStart = ++i;
@@ -526,7 +536,13 @@ static int httpParseResponseHeaders(
       pInfo->contentLength = (int)value;
     }else if( httpHeaderNameEquals(
                  pRaw+lineStart, colon-lineStart, "Transfer-Encoding") ){
+      if( seenTransferEncoding ) return SQLITE_PROTOCOL;
       seenTransferEncoding = 1;
+      if( valueEnd-valueStart!=7
+       || sqlite3_strnicmp((const char*)pRaw+valueStart, "chunked", 7)!=0 ){
+        return SQLITE_PROTOCOL;
+      }
+      pInfo->chunked = 1;
     }else if( httpHeaderNameEquals(
                  pRaw+lineStart, colon-lineStart, "Connection")
            && httpHeaderValueHasToken(
@@ -535,60 +551,302 @@ static int httpParseResponseHeaders(
     }
   }
 
-  if( pInfo->bodyStart<0 || seenTransferEncoding ) return SQLITE_PROTOCOL;
-  if( pInfo->contentLength<0
-   && ((pInfo->status>=100 && pInfo->status<200)
-       || pInfo->status==204 || pInfo->status==304) ){
+  if( pInfo->bodyStart<0 ) return SQLITE_PROTOCOL;
+  if( seenTransferEncoding ){
+    if( seenContentLength || !isHttp11 ) return SQLITE_PROTOCOL;
+  }
+  if( (pInfo->status>=100 && pInfo->status<200) || pInfo->status==204 ){
+    if( seenTransferEncoding || pInfo->contentLength>0 ){
+      return SQLITE_PROTOCOL;
+    }
     pInfo->contentLength = 0;
+    if( pInfo->status==101 ) pInfo->closeConnection = 1;
+  }else if( pInfo->status==304 ){
+    pInfo->contentLength = 0;
+    pInfo->chunked = 0;
   }
   return SQLITE_OK;
 }
 
+typedef enum HttpChunkedState HttpChunkedState;
+enum HttpChunkedState {
+  HTTP_CHUNK_SIZE_HEX = 0,
+  HTTP_CHUNK_SIZE_BWS,
+  HTTP_CHUNK_EXT,
+  HTTP_CHUNK_SIZE_LF,
+  HTTP_CHUNK_DATA,
+  HTTP_CHUNK_DATA_CR,
+  HTTP_CHUNK_DATA_LF,
+  HTTP_CHUNK_TRAILER_LINE,
+  HTTP_CHUNK_TRAILER_LF,
+  HTTP_CHUNK_DONE
+};
+
+typedef struct HttpChunkedParser HttpChunkedParser;
+struct HttpChunkedParser {
+  HttpChunkedState state;
+  uint64_t chunkSize;
+  i64 chunkRemain;
+  i64 totalBody;
+  i64 lineBytes;
+  i64 trailerBytes;
+  int hasHexDigit;
+  int trailerLineLen;
+  int trailerHasColon;
+};
+
+static void httpChunkedInit(HttpChunkedParser *p){
+  memset(p, 0, sizeof(*p));
+  p->state = HTTP_CHUNK_SIZE_HEX;
+}
+
+static int httpHexDigit(u8 c){
+  if( c>='0' && c<='9' ) return (int)(c - '0');
+  if( c>='a' && c<='f' ) return 10 + (int)(c - 'a');
+  if( c>='A' && c<='F' ) return 10 + (int)(c - 'A');
+  return -1;
+}
+
+static int httpChunkedAppend(
+  u8 **ppOut,
+  i64 *pnOut,
+  i64 *pnAlloc,
+  const u8 *pData,
+  i64 nData
+){
+  if( nData<=0 ) return SQLITE_OK;
+  if( *pnOut + nData > HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
+  if( *pnOut + nData > *pnAlloc ){
+    i64 nNew = *pnAlloc ? *pnAlloc : 4096;
+    u8 *pNew;
+    while( nNew < *pnOut + nData ){
+      if( nNew >= HTTP_RESP_MAX_BYTES / 2 ){
+        nNew = HTTP_RESP_MAX_BYTES;
+        break;
+      }
+      nNew *= 2;
+    }
+    if( nNew < *pnOut + nData ) nNew = *pnOut + nData;
+    pNew = sqlite3_realloc64(*ppOut, (sqlite3_uint64)nNew);
+    if( !pNew ) return SQLITE_NOMEM;
+    *ppOut = pNew;
+    *pnAlloc = nNew;
+  }
+  memcpy(*ppOut + *pnOut, pData, (size_t)nData);
+  *pnOut += nData;
+  return SQLITE_OK;
+}
+
+static int httpChunkedFeed(
+  HttpChunkedParser *p,
+  const u8 *pIn,
+  int nIn,
+  u8 **ppOut,
+  i64 *pnOut,
+  i64 *pnAlloc
+){
+  int i = 0;
+  if( nIn<0 ) return SQLITE_PROTOCOL;
+  while( i<nIn ){
+    u8 c = pIn[i];
+    switch( p->state ){
+      case HTTP_CHUNK_SIZE_HEX: {
+        int d = httpHexDigit(c);
+        p->lineBytes++;
+        if( p->lineBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+        if( d>=0 ){
+          uint64_t maxChunk = (uint64_t)(HTTP_RESP_MAX_BYTES - p->totalBody);
+          if( (uint64_t)d > maxChunk
+           || p->chunkSize > (maxChunk - (uint64_t)d) / 16 ){
+            return SQLITE_TOOBIG;
+          }
+          p->chunkSize = p->chunkSize * 16 + (uint64_t)d;
+          p->hasHexDigit = 1;
+        }else if( c=='\r' ){
+          if( !p->hasHexDigit ) return SQLITE_PROTOCOL;
+          p->state = HTTP_CHUNK_SIZE_LF;
+        }else if( c==';' ){
+          if( !p->hasHexDigit ) return SQLITE_PROTOCOL;
+          p->state = HTTP_CHUNK_EXT;
+        }else if( c==' ' || c=='\t' ){
+          if( !p->hasHexDigit ) return SQLITE_PROTOCOL;
+          p->state = HTTP_CHUNK_SIZE_BWS;
+        }else{
+          return SQLITE_PROTOCOL;
+        }
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_SIZE_BWS: {
+        p->lineBytes++;
+        if( p->lineBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+        if( c==' ' || c=='\t' ){
+          /* continue skipping BWS before ';' */
+        }else if( c==';' ){
+          p->state = HTTP_CHUNK_EXT;
+        }else{
+          return SQLITE_PROTOCOL;
+        }
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_EXT: {
+        p->lineBytes++;
+        if( p->lineBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+        if( c=='\r' ){
+          p->state = HTTP_CHUNK_SIZE_LF;
+        }else if( c=='\n' ){
+          return SQLITE_PROTOCOL;
+        }
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_SIZE_LF: {
+        p->lineBytes++;
+        if( p->lineBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+        if( c!='\n' ) return SQLITE_PROTOCOL;
+        if( p->chunkSize==0 ){
+          p->trailerBytes = 0;
+          p->trailerLineLen = 0;
+          p->trailerHasColon = 0;
+          p->state = HTTP_CHUNK_TRAILER_LINE;
+        }else{
+          p->chunkRemain = (i64)p->chunkSize;
+          p->state = HTTP_CHUNK_DATA;
+        }
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_DATA: {
+        i64 nAvail = (i64)(nIn - i);
+        i64 nTake = nAvail < p->chunkRemain ? nAvail : p->chunkRemain;
+        int rc = httpChunkedAppend(ppOut, pnOut, pnAlloc, pIn + i, nTake);
+        if( rc!=SQLITE_OK ) return rc;
+        p->totalBody += nTake;
+        p->chunkRemain -= nTake;
+        i += (int)nTake;
+        if( p->chunkRemain==0 ) p->state = HTTP_CHUNK_DATA_CR;
+        break;
+      }
+      case HTTP_CHUNK_DATA_CR: {
+        if( c!='\r' ) return SQLITE_PROTOCOL;
+        p->state = HTTP_CHUNK_DATA_LF;
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_DATA_LF: {
+        if( c!='\n' ) return SQLITE_PROTOCOL;
+        p->chunkSize = 0;
+        p->hasHexDigit = 0;
+        p->lineBytes = 0;
+        p->state = HTTP_CHUNK_SIZE_HEX;
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_TRAILER_LINE: {
+        p->trailerBytes++;
+        if( p->trailerBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+        if( c=='\r' ){
+          p->state = HTTP_CHUNK_TRAILER_LF;
+        }else if( c=='\n' ){
+          return SQLITE_PROTOCOL;
+        }else{
+          if( c==':' && p->trailerLineLen>0 ) p->trailerHasColon = 1;
+          p->trailerLineLen++;
+        }
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_TRAILER_LF: {
+        p->trailerBytes++;
+        if( p->trailerBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+        if( c!='\n' ) return SQLITE_PROTOCOL;
+        if( p->trailerLineLen==0 ){
+          p->state = HTTP_CHUNK_DONE;
+        }else{
+          if( !p->trailerHasColon ) return SQLITE_PROTOCOL;
+          p->trailerLineLen = 0;
+          p->trailerHasColon = 0;
+          p->state = HTTP_CHUNK_TRAILER_LINE;
+        }
+        i++;
+        break;
+      }
+      case HTTP_CHUNK_DONE: {
+        return SQLITE_PROTOCOL;
+      }
+    }
+  }
+  return SQLITE_OK;
+}
+
+#if !defined(__EMSCRIPTEN__)
 static int readHttpResponse(
   HttpConn *conn,
-  u8 **ppOut,
-  int *pnOut,
+  int *pStatus,
+  u8 **ppBody,
+  int *pnBody,
   int *pCloseConnection,
-  int *pTransportError
+  int *pTransportError,
+  int *pReceivedBytes
 ){
   i64 nAlloc = 4096;
   i64 nUsed = 0;
   i64 nTarget = -1;
   i64 nMax = HTTP_HEADER_MAX_BYTES + HTTP_RESP_MAX_BYTES;
   HttpResponseInfo info;
+  HttpChunkedParser chunked;
+  u8 *pChunkOut = 0;
+  i64 nChunkOut = 0;
+  i64 nChunkOutAlloc = 0;
   int headersParsed = 0;
+  int nInterim = 0;
   int rc = SQLITE_OK;
-  u8 *pBuf = sqlite3_malloc64(nAlloc);
+  u8 *pBuf = sqlite3_malloc64((sqlite3_uint64)nAlloc);
 
-  *ppOut = 0;
-  *pnOut = 0;
+  memset(&info, 0, sizeof(info));
+  *pStatus = 0;
+  *ppBody = 0;
+  *pnBody = 0;
   *pCloseConnection = 0;
   *pTransportError = 0;
+  if( pReceivedBytes ) *pReceivedBytes = 0;
   if( !pBuf ) return SQLITE_NOMEM;
 
   for(;;){
     int n;
     int nRead;
-    if( nTarget>=0 && nUsed==nTarget ) break;
-    if( nUsed==nAlloc ){
-      u8 *pNew;
-      i64 nNew = nAlloc * 2;
-      if( nNew>nMax ) nNew = nMax;
-      if( nNew<=nAlloc ){
-        rc = SQLITE_TOOBIG;
+    if( headersParsed ){
+      if( info.chunked ){
+        if( chunked.state==HTTP_CHUNK_DONE ) break;
+      }else if( nTarget>=0 && nUsed==nTarget ){
         break;
       }
-      pNew = sqlite3_realloc64(pBuf, nNew);
-      if( !pNew ){
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      pBuf = pNew;
-      nAlloc = nNew;
     }
-    nRead = (int)(nAlloc - nUsed);
-    if( nTarget>=0 && nTarget-nUsed<nRead ) nRead = (int)(nTarget-nUsed);
-    n = httpConnRead(conn, pBuf+nUsed, nRead);
+    if( headersParsed && info.chunked ){
+      nRead = (int)nAlloc;
+      n = httpConnRead(conn, pBuf, nRead);
+    }else{
+      if( nUsed==nAlloc ){
+        u8 *pNew;
+        i64 nNew = nAlloc * 2;
+        if( nNew>nMax ) nNew = nMax;
+        if( nNew<=nAlloc ){
+          rc = SQLITE_TOOBIG;
+          break;
+        }
+        pNew = sqlite3_realloc64(pBuf, (sqlite3_uint64)nNew);
+        if( !pNew ){
+          rc = SQLITE_NOMEM;
+          break;
+        }
+        pBuf = pNew;
+        nAlloc = nNew;
+      }
+      nRead = (int)(nAlloc - nUsed);
+      if( nTarget>=0 && nTarget-nUsed<nRead ) nRead = (int)(nTarget-nUsed);
+      n = httpConnRead(conn, pBuf+nUsed, nRead);
+    }
     if( n<0 ){
       *pTransportError = 1;
       rc = SQLITE_IOERR;
@@ -596,58 +854,135 @@ static int readHttpResponse(
     }
     if( n==0 ){
       *pCloseConnection = 1;
-      if( !headersParsed || (nTarget>=0 && nUsed!=nTarget) ){
+      if( !headersParsed ){
+        *pTransportError = 1;
+        rc = SQLITE_PROTOCOL;
+      }else if( info.chunked ){
+        if( chunked.state!=HTTP_CHUNK_DONE ){
+          *pTransportError = 1;
+          rc = SQLITE_PROTOCOL;
+        }
+      }else if( nTarget>=0 && nUsed!=nTarget ){
         *pTransportError = 1;
         rc = SQLITE_PROTOCOL;
       }
       break;
     }
-    nUsed += n;
+    if( pReceivedBytes ) *pReceivedBytes = 1;
 
+    if( headersParsed && info.chunked ){
+      rc = httpChunkedFeed(&chunked, pBuf, n,
+                           &pChunkOut, &nChunkOut, &nChunkOutAlloc);
+      if( rc!=SQLITE_OK ) break;
+      continue;
+    }
+
+    nUsed += n;
     if( !headersParsed ){
-      int i;
-      for(i=0; i+3<nUsed; i++){
-        if( pBuf[i]=='\r' && pBuf[i+1]=='\n'
-         && pBuf[i+2]=='\r' && pBuf[i+3]=='\n' ){
-          rc = httpParseResponseHeaders(pBuf, (int)nUsed, &info);
-          if( rc!=SQLITE_OK ) break;
-          headersParsed = 1;
-          *pCloseConnection = info.closeConnection;
-          if( info.contentLength>=0 ){
-            nTarget = (i64)info.bodyStart + info.contentLength;
-            if( nTarget>nMax ) rc = SQLITE_TOOBIG;
-            if( nUsed>nTarget ) rc = SQLITE_PROTOCOL;
+      while( !headersParsed ){
+        int i;
+        int found = 0;
+        for(i=0; i+3<nUsed; i++){
+          if( pBuf[i]=='\r' && pBuf[i+1]=='\n'
+           && pBuf[i+2]=='\r' && pBuf[i+3]=='\n' ){
+            int hdrEnd = i + 4;
+            found = 1;
+            if( hdrEnd > HTTP_HEADER_MAX_BYTES ){
+              rc = SQLITE_TOOBIG;
+              break;
+            }
+            rc = httpParseResponseHeaders(pBuf, hdrEnd, &info);
+            if( rc!=SQLITE_OK ) break;
+            if( info.status>=100 && info.status<200 && info.status!=101 ){
+              nInterim++;
+              if( nInterim > HTTP_MAX_INTERIM_RESPONSES ){
+                rc = SQLITE_PROTOCOL;
+                break;
+              }
+              nUsed -= info.bodyStart;
+              if( nUsed>0 ){
+                memmove(pBuf, pBuf + info.bodyStart, (size_t)nUsed);
+              }
+              break;
+            }
+            headersParsed = 1;
+            *pCloseConnection = info.closeConnection;
+            if( info.chunked ){
+              httpChunkedInit(&chunked);
+              if( nUsed > info.bodyStart ){
+                rc = httpChunkedFeed(&chunked,
+                                     pBuf + info.bodyStart,
+                                     (int)(nUsed - info.bodyStart),
+                                     &pChunkOut, &nChunkOut, &nChunkOutAlloc);
+              }
+              nUsed = 0;
+            }else if( info.contentLength>=0 ){
+              nTarget = (i64)info.bodyStart + info.contentLength;
+              if( nTarget>nMax ) rc = SQLITE_TOOBIG;
+              else if( nUsed>nTarget ) rc = SQLITE_PROTOCOL;
+            }else if( nUsed - info.bodyStart > HTTP_RESP_MAX_BYTES ){
+              rc = SQLITE_TOOBIG;
+            }
+            break;
           }
+        }
+        if( rc!=SQLITE_OK ) break;
+        if( !found ){
+          if( nUsed>=HTTP_HEADER_MAX_BYTES ) rc = SQLITE_TOOBIG;
           break;
         }
       }
       if( rc!=SQLITE_OK ) break;
-      if( !headersParsed && nUsed>=HTTP_HEADER_MAX_BYTES ){
-        rc = SQLITE_TOOBIG;
-        break;
-      }
+    }else if( nTarget<0 && nUsed - info.bodyStart > HTTP_RESP_MAX_BYTES ){
+      rc = SQLITE_TOOBIG;
+      break;
     }
   }
 
   if( rc==SQLITE_OK && !headersParsed ) rc = SQLITE_PROTOCOL;
-  if( rc==SQLITE_OK && info.contentLength<0 ) *pCloseConnection = 1;
-  if( rc==SQLITE_OK ){
-    u8 *pNew;
-    if( nUsed==nAlloc ){
-      pNew = sqlite3_realloc64(pBuf, nUsed+1);
-      if( !pNew ) rc = SQLITE_NOMEM;
-      else pBuf = pNew;
-    }
+  if( rc==SQLITE_OK && info.chunked && chunked.state!=HTTP_CHUNK_DONE ){
+    rc = SQLITE_PROTOCOL;
+  }
+  if( rc==SQLITE_OK && !info.chunked && info.contentLength<0 ){
+    *pCloseConnection = 1;
   }
   if( rc!=SQLITE_OK ){
     sqlite3_free(pBuf);
+    sqlite3_free(pChunkOut);
     return rc;
   }
-  pBuf[nUsed] = 0;
-  *ppOut = pBuf;
-  *pnOut = (int)nUsed;
+  *pStatus = info.status;
+  if( info.chunked ){
+    sqlite3_free(pBuf);
+    if( nChunkOut>0 ){
+      *ppBody = pChunkOut;
+      *pnBody = (int)nChunkOut;
+    }else{
+      sqlite3_free(pChunkOut);
+    }
+    return SQLITE_OK;
+  }
+  {
+    i64 nBody = nUsed - info.bodyStart;
+    if( info.contentLength>=0 && nBody!=info.contentLength ){
+      sqlite3_free(pBuf);
+      return SQLITE_PROTOCOL;
+    }
+    if( nBody>0 ){
+      u8 *pOut = sqlite3_malloc64((sqlite3_uint64)nBody);
+      if( !pOut ){
+        sqlite3_free(pBuf);
+        return SQLITE_NOMEM;
+      }
+      memcpy(pOut, pBuf + info.bodyStart, (size_t)nBody);
+      *ppBody = pOut;
+      *pnBody = (int)nBody;
+    }
+  }
+  sqlite3_free(pBuf);
   return SQLITE_OK;
 }
+#endif
 
 static int httpParseResponse(
   const u8 *pRaw,
@@ -657,6 +992,9 @@ static int httpParseResponse(
   int *pnResp
 ){
   HttpResponseInfo info;
+  const u8 *pCur = pRaw;
+  int nCur = nRaw;
+  int nInterim = 0;
   int rc;
   int nAvail;
   int nCopy;
@@ -665,18 +1003,50 @@ static int httpParseResponse(
   *ppResp = 0;
   *pnResp = 0;
 
-  rc = httpParseResponseHeaders(pRaw, nRaw, &info);
-  if( rc!=SQLITE_OK ) return rc;
-  nAvail = nRaw - info.bodyStart;
+  for(;;){
+    rc = httpParseResponseHeaders(pCur, nCur, &info);
+    if( rc!=SQLITE_OK ) return rc;
+    if( info.status>=100 && info.status<200 && info.status!=101 ){
+      nInterim++;
+      if( nInterim > HTTP_MAX_INTERIM_RESPONSES ) return SQLITE_PROTOCOL;
+      pCur += info.bodyStart;
+      nCur -= info.bodyStart;
+      continue;
+    }
+    break;
+  }
+  nAvail = nCur - info.bodyStart;
+  if( info.chunked ){
+    HttpChunkedParser chunked;
+    u8 *pOut = 0;
+    i64 nOut = 0;
+    i64 nOutAlloc = 0;
+    httpChunkedInit(&chunked);
+    rc = httpChunkedFeed(&chunked, pCur + info.bodyStart, nAvail,
+                         &pOut, &nOut, &nOutAlloc);
+    if( rc!=SQLITE_OK || chunked.state!=HTTP_CHUNK_DONE ){
+      sqlite3_free(pOut);
+      return rc!=SQLITE_OK ? rc : SQLITE_PROTOCOL;
+    }
+    *pStatus = info.status;
+    if( nOut>0 ){
+      *ppResp = pOut;
+      *pnResp = (int)nOut;
+    }else{
+      sqlite3_free(pOut);
+    }
+    return SQLITE_OK;
+  }
   nCopy = info.contentLength>=0 ? info.contentLength : nAvail;
   if( info.contentLength>=0 && info.contentLength!=nAvail ){
     return SQLITE_PROTOCOL;
   }
+  if( nCopy > HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
   *pStatus = info.status;
   if( nCopy>0 ){
     *ppResp = sqlite3_malloc(nCopy);
     if( !*ppResp ) return SQLITE_NOMEM;
-    memcpy(*ppResp, pRaw + info.bodyStart, nCopy);
+    memcpy(*ppResp, pCur + info.bodyStart, (size_t)nCopy);
     *pnResp = nCopy;
   }
 
@@ -955,10 +1325,14 @@ static int httpRetryTimeout(HttpRemote *p, i64 deadlineMs){
 static int httpRequestMayRetry(const char *zMethod, const char *zPath){
   int nPath = (int)strlen(zPath);
   if( sqlite3_stricmp(zMethod, "GET")==0 ) return 1;
+  if( sqlite3_stricmp(zMethod, "PUT")==0 ){
+    return nPath>=8 && strcmp(zPath+nPath-8, "/refs-if")==0;
+  }
   if( sqlite3_stricmp(zMethod, "POST")!=0 ) return 0;
   return (nPath>=11 && strcmp(zPath+nPath-11, "/get-chunks")==0)
       || (nPath>=11 && strcmp(zPath+nPath-11, "/has-chunks")==0)
-      || (nPath>=7 && strcmp(zPath+nPath-7, "/chunks")==0);
+      || (nPath>=7 && strcmp(zPath+nPath-7, "/chunks")==0)
+      || (nPath>=7 && strcmp(zPath+nPath-7, "/commit")==0);
 }
 
 static int httpRequestOnce(
@@ -969,14 +1343,16 @@ static int httpRequestOnce(
   int *pStatus,
   u8 **ppResp, int *pnResp,
   i64 retryDeadlineMs,
-  int *pTransportError
+  int *pTransportError,
+  int *pReusedConn,
+  int *pReceivedBytes
 ){
   char *zAuth = 0;
   char *zHost = 0;
   char *zHdr;
-  u8 *pRaw = 0;
-  int nRaw = 0;
   int closeConnection = 0;
+  int reusedConn = 0;
+  int receivedBytes = 0;
   i64 connectStart;
   int timeoutMs = httpRetryTimeout(p, retryDeadlineMs);
   int rc = SQLITE_ERROR;
@@ -985,12 +1361,19 @@ static int httpRequestOnce(
   *ppResp = 0;
   *pnResp = 0;
   *pTransportError = 0;
+  if( pReusedConn ) *pReusedConn = 0;
+  if( pReceivedBytes ) *pReceivedBytes = 0;
   if( !timeoutMs ){
     httpDisconnect(p);
     return httpTimeout(p, "request");
   }
 
-  if( !p->pConn ){
+  if( p->pConn && httpConnIsStale(p->pConn) ){
+    httpDisconnect(p);
+  }
+  if( p->pConn ){
+    reusedConn = 1;
+  }else{
     connectStart = doltliteMonotonicMs();
     p->pConn = httpConnOpen(p->zHost, p->port, p->useTls, timeoutMs);
     if( !p->pConn ){
@@ -999,6 +1382,7 @@ static int httpRequestOnce(
       return SQLITE_ERROR;
     }
   }
+  if( pReusedConn ) *pReusedConn = reusedConn;
   timeoutMs = httpRetryTimeout(p, retryDeadlineMs);
   if( !timeoutMs ){
     httpDisconnect(p);
@@ -1078,8 +1462,9 @@ static int httpRequestOnce(
       return httpConnectionLost(p, pTransportError, "response");
     }
   }
-  rc = readHttpResponse(p->pConn, &pRaw, &nRaw, &closeConnection,
-                        pTransportError);
+  rc = readHttpResponse(p->pConn, pStatus, ppResp, pnResp, &closeConnection,
+                        pTransportError, &receivedBytes);
+  if( pReceivedBytes ) *pReceivedBytes = receivedBytes;
   if( rc != SQLITE_OK ){
     if( *pTransportError && (rc==SQLITE_IOERR || rc==SQLITE_PROTOCOL) ){
       return httpConnectionLost(p, pTransportError, "response");
@@ -1088,10 +1473,7 @@ static int httpRequestOnce(
     return rc;
   }
   if( closeConnection ) httpDisconnect(p);
-  rc = httpParseResponse(pRaw, nRaw, pStatus, ppResp, pnResp);
-  sqlite3_free(pRaw);
-  if( rc!=SQLITE_OK ) httpDisconnect(p);
-  return rc;
+  return SQLITE_OK;
 }
 
 static int httpRequest(
@@ -1103,6 +1485,8 @@ static int httpRequest(
   u8 **ppResp, int *pnResp
 ){
   int transportError = 0;
+  int reusedConn = 0;
+  int receivedBytes = 0;
   int rc;
 
   httpClearLastError(p);
@@ -1113,16 +1497,16 @@ static int httpRequest(
   if( rc!=SQLITE_OK ) return rc;
   rc = httpRequestOnce(p, zMethod, zPath, pBody, nBody,
                        pStatus, ppResp, pnResp, 0,
-                       &transportError);
+                       &transportError, &reusedConn, &receivedBytes);
   if( rc!=SQLITE_OK && transportError
-   && httpRequestMayRetry(zMethod, zPath) ){
+   && (httpRequestMayRetry(zMethod, zPath) || (reusedConn && !receivedBytes)) ){
     int nPath = (int)strlen(zPath);
     i64 deadline = sqlite3_stricmp(zMethod, "POST")==0
         && nPath>=7 && strcmp(zPath+nPath-7, "/chunks")==0 ? 0 : p->retryDeadlineMs;
     httpClearLastError(p);
     rc = httpRequestOnce(p, zMethod, zPath, pBody, nBody,
                          pStatus, ppResp, pnResp, deadline,
-                         &transportError);
+                         &transportError, 0, 0);
   }
   return rc;
 }
@@ -1578,23 +1962,23 @@ static int httpCommit(DoltliteRemote *pRemote){
   if( rc!=SQLITE_OK ) return rc;
 
   {
-    pResp = 0; nResp = 0; status = 0;
+    int nBusy = 0;
     zPath = buildPath(p, "/commit");
     if( !zPath ) return SQLITE_NOMEM;
-
-    rc = httpRequest(p, "POST", zPath,
-                     0, 0, &status, &pResp, &nResp);
+    do {
+      sqlite3_free(pResp);
+      pResp = 0;
+      nResp = 0;
+      status = 0;
+      rc = httpRequest(p, "POST", zPath,
+                       0, 0, &status, &pResp, &nResp);
+      if( rc==SQLITE_OK && status!=200 && status!=204 ){
+        rc = httpMapError(p, status, pResp, nResp);
+      }
+    }while( rc==SQLITE_BUSY && httpBusyRetry(nBusy++) );
     sqlite3_free(zPath);
-    if( rc != SQLITE_OK ){
-      sqlite3_free(pResp);
-      return rc;
-    }
-    if( status != 200 && status != 204 ){
-      rc = httpMapError(p, status, pResp, nResp);
-      sqlite3_free(pResp);
-      return rc;
-    }
     sqlite3_free(pResp);
+    if( rc != SQLITE_OK ) return rc;
   }
 
   sqlite3_free(p->pUploadBuf);

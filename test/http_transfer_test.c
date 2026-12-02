@@ -1,6 +1,7 @@
 #include "sqlite3.h"
 #include "doltlite_remote.h"
 #include "doltlite_tls.h"
+#include "doltlite_net.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <errno.h>
 
 static int failures;
@@ -19,7 +21,11 @@ static void check(const char *name, int ok){
 
 enum {
   SLOW_READ, STALL_READ, SLOW_UPLOAD, STALL_UPLOAD, STALE_UPLOAD, DROP_UPLOAD, DROP_ACK,
-  DROP_ALWAYS, DROP_REFS, DROP_REFS_IF, DROP_COMMIT, REJECT_UPLOAD
+  DROP_ALWAYS, DROP_REFS, DROP_REFS_IF, DROP_COMMIT, REJECT_UPLOAD,
+  RETRY_REFS_IF, RETRY_COMMIT, STALE_REFS, STALE_REFS_IF, STALE_COMMIT,
+  STALE_REFS_RACE, BUSY_COMMIT, INTERIM_100_SPLIT, INTERIM_COALESCED,
+  INTERIM_TOO_MANY, STATUS_304_CL, CHUNKED_KEEPALIVE, CHUNKED_1BYTE,
+  CHUNKED_PREMATURE_EOF
 };
 typedef struct TransferServer TransferServer;
 struct TransferServer {
@@ -106,10 +112,18 @@ static void handle(TransferServer *s, DoltliteConn *c){
       if( strcmp(method, "PUT")==0 ){
         s->refs++;
         if( s->mode==DROP_REFS || s->mode==DROP_REFS_IF ) return;
+        if( s->mode==RETRY_REFS_IF && s->refs==1 ) return;
+        if( s->mode==STALE_REFS_RACE && s->refs==1 ) return;
         if( reply(c, 200, 0, 0) ) return;
       }else if( strcmp(path, "/repo.db/commit")==0 ){
         s->commits++;
         if( s->mode==DROP_COMMIT ) return;
+        if( s->mode==RETRY_COMMIT && s->commits==1 ) return;
+        if( s->mode==BUSY_COMMIT && s->commits<=2 ){
+          const char *busy = "{\"code\":\"busy\",\"sqlite\":5,\"message\":\"database is locked\"}";
+          if( reply(c, 503, busy, (int)strlen(busy)) ) return;
+          continue;
+        }
         if( reply(c, 200, 0, 0) ) return;
       }else if( strcmp(path, "/repo.db/refs")==0 ){
         s->reads++;
@@ -125,8 +139,68 @@ static void handle(TransferServer *s, DoltliteConn *c){
             sqlite3_sleep(150);
             if( doltliteConnWriteAll(c, "x", 1) ) return;
           }
+        }else if( s->mode==INTERIM_100_SPLIT ){
+          const char *interim = "HTTP/1.1 100 Continue\r\n\r\n";
+          const char *payload = s->reads==1 ? "abcd" : "efgh";
+          if( doltliteConnWriteAll(c, interim, (int)strlen(interim)) ) return;
+          sqlite3_sleep(20);
+          if( reply(c, 200, payload, 4) ) return;
+        }else if( s->mode==INTERIM_COALESCED ){
+          const char *msg = s->reads==1
+              ? "HTTP/1.1 100 Continue\r\n\r\n"
+                "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nwxyz"
+              : "HTTP/1.1 100 Continue\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n1234";
+          if( doltliteConnWriteAll(c, msg, (int)strlen(msg)) ) return;
+        }else if( s->mode==INTERIM_TOO_MANY ){
+          int i;
+          const char *interim = "HTTP/1.1 100 Continue\r\n\r\n";
+          for(i=0; i<9; i++){
+            if( doltliteConnWriteAll(c, interim, (int)strlen(interim)) ) return;
+          }
+          if( reply(c, 200, "ok", 2) ) return;
+        }else if( s->mode==STATUS_304_CL ){
+          if( s->reads==1 ){
+            const char *msg = "HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\nConnection: keep-alive\r\n\r\n";
+            if( doltliteConnWriteAll(c, msg, (int)strlen(msg)) ) return;
+          }else{
+            if( reply(c, 200, "ok", 2) ) return;
+          }
+        }else if( s->mode==CHUNKED_KEEPALIVE ){
+          if( s->reads==1 ){
+            static const unsigned char msg[] =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                "4;ext=foo\r\nWi\0i\r\n"
+                "05 ; bar=\"baz\"\r\npedia\r\n"
+                "0;last=1\r\nX-Trailer: value\r\n\r\n";
+            if( doltliteConnWriteAll(c, msg, (int)sizeof(msg)-1) ) return;
+          }else{
+            const char *msg =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\nConnection: keep-alive\r\n\r\n"
+                "A\r\n0123456789\r\n0\r\n\r\n";
+            if( doltliteConnWriteAll(c, msg, (int)strlen(msg)) ) return;
+          }
+        }else if( s->mode==CHUNKED_1BYTE ){
+          const char *msg =
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+              "3;k=v\r\nabc\r\n2\r\nde\r\n0\r\nX-T: 1\r\n\r\n";
+          int i, nMsg = (int)strlen(msg);
+          for(i=0; i<nMsg; i++){
+            if( doltliteConnWriteAll(c, msg+i, 1) ) return;
+          }
+        }else if( s->mode==CHUNKED_PREMATURE_EOF ){
+          const char *msg =
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+              "5\r\nhel";
+          (void)doltliteConnWriteAll(c, msg, (int)strlen(msg));
+          return;
         }else{
-          if( reply(c, 200, "x", 1) || s->mode==STALE_UPLOAD ) return;
+          if( reply(c, 200, "x", 1)
+           || s->mode==STALE_UPLOAD
+           || s->mode==STALE_REFS
+           || s->mode==STALE_REFS_IF
+           || s->mode==STALE_COMMIT ) return;
         }
       }else if( strncmp(path, "/repo.db/chunk/", 15)==0 ){
         if( s->nBody<PROLLY_HASH_SIZE+4 ){ s->bad++; return; }
@@ -205,17 +279,75 @@ static void runCase(int mode, const char *name, DoltliteTlsServer *tls){
     else check("stalled response names timeout", rc!=SQLITE_OK && r->xErrMsg(r)
         && strstr(r->xErrMsg(r), "timed out")!=0);
     sqlite3_free(out);
-  }else if( mode==DROP_REFS || mode==DROP_REFS_IF ){
+  }else if( mode==DROP_REFS || mode==DROP_REFS_IF || mode==RETRY_REFS_IF ){
     memset(&hash, 0, sizeof(hash));
     rc = mode==DROP_REFS
         ? r->xSetRefs(r, "main", 0, (const unsigned char*)"x", 1)
         : r->xSetRefsIf(r, &hash, "main", 0, (const unsigned char*)"x", 1);
     check("queue refs update", rc==SQLITE_OK);
     rc = r->xCommit(r);
-    check("ambiguous ref update fails", rc!=SQLITE_OK);
-  }else if( mode==DROP_COMMIT ){
+    if( mode==RETRY_REFS_IF ) check("CAS refs retry succeeds", rc==SQLITE_OK);
+    else check("ambiguous ref update fails", rc!=SQLITE_OK);
+  }else if( mode==DROP_COMMIT || mode==RETRY_COMMIT || mode==BUSY_COMMIT ){
     rc = r->xCommit(r);
-    check("ambiguous commit fails", rc!=SQLITE_OK);
+    if( mode==DROP_COMMIT ) check("ambiguous commit fails", rc!=SQLITE_OK);
+    else check("commit retry succeeds", rc==SQLITE_OK);
+  }else if( mode==STALE_REFS || mode==STALE_REFS_IF || mode==STALE_COMMIT
+         || mode==STALE_REFS_RACE ){
+    memset(&hash, 0, sizeof(hash));
+    check("prime cached connection", r->xGetRefs(r, &out, &n)==SQLITE_OK);
+    sqlite3_free(out);
+    out = 0;
+    if( mode!=STALE_REFS_RACE ) sqlite3_sleep(20);
+    if( mode==STALE_REFS || mode==STALE_REFS_RACE ){
+      check("queue refs", r->xSetRefs(r, "main", 0, (const unsigned char*)"x", 1)==SQLITE_OK);
+    }else if( mode==STALE_REFS_IF ){
+      check("queue refs-if", r->xSetRefsIf(r, &hash, "main", 0, (const unsigned char*)"x", 1)==SQLITE_OK);
+    }
+    rc = r->xCommit(r);
+    check("stale keep-alive push succeeds", rc==SQLITE_OK);
+  }else if( mode==INTERIM_100_SPLIT || mode==INTERIM_COALESCED ){
+    const char *want1 = mode==INTERIM_100_SPLIT ? "abcd" : "wxyz";
+    const char *want2 = mode==INTERIM_100_SPLIT ? "efgh" : "1234";
+    rc = r->xGetRefs(r, &out, &n);
+    check("interim response 1", rc==SQLITE_OK && n==4 && memcmp(out, want1, 4)==0);
+    sqlite3_free(out);
+    out = 0;
+    rc = r->xGetRefs(r, &out, &n);
+    check("interim response 2 keep-alive", rc==SQLITE_OK && n==4 && memcmp(out, want2, 4)==0);
+    sqlite3_free(out);
+  }else if( mode==INTERIM_TOO_MANY ){
+    rc = r->xGetRefs(r, &out, &n);
+    check("too many 1xx rejected", rc==SQLITE_PROTOCOL);
+    sqlite3_free(out);
+  }else if( mode==STATUS_304_CL ){
+    long long t0 = doltliteMonotonicMs();
+    long long elapsed;
+    rc = r->xGetRefs(r, &out, &n);
+    elapsed = doltliteMonotonicMs() - t0;
+    check("304 with Content-Length does not hang", rc!=SQLITE_OK && elapsed<1000);
+    sqlite3_free(out);
+    out = 0;
+    rc = r->xGetRefs(r, &out, &n);
+    check("keep-alive healthy after 304", rc==SQLITE_OK && n==2 && memcmp(out, "ok", 2)==0);
+    sqlite3_free(out);
+  }else if( mode==CHUNKED_KEEPALIVE ){
+    static const unsigned char want1[] = {'W','i','\0','i','p','e','d','i','a'};
+    rc = r->xGetRefs(r, &out, &n);
+    check("chunked response 1", rc==SQLITE_OK && n==9 && memcmp(out, want1, 9)==0);
+    sqlite3_free(out);
+    out = 0;
+    rc = r->xGetRefs(r, &out, &n);
+    check("chunked response 2 keep-alive", rc==SQLITE_OK && n==10 && memcmp(out, "0123456789", 10)==0);
+    sqlite3_free(out);
+  }else if( mode==CHUNKED_1BYTE ){
+    rc = r->xGetRefs(r, &out, &n);
+    check("1-byte chunked response", rc==SQLITE_OK && n==5 && memcmp(out, "abcde", 5)==0);
+    sqlite3_free(out);
+  }else if( mode==CHUNKED_PREMATURE_EOF ){
+    rc = r->xGetRefs(r, &out, &n);
+    check("premature chunked EOF fails", rc!=SQLITE_OK);
+    sqlite3_free(out);
   }else{
     int size = mode==SLOW_UPLOAD || mode==STALL_UPLOAD || mode==DROP_UPLOAD
              || mode==DROP_ALWAYS ? 16*1024*1024 : 128*1024;
@@ -249,8 +381,19 @@ static void runCase(int mode, const char *name, DoltliteTlsServer *tls){
   r->xClose(r);
   stop(&s);
   check("server protocol", s.bad==0);
-  if( mode==DROP_REFS || mode==DROP_REFS_IF ) check("refs update is not replayed", s.refs==1 && s.commits==0);
-  if( mode==DROP_COMMIT ) check("commit is not replayed", s.commits==1);
+  if( mode==DROP_REFS ) check("non-CAS refs update is not replayed", s.refs==1 && s.commits==0);
+  if( mode==DROP_REFS_IF ) check("CAS refs retry is bounded", s.refs==2 && s.commits==0);
+  if( mode==RETRY_REFS_IF ) check("CAS refs retried once", s.refs==2 && s.commits==1);
+  if( mode==DROP_COMMIT ) check("commit retry is bounded", s.commits==2);
+  if( mode==RETRY_COMMIT ) check("commit retried once", s.commits==2);
+  if( mode==BUSY_COMMIT ) check("commit retried on SQLITE_BUSY", s.commits==3);
+  if( mode==STALE_REFS ) check("stale refs connection reopened", s.connections==2 && s.refs==1 && s.commits==1);
+  if( mode==STALE_REFS_IF ) check("stale refs-if connection reopened", s.connections==2 && s.refs==1 && s.commits==1);
+  if( mode==STALE_COMMIT ) check("stale commit connection reopened", s.connections==2 && s.commits==1);
+  if( mode==STALE_REFS_RACE ) check("reused refs race retried on fresh conn", s.connections==2 && s.refs==2 && s.commits==1);
+  if( mode==INTERIM_100_SPLIT || mode==INTERIM_COALESCED ) check("interim responses preserved keep-alive", s.connections==1 && s.reads==2);
+  if( mode==STATUS_304_CL ) check("304 preserved keep-alive", s.connections==1 && s.reads==2);
+  if( mode==CHUNKED_KEEPALIVE ) check("chunked preserved keep-alive", s.connections==1 && s.reads==2);
   if( mode==STALL_READ ) check("stalled read is not replayed", s.reads==1);
   if( mode==STALL_UPLOAD ) check("stalled upload is not replayed", s.uploads==1);
   if( mode==STALE_UPLOAD ) check("stale upload connection reopened", s.connections==2 && s.uploads==1);
@@ -405,20 +548,249 @@ static void testIpv6UrlParsing(void){
   printf("IPv6 URL parsing: %s\n", failures==before ? "PASS" : "FAIL");
 }
 
+static void testHttpResponseParser(void){
+  static const struct {
+    const char *zName;
+    const char *zRaw;
+    int expectedRc;
+  } cases[] = {
+    { "chunked empty",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      SQLITE_OK },
+    { "chunked multi with ext and trailers",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "2;ext=1\r\nab\r\n03 ; b=\"c\"\r\ncde\r\n0;last=1\r\nX-A: 1\r\nX-B: 2\r\n\r\n",
+      SQLITE_OK },
+    { "chunked uppercase header value",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+      SQLITE_OK },
+    { "100 + 200 chunked coalesced",
+      "HTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+      SQLITE_OK },
+    { "8x 100 + 200 accepted",
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+      SQLITE_OK },
+    { "9x 100 rejected",
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "100 with non-zero Content-Length rejected",
+      "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\n"
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "100 with Transfer-Encoding rejected",
+      "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "204 with Content-Length 0 accepted",
+      "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+      SQLITE_OK },
+    { "204 with non-zero Content-Length rejected",
+      "HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "204 with Transfer-Encoding rejected",
+      "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "304 with non-zero Content-Length and empty body accepted",
+      "HTTP/1.1 304 Not Modified\r\nContent-Length: 123\r\n\r\n",
+      SQLITE_OK },
+    { "304 with Content-Length and Transfer-Encoding rejected",
+      "HTTP/1.1 304 Not Modified\r\nContent-Length: 123\r\nTransfer-Encoding: chunked\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "combined TE and CL rejected",
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "unsupported TE gzip rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "unsupported TE gzip, chunked rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "duplicate TE chunked rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "HTTP/1.0 with TE chunked rejected",
+      "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "chunked hex overflow rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n",
+      SQLITE_TOOBIG },
+    { "chunked over HTTP_RESP_MAX_BYTES rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40000001\r\n",
+      SQLITE_TOOBIG },
+    { "chunked bare LF in size rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\na\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "chunked missing CRLF after data rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naX0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "chunked leading space in size rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 1\r\na\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "chunked trailing space without ext rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 \r\na\r\n0\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "chunked premature EOF mid-chunk rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
+      SQLITE_PROTOCOL },
+    { "chunked premature EOF missing final CRLF rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+      SQLITE_PROTOCOL },
+    { "chunked malformed trailer rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot-a-header\r\n\r\n",
+      SQLITE_PROTOCOL },
+    { "chunked trailing bytes after final CRLF rejected",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nextra",
+      SQLITE_PROTOCOL },
+  };
+  int i;
+  int before = failures;
+  for(i=0; i<(int)(sizeof(cases)/sizeof(cases[0])); i++){
+    int rc = doltliteHttpParseResponseForTest(
+        (const unsigned char*)cases[i].zRaw, (int)strlen(cases[i].zRaw), 0);
+    if( rc!=cases[i].expectedRc ){
+      fprintf(stderr, "parser case '%s': got rc=%d, expected %d\n",
+              cases[i].zName, rc, cases[i].expectedRc);
+    }
+    check(cases[i].zName, rc==cases[i].expectedRc);
+  }
+  printf("HTTP response parser (1xx/304/chunked): %s\n", failures==before ? "PASS" : "FAIL");
+}
+
+static void testTcpConnectBudget(void){
+  int before = failures;
+  int srvFd;
+  int closedFd;
+  struct sockaddr_in srvAddr;
+  struct sockaddr_in closedAddr;
+  struct sockaddr_in blackholeAddr;
+  socklen_t len = sizeof(srvAddr);
+
+  /* Unit-test fair per-address deadline division. */
+  check("connect budget 1 addr",
+        doltliteConnectAttemptDeadline(1000, 31000, 1)==31000);
+  check("connect budget 2 addrs",
+        doltliteConnectAttemptDeadline(1000, 31000, 2)==16000);
+  check("connect budget 4 addrs",
+        doltliteConnectAttemptDeadline(1000, 31000, 4)==8500);
+  check("connect budget 2nd of 4 after 7500ms",
+        doltliteConnectAttemptDeadline(8500, 31000, 3)==16000);
+  check("connect budget floor 1ms",
+        doltliteConnectAttemptDeadline(1000, 1005, 100)==1001);
+  check("connect budget expired",
+        doltliteConnectAttemptDeadline(31000, 31000, 2)==31000);
+
+  /* Live listener on 127.0.0.1 as fallback address #2. */
+  srvFd = socket(AF_INET, SOCK_STREAM, 0);
+  memset(&srvAddr, 0, sizeof(srvAddr));
+  srvAddr.sin_family = AF_INET;
+  srvAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  check("connect fallback listener",
+        srvFd>=0 && bind(srvFd, (struct sockaddr*)&srvAddr, sizeof(srvAddr))==0
+        && listen(srvFd, 4)==0
+        && getsockname(srvFd, (struct sockaddr*)&srvAddr, &len)==0);
+
+  /* Obtain a closed loopback port for fast-fail fallback test. */
+  closedFd = socket(AF_INET, SOCK_STREAM, 0);
+  memset(&closedAddr, 0, sizeof(closedAddr));
+  closedAddr.sin_family = AF_INET;
+  closedAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  len = sizeof(closedAddr);
+  if( closedFd>=0 && bind(closedFd, (struct sockaddr*)&closedAddr, sizeof(closedAddr))==0
+   && getsockname(closedFd, (struct sockaddr*)&closedAddr, &len)==0 ){
+    close(closedFd);
+    closedFd = -1;
+  }
+
+  if( srvFd>=0 && failures==before ){
+    struct addrinfo ai1;
+    struct addrinfo ai2;
+    int cliFd;
+    int accFd;
+    long long t0;
+    long long elapsed;
+
+    memset(&ai1, 0, sizeof(ai1));
+    memset(&ai2, 0, sizeof(ai2));
+    ai1.ai_family = AF_INET;
+    ai1.ai_socktype = SOCK_STREAM;
+    ai1.ai_addr = (struct sockaddr*)&closedAddr;
+    ai1.ai_addrlen = sizeof(closedAddr);
+    ai1.ai_next = &ai2;
+
+    ai2.ai_family = AF_INET;
+    ai2.ai_socktype = SOCK_STREAM;
+    ai2.ai_addr = (struct sockaddr*)&srvAddr;
+    ai2.ai_addrlen = sizeof(srvAddr);
+
+    cliFd = doltliteTcpConnectAddrs(&ai1, 1000);
+    check("fallback past refused address connects", cliFd>=0);
+    if( cliFd>=0 ){
+      accFd = accept(srvFd, 0, 0);
+      check("fallback past refused accepted", accFd>=0);
+      if( accFd>=0 ) close(accFd);
+      close(cliFd);
+    }
+
+    /* Non-routable TEST-NET-1 first address (drops SYNs or fails fast) + live 2nd address. */
+    memset(&blackholeAddr, 0, sizeof(blackholeAddr));
+    blackholeAddr.sin_family = AF_INET;
+    blackholeAddr.sin_port = htons(81);
+    inet_pton(AF_INET, "192.0.2.1", &blackholeAddr.sin_addr);
+    ai1.ai_addr = (struct sockaddr*)&blackholeAddr;
+    ai1.ai_addrlen = sizeof(blackholeAddr);
+
+    t0 = doltliteMonotonicMs();
+    cliFd = doltliteTcpConnectAddrs(&ai1, 1000);
+    elapsed = doltliteMonotonicMs() - t0;
+    check("fallback past blackhole/unreachable address connects within timeout",
+          cliFd>=0 && elapsed<1000);
+    if( cliFd>=0 ){
+      accFd = accept(srvFd, 0, 0);
+      check("fallback past blackhole accepted", accFd>=0);
+      if( accFd>=0 ) close(accFd);
+      close(cliFd);
+    }
+  }
+  if( closedFd>=0 ) close(closedFd);
+  if( srvFd>=0 ) close(srvFd);
+  printf("TCP connect dual-stack budget: %s\n", failures==before ? "PASS" : "FAIL");
+}
+
 int main(int argc, char **argv){
   DoltliteTlsServer *tls = 0;
   int i;
-  const char *names[] = {"slow response", "stalled response", "slow upload", "stalled upload", "stale upload connection",
-      "dropped upload", "lost upload acknowledgement", "repeated disconnect",
-      "ambiguous refs", "ambiguous refs CAS", "ambiguous commit", "HTTP rejection"};
+  const char *names[] = {
+    "slow response", "stalled response", "slow upload", "stalled upload",
+    "stale upload connection", "dropped upload", "lost upload acknowledgement",
+    "repeated disconnect", "ambiguous refs", "ambiguous refs CAS",
+    "ambiguous commit", "HTTP rejection",
+    "retry refs CAS", "retry commit", "stale refs connection",
+    "stale refs-if connection", "stale commit connection",
+    "stale refs keep-alive race", "busy commit retry",
+    "interim 100 split", "interim 100+103 coalesced",
+    "interim too many", "304 with Content-Length",
+    "chunked keep-alive", "chunked 1-byte", "chunked premature EOF"
+  };
   testHostHeaderFormat();
   testIpv6UrlParsing();
+  testHttpResponseParser();
+  testTcpConnectBudget();
   if( argc==3 ){
     tls = doltliteTlsServerNew(argv[1], argv[2]);
     if( !tls ){ fprintf(stderr, "cannot initialize test TLS server\n"); return 1; }
   }
   setenv("DOLTLITE_HTTP_TIMEOUT_MS", "2000", 1);
-  for(i=SLOW_READ; i<=REJECT_UPLOAD; i++) runCase(i, names[i], tls);
+  for(i=SLOW_READ; i<=CHUNKED_PREMATURE_EOF; i++) runCase(i, names[i], tls);
   if( tls ) doltliteTlsServerFree(tls);
   printf("http_transfer_test: %d failures\n", failures);
   return failures!=0;

@@ -179,25 +179,54 @@ static inline int doltlitePollUntil(doltlite_pollfd *pfd, long long deadline) {
   }
 }
 
-static inline int doltliteTcpConnect(
-  const char *host,
-  const char *port,
+/* Returns 0 if an idle keep-alive socket has no pending EOF, error, or
+ * unexpected data; returns 1 if stale or unreadable. */
+static inline int doltliteSocketPollIdle(int fd, short *pRevents) {
+  doltlite_pollfd pfd;
+  int rc;
+  if (pRevents) *pRevents = 0;
+  if (fd < 0) return 1;
+  for (;;) {
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    rc = doltlitePoll(&pfd, 1, 0);
+#ifndef _WIN32
+    if (rc < 0 && errno == EINTR) continue;
+#endif
+    if (rc < 0) return 1;
+    if (pRevents) *pRevents = pfd.revents;
+    return rc > 0 ? 1 : 0;
+  }
+}
+
+static inline long long doltliteConnectAttemptDeadline(
+  long long now,
+  long long deadline,
+  int nRemaining
+) {
+  long long remaining = deadline - now;
+  long long budget;
+  if (remaining <= 0) return now;
+  if (nRemaining <= 1) return deadline;
+  budget = remaining / nRemaining;
+  if (budget < 1) budget = 1;
+  return now + budget;
+}
+
+static inline int doltliteTcpConnectAddrs(
+  const struct addrinfo *res,
   int timeoutMs
 ) {
-  struct addrinfo hints;
-  struct addrinfo *res = NULL;
-  struct addrinfo *ai;
+  const struct addrinfo *ai;
   long long deadline = timeoutMs > 0
                      ? doltliteMonotonicMs() + timeoutMs : 0;
+  int nRemaining = 0;
   int fd = -1;
 
-  if (doltliteNetInit() != 0) return -1;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
+  for (ai = res; ai != NULL; ai = ai->ai_next) nRemaining++;
 
-  for (ai = res; ai != NULL; ai = ai->ai_next) {
+  for (ai = res; ai != NULL; ai = ai->ai_next, nRemaining--) {
     int connected = 0;
     int rc;
     fd = (int)socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
@@ -206,6 +235,8 @@ static inline int doltliteTcpConnect(
     if (timeoutMs <= 0) {
       connected = connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0;
     } else if (doltliteSocketSetBlocking(fd, 0) == 0) {
+      long long attemptDeadline = doltliteConnectAttemptDeadline(
+          doltliteMonotonicMs(), deadline, nRemaining);
       rc = connect(fd, ai->ai_addr, (int)ai->ai_addrlen);
       if (rc == 0) {
         connected = 1;
@@ -220,7 +251,7 @@ static inline int doltliteTcpConnect(
         pfd.fd = fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
-        if (doltlitePollUntil(&pfd, deadline) > 0
+        if (doltlitePollUntil(&pfd, attemptDeadline) > 0
          && getsockopt(fd, SOL_SOCKET, SO_ERROR,
 #ifdef _WIN32
                        (char *)&soError,
@@ -241,6 +272,25 @@ static inline int doltliteTcpConnect(
     if (deadline && doltliteMonotonicMs() >= deadline) break;
   }
 
+  return fd;
+}
+
+static inline int doltliteTcpConnect(
+  const char *host,
+  const char *port,
+  int timeoutMs
+) {
+  struct addrinfo hints;
+  struct addrinfo *res = NULL;
+  int fd;
+
+  if (doltliteNetInit() != 0) return -1;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
+
+  fd = doltliteTcpConnectAddrs(res, timeoutMs);
   freeaddrinfo(res);
   return fd;
 }

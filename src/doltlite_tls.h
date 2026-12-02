@@ -43,6 +43,7 @@ int doltliteConnRead(DoltliteConn *conn, void *buf, int nbuf);
 int doltliteConnSetTimeout(DoltliteConn *conn, int timeoutMs);
 int doltliteConnSetIdleTimeout(DoltliteConn*, int idleMs, int initialMs);
 int doltliteConnTimeoutRemaining(DoltliteConn*);
+int doltliteConnIsStale(DoltliteConn *conn);
 
 void doltliteConnClose(DoltliteConn *conn);
 
