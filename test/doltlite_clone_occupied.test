@@ -76,6 +76,39 @@ foreach mode {full lazy} {
       }
     }
   }
+  foreach kind {amended_table amended_view} {
+    reset_db
+    if {$kind eq "amended_table"} {
+      execsql {
+        CREATE TABLE precious(id INTEGER PRIMARY KEY, v TEXT);
+        INSERT INTO precious VALUES(1, 'do-not-lose');
+        SELECT dolt_commit('--amend', '-Am', 'data on root commit');
+      }
+    } else {
+      execsql {
+        CREATE VIEW precious_view AS SELECT 1 AS v;
+        SELECT dolt_commit('--amend', '-Am', 'view on root commit');
+      }
+    }
+    set before [execsql $stateSql]
+    set prefix clone-occupied-$mode-$kind
+    do_test $prefix-error {
+      set rc [catch {execsql $cloneSql} msg]
+      list $rc [db errorcode] [string match {database is not empty*} $msg]
+    } {1 1 1}
+    do_test $prefix-preserved {execsql $stateSql} $before
+    if {$kind eq "amended_table"} {
+      do_execsql_test $prefix-rows {
+        SELECT id, v FROM precious;
+        SELECT count(*) FROM sqlite_schema WHERE name='remote_rows';
+      } {1 do-not-lose 0}
+    } else {
+      do_execsql_test $prefix-view {
+        SELECT v FROM precious_view;
+        SELECT count(*) FROM sqlite_schema WHERE name='remote_rows';
+      } {1 0}
+    }
+  }
   reset_db
   do_test clone-occupied-$mode-empty {
     execsql $cloneSql

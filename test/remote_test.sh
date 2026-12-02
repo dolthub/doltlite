@@ -2867,6 +2867,87 @@ check "dolt_clone resolves file://../../../repo.db to grandparent-of-parent" "0
 2|at_root
 file://$CP_REAL/repo.db" "$result"
 
+echo "=== Amended root commit blocks dolt_clone (#6135) ==="
+"$DB" "$TMPDIR/amend_target.db" <<ENDSQL >/dev/null
+CREATE TABLE precious(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO precious VALUES(1, 'do-not-lose');
+SELECT dolt_commit('--amend', '-Am', 'data on root commit');
+ENDSQL
+result=$("$DB" "$TMPDIR/amend_target.db" "SELECT dolt_clone('$R/remote.db');" 2>&1)
+check_match "dolt_clone refuses amended root commit with table" "database is not empty" "$result"
+result=$("$DB" "$TMPDIR/amend_target.db" "SELECT id, v FROM precious;")
+check "amended root commit table preserved after refused clone" "1|do-not-lose" "$result"
+
+"$DB" "$TMPDIR/amend_view_target.db" <<ENDSQL >/dev/null
+CREATE VIEW precious_v AS SELECT 7 AS n;
+SELECT dolt_commit('--amend', '-Am', 'view on root commit');
+ENDSQL
+result=$("$DB" "$TMPDIR/amend_view_target.db" "SELECT dolt_clone('--lazy', '$R/remote.db');" 2>&1)
+check_match "dolt_clone --lazy refuses amended root commit with view" "database is not empty" "$result"
+result=$("$DB" "$TMPDIR/amend_view_target.db" "SELECT n FROM precious_v;")
+check "amended root commit view preserved after refused lazy clone" "7" "$result"
+
+echo "=== Lazy clone remote remove checks tracking branches (#6146) ==="
+"$DB" "$TMPDIR/lazy_trk_origin.db" <<ENDSQL >/dev/null
+CREATE TABLE m(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO m VALUES(1, 'main-row');
+SELECT dolt_commit('-Am', 'main c1');
+SELECT dolt_checkout('-b', 'feature');
+CREATE TABLE f(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO f VALUES(1, 'feat-row');
+SELECT dolt_commit('-Am', 'feat c1');
+SELECT dolt_checkout('main');
+ENDSQL
+"$DB" "$TMPDIR/lazy_trk_clone.db" "SELECT dolt_clone('--lazy', '$R/lazy_trk_origin.db');" >/dev/null
+# Hydrate all of main while leaving origin/feature un-hydrated.
+"$DB" "file:$TMPDIR/lazy_trk_clone.db?lazy_origin=1" <<ENDSQL >/dev/null
+SELECT count(*) FROM m;
+SELECT count(*) FROM dolt_log('main');
+ENDSQL
+result=$("$DB" "$TMPDIR/lazy_trk_clone.db" "SELECT dolt_remote('remove', 'origin');" 2>&1)
+check_match "dolt_remote remove origin refuses un-hydrated tracking branch" "error|Error|missing|incomplete|lazy|origin" "$result"
+result=$("$DB" "$TMPDIR/lazy_trk_clone.db" "SELECT count(*) FROM dolt_remotes WHERE name='origin';")
+check "origin remote preserved after refused remove" "1" "$result"
+# Hydrate origin/feature too; now removing origin succeeds and gc/vacuum/integrity_check stay healthy.
+"$DB" "file:$TMPDIR/lazy_trk_clone.db?lazy_origin=1" <<ENDSQL >/dev/null
+SELECT count(*) FROM dolt_at_f('origin/feature');
+SELECT count(*) FROM dolt_log('origin/feature');
+ENDSQL
+result=$("$DB" "$TMPDIR/lazy_trk_clone.db" <<ENDSQL
+SELECT dolt_remote('remove', 'origin');
+SELECT dolt_gc();
+VACUUM;
+PRAGMA integrity_check;
+ENDSQL
+)
+check_match "removing origin after hydrating tracking branch runs dolt_gc cleanly" "chunks kept" "$result"
+check "removing origin after hydrating tracking branch keeps vacuum and integrity_check ok" "ok" "$(echo "$result" | tail -1)"
+
+echo "=== Single-branch clone pull does not leak lazy_origin corrupt error (#6147) ==="
+"$DB" "$TMPDIR/tag_leak_origin.db" <<ENDSQL >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES(1, 'm1');
+SELECT dolt_commit('-Am', 'm1');
+SELECT dolt_checkout('-b', 'other');
+INSERT INTO t VALUES(2, 'o1');
+SELECT dolt_commit('-am', 'o1');
+SELECT dolt_tag('v2', 'other');
+SELECT dolt_checkout('main');
+ENDSQL
+"$DB" "$TMPDIR/tag_leak_local.db" <<ENDSQL >/dev/null
+SELECT dolt_clone('--single-branch', '$R/tag_leak_origin.db');
+INSERT INTO t VALUES(99, 'dirty');
+ENDSQL
+result=$("$DB" "$TMPDIR/tag_leak_local.db" "SELECT dolt_pull('origin', 'main');" 2>&1)
+check_match "single-branch pull with dirty edit reports uncommitted changes" "uncommitted|dirty|clean" "$result"
+if echo "$result" | grep -q "lazy_origin"; then
+  echo "  FAIL: single-branch pull leaked lazy_origin error: $result"
+  fail=$((fail+1))
+else
+  echo "  PASS: single-branch pull does not leak lazy_origin error"
+  pass=$((pass+1))
+fi
+
 echo ""
 echo "======================================="
 echo "Results: $pass passed, $fail failed"
