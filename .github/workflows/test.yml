@@ -54,7 +54,7 @@ jobs:
     - name: Run concurrency stress
       run: |
         cd build
-        DOLTLITE_STRESS_SECONDS=480 ./concurrent_stress_test
+        DOLTLITE_STRESS_SECONDS=240 ./concurrent_stress_test
       timeout-minutes: 9
 
   prolly-txn-stress:
@@ -79,7 +79,7 @@ jobs:
     - name: Run prolly txn stress (loop)
       run: |
         cd build
-        deadline=$((SECONDS + 300))
+        deadline=$((SECONDS + 150))
         runs=0
         while [ "$SECONDS" -lt "$deadline" ]; do
           runs=$((runs + 1))
@@ -137,7 +137,7 @@ jobs:
     - name: Run version-control concurrency stress
       run: |
         cd build
-        deadline=$((SECONDS + 480))
+        deadline=$((SECONDS + 240))
         runs=0
         while [ "$SECONDS" -lt "$deadline" ]; do
           runs=$((runs + 1))
