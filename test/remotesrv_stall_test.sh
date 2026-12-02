@@ -865,47 +865,54 @@ check_trickling_response_readers "$TMP/tls-trickle.log" "$TMP/cert.pem" \
   --cert "$TMP/cert.pem" --key "$TMP/key.pem"
 
 echo "=== TLS response write deadline starts after hook/commit (#6152) ==="
-rm -rf "$TMP/srv"
-mkdir -p "$TMP/srv"
-cat >"$TMP/slow-hook.sh" <<EOF
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "  SKIP: --pre-receive is not supported on Windows"
+    ;;
+  *)
+    rm -rf "$TMP/srv"
+    mkdir -p "$TMP/srv"
+    cat >"$TMP/slow-hook.sh" <<EOF
 #!/bin/sh
 echo "hit" >> "$TMP/hook-hits.log"
 sleep 1.8
 exit 0
 EOF
-chmod +x "$TMP/slow-hook.sh"
-rm -f "$TMP/hook-hits.log"
-start_server "$TMP/tls-hook.log" 1200 \
-  --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
-  --pre-receive "$TMP/slow-hook.sh" --pre-receive-timeout-ms 5000
-"$DOLTLITE" "$TMP/tls_hook_src.db" <<SQL >/dev/null
+    chmod +x "$TMP/slow-hook.sh"
+    rm -f "$TMP/hook-hits.log"
+    start_server "$TMP/tls-hook.log" 1200 \
+      --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
+      --pre-receive "$TMP/slow-hook.sh" --pre-receive-timeout-ms 5000
+    "$DOLTLITE" "$TMP/tls_hook_src.db" <<SQL >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'after-slow-hook');
 SELECT dolt_commit('-A','-m','slow hook push');
 SELECT dolt_remote('add','origin','https://127.0.0.1:$PORT/hook.db');
 SQL
-push_out="$(DOLTLITE_CA_FILE="$TMP/cert.pem" "$DOLTLITE" "$TMP/tls_hook_src.db" \
-  "SELECT dolt_push('origin','main');" 2>&1 || true)"
-if [ "$push_out" != "0" ]; then
-  echo "FAIL: HTTPS push with slow pre-receive hook failed: $push_out"
-  cat "$TMP/tls-hook.log"
-  exit 1
-fi
-hook_hits="$(wc -l < "$TMP/hook-hits.log" | tr -d ' ')"
-if [ "$hook_hits" != "1" ]; then
-  echo "FAIL: expected 1 hook invocation (no silent response loss/retry), got $hook_hits"
-  exit 1
-fi
-clone_val="$(DOLTLITE_CA_FILE="$TMP/cert.pem" "$DOLTLITE" "$TMP/tls_hook_clone.db" \
-  "SELECT dolt_clone('https://127.0.0.1:$PORT/hook.db'); SELECT v FROM t;" | tail -1)"
-if [ "$clone_val" != "after-slow-hook" ]; then
-  echo "FAIL: cloned value mismatch after HTTPS slow-hook push: $clone_val"
-  exit 1
-fi
-echo "  PASS: HTTPS response succeeds after pre-receive hook exceeds --timeout-ms (1 hook hit)"
-stop_process "$SRV_PID" 2>/dev/null || true
-wait "$SRV_PID" 2>/dev/null || true
-SRV_PID=""
+    push_out="$(DOLTLITE_CA_FILE="$TMP/cert.pem" "$DOLTLITE" "$TMP/tls_hook_src.db" \
+      "SELECT dolt_push('origin','main');" 2>&1 || true)"
+    if [ "$push_out" != "0" ]; then
+      echo "FAIL: HTTPS push with slow pre-receive hook failed: $push_out"
+      cat "$TMP/tls-hook.log"
+      exit 1
+    fi
+    hook_hits="$(wc -l < "$TMP/hook-hits.log" | tr -d ' ')"
+    if [ "$hook_hits" != "1" ]; then
+      echo "FAIL: expected 1 hook invocation (no silent response loss/retry), got $hook_hits"
+      exit 1
+    fi
+    clone_val="$(DOLTLITE_CA_FILE="$TMP/cert.pem" "$DOLTLITE" "$TMP/tls_hook_clone.db" \
+      "SELECT dolt_clone('https://127.0.0.1:$PORT/hook.db'); SELECT v FROM t;" | tail -1)"
+    if [ "$clone_val" != "after-slow-hook" ]; then
+      echo "FAIL: cloned value mismatch after HTTPS slow-hook push: $clone_val"
+      exit 1
+    fi
+    echo "  PASS: HTTPS response succeeds after pre-receive hook exceeds --timeout-ms (1 hook hit)"
+    stop_process "$SRV_PID" 2>/dev/null || true
+    wait "$SRV_PID" 2>/dev/null || true
+    SRV_PID=""
+    ;;
+esac
 
 echo "=== rapid connect/disconnect during shutdown ==="
 for cycle in 1 2 3 4 5; do
