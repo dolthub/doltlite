@@ -8,6 +8,7 @@ ci_selftests() {
   ci_compile python3 "$script_dir/windows-runtime-test.py"
   ci_compile python3 "$script_dir/ci-next-optimizations-test.py"
   ci_compile python3 "$script_dir/ci-followup-test.py"
+  ci_compile python3 "$script_dir/cancel-on-failure-test.py"
   ci_compile python3 "$script_dir/development-debug-test.py"
   ci_compile python3 "$script_dir/seed-cache-workflow-test.py"
   ci_compile python3 "$script_dir/nightly-heartbeat-test.py"

@@ -76,3 +76,10 @@ jobs:
 
     - name: OMIT_INCRBLOB orig adapter link
       run: bash test/omit_incrblob_orig_adapter_test.sh
+
+    - name: Cancel the rest of the run
+      if: failure() && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" || true
