@@ -687,4 +687,29 @@ do_test top-savepoint-fk.clean {
        [db eval {SELECT x FROM untracked}] [db eval {SELECT id, pid FROM child}]
 } {0 {42 {}} 1 SQLITE_CONSTRAINT_FOREIGNKEY 42 {}}
 
+# Regression #6091: ROLLBACK TO a savepoint across a branch checkout must
+# succeed even when an authorizer denies reads on sqlite_master.
+checkout_txn_reset
+proc deny_sqlite_master_auth {code arg1 arg2 arg3 arg4} {
+  if {$code eq "SQLITE_READ" && ($arg1 eq "sqlite_master" || $arg1 eq "sqlite_schema")} {
+    return SQLITE_DENY
+  }
+  return SQLITE_OK
+}
+do_test savepoint.checkout.authorizer-shield {
+  db auth deny_sqlite_master_auth
+  set rc [catchsql {
+    BEGIN;
+    INSERT INTO t VALUES(1,'before');
+    SAVEPOINT s1;
+    INSERT INTO t VALUES(2,'after');
+    SELECT dolt_checkout('f');
+    INSERT INTO t VALUES(3,'on-f');
+    ROLLBACK TO s1;
+    COMMIT;
+  }]
+  db auth {}
+  list $rc [checkout_txn_rows main] [checkout_txn_rows f]
+} {{0 0} {1 1 ok} {{} 0 ok}}
+
 finish_test

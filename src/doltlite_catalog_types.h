@@ -89,4 +89,20 @@ struct DoltliteBranchCommitState {
   u8 onRebasePlan;
 };
 
+/* The authorizer judges the user's statement, not the statements a version
+** control surface issues to implement it. Stock ALTER and VACUUM likewise
+** rewrite sqlite_master without authorizing the rows they touch, so a
+** sandboxing authorizer must not see, or be able to refuse, our internals.
+** Calling the dolt_* function itself is still authorized as SQLITE_FUNCTION. */
+typedef struct DoltliteAuthShield DoltliteAuthShield;
+struct DoltliteAuthShield {
+  sqlite3 *db;
+  int nExprDepth;
+#ifndef SQLITE_OMIT_AUTHORIZATION
+  sqlite3_xauth xAuth;
+#endif
+};
+void doltliteAuthShieldEnter(sqlite3 *db, DoltliteAuthShield *p);
+void doltliteAuthShieldLeave(DoltliteAuthShield *p);
+
 #endif

@@ -73,6 +73,7 @@ void freeSavepointTables(struct SavepointTableState *pState){
   pState->bMasterRootChangedTxn = 0;
   memset(&pState->preRebaseWorkingCat, 0, sizeof(pState->preRebaseWorkingCat));
   memset(&pState->rebaseOntoCommit, 0, sizeof(pState->rebaseOntoCommit));
+  memset(&pState->rebaseEditCommit, 0, sizeof(pState->rebaseEditCommit));
 }
 
 static int captureSavepointCatalogSnapshot(
@@ -151,6 +152,7 @@ static int captureSavepointSessionState(
   pState->isRebasing = pBtree->isRebasing;
   pState->preRebaseWorkingCat = pBtree->preRebaseWorkingCat;
   pState->rebaseOntoCommit = pBtree->rebaseOntoCommit;
+  pState->rebaseEditCommit = pBtree->rebaseEditCommit;
   pState->zRebaseOrigBranch = zOrigBranch;
   pState->zRebaseReturnBranch = zReturnBranch;
   return SQLITE_OK;
@@ -173,6 +175,7 @@ static void restoreSavepointSessionState(
   pBtree->isRebasing = pState->isRebasing;
   pBtree->preRebaseWorkingCat = pState->preRebaseWorkingCat;
   pBtree->rebaseOntoCommit = pState->rebaseOntoCommit;
+  pBtree->rebaseEditCommit = pState->rebaseEditCommit;
   sqlite3_free(pBtree->zRebaseOrigBranch);
   pBtree->zRebaseOrigBranch = pState->zRebaseOrigBranch;
   pState->zRebaseOrigBranch = 0;
@@ -682,6 +685,7 @@ int pushSavepoint(Btree *pBtree, int bStatement){
   pState->isRebasing = 0;
   memset(&pState->preRebaseWorkingCat, 0, sizeof(pState->preRebaseWorkingCat));
   memset(&pState->rebaseOntoCommit, 0, sizeof(pState->rebaseOntoCommit));
+  memset(&pState->rebaseEditCommit, 0, sizeof(pState->rebaseEditCommit));
   pState->zRebaseOrigBranch = 0;
   pState->zRebaseReturnBranch = 0;
   pState->bRefs = 0;
@@ -1390,7 +1394,7 @@ int sqlite3BtreeCommitPhaseOne(Btree *p, const char *zSuperJrnl){
   return p->pOps->xCommitPhaseOne(p, zSuperJrnl);
 }
 
-static int btreeStoreSiblingInTxn(BtShared *pBt){
+int btreeStoreSiblingInTxn(BtShared *pBt){
   sqlite3 *db = pBt->db;
   int i;
   for(i=0; db && i<db->nDb; i++){
@@ -2763,16 +2767,28 @@ static int rollbackCommittedState(Btree *p, BtShared *pBt, int bKeepReaders){
     memset(&p->committedCatalogHash, 0, sizeof(p->committedCatalogHash));
     p->bCatalogDropped = 1;
     p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
-    invalidateCursors(pBt, 0, SQLITE_ABORT);
+    for(pC=pBt->pCursor; pC; pC=pC->pNext){
+      if( pC->pBtree!=p ) continue;
+      if( pC->eState!=CURSOR_FAULT ){
+        pC->eState = CURSOR_FAULT;
+        pC->skipNext = SQLITE_ABORT;
+      }
+      pC->bCatalogGone = 1;
+      pC->pMutMap = 0;
+      CLEAR_CACHED_PAYLOAD(pC);
+      clearMergeCursorState(pC);
+      prollyCursorReleaseAll(&pC->pCur);
+    }
     resetConnectionSchema(p);
     return rc;
   }
   /* Keep an existing fault code; do not clobber SQLITE_ABORT_ROLLBACK. */
   for(pC=pBt->pCursor; pC; pC=pC->pNext){
+    if( pC->pBtree!=p ) continue;
     pC->pMutMap = 0;
     CLEAR_CACHED_PAYLOAD(pC);
     clearMergeCursorState(pC);
-    if( bKeepReaders && pC->pBtree==p && pC->eState!=CURSOR_FAULT ){
+    if( bKeepReaders && pC->eState!=CURSOR_FAULT ){
       continue;
     }
     if( pC->eState!=CURSOR_FAULT ){
@@ -2789,14 +2805,44 @@ static int rollbackCommittedState(Btree *p, BtShared *pBt, int bKeepReaders){
 static int persistRolledBackSessionState(Btree *p, BtShared *pBt){
   u8 *catData = 0;
   int nCatData = 0;
-  ProllyHash catHash;
+  ProllyHash catHash = p->committedCatalogHash;
+  ProllyHash wsHashWouldBe;
+  ProllyHash wsHashOnDisk;
+  u8 wsBuf[WS_TOTAL_SIZE];
   const char *zBr = p->zBranch ? p->zBranch : "main";
-  int rc;
+  int rc = SQLITE_OK;
 
   PROLLY_ASSERT_GRAPH_LOCKED(pBt);
 
-  rc = serializeCatalog(p, &catData, &nCatData);
-  if( rc==SQLITE_OK ){
+  if( prollyHashIsEmpty(&catHash) ){
+    pBt->inCatalogSerialize = 1;
+    rc = serializeCatalog(p, &catData, &nCatData);
+    pBt->inCatalogSerialize = 0;
+    if( rc!=SQLITE_OK ) return rc;
+    prollyHashCompute(catData, nCatData, &catHash);
+  }
+  rc = btreeFillWorkingSetBlob(wsBuf, &catHash, &p->headCommit,
+                               &p->vc.stagedCatalog, p->vc.isMerging,
+                               &p->vc.mergeCommitHash,
+                               &p->vc.conflictsCatalogHash,
+                               p->isRebasing,
+                               &p->preRebaseWorkingCat,
+                               &p->rebaseOntoCommit,
+                               p->zRebaseOrigBranch,
+                               p->zRebaseReturnBranch,
+                               &p->vc.constraintViolationsHash);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(catData);
+    return rc;
+  }
+  prollyHashCompute(wsBuf, WS_TOTAL_SIZE, &wsHashWouldBe);
+  if( chunkStoreGetBranchWorkingSet(pBt->pStore, zBr, &wsHashOnDisk)
+      ==SQLITE_OK
+   && prollyHashCompare(&wsHashWouldBe, &wsHashOnDisk)==0 ){
+    sqlite3_free(catData);
+    return SQLITE_OK;
+  }
+  if( catData ){
     rc = chunkStorePut(pBt->pStore, catData, nCatData, &catHash);
   }
   sqlite3_free(catData);
@@ -2814,7 +2860,11 @@ static int persistRolledBackSessionState(Btree *p, BtShared *pBt){
   if( rc!=SQLITE_OK ) return rc;
   rc = chunkStoreSerializeRefs(pBt->pStore);
   if( rc!=SQLITE_OK ) return rc;
-  return commitChunkStore(pBt, 0);
+  rc = commitChunkStore(pBt, 0);
+  if( rc!=SQLITE_OK ){
+    chunkStoreRollback(pBt->pStore);
+  }
+  return rc;
 }
 
 static void btreeDiscardAllSavepoints(Btree *p){
@@ -2827,13 +2877,40 @@ static void btreeDiscardAllSavepoints(Btree *p){
 
 static int rollbackAllSavepoints(Btree *p, BtShared *pBt){
   int rc;
+  SequenceRef *aTxnSeq = 0;
+  int nTxnSeq = 0;
+  int bHasTxnSeq = 0;
   /* The savepoint that opened the transaction pushed no btree level, so the
   ** store's copy is what puts the id counters back. */
-  csRestoreTxnSequences(pBt->pStore);
+  if( pBt->pStore->bTxnSequences ){
+    aTxnSeq = pBt->pStore->aTxnSequences;
+    nTxnSeq = pBt->pStore->nTxnSequences;
+    pBt->pStore->aTxnSequences = 0;
+    pBt->pStore->nTxnSequences = 0;
+    pBt->pStore->bTxnSequences = 0;
+    bHasTxnSeq = 1;
+  }
   btreeDiscardAllSavepoints(p);
   rc = rollbackCommittedState(p, pBt, 1);
-  if( rc!=SQLITE_OK ) return rc;
-  if( p->db && p->db->isTransactionSavepoint ){
+  if( rc!=SQLITE_OK ){
+    if( bHasTxnSeq ) csFreeSequenceArray(aTxnSeq, nTxnSeq);
+    return rc;
+  }
+  p->bTxnWrote = 0;
+  p->bSchemaChangedTxn = 0;
+  p->bMasterRootChangedTxn = 0;
+  chunkStoreRollback(pBt->pStore);
+  if( pBt->pStore->bRefsStale ){
+    if( bHasTxnSeq ) csFreeSequenceArray(aTxnSeq, nTxnSeq);
+    return SQLITE_NOMEM;
+  }
+  if( bHasTxnSeq ){
+    pBt->pStore->aTxnSequences = aTxnSeq;
+    pBt->pStore->nTxnSequences = nTxnSeq;
+    pBt->pStore->bTxnSequences = 1;
+    csRestoreTxnSequences(pBt->pStore);
+  }
+  if( p->db && p->db->isTransactionSavepoint && !p->bCatalogDropped ){
     return persistRolledBackSessionState(p, pBt);
   }
   return SQLITE_OK;
@@ -2885,7 +2962,10 @@ static int rollbackSavepointBranches(
 
   rc = chunkStoreFindBranch(cs, pState->zBranch, &head);
   if( rc==SQLITE_OK ){
+    DoltliteAuthShield shield;
+    if( p->db ) doltliteAuthShieldEnter(p->db, &shield);
     rc = doltliteFlushAndSerializeBtreeCatalog(p, &catData, &nCatData);
+    if( p->db ) doltliteAuthShieldLeave(&shield);
     if( rc==SQLITE_OK ){
       rc = chunkStorePut(cs, catData, nCatData, &catHash);
     }
