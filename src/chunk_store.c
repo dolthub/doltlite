@@ -8,17 +8,20 @@
 
 /* unix VFS asserts a 128KiB read cap; writers already slice. */
 #define CS_IO_SLICE 65536
-int csReadSliced(ChunkStore *cs, void *pBuf, i64 nByte, i64 iOff){
+static int csReadSlicedFile(sqlite3_file *pFile, void *pBuf, i64 nByte, i64 iOff){
   u8 *p = (u8*)pBuf;
   while( nByte > 0 ){
     int n = nByte > CS_IO_SLICE ? CS_IO_SLICE : (int)nByte;
-    int rc = sqlite3OsRead(cs->file.pFile, p, n, iOff);
+    int rc = sqlite3OsRead(pFile, p, n, iOff);
     if( rc != SQLITE_OK ) return rc;
     p += n;
     iOff += n;
     nByte -= n;
   }
   return SQLITE_OK;
+}
+int csReadSliced(ChunkStore *cs, void *pBuf, i64 nByte, i64 iOff){
+  return csReadSlicedFile(cs->file.pFile, pBuf, nByte, iOff);
 }
 #ifdef SQLITE_CRASH_TEST
 #endif
@@ -1226,6 +1229,7 @@ int chunkStoreClose(ChunkStore *cs){
   sqlite3_free(cs->staging.aPendingZeroTail);
   sqlite3_free(cs->staging.aRecent);
   sqlite3_free(cs->staging.aRecentZeroTail);
+  chunkStagingCloseSpill(&cs->staging);
   csPendHTClear(cs);
   csRecentHTClear(cs);
   sqlite3_free(cs->staging.pWriteBuf);
@@ -1305,12 +1309,13 @@ int chunkStoreVerifyChunk(
   return SQLITE_OK;
 }
 
-static int csReadChunk(
-  ChunkStore *cs,
+static int csReadChunkFromFile(
+  sqlite3_file *pFile,
   const ChunkIndexEntry *e,
   const ProllyHash *pHash,
   u8 **ppData,
-  int *pnData
+  int *pnData,
+  ProllyStats *pStats
 ){
   u8 *pBuf;
   int rc;
@@ -1319,7 +1324,7 @@ static int csReadChunk(
   if( sz > INT_MAX - 4 ) return SQLITE_TOOBIG;
   pBuf = (u8*)sqlite3_malloc(sz + 4);
   if( !pBuf ) return SQLITE_NOMEM;
-  rc = csReadSliced(cs, pBuf, (i64)sz + 4, e->offset);
+  rc = csReadSlicedFile(pFile, pBuf, (i64)sz + 4, e->offset);
   if( rc!=SQLITE_OK ){
     sqlite3_free(pBuf);
     return rc;
@@ -1331,7 +1336,18 @@ static int csReadChunk(
   if( sz > 0 ) memmove(pBuf, pBuf + 4, sz);
   *ppData = pBuf;
   *pnData = sz;
-  return chunkStoreVerifyChunk(pHash, ppData, pnData, cs->pStats);
+  return chunkStoreVerifyChunk(pHash, ppData, pnData, pStats);
+}
+
+static int csReadChunk(
+  ChunkStore *cs,
+  const ChunkIndexEntry *e,
+  const ProllyHash *pHash,
+  u8 **ppData,
+  int *pnData
+){
+  return csReadChunkFromFile(cs->file.pFile, e, pHash, ppData, pnData,
+                             cs->pStats);
 }
 
 int chunkStoreGet(
@@ -1392,6 +1408,10 @@ int chunkStoreGet(
     if( rc!=SQLITE_OK ) return rc;
     if( idx >= 0 ){
       e = &cs->staging.aRecent[idx];
+      if( cs->staging.pSpillFile ){
+        return csReadChunkFromFile(cs->staging.pSpillFile, e, hash,
+                                   ppData, pnData, cs->pStats);
+      }
     }else{
       rc = csIndexLookup(cs, hash, &indexEntry, &found);
       if( rc!=SQLITE_OK ) return rc;
@@ -1466,7 +1486,7 @@ int chunkStoreReadBatch(
     if( rc!=SQLITE_OK ) return rc;
   }
   if( cs->corruptMidStream ) return SQLITE_CORRUPT;
-  for(i=0; cs->file.pFile && i<nMax; i++){
+  for(i=0; cs->file.pFile && !cs->staging.pSpillFile && i<nMax; i++){
     ChunkIndexEntry e;
     int idx;
     int found = 0;
@@ -1710,7 +1730,9 @@ int chunkStoreGetSparse(
     nPhys = e->size - (int)zeroTail;
     pBuf = (u8*)sqlite3_malloc(nPhys + 4);
     if( !pBuf ) return SQLITE_NOMEM;
-    rc = csReadSliced(cs, pBuf, (i64)nPhys + 4, e->offset);
+    rc = csReadSlicedFile(
+        cs->staging.pSpillFile ? cs->staging.pSpillFile : cs->file.pFile,
+        pBuf, (i64)nPhys + 4, e->offset);
     if( rc!=SQLITE_OK ){
       sqlite3_free(pBuf);
       return rc;
@@ -1960,7 +1982,9 @@ static int csDrainPendingToWal(ChunkStore *cs){
   int sectorSize = 1;
   int bWrote = 0;
   int drainLocked = 0;
+  int toSpill = 0;
   sqlite3_file *pDrainFile = 0;
+  sqlite3_file *pTarget = 0;
 
   if( cs->isMemory || chunkStoreWriteRefused(cs) || cs->corruptMidStream ){
     return SQLITE_OK;
@@ -1971,73 +1995,98 @@ static int csDrainPendingToWal(ChunkStore *cs){
   if( cs->lockDepth<=0 && !cs->isBuffer ){
     return SQLITE_OK;
   }
-  /* Never drain uncommitted chunks to an empty/brand-new DB file: an
-  ** offset-0 manifest with no committed root poisons concurrent readers
-  ** with recoveredMidStream -> SQLITE_CORRUPT. */
-  if( cs->file.pFile==0 || cs->file.iFileSize<=0 ){
+  if( cs->isBuffer && (cs->file.pFile==0 || cs->file.iFileSize<=0) ){
     return SQLITE_OK;
   }
 
-  rc = csGrowRecent(cs, cs->staging.nPending);
-  if( rc!=SQLITE_OK ) return rc;
-
-  origFileSize = cs->file.iFileSize;
-  origWalOffset = cs->wal.iWalOffset;
-
-  if( !cs->isBuffer ){
-    int retries = 0;
-    rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED);
-    if( rc==SQLITE_OK ){
-      rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
+  /* On an empty/brand-new DB file, spill uncommitted chunks to a private
+  ** DELETEONCLOSE temp file so heap stays bounded while never writing an
+  ** unrooted offset-0 manifest that poisons concurrent readers. */
+  toSpill = !cs->isBuffer && (cs->file.pFile==0 || cs->file.iFileSize<=0);
+  if( toSpill ){
+    assert( cs->staging.nRecent==cs->staging.nRecentUncommitted );
+    if( !cs->staging.pSpillFile ){
+      sqlite3_vfs *pVfs = cs->file.pVfs ? cs->file.pVfs : sqlite3_vfs_find(0);
+      rc = sqlite3OsOpenMalloc(pVfs, 0, &cs->staging.pSpillFile,
+          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXCLUSIVE
+          | SQLITE_OPEN_DELETEONCLOSE | SQLITE_OPEN_TRANSIENT_DB, 0);
+      if( rc!=SQLITE_OK ) return rc;
+      cs->staging.nSpillSize = 0;
     }
-    if( rc==SQLITE_OK ){
-      do {
-        rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE);
-        if( rc!=SQLITE_BUSY || retries++>=100 ) break;
-        sqlite3_sleep(1);
-      }while( rc==SQLITE_BUSY );
-    }
+    rc = csGrowRecent(cs, cs->staging.nPending);
     if( rc!=SQLITE_OK ){
-      sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
+      if( cs->staging.nRecentUncommitted==0 ){
+        chunkStagingCloseSpill(&cs->staging);
+      }
       return rc;
     }
-    drainLocked = 1;
-    pDrainFile = cs->file.pFile;
-  }
+    pTarget = cs->staging.pSpillFile;
+    origFileSize = cs->staging.nSpillSize;
+    origWalOffset = cs->wal.iWalOffset;
+    writeOff = origFileSize;
+  }else{
+    rc = csGrowRecent(cs, cs->staging.nPending);
+    if( rc!=SQLITE_OK ) return rc;
 
-  if( cs->staging.nRecentUncommitted==0 ){
-    i64 physSize = 0;
-    rc = sqlite3OsFileSize(cs->file.pFile, &physSize);
-    if( rc!=SQLITE_OK ) goto drain_error;
-    if( physSize > origFileSize ){
-      if( !cs->isBuffer ){
-        int bSealed = 0;
-        rc = csTailHasSealedRoot(cs, origFileSize, physSize,
-                                 csClampedSectorSize(cs->file.pFile),
-                                 &bSealed);
-        if( rc!=SQLITE_OK ) goto drain_error;
-        if( bSealed ){
-          rc = SQLITE_BUSY_SNAPSHOT;
-          goto drain_error;
-        }
+    pTarget = cs->file.pFile;
+    origFileSize = cs->file.iFileSize;
+    origWalOffset = cs->wal.iWalOffset;
+
+    if( !cs->isBuffer ){
+      int retries = 0;
+      rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED);
+      if( rc==SQLITE_OK ){
+        rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
       }
-      rc = sqlite3OsTruncate(cs->file.pFile, origFileSize);
-      if( rc!=SQLITE_OK ) goto drain_error;
+      if( rc==SQLITE_OK ){
+        do {
+          rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE);
+          if( rc!=SQLITE_BUSY || retries++>=100 ) break;
+          sqlite3_sleep(1);
+        }while( rc==SQLITE_BUSY );
+      }
+      if( rc!=SQLITE_OK ){
+        sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
+        return rc;
+      }
+      drainLocked = 1;
+      pDrainFile = cs->file.pFile;
     }
-    cs->staging.iUncommittedStart = origFileSize;
-    if( (sqlite3OsDeviceCharacteristics(cs->file.pFile)
-         & (SQLITE_IOCAP_POWERSAFE_OVERWRITE|SQLITE_IOCAP_ATOMIC))==0 ){
-      sectorSize = csClampedSectorSize(cs->file.pFile);
-    }
-  }
 
-  writeOff = origFileSize;
-  if( cs->staging.nRecentUncommitted==0 && sectorSize>1
-   && (writeOff % sectorSize)!=0 ){
-    writeOff += sectorSize - (writeOff % sectorSize);
-  }
-  if( cs->staging.nRecentUncommitted==0 ){
-    cs->staging.iUncommittedBatchStart = writeOff;
+    if( cs->staging.nRecentUncommitted==0 ){
+      i64 physSize = 0;
+      rc = sqlite3OsFileSize(cs->file.pFile, &physSize);
+      if( rc!=SQLITE_OK ) goto drain_error;
+      if( physSize > origFileSize ){
+        if( !cs->isBuffer ){
+          int bSealed = 0;
+          rc = csTailHasSealedRoot(cs, origFileSize, physSize,
+                                   csClampedSectorSize(cs->file.pFile),
+                                   &bSealed);
+          if( rc!=SQLITE_OK ) goto drain_error;
+          if( bSealed ){
+            rc = SQLITE_BUSY_SNAPSHOT;
+            goto drain_error;
+          }
+        }
+        rc = sqlite3OsTruncate(cs->file.pFile, origFileSize);
+        if( rc!=SQLITE_OK ) goto drain_error;
+      }
+      cs->staging.iUncommittedStart = origFileSize;
+      if( (sqlite3OsDeviceCharacteristics(cs->file.pFile)
+           & (SQLITE_IOCAP_POWERSAFE_OVERWRITE|SQLITE_IOCAP_ATOMIC))==0 ){
+        sectorSize = csClampedSectorSize(cs->file.pFile);
+      }
+    }
+
+    writeOff = origFileSize;
+    if( cs->staging.nRecentUncommitted==0 && sectorSize>1
+     && (writeOff % sectorSize)!=0 ){
+      writeOff += sectorSize - (writeOff % sectorSize);
+    }
+    if( cs->staging.nRecentUncommitted==0 ){
+      cs->staging.iUncommittedBatchStart = writeOff;
+    }
   }
 
   for(i=0; i<cs->staging.nPending; i++){
@@ -2057,7 +2106,7 @@ static int csDrainPendingToWal(ChunkStore *cs){
       int n = cs->staging.nWriteBuf-pos;
       if( n>65536 ) n = 65536;
       bWrote = 1;
-      rc = sqlite3OsWrite(cs->file.pFile, cs->staging.pWriteBuf+pos,
+      rc = sqlite3OsWrite(pTarget, cs->staging.pWriteBuf+pos,
                           n, writeOff+pos);
       if( rc!=SQLITE_OK ) goto drain_error;
       pos += n;
@@ -2091,13 +2140,13 @@ static int csDrainPendingToWal(ChunkStore *cs){
     csFillChunkHdr(recHdr, &pe->hash, (u32)pe->size);
 
     bWrote = 1;
-    rc = sqlite3OsWrite(cs->file.pFile, recHdr, CS_WAL_CHUNK_HDR_SIZE, writeOff);
+    rc = sqlite3OsWrite(pTarget, recHdr, CS_WAL_CHUNK_HDR_SIZE, writeOff);
     if( rc!=SQLITE_OK ) goto drain_error;
     writeOff += CS_WAL_CHUNK_HDR_SIZE;
 
     while( remaining > 0 ){
       int toWrite = remaining > 65536 ? 65536 : remaining;
-      rc = sqlite3OsWrite(cs->file.pFile, pSrc, toWrite, writeOff);
+      rc = sqlite3OsWrite(pTarget, pSrc, toWrite, writeOff);
       if( rc!=SQLITE_OK ) goto drain_error;
       pSrc += toWrite;
       writeOff += toWrite;
@@ -2107,7 +2156,7 @@ static int csDrainPendingToWal(ChunkStore *cs){
       static const u8 aZeroWin[65536];
       int toWrite = zeroTail > (i64)sizeof(aZeroWin)
                   ? (int)sizeof(aZeroWin) : (int)zeroTail;
-      rc = sqlite3OsWrite(cs->file.pFile, aZeroWin, toWrite, writeOff);
+      rc = sqlite3OsWrite(pTarget, aZeroWin, toWrite, writeOff);
       if( rc!=SQLITE_OK ) goto drain_error;
       writeOff += toWrite;
       zeroTail -= toWrite;
@@ -2116,9 +2165,13 @@ static int csDrainPendingToWal(ChunkStore *cs){
 
   cs->staging.nRecent += cs->staging.nPending;
   cs->staging.nRecentUncommitted += cs->staging.nPending;
-  cs->file.iFileSize = writeOff;
-  if( writeOff > cs->wal.iWalOffset ){
-    cs->wal.nWalData = writeOff - cs->wal.iWalOffset;
+  if( toSpill ){
+    cs->staging.nSpillSize = writeOff;
+  }else{
+    cs->file.iFileSize = writeOff;
+    if( writeOff > cs->wal.iWalOffset ){
+      cs->wal.nWalData = writeOff - cs->wal.iWalOffset;
+    }
   }
 
   cs->staging.nPending = 0;
@@ -2133,6 +2186,14 @@ static int csDrainPendingToWal(ChunkStore *cs){
   return SQLITE_OK;
 
 drain_error:
+  if( toSpill ){
+    if( cs->staging.nRecentUncommitted==0 ){
+      chunkStagingCloseSpill(&cs->staging);
+    }else if( bWrote && cs->staging.pSpillFile ){
+      (void)sqlite3OsTruncate(cs->staging.pSpillFile, origFileSize);
+    }
+    return rc;
+  }
   if( bWrote && cs->file.pFile ){
     sqlite3_file *pRetiredFile = 0;
     (void)csRollbackFailedAppend(cs, origFileSize, &pRetiredFile);

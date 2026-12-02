@@ -35,12 +35,21 @@ int chunkStagingRecentCount(const ChunkStaging *st){
   return st->nRecent;
 }
 
+void chunkStagingCloseSpill(ChunkStaging *st){
+  if( st->pSpillFile ){
+    sqlite3OsCloseFree(st->pSpillFile);
+    st->pSpillFile = 0;
+  }
+  st->nSpillSize = 0;
+}
+
 void chunkStagingResetAfterSweep(ChunkStaging *st){
   st->nPending = 0;
   st->nRecent = 0;
   st->nRecentUncommitted = 0;
   st->iUncommittedStart = 0;
   st->iUncommittedBatchStart = 0;
+  chunkStagingCloseSpill(st);
   sqlite3_free(st->aPendingHT);
   sqlite3_free(st->aPendingHTNext);
   st->aPendingHT = 0;

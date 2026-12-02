@@ -555,6 +555,7 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   pDst->staging.nRecentUncommitted = 0;
   pDst->staging.iUncommittedStart = 0;
   pDst->staging.iUncommittedBatchStart = 0;
+  chunkStagingCloseSpill(&pDst->staging);
   csRecentHTClear(pDst);
 
   pDst->file.pFile = pSrc->file.pFile;

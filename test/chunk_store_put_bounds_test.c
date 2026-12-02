@@ -1848,7 +1848,8 @@ static void testDrainPendingNewDbAndNonPsowAfterGc(void){
   removeDbAndDotLock(zNew);
   removeDbAndDotLock(zGc);
 
-  /* Part A: brand-new DB with >64MB uncommitted put. */
+  /* Part A: brand-new DB with >64MB uncommitted put spills to private temp
+  ** spill file (keeping heap bounded without poisoning concurrent readers). */
   pBig = (u8*)calloc(1, CS_PENDING_DRAIN_LIMIT);
   check("c6111_alloc_big", pBig!=0);
   if( !pBig ) return;
@@ -1859,13 +1860,30 @@ static void testDrainPendingNewDbAndNonPsowAfterGc(void){
   rc = chunkStoreOpen(&csW, 0, zNew, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
   check("c6111_new_open_w", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
+    ProllyHash hTail;
+    u8 *pGot = 0;
+    int nGot = 0;
+
     rc = chunkStoreLockAndRefresh(&csW);
     check("c6111_new_lock", rc==SQLITE_OK);
     rc = chunkStorePut(&csW, pBig, CS_PENDING_DRAIN_LIMIT, &hBig);
     check("c6111_new_put_big", rc==SQLITE_OK);
-    check("c6111_new_not_drained_to_empty", csW.staging.nRecentUncommitted==0);
+    check("c6111_new_spilled_to_temp",
+          csW.staging.nRecentUncommitted==1
+          && csW.staging.pSpillFile!=0
+          && csW.staging.nWriteBuf==0
+          && csW.file.iFileSize==0);
 
-    /* Concurrent reader opens brand-new DB while writer holds >64MB uncommitted. */
+    /* Reading spilled chunk back before commit reads from pSpillFile. */
+    rc = chunkStoreGet(&csW, &hBig, &pGot, &nGot);
+    check("c6111_new_read_spilled_before_commit",
+          rc==SQLITE_OK && nGot==CS_PENDING_DRAIN_LIMIT
+          && pGot!=0 && pGot[0]==0x42
+          && pGot[CS_PENDING_DRAIN_LIMIT - 1]==0x99);
+    sqlite3_free(pGot);
+    pGot = 0;
+
+    /* Concurrent reader opens brand-new DB while writer holds >64MB spilled. */
     memset(&csR, 0, sizeof(csR));
     rc = chunkStoreOpen(&csR, 0, zNew, SQLITE_OPEN_READONLY | SQLITE_OPEN_CREATE);
     if( rc==SQLITE_CANTOPEN ){
@@ -1877,8 +1895,35 @@ static void testDrainPendingNewDbAndNonPsowAfterGc(void){
       chunkStoreClose(&csR);
     }
 
+    /* Rollback closes temp spill file cleanly and keeps live DB untouched. */
+    chunkStoreRollback(&csW);
+    check("c6111_new_rollback_closes_spill",
+          csW.staging.pSpillFile==0 && csW.staging.nRecentUncommitted==0
+          && csW.file.iFileSize==0);
+
+    /* Re-spill + add trailing pending chunk + commit. */
+    rc = chunkStorePut(&csW, pBig, CS_PENDING_DRAIN_LIMIT, &hBig);
+    check("c6111_new_put_big_again", rc==SQLITE_OK && csW.staging.pSpillFile!=0);
+    rc = chunkStorePut(&csW, (const u8*)"after_spill", 11, &hTail);
+    check("c6111_new_put_tail", rc==SQLITE_OK);
     rc = chunkStoreCommit(&csW);
-    check("c6111_new_commit", rc==SQLITE_OK);
+    check("c6111_new_commit", rc==SQLITE_OK && csW.staging.pSpillFile==0);
+
+    /* Reading both chunks after commit uses updated live-file offsets. */
+    rc = chunkStoreGet(&csW, &hBig, &pGot, &nGot);
+    check("c6111_new_read_big_after_commit",
+          rc==SQLITE_OK && nGot==CS_PENDING_DRAIN_LIMIT
+          && pGot!=0 && pGot[0]==0x42
+          && pGot[CS_PENDING_DRAIN_LIMIT - 1]==0x99);
+    sqlite3_free(pGot);
+    pGot = 0;
+    rc = chunkStoreGet(&csW, &hTail, &pGot, &nGot);
+    check("c6111_new_read_tail_after_commit",
+          rc==SQLITE_OK && nGot==11 && pGot!=0
+          && memcmp(pGot, "after_spill", 11)==0);
+    sqlite3_free(pGot);
+    pGot = 0;
+
     chunkStoreUnlock(&csW);
     chunkStoreClose(&csW);
 
@@ -1888,6 +1933,8 @@ static void testDrainPendingNewDbAndNonPsowAfterGc(void){
     if( rc==SQLITE_OK ){
       rc = chunkStoreHas(&csVerify, &hBig, &has);
       check("c6111_new_verify_has_big", rc==SQLITE_OK && has==1);
+      rc = chunkStoreHas(&csVerify, &hTail, &has);
+      check("c6111_new_verify_has_tail", rc==SQLITE_OK && has==1);
       chunkStoreClose(&csVerify);
     }
   }
