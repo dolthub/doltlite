@@ -86,7 +86,7 @@ do_test 3.0 {
 
 faultsim_save_and_close
 
-set merge_oom_results [list \
+set merge_no_conflict_oom_results [list \
   {0 40} \
   {1 {disk I/O error}} \
   {1 {merge source not found}} \
@@ -100,6 +100,10 @@ set merge_oom_results [list \
   {1 {cannot merge: schema change could not be applied: out of memory}} \
   {1 {cannot merge: schema change could not be applied: unable to open a temporary database file for storing temporary tables}} \
 ]
+
+set merge_oom_results [concat $merge_no_conflict_oom_results [list \
+  {1 {cannot merge: conflicts detected, autocommit transaction rolled back. Run the merge inside BEGIN/COMMIT to inspect dolt_conflicts and dolt_schema_conflicts, resolve with dolt_conflicts_resolve(), then commit with dolt_commit(). Conflicts are never committed as conflicts}} \
+]]
 
 do_faultsim_test 3.1 -faults oom-transient -prep {
   faultsim_restore_and_reopen
@@ -271,7 +275,7 @@ do_faultsim_test 8.1 -faults oom-transient -prep {
 } -body {
   db one {SELECT length(dolt_merge('side'))}
 } -test {
-  faultsim_test_result {*}$::merge_oom_results
+  faultsim_test_result {*}$::merge_no_conflict_oom_results
 }
 
 finish_test
