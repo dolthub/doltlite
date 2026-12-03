@@ -1236,7 +1236,9 @@ static int mergePass1BothSides(
    || (zName && theirSchemaChanged
        && prollyHashCompare(&c->aOurs[iOurs].root, &ancEntry->root)!=0)
    || (ourSchemaChanged && theirSchemaChanged &&
-       !prollyHashCompare(&c->aOurs[iOurs].schemaHash, &theirsEntry->schemaHash)) ){
+       !prollyHashCompare(&c->aOurs[iOurs].schemaHash, &theirsEntry->schemaHash))
+   || (zName && (oursChanged || theirsChanged || ourSchemaChanged || theirSchemaChanged)
+       && doltliteVirtualBaseMergeChecks(c->db, zName)) ){
     return mergePass1MergeTableData(
         c, zName, zLogicalName, pMergeOurs, pMergeAnc,
         pMergeTheirsRoot, ourSchemaChanged, theirSchemaChanged,

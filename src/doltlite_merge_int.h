@@ -727,6 +727,7 @@ struct VirtualBaseMerge {
 VirtualBaseCells *doltliteVirtualBaseCellsNew(void);
 void doltliteVirtualBaseCellsFree(VirtualBaseCells *p);
 int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc);
+int doltliteVirtualBaseMergeChecks(sqlite3 *db, const char *zTable);
 int doltliteVirtualBaseMergeTouches(sqlite3 *db, const char *zTable);
 
 typedef struct VbRow VbRow;
@@ -750,7 +751,8 @@ int mergeVbBind(
 );
 int mergeVbOneSided(const ThreeWayChange *p, MergeVbSides *pSides);
 int mergeWithKeyRecords(sqlite3*, const char *zTable, int bDropPolicy,
-                        const ThreeWayChange*, ThreeWayDiffCallback, void*);
+                        int bVbCheck, const ThreeWayChange*,
+                        ThreeWayDiffCallback, void*);
 void mergeVbConflictChange(
   const ThreeWayChange *p, const MergeVbSides *pSides, ThreeWayChange *pOut
 );

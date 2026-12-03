@@ -99,7 +99,6 @@ set merge_oom_results [list \
   {1 {failed to create merge commit}} \
   {1 {cannot merge: schema change could not be applied: out of memory}} \
   {1 {cannot merge: schema change could not be applied: unable to open a temporary database file for storing temporary tables}} \
-  {1 {cannot merge: conflicts detected, autocommit transaction rolled back. Run the merge inside BEGIN/COMMIT to inspect dolt_conflicts and dolt_schema_conflicts, resolve with dolt_conflicts_resolve(), then commit with dolt_commit(). Conflicts are never committed as conflicts}} \
 ]
 
 do_faultsim_test 3.1 -faults oom-transient -prep {
@@ -242,6 +241,32 @@ do_execsql_test 7.0 {
 faultsim_save_and_close
 
 do_faultsim_test 7.1 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db one {SELECT length(dolt_merge('side'))}
+} -test {
+  faultsim_test_result {*}$::merge_oom_results
+}
+
+# Regression #6197: cell-level merge under OOM fault injection must propagate
+# SQLITE_NOMEM rather than reporting a spurious data conflict.
+reset_db
+do_execsql_test 8.0 {
+  CREATE TABLE tc(id INTEGER PRIMARY KEY, a INT, b TEXT, c INT);
+  INSERT INTO tc VALUES(1, 10, 'base', 100);
+  SELECT length(dolt_commit('-Am', 'base'));
+  SELECT dolt_branch('side');
+  UPDATE tc SET a = 20 WHERE id = 1;
+  SELECT length(dolt_commit('-am', 'main edit a'));
+  SELECT dolt_checkout('side');
+  UPDATE tc SET b = 'side_val' WHERE id = 1;
+  SELECT length(dolt_commit('-am', 'side edit b'));
+  SELECT dolt_checkout('main');
+} {40 0 40 0 40 0}
+
+faultsim_save_and_close
+
+do_faultsim_test 8.1 -faults oom-transient -prep {
   faultsim_restore_and_reopen
 } -body {
   db one {SELECT length(dolt_merge('side'))}
