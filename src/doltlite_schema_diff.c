@@ -732,7 +732,7 @@ static int computeSchemaDiff(
     }else if( fromEntry->zSql && aTo[i].zSql
            && strcmp(fromEntry->zSql, aTo[i].zSql)!=0 ){
 
-      rc = appendSchemaDiffRow(pCur, aTo[i].zName, aTo[i].zName,
+      rc = appendSchemaDiffRow(pCur, fromEntry->zName, aTo[i].zName,
                                fromEntry->zSql, aTo[i].zSql);
       if( rc!=SQLITE_OK ) goto done;
     }
@@ -790,14 +790,16 @@ static int sdAppendRenameIfMatches(
   *pRenamed = 0;
   if( !zFilter ) return SQLITE_OK;
 
-  pTo = doltliteFindTableByName(aToTables, nToTables, zFilter);
-  if( pTo && pTo->iTable!=0 ){
+  pTo = doltliteFindTableByNameNoCase(aToTables, nToTables, zFilter);
+  if( pTo && pTo->iTable!=0
+   && !doltliteFindShadowOwner(db, aTo, nTo, pTo->zName) ){
     pFrom = sdRenamePartner(db, aFromTables, nFromTables,
                             aToTables, nToTables, pTo, 0, &rc);
     if( rc!=SQLITE_OK ) return rc;
     if( pFrom && pFrom->zName
-     && strcmp(pFrom->zName, zFilter)!=0
-     && !doltliteFindTableByName(aToTables, nToTables, pFrom->zName) ){
+     && sqlite3_stricmp(pFrom->zName, zFilter)!=0
+     && !doltliteFindShadowOwner(db, aFrom, nFrom, pFrom->zName)
+     && !doltliteFindTableByNameNoCase(aToTables, nToTables, pFrom->zName) ){
       pDropped = findSchemaEntry(aFrom, nFrom, pFrom->zName);
       pAdded = findSchemaEntry(aTo, nTo, zFilter);
       if( pDropped && pAdded && !findSchemaEntry(aFrom, nFrom, zFilter) ){
@@ -810,14 +812,16 @@ static int sdAppendRenameIfMatches(
     }
   }
 
-  pFrom = doltliteFindTableByName(aFromTables, nFromTables, zFilter);
-  if( pFrom && pFrom->iTable!=0 ){
+  pFrom = doltliteFindTableByNameNoCase(aFromTables, nFromTables, zFilter);
+  if( pFrom && pFrom->iTable!=0
+   && !doltliteFindShadowOwner(db, aFrom, nFrom, pFrom->zName) ){
     pTo = sdRenamePartner(db, aFromTables, nFromTables,
                           aToTables, nToTables, pFrom, 1, &rc);
     if( rc!=SQLITE_OK ) return rc;
     if( pTo && pTo->zName
-     && strcmp(pTo->zName, zFilter)!=0
-     && !doltliteFindTableByName(aToTables, nToTables, zFilter) ){
+     && sqlite3_stricmp(pTo->zName, zFilter)!=0
+     && !doltliteFindShadowOwner(db, aTo, nTo, pTo->zName)
+     && !doltliteFindTableByNameNoCase(aToTables, nToTables, zFilter) ){
       pDropped = findSchemaEntry(aFrom, nFrom, zFilter);
       pAdded = findSchemaEntry(aTo, nTo, pTo->zName);
       if( pDropped && pAdded && !findSchemaEntry(aFrom, nFrom, pTo->zName) ){
@@ -855,11 +859,13 @@ static int computeSchemaDiffFiltered(
   }
 
   pFrom = findSchemaEntry(aFrom, nFrom, zFilter);
-  if( pFrom && doltliteFindShadowOwner(db, aFrom, nFrom, pFrom->zName) ){
+  if( sdIsSqliteAutoindex(pFrom)
+   || (pFrom && doltliteFindShadowOwner(db, aFrom, nFrom, pFrom->zName)) ){
     pFrom = 0;
   }
   pTo = findSchemaEntry(aTo, nTo, zFilter);
-  if( pTo && doltliteFindShadowOwner(db, aTo, nTo, pTo->zName) ){
+  if( sdIsSqliteAutoindex(pTo)
+   || (pTo && doltliteFindShadowOwner(db, aTo, nTo, pTo->zName)) ){
     pTo = 0;
   }
   pTrigFrom = findSchemaEntryByType(aFrom, nFrom, "trigger", zFilter);
@@ -878,7 +884,7 @@ static int computeSchemaDiffFiltered(
           rc = appendSchemaDiffRow(pCur, "", pTo->zName, "", pTo->zSql);
         }
       }else if( pFrom->zSql && pTo->zSql && strcmp(pFrom->zSql, pTo->zSql)!=0 ){
-        rc = appendSchemaDiffRow(pCur, pTo->zName, pTo->zName,
+        rc = appendSchemaDiffRow(pCur, pFrom->zName, pTo->zName,
                                  pFrom->zSql, pTo->zSql);
       }
     }else if( pFrom && !renamed ){
@@ -892,7 +898,7 @@ static int computeSchemaDiffFiltered(
       rc = appendSchemaDiffRow(pCur, "", pTrigTo->zName, "", pTrigTo->zSql);
     }else if( pTrigFrom->zSql && pTrigTo->zSql
            && strcmp(pTrigFrom->zSql, pTrigTo->zSql)!=0 ){
-      rc = appendSchemaDiffRow(pCur, pTrigTo->zName, pTrigTo->zName,
+      rc = appendSchemaDiffRow(pCur, pTrigFrom->zName, pTrigTo->zName,
                                pTrigFrom->zSql, pTrigTo->zSql);
     }
   }else if( pTrigFrom ){
@@ -1041,14 +1047,22 @@ static int sdLoadFilteredSchemas(
                                  paTo, pnTo);
   if( rc!=SQLITE_OK ) return rc;
 
-  pTo = doltliteFindTableByName(aToTables, nToTables, zFilter);
+  pTo = doltliteFindTableByNameNoCase(aToTables, nToTables, zFilter);
   if( pTo && pTo->iTable!=0 ){
     pFrom = sdRenamePartner(db, aFromTables, nFromTables,
                             aToTables, nToTables, pTo, 0, &rc);
     if( rc!=SQLITE_OK ) return rc;
-    if( pFrom && pFrom->zName && strcmp(pFrom->zName, zFilter)!=0 ){
-      rc = sdAppendSchemaEntryByName(db, cs, pCache, pFromCatHash,
-                                     pFrom->zName, paFrom, pnFrom);
+    if( pFrom && pFrom->zName && sqlite3_stricmp(pFrom->zName, zFilter)!=0 ){
+      if( strchr(pFrom->zName, '_') ){
+        freeSchemaEntries(*paFrom, *pnFrom);
+        *paFrom = 0;
+        *pnFrom = 0;
+        rc = loadSchemaFromCatalog(db, cs, pCache, pFromCatHash,
+                                   paFrom, pnFrom);
+      }else{
+        rc = sdAppendSchemaEntryByName(db, cs, pCache, pFromCatHash,
+                                       pFrom->zName, paFrom, pnFrom);
+      }
       if( rc!=SQLITE_OK ) return rc;
       rc = sdAppendSchemaEntryByName(db, cs, pCache, pToCatHash,
                                      pFrom->zName, paTo, pnTo);
@@ -1056,17 +1070,24 @@ static int sdLoadFilteredSchemas(
     }
   }
 
-  pFrom = doltliteFindTableByName(aFromTables, nFromTables, zFilter);
+  pFrom = doltliteFindTableByNameNoCase(aFromTables, nFromTables, zFilter);
   if( pFrom && pFrom->iTable!=0 ){
     pTo = sdRenamePartner(db, aFromTables, nFromTables,
                           aToTables, nToTables, pFrom, 1, &rc);
     if( rc!=SQLITE_OK ) return rc;
-    if( pTo && pTo->zName && strcmp(pTo->zName, zFilter)!=0 ){
+    if( pTo && pTo->zName && sqlite3_stricmp(pTo->zName, zFilter)!=0 ){
       rc = sdAppendSchemaEntryByName(db, cs, pCache, pFromCatHash,
                                      pTo->zName, paFrom, pnFrom);
       if( rc!=SQLITE_OK ) return rc;
-      rc = sdAppendSchemaEntryByName(db, cs, pCache, pToCatHash,
-                                     pTo->zName, paTo, pnTo);
+      if( strchr(pTo->zName, '_') ){
+        freeSchemaEntries(*paTo, *pnTo);
+        *paTo = 0;
+        *pnTo = 0;
+        rc = loadSchemaFromCatalog(db, cs, pCache, pToCatHash, paTo, pnTo);
+      }else{
+        rc = sdAppendSchemaEntryByName(db, cs, pCache, pToCatHash,
+                                       pTo->zName, paTo, pnTo);
+      }
       if( rc!=SQLITE_OK ) return rc;
     }
   }
@@ -1113,6 +1134,25 @@ static int sdClose(sqlite3_vtab_cursor *cur){
   return SQLITE_OK;
 }
 
+static int sdRefError(
+  sqlite3 *db,
+  sqlite3_vtab *pVtab,
+  const char *zWhich,
+  const char *zRef,
+  int rc
+){
+  int csRc;
+  sqlite3_free(pVtab->zErrMsg);
+  pVtab->zErrMsg = 0;
+  csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
+  if( csRc!=SQLITE_OK ) return csRc;
+  if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_ERROR ) return rc;
+  pVtab->zErrMsg = sqlite3_mprintf(
+    "dolt_schema_diff: %s '%s' could not be resolved",
+    zWhich, zRef ? zRef : "");
+  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+}
+
 static int sdResolveOne(
   sqlite3 *db,
   sqlite3_vtab *pVtab,
@@ -1122,10 +1162,7 @@ static int sdResolveOne(
 ){
   int rc = doltliteResolveCatalogHashForRef(db, zRef, pCatHash);
   if( rc!=SQLITE_OK ){
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf(
-      "dolt_schema_diff: %s '%s' could not be resolved", zWhich, zRef);
-    return SQLITE_ERROR;
+    return sdRefError(db, pVtab, zWhich, zRef, rc);
   }
   return SQLITE_OK;
 }
@@ -1145,7 +1182,7 @@ static int sdResolveRefs(
     pVtab->zErrMsg = sqlite3_mprintf(
       "dolt_schema_diff requires from_ref and to_ref"
     );
-    return SQLITE_ERROR;
+    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
   }
 
   rc = sdResolveOne(db, pVtab, zFromRef, "from_ref", pFromCatHash);
@@ -1218,31 +1255,48 @@ static int sdParseArgs(
       if( zToRef ) zTableFilter = zToRef;
 
       rc = doltliteResolveCatalogHashForRef(db, zRangeFrom, &probe);
-      if( rc==SQLITE_OK ){
+      if( rc!=SQLITE_OK ){
+        rc = sdRefError(db, pVtab, "from_ref", zRangeFrom, rc);
+      }else{
         rc = doltliteResolveCatalogHashForRef(db, zRangeTo, &probe);
         if( rc!=SQLITE_OK ){
-          sqlite3_free(pVtab->zErrMsg);
-          pVtab->zErrMsg = sqlite3_mprintf(
-            "dolt_schema_diff: to_ref '%s' could not be resolved", zRangeTo);
+          rc = sdRefError(db, pVtab, "to_ref", zRangeTo, rc);
         }
-      }else{
-        sqlite3_free(pVtab->zErrMsg);
-        pVtab->zErrMsg = sqlite3_mprintf(
-          "dolt_schema_diff: from_ref '%s' could not be resolved", zRangeFrom);
       }
       if( rc==SQLITE_OK && rangeType==DOLTLITE_RANGE_THREE_DOT ){
         ProllyHash leftHash, rightHash, ancestor;
         char zAncestor[PROLLY_HASH_SIZE*2+1];
         rc = doltliteResolveRef(db, zRangeFrom, &leftHash);
-        if( rc==SQLITE_OK ) rc = doltliteResolveRef(db, zRangeTo, &rightHash);
+        if( rc!=SQLITE_OK ){
+          rc = sdRefError(db, pVtab, "from_ref", zRangeFrom, rc);
+        }else{
+          rc = doltliteResolveRef(db, zRangeTo, &rightHash);
+          if( rc!=SQLITE_OK ){
+            rc = sdRefError(db, pVtab, "to_ref", zRangeTo, rc);
+          }
+        }
         if( rc==SQLITE_OK ){
           if( prollyHashIsEmpty(&leftHash) || prollyHashIsEmpty(&rightHash) ){
             sqlite3_free(pVtab->zErrMsg);
             pVtab->zErrMsg = sqlite3_mprintf(
               "dolt_schema_diff: three-dot range requires commit refs");
-            rc = SQLITE_ERROR;
+            rc = pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
           }else{
             rc = doltliteFindAncestor(db, &leftHash, &rightHash, &ancestor);
+            if( rc!=SQLITE_OK ){
+              int csRc;
+              sqlite3_free(pVtab->zErrMsg);
+              pVtab->zErrMsg = 0;
+              csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
+              if( csRc!=SQLITE_OK ){
+                rc = csRc;
+              }else if( rc==SQLITE_NOTFOUND ){
+                pVtab->zErrMsg = sqlite3_mprintf(
+                  "dolt_schema_diff: no common ancestor for '%s...%s'",
+                  zRangeFrom, zRangeTo);
+                rc = pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+              }
+            }
           }
         }
         if( rc==SQLITE_OK ){
@@ -1255,7 +1309,7 @@ static int sdParseArgs(
       if( rc!=SQLITE_OK ){
         sqlite3_free(zRangeFrom);
         sqlite3_free(zRangeTo);
-        return rc==SQLITE_NOMEM ? rc : SQLITE_ERROR;
+        return rc;
       }
 
       zFromRef = zRangeFrom;
@@ -1271,7 +1325,7 @@ static int sdParseArgs(
           "Invalid argument to dolt_schema_diff: %s",
           zFromRef
         );
-        return SQLITE_ERROR;
+        return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
       }
     }
   }
@@ -1314,6 +1368,8 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
 
   freeSchemaDiffRows(c);
   c->iRow = 0;
+  sqlite3_free(v->base.zErrMsg);
+  v->base.zErrMsg = 0;
 
   if( !cs ) return SQLITE_OK;
   pBt = doltliteGetBtShared(db);
@@ -1351,6 +1407,9 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   if( rc!=SQLITE_OK ) goto sd_filter_done;
 
 sd_filter_done:
+  if( rc!=SQLITE_OK && !v->base.zErrMsg ){
+    rc = doltliteVtabMapChunkSourceError(&v->base, db, rc, rc);
+  }
   freeSchemaEntries(aFrom, nFrom);
   freeSchemaEntries(aTo, nTo);
   doltliteFreeCatalog(aFromTables, nFromTables);

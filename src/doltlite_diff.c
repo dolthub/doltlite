@@ -511,6 +511,23 @@ static int diffCompareVtabs(
   return SQLITE_OK;
 }
 
+static const SchemaEntry *diffFindVtabExact(
+  const SchemaEntry *aVtab,
+  int nVtab,
+  const char *zName
+){
+  int i;
+  if( !aVtab || !zName ) return 0;
+  for(i=0; i<nVtab; i++){
+    if( doltliteSchemaEntryIsVtab(&aVtab[i])
+     && aVtab[i].zName
+     && strcmp(aVtab[i].zName, zName)==0 ){
+      return &aVtab[i];
+    }
+  }
+  return 0;
+}
+
 static int diffFilteredTableRoots(
   DoltliteDiffCursor *pCur,
   sqlite3 *db,
@@ -544,9 +561,8 @@ static int diffFilteredTableRoots(
                               &aParentVtab, &nParentVtab);
   if( rc!=SQLITE_OK ) goto filtered_done;
 
-  if( doltliteFindVtabSchemaByName(aChildVtab, nChildVtab, pCur->zFilterTable)
-   || doltliteFindVtabSchemaByName(aParentVtab, nParentVtab,
-                                   pCur->zFilterTable) ){
+  if( diffFindVtabExact(aChildVtab, nChildVtab, pCur->zFilterTable)
+   || diffFindVtabExact(aParentVtab, nParentVtab, pCur->zFilterTable) ){
     struct TableEntry *aChild = 0, *aParent = 0;
     int nChild = 0, nParent = 0;
     rc = doltliteLoadCatalog(db, pChildCat, &aChild, &nChild, 0);
