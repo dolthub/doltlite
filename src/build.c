@@ -1011,7 +1011,11 @@ static void SQLITE_NOINLINE deleteTable(sqlite3 *db, Table *pTable){
   ** that no lookaside memory is used in this case either. */
   int nLookaside = 0;
   assert( db!=0 );
+#ifdef DOLTLITE_PROLLY
+  if( !db->mallocFailed && (pTable->tabFlags & (TF_Ephemeral|TF_Eponymous))==0 ){
+#else
   if( !db->mallocFailed && (pTable->tabFlags & TF_Ephemeral)==0 ){
+#endif
     nLookaside = sqlite3LookasideUsed(db, 0);
   }
 #endif

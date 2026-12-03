@@ -68,7 +68,7 @@ foreach {name sql msg} {
   drop        {DROP TABLE t} {no such table: dolt_blame_t}
   reset-gone  {SELECT dolt_reset('--hard','HEAD~1')} {no such table: dolt_blame_t}
   view        {DROP TABLE t; CREATE VIEW t AS SELECT 1 AS id}
-              {dolt_blame_t: table has no primary key}
+              {no such table: dolt_blame_t}
 } {
   reset_db
   execsql {

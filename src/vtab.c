@@ -1344,12 +1344,20 @@ int sqlite3VtabEponymousTableInit(Parse *pParse, Module *pMod){
   ** Pick the row-diff module before the cached columns are reused. */
   doltliteDiffShadowPrepare(db, pMod);
   /* The first xConnect caches this eponymous table's columns. A later
-  ** literal ref can name a different snapshot schema. Rebuild only when
-  ** nothing still references the cached table. */
-  if( pMod->pEpoTab && pMod->pEpoTab->nTabRef==1
-   && !(db->pVtabCtx && db->pVtabCtx->pTab==pMod->pEpoTab)
+  ** literal ref can name a different snapshot schema. Detach a stale
+  ** cache entry even when another active Parse/SrcItem still references
+  ** it: drop only the module's reference (leaving TF_Ephemeral clear so
+  ** codegen still emits OP_VOpen for the earlier reference) and let this
+  ** call construct a fresh Table for the new schema. */
+  if( pMod->pEpoTab
+   && !sqlite3VtabConstructing(db, pMod->pEpoTab)
    && doltliteHistoricalModuleStale(db, pMod) ){
-    sqlite3VtabEponymousTableClear(db, pMod);
+    if( pMod->pEpoTab->nTabRef==1 ){
+      sqlite3VtabEponymousTableClear(db, pMod);
+    }else{
+      sqlite3DeleteTable(db, pMod->pEpoTab);
+      pMod->pEpoTab = 0;
+    }
   }
 #endif
   if( pMod->pEpoTab ) return 1;
@@ -1403,7 +1411,12 @@ void sqlite3VtabEponymousTableClear(sqlite3 *db, Module *pMod){
 /* True when pTab is the eponymous table whose xConnect is on the stack.
 ** Swapping its module then would disconnect the constructor in progress. */
 int sqlite3VtabConstructing(sqlite3 *db, Table *pTab){
-  return db && pTab && db->pVtabCtx && db->pVtabCtx->pTab==pTab;
+  VtabCtx *pCtx;
+  if( !db || !pTab ) return 0;
+  for(pCtx=db->pVtabCtx; pCtx; pCtx=pCtx->pPrior){
+    if( pCtx->pTab==pTab ) return 1;
+  }
+  return 0;
 }
 #endif
 
