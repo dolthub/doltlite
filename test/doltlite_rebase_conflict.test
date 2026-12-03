@@ -674,4 +674,155 @@ foreach mode {autocommit begin} {
   } {0 1 1 1 dolt_rebase_feat 1 1 0 1 feat {1 2 3 10} ok}
 }
 
+# Issue #6218: dolt_rebase('--continue') after a conflict pause must respect
+# --empty=keep when the conflict is resolved with --ours (matching HEAD catalog).
+
+# 1. Linear rebase with --empty=keep resolved --ours keeps the empty commit.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 2 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f1');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 9 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main_diverge');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+}
+do_test rebase-6218-linear-empty-keep-ours {
+  set r1 [catchsql {SELECT dolt_rebase('--empty=keep', 'main')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+       [db one {SELECT dolt_hashof_db('HEAD') = dolt_hashof_db('HEAD~1')}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {1 0 1 feat {f1 main_diverge base} 1 {1 9} ok}
+
+# 2. Interactive rebase with --empty=keep resolved --ours for pick and reword.
+foreach {act msg expected_msg} {
+  pick   ignored   f1
+  reword {f1 kept} {f1 kept}
+} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    UPDATE t SET v = 2 WHERE id = 1;
+    SELECT dolt_commit('-am', 'f1');
+    INSERT INTO t VALUES(2, 20);
+    SELECT dolt_commit('-am', 'f2');
+    SELECT dolt_checkout('main');
+    UPDATE t SET v = 9 WHERE id = 1;
+    SELECT dolt_commit('-am', 'main_diverge');
+    SELECT dolt_checkout('feat');
+    BEGIN;
+    SELECT dolt_rebase('-i', '--empty=keep', 'main');
+    UPDATE dolt_rebase SET action = $act, commit_message = $msg WHERE rebase_order = 1;
+  }
+  do_test rebase-6218-interactive-empty-keep-$act {
+    set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {
+      SELECT dolt_conflicts_resolve('--ours', 't');
+      SELECT dolt_add('.');
+    }
+    set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {COMMIT}
+    list [lindex $r1 0] \
+         [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+         [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+         [db one {SELECT dolt_hashof_db('HEAD~1') = dolt_hashof_db('HEAD~2')}] \
+         [db eval {SELECT id, v FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } [list 1 0 1 [list f2 $expected_msg main_diverge base] 1 {1 9 2 20} ok]
+}
+
+# 3. Interactive rebase with --empty=keep: conflict on 'edit' resolved --ours
+#    creates the empty commit AND enters edit pause; clean edit continue must
+#    NOT create an extra duplicate empty commit.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 2 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f1');
+  INSERT INTO t VALUES(2, 20);
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 9 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main_diverge');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', '--empty=keep', 'main');
+  UPDATE dolt_rebase SET action = 'edit' WHERE rebase_order = 1;
+}
+do_test rebase-6218-interactive-empty-keep-edit-ours {
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  set mid_branch [db one {SELECT active_branch()}]
+  set mid_plan [db one {SELECT count(*) FROM dolt_rebase}]
+  set r3 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] [string match {*edit action paused*} [lindex $r2 1]] \
+       $mid_branch $mid_plan \
+       [lindex $r3 0] [string match {*Successfully rebased*} [lindex $r3 1]] \
+       [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+       [db one {SELECT dolt_hashof_db('HEAD~1') = dolt_hashof_db('HEAD~2')}] \
+       [db one {PRAGMA integrity_check}]
+} {1 0 1 dolt_rebase_feat 1 0 1 {f2 f1 main_diverge base} 1 ok}
+
+# 4. Interactive rebase with --empty=keep: conflict on 'squash' resolved --ours
+#    still amends the previous commit and appends the squashed commit message.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES(2, 20);
+  SELECT dolt_commit('-am', 'f1');
+  UPDATE t SET v = 2 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 9 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main_diverge');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', '--empty=keep', 'main');
+  UPDATE dolt_rebase SET action = 'squash' WHERE rebase_order = 2;
+}
+do_test rebase-6218-interactive-empty-keep-squash-ours {
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+       [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} [list 1 0 1 [list "f1\n\nf2" main_diverge base] {1 9 2 20} ok]
+
 finish_test

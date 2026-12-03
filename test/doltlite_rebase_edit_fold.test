@@ -266,4 +266,165 @@ do_test rebase-edit-savepoint-rollback-preserves-edit-commit {
        [db one {PRAGMA integrity_check}]
 } {0 {f2 f1-orig f1-amended base} ok}
 
+# Issue #6214: Interactive rebase squash/fixup after an empty pick/reword/edit
+# (dropped by default --empty=drop) must NOT amend the upstream commit; it must
+# promote the squash/fixup to a regular commit on top of upstream, and any
+# subsequent squash/fixup then amends that promoted commit.
+foreach anchor {pick reword edit} {
+  foreach fold {squash fixup} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+      INSERT INTO t VALUES(1, 1);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'feat');
+      INSERT INTO t VALUES(2, 2);
+      SELECT dolt_commit('-am', 'f_dup_of_main');
+      INSERT INTO t VALUES(3, 3);
+      SELECT dolt_commit('-am', 'f2');
+      INSERT INTO t VALUES(4, 4);
+      SELECT dolt_commit('-am', 'f3');
+      SELECT dolt_checkout('main');
+      INSERT INTO t VALUES(2, 2);
+      SELECT dolt_commit('-am', 'main_same');
+      SELECT dolt_checkout('feat');
+    }
+    set main_hash [db one {SELECT dolt_hashof('main')}]
+    execsql {
+      SELECT dolt_rebase('-i', 'main');
+      UPDATE dolt_rebase SET action = $anchor, commit_message = 'reworded_empty'
+        WHERE rebase_order = 1;
+      UPDATE dolt_rebase SET action = $fold WHERE rebase_order = 2;
+      UPDATE dolt_rebase SET action = $fold WHERE rebase_order = 3;
+    }
+    set prefix rebase-6214-direct-$anchor-$fold
+    set expected_top [expr {$fold eq "squash" ? "f2\n\nf3" : "f2"}]
+    do_test $prefix {
+      set res [catchsql {SELECT dolt_rebase('--continue')}]
+      list [lindex $res 0] \
+           [string match {*Successfully rebased*} [lindex $res 1]] \
+           [db one {SELECT active_branch()}] \
+           [expr {[db one {SELECT dolt_hashof('HEAD~1')}] eq $main_hash}] \
+           [expr {[db one {SELECT dolt_hashof('main')}] eq $main_hash}] \
+           [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+           [db eval {SELECT id, a FROM t ORDER BY id}] \
+           [db one {PRAGMA integrity_check}]
+    } [list 0 1 feat 1 1 [list $expected_top main_same base] {1 1 2 2 3 3 4 4} ok]
+  }
+}
+
+# Issue #6214: Upstream is the root commit (nParents==0); empty pick + squash/fixup
+# must succeed by promoting to a commit on top of root rather than failing.
+foreach fold {squash fixup} {
+  reset_db
+  execsql {
+    SELECT dolt_checkout('-b', 'feat');
+    SELECT dolt_commit('--allow-empty', '-m', 'empty_first');
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES(1);
+    SELECT dolt_commit('-Am', 'f2');
+  }
+  set root_hash [db one {SELECT dolt_hashof('main')}]
+  execsql {
+    SELECT dolt_rebase('-i', 'main');
+    UPDATE dolt_rebase SET action = $fold WHERE rebase_order = 2;
+  }
+  do_test rebase-6214-root-upstream-$fold {
+    set res [catchsql {SELECT dolt_rebase('--continue')}]
+    list [lindex $res 0] \
+         [string match {*Successfully rebased*} [lindex $res 1]] \
+         [expr {[db one {SELECT dolt_hashof('HEAD~1')}] eq $root_hash}] \
+         [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+         [db eval {SELECT id FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } {0 1 1 f2 1 ok}
+}
+
+# Issue #6214: Conflict pause where row 0 resolves --ours (empty under --empty=drop)
+# followed by squash/fixup must NOT amend upstream!
+foreach fold {squash fixup} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    UPDATE t SET v = 2 WHERE id = 1;
+    SELECT dolt_commit('-am', 'f1_conflict');
+    INSERT INTO t VALUES(2, 20);
+    SELECT dolt_commit('-am', 'f2');
+    INSERT INTO t VALUES(3, 30);
+    SELECT dolt_commit('-am', 'f3');
+    SELECT dolt_checkout('main');
+    UPDATE t SET v = 9 WHERE id = 1;
+    SELECT dolt_commit('-am', 'main_diverge');
+    SELECT dolt_checkout('feat');
+  }
+  set main_hash [db one {SELECT dolt_hashof('main')}]
+  execsql {
+    BEGIN;
+    SELECT dolt_rebase('-i', 'main');
+    UPDATE dolt_rebase SET action = $fold WHERE rebase_order = 2;
+    UPDATE dolt_rebase SET action = $fold WHERE rebase_order = 3;
+  }
+  set expected_top [expr {$fold eq "squash" ? "f2\n\nf3" : "f2"}]
+  do_test rebase-6214-paused-ours-then-$fold {
+    set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {
+      SELECT dolt_conflicts_resolve('--ours', 't');
+      SELECT dolt_add('.');
+    }
+    set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {COMMIT}
+    list [lindex $r1 0] \
+         [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+         [expr {[db one {SELECT dolt_hashof('HEAD~1')}] eq $main_hash}] \
+         [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+         [db eval {SELECT id, v FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } [list 1 0 1 1 [list $expected_top main_diverge base] {1 9 2 20 3 30} ok]
+}
+
+# Issue #6214: Empty pick followed by a conflicting squash/fixup inside BEGIN
+# must promote the paused step to 'pick' so resolving it does not amend upstream.
+foreach fold {squash fixup} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    SELECT dolt_commit('--allow-empty', '-m', 'f1_empty');
+    UPDATE t SET v = 2 WHERE id = 1;
+    SELECT dolt_commit('-am', 'f2_conflict');
+    SELECT dolt_checkout('main');
+    UPDATE t SET v = 9 WHERE id = 1;
+    SELECT dolt_commit('-am', 'main_diverge');
+    SELECT dolt_checkout('feat');
+  }
+  set main_hash [db one {SELECT dolt_hashof('main')}]
+  execsql {
+    BEGIN;
+    SELECT dolt_rebase('-i', 'main');
+    UPDATE dolt_rebase SET action = $fold WHERE rebase_order = 2;
+  }
+  do_test rebase-6214-empty-then-conflicting-$fold {
+    set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+    set paused_action [db one {SELECT action FROM dolt_rebase LIMIT 1}]
+    execsql {
+      SELECT dolt_conflicts_resolve('--theirs', 't');
+      SELECT dolt_add('.');
+    }
+    set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {COMMIT}
+    list [lindex $r1 0] \
+         $paused_action \
+         [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+         [expr {[db one {SELECT dolt_hashof('HEAD~1')}] eq $main_hash}] \
+         [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+         [db eval {SELECT id, v FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } {1 pick 0 1 1 {f2_conflict main_diverge base} {1 2} ok}
+}
+
 finish_test
