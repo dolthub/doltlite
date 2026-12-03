@@ -243,7 +243,7 @@ static int fkParentLookupInit(
       }
     }
   }else{
-    struct TableEntry *pParent = doltliteFindTableByName(aCur, nCur,
+    struct TableEntry *pParent = doltliteFindTableByNameNoCase(aCur, nCur,
                                                          zParentTable);
     if( pParent ){
       p->parentRoot = pParent->root;
@@ -555,8 +555,8 @@ static int fkParentExistedInAncestor(
   if( doltliteNonlocalFkParent(db, zParentTable, &zSchema, &zTarget) ){
     return SQLITE_OK;
   }
-  pA = doltliteFindTableByName(aAnc, nAnc, zParentTable);
-  pC = doltliteFindTableByName(aCur, nCur, zParentTable);
+  pA = doltliteFindTableByNameNoCase(aAnc, nAnc, zParentTable);
+  pC = doltliteFindTableByNameNoCase(aCur, nCur, zParentTable);
   if( !pA && pC && pC->iTable>1 ){
     pA = doltliteFindTableByNumber(aAnc, nAnc, pC->iTable);
   }
@@ -804,7 +804,7 @@ static int fkCheckSpec(
   int rc;
   const char *zSchema, *zTarget;
   if( !childChanged && !parentChanged ) return SQLITE_OK;
-  bParentMissing = !doltliteFindTableByName(aCur, nCur, zParent)
+  bParentMissing = !doltliteFindTableByNameNoCase(aCur, nCur, zParent)
       && !doltliteNonlocalFkParent(db, zParent, &zSchema, &zTarget);
   if( bParentMissing ){
     FkSchemaConflict conflict = {zTable, 0};

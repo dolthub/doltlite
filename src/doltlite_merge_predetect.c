@@ -170,9 +170,9 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
       pEditSe = findSchemaEntry(aEdit, nEdit, zTable);
       if( !pDropSe || !pEditSe || !pDropSe->zSql || !pEditSe->zSql ) continue;
       if( strcmp(pDropSe->zSql, c->aAncSchema[i].zSql)==0 ) continue;
-      pAncCat = doltliteFindTableByName(c->aAnc, c->nAnc, zTable);
-      pDropCatEnt = doltliteFindTableByName(aDropCat, nDropCat, zTable);
-      pEditCatEnt = doltliteFindTableByName(aEditCat, nEditCat, zTable);
+      pAncCat = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zTable);
+      pDropCatEnt = doltliteFindTableByNameNoCase(aDropCat, nDropCat, zTable);
+      pEditCatEnt = doltliteFindTableByNameNoCase(aEditCat, nEditCat, zTable);
       if( !pAncCat || !pEditCatEnt ) continue;
       if( prollyHashCompare(&pAncCat->root, &pEditCatEnt->root)==0 ) continue;
       if( parseColumns(c->aAncSchema[i].zSql, &aAncCols, &nAncCols)!=SQLITE_OK ){
@@ -694,21 +694,32 @@ static int mergePass1CheckIndexOverDivergentAdd(MergePass1Ctx *c){
   for(side=0; side<2; side++){
     SchemaEntry *aNew = side ? c->aTheirsSchema : c->aOursSchema;
     int nNew = side ? c->nTheirsSchema : c->nOursSchema;
-    char *zCol = 0;
-    int i = mergeIndexOverDivergentAdd(c->aAncSchema, c->nAncSchema, aNew, nNew,
-        side ? c->aOursSchema : c->aTheirsSchema,
-        side ? c->nOursSchema : c->nTheirsSchema, 0, &zCol, 0);
-    if( i<0 ) continue;
-    if( c->pzErrMsg ){
-      sqlite3_free(*c->pzErrMsg);
-      *c->pzErrMsg = sqlite3_mprintf(
-          "cannot merge: index '%s' covers column '%s' of table '%s', "
-          "which only one branch added while the other also changed "
-          "the table; drop or recreate the index, then merge",
-          aNew[i].zName, zCol ? zCol : "", aNew[i].zTblName);
+    SchemaEntry *aOther = side ? c->aOursSchema : c->aTheirsSchema;
+    int nOther = side ? c->nOursSchema : c->nTheirsSchema;
+    int i = 0;
+    while( 1 ){
+      char *zCol = 0;
+      i = mergeIndexOverDivergentAdd(c->aAncSchema, c->nAncSchema, aNew, nNew,
+          aOther, nOther, i, &zCol, 0);
+      if( i<0 ) break;
+      if( hasSchemaConflictObject(*c->ppConflictTables, *c->pnConflictTables,
+                                  aNew[i].zName)
+       || findSchemaEntry(aOther, nOther, aNew[i].zName)!=0 ){
+        sqlite3_free(zCol);
+        i++;
+        continue;
+      }
+      if( c->pzErrMsg ){
+        sqlite3_free(*c->pzErrMsg);
+        *c->pzErrMsg = sqlite3_mprintf(
+            "cannot merge: index '%s' covers column '%s' of table '%s', "
+            "which only one branch added while the other also changed "
+            "the table; drop or recreate the index, then merge",
+            aNew[i].zName, zCol ? zCol : "", aNew[i].zTblName);
+      }
+      sqlite3_free(zCol);
+      return SQLITE_ERROR;
     }
-    sqlite3_free(zCol);
-    return SQLITE_ERROR;
   }
   return SQLITE_OK;
 }
@@ -1153,7 +1164,7 @@ static int mergePreNormalizeTableRename(
           if( strcmp(pDep->zType, "trigger")==0 ){
             if( !mechanical ) continue;
           }else if( strcmp(pDep->zType, "view")!=0 || !pDep->zSql
-           || !mergeSqlNamesColumn(pDep->zSql, pDep->zType, pNewT->zName) ){
+           || !mergeSqlNamesTable(pDep->zSql, pDep->zType, pNewT->zName) ){
             continue;
           }
         }
@@ -1190,9 +1201,9 @@ static int mergePreNormalizeTableRename(
       /* The side's catalog entry follows the row back to the old name. */
       {
         struct TableEntry *pEnt =
-            doltliteFindTableByName(aSideEnt, nSideEnt, pNewT->zName);
+            doltliteFindTableByNameNoCase(aSideEnt, nSideEnt, pNewT->zName);
         struct TableEntry *pEntAnc =
-            doltliteFindTableByName(aAnc, nAnc, pAncT->zName);
+            doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
         if( pEnt ){
           char *z = sqlite3_mprintf("%s", pAncT->zName);
           if( !z ) return SQLITE_NOMEM;
@@ -1429,9 +1440,9 @@ int mergePreNormalizeRenamedDependents(
     /* A name-reusing rename is ambiguous once the other side edited a row. */
     if( bPureO && mergePairsReuseAncestorName(pAncT->zSql, azRenO, nRenO) ){
       struct TableEntry *pAncEnt =
-          doltliteFindTableByName(aAnc, nAnc, pAncT->zName);
+          doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
       struct TableEntry *pOthEnt =
-          doltliteFindTableByName(aTheirs, nTheirs, pAncT->zName);
+          doltliteFindTableByNameNoCase(aTheirs, nTheirs, pAncT->zName);
       if( pAncEnt && pOthEnt
        && prollyHashCompare(&pAncEnt->root, &pOthEnt->root)!=0 ){
         bPureO = 0;
@@ -1439,9 +1450,9 @@ int mergePreNormalizeRenamedDependents(
     }
     if( bPureT && mergePairsReuseAncestorName(pAncT->zSql, azRenT, nRenT) ){
       struct TableEntry *pAncEnt =
-          doltliteFindTableByName(aAnc, nAnc, pAncT->zName);
+          doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
       struct TableEntry *pOthEnt =
-          doltliteFindTableByName(aOurs, nOurs, pAncT->zName);
+          doltliteFindTableByNameNoCase(aOurs, nOurs, pAncT->zName);
       if( pAncEnt && pOthEnt
        && prollyHashCompare(&pAncEnt->root, &pOthEnt->root)!=0 ){
         bPureT = 0;
@@ -1456,10 +1467,10 @@ int mergePreNormalizeRenamedDependents(
 
     for(i=0; i<2; i++){
       SchemaEntry *pSide = i ? pTheirT : pOurT;
-      struct TableEntry *pAnc = doltliteFindTableByName(aAnc, nAnc, pAncT->zName);
-      struct TableEntry *pSideEnt = doltliteFindTableByName(
+      struct TableEntry *pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
+      struct TableEntry *pSideEnt = doltliteFindTableByNameNoCase(
           i ? aTheirs : aOurs, i ? nTheirs : nOurs, pAncT->zName);
-      struct TableEntry *pOther = doltliteFindTableByName(
+      struct TableEntry *pOther = doltliteFindTableByNameNoCase(
           i ? aOurs : aTheirs, i ? nOurs : nTheirs, pAncT->zName);
       int bEvidence;
       if( !(i ? nRenT : nRenO) || !pAnc || !pOther || !pSideEnt ) continue;
@@ -1696,11 +1707,11 @@ int mergePreNormalizeRenamedDependents(
     }
     {
       struct TableEntry *pEntAnc =
-          doltliteFindTableByName(aAnc, nAnc, pAncT->zName);
+          doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
       struct TableEntry *pEntOurs =
-          doltliteFindTableByName(aOurs, nOurs, pAncT->zName);
+          doltliteFindTableByNameNoCase(aOurs, nOurs, pAncT->zName);
       struct TableEntry *pEntTheirs =
-          doltliteFindTableByName(aTheirs, nTheirs, pAncT->zName);
+          doltliteFindTableByNameNoCase(aTheirs, nTheirs, pAncT->zName);
       struct TableEntry *pEntBase = bBaseOurs ? pEntOurs
                                   : (bBaseTheirs ? pEntTheirs : pEntAnc);
       if( pEntAnc && pEntOurs && pEntTheirs && pEntBase ){

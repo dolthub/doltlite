@@ -1,0 +1,631 @@
+# Regression tests for Seam D merge catalog, case-insensitivity, pre-lift,
+# fallback filtering, token rewriting, dual-rename index, and trigger/table
+# conflict namespace issues (#6183, #6185, #6189, #6191, #6192, #6194, #6195).
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+# ---------------------------------------------------------------------------
+# #6183: Reusing a dropped highest-numbered table's iTable for a new index
+# must NOT silently drop theirs' table row or schema-only modifications.
+# ---------------------------------------------------------------------------
+
+do_test merge-6183-row-mod-vs-drop-index-reuse {
+  reset_db
+  execsql {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT);
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t1 VALUES(1, 10);
+    INSERT INTO t2 VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    INSERT INTO t2 VALUES(2, 'from_theirs');
+    SELECT dolt_commit('-Am', 'theirs modifies t2 rows');
+    SELECT dolt_checkout('main');
+    DROP TABLE t2;
+    CREATE INDEX idx_t1_a ON t1(a);
+    SELECT dolt_commit('-Am', 'ours drops t2 and creates index reusing iTable');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $ic
+} {1 1 t2 ok}
+
+do_test merge-6183-schema-only-mod-vs-drop-index-reuse {
+  reset_db
+  execsql {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT);
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t1 VALUES(1, 10);
+    INSERT INTO t2 VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t2 ADD COLUMN extra TEXT;
+    SELECT dolt_commit('-Am', 'theirs schema-only alter on t2');
+    SELECT dolt_checkout('main');
+    DROP TABLE t2;
+    CREATE INDEX idx_t1_a ON t1(a);
+    SELECT dolt_commit('-Am', 'ours drops t2 and creates index reusing iTable');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $ic
+} {1 1 t2 ok}
+
+do_test merge-6183-symmetric-ours-mod-vs-theirs-drop-index-reuse {
+  reset_db
+  execsql {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT);
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t1 VALUES(1, 10);
+    INSERT INTO t2 VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    DROP TABLE t2;
+    CREATE INDEX idx_t1_a ON t1(a);
+    SELECT dolt_commit('-Am', 'theirs drops t2 and creates index');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t2 ADD COLUMN extra TEXT;
+    SELECT dolt_commit('-Am', 'ours alters t2');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $ic
+} {1 1 t2 ok}
+
+# ---------------------------------------------------------------------------
+# #6185: Case-insensitive table/index/sequence names and case-only renames.
+# ---------------------------------------------------------------------------
+
+do_test merge-6185-dual-add-table-case-conflict {
+  reset_db
+  execsql {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    CREATE TABLE users(id INTEGER PRIMARY KEY, b TEXT);
+    INSERT INTO users VALUES(1, 'theirs');
+    SELECT dolt_commit('-Am', 'theirs users');
+    SELECT dolt_checkout('main');
+    CREATE TABLE Users(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO Users VALUES(1, 42);
+    SELECT dolt_commit('-Am', 'ours Users');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set cnt [execsql {SELECT count(*) FROM sqlite_master WHERE type='table' AND lower(name)='users'}]
+  set conflicts [execsql {SELECT lower(table_name) FROM dolt_schema_conflicts}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $cnt $conflicts $ic
+} {1 1 1 users ok}
+
+do_test merge-6185-dual-add-table-case-equivalent {
+  reset_db
+  execsql {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    CREATE TABLE users(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO users VALUES(2, 'from_theirs');
+    SELECT dolt_commit('-Am', 'theirs users');
+    SELECT dolt_checkout('main');
+    CREATE TABLE Users(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO Users VALUES(1, 'from_ours');
+    SELECT dolt_commit('-Am', 'ours Users');
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set cnt [execsql {SELECT count(*) FROM sqlite_master WHERE type='table' AND lower(name)='users'}]
+  set rows [execsql {SELECT id, v FROM Users ORDER BY id}]
+  set ic [execsql {PRAGMA integrity_check}]
+  list [lindex $rc 0] $cnt $rows $ic
+} {0 1 {1 from_ours 2 from_theirs} ok}
+
+do_test merge-6185-table-vs-view-case-collision {
+  reset_db
+  execsql {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    CREATE VIEW users AS SELECT 1 AS x;
+    SELECT dolt_commit('-Am', 'theirs view users');
+    SELECT dolt_checkout('main');
+    CREATE TABLE Users(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO Users VALUES(1, 'ours');
+    SELECT dolt_commit('-Am', 'ours table Users');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set objs [execsql {SELECT type, name FROM sqlite_master WHERE lower(name)='users' ORDER BY type, name}]
+  set conflicts [execsql {SELECT lower(table_name) FROM dolt_schema_conflicts}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $objs $conflicts $ic
+} {1 1 {table Users} users ok}
+
+do_test merge-6185-case-only-table-rename-with-index {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE INDEX idx_t_v ON t(v);
+    INSERT INTO t VALUES(1, 'a');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    INSERT INTO t VALUES(2, 'b');
+    SELECT dolt_commit('-Am', 'theirs row');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME TO t_tmp;
+    ALTER TABLE t_tmp RENAME TO T;
+    INSERT INTO T VALUES(3, 'c');
+    SELECT dolt_commit('-Am', 'ours case-only rename');
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set rows [execsql {SELECT id, v FROM T ORDER BY id}]
+  set idxrow [execsql {SELECT id FROM T INDEXED BY idx_t_v WHERE v='b'}]
+  set ic [execsql {PRAGMA integrity_check}]
+  list [lindex $rc 0] $rows $idxrow $ic
+} {0 {1 a 2 b 3 c} 2 ok}
+
+do_test merge-6185-sqlite-sequence-case-only-rename {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+    INSERT INTO t(v) VALUES('base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME TO t_tmp;
+    ALTER TABLE t_tmp RENAME TO T;
+    INSERT INTO T(v) VALUES('o1');
+    SELECT dolt_commit('-Am', 'ours case-only rename autoinc');
+    SELECT dolt_checkout('theirs');
+    INSERT INTO t(id, v) VALUES(10, 't10');
+    SELECT dolt_commit('-Am', 'theirs autoinc higher seq');
+    SELECT dolt_checkout('main');
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set seqcnt [execsql {SELECT count(*) FROM sqlite_sequence WHERE lower(name)='t'}]
+  set seqval [execsql {SELECT seq FROM sqlite_sequence WHERE lower(name)='t'}]
+  set ic [execsql {PRAGMA integrity_check}]
+  list [lindex $rc 0] $seqcnt $seqval $ic
+} {0 1 10 ok}
+
+do_test merge-6185-sqlite-sequence-case-merge {
+  reset_db
+  execsql {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+    INSERT INTO users(v) VALUES('t1'), ('t2'), ('t3');
+    DELETE FROM users WHERE id <= 2;
+    SELECT dolt_commit('-Am', 'theirs autoinc');
+    SELECT dolt_checkout('main');
+    CREATE TABLE Users(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+    INSERT INTO Users(v) VALUES('o1');
+    SELECT dolt_commit('-Am', 'ours autoinc');
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set seqcnt [execsql {SELECT count(*) FROM sqlite_sequence WHERE lower(name)='users'}]
+  set seqval [execsql {SELECT seq FROM sqlite_sequence WHERE lower(name)='users'}]
+  set ic [execsql {PRAGMA integrity_check}]
+  list [lindex $rc 0] $seqcnt $seqval $ic
+} {0 1 3 ok}
+
+# ---------------------------------------------------------------------------
+# #6189: mergePreLiftIndexOverAddedColumn must not mask same-name index
+# collisions or abort merges on schema-conflicted tables.
+# ---------------------------------------------------------------------------
+
+do_test merge-6189-dual-add-same-name-index-over-added-cols {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t ADD COLUMN col_b INT;
+    CREATE INDEX IDX_X ON t(col_b);
+    SELECT dolt_commit('-Am', 'theirs adds col_b and IDX_X');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t ADD COLUMN col_a INT;
+    CREATE INDEX idx_x ON t(col_a);
+    SELECT dolt_commit('-Am', 'ours adds col_a and idx_x');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] [string match {*already exists*} [lindex $rc 1]] $conflicts $ic
+} {1 1 0 t ok}
+
+do_test merge-6189-dual-add-same-name-index-one-added-col-one-anc-col {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t ADD COLUMN col_b INT;
+    CREATE INDEX IDX_X ON t(a);
+    SELECT dolt_commit('-Am', 'theirs adds col_b and IDX_X on a');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t ADD COLUMN col_a INT;
+    CREATE INDEX idx_x ON t(col_a);
+    SELECT dolt_commit('-Am', 'ours adds col_a and idx_x on col_a');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] [string match {*already exists*} [lindex $rc 1]] $conflicts $ic
+} {1 1 0 t ok}
+
+do_test merge-6189-theirs-lifted-index-on-table-schema-conflict {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t ADD COLUMN c INT;
+    ALTER TABLE t ADD COLUMN d INT;
+    CREATE INDEX idx_d ON t(d);
+    SELECT dolt_commit('-Am', 'theirs adds c INT, d INT, idx_d');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t ADD COLUMN c TEXT;
+    SELECT dolt_commit('-Am', 'ours adds c TEXT');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set has_idx_d [execsql {SELECT count(*) FROM sqlite_master WHERE name='idx_d'}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] [string match {*no such column*} [lindex $rc 1]] $conflicts $has_idx_d $ic
+} {1 1 0 t 0 ok}
+
+do_test merge-6189-ours-lifted-index-preserved-on-table-schema-conflict {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t ADD COLUMN c INT;
+    ALTER TABLE t ADD COLUMN d INT;
+    CREATE INDEX idx_d ON t(d);
+    SELECT dolt_commit('-Am', 'theirs adds c INT, d INT, idx_d');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t ADD COLUMN c TEXT;
+    ALTER TABLE t ADD COLUMN col_o INT DEFAULT 7;
+    CREATE INDEX idx_o ON t(col_o);
+    SELECT dolt_commit('-Am', 'ours adds c TEXT, col_o, idx_o');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set has_idx_d [execsql {SELECT count(*) FROM sqlite_master WHERE name='idx_d'}]
+  set has_idx_o [execsql {SELECT count(*) FROM sqlite_master WHERE name='idx_o'}]
+  set idx_lookup [execsql {SELECT id FROM t INDEXED BY idx_o WHERE col_o=7}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $has_idx_d $has_idx_o $idx_lookup $ic
+} {1 1 t 0 1 1 ok}
+
+# ---------------------------------------------------------------------------
+# #6191: Schema-conflicted views and triggers dropped by ours must NOT be
+# installed live from aFallback.
+# ---------------------------------------------------------------------------
+
+do_test merge-6191-dropped-view-vs-modified-view {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    CREATE VIEW v AS SELECT id FROM t;
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    DROP VIEW v;
+    CREATE VIEW v AS SELECT id, a FROM t;
+    SELECT dolt_commit('-Am', 'theirs modifies view v');
+    SELECT dolt_checkout('main');
+    DROP VIEW v;
+    SELECT dolt_commit('-Am', 'ours drops view v');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT "table", num_conflicts FROM dolt_conflicts ORDER BY "table"}]
+  set has_v [execsql {SELECT count(*) FROM sqlite_master WHERE type='view' AND name='v'}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $has_v $ic
+} {1 1 {dolt_schemas 1} 0 ok}
+
+do_test merge-6191-dropped-trigger-vs-modified-trigger {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    CREATE TABLE log(x INT);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.id); END;
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    DROP TRIGGER tr;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END;
+    SELECT dolt_commit('-Am', 'theirs modifies trigger tr');
+    SELECT dolt_checkout('main');
+    DROP TRIGGER tr;
+    SELECT dolt_commit('-Am', 'ours drops trigger tr');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT "table", num_conflicts FROM dolt_conflicts ORDER BY "table"}]
+  set has_tr [execsql {SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='tr'}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $has_tr $ic
+} {1 1 {dolt_schemas 1} 0 ok}
+
+# ---------------------------------------------------------------------------
+# #6192: mergeRewriteTokens must not corrupt SQL keywords or table/header
+# identifiers in dependent views and triggers.
+# ---------------------------------------------------------------------------
+
+foreach dir {forward reverse} {
+  do_test merge-6192-rename-col-to-row-with-trigger-$dir {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+      CREATE TABLE log(x INT);
+      INSERT INTO t VALUES(1, 10, 100);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      ALTER TABLE t RENAME COLUMN b TO b2;
+      INSERT INTO t VALUES(2, 20, 200);
+      SELECT dolt_commit('-Am', 'side renames b');
+      SELECT dolt_checkout('main');
+      ALTER TABLE t RENAME COLUMN a TO row;
+      CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN
+        INSERT INTO log VALUES(NEW.row);
+      END;
+      SELECT dolt_commit('-Am', 'main renames a to row and adds trigger');
+    }
+    if {$dir eq "reverse"} {
+      execsql {SELECT dolt_checkout('side')}
+      set rc [catchsql {SELECT dolt_merge('main')}]
+    } else {
+      set rc [catchsql {SELECT dolt_merge('side')}]
+    }
+    execsql {INSERT INTO t(id, row, b2) VALUES(3, 33, 300)}
+    set logvals [execsql {SELECT x FROM log ORDER BY x}]
+    set rows [execsql {SELECT id, row, b2 FROM t ORDER BY id}]
+    set ic [execsql {PRAGMA integrity_check}]
+    list [lindex $rc 0] $logvals $rows $ic
+  } {0 33 {1 10 100 2 20 200 3 33 300} ok}
+
+  do_test merge-6192-rename-col-to-end-with-trigger-$dir {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+      CREATE TABLE log(x INT);
+      INSERT INTO t VALUES(1, 10, 100);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      ALTER TABLE t RENAME COLUMN b TO b2;
+      SELECT dolt_commit('-Am', 'side renames b');
+      SELECT dolt_checkout('main');
+      ALTER TABLE t RENAME COLUMN a TO "end";
+      CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log VALUES(NEW."end");
+      END;
+      SELECT dolt_commit('-Am', 'main renames a to end and adds trigger');
+    }
+    if {$dir eq "reverse"} {
+      execsql {SELECT dolt_checkout('side')}
+      set rc [catchsql {SELECT dolt_merge('main')}]
+    } else {
+      set rc [catchsql {SELECT dolt_merge('side')}]
+    }
+    execsql {INSERT INTO t(id, "end", b2) VALUES(2, 77, 200)}
+    set logvals [execsql {SELECT x FROM log ORDER BY x}]
+    set ic [execsql {PRAGMA integrity_check}]
+    list [lindex $rc 0] $logvals $ic
+  } {0 77 ok}
+
+  do_test merge-6192-rename-col-to-table-name-with-view-$dir {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+      INSERT INTO t VALUES(1, 10, 100);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      ALTER TABLE t RENAME COLUMN b TO b2;
+      INSERT INTO t VALUES(2, 20, 200);
+      SELECT dolt_commit('-Am', 'side renames b');
+      SELECT dolt_checkout('main');
+      ALTER TABLE t RENAME COLUMN a TO t;
+      CREATE VIEW v AS SELECT id, t FROM t;
+      SELECT dolt_commit('-Am', 'main renames a to t and adds view');
+    }
+    if {$dir eq "reverse"} {
+      execsql {SELECT dolt_checkout('side')}
+      set rc [catchsql {SELECT dolt_merge('main')}]
+    } else {
+      set rc [catchsql {SELECT dolt_merge('side')}]
+    }
+    set vrows [execsql {SELECT id, t FROM v ORDER BY id}]
+    set ic [execsql {PRAGMA integrity_check}]
+    list [lindex $rc 0] $vrows $ic
+  } {0 {1 10 2 20} ok}
+
+  do_test merge-6192-rename-table-to-order-with-view-$dir {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+      INSERT INTO t VALUES(1, 10);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'side');
+      INSERT INTO t VALUES(2, 20);
+      SELECT dolt_commit('-Am', 'side inserts row');
+      SELECT dolt_checkout('main');
+      ALTER TABLE t RENAME TO "order";
+      CREATE VIEW v AS SELECT id, a FROM "order" ORDER BY id;
+      SELECT dolt_commit('-Am', 'main renames t to order and adds view');
+    }
+    if {$dir eq "reverse"} {
+      execsql {SELECT dolt_checkout('side')}
+      set rc [catchsql {SELECT dolt_merge('main')}]
+    } else {
+      set rc [catchsql {SELECT dolt_merge('side')}]
+    }
+    set vrows [execsql {SELECT id, a FROM v}]
+    set ic [execsql {PRAGMA integrity_check}]
+    list [lindex $rc 0] $vrows $ic
+  } {0 {1 10 2 20} ok}
+}
+
+# ---------------------------------------------------------------------------
+# #6194: mergeIndexFollowsDualRename must find the first '(' via tokenizer,
+# not strrchr('('), so expression and partial indexes are compared fully.
+# ---------------------------------------------------------------------------
+
+do_test merge-6194-dual-rename-differing-expr-index-conflicts {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c INT);
+    CREATE INDEX idx_e ON t(a, lower(b));
+    INSERT INTO t VALUES(1, 10, 'Hello', 100);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t RENAME TO t_theirs;
+    DROP INDEX idx_e;
+    CREATE INDEX idx_e ON t_theirs(c, lower(b));
+    SELECT dolt_commit('-Am', 'theirs renames t and changes expr index');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME TO t_ours;
+    SELECT dolt_commit('-Am', 'ours renames t');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $ic
+} {1 1 t_ours ok}
+
+do_test merge-6194-dual-rename-differing-partial-index-conflicts {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
+    CREATE INDEX idx_p ON t(a) WHERE (b > 0);
+    INSERT INTO t VALUES(1, 10, 5, 100);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t RENAME TO t_theirs;
+    DROP INDEX idx_p;
+    CREATE INDEX idx_p ON t_theirs(c) WHERE (b > 0);
+    SELECT dolt_commit('-Am', 'theirs renames t and changes partial index');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME TO t_ours;
+    SELECT dolt_commit('-Am', 'ours renames t');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT table_name FROM dolt_schema_conflicts ORDER BY table_name}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $ic
+} {1 1 t_ours ok}
+
+do_test merge-6194-dual-rename-unchanged-expr-partial-index-ok {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT);
+    CREATE INDEX idx_e ON t(a, lower(b)) WHERE (a > 0);
+    INSERT INTO t VALUES(1, 10, 'Hello');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    ALTER TABLE t RENAME TO t_theirs;
+    SELECT dolt_commit('-Am', 'theirs renames t');
+    SELECT dolt_checkout('main');
+    ALTER TABLE t RENAME TO t_ours;
+    SELECT dolt_commit('-Am', 'ours renames t');
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set ic [execsql {PRAGMA integrity_check}]
+  list [lindex $rc 0] $ic
+} {0 ok}
+
+# ---------------------------------------------------------------------------
+# #6195: Trigger and table schema conflicts must not share one namespace;
+# a conflicted trigger named `foo` must not skip row merging on table `foo`.
+# ---------------------------------------------------------------------------
+
+do_test merge-6195-trigger-conflict-does-not-drop-same-named-table-rows {
+  reset_db
+  execsql {
+    CREATE TABLE foo(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE log(msg TEXT);
+    CREATE TRIGGER foo AFTER INSERT ON foo BEGIN INSERT INTO log VALUES('base'); END;
+    INSERT INTO foo VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    DROP TRIGGER foo;
+    CREATE TRIGGER foo AFTER INSERT ON foo BEGIN INSERT INTO log VALUES('theirs'); END;
+    UPDATE foo SET v='updated_by_theirs' WHERE id=1;
+    INSERT INTO foo VALUES(3, 'inserted_by_theirs');
+    SELECT dolt_commit('-Am', 'theirs modifies trigger foo and table foo rows');
+    SELECT dolt_checkout('main');
+    DROP TRIGGER foo;
+    CREATE TRIGGER foo AFTER INSERT ON foo BEGIN INSERT INTO log VALUES('ours'); END;
+    INSERT INTO foo VALUES(2, 'inserted_by_ours');
+    SELECT dolt_commit('-Am', 'ours modifies trigger foo and inserts row 2');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT "table", num_conflicts FROM dolt_conflicts ORDER BY "table"}]
+  set rows [execsql {SELECT id, v FROM foo ORDER BY id}]
+  set trigsql [execsql {SELECT sql FROM sqlite_master WHERE type='trigger' AND name='foo'}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $rows [string match {*ours*} $trigsql] $ic
+} {1 1 {dolt_schemas 1} {1 updated_by_theirs 2 inserted_by_ours 3 inserted_by_theirs} 1 ok}
+
+do_test merge-6195-trigger-drop-conflict-still-merges-same-named-table {
+  reset_db
+  execsql {
+    CREATE TABLE foo(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE log(msg TEXT);
+    CREATE TRIGGER foo AFTER INSERT ON foo BEGIN INSERT INTO log VALUES('base'); END;
+    INSERT INTO foo VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'theirs');
+    DROP TRIGGER foo;
+    CREATE TRIGGER foo AFTER INSERT ON foo BEGIN INSERT INTO log VALUES('theirs'); END;
+    INSERT INTO foo VALUES(2, 'from_theirs');
+    SELECT dolt_commit('-Am', 'theirs modifies trigger foo and inserts row');
+    SELECT dolt_checkout('main');
+    DROP TRIGGER foo;
+    SELECT dolt_commit('-Am', 'ours drops trigger foo');
+    BEGIN;
+  }
+  set rc [catchsql {SELECT dolt_merge('theirs')}]
+  set conflicts [execsql {SELECT "table", num_conflicts FROM dolt_conflicts ORDER BY "table"}]
+  set has_trig [execsql {SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='foo'}]
+  set rows [execsql {SELECT id, v FROM foo ORDER BY id}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {ROLLBACK}
+  list [lindex $rc 0] [string match {*conflict*} [lindex $rc 1]] $conflicts $has_trig $rows $ic
+} {1 1 {dolt_schemas 1} 0 {1 base 2 from_theirs} ok}
+
+finish_test

@@ -813,9 +813,9 @@ int mergePass1CheckRenameReusingColumnName(MergePass1Ctx *c){
       if( !pRenSe || !pOthSe || !pRenSe->zSql || !pOthSe->zSql ) continue;
       if( strcmp(pRenSe->zSql, c->aAncSchema[i].zSql)==0 ) continue;
       if( strcmp(pRenSe->zSql, pOthSe->zSql)==0 ) continue;
-      pAncCat = doltliteFindTableByName(c->aAnc, c->nAnc, zTable);
-      pRenCatEnt = doltliteFindTableByName(aRenCat, nRenCat, zTable);
-      pOthCatEnt = doltliteFindTableByName(aOthCat, nOthCat, zTable);
+      pAncCat = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zTable);
+      pRenCatEnt = doltliteFindTableByNameNoCase(aRenCat, nRenCat, zTable);
+      pOthCatEnt = doltliteFindTableByNameNoCase(aOthCat, nOthCat, zTable);
       if( !pAncCat || !pRenCatEnt || !pOthCatEnt ) continue;
       if( strcmp(pOthSe->zSql, c->aAncSchema[i].zSql)==0
        && prollyHashCompare(&pAncCat->root, &pOthCatEnt->root)==0 ){

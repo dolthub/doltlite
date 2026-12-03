@@ -96,8 +96,8 @@ int catalogTableChanged(
   const char *zTable
 ){
   return doltliteTableEntryDiffers(
-      doltliteFindTableByName(aAnc, nAnc, zTable),
-      doltliteFindTableByName(aCur, nCur, zTable));
+      doltliteFindTableByNameNoCase(aAnc, nAnc, zTable),
+      doltliteFindTableByNameNoCase(aCur, nCur, zTable));
 }
 
 int catalogTableSchemaMatches(
@@ -105,8 +105,8 @@ int catalogTableSchemaMatches(
   struct TableEntry *aCur, int nCur,
   const char *zTable
 ){
-  struct TableEntry *pA = doltliteFindTableByName(aAnc, nAnc, zTable);
-  struct TableEntry *pC = doltliteFindTableByName(aCur, nCur, zTable);
+  struct TableEntry *pA = doltliteFindTableByNameNoCase(aAnc, nAnc, zTable);
+  struct TableEntry *pC = doltliteFindTableByNameNoCase(aCur, nCur, zTable);
   if( !pA || !pC || pA->flags!=pC->flags ) return 0;
   return prollyHashCompare(&pA->schemaHash, &pC->schemaHash)==0;
 }
@@ -683,7 +683,7 @@ static int fetchAncestorRow(
   pCache = doltliteGetCache(db);
   if( !cs || !pCache ) return SQLITE_ERROR;
 
-  pTE = doltliteFindTableByName(aAnc, nAnc, zTable);
+  pTE = doltliteFindTableByNameNoCase(aAnc, nAnc, zTable);
   if( !pTE ) return SQLITE_NOTFOUND;
   if( !bIntKey && (pTE->flags & PROLLY_NODE_INTKEY) ) return SQLITE_NOTFOUND;
 
@@ -951,8 +951,8 @@ int mergeChangedRowsLoad(
 
   memset(p, 0, sizeof(*p));
   if( !aAnc || !cs || !pCache ) return SQLITE_OK;
-  pA = doltliteFindTableByName(aAnc, nAnc, zTable);
-  pC = doltliteFindTableByName(aCur, nCur, zTable);
+  pA = doltliteFindTableByNameNoCase(aAnc, nAnc, zTable);
+  pC = doltliteFindTableByNameNoCase(aCur, nCur, zTable);
   if( !pA || !pC || pA->flags!=pC->flags
    || prollyHashCompare(&pA->schemaHash, &pC->schemaHash)!=0 ){
     return SQLITE_OK;
@@ -1034,8 +1034,8 @@ int mergeParentKeysKept(
   *pbKept = 0;
   if( !aAnc || !cs || !pCache ) return SQLITE_OK;
   if( doltliteNonlocalFkParent(db, zParent, &zSchema, &zTarget) ) return SQLITE_OK;
-  pA = doltliteFindTableByName(aAnc, nAnc, zParent);
-  pC = doltliteFindTableByName(aCur, nCur, zParent);
+  pA = doltliteFindTableByNameNoCase(aAnc, nAnc, zParent);
+  pC = doltliteFindTableByNameNoCase(aCur, nCur, zParent);
   if( !pA || !pC || pA->flags!=pC->flags
    || prollyHashCompare(&pA->schemaHash, &pC->schemaHash)!=0 ){
     return SQLITE_OK;

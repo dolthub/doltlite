@@ -399,6 +399,17 @@ static SQLITE_INLINE struct TableEntry *doltliteFindTableByName(
   return 0;
 }
 
+static SQLITE_INLINE struct TableEntry *doltliteFindTableByNameNoCase(
+  struct TableEntry *a, int n, const char *zName
+){
+  int i;
+  if( !zName ) return 0;
+  for(i=0; i<n; i++){
+    if( a[i].zName && sqlite3_stricmp(a[i].zName, zName)==0 ) return &a[i];
+  }
+  return 0;
+}
+
 static SQLITE_INLINE int doltliteVtabConstraintMatchesCollation(
   sqlite3_index_info *pInfo,
   int iConstraint,
@@ -1996,6 +2007,7 @@ struct DoltliteConflictTable {
   int nConflicts;
   DoltliteConflictRow *aRows;
   char **azSchemaObjects;
+  u8 *aSchemaObjectMasks;
   int nSchemaObjects;
 };
 

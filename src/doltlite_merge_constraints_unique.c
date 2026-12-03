@@ -1225,7 +1225,7 @@ static int uniqueWalkTable(
               db, zTable, pIdx, zSelect, zJson, &pkInfo, pnFound);
         }else{
           rc = detectUniqueViolationsForIndexWithoutRowid(
-              db, doltliteFindTableByName(aCur, nCur, zTable),
+              db, doltliteFindTableByNameNoCase(aCur, nCur, zTable),
               zTable, pIdx, zJson, &pkInfo, pnFound);
         }
       }

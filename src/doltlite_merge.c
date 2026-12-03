@@ -98,25 +98,29 @@ int appendConflictTable(
   aNew[*pnConflictTables].nConflicts = nConflicts;
   aNew[*pnConflictTables].aRows = aConflictRows;
   aNew[*pnConflictTables].azSchemaObjects = 0;
+  aNew[*pnConflictTables].aSchemaObjectMasks = 0;
   aNew[*pnConflictTables].nSchemaObjects = 0;
   (*pnConflictTables)++;
   return SQLITE_OK;
 }
 
-int appendSchemaConflict(
+static int appendSchemaConflictKind(
   MergeConflictTable **ppConflictTables,
   int *pnConflictTables,
   const char *zTable,
   const char *zObject,
+  u8 kind,
   int *pAddedTable
 ){
   MergeConflictTable *pTable = 0;
   char **azNew;
+  u8 *aNewMask;
   int i, rc;
 
   *pAddedTable = 0;
   for(i=0; i<*pnConflictTables; i++){
-    if( (*ppConflictTables)[i].zName
+    if( (*ppConflictTables)[i].nConflicts==0
+     && (*ppConflictTables)[i].zName
      && sqlite3_stricmp((*ppConflictTables)[i].zName, zTable)==0 ){
       pTable = &(*ppConflictTables)[i];
       break;
@@ -132,6 +136,7 @@ int appendSchemaConflict(
 
   for(i=0; i<pTable->nSchemaObjects; i++){
     if( sqlite3_stricmp(pTable->azSchemaObjects[i], zObject)==0 ){
+      if( pTable->aSchemaObjectMasks ) pTable->aSchemaObjectMasks[i] |= kind;
       return SQLITE_OK;
     }
   }
@@ -139,22 +144,41 @@ int appendSchemaConflict(
       (pTable->nSchemaObjects+1)*(int)sizeof(char*));
   if( !azNew ) return SQLITE_NOMEM;
   pTable->azSchemaObjects = azNew;
+  aNewMask = sqlite3_realloc(pTable->aSchemaObjectMasks,
+      (pTable->nSchemaObjects+1)*(int)sizeof(u8));
+  if( !aNewMask ) return SQLITE_NOMEM;
+  pTable->aSchemaObjectMasks = aNewMask;
   azNew[pTable->nSchemaObjects] = sqlite3_mprintf("%s", zObject);
   if( !azNew[pTable->nSchemaObjects] ) return SQLITE_NOMEM;
+  aNewMask[pTable->nSchemaObjects] = kind;
   pTable->nSchemaObjects++;
   return SQLITE_OK;
 }
 
-int hasSchemaConflictObject(
+int appendSchemaConflict(
+  MergeConflictTable **ppConflictTables,
+  int *pnConflictTables,
+  const char *zTable,
+  const char *zObject,
+  int *pAddedTable
+){
+  return appendSchemaConflictKind(ppConflictTables, pnConflictTables,
+      zTable, zObject, MERGE_SCHEMA_CONFLICT_NONTRIGGER, pAddedTable);
+}
+
+static int hasSchemaConflictObjectKind(
   MergeConflictTable *aConflictTables,
   int nConflictTables,
-  const char *zObject
+  const char *zObject,
+  u8 kind
 ){
   int i, j;
   if( !zObject ) return 0;
   for(i=0; i<nConflictTables; i++){
     for(j=0; j<aConflictTables[i].nSchemaObjects; j++){
-      if( sqlite3_stricmp(aConflictTables[i].azSchemaObjects[j], zObject)==0 ){
+      if( sqlite3_stricmp(aConflictTables[i].azSchemaObjects[j], zObject)==0
+       && (!aConflictTables[i].aSchemaObjectMasks
+           || (aConflictTables[i].aSchemaObjectMasks[j] & kind)!=0) ){
         return 1;
       }
     }
@@ -162,17 +186,42 @@ int hasSchemaConflictObject(
   return 0;
 }
 
+int hasSchemaConflictObject(
+  MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  const char *zObject
+){
+  return hasSchemaConflictObjectKind(aConflictTables, nConflictTables,
+      zObject, MERGE_SCHEMA_CONFLICT_NONTRIGGER);
+}
+
+int hasTriggerSchemaConflict(
+  MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  const char *zTrigger
+){
+  return hasSchemaConflictObjectKind(aConflictTables, nConflictTables,
+      zTrigger, MERGE_SCHEMA_CONFLICT_TRIGGER);
+}
+
 int hasSchemaConflictTable(
   MergeConflictTable *aConflictTables,
   int nConflictTables,
   const char *zTable
 ){
-  int i;
+  int i, j;
+  if( !zTable ) return 0;
   for(i=0; i<nConflictTables; i++){
     if( aConflictTables[i].nSchemaObjects>0
      && aConflictTables[i].zName
      && sqlite3_stricmp(aConflictTables[i].zName, zTable)==0 ){
-      return 1;
+      for(j=0; j<aConflictTables[i].nSchemaObjects; j++){
+        if( !aConflictTables[i].aSchemaObjectMasks
+         || (aConflictTables[i].aSchemaObjectMasks[j]
+             & MERGE_SCHEMA_CONFLICT_NONTRIGGER)!=0 ){
+          return 1;
+        }
+      }
     }
   }
   return 0;
@@ -305,7 +354,7 @@ static int mergeVtabAnyShadowChanged(
     struct TableEntry *pAnc;
     if( aSide[i].iTable<=1 || !aSide[i].zName ) continue;
     if( !doltliteVtabShadowNameMatch(db, pVtab, aSide[i].zName) ) continue;
-    pAnc = doltliteFindTableByName(aAnc, nAnc, aSide[i].zName);
+    pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, aSide[i].zName);
     if( !pAnc
      || prollyHashCompare(&aSide[i].root, &pAnc->root)!=0
      || prollyHashCompare(&aSide[i].schemaHash, &pAnc->schemaHash)!=0 ){
@@ -315,7 +364,7 @@ static int mergeVtabAnyShadowChanged(
   for(i=0; i<nAnc; i++){
     if( aAnc[i].iTable<=1 || !aAnc[i].zName ) continue;
     if( !doltliteVtabShadowNameMatch(db, pVtab, aAnc[i].zName) ) continue;
-    if( !doltliteFindTableByName(aSide, nSide, aAnc[i].zName) ) return 1;
+    if( !doltliteFindTableByNameNoCase(aSide, nSide, aAnc[i].zName) ) return 1;
   }
   return 0;
 }
@@ -325,8 +374,8 @@ static int mergeRegularTableDataChanged(
   struct TableEntry *aSide, int nSide,
   const char *zName
 ){
-  struct TableEntry *pAnc = doltliteFindTableByName(aAnc, nAnc, zName);
-  struct TableEntry *pSide = doltliteFindTableByName(aSide, nSide, zName);
+  struct TableEntry *pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, zName);
+  struct TableEntry *pSide = doltliteFindTableByNameNoCase(aSide, nSide, zName);
   if( !pAnc || !pSide ) return 0;
   return prollyHashCompare(&pSide->root, &pAnc->root)!=0
       || prollyHashCompare(&pSide->schemaHash, &pAnc->schemaHash)!=0;
@@ -391,8 +440,12 @@ int mergeNoteAuxSchemaConflicts(MergePass1Ctx *c){
         }
       }
       if( !oursChanged || !theirsChanged ) continue;
-      rc = appendSchemaConflict(c->ppConflictTables, c->pnConflictTables,
-                                zName, zName, &added);
+      rc = appendSchemaConflictKind(c->ppConflictTables, c->pnConflictTables,
+          zName, zName,
+          (zType && strcmp(zType, "trigger")==0)
+              ? MERGE_SCHEMA_CONFLICT_TRIGGER
+              : MERGE_SCHEMA_CONFLICT_NONTRIGGER,
+          &added);
       if( rc!=SQLITE_OK ) return rc;
       if( added ) (*c->pTotalConflicts)++;
     }
@@ -466,6 +519,19 @@ static int mergeIndexColListSame(const char *zA, const char *zB){
   return *zA==0 && *zB==0;
 }
 
+static const char *mergeFindIndexColList(const char *zSql){
+  const unsigned char *z = (const unsigned char*)zSql;
+  int tt = 0;
+  if( !z ) return 0;
+  while( *z ){
+    int n = sqlite3GetToken(z, &tt);
+    if( n<=0 || tt==TK_ILLEGAL ) return 0;
+    if( tt==TK_LP ) return (const char*)z;
+    z += n;
+  }
+  return 0;
+}
+
 int mergeIndexFollowsDualRename(
   SchemaEntry *aAnc, int nAnc,
   SchemaEntry *aOurs, int nOurs,
@@ -492,9 +558,9 @@ int mergeIndexFollowsDualRename(
   pAncTable = findSchemaEntry(aAnc, nAnc, pAnc->zTblName);
   pOursTable = findSchemaEntry(aOurs, nOurs, pOurs->zTblName);
   pTheirsTable = findSchemaEntry(aTheirs, nTheirs, pTheirs->zTblName);
-  zAncBody = pAnc->zSql ? strrchr(pAnc->zSql, '(') : 0;
-  zOursBody = pOurs->zSql ? strrchr(pOurs->zSql, '(') : 0;
-  zTheirsBody = pTheirs->zSql ? strrchr(pTheirs->zSql, '(') : 0;
+  zAncBody = mergeFindIndexColList(pAnc->zSql);
+  zOursBody = mergeFindIndexColList(pOurs->zSql);
+  zTheirsBody = mergeFindIndexColList(pTheirs->zSql);
   if( !pAncTable || !pAncTable->zType || strcmp(pAncTable->zType, "table")!=0
    || !pOursTable || !pOursTable->zType || strcmp(pOursTable->zType, "table")!=0
    || !pTheirsTable || !pTheirsTable->zType
@@ -700,8 +766,8 @@ static int hasSchemaObject(
   int i;
   for(i=0; i<nSchema; i++){
     if( strcmp(aSchema[i].zType ? aSchema[i].zType : "", zType ? zType : "")!=0 ) continue;
-    if( strcmp(aSchema[i].zName ? aSchema[i].zName : "", zName ? zName : "")!=0 ) continue;
-    if( strcmp(aSchema[i].zTblName ? aSchema[i].zTblName : "",
+    if( sqlite3_stricmp(aSchema[i].zName ? aSchema[i].zName : "", zName ? zName : "")!=0 ) continue;
+    if( sqlite3_stricmp(aSchema[i].zTblName ? aSchema[i].zTblName : "",
                zTblName ? zTblName : "")!=0 ) continue;
     return 1;
   }
@@ -768,10 +834,10 @@ static int mergeRenameNamesExclusive(
   const char *zOld,
   const char *zNew
 ){
-  return !doltliteFindTableByName(aRenamed, nRenamed, zOld)
-      && !doltliteFindTableByName(aAnc, nAnc, zNew)
-      && !doltliteFindTableByName(aDropped, nDropped, zOld)
-      && !doltliteFindTableByName(aDropped, nDropped, zNew);
+  return !doltliteFindTableByNameNoCase(aRenamed, nRenamed, zOld)
+      && !doltliteFindTableByNameNoCase(aAnc, nAnc, zNew)
+      && !doltliteFindTableByNameNoCase(aDropped, nDropped, zOld)
+      && !doltliteFindTableByNameNoCase(aDropped, nDropped, zNew);
 }
 
 int mergeTableRenameOtherDrop(
@@ -797,7 +863,7 @@ int mergeTableRenameOtherDrop(
   if( !pRenamedSe || !pRenamedSe->zType
    || strcmp(pRenamedSe->zType, "table")!=0 ) return 0;
   if( !pAnc || !pAnc->zName
-   || strcmp(pAnc->zName, pRenamed->zName)==0
+   || sqlite3_stricmp(pAnc->zName, pRenamed->zName)==0
    || prollyHashCompare(&pAnc->root, &pRenamed->root)!=0
    || !mergeTableSchemaBodiesSame(pAncSe, pRenamedSe) ){
     pAnc = 0;
@@ -833,7 +899,7 @@ int mergeTableRenameOtherDrop(
       if( !mergeTableSchemaBodiesSame(pCandidate, pRenamedSe) ){
         continue;
       }
-      pCandidateEntry = doltliteFindTableByName(
+      pCandidateEntry = doltliteFindTableByNameNoCase(
           aAnc, nAnc, pCandidate->zName);
       if( pCandidateEntry
        && mergeRenameNamesExclusive(
@@ -864,8 +930,8 @@ struct TableEntry *findCatalogEntryBySchemaObject(
   int i;
   for(i=0; i<nSchema; i++){
     if( strcmp(aSchema[i].zType ? aSchema[i].zType : "", zType ? zType : "")!=0 ) continue;
-    if( strcmp(aSchema[i].zName ? aSchema[i].zName : "", zName ? zName : "")!=0 ) continue;
-    if( strcmp(aSchema[i].zTblName ? aSchema[i].zTblName : "", zTblName ? zTblName : "")!=0 ) continue;
+    if( sqlite3_stricmp(aSchema[i].zName ? aSchema[i].zName : "", zName ? zName : "")!=0 ) continue;
+    if( sqlite3_stricmp(aSchema[i].zTblName ? aSchema[i].zTblName : "", zTblName ? zTblName : "")!=0 ) continue;
     return doltliteFindTableByNumber(aCat, nCat, aSchema[i].iRootpage);
   }
   return 0;
@@ -1322,6 +1388,7 @@ static void mergeFreeConflictTables(
       sqlite3_free(aConflictTables[ci].azSchemaObjects[oi]);
     }
     sqlite3_free(aConflictTables[ci].azSchemaObjects);
+    sqlite3_free(aConflictTables[ci].aSchemaObjectMasks);
     sqlite3_free(aConflictTables[ci].zName);
   }
   sqlite3_free(aConflictTables);
@@ -1375,60 +1442,6 @@ static int recordMergeConflicts(
   return doltliteSetSessionConflictsCatalog(db, &conflictsHash);
 }
 
-/* Defer indexes over newly added columns until replayed ADD COLUMN runs.
-** Pass 1 still checks indexes affected by other-side column changes
-** or a replayed table rename. */
-static int mergePreLiftIndexOverAddedColumn(
-  struct TableEntry *aOurs, int *pnOurs,
-  struct TableEntry *aTheirs, int *pnTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int *pnOursSchema,
-  SchemaEntry *aTheirsSchema, int *pnTheirsSchema,
-  SchemaMergeAction **ppActions, int *pnActions
-){
-  int side;
-  for(side=0; side<2; side++){
-    SchemaEntry *aNew = side ? aTheirsSchema : aOursSchema;
-    int *pnNew = side ? pnTheirsSchema : pnOursSchema;
-    struct TableEntry *aEnt = side ? aTheirs : aOurs;
-    int *pnEnt = side ? pnTheirs : pnOurs;
-    int i = 0, bMixed = 0;
-    while( (i = mergeIndexOverDivergentAdd(aAncSchema, nAncSchema,
-                aNew, *pnNew, side ? aOursSchema : aTheirsSchema,
-                side ? *pnOursSchema : *pnTheirsSchema, i, 0, &bMixed))>=0 ){
-      SchemaMergeAction *pAct;
-      int j, rc;
-      for(j=0; j<*pnActions; j++){
-        if( (*ppActions)[j].zRenameTable && sqlite3_stricmp(
-              (*ppActions)[j].zTableName, aNew[i].zTblName)==0 ) break;
-      }
-      if( j<*pnActions || bMixed ){ i++; continue; }
-      rc = recordSchemaColumnChanges(ppActions, pnActions, aNew[i].zTblName,
-                                     0, 0, 0, 0, 0, 0);
-      if( rc!=SQLITE_OK ) return rc;
-      pAct = &(*ppActions)[*pnActions-1];
-      pAct->azCreateIndexes = sqlite3_malloc(sizeof(char*));
-      if( !pAct->azCreateIndexes ) return SQLITE_NOMEM;
-      pAct->azCreateIndexes[0] = aNew[i].zSql;
-      pAct->nCreateIndexes = 1;
-      aNew[i].zSql = 0;
-      for(j=0; j<*pnEnt; j++){
-        if( aEnt[j].iTable!=aNew[i].iRootpage ) continue;
-        sqlite3_free(aEnt[j].zName);
-        memmove(&aEnt[j], &aEnt[j+1], (*pnEnt-j-1)*sizeof(aEnt[0]));
-        (*pnEnt)--;
-        break;
-      }
-      sqlite3_free(aNew[i].zName);
-      sqlite3_free(aNew[i].zTblName);
-      sqlite3_free(aNew[i].zType);
-      memmove(&aNew[i], &aNew[i+1], (*pnNew-i-1)*sizeof(aNew[0]));
-      (*pnNew)--;
-    }
-  }
-  return SQLITE_OK;
-}
-
 int doltliteMergeCatalogs(
   sqlite3 *db,
   const ProllyHash *ancestor,
@@ -1459,6 +1472,8 @@ int doltliteMergeCatalogs(
   int nRemap = 0;
   SchemaEntry *aAncSchema = 0, *aOursSchema = 0, *aTheirsSchema = 0;
   int nAncSchema = 0, nOursSchema = 0, nTheirsSchema = 0;
+  MergeLiftedIndex *aLifted = 0;
+  int nLifted = 0;
 
   MergeConflictTable *aConflictTables = 0;
   int nConflictTables = 0;
@@ -1501,7 +1516,8 @@ int doltliteMergeCatalogs(
     if( rc==SQLITE_OK ){
       rc = mergePreLiftIndexOverAddedColumn(aOurs, &nOurs, aTheirs, &nTheirs,
           aAncSchema, nAncSchema, aOursSchema, &nOursSchema,
-          aTheirsSchema, &nTheirsSchema, ppActions, pnActions);
+          aTheirsSchema, &nTheirsSchema, ppActions, pnActions,
+          &aLifted, &nLifted);
     }
     if( rc!=SQLITE_OK ) goto merge_cleanup;
   }
@@ -1560,6 +1576,14 @@ int doltliteMergeCatalogs(
         aMerged[k].zName = z;
       }
     }
+  }
+
+  if( nLifted>0 && ppActions && pnActions ){
+    rc = mergeReconcileLiftedIndexes(aLifted, nLifted,
+        &aOurs, &nOurs, &aOursSchema, &nOursSchema,
+        aMerged, &nMerged, &aConflictTables, &nConflictTables,
+        ppActions, pnActions);
+    if( rc!=SQLITE_OK ) goto merge_cleanup;
   }
 
   rc = mergeCatalogPass2(db, aAnc, nAnc, aOurs, nOurs, aTheirs, nTheirs,
@@ -1666,24 +1690,29 @@ int doltliteMergeCatalogs(
         /* They put a view or virtual table where the merge kept a table
         ** or recorded a schema conflict on that name. */
         if( pT->zType && pT->zName && strcmp(pT->zType, "view")==0
-         && doltliteFindTableByName(aMerged, nMerged, pT->zName) ){
-          continue;
-        }
-        if( doltliteSchemaEntryIsVtab(pT)
-         && (doltliteFindTableByName(aMerged, nMerged, pT->zName)
+         && (doltliteFindTableByNameNoCase(aMerged, nMerged, pT->zName)
           || hasSchemaConflictObject(aConflictTables, nConflictTables,
                                      pT->zName)) ){
           continue;
         }
-        /* Triggers follow their target table or view. */
+        if( doltliteSchemaEntryIsVtab(pT)
+         && (doltliteFindTableByNameNoCase(aMerged, nMerged, pT->zName)
+          || hasSchemaConflictObject(aConflictTables, nConflictTables,
+                                     pT->zName)) ){
+          continue;
+        }
+        /* Triggers follow their target table or view, and conflicted
+        ** triggers keep ours' state rather than adopting theirs. */
         if( pT->zType && strcmp(pT->zType, "trigger")==0
          && pT->zTblName && pT->zName
-         && !mergeTriggerTargetSurvives(aMerged, nMerged,
-                                        aAncSchema, nAncSchema,
-                                        aOursSchema, nOursSchema,
-                                        aTheirsSchema, nTheirsSchema,
-                                        aConflictTables, nConflictTables,
-                                        pT->zTblName, pT->zSql) ){
+         && (hasTriggerSchemaConflict(aConflictTables, nConflictTables,
+                                      pT->zName)
+          || !mergeTriggerTargetSurvives(aMerged, nMerged,
+                                         aAncSchema, nAncSchema,
+                                         aOursSchema, nOursSchema,
+                                         aTheirsSchema, nTheirsSchema,
+                                         aConflictTables, nConflictTables,
+                                         pT->zTblName, pT->zSql)) ){
           continue;
         }
         aKept[nFallback++] = *pT;
@@ -1701,6 +1730,7 @@ int doltliteMergeCatalogs(
   if( pnConflicts && rc==SQLITE_OK ) *pnConflicts = totalConflicts;
 
 merge_cleanup:
+  mergeFreeLiftedIndexes(aLifted, nLifted);
   sqlite3_free(aRemap);
   freeSchemaEntries(aAncSchema, nAncSchema);
   freeSchemaEntries(aOursSchema, nOursSchema);
