@@ -120,5 +120,100 @@ do_execsql_test 3.4 {
   SELECT rowid FROM v1(random_vector(16), 100) WHERE t='text510' ORDER BY 1
 } {2 412 667}
 
+#-------------------------------------------------------------------------
+# Regression test for #6329: INSERT OR REPLACE, REPLACE INTO, and
+# rowid-changing UPDATE OR REPLACE must honor SQLITE_REPLACE across
+# index:"none", index:"flat", and quantized indexes.
+#
+foreach {tn rebuild_sql} {
+  1 { INSERT INTO v1(cmd, arg) VALUES('rebuild', '{index:"none"}'); }
+  2 { INSERT INTO v1(cmd, arg) VALUES('rebuild', '{index:"flat"}'); }
+  3 {
+      INSERT INTO v1(cmd, arg) VALUES('rebuild', (
+        SELECT vec1_train(v, '{quantizer:"bq", nbucket: 1, wht: 0}') FROM (
+          SELECT v FROM v1 UNION ALL SELECT vec1_from_json('[1,1,1,1,0,0,0,0]')
+        )
+      ));
+    }
+} {
+  reset_db
+  vec1_load db
+
+  do_execsql_test 4.$tn.0 "
+    CREATE VIRTUAL TABLE v1 USING vec1(v, m);
+    INSERT INTO v1(rowid, v, m) VALUES
+      (1, vec1_from_json('\[1,0,0,0,0,0,0,0\]'), 'orig1'),
+      (2, vec1_from_json('\[0,1,0,0,0,0,0,0\]'), 'orig2'),
+      (3, vec1_from_json('\[0,0,1,0,0,0,0,0\]'), 'orig3');
+    $rebuild_sql
+    PRAGMA integrity_check;
+  " {ok}
+
+  # INSERT OR REPLACE existing rowid
+  do_execsql_test 4.$tn.1 {
+    INSERT OR REPLACE INTO v1(rowid, v, m)
+      VALUES(1, vec1_from_json('[0,0,0,1,0,0,0,0]'), 'rep1');
+    SELECT rowid, vec1_to_json(v), m FROM v1 ORDER BY rowid;
+    PRAGMA integrity_check;
+  } {1 {[0,0,0,1,0,0,0,0]} rep1 2 {[0,1,0,0,0,0,0,0]} orig2 3 {[0,0,1,0,0,0,0,0]} orig3 ok}
+
+  # REPLACE INTO existing rowid and brand-new rowid, plus auto-rowid
+  do_execsql_test 4.$tn.2 {
+    REPLACE INTO v1(rowid, v, m) VALUES
+      (2, vec1_from_json('[0,0,0,0,1,0,0,0]'), 'rep2'),
+      (4, vec1_from_json('[0,0,0,0,0,1,0,0]'), 'new4');
+    INSERT OR REPLACE INTO v1(v, m)
+      VALUES(vec1_from_json('[0,0,0,0,0,0,1,0]'), 'auto5');
+    SELECT rowid, m FROM v1 ORDER BY rowid;
+    PRAGMA integrity_check;
+  } {1 rep1 2 rep2 3 orig3 4 new4 5 auto5 ok}
+
+  # INSERT OR REPLACE a row buffered in the same open transaction
+  do_execsql_test 4.$tn.3 {
+    BEGIN;
+      INSERT INTO v1(rowid, v, m)
+        VALUES(6, vec1_from_json('[1,1,0,0,0,0,0,0]'), 'buf6a');
+      INSERT OR REPLACE INTO v1(rowid, v, m)
+        VALUES(6, vec1_from_json('[0,0,0,0,0,0,0,1]'), 'buf6b');
+    COMMIT;
+    SELECT rowid, vec1_to_json(v), m FROM v1 WHERE rowid=6;
+    PRAGMA integrity_check;
+  } {6 {[0,0,0,0,0,0,0,1]} buf6b ok}
+
+  # Rowid-changing UPDATE OR REPLACE colliding with existing rowid
+  do_execsql_test 4.$tn.4 {
+    UPDATE OR REPLACE v1 SET rowid=1, m='moved3to1' WHERE rowid=3;
+    SELECT rowid, vec1_to_json(v), m FROM v1 WHERE rowid IN (1, 3) ORDER BY rowid;
+    PRAGMA integrity_check;
+  } {1 {[0,0,1,0,0,0,0,0]} moved3to1 ok}
+
+  # Same-rowid UPDATE OR REPLACE
+  do_execsql_test 4.$tn.5 {
+    UPDATE OR REPLACE v1 SET m='same1' WHERE rowid=1;
+    SELECT rowid, m FROM v1 WHERE rowid=1;
+    PRAGMA integrity_check;
+  } {1 same1 ok}
+
+  # INSERT OR IGNORE preserves existing row; plain INSERT fails
+  do_execsql_test 4.$tn.6 {
+    INSERT OR IGNORE INTO v1(rowid, v, m)
+      VALUES(1, vec1_from_json('[9,9,9,9,9,9,9,9]'), 'ignored');
+    SELECT rowid, m FROM v1 WHERE rowid=1;
+  } {1 same1}
+
+  do_catchsql_test 4.$tn.7 {
+    INSERT INTO v1(rowid, v, m)
+      VALUES(1, vec1_from_json('[9,9,9,9,9,9,9,9]'), 'fail');
+  } {1 {constraint failed}}
+
+  # KANN query reflects replaced metadata and does not see old metadata
+  do_execsql_test 4.$tn.8 {
+    SELECT rowid FROM v1(vec1_from_json('[0,0,1,0,0,0,0,0]'), 10) WHERE m='same1';
+    SELECT rowid FROM v1(vec1_from_json('[0,0,1,0,0,0,0,0]'), 10) WHERE m='orig1';
+    SELECT rowid FROM v1(vec1_from_json('[0,0,0,0,0,0,0,1]'), 10) WHERE m='buf6b';
+    SELECT rowid FROM v1(vec1_from_json('[0,0,0,0,0,0,0,1]'), 10) WHERE m='buf6a';
+  } {1 6}
+}
+
 finish_test
 

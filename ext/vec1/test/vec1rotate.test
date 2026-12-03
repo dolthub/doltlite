@@ -107,4 +107,63 @@ do_catchsql_test 3.3.1 {
   SELECT rowid FROM v1(vec1_from_json('[1,1,1,1,1,1,1,1]'), 1);
 } {1 {vec1: model is corrupt}}
 
+# Regression test for #6326: vec1JacobiSVD() must produce an orthogonal U
+# matrix even when the cross-covariance matrix is rank-deficient (degenerate
+# singular values <= fTol), passing svd_verify:true.
+reset_db
+vec1_load db
+do_execsql_test 4.0 {
+  CREATE VIRTUAL TABLE v_zero USING vec1(v);
+  WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<512)
+  INSERT INTO v_zero(rowid, v)
+  SELECT i, vec1_from_json('[0,0,0,0,0,0,0,0]') FROM s;
+  INSERT INTO v_zero(cmd, arg)
+  SELECT 'rebuild', vec1_train(v, '{codesize:2, opq:true, svd_verify:true, nthread:1}')
+  FROM v_zero;
+  PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 4.1 {
+  CREATE VIRTUAL TABLE v_rank1 USING vec1(v);
+  WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<512)
+  INSERT INTO v_rank1(rowid, v)
+  SELECT i, vec1_from_json(printf('[%g,%g,%g,%g,%g,%g,%g,%g]',
+    i*0.1, i*0.1, i*0.1, i*0.1, i*0.1, i*0.1, i*0.1, i*0.1))
+  FROM s;
+  INSERT INTO v_rank1(cmd, arg)
+  SELECT 'rebuild', vec1_train(v, '{codesize:2, opq:true, svd_verify:true, nthread:1}')
+  FROM v_rank1;
+  PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 4.2 {
+  CREATE VIRTUAL TABLE v_rank2 USING vec1(v);
+  WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<512)
+  INSERT INTO v_rank2(rowid, v)
+  SELECT i, vec1_from_json(printf('[%g,%g,%g,%g,%g,%g,%g,%g]',
+    sin(i), sin(i), cos(i), cos(i), 0.0, 0.0, 0.0, 0.0))
+  FROM s;
+  INSERT INTO v_rank2(cmd, arg)
+  SELECT 'rebuild', vec1_train(v, '{codesize:4, opq:true, svd_verify:true, nthread:1}')
+  FROM v_rank2;
+  PRAGMA integrity_check;
+  SELECT count(*) FROM v_rank2(vec1_from_json('[0.5,0.5,0.5,0.5,0,0,0,0]'), 5);
+} {ok 5}
+
+do_execsql_test 4.3 {
+  CREATE VIRTUAL TABLE v_rank3 USING vec1(v);
+  WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<512)
+  INSERT INTO v_rank3(rowid, v)
+  SELECT i, vec1_from_json(printf(
+    '[%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g]',
+    sin(i), sin(i), sin(i), cos(i), cos(i), sin(i*2), cos(i*2), sin(i*2),
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+  FROM s;
+  INSERT INTO v_rank3(cmd, arg)
+  SELECT 'rebuild', vec1_train(v, '{codesize:4, opq:true, svd_verify:true, nthread:1}')
+  FROM v_rank3;
+  PRAGMA integrity_check;
+  SELECT count(*) FROM v_rank3(vec1_from_json('[1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0]'), 3);
+} {ok 3}
+
 finish_test
