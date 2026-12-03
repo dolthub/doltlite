@@ -403,7 +403,9 @@ static int revertSeriesRun(
       int clearRc = doltliteSetSessionReplaySeries(db, 0);
       if( clearRc!=SQLITE_OK ) return clearRc;
     }
-    if( rc!=SQLITE_OK ) return rc;
+    if( rc!=SQLITE_OK || context->isError ){
+      return rc!=SQLITE_OK ? rc : context->isError;
+    }
     if( !prollyHashIsEmpty(&pSeries->remaining) ){
       rc = doltliteCheckpointCommand(context);
       if( rc!=SQLITE_OK ) return rc;
@@ -458,13 +460,37 @@ static void doltliteRevertFunc(
     }
   }
   if( isAbort || isContinue ){
+    DoltliteCommit snapshot;
+    const char *zSeriesName = zName;
+    const char *zSeriesEmail = zEmail;
+    memset(&snapshot, 0, sizeof(snapshot));
     doltliteGetSessionReplaySeries(db, &series);
+    if( isContinue && !zAuthor && !prollyHashIsEmpty(&series.remaining) ){
+      u8 pendingKind = 0;
+      ProllyHash snapshotHash;
+      doltliteGetSessionReplayState(db, &pendingKind, &snapshotHash, 0, 0, 0);
+      if( pendingKind==DOLTLITE_REPLAY_REVERT
+       && !prollyHashIsEmpty(&snapshotHash) ){
+        rc = doltliteLoadCommit(db, &snapshotHash, &snapshot);
+        if( rc==SQLITE_OK ){
+          zSeriesName = snapshot.zName;
+          zSeriesEmail = snapshot.zEmail;
+        }else{
+          doltliteCommitClear(&snapshot);
+          doltliteCmdSourceResultErrorOrCode(context, cs, rc);
+          goto done;
+        }
+      }
+    }
     doltliteReplayFinish(context, DOLTLITE_REPLAY_REVERT, isAbort, zName, zEmail);
     if( !isAbort && !context->isError && !prollyHashIsEmpty(&series.remaining) ){
       rc = doltliteCheckpointCommand(context);
-      if( rc==SQLITE_OK ) rc = revertSeriesRun(context, &series, zName, zEmail);
+      if( rc==SQLITE_OK ){
+        rc = revertSeriesRun(context, &series, zSeriesName, zSeriesEmail);
+      }
       if( rc!=SQLITE_OK && !context->isError ) sqlite3_result_error_code(context, rc);
     }
+    doltliteCommitClear(&snapshot);
     goto done;
   }
   if( doltliteSessionHasConstraintViolations(db) ){

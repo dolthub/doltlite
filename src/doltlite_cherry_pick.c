@@ -543,17 +543,6 @@ static int applyMergedCatalogAndCommitInTxn(
   if( rc==SQLITE_OK ){
     rc = doltliteSwitchCatalog(db, &liveMergedCatHash);
   }
-  if( rc!=SQLITE_OK ) goto apply_rollback;
-
-  if( *pnConflicts>0 ){
-    const ProllyHash *pStageBase = ourCatHash;
-    if( !prollyHashIsEmpty(&savedState.sessionStaged) ){
-      pStageBase = &savedState.sessionStaged;
-    }
-    rc = applyStageCleanTables(db, pStageBase, &liveMergedCatHash, 0);
-  }else{
-    rc = doltliteSetSessionStaged(db, &liveMergedCatHash);
-  }
   if( rc==SQLITE_OK ){
     rc = doltliteUpdateBranchWorkingState(db,
         doltliteGetSessionBranch(db), &liveMergedCatHash, NULL);
@@ -563,6 +552,43 @@ static int applyMergedCatalogAndCommitInTxn(
   if( graphLocked ){
     chunkStoreUnlock(cs);
     graphLocked = 0;
+  }
+
+  /* Un-apply the uncommitted delta from liveMergedCatHash when the commit/stage
+  ** must be based on pCommitOurCatHash. Three-way with the pre-op working
+  ** catalog as base. Overlap gate keeps the table sets disjoint. */
+  commitCatHash = liveMergedCatHash;
+  if( pCommitOurCatHash
+   && prollyHashCompare(pCommitOurCatHash, ourCatHash)!=0 ){
+    char **azReindexC = 0;
+    int nReindexC = 0;
+    int nCommitConflicts = 0;
+    char *zCErr = 0;
+    rc = doltliteMergeCatalogs(db, ourCatHash, &liveMergedCatHash,
+                               pCommitOurCatHash, &commitCatHash,
+                               &nCommitConflicts, &zCErr, 0, 0, 0, 0,
+                               &azReindexC, &nReindexC, 0, 0);
+    sqlite3_free(zCErr);
+    doltliteFreeNameList(azReindexC, nReindexC);
+    if( rc==SQLITE_OK && (nCommitConflicts>0 || nReindexC>0) ){
+      rc = SQLITE_CONSTRAINT;
+    }
+    if( rc!=SQLITE_OK ) goto apply_rollback;
+    commitSplit = 1;
+  }
+
+  {
+    const ProllyHash *pStageBase =
+        pCommitOurCatHash ? pCommitOurCatHash : ourCatHash;
+    if( !prollyHashIsEmpty(&savedState.sessionStaged) ){
+      pStageBase = &savedState.sessionStaged;
+    }
+    if( *pnConflicts>0 ){
+      rc = applyStageCleanTables(db, pStageBase, &commitCatHash, 0);
+    }else{
+      rc = doltliteSetSessionStaged(db, &commitCatHash);
+    }
+    if( rc!=SQLITE_OK ) goto apply_rollback;
   }
 
   {
@@ -585,12 +611,13 @@ static int applyMergedCatalogAndCommitInTxn(
     sqlite3_free(zDetectErrMsg);
 
     if( nViolations > 0 ){
-      if( !bPreferOurMaster ){
-        const ProllyHash *pStageBase = ourCatHash;
+      {
+        const ProllyHash *pStageBase =
+            pCommitOurCatHash ? pCommitOurCatHash : ourCatHash;
         if( !prollyHashIsEmpty(&savedState.sessionStaged) ){
           pStageBase = &savedState.sessionStaged;
         }
-        rc = applyStageCleanTables(db, pStageBase, &liveMergedCatHash, 1);
+        rc = applyStageCleanTables(db, pStageBase, &commitCatHash, 1);
         if( rc!=SQLITE_OK ) goto apply_rollback;
       }
       rc = applySaveReplayMetadata(db, &savedState, bPreferOurMaster,
@@ -624,29 +651,6 @@ static int applyMergedCatalogAndCommitInTxn(
     }
     return doltliteCmdFinishWithConflicts(
         db, context, &savedState, *pnConflicts, zOpLabel, 1);
-  }
-
-  /* Un-apply the uncommitted delta from liveMergedCatHash when the commit must
-  ** be based on pCommitOurCatHash. Three-way with the pre-op working catalog
-  ** as base. Overlap gate keeps the table sets disjoint. */
-  commitCatHash = liveMergedCatHash;
-  if( pCommitOurCatHash
-   && prollyHashCompare(pCommitOurCatHash, ourCatHash)!=0 ){
-    char **azReindexC = 0;
-    int nReindexC = 0;
-    int nCommitConflicts = 0;
-    char *zCErr = 0;
-    rc = doltliteMergeCatalogs(db, ourCatHash, &liveMergedCatHash,
-                               pCommitOurCatHash, &commitCatHash,
-                               &nCommitConflicts, &zCErr, 0, 0, 0, 0,
-                               &azReindexC, &nReindexC, 0, 0);
-    sqlite3_free(zCErr);
-    doltliteFreeNameList(azReindexC, nReindexC);
-    if( rc==SQLITE_OK && (nCommitConflicts>0 || nReindexC>0) ){
-      rc = SQLITE_CONSTRAINT;
-    }
-    if( rc!=SQLITE_OK ) goto apply_rollback;
-    commitSplit = 1;
   }
 
   /* Inverse already in HEAD: do not write an empty Revert commit. Restore
