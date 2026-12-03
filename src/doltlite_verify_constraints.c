@@ -277,6 +277,8 @@ static int hasRecordedViolations(
   sqlite3 *db,
   const char **azTables,
   int nTables,
+  const char **azExclude,
+  int nExclude,
   int *pFound
 ){
   sqlite3_stmt *pStmt = 0;
@@ -290,6 +292,14 @@ static int hasRecordedViolations(
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
     const char *zTable = (const char*)sqlite3_column_text(pStmt, 0);
     int i;
+    int bExcluded = 0;
+    for(i=0; zTable && i<nExclude; i++){
+      if( azExclude[i] && sqlite3_stricmp(zTable, azExclude[i])==0 ){
+        bExcluded = 1;
+        break;
+      }
+    }
+    if( bExcluded ) continue;
     if( nTables==0 ){
       *pFound = 1;
       break;
@@ -512,10 +522,15 @@ static void doltVerifyConstraintsFunc(
 
 detection_done:
   /* Result is the catalog, not this scan: a scoped verify still returns 1 if
-  ** another table's finding remains. */
-  if( nViolations==0 ){
+  ** another table's finding remains. Under --output-only the recorded table
+  ** was not cleared before scanning, so exclude tables that were just scanned
+  ** clean (or skip the check entirely when every table was scanned). */
+  if( nViolations==0 && !(bOutputOnly && bAll && nArgTables==0) ){
     int found = 0;
-    rc = hasRecordedViolations(db, azArgTables, nArgTables, &found);
+    rc = hasRecordedViolations(db, azArgTables, nArgTables,
+                               bOutputOnly ? azScan : 0,
+                               bOutputOnly ? nScan : 0,
+                               &found);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(context, rc);
       goto cleanup;

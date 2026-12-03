@@ -457,4 +457,69 @@ do_test cv-txn-verify-autocommit-and-delete-autocommit {
        [execsql {SELECT count(*) FROM dolt_constraint_violations_t}]
 } {1 1 0 1 0}
 
+# --output-only must not report stale recorded violations for tables just
+# scanned clean, while still reporting un-scanned tables' recorded violations
+# and leaving dolt_constraint_violations unmodified.
+reset_db
+execsql {
+  CREATE TABLE t1(id INTEGER PRIMARY KEY, v INT CHECK(v > 0));
+  CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT CHECK(v > 0));
+  INSERT INTO t1 VALUES(1, 10);
+  INSERT INTO t2 VALUES(1, 20);
+  SELECT dolt_commit('-Am', 'base');
+  PRAGMA ignore_check_constraints=ON;
+  INSERT INTO t1 VALUES(2, -1);
+  INSERT INTO t2 VALUES(2, -2);
+  PRAGMA ignore_check_constraints=OFF;
+  SELECT dolt_verify_constraints('--all');
+}
+do_execsql_test cv-output-only-before-repair {
+  SELECT "table", num_violations FROM dolt_constraint_violations ORDER BY "table";
+  SELECT dolt_verify_constraints('--output-only', '--all');
+  SELECT dolt_verify_constraints('--output-only');
+  SELECT dolt_verify_constraints('--output-only', 't1');
+  SELECT dolt_verify_constraints('--output-only', 't2');
+} {t1 1 t2 1 1 1 1 1}
+
+# Repair only t1 (differs from HEAD, scanned clean); t2 still has violation.
+execsql {
+  UPDATE t1 SET v = 5 WHERE id = 2;
+}
+do_execsql_test cv-output-only-partial-repair {
+  SELECT dolt_verify_constraints('--output-only', 't1');
+  SELECT dolt_verify_constraints('--output-only', 'T1');
+  SELECT dolt_verify_constraints('--output-only', '--all', 't1');
+  SELECT dolt_verify_constraints('--output-only', 't2');
+  SELECT dolt_verify_constraints('--output-only', 't1', 't2');
+  SELECT dolt_verify_constraints('--output-only');
+  SELECT dolt_verify_constraints('--output-only', '--all');
+  SELECT "table", num_violations FROM dolt_constraint_violations ORDER BY "table";
+} {0 0 0 1 1 1 1 t1 1 t2 1}
+
+# Now repair t2 as well (both differ from HEAD, both clean).
+execsql {
+  UPDATE t2 SET v = 6 WHERE id = 2;
+}
+do_execsql_test cv-output-only-full-repair {
+  SELECT dolt_verify_constraints('--output-only', '--all');
+  SELECT dolt_verify_constraints('--output-only');
+  SELECT dolt_verify_constraints('--output-only', 't1');
+  SELECT dolt_verify_constraints('--output-only', 't2');
+  SELECT dolt_verify_constraints('--output-only', 'T1', 'T2');
+  SELECT "table", num_violations FROM dolt_constraint_violations ORDER BY "table";
+} {0 0 0 0 0 t1 1 t2 1}
+
+# Also when t1 is repaired back to exact HEAD state while t2 is still modified
+# and repaired: --output-only --all scans all tables and returns 0.
+execsql {
+  DELETE FROM t1 WHERE id = 2;
+}
+do_execsql_test cv-output-only-repaired-to-head {
+  SELECT dolt_verify_constraints('--output-only', '--all');
+  SELECT dolt_verify_constraints('--output-only', '--all', 't1');
+  SELECT dolt_verify_constraints('--output-only', 't2');
+  SELECT dolt_verify_constraints('--output-only');
+  SELECT "table", num_violations FROM dolt_constraint_violations ORDER BY "table";
+} {0 0 0 1 t1 1 t2 1}
+
 finish_test

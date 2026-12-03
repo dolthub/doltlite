@@ -864,4 +864,142 @@ do_test dump-temp-shadow-binding-detected {
   list [lindex $res 0] [string match {*nonlocal table bindings*} [lindex $res 1]]
 } {1 1}
 
+# Historical and staged dumps must preserve sparse rowids even when HEAD or
+# live working recreates the table with columns that shadow rowid, _rowid_,
+# and/or oid.
+foreach {case new_ddl} {
+  add-rowid {CREATE TABLE t2(a INT, b TEXT, rowid TEXT)}
+  add-ROWID {CREATE TABLE t2(a INT, b TEXT, ROWID TEXT)}
+  add-two {CREATE TABLE t2(a INT, b TEXT, rowid TEXT, _rowid_ TEXT)}
+  add-all-three {CREATE TABLE t2(a INT, b TEXT, rowid TEXT, _rowid_ TEXT, oid TEXT)}
+} {
+  foreach {ref_kind setup_after} {
+    commit {SELECT dolt_commit('-Am', 'head-shadow')}
+    staged {}
+  } {
+    reset_db
+    db eval {
+      CREATE TABLE t(a INT, b TEXT);
+      INSERT INTO t(rowid, a, b) VALUES(10, 1, 'ten'), (42, 2, 'forty-two');
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_tag('v1');
+    }
+    if {$ref_kind eq "staged"} {
+      db eval {
+        INSERT INTO t(rowid, a, b) VALUES(99, 3, 'ninety-nine');
+        SELECT dolt_add('t');
+      }
+      set dump_ref STAGED
+      set expected_rows {10 1 ten 42 2 forty-two 99 3 ninety-nine}
+    } else {
+      set dump_ref v1
+      set expected_rows {10 1 ten 42 2 forty-two}
+    }
+    db eval $new_ddl
+    db eval {
+      INSERT INTO t2(a, b) SELECT a, b FROM t;
+      DROP TABLE t;
+      ALTER TABLE t2 RENAME TO t;
+    }
+    if {$setup_after ne ""} {
+      db eval $setup_after
+    }
+    foreach format {sql sqlite} {
+      set path dump-rowid-shadow-$case-$ref_kind.$format
+      forcedelete $path
+      do_test dump-rowid-shadow-$case-$ref_kind-$format.run {
+        db one {SELECT dolt_dump('--file-name', $path, '-r', $format, '--ref', $dump_ref)}
+      } 0
+      if {$format eq "sql"} {
+        set fd [open $path r]
+        fconfigure $fd -encoding utf-8 -translation lf
+        set sql [read $fd]
+        close $fd
+        sqlite3 out file::memory:?doltlite_engine=sqlite -uri 1
+        out eval $sql
+      } else {
+        sqlite3 out file:$path?doltlite_engine=sqlite -uri 1
+      }
+      do_test dump-rowid-shadow-$case-$ref_kind-$format.rows {
+        list [out eval {SELECT rowid, a, b FROM t ORDER BY rowid}] \
+             [out one {PRAGMA integrity_check}]
+      } [list $expected_rows ok]
+      out close
+      forcedelete $path
+    }
+  }
+}
+
+# Historical and staged dumps must split rowid export when dolt_at_<t>
+# reaches SQLITE_LIMIT_COLUMN due to generated columns or extra tip columns,
+# including when rowid aliases are shadowed at HEAD.
+foreach {case base_ddl tip_sql limit_col dump_ref expected} {
+  generated-virtual
+    {CREATE TABLE t(a INT, b INT, c INT, d INT, e INT, f INT, h INT, g INT GENERATED ALWAYS AS (a+b) VIRTUAL)}
+    {} 8 HEAD {10 1 2 3 42 3 4 7}
+  generated-stored
+    {CREATE TABLE t(a INT, b INT, c INT, d INT, e INT, f INT, h INT, g INT GENERATED ALWAYS AS (a*10+b) STORED)}
+    {} 8 HEAD {10 1 2 12 42 3 4 34}
+  tip-extra-col
+    {CREATE TABLE t(a INT, b INT, c INT, d INT, e INT, f INT, h INT)}
+    {ALTER TABLE t ADD COLUMN extra INT} 8 v1 {10 1 2 42 3 4}
+  tip-extra-rowid-col
+    {CREATE TABLE t(a INT, b INT, c INT, d INT, e INT, f INT, h INT)}
+    {CREATE TABLE t2(a INT, b INT, c INT, d INT, e INT, f INT, h INT, rowid TEXT); INSERT INTO t2(a, b, c, d, e, f, h) SELECT a, b, c, d, e, f, h FROM t; DROP TABLE t; ALTER TABLE t2 RENAME TO t}
+    8 v1 {10 1 2 42 3 4}
+  tip-all-three-at-limit
+    {CREATE TABLE t(a INT, b INT, c INT, d INT, e INT)}
+    {CREATE TABLE t2(a INT, b INT, c INT, d INT, e INT, rowid TEXT, _rowid_ TEXT, oid TEXT); INSERT INTO t2(a, b, c, d, e) SELECT a, b, c, d, e FROM t; DROP TABLE t; ALTER TABLE t2 RENAME TO t}
+    8 v1 {10 1 2 42 3 4}
+  staged-extra-col
+    {CREATE TABLE t(a INT, b INT, c INT, d INT, e INT, f INT, h INT)}
+    {ALTER TABLE t ADD COLUMN extra INT} 8 STAGED {10 1 2 42 3 4}
+} {
+  reset_db
+  db eval $base_ddl
+  db eval {
+    INSERT INTO t(rowid, a, b) VALUES(10, 1, 2), (42, 3, 4);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_tag('v1');
+  }
+  if {$dump_ref eq "STAGED"} {
+    db eval {SELECT dolt_add('t')}
+  }
+  if {$tip_sql ne ""} {
+    db eval $tip_sql
+    if {$dump_ref ne "STAGED"} {
+      db eval {SELECT dolt_commit('-Am', 'tip')}
+    }
+  }
+  set saved_limit [sqlite3_limit db SQLITE_LIMIT_COLUMN $limit_col]
+  foreach format {sql sqlite} {
+    set path dump-col-limit-$case.$format
+    forcedelete $path
+    do_test dump-col-limit-$case-$format.run {
+      db one {SELECT dolt_dump('--file-name', $path, '-r', $format, '--ref', $dump_ref)}
+    } 0
+    if {$format eq "sql"} {
+      set fd [open $path r]
+      fconfigure $fd -encoding utf-8 -translation lf
+      set sql [read $fd]
+      close $fd
+      sqlite3 out file::memory:?doltlite_engine=sqlite -uri 1
+      out eval $sql
+    } else {
+      sqlite3 out file:$path?doltlite_engine=sqlite -uri 1
+    }
+    if {[string match generated-* $case]} {
+      set q {SELECT rowid, a, b, g FROM t ORDER BY rowid}
+    } else {
+      set q {SELECT rowid, a, b FROM t ORDER BY rowid}
+    }
+    do_test dump-col-limit-$case-$format.rows {
+      list [out eval $q] [out one {PRAGMA integrity_check}]
+    } [list $expected ok]
+    out close
+    forcedelete $path
+  }
+  sqlite3_limit db SQLITE_LIMIT_COLUMN $saved_limit
+}
+
 finish_test

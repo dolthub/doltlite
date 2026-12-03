@@ -328,9 +328,10 @@ do_execsql_test nonlocal-target-recreated {
   SELECT count(*) FROM team;
 } {0 1}
 do_test nonlocal-target-detached {
-  list [catchsql {SELECT count(*)>0 FROM "dolt_nonlocal:shared".sqlite_schema}] \
-       [catchsql {SELECT 1 FROM "dolt_nonlocal:shared2".sqlite_schema}]
-} {{0 1} {1 {no such table: dolt_nonlocal:shared2.sqlite_schema}}}
+  list [catchsql {SELECT count(*)>0 FROM "dolt_nonlocal:3".sqlite_schema}] \
+       [catchsql {SELECT 1 FROM "dolt_nonlocal:1".sqlite_schema}] \
+       [catchsql {SELECT 1 FROM "dolt_nonlocal:2".sqlite_schema}]
+} {{0 1} {1 {no such table: dolt_nonlocal:1.sqlite_schema}} {1 {no such table: dolt_nonlocal:2.sqlite_schema}}}
 # dolt_commit_all commits the target branch and this one together.
 nl_reset
 do_execsql_test nonlocal-commit-all {
@@ -654,7 +655,7 @@ do_execsql_test nonlocal-reattach.write {
   SELECT group_concat(id) FROM nl;
 } {1,2}
 do_execsql_test nonlocal-reattach.hidden-detach {
-  DETACH "dolt_nonlocal:main";
+  DETACH "dolt_nonlocal:1";
   SELECT group_concat(id) FROM nl;
 } {1,2}
 do_test nonlocal-reattach.target {
@@ -1440,7 +1441,7 @@ foreach {name open} {
     SELECT id, name FROM users;
   } {1 a}
   do_test readonly-$name.attached-readonly {
-    sqlite3_db_readonly db dolt_nonlocal:main
+    sqlite3_db_readonly db dolt_nonlocal:1
   } 1
   foreach {op sql} {
     local {INSERT INTO loc VALUES(10,'ro')}
@@ -1792,5 +1793,137 @@ do_execsql_test nonlocal-fk-strict-parent {
   SELECT dolt_verify_constraints('--all');
   SELECT id FROM dolt_constraint_violations_c ORDER BY id;
 } {1 3}
+
+# Detached HEAD (opened by tag or commit hash) must resolve rules targeting
+# 'main' (or the tag) against that ref, while empty target_ref still resolves
+# locally to the detached session.
+reset_db
+db eval {
+  CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+  CREATE TABLE local_t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO users VALUES(1, 'v1');
+  INSERT INTO local_t VALUES(1, 'det-local');
+  INSERT INTO dolt_nonlocal_tables VALUES('nl_main', 'main', 'users', 'immediate');
+  INSERT INTO dolt_nonlocal_tables VALUES('nl_self', '', 'local_t', 'immediate');
+  SELECT dolt_commit('-Am', 'c1');
+  SELECT dolt_tag('t1');
+  UPDATE users SET name = 'main-head' WHERE id = 1;
+  INSERT INTO users VALUES(2, 'main-extra');
+  UPDATE local_t SET v = 'main-local' WHERE id = 1;
+  SELECT dolt_commit('-Am', 'c2');
+}
+set c1_hash [db one {SELECT dolt_hashof('t1')}]
+do_execsql_test nonlocal-detached-on-main {
+  SELECT id, name FROM nl_main ORDER BY id;
+  SELECT id, v FROM nl_self ORDER BY id;
+} {1 main-head 2 main-extra 1 main-local}
+
+db close
+sqlite3 db [file normalize test.db]/t1
+do_execsql_test nonlocal-detached-by-tag {
+  SELECT id, name FROM nl_main ORDER BY id;
+  SELECT id, v FROM nl_self ORDER BY id;
+} {1 main-head 2 main-extra 1 det-local}
+
+do_catchsql_test nonlocal-detached-readonly-write {
+  INSERT INTO nl_main VALUES(99, 'nope');
+} {1 {attempt to write a readonly database}}
+
+do_execsql_test nonlocal-detached-to-main {
+  SELECT dolt_checkout('main');
+  SELECT id, name FROM nl_main ORDER BY id;
+  SELECT id, v FROM nl_self ORDER BY id;
+} {0 1 main-head 2 main-extra 1 main-local}
+
+do_catchsql_test nonlocal-detached-to-main-hidden-released {
+  SELECT 1 FROM "dolt_nonlocal:1".sqlite_schema;
+} {1 {no such table: dolt_nonlocal:1.sqlite_schema}}
+
+db close
+sqlite3 db [file normalize test.db]/$c1_hash
+do_execsql_test nonlocal-detached-by-commit-hash {
+  SELECT id, name FROM nl_main ORDER BY id;
+  SELECT id, v FROM nl_self ORDER BY id;
+  SELECT dolt_checkout('main');
+  SELECT id, v FROM nl_self ORDER BY id;
+} {1 main-head 2 main-extra 1 det-local 0 1 main-local}
+
+# Two rules whose target_ref values differ only in ASCII case (tags 'v1'/'V1',
+# 'rel'/'REL', and 'HEAD') must not collide on SQLite schema names.
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES(1, 'lower-v1');
+  SELECT dolt_commit('-Am', 'lower');
+  SELECT dolt_tag('v1');
+  SELECT dolt_tag('rel');
+  UPDATE t SET v = 'upper-V1' WHERE id = 1;
+  SELECT dolt_commit('-Am', 'upper');
+  SELECT dolt_tag('V1');
+  UPDATE t SET v = 'upper-REL' WHERE id = 1;
+  SELECT dolt_commit('-Am', 'upper-rel');
+  SELECT dolt_tag('REL');
+  UPDATE t SET v = 'main-now' WHERE id = 1;
+  SELECT dolt_commit('-Am', 'head-now');
+  SELECT dolt_checkout('-b', 'other');
+  DROP TABLE t;
+  INSERT INTO dolt_nonlocal_tables VALUES('t_lower', 'v1', 't', 'immediate');
+  INSERT INTO dolt_nonlocal_tables VALUES('t_upper', 'V1', 't', 'immediate');
+  INSERT INTO dolt_nonlocal_tables VALUES('t_rel_lower', 'rel', 't', 'immediate');
+  INSERT INTO dolt_nonlocal_tables VALUES('t_rel_upper', 'REL', 't', 'immediate');
+  INSERT INTO dolt_nonlocal_tables VALUES('t_main', 'main', 't', 'immediate');
+  SELECT dolt_commit('-Am', 'rules');
+}
+do_execsql_test nonlocal-case-distinct-refs {
+  SELECT v FROM t_lower;
+  SELECT v FROM t_upper;
+  SELECT v FROM t_rel_lower;
+  SELECT v FROM t_rel_upper;
+  SELECT v FROM t_main;
+  SELECT a.v, b.v, c.v, d.v, e.v
+    FROM t_lower a, t_upper b, t_rel_lower c, t_rel_upper d, t_main e;
+} {lower-v1 upper-V1 lower-v1 upper-REL main-now lower-v1 upper-V1 lower-v1 upper-REL main-now}
+
+# Reopen and pre-occupy the next monotonic schema id ("dolt_nonlocal:6") to
+# verify the allocator skips existing schema names cleanly alongside 'HEAD'
+# and case-distinct tags.
+db close
+sqlite3 db [file normalize test.db]/other
+do_execsql_test nonlocal-case-distinct-schema-skip {
+  CREATE TABLE t_local(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t_local VALUES(1, 'other-head');
+  SELECT length(dolt_commit('-Am', 'other-head'));
+  ATTACH ':memory:' AS "dolt_nonlocal:6";
+  INSERT INTO dolt_nonlocal_tables VALUES('t_head', 'HEAD', 't_local', 'immediate');
+  SELECT a.v, b.v, c.v FROM t_lower a, t_upper b, t_head c;
+  DETACH "dolt_nonlocal:6";
+} {40 lower-v1 upper-V1 other-head}
+
+# Non-lowercase dolt_nonlocal_tables must still allow committing foreign keys
+# to nonlocal parent tables while rejecting missing parents.
+foreach {case tbl_name} {
+  upper DOLT_NONLOCAL_TABLES
+  mixed Dolt_Nonlocal_Tables
+} {
+  reset_db
+  db eval {
+    CREATE TABLE shared_cfg(k TEXT PRIMARY KEY);
+    INSERT INTO shared_cfg VALUES('a');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'other');
+    DROP TABLE shared_cfg;
+  }
+  db eval "CREATE TABLE ${tbl_name}(table_name TEXT NOT NULL, target_ref TEXT, ref_table TEXT, options TEXT, PRIMARY KEY(table_name))"
+  db eval "INSERT INTO $tbl_name VALUES('shared_cfg', 'main', 'shared_cfg', 'immediate')"
+  do_execsql_test nonlocal-case-fk-commit-$case {
+    CREATE TABLE uses_cfg(k TEXT PRIMARY KEY REFERENCES shared_cfg(k));
+    SELECT length(dolt_commit('-Am', 'fk child'));
+    PRAGMA integrity_check;
+  } {40 ok}
+  do_catchsql_test nonlocal-case-fk-missing-$case {
+    CREATE TABLE uses_missing(k TEXT PRIMARY KEY REFERENCES nowhere(k));
+    SELECT dolt_commit('-Am', 'missing');
+  } {1 {foreign key on table `uses_missing` requires the referenced table `nowhere`}}
+}
 
 finish_test
