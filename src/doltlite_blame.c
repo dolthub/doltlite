@@ -922,6 +922,9 @@ static int blameWalk(
           goto done;
         }
       }
+      walk = baseHash;
+      doltliteCommitClear(&commit);
+      continue;
     }else{
       const ProllyHash *pParent = doltliteCommitParentHash(&commit, 0);
       if( pParent && !prollyHashIsEmpty(pParent) ){
@@ -1004,6 +1007,14 @@ static int bmConnect(sqlite3 *db, void *pAux, int argc,
     sqlite3_free(v);
     return SQLITE_ERROR;
   }
+  if( pTab && IsView(pTab) ){
+    if( pzErr ){
+      *pzErr = sqlite3_mprintf("no such table: dolt_blame_%s", v->zTableName);
+    }
+    sqlite3_free(v->zTableName);
+    sqlite3_free(v);
+    return SQLITE_ERROR;
+  }
 
   rc = blameLoadPkColumns(db, v->zTableName,
                           &v->azPkNames, &v->azPkColl, &v->aPkColIdx, &v->nPkCols,
@@ -1024,6 +1035,7 @@ static int bmConnect(sqlite3 *db, void *pAux, int argc,
     return rc;
   }
   pTab = sqlite3FindTable(db, v->zTableName, "main");
+  if( pTab && IsView(pTab) ) pTab = 0;
   v->bHasRowid = pTab && HasRowid(pTab);
   if( !pTab || v->nPkCols == 0 ){
     if( pzErr ){

@@ -222,4 +222,125 @@ do_execsql_test virtual-col-notnull-strict-violations-reads {
    WHERE to_commit = dolt_hashof('HEAD') ORDER BY to_id;
 } {1 5 5:integer 2 NULL null:null 3 'oops' oops:text 1 5:integer 2 null:null 3 oops:text added 2 null:null added 3 oops:text}
 
+# Issue #6258: SQLite VIEWs must not be treated as live tables by
+# dolt_history_<t>, dolt_at_<t>, dolt_diff_<t>, or dolt_blame_<t>.
+reset_db
+do_execsql_test view-replaces-table-setup {
+  CREATE TABLE v(id INTEGER PRIMARY KEY, x TEXT);
+  INSERT INTO v VALUES (1, 'hello');
+  SELECT length(dolt_commit('-Am', 'c1', '--date', '2020-01-01T00:00:00'))>0;
+  DROP TABLE v;
+  CREATE VIEW v AS SELECT 999 AS unrelated;
+  CREATE VIEW vonly AS SELECT 42 AS onlycol;
+  SELECT length(dolt_commit('-Am', 'c2', '--date', '2020-01-02T00:00:00'))>0;
+} {1 1}
+
+foreach phase {live reopen} {
+  if {$phase eq "reopen"} {
+    db close
+    sqlite3 db test.db
+  }
+  do_execsql_test view-replaces-table-$phase-history {
+    SELECT id, x FROM dolt_history_v;
+  } {1 hello}
+  do_execsql_test view-replaces-table-$phase-at-prev {
+    SELECT id, x FROM dolt_at_v('HEAD~1');
+  } {1 hello}
+  do_catchsql_test view-replaces-table-$phase-at-head {
+    SELECT id, x FROM dolt_at_v('HEAD');
+  } {1 {table not found: v at HEAD}}
+  do_execsql_test view-replaces-table-$phase-diff {
+    SELECT diff_type, from_id, from_x, to_id, to_x
+      FROM dolt_diff_v ORDER BY to_commit_date;
+  } {added {} {} 1 hello removed 1 hello {} {}}
+  do_catchsql_test view-replaces-table-$phase-blame {
+    SELECT * FROM dolt_blame_v;
+  } {1 {no such table: dolt_blame_v}}
+  do_catchsql_test view-only-$phase-history {
+    SELECT * FROM dolt_history_vonly;
+  } {1 {no such table: dolt_history_vonly}}
+  do_catchsql_test view-only-$phase-at {
+    SELECT * FROM dolt_at_vonly('HEAD');
+  } {1 {no such table: dolt_at_vonly}}
+  do_catchsql_test view-only-$phase-diff {
+    SELECT * FROM dolt_diff_vonly;
+  } {1 {no such table: dolt_diff_vonly}}
+  do_catchsql_test view-only-$phase-blame {
+    SELECT * FROM dolt_blame_vonly;
+  } {1 {no such table: dolt_blame_vonly}}
+}
+
+# Issue #6260: self-joins and concurrent prepared statements across
+# schema-changing revisions of dolt_at_<t> and dolt_history_<t>.
+reset_db
+do_execsql_test historical-self-join-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+  INSERT INTO t VALUES (1, 10);
+  SELECT length(dolt_commit('-Am', 'c1', '--date', '2020-01-01T00:00:00'))>0;
+  ALTER TABLE t DROP COLUMN a;
+  ALTER TABLE t ADD COLUMN b INT;
+  UPDATE t SET b = 20 WHERE id = 1;
+  SELECT length(dolt_commit('-Am', 'c2', '--date', '2020-01-02T00:00:00'))>0;
+  ALTER TABLE t DROP COLUMN b;
+  ALTER TABLE t ADD COLUMN c TEXT;
+  UPDATE t SET c = 'thirty' WHERE id = 1;
+  SELECT length(dolt_commit('-Am', 'c3', '--date', '2020-01-03T00:00:00'))>0;
+} {1 1 1}
+
+foreach phase {live reopen} {
+  if {$phase eq "reopen"} {
+    db close
+    sqlite3 db test.db
+  }
+  do_execsql_test historical-self-join-$phase-two-way {
+    SELECT x.c, y.b FROM dolt_at_t('HEAD') x JOIN dolt_at_t('HEAD~1') y ON x.id = y.id;
+    SELECT x.b, y.a FROM dolt_at_t('HEAD~1') x JOIN dolt_at_t('HEAD~2') y ON x.id = y.id;
+    SELECT x.c, y.a FROM dolt_at_t('HEAD') x JOIN dolt_at_t('HEAD~2') y ON x.id = y.id;
+  } {thirty 20 20 10 thirty 10}
+  do_execsql_test historical-self-join-$phase-select-star {
+    SELECT * FROM dolt_at_t('HEAD') x JOIN dolt_at_t('HEAD~2') y ON x.id = y.id;
+  } {1 thirty 1 10 {}}
+  do_execsql_test historical-self-join-$phase-three-way {
+    SELECT x.c, y.b, z.a
+      FROM dolt_at_t('HEAD') x
+      JOIN dolt_at_t('HEAD~1') y ON x.id = y.id
+      JOIN dolt_at_t('HEAD~2') z ON x.id = z.id;
+    SELECT z.a, y.b, x.c
+      FROM dolt_at_t('HEAD~2') z
+      JOIN dolt_at_t('HEAD~1') y ON z.id = y.id
+      JOIN dolt_at_t('HEAD') x ON z.id = x.id;
+  } {thirty 20 10 10 20 thirty}
+  do_execsql_test historical-self-join-$phase-history {
+    SELECT x.c, y.a
+      FROM dolt_history_t('HEAD') x
+      JOIN dolt_history_t('HEAD~2') y ON x.id = y.id
+     WHERE x.commit_hash = dolt_hashof('HEAD')
+       AND y.commit_hash = dolt_hashof('HEAD~2');
+  } {thirty 10}
+  do_test historical-self-join-$phase-concurrent-stmts {
+    set s1 [sqlite3_prepare_v2 db {SELECT id, c FROM dolt_at_t('HEAD')} -1 tail1]
+    set s2 [sqlite3_prepare_v2 db {SELECT id, a FROM dolt_at_t('HEAD~2')} -1 tail2]
+    set h1 [sqlite3_prepare_v2 db {SELECT id, c FROM dolt_history_t('HEAD') WHERE commit_hash = dolt_hashof('HEAD')} -1 tail3]
+    set h2 [sqlite3_prepare_v2 db {SELECT id, a FROM dolt_history_t('HEAD~2') WHERE commit_hash = dolt_hashof('HEAD~2')} -1 tail4]
+    set res {}
+    if {[sqlite3_step $s1] eq "SQLITE_ROW"} {
+      lappend res [sqlite3_column_int $s1 0] [sqlite3_column_text $s1 1]
+    }
+    if {[sqlite3_step $s2] eq "SQLITE_ROW"} {
+      lappend res [sqlite3_column_int $s2 0] [sqlite3_column_int $s2 1]
+    }
+    if {[sqlite3_step $h1] eq "SQLITE_ROW"} {
+      lappend res [sqlite3_column_int $h1 0] [sqlite3_column_text $h1 1]
+    }
+    if {[sqlite3_step $h2] eq "SQLITE_ROW"} {
+      lappend res [sqlite3_column_int $h2 0] [sqlite3_column_int $h2 1]
+    }
+    sqlite3_finalize $s1
+    sqlite3_finalize $s2
+    sqlite3_finalize $h1
+    sqlite3_finalize $h2
+    set res
+  } {1 thirty 1 10 1 thirty 1 10}
+}
+
 finish_test

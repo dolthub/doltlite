@@ -252,7 +252,8 @@ int doltliteSideColsLoad(
   rc = loadSchemaEntryFromCatalog(db, cs, pCache, pCatHash, zTable,
                                   &entry, &found);
   if( rc!=SQLITE_OK ) return rc;
-  if( !found || !entry.zSql ){
+  if( !found || !entry.zSql
+   || (entry.zType && sqlite3_stricmp(entry.zType, "table")!=0) ){
     clearSchemaEntry(&entry);
     return bSideHasData ? SQLITE_CORRUPT : SQLITE_OK;
   }
@@ -424,6 +425,12 @@ done:
   return rc;
 }
 
+static Table *atFindLiveTable(sqlite3 *db, const char *zName){
+  Table *p = sqlite3FindTable(db, zName, "main");
+  if( !p || IsView(p) || IsVirtual(p) ) return 0;
+  return p;
+}
+
 int doltliteLoadColumnDeclarations(
   sqlite3 *db, const char *zTable, DoltliteColInfo *ci
 ){
@@ -436,7 +443,7 @@ int doltliteLoadColumnDeclarations(
   ci->aAffinity = sqlite3_malloc(ci->nCol);
   if( !ci->aAffinity ) return SQLITE_NOMEM;
   sqlite3_mutex_enter(db->mutex);
-  pTab = sqlite3FindTable(db, zTable, "main");
+  pTab = atFindLiveTable(db, zTable);
   if( !pTab ) rc = SQLITE_NOTFOUND;
   for(i=0; rc==SQLITE_OK && i<ci->nCol; i++){
     int iCol = sqlite3ColumnIndex(pTab, ci->azName[i]);
@@ -481,7 +488,8 @@ static int atLoadSchemaColumns(
   if( prollyHashIsEmpty(pCatalog) ) return SQLITE_OK;
   rc = loadSchemaEntryFromCatalog(db, cs, pCache, pCatalog,
                                   zTableName, &entry, &found);
-  if( rc==SQLITE_OK && found && entry.zSql ){
+  if( rc==SQLITE_OK && found && entry.zSql
+   && (!entry.zType || sqlite3_stricmp(entry.zType, "table")==0) ){
     if( doltliteSchemaEntryIsVtab(&entry) ){
       if( pbIsVtab ) *pbIsVtab = 1;
       clearSchemaEntry(&entry);
@@ -491,7 +499,9 @@ static int atLoadSchemaColumns(
     if( rc==SQLITE_OK ) rc = atCreateSchemaTable(tmp, &entry);
     if( rc==SQLITE_OK ) rc = doltliteGetReaderColumnNames(tmp, zTableName, pCols);
     if( rc==SQLITE_OK ) rc = doltliteLoadColumnDeclarations(tmp, zTableName, pCols);
-    if( rc==SQLITE_OK && pCols->nCol<=0 ){
+    if( rc!=SQLITE_OK ){
+      doltliteFreeColInfo(pCols);
+    }else if( pCols->nCol<=0 ){
       doltliteFreeColInfo(pCols);
       rc = SQLITE_NOTFOUND;
     }
@@ -693,7 +703,7 @@ int doltliteLoadHistoricalTableColumns(
       staged = doltliteRefIsStaged(zScoped);
     }
   }
-  if( !skipLive && sqlite3FindTable(db, zTableName, "main") ){
+  if( !skipLive && atFindLiveTable(db, zTableName) ){
     rc = doltliteGetReaderColumnNames(db, zTableName, pCols);
     if( rc==SQLITE_OK ) rc = doltliteLoadColumnDeclarations(db, zTableName, pCols);
     if( rc!=SQLITE_OK ) return rc;
@@ -726,7 +736,7 @@ int doltliteLoadHistoricalTableColumns(
     if( skipLive ){
       rc = atMergeCommittedHeadColumns(
           db, cs, pCache, zTableName, pCols);
-      if( rc==SQLITE_OK && staged && sqlite3FindTable(db,zTableName,"main") ){
+      if( rc==SQLITE_OK && staged && atFindLiveTable(db, zTableName) ){
         DoltliteColInfo live;
         memset(&live,0,sizeof(live));
         rc = doltliteGetReaderColumnNames(db,zTableName,&live);
@@ -782,7 +792,7 @@ int doltliteLoadHistoricalTableColumns(
   /* The snapshot never had this table. Declare the live columns anyway
   ** so the query can report that the table is absent at the ref. */
   if( rc==SQLITE_OK && pCols->nCol<=0
-   && sqlite3FindTable(db, zTableName, "main") ){
+   && atFindLiveTable(db, zTableName) ){
     rc = doltliteGetReaderColumnNames(db, zTableName, pCols);
     if( rc==SQLITE_OK ) rc = doltliteLoadColumnDeclarations(db, zTableName, pCols);
     if( rc==SQLITE_OK && pCols->nCol<=0 ) doltliteFreeColInfo(pCols);
@@ -857,7 +867,7 @@ static int atBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
     idxNum |= AT_IDX_REF;
     /* Historical roots may differ in key shape: never omit PK constraints. */
     if( iPkCol<0 ){
-      Table *pTab = sqlite3FindTable(v->db, v->zTableName, "main");
+      Table *pTab = atFindLiveTable(v->db, v->zTableName);
       Index *pPk = pTab ? sqlite3PrimaryKeyIndex(pTab) : 0;
       pInfo->idxNum = idxNum;
       if( doltliteBestIndexClusteredPkEq(pInfo, &v->cols, pPk, AT_IDX_PK_EQ,
@@ -996,7 +1006,7 @@ static int atFilter(sqlite3_vtab_cursor *cur,
 
   prollyCursorInit(&c->common.tblCur, cs, pCache, &tableRoot, flags);
   c->common.rootIntKey = (flags & PROLLY_NODE_INTKEY) != 0;
-  pTab = sqlite3FindTable(db, v->zTableName, "main");
+  pTab = atFindLiveTable(db, v->zTableName);
 
   if( !c->common.rootIntKey && c->pPkBlob
    && (idxNum & AT_IDX_PK_EQ)

@@ -38,4 +38,81 @@ do_execsql_test blame-both-sides-moved {
   SELECT id, message FROM dolt_blame_t ORDER BY id;
 } {0 1 0 1 1 1 FEAT2 2 FEAT1 3 MERGE2 4 MERGE}
 
+# Issue #6256: after diffing a merge commit against its merge base B,
+# unresolved rows match B, not first parent P0 (which may have edited,
+# deleted, or dropped the table before the merge restored B's rows).
+reset_db
+do_execsql_test blame-merge-walk-base-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES (1, 'orig'), (3, 'keep');
+  SELECT dolt_commit('-Am', 'base') IS NOT NULL;
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES (2, 'feat_row');
+  SELECT dolt_commit('-Am', 'feat_commit') IS NOT NULL;
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 'main_edit' WHERE id = 1;
+  DELETE FROM t WHERE id = 3;
+  SELECT dolt_commit('-Am', 'main_commit') IS NOT NULL;
+} {1 0 1 0 1}
+
+do_test blame-merge-walk-base-edit-and-delete {
+  execsql {SELECT dolt_merge('feat', '--no-commit')}
+  execsql {
+    UPDATE t SET v = 'orig' WHERE id = 1;
+    INSERT INTO t VALUES (3, 'keep');
+    SELECT dolt_commit('-Am', 'merge_commit') IS NOT NULL;
+    SELECT id, message FROM dolt_blame_t ORDER BY id;
+  }
+} {1 1 base 2 merge_commit 3 base}
+
+# P0 dropped table t completely while the merge restored B's rows.
+reset_db
+do_execsql_test blame-merge-walk-base-p0-drop-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  CREATE TABLE other(id INTEGER PRIMARY KEY);
+  INSERT INTO t VALUES (1, 'orig');
+  SELECT dolt_commit('-Am', 'base') IS NOT NULL;
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO other VALUES (1);
+  SELECT dolt_commit('-Am', 'feat_commit') IS NOT NULL;
+  SELECT dolt_checkout('main');
+  DROP TABLE t;
+  SELECT dolt_commit('-Am', 'main_drop') IS NOT NULL;
+} {1 0 1 0 1}
+
+do_test blame-merge-walk-base-p0-drop {
+  execsql {SELECT dolt_merge('feat', '--no-commit')}
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'orig'), (2, 'added');
+    SELECT dolt_commit('-Am', 'merge_restore') IS NOT NULL;
+    SELECT id, message FROM dolt_blame_t ORDER BY id;
+  }
+} {1 1 base 2 merge_restore}
+
+# Exceed BLAME_DIFF_BUDGET (128) so both the diff fast path and fallback
+# scan agree on attributing all restored rows to base (no split across P0).
+reset_db
+do_execsql_test blame-merge-walk-base-over-budget-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<200)
+    INSERT INTO t SELECT x, 'orig_' || x FROM cnt;
+  SELECT dolt_commit('-Am', 'base') IS NOT NULL;
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES (201, 'feat_row');
+  SELECT dolt_commit('-Am', 'feat_commit') IS NOT NULL;
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 'main_' || id;
+  SELECT dolt_commit('-Am', 'main_commit') IS NOT NULL;
+} {1 0 1 0 1}
+
+do_test blame-merge-walk-base-over-budget {
+  execsql {SELECT dolt_merge('feat', '--no-commit')}
+  execsql {
+    UPDATE t SET v = 'orig_' || id WHERE id <= 200;
+    SELECT dolt_commit('-Am', 'merge_commit') IS NOT NULL;
+    SELECT message, count(*) FROM dolt_blame_t GROUP BY message ORDER BY message;
+  }
+} {1 base 200 merge_commit 1}
+
 finish_test
