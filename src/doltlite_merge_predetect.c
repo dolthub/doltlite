@@ -156,6 +156,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
       DoltliteColInfo ancCi, editCi;
       int bLoadedCi = 0;
       int *aHeld = 0;
+      u8 *aLost = 0;
       int nAncCols = 0, nDropCols = 0, nEditCols = 0;
       memset(&ancCi, 0, sizeof(ancCi));
       memset(&editCi, 0, sizeof(editCi));
@@ -225,6 +226,29 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
           return rcHold;
         }
         sqlite3_free(zReuse);
+      }else if( pDropCatEnt && nDropCols>=nAncCols && nDropCols>0 ){
+        int bLost = 0;
+        int rcLost;
+        aLost = sqlite3_malloc(nDropCols);
+        if( !aLost ){
+          freeColumns(aAncCols, nAncCols);
+          freeColumns(aDropCols, nDropCols);
+          freeColumns(aEditCols, nEditCols);
+          return SQLITE_NOMEM;
+        }
+        memset(aLost, 0, (size_t)nDropCols);
+        rcLost = mergeRenamedValuesLost(
+            c->db, &pAncCat->root, &pDropCatEnt->root,
+            pAncCat->flags, pDropCatEnt->flags,
+            c->aAncSchema[i].zSql, pDropSe->zSql, zTable,
+            0, aLost, &bLost);
+        if( rcLost!=SQLITE_OK ){
+          sqlite3_free(aLost);
+          freeColumns(aAncCols, nAncCols);
+          freeColumns(aDropCols, nDropCols);
+          freeColumns(aEditCols, nEditCols);
+          return rcLost;
+        }
       }
       for(j=0; j<nAncCols; j++){
         int bEdited = 0;
@@ -239,8 +263,9 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
           for(h=0; h<nDropCols; h++) if( aHeld[h]==j ) bHeld = 1;
           if( bHeld ) continue;
         }
-        /* Rename, not drop: a rename keeps the column's definition. */
+        /* Rename, not drop: a rename keeps the column's definition and values. */
         if( nDropCols>=nAncCols && j<nDropCols
+         && (!aLost || !aLost[j])
          && parsedColumnIndexByName(aAncCols, nAncCols,
                                     aDropCols[j].zName)<0
          && parsedColumnDefinitionsMatch(&aDropCols[j], &aAncCols[j]) ){
@@ -255,6 +280,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
             doltliteFreeColInfo(&ancCi);
             doltliteFreeColInfo(&editCi);
             sqlite3_free(aHeld);
+            sqlite3_free(aLost);
             freeColumns(aAncCols, nAncCols);
             freeColumns(aDropCols, nDropCols);
             freeColumns(aEditCols, nEditCols);
@@ -283,6 +309,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
           doltliteFreeColInfo(&ancCi);
           doltliteFreeColInfo(&editCi);
           sqlite3_free(aHeld);
+          sqlite3_free(aLost);
           freeColumns(aAncCols, nAncCols);
           freeColumns(aDropCols, nDropCols);
           freeColumns(aEditCols, nEditCols);
@@ -307,6 +334,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
           doltliteFreeColInfo(&ancCi);
           doltliteFreeColInfo(&editCi);
           sqlite3_free(aHeld);
+          sqlite3_free(aLost);
           freeColumns(aAncCols, nAncCols);
           freeColumns(aDropCols, nDropCols);
           freeColumns(aEditCols, nEditCols);
@@ -316,6 +344,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
       doltliteFreeColInfo(&ancCi);
       doltliteFreeColInfo(&editCi);
       sqlite3_free(aHeld);
+      sqlite3_free(aLost);
       freeColumns(aAncCols, nAncCols);
       freeColumns(aDropCols, nDropCols);
       freeColumns(aEditCols, nEditCols);
@@ -1254,6 +1283,7 @@ static int mergeRenameHasEvidence(
     int a = mergeReaderRecordSlot(&ancCi, i);
     int b = mergeReaderRecordSlot(&sideCi, i);
     aSeen[i] = sqlite3_stricmp(ancCi.azName[i], sideCi.azName[i])==0
+        || (a<0 && b<0)
         || (i==ancCi.iPkCol && i==sideCi.iPkCol && ancCi.bHasRowid
             && sideCi.bHasRowid)
         || (!ancCi.bHasRowid && !sideCi.bHasRowid && a>=0 && a==b

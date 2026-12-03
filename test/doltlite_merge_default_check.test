@@ -212,4 +212,51 @@ foreach kind {default check} {
   }
 }
 
+# Identifier string defaults (unquoted, double-quoted, bracketed, backticked)
+# must backfill rows during merge rather than corrupting them to NULL.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'orig');
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    ALTER TABLE t ADD COLUMN s_bare TEXT NOT NULL DEFAULT active;
+    ALTER TABLE t ADD COLUMN s_dquote TEXT NOT NULL DEFAULT "active";
+    ALTER TABLE t ADD COLUMN s_bracket TEXT NOT NULL DEFAULT [active];
+    ALTER TABLE t ADD COLUMN s_btick TEXT NOT NULL DEFAULT `active`;
+    ALTER TABLE t ADD COLUMN s_num INT NOT NULL DEFAULT "42";
+    SELECT dolt_commit('-Am', 'add identifier defaults');
+
+    SELECT dolt_checkout('side');
+    INSERT INTO t VALUES(2, 'from_side');
+    UPDATE t SET v='edited' WHERE id=1;
+    SELECT dolt_commit('-Am', 'side row changes');
+  }
+  set target side
+  set branch main
+  if {$direction eq "reverse"} {
+    set target main
+    set branch side
+  } else {
+    execsql {SELECT dolt_checkout('main')}
+  }
+  set prefix ident-default-backfill-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT id, v, s_bare, s_dquote, s_bracket, s_btick, s_num, typeof(s_num)
+      FROM t ORDER BY id;
+      PRAGMA integrity_check;
+    } {1 edited active active active active 42 integer 2 from_side active active active active 42 integer ok}
+  }
+}
+
 finish_test
