@@ -2114,6 +2114,9 @@ static void test_32_merge_abort_atomic_sync(void){
           gDuraSyncCount = 0;
           gDuraCrashBefore = before;
           rc = execSql(db, "SELECT dolt_merge('--abort')");
+          if( rc==SQLITE_OK && kind==1 ){
+            rc = execSql(db, "COMMIT");
+          }
           gDuraCrashAt = 0;
           if( rc!=SQLITE_OK ) _exit(13);
           _exit(0);
