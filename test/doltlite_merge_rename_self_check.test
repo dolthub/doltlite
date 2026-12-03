@@ -63,4 +63,115 @@ foreach {name body ours cols rows} {
   }
 }
 
+# Regression tests for #6196:
+# 1. Columns with embedded doubled quotes ("" and ``) in self-CHECK match on rename.
+foreach {qname oldCol newCol} {
+  dquote {"a""b"} {"x""y"}
+  bquote {`a``b`} {`x``y`}
+} {
+  reset_db
+  do_test quoted-self-check-$qname-merge {
+    db eval "CREATE TABLE t(id INTEGER PRIMARY KEY, $oldCol INT CHECK($oldCol > 0), c INT)"
+    db eval {
+      INSERT INTO t VALUES (1, 10, 20);
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('br');
+      ALTER TABLE t ADD COLUMN d INT;
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('br');
+    }
+    db eval "ALTER TABLE t RENAME COLUMN $oldCol TO $newCol"
+    db eval {
+      SELECT dolt_commit('-Am','theirs');
+      SELECT dolt_checkout('main');
+    }
+    db eval {SELECT dolt_merge('br') IS NOT NULL}
+  } {1}
+  do_test quoted-self-check-$qname-rows {
+    db eval "SELECT id, $newCol, c, d FROM t ORDER BY id"
+  } {1 10 20 {}}
+  do_execsql_test quoted-self-check-$qname-integrity {
+    PRAGMA integrity_check;
+  } {ok}
+}
+
+# 2. Casing/whitespace differences on untouched columns do not cause false conflicts
+# against DROP COLUMN or RENAME COLUMN on the other branch.
+foreach {kind theirAlter wantCols wantRow} {
+  drop   {ALTER TABLE t DROP COLUMN b}         {id,a,c}    {1 10 {}}
+  rename {ALTER TABLE t RENAME COLUMN b TO b2} {id,a,b2,c} {1 10 20 {}}
+} {
+  reset_db
+  do_test token-equiv-def-$kind-merge {
+    db eval {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+      INSERT INTO t VALUES (1, 10, 20);
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('br');
+      CREATE TABLE t_new(id integer primary key, a   int, b   int, c INT);
+      INSERT INTO t_new SELECT id, a, b, NULL FROM t;
+      DROP TABLE t;
+      ALTER TABLE t_new RENAME TO t;
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('br');
+    }
+    db eval $theirAlter
+    db eval {
+      SELECT dolt_commit('-Am','theirs');
+      SELECT dolt_checkout('main');
+    }
+    db eval {SELECT dolt_merge('br') IS NOT NULL}
+  } {1}
+  do_test token-equiv-def-$kind-rows {
+    db eval "SELECT $wantCols FROM t ORDER BY id"
+  } $wantRow
+  do_execsql_test token-equiv-def-$kind-integrity {
+    PRAGMA integrity_check;
+  } {ok}
+}
+
+# 3. DEFAULT NULL and ON DELETE SET DEFAULT are treated as NULL-adding columns.
+reset_db
+do_execsql_test default-null-and-set-default-merge {
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  INSERT INTO p VALUES (1);
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+  INSERT INTO t VALUES (1, 10);
+  SELECT length(dolt_commit('-Am','base'));
+  SELECT dolt_branch('br');
+  ALTER TABLE t ADD COLUMN b INT DEFAULT NULL;
+  ALTER TABLE t ADD COLUMN f INT REFERENCES p(id) ON DELETE SET DEFAULT;
+  INSERT INTO t VALUES (2, 20, NULL, NULL);
+  SELECT length(dolt_commit('-Am','ours'));
+  SELECT dolt_checkout('br');
+  INSERT INTO t VALUES (3, 30);
+  SELECT length(dolt_commit('-Am','theirs'));
+  SELECT dolt_checkout('main');
+  SELECT dolt_merge('br') IS NOT NULL;
+  SELECT id, a, b, f FROM t ORDER BY id;
+  PRAGMA integrity_check;
+} {40 0 40 0 40 0 1 1 10 {} {} 2 20 {} {} 3 30 {} {} ok}
+
+# 4. Dropping quoted columns named "and"/"not"/"null" must not falsely drop a
+# theirs partial index using unquoted AND/IS/NOT/NULL keywords in its WHERE clause.
+reset_db
+do_execsql_test partial-index-keyword-col-drop-merge {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, "and" INT, "not" INT, "null" INT);
+  INSERT INTO t VALUES (1, 10, 20, 1, 2, 3);
+  SELECT length(dolt_commit('-Am','base'));
+  SELECT dolt_branch('br');
+  ALTER TABLE t DROP COLUMN "and";
+  ALTER TABLE t DROP COLUMN "not";
+  ALTER TABLE t DROP COLUMN "null";
+  SELECT length(dolt_commit('-Am','ours drops keyword cols'));
+  SELECT dolt_checkout('br');
+  CREATE INDEX idx_partial ON t(a) WHERE a > 0 AND b IS NOT NULL;
+  SELECT length(dolt_commit('-Am','theirs adds partial index'));
+  SELECT dolt_checkout('main');
+  SELECT dolt_merge('br') IS NOT NULL;
+  SELECT name, sql FROM sqlite_schema WHERE name='idx_partial';
+  SELECT id FROM t INDEXED BY idx_partial WHERE a > 0 AND b IS NOT NULL;
+  PRAGMA integrity_check;
+} {40 0 40 0 40 0 1 idx_partial {CREATE INDEX idx_partial ON t(a) WHERE a > 0 AND b IS NOT NULL} 1 ok}
+
 finish_test

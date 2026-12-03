@@ -106,4 +106,119 @@ foreach keymode {integer text without-rowid} {
   }
 }
 
+# Regression tests for #6184: DROP + RENAME + ADD (nSide >= nAnc) must preserve
+# renamed column values for both distinct types and identical types.
+foreach {kind colA valA} {distinct-types TEXT 'hello' same-types INT 20} {
+  foreach direction {forward reverse} {
+    reset_db
+    execsql "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, a $colA)"
+    execsql "INSERT INTO t VALUES (1, 10, $valA)"
+    execsql {
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('side');
+      ALTER TABLE t ADD COLUMN y INT;
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('side');
+      ALTER TABLE t DROP COLUMN x;
+      ALTER TABLE t RENAME COLUMN a TO a_new;
+      ALTER TABLE t ADD COLUMN z INT;
+      SELECT dolt_commit('-Am','theirs');
+    }
+    set target side
+    if {$direction eq "forward"} {
+      execsql {SELECT dolt_checkout('main')}
+    } else {
+      set target main
+    }
+    set expect [expr {$kind eq "distinct-types" ? {1 hello {} {}} : {1 20 {} {}}}]
+    do_test drop-rename-add-$kind-$direction-merge {
+      lindex [catchsql "SELECT dolt_merge('$target')"] 0
+    } 0
+    do_execsql_test drop-rename-add-$kind-$direction-rows {
+      SELECT id, a_new, y, z FROM t ORDER BY id;
+    } $expect
+    do_execsql_test drop-rename-add-$kind-$direction-integrity {
+      PRAGMA integrity_check;
+    } {ok}
+  }
+}
+
+# Regression tests for #6187: WITHOUT ROWID rows whose non-PK columns are all
+# NULL have nVal == 0 and must not abort mergeMapUnmatchedColumns with CORRUPT.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 10, NULL), (2, 10, 20), (3, NULL, NULL);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('side');
+    ALTER TABLE t DROP COLUMN a;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT dolt_commit('-Am','ours');
+    SELECT dolt_checkout('side');
+    ALTER TABLE t ADD COLUMN d INT;
+    SELECT dolt_commit('-Am','theirs');
+  }
+  set target side
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+  } else {
+    set target main
+  }
+  do_test without-rowid-null-val-$direction-merge {
+    lindex [catchsql "SELECT dolt_merge('$target')"] 0
+  } 0
+  do_execsql_test without-rowid-null-val-$direction-rows {
+    SELECT id, c, d FROM t ORDER BY id;
+  } {1 {} {} 2 20 {} 3 {} {}}
+  do_execsql_test without-rowid-null-val-$direction-integrity {
+    PRAGMA integrity_check;
+  } {ok}
+}
+
+# Regression tests for #6188: shifted renames after an earlier DROP COLUMN must
+# not pair with the dropped column and silence dual-rename or rename-vs-drop
+# conflicts.
+foreach {name oursSql theirsSql} {
+  dual-rename-one-drops
+    {ALTER TABLE t RENAME COLUMN a TO a_ours;}
+    {ALTER TABLE t DROP COLUMN x; ALTER TABLE t RENAME COLUMN a TO a_theirs;}
+  dual-rename-both-drop
+    {ALTER TABLE t DROP COLUMN x; ALTER TABLE t RENAME COLUMN a TO a_ours;}
+    {ALTER TABLE t DROP COLUMN x; ALTER TABLE t RENAME COLUMN a TO a_theirs;}
+  rename-vs-drop
+    {ALTER TABLE t DROP COLUMN a;}
+    {ALTER TABLE t DROP COLUMN x; ALTER TABLE t RENAME COLUMN a TO a_theirs;}
+} {
+  foreach direction {forward reverse} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, a INT);
+      INSERT INTO t VALUES (1, 10, 20);
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('side');
+    }
+    execsql $oursSql
+    execsql {
+      SELECT dolt_commit('-Am','ours');
+      SELECT dolt_checkout('side');
+    }
+    execsql $theirsSql
+    execsql {SELECT dolt_commit('-Am','theirs');}
+    set target side
+    if {$direction eq "forward"} {
+      execsql {SELECT dolt_checkout('main')}
+    } else {
+      set target main
+    }
+    do_test shifted-rename-conflict-$name-$direction {
+      set res [catchsql "SELECT dolt_merge('$target')"]
+      list [lindex $res 0] [string match {*conflicts detected*} [lindex $res 1]]
+    } {1 1}
+    do_execsql_test shifted-rename-conflict-$name-$direction-integrity {
+      PRAGMA integrity_check;
+    } {ok}
+  }
+}
+
 finish_test

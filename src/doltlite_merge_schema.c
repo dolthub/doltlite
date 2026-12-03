@@ -121,7 +121,7 @@ int mergeMapUnmatchedColumns(
   ProllyCursor ancCur, sideCur;
   u8 *aCandidate = 0;
   MergeReaddedColumn *aReadded = 0;
-  int i, k, j, res, rc, bPending = 0, curInit = 0, nLone = 0;
+  int i, k, j, res, rc, bPending = 0, bReadded = 0, bCleared, curInit = 0, nLone;
   int *aLone = 0;
   u8 *aLost = 0;
   const char *zAmbiguous = 0;
@@ -138,11 +138,9 @@ int mergeMapUnmatchedColumns(
   aLone = sqlite3_malloc64((u64)nSide * (sizeof(int)+1));
   if( !aCandidate || !aReadded || !aLone ){ rc = SQLITE_NOMEM; goto done; }
   aLost = (u8*)&aLone[nSide];
-  for(i=0; i<nSide; i++) aLone[i] = -1;
   memset(aCandidate, 0, (size_t)nSide * nAnc);
   memset(aReadded, 0, (size_t)nSide * sizeof(*aReadded));
   for(i=0; i<nSide; i++) aReadded[i].iNameSlot = -1;
-  bPending = 0;
   if( nSide>nAnc ){
     for(i=0; i<nAnc; i++){
       if( !parsedColumnDefinitionsMatch(&aSide[i], &aAnc[i]) ) break;
@@ -153,52 +151,67 @@ int mergeMapUnmatchedColumns(
         k = parsedColumnIndexByName(aSide, nSide, aAnc[i].zName);
         if( k<nAnc || aSideAnc[k]!=i ) continue;
         aReadded[i].iNameSlot = k;
+        bReadded = 1;
+      }
+    }
+  }
+  do {
+    bCleared = 0;
+    bPending = bReadded;
+    nLone = 0;
+    for(i=0; i<nSide; i++){
+      aLone[i] = -1;
+      for(k=0; k<nAnc; k++){
+        if( aCandidate[i*nAnc+k]==1 ) aCandidate[i*nAnc+k] = 0;
+      }
+    }
+    for(i=0; i<nSide; i++){
+      int nHit = 0, hit = -1, first = 0, end = nAnc;
+      if( aSideAnc[i]>=0 || aReadded[i].iNameSlot>=0 ) continue;
+      for(j=i-1; j>=0; j--){
+        if( aSideAnc[j]>=0 ){ first = aSideAnc[j]+1; break; }
+      }
+      for(j=i+1; j<nSide; j++){
+        if( aSideAnc[j]>=0 ){ end = aSideAnc[j]; break; }
+      }
+      for(k=first; k<end; k++){
+        for(j=0; j<nSide && aSideAnc[j]!=k; j++){}
+        if( j<nSide || aCandidate[i*nAnc+k]==2
+         || !parsedColumnDefinitionsMatch(&aSide[i], &aAnc[k]) ){
+          continue;
+        }
+        aCandidate[i*nAnc+k] = 1;
+        nHit++;
+        hit = k;
+      }
+      if( nHit==1 ){
+        aSideAnc[i] = hit;
+        aCandidate[i*nAnc+hit] = 0;
+      }else if( nHit>1 ){
         bPending = 1;
       }
     }
-  }
-  for(i=0; i<nSide; i++){
-    int nHit = 0, hit = -1, first = 0, end = nAnc;
-    if( aSideAnc[i]>=0 ) continue;
-    if( aReadded[i].iNameSlot>=0 ) continue;
-    for(j=i-1; j>=0; j--){
-      if( aSideAnc[j]>=0 ){ first = aSideAnc[j]+1; break; }
-    }
-    for(j=i+1; j<nSide; j++){
-      if( aSideAnc[j]>=0 ){ end = aSideAnc[j]; break; }
-    }
-    for(k=first; k<end; k++){
-      for(j=0; j<nSide && aSideAnc[j]!=k; j++){}
-      if( j<nSide || !parsedColumnDefinitionsMatch(&aSide[i], &aAnc[k]) ){
-        continue;
+    for(i=0; i<nSide; i++){
+      if( aSideAnc[i]>=0 && aSideAnc[i]<nAnc && aReadded[i].iNameSlot<0
+       && sqlite3_stricmp(aSide[i].zName, aAnc[aSideAnc[i]].zName)!=0 ){
+        aLone[i] = aSideAnc[i];
+        nLone++;
       }
-      aCandidate[i*nAnc+k] = 1;
-      nHit++;
-      hit = k;
     }
-    if( nHit==1 ){
-      aSideAnc[i] = hit;
-      aCandidate[i*nAnc+hit] = 0;
-    }else if( nHit>1 ){
-      bPending = 1;
+    if( nLone ){
+      int bLost = 0;
+      rc = mergeRenamedValuesLost(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+          zAncSql, zSideSql, zTable, aLone, aLost, &bLost);
+      if( rc!=SQLITE_OK ) goto done;
+      for(i=0; bLost && i<nSide; i++){
+        if( aLone[i]>=0 && aLost[i] ){
+          aCandidate[i*nAnc+aLone[i]] = 2;
+          aSideAnc[i] = -1;
+          bCleared = 1;
+        }
+      }
     }
-  }
-  for(i=0; i<nSide; i++){
-    if( aSideAnc[i]>=0 && aSideAnc[i]<nAnc && aReadded[i].iNameSlot<0
-     && sqlite3_stricmp(aSide[i].zName, aAnc[aSideAnc[i]].zName)!=0 ){
-      aLone[i] = aSideAnc[i];
-      nLone++;
-    }
-  }
-  if( nLone ){
-    int bLost = 0;
-    rc = mergeRenamedValuesLost(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
-        zAncSql, zSideSql, zTable, aLone, aLost, &bLost);
-    if( rc!=SQLITE_OK ) goto done;
-    for(i=0; bLost && i<nSide; i++){
-      if( aLone[i]>=0 && aLost[i] ) aSideAnc[i] = -1;
-    }
-  }
+  } while( bCleared );
   if( !bPending ) goto done;
   rc = mergeLoadReaderColumns(zAncSql, zTable, &ancCi);
   if( rc==SQLITE_OK ) rc = mergeLoadReaderColumns(zSideSql, zTable, &sideCi);
@@ -228,8 +241,12 @@ int mergeMapUnmatchedColumns(
       if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
         prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
         prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-        rc = doltliteParseRecordStrict(pAncVal, nAncVal, &ancInfo);
-        if( rc==SQLITE_OK ){
+        doltliteRecordInfoClear(&ancInfo);
+        doltliteRecordInfoClear(&sideInfo);
+        if( nAncVal>0 ){
+          rc = doltliteParseRecordStrict(pAncVal, nAncVal, &ancInfo);
+        }
+        if( rc==SQLITE_OK && nSideVal>0 ){
           rc = doltliteParseRecordStrict(pSideVal, nSideVal, &sideInfo);
         }
         if( rc!=SQLITE_OK ) break;
@@ -261,7 +278,7 @@ int mergeMapUnmatchedColumns(
   }
   if( rc!=SQLITE_OK ) goto done;
   for(i=0; i<nSide; i++){
-    int nHit = 0, hit = -1, bPossible = 0;
+    int nHit = 0, hit = -1, bPossible = 0, first = 0, end = nAnc;
     if( aReadded[i].iNameSlot>=0 ){
       if( aReadded[i].seenSlot==aReadded[i].seenName ){
         zAmbiguous = aSide[i].zName;
@@ -274,12 +291,19 @@ int mergeMapUnmatchedColumns(
       }
       continue;
     }
-    for(k=0; k<nAnc; k++){
+    if( aSideAnc[i]>=0 ) continue;
+    for(j=i-1; j>=0; j--){
+      if( aSideAnc[j]>=0 ){ first = aSideAnc[j]+1; break; }
+    }
+    for(j=i+1; j<nSide; j++){
+      if( aSideAnc[j]>=0 ){ end = aSideAnc[j]; break; }
+    }
+    for(k=first; k<end; k++){
       if( aCandidate[i*nAnc+k] ) bPossible = 1;
       if( aCandidate[i*nAnc+k]==1 ){ nHit++; hit = k; }
     }
-    if( !bPossible ) continue;
-    if( nHit!=1 ){
+    if( !bPossible || nHit==0 ) continue;
+    if( nHit>1 ){
       zAmbiguous = aSide[i].zName;
       rc = SQLITE_ERROR;
       goto done;
@@ -328,25 +352,30 @@ void mergeMapColumnsToAncestor(
   }
   while( start<nSide ){
     int end = start, next, nMissing = 0, k;
-    if( aSideAnc[start]>=0 ){
-      last = aSideAnc[start++];
-      continue;
-    }
+    if( aSideAnc[start]>=0 ){ last = aSideAnc[start++]; continue; }
     while( end<nSide && aSideAnc[end]<0 ) end++;
     next = end<nSide ? aSideAnc[end] : nAnc;
     for(k=last+1; k<next; k++){
-      if( parsedColumnIndexByName(aSide, nSide, aAnc[k].zName)<0 ){
-        nMissing++;
-      }
+      if( parsedColumnIndexByName(aSide, nSide, aAnc[k].zName)<0 ) nMissing++;
     }
-    if( nMissing<=end-start ){
+    if( nMissing==end-start && nMissing>0 ){
+      int bUnique = 1, k2;
       i = start;
-      for(k=last+1; k<next; k++){
-        if( parsedColumnIndexByName(aSide, nSide, aAnc[k].zName)<0 ){
-          if( parsedColumnDefinitionsMatch(&aSide[i], &aAnc[k]) ){
-            aSideAnc[i] = k;
+      for(k=last+1; k<next && bUnique; k++){
+        if( parsedColumnIndexByName(aSide, nSide, aAnc[k].zName)>=0 ) continue;
+        if( !parsedColumnDefinitionsMatch(&aSide[i], &aAnc[k]) ) bUnique = 0;
+        for(k2=k+1; k2<next && bUnique; k2++){
+          if( parsedColumnIndexByName(aSide, nSide, aAnc[k2].zName)<0
+           && parsedColumnDefinitionsMatch(&aAnc[k], &aAnc[k2]) ) bUnique = 0;
+        }
+        i++;
+      }
+      if( bUnique ){
+        i = start;
+        for(k=last+1; k<next; k++){
+          if( parsedColumnIndexByName(aSide, nSide, aAnc[k].zName)<0 ){
+            aSideAnc[i++] = k;
           }
-          i++;
         }
       }
     }
@@ -485,13 +514,23 @@ static const char *schemaColumnDefinitionTail(const char *zDef){
   return schemaSkipTrivia(zToken + n, zEnd);
 }
 
-static int schemaTokenTextIs(const char *z, int n, const char *zText);
 static int schemaTokenNamesColumn(const char *z, int n, const char *zName){
+  char q = 0;
+  int i = 0, j = 0;
   if( n>=2 && (*z=='"' || *z=='`' || *z=='[') ){
+    q = *z=='[' ? 0 : *z;
     z++;
     n -= 2;
   }
-  return schemaTokenTextIs(z, n, zName);
+  while( i<n && zName[j] ){
+    if( tolower((unsigned char)z[i])!=tolower((unsigned char)zName[j]) ){
+      return 0;
+    }
+    if( q && z[i]==q && i+1<n && z[i+1]==q ) i++;
+    i++;
+    j++;
+  }
+  return i==n && zName[j]==0;
 }
 
 /* A renamed column's own CHECK names it, so the rename rewrites the
@@ -624,11 +663,45 @@ int parsedColumnIsVirtual(const ParsedColumn *pCol){
 }
 
 int parsedColumnAddsAsNull(const ParsedColumn *pCol){
-  const char *zEnd;
+  const char *p, *zEnd;
+  int prevType = 0, bNull = 1;
   if( !pCol || !pCol->zDef ) return 1;
   zEnd = pCol->zDef + strlen(pCol->zDef);
-  return schemaFindToken(pCol->zDef, zEnd, "DEFAULT", 7)==0
-      && !schemaParseGeneratedClause(pCol->zDef, 0, 0, 0, 0, 0);
+  p = schemaColumnDefinitionTail(pCol->zDef);
+  while( p<zEnd ){
+    int type, n;
+    p = schemaSkipTrivia(p, zEnd);
+    if( p>=zEnd || schemaGetToken(p, zEnd, &type, &n)!=SQLITE_OK ) break;
+    if( type==TK_LP ){
+      if( schemaSkipParenthesized(p, zEnd, &p)!=SQLITE_OK ) break;
+      prevType = TK_RP;
+      continue;
+    }
+    if( type==TK_DEFAULT && prevType!=TK_SET ){
+      const char *q = schemaSkipTrivia(p + n, zEnd);
+      int t2, n2;
+      bNull = 0;
+      if( q<zEnd && schemaGetToken(q, zEnd, &t2, &n2)==SQLITE_OK ){
+        if( t2==TK_NULL ){
+          bNull = 1;
+        }else if( t2==TK_LP ){
+          const char *r = schemaSkipTrivia(q + n2, zEnd);
+          int t3, n3;
+          if( r<zEnd && schemaGetToken(r, zEnd, &t3, &n3)==SQLITE_OK
+           && t3==TK_NULL ){
+            r = schemaSkipTrivia(r + n3, zEnd);
+            if( r<zEnd && schemaGetToken(r, zEnd, &t3, &n3)==SQLITE_OK
+             && t3==TK_RP ){
+              bNull = 1;
+            }
+          }
+        }
+      }
+    }
+    prevType = type;
+    p += n;
+  }
+  return bNull && !schemaParseGeneratedClause(pCol->zDef, 0, 0, 0, 0, 0);
 }
 
 /* Both branches added the column. As Dolt, a generated column merges only
@@ -823,14 +896,9 @@ static int schemaIrAddSegment(
 }
 
 static int schemaIrBuild(const char *zSql, SchemaIr *pIr){
-  const char *p;
-  const char *zEnd;
-  const char *segStart;
-  int depth = 0;
-  int nAlloc = 0;
-  int rc;
+  const char *p, *zEnd, *segStart;
+  int depth = 0, nAlloc = 0, rc;
   assert( pIr!=0 );
-
   memset(pIr, 0, sizeof(*pIr));
   if( !zSql ) return SQLITE_OK;
   p = zSql;
@@ -840,16 +908,9 @@ static int schemaIrBuild(const char *zSql, SchemaIr *pIr){
     rc = schemaGetToken(p, zEnd, &type, &n);
     if( rc!=SQLITE_OK ) goto schema_ir_build_error;
     p += n;
-    if( type==TK_LP ){
-      depth = 1;
-      break;
-    }
+    if( type==TK_LP ){ depth = 1; break; }
   }
-  if( depth==0 ){
-    rc = SQLITE_CORRUPT;
-    goto schema_ir_build_error;
-  }
-
+  if( depth==0 ){ rc = SQLITE_CORRUPT; goto schema_ir_build_error; }
   segStart = p;
   while( p<zEnd ){
     int type, n;
@@ -858,16 +919,12 @@ static int schemaIrBuild(const char *zSql, SchemaIr *pIr){
     if( type==TK_LP ){
       depth++;
     }else if( type==TK_RP ){
-      depth--;
-      if( depth==0 ){
+      if( --depth==0 ){
         rc = schemaIrAddSegment(pIr, &nAlloc, segStart, p);
         if( rc!=SQLITE_OK ) goto schema_ir_build_error;
         return SQLITE_OK;
       }
-      if( depth<0 ){
-        rc = SQLITE_CORRUPT;
-        goto schema_ir_build_error;
-      }
+      if( depth<0 ){ rc = SQLITE_CORRUPT; goto schema_ir_build_error; }
     }else if( type==TK_COMMA && depth==1 ){
       rc = schemaIrAddSegment(pIr, &nAlloc, segStart, p);
       if( rc!=SQLITE_OK ) goto schema_ir_build_error;
@@ -876,7 +933,6 @@ static int schemaIrBuild(const char *zSql, SchemaIr *pIr){
     p += n;
   }
   rc = SQLITE_CORRUPT;
-
 schema_ir_build_error:
   schemaIrClear(pIr);
   return rc;
@@ -919,52 +975,34 @@ static int schemaIrSignaturesSame(const char *zLeft, const char *zRight){
 }
 
 static int schemaConstraintModifyDeleteChoice(
-  const char *zAncSql,
-  const char *zOursSql,
-  const char *zTheirsSql,
+  const char *zAncSql, const char *zOursSql, const char *zTheirsSql,
   int *pChoice
 ){
   SchemaIr anc, ours, theirs;
-  int sameAO = 0, sameAT = 0;
-  int rc;
+  int sameAO = 0, sameAT = 0, rc;
   *pChoice = SCHEMA_MERGE_DEFAULT;
-
+  memset(&anc, 0, sizeof(anc));
+  memset(&ours, 0, sizeof(ours));
+  memset(&theirs, 0, sizeof(theirs));
   rc = schemaIrBuild(zAncSql, &anc);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = schemaIrBuild(zOursSql, &ours);
-  if( rc!=SQLITE_OK ){ schemaIrClear(&anc); return rc; }
-  rc = schemaIrBuild(zTheirsSql, &theirs);
-  if( rc!=SQLITE_OK ){
-    schemaIrClear(&anc);
-    schemaIrClear(&ours);
-    return rc;
-  }
-
-  if( anc.hasFk && ours.hasFk!=theirs.hasFk
+  if( rc==SQLITE_OK ) rc = schemaIrBuild(zOursSql, &ours);
+  if( rc==SQLITE_OK ) rc = schemaIrBuild(zTheirsSql, &theirs);
+  if( rc==SQLITE_OK && anc.hasFk && ours.hasFk!=theirs.hasFk
    && schemaIrSignaturesSame(anc.zCheckSig, ours.zCheckSig)
    && schemaIrSignaturesSame(anc.zCheckSig, theirs.zCheckSig) ){
     rc = schemaIrAncestorColumnsSame(&anc, &ours, 0, &sameAO);
-    if( rc==SQLITE_OK ){
-      rc = schemaIrAncestorColumnsSame(&anc, &theirs, 0, &sameAT);
-    }
+    if( rc==SQLITE_OK ) rc = schemaIrAncestorColumnsSame(&anc, &theirs, 0, &sameAT);
     if( rc==SQLITE_OK && sameAO && sameAT ){
       *pChoice = ours.hasFk ? SCHEMA_MERGE_THEIRS : SCHEMA_MERGE_OURS;
-      schemaIrClear(&anc);
-      schemaIrClear(&ours);
-      schemaIrClear(&theirs);
-      return SQLITE_OK;
+      goto done;
     }
   }
-
-  if( rc==SQLITE_OK
-   && anc.hasCheck && ours.hasCheck!=theirs.hasCheck
+  if( rc==SQLITE_OK && anc.hasCheck && ours.hasCheck!=theirs.hasCheck
    && schemaIrSignaturesSame(anc.zFkSig, ours.zFkSig)
    && schemaIrSignaturesSame(anc.zFkSig, theirs.zFkSig) ){
     const SchemaIr *pSurvivor = ours.hasCheck ? &ours : &theirs;
     rc = schemaIrAncestorColumnsSame(&anc, &ours, 1, &sameAO);
-    if( rc==SQLITE_OK ){
-      rc = schemaIrAncestorColumnsSame(&anc, &theirs, 1, &sameAT);
-    }
+    if( rc==SQLITE_OK ) rc = schemaIrAncestorColumnsSame(&anc, &theirs, 1, &sameAT);
     if( rc==SQLITE_OK && sameAO && sameAT ){
       if( schemaIrSignaturesSame(anc.zCheckSig, pSurvivor->zCheckSig) ){
         *pChoice = ours.hasCheck ? SCHEMA_MERGE_THEIRS : SCHEMA_MERGE_OURS;
@@ -973,7 +1011,7 @@ static int schemaConstraintModifyDeleteChoice(
       }
     }
   }
-
+done:
   schemaIrClear(&anc);
   schemaIrClear(&ours);
   schemaIrClear(&theirs);
@@ -1007,6 +1045,34 @@ static int schemaUniqueIndexesSame(Table *pA, Table *pB){
   return nA==nB;
 }
 
+static int schemaCompileTable(const char *zSql, sqlite3 **ppDb, Table **ppTab){
+  sqlite3_stmt *pStmt = 0;
+  int rc = sqlite3_open(":memory:", ppDb);
+  *ppTab = 0;
+  if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    (*ppDb)->mDbFlags |= DBFLAG_DoltliteDump;
+    rc = sqlite3_exec(*ppDb, zSql, 0, 0, 0);
+  }
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_prepare_v2(*ppDb,
+        "SELECT name FROM main.sqlite_schema WHERE type='table'"
+        " AND name<>'sqlite_sequence' LIMIT 1", -1, &pStmt, 0);
+  }
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_step(pStmt);
+    if( rc==SQLITE_ROW ){
+      *ppTab = sqlite3FindTable(*ppDb,
+          (const char*)sqlite3_column_text(pStmt, 0), "main");
+      rc = *ppTab ? SQLITE_OK : SQLITE_CORRUPT;
+    }else if( rc==SQLITE_DONE ){
+      rc = SQLITE_CORRUPT;
+    }
+  }
+  sqlite3_finalize(pStmt);
+  return rc;
+}
+
 int schemaUniqueSideChoice(
   const char *zAnc, const char *zOurs, const char *zTheirs, int *pChoice
 ){
@@ -1020,29 +1086,7 @@ int schemaUniqueSideChoice(
   }
   if( i==3 ) return SQLITE_OK;
   for(i=0; i<3 && rc==SQLITE_OK; i++){
-    sqlite3_stmt *pStmt = 0;
-    rc = sqlite3_open(":memory:", &aDb[i]);
-    if( rc==SQLITE_OK ){
-      /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-      aDb[i]->mDbFlags |= DBFLAG_DoltliteDump;
-      rc = sqlite3_exec(aDb[i], azSql[i], 0, 0, 0);
-    }
-    if( rc==SQLITE_OK ){
-      rc = sqlite3_prepare_v2(aDb[i],
-          "SELECT name FROM main.sqlite_schema WHERE type='table'"
-          " AND name<>'sqlite_sequence' LIMIT 1", -1, &pStmt, 0);
-    }
-    if( rc==SQLITE_OK ){
-      rc = sqlite3_step(pStmt);
-      if( rc==SQLITE_ROW ){
-        aTab[i] = sqlite3FindTable(aDb[i],
-            (const char*)sqlite3_column_text(pStmt, 0), "main");
-        rc = aTab[i] ? SQLITE_OK : SQLITE_CORRUPT;
-      }else if( rc==SQLITE_DONE ){
-        rc = SQLITE_CORRUPT;
-      }
-    }
-    sqlite3_finalize(pStmt);
+    rc = schemaCompileTable(azSql[i], &aDb[i], &aTab[i]);
   }
   if( rc==SQLITE_OK ){
     sameOurs = schemaUniqueIndexesSame(aTab[0], aTab[1]);
@@ -1057,18 +1101,17 @@ int schemaUniqueSideChoice(
 
 static int schemaKeyIndexesSame(Table *pA, Table *pB, u8 idxType){
   Index *pLeft, *pRight;
+  int i;
   for(pLeft=pA->pIndex; pLeft && pLeft->idxType!=idxType; pLeft=pLeft->pNext);
   for(pRight=pB->pIndex; pRight && pRight->idxType!=idxType;
       pRight=pRight->pNext);
   if( !pLeft || !pRight ) return pLeft==pRight;
-  if( pLeft->nKeyCol!=pRight->nKeyCol ) return 0;
-  {
-    int i;
-    for(i=0; i<pLeft->nKeyCol; i++){
-      if( pLeft->aiColumn[i]!=pRight->aiColumn[i]
-       || sqlite3_stricmp(pLeft->azColl[i], pRight->azColl[i])!=0
-       || pLeft->aSortOrder[i]!=pRight->aSortOrder[i] ) return 0;
-    }
+  if( pLeft->nKeyCol!=pRight->nKeyCol
+   || pLeft->onError!=pRight->onError ) return 0;
+  for(i=0; i<pLeft->nKeyCol; i++){
+    if( pLeft->aiColumn[i]!=pRight->aiColumn[i]
+     || sqlite3_stricmp(pLeft->azColl[i], pRight->azColl[i])!=0
+     || pLeft->aSortOrder[i]!=pRight->aSortOrder[i] ) return 0;
   }
   return 1;
 }
@@ -1083,7 +1126,7 @@ static int schemaTablesSame(Table *pA, Table *pB){
   const u16 mCol = COLFLAG_PRIMKEY|COLFLAG_HIDDEN|COLFLAG_VIRTUAL
                  |COLFLAG_STORED;
   int i;
-  if( pA->nCol!=pB->nCol || pA->iPKey!=pB->iPKey
+  if( pA->nCol!=pB->nCol || pA->iPKey!=pB->iPKey || pA->keyConf!=pB->keyConf
    || (pA->tabFlags & mFlags)!=(pB->tabFlags & mFlags) ) return 0;
   if( !IsOrdinaryTable(pA) || !IsOrdinaryTable(pB) ) return 0;
   if( pA->u.tab.pFKey || pB->u.tab.pFKey ) return 0;
@@ -1119,49 +1162,41 @@ int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB){
   azSql[0] = pA->zSql;
   azSql[1] = pB->zSql;
   for(i=0; i<2 && rc==SQLITE_OK; i++){
-    sqlite3_stmt *pStmt = 0;
-    rc = sqlite3_open(":memory:", &aDb[i]);
-    if( rc==SQLITE_OK ){
-      /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-      aDb[i]->mDbFlags |= DBFLAG_DoltliteDump;
-      rc = sqlite3_exec(aDb[i], azSql[i], 0, 0, 0);
-    }
-    if( rc==SQLITE_OK ){
-      rc = sqlite3_prepare_v2(aDb[i],
-          "SELECT name FROM main.sqlite_schema WHERE type='table'"
-          " AND name<>'sqlite_sequence' LIMIT 1", -1, &pStmt, 0);
-    }
-    if( rc==SQLITE_OK ){
-      rc = sqlite3_step(pStmt);
-      if( rc==SQLITE_ROW ){
-        aTab[i] = sqlite3FindTable(aDb[i],
-            (const char*)sqlite3_column_text(pStmt, 0), "main");
-        rc = aTab[i] ? SQLITE_OK : SQLITE_CORRUPT;
-      }else if( rc==SQLITE_DONE ){
-        rc = SQLITE_CORRUPT;
-      }
-    }
-    sqlite3_finalize(pStmt);
+    rc = schemaCompileTable(azSql[i], &aDb[i], &aTab[i]);
   }
   if( rc==SQLITE_OK ) bSame = schemaTablesSame(aTab[0], aTab[1]);
   for(i=0; i<2; i++) sqlite3_close(aDb[i]);
   return bSame;
 }
 
+static void schemaAncGapBounds(
+  ParsedColumn *aSide, int nSide, ParsedColumn *aAnc, int nAnc, int i,
+  int *pStart, int *pEnd, int *pPrev, int *pNext
+){
+  int s = i, e = i + 1;
+  while( s>0 && !findColumn(aAnc, nAnc, aSide[s-1].zName) ) s--;
+  while( e<nSide && !findColumn(aAnc, nAnc, aSide[e].zName) ) e++;
+  *pStart = s;
+  *pEnd = e;
+  *pPrev = s>0 ? parsedColumnIndexByName(aAnc, nAnc, aSide[s-1].zName) : -1;
+  *pNext = e<nSide ? parsedColumnIndexByName(aAnc, nAnc, aSide[e].zName) : nAnc;
+}
+
 /* True when zName sits on this side as a plain addition: absent from the
-** ancestor, and not standing in an ancestor column's slot with its type,
-** which is what a rename leaves behind. */
+** ancestor, and no vanished ancestor column of matching definition lies in
+** its gap between adjacent surviving ancestor columns. */
 static int columnPlainlyAdded(
   ParsedColumn *aSide, int nSide,
   ParsedColumn *aAnc, int nAnc,
   const char *zName
 ){
   int i = parsedColumnIndexByName(aSide, nSide, zName);
+  int k, start, end, prev, next;
   if( i<0 || findColumn(aAnc, nAnc, zName) ) return 0;
-  if( i<nAnc
-   && !findColumn(aSide, nSide, aAnc[i].zName)
-   && parsedColumnDefinitionsMatch(&aSide[i], &aAnc[i]) ){
-    return 0;
+  schemaAncGapBounds(aSide, nSide, aAnc, nAnc, i, &start, &end, &prev, &next);
+  for(k=prev+1; k<next; k++){
+    if( !findColumn(aSide, nSide, aAnc[k].zName)
+     && parsedColumnDefinitionsMatch(&aSide[i], &aAnc[k]) ) return 0;
   }
   return 1;
 }
@@ -1176,11 +1211,18 @@ int columnRenamedAt(
   int iAnc,
   ParsedColumn *aOther, int nOther
 ){
-  if( iAnc>=nSide ) return 0;
+  int k, start, end, prev, next, nMiss = 0;
+  if( iAnc<0 || iAnc>=nSide || iAnc>=nAnc ) return 0;
   if( findColumn(aAnc, nAnc, aSide[iAnc].zName) ) return 0;
+  if( findColumn(aSide, nSide, aAnc[iAnc].zName) ) return 0;
   if( !parsedColumnDefinitionsMatch(&aSide[iAnc], &aAnc[iAnc]) ) return 0;
   if( columnPlainlyAdded(aOther, nOther, aAnc, nAnc, aSide[iAnc].zName) ) return 0;
-  return 1;
+  schemaAncGapBounds(aSide, nSide, aAnc, nAnc, iAnc, &start, &end, &prev, &next);
+  if( iAnc<=prev || iAnc>=next || end-start!=1 ) return 0;
+  for(k=prev+1; k<next; k++){
+    if( !findColumn(aSide, nSide, aAnc[k].zName) ) nMiss++;
+  }
+  return nMiss==1;
 }
 
 static int schemaColumnChangesConflict(
@@ -1219,6 +1261,51 @@ static int schemaSideReordersAncestor(
   return 0;
 }
 
+static int schemaAppendStr(
+  char ***paz, int *pn, int *pnAlloc, const char *z
+){
+  int rc = DOLTLITE_GROW_ARRAY(paz, pnAlloc, *pn + 1, 4);
+  if( rc!=SQLITE_OK ) return rc;
+  (*paz)[*pn] = sqlite3_mprintf("%s", z);
+  if( !(*paz)[*pn] ) return SQLITE_NOMEM;
+  (*pn)++;
+  return SQLITE_OK;
+}
+
+static int schemaMappedSideCol(const int *aSideAnc, int nSide, int iAnc){
+  int j;
+  for(j=0; j<nSide; j++){
+    if( aSideAnc[j]==iAnc ) return j;
+  }
+  return -1;
+}
+
+static int schemaCheckRenameTarget(
+  ParsedColumn *aAnc, int nAnc, int iAnc,
+  ParsedColumn *aOther, int nOther,
+  int choice, int *pSchemaChoice, char **pzErrDetail
+){
+  ParsedColumn *pOther = findColumn(aOther, nOther, aAnc[iAnc].zName);
+  if( pOther && schemaDefinitionsEquivalent(pOther->zDef, aAnc[iAnc].zDef) ){
+    if( schemaSideReordersAncestor(aAnc, nAnc, aOther, nOther) ){
+      if( pzErrDetail ){
+        *pzErrDetail = sqlite3_mprintf(
+          "column '%s' renamed on one branch and columns reordered on another",
+          aAnc[iAnc].zName);
+      }
+      return SQLITE_ERROR;
+    }
+    *pSchemaChoice = choice;
+    return SQLITE_OK;
+  }
+  if( pzErrDetail ){
+    *pzErrDetail = sqlite3_mprintf(
+      "column '%s' renamed on one branch and modified on another",
+      aAnc[iAnc].zName);
+  }
+  return SQLITE_ERROR;
+}
+
 int trySchemaColumnMerge(
   const char *zAncSql,
   const char *zOursSql,
@@ -1232,12 +1319,11 @@ int trySchemaColumnMerge(
 ){
   ParsedColumn *aAnc=0, *aOurs=0, *aTheirs=0;
   int nAnc=0, nOurs=0, nTheirs=0;
+  int *aOursAnc = 0, *aTheirsAnc = 0;
   int rc;
-  char **azAdd = 0;
+  char **azAdd = 0, **azDrop = 0, **azRename = 0;
   int nAdd = 0, nAddAlloc = 0;
-  char **azDrop = 0;
   int nDrop = 0, nDropAlloc = 0;
-  char **azRename = 0;
   int nRename = 0, nRenameAlloc = 0;
   int i;
 
@@ -1255,11 +1341,14 @@ int trySchemaColumnMerge(
   if( rc!=SQLITE_OK ) return rc;
 
   rc = parseColumns(zAncSql, &aAnc, &nAnc);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = parseColumns(zOursSql, &aOurs, &nOurs);
-  if( rc!=SQLITE_OK ){ freeColumns(aAnc, nAnc); return rc; }
-  rc = parseColumns(zTheirsSql, &aTheirs, &nTheirs);
-  if( rc!=SQLITE_OK ){ freeColumns(aAnc, nAnc); freeColumns(aOurs, nOurs); return rc; }
+  if( rc==SQLITE_OK ) rc = parseColumns(zOursSql, &aOurs, &nOurs);
+  if( rc==SQLITE_OK ) rc = parseColumns(zTheirsSql, &aTheirs, &nTheirs);
+  if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
+  aOursAnc = sqlite3_malloc64((u64)(nOurs ? nOurs : 1) * sizeof(int));
+  aTheirsAnc = sqlite3_malloc64((u64)(nTheirs ? nTheirs : 1) * sizeof(int));
+  if( !aOursAnc || !aTheirsAnc ){ rc = SQLITE_NOMEM; goto schema_merge_cleanup; }
+  mergeMapColumnsToAncestor(aAnc, nAnc, aOurs, nOurs, aOursAnc);
+  mergeMapColumnsToAncestor(aAnc, nAnc, aTheirs, nTheirs, aTheirsAnc);
 
   if( *pSchemaChoice!=SCHEMA_MERGE_DEFAULT ){
     ParsedColumn *aSelected = *pSchemaChoice==SCHEMA_MERGE_OURS
@@ -1273,8 +1362,7 @@ int trySchemaColumnMerge(
       if( findColumn(aAnc, nAnc, aOther[i].zName) ) continue;
       pSelected = findColumn(aSelected, nSelected, aOther[i].zName);
       if( pSelected ){
-        if( !schemaColumnsMergeEquivalent(
-                pSelected->zDef, aOther[i].zDef) ){
+        if( !schemaColumnsMergeEquivalent(pSelected->zDef, aOther[i].zDef) ){
           if( pzErrDetail ){
             *pzErrDetail = sqlite3_mprintf(
               "both branches add column '%s' with different definitions",
@@ -1288,14 +1376,8 @@ int trySchemaColumnMerge(
         }
         continue;
       }
-      rc = DOLTLITE_GROW_ARRAY(&azAdd, &nAddAlloc, nAdd+1, 4);
+      rc = schemaAppendStr(&azAdd, &nAdd, &nAddAlloc, aOther[i].zDef);
       if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
-      azAdd[nAdd] = sqlite3_mprintf("%s", aOther[i].zDef);
-      if( !azAdd[nAdd] ){
-        rc = SQLITE_NOMEM;
-        goto schema_merge_cleanup;
-      }
-      nAdd++;
     }
     goto schema_merge_done;
   }
@@ -1303,12 +1385,9 @@ int trySchemaColumnMerge(
   for(i=0; i<nTheirs; i++){
     ParsedColumn *ancCol = findColumn(aAnc, nAnc, aTheirs[i].zName);
     if( !ancCol ){
-
       ParsedColumn *ourCol = findColumn(aOurs, nOurs, aTheirs[i].zName);
       if( ourCol ){
-
         if( !schemaColumnsMergeEquivalent(ourCol->zDef, aTheirs[i].zDef) ){
-
           if( pzErrDetail ){
             *pzErrDetail = sqlite3_mprintf(
               "both branches add column '%s' with different definitions",
@@ -1318,54 +1397,20 @@ int trySchemaColumnMerge(
           goto schema_merge_cleanup;
         }
         *pResolvedDivergence = 1;
-
-      }else if( i<nAnc
-             && sqlite3_stricmp(aTheirs[i].zName, aAnc[i].zName)!=0
-             && !findColumn(aTheirs, nTheirs, aAnc[i].zName)
-             && parsedColumnDefinitionsMatch(&aTheirs[i], &aAnc[i]) ){
-        ParsedColumn *ourAncestor = findColumn(
-            aOurs, nOurs, aAnc[i].zName);
-        if( ourAncestor && strcmp(ourAncestor->zDef, aAnc[i].zDef)==0
-         && schemaSideReordersAncestor(aAnc, nAnc, aOurs, nOurs) ){
-          if( pzErrDetail ){
-            *pzErrDetail = sqlite3_mprintf(
-              "column '%s' renamed on one branch and columns reordered on"
-              " another", aAnc[i].zName);
-          }
-          rc = SQLITE_ERROR;
-          goto schema_merge_cleanup;
-        }
-        if( ourAncestor && strcmp(ourAncestor->zDef, aAnc[i].zDef)==0 ){
-          *pSchemaChoice = SCHEMA_MERGE_THEIRS;
-        }else{
-          if( pzErrDetail ){
-            *pzErrDetail = sqlite3_mprintf(
-              "column '%s' renamed on one branch and modified on another",
-              aAnc[i].zName);
-          }
-          rc = SQLITE_ERROR;
-          goto schema_merge_cleanup;
-        }
-
-      }else{
-
-        rc = DOLTLITE_GROW_ARRAY(&azAdd, &nAddAlloc, nAdd+1, 4);
+      }else if( aTheirsAnc[i]>=0 ){
+        rc = schemaCheckRenameTarget(aAnc, nAnc, aTheirsAnc[i], aOurs, nOurs,
+            SCHEMA_MERGE_THEIRS, pSchemaChoice, pzErrDetail);
         if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
-        azAdd[nAdd] = sqlite3_mprintf("%s", aTheirs[i].zDef);
-        if( !azAdd[nAdd] ){
-          rc = SQLITE_NOMEM;
-          goto schema_merge_cleanup;
-        }
-        nAdd++;
+      }else{
+        rc = schemaAppendStr(&azAdd, &nAdd, &nAddAlloc, aTheirs[i].zDef);
+        if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
       }
     }else{
-
       ParsedColumn *ourCol = findColumn(aOurs, nOurs, aTheirs[i].zName);
       if( ourCol ){
-        int ancToTheirs = strcmp(ancCol->zDef, aTheirs[i].zDef)!=0;
-        int ancToOurs = strcmp(ancCol->zDef, ourCol->zDef)!=0;
+        int ancToTheirs = !schemaDefinitionsEquivalent(ancCol->zDef, aTheirs[i].zDef);
+        int ancToOurs = !schemaDefinitionsEquivalent(ancCol->zDef, ourCol->zDef);
         if( ancToTheirs && ancToOurs ){
-
           int conflict = 0;
           rc = schemaColumnChangesConflict(ancCol->zDef, ourCol->zDef,
                                            aTheirs[i].zDef, &conflict);
@@ -1379,86 +1424,46 @@ int trySchemaColumnMerge(
             rc = SQLITE_ERROR;
             goto schema_merge_cleanup;
           }
-
         }
-      }else{
-
-        int theirsModified = strcmp(ancCol->zDef, aTheirs[i].zDef)!=0;
-        if( theirsModified ){
-
-          if( pzErrDetail ){
-            *pzErrDetail = sqlite3_mprintf(
-              "column '%s' modified on one branch and dropped on another",
-              aTheirs[i].zName);
-          }
-          rc = SQLITE_ERROR;
-          goto schema_merge_cleanup;
+      }else if( !schemaDefinitionsEquivalent(ancCol->zDef, aTheirs[i].zDef) ){
+        if( pzErrDetail ){
+          *pzErrDetail = sqlite3_mprintf(
+            "column '%s' modified on one branch and dropped on another",
+            aTheirs[i].zName);
         }
-
+        rc = SQLITE_ERROR;
+        goto schema_merge_cleanup;
       }
     }
   }
 
-  /* The scan above missed our rename. Ours at a vanished ancestor
-  ** slot with the same definition is that rename. */
+  /* The scan above missed our rename. Ours mapped to a vanished ancestor
+  ** column via an unambiguous gap is that rename. */
   if( *pSchemaChoice==SCHEMA_MERGE_DEFAULT ){
     for(i=0; i<nOurs; i++){
-      ParsedColumn *theirAncestor;
-      if( findColumn(aAnc, nAnc, aOurs[i].zName)
-       || findColumn(aTheirs, nTheirs, aOurs[i].zName)
-       || i>=nAnc
-       || sqlite3_stricmp(aOurs[i].zName, aAnc[i].zName)==0
-       || findColumn(aOurs, nOurs, aAnc[i].zName)
-       || !parsedColumnDefinitionsMatch(&aOurs[i], &aAnc[i]) ){
+      if( aOursAnc[i]<0
+       || findColumn(aAnc, nAnc, aOurs[i].zName)
+       || findColumn(aTheirs, nTheirs, aOurs[i].zName) ){
         continue;
       }
-      theirAncestor = findColumn(aTheirs, nTheirs, aAnc[i].zName);
-      if( theirAncestor && strcmp(theirAncestor->zDef, aAnc[i].zDef)==0
-       && schemaSideReordersAncestor(aAnc, nAnc, aTheirs, nTheirs) ){
-        if( pzErrDetail ){
-          *pzErrDetail = sqlite3_mprintf(
-            "column '%s' renamed on one branch and columns reordered on"
-            " another", aAnc[i].zName);
-        }
-        rc = SQLITE_ERROR;
-        goto schema_merge_cleanup;
-      }
-      if( theirAncestor && strcmp(theirAncestor->zDef, aAnc[i].zDef)==0 ){
-        *pSchemaChoice = SCHEMA_MERGE_OURS;
-      }else{
-        if( pzErrDetail ){
-          *pzErrDetail = sqlite3_mprintf(
-            "column '%s' renamed on one branch and modified on another",
-            aAnc[i].zName);
-        }
-        rc = SQLITE_ERROR;
-        goto schema_merge_cleanup;
-      }
+      rc = schemaCheckRenameTarget(aAnc, nAnc, aOursAnc[i], aTheirs, nTheirs,
+          SCHEMA_MERGE_OURS, pSchemaChoice, pzErrDetail);
+      if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
     }
   }
 
   for(i=0; i<nOurs; i++){
     ParsedColumn *ancCol = findColumn(aAnc, nAnc, aOurs[i].zName);
-    if( ancCol ){
-
-      ParsedColumn *theirCol = findColumn(aTheirs, nTheirs, aOurs[i].zName);
-      if( !theirCol ){
-
-        int oursModified = strcmp(ancCol->zDef, aOurs[i].zDef)!=0;
-        if( oursModified ){
-
-          if( pzErrDetail ){
-            *pzErrDetail = sqlite3_mprintf(
-              "column '%s' modified on one branch and dropped on another",
-              aOurs[i].zName);
-          }
-          rc = SQLITE_ERROR;
-          goto schema_merge_cleanup;
-        }
-
+    if( ancCol && !findColumn(aTheirs, nTheirs, aOurs[i].zName)
+     && !schemaDefinitionsEquivalent(ancCol->zDef, aOurs[i].zDef) ){
+      if( pzErrDetail ){
+        *pzErrDetail = sqlite3_mprintf(
+          "column '%s' modified on one branch and dropped on another",
+          aOurs[i].zName);
       }
+      rc = SQLITE_ERROR;
+      goto schema_merge_cleanup;
     }
-
   }
 
   {
@@ -1472,29 +1477,19 @@ int trySchemaColumnMerge(
     int j;
     for(j=0; j<nAdd; j++) sqlite3_free(azAdd[j]);
     sqlite3_free(azAdd);
-    azAdd = 0;
-    nAdd = 0;
-    nAddAlloc = 0;
+    azAdd = 0; nAdd = 0; nAddAlloc = 0;
     for(i=0; i<nOurs; i++){
       /* Our rename: adopted schema still uses the old name, so do not
       ** replay the new name as an ADD. The rename pass carries it. */
-      if( i<nAnc
+      if( aOursAnc[i]>=0
        && !findColumn(aAnc, nAnc, aOurs[i].zName)
-       && !findColumn(aOurs, nOurs, aAnc[i].zName)
-       && findColumn(aTheirs, nTheirs, aAnc[i].zName)
-       && parsedColumnDefinitionsMatch(&aOurs[i], &aAnc[i]) ){
+       && findColumn(aTheirs, nTheirs, aAnc[aOursAnc[i]].zName) ){
         continue;
       }
       if( !findColumn(aAnc, nAnc, aOurs[i].zName)
        && !findColumn(aTheirs, nTheirs, aOurs[i].zName) ){
-        rc = DOLTLITE_GROW_ARRAY(&azAdd, &nAddAlloc, nAdd+1, 4);
+        rc = schemaAppendStr(&azAdd, &nAdd, &nAddAlloc, aOurs[i].zDef);
         if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
-        azAdd[nAdd] = sqlite3_mprintf("%s", aOurs[i].zDef);
-        if( !azAdd[nAdd] ){
-          rc = SQLITE_NOMEM;
-          goto schema_merge_cleanup;
-        }
-        nAdd++;
       }
     }
   }
@@ -1503,19 +1498,20 @@ schema_merge_done:
   /* Both branches independently adding a column of the same name is only
   ** mergeable when they dropped the same number of ancestor columns; Dolt
   ** reports a schema conflict otherwise, whichever columns went and wherever
-  ** the added one sits. Renames must not be counted as drops, and a rename is
-  ** what a same-position replacement of matching type looks like -- so the
-  ** shared name has to turn up somewhere it cannot be a rename before this
-  ** reads the pair as two independent adds. */
+  ** the added one sits. Renames must not be counted as drops. */
   {
     int nDropOurs = 0, nDropTheirs = 0, iAsym = -1;
     for(i=0; i<nAnc; i++){
       int inOurs = findColumn(aOurs, nOurs, aAnc[i].zName)!=0;
       int inTheirs = findColumn(aTheirs, nTheirs, aAnc[i].zName)!=0;
-      if( !inOurs && !columnRenamedAt(aOurs, nOurs, aAnc, nAnc, i, aTheirs, nTheirs) ){
+      int renOurs = schemaMappedSideCol(aOursAnc, nOurs, i);
+      int renTheirs = schemaMappedSideCol(aTheirsAnc, nTheirs, i);
+      if( !inOurs && !(renOurs>=0
+           && !columnPlainlyAdded(aTheirs, nTheirs, aAnc, nAnc, aOurs[renOurs].zName)) ){
         nDropOurs++;
       }
-      if( !inTheirs && !columnRenamedAt(aTheirs, nTheirs, aAnc, nAnc, i, aOurs, nOurs) ){
+      if( !inTheirs && !(renTheirs>=0
+           && !columnPlainlyAdded(aOurs, nOurs, aAnc, nAnc, aTheirs[renTheirs].zName)) ){
         nDropTheirs++;
       }
       if( inOurs!=inTheirs && iAsym<0 ) iAsym = i;
@@ -1539,41 +1535,31 @@ schema_merge_done:
     }
   }
 
-  /* Carry the other side's deletions. A rename is absent under the
-  ** old name too; same-position replacement distinguishes it. */
+  /* Carry the other side's deletions and unambiguous renames. */
   if( ppDropCols && pnDropCols ){
     ParsedColumn *aSel = *pSchemaChoice==SCHEMA_MERGE_THEIRS ? aTheirs : aOurs;
     ParsedColumn *aOth = *pSchemaChoice==SCHEMA_MERGE_THEIRS ? aOurs : aTheirs;
+    int *aOthAnc = *pSchemaChoice==SCHEMA_MERGE_THEIRS ? aOursAnc : aTheirsAnc;
     int nSel = *pSchemaChoice==SCHEMA_MERGE_THEIRS ? nTheirs : nOurs;
     int nOth = *pSchemaChoice==SCHEMA_MERGE_THEIRS ? nOurs : nTheirs;
     for(i=0; i<nAnc; i++){
+      int iRen;
       if( !findColumn(aSel, nSel, aAnc[i].zName) ) continue;
       if( findColumn(aOth, nOth, aAnc[i].zName) ) continue;
-      if( columnRenamedAt(aOth, nOth, aAnc, nAnc, i, aSel, nSel) ){
-        /* Renamed, not deleted. Carry the new name or it is lost. */
+      iRen = schemaMappedSideCol(aOthAnc, nOth, i);
+      if( iRen>=0
+       && !columnPlainlyAdded(aSel, nSel, aAnc, nAnc, aOth[iRen].zName) ){
         if( ppRenameCols && pnRenameCols ){
-          rc = DOLTLITE_GROW_ARRAY(&azRename, &nRenameAlloc, nRename+2, 4);
-          if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
-          azRename[nRename] = sqlite3_mprintf("%s", aAnc[i].zName);
-          azRename[nRename+1] = sqlite3_mprintf("%s", aOth[i].zName);
-          if( !azRename[nRename] || !azRename[nRename+1] ){
-            sqlite3_free(azRename[nRename]);
-            sqlite3_free(azRename[nRename+1]);
-            rc = SQLITE_NOMEM;
-            goto schema_merge_cleanup;
+          rc = schemaAppendStr(&azRename, &nRename, &nRenameAlloc, aAnc[i].zName);
+          if( rc==SQLITE_OK ){
+            rc = schemaAppendStr(&azRename, &nRename, &nRenameAlloc, aOth[iRen].zName);
           }
-          nRename += 2;
+          if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
         }
         continue;
       }
-      rc = DOLTLITE_GROW_ARRAY(&azDrop, &nDropAlloc, nDrop+1, 4);
+      rc = schemaAppendStr(&azDrop, &nDrop, &nDropAlloc, aAnc[i].zName);
       if( rc!=SQLITE_OK ) goto schema_merge_cleanup;
-      azDrop[nDrop] = sqlite3_mprintf("%s", aAnc[i].zName);
-      if( !azDrop[nDrop] ){
-        rc = SQLITE_NOMEM;
-        goto schema_merge_cleanup;
-      }
-      nDrop++;
     }
   }
   if( rc==SQLITE_OK ){
@@ -1596,6 +1582,8 @@ schema_merge_done:
   }
 
 schema_merge_cleanup:
+  sqlite3_free(aOursAnc);
+  sqlite3_free(aTheirsAnc);
   freeColumns(aAnc, nAnc);
   freeColumns(aOurs, nOurs);
   freeColumns(aTheirs, nTheirs);
