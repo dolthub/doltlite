@@ -32,13 +32,16 @@ int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut){
     return SQLITE_TOOBIG;
   }
 
-  sz = 1 + 1 + PROLLY_HASH_SIZE*nPar + PROLLY_HASH_SIZE + 8
+  sz = DOLTLITE_COMMIT_HDR_SIZE + 1 + PROLLY_HASH_SIZE*nPar + PROLLY_HASH_SIZE + 8
          + 2 + nName + 2 + nEmail + 2 + nMsg;
   buf = sqlite3_malloc(sz);
   if( !buf ) return SQLITE_NOMEM;
   p = buf;
 
-  *p++ = DOLTLITE_COMMIT_V2;
+  *p++ = DOLTLITE_COMMIT_MAGIC0;
+  *p++ = DOLTLITE_COMMIT_MAGIC1;
+  *p++ = DOLTLITE_COMMIT_MAGIC2;
+  *p++ = DOLTLITE_COMMIT_V3;
 
   *p++ = (u8)nPar;
   if( nPar > 0 && c->nParents > 0 ){
@@ -54,7 +57,13 @@ int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut){
 
   memcpy(p, c->catalogHash.data, PROLLY_HASH_SIZE); p += PROLLY_HASH_SIZE;
 
-  DLC_PUT_I64(p, c->timestamp); p += 8;
+  if( c->iMillis<0 || c->iMillis>999
+   || c->timestamp > (LARGEST_INT64-999)/1000
+   || c->timestamp < SMALLEST_INT64/1000 ){
+    sqlite3_free(buf);
+    return SQLITE_TOOBIG;
+  }
+  DLC_PUT_I64(p, c->timestamp*1000 + c->iMillis); p += 8;
 
   DLC_PUT_U16(p, (u16)nName); p += 2;
   if( nName>0 ){ memcpy(p, c->zName, nName); p += nName; }
@@ -77,15 +86,18 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
   int i;
 
   memset(c, 0, sizeof(*c));
-  if( nData < 1 ) return SQLITE_CORRUPT;
-
-  version = *p++;
-  if( version != DOLTLITE_COMMIT_V2 ) return SQLITE_CORRUPT;
+  if( nData < DOLTLITE_COMMIT_HDR_SIZE + 1 ) return SQLITE_CORRUPT;
+  if( p[0]!=DOLTLITE_COMMIT_MAGIC0 || p[1]!=DOLTLITE_COMMIT_MAGIC1
+   || p[2]!=DOLTLITE_COMMIT_MAGIC2 ){
+    return SQLITE_CORRUPT;
+  }
+  version = p[3];
+  p += DOLTLITE_COMMIT_HDR_SIZE;
+  if( version != DOLTLITE_COMMIT_V3 ) return SQLITE_CORRUPT;
 
   {
 
     int nPar;
-    if( nData < 3 ) return SQLITE_CORRUPT;
     nPar = *p++;
     if( nPar > DOLTLITE_MAX_PARENTS ) return SQLITE_CORRUPT;
     if( p + nPar*PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 8 + 6 > data + nData ){
@@ -102,7 +114,14 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
     memcpy(c->catalogHash.data, p, PROLLY_HASH_SIZE); p += PROLLY_HASH_SIZE;
   }
 
-  c->timestamp = DLC_GET_I64(p); p += 8;
+  {
+    i64 ms = DLC_GET_I64(p);
+    i64 sec = ms/1000;
+    if( ms%1000<0 ) sec--;
+    c->timestamp = sec;
+    c->iMillis = (int)(ms - sec*1000);
+    p += 8;
+  }
 
   nName = DLC_GET_U16(p); p += 2;
   if( p + nName > data + nData ) return SQLITE_CORRUPT;
@@ -129,9 +148,23 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
   if( nMsg>0 ) memcpy(c->zMessage, p, nMsg);
   c->zMessage[nMsg] = 0;
   p += nMsg;
-  if( p != data + nData ){
-    doltliteCommitClear(c);
-    return SQLITE_CORRUPT;
+  {
+    int prevTag = -1;
+    while( p != data + nData ){
+      int tag;
+      u32 nExt;
+      if( data + nData - p < 5 ){ doltliteCommitClear(c); return SQLITE_CORRUPT; }
+      tag = p[0];
+      nExt = (u32)p[1] | ((u32)p[2]<<8) | ((u32)p[3]<<16) | ((u32)p[4]<<24);
+      p += 5;
+      if( tag<=prevTag || nExt > (u32)(data + nData - p)
+       || !(tag & DOLTLITE_COMMIT_EXT_IGNORABLE) ){
+        doltliteCommitClear(c);
+        return SQLITE_CORRUPT;
+      }
+      prevTag = tag;
+      p += nExt;
+    }
   }
 
   return SQLITE_OK;

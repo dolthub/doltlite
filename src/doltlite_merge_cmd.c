@@ -1637,7 +1637,7 @@ static int mergeRefVirtualBase(
     rc = doltliteLoadCommit(db, &aBase[i], &commit);
     if( rc!=SQLITE_OK ) goto done;
     candidate.hash = aBase[i];
-    candidate.timestamp = commit.timestamp;
+    candidate.timestamp = commit.timestamp*1000 + commit.iMillis;
     doltliteCommitClear(&commit);
     for(j=i; j>0; j--){
       if( aCandidate[j-1].timestamp<candidate.timestamp

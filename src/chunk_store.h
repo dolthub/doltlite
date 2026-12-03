@@ -13,7 +13,7 @@
 #include "prolly_stats.h"
 
 #define CHUNK_STORE_MAGIC 0x444C5443
-#define CHUNK_STORE_VERSION 12
+#define CHUNK_STORE_VERSION 13
 #define CHUNK_MANIFEST_SIZE 168
 #define CHUNK_INDEX_ENTRY_SIZE 32
 

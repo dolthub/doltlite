@@ -1967,7 +1967,8 @@ void csFillChunkHdr(u8 *p, const ProllyHash *pHash, u32 size){
   CS_WRITE_U32(p + CS_WAL_CHUNK_LEN_OFF, size);
 }
 
-#define CS_COMMIT_V2 2
+#define CS_COMMIT_V3 3
+#define CS_COMMIT_HDR_SIZE 4
 #define CS_COMMIT_MAX_PARENTS 8
 #define CS_ANCESTOR_WALK_MAX 65536
 
@@ -1981,8 +1982,9 @@ static int csDecodeCommitParents(
   const u8 *pEnd = data + nData;
   int nPar, i;
   *pnParents = 0;
-  if( nData < 2 + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
-  if( *p++ != CS_COMMIT_V2 ) return 0;
+  if( nData < CS_COMMIT_HDR_SIZE + 1 + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
+  if( p[0]!='D' || p[1]!='C' || p[2]!='M' || p[3]!=CS_COMMIT_V3 ) return 0;
+  p += CS_COMMIT_HDR_SIZE;
   nPar = *p++;
   if( nPar > CS_COMMIT_MAX_PARENTS ) return 0;
   if( pEnd - p < nPar*PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
@@ -1999,7 +2001,14 @@ static int csDecodeCommitParents(
     if( pEnd - p < len ) return 0;
     p += len;
   }
-  if( p != pEnd ) return 0;
+  while( p != pEnd ){
+    u32 nExt;
+    if( pEnd - p < 5 ) return 0;
+    nExt = (u32)p[1] | ((u32)p[2]<<8) | ((u32)p[3]<<16) | ((u32)p[4]<<24);
+    p += 5;
+    if( nExt > (u32)(pEnd - p) ) return 0;
+    p += nExt;
+  }
   *pnParents = nPar;
   return 1;
 }

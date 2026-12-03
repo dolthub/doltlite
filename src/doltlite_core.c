@@ -1132,6 +1132,7 @@ static int doltliteCreateAndStoreCommitOnStore(
     rc = sqlite3OsCurrentTimeInt64(db->pVfs, &now);
     if( rc!=SQLITE_OK ) goto create_commit_done;
     c.timestamp = now/1000 - 210866760000LL;
+    c.iMillis = (int)(now%1000);
   }
   c.zName  = sqlite3_mprintf("%s", zAuthorName  ? zAuthorName  : doltliteGetAuthorName(db));
   if( c.zName==0 ){
