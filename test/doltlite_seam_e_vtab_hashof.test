@@ -1,5 +1,5 @@
 # Regression tests for Seam E issues:
-#   #6257: dolt_commit_ancestors WHERE commit_hash = ? reachability + error propagation
+#   #6257: dolt_commit_ancestors WHERE commit_hash = ? direct lookup + error propagation
 #   #6259: dolt_hashof() exact-case match when case-differing refs coexist
 #   #6275: dolt_history_<t> SQLITE_NOTFOUND in doltliteSideColsLoad + htFilter chunk-source error
 #   #6276: dolt_log(revision) propagates OOM, IOERR, and chunk-source errors
@@ -12,7 +12,7 @@ source $testdir/malloc_common.tcl
 set testprefix doltlite_seam_e_vtab_hashof
 
 # ---------------------------------------------------------------------------
-# 1. #6257: dolt_commit_ancestors WHERE commit_hash = ? reachability + errors
+# 1. #6257: dolt_commit_ancestors WHERE commit_hash = ? direct lookup + errors
 # ---------------------------------------------------------------------------
 do_execsql_test 1.0 {
   CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -25,18 +25,21 @@ do_execsql_test 1.0 {
 set h_c1 [db one {SELECT dolt_hashof('HEAD~1')}]
 set h_c2 [db one {SELECT dolt_hashof('HEAD')}]
 
-# Reset --hard makes h_c2 dangling.
+# Reset --hard makes h_c2 dangling. Matching Dolt, a full scan excludes
+# dangling commits while direct WHERE commit_hash = ? resolves commits present
+# in the chunk store and returns their parents.
 do_execsql_test 1.1 {
   SELECT dolt_reset('--hard', 'HEAD~1');
 } {0}
 
 do_execsql_test 1.2 {
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_c2;
-  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_c2;
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_c2;
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_c1;
-} {0 0 1}
+} [list 0 $h_c1 1]
 
-# Deleted branch commit becomes dangling and must not leak via pushdown.
+# Deleted branch commit: full scan excludes it, direct WHERE commit_hash = ?
+# returns its parent (matching Dolt and vc_stateful_merge_model_test.py).
 do_execsql_test 1.3 {
   SELECT dolt_checkout('-b', 'temp_br');
   INSERT INTO t VALUES (3, 'temp');
@@ -45,20 +48,19 @@ do_execsql_test 1.3 {
 } {0 40 0}
 set h_temp [db one {SELECT dolt_hashof('temp_br')}]
 
-# While branch exists, pushdown finds it (matching full scan).
 do_execsql_test 1.4 {
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_temp;
-  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_temp;
-} {1 1}
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_temp;
+} [list 1 $h_c1]
 
-# After deleting branch, pushdown must not find it.
 do_execsql_test 1.5 {
   SELECT dolt_branch('-D', 'temp_br');
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_temp;
-  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_temp;
-} {0 0 0}
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_temp;
+} [list 0 0 $h_c1]
 
-# Amended commit becomes dangling and must not leak; new amended commit is found.
+# Amended commit: full scan excludes pre-amend commit; direct lookup still
+# resolves both pre-amend and post-amend commits from the chunk store.
 do_execsql_test 1.6 {
   INSERT INTO t VALUES (4, 'pre_amend');
   SELECT length(dolt_commit('-Am', 'pre_amend'));
@@ -70,11 +72,11 @@ do_execsql_test 1.7 {
 set h_post_amend [db one {SELECT dolt_hashof('HEAD')}]
 do_execsql_test 1.8 {
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_pre_amend;
-  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_pre_amend;
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_pre_amend;
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_post_amend;
-} {0 0 1}
+} [list 0 $h_c1 1]
 
-# Tagged commit remains reachable even after its branch is deleted.
+# Tagged commit remains reachable from both full scan and direct lookup.
 do_execsql_test 1.9 {
   SELECT dolt_checkout('-b', 'tagged_br');
   INSERT INTO t VALUES (5, 'tagged');
@@ -89,11 +91,13 @@ do_execsql_test 1.10 {
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_tagged;
 } {1 1}
 
-# Overlong hash (>40 chars) must return 0 rows cleanly (#6257 + #6277).
+# Non-existent 40-char hash and overlong hash (>40 chars) return 0 rows cleanly.
 set h_overlong "${h_post_amend}0"
 do_execsql_test 1.11 {
   SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_overlong;
-} {0}
+  SELECT count(*) FROM dolt_commit_ancestors
+    WHERE commit_hash = 'ffffffffffffffffffffffffffffffffffffffff';
+} {0 0}
 
 # OOM and I/O fault injection on WHERE commit_hash = ? must propagate errors
 # and NEVER silently return 0 rows (#6257).
@@ -127,7 +131,7 @@ do_faultsim_test 1.13 -faults ioerr-transient -prep {
       {1 {disk I/O error}} {1 {out of memory}}
 }
 
-# Also test OOM on an ancestor (non-tip) commit reached through BFS in caFilter.
+# Also test OOM on an ancestor commit via direct WHERE commit_hash = ?.
 set expected_c1_rows [db eval {
   SELECT commit_hash, parent_hash, parent_index
   FROM dolt_commit_ancestors WHERE commit_hash = $h_c1
