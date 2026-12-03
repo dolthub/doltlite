@@ -622,7 +622,7 @@ static int detectFkViolationsForSpec(
   if( pRows ) sqlite3_str_appendf(pSql, "%s AND ", pRows->zKeyPred);
   for(int i=0; i<nCol; i++){
     if( i>0 ) sqlite3_str_appendall(pSql, " AND ");
-    sqlite3_str_appendf(pSql, "c.\"%w\" IS NOT NULL", azFrom[i]);
+    sqlite3_str_appendf(pSql, "typeof(c.\"%w\")!='null'", azFrom[i]);
   }
   if( !bParentMissing ){
     sqlite3_str_appendf(pSql, " AND NOT EXISTS (SELECT 1 FROM main.\"%w\" AS p WHERE ",
@@ -662,6 +662,16 @@ static int detectFkViolationsForSpec(
       u8 *pVal = 0; int nVal = 0;
       i64 intKey = 0;
       int appendRc;
+      int bAnyNull = 0;
+      int iCol;
+
+      for(iCol=0; iCol<nCol; iCol++){
+        if( sqlite3_column_type(pStmt, nKeyCol + iCol)==SQLITE_NULL ){
+          bAnyNull = 1;
+          break;
+        }
+      }
+      if( bAnyNull ) continue;
 
       if( hasRowid ){
         intKey = sqlite3_column_int64(pStmt, 0);

@@ -415,6 +415,7 @@ static int mergeGeneratedPrepare(
   int regRecord = pTab->nCol+2;
   char *zAffinity;
   int i, rc;
+  u32 savedStrict;
 
   zAffinity = sqlite3DbMallocRaw(db, pTab->nNVCol+1);
   if( !zAffinity ) return SQLITE_NOMEM;
@@ -444,7 +445,10 @@ static int mergeGeneratedPrepare(
     sqlite3VdbeAddOp3(v, OP_Column, 0, iField, reg);
     sqlite3ColumnDefault(v, pTab, i, reg);
   }
+  savedStrict = pTab->tabFlags & TF_Strict;
+  if( savedStrict ) pTab->tabFlags &= ~TF_Strict;
   sqlite3ComputeGeneratedColumns(&sParse, 2, pTab);
+  if( savedStrict ) pTab->tabFlags |= savedStrict;
   for(i=0; i<pTab->nNVCol; i++){
     int iCol = HasRowid(pTab) ? sqlite3StorageColumnToTable(pTab, i)
         : sqlite3PrimaryKeyIndex(pTab)->aiColumn[i];
