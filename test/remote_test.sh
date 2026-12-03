@@ -2948,6 +2948,226 @@ else
   pass=$((pass+1))
 fi
 
+echo "=== Lazy clone --revision ancestor on non-default branch & --branch (#6142) ==="
+LC="$TMPDIR/lazy_6142"
+mkdir -p "$LC"
+"$DB" "$LC/src.db" <<'ENDSQL' >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES(1, 'm1');
+SELECT dolt_commit('-Am', 'm1');
+SELECT dolt_checkout('-b', 'feat');
+INSERT INTO t VALUES(2, 'f1');
+SELECT dolt_commit('-am', 'f1');
+INSERT INTO t VALUES(3, 'f2');
+SELECT dolt_commit('-am', 'f2');
+INSERT INTO t VALUES(4, 'f3');
+SELECT dolt_commit('-am', 'f3');
+SELECT dolt_checkout('main');
+INSERT INTO t VALUES(10, 'm2');
+SELECT dolt_commit('-am', 'm2');
+ENDSQL
+feat_p1=$("$DB" "$LC/src.db" "SELECT dolt_hashof('feat~1');")
+feat_p2=$("$DB" "$LC/src.db" "SELECT dolt_hashof('feat~2');")
+
+result=$("$DB" "file:$LC/rev_tilde.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','--revision','feat~1','file://$LC/src.db'); SELECT IFNULL(active_branch(),'NULL'); SELECT dolt_hashof('HEAD'); SELECT count(*) FROM t;")
+check "lazy clone --revision feat~1 opens detached ancestor" "0
+NULL
+$feat_p1
+3" "$result"
+
+result=$("$DB" "file:$LC/rev_caret.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','--revision','feat^1','file://$LC/src.db'); SELECT IFNULL(active_branch(),'NULL'); SELECT dolt_hashof('HEAD'); SELECT count(*) FROM t;")
+check "lazy clone --revision feat^1 opens detached ancestor" "0
+NULL
+$feat_p1
+3" "$result"
+
+result=$("$DB" "file:$LC/rev_single.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','--single-branch','--revision','feat~2','file://$LC/src.db'); SELECT IFNULL(active_branch(),'NULL'); SELECT dolt_hashof('HEAD'); SELECT count(*) FROM t;")
+check "lazy single-branch clone --revision feat~2 opens detached ancestor" "0
+NULL
+$feat_p2
+2" "$result"
+
+result=$("$DB" "file:$LC/rev_track.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','--revision','origin/feat~1','file://$LC/src.db'); SELECT IFNULL(active_branch(),'NULL'); SELECT dolt_hashof('HEAD'); SELECT count(*) FROM t;")
+check "lazy clone --revision origin/feat~1 resolves tracking ref ancestor" "0
+NULL
+$feat_p1
+3" "$result"
+
+result=$("$DB" "file:$LC/branch_lazy.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','--branch','feat','file://$LC/src.db'); SELECT active_branch(); SELECT group_concat(name,',') FROM (SELECT name FROM dolt_branches ORDER BY name); SELECT group_concat(name,',') FROM (SELECT name FROM dolt_remote_branches ORDER BY name); SELECT count(*) FROM t;")
+check "lazy clone --branch feat prunes non-target local branches and checks out feat" "0
+feat
+feat
+remotes/origin/feat,remotes/origin/main
+4" "$result"
+
+result=$("$DB" "file:$LC/branch_lazy.db?lazy_origin=1" \
+  "SELECT active_branch(); SELECT group_concat(name,',') FROM (SELECT name FROM dolt_branches ORDER BY name); SELECT count(*) FROM t;")
+check "reopening lazy --branch feat lands on feat" "feat
+feat
+4" "$result"
+
+result=$("$DB" "file:$LC/branch_lazy_single.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','--single-branch','--branch','feat','file://$LC/src.db'); SELECT active_branch(); SELECT group_concat(name,',') FROM (SELECT name FROM dolt_branches ORDER BY name); SELECT group_concat(name,',') FROM (SELECT name FROM dolt_remote_branches ORDER BY name);")
+check "lazy --single-branch --branch feat tracks only feat" "0
+feat
+feat
+remotes/origin/feat" "$result"
+
+result=$("$DB" "file:$LC/branch_lazy_single.db?lazy_origin=1" \
+  "SELECT active_branch(); SELECT count(*) FROM t;")
+check "reopening lazy --single-branch --branch feat lands on feat" "feat
+4" "$result"
+
+echo "=== Fetch colon refspec validation (#6155) ==="
+FS="$TMPDIR/fetch_6155"
+mkdir -p "$FS"
+"$DB" "$FS/remote.db" <<'ENDSQL' >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY);
+INSERT INTO t VALUES(1);
+SELECT dolt_commit('-Am', 'c1');
+SELECT dolt_branch('main-extra');
+SELECT dolt_branch('feat/good');
+ENDSQL
+"$DB" "$FS/local.db" "SELECT dolt_remote('add','origin','file://$FS/remote.db');" >/dev/null
+
+result=$("$DB" "$FS/local.db" "SELECT dolt_fetch('origin','refs/heads/main*:refs/remotes/origin/*');" 2>&1)
+check_match "fetch rejects empty glob capture" "invalid fetch spec" "$result"
+result=$("$DB" "$FS/local.db" "SELECT count(*) FROM dolt_remote_branches;")
+check "empty glob capture installs zero tracking refs" "0" "$result"
+
+result=$("$DB" "$FS/local.db" "SELECT dolt_fetch('origin','refs/heads/main:refs/remotes/origin/..');" 2>&1)
+check_match "fetch rejects invalid destination ref name '..'" "invalid fetch spec" "$result"
+
+result=$("$DB" "$FS/local.db" "SELECT dolt_fetch('origin','refs/heads/main:refs/remotes/bad name/a..b');" 2>&1)
+check_match "fetch rejects invalid remote name and destination ref" "invalid fetch spec" "$result"
+
+result=$("$DB" "$FS/local.db" "SELECT dolt_fetch('origin','refs/heads/main:refs/remotes/bad name/ok');" 2>&1)
+check_match "fetch rejects invalid remote name in colon refspec" "invalid fetch spec" "$result"
+
+result=$("$DB" "$FS/local.db" "SELECT dolt_fetch('origin','refs/heads/main:refs/remotes/origin/HEAD');" 2>&1)
+check_match "fetch rejects reserved destination ref HEAD" "invalid fetch spec" "$result"
+
+result=$("$DB" "$FS/local.db" "SELECT dolt_fetch('origin','refs/heads/main:refs/remotes/origin/foo.lock');" 2>&1)
+check_match "fetch rejects .lock destination ref" "invalid fetch spec" "$result"
+
+result=$("$DB" "$FS/local.db" "SELECT count(*) FROM dolt_remote_branches;")
+check "invalid fetch specs installed zero tracking refs" "0" "$result"
+
+result=$("$DB" "$FS/local.db" "SELECT dolt_fetch('origin','refs/heads/feat/*:refs/remotes/origin/*'); SELECT name FROM dolt_remote_branches;")
+check "valid glob colon refspec still succeeds" "0
+remotes/origin/good" "$result"
+
+echo "=== Push refs/heads/<name> does not fall back to tag or tracking ref (#6156) ==="
+PH="$TMPDIR/push_heads_6156"
+mkdir -p "$PH"
+"$DB" "$PH/local.db" <<ENDSQL >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY);
+INSERT INTO t VALUES(1);
+SELECT dolt_commit('-Am', 'c1');
+SELECT dolt_tag('v1.0', 'HEAD');
+SELECT dolt_remote('add', 'origin', 'file://$PH/remote.db');
+SELECT dolt_push('origin', 'main');
+ENDSQL
+head_hash=$("$DB" "$PH/local.db" "SELECT dolt_hashof('HEAD');")
+
+result=$("$DB" "$PH/local.db" "SELECT dolt_push('origin', 'refs/heads/v1.0');" 2>&1)
+check_match "push refs/heads/<tag> fails when branch does not exist" "not found" "$result"
+result=$("$DB" "$PH/remote.db" "SELECT count(*) FROM dolt_tags WHERE tag_name='v1.0';")
+check "push refs/heads/<tag> did not push tag to remote" "0" "$result"
+
+result=$("$DB" "$PH/local.db" "SELECT dolt_push('origin', 'refs/heads/v1.0:newbranch');" 2>&1)
+check_match "push refs/heads/<tag>:dst fails when branch does not exist" "not found" "$result"
+
+result=$("$DB" "$PH/local.db" "SELECT dolt_push('origin', 'refs/heads/origin/main:newbranch');" 2>&1)
+check_match "push refs/heads/<tracking>:dst fails when branch does not exist" "not found" "$result"
+
+result=$("$DB" "$PH/local.db" "SELECT dolt_push('origin', 'refs/heads/$head_hash:newbranch');" 2>&1)
+check_match "push refs/heads/<hash>:dst fails when branch does not exist" "not found" "$result"
+
+result=$("$DB" "$PH/remote.db" "SELECT count(*) FROM dolt_branches WHERE name='newbranch';")
+check "rejected refs/heads/ pushes created no branch on remote" "0" "$result"
+
+result=$("$DB" "$PH/local.db" "SELECT dolt_push('origin', 'refs/tags/v1.0'); SELECT dolt_push('origin', 'refs/heads/main:other');")
+check "explicit refs/tags/<tag> and existing refs/heads/<branch>:dst succeed" "0
+0" "$result"
+result=$("$DB" "$PH/remote.db" "SELECT count(*) FROM dolt_tags WHERE tag_name='v1.0'; SELECT count(*) FROM dolt_branches WHERE name='other';")
+check "explicit tag and branch pushes landed on remote" "1
+1" "$result"
+
+echo "=== Pull rejects --squash with --no-ff (#6157) ==="
+PM="$TMPDIR/pull_flags_6157"
+mkdir -p "$PM"
+"$DB" "$PM/remote.db" <<'ENDSQL' >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY);
+INSERT INTO t VALUES(1);
+SELECT dolt_commit('-Am', 'c1');
+ENDSQL
+"$DB" "$PM/local.db" "SELECT dolt_clone('file://$PM/remote.db');" >/dev/null
+result=$("$DB" "$PM/local.db" "SELECT dolt_pull('--squash', '--no-ff', 'origin', 'main');" 2>&1)
+check_match "dolt_pull rejects --squash --no-ff" "flags '--squash' and '--no-ff' cannot be used together" "$result"
+result=$("$DB" "$PM/local.db" "SELECT dolt_pull('--no-ff', '--squash', 'origin', 'main');" 2>&1)
+check_match "dolt_pull rejects --no-ff --squash" "flags '--squash' and '--no-ff' cannot be used together" "$result"
+
+echo "=== Push to self-remote fails immediately without deadlock (#6158) ==="
+SP="$TMPDIR/self_push_6158"
+mkdir -p "$SP"
+"$DB" "$SP/self.db" <<ENDSQL >/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY);
+INSERT INTO t VALUES(1);
+SELECT dolt_commit('-Am', 'c1');
+SELECT dolt_remote('add', 'self', 'file://$SP/self.db');
+ENDSQL
+t0=$(date +%s)
+result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('self', 'main');" 2>&1)
+t1=$(date +%s)
+check_match "push to self-remote fails with clear error" "cannot push to remote pointing to the same database" "$result"
+if [ $((t1 - t0)) -lt 4 ]; then
+  echo "  PASS: push to self-remote failed immediately ($((t1 - t0))s)"
+  pass=$((pass+1))
+else
+  echo "  FAIL: push to self-remote blocked for $((t1 - t0))s"
+  fail=$((fail+1))
+fi
+
+result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('self', 'main:other');" 2>&1)
+check_match "refspec push to self-remote fails immediately" "cannot push to remote pointing to the same database" "$result"
+
+result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('--all', 'self');" 2>&1)
+check_match "push --all to self-remote fails immediately" "cannot push to remote pointing to the same database" "$result"
+
+(cd "$SP" && "$DB_ABS" "$SP/self.db" "SELECT dolt_remote('add', 'selfrel', 'file://../self_push_6158/self.db');" >/dev/null)
+t0=$(date +%s)
+result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('selfrel', 'main');" 2>&1)
+t1=$(date +%s)
+check_match "push to relative self-remote fails with clear error" "cannot push to remote pointing to the same database" "$result"
+if [ $((t1 - t0)) -lt 4 ]; then
+  echo "  PASS: push to relative self-remote failed immediately ($((t1 - t0))s)"
+  pass=$((pass+1))
+else
+  echo "  FAIL: push to relative self-remote blocked for $((t1 - t0))s"
+  fail=$((fail+1))
+fi
+
+if ln -s "$SP/self.db" "$SP/self_link.db" 2>/dev/null && [ -L "$SP/self_link.db" ]; then
+  "$DB" "$SP/self.db" "SELECT dolt_remote('add', 'selflink', 'file://$SP/self_link.db');" >/dev/null
+  t0=$(date +%s)
+  result=$("$DB" "$SP/self.db" "PRAGMA busy_timeout=5000; SELECT dolt_push('selflink', 'main');" 2>&1)
+  t1=$(date +%s)
+  check_match "push to symlink self-remote fails with clear error" "cannot push to remote pointing to the same database" "$result"
+  if [ $((t1 - t0)) -lt 4 ]; then
+    echo "  PASS: push to symlink self-remote failed immediately ($((t1 - t0))s)"
+    pass=$((pass+1))
+  else
+    echo "  FAIL: push to symlink self-remote blocked for $((t1 - t0))s"
+    fail=$((fail+1))
+  fi
+fi
+
 echo ""
 echo "======================================="
 echo "Results: $pass passed, $fail failed"
