@@ -176,5 +176,91 @@ do_faultsim_test presence-active-fault -faults {oom-* ioerr-*} -prep {
     error "lost presence: $result $message"
   }
 }
+
+# Regression tests for #6298:
+# 1. immutable=1 and mode=ro&nolock=1 must not create .<db>-lock sidecars.
+# 2. Read-only directory must not retry lock-sidecar open on every SELECT.
+foreach {label uri_query} {
+  immutable {immutable=1}
+  ro-nolock {mode=ro&nolock=1}
+} {
+  do_test presence-no-sidecar-$label {
+    catch {holder close}
+    catch {db close}
+    set d [file normalize presence_nolock_$label]
+    file delete -force $d
+    file mkdir $d
+    set dbfile [file join $d test.db]
+    set sidecar [file join $d .test.db-lock]
+    sqlite3 setup $dbfile
+    setup eval {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+      INSERT INTO t VALUES(1,'a');
+      SELECT dolt_commit('-Am','init');
+      SELECT dolt_branch('b14469');
+    }
+    setup close
+    file delete -force $sidecar
+    set existed_before [file exists $sidecar]
+    sqlite3 holder "file:$dbfile?$uri_query" -uri 1
+    set r1 [holder eval {SELECT count(*) FROM t}]
+    set r2 [holder eval {SELECT count(*) FROM t}]
+    set existed_during [file exists $sidecar]
+    holder close
+    set existed_after [file exists $sidecar]
+    file delete -force $d
+    list $existed_before $r1 $r2 $existed_during $existed_after
+  } {0 1 1 0 0}
+}
+
+do_test presence-ro-dir-no-retry {
+  catch {holder close}
+  catch {db close}
+  set d [file normalize presence_rodir]
+  catch {file attributes $d -permissions 0755}
+  file delete -force $d
+  file mkdir $d
+  set dbfile [file join $d ro.db]
+  set sidecar [file join $d .ro.db-lock]
+  sqlite3 setup $dbfile
+  setup eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1,'a'),(2,'b');
+    SELECT dolt_commit('-Am','init');
+  }
+  setup close
+  file delete -force $sidecar
+  file attributes $d -permissions 0555
+
+  set ::rodir_lock_opens 0
+  testvfs rodirvfs
+  rodirvfs filter {xOpen}
+  proc rodir_open_cb {method path args} {
+    if {[string match *-lock $path]} {incr ::rodir_lock_opens}
+    return SQLITE_OK
+  }
+  rodirvfs script rodir_open_cb
+
+  set rc [catch {
+    sqlite3 holder $dbfile -vfs rodirvfs -readonly 1
+    set opens_after_open $::rodir_lock_opens
+    set c1 [holder eval {SELECT count(*) FROM t}]
+    set opens_after_first $::rodir_lock_opens
+    set c2 [holder eval {SELECT count(*) FROM t}]
+    set c3 [holder eval {SELECT count(*) FROM t}]
+    set c4 [holder eval {SELECT count(*) FROM t}]
+    set opens_after_more $::rodir_lock_opens
+    holder close
+    list $c1 $c2 $c3 $c4 [expr {$opens_after_more == $opens_after_first}]
+  } res]
+
+  catch {holder close}
+  catch {rodirvfs delete}
+  catch {file attributes $d -permissions 0755}
+  file delete -force $d
+  if {$rc} {error $res}
+  set res
+} {2 2 2 2 1}
+
 catch {holder close}
 finish_test

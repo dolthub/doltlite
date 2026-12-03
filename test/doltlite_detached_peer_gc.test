@@ -160,5 +160,65 @@ do_faultsim_test detached-gc-fault -faults {oom-* ioerr-*} -prep {
   }
   reader eval {SELECT dolt_checkout('main'); INSERT INTO t VALUES(9,'retry')}
 }
+
+# Regression tests for #6301: commitPhaseTwoReleaseGraph must keep
+# snapshotPinned=1 while another statement on the connection holds TRANS_READ.
+foreach mode {interleaved-read interleaved-write} {
+  foreach maintenance {{SELECT dolt_gc()} VACUUM} {
+    set prefix [string map {" " _} snapshot-pin-$mode-$maintenance]
+    do_test $prefix {
+      catch {reader close}
+      reset_db
+      db eval {
+        CREATE TABLE t(id INT PRIMARY KEY, v TEXT);
+        CREATE TABLE aux(x INT PRIMARY KEY);
+        SELECT dolt_commit('-Am','base');
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3000)
+          INSERT INTO t SELECT x, hex(randomblob(40)) FROM n;
+        SELECT dolt_commit('-am','big');
+      }
+      sqlite3 reader [file normalize test.db]
+      # Step stmt1 once so reader enters TRANS_READ with snapshotPinned=1.
+      set stmt1 [sqlite3_prepare_v2 reader {SELECT id, length(v) FROM t ORDER BY id} -1]
+      set rc1 [sqlite3_step $stmt1]
+      if {$rc1 ne "SQLITE_ROW"} {
+        sqlite3_finalize $stmt1
+        error "expected SQLITE_ROW on first step, got $rc1"
+      }
+      set count 1
+      set sumlen [sqlite3_column_int $stmt1 1]
+
+      # Execute a second statement while stmt1 is open; finishing stmt2 runs
+      # commitPhaseTwoReleaseGraph while reader->inTrans stays TRANS_READ.
+      if {$mode eq "interleaved-read"} {
+        reader eval {SELECT count(*) FROM sqlite_master}
+      } else {
+        reader eval {INSERT INTO aux VALUES(1)}
+      }
+
+      # Peer rewrites history and runs GC/VACUUM, replacing the DB file and
+      # discarding the old chunks of table t.
+      exec $::engine -bail [file normalize test.db] "
+        SELECT dolt_reset('--hard','HEAD~1');
+        $maintenance;
+      "
+
+      # Trigger chunkStoreRefreshIfChanged via a VC vtab query + drop cache.
+      # With snapshotPinned still 1, refresh is skipped and stmt1 keeps reading
+      # its pinned snapshot cleanly.
+      reader eval {SELECT count(*) FROM dolt_branches}
+      reader eval {PRAGMA shrink_memory}
+
+      while {[set step_rc [sqlite3_step $stmt1]] eq "SQLITE_ROW"} {
+        incr count
+        incr sumlen [sqlite3_column_int $stmt1 1]
+      }
+      sqlite3_finalize $stmt1
+      reader close
+      list $step_rc $count $sumlen
+    } {SQLITE_DONE 3000 240000}
+  }
+}
+
 catch {reader close}
 finish_test

@@ -144,7 +144,7 @@ int origBtreeInsert(void *pCur, const BtreePayload *pPayload,
 int origBtreeDelete(void *pCur, u8 flags){
   return orig_sqlite3BtreeDelete(C(pCur), flags);
 }
-int origBtreePayloadSize(void *pCur){ return orig_sqlite3BtreePayloadSize(C(pCur)); }
+u32 origBtreePayloadSize(void *pCur){ return orig_sqlite3BtreePayloadSize(C(pCur)); }
 int origBtreePayload(void *pCur, u32 off, u32 amt, void *pBuf){
   return orig_sqlite3BtreePayload(C(pCur), off, amt, pBuf);
 }
@@ -154,7 +154,7 @@ const void *origBtreePayloadFetch(void *pCur, u32 *pAmt){
 i64 origBtreeIntegerKey(void *pCur){ return orig_sqlite3BtreeIntegerKey(C(pCur)); }
 i64 origBtreeOffset(void *pCur){ return orig_sqlite3BtreeOffset(C(pCur)); }
 #ifndef SQLITE_OMIT_INCRBLOB
-u32 origBtreePayloadChecked(void *pCur, u32 off, u32 amt, void *pBuf){
+int origBtreePayloadChecked(void *pCur, u32 off, u32 amt, void *pBuf){
   return orig_sqlite3BtreePayloadChecked(C(pCur), off, amt, pBuf);
 }
 int origBtreePutData(void *pCur, u32 off, u32 amt, void *pBuf){
@@ -211,7 +211,7 @@ i64 origBtreeRowCountEst(void *pCur){
 int origBtreeClearTableOfCursor(void *pCur){
   return orig_sqlite3BtreeClearTableOfCursor(C(pCur));
 }
-int origBtreeMaxRecordSize(void *pCur){
+sqlite3_int64 origBtreeMaxRecordSize(void *pCur){
   return orig_sqlite3BtreeMaxRecordSize(C(pCur));
 }
 int origBtreeCursorSize(void){ return orig_sqlite3BtreeCursorSize(); }
