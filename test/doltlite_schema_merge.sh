@@ -3992,4 +3992,29 @@ run_test_error_lastline "theirs_schema_only_check_tx_violations" \
   "Merge resulted in constraint violations"
 rm -f "$DB"
 
+# Issue #6290: Disjoint drops of the last remaining tables must zero
+# sqlite_master root when all schema rows are filtered out (nRows == 0).
+DB=/tmp/test_disjoint_drop_empty_master_$$.db; rm -f "$DB"
+cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
+CREATE TABLE t1(a INT PRIMARY KEY);
+CREATE TABLE t2(a INT PRIMARY KEY);
+SELECT dolt_commit('-Am', 'c1');
+SELECT dolt_branch('feature');
+DROP TABLE t1;
+SELECT dolt_commit('-Am', 'main drops t1');
+SELECT dolt_checkout('feature');
+DROP TABLE t2;
+SELECT dolt_commit('-Am', 'feature drops t2');
+SELECT dolt_checkout('main');
+EOF
+run_test_match "disjoint_drop_empty_master_merge" \
+  "SELECT dolt_merge('feature');" "^[0-9a-f]{40}$" "$DB"
+run_test "disjoint_drop_empty_master_live" \
+  "SELECT count(*) FROM sqlite_master;" "0" "$DB"
+run_test "disjoint_drop_empty_master_reopen" \
+  "SELECT count(*) FROM sqlite_master;" "0" "$DB"
+run_test "disjoint_drop_empty_master_integrity" \
+  "PRAGMA integrity_check;" "ok" "$DB"
+rm -f "$DB"
+
 dltest_finish

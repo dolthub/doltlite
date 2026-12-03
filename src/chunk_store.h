@@ -208,6 +208,7 @@ static SQLITE_INLINE int catalogParseHeaderEx(
   const u8 *data, int nData, int *pVersion, int *pnTables, const u8 **ppEntries
 ){
   const u8 *q;
+  u32 nTablesU;
   if( nData < CAT_HEADER_SIZE_V3 ) return 0;
   if( data[0] != CATALOG_FORMAT_V3
    && data[0] != CATALOG_FORMAT_V4
@@ -215,9 +216,11 @@ static SQLITE_INLINE int catalogParseHeaderEx(
     return 0;
   }
   if( data[0]==CATALOG_FORMAT_V5 && nData < CAT_HEADER_SIZE_V5 ) return 0;
-  if( pVersion ) *pVersion = data[0];
   q = data + CAT_HEADER_SIZE_V3 - 4;
-  *pnTables = (int)(q[0] | (q[1]<<8) | (q[2]<<16) | (q[3]<<24));
+  nTablesU = (u32)q[0] | ((u32)q[1]<<8) | ((u32)q[2]<<16) | ((u32)q[3]<<24);
+  if( nTablesU > (u32)0x7fffffff ) return 0;
+  if( pVersion ) *pVersion = data[0];
+  *pnTables = (int)nTablesU;
   *ppEntries = data + (data[0]==CATALOG_FORMAT_V5 ?
                        CAT_HEADER_SIZE_V5 : CAT_HEADER_SIZE_V3);
   return 1;

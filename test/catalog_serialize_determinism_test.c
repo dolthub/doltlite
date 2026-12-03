@@ -21,6 +21,9 @@
 
 extern int doltliteFlushAndSerializeCatalog(sqlite3 *db,
                                             unsigned char **ppOut, int *pnOut);
+extern int doltliteDeserializeCatalogForTest(sqlite3 *db,
+                                             const unsigned char *data,
+                                             int nData);
 extern int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty);
 extern void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead);
 extern void doltliteSetSessionHead(sqlite3 *db, const ProllyHash *pHead);
@@ -126,6 +129,104 @@ static void ctx_vtab_ddl_rollback(sqlite3 *db){
   execSql(db, "BEGIN; CREATE VIRTUAL TABLE ft2 USING fts3(y); ROLLBACK;");
 }
 
+/* Append one V5 catalog entry into buf at *pOff. */
+static void appendV5Entry(
+  unsigned char *buf, int *pOff,
+  unsigned int iTable, unsigned char flags,
+  const char *zType, const char *zName, const char *zTbl
+){
+  int off = *pOff;
+  int nType = (int)strlen(zType);
+  int nName = (int)strlen(zName);
+  int nTbl = (int)strlen(zTbl);
+  buf[off++] = (unsigned char)(iTable & 0xff);
+  buf[off++] = (unsigned char)((iTable >> 8) & 0xff);
+  buf[off++] = (unsigned char)((iTable >> 16) & 0xff);
+  buf[off++] = (unsigned char)((iTable >> 24) & 0xff);
+  buf[off++] = flags;
+  memset(buf + off, 0, 40);
+  off += 40;
+  buf[off++] = (unsigned char)(nType & 0xff);
+  buf[off++] = (unsigned char)((nType >> 8) & 0xff);
+  buf[off++] = (unsigned char)(nName & 0xff);
+  buf[off++] = (unsigned char)((nName >> 8) & 0xff);
+  buf[off++] = (unsigned char)(nTbl & 0xff);
+  buf[off++] = (unsigned char)((nTbl >> 8) & 0xff);
+  memcpy(buf + off, zType, (size_t)nType); off += nType;
+  memcpy(buf + off, zName, (size_t)nName); off += nName;
+  memcpy(buf + off, zTbl, (size_t)nTbl); off += nTbl;
+  *pOff = off;
+}
+
+/* Issue #6309: Reject negative nTables (MSB set) and iTable == 0xFFFFFFFF in
+** catalog deserialization, and return SQLITE_FULL instead of wrapping
+** iNextTable when iTable == 0xFFFFFFFE leaves iNextTable at 0xFFFFFFFF. */
+static void testCorruptCatalogBounds6309(void){
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/test_cat_6309.db";
+  sqlite3 *db = 0;
+  unsigned char negV5[13];
+  unsigned char negV5Min[13];
+  unsigned char negV3[5];
+  unsigned char maxTblBuf[256];
+  unsigned char edgeTblBuf[256];
+  int off;
+  int rc;
+
+  unlink(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("6309_open", rc==SQLITE_OK);
+
+  /* 13-byte V5 blob with nTables = 0xFFFFFFFF (-1 if signed). */
+  memset(negV5, 0, sizeof(negV5));
+  negV5[0] = 0x46;
+  negV5[1] = 0xff; negV5[2] = 0xff; negV5[3] = 0xff; negV5[4] = 0xff;
+  rc = doltliteDeserializeCatalogForTest(db, negV5, (int)sizeof(negV5));
+  check("6309_reject_v5_ntables_ffffffff", rc==SQLITE_CORRUPT);
+
+  /* 13-byte V5 blob with nTables = 0x80000000 (INT_MIN if signed). */
+  memset(negV5Min, 0, sizeof(negV5Min));
+  negV5Min[0] = 0x46;
+  negV5Min[4] = 0x80;
+  rc = doltliteDeserializeCatalogForTest(db, negV5Min, (int)sizeof(negV5Min));
+  check("6309_reject_v5_ntables_80000000", rc==SQLITE_CORRUPT);
+
+  /* 5-byte V3 blob with nTables = 0xFFFFFFFF. */
+  negV3[0] = 0x44;
+  negV3[1] = 0xff; negV3[2] = 0xff; negV3[3] = 0xff; negV3[4] = 0xff;
+  rc = doltliteDeserializeCatalogForTest(db, negV3, (int)sizeof(negV3));
+  check("6309_reject_v3_ntables_ffffffff", rc==SQLITE_CORRUPT);
+
+  /* V5 blob with iTable == 0xFFFFFFFF must be rejected as SQLITE_CORRUPT. */
+  memset(maxTblBuf, 0, sizeof(maxTblBuf));
+  maxTblBuf[0] = 0x46;
+  maxTblBuf[1] = 2;
+  off = 13;
+  appendV5Entry(maxTblBuf, &off, 1u, 1, "catalog", "sqlite_master", "");
+  appendV5Entry(maxTblBuf, &off, 0xffffffffu, 1, "table", "bad", "");
+  rc = doltliteDeserializeCatalogForTest(db, maxTblBuf, off);
+  check("6309_reject_itable_ffffffff", rc==SQLITE_CORRUPT);
+
+  /* V5 blob with iTable == 0xFFFFFFFE sets iNextTable == 0xFFFFFFFF;
+  ** subsequent CREATE TABLE in the active write txn must fail with
+  ** SQLITE_FULL instead of wrapping iNextTable to 0. */
+  rc = sqlite3_exec(db, "BEGIN IMMEDIATE;", 0, 0, 0);
+  check("6309_begin_immediate", rc==SQLITE_OK);
+  memset(edgeTblBuf, 0, sizeof(edgeTblBuf));
+  edgeTblBuf[0] = 0x46;
+  edgeTblBuf[1] = 2;
+  off = 13;
+  appendV5Entry(edgeTblBuf, &off, 1u, 1, "catalog", "sqlite_master", "");
+  appendV5Entry(edgeTblBuf, &off, 0xfffffffeu, 1, "table", "edge", "");
+  rc = doltliteDeserializeCatalogForTest(db, edgeTblBuf, off);
+  check("6309_accept_itable_fffffffe", rc==SQLITE_OK);
+  rc = sqlite3_exec(db, "CREATE TABLE overflow(id INTEGER PRIMARY KEY);", 0, 0, 0);
+  check("6309_create_table_full_no_wrap", rc==SQLITE_FULL);
+  (void)sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+
+  sqlite3_close(db);
+  unlink(zDb);
+}
+
 int main(int argc, char **argv){
   static const struct { const char *zName; CtxFn xFn; } aCtx[] = {
     { "untouched",           ctx_untouched },
@@ -222,6 +323,8 @@ int main(int argc, char **argv){
   }
   sqlite3_free(aRef);
   unlink(DBPATH);
+
+  testCorruptCatalogBounds6309();
 
   printf("\n=== Results: %d passed, %d failed ===\n", nPass, nFail);
   return nFail>0 ? 1 : 0;

@@ -538,22 +538,25 @@ static int buildLiveCatalogEntryMeta(Btree *pBtree, CatalogEntryMeta **ppMeta, i
     Index *pIdx;
     Pgno iTable = 0;
     int iEntry;
-    if( !pTab ) continue;
-    iEntry = catalogNameRefFind(aNameRef, nNameRef, pBtree->cat.a,
-                                pBtree->cat.n, pTab->zName);
-    if( iEntry>=0 ) iTable = pBtree->cat.a[iEntry].iTable;
-    if( iTable==0 ) iTable = pTab->tnum;
+    if( !pTab || IsView(pTab) || IsVirtual(pTab) ) continue;
+    iTable = pTab->tnum;
+    if( iTable==0 ){
+      iEntry = catalogNameRefFind(aNameRef, nNameRef, pBtree->cat.a,
+                                  pBtree->cat.n, pTab->zName);
+      if( iEntry>=0 ) iTable = pBtree->cat.a[iEntry].iTable;
+    }
     if( iTable>1 ){
       rc = addCatalogEntryMeta(&aMeta, &nMeta, &nAlloc, &pSeen, iTable,
                                "table", pTab->zName, "");
       if( rc!=SQLITE_OK ) goto done;
     }
     for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
-      Pgno iIndexTable = 0;
-      iEntry = catalogNameRefFind(aNameRef, nNameRef, pBtree->cat.a,
-                                  pBtree->cat.n, pIdx->zName);
-      if( iEntry>=0 ) iIndexTable = pBtree->cat.a[iEntry].iTable;
-      if( iIndexTable==0 ) iIndexTable = pIdx->tnum;
+      Pgno iIndexTable = pIdx->tnum;
+      if( iIndexTable==0 ){
+        iEntry = catalogNameRefFind(aNameRef, nNameRef, pBtree->cat.a,
+                                    pBtree->cat.n, pIdx->zName);
+        if( iEntry>=0 ) iIndexTable = pBtree->cat.a[iEntry].iTable;
+      }
       if( iIndexTable<=1 ) continue;
       if( iIndexTable==iTable ) continue;
       rc = addCatalogEntryMeta(&aMeta, &nMeta, &nAlloc, &pSeen, iIndexTable,
@@ -637,7 +640,7 @@ static Pgno schemaCatalogTableOldPg(
   if( !zTblName ) return 0;
   for(i=0; i<nRows; i++){
     if( aRows[i].zType && strcmp(aRows[i].zType, "table")==0
-     && aRows[i].zName && strcmp(aRows[i].zName, zTblName)==0 ){
+     && aRows[i].zName && sqlite3_stricmp(aRows[i].zName, zTblName)==0 ){
       return aRows[i].oldPg;
     }
   }
@@ -652,7 +655,7 @@ static int schemaCatalogTypeNameCmp(const void *a, const void *b){
   c = strcmp(ra->zType, rb->zType);
   if( c ) return c;
   if( !ra->zName || !rb->zName ) return (ra->zName!=0) - (rb->zName!=0);
-  return strcmp(ra->zName, rb->zName);
+  return sqlite3_stricmp(ra->zName, rb->zName);
 }
 
 static int schemaCatalogHasDuplicateTypeName(SchemaCatalogRow *aRows, int nRows){
@@ -682,7 +685,7 @@ static void schemaCatalogDedupeTypeName(SchemaCatalogRow *aRows, int *pnRows){
       if( aRows[j].zType && aRows[i].zType
        && strcmp(aRows[j].zType, aRows[i].zType)==0
        && aRows[j].zName && aRows[i].zName
-       && strcmp(aRows[j].zName, aRows[i].zName)==0 ){
+       && sqlite3_stricmp(aRows[j].zName, aRows[i].zName)==0 ){
         dup = j;
         break;
       }
@@ -792,7 +795,7 @@ static int schemaCatalogRowIsClusteredPrimaryKey(
   if( !schemaNameIsInternalAutoindex(pRow->zName) || !pRow->zTblName ) return 0;
   for(i=0; i<nRows; i++){
     if( aRows[i].zType && strcmp(aRows[i].zType, "table")==0
-     && aRows[i].zName && strcmp(aRows[i].zName, pRow->zTblName)==0
+     && aRows[i].zName && sqlite3_stricmp(aRows[i].zName, pRow->zTblName)==0
      && aRows[i].oldPg==pRow->oldPg ){
       return 1;
     }
@@ -1140,7 +1143,7 @@ static int appendMissingSchemaCatalogRowsImpl(
       for(j=0; j<nMeta && !bClusteredAuto; j++){
         bClusteredAuto = aMeta[j].iTable==aMeta[i].iTable
             && aMeta[j].zType && strcmp(aMeta[j].zType, "table")==0
-            && aMeta[j].zName && strcmp(aMeta[j].zName, aMeta[i].zTblName)==0;
+            && aMeta[j].zName && sqlite3_stricmp(aMeta[j].zName, aMeta[i].zTblName)==0;
       }
     }
     for(j=0; j<nTables; j++){
@@ -1150,14 +1153,14 @@ static int appendMissingSchemaCatalogRowsImpl(
       }
       if( aTables[j].zName==0 ) continue;
       if( strcmp(aMeta[i].zType, "table")==0 ){
-        if( strcmp(aTables[j].zName, aMeta[i].zName)==0 ){
+        if( sqlite3_stricmp(aTables[j].zName, aMeta[i].zName)==0 ){
           wanted = 1;
           break;
         }
       }else if( strcmp(aMeta[i].zType, "index")==0 ){
-        if( strcmp(aTables[j].zName, aMeta[i].zName)==0
+        if( sqlite3_stricmp(aTables[j].zName, aMeta[i].zName)==0
          || (bClusteredAuto
-             && strcmp(aTables[j].zName, aMeta[i].zTblName)==0) ){
+             && sqlite3_stricmp(aTables[j].zName, aMeta[i].zTblName)==0) ){
           wanted = 1;
           break;
         }
@@ -1486,7 +1489,7 @@ static int stageMasterRowEmitted(
   if( isEntryless ) return fromWorking==(bEntrylessFromWorking!=0);
   zParent = strcmp(pRow->zType, "index")==0 ? pRow->zTblName : pRow->zName;
   for(t=0; t<nTouched; t++){
-    if( zParent && azTouched[t] && strcmp(zParent, azTouched[t])==0 ){
+    if( zParent && azTouched[t] && sqlite3_stricmp(zParent, azTouched[t])==0 ){
       touched = 1;
       break;
     }
@@ -1516,14 +1519,14 @@ static Pgno stageMasterTablePg(
   int t;
   if( !pRow->zName ) return pRow->oldPg;
   for(t=0; t<nFinal; t++){
-    if( aFinal[t].zName && strcmp(aFinal[t].zName, pRow->zName)==0 ){
+    if( aFinal[t].zName && sqlite3_stricmp(aFinal[t].zName, pRow->zName)==0 ){
       return aFinal[t].iTable;
     }
   }
   if( !fromWorking ){
     for(t=0; t<nWork; t++){
       if( aWork[t].zType && strcmp(aWork[t].zType, "table")==0
-       && aWork[t].zName && strcmp(aWork[t].zName, pRow->zName)==0 ){
+       && aWork[t].zName && sqlite3_stricmp(aWork[t].zName, pRow->zName)==0 ){
         return aWork[t].oldPg;
       }
     }
@@ -1539,7 +1542,7 @@ static int stageMasterNamedInFinal(
   int i;
   if( !aFinal || !zName ) return 0;
   for(i=0; i<nFinal; i++){
-    if( aFinal[i].zName && strcmp(aFinal[i].zName, zName)==0 ) return 1;
+    if( aFinal[i].zName && sqlite3_stricmp(aFinal[i].zName, zName)==0 ) return 1;
   }
   return 0;
 }
@@ -1753,7 +1756,7 @@ int doltliteBuildNamedStageMasterRoot(
       if( !aKeep[t] ) continue;
       pParent = stageMasterRowAt(aWork, nWork, aOld, t);
       if( strcmp(pParent->zType, "table")!=0 || !pParent->zName ) continue;
-      if( pRow->zTblName && strcmp(pParent->zName, pRow->zTblName)==0 ){
+      if( pRow->zTblName && sqlite3_stricmp(pParent->zName, pRow->zTblName)==0 ){
         iParent = t;
         break;
       }
@@ -1920,7 +1923,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
         for(j=0; j<nRows && !keep; j++){
           if( aRows[j].zType && strcmp(aRows[j].zType, "table")==0
            && aRows[j].zName
-           && strcmp(aRows[j].zName, aRows[i].zTblName)==0 ){
+           && sqlite3_stricmp(aRows[j].zName, aRows[i].zTblName)==0 ){
             keep = 1;
           }
         }
@@ -2086,7 +2089,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
           ** stale number would then zero a table's schema hash. Live names
           ** may be stale after RENAME, so only names are checked here. */
           if( !bLiveCatalog && aTables[j].zName && aRows[i].zName
-           && strcmp(aTables[j].zName, aRows[i].zName)!=0 ){
+           && sqlite3_stricmp(aTables[j].zName, aRows[i].zName)!=0 ){
             continue;
           }
           aTables[j].schemaHash = h;
@@ -2123,6 +2126,8 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
       return rc;
     }
     masterRoot = masterEntry.root;
+  }else{
+    memset(&masterRoot, 0, sizeof(masterRoot));
   }
 
   if( nRows>=CATALOG_INDEX_MIN_ENTRIES ){
@@ -2190,7 +2195,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
             if( aRows[j].oldPg==aTables[i].iTable ){
               if( !bLiveCatalog
                && aTables[i].zName && aRows[j].zName
-               && strcmp(aRows[j].zName, aTables[i].zName)!=0 ){
+               && sqlite3_stricmp(aRows[j].zName, aTables[i].zName)!=0 ){
                 continue;
               }
               if( !bLiveCatalog
@@ -2210,7 +2215,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
             if( aRows[j].oldPg==aTables[i].iTable ){
               if( !bLiveCatalog
                && aTables[i].zName && aRows[j].zName
-               && strcmp(aRows[j].zName, aTables[i].zName)!=0 ){
+               && sqlite3_stricmp(aRows[j].zName, aTables[i].zName)!=0 ){
                 continue;
               }
               if( !bLiveCatalog
@@ -2231,7 +2236,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
         for(j=0; j<nRows; j++){
           if( strcmp(aRows[j].zType, "table")==0
            && aRows[j].zName
-           && strcmp(aRows[j].zName, aTables[i].zName)==0 ){
+           && sqlite3_stricmp(aRows[j].zName, aTables[i].zName)==0 ){
             pRow = &aRows[j];
             break;
           }
@@ -2437,6 +2442,7 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
   int rc;
 
   if( pBtree->bSchemaChangedTxn
+   || pBtree->bMasterRootChangedTxn
    || prollyHashIsEmpty(&pBtree->committedCatalogHash) ){
     return SQLITE_NOTFOUND;
   }
@@ -2691,6 +2697,10 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
       return SQLITE_CORRUPT;
     }
     iTable = (Pgno)prollyBtreeGetU32LE(q);
+    if( iTable==(Pgno)0xffffffff ){
+      catFree(&catNew);
+      return SQLITE_CORRUPT;
+    }
     q += 4;
     flags = *q++;
     pTE = catAdd(&catNew, iTable, flags);
@@ -2767,6 +2777,10 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
     Pgno maxPage = 0;
     Pgno maxCatalogTable = 0;
     for(i=0; i<catNew.n; i++){
+      if( catNew.a[i].iTable==(Pgno)0xffffffff ){
+        catFree(&catNew);
+        return SQLITE_CORRUPT;
+      }
       if( catNew.a[i].iTable > maxCatalogTable ){
         maxCatalogTable = catNew.a[i].iTable;
       }
@@ -2774,7 +2788,7 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
     maxPage = maxCatalogTable;
     aMetaNew[BTREE_LARGEST_ROOT_PAGE] = maxPage;
 
-    catNew.iNextTable = maxCatalogTable + 1;
+    catNew.iNextTable = maxCatalogTable >= 1 ? maxCatalogTable + 1 : 2;
   }
 
   if( pBtree->db ){
@@ -2803,6 +2817,16 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
   return SQLITE_OK;
 }
 
+
+static int catalogHasPinnedCursor(Btree *pBtree){
+  BtCursor *p;
+  for(p=pBtree->pBt->pCursor; p; p=p->pNext){
+    if( p->pBtree==pBtree && p->isPinned ){
+      return 1;
+    }
+  }
+  return 0;
+}
 
 static int catalogCursorPinsPending(Btree *pBtree){
   BtCursor *p;
@@ -2865,8 +2889,10 @@ int doltliteFlushAndSerializeBtreeCatalog(Btree *pBtree, u8 **ppOut, int *pnOut)
     return SQLITE_ERROR;
   }
   pBt = pBtree->pBt;
-  if( pBtree->inTrans==TRANS_WRITE && !pBtree->pAtomicCommand
-   && !pBtree->bCommandTxn && catalogCursorPinsPending(pBtree) ){
+  if( pBtree->inTrans==TRANS_WRITE
+   && (catalogHasPinnedCursor(pBtree)
+       || (!pBtree->pAtomicCommand && !pBtree->bCommandTxn
+           && catalogCursorPinsPending(pBtree))) ){
     return serializeCatalogOverPending(pBtree, ppOut, pnOut);
   }
   if( pBtree->inTrans==TRANS_WRITE ){
@@ -3225,6 +3251,17 @@ int doltliteResolveTableName(sqlite3 *db, const char *zTable, Pgno *piTable){
   HashElem *k;
   int i;
   if( !db || db->nDb<=0 ) return SQLITE_ERROR;
+  pSchema = db->aDb[0].pSchema;
+  if( pSchema && DbHasProperty(db, 0, DB_SchemaLoaded) ){
+    for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
+      Table *pTab = (Table*)sqliteHashData(k);
+      if( pTab && sqlite3_stricmp(pTab->zName, zTable)==0 ){
+        *piTable = pTab->tnum;
+        return SQLITE_OK;
+      }
+    }
+    return SQLITE_ERROR;
+  }
   pBtree = db->aDb[0].pBt;
   if( pBtree && pBtree->cat.a ){
     for(i=0; i<pBtree->cat.n; i++){
@@ -3235,7 +3272,6 @@ int doltliteResolveTableName(sqlite3 *db, const char *zTable, Pgno *piTable){
       }
     }
   }
-  pSchema = db->aDb[0].pSchema;
   if( !pSchema ) return SQLITE_ERROR;
   for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
     Table *pTab = (Table*)sqliteHashData(k);

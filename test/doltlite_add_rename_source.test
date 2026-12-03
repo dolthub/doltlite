@@ -58,4 +58,41 @@ do_execsql_test add-rename-source-real-drop {
   SELECT count(*) FROM dolt_status;
 } {0 r 1 deleted 40 0}
 
+# Issue #6291: In-txn ALTER TABLE RENAME + dolt_add on old name must resolve
+# against live pSchema rather than stale TableEntry.zName.
+reset_db
+do_execsql_test add-rename-source-6291-in-txn {
+  CREATE TABLE a(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO a VALUES(1, 10);
+  SELECT length(dolt_commit('-Am', 'base'));
+  BEGIN;
+  ALTER TABLE a RENAME TO b;
+  SELECT dolt_add('a');
+  COMMIT;
+  SELECT table_name, staged, status FROM dolt_status;
+  SELECT dolt_add('b');
+  SELECT table_name, staged, status FROM dolt_status;
+  SELECT length(dolt_commit('-m', 'commit rename'));
+  SELECT count(*) FROM dolt_status;
+  PRAGMA integrity_check;
+} {40 0 {a -> b} 0 renamed 0 {a -> b} 1 renamed 40 0 ok}
+
+# Issue #6291: In-txn rename + recreate old name + dolt_add on old name stages
+# the newly created table, not the renamed table with stale zName.
+reset_db
+do_execsql_test add-rename-source-6291-rename-recreate-in-txn {
+  CREATE TABLE a(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO a VALUES(1, 10);
+  SELECT length(dolt_commit('-Am', 'base'));
+  BEGIN;
+  ALTER TABLE a RENAME TO b;
+  CREATE TABLE a(id INTEGER PRIMARY KEY, w TEXT);
+  INSERT INTO a VALUES(2, 'fresh');
+  SELECT dolt_add('a');
+  COMMIT;
+  SELECT length(dolt_commit('-m', 'stage fresh a'));
+  SELECT id, w FROM dolt_at_a('HEAD') ORDER BY id;
+  PRAGMA integrity_check;
+} {40 0 40 2 fresh ok}
+
 finish_test

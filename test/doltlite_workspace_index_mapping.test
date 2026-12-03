@@ -133,4 +133,41 @@ foreach {idxKind idxSql} {
   }
 }
 
+# Issue #6291: In-transaction table swap via ALTER TABLE RENAME + workspace
+# DELETE must resolve the live TableEntry via sqlite3FindTable (pTab->tnum),
+# not stale TableEntry.zName.
+reset_db
+do_execsql_test workspace-6291-swap-in-txn {
+  CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT UNIQUE);
+  INSERT INTO a VALUES(1, 'a1');
+  CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT UNIQUE);
+  INSERT INTO b VALUES(1, 'b1');
+  SELECT length(dolt_commit('-Am', 'init'));
+  BEGIN;
+  ALTER TABLE a RENAME TO tmp;
+  ALTER TABLE b RENAME TO a;
+  ALTER TABLE tmp RENAME TO b;
+  INSERT INTO a VALUES(2, 'a2_from_b');
+  DELETE FROM dolt_workspace_a WHERE to_id=2;
+  COMMIT;
+  SELECT id, v FROM a ORDER BY id;
+  SELECT id, v FROM b ORDER BY id;
+  PRAGMA integrity_check;
+} {40 1 b1 1 a1 ok}
+
+# Issue #6291: Newly created table in an explicit transaction has NULL
+# TableEntry.zName; DELETE FROM dolt_workspace_t must resolve via live schema.
+reset_db
+do_execsql_test workspace-6291-new-table-in-txn {
+  CREATE TABLE keep(id INTEGER PRIMARY KEY);
+  SELECT length(dolt_commit('-Am', 'init'));
+  BEGIN;
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 10);
+  DELETE FROM dolt_workspace_t;
+  COMMIT;
+  SELECT count(*) FROM t;
+  PRAGMA integrity_check;
+} {40 0 ok}
+
 finish_test
