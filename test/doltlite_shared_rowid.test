@@ -136,4 +136,75 @@ do_execsql_test shared-rowid-schema-isolation {
   SELECT max(id) FROM main.t;
 } {1 1 22}
 
+# Regression #6331: xferOptimization on keyless Prolly rowid tables must
+# advance and respect the cross-branch shared rowid sequence.
+reset_db
+do_execsql_test shared-rowid-xfer-keyless {
+  CREATE TABLE src(v TEXT);
+  CREATE TABLE dst(v TEXT);
+  INSERT INTO src(v) VALUES('s1'),('s2'),('s3');
+  INSERT INTO dst(v) VALUES('base');
+  SELECT length(dolt_commit('-Am','base'));
+  SELECT dolt_branch('other');
+  INSERT INTO dst SELECT * FROM src;
+  SELECT rowid, v FROM dst ORDER BY rowid;
+} {40 0 1 base 2 s1 3 s2 4 s3}
+do_execsql_test shared-rowid-xfer-keyless-other-branch {
+  SELECT dolt_checkout('other');
+  INSERT INTO dst SELECT * FROM src;
+  SELECT rowid, v FROM dst ORDER BY rowid;
+} {0 1 base 5 s1 6 s2 7 s3}
+do_execsql_test shared-rowid-xfer-keyless-main-followup {
+  SELECT dolt_checkout('main');
+  INSERT INTO dst(v) VALUES('after-other');
+  SELECT rowid FROM dst WHERE v='after-other';
+} {0 8}
+
+# Regression #6332: bulk INSERT INTO sqlite_sequence SELECT * FROM ... must
+# not hit xferOptimization and skip OP_DoltliteSeqSet.
+reset_db
+do_execsql_test shared-rowid-seq-bulk-insert {
+  CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+  CREATE TABLE seq_stage(name, seq);
+  INSERT INTO t(v) VALUES('base');
+  SELECT length(dolt_commit('-Am','base'));
+  SELECT dolt_branch('other');
+  INSERT INTO t VALUES(50,'main');
+  SELECT dolt_checkout('other');
+  DELETE FROM t;
+  DELETE FROM sqlite_sequence;
+  INSERT INTO seq_stage VALUES('t', 10);
+  INSERT INTO sqlite_sequence SELECT * FROM seq_stage;
+  INSERT INTO t(v) VALUES('after-bulk');
+  SELECT id FROM t;
+} {40 0 0 11}
+
+# Regression #6333: CREATE TABLE ... AS SELECT ... populates a keyless Prolly
+# rowid table and must allocate from / bump the cross-branch shared rowid sequence.
+reset_db
+do_execsql_test shared-rowid-ctas-setup {
+  CREATE TABLE src(v TEXT);
+  INSERT INTO src(v) VALUES('a'),('b'),('c');
+  SELECT length(dolt_commit('-Am','src'));
+  SELECT dolt_branch('other');
+  CREATE TABLE ctas AS SELECT v FROM src;
+  SELECT rowid, v FROM ctas ORDER BY rowid;
+} {40 0 1 a 2 b 3 c}
+do_execsql_test shared-rowid-ctas-other-branch {
+  SELECT dolt_checkout('other');
+  CREATE TABLE ctas AS SELECT v FROM src;
+  SELECT rowid, v FROM ctas ORDER BY rowid;
+} {0 4 a 5 b 6 c}
+do_execsql_test shared-rowid-ctas-empty {
+  CREATE TABLE ctas_empty AS SELECT v FROM src WHERE 0;
+  INSERT INTO ctas_empty(v) VALUES('first');
+  SELECT rowid, v FROM ctas_empty;
+} {1 first}
+do_execsql_test shared-rowid-ctas-temp-isolation {
+  CREATE TEMP TABLE ctas AS SELECT v FROM src;
+  SELECT rowid, v FROM temp.ctas ORDER BY rowid;
+  INSERT INTO main.ctas(v) VALUES('after-temp');
+  SELECT rowid FROM main.ctas WHERE v='after-temp';
+} {1 a 2 b 3 c 7}
+
 finish_test

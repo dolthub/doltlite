@@ -911,6 +911,7 @@ static int sqlite3LockAndPrepare(
   int cnt = 0;
 #ifdef DOLTLITE_PROLLY
   int bTopLevel;
+  int bNonlocalRetried = 0;
 #endif
 
 #ifdef SQLITE_ENABLE_API_ARMOR
@@ -932,6 +933,7 @@ static int sqlite3LockAndPrepare(
   rc = doltliteBtreeRunDeferredWork(db);
   if( rc!=SQLITE_OK ) goto lock_and_prepare_out;
   if( bTopLevel ) (void)doltliteNonlocalSync(db);
+retry_after_nonlocal_sync:
 #endif
   do{
     /* Make multiple attempts to compile the SQL, until it either succeeds
@@ -957,7 +959,7 @@ static int sqlite3LockAndPrepare(
   /* Compiling loaded a rules table the first sync could not see, or a
   ** statement in the batch changed it: compile once more with the
   ** redirects it implies. */
-  if( bTopLevel && !db->mallocFailed ){
+  if( bTopLevel && !bNonlocalRetried && !db->mallocFailed ){
     /* The sync runs SQL of its own, which clears the connection's error.
     ** A compile that failed keeps its message unless it is compiled again. */
     char *zErr = rc!=SQLITE_OK ? sqlite3DbStrDup(db, sqlite3_errmsg(db)) : 0;
@@ -967,7 +969,10 @@ static int sqlite3LockAndPrepare(
         sqlite3VdbeFinalize((Vdbe*)*ppStmt);
         *ppStmt = 0;
       }
-      rc = sqlite3Prepare(db, zSql, nBytes, prepFlags, pOld, ppStmt, pzTail);
+      sqlite3DbFree(db, zErr);
+      bNonlocalRetried = 1;
+      cnt = 0;
+      goto retry_after_nonlocal_sync;
     }else if( zErr ){
       sqlite3ErrorWithMsg(db, rc, "%s", zErr);
       db->errByteOffset = iErrOfst;
