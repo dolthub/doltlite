@@ -923,6 +923,9 @@ static int patchSchemaLoad(const SchemaEntry *pEntry, PatchSchema *pOut){
   /* Omit generated columns. SQLite rejects INSERT/UPDATE of a GENERATED
   ** ALWAYS column, and table_info (used for aPk) skips them too. */
   rc = doltliteGetColumnNames(pOut->db, pEntry->zName, &pOut->col);
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadColumnDeclarations(pOut->db, pEntry->zName, &pOut->col);
+  }
   if( rc!=SQLITE_OK ) goto done;
   pOut->aPk = sqlite3_malloc64((sqlite3_uint64)pOut->col.nCol*sizeof(int));
   if( pOut->col.nCol && !pOut->aPk ){ rc = SQLITE_NOMEM; goto done; }
@@ -1500,11 +1503,21 @@ static void patchGetValue(
     doltliteRecordInfoClear(&ri);
     return;
   }
-  pOut->eType = v.eType;
-  pOut->i = v.i;
-  pOut->r = v.r;
-  pOut->p = (const u8*)v.p;
-  pOut->n = v.n;
+#ifndef SQLITE_OMIT_FLOATING_POINT
+  if( v.eType==SQLITE_INTEGER
+   && pSchema->col.aAffinity && iCol>=0 && iCol<pSchema->col.nCol
+   && pSchema->col.aAffinity[iCol]==SQLITE_AFF_REAL ){
+    pOut->eType = SQLITE_FLOAT;
+    pOut->r = (double)v.i;
+  }else
+#endif
+  {
+    pOut->eType = v.eType;
+    pOut->i = v.i;
+    pOut->r = v.r;
+    pOut->p = (const u8*)v.p;
+    pOut->n = v.n;
+  }
   doltliteRecordInfoClear(&ri);
 }
 

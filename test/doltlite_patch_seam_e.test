@@ -571,4 +571,47 @@ do_test 6274-invalid-utf8-cast-hex {
   list $checks $rt [expr {$actual eq $target}] $rtrev
 } {{1 1 1 1 1 1} {0 0 0 ok} 1 {0 0 0 ok}}
 
+# =========================================================================
+# Issue #6272: Integer-compressed REAL fields must equal REAL DEFAULT values
+# in dolt_patch, dolt_diff_<t>, dolt_diff_stat, and dolt_diff_summary.
+# =========================================================================
+do_test 6272-real-default-int-compressed-equality {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES (1, 10);
+    ALTER TABLE t ADD COLUMN r REAL DEFAULT 5;
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_tag('r1');
+    UPDATE t SET r = 5.0 WHERE id = 1;
+    SELECT dolt_commit('--allow-empty', '-Am', 'c2');
+    SELECT dolt_tag('r2');
+  }
+  set patch_noop [execsql {SELECT count(*) FROM dolt_patch('r1','r2')}]
+  set diff_noop  [execsql {SELECT count(*) FROM dolt_diff_t('r1','r2')}]
+
+  # Also test across a schema change where a row has an integer-compressed 5
+  # compared against a REAL column with DEFAULT 5 (plus a real change to 5.5).
+  execsql {
+    ALTER TABLE t ADD COLUMN extra INT;
+    UPDATE t SET r = 5.0 WHERE id = 1;
+    SELECT dolt_commit('-Am', 'c3');
+    SELECT dolt_tag('r3');
+  }
+  set patch_schema [execsql {SELECT count(*) FROM dolt_patch('r1','r3') WHERE diff_type='data'}]
+  set diff_schema  [execsql {SELECT count(*) FROM dolt_diff_t('r1','r3')}]
+  set stat_schema  [execsql {SELECT coalesce(sum(rows_modified),0) FROM dolt_diff_stat('r1','r3','t')}]
+  set sum_schema   [execsql {SELECT data_change FROM dolt_diff_summary('r1','r3','t')}]
+
+  # Genuine change to 5.5 must still be detected by all of them.
+  execsql {
+    UPDATE t SET r = 5.5 WHERE id = 1;
+    SELECT dolt_commit('-Am', 'c4');
+    SELECT dolt_tag('r4');
+  }
+  set diff_real [execsql {SELECT to_id, to_r, diff_type FROM dolt_diff_t('r1','r4')}]
+  set rt_real   [seam_e_roundtrip r1 r4]
+  list $patch_noop $diff_noop $patch_schema $diff_schema $stat_schema $sum_schema $diff_real $rt_real
+} {0 0 0 0 0 0 {1 5.5 modified} {0 0 0 ok}}
+
 finish_test
