@@ -30,8 +30,13 @@ static u8 *arenaAlloc(ProllyMutMap *mm, int n){
     b->nUsed += n;
     return p;
   }
-  nSize = b ? b->nSize*2 : MUTMAP_ARENA_MIN;
-  if( nSize>MUTMAP_ARENA_MAX ) nSize = MUTMAP_ARENA_MAX;
+  if( !b ){
+    nSize = MUTMAP_ARENA_MIN;
+  }else if( b->nSize >= MUTMAP_ARENA_MAX/2 ){
+    nSize = MUTMAP_ARENA_MAX;
+  }else{
+    nSize = b->nSize * 2;
+  }
   if( n>nSize/4 ){
     ProllyMutMapBlock *pBig = sqlite3_malloc64(sizeof(*pBig) + (u64)n);
     if( !pBig ) return 0;
