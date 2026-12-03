@@ -154,8 +154,7 @@ do_faultsim_test log-symmetric-oom -faults oom-* -prep {
   db eval {SELECT message FROM dolt_log('left-c...right-a') ORDER BY message}
 } -test {
   faultsim_test_result {0 {left-b left-c right-a right-c}} \
-    {1 {out of memory}} \
-    {1 {invalid dolt_log revision: left-c...right-a}}
+    {1 {out of memory}}
   if {[db eval {SELECT message FROM dolt_log('left-c...right-a') ORDER BY message}]
       ne {left-b left-c right-a right-c}} {
     error "log changed after allocation failure"

@@ -567,7 +567,13 @@ static int doltliteLogFilter(
     sqlite3_free(zLeft);
     sqlite3_free(zRight);
     if( rc!=SQLITE_OK ){
+      int csRc;
       sqlite3_free(pCursor->pVtab->zErrMsg);
+      pCursor->pVtab->zErrMsg = 0;
+      csRc = doltliteVtabMapChunkSourceError(pCursor->pVtab, pVtab->db,
+                                             rc, SQLITE_OK);
+      if( csRc!=SQLITE_OK ) return csRc;
+      if( doltliteLookupRcIsStoreError(rc) ) return rc;
       pCursor->pVtab->zErrMsg = sqlite3_mprintf(
           "invalid dolt_log revision: %s", zSpec ? zSpec : "");
       return pCursor->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;

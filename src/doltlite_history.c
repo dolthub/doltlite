@@ -114,16 +114,21 @@ static int htOpenTableAtCommit(HistCursor *c, sqlite3 *db,
 
   rc = doltliteLoadTableRootByName(db, &commit.catalogHash, zTableName,
                                    &tableRoot, &flags, &schemaHash);
-  if( rc==SQLITE_OK ){
-    rc = doltliteSideColsLoad(db, &commit.catalogHash, &schemaHash,
-                              zTableName, &v->cols,
-                              !prollyHashIsEmpty(&tableRoot), &c->side);
-  }
-  doltliteCommitClear(&commit);
   if( rc==SQLITE_NOTFOUND ){
-    rc = doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, SQLITE_OK);
+    doltliteCommitClear(&commit);
+    return doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, SQLITE_OK);
   }
-  if( rc!=SQLITE_OK ) return rc;
+  if( rc!=SQLITE_OK ){
+    doltliteCommitClear(&commit);
+    return doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, rc);
+  }
+  rc = doltliteSideColsLoad(db, &commit.catalogHash, &schemaHash,
+                            zTableName, &v->cols,
+                            !prollyHashIsEmpty(&tableRoot), &c->side);
+  doltliteCommitClear(&commit);
+  if( rc!=SQLITE_OK ){
+    return doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, rc);
+  }
 
   if( prollyHashIsEmpty(&tableRoot) ){
     return SQLITE_OK;
@@ -432,11 +437,17 @@ static int htFilter(sqlite3_vtab_cursor *cur,
     }
     rc = doltliteResolveRef(v->db, zRef, &head);
     if( rc==SQLITE_NOTFOUND ){
+      int csRc;
       sqlite3_free(cur->pVtab->zErrMsg);
+      cur->pVtab->zErrMsg = 0;
+      csRc = doltliteVtabMapChunkSourceError(cur->pVtab, v->db, rc, SQLITE_OK);
+      if( csRc!=SQLITE_OK ) return csRc;
       cur->pVtab->zErrMsg = sqlite3_mprintf("ref not found: %s", zRef);
-      return SQLITE_ERROR;
+      return cur->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
     }
-    if( rc!=SQLITE_OK ) return rc;
+    if( rc!=SQLITE_OK ){
+      return doltliteVtabMapChunkSourceError(cur->pVtab, v->db, rc, rc);
+    }
   }else{
     doltliteGetSessionHead(v->db, &head);
     if( prollyHashIsEmpty(&head) ) return SQLITE_OK;
