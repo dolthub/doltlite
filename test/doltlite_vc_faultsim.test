@@ -556,4 +556,75 @@ do_faultsim_test 8.3 -faults ioerr-transient -prep {
   faultsim_integrity_check
 }
 
+#-------------------------------------------------------------------------
+# 9. Issue #6268: dolt_schema_diff must propagate SQLITE_NOMEM / SQLITE_IOERR
+#    instead of masking them as SQLITE_ERROR ("could not be resolved").
+#-------------------------------------------------------------------------
+faultsim_restore_and_reopen
+do_test 9.0 {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'a');
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_checkout('-b', 'side');
+    ALTER TABLE t ADD COLUMN w TEXT;
+    SELECT dolt_commit('-Am', 'side-c2');
+    SELECT dolt_checkout('main');
+    CREATE TABLE u(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'main-c2');
+  }
+  set {} {}
+} {}
+faultsim_save_and_close
+
+proc sd_faultsim_check {expected expected_errcodes} {
+  upvar testrc testrc testresult testresult testnfail testnfail
+  vc_faultsim_check $expected
+  if {$testrc != 0} {
+    set ec [expr {[db errorcode] & 0xff}]
+    if {[string match "*could not be resolved*" $testresult]} {
+      error "dolt_schema_diff masked fault as ref resolution error (ec=$ec): $testresult"
+    }
+    if {[lsearch -exact $expected_errcodes $ec] < 0} {
+      error "dolt_schema_diff returned unexpected error code $ec (expected one of $expected_errcodes): $testresult"
+    }
+  }
+}
+
+faultsim_restore_and_reopen
+do_faultsim_test 9.1 -faults oom-transient -prep {} -body {
+  db eval { SELECT from_table_name, to_table_name FROM dolt_schema_diff('HEAD~1', 'HEAD') }
+} -test {
+  sd_faultsim_check {{} u} {7}
+}
+
+do_faultsim_test 9.2 -faults oom-transient -prep {} -body {
+  db eval { SELECT from_table_name, to_table_name FROM dolt_schema_diff('main..side') }
+} -test {
+  sd_faultsim_check {t t u {}} {7}
+}
+
+do_faultsim_test 9.3 -faults oom-transient -prep {} -body {
+  db eval { SELECT from_table_name, to_table_name FROM dolt_schema_diff('main...side') }
+} -test {
+  sd_faultsim_check {t t} {7}
+}
+
+do_faultsim_test 9.4 -faults ioerr-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT from_table_name, to_table_name FROM dolt_schema_diff('HEAD~1', 'HEAD') }
+} -test {
+  sd_faultsim_check {{} u} {10 7}
+}
+
+do_faultsim_test 9.5 -faults ioerr-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval { SELECT from_table_name, to_table_name FROM dolt_schema_diff('main...side') }
+} -test {
+  sd_faultsim_check {t t} {10 7}
+}
+
 finish_test

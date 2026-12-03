@@ -526,4 +526,109 @@ run_test "order_rename_rev_filter_from" \
 
 rm -f "$DB"
 
+# Issue #6249: different-case table filter must detect table renames (both
+# with and without '_' in table names, covering both schema load paths).
+DB=/tmp/test_sd_rename_nocase_$$.db; rm -f "$DB"
+echo "CREATE TABLE old_t(id INT PRIMARY KEY, v TEXT);
+INSERT INTO old_t VALUES (1, 'a');
+CREATE TABLE oldtbl(id INT PRIMARY KEY, v TEXT);
+INSERT INTO oldtbl VALUES (1, 'b');
+SELECT dolt_commit('-Am', 'c1');
+ALTER TABLE old_t RENAME TO new_t;
+ALTER TABLE oldtbl RENAME TO newtbl;
+SELECT dolt_commit('-Am', 'c2');" | $DOLTLITE "$DB" > /dev/null 2>&1
+
+run_test "rename_nocase_underscore_new" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','NEW_T');" "old_t|new_t" "$DB"
+run_test "rename_nocase_underscore_old" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','OLD_T');" "old_t|new_t" "$DB"
+run_test "rename_nocase_underscore_range_new" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1..HEAD','NEW_T');" "old_t|new_t" "$DB"
+run_test "rename_nocase_underscore_range_old" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1..HEAD','OLD_T');" "old_t|new_t" "$DB"
+run_test "rename_nocase_plain_new" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','NEWTBL');" "oldtbl|newtbl" "$DB"
+run_test "rename_nocase_plain_old" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','OLDTBL');" "oldtbl|newtbl" "$DB"
+run_test "rename_nocase_plain_range_new" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1..HEAD','NEWTBL');" "oldtbl|newtbl" "$DB"
+run_test "rename_nocase_plain_range_old" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1..HEAD','OLDTBL');" "oldtbl|newtbl" "$DB"
+
+rm -f "$DB"
+
+# Issue #6249: shadow tables must never be paired as rename partners in filtered dolt_schema_diff.
+DB=/tmp/test_sd_rename_shadow_guard_$$.db; rm -f "$DB"
+dltest_require "rename_shadow_guard_setup" "$DB" "
+CREATE VIRTUAL TABLE docs USING fts5(body);
+INSERT INTO docs(rowid, body) VALUES (1, 'hello world');
+SELECT dolt_commit('-Am', 'c1');
+CREATE TABLE plain(id INTEGER PRIMARY KEY, sz BLOB);
+INSERT INTO plain SELECT id, sz FROM docs_docsize;
+DROP TABLE docs;
+SELECT dolt_commit('-Am', 'c2');
+"
+
+run_test "rename_shadow_guard_unfiltered" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD') WHERE to_table_name='plain';" "|plain" "$DB"
+run_test "rename_shadow_guard_filtered" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','plain');" "|plain" "$DB"
+run_test "rename_shadow_guard_filtered_nocase" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','PLAIN');" "|plain" "$DB"
+
+rm -f "$DB"
+
+# Issue #6269: case-only table and trigger renames must preserve from_table_name casing.
+DB=/tmp/test_sd_case_rename_$$.db; rm -f "$DB"
+dltest_require "case_rename_setup" "$DB" "
+CREATE TABLE foo(id INT PRIMARY KEY, v TEXT);
+INSERT INTO foo VALUES (1, 'a');
+CREATE TRIGGER tr AFTER INSERT ON foo BEGIN SELECT 1; END;
+SELECT dolt_commit('-Am', 'c1');
+DROP TRIGGER tr;
+ALTER TABLE foo RENAME TO foo_tmp;
+ALTER TABLE foo_tmp RENAME TO Foo;
+CREATE TRIGGER Tr AFTER INSERT ON Foo BEGIN SELECT 2; END;
+SELECT dolt_commit('-Am', 'c2');
+"
+
+run_test "case_rename_unfiltered_table" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD') WHERE to_table_name='Foo';" "foo|Foo" "$DB"
+run_test "case_rename_filtered_exact_to" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','Foo');" "foo|Foo" "$DB"
+run_test "case_rename_filtered_exact_from" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','foo');" "foo|Foo" "$DB"
+run_test "case_rename_filtered_upper" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','FOO');" "foo|Foo" "$DB"
+run_test "case_rename_unfiltered_trigger" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD') WHERE to_table_name='Tr';" "tr|Tr" "$DB"
+run_test "case_rename_filtered_trigger" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~1','HEAD','TR');" "tr|Tr" "$DB"
+
+rm -f "$DB"
+
+# Issue #6270: filtered dolt_schema_diff must suppress internal sqlite_autoindex_* rows.
+DB=/tmp/test_sd_autoindex_$$.db; rm -f "$DB"
+echo "CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE);
+SELECT dolt_commit('-Am', 'c1');
+CREATE TABLE t2(id INTEGER PRIMARY KEY, u TEXT UNIQUE);
+SELECT dolt_commit('-Am', 'c2');
+DROP TABLE t2;
+SELECT dolt_commit('-Am', 'c3');" | $DOLTLITE "$DB" > /dev/null 2>&1
+
+run_test "autoindex_unfiltered_add_count" \
+  "SELECT count(*) FROM dolt_schema_diff('HEAD~2','HEAD~1');" "1" "$DB"
+run_test "autoindex_filtered_add_exact" \
+  "SELECT count(*) FROM dolt_schema_diff('HEAD~2','HEAD~1','sqlite_autoindex_t2_1');" "0" "$DB"
+run_test "autoindex_filtered_add_nocase" \
+  "SELECT count(*) FROM dolt_schema_diff('HEAD~2','HEAD~1','SQLITE_AUTOINDEX_T2_1');" "0" "$DB"
+run_test "autoindex_filtered_drop_exact" \
+  "SELECT count(*) FROM dolt_schema_diff('HEAD~1','HEAD','sqlite_autoindex_t2_1');" "0" "$DB"
+run_test "autoindex_filtered_drop_nocase" \
+  "SELECT count(*) FROM dolt_schema_diff('HEAD~1','HEAD','SQLITE_AUTOINDEX_T2_1');" "0" "$DB"
+run_test "autoindex_filtered_table_still_shown" \
+  "SELECT from_table_name || '|' || to_table_name FROM dolt_schema_diff('HEAD~2','HEAD~1','t2');" "|t2" "$DB"
+
+rm -f "$DB"
+
 dltest_finish

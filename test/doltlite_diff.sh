@@ -644,4 +644,47 @@ run_test "diff_unborn_working_after_stage_filtered" \
   "WORKING|u|0|1" "$UBD"
 rm -f "$UBD"
 
+# Issue #6271: dolt_diff WHERE table_name = ... pushdown must not let a
+# different-case virtual table hijack a regular table of the same name.
+VTD=/tmp/test_diff_vtab_case_$$.db
+rm -f "$VTD"
+dltest_require "diff_vtab_case_setup" "$VTD" "
+CREATE VIRTUAL TABLE MyVtab USING fts5(content);
+SELECT dolt_commit('-Am', 'c1');
+DROP TABLE MyVtab;
+CREATE TABLE myvtab(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'c2');
+"
+run_test "diff_vtab_case_unpushed_regular" \
+  "SELECT table_name FROM dolt_diff WHERE table_name || '' = 'myvtab';" \
+  "myvtab" "$VTD"
+run_test "diff_vtab_case_pushed_regular" \
+  "SELECT table_name FROM dolt_diff WHERE table_name = 'myvtab';" \
+  "myvtab" "$VTD"
+run_test "diff_vtab_case_unpushed_vtab" \
+  "SELECT count(*) FROM dolt_diff WHERE table_name || '' = 'MyVtab';" \
+  "2" "$VTD"
+run_test "diff_vtab_case_pushed_vtab" \
+  "SELECT count(*) FROM dolt_diff WHERE table_name = 'MyVtab';" \
+  "2" "$VTD"
+
+dltest_require "diff_vtab_case_reverse" "$VTD" "
+DROP TABLE myvtab;
+CREATE VIRTUAL TABLE MyVtab USING fts5(content);
+SELECT dolt_commit('-Am', 'c3');
+"
+run_test "diff_vtab_case_reverse_pushed_regular" \
+  "SELECT count(*) FROM dolt_diff WHERE table_name = 'myvtab';" \
+  "2" "$VTD"
+run_test "diff_vtab_case_reverse_unpushed_regular" \
+  "SELECT count(*) FROM dolt_diff WHERE table_name || '' = 'myvtab';" \
+  "2" "$VTD"
+run_test "diff_vtab_case_reverse_pushed_vtab" \
+  "SELECT count(*) FROM dolt_diff WHERE table_name = 'MyVtab';" \
+  "3" "$VTD"
+run_test "diff_vtab_case_reverse_unpushed_vtab" \
+  "SELECT count(*) FROM dolt_diff WHERE table_name || '' = 'MyVtab';" \
+  "3" "$VTD"
+rm -f "$VTD"
+
 dltest_finish
