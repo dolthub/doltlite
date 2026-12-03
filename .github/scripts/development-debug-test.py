@@ -108,12 +108,42 @@ check('actions/cache/save@v4' in action and 'actions/cache/restore@v4' in action
       'compiler cache must be restored and saved explicitly')
 check("default: 'false'" in action and "if: inputs.seed != 'true' ||" in action,
       'PR builds must still compile on a cache hit')
-check("steps.cache.outputs.cache-matched-key == ''" in action,
-      'seeding must not rebuild an already populated compiler cache')
+check("if: inputs.seed != 'true' || steps.cache.outputs.cache-hit != 'true'" in action,
+      'seeding must refresh the cache for a new commit and only then')
+save = action.split('  - name: Save compiler cache\n', 1)[1].split('\n  - name:', 1)[0]
+check("github.event_name != 'pull_request'" in save,
+      'a pull request must not save its own copy of the compiler cache')
 seed = (repo / '.github/workflows/seed-ci-caches.yml').read_text()
 check("seed: 'true'" in seed, 'seeding must opt into skipping populated caches')
 check('needs: [benchmark, compatibility, sqllogictest, development-debug,' in seed,
       'cache seeding failure is not watched')
+seed_job = seed.split('\n  development-debug:\n', 1)[1].split('\n  macos-packages:\n', 1)[0]
+check('actions: write' in seed_job and
+      'drop-superseded-caches.sh "$PREFIX-" "$PREFIX-$GITHUB_SHA"' in seed_job,
+      'each refresh must replace the previous seeded compiler cache')
+
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    gh = root / 'gh'
+    gh.write_text("""#!/bin/bash
+if [ "$1 $2" = "cache list" ]; then printf '%b' "$FAKE_CACHES"; exit 0; fi
+if [ "$1 $2" = "cache delete" ]; then echo "$3" >> "$DELETED"; exit 0; fi
+exit 2
+""")
+    gh.chmod(0o755)
+    for caches, expected in (
+            ('1\\tdbg-old\\n2\\tdbg-new\\n3\\tdbg-older\\n', ['1', '3']),
+            ('1\\tdbg-old\\n3\\tdbg-older\\n', []),
+            ('', [])):
+        deleted = root / 'deleted'
+        deleted.write_text('')
+        subprocess.run(
+            ['bash', str(repo / '.github/scripts/drop-superseded-caches.sh'), 'dbg-', 'dbg-new'],
+            check=True, stdout=subprocess.DEVNULL,
+            env={**os.environ, 'PATH': f"{root}:{os.environ['PATH']}", 'FAKE_CACHES': caches,
+                 'DELETED': str(deleted), 'GITHUB_REPOSITORY': 'example/repository'})
+        check(deleted.read_text().split() == expected,
+              f'superseded cache pruning deleted {deleted.read_text().split()}, expected {expected}')
 
 if '--scheduler' in sys.argv:
     for configuration, patterns, expected in (

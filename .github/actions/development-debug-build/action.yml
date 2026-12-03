@@ -7,8 +7,12 @@ inputs:
       fuzzcheck and sessionfuzz harnesses.
     default: all
   seed:
-    description: Only populate a missing compiler cache.
+    description: Only compile when no cache exists for this commit.
     default: 'false'
+outputs:
+  cache-prefix:
+    description: Compiler cache key without the commit.
+    value: ${{ steps.identity.outputs.key }}
 runs:
   using: composite
   steps:
@@ -49,7 +53,7 @@ runs:
 
   - name: Compile development configurations
     id: build
-    if: inputs.seed != 'true' || steps.cache.outputs.cache-matched-key == ''
+    if: inputs.seed != 'true' || steps.cache.outputs.cache-hit != 'true'
     shell: bash
     env:
       CCACHE_DIR: ${{ runner.temp }}/development-debug-ccache
@@ -84,8 +88,12 @@ runs:
           | tee -a "$GITHUB_STEP_SUMMARY"
       fi
 
+  # A cache saved on a pull request ref is readable only by that pull request,
+  # and with the commit in the key every push would store another copy.
   - name: Save compiler cache
-    if: steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+    if: >-
+      steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' &&
+      github.event_name != 'pull_request'
     uses: actions/cache/save@v4
     with:
       path: ${{ runner.temp }}/development-debug-ccache

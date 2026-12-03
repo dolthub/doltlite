@@ -110,14 +110,23 @@ jobs:
     concurrency:
       group: seed-development-debug-cache
       cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
     steps:
     - uses: actions/checkout@v4
       with:
         ref: ${{ github.event.repository.default_branch }}
     - uses: ./.github/actions/development-debug-build
+      id: build
       with:
         seed: 'true'
         scope: engine
+    - name: Drop superseded compiler caches
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREFIX: ${{ steps.build.outputs.cache-prefix }}
+      run: bash .github/scripts/drop-superseded-caches.sh "$PREFIX-" "$PREFIX-$GITHUB_SHA"
 
   macos-packages:
     if: >-
