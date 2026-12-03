@@ -111,6 +111,15 @@ struct AtomicJoinedCommand {
   u8 bSealTopLevelOnError;
 };
 
+static int cmdExecShielded(sqlite3 *db, const char *zSql){
+  DoltliteAuthShield shield;
+  int rc;
+  doltliteAuthShieldEnter(db, &shield);
+  rc = sqlite3_exec(db, zSql, 0, 0, 0);
+  doltliteAuthShieldLeave(&shield);
+  return rc;
+}
+
 static int cmdBeginAtomicJoined(Btree *p){
   AtomicJoinedCommand *s;
   sqlite3 *db = p->db;
@@ -136,7 +145,7 @@ static int cmdBeginAtomicJoined(Btree *p){
   ** for earlier statements. The saved state must hold those rows, or a
   ** failed command would restore a catalog without them. */
   db->nVcInterruptMask++;
-  rc = sqlite3_exec(db, "SAVEPOINT doltlite_command", 0, 0, 0);
+  rc = cmdExecShielded(db, "SAVEPOINT doltlite_command");
   db->nVcInterruptMask--;
   if( rc!=SQLITE_OK ){
     sqlite3_free(s);
@@ -150,7 +159,7 @@ static int cmdBeginAtomicJoined(Btree *p){
   }
   if( rc!=SQLITE_OK ){
     db->nVcInterruptMask++;
-    (void)sqlite3_exec(db, "RELEASE doltlite_command", 0, 0, 0);
+    (void)cmdExecShielded(db, "RELEASE doltlite_command");
     db->nVcInterruptMask--;
     doltliteTxnStateClear(&s->state);
     sqlite3_free(s);
@@ -322,7 +331,7 @@ int doltliteVcSealPrecheck(sqlite3_context *ctx, int *pbHookApproved){
   if( rc!=SQLITE_OK ) return rc;
   if( !cmdHasSqlWrite(db) || !db->xCommitCallback ) return SQLITE_OK;
   if( db->xCommitCallback(db->pCommitArg) ){
-    (void)sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+    (void)cmdExecShielded(db, "ROLLBACK");
     sqlite3_result_error(ctx, sqlite3ErrStr(SQLITE_CONSTRAINT), -1);
     sqlite3_result_error_code(ctx, SQLITE_CONSTRAINT_COMMITHOOK);
     return SQLITE_CONSTRAINT_COMMITHOOK;
@@ -368,7 +377,10 @@ static int cmdEndAtomicJoined(
       rc = doltliteBtreePrepareJoinedCatalog(p, &catalog, &preparedCatalog);
     }
     if( rc==SQLITE_OK ){
+      DoltliteAuthShield shield;
+      doltliteAuthShieldEnter(db, &shield);
       rc = sqlite3_prepare_v2(db, "COMMIT", -1, &commit, 0);
+      doltliteAuthShieldLeave(&shield);
     }
     if( rc==SQLITE_OK
      && (s->bSqlWrite || p->bCommandWritesRows || cmdHasSqlWrite(db))
@@ -388,8 +400,11 @@ static int cmdEndAtomicJoined(
     ** set with the head it holds, which must not be the unpublished one. */
     doltliteEndBranchCommits(db, installed);
     if( installed ){
+      DoltliteAuthShield shield;
       /* A published root cannot become a failed command during SQL cleanup. */
+      doltliteAuthShieldEnter(db, &shield);
       (void)sqlite3_step(commit);
+      doltliteAuthShieldLeave(&shield);
       sqlite3CloseSavepoints(db);
       db->autoCommit = 1;
       doltliteVcCommandInstalled(db);
@@ -400,17 +415,20 @@ static int cmdEndAtomicJoined(
   ** bookkeeping, or the savepoint outlives the command. */
   db->nVcInterruptMask++;
   if( !installed && ((ctx->isError && !p->bCommandKeep) || rc!=SQLITE_OK) ){
+    DoltliteAuthShield shield;
+    doltliteAuthShieldEnter(db, &shield);
     restoreRc = sqlite3_exec(db, "ROLLBACK TO doltlite_command", 0, 0, 0);
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;
     restoreRc = doltliteRestoreTxnState(db, &s->state);
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;
+    doltliteAuthShieldLeave(&shield);
     p->committedCatalogHash = s->committedCatalogHash;
     p->committedCatalogShape = s->committedCatalogShape;
     p->committedVc = s->committedVc;
     memcpy(p->committedAMeta, s->committedAMeta, sizeof(p->committedAMeta));
   }
   if( !installed ){
-    restoreRc = sqlite3_exec(db, "RELEASE doltlite_command", 0, 0, 0);
+    restoreRc = cmdExecShielded(db, "RELEASE doltlite_command");
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;
   }
   db->nVcInterruptMask--;
@@ -420,11 +438,14 @@ static int cmdEndAtomicJoined(
   cs->bDeferPublish = 0;
   cs->bPublishDeferred = 0;
   if( s->bReleaseSavepoints && !ctx->isError && rc==SQLITE_OK ){
+    DoltliteAuthShield shield;
+    doltliteAuthShieldEnter(db, &shield);
     rc = doltliteVcSealActiveSavepoints(db);
+    doltliteAuthShieldLeave(&shield);
   }
   if( s->bSealTopLevelOnError && !installed && rc==SQLITE_OK
    && doltliteSavepointIsTopLevelTxn(db) ){
-    int sealRc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
+    int sealRc = cmdExecShielded(db, "COMMIT");
     if( sealRc!=SQLITE_OK ){
       int extRc = sqlite3_extended_errcode(db);
       if( (extRc&0xff)==(sealRc&0xff) ) sealRc = extRc;
@@ -435,7 +456,7 @@ static int cmdEndAtomicJoined(
       }
     }
   }
-  if( vetoed ) (void)sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+  if( vetoed ) (void)cmdExecShielded(db, "ROLLBACK");
   doltliteTxnStateClear(&s->state);
   sqlite3_free(s);
   doltliteEndBranchCommits(db, installed);
@@ -457,7 +478,7 @@ int doltliteCheckpointCommand(sqlite3_context *context){
   if( p->pAtomicCommand ){
     rc = cmdEndAtomicJoined(p, context, 0);
     if( rc==SQLITE_OK && context->isError ) rc = context->isError;
-    if( rc==SQLITE_OK && db->autoCommit ) rc = sqlite3_exec(db, "BEGIN", 0, 0, 0);
+    if( rc==SQLITE_OK && db->autoCommit ) rc = cmdExecShielded(db, "BEGIN");
     if( rc==SQLITE_OK ) rc = cmdBeginAtomicJoined(p);
   }else if( p->bCommandTxn ){
     rc = doltliteBtreeEndCommandTxn(p, 0, 0);
@@ -576,7 +597,7 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
   ** reopen a transaction when an error or commit-hook veto rolled it back. */
   if( pScope->bInBegin && db->autoCommit
    && (!ctx->isError || bAtomicInstalled) ){
-    int rc = sqlite3_exec(db, "BEGIN", 0, 0, 0);
+    int rc = cmdExecShielded(db, "BEGIN");
     if( rc==SQLITE_OK ) db->bVcReopenedTxn = 1;
     if( rc!=SQLITE_OK && !ctx->isError ){
       sqlite3_result_error(ctx, sqlite3_errmsg(db), -1);

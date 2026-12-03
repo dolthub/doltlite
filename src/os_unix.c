@@ -3555,6 +3555,10 @@ static int afpClose(sqlite3_file *id) {
   int rc = SQLITE_OK;
   unixFile *pFile = (unixFile*)id;
   assert( id!=0 );
+#ifdef DOLTLITE_PROLLY
+  unixBranchPresenceReleaseAll(pFile);
+  unixGraphLock(pFile, 0);
+#endif
   afpUnlock(id, NO_LOCK);
   assert( unixFileMutexNotheld(pFile) );
   unixEnterMutex();
@@ -8754,15 +8758,19 @@ int sqlite3OsReplaceFileNative(
       rc = SQLITE_NOMEM;
     }else{
       int k = (int)strlen(zDir);
+      const char *zOpenDir;
       int dfd;
       while( k>0 && zDir[k-1]!='/' ) k--;
-      if( k>0 ){
+      if( k>1 ){
         zDir[k-1] = 0;
-      }else{
-        zDir[0] = '.';
+        zOpenDir = zDir;
+      }else if( k==1 ){
         zDir[1] = 0;
+        zOpenDir = zDir;
+      }else{
+        zOpenDir = ".";
       }
-      dfd = open(zDir, O_RDONLY);
+      dfd = open(zOpenDir, O_RDONLY);
       if( dfd>=0 ){
         if( fsync(dfd)!=0 ){
           rc = SQLITE_IOERR_DIR_FSYNC;

@@ -2768,6 +2768,12 @@ static void testDeferredAttach(
   rc = queryInt64(db, "SELECT count(*) FROM aux.items", &nRow);
   check("refs-only attached access without source returns NOTFOUND",
         (rc & 0xff)==SQLITE_NOTFOUND);
+  /* Issue #6342: sqlite_dbpage('aux') must propagate real errors from the
+  ** target attached database rather than swallowing them as SQLITE_OK. */
+  rc = queryInt64(db, "SELECT length(data) FROM sqlite_dbpage('aux') WHERE pgno=1",
+                  &nRow);
+  check("refs-only attached sqlite_dbpage without source returns error",
+        rc!=SQLITE_OK);
   pAux = sqlite3DbNameToBtree(db, "aux");
   if( pAux ){
     char *zMissing = sqlite3_mprintf("main");

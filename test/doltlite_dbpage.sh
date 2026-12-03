@@ -104,6 +104,13 @@ run_test "pgno_null_empty" \
 run_test "pgno_numeric_string_matches" \
   "SELECT count(*) FROM sqlite_dbpage WHERE pgno='1';" "1" "$DB"
 
+# Issue #6342: empty/uncommitted DBs still synthesize page 1 cleanly.
+EMPTY_DB=/tmp/test_dbpage_empty_$$.db; db_rm "$EMPTY_DB"
+run_test "empty_db_page1_succeeds" \
+  "SELECT length(data), substr(cast(data AS TEXT), 1, 15) FROM sqlite_dbpage WHERE pgno=1;" \
+  "4096|SQLite format 3" "$EMPTY_DB"
+db_rm "$EMPTY_DB"
+
 db_rm "$AUX"
 db_rm "$DB"
 

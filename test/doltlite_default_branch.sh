@@ -189,6 +189,39 @@ esac
 out=$("$DOLTLITE" "$GDB" "SELECT dolt_default_branch();")
 check "deferred_fk_precheck_default_unchanged" "feat" "$out"
 
+# 6. Issue #6346: 0-arg dolt_default_branch() refreshes refs on read-only,
+# PRAGMA query_only=ON, and detached connections so peer updates are visible.
+"$DOLTLITE" "$GDB" "SELECT dolt_default_branch('main');" >/dev/null
+out=$("$DOLTLITE" -readonly "$GDB" <<EOF
+SELECT dolt_default_branch();
+.shell "$DOLTLITE" "$GDB" "SELECT dolt_default_branch('feat');" >/dev/null
+SELECT dolt_default_branch();
+EOF
+)
+check "readonly_sees_peer_default_update" "main
+feat" "$out"
+
+"$DOLTLITE" "$GDB" "SELECT dolt_default_branch('main');" >/dev/null
+out=$("$DOLTLITE" "$GDB" <<EOF
+PRAGMA query_only=ON;
+SELECT dolt_default_branch();
+.shell "$DOLTLITE" "$GDB" "SELECT dolt_default_branch('feat');" >/dev/null
+SELECT dolt_default_branch();
+EOF
+)
+check "query_only_sees_peer_default_update" "main
+feat" "$out"
+
+"$DOLTLITE" "$GDB" "SELECT dolt_default_branch('main');" >/dev/null
+out=$("$DOLTLITE" "$GDB/$HEAD_HASH" <<EOF
+SELECT dolt_default_branch();
+.shell "$DOLTLITE" "$GDB" "SELECT dolt_default_branch('feat');" >/dev/null
+SELECT dolt_default_branch();
+EOF
+)
+check "detached_sees_peer_default_update" "main
+feat" "$out"
+
 echo
 echo "doltlite_default_branch: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

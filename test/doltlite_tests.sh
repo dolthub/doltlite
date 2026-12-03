@@ -449,6 +449,57 @@ run_test "merge_tests" \
 1
 base,feature" "$DB"
 
+# Issue #6348: SQLITE_TEXT comparisons when expected value looks boolean.
+run_test "text_boolean_assertions" \
+  "INSERT INTO dolt_tests VALUES
+     ('b_txt_true','tbool','SELECT ''true''','expected_single_value','==','true'),
+     ('b_txt_t','tbool','SELECT ''t''','expected_single_value','==','t'),
+     ('b_txt_false','tbool','SELECT ''false''','expected_single_value','==','false'),
+     ('b_txt_1','tbool','SELECT ''1''','expected_single_value','==','true'),
+     ('b_txt_0','tbool','SELECT ''0''','expected_single_value','==','false'),
+     ('b_txt_hello_eq_f','tbool','SELECT ''hello''','expected_single_value','==','f'),
+     ('b_txt_hello_ne_f','tbool','SELECT ''hello''','expected_single_value','!=','f'),
+     ('b_txt_hello_gt_f','tbool','SELECT ''hello''','expected_single_value','>','f');
+   SELECT test_name, status, message FROM dolt_test_run('tbool') ORDER BY test_name;" \
+  "b_txt_0|PASS|
+b_txt_1|PASS|
+b_txt_false|PASS|
+b_txt_hello_eq_f|FAIL|Assertion failed: expected_single_value equal to f, got hello
+b_txt_hello_gt_f|PASS|
+b_txt_hello_ne_f|PASS|
+b_txt_t|PASS|
+b_txt_true|PASS|" "$DB"
+
+rm -f "$DB"
+
+# Issue #6349: lazy dolt_tests honors INSERT OR ROLLBACK and INSERT OR FAIL.
+DB=/tmp/test_dolt_tests_conflict_rb_$$.db
+rm -f "$DB"
+run_test "lazy_insert_or_rollback_rolls_back_txn" \
+  "BEGIN;
+   CREATE TABLE marker(x INT);
+   INSERT INTO marker VALUES(1);
+   INSERT OR ROLLBACK INTO dolt_tests VALUES
+     ('good',NULL,'SELECT 1','expected_rows','==','1'),
+     ('bad',NULL,'SELECT 1','bogus','==','1');
+   SELECT count(*) FROM sqlite_master WHERE name='marker';
+   SELECT count(*) FROM sqlite_master WHERE name='dolt_tests';" \
+  "Error near line 4: CHECK constraint failed: assertion_type_check
+0
+0" "$DB"
+rm -f "$DB"
+
+DB=/tmp/test_dolt_tests_conflict_fail_$$.db
+rm -f "$DB"
+run_test "lazy_insert_or_fail_preserves_prior_rows" \
+  "BEGIN;
+   INSERT OR FAIL INTO dolt_tests VALUES
+     ('good',NULL,'SELECT 1','expected_rows','==','1'),
+     ('bad',NULL,'SELECT 1','bogus','==','1');
+   COMMIT;
+   SELECT test_name FROM dolt_tests;" \
+  "Error near line 2: CHECK constraint failed: assertion_type_check
+good" "$DB"
 rm -f "$DB"
 
 dltest_finish

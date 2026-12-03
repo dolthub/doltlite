@@ -83,4 +83,35 @@ do_execsql_test fk-lookup-nocase-nul {
   SELECT id FROM dolt_constraint_violations_c;
 } {1 1 3}
 
+# Issue #6340: PRAGMA foreign_key_check must verify schema and lock the parent
+# table in its own nonlocal schema (iParentDb), not the child's iDb.
+reset_db
+execsql {
+  CREATE TABLE seed(id INT PRIMARY KEY);
+  SELECT dolt_commit('-Am','seed');
+  SELECT dolt_checkout('-b','ref');
+  CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO p VALUES(1,'one'),(2,'two');
+  SELECT dolt_commit('-Am','add parent');
+  SELECT dolt_checkout('main');
+  INSERT INTO dolt_nonlocal_tables VALUES('p', 'ref', 'p', 'immediate');
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));
+  PRAGMA foreign_keys=OFF;
+  INSERT INTO c VALUES(10,1),(20,99);
+  PRAGMA foreign_keys=ON;
+}
+do_execsql_test fk-lookup-nonlocal-parent-check {
+  SELECT "table", rowid, parent, fkid FROM pragma_foreign_key_check('c');
+} {c 20 p 0}
+do_execsql_test fk-lookup-nonlocal-parent-check-all {
+  PRAGMA foreign_key_check;
+} {c 20 p 0}
+# Reopen fresh connection so the nonlocal parent schema starts unverified until
+# PRAGMA foreign_key_check verifies iParentDb.
+db close
+sqlite3 db test.db
+do_execsql_test fk-lookup-nonlocal-parent-fresh-conn {
+  PRAGMA foreign_key_check(c);
+} {c 20 p 0}
+
 finish_test

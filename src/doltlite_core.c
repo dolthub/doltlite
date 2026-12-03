@@ -450,15 +450,25 @@ int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashIsEmpty(&headCatHash) ){
     sqlite3_stmt *pStmt = 0;
+    const char *zSql;
     int stepRc;
     int finalizeRc;
-    rc = sqlite3_prepare_v2(db,
-      "SELECT 1 FROM main.sqlite_master "
-      "WHERE type='table' "
-      "AND substr(lower(name),1,7)!='sqlite_' "
-      "AND substr(lower(name),1,5)!='dolt_' "
-      "LIMIT 1",
-      -1, &pStmt, 0);
+    doltliteGetSessionStaged(db, &stagedHash);
+    if( !prollyHashIsEmpty(&stagedHash) ){
+      *pDirty = 1;
+      return SQLITE_OK;
+    }
+    zSql = doltliteSessionOnRebasePlan(db)
+      ? "SELECT 1 FROM main.sqlite_master "
+        "WHERE type IN ('table','view','trigger') "
+        "AND substr(lower(name),1,7)!='sqlite_' "
+        "AND lower(name)!='dolt_rebase' "
+        "LIMIT 1"
+      : "SELECT 1 FROM main.sqlite_master "
+        "WHERE type IN ('table','view','trigger') "
+        "AND substr(lower(name),1,7)!='sqlite_' "
+        "LIMIT 1";
+    rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
     if( rc!=SQLITE_OK ) return rc;
     stepRc = sqlite3_step(pStmt);
     if( stepRc==SQLITE_ROW ){
@@ -503,6 +513,7 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
   sqlite3_stmt *pStmt = 0;
   char *zSql = 0;
   const char *zSchema = 0;
+  DoltliteAuthShield shield;
   int i;
   int rc;
   int rc2;
@@ -524,10 +535,12 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
       "WHERE type IN ('table','index') AND sql IS NOT NULL AND rootpage>0",
       zSchema);
   if( !zSql ) return SQLITE_NOMEM;
+  doltliteAuthShieldEnter(db, &shield);
   rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ){
     sqlite3_finalize(pStmt);
+    doltliteAuthShieldLeave(&shield);
     return rc;
   }
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
@@ -574,6 +587,7 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
   }
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   rc2 = sqlite3_finalize(pStmt);
+  doltliteAuthShieldLeave(&shield);
   if( rc==SQLITE_OK ) rc = rc2;
   return rc;
 }
