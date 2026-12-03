@@ -61,6 +61,10 @@ Only command functions are direct-only; `dolt_hashof` and `dolt_version` are not
   copy is removed if they deleted the same row and two if they did not.
   `dolt_conflicts_<table>` has no cardinality columns, and an `UPDATE` diffs
   as one modified row.
+  The rowid counter is shared by the branches of one database, not by its
+  clones: rows inserted into the same table in two clones can take the same
+  rowid and conflict when one pulls the other's commit. Declare a primary key
+  on any table that clones insert into.
 - **Vtable column collisions are suffixed.** If a user column in
   `dolt_diff_<table>`, `dolt_history_<table>`, or `dolt_conflicts_<table>`
   collides case-insensitively with a metadata column, the user column gets
