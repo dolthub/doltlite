@@ -377,10 +377,7 @@ static int cmdEndAtomicJoined(
       rc = doltliteBtreePrepareJoinedCatalog(p, &catalog, &preparedCatalog);
     }
     if( rc==SQLITE_OK ){
-      DoltliteAuthShield shield;
-      doltliteAuthShieldEnter(db, &shield);
       rc = sqlite3_prepare_v2(db, "COMMIT", -1, &commit, 0);
-      doltliteAuthShieldLeave(&shield);
     }
     if( rc==SQLITE_OK
      && (s->bSqlWrite || p->bCommandWritesRows || cmdHasSqlWrite(db))
@@ -400,11 +397,8 @@ static int cmdEndAtomicJoined(
     ** set with the head it holds, which must not be the unpublished one. */
     doltliteEndBranchCommits(db, installed);
     if( installed ){
-      DoltliteAuthShield shield;
       /* A published root cannot become a failed command during SQL cleanup. */
-      doltliteAuthShieldEnter(db, &shield);
       (void)sqlite3_step(commit);
-      doltliteAuthShieldLeave(&shield);
       sqlite3CloseSavepoints(db);
       db->autoCommit = 1;
       doltliteVcCommandInstalled(db);

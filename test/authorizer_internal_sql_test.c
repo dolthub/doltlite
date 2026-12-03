@@ -306,32 +306,49 @@ static void test_user_sql_is_still_authorized(const char *zPath){
   remove(zPath);
 }
 
-/* Deny SAVEPOINT, TRANSACTION, and reads of sqlite_master while allowing the
-** user's SELECT/FUNCTION calls so atomic joined VC commands and
-** sqlite3_serialize() must shield their internal statements. */
-static int authDenyTxnAndMaster(
+/* Deny SAVEPOINT, BEGIN/ROLLBACK, and reads of sqlite_master while allowing
+** user COMMIT so atomic joined VC commands shield purely internal plumbing. */
+static int authDenyInternalTxnPlumbing(
   void *pArg, int code,
   const char *z1, const char *z2, const char *z3, const char *z4
 ){
   (void)pArg; (void)z2; (void)z3; (void)z4;
-  if( code==SQLITE_SAVEPOINT || code==SQLITE_TRANSACTION ) return SQLITE_DENY;
+  if( code==SQLITE_SAVEPOINT ) return SQLITE_DENY;
+  if( code==SQLITE_TRANSACTION && z1 && strcmp(z1, "COMMIT")!=0 ){
+    return SQLITE_DENY;
+  }
   if( code==SQLITE_READ && z1 && strcmp(z1, "sqlite_master")==0 ){
     return SQLITE_DENY;
   }
   return SQLITE_OK;
 }
 
+/* Explicitly deny user-transaction COMMIT to verify atomic joined commands
+** honor COMMIT refusal without leaking SAVEPOINT doltlite_command. */
+static int authDenyCommitTxn(
+  void *pArg, int code,
+  const char *z1, const char *z2, const char *z3, const char *z4
+){
+  (void)pArg; (void)z2; (void)z3; (void)z4;
+  if( code==SQLITE_TRANSACTION && z1 && strcmp(z1, "COMMIT")==0 ){
+    return SQLITE_DENY;
+  }
+  if( code==SQLITE_SAVEPOINT ) return SQLITE_DENY;
+  return SQLITE_OK;
+}
+
 static void test_atomic_joined_commands_under_txn_authorizer(const char *zPath){
   sqlite3 *db = openSeeded(zPath);
+  int rc;
   check("atomicauth: open", db!=0);
   if( !db ) return;
   check("atomicauth: create branch",
         exec(db, "SELECT dolt_branch('side')")==SQLITE_OK);
 
-  /* Joined atomic command inside BEGIN: SAVEPOINT, COMMIT, and reopened BEGIN. */
+  /* Joined atomic command inside BEGIN: SAVEPOINT and reopened BEGIN shielded. */
   check("atomicauth: begin", exec(db, "BEGIN")==SQLITE_OK);
   check("atomicauth: insert", exec(db, "INSERT INTO t VALUES(2,'b')")==SQLITE_OK);
-  sqlite3_set_authorizer(db, authDenyTxnAndMaster, 0);
+  sqlite3_set_authorizer(db, authDenyInternalTxnPlumbing, 0);
   check("atomicauth: dolt_commit inside BEGIN",
         exec(db, "SELECT dolt_commit('-Am','c2')")==SQLITE_OK);
   check("atomicauth: still in reopened txn", sqlite3_get_autocommit(db)==0);
@@ -347,25 +364,43 @@ static void test_atomic_joined_commands_under_txn_authorizer(const char *zPath){
   sqlite3_set_authorizer(db, 0, 0);
   check("atomicauth: commit final", exec(db, "COMMIT")==SQLITE_OK);
 
+  /* Denying COMMIT must refuse atomic joined commit without leaking
+  ** SAVEPOINT doltlite_command. */
+  check("atomicauth: begin deny-commit", exec(db, "BEGIN")==SQLITE_OK);
+  check("atomicauth: insert deny-commit",
+        exec(db, "INSERT INTO t VALUES(4,'d')")==SQLITE_OK);
+  sqlite3_set_authorizer(db, authDenyCommitTxn, 0);
+  rc = exec(db, "SELECT dolt_commit('-Am','blocked')");
+  check("atomicauth: deny-commit fails with SQLITE_AUTH", rc==SQLITE_AUTH);
+  sqlite3_set_authorizer(db, 0, 0);
+  check("atomicauth: no leaked doltlite_command savepoint",
+        exec(db, "RELEASE doltlite_command")!=SQLITE_OK);
+  check("atomicauth: rollback after denied commit",
+        exec(db, "ROLLBACK")==SQLITE_OK);
+
   /* Joined atomic command inside SAVEPOINT: exercises RELEASE SAVEPOINT seal. */
   check("atomicauth: savepoint", exec(db, "SAVEPOINT sp1")==SQLITE_OK);
   check("atomicauth: insert sp", exec(db, "INSERT INTO t VALUES(3,'c')")==SQLITE_OK);
-  sqlite3_set_authorizer(db, authDenyTxnAndMaster, 0);
+  sqlite3_set_authorizer(db, authDenyInternalTxnPlumbing, 0);
   check("atomicauth: dolt_commit inside SAVEPOINT",
         exec(db, "SELECT dolt_commit('-Am','c3')")==SQLITE_OK);
   sqlite3_set_authorizer(db, 0, 0);
 
-  /* sqlite3_serialize updates schema hashes via sqlite_master under shield. */
-  check("atomicauth: alter table", exec(db, "CREATE TABLE t2(a INT PRIMARY KEY)")==SQLITE_OK);
+  /* sqlite3_serialize inside an active write txn flushes schema hashes via
+  ** sqlite_master under doltliteSerializeDb's auth shield. */
+  check("atomicauth: begin serialize", exec(db, "BEGIN")==SQLITE_OK);
+  check("atomicauth: create table in txn",
+        exec(db, "CREATE TABLE t2(a INT PRIMARY KEY)")==SQLITE_OK);
   sqlite3_set_authorizer(db, authDenyMaster, 0);
   {
     sqlite3_int64 sz = 0;
     unsigned char *pBuf = sqlite3_serialize(db, "main", &sz, 0);
-    check("atomicauth: sqlite3_serialize under deny-master",
+    check("atomicauth: sqlite3_serialize under deny-master in write txn",
           pBuf!=0 && sz>0);
     sqlite3_free(pBuf);
   }
   sqlite3_set_authorizer(db, 0, 0);
+  check("atomicauth: rollback serialize txn", exec(db, "ROLLBACK")==SQLITE_OK);
   sqlite3_close(db);
   remove(zPath);
 }

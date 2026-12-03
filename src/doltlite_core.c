@@ -513,7 +513,6 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
   sqlite3_stmt *pStmt = 0;
   char *zSql = 0;
   const char *zSchema = 0;
-  DoltliteAuthShield shield;
   int i;
   int rc;
   int rc2;
@@ -535,12 +534,10 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
       "WHERE type IN ('table','index') AND sql IS NOT NULL AND rootpage>0",
       zSchema);
   if( !zSql ) return SQLITE_NOMEM;
-  doltliteAuthShieldEnter(db, &shield);
   rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ){
     sqlite3_finalize(pStmt);
-    doltliteAuthShieldLeave(&shield);
     return rc;
   }
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
@@ -587,7 +584,6 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
   }
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   rc2 = sqlite3_finalize(pStmt);
-  doltliteAuthShieldLeave(&shield);
   if( rc==SQLITE_OK ) rc = rc2;
   return rc;
 }
@@ -933,11 +929,13 @@ int doltliteSerializeDb(sqlite3 *db, Btree *pBt,
   u8 *catData = 0;
   int nCatData = 0;
   int rc;
-  UNUSED_PARAMETER(db);
   if( pBt && sqlite3BtreeIsDoltliteFormat(pBt)
    && pBt->inTrans==TRANS_WRITE && !pBt->isDetached
    && sqlite3BtreeHasPendingChanges(pBt) ){
+    DoltliteAuthShield shield;
+    if( db ) doltliteAuthShieldEnter(db, &shield);
     rc = doltliteFlushAndSerializeBtreeCatalog(pBt, &catData, &nCatData);
+    if( db ) doltliteAuthShieldLeave(&shield);
     if( rc!=SQLITE_OK ){
       sqlite3_free(catData);
       return rc;
