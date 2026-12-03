@@ -575,4 +575,262 @@ foreach {order d1 d2} {
   } {1 10 c1 2 20 c2 3 30 c3 4 40 c4 1 0 0 0 ok 1}
 }
 
+# Regression #6182: one-sided table changes against a virtual merge base
+# (oursChanged==0 or theirsChanged==0) must still run pVbCheck conflict
+# detection instead of silently taking the changed branch's root.
+foreach {case_name init_sql b1_sql b2_sql m1_sql m2_sql fwd_conf rev_conf} {
+  addadd
+    {}
+    {INSERT INTO t VALUES(1,20)}
+    {INSERT INTO t VALUES(1,30)}
+    {DELETE FROM t WHERE id=1}
+    {UPDATE t SET a=20 WHERE id=1}
+    {{} {} {} {} 1 20}
+    {{} {} 1 20 {} {}}
+  modmod
+    {INSERT INTO t VALUES(1,10)}
+    {UPDATE t SET a=20 WHERE id=1}
+    {UPDATE t SET a=30 WHERE id=1}
+    {UPDATE t SET a=10 WHERE id=1}
+    {UPDATE t SET a=20 WHERE id=1}
+    {1 10 1 10 1 20}
+    {1 10 1 20 1 10}
+} {
+  foreach {dir target want_conf} [list forward side $fwd_conf reverse main $rev_conf] {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+      CREATE INDEX ia ON t(a);
+    }
+    if {$init_sql ne ""} { execsql $init_sql }
+    execsql {
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('side');
+    }
+    execsql $b1_sql
+    execsql {
+      SELECT dolt_commit('-am','b1');
+      SELECT dolt_tag('b1');
+      SELECT dolt_checkout('side');
+    }
+    execsql $b2_sql
+    execsql {
+      SELECT dolt_commit('-am','b2');
+      SELECT dolt_checkout('main');
+      BEGIN;
+    }
+    catchsql {SELECT dolt_merge('side','--no-ff','-m','m1')}
+    execsql {SELECT dolt_conflicts_resolve('--ours','t')}
+    execsql $m1_sql
+    execsql {
+      SELECT dolt_commit('-am','m1');
+      COMMIT;
+      SELECT dolt_checkout('side');
+      BEGIN;
+    }
+    catchsql {SELECT dolt_merge('b1','--no-ff','-m','m2')}
+    execsql {SELECT dolt_conflicts_resolve('--ours','t')}
+    execsql $m2_sql
+    execsql {
+      SELECT dolt_commit('-am','m2');
+      COMMIT;
+    }
+    if {$dir eq "forward"} {
+      execsql {SELECT dolt_checkout('main')}
+    }
+    execsql BEGIN
+    do_test virtual-base-one-sided-$case_name-$dir {
+      set rc [lindex [catchsql "SELECT dolt_merge('$target')"] 0]
+      set n [db one {SELECT count(*) FROM dolt_conflicts}]
+      set row [execsql {
+        SELECT base_id, base_a, our_id, our_a, their_id, their_a
+          FROM dolt_conflicts_t;
+      }]
+      set ic [db one {PRAGMA integrity_check}]
+      list $rc $n $row $ic
+    } [list 1 1 $want_conf ok]
+    execsql ROLLBACK
+  }
+}
+
+# Regression #6182: one-sided schema change on a table with virtual-base
+# conflict markers must still bind pVbCheck and refuse the merge.
+foreach dir {ours theirs} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+    INSERT INTO t VALUES(1,10);
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('side');
+    UPDATE t SET a=20 WHERE id=1;
+    SELECT dolt_commit('-am','b1');
+    SELECT dolt_tag('b1');
+    SELECT dolt_checkout('side');
+    UPDATE t SET a=30 WHERE id=1;
+    SELECT dolt_commit('-am','b2');
+    SELECT dolt_checkout('main');
+    BEGIN;
+  }
+  catchsql {SELECT dolt_merge('side','--no-ff','-m','m1')}
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours','t');
+    UPDATE t SET a=10 WHERE id=1;
+    SELECT dolt_commit('-am','m1');
+    COMMIT;
+    SELECT dolt_checkout('side');
+    BEGIN;
+  }
+  catchsql {SELECT dolt_merge('b1','--no-ff','-m','m2')}
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours','t');
+    UPDATE t SET a=10 WHERE id=1;
+    SELECT dolt_commit('-am','m2');
+    COMMIT;
+  }
+  if {$dir eq "ours"} {
+    execsql {
+      SELECT dolt_checkout('main');
+      ALTER TABLE t ADD COLUMN extra INT;
+      SELECT dolt_commit('-am','m1-schema');
+    }
+  } else {
+    execsql {
+      ALTER TABLE t ADD COLUMN extra INT;
+      SELECT dolt_commit('-am','m2-schema');
+      SELECT dolt_checkout('main');
+    }
+  }
+  do_catchsql_test virtual-base-one-sided-schema-$dir {
+    SELECT dolt_merge('side');
+  } {1 {cannot merge: common ancestors conflict while building virtual merge base}}
+}
+
+# Regression #6186: WITHOUT ROWID rows with all-NULL non-PK columns (nVal==0)
+# upgraded to conflicts via pVbCheck must decode their clustered PK so
+# dolt_conflicts_<tbl> shows the PK instead of all-NULLs, and non-conflicting
+# key-only rows written under pVbCheck remain canonical.
+foreach {tag ddl ins_null ins_v1 ins_v2 pk_where sel_cols want_add_fwd want_add_rev want_mod_fwd} {
+  single
+    {CREATE TABLE t(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID}
+    {('k1', NULL)} {('k1', 10)} {('k1', 20)} {k='k1'}
+    {base_k, base_v, our_k, our_v, their_k, their_v}
+    {{} {} {} {} k1 {}}
+    {{} {} k1 {} {} {}}
+    {k1 {} k1 {} k1 10}
+  composite
+    {CREATE TABLE t(k1 TEXT, k2 INT, v INT, PRIMARY KEY(k1, k2)) WITHOUT ROWID}
+    {('k1', 7, NULL)} {('k1', 7, 10)} {('k1', 7, 20)} {k1='k1' AND k2=7}
+    {base_k1, base_k2, base_v, our_k1, our_k2, our_v, their_k1, their_k2, their_v}
+    {{} {} {} {} {} {} k1 7 {}}
+    {{} {} {} k1 7 {} {} {} {}}
+    {k1 7 {} k1 7 {} k1 7 10}
+} {
+  # One-sided ADD (RIGHT_ADD / LEFT_ADD) where the surviving row has v=NULL.
+  foreach {dir target want} [list forward side $want_add_fwd reverse main $want_add_rev] {
+    reset_db
+    execsql $ddl
+    execsql {
+      SELECT dolt_commit('-Am','base');
+      SELECT dolt_branch('side');
+    }
+    execsql "INSERT INTO t VALUES $ins_null"
+    execsql {
+      SELECT dolt_commit('-am','b1');
+      SELECT dolt_tag('b1');
+      SELECT dolt_checkout('side');
+    }
+    execsql "INSERT INTO t VALUES $ins_v2"
+    execsql {
+      SELECT dolt_commit('-am','b2');
+      SELECT dolt_checkout('main');
+      BEGIN;
+    }
+    catchsql {SELECT dolt_merge('side','--no-ff','-m','m1')}
+    execsql "SELECT dolt_conflicts_resolve('--ours','t'); DELETE FROM t WHERE $pk_where"
+    execsql {
+      SELECT dolt_commit('-am','m1');
+      COMMIT;
+      SELECT dolt_checkout('side');
+      BEGIN;
+    }
+    catchsql {SELECT dolt_merge('b1','--no-ff','-m','m2')}
+    execsql {
+      SELECT dolt_conflicts_resolve('--theirs','t');
+      SELECT dolt_commit('-am','m2');
+      COMMIT;
+    }
+    if {$dir eq "forward"} {
+      execsql {SELECT dolt_checkout('main')}
+    }
+    execsql BEGIN
+    do_test virtual-base-without-rowid-add-$tag-$dir {
+      set rc [lindex [catchsql "SELECT dolt_merge('$target')"] 0]
+      set row [execsql "SELECT $sel_cols FROM dolt_conflicts_t"]
+      list $rc $row [db one {PRAGMA integrity_check}]
+    } [list 1 $want ok]
+    execsql ROLLBACK
+  }
+
+  # One-sided MODIFY (RIGHT_MODIFY) where base/ours have v=NULL (nVal==0)
+  # plus a non-conflicting RIGHT_ADD of another key-only row staying canonical.
+  reset_db
+  execsql $ddl
+  execsql "INSERT INTO t VALUES $ins_null"
+  execsql {
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('side');
+  }
+  execsql "UPDATE t SET v=10 WHERE $pk_where"
+  execsql {
+    SELECT dolt_commit('-am','b1');
+    SELECT dolt_tag('b1');
+    SELECT dolt_checkout('side');
+  }
+  execsql "UPDATE t SET v=20 WHERE $pk_where"
+  execsql {
+    SELECT dolt_commit('-am','b2');
+    SELECT dolt_checkout('main');
+    BEGIN;
+  }
+  catchsql {SELECT dolt_merge('side','--no-ff','-m','m1')}
+  execsql "SELECT dolt_conflicts_resolve('--ours','t'); UPDATE t SET v=NULL WHERE $pk_where"
+  execsql {
+    SELECT dolt_commit('-am','m1');
+    COMMIT;
+    SELECT dolt_checkout('side');
+    BEGIN;
+  }
+  catchsql {SELECT dolt_merge('b1','--no-ff','-m','m2')}
+  execsql {SELECT dolt_conflicts_resolve('--theirs','t')}
+  if {$tag eq "single"} {
+    execsql {INSERT INTO t VALUES('k2', NULL)}
+  } else {
+    execsql {INSERT INTO t VALUES('k2', 8, NULL)}
+  }
+  execsql {
+    SELECT dolt_commit('-am','m2');
+    COMMIT;
+    SELECT dolt_checkout('main');
+    BEGIN;
+  }
+  do_test virtual-base-without-rowid-mod-$tag {
+    set rc [lindex [catchsql {SELECT dolt_merge('side')}] 0]
+    set row [execsql "SELECT $sel_cols FROM dolt_conflicts_t"]
+    list $rc $row [db one {PRAGMA integrity_check}]
+  } [list 1 $want_mod_fwd ok]
+  do_test virtual-base-without-rowid-canonical-$tag {
+    execsql {
+      SELECT dolt_conflicts_resolve('--theirs','t');
+      COMMIT;
+      SELECT dolt_commit('-Am','resolved');
+    }
+    if {$tag eq "single"} {
+      execsql {UPDATE t SET v=9 WHERE k='k2'; UPDATE t SET v=NULL WHERE k='k2'}
+    } else {
+      execsql {UPDATE t SET v=9 WHERE k1='k2' AND k2=8; UPDATE t SET v=NULL WHERE k1='k2' AND k2=8}
+    }
+    list [db one {SELECT count(*) FROM dolt_status}] [db one {PRAGMA integrity_check}]
+  } {0 ok}
+}
+
 finish_test

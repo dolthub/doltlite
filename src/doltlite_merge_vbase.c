@@ -197,6 +197,11 @@ int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc
   return rc;
 }
 
+int doltliteVirtualBaseMergeChecks(sqlite3 *db, const char *zTable){
+  VirtualBaseMerge *pVb = (VirtualBaseMerge*)doltliteVirtualBaseMerge(db);
+  return pVb && mergeVbFindTable(pVb->pCheck, zTable)!=0;
+}
+
 int doltliteVirtualBaseMergeTouches(sqlite3 *db, const char *zTable){
   VirtualBaseMerge *pVb = (VirtualBaseMerge*)doltliteVirtualBaseMerge(db);
   if( !pVb ) return 0;
@@ -311,13 +316,11 @@ int mergeVbBind(
   return mergeVbTableSort(*ppCheck);
 }
 
-#endif
-
 /* A clustered row whose columns outside the key are all NULL is stored with
 ** no value, which the row merge would read as a missing row. Give each such
 ** side the record of its key for the changes the merge compares by cell. */
 int mergeWithKeyRecords(
-  sqlite3 *db, const char *zTable, int bDropPolicy,
+  sqlite3 *db, const char *zTable, int bDropPolicy, int bVbCheck,
   const ThreeWayChange *p, ThreeWayDiffCallback xChange, void *pCtx
 ){
   ThreeWayChange keyed;
@@ -331,7 +334,13 @@ int mergeWithKeyRecords(
                || p->type==THREE_WAY_CONFLICT_DM
                || (bDropPolicy && (p->type==THREE_WAY_LEFT_MODIFY
                                 || p->type==THREE_WAY_RIGHT_MODIFY
-                                || p->type==THREE_WAY_CONVERGENT));
+                                || p->type==THREE_WAY_CONVERGENT))
+               || (bVbCheck && (p->type==THREE_WAY_LEFT_ADD
+                             || p->type==THREE_WAY_LEFT_MODIFY
+                             || p->type==THREE_WAY_LEFT_DELETE
+                             || p->type==THREE_WAY_RIGHT_ADD
+                             || p->type==THREE_WAY_RIGHT_MODIFY
+                             || p->type==THREE_WAY_RIGHT_DELETE));
   if( !zTable || !bEmpty || !bCompared ) return xChange(pCtx, p);
   rc = doltliteRecordFromClusteredKey(db, zTable, p->pKey, p->nKey,
                                       &pRec, &nRec);
@@ -356,3 +365,5 @@ int mergeWithKeyRecords(
   sqlite3_free(pRec);
   return rc;
 }
+
+#endif
