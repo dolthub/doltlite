@@ -118,4 +118,30 @@ do_execsql_test 4.3 {
   SELECT count(*) FROM t_nc NOT INDEXED WHERE a = 'a'||char(0)||'b';
 } {2 2 2 2 2}
 
+# Regression #6339: an application-defined 1-arg aggregate named "count" must
+# receive its actual non-null argument values rather than having them replaced
+# with integer 1 by the builtin count(not-null) shortcut.
+ifcapable windowfunc {
+  proc custom_count_step {ctx x} {
+    if {$ctx eq ""} { set ctx 0 }
+    expr {$ctx + $x}
+  }
+  proc custom_count_final {ctx} {
+    if {$ctx eq ""} { return 0 }
+    return $ctx
+  }
+  proc custom_count_inverse {ctx x} {
+    expr {$ctx - $x}
+  }
+  sqlite3_create_window_function db count \
+      custom_count_step custom_count_final custom_count_final custom_count_inverse
+
+  do_execsql_test 5.0 {
+    CREATE TABLE t_udf_cnt(a INTEGER NOT NULL);
+    INSERT INTO t_udf_cnt VALUES(10),(20),(30);
+    SELECT count(a) FROM t_udf_cnt;
+    SELECT count(10) FROM t_udf_cnt;
+  } {60 30}
+}
+
 finish_test

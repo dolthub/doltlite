@@ -3657,6 +3657,11 @@ static int xferOptimization(
 #endif
   iDbSrc = sqlite3SchemaToIndex(db, pSrc->pSchema);
 #if defined(DOLTLITE_PROLLY)
+  /* Direct writes into sqlite_sequence must run the row-by-row path so
+  ** OP_DoltliteSeqSet synchronizes the shared chunk-store sequence counter. */
+  if( sqlite3DoltliteSeqTableDb(pParse, pDest)>=0 ){
+    return 0;
+  }
   /* The xfer optimization copies raw btree cells (OP_RowCell + a preformatted
   ** OP_Insert), which is only valid when the source and destination tables
   ** share a storage backend. In doltlite the temp database is not a prolly
@@ -3734,7 +3739,13 @@ static int xferOptimization(
       }
       autoIncStep(pParse, regAutoinc, regRowid);
     }else if( pDest->pIndex==0 && !(db->mDbFlags & DBFLAG_VacuumInto) ){
+#ifdef DOLTLITE_PROLLY
+      addr1 = sqlite3VdbeAddOp3(v, OP_NewRowid, iDest, regRowid, regAutoinc);
+      markSharedSeqNewRowid(pParse, pDest);
+      autoIncStep(pParse, regAutoinc, regRowid);
+#else
       addr1 = sqlite3VdbeAddOp2(v, OP_NewRowid, iDest, regRowid);
+#endif
     }else{
       addr1 = sqlite3VdbeAddOp2(v, OP_Rowid, iSrc, regRowid);
       assert( (pDest->tabFlags & TF_Autoincrement)==0 );

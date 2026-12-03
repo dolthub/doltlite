@@ -1926,4 +1926,159 @@ foreach {case tbl_name} {
   } {1 {foreign key on table `uses_missing` requires the referenced table `nowhere`}}
 }
 
+# Regression #6334: CREATE INDEX on a nonlocal alias whose name is an unquoted
+# non-reserved SQLite keyword (plan, key, action, view, query, etc.) must
+# rewrite ON <alias> to ON "<resolved>" in the target sqlite_schema.
+nl_reset
+do_execsql_test nonlocal-keyword-alias-index {
+  INSERT INTO dolt_nonlocal_tables VALUES
+    ('plan',   'main', 'users', 'immediate'),
+    ('key',    'main', 'users', 'immediate'),
+    ('query',  'main', 'users', 'immediate'),
+    ('action', '',     'notes', 'immediate');
+  CREATE INDEX idx_plan ON plan(name);
+  CREATE INDEX idx_key ON key(name);
+  CREATE INDEX idx_query ON query(name);
+  CREATE INDEX idx_action ON action(body);
+  SELECT sql FROM sqlite_master WHERE name='idx_action';
+} {{CREATE INDEX idx_action ON "notes"(body)}}
+do_test nonlocal-keyword-alias-index-target {
+  nl_disk main {
+    SELECT name, sql FROM sqlite_master
+     WHERE name IN ('idx_plan','idx_key','idx_query') ORDER BY name;
+    PRAGMA integrity_check;
+  }
+} {idx_key {CREATE INDEX idx_key ON "users"(name)} idx_plan {CREATE INDEX idx_plan ON "users"(name)} idx_query {CREATE INDEX idx_query ON "users"(name)} ok}
+
+# Regression #6335: REINDEX <nonlocal_index> must set iReDb to the nonlocal
+# schema so it rebuilds writable branch indexes and returns SQLITE_READONLY on
+# read-only refs (tags/commits) rather than being a silent no-op.
+nl_reset
+do_test nonlocal-reindex-readonly-and-writable {
+  db eval {
+    SELECT dolt_checkout('main');
+    CREATE INDEX users_name_i ON users(name);
+    SELECT dolt_commit('-Am', 'idx');
+    SELECT dolt_tag('v_idx');
+    SELECT dolt_checkout('other');
+    INSERT INTO dolt_nonlocal_tables VALUES('ro_users', 'v_idx', 'users', 'immediate');
+  }
+  # On read-only tag target, REINDEX must fail with readonly error.
+  set ro_res [catchsql {REINDEX users_name_i}]
+  # Switch rule to writable main branch and verify REINDEX actually runs on it.
+  db eval {
+    UPDATE dolt_nonlocal_tables SET target_ref='main' WHERE table_name='ro_users';
+  }
+  set ops {}
+  db eval {EXPLAIN REINDEX users_name_i} row {lappend ops $row(opcode)}
+  set has_rebuild [expr {[lsearch -exact $ops IdxInsert]>=0}]
+  set rw_res [catchsql {REINDEX users_name_i}]
+  list $ro_res $has_rebuild $rw_res
+} {{1 {attempt to write a readonly database}} 1 {0 {}}}
+
+# Regression #6336: sqlite3LockAndPrepare must re-enter the retry loop when
+# doltliteNonlocalSync attaches schemas so SQLITE_ERROR_RETRY (e.g. a covering
+# index with an unknown collation on an attached stock table) is retried cleanly
+# instead of returning SQLITE_ERROR_RETRY (513) or tripping assert.
+nl_reset
+do_test nonlocal-prepare-retry-after-sync {
+  forcedelete test_aux.db
+  sqlite3 auxdb "file:test_aux.db?doltlite_engine=sqlite" -uri 1
+  proc my_custom_coll {a b} { string compare $a $b }
+  auxdb collate my_custom_coll my_custom_coll
+  auxdb eval {
+    CREATE TABLE aux_t(a INT, b INT, c INT, name TEXT);
+    CREATE INDEX aux_coll_idx ON aux_t(name COLLATE my_custom_coll);
+    INSERT INTO aux_t VALUES(1, 2, 3, 'base');
+  }
+  auxdb close
+  # Attach aux_t on db (which does NOT have my_custom_coll registered) before
+  # any dolt_nonlocal_tables rule exists.
+  db eval {ATTACH 'test_aux.db' AS aux}
+  # Peer adds a nonlocal rule on branch 'other'.
+  sqlite3 peer [file normalize test.db]/other
+  peer eval {INSERT INTO dolt_nonlocal_tables VALUES('nl_coll', 'main', 'users', 'immediate')}
+  peer close
+  # First compile loads the new rules table and fails on nl_coll; post-loop
+  # doltliteNonlocalSync attaches main and recompiles; recompile chooses the
+  # covering index aux_coll_idx, hits SQLITE_ERROR_RETRY, and must retry.
+  set res [catchsql {
+    SELECT nc.id, aux_t.name
+      FROM nl_coll AS nc JOIN aux_t ON aux_t.name = nc.name
+  }]
+  db eval {DETACH aux}
+  forcedelete test_aux.db
+  set res
+} {0 {1 base}}
+
+# Regression #6337: DROP TRIGGER on a nonlocal table must still invoke
+# sqlite3AuthCheck (SQLITE_DROP_TRIGGER / SQLITE_DROP_TEMP_TRIGGER and
+# SQLITE_DELETE on sqlite_schema / sqlite_temp_schema) even when
+# tableOfTrigger returns NULL.
+nl_reset
+do_test nonlocal-drop-trigger-authorizer {
+  db eval {
+    INSERT INTO dolt_nonlocal_tables VALUES('nl', 'main', 'users', 'immediate');
+    CREATE TRIGGER nl_auth_tr AFTER INSERT ON nl BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER nl_temp_auth_tr AFTER INSERT ON nl BEGIN SELECT 1; END;
+  }
+  set ::auth_log {}
+  set ::deny_code ""
+  proc nl_auth {code arg1 arg2 arg3 arg4} {
+    if {$code in {SQLITE_DROP_TRIGGER SQLITE_DROP_TEMP_TRIGGER SQLITE_DELETE}} {
+      lappend ::auth_log [list $code $arg1 $arg2 $arg3]
+    }
+    if {$code eq $::deny_code} {
+      return SQLITE_DENY
+    }
+    return SQLITE_OK
+  }
+  db authorizer nl_auth
+
+  set ::deny_code SQLITE_DROP_TRIGGER
+  set r1 [catchsql {DROP TRIGGER nl_auth_tr}]
+
+  set ::deny_code SQLITE_DROP_TEMP_TRIGGER
+  set r2 [catchsql {DROP TRIGGER nl_temp_auth_tr}]
+
+  set ::deny_code SQLITE_DELETE
+  set r3 [catchsql {DROP TRIGGER nl_auth_tr}]
+
+  set ::deny_code ""
+  set r4 [catchsql {DROP TRIGGER nl_auth_tr}]
+  set r5 [catchsql {DROP TRIGGER nl_temp_auth_tr}]
+  db authorizer {}
+
+  set remaining [db eval {
+    SELECT count(*) FROM sqlite_master WHERE name='nl_auth_tr'
+    UNION ALL
+    SELECT count(*) FROM sqlite_temp_master WHERE name='nl_temp_auth_tr'
+  }]
+  list $r1 $r2 $r3 $r4 $r5 $remaining \
+       [expr {[lsearch -exact $::auth_log {SQLITE_DROP_TRIGGER nl_auth_tr nl main}]>=0}] \
+       [expr {[lsearch -exact $::auth_log {SQLITE_DROP_TEMP_TRIGGER nl_temp_auth_tr nl temp}]>=0}]
+} {{1 {not authorized}} {1 {not authorized}} {1 {not authorized}} {0 {}} {0 {}} {0 0} 1 1}
+
+# Regression #6338: ALTER TABLE ... RENAME TO <nonlocal_name> must be blocked
+# by doltliteNonlocalBlocksCreate just like CREATE TABLE <nonlocal_name>.
+nl_reset
+do_execsql_test nonlocal-rename-to-nonlocal-setup {
+  INSERT INTO dolt_nonlocal_tables VALUES
+    ('shared_t', 'main', 'users', 'immediate'),
+    ('glob_*',   'main', '',      'immediate');
+  CREATE TABLE tmp_t(id INTEGER PRIMARY KEY);
+  CREATE TEMP TABLE temp_src(id INTEGER PRIMARY KEY);
+} {}
+do_catchsql_test nonlocal-rename-to-exact-refused {
+  ALTER TABLE tmp_t RENAME TO shared_t;
+} {1 {Cannot create table name shared_t because it matches a name present in dolt_nonlocal_tables.}}
+do_catchsql_test nonlocal-rename-to-wildcard-refused {
+  ALTER TABLE tmp_t RENAME TO glob_abc;
+} {1 {Cannot create table name glob_abc because it matches a name present in dolt_nonlocal_tables.}}
+do_execsql_test nonlocal-rename-to-temp-allowed {
+  ALTER TABLE temp.temp_src RENAME TO shared_t;
+  SELECT name FROM sqlite_master WHERE type='table' AND name IN ('tmp_t','shared_t','glob_abc');
+  SELECT name FROM sqlite_temp_master WHERE type='table' AND name='shared_t';
+} {tmp_t shared_t}
+
 finish_test

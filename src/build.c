@@ -3423,6 +3423,10 @@ void sqlite3EndTable(
       int addrInsLoop;    /* Top of the loop for inserting rows */
       Table *pSelTab;     /* A table that describes the SELECT results */
       int iCsr;           /* Write cursor on the new table */
+#ifdef DOLTLITE_PROLLY
+      int regSeqName = 0; /* Table name register for shared rowid sequence */
+      int regSeqCtr = 0;  /* Max rowid register for shared rowid sequence */
+#endif
 
       if( IN_SPECIAL_PARSE ){
         pParse->rc = SQLITE_ERROR;
@@ -3433,6 +3437,15 @@ void sqlite3EndTable(
       regYield = ++pParse->nMem;
       regRec = ++pParse->nMem;
       regRowid = ++pParse->nMem;
+#ifdef DOLTLITE_PROLLY
+      if( iDb!=1 && db->aDb[iDb].pBt && !sqlite3BtreeUsesOrig(db->aDb[iDb].pBt)
+       && sqlite3StrNICmp(p->zName, "sqlite_", 7)!=0
+       && (db->mDbFlags & DBFLAG_Vacuum)==0
+      ){
+        regSeqName = ++pParse->nMem;
+        regSeqCtr = ++pParse->nMem;
+      }
+#endif
       sqlite3MayAbort(pParse);
       assert( pParse->isCreate );
       sqlite3VdbeAddOp3(v, OP_OpenWrite, iCsr, pParse->u1.cr.regRoot, iDb);
@@ -3453,14 +3466,36 @@ void sqlite3EndTable(
       if( pParse->nErr ) return;
       sqlite3VdbeEndCoroutine(v, regYield);
       sqlite3VdbeJumpHere(v, addrTop - 1);
+#ifdef DOLTLITE_PROLLY
+      if( regSeqCtr ){
+        sqlite3VdbeLoadString(v, regSeqName, p->zName);
+        sqlite3VdbeAddOp2(v, OP_Integer, 0, regSeqCtr);
+        sqlite3VdbeAddOp3(v, OP_DoltliteSeqMax, regSeqCtr, regSeqName, iDb);
+      }
+#endif
       addrInsLoop = sqlite3VdbeAddOp1(v, OP_Yield, dest.iSDParm);
       VdbeCoverage(v);
       sqlite3VdbeAddOp3(v, OP_MakeRecord, dest.iSdst, dest.nSdst, regRec);
       sqlite3TableAffinity(v, p, 0);
+#ifdef DOLTLITE_PROLLY
+      if( regSeqCtr ){
+        sqlite3VdbeAddOp3(v, OP_NewRowid, iCsr, regRowid, regSeqCtr);
+        sqlite3VdbeChangeP5(v, 1);
+        sqlite3VdbeAddOp2(v, OP_MemMax, regSeqCtr, regRowid);
+      }else{
+        sqlite3VdbeAddOp2(v, OP_NewRowid, iCsr, regRowid);
+      }
+#else
       sqlite3VdbeAddOp2(v, OP_NewRowid, iCsr, regRowid);
+#endif
       sqlite3VdbeAddOp3(v, OP_Insert, iCsr, regRec, regRowid);
       sqlite3VdbeGoto(v, addrInsLoop);
       sqlite3VdbeJumpHere(v, addrInsLoop);
+#ifdef DOLTLITE_PROLLY
+      if( regSeqCtr ){
+        sqlite3VdbeAddOp3(v, OP_DoltliteSeqBump, regSeqCtr, regSeqName, iDb);
+      }
+#endif
       sqlite3VdbeAddOp1(v, OP_Close, iCsr);
     }
 
@@ -4586,6 +4621,24 @@ int sqlite3HasExplicitNulls(Parse *pParse, ExprList *pList){
 }
 
 #ifdef DOLTLITE_PROLLY
+/* Return true if eTok can appear as an identifier (schema or table name)
+** in the ON clause of a CREATE INDEX statement, including non-reserved
+** SQLite keywords that fall back to TK_ID in the grammar. */
+static int doltliteIsIndexTargetToken(int eTok){
+  if( eTok==TK_ID || eTok==TK_STRING || eTok==TK_INDEXED || eTok==TK_JOIN_KW ){
+    return 1;
+  }
+#ifndef SQLITE_OMIT_WINDOWFUNC
+  if( eTok==TK_WINDOW || eTok==TK_OVER || eTok==TK_FILTER ){
+    return 1;
+  }
+  if( eTok>=TK_WINDOW ) return 0;
+#else
+  if( eTok>=TK_SPACE ) return 0;
+#endif
+  return eTok>0 && sqlite3ParserFallback(eTok)==TK_ID;
+}
+
 /* Stored CREATE INDEX text is parsed again with redirects off. An alias
 ** in that text names no table on the target, so record the resolved name. */
 static char *doltliteIndexOnResolved(
@@ -4614,7 +4667,7 @@ static char *doltliteIndexOnResolved(
       i += nTok;
       continue;
     }
-    if( eTok!=TK_ID ) break;
+    if( !doltliteIsIndexTargetToken(eTok) ) break;
     iStart = i;
     i += nTok;
     iEnd = i;
@@ -4640,7 +4693,7 @@ static char *doltliteIndexOnResolved(
       }
       break;
     }
-    if( eTok==TK_ID ){
+    if( doltliteIsIndexTargetToken(eTok) ){
       i += nTok;
       iEnd = i;
       bQual = 1;
@@ -6416,6 +6469,7 @@ void sqlite3Reindex(Parse *pParse, Token *pName1, Token *pName2){
 #ifdef DOLTLITE_PROLLY
     if( zColl==0 && pReIndex==0 && pReTab==0 && zDb==0
      && (pReIndex = doltliteNonlocalFindIndex(db, z))!=0 ){
+      iReDb = sqlite3SchemaToIndex(db, pReIndex->pSchema);
       bMatch = 1;
     }
 #endif

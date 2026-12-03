@@ -7585,6 +7585,7 @@ static void updateAccumulator(
       regDistinct = regAgg;
 #ifdef DOLTLITE_PROLLY
       if( nArg==1
+       && (pF->pFunc->funcFlags & SQLITE_FUNC_BUILTIN)!=0
        && sqlite3StrICmp(pF->pFunc->zName, "count")==0
        && pF->iDistinct<0
        && 0==aggregateArgCanBeNull(pList->a[0].pExpr)

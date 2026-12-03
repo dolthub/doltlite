@@ -187,6 +187,12 @@ void sqlite3AlterRenameTable(
         "table names beginning with dolt_ are reserved for internal use");
     goto exit_rename_table;
   }
+  if( iDb==0 && pParse->nested==0 && !db->init.busy
+   && doltliteNonlocalBlocksCreate(db, zName) ){
+    sqlite3ErrorMsg(pParse, "Cannot create table name %s because it "
+        "matches a name present in dolt_nonlocal_tables.", zName);
+    goto exit_rename_table;
+  }
 #endif
 
 #ifndef SQLITE_OMIT_VIEW

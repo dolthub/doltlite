@@ -853,6 +853,19 @@ void sqlite3DropTriggerPtr(Parse *pParse, Trigger *pTrigger){
   assert( (pTable && pTable->pSchema==pTrigger->pSchema) || iDb==1 );
 #endif
 #ifndef SQLITE_OMIT_AUTHORIZATION
+#ifdef DOLTLITE_PROLLY
+  if( pTable || iDb!=1 || doltliteNonlocalMatches(db, pTrigger->table) ){
+    int code = SQLITE_DROP_TRIGGER;
+    const char *zDb = db->aDb[iDb].zDbSName;
+    const char *zTab = SCHEMA_TABLE(iDb);
+    const char *zTrgTab = pTable ? pTable->zName : pTrigger->table;
+    if( iDb==1 ) code = SQLITE_DROP_TEMP_TRIGGER;
+    if( sqlite3AuthCheck(pParse, code, pTrigger->zName, zTrgTab, zDb) ||
+      sqlite3AuthCheck(pParse, SQLITE_DELETE, zTab, 0, zDb) ){
+      return;
+    }
+  }
+#else
   if( pTable ){
     int code = SQLITE_DROP_TRIGGER;
     const char *zDb = db->aDb[iDb].zDbSName;
@@ -863,6 +876,7 @@ void sqlite3DropTriggerPtr(Parse *pParse, Trigger *pTrigger){
       return;
     }
   }
+#endif
 #endif
 
   /* Generate code to destroy the database record of the trigger.
