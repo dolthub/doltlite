@@ -1305,6 +1305,9 @@ static int mergeApplySchemaActionsInTxn(
   if( rc==SQLITE_OK ){
     rc = doltliteFlushCatalogToHash(db, pMergedCatHash);
   }
+  if( rc==SQLITE_OK ){
+    rc = doltliteRenameConflictTables(db, aSchemaActions, nSchemaActions);
+  }
   if( zErr ){
     *pzErr = sqlite3_mprintf(
         "cannot merge: schema change could not be applied: %s", zErr);

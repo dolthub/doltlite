@@ -189,22 +189,62 @@ static int loadAllConflicts(
   return rc;
 }
 
-int doltliteSessionHasSchemaConflicts(sqlite3 *db, int *pHas){
+int doltliteRenameConflictTables(
+  sqlite3 *db,
+  const SchemaMergeAction *aActions,
+  int nActions
+){
+  ChunkStore *cs;
+  ProllyHash hash, newHash;
   ConflictTableInfo *aTables = 0;
   int nTables = 0;
-  int i;
-  int rc = loadAllConflicts(db, doltliteGetChunkStore(db),
-                            &aTables, &nTables);
-  *pHas = 0;
-  if( rc!=SQLITE_OK ) return rc;
-  for(i=0; i<nTables; i++){
-    if( aTables[i].nConflicts==0 ){
-      *pHas = 1;
+  int hasRename = 0, bChanged = 0;
+  int i, k, rc;
+
+  for(i=0; i<nActions; i++){
+    if( aActions[i].zTableName && aActions[i].zRenameTable ){
+      hasRename = 1;
       break;
     }
   }
+  if( !hasRename ) return SQLITE_OK;
+
+  rc = doltliteGetSessionConflictsCatalog(db, &hash);
+  if( rc!=SQLITE_OK || prollyHashIsEmpty(&hash) ) return rc;
+
+  cs = doltliteGetChunkStore(db);
+  if( !cs ) return SQLITE_OK;
+  rc = loadAllConflicts(db, cs, &aTables, &nTables);
+  if( rc!=SQLITE_OK ) return rc;
+
+  for(k=0; rc==SQLITE_OK && k<nTables; k++){
+    const char *zCur = aTables[k].zName;
+    if( aTables[k].nConflicts==0 || !zCur ) continue;
+    for(i=0; i<nActions; i++){
+      if( aActions[i].zTableName && aActions[i].zRenameTable
+       && sqlite3_stricmp(zCur, aActions[i].zTableName)==0 ){
+        zCur = aActions[i].zRenameTable;
+      }
+    }
+    if( zCur!=aTables[k].zName ){
+      char *zNew = sqlite3_mprintf("%s", zCur);
+      if( !zNew ){
+        rc = SQLITE_NOMEM;
+      }else{
+        sqlite3_free(aTables[k].zName);
+        aTables[k].zName = zNew;
+        bChanged = 1;
+      }
+    }
+  }
+  if( rc==SQLITE_OK && bChanged ){
+    rc = doltliteSerializeConflicts(cs, aTables, nTables, &newHash);
+    if( rc==SQLITE_OK ){
+      rc = doltliteSetSessionConflictsCatalog(db, &newHash);
+    }
+  }
   freeConflictTables(aTables, nTables);
-  return SQLITE_OK;
+  return rc;
 }
 
 int doltliteForEachConflict(
@@ -756,6 +796,16 @@ static int schemaConflictsLoadSides(
 #define CF_SCHEMA_OBJECT_VIEW    1
 #define CF_SCHEMA_OBJECT_TRIGGER 2
 
+static int schemaObjectHasThreeWayConflict(
+  const SchemaEntry *pBase,
+  const SchemaEntry *pOurs,
+  const SchemaEntry *pTheirs
+){
+  return !doltliteSchemaEntriesSame(pOurs, pTheirs)
+      && !doltliteSchemaEntriesSame(pBase, pOurs)
+      && !doltliteSchemaEntriesSame(pBase, pTheirs);
+}
+
 /* A view or trigger on every side that has the name. Such a conflict holds
 ** no rows; Dolt reports it under dolt_schemas. */
 static int schemaObjectConflictType(
@@ -767,6 +817,7 @@ static int schemaObjectConflictType(
   SchemaEntry *aSide[3];
   SchemaEntry *pTB, *pTO, *pTT;
   int k, eType = 0;
+  int nonTrigConflict;
   aSide[0] = findSchemaEntry(aBase, nBase, zName);
   aSide[1] = findSchemaEntry(aOurs, nOurs, zName);
   aSide[2] = findSchemaEntry(aTheirs, nTheirs, zName);
@@ -779,20 +830,68 @@ static int schemaObjectConflictType(
       break;
     }
   }
-  if( eType==CF_SCHEMA_OBJECT_VIEW ) return eType;
+  nonTrigConflict = schemaObjectHasThreeWayConflict(
+      aSide[0], aSide[1], aSide[2]);
+  if( eType==CF_SCHEMA_OBJECT_VIEW && nonTrigConflict ){
+    return CF_SCHEMA_OBJECT_VIEW;
+  }
   pTB = findSchemaEntryByType(aBase, nBase, "trigger", zName);
   pTO = findSchemaEntryByType(aOurs, nOurs, "trigger", zName);
   pTT = findSchemaEntryByType(aTheirs, nTheirs, "trigger", zName);
   if( pTB || pTO || pTT ){
     if( eType==0 ) return CF_SCHEMA_OBJECT_TRIGGER;
-    if( !doltliteSchemaEntriesSame(pTO, pTT)
-     && !doltliteSchemaEntriesSame(pTB, pTO)
-     && !doltliteSchemaEntriesSame(pTB, pTT)
-     && doltliteSchemaEntriesSame(aSide[1], aSide[2]) ){
+    if( schemaObjectHasThreeWayConflict(pTB, pTO, pTT)
+     && !nonTrigConflict ){
       return CF_SCHEMA_OBJECT_TRIGGER;
     }
   }
+  if( eType==CF_SCHEMA_OBJECT_VIEW && !pTB && !pTO && !pTT ){
+    return CF_SCHEMA_OBJECT_VIEW;
+  }
   return 0;
+}
+
+int doltliteSessionHasSchemaConflicts(sqlite3 *db, int *pHas){
+  ConflictTableInfo *aTables = 0;
+  int nTables = 0;
+  SchemaEntry *aBase = 0, *aOurs = 0, *aTheirs = 0;
+  int nBase = 0, nOurs = 0, nTheirs = 0;
+  int hasSides = 0, hasZero = 0;
+  int i, rc;
+
+  *pHas = 0;
+  rc = loadAllConflicts(db, doltliteGetChunkStore(db),
+                        &aTables, &nTables);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i<nTables; i++){
+    if( aTables[i].nConflicts==0 ){
+      hasZero = 1;
+      break;
+    }
+  }
+  if( !hasZero ){
+    freeConflictTables(aTables, nTables);
+    return SQLITE_OK;
+  }
+  rc = schemaConflictsLoadSides(db, &hasSides, &aBase, &nBase,
+                                &aOurs, &nOurs, &aTheirs, &nTheirs);
+  if( rc==SQLITE_OK ){
+    for(i=0; i<nTables; i++){
+      if( aTables[i].nConflicts!=0 ) continue;
+      if( hasSides && aTables[i].zName
+       && schemaObjectConflictType(aBase, nBase, aOurs, nOurs,
+                                   aTheirs, nTheirs, aTables[i].zName)!=0 ){
+        continue;
+      }
+      *pHas = 1;
+      break;
+    }
+  }
+  freeSchemaEntries(aBase, nBase);
+  freeSchemaEntries(aOurs, nOurs);
+  freeSchemaEntries(aTheirs, nTheirs);
+  freeConflictTables(aTables, nTables);
+  return rc;
 }
 
 /* Replace the view and trigger conflicts in a[] with one dolt_schemas entry
@@ -1262,7 +1361,39 @@ static sqlite3_module cfRowModule = {
 };
 
 int doltliteRegisterConflictTables(sqlite3 *db){
-  return doltliteForEachUserTable(db, "dolt_conflicts_", &cfRowModule);
+  ProllyHash hash;
+  ChunkStore *cs;
+  u8 *data = 0;
+  int nData = 0;
+  ConflictTableInfo *aTables = 0;
+  int nTables = 0, i, rc;
+
+  rc = doltliteForEachUserTable(db, "dolt_conflicts_", &cfRowModule);
+  if( rc!=SQLITE_OK ) return rc;
+  memset(&hash, 0, sizeof(hash));
+  doltliteGetSessionMergeState(db, 0, 0, &hash);
+  if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
+  cs = doltliteGetChunkStore(db);
+  if( !cs ) return SQLITE_OK;
+  rc = chunkStoreGet(cs, &hash, &data, &nData);
+  if( rc==SQLITE_OK ){
+    rc = deserializeAllConflicts(data, nData, &aTables, &nTables);
+  }
+  sqlite3_free(data);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; rc==SQLITE_OK && i<nTables; i++){
+    if( aTables[i].nConflicts>0 && aTables[i].zName ){
+      char *zMod = sqlite3_mprintf("dolt_conflicts_%s", aTables[i].zName);
+      if( !zMod ){
+        rc = SQLITE_NOMEM;
+      }else{
+        rc = doltliteCreateShieldedModule(db, zMod, &cfRowModule, 0);
+        sqlite3_free(zMod);
+      }
+    }
+  }
+  freeConflictTables(aTables, nTables);
+  return rc;
 }
 
 static int conflictsResolveTableExists(sqlite3 *db, const char *zTable, int *pExists){
@@ -1774,6 +1905,54 @@ static int conflictsCollectRebuildVtabs(
   return SQLITE_OK;
 }
 
+static int conflictsFindRenamedTheirTableSql(
+  sqlite3 *db,
+  const char *zTable,
+  char **pzSql
+){
+  SchemaEntry *aBase = 0, *aOurs = 0, *aTheirs = 0;
+  int nBase = 0, nOurs = 0, nTheirs = 0;
+  int hasSides = 0, i, nCand = 0, rc;
+  SchemaEntry *pOurT, *pMatch = 0;
+
+  *pzSql = 0;
+  rc = schemaConflictsLoadSides(db, &hasSides, &aBase, &nBase,
+                                &aOurs, &nOurs, &aTheirs, &nTheirs);
+  if( rc!=SQLITE_OK || !hasSides ) goto done;
+  pOurT = schemaTableEntry(aOurs, nOurs, zTable);
+  if( !pOurT || !pOurT->zSql || schemaTableEntry(aBase, nBase, zTable) ){
+    goto done;
+  }
+  for(i=0; i<nBase; i++){
+    SchemaEntry *pBaseT = &aBase[i];
+    SchemaEntry *pTheirT;
+    char *azProbe[2];
+    if( !pBaseT->zType || strcmp(pBaseT->zType, "table")!=0
+     || !pBaseT->zName || !pBaseT->zSql ){
+      continue;
+    }
+    if( schemaTableEntry(aOurs, nOurs, pBaseT->zName) ) continue;
+    pTheirT = schemaTableEntry(aTheirs, nTheirs, pBaseT->zName);
+    if( !pTheirT || !pTheirT->zSql ) continue;
+    azProbe[0] = pBaseT->zName;
+    azProbe[1] = pOurT->zName;
+    if( !mergeTextsEqualModuloRenames(pBaseT->zSql, pOurT->zSql, azProbe, 2) ){
+      continue;
+    }
+    pMatch = pTheirT;
+    nCand++;
+  }
+  if( nCand==1 && pMatch && pMatch->zSql ){
+    *pzSql = sqlite3_mprintf("%s", pMatch->zSql);
+    if( !*pzSql ) rc = SQLITE_NOMEM;
+  }
+done:
+  freeSchemaEntries(aBase, nBase);
+  freeSchemaEntries(aOurs, nOurs);
+  freeSchemaEntries(aTheirs, nTheirs);
+  return rc;
+}
+
 static int conflictsTheirColumnsDiffer(
   sqlite3 *db,
   ChunkStore *cs,
@@ -1783,6 +1962,8 @@ static int conflictsTheirColumnsDiffer(
   ProllyHash theirCat;
   SchemaEntry entry;
   ParsedColumn *aCols = 0;
+  char *zFallbackSql = 0;
+  const char *zSql = 0;
   int nCols = 0, found = 0, i, rc;
   Table *pTab;
 
@@ -1794,8 +1975,12 @@ static int conflictsTheirColumnsDiffer(
   memset(&entry, 0, sizeof(entry));
   rc = loadSchemaEntryFromCatalog(db, cs, doltliteGetCache(db), &theirCat,
                                   pTab->zName, &entry, &found);
-  if( rc==SQLITE_OK && found && entry.zSql ){
-    rc = parseColumns(entry.zSql, &aCols, &nCols);
+  if( rc==SQLITE_OK && !found ){
+    rc = conflictsFindRenamedTheirTableSql(db, pTab->zName, &zFallbackSql);
+  }
+  zSql = (found && entry.zSql) ? entry.zSql : zFallbackSql;
+  if( rc==SQLITE_OK && zSql ){
+    rc = parseColumns(zSql, &aCols, &nCols);
     if( rc==SQLITE_OK ){
       if( nCols!=pTab->nCol ){
         *pbDiffer = 1;
@@ -1810,6 +1995,7 @@ static int conflictsTheirColumnsDiffer(
     }
     freeColumns(aCols, nCols);
   }
+  sqlite3_free(zFallbackSql);
   clearSchemaEntry(&entry);
   return rc;
 }
@@ -1848,6 +2034,202 @@ static int conflictsAppendCheckTable(
   return SQLITE_OK;
 }
 
+static int conflictsAddFkCount(
+  ConflictsFkCount **pa,
+  int *pn,
+  char *zKey,
+  i64 delta
+){
+  ConflictsFkCount *aNew;
+  int j;
+  if( !zKey ) return SQLITE_NOMEM;
+  for(j=0; j<*pn; j++){
+    if( strcmp((*pa)[j].zKey, zKey)==0 ){
+      (*pa)[j].n += delta;
+      sqlite3_free(zKey);
+      return SQLITE_OK;
+    }
+  }
+  aNew = sqlite3_realloc64(*pa, sizeof(**pa)*(u64)(*pn + 1));
+  if( !aNew ){
+    sqlite3_free(zKey);
+    return SQLITE_NOMEM;
+  }
+  *pa = aNew;
+  (*pa)[*pn].zKey = zKey;
+  (*pa)[*pn].n = delta;
+  (*pn)++;
+  return SQLITE_OK;
+}
+
+static Index *conflictsFindFkParentIndex(
+  Table *pParent,
+  const int *aiParCol,
+  int nCol
+){
+  Index *pIdx;
+  int j, k;
+  for(pIdx = pParent->pIndex; pIdx; pIdx = pIdx->pNext){
+    if( !IsUniqueIndex(pIdx) || pIdx->nKeyCol!=nCol ) continue;
+    for(j=0; j<nCol; j++){
+      for(k=0; k<nCol; k++){
+        if( pIdx->aiColumn[k]==aiParCol[j] ) break;
+      }
+      if( k>=nCol ) break;
+    }
+    if( j>=nCol ) return pIdx;
+  }
+  return 0;
+}
+
+/* PRAGMA foreign_key_check reports NULL for rowid on WITHOUT ROWID tables, so
+** enumerate offending primary-key tuples directly to distinguish rows. */
+static int conflictsCollectWithoutRowidFkViolations(
+  sqlite3 *db,
+  Table *pChild,
+  i64 fkid,
+  ConflictsFkCount **pa,
+  int *pn,
+  int *pnFound
+){
+  FKey *pFk;
+  Index *pPk;
+  Table *pParent = 0;
+  Index *pParIdx = 0;
+  int *aiParCol = 0;
+  sqlite3_str *pStr = 0;
+  char *zSql = 0;
+  sqlite3_stmt *pStmt = 0;
+  i64 idx;
+  int j, rc = SQLITE_OK;
+
+  *pnFound = 0;
+  for(idx=0, pFk=pChild->u.tab.pFKey; pFk && idx<fkid; idx++, pFk=pFk->pNextFrom){}
+  if( !pFk || pFk->nCol<=0 ) return SQLITE_OK;
+  pPk = sqlite3PrimaryKeyIndex(pChild);
+  if( !pPk || pPk->nKeyCol<=0 ) return SQLITE_OK;
+
+  pStr = sqlite3_str_new(0);
+  if( !pStr ) return SQLITE_NOMEM;
+  sqlite3_str_appendall(pStr, "SELECT ");
+  for(j=0; j<pPk->nKeyCol; j++){
+    int iCol = pPk->aiColumn[j];
+    if( iCol<0 || iCol>=pChild->nCol ) goto wr_done;
+    sqlite3_str_appendf(pStr, "%squote(c.\"%w\")",
+                        j ? ", " : "", pChild->aCol[iCol].zCnName);
+  }
+  sqlite3_str_appendf(pStr, " FROM main.\"%w\" AS c WHERE ", pChild->zName);
+  for(j=0; j<pFk->nCol; j++){
+    int iFrom = pFk->aCol[j].iFrom;
+    if( iFrom<0 || iFrom>=pChild->nCol ) goto wr_done;
+    sqlite3_str_appendf(pStr, "%sc.\"%w\" IS NOT NULL",
+                        j ? " AND " : "", pChild->aCol[iFrom].zCnName);
+  }
+  pParent = doltliteFkParentTable(db, pFk->zTo, "main");
+  if( pParent && IsOrdinaryTable(pParent) ){
+    int iParDb = sqlite3SchemaToIndex(db, pParent->pSchema);
+    const char *zParDb = (iParDb>=0 && iParDb<db->nDb && db->aDb[iParDb].zDbSName)
+                         ? db->aDb[iParDb].zDbSName : "main";
+    Index *pParPk = sqlite3PrimaryKeyIndex(pParent);
+    aiParCol = sqlite3_malloc64(sizeof(int)*(u64)pFk->nCol);
+    if( !aiParCol ){ rc = SQLITE_NOMEM; goto wr_done; }
+    for(j=0; j<pFk->nCol; j++){
+      int iPar = -1;
+      if( pFk->aCol[j].zCol ){
+        int m;
+        for(m=0; m<pParent->nCol; m++){
+          if( sqlite3_stricmp(pParent->aCol[m].zCnName, pFk->aCol[j].zCol)==0 ){
+            iPar = m;
+            break;
+          }
+        }
+      }else if( pParent->iPKey>=0 && pFk->nCol==1 ){
+        iPar = pParent->iPKey;
+      }else if( pParPk && j<pParPk->nKeyCol ){
+        iPar = pParPk->aiColumn[j];
+      }
+      if( iPar<0 || iPar>=pParent->nCol ) goto wr_done;
+      aiParCol[j] = iPar;
+    }
+    pParIdx = conflictsFindFkParentIndex(pParent, aiParCol, pFk->nCol);
+    sqlite3_str_appendf(pStr,
+        " AND NOT EXISTS (SELECT 1 FROM \"%w\".\"%w\" AS p WHERE ",
+        zParDb, pParent->zName);
+    for(j=0; j<pFk->nCol; j++){
+      int iFrom = pFk->aCol[j].iFrom;
+      const char *zColl = 0;
+      if( pParIdx ){
+        int k;
+        for(k=0; k<pParIdx->nKeyCol; k++){
+          if( pParIdx->aiColumn[k]==aiParCol[j] ){
+            zColl = pParIdx->azColl[k];
+            break;
+          }
+        }
+      }
+      if( zColl && sqlite3_stricmp(zColl, "BINARY")!=0 ){
+        sqlite3_str_appendf(pStr, "%sp.\"%w\" COLLATE \"%w\" = c.\"%w\"",
+                            j ? " AND " : "",
+                            pParent->aCol[aiParCol[j]].zCnName,
+                            zColl,
+                            pChild->aCol[iFrom].zCnName);
+      }else{
+        sqlite3_str_appendf(pStr, "%sp.\"%w\" = c.\"%w\"",
+                            j ? " AND " : "",
+                            pParent->aCol[aiParCol[j]].zCnName,
+                            pChild->aCol[iFrom].zCnName);
+      }
+    }
+    sqlite3_str_appendall(pStr, ")");
+  }
+  rc = sqlite3_str_errcode(pStr);
+  zSql = sqlite3_str_finish(pStr);
+  pStr = 0;
+  if( rc!=SQLITE_OK || !zSql ){
+    if( rc==SQLITE_OK ) rc = SQLITE_NOMEM;
+    goto wr_done;
+  }
+  rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
+  if( rc!=SQLITE_OK ) goto wr_done;
+  while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+    sqlite3_str *pKey = sqlite3_str_new(0);
+    char *zKey;
+    if( !pKey ){ rc = SQLITE_NOMEM; break; }
+    sqlite3_str_appendf(pKey, "%s\x1fk", pChild->zName);
+    for(j=0; j<pPk->nKeyCol; j++){
+      const char *zVal = (const char*)sqlite3_column_text(pStmt, j);
+      int nVal = sqlite3_column_bytes(pStmt, j);
+      sqlite3_str_appendf(pKey, "%d:%.*s,", nVal, nVal, zVal ? zVal : "");
+    }
+    sqlite3_str_appendf(pKey, "\x1f%s\x1f%lld",
+                        pFk->zTo ? pFk->zTo : "", fkid);
+    rc = sqlite3_str_errcode(pKey);
+    zKey = sqlite3_str_finish(pKey);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(zKey);
+      break;
+    }
+    rc = conflictsAddFkCount(pa, pn, zKey, 1);
+    if( rc!=SQLITE_OK ) break;
+    (*pnFound)++;
+  }
+  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+  else if( rc==SQLITE_ROW ) rc = SQLITE_ERROR;
+wr_done:
+  sqlite3_finalize(pStmt);
+  sqlite3_free(zSql);
+  if( pStr ) sqlite3_free(sqlite3_str_finish(pStr));
+  sqlite3_free(aiParCol);
+  return rc;
+}
+
+typedef struct ConflictsNullFk ConflictsNullFk;
+struct ConflictsNullFk {
+  i64 fkid;
+  char *zParent;
+  i64 n;
+};
+
 static int conflictsCountFkViolations(
   sqlite3 *db,
   const char *zTable,
@@ -1877,6 +2259,8 @@ static int conflictsCountFkViolations(
   }
   for(i=0; rc==SQLITE_OK && i<nTables; i++){
     sqlite3_stmt *pStmt = 0;
+    ConflictsNullFk *aNullFk = 0;
+    int nNullFk = 0, m;
     char *zPragma = sqlite3_mprintf(
         "PRAGMA main.foreign_key_check(\"%w\")", azTables[i]);
     if( !zPragma ){ rc = SQLITE_NOMEM; break; }
@@ -1887,30 +2271,60 @@ static int conflictsCountFkViolations(
       const char *zT = (const char*)sqlite3_column_text(pStmt, 0);
       const char *zP = (const char*)sqlite3_column_text(pStmt, 2);
       i64 fkid = sqlite3_column_int64(pStmt, 3);
-      char *zKey = sqlite3_mprintf("%s\x1f%s\x1f%lld",
-                                   zT ? zT : "", zP ? zP : "", fkid);
-      int j, found = 0;
-      if( !zKey ){ rc = SQLITE_NOMEM; break; }
-      for(j=0; j<n; j++){
-        if( strcmp(a[j].zKey, zKey)==0 ){
-          a[j].n++;
-          sqlite3_free(zKey);
-          found = 1;
-          break;
+      if( sqlite3_column_type(pStmt, 1)!=SQLITE_NULL ){
+        i64 rowid = sqlite3_column_int64(pStmt, 1);
+        char *zKey = sqlite3_mprintf("%s\x1fr%lld\x1f%s\x1f%lld",
+                                     zT ? zT : "", rowid, zP ? zP : "", fkid);
+        rc = conflictsAddFkCount(&a, &n, zKey, 1);
+        if( rc!=SQLITE_OK ) break;
+      }else{
+        int found = 0;
+        for(m=0; m<nNullFk; m++){
+          if( aNullFk[m].fkid==fkid ){
+            aNullFk[m].n++;
+            found = 1;
+            break;
+          }
         }
-      }
-      if( !found ){
-        ConflictsFkCount *aNew = sqlite3_realloc64(a, sizeof(*a)*(u64)(n+1));
-        if( !aNew ){ sqlite3_free(zKey); rc = SQLITE_NOMEM; break; }
-        a = aNew;
-        a[n].zKey = zKey;
-        a[n].n = 1;
-        n++;
+        if( !found ){
+          ConflictsNullFk *aNew = sqlite3_realloc64(
+              aNullFk, sizeof(*aNew)*(u64)(nNullFk + 1));
+          char *zPCopy = aNew ? sqlite3_mprintf("%s", zP ? zP : "") : 0;
+          if( !aNew || !zPCopy ){
+            sqlite3_free(zPCopy);
+            if( aNew ) aNullFk = aNew;
+            rc = SQLITE_NOMEM;
+            break;
+          }
+          aNullFk = aNew;
+          aNullFk[nNullFk].fkid = fkid;
+          aNullFk[nNullFk].zParent = zPCopy;
+          aNullFk[nNullFk].n = 1;
+          nNullFk++;
+        }
       }
     }
     sqlite3_finalize(pStmt);
     if( rc==SQLITE_DONE ) rc = SQLITE_OK;
     else if( rc==SQLITE_ROW ) rc = SQLITE_ERROR;
+    if( rc==SQLITE_OK && nNullFk>0 ){
+      Table *pChild = sqlite3FindTable(db, azTables[i], "main");
+      for(m=0; rc==SQLITE_OK && m<nNullFk; m++){
+        int nFound = 0;
+        if( pChild && IsOrdinaryTable(pChild) ){
+          rc = conflictsCollectWithoutRowidFkViolations(
+              db, pChild, aNullFk[m].fkid, &a, &n, &nFound);
+        }
+        if( rc==SQLITE_OK && nFound==0 ){
+          char *zKey = sqlite3_mprintf("%s\x1fn\x1f%s\x1f%lld",
+                                       azTables[i], aNullFk[m].zParent,
+                                       aNullFk[m].fkid);
+          rc = conflictsAddFkCount(&a, &n, zKey, aNullFk[m].n);
+        }
+      }
+    }
+    for(m=0; m<nNullFk; m++) sqlite3_free(aNullFk[m].zParent);
+    sqlite3_free(aNullFk);
   }
   for(i=0; i<nTables; i++) sqlite3_free(azTables[i]);
   sqlite3_free(azTables);
