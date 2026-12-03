@@ -447,6 +447,76 @@ static void testOverflowBounds(void){
   mm.nUndo = 0;
   mm.nUndoAlloc = 0;
   prollyMutMapFree(&mm);
+
+  /* 5. arenaAlloc: oversized first block (nSize > INT_MAX/2) must clamp to
+  ** MUTMAP_ARENA_MAX (262144) instead of overflowing signed 32-bit int. */
+  {
+    typedef struct TestMutMapBlock {
+      void *pNext;
+      int nUsed;
+      int nSize;
+    } TestMutMapBlock;
+    static const int aBigSizes[2] = { 0x40000000, 0x7fffffff };
+    u8 firstVal[2048];
+    u8 smallVal[128];
+    u8 smallVal2[128];
+    int si;
+
+    memset(firstVal, 0x41, sizeof(firstVal));
+    memset(smallVal, 0x42, sizeof(smallVal));
+    memset(smallVal2, 0x43, sizeof(smallVal2));
+
+    for(si=0; si<2; si++){
+      TestMutMapBlock hdr;
+      void *pOldHead;
+      void *pNewHead;
+      ProllyMutMapEntry *e = 0;
+
+      prollyMutMapInit(&mm, 1);
+      rc = prollyMutMapInsert(&mm, 0, 0, 1, firstVal, (int)sizeof(firstVal));
+      check("arena_overflow_first_insert", rc==SQLITE_OK && mm.pArena!=0);
+      pOldHead = mm.pArena;
+      memcpy(&hdr, pOldHead, sizeof(hdr));
+      check("arena_overflow_first_block_layout",
+            hdr.pNext==0 && hdr.nUsed==(int)sizeof(firstVal)
+            && hdr.nSize==(int)sizeof(firstVal));
+
+      hdr.nUsed = aBigSizes[si];
+      hdr.nSize = aBigSizes[si];
+      memcpy(pOldHead, &hdr, sizeof(hdr));
+
+      rc = prollyMutMapInsert(&mm, 0, 0, 2, smallVal, (int)sizeof(smallVal));
+      check("arena_overflow_second_insert_ok", rc==SQLITE_OK);
+      pNewHead = mm.pArena;
+      check("arena_overflow_allocates_pooled_head", pNewHead!=0 && pNewHead!=pOldHead);
+      if( pNewHead ){
+        memcpy(&hdr, pNewHead, sizeof(hdr));
+        check("arena_overflow_clamps_to_max_arena",
+              hdr.pNext==pOldHead && hdr.nSize==262144
+              && hdr.nUsed==(int)sizeof(smallVal));
+      }
+
+      rc = prollyMutMapInsert(&mm, 0, 0, 3, smallVal2, (int)sizeof(smallVal2));
+      check("arena_overflow_third_insert_reuses_pool",
+            rc==SQLITE_OK && mm.pArena==pNewHead);
+      if( mm.pArena ){
+        memcpy(&hdr, mm.pArena, sizeof(hdr));
+        check("arena_overflow_pool_used_advances",
+              hdr.nUsed==(int)(sizeof(smallVal) + sizeof(smallVal2)));
+      }
+
+      check("arena_overflow_find_key2",
+            prollyMutMapFindRc(&mm, 0, 0, 2, &e)==SQLITE_OK
+            && e && e->nVal==(int)sizeof(smallVal)
+            && memcmp(e->pVal, smallVal, sizeof(smallVal))==0);
+      check("arena_overflow_find_key3",
+            prollyMutMapFindRc(&mm, 0, 0, 3, &e)==SQLITE_OK
+            && e && e->nVal==(int)sizeof(smallVal2)
+            && memcmp(e->pVal, smallVal2, sizeof(smallVal2))==0);
+
+      prollyMutMapFree(&mm);
+    }
+  }
 }
 
 int main(void){

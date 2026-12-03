@@ -5,6 +5,7 @@
 #include "sqliteInt.h"
 #include "prolly_node.h"
 #include "prolly_hash.h"
+#include "prolly_cursor.h"
 #include "prolly_check.h"
 #include "chunk_store.h"
 #include <string.h>
@@ -14,9 +15,13 @@ static int checkSubtree(
   const ProllyHash *pHash,
   u8 flags,
   int expectedLevel,
+  u8 **ppFirstKey,
+  int *pnFirstKey,
+  i64 *piFirstKey,
   u8 **ppLastKey,
   int *pnLastKey,
   i64 *piLastKey,
+  u64 *pSubtreeCount,
   char **pzErr
 ){
   u8 *pData = 0;
@@ -25,10 +30,22 @@ static int checkSubtree(
   ProllyNode node;
   int rc;
   int i;
+  u8 *pFirstKey = 0;
+  int nFirstKey = 0;
+  i64 iFirstKey = 0;
   u8 *pPrevKey = 0;
   int nPrevKey = 0;
   i64 iPrevKey = 0;
+  u64 totalCount = 0;
   u8 isInt = (flags & PROLLY_NODE_INTKEY) ? 1 : 0;
+
+  if( ppFirstKey ) *ppFirstKey = 0;
+  if( pnFirstKey ) *pnFirstKey = 0;
+  if( piFirstKey ) *piFirstKey = 0;
+  if( ppLastKey ) *ppLastKey = 0;
+  if( pnLastKey ) *pnLastKey = 0;
+  if( piLastKey ) *piLastKey = 0;
+  if( pSubtreeCount ) *pSubtreeCount = 0;
 
   rc = chunkStoreGetSparse(pStore, pHash, &pData, &nData, &nDataPhys);
   if( rc!=SQLITE_OK ){
@@ -94,7 +111,16 @@ static int checkSubtree(
     return SQLITE_CORRUPT;
   }
 
-  if( expectedLevel>=0 && (int)node.level!=expectedLevel ){
+  if( expectedLevel<0 ){
+    if( (int)node.level>=PROLLY_CURSOR_MAX_DEPTH ){
+      if( pzErr ){
+        *pzErr = sqlite3_mprintf("root level=%d exceeds max depth %d",
+                                 (int)node.level, PROLLY_CURSOR_MAX_DEPTH);
+      }
+      sqlite3_free(pData);
+      return SQLITE_CORRUPT;
+    }
+  }else if( (int)node.level!=expectedLevel ){
     if( pzErr ){
       *pzErr = sqlite3_mprintf("level=%d expected=%d",
                                (int)node.level, expectedLevel);
@@ -121,16 +147,33 @@ static int checkSubtree(
       iKey = prollyNodeIntKey(&node, i);
     }
 
+    if( i==0 && node.level==0 && ppFirstKey ){
+      if( nKey>0 ){
+        pFirstKey = sqlite3_malloc(nKey);
+        if( !pFirstKey ){
+          sqlite3_free(pData);
+          if( pzErr ){
+            *pzErr = sqlite3_mprintf("OOM copying first key");
+          }
+          return SQLITE_NOMEM;
+        }
+        memcpy(pFirstKey, pKey, nKey);
+      }
+      nFirstKey = nKey;
+      iFirstKey = iKey;
+    }
+
     if( i>0 ){
       int c = prollyCompareKeys(flags,
                                 pPrevKey, nPrevKey, iPrevKey,
-                                (u8*)pKey, nKey, iKey);
+                                pKey, nKey, iKey);
       if( c>=0 ){
         if( pzErr ){
           *pzErr = sqlite3_mprintf(
             "keys not strictly ascending at level=%d idx=%d cmp=%d",
             (int)node.level, i, c);
         }
+        sqlite3_free(pFirstKey);
         sqlite3_free(pPrevKey);
         sqlite3_free(pData);
         return SQLITE_CORRUPT;
@@ -142,6 +185,7 @@ static int checkSubtree(
     if( nKey>0 ){
       pPrevKey = sqlite3_malloc(nKey);
       if( !pPrevKey ){
+        sqlite3_free(pFirstKey);
         sqlite3_free(pData);
         if( pzErr ){
           *pzErr = sqlite3_mprintf("OOM copying key");
@@ -154,12 +198,18 @@ static int checkSubtree(
     iPrevKey = iKey;
   }
 
-  if( node.level>0 ){
+  if( node.level==0 ){
+    totalCount = (u64)node.nItems;
+  }else{
     for(i=0; i<(int)node.nItems; i++){
       ProllyHash childHash;
+      u8 *pChildFirstKey = 0;
+      int nChildFirstKey = 0;
+      i64 iChildFirstKey = 0;
       u8 *pChildLastKey = 0;
       int nChildLastKey = 0;
       i64 iChildLastKey = 0;
+      u64 childCount = 0;
       const u8 *pParentKey;
       int nParentKey;
       i64 iParentKey = 0;
@@ -168,43 +218,124 @@ static int checkSubtree(
       prollyNodeChildHash(&node, i, &childHash);
       rc = checkSubtree(pStore, &childHash, flags,
                         (int)node.level - 1,
+                        &pChildFirstKey, &nChildFirstKey, &iChildFirstKey,
                         &pChildLastKey, &nChildLastKey, &iChildLastKey,
+                        &childCount,
                         pzErr);
       if( rc!=SQLITE_OK ){
+        sqlite3_free(pChildFirstKey);
         sqlite3_free(pChildLastKey);
+        sqlite3_free(pFirstKey);
         sqlite3_free(pPrevKey);
         sqlite3_free(pData);
         return rc;
       }
+
+      if( i==0 ){
+        if( ppFirstKey ){
+          pFirstKey = pChildFirstKey;
+          nFirstKey = nChildFirstKey;
+          iFirstKey = iChildFirstKey;
+          pChildFirstKey = 0;
+        }
+      }else{
+        const u8 *pPrevParentKey;
+        int nPrevParentKey;
+        i64 iPrevParentKey = 0;
+        prollyNodeKey(&node, i-1, &pPrevParentKey, &nPrevParentKey);
+        if( isInt ){
+          iPrevParentKey = prollyNodeIntKey(&node, i-1);
+        }
+        c = prollyCompareKeys(flags,
+                              pPrevParentKey, nPrevParentKey, iPrevParentKey,
+                              pChildFirstKey, nChildFirstKey, iChildFirstKey);
+        if( c>=0 ){
+          if( pzErr ){
+            *pzErr = sqlite3_mprintf(
+              "cross-subtree key order violation at level=%d idx=%d cmp=%d",
+              (int)node.level, i, c);
+          }
+          sqlite3_free(pChildFirstKey);
+          sqlite3_free(pChildLastKey);
+          sqlite3_free(pFirstKey);
+          sqlite3_free(pPrevKey);
+          sqlite3_free(pData);
+          return SQLITE_CORRUPT;
+        }
+      }
+      sqlite3_free(pChildFirstKey);
+      pChildFirstKey = 0;
 
       prollyNodeKey(&node, i, &pParentKey, &nParentKey);
       if( isInt ){
         iParentKey = prollyNodeIntKey(&node, i);
       }
       c = prollyCompareKeys(flags,
-                            (u8*)pParentKey, nParentKey, iParentKey,
+                            pParentKey, nParentKey, iParentKey,
                             pChildLastKey, nChildLastKey, iChildLastKey);
       sqlite3_free(pChildLastKey);
+      pChildLastKey = 0;
       if( c!=0 ){
         if( pzErr ){
           *pzErr = sqlite3_mprintf(
             "boundary mismatch at level=%d idx=%d cmp=%d",
             (int)node.level, i, c);
         }
+        sqlite3_free(pFirstKey);
         sqlite3_free(pPrevKey);
         sqlite3_free(pData);
         return SQLITE_CORRUPT;
       }
+
+      if( prollyNodeHasSubtreeCounts(&node) ){
+        u64 storedCount = prollyNodeChildSubtreeCount(&node, i);
+        if( storedCount!=childCount ){
+          if( pzErr ){
+            *pzErr = sqlite3_mprintf(
+              "subtree count mismatch at level=%d idx=%d stored=%llu actual=%llu",
+              (int)node.level, i,
+              (unsigned long long)storedCount,
+              (unsigned long long)childCount);
+          }
+          sqlite3_free(pFirstKey);
+          sqlite3_free(pPrevKey);
+          sqlite3_free(pData);
+          return SQLITE_CORRUPT;
+        }
+      }
+
+      if( totalCount > (~(u64)0) - childCount ){
+        if( pzErr ){
+          *pzErr = sqlite3_mprintf(
+            "subtree count overflow at level=%d idx=%d",
+            (int)node.level, i);
+        }
+        sqlite3_free(pFirstKey);
+        sqlite3_free(pPrevKey);
+        sqlite3_free(pData);
+        return SQLITE_CORRUPT;
+      }
+      totalCount += childCount;
     }
   }
 
+  if( ppFirstKey ){
+    *ppFirstKey = pFirstKey;
+    if( pnFirstKey ) *pnFirstKey = nFirstKey;
+    if( piFirstKey ) *piFirstKey = iFirstKey;
+    pFirstKey = 0;
+  }
   if( ppLastKey ){
     *ppLastKey = pPrevKey;
-    *pnLastKey = nPrevKey;
+    if( pnLastKey ) *pnLastKey = nPrevKey;
     if( piLastKey ) *piLastKey = iPrevKey;
     pPrevKey = 0;
   }
+  if( pSubtreeCount ){
+    *pSubtreeCount = totalCount;
+  }
 
+  sqlite3_free(pFirstKey);
   sqlite3_free(pPrevKey);
   sqlite3_free(pData);
   return SQLITE_OK;
@@ -219,13 +350,16 @@ int prollyCheckTree(
   u8 *pLastKey = 0;
   int nLastKey = 0;
   i64 iLastKey = 0;
+  u64 subtreeCount = 0;
   int rc;
 
   if( pzErr ) *pzErr = 0;
   if( prollyHashIsEmpty(pRoot) ) return SQLITE_OK;
 
   rc = checkSubtree(pStore, pRoot, flags, -1,
-                    &pLastKey, &nLastKey, &iLastKey, pzErr);
+                    0, 0, 0,
+                    &pLastKey, &nLastKey, &iLastKey,
+                    &subtreeCount, pzErr);
   sqlite3_free(pLastKey);
   return rc;
 }

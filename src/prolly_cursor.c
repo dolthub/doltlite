@@ -557,7 +557,7 @@ int prollyCursorPrev(ProllyCursor *cur){
   }
 
   cur->iLevel = 0;
-  cur->eState = PROLLY_CURSOR_EOF;
+  cur->eState = PROLLY_CURSOR_INVALID;
   return SQLITE_OK;
 }
 
