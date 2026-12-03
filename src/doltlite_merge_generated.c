@@ -696,6 +696,49 @@ int mergeDefaultRecordInit(sqlite3 *db, Table *pTab, u8 **ppRec, int *pnRec){
   return rc;
 }
 
+int mergeDefaultRecordInitFromColInfo(
+  const DoltliteColInfo *ci,
+  u8 **ppRec,
+  int *pnRec
+){
+  DoltliteSerialValue *aMem = 0;
+  int nField = 0, i, hasNonNull = 0;
+
+  *ppRec = 0;
+  *pnRec = 0;
+  if( !ci || !ci->aDefault || ci->nCol<=0 ) return SQLITE_OK;
+  for(i=0; i<ci->nCol; i++){
+    int slot = ci->aColToRec ? ci->aColToRec[i] : i;
+    if( slot<0 ) continue;
+    if( slot+1>nField ) nField = slot + 1;
+    if( ci->bHasRowid && i==ci->iPkCol ) continue;
+    if( !ci->bHasRowid && slot<ci->nPk ) continue;
+    if( ci->aDefault[i].eType!=SQLITE_NULL ) hasNonNull = 1;
+  }
+  if( !hasNonNull || nField<=0 ) return SQLITE_OK;
+
+  aMem = sqlite3_malloc64((u64)nField * sizeof(*aMem));
+  if( !aMem ) return SQLITE_NOMEM;
+  memset(aMem, 0, (size_t)nField * sizeof(*aMem));
+  for(i=0; i<nField; i++) aMem[i].eType = SQLITE_NULL;
+
+  for(i=0; i<ci->nCol; i++){
+    int slot = ci->aColToRec ? ci->aColToRec[i] : i;
+    if( slot<0 || slot>=nField ) continue;
+    if( ci->bHasRowid && i==ci->iPkCol ) continue;
+    if( !ci->bHasRowid && slot<ci->nPk ) continue;
+    if( ci->aDefault[i].eType!=SQLITE_NULL ) aMem[slot] = ci->aDefault[i];
+  }
+
+  *ppRec = doltliteBuildRecord(aMem, nField, pnRec);
+  sqlite3_free(aMem);
+  if( !*ppRec ){
+    *pnRec = 0;
+    return SQLITE_NOMEM;
+  }
+  return SQLITE_OK;
+}
+
 int canFastMerge(
   sqlite3 *db,
   const char *zName,

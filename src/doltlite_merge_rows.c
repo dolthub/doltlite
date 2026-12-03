@@ -3,18 +3,7 @@
 #include "doltlite_merge_int.h"
 #include "vdbeInt.h"
 
-typedef struct RecField RecField;
-struct RecField { u64 st; int off; int len; };
-
 static const RecField kNullField = { 0, 0, 0 };
-
-typedef struct MergeDefaultFields MergeDefaultFields;
-struct MergeDefaultFields {
-  u8 *pRec;
-  int nRec;
-  RecField *aFields;
-  int nFields;
-};
 
 typedef struct RowMergeCtx RowMergeCtx;
 struct RowMergeCtx {
@@ -60,7 +49,7 @@ static void mergeDefaultField(
   }
 }
 
-static void mergeDefaultFieldsFree(MergeDefaultFields *p){
+void mergeDefaultFieldsFree(MergeDefaultFields *p){
   sqlite3_free(p->pRec);
   sqlite3_free(p->aFields);
   memset(p, 0, sizeof(*p));
@@ -1554,6 +1543,8 @@ int mergeRowEditsColumn(
   u8 otherFlags,
   int iAncField,
   int iOtherField,
+  const MergeDefaultFields *pAncDef,
+  const MergeDefaultFields *pOtherDef,
   int bNonNullOnly,
   int *pbEdited
 ){
@@ -1576,8 +1567,10 @@ int mergeRowEditsColumn(
   while( (rc = prollyDiffIterStep(&iter, &pChange))==SQLITE_ROW ){
     RecField *aOld = 0;
     RecField *aNew = 0;
-    static const RecField kNullField = { 0, 0, 0 };
     int nOld = 0, nNew = 0;
+    const u8 *pOldRec = pChange->pOldVal;
+    const u8 *pNewRec = pChange->pNewVal;
+    RecField *fOld, *fNew;
     if( pChange->type!=PROLLY_DIFF_MODIFY ) continue;
     if( pChange->nOldVal>0 ){
       rc = parseRecordFields(pChange->pOldVal, pChange->nOldVal, &aOld, &nOld);
@@ -1592,12 +1585,14 @@ int mergeRowEditsColumn(
         continue;
       }
     }
-    if( !bNonNullOnly || (iOtherField<nNew && aNew[iOtherField].st!=0) ){
-      const RecField *fOld = iAncField<nOld ? &aOld[iAncField] : &kNullField;
-      const RecField *fNew = iOtherField<nNew ? &aNew[iOtherField] : &kNullField;
+    if( iAncField<nOld ){ fOld = &aOld[iAncField]; }
+    else{ mergeDefaultField(pAncDef, iAncField, &pOldRec, &fOld); }
+    if( iOtherField<nNew ){ fNew = &aNew[iOtherField]; }
+    else{ mergeDefaultField(pOtherDef, iOtherField, &pNewRec, &fNew); }
+    if( !bNonNullOnly || fNew->st!=0 ){
       /* A DROP COLUMN rewrite re-encodes the untouched cells it keeps. */
-      if( fieldEquals(pChange->pOldVal, fOld, pChange->pNewVal, fNew)!=0
-       && !fieldNumbersEqual(pChange->pOldVal, fOld, pChange->pNewVal, fNew) ){
+      if( fieldEquals(pOldRec, fOld, pNewRec, fNew)!=0
+       && !fieldNumbersEqual(pOldRec, fOld, pNewRec, fNew) ){
         *pbEdited = 1;
       }
     }
@@ -1609,6 +1604,26 @@ int mergeRowEditsColumn(
   return rc==SQLITE_ROW || rc==SQLITE_DONE ? SQLITE_OK : rc;
 }
 
+static int mergeDefaultFieldsParse(MergeDefaultFields *pOut){
+  int rc = SQLITE_OK;
+  if( pOut->pRec ){
+    rc = parseRecordFields(pOut->pRec, pOut->nRec,
+                           &pOut->aFields, &pOut->nFields);
+    if( rc!=SQLITE_OK ) mergeDefaultFieldsFree(pOut);
+  }
+  return rc;
+}
+
+int mergeDefaultFieldsInitFromColInfo(
+  const DoltliteColInfo *ci,
+  MergeDefaultFields *pOut
+){
+  int rc;
+  memset(pOut, 0, sizeof(*pOut));
+  rc = mergeDefaultRecordInitFromColInfo(ci, &pOut->pRec, &pOut->nRec);
+  return rc==SQLITE_OK ? mergeDefaultFieldsParse(pOut) : rc;
+}
+
 static int mergeDefaultFieldsInit(
   sqlite3 *db,
   Table *pTab,
@@ -1617,15 +1632,7 @@ static int mergeDefaultFieldsInit(
   int rc;
   memset(pOut, 0, sizeof(*pOut));
   rc = mergeDefaultRecordInit(db, pTab, &pOut->pRec, &pOut->nRec);
-  if( rc==SQLITE_OK && pOut->pRec ){
-    rc = parseRecordFields(pOut->pRec, pOut->nRec,
-                           &pOut->aFields, &pOut->nFields);
-    if( rc!=SQLITE_OK ){
-      mergeDefaultFieldsFree(pOut);
-      return rc;
-    }
-  }
-  return rc;
+  return rc==SQLITE_OK ? mergeDefaultFieldsParse(pOut) : rc;
 }
 
 static void freeRowMergeCtx(RowMergeCtx *ctx){
