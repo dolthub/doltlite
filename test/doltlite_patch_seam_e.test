@@ -1,0 +1,574 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix doltlite-patch-seam-e
+
+# Helper: replay dolt_patch(from, to) onto from-snapshot, optionally with
+# PRAGMA foreign_keys=ON, and verify 0 remaining diff vs target + integrity_check.
+proc seam_e_roundtrip {from to {fk 0}} {
+  set stmts [execsql "
+    SELECT statement FROM dolt_patch('$from','$to') ORDER BY statement_order
+  "]
+  execsql "SELECT dolt_reset('--hard','$from')"
+  if {$fk} {
+    execsql {PRAGMA foreign_keys=ON}
+  } else {
+    execsql {PRAGMA foreign_keys=OFF}
+  }
+  set rc 0
+  foreach stmt $stmts {
+    if {[catch {execsql $stmt} msg]} {
+      set rc $msg
+      break
+    }
+  }
+  set fkErr {}
+  if {$fk && $rc eq "0"} {
+    set fkErr [execsql {PRAGMA foreign_key_check}]
+  }
+  execsql {PRAGMA foreign_keys=OFF}
+  if {$rc ne "0"} {
+    return [list $rc]
+  }
+  list 0 \
+       [llength $fkErr] \
+       [execsql "SELECT count(*) FROM dolt_patch('WORKING','$to')"] \
+       [execsql {PRAGMA integrity_check}]
+}
+
+# =========================================================================
+# Issue #6242: Contentless FTS4/FTS5 virtual tables (content='') must not
+# silently drop data changes in dolt_patch.
+# =========================================================================
+ifcapable fts5 {
+  reset_db
+  execsql {
+    CREATE TABLE keep_t(id INTEGER PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'c0');
+    SELECT dolt_tag('c0');
+
+    CREATE VIRTUAL TABLE ft USING fts5(body, content='');
+    INSERT INTO ft(rowid, body) VALUES (1, 'hello world'), (2, 'alpha beta');
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_tag('c1');
+
+    INSERT INTO ft(rowid, body) VALUES (3, 'world peace');
+    INSERT INTO ft(ft, rowid, body) VALUES ('delete', 1, 'hello world');
+    SELECT dolt_commit('-Am', 'c2');
+    SELECT dolt_tag('c2');
+
+    DROP TABLE ft;
+    SELECT dolt_commit('-Am', 'c3');
+    SELECT dolt_tag('c3');
+  }
+
+  do_test 6242-fts5-contentless-nonempty-patch {
+    set n1 [execsql {SELECT count(*) FROM dolt_patch('c1','c2')}]
+    set n2 [execsql {SELECT count(*) FROM dolt_patch('c1','c2','ft')}]
+    list [expr {$n1 > 0}] [expr {$n2 > 0}]
+  } {1 1}
+
+  do_test 6242-fts5-contentless-replay {
+    sqlite3 rdb file::memory:?doltlite_engine=sqlite -uri 1
+    rdb eval {CREATE TABLE keep_t(id INTEGER PRIMARY KEY);}
+    foreach stmt [execsql {SELECT statement FROM dolt_patch('c0','c1') ORDER BY statement_order}] {
+      rdb eval $stmt
+    }
+    set r1 [list \
+      [rdb eval {SELECT rowid FROM ft WHERE ft MATCH 'world' ORDER BY rowid}] \
+      [rdb eval {SELECT rowid FROM ft WHERE ft MATCH 'alpha' ORDER BY rowid}] \
+      [rdb one {PRAGMA integrity_check}]]
+
+    foreach stmt [execsql {SELECT statement FROM dolt_patch('c1','c2') ORDER BY statement_order}] {
+      rdb eval $stmt
+    }
+    set r2 [list \
+      [rdb eval {SELECT rowid FROM ft WHERE ft MATCH 'world' ORDER BY rowid}] \
+      [rdb eval {SELECT rowid FROM ft WHERE ft MATCH 'hello' ORDER BY rowid}] \
+      [rdb eval {SELECT rowid FROM ft WHERE ft MATCH 'peace' ORDER BY rowid}] \
+      [rdb one {PRAGMA integrity_check}]]
+
+    foreach stmt [execsql {SELECT statement FROM dolt_patch('c2','c1') ORDER BY statement_order}] {
+      rdb eval $stmt
+    }
+    set r2rev [list \
+      [rdb eval {SELECT rowid FROM ft WHERE ft MATCH 'world' ORDER BY rowid}] \
+      [rdb eval {SELECT rowid FROM ft WHERE ft MATCH 'peace' ORDER BY rowid}] \
+      [rdb one {PRAGMA integrity_check}]]
+
+    foreach stmt [execsql {SELECT statement FROM dolt_patch('c1','c3') ORDER BY statement_order}] {
+      rdb eval $stmt
+    }
+    set r3 [list \
+      [rdb eval {SELECT name FROM sqlite_master WHERE type='table' ORDER BY name}] \
+      [rdb one {PRAGMA integrity_check}]]
+
+    rdb close
+    list $r1 $r2 $r2rev $r3
+  } {{1 2 ok} {3 {} 3 ok} {1 {} ok} {keep_t ok}}
+
+  do_test 6242-fts5-contentless-doublequote-and-delete {
+    reset_db
+    execsql {
+      CREATE VIRTUAL TABLE ft2 USING fts5(body, content="", contentless_delete=1);
+      SELECT dolt_commit('-Am', 'd0');
+      SELECT dolt_tag('d0');
+      INSERT INTO ft2(rowid, body) VALUES (1, 'one two'), (2, 'two three');
+      SELECT dolt_commit('-Am', 'd1');
+      SELECT dolt_tag('d1');
+      DELETE FROM ft2 WHERE rowid = 1;
+      INSERT INTO ft2(rowid, body) VALUES (3, 'three four');
+      SELECT dolt_commit('-Am', 'd2');
+      SELECT dolt_tag('d2');
+    }
+    set r1 [seam_e_roundtrip d0 d1]
+    set m1 [execsql {SELECT rowid FROM ft2 WHERE ft2 MATCH 'two' ORDER BY rowid}]
+    set r2 [seam_e_roundtrip d1 d2]
+    set m2 [execsql {SELECT rowid FROM ft2 WHERE ft2 MATCH 'three' ORDER BY rowid}]
+    set m2del [execsql {SELECT rowid FROM ft2 WHERE ft2 MATCH 'one' ORDER BY rowid}]
+    list $r1 $m1 $r2 $m2 $m2del
+  } {{0 0 0 ok} {1 2} {0 0 0 ok} {2 3} {}}
+}
+
+ifcapable fts3 {
+  do_test 6242-fts4-contentless-replay {
+    reset_db
+    execsql {
+      CREATE TABLE seed(id INTEGER PRIMARY KEY);
+      SELECT dolt_commit('-Am', 'f0');
+      SELECT dolt_tag('f0');
+
+      CREATE VIRTUAL TABLE ft4 USING fts4(content='', body);
+      INSERT INTO ft4(docid, body) VALUES (1, 'red green'), (2, 'green blue');
+      SELECT dolt_commit('-Am', 'f1');
+      SELECT dolt_tag('f1');
+
+      INSERT INTO ft4(docid, body) VALUES (3, 'blue yellow');
+      SELECT dolt_commit('-Am', 'f2');
+      SELECT dolt_tag('f2');
+    }
+    set r1 [seam_e_roundtrip f0 f1]
+    set m1 [execsql {SELECT docid FROM ft4 WHERE ft4 MATCH 'green' ORDER BY docid}]
+    set r2 [seam_e_roundtrip f1 f2]
+    set m2 [execsql {SELECT docid FROM ft4 WHERE ft4 MATCH 'blue' ORDER BY docid}]
+    set r2rev [seam_e_roundtrip f2 f1]
+    set m2rev [execsql {SELECT docid FROM ft4 WHERE ft4 MATCH 'yellow' ORDER BY docid}]
+    list $r1 $m1 $r2 $m2 $r2rev $m2rev
+  } {{0 0 0 ok} {1 2} {0 0 0 ok} {2 3} {0 0 0 ok} {}}
+}
+
+# =========================================================================
+# Issue #6251: External-content FTS4/FTS5 'rebuild' must be emitted after
+# CREATE VIEW so replay succeeds when content= points to a view.
+# =========================================================================
+ifcapable fts5 {
+  do_test 6251-fts5-external-content-view-replay {
+    reset_db
+    execsql {
+      SELECT dolt_commit('--allow-empty', '-m', 'v0');
+      SELECT dolt_tag('ev0');
+
+      CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
+      INSERT INTO docs VALUES (1, 'hello view'), (2, 'second entry');
+      CREATE VIEW docs_v AS SELECT id, body FROM docs;
+      CREATE VIRTUAL TABLE docs_fts USING fts5(body, content='docs_v', content_rowid='id');
+      INSERT INTO docs_fts(docs_fts) VALUES('rebuild');
+      SELECT dolt_commit('-Am', 'v1');
+      SELECT dolt_tag('ev1');
+
+      DROP VIEW docs_v;
+      CREATE VIEW docs_v AS SELECT id, upper(body) AS body FROM docs;
+      INSERT INTO docs VALUES (3, 'third hello');
+      INSERT INTO docs_fts(docs_fts) VALUES('rebuild');
+      SELECT dolt_commit('-Am', 'v2');
+      SELECT dolt_tag('ev2');
+    }
+    set viewOrder [execsql {
+      SELECT statement_order FROM dolt_patch('ev0','ev1')
+       WHERE statement LIKE 'CREATE VIEW%'
+    }]
+    set rebOrder [execsql {
+      SELECT statement_order FROM dolt_patch('ev0','ev1')
+       WHERE statement LIKE '%VALUES(''rebuild'')%'
+    }]
+
+    sqlite3 rdb file::memory:?doltlite_engine=sqlite -uri 1
+    sqlite3_db_config rdb DEFENSIVE 1
+    foreach stmt [execsql {SELECT statement FROM dolt_patch('ev0','ev1') ORDER BY statement_order}] {
+      rdb eval $stmt
+    }
+    rdb eval {INSERT INTO docs_fts(docs_fts) VALUES('integrity-check')}
+    set m1 [rdb eval {SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'hello' ORDER BY rowid}]
+
+    foreach stmt [execsql {SELECT statement FROM dolt_patch('ev1','ev2') ORDER BY statement_order}] {
+      rdb eval $stmt
+    }
+    rdb eval {INSERT INTO docs_fts(docs_fts) VALUES('integrity-check')}
+    set m2 [rdb eval {SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'hello' ORDER BY rowid}]
+    set ic [rdb one {PRAGMA integrity_check}]
+    rdb close
+
+    list [expr {$viewOrder < $rebOrder}] $m1 $m2 $ic
+  } {1 1 {1 3} ok}
+}
+
+ifcapable fts3 {
+  do_test 6251-fts4-external-content-view-replay {
+    reset_db
+    execsql {
+      SELECT dolt_commit('--allow-empty', '-m', 'v0');
+      SELECT dolt_tag('ev4_0');
+
+      CREATE TABLE docs4(id INTEGER PRIMARY KEY, body TEXT);
+      INSERT INTO docs4 VALUES (1, 'fts4 view hello');
+      CREATE VIEW docs4_v AS SELECT id AS rowid, body FROM docs4;
+      CREATE VIRTUAL TABLE docs4_fts USING fts4(content='docs4_v', body);
+      INSERT INTO docs4_fts(docs4_fts) VALUES('rebuild');
+      SELECT dolt_commit('-Am', 'v1');
+      SELECT dolt_tag('ev4_1');
+    }
+    sqlite3 rdb file::memory:?doltlite_engine=sqlite -uri 1
+    sqlite3_db_config rdb DEFENSIVE 1
+    foreach stmt [execsql {SELECT statement FROM dolt_patch('ev4_0','ev4_1') ORDER BY statement_order}] {
+      rdb eval $stmt
+    }
+    set m [rdb eval {SELECT docid FROM docs4_fts WHERE docs4_fts MATCH 'hello'}]
+    set ic [rdb one {PRAGMA integrity_check}]
+    rdb close
+    list $m $ic
+  } {1 ok}
+}
+
+# =========================================================================
+# Issue #6252: sqlite_sequence rebuild sync & missing table materialization.
+# =========================================================================
+do_test 6252-sqlite-sequence-preserved-on-rebuild {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a INT, e INT);
+    INSERT INTO t(a, e) VALUES (10, 100), (20, 200);
+    DELETE FROM t WHERE id = 2;
+    SELECT dolt_commit('-Am', 's1');
+    SELECT dolt_tag('seq1');
+
+    -- Two schema changes force dolt_patch to rebuild t, while sqlite_sequence
+    -- keeps ('t', 2) unchanged in c2.
+    ALTER TABLE t DROP COLUMN e;
+    ALTER TABLE t ADD COLUMN f INT DEFAULT 5;
+    SELECT dolt_commit('-Am', 's2');
+    SELECT dolt_tag('seq2');
+  }
+  set rt [seam_e_roundtrip seq1 seq2]
+  set seqRow [execsql {SELECT name, seq FROM sqlite_sequence}]
+  execsql {INSERT INTO t(a, f) VALUES (30, 6)}
+  set nextId [execsql {SELECT id FROM t WHERE a = 30}]
+  list $rt $seqRow $nextId
+} {{0 0 0 ok} {t 2} 3}
+
+do_test 6252-sqlite-sequence-materialized-when-no-autoinc-survives {
+  reset_db
+  execsql {
+    SELECT dolt_commit('--allow-empty', '-m', 'empty');
+    SELECT dolt_tag('m0');
+
+    CREATE TABLE tmp_ai(id INTEGER PRIMARY KEY AUTOINCREMENT);
+    INSERT INTO tmp_ai DEFAULT VALUES;
+    DROP TABLE tmp_ai;
+    SELECT dolt_commit('-Am', 'dropped ai');
+    SELECT dolt_tag('m1');
+  }
+  set rt [seam_e_roundtrip m0 m1]
+  set exists [execsql {
+    SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_sequence'
+  }]
+  set diffCnt [execsql {SELECT count(*) FROM dolt_diff_summary('m1','WORKING')}]
+  list $rt $exists $diffCnt
+} {{0 0 0 ok} 1 0}
+
+do_test 6252-sqlite-sequence-temp-name-collision {
+  reset_db
+  execsql {
+    CREATE TABLE doltlite_patch_sequence_0(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO doltlite_patch_sequence_0 VALUES (1, 'keep');
+    SELECT dolt_commit('-Am', 'c0');
+    SELECT dolt_tag('mc0');
+
+    CREATE TABLE tmp_ai(id INTEGER PRIMARY KEY AUTOINCREMENT);
+    INSERT INTO tmp_ai DEFAULT VALUES;
+    DROP TABLE tmp_ai;
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_tag('mc1');
+  }
+  set rt [seam_e_roundtrip mc0 mc1]
+  set kept [execsql {SELECT id, v FROM doltlite_patch_sequence_0}]
+  list $rt $kept
+} {{0 0 0 ok} {1 keep}}
+
+do_test 6252-sqlite-sequence-no-dummy-when-autoinc-created {
+  reset_db
+  execsql {
+    SELECT dolt_commit('--allow-empty', '-m', 'empty');
+    SELECT dolt_tag('na0');
+
+    CREATE TABLE s(id INTEGER PRIMARY KEY AUTOINCREMENT, v INT);
+    INSERT INTO s(v) VALUES (1);
+    SELECT dolt_commit('-Am', 'add autoinc');
+    SELECT dolt_tag('na1');
+  }
+  set dummy [execsql {
+    SELECT count(*) FROM dolt_patch('na0','na1')
+     WHERE statement LIKE '%doltlite_patch_sequence%'
+  }]
+  set rt [seam_e_roundtrip na0 na1]
+  list $dummy $rt
+} {0 {0 0 0 ok}}
+
+# =========================================================================
+# Issue #6253: Renaming a table to an index name freed by a dropped or
+# rebuilt table must succeed on replay.
+# =========================================================================
+do_test 6253-rename-to-dropped-table-index-name {
+  reset_db
+  execsql {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, x INT);
+    INSERT INTO a VALUES (1, 10);
+    CREATE TABLE old_tbl(id INTEGER PRIMARY KEY, y INT);
+    INSERT INTO old_tbl VALUES (1, 20);
+    CREATE INDEX new_name ON old_tbl(y);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_tag('ri0');
+
+    DROP TABLE old_tbl;
+    ALTER TABLE a RENAME TO new_name;
+    SELECT dolt_commit('-Am', 'target');
+    SELECT dolt_tag('ri1');
+  }
+  list [seam_e_roundtrip ri0 ri1] [seam_e_roundtrip ri1 ri0]
+} {{0 0 0 ok} {0 0 0 ok}}
+
+do_test 6253-rename-to-rebuilt-table-index-name {
+  reset_db
+  execsql {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, x INT);
+    INSERT INTO a VALUES (1, 10);
+    CREATE TABLE z_tbl(id INTEGER PRIMARY KEY, y INT);
+    INSERT INTO z_tbl VALUES (1, 20);
+    CREATE INDEX ix_rebuilt ON z_tbl(y);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_tag('rr0');
+
+    DROP TABLE z_tbl;
+    CREATE TABLE z_tbl(id TEXT PRIMARY KEY, y TEXT);
+    INSERT INTO z_tbl VALUES ('k1', 'twenty');
+    ALTER TABLE a RENAME TO ix_rebuilt;
+    SELECT dolt_commit('-Am', 'target');
+    SELECT dolt_tag('rr1');
+  }
+  list [seam_e_roundtrip rr0 rr1] [seam_e_roundtrip rr1 rr0]
+} {{0 0 0 ok} {0 0 0 ok}}
+
+# =========================================================================
+# Issue #6254: Foreign key topological ordering (under PRAGMA foreign_keys=ON)
+# and UNIQUE constraint DML ordering within a table.
+# =========================================================================
+do_test 6254-fk-insert-delete-drop-chain {
+  reset_db
+  execsql {
+    PRAGMA foreign_keys=ON;
+    SELECT dolt_commit('--allow-empty', '-m', 'empty');
+    SELECT dolt_tag('fk0');
+
+    CREATE TABLE z_parent(id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE m_mid(id INTEGER PRIMARY KEY, pid INT NOT NULL REFERENCES z_parent(id));
+    CREATE TABLE a_leaf(id INTEGER PRIMARY KEY, mid INT NOT NULL REFERENCES m_mid(id));
+    INSERT INTO z_parent VALUES (1, 'p1'), (2, 'p2');
+    INSERT INTO m_mid VALUES (10, 1), (20, 2);
+    INSERT INTO a_leaf VALUES (100, 10), (200, 20);
+    SELECT dolt_commit('-Am', 'created');
+    SELECT dolt_tag('fk1');
+
+    -- Delete a full chain + insert a new chain + reparent an existing row
+    INSERT INTO z_parent VALUES (3, 'p3');
+    INSERT INTO m_mid VALUES (30, 3);
+    INSERT INTO a_leaf VALUES (300, 30);
+    UPDATE a_leaf SET mid = 30 WHERE id = 200;
+    DELETE FROM a_leaf WHERE id = 100;
+    DELETE FROM m_mid WHERE id IN (10, 20);
+    DELETE FROM z_parent WHERE id IN (1, 2);
+    SELECT dolt_commit('-Am', 'mutated');
+    SELECT dolt_tag('fk2');
+
+    DROP TABLE a_leaf;
+    DROP TABLE m_mid;
+    DROP TABLE z_parent;
+    SELECT dolt_commit('-Am', 'dropped');
+    SELECT dolt_tag('fk3');
+  }
+  list \
+    [seam_e_roundtrip fk0 fk1 1] \
+    [seam_e_roundtrip fk1 fk2 1] \
+    [seam_e_roundtrip fk2 fk3 1] \
+    [seam_e_roundtrip fk3 fk2 1] \
+    [seam_e_roundtrip fk2 fk1 1] \
+    [seam_e_roundtrip fk1 fk0 1]
+} {{0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok}}
+
+do_test 6254-fk-rebuild-parent-and-child {
+  reset_db
+  execsql {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE a_parent(id INTEGER PRIMARY KEY, v INT);
+    CREATE TABLE z_child(id INTEGER PRIMARY KEY, pid INT REFERENCES a_parent(id), w INT);
+    INSERT INTO a_parent VALUES (1, 10), (2, 20);
+    INSERT INTO z_child VALUES (100, 1, 1), (200, 2, 2);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_tag('fkr0');
+
+    -- Rebuild both tables (parent sorts before child alphabetically!)
+    DROP TABLE z_child;
+    DROP TABLE a_parent;
+    CREATE TABLE a_parent(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+    CREATE TABLE z_child(id INTEGER PRIMARY KEY, pid INT REFERENCES a_parent(id), w TEXT NOT NULL);
+    INSERT INTO a_parent VALUES (1, 'ten'), (2, 'twenty');
+    INSERT INTO z_child VALUES (100, 1, 'one'), (200, 2, 'two');
+    SELECT dolt_commit('-Am', 'rebuilt');
+    SELECT dolt_tag('fkr1');
+  }
+  list [seam_e_roundtrip fkr0 fkr1 1] [seam_e_roundtrip fkr1 fkr0 1]
+} {{0 0 0 ok} {0 0 0 ok}}
+
+do_test 6254-fk-cycle-graceful {
+  reset_db
+  execsql {
+    CREATE TABLE cyc_a(id INTEGER PRIMARY KEY, b_id INT REFERENCES cyc_b(id));
+    CREATE TABLE cyc_b(id INTEGER PRIMARY KEY, a_id INT REFERENCES cyc_a(id));
+    SELECT dolt_commit('-Am', 'c0');
+    SELECT dolt_tag('cyc0');
+    INSERT INTO cyc_a VALUES (1, NULL);
+    INSERT INTO cyc_b VALUES (1, 1);
+    SELECT dolt_commit('-Am', 'c1');
+    SELECT dolt_tag('cyc1');
+  }
+  list [seam_e_roundtrip cyc0 cyc1 1] [seam_e_roundtrip cyc1 cyc0 1]
+} {{0 0 0 ok} {0 0 0 ok}}
+
+do_test 6254-unique-inline-delete-insert-update-swap {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE, v INT);
+    INSERT INTO t VALUES (2, 'x', 10), (10, 'a', 1), (20, 'b', 2), (30, 'c', 3);
+    SELECT dolt_commit('-Am', 'u0');
+    SELECT dolt_tag('u0');
+
+    -- Move 'x' from higher PK (2) to lower PK (1) via DELETE + INSERT
+    DELETE FROM t WHERE id = 2;
+    INSERT INTO t VALUES (1, 'x', 10);
+    SELECT dolt_commit('-Am', 'u1');
+    SELECT dolt_tag('u1');
+
+    -- Reuse via UPDATE + INSERT: update id=1 from 'x' to 'y', insert id=0 with 'x'
+    UPDATE t SET u = 'y' WHERE id = 1;
+    INSERT INTO t VALUES (0, 'x', 5);
+    SELECT dolt_commit('-Am', 'u2');
+    SELECT dolt_tag('u2');
+
+    -- 3-way rotation across existing rows (10, 20, 30)
+    UPDATE t SET u = 'tmp' WHERE id = 10;
+    UPDATE t SET u = 'a' WHERE id = 20;
+    UPDATE t SET u = 'b' WHERE id = 30;
+    UPDATE t SET u = 'c' WHERE id = 10;
+    SELECT dolt_commit('-Am', 'u3');
+    SELECT dolt_tag('u3');
+  }
+  list \
+    [seam_e_roundtrip u0 u1] [seam_e_roundtrip u1 u0] \
+    [seam_e_roundtrip u1 u2] [seam_e_roundtrip u2 u1] \
+    [seam_e_roundtrip u2 u3] [seam_e_roundtrip u3 u2] \
+    [seam_e_roundtrip u0 u3] [seam_e_roundtrip u3 u0]
+} {{0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok}}
+
+do_test 6254-unique-explicit-index-reuse-and-swap {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT);
+    CREATE UNIQUE INDEX ux_u ON t(u);
+    INSERT INTO t VALUES (2, 'x'), (3, 'y');
+    SELECT dolt_commit('-Am', 'ux0');
+    SELECT dolt_tag('ux0');
+
+    DELETE FROM t WHERE id = 2;
+    INSERT INTO t VALUES (1, 'x');
+    SELECT dolt_commit('-Am', 'ux1');
+    SELECT dolt_tag('ux1');
+
+    UPDATE t SET u = 'tmp' WHERE id = 1;
+    UPDATE t SET u = 'x' WHERE id = 3;
+    UPDATE t SET u = 'y' WHERE id = 1;
+    SELECT dolt_commit('-Am', 'ux2');
+    SELECT dolt_tag('ux2');
+  }
+  list \
+    [seam_e_roundtrip ux0 ux1] [seam_e_roundtrip ux1 ux0] \
+    [seam_e_roundtrip ux1 ux2] [seam_e_roundtrip ux2 ux1]
+} {{0 0 0 ok} {0 0 0 ok} {0 0 0 ok} {0 0 0 ok}}
+
+do_test 6254-combined-fk-and-unique {
+  reset_db
+  execsql {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE z_parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+    CREATE TABLE a_child(id INTEGER PRIMARY KEY, pid INT REFERENCES z_parent(id), tag TEXT UNIQUE);
+    INSERT INTO z_parent VALUES (2, 'P');
+    INSERT INTO a_child VALUES (20, 2, 'C');
+    SELECT dolt_commit('-Am', 'fu0');
+    SELECT dolt_tag('fu0');
+
+    DELETE FROM a_child WHERE id = 20;
+    DELETE FROM z_parent WHERE id = 2;
+    INSERT INTO z_parent VALUES (1, 'P');
+    INSERT INTO a_child VALUES (10, 1, 'C');
+    SELECT dolt_commit('-Am', 'fu1');
+    SELECT dolt_tag('fu1');
+  }
+  list [seam_e_roundtrip fu0 fu1 1] [seam_e_roundtrip fu1 fu0 1]
+} {{0 0 0 ok} {0 0 0 ok}}
+
+# =========================================================================
+# Issue #6274: Invalid UTF-8 bytes >= 0x80 must be emitted as
+# CAST(X'...' AS TEXT), never raw bytes inside single-quoted literals.
+# =========================================================================
+do_test 6274-invalid-utf8-cast-hex {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
+    SELECT dolt_commit('-Am', 'u0');
+    SELECT dolt_tag('utf0');
+
+    INSERT INTO t VALUES
+      (1, CAST(X'80FF' AS TEXT)),
+      (2, CAST(X'EDA080' AS TEXT)),
+      (3, CAST(X'C0AF' AS TEXT)),
+      (4, CAST(X'E282' AS TEXT)),
+      (5, CAST(X'F4908080' AS TEXT)),
+      (6, 'valid utf8 café 日本語');
+    SELECT dolt_commit('-Am', 'u1');
+    SELECT dolt_tag('utf1');
+  }
+  set stmts [execsql {
+    SELECT statement FROM dolt_patch('utf0','utf1')
+     WHERE diff_type='data' ORDER BY statement_order
+  }]
+  # Rows 1..5 must all use CAST(X'...' AS TEXT); row 6 uses a normal quoted literal.
+  set checks [list]
+  foreach idx {0 1 2 3 4} {
+    lappend checks [string match "*CAST(X'*' AS TEXT)*" [lindex $stmts $idx]]
+  }
+  lappend checks [expr {![string match "*CAST(X'*" [lindex $stmts 5]]}]
+
+  set target [execsql {SELECT id, typeof(s), hex(s) FROM t ORDER BY id}]
+  set rt [seam_e_roundtrip utf0 utf1]
+  set actual [execsql {SELECT id, typeof(s), hex(s) FROM t ORDER BY id}]
+  set rtrev [seam_e_roundtrip utf1 utf0]
+  list $checks $rt [expr {$actual eq $target}] $rtrev
+} {{1 1 1 1 1 1} {0 0 0 ok} 1 {0 0 0 ok}}
+
+finish_test
