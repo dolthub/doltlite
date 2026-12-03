@@ -150,4 +150,115 @@ foreach gc {0 1} {
   }
 }
 
+# Issue #6216: CAS abort (abort_err_cas) must reset dolt_rebase_<orig> back to
+# its pre-replay HEAD/catalog before restoring all nPlan rows into dolt_rebase,
+# so a subsequent retry of dolt_rebase('--continue') does NOT double-replay
+# commits (no duplicate commits under --empty=keep and no spurious conflicts).
+foreach empty_opt {{} --empty=keep} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    UPDATE t SET v = 2 WHERE id = 1;
+    SELECT dolt_commit('-am', 'f1');
+    UPDATE t SET v = 3 WHERE id = 1;
+    SELECT dolt_commit('-am', 'f2');
+    SELECT dolt_checkout('main');
+    INSERT INTO t VALUES(10, 10);
+    SELECT dolt_commit('-am', 'm1');
+    SELECT dolt_checkout('feat');
+  }
+  set main_hash [db one {SELECT dolt_hashof('main')}]
+  if {$empty_opt eq ""} {
+    execsql {SELECT dolt_rebase('-i', 'main')}
+  } else {
+    execsql {SELECT dolt_rebase('-i', '--empty=keep', 'main')}
+  }
+  set path "[file normalize test.db]/feat"
+  sqlite3 peer $path
+  peer eval {INSERT INTO t VALUES(900, 900)}
+  peer close
+
+  set suffix [expr {$empty_opt eq "" ? "default" : "empty-keep"}]
+  do_test rebase-6216-cas-resets-working-branch-$suffix {
+    set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+    set head_after_cas [db one {SELECT dolt_hashof('HEAD')}]
+    set rows_after_cas [db eval {SELECT id, v FROM t ORDER BY id}]
+    set plan_cnt [db one {SELECT count(*) FROM dolt_rebase}]
+    # Peer clears its dirty write so retry succeeds.
+    sqlite3 peer $path
+    peer eval {DELETE FROM t WHERE id = 900}
+    peer close
+    set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+    list $r1 \
+         [expr {$head_after_cas eq $main_hash}] \
+         $rows_after_cas \
+         $plan_cnt \
+         [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+         [db one {SELECT active_branch()}] \
+         [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+         [db eval {SELECT id, v FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } {{1 {rebase aborted due to changes in branch feat}} 1 {1 1 10 10} 2 0 1 feat {f2 f1 m1 base} {1 3 10 10} ok}
+}
+
+# Issue #6216: CAS abort from an edit pause whose remaining plan starts with
+# squash/fixup must reset dolt_rebase_<orig> back to the edited commit AND
+# preserve WS_REBASE_FLAG_EDIT (including across reopen), so retrying
+# dolt_rebase('--continue') succeeds cleanly without anchor errors or double-squash.
+foreach fold {squash fixup} {
+  foreach reopen {0 1} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+      INSERT INTO t VALUES(1, 1);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_checkout('-b', 'feat');
+      INSERT INTO t VALUES(2, 2);
+      SELECT dolt_commit('-am', 'f1');
+      INSERT INTO t VALUES(3, 3);
+      SELECT dolt_commit('-am', 'f2');
+      SELECT dolt_checkout('main');
+      INSERT INTO t VALUES(10, 10);
+      SELECT dolt_commit('-am', 'm1');
+      SELECT dolt_checkout('feat');
+      SELECT dolt_rebase('-i', 'main');
+      UPDATE dolt_rebase SET action = 'edit' WHERE rebase_order = 1;
+      UPDATE dolt_rebase SET action = $fold WHERE rebase_order = 2;
+    }
+    set r_edit [catchsql {SELECT dolt_rebase('--continue')}]
+    set edit_head [db one {SELECT dolt_hashof('HEAD')}]
+    set path "[file normalize test.db]/feat"
+    sqlite3 peer $path
+    peer eval {INSERT INTO t VALUES(900, 900)}
+    peer close
+
+    set expected_msg [expr {$fold eq "squash" ? "f1\n\nf2" : "f1"}]
+    do_test rebase-6216-edit-cas-preserves-flag-$fold-reopen$reopen {
+      set r_cas [catchsql {SELECT dolt_rebase('--continue')}]
+      set head_after_cas [db one {SELECT dolt_hashof('HEAD')}]
+      set plan_after_cas [db eval {SELECT action, commit_message FROM dolt_rebase ORDER BY rebase_order}]
+      if {$reopen} {
+        db close
+        sqlite3 db "[file normalize test.db]/dolt_rebase_feat"
+      }
+      sqlite3 peer $path
+      peer eval {DELETE FROM t WHERE id = 900}
+      peer close
+      set r_ok [catchsql {SELECT dolt_rebase('--continue')}]
+      list [lindex $r_edit 0] \
+           $r_cas \
+           [expr {$head_after_cas eq $edit_head}] \
+           $plan_after_cas \
+           [lindex $r_ok 0] [string match {*Successfully rebased*} [lindex $r_ok 1]] \
+           [db one {SELECT active_branch()}] \
+           [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+           [db eval {SELECT id, v FROM t ORDER BY id}] \
+           [db one {PRAGMA integrity_check}]
+    } [list 0 {1 {rebase aborted due to changes in branch feat}} 1 [list $fold f2] 0 1 feat [list $expected_msg m1 base] {1 1 2 2 3 3 10 10} ok]
+  }
+}
+
 finish_test
