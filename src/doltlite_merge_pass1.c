@@ -576,6 +576,7 @@ static int mergePass1AppendSigRow(
 }
 
 int doltliteTablePkSignature(
+  sqlite3 *db,
   const char *zSql,
   const char *zTableName,
   char **pzSig
@@ -587,10 +588,8 @@ int doltliteTablePkSignature(
   int rc;
 
   *pzSig = 0;
-  rc = sqlite3_open(":memory:", &tmp);
+  rc = doltliteOpenSchemaScratchDb(db, &tmp);
   if( rc!=SQLITE_OK ) goto done;
-  /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-  tmp->mDbFlags |= DBFLAG_DoltliteDump;
   rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
   /* Force schema load into tmp->aDb[0].pSchema before sqlite3FindTable(). */
@@ -657,10 +656,12 @@ static int mergePass1CheckPrimaryKeysMatch(
     return SQLITE_OK;
   }
 
-  rc = doltliteTablePkSignature(ancSE->zSql, zName, &zAncSig);
-  if( rc==SQLITE_OK ) rc = doltliteTablePkSignature(ourSE->zSql, zName, &zOursSig);
+  rc = doltliteTablePkSignature(c->db, ancSE->zSql, zName, &zAncSig);
   if( rc==SQLITE_OK ){
-    rc = doltliteTablePkSignature(theirSE->zSql, zName, &zTheirsSig);
+    rc = doltliteTablePkSignature(c->db, ourSE->zSql, zName, &zOursSig);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteTablePkSignature(c->db, theirSE->zSql, zName, &zTheirsSig);
   }
   if( rc==SQLITE_OK ){
     vsTheirs = sqlite3_stricmp(zOursSig, zTheirsSig)!=0

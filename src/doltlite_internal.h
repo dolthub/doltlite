@@ -2336,8 +2336,9 @@ int doltliteMergeCatalogs(sqlite3 *db,
 void doltliteFreeNameList(char **az, int n);
 int doltliteFtsIsContentless(Table *pTab);
 int doltliteRebuildVirtualTables(sqlite3 *db, char **azRebuild, int nRebuild);
-int doltliteTablePkSignature(const char *zSql, const char *zTableName,
-                             char **pzSig);
+int doltliteOpenSchemaScratchDb(sqlite3 *db, sqlite3 **ppTmp);
+int doltliteTablePkSignature(sqlite3 *db, const char *zSql,
+                             const char *zTableName, char **pzSig);
 int doltliteIndexSchemaRowsDifferForTable(SchemaEntry *aA, int nA,
     SchemaEntry *aB, int nB, const char *zTable);
 int doltliteDisjoinCatalogEntries(sqlite3 *db,

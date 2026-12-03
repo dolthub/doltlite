@@ -741,7 +741,7 @@ static int changeIsSchemaOnly(
     int toRec = pToCi->aColToRec ? pToCi->aColToRec[i] : i;
     int fromRec;
     for(fromIdx=0; fromIdx<pFromCi->nCol; fromIdx++){
-      if( strcmp(pFromCi->azName[fromIdx], pToCi->azName[i])==0 ) break;
+      if( sqlite3_stricmp(pFromCi->azName[fromIdx], pToCi->azName[i])==0 ) break;
     }
     if( fromIdx>=pFromCi->nCol ){
       /* A new VIRTUAL column is not stored, and neither is a trailing
@@ -773,7 +773,7 @@ static int changeIsSchemaOnly(
     int toIdx;
     int fromRec;
     for(toIdx=0; toIdx<pToCi->nCol; toIdx++){
-      if( strcmp(pToCi->azName[toIdx], pFromCi->azName[i])==0 ) break;
+      if( sqlite3_stricmp(pToCi->azName[toIdx], pFromCi->azName[i])==0 ) break;
     }
     if( toIdx<pToCi->nCol ) continue;
     fromRec = pFromCi->aColToRec ? pFromCi->aColToRec[i] : i;

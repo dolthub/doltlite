@@ -281,6 +281,57 @@ run_test "commit_diff_summary_keeps_ignored_table" \
      FROM dolt_diff_summary('HEAD~1','HEAD') ORDER BY to_table_name;" \
   $'|dolt_ignore|added\n|tmp_secret|added' "$HIST_DB"
 
-rm -f "$DIFF_DB" "$HIST_DB"
+# Issue #6247: dolt_diff_summary must not hide dropped tracked tables or
+# force-staged tables matching dolt_ignore; only untracked WORKING-only tables
+# are ignored.
+DROP_IG_DB=/tmp/test_ignore_drop_summary_$$.db
+rm -f "$DROP_IG_DB"
+echo "CREATE TABLE ig_one(id INTEGER PRIMARY KEY);
+INSERT INTO ig_one VALUES(1);
+INSERT INTO dolt_ignore VALUES('ig_*', 1);
+SELECT dolt_add('-f', 'ig_one');
+SELECT dolt_add('-A');
+SELECT dolt_commit('-m', 'c1');
+DROP TABLE ig_one;" | $DOLTLITE "$DROP_IG_DB" >/dev/null
+
+run_test "diff_summary_shows_dropped_tracked_ignored_table" \
+  "SELECT coalesce(from_table_name,'') || '|' || coalesce(to_table_name,'') || '|' || diff_type || '|' || data_change || '|' || schema_change
+     FROM dolt_diff_summary('HEAD','WORKING');" \
+  "ig_one||dropped|1|1" "$DROP_IG_DB"
+
+run_test "diff_summary_reverse_shows_dropped_tracked_ignored_table" \
+  "SELECT coalesce(from_table_name,'') || '|' || coalesce(to_table_name,'') || '|' || diff_type || '|' || data_change || '|' || schema_change
+     FROM dolt_diff_summary('WORKING','HEAD');" \
+  "|ig_one|added|1|1" "$DROP_IG_DB"
+
+STAGE_IG_DB=/tmp/test_ignore_staged_summary_$$.db
+rm -f "$STAGE_IG_DB"
+echo "CREATE TABLE keep(id INTEGER PRIMARY KEY);
+INSERT INTO dolt_ignore VALUES('ig_*', 1);
+SELECT dolt_commit('-Am', 'c1');
+CREATE TABLE ig_staged(id INTEGER PRIMARY KEY);
+CREATE TABLE ig_untracked(id INTEGER PRIMARY KEY);
+SELECT dolt_add('-f', 'ig_staged');" | $DOLTLITE "$STAGE_IG_DB" >/dev/null
+
+run_test "diff_summary_shows_force_staged_ignored_in_staged" \
+  "SELECT coalesce(from_table_name,'') || '|' || coalesce(to_table_name,'') || '|' || diff_type
+     FROM dolt_diff_summary('HEAD','STAGED') ORDER BY to_table_name;" \
+  "|ig_staged|added" "$STAGE_IG_DB"
+
+run_test "diff_summary_shows_force_staged_hides_untracked_in_working" \
+  "SELECT coalesce(from_table_name,'') || '|' || coalesce(to_table_name,'') || '|' || diff_type
+     FROM dolt_diff_summary('HEAD','WORKING') ORDER BY to_table_name;" \
+  "|ig_staged|added" "$STAGE_IG_DB"
+
+run_test "diff_summary_working_to_head_shows_force_staged_hides_untracked" \
+  "SELECT coalesce(from_table_name,'') || '|' || coalesce(to_table_name,'') || '|' || diff_type
+     FROM dolt_diff_summary('WORKING','HEAD') ORDER BY from_table_name;" \
+  "ig_staged||dropped" "$STAGE_IG_DB"
+
+run_test "diff_summary_staged_to_working_hides_untracked" \
+  "SELECT count(*) FROM dolt_diff_summary('STAGED','WORKING');" \
+  "0" "$STAGE_IG_DB"
+
+rm -f "$DIFF_DB" "$HIST_DB" "$DROP_IG_DB" "$STAGE_IG_DB"
 
 dltest_finish

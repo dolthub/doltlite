@@ -79,4 +79,48 @@ do_faultsim_test collation-replacement-oom -faults oom-* -prep {
   }
 }
 
+# Issue #6246: dolt_diff_stat and dolt_diff_summary must copy custom collations
+# into scratch schema dbs instead of failing or falsely reporting PK changes.
+reset_db
+db collate mycoll replacement_compare
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT COLLATE mycoll);
+  INSERT INTO t VALUES (1, 'a');
+  SELECT dolt_commit('-Am', 'c1');
+  UPDATE t SET name = 'b' WHERE id = 1;
+  SELECT dolt_commit('-Am', 'c2');
+  ALTER TABLE t ADD COLUMN extra INT;
+  SELECT dolt_commit('-Am', 'c3');
+}
+do_execsql_test custom-collation-diff-stat-update {
+  SELECT table_name, rows_unmodified, rows_modified, cells_modified
+  FROM dolt_diff_stat('HEAD~2', 'HEAD~1');
+} {t 0 1 1}
+do_execsql_test custom-collation-diff-stat-schema {
+  SELECT table_name, rows_unmodified, rows_modified, cells_added
+  FROM dolt_diff_stat('HEAD~1', 'HEAD');
+} {t 1 0 1}
+do_execsql_test custom-collation-diff-summary-unfiltered {
+  SELECT from_table_name, to_table_name, diff_type, data_change, schema_change
+  FROM dolt_diff_summary('HEAD~1', 'HEAD');
+} {t t modified 0 1}
+do_execsql_test custom-collation-diff-summary-filtered {
+  SELECT from_table_name, to_table_name, diff_type, data_change, schema_change
+  FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');
+} {t t modified 0 1}
+
+# Also test custom collation in a three-way merge (doltliteTablePkSignature).
+execsql {
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET extra = 42 WHERE id = 1;
+  SELECT dolt_commit('-Am', 'feat edit');
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES (2, 'c', 7);
+  SELECT dolt_commit('-Am', 'main insert');
+}
+do_execsql_test custom-collation-merge {
+  SELECT length(dolt_merge('feat'));
+  SELECT id, name, extra FROM t ORDER BY id;
+} {40 1 b 42 2 c 7}
+
 finish_test

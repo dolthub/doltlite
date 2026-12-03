@@ -41,6 +41,22 @@ static int doltliteRecordFirstInt(const u8 *pRec, int nRec, i64 *pOut){
     *pOut = dlReadIntBytes(pBody, nB);
     return 1;
   }
+  if( serial==7 ){
+    u64 bits = 0;
+    double d = 0.0;
+    int i;
+    if( nBody<8 ) return 0;
+    for(i=0; i<8; i++) bits = (bits<<8) | pBody[i];
+    memcpy(&d, &bits, 8);
+    if( d >= -9223372036854775808.0 && d < 9223372036854775808.0 ){
+      i64 iv = (i64)d;
+      if( (double)iv == d ){
+        *pOut = iv;
+        return 1;
+      }
+    }
+    return 0;
+  }
   return 0;
 }
 
@@ -196,6 +212,19 @@ int doltliteFieldValuesEqual(
   return memcmp(pA+aOff, pB+bOff, aLen)==0;
 }
 
+static void applyRealAffinity(DoltliteSerialValue *pVal, u8 affinity){
+#ifndef SQLITE_OMIT_FLOATING_POINT
+  if( affinity==SQLITE_AFF_REAL && pVal->eType==SQLITE_INTEGER ){
+    pVal->eType = SQLITE_FLOAT;
+    pVal->r = (double)pVal->i;
+    pVal->i = 0;
+  }
+#else
+  (void)pVal;
+  (void)affinity;
+#endif
+}
+
 static int serialValuesEqual(
   const DoltliteSerialValue *pA,
   const DoltliteSerialValue *pB
@@ -253,10 +282,18 @@ int doltliteRecordColValuesEqual(
   int toRec = (pToCi && pToCi->aColToRec
                && toCol>=0 && toCol<pToCi->nCol)
               ? pToCi->aColToRec[toCol] : toCol;
+  u8 fromAff = (pFromCi && pFromCi->aAffinity
+                && fromCol>=0 && fromCol<pFromCi->nCol)
+               ? pFromCi->aAffinity[fromCol] : SQLITE_AFF_BLOB;
+  u8 toAff = (pToCi && pToCi->aAffinity
+              && toCol>=0 && toCol<pToCi->nCol)
+             ? pToCi->aAffinity[toCol] : SQLITE_AFF_BLOB;
   DoltliteSerialValue vFrom, vTo;
 
   if( fromRec>=0 && fromRec<pFromRi->nField
-   && toRec>=0 && toRec<pToRi->nField ){
+   && toRec>=0 && toRec<pToRi->nField
+   && (pFromRi->aType[fromRec]==pToRi->aType[toRec]
+       || (fromAff!=SQLITE_AFF_REAL && toAff!=SQLITE_AFF_REAL)) ){
     return doltliteFieldValuesEqual(
         pFromRi->aType[fromRec], pFromRec, nFromRec, pFromRi->aOffset[fromRec],
         pToRi->aType[toRec],     pToRec,   nToRec,   pToRi->aOffset[toRec]);
@@ -268,6 +305,7 @@ int doltliteRecordColValuesEqual(
                                      &vFrom)!=SQLITE_OK ){
       return 0;
     }
+    applyRealAffinity(&vFrom, fromAff);
   }else if( pFromCi && pFromCi->aDefault && fromCol>=0 && fromCol<pFromCi->nCol ){
     vFrom = pFromCi->aDefault[fromCol];
   }
@@ -278,10 +316,25 @@ int doltliteRecordColValuesEqual(
                                      &vTo)!=SQLITE_OK ){
       return 0;
     }
+    applyRealAffinity(&vTo, toAff);
   }else if( pToCi && pToCi->aDefault && toCol>=0 && toCol<pToCi->nCol ){
     vTo = pToCi->aDefault[toCol];
   }
   return serialValuesEqual(&vFrom, &vTo);
+}
+
+static int isDiffNonPkStored(const DoltliteColInfo *ci, int i, int *piSlot){
+  int iSlot = ci->aColToRec ? ci->aColToRec[i] : i;
+  if( iSlot<0 || i==ci->iPkCol || (!ci->bHasRowid && iSlot<ci->nPk) ){
+    return 0;
+  }
+  *piSlot = iSlot;
+  return 1;
+}
+
+static u8 diffColAffinity(const DoltliteColInfo *ci, int i){
+  return (ci && ci->aAffinity && i>=0 && i<ci->nCol)
+         ? ci->aAffinity[i] : SQLITE_AFF_BLOB;
 }
 
 int doltliteDiffLayoutInit(
@@ -291,40 +344,168 @@ int doltliteDiffLayoutInit(
 ){
   int i, j;
   int moved = 0;
+  int dfltChanged = 0;
+  int active = 0;
+  int nFromMax = 0, nToMax = 0;
+  int nCap;
+  u8 *aFromMatched = 0;
+  u8 *aToMatched = 0;
+  DoltliteSerialValue nullVal;
+
+  memset(&nullVal, 0, sizeof(nullVal));
+  nullVal.eType = SQLITE_NULL;
+
   if( pFrom->nCol==0 || pTo->nCol==0 ) return SQLITE_OK;
-  pLayout->aSlot = sqlite3_malloc64(pTo->nCol * sizeof(*pLayout->aSlot));
-  if( !pLayout->aSlot ) return SQLITE_NOMEM;
-  memset(pLayout->aSlot, 0, (size_t)pTo->nCol * sizeof(*pLayout->aSlot));
+  nCap = pFrom->nCol + pTo->nCol;
+  pLayout->aSlot = sqlite3_malloc64((sqlite3_uint64)nCap * sizeof(*pLayout->aSlot));
+  aFromMatched = sqlite3_malloc64((sqlite3_uint64)nCap);
+  if( !pLayout->aSlot || !aFromMatched ){
+    sqlite3_free(aFromMatched);
+    doltliteDiffLayoutClear(pLayout);
+    return SQLITE_NOMEM;
+  }
+  memset(pLayout->aSlot, 0, (size_t)nCap * sizeof(*pLayout->aSlot));
+  memset(aFromMatched, 0, (size_t)nCap);
+  aToMatched = aFromMatched + pFrom->nCol;
+
+  for(j=0; j<pFrom->nCol; j++){
+    int s = pFrom->aColToRec ? pFrom->aColToRec[j] : j;
+    if( s+1 > nFromMax ) nFromMax = s+1;
+  }
   for(i=0; i<pTo->nCol; i++){
-    int iTo = pTo->aColToRec ? pTo->aColToRec[i] : i;
-    if( iTo<0 || i==pTo->iPkCol || (!pTo->bHasRowid && iTo<pTo->nPk) ){
-      continue;
-    }
+    int s = pTo->aColToRec ? pTo->aColToRec[i] : i;
+    if( s+1 > nToMax ) nToMax = s+1;
+  }
+
+  for(i=0; i<pTo->nCol; i++){
+    int iTo;
+    if( !isDiffNonPkStored(pTo, i, &iTo) ) continue;
     for(j=0; j<pFrom->nCol; j++){
       int iFrom;
       int rc;
+      struct DoltliteDiffSlot *pSlot;
       if( sqlite3_stricmp(pFrom->azName[j], pTo->azName[i])!=0 ) continue;
-      iFrom = pFrom->aColToRec ? pFrom->aColToRec[j] : j;
-      if( iFrom<0 || j==pFrom->iPkCol
-       || (!pFrom->bHasRowid && iFrom<pFrom->nPk) ) break;
-      pLayout->aSlot[pLayout->nSlot].iFrom = iFrom;
-      pLayout->aSlot[pLayout->nSlot].iTo = iTo;
+      aFromMatched[j] = 1;
+      aToMatched[i] = 1;
+      if( !isDiffNonPkStored(pFrom, j, &iFrom) ) break;
+      pSlot = &pLayout->aSlot[pLayout->nSlot];
+      pSlot->iFrom = iFrom;
+      pSlot->iTo = iTo;
+      pSlot->fromAff = diffColAffinity(pFrom, j);
+      pSlot->toAff = diffColAffinity(pTo, i);
       rc = copySerialValue(pFrom->aDefault ? &pFrom->aDefault[j] : 0,
-                           &pLayout->aSlot[pLayout->nSlot].fromDflt);
+                           &pSlot->fromDflt);
       if( rc==SQLITE_OK ){
         rc = copySerialValue(pTo->aDefault ? &pTo->aDefault[i] : 0,
-                             &pLayout->aSlot[pLayout->nSlot].toDflt);
+                             &pSlot->toDflt);
       }
       pLayout->nSlot++;
       if( rc!=SQLITE_OK ){
+        sqlite3_free(aFromMatched);
         doltliteDiffLayoutClear(pLayout);
         return rc;
       }
       moved |= iFrom!=iTo;
+      if( !serialValuesEqual(&pSlot->fromDflt, &pSlot->toDflt) ){
+        dfltChanged = 1;
+      }
       break;
     }
   }
-  if( !moved ) doltliteDiffLayoutClear(pLayout);
+
+  /* Without slot shifts, an unmatched column at the same slot with the same
+  ** affinity and default is indistinguishable from an in-place RENAME COLUMN
+  ** and keeps zero-diff semantics. */
+  if( !moved ){
+    for(i=0; i<pTo->nCol; i++){
+      int iTo;
+      u8 toAff;
+      const DoltliteSerialValue *pToDflt;
+      if( aToMatched[i] || !isDiffNonPkStored(pTo, i, &iTo) ) continue;
+      toAff = diffColAffinity(pTo, i);
+      pToDflt = pTo->aDefault ? &pTo->aDefault[i] : &nullVal;
+      for(j=0; j<pFrom->nCol; j++){
+        int iFrom;
+        u8 fromAff;
+        const DoltliteSerialValue *pFromDflt;
+        int rc;
+        struct DoltliteDiffSlot *pSlot;
+        if( aFromMatched[j] || !isDiffNonPkStored(pFrom, j, &iFrom) ) continue;
+        if( iFrom!=iTo ) continue;
+        fromAff = diffColAffinity(pFrom, j);
+        pFromDflt = pFrom->aDefault ? &pFrom->aDefault[j] : &nullVal;
+        if( fromAff!=toAff || !serialValuesEqual(pFromDflt, pToDflt) ) continue;
+        aFromMatched[j] = 1;
+        aToMatched[i] = 1;
+        pSlot = &pLayout->aSlot[pLayout->nSlot];
+        pSlot->iFrom = iFrom;
+        pSlot->iTo = iTo;
+        pSlot->fromAff = fromAff;
+        pSlot->toAff = toAff;
+        rc = copySerialValue(pFrom->aDefault ? &pFrom->aDefault[j] : 0,
+                             &pSlot->fromDflt);
+        if( rc==SQLITE_OK ){
+          rc = copySerialValue(pTo->aDefault ? &pTo->aDefault[i] : 0,
+                               &pSlot->toDflt);
+        }
+        pLayout->nSlot++;
+        if( rc!=SQLITE_OK ){
+          sqlite3_free(aFromMatched);
+          doltliteDiffLayoutClear(pLayout);
+          return rc;
+        }
+        break;
+      }
+    }
+  }
+
+  for(i=0; i<pTo->nCol; i++){
+    int iTo, rc;
+    struct DoltliteDiffSlot *pSlot;
+    if( aToMatched[i] || !isDiffNonPkStored(pTo, i, &iTo) ) continue;
+    pSlot = &pLayout->aSlot[pLayout->nSlot];
+    pSlot->iFrom = -1;
+    pSlot->iTo = iTo;
+    pSlot->fromAff = SQLITE_AFF_BLOB;
+    pSlot->toAff = diffColAffinity(pTo, i);
+    pSlot->fromDflt.eType = SQLITE_NULL;
+    rc = copySerialValue(pTo->aDefault ? &pTo->aDefault[i] : 0, &pSlot->toDflt);
+    pLayout->nSlot++;
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(aFromMatched);
+      doltliteDiffLayoutClear(pLayout);
+      return rc;
+    }
+    if( iTo<nFromMax || pSlot->toDflt.eType!=SQLITE_NULL ){
+      active = 1;
+    }
+  }
+
+  for(j=0; j<pFrom->nCol; j++){
+    int iFrom, rc;
+    struct DoltliteDiffSlot *pSlot;
+    if( aFromMatched[j] || !isDiffNonPkStored(pFrom, j, &iFrom) ) continue;
+    pSlot = &pLayout->aSlot[pLayout->nSlot];
+    pSlot->iFrom = iFrom;
+    pSlot->iTo = -1;
+    pSlot->fromAff = diffColAffinity(pFrom, j);
+    pSlot->toAff = SQLITE_AFF_BLOB;
+    rc = copySerialValue(pFrom->aDefault ? &pFrom->aDefault[j] : 0,
+                         &pSlot->fromDflt);
+    pSlot->toDflt.eType = SQLITE_NULL;
+    pLayout->nSlot++;
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(aFromMatched);
+      doltliteDiffLayoutClear(pLayout);
+      return rc;
+    }
+    if( iFrom<nToMax || pSlot->fromDflt.eType!=SQLITE_NULL ){
+      active = 1;
+    }
+  }
+
+  sqlite3_free(aFromMatched);
+  if( !moved && !dfltChanged && !active ) doltliteDiffLayoutClear(pLayout);
   return SQLITE_OK;
 }
 
@@ -356,7 +537,22 @@ static int doltliteDiffSharedValuesEqual(
   for(i=0; *pEqual && i<pLayout->nSlot; i++){
     int f = pLayout->aSlot[i].iFrom;
     int t = pLayout->aSlot[i].iTo;
-    if( f<from.nField && t<to.nField ){
+    if( f<0 ){
+      if( t<to.nField || pLayout->aSlot[i].toDflt.eType!=SQLITE_NULL ){
+        *pEqual = 0;
+      }
+      continue;
+    }
+    if( t<0 ){
+      if( f<from.nField || pLayout->aSlot[i].fromDflt.eType!=SQLITE_NULL ){
+        *pEqual = 0;
+      }
+      continue;
+    }
+    if( f<from.nField && t<to.nField
+     && (from.aType[f]==to.aType[t]
+         || (pLayout->aSlot[i].fromAff!=SQLITE_AFF_REAL
+             && pLayout->aSlot[i].toAff!=SQLITE_AFF_REAL)) ){
       *pEqual = doltliteFieldValuesEqual(
           from.aType[f], pFrom, nFrom, from.aOffset[f],
           to.aType[t], pTo, nTo, to.aOffset[t]);
@@ -367,6 +563,7 @@ static int doltliteDiffSharedValuesEqual(
           *pEqual = 0;
           break;
         }
+        applyRealAffinity(&vFrom, pLayout->aSlot[i].fromAff);
       }else{
         vFrom = pLayout->aSlot[i].fromDflt;
       }
@@ -375,6 +572,7 @@ static int doltliteDiffSharedValuesEqual(
           *pEqual = 0;
           break;
         }
+        applyRealAffinity(&vTo, pLayout->aSlot[i].toAff);
       }else{
         vTo = pLayout->aSlot[i].toDflt;
       }
@@ -1071,6 +1269,24 @@ static int genEvalCopyCollations(sqlite3 *src, sqlite3 *dst){
   return rc;
 }
 
+int doltliteOpenSchemaScratchDb(sqlite3 *db, sqlite3 **ppTmp){
+  sqlite3 *tmp = 0;
+  int rc;
+  *ppTmp = 0;
+  rc = sqlite3_open(":memory:", &tmp);
+  if( rc==SQLITE_OK ){
+    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
+    tmp->mDbFlags |= DBFLAG_DoltliteDump;
+    rc = genEvalCopyCollations(db, tmp);
+  }
+  if( rc!=SQLITE_OK ){
+    if( tmp ) sqlite3_close(tmp);
+    return rc;
+  }
+  *ppTmp = tmp;
+  return SQLITE_OK;
+}
+
 static void genEvalRelaxTable(sqlite3 *db, const char *zTable){
   Table *pTab = sqlite3FindTable(db, zTable, "main");
   if( pTab ){
@@ -1102,12 +1318,7 @@ static int genEvalCreate(sqlite3 *db, DoltliteColInfo *ci){
     return SQLITE_NOMEM;
   }
   memset(ev->apSel, 0, (size_t)ci->nCol * sizeof(sqlite3_stmt*));
-  rc = sqlite3_open(":memory:", &ev->db);
-  if( rc==SQLITE_OK ){
-    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-    ev->db->mDbFlags |= DBFLAG_DoltliteDump;
-    rc = genEvalCopyCollations(db, ev->db);
-  }
+  rc = doltliteOpenSchemaScratchDb(db, &ev->db);
   if( rc==SQLITE_OK ){
     rc = sqlite3_exec(ev->db,
         "PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;",

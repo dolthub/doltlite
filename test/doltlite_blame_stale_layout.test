@@ -286,4 +286,75 @@ do_execsql_test branch-pk-affinity.real {
   SELECT typeof(id), id, message FROM dolt_blame_t WHERE id='1';
 } {real 1.0 c2}
 
+# Issue #6245: dropped + added columns whose raw record bytes match must still
+# be detected by dolt_diff_<t>, dolt_diff_stat, dolt_diff_summary, and dolt_blame_<t>.
+# Case A: no shared non-PK column (a dropped, b added with DEFAULT 10 matching a=10).
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+  INSERT INTO t VALUES (1, 10);
+  SELECT dolt_commit('-Am', 'c1');
+  ALTER TABLE t DROP COLUMN a;
+  ALTER TABLE t ADD COLUMN b INT DEFAULT 10;
+  SELECT dolt_commit('-Am', 'c2');
+}
+do_execsql_test drop-add-same-bytes-case-a.diff {
+  SELECT from_id, quote(from_b), to_id, to_b, diff_type
+  FROM dolt_diff_t('HEAD~1', 'HEAD');
+} {1 NULL 1 10 modified}
+do_execsql_test drop-add-same-bytes-case-a.stat {
+  SELECT rows_unmodified, rows_modified, cells_modified
+  FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');
+} {0 1 1}
+do_execsql_test drop-add-same-bytes-case-a.summary {
+  SELECT diff_type, data_change, schema_change
+  FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');
+} {modified 1 1}
+do_execsql_test drop-add-same-bytes-case-a.blame {
+  SELECT id, message FROM dolt_blame_t ORDER BY id;
+} {1 c2}
+
+# Case B: shared column shifts and raw bytes match for id=1 (10,10 -> 10,10).
+reset_db
+execsql {
+  CREATE TABLE t2(id INTEGER PRIMARY KEY, a INT, b INT);
+  INSERT INTO t2 VALUES (1, 10, 10), (2, 10, 20);
+  SELECT dolt_commit('-Am', 'c1');
+  ALTER TABLE t2 DROP COLUMN a;
+  ALTER TABLE t2 ADD COLUMN c INT DEFAULT 10;
+  SELECT dolt_commit('-Am', 'c2');
+}
+do_execsql_test drop-add-same-bytes-case-b.diff {
+  SELECT to_id, from_b, to_b, quote(from_c), to_c, diff_type
+  FROM dolt_diff_t2('HEAD~1', 'HEAD') ORDER BY to_id;
+} {1 10 10 NULL 10 modified 2 20 20 NULL 10 modified}
+do_execsql_test drop-add-same-bytes-case-b.stat {
+  SELECT rows_unmodified, rows_modified, cells_modified
+  FROM dolt_diff_stat('HEAD~1', 'HEAD', 't2');
+} {0 2 2}
+do_execsql_test drop-add-same-bytes-case-b.summary {
+  SELECT diff_type, data_change, schema_change
+  FROM dolt_diff_summary('HEAD~1', 'HEAD', 't2');
+} {modified 1 1}
+do_execsql_test drop-add-same-bytes-case-b.blame {
+  SELECT id, message FROM dolt_blame_t2 ORDER BY id;
+} {1 c2 2 c2}
+
+# Pure in-place RENAME COLUMN must remain schema-only with unchanged blame.
+reset_db
+execsql {
+  CREATE TABLE t3(id INTEGER PRIMARY KEY, a INT);
+  INSERT INTO t3 VALUES (1, 10), (2, 20);
+  SELECT dolt_commit('-Am', 'c1');
+  ALTER TABLE t3 RENAME COLUMN a TO b;
+  SELECT dolt_commit('-Am', 'c2');
+}
+do_execsql_test rename-column-stays-schema-only {
+  SELECT count(*) FROM dolt_diff_t3('HEAD~1', 'HEAD');
+  SELECT count(*) FROM dolt_diff_stat('HEAD~1', 'HEAD', 't3');
+  SELECT diff_type, data_change, schema_change
+  FROM dolt_diff_summary('HEAD~1', 'HEAD', 't3');
+  SELECT id, message FROM dolt_blame_t3 ORDER BY id;
+} {0 0 modified 0 1 1 c1 2 c1}
+
 finish_test

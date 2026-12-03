@@ -561,6 +561,46 @@ run_test "all_pk_add_null_col_genuine_change" \
   "SELECT from_a || '|' || from_b || '|' || coalesce(from_c,'NULL') || '|' || to_a || '|' || to_b || '|' || to_c || '|' || diff_type FROM dolt_diff_t('HEAD~2','HEAD');" \
   "3|4|NULL|3|4|7|modified" "$DB21"
 
-rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DB12" "$DB13" "$DB14" "$DB15" "$DB16" "$DB17" "$DB18" "$DB19" "$DB20" "$DB21"
+# Issue #6248: case-only column rename alongside a row rewrite must not be
+# treated as a new column by changeIsSchemaOnly or dsBuildColMap.
+DB22=/tmp/test_diff_alter22_$$.db; rm -f "$DB22"
+echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+INSERT INTO t VALUES (1, 10, NULL);
+SELECT dolt_commit('-Am', 'c1');
+ALTER TABLE t RENAME COLUMN a TO A;
+ALTER TABLE t DROP COLUMN b;
+SELECT dolt_commit('-Am', 'c2');" | $DOLTLITE "$DB22" > /dev/null 2>&1
+
+run_test "case_only_col_rename_drop_null_diff_empty" \
+  "SELECT count(*) FROM dolt_diff_t('HEAD~1','HEAD');" \
+  "0" "$DB22"
+
+run_test "case_only_col_rename_drop_null_stat_zero" \
+  "SELECT coalesce(sum(rows_modified),0) || '|' || coalesce(sum(cells_modified),0) FROM dolt_diff_stat('HEAD~1','HEAD','t');" \
+  "0|0" "$DB22"
+
+run_test "case_only_col_rename_drop_null_summary_no_data_change" \
+  "SELECT diff_type || '|' || data_change || '|' || schema_change FROM dolt_diff_summary('HEAD~1','HEAD','t');" \
+  "modified|0|1" "$DB22"
+
+# Part of #6269: filtered dolt_diff_summary must agree with unfiltered on
+# case-only table renames.
+DB23=/tmp/test_diff_alter23_$$.db; rm -f "$DB23"
+echo "CREATE TABLE foo(id INT PRIMARY KEY, v TEXT);
+INSERT INTO foo VALUES (1, 'a');
+SELECT dolt_commit('-Am', 'c1');
+ALTER TABLE foo RENAME TO foo_tmp;
+ALTER TABLE foo_tmp RENAME TO Foo;
+SELECT dolt_commit('-Am', 'c2');" | $DOLTLITE "$DB23" > /dev/null 2>&1
+
+run_test "case_only_table_rename_summary_unfiltered" \
+  "SELECT from_table_name || '|' || to_table_name || '|' || diff_type || '|' || data_change || '|' || schema_change FROM dolt_diff_summary('HEAD~1','HEAD');" \
+  "foo|Foo|renamed|0|1" "$DB23"
+
+run_test "case_only_table_rename_summary_filtered" \
+  "SELECT from_table_name || '|' || to_table_name || '|' || diff_type || '|' || data_change || '|' || schema_change FROM dolt_diff_summary('HEAD~1','HEAD','Foo');" \
+  "foo|Foo|renamed|0|1" "$DB23"
+
+rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DB12" "$DB13" "$DB14" "$DB15" "$DB16" "$DB17" "$DB18" "$DB19" "$DB20" "$DB21" "$DB22" "$DB23"
 
 dltest_finish

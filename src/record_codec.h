@@ -158,6 +158,8 @@ struct DoltliteDiffLayout {
   struct DoltliteDiffSlot {
     int iFrom;
     int iTo;
+    u8 fromAff;
+    u8 toAff;
     DoltliteSerialValue fromDflt;
     DoltliteSerialValue toDflt;
   } *aSlot;
