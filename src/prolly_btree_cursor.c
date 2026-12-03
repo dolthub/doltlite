@@ -179,7 +179,7 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
   }
   CLEAR_CACHED_SEEK_KEY(pCur);
   prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-  if( nAvail!=nVal ) nVal = 0;
+  if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0 ) nVal = 0;
   pCur->pCachedPayload = nVal>0 ? (u8*)pVal : 0;
   pCur->nCachedPayload = nVal>0 ? nVal : 0;
   pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
@@ -354,6 +354,7 @@ static int materializeDeferredMergedSeek(BtCursor *pCur){
   if( rc!=SQLITE_OK ) return rc;
   if( res==0 ){
     pCur->eState = CURSOR_VALID;
+    pCur->mergeStepDir = 1;
     /* BOTH shadows the tree; getCursorPayload prefers the cache. */
     if( pCur->mergeSrc==MERGE_SRC_TREE ){
       cacheCurrentTreePayloadIfIntKey(pCur);
@@ -391,6 +392,7 @@ int materializeDeferredMergedSeekBackward(BtCursor *pCur){
   if( rc!=SQLITE_OK ) return rc;
   if( res==0 ){
     pCur->eState = CURSOR_VALID;
+    pCur->mergeStepDir = -1;
     if( pCur->mergeSrc==MERGE_SRC_TREE ){
       cacheCurrentTreePayloadIfIntKey(pCur);
     }

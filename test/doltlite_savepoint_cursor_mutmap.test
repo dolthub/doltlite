@@ -287,4 +287,133 @@ do_test doltlite_savepoint_cursor_mutmap-2.2 {
   list $rc $exists $ephem_cnt $real_rows $ic
 } {1 0 0 {10 real} ok}
 
+# WITHOUT ROWID row-value range probes with pending deletes, updates, and inserts.
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.0 {
+  CREATE TABLE wr_rv(a INT PRIMARY KEY, b TEXT) WITHOUT ROWID;
+  INSERT INTO wr_rv VALUES (1, 'm'), (2, 'two'), (3, 'three');
+  CREATE TABLE wr_pkonly(a INT PRIMARY KEY) WITHOUT ROWID;
+  INSERT INTO wr_pkonly VALUES (10), (30);
+} {}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.1 {
+  SELECT a, b FROM wr_rv WHERE (a, b) >= (1, 'z') ORDER BY a;
+} {2 two 3 three}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.2 {
+  SELECT a, b FROM wr_rv WHERE (a, b) <= (1, 'a') ORDER BY a;
+} {}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.3 {
+  SELECT a, b FROM wr_rv WHERE (a, b) < (1, 'z') ORDER BY a;
+} {1 m}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.4 {
+  SELECT a, b FROM wr_rv WHERE (a, b) > (1, 'a') ORDER BY a;
+} {1 m 2 two 3 three}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.5 {
+  BEGIN;
+  DELETE FROM wr_rv WHERE a = 1;
+  SELECT a, b FROM wr_rv WHERE (a, b) > (1, 'z') ORDER BY a;
+} {2 two 3 three}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.6 {
+  SELECT a, b FROM wr_rv WHERE (a, b) >= (1, 'a') ORDER BY a;
+} {2 two 3 three}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.7 {
+  SELECT a, b FROM wr_rv WHERE (a, b) <= (1, 'z') ORDER BY a;
+} {}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.8 {
+  ROLLBACK;
+  BEGIN;
+  UPDATE wr_rv SET b = 'aaa' WHERE a = 1;
+  INSERT INTO wr_rv VALUES (4, 'd');
+  SELECT a, b FROM wr_rv WHERE (a, b) >= (1, 'm') ORDER BY a;
+} {2 two 3 three 4 d}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.9 {
+  SELECT a, b FROM wr_rv WHERE (a, b) > (1, 'm') ORDER BY a;
+} {2 two 3 three 4 d}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.10 {
+  SELECT a, b FROM wr_rv WHERE (a, b) <= (1, 'b') ORDER BY a;
+} {1 aaa}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.11 {
+  SELECT a, b FROM wr_rv WHERE (a, b) < (1, 'm') ORDER BY a;
+} {1 aaa}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.12 {
+  UPDATE wr_rv SET b = 'zzz' WHERE a = 1;
+  SELECT a, b FROM wr_rv WHERE (a, b) >= (1, 'm') ORDER BY a;
+} {1 zzz 2 two 3 three 4 d}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.13 {
+  SELECT a, b FROM wr_rv WHERE (a, b) <= (1, 'm') ORDER BY a;
+} {}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.14 {
+  SELECT a, b FROM wr_rv WHERE (a, b) >= (4, 'e') ORDER BY a;
+} {}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.15 {
+  SELECT a, b FROM wr_rv WHERE (a, b) <= (4, 'c') ORDER BY a;
+} {1 zzz 2 two 3 three}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.16 {
+  INSERT INTO wr_pkonly VALUES (20);
+  DELETE FROM wr_pkonly WHERE a = 10;
+  SELECT (SELECT a FROM wr_pkonly WHERE a = 10),
+         (SELECT a FROM wr_pkonly WHERE a = 20),
+         (SELECT a FROM wr_pkonly WHERE a = 30);
+} {{} 20 30}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-3.17 {
+  ROLLBACK;
+  PRAGMA integrity_check;
+} {ok}
+
+# Prefix-elided leaf scanned under a write transaction with a short non-first row.
+do_test doltlite_savepoint_cursor_mutmap-4.0 {
+  execsql {
+    CREATE TABLE elide_sql(pk TEXT PRIMARY KEY, v TEXT);
+    WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<1024)
+      INSERT INTO elide_sql SELECT printf('key_%06d', i),
+        CASE WHEN i=2 THEN 'abc' ELSE printf('%01200d', i) END FROM c;
+  }
+  db close
+  sqlite3 db test.db
+  execsql {
+    PRAGMA cache_size = -128;
+    SELECT sum(length(v)) FROM elide_sql NOT INDEXED;
+    BEGIN;
+    INSERT INTO elide_sql VALUES ('zzz_pending', 'p');
+  }
+  set res [execsql {
+    SELECT pk, v FROM elide_sql NOT INDEXED
+     WHERE pk IN ('key_000002', 'zzz_pending')
+     ORDER BY pk;
+  }]
+  execsql { ROLLBACK; }
+  set res
+} {key_000002 abc zzz_pending p}
+
+# Range rank estimation on (a ASC, b DESC) must not undercount col0 = value.
+do_execsql_test doltlite_savepoint_cursor_mutmap-5.0 {
+  CREATE TABLE rr_sql(a INT NOT NULL, b INT);
+  CREATE INDEX rr_sql_idx ON rr_sql(a ASC, b DESC);
+  WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200)
+    INSERT INTO rr_sql SELECT 5, i FROM c;
+  WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<50)
+    INSERT INTO rr_sql SELECT 6, i FROM c;
+  ANALYZE;
+  SELECT count(*) FROM rr_sql WHERE a <= 5;
+} {200}
+
+do_execsql_test doltlite_savepoint_cursor_mutmap-5.1 {
+  SELECT count(*) FROM rr_sql WHERE a > 5;
+} {50}
+
 finish_test

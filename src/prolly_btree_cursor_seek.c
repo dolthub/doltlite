@@ -270,7 +270,7 @@ static int findMatchingMutMapEntry(
     }
     pRec = pEntry->pVal;
     nRec = pEntry->nVal;
-    if( pEntry->op==PROLLY_EDIT_DELETE ) pMap->nScanSkip++;
+    if( pEntry->op!=PROLLY_EDIT_INSERT ){ pMap->nScanSkip++; lo++; continue; }
 
     if( pMap->isIntKey ){
       lo++;
@@ -280,13 +280,9 @@ static int findMatchingMutMapEntry(
     prefixCmp = memcmp(pEntry->pKey, pSortKey, cmpLen);
     if( prefixCmp>0 ){
       /* First pending row above the key: a landing, not an equality. */
-      if( pEntry->op==PROLLY_EDIT_INSERT ){
-        pMatch = pEntry;
-        cmp = 1;
-        break;
-      }
-      lo++;
-      continue;
+      pMatch = pEntry;
+      cmp = 1;
+      break;
     }
     if( prefixCmp==0 && pEntry->nKey < nSortKey ){
       break;
@@ -311,12 +307,9 @@ static int findMatchingMutMapEntry(
       break;
     }
     /* Prefix-equal but recCmp>0 (lossy numeric encoding): still a landing. */
-    if( pEntry->op==PROLLY_EDIT_INSERT ){
-      pMatch = pEntry;
-      *pEqSeen = (cmp==0 || pIdxKey->eqSeen);
-      break;
-    }
-    lo++;
+    pMatch = pEntry;
+    *pEqSeen = (cmp==0 || pIdxKey->eqSeen);
+    break;
   }
 
   sqlite3_free(pRecBuf);
@@ -519,7 +512,7 @@ static int indexMovetoBuildSeekKey(
   /* Full-PK table-root equality can exact-match the pending map; ranges cannot. */
   if( pCur->pKeyInfo
    && pIdxKey->default_rc == 0
-   && nSeekKeyField == pCur->pKeyInfo->nKeyField
+   && (int)pIdxKey->nField == pCur->pKeyInfo->nKeyField
    && pCur->isTableRoot ){
     *pExactMutMapKey = 1;
   }
@@ -546,7 +539,7 @@ static int indexMovetoExactMutMap(
   *pDone = 0;
   *pDeleted = 0;
   if( !pCur->pKeyInfo
-   || !(exactMutMapKey || nIdxField >= pCur->pKeyInfo->nAllField) ){
+   || !(exactMutMapKey || (!pCur->isTableRoot && nIdxField >= pCur->pKeyInfo->nAllField)) ){
     return SQLITE_OK;
   }
   pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
@@ -570,6 +563,7 @@ static int indexMovetoExactMutMap(
    && !prollyMutMapIsEmpty(pPending) ){
     rc = prollyMutMapFindRc(pPending, pSortKey, nSortKey, 0, &pEntry);
     if( rc!=SQLITE_OK ) return rc;
+    *pDeleted = pEntry && pEntry->op==PROLLY_EDIT_DELETE;
     if( pEntry && pEntry->op==PROLLY_EDIT_INSERT ){
       pCur->pMutMap = pPending;
       setCursorToMutMapEntryPhys(
@@ -752,6 +746,7 @@ static int indexMovetoScanTreeLeaf(
   u8 *pRecBuf;
   int nRecBufAlloc;
   int i;
+  int bSkipOverwritten = pCur->isTableRoot && nSeekKeyField>0 && nSeekKeyField!=(int)pIdxKey->nField;
 
   *pTreeEqSeen = 0;
   if( pCur->pCur.eState!=PROLLY_CURSOR_VALID ) return SQLITE_OK;
@@ -850,7 +845,7 @@ static int indexMovetoScanTreeLeaf(
           ProllyMutMapEntry *mmE = 0;
           rc = prollyMutMapFindScanRc(pCur->pMutMap, pSK, nSK, 0, &mmE);
           if( rc!=SQLITE_OK ) break;
-          if( mmE && mmE->op==PROLLY_EDIT_DELETE ){
+          if( mmE && (mmE->op==PROLLY_EDIT_DELETE || bSkipOverwritten) ){
             /* Not a match: a stale eqSeen lets an equality seek accept the
             ** next row. */
             pIdxKey->eqSeen = 0;
@@ -868,7 +863,7 @@ static int indexMovetoScanTreeLeaf(
           ProllyMutMapEntry *mmE = 0;
           rc = prollyMutMapFindScanRc(pCur->pMutMap, pSK, nSK, 0, &mmE);
           if( rc!=SQLITE_OK ) break;
-          if( mmE && mmE->op==PROLLY_EDIT_DELETE ){
+          if( mmE && (mmE->op==PROLLY_EDIT_DELETE || bSkipOverwritten) ){
             continue;
           }
         }
@@ -951,7 +946,7 @@ static int indexMovetoExactTreeHit(
   if( seekRes==0
    && pCur->pCur.eState==PROLLY_CURSOR_VALID
    && pCur->pKeyInfo
-   && (exactMutMapKey || nIdxField >= pCur->pKeyInfo->nAllField) ){
+   && (exactMutMapKey || (!pCur->isTableRoot && nIdxField >= pCur->pKeyInfo->nAllField)) ){
     if( !isDeleted ){
       *pRes = 0;
       *pEqSeen = 1;
@@ -1124,6 +1119,12 @@ static int keyAboveLoadedRoot(BtCursor *pCur, const u8 *pKey, int nKey){
   return prollyCompareKeys(0, pKey, nKey, 0, pLast, nLast, 0)>0;
 }
 
+static void syncCursorRootAndMutMap(BtCursor *pCur){
+  struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+  refreshCursorRoot(pCur);
+  pCur->pMutMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+}
+
 static int prollyIndexMoveto(
   BtCursor *pCur,
   UnpackedRecord *pIdxKey,
@@ -1146,7 +1147,7 @@ static int prollyIndexMoveto(
   CLEAR_CACHED_SEEK_KEY(pCur);
   CLEAR_CACHED_COMPARE_KEY(pCur);
 
-  refreshCursorRoot(pCur);
+  syncCursorRootAndMutMap(pCur);
 
   {
     int treeFound = 0, mutFound = 0, mutEqSeen = 0, treeEqSeen = 0;
@@ -1227,7 +1228,7 @@ static int prollyIndexMoveto(
        && !(treeFound && treeCmp==0)
        && !(pIdxKey->default_rc==0
             && (exactMutMapKey
-                || (pCur->pKeyInfo
+                || (!pCur->isTableRoot && pCur->pKeyInfo
                     && pIdxKey->nField>=pCur->pKeyInfo->nAllField))) ){
       int savedEqSeen = pIdxKey->eqSeen;
       const u8 *pTreeKey = 0;
@@ -1382,7 +1383,7 @@ int prollyIndexMovetoExactSortKey(
   CLEAR_CACHED_SEEK_KEY(pCur);
   CLEAR_CACHED_COMPARE_KEY(pCur);
 
-  refreshCursorRoot(pCur);
+  syncCursorRootAndMutMap(pCur);
 
   if( pCur->pSeekSortKey==pCur->aSeekSortKey ){
     pCur->pSeekSortKey = 0;
@@ -1474,6 +1475,7 @@ int prollyBtCursorSeekMergedAtOrAfter(
   int rc;
   if( pCur->eState==CURSOR_FAULT && pCur->bCatalogGone ) return doltliteBtreeCursorFaultCode(pCur);
   if( pExact ) *pExact = 0;
+  syncCursorRootAndMutMap(pCur);
   rc = seekMergedLowerBound(pCur, pKey, nKey);
   if( rc!=SQLITE_OK || pCur->eState!=CURSOR_VALID ) return rc;
   rc = currentMergedKey(pCur, &pLand, &nLand);
