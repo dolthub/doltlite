@@ -1361,15 +1361,25 @@ static sqlite3_module cfRowModule = {
 };
 
 int doltliteRegisterConflictTables(sqlite3 *db){
+  ProllyHash hash;
   ChunkStore *cs;
+  u8 *data = 0;
+  int nData = 0;
   ConflictTableInfo *aTables = 0;
   int nTables = 0, i, rc;
 
   rc = doltliteForEachUserTable(db, "dolt_conflicts_", &cfRowModule);
   if( rc!=SQLITE_OK ) return rc;
+  memset(&hash, 0, sizeof(hash));
+  doltliteGetSessionMergeState(db, 0, 0, &hash);
+  if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
   cs = doltliteGetChunkStore(db);
   if( !cs ) return SQLITE_OK;
-  rc = loadAllConflicts(db, cs, &aTables, &nTables);
+  rc = chunkStoreGet(cs, &hash, &data, &nData);
+  if( rc==SQLITE_OK ){
+    rc = deserializeAllConflicts(data, nData, &aTables, &nTables);
+  }
+  sqlite3_free(data);
   if( rc!=SQLITE_OK ) return rc;
   for(i=0; rc==SQLITE_OK && i<nTables; i++){
     if( aTables[i].nConflicts>0 && aTables[i].zName ){
