@@ -51,6 +51,20 @@ Only command functions are direct-only; `dolt_hashof` and `dolt_version` are not
 - **Rowids are versioned identity.** Implicit rowids come from a counter
   shared by every branch so inserts merge cleanly; a non-integer primary key
   has a read-only `rowid` alias. Dolt has no rowid.
+- **Tables without a primary key merge row by row.** Dolt identifies such a
+  row by its content and a count of copies, and reports a conflict whenever
+  both branches change the count of the same content, even identically.
+  DoltLite identifies each row by its rowid and conflicts only when both
+  branches change the same row differently. Both branches inserting the same
+  row merges to two copies; both making the same update merges to one updated
+  row. When a table holds identical rows and both branches delete one, one
+  copy is removed if they deleted the same row and two if they did not.
+  `dolt_conflicts_<table>` has no cardinality columns, and an `UPDATE` diffs
+  as one modified row.
+  The rowid counter is shared by the branches of one database, not by its
+  clones: rows inserted into the same table in two clones can take the same
+  rowid and conflict when one pulls the other's commit. Declare a primary key
+  on any table that clones insert into.
 - **Vtable column collisions are suffixed.** If a user column in
   `dolt_diff_<table>`, `dolt_history_<table>`, or `dolt_conflicts_<table>`
   collides case-insensitively with a metadata column, the user column gets
