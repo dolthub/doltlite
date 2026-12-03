@@ -306,8 +306,10 @@ static int mergePass1ResolveOursEntry(
       return SQLITE_OK;
     }
     *ppAnc = doltliteFindTableByNumber(c->aAnc, c->nAnc, c->aOurs[iOurs].iTable);
+    if( *ppAnc && (*ppAnc)->zName ) *ppAnc = 0;
     *ppTheirs = doltliteFindTableByNumber(
         c->aTheirs, c->nTheirs, c->aOurs[iOurs].iTable);
+    if( *ppTheirs && (*ppTheirs)->zName ) *ppTheirs = 0;
     return SQLITE_OK;
   }
 
@@ -336,7 +338,7 @@ static int mergePass1ResolveOursEntry(
   if( c->bBranchMerge && !*ppAnc ){
     struct TableEntry *pByNo = doltliteFindTableByNumber(
         c->aAnc, c->nAnc, c->aOurs[iOurs].iTable);
-    if( pByNo && pByNo->zName && strcmp(pByNo->zName, zName)!=0
+    if( pByNo && pByNo->zName && sqlite3_stricmp(pByNo->zName, zName)!=0
      && !doltliteFindTableByName(c->aOurs, c->nOurs, pByNo->zName) ){
       struct TableEntry *pTheirsByNo;
       /* Drop plus a dual add: the new name is on both sides and was not
@@ -351,8 +353,8 @@ static int mergePass1ResolveOursEntry(
         pTheirsByNo = 0;
         pByNo = 0;
       }else if( pTheirsByNo
-             && strcmp(pTheirsByNo->zName, pByNo->zName)!=0
-             && strcmp(pTheirsByNo->zName, zName)!=0 ){
+             && sqlite3_stricmp(pTheirsByNo->zName, pByNo->zName)!=0
+             && sqlite3_stricmp(pTheirsByNo->zName, zName)!=0 ){
         pTheirsByNo = 0;
         pByNo = 0;
       }
@@ -434,14 +436,14 @@ static int mergePass1OursAdded(
       return SQLITE_OK;
     }
     if( zName
-     && (strcmp(zName, "sqlite_stat1")==0
-      || strcmp(zName, "sqlite_stat4")==0) ){
+     && (sqlite3_stricmp(zName, "sqlite_stat1")==0
+      || sqlite3_stricmp(zName, "sqlite_stat4")==0) ){
       c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
       return SQLITE_OK;
     }
     /* Each side made its first AUTOINCREMENT table. The counters are for
     ** different tables, so merge them by name from an empty ancestor. */
-    if( zName && strcmp(zName, "sqlite_sequence")==0 ){
+    if( zName && sqlite3_stricmp(zName, "sqlite_sequence")==0 ){
       struct TableEntry seq = c->aOurs[iOurs];
       ProllyHash noAnc;
       memset(&noAnc, 0, sizeof(noAnc));
@@ -861,14 +863,14 @@ static const MergeSeqRow *mergeSeqFind(
 ){
   int i;
   for(i=0; i<n; i++){
-    if( strcmp(a[i].zName, zName)==0 ) return &a[i];
+    if( sqlite3_stricmp(a[i].zName, zName)==0 ) return &a[i];
   }
   return 0;
 }
 
 static int mergeSeqCmp(const void *pA, const void *pB){
-  return strcmp((*(const MergeSeqRow**)pA)->zName,
-                (*(const MergeSeqRow**)pB)->zName);
+  return sqlite3_stricmp((*(const MergeSeqRow**)pA)->zName,
+                         (*(const MergeSeqRow**)pB)->zName);
 }
 
 /* sqlite_sequence has no key but the rowid, so the two sides' rows for one
@@ -976,7 +978,7 @@ static int mergePass1BothSides(
 
   if( zSchemaMergeName && zSchemaMergeName[0]
    && !(ancEntry && ancEntry->zName && zName
-        && strcmp(ancEntry->zName, zName)!=0) ){
+        && sqlite3_stricmp(ancEntry->zName, zName)!=0) ){
     ourSchemaChanged = ourSchemaChanged || schemaEntryChangedByName(
         c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema,
         zSchemaMergeName);
@@ -989,7 +991,7 @@ static int mergePass1BothSides(
   ** Its rows merge across the rename, but every schema step below looks
   ** the three sides up under one name and would drop the row changes. */
   if( !c->bBranchMerge && zName && ancEntry->zName
-   && strcmp(ancEntry->zName, zName)!=0
+   && sqlite3_stricmp(ancEntry->zName, zName)!=0
    && (theirSchemaChanged || doltliteIndexSchemaRowsDifferForTable(
          c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
          ancEntry->zName)) ){
@@ -1074,7 +1076,7 @@ static int mergePass1BothSides(
   }
 
   if( !skipRowMerge && zName
-   && strcmp(zName, "sqlite_sequence")==0
+   && sqlite3_stricmp(zName, "sqlite_sequence")==0
    && oursChanged && theirsChanged ){
     struct TableEntry seq = c->aOurs[iOurs];
     rc = mergeSequenceThreeWay(c->db, &ancEntry->root, &c->aOurs[iOurs].root,
@@ -1086,8 +1088,8 @@ static int mergePass1BothSides(
   /* sqlite_stat* are derived; skip row merge. */
   if( !skipRowMerge && zName
    && oursChanged && theirsChanged
-   && (strcmp(zName, "sqlite_stat1")==0
-    || strcmp(zName, "sqlite_stat4")==0) ){
+   && (sqlite3_stricmp(zName, "sqlite_stat1")==0
+    || sqlite3_stricmp(zName, "sqlite_stat4")==0) ){
     c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
     skipRowMerge = 1;
   }
@@ -1295,9 +1297,9 @@ static int mergePass1MergeOursEntry(MergePass1Ctx *c, int iOurs){
   if( bSkipMaster ) return SQLITE_OK;
 
   if( c->bBranchMerge && zName && ancEntry && ancEntry->zName
-   && strcmp(zName, ancEntry->zName)!=0
+   && sqlite3_stricmp(zName, ancEntry->zName)!=0
    && theirsEntry && theirsEntry->zName
-   && strcmp(theirsEntry->zName, ancEntry->zName)==0
+   && sqlite3_stricmp(theirsEntry->zName, ancEntry->zName)==0
    && (prollyHashCompare(&theirsEntry->root, &ancEntry->root)!=0
     || prollyHashCompare(&theirsEntry->schemaHash, &ancEntry->schemaHash)!=0) ){
     rc = mergePass1NoteSchemaConflict(c, ancEntry->zName, zName);
@@ -1357,6 +1359,7 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
       if( !pOurEntry ){
         struct TableEntry *pByNo = doltliteFindTableByNumber(
             c->aOurs, c->nOurs, c->aTheirs[i].iTable);
+        if( pByNo && !pByNo->zName ) pByNo = 0;
         if( pByNo && pByNo->zName
          && doltliteFindTableByName(c->aTheirs, c->nTheirs, pByNo->zName)
          && doltliteFindTableByName(c->aOurs, c->nOurs, pByNo->zName)
@@ -1364,8 +1367,8 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
           pByNo = 0;
         }
         if( pByNo && pByNo->zName && pAncEntry && pAncEntry->zName
-         && strcmp(pByNo->zName, pAncEntry->zName)!=0
-         && strcmp(zObject, pAncEntry->zName)!=0 ){
+         && sqlite3_stricmp(pByNo->zName, pAncEntry->zName)!=0
+         && sqlite3_stricmp(zObject, pAncEntry->zName)!=0 ){
           pByNo = 0;
         }
         if( pByNo && pByNo->zName

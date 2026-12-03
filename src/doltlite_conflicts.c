@@ -268,6 +268,7 @@ static void freeConflictTable(ConflictTableInfo *pTable){
     sqlite3_free(pTable->azSchemaObjects[j]);
   }
   sqlite3_free(pTable->azSchemaObjects);
+  sqlite3_free(pTable->aSchemaObjectMasks);
   sqlite3_free(pTable->aRows);
   sqlite3_free(pTable->zName);
   memset(pTable, 0, sizeof(*pTable));

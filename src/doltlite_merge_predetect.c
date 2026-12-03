@@ -694,21 +694,32 @@ static int mergePass1CheckIndexOverDivergentAdd(MergePass1Ctx *c){
   for(side=0; side<2; side++){
     SchemaEntry *aNew = side ? c->aTheirsSchema : c->aOursSchema;
     int nNew = side ? c->nTheirsSchema : c->nOursSchema;
-    char *zCol = 0;
-    int i = mergeIndexOverDivergentAdd(c->aAncSchema, c->nAncSchema, aNew, nNew,
-        side ? c->aOursSchema : c->aTheirsSchema,
-        side ? c->nOursSchema : c->nTheirsSchema, 0, &zCol, 0);
-    if( i<0 ) continue;
-    if( c->pzErrMsg ){
-      sqlite3_free(*c->pzErrMsg);
-      *c->pzErrMsg = sqlite3_mprintf(
-          "cannot merge: index '%s' covers column '%s' of table '%s', "
-          "which only one branch added while the other also changed "
-          "the table; drop or recreate the index, then merge",
-          aNew[i].zName, zCol ? zCol : "", aNew[i].zTblName);
+    SchemaEntry *aOther = side ? c->aOursSchema : c->aTheirsSchema;
+    int nOther = side ? c->nOursSchema : c->nTheirsSchema;
+    int i = 0;
+    while( 1 ){
+      char *zCol = 0;
+      i = mergeIndexOverDivergentAdd(c->aAncSchema, c->nAncSchema, aNew, nNew,
+          aOther, nOther, i, &zCol, 0);
+      if( i<0 ) break;
+      if( hasSchemaConflictObject(*c->ppConflictTables, *c->pnConflictTables,
+                                  aNew[i].zName)
+       || findSchemaEntry(aOther, nOther, aNew[i].zName)!=0 ){
+        sqlite3_free(zCol);
+        i++;
+        continue;
+      }
+      if( c->pzErrMsg ){
+        sqlite3_free(*c->pzErrMsg);
+        *c->pzErrMsg = sqlite3_mprintf(
+            "cannot merge: index '%s' covers column '%s' of table '%s', "
+            "which only one branch added while the other also changed "
+            "the table; drop or recreate the index, then merge",
+            aNew[i].zName, zCol ? zCol : "", aNew[i].zTblName);
+      }
+      sqlite3_free(zCol);
+      return SQLITE_ERROR;
     }
-    sqlite3_free(zCol);
-    return SQLITE_ERROR;
   }
   return SQLITE_OK;
 }
@@ -1153,7 +1164,7 @@ static int mergePreNormalizeTableRename(
           if( strcmp(pDep->zType, "trigger")==0 ){
             if( !mechanical ) continue;
           }else if( strcmp(pDep->zType, "view")!=0 || !pDep->zSql
-           || !mergeSqlNamesColumn(pDep->zSql, pDep->zType, pNewT->zName) ){
+           || !mergeSqlNamesTable(pDep->zSql, pDep->zType, pNewT->zName) ){
             continue;
           }
         }

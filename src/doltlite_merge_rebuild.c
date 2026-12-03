@@ -230,13 +230,16 @@ static SchemaEntry *mergedSchemaChoice(
   int theirsChanged = schemaEntryChangedByType(aAncSchema, nAncSchema,
                                                aTheirsSchema, nTheirsSchema, zType, zName);
   int isTrig = zType && sqlite3_stricmp(zType, "trigger")==0;
-  if( (!isTrig || (oursChanged && theirsChanged))
-   && (hasSchemaConflictObject(aConflictTables, nConflictTables, zName)
-    || hasSchemaConflictTable(aConflictTables, nConflictTables, zName)
-    || (!isTrig && (mergeShadowHasVtabSchemaConflict(db, aOursSchema, nOursSchema,
+  if( isTrig ){
+    if( hasTriggerSchemaConflict(aConflictTables, nConflictTables, zName) ){
+      return pOurs;
+    }
+  }else if( hasSchemaConflictObject(aConflictTables, nConflictTables, zName)
+   || hasSchemaConflictTable(aConflictTables, nConflictTables, zName)
+   || mergeShadowHasVtabSchemaConflict(db, aOursSchema, nOursSchema,
                                        aConflictTables, nConflictTables, zName)
-     || mergeShadowHasVtabSchemaConflict(db, aTheirsSchema, nTheirsSchema,
-                                       aConflictTables, nConflictTables, zName)))) ){
+   || mergeShadowHasVtabSchemaConflict(db, aTheirsSchema, nTheirsSchema,
+                                       aConflictTables, nConflictTables, zName) ){
     return pOurs;
   }
   if( oursChanged && !theirsChanged ) return pOurs;
@@ -868,7 +871,7 @@ int rebuildDisjointSchemaRows(
                                               pSe->zName);
         if( pOurSe && pOurSe->zType && strcmp(pOurSe->zType, "index")==0
          && pOurSe->zTblName && pSe->zTblName
-         && strcmp(pOurSe->zTblName, pSe->zTblName)==0 ){
+         && sqlite3_stricmp(pOurSe->zTblName, pSe->zTblName)==0 ){
           iRootpage = pOurSe->iRootpage;
         }else{
           iRootpage = pSe->iRootpage;

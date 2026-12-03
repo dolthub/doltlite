@@ -51,6 +51,17 @@ struct ParsedColumn {
 
 typedef DoltliteConflictTable MergeConflictTable;
 
+#define MERGE_SCHEMA_CONFLICT_NONTRIGGER 0x01
+#define MERGE_SCHEMA_CONFLICT_TRIGGER    0x02
+
+typedef struct MergeLiftedIndex MergeLiftedIndex;
+struct MergeLiftedIndex {
+  int isTheirs;
+  SchemaEntry se;
+  int hasEnt;
+  struct TableEntry ent;
+};
+
 #define SCHEMA_MERGE_DEFAULT 0
 #define SCHEMA_MERGE_OURS    1
 #define SCHEMA_MERGE_THEIRS  2
@@ -517,6 +528,12 @@ int hasSchemaConflictObject(
   const char *zObject
 );
 
+int hasTriggerSchemaConflict(
+  MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  const char *zTrigger
+);
+
 int hasSchemaConflictTable(
   MergeConflictTable *aConflictTables,
   int nConflictTables,
@@ -527,6 +544,27 @@ int hasAnySchemaConflict(
   MergeConflictTable *aConflictTables,
   int nConflictTables
 );
+
+int mergePreLiftIndexOverAddedColumn(
+  struct TableEntry *aOurs, int *pnOurs,
+  struct TableEntry *aTheirs, int *pnTheirs,
+  SchemaEntry *aAncSchema, int nAncSchema,
+  SchemaEntry *aOursSchema, int *pnOursSchema,
+  SchemaEntry *aTheirsSchema, int *pnTheirsSchema,
+  SchemaMergeAction **ppActions, int *pnActions,
+  MergeLiftedIndex **paLifted, int *pnLifted
+);
+
+int mergeReconcileLiftedIndexes(
+  MergeLiftedIndex *aLifted, int nLifted,
+  struct TableEntry **paOurs, int *pnOurs,
+  SchemaEntry **paOursSchema, int *pnOursSchema,
+  struct TableEntry *aMerged, int *pnMerged,
+  MergeConflictTable **ppConflictTables, int *pnConflictTables,
+  SchemaMergeAction **ppActions, int *pnActions
+);
+
+void mergeFreeLiftedIndexes(MergeLiftedIndex *aLifted, int nLifted);
 
 int mergePreDetectDualIndexOverlap(
   SchemaEntry *aAnc, int nAnc,
@@ -780,6 +818,8 @@ void mergeVbConflictChange(
 
 int mergeSqlNamesColumn(const char *zSql, const char *zType,
                         const char *zColumn);
+int mergeSqlNamesTable(const char *zSql, const char *zType,
+                       const char *zTable);
 int mergeTextsEqualModuloRenames(
   const char *zAnc, const char *zSide, char **azPairs, int nPairs
 );

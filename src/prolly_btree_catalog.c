@@ -724,7 +724,7 @@ static int schemaCatalogHasTypeName(
   for(i=0; i<nRows; i++){
     if( aRows[i].zType && aRows[i].zName
      && strcmp(aRows[i].zType, zType)==0
-     && strcmp(aRows[i].zName, zName)==0 ){
+     && sqlite3_stricmp(aRows[i].zName, zName)==0 ){
       return 1;
     }
   }
@@ -1027,7 +1027,7 @@ static int schemaCatalogRowWanted(
   }
   if( pRow->zType && strcmp(pRow->zType, "table")==0 && pRow->zName ){
     for(i=0; i<nTables; i++){
-      if( aTables[i].zName && strcmp(aTables[i].zName, pRow->zName)==0 ){
+      if( aTables[i].zName && sqlite3_stricmp(aTables[i].zName, pRow->zName)==0 ){
         return 1;
       }
     }
@@ -1035,12 +1035,12 @@ static int schemaCatalogRowWanted(
   if( pRow->zType && strcmp(pRow->zType, "index")==0 ){
     for(i=0; i<nTables; i++){
       if( !aTables[i].zName ) continue;
-      if( pRow->zName && strcmp(aTables[i].zName, pRow->zName)==0 ){
+      if( pRow->zName && sqlite3_stricmp(aTables[i].zName, pRow->zName)==0 ){
         return 1;
       }
       if( schemaNameIsInternalAutoindex(pRow->zName)
        && pRow->zTblName
-       && strcmp(aTables[i].zName, pRow->zTblName)==0 ){
+       && sqlite3_stricmp(aTables[i].zName, pRow->zTblName)==0 ){
         return 1;
       }
     }
@@ -1118,13 +1118,13 @@ static int appendMissingSchemaCatalogRowsImpl(
       int parentHere = 0;
       for(j=0; j<nRows && !parentHere; j++){
         if( aRows[j].zType && strcmp(aRows[j].zType, "table")==0
-         && aRows[j].zName && strcmp(aRows[j].zName, aMeta[i].zTblName)==0 ){
+         && aRows[j].zName && sqlite3_stricmp(aRows[j].zName, aMeta[i].zTblName)==0 ){
           parentHere = 1;
         }
       }
       for(j=0; j<nTables && !parentHere; j++){
         if( aTables[j].zName
-         && strcmp(aTables[j].zName, aMeta[i].zTblName)==0 ){
+         && sqlite3_stricmp(aTables[j].zName, aMeta[i].zTblName)==0 ){
           parentHere = 1;
         }
       }
@@ -1262,7 +1262,7 @@ static int appendFallbackSchemaCatalogRowsImpl(
     for(j=0; j<nFallback; j++){
       if( !aFallback[j].zName || !aFallback[j].zType ) continue;
       if( aTables[i].zName ){
-        if( strcmp(aFallback[j].zName, aTables[i].zName)!=0 ) continue;
+        if( sqlite3_stricmp(aFallback[j].zName, aTables[i].zName)!=0 ) continue;
       }else{
         if( strcmp(aFallback[j].zType, "index")!=0 ) continue;
         if( aFallback[j].iRootpage!=aTables[i].iTable ) continue;
@@ -1320,7 +1320,7 @@ static int appendFallbackSchemaCatalogRowsImpl(
     for(j=0; j<nRows; j++){
       if( aRows[j].zType && aRows[j].zName
        && strcmp(aRows[j].zType, pSe->zType)==0
-       && strcmp(aRows[j].zName, pSe->zName)==0 ){
+       && sqlite3_stricmp(aRows[j].zName, pSe->zName)==0 ){
         exists = 1;
         break;
       }
