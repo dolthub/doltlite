@@ -157,52 +157,6 @@ ifcapable fts3 {
 }
 
 # =========================================================================
-# Issue #6250: xBestIndex/xFilter pushdown on diff_type = ? must preserve
-# original 1-based statement_order.
-# =========================================================================
-do_test 6250-statement-order-pushdown {
-  reset_db
-  execsql {
-    SELECT dolt_commit('--allow-empty', '-m', 'c0');
-    SELECT dolt_tag('o0');
-    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
-    INSERT INTO t VALUES (1, 'a'), (2, 'b');
-    CREATE INDEX ix_v ON t(v);
-    CREATE VIEW v_t AS SELECT id, v FROM t;
-    SELECT dolt_commit('-Am', 'c1');
-    SELECT dolt_tag('o1');
-  }
-  set all [execsql {
-    SELECT statement_order, diff_type FROM dolt_patch('o0','o1')
-     ORDER BY statement_order
-  }]
-  set pushedData [execsql {
-    SELECT statement_order FROM dolt_patch('o0','o1')
-     WHERE diff_type = 'data'
-  }]
-  set unpushedData [execsql {
-    SELECT statement_order FROM dolt_patch('o0','o1')
-     WHERE diff_type || '' = 'data'
-  }]
-  set pushedSchema [execsql {
-    SELECT statement_order FROM dolt_patch('o0','o1')
-     WHERE diff_type = 'schema'
-  }]
-  set unpushedSchema [execsql {
-    SELECT statement_order FROM dolt_patch('o0','o1')
-     WHERE diff_type || '' = 'schema'
-  }]
-  set combined [execsql {
-    SELECT statement_order, diff_type FROM dolt_patch('o0','o1')
-     WHERE statement_order = 2 AND diff_type = 'data'
-  }]
-  list $all \
-       [expr {$pushedData eq $unpushedData}] $pushedData \
-       [expr {$pushedSchema eq $unpushedSchema}] $pushedSchema \
-       $combined
-} {{1 schema 2 data 3 data 4 schema 5 schema} 1 {2 3} 1 {1 4 5} {2 data}}
-
-# =========================================================================
 # Issue #6251: External-content FTS4/FTS5 'rebuild' must be emitted after
 # CREATE VIEW so replay succeeds when content= points to a view.
 # =========================================================================

@@ -13,9 +13,6 @@ FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
 # Strip identifier quotes/spaces before hex so CSV cannot split on commas in SQL.
-# Compare relative data-statement order via row_number() OVER (ORDER BY statement_order):
-# Dolt renumbers statement_order when pushing down diff_type='data', whereas
-# DoltLite preserves each row's true statement_order (#6250).
 oracle_data() {
   local name="$1" setup="$2" args="$3" where="${4:-1}"
   local dir="$TMPROOT/$name"
@@ -26,7 +23,7 @@ oracle_data() {
     {
       printf '%s\n' "$setup"
       printf "%s\n" ".mode list" ".separator |" \
-        "SELECT 'P',row_number() OVER (ORDER BY statement_order),table_name,diff_type,lower(hex(replace(replace(statement,'\"',''),' ',''))) FROM dolt_patch($args) WHERE $where;"
+        "SELECT 'P',statement_order,table_name,diff_type,lower(hex(replace(replace(statement,'\"',''),' ',''))) FROM dolt_patch($args) WHERE $where;"
     } | vc_oracle_run_doltlite "$dir/dl/db" 2>"$dir/dl.err" | grep '^P|' || true
   )
 
@@ -37,7 +34,7 @@ oracle_data() {
     {
       printf '%s\n' "$dolt_setup"
       printf "%s\n" \
-        "SELECT concat('P|',row_number() OVER (ORDER BY statement_order),'|',table_name,'|',diff_type,'|',lower(hex(replace(replace(statement,char(96),''),' ','')))) FROM dolt_patch($args) WHERE $where;"
+        "SELECT concat('P|',statement_order,'|',table_name,'|',diff_type,'|',lower(hex(replace(replace(statement,char(96),''),' ','')))) FROM dolt_patch($args) WHERE $where;"
     } | "$DOLT" sql -c -r csv 2>"$dir/dt.err" | tr -d '"' | grep '^P|' || true
   )
   vc_oracle_assert_match "$name" "$dl_out" "$dt_out"
