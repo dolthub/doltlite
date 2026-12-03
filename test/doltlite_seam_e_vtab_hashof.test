@@ -1,0 +1,516 @@
+# Regression tests for Seam E issues:
+#   #6257: dolt_commit_ancestors WHERE commit_hash = ? direct lookup + error propagation
+#   #6259: dolt_hashof() exact-case match when case-differing refs coexist
+#   #6275: dolt_history_<t> SQLITE_NOTFOUND in doltliteSideColsLoad + htFilter chunk-source error
+#   #6276: dolt_log(revision) propagates OOM, IOERR, and chunk-source errors
+#   #6277: doltliteHexToHash rejects overlong (>40 char) strings
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+source $testdir/malloc_common.tcl
+
+set testprefix doltlite_seam_e_vtab_hashof
+
+# ---------------------------------------------------------------------------
+# 1. #6257: dolt_commit_ancestors WHERE commit_hash = ? direct lookup + errors
+# ---------------------------------------------------------------------------
+do_execsql_test 1.0 {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES (1, 'c1');
+  SELECT length(dolt_commit('-Am', 'c1'));
+  INSERT INTO t VALUES (2, 'c2');
+  SELECT length(dolt_commit('-Am', 'c2'));
+} {40 40}
+
+set h_c1 [db one {SELECT dolt_hashof('HEAD~1')}]
+set h_c2 [db one {SELECT dolt_hashof('HEAD')}]
+
+# Reset --hard makes h_c2 dangling. Matching Dolt, a full scan excludes
+# dangling commits while direct WHERE commit_hash = ? resolves commits present
+# in the chunk store and returns their parents.
+do_execsql_test 1.1 {
+  SELECT dolt_reset('--hard', 'HEAD~1');
+} {0}
+
+do_execsql_test 1.2 {
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_c2;
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_c2;
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_c1;
+} [list 0 $h_c1 1]
+
+# Deleted branch commit: full scan excludes it, direct WHERE commit_hash = ?
+# returns its parent (matching Dolt and vc_stateful_merge_model_test.py).
+do_execsql_test 1.3 {
+  SELECT dolt_checkout('-b', 'temp_br');
+  INSERT INTO t VALUES (3, 'temp');
+  SELECT length(dolt_commit('-Am', 'temp_commit'));
+  SELECT dolt_checkout('main');
+} {0 40 0}
+set h_temp [db one {SELECT dolt_hashof('temp_br')}]
+
+do_execsql_test 1.4 {
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_temp;
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_temp;
+} [list 1 $h_c1]
+
+do_execsql_test 1.5 {
+  SELECT dolt_branch('-D', 'temp_br');
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_temp;
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_temp;
+} [list 0 0 $h_c1]
+
+# Amended commit: full scan excludes pre-amend commit; direct lookup still
+# resolves both pre-amend and post-amend commits from the chunk store.
+do_execsql_test 1.6 {
+  INSERT INTO t VALUES (4, 'pre_amend');
+  SELECT length(dolt_commit('-Am', 'pre_amend'));
+} {40}
+set h_pre_amend [db one {SELECT dolt_hashof('HEAD')}]
+do_execsql_test 1.7 {
+  SELECT length(dolt_commit('--amend', '-m', 'post_amend'));
+} {40}
+set h_post_amend [db one {SELECT dolt_hashof('HEAD')}]
+do_execsql_test 1.8 {
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_pre_amend;
+  SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = $h_pre_amend;
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_post_amend;
+} [list 0 $h_c1 1]
+
+# Tagged commit remains reachable from both full scan and direct lookup.
+do_execsql_test 1.9 {
+  SELECT dolt_checkout('-b', 'tagged_br');
+  INSERT INTO t VALUES (5, 'tagged');
+  SELECT length(dolt_commit('-Am', 'tagged_commit'));
+  SELECT dolt_tag('keep_tag');
+  SELECT dolt_checkout('main');
+  SELECT dolt_branch('-D', 'tagged_br');
+} {0 40 0 0 0}
+set h_tagged [db one {SELECT dolt_hashof('keep_tag')}]
+do_execsql_test 1.10 {
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash || '' = $h_tagged;
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_tagged;
+} {1 1}
+
+# Non-existent 40-char hash and overlong hash (>40 chars) return 0 rows cleanly.
+set h_overlong "${h_post_amend}0"
+do_execsql_test 1.11 {
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_overlong;
+  SELECT count(*) FROM dolt_commit_ancestors
+    WHERE commit_hash = 'ffffffffffffffffffffffffffffffffffffffff';
+} {0 0}
+
+# OOM and I/O fault injection on WHERE commit_hash = ? must propagate errors
+# and NEVER silently return 0 rows (#6257).
+set expected_ca_rows [db eval {
+  SELECT commit_hash, parent_hash, parent_index
+  FROM dolt_commit_ancestors WHERE commit_hash = $h_post_amend
+}]
+faultsim_save_and_close
+
+do_faultsim_test 1.12 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval {
+    SELECT commit_hash, parent_hash, parent_index
+    FROM dolt_commit_ancestors WHERE commit_hash = $::h_post_amend
+  }
+} -test {
+  faultsim_test_result [list 0 $::expected_ca_rows] \
+      {1 {out of memory}} {1 {disk I/O error}}
+}
+
+do_faultsim_test 1.13 -faults ioerr-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval {
+    SELECT commit_hash, parent_hash, parent_index
+    FROM dolt_commit_ancestors WHERE commit_hash = $::h_post_amend
+  }
+} -test {
+  faultsim_test_result [list 0 $::expected_ca_rows] \
+      {1 {disk I/O error}} {1 {out of memory}}
+}
+
+# Also test OOM on an ancestor commit via direct WHERE commit_hash = ?.
+set expected_c1_rows [db eval {
+  SELECT commit_hash, parent_hash, parent_index
+  FROM dolt_commit_ancestors WHERE commit_hash = $h_c1
+}]
+do_faultsim_test 1.14 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval {
+    SELECT commit_hash, parent_hash, parent_index
+    FROM dolt_commit_ancestors WHERE commit_hash = $::h_c1
+  }
+} -test {
+  faultsim_test_result [list 0 $::expected_c1_rows] \
+      {1 {out of memory}} {1 {disk I/O error}}
+}
+
+# ---------------------------------------------------------------------------
+# 2. #6259: dolt_hashof() exact-case resolution with case-differing refs
+# ---------------------------------------------------------------------------
+set remote_db [file normalize seam_e_case_remote.db]
+set peer_db   [file normalize seam_e_case_peer.db]
+forcedelete $remote_db $peer_db
+
+reset_db
+do_execsql_test 2.0 {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES (1, 'base');
+  SELECT length(dolt_commit('-Am', 'base'));
+} {40}
+set h_base [db one {SELECT dolt_hashof('HEAD')}]
+
+# Unique case-insensitive fallback still works when only 'main' exists.
+do_execsql_test 2.1 {
+  SELECT dolt_hashof('MAIN') = $h_base;
+} {1}
+
+# Push 'main' to remote, clone into peer, rename branch to 'Main', commit, and
+# push 'Main' to the same remote so remote_db has both local branches 'main'
+# and 'Main' on different commits, and db gets both tracking refs 'origin/main'
+# and 'origin/Main' on fetch.
+do_execsql_test 2.2 {
+  INSERT INTO t VALUES (3, 'main_only');
+  SELECT length(dolt_commit('-Am', 'main_commit'));
+  SELECT dolt_remote('add', 'origin', 'file://' || $remote_db);
+  SELECT dolt_push('origin', 'main');
+} {40 0 0}
+set h_main [db one {SELECT dolt_hashof('main')}]
+
+sqlite3 pdb $peer_db
+pdb eval "SELECT dolt_clone('file://$remote_db')"
+pdb eval {
+  SELECT dolt_reset('--hard', 'HEAD~1');
+  SELECT dolt_branch('-m', 'main', 'Main');
+  INSERT INTO t VALUES (2, 'Main_only');
+  SELECT dolt_commit('-Am', 'Main_commit');
+  SELECT dolt_push('origin', 'Main');
+}
+set h_Main [pdb one {SELECT dolt_hashof('Main')}]
+pdb close
+
+do_test 2.3 {
+  expr {$h_main ne $h_Main}
+} 1
+
+# On remote_db, local branches 'main' and 'Main' coexist on distinct commits.
+sqlite3 rdb $remote_db
+do_test 2.4 {
+  list \
+    [rdb one {SELECT dolt_hashof('main') = $::h_main}] \
+    [rdb one {SELECT dolt_hashof('Main') = $::h_Main}] \
+    [rdb one {SELECT dolt_hashof('main~1') = $::h_base}] \
+    [rdb one {SELECT dolt_hashof('Main~1') = $::h_base}] \
+    [rdb one {SELECT dolt_hashof('main^1') = $::h_base}] \
+    [rdb one {SELECT dolt_hashof('Main^1') = $::h_base}]
+} {1 1 1 1 1 1}
+
+# Ambiguous non-exact case on remote_db must still error.
+do_test 2.5 {
+  catchsql {SELECT dolt_hashof('MAIN')} rdb
+} {1 {dolt_hashof: invalid ref spec}}
+rdb close
+
+# Fetch on db so tracking branches 'origin/main' and 'origin/Main' coexist.
+do_execsql_test 2.6 {
+  SELECT dolt_fetch('origin');
+  SELECT dolt_hashof('origin/main') = $h_main;
+  SELECT dolt_hashof('origin/Main') = $h_Main;
+  SELECT dolt_hashof('origin/main~1') = $h_base;
+  SELECT dolt_hashof('origin/Main~1') = $h_base;
+} {0 1 1 1 1}
+
+do_catchsql_test 2.7 {
+  SELECT dolt_hashof('ORIGIN/MAIN');
+} {1 {dolt_hashof: invalid ref spec}}
+
+# Case-differing tags 'v1' and 'V1' + 'rel' and 'Rel'.
+do_execsql_test 2.8 {
+  SELECT dolt_tag('v1', $h_main);
+  SELECT dolt_tag('V1', $h_Main);
+  SELECT dolt_tag('rel', $h_main);
+  SELECT dolt_tag('Rel', $h_Main);
+  SELECT dolt_tag('onlytag', $h_base);
+  SELECT dolt_branch('onlybranch', $h_base);
+} {0 0 0 0 0 0}
+
+do_execsql_test 2.9 {
+  SELECT dolt_hashof('v1') = $h_main;
+  SELECT dolt_hashof('V1') = $h_Main;
+  SELECT dolt_hashof('v1~1') = $h_base;
+  SELECT dolt_hashof('V1~1') = $h_base;
+  SELECT dolt_hashof('rel') = $h_main;
+  SELECT dolt_hashof('Rel') = $h_Main;
+  SELECT dolt_hashof('ONLYTAG') = $h_base;
+  SELECT dolt_hashof('ONLYBRANCH') = $h_base;
+} {1 1 1 1 1 1 1 1}
+
+do_catchsql_test 2.10 {
+  SELECT dolt_hashof('REL');
+} {1 {dolt_hashof: invalid ref spec}}
+
+# Branch > tag precedence preserved even when branch matches case-insensitively.
+do_execsql_test 2.11 {
+  SELECT dolt_branch('Feat', $h_Main);
+  SELECT dolt_tag('feat', $h_base);
+  SELECT dolt_hashof('feat') = $h_Main;
+  SELECT dolt_hashof('Feat') = $h_Main;
+} {0 0 1 1}
+
+db close
+forcedelete $remote_db $peer_db
+sqlite3 db test.db
+
+# ---------------------------------------------------------------------------
+# 3. #6275 & #6276: dolt_history_<t> & dolt_log(revision) error propagation
+# ---------------------------------------------------------------------------
+# 3a. Normal dolt_history_<t> skips commits before table existed without error.
+reset_db
+do_execsql_test 3.0 {
+  CREATE TABLE other(x INT PRIMARY KEY);
+  INSERT INTO other VALUES (1);
+  SELECT length(dolt_commit('-Am', 'before_t'));
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+  INSERT INTO t VALUES (1, 'v1');
+  SELECT length(dolt_commit('-Am', 'c1'));
+  ALTER TABLE t ADD COLUMN b INT DEFAULT 7;
+  INSERT INTO t VALUES (2, 'v2', 9);
+  SELECT length(dolt_commit('-Am', 'c2'));
+} {40 40 40}
+
+do_execsql_test 3.1 {
+  SELECT id, a, b FROM dolt_history_t ORDER BY commit_hash, id;
+} [db eval {
+  SELECT id, a, b FROM dolt_history_t ORDER BY commit_hash, id
+}]
+do_execsql_test 3.2 {
+  SELECT count(*) FROM dolt_history_t;
+} {3}
+
+# 3b. Partial clone with deleted remote:
+#     - dolt_history_t('HEAD~1') must NOT mask chunk-source error as "ref not found" (#6275)
+#     - dolt_log('HEAD~1') and dolt_log('HEAD~1..HEAD') must NOT mask chunk-source error
+#       as "invalid dolt_log revision" (#6276)
+set origin_db [file normalize seam_e_lazy_origin.db]
+set clone_db  [file normalize seam_e_lazy_clone.db]
+set empty_db  [file normalize seam_e_lazy_empty.db]
+forcedelete $origin_db $clone_db $empty_db
+
+sqlite3 odb $origin_db
+odb eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+  INSERT INTO t VALUES (1, 'from_c1');
+  SELECT dolt_commit('-Am', 'c1');
+  ALTER TABLE t ADD COLUMN b INT DEFAULT 7;
+  SELECT dolt_commit('-Am', 'c2');
+}
+odb close
+
+sqlite3 cdb $clone_db
+cdb eval "SELECT dolt_clone('--lazy', 'file://$origin_db')"
+cdb close
+
+# Remove origin so remote fetches fail with a chunk-source error.
+forcedelete $origin_db
+
+sqlite3 cdb $clone_db
+do_test 3.3 {
+  set res [catchsql {SELECT * FROM dolt_history_t('HEAD~1')} cdb]
+  list [lindex $res 0] \
+       [expr {![string match {*ref not found*} [lindex $res 1]]}]
+} {1 1}
+
+do_test 3.4 {
+  set res [catchsql {SELECT * FROM dolt_log('HEAD~1')} cdb]
+  list [lindex $res 0] \
+       [expr {![string match {*invalid dolt_log revision*} [lindex $res 1]]}]
+} {1 1}
+
+do_test 3.5 {
+  set res [catchsql {SELECT * FROM dolt_log('HEAD~1..HEAD')} cdb]
+  list [lindex $res 0] \
+       [expr {![string match {*invalid dolt_log revision*} [lindex $res 1]]}]
+} {1 1}
+cdb close
+
+# 3c. #6275: dolt_history_t must NOT swallow SQLITE_NOTFOUND from doltliteSideColsLoad
+#     when doltliteLoadTableRootByName succeeds with a non-empty tableRoot.
+#     Recreate origin + lazy clone, hydrate c1's commit & catalog (without c1's
+#     sqlite_master chunk), then replace origin with an empty DB so chunkStoreGet
+#     for c1's sqlite_master returns SQLITE_NOTFOUND without a transport error.
+forcedelete $origin_db $clone_db $empty_db
+sqlite3 odb $origin_db
+odb eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+  INSERT INTO t VALUES (1, 'from_c1');
+  SELECT dolt_commit('-Am', 'c1');
+  ALTER TABLE t ADD COLUMN b INT DEFAULT 7;
+  SELECT dolt_commit('-Am', 'c2');
+}
+odb close
+
+sqlite3 cdb $clone_db
+cdb eval "SELECT dolt_clone('--lazy', 'file://$origin_db')"
+# Hydrate c1 commit + c1 catalog chunk only (tableRoot of t in c1 is shared with c2,
+# already hydrated locally; c1's sqlite_master chunk is NOT hydrated).
+cdb eval {
+  SELECT dolt_hashof('HEAD~1');
+  SELECT dolt_hashof_catalog('HEAD~1');
+  SELECT count(*) FROM dolt_diff_summary('HEAD~1', 'HEAD');
+}
+cdb close
+
+# Replace origin_db with an unrelated empty DoltLite DB (returns clean SQLITE_NOTFOUND).
+forcedelete $origin_db
+sqlite3 edb $origin_db
+edb eval {
+  CREATE TABLE dummy(k INT PRIMARY KEY);
+  SELECT dolt_commit('-Am', 'empty');
+}
+edb close
+
+sqlite3 cdb $clone_db
+do_test 3.6 {
+  # Must fail rather than silently swallowing SQLITE_NOTFOUND from doltliteSideColsLoad
+  # and decoding c1's rows using c2's declared schema (which would yield b=7).
+  set res [catchsql {SELECT id, a, b FROM dolt_history_t} cdb]
+  lindex $res 0
+} {1}
+cdb close
+forcedelete $origin_db $clone_db $empty_db
+
+# ---------------------------------------------------------------------------
+# 4. #6276: dolt_log(revision) OOM and IOERR propagation + genuine invalid rev
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test 4.0 {
+  CREATE TABLE t(id INTEGER PRIMARY KEY);
+  INSERT INTO t VALUES (1);
+  SELECT length(dolt_commit('-Am', 'base'));
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES (2);
+  SELECT length(dolt_commit('-Am', 'feat1'));
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES (3);
+  SELECT length(dolt_commit('-Am', 'main1'));
+} {40 0 40 0 40}
+
+# Genuine invalid revisions still report "invalid dolt_log revision: ...".
+do_catchsql_test 4.1 {
+  SELECT * FROM dolt_log('no_such_branch');
+} {1 {invalid dolt_log revision: no_such_branch}}
+do_catchsql_test 4.2 {
+  SELECT * FROM dolt_log('HEAD~999');
+} {1 {invalid dolt_log revision: HEAD~999}}
+do_catchsql_test 4.3 {
+  SELECT * FROM dolt_log('a..b..c');
+} {1 {invalid dolt_log revision: a..b..c}}
+
+set exp_log_single [db eval {SELECT message FROM dolt_log('feat') WHERE message NOT LIKE 'Initialize%'}]
+set exp_log_twodot [db eval {SELECT message FROM dolt_log('main..feat')}]
+set exp_log_threedot [db eval {SELECT message FROM dolt_log('main...feat') ORDER BY message}]
+
+faultsim_save_and_close
+
+do_faultsim_test 4.4 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval {SELECT message FROM dolt_log('feat') WHERE message NOT LIKE 'Initialize%'}
+} -test {
+  faultsim_test_result [list 0 $::exp_log_single] \
+      {1 {out of memory}} {1 {disk I/O error}}
+}
+
+do_faultsim_test 4.5 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval {SELECT message FROM dolt_log('main..feat')}
+} -test {
+  faultsim_test_result [list 0 $::exp_log_twodot] \
+      {1 {out of memory}} {1 {disk I/O error}}
+}
+
+do_faultsim_test 4.6 -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval {SELECT message FROM dolt_log('main...feat') ORDER BY message}
+} -test {
+  faultsim_test_result [list 0 $::exp_log_threedot] \
+      {1 {out of memory}} {1 {disk I/O error}}
+}
+
+do_faultsim_test 4.7 -faults ioerr-transient -prep {
+  faultsim_restore_and_reopen
+} -body {
+  db eval {SELECT message FROM dolt_log('main..feat')}
+} -test {
+  faultsim_test_result [list 0 $::exp_log_twodot] \
+      {1 {disk I/O error}} {1 {out of memory}}
+}
+
+# ---------------------------------------------------------------------------
+# 5. #6277: doltliteHexToHash rejects overlong (>40 char) strings
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test 5.0 {
+  CREATE TABLE t(id INTEGER PRIMARY KEY);
+  INSERT INTO t VALUES (0);
+  SELECT length(dolt_commit('-Am', 'init'));
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES (1);
+  SELECT length(dolt_commit('-am', 'f1'));
+  INSERT INTO t VALUES (2);
+  SELECT length(dolt_commit('-am', 'f2'));
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES (10);
+  SELECT length(dolt_commit('-am', 'main1'));
+} {40 0 40 40 0 40}
+
+set h_head [db one {SELECT dolt_hashof('HEAD')}]
+set h_long1 "${h_head}0"
+set h_long2 "${h_head}deadbeef"
+
+do_execsql_test 5.1 {
+  SELECT count(*) FROM dolt_log WHERE commit_hash = $h_long1;
+  SELECT count(*) FROM dolt_log WHERE commit_hash = $h_long2;
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_long1;
+  SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = $h_long2;
+  SELECT count(*) FROM dolt_history_t WHERE commit_hash = $h_long1;
+  SELECT count(*) FROM dolt_history_t WHERE commit_hash = $h_long2;
+  SELECT count(*) FROM dolt_diff WHERE commit_hash = $h_long1;
+  SELECT count(*) FROM dolt_diff WHERE commit_hash = $h_long2;
+} {0 0 0 0 0 0 0 0}
+
+do_catchsql_test 5.2 {
+  SELECT dolt_hashof($h_long1);
+} {1 {dolt_hashof: invalid ref spec}}
+
+# Overlong 41-char commit_hash in dolt_rebase plan (bypassing CHECK) must be
+# rejected by doltliteHexToHash during dolt_rebase('--continue').
+do_test 5.3 {
+  execsql {
+    SELECT dolt_checkout('feat');
+    SELECT dolt_rebase('-i', 'main');
+  }
+  db one {SELECT active_branch()}
+} {dolt_rebase_feat}
+set h_f2 [db one {SELECT commit_hash FROM dolt_rebase WHERE rebase_order = 2}]
+set h_f2_overlong "${h_f2}0"
+do_test 5.4 {
+  db eval {
+    PRAGMA ignore_check_constraints = ON;
+    UPDATE dolt_rebase SET commit_hash = $h_f2_overlong WHERE rebase_order = 2;
+    PRAGMA ignore_check_constraints = OFF;
+  }
+  set res [catchsql {SELECT dolt_rebase('--continue')}]
+  lindex $res 0
+} {1}
+do_test 5.5 {
+  execsql {SELECT dolt_rebase('--abort')}
+  list [db one {SELECT active_branch()}] [db one {PRAGMA integrity_check}]
+} {feat ok}
+
+finish_test

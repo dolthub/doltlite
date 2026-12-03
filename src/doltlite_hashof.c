@@ -39,42 +39,83 @@ static int hashofResolveRef(
   if( nBase==4 && (strncmp(zRef, "HEAD", 4)==0 || strncmp(zRef, "head", 4)==0) ){
     zName = "HEAD";
   }else{
+    int nCi = 0;
     rc = chunkStoreEnsureRefsFresh(cs);
     if( rc!=SQLITE_OK ) return rc;
     refsTableGetBranches(&cs->refs, &nRef, &aBranch);
     for(i=0; i<nRef; i++){
       const char *zHave = aBranch[i].zName;
-      if( (int)strlen(zHave)==nBase
-       && sqlite3_strnicmp(zHave, zRef, nBase)==0 ){
-        if( zName ) return SQLITE_NOTFOUND;
+      if( (int)strlen(zHave)!=nBase ) continue;
+      if( strncmp(zHave, zRef, nBase)==0 ){
         zName = zHave;
         zPrefix = "refs/heads/";
+        nCi = 1;
+        break;
+      }
+      if( sqlite3_strnicmp(zHave, zRef, nBase)==0 ){
+        if( nCi==0 ){
+          zName = zHave;
+          zPrefix = "refs/heads/";
+        }
+        nCi++;
       }
     }
+    if( nCi>1 ) return SQLITE_NOTFOUND;
     if( !zName ){
+      const char *zExactName = 0;
+      const char *zExactPrefix = 0;
+      const char *zExactRemote = 0;
+      int nExact = 0;
       refsTableGetTracking(&cs->refs, &nRef, &aTracking);
       for(i=0; i<nRef; i++){
         int nRemote = (int)strlen(aTracking[i].zRemote);
         int nBranch = (int)strlen(aTracking[i].zBranch);
-        if( nRemote+1+nBranch==nBase
-         && sqlite3_strnicmp(aTracking[i].zRemote, zRef, nRemote)==0
-         && zRef[nRemote]=='/'
-         && sqlite3_strnicmp(aTracking[i].zBranch, zRef+nRemote+1, nBranch)==0 ){
-          if( zName ) return SQLITE_NOTFOUND;
-          zName = aTracking[i].zBranch;
-          zRemote = aTracking[i].zRemote;
-          zPrefix = "refs/remotes/";
+        if( nRemote+1+nBranch!=nBase || zRef[nRemote]!='/' ) continue;
+        if( strncmp(aTracking[i].zRemote, zRef, nRemote)==0
+         && strncmp(aTracking[i].zBranch, zRef+nRemote+1, nBranch)==0 ){
+          if( nExact==0 ){
+            zExactName = aTracking[i].zBranch;
+            zExactRemote = aTracking[i].zRemote;
+            zExactPrefix = "refs/remotes/";
+          }
+          nExact++;
+        }else if( sqlite3_strnicmp(aTracking[i].zRemote, zRef, nRemote)==0
+               && sqlite3_strnicmp(aTracking[i].zBranch, zRef+nRemote+1, nBranch)==0 ){
+          if( nCi==0 ){
+            zName = aTracking[i].zBranch;
+            zRemote = aTracking[i].zRemote;
+            zPrefix = "refs/remotes/";
+          }
+          nCi++;
         }
       }
       refsTableGetTags(&cs->refs, &nRef, &aTag);
       for(i=0; i<nRef; i++){
         const char *zHave = aTag[i].zName;
-        if( (int)strlen(zHave)==nBase
-         && sqlite3_strnicmp(zHave, zRef, nBase)==0 ){
-          if( zName ) return SQLITE_NOTFOUND;
-          zName = zHave;
-          zPrefix = "refs/tags/";
+        if( (int)strlen(zHave)!=nBase ) continue;
+        if( strncmp(zHave, zRef, nBase)==0 ){
+          if( nExact==0 ){
+            zExactName = zHave;
+            zExactRemote = 0;
+            zExactPrefix = "refs/tags/";
+          }
+          nExact++;
+        }else if( sqlite3_strnicmp(zHave, zRef, nBase)==0 ){
+          if( nCi==0 ){
+            zName = zHave;
+            zRemote = 0;
+            zPrefix = "refs/tags/";
+          }
+          nCi++;
         }
+      }
+      if( nExact>1 ) return SQLITE_NOTFOUND;
+      if( nExact==1 ){
+        zName = zExactName;
+        zRemote = zExactRemote;
+        zPrefix = zExactPrefix;
+      }else if( nCi>1 ){
+        return SQLITE_NOTFOUND;
       }
     }
   }

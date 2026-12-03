@@ -223,7 +223,7 @@ void doltliteHashToHex(const ProllyHash *h, char *buf){
 
 int doltliteHexToHash(const char *hex, ProllyHash *h){
   int i;
-  if( !hex || strlen(hex) < PROLLY_HASH_SIZE*2 ) return SQLITE_ERROR;
+  if( !hex || strlen(hex) != PROLLY_HASH_SIZE*2 ) return SQLITE_ERROR;
   for(i=0; i<PROLLY_HASH_SIZE; i++){
     int hi, lo;
     char ch = hex[i*2];
