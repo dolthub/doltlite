@@ -137,4 +137,112 @@ do_execsql_test rebase-order-inf-conflict-result {
   PRAGMA integrity_check;
 } {1 2 2 20 f2 f1 {main diverge} ok}
 
+# Issue #6219: Non-numeric TEXT / BLOB values in dolt_rebase.rebase_order
+# must be rejected at write time by CHECK constraint and at read time in
+# rebaseReadPlan() (before claiming/dropping the plan) when bypassed.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES(2, 2);
+  SELECT dolt_commit('-am', 'f1');
+  INSERT INTO t VALUES(3, 3);
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES(10, 10);
+  SELECT dolt_commit('-am', 'main diverge');
+  SELECT dolt_checkout('feat');
+  SELECT dolt_rebase('-i', 'main');
+}
+do_catchsql_test rebase-6219-reject-text-update {
+  UPDATE dolt_rebase SET rebase_order = 'a' WHERE commit_message = 'f1';
+} {1 {CHECK constraint failed: typeof(rebase_order) IN('integer','real')}}
+do_catchsql_test rebase-6219-reject-blob-update {
+  UPDATE dolt_rebase SET rebase_order = X'01' WHERE commit_message = 'f1';
+} {1 {CHECK constraint failed: typeof(rebase_order) IN('integer','real')}}
+do_catchsql_test rebase-6219-reject-text-insert {
+  INSERT INTO dolt_rebase
+    SELECT 'z', 'pick', commit_hash, 'dup' FROM dolt_rebase LIMIT 1;
+} {1 {CHECK constraint failed: typeof(rebase_order) IN('integer','real')}}
+do_execsql_test rebase-6219-numeric-string-coerces {
+  UPDATE dolt_rebase SET rebase_order = '0.5' WHERE commit_message = 'f2';
+  SELECT typeof(rebase_order), rebase_order, commit_message
+    FROM dolt_rebase ORDER BY rebase_order;
+} {real 0.5 f2 real 1.0 f1}
+do_test rebase-6219-bypass-check-interactive {
+  execsql {
+    PRAGMA ignore_check_constraints = ON;
+    UPDATE dolt_rebase SET rebase_order = 'a' WHERE commit_message = 'f1';
+    UPDATE dolt_rebase SET rebase_order = 'b' WHERE commit_message = 'f2';
+    PRAGMA ignore_check_constraints = OFF;
+  }
+  set res [catchsql {SELECT dolt_rebase('--continue')}]
+  list $res \
+       [db one {SELECT active_branch()}] \
+       [db one {SELECT count(*) FROM dolt_rebase}]
+} {{1 {dolt_rebase.rebase_order must be a number}} dolt_rebase_feat 2}
+do_test rebase-6219-repair-and-continue {
+  execsql {
+    UPDATE dolt_rebase SET rebase_order = 1.0 WHERE commit_message = 'f1';
+    UPDATE dolt_rebase SET rebase_order = 2.0 WHERE commit_message = 'f2';
+  }
+  set res [catchsql {SELECT dolt_rebase('--continue')}]
+  list [lindex $res 0] \
+       [string match {*Successfully rebased*} [lindex $res 1]] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT message FROM dolt_log LIMIT 3}]
+} {0 1 feat {f2 f1 {main diverge}}}
+
+# Verify the rewritten plan table after a conflict pause also enforces
+# CHECK and rebaseReadPlan rejects bypassed non-numeric rebase_order.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 2 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f1');
+  INSERT INTO t VALUES(2, 20);
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 9 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main diverge');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', 'main');
+}
+do_test rebase-6219-paused-plan-check {
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--theirs', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {UPDATE dolt_rebase SET rebase_order = 'bad' WHERE commit_message = 'f2'}]
+  execsql {
+    PRAGMA ignore_check_constraints = ON;
+    UPDATE dolt_rebase SET rebase_order = 'a' WHERE commit_message = 'f1';
+    UPDATE dolt_rebase SET rebase_order = 'b' WHERE commit_message = 'f2';
+    PRAGMA ignore_check_constraints = OFF;
+  }
+  set r3 [catchsql {SELECT dolt_rebase('--continue')}]
+  set branch_mid [db one {SELECT active_branch()}]
+  set cnt_mid [db one {SELECT count(*) FROM dolt_rebase}]
+  execsql {
+    UPDATE dolt_rebase SET rebase_order = 1.0 WHERE commit_message = 'f1';
+    UPDATE dolt_rebase SET rebase_order = 2.0 WHERE commit_message = 'f2';
+  }
+  set r4 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       $r2 \
+       $r3 \
+       $branch_mid $cnt_mid \
+       [lindex $r4 0] [string match {*Successfully rebased*} [lindex $r4 1]] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {1 {1 {CHECK constraint failed: typeof(rebase_order) IN ('integer','real')}} {1 {dolt_rebase.rebase_order must be a number}} dolt_rebase_feat 2 0 1 {1 2 2 20} ok}
+
 finish_test

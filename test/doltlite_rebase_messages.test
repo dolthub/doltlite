@@ -97,4 +97,81 @@ do_catchsql_test rebase-messages-alter-plan-refused {
   ALTER TABLE dolt_rebase ADD COLUMN extra INT;
 } {1 {table dolt_rebase may not be altered}}
 
+# Issue #6221: Conflict pause resolution must follow the same commit message
+# rules as rebaseReplayStep(): pick uses replayC.zMessage (ignoring edits to
+# commit_message), reword with empty string falls back to replayC.zMessage,
+# and non-empty reword uses the edited message.
+proc rebase_conflict_message_setup {} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 0);
+    SELECT dolt_commit('-Am', 'init');
+    SELECT dolt_checkout('-b', 'feat');
+    UPDATE t SET v = 1 WHERE id = 1;
+    SELECT dolt_commit('-am', 'f1');
+    INSERT INTO t VALUES(2, 2);
+    SELECT dolt_commit('-am', 'f2');
+    SELECT dolt_checkout('main');
+    UPDATE t SET v = 99 WHERE id = 1;
+    SELECT dolt_commit('-am', 'main');
+    SELECT dolt_checkout('feat');
+    BEGIN;
+    SELECT dolt_rebase('-i', 'main');
+  }
+}
+
+foreach {name plan expected} {
+  conflict_pick_ignores_msg {
+    UPDATE dolt_rebase SET commit_message = 'stale ignored' WHERE rebase_order = 1;
+  } {f2 f1 main init}
+  conflict_reword_empty_falls_back {
+    UPDATE dolt_rebase SET action = 'reword', commit_message = '' WHERE rebase_order = 1;
+  } {f2 f1 main init}
+  conflict_reword_custom {
+    UPDATE dolt_rebase SET action = 'reword', commit_message = 'custom reworded'
+      WHERE rebase_order = 1;
+  } {f2 {custom reworded} main init}
+} {
+  rebase_conflict_message_setup
+  do_test rebase-6221-$name {
+    execsql $plan
+    set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {
+      SELECT dolt_conflicts_resolve('--theirs', 't');
+      SELECT dolt_add('.');
+    }
+    set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {COMMIT}
+    list [lindex $r1 0] \
+         [string match {*data conflict*} [lindex $r1 1]] \
+         [lindex $r2 0] \
+         [string match {*Successfully rebased*} [lindex $r2 1]] \
+         [execsql {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}]
+  } [list 1 1 0 1 $expected]
+}
+
+# Also verify edit step that conflicts first uses replayC.zMessage, not stale plan text.
+rebase_conflict_message_setup
+do_test rebase-6221-conflict-edit-ignores-msg {
+  execsql {
+    UPDATE dolt_rebase SET action = 'edit', commit_message = 'stale ignored'
+      WHERE rebase_order = 1;
+  }
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--theirs', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  set head_msg [db one {SELECT message FROM dolt_log LIMIT 1}]
+  set r3 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] [string match {*edit action paused*} [lindex $r2 1]] \
+       $head_msg \
+       [lindex $r3 0] [string match {*Successfully rebased*} [lindex $r3 1]] \
+       [execsql {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}]
+} {1 0 1 f1 0 1 {f2 f1 main init}}
+
 finish_test

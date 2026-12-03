@@ -140,4 +140,149 @@ do_test rebase-plan-hash-abort {
        [execsql {SELECT id FROM t ORDER BY id}]
 } {feat 1 0 {0 1 2}}
 
+# Issue #6223: dolt_rebase('--abort', '--empty=...') and
+# dolt_rebase('--continue', '--empty=...') must reject --empty rather than
+# silently ignoring it, leaving any active rebase intact.
+rebase_hash_setup
+do_catchsql_test rebase-6223-abort-empty-keep {
+  SELECT dolt_rebase('--abort', '--empty=keep');
+} {1 {--abort does not take other arguments}}
+do_catchsql_test rebase-6223-abort-empty-drop {
+  SELECT dolt_rebase('--abort', '--empty=drop');
+} {1 {--abort does not take other arguments}}
+do_catchsql_test rebase-6223-abort-empty-split {
+  SELECT dolt_rebase('--abort', '--empty', 'keep');
+} {1 {--abort does not take other arguments}}
+do_catchsql_test rebase-6223-continue-empty-keep {
+  SELECT dolt_rebase('--continue', '--empty=keep');
+} {1 {--continue does not take other arguments}}
+do_catchsql_test rebase-6223-continue-empty-drop {
+  SELECT dolt_rebase('--continue', '--empty=drop');
+} {1 {--continue does not take other arguments}}
+do_catchsql_test rebase-6223-continue-empty-split {
+  SELECT dolt_rebase('--continue', '--empty', 'drop');
+} {1 {--continue does not take other arguments}}
+do_test rebase-6223-still-active-and-continues {
+  set active [list [db one {SELECT active_branch()}] [db one {SELECT count(*) FROM dolt_rebase}]]
+  set res [catchsql {SELECT dolt_rebase('--continue')}]
+  list $active [lindex $res 0] [string match {*Successfully rebased*} [lindex $res 1]] \
+       [db one {SELECT active_branch()}]
+} {{dolt_rebase_feat 2} 0 1 feat}
+
+# Issue #6224: Interactive rebase plan must reject root commits (nParents==0)
+# and merge commits (nParents>1) for non-'drop' actions before claiming or
+# dropping dolt_rebase, and allow them when action='drop'.
+proc rebase_merge_root_setup {} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES(0);
+    SELECT dolt_commit('-Am', 'init');
+    SELECT dolt_branch('side');
+    SELECT dolt_checkout('-b', 'feat');
+    INSERT INTO t VALUES(1);
+    SELECT dolt_commit('-am', 'f1');
+    INSERT INTO t VALUES(2);
+    SELECT dolt_commit('-am', 'f2');
+    SELECT dolt_checkout('side');
+    INSERT INTO t VALUES(20);
+    SELECT dolt_commit('-am', 'side1');
+    SELECT dolt_checkout('main');
+    INSERT INTO t VALUES(10);
+    SELECT dolt_commit('-am', 'main1');
+    SELECT dolt_merge('side', '--no-ff', '-m', 'merge side');
+    SELECT dolt_checkout('feat');
+    SELECT dolt_rebase('-i', 'main');
+  }
+}
+
+foreach action {pick reword squash fixup edit} {
+  rebase_merge_root_setup
+  set root_hash [db one {
+    SELECT commit_hash FROM dolt_log('main') WHERE message LIKE 'Initialize%'
+  }]
+  set merge_hash [db one {SELECT dolt_hashof('main')}]
+
+  # Reject root commit before dropping plan.
+  db eval {
+    INSERT INTO dolt_rebase VALUES(3, $action, $root_hash, 'root row');
+  }
+  do_catchsql_test rebase-6224-root-$action-reject {
+    SELECT dolt_rebase('--continue');
+  } {1 {cannot rebase the initial commit}}
+  do_test rebase-6224-root-$action-plan-intact {
+    list [db one {SELECT active_branch()}] \
+         [db one {SELECT count(*) FROM dolt_rebase}] \
+         [db one {SELECT count(*) FROM dolt_branches WHERE name='dolt_rebase_feat'}]
+  } {dolt_rebase_feat 3 1}
+
+  # Reject merge commit before dropping plan.
+  db eval {
+    UPDATE dolt_rebase SET commit_hash = $merge_hash, commit_message = 'merge row'
+      WHERE rebase_order = 3;
+  }
+  do_catchsql_test rebase-6224-merge-$action-reject {
+    SELECT dolt_rebase('--continue');
+  } {1 {rebasing a merge commit is not supported}}
+  do_test rebase-6224-merge-$action-plan-intact {
+    list [db one {SELECT active_branch()}] \
+         [db one {SELECT count(*) FROM dolt_rebase}] \
+         [db one {SELECT count(*) FROM dolt_branches WHERE name='dolt_rebase_feat'}]
+  } {dolt_rebase_feat 3 1}
+
+  # Changing the merge commit row to 'drop' (and adding a dropped root commit)
+  # lets --continue succeed cleanly.
+  db eval {
+    UPDATE dolt_rebase SET action = 'drop' WHERE rebase_order = 3;
+    INSERT INTO dolt_rebase VALUES(4, 'drop', $root_hash, 'drop root');
+  }
+  do_test rebase-6224-drop-root-and-merge-$action-ok {
+    set res [catchsql {SELECT dolt_rebase('--continue')}]
+    list [lindex $res 0] \
+         [string match {*Successfully rebased*} [lindex $res 1]] \
+         [db one {SELECT active_branch()}] \
+         [db eval {SELECT id FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } {0 1 feat {0 1 2 10 20} ok}
+}
+
+# Issue #6224: Also verify rebaseReplayStep() refuses a merge commit inserted
+# into the remaining plan during a conflict pause rather than flattening it.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 0);
+  SELECT dolt_commit('-Am', 'init');
+  SELECT dolt_branch('side');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 1 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f1');
+  SELECT dolt_checkout('side');
+  INSERT INTO t VALUES(20, 20);
+  SELECT dolt_commit('-am', 'side1');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 99 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main1');
+  SELECT dolt_merge('side', '--no-ff', '-m', 'merge side');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', 'main');
+}
+do_test rebase-6224-paused-tail-merge-rejected {
+  set merge_hash [db one {SELECT dolt_hashof('main')}]
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  db eval {
+    SELECT dolt_conflicts_resolve('--theirs', 't');
+    SELECT dolt_add('.');
+    INSERT INTO dolt_rebase VALUES(2, 'pick', $merge_hash, 'merge row');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] \
+       [db one {SELECT active_branch()}] \
+       [db one {SELECT count(*) FROM dolt_branches WHERE name='dolt_rebase_feat'}] \
+       [db one {PRAGMA integrity_check}]
+} {1 1 feat 0 ok}
+
 finish_test

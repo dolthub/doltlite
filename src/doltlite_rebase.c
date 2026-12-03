@@ -1198,7 +1198,19 @@ static int rebaseReadPlan(sqlite3 *db, RebasePlanRow **paPlan, int *pnPlan){
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
     RebasePlanRow *r;
     const char *zHex;
+    int orderType;
+    double orderVal;
 
+    orderType = sqlite3_column_type(pStmt, 0);
+    if( orderType!=SQLITE_INTEGER && orderType!=SQLITE_FLOAT ){
+      rc = SQLITE_CONSTRAINT_DATATYPE;
+      goto fail;
+    }
+    orderVal = sqlite3_column_double(pStmt, 0);
+    if( sqlite3IsNaN(orderVal) ){
+      rc = SQLITE_CONSTRAINT_DATATYPE;
+      goto fail;
+    }
     if( sqlite3_column_type(pStmt, 3)==SQLITE_NULL ){
       rc = SQLITE_CONSTRAINT_NOTNULL;
       goto fail;
@@ -1212,7 +1224,7 @@ static int rebaseReadPlan(sqlite3 *db, RebasePlanRow **paPlan, int *pnPlan){
     }
     r = &aPlan[nPlan];
     memset(r, 0, sizeof(*r));
-    r->order = sqlite3_column_double(pStmt, 0);
+    r->order = orderVal;
     r->zAction = sqlite3_mprintf("%s",
         (const char*)sqlite3_column_text(pStmt, 1));
     zHex = (const char*)sqlite3_column_text(pStmt, 2);
@@ -1317,7 +1329,7 @@ static int rebaseWritePlanRows(
   rc = rebaseExecPlanDdl(db,
     "DROP TABLE IF EXISTS main.dolt_rebase;"
     "CREATE TABLE main.dolt_rebase("
-    "  rebase_order REAL PRIMARY KEY,"
+    "  rebase_order REAL PRIMARY KEY CHECK(typeof(rebase_order) IN ('integer','real')),"
     "  action TEXT NOT NULL CHECK(action IN ('pick','reword','squash','fixup','drop','edit')),"
     "  commit_hash TEXT NOT NULL CHECK(dolt_rebase_commit_check(commit_hash)),"
     "  commit_message TEXT NOT NULL"
@@ -1401,7 +1413,7 @@ static int rebaseCreateAndPopulatePlanTable(
 
   rc = rebaseExecPlanDdl(db,
     "CREATE TABLE main.dolt_rebase("
-    "  rebase_order REAL PRIMARY KEY,"
+    "  rebase_order REAL PRIMARY KEY CHECK(typeof(rebase_order) IN ('integer','real')),"
     "  action TEXT NOT NULL CHECK(action IN ('pick','reword','squash','fixup','drop','edit')),"
     "  commit_hash TEXT NOT NULL CHECK(dolt_rebase_commit_check(commit_hash)),"
     "  commit_message TEXT NOT NULL"
@@ -1646,7 +1658,13 @@ static int rebaseReplayStep(
   memset(&headC, 0, sizeof(headC));
   rc = doltliteLoadCommit(db, &pRow->commitHash, &replayC);
   if( rc!=SQLITE_OK ) return rc;
-  if( doltliteCommitParentCount(&replayC)==0 ){
+  if( doltliteCommitParentCount(&replayC)!=1 ){
+    if( pzErr ){
+      *pzErr = sqlite3_mprintf(
+          doltliteCommitParentCount(&replayC)==0
+            ? "cannot rebase the initial commit"
+            : "rebasing a merge commit is not supported");
+    }
     rc = SQLITE_ERROR;
     goto step_done;
   }
@@ -2635,8 +2653,10 @@ static int rebaseStripPlanFromCatalog(
 ** amend the commit before it, as the step itself would have. */
 static int rebaseCommitResolvedStep(
   sqlite3 *db,
+  sqlite3_context *context,
   const RebasePlanRow *pRow,
-  int *pCommitted
+  int *pCommitted,
+  int *pbErrReported
 ){
   ProllyHash cat;
   ProllyHash workingCat;
@@ -2646,6 +2666,7 @@ static int rebaseCommitResolvedStep(
   int rc;
 
   *pCommitted = 0;
+  if( pbErrReported ) *pbErrReported = 0;
   memset(&cat, 0, sizeof(cat));
   memset(&workingCat, 0, sizeof(workingCat));
   memset(&headCat, 0, sizeof(headCat));
@@ -2663,6 +2684,11 @@ static int rebaseCommitResolvedStep(
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashIsEmpty(&cat) || prollyHashCompare(&cat, &headCat)==0 ){
     return SQLITE_OK;
+  }
+  rc = doltliteCommitValidateForeignKeyParents(db, context, &cat);
+  if( rc!=SQLITE_OK ){
+    if( pbErrReported ) *pbErrReported = 1;
+    return rc;
   }
   doltliteGetSessionHead(db, &curHead);
   if( strcmp(pRow->zAction, "squash")==0
@@ -2684,9 +2710,27 @@ static int rebaseCommitResolvedStep(
     if( rc==SQLITE_OK ) *pCommitted = 1;
     return rc;
   }
-  rc = doltliteCreateAndStoreCommit(
-      db, &curHead, &cat, pRow->zCommitMessage ? pRow->zCommitMessage : "",
-      0, 0, 0, 0, &newCommit);
+  {
+    DoltliteCommit replayC;
+    const char *zMsg = pRow->zCommitMessage;
+    memset(&replayC, 0, sizeof(replayC));
+    if( !prollyHashIsEmpty(&pRow->commitHash) ){
+      rc = doltliteLoadCommit(db, &pRow->commitHash, &replayC);
+      if( rc!=SQLITE_OK ){
+        doltliteCommitClear(&replayC);
+        return rc;
+      }
+      zMsg = replayC.zMessage;
+      if( pRow->zAction && strcmp(pRow->zAction, "reword")==0
+       && pRow->zCommitMessage && pRow->zCommitMessage[0] ){
+        zMsg = pRow->zCommitMessage;
+      }
+    }
+    rc = doltliteCreateAndStoreCommit(
+        db, &curHead, &cat, zMsg ? zMsg : "",
+        0, 0, 0, 0, &newCommit);
+    doltliteCommitClear(&replayC);
+  }
   if( rc!=SQLITE_OK ) return rc;
   rc = rebaseAdvanceWorkingBranch(db, &curHead, &newCommit, &cat, &workingCat);
   if( rc==SQLITE_OK ) *pCommitted = 1;
@@ -2696,7 +2740,11 @@ static int rebaseCommitResolvedStep(
 /* The edited step is no longer in the plan. Commit staged work as a new
 ** commit with that step's message, then let continue replay the rest.
 ** A clean tree, including one just amended, commits nothing. */
-static int rebaseCommitEditedStaged(sqlite3 *db){
+static int rebaseCommitEditedStaged(
+  sqlite3 *db,
+  sqlite3_context *context,
+  int *pbErrReported
+){
   DoltliteCommit src;
   RebasePlanRow row;
   ProllyHash srcHash;
@@ -2704,6 +2752,7 @@ static int rebaseCommitEditedStaged(sqlite3 *db){
   int committed = 0;
   int rc;
 
+  if( pbErrReported ) *pbErrReported = 0;
   memset(&src, 0, sizeof(src));
   memset(&row, 0, sizeof(row));
   memset(&srcHash, 0, sizeof(srcHash));
@@ -2725,7 +2774,7 @@ static int rebaseCommitEditedStaged(sqlite3 *db){
   }
   row.zAction = "pick";
   row.zCommitMessage = src.zMessage ? src.zMessage : "";
-  rc = rebaseCommitResolvedStep(db, &row, &committed);
+  rc = rebaseCommitResolvedStep(db, context, &row, &committed, pbErrReported);
   doltliteCommitClear(&src);
   (void)committed;
   return rc;
@@ -2991,26 +3040,40 @@ static void doltliteRebasePausedContinue(
   if( rc!=SQLITE_OK ){
     sqlite3_free(zOrig);
     sqlite3_free(zWorking);
-    sqlite3_result_error_code(context, rc);
+    if( rc==SQLITE_CONSTRAINT_NOTNULL ){
+      sqlite3_result_error(context,
+        "dolt_rebase.commit_message must not be NULL", -1);
+    }else if( rc==SQLITE_CONSTRAINT_DATATYPE ){
+      sqlite3_result_error(context,
+        "dolt_rebase.rebase_order must be a number", -1);
+    }else{
+      sqlite3_result_error_code(context, rc);
+    }
     return;
   }
   idx = 0;
   while( idx<nPlan && strcmp(aPlan[idx].zAction, "drop")==0 ) idx++;
 
-  rc = rebaseDropPlan(db);
-  if( rc==SQLITE_OK ) bDropped = 1;
-  if( rc==SQLITE_OK && idx<nPlan ){
-    rc = rebaseCommitResolvedStep(db, &aPlan[idx], &committed);
-  }
-  if( rc!=SQLITE_OK ){
-    if( bDropped ){
-      (void)rebaseWritePlanRows(db, aPlan, nPlan);
+  {
+    int bErrReported = 0;
+    rc = rebaseDropPlan(db);
+    if( rc==SQLITE_OK ) bDropped = 1;
+    if( rc==SQLITE_OK && idx<nPlan ){
+      rc = rebaseCommitResolvedStep(db, context, &aPlan[idx], &committed,
+                                    &bErrReported);
     }
-    rebaseFreePlan(aPlan, nPlan);
-    sqlite3_free(zOrig);
-    sqlite3_free(zWorking);
-    sqlite3_result_error_code(context, rc);
-    return;
+    if( rc!=SQLITE_OK ){
+      if( bDropped ){
+        (void)rebaseWritePlanRows(db, aPlan, nPlan);
+      }
+      rebaseFreePlan(aPlan, nPlan);
+      sqlite3_free(zOrig);
+      sqlite3_free(zWorking);
+      if( !bErrReported ){
+        sqlite3_result_error_code(context, rc);
+      }
+      return;
+    }
   }
 
   if( idx<nPlan && committed
@@ -3403,6 +3466,11 @@ static void doltliteRebaseInteractiveContinue(
       "dolt_rebase.commit_message must not be NULL", -1);
     goto abort_err_silent;
   }
+  if( rc==SQLITE_CONSTRAINT_DATATYPE ){
+    sqlite3_result_error(context,
+      "dolt_rebase.rebase_order must be a number", -1);
+    goto abort_err_silent;
+  }
   if( rc!=SQLITE_OK ) goto abort_err;
 
   /* Unknown plan verbs (typos in dolt_rebase.action) are not silent picks.
@@ -3447,10 +3515,11 @@ static void doltliteRebaseInteractiveContinue(
 
   for(i=0; i<nPlan; i++){
     DoltliteCommit commit;
+    int nParents;
     memset(&commit, 0, sizeof(commit));
     rc = doltliteLoadCommit(db, &aPlan[i].commitHash, &commit);
-    doltliteCommitClear(&commit);
     if( rc!=SQLITE_OK ){
+      doltliteCommitClear(&commit);
       if( rc==SQLITE_NOTFOUND || rc==SQLITE_CORRUPT ){
         char zHex[PROLLY_HASH_SIZE*2+1];
         char *zMsg;
@@ -3466,6 +3535,21 @@ static void doltliteRebaseInteractiveContinue(
         sqlite3_result_error_code(context, rc);
       }
       goto abort_err_silent;
+    }
+    nParents = doltliteCommitParentCount(&commit);
+    doltliteCommitClear(&commit);
+    if( strcmp(aPlan[i].zAction, "drop")!=0 ){
+      if( nParents==0 ){
+        rc = SQLITE_ERROR;
+        sqlite3_result_error(context, "cannot rebase the initial commit", -1);
+        goto abort_err_silent;
+      }
+      if( nParents>1 ){
+        rc = SQLITE_ERROR;
+        sqlite3_result_error(context,
+            "rebasing a merge commit is not supported", -1);
+        goto abort_err_silent;
+      }
     }
   }
 
@@ -3501,6 +3585,7 @@ static void doltliteRebaseInteractiveContinue(
 
   if( (doltliteGetSessionRebaseFlags(db) & WS_REBASE_FLAG_EDIT)!=0 ){
     int unstaged = 0;
+    int bErrReported = 0;
     rc = rebaseHasUnstagedResolution(db, &unstaged);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(context, rc);
@@ -3521,10 +3606,12 @@ static void doltliteRebaseInteractiveContinue(
       goto abort_err_silent;
     }
     bEditPlanDropped = 1;
-    rc = rebaseCommitEditedStaged(db);
+    rc = rebaseCommitEditedStaged(db, context, &bErrReported);
     if( rc!=SQLITE_OK ){
       (void)rebaseWritePlanRows(db, aPlan, nPlan);
-      sqlite3_result_error_code(context, rc);
+      if( !bErrReported ){
+        sqlite3_result_error_code(context, rc);
+      }
       goto abort_err_silent;
     }
   }
@@ -3859,7 +3946,7 @@ static void doltliteRebaseFunc(
   if( args.nPositional>0 ) zArg0 = args.azPositional[0];
 
   if( isAbort ){
-    if( args.nPositional!=0 ){
+    if( args.nPositional!=0 || zEmpty!=0 ){
       sqlite3_result_error(context, "--abort does not take other arguments", -1);
       goto rebase_cleanup;
     }
@@ -3867,7 +3954,7 @@ static void doltliteRebaseFunc(
     goto rebase_cleanup;
   }
   if( isContinue ){
-    if( args.nPositional!=0 ){
+    if( args.nPositional!=0 || zEmpty!=0 ){
       sqlite3_result_error(context, "--continue does not take other arguments", -1);
       goto rebase_cleanup;
     }
