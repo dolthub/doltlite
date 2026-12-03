@@ -46,6 +46,9 @@ foreach {name side main} {
   check-spacing
     {CREATE TABLE u(x INT PRIMARY KEY, y INT CHECK(y>0))}
     {CREATE TABLE u(x INT PRIMARY KEY, y INT check( y > 0 ))}
+  pk-on-conflict-same
+    {CREATE TABLE u(x INT PRIMARY KEY ON CONFLICT IGNORE, y INT)}
+    {CREATE TABLE u(x INT, y INT, PRIMARY KEY(x) ON CONFLICT IGNORE)}
 } {
   do_test same-$name {
     try_merge $side $main
@@ -74,6 +77,18 @@ foreach {name side main} {
   unique
     {CREATE TABLE u(x INT PRIMARY KEY, y INT UNIQUE)}
     {CREATE TABLE u(x INT PRIMARY KEY, y INT)}
+  ipk-on-conflict
+    {CREATE TABLE u(x INTEGER PRIMARY KEY ON CONFLICT IGNORE, y INT)}
+    {CREATE TABLE u(x INTEGER PRIMARY KEY ON CONFLICT REPLACE, y INT)}
+  ipk-on-conflict-default
+    {CREATE TABLE u(x INTEGER PRIMARY KEY ON CONFLICT IGNORE, y INT)}
+    {CREATE TABLE u(x INTEGER PRIMARY KEY, y INT)}
+  pk-on-conflict
+    {CREATE TABLE u(x INT PRIMARY KEY ON CONFLICT IGNORE, y INT)}
+    {CREATE TABLE u(x INT PRIMARY KEY ON CONFLICT REPLACE, y INT)}
+  without-rowid-pk-on-conflict
+    {CREATE TABLE u(x INT PRIMARY KEY ON CONFLICT IGNORE, y INT) WITHOUT ROWID}
+    {CREATE TABLE u(x INT PRIMARY KEY ON CONFLICT REPLACE, y INT) WITHOUT ROWID}
 } {
   do_test differs-$name {
     try_merge $side $main

@@ -59,6 +59,32 @@ static int mergeIndexIsSortKeyword(const char *z, int n){
   return 0;
 }
 
+static int mergeIndexIsExprKeyword(int type){
+  switch( type ){
+    case TK_WHERE:
+    case TK_AND:
+    case TK_OR:
+    case TK_IS:
+    case TK_NOT:
+    case TK_NULL:
+    case TK_BETWEEN:
+    case TK_IN:
+    case TK_CASE:
+    case TK_WHEN:
+    case TK_THEN:
+    case TK_ELSE:
+    case TK_AS:
+    case TK_EXISTS:
+    case TK_DISTINCT:
+    case TK_ISNULL:
+    case TK_NOTNULL:
+    case TK_ESCAPE:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 static char *mergeIndexDupIdent(const char *z, int n){
   char *zOut = n>0 ? sqlite3_malloc(n+1) : 0;
   if( zOut ){ memcpy(zOut, z, n); zOut[n] = 0; }
@@ -113,6 +139,7 @@ static int mergeIndexEachColumn(
       continue;
     }
     if( type==TK_STRING || type==TK_BLOB || type==TK_INTEGER || type==TK_FLOAT
+     || mergeIndexIsExprKeyword(type)
      || !(type==TK_ID || sqlite3Isalpha(*z) || *z=='_' || *z=='$') ){
       z += nTok;
       continue;

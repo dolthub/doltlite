@@ -1008,33 +1008,75 @@ static int schemaEntrySameType(const SchemaEntry *pA, const SchemaEntry *pB){
 
 static int mergeResolveColumnRenames(
   sqlite3 *db, const char *zName,
-  const struct TableEntry *pAnc, const struct TableEntry *pSide,
-  const char *zAncSql, const char *zSideSql, const char *zSelectedSql,
+  const struct TableEntry *pAnc,
+  const struct TableEntry *pOurs,
+  const struct TableEntry *pTheirs,
+  const char *zAncSql, const char *zOursSql, const char *zTheirsSql,
+  int bTheirs,
   char ***pazAdd, int *pnAdd,
   char ***pazDrop, int *pnDrop,
   char ***pazRename, int *pnRename, char **pzErrMsg
 ){
-  ParsedColumn *aAnc = 0, *aSide = 0, *aSelected = 0;
-  int nAnc = 0, nSide = 0, nSelected = 0;
-  int *aMap = 0;
-  int i, j, rc;
+  ParsedColumn *aAnc = 0, *aOurs = 0, *aTheirs = 0;
+  ParsedColumn *aSide, *aSelected;
+  int nAnc = 0, nOurs = 0, nTheirs = 0, nSide, nSelected;
+  int *aOurMap = 0, *aTheirMap = 0, *aMap;
+  int i, j, k, rc;
 
-  if( !pAnc || !pSide ) return SQLITE_OK;
+  if( !pAnc || !pOurs || !pTheirs ) return SQLITE_OK;
   rc = parseColumns(zAncSql, &aAnc, &nAnc);
-  if( rc==SQLITE_OK ) rc = parseColumns(zSideSql, &aSide, &nSide);
-  if( rc!=SQLITE_OK || nSide>=nAnc ) goto done;
-  rc = parseColumns(zSelectedSql, &aSelected, &nSelected);
-  if( rc!=SQLITE_OK ) goto done;
-  aMap = sqlite3_malloc64((u64)(nSide ? nSide : 1) * sizeof(int));
-  if( !aMap ){ rc = SQLITE_NOMEM; goto done; }
-  mergeMapColumnsToAncestor(aAnc, nAnc, aSide, nSide, aMap);
-  rc = mergeMapUnmatchedColumns(db, &pAnc->root, &pSide->root,
-                                pAnc->flags, pSide->flags,
-                                zAncSql, zSideSql, zName, aMap, nSide, pzErrMsg);
-  if( rc!=SQLITE_OK ) goto done;
+  if( rc==SQLITE_OK ) rc = parseColumns(zOursSql, &aOurs, &nOurs);
+  if( rc==SQLITE_OK ) rc = parseColumns(zTheirsSql, &aTheirs, &nTheirs);
+  if( rc!=SQLITE_OK || nAnc==0 || nOurs==0 || nTheirs==0 ) goto done;
+  aOurMap = sqlite3_malloc64((u64)nOurs * sizeof(int));
+  aTheirMap = sqlite3_malloc64((u64)nTheirs * sizeof(int));
+  if( !aOurMap || !aTheirMap ){ rc = SQLITE_NOMEM; goto done; }
+  mergeMapColumnsToAncestor(aAnc, nAnc, aOurs, nOurs, aOurMap);
+  mergeMapColumnsToAncestor(aAnc, nAnc, aTheirs, nTheirs, aTheirMap);
+  rc = mergeMapUnmatchedColumns(db, &pAnc->root, &pOurs->root,
+                                pAnc->flags, pOurs->flags,
+                                zAncSql, zOursSql, zName, aOurMap, nOurs, pzErrMsg);
+  if( rc==SQLITE_OK ){
+    rc = mergeMapUnmatchedColumns(db, &pAnc->root, &pTheirs->root,
+                                  pAnc->flags, pTheirs->flags,
+                                  zAncSql, zTheirsSql, zName, aTheirMap, nTheirs, pzErrMsg);
+  }
+  if( rc!=SQLITE_OK ){
+    if( rc==SQLITE_ERROR && pzErrMsg && *pzErrMsg ) rc = SQLITE_ABORT;
+    goto done;
+  }
+  for(k=0; k<nAnc; k++){
+    int iOur = -1, iTheir = -1, ourRen, theirRen;
+    for(j=0; j<nOurs; j++){ if( aOurMap[j]==k ){ iOur = j; break; } }
+    for(j=0; j<nTheirs; j++){ if( aTheirMap[j]==k ){ iTheir = j; break; } }
+    ourRen = iOur>=0 && sqlite3_stricmp(aOurs[iOur].zName, aAnc[k].zName)!=0;
+    theirRen = iTheir>=0 && sqlite3_stricmp(aTheirs[iTheir].zName, aAnc[k].zName)!=0;
+    if( !ourRen && !theirRen ) continue;
+    if( (ourRen && theirRen
+         && (sqlite3_stricmp(aOurs[iOur].zName, aTheirs[iTheir].zName)!=0
+             || !parsedColumnDefinitionsMatch(&aOurs[iOur], &aTheirs[iTheir])))
+     || (ourRen && !theirRen
+         && (iTheir<0 || !schemaDefinitionsEquivalent(aAnc[k].zDef, aTheirs[iTheir].zDef)))
+     || (theirRen && !ourRen
+         && (iOur<0 || !schemaDefinitionsEquivalent(aAnc[k].zDef, aOurs[iOur].zDef))) ){
+      if( pzErrMsg ){
+        *pzErrMsg = sqlite3_mprintf(
+          "column '%s' renamed on one branch and modified on another",
+          aAnc[k].zName);
+      }
+      rc = SQLITE_ERROR;
+      goto done;
+    }
+  }
+  aSide = bTheirs ? aOurs : aTheirs;
+  nSide = bTheirs ? nOurs : nTheirs;
+  aMap = bTheirs ? aOurMap : aTheirMap;
+  aSelected = bTheirs ? aTheirs : aOurs;
+  nSelected = bTheirs ? nTheirs : nOurs;
   for(i=0; i<nSide; i++){
     char **azNew;
     const char *zOld;
+    int kReadd;
     if( aMap[i]<0 ) continue;
     zOld = aAnc[aMap[i]].zName;
     if( parsedColumnIndexByName(aAnc, nAnc, aSide[i].zName)>=0
@@ -1054,28 +1096,37 @@ static int mergeResolveColumnRenames(
       rc = SQLITE_NOMEM;
       goto done;
     }
+    kReadd = parsedColumnIndexByName(aSide, nSide, zOld);
     for(j=0; j<*pnAdd; j++){
       if( strcmp((*pazAdd)[j], aSide[i].zDef)==0 ){
         sqlite3_free((*pazAdd)[j]);
-        (*pnAdd)--;
-        memmove(*pazAdd+j, *pazAdd+j+1, (size_t)(*pnAdd-j) * sizeof(char*));
+        if( kReadd>=0 ){
+          (*pazAdd)[j] = sqlite3_mprintf("%s", aSide[kReadd].zDef);
+          if( !(*pazAdd)[j] ){ rc = SQLITE_NOMEM; goto done; }
+        }else{
+          (*pnAdd)--;
+          memmove(*pazAdd+j, *pazAdd+j+1, (size_t)(*pnAdd-j) * sizeof(char*));
+        }
         break;
       }
     }
-    for(j=0; j<*pnDrop; j++){
-      if( sqlite3_stricmp((*pazDrop)[j], zOld)==0 ){
-        sqlite3_free((*pazDrop)[j]);
-        (*pnDrop)--;
-        memmove(*pazDrop+j, *pazDrop+j+1, (size_t)(*pnDrop-j) * sizeof(char*));
-        break;
+    if( kReadd<0 ){
+      for(j=0; j<*pnDrop; j++){
+        if( sqlite3_stricmp((*pazDrop)[j], zOld)==0 ){
+          sqlite3_free((*pazDrop)[j]);
+          (*pnDrop)--;
+          memmove(*pazDrop+j, *pazDrop+j+1, (size_t)(*pnDrop-j) * sizeof(char*));
+          break;
+        }
       }
     }
   }
 done:
-  sqlite3_free(aMap);
+  sqlite3_free(aOurMap);
+  sqlite3_free(aTheirMap);
   freeColumns(aAnc, nAnc);
-  freeColumns(aSide, nSide);
-  freeColumns(aSelected, nSelected);
+  freeColumns(aOurs, nOurs);
+  freeColumns(aTheirs, nTheirs);
   return rc;
 }
 
@@ -1158,11 +1209,11 @@ int tryResolveSchemaDivergence(
       &azAddCols, &nAddCols, &azDropCols, &nDropCols,
       &azRenameCols, &nRenameCols, &schemaChoice,
       &resolvedDivergence, &zSchemaErr);
-    if( rc==SQLITE_OK ){
+    if( rc==SQLITE_OK
+     && ourSchEntry->zType && strcmp(ourSchEntry->zType, "table")==0 ){
       int bTheirs = schemaChoice==SCHEMA_MERGE_THEIRS;
-      rc = mergeResolveColumnRenames(db, zName, pAnc, bTheirs ? pOurs : pTheirs,
-          ancSchEntry->zSql, bTheirs ? ourSchEntry->zSql : theirSchEntry->zSql,
-          bTheirs ? theirSchEntry->zSql : ourSchEntry->zSql,
+      rc = mergeResolveColumnRenames(db, zName, pAnc, pOurs, pTheirs,
+          ancSchEntry->zSql, ourSchEntry->zSql, theirSchEntry->zSql, bTheirs,
           &azAddCols, &nAddCols, &azDropCols, &nDropCols,
           &azRenameCols, &nRenameCols, &zSchemaErr);
     }
@@ -1176,7 +1227,10 @@ int tryResolveSchemaDivergence(
   freeSchemaEntries(aTheirsSchema, nTheirsSchema);
 
   if( rc!=SQLITE_OK ){
-    if( rc==SQLITE_ERROR && pzErrMsg ){
+    if( rc==SQLITE_ABORT && pzErrMsg && zSchemaErr ){
+      *pzErrMsg = zSchemaErr;
+      zSchemaErr = 0;
+    }else if( rc==SQLITE_ERROR && pzErrMsg ){
       if( zSchemaErr ){
         *pzErrMsg = sqlite3_mprintf(
           "schema conflict on table '%s' \xe2\x80\x94 %s",
