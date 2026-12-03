@@ -145,4 +145,73 @@ foreach keymode {integer without-rowid} {
   }
 }
 
+# Regression #6211: mergeReindexFollowTableRenames must not prefix-match
+# sqlite_autoindex_a_ against sqlite_autoindex_a_b_1 when renaming a -> x.
+reset_db
+execsql {
+  CREATE TABLE a(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO a VALUES(1,10);
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_branch('feat');
+  CREATE TABLE a_b(id INTEGER PRIMARY KEY, u INT UNIQUE);
+  INSERT INTO a_b VALUES(1,100);
+  SELECT dolt_commit('-Am','main-ab');
+  SELECT dolt_checkout('feat');
+  ALTER TABLE a RENAME TO x;
+  INSERT INTO x VALUES(2,20);
+  CREATE TABLE a_b(id INTEGER PRIMARY KEY, u INT UNIQUE);
+  INSERT INTO a_b VALUES(2,200);
+  SELECT dolt_commit('-Am','feat-rename-and-ab');
+  SELECT dolt_checkout('main');
+}
+do_test merge-reindex-rename-prefix-apply {
+  string length [execsql {SELECT dolt_merge('feat')}]
+} 40
+do_execsql_test merge-reindex-rename-prefix-verify {
+  SELECT id,v FROM x ORDER BY id;
+  SELECT id,u FROM a_b ORDER BY u;
+  PRAGMA integrity_check;
+} {1 10 2 20 1 100 2 200 ok}
+db close
+sqlite3 db test.db
+do_execsql_test merge-reindex-rename-prefix-reopen {
+  SELECT id,u FROM a_b WHERE u=200;
+  PRAGMA integrity_check;
+} {2 200 ok}
+
+# Regression #6211: renaming a -> x while a_1 has sqlite_autoindex_a_1_1 queued
+# for reindex must verify the entire suffix is digits (not just the first char).
+reset_db
+execsql {
+  CREATE TABLE a(id INTEGER PRIMARY KEY, ua INT);
+  INSERT INTO a VALUES(1,10);
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_branch('feat');
+  INSERT INTO a VALUES(2,20);
+  CREATE TABLE a_1(id INTEGER PRIMARY KEY, ua1 INT UNIQUE);
+  INSERT INTO a_1 VALUES(1,1000);
+  SELECT dolt_commit('-Am','main-rows');
+  SELECT dolt_checkout('feat');
+  ALTER TABLE a RENAME TO x;
+  INSERT INTO x VALUES(3,30);
+  CREATE TABLE a_1(id INTEGER PRIMARY KEY, ua1 INT UNIQUE);
+  INSERT INTO a_1 VALUES(2,2000);
+  SELECT dolt_commit('-Am','feat-prefix-rename-numeric-sibling');
+  SELECT dolt_checkout('main');
+}
+do_test merge-reindex-prefix-and-sibling-apply {
+  string length [execsql {SELECT dolt_merge('feat')}]
+} 40
+do_execsql_test merge-reindex-prefix-and-sibling-verify {
+  SELECT id,ua FROM x ORDER BY id;
+  SELECT id,ua1 FROM a_1 ORDER BY ua1;
+  PRAGMA integrity_check;
+} {1 10 2 20 3 30 1 1000 2 2000 ok}
+db close
+sqlite3 db test.db
+do_execsql_test merge-reindex-prefix-and-sibling-reopen {
+  SELECT id FROM a_1 WHERE ua1=2000;
+  PRAGMA integrity_check;
+} {2 ok}
+
 finish_test

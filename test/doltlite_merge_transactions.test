@@ -214,4 +214,166 @@ foreach {name diverged flags in_txn} {
   }
 }
 
+# Regression #6207: dolt_merge('--abort') inside an open BEGIN must NOT persist
+# durably to disk; uncommitted edits remain private and ROLLBACK undoes them.
+foreach finish {rollback commit} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE z(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1,'base');
+    INSERT INTO z VALUES(1,'init');
+    SELECT dolt_commit('-Am','base');
+    SELECT dolt_branch('feature');
+    SELECT dolt_checkout('feature');
+    UPDATE t SET v='feat' WHERE id=1;
+    SELECT dolt_commit('-am','feature');
+    SELECT dolt_checkout('main');
+    UPDATE t SET v='main' WHERE id=1;
+    SELECT dolt_commit('-am','main');
+  }
+  execsql {BEGIN; INSERT INTO z VALUES(99,'uncommitted')}
+  do_test merge-abort-begin-$finish-conflict {
+    lindex [catchsql {SELECT dolt_merge('feature')}] 0
+  } 1
+  do_test merge-abort-begin-$finish-abort {
+    list [execsql {SELECT dolt_merge('--abort')}] \
+         [sqlite3_get_autocommit db] \
+         [execsql {
+           SELECT is_merging FROM dolt_merge_status;
+           SELECT count(*) FROM dolt_conflicts;
+           SELECT count(*) FROM z;
+         }]
+  } {0 0 {0 0 2}}
+  do_test merge-abort-begin-$finish-private {
+    sqlite3 peer test.db
+    set res [peer eval {
+      SELECT count(*) FROM z;
+      SELECT is_merging FROM dolt_merge_status;
+    }]
+    peer close
+    set res
+  } {1 0}
+  if {$finish eq "rollback"} {
+    execsql ROLLBACK
+    do_execsql_test merge-abort-begin-rollback-same {
+      SELECT count(*) FROM z;
+      SELECT v FROM t WHERE id=1;
+      SELECT is_merging FROM dolt_merge_status;
+    } {1 main 0}
+    db close
+    sqlite3 db test.db
+    do_execsql_test merge-abort-begin-rollback-reopen {
+      SELECT count(*) FROM z;
+      SELECT v FROM t WHERE id=1;
+      SELECT is_merging FROM dolt_merge_status;
+      PRAGMA integrity_check;
+    } {1 main 0 ok}
+  } else {
+    execsql COMMIT
+    db close
+    sqlite3 db test.db
+    do_execsql_test merge-abort-begin-commit-reopen {
+      SELECT count(*) FROM z;
+      SELECT v FROM z WHERE id=99;
+      SELECT v FROM t WHERE id=1;
+      SELECT is_merging FROM dolt_merge_status;
+      PRAGMA integrity_check;
+    } {2 uncommitted main 0 ok}
+  }
+}
+
+# BEGIN + nested SAVEPOINT + dolt_merge('--abort'): savepoint is invalidated
+# (Dolt oracle parity), yet enclosing BEGIN remains open and non-durable.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  CREATE TABLE z(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES(1,'base');
+  INSERT INTO z VALUES(1,'init');
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_branch('feature');
+  SELECT dolt_checkout('feature');
+  UPDATE t SET v='feat' WHERE id=1;
+  SELECT dolt_commit('-am','feature');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v='main' WHERE id=1;
+  SELECT dolt_commit('-am','main');
+}
+execsql {BEGIN; INSERT INTO z VALUES(99,'uncommitted')}
+catchsql {SELECT dolt_merge('feature')}
+execsql {SAVEPOINT sp1}
+do_test merge-abort-begin-sp-abort {
+  list [execsql {SELECT dolt_merge('--abort')}] \
+       [sqlite3_get_autocommit db] \
+       [lindex [catchsql {ROLLBACK TO sp1}] 0]
+} {0 0 1}
+do_test merge-abort-begin-sp-private {
+  sqlite3 peer test.db
+  set n [peer eval {SELECT count(*) FROM z}]
+  peer close
+  set n
+} 1
+do_execsql_test merge-abort-begin-sp-rollback {
+  ROLLBACK;
+  SELECT count(*) FROM z;
+  SELECT is_merging FROM dolt_merge_status;
+} {1 0}
+
+# Autocommit --no-commit followed by autocommit --abort persists durably.
+merge_txn_setup 1
+do_execsql_test merge-abort-autocommit-nocommit {
+  SELECT dolt_merge('--no-commit','feature');
+  SELECT is_merging FROM dolt_merge_status;
+  SELECT dolt_merge('--abort');
+  SELECT is_merging FROM dolt_merge_status;
+  SELECT count(*) FROM t;
+} {0 1 0 0 1}
+db close
+sqlite3 db test.db
+do_execsql_test merge-abort-autocommit-nocommit-reopen {
+  SELECT is_merging FROM dolt_merge_status;
+  SELECT count(*) FROM t;
+  PRAGMA integrity_check;
+} {0 1 ok}
+
+# Concurrency guard: if a peer aborts and commits on HEAD while this connection
+# holds a stale BEGIN read snapshot seeing an open --no-commit merge,
+# dolt_merge('--abort') must refuse with BUSY instead of clobbering disk.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  CREATE TABLE z(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES(1,'base');
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_branch('feature');
+  SELECT dolt_checkout('feature');
+  INSERT INTO t VALUES(2,'feat');
+  SELECT dolt_commit('-am','feature');
+  SELECT dolt_checkout('main');
+  INSERT INTO t VALUES(3,'main');
+  SELECT dolt_commit('-am','main');
+  SELECT dolt_merge('--no-commit','feature');
+}
+execsql {BEGIN; SELECT is_merging FROM dolt_merge_status}
+sqlite3 peer test.db
+peer eval {
+  SELECT dolt_merge('--abort');
+  INSERT INTO z VALUES(7,'from-peer');
+  SELECT dolt_commit('-am','peer-commit');
+}
+set peerHead [peer one {SELECT dolt_hashof('HEAD')}]
+peer close
+do_test merge-abort-peer-moved-head {
+  set res [catchsql {SELECT dolt_merge('--abort')}]
+  list [lindex $res 0] [expr {
+    [string match {*another connection*} [lindex $res 1]]
+    || [string match {*database is locked*} [lindex $res 1]]
+  }]
+} {1 1}
+execsql ROLLBACK
+do_test merge-abort-peer-commit-intact {
+  list [execsql {SELECT dolt_hashof('HEAD')}] [execsql {SELECT v FROM z WHERE id=7}]
+} [list $peerHead from-peer]
+
 finish_test

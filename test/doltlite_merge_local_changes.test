@@ -273,4 +273,168 @@ if {!$failed} {
   catch {execsql ROLLBACK}
 }
 
+# Regression #6206: local uncommitted schema object colliding by name in
+# SQLite's table/view/index or trigger namespace with an incoming schema object
+# on a different table must refuse instead of corrupting sqlite_master.
+foreach {kind featSql localSql} {
+  index-vs-index     {CREATE INDEX idx ON t(v)} {CREATE INDEX idx ON z(v)}
+  index-vs-index-ci  {CREATE INDEX idx ON t(v)} {CREATE INDEX IDX ON z(v)}
+  index-vs-table     {CREATE TABLE idx(id INTEGER PRIMARY KEY)} {CREATE INDEX idx ON z(v)}
+  table-vs-index     {CREATE INDEX idx ON t(v)} {CREATE TABLE idx(id INTEGER PRIMARY KEY)}
+  view-vs-index      {CREATE INDEX idx ON t(v)} {CREATE VIEW idx AS SELECT 1}
+  trigger-vs-trigger {CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END}
+                     {CREATE TRIGGER TR AFTER INSERT ON z BEGIN SELECT 1; END}
+} {
+  foreach divergent {0 1} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+      CREATE TABLE z(id INTEGER PRIMARY KEY, v INT);
+      INSERT INTO t VALUES(1,10); INSERT INTO z VALUES(1,10);
+      SELECT dolt_commit('-Am','base'); SELECT dolt_branch('feat');
+      SELECT dolt_checkout('feat');
+    }
+    execsql $featSql
+    execsql {SELECT dolt_commit('-Am','feat'); SELECT dolt_checkout('main')}
+    if {$divergent} {
+      execsql {INSERT INTO t VALUES(2,20); SELECT dolt_commit('-am','main')}
+    }
+    execsql $localSql
+    set before [execsql {
+      SELECT dolt_hashof('HEAD');
+      SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name;
+      SELECT table_name,staged,status FROM dolt_status ORDER BY table_name,staged;
+    }]
+    set name merge-local-ns-collision-$kind-$divergent
+    do_test $name-refused {
+      set failed [catch {execsql {SELECT dolt_merge('feat')}} err]
+      list $failed [string match {*uncommitted*stomp*} $err]
+    } {1 1}
+    do_execsql_test $name-unchanged {
+      SELECT dolt_hashof('HEAD');
+      SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name;
+      SELECT table_name,staged,status FROM dolt_status ORDER BY table_name,staged;
+    } $before
+    db close
+    sqlite3 db test.db
+    do_execsql_test $name-reopen-integrity {
+      PRAGMA integrity_check;
+    } {ok}
+  }
+}
+
+# Cross-namespace (trigger vs index) does not collide in SQLite and merges cleanly.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  CREATE TABLE z(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1,10); INSERT INTO z VALUES(1,10);
+  SELECT dolt_commit('-Am','base'); SELECT dolt_branch('feat');
+  SELECT dolt_checkout('feat');
+  CREATE INDEX shared_name ON t(v);
+  SELECT dolt_commit('-Am','feat'); SELECT dolt_checkout('main');
+  CREATE TRIGGER shared_name AFTER INSERT ON z BEGIN SELECT 1; END;
+}
+do_test merge-local-ns-trigger-vs-index-ok {
+  catch {execsql {SELECT dolt_merge('feat')}}
+} 0
+db close
+sqlite3 db test.db
+do_execsql_test merge-local-ns-trigger-vs-index-integrity {
+  SELECT type,name,tbl_name FROM sqlite_schema
+    WHERE name='shared_name' ORDER BY type;
+  PRAGMA integrity_check;
+} {index shared_name t trigger shared_name z ok}
+
+# Regression #6208: staged-only changes (staged != HEAD, working == HEAD) or
+# staged changes that diverge from working must not bypass the dirty check and
+# be silently wiped by dolt_merge.
+foreach {kind setupSql} {
+  staged-only-touched {
+    INSERT INTO t VALUES(9,90);
+    SELECT dolt_add('t');
+    DELETE FROM t WHERE id=9;
+  }
+  staged-only-untouched {
+    INSERT INTO z VALUES(9,90);
+    SELECT dolt_add('z');
+    DELETE FROM z WHERE id=9;
+  }
+  staged-diverged-working {
+    UPDATE z SET v=100 WHERE id=1;
+    SELECT dolt_add('z');
+    UPDATE z SET v=200 WHERE id=1;
+  }
+  staged-drop-working-recreate {
+    DROP TABLE z;
+    SELECT dolt_add('z');
+    CREATE TABLE z(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO z VALUES(1,10);
+  }
+} {
+  foreach divergent {0 1} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+      CREATE TABLE z(id INTEGER PRIMARY KEY, v INT);
+      INSERT INTO t VALUES(1,10); INSERT INTO z VALUES(1,10);
+      SELECT dolt_commit('-Am','base'); SELECT dolt_branch('feat');
+      SELECT dolt_checkout('feat');
+      INSERT INTO t VALUES(2,20);
+      SELECT dolt_commit('-am','feat'); SELECT dolt_checkout('main');
+    }
+    if {$divergent} {
+      execsql {INSERT INTO t VALUES(3,30); SELECT dolt_commit('-am','main')}
+    }
+    execsql $setupSql
+    set before [execsql {
+      SELECT dolt_hashof('HEAD');
+      SELECT dolt_hashof_db('STAGED');
+      SELECT table_name,staged,status FROM dolt_status ORDER BY table_name,staged;
+    }]
+    set name merge-local-$kind-$divergent
+    do_test $name-refused {
+      set failed [catch {execsql {SELECT dolt_merge('feat')}} err]
+      list $failed [string match {*uncommitted*stomp*} $err]
+    } {1 1}
+    do_execsql_test $name-preserved {
+      SELECT dolt_hashof('HEAD');
+      SELECT dolt_hashof_db('STAGED');
+      SELECT table_name,staged,status FROM dolt_status ORDER BY table_name,staged;
+    } $before
+  }
+}
+
+# Staged change on untouched z that matches working z, alongside an unstaged
+# edit on another untouched table w, preserves both tables across merge.
+foreach divergent {0 1} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    CREATE TABLE z(id INTEGER PRIMARY KEY, v INT);
+    CREATE TABLE w(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1,10); INSERT INTO z VALUES(1,10); INSERT INTO w VALUES(1,10);
+    SELECT dolt_commit('-Am','base'); SELECT dolt_branch('feat');
+    SELECT dolt_checkout('feat');
+    INSERT INTO t VALUES(2,20);
+    SELECT dolt_commit('-am','feat'); SELECT dolt_checkout('main');
+  }
+  if {$divergent} {
+    execsql {INSERT INTO t VALUES(3,30); SELECT dolt_commit('-am','main')}
+  }
+  execsql {
+    INSERT INTO z VALUES(9,90);
+    SELECT dolt_add('z');
+    INSERT INTO w VALUES(8,80);
+  }
+  do_test merge-local-staged-z-unstaged-w-$divergent {
+    catch {execsql {SELECT dolt_merge('feat')}}
+  } 0
+  do_execsql_test merge-local-staged-z-unstaged-w-$divergent-rows {
+    SELECT * FROM z ORDER BY id;
+    SELECT * FROM w ORDER BY id;
+    PRAGMA integrity_check;
+  } {1 10 9 90 1 10 8 80 ok}
+}
+
 finish_test
