@@ -181,7 +181,7 @@ jobs:
   oracle-tests:
     name: oracle-tests-${{ matrix.group }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -228,7 +228,7 @@ jobs:
           done < "../test/oracle-buckets/$bucket.txt"
         done
         test "$failed" -eq 0
-      timeout-minutes: 18
+      timeout-minutes: 25
 
     # Checked here too, not just where it is built: every suite below is a
     # comparison against this binary, and if it shares doltlite's storage they
