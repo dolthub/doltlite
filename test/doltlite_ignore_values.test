@@ -225,4 +225,50 @@ do_test ignore-dolt-schemas-conflict-errors {
     [list [lindex $r4 0] [string match {*conflicting patterns*} [lindex $r4 1]]]
 } {{1 1} {1 1} {1 1} {1 1}}
 
+# Non-lowercase dolt_ignore table names must be honored in both live and
+# catalog-backed commit paths (dolt_commit -Am and --branch).
+foreach {case tbl_name extra} {
+  upper DOLT_IGNORE {}
+  mixed Dolt_Ignore {}
+  upper-without-rowid DOLT_IGNORE { WITHOUT ROWID}
+} {
+  reset_db
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    INSERT INTO base VALUES(1);
+    SELECT dolt_commit('-Am', 'base');
+  }
+  db eval "CREATE TABLE ${tbl_name}(pattern TEXT NOT NULL, ignored TINYINT NOT NULL, PRIMARY KEY(pattern))$extra"
+  db eval "INSERT INTO $tbl_name VALUES('tmp_%', 1), ('tmp_keep%', 0)"
+  db eval {
+    CREATE TABLE tmp_skip(id INTEGER PRIMARY KEY);
+    INSERT INTO tmp_skip VALUES(1);
+    CREATE TABLE tmp_keep(id INTEGER PRIMARY KEY);
+    INSERT INTO tmp_keep VALUES(2);
+  }
+  do_execsql_test ignore-case-$case-commit-Am {
+    SELECT length(dolt_commit('-Am', 'with upper ignore'));
+    SELECT count(*) FROM dolt_schema_diff('HEAD~1', 'HEAD') WHERE to_table_name='tmp_skip';
+    SELECT count(*) FROM dolt_schema_diff('HEAD~1', 'HEAD') WHERE to_table_name='tmp_keep';
+    SELECT count(*) FROM dolt_schema_diff('HEAD', 'WORKING') WHERE to_table_name='tmp_skip';
+    PRAGMA integrity_check;
+  } {40 0 1 1 ok}
+
+  # Also test off-session --branch commit path (reads ignore rules from catalog).
+  db eval {
+    SELECT dolt_checkout('-b', 'other');
+    CREATE TABLE tmp_skip2(id INTEGER PRIMARY KEY);
+    INSERT INTO tmp_skip2 VALUES(3);
+    CREATE TABLE tmp_keep2(id INTEGER PRIMARY KEY);
+    INSERT INTO tmp_keep2 VALUES(4);
+    SELECT dolt_checkout('main');
+  }
+  do_execsql_test ignore-case-$case-commit-branch {
+    SELECT length(dolt_commit('--branch', 'other', '-Am', 'branch commit'));
+    SELECT count(*) FROM dolt_schema_diff('other~1', 'other') WHERE to_table_name='tmp_skip2';
+    SELECT count(*) FROM dolt_schema_diff('other~1', 'other') WHERE to_table_name='tmp_keep2';
+    PRAGMA integrity_check;
+  } {40 0 1 ok}
+}
+
 finish_test

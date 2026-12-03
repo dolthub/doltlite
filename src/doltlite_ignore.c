@@ -386,7 +386,7 @@ static int ignoreSetLoadCatalog(
   memset(&ci, 0, sizeof(ci));
   rc = doltliteLoadCatalog(db, pCatalog, &aTables, &nTables, 0);
   if( rc!=SQLITE_OK ) return rc;
-  pTable = doltliteFindTableByName(aTables, nTables, "dolt_ignore");
+  pTable = doltliteFindTableByNameNoCase(aTables, nTables, "dolt_ignore");
   if( !pTable ){
     doltliteFreeCatalog(aTables, nTables);
     return SQLITE_OK;

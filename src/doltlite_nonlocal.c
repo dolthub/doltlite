@@ -33,6 +33,7 @@ struct DoltliteNonlocal {
   int bStale;
   NonlocalAttach *aAttach;
   int nAttach;
+  i64 nextAttachId;
   char **azMissing;
   int nMissing;
   ProllyHash refsSeen;
@@ -95,6 +96,10 @@ static DoltliteNonlocal *nonlocalState(sqlite3 *db, int bCreate){
   return *pp;
 }
 
+static const char *nonlocalSessionBranch(sqlite3 *db){
+  return doltliteIsDetached(db) ? "" : doltliteGetSessionBranch(db);
+}
+
 static const char *nonlocalRuleRef(DoltliteNonlocal *p, const NonlocalRule *r){
   return r->zRef && r->zRef[0] ? r->zRef : p->zBranch;
 }
@@ -134,7 +139,7 @@ static int nonlocalLoadRules(sqlite3 *db, DoltliteNonlocal *p){
   sqlite3_stmt *pStmt = 0;
   int rc;
   nonlocalRulesClear(p);
-  p->zBranch = sqlite3_mprintf("%s", doltliteGetSessionBranch(db));
+  p->zBranch = sqlite3_mprintf("%s", nonlocalSessionBranch(db));
   if( !p->zBranch ) return SQLITE_NOMEM;
   doltliteAuthShieldEnter(db, &shield);
   rc = sqlite3_prepare_v2(db,
@@ -202,7 +207,8 @@ static const char *nonlocalSchemaFor(sqlite3 *db, DoltliteNonlocal *p,
   int i;
   for(i=2; !nonlocalIsCommitRef(db, zRef) && i<db->nDb; i++){
     Btree *q = db->aDb[i].pBt;
-    if( q && doltliteBtreeSameStore(db->aDb[0].pBt, q)
+    if( q && !doltliteNonlocalIsSchema(db->aDb[i].zDbSName)
+     && doltliteBtreeSameStore(db->aDb[0].pBt, q)
      && strcmp(doltliteBtreeBranchName(q), zRef)==0 ){
       return db->aDb[i].zDbSName;
     }
@@ -257,6 +263,17 @@ static char *nonlocalAttachSql(
   }
 }
 
+static char *nonlocalAllocSchema(sqlite3 *db, DoltliteNonlocal *p){
+  char *zSchema = 0;
+  do{
+    sqlite3_free(zSchema);
+    p->nextAttachId++;
+    zSchema = sqlite3_mprintf(NONLOCAL_SCHEMA_PREFIX "%lld", p->nextAttachId);
+    if( !zSchema ) return 0;
+  }while( sqlite3FindDbName(db, zSchema)>=0 );
+  return zSchema;
+}
+
 static int nonlocalAttach(sqlite3 *db, DoltliteNonlocal *p, const char *zRef){
   const char *zFile = sqlite3_db_filename(db, "main");
   ChunkStore *cs = doltliteGetChunkStore(db);
@@ -277,7 +294,7 @@ static int nonlocalAttach(sqlite3 *db, DoltliteNonlocal *p, const char *zRef){
   zTarget = nonlocalTarget(db, zRef);
   if( !zTarget ) return SQLITE_NOMEM;
   zRefCopy = sqlite3_mprintf("%s", zRef);
-  zSchema = sqlite3_mprintf(NONLOCAL_SCHEMA_PREFIX "%s", zRef);
+  zSchema = nonlocalAllocSchema(db, p);
   zSql = nonlocalAttachSql(zFile, zTarget, zSchema, bNoLock);
   if( !zRefCopy || !zSchema || !zSql ){
     sqlite3_free(zTarget);
@@ -538,7 +555,7 @@ static int nonlocalSync(sqlite3 *db){
   bRuleChanged = !p->bLoaded || bPending
               || prollyHashCompare(&p->stamp, &stamp)!=0
               || !p->zBranch
-              || strcmp(p->zBranch, doltliteGetSessionBranch(db))!=0;
+              || strcmp(p->zBranch, nonlocalSessionBranch(db))!=0;
   bReload = bRuleChanged || p->bStale;
   if( !bReload
    && (p->nRule==0 || prollyHashCompare(&p->refsSeen, pRefs)==0) ){
@@ -704,7 +721,8 @@ int doltliteNonlocalCatalogClaims(
   if( nonlocalIsSystemName(zName) ) return SQLITE_OK;
   rc = doltliteLoadCatalog(db, pCatalog, &aTables, &nTables, 0);
   if( rc!=SQLITE_OK ) return rc;
-  pTable = doltliteFindTableByName(aTables, nTables, "dolt_nonlocal_tables");
+  pTable = doltliteFindTableByNameNoCase(aTables, nTables,
+                                         "dolt_nonlocal_tables");
   if( !pTable ){
     doltliteFreeCatalog(aTables, nTables);
     return SQLITE_OK;

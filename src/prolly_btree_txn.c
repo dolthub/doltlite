@@ -1029,7 +1029,7 @@ static int btreeIsProlly(Btree *p){
 
 struct DoltliteNonlocal **doltliteNonlocalSlot(sqlite3 *db){
   Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  if( !btreeIsProlly(p) || p->isDetached ) return 0;
+  if( !btreeIsProlly(p) ) return 0;
   return &p->pNonlocal;
 }
 
