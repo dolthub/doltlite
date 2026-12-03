@@ -744,8 +744,9 @@ static int csOpen(
   cs->lockDepth = 0;
   cs->noReadLock = noReadLock
                || ((flags & SQLITE_OPEN_URI)!=0
-                   && (flags & SQLITE_OPEN_READONLY)!=0
-                   && sqlite3_uri_boolean(zFilename, "nolock", 0));
+                   && (sqlite3_uri_boolean(zFilename, "immutable", 0)
+                       || ((flags & SQLITE_OPEN_READONLY)!=0
+                           && sqlite3_uri_boolean(zFilename, "nolock", 0))));
 
   if( zFilename==0 || zFilename[0]=='\0'
    || strcmp(zFilename, ":memory:")==0

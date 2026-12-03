@@ -244,7 +244,8 @@ i64 origCursorIntegerKeyVt(BtCursor *pCur){
   return origBtreeIntegerKey(pCur->pOrigCursor);
 }
 u32 origCursorPayloadSizeVt(BtCursor *pCur){
-  return origBtreePayloadSize(pCur->pOrigCursor);
+  u32 (*xFn)(void*) = origBtreePayloadSize;
+  return xFn(pCur->pOrigCursor);
 }
 int origCursorPayloadVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   return origBtreePayload(pCur->pOrigCursor, offset, amt, pBuf);
@@ -253,7 +254,8 @@ const void *origCursorPayloadFetchVt(BtCursor *pCur, u32 *pAmt){
   return origBtreePayloadFetch(pCur->pOrigCursor, pAmt);
 }
 sqlite3_int64 origCursorMaxRecordSizeVt(BtCursor *pCur){
-  return origBtreeMaxRecordSize(pCur->pOrigCursor);
+  sqlite3_int64 (*xFn)(void*) = origBtreeMaxRecordSize;
+  return xFn(pCur->pOrigCursor);
 }
 i64 origCursorOffsetVt(BtCursor *pCur){
   return origBtreeOffset(pCur->pOrigCursor);
@@ -311,7 +313,8 @@ int origCursorCursorHasHintVt(BtCursor *pCur, unsigned int mask){
 }
 #ifndef SQLITE_OMIT_INCRBLOB
 int origCursorPayloadCheckedVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
-  return origBtreePayloadChecked(pCur->pOrigCursor, offset, amt, pBuf);
+  int (*xFn)(void*, u32, u32, void*) = origBtreePayloadChecked;
+  return xFn(pCur->pOrigCursor, offset, amt, pBuf);
 }
 int origCursorPutDataVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   return origBtreePutData(pCur->pOrigCursor, offset, amt, pBuf);

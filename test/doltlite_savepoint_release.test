@@ -236,4 +236,111 @@ do_test doltlite_savepoint_release-3.3 {
   list $rc $msg $rows $log_cnt $ic
 } {1 {UNIQUE constraint failed: sp_outer.id} {k01 orig} 0 ok}
 
+# Regression tests for #6292: cross-branch savepoint ProllyMutMap transplant
+# must never mix pending maps or snapshots across branches with colliding
+# iTable numbers and differing key modes (INTKEY vs WITHOUT ROWID).
+do_test doltlite_savepoint_release-4.1 {
+  reset_db
+  execsql {
+    SELECT dolt_commit('--allow-empty', '-m', 'empty');
+    SELECT dolt_branch('b2');
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'main_base');
+    SELECT dolt_commit('-Am', 'main intkey t');
+    SELECT dolt_checkout('b2');
+    CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+    INSERT INTO t VALUES ('k0', 'b2_base');
+    SELECT dolt_commit('-Am', 'b2 without-rowid t');
+    SELECT dolt_checkout('main');
+  }
+  # Exact repro: checkout to b2 (WITHOUT ROWID), write, checkout back to main
+  # (flushing b2's pending map), ROLLBACK TO s1, then write to main (INTKEY).
+  execsql {
+    BEGIN;
+    SAVEPOINT s1;
+    SELECT dolt_checkout('b2');
+    INSERT INTO t VALUES ('k1', 'v1');
+    SELECT dolt_checkout('main');
+    ROLLBACK TO s1;
+    INSERT INTO t VALUES (2, 'main_row');
+    COMMIT;
+  }
+  set main_rows [execsql {SELECT id, v FROM t ORDER BY id}]
+  set ic_main [execsql {PRAGMA integrity_check}]
+  execsql {SELECT dolt_checkout('b2')}
+  set b2_rows [execsql {SELECT k, v FROM t ORDER BY k}]
+  set ic_b2 [execsql {PRAGMA integrity_check}]
+  execsql {SELECT dolt_checkout('main')}
+  list $main_rows $ic_main $b2_rows $ic_b2
+} {{1 main_base 2 main_row} ok {k0 b2_base} ok}
+
+do_test doltlite_savepoint_release-4.2 {
+  # Rollback to s1 (created on main) while STILL on b2, with uncommitted
+  # main edits before and after s1 plus uncommitted b2 edits.
+  execsql {
+    BEGIN;
+    INSERT INTO t VALUES (10, 'before_s1');
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (11, 'after_s1');
+    SELECT dolt_checkout('b2');
+    INSERT INTO t VALUES ('k2', 'b2_uncommitted');
+    ROLLBACK TO s1;
+  }
+  set b2_rows [execsql {SELECT k, v FROM t ORDER BY k}]
+  execsql {
+    SELECT dolt_checkout('main');
+    COMMIT;
+  }
+  set main_rows [execsql {SELECT id, v FROM t ORDER BY id}]
+  set ic [execsql {PRAGMA integrity_check}]
+  list $b2_rows $main_rows $ic
+} {{k0 b2_base} {1 main_base 2 main_row 10 before_s1} ok}
+
+do_test doltlite_savepoint_release-4.3 {
+  # Nested savepoints across branches: s1 on main, s2 on b2, flush b2 via
+  # checkout back to main, RELEASE s2 (inheritPendingSnapshots must discard
+  # b2's snapshots instead of migrating into s1), then ROLLBACK TO s1.
+  execsql {
+    BEGIN;
+    SAVEPOINT s1;
+    SELECT dolt_checkout('b2');
+    SAVEPOINT s2;
+    INSERT INTO t VALUES ('k3', 'v3');
+    SELECT dolt_checkout('main');
+    RELEASE s2;
+    ROLLBACK TO s1;
+    INSERT INTO t VALUES (20, 'after_release_s2');
+    COMMIT;
+  }
+  set main_rows [execsql {SELECT id, v FROM t ORDER BY id}]
+  set ic_main [execsql {PRAGMA integrity_check}]
+  execsql {SELECT dolt_checkout('b2')}
+  set b2_rows [execsql {SELECT k, v FROM t ORDER BY k}]
+  set ic_b2 [execsql {PRAGMA integrity_check}]
+  execsql {SELECT dolt_checkout('main')}
+  list $main_rows $ic_main $b2_rows $ic_b2
+} {{1 main_base 2 main_row 10 before_s1 20 after_release_s2} ok {k0 b2_base} ok}
+
+do_test doltlite_savepoint_release-4.4 {
+  # Nested savepoints across branches WITHOUT releasing s2: findPendingSnapshot
+  # during ROLLBACK TO s1 on main must skip s2's b2 snapshot.
+  execsql {
+    BEGIN;
+    SAVEPOINT s1;
+    SELECT dolt_checkout('b2');
+    SAVEPOINT s2;
+    INSERT INTO t VALUES ('k4', 'v4');
+    SELECT dolt_checkout('main');
+    ROLLBACK TO s1;
+    INSERT INTO t VALUES (30, 'after_skip_s2');
+    COMMIT;
+  }
+  set main_rows [execsql {SELECT id, v FROM t ORDER BY id}]
+  set ic [execsql {PRAGMA integrity_check}]
+  execsql {SELECT dolt_checkout('b2')}
+  set b2_rows [execsql {SELECT k, v FROM t ORDER BY k}]
+  execsql {SELECT dolt_checkout('main')}
+  list $main_rows $ic $b2_rows
+} {{1 main_base 2 main_row 10 before_s1 20 after_release_s2 30 after_skip_s2} ok {k0 b2_base}}
+
 finish_test

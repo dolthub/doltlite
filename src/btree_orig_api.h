@@ -67,13 +67,13 @@ int origBtreeIndexMoveto(void *pCur, UnpackedRecord *pIdxKey, int *pRes);
 int origBtreeInsert(void *pCur, const BtreePayload *pPayload,
                     int flags, int seekResult);
 int origBtreeDelete(void *pCur, u8 flags);
-int origBtreePayloadSize(void *pCur);
+u32 origBtreePayloadSize(void *pCur);
 int origBtreePayload(void *pCur, u32 offset, u32 amt, void *pBuf);
 const void *origBtreePayloadFetch(void *pCur, u32 *pAmt);
 i64 origBtreeIntegerKey(void *pCur);
 i64 origBtreeOffset(void *pCur);
 #ifndef SQLITE_OMIT_INCRBLOB
-u32 origBtreePayloadChecked(void *pCur, u32 offset, u32 amt, void *pBuf);
+int origBtreePayloadChecked(void *pCur, u32 offset, u32 amt, void *pBuf);
 int origBtreePutData(void *pCur, u32 offset, u32 amt, void *pBuf);
 void origBtreeIncrblobCursor(void *pCur);
 #endif
@@ -92,7 +92,7 @@ void origBtreeCursorHintFlags(void *pCur, unsigned x);
 int origBtreeCursorHasHint(void *pCur, unsigned int mask);
 i64 origBtreeRowCountEst(void *pCur);
 int origBtreeClearTableOfCursor(void *pCur);
-int origBtreeMaxRecordSize(void *pCur);
+sqlite3_int64 origBtreeMaxRecordSize(void *pCur);
 
 int origBtreeCursorSize(void);
 int origBtreeCursorIsLastOnSingle(void *pCur);

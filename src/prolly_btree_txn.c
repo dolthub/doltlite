@@ -262,6 +262,12 @@ static void pushSavepointOnMutMaps(Btree *pBtree, int level){
   }
 }
 
+static int savepointSameBranch(const char *zA, const char *zB){
+  if( !zA ) zA = "main";
+  if( !zB ) zB = "main";
+  return strcmp(zA, zB)==0;
+}
+
 static int findPendingSnapshotIndex(
   struct SavepointTableState *pState,
   Pgno iTable
@@ -276,8 +282,8 @@ static int findPendingSnapshotIndex(
 }
 
 static ProllyMutMap *findPendingSnapshot(Btree *pBtree, int iFromSavepoint,
-                                          Pgno iTable, int *piSavepoint,
-                                          int *piSnapshot){
+                                          Pgno iTable, const char *zBranch,
+                                          int *piSavepoint, int *piSnapshot){
   int i;
   if( piSavepoint ) *piSavepoint = -1;
   if( piSnapshot ) *piSnapshot = -1;
@@ -285,6 +291,7 @@ static ProllyMutMap *findPendingSnapshot(Btree *pBtree, int iFromSavepoint,
     struct SavepointTableState *pState = &pBtree->aSavepointTables[i];
     int j;
     if( !pState->aPendingSnapshot ) continue;
+    if( !savepointSameBranch(pState->zBranch, zBranch) ) continue;
     j = findPendingSnapshotIndex(pState, iTable);
     if( j >= 0 ){
       if( piSavepoint ) *piSavepoint = i;
@@ -342,11 +349,27 @@ static int inheritPendingSnapshots(
 ){
   int i;
   if( !pParent || !pChild ) return SQLITE_OK;
+  if( !savepointSameBranch(pParent->zBranch, pChild->zBranch) ){
+    for(i=0; i<pChild->nPendingSnapshot; i++){
+      SavepointPendingSnapshot *pSnap = &pChild->aPendingSnapshot[i];
+      if( pSnap->pPending ){
+        prollyMutMapFree(pSnap->pPending);
+        sqlite3_free(pSnap->pPending);
+        pSnap->pPending = 0;
+      }
+    }
+    return SQLITE_OK;
+  }
   for(i=0; i<pChild->nPendingSnapshot; i++){
     SavepointPendingSnapshot *pSnap = &pChild->aPendingSnapshot[i];
+    int iParent;
     if( !pSnap->pPending ) continue;
-    if( findITableIndex(pParent->aTables, pParent->nTables,
-                        (int)sizeof(pParent->aTables[0]), pSnap->iTable) < 0 ){
+    iParent = findITableIndex(pParent->aTables, pParent->nTables,
+                              (int)sizeof(pParent->aTables[0]), pSnap->iTable);
+    if( iParent < 0
+     || (pParent->bCatalogSnapshot
+         && pSnap->pPending->isIntKey
+            != ((pParent->aCatalogSnapshot[iParent].flags & PROLLY_NODE_INTKEY)!=0)) ){
       prollyMutMapFree(pSnap->pPending);
       sqlite3_free(pSnap->pPending);
       pSnap->pPending = 0;
@@ -375,10 +398,23 @@ static int rollbackMutMapsToSavepoint(Btree *pBtree, int level,
     ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
     int iSavepoint = -1;
     int iSnapshot = -1;
+    int bIntKey = (pTE->flags & PROLLY_NODE_INTKEY) != 0;
     ProllyMutMap *pSnap = findPendingSnapshot(pBtree, iFromSavepoint,
-                                               pTE->iTable,
+                                               pTE->iTable, pBtree->zBranch,
                                                &iSavepoint, &iSnapshot);
     if( pSnap ){
+      assert( pSnap->isIntKey == bIntKey );
+      if( pSnap->isIntKey != bIntKey ){
+        pBtree->aSavepointTables[iSavepoint].aPendingSnapshot[iSnapshot].pPending = 0;
+        prollyMutMapFree(pSnap);
+        sqlite3_free(pSnap);
+        if( pMap ){
+          assert( pMap->isIntKey == bIntKey );
+          rc = prollyMutMapRollbackToSavepoint(pMap, level);
+          if( rc!=SQLITE_OK ) return rc;
+        }
+        continue;
+      }
       if( pMap ){
         prollyMutMapFree(pMap);
         sqlite3_free(pMap);
@@ -388,6 +424,7 @@ static int rollbackMutMapsToSavepoint(Btree *pBtree, int level,
       rc = prollyMutMapRollbackToSavepoint(pSnap, level);
       if( rc!=SQLITE_OK ) return rc;
     }else if( pMap ){
+      assert( pMap->isIntKey == bIntKey );
       rc = prollyMutMapRollbackToSavepoint(pMap, level);
       if( rc!=SQLITE_OK ) return rc;
     }
@@ -427,9 +464,15 @@ int snapshotPendingForFlush(Btree *pBtree, Pgno iTable,
   for(i = pBtree->nSavepoint - 1; i >= 0; i--){
     struct SavepointTableState *pState = &pBtree->aSavepointTables[i];
     int j;
+    if( !savepointSameBranch(pState->zBranch, pBtree->zBranch) ) continue;
     j = findITableIndex(pState->aTables, pState->nTables,
                         (int)sizeof(pState->aTables[0]), iTable);
     if( j < 0 ) continue;
+    if( pState->bCatalogSnapshot
+     && pPending->isIntKey
+        != ((pState->aCatalogSnapshot[j].flags & PROLLY_NODE_INTKEY)!=0) ){
+      continue;
+    }
     if( findPendingSnapshotIndex(pState, iTable) >= 0 ) return SQLITE_OK;
     {
       ProllyMutMap *pNewPending = 0;
@@ -507,6 +550,7 @@ static int restoreTablesFromSavepoint(
   struct TableEntry *aCurrent = pBtree->cat.a;
   int nCurrent = pBtree->cat.n;
   int bRestoredCatalogInPlace = 0;
+  int bSameBranch = savepointSameBranch(pBtree->zBranch, pState->zBranch);
 
   if( pState->nTables>0 ){
     if( pBtree->cat.nAlloc < pState->nTables ){
@@ -527,10 +571,14 @@ static int restoreTablesFromSavepoint(
     if( !pMap ){
       continue;
     }
-    iSaved = findITableIndex(
-        pState->aTables, pState->nTables,
-        (int)sizeof(pState->aTables[0]), aCurrent[k].iTable);
-    if( iSaved>=0 ){
+    iSaved = bSameBranch
+        ? findITableIndex(pState->aTables, pState->nTables,
+                          (int)sizeof(pState->aTables[0]), aCurrent[k].iTable)
+        : -1;
+    if( iSaved>=0
+     && (!pState->bCatalogSnapshot
+         || pMap->isIntKey
+            == ((pState->aCatalogSnapshot[iSaved].flags & PROLLY_NODE_INTKEY)!=0)) ){
       pState->aTables[iSaved].pPending = pMap;
     }else{
       prollyMutMapFree(pMap);
@@ -624,17 +672,29 @@ static int restoreTablesFromSavepoint(
         int iThis = (int)(pState - pBtree->aSavepointTables);
         int iSp = -1, iSnap = -1;
         ProllyMutMap *pSnap = findPendingSnapshot(
-            pBtree, iThis, pState->aTables[k].iTable, &iSp, &iSnap);
+            pBtree, iThis, pState->aTables[k].iTable, pState->zBranch,
+            &iSp, &iSnap);
         if( pSnap ){
+          int bIntKey = (pBtree->cat.a[idx].flags & PROLLY_NODE_INTKEY) != 0;
           pBtree->aSavepointTables[iSp].aPendingSnapshot[iSnap].pPending = 0;
-          rc = prollyMutMapRollbackToSavepoint(pSnap, iThis + 1);
-          if( rc!=SQLITE_OK ){
+          assert( pSnap->isIntKey == bIntKey );
+          if( pSnap->isIntKey != bIntKey ){
             prollyMutMapFree(pSnap);
             sqlite3_free(pSnap);
-            return rc;
+          }else{
+            rc = prollyMutMapRollbackToSavepoint(pSnap, iThis + 1);
+            if( rc!=SQLITE_OK ){
+              prollyMutMapFree(pSnap);
+              sqlite3_free(pSnap);
+              return rc;
+            }
+            pState->aTables[k].pPending = pSnap;
           }
-          pState->aTables[k].pPending = pSnap;
         }
+      }
+      if( pState->aTables[k].pPending ){
+        assert( ((ProllyMutMap*)pState->aTables[k].pPending)->isIntKey
+                == ((pBtree->cat.a[idx].flags & PROLLY_NODE_INTKEY)!=0) );
       }
       pBtree->cat.a[idx].pPending = pState->aTables[k].pPending;
       pState->aTables[k].pPending = 0;
@@ -1043,8 +1103,8 @@ static int btreePresenceOpen(Btree *p){
   DoltliteBranchPresence x = {DOLTLITE_PRESENCE_PROBE,0x50000000,0};
   int rc;
   if( p->pPresenceFile ) return SQLITE_OK;
-  if( !cs || cs->isMemory || cs->isBuffer || !cs->file.pFile
-   || cs->notADatabase ){
+  if( !cs || cs->isMemory || cs->isBuffer || cs->noReadLock
+   || !cs->file.pFile || cs->notADatabase ){
     return SQLITE_NOTFOUND;
   }
   rc = sqlite3OsFileControl(cs->file.pFile,
@@ -1187,9 +1247,13 @@ void doltliteBtreeSyncPresence(Btree *p){
     int rc = btreePresenceOp(p, DOLTLITE_PRESENCE_HOLD, p->zPresenceBranch, 0);
     if( rc!=SQLITE_OK ){
       p->pPresenceFile = 0;
-      /* A store with no presence file (in-memory, buffer) can never hold
-      ** one: keeping the name stops every transaction retrying. */
-      if( rc!=SQLITE_NOTFOUND ){
+      /* A store with no presence file (in-memory, buffer, nolock/immutable)
+      ** or a read-only/unwritable sidecar location cannot hold one: keeping
+      ** the name stops every transaction retrying. */
+      if( rc!=SQLITE_NOTFOUND
+       && (rc&0xff)!=SQLITE_READONLY
+       && (rc&0xff)!=SQLITE_PERM
+       && (rc&0xff)!=SQLITE_CANTOPEN ){
         sqlite3_free(p->zPresenceBranch);
         p->zPresenceBranch = 0;
       }
@@ -1419,12 +1483,17 @@ static void btreeReleaseTxnGraphLock(BtShared *pBt){
   }
 }
 
-static void commitPhaseTwoReleaseGraph(BtShared *pBt){
+static void commitPhaseTwoReleaseGraph(Btree *p, BtShared *pBt){
   btreeReleaseTxnGraphLock(pBt);
-  btreeUnpinSnapshot(pBt);
+  if( p && p->inTrans!=TRANS_NONE ){
+    pBt->pStore->snapshotPinned = 1;
+  }else{
+    btreeUnpinSnapshot(pBt);
+  }
 }
 
 static void commitPhaseTwoAbort(
+  Btree *p,
   BtShared *pBt,
   u8 **ppCatData,
   Btree *pReload,
@@ -1441,7 +1510,7 @@ static void commitPhaseTwoAbort(
   }
   if( commitRc==SQLITE_BUSY ) return;
   chunkStoreRollback(pBt->pStore);
-  commitPhaseTwoReleaseGraph(pBt);
+  commitPhaseTwoReleaseGraph(p, pBt);
 }
 
 static int commitPhaseTwoStageCatalog(
@@ -1648,14 +1717,14 @@ static int commitPhaseTwoFailRestore(
     resetConnectionSchema(p);
     chunkStoreRollback(pBt->pStore);
     commitPhaseTwoEndWriteTxn(p);
-    commitPhaseTwoReleaseGraph(pBt);
+    commitPhaseTwoReleaseGraph(p, pBt);
     return commitRc;
   }
   invalidateCursors(pBt, 0, commitRc);
   resetConnectionSchema(p);
   chunkStoreRollback(pBt->pStore);
   commitPhaseTwoEndWriteTxn(p);
-  commitPhaseTwoReleaseGraph(pBt);
+  commitPhaseTwoReleaseGraph(p, pBt);
   return commitRc;
 }
 
@@ -1802,7 +1871,7 @@ static void joinedFinish(JoinedReload *a, int n){
     commitJoinedForget(q);
     q->bJoinedPublish = 0;
   }
-  for(i=0; i<n; i++) commitPhaseTwoReleaseGraph(a[i].p->pBt);
+  for(i=0; i<n; i++) commitPhaseTwoReleaseGraph(a[i].p, a[i].p->pBt);
   sqlite3_free(a);
 }
 
@@ -1996,19 +2065,19 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   if( pBt->pStore->bRefsStale ){
     rc = chunkStoreEnsureRefsFresh(pBt->pStore);
     if( rc!=SQLITE_OK ){
-      commitPhaseTwoAbort(pBt, 0, 0, 0, rc);
+      commitPhaseTwoAbort(p, pBt, 0, 0, 0, rc);
       return rc;
     }
   }
   rc = flushAllPending(p, pBt, 0);
   if( rc!=SQLITE_OK ){
-    commitPhaseTwoAbort(pBt, 0, 0, 0, rc);
+    commitPhaseTwoAbort(p, pBt, 0, 0, 0, rc);
     return rc;
   }
 
   rc = commitPhaseTwoStageCatalog(p, pBt, &catData, &nCatData, &catHash);
   if( rc!=SQLITE_OK ){
-    commitPhaseTwoAbort(pBt, &catData, 0, 0, rc);
+    commitPhaseTwoAbort(p, pBt, &catData, 0, 0, rc);
     return rc;
   }
 
@@ -2018,7 +2087,7 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
     rc = commitPhaseTwoPrepSchemaReload(
         p, pBt, catData, nCatData, &reloadBtree);
     if( rc!=SQLITE_OK ){
-      commitPhaseTwoAbort(pBt, &catData, 0, 0, rc);
+      commitPhaseTwoAbort(p, pBt, &catData, 0, 0, rc);
       return rc;
     }
     bHaveReloadCatalog = 1;
@@ -2031,8 +2100,8 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
       bHaveReloadCatalog = 0;
     }
     sqlite3_free(catData);
-    commitPhaseTwoReleaseGraph(pBt);
     p->inTrans = TRANS_READ;
+    commitPhaseTwoReleaseGraph(p, pBt);
     return SQLITE_OK;
   }
 
@@ -2057,7 +2126,7 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   assert( p->nCatalogCache==nCatData );
   assert( prollyHashCompare(&p->catalogCacheHash, &catHash)==0 );
   sqlite3_free(catData);
-  commitPhaseTwoReleaseGraph(pBt);
+  commitPhaseTwoReleaseGraph(p, pBt);
   return SQLITE_OK;
 }
 
@@ -2075,7 +2144,7 @@ int prollyBtreeCommitPhaseTwo(Btree *p, int bCleanup){
   if( p->inTrans!=TRANS_WRITE ){
     if( p->nReadSnapshot>0 ) return SQLITE_OK;
     commitPhaseTwoEndWriteTxn(p);
-    commitPhaseTwoReleaseGraph(pBt);
+    commitPhaseTwoReleaseGraph(p, pBt);
     return SQLITE_OK;
   }
   return commitPhaseTwoWrite(p, pBt);
@@ -2187,7 +2256,7 @@ void doltliteBtreeFinishJoinedCommand(
     }
     csDropTxnSequences(p->pBt->pStore);
     commitPhaseTwoEndWriteTxn(p);
-    commitPhaseTwoReleaseGraph(p->pBt);
+    commitPhaseTwoReleaseGraph(p, p->pBt);
   }
   if( s ){
     catFree(&s->reload.cat);
@@ -2305,7 +2374,7 @@ static int commandEnd(Btree *p, int bFailed, int bPublished){
                           &pBt->pStore->refs.committedRefsHash)==0 ){
       btreeDiscardAllSavepoints(p);
       commitPhaseTwoEndWriteTxn(p);
-      commitPhaseTwoReleaseGraph(pBt);
+      commitPhaseTwoReleaseGraph(p, pBt);
       return SQLITE_OK;
     }
   }
@@ -3090,6 +3159,8 @@ static int releaseSavepointsFrom(Btree *p, int iSavepoint){
   if( iSavepoint > 0 ){
     for(j=iSavepoint; j<p->nSavepoint; j++){
       if( p->aSavepointTables[j].nPendingSnapshot>0
+       && savepointSameBranch(p->aSavepointTables[iSavepoint-1].zBranch,
+                              p->aSavepointTables[j].zBranch)
        && !p->aSavepointTables[iSavepoint-1].bTablesCaptured ){
         int rc = ensureSavepointTablesCaptured(
             p, &p->aSavepointTables[iSavepoint-1]);
