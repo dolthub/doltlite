@@ -494,4 +494,401 @@ do_execsql_test revert-unrelated-view-trigger-kept {
   PRAGMA integrity_check;
 } {1 42 trigger tr_unrelated view v_unrelated dolt_schemas 0 {new table} ok}
 
+# Multi-commit revert in autocommit mode must stop immediately on a conflict
+# or constraint violation, preserve the error message, and not commit later
+# commits in the series.
+foreach storage {file memory} {
+  reset_db
+  if {$storage eq "memory"} {db close; sqlite3 db :memory:}
+  execsql {
+    CREATE TABLE t(id INT PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES(1, 'base');
+    SELECT dolt_commit('-Am', 'base');
+    UPDATE t SET v = 'one' WHERE id = 1;
+    SELECT dolt_commit('-am', 'c1'); SELECT dolt_tag('c1');
+    INSERT INTO t VALUES(2, 'two');
+    SELECT dolt_commit('-am', 'c2'); SELECT dolt_tag('c2');
+    INSERT INTO t VALUES(3, 'three');
+    SELECT dolt_commit('-am', 'c3'); SELECT dolt_tag('c3');
+    INSERT INTO t VALUES(4, 'four');
+    SELECT dolt_commit('-am', 'c4'); SELECT dolt_tag('c4');
+    UPDATE t SET v = 'latest' WHERE id = 1;
+    SELECT dolt_commit('-am', 'latest');
+  }
+  set prefix series-autocommit-stop-conflict-$storage
+  do_test $prefix.error {
+    set res [catchsql {SELECT dolt_revert('c4', 'c1', 'c2', 'c3')}]
+    list [lindex $res 0] \
+         [regexp {^[0-9a-f]{40}$} [lindex $res 1]] \
+         [string match {*conflict*} [string tolower [lindex $res 1]]]
+  } {1 0 1}
+  do_execsql_test $prefix.state {
+    SELECT count(*) FROM dolt_log WHERE message LIKE 'Revert%';
+    SELECT message LIKE 'Revert "c4"%' FROM dolt_log LIMIT 1;
+    SELECT id, v FROM t ORDER BY id;
+    SELECT count(*) FROM dolt_conflicts;
+    SELECT count(*) FROM dolt_status;
+    PRAGMA integrity_check;
+  } {1 1 1 latest 2 two 3 three 0 0 ok}
+  do_test $prefix.no-pending {
+    catchsql {SELECT dolt_revert('--continue')}
+  } {1 {no revert in progress}}
+  if {$storage eq "file"} {
+    db close; sqlite3 db test.db
+    do_execsql_test $prefix.reopen {
+      SELECT count(*) FROM dolt_log WHERE message LIKE 'Revert%';
+      SELECT id, v FROM t ORDER BY id;
+      PRAGMA integrity_check;
+    } {1 1 latest 2 two 3 three ok}
+  }
+}
+
+foreach storage {file memory} {
+  foreach boundary {auto nested} {
+    reset_db
+    if {$storage eq "memory"} {db close; sqlite3 db :memory:}
+    execsql {
+      CREATE TABLE t(id INT PRIMARY KEY, k INT UNIQUE);
+      INSERT INTO t VALUES(1, 1), (2, 2);
+      SELECT dolt_commit('-Am', 'base');
+      UPDATE t SET k = 3 WHERE id = 1;
+      SELECT dolt_commit('-am', 'c1'); SELECT dolt_tag('c1');
+      INSERT INTO t VALUES(3, 4);
+      SELECT dolt_commit('-am', 'c2'); SELECT dolt_tag('c2');
+      INSERT INTO t VALUES(4, 5);
+      SELECT dolt_commit('-am', 'c3'); SELECT dolt_tag('c3');
+      INSERT INTO t VALUES(5, 6);
+      SELECT dolt_commit('-am', 'c4'); SELECT dolt_tag('c4');
+      INSERT INTO t VALUES(6, 1);
+      SELECT dolt_commit('-am', 'latest');
+    }
+    set prefix series-stop-violation-$storage-$boundary
+    if {$boundary eq "nested"} {
+      execsql {BEGIN; SAVEPOINT caller}
+      set revertSql {SELECT dolt_revert('c1', 'c2', 'c3')}
+      set expectedCommits 0
+      set expectedRows {1 3 2 2 3 4 4 5 5 6 6 1}
+    } else {
+      set revertSql {SELECT dolt_revert('c4', 'c1', 'c2', 'c3')}
+      set expectedCommits 1
+      set expectedRows {1 3 2 2 3 4 4 5 6 1}
+    }
+    do_test $prefix.error {
+      set res [catchsql $revertSql]
+      list [lindex $res 0] \
+           [regexp {^[0-9a-f]{40}$} [lindex $res 1]] \
+           [string match {*constraint violation*} [string tolower [lindex $res 1]]]
+    } {1 0 1}
+    do_execsql_test $prefix.state {
+      SELECT count(*) FROM dolt_log WHERE message LIKE 'Revert%';
+      SELECT id, k FROM t ORDER BY id;
+      SELECT count(*) FROM dolt_constraint_violations;
+      SELECT count(*) FROM dolt_status;
+      PRAGMA integrity_check;
+    } [list $expectedCommits {*}$expectedRows 0 0 ok]
+    do_test $prefix.no-pending {
+      catchsql {SELECT dolt_revert('--continue')}
+    } {1 {no revert in progress}}
+    if {![sqlite3_get_autocommit db]} {execsql ROLLBACK}
+  }
+}
+
+# Revert conflict with unrelated unstaged tables must keep unrelated tables
+# unstaged in STAGED while staging clean reverted tables.
+foreach storage {file memory} {
+  foreach finish {commit abort} {
+    reset_db
+    if {$storage eq "memory"} {db close; sqlite3 db :memory:}
+    execsql {
+      CREATE TABLE t(id INT PRIMARY KEY, v TEXT);
+      CREATE TABLE s(id INT PRIMARY KEY, v TEXT);
+      CREATE TABLE u(id INT PRIMARY KEY, v TEXT);
+      INSERT INTO t VALUES(1, 'base');
+      INSERT INTO s VALUES(1, 's_base');
+      INSERT INTO u VALUES(1, 'u_base');
+      SELECT dolt_commit('-Am', 'base');
+      UPDATE t SET v = 'one' WHERE id = 1;
+      UPDATE s SET v = 's_one' WHERE id = 1;
+      SELECT dolt_commit('-am', 'c1'); SELECT dolt_tag('c1');
+      UPDATE t SET v = 'latest' WHERE id = 1;
+      SELECT dolt_commit('-am', 'latest');
+      UPDATE u SET v = 'dirty' WHERE id = 1;
+      CREATE TABLE w(id INT PRIMARY KEY, v TEXT);
+      INSERT INTO w VALUES(1, 'untracked');
+    }
+    set head [db one {SELECT dolt_hashof('HEAD')}]
+    set prefix revert-conflict-dirty-staging-$storage-$finish
+    execsql BEGIN
+    do_test $prefix.conflict {
+      lindex [catchsql {SELECT dolt_revert('c1')}] 0
+    } 1
+    do_execsql_test $prefix.status {
+      SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged;
+    } {s 1 modified t 0 conflict u 0 modified w 0 {new table}}
+    do_execsql_test $prefix.staged-values {
+      SELECT v FROM dolt_at_s('STAGED');
+      SELECT v FROM dolt_at_t('STAGED');
+      SELECT v FROM dolt_at_u('STAGED');
+      SELECT count(*) FROM dolt_schema_diff('HEAD', 'STAGED')
+        WHERE to_table_name = 'w';
+    } {s_base latest u_base 0}
+    if {$finish eq "abort"} {
+      do_execsql_test $prefix.abort {
+        SELECT dolt_revert('--abort');
+        SELECT dolt_hashof('HEAD') = $head;
+        SELECT v FROM s;
+        SELECT v FROM t;
+        SELECT v FROM u;
+        SELECT v FROM w;
+        SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged;
+      } {0 1 s_one latest dirty untracked u 0 modified w 0 {new table}}
+      execsql COMMIT
+    } else {
+      do_execsql_test $prefix.resolve {
+        SELECT dolt_conflicts_resolve('--theirs', 't');
+        SELECT dolt_add('t');
+        SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged;
+      } {0 0 s 1 modified t 1 modified u 0 modified w 0 {new table}}
+      do_test $prefix.continue-refuses-unstaged {
+        catchsql {SELECT dolt_revert('--continue')}
+      } {1 {cannot continue revert with unstaged changes}}
+      do_execsql_test $prefix.commit-excludes-dirty {
+        SELECT length(dolt_commit('-m', 'resolved'));
+        SELECT v FROM dolt_at_s('HEAD');
+        SELECT v FROM dolt_at_t('HEAD');
+        SELECT v FROM dolt_at_u('HEAD');
+        SELECT count(*) FROM dolt_schema_diff('HEAD~1', 'HEAD')
+          WHERE to_table_name = 'w';
+        SELECT v FROM u;
+        SELECT v FROM w;
+        SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged;
+      } {40 s_base base u_base 0 dirty untracked u 0 modified w 0 {new table}}
+      execsql COMMIT
+    }
+    if {$storage eq "file"} {
+      db close; sqlite3 db test.db
+      do_execsql_test $prefix.reopen {
+        SELECT v FROM u;
+        SELECT v FROM w;
+        PRAGMA integrity_check;
+      } {dirty untracked ok}
+    }
+  }
+}
+
+# Revert constraint violation must leave the violating table unstaged (matching
+# dolt_cherry_pick) and keep unrelated dirty tables unstaged.
+foreach storage {file memory} {
+  foreach dirty {0 1} {
+    reset_db
+    if {$storage eq "memory"} {db close; sqlite3 db :memory:}
+    execsql {
+      CREATE TABLE t(id INT PRIMARY KEY, k INT UNIQUE);
+      CREATE TABLE s(id INT PRIMARY KEY, v TEXT);
+      CREATE TABLE u(id INT PRIMARY KEY, v TEXT);
+      INSERT INTO t VALUES(1, 1), (2, 2);
+      INSERT INTO s VALUES(1, 's_base');
+      INSERT INTO u VALUES(1, 'u_base');
+      SELECT dolt_commit('-Am', 'base');
+      UPDATE t SET k = 3 WHERE id = 1;
+      UPDATE s SET v = 's_one' WHERE id = 1;
+      SELECT dolt_commit('-am', 'c1'); SELECT dolt_tag('c1');
+      INSERT INTO t VALUES(5, 1);
+      SELECT dolt_commit('-am', 'latest');
+    }
+    if {$dirty} {execsql {UPDATE u SET v = 'dirty' WHERE id = 1}}
+    set prefix revert-violation-staging-$storage-dirty$dirty
+    execsql BEGIN
+    do_test $prefix.violation {
+      lindex [catchsql {SELECT dolt_revert('c1')}] 0
+    } 1
+    set expectedStatus {s 1 modified t 0 {constraint violation}}
+    if {$dirty} {lappend expectedStatus u 0 modified}
+    do_execsql_test $prefix.status {
+      SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged;
+    } $expectedStatus
+    do_execsql_test $prefix.staged-values {
+      SELECT id, k FROM dolt_at_t('STAGED') ORDER BY id;
+      SELECT v FROM dolt_at_s('STAGED');
+      SELECT v FROM dolt_at_u('STAGED');
+    } {1 3 2 2 5 1 s_base u_base}
+    set expectedAfterClear {s 1 modified t 0 modified}
+    if {$dirty} {lappend expectedAfterClear u 0 modified}
+    do_execsql_test $prefix.after-clear-unstaged {
+      DELETE FROM dolt_constraint_violations_t;
+      SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged;
+    } $expectedAfterClear
+    do_test $prefix.continue-refuses-before-stage {
+      catchsql {SELECT dolt_revert('--continue')}
+    } {1 {cannot continue revert with unstaged changes}}
+    execsql {
+      DELETE FROM t WHERE id = 5;
+      SELECT dolt_add('t');
+    }
+    if {$dirty} {
+      do_test $prefix.continue-refuses-dirty-u {
+        catchsql {SELECT dolt_revert('--continue')}
+      } {1 {cannot continue revert with unstaged changes}}
+      do_execsql_test $prefix.commit-excludes-u {
+        SELECT length(dolt_commit('-m', 'resolved'));
+        SELECT id, k FROM dolt_at_t('HEAD') ORDER BY id;
+        SELECT v FROM dolt_at_s('HEAD');
+        SELECT v FROM dolt_at_u('HEAD');
+        SELECT v FROM u;
+        SELECT table_name, staged, status FROM dolt_status ORDER BY table_name, staged;
+      } {40 1 1 2 2 s_base u_base dirty u 0 modified}
+    } else {
+      do_execsql_test $prefix.continue-succeeds {
+        SELECT length(dolt_revert('--continue'));
+        SELECT id, k FROM t ORDER BY id;
+        SELECT v FROM s;
+        SELECT count(*) FROM dolt_status;
+      } {40 1 1 2 2 s_base 0}
+    }
+    execsql COMMIT
+    if {$storage eq "file"} {
+      db close; sqlite3 db test.db
+      do_execsql_test $prefix.reopen {PRAGMA integrity_check} {ok}
+    }
+  }
+}
+
+# Multi-commit dolt_revert('--author', ...) must preserve the author across
+# dolt_revert('--continue') for remaining commits, across multiple pauses,
+# across reopen (for violation pauses), and allow explicit --author override.
+foreach storage {file memory} {
+  foreach override {0 1} {
+    reset_db
+    if {$storage eq "memory"} {db close; sqlite3 db :memory:}
+    set series_layout clustered
+    series_seed
+    execsql {
+      UPDATE t SET v = 'latest' WHERE id = 1;
+      SELECT dolt_commit('-am', 'latest');
+    }
+    set prefix revert-series-author-$storage-override$override
+    execsql BEGIN
+    do_test $prefix.pause {
+      lindex [catchsql {SELECT dolt_revert('--author', 'Ann <ann@test>', 'c3', 'c1', 'c2')}] 0
+    } 1
+    execsql {
+      SELECT dolt_conflicts_resolve('--theirs', 't');
+      SELECT dolt_add('t');
+    }
+    if {$override} {
+      do_test $prefix.continue {
+        lindex [catchsql {SELECT dolt_revert('--continue', '--author', 'Bob <bob@test>')}] 0
+      } 0
+      set expectedAuthors {
+        {Revert "c1"} Bob bob@test
+        {Revert "c2"} Bob bob@test
+        {Revert "c3"} Ann ann@test
+      }
+    } else {
+      do_test $prefix.continue {
+        lindex [catchsql {SELECT dolt_revert('--continue')}] 0
+      } 0
+      set expectedAuthors {
+        {Revert "c1"} Ann ann@test
+        {Revert "c2"} Ann ann@test
+        {Revert "c3"} Ann ann@test
+      }
+    }
+    execsql COMMIT
+    do_execsql_test $prefix.authors {
+      SELECT substr(message, 1, 11), committer, email FROM dolt_log
+        WHERE message LIKE 'Revert%'
+        ORDER BY substr(message, 1, 11);
+    } $expectedAuthors
+    do_execsql_test $prefix.integrity {PRAGMA integrity_check} {ok}
+  }
+}
+
+# Two consecutive pauses in a single revert series preserve --author through both.
+reset_db
+execsql {
+  CREATE TABLE t(id INT PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES(1, 'base'), (2, 'base');
+  SELECT dolt_commit('-Am', 'base');
+  UPDATE t SET v = 'one' WHERE id = 1;
+  SELECT dolt_commit('-am', 'c1'); SELECT dolt_tag('c1');
+  UPDATE t SET v = 'two' WHERE id = 2;
+  SELECT dolt_commit('-am', 'c2'); SELECT dolt_tag('c2');
+  INSERT INTO t VALUES(3, 'three');
+  SELECT dolt_commit('-am', 'c3'); SELECT dolt_tag('c3');
+  UPDATE t SET v = 'latest' WHERE id IN (1, 2);
+  SELECT dolt_commit('-am', 'latest');
+  BEGIN;
+}
+do_test revert-series-two-pauses-author.first {
+  lindex [catchsql {SELECT dolt_revert('--author', 'Ann <ann@test>', 'c3', 'c1', 'c2')}] 0
+} 1
+execsql {
+  SELECT dolt_conflicts_resolve('--theirs', 't');
+  SELECT dolt_add('t');
+}
+do_test revert-series-two-pauses-author.second {
+  lindex [catchsql {SELECT dolt_revert('--continue')}] 0
+} 1
+execsql {
+  SELECT dolt_conflicts_resolve('--theirs', 't');
+  SELECT dolt_add('t');
+}
+do_test revert-series-two-pauses-author.finish {
+  lindex [catchsql {SELECT dolt_revert('--continue')}] 0
+} 0
+execsql COMMIT
+do_execsql_test revert-series-two-pauses-author.authors {
+  SELECT substr(message, 1, 11), committer, email FROM dolt_log
+    WHERE message LIKE 'Revert%'
+    ORDER BY substr(message, 1, 11);
+} {{Revert "c1"} Ann ann@test {Revert "c2"} Ann ann@test {Revert "c3"} Ann ann@test}
+
+# Constraint-violation pause in a revert series also preserves --author across
+# COMMIT + dolt_gc() + --continue.
+foreach storage {file memory} {
+  reset_db
+  if {$storage eq "memory"} {db close; sqlite3 db :memory:}
+  execsql {
+    CREATE TABLE t(id INT PRIMARY KEY, k INT UNIQUE);
+    INSERT INTO t VALUES(1, 1), (2, 2);
+    SELECT dolt_commit('-Am', 'base');
+    UPDATE t SET k = 3 WHERE id = 1;
+    SELECT dolt_commit('-am', 'c1'); SELECT dolt_tag('c1');
+    INSERT INTO t VALUES(3, 4);
+    SELECT dolt_commit('-am', 'c2'); SELECT dolt_tag('c2');
+    INSERT INTO t VALUES(4, 5);
+    SELECT dolt_commit('-am', 'c3'); SELECT dolt_tag('c3');
+    INSERT INTO t VALUES(5, 1);
+    SELECT dolt_commit('-am', 'latest');
+    BEGIN;
+  }
+  set prefix revert-series-violation-author-$storage
+  do_test $prefix.pause {
+    lindex [catchsql {SELECT dolt_revert('--author', 'Ann <ann@test>', 'c3', 'c1', 'c2')}] 0
+  } 1
+  execsql COMMIT
+  if {$storage eq "file"} {
+    do_test $prefix.gc {lindex [catchsql {SELECT dolt_gc()}] 0} 0
+  }
+  execsql {
+    BEGIN;
+    DELETE FROM t WHERE id = 5;
+    DELETE FROM dolt_constraint_violations_t;
+    SELECT dolt_add('t');
+  }
+  do_test $prefix.continue {
+    lindex [catchsql {SELECT dolt_revert('--continue')}] 0
+  } 0
+  execsql COMMIT
+  if {$storage eq "file"} {
+    db close; sqlite3 db test.db
+  }
+  do_execsql_test $prefix.authors {
+    SELECT substr(message, 1, 11), committer, email FROM dolt_log
+      WHERE message LIKE 'Revert%'
+      ORDER BY substr(message, 1, 11);
+  } {{Revert "c1"} Ann ann@test {Revert "c2"} Ann ann@test {Revert "c3"} Ann ann@test}
+}
+
 finish_test
