@@ -1101,6 +1101,413 @@ static void runPayloadFetchSlowTests(void){
   removeDb(zDb);
 }
 
+static void runPrefixElideFastMergedLeafTests(void){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  Btree *pBt;
+  ProllyCache *pCache;
+  ProllyCacheEntry *pEntry;
+  int rc;
+  int bFoundElided = 0;
+  int nRows = 0;
+  int bShortOk = 0;
+  int bPendingOk = 0;
+  const char *zDb = "savepos_prefix_elide.db";
+
+  removeDb(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("elide: open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
+
+  rc = execSql(db,
+      "CREATE TABLE elide_short(pk TEXT PRIMARY KEY, v TEXT);"
+      "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<1024)"
+      " INSERT INTO elide_short SELECT printf('key_%06d', i),"
+      "   CASE WHEN i=2 THEN 'abc' ELSE printf('%01200d', i) END FROM c;");
+  check("elide: seed table", rc==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  rc = sqlite3_open(zDb, &db);
+  check("elide: reopen", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); removeDb(zDb); return; }
+
+  check("elide: small cache", execSql(db, "PRAGMA cache_size=-128;")==SQLITE_OK);
+  check("elide: cold scan to compact prefixes",
+        execSql(db, "SELECT sum(length(v)) FROM elide_short NOT INDEXED;")==SQLITE_OK);
+
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pCache = &pBt->pBt->cache;
+  for(pEntry=pCache->prefixHead.pLruNext;
+      pEntry && pEntry!=&pCache->prefixTail;
+      pEntry=pEntry->pLruNext){
+    if( (pEntry->node.flags & PROLLY_NODE_PREFIX_ELIDE)!=0
+     && pEntry->node.nValuePrefix>=16 ){
+      bFoundElided = 1;
+      break;
+    }
+  }
+  if( !bFoundElided ){
+    for(pEntry=pCache->rowHead.pLruNext;
+        pEntry && pEntry!=&pCache->rowTail;
+        pEntry=pEntry->pLruNext){
+      if( (pEntry->node.flags & PROLLY_NODE_PREFIX_ELIDE)!=0
+       && pEntry->node.nValuePrefix>=16 ){
+        bFoundElided = 1;
+        break;
+      }
+    }
+  }
+  sqlite3BtreeLeaveAll(db);
+  check("elide: leaf compacted with PROLLY_NODE_PREFIX_ELIDE", bFoundElided);
+
+  check("elide: begin write txn with pending insert",
+        execSql(db,
+            "BEGIN;"
+            "INSERT INTO elide_short VALUES('zzz_pending', 'p');")==SQLITE_OK);
+
+  rc = sqlite3_prepare_v2(db,
+      "SELECT pk, v FROM elide_short NOT INDEXED;", -1, &pStmt, 0);
+  check("elide: prepare merged scan", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+      const char *zPk = (const char*)sqlite3_column_text(pStmt, 0);
+      const char *zVal = (const char*)sqlite3_column_text(pStmt, 1);
+      int nPk = sqlite3_column_bytes(pStmt, 0);
+      int nVal = sqlite3_column_bytes(pStmt, 1);
+      nRows++;
+      if( zPk && nPk==10 && memcmp(zPk, "key_000002", 10)==0 ){
+        bShortOk = (zVal && nVal==3 && memcmp(zVal, "abc", 3)==0);
+      }
+      if( zPk && nPk==11 && memcmp(zPk, "zzz_pending", 11)==0 ){
+        bPendingOk = (zVal && nVal==1 && memcmp(zVal, "p", 1)==0);
+      }
+    }
+  }
+  check("elide: scan finished", rc==SQLITE_DONE);
+  sqlite3_finalize(pStmt);
+  check("elide: saw all 1025 rows", nRows==1025);
+  check("elide: short row uncorrupted", bShortOk);
+  check("elide: pending row visible", bPendingOk);
+
+  execSql(db, "ROLLBACK;");
+  sqlite3_close(db);
+  removeDb(zDb);
+}
+
+static void runDeferredMergedSeekReversalTests(void){
+  sqlite3 *db = 0;
+  Btree *pBt;
+  BtCursor *pCur = 0;
+  Table *pTab;
+  Pgno root = 0;
+  int rc;
+  int res = 0;
+  const char *zDb = "savepos_deferred_rev.db";
+
+  removeDb(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("defrev: open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
+
+  if( execSql(db,
+        "CREATE TABLE t_rev(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t_rev VALUES(10, 't10'), (30, 't30'), (50, 't50');")!=SQLITE_OK ){
+    nFail++;
+    sqlite3_close(db);
+    removeDb(zDb);
+    return;
+  }
+
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pTab = sqlite3FindTable(db, "t_rev", "main");
+  if( pTab ) root = pTab->tnum;
+  check("defrev: resolved table", pBt!=0 && root>1);
+  pCur = sqlite3_malloc(sqlite3BtreeCursorSize());
+  check("defrev: alloc cursor", pCur!=0);
+  if( !pBt || root<=1 || !pCur ){
+    sqlite3_free(pCur);
+    sqlite3BtreeLeaveAll(db);
+    sqlite3_close(db);
+    removeDb(zDb);
+    return;
+  }
+  memset(pCur, 0, sqlite3BtreeCursorSize());
+
+  check("defrev: begin write txn", sqlite3BtreeBeginTrans(pBt, 1, 0)==SQLITE_OK);
+  check("defrev: open cursor",
+        sqlite3BtreeCursor(pBt, root, BTREE_WRCSR, 0, pCur)==SQLITE_OK);
+  check("defrev: insert pending 20", insertIntSavePos(pCur, 20, "m20", 20)==SQLITE_OK);
+  check("defrev: insert pending 40", insertIntSavePos(pCur, 40, "m40", 40)==SQLITE_OK);
+
+  /* Forward materialize onto MERGE_SRC_MUT (20), then reverse with Previous -> 10. */
+  check("defrev fwd: miss seek 15",
+        sqlite3BtreeTableMoveto(pCur, 15, 0, &res)==SQLITE_OK && res<0
+        && pCur->deferredMergedSeek==1);
+  check("defrev fwd: Next -> 20",
+        sqlite3BtreeNext(pCur, 0)==SQLITE_OK
+        && sqlite3BtreeIntegerKey(pCur)==20
+        && pCur->mergeSrc==MERGE_SRC_MUT
+        && pCur->mergeStepDir==1);
+  check("defrev fwd: Previous -> 10",
+        sqlite3BtreePrevious(pCur, 0)==SQLITE_OK
+        && sqlite3BtreeIntegerKey(pCur)==10);
+  check("defrev fwd: Previous -> DONE",
+        sqlite3BtreePrevious(pCur, 0)==SQLITE_DONE);
+
+  /* Backward materialize onto MERGE_SRC_MUT (20) via Eof(), then reverse with Next -> 30. */
+  check("defrev bwd: miss seek 25",
+        sqlite3BtreeTableMoveto(pCur, 25, 0, &res)==SQLITE_OK && res<0
+        && pCur->deferredMergedSeek==1);
+  check("defrev bwd: Eof materializes 20",
+        sqlite3BtreeEof(pCur)==0
+        && sqlite3BtreeIntegerKey(pCur)==20
+        && pCur->mergeSrc==MERGE_SRC_MUT
+        && pCur->mergeStepDir==-1);
+  check("defrev bwd: Next -> 30",
+        sqlite3BtreeNext(pCur, 0)==SQLITE_OK
+        && sqlite3BtreeIntegerKey(pCur)==30);
+  check("defrev bwd: Next -> 40",
+        sqlite3BtreeNext(pCur, 0)==SQLITE_OK
+        && sqlite3BtreeIntegerKey(pCur)==40);
+  check("defrev bwd: Next -> 50",
+        sqlite3BtreeNext(pCur, 0)==SQLITE_OK
+        && sqlite3BtreeIntegerKey(pCur)==50);
+  check("defrev bwd: Next -> DONE",
+        sqlite3BtreeNext(pCur, 0)==SQLITE_DONE);
+
+  /* Backward materialize with no tree row below (insert 5 < 10), then Next -> 10. */
+  check("defrev edge: insert pending 5", insertIntSavePos(pCur, 5, "m5", 5)==SQLITE_OK);
+  check("defrev edge: miss seek 7",
+        sqlite3BtreeTableMoveto(pCur, 7, 0, &res)==SQLITE_OK && res<0
+        && pCur->deferredMergedSeek==1);
+  check("defrev edge: Eof materializes 5",
+        sqlite3BtreeEof(pCur)==0
+        && sqlite3BtreeIntegerKey(pCur)==5
+        && pCur->mergeSrc==MERGE_SRC_MUT
+        && pCur->mergeStepDir==-1);
+  check("defrev edge: Next -> 10",
+        sqlite3BtreeNext(pCur, 0)==SQLITE_OK
+        && sqlite3BtreeIntegerKey(pCur)==10);
+
+  sqlite3BtreeCloseCursor(pCur);
+  sqlite3_free(pCur);
+  check("defrev: rollback", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_close(db);
+  removeDb(zDb);
+}
+
+static void runFaultedSavepointIndexReseekTests(void){
+  sqlite3 *db = 0;
+  Btree *pBt;
+  BtCursor *pWr = 0;
+  BtCursor *pRd = 0;
+  Table *pTab;
+  Index *pIdx;
+  KeyInfo *pKeyInfo = 0;
+  Parse sParse;
+  Pgno root = 0;
+  UnpackedRecord *pUnpacked;
+  u8 aRec[128];
+  u8 *pKeyB = 0;
+  u8 *pKeyD = 0;
+  int nKeyB = 0;
+  int nKeyD = 0;
+  int nRec;
+  int rc;
+  int res = 0;
+  int exact = 0;
+  char zGot[64];
+  const char *zDb = "savepos_fault_sp_reseek.db";
+
+  removeDb(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("fsp: open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
+
+  if( execSql(db,
+        "CREATE TABLE t_fsp(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;"
+        "INSERT INTO t_fsp VALUES('a', 1), ('b', 2), ('c', 3);")!=SQLITE_OK ){
+    nFail++;
+    sqlite3_close(db);
+    removeDb(zDb);
+    return;
+  }
+
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pTab = sqlite3FindTable(db, "t_fsp", "main");
+  pIdx = pTab ? sqlite3PrimaryKeyIndex(pTab) : 0;
+  if( pIdx ){
+    root = pIdx->tnum;
+    memset(&sParse, 0, sizeof(sParse));
+    sParse.db = db;
+    pKeyInfo = sqlite3KeyInfoOfIndex(&sParse, pIdx);
+  }
+  pWr = sqlite3_malloc(sqlite3BtreeCursorSize());
+  pRd = sqlite3_malloc(sqlite3BtreeCursorSize());
+  check("fsp: setup", pBt!=0 && root>1 && pKeyInfo!=0 && pWr!=0 && pRd!=0);
+  if( !pBt || root<=1 || !pKeyInfo || !pWr || !pRd ){
+    sqlite3_free(pWr);
+    sqlite3_free(pRd);
+    sqlite3KeyInfoUnref(pKeyInfo);
+    sqlite3BtreeLeaveAll(db);
+    sqlite3_close(db);
+    removeDb(zDb);
+    return;
+  }
+  memset(pWr, 0, sqlite3BtreeCursorSize());
+  memset(pRd, 0, sqlite3BtreeCursorSize());
+
+  check("fsp: begin write txn", sqlite3BtreeBeginTrans(pBt, 1, 0)==SQLITE_OK);
+  check("fsp: open pWr", sqlite3BtreeCursor(pBt, root, BTREE_WRCSR, pKeyInfo, pWr)==SQLITE_OK);
+  check("fsp: open pRd", sqlite3BtreeCursor(pBt, root, 0, pKeyInfo, pRd)==SQLITE_OK);
+
+  /* Delete 'b' and insert 'd' in the outer transaction's pending map. */
+  nRec = makeTextIntRecord(aRec, "b", 2);
+  pUnpacked = sqlite3VdbeAllocUnpackedRecord(pKeyInfo);
+  check("fsp: alloc unpacked", pUnpacked!=0);
+  sqlite3VdbeRecordUnpack(nRec, aRec, pUnpacked);
+  pUnpacked->nField = 1;
+  pUnpacked->default_rc = 0;
+  check("fsp: seek 'b' to delete",
+        sqlite3BtreeIndexMoveto(pWr, pUnpacked, &res)==SQLITE_OK && res==0);
+  check("fsp: delete 'b'", sqlite3BtreeDelete(pWr, 0)==SQLITE_OK);
+  check("fsp: insert 'd'", insertSavePos(pWr, "d", 4)==SQLITE_OK);
+
+  check("fsp: sortkey 'b'",
+        sortKeyFromRecordPrefixColl(aRec, nRec, 1, pKeyInfo, &pKeyB, &nKeyB)==SQLITE_OK);
+  nRec = makeTextIntRecord(aRec, "d", 4);
+  check("fsp: sortkey 'd'",
+        sortKeyFromRecordPrefixColl(aRec, nRec, 1, pKeyInfo, &pKeyD, &nKeyD)==SQLITE_OK);
+
+  /* Open savepoint, put pRd in CURSOR_FAULT (bCatalogGone==0), roll back savepoint. */
+  check("fsp: begin savepoint", sqlite3BtreeSavepoint(pBt, SAVEPOINT_BEGIN, 1)==SQLITE_OK);
+  pRd->eState = CURSOR_FAULT;
+  pRd->skipNext = SQLITE_ABORT;
+  pRd->bCatalogGone = 0;
+  check("fsp: rollback savepoint", sqlite3BtreeSavepoint(pBt, SAVEPOINT_ROLLBACK, 0)==SQLITE_OK);
+  check("fsp: rollback cleared pRd->pMutMap", pRd->pMutMap==0);
+
+  /* 1) prollyIndexMoveto must not resurrect deleted 'b' and must find inserted 'd'. */
+  nRec = makeTextIntRecord(aRec, "b", 2);
+  sqlite3VdbeRecordUnpack(nRec, aRec, pUnpacked);
+  pUnpacked->nField = 1;
+  pUnpacked->default_rc = 0;
+  check("fsp moveto: 'b' stays deleted",
+        sqlite3BtreeIndexMoveto(pRd, pUnpacked, &res)==SQLITE_OK && res!=0);
+  pRd->pMutMap = 0;
+  nRec = makeTextIntRecord(aRec, "d", 4);
+  sqlite3VdbeRecordUnpack(nRec, aRec, pUnpacked);
+  pUnpacked->nField = 1;
+  pUnpacked->default_rc = 0;
+  check("fsp moveto: 'd' found",
+        sqlite3BtreeIndexMoveto(pRd, pUnpacked, &res)==SQLITE_OK && res==0);
+  check("fsp moveto: 'd' payload",
+        readCursorKey(pRd, zGot, sizeof(zGot))==SQLITE_OK);
+  checkStr("fsp moveto: 'd' key", zGot, "d");
+
+  /* 2) prollyIndexMovetoExactSortKey must resync pMutMap. */
+  pRd->pMutMap = 0;
+  check("fsp exactSortKey: 'b' stays deleted",
+        prollyIndexMovetoExactSortKey(pRd, pKeyB, nKeyB, &res)==SQLITE_OK && res!=0);
+  pRd->pMutMap = 0;
+  check("fsp exactSortKey: 'd' found",
+        prollyIndexMovetoExactSortKey(pRd, pKeyD, nKeyD, &res)==SQLITE_OK && res==0);
+
+  /* 3) prollyBtCursorSeekMergedAtOrAfter must resync pMutMap. */
+  pRd->pMutMap = 0;
+  check("fsp seekMergedAtOrAfter: 'b' lands on 'c'",
+        prollyBtCursorSeekMergedAtOrAfter(pRd, pKeyB, nKeyB, &exact)==SQLITE_OK
+        && exact==0 && readCursorKey(pRd, zGot, sizeof(zGot))==SQLITE_OK);
+  checkStr("fsp seekMergedAtOrAfter: after 'b' is 'c'", zGot, "c");
+  pRd->pMutMap = 0;
+  check("fsp seekMergedAtOrAfter: 'd' exact match",
+        prollyBtCursorSeekMergedAtOrAfter(pRd, pKeyD, nKeyD, &exact)==SQLITE_OK
+        && exact==1 && readCursorKey(pRd, zGot, sizeof(zGot))==SQLITE_OK);
+  checkStr("fsp seekMergedAtOrAfter: key 'd'", zGot, "d");
+
+  sqlite3_free(pKeyB);
+  sqlite3_free(pKeyD);
+  sqlite3DbFree(db, pUnpacked);
+  sqlite3BtreeCloseCursor(pRd);
+  sqlite3BtreeCloseCursor(pWr);
+  sqlite3_free(pRd);
+  sqlite3_free(pWr);
+  sqlite3KeyInfoUnref(pKeyInfo);
+  check("fsp: rollback", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_close(db);
+  removeDb(zDb);
+}
+
+static void runRangeRankAscDescTests(void){
+  sqlite3 *db = 0;
+  Btree *pBt;
+  Index *pIdx;
+  Index *pIdxWide;
+  i64 less = 0, lessEq = 0, total = 0, pending = 0;
+  int rc;
+  const char *zDb = "savepos_range_rank.db";
+
+  removeDb(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("rrank: open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
+
+  rc = execSql(db,
+      "CREATE TABLE t_rr(a INT NOT NULL, b INT);"
+      "CREATE INDEX idx_rr ON t_rr(a ASC, b DESC);"
+      "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<10)"
+      " INSERT INTO t_rr SELECT 4, i-5 FROM c;"
+      "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<25)"
+      " INSERT INTO t_rr SELECT 5, i-12 FROM c;"
+      "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<15)"
+      " INSERT INTO t_rr SELECT 6, i FROM c;"
+      "CREATE TABLE t_rr_wide(a INT NOT NULL, b INT);"
+      "CREATE INDEX idx_rr_wide ON t_rr_wide(a ASC, b ASC);"
+      "INSERT INTO t_rr_wide VALUES"
+      "  (9007199254740991, 1),"
+      "  (9007199254740992, 2),"
+      "  (9007199254740993, 3),"
+      "  (-9007199254740993, 4),"
+      "  (-9007199254740992, 5);");
+  check("rrank: seed tables", rc==SQLITE_OK);
+
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pIdx = sqlite3FindIndex(db, "idx_rr", "main");
+  pIdxWide = sqlite3FindIndex(db, "idx_rr_wide", "main");
+  check("rrank: resolved indexes", pBt!=0 && pIdx!=0 && pIdxWide!=0);
+  if( pBt && pIdx && pIdxWide ){
+    rc = sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 5,
+                                     &less, &lessEq, &total, &pending);
+    check("rrank: a=5 on (a ASC, b DESC)",
+          rc==SQLITE_OK && less==10 && lessEq==35 && total==50 && pending==0);
+
+    rc = sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 4,
+                                     &less, &lessEq, &total, &pending);
+    check("rrank: a=4 on (a ASC, b DESC)",
+          rc==SQLITE_OK && less==0 && lessEq==10 && total==50 && pending==0);
+
+    rc = sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 6,
+                                     &less, &lessEq, &total, &pending);
+    check("rrank: a=6 on (a ASC, b DESC)",
+          rc==SQLITE_OK && less==35 && lessEq==50 && total==50 && pending==0);
+
+    rc = sqlite3BtreeProllyRangeRank(pBt, pIdxWide->tnum, 9007199254740992LL,
+                                     &less, &lessEq, &total, &pending);
+    check("rrank: 2^53 excludes 2^53+1 neighbor",
+          rc==SQLITE_OK && less==3 && lessEq==4 && total==5 && pending==0);
+  }
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_close(db);
+  removeDb(zDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -1129,6 +1536,10 @@ int main(void){
   runAtLastSeekClearTests();
   runIntKeySavePosTests();
   runPayloadFetchSlowTests();
+  runPrefixElideFastMergedLeafTests();
+  runDeferredMergedSeekReversalTests();
+  runFaultedSavepointIndexReseekTests();
+  runRangeRankAscDescTests();
 
   printf("prolly_btree_saveposition_test: %d passed, %d failed\n", nPass, nFail);
   return nFail ? 1 : 0;

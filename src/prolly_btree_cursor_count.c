@@ -356,7 +356,13 @@ int sqlite3BtreeProllyRangeRank(
     return SQLITE_OK;
   }
   rc = sortKeyFromInt64(value, key, &nKey);
-  if( rc==SQLITE_OK ) rc = blobFieldSuccessor(key, nKey, &pNext, &nNext);
+  if( rc==SQLITE_OK ){
+    if( value > -9007199254740992LL && value < 9007199254740992LL ){
+      rc = sortKeyPrefixSuccessor(key, nKey, &pNext, &nNext);
+    }else{
+      rc = blobFieldSuccessor(key, nKey, &pNext, &nNext);
+    }
+  }
   if( rc==SQLITE_OK ){
     rc = estimateBlobRank(pBtree, pTE, key, nKey, pLess, pTotal);
   }
