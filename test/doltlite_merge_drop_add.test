@@ -164,4 +164,44 @@ foreach {tag def drop_col edit_col expect_err} {
   }
 }
 
+# Drop+add of a same-definition column in the same slot must be distinguished
+# from a rename when checking for concurrent row edits on the dropped column.
+foreach {tag col_def extra_sql expect_err} {
+  same-slot          {b TEXT}              {ALTER TABLE t DROP COLUMN b; ALTER TABLE t ADD COLUMN c TEXT;} 1
+  same-slot-plus-col {b TEXT}              {ALTER TABLE t DROP COLUMN b; ALTER TABLE t ADD COLUMN c TEXT; ALTER TABLE t ADD COLUMN d INT;} 1
+  same-slot-default  {b TEXT DEFAULT 'd'}  {ALTER TABLE t DROP COLUMN b; ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'd';} 1
+  true-rename        {b TEXT}              {ALTER TABLE t RENAME COLUMN b TO c;} 0
+} {
+  foreach schema_side {main feature} {
+    reset_db
+    execsql "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, $col_def)"
+    execsql {
+      INSERT INTO t VALUES(1, 10, 'orig'), (2, 20, 'keep');
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_branch('feature');
+    }
+    execsql "SELECT dolt_checkout('$schema_side')"
+    execsql $extra_sql
+    execsql {SELECT dolt_commit('-Am', 'schema change')}
+    set edit_side [expr {$schema_side eq "main" ? "feature" : "main"}]
+    execsql "SELECT dolt_checkout('$edit_side')"
+    execsql {
+      UPDATE t SET b='edited' WHERE id=1;
+      SELECT dolt_commit('-Am', 'edit b');
+      SELECT dolt_checkout('main');
+    }
+    do_test merge-drop-add-same-def-$tag-$schema_side {
+      set res [catchsql {SELECT dolt_merge('feature')}]
+      if {$expect_err} {
+        list [lindex $res 0] \
+            [string match "*column 'b' of table 't' was dropped*" [lindex $res 1]]
+      } else {
+        list [lindex $res 0] [string length [lindex $res 1]] \
+            [execsql {SELECT id, c FROM t ORDER BY id}] \
+            [execsql {PRAGMA integrity_check}]
+      }
+    } [expr {$expect_err ? {1 1} : {0 40 {1 edited 2 keep} ok}}]
+  }
+}
+
 finish_test

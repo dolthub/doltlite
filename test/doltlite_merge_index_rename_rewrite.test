@@ -272,4 +272,76 @@ foreach direction {forward reverse} {
   }
 }
 
+# 5. Retargeting index SQL onto renamed slots must match unquoted non-reserved
+# keyword columns (key, action, after, before, offset, row) and preserve
+# collation/function names even when swapped columns share their names.
+foreach direction {forward reverse} {
+  reset_db
+  execsql {
+    CREATE TABLE t(
+      id INTEGER PRIMARY KEY,
+      key TEXT, action TEXT, after TEXT, before TEXT,
+      offset TEXT, row TEXT, nocase TEXT, lower TEXT,
+      c1 TEXT, c2 TEXT, p TEXT, q TEXT
+    );
+    INSERT INTO t VALUES(1, 'k1', 'a1', 'af1', 'bf1', 'of1', 'r1',
+                         'n1', 'l1', 'x1', 'y1', NULL, NULL);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+
+    CREATE INDEX idx_kw ON t(key, action, after, before, offset, row)
+      WHERE key IS NOT NULL AND offset <> '';
+    CREATE INDEX idx_col ON t(key COLLATE NOCASE);
+    CREATE INDEX idx_fn ON t(lower(key));
+    SELECT dolt_commit('-Am', 'main indexes');
+
+    SELECT dolt_checkout('side');
+    ALTER TABLE t RENAME COLUMN key TO tmp;
+    ALTER TABLE t RENAME COLUMN action TO key;
+    ALTER TABLE t RENAME COLUMN tmp TO action;
+    ALTER TABLE t RENAME COLUMN after TO tmp;
+    ALTER TABLE t RENAME COLUMN before TO after;
+    ALTER TABLE t RENAME COLUMN tmp TO before;
+    ALTER TABLE t RENAME COLUMN offset TO tmp;
+    ALTER TABLE t RENAME COLUMN row TO offset;
+    ALTER TABLE t RENAME COLUMN tmp TO row;
+    ALTER TABLE t RENAME COLUMN nocase TO tmp;
+    ALTER TABLE t RENAME COLUMN c1 TO nocase;
+    ALTER TABLE t RENAME COLUMN tmp TO c1;
+    ALTER TABLE t RENAME COLUMN lower TO tmp;
+    ALTER TABLE t RENAME COLUMN c2 TO lower;
+    ALTER TABLE t RENAME COLUMN tmp TO c2;
+    ALTER TABLE t RENAME COLUMN p TO tmp;
+    ALTER TABLE t RENAME COLUMN q TO p;
+    ALTER TABLE t RENAME COLUMN tmp TO q;
+    SELECT dolt_commit('-Am', 'side swaps');
+  }
+  if {$direction eq "forward"} {
+    execsql {SELECT dolt_checkout('main')}
+    set target side
+    set branch main
+  } else {
+    set target main
+    set branch side
+  }
+  set prefix merge-retarget-keyword-cols-$direction
+  do_test $prefix-merge {
+    string length [execsql "SELECT dolt_merge('$target')"]
+  } 40
+  foreach stage {merged reopened} {
+    if {$stage eq "reopened"} {
+      db close
+      sqlite3 db [file normalize test.db]/$branch
+    }
+    do_execsql_test $prefix-$stage {
+      SELECT name, sql FROM sqlite_master WHERE type='index' ORDER BY name;
+      SELECT id FROM t INDEXED BY idx_kw
+        WHERE "action"='k1' AND "action" IS NOT NULL AND "row" <> '';
+      SELECT id FROM t INDEXED BY idx_col WHERE "action" COLLATE NOCASE = 'K1';
+      SELECT id FROM t INDEXED BY idx_fn WHERE lower("action") = 'k1';
+      PRAGMA integrity_check;
+    } {idx_col {CREATE INDEX idx_col ON t("action" COLLATE NOCASE)} idx_fn {CREATE INDEX idx_fn ON t(lower("action"))} idx_kw {CREATE INDEX idx_kw ON t("action", "key", "before", "after", "row", "offset") WHERE "action" IS NOT NULL AND "row" <> ''} 1 1 1 ok}
+  }
+}
+
 finish_test

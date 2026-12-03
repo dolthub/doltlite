@@ -267,6 +267,23 @@ static int indexIdentEq(const char *z, int n, const char *zName){
   return (int)strlen(zName)==n && sqlite3_strnicmp(z, zName, n)==0;
 }
 
+static int isIndexColIdentToken(const char *z, int type){
+  if( type==TK_ID ) return 1;
+  if( !sqlite3Isalpha((u8)*z) ) return 0;
+  switch( type ){
+    case TK_BLOB: case TK_WHERE: case TK_COLLATE: case TK_ASC: case TK_DESC:
+    case TK_AND: case TK_OR: case TK_NOT: case TK_NULL: case TK_IS:
+    case TK_IN: case TK_CASE: case TK_WHEN: case TK_THEN: case TK_ELSE:
+    case TK_END: case TK_LIKE_KW: case TK_MATCH: case TK_BETWEEN:
+    case TK_CAST: case TK_AS: case TK_NULLS: case TK_FIRST: case TK_LAST:
+    case TK_ISNULL: case TK_NOTNULL: case TK_ESCAPE: case TK_CTIME_KW:
+    case TK_DISTINCT: case TK_FROM: case TK_EXISTS:
+      return 0;
+    default:
+      return 1;
+  }
+}
+
 static int retargetIndexSqlToRenamedSlots(
   sqlite3 *db,
   const char *zIndexSql,
@@ -320,13 +337,14 @@ static int retargetIndexSqlToRenamedSlots(
     while( *z ){
       int type, nTok, slot = -1;
       nTok = sqlite3GetToken((const u8*)z, &type);
+      if( nTok<=0 ) break;
       if( !inBody ){
         sqlite3_str_append(pOut, z, nTok);
         if( type==TK_LP ) inBody = 1;
         z += nTok;
         continue;
       }
-      if( type==TK_SPACE ){
+      if( type==TK_SPACE || type==TK_COMMENT ){
         sqlite3_str_append(pOut, z, nTok);
         z += nTok;
         continue;
@@ -337,18 +355,19 @@ static int retargetIndexSqlToRenamedSlots(
         z += nTok;
         continue;
       }
-      if( type==TK_COLLATE ){
+      if( type==TK_COLLATE || type==TK_AS ){
         afterCollate = 1;
         sqlite3_str_append(pOut, z, nTok);
         z += nTok;
         continue;
       }
-      if( type==TK_ID ){
+      if( isIndexColIdentToken(z, type) ){
         const char *zNext = z + nTok;
         int nextType = 0;
         while( *zNext ){
           int nNext = sqlite3GetToken((const u8*)zNext, &nextType);
-          if( nextType!=TK_SPACE ) break;
+          if( nNext<=0 ) break;
+          if( nextType!=TK_SPACE && nextType!=TK_COMMENT ) break;
           zNext += nNext;
         }
         if( nextType!=TK_LP ){
@@ -970,6 +989,41 @@ int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown){
   return rc;
 }
 
+static int serialValueFromSqliteValue(
+  sqlite3_value *pVal,
+  u8 aff,
+  DoltliteSerialValue *m,
+  u8 **ppOwned
+){
+  int eType;
+  sqlite3ValueApplyAffinity(pVal, aff, SQLITE_UTF8);
+  eType = sqlite3_value_type(pVal);
+  memset(m, 0, sizeof(*m));
+  m->eType = eType;
+  if( eType==SQLITE_INTEGER ){
+    m->i = sqlite3_value_int64(pVal);
+  }else if( eType==SQLITE_FLOAT ){
+    m->r = sqlite3_value_double(pVal);
+  }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
+    const void *p = 0;
+    int n = 0;
+    u8 *pCopy = 0;
+    int rc = doltliteValueTextOrBlob(pVal, eType, &p, &n);
+    if( rc!=SQLITE_OK ) return rc;
+    if( n>0 ){
+      pCopy = sqlite3_malloc(n);
+      if( !pCopy ) return SQLITE_NOMEM;
+      memcpy(pCopy, p, n);
+    }
+    m->p = pCopy;
+    m->n = n;
+    *ppOwned = pCopy;
+  }else{
+    m->eType = SQLITE_NULL;
+  }
+  return SQLITE_OK;
+}
+
 int mergeColDefaultsLoad(
   const char *zSql,
   const char *zTable,
@@ -1021,8 +1075,9 @@ int mergeColDefaultsLoad(
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
     int cid = sqlite3_column_int(pStmt, 0);
     const char *zDflt = (const char*)sqlite3_column_text(pStmt, 4);
-    sqlite3_stmt *pEval = 0;
-    char *zEval;
+    Column *pCol;
+    Expr *pDflt;
+    sqlite3_value *pVal = 0;
     if( cid<0 || cid>=pOut->nCol ) continue;
     if( bTrackKnown ){
       int bKnown;
@@ -1031,56 +1086,37 @@ int mergeColDefaultsLoad(
       pOut->aKnown[cid] = (u8)bKnown;
     }
     if( !zDflt || !zDflt[0] ) continue;
-    zEval = sqlite3_mprintf("SELECT %s", zDflt);
-    if( !zEval ){ rc = SQLITE_NOMEM; goto done; }
-    if( sqlite3_prepare_v2(tmp, zEval, -1, &pEval, 0)==SQLITE_OK
-     && sqlite3_step(pEval)==SQLITE_ROW ){
-      DoltliteSerialValue *m = &pOut->aVal[cid];
-      sqlite3_value *pVal = sqlite3_column_value(pEval, 0);
-      sqlite3ValueApplyAffinity(pVal, pTab->aCol[cid].affinity, SQLITE_UTF8);
-      switch( sqlite3_value_type(pVal) ){
-        case SQLITE_INTEGER:
-          m->eType = SQLITE_INTEGER;
-          m->i = sqlite3_value_int64(pVal);
-          break;
-        case SQLITE_FLOAT:
-          m->eType = SQLITE_FLOAT;
-          m->r = sqlite3_value_double(pVal);
-          break;
-        case SQLITE_TEXT:
-        case SQLITE_BLOB: {
-          int eValType = sqlite3_value_type(pVal);
-          const void *p = 0;
-          int n = 0;
-          u8 *pCopy = 0;
-          rc = doltliteValueTextOrBlob(pVal, eValType, &p, &n);
-          if( rc!=SQLITE_OK ){
-            sqlite3_finalize(pEval);
-            sqlite3_free(zEval);
-            goto done;
-          }
-          if( n>0 ){
-            pCopy = sqlite3_malloc(n);
-            if( !pCopy ){
-              sqlite3_finalize(pEval);
-              sqlite3_free(zEval);
-              rc = SQLITE_NOMEM;
-              goto done;
-            }
-            memcpy(pCopy, p, n);
-          }
-          pOut->apOwned[cid] = pCopy;
-          m->eType = eValType;
-          m->p = pCopy;
-          m->n = n;
-          break;
-        }
-        default:
-          break;
+    pCol = &pTab->aCol[cid];
+    pDflt = (pCol->iDflt && (pCol->colFlags & COLFLAG_GENERATED)==0)
+        ? sqlite3ColumnExpr(pTab, pCol) : 0;
+    if( pDflt ){
+      rc = sqlite3ValueFromExpr(tmp, pDflt, SQLITE_UTF8, pCol->affinity, &pVal);
+      if( rc!=SQLITE_OK ){
+        sqlite3ValueFree(pVal);
+        goto done;
       }
     }
-    sqlite3_finalize(pEval);
-    sqlite3_free(zEval);
+    if( pVal ){
+      int vrc = serialValueFromSqliteValue(pVal, pCol->affinity,
+                                           &pOut->aVal[cid],
+                                           &pOut->apOwned[cid]);
+      sqlite3ValueFree(pVal);
+      if( vrc!=SQLITE_OK ){ rc = vrc; goto done; }
+    }else{
+      sqlite3_stmt *pEval = 0;
+      char *zEval = sqlite3_mprintf("SELECT %s", zDflt);
+      int vrc = SQLITE_OK;
+      if( !zEval ){ rc = SQLITE_NOMEM; goto done; }
+      if( sqlite3_prepare_v2(tmp, zEval, -1, &pEval, 0)==SQLITE_OK
+       && sqlite3_step(pEval)==SQLITE_ROW ){
+        vrc = serialValueFromSqliteValue(sqlite3_column_value(pEval, 0),
+                                         pCol->affinity,
+                                         &pOut->aVal[cid], &pOut->apOwned[cid]);
+      }
+      sqlite3_finalize(pEval);
+      sqlite3_free(zEval);
+      if( vrc!=SQLITE_OK ){ rc = vrc; goto done; }
+    }
   }
   rc = rc==SQLITE_DONE ? SQLITE_OK : rc;
 
@@ -1132,7 +1168,6 @@ static int relayoutApplyAffinity(
 ){
   sqlite3_value *pVal;
   int rc = SQLITE_OK;
-  int eType;
 
   *ppOwned = 0;
   if( !m || m->eType==SQLITE_NULL || aff==SQLITE_AFF_BLOB
@@ -1160,32 +1195,7 @@ static int relayoutApplyAffinity(
       break;
   }
   if( rc==SQLITE_OK ){
-    const void *p = 0;
-    int n = 0;
-    u8 *pCopy = 0;
-    sqlite3ValueApplyAffinity(pVal, (u8)aff, SQLITE_UTF8);
-    eType = sqlite3_value_type(pVal);
-    memset(m, 0, sizeof(*m));
-    m->eType = eType;
-    if( eType==SQLITE_INTEGER ){
-      m->i = sqlite3_value_int64(pVal);
-    }else if( eType==SQLITE_FLOAT ){
-      m->r = sqlite3_value_double(pVal);
-    }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-      rc = doltliteValueTextOrBlob(pVal, eType, &p, &n);
-      if( rc==SQLITE_OK && n>0 ){
-        pCopy = sqlite3_malloc(n);
-        if( !pCopy ) rc = SQLITE_NOMEM;
-        else memcpy(pCopy, p, n);
-      }
-      if( rc==SQLITE_OK ){
-        m->p = pCopy;
-        m->n = n;
-        *ppOwned = pCopy;
-      }
-    }else{
-      m->eType = SQLITE_NULL;
-    }
+    rc = serialValueFromSqliteValue(pVal, (u8)aff, m, ppOwned);
   }
   sqlite3ValueFree(pVal);
   return rc;

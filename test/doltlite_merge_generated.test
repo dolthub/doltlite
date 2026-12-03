@@ -329,4 +329,60 @@ foreach theirs_writes {0 1} {
   } [concat $want ok]
 }
 
+# Renaming a VIRTUAL generated column on one branch while the other edits rows
+# must merge cleanly rather than failing with ambiguous renamed-column ancestry.
+foreach mode {virtual-only virtual-and-stored} {
+  foreach direction {forward reverse} {
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, a INT,
+                     g INT GENERATED ALWAYS AS (a*2) VIRTUAL);
+      CREATE INDEX idx_g ON t(g);
+      INSERT INTO t(id, a) VALUES(1, 10), (2, 20);
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_branch('feature');
+    }
+    if {$mode eq "virtual-only"} {
+      execsql {ALTER TABLE t RENAME COLUMN g TO g2}
+      set acol a
+    } else {
+      execsql {
+        ALTER TABLE t RENAME COLUMN a TO a2;
+        ALTER TABLE t RENAME COLUMN g TO g2;
+      }
+      set acol a2
+    }
+    execsql {
+      SELECT dolt_commit('-Am', 'rename virtual');
+      SELECT dolt_checkout('feature');
+      INSERT INTO t(id, a) VALUES(3, 30);
+      UPDATE t SET a=15 WHERE id=1;
+      SELECT dolt_commit('-Am', 'edit rows');
+    }
+    set target feature
+    set branch main
+    if {$direction eq "reverse"} {
+      set target main
+      set branch feature
+    } else {
+      execsql {SELECT dolt_checkout('main')}
+    }
+    set name doltlite_merge_generated-rename-virtual-$mode-$direction
+    do_test $name-merge {
+      string length [execsql "SELECT dolt_merge('$target')"]
+    } 40
+    foreach stage {merged reopened} {
+      if {$stage eq "reopened"} {
+        db close
+        sqlite3 db [file normalize test.db]/$branch
+      }
+      do_execsql_test $name-$stage "
+        SELECT id, $acol, g2 FROM t ORDER BY id;
+        SELECT id FROM t INDEXED BY idx_g WHERE g2=60;
+        PRAGMA integrity_check;
+      " {1 15 30 2 20 40 3 30 60 3 ok}
+    }
+  }
+}
+
 finish_test
