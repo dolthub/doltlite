@@ -437,7 +437,7 @@ int mergeCatalogPass2(
             aAncSchema, nAncSchema, pTheirSe->zName);
         SchemaEntry *pOurSe = findSchemaEntry(
             aOursSchema, nOursSchema, pTheirSe->zName);
-        struct TableEntry *pTheirTable = doltliteFindTableByName(
+        struct TableEntry *pTheirTable = doltliteFindTableByNameNoCase(
             aTheirs, nTheirs, pTheirSe->zTblName);
         if( hasSchemaConflictObject(aConflictTables, nConflictTables,
                                     pTheirSe->zName)
@@ -446,7 +446,7 @@ int mergeCatalogPass2(
          || hasSchemaConflictTable(aConflictTables, nConflictTables,
                                    pTheirSe->zTblName)
          || !pTheirTable
-         || !doltliteFindTableByName(aMerged, *pnMerged,
+         || !doltliteFindTableByNameNoCase(aMerged, *pnMerged,
                                      pTheirSe->zTblName)
          ){
           continue;
@@ -608,7 +608,7 @@ int mergeCatalogPass2(
                                          zName) ){
       continue;
     }
-    oursEntry = doltliteFindTableByName(aOurs, nOurs, zName);
+    oursEntry = doltliteFindTableByNameNoCase(aOurs, nOurs, zName);
     if( oursEntry ) continue;
     if( bBranchMerge ){
       struct TableEntry *pOursSame = doltliteFindTableByNumber(
@@ -626,7 +626,7 @@ int mergeCatalogPass2(
     }
 
     {
-      struct TableEntry *ancEntry = doltliteFindTableByName(aAnc, nAnc, zName);
+      struct TableEntry *ancEntry = doltliteFindTableByNameNoCase(aAnc, nAnc, zName);
       if( !bBranchMerge && ancEntry ){
         rc = doltliteCatalogRenameMate(db, aAnc, nAnc,
             aAnc, nAnc, aOurs, nOurs, ancEntry, 1, &oursEntry);
@@ -742,9 +742,9 @@ static int mergeVec1IsEligibleInCatalog(
   char *zBase = sqlite3_mprintf("%s_base", zOwner);
   char *zModel = sqlite3_mprintf("%s_model", zOwner);
   struct TableEntry *pBase = zBase
-      ? doltliteFindTableByName(aMerged, nMerged, zBase) : 0;
+      ? doltliteFindTableByNameNoCase(aMerged, nMerged, zBase) : 0;
   struct TableEntry *pModel = zModel
-      ? doltliteFindTableByName(aMerged, nMerged, zModel) : 0;
+      ? doltliteFindTableByNameNoCase(aMerged, nMerged, zModel) : 0;
   int bEligible = 0;
 
   if( cs && pCache && pBase && pModel && !prollyHashIsEmpty(&pModel->root) ){
@@ -888,7 +888,7 @@ static int mergeVtabAnyShadowChangedOnSide(
     struct TableEntry *pSide;
     if( !aAnc[i].zName ) continue;
     if( !sqlite3IsShadowTableOf(db, pTab, aAnc[i].zName) ) continue;
-    pSide = doltliteFindTableByName(aSide, nSide, aAnc[i].zName);
+    pSide = doltliteFindTableByNameNoCase(aSide, nSide, aAnc[i].zName);
     if( pSide && prollyHashCompare(&aAnc[i].root, &pSide->root)!=0 ){
       return 1;
     }
@@ -917,8 +917,8 @@ int mergeScheduleChangedDerivedShadows(
     int bRebuildable;
     int rc;
     if( !aAnc[i].zName ) continue;
-    pOurs = doltliteFindTableByName(aOurs, nOurs, aAnc[i].zName);
-    pTheirs = doltliteFindTableByName(aTheirs, nTheirs, aAnc[i].zName);
+    pOurs = doltliteFindTableByNameNoCase(aOurs, nOurs, aAnc[i].zName);
+    pTheirs = doltliteFindTableByNameNoCase(aTheirs, nTheirs, aAnc[i].zName);
     if( !pOurs || !pTheirs ) continue;
     bOursChanged = prollyHashCompare(&aAnc[i].root, &pOurs->root)!=0;
     bTheirsChanged = prollyHashCompare(&aAnc[i].root, &pTheirs->root)!=0;
@@ -1160,7 +1160,7 @@ int mergeReconcileLiftedIndexes(
     if( !p->se.zTblName || !p->se.zSql ) continue;
     bConflict = hasSchemaConflictTable(
         *ppConflictTables, *pnConflictTables, p->se.zTblName);
-    bTableExists = doltliteFindTableByName(
+    bTableExists = doltliteFindTableByNameNoCase(
         aMerged, *pnMerged, p->se.zTblName)!=0;
     if( !bConflict && bTableExists ) continue;
 

@@ -394,6 +394,17 @@ static SQLITE_INLINE struct TableEntry *doltliteFindTableByName(
   int i;
   if( !zName ) return 0;
   for(i=0; i<n; i++){
+    if( a[i].zName && strcmp(a[i].zName, zName)==0 ) return &a[i];
+  }
+  return 0;
+}
+
+static SQLITE_INLINE struct TableEntry *doltliteFindTableByNameNoCase(
+  struct TableEntry *a, int n, const char *zName
+){
+  int i;
+  if( !zName ) return 0;
+  for(i=0; i<n; i++){
     if( a[i].zName && sqlite3_stricmp(a[i].zName, zName)==0 ) return &a[i];
   }
   return 0;

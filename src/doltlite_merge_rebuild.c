@@ -314,7 +314,7 @@ static int retargetIndexSqlToRenamedSlots(
     if( sqlite3_stricmp(aAnc[i].zName, aNew[i].zName)!=0 ) changed = 1;
   }
   if( !changed ) goto retarget_done;
-  pNewEntry = doltliteFindTableByName(aMerged, nMerged, pNew->zName);
+  pNewEntry = doltliteFindTableByNameNoCase(aMerged, nMerged, pNew->zName);
   if( !pNewEntry ) goto retarget_done;
   rc = doltliteLoadCatalog(db, pSourceCatalog, &aSource, &nSource, 0);
   if( rc!=SQLITE_OK ) goto retarget_done;
@@ -573,7 +573,7 @@ static int appendMergedHiddenIndexRow(
   if( strcmp(pSe->zType, "index")!=0 ) return SQLITE_OK;
   if( pSe->zSql ) return SQLITE_OK;
   if( !pSe->zTblName
-   || !doltliteFindTableByName(aMerged, nMerged, pSe->zTblName) ){
+   || !doltliteFindTableByNameNoCase(aMerged, nMerged, pSe->zTblName) ){
     return SQLITE_OK;
   }
 
@@ -581,7 +581,7 @@ static int appendMergedHiddenIndexRow(
   if( pSe>=aTheirsSchema && pSe<aTheirsSchema+nTheirsSchema ){
     iRootpage = remapSchemaRootpage(aRemap, nRemap, iRootpage);
   }
-  pTable = doltliteFindTableByName(aMerged, nMerged, pSe->zTblName);
+  pTable = doltliteFindTableByNameNoCase(aMerged, nMerged, pSe->zTblName);
   if( iRootpage==pTable->iTable ) return SQLITE_OK;
   pTblSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
                               aOursSchema, nOursSchema,
@@ -740,7 +740,7 @@ int rebuildDisjointSchemaRows(
     if( !pSe->zName || !pSe->zType || !pSe->zSql ) continue;
     if( strcmp(pSe->zType, "index")!=0 ) continue;
     if( !pSe->zTblName
-     || !doltliteFindTableByName(aMerged, nMerged, pSe->zTblName) ){
+     || !doltliteFindTableByNameNoCase(aMerged, nMerged, pSe->zTblName) ){
       continue;
     }
     if( !hasSchemaConflictTable(aConflictTables, nConflictTables, pSe->zTblName)
@@ -811,7 +811,7 @@ int rebuildDisjointSchemaRows(
     if( !pSe->zName || !pSe->zType || !pSe->zSql ) continue;
     if( strcmp(pSe->zType, "index")!=0 ) continue;
     if( !pSe->zTblName
-     || !doltliteFindTableByName(aMerged, nMerged, pSe->zTblName) ){
+     || !doltliteFindTableByNameNoCase(aMerged, nMerged, pSe->zTblName) ){
       continue;
     }
     if( hasSchemaConflictObject(aConflictTables, nConflictTables, pSe->zName)

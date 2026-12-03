@@ -354,7 +354,7 @@ static int mergeVtabAnyShadowChanged(
     struct TableEntry *pAnc;
     if( aSide[i].iTable<=1 || !aSide[i].zName ) continue;
     if( !doltliteVtabShadowNameMatch(db, pVtab, aSide[i].zName) ) continue;
-    pAnc = doltliteFindTableByName(aAnc, nAnc, aSide[i].zName);
+    pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, aSide[i].zName);
     if( !pAnc
      || prollyHashCompare(&aSide[i].root, &pAnc->root)!=0
      || prollyHashCompare(&aSide[i].schemaHash, &pAnc->schemaHash)!=0 ){
@@ -364,7 +364,7 @@ static int mergeVtabAnyShadowChanged(
   for(i=0; i<nAnc; i++){
     if( aAnc[i].iTable<=1 || !aAnc[i].zName ) continue;
     if( !doltliteVtabShadowNameMatch(db, pVtab, aAnc[i].zName) ) continue;
-    if( !doltliteFindTableByName(aSide, nSide, aAnc[i].zName) ) return 1;
+    if( !doltliteFindTableByNameNoCase(aSide, nSide, aAnc[i].zName) ) return 1;
   }
   return 0;
 }
@@ -374,8 +374,8 @@ static int mergeRegularTableDataChanged(
   struct TableEntry *aSide, int nSide,
   const char *zName
 ){
-  struct TableEntry *pAnc = doltliteFindTableByName(aAnc, nAnc, zName);
-  struct TableEntry *pSide = doltliteFindTableByName(aSide, nSide, zName);
+  struct TableEntry *pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, zName);
+  struct TableEntry *pSide = doltliteFindTableByNameNoCase(aSide, nSide, zName);
   if( !pAnc || !pSide ) return 0;
   return prollyHashCompare(&pSide->root, &pAnc->root)!=0
       || prollyHashCompare(&pSide->schemaHash, &pAnc->schemaHash)!=0;
@@ -834,10 +834,10 @@ static int mergeRenameNamesExclusive(
   const char *zOld,
   const char *zNew
 ){
-  return !doltliteFindTableByName(aRenamed, nRenamed, zOld)
-      && !doltliteFindTableByName(aAnc, nAnc, zNew)
-      && !doltliteFindTableByName(aDropped, nDropped, zOld)
-      && !doltliteFindTableByName(aDropped, nDropped, zNew);
+  return !doltliteFindTableByNameNoCase(aRenamed, nRenamed, zOld)
+      && !doltliteFindTableByNameNoCase(aAnc, nAnc, zNew)
+      && !doltliteFindTableByNameNoCase(aDropped, nDropped, zOld)
+      && !doltliteFindTableByNameNoCase(aDropped, nDropped, zNew);
 }
 
 int mergeTableRenameOtherDrop(
@@ -899,7 +899,7 @@ int mergeTableRenameOtherDrop(
       if( !mergeTableSchemaBodiesSame(pCandidate, pRenamedSe) ){
         continue;
       }
-      pCandidateEntry = doltliteFindTableByName(
+      pCandidateEntry = doltliteFindTableByNameNoCase(
           aAnc, nAnc, pCandidate->zName);
       if( pCandidateEntry
        && mergeRenameNamesExclusive(
@@ -1690,13 +1690,13 @@ int doltliteMergeCatalogs(
         /* They put a view or virtual table where the merge kept a table
         ** or recorded a schema conflict on that name. */
         if( pT->zType && pT->zName && strcmp(pT->zType, "view")==0
-         && (doltliteFindTableByName(aMerged, nMerged, pT->zName)
+         && (doltliteFindTableByNameNoCase(aMerged, nMerged, pT->zName)
           || hasSchemaConflictObject(aConflictTables, nConflictTables,
                                      pT->zName)) ){
           continue;
         }
         if( doltliteSchemaEntryIsVtab(pT)
-         && (doltliteFindTableByName(aMerged, nMerged, pT->zName)
+         && (doltliteFindTableByNameNoCase(aMerged, nMerged, pT->zName)
           || hasSchemaConflictObject(aConflictTables, nConflictTables,
                                      pT->zName)) ){
           continue;

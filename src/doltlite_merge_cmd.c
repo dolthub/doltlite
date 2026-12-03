@@ -101,7 +101,7 @@ static int mergeOwnerListed(
 ){
   int i;
   if( !zOwner ) return 0;
-  if( doltliteFindTableByName(aBase, nBase, zOwner) ) return 1;
+  if( doltliteFindTableByNameNoCase(aBase, nBase, zOwner) ) return 1;
   for(i=0; i<nBaseSchema; i++){
     if( aBaseSchema[i].zType && aBaseSchema[i].zName
      && strcmp(aBaseSchema[i].zType, "table")==0
@@ -320,7 +320,7 @@ static int mergeSplitWorkingCatalog(
     rc = SQLITE_NOMEM;
     goto split_done;
   }
-  pWorkingSequence = doltliteFindTableByName(aWorking, nWorking,
+  pWorkingSequence = doltliteFindTableByNameNoCase(aWorking, nWorking,
                                               "sqlite_sequence");
   if( pWorkingSequence ){
     rc = mergeSplitSequenceRoot(db, pWorkingSequence,
@@ -331,7 +331,7 @@ static int mergeSplitWorkingCatalog(
                                 pzErr);
     if( rc!=SQLITE_OK ) goto split_done;
     hasTrackedSequence = nTrackedSequence>0
-      || doltliteFindTableByName(aTrackedBase, nTrackedBase,
+      || doltliteFindTableByNameNoCase(aTrackedBase, nTrackedBase,
                                  "sqlite_sequence")!=0;
     hasIgnoredSequence = nIgnoredSequence>0;
     if( !hasIgnoredSequence ){
@@ -517,7 +517,7 @@ static int mergeWorkingCatalog(
     if( aIgnored[i].iTable<=1 ) continue;
     if( aIgnored[i].zName
      && strcmp(aIgnored[i].zName, "sqlite_sequence")==0
-     && (pTargetSequence = doltliteFindTableByName(
+     && (pTargetSequence = doltliteFindTableByNameNoCase(
                               aTarget, nTarget, "sqlite_sequence"))!=0 ){
       rc = mergeSequenceRoots(db, pTargetSequence, &aIgnored[i],
                               &pTargetSequence->root);
@@ -631,7 +631,7 @@ static int mergeLocalOwnerCollides(
         aOther, nOther, aWorking[i].zType, aWorking[i].zName);
     if( !pOther ) continue;
     zOther = mergeSchemaOwner(pOther);
-    if( !zOther || !doltliteFindTableByName(aLocal, nLocal, zOther) ){
+    if( !zOther || !doltliteFindTableByNameNoCase(aLocal, nLocal, zOther) ){
       return 1;
     }
   }
@@ -687,7 +687,7 @@ static int mergeFindLocalTables(
       struct TableEntry *aNew;
       int ignored;
       if( !z || strcmp(z,"sqlite_sequence")==0
-       || doltliteFindTableByName(*paLocal,*pnLocal,z) ) continue;
+       || doltliteFindTableByNameNoCase(*paLocal,*pnLocal,z) ) continue;
       if( mergeOwnerSame(aCat[0],anCat[0],aSchema[0],anSchema[0],
                          aCat[1],anCat[1],aSchema[1],anSchema[1],z) ) continue;
       rc = mergeOwnerIgnored(db,aCat[0],anCat[0],aSchema[0],anSchema[0],
@@ -795,7 +795,7 @@ static int mergeCopyLocalTables(
           }
         }
       }
-      if( (doltliteFindTableByName(aLocal,nLocal,z)!=0)==side ){
+      if( (doltliteFindTableByNameNoCase(aLocal,nLocal,z)!=0)==side ){
         aFinal[nFinal++] = *p;
       }
     }
@@ -803,14 +803,14 @@ static int mergeCopyLocalTables(
       SchemaEntry *p = &aSchema[side][i];
       const char *z = mergeSchemaOwner(p);
       if( z && strcmp(z,"sqlite_sequence")==0 ) continue;
-      if( (doltliteFindTableByName(aLocal,nLocal,z)!=0)==side ){
+      if( (doltliteFindTableByNameNoCase(aLocal,nLocal,z)!=0)==side ){
         if( side==1 ){
           SchemaEntry *pDup = findSchemaEntryInNamespace(
               aSchema[0],anSchema[0],p->zType,p->zName);
           if( pDup ){
             const char *zDupOwner = mergeSchemaOwner(pDup);
             if( !zDupOwner
-             || !doltliteFindTableByName(aLocal,nLocal,zDupOwner) ){
+             || !doltliteFindTableByNameNoCase(aLocal,nLocal,zDupOwner) ){
               if( pzErr && !*pzErr ){
                 *pzErr = sqlite3_mprintf(
                     "uncommitted changes would be stomped by merge: %s",

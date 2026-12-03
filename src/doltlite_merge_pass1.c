@@ -313,15 +313,15 @@ static int mergePass1ResolveOursEntry(
     return SQLITE_OK;
   }
 
-  *ppAnc = doltliteFindTableByName(c->aAnc, c->nAnc, zName);
-  *ppTheirs = doltliteFindTableByName(c->aTheirs, c->nTheirs, zName);
+  *ppAnc = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zName);
+  *ppTheirs = doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, zName);
   if( !c->bBranchMerge && !*ppAnc && !*ppTheirs ){
     int rc = doltliteCatalogRenameMate(c->db, c->aAnc, c->nAnc,
         c->aAnc, c->nAnc, c->aOurs, c->nOurs,
         &c->aOurs[iOurs], 0, ppAnc);
     if( rc!=SQLITE_OK ) return rc;
     if( *ppAnc && !*ppTheirs ){
-      *ppTheirs = doltliteFindTableByName(
+      *ppTheirs = doltliteFindTableByNameNoCase(
           c->aTheirs, c->nTheirs, (*ppAnc)->zName);
       if( !*ppTheirs ){
         rc = doltliteCatalogRenameMate(c->db, c->aAnc, c->nAnc,
@@ -339,12 +339,12 @@ static int mergePass1ResolveOursEntry(
     struct TableEntry *pByNo = doltliteFindTableByNumber(
         c->aAnc, c->nAnc, c->aOurs[iOurs].iTable);
     if( pByNo && pByNo->zName && sqlite3_stricmp(pByNo->zName, zName)!=0
-     && !doltliteFindTableByName(c->aOurs, c->nOurs, pByNo->zName) ){
+     && !doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pByNo->zName) ){
       struct TableEntry *pTheirsByNo;
       /* Drop plus a dual add: the new name is on both sides and was not
       ** in the ancestor. Reusing the dropped table's number is not a rename. */
-      if( doltliteFindTableByName(c->aTheirs, c->nTheirs, zName)
-       && !doltliteFindTableByName(c->aAnc, c->nAnc, zName) ){
+      if( doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, zName)
+       && !doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zName) ){
         return SQLITE_OK;
       }
       pTheirsByNo = doltliteFindTableByNumber(
@@ -400,8 +400,8 @@ static int mergePass1ReindexIfTheirRowsMoved(
   struct TableEntry *pAncTable;
   struct TableEntry *pTheirTable;
   if( !zIndex || !zIndex[0] || !zTable || !zTable[0] ) return SQLITE_OK;
-  pAncTable = doltliteFindTableByName(c->aAnc, c->nAnc, zTable);
-  pTheirTable = doltliteFindTableByName(c->aTheirs, c->nTheirs, zTable);
+  pAncTable = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zTable);
+  pTheirTable = doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, zTable);
   if( !pTheirTable || (pAncTable
    && prollyHashCompare(&pTheirTable->root, &pAncTable->root)==0
    && !schemaEntryChangedByName(c->aAncSchema, c->nAncSchema,
@@ -1215,11 +1215,11 @@ static int mergePass1BothSides(
   ** semantics, and the two trees do not share an encoding to merge in. */
   if( bNamedSchemaObject && oursChanged && theirsChanged
    && zSchemaConflictTable && zSchemaConflictTable[0] ){
-    struct TableEntry *pAncTable = doltliteFindTableByName(
+    struct TableEntry *pAncTable = doltliteFindTableByNameNoCase(
         c->aAnc, c->nAnc, zSchemaConflictTable);
-    struct TableEntry *pOurTable = doltliteFindTableByName(
+    struct TableEntry *pOurTable = doltliteFindTableByNameNoCase(
         c->aOurs, c->nOurs, zSchemaConflictTable);
-    struct TableEntry *pTheirTable = doltliteFindTableByName(
+    struct TableEntry *pTheirTable = doltliteFindTableByNameNoCase(
         c->aTheirs, c->nTheirs, zSchemaConflictTable);
     if( pAncTable && pOurTable && pTheirTable
      && (prollyHashCompare(&pOurTable->root, &pAncTable->root)==0
@@ -1251,9 +1251,9 @@ static int mergePass1BothSides(
   ** under their definition the same name may index what our rows changed. */
   if( bNamedSchemaObject && theirsChanged
    && zSchemaConflictTable && zSchemaConflictTable[0] ){
-    struct TableEntry *pAncTable = doltliteFindTableByName(
+    struct TableEntry *pAncTable = doltliteFindTableByNameNoCase(
         c->aAnc, c->nAnc, zSchemaConflictTable);
-    struct TableEntry *pOurTable = doltliteFindTableByName(
+    struct TableEntry *pOurTable = doltliteFindTableByNameNoCase(
         c->aOurs, c->nOurs, zSchemaConflictTable);
     if( pAncTable && pOurTable
      && prollyHashCompare(&pOurTable->root, &pAncTable->root)!=0
@@ -1354,16 +1354,16 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
 
     if( c->aTheirs[i].iTable<=1 ) continue;
     if( zObject ){
-      pAncEntry = doltliteFindTableByName(c->aAnc, c->nAnc, zObject);
-      pOurEntry = doltliteFindTableByName(c->aOurs, c->nOurs, zObject);
+      pAncEntry = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zObject);
+      pOurEntry = doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, zObject);
       if( !pOurEntry ){
         struct TableEntry *pByNo = doltliteFindTableByNumber(
             c->aOurs, c->nOurs, c->aTheirs[i].iTable);
         if( pByNo && !pByNo->zName ) pByNo = 0;
         if( pByNo && pByNo->zName
-         && doltliteFindTableByName(c->aTheirs, c->nTheirs, pByNo->zName)
-         && doltliteFindTableByName(c->aOurs, c->nOurs, pByNo->zName)
-         && !doltliteFindTableByName(c->aAnc, c->nAnc, pByNo->zName) ){
+         && doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, pByNo->zName)
+         && doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pByNo->zName)
+         && !doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, pByNo->zName) ){
           pByNo = 0;
         }
         if( pByNo && pByNo->zName && pAncEntry && pAncEntry->zName
@@ -1372,7 +1372,7 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
           pByNo = 0;
         }
         if( pByNo && pByNo->zName
-         && doltliteFindTableByName(c->aAnc, c->nAnc, pByNo->zName) ){
+         && doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, pByNo->zName) ){
           pByNo = 0;
         }
         pOurEntry = pByNo;
