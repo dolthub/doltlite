@@ -341,4 +341,209 @@ do_test cv-6086-standalone-autocommit-reopen {
   }
 } {0 0 ok}
 
+# 9. NOT NULL strength reduction must not corrupt FK, partial UNIQUE, or CHECK
+# violation detection when merged rows contain NULL in a NOT NULL column.
+
+# 9a. Single, composite partial-NULL, and self-referencing FKs on NOT NULL cols.
+reset_db
+execsql {
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE p2(a INT, b INT, PRIMARY KEY(a, b));
+  CREATE TABLE c(
+    id INTEGER PRIMARY KEY,
+    pid INT REFERENCES p(id),
+    pa INT,
+    pb INT,
+    self_id INT REFERENCES c(id),
+    FOREIGN KEY(pa, pb) REFERENCES p2(a, b)
+  );
+  INSERT INTO p VALUES(1), (2);
+  INSERT INTO p2 VALUES(1, 1);
+  INSERT INTO c VALUES(1, 1, 1, 1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_branch('feat');
+  CREATE TABLE c2(
+    id INTEGER PRIMARY KEY,
+    pid INT NOT NULL REFERENCES p(id),
+    pa INT NOT NULL,
+    pb INT NOT NULL,
+    self_id INT NOT NULL REFERENCES c2(id),
+    FOREIGN KEY(pa, pb) REFERENCES p2(a, b)
+  );
+  INSERT INTO c2 SELECT * FROM c;
+  DROP TABLE c;
+  ALTER TABLE c2 RENAME TO c;
+  DELETE FROM p WHERE id = 2;
+  SELECT dolt_commit('-Am', 'main');
+  SELECT dolt_checkout('feat');
+  INSERT INTO c VALUES(2, NULL, 1, NULL, NULL);
+  INSERT INTO c VALUES(3, 2, 1, 1, 1);
+  SELECT dolt_commit('-Am', 'feat');
+  SELECT dolt_checkout('main');
+}
+execsql BEGIN
+do_test cv-notnull-fk-merge {
+  set r [catchsql {SELECT dolt_merge('feat')}]
+  list [lindex $r 0] [string match {*constraint violations*} [lindex $r 1]]
+} {1 1}
+do_execsql_test cv-notnull-fk-violations {
+  SELECT violation_type, id, json_extract(violation_info, '$.Columns')
+  FROM dolt_constraint_violations_c
+  ORDER BY id, violation_type;
+} {
+  {not null} 2 {["pid","pb","self_id"]}
+  {foreign key} 3 {["pid"]}
+}
+execsql ROLLBACK
+do_test cv-notnull-fk-restored {
+  lindex [catchsql {INSERT INTO c VALUES(9, NULL, 1, 1, 1)}] 0
+} {1}
+
+# 9b. Partial UNIQUE indexes (WHERE active IS NOT NULL / WHERE active IS NULL)
+# on both rowid and WITHOUT ROWID tables.
+foreach {tag tbl_extra idx_expr} {
+  rowid         {}              {k}
+  without-rowid {WITHOUT ROWID} {k + 0}
+} {
+  reset_db
+  execsql "CREATE TABLE t(id INT PRIMARY KEY, active INT, k INT) $tbl_extra"
+  execsql {
+    INSERT INTO t VALUES(1, 1, 10);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('feat');
+  }
+  execsql "CREATE TABLE t2(id INT PRIMARY KEY, active INT NOT NULL, k INT) $tbl_extra"
+  execsql {
+    INSERT INTO t2 SELECT * FROM t;
+    DROP TABLE t;
+    ALTER TABLE t2 RENAME TO t;
+  }
+  execsql "CREATE UNIQUE INDEX u_nn ON t($idx_expr) WHERE active IS NOT NULL"
+  execsql "CREATE UNIQUE INDEX u_n ON t($idx_expr) WHERE active IS NULL"
+  execsql {
+    SELECT dolt_commit('-Am', 'main');
+    SELECT dolt_checkout('feat');
+    INSERT INTO t VALUES(2, NULL, 99), (3, NULL, 99);
+    SELECT dolt_commit('-Am', 'feat');
+    SELECT dolt_checkout('main');
+  }
+  execsql BEGIN
+  do_test cv-notnull-partial-unique-$tag-merge {
+    set r [catchsql {SELECT dolt_merge('feat')}]
+    list [lindex $r 0] [string match {*constraint violations*} [lindex $r 1]]
+  } {1 1}
+  do_execsql_test cv-notnull-partial-unique-$tag-violations {
+    SELECT violation_type, id,
+           coalesce(json_extract(violation_info, '$.Name'),
+                    json_extract(violation_info, '$.Columns[0]'))
+    FROM dolt_constraint_violations_t
+    ORDER BY violation_type, id;
+  } {
+    {not null} 2 active
+    {not null} 3 active
+    {unique index} 2 u_n
+    {unique index} 3 u_n
+  }
+  execsql ROLLBACK
+  do_test cv-notnull-partial-unique-$tag-restored {
+    lindex [catchsql {INSERT INTO t VALUES(9, NULL, 1)}] 0
+  } {1}
+}
+
+# 9c. CHECK constraints using IS NOT NULL and IS NULL on a NOT NULL column.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+  INSERT INTO t VALUES(1, 1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_branch('feat');
+  CREATE TABLE t2(
+    id INTEGER PRIMARY KEY,
+    a INT NOT NULL,
+    b INT,
+    CONSTRAINT ck_nn CHECK(a IS NOT NULL AND b > 0),
+    CONSTRAINT ck_null CHECK(a IS NULL OR b > 0)
+  );
+  INSERT INTO t2 SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE t2 RENAME TO t;
+  SELECT dolt_commit('-Am', 'main');
+  SELECT dolt_checkout('feat');
+  INSERT INTO t VALUES(2, NULL, 5), (3, NULL, -1);
+  SELECT dolt_commit('-Am', 'feat');
+  SELECT dolt_checkout('main');
+}
+execsql BEGIN
+do_test cv-notnull-check-merge {
+  set r [catchsql {SELECT dolt_merge('feat')}]
+  list [lindex $r 0] [string match {*constraint violations*} [lindex $r 1]]
+} {1 1}
+do_execsql_test cv-notnull-check-violations {
+  SELECT violation_type, id,
+         coalesce(json_extract(violation_info, '$.Name'),
+                  json_extract(violation_info, '$.Columns[0]'))
+  FROM dolt_constraint_violations_t
+  ORDER BY id, violation_type;
+} {
+  {check constraint} 2 ck_nn
+  {not null} 2 a
+  {check constraint} 3 ck_nn
+  {not null} 3 a
+}
+execsql ROLLBACK
+do_test cv-notnull-check-restored {
+  lindex [catchsql {INSERT INTO t VALUES(9, NULL, 5)}] 0
+} {1}
+
+# 9d. Wide table (>32 columns) exercises heap-allocated notNull save/restore.
+reset_db
+set cols {}
+set vals1 {}
+set vals2 {}
+for {set i 1} {$i <= 40} {incr i} {
+  lappend cols "c$i INT"
+  lappend vals1 $i
+  lappend vals2 [expr {$i == 38 ? "NULL" : $i}]
+}
+execsql "CREATE TABLE t(id INTEGER PRIMARY KEY, [join $cols {, }])"
+execsql "INSERT INTO t VALUES(1, [join $vals1 {, }])"
+execsql {
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_branch('feat');
+}
+set cols_nn [lreplace $cols 37 37 "c38 INT NOT NULL"]
+execsql "CREATE TABLE t2(id INTEGER PRIMARY KEY, [join $cols_nn {, }], CONSTRAINT ck38 CHECK(c38 IS NOT NULL))"
+execsql {
+  INSERT INTO t2 SELECT * FROM t;
+  DROP TABLE t;
+  ALTER TABLE t2 RENAME TO t;
+  SELECT dolt_commit('-Am', 'main');
+  SELECT dolt_checkout('feat');
+}
+execsql "INSERT INTO t VALUES(2, [join $vals2 {, }])"
+execsql {
+  SELECT dolt_commit('-Am', 'feat');
+  SELECT dolt_checkout('main');
+}
+execsql BEGIN
+do_test cv-notnull-wide-merge {
+  set r [catchsql {SELECT dolt_merge('feat')}]
+  list [lindex $r 0] [string match {*constraint violations*} [lindex $r 1]]
+} {1 1}
+do_execsql_test cv-notnull-wide-violations {
+  SELECT violation_type, id,
+         coalesce(json_extract(violation_info, '$.Name'),
+                  json_extract(violation_info, '$.Columns[0]'))
+  FROM dolt_constraint_violations_t
+  ORDER BY violation_type;
+} {
+  {check constraint} 2 ck38
+  {not null} 2 c38
+}
+execsql ROLLBACK
+do_test cv-notnull-wide-restored {
+  lindex [catchsql "INSERT INTO t VALUES(9, [join $vals2 {, }])"] 0
+} {1}
+
 finish_test

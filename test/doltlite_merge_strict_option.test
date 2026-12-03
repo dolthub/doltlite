@@ -64,4 +64,125 @@ do_test merge-strict-violation {
     [execsql {SELECT typeof(a) FROM t ORDER BY id}]
 } {1 1 {integer text}}
 
+# REAL VIRTUAL generated column in STRICT table with integer/float values
+# must not produce false STRICT_TYPE violations on merge or verify.
+reset_db
+execsql {
+  CREATE TABLE t(
+    id INTEGER PRIMARY KEY,
+    x ANY,
+    r REAL GENERATED ALWAYS AS (x) VIRTUAL
+  ) STRICT;
+  INSERT INTO t(id, x) VALUES(1, 42), (2, 42.5), (3, '12');
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_branch('feat');
+  INSERT INTO t(id, x) VALUES(4, 99);
+  SELECT dolt_commit('-Am', 'main');
+  SELECT dolt_checkout('feat');
+  INSERT INTO t(id, x) VALUES(5, 100);
+  SELECT dolt_commit('-Am', 'feat');
+  SELECT dolt_checkout('main');
+}
+do_test merge-strict-real-virtual-clean {
+  list [string length [execsql {SELECT dolt_merge('feat')}]] \
+    [execsql {
+      SELECT dolt_verify_constraints('--all');
+      SELECT count(*) FROM dolt_constraint_violations;
+      SELECT id, typeof(r) FROM t ORDER BY id;
+      PRAGMA integrity_check;
+    }]
+} {40 {0 0 1 real 2 real 3 real 4 real 5 real ok}}
+
+# Stored and VIRTUAL REAL columns in STRICT tables must still flag invalid
+# text/blob values while accepting valid integers.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL, x ANY);
+  INSERT INTO t VALUES(1, 1.5, 10);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_branch('feat');
+  CREATE TABLE t2(
+    id INTEGER PRIMARY KEY,
+    r REAL,
+    x ANY,
+    rv REAL GENERATED ALWAYS AS (x) VIRTUAL
+  ) STRICT;
+  INSERT INTO t2(id, r, x) SELECT id, r, x FROM t;
+  DROP TABLE t;
+  ALTER TABLE t2 RENAME TO t;
+  SELECT dolt_commit('-Am', 'main');
+  SELECT dolt_checkout('feat');
+  INSERT INTO t VALUES(2, 'badtext', 'badvirt');
+  INSERT INTO t VALUES(3, X'0102', X'0304');
+  INSERT INTO t VALUES(4, 7, 8);
+  SELECT dolt_commit('-Am', 'feat');
+  SELECT dolt_checkout('main');
+}
+execsql BEGIN
+do_test merge-strict-real-invalid-merge {
+  set r [catchsql {SELECT dolt_merge('feat')}]
+  list [lindex $r 0] [string match {*constraint violations*} [lindex $r 1]]
+} {1 1}
+do_execsql_test merge-strict-real-invalid-cv {
+  SELECT violation_type, id, violation_info
+  FROM dolt_constraint_violations_t
+  ORDER BY id;
+} {
+  {strict type} 2 {{"Columns": ["r", "rv"]}}
+  {strict type} 3 {{"Columns": ["r", "rv"]}}
+}
+execsql ROLLBACK
+do_test merge-strict-real-restored {
+  lindex [catchsql {INSERT INTO t(id, r, x) VALUES(9, 'bad', 1)}] 0
+} {1}
+
+# Merged row violating a VIRTUAL column's STRICT type during generated-column
+# recomputation must record a STRICT_TYPE violation rather than aborting with
+# SQLITE_CONSTRAINT_DATATYPE.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a ANY, b INT);
+  INSERT INTO t VALUES(1, 10, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_branch('feat');
+  CREATE TABLE t2(
+    id INTEGER PRIMARY KEY,
+    a ANY,
+    b INT,
+    v INT GENERATED ALWAYS AS (a) VIRTUAL,
+    s INT GENERATED ALWAYS AS (b + 1) STORED
+  ) STRICT;
+  INSERT INTO t2(id, a, b) SELECT id, a, b FROM t;
+  DROP TABLE t;
+  ALTER TABLE t2 RENAME TO t;
+  SELECT dolt_commit('-Am', 'main');
+  SELECT dolt_checkout('feat');
+  UPDATE t SET a = 'notanint', b = 5 WHERE id = 1;
+  SELECT dolt_commit('-Am', 'feat');
+  SELECT dolt_checkout('main');
+}
+execsql BEGIN
+do_test merge-strict-generated-virtual-violation-merge {
+  set r [catchsql {SELECT dolt_merge('feat')}]
+  list [lindex $r 0] [string match {*constraint violations*} [lindex $r 1]]
+} {1 1}
+do_execsql_test merge-strict-generated-virtual-violation-cv {
+  SELECT violation_type, id, violation_info FROM dolt_constraint_violations_t;
+  SELECT id, a, b, s FROM t;
+} {
+  {strict type} 1 {{"Columns": ["v"]}}
+  1 notanint 5 6
+}
+do_test merge-strict-generated-virtual-restored {
+  lindex [catchsql {INSERT INTO t(id, a, b) VALUES(2, 'bad', 1)}] 0
+} {1}
+do_execsql_test merge-strict-generated-virtual-repair {
+  UPDATE t SET a = 20 WHERE id = 1;
+  SELECT dolt_verify_constraints('--all');
+  SELECT count(*) FROM dolt_constraint_violations;
+  SELECT id, a, b, v, s FROM t;
+  PRAGMA integrity_check;
+} {0 0 1 20 5 20 6 ok}
+execsql COMMIT
+
 finish_test

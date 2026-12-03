@@ -111,6 +111,77 @@ int catalogTableSchemaMatches(
   return prollyHashCompare(&pA->schemaHash, &pC->schemaHash)==0;
 }
 
+typedef struct SavedTableFlags SavedTableFlags;
+struct SavedTableFlags {
+  const char *zDb;
+  const char *zTable;
+  u32 savedStrict;
+  int nCol;
+  u8 aSmall[32];
+  u8 *aNotNull;
+};
+
+static int saveAndClearTableFlags(
+  sqlite3 *db,
+  const char *zDb,
+  const char *zTable,
+  Table *pSkip,
+  SavedTableFlags *pOut
+){
+  Table *pTab;
+  int i;
+
+  memset(pOut, 0, sizeof(*pOut));
+  if( !zTable ) return SQLITE_OK;
+  pTab = sqlite3FindTable(db, zTable, zDb);
+  if( !pTab || pTab==pSkip ) return SQLITE_OK;
+
+  pOut->zDb = zDb;
+  pOut->zTable = zTable;
+  pOut->savedStrict = pTab->tabFlags & TF_Strict;
+  if( pTab->aCol && pTab->nCol>0 ){
+    if( pTab->nCol<=(int)sizeof(pOut->aSmall) ){
+      pOut->aNotNull = pOut->aSmall;
+    }else{
+      pOut->aNotNull = sqlite3_malloc64((u64)pTab->nCol);
+      if( !pOut->aNotNull ){
+        pOut->zTable = 0;
+        pOut->savedStrict = 0;
+        return SQLITE_NOMEM;
+      }
+    }
+    pOut->nCol = pTab->nCol;
+    for(i=0; i<pTab->nCol; i++){
+      pOut->aNotNull[i] = (u8)pTab->aCol[i].notNull;
+      pTab->aCol[i].notNull = 0;
+    }
+  }
+  if( pOut->savedStrict ) pTab->tabFlags &= ~TF_Strict;
+  return SQLITE_OK;
+}
+
+static void restoreTableFlags(sqlite3 *db, SavedTableFlags *pSaved){
+  if( pSaved->zTable ){
+    Table *pTab = sqlite3FindTable(db, pSaved->zTable, pSaved->zDb);
+    if( pTab ){
+      if( pSaved->savedStrict ) pTab->tabFlags |= pSaved->savedStrict;
+      if( pSaved->aNotNull && pTab->aCol && pTab->nCol==pSaved->nCol ){
+        int i;
+        for(i=0; i<pSaved->nCol; i++){
+          pTab->aCol[i].notNull = pSaved->aNotNull[i];
+        }
+      }
+    }
+  }
+  if( pSaved->aNotNull && pSaved->aNotNull!=pSaved->aSmall ){
+    sqlite3_free(pSaved->aNotNull);
+  }
+  pSaved->aNotNull = 0;
+  pSaved->nCol = 0;
+  pSaved->savedStrict = 0;
+  pSaved->zTable = 0;
+}
+
 int mergeConstraintPrepareNoStrict(
   sqlite3 *db,
   const char *zTable1,
@@ -122,28 +193,25 @@ int mergeConstraintPrepareNoStrict(
 ){
   const char *zDb2 = zSchema2 ? zSchema2 : "main";
   Table *pTab1 = zTable1 ? sqlite3FindTable(db, zTable1, "main") : 0;
-  Table *pTab2 = zTable2 ? sqlite3FindTable(db, zTable2, zDb2) : 0;
-  u32 saved1 = pTab1 ? (pTab1->tabFlags & TF_Strict) : 0;
-  u32 saved2 = (pTab2 && pTab2!=pTab1) ? (pTab2->tabFlags & TF_Strict) : 0;
+  SavedTableFlags saved1, saved2;
   int rc;
 
-  if( saved1 ) pTab1->tabFlags &= ~TF_Strict;
-  if( saved2 ) pTab2->tabFlags &= ~TF_Strict;
-  if( !zSql ){
-    rc = SQLITE_NOMEM;
-  }else if( bStoredSql ){
-    rc = doltlitePrepareStoredSql(db, zSql, ppStmt);
-  }else{
-    rc = sqlite3_prepare_v2(db, zSql, -1, ppStmt, 0);
+  memset(&saved1, 0, sizeof(saved1));
+  memset(&saved2, 0, sizeof(saved2));
+  if( !zSql ) return SQLITE_NOMEM;
+  rc = saveAndClearTableFlags(db, "main", zTable1, 0, &saved1);
+  if( rc==SQLITE_OK ){
+    rc = saveAndClearTableFlags(db, zDb2, zTable2, pTab1, &saved2);
   }
-  if( saved1 ){
-    pTab1 = sqlite3FindTable(db, zTable1, "main");
-    if( pTab1 ) pTab1->tabFlags |= saved1;
+  if( rc==SQLITE_OK ){
+    if( bStoredSql ){
+      rc = doltlitePrepareStoredSql(db, zSql, ppStmt);
+    }else{
+      rc = sqlite3_prepare_v2(db, zSql, -1, ppStmt, 0);
+    }
   }
-  if( saved2 ){
-    pTab2 = sqlite3FindTable(db, zTable2, zDb2);
-    if( pTab2 ) pTab2->tabFlags |= saved2;
-  }
+  restoreTableFlags(db, &saved2);
+  restoreTableFlags(db, &saved1);
   return rc;
 }
 
@@ -1008,6 +1076,22 @@ int mergeParentKeysKept(
   return rc==SQLITE_DONE || rc==SQLITE_ROW ? SQLITE_OK : rc;
 }
 
+static void appendColumnFlagViolationPred(
+  sqlite3_str *pStr,
+  const char *zCol,
+  const char *zExtra
+){
+  if( !zExtra ){
+    sqlite3_str_appendf(pStr, "typeof(\"%w\")='null'", zCol);
+  }else if( strcmp(zExtra, "real")==0 ){
+    sqlite3_str_appendf(pStr, "typeof(\"%w\") NOT IN ('null','real','integer')",
+                        zCol);
+  }else{
+    sqlite3_str_appendf(pStr, "typeof(\"%w\") NOT IN ('null','%s')",
+                        zCol, zExtra);
+  }
+}
+
 int scanMergeColumnFlagViolations(
   sqlite3 *db,
   const char *zTable,
@@ -1056,23 +1140,15 @@ int scanMergeColumnFlagViolations(
                       hasRowid ? zRowid : pkInfo.zPkCols);
   sqlite3_free(zRowid);
   for(i=0; i<nCols; i++){
-    if( azExtra ){
-      sqlite3_str_appendf(pStr, ", typeof(\"%w\") NOT IN ('null','%s')",
-                          azCols[i], azExtra[i]);
-    }else{
-      sqlite3_str_appendf(pStr, ", typeof(\"%w\")='null'", azCols[i]);
-    }
+    sqlite3_str_appendall(pStr, ", ");
+    appendColumnFlagViolationPred(pStr, azCols[i], azExtra ? azExtra[i] : 0);
   }
   sqlite3_str_appendf(pStr, " FROM main.\"%w\" NOT INDEXED WHERE ", zTable);
   if( rows.bUsable ) sqlite3_str_appendf(pStr, "%s AND ", rows.zKeyPred);
   sqlite3_str_appendall(pStr, "(0");
   for(i=0; i<nCols; i++){
-    if( azExtra ){
-      sqlite3_str_appendf(pStr, " OR typeof(\"%w\") NOT IN ('null','%s')",
-                          azCols[i], azExtra[i]);
-    }else{
-      sqlite3_str_appendf(pStr, " OR typeof(\"%w\")='null'", azCols[i]);
-    }
+    sqlite3_str_appendall(pStr, " OR ");
+    appendColumnFlagViolationPred(pStr, azCols[i], azExtra ? azExtra[i] : 0);
   }
   sqlite3_str_appendall(pStr, ")");
   zQuery = sqlite3_str_finish(pStr);
