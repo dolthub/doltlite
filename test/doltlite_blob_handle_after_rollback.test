@@ -84,4 +84,60 @@ do_test row-written-by-sql {
        [db eval {SELECT id, length(b) FROM t ORDER BY id}]
 } {1 SQLITE_ABORT {} {1 50 2 100}}
 
+# Regression test for #6316: when ROLLBACK TO shrinks a blob column while a
+# handle is open, blobReadWrite must re-validate (iOffset+n) <= p->nByte after
+# blobSeekToRowForAccess so reads never spill into adjacent columns.
+do_test rollback-to-shrink-bounds {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB, after_col TEXT);
+    INSERT INTO t VALUES(1, '1234', 'KEEPME');
+    BEGIN;
+    SAVEPOINT sp;
+    UPDATE t SET b = '1234567890' WHERE id = 1;
+  }
+  sqlite3_blob_open db main t b 1 0 ::B
+  set sz_before [sqlite3_blob_bytes $::B]
+  db eval {ROLLBACK TO sp}
+  set rd_oob [list [catch {sqlite3_blob_read $::B 0 10} msg] $msg]
+  set sz_after [sqlite3_blob_bytes $::B]
+  set rd_ok [sqlite3_blob_read $::B 0 4]
+  set cl [sqlite3_blob_close $::B]
+  db eval {RELEASE sp; COMMIT}
+  list $sz_before $rd_oob $sz_after $rd_ok $cl \
+       [db eval {SELECT CAST(b AS TEXT), after_col FROM t WHERE id=1}] \
+       [db eval {PRAGMA integrity_check}]
+} {10 {1 SQLITE_ERROR} 4 1234 {} {1234 KEEPME} ok}
+
+# Regression test for #6316: non-SQLITE_ERROR fault codes (e.g. SQLITE_NOMEM)
+# from blobSeekToRowForAccess must be preserved rather than coerced to
+# SQLITE_ABORT.
+do_test reseek-preserves-nomem {
+  reset_db
+  db eval {
+    CREATE TABLE t(k TEXT PRIMARY KEY, b BLOB);
+    INSERT INTO t VALUES('k1', zeroblob(8192));
+  }
+  set rid [db one {SELECT rowid FROM t}]
+  set saw_nomem 0
+  set saw_abort 0
+  for {set i 1} {$i <= 20} {incr i} {
+    sqlite3_blob_open db main t b $rid 1 ::B
+    # First write saves the cursor so the next read takes the reseek path.
+    sqlite3_blob_write $::B 0 AAAA 4
+    sqlite3_memdebug_fail $i -repeat 0
+    set rc [catch {sqlite3_blob_read $::B 0 4} msg]
+    sqlite3_memdebug_fail -1
+    sqlite3_blob_close $::B
+    if {$rc} {
+      if {$msg eq "SQLITE_NOMEM"} {
+        incr saw_nomem
+      } elseif {$msg eq "SQLITE_ABORT"} {
+        incr saw_abort
+      }
+    }
+  }
+  list [expr {$saw_nomem > 0}] $saw_abort
+} {1 0}
+
 finish_test

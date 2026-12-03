@@ -355,6 +355,7 @@ int sqlite3_blob_open(
         addrSeek = sqlite3VdbeAddOp3(v, OP_NotExists, 0, 0, 1);
         sqlite3VdbeChangeP5(v, OPFLAG_SQLROWID);
         sqlite3VdbeAddOp3(v, OP_Column, 0, iStore, 3);
+        sqlite3VdbeChangeP5(v, OPFLAG_NO_SORTKEY|OPFLAG_TYPEOFARG);
         sqlite3VdbeAddOp2(v, OP_ResultRow, 1, 0);
         addrMiss = sqlite3VdbeAddOp0(v, OP_Halt);
         if( db->mallocFailed==0 ){
@@ -575,17 +576,28 @@ static int blobReadWrite(
     ** stays open holding the error, so closing the handle rolls back what
     ** ran since instead of committing it. */
     v->rc = rc;
-  }else if( iReseek!=0
-         && (iReseek<0 || blobSeekToRowForAccess(p)!=SQLITE_OK) ){
-    /* doltlite: a blob write re-inserts the row, which saves every cursor
-    ** on the table (stock incrblob cursors never move). Re-seek to rebuild
-    ** the cursor's merge view. A negative answer means a SQL write hit this
-    ** row and the handle is invalidated, matching stock semantics. */
+  }else if( iReseek<0 ){
+    /* doltlite: a SQL write hit this row and the handle is invalidated,
+    ** matching stock semantics. */
     if( p->pStmt ){
       sqlite3_finalize(p->pStmt);
       p->pStmt = 0;
     }
     rc = SQLITE_ABORT;
+  }else if( iReseek>0 && (rc = blobSeekToRowForAccess(p))!=SQLITE_OK ){
+    /* doltlite: a blob write or ROLLBACK TO saved the cursor and re-seeking
+    ** failed. A missing row or changed column type (SQLITE_ERROR) invalidates
+    ** the handle with SQLITE_ABORT; preserve real fault codes (NOMEM/IOERR/
+    ** CORRUPT). */
+    if( p->pStmt ){
+      sqlite3_finalize(p->pStmt);
+      p->pStmt = 0;
+    }
+    if( rc==SQLITE_ERROR ) rc = SQLITE_ABORT;
+  }else if( iReseek>0 && ((sqlite3_int64)iOffset+n)>p->nByte ){
+    /* doltlite: re-seeking refreshed p->nByte (e.g. ROLLBACK TO shrunk the
+    ** blob); re-validate bounds before reading or writing. */
+    rc = SQLITE_ERROR;
 #endif
   }else{
     /* Call either BtreeData() or BtreePutData(). If SQLITE_ABORT is
@@ -621,16 +633,31 @@ static int blobReadWrite(
       if( sqlite3BtreeCursorIsValidNN(p->pCsr) ){
         sqlite3_int64 iKey;
 #ifdef DOLTLITE_PROLLY
+        int iTabCol = p->iCol;
         /* A clustered-key cursor has no integer key, and the hook reports
-        ** such a table by its primary key. */
-        iKey = HasRowid(p->pTab) ? sqlite3BtreeIntegerKey(p->pCsr) : 0;
+        ** such a table by its primary key. Map storage slot p->iCol back to
+        ** the table column index for sqlite3_preupdate_blobwrite(). */
+        if( !HasRowid(p->pTab) ){
+          Index *pPk = sqlite3PrimaryKeyIndex(p->pTab);
+          iKey = 0;
+          if( pPk && p->iCol<pPk->nColumn ){
+            iTabCol = pPk->aiColumn[p->iCol];
+          }
+        }else{
+          iKey = sqlite3BtreeIntegerKey(p->pCsr);
+        }
 #else
         iKey = sqlite3BtreeIntegerKey(p->pCsr);
 #endif
         assert( v->apCsr[0]!=0 );
         assert( v->apCsr[0]->eCurType==CURTYPE_BTREE );
         sqlite3VdbePreUpdateHook(
-            v, v->apCsr[0], SQLITE_DELETE, p->zDb, p->pTab, iKey, -1, p->iCol
+            v, v->apCsr[0], SQLITE_DELETE, p->zDb, p->pTab, iKey, -1,
+#ifdef DOLTLITE_PROLLY
+            iTabCol
+#else
+            p->iCol
+#endif
         );
       }
     }

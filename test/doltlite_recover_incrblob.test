@@ -133,4 +133,44 @@ do_test 3.2 {
        [db eval {PRAGMA integrity_check}]
 } {4142434405060708 4142434445464748 {4142434445464748 null} ok}
 
+# Issue #6317: sqlite3_blob_open on sortkey-only clustered-PK rows must bypass
+# OP_Column's sortkey shortcut so aType[] and aOffset[] are populated from the
+# reconstructed SQLite record header.
+do_test 4.1 {
+  reset_db
+  db eval {
+    CREATE TABLE sk_only(k TEXT PRIMARY KEY);
+    INSERT INTO sk_only VALUES('hello world'), ('second row');
+  }
+  set r1 [db one {SELECT rowid FROM sk_only WHERE k='hello world'}]
+  set r2 [db one {SELECT rowid FROM sk_only WHERE k='second row'}]
+  sqlite3_blob_open db main sk_only k $r1 0 B
+  set n1 [sqlite3_blob_bytes $B]
+  set d1 [sqlite3_blob_read $B 0 $n1]
+  sqlite3_blob_close $B
+  set fd [db incrblob -readonly sk_only k $r1]
+  set c1 [read $fd]
+  sqlite3_blob_reopen $fd $r2
+  set c2 [read $fd]
+  close $fd
+  list $n1 $d1 $c1 $c2
+} {11 {hello world} {hello world} {second row}}
+
+do_test 4.2 {
+  db eval {
+    CREATE TABLE sk_comp(a TEXT, b BLOB, PRIMARY KEY(a, b));
+    INSERT INTO sk_comp VALUES('alpha', X'DEADBEEFCAFE');
+  }
+  set r [db one {SELECT rowid FROM sk_comp}]
+  sqlite3_blob_open db main sk_comp a $r 0 Ba
+  set na [sqlite3_blob_bytes $Ba]
+  set da [sqlite3_blob_read $Ba 0 $na]
+  sqlite3_blob_close $Ba
+  sqlite3_blob_open db main sk_comp b $r 0 Bb
+  set nb [sqlite3_blob_bytes $Bb]
+  binary scan [sqlite3_blob_read $Bb 0 $nb] H* hb
+  sqlite3_blob_close $Bb
+  list $na $da $nb $hb
+} {5 alpha 6 deadbeefcafe}
+
 finish_test

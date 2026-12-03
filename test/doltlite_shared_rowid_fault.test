@@ -47,4 +47,35 @@ do_faultsim_test shared-rowid-rename-oom -faults oom-transient -prep {
   if {$actual != 51} {error "expected rowid 51, got $actual"}
 }
 
+# Regression test for #6322: OP_Rowid must propagate cursor fault codes from
+# sqlite3BtreeSqlRowid rather than silently returning rowid 0.
+reset_db
+execsql {
+  CREATE TABLE pk_rowid(k TEXT PRIMARY KEY, v TEXT);
+  CREATE INDEX pk_rowid_v ON pk_rowid(v);
+  INSERT INTO pk_rowid VALUES('alpha', 'one'), ('beta', 'two'), ('gamma', 'three');
+}
+set expected_rowids [execsql {SELECT rowid FROM pk_rowid ORDER BY k}]
+faultsim_save_and_close
+do_faultsim_test shared-rowid-op-rowid-oom -faults oom-transient -prep {
+  faultsim_restore_and_reopen
+  db eval {SELECT count(*) FROM pk_rowid}
+} -body {
+  list [db eval {SELECT rowid FROM pk_rowid ORDER BY k}] \
+       [db eval {SELECT rowid FROM pk_rowid WHERE v='two'}]
+} -test {
+  if {$testrc==0} {
+    set got_all [lindex $testresult 0]
+    set got_two [lindex $testresult 1]
+    if {$got_all ne $::expected_rowids} {
+      error "expected rowids $::expected_rowids, got $got_all"
+    }
+    if {$got_two ne [list [lindex $::expected_rowids 1]]} {
+      error "expected deferred rowid [lindex $::expected_rowids 1], got $got_two"
+    }
+  } else {
+    faultsim_test_result {0 {}}
+  }
+}
+
 finish_test
