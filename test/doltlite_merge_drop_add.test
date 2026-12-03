@@ -204,4 +204,145 @@ foreach {tag col_def extra_sql expect_err} {
   }
 }
 
+# ---------------------------------------------------------------------------
+# Issue #6190: omitted trailing column with non-NULL DEFAULT in drop-vs-edit
+# pre-detection (mergeRowEditsColumn).
+# ---------------------------------------------------------------------------
+foreach {layout pk_def suffix id1 id2} {
+  rowid         {id INTEGER PRIMARY KEY} {}              1    2
+  without_rowid {id TEXT PRIMARY KEY}    {WITHOUT ROWID} 'k1' 'k2'
+} {
+  foreach {dtype col_def same_expr diff_expr} {
+    int   {b INT DEFAULT 42}       42      99
+    zero  {b INT DEFAULT 0}        0       1
+    real  {b REAL DEFAULT 3.5}     3.5     7.25
+    r_int {b REAL DEFAULT 42}      42.0    99.0
+    text  {b TEXT DEFAULT 'hello'} 'hello' 'world'
+    empty {b TEXT DEFAULT ''}      ''      'x'
+    blob  {b BLOB DEFAULT X'abcd'} X'abcd' X'1234'
+  } {
+    foreach {case_tag update_sql expect_err expect_c1} [list \
+      edit-other     "UPDATE t SET c=99 WHERE id=$id1"              0 99 \
+      edit-b-null    "UPDATE t SET b=NULL WHERE id=$id1"            1 10 \
+      edit-b-diff    "UPDATE t SET b=$diff_expr WHERE id=$id1"      1 10 \
+      edit-b-same    "UPDATE t SET b=$same_expr, c=88 WHERE id=$id1" 0 88 \
+    ] {
+      foreach schema_side {main feature} {
+        reset_db
+        execsql "CREATE TABLE t($pk_def, c INT) $suffix"
+        execsql "INSERT INTO t VALUES($id1, 10), ($id2, 20)"
+        execsql "ALTER TABLE t ADD COLUMN $col_def"
+        execsql {
+          SELECT dolt_commit('-Am', 'base');
+          SELECT dolt_branch('feature');
+        }
+        execsql "SELECT dolt_checkout('$schema_side')"
+        execsql {
+          ALTER TABLE t DROP COLUMN b;
+          SELECT dolt_commit('-Am', 'drop b');
+        }
+        set edit_side [expr {$schema_side eq "main" ? "feature" : "main"}]
+        execsql "SELECT dolt_checkout('$edit_side')"
+        execsql $update_sql
+        execsql {
+          SELECT dolt_commit('-Am', 'edit');
+          SELECT dolt_checkout('main');
+        }
+        do_test merge-6190-$layout-$dtype-$case_tag-$schema_side {
+          set res [catchsql {SELECT dolt_merge('feature')}]
+          if {$expect_err} {
+            list [lindex $res 0] \
+                [string match "*column 'b' of table 't' was dropped*" [lindex $res 1]]
+          } else {
+            list [lindex $res 0] [string length [lindex $res 1]] \
+                [execsql {SELECT count(*) FROM pragma_table_info('t') WHERE name='b'}] \
+                [execsql {SELECT c FROM t ORDER BY id}] \
+                [execsql {PRAGMA integrity_check}]
+          }
+        } [expr {$expect_err ? {1 1} : [list 0 40 0 [list $expect_c1 20] ok]}]
+      }
+    }
+  }
+}
+
+# Issue #6190 with concurrent schema edit on the edit side (exercises editDef)
+foreach {case_tag update_sql expect_err} {
+  edit-other  {UPDATE t SET c=99 WHERE id=1}    0
+  edit-b-null {UPDATE t SET b=NULL WHERE id=1}  1
+} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c INT);
+    INSERT INTO t VALUES(1, 10), (2, 20);
+    ALTER TABLE t ADD COLUMN b INT DEFAULT 42;
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('feature');
+    ALTER TABLE t DROP COLUMN b;
+    SELECT dolt_commit('-Am', 'drop b');
+    SELECT dolt_checkout('feature');
+    ALTER TABLE t ADD COLUMN d INT DEFAULT 7;
+  }
+  execsql $update_sql
+  execsql {
+    SELECT dolt_commit('-Am', 'add d and edit');
+    SELECT dolt_checkout('main');
+  }
+  do_test merge-6190-concurrent-add-$case_tag {
+    set res [catchsql {SELECT dolt_merge('feature')}]
+    if {$expect_err} {
+      list [lindex $res 0] \
+          [string match "*column 'b' of table 't' was dropped*" [lindex $res 1]]
+    } else {
+      list [lindex $res 0] [string length [lindex $res 1]] \
+          [execsql {SELECT id, c, d FROM t ORDER BY id}] \
+          [execsql {PRAGMA integrity_check}]
+    }
+  } [expr {$expect_err ? {1 1} : {0 40 {1 99 7 2 20 7} ok}}]
+}
+
+# Issue #6190 with VIRTUAL and STORED generated columns before omitted DEFAULT col
+foreach {case_tag update_sql expect_err} {
+  edit-other  {UPDATE t SET c=25 WHERE id=1}    0
+  edit-b-null {UPDATE t SET b=NULL WHERE id=1}  1
+} {
+  foreach schema_side {main feature} {
+    reset_db
+    execsql {
+      CREATE TABLE t(
+        id INTEGER PRIMARY KEY,
+        c INT,
+        v INT GENERATED ALWAYS AS (c*2) VIRTUAL,
+        s INT GENERATED ALWAYS AS (c+1) STORED
+      );
+      INSERT INTO t(id, c) VALUES(1, 10), (2, 20);
+      ALTER TABLE t ADD COLUMN b INT DEFAULT 42;
+      SELECT dolt_commit('-Am', 'base');
+      SELECT dolt_branch('feature');
+    }
+    execsql "SELECT dolt_checkout('$schema_side')"
+    execsql {
+      ALTER TABLE t DROP COLUMN b;
+      SELECT dolt_commit('-Am', 'drop b');
+    }
+    set edit_side [expr {$schema_side eq "main" ? "feature" : "main"}]
+    execsql "SELECT dolt_checkout('$edit_side')"
+    execsql $update_sql
+    execsql {
+      SELECT dolt_commit('-Am', 'edit');
+      SELECT dolt_checkout('main');
+    }
+    do_test merge-6190-generated-$case_tag-$schema_side {
+      set res [catchsql {SELECT dolt_merge('feature')}]
+      if {$expect_err} {
+        list [lindex $res 0] \
+            [string match "*column 'b' of table 't' was dropped*" [lindex $res 1]]
+      } else {
+        list [lindex $res 0] [string length [lindex $res 1]] \
+            [execsql {SELECT id, c, v, s FROM t ORDER BY id}] \
+            [execsql {PRAGMA integrity_check}]
+      }
+    } [expr {$expect_err ? {1 1} : {0 40 {1 25 50 26 2 20 40 21} ok}}]
+  }
+}
+
 finish_test

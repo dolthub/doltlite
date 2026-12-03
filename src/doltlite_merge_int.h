@@ -225,6 +225,25 @@ int mergeSchemaReusesColumnSlots(
 
 int mergePass1CheckRenameReusingColumnName(MergePass1Ctx *c);
 
+typedef struct RecField RecField;
+struct RecField { u64 st; int off; int len; };
+
+typedef struct MergeDefaultFields MergeDefaultFields;
+struct MergeDefaultFields {
+  u8 *pRec;
+  int nRec;
+  RecField *aFields;
+  int nFields;
+};
+
+int mergeDefaultRecordInitFromColInfo(
+  const DoltliteColInfo *ci, u8 **ppRec, int *pnRec
+);
+int mergeDefaultFieldsInitFromColInfo(
+  const DoltliteColInfo *ci, MergeDefaultFields *pOut
+);
+void mergeDefaultFieldsFree(MergeDefaultFields *p);
+
 int mergeRowEditsColumn(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -233,6 +252,8 @@ int mergeRowEditsColumn(
   u8 otherFlags,
   int iAncField,
   int iOtherField,
+  const MergeDefaultFields *pAncDef,
+  const MergeDefaultFields *pOtherDef,
   int bNonNullOnly,
   int *pbEdited
 );
