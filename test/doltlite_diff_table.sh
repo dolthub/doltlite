@@ -504,7 +504,7 @@ UPDATE t SET a=11 WHERE pk=1;" | $DOLTLITE "$DBGWV" > /dev/null 2>&1
 
 run_test "gencol_virtual_workspace" \
   "SELECT to_a||','||ifnull(to_s,'~')||','||from_a||','||ifnull(from_s,'~') FROM dolt_workspace_t WHERE diff_type='modified';" \
-  "11,~,10,~" "$DBGWV"
+  "11,13,10,12" "$DBGWV"
 
 # Rebuilding a STORED expression changes the stored value, so the diff is data.
 DBGE=/tmp/test_dt_gencol_expr_$$.db; rm -f "$DBGE"
