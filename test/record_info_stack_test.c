@@ -352,21 +352,25 @@ static void test_schema_loader_wide_record_no_leak(void){
     memAfter = sqlite3_memory_used();
     check("schema_entry_wide_error_no_leak", memAfter==memBefore);
 
-    /* Serialize a valid catalog, then point master.root at corruptMasterRoot. */
+    /* Serialize a valid 1-entry catalog, then point master.root at
+    ** corruptMasterRoot directly via its catalog entry slot. */
     memset(&master, 0, sizeof(master));
     master.iTable = 1;
-    master.root = validMasterRoot;
     master.flags = PROLLY_NODE_INTKEY;
     memset(&catHash, 0, sizeof(catHash));
     rc = doltliteSerializeCatalogEntries(db, &master, 1, &pCatData, &nCatData);
     if( rc==SQLITE_OK ){
+      int nCatTables = 0;
+      const u8 *pEntries = 0;
       int patched = 0;
-      for(i=0; i+PROLLY_HASH_SIZE<=nCatData; i++){
-        if( memcmp(pCatData + i, validMasterRoot.data, PROLLY_HASH_SIZE)==0 ){
-          memcpy(pCatData + i, corruptMasterRoot.data, PROLLY_HASH_SIZE);
-          patched = 1;
-          break;
-        }
+      if( catalogParseHeaderEx(pCatData, nCatData, 0, &nCatTables, &pEntries)
+       && nCatTables==1
+       && (int)(pEntries - pCatData) + 5 + PROLLY_HASH_SIZE <= nCatData
+       && pEntries[0]==1 && pEntries[1]==0 && pEntries[2]==0 && pEntries[3]==0
+       && pEntries[4]==PROLLY_NODE_INTKEY ){
+        memcpy(pCatData + (pEntries - pCatData) + 5,
+               corruptMasterRoot.data, PROLLY_HASH_SIZE);
+        patched = 1;
       }
       rc = patched ? chunkStorePut(cs, pCatData, nCatData, &catHash)
                    : SQLITE_ERROR;

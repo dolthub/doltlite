@@ -510,6 +510,15 @@ int flushPendingForTable(
   pMap = (ProllyMutMap*)pTE->pPending;
   if( prollyMutMapIsEmpty(pMap) ) return SQLITE_OK;
 
+  {
+    BtCursor *p;
+    for(p=pBt->pCursor; p; p=p->pNext){
+      if( p->pBtree==pBtree && p->pgnoRoot==pTE->iTable && p->isPinned ){
+        return SQLITE_CONSTRAINT_PINNED;
+      }
+    }
+  }
+
   pFlushMap = pMap;
   rc = snapshotPendingForFlush(pBtree, pTE->iTable,
                                (ProllyMutMap**)&pTE->pPending,
@@ -714,18 +723,18 @@ static const char *tableNumberNameIn(
 ){
   HashElem *k;
   int i;
+  if( pSchema ){
+    for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
+      Table *pTab = (Table*)sqliteHashData(k);
+      if( pTab && pTab->tnum>0 && pTab->tnum==(Pgno)iTable ){
+        return pTab->zName;
+      }
+    }
+  }
   if( pBtree && pBtree->cat.a ){
     for(i=0; i<pBtree->cat.n; i++){
       if( pBtree->cat.a[i].iTable==iTable && pBtree->cat.a[i].zName ){
         return pBtree->cat.a[i].zName;
-      }
-    }
-  }
-  if( pSchema ){
-    for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
-      Table *pTab = (Table*)sqliteHashData(k);
-      if( pTab && pTab->tnum==(Pgno)iTable ){
-        return pTab->zName;
       }
     }
   }
@@ -928,6 +937,7 @@ static int prollyTableFieldAbsentIsNull(void *pCtx, int iField){
 
 static int cursorCanonicalRowWrite(BtCursor *pCur){
   u32 mask = DBFLAG_InternalDml | DBFLAG_CanonicalInternalDml;
+  if( pCur->curFlags & BTCF_Incrblob ) return 0;
   return (pCur->pBtree->db->mDbFlags & mask) != DBFLAG_InternalDml;
 }
 
@@ -1625,11 +1635,16 @@ int flushIfNeeded(BtCursor *pCur){
   {
     BtCursor *p;
     for(p = pCur->pBt->pCursor; p; p = p->pNext){
+      if( p->pBtree==pCur->pBtree && p->pgnoRoot==pCur->pgnoRoot
+       && p->isPinned ){
+        return SQLITE_CONSTRAINT_PINNED;
+      }
+    }
+    for(p = pCur->pBt->pCursor; p; p = p->pNext){
       if( p->pBtree==pCur->pBtree
        && p!=pCur
        && p->pgnoRoot==pCur->pgnoRoot ){
-        if( !p->isPinned
-         && (p->eState==CURSOR_VALID || p->eState==CURSOR_SKIPNEXT) ){
+        if( p->eState==CURSOR_VALID || p->eState==CURSOR_SKIPNEXT ){
           rc = saveCursorPosition(p);
           if( rc!=SQLITE_OK ) return rc;
         } else if( p->eState!=CURSOR_REQUIRESEEK
@@ -1642,8 +1657,7 @@ int flushIfNeeded(BtCursor *pCur){
   }
 
   /* Save this cursor too; callback-driven COMMIT can keep it live. */
-  if( !pCur->isPinned
-   && (pCur->eState==CURSOR_VALID || pCur->eState==CURSOR_SKIPNEXT) ){
+  if( pCur->eState==CURSOR_VALID || pCur->eState==CURSOR_SKIPNEXT ){
     rc = saveCursorPosition(pCur);
     if( rc!=SQLITE_OK ) return rc;
   }
@@ -1679,6 +1693,7 @@ int flushScanDeletes(BtCursor *pCur){
    || pMap->nScanSkip<(u64)pMap->nEntries*2 ) return SQLITE_OK;
   /* A read must leave a positioned sibling alone: the VDBE compares against
   ** it and holds its payload without restoring it first. */
+  if( pCur->isPinned ) return SQLITE_OK;
   for(p=pCur->pBt->pCursor; p; p=p->pNext){
     if( p!=pCur && p->pBtree==pCur->pBtree && p->pgnoRoot==pCur->pgnoRoot
      && (p->isPinned || p->eState==CURSOR_VALID
@@ -2564,11 +2579,17 @@ int doltliteApplyRawRowMutations(
   if( rc==SQLITE_OK ) rc = ensureStatementSavepointsCaptured(pBtree);
   if( rc!=SQLITE_OK ) return rc;
 
-  for(i=0; i<pBtree->cat.n; i++){
-    if( pBtree->cat.a[i].zName
-     && sqlite3_stricmp(pBtree->cat.a[i].zName, zTable)==0 ){
-      pTE = &pBtree->cat.a[i];
-      break;
+  pTab = sqlite3FindTable(db, zTable, "main");
+  if( pTab && pTab->tnum>1 ){
+    pTE = findTable(pBtree, pTab->tnum);
+  }
+  if( !pTE && !pTab && !DbHasProperty(db, 0, DB_SchemaLoaded) ){
+    for(i=0; i<pBtree->cat.n; i++){
+      if( pBtree->cat.a[i].zName
+       && sqlite3_stricmp(pBtree->cat.a[i].zName, zTable)==0 ){
+        pTE = &pBtree->cat.a[i];
+        break;
+      }
     }
   }
   if( !pTE ) return SQLITE_NOTFOUND;
@@ -2577,7 +2598,6 @@ int doltliteApplyRawRowMutations(
   if( rc==SQLITE_OK ) rc = flushPendingForTable(pBtree, pBt, pTE, 0);
   if( rc!=SQLITE_OK ) return rc;
 
-  pTab = sqlite3FindTable(db, zTable, "main");
   for(pIdx=pTab ? pTab->pIndex : 0; pIdx; pIdx=pIdx->pNext) nIdx++;
   if( nIdx>0 ){
     aIdx = sqlite3_malloc64(sizeof(RawRowIndex)*(u64)nIdx);

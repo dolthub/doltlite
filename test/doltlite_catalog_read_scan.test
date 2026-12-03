@@ -40,4 +40,56 @@ do_test same-hash {
        [db eval {SELECT a FROM t ORDER BY a; PRAGMA integrity_check}]
 } {1 1 {1 3 9 12 ok}}
 
+# Issue #6299: UPDATE OR REPLACE with BEFORE DELETE trigger invoking
+# dolt_add('-A') while iDataCur is pinned (OP_CursorLock).
+do_test pinned-cursor-6299-update-or-replace-trigger {
+  reset_db
+  db function do_stage_all {db eval {SELECT dolt_add('-A')}}
+  db eval {
+    PRAGMA recursive_triggers=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v TEXT);
+    INSERT INTO t VALUES(1, 10, 'one'), (2, 20, 'two');
+    CREATE TABLE log(x TEXT);
+    SELECT dolt_commit('-Am', 'init');
+    CREATE TRIGGER tr BEFORE DELETE ON t BEGIN
+      INSERT INTO log VALUES('del:' || OLD.id);
+      SELECT do_stage_all();
+    END;
+    UPDATE OR REPLACE t SET u=20, v='replaced' WHERE id=1;
+  }
+  list [db eval {SELECT id, u, v FROM t ORDER BY id}] \
+       [db eval {SELECT x FROM log}] \
+       [db eval {PRAGMA integrity_check}]
+} {{1 20 replaced} del:2 ok}
+
+# Issue #6308: Direct sqlite_master write via PRAGMA writable_schema=ON
+# sets bMasterRootChangedTxn without bSchemaChangedTxn; full catalog
+# serialization must run so updated schemaHash is persisted.
+do_test writable-schema-6308-persists-schema-hash {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 10);
+    SELECT dolt_commit('-Am', 'init');
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_master
+       SET sql='CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, extra TEXT)'
+     WHERE name='t';
+    PRAGMA writable_schema=OFF;
+  }
+  db close
+  sqlite3 db test.db
+  set res [list \
+    [db eval {SELECT table_name, status FROM dolt_status}] \
+    [db eval {SELECT sql FROM sqlite_master WHERE name='t'}] \
+    [db eval {SELECT length(dolt_commit('-Am', 'schema edit'))}] \
+    [db eval {SELECT count(*) FROM dolt_status}] \
+    [db eval {PRAGMA integrity_check}]]
+  db close
+  sqlite3 db test.db
+  lappend res [db eval {SELECT count(*) FROM dolt_status}] \
+              [db eval {PRAGMA integrity_check}]
+  set res
+} {{t modified} {{CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, extra TEXT)}} 40 0 ok 0 ok}
+
 finish_test

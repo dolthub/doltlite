@@ -90,4 +90,47 @@ do_ioerr_test 2 -count 20 -cksum 1 -sqlprep {
   unset -nocomplain ::blob
 }
 
+# Issue #6300: sqlite3_blob_write must skip record canonicalization
+# (trimTrailingAbsentNulls) so open blob handles keep valid column offsets.
+do_test 3.1 {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB);
+    INSERT INTO t VALUES(1, X'0102030405060708');
+    ALTER TABLE t ADD COLUMN b INT DEFAULT NULL;
+    UPDATE t SET b = NULL WHERE id = 1;
+  }
+  sqlite3_blob_open db main t data 1 1 B
+  sqlite3_blob_write $B 0 ABCD
+  binary scan [sqlite3_blob_read $B 0 8] H* h1
+  sqlite3_blob_write $B 4 EFGH
+  binary scan [sqlite3_blob_read $B 0 8] H* h2
+  sqlite3_blob_close $B
+  list $h1 $h2 [db eval {SELECT hex(data), typeof(b) FROM t}] \
+       [db eval {PRAGMA integrity_check}]
+} {4142434405060708 4142434445464748 {4142434445464748 null} ok}
+
+do_test 3.2 {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB, b INT DEFAULT 42);
+    INSERT INTO t VALUES(1, X'0102030405060708', NULL);
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_master
+       SET sql='CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB, b INT DEFAULT NULL)'
+     WHERE name='t';
+    PRAGMA writable_schema=OFF;
+  }
+  db close
+  sqlite3 db test.db
+  sqlite3_blob_open db main t data 1 1 B
+  sqlite3_blob_write $B 0 ABCD
+  binary scan [sqlite3_blob_read $B 0 8] H* h1
+  sqlite3_blob_write $B 4 EFGH
+  binary scan [sqlite3_blob_read $B 0 8] H* h2
+  sqlite3_blob_close $B
+  list $h1 $h2 [db eval {SELECT hex(data), typeof(b) FROM t}] \
+       [db eval {PRAGMA integrity_check}]
+} {4142434405060708 4142434445464748 {4142434445464748 null} ok}
+
 finish_test

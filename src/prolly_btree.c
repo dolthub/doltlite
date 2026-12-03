@@ -2186,6 +2186,9 @@ int prollyBtreeCreateTable(Btree *p, Pgno *piTable, int flags){
     if( rc!=SQLITE_OK ) return rc;
   }
 
+  if( p->cat.iNextTable < 2 || p->cat.iNextTable == (Pgno)0xffffffff ){
+    return SQLITE_FULL;
+  }
   iTable = p->cat.iNextTable;
   p->cat.iNextTable++;
 

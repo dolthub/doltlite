@@ -513,4 +513,57 @@ do_execsql_test vtab-6004-drop-with-shadow-ignore {
   PRAGMA integrity_check;
 } {ok}
 
+#-----------------------------------------------------------------------
+# Issue #6297: Case-mismatched dolt_add on dropped vtab / regular table
+#-----------------------------------------------------------------------
+
+reset_db
+execsql {
+  CREATE TABLE keep(id INTEGER PRIMARY KEY);
+  INSERT INTO keep VALUES(1);
+  CREATE VIRTUAL TABLE v USING fts5(body);
+  INSERT INTO v VALUES('hello');
+  SELECT dolt_commit('-Am', 'init v');
+  DROP TABLE v;
+}
+
+do_execsql_test vtab-6297-case-mismatch-drop-vtab {
+  SELECT dolt_add('V');
+  SELECT length(dolt_commit('-m', 'drop v via uppercase V'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-6297-case-mismatch-drop-vtab-verify {
+  SELECT name FROM sqlite_master WHERE name LIKE 'v%' OR name LIKE 'V%';
+  PRAGMA integrity_check;
+} {ok}
+
+reset_db
+execsql {
+  CREATE TABLE foo(id INTEGER PRIMARY KEY);
+  INSERT INTO foo VALUES(1);
+  SELECT dolt_commit('-Am', 'init foo');
+  DROP TABLE foo;
+  CREATE TABLE bar(id INTEGER PRIMARY KEY);
+  INSERT INTO bar VALUES(2);
+}
+
+do_execsql_test vtab-6297-case-mismatch-drop-foo-add-bar {
+  SELECT dolt_add('FOO', 'bar');
+  SELECT length(dolt_commit('-m', 'drop FOO add bar'));
+} {0 40}
+
+execsql {SELECT dolt_reset('--hard')}
+db close
+sqlite3 db test.db
+
+do_execsql_test vtab-6297-case-mismatch-drop-foo-add-bar-verify {
+  SELECT name FROM sqlite_master ORDER BY name;
+  SELECT id FROM bar;
+  PRAGMA integrity_check;
+} {bar 2 ok}
+
 finish_test
