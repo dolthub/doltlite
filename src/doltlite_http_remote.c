@@ -286,8 +286,14 @@ char *doltliteHttpFormatHostHeader(const char *zHost, int port, int useTls){
   return sqlite3_mprintf(needsBrackets ? "[%s]:%d" : "%s:%d", zHost, port);
 }
 
+static int httpRequestInterrupted(void *pArg){
+  return doltliteRemoteInterrupted(&((HttpRemote*)pArg)->base);
+}
+
 #ifdef DOLTLITE_HAVE_AUTH
-#define httpConnOpen(H,P,T,M) doltliteConnOpenTimeout((H),(P),(T),(M))
+#define httpConnOpen(P,M) doltliteConnOpenTimeout( \
+    (P)->zHost,(P)->port,(P)->useTls,(M), \
+    (P)->base.db ? httpRequestInterrupted : 0,(P))
 #define httpConnWriteAll(C,B,N) doltliteConnWriteAll((C),(B),(N))
 #define httpConnRead(C,B,N) doltliteConnRead((C),(B),(N))
 #define httpConnSetTimeout(C,M,I) doltliteConnSetIdleTimeout((C),(M),(I))
@@ -297,6 +303,7 @@ char *doltliteHttpFormatHostHeader(const char *zHost, int port, int useTls){
 #else
 struct HttpConn {
   int fd;
+  HttpRemote *remote;
   i64 deadlineMs;
   int timeoutMs;
   int timedOut;
@@ -304,26 +311,28 @@ struct HttpConn {
 
 static int httpConnApplyDeadline(HttpConn *pConn){
   i64 remaining = pConn->deadlineMs - doltliteMonotonicMs();
+  if( httpRequestInterrupted(pConn->remote) ) return 1;
   if( remaining<=0 ){ pConn->timedOut = 1; return 1; }
+  if( pConn->remote->base.db ) return 0;
   if( remaining>0x7fffffff ) remaining = 0x7fffffff;
   return doltliteSocketSetTimeout(pConn->fd, (int)remaining);
 }
 
-static HttpConn *httpConnOpen(
-  const char *zHost,
-  int port,
-  int useTls,
-  int timeoutMs
-){
+static HttpConn *httpConnOpen(HttpRemote *remote, int timeoutMs){
   char zPort[16];
   i64 deadlineMs = doltliteMonotonicMs() + timeoutMs;
   int fd;
   HttpConn *pConn;
 
-  if( useTls ) return 0;
-  sqlite3_snprintf(sizeof(zPort), zPort, "%d", port);
-  fd = doltliteTcpConnect(zHost, zPort, timeoutMs);
+  if( remote->useTls ) return 0;
+  sqlite3_snprintf(sizeof(zPort), zPort, "%d", remote->port);
+  fd = doltliteTcpConnect(remote->zHost, zPort, timeoutMs,
+      remote->base.db ? httpRequestInterrupted : 0, remote);
   if( fd<0 ) return 0;
+  if( remote->base.db && doltliteSocketSetBlocking(fd, 0)!=0 ){
+    doltliteCloseSocket(fd);
+    return 0;
+  }
 #if !defined(_WIN32) && defined(SO_NOSIGPIPE)
   {
     int one = 1;
@@ -338,6 +347,7 @@ static HttpConn *httpConnOpen(
   }
   memset(pConn, 0, sizeof(*pConn));
   pConn->fd = fd;
+  pConn->remote = remote;
   pConn->deadlineMs = deadlineMs;
   if( httpConnApplyDeadline(pConn)!=0 ){
     doltliteCloseSocket(fd);
@@ -363,6 +373,17 @@ static int httpSocketInterrupted(void){
 #endif
 }
 
+static int httpConnWait(HttpConn *pConn, short events){
+  doltlite_pollfd pfd;
+  int rc;
+  pfd.fd = pConn->fd;
+  pfd.events = events;
+  rc = doltlitePollUntil(&pfd, pConn->deadlineMs,
+                          httpRequestInterrupted, pConn->remote);
+  if( rc==0 ) pConn->timedOut = 1;
+  return rc<=0;
+}
+
 static int httpConnWriteAll(HttpConn *pConn, const void *pBuf, int nBuf){
   const char *z = (const char*)pBuf;
   int nSent = 0;
@@ -375,6 +396,10 @@ static int httpConnWriteAll(HttpConn *pConn, const void *pBuf, int nBuf){
     if( httpConnApplyDeadline(pConn)!=0 ) return 1;
     n = send(pConn->fd, z+nSent, nBuf-nSent, flags);
     if( n<0 && httpSocketInterrupted() ) continue;
+    if( n<0 && pConn->remote->base.db && doltliteSocketWouldBlock(pConn->fd) ){
+      if( httpConnWait(pConn, POLLOUT) ) return 1;
+      continue;
+    }
     if( n<=0 ){
       pConn->timedOut = n<0 && doltliteSocketTimedOut();
       return 1;
@@ -391,6 +416,10 @@ static int httpConnRead(HttpConn *pConn, void *pBuf, int nBuf){
     if( httpConnApplyDeadline(pConn)!=0 ) return -1;
     n = recv(pConn->fd, (char*)pBuf, nBuf, 0);
     if( n<0 && httpSocketInterrupted() ) continue;
+    if( n<0 && pConn->remote->base.db && doltliteSocketWouldBlock(pConn->fd) ){
+      if( httpConnWait(pConn, POLLIN) ) return -1;
+      continue;
+    }
     if( n>0 && pConn->timeoutMs ) pConn->deadlineMs = doltliteMonotonicMs() + pConn->timeoutMs;
     else if( n<0 ) pConn->timedOut = doltliteSocketTimedOut();
     return n;
@@ -1245,6 +1274,7 @@ static int httpRequest(
   *ppResp = 0;
   *pnResp = 0;
   httpClearLastError(p);
+  if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
   status = httpPrepareAuth(p, zMethod, zPath);
   if( status!=SQLITE_OK ) return status;
 
@@ -1315,6 +1345,10 @@ static int httpConnectionLost(HttpRemote *p, int *pTransportError, const char *p
   *pTransportError = remaining>0;
   p->retryDeadlineMs = doltliteMonotonicMs() + remaining;
   httpDisconnect(p);
+  if( httpRequestInterrupted(p) ){
+    *pTransportError = 0;
+    return SQLITE_INTERRUPT;
+  }
   if( !remaining ) return httpTimeout(p, phase);
   httpSetLastError(p, "connection to remote lost");
   return SQLITE_ERROR;
@@ -1367,6 +1401,7 @@ static int httpRequestOnce(
   *pTransportError = 0;
   if( pReusedConn ) *pReusedConn = 0;
   if( pReceivedBytes ) *pReceivedBytes = 0;
+  if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
   if( !timeoutMs ){
     httpDisconnect(p);
     return httpTimeout(p, "request");
@@ -1379,8 +1414,9 @@ static int httpRequestOnce(
     reusedConn = 1;
   }else{
     connectStart = doltliteMonotonicMs();
-    p->pConn = httpConnOpen(p->zHost, p->port, p->useTls, timeoutMs);
+    p->pConn = httpConnOpen(p, timeoutMs);
     if( !p->pConn ){
+      if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
       httpSetLastError(p, doltliteMonotonicMs()-connectStart>=timeoutMs
           ? "connection to remote timed out" : "could not connect to remote");
       return SQLITE_ERROR;
@@ -1500,6 +1536,7 @@ static int httpRequest(
   *pStatus = 0;
   *ppResp = 0;
   *pnResp = 0;
+  if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
   rc = httpPrepareAuth(p, zMethod, zPath);
   if( rc!=SQLITE_OK ) return rc;
   rc = httpRequestOnce(p, zMethod, zPath, pBody, nBody,
@@ -1873,7 +1910,7 @@ static int httpSetRefsIf(
   return SQLITE_OK;
 }
 
-static int httpSendPendingRefs(HttpRemote *p){
+static int httpSendPendingRefs(HttpRemote *p, int bPublish){
   size_t nBranchLen;
   int nBranch;
   int nHashPart;
@@ -1921,6 +1958,12 @@ static int httpSendPendingRefs(HttpRemote *p){
       pResp = 0;
       nResp = 0;
       status = 0;
+      if( httpRequestInterrupted(p) ){
+        rc = SQLITE_INTERRUPT;
+        break;
+      }
+      /* A lost reply cannot tell us whether the server published the refs. */
+      if( bPublish ) doltliteRemoteInstalled(&p->base);
       rc = httpRequest(p, "PUT", zPath, pReq, nReq, &status, &pResp, &nResp);
       if( rc==SQLITE_OK && status!=200 && status!=204 ){
         rc = httpMapError(p, status, pResp, nResp);
@@ -1944,7 +1987,7 @@ static int httpCheckRefsIf(
   HttpRemote *p = (HttpRemote*)pRemote;
   int rc = httpSetRefsIf(pRemote, pExpectedRefsHash, zBranch, bForce,
                          pData, nData);
-  if( rc==SQLITE_OK ) rc = httpSendPendingRefs(p);
+  if( rc==SQLITE_OK ) rc = httpSendPendingRefs(p, 0);
   sqlite3_free(p->pPendingRefs);
   p->pPendingRefs = 0;
   p->nPendingRefs = 0;
@@ -1965,7 +2008,7 @@ static int httpCommit(DoltliteRemote *pRemote){
   rc = httpFlushUploadBatch(p);
   if( rc!=SQLITE_OK ) return rc;
 
-  rc = httpSendPendingRefs(p);
+  rc = httpSendPendingRefs(p, 1);
   if( rc!=SQLITE_OK ) return rc;
 
   {

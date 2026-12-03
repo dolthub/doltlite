@@ -13,10 +13,12 @@ DoltliteConn *doltliteConnOpenTimeout(
   const char *host,
   int port,
   int useTls,
-  int timeoutMs
+  int timeoutMs,
+  int (*xCancel)(void*),
+  void *pCancelArg
 );
 static inline DoltliteConn *doltliteConnOpen(const char *host, int port, int useTls){
-  return doltliteConnOpenTimeout(host, port, useTls, 0);
+  return doltliteConnOpenTimeout(host, port, useTls, 0, 0, 0);
 }
 
 #ifndef DOLTLITE_AUTH_CLIENT_ONLY

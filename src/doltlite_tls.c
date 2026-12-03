@@ -26,6 +26,8 @@ struct DoltliteConn {
   long long deadlineMs;
   int idleTimeoutMs;
   int timedOut;
+  int (*xCancel)(void*);
+  void *pCancelArg;
   mbedtls_net_context net;
 
   mbedtls_ssl_context ssl;
@@ -56,9 +58,11 @@ static void configureSocket(int fd) {
 
 static int connApplyDeadline(DoltliteConn *c) {
   long long remaining;
+  if (c->xCancel && c->xCancel(c->pCancelArg)) return 1;
   if (c->deadlineMs == 0) return 0;
   remaining = c->deadlineMs - doltliteMonotonicMs();
   if (remaining <= 0) { c->timedOut = 1; return 1; }
+  if (c->xCancel) return 0;
   if (remaining > 0x7fffffff) remaining = 0x7fffffff;
   return doltliteSocketSetTimeout(c->net.fd, (int)remaining);
 }
@@ -70,6 +74,17 @@ static int connIoResult(DoltliteConn *c, int n) {
     c->timedOut = 1;
   }
   return n;
+}
+
+static int connWait(DoltliteConn *c, short events) {
+  doltlite_pollfd pfd;
+  int rc;
+  if (!c->xCancel || c->deadlineMs == 0) return 0;
+  pfd.fd = c->net.fd;
+  pfd.events = events;
+  rc = doltlitePollUntil(&pfd, c->deadlineMs, c->xCancel, c->pCancelArg);
+  if (rc == 0) c->timedOut = 1;
+  return rc <= 0;
 }
 
 static int connSend(void *pCtx, const unsigned char *pBuf, size_t nBuf) {
@@ -104,7 +119,7 @@ static int connSend(void *pCtx, const unsigned char *pBuf, size_t nBuf) {
         pfd.fd = c->net.fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
-        prc = doltlitePollUntil(&pfd, c->deadlineMs);
+        prc = doltlitePollUntil(&pfd, c->deadlineMs, c->xCancel, c->pCancelArg);
         if (prc == 0) {
           c->timedOut = 1;
           return MBEDTLS_ERR_SSL_TIMEOUT;
@@ -125,7 +140,10 @@ static int connSend(void *pCtx, const unsigned char *pBuf, size_t nBuf) {
   n = (int)send(c->net.fd, pBuf, nBuf, flags);
 #endif
   if (n < 0) {
-    if (doltliteSocketWouldBlock(c->net.fd)) return MBEDTLS_ERR_SSL_WANT_WRITE;
+    if (doltliteSocketWouldBlock(c->net.fd)) {
+      return connWait(c, POLLOUT) ? MBEDTLS_ERR_NET_SEND_FAILED
+                                 : MBEDTLS_ERR_SSL_WANT_WRITE;
+    }
     connIoResult(c, n);
     return MBEDTLS_ERR_NET_SEND_FAILED;
   }
@@ -140,9 +158,12 @@ static int connRecv(void *pCtx, unsigned char *pBuf, size_t nBuf) {
   n = mbedtls_net_recv(&c->net, pBuf, nBuf);
 #ifdef _WIN32
   if (n == MBEDTLS_ERR_NET_RECV_FAILED && WSAGetLastError() == WSAEINTR) {
-    return MBEDTLS_ERR_SSL_WANT_READ;
+    n = MBEDTLS_ERR_SSL_WANT_READ;
   }
 #endif
+  if (n == MBEDTLS_ERR_SSL_WANT_READ && connWait(c, POLLIN)) {
+    return MBEDTLS_ERR_NET_RECV_FAILED;
+  }
   if (n > 0) connIoResult(c, n);
   else if (n < 0 && n != MBEDTLS_ERR_SSL_WANT_READ) connIoResult(c, n);
   return n;
@@ -196,7 +217,9 @@ DoltliteConn *doltliteConnOpenTimeout(
   const char *host,
   int port,
   int useTls,
-  int timeoutMs
+  int timeoutMs,
+  int (*xCancel)(void*),
+  void *pCancelArg
 ) {
   DoltliteConn *c = (DoltliteConn *)sqlite3_malloc((int)sizeof(*c));
   char portstr[16];
@@ -206,14 +229,17 @@ DoltliteConn *doltliteConnOpenTimeout(
   memset(c, 0, sizeof(*c));
   c->useTls = useTls;
   c->ownsConf = 1;
+  c->xCancel = xCancel;
+  c->pCancelArg = pCancelArg;
   if (timeoutMs > 0) {
     c->deadlineMs = doltliteMonotonicMs() + timeoutMs;
   }
   mbedtls_net_init(&c->net);
 
   snprintf(portstr, sizeof(portstr), "%d", port);
-  c->net.fd = doltliteTcpConnect(host, portstr, timeoutMs);
+  c->net.fd = doltliteTcpConnect(host, portstr, timeoutMs, xCancel, pCancelArg);
   if (c->net.fd < 0) goto fail_net;
+  if (xCancel && doltliteSocketSetBlocking(c->net.fd, 0) != 0) goto fail_net;
   configureSocket(c->net.fd);
   if (connApplyDeadline(c) != 0) goto fail_net;
   if (!useTls) {
@@ -361,7 +387,7 @@ int doltliteConnIsStale(DoltliteConn *c) {
       return 1;
     }
     r = connReadOnce(c, &b, 1);
-    restoreRc = doltliteSocketSetBlocking(c->net.fd, 1);
+    restoreRc = c->xCancel ? 0 : doltliteSocketSetBlocking(c->net.fd, 1);
     c->deadlineMs = savedDeadline;
     c->idleTimeoutMs = savedIdle;
     c->timedOut = savedTimedOut;
