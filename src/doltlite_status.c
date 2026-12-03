@@ -988,7 +988,8 @@ static int statusLoadLiveTableSql(
 static int statusSchemaHashMatchesRename(
   const ProllyHash *pOldSchemaHash,
   const char *zCurrentSql,
-  const char *zOldName
+  const char *zOldName,
+  int *pMatch
 ){
   static const char *azFmt[] = {
     "CREATE TABLE %w%s",
@@ -996,25 +997,60 @@ static int statusSchemaHashMatchesRename(
     "CREATE TABLE `%w`%s",
     "CREATE TABLE [%w]%s"
   };
+  char *zCanon;
+  char *zNorm;
   const char *zParen;
   int i;
 
-  if( !pOldSchemaHash || !zCurrentSql || !zOldName ) return 0;
+  *pMatch = 0;
+  if( !pOldSchemaHash || !zCurrentSql || !zOldName ) return SQLITE_OK;
+
+  zCanon = doltliteCanonicalizeSchemaSql(zCurrentSql, zOldName);
+  if( !zCanon ) return SQLITE_NOMEM;
+  {
+    ProllyHash h;
+    prollyHashCompute(zCanon, (int)strlen(zCanon), &h);
+    sqlite3_free(zCanon);
+    if( prollyHashCompare(&h, pOldSchemaHash)==0 ){
+      *pMatch = 1;
+      return SQLITE_OK;
+    }
+  }
+
+  /* Also handle DDL with comments or extra whitespace between CREATE and TABLE
+  ** by normalizing first so doltliteCanonicalizeSchemaSql rewrites the name. */
+  zNorm = doltliteCanonicalizeSchemaSql(zCurrentSql, 0);
+  if( !zNorm ) return SQLITE_NOMEM;
+  zCanon = doltliteCanonicalizeSchemaSql(zNorm, zOldName);
+  sqlite3_free(zNorm);
+  if( !zCanon ) return SQLITE_NOMEM;
+  {
+    ProllyHash h;
+    prollyHashCompute(zCanon, (int)strlen(zCanon), &h);
+    sqlite3_free(zCanon);
+    if( prollyHashCompare(&h, pOldSchemaHash)==0 ){
+      *pMatch = 1;
+      return SQLITE_OK;
+    }
+  }
+
   zParen = strchr(zCurrentSql, '(');
-  if( !zParen ) return 0;
+  if( !zParen ) return SQLITE_OK;
 
   for(i=0; i<(int)(sizeof(azFmt)/sizeof(azFmt[0])); i++){
     char *zCandidate = sqlite3_mprintf(azFmt[i], zOldName, zParen);
-    if( zCandidate ){
+    if( !zCandidate ) return SQLITE_NOMEM;
+    {
       ProllyHash h;
       prollyHashCompute(zCandidate, (int)strlen(zCandidate), &h);
       sqlite3_free(zCandidate);
       if( prollyHashCompare(&h, pOldSchemaHash)==0 ){
-        return 1;
+        *pMatch = 1;
+        return SQLITE_OK;
       }
     }
   }
-  return 0;
+  return SQLITE_OK;
 }
 
 static int statusRootsMatchRename(
@@ -1128,8 +1164,9 @@ static int isRenamePairContent(
   rc = statusCatalogTableSql(db, pToIdx, pB->zName, &foundSql, &zSql);
   if( rc!=SQLITE_OK ) goto content_done;
   if( foundSql && zSql ){
-    schemaAgrees =
-        statusSchemaHashMatchesRename(&pA->schemaHash, zSql, pA->zName);
+    rc = statusSchemaHashMatchesRename(&pA->schemaHash, zSql, pA->zName,
+                                       &schemaAgrees);
+    if( rc!=SQLITE_OK ) goto content_done;
     goto content_check;
   }
   sqlite3_free(zSql);
@@ -1140,16 +1177,18 @@ static int isRenamePairContent(
   rc = statusLoadLiveTableSql(db, pB->zName, &foundSql, &zSql);
   if( rc!=SQLITE_OK ) goto content_done;
   if( foundSql && zSql ){
-    schemaAgrees =
-        statusSchemaHashMatchesRename(&pA->schemaHash, zSql, pA->zName);
+    rc = statusSchemaHashMatchesRename(&pA->schemaHash, zSql, pA->zName,
+                                       &schemaAgrees);
+    if( rc!=SQLITE_OK ) goto content_done;
   }else{
     sqlite3_free(zSql);
     zSql = 0;
     rc = statusLoadLiveTableSql(db, pA->zName, &foundSql, &zSql);
     if( rc!=SQLITE_OK ) goto content_done;
     if( foundSql && zSql ){
-      schemaAgrees =
-          statusSchemaHashMatchesRename(&pB->schemaHash, zSql, pB->zName);
+      rc = statusSchemaHashMatchesRename(&pB->schemaHash, zSql, pB->zName,
+                                         &schemaAgrees);
+      if( rc!=SQLITE_OK ) goto content_done;
     }
   }
 content_check:
@@ -1424,6 +1463,26 @@ static int compareCatalogs(
                                 aFrom, nFrom, aTo, nTo,
                                 &aFrom[i], &aTo[jMate]) ){
         jMate = -1;
+      }
+      if( jMate>=0 ){
+        int k;
+        for(k=0; k<nFrom; k++){
+          int isPair = 0;
+          if( k==i || fromHandled[k] || aFrom[k].iTable<=1 || !aFrom[k].zName ){
+            continue;
+          }
+          if( doltliteFindShadowOwner(db, aFromVtab, nFromVtab, aFrom[k].zName) ){
+            continue;
+          }
+          if( statusCatalogFindName(&toIdx, aFrom[k].zName) ) continue;
+          rc = isRenamePairContent(
+              db, &fromIdx, &toIdx, &aFrom[k], &aTo[jMate], &isPair);
+          if( rc!=SQLITE_OK ) goto compare_done;
+          if( isPair ){
+            jMate = -1;
+            break;
+          }
+        }
       }
       if( jMate>=0 ){
         char *zCompound = sqlite3_mprintf("%s -> %s",

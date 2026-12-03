@@ -394,6 +394,7 @@ static int wsOpenNextIter(WorkspaceCursor *c, WorkspaceVtab *pVtab){
     return SQLITE_OK;
   }
   while( c->phase<2 ){
+    if( c->phase==1 && c->stagedOnly==1 ) break;
     if( c->phase==0 ){
       pFromRoot = &c->headRoot;
       pToRoot = &c->stagedRoot;
@@ -421,6 +422,55 @@ static int wsOpenNextIter(WorkspaceCursor *c, WorkspaceVtab *pVtab){
   return SQLITE_OK;
 }
 
+static int wsChangeIsRealDiff(
+  WorkspaceCursor *c,
+  int staged,
+  const ProllyDiffChange *pChange,
+  int *pIsReal
+){
+  WorkspaceVtab *pVtab = (WorkspaceVtab*)c->base.pVtab;
+  WorkspaceRows *pRows = c->pRows;
+  const u8 *pOld = pChange->pOldVal;
+  int nOld = pChange->nOldVal;
+  const u8 *pNew = pChange->pNewVal;
+  int nNew = pChange->nNewVal;
+  u8 *pOldBuf = 0;
+  u8 *pNewBuf = 0;
+  int equal = 0;
+  int rc = SQLITE_OK;
+
+  *pIsReal = 1;
+  if( pChange->type!=PROLLY_DIFF_MODIFY ) return SQLITE_OK;
+  if( nOld==0 ){
+    const DoltliteSideCols *pFromSide = staged
+        ? &pRows->headSide : &pRows->stagedSide;
+    rc = pFromSide->valid
+      ? doltliteRecordFromClusteredKeyCols(pVtab->db, &pFromSide->ci,
+            pChange->pKey, pChange->nKey, &pOldBuf, &nOld)
+      : doltliteRecordFromClusteredKey(pVtab->db, pVtab->zTableName,
+            pChange->pKey, pChange->nKey, &pOldBuf, &nOld);
+    if( rc!=SQLITE_OK ) goto real_done;
+    if( pOldBuf ) pOld = pOldBuf;
+  }
+  if( nNew==0 ){
+    const DoltliteSideCols *pToSide = staged
+        ? &pRows->stagedSide : &pRows->workingSide;
+    rc = pToSide->valid
+      ? doltliteRecordFromClusteredKeyCols(pVtab->db, &pToSide->ci,
+            pChange->pKey, pChange->nKey, &pNewBuf, &nNew)
+      : doltliteRecordFromClusteredKey(pVtab->db, pVtab->zTableName,
+            pChange->pKey, pChange->nKey, &pNewBuf, &nNew);
+    if( rc!=SQLITE_OK ) goto real_done;
+    if( pNewBuf ) pNew = pNewBuf;
+  }
+  rc = prollyValuesEqual(pOld, nOld, pNew, nNew, &equal);
+  if( rc==SQLITE_OK ) *pIsReal = !equal;
+real_done:
+  sqlite3_free(pOldBuf);
+  sqlite3_free(pNewBuf);
+  return rc;
+}
+
 static int wsLoadNextRow(WorkspaceCursor *c, WorkspaceVtab *pVtab){
   ProllyDiffChange *pChange = 0;
   int rc;
@@ -435,15 +485,20 @@ static int wsLoadNextRow(WorkspaceCursor *c, WorkspaceVtab *pVtab){
     if( rc==SQLITE_ROW && pChange ){
       /* A filtered scan still numbers rows as the full scan does.
       ** A modify whose two display records are the same row is not one. */
-      int arc;
-      c->nextId++;
       if( c->stagedOnly<0 || c->stagedOnly==c->iterStaged ){
-        arc = wsAppendRow(c, c->nextId, c->iterStaged, c->iterFlags, pChange);
+        int arc = wsAppendRow(c, c->nextId + 1, c->iterStaged,
+                              c->iterFlags, pChange);
         if( arc==SQLITE_DONE ){
-          c->nextId--;
           continue;
         }
-        return arc;
+        if( arc!=SQLITE_OK ) return arc;
+        c->nextId++;
+        return SQLITE_OK;
+      }else{
+        int isReal = 1;
+        int rcReal = wsChangeIsRealDiff(c, c->iterStaged, pChange, &isReal);
+        if( rcReal!=SQLITE_OK ) return rcReal;
+        if( isReal ) c->nextId++;
       }
       continue;
     }
@@ -575,18 +630,19 @@ static int wsResultColumn(WorkspaceVtab *p, WorkspaceRows *pRows,
   }else if( col>=3 && col<3+nCols ){
     const DoltliteSideCols *pSide = r->staged
         ? &pRows->stagedSide : &pRows->workingSide;
-    doltliteResultSideCol(ctx, pSide,
-                          &p->cols, r->pNewVal, r->nNewVal,
-                          r->intKey, r->keyIsIntKey, col-3,
-                          doltliteHistoricalColAffinity(pSide, &p->cols, col-3));
+    doltliteResultHistoricalCol(ctx, pSide,
+                                &p->cols, r->pNewVal, r->nNewVal,
+                                r->intKey, r->keyIsIntKey, col-3,
+                                doltliteHistoricalColAffinity(pSide, &p->cols,
+                                                              col-3));
   }else if( col>=3+nCols && col<3+2*nCols ){
     const DoltliteSideCols *pSide = r->staged
         ? &pRows->headSide : &pRows->stagedSide;
-    doltliteResultSideCol(ctx, pSide,
-                          &p->cols, r->pOldVal, r->nOldVal,
-                          r->intKey, r->keyIsIntKey, col-3-nCols,
-                          doltliteHistoricalColAffinity(pSide, &p->cols,
-                                                        col-3-nCols));
+    doltliteResultHistoricalCol(ctx, pSide,
+                                &p->cols, r->pOldVal, r->nOldVal,
+                                r->intKey, r->keyIsIntKey, col-3-nCols,
+                                doltliteHistoricalColAffinity(pSide, &p->cols,
+                                                              col-3-nCols));
   }else{
     sqlite3_result_null(ctx);
   }
@@ -1223,16 +1279,272 @@ apply_done:
   return rc;
 }
 
+static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab);
+
+typedef struct WsFkViolation WsFkViolation;
+struct WsFkViolation {
+  char *zKey;
+  i64 n;
+};
+
+typedef struct WsFkSnapshot WsFkSnapshot;
+struct WsFkSnapshot {
+  WsFkViolation *aImm;
+  int nImm;
+  int nImmAlloc;
+  i64 nImmTotal;
+  i64 nDefTotal;
+  i64 nDefImmTotal;
+};
+
+static void wsFkSnapshotFree(WsFkSnapshot *pSnap){
+  int i;
+  if( !pSnap ) return;
+  for(i=0; i<pSnap->nImm; i++){
+    sqlite3_free(pSnap->aImm[i].zKey);
+  }
+  sqlite3_free(pSnap->aImm);
+  memset(pSnap, 0, sizeof(*pSnap));
+}
+
+static int wsFkSnapshotAddImm(WsFkSnapshot *pSnap, char *zKey){
+  int i;
+  if( !zKey ) return SQLITE_NOMEM;
+  for(i=0; i<pSnap->nImm; i++){
+    if( strcmp(pSnap->aImm[i].zKey, zKey)==0 ){
+      pSnap->aImm[i].n++;
+      sqlite3_free(zKey);
+      return SQLITE_OK;
+    }
+  }
+  if( pSnap->nImm>=pSnap->nImmAlloc ){
+    int nNew = pSnap->nImmAlloc ? pSnap->nImmAlloc*2 : 8;
+    WsFkViolation *aNew = sqlite3_realloc64(
+        pSnap->aImm, sizeof(*aNew)*(sqlite3_uint64)nNew);
+    if( !aNew ){
+      sqlite3_free(zKey);
+      return SQLITE_NOMEM;
+    }
+    pSnap->aImm = aNew;
+    pSnap->nImmAlloc = nNew;
+  }
+  pSnap->aImm[pSnap->nImm].zKey = zKey;
+  pSnap->aImm[pSnap->nImm].n = 1;
+  pSnap->nImm++;
+  return SQLITE_OK;
+}
+
+static int wsFkAppendCheckTable(Table ***pap, int *pn, Table *pTab){
+  Table **aNew;
+  int i;
+  for(i=0; i<*pn; i++){
+    if( (*pap)[i]==pTab ) return SQLITE_OK;
+  }
+  aNew = sqlite3_realloc64(*pap, sizeof(*aNew)*(sqlite3_uint64)(*pn + 1));
+  if( !aNew ) return SQLITE_NOMEM;
+  *pap = aNew;
+  (*pap)[(*pn)++] = pTab;
+  return SQLITE_OK;
+}
+
+static int wsFkSnapshotCollect(
+  sqlite3 *db,
+  Table *pTab,
+  int bStopOnImm,
+  WsFkSnapshot *pSnap,
+  char **pzErr
+){
+  Table **apTables = 0;
+  int nTables = 0;
+  FKey *pFk;
+  DoltliteAuthShield shield;
+  int i, rc = SQLITE_OK;
+
+  memset(pSnap, 0, sizeof(*pSnap));
+  if( pTab->u.tab.pFKey ){
+    rc = wsFkAppendCheckTable(&apTables, &nTables, pTab);
+  }
+  for(pFk=sqlite3FkReferences(pTab); rc==SQLITE_OK && pFk; pFk=pFk->pNextTo){
+    if( pFk->pFrom && IsOrdinaryTable(pFk->pFrom) ){
+      rc = wsFkAppendCheckTable(&apTables, &nTables, pFk->pFrom);
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(apTables);
+    return rc;
+  }
+
+  doltliteAuthShieldEnter(db, &shield);
+  for(i=0; rc==SQLITE_OK && i<nTables; i++){
+    Table *pChild = apTables[i];
+    sqlite3_stmt *pStmt = 0;
+    char *zPragma = sqlite3_mprintf(
+        "PRAGMA main.foreign_key_check(\"%w\")", pChild->zName);
+    if( !zPragma ){
+      rc = SQLITE_NOMEM;
+      break;
+    }
+    rc = sqlite3_prepare_v2(db, zPragma, -1, &pStmt, 0);
+    sqlite3_free(zPragma);
+    if( rc!=SQLITE_OK ){
+      if( pzErr ){
+        sqlite3_free(*pzErr);
+        *pzErr = sqlite3_mprintf("%s", sqlite3_errmsg(db));
+        if( !*pzErr ) rc = SQLITE_NOMEM;
+      }
+      break;
+    }
+    while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+      i64 fkid = sqlite3_column_int64(pStmt, 3);
+      i64 idx;
+      for(idx=0, pFk=pChild->u.tab.pFKey; pFk && idx<fkid;
+          idx++, pFk=pFk->pNextFrom){}
+      if( !pFk ) continue;
+      if( pChild!=pTab
+       && (!pFk->zTo || sqlite3_stricmp(pFk->zTo, pTab->zName)!=0) ){
+        continue;
+      }
+      if( pFk->isDeferred ){
+        pSnap->nDefTotal++;
+      }else if( (db->flags & SQLITE_DeferFKs)!=0 ){
+        pSnap->nDefImmTotal++;
+      }else{
+        char *zKey;
+        pSnap->nImmTotal++;
+        if( bStopOnImm ){
+          rc = SQLITE_DONE;
+          break;
+        }
+        if( sqlite3_column_type(pStmt, 1)!=SQLITE_NULL ){
+          zKey = sqlite3_mprintf("%s\x1fr%lld\x1f%lld",
+              pChild->zName, sqlite3_column_int64(pStmt, 1), fkid);
+        }else{
+          zKey = sqlite3_mprintf("%s\x1fn\x1f%lld", pChild->zName, fkid);
+        }
+        rc = wsFkSnapshotAddImm(pSnap, zKey);
+        if( rc!=SQLITE_OK ) break;
+      }
+    }
+    sqlite3_finalize(pStmt);
+    if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+    else if( rc==SQLITE_ROW ) rc = SQLITE_ERROR;
+    if( rc==SQLITE_OK && bStopOnImm && pSnap->nImmTotal>0 ) break;
+  }
+  doltliteAuthShieldLeave(&shield);
+  sqlite3_free(apTables);
+  if( rc!=SQLITE_OK ) wsFkSnapshotFree(pSnap);
+  return rc;
+}
+
+static int wsFkImmediateAdded(
+  const WsFkSnapshot *pBefore,
+  const WsFkSnapshot *pAfter
+){
+  int i, j;
+  if( pBefore->nImmTotal==0 ) return pAfter->nImmTotal>0;
+  for(i=0; i<pAfter->nImm; i++){
+    i64 nPrior = 0;
+    for(j=0; j<pBefore->nImm; j++){
+      if( strcmp(pAfter->aImm[i].zKey, pBefore->aImm[j].zKey)==0 ){
+        nPrior = pBefore->aImm[j].n;
+        break;
+      }
+    }
+    if( pAfter->aImm[i].n > nPrior ) return 1;
+  }
+  return 0;
+}
+
+static int wsFkUpdateMayTouchParentKey(Table *pTab, const FKey *pFk){
+  if( HasRowid(pTab) && pTab->iPKey>=0 && pFk->nCol==1 ){
+    const char *zCol = pFk->aCol[0].zCol;
+    if( !zCol || sqlite3_stricmp(zCol, pTab->aCol[pTab->iPKey].zCnName)==0 ){
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void wsBatchSqlFkActionFlags(
+  Table *pTab,
+  WorkspaceVtab *p,
+  WorkspaceChange *aChange,
+  int nChange,
+  int *pbSqlDelete,
+  int *pbSqlUpdate
+){
+  int hasAdd = 0, hasMod = 0, k;
+  FKey *pFk;
+  *pbSqlDelete = 0;
+  *pbSqlUpdate = 0;
+  for(k=0; k<nChange; k++){
+    WorkspaceRow *r;
+    if( aChange[k].pVtab!=p || !aChange[k].discard ) continue;
+    r = &aChange[k].pRows->a[aChange[k].iRow];
+    if( r->diffType==PROLLY_DIFF_ADD ) hasAdd = 1;
+    else if( r->diffType==PROLLY_DIFF_MODIFY ) hasMod = 1;
+  }
+  for(pFk=sqlite3FkReferences(pTab); pFk; pFk=pFk->pNextTo){
+    if( hasAdd && pFk->aAction[0]!=OE_None ) *pbSqlDelete = 1;
+    if( hasMod && pFk->aAction[1]!=OE_None
+     && wsFkUpdateMayTouchParentKey(pTab, pFk) ){
+      *pbSqlUpdate = 1;
+    }
+  }
+}
+
 /* Restore the staged (or HEAD) value of every row the statement discards
 ** from one table, writing the working trees once. */
 static int wsApplyDiscards(
   WorkspaceVtab *p, WorkspaceChange *aChange, int nChange
 ){
   static const u8 zEmpty = 0;
-  DoltliteRawRow *aRow;
+  sqlite3 *db = p->db;
+  Table *pTab = sqlite3FindTable(db, p->zTableName, "main");
+  int bCheckFk = 0;
+  int bSqlDelete = 0;
+  int bSqlUpdate = 0;
+  DoltliteRawRow *aRow = 0;
   Index *pUniqueViolation = 0;
+  WsFkSnapshot fkBefore;
+  WsFkSnapshot fkAfter;
   int nRow = 0;
-  int k, rc;
+  int k, rc = SQLITE_OK;
+
+  memset(&fkBefore, 0, sizeof(fkBefore));
+  memset(&fkAfter, 0, sizeof(fkAfter));
+  if( pTab && IsOrdinaryTable(pTab)
+   && (db->flags & SQLITE_ForeignKeys)
+   && (pTab->u.tab.pFKey || sqlite3FkReferences(pTab)) ){
+    bCheckFk = 1;
+    wsBatchSqlFkActionFlags(pTab, p, aChange, nChange,
+                            &bSqlDelete, &bSqlUpdate);
+  }
+
+  /* Execute SQL DML for rows whose parent keys trigger ON DELETE / ON UPDATE
+  ** FK actions (CASCADE, SET NULL, SET DEFAULT, RESTRICT). */
+  if( bSqlDelete ){
+    for(k=0; k<nChange && rc==SQLITE_OK; k++){
+      WorkspaceRow *r;
+      if( aChange[k].pVtab!=p || !aChange[k].discard ) continue;
+      r = &aChange[k].pRows->a[aChange[k].iRow];
+      if( r->diffType==PROLLY_DIFF_ADD ){
+        rc = wsDiscardRow(p, r, pTab);
+      }
+    }
+  }
+  if( bSqlUpdate && rc==SQLITE_OK ){
+    for(k=0; k<nChange && rc==SQLITE_OK; k++){
+      WorkspaceRow *r;
+      if( aChange[k].pVtab!=p || !aChange[k].discard ) continue;
+      r = &aChange[k].pRows->a[aChange[k].iRow];
+      if( r->diffType==PROLLY_DIFF_MODIFY ){
+        rc = wsDiscardRow(p, r, pTab);
+      }
+    }
+  }
+  if( rc!=SQLITE_OK ) return rc;
+
   aRow = sqlite3_malloc64(sizeof(*aRow)*(sqlite3_uint64)nChange);
   if( !aRow ) return SQLITE_NOMEM;
   for(k=0; k<nChange; k++){
@@ -1240,6 +1552,10 @@ static int wsApplyDiscards(
     DoltliteRawRow *pRow;
     if( aChange[k].pVtab!=p || !aChange[k].discard ) continue;
     r = &aChange[k].pRows->a[aChange[k].iRow];
+    if( (bSqlDelete && r->diffType==PROLLY_DIFF_ADD)
+     || (bSqlUpdate && r->diffType==PROLLY_DIFF_MODIFY) ){
+      continue;
+    }
     pRow = &aRow[nRow++];
     pRow->pKey = r->pKey;
     pRow->nKey = r->nKey;
@@ -1255,11 +1571,42 @@ static int wsApplyDiscards(
       pRow->nVal = r->nOldVal;
     }
   }
-  rc = doltliteApplyRawRowMutations(p->db, p->zTableName, aRow, nRow,
-                                    1, &pUniqueViolation);
-  if( rc==SQLITE_CONSTRAINT_UNIQUE && pUniqueViolation ){
-    rc = wsUniqueConstraintError(p, pUniqueViolation);
+  if( nRow>0 ){
+    if( bCheckFk ){
+      rc = wsFkSnapshotCollect(db, pTab, 0, &fkBefore, &p->base.zErrMsg);
+    }
+    if( rc==SQLITE_OK ){
+      rc = doltliteApplyRawRowMutations(db, p->zTableName, aRow, nRow,
+                                        1, &pUniqueViolation);
+      if( rc==SQLITE_CONSTRAINT_UNIQUE && pUniqueViolation ){
+        rc = wsUniqueConstraintError(p, pUniqueViolation);
+      }
+    }
+    if( rc==SQLITE_OK && bCheckFk ){
+      rc = wsFkSnapshotCollect(db, pTab, fkBefore.nImmTotal==0,
+                               &fkAfter, &p->base.zErrMsg);
+      if( rc==SQLITE_OK ){
+        if( wsFkImmediateAdded(&fkBefore, &fkAfter) ){
+          sqlite3_free(p->base.zErrMsg);
+          p->base.zErrMsg = sqlite3_mprintf("FOREIGN KEY constraint failed");
+          rc = p->base.zErrMsg ? SQLITE_CONSTRAINT_FOREIGNKEY : SQLITE_NOMEM;
+        }else{
+          i64 dDef = fkAfter.nDefTotal - fkBefore.nDefTotal;
+          i64 dDefImm = fkAfter.nDefImmTotal - fkBefore.nDefImmTotal;
+          if( dDef!=0 ){
+            db->nDeferredCons += dDef;
+            if( db->nDeferredCons<0 ) db->nDeferredCons = 0;
+          }
+          if( dDefImm!=0 ){
+            db->nDeferredImmCons += dDefImm;
+            if( db->nDeferredImmCons<0 ) db->nDeferredImmCons = 0;
+          }
+        }
+      }
+    }
   }
+  wsFkSnapshotFree(&fkBefore);
+  wsFkSnapshotFree(&fkAfter);
   sqlite3_free(aRow);
   return rc;
 }
@@ -1634,6 +1981,7 @@ static int wsValidateUpdate(WorkspaceVtab *p, WorkspaceRows *pRows,
   if( !pOld ) return SQLITE_NOMEM;
   memset(&ctx, 0, sizeof(ctx));
   ctx.pOut = pOld;
+  ctx.enc = ENC(p->db);
   for(i=0; i<3+p->cols.nCol*2; i++){
     if( i==1 || sqlite3_value_nochange(argv[i+2]) ) continue;
     sqlite3VdbeMemSetNull(pOld);
@@ -1683,14 +2031,6 @@ static int wsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
     }
     rc = wsRefuseSchemaChange(p);
     if( rc!=SQLITE_OK ) return rc;
-    {
-      Table *pTab = sqlite3FindTable(p->db, p->zTableName, "main");
-      if( pTab && IsOrdinaryTable(pTab)
-       && (p->db->flags & SQLITE_ForeignKeys)
-       && (pTab->u.tab.pFKey || sqlite3FkReferences(pTab)) ){
-        return wsDiscardRow(p, r, pTab);
-      }
-    }
     return wsQueueChange(p, pRows, r, 0, 1);
   }
   if( sqlite3_value_type(argv[0])==SQLITE_NULL ){

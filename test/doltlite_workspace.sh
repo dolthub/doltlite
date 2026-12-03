@@ -626,4 +626,85 @@ else
 fi
 rm -f "$STAGED_IDX_DB"
 
+# VIRTUAL generated columns must be evaluated in dolt_workspace_<table> for both
+# from_* and to_* across added/modified/deleted rows and UPDATE validation.
+VIRT_DB=/tmp/doltlite_workspace_virtual_$$.db
+rm -f "$VIRT_DB"
+dltest_run_sql "
+CREATE TABLE t(
+  id INTEGER PRIMARY KEY,
+  x INT,
+  dbl INT GENERATED ALWAYS AS (x * 2) VIRTUAL,
+  tag TEXT GENERATED ALWAYS AS ('v:' || x) VIRTUAL
+);
+CREATE TABLE wt(
+  k TEXT PRIMARY KEY,
+  x INT,
+  dbl INT GENERATED ALWAYS AS (x * 3) VIRTUAL
+) WITHOUT ROWID;
+INSERT INTO t(id, x) VALUES (1, 10), (2, 20);
+INSERT INTO wt(k, x) VALUES ('a', 4);
+SELECT dolt_commit('-Am', 'init');
+UPDATE t SET x = 25 WHERE id = 1;
+DELETE FROM t WHERE id = 2;
+INSERT INTO t(id, x) VALUES (3, 7);
+UPDATE wt SET x = 9 WHERE k = 'a';
+" "$VIRT_DB" >/dev/null
+run_test "workspace_virtual_cols_unstaged" \
+  "SELECT diff_type, ifnull(from_x,'~'), ifnull(to_x,'~'), ifnull(from_dbl,'~'), ifnull(to_dbl,'~'), ifnull(from_tag,'~'), ifnull(to_tag,'~') FROM dolt_workspace_t ORDER BY coalesce(to_id, from_id);" \
+  $'modified|10|25|20|50|v:10|v:25\nremoved|20|~|40|~|v:20|~\nadded|~|7|~|14|~|v:7' "$VIRT_DB"
+run_test "workspace_virtual_cols_without_rowid" \
+  "SELECT diff_type, from_x, to_x, from_dbl, to_dbl FROM dolt_workspace_wt;" \
+  "modified|4|9|12|27" "$VIRT_DB"
+run_test "workspace_virtual_cols_update_validate" \
+  "UPDATE dolt_workspace_t SET staged = 1, to_tag = 'v:25', from_tag = 'v:10' WHERE to_id = 1;
+   SELECT staged, diff_type, from_dbl, to_dbl, from_tag, to_tag FROM dolt_workspace_t WHERE staged = 1;" \
+  "1|modified|20|50|v:10|v:25" "$VIRT_DB"
+virt_upd_err=$("$DOLTLITE" "$VIRT_DB" "UPDATE dolt_workspace_t SET staged = 1, to_tag = 'wrong' WHERE to_id = 3;" 2>&1 || true)
+if echo "$virt_upd_err" | grep -q "only update of column 'staged' is allowed"; then
+  dltest_pass
+else
+  dltest_fail "workspace_virtual_cols_update_reject" "  got: $virt_upd_err"
+fi
+rm -f "$VIRT_DB"
+
+# WHERE staged = 1 must skip phase 1 (staged vs uninitialized workingRoot)
+# instead of scanning every row of stagedRoot, and WHERE staged = 0 must match
+# unfiltered id numbering.
+STAGED1_DB=/tmp/doltlite_workspace_staged1_scan_$$.db
+rm -f "$STAGED1_DB"
+dltest_run_sql "
+CREATE TABLE big(id INTEGER PRIMARY KEY, b BLOB);
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<400)
+INSERT INTO big SELECT x, randomblob(1000) FROM cnt;
+SELECT dolt_commit('-Am', 'base');
+UPDATE big SET b = randomblob(1001) WHERE id = 1;
+SELECT dolt_add('big');
+UPDATE big SET b = randomblob(1002) WHERE id = 2;
+" "$STAGED1_DB" >/dev/null
+run_test "workspace_staged_filter_rows_and_ids" \
+  "SELECT id, staged, diff_type, to_id FROM dolt_workspace_big ORDER BY id;
+   SELECT '---';
+   SELECT id, staged, diff_type, to_id FROM dolt_workspace_big WHERE staged = 1;
+   SELECT '---';
+   SELECT id, staged, diff_type, to_id FROM dolt_workspace_big WHERE staged = 0;" \
+  $'1|1|modified|1\n2|0|modified|2\n---\n1|1|modified|1\n---\n2|0|modified|2' "$STAGED1_DB"
+full_misses=$("$DOLTLITE" "$STAGED1_DB" "SELECT sum(value) FROM dolt_engine_stats WHERE reset=1;
+SELECT sum(length(b)) FROM big;
+SELECT value FROM dolt_engine_stats WHERE name='cache_miss';" 2>&1 | tail -1)
+ws_staged1_misses=$("$DOLTLITE" "$STAGED1_DB" "SELECT sum(value) FROM dolt_engine_stats WHERE reset=1;
+SELECT id, staged, diff_type, to_id FROM dolt_workspace_big WHERE staged = 1;
+SELECT value FROM dolt_engine_stats WHERE name='cache_miss';" 2>&1 | tail -1)
+case "$full_misses$ws_staged1_misses" in
+  *[!0-9]*|"")
+    dltest_fail "workspace_staged1_no_full_scan" "  full=$full_misses ws=$ws_staged1_misses" ;;
+  *)
+    if [ "$full_misses" -gt 40 ] && [ "$ws_staged1_misses" -lt $((full_misses / 4)) ]; then
+      dltest_pass
+    else
+      dltest_fail "workspace_staged1_no_full_scan" "  expected ws_misses ($ws_staged1_misses) < full_misses/4 ($full_misses)"
+    fi ;;
+esac
+rm -f "$STAGED1_DB"
+
 dltest_finish

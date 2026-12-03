@@ -107,5 +107,132 @@ run_test "staged_cv_matches_staged_plus_0" \
         IS (SELECT group_concat(table_name || '|' || staged || '|' || status, ',') FROM dolt_status WHERE staged + 0 = 1);" \
   "1" "$DB3"
 
-rm -f "$DB1" "$DB2" "$DB3"
+DB4=/tmp/test_status_pd_noncanon_rename_$$.db
+rm -f "$DB4"
+echo "CREATE TABLE users (
+  id INT PRIMARY KEY,
+  name TEXT
+);
+CREATE TABLE ctbl (
+  -- pk column
+  id INT PRIMARY KEY,
+  cval TEXT /* trailing */
+);
+CREATE   TABLE  sp_tbl (
+  id INT PRIMARY KEY,
+  sval TEXT
+);
+CREATE TABLE \"a(1)\" (
+  id INT PRIMARY KEY,
+  pval TEXT
+);
+CREATE TABLE empty_ml (
+  id INT PRIMARY KEY,
+  eval TEXT
+);
+INSERT INTO users VALUES (1, 'alice');
+INSERT INTO ctbl VALUES (1, 'c');
+INSERT INTO sp_tbl VALUES (1, 's');
+INSERT INTO \"a(1)\" VALUES (1, 'p');
+SELECT dolt_commit('-Am', 'init');
+ALTER TABLE users RENAME TO accounts;
+ALTER TABLE ctbl RENAME TO ctbl2;
+ALTER TABLE sp_tbl RENAME TO sp_tbl2;
+ALTER TABLE \"a(1)\" RENAME TO \"b(2)\";
+ALTER TABLE empty_ml RENAME TO empty_ml2;" | $DOLTLITE "$DB4" >/dev/null
+
+run_test "rename_noncanon_ddl_unfiltered" \
+  "SELECT table_name, staged, status FROM dolt_status ORDER BY table_name;" \
+  "a(1) -> b(2)|0|renamed
+ctbl -> ctbl2|0|renamed
+empty_ml -> empty_ml2|0|renamed
+sp_tbl -> sp_tbl2|0|renamed
+users -> accounts|0|renamed" "$DB4"
+
+run_test "rename_noncanon_ddl_filtered" \
+  "SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'users -> accounts';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'ctbl -> ctbl2';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'sp_tbl -> sp_tbl2';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'a(1) -> b(2)';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'empty_ml -> empty_ml2';
+   SELECT count(*) FROM dolt_status WHERE table_name = 'accounts';
+   SELECT count(*) FROM dolt_status WHERE table_name = 'users';" \
+  "users -> accounts|0|renamed
+ctbl -> ctbl2|0|renamed
+sp_tbl -> sp_tbl2|0|renamed
+a(1) -> b(2)|0|renamed
+empty_ml -> empty_ml2|0|renamed
+0
+0" "$DB4"
+
+run_test "rename_noncanon_ddl_staged" \
+  "SELECT dolt_add('-A');
+   SELECT table_name, staged, status FROM dolt_status ORDER BY table_name;" \
+  "0
+a(1) -> b(2)|1|renamed
+ctbl -> ctbl2|1|renamed
+empty_ml -> empty_ml2|1|renamed
+sp_tbl -> sp_tbl2|1|renamed
+users -> accounts|1|renamed" "$DB4"
+
+DB5=/tmp/test_status_pd_2to1_rename_$$.db
+rm -f "$DB5"
+echo "CREATE TABLE t1(id INT PRIMARY KEY, v TEXT);
+CREATE TABLE t2(id INT PRIMARY KEY, v TEXT);
+INSERT INTO t1 VALUES (1, 'a');
+INSERT INTO t2 VALUES (1, 'a');
+SELECT dolt_commit('-Am', 'init');
+DROP TABLE t1;
+DROP TABLE t2;
+CREATE TABLE dummy1(x INT);
+CREATE TABLE dummy2(x INT);
+CREATE TABLE t3(id INT PRIMARY KEY, v TEXT);
+INSERT INTO t3 VALUES (1, 'a');" | $DOLTLITE "$DB5" >/dev/null
+
+run_test "rename_2to1_unfiltered" \
+  "SELECT table_name, staged, status FROM dolt_status ORDER BY table_name;" \
+  "dummy1|0|new table
+dummy2|0|new table
+t1|0|deleted
+t2|0|deleted
+t3|0|new table" "$DB5"
+
+run_test "rename_2to1_filtered_matches_unfiltered" \
+  "SELECT count(*) FROM dolt_status WHERE table_name = 't1 -> t3';
+   SELECT count(*) FROM dolt_status WHERE table_name = 't2 -> t3';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 't3';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 't1';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 't2';" \
+  "0
+0
+t3|0|new table
+t1|0|deleted
+t2|0|deleted" "$DB5"
+
+DB6=/tmp/test_status_pd_2to1_empty_$$.db
+rm -f "$DB6"
+echo "CREATE TABLE e1(id INT PRIMARY KEY, v TEXT);
+CREATE TABLE e2(id INT PRIMARY KEY, v TEXT);
+SELECT dolt_commit('-Am', 'init');
+DROP TABLE e1;
+DROP TABLE e2;
+CREATE TABLE dummy1(x INT);
+CREATE TABLE dummy2(x INT);
+CREATE TABLE e3(id INT PRIMARY KEY, v TEXT);" | $DOLTLITE "$DB6" >/dev/null
+
+run_test "rename_2to1_empty_matches_unfiltered" \
+  "SELECT table_name, staged, status FROM dolt_status ORDER BY table_name;
+   SELECT '---';
+   SELECT count(*) FROM dolt_status WHERE table_name = 'e1 -> e3';
+   SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'e3';" \
+  "dummy1|0|new table
+dummy2|0|new table
+e1|0|deleted
+e2|0|deleted
+e3|0|new table
+---
+0
+e3|0|new table" "$DB6"
+
+rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6"
 dltest_finish
