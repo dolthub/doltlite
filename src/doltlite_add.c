@@ -74,21 +74,6 @@ static int addAppendTableEntry(
   return SQLITE_OK;
 }
 
-static struct TableEntry *addFindEntryByName(
-  struct TableEntry *aEntries,
-  int nEntries,
-  const char *zName
-){
-  int i;
-  if( !zName ) return 0;
-  for(i=0; i<nEntries; i++){
-    if( aEntries[i].zName && sqlite3_stricmp(aEntries[i].zName, zName)==0 ){
-      return &aEntries[i];
-    }
-  }
-  return 0;
-}
-
 /* Catalog name->entry index over DoltliteNameIndex; reads live array names
 ** so it survives dolt_commit -A rewriting names in place. */
 int addNameIndexInit(
@@ -122,7 +107,8 @@ void doltliteAlignStagedEntriesToWorking(
     for(i=0; i<nStaged; i++){
       struct TableEntry *pWorking;
       if( !aStaged[i].zName ) continue;
-      pWorking = addFindEntryByName(aWorking, nWorking, aStaged[i].zName);
+      pWorking = doltliteFindTableByNameNoCase(aWorking, nWorking,
+                                               aStaged[i].zName);
       if( pWorking ){
         aStaged[i].iTable = pWorking->iTable;
       }
@@ -156,7 +142,8 @@ void doltliteRenumberStaleStagedEntries(
   }
   for(i=0; i<nStaged; i++){
     if( aStaged[i].iTable<=1 || !aStaged[i].zName ) continue;
-    if( addFindEntryByName(aWorking, nWorking, aStaged[i].zName) ) continue;
+    if( doltliteFindTableByNameNoCase(aWorking, nWorking,
+                                      aStaged[i].zName) ) continue;
     aStaged[i].iTable = iNext++;
   }
 }
@@ -429,33 +416,6 @@ static int addSchemaRowsMatchExceptPlan(
   return 1;
 }
 
-static int addSchemasMatchExceptPlan(
-  sqlite3 *db,
-  const ProllyHash *pA,
-  const ProllyHash *pB,
-  int *pMatch
-){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  SchemaEntry *aA = 0;
-  SchemaEntry *aB = 0;
-  int nA = 0;
-  int nB = 0;
-  int rc;
-
-  *pMatch = 0;
-  if( !cs || !pCache || !pA || !pB ) return SQLITE_OK;
-  rc = loadSchemaFromCatalog(db, cs, pCache, pA, &aA, &nA);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = loadSchemaFromCatalog(db, cs, pCache, pB, &aB, &nB);
-  if( rc==SQLITE_OK ){
-    *pMatch = addSchemaRowsMatchExceptPlan(aA, nA, aB, nB);
-  }
-  freeSchemaEntries(aA, nA);
-  freeSchemaEntries(aB, nB);
-  return rc;
-}
-
 static int addNonMasterEqual(
   const struct TableEntry *aA, int nA,
   const struct TableEntry *aB, int nB
@@ -480,18 +440,6 @@ static int addNonMasterEqual(
     if( !found ) return 0;
   }
   return 1;
-}
-
-/* True when the staged list has a table entry named zTbl. Index entries
-** follow their parent through -a staging. */
-int amTableStagedByName(struct TableEntry *aStaged, int nStaged,
-                               const char *zTbl){
-  int i;
-  if( !zTbl ) return 0;
-  for(i=0; i<nStaged; i++){
-    if( aStaged[i].zName && sqlite3_stricmp(aStaged[i].zName, zTbl)==0 ) return 1;
-  }
-  return 0;
 }
 
 static int addAppendSelectedTables(
@@ -714,7 +662,6 @@ static int addStageAllTables(
 
   /* Plan-only edits must retain the staged hash, including its master. */
   if( skippedPlan ){
-    int schemaMatch = 0;
     rc = addAppendSelectedTables(context, &aNew, &nNew,
         aWorking, nWorking, aUseWorking, aWorkSchema, nWorkSchema);
     if( rc==SQLITE_OK ){
@@ -722,14 +669,12 @@ static int addStageAllTables(
           aStaged, nStaged, aKeepStaged, aStagedSchema, nStagedSchema);
     }
     if( rc!=SQLITE_OK ) goto stage_all_done;
-    if( addNonMasterEqual(aNew, nNew, aStaged, nStaged) ){
-      rc = addSchemasMatchExceptPlan(db, pWorkingHash, &stagedHash, &schemaMatch);
-      if( rc!=SQLITE_OK ) goto stage_all_done;
-      if( schemaMatch ){
-        if( pStagedOut ) *pStagedOut = stagedHash;
-        else rc = doltliteSetSessionStaged(db, &stagedHash);
-        goto stage_all_done;
-      }
+    if( addNonMasterEqual(aNew, nNew, aStaged, nStaged)
+     && addSchemaRowsMatchExceptPlan(aWorkSchema, nWorkSchema,
+                                     aStagedSchema, nStagedSchema) ){
+      if( pStagedOut ) *pStagedOut = stagedHash;
+      else rc = doltliteSetSessionStaged(db, &stagedHash);
+      goto stage_all_done;
     }
     doltliteFreeCatalog(aNew, nNew);
     aNew = 0;
@@ -942,21 +887,12 @@ static int addRemoveShadowEntriesOfDroppedVtab(
   int *pnTouched
 ){
   SchemaEntry *pParent;
-  Module *pMod;
-  int (*xShadowName)(const char*) = 0;
-  size_t nPrefix;
   int i, k;
 
   pParent = findSchemaEntry(aStagedSchema, nStagedSchema, zTable);
-  if( !pParent || !pParent->zSql
-   || sqlite3_strnicmp(pParent->zSql, "CREATE VIRTUAL", 14)!=0 ){
+  if( !doltliteSchemaEntryIsVtab(pParent) ){
     return SQLITE_OK;
   }
-  pMod = addVtabModuleFromSql(db, pParent->zSql);
-  if( pMod && pMod->pModule && pMod->pModule->iVersion>=3 ){
-    xShadowName = pMod->pModule->xShadowName;
-  }
-  nPrefix = strlen(zTable);
   for(i=0; i<nStagedSchema; i++){
     const char *zShadow = aStagedSchema[i].zName;
     char **azNew;
@@ -964,9 +900,7 @@ static int addRemoveShadowEntriesOfDroppedVtab(
     if( !aStagedSchema[i].zType
      || strcmp(aStagedSchema[i].zType, "table")!=0
      || !zShadow
-     || sqlite3_strnicmp(zShadow, zTable, (int)nPrefix)!=0
-     || zShadow[nPrefix]!='_'
-     || (xShadowName && !xShadowName(zShadow + nPrefix + 1))
+     || !doltliteVtabShadowNameMatch(db, pParent, zShadow)
      || doltliteFindTableByName(aWorking, nWorking, zShadow) ){
       continue;
     }

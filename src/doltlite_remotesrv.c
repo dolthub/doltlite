@@ -516,33 +516,8 @@ static int remoteSrvCommitPending(ChunkStore *pStore){
   return rc;
 }
 
-/* Grow *pp to need bytes, capped at MAX_RESPONSE_BYTES (realloc64). */
-static int remoteSrvGrowBuf(u8 **pp, i64 *pnAlloc, i64 need){
-  i64 nNew;
-  u8 *pTmp;
-
-  if( need<0 || need>MAX_RESPONSE_BYTES ) return SQLITE_TOOBIG;
-  if( need<=*pnAlloc ) return SQLITE_OK;
-
-  nNew = *pnAlloc>0 ? *pnAlloc : (i64)4096;
-  while( nNew<need ){
-    if( nNew > MAX_RESPONSE_BYTES/2 ){
-      nNew = MAX_RESPONSE_BYTES;
-      break;
-    }
-    nNew *= 2;
-  }
-  if( nNew<need ) return SQLITE_TOOBIG;
-
-  pTmp = (u8*)sqlite3_realloc64(*pp, (sqlite3_uint64)nNew);
-  if( !pTmp ) return SQLITE_NOMEM;
-  *pp = pTmp;
-  *pnAlloc = nNew;
-  return SQLITE_OK;
-}
-
 /* Grow a response buffer while accounting its allocation against the shared
-** global response-buffer budget across workers. */
+** global response-buffer budget across workers (skipped when pSrv==0). */
 static int remoteSrvGrowRespBuf(
   DoltliteServer *pSrv,
   u8 **pp,
@@ -1033,24 +1008,11 @@ get_chunks_done:
   }
 }
 
-static void handleGetChunk(DoltliteServer *pSrv, ChunkStore *pStore,
-                           DoltliteConn *fd, const char *zHexHash){
-  ProllyHash hash;
+static void sendStoredChunk(DoltliteServer *pSrv, ChunkStore *pStore,
+                            DoltliteConn *fd, const ProllyHash *pHash){
   u8 *pData = 0;
   int nData = 0;
-  int rc;
-
-  if( (int)strlen(zHexHash) != PROLLY_HASH_SIZE*2 ){
-    sendBadRequest(fd);
-    return;
-  }
-
-  if( doltliteHexToHash(zHexHash, &hash)!=SQLITE_OK ){
-    sendBadRequest(fd);
-    return;
-  }
-
-  rc = chunkStoreGet(pStore, &hash, &pData, &nData);
+  int rc = chunkStoreGet(pStore, pHash, &pData, &nData);
   if( rc==SQLITE_NOTFOUND ){
     sendNotFound(fd);
     return;
@@ -1071,6 +1033,23 @@ static void handleGetChunk(DoltliteServer *pSrv, ChunkStore *pStore,
   }
 
   sendOkOwned(fd, pData, nData, nData);
+}
+
+static void handleGetChunk(DoltliteServer *pSrv, ChunkStore *pStore,
+                           DoltliteConn *fd, const char *zHexHash){
+  ProllyHash hash;
+
+  if( (int)strlen(zHexHash) != PROLLY_HASH_SIZE*2 ){
+    sendBadRequest(fd);
+    return;
+  }
+
+  if( doltliteHexToHash(zHexHash, &hash)!=SQLITE_OK ){
+    sendBadRequest(fd);
+    return;
+  }
+
+  sendStoredChunk(pSrv, pStore, fd, &hash);
 }
 
 static int remoteSrvStoreChunkBatch(
@@ -1139,36 +1118,11 @@ static void handlePostChunks(ChunkStore *pStore, DoltliteConn *fd,
 
 static void handleGetRefs(DoltliteServer *pSrv, ChunkStore *pStore,
                           DoltliteConn *fd){
-  u8 *pData = 0;
-  int nData = 0;
-  int rc;
-
   if( prollyHashIsEmpty(refsTableGetHash(&pStore->refs)) ){
     sendNotFound(fd);
     return;
   }
-
-  rc = chunkStoreGet(pStore, refsTableGetHash(&pStore->refs), &pData, &nData);
-  if( rc==SQLITE_NOTFOUND ){
-    sendNotFound(fd);
-    return;
-  }
-  if( rc!=SQLITE_OK ){
-    sendSqliteError(fd, rc);
-    return;
-  }
-  if( nData<0 || (i64)nData>MAX_RESPONSE_BYTES ){
-    sqlite3_free(pData);
-    sendPayloadTooLarge(fd);
-    return;
-  }
-  if( nData>0 && remoteSrvRespReserve(pSrv, nData)!=SQLITE_OK ){
-    sqlite3_free(pData);
-    sendResponseBudgetExceeded(fd);
-    return;
-  }
-
-  sendOkOwned(fd, pData, nData, nData);
+  sendStoredChunk(pSrv, pStore, fd, refsTableGetHash(&pStore->refs));
 }
 
 /* One ref update put to the pre-receive hook. zMessage carries the first
@@ -1522,20 +1476,7 @@ static int remoteSrvApplyRefsLocked(ChunkStore *pStore, const char *zBranch,
   return remoteSrvCommitPending(pStore);
 }
 
-static int remoteSrvApplyRefs(ChunkStore *pStore, const char *zBranch,
-                              int bForce, const u8 *pBody, int nBody,
-                              int *pbMissing, RemoteSrvHook *pHook){
-  int rc;
-  if( nBody<=0 ) return SQLITE_ERROR;
-  rc = remoteSrvLockAndForceRefresh(pStore);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = remoteSrvApplyRefsLocked(pStore, zBranch, bForce, pBody, nBody,
-                                pbMissing, pHook);
-  chunkStoreUnlock(pStore);
-  return rc;
-}
-
-static int remoteSrvApplyRefsIf(
+static int remoteSrvApplyRefs(
   ChunkStore *pStore,
   const ProllyHash *pExpectedRefsHash,
   const char *zBranch,
@@ -1551,7 +1492,8 @@ static int remoteSrvApplyRefsIf(
   if( nBody<=0 ) return SQLITE_ERROR;
   rc = remoteSrvLockAndForceRefresh(pStore);
   if( rc!=SQLITE_OK ) return rc;
-  if( prollyHashCompare(refsTableGetHash(&pStore->refs), pExpectedRefsHash)!=0 ){
+  if( pExpectedRefsHash
+   && prollyHashCompare(refsTableGetHash(&pStore->refs), pExpectedRefsHash)!=0 ){
     rc = doltliteMergeScopedRefsUpdate(pStore, pExpectedRefsHash, pBody, nBody,
                                       zBranch, bForce, &pMerged, &nMerged,
                                       pbMissing);
@@ -1605,55 +1547,34 @@ static void remoteSrvSendRefsError(
 }
 
 static void handlePutRefs(ChunkStore *pStore, DoltliteConn *fd,
-                          const u8 *pBody, int nBody, RemoteSrvHook *pHook){
-  int bMissing = 0;
-  char *zBranch = 0;
-  int bForce = 0;
-  const u8 *pRest = 0;
-  int nRest = 0;
-  int rc;
-
-  rc = remoteSrvParseRefsPrefix(pBody, nBody, &zBranch, &bForce,
-                                &pRest, &nRest);
-  if( rc!=SQLITE_OK || nRest<=0 ){
-    sqlite3_free(zBranch);
-    sendBadRequest(fd);
-    return;
-  }
-
-  rc = remoteSrvApplyRefs(pStore, zBranch, bForce, pRest, nRest, &bMissing,
-                          pHook);
-  sqlite3_free(zBranch);
-  if( rc!=SQLITE_OK ){
-    remoteSrvSendRefsError(fd, rc, bMissing, pHook);
-    return;
-  }
-
-  sendOk(fd, 0, 0);
-}
-
-static void handlePutRefsIf(ChunkStore *pStore, DoltliteConn *fd,
-                            const u8 *pBody, int nBody, RemoteSrvHook *pHook){
+                          const u8 *pBody, int nBody, RemoteSrvHook *pHook,
+                          int bConditional){
   int bMissing = 0;
   ProllyHash expectedRefsHash;
+  const ProllyHash *pExpected = 0;
   char *zBranch = 0;
   int bForce = 0;
   const u8 *pRest = 0;
   int nRest = 0;
+  int nMinRest = bConditional ? PROLLY_HASH_SIZE : 0;
   int rc;
 
   rc = remoteSrvParseRefsPrefix(pBody, nBody, &zBranch, &bForce,
                                 &pRest, &nRest);
-  if( rc!=SQLITE_OK || nRest<=PROLLY_HASH_SIZE ){
+  if( rc!=SQLITE_OK || nRest<=nMinRest ){
     sqlite3_free(zBranch);
     sendBadRequest(fd);
     return;
   }
-  memcpy(expectedRefsHash.data, pRest, PROLLY_HASH_SIZE);
+  if( bConditional ){
+    memcpy(expectedRefsHash.data, pRest, PROLLY_HASH_SIZE);
+    pExpected = &expectedRefsHash;
+    pRest += PROLLY_HASH_SIZE;
+    nRest -= PROLLY_HASH_SIZE;
+  }
 
-  rc = remoteSrvApplyRefsIf(pStore, &expectedRefsHash, zBranch, bForce,
-                            pRest + PROLLY_HASH_SIZE,
-                            nRest - PROLLY_HASH_SIZE, &bMissing, pHook);
+  rc = remoteSrvApplyRefs(pStore, pExpected, zBranch, bForce,
+                          pRest, nRest, &bMissing, pHook);
   sqlite3_free(zBranch);
   if( rc!=SQLITE_OK ){
     remoteSrvSendRefsError(fd, rc, bMissing, pHook);
@@ -1681,8 +1602,8 @@ int doltliteRemoteSrvApplyScopedRefsForTest(
   int nBody
 ){
   int bMissing = 0;
-  return remoteSrvApplyRefs(pStore, zBranch, bForce, pBody, nBody, &bMissing,
-                            0);
+  return remoteSrvApplyRefs(pStore, 0, zBranch, bForce, pBody, nBody,
+                            &bMissing, 0);
 }
 
 int doltliteRemoteSrvApplyRefsForTest(
@@ -2169,10 +2090,10 @@ static void handleRequest(
       handleCommit(pStore, fd);
       break;
     case REMOTE_ROUTE_PUT_REFS:
-      handlePutRefs(pStore, fd, pBody, nBody, pHook);
+      handlePutRefs(pStore, fd, pBody, nBody, pHook, 0);
       break;
     case REMOTE_ROUTE_PUT_REFS_IF:
-      handlePutRefsIf(pStore, fd, pBody, nBody, pHook);
+      handlePutRefs(pStore, fd, pBody, nBody, pHook, 1);
       break;
     default:
       sendNotFound(fd);
@@ -2570,7 +2491,7 @@ static int pendingAppendBody(DoltliteServer *pSrv, PendingConn *p,
     }
     pSrv->nBodyAlloc += nAlloc-p->nBodyAlloc;
     pthread_mutex_unlock(&pSrv->mutex);
-    rc = remoteSrvGrowBuf(&p->pBody, &p->nBodyAlloc, nAlloc);
+    rc = remoteSrvGrowRespBuf(0, &p->pBody, &p->nBodyAlloc, nAlloc);
     if( rc!=SQLITE_OK ){
       pthread_mutex_lock(&pSrv->mutex);
       pSrv->nBodyAlloc -= nAlloc-p->nBodyAlloc;

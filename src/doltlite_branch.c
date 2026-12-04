@@ -381,13 +381,10 @@ static void doltBranchParsedFunc(
       m.nName = nPositional;
       m.azName = aPositional;
       m.force = force;
-      rc = doltlitePrecheckRefMutation(
+      rc = doltliteRunRefPrecheck(
           ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchDelete, &m);
-      if( bPrecheckFailed ){
-        branchSealSavepointsOnError(ctx, hadSavepoint);
-        return;
-      }
+          mutateBranchDelete, &m, 0);
+      if( bPrecheckFailed ) return;
       if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchDelete, &m);
       if( rc==SQLITE_CONSTRAINT ){
         if( doltliteSessionHasUnresolvedConflicts(db) ){
@@ -453,15 +450,10 @@ static void doltBranchParsedFunc(
       m.zSrc = aPositional[0];
       m.zDest = aPositional[1];
       m.force = force;
-      m.dryRun = 1;
-      rc = doltlitePrecheckRefMutation(
+      rc = doltliteRunRefPrecheck(
           ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchCopy, &m);
-      m.dryRun = 0;
-      if( bPrecheckFailed ){
-        branchSealSavepointsOnError(ctx, hadSavepoint);
-        return;
-      }
+          mutateBranchCopy, &m, &m.dryRun);
+      if( bPrecheckFailed ) return;
       if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchCopy, &m);
       if( rc!=SQLITE_OK ){
         branchNamedResultError(ctx, hadSavepoint, rc,
@@ -537,12 +529,11 @@ static void doltBranchParsedFunc(
           return;
         }
       }
-      rc = doltlitePrecheckRefMutation(
+      rc = doltliteRunRefPrecheck(
           ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchMove, &m);
+          mutateBranchMove, &m, 0);
       if( bPrecheckFailed ){
         sqlite3_free(zPreparedBranch);
-        branchSealSavepointsOnError(ctx, hadSavepoint);
         return;
       }
       if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchMove, &m);
@@ -594,15 +585,10 @@ static void doltBranchParsedFunc(
         return;
       }
       if( force && branchHeldBySibling(ctx, hadSavepoint, zName) ) return;
-      m.ref.dryRun = 1;
-      rc = doltlitePrecheckRefMutation(
+      rc = doltliteRunRefPrecheck(
           ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchCreate, &m);
-      m.ref.dryRun = 0;
-      if( bPrecheckFailed ){
-        branchSealSavepointsOnError(ctx, hadSavepoint);
-        return;
-      }
+          mutateBranchCreate, &m, &m.ref.dryRun);
+      if( bPrecheckFailed ) return;
       if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchCreate, &m);
       if( rc!=SQLITE_OK ){
         if( (rc&0xff)==SQLITE_BUSY && (m.resolveRc&0xff)==SQLITE_BUSY
@@ -626,16 +612,9 @@ static void doltBranchParsedFunc(
     }
   }
 
-  if( hadExplicitTxn ){
-    int (*xHook)(void*) = db->xCommitCallback;
-    if( bHookApproved ) db->xCommitCallback = 0;
-    rc = doltliteVcSealBranchStyleTxn(db);
-    db->xCommitCallback = xHook;
-    if( rc!=SQLITE_OK ){
-      doltliteVcResultSealError(ctx, db, rc);
-      branchSealSavepointsOnError(ctx, hadSavepoint);
-      return;
-    }
+  if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
+    branchSealSavepointsOnError(ctx, hadSavepoint);
+    return;
   }
   sqlite3_result_int(ctx, 0);
 }

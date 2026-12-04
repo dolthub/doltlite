@@ -451,10 +451,6 @@ int doltliteResumeForeignKeys(sqlite3 *db, int wasOn, int rc){
   return rc;
 }
 
-int doltliteCheckoutSqlIsVtab(const char *zSql){
-  return doltliteSchemaSqlIsVirtualTable(zSql);
-}
-
 static int refuseShadowInCatalog(
   sqlite3_context *context,
   sqlite3 *db,
@@ -630,7 +626,7 @@ int doltliteCheckoutRebuildTable(
   if( bView ) hasCurrent = 1;
   if( hasCurrent ){
     char *zDrop;
-    if( zSourceSql && !bView && !doltliteCheckoutSqlIsVtab(zSourceSql) ){
+    if( zSourceSql && !bView && !doltliteSchemaSqlIsVirtualTable(zSourceSql) ){
       rc = keepTableDependents(db, zName, &kept);
       if( rc!=SQLITE_OK ) return rc;
     }

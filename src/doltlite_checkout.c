@@ -36,109 +36,6 @@ static void checkoutSchemaInfoClear(CheckoutSchemaInfo *aInfo, int nInfo){
   sqlite3_free(aInfo);
 }
 
-static int checkoutSchemaTextField(
-  const u8 *pVal, int nVal,
-  const DoltliteRecordInfo *pRi,
-  int iField,
-  char **pzOut
-){
-  int st, off, n;
-  *pzOut = 0;
-  if( iField<0 || iField>=pRi->nField ) return SQLITE_CORRUPT;
-  st = pRi->aType[iField];
-  off = pRi->aOffset[iField];
-  if( off<0 || off>nVal ) return SQLITE_CORRUPT;
-  if( st==0 ){
-    *pzOut = sqlite3_mprintf("");
-    return *pzOut ? SQLITE_OK : SQLITE_NOMEM;
-  }
-  if( st<13 || (st&1)==0 ) return SQLITE_CORRUPT;
-  n = (st - 13) / 2;
-  if( n<0 || off+n>nVal ) return SQLITE_CORRUPT;
-  *pzOut = sqlite3_malloc(n + 1);
-  if( !*pzOut ) return SQLITE_NOMEM;
-  memcpy(*pzOut, pVal + off, n);
-  (*pzOut)[n] = 0;
-  return SQLITE_OK;
-}
-
-
-static int checkoutLoadSourceTableSql(
-  sqlite3 *db,
-  struct TableEntry *aSource,
-  int nSource,
-  const char *zName,
-  int *pFound,
-  char **pzSql
-){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  ProllyHash masterRoot;
-  u8 masterFlags = 0;
-  ProllyCursor cur;
-  int i, rc, res;
-
-  *pFound = 0;
-  *pzSql = 0;
-  memset(&masterRoot, 0, sizeof(masterRoot));
-  for(i=0; i<nSource; i++){
-    if( aSource[i].iTable==1 ){
-      memcpy(&masterRoot, &aSource[i].root, sizeof(masterRoot));
-      masterFlags = aSource[i].flags;
-      break;
-    }
-  }
-  if( !cs || !pCache || prollyHashIsEmpty(&masterRoot) ) return SQLITE_OK;
-
-  prollyCursorInit(&cur, cs, pCache, &masterRoot, masterFlags);
-  rc = prollyCursorFirst(&cur, &res);
-  if( rc!=SQLITE_OK || res ){
-    prollyCursorClose(&cur);
-    return rc;
-  }
-  while( prollyCursorIsValid(&cur) ){
-    const u8 *pVal = 0;
-    int nVal = 0;
-    DoltliteRecordInfo ri = {0};
-    char *zType = 0;
-    char *zEntryName = 0;
-
-    prollyCursorValue(&cur, &pVal, &nVal);
-    doltliteParseRecord(pVal, nVal, &ri);
-    if( ri.nField >= 5 ){
-      rc = checkoutSchemaTextField(pVal, nVal, &ri, 0, &zType);
-      if( rc==SQLITE_OK ) rc = checkoutSchemaTextField(pVal, nVal, &ri, 1, &zEntryName);
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(zType);
-        sqlite3_free(zEntryName);
-        doltliteRecordInfoClear(&ri);
-        prollyCursorClose(&cur);
-        return rc;
-      }
-      if( strcmp(zType, "table")==0
-       && sqlite3_stricmp(zEntryName, zName)==0 ){
-        *pFound = 1;
-        rc = checkoutSchemaTextField(pVal, nVal, &ri, 4, pzSql);
-        sqlite3_free(zType);
-        sqlite3_free(zEntryName);
-        doltliteRecordInfoClear(&ri);
-        prollyCursorClose(&cur);
-        return rc;
-      }
-    }
-    sqlite3_free(zType);
-    sqlite3_free(zEntryName);
-    doltliteRecordInfoClear(&ri);
-    rc = prollyCursorNext(&cur);
-    if( rc!=SQLITE_OK ){
-      prollyCursorClose(&cur);
-      return rc;
-    }
-  }
-  prollyCursorClose(&cur);
-  return SQLITE_OK;
-}
-
 static int checkoutLoadAndApply(
   sqlite3 *db,
   ChunkStore *cs,
@@ -1058,6 +955,9 @@ static int checkoutTablesInTxn(
 
   rc = doltliteLoadCatalog(db, &sourceCatHash, &aSource, &nSource, 0);
   if( rc!=SQLITE_OK ) goto checkout_tables_done;
+  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &sourceCatHash,
+                             &aSourceSchema, &nSourceSchema);
+  if( rc!=SQLITE_OK ) goto checkout_tables_done;
 
   if( zSourceRef ){
     for(i=0; i<nNames; i++){
@@ -1073,13 +973,8 @@ static int checkoutTablesInTxn(
         }
       }
       if( srcIdx<0 ){
-        int hasVtab = 0;
-        char *zSql = 0;
-        rc = checkoutLoadSourceTableSql(db, aSource, nSource, zName,
-                                        &hasVtab, &zSql);
-        if( rc==SQLITE_OK && !doltliteCheckoutSqlIsVtab(zSql) ) hasVtab = 0;
-        sqlite3_free(zSql);
-        if( rc!=SQLITE_OK ) goto checkout_tables_done;
+        int hasVtab = doltliteFindVtabSchemaByName(aSourceSchema,
+                                                   nSourceSchema, zName)!=0;
         if( !hasVtab && !bDropIfAbsent ){
           rc = checkoutSetMissing(pzMissing, zName);
           goto checkout_tables_done;
@@ -1097,6 +992,7 @@ static int checkoutTablesInTxn(
 
   for(i=0; i<nNames; i++){
     const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
+    SchemaEntry *pEntry;
     if( !zName ) continue;
     if( sqlite3_stricmp(zName, "dolt_database")==0 ){
       aSchema[i].isDatabase = restoreDatabase = 1;
@@ -1110,9 +1006,14 @@ static int checkoutTablesInTxn(
                                   &aSchema[i].hasCurrent,
                                   &aSchema[i].zCurrentSql);
     if( rc==SQLITE_OK ){
-      rc = checkoutLoadSourceTableSql(db, aSource, nSource, zName,
-                                      &aSchema[i].hasSource,
-                                      &aSchema[i].zSourceSql);
+      pEntry = findSchemaEntryByType(aSourceSchema, nSourceSchema,
+                                     "table", zName);
+      if( pEntry ){
+        aSchema[i].hasSource = 1;
+        aSchema[i].zSourceSql = sqlite3_mprintf("%s",
+                                    pEntry->zSql ? pEntry->zSql : "");
+        if( !aSchema[i].zSourceSql ) rc = SQLITE_NOMEM;
+      }
     }
     if( rc==SQLITE_OK && sourceIsStaged && !bDropIfAbsent
      && !aSchema[i].hasSource ){
@@ -1129,10 +1030,15 @@ static int checkoutTablesInTxn(
         headLoaded = 1;
       }
       if( rc==SQLITE_OK ){
-        rc = checkoutLoadSourceTableSql(db, aHeadSource, nHeadSource, zName,
-                                        &aSchema[i].hasSource,
-                                        &aSchema[i].zSourceSql);
-        aSchema[i].fromHead = aSchema[i].hasSource;
+        pEntry = findSchemaEntryByType(aHeadSchema, nHeadSchema,
+                                       "table", zName);
+        if( pEntry ){
+          aSchema[i].hasSource = 1;
+          aSchema[i].zSourceSql = sqlite3_mprintf("%s",
+                                      pEntry->zSql ? pEntry->zSql : "");
+          if( !aSchema[i].zSourceSql ) rc = SQLITE_NOMEM;
+          aSchema[i].fromHead = 1;
+        }
       }
     }
     if( rc==SQLITE_OK && !bDropIfAbsent
@@ -1141,10 +1047,6 @@ static int checkoutTablesInTxn(
     }
     if( rc!=SQLITE_OK ) goto checkout_tables_done;
   }
-
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &sourceCatHash,
-                             &aSourceSchema, &nSourceSchema);
-  if( rc!=SQLITE_OK ) goto checkout_tables_done;
 
   rc = doltliteSaveTxnState(db, &savedState);
   if( rc!=SQLITE_OK ) goto checkout_tables_done;
@@ -1166,8 +1068,8 @@ static int checkoutTablesInTxn(
     nRestoreSchema = aSchema[i].fromHead ? nHeadSchema : nSourceSchema;
     zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
     if( !zName || aSchema[i].isDatabase || aSchema[i].isSchemas ) continue;
-    if( (j<nNames)!=(doltliteCheckoutSqlIsVtab(aSchema[i].zSourceSql)
-                  || doltliteCheckoutSqlIsVtab(aSchema[i].zCurrentSql)) ) continue;
+    if( (j<nNames)!=(doltliteSchemaSqlIsVirtualTable(aSchema[i].zSourceSql)
+                  || doltliteSchemaSqlIsVirtualTable(aSchema[i].zCurrentSql)) ) continue;
     bSchemaChanged =
       (aSchema[i].hasCurrent != aSchema[i].hasSource)
       || (aSchema[i].hasCurrent && aSchema[i].hasSource
@@ -1228,8 +1130,8 @@ static int checkoutTablesInTxn(
       if( (aSchema[i].rebuilt || bDropIfAbsent) && !aSchema[i].hasSource ){
         continue;
       }
-      if( doltliteCheckoutSqlIsVtab(aSchema[i].zSourceSql)
-       || doltliteCheckoutSqlIsVtab(aSchema[i].zCurrentSql) ) continue;
+      if( doltliteSchemaSqlIsVirtualTable(aSchema[i].zSourceSql)
+       || doltliteSchemaSqlIsVirtualTable(aSchema[i].zCurrentSql) ) continue;
       rc = checkoutSetMissing(pzMissing, zName);
       goto checkout_tables_done;
     }

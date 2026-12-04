@@ -11,6 +11,8 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_branch_int.h"
+#include "doltlite_remote.h"
 #include "doltlite_constraint_violations.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
@@ -640,7 +642,7 @@ int doltliteLoadLiveSchemaSql(
   return rc;
 }
 
-static int checkLandingWorkingSetConflicts(ChunkStore *cs){
+int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs){
   const BranchRef *aBr = 0;
   u8 *aLands = 0;
   int nBr = 0;
@@ -666,24 +668,30 @@ static int checkLandingWorkingSetConflicts(ChunkStore *cs){
   return rc;
 }
 
-int doltliteMutateRefsExpected(
+/* Lock, force-refresh, snapshot refs, check expected tips, run xMutate,
+** and verify landing working-set conflicts. On SQLITE_OK returns with cs
+** locked and *pHaveSnapshot==1; otherwise unlocks and restores before
+** returning. */
+static int mutateRefsLockAndRun(
   sqlite3 *db,
+  ChunkStore *cs,
   const DoltliteBranchExpectation *aExpected,
   int nExpected,
   DoltliteRefsMutation xMutate,
-  void *pArg
+  void *pArg,
+  int bMask,
+  ChunkStoreRefsSnapshot *pSnapshot,
+  int *pHaveSnapshot,
+  CsWorkingSetMask **paMask,
+  int *pnMask
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ChunkStoreRefsSnapshot snapshot;
-  CsWorkingSetMask *aMask = 0;
-  int nMask = 0;
-  int nMasked = 0;
-  int bMask;
-  int haveSnapshot = 0;
   int i;
   int rc;
 
-  memset(&snapshot, 0, sizeof(snapshot));
+  memset(pSnapshot, 0, sizeof(*pSnapshot));
+  *pHaveSnapshot = 0;
+  if( paMask ) *paMask = 0;
+  if( pnMask ) *pnMask = 0;
 
   if( !cs || !xMutate || nExpected<0 || (nExpected>0 && !aExpected) ){
     return SQLITE_MISUSE;
@@ -715,8 +723,8 @@ int doltliteMutateRefsExpected(
     }
   }
 
-  rc = chunkStoreSnapshotRefs(cs, &snapshot);
-  if( rc==SQLITE_OK ) haveSnapshot = 1;
+  rc = chunkStoreSnapshotRefs(cs, pSnapshot);
+  if( rc==SQLITE_OK ) *pHaveSnapshot = 1;
   for(i=0; rc==SQLITE_OK && i<nExpected; i++){
     ProllyHash tip;
     int found = 0;
@@ -733,16 +741,51 @@ int doltliteMutateRefsExpected(
     }
   }
 
-  bMask = !cs->bDeferPublish
-       && (!db->autoCommit || doltliteTxnCheckoutOwnsGraphLock(db));
-  if( rc==SQLITE_OK && bMask ){
-    rc = chunkStoreCaptureWorkingSets(cs, &aMask, &nMask);
+  if( rc==SQLITE_OK && bMask && paMask && pnMask ){
+    rc = chunkStoreCaptureWorkingSets(cs, paMask, pnMask);
   }
   if( rc==SQLITE_OK ) rc = xMutate(db, cs, pArg);
   /* PersistWorkingSet refuses a conflicted working set. Walk the refs about
   ** to land, not the session hash, so abort helpers can still finish. */
-  if( rc==SQLITE_OK ) rc = checkLandingWorkingSetConflicts(cs);
-  if( rc==SQLITE_OK && bMask ){
+  if( rc==SQLITE_OK ) rc = doltliteCheckLandingWorkingSetConflicts(cs);
+  if( rc!=SQLITE_OK ){
+    if( paMask && pnMask ){
+      chunkStoreFreeWorkingSetMask(*paMask, *pnMask);
+      *paMask = 0;
+      *pnMask = 0;
+    }
+    if( *pHaveSnapshot ){
+      chunkStoreRestoreRefsSnapshot(cs, pSnapshot);
+      *pHaveSnapshot = 0;
+    }
+    chunkStoreUnlock(cs);
+  }
+  return rc;
+}
+
+int doltliteMutateRefsExpected(
+  sqlite3 *db,
+  const DoltliteBranchExpectation *aExpected,
+  int nExpected,
+  DoltliteRefsMutation xMutate,
+  void *pArg
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ChunkStoreRefsSnapshot snapshot;
+  CsWorkingSetMask *aMask = 0;
+  int nMask = 0;
+  int nMasked = 0;
+  int bMask;
+  int haveSnapshot = 0;
+  int rc;
+
+  bMask = cs && !cs->bDeferPublish
+       && (!db->autoCommit || doltliteTxnCheckoutOwnsGraphLock(db));
+  rc = mutateRefsLockAndRun(db, cs, aExpected, nExpected, xMutate, pArg,
+                            bMask, &snapshot, &haveSnapshot, &aMask, &nMask);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( bMask ){
     rc = chunkStoreMaskDeferredWorkingSets(cs, aMask, nMask, &nMasked);
   }
   if( rc==SQLITE_OK ){
@@ -831,52 +874,6 @@ int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg){
   return doltliteMutateRefsExpected(db, 0, 0, xMutate, pArg);
 }
 
-static int doltliteValidateRefsMutation(
-  sqlite3 *db,
-  DoltliteRefsMutation xValidate,
-  void *pArg
-){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ChunkStoreRefsSnapshot snapshot;
-  int haveSnapshot = 0;
-  int rc;
-
-  memset(&snapshot, 0, sizeof(snapshot));
-  if( !cs || !xValidate ) return SQLITE_MISUSE;
-  if( doltliteIsDetached(db) ) return SQLITE_READONLY;
-
-  rc = doltliteLockAndRefreshBusy(db, cs);
-  if( rc!=SQLITE_OK ) return rc;
-
-  rc = chunkStoreForceRefresh(cs);
-  if( rc!=SQLITE_OK ){
-    chunkStoreUnlock(cs);
-    doltliteInvalidateSessionWorkingState(db);
-    return rc;
-  }
-  {
-    ProllyHash head, tip;
-    int found = 0;
-    doltliteGetSessionHead(db, &head);
-    if( chunkStoreReadDiskBranchTip(cs, doltliteGetSessionBranch(db),
-                                    &tip, &found)!=SQLITE_OK
-     || (found && prollyHashCompare(&tip, &head)!=0)
-     || chunkStoreWorkingSetMovedFromBasis(cs, doltliteGetSessionBranch(db)) ){
-      doltliteInvalidateSessionWorkingState(db);
-    }
-  }
-
-  rc = chunkStoreSnapshotRefs(cs, &snapshot);
-  if( rc==SQLITE_OK ) haveSnapshot = 1;
-  if( rc==SQLITE_OK ) rc = xValidate(db, cs, pArg);
-  if( rc==SQLITE_OK ) rc = checkLandingWorkingSetConflicts(cs);
-  if( haveSnapshot ){
-    chunkStoreRestoreRefsSnapshot(cs, &snapshot);
-  }
-  chunkStoreUnlock(cs);
-  return rc;
-}
-
 /* Validate ref preconditions before invoking doltliteVcSealPrecheck(), so
 ** invalid ref commands inside BEGIN never fire sqlite3_commit_hook or roll
 ** back the caller's transaction. */
@@ -889,15 +886,67 @@ int doltlitePrecheckRefMutation(
   void *pArg
 ){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ChunkStoreRefsSnapshot snapshot;
+  int haveSnapshot = 0;
   int rc;
   if( pbHookApproved ) *pbHookApproved = 0;
   if( pbPrecheckFailed ) *pbPrecheckFailed = 0;
   if( !hadExplicitTxn ) return SQLITE_OK;
-  rc = doltliteValidateRefsMutation(db, xValidate, pArg);
+  rc = mutateRefsLockAndRun(db, cs, 0, 0, xValidate, pArg,
+                            0, &snapshot, &haveSnapshot, 0, 0);
+  if( rc==SQLITE_OK ){
+    if( haveSnapshot ) chunkStoreRestoreRefsSnapshot(cs, &snapshot);
+    chunkStoreUnlock(cs);
+  }
   if( rc!=SQLITE_OK ) return rc;
   rc = doltliteVcSealPrecheck(ctx, pbHookApproved);
   if( rc!=SQLITE_OK && pbPrecheckFailed ){
     *pbPrecheckFailed = 1;
+  }
+  return rc;
+}
+
+int doltliteRunRefPrecheck(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int *pbHookApproved,
+  int *pbPrecheckFailed,
+  DoltliteRefsMutation xValidate,
+  void *pArg,
+  int *pDryRun
+){
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  int bPrecheckFailed = 0;
+  int rc;
+  if( pDryRun ) *pDryRun = 1;
+  rc = doltlitePrecheckRefMutation(
+      ctx, hadExplicitTxn, pbHookApproved, &bPrecheckFailed, xValidate, pArg);
+  if( pDryRun ) *pDryRun = 0;
+  if( pbPrecheckFailed ) *pbPrecheckFailed = bPrecheckFailed;
+  if( bPrecheckFailed ){
+    (void)doltliteVcSealSavepointError(db);
+  }
+  return rc;
+}
+
+int doltliteVcSealRefMutationTxn(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int bHookApproved
+){
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  int rc;
+  if( hadExplicitTxn ){
+    int (*xHook)(void*) = db->xCommitCallback;
+    if( bHookApproved ) db->xCommitCallback = 0;
+    rc = doltliteVcSealBranchStyleTxn(db);
+    db->xCommitCallback = xHook;
+  }else{
+    rc = doltliteVcSealAutocommitSavepoint(db);
+  }
+  if( rc!=SQLITE_OK ){
+    doltliteVcResultSealError(ctx, db, rc);
   }
   return rc;
 }

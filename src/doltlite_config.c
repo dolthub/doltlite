@@ -10,6 +10,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_branch_int.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
 
@@ -148,13 +149,10 @@ static void doltliteDefaultBranchFunc(
       doltliteVcResultError(ctx, db, "branch name required");
       return;
     }
-    rc = doltlitePrecheckRefMutation(
+    rc = doltliteRunRefPrecheck(
         ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-        mutateDefaultBranch, (void*)zNew);
-    if( bPrecheckFailed ){
-      (void)doltliteVcSealSavepointError(db);
-      return;
-    }
+        mutateDefaultBranch, (void*)zNew, 0);
+    if( bPrecheckFailed ) return;
     if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateDefaultBranch, (void*)zNew);
     if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
       doltliteVcResultError(ctx, db,
@@ -172,16 +170,7 @@ static void doltliteDefaultBranchFunc(
       sqlite3_result_error_code(ctx, rc);
       return;
     }
-    if( hadExplicitTxn ){
-      int (*xHook)(void*) = db->xCommitCallback;
-      if( bHookApproved ) db->xCommitCallback = 0;
-      rc = doltliteVcSealBranchStyleTxn(db);
-      db->xCommitCallback = xHook;
-    }else{
-      rc = doltliteVcSealAutocommitSavepoint(db);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteVcResultSealError(ctx, db, rc);
+    if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
       return;
     }
     sqlite3_result_int(ctx, 0);

@@ -717,12 +717,14 @@ static int syncChunks(
   return rc;
 }
 
-/* FsRemote and LocalAsRemote both start with the vtable then ChunkStore*,
-** so chunk/refs reads can use one cast. */
+/* FsRemote and LocalAsRemote both start with this prefix so chunk/refs
+** reads, locking, and scoped refs checks share one implementation. */
 typedef struct RemoteStoreHdr RemoteStoreHdr;
 struct RemoteStoreHdr {
   DoltliteRemote base;
   ChunkStore *pStore;
+  int locked;
+  int bTolerateEmptyRefresh;
 };
 
 /* A sync asks the remote about every child of each node it walks, and those
@@ -733,8 +735,9 @@ typedef struct FsRemote FsRemote;
 struct FsRemote {
   DoltliteRemote base;
   ChunkStore *pStore;
-  ChunkStore store;
   int locked;
+  int bTolerateEmptyRefresh;
+  ChunkStore store;
 };
 
 static int remoteGetChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
@@ -854,34 +857,34 @@ static int localLockWithBusy(DoltliteRemote *pRemote, ChunkStore *cs){
   return rc;
 }
 
-static int fsLockAndForceRefresh(DoltliteRemote *pRemote, ChunkStore *cs){
+static int remoteEnsureLocked(RemoteStoreHdr *p){
   int nBusy = 0;
   int rc;
-  do {
-    rc = chunkStoreLockAndRefresh(cs);
-  }while( rc==SQLITE_BUSY && fsBusyRetry(pRemote, nBusy++) );
-  if( rc==SQLITE_OK ){
-    rc = chunkStoreForceRefresh(cs);
-    if( rc==SQLITE_CANTOPEN || rc==SQLITE_NOTADB ) rc = SQLITE_OK;
+  if( p->bTolerateEmptyRefresh && doltliteRemoteInterrupted(&p->base) ){
+    return SQLITE_INTERRUPT;
   }
-  if( rc!=SQLITE_OK ) chunkStoreUnlock(cs);
-  return rc;
-}
-
-static int fsEnsureLocked(FsRemote *p){
-  int rc;
-  if( doltliteRemoteInterrupted(&p->base) ) return SQLITE_INTERRUPT;
   if( p->locked ) return SQLITE_OK;
-  rc = fsLockAndForceRefresh(&p->base, &p->store);
-  if( rc!=SQLITE_OK ) return rc;
+  do {
+    rc = chunkStoreLockAndRefresh(p->pStore);
+  }while( rc==SQLITE_BUSY && fsBusyRetry(&p->base, nBusy++) );
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreForceRefresh(p->pStore);
+    if( p->bTolerateEmptyRefresh
+     && (rc==SQLITE_CANTOPEN || rc==SQLITE_NOTADB) ){
+      rc = SQLITE_OK;
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    chunkStoreUnlock(p->pStore);
+    return rc;
+  }
   p->locked = 1;
   return SQLITE_OK;
 }
 
 static int fsPutChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
                       const u8 *pData, int nData){
-  FsRemote *p = (FsRemote*)pRemote;
-  int rc = fsEnsureLocked(p);
+  int rc = remoteEnsureLocked((RemoteStoreHdr*)pRemote);
   if( rc!=SQLITE_OK ) return rc;
   return remotePutChunk(pRemote, pHash, pData, nData);
 }
@@ -901,20 +904,20 @@ static int fsGetRefs(DoltliteRemote *pRemote, u8 **ppData, int *pnData){
   return remoteGetRefs(pRemote, ppData, pnData);
 }
 
-static int fsSetRefs(DoltliteRemote *pRemote, const char *zBranch, int bForce,
-                     const u8 *pData, int nData){
-  FsRemote *p = (FsRemote*)pRemote;
+static int remoteSetRefs(DoltliteRemote *pRemote, const char *zBranch,
+                         int bForce, const u8 *pData, int nData){
+  RemoteStoreHdr *p = (RemoteStoreHdr*)pRemote;
   int bMissing = 0;
-  int rc = doltliteValidateScopedRefsUpdate(&p->store, pData, nData,
+  int rc = doltliteValidateScopedRefsUpdate(p->pStore, pData, nData,
                                             zBranch, bForce, &bMissing);
   if( rc==SQLITE_OK ){
-    rc = doltliteValidateRefsTargetGraph(&p->store, pData, nData, zBranch,
+    rc = doltliteValidateRefsTargetGraph(p->pStore, pData, nData, zBranch,
                                          &bMissing);
     if( rc==SQLITE_CORRUPT && bMissing ) rc = SQLITE_BUSY_SNAPSHOT;
   }
   if( bMissing ) p->base.bForceResumeScan = 1;
   if( rc!=SQLITE_OK ) return rc;
-  return doltliteInstallPushedRefsBlob(&p->store, pData, nData, zBranch);
+  return doltliteInstallPushedRefsBlob(p->pStore, pData, nData, zBranch);
 }
 
 static int fsSetRefsIf(
@@ -933,7 +936,7 @@ static int fsSetRefsIf(
   }else{
     memset(&expected, 0, sizeof(expected));
   }
-  rc = fsEnsureLocked(p);
+  rc = remoteEnsureLocked((RemoteStoreHdr*)p);
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashCompare(refsTableGetHash(&p->store.refs), &expected)!=0 ){
     chunkStoreRollback(&p->store);
@@ -941,7 +944,7 @@ static int fsSetRefsIf(
     p->locked = 0;
     return SQLITE_BUSY_SNAPSHOT;
   }
-  rc = fsSetRefs(pRemote, zBranch, bForce, pData, nData);
+  rc = remoteSetRefs(pRemote, zBranch, bForce, pData, nData);
   if( rc!=SQLITE_OK ){
     chunkStoreRollback(&p->store);
     chunkStoreUnlock(&p->store);
@@ -950,7 +953,7 @@ static int fsSetRefsIf(
   return rc;
 }
 
-static int fsCheckRefsIf(
+static int remoteCheckRefsIf(
   DoltliteRemote *pRemote,
   const ProllyHash *pExpectedRefsHash,
   const char *zBranch,
@@ -958,20 +961,20 @@ static int fsCheckRefsIf(
   const u8 *pData,
   int nData
 ){
-  FsRemote *p = (FsRemote*)pRemote;
-  int rc = fsEnsureLocked(p);
+  RemoteStoreHdr *p = (RemoteStoreHdr*)pRemote;
+  int rc = remoteEnsureLocked(p);
   if( rc!=SQLITE_OK ) return rc;
-  if( prollyHashCompare(refsTableGetHash(&p->store.refs),
+  if( prollyHashCompare(refsTableGetHash(&p->pStore->refs),
                         pExpectedRefsHash)!=0 ){
     rc = SQLITE_BUSY_SNAPSHOT;
   }
   if( rc==SQLITE_OK ){
     int bMissing = 0;
-    rc = doltliteValidateScopedRefsUpdate(&p->store, pData, nData,
+    rc = doltliteValidateScopedRefsUpdate(p->pStore, pData, nData,
                                           zBranch, bForce, &bMissing);
     if( bMissing ) p->base.bForceResumeScan = 1;
   }
-  chunkStoreUnlock(&p->store);
+  chunkStoreUnlock(p->pStore);
   p->locked = 0;
   return rc;
 }
@@ -1017,12 +1020,13 @@ static DoltliteRemote *fsRemoteOpen(
   p->base.bPutVerifies = 1;
   p->base.xHasChunks = remoteHasChunks;
   p->base.xGetRefs = fsGetRefs;
-  p->base.xSetRefs = fsSetRefs;
+  p->base.xSetRefs = remoteSetRefs;
   p->base.xSetRefsIf = fsSetRefsIf;
-  p->base.xCheckRefsIf = fsCheckRefsIf;
+  p->base.xCheckRefsIf = remoteCheckRefsIf;
   p->base.xCommit = fsCommit;
   p->base.xClose = fsClose;
   p->pStore = &p->store;
+  p->bTolerateEmptyRefresh = 1;
 
   rc = chunkStoreOpen(&p->store, pVfs, zPath, flags);
   if( rc!=SQLITE_OK ){
@@ -1076,6 +1080,7 @@ struct LocalAsRemote {
   DoltliteRemote base;
   ChunkStore *pStore;
   int locked;
+  int bTolerateEmptyRefresh;
   int bHadPending;
 };
 
@@ -1096,49 +1101,6 @@ static void remoteRestoreMaskedWorkingSets(
       }
     }
   }
-}
-
-static int remoteCheckLandingWorkingSetConflicts(ChunkStore *cs){
-  const BranchRef *aBr = 0;
-  u8 *aLands = 0;
-  int nBr = 0;
-  int iBr;
-  int rc = chunkStoreWorkingSetsToLand(cs, &aLands);
-  if( rc==SQLITE_OK ){
-    refsTableGetBranches(&cs->refs, &nBr, &aBr);
-    for(iBr=0; rc==SQLITE_OK && iBr<nBr; iBr++){
-      u8 *pWs = 0;
-      int nWs = 0;
-      ProllyHash conflicts;
-      if( !aBr[iBr].zName || !aLands[iBr] ) continue;
-      if( prollyHashIsEmpty(&aBr[iBr].workingSetHash) ) continue;
-      rc = chunkStoreGet(cs, &aBr[iBr].workingSetHash, &pWs, &nWs);
-      if( rc==SQLITE_OK ) rc = chunkStoreValidateWorkingSetBlob(pWs, nWs);
-      if( rc==SQLITE_OK ){
-        memcpy(conflicts.data, pWs + WS_CONFLICTS_OFF, PROLLY_HASH_SIZE);
-        if( !prollyHashIsEmpty(&conflicts) ) rc = SQLITE_CONSTRAINT;
-      }
-      sqlite3_free(pWs);
-    }
-  }
-  sqlite3_free(aLands);
-  return rc;
-}
-
-static int localEnsureLocked(LocalAsRemote *p){
-  int nBusy = 0;
-  int rc;
-  if( p->locked ) return SQLITE_OK;
-  do {
-    rc = chunkStoreLockAndRefresh(p->pStore);
-  }while( rc==SQLITE_BUSY && fsBusyRetry(&p->base, nBusy++) );
-  if( rc==SQLITE_OK ) rc = chunkStoreForceRefresh(p->pStore);
-  if( rc!=SQLITE_OK ){
-    chunkStoreUnlock(p->pStore);
-    return rc;
-  }
-  p->locked = 1;
-  return SQLITE_OK;
 }
 
 /* The commit adopts peer refs under the graph lock while preserving any
@@ -1273,22 +1235,6 @@ static int localPutChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
   return SQLITE_OK;
 }
 
-static int localSetRefs(DoltliteRemote *pRemote, const char *zBranch,
-                        int bForce, const u8 *pData, int nData){
-  LocalAsRemote *p = (LocalAsRemote*)pRemote;
-  int bMissing = 0;
-  int rc = doltliteValidateScopedRefsUpdate(p->pStore, pData, nData,
-                                            zBranch, bForce, &bMissing);
-  if( rc==SQLITE_OK ){
-    rc = doltliteValidateRefsTargetGraph(p->pStore, pData, nData, zBranch,
-                                         &bMissing);
-    if( rc==SQLITE_CORRUPT && bMissing ) rc = SQLITE_BUSY_SNAPSHOT;
-  }
-  if( bMissing ) p->base.bForceResumeScan = 1;
-  if( rc!=SQLITE_OK ) return rc;
-  return doltliteInstallPushedRefsBlob(p->pStore, pData, nData, zBranch);
-}
-
 static int localSetRefsIf(
   DoltliteRemote *pRemote,
   const ProllyHash *pExpectedRefsHash,
@@ -1307,33 +1253,7 @@ static int localSetRefsIf(
   if( prollyHashCompare(refsTableGetHash(&p->pStore->refs), &expected)!=0 ){
     return SQLITE_BUSY_SNAPSHOT;
   }
-  return localSetRefs(pRemote, zBranch, bForce, pData, nData);
-}
-
-static int localCheckRefsIf(
-  DoltliteRemote *pRemote,
-  const ProllyHash *pExpectedRefsHash,
-  const char *zBranch,
-  int bForce,
-  const u8 *pData,
-  int nData
-){
-  LocalAsRemote *p = (LocalAsRemote*)pRemote;
-  int rc = localEnsureLocked(p);
-  if( rc!=SQLITE_OK ) return rc;
-  if( prollyHashCompare(refsTableGetHash(&p->pStore->refs),
-                        pExpectedRefsHash)!=0 ){
-    rc = SQLITE_BUSY_SNAPSHOT;
-  }
-  if( rc==SQLITE_OK ){
-    int bMissing = 0;
-    rc = doltliteValidateScopedRefsUpdate(p->pStore, pData, nData,
-                                          zBranch, bForce, &bMissing);
-    if( bMissing ) p->base.bForceResumeScan = 1;
-  }
-  chunkStoreUnlock(p->pStore);
-  p->locked = 0;
-  return rc;
+  return remoteSetRefs(pRemote, zBranch, bForce, pData, nData);
 }
 
 static int localCommit(DoltliteRemote *pRemote){
@@ -1390,9 +1310,9 @@ static DoltliteRemote *doltliteLocalAsRemote(ChunkStore *pLocal,
   p->base.bPutVerifies = 1;
   p->base.xHasChunks = remoteHasChunks;
   p->base.xGetRefs = remoteGetRefs;
-  p->base.xSetRefs = localSetRefs;
+  p->base.xSetRefs = remoteSetRefs;
   p->base.xSetRefsIf = localSetRefsIf;
-  p->base.xCheckRefsIf = localCheckRefsIf;
+  p->base.xCheckRefsIf = remoteCheckRefsIf;
   p->base.xCommit = localCommit;
   p->base.xClose = localClose;
   p->pStore = pLocal;
@@ -2536,6 +2456,67 @@ static const TagRef *remoteFindTag(ChunkStore *pRefs, const char *zTag){
   return 0;
 }
 
+/* Load remote refs into *pRefs (and compute *pExpectedRefsHash if non-NULL).
+** SQLITE_NOTFOUND leaves *pRefs empty and returns SQLITE_OK. */
+static int remoteTagLoadRefs(
+  DoltliteRemote *pRemote,
+  ChunkStore *pRefs,
+  ProllyHash *pExpectedRefsHash
+){
+  u8 *refsData = 0;
+  int nRefsData = 0;
+  int rc;
+
+  memset(pRefs, 0, sizeof(*pRefs));
+  if( pExpectedRefsHash ) memset(pExpectedRefsHash, 0, sizeof(*pExpectedRefsHash));
+  rc = pRemote->xGetRefs(pRemote, &refsData, &nRefsData);
+  if( rc==SQLITE_NOTFOUND ){
+    rc = SQLITE_OK;
+  }else if( rc==SQLITE_OK && refsData && nRefsData>0 ){
+    if( pExpectedRefsHash ){
+      prollyHashCompute(refsData, nRefsData, pExpectedRefsHash);
+    }
+    rc = chunkStoreLoadRefsFromBlob(pRefs, refsData, nRefsData);
+  }
+  sqlite3_free(refsData);
+  return rc;
+}
+
+static int remoteTagPublishRefs(
+  DoltliteRemote *pRemote,
+  ChunkStore *pNextRefs,
+  const ProllyHash *pExpectedRefsHash,
+  const char *zTagName,
+  int bDelete
+){
+  u8 *newRefs = 0;
+  char *zScope = 0;
+  int nNewRefs = 0;
+  int rc;
+
+  rc = chunkStoreSerializeRefsToBlob(pNextRefs, &newRefs, &nNewRefs);
+  if( rc==SQLITE_OK ){
+    zScope = sqlite3_mprintf("%s%s%s", bDelete ? ":" : "",
+                             REMOTE_TAG_SCOPE_PREFIX, zTagName);
+    if( !zScope ) rc = SQLITE_NOMEM;
+  }
+  if( rc==SQLITE_OK ){
+    if( pRemote->xSetRefsIf ){
+      rc = pRemote->xSetRefsIf(
+          pRemote, pExpectedRefsHash, zScope, 1, newRefs, nNewRefs);
+    }else{
+      rc = pRemote->xSetRefs(pRemote, zScope, 1, newRefs, nNewRefs);
+    }
+  }
+  if( rc==SQLITE_OK ){
+    doltliteTestCrashFinalize("push");
+    rc = pRemote->xCommit(pRemote);
+  }
+  sqlite3_free(zScope);
+  sqlite3_free(newRefs);
+  return rc;
+}
+
 int doltlitePushTag(
   ChunkStore *pLocal,
   DoltliteRemote *pRemote,
@@ -2547,36 +2528,25 @@ int doltlitePushTag(
   TagRef localTag;
   ProllyHash tagCommit;
   ChunkStore originalRefs;
-  u8 *refsData = 0;
-  int nRefsData = 0;
   int attempt;
   int rc;
 
   if( !pLocalTag ) return SQLITE_NOTFOUND;
   memset(&localTag, 0, sizeof(localTag));
+  memset(&originalRefs, 0, sizeof(originalRefs));
   localTag.zName = sqlite3_mprintf("%s", pLocalTag->zName ? pLocalTag->zName : zTag);
   localTag.zTagger = sqlite3_mprintf("%s", pLocalTag->zTagger ? pLocalTag->zTagger : "");
   localTag.zEmail = sqlite3_mprintf("%s", pLocalTag->zEmail ? pLocalTag->zEmail : "");
   localTag.zMessage = sqlite3_mprintf("%s", pLocalTag->zMessage ? pLocalTag->zMessage : "");
   if( !localTag.zName || !localTag.zTagger || !localTag.zEmail || !localTag.zMessage ){
-    sqlite3_free(localTag.zName);
-    sqlite3_free(localTag.zTagger);
-    sqlite3_free(localTag.zEmail);
-    sqlite3_free(localTag.zMessage);
-    return SQLITE_NOMEM;
+    rc = SQLITE_NOMEM;
+    goto tag_done;
   }
   memcpy(&localTag.commitHash, &pLocalTag->commitHash, sizeof(localTag.commitHash));
   localTag.timestamp = pLocalTag->timestamp;
   memcpy(&tagCommit, &localTag.commitHash, sizeof(tagCommit));
-  memset(&originalRefs, 0, sizeof(originalRefs));
-  rc = pRemote->xGetRefs(pRemote, &refsData, &nRefsData);
-  if( rc==SQLITE_OK && refsData ){
-    rc = chunkStoreLoadRefsFromBlob(&originalRefs, refsData, nRefsData);
-  }else if( rc==SQLITE_NOTFOUND ){
-    rc = SQLITE_OK;
-  }
-  sqlite3_free(refsData);
-  refsData = 0;
+
+  rc = remoteTagLoadRefs(pRemote, &originalRefs, 0);
   if( rc!=SQLITE_OK ) goto tag_done;
   pOriginalTag = remoteFindTag(&originalRefs, localTag.zName);
   if( pOriginalTag && scopedTagsMatch(&localTag, 1, pOriginalTag, 1) ){
@@ -2591,10 +2561,7 @@ int doltlitePushTag(
     DoltliteRemote *pLocalSrc;
     ChunkStore nextRefs;
     const TagRef *pCurrentTag;
-    ProllyHash expectedRefsHash = {{0}};
-    u8 *newRefs = 0;
-    char *zScope = 0;
-    int nNewRefs = 0;
+    ProllyHash expectedRefsHash;
     int targetChanged = 0;
 
     remotePushRetryDelay(attempt);
@@ -2604,58 +2571,31 @@ int doltlitePushTag(
       rc = SQLITE_NOMEM;
       break;
     }
-    rc = syncChunks(pLocalSrc, pRemote, &tagCommit, 1,
-                              &originalRefs, 0);
+    rc = syncChunks(pLocalSrc, pRemote, &tagCommit, 1, &originalRefs, 0);
     pLocalSrc->xClose(pLocalSrc);
-    if( rc!=SQLITE_OK ) goto tag_attempt_done;
-
-    nRefsData = 0;
-    rc = pRemote->xGetRefs(pRemote, &refsData, &nRefsData);
-    if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
-    if( rc==SQLITE_OK && refsData && nRefsData>0 ){
-      prollyHashCompute(refsData, nRefsData, &expectedRefsHash);
-      rc = chunkStoreLoadRefsFromBlob(&nextRefs, refsData, nRefsData);
-    }
-    if( rc!=SQLITE_OK ) goto tag_attempt_done;
-    pCurrentTag = remoteFindTag(&nextRefs, localTag.zName);
-    if( !scopedTagsMatch(pOriginalTag, pOriginalTag!=0,
-                         pCurrentTag, pCurrentTag!=0) ){
-      targetChanged = 1;
-      rc = bLease ? SQLITE_MISMATCH : SQLITE_BUSY_SNAPSHOT;
-      goto tag_attempt_done;
-    }
-    if( pCurrentTag ) rc = chunkStoreDeleteTag(&nextRefs, localTag.zName);
     if( rc==SQLITE_OK ){
-      rc = chunkStoreAddTagFull(
-          &nextRefs, localTag.zName, &localTag.commitHash,
-          localTag.zTagger, localTag.zEmail,
-          localTag.timestamp, localTag.zMessage);
+      rc = remoteTagLoadRefs(pRemote, &nextRefs, &expectedRefsHash);
     }
     if( rc==SQLITE_OK ){
-      rc = chunkStoreSerializeRefsToBlob(&nextRefs, &newRefs, &nNewRefs);
-    }
-    if( rc==SQLITE_OK ){
-      zScope = sqlite3_mprintf("%s%s", REMOTE_TAG_SCOPE_PREFIX, localTag.zName);
-      if( !zScope ) rc = SQLITE_NOMEM;
-    }
-    if( rc==SQLITE_OK ){
-      if( pRemote->xSetRefsIf ){
-        rc = pRemote->xSetRefsIf(
-            pRemote, &expectedRefsHash, zScope, 1, newRefs, nNewRefs);
+      pCurrentTag = remoteFindTag(&nextRefs, localTag.zName);
+      if( !scopedTagsMatch(pOriginalTag, pOriginalTag!=0,
+                           pCurrentTag, pCurrentTag!=0) ){
+        targetChanged = 1;
+        rc = bLease ? SQLITE_MISMATCH : SQLITE_BUSY_SNAPSHOT;
       }else{
-        rc = pRemote->xSetRefs(pRemote, zScope, 1, newRefs, nNewRefs);
+        if( pCurrentTag ) rc = chunkStoreDeleteTag(&nextRefs, localTag.zName);
+        if( rc==SQLITE_OK ){
+          rc = chunkStoreAddTagFull(
+              &nextRefs, localTag.zName, &localTag.commitHash,
+              localTag.zTagger, localTag.zEmail,
+              localTag.timestamp, localTag.zMessage);
+        }
+        if( rc==SQLITE_OK ){
+          rc = remoteTagPublishRefs(pRemote, &nextRefs, &expectedRefsHash,
+                                    localTag.zName, 0);
+        }
       }
     }
-    if( rc==SQLITE_OK ){
-      doltliteTestCrashFinalize("push");
-      rc = pRemote->xCommit(pRemote);
-    }
-
-tag_attempt_done:
-    sqlite3_free(refsData);
-    refsData = 0;
-    sqlite3_free(zScope);
-    sqlite3_free(newRefs);
     chunkStoreClose(&nextRefs);
     if( rc!=SQLITE_BUSY_SNAPSHOT || targetChanged ) break;
   }
@@ -2680,20 +2620,10 @@ int doltliteDeleteRemoteTag(
 ){
   const TagRef *pOriginalTag;
   ChunkStore originalRefs;
-  u8 *refsData = 0;
-  int nRefsData = 0;
   int attempt;
   int rc;
 
-  memset(&originalRefs, 0, sizeof(originalRefs));
-  rc = pRemote->xGetRefs(pRemote, &refsData, &nRefsData);
-  if( rc==SQLITE_OK && refsData ){
-    rc = chunkStoreLoadRefsFromBlob(&originalRefs, refsData, nRefsData);
-  }else if( rc==SQLITE_NOTFOUND ){
-    rc = SQLITE_OK;
-  }
-  sqlite3_free(refsData);
-  refsData = 0;
+  rc = remoteTagLoadRefs(pRemote, &originalRefs, 0);
   if( rc!=SQLITE_OK ) goto delete_tag_done;
   pOriginalTag = remoteFindTag(&originalRefs, zTag);
   if( bLease ){
@@ -2708,54 +2638,24 @@ int doltliteDeleteRemoteTag(
   for(attempt=0; attempt<64; attempt++){
     ChunkStore nextRefs;
     const TagRef *pCurrentTag;
-    ProllyHash expectedRefsHash = {{0}};
-    u8 *newRefs = 0;
-    char *zScope = 0;
-    int nNewRefs = 0;
+    ProllyHash expectedRefsHash;
     int targetChanged = 0;
 
     remotePushRetryDelay(attempt);
-    memset(&nextRefs, 0, sizeof(nextRefs));
-    nRefsData = 0;
-    rc = pRemote->xGetRefs(pRemote, &refsData, &nRefsData);
-    if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
-    if( rc==SQLITE_OK && refsData && nRefsData>0 ){
-      prollyHashCompute(refsData, nRefsData, &expectedRefsHash);
-      rc = chunkStoreLoadRefsFromBlob(&nextRefs, refsData, nRefsData);
-    }
-    if( rc!=SQLITE_OK ) goto delete_tag_attempt_done;
-    pCurrentTag = remoteFindTag(&nextRefs, zTag);
-    if( !scopedTagsMatch(pOriginalTag, 1, pCurrentTag, pCurrentTag!=0) ){
-      targetChanged = 1;
-      rc = pCurrentTag ? SQLITE_BUSY_SNAPSHOT : SQLITE_NOTFOUND;
-      goto delete_tag_attempt_done;
-    }
-    rc = chunkStoreDeleteTag(&nextRefs, zTag);
+    rc = remoteTagLoadRefs(pRemote, &nextRefs, &expectedRefsHash);
     if( rc==SQLITE_OK ){
-      rc = chunkStoreSerializeRefsToBlob(&nextRefs, &newRefs, &nNewRefs);
-    }
-    if( rc==SQLITE_OK ){
-      zScope = sqlite3_mprintf(":%s%s", REMOTE_TAG_SCOPE_PREFIX, zTag);
-      if( !zScope ) rc = SQLITE_NOMEM;
-    }
-    if( rc==SQLITE_OK ){
-      if( pRemote->xSetRefsIf ){
-        rc = pRemote->xSetRefsIf(
-            pRemote, &expectedRefsHash, zScope, 1, newRefs, nNewRefs);
+      pCurrentTag = remoteFindTag(&nextRefs, zTag);
+      if( !scopedTagsMatch(pOriginalTag, 1, pCurrentTag, pCurrentTag!=0) ){
+        targetChanged = 1;
+        rc = pCurrentTag ? SQLITE_BUSY_SNAPSHOT : SQLITE_NOTFOUND;
       }else{
-        rc = pRemote->xSetRefs(pRemote, zScope, 1, newRefs, nNewRefs);
+        rc = chunkStoreDeleteTag(&nextRefs, zTag);
+        if( rc==SQLITE_OK ){
+          rc = remoteTagPublishRefs(pRemote, &nextRefs, &expectedRefsHash,
+                                    zTag, 1);
+        }
       }
     }
-    if( rc==SQLITE_OK ){
-      doltliteTestCrashFinalize("push");
-      rc = pRemote->xCommit(pRemote);
-    }
-
-delete_tag_attempt_done:
-    sqlite3_free(refsData);
-    refsData = 0;
-    sqlite3_free(zScope);
-    sqlite3_free(newRefs);
     chunkStoreClose(&nextRefs);
     if( rc!=SQLITE_BUSY_SNAPSHOT || targetChanged ) break;
   }
@@ -2839,7 +2739,7 @@ static int installFetchedRefs(
     }
   }
   if( rc==SQLITE_OK ){
-    rc = remoteCheckLandingWorkingSetConflicts(pLocal);
+    rc = doltliteCheckLandingWorkingSetConflicts(pLocal);
   }
   if( rc==SQLITE_OK ){
     rc = chunkStoreSerializeRefsToBlob(

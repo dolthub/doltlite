@@ -19,6 +19,21 @@ int branchNameEmpty(const char *zName);
 int doltliteRefreshBranchScopedTables(sqlite3 *db);
 int mutateBranchRef(sqlite3 *db, ChunkStore *cs, void *pArg);
 
+int doltliteRunRefPrecheck(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int *pbHookApproved,
+  int *pbPrecheckFailed,
+  DoltliteRefsMutation xValidate,
+  void *pArg,
+  int *pDryRun
+);
+int doltliteVcSealRefMutationTxn(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int bHookApproved
+);
+
 extern sqlite3_module doltliteBranchesModule;
 extern sqlite3_module doltliteRemoteBranchesModule;
 

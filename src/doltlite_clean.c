@@ -16,9 +16,7 @@ struct CleanNames {
 };
 
 static void cleanNamesClear(CleanNames *pNames){
-  int i;
-  for(i=0; i<pNames->n; i++) sqlite3_free(pNames->az[i]);
-  sqlite3_free(pNames->az);
+  doltliteFreeStringArray(pNames->az, pNames->n);
   memset(pNames, 0, sizeof(*pNames));
 }
 
@@ -202,45 +200,15 @@ static int cleanLoadAllLiveNames(sqlite3 *db, CleanNames *pNames){
   return rc;
 }
 
-static int cleanDropSchemas(sqlite3 *db){
-  CleanNames statements = {0};
-  sqlite3_stmt *pStmt = 0;
-  int i;
-  int rc = sqlite3_prepare_v2(db,
-      "SELECT type, name FROM main.sqlite_master "
-      "WHERE type IN ('view','trigger') ORDER BY type, name", -1, &pStmt, 0);
-  while( rc==SQLITE_OK && (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
-    const char *zType = (const char*)sqlite3_column_text(pStmt, 0);
-    const char *zName = (const char*)sqlite3_column_text(pStmt, 1);
-    char *zSql = sqlite3_mprintf("DROP %s main.\"%w\"", zType, zName);
-    rc = zSql ? cleanNamesAppend(&statements, zSql) : SQLITE_NOMEM;
-    sqlite3_free(zSql);
-  }
-  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
-  {
-    int rc2 = sqlite3_finalize(pStmt);
-    if( rc==SQLITE_OK ) rc = rc2;
-  }
-  for(i=0; rc==SQLITE_OK && i<statements.n; i++){
-    rc = sqlite3_exec(db, statements.az[i], 0, 0, 0);
-  }
-  cleanNamesClear(&statements);
-  return rc;
-}
-
 static int cleanDropTables(sqlite3 *db, const CleanNames *pNames){
   int i;
-  int rc = SQLITE_OK;
+  int rc;
   int fkeys = 0;
-  int ignored = 0;
-  rc = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &fkeys);
-  if( rc==SQLITE_OK && fkeys ){
-    rc = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 0, &ignored);
-  }
+  rc = doltliteSuspendForeignKeys(db, &fkeys);
   for(i=pNames->n-1; rc==SQLITE_OK && i>=0; i--){
     char *zSql;
     if( sqlite3_stricmp(pNames->az[i], "dolt_schemas")==0 ){
-      rc = cleanDropSchemas(db);
+      rc = doltliteDropViewsAndTriggers(db);
       continue;
     }
     zSql = sqlite3_mprintf("DROP TABLE main.\"%w\"", pNames->az[i]);
@@ -251,11 +219,7 @@ static int cleanDropTables(sqlite3 *db, const CleanNames *pNames){
     rc = sqlite3_exec(db, zSql, 0, 0, 0);
     sqlite3_free(zSql);
   }
-  if( fkeys ){
-    int rc2 = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &ignored);
-    if( rc==SQLITE_OK ) rc = rc2;
-  }
-  return rc;
+  return doltliteResumeForeignKeys(db, fkeys, rc);
 }
 
 static int cleanCheckIgnore(
