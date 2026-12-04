@@ -2466,21 +2466,17 @@ static int restoreFromCommitted(Btree *p){
       if( catalogParseHeaderEx(p->pCatalogCache, p->nCatalogCache,
                                &iFormat, &nTables, &q)
        && nTables==p->cat.n ){
+        const u8 *pEnd = p->pCatalogCache + p->nCatalogCache;
         rc = SQLITE_OK;
         for(i=0; i<nTables; i++){
-          Pgno iTable;
-          u8 flags;
-          int nSkip;
+          CatalogRawEntry e;
           struct TableEntry *pTE;
-          if( q + CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE
-              + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE
-              > p->pCatalogCache + p->nCatalogCache ){
+          if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
             rc = SQLITE_CORRUPT;
             break;
           }
-          iTable = (Pgno)prollyBtreeGetU32LE(q);
           pTE = &p->cat.a[i];
-          if( pTE->iTable!=iTable ){
+          if( pTE->iTable!=(Pgno)e.iTable ){
             rc = SQLITE_NOTFOUND;
             break;
           }
@@ -2489,39 +2485,11 @@ static int restoreFromCommitted(Btree *p){
             sqlite3_free(pTE->pPending);
             pTE->pPending = 0;
           }
-          q += CAT_ENTRY_ITABLE_SIZE;
-          flags = *q++;
-          pTE->flags = flags;
-          memcpy(pTE->root.data, q, PROLLY_HASH_SIZE);
-          q += PROLLY_HASH_SIZE;
-          memcpy(pTE->schemaHash.data, q, PROLLY_HASH_SIZE);
-          q += PROLLY_HASH_SIZE;
-          if( iFormat!=CATALOG_FORMAT_V3 ){
-            int nType, nName, nTbl;
-            if( q + 6 > p->pCatalogCache + p->nCatalogCache ){
-              rc = SQLITE_CORRUPT;
-              break;
-            }
-            nType = q[0] | (q[1]<<8);
-            nName = q[2] | (q[3]<<8);
-            nTbl = q[4] | (q[5]<<8);
-            q += 6;
-            nSkip = nType + nName + nTbl;
-          }else{
-            if( q + 2 > p->pCatalogCache + p->nCatalogCache ){
-              rc = SQLITE_CORRUPT;
-              break;
-            }
-            nSkip = q[0] | (q[1]<<8);
-            q += 2;
-          }
-          if( nSkip<0 || q + nSkip > p->pCatalogCache + p->nCatalogCache ){
-            rc = SQLITE_CORRUPT;
-            break;
-          }
-          q += nSkip;
+          pTE->flags = e.flags;
+          memcpy(pTE->root.data, e.pRoot, PROLLY_HASH_SIZE);
+          memcpy(pTE->schemaHash.data, e.pSchemaHash, PROLLY_HASH_SIZE);
         }
-        if( rc==SQLITE_OK && q!=p->pCatalogCache+p->nCatalogCache ){
+        if( rc==SQLITE_OK && q!=pEnd ){
           rc = SQLITE_CORRUPT;
         }
         if( rc==SQLITE_OK ) doltliteBtreeDropOrderMemos(p);

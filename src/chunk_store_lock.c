@@ -1360,7 +1360,7 @@ int chunkStoreRefreshIfChangedOrBusy(ChunkStore *cs, int *pChanged){
   return csRefreshIfChangedReadLocked(cs, pChanged, 1);
 }
 
-int chunkStoreForceRefresh(ChunkStore *cs){
+static int csForceReloadUnpinned(ChunkStore *cs, int bAdoptAll){
   int rc;
   int wasPinned;
   if( cs->isMemory || cs->isBuffer ) return SQLITE_OK;
@@ -1369,37 +1369,36 @@ int chunkStoreForceRefresh(ChunkStore *cs){
   if( cs->movedReadOnly ) return SQLITE_READONLY;
   /* Only the outermost lock holder reloads; inner holders keep the outer view. */
   if( cs->lockDepth != 1 + cs->nOuterLockHold ) return SQLITE_OK;
-  /* Skip a no-op WAL replay when the tail root still matches. Uncommitted
-  ** appends fall through so reload still reports SQLITE_BUSY_SNAPSHOT. */
-  if( cs->staging.nRecentUncommitted==0 && csDiskStateMatchesMemory(cs) ){
-    return SQLITE_OK;
+  if( bAdoptAll ){
+    if( cs->staging.nRecentUncommitted>0 ) return SQLITE_BUSY_SNAPSHOT;
+    /* Same sealed tail and no local ref edit: nothing to adopt. */
+    if( csDiskStateMatchesMemory(cs)
+     && prollyHashCompare(&cs->refs.refsHash,
+                          &cs->refs.committedRefsHash)==0 ){
+      return SQLITE_OK;
+    }
+  }else{
+    /* Skip a no-op WAL replay when the tail root still matches. Uncommitted
+    ** appends fall through so reload still reports SQLITE_BUSY_SNAPSHOT. */
+    if( cs->staging.nRecentUncommitted==0 && csDiskStateMatchesMemory(cs) ){
+      return SQLITE_OK;
+    }
   }
   /* VC writes need on-disk tips even under a pinned snapshot. */
   wasPinned = cs->snapshotPinned;
   cs->snapshotPinned = 0;
-  rc = csReloadFromDiskPreservingLocalRefs(cs);
+  rc = bAdoptAll ? csReloadFromDisk(cs)
+                 : csReloadFromDiskPreservingLocalRefs(cs);
   cs->snapshotPinned = wasPinned;
   return rc;
 }
 
+int chunkStoreForceRefresh(ChunkStore *cs){
+  return csForceReloadUnpinned(cs, 0);
+}
+
 int chunkStoreAdoptDiskState(ChunkStore *cs){
-  int rc;
-  int wasPinned;
-  if( cs->isMemory || cs->isBuffer ) return SQLITE_OK;
-  if( cs->movedReadOnly ) return SQLITE_READONLY;
-  if( cs->lockDepth != 1 + cs->nOuterLockHold ) return SQLITE_OK;
-  if( cs->staging.nRecentUncommitted>0 ) return SQLITE_BUSY_SNAPSHOT;
-  /* Same sealed tail and no local ref edit: nothing to adopt. */
-  if( csDiskStateMatchesMemory(cs)
-   && prollyHashCompare(&cs->refs.refsHash,
-                        &cs->refs.committedRefsHash)==0 ){
-    return SQLITE_OK;
-  }
-  wasPinned = cs->snapshotPinned;
-  cs->snapshotPinned = 0;
-  rc = csReloadFromDisk(cs);
-  cs->snapshotPinned = wasPinned;
-  return rc;
+  return csForceReloadUnpinned(cs, 1);
 }
 
 static int csReloadFromDisk(ChunkStore *cs){

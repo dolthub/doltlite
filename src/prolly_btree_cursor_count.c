@@ -178,6 +178,41 @@ static int countTreeIntRange(
   return SQLITE_OK;
 }
 
+int sortKeyFromUnpackedRecordBuffer(
+  BtCursor *pCur,
+  UnpackedRecord *pRec,
+  int nKeyField,
+  u8 **ppBuf,
+  int *pnAlloc,
+  int *pnOut,
+  u8 **ppScratchRec,
+  int *pnScratchRecAlloc
+){
+  int rc;
+  int nIntField = nKeyField>0 ? nKeyField : (int)pRec->nField;
+  if( unpackedRecordCanUseIntSortKey(pCur, pRec, nIntField) ){
+    return sortKeyFromUnpackedIntRecordBuffer(
+        pRec, nIntField, ppBuf, pnAlloc, pnOut);
+  }
+  rc = sortKeyFromMemPrefixCollBuffer(
+      pRec->aMem, (int)pRec->nField, nKeyField, pCur->pKeyInfo,
+      ppBuf, pnAlloc, pnOut);
+  if( rc==SQLITE_NOTFOUND ){
+    u8 *pLocalRec = 0;
+    int nLocalAlloc = 0;
+    int nSerKey = 0;
+    u8 **ppSer = ppScratchRec ? ppScratchRec : &pLocalRec;
+    int *pnSerAlloc = ppScratchRec ? pnScratchRecAlloc : &nLocalAlloc;
+    rc = serializeUnpackedRecordBuffer(pRec, ppSer, pnSerAlloc, &nSerKey);
+    if( rc==SQLITE_OK ){
+      rc = sortKeyFromRecordPrefixCollBuffer(
+          *ppSer, nSerKey, nKeyField, pCur->pKeyInfo, ppBuf, pnAlloc, pnOut);
+    }
+    sqlite3_free(pLocalRec);
+  }
+  return rc;
+}
+
 int sortKeyFromUnpackedForCount(
   BtCursor *pCur,
   UnpackedRecord *pRec,
@@ -185,32 +220,12 @@ int sortKeyFromUnpackedForCount(
   int *pnAlloc,
   int *pnOut
 ){
-  int rc;
   int nKeyField = 0;
   if( pCur->pKeyInfo && pRec->nField < pCur->pKeyInfo->nAllField ){
     nKeyField = (int)pRec->nField;
   }
-  if( unpackedRecordCanUseIntSortKey(
-        pCur, pRec, nKeyField>0 ? nKeyField : (int)pRec->nField) ){
-    return sortKeyFromUnpackedIntRecordBuffer(
-        pRec, nKeyField>0 ? nKeyField : (int)pRec->nField,
-        ppBuf, pnAlloc, pnOut);
-  }
-  rc = sortKeyFromMemPrefixCollBuffer(
-      pRec->aMem, (int)pRec->nField, nKeyField, pCur->pKeyInfo,
-      ppBuf, pnAlloc, pnOut);
-  if( rc==SQLITE_NOTFOUND ){
-    u8 *pSerKey = 0;
-    int nSerAlloc = 0;
-    int nSerKey = 0;
-    rc = serializeUnpackedRecordBuffer(pRec, &pSerKey, &nSerAlloc, &nSerKey);
-    if( rc==SQLITE_OK ){
-      rc = sortKeyFromRecordPrefixCollBuffer(
-          pSerKey, nSerKey, nKeyField, pCur->pKeyInfo, ppBuf, pnAlloc, pnOut);
-    }
-    sqlite3_free(pSerKey);
-  }
-  return rc;
+  return sortKeyFromUnpackedRecordBuffer(
+      pCur, pRec, nKeyField, ppBuf, pnAlloc, pnOut, 0, 0);
 }
 
 /* Exclusive end after a complete first field. Exact 9-byte numerics prefix

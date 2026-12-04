@@ -941,6 +941,37 @@ static int cursorCanonicalRowWrite(BtCursor *pCur){
   return (pCur->pBtree->db->mDbFlags & mask) != DBFLAG_InternalDml;
 }
 
+static int rebuildTrimmedRecord(
+  const u8 *pIn,
+  int hdrBytes,
+  int oldHdrSize,
+  int nNewType,
+  int nBody,
+  u8 **ppOut,
+  int *pnOut
+){
+  int nNewHdr = nNewType;
+  u8 *pOut;
+  if( nNewHdr<=126 ){
+    nNewHdr += 1;
+  }else{
+    int nVarint = sqlite3VarintLen(nNewHdr);
+    nNewHdr += nVarint;
+    if( nVarint<sqlite3VarintLen(nNewHdr) ) nNewHdr++;
+  }
+  pOut = sqlite3_malloc(nNewHdr + nBody);
+  if( !pOut ) return SQLITE_NOMEM;
+  if( sqlite3PutVarint(pOut, (u64)nNewHdr)!=nNewHdr-nNewType ){
+    sqlite3_free(pOut);
+    return SQLITE_OK;
+  }
+  memcpy(pOut + (nNewHdr-nNewType), pIn+hdrBytes, (size_t)nNewType);
+  if( nBody>0 ) memcpy(pOut+nNewHdr, pIn+oldHdrSize, (size_t)nBody);
+  *ppOut = pOut;
+  *pnOut = nNewHdr + nBody;
+  return SQLITE_OK;
+}
+
 /* Drop trailing NULLs that an absent field would already read as NULL.
 ** *ppOut is a new buffer when the record shrinks, otherwise left alone.
 ** The caller frees it. A record that does not parse is returned unchanged. */
@@ -954,8 +985,7 @@ static int trimTrailingAbsentNulls(
 ){
   DoltliteRecordInfo ri;
   u64 hdrSize;
-  int nKeep, drop, hdrBytes, nType, nNewType, nNewHdr, nBody, nOut, i;
-  u8 *pOut;
+  int nKeep, drop, hdrBytes, nType, nBody, i, rc;
 
   *pnOut = 0;
   if( !pTab || !pIn || nIn<=0 || !ppOut ) return SQLITE_OK;
@@ -993,37 +1023,15 @@ static int trimTrailingAbsentNulls(
       return SQLITE_OK;
     }
   }
-  nNewType = nType - drop;
-  nNewHdr = nNewType;
-  if( nNewHdr<=126 ){
-    nNewHdr += 1;
-  }else{
-    int nVarint = sqlite3VarintLen(nNewHdr);
-    nNewHdr += nVarint;
-    if( nVarint<sqlite3VarintLen(nNewHdr) ) nNewHdr++;
-  }
   nBody = ri.aOffset[nKeep] - (int)hdrSize;
   if( nBody<0 || (int)hdrSize+nBody>nIn ){
     doltliteRecordInfoClear(&ri);
     return SQLITE_OK;
   }
-  nOut = nNewHdr + nBody;
-  pOut = sqlite3_malloc(nOut);
-  if( !pOut ){
-    doltliteRecordInfoClear(&ri);
-    return SQLITE_NOMEM;
-  }
-  if( sqlite3PutVarint(pOut, (u64)nNewHdr)!=nNewHdr-nNewType ){
-    sqlite3_free(pOut);
-    doltliteRecordInfoClear(&ri);
-    return SQLITE_OK;
-  }
-  memcpy(pOut + (nNewHdr-nNewType), pIn+hdrBytes, (size_t)nNewType);
-  if( nBody>0 ) memcpy(pOut+nNewHdr, pIn+(int)hdrSize, (size_t)nBody);
-  *ppOut = pOut;
-  *pnOut = nOut;
+  rc = rebuildTrimmedRecord(pIn, hdrBytes, (int)hdrSize,
+                            nType - drop, nBody, ppOut, pnOut);
   doltliteRecordInfoClear(&ri);
-  return SQLITE_OK;
+  return rc;
 }
 
 /* Rewrite a row value built outside the insert path into the form an insert
@@ -1081,8 +1089,7 @@ static int trimTrailingAbsentNullsZeroTail(
   int *pnOut
 ){
   u64 hdrSize, st;
-  int hdrBytes, i, iEnd, nField = 0, nKeep, nNewType, nNewHdr, nBody;
-  u8 *pOut;
+  int hdrBytes, i, iEnd, nField = 0, nKeep;
 
   *pnOut = 0;
   if( !pTab || !pIn || nIn<=0 || !ppOut ) return SQLITE_OK;
@@ -1103,27 +1110,34 @@ static int trimTrailingAbsentNullsZeroTail(
     iEnd--;
   }
   if( nKeep==nField ) return SQLITE_OK;
-  nNewType = iEnd - hdrBytes;
-  nNewHdr = nNewType;
-  if( nNewHdr<=126 ){
-    nNewHdr += 1;
-  }else{
-    int nVarint = sqlite3VarintLen(nNewHdr);
-    nNewHdr += nVarint;
-    if( nVarint<sqlite3VarintLen(nNewHdr) ) nNewHdr++;
+  return rebuildTrimmedRecord(pIn, hdrBytes, (int)hdrSize,
+                              iEnd - hdrBytes, nIn - (int)hdrSize,
+                              ppOut, pnOut);
+}
+
+static int prepareCursorWrite(BtCursor *pCur){
+  int rc = syncSavepoints(pCur);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pCur->pgnoRoot==1 ){
+    rc = ensureStatementSavepointsCaptured(pCur->pBtree);
+    if( rc!=SQLITE_OK ) return rc;
+    pCur->pBtree->bMasterRootChangedTxn = 1;
   }
-  nBody = nIn - (int)hdrSize;
-  pOut = sqlite3_malloc(nNewHdr + nBody);
-  if( !pOut ) return SQLITE_NOMEM;
-  if( sqlite3PutVarint(pOut, (u64)nNewHdr)!=nNewHdr-nNewType ){
-    sqlite3_free(pOut);
-    return SQLITE_OK;
+  rc = saveAllCursors(pCur->pBtree, pCur->pBt, pCur->pgnoRoot, pCur);
+  if( rc!=SQLITE_OK ) return rc;
+  return ensureMutMap(pCur);
+}
+
+static struct TableEntry *rebindCursorAfterFlush(BtCursor *pCur){
+  struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+  if( pTE ){
+    prollyCursorClose(&pCur->pCur);
+    prollyCursorInit(&pCur->pCur, pCur->pBt->pStore, &pCur->pBt->cache,
+                     &pTE->root, pTE->flags);
+    prollyCursorAllowSparse(&pCur->pCur, 1);
+    pCur->pCur.bAllowPrefix = 1;
   }
-  memcpy(pOut + (nNewHdr-nNewType), pIn+hdrBytes, (size_t)nNewType);
-  if( nBody>0 ) memcpy(pOut+nNewHdr, pIn+(int)hdrSize, (size_t)nBody);
-  *ppOut = pOut;
-  *pnOut = nNewHdr + nBody;
-  return SQLITE_OK;
+  return pTE;
 }
 
 static int btCursorInsertImpl(
@@ -1156,24 +1170,12 @@ static int btCursorInsertImpl(
   assert( pCur->pBtree->inTrans==TRANS_WRITE );
   assert( pCur->curFlags & BTCF_WriteFlag );
 
-  rc = syncSavepoints(pCur);
-  if( rc!=SQLITE_OK ) return rc;
-
-  if( pCur->pgnoRoot==1 ){
-    rc = ensureStatementSavepointsCaptured(pCur->pBtree);
-    if( rc!=SQLITE_OK ) return rc;
-    pCur->pBtree->bMasterRootChangedTxn = 1;
-  }
-
-  rc = saveAllCursors(pCur->pBtree, pCur->pBt, pCur->pgnoRoot, pCur);
+  rc = prepareCursorWrite(pCur);
   if( rc!=SQLITE_OK ) return rc;
 
   if( pCur->curIntKey && !(pCur->curFlags & BTCF_Incrblob) ){
     prollyInvalidateIncrblobCursors(pCur->pBt, pCur->pgnoRoot, pPayload->nKey, 0);
   }
-
-  rc = ensureMutMap(pCur);
-  if( rc!=SQLITE_OK ) return rc;
 
   if( pCur->curIntKey ){
     const u8 *pData = (const u8*)pPayload->pData;
@@ -1347,18 +1349,8 @@ static int btCursorInsertImpl(
       Table *pTab = 0;
       ProllyAbsentNullCtx absentCtx = {0, 0};
       if( pCur->eState==CURSOR_VALID ){
-        if( pCur->mmActive
-         && (pCur->mergeSrc==MERGE_SRC_MUT
-             || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-          ProllyMutMapEntry *pEntry;
-          rc = currentMutMapEntry(pCur, &pEntry);
-          if( rc==SQLITE_OK ){
-            pCurrentKey = pEntry->pKey;
-            nCurrentKey = pEntry->nKey;
-          }
-        }else if( prollyCursorIsValid(&pCur->pCur) ){
-          prollyCursorKey(&pCur->pCur, &pCurrentKey, &nCurrentKey);
-        }
+        int rcKey = currentMergedKey(pCur, &pCurrentKey, &nCurrentKey);
+        if( rcKey!=SQLITE_OK && rcKey!=SQLITE_NOTFOUND ) rc = rcKey;
       }
       if( rc==SQLITE_OK && storePayload && !isIndex
        && cursorCanonicalRowWrite(pCur) ){
@@ -1592,16 +1584,7 @@ static int btCursorInsertImpl(
   CLEAR_CACHED_PAYLOAD(pCur);
   rc = flushMutMap(pCur);
   if( rc!=SQLITE_OK ) return rc;
-  {
-    struct TableEntry *pTE2 = findTable(pCur->pBtree, pCur->pgnoRoot);
-    if( pTE2 ){
-      prollyCursorClose(&pCur->pCur);
-      prollyCursorInit(&pCur->pCur, pCur->pBt->pStore, &pCur->pBt->cache,
-                       &pTE2->root, pTE2->flags);
-      prollyCursorAllowSparse(&pCur->pCur, 1);
-      pCur->pCur.bAllowPrefix = 1;
-    }
-  }
+  rebindCursorAfterFlush(pCur);
   if( pCur->curIntKey ){
     int res = 0;
     rc = prollyCursorSeekInt(&pCur->pCur, pPayload->nKey, &res);
@@ -1666,14 +1649,7 @@ int flushIfNeeded(BtCursor *pCur){
   rc = flushMutMap(pCur);
   if( rc!=SQLITE_OK ) return rc;
 
-  pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
-  if( pTE ){
-    prollyCursorClose(&pCur->pCur);
-    prollyCursorInit(&pCur->pCur, pCur->pBt->pStore, &pCur->pBt->cache,
-                     &pTE->root, pTE->flags);
-    prollyCursorAllowSparse(&pCur->pCur, 1);
-    pCur->pCur.bAllowPrefix = 1;
-  }
+  pTE = rebindCursorAfterFlush(pCur);
   /* Flush emptied the map; drop stale mmActive/mmIdx. */
   refreshCursorMutMapAliases(pCur->pBtree, pCur->pBt, pCur->pgnoRoot,
                              pTE ? (ProllyMutMap*)pTE->pPending : 0);
@@ -1747,20 +1723,46 @@ static int btreeDeleteImmediate(BtCursor *pCur){
   if( rc!=SQLITE_OK ){
     return rc;
   }
-
-  {
-    struct TableEntry *pTE2 = findTable(pCur->pBtree, pCur->pgnoRoot);
-    if( pTE2 ){
-      prollyCursorClose(&pCur->pCur);
-      prollyCursorInit(&pCur->pCur, pCur->pBt->pStore, &pCur->pBt->cache,
-                       &pTE2->root, pTE2->flags);
-      prollyCursorAllowSparse(&pCur->pCur, 1);
-      pCur->pCur.bAllowPrefix = 1;
-    }
-  }
-
+  rebindCursorAfterFlush(pCur);
   pCur->curFlags &= ~(BTCF_ValidNKey|BTCF_AtLast);
   return rc;
+}
+
+static int mutMapDeleteCursorKey(
+  BtCursor *pCur,
+  const u8 *pKey,
+  int nKey,
+  i64 iKey,
+  ProllyMutMapEntry **ppDelEntry
+){
+  int isExactMiss = pCur->mmExactMiss
+    && pCur->pMutMap
+    && pCur->mmMissGeneration==pCur->pMutMap->generation
+    && (pCur->curIntKey
+        ? pCur->mmMissIntKey==iKey
+        : (pCur->nMmMissKey==nKey
+           && memcmp(pCur->aSeekSortKey, pKey, nKey)==0));
+  if( isExactMiss ){
+    return prollyMutMapDeleteAbsent(pCur->pMutMap, pKey, nKey, iKey);
+  }
+  if( pCur->mmActive
+   && pCur->mmPhysActive
+   && pCur->pMutMap
+   && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
+    ProllyMutMapEntry *pEntry;
+    int rc = currentMutMapEntry(pCur, &pEntry);
+    int keyMatches;
+    if( rc!=SQLITE_OK ) return rc;
+    keyMatches = pCur->curIntKey
+      ? (prollyMutMapEntryIntKey(pEntry)==iKey)
+      : (pEntry->nKey==nKey && nKey>0 && memcmp(pEntry->pKey, pKey, nKey)==0);
+    if( pEntry->op==PROLLY_EDIT_INSERT && keyMatches ){
+      *ppDelEntry = pEntry;
+      return prollyMutMapDeleteEntry(pCur->pMutMap, pEntry);
+    }
+  }
+  return prollyMutMapDeleteGetEntry(pCur->pMutMap, pKey, nKey, iKey,
+                                    ppDelEntry);
 }
 int prollyBtCursorInsert(
   BtCursor *pCur,
@@ -1905,16 +1907,7 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
     }
   }
 
-  rc = syncSavepoints(pCur);
-  if( rc!=SQLITE_OK ) goto delete_cleanup;
-
-  if( pCur->pgnoRoot==1 ){
-    rc = ensureStatementSavepointsCaptured(pCur->pBtree);
-    if( rc!=SQLITE_OK ) goto delete_cleanup;
-    pCur->pBtree->bMasterRootChangedTxn = 1;
-  }
-
-  rc = saveAllCursors(pCur->pBtree, pCur->pBt, pCur->pgnoRoot, pCur);
+  rc = prepareCursorWrite(pCur);
   if( rc!=SQLITE_OK ) goto delete_cleanup;
 
   if( pCur->curIntKey && hasSavedKey ){
@@ -1924,9 +1917,6 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
         pCur->pBt, pCur->pgnoRoot, pSavedDelKey, nSavedDelKey);
   }
 
-  rc = ensureMutMap(pCur);
-  if( rc!=SQLITE_OK ) goto delete_cleanup;
-
   /* No key: no-op. Falling through would delete rowid 0 or ''. */
   if( !hasSavedKey ){
     rc = SQLITE_OK;
@@ -1934,67 +1924,11 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
   }
   if( pCur->curIntKey ){
     iKey = savedIntKey;
-    if( pCur->mmExactMiss
-     && pCur->pMutMap
-     && pCur->mmMissGeneration==pCur->pMutMap->generation
-     && pCur->mmMissIntKey==iKey ){
-      rc = prollyMutMapDeleteAbsent(pCur->pMutMap, NULL, 0, iKey);
-    }else if( pCur->mmActive
-     && pCur->mmPhysActive
-     && pCur->pMutMap
-     && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-      ProllyMutMapEntry *pEntry;
-      int rcEntry = currentMutMapEntry(pCur, &pEntry);
-      if( rcEntry!=SQLITE_OK ){
-        rc = rcEntry;
-        goto delete_cleanup;
-      }
-      if( pEntry->op==PROLLY_EDIT_INSERT
-       && prollyMutMapEntryIntKey(pEntry)==iKey ){
-        rc = prollyMutMapDeleteEntry(pCur->pMutMap, pEntry);
-        pDelEntry = pEntry;
-      }else{
-        rc = prollyMutMapDeleteGetEntry(pCur->pMutMap, NULL, 0, iKey,
-                                        &pDelEntry);
-      }
-    }else{
-      rc = prollyMutMapDeleteGetEntry(pCur->pMutMap, NULL, 0, iKey,
-                                      &pDelEntry);
-    }
-  } else {
+  }else{
     pKey = pSavedDelKey;
     nKey = nSavedDelKey;
-    if( pCur->mmExactMiss
-     && pCur->pMutMap
-     && pCur->mmMissGeneration==pCur->pMutMap->generation
-     && pCur->nMmMissKey==nKey
-     && memcmp(pCur->aSeekSortKey, pKey, nKey)==0 ){
-      rc = prollyMutMapDeleteAbsent(pCur->pMutMap, pKey, nKey, 0);
-    }else if( pCur->mmActive
-     && pCur->mmPhysActive
-     && pCur->pMutMap
-     && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-      ProllyMutMapEntry *pEntry;
-      int rcEntry = currentMutMapEntry(pCur, &pEntry);
-      if( rcEntry!=SQLITE_OK ){
-        rc = rcEntry;
-        goto delete_cleanup;
-      }
-      if( pEntry->op==PROLLY_EDIT_INSERT
-       && pEntry->nKey==nKey
-       && nKey>0
-       && memcmp(pEntry->pKey, pKey, nKey)==0 ){
-        rc = prollyMutMapDeleteEntry(pCur->pMutMap, pEntry);
-        pDelEntry = pEntry;
-      }else{
-        rc = prollyMutMapDeleteGetEntry(pCur->pMutMap, pKey, nKey, 0,
-                                        &pDelEntry);
-      }
-    }else{
-      rc = prollyMutMapDeleteGetEntry(pCur->pMutMap, pKey, nKey, 0,
-                                      &pDelEntry);
-    }
   }
+  rc = mutMapDeleteCursorKey(pCur, pKey, nKey, iKey, &pDelEntry);
 
   if( rc!=SQLITE_OK ) goto delete_cleanup;
   if( pDelEntry && prollyCursorIsValid(&pCur->pCur) ){

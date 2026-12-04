@@ -1962,58 +1962,72 @@ static int csReadChunkLocal(
   return csReadChunk(cs, &e, hash, ppData, pnData);
 }
 
-static int csAncestorVisitedAdd(
-  ProllyHash **paVisited,
-  int *pnVisited,
-  int *pnAlloc,
-  int **paHT,
-  int *pnHT,
-  const ProllyHash *pHash
+typedef struct CsHashQueue CsHashQueue;
+struct CsHashQueue {
+  ProllyHash *aVisited;
+  int *aHT;
+  int nVisited;
+  int nAlloc;
+  int nHT;
+};
+
+static void csHashQueueFree(CsHashQueue *q){
+  sqlite3_free(q->aVisited);
+  sqlite3_free(q->aHT);
+  memset(q, 0, sizeof(*q));
+}
+
+static int csHashQueueAdd(
+  CsHashQueue *q,
+  const ProllyHash *pHash,
+  int nMax
 ){
   u32 mask, slot;
   if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  if( *pnHT > 0 ){
-    mask = (u32)(*pnHT - 1);
+  if( q->nHT > 0 ){
+    mask = (u32)(q->nHT - 1);
     slot = CS_READ_U32(pHash->data) & mask;
-    while( (*paHT)[slot] >= 0 ){
-      if( prollyHashCompare(&(*paVisited)[(*paHT)[slot]], pHash)==0 ){
+    while( q->aHT[slot] >= 0 ){
+      if( prollyHashCompare(&q->aVisited[q->aHT[slot]], pHash)==0 ){
         return SQLITE_OK;
       }
       slot = (slot + 1) & mask;
     }
   }
-  if( *pnVisited >= CS_ANCESTOR_WALK_MAX ) return SQLITE_OK;
-  if( *pnVisited >= *pnAlloc ){
-    int nNew = *pnAlloc ? (*pnAlloc * 2) : 64;
+  if( nMax>0 && q->nVisited >= nMax ) return SQLITE_OK;
+  if( q->nVisited >= q->nAlloc ){
+    int nNew;
     int nHTNew = 128;
     ProllyHash *aNewV;
     int *aNewHT;
     int i;
-    if( nNew > CS_ANCESTOR_WALK_MAX ) nNew = CS_ANCESTOR_WALK_MAX;
+    if( nMax<=0 && q->nVisited >= INT_MAX / 4 ) return SQLITE_NOMEM;
+    nNew = q->nAlloc ? (q->nAlloc * 2) : 64;
+    if( nMax>0 && nNew > nMax ) nNew = nMax;
     while( nHTNew < nNew * 2 ) nHTNew *= 2;
-    aNewV = (ProllyHash*)sqlite3_realloc64(*paVisited,
+    aNewV = (ProllyHash*)sqlite3_realloc64(q->aVisited,
               (sqlite3_uint64)nNew * sizeof(ProllyHash));
     if( !aNewV ) return SQLITE_NOMEM;
-    *paVisited = aNewV;
-    *pnAlloc = nNew;
+    q->aVisited = aNewV;
+    q->nAlloc = nNew;
     aNewHT = (int*)sqlite3_malloc64((sqlite3_uint64)nHTNew * sizeof(int));
     if( !aNewHT ) return SQLITE_NOMEM;
     memset(aNewHT, 0xff, (size_t)nHTNew * sizeof(int));
     mask = (u32)(nHTNew - 1);
-    for(i=0; i<*pnVisited; i++){
-      slot = CS_READ_U32((*paVisited)[i].data) & mask;
+    for(i=0; i<q->nVisited; i++){
+      slot = CS_READ_U32(q->aVisited[i].data) & mask;
       while( aNewHT[slot] >= 0 ) slot = (slot + 1) & mask;
       aNewHT[slot] = i;
     }
-    sqlite3_free(*paHT);
-    *paHT = aNewHT;
-    *pnHT = nHTNew;
+    sqlite3_free(q->aHT);
+    q->aHT = aNewHT;
+    q->nHT = nHTNew;
   }
-  mask = (u32)(*pnHT - 1);
+  mask = (u32)(q->nHT - 1);
   slot = CS_READ_U32(pHash->data) & mask;
-  while( (*paHT)[slot] >= 0 ) slot = (slot + 1) & mask;
-  (*paVisited)[*pnVisited] = *pHash;
-  (*paHT)[slot] = (*pnVisited)++;
+  while( q->aHT[slot] >= 0 ) slot = (slot + 1) & mask;
+  q->aVisited[q->nVisited] = *pHash;
+  q->aHT[slot] = q->nVisited++;
   return SQLITE_OK;
 }
 
@@ -2025,14 +2039,11 @@ int csStoreHasAnyBranchTipOrAncestor(
   int nBr,
   int *pHas
 ){
-  ProllyHash *aVisited = 0;
-  int *aHT = 0;
-  int nVisited = 0;
-  int nAlloc = 0;
-  int nHT = 0;
+  CsHashQueue q;
   int head = 0;
   int i, rc = SQLITE_OK;
 
+  memset(&q, 0, sizeof(q));
   *pHas = 0;
   for(i=0; i<nBr; i++){
     const ProllyHash *pTip = &aBr[i].commitHash;
@@ -2066,12 +2077,11 @@ int csStoreHasAnyBranchTipOrAncestor(
   if( rc!=SQLITE_OK ) return rc;
 
   for(i=0; i<nBr && rc==SQLITE_OK; i++){
-    rc = csAncestorVisitedAdd(&aVisited, &nVisited, &nAlloc, &aHT, &nHT,
-                              &aBr[i].commitHash);
+    rc = csHashQueueAdd(&q, &aBr[i].commitHash, CS_ANCESTOR_WALK_MAX);
   }
 
-  while( rc==SQLITE_OK && head < nVisited ){
-    ProllyHash cur = aVisited[head++];
+  while( rc==SQLITE_OK && head < q.nVisited ){
+    ProllyHash cur = q.aVisited[head++];
     ProllyHash aPar[CS_COMMIT_MAX_PARENTS];
     u8 *pData = 0;
     int nData = 0;
@@ -2093,8 +2103,7 @@ int csStoreHasAnyBranchTipOrAncestor(
           *pHas = 1;
           break;
         }
-        rc = csAncestorVisitedAdd(&aVisited, &nVisited, &nAlloc, &aHT, &nHT,
-                                  &aPar[j]);
+        rc = csHashQueueAdd(&q, &aPar[j], CS_ANCESTOR_WALK_MAX);
         if( rc!=SQLITE_OK ) break;
       }
     }
@@ -2102,8 +2111,7 @@ int csStoreHasAnyBranchTipOrAncestor(
     if( *pHas ) break;
   }
 
-  sqlite3_free(aVisited);
-  sqlite3_free(aHT);
+  csHashQueueFree(&q);
   return rc;
 }
 
@@ -2430,37 +2438,18 @@ static int csSourceCommitSwept(ChunkStore *cs, int *pSwept){
 }
 
 /* Chunks leave the store only when a gc replaces the file, which forces a
-** full reload; without one since the first hit, every hit still holds. A
-** swept hit matters only if this batch references it; one left by abandoned
-** work does not. */
-int csVerifyStoredHits(ChunkStore *cs){
+** full reload; without one since the first hit, every hit still holds. When
+** bOnlyMentioned is set, a swept hit matters only if this batch references
+** it; one left by abandoned work does not. */
+static int csCheckStoredHits(
+  ChunkStore *cs,
+  int bOnlyMentioned,
+  int *pSwept
+){
   int i;
-  int bSwept = 0;
-  int rc = csSourceCommitSwept(cs, &bSwept);
-  if( rc!=SQLITE_OK ) return rc;
-  if( bSwept ) return SQLITE_BUSY;
-  if( cs->nStoredHit==0 && !cs->storedHitLost ) return SQLITE_OK;
-  if( cs->reloadGen==cs->storedHitReloadGen ) return SQLITE_OK;
-  if( cs->storedHitLost ) return SQLITE_BUSY;
-  for(i=0; i<cs->nStoredHit; i++){
-    int has = 0;
-    rc = chunkStoreHas(cs, &cs->aStoredHit[i], &has);
-    if( rc!=SQLITE_OK ) return rc;
-    if( !has
-     && (prollyHashCompare(&cs->refs.refsHash, &cs->aStoredHit[i])==0
-      || cs->staging.nRecentUncommitted>0
-      || csPendingMentions(cs, &cs->aStoredHit[i])) ){
-      return SQLITE_BUSY;
-    }
-  }
-  return SQLITE_OK;
-}
-
-/* For a command about to read back what it built: any swept hit may be
-** part of it. */
-int chunkStoreStoredHitSwept(ChunkStore *cs, int *pSwept){
-  int i;
-  int rc = csSourceCommitSwept(cs, pSwept);
+  int rc;
+  *pSwept = 0;
+  rc = csSourceCommitSwept(cs, pSwept);
   if( rc!=SQLITE_OK || *pSwept ) return rc;
   if( cs->nStoredHit==0 && !cs->storedHitLost ) return SQLITE_OK;
   if( cs->reloadGen==cs->storedHitReloadGen ) return SQLITE_OK;
@@ -2472,12 +2461,29 @@ int chunkStoreStoredHitSwept(ChunkStore *cs, int *pSwept){
     int has = 0;
     rc = chunkStoreHas(cs, &cs->aStoredHit[i], &has);
     if( rc!=SQLITE_OK ) return rc;
-    if( !has ){
+    if( !has
+     && (!bOnlyMentioned
+         || prollyHashCompare(&cs->refs.refsHash, &cs->aStoredHit[i])==0
+         || cs->staging.nRecentUncommitted>0
+         || csPendingMentions(cs, &cs->aStoredHit[i])) ){
       *pSwept = 1;
       return SQLITE_OK;
     }
   }
   return SQLITE_OK;
+}
+
+int csVerifyStoredHits(ChunkStore *cs){
+  int bSwept = 0;
+  int rc = csCheckStoredHits(cs, 1, &bSwept);
+  if( rc!=SQLITE_OK ) return rc;
+  return bSwept ? SQLITE_BUSY : SQLITE_OK;
+}
+
+/* For a command about to read back what it built: any swept hit may be
+** part of it. */
+int chunkStoreStoredHitSwept(ChunkStore *cs, int *pSwept){
+  return csCheckStoredHits(cs, 0, pSwept);
 }
 
 void chunkStoreClearStoredHits(ChunkStore *cs){
@@ -2488,6 +2494,74 @@ void chunkStoreClearStoredHits(ChunkStore *cs){
 #define CS_MAX_CHUNK_OVERHEAD \
   (CS_WAL_CHUNK_HDR_SIZE > (4 + CHUNK_STORE_BORROW_PAD) \
     ? CS_WAL_CHUNK_HDR_SIZE : (4 + CHUNK_STORE_BORROW_PAD))
+
+static int csStageChunk(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const u8 *pPrefix,
+  int nPrefix,
+  i64 nZeroTail
+){
+  int rc;
+  int nData = (int)((i64)nPrefix + nZeroTail);
+  int bHas = 0;
+
+  assert( nZeroTail==0 || !cs->isMemory );
+  prollyStatAdd(cs->pStats, nHashBytes, (u64)nData);
+
+  rc = chunkStoreHas(cs, pHash, &bHas);
+  if( rc!=SQLITE_OK ) return rc;
+  if( bHas ){
+    csNoteStoredHit(cs, pHash);
+    return SQLITE_OK;
+  }
+
+  rc = csGrowPending(cs);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( cs->isMemory ){
+    rc = csGrowWriteBuf(cs, (i64)4 + nPrefix + CHUNK_STORE_BORROW_PAD);
+  }else{
+    rc = csGrowWriteBuf(cs, (i64)CS_WAL_CHUNK_HDR_SIZE + nPrefix);
+  }
+  if( rc!=SQLITE_OK ) return rc;
+
+  {
+    ChunkIndexEntry *e = &cs->staging.aPending[cs->staging.nPending];
+    e->hash = *pHash;
+    e->offset = cs->staging.iMemBase + cs->staging.nWriteBuf;
+    if( !cs->isMemory ) e->offset += CS_WAL_CHUNK_LEN_OFF;
+    e->size = nData;
+    cs->staging.aPendingZeroTail[cs->staging.nPending] = nZeroTail;
+    cs->staging.nPending++;
+  }
+
+  if( cs->isMemory ){
+    CS_WRITE_U32(cs->staging.pWriteBuf + cs->staging.nWriteBuf, (u32)nData);
+    cs->staging.nWriteBuf += 4;
+  }else{
+    csFillChunkHdr(cs->staging.pWriteBuf + cs->staging.nWriteBuf,
+                   pHash, (u32)nData);
+    cs->staging.nWriteBuf += CS_WAL_CHUNK_HDR_SIZE;
+  }
+  if( nPrefix > 0 ){
+    memcpy(cs->staging.pWriteBuf + cs->staging.nWriteBuf, pPrefix, nPrefix);
+    cs->staging.nWriteBuf += nPrefix;
+  }
+  if( cs->isMemory ){
+    memset(cs->staging.pWriteBuf + cs->staging.nWriteBuf, 0,
+           CHUNK_STORE_BORROW_PAD);
+    cs->staging.nWriteBuf += CHUNK_STORE_BORROW_PAD;
+  }
+
+  if( cs->staging.nWriteBuf >= csPendingDrainLimit() ){
+    rc = csDrainPendingToWal(cs);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  prollyStatAdd(cs->pStats, nChunkWrite, 1);
+  return SQLITE_OK;
+}
 
 static int csPutChunk(
   ChunkStore *cs,
@@ -2515,70 +2589,13 @@ int chunkStorePutHashed(
   int nData,
   const ProllyHash *pHash
 ){
-  int rc;
   ProllyHash h = *pHash;
 
   if( cs->notADatabase ) return SQLITE_NOTADB;
   if( nData<0 || nData > 0x7fffffff - CS_MAX_CHUNK_OVERHEAD ){
     return SQLITE_TOOBIG;
   }
-  prollyStatAdd(cs->pStats, nHashBytes, (u64)nData);
-
-  {
-    int bHas = 0;
-    int hasRc = chunkStoreHas(cs, &h, &bHas);
-    if( hasRc==SQLITE_OK && bHas ){
-      csNoteStoredHit(cs, &h);
-      return SQLITE_OK;
-    }
-    if( hasRc!=SQLITE_OK ) return hasRc;
-  }
-
-  rc = csGrowPending(cs);
-  if( rc != SQLITE_OK ) return rc;
-
-  if( cs->isMemory ){
-    rc = csGrowWriteBuf(cs, (i64)4 + nData + CHUNK_STORE_BORROW_PAD);
-  }else{
-    rc = csGrowWriteBuf(cs, (i64)CS_WAL_CHUNK_HDR_SIZE + nData);
-  }
-  if( rc != SQLITE_OK ) return rc;
-
-  {
-    ChunkIndexEntry *e = &cs->staging.aPending[cs->staging.nPending];
-    e->hash = h;
-    e->offset = cs->staging.iMemBase + cs->staging.nWriteBuf;
-    if( !cs->isMemory ) e->offset += CS_WAL_CHUNK_LEN_OFF;
-    e->size = nData;
-    cs->staging.aPendingZeroTail[cs->staging.nPending] = 0;
-    cs->staging.nPending++;
-  }
-
-  if( cs->isMemory ){
-    CS_WRITE_U32(cs->staging.pWriteBuf + cs->staging.nWriteBuf, (u32)nData);
-    cs->staging.nWriteBuf += 4;
-  }else{
-    csFillChunkHdr(cs->staging.pWriteBuf + cs->staging.nWriteBuf,
-                   &h, (u32)nData);
-    cs->staging.nWriteBuf += CS_WAL_CHUNK_HDR_SIZE;
-  }
-  if( nData > 0 ){
-    memcpy(cs->staging.pWriteBuf + cs->staging.nWriteBuf, pData, nData);
-    cs->staging.nWriteBuf += nData;
-  }
-  if( cs->isMemory ){
-    memset(cs->staging.pWriteBuf + cs->staging.nWriteBuf, 0,
-           CHUNK_STORE_BORROW_PAD);
-    cs->staging.nWriteBuf += CHUNK_STORE_BORROW_PAD;
-  }
-
-  if( cs->staging.nWriteBuf >= csPendingDrainLimit() ){
-    rc = csDrainPendingToWal(cs);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-
-  prollyStatAdd(cs->pStats, nChunkWrite, 1);
-  return SQLITE_OK;
+  return csStageChunk(cs, &h, pData, nData, 0);
 }
 
 int chunkStorePut(
@@ -2633,48 +2650,8 @@ int chunkStorePutSparse(
   }
 
   prollyHashComputeZeroTail(pPrefix, nPrefix, nZeroTail, &h);
-  prollyStatAdd(cs->pStats, nHashBytes, (u64)nData);
   if( pHash ) memcpy(pHash, &h, sizeof(ProllyHash));
-
-  {
-    int bHas = 0;
-    int hasRc = chunkStoreHas(cs, &h, &bHas);
-    if( hasRc==SQLITE_OK && bHas ){
-      csNoteStoredHit(cs, &h);
-      return SQLITE_OK;
-    }
-    if( hasRc!=SQLITE_OK ) return hasRc;
-  }
-
-  rc = csGrowPending(cs);
-  if( rc != SQLITE_OK ) return rc;
-  rc = csGrowWriteBuf(cs, (i64)CS_WAL_CHUNK_HDR_SIZE + nPrefix);
-  if( rc != SQLITE_OK ) return rc;
-
-  {
-    ChunkIndexEntry *e = &cs->staging.aPending[cs->staging.nPending];
-    e->hash = h;
-    e->offset = (i64)cs->staging.nWriteBuf + CS_WAL_CHUNK_LEN_OFF;
-    e->size = nData;
-    cs->staging.aPendingZeroTail[cs->staging.nPending] = nZeroTail;
-    cs->staging.nPending++;
-  }
-
-  csFillChunkHdr(cs->staging.pWriteBuf + cs->staging.nWriteBuf,
-                 &h, (u32)nData);
-  cs->staging.nWriteBuf += CS_WAL_CHUNK_HDR_SIZE;
-  if( nPrefix>0 ){
-    memcpy(cs->staging.pWriteBuf + cs->staging.nWriteBuf, pPrefix, nPrefix);
-    cs->staging.nWriteBuf += nPrefix;
-  }
-
-  if( cs->staging.nWriteBuf >= csPendingDrainLimit() ){
-    rc = csDrainPendingToWal(cs);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-
-  prollyStatAdd(cs->pStats, nChunkWrite, 1);
-  return SQLITE_OK;
+  return csStageChunk(cs, &h, pPrefix, nPrefix, nZeroTail);
 }
 
 static int csCopyEntries(
@@ -2700,71 +2677,14 @@ static int csCopyEntries(
   return SQLITE_OK;
 }
 
-typedef struct CsCopyWalkCtx CsCopyWalkCtx;
-struct CsCopyWalkCtx {
-  ProllyHash *aVisited;
-  int *aHT;
-  int nVisited;
-  int nAlloc;
-  int nHT;
-};
-
-static int csCopyVisitedAdd(CsCopyWalkCtx *p, const ProllyHash *pHash){
-  u32 mask, slot;
-  if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  if( p->nHT > 0 ){
-    mask = (u32)(p->nHT - 1);
-    slot = CS_READ_U32(pHash->data) & mask;
-    while( p->aHT[slot] >= 0 ){
-      if( prollyHashCompare(&p->aVisited[p->aHT[slot]], pHash)==0 ){
-        return SQLITE_OK;
-      }
-      slot = (slot + 1) & mask;
-    }
-  }
-  if( p->nVisited >= p->nAlloc ){
-    int nNew;
-    int nHTNew = 128;
-    ProllyHash *aNewV;
-    int *aNewHT;
-    int i;
-    if( p->nVisited >= INT_MAX / 4 ) return SQLITE_NOMEM;
-    nNew = p->nAlloc ? (p->nAlloc * 2) : 64;
-    while( nHTNew < nNew * 2 ) nHTNew *= 2;
-    aNewV = (ProllyHash*)sqlite3_realloc64(p->aVisited,
-              (sqlite3_uint64)nNew * sizeof(ProllyHash));
-    if( !aNewV ) return SQLITE_NOMEM;
-    p->aVisited = aNewV;
-    p->nAlloc = nNew;
-    aNewHT = (int*)sqlite3_malloc64((sqlite3_uint64)nHTNew * sizeof(int));
-    if( !aNewHT ) return SQLITE_NOMEM;
-    memset(aNewHT, 0xff, (size_t)nHTNew * sizeof(int));
-    mask = (u32)(nHTNew - 1);
-    for(i=0; i<p->nVisited; i++){
-      slot = CS_READ_U32(p->aVisited[i].data) & mask;
-      while( aNewHT[slot] >= 0 ) slot = (slot + 1) & mask;
-      aNewHT[slot] = i;
-    }
-    sqlite3_free(p->aHT);
-    p->aHT = aNewHT;
-    p->nHT = nHTNew;
-  }
-  mask = (u32)(p->nHT - 1);
-  slot = CS_READ_U32(pHash->data) & mask;
-  while( p->aHT[slot] >= 0 ) slot = (slot + 1) & mask;
-  p->aVisited[p->nVisited] = *pHash;
-  p->aHT[slot] = p->nVisited++;
-  return SQLITE_OK;
-}
-
 static int csCopyWalkChildCb(void *pCtx, const ProllyHash *pHash){
-  return csCopyVisitedAdd((CsCopyWalkCtx*)pCtx, pHash);
+  return csHashQueueAdd((CsHashQueue*)pCtx, pHash, 0);
 }
 
 static int csCopyDrainWalk(
   ChunkStore *pSrc,
   ChunkStore *pDest,
-  CsCopyWalkCtx *pWalk
+  CsHashQueue *pWalk
 ){
   int head = 0;
   int rc = SQLITE_OK;
@@ -2800,7 +2720,7 @@ static int csCopyDrainWalk(
 }
 
 static int csCopyReachableIntoDest(ChunkStore *pSrc, ChunkStore *pDest){
-  CsCopyWalkCtx walk;
+  CsHashQueue walk;
   int nBr = 0, nTg = 0, nTk = 0;
   const BranchRef *aBr = 0;
   const TagRef *aTg = 0;
@@ -2810,22 +2730,21 @@ static int csCopyReachableIntoDest(ChunkStore *pSrc, ChunkStore *pDest){
   memset(&walk, 0, sizeof(walk));
   refsTableGetBranches(&pDest->refs, &nBr, &aBr);
   for(i=0; rc==SQLITE_OK && i<nBr; i++){
-    rc = csCopyVisitedAdd(&walk, &aBr[i].commitHash);
-    if( rc==SQLITE_OK ) rc = csCopyVisitedAdd(&walk, &aBr[i].workingSetHash);
+    rc = csHashQueueAdd(&walk, &aBr[i].commitHash, 0);
+    if( rc==SQLITE_OK ) rc = csHashQueueAdd(&walk, &aBr[i].workingSetHash, 0);
   }
   refsTableGetTags(&pDest->refs, &nTg, &aTg);
   for(i=0; rc==SQLITE_OK && i<nTg; i++){
-    rc = csCopyVisitedAdd(&walk, &aTg[i].commitHash);
+    rc = csHashQueueAdd(&walk, &aTg[i].commitHash, 0);
   }
   refsTableGetTracking(&pDest->refs, &nTk, &aTk);
   for(i=0; rc==SQLITE_OK && i<nTk; i++){
-    rc = csCopyVisitedAdd(&walk, &aTk[i].commitHash);
+    rc = csHashQueueAdd(&walk, &aTk[i].commitHash, 0);
   }
   if( rc==SQLITE_OK ){
     rc = csCopyDrainWalk(pSrc, pDest, &walk);
   }
-  sqlite3_free(walk.aVisited);
-  sqlite3_free(walk.aHT);
+  csHashQueueFree(&walk);
   return rc;
 }
 
@@ -2835,7 +2754,7 @@ int chunkStoreMaterializeChunkIntoDest(
   const u8 *pChunk,
   int nChunk
 ){
-  CsCopyWalkCtx walk;
+  CsHashQueue walk;
   int rc;
   if( !pChunk || nChunk<=0 ) return SQLITE_OK;
   memset(&walk, 0, sizeof(walk));
@@ -2843,8 +2762,7 @@ int chunkStoreMaterializeChunkIntoDest(
   if( rc==SQLITE_OK ){
     rc = csCopyDrainWalk(pSrc, pDest, &walk);
   }
-  sqlite3_free(walk.aVisited);
-  sqlite3_free(walk.aHT);
+  csHashQueueFree(&walk);
   return rc;
 }
 

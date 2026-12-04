@@ -226,6 +226,78 @@ static SQLITE_INLINE int catalogParseHeaderEx(
   return 1;
 }
 
+typedef struct CatalogRawEntry CatalogRawEntry;
+struct CatalogRawEntry {
+  u32 iTable;
+  u8 flags;
+  const u8 *pRoot;
+  const u8 *pSchemaHash;
+  const u8 *pType;
+  int nType;
+  const u8 *pName;
+  int nName;
+  const u8 *pTbl;
+  int nTbl;
+  const u8 *pStrSection;
+  int nStrSection;
+};
+
+static SQLITE_INLINE int catalogReadEntry(
+  const u8 **pp,
+  const u8 *pEnd,
+  int iFormat,
+  CatalogRawEntry *pOut
+){
+  const u8 *q = *pp;
+  if( pEnd - q < CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE
+                 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE ){
+    return 0;
+  }
+  pOut->iTable = CS_READ_U32(q);
+  q += CAT_ENTRY_ITABLE_SIZE;
+  pOut->flags = *q++;
+  pOut->pRoot = q;
+  q += PROLLY_HASH_SIZE;
+  pOut->pSchemaHash = q;
+  q += PROLLY_HASH_SIZE;
+  pOut->pStrSection = q;
+  if( iFormat!=CATALOG_FORMAT_V3 ){
+    int nType, nName, nTbl;
+    if( pEnd - q < 6 ) return 0;
+    nType = (int)q[0] | ((int)q[1]<<8);
+    nName = (int)q[2] | ((int)q[3]<<8);
+    nTbl  = (int)q[4] | ((int)q[5]<<8);
+    q += 6;
+    if( pEnd - q < nType + nName + nTbl ) return 0;
+    pOut->pType = q;
+    pOut->nType = nType;
+    q += nType;
+    pOut->pName = q;
+    pOut->nName = nName;
+    q += nName;
+    pOut->pTbl = q;
+    pOut->nTbl = nTbl;
+    q += nTbl;
+    pOut->nStrSection = 6 + nType + nName + nTbl;
+  }else{
+    int nName;
+    if( pEnd - q < 2 ) return 0;
+    nName = (int)q[0] | ((int)q[1]<<8);
+    q += 2;
+    if( pEnd - q < nName ) return 0;
+    pOut->pType = 0;
+    pOut->nType = 0;
+    pOut->pName = q;
+    pOut->nName = nName;
+    pOut->pTbl = 0;
+    pOut->nTbl = 0;
+    q += nName;
+    pOut->nStrSection = 2 + nName;
+  }
+  *pp = q;
+  return 1;
+}
+
 typedef struct ChunkStore ChunkStore;
 typedef struct DoltliteChunkSourceState DoltliteChunkSourceState;
 
