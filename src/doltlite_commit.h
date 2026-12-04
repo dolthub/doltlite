@@ -18,6 +18,8 @@
 ** tags strictly ascending so the encoding is canonical. A reader skips an
 ** unknown tag only when it has DOLTLITE_COMMIT_EXT_IGNORABLE set. */
 #define DOLTLITE_COMMIT_EXT_IGNORABLE 0x80
+/* Detached signature over the record with this field left out. */
+#define DOLTLITE_COMMIT_EXT_SIGNATURE 0x81
 
 #define DOLTLITE_MAX_PARENTS 8
 
@@ -34,9 +36,13 @@ struct DoltliteCommit {
 
   ProllyHash aParents[DOLTLITE_MAX_PARENTS];
   int nParents;
+  u8 *aSignature;
+  int nSignature;
 };
 
 int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut);
+/* The bytes a signature covers: the record without its signature field. */
+int doltliteCommitSignedPayload(const DoltliteCommit *c, u8 **ppOut, int *pnOut);
 
 int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c);
 

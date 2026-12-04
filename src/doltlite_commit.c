@@ -15,7 +15,18 @@
   (u64)(p)[0] | ((u64)(p)[1]<<8) | ((u64)(p)[2]<<16) | ((u64)(p)[3]<<24) | \
   ((u64)(p)[4]<<32) | ((u64)(p)[5]<<40) | ((u64)(p)[6]<<48) | ((u64)(p)[7]<<56)))
 
+static int commitSerialize(const DoltliteCommit *c, int bSign, u8 **ppOut, int *pnOut);
+
 int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut){
+  return commitSerialize(c, 1, ppOut, pnOut);
+}
+
+int doltliteCommitSignedPayload(const DoltliteCommit *c, u8 **ppOut, int *pnOut){
+  return commitSerialize(c, 0, ppOut, pnOut);
+}
+
+static int commitSerialize(const DoltliteCommit *c, int bSign, u8 **ppOut, int *pnOut){
+  int nSig = bSign ? c->nSignature : 0;
   int nName = c->zName ? (int)strlen(c->zName) : 0;
   int nEmail = c->zEmail ? (int)strlen(c->zEmail) : 0;
   int nMsg = c->zMessage ? (int)strlen(c->zMessage) : 0;
@@ -34,6 +45,8 @@ int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut){
 
   sz = DOLTLITE_COMMIT_HDR_SIZE + 1 + PROLLY_HASH_SIZE*nPar + PROLLY_HASH_SIZE + 8
          + 2 + nName + 2 + nEmail + 2 + nMsg;
+  if( nSig<0 || nSig > 0x100000 ) return SQLITE_TOOBIG;
+  if( nSig>0 ) sz += 5 + nSig;
   buf = sqlite3_malloc(sz);
   if( !buf ) return SQLITE_NOMEM;
   p = buf;
@@ -73,6 +86,13 @@ int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut){
 
   DLC_PUT_U16(p, (u16)nMsg); p += 2;
   if( nMsg>0 ){ memcpy(p, c->zMessage, nMsg); p += nMsg; }
+
+  if( nSig>0 ){
+    *p++ = DOLTLITE_COMMIT_EXT_SIGNATURE;
+    p[0] = (u8)nSig; p[1] = (u8)(nSig>>8); p[2] = (u8)(nSig>>16); p[3] = (u8)(nSig>>24);
+    p += 4;
+    memcpy(p, c->aSignature, nSig); p += nSig;
+  }
 
   *ppOut = buf;
   *pnOut = (int)(p - buf);
@@ -163,6 +183,13 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
         return SQLITE_CORRUPT;
       }
       prevTag = tag;
+      if( tag==DOLTLITE_COMMIT_EXT_SIGNATURE ){
+        if( nExt==0 || nExt>0x100000 ){ doltliteCommitClear(c); return SQLITE_CORRUPT; }
+        c->aSignature = sqlite3_malloc((int)nExt);
+        if( !c->aSignature ){ doltliteCommitClear(c); return SQLITE_NOMEM; }
+        memcpy(c->aSignature, p, nExt);
+        c->nSignature = (int)nExt;
+      }
       p += nExt;
     }
   }
@@ -174,6 +201,9 @@ void doltliteCommitClear(DoltliteCommit *c){
   sqlite3_free(c->zName);
   sqlite3_free(c->zEmail);
   sqlite3_free(c->zMessage);
+  sqlite3_free(c->aSignature);
+  c->aSignature = 0;
+  c->nSignature = 0;
   c->zName = 0;
   c->zEmail = 0;
   c->zMessage = 0;
