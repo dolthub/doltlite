@@ -47,16 +47,19 @@ static void expectCorrupt(const char *label, const u8 *tmpl, int nData){
   munmap(pMap, mapLen);
 }
 
-/* Header up to and including the timestamp for a 0-parent V2 commit; the
-** minimum size the length-prefix bounds check requires is 16+H. */
+/* Header up to and including the timestamp for a 0-parent commit; the
+** minimum size the length-prefix bounds check requires is 19+H. */
 static int fillHeader(u8 *buf){
   int H = PROLLY_HASH_SIZE;
   int off = 0;
-  buf[off++] = DOLTLITE_COMMIT_V2;
+  buf[off++] = DOLTLITE_COMMIT_MAGIC0;
+  buf[off++] = DOLTLITE_COMMIT_MAGIC1;
+  buf[off++] = DOLTLITE_COMMIT_MAGIC2;
+  buf[off++] = DOLTLITE_COMMIT_V3;
   buf[off++] = 0;                    /* nParents */
   memset(buf+off, 0xAB, H); off += H;/* catalogHash */
   memset(buf+off, 0, 8); off += 8;   /* timestamp */
-  return off;                        /* 10+H */
+  return off;                        /* 13+H */
 }
 
 static void testValidRoundTrip(void){
@@ -66,6 +69,7 @@ static void testValidRoundTrip(void){
   memset(&in, 0, sizeof(in));
   memset(in.catalogHash.data, 0x11, PROLLY_HASH_SIZE);
   in.timestamp = 123456789;
+  in.iMillis = 987;
   in.zName = "alice";
   in.zEmail = "alice@example.com";
   in.zMessage = "a commit message";
@@ -76,7 +80,7 @@ static void testValidRoundTrip(void){
    || strcmp(out.zName,"alice")!=0
    || strcmp(out.zEmail,"alice@example.com")!=0
    || strcmp(out.zMessage,"a commit message")!=0
-   || out.timestamp!=123456789 ){
+   || out.timestamp!=123456789 || out.iMillis!=987 || out.nSignature!=0 ){
     fprintf(stderr,"FAIL roundtrip: rc=%d name=%s email=%s msg=%s ts=%lld\n",
             rc, out.zName?out.zName:"(null)", out.zEmail?out.zEmail:"(null)",
             out.zMessage?out.zMessage:"(null)", (long long)out.timestamp);
@@ -86,6 +90,45 @@ static void testValidRoundTrip(void){
   }
   doltliteCommitClear(&out);
   sqlite3_free(buf);
+}
+
+/* A signature round-trips, leaves the signed payload unchanged, and negative
+** times keep their sub-second part. */
+static void testSignatureAndPayload(void){
+  DoltliteCommit in, out;
+  u8 *buf = 0, *bare = 0, *payload = 0;
+  int n = 0, nBare = 0, nPayload = 0, rc;
+  static u8 aSig[] = "-----BEGIN PGP SIGNATURE-----";
+  memset(&in, 0, sizeof(in));
+  in.timestamp = -5;
+  in.iMillis = 250;
+  in.zName = "a"; in.zEmail = "b"; in.zMessage = "c";
+  rc = doltliteCommitSerialize(&in, &bare, &nBare);
+  in.aSignature = aSig;
+  in.nSignature = (int)sizeof(aSig);
+  if( rc==SQLITE_OK ) rc = doltliteCommitSerialize(&in, &buf, &n);
+  if( rc==SQLITE_OK ) rc = doltliteCommitSignedPayload(&in, &payload, &nPayload);
+  if( rc==SQLITE_OK ) rc = doltliteCommitDeserialize(buf, n, &out);
+  if( rc!=SQLITE_OK
+   || out.nSignature!=(int)sizeof(aSig)
+   || memcmp(out.aSignature, aSig, sizeof(aSig))!=0
+   || out.timestamp!=-5 || out.iMillis!=250
+   || n!=nBare+5+(int)sizeof(aSig)
+   || nPayload!=nBare || memcmp(payload, bare, nBare)!=0 ){
+    fprintf(stderr, "FAIL signature round-trip: rc=%d\n", rc);
+    failures++;
+  }else{
+    printf("ok signature round-trip\n");
+    /* An extension a reader may not skip, and one out of order. */
+    buf[nBare] = 0x01;
+    expectCorrupt("unknown_required_extension", buf, n);
+    buf[nBare] = DOLTLITE_COMMIT_EXT_SIGNATURE;
+    expectCorrupt("truncated_extension", buf, n-1);
+    doltliteCommitClear(&out);
+  }
+  sqlite3_free(buf);
+  sqlite3_free(bare);
+  sqlite3_free(payload);
 }
 
 static void testTrailingByte(void){
@@ -120,11 +163,12 @@ static void testTrailingByte(void){
 
 int main(void){
   int H = PROLLY_HASH_SIZE;
-  int nData = 16 + H;               /* minimum that clears the header check */
+  int nData = 19 + H;               /* minimum that clears the header check */
   u8 *tmpl = malloc(nData);
   int off;
 
   testValidRoundTrip();
+  testSignatureAndPayload();
   testTrailingByte();
 
   /* Truncated after a non-empty name: the email length prefix would be read
