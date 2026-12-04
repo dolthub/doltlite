@@ -55,6 +55,7 @@ static int testsConnect(sqlite3 *db, void *pAux, int argc,
   rc = doltliteVtabConnectSimple(db, zTestsVtabSchema,
       sizeof(*pVtab), ppVtab);
   if( rc!=SQLITE_OK ) return rc;
+  sqlite3_vtab_config(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
   pVtab = (TestsVtab*)*ppVtab;
   pVtab->db = db;
   return SQLITE_OK;
@@ -79,18 +80,13 @@ static int testsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
   if( rc!=SQLITE_OK ) return rc;
   if( argc==1 ) return SQLITE_OK;
   if( sqlite3_value_type(argv[0])!=SQLITE_NULL ) return SQLITE_OK;
-  switch( sqlite3_vtab_on_conflict(p->db) ){
-    case SQLITE_REPLACE:
-      zSql = "INSERT OR REPLACE INTO main.dolt_tests VALUES(?,?,?,?,?,?)";
-      break;
-    case SQLITE_IGNORE:
-      zSql = "INSERT OR IGNORE INTO main.dolt_tests VALUES(?,?,?,?,?,?)";
-      break;
-    default:
-      zSql = "INSERT INTO main.dolt_tests VALUES(?,?,?,?,?,?)";
-      break;
-  }
-  rc = sqlite3_prepare_v2(p->db, zSql, -1, &pStmt, 0);
+  zSql = doltliteVtabOnConflictOr(p->db,
+      "INSERT OR REPLACE INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
+      "INSERT OR IGNORE INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
+      "INSERT OR FAIL INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
+      "INSERT OR ROLLBACK INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
+      "INSERT INTO main.dolt_tests VALUES(?,?,?,?,?,?)");
+  rc = sqlite3_prepare_v3(p->db, zSql, -1, SQLITE_PREPARE_NO_VTAB, &pStmt, 0);
   if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
   for(i=0; i<6; i++) sqlite3_bind_value(pStmt, i+1, argv[i+2]);
   sqlite3_step(pStmt);
@@ -363,28 +359,37 @@ static char *testCompareSingle(sqlite3_stmt *pStmt,
   if( !zExpected ) return testCompareNull(zComparator, pStmt, 0);
   if( strcmp(zExpected, "0")!=0 && strcmp(zExpected, "1")!=0
    && testParseBool(zExpected, &expectedBool) ){
-    int actualBool;
+    int actualBool = 0;
+    int isBool = 1;
     if( eType==SQLITE_INTEGER ){
       actualBool = sqlite3_column_int64(pStmt, 0)==1;
     }else if( eType==SQLITE_TEXT ){
       const char *z = (const char*)sqlite3_column_text(pStmt, 0);
       if( !z ) return 0;
-      actualBool = strcmp(z, "1")==0;
+      if( strcmp(z, "1")==0 ){
+        actualBool = 1;
+      }else if( strcmp(z, "0")==0 ){
+        actualBool = 0;
+      }else if( !testParseBool(z, &actualBool) ){
+        isBool = 0;
+      }
     }else{
       return sqlite3_mprintf("Could not convert value to boolean: "
           "unexpected SQLite type %d", eType);
     }
-    if( strcmp(zComparator, "==")!=0 && strcmp(zComparator, "!=")!=0 ){
-      return sqlite3_mprintf("%s is not a valid comparison for boolean "
-          "values. Only '==' and '!=' are supported", zComparator);
+    if( isBool ){
+      if( strcmp(zComparator, "==")!=0 && strcmp(zComparator, "!=")!=0 ){
+        return sqlite3_mprintf("%s is not a valid comparison for boolean "
+            "values. Only '==' and '!=' are supported", zComparator);
+      }
+      if( (strcmp(zComparator, "==")==0 && expectedBool==actualBool)
+       || (strcmp(zComparator, "!=")==0 && expectedBool!=actualBool) ){
+        return sqlite3_mprintf("");
+      }
+      return sqlite3_mprintf("Assertion failed: expected_single_value %s %s, "
+          "got %s", strcmp(zComparator, "==")==0 ? "equal to" : "not equal to",
+          expectedBool ? "true" : "false", actualBool ? "true" : "false");
     }
-    if( (strcmp(zComparator, "==")==0 && expectedBool==actualBool)
-     || (strcmp(zComparator, "!=")==0 && expectedBool!=actualBool) ){
-      return sqlite3_mprintf("");
-    }
-    return sqlite3_mprintf("Assertion failed: expected_single_value %s %s, "
-        "got %s", strcmp(zComparator, "==")==0 ? "equal to" : "not equal to",
-        expectedBool ? "true" : "false", actualBool ? "true" : "false");
   }
   if( eType==SQLITE_NULL ){
     return sqlite3_mprintf("Type <nil> is not supported. Open an issue at "

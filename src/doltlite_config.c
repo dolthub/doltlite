@@ -105,7 +105,23 @@ static void doltliteDefaultBranchFunc(
     return;
   }
   if( argc==0 ){
-    const char *zDef = chunkStoreGetDefaultBranch(cs);
+    Btree *pBt = db->nDb>0 ? db->aDb[0].pBt : 0;
+    const char *zDef;
+    if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_NONE ){
+      int rc = sqlite3BtreeBeginTrans(pBt, 0, 0);
+      if( rc!=SQLITE_OK ){
+        doltliteCmdSourceResultErrorOrCode(ctx, cs, rc);
+        return;
+      }
+      zDef = chunkStoreGetDefaultBranch(cs);
+      sqlite3_result_text(ctx, zDef ? zDef : "main", -1, SQLITE_TRANSIENT);
+      rc = sqlite3BtreeCommit(pBt);
+      if( rc!=SQLITE_OK ){
+        doltliteCmdSourceResultErrorOrCode(ctx, cs, rc);
+      }
+      return;
+    }
+    zDef = chunkStoreGetDefaultBranch(cs);
     sqlite3_result_text(ctx, zDef ? zDef : "main", -1, SQLITE_TRANSIENT);
     return;
   }

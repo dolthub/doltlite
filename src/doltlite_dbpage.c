@@ -58,6 +58,17 @@ static void put4byteBE(unsigned char *p, unsigned int v){
 
 
 
+static int dlDbpageMapError(DbpageVtab *pVtab, ChunkStore *cs, int rc){
+  int pendingRc = SQLITE_OK;
+  char *zErr = cs ? chunkStoreSourceTakeError(cs, &pendingRc) : 0;
+  if( zErr ){
+    sqlite3_free(pVtab->base.zErrMsg);
+    pVtab->base.zErrMsg = zErr;
+  }
+  if( pendingRc!=SQLITE_OK ) return pendingRc;
+  return rc;
+}
+
 static int synthesizeHeader(DbpageVtab *pVtab, int iDb, unsigned char *aPage){
   sqlite3 *db = pVtab->db;
   Btree *pBt = db->aDb[iDb].pBt;
@@ -92,7 +103,7 @@ static int synthesizeHeader(DbpageVtab *pVtab, int iDb, unsigned char *aPage){
   if( sqlite3BtreeTxnState(pBt)==SQLITE_TXN_NONE ){
     rc = sqlite3BtreeBeginTrans(pBt, 0, 0);
     if( rc!=SQLITE_OK ){
-      return doltliteVtabMapChunkSourceError(&pVtab->base, pVtab->db, rc, SQLITE_OK);
+      return dlDbpageMapError(pVtab, cs, rc);
     }
     ownedRead = 1;
   }
@@ -111,7 +122,7 @@ static int synthesizeHeader(DbpageVtab *pVtab, int iDb, unsigned char *aPage){
   rc = doltliteBtreeGetHeadCatalogHash(pBt, &catHash);
   if( rc!=SQLITE_OK ){
     if( ownedRead ) sqlite3BtreeCommit(pBt);
-    return doltliteVtabMapChunkSourceError(&pVtab->base, pVtab->db, rc, SQLITE_OK);
+    return dlDbpageMapError(pVtab, cs, rc);
   }
   if( !prollyHashIsEmpty(&catHash) ){
     int userTables = 0;
@@ -119,7 +130,7 @@ static int synthesizeHeader(DbpageVtab *pVtab, int iDb, unsigned char *aPage){
     if( rc!=SQLITE_OK ){
       doltliteFreeCatalog(aTables, nTables);
       if( ownedRead ) sqlite3BtreeCommit(pBt);
-      return doltliteVtabMapChunkSourceError(&pVtab->base, pVtab->db, rc, SQLITE_OK);
+      return dlDbpageMapError(pVtab, cs, rc);
     }
     for(i=0; i<nTables; i++){
 

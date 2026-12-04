@@ -450,15 +450,25 @@ int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashIsEmpty(&headCatHash) ){
     sqlite3_stmt *pStmt = 0;
+    const char *zSql;
     int stepRc;
     int finalizeRc;
-    rc = sqlite3_prepare_v2(db,
-      "SELECT 1 FROM main.sqlite_master "
-      "WHERE type='table' "
-      "AND substr(lower(name),1,7)!='sqlite_' "
-      "AND substr(lower(name),1,5)!='dolt_' "
-      "LIMIT 1",
-      -1, &pStmt, 0);
+    doltliteGetSessionStaged(db, &stagedHash);
+    if( !prollyHashIsEmpty(&stagedHash) ){
+      *pDirty = 1;
+      return SQLITE_OK;
+    }
+    zSql = doltliteSessionOnRebasePlan(db)
+      ? "SELECT 1 FROM main.sqlite_master "
+        "WHERE type IN ('table','view','trigger') "
+        "AND substr(lower(name),1,7)!='sqlite_' "
+        "AND lower(name)!='dolt_rebase' "
+        "LIMIT 1"
+      : "SELECT 1 FROM main.sqlite_master "
+        "WHERE type IN ('table','view','trigger') "
+        "AND substr(lower(name),1,7)!='sqlite_' "
+        "LIMIT 1";
+    rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
     if( rc!=SQLITE_OK ) return rc;
     stepRc = sqlite3_step(pStmt);
     if( stepRc==SQLITE_ROW ){
@@ -919,11 +929,13 @@ int doltliteSerializeDb(sqlite3 *db, Btree *pBt,
   u8 *catData = 0;
   int nCatData = 0;
   int rc;
-  UNUSED_PARAMETER(db);
   if( pBt && sqlite3BtreeIsDoltliteFormat(pBt)
    && pBt->inTrans==TRANS_WRITE && !pBt->isDetached
    && sqlite3BtreeHasPendingChanges(pBt) ){
+    DoltliteAuthShield shield;
+    if( db ) doltliteAuthShieldEnter(db, &shield);
     rc = doltliteFlushAndSerializeBtreeCatalog(pBt, &catData, &nCatData);
+    if( db ) doltliteAuthShieldLeave(&shield);
     if( rc!=SQLITE_OK ){
       sqlite3_free(catData);
       return rc;

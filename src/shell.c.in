@@ -4590,7 +4590,7 @@ static int db_int(sqlite3 *db, const char *zSql, ...);
 ** This routine should print text sufficient to recreate the table.
 */
 #ifdef DOLTLITE_PROLLY
-static int doltliteShellDbIsStock(sqlite3 *db);
+static int doltliteShellDbIsStock(sqlite3 *db, const char *zDb);
 #endif
 static int dump_callback(void *pArg, int nArg, char **azArg, char **azNotUsed){
   int rc;
@@ -4653,7 +4653,7 @@ static int dump_callback(void *pArg, int nArg, char **azArg, char **azNotUsed){
     const char *zAt;
     char *zPortable = 0;
     if( cli_strcmp(zTable, "dolt_rebase")==0
-     && !doltliteShellDbIsStock(p->db)
+     && !doltliteShellDbIsStock(p->db, "main")
      && (zAt = strstr(zSql, zCheck))!=0 ){
       zPortable = sqlite3_mprintf("%.*s%s", (int)(zAt-zSql), zSql,
                                   zAt+sizeof(zCheck)-1);
@@ -6841,7 +6841,7 @@ static int dotCmdClone(ShellState *p){
   }
 #ifdef DOLTLITE_PROLLY
   open_db(p, 0);
-  if( !doltliteShellDbIsStock(p->db) ){
+  if( !doltliteShellDbIsStock(p->db, "main") ){
     /* The copy is flat, like a dump: a nonlocal rule would bind its names
     ** to a branch the new file does not have. */
     sqlite3_stmt *pRule = 0;
@@ -11342,13 +11342,15 @@ static void parseDotCmdArgs(const char *zLine, ShellState *p){
 ** Return 1 on error, 2 to exit, and 0 otherwise.
 */
 #ifdef DOLTLITE_PROLLY
-/* True when the connection's main database is a stock SQLite file rather than a
-** doltlite chunk store. */
-static int doltliteShellDbIsStock(sqlite3 *db){
+/* True when the connection's named database is a stock SQLite database rather
+** than a doltlite chunk store. */
+static int doltliteShellDbIsStock(sqlite3 *db, const char *zDb){
   sqlite3_stmt *pStmt = 0;
   int bStock = 0;
   if( db==0 ) return 0;
-  if( sqlite3_prepare_v2(db, "SELECT doltlite_engine()", -1, &pStmt, 0)
+  if( sqlite3_prepare_v2(db, "SELECT doltlite_engine(?)", -1, &pStmt, 0)
+        ==SQLITE_OK
+   && sqlite3_bind_text(pStmt, 1, zDb ? zDb : "main", -1, SQLITE_STATIC)
         ==SQLITE_OK
    && sqlite3_step(pStmt)==SQLITE_ROW
   ){
@@ -11576,7 +11578,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
     ** holds stock pages. Left alone, a new file is created as a chunk store and
     ** the copy is refused, so ask for the stock engine explicitly. */
     open_db(p, 0);
-    if( doltliteShellDbIsStock(p->db) ){
+    if( doltliteShellDbIsStock(p->db, zDb) ){
       char *zUri = doltliteShellStockUri(zDestFile);
       if( zUri==0 ){
         cli_printf(stderr,"Error: out of memory\n");

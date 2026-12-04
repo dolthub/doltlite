@@ -361,4 +361,35 @@ do_execsql_test checkout-dot-without-system-tables {
   SELECT count(*) FROM dolt_status;
 } {0 1 0}
 
+# Issue #6341: doltliteHasUncommittedChanges empty-HEAD fast path must detect
+# views, triggers, dolt_* tables (except active rebase plan), and staged hashes.
+reset_db
+do_execsql_test empty-head-view-is-dirty {
+  CREATE VIEW v1 AS SELECT 1 AS x;
+  SELECT count(*) FROM dolt_schema_diff('HEAD', 'WORKING') WHERE to_table_name='v1';
+} {1}
+
+reset_db
+do_execsql_test empty-head-dolt-tests-is-dirty {
+  INSERT INTO dolt_tests VALUES('t1',NULL,'SELECT 1','expected_rows','==','1');
+  SELECT count(*) FROM dolt_schema_diff('HEAD', 'WORKING') WHERE to_table_name='dolt_tests';
+} {1}
+
+reset_db
+do_execsql_test empty-head-dolt-docs-in-txn-is-dirty {
+  BEGIN;
+  INSERT INTO dolt_docs VALUES('README.md', '# hello');
+  SELECT rows_added FROM dolt_diff_stat('HEAD', 'WORKING', 'dolt_docs');
+  ROLLBACK;
+} {2}
+
+reset_db
+do_execsql_test empty-head-staged-only-is-dirty {
+  CREATE TABLE t(id INT PRIMARY KEY);
+  SELECT dolt_add('t');
+  DROP TABLE t;
+  SELECT table_name, staged, status FROM dolt_status ORDER BY staged, table_name;
+  SELECT count(*) FROM dolt_diff_summary('HEAD', 'STAGED') WHERE to_table_name='t';
+} {0 t 0 deleted t 1 {new table} 1}
+
 finish_test

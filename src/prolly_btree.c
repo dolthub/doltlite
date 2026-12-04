@@ -3228,18 +3228,38 @@ int sqlite3BtreeCheckpoint(Btree *p, int eMode, int *pnLog, int *pnCkpt){
 #endif
 
 static void doltiteEngineFunc(
-  sqlite3_context *context,
-  int argc,
-  sqlite3_value **argv
+  sqlite3_context *context, int argc, sqlite3_value **argv
 ){
   sqlite3 *db = sqlite3_context_db_handle(context);
-  const char *zEngine = "prolly";
-  (void)argc; (void)argv;
-  if( db && db->nDb>0 && db->aDb[0].pBt
-   && db->aDb[0].pBt->pOps==&origBtreeVtOps ){
-    zEngine = "orig";
+  int iDb = 0;
+  Btree *pBt;
+  if( argc>1 ){
+    sqlite3_result_error(context,
+        "wrong number of arguments to function doltlite_engine()", -1);
+    return;
   }
-  sqlite3_result_text(context, zEngine, -1, SQLITE_STATIC);
+  if( argc==1 ){
+    const char *zDb;
+    if( sqlite3_value_type(argv[0])==SQLITE_NULL ){
+      sqlite3_result_null(context);
+      return;
+    }
+    zDb = (const char*)sqlite3_value_text(argv[0]);
+    if( !zDb ){ sqlite3_result_error_nomem(context); return; }
+    if( memchr(zDb, 0, (size_t)sqlite3_value_bytes(argv[0])) ){
+      sqlite3_result_null(context);
+      return;
+    }
+    iDb = db ? sqlite3FindDbName(db, zDb) : -1;
+    if( iDb<0 || iDb>=db->nDb ){ sqlite3_result_null(context); return; }
+  }else if( !db || db->nDb<=0 ){
+    sqlite3_result_text(context, "prolly", -1, SQLITE_STATIC);
+    return;
+  }
+  pBt = db->aDb[iDb].pBt;
+  sqlite3_result_text(context,
+      (!pBt || sqlite3BtreeUsesOrig(pBt)) ? "orig" : "prolly",
+      -1, SQLITE_STATIC);
 }
 
 /* Store for this btree, not always db->aDb[0]. */
@@ -3462,7 +3482,6 @@ ChunkStore *doltliteGetChunkStore(sqlite3 *db){
   }
   return 0;
 }
-
 BtShared *doltliteGetBtShared(sqlite3 *db){
   if( db && db->nDb>0 && db->aDb[0].pBt ){
     if( sqlite3BtreeUsesOrig(db->aDb[0].pBt) ) return 0;
@@ -3470,18 +3489,14 @@ BtShared *doltliteGetBtShared(sqlite3 *db){
   }
   return 0;
 }
-
 int doltliteIsStockSqliteDb(sqlite3 *db){
   return db && db->nDb>0 && db->aDb[0].pBt
       && sqlite3BtreeUsesOrig(db->aDb[0].pBt);
 }
-
 ProllyCache *doltliteGetCache(sqlite3 *db){
   BtShared *pBt = doltliteGetBtShared(db);
-  if( pBt ) return &pBt->cache;
-  return 0;
+  return pBt ? &pBt->cache : 0;
 }
-
 void doltliteBtreeRegistrationDone(sqlite3 *db){
   Btree *p;
   if( !db || db->nDb<=0 ) return;
@@ -3491,7 +3506,6 @@ void doltliteBtreeRegistrationDone(sqlite3 *db){
     doltliteBtreeSyncPresence(p);
   }
 }
-
 int doltliteBtreeCheckEmptyEngine(Btree *p){
   int useOrig = 0;
   int rc;
@@ -3505,7 +3519,6 @@ int doltliteBtreeCheckEmptyEngine(Btree *p){
   }
   return rc==SQLITE_OK && useOrig ? SQLITE_SCHEMA : rc;
 }
-
 static int btreeAdoptSqliteEngine(Btree *p, int iDb){
   void *inner = 0;
   Schema *schema;
@@ -3516,10 +3529,7 @@ static int btreeAdoptSqliteEngine(Btree *p, int iDb){
   origBtreeEnter(inner);
   schema = origBtreeSchema(inner,sizeof(Schema),sqlite3SchemaClear);
   origBtreeLeave(inner);
-  if( !schema ){
-    origBtreeClose(inner);
-    return SQLITE_NOMEM;
-  }
+  if( !schema ){ origBtreeClose(inner); return SQLITE_NOMEM; }
   doltliteBtreeReleasePresence(p);
   if( p->pSchema ) sqlite3SchemaClear(p->pSchema);
   p->pOrigBtree = inner;
@@ -3528,12 +3538,9 @@ static int btreeAdoptSqliteEngine(Btree *p, int iDb){
   sqlite3ExpirePreparedStatements(p->db,0);
   return SQLITE_OK;
 }
-
 int doltliteBtreeRunDeferredWork(sqlite3 *db){
-  int i;
-  int rc = SQLITE_OK;
+  int i, rc = SQLITE_OK;
   Btree *pMain;
-
   if( !db || db->init.busy || db->nVdbeExec ) return SQLITE_OK;
   for(i=0; i<db->nDb; i++){
     Btree *p = db->aDb[i].pBt;
@@ -3571,30 +3578,21 @@ int doltliteBtreeRunDeferredWork(sqlite3 *db){
   }
   return rc;
 }
-
-
 static int registerDoltiteFunctions(sqlite3 *db){
-  int rc = sqlite3_create_function(db, "doltlite_engine", 0, SQLITE_UTF8, 0,
+  int rc = sqlite3_create_function(db, "doltlite_engine", -1, SQLITE_UTF8, 0,
                                    doltiteEngineFunc, 0, 0);
   if( rc!=SQLITE_OK ) return rc;
   return doltliteRegister(db);
 }
-
 static int doltliteExtInit(
-  sqlite3 *db,
-  char **pzErrMsg,
-  const sqlite3_api_routines *pApi
+  sqlite3 *db, char **pzErrMsg, const sqlite3_api_routines *pApi
 ){
   int rc;
-  (void)pzErrMsg;
-  (void)pApi;
+  (void)pzErrMsg; (void)pApi;
   rc = registerDoltiteFunctions(db);
-  if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ) return rc;
-  return SQLITE_OK;
+  return (rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM) ? rc : SQLITE_OK;
 }
-
 int doltliteInstallAutoExt(void){
   return sqlite3_auto_extension((void(*)(void))doltliteExtInit);
 }
-
 #endif

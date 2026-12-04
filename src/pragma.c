@@ -1639,12 +1639,17 @@ void sqlite3Pragma(
         pParent = doltliteFkParentTable(db, pFK->zTo, zDb);
         if( pParent==0 ) continue;
         iParentDb = sqlite3SchemaToIndex(db, pParent->pSchema);
+        pIdx = 0;
+        if( iParentDb!=iDb ){
+          sqlite3CodeVerifySchema(pParse, iParentDb);
+        }
+        sqlite3TableLock(pParse, iParentDb, pParent->tnum, 0, pParent->zName);
 #else
         pParent = sqlite3FindTable(db, pFK->zTo, zDb);
         if( pParent==0 ) continue;
-#endif
         pIdx = 0;
         sqlite3TableLock(pParse, iDb, pParent->tnum, 0, pParent->zName);
+#endif
         x = sqlite3FkLocateIndex(pParse, pParent, pFK, &pIdx, 0);
         if( x==0 ){
 #ifdef DOLTLITE_PROLLY

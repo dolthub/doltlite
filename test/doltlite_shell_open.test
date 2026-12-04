@@ -112,5 +112,42 @@ do_test 6.2 {
   catchcmd "wal.db" {SELECT who FROM t;}
 } {0 seed}
 
+# 7: Issue #6347: doltlite_engine(?schema?) and .backup across mixed engines.
+do_test 7.1 {
+  catchcmd "dolt.db" {SELECT doltlite_engine(), doltlite_engine('main'), doltlite_engine('temp');
+ATTACH 'file:stock.db?doltlite_engine=sqlite' AS s;
+CREATE TEMP TABLE tmp(x INT);
+SELECT doltlite_engine('temp'), doltlite_engine('s'), doltlite_engine('nosuch') IS NULL, doltlite_engine(NULL) IS NULL;}
+} {0 {prolly|prolly|orig
+orig|orig|1|1}}
+do_test 7.2 {
+  set res [catchcmd ":memory:" {SELECT doltlite_engine('a','b');}]
+  list [lindex $res 0] [regexp {wrong number of arguments} [lindex $res 1]]
+} {1 1}
+forcedelete bak_temp.db bak_stock.db bak_prolly.db
+do_test 7.3 {
+  catchcmd "dolt.db" {CREATE TEMP TABLE tt(k INT PRIMARY KEY, v TEXT);
+INSERT INTO tt VALUES(1,'from_temp');
+.backup temp bak_temp.db}
+} {0 {}}
+do_test 7.4 {
+  catchcmd "bak_temp.db" {SELECT doltlite_engine(), k, v FROM tt;}
+} {0 orig|1|from_temp}
+do_test 7.5 {
+  catchcmd "dolt.db" {ATTACH 'file:stock.db?doltlite_engine=sqlite' AS s;
+.backup s bak_stock.db}
+} {0 {}}
+do_test 7.6 {
+  catchcmd "bak_stock.db" {SELECT doltlite_engine(), count(*) FROM t;}
+} {0 orig|2}
+do_test 7.7 {
+  catchcmd "stock.db" {ATTACH 'dolt.db' AS d;
+.backup d bak_prolly.db}
+} {0 {}}
+do_test 7.8 {
+  catchcmd "bak_prolly.db" {SELECT doltlite_engine(), v FROM q;}
+} {0 prolly|seven}
+forcedelete bak_temp.db bak_stock.db bak_prolly.db
+
 sqlite3 db test.db
 finish_test
