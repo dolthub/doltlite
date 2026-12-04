@@ -13,6 +13,8 @@ struct BranchMutationCtx {
   int isDelete;
   int force;
   int dryRun;
+  const char *zTrackRemote;
+  const char *zTrackBranch;
 };
 
 int branchNameEmpty(const char *zName);

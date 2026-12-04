@@ -107,6 +107,7 @@ static SQLITE_INLINE void csFreeRefArrays(ChunkStore *cs){
   csFreeRemotes(cs);
   csFreeTracking(cs);
   csFreeSequences(cs);
+  csFreeUpstreams(cs);
 }
 int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut);
 void csCaptureDamageFinger(ChunkStore *cs);

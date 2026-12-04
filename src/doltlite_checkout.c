@@ -68,6 +68,8 @@ typedef struct CheckoutMutationCtx CheckoutMutationCtx;
 struct CheckoutMutationCtx {
   BranchMutationCtx *pCreate;
   int createRc;
+  const char *zTrackRemote;
+  const char *zTrackBranch;
   const char *zTargetBranch;
   const char *zCurrentBranch;
   ProllyHash savedSessionHead;
@@ -290,7 +292,8 @@ static int trackingRefNameEquals(
 static int checkoutResolveRemoteTracking(
   ChunkStore *cs,
   const char *zBranch,
-  ProllyHash *pCommitHash
+  ProllyHash *pCommitHash,
+  const char **pzRemote
 ){
   const TrackingBranch *aTk = 0;
   int nTk = 0;
@@ -313,6 +316,7 @@ static int checkoutResolveRemoteTracking(
   if( iMatch<0 ) return SQLITE_NOTFOUND;
   if( prollyHashIsEmpty(&aTk[iMatch].commitHash) ) return SQLITE_NOTFOUND;
   memcpy(pCommitHash, &aTk[iMatch].commitHash, sizeof(ProllyHash));
+  *pzRemote = aTk[iMatch].zRemote;
   return SQLITE_OK;
 }
 
@@ -329,16 +333,26 @@ static int checkoutMutateRefs(sqlite3 *db, ChunkStore *cs, void *pArg){
   if( p->pCreate ){
     p->createRc = mutateBranchRef(db, cs, p->pCreate);
     if( p->createRc!=SQLITE_OK ) return p->createRc;
+    if( p->zTrackRemote ){
+      rc = chunkStoreSetUpstream(cs, p->zTargetBranch,
+                                 p->zTrackRemote, p->zTrackBranch);
+      if( rc!=SQLITE_OK ) return rc;
+    }
   }
   rc = chunkStoreFindBranch(cs, p->zTargetBranch, &p->targetCommit);
   if( rc==SQLITE_NOTFOUND && p->allowRemoteTracking ){
     BranchMutationCtx create;
+    const char *zRemote = 0;
     memset(&create, 0, sizeof(create));
-    rc = checkoutResolveRemoteTracking(cs, p->zTargetBranch, &create.head);
+    rc = checkoutResolveRemoteTracking(cs, p->zTargetBranch, &create.head,
+                                       &zRemote);
     if( rc==SQLITE_OK ){
       create.zName = p->zTargetBranch;
       p->createRc = mutateBranchRef(db, cs, &create);
       if( p->createRc!=SQLITE_OK ) return p->createRc;
+      rc = chunkStoreSetUpstream(cs, p->zTargetBranch, zRemote,
+                                 p->zTargetBranch);
+      if( rc!=SQLITE_OK ) return rc;
       p->createdFromTracking = 1;
       rc = chunkStoreFindBranch(cs, p->zTargetBranch, &p->targetCommit);
     }
@@ -1247,7 +1261,8 @@ static void doltCheckoutParsedFunc(
   int argc,
   sqlite3_value **argv,
   const char *zNewBranch,
-  int forceBranch, int iEndOptions
+  int forceBranch, int iEndOptions,
+  const char *zTrackRemote, const char *zTrackBranch
 ){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   ChunkStore *cs = doltliteGetChunkStore(db);
@@ -1470,6 +1485,8 @@ static void doltCheckoutParsedFunc(
   m.zTargetBranch = zBranch;
   m.zCurrentBranch = zCurrentBranch;
   m.allowRemoteTracking = !createBranch;
+  m.zTrackRemote = zTrackRemote;
+  m.zTrackBranch = zTrackBranch;
   doltliteSetSessionDetached(db, 0);
   rc = checkoutApplyRefs(db, &m);
   if( rc!=SQLITE_OK ) rc = checkoutRestoreOnFailure(db, &m, rc);
@@ -1551,7 +1568,10 @@ void doltCheckoutFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   int noOverwriteIgnore = 0;
   const char *zCreateBranch = 0;
   const char *zForceBranch = 0;
+  int track = 0;
+  const char *zTrack = 0;
   DoltliteCmdOption aOption[] = {
+    { "track", 't', DOLTLITE_CMD_OPTION_VALUE, &track, &zTrack },
     { 0, 'b', DOLTLITE_CMD_OPTION_VALUE, &createBranch, &zCreateBranch },
     { 0, 'B', DOLTLITE_CMD_OPTION_VALUE, &forceBranch, &zForceBranch },
     { "force", 'f', DOLTLITE_CMD_OPTION_FLAG, &force, 0 },
@@ -1577,10 +1597,37 @@ void doltCheckoutFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }else if( createBranch && forceBranch ){
     doltliteVcResultError(ctx, db,
         "Improper usage. Cannot use both -b and -B.");
+  }else if( track ){
+    /* --track remote/branch creates the local branch, named by -b or after
+    ** the remote branch, starting at the tracking ref. */
+    const char *zSlash = zTrack ? strchr(zTrack, '/') : 0;
+    ChunkStore *cs = doltliteGetChunkStore(db);
+    char *zRemote = zSlash ? sqlite3_mprintf("%.*s", (int)(zSlash-zTrack), zTrack) : 0;
+    sqlite3_value *pStart = sqlite3ValueNew(db);
+    if( !zSlash || zSlash==zTrack || zSlash[1]==0 || args.nPositional>0 ){
+      doltliteVcResultError(ctx, db,
+          "--track requires a remote branch such as origin/feature and no "
+          "other start point");
+    }else if( !zRemote || !pStart ){
+      sqlite3_result_error_nomem(ctx);
+    }else if( !cs
+           || chunkStoreFindTracking(cs, zRemote, zSlash+1, 0)!=SQLITE_OK ){
+      char *zErr = sqlite3_mprintf("branch not found: %s", zTrack);
+      if( zErr ) doltliteVcResultError(ctx, db, zErr);
+      else sqlite3_result_error_nomem(ctx);
+      sqlite3_free(zErr);
+    }else{
+      sqlite3ValueSetStr(pStart, -1, zTrack, SQLITE_UTF8, SQLITE_TRANSIENT);
+      doltCheckoutParsedFunc(ctx, 1, &pStart,
+          forceBranch ? zForceBranch : createBranch ? zCreateBranch : zSlash+1,
+          forceBranch, -1, zRemote, zSlash+1);
+    }
+    sqlite3ValueFree(pStart);
+    sqlite3_free(zRemote);
   }else{
     doltCheckoutParsedFunc(ctx, args.nPositional, args.apPositional,
                            forceBranch ? zForceBranch : zCreateBranch,
-                           forceBranch, args.iEndOptions);
+                           forceBranch, args.iEndOptions, 0, 0);
   }
   doltliteCmdArgsClear(&args);
 }

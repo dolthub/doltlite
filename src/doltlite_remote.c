@@ -2964,6 +2964,7 @@ static int remotePrepareCloneRefs(
     }
   }
   csFreeRemotes(pStore);
+  csFreeUpstreams(pStore);
   csFreeTracking(pStore);
   rc = chunkStoreAddRemote(pStore, zRemoteName, zUrl);
   bKeepIsBranch = zKeep && zKeep[0]
@@ -3010,6 +3011,11 @@ static int remotePrepareCloneRefs(
       }
       if( zCheckout ) rc = chunkStoreSetDefaultBranch(pStore, zCheckout);
     }
+  }
+  refsTableGetBranches(&pStore->refs, &nBranch, &aBranch);
+  for(i=0; i<nBranch && rc==SQLITE_OK; i++){
+    rc = chunkStoreSetUpstream(pStore, aBranch[i].zName, zRemoteName,
+                               aBranch[i].zName);
   }
   sqlite3_free(zKeepOwned);
   return rc;
