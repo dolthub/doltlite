@@ -1971,12 +1971,78 @@ static void doltliteSignatureFunc(
   doltliteCommitClear(&commit);
 }
 
+/* dolt_migrate_commit(parents, name, email, unix_seconds, message): store a
+** commit of the working catalog with exactly those parents, a comma-separated
+** list that may be empty. No ref moves; the caller resets a branch to the
+** returned hash. This is how a migration rebuilds history commit by commit. */
+static void doltliteMigrateCommitFunc(
+  sqlite3_context *context,
+  int argc,
+  sqlite3_value **argv
+){
+  sqlite3 *db = sqlite3_context_db_handle(context);
+  const char *zParents = (const char*)sqlite3_value_text(argv[0]);
+  const char *zName = (const char*)sqlite3_value_text(argv[1]);
+  const char *zEmail = (const char*)sqlite3_value_text(argv[2]);
+  i64 ts = sqlite3_value_int64(argv[3]);
+  const char *zMessage = (const char*)sqlite3_value_text(argv[4]);
+  ProllyHash aParent[DOLTLITE_MAX_PARENTS];
+  ProllyHash catalog;
+  ProllyHash commit;
+  char zHex[PROLLY_HASH_SIZE*2+1];
+  int nParent = 0;
+  int rc = SQLITE_OK;
+  (void)argc;
+  if( doltliteCmdRejectInWriteStatement(context, "migrate_commit") ) return;
+  if( doltliteCmdRejectDetached(context) ) return;
+  if( doltliteCmdRejectReadOnly(context) ) return;
+  memset(aParent, 0, sizeof(aParent));
+  while( zParents && zParents[0] ){
+    if( nParent>=DOLTLITE_MAX_PARENTS || strlen(zParents)<PROLLY_HASH_SIZE*2 ){
+      doltliteVcResultError(context, db, "invalid parent list");
+      return;
+    }
+    memcpy(zHex, zParents, PROLLY_HASH_SIZE*2);
+    zHex[PROLLY_HASH_SIZE*2] = 0;
+    if( doltliteHexToHash(zHex, &aParent[nParent])!=SQLITE_OK ){
+      doltliteVcResultError(context, db, "invalid parent list");
+      return;
+    }
+    nParent++;
+    zParents += PROLLY_HASH_SIZE*2;
+    if( zParents[0]==',' ) zParents++;
+    else if( zParents[0] ){
+      doltliteVcResultError(context, db, "invalid parent list");
+      return;
+    }
+  }
+  rc = doltliteFlushCatalogToHash(db, &catalog);
+  if( rc==SQLITE_OK ){
+    rc = doltliteCreateAndStoreCommitWithTime(db, &aParent[0], &catalog,
+        zMessage ? zMessage : "", zName ? zName : "", zEmail ? zEmail : "",
+        nParent>1 ? &aParent[1] : 0, nParent>1 ? nParent-1 : 0, 1, ts,
+        &commit);
+  }
+  if( rc==SQLITE_OK ) rc = doltliteVcSealAutocommitSavepoint(db);
+  if( rc!=SQLITE_OK ){
+    (void)doltliteVcSealSavepointError(db);
+    sqlite3_result_error_code(context, rc);
+    return;
+  }
+  doltliteHashToHex(&commit, zHex);
+  sqlite3_result_text(context, zHex, -1, SQLITE_TRANSIENT);
+}
+
 int doltliteCommitCmdRegister(sqlite3 *db){
   int rc = doltliteCreateCommandFunc(db, "dolt_commit", -1,
                                      doltliteCommitFunc);
   if( rc==SQLITE_OK ){
     rc = sqlite3_create_function(db, "dolt_signature", 1, SQLITE_UTF8, 0,
                                  doltliteSignatureFunc, 0, 0);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteCreateCommandFunc(db, "dolt_migrate_commit", 5,
+                                   doltliteMigrateCommitFunc);
   }
   if( rc==SQLITE_OK ){
     rc = doltliteCreateCommandFunc(db, "dolt_commit_all", -1,
