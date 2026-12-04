@@ -808,7 +808,7 @@ static void run_serialize_deserialize(void){
           "SELECT dolt_branch('feature');"
           "INSERT INTO t VALUES(3,'working');")==SQLITE_OK);
   pData = sqlite3_serialize(db, "main", &nData, 0);
-  check("serialize_native_image", pData!=0 && nData>168
+  check("serialize_native_image", pData!=0 && nData>CHUNK_MANIFEST_SIZE
         && memcmp(pData, "CTLD", 4)==0);
   f = fopen(imagePath, "wb");
   check("serialize_image_file_open", f!=0);
@@ -970,7 +970,7 @@ static void run_serialize_deserialize(void){
   check("serialize_empty_dest_open", open_db(":memory:", &emptyDest)==SQLITE_OK);
   if( emptySrc && emptyDest ){
     pEmpty = sqlite3_serialize(emptySrc, 0, &nEmpty, 0);
-    check("serialize_empty_image", pEmpty!=0 && nEmpty>168);
+    check("serialize_empty_image", pEmpty!=0 && nEmpty>CHUNK_MANIFEST_SIZE);
     if( pEmpty ){
       rc = sqlite3_deserialize(emptyDest, 0, pEmpty, nEmpty, nEmpty,
           SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);

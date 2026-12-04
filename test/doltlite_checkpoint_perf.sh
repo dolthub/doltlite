@@ -37,9 +37,9 @@ import struct
 import sys
 
 with open(sys.argv[1], "rb") as f:
-    # 169-byte root; manifest at offset 1.
-    f.seek(-169, os.SEEK_END)
-    manifest = f.read(169)[1:]
+    # 193-byte root; manifest at offset 1.
+    f.seek(-193, os.SEEK_END)
+    manifest = f.read(193)[1:]
     print("%08x %d %d" % (
         struct.unpack_from("<I", manifest, 8)[0],
         struct.unpack_from("<q", manifest, 12)[0],
@@ -139,7 +139,7 @@ measure_trial() {
     return 1
   fi
   below_stamp=$(checkpoint_stamp "$db")
-  below_wal_bytes=$(($(file_size "$db") - 168))
+  below_wal_bytes=$(($(file_size "$db") - 192))
 
   printf '%s\n' \
     '.timer on' \
