@@ -125,11 +125,6 @@ void csFreeRemotes(ChunkStore *cs){
   cs->refs.nRemotes = 0;
 }
 
-void refsTableGetUpstreams(const RefsTable *rt, int *pn, const UpstreamRef **par){
-  *pn = rt->nUpstreams;
-  *par = rt->aUpstreams;
-}
-
 void csFreeUpstreams(ChunkStore *cs){
   int k;
   for(k=0; k<cs->refs.nUpstreams; k++){

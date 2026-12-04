@@ -945,6 +945,7 @@ void doltliteBtreeBackupFinish(Btree*);
 void doltliteInvalidateBtreeWorkingState(Btree*);
 int doltliteBtreePrepareBackupBranch(Btree*, ChunkStore*, char**, ProllyHash*);
 void doltliteBtreeInstallBackupBranch(Btree*, char*);
+void doltliteFreeSessionIdentity(Btree*);
 BtShared *doltliteGetBtShared(sqlite3*);
 ProllyCache *doltliteGetCache(sqlite3*);
 int doltliteRegister(sqlite3*);
