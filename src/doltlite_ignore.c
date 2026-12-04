@@ -349,10 +349,8 @@ static int ignoreCatalogValidateSchema(
     clearSchemaEntry(&entry);
     return SQLITE_CORRUPT;
   }
-  rc = sqlite3_open(":memory:", &tmp);
+  rc = doltliteOpenSchemaScratchDb(db, &tmp);
   if( rc==SQLITE_OK ){
-    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-    tmp->mDbFlags |= DBFLAG_DoltliteDump;
     rc = sqlite3_exec(tmp, entry.zSql, 0, 0, 0);
     if( rc!=SQLITE_OK ){
       rc = (rc==SQLITE_NOMEM) ? SQLITE_NOMEM : ignoreBadSchema(pzErr);
@@ -516,83 +514,128 @@ int doltliteCheckIgnore(
   return rc;
 }
 
-typedef struct IgnoreVtab IgnoreVtab;
-struct IgnoreVtab {
+typedef struct DoltliteLazyVtab DoltliteLazyVtab;
+struct DoltliteLazyVtab {
   sqlite3_vtab base;
   sqlite3 *db;
+  const DoltliteLazyTableSpec *pSpec;
 };
 
-typedef struct IgnoreCursor IgnoreCursor;
-struct IgnoreCursor {
-  sqlite3_vtab_cursor base;
-};
-
-static const char *zIgnoreVtabSchema =
-  "CREATE TABLE x(pattern TEXT NOT NULL PRIMARY KEY, "
-  "ignored TINYINT NOT NULL) WITHOUT ROWID";
-
-static const char *zIgnoreCreate =
-  "CREATE TABLE main.dolt_ignore("
-  "pattern TEXT NOT NULL, ignored TINYINT NOT NULL, PRIMARY KEY(pattern))";
-
-
-
-static int ignoreConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  IgnoreVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zIgnoreVtabSchema,
-      sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (IgnoreVtab*)*ppVtab;
-  pVtab->db = db;
+static int lazyExecBoundN(
+  sqlite3_vtab *pBase,
+  sqlite3 *db,
+  const char *zSql,
+  int nBind,
+  sqlite3_value **apVal,
+  sqlite3_value *pExtra
+){
+  sqlite3_stmt *pStmt = 0;
+  int i, rc = sqlite3_prepare_v3(db, zSql, -1, SQLITE_PREPARE_NO_VTAB,
+                                 &pStmt, 0);
+  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(pBase, db, rc);
+  for(i=0; i<nBind; i++){
+    sqlite3_bind_value(pStmt, i+1, apVal[i]);
+  }
+  if( pExtra ){
+    sqlite3_bind_value(pStmt, nBind+1, pExtra);
+  }
+  sqlite3_step(pStmt);
+  rc = sqlite3_finalize(pStmt);
+  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(pBase, db, rc);
   return SQLITE_OK;
 }
 
-static int ignoreOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
+int doltliteLazyTableUpdate(
+  sqlite3_vtab *pBase,
+  sqlite3 *db,
+  const DoltliteLazyTableSpec *pSpec,
+  int argc,
+  sqlite3_value **argv,
+  sqlite3_int64 *pRowid
+){
+  int existed = sqlite3FindTable(db, pSpec->zTable, "main")!=0;
+  int rc = doltliteLazyCreateTable(pBase, db, pSpec->zTable, pSpec->zCreateSql);
+  char *zSql;
+  if( rc!=SQLITE_OK ) return rc;
+  if( !existed && pSpec->xAfterCreate ){
+    rc = pSpec->xAfterCreate(pBase, db);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( argc==1 ){
+    if( !pSpec->zDeleteSql ) return SQLITE_OK;
+    return doltliteVtabExecBound(pBase, db, pSpec->zDeleteSql, argv[0], 0, 0);
+  }
+  if( sqlite3_value_type(argv[0])!=SQLITE_NULL ){
+    if( !pSpec->zUpdateFmt ) return SQLITE_OK;
+    zSql = sqlite3_mprintf(pSpec->zUpdateFmt, doltliteVtabOnConflictClause(db));
+    if( !zSql ) return SQLITE_NOMEM;
+    rc = lazyExecBoundN(pBase, db, zSql, pSpec->nCol, argv+2, argv[0]);
+    sqlite3_free(zSql);
+    return rc;
+  }
+  zSql = sqlite3_mprintf(pSpec->zInsertFmt, doltliteVtabOnConflictClause(db));
+  if( !zSql ) return SQLITE_NOMEM;
+  rc = lazyExecBoundN(pBase, db, zSql, pSpec->nCol, argv+2, 0);
+  sqlite3_free(zSql);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pRowid ) *pRowid = sqlite3_last_insert_rowid(db);
+  return SQLITE_OK;
+}
+
+static int doltliteLazyConnect(sqlite3 *db, void *pAux, int argc,
+    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
+  const DoltliteLazyTableSpec *pSpec = (const DoltliteLazyTableSpec*)pAux;
+  DoltliteLazyVtab *pVtab;
+  int rc;
+  (void)argc; (void)argv; (void)pzErr;
+  rc = doltliteVtabConnectSimple(db, pSpec->zVtabSchema, sizeof(*pVtab), ppVtab);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pSpec->bConstraintSupport ){
+    sqlite3_vtab_config(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
+  }
+  pVtab = (DoltliteLazyVtab*)*ppVtab;
+  pVtab->db = db;
+  pVtab->pSpec = pSpec;
+  return SQLITE_OK;
+}
+
+static int doltliteLazyOpen(sqlite3_vtab *pVtab,
+                            sqlite3_vtab_cursor **ppCursor){
   (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(IgnoreCursor));
+  return doltliteVtabOpenCursor(ppCursor, sizeof(sqlite3_vtab_cursor));
 }
 
-static int ignoreMaterialize(IgnoreVtab *p){
-  return doltliteLazyCreateTable(&p->base, p->db, "dolt_ignore", zIgnoreCreate);
+static int doltliteLazyUpdate(sqlite3_vtab *pBase, int argc,
+                              sqlite3_value **argv, sqlite3_int64 *pRowid){
+  DoltliteLazyVtab *p = (DoltliteLazyVtab*)pBase;
+  return doltliteLazyTableUpdate(pBase, p->db, p->pSpec, argc, argv, pRowid);
 }
 
+static sqlite3_module lazyTableModule = {
+  0, 0, doltliteLazyConnect, doltliteVtabBestIndexEmpty,
+  doltliteVtabDisconnect, 0,
+  doltliteLazyOpen, doltliteVtabClose, doltliteVtabEmptyFilter,
+  doltliteVtabEmptyNext, doltliteVtabEofAlways, doltliteVtabEmptyColumn,
+  doltliteVtabZeroRowid, doltliteLazyUpdate,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
 
-
-static const char *ignoreInsertSql(sqlite3 *db){
-  return doltliteVtabOnConflictOr(db,
-      "INSERT OR REPLACE INTO main.dolt_ignore(pattern, ignored) VALUES(?1, ?2)",
-      "INSERT OR IGNORE INTO main.dolt_ignore(pattern, ignored) VALUES(?1, ?2)",
-      "INSERT OR FAIL INTO main.dolt_ignore(pattern, ignored) VALUES(?1, ?2)",
-      "INSERT OR ROLLBACK INTO main.dolt_ignore(pattern, ignored) VALUES(?1, ?2)",
-      "INSERT INTO main.dolt_ignore(pattern, ignored) VALUES(?1, ?2)");
+const sqlite3_module *doltliteLazyTableModule(void){
+  return &lazyTableModule;
 }
 
-static const char *ignoreUpdateSql(sqlite3 *db){
-  return doltliteVtabOnConflictOr(db,
-      "UPDATE OR REPLACE main.dolt_ignore SET pattern=?1, ignored=?2 WHERE pattern=?3",
-      "UPDATE OR IGNORE main.dolt_ignore SET pattern=?1, ignored=?2 WHERE pattern=?3",
-      "UPDATE OR FAIL main.dolt_ignore SET pattern=?1, ignored=?2 WHERE pattern=?3",
-      "UPDATE OR ROLLBACK main.dolt_ignore SET pattern=?1, ignored=?2 WHERE pattern=?3",
-      "UPDATE main.dolt_ignore SET pattern=?1, ignored=?2 WHERE pattern=?3");
-}
-
-static int ignoreUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
-                        sqlite3_int64 *pRowid){
-  IgnoreVtab *p = (IgnoreVtab*)pBase;
-  return doltliteLazyTwoColUpdate(pBase, p->db, argc, argv, pRowid,
-      (int(*)(void*))ignoreMaterialize, p,
-      "DELETE FROM main.dolt_ignore WHERE pattern=?1",
-      ignoreUpdateSql(p->db), ignoreInsertSql(p->db));
-}
-
-static sqlite3_module doltliteIgnoreModule = {
-  0, 0, ignoreConnect, doltliteVtabBestIndexEmpty, doltliteVtabDisconnect, 0,
-  ignoreOpen, doltliteVtabClose, doltliteVtabEmptyFilter, doltliteVtabEmptyNext,
-  doltliteVtabEofAlways, doltliteVtabEmptyColumn, doltliteVtabZeroRowid,
-  ignoreUpdate, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+static const DoltliteLazyTableSpec ignoreLazySpec = {
+  "dolt_ignore",
+  "CREATE TABLE x(pattern TEXT NOT NULL PRIMARY KEY, "
+    "ignored TINYINT NOT NULL) WITHOUT ROWID",
+  "CREATE TABLE main.dolt_ignore("
+    "pattern TEXT NOT NULL, ignored TINYINT NOT NULL, PRIMARY KEY(pattern))",
+  2,
+  0,
+  0,
+  "DELETE FROM main.dolt_ignore WHERE pattern=?1",
+  "UPDATE%s main.dolt_ignore SET pattern=?1, ignored=?2 WHERE pattern=?3",
+  "INSERT%s INTO main.dolt_ignore(pattern, ignored) VALUES(?1, ?2)"
 };
 
 int doltliteVtabSkipIgnored(
@@ -656,7 +699,9 @@ int doltliteCheckIgnoreContextAt(
 }
 
 int doltliteIgnoreRegister(sqlite3 *db){
-  return doltliteCreateShieldedModule(db, "dolt_ignore", &doltliteIgnoreModule, 0);
+  return doltliteCreateShieldedModule(db, "dolt_ignore",
+                                      doltliteLazyTableModule(),
+                                      (void*)&ignoreLazySpec);
 }
 
 #endif

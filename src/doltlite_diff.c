@@ -206,10 +206,10 @@ int doltliteSchemasRowDiff(
   return rc;
 }
 
-static int schemaHasAnyViewOrTrigger(sqlite3 *db,
-                                     const ProllyHash *pRoot,
-                                     u8 flags,
-                                     int *pFound){
+int doltliteMasterHasViewOrTrigger(sqlite3 *db,
+                                   const ProllyHash *pRoot,
+                                   u8 flags,
+                                   int *pFound){
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyCache *pCache = doltliteGetCache(db);
   ProllyCursor cur;
@@ -247,12 +247,6 @@ struct DiffSummaryRow {
   char *zMessage;
   u8   dataChange;
   u8   schemaChange;
-};
-
-typedef struct DoltliteDiffVtab DoltliteDiffVtab;
-struct DoltliteDiffVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
 };
 
 #define DIFF_IDX_TABLE_NAME  0x01
@@ -296,53 +290,6 @@ static const char *diffSchema =
 #define DIFF_COL_DATA_CHANGE   5
 #define DIFF_COL_SCHEMA_CHANGE 6
 #define DIFF_COL_TABLE_NAME    7
-
-typedef DoltliteNameIndex DiffNameIndex;
-
-static int diffNameIndexInit(
-  DiffNameIndex *pIdx,
-  struct TableEntry *aEntry,
-  int nEntry
-){
-  return doltliteNameIndexInit(pIdx, aEntry, nEntry,
-                               (int)sizeof(struct TableEntry),
-                               (int)offsetof(struct TableEntry, zName));
-}
-
-static void diffNameIndexFree(DiffNameIndex *pIdx){
-  doltliteNameIndexFree(pIdx);
-}
-
-/* iTable is sorted-name numbering, so a dropped table and an unrelated new
-** one collide on it whenever the drop shifts the order. Pair renames the way
-** dolt_status does: by content, and only when the pairing is unique. */
-static struct TableEntry *diffRenamePartner(
-  sqlite3 *db,
-  struct TableEntry *aParent, int nParent,
-  struct TableEntry *aChild, int nChild,
-  const struct TableEntry *pRef,
-  int bRefIsParent,
-  int *pRc
-){
-  struct TableEntry *pMate = 0;
-  struct TableEntry *pBack = 0;
-  *pRc = SQLITE_OK;
-  if( !pRef ) return 0;
-  *pRc = doltliteCatalogRenameMate(db, aParent, nParent, aParent, nParent,
-                                   aChild, nChild,
-                                   pRef, bRefIsParent, &pMate);
-  if( *pRc!=SQLITE_OK || !pMate ) return 0;
-  /* Two dropped tables can both match one new table by content. Require the
-  ** pairing to be mutual so only the table the new one actually came from
-  ** claims it; dolt_status gets the same effect from its handled bookkeeping. */
-  *pRc = doltliteCatalogRenameMate(db, aParent, nParent, aParent, nParent,
-                                   aChild, nChild,
-                                   pMate, !bRefIsParent, &pBack);
-  if( *pRc!=SQLITE_OK ) return 0;
-  return pBack==pRef ? pMate : 0;
-}
-
-
 
 static void freeBatch(DoltliteDiffCursor *pCur){
   int i;
@@ -422,12 +369,12 @@ static int diffRootHasRows(sqlite3 *db, const ProllyHash *pRoot, u8 *pHasRows){
   return rc;
 }
 
-static int diffVtabShadowsHaveRows(
+int doltliteVtabShadowsHaveRows(
   sqlite3 *db,
   const SchemaEntry *pVtab,
   struct TableEntry *aCat,
   int nCat,
-  u8 *pHasRows
+  int *pHasRows
 ){
   int i;
   *pHasRows = 0;
@@ -466,7 +413,7 @@ static int diffCompareVtabs(
     pParentVtab = doltliteFindVtabSchemaByName(aParentRows, nParentRows,
                                                aChildRows[i].zName);
     if( !pParentVtab ){
-      u8 dataChange = 0;
+      int dataChange = 0;
       if( pCur->ignoreUntracked ){
         int skip = 0;
         rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab,
@@ -474,11 +421,11 @@ static int diffCompareVtabs(
         if( rc!=SQLITE_OK ) return rc;
         if( skip ) continue;
       }
-      rc = diffVtabShadowsHaveRows(db, &aChildRows[i], aChild, nChild,
-                                   &dataChange);
+      rc = doltliteVtabShadowsHaveRows(db, &aChildRows[i], aChild, nChild,
+                                       &dataChange);
       if( rc!=SQLITE_OK ) return rc;
       rc = batchAppend(pCur, zHex, aChildRows[i].zName, pCommit,
-                       dataChange, 1);
+                       (u8)dataChange, 1);
       if( rc!=SQLITE_OK ) return rc;
     }else{
       int dataChanged = 0;
@@ -494,18 +441,18 @@ static int diffCompareVtabs(
     }
   }
   for(i=0; i<nParentRows; i++){
-    u8 dataChange = 0;
+    int dataChange = 0;
     if( !doltliteSchemaEntryIsVtab(&aParentRows[i]) ) continue;
     if( zFilter && strcmp(aParentRows[i].zName, zFilter)!=0 ) continue;
     if( doltliteFindVtabSchemaByName(aChildRows, nChildRows,
                                      aParentRows[i].zName) ){
       continue;
     }
-    rc = diffVtabShadowsHaveRows(db, &aParentRows[i], aParent, nParent,
-                                 &dataChange);
+    rc = doltliteVtabShadowsHaveRows(db, &aParentRows[i], aParent, nParent,
+                                     &dataChange);
     if( rc!=SQLITE_OK ) return rc;
     rc = batchAppend(pCur, zHex, aParentRows[i].zName, pCommit,
-                     dataChange, 1);
+                     (u8)dataChange, 1);
     if( rc!=SQLITE_OK ) return rc;
   }
   return SQLITE_OK;
@@ -635,7 +582,8 @@ static int diffFilteredTableRoots(
     e = childFound ? doltliteFindTableByName(aChild,nChild,pCur->zFilterTable) : 0;
     p = parentFound ? doltliteFindTableByName(aParent,nParent,pCur->zFilterTable) : 0;
     if( e && !p ){
-      pRen = diffRenamePartner(db,aParent,nParent,aChild,nChild,e,0,&rc);
+      rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
+                                        aChild, nChild, e, 0, &pRen);
       if( rc!=SQLITE_OK ){
         doltliteFreeCatalog(aChild, nChild);
         doltliteFreeCatalog(aParent, nParent);
@@ -658,8 +606,9 @@ static int diffFilteredTableRoots(
         }
       }
     }else if( p && !e ){
-      struct TableEntry *pMate =
-          diffRenamePartner(db,aParent,nParent,aChild,nChild,p,1,&rc);
+      struct TableEntry *pMate = 0;
+      rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
+                                        aChild, nChild, p, 1, &pMate);
       if( rc!=SQLITE_OK
        || (pMate && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pMate->zName)) ){
         doltliteFreeCatalog(aChild, nChild);
@@ -730,7 +679,7 @@ static int diffCatalogPairOne(
                                     pNewMaster->flags, &hasDiff);
     if( rc!=SQLITE_OK ) return rc;
     if( hasDiff ){
-      rc = schemaHasAnyViewOrTrigger(db, pOldRoot, pNewMaster->flags, &oldHas);
+      rc = doltliteMasterHasViewOrTrigger(db, pOldRoot, pNewMaster->flags, &oldHas);
       if( rc!=SQLITE_OK ) return rc;
       return batchAppend(pCur, zHex, "dolt_schemas", pCommit,
                          1, oldHas ? 0 : 1);
@@ -771,8 +720,8 @@ static int diffCatalogPair(
   const char *zHex, const DoltliteCommit *pCommit
 ){
   int rc = SQLITE_OK, i;
-  DiffNameIndex childIdx;
-  DiffNameIndex parentIdx;
+  AddNameIndex childIdx;
+  AddNameIndex parentIdx;
   SchemaEntry *aChildVtab = 0, *aParentVtab = 0;
   int nChildVtab = 0, nParentVtab = 0;
   memset(&childIdx, 0, sizeof(childIdx));
@@ -788,9 +737,9 @@ static int diffCatalogPair(
   rc = doltliteSchemaVtabView(aParentRows, nParentRows,
                               &aParentVtab, &nParentVtab);
   if( rc!=SQLITE_OK ) goto diff_done;
-  rc = diffNameIndexInit(&childIdx, aChild, nChild);
+  rc = addNameIndexInit(&childIdx, aChild, nChild);
   if( rc!=SQLITE_OK ) goto diff_done;
-  rc = diffNameIndexInit(&parentIdx, aParent, nParent);
+  rc = addNameIndexInit(&parentIdx, aParent, nParent);
   if( rc!=SQLITE_OK ) goto diff_done;
 
   for(i=0; i<nChild; i++){
@@ -812,7 +761,7 @@ static int diffCatalogPair(
                                       &hasDiff);
       if( rc!=SQLITE_OK ) goto diff_done;
       if( hasDiff ){
-        rc = schemaHasAnyViewOrTrigger(db, pOldRoot, e->flags, &oldHas);
+        rc = doltliteMasterHasViewOrTrigger(db, pOldRoot, e->flags, &oldHas);
         if( rc!=SQLITE_OK ) goto diff_done;
         rc = batchAppend(pCur, zHex, "dolt_schemas", pCommit,
                          1, oldHas ? 0 : 1);
@@ -828,7 +777,8 @@ static int diffCatalogPair(
       p = 0;
     }
     if( !p ){
-      p = diffRenamePartner(db,aParent,nParent,aChild,nChild,e,0,&rc);
+      rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
+                                        aChild, nChild, e, 0, &p);
       if( rc!=SQLITE_OK ) goto diff_done;
       if( p && doltliteFindShadowOwner(db, aParentVtab, nParentVtab, p->zName) ){
         p = 0;
@@ -873,7 +823,8 @@ static int diffCatalogPair(
     if( eChild && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, eChild->zName) ){
       continue;
     }
-    pRen = diffRenamePartner(db,aParent,nParent,aChild,nChild,p,1,&rc);
+    rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
+                                      aChild, nChild, p, 1, &pRen);
     if( rc!=SQLITE_OK ) goto diff_done;
     if( pRen && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pRen->zName) ){
       continue;
@@ -889,8 +840,8 @@ static int diffCatalogPair(
 diff_done:
   sqlite3_free(aChildVtab);
   sqlite3_free(aParentVtab);
-  diffNameIndexFree(&childIdx);
-  diffNameIndexFree(&parentIdx);
+  addNameIndexFree(&childIdx);
+  addNameIndexFree(&parentIdx);
   return rc;
 }
 
@@ -1109,23 +1060,6 @@ static void diffCursorReset(DoltliteDiffCursor *pCur){
   pCur->ignoreUntracked = 0;
 }
 
-static int diffConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  DoltliteDiffVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, diffSchema, sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (DoltliteDiffVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
-
-static int diffDisconnect(sqlite3_vtab *pVtab){
-  sqlite3_free(pVtab);
-  return SQLITE_OK;
-}
-
 static int diffBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   int iTableName = -1;
   int iCommitHash = -1;
@@ -1188,7 +1122,7 @@ static int diffClose(sqlite3_vtab_cursor *pCursor){
 static int diffFilter(sqlite3_vtab_cursor *pCursor,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   DoltliteDiffCursor *pCur = (DoltliteDiffCursor*)pCursor;
-  DoltliteDiffVtab *pVtab = (DoltliteDiffVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   sqlite3 *db = pVtab->db;
   ChunkStore *cs;
   ProllyHash head;
@@ -1274,7 +1208,7 @@ static int diffFilter(sqlite3_vtab_cursor *pCursor,
 
 static int diffNext(sqlite3_vtab_cursor *pCursor){
   DoltliteDiffCursor *pCur = (DoltliteDiffCursor*)pCursor;
-  DoltliteDiffVtab *pVtab = (DoltliteDiffVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   pCur->iBatch++;
   return diffAdvance(pCur, pVtab->db);
 }
@@ -1349,14 +1283,15 @@ static int diffRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
 }
 
 static sqlite3_module doltliteDiffModule = {
-  0, 0, diffConnect, diffBestIndex, diffDisconnect, 0,
+  0, 0, doltliteVtabConnectSchema, diffBestIndex, doltliteVtabDisconnect, 0,
   diffOpen, diffClose, diffFilter, diffNext, diffEof,
   diffColumn, diffRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteDiffRegister(sqlite3 *db){
-  return doltliteCreateShieldedModule(db, "dolt_diff", &doltliteDiffModule, 0);
+  return doltliteCreateShieldedModule(db, "dolt_diff", &doltliteDiffModule,
+                                      (void*)diffSchema);
 }
 
 #endif

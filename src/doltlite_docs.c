@@ -5,12 +5,6 @@
 #include "doltlite_internal.h"
 #include <string.h>
 
-typedef struct DocsVtab DocsVtab;
-struct DocsVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
 typedef struct DocsCursor DocsCursor;
 struct DocsCursor {
   sqlite3_vtab_cursor base;
@@ -22,10 +16,6 @@ struct DocsCursor {
 static const char *zDocsVtabSchema =
   "CREATE TABLE x(doc_name TEXT NOT NULL PRIMARY KEY, "
   "doc_text TEXT NOT NULL) WITHOUT ROWID";
-
-static const char *zDocsCreate =
-  "CREATE TABLE main.dolt_docs("
-  "doc_name TEXT NOT NULL, doc_text TEXT NOT NULL, PRIMARY KEY(doc_name))";
 
 static const char *zDocsAgentName = "AGENT.md";
 
@@ -130,18 +120,6 @@ static const char *zDocsAgentDefault =
   "  undoes; dolt_commit commits the SQL transaction and begins a new one), and dolt-differences.md\n"
   "  if you already know Dolt.\n";
 
-static int docsConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  DocsVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zDocsVtabSchema, sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (DocsVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
-
 static int docsBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   (void)pVtab;
   pInfo->estimatedCost = 10.0;
@@ -157,7 +135,7 @@ static int docsOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
 
 
 static int docsAdvance(DocsCursor *c){
-  DocsVtab *p = (DocsVtab*)c->base.pVtab;
+  DoltliteSimpleVtab *p = (DoltliteSimpleVtab*)c->base.pVtab;
   int rc;
   if( !c->pStmt ){
     c->eof = 1;
@@ -175,14 +153,11 @@ static int docsAdvance(DocsCursor *c){
 static int docsFilter(sqlite3_vtab_cursor *pCursor,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   DocsCursor *c = (DocsCursor*)pCursor;
-  DocsVtab *p = (DocsVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *p = (DoltliteSimpleVtab*)pCursor->pVtab;
   int rc;
   (void)idxNum; (void)idxStr; (void)argc; (void)argv;
-  if( doltliteIsStockSqliteDb(p->db) ){
-    sqlite3_free(p->base.zErrMsg);
-    p->base.zErrMsg = sqlite3_mprintf("%s", doltliteVcUnavailableMessage(p->db));
-    return p->base.zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
+  rc = doltliteVtabRejectStockSqlite(&p->base, p->db);
+  if( rc!=SQLITE_OK ) return rc;
   sqlite3_finalize(c->pStmt);
   c->pStmt = 0;
   c->eof = 0;
@@ -234,64 +209,49 @@ static int docsClose(sqlite3_vtab_cursor *pCursor){
 
 
 
-static int docsSeedAgent(DocsVtab *p){
+static int docsSeedAgent(sqlite3_vtab *pBase, sqlite3 *db){
   sqlite3_stmt *pStmt = 0;
-  int rc = sqlite3_prepare_v3(p->db,
+  int rc = sqlite3_prepare_v3(db,
       "INSERT INTO main.dolt_docs(doc_name, doc_text) VALUES(?1, ?2)", -1,
       SQLITE_PREPARE_NO_VTAB, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
+  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(pBase, db, rc);
   sqlite3_bind_text(pStmt, 1, zDocsAgentName, -1, SQLITE_STATIC);
   sqlite3_bind_text(pStmt, 2, zDocsAgentDefault, -1, SQLITE_STATIC);
   sqlite3_step(pStmt);
   rc = sqlite3_finalize(pStmt);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
+  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(pBase, db, rc);
   return SQLITE_OK;
 }
 
-static int docsMaterialize(DocsVtab *p){
-  int existed = sqlite3FindTable(p->db, "dolt_docs", "main")!=0;
-  int rc = doltliteLazyCreateTable(&p->base, p->db, "dolt_docs", zDocsCreate);
-  if( rc!=SQLITE_OK ) return rc;
-  if( existed ) return SQLITE_OK;
-  return docsSeedAgent(p);
-}
-
-static const char *docsInsertSql(sqlite3 *db){
-  return doltliteVtabOnConflictOr(db,
-      "INSERT OR REPLACE INTO main.dolt_docs(doc_name, doc_text) VALUES(?1, ?2)",
-      "INSERT OR IGNORE INTO main.dolt_docs(doc_name, doc_text) VALUES(?1, ?2)",
-      "INSERT OR FAIL INTO main.dolt_docs(doc_name, doc_text) VALUES(?1, ?2)",
-      "INSERT OR ROLLBACK INTO main.dolt_docs(doc_name, doc_text) VALUES(?1, ?2)",
-      "INSERT INTO main.dolt_docs(doc_name, doc_text) VALUES(?1, ?2)");
-}
-
-static const char *docsUpdateSql(sqlite3 *db){
-  return doltliteVtabOnConflictOr(db,
-      "UPDATE OR REPLACE main.dolt_docs SET doc_name=?1, doc_text=?2 WHERE doc_name=?3",
-      "UPDATE OR IGNORE main.dolt_docs SET doc_name=?1, doc_text=?2 WHERE doc_name=?3",
-      "UPDATE OR FAIL main.dolt_docs SET doc_name=?1, doc_text=?2 WHERE doc_name=?3",
-      "UPDATE OR ROLLBACK main.dolt_docs SET doc_name=?1, doc_text=?2 WHERE doc_name=?3",
-      "UPDATE main.dolt_docs SET doc_name=?1, doc_text=?2 WHERE doc_name=?3");
-}
+static const DoltliteLazyTableSpec docsLazySpec = {
+  "dolt_docs",
+  0,
+  "CREATE TABLE main.dolt_docs("
+    "doc_name TEXT NOT NULL, doc_text TEXT NOT NULL, PRIMARY KEY(doc_name))",
+  2,
+  0,
+  docsSeedAgent,
+  "DELETE FROM main.dolt_docs WHERE doc_name=?1",
+  "UPDATE%s main.dolt_docs SET doc_name=?1, doc_text=?2 WHERE doc_name=?3",
+  "INSERT%s INTO main.dolt_docs(doc_name, doc_text) VALUES(?1, ?2)"
+};
 
 static int docsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
                       sqlite3_int64 *pRowid){
-  DocsVtab *p = (DocsVtab*)pBase;
-  return doltliteLazyTwoColUpdate(pBase, p->db, argc, argv, pRowid,
-      (int(*)(void*))docsMaterialize, p,
-      "DELETE FROM main.dolt_docs WHERE doc_name=?1",
-      docsUpdateSql(p->db), docsInsertSql(p->db));
+  DoltliteSimpleVtab *p = (DoltliteSimpleVtab*)pBase;
+  return doltliteLazyTableUpdate(pBase, p->db, &docsLazySpec, argc, argv, pRowid);
 }
 
 static sqlite3_module doltliteDocsModule = {
-  0, 0, docsConnect, docsBestIndex, doltliteVtabDisconnect, 0,
+  0, 0, doltliteVtabConnectSchema, docsBestIndex, doltliteVtabDisconnect, 0,
   docsOpen, docsClose, docsFilter, docsNext, docsEof,
   docsColumn, doltliteVtabZeroRowid,
-  docsUpdate, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  docsUpdate, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteDocsRegister(sqlite3 *db){
-  return doltliteCreateShieldedModule(db, "dolt_docs", &doltliteDocsModule, 0);
+  return doltliteCreateShieldedModule(db, "dolt_docs", &doltliteDocsModule,
+                                      (void*)zDocsVtabSchema);
 }
 
 #endif

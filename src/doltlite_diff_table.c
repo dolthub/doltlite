@@ -63,14 +63,6 @@ struct AuditRow {
   i64 toDate;
 };
 
-typedef struct DiffTblVtab DiffTblVtab;
-struct DiffTblVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-  char *zTableName;
-  DoltliteColInfo cols;
-};
-
 typedef struct DiffPair DiffPair;
 struct DiffPair {
 
@@ -177,7 +169,7 @@ static int dtLoadTableRootOrEmpty(
 #define DT_IDX_FROM_COMMIT_EQ 0x10
 #define DT_IDX_PK_EQ          0x20
 
-static int dtRefError(DiffTblVtab *pVtab, const char *zRef, int rc){
+static int dtRefError(DoltliteVtabCommon *pVtab, const char *zRef, int rc){
   const char *zKind;
   if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_ERROR ) return rc;
   zKind = rc==SQLITE_NOTFOUND ? "ref not found" : "invalid ref";
@@ -188,7 +180,7 @@ static int dtRefError(DiffTblVtab *pVtab, const char *zRef, int rc){
 }
 
 static int dtArgText(
-  DiffTblVtab *pVtab,
+  DoltliteVtabCommon *pVtab,
   sqlite3_value *pValue,
   const char **pzValue
 ){
@@ -583,28 +575,19 @@ static int dtSliceRenameMate(
   char **pzMate
 ){
   struct TableEntry *aFrom = 0, *aTo = 0;
-  struct TableEntry *pKnown = 0, *pMate = 0, *pBack = 0;
+  struct TableEntry *pKnown = 0, *pMate = 0;
   int nFrom = 0, nTo = 0;
-  int i;
   int rc;
   *pzMate = 0;
   rc = doltliteLoadCatalog(db, pFromCat, &aFrom, &nFrom, 0);
   if( rc==SQLITE_OK ) rc = doltliteLoadCatalog(db, pToCat, &aTo, &nTo, 0);
   if( rc!=SQLITE_OK ) goto mate_done;
-  for(i=0; i<(bNameIsTo ? nTo : nFrom); i++){
-    struct TableEntry *pE = bNameIsTo ? &aTo[i] : &aFrom[i];
-    if( pE->zName && sqlite3_stricmp(pE->zName, zName)==0 ){
-      pKnown = pE;
-      break;
-    }
-  }
+  pKnown = doltliteFindTableByNameNoCase(bNameIsTo ? aTo : aFrom,
+                                         bNameIsTo ? nTo : nFrom, zName);
   if( !pKnown ) goto mate_done;
-  rc = doltliteCatalogRenameMate(db, aFrom, nFrom, aFrom, nFrom, aTo, nTo,
-                                 pKnown, !bNameIsTo, &pMate);
-  if( rc!=SQLITE_OK || !pMate ) goto mate_done;
-  rc = doltliteCatalogRenameMate(db, aFrom, nFrom, aFrom, nFrom, aTo, nTo,
-                                 pMate, bNameIsTo, &pBack);
-  if( rc==SQLITE_OK && pBack==pKnown && pMate->zName ){
+  rc = doltliteCatalogRenamePartner(db, 0, 0, aFrom, nFrom, aTo, nTo,
+                                    pKnown, !bNameIsTo, &pMate);
+  if( rc==SQLITE_OK && pMate && pMate->zName ){
     *pzMate = sqlite3_mprintf("%s", pMate->zName);
     if( !*pzMate ) rc = SQLITE_NOMEM;
   }
@@ -795,7 +778,7 @@ changed:
 static int openNextPairIter(DiffTblCursor *pCur, sqlite3 *db){
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyCache *pCache = doltliteGetCache(db);
-  DiffTblVtab *pVtab = (DiffTblVtab*)pCur->base.pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)pCur->base.pVtab;
   int rc;
 
   pCur->needFilter = 0;
@@ -898,40 +881,22 @@ static int advanceToNextRow(DiffTblCursor *pCur, sqlite3 *db){
         /* Clustered empty value: decode each side with that side's PK definition. */
         if( (pCur->row.nOldVal==0 && pChange->type!=PROLLY_DIFF_ADD)
          || (pCur->row.nNewVal==0 && pChange->type!=PROLLY_DIFF_DELETE) ){
-          DiffTblVtab *pV = (DiffTblVtab*)pCur->base.pVtab;
-          if( pCur->row.nOldVal==0 && pChange->type!=PROLLY_DIFF_ADD ){
-            sqlite3_free(pCur->row.pOldKeyRec);
-            pCur->row.pOldKeyRec = 0;
-            pCur->row.nOldKeyRec = 0;
-            rc = pCur->fromSide.valid
-              ? doltliteRecordFromClusteredKeyCols(db, &pCur->fromSide.ci,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pOldKeyRec, &pCur->row.nOldKeyRec)
-              : doltliteRecordFromClusteredKey(db, pV->zTableName,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pOldKeyRec, &pCur->row.nOldKeyRec);
+          DoltliteVtabCommon *pV = (DoltliteVtabCommon*)pCur->base.pVtab;
+          if( pChange->type!=PROLLY_DIFF_ADD ){
+            rc = doltliteMaterializeClusteredVal(db,
+                pCur->fromSide.valid ? &pCur->fromSide.ci : 0, pV->zTableName,
+                pChange->pKey, pChange->nKey,
+                &pCur->row.pOldVal, &pCur->row.nOldVal,
+                &pCur->row.pOldKeyRec, &pCur->row.nOldKeyRec);
             if( rc!=SQLITE_OK ) return rc;
-            if( pCur->row.pOldKeyRec ){
-              pCur->row.pOldVal = pCur->row.pOldKeyRec;
-              pCur->row.nOldVal = pCur->row.nOldKeyRec;
-            }
           }
-          if( pCur->row.nNewVal==0 && pChange->type!=PROLLY_DIFF_DELETE ){
-            sqlite3_free(pCur->row.pKeyRec);
-            pCur->row.pKeyRec = 0;
-            pCur->row.nKeyRec = 0;
-            rc = pCur->toSide.valid
-              ? doltliteRecordFromClusteredKeyCols(db, &pCur->toSide.ci,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pKeyRec, &pCur->row.nKeyRec)
-              : doltliteRecordFromClusteredKey(db, pV->zTableName,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pKeyRec, &pCur->row.nKeyRec);
+          if( pChange->type!=PROLLY_DIFF_DELETE ){
+            rc = doltliteMaterializeClusteredVal(db,
+                pCur->toSide.valid ? &pCur->toSide.ci : 0, pV->zTableName,
+                pChange->pKey, pChange->nKey,
+                &pCur->row.pNewVal, &pCur->row.nNewVal,
+                &pCur->row.pKeyRec, &pCur->row.nKeyRec);
             if( rc!=SQLITE_OK ) return rc;
-            if( pCur->row.pKeyRec ){
-              pCur->row.pNewVal = pCur->row.pKeyRec;
-              pCur->row.nNewVal = pCur->row.nKeyRec;
-            }
           }
         }
 
@@ -977,12 +942,12 @@ static int dtConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
   return doltliteVtabConnectHistoricalTable(db, argc, argv, "dolt_diff_",
-                                            sizeof(DiffTblVtab),
+                                            sizeof(DoltliteVtabCommon),
                                             buildDiffSchema, ppVtab, pzErr);
 }
 
 static int dtBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
-  DiffTblVtab *p = (DiffTblVtab*)pVtab;
+  DoltliteVtabCommon *p = (DoltliteVtabCommon*)pVtab;
   int i;
   int iToCommitEq = -1;
   int iFromCommitEq = -1;
@@ -1103,7 +1068,7 @@ static int dtCopyCommitFilter(sqlite3_value *pValue, char *zFilter){
 static int dtFilter(sqlite3_vtab_cursor *cur,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   DiffTblCursor *c = (DiffTblCursor*)cur;
-  DiffTblVtab *pVtab = (DiffTblVtab*)cur->pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)cur->pVtab;
   sqlite3 *db = pVtab->db;
   int rc;
   (void)idxStr;
@@ -1212,7 +1177,7 @@ static int dtFilter(sqlite3_vtab_cursor *cur,
 
 static int dtNext(sqlite3_vtab_cursor *cur){
   DiffTblCursor *c = (DiffTblCursor*)cur;
-  DiffTblVtab *pVtab = (DiffTblVtab*)cur->pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)cur->pVtab;
   return advanceToNextRow(c, pVtab->db);
 }
 
@@ -1223,7 +1188,7 @@ static int dtEof(sqlite3_vtab_cursor *cur){
 
 static int dtColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   DiffTblCursor *c = (DiffTblCursor*)cur;
-  DiffTblVtab *pVtab = (DiffTblVtab*)cur->pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)cur->pVtab;
   AuditRow *r = &c->row;
   int nCols = pVtab->cols.nCol;
 

@@ -329,12 +329,6 @@ static int logFrontierNext(
   return SQLITE_OK;
 }
 
-typedef struct DoltliteLogVtab DoltliteLogVtab;
-struct DoltliteLogVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
 typedef struct DoltliteLogCursor DoltliteLogCursor;
 struct DoltliteLogCursor {
   sqlite3_vtab_cursor base;
@@ -358,23 +352,6 @@ static const char *doltliteLogSchema =
   "  message TEXT,"
   "  revision TEXT HIDDEN"
   ")";
-
-static int doltliteLogConnect(
-  sqlite3 *db, void *pAux,
-  int argc, const char *const*argv,
-  sqlite3_vtab **ppVtab, char **pzErr
-){
-  DoltliteLogVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-
-  rc = doltliteVtabConnectSimple(db, doltliteLogSchema,
-                                 sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (DoltliteLogVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
 
 static int doltliteLogOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
   (void)pVtab;
@@ -474,7 +451,7 @@ static int logAddReachable(
 
 static int doltliteLogNext(sqlite3_vtab_cursor *pCursor){
   DoltliteLogCursor *pCur = (DoltliteLogCursor*)pCursor;
-  DoltliteLogVtab *pVtab = (DoltliteLogVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   return logAdvance(pCur, pVtab->db);
 }
 
@@ -484,7 +461,7 @@ static int doltliteLogFilter(
   int argc, sqlite3_value **argv
 ){
   DoltliteLogCursor *pCur = (DoltliteLogCursor*)pCursor;
-  DoltliteLogVtab *pVtab = (DoltliteLogVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   ProllyHash head;
   ProllyHash secondHead;
   ProllyHash startHash;
@@ -499,13 +476,7 @@ static int doltliteLogFilter(
 
   cs = doltliteGetChunkStore(pVtab->db);
   if( !cs ){
-    if( doltliteIsStockSqliteDb(pVtab->db) ){
-      sqlite3_free(pCursor->pVtab->zErrMsg);
-      pCursor->pVtab->zErrMsg = sqlite3_mprintf("%s",
-          doltliteVcUnavailableMessage(pVtab->db));
-      return pCursor->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-    }
-    return SQLITE_OK;
+    return doltliteVtabRejectStockSqlite(pCursor->pVtab, pVtab->db);
   }
 
   if( (idxNum & LOG_IDX_HASH_EQ) && argc>0 ){
@@ -696,14 +667,15 @@ static int doltliteLogBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 
 static sqlite3_module doltliteLogModule = {
   0, 0,
-  doltliteLogConnect, doltliteLogBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabConnectSchema, doltliteLogBestIndex, doltliteVtabDisconnect, 0,
   doltliteLogOpen, doltliteLogClose, doltliteLogFilter, doltliteLogNext,
   doltliteLogEof, doltliteLogColumn, doltliteLogRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteLogRegister(sqlite3 *db){
-  return doltliteCreateShieldedModule(db, "dolt_log", &doltliteLogModule, 0);
+  return doltliteCreateShieldedModule(db, "dolt_log", &doltliteLogModule,
+                                      (void*)doltliteLogSchema);
 }
 
 #endif

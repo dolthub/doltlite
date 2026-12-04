@@ -8,99 +8,36 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct TestsVtab TestsVtab;
-struct TestsVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
-typedef struct TestsCursor TestsCursor;
-struct TestsCursor {
-  sqlite3_vtab_cursor base;
-};
-
-static const char *zTestsVtabSchema =
+static const DoltliteLazyTableSpec testsLazySpec = {
+  "dolt_tests",
   "CREATE TABLE x("
-  "test_name TEXT NOT NULL PRIMARY KEY,"
-  "test_group TEXT,"
-  "test_query TEXT NOT NULL,"
-  "assertion_type TEXT NOT NULL "
-    "CHECK(assertion_type IN "
-      "('expected_rows','expected_columns','expected_single_value')),"
-  "assertion_comparator TEXT NOT NULL "
-    "CHECK(assertion_comparator IN ('==','!=','<','>','<=','>=')),"
-  "assertion_value TEXT)";
-
-static const char *zTestsCreate =
+    "test_name TEXT NOT NULL PRIMARY KEY,"
+    "test_group TEXT,"
+    "test_query TEXT NOT NULL,"
+    "assertion_type TEXT NOT NULL "
+      "CHECK(assertion_type IN "
+        "('expected_rows','expected_columns','expected_single_value')),"
+    "assertion_comparator TEXT NOT NULL "
+      "CHECK(assertion_comparator IN ('==','!=','<','>','<=','>=')),"
+    "assertion_value TEXT)",
   "CREATE TABLE main.dolt_tests("
-  "test_name TEXT NOT NULL,"
-  "test_group TEXT,"
-  "test_query TEXT NOT NULL,"
-  "assertion_type TEXT NOT NULL,"
-  "assertion_comparator TEXT NOT NULL,"
-  "assertion_value TEXT,"
-  "PRIMARY KEY(test_name),"
-  "CONSTRAINT assertion_type_check CHECK(assertion_type IN "
-    "('expected_rows','expected_columns','expected_single_value')),"
-  "CONSTRAINT assertion_comparator_check CHECK(assertion_comparator IN "
-    "('==','!=','<','>','<=','>=')))";
-
-
-
-static int testsConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  TestsVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zTestsVtabSchema,
-      sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  sqlite3_vtab_config(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
-  pVtab = (TestsVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
-
-static int testsOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(TestsCursor));
-}
-
-static int testsMaterialize(TestsVtab *p){
-  return doltliteLazyCreateTable(&p->base, p->db, "dolt_tests", zTestsCreate);
-}
-
-static int testsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
-                       sqlite3_int64 *pRowid){
-  TestsVtab *p = (TestsVtab*)pBase;
-  sqlite3_stmt *pStmt = 0;
-  const char *zSql;
-  int i;
-  int rc = testsMaterialize(p);
-  if( rc!=SQLITE_OK ) return rc;
-  if( argc==1 ) return SQLITE_OK;
-  if( sqlite3_value_type(argv[0])!=SQLITE_NULL ) return SQLITE_OK;
-  zSql = doltliteVtabOnConflictOr(p->db,
-      "INSERT OR REPLACE INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
-      "INSERT OR IGNORE INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
-      "INSERT OR FAIL INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
-      "INSERT OR ROLLBACK INTO main.dolt_tests VALUES(?,?,?,?,?,?)",
-      "INSERT INTO main.dolt_tests VALUES(?,?,?,?,?,?)");
-  rc = sqlite3_prepare_v3(p->db, zSql, -1, SQLITE_PREPARE_NO_VTAB, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  for(i=0; i<6; i++) sqlite3_bind_value(pStmt, i+1, argv[i+2]);
-  sqlite3_step(pStmt);
-  rc = sqlite3_finalize(pStmt);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  if( pRowid ) *pRowid = sqlite3_last_insert_rowid(p->db);
-  return SQLITE_OK;
-}
-
-static sqlite3_module doltliteTestsModule = {
-  0, 0, testsConnect, doltliteVtabBestIndexEmpty, doltliteVtabDisconnect, 0,
-  testsOpen, doltliteVtabClose, doltliteVtabEmptyFilter, doltliteVtabEmptyNext,
-  doltliteVtabEofAlways, doltliteVtabEmptyColumn, doltliteVtabZeroRowid,
-  testsUpdate, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    "test_name TEXT NOT NULL,"
+    "test_group TEXT,"
+    "test_query TEXT NOT NULL,"
+    "assertion_type TEXT NOT NULL,"
+    "assertion_comparator TEXT NOT NULL,"
+    "assertion_value TEXT,"
+    "PRIMARY KEY(test_name),"
+    "CONSTRAINT assertion_type_check CHECK(assertion_type IN "
+      "('expected_rows','expected_columns','expected_single_value')),"
+    "CONSTRAINT assertion_comparator_check CHECK(assertion_comparator IN "
+      "('==','!=','<','>','<=','>=')))",
+  6,
+  1,
+  0,
+  0,
+  0,
+  "INSERT%s INTO main.dolt_tests VALUES(?,?,?,?,?,?)"
 };
 
 typedef struct TestDef TestDef;
@@ -120,12 +57,6 @@ struct TestResult {
   char *zQuery;
   char *zStatus;
   char *zMessage;
-};
-
-typedef struct TestRunVtab TestRunVtab;
-struct TestRunVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
 };
 
 typedef struct TestRunCursor TestRunCursor;
@@ -720,7 +651,7 @@ static int testRunConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   sqlite3_str *pSchema;
   char *zSchema;
-  TestRunVtab *pVtab;
+  DoltliteSimpleVtab *pVtab;
   int i;
   int rc;
   (void)pAux; (void)argc; (void)argv; (void)pzErr;
@@ -737,7 +668,7 @@ static int testRunConnect(sqlite3 *db, void *pAux, int argc,
   rc = doltliteVtabConnectSimple(db, zSchema, sizeof(*pVtab), ppVtab);
   sqlite3_free(zSchema);
   if( rc!=SQLITE_OK ) return rc;
-  pVtab = (TestRunVtab*)*ppVtab;
+  pVtab = (DoltliteSimpleVtab*)*ppVtab;
   pVtab->db = db;
   return SQLITE_OK;
 }
@@ -799,7 +730,7 @@ static int testRunClose(sqlite3_vtab_cursor *pCursor){
 static int testRunFilter(sqlite3_vtab_cursor *pCursor,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   TestRunCursor *p = (TestRunCursor*)pCursor;
-  TestRunVtab *pVtab = (TestRunVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   TestDef *aDef = 0;
   int nDef = 0;
   int i;
@@ -887,11 +818,13 @@ static sqlite3_module doltliteTestRunModule = {
   0, 0, testRunConnect, testRunBestIndex, doltliteVtabDisconnect, 0,
   testRunOpen, testRunClose, testRunFilter, testRunNext, testRunEof,
   testRunColumn, testRunRowid,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteTestsRegister(sqlite3 *db){
-  int rc = doltliteCreateShieldedModule(db, "dolt_tests", &doltliteTestsModule, 0);
+  int rc = doltliteCreateShieldedModule(db, "dolt_tests",
+                                        doltliteLazyTableModule(),
+                                        (void*)&testsLazySpec);
   if( rc==SQLITE_OK ){
     rc = sqlite3_create_module(db, "dolt_test_run",
         &doltliteTestRunModule, 0);
