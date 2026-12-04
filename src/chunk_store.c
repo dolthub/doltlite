@@ -498,6 +498,7 @@ void csSerializeManifest(const ChunkStore *cs, u8 *aBuf){
 
   CS_WRITE_I64(aBuf + CS_MANIFEST_WAL_OFFSET_OFF, cs->wal.iWalOffset);
   memcpy(aBuf + CS_MANIFEST_REFS_HASH_OFF, cs->refs.refsHash.data, PROLLY_HASH_SIZE);
+  memcpy(aBuf + CS_MANIFEST_STORE_ID_OFF, cs->aStoreId, CS_STORE_ID_SIZE);
 }
 
 static void csManifestHashOffset(blake3_hasher *pHasher, i64 iOffset){
@@ -637,6 +638,7 @@ static int csReadManifest(ChunkStore *cs){
 
   cs->wal.iWalOffset = CS_READ_I64(aBuf + CS_MANIFEST_WAL_OFFSET_OFF);
   memcpy(cs->refs.refsHash.data, aBuf + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+  memcpy(cs->aStoreId, aBuf + CS_MANIFEST_STORE_ID_OFF, CS_STORE_ID_SIZE);
 
   /* A WAL offset inside live data makes replay rewind and reclaim rows.
   ** Replay bounds it against the file size when it stats the file. */
@@ -726,6 +728,8 @@ static int csOpen(
   int emptyFile = 0;
 
   memset(cs, 0, sizeof(*cs));
+  /* Kept only if this handle creates the file; an existing manifest's wins. */
+  sqlite3_randomness(CS_STORE_ID_SIZE, cs->aStoreId);
   csIndexCacheSetBudget(cs, 200*1024);
   if( !pVfs ){
     pVfs = sqlite3_vfs_find(0);
