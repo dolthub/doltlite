@@ -230,5 +230,107 @@ foreach {tn dist} {
   } {2 3 4}
 }
 
+# Regression test for #6324: vec1CosDist() must accumulate in double so
+# large (>= 1.85e19) and tiny (<= 1e-23) float32 vectors do not overflow to
+# NaN or underflow to 0.0 across SIMD and scalar tail paths.
+reset_db
+vec1_load db
+do_execsql_test 7.0 {
+  SELECT
+    abs(vec1_cos_distance(
+      vec1_from_json('[2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19]'),
+      vec1_from_json('[2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19]')
+    )) < 1e-6,
+    abs(vec1_cos_distance(
+      vec1_from_json('[1e30, 0, 0, 0, 0, 0, 0, 0, 0]'),
+      vec1_from_json('[0, 1e30, 0, 0, 0, 0, 0, 0, 0]')
+    ) - 1.0) < 1e-6,
+    abs(vec1_cos_distance(
+      vec1_from_json('[3e38, 0, 0, 0, 0]'),
+      vec1_from_json('[-3e38, 0, 0, 0, 0]')
+    ) - 2.0) < 1e-6,
+    abs(vec1_cos_distance(
+      vec1_from_json('[1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30]'),
+      vec1_from_json('[1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30, 1e-30]')
+    )) < 1e-6,
+    abs(vec1_cos_distance(
+      vec1_from_json('[1e-38, 0, 0]'),
+      vec1_from_json('[0, 1e-38, 0]')
+    ) - 1.0) < 1e-6,
+    abs(vec1_cos_distance(
+      vec1_from_json('[1e-23, 0, 0, 0, 0, 0, 0, 0]'),
+      vec1_from_json('[-1e-23, 0, 0, 0, 0, 0, 0, 0]')
+    ) - 2.0) < 1e-6,
+    vec1_cos_distance(
+      vec1_from_json('[0, 0, 0, 0, 0, 0, 0, 0]'),
+      vec1_from_json('[2e19, 0, 0, 0, 0, 0, 0, 0]')
+    ) = 1.0;
+} {1 1 1 1 1 1 1}
+
+do_execsql_test 7.1 {
+  CREATE VIRTUAL TABLE v6324 USING vec1(v);
+  INSERT INTO v6324(rowid, v) VALUES
+    (1, vec1_from_json('[2e19, 0, 0, 0, 0, 0, 0, 0, 0]')),
+    (2, vec1_from_json('[0, 2e19, 0, 0, 0, 0, 0, 0, 0]')),
+    (3, vec1_from_json('[-2e19, 0, 0, 0, 0, 0, 0, 0, 0]')),
+    (4, vec1_from_json('[1e-30, 0, 0, 0, 0, 0, 0, 0, 0]')),
+    (5, vec1_from_json('[0, 1e-30, 0, 0, 0, 0, 0, 0, 0]'));
+  INSERT INTO v6324(cmd, arg) VALUES('rebuild', '{index:"flat", distance:"cos"}');
+  SELECT rowid, abs(distance) < 1e-6
+  FROM v6324(vec1_from_json('[2e19, 0, 0, 0, 0, 0, 0, 0, 0]'), '{k: 5}')
+  WHERE rowid IN (1, 4)
+  ORDER BY rowid;
+} {1 1 4 1}
+
+do_execsql_test 7.2 {
+  SELECT rowid
+  FROM v6324(vec1_from_json('[1e-30, 0, 0, 0, 0, 0, 0, 0, 0]'), '{k: 5}')
+  ORDER BY distance, rowid;
+} {1 4 2 5 3}
+
+# Regression test for #6325: BQ L2 queries with >= 1.85e19 vectors must
+# compute fResidualNorm2 and blocked BQ distances in double without
+# overflowing to +INFINITY.
+reset_db
+vec1_load db
+do_execsql_test 8.0 {
+  CREATE VIRTUAL TABLE v6325 USING vec1(v);
+  CREATE TABLE tr6325(id INTEGER PRIMARY KEY, v BLOB);
+  WITH RECURSIVE s(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<32
+  )
+  INSERT INTO tr6325 SELECT i,
+    CASE i%3
+      WHEN 0 THEN vec1_from_json('[2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19]')
+      WHEN 1 THEN vec1_from_json('[2e19, 2e19, 2e19, 2e19,-2e19,-2e19,-2e19,-2e19]')
+      ELSE        vec1_from_json('[-2e19,-2e19,-2e19,-2e19,-2e19,-2e19,-2e19,-2e19]')
+    END
+  FROM s;
+  INSERT INTO v6325(rowid, v) VALUES
+    (1, vec1_from_json('[2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19]')),
+    (2, vec1_from_json('[2e19, 2e19, 2e19, 2e19,-2e19,-2e19,-2e19,-2e19]')),
+    (3, vec1_from_json('[-2e19,-2e19,-2e19,-2e19,-2e19,-2e19,-2e19,-2e19]'));
+  INSERT INTO v6325(cmd, arg) VALUES('rebuild', (
+    SELECT vec1_train(v, '{nbucket: 0, quantizer: "bq", codesize: 1, distance: "l2", wht: 0}') FROM tr6325
+  ));
+  PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 8.1 {
+  SELECT rowid, typeof(distance), distance < 1e300
+  FROM v6325(vec1_from_json('[2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19]'), '{k: 3}')
+  ORDER BY distance, rowid;
+} {1 real 1 2 real 1 3 real 1}
+
+do_execsql_test 8.2 {
+  WITH r AS (
+    SELECT rowid, distance
+    FROM v6325(vec1_from_json('[2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19, 2e19]'), '{k: 3}')
+  )
+  SELECT
+    (SELECT distance FROM r WHERE rowid=1) < (SELECT distance FROM r WHERE rowid=2),
+    (SELECT distance FROM r WHERE rowid=2) < (SELECT distance FROM r WHERE rowid=3);
+} {1 1}
+
 finish_test
 

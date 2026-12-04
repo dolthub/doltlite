@@ -199,4 +199,155 @@ do_catchsql_test 5.2 {
 
 do_execsql_test 5.3 { PRAGMA integrity_check } {ok}
 
+#-------------------------------------------------------------------------
+# Regression test for #6327: ROLLBACK / ROLLBACK TO while a vec1 cursor is
+# open unloads pTab->cfg and pTab->mod globally. Subsequent cursor operations
+# (vec1GetVector, vec1DistanceStats, re-filtered join cursors, and
+# vec1StreamingNext) must reload config/model rather than reading stale or
+# unloaded state.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 6.0 {
+  CREATE VIRTUAL TABLE v1 USING vec1(v);
+  INSERT INTO v1(rowid, v) VALUES
+    (1, vec1_from_json('[1,0,0,0,0,0,0,0]')),
+    (2, vec1_from_json('[0,1,0,0,0,0,0,0]')),
+    (3, vec1_from_json('[0,0,1,0,0,0,0,0]')),
+    (4, vec1_from_json('[0,0,0,1,0,0,0,0]'));
+  INSERT INTO v1(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+  CREATE TABLE keys(id INTEGER PRIMARY KEY);
+  INSERT INTO keys VALUES(1),(2),(3),(4);
+} {}
+
+# 6.1: Open cursor reading vectors across ROLLBACK TO must return full
+# 32-byte vectors, not 1-byte bucket IDs.
+do_test 6.1 {
+  set res [list]
+  set first 1
+  db eval { SELECT rowid, length(v) AS n, vec1_to_json(v) AS j FROM v1 ORDER BY rowid } {
+    lappend res $rowid $n
+    if {$first} {
+      set first 0
+      db eval {
+        SAVEPOINT sp1;
+        INSERT INTO v1(rowid, v) VALUES(99, vec1_from_json('[9,9,9,9,9,9,9,9]'));
+        ROLLBACK TO sp1;
+        RELEASE sp1;
+      }
+    }
+  }
+  set res
+} {1 32 2 32 3 32 4 32}
+
+# 6.2: Open cursor reading distance stats across ROLLBACK TO must succeed
+# for all rows.
+do_test 6.2 {
+  set nOk 0
+  set first 1
+  db eval { SELECT rowid, distance FROM v1 ORDER BY rowid } {
+    if {[string match "*bucket:*coarse_error:*" $distance]} {
+      incr nOk
+    }
+    if {$first} {
+      set first 0
+      db eval {
+        SAVEPOINT sp2;
+        INSERT INTO v1(rowid, v) VALUES(99, vec1_from_json('[9,9,9,9,9,9,9,9]'));
+        ROLLBACK TO sp2;
+        RELEASE sp2;
+      }
+    }
+  }
+  set nOk
+} {4}
+
+# 6.3: Join cursor re-entering vec1FilterMethod (bLoadConfig==1, cfg.nElem==0)
+# after ROLLBACK TO must reload config/model and return full vectors.
+do_test 6.3 {
+  set res [list]
+  set first 1
+  db eval {
+    SELECT keys.id, length(v1.v) AS n
+    FROM keys JOIN v1 ON v1.rowid = keys.id
+    ORDER BY keys.id
+  } {
+    lappend res $id $n
+    if {$first} {
+      set first 0
+      db eval {
+        SAVEPOINT sp3;
+        INSERT INTO v1(rowid, v) VALUES(99, vec1_from_json('[9,9,9,9,9,9,9,9]'));
+        ROLLBACK TO sp3;
+        RELEASE sp3;
+      }
+    }
+  }
+  set res
+} {1 32 2 32 3 32 4 32}
+
+# 6.4: Streaming KANN cursor across ROLLBACK TO must reload config/model
+# before scanning additional buckets in vec1StreamingNext().
+do_execsql_test 6.4.0 {
+  CREATE VIRTUAL TABLE vs USING vec1(v);
+  WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<600)
+  INSERT INTO vs(rowid, v) SELECT i, random_vector(8) FROM s;
+  INSERT INTO vs(cmd, arg) VALUES('rebuild', (
+    SELECT vec1_train(v, '{nbucket:8, codesize:4}') FROM vs
+  ));
+  PRAGMA integrity_check;
+} {ok}
+
+do_test 6.4.1 {
+  set q [db one { SELECT random_vector(8) }]
+  set nRow 0
+  set badLen 0
+  set first 1
+  db eval {
+    SELECT rowid, length(v) AS n
+    FROM vs($q, '{K:10, nprobe:1, streaming:1}')
+  } {
+    incr nRow
+    if {$n != 32} { incr badLen }
+    if {$first} {
+      set first 0
+      db eval {
+        SAVEPOINT sp4;
+        INSERT INTO vs(rowid, v) VALUES(9999, random_vector(8));
+        ROLLBACK TO sp4;
+        RELEASE sp4;
+      }
+    }
+  }
+  list $nRow $badLen
+} {600 0}
+
+# 6.5: Streaming KANN cursor across a rolled-back rebuild must not crash or
+# read out-of-bounds centroids.
+do_test 6.5 {
+  set q [db one { SELECT random_vector(8) }]
+  set mod2 [db one { SELECT vec1_train(v, '{nbucket:16, codesize:4}') FROM vs }]
+  db eval { SAVEPOINT sp5 }
+  db eval { INSERT INTO vs(cmd, arg) VALUES('rebuild', $mod2) }
+  set nRow 0
+  set first 1
+  db eval {
+    SELECT rowid, length(v) AS n
+    FROM vs($q, '{K:10, nprobe:1, streaming:1}')
+  } {
+    incr nRow
+    if {$first} {
+      set first 0
+      db eval {
+        ROLLBACK TO sp5;
+        RELEASE sp5;
+      }
+    }
+  }
+  expr {$nRow >= 1}
+} {1}
+
+do_execsql_test 6.6 { PRAGMA integrity_check } {ok}
+
 finish_test

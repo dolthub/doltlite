@@ -58,6 +58,37 @@ do_catchsql_test 1.5.1 {
   SELECT vec1_config('nthread', 'notaninteger'); 
 } {1 {vec1: nthread requires an integer value between 1 and 128}}
 
+# Regression test for #6330: nthread must reject non-integers, strings with
+# trailing characters, blobs, NULL, and 64-bit integers that wrap modulo 2^32.
+do_catchsql_test 1.5.2 {
+  SELECT vec1_config('nthread', 2.5);
+} {1 {vec1: nthread requires an integer value between 1 and 128}}
+do_catchsql_test 1.5.3 {
+  SELECT vec1_config('nthread', '2hello');
+} {1 {vec1: nthread requires an integer value between 1 and 128}}
+do_catchsql_test 1.5.4 {
+  SELECT vec1_config('nthread', 4294967298);
+} {1 {vec1: nthread requires an integer value between 1 and 128}}
+do_catchsql_test 1.5.5 {
+  SELECT vec1_config('nthread', X'32');
+} {1 {vec1: nthread requires an integer value between 1 and 128}}
+do_catchsql_test 1.5.6 {
+  SELECT vec1_config('nthread', NULL);
+} {1 {vec1: nthread requires an integer value between 1 and 128}}
+do_catchsql_test 1.5.7 {
+  SELECT vec1_config('nthread', 1e30);
+} {1 {vec1: nthread requires an integer value between 1 and 128}}
+do_execsql_test 1.5.8 {
+  SELECT vec1_config('nthread');
+} {1}
+do_test 1.5.9 {
+  list \
+    [catch { execsql { SELECT vec1_config('nthread', '4') } }] \
+    [catch { execsql { SELECT vec1_config('nthread', 4.0) } }] \
+    [catch { execsql { SELECT vec1_config('nthread', '4.0') } }] \
+    [execsql { SELECT vec1_config('nthread', 1) }]
+} {0 0 0 1}
+
 #-------------------------------------------------------------------------
 
 do_execsql_test 2.0 {

@@ -394,6 +394,71 @@ do_catchsql_test 10.4 {
   DELETE FROM v5959 WHERE rowid = 1;
 } {1 {database disk image is malformed}}
 
+#-------------------------------------------------------------------------
+# Regression test for #6328: vec1MetaValueFilter() must compare 64-bit
+# integers against IEEE-754 doubles exactly (without lossy (double)i64
+# casts) for |i| > 2^53.
+#
+reset_db
+vec1_load db
+
+do_execsql_test 11.0 {
+  CREATE VIRTUAL TABLE v6328 USING vec1(v, mi, mr);
+  CREATE TABLE ref6328(id INTEGER PRIMARY KEY, mi, mr);
+
+  INSERT INTO ref6328(id, mi, mr) VALUES
+    (1, -9223372036854775808, -9007199254740992.0),
+    (2, -9007199254740993,    -1.5),
+    (3, -9007199254740992,     1.5),
+    (4,  9007199254740992,     9007199254740992.0),
+    (5,  9007199254740993,     9223372036854775808.0),
+    (6,  9223372036854775807,  1e30);
+
+  INSERT INTO v6328(rowid, v, mi, mr)
+  SELECT id, vec1_from_json(printf('[%d, 0, 0, 0]', id)), mi, mr FROM ref6328;
+
+  INSERT INTO v6328(cmd, arg) VALUES('rebuild', '{index:"flat"}');
+  PRAGMA integrity_check;
+} {ok}
+
+foreach {tn where} {
+  1  {mi =  9007199254740992.0}
+  2  {mi >  9007199254740992.0}
+  3  {mi >= 9007199254740992.0}
+  4  {mi <  9007199254740992.0}
+  5  {mi <= 9007199254740992.0}
+  6  {mi =  9223372036854775808.0}
+  7  {mi <  9223372036854775808.0}
+  8  {mi = -9007199254740992.0}
+  9  {mi < -9007199254740992.0}
+  10 {mi <= -9007199254740992.0}
+  11 {mi = -9223372036854775808.0}
+  12 {mi > -9223372036854775808.0}
+  13 {mr =  9007199254740993}
+  14 {mr <  9007199254740993}
+  15 {mr <= 9007199254740993}
+  16 {mr >  9007199254740993}
+  17 {mr >= 9007199254740993}
+  18 {mr =  9007199254740992}
+  19 {mr =  9223372036854775807}
+  20 {mr >  9223372036854775807}
+  21 {mr <  9223372036854775807}
+  22 {mr = -9007199254740993}
+  23 {mr > -9007199254740993}
+  24 {mr > 1}
+  25 {mr < 2}
+  26 {mr < -1}
+  27 {mr > -2}
+  28 {mi IN (9007199254740992.0, -9007199254740992.0)}
+  29 {mr IN (9007199254740992, 9007199254740993)}
+} {
+  set expected [db eval "SELECT id FROM ref6328 WHERE $where ORDER BY id"]
+  do_execsql_test 11.$tn "
+    SELECT rowid FROM v6328(vec1_from_json('\[1, 0, 0, 0\]'), 10)
+    WHERE $where
+    ORDER BY rowid;
+  " $expected
+}
 
 finish_test
 
