@@ -282,21 +282,9 @@ static int htFilter(sqlite3_vtab_cursor *cur,
   if( idxNum & HIST_IDX_START_REF ){
     const char *zRef;
     if( iArg>=argc ) return SQLITE_OK;
-    if( sqlite3_value_type(argv[iArg])==SQLITE_NULL ){
-      sqlite3_free(cur->pVtab->zErrMsg);
-      cur->pVtab->zErrMsg = sqlite3_mprintf(
-          "dolt_history_%s: invalid argument: NULL", v->zTableName);
-      return cur->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-    }
-    zRef = (const char*)sqlite3_value_text(argv[iArg]);
-    if( !zRef ) return SQLITE_NOMEM;
-    if( doltliteValueHasNul(argv[iArg]) ){
-      sqlite3_free(cur->pVtab->zErrMsg);
-      cur->pVtab->zErrMsg = sqlite3_mprintf(
-          "dolt_history_%s: invalid argument: contains a NUL byte",
-          v->zTableName);
-      return cur->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-    }
+    rc = doltliteVtabArgText2(cur->pVtab, argv[iArg],
+                              "dolt_history_", v->zTableName, &zRef);
+    if( rc!=SQLITE_OK ) return rc;
     rc = doltliteResolveRef(v->db, zRef, &head);
     if( rc==SQLITE_NOTFOUND ){
       int csRc;

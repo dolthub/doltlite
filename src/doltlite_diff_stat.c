@@ -11,7 +11,6 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
-#include "doltlite_ancestor.h"
 #include "doltlite_ignore.h"
 #include <stddef.h>
 #include <string.h>
@@ -407,10 +406,6 @@ struct DsCatalogPair {
 
 typedef struct DsFilterCtx DsFilterCtx;
 struct DsFilterCtx {
-  const char *zFromRef;
-  const char *zToRef;
-  char *zRangeFrom;
-  char *zRangeTo;
   const char *zTblFilter;
   ProllyHash fromCat;
   ProllyHash toCat;
@@ -422,12 +417,6 @@ struct DsFilterCtx {
 };
 
 static void dsFilterCtxClear(DsFilterCtx *pCtx);
-static int dsRefError(
-  sqlite3_vtab *pVtab,
-  const char *zName,
-  const char *zRef,
-  int rc
-);
 
 static void dsCatalogPairClear(DsCatalogPair *p){
   addNameIndexFree(&p->fromIdx);
@@ -482,128 +471,6 @@ static int dsCatalogPairLoad(
 fail:
   dsCatalogPairClear(p);
   return rc;
-}
-
-static int dsRequireRefs(sqlite3_vtab *pVtab, int idxNum, const char *zName){
-  if( (idxNum & 1)!=0 ) return SQLITE_OK;
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = sqlite3_mprintf("%s requires from_ref and to_ref", zName);
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-}
-
-static int dsThreeDotFrom(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  const char *zName,
-  const char *zLeft,
-  const char *zRight,
-  char **pzFromHex
-){
-  ProllyHash leftHash, rightHash, ancestor;
-  char zHex[PROLLY_HASH_SIZE*2+1];
-  int rc;
-
-  *pzFromHex = 0;
-  rc = doltliteResolveRef(db, zLeft, &leftHash);
-  if( rc!=SQLITE_OK ) return dsRefError(pVtab, zName, zLeft, rc);
-  rc = doltliteResolveRef(db, zRight, &rightHash);
-  if( rc!=SQLITE_OK ) return dsRefError(pVtab, zName, zRight, rc);
-  if( prollyHashIsEmpty(&leftHash) || prollyHashIsEmpty(&rightHash) ){
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf(
-        "%s: three-dot range requires commit refs", zName);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  rc = doltliteFindAncestor(db, &leftHash, &rightHash, &ancestor);
-  if( rc!=SQLITE_OK ) return rc;
-  doltliteHashToHex(&ancestor, zHex);
-  *pzFromHex = sqlite3_mprintf("%s", zHex);
-  return *pzFromHex ? SQLITE_OK : SQLITE_NOMEM;
-}
-
-static int dsApplyRangeSpec(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  const char *zName,
-  DsFilterCtx *pCtx
-){
-  char *zLeft = 0, *zRight = 0;
-  int rangeType = DOLTLITE_RANGE_NONE;
-  int rc;
-
-  rc = doltliteSplitRevisionRange(pCtx->zFromRef, &zLeft, &zRight, &rangeType);
-  if( rc==SQLITE_NOTFOUND ){
-    sqlite3_free(zLeft);
-    sqlite3_free(zRight);
-    if( pCtx->zToRef ) return SQLITE_OK;
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf("%s requires from_ref and to_ref", zName);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(zLeft);
-    sqlite3_free(zRight);
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf("%s: invalid range: %s",
-                                     zName, pCtx->zFromRef);
-    return rc==SQLITE_NOMEM ? rc
-         : (pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM);
-  }
-  if( pCtx->zTblFilter ){
-    sqlite3_free(zLeft);
-    sqlite3_free(zRight);
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf("%s: invalid arguments near '%s'",
-                                     zName, pCtx->zFromRef);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  if( pCtx->zToRef ) pCtx->zTblFilter = pCtx->zToRef;
-  if( rangeType==DOLTLITE_RANGE_THREE_DOT ){
-    char *zFromHex = 0;
-    rc = dsThreeDotFrom(db, pVtab, zName, zLeft, zRight, &zFromHex);
-    sqlite3_free(zLeft);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zRight);
-      sqlite3_free(zFromHex);
-      return rc;
-    }
-    pCtx->zRangeFrom = zFromHex;
-    pCtx->zRangeTo = zRight;
-  }else if( rangeType==DOLTLITE_RANGE_TWO_DOT ){
-    pCtx->zRangeFrom = zLeft;
-    pCtx->zRangeTo = zRight;
-  }else{
-    sqlite3_free(zLeft);
-    sqlite3_free(zRight);
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf("%s: invalid range: %s",
-                                     zName, pCtx->zFromRef);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  pCtx->zFromRef = pCtx->zRangeFrom;
-  pCtx->zToRef = pCtx->zRangeTo;
-  return SQLITE_OK;
-}
-
-static int dsArgText(
-  sqlite3_vtab *pVtab,
-  sqlite3_value *pValue,
-  const char *zName,
-  const char **pzValue
-){
-  if( sqlite3_value_type(pValue)==SQLITE_NULL ){
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf("%s: invalid argument: NULL", zName);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  if( doltliteValueHasNul(pValue) ){
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf(
-        "%s: invalid argument: contains a NUL byte", zName);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  *pzValue = (const char*)sqlite3_value_text(pValue);
-  return *pzValue ? SQLITE_OK : SQLITE_NOMEM;
 }
 
 static int dsComputeTableStats(
@@ -1036,26 +903,9 @@ static int dsCollectTableNames(
 }
 
 static void dsFilterCtxClear(DsFilterCtx *pCtx){
-  sqlite3_free(pCtx->zRangeFrom);
-  sqlite3_free(pCtx->zRangeTo);
   dsCatalogPairClear(&pCtx->cat);
   doltliteFreeStringArray(pCtx->azNames, pCtx->nNames);
   memset(pCtx, 0, sizeof(*pCtx));
-}
-
-static int dsRefError(
-  sqlite3_vtab *pVtab,
-  const char *zName,
-  const char *zRef,
-  int rc
-){
-  const char *zKind;
-  if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_ERROR ) return rc;
-  zKind = rc==SQLITE_NOTFOUND ? "ref not found" : "invalid ref";
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = sqlite3_mprintf(
-      "%s: %s: %s", zName, zKind, zRef ? zRef : "");
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
 }
 
 static int dsFilterInit(
@@ -1067,38 +917,23 @@ static int dsFilterInit(
   const char *zName,
   DsFilterCtx *pCtx
 ){
+  DoltliteRefRangeOpts opts;
+  DoltliteRefRange range;
   int rc;
-  int argIdx = 0;
 
   memset(pCtx, 0, sizeof(*pCtx));
-  rc = dsRequireRefs(pVtab, idxNum, zName);
+  opts.zVtabPrefix = zName;
+  opts.zVtabSuffix = 0;
+  opts.eErrStyle = DOLTLITE_RANGE_ERR_DIFF_STAT;
+  opts.flags = DOLTLITE_RANGE_F_TABLE_ARG;
+  rc = doltliteResolveRefRange(db, pVtab, idxNum, argc, argv, &opts, &range);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( (idxNum & 1) && argIdx<argc ){
-    rc = dsArgText(pVtab, argv[argIdx++], zName, &pCtx->zFromRef);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  if( (idxNum & 2) && argIdx<argc ){
-    rc = dsArgText(pVtab, argv[argIdx++], zName, &pCtx->zToRef);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  if( (idxNum & 4) && argIdx<argc ){
-    rc = dsArgText(pVtab, argv[argIdx++], zName, &pCtx->zTblFilter);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-
-  rc = dsApplyRangeSpec(db, pVtab, zName, pCtx);
-  if( rc!=SQLITE_OK ) return rc;
-
-  pCtx->fromIsWorking = doltliteRefIsWorking(pCtx->zFromRef);
-  pCtx->toIsWorking = doltliteRefIsWorking(pCtx->zToRef);
-
-  rc = doltliteResolveCatalogHashForRef(db, pCtx->zFromRef, &pCtx->fromCat);
-  if( rc!=SQLITE_OK ) return dsRefError(
-      pVtab, zName, pCtx->zFromRef, rc);
-  rc = doltliteResolveCatalogHashForRef(db, pCtx->zToRef, &pCtx->toCat);
-  if( rc!=SQLITE_OK ) return dsRefError(
-      pVtab, zName, pCtx->zToRef, rc);
+  pCtx->fromCat = range.from.catHash;
+  pCtx->toCat = range.to.catHash;
+  pCtx->zTblFilter = range.zTableFilter;
+  pCtx->fromIsWorking = range.from.isWorking;
+  pCtx->toIsWorking = range.to.isWorking;
   rc = dsCatalogPairLoad(db, &pCtx->fromCat, &pCtx->toCat,
                          pCtx->zTblFilter==0, &pCtx->cat);
   if( rc!=SQLITE_OK ) return rc;

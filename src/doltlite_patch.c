@@ -2,7 +2,6 @@
 
 #include "sqliteInt.h"
 #include "doltlite_vtab_util.h"
-#include "doltlite_ancestor.h"
 #include "doltlite_internal.h"
 #include "doltlite_record.h"
 #include "record_codec.h"
@@ -105,83 +104,6 @@ static void patchSetError(sqlite3_vtab *pVtab, const char *zFmt,
                           const char *zArg){
   sqlite3_free(pVtab->zErrMsg);
   pVtab->zErrMsg = sqlite3_mprintf(zFmt, zArg ? zArg : "");
-}
-
-static int patchResolveOne(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  const char *zRef,
-  ProllyHash *pCommit,
-  ProllyHash *pCatalog,
-  char **pzLabel
-){
-  int rc;
-  memset(pCommit, 0, sizeof(*pCommit));
-  memset(pCatalog, 0, sizeof(*pCatalog));
-  *pzLabel = 0;
-  if( sqlite3_stricmp(zRef, "WORKING")==0 ){
-    rc = doltliteFlushCatalogToHash(db, pCatalog);
-    if( rc==SQLITE_OK ) *pzLabel = sqlite3_mprintf("WORKING");
-  }else if( sqlite3_stricmp(zRef, "STAGED")==0 ){
-    doltliteGetSessionStaged(db, pCatalog);
-    if( prollyHashIsEmpty(pCatalog) ){
-      rc = doltliteGetHeadCatalogHash(db, pCatalog);
-    }
-    else rc = SQLITE_OK;
-    if( rc==SQLITE_OK ) *pzLabel = sqlite3_mprintf("STAGED");
-  }else{
-    char zHex[PROLLY_HASH_SIZE*2+1];
-    rc = doltliteResolveRef(db, zRef, pCommit);
-    if( rc==SQLITE_OK ) rc = doltliteCommitCatalogHash(db, pCommit, pCatalog);
-    if( rc==SQLITE_OK ){
-      doltliteHashToHex(pCommit, zHex);
-      *pzLabel = sqlite3_mprintf("%s", zHex);
-    }
-  }
-  if( rc!=SQLITE_OK ){
-    patchSetError(pVtab, "dolt_patch: ref '%s' could not be resolved", zRef);
-    return SQLITE_ERROR;
-  }
-  return *pzLabel ? SQLITE_OK : SQLITE_NOMEM;
-}
-
-static int patchResolveArgs(
-  DoltliteSimpleVtab *pVtab,
-  const char *zFromArg,
-  const char *zToArg,
-  int bRange,
-  ProllyHash *pFromCat,
-  ProllyHash *pToCat,
-  char **pzFromLabel,
-  char **pzToLabel
-){
-  ProllyHash fromCommit, toCommit;
-  int rc;
-  rc = patchResolveOne(pVtab->db, &pVtab->base, zFromArg,
-                       &fromCommit, pFromCat, pzFromLabel);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = patchResolveOne(pVtab->db, &pVtab->base, zToArg,
-                       &toCommit, pToCat, pzToLabel);
-  if( rc!=SQLITE_OK ) return rc;
-  if( bRange==DOLTLITE_RANGE_THREE_DOT ){
-    ProllyHash ancestor;
-    char zHex[PROLLY_HASH_SIZE*2+1];
-    if( prollyHashIsEmpty(&fromCommit) || prollyHashIsEmpty(&toCommit) ){
-      patchSetError(&pVtab->base,
-        "dolt_patch: three-dot range requires commit refs, not '%s'",
-        prollyHashIsEmpty(&fromCommit) ? zFromArg : zToArg);
-      return SQLITE_ERROR;
-    }
-    rc = doltliteFindAncestor(pVtab->db, &fromCommit, &toCommit, &ancestor);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = doltliteCommitCatalogHash(pVtab->db, &ancestor, pFromCat);
-    if( rc!=SQLITE_OK ) return rc;
-    doltliteHashToHex(&ancestor, zHex);
-    sqlite3_free(*pzFromLabel);
-    *pzFromLabel = sqlite3_mprintf("%s", zHex);
-    if( !*pzFromLabel ) return SQLITE_NOMEM;
-  }
-  return SQLITE_OK;
 }
 
 static int patchIsTable(const SchemaEntry *p){
@@ -2505,38 +2427,26 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
     const char *idxStr, int argc, sqlite3_value **argv){
   PatchCursor *pCur=(PatchCursor*)pCursor;
   DoltliteSimpleVtab *pVtab=(DoltliteSimpleVtab*)pCursor->pVtab;
-  const char *zArg1=0,*zArg2=0,*zArg3=0,*zFrom=0,*zTo=0,*zFilter=0;
+  const char *zFilter=0;
   const char *zTypeFilter=0;
-  char *zLeft=0,*zRight=0;
-  int rangeType=DOLTLITE_RANGE_NONE;
+  DoltliteRefRangeOpts opts;
+  DoltliteRefRange range;
   ProllyHash fromCat,toCat;
   SchemaEntry *aFromSchema=0,*aToSchema=0;
   struct TableEntry *aFromTable=0,*aToTable=0;
   PatchTable *aTable=0;
   int nFromSchema=0,nToSchema=0,nFromTable=0,nToTable=0,nTable=0;
   int nFkEdge=0,bAnyFkUnique=0;
-  int iArg=0,nTvArgs=0,i,ePhase,found=0,rc=SQLITE_OK;
+  int nTvArgs,i,ePhase,found=0,rc=SQLITE_OK;
   int bTypeFilter=(idxNum&8)!=0;
   ChunkStore *cs=doltliteGetChunkStore(pVtab->db);
   ProllyCache *pCache=doltliteGetCache(pVtab->db);
   (void)idxStr;
   patchRowsClear(pCur);
   if( !cs ) return SQLITE_OK;
-  if( (idxNum&1) && iArg<argc ){
-    rc = doltliteValueText(argv[iArg++], &zArg1);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  if( (idxNum&2) && iArg<argc ){
-    rc = doltliteValueText(argv[iArg++], &zArg2);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  if( (idxNum&4) && iArg<argc ){
-    rc = doltliteValueText(argv[iArg++], &zArg3);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  nTvArgs=iArg;
-  if( (idxNum&8) && iArg<argc ){
-    sqlite3_value *pTypeVal=argv[iArg++];
+  nTvArgs=((idxNum&1)?1:0)+((idxNum&2)?1:0)+((idxNum&4)?1:0);
+  if( bTypeFilter && nTvArgs<argc ){
+    sqlite3_value *pTypeVal=argv[nTvArgs];
     const char *zType = 0;
     rc = doltliteValueText(pTypeVal, &zType);
     if( rc!=SQLITE_OK ) return rc;
@@ -2544,33 +2454,20 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
       zTypeFilter = zType;
     }
   }
-  if( !zArg1 || ((idxNum&2) && !zArg2) || ((idxNum&4) && !zArg3) ){
-    patchSetError(&pVtab->base,"dolt_patch: invalid arguments%s","");
-    return SQLITE_ERROR;
-  }
-  for(i=0; i<nTvArgs; i++){
-    if( doltliteValueHasNul(argv[i]) ){
-      patchSetError(&pVtab->base,
-          "dolt_patch: invalid argument: contains a NUL byte%s", "");
-      return SQLITE_ERROR;
-    }
-  }
-  rc=doltliteSplitRevisionRange(zArg1,&zLeft,&zRight,&rangeType);
-  if( rc==SQLITE_OK ){
-    zFrom=zLeft; zTo=zRight; zFilter=zArg2;
-    if( zArg3 ) rc=SQLITE_MISMATCH;
-  }else if( rc==SQLITE_NOTFOUND ){
-    rangeType=DOLTLITE_RANGE_NONE;
-    zFrom=zArg1; zTo=zArg2; zFilter=zArg3;
-    rc=zTo ? SQLITE_OK : SQLITE_MISMATCH;
-  }
-  if( rc!=SQLITE_OK ){
-    patchSetError(&pVtab->base,"dolt_patch: invalid arguments near '%s'",zArg1);
-    rc=SQLITE_ERROR; goto done;
-  }
-  rc=patchResolveArgs(pVtab,zFrom,zTo,rangeType,&fromCat,&toCat,
-                      &pCur->zFrom,&pCur->zTo);
+  opts.zVtabPrefix = "dolt_patch";
+  opts.zVtabSuffix = 0;
+  opts.eErrStyle = DOLTLITE_RANGE_ERR_PATCH;
+  opts.flags = DOLTLITE_RANGE_F_TABLE_ARG | DOLTLITE_RANGE_F_LABELS;
+  rc = doltliteResolveRefRange(pVtab->db, &pVtab->base, idxNum & 7,
+                               nTvArgs<argc ? nTvArgs : argc, argv,
+                               &opts, &range);
   if( rc!=SQLITE_OK ) goto done;
+  fromCat = range.from.catHash;
+  toCat = range.to.catHash;
+  zFilter = range.zTableFilter;
+  pCur->zFrom = sqlite3_mprintf("%s", range.from.zLabel);
+  pCur->zTo = sqlite3_mprintf("%s", range.to.zLabel);
+  if( !pCur->zFrom || !pCur->zTo ){ rc = SQLITE_NOMEM; goto done; }
   rc=doltliteLoadCatalog(pVtab->db,&fromCat,&aFromTable,&nFromTable,0);
   if( rc==SQLITE_OK ) rc=doltliteLoadCatalog(pVtab->db,&toCat,&aToTable,&nToTable,0);
   if( rc==SQLITE_OK ) rc=loadSchemaFromCatalog(pVtab->db,cs,pCache,&fromCat,
@@ -2676,7 +2573,7 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
     pCur->nRow=iWrite;
   }
 done:
-  sqlite3_free(zLeft); sqlite3_free(zRight); sqlite3_free(aTable);
+  sqlite3_free(aTable);
   freeSchemaEntries(aFromSchema,nFromSchema);
   freeSchemaEntries(aToSchema,nToSchema);
   doltliteFreeCatalog(aFromTable,nFromTable);
