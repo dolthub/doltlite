@@ -903,10 +903,14 @@ int saveAllCursors(Btree*, BtShared*, Pgno, BtCursor*);
 int saveCursorPosition(BtCursor*);
 int restoreCursorPosition(BtCursor*, int*);
 int prollyBtCursorSeekMergedAtOrAfter(BtCursor*, const u8*, int, int*);
+int prollyIndexMovetoExactSortKey(BtCursor*, const u8*, int, int*);
+int currentMergedKey(BtCursor*, const u8**, int*);
 int countTreeEntries(Btree*, Pgno, i64*);
 int countTreeEntriesLive(Btree*, Pgno, i64*);
 int keyInfoHasUnsupportedCollation(const KeyInfo*, int);
 int unpackedRecordHasNocaseNul(const KeyInfo*, const UnpackedRecord*);
+int sortKeyFromUnpackedRecordBuffer(BtCursor*, UnpackedRecord*, int,
+                                    u8**, int*, int*, u8**, int*);
 int sortKeyFromUnpackedForCount(BtCursor*, UnpackedRecord*, u8**, int*, int*);
 int materializeDeferredMergedSeekBackward(BtCursor *pCur);
 int tableEntryIsTableRoot(Btree*, struct TableEntry*, int*);

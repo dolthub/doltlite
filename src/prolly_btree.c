@@ -16,9 +16,6 @@ static int registerDoltiteFunctions(sqlite3 *db);
 ** that survives the Index the collations came from. */
 #define NOCASE_MASK_MAX_COL 32
 
-static int recordHasNocaseNulSlow(const u8*, int, int,
-                                  const char *const *, const KeyInfo*, int*);
-
 static u32 nocaseCollMask(int nKeyCol, const char *const *azColl, int *pOk){
   u32 mask = 0;
   int i;
@@ -30,61 +27,11 @@ static u32 nocaseCollMask(int nKeyCol, const char *const *azColl, int *pOk){
   return mask;
 }
 
-static int doltliteRecordMaskHasNocaseNul(
+static int recordHasNocaseNulWalk(
   const u8 *pRec,
   int nRec,
+  int bUseMask,
   u32 nocaseMask,
-  int *pHas
-){
-  u64 nHdr;
-  u64 iData;
-  int iHdr;
-  int iField = 0;
-
-  *pHas = 0;
-  if( !pRec || nRec<=0 ) return SQLITE_CORRUPT;
-  iHdr = dlReadVarint(pRec, pRec+nRec, &nHdr);
-  if( iHdr<=0 || nHdr>(u64)nRec || nHdr<(u64)iHdr ) return SQLITE_CORRUPT;
-  iData = nHdr;
-  while( (u64)iHdr<nHdr ){
-    u64 serialType;
-    int nField;
-    int nVarint = dlReadVarint(pRec+iHdr, pRec+(int)nHdr, &serialType);
-    if( nVarint<=0 || (u64)(iHdr+nVarint)>nHdr ) return SQLITE_CORRUPT;
-    nField = dlSerialTypeLen(serialType);
-    if( nField<0 || (u64)nField>(u64)nRec-iData ) return SQLITE_CORRUPT;
-    if( iField<NOCASE_MASK_MAX_COL
-     && (nocaseMask & (((u32)1)<<iField))!=0
-     && serialType>=13 && (serialType&1)!=0
-     && nField>0 && memchr(pRec+(int)iData, 0, (size_t)nField)!=0 ){
-      *pHas = 1;
-    }
-    iHdr += nVarint;
-    iData += nField;
-    iField++;
-  }
-  return iData==(u64)nRec ? SQLITE_OK : SQLITE_CORRUPT;
-}
-
-static int recordHasNocaseNul(
-  const u8 *pRec,
-  int nRec,
-  int nKeyCol,
-  const char *const *azColl,
-  int *pHas
-){
-  int ok = 0;
-  u32 mask;
-  if( nKeyCol<=NOCASE_MASK_MAX_COL ){
-    mask = nocaseCollMask(nKeyCol, azColl, &ok);
-    if( ok ) return doltliteRecordMaskHasNocaseNul(pRec, nRec, mask, pHas);
-  }
-  return recordHasNocaseNulSlow(pRec, nRec, nKeyCol, azColl, 0, pHas);
-}
-
-static int recordHasNocaseNulSlow(
-  const u8 *pRec,
-  int nRec,
   int nKeyCol,
   const char *const *azColl,
   const KeyInfo *pKeyInfo,
@@ -103,27 +50,42 @@ static int recordHasNocaseNulSlow(
   while( (u64)iHdr<nHdr ){
     u64 serialType;
     int nField;
-    const char *zColl = 0;
+    int isNocase = 0;
     int nVarint = dlReadVarint(pRec+iHdr, pRec+(int)nHdr, &serialType);
     if( nVarint<=0 || (u64)(iHdr+nVarint)>nHdr ) return SQLITE_CORRUPT;
     nField = dlSerialTypeLen(serialType);
     if( nField<0 || (u64)nField>(u64)nRec-iData ) return SQLITE_CORRUPT;
-    if( iField<nKeyCol ){
-      zColl = pKeyInfo
-        ? (pKeyInfo->aColl[iField] ? pKeyInfo->aColl[iField]->zName : 0)
-        : azColl[iField];
-    }
-    if( iField<nKeyCol
-     && serialType>=13 && (serialType&1)!=0
-     && zColl && sqlite3StrICmp(zColl, "NOCASE")==0
-     && nField>0 && memchr(pRec+(int)iData, 0, (size_t)nField)!=0 ){
-      *pHas = 1;
+    if( serialType>=13 && (serialType&1)!=0 && nField>0 ){
+      if( bUseMask ){
+        isNocase = iField<NOCASE_MASK_MAX_COL
+                && (nocaseMask & (((u32)1)<<iField))!=0;
+      }else if( iField<nKeyCol ){
+        const char *zColl = pKeyInfo
+          ? (pKeyInfo->aColl[iField] ? pKeyInfo->aColl[iField]->zName : 0)
+          : azColl[iField];
+        isNocase = zColl && sqlite3StrICmp(zColl, "NOCASE")==0;
+      }
+      if( isNocase && memchr(pRec+(int)iData, 0, (size_t)nField)!=0 ){
+        *pHas = 1;
+      }
     }
     iHdr += nVarint;
     iData += nField;
     iField++;
   }
   return iData==(u64)nRec ? SQLITE_OK : SQLITE_CORRUPT;
+}
+
+static int recordHasNocaseNul(
+  const u8 *pRec,
+  int nRec,
+  int nKeyCol,
+  const char *const *azColl,
+  int *pHas
+){
+  int ok = 0;
+  u32 mask = nocaseCollMask(nKeyCol, azColl, &ok);
+  return recordHasNocaseNulWalk(pRec, nRec, ok, mask, nKeyCol, azColl, 0, pHas);
 }
 
 int doltliteRecordHasNocaseNulForTest(
@@ -140,17 +102,16 @@ int doltliteBtreeNocaseNulInsert(BtCursor *pCur, const u8 *pRec, int nRec){
   struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
   int has = 0;
   int rc;
+  int bUseMask;
   if( !pTE || !pCur->pKeyInfo
    || (pTE->nocaseNulState!=1
        && !(pTE->orderedPlanMask & ORDERED_PLAN_NOCASE)) ){
     return SQLITE_OK;
   }
-  if( pTE->nocaseNulState==1 && pTE->nocaseNulMaskValid ){
-    rc = doltliteRecordMaskHasNocaseNul(pRec, nRec, pTE->nocaseNulMask, &has);
-  }else{
-    rc = recordHasNocaseNulSlow(pRec, nRec, pCur->pKeyInfo->nAllField,
-                               0, pCur->pKeyInfo, &has);
-  }
+  bUseMask = pTE->nocaseNulState==1 && pTE->nocaseNulMaskValid;
+  rc = recordHasNocaseNulWalk(pRec, nRec, bUseMask, pTE->nocaseNulMask,
+                              pCur->pKeyInfo->nAllField, 0, pCur->pKeyInfo,
+                              &has);
   if( rc==SQLITE_OK && has ){
     pTE->nocaseNulState = 0;
     pTE->nocaseNulMaskValid = 0;
@@ -204,17 +165,118 @@ void doltliteBtreeDropOrderMemos(Btree *pBtree){
   if( bPlanned && pBtree->db ) sqlite3ExpirePreparedStatements(pBtree->db, 1);
 }
 
+typedef struct NocaseNulCheckCtx NocaseNulCheckCtx;
+struct NocaseNulCheckCtx {
+  int bUseMask;
+  u32 mask;
+  int nKeyCol;
+  const char *const *azColl;
+};
+
+static int checkWideNumericDescCb(
+  const u8 *pBuf, int nBuf, void *pCtx, int *pHas
+){
+  (void)pCtx;
+  return sortKeyHasWideNumericDesc(pBuf, nBuf, pHas);
+}
+
+static int checkNocaseNulCb(
+  const u8 *pBuf, int nBuf, void *pCtx, int *pHas
+){
+  const NocaseNulCheckCtx *c = (const NocaseNulCheckCtx*)pCtx;
+  return recordHasNocaseNulWalk(pBuf, nBuf, c->bUseMask, c->mask,
+                                c->nKeyCol, c->azColl, 0, pHas);
+}
+
+static int mutMapScanInserts(
+  ProllyMutMap *pMap,
+  int bCheckVal,
+  int (*xCheck)(const u8*, int, void*, int*),
+  void *pCtx,
+  int *pHas
+){
+  int i;
+  *pHas = 0;
+  for(i=0; pMap && i<pMap->nEntries; i++){
+    ProllyMutMapEntry *pEntry = &pMap->aEntries[i];
+    const u8 *pBuf;
+    int nBuf;
+    int rc;
+    if( pEntry->op!=PROLLY_EDIT_INSERT ) continue;
+    if( bCheckVal ){
+      if( pEntry->nVal<=0 ) continue;
+      pBuf = pEntry->pVal;
+      nBuf = pEntry->nVal;
+    }else{
+      pBuf = pEntry->pKey;
+      nBuf = pEntry->nKey;
+    }
+    rc = xCheck(pBuf, nBuf, pCtx, pHas);
+    if( rc!=SQLITE_OK || *pHas ) return rc;
+  }
+  return SQLITE_OK;
+}
+
+static int indexScanEntries(
+  Btree *pBtree,
+  struct TableEntry *pTE,
+  int bCheckVal,
+  int (*xCheck)(const u8*, int, void*, int*),
+  void *pCtx,
+  int *pHas,
+  int *pHitPending
+){
+  ProllyCursor cur;
+  int rc, res = 0;
+
+  *pHitPending = 0;
+  rc = mutMapScanInserts((ProllyMutMap*)pTE->pPending, bCheckVal,
+                         xCheck, pCtx, pHas);
+  if( rc!=SQLITE_OK || *pHas ){
+    *pHitPending = 1;
+    return rc;
+  }
+  prollyCursorInit(
+      &cur, pBtree->pBt->pStore, &pBtree->pBt->cache, &pTE->root, pTE->flags);
+  rc = prollyCursorFirst(&cur, &res);
+  while( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
+    const u8 *pBuf;
+    int nBuf;
+    if( bCheckVal ){
+      prollyCursorValue(&cur, &pBuf, &nBuf);
+      if( nBuf<=0 ){
+        rc = SQLITE_CORRUPT;
+        break;
+      }
+    }else{
+      prollyCursorKey(&cur, &pBuf, &nBuf);
+    }
+    rc = xCheck(pBuf, nBuf, pCtx, pHas);
+    if( rc!=SQLITE_OK || *pHas ) break;
+    rc = prollyCursorNext(&cur);
+  }
+  prollyCursorClose(&cur);
+  return rc;
+}
+
+static int carryNegativeOrderMemo(
+  ProllyMutMap *pMap,
+  int bCheckVal,
+  int (*xCheck)(const u8*, int, void*, int*),
+  void *pCtx
+){
+  int has = 0;
+  return mutMapScanInserts(pMap, bCheckVal, xCheck, pCtx, &has)==SQLITE_OK
+      && !has;
+}
+
 int sqlite3BtreeProllyIndexHasWideNumericDesc(
   Btree *pBtree,
   Pgno iTable,
   int *pHas
 ){
   struct TableEntry *pTE = findTable(pBtree, iTable);
-  ProllyMutMap *pMap;
-  ProllyCursor cur;
-  int i;
-  int rc;
-  int res;
+  int rc, hitPending = 0;
   *pHas = 0;
   if( !pTE ) return SQLITE_CORRUPT;
   /* A memo covers the edits pending when it was taken, and every insert
@@ -227,27 +289,9 @@ int sqlite3BtreeProllyIndexHasWideNumericDesc(
     orderedPlanNote(pTE, ORDERED_PLAN_NUMERIC, *pHas);
     return SQLITE_OK;
   }
-  pMap = (ProllyMutMap*)pTE->pPending;
-  if( pMap ){
-    for(i=0; i<pMap->nEntries; i++){
-      ProllyMutMapEntry *pEntry = &pMap->aEntries[i];
-      if( pEntry->op!=PROLLY_EDIT_INSERT ) continue;
-      rc = sortKeyHasWideNumericDesc(pEntry->pKey, pEntry->nKey, pHas);
-      if( rc!=SQLITE_OK || *pHas ) return rc;
-    }
-  }
-  prollyCursorInit(
-      &cur, pBtree->pBt->pStore, &pBtree->pBt->cache, &pTE->root, pTE->flags);
-  rc = prollyCursorFirst(&cur, &res);
-  while( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
-    const u8 *pKey;
-    int nKey;
-    prollyCursorKey(&cur, &pKey, &nKey);
-    rc = sortKeyHasWideNumericDesc(pKey, nKey, pHas);
-    if( rc!=SQLITE_OK || *pHas ) break;
-    rc = prollyCursorNext(&cur);
-  }
-  prollyCursorClose(&cur);
+  rc = indexScanEntries(pBtree, pTE, 0, checkWideNumericDescCb, 0,
+                        pHas, &hitPending);
+  if( hitPending ) return rc;
   if( rc==SQLITE_OK ){
     pTE->numericDescRoot = pTE->root;
     pTE->numericDescState = *pHas ? 2 : 1;
@@ -264,12 +308,8 @@ int sqlite3BtreeProllyIndexHasNocaseNul(
   int *pHas
 ){
   struct TableEntry *pTE;
-  ProllyMutMap *pMap;
-  ProllyCursor cur;
-  int i;
-  int rc;
-  int res = 0;
-  int hasNocase = 0;
+  NocaseNulCheckCtx ctx;
+  int i, rc, hitPending = 0, hasNocase = 0;
 
   *pHas = 0;
   if( !pBtree || !azColl || !pBtree->pBt ) return SQLITE_MISUSE;
@@ -282,6 +322,10 @@ int sqlite3BtreeProllyIndexHasNocaseNul(
   if( !hasNocase ) return SQLITE_OK;
   pTE = findTable(pBtree, iTable);
   if( !pTE ) return SQLITE_CORRUPT;
+  ctx.bUseMask = 0;
+  ctx.mask = nocaseCollMask(nKeyCol, azColl, &ctx.bUseMask);
+  ctx.nKeyCol = nKeyCol;
+  ctx.azColl = azColl;
   /* The memo covers the edits pending when it was taken; an insert since
   ** then that brings a NUL drops it on the way in. The planner asks once per
   ** prepared statement, and a transaction that writes then reads would
@@ -289,49 +333,21 @@ int sqlite3BtreeProllyIndexHasNocaseNul(
   if( pTE->nocaseNulState
    && prollyHashCompare(&pTE->nocaseNulRoot, &pTE->root)==0 ){
     /* An answer about fewer columns says nothing about the rest. */
-    int ok = 0;
-    u32 mask = nocaseCollMask(nKeyCol, azColl, &ok);
-    if( pTE->nocaseNulMaskValid==(u8)ok
-     && (!ok || pTE->nocaseNulMask==mask) ){
+    if( pTE->nocaseNulMaskValid==(u8)ctx.bUseMask
+     && (!ctx.bUseMask || pTE->nocaseNulMask==ctx.mask) ){
       *pHas = pTE->nocaseNulState==2;
       orderedPlanNote(pTE, ORDERED_PLAN_NOCASE, *pHas);
       return SQLITE_OK;
     }
   }
-  pMap = (ProllyMutMap*)pTE->pPending;
-  if( pMap ){
-    for(i=0; i<pMap->nEntries; i++){
-      ProllyMutMapEntry *pEntry = &pMap->aEntries[i];
-      if( pEntry->op!=PROLLY_EDIT_INSERT || pEntry->nVal<=0 ) continue;
-      rc = recordHasNocaseNul(
-          pEntry->pVal, pEntry->nVal, nKeyCol, azColl, pHas);
-      if( rc!=SQLITE_OK || *pHas ) return rc;
-    }
-  }
-
-  prollyCursorInit(
-      &cur, pBtree->pBt->pStore, &pBtree->pBt->cache, &pTE->root, pTE->flags);
-  rc = prollyCursorFirst(&cur, &res);
-  while( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
-    const u8 *pVal;
-    int nVal;
-    prollyCursorValue(&cur, &pVal, &nVal);
-    if( nVal<=0 ){
-      rc = SQLITE_CORRUPT;
-      break;
-    }
-    rc = recordHasNocaseNul(pVal, nVal, nKeyCol, azColl, pHas);
-    if( rc!=SQLITE_OK || *pHas ) break;
-    rc = prollyCursorNext(&cur);
-  }
-  prollyCursorClose(&cur);
+  rc = indexScanEntries(pBtree, pTE, 1, checkNocaseNulCb, &ctx,
+                        pHas, &hitPending);
+  if( hitPending ) return rc;
   if( rc==SQLITE_OK ){
-    int ok = 0;
-    u32 mask = nocaseCollMask(nKeyCol, azColl, &ok);
     pTE->nocaseNulRoot = pTE->root;
     pTE->nocaseNulState = *pHas ? 2 : 1;
-    pTE->nocaseNulMask = mask;
-    pTE->nocaseNulMaskValid = (u8)ok;
+    pTE->nocaseNulMask = ctx.mask;
+    pTE->nocaseNulMaskValid = (u8)ctx.bUseMask;
     orderedPlanNote(pTE, ORDERED_PLAN_NOCASE, *pHas);
   }
   return btreeReadResult(pBtree, rc);
@@ -348,31 +364,25 @@ void doltliteBtreeCarryNocaseNulMemo(
   ProllyMutMap *pMap,
   const ProllyHash *pNewRoot
 ){
-  int i;
+  NocaseNulCheckCtx ctx;
   if( !pTE ) return;
   if( pTE->nocaseNulState!=1
    || !pTE->nocaseNulMaskValid
    || prollyHashCompare(&pTE->nocaseNulRoot, &pTE->root)!=0 ){
-    goto drop;
+    pTE->nocaseNulState = 0;
+    pTE->nocaseNulMaskValid = 0;
+    return;
   }
-  if( pMap ){
-    for(i=0; i<pMap->nEntries; i++){
-      ProllyMutMapEntry *pEntry = &pMap->aEntries[i];
-      int has = 0;
-      if( pEntry->op!=PROLLY_EDIT_INSERT || pEntry->nVal<=0 ) continue;
-      if( doltliteRecordMaskHasNocaseNul(pEntry->pVal, pEntry->nVal,
-                                         pTE->nocaseNulMask, &has)!=SQLITE_OK
-       || has ){
-        goto drop;
-      }
-    }
+  ctx.bUseMask = 1;
+  ctx.mask = pTE->nocaseNulMask;
+  ctx.nKeyCol = 0;
+  ctx.azColl = 0;
+  if( carryNegativeOrderMemo(pMap, 1, checkNocaseNulCb, &ctx) ){
+    pTE->nocaseNulRoot = *pNewRoot;
+  }else{
+    pTE->nocaseNulState = 0;
+    pTE->nocaseNulMaskValid = 0;
   }
-  pTE->nocaseNulRoot = *pNewRoot;
-  return;
-
-drop:
-  pTE->nocaseNulState = 0;
-  pTE->nocaseNulMaskValid = 0;
 }
 
 /* As above for the wide-numeric memo, which the insert path keeps the same
@@ -383,23 +393,17 @@ void doltliteBtreeCarryNumericDescMemo(
   ProllyMutMap *pMap,
   const ProllyHash *pNewRoot
 ){
-  int i;
-  if( !pTE || pTE->numericDescState!=1
+  if( !pTE ) return;
+  if( pTE->numericDescState!=1
    || prollyHashCompare(&pTE->numericDescRoot, &pTE->root)!=0 ){
-    if( pTE ) pTE->numericDescState = 0;
+    pTE->numericDescState = 0;
     return;
   }
-  for(i=0; pMap && i<pMap->nEntries; i++){
-    ProllyMutMapEntry *pEntry = &pMap->aEntries[i];
-    int has = 0;
-    if( pEntry->op!=PROLLY_EDIT_INSERT ) continue;
-    if( sortKeyHasWideNumericDesc(pEntry->pKey, pEntry->nKey, &has)!=SQLITE_OK
-     || has ){
-      pTE->numericDescState = 0;
-      return;
-    }
+  if( carryNegativeOrderMemo(pMap, 0, checkWideNumericDescCb, 0) ){
+    pTE->numericDescRoot = *pNewRoot;
+  }else{
+    pTE->numericDescState = 0;
   }
-  pTE->numericDescRoot = *pNewRoot;
 }
 
 static int btreeApplyChunkSourceError(
@@ -1194,6 +1198,7 @@ static int prollyBtreeOpenImpl(
 ){
   Btree *p = 0;
   BtShared *pBt = 0;
+  BtreeBranchState state;
   int rc = SQLITE_OK;
   int useOrig;
   int useOriginSource = 0;
@@ -1204,8 +1209,12 @@ static int prollyBtreeOpenImpl(
   const char *zBranchFromPath = 0;
   const char *zOpenFilename = zFilename;
   int bStoreUri = 0;
+  int bStoreOpen = 0;
+  int bCacheInit = 0;
+  int bBtreeReady = 0;
 
   *ppBtree = 0;
+  memset(&state, 0, sizeof(state));
   hasMainBtree = db && db->nDb>0 && db->aDb[0].pBt!=0;
 
   useOrig = !zFilename || zFilename[0]=='\0'
@@ -1323,33 +1332,25 @@ static int prollyBtreeOpenImpl(
     if( useOrig && zStoreFilename ){
       useOrig = 0;
     }
-    if( rc!=SQLITE_OK ){
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) goto open_err;
   }
   if( useOrig ){
     p = sqlite3_malloc(sizeof(Btree));
     if( !p ){
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      return SQLITE_NOMEM;
+      rc = SQLITE_NOMEM;
+      goto open_err;
     }
     memset(p, 0, sizeof(*p));
     p->db = db;
     p->pOps = &origBtreeVtOps;
     rc = origBtreeOpen(pVfs, zFilename, db, &p->pOrigBtree, flags, vfsFlags);
-    if( rc!=SQLITE_OK ){
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      sqlite3_free(p);
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) goto open_err;
     *ppBtree = p;  /* registerDoltiteFunctions reads db->aDb[0].pBt */
+    bBtreeReady = 1;
     rc = hasMainBtree ? SQLITE_OK : registerDoltiteFunctions(db);
     if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
       *ppBtree = 0;
-      sqlite3BtreeClose(p);
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      return rc;
+      goto open_err;
     }
     releaseOpenStoreFilename(zStoreFilename, bStoreUri);
     return SQLITE_OK;
@@ -1357,16 +1358,15 @@ static int prollyBtreeOpenImpl(
 
   p = sqlite3_malloc(sizeof(Btree));
   if( !p ){
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    return SQLITE_NOMEM;
+    rc = SQLITE_NOMEM;
+    goto open_err;
   }
   memset(p, 0, sizeof(*p));
 
   pBt = sqlite3_malloc(sizeof(BtShared));
   if( !pBt ){
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    sqlite3_free(p);
-    return SQLITE_NOMEM;
+    rc = SQLITE_NOMEM;
+    goto open_err;
   }
   memset(pBt, 0, sizeof(*pBt));
   pBt->pStore = &pBt->store;
@@ -1389,21 +1389,11 @@ static int prollyBtreeOpenImpl(
       rc = chunkStoreOpenDeferred(pBt->pStore, pVfs, zOpenFilename, vfsFlags);
     }
   }
-  if( rc!=SQLITE_OK ){
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    sqlite3_free(pBt);
-    sqlite3_free(p);
-    return rc;
-  }
+  if( rc!=SQLITE_OK ) goto open_err;
+  bStoreOpen = 1;
   if( useOriginSource ){
     rc = doltliteOriginSourceEnable(pBt->pStore, db, 0);
-    if( rc!=SQLITE_OK ){
-      btreeCloseStore(pBt);
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      sqlite3_free(pBt);
-      sqlite3_free(p);
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) goto open_err;
   }
   /* Serve the recovered prefix to open-time catalog reads, then re-arm. */
   if( pBt->pStoreOwner ){
@@ -1415,22 +1405,13 @@ static int prollyBtreeOpenImpl(
         - csIndexCacheSetBudget(pBt->pStore,
               csIndexCacheBudgetFor(pBt->pStore, PROLLY_DEFAULT_CACHE_BYTES)));
   }
-  if( rc!=SQLITE_OK ){
-    btreeCloseStore(pBt);
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    sqlite3_free(pBt);
-    sqlite3_free(p);
-    return rc;
-  }
+  if( rc!=SQLITE_OK ) goto open_err;
+  bCacheInit = 1;
 
   pBt->pPagerShim = pagerShimCreate(pVfs, zOpenFilename, chunkFileGetHandle(&pBt->pStore->file));
   if( !pBt->pPagerShim ){
-    prollyCacheFree(&pBt->cache);
-    btreeCloseStore(pBt);
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    sqlite3_free(pBt);
-    sqlite3_free(p);
-    return SQLITE_NOMEM;
+    rc = SQLITE_NOMEM;
+    goto open_err;
   }
   pagerShimSetStore(pBt->pPagerShim, pBt->pStore, &pBt->cache);
   pBt->cache.pStats = &pBt->stats;
@@ -1460,18 +1441,9 @@ static int prollyBtreeOpenImpl(
     pBt->btsFlags |= BTS_READ_ONLY;
   }
 
-  p->aMeta[BTREE_FREE_PAGE_COUNT] = 0;
-  p->aMeta[BTREE_SCHEMA_VERSION] = 0;
-  p->aMeta[BTREE_FILE_FORMAT] = 4;
-  p->aMeta[BTREE_DEFAULT_CACHE_SIZE] = 0;
-  p->aMeta[BTREE_LARGEST_ROOT_PAGE] = 0;
-  p->aMeta[BTREE_TEXT_ENCODING] = SQLITE_UTF8;
-  p->aMeta[BTREE_USER_VERSION] = 0;
-  p->aMeta[BTREE_INCR_VACUUM] = 0;
-  p->aMeta[BTREE_APPLICATION_ID] = 0;
+  initDefaultMeta(p);
 
   {
-    BtreeBranchState state;
     ProllyHash branchCommit;
     ProllyHash revisionCatalog;
     u8 bDeferredOpen = 0;
@@ -1524,14 +1496,8 @@ static int prollyBtreeOpenImpl(
                               "unable to select branch \"%s\"", zDef);
         }
       }
-      pagerShimDestroy(pBt->pPagerShim);
-      prollyCacheFree(&pBt->cache);
-      btreeCloseStore(pBt);
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      sqlite3_free(zResolvedBranch);
-      sqlite3_free(pBt);
-      sqlite3_free(p);
-      return openRc;
+      rc = openRc;
+      goto open_err;
     }
     if( zResolvedBranch ) zDef = zBranchFromPath = zResolvedBranch;
     if( pBt->pStore->openPending || bDeferredRevision ){
@@ -1562,14 +1528,7 @@ static int prollyBtreeOpenImpl(
     }
     if( rc!=SQLITE_OK ){
       rc = btreeApplyChunkSourceError(db, pBt->pStore, rc);
-      pagerShimDestroy(pBt->pPagerShim);
-      prollyCacheFree(&pBt->cache);
-      btreeCloseStore(pBt);
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      sqlite3_free(zResolvedBranch);
-      sqlite3_free(pBt);
-      sqlite3_free(p);
-      return rc;
+      goto open_err;
     }
     if( !bDeferredOpen && !prollyHashIsEmpty(&state.catalog) ){
       u8 *catData = 0;
@@ -1578,17 +1537,7 @@ static int prollyBtreeOpenImpl(
       if( rc==SQLITE_OK && catData ){
         rc = deserializeCatalog(p, catData, nCatData);
         sqlite3_free(catData);
-        if( rc!=SQLITE_OK ){
-          btreeClearBranchState(&state);
-          pagerShimDestroy(pBt->pPagerShim);
-          prollyCacheFree(&pBt->cache);
-          btreeCloseStore(pBt);
-          releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-          sqlite3_free(zResolvedBranch);
-          sqlite3_free(pBt);
-          sqlite3_free(p);
-          return rc;
-        }
+        if( rc!=SQLITE_OK ) goto open_err;
       }else{
         sqlite3_free(catData);
 #if DOLTLITE_ENABLE_CHUNK_SOURCE
@@ -1604,17 +1553,7 @@ static int prollyBtreeOpenImpl(
         }else if( rc!=SQLITE_OK ){
           rc = btreeApplyChunkSourceError(db, pBt->pStore, rc);
         }
-        if( rc!=SQLITE_OK ){
-          btreeClearBranchState(&state);
-          pagerShimDestroy(pBt->pPagerShim);
-          prollyCacheFree(&pBt->cache);
-          btreeCloseStore(pBt);
-          releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-          sqlite3_free(zResolvedBranch);
-          sqlite3_free(pBt);
-          sqlite3_free(p);
-          return rc;
-        }
+        if( rc!=SQLITE_OK ) goto open_err;
       }
     }
 
@@ -1632,6 +1571,8 @@ static int prollyBtreeOpenImpl(
       p->rebaseOntoCommit = state.rebaseOnto;
       p->zRebaseOrigBranch = state.zRebaseOrigBranch;
       p->zRebaseReturnBranch = state.zRebaseReturnBranch;
+      state.zRebaseOrigBranch = 0;
+      state.zRebaseReturnBranch = 0;
       p->vc.constraintViolationsHash = state.constraintViolations;
     }
     p->bDeferredOpen = bDeferredOpen;
@@ -1642,17 +1583,8 @@ static int prollyBtreeOpenImpl(
 
   if( p->cat.iNextTable<2 ) p->cat.iNextTable = 2;
   if( !addTable(p, 1, BTREE_INTKEY) ){
-    btreeFreeCatalogTables(p);
-    sqlite3_free(p->zRebaseOrigBranch);
-    sqlite3_free(p->zRebaseReturnBranch);
-    pagerShimDestroy(pBt->pPagerShim);
-    prollyCacheFree(&pBt->cache);
-    btreeCloseStore(pBt);
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    sqlite3_free(zResolvedBranch);
-    sqlite3_free(pBt);
-    sqlite3_free(p);
-    return SQLITE_NOMEM;
+    rc = SQLITE_NOMEM;
+    goto open_err;
   }
 
   p->db = db;
@@ -1662,6 +1594,7 @@ static int prollyBtreeOpenImpl(
   p->iBDataVersion = pBt->pPagerShim ? 0 : 1;
   p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion;
   p->nSeek = 0;
+  bBtreeReady = 1;
 
   {
     const char *defBranch = zBranchFromPath ? zBranchFromPath :
@@ -1672,9 +1605,8 @@ static int prollyBtreeOpenImpl(
       sqlite3_mprintf("%s", defBranch);
     zResolvedBranch = 0;
     if( p->zBranch==0 ){
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      sqlite3BtreeClose(p);
-      return SQLITE_NOMEM;
+      rc = SQLITE_NOMEM;
+      goto open_err;
     }
 
     if( prollyHashIsEmpty(&p->headCommit)
@@ -1694,11 +1626,7 @@ static int prollyBtreeOpenImpl(
     int seeded = 0;
     rc = doltliteSeedStoreIfNeeded(db, pBt->pStore, p->zBranch,
                                     &seedHash, &seeded);
-    if( rc!=SQLITE_OK ){
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      sqlite3BtreeClose(p);
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) goto open_err;
     if( seeded ) p->headCommit = seedHash;
   }
 
@@ -1707,9 +1635,7 @@ static int prollyBtreeOpenImpl(
   rc = hasMainBtree ? SQLITE_OK : registerDoltiteFunctions(db);
   if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
     *ppBtree = 0;
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    sqlite3BtreeClose(p);
-    return rc;
+    goto open_err;
   }
   if( rc!=SQLITE_OK && chunkStoreOriginSourceEnabled(pBt->pStore) ){
     p->bDeferredRegister = 1;
@@ -1723,15 +1649,35 @@ static int prollyBtreeOpenImpl(
                                     &p->zPendingEngineFilename);
     if( rc!=SQLITE_OK ){
       *ppBtree = 0;
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      sqlite3BtreeClose(p);
-      return rc;
+      goto open_err;
     }
     p->pendingEngineFlags = flags;
     p->pendingEngineVfsFlags = vfsFlags;
   }
   releaseOpenStoreFilename(zStoreFilename, bStoreUri);
   return SQLITE_OK;
+
+open_err:
+  btreeClearBranchState(&state);
+  if( bBtreeReady ){
+    sqlite3BtreeClose(p);
+  }else{
+    if( p ){
+      btreeFreeCatalogTables(p);
+      sqlite3_free(p->zRebaseOrigBranch);
+      sqlite3_free(p->zRebaseReturnBranch);
+    }
+    if( pBt ){
+      if( pBt->pPagerShim ) pagerShimDestroy(pBt->pPagerShim);
+      if( bCacheInit ) prollyCacheFree(&pBt->cache);
+      if( bStoreOpen ) btreeCloseStore(pBt);
+      sqlite3_free(pBt);
+    }
+    sqlite3_free(p);
+  }
+  releaseOpenStoreFilename(zStoreFilename, bStoreUri);
+  sqlite3_free(zResolvedBranch);
+  return rc;
 }
 
 /* A chunk the store's own refs point to is gone: report corruption, not the
@@ -1823,9 +1769,7 @@ int sqlite3BtreeClose(Btree *p){
 }
 
 int prollyBtreeNewDb(Btree *p){
-  memset(p->aMeta, 0, sizeof(p->aMeta));
-  p->aMeta[BTREE_FILE_FORMAT] = 4;
-  p->aMeta[BTREE_TEXT_ENCODING] = SQLITE_UTF8;
+  initDefaultMeta(p);
 
   if( !findTable(p, 1) ){
     if( !addTable(p, 1, BTREE_INTKEY) ){
@@ -2169,9 +2113,16 @@ SQLITE_NOINLINE int sqlite3BtreeTxnState(Btree *p){
   return p->pOps->xTxnState(p);
 }
 
+static int prepareBtreeWriteSavepoints(Btree *p){
+  int rc = syncBtreeSavepoints(p);
+  if( rc==SQLITE_OK ) rc = ensureStatementSavepointsCaptured(p);
+  return rc;
+}
+
 int prollyBtreeCreateTable(Btree *p, Pgno *piTable, int flags){
   struct TableEntry *pTE;
   Pgno iTable;
+  int rc;
 
   assert( p!=0 && piTable!=0 );
   if( p->inTrans!=TRANS_WRITE ){
@@ -2180,11 +2131,8 @@ int prollyBtreeCreateTable(Btree *p, Pgno *piTable, int flags){
   p->bTxnWrote = 1;
   PROLLY_ASSERT_GRAPH_LOCKED(p->pBt);
 
-  {
-    int rc = syncBtreeSavepoints(p);
-    if( rc==SQLITE_OK ) rc = ensureStatementSavepointsCaptured(p);
-    if( rc!=SQLITE_OK ) return rc;
-  }
+  rc = prepareBtreeWriteSavepoints(p);
+  if( rc!=SQLITE_OK ) return rc;
 
   if( p->cat.iNextTable < 2 || p->cat.iNextTable == (Pgno)0xffffffff ){
     return SQLITE_FULL;
@@ -2211,17 +2159,15 @@ int sqlite3BtreeCreateTable(Btree *p, Pgno *piTable, int flags){
 
 int prollyBtreeDropTable(Btree *p, int iTable, int *piMoved){
   BtShared *pBt = p->pBt;
+  int rc;
 
   if( p->inTrans!=TRANS_WRITE ){
     return SQLITE_ERROR;
   }
   p->bTxnWrote = 1;
 
-  {
-    int rc = syncBtreeSavepoints(p);
-    if( rc==SQLITE_OK ) rc = ensureStatementSavepointsCaptured(p);
-    if( rc!=SQLITE_OK ) return rc;
-  }
+  rc = prepareBtreeWriteSavepoints(p);
+  if( rc!=SQLITE_OK ) return rc;
 
   if( iTable==1 ){
     struct TableEntry *pTE = findTable(p, 1);
@@ -2261,17 +2207,15 @@ int sqlite3BtreeDropTable(Btree *p, int iTable, int *piMoved){
 int prollyBtreeClearTable(Btree *p, int iTable, i64 *pnChange){
   BtShared *pBt = p->pBt;
   struct TableEntry *pTE;
+  int rc;
 
   if( p->inTrans!=TRANS_WRITE ){
     return SQLITE_ERROR;
   }
   p->bTxnWrote = 1;
 
-  {
-    int rc = syncBtreeSavepoints(p);
-    if( rc==SQLITE_OK ) rc = ensureStatementSavepointsCaptured(p);
-    if( rc!=SQLITE_OK ) return rc;
-  }
+  rc = prepareBtreeWriteSavepoints(p);
+  if( rc!=SQLITE_OK ) return rc;
 
   pTE = findTable(p, (Pgno)iTable);
   if( !pTE ){
@@ -2359,6 +2303,7 @@ void sqlite3BtreeGetMeta(Btree *p, int idx, u32 *pValue){
 }
 
 int prollyBtreeUpdateMeta(Btree *p, int idx, u32 value){
+  int rc;
   if( p->inTrans!=TRANS_WRITE ){
     return SQLITE_ERROR;
   }
@@ -2367,12 +2312,9 @@ int prollyBtreeUpdateMeta(Btree *p, int idx, u32 value){
     return SQLITE_ERROR;
   }
 
-  {
-    /* Meta write is a write; push lazy savepoints so ROLLBACK TO restores. */
-    int rc = syncBtreeSavepoints(p);
-    if( rc==SQLITE_OK ) rc = ensureStatementSavepointsCaptured(p);
-    if( rc!=SQLITE_OK ) return rc;
-  }
+  /* Meta write is a write; push lazy savepoints so ROLLBACK TO restores. */
+  rc = prepareBtreeWriteSavepoints(p);
+  if( rc!=SQLITE_OK ) return rc;
 
   p->aMeta[idx] = value;
 
