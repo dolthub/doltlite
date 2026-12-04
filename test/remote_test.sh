@@ -2774,7 +2774,10 @@ c2
 c1" "$result"
 "$DB" "$SR/c.db" "SELECT dolt_remote('add','backup','file://$SR/o.db');" >/dev/null
 result=$("$DB" "$SR/c.db" "SELECT dolt_pull();" 2>&1)
-check_match "bare pull with two non-origin remotes still needs a name" \
+check "bare pull with two non-origin remotes follows the clone's upstream" "0" "$result"
+"$DB" "$SR/c.db" "SELECT dolt_branch('--unset-upstream');" >/dev/null
+result=$("$DB" "$SR/c.db" "SELECT dolt_pull();" 2>&1)
+check_match "bare pull with two non-origin remotes and no upstream needs a name" \
   "remote not found" "$result"
 "$DB" "$SR/both.db" "SELECT dolt_clone('file://$SR/o.db'); SELECT dolt_remote('add','backup','file://$SR/missing.db');" >/dev/null
 "$DB" "$SR/o.db" "INSERT INTO t VALUES(3); SELECT dolt_commit('-am','c3');" >/dev/null

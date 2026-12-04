@@ -179,6 +179,11 @@ def migrate(args):
         skipped.append(f"rebase in progress on {name[len('dolt_rebase_'):]}")
         del branches[name]
 
+    # A branch with no commits has nothing to rebuild.
+    for name in sorted(b for b, tip in branches.items() if not tip.strip("0")):
+        skipped.append(f"branch {name} has no commits")
+        del branches[name]
+
     parents = read_graph(old, list(branches.values()) + [t["tag_hash"] for t in tags])
     order = topological(parents)
 
