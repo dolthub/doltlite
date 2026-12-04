@@ -513,6 +513,7 @@ struct Vdbe {
 #if defined(DOLTLITE_PROLLY)
   bft vcInstalled:1;
   bft hasVUpdate:1;       /* True if program invokes virtual-table xUpdate */
+  bft isBeginTxn:1;       /* True if program executes BEGIN (OP_AutoCommit 0) */
   int nBindTooBig;        /* Parameters rejected by SQLITE_LIMIT_LENGTH */
 #endif
   bft readOnly:1;         /* True for statements that do not write */
@@ -779,6 +780,11 @@ int sqlite3VdbeCheckFkDeferred(Vdbe*);
 #else
   #define sqlite3VdbeMemExpandBlob(x) SQLITE_OK
   #define ExpandBlob(P) SQLITE_OK
+#endif
+#ifdef DOLTLITE_PROLLY
+/* OP_Column P5 flag: skip the sortkey-only shortcut so aType[] and aOffset[]
+** are populated from the reconstructed SQLite record header. */
+#define OPFLAG_NO_SORTKEY 0x02
 #endif
 
 #endif /* !defined(SQLITE_VDBEINT_H) */

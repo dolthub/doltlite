@@ -31,4 +31,21 @@ do_execsql_test 3.0 {
   SELECT id FROM c;
 } {2}
 
+# Regression test for #6314: when MAX_ROWID is placed into the table via
+# UPDATE (which does not advance the shared sequence counter), OP_NewRowid
+# must remain in random-rowid mode instead of clearing useRandomRowid and
+# colliding with an existing row at seq+1.
+do_execsql_test 4.0 {
+  CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT UNIQUE);
+  INSERT INTO u VALUES (1, 'a'), (2, 'b');
+  UPDATE u SET id = 3 WHERE id = 2;
+  UPDATE u SET id = 9223372036854775807 WHERE id = 1;
+  INSERT INTO u(v) VALUES ('c');
+  INSERT INTO u(v) VALUES ('d'), ('e'), ('f');
+  SELECT count(*), group_concat(v, ',') FROM (SELECT v FROM u ORDER BY v);
+  SELECT v FROM u WHERE id = 3;
+  SELECT v FROM u WHERE id = 9223372036854775807;
+  PRAGMA integrity_check;
+} {6 a,b,c,d,e,f b a ok}
+
 finish_test

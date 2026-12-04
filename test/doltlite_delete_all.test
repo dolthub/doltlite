@@ -193,4 +193,48 @@ do_execsql_test 11.2 {
   PRAGMA writable_schema=OFF;
 } {0}
 
+# Regression test for #6315: OP_IdxInsert with P4_TABLE and an active update
+# hook must check p->expired==1 before sqlite3BtreeInsert so mid-execution
+# schema change (e.g. ALTER TABLE / CREATE TABLE in a UDF or update hook)
+# cannot trigger a UAF on freed pOp->p4.pTab.
+do_test 12.1 {
+  db eval {
+    CREATE TABLE pk_exp(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE pk_exp_other(x INT);
+    INSERT INTO pk_exp VALUES('seed', 'ok');
+  }
+  set ::exp_altered 0
+  set ::exp_hooks {}
+  proc do_mid_alter_cb {x} {
+    if {!$::exp_altered} {
+      set ::exp_altered 1
+      db eval {ALTER TABLE pk_exp_other ADD COLUMN y INT}
+    }
+    return $x
+  }
+  db function do_mid_alter do_mid_alter_cb
+  db update_hook [list lappend ::exp_hooks]
+  # Legacy sqlite3_prepare must report SQLITE_SCHEMA without inserting or UAF.
+  set stmt [sqlite3_prepare db {INSERT INTO pk_exp(k, v) VALUES('k1', do_mid_alter('v1'))} -1 tail]
+  set step_rc [sqlite3_step $stmt]
+  set fin_rc [sqlite3_finalize $stmt]
+  # Multi-row INSERT where update_hook triggers schema reload after row 1.
+  set ::exp_altered 0
+  proc do_hook_alter {args} {
+    lappend ::exp_hooks $args
+    if {!$::exp_altered} {
+      set ::exp_altered 1
+      db eval {ALTER TABLE pk_exp_other ADD COLUMN z INT}
+    }
+  }
+  db update_hook do_hook_alter
+  set stmt2 [sqlite3_prepare db {INSERT INTO pk_exp(k, v) VALUES('m1', 'a'), ('m2', 'b')} -1 tail]
+  set step_rc2 [sqlite3_step $stmt2]
+  set fin_rc2 [sqlite3_finalize $stmt2]
+  db update_hook {}
+  list $step_rc $fin_rc $step_rc2 $fin_rc2 \
+       [db eval {SELECT k, v FROM pk_exp ORDER BY k}] \
+       [db eval {PRAGMA integrity_check}]
+} {SQLITE_ERROR SQLITE_SCHEMA SQLITE_ERROR SQLITE_SCHEMA {seed ok} ok}
+
 finish_test

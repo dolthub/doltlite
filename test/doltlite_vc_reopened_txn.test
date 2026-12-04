@@ -228,4 +228,89 @@ foreach {hookMode hookRet} {allow 0 veto 1} {
   } {1}
 }
 
+# Regression tests for #6319: BEGIN, BEGIN IMMEDIATE, and BEGIN EXCLUSIVE after
+# a VC command reopens a transaction must commit the reopened transaction
+# before acquiring locks, and must preserve bVcReopenedTxn if COMMIT fails.
+foreach command {commit branch} {
+  foreach mode {{BEGIN} {BEGIN IMMEDIATE} {BEGIN EXCLUSIVE}} {
+    set mtag [string map {" " -} [string tolower $mode]]
+    reset_db
+    execsql {
+      CREATE TABLE t(id INTEGER PRIMARY KEY);
+      SELECT dolt_commit('-Am','init');
+    }
+    vc_reopen $command
+    execsql {INSERT INTO t VALUES(2)}
+    do_catchsql_test vc-6319-$command-$mtag-begin $mode {0 {}}
+    do_execsql_test vc-6319-$command-$mtag-state {
+      INSERT INTO t VALUES(3);
+      ROLLBACK;
+      SELECT id FROM t ORDER BY id;
+      PRAGMA integrity_check;
+    } {1 2 ok}
+  }
+
+  # Failed COMMIT during BEGIN IMMEDIATE (deferred FK violation) must keep
+  # bVcReopenedTxn set so retrying BEGIN IMMEDIATE after fixing the violation
+  # still succeeds.
+  reset_db
+  execsql {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE t(
+      id INTEGER PRIMARY KEY,
+      pid INTEGER DEFAULT 1 REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+    );
+    INSERT INTO parent VALUES(1);
+    SELECT dolt_commit('-Am','init');
+  }
+  vc_reopen $command
+  execsql {INSERT INTO t VALUES(2, 999)}
+  do_catchsql_test vc-6319-$command-fk-fail {
+    BEGIN IMMEDIATE;
+  } {1 {FOREIGN KEY constraint failed}}
+  do_test vc-6319-$command-fk-still-open {
+    sqlite3_get_autocommit db
+  } 0
+  execsql {DELETE FROM t WHERE id=2}
+  do_catchsql_test vc-6319-$command-fk-retry {
+    BEGIN IMMEDIATE;
+  } {0 {}}
+  do_execsql_test vc-6319-$command-fk-after {
+    INSERT INTO t(id) VALUES(3);
+    ROLLBACK;
+    SELECT id FROM t ORDER BY id;
+    PRAGMA integrity_check;
+  } {1 ok}
+}
+
+# Active writing statement (open writable blob handle) must cause BEGIN
+# IMMEDIATE to fail with SQLITE_BUSY without clearing bVcReopenedTxn, so
+# closing the writer and retrying BEGIN IMMEDIATE succeeds.
+ifcapable incrblob {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+    INSERT INTO t VALUES(1, zeroblob(8));
+    SELECT dolt_commit('-Am','init');
+    BEGIN;
+    INSERT INTO t VALUES(2, zeroblob(8));
+    SELECT dolt_commit('-am','two');
+  }
+  sqlite3_blob_open db main t b 1 1 ::B6319
+  do_catchsql_test vc-6319-active-writer-busy {
+    BEGIN IMMEDIATE;
+  } {1 {cannot commit transaction - SQL statements in progress}}
+  sqlite3_blob_close $::B6319
+  do_catchsql_test vc-6319-active-writer-retry {
+    BEGIN IMMEDIATE;
+  } {0 {}}
+  do_execsql_test vc-6319-active-writer-clean {
+    INSERT INTO t VALUES(3, zeroblob(8));
+    ROLLBACK;
+    SELECT id FROM t ORDER BY id;
+    PRAGMA integrity_check;
+  } {1 2 ok}
+}
+
 finish_test

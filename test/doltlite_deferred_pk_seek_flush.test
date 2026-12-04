@@ -23,4 +23,36 @@ do_execsql_test 1.2 {
   PRAGMA integrity_check;
 } {01 9223372036854775807 abc 9223372036854775807 ok}
 
+# Regression test for #6321: sortkey-only OP_Column must initialize nHdrParsed
+# and reset stale nHdrParsed across row moves so OP_IsType (used by PRAGMA
+# integrity_check on STRICT tables) never reads a previous row's aType[].
+do_execsql_test 2.0 {
+  CREATE TABLE st_pk(
+    a INT,
+    b TEXT,
+    c REAL,
+    PRIMARY KEY(a, b, c)
+  ) STRICT;
+  INSERT INTO st_pk VALUES
+    (1, 'one', 1.5),
+    (2, 'two', 2.5),
+    (3, 'three', 3.5);
+  PRAGMA integrity_check;
+} {ok}
+
+do_execsql_test 2.1 {
+  CREATE TABLE st_any(
+    a INT,
+    b ANY,
+    c ANY,
+    PRIMARY KEY(a, b, c)
+  ) STRICT;
+  INSERT INTO st_any VALUES
+    (1, 'text', 100),
+    (2, 42, 'str'),
+    (3, 3.5, X'AABB');
+  SELECT a, typeof(b), typeof(c) FROM st_any ORDER BY a;
+  PRAGMA integrity_check;
+} {1 text integer 2 integer text 3 real blob ok}
+
 finish_test

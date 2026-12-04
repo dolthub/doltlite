@@ -62,6 +62,34 @@ static int vdbeDoltliteSeqNameIsAutoinc(sqlite3 *db, int iDb, const char *zName)
   pTab = sqlite3FindTable(db, zName, db->aDb[iDb].zDbSName);
   return pTab!=0 && (pTab->tabFlags & TF_Autoincrement)!=0;
 }
+/* Return a NUL-terminated UTF-8 string view of a MEM_Str cell. Fast-paths
+** cells that are already NUL-terminated UTF-8; otherwise converts a temporary
+** Mem copy (caller releases pTmp via sqlite3VdbeMemRelease). On error pTmp
+** is released and the error code (e.g. SQLITE_NOMEM) is returned. */
+static int vdbeDoltliteSeqNameUtf8(
+  sqlite3 *db,
+  const Mem *pName,
+  Mem *pTmp,
+  const char **pzOut
+){
+  int rc;
+  *pzOut = 0;
+  sqlite3VdbeMemInit(pTmp, db, MEM_Null);
+  if( (pName->flags & MEM_Str)==0 || pName->z==0 ) return SQLITE_OK;
+  if( pName->enc==SQLITE_UTF8 && (pName->flags & MEM_Term)!=0 ){
+    *pzOut = pName->z;
+    return SQLITE_OK;
+  }
+  rc = sqlite3VdbeMemCopy(pTmp, pName);
+  if( rc==SQLITE_OK ) rc = sqlite3VdbeChangeEncoding(pTmp, SQLITE_UTF8);
+  if( rc==SQLITE_OK ) rc = sqlite3VdbeMemNulTerminate(pTmp);
+  if( rc!=SQLITE_OK ){
+    sqlite3VdbeMemRelease(pTmp);
+    return rc;
+  }
+  *pzOut = pTmp->z;
+  return SQLITE_OK;
+}
 #endif
 /*
 ** High-resolution hardware timer used for debugging and testing only.
@@ -378,6 +406,9 @@ static VdbeCursor *allocateCursor(
   pCx->eCurType = eCurType;
   pCx->nField = nField;
   pCx->aOffset = &pCx->aType[nField];
+#ifdef DOLTLITE_PROLLY
+  pCx->nHdrParsed = 0;
+#endif
   if( eCurType==CURTYPE_BTREE ){
     assert( ROUND8(SZ_VDBECURSOR(nField))==SZ_VDBECURSOR(nField) );
     pCx->uc.pCursor = (BtCursor*)&pMem->z[SZ_VDBECURSOR(nField)];
@@ -3256,17 +3287,25 @@ op_column_restart:
       assert( pCrsr );
       assert( sqlite3BtreeCursorIsValid(pCrsr) );
 #ifdef DOLTLITE_PROLLY
-      {
+      if( (pOp->p5 & OPFLAG_NO_SORTKEY)==0 ){
         /* An index entry whose record is its sortkey yields the column
-        ** without reconstructing the record. pC->aRow stays unset, so
-        ** every column of this row takes this path. OP_IsType reads
-        ** aType[] through nHdrParsed, and cursor slots are reused without
-        ** clearing either, so the walk publishes the classes it saw. */
+        ** without reconstructing the record. pC->cacheStatus is set to the
+        ** even sentinel (p->cacheCtr+1) -- never equal to the odd p->cacheCtr
+        ** so every column of this row still takes this path, yet invalidated
+        ** automatically when any cursor move sets cacheStatus=CACHE_STALE or
+        ** advances p->cacheCtr, preventing OP_IsType from seeing stale
+        ** nHdrParsed / aType[] across row moves. */
         SortKeyField skf;
         int rcSk = sqlite3BtreeProllySortKeyField(pCrsr, (int)p2, &skf,
                                                   pC->aType);
         if( rcSk==SQLITE_OK ){
-          if( pC->nHdrParsed<=p2 ) pC->nHdrParsed = (u16)(p2+1);
+          u32 skCache = p->cacheCtr + 1;
+          if( skCache!=CACHE_STALE && pC->cacheStatus==skCache ){
+            if( pC->nHdrParsed<=p2 ) pC->nHdrParsed = (u16)(p2+1);
+          }else{
+            pC->nHdrParsed = (u16)(p2+1);
+            pC->cacheStatus = skCache;
+          }
           pDest = &aMem[pOp->p3];
           memAboutToChange(p, pDest);
           if( VdbeMemDynamic(pDest) ){
@@ -4263,6 +4302,7 @@ case OP_CountRange: {    /* out2 */
 case OP_DoltliteSeqMax: {
   Mem *pCtr;
   Mem *pName;
+  Mem tmpName;
   ChunkStore *pCs;
   const char *zName;
   i64 globalSeq;
@@ -4271,13 +4311,19 @@ case OP_DoltliteSeqMax: {
   if( (pName->flags & MEM_Str)==0 ) break;
   pCs = vdbeDoltliteSeqStore(db, pOp->p3);
   if( !pCs ) break;
-  zName = (const char*)pName->z;
-  if( !zName ) break;
-  globalSeq = chunkStoreGetSequenceValue(pCs, zName);
-  if( (pCtr->flags & MEM_Int)==0 || globalSeq > pCtr->u.i ){
-    pCtr->flags = MEM_Int;
-    pCtr->u.i = globalSeq;
+  rc = vdbeDoltliteSeqNameUtf8(db, pName, &tmpName, &zName);
+  if( rc ){
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
   }
+  if( zName ){
+    globalSeq = chunkStoreGetSequenceValue(pCs, zName);
+    if( (pCtr->flags & MEM_Int)==0 || globalSeq > pCtr->u.i ){
+      memAboutToChange(p, pCtr);
+      sqlite3VdbeMemSetInt64(pCtr, globalSeq);
+    }
+  }
+  sqlite3VdbeMemRelease(&tmpName);
   break;
 }
 
@@ -4291,6 +4337,7 @@ case OP_DoltliteSeqMax: {
 case OP_DoltliteSeqBump: {
   Mem *pCtr;
   Mem *pName;
+  Mem tmpName;
   ChunkStore *pCs;
   const char *zName;
   pCtr  = &aMem[pOp->p1];
@@ -4299,9 +4346,15 @@ case OP_DoltliteSeqBump: {
   if( (pName->flags & MEM_Str)==0 ) break;
   pCs = vdbeDoltliteSeqStore(db, pOp->p3);
   if( !pCs ) break;
-  zName = (const char*)pName->z;
-  if( !zName ) break;
-  rc = chunkStoreBumpSequence(pCs, zName, pCtr->u.i);
+  rc = vdbeDoltliteSeqNameUtf8(db, pName, &tmpName, &zName);
+  if( rc ){
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
+  }
+  if( zName ){
+    rc = chunkStoreBumpSequence(pCs, zName, pCtr->u.i);
+  }
+  sqlite3VdbeMemRelease(&tmpName);
   if( rc ) goto abort_due_to_error;
   break;
 }
@@ -4318,6 +4371,7 @@ case OP_DoltliteSeqBump: {
 case OP_DoltliteSeqSet: {
   Mem *pCtr;
   Mem *pName;
+  Mem tmpName;
   ChunkStore *pCs;
   const char *zName;
   pCtr  = &aMem[pOp->p1];
@@ -4325,15 +4379,20 @@ case OP_DoltliteSeqSet: {
   if( (pName->flags & MEM_Str)==0 ) break;
   pCs = vdbeDoltliteSeqStore(db, pOp->p3);
   if( !pCs ) break;
-  zName = (const char*)pName->z;
-  if( !zName ) break;
-  if( !vdbeDoltliteSeqNameIsAutoinc(db, pOp->p3, zName) ) break;
-  if( (pCtr->flags & MEM_Int)==0 ){
-    chunkStoreDropSequence(pCs, zName);
-  }else{
-    rc = chunkStoreSetSequence(pCs, zName, pCtr->u.i);
-    if( rc ) goto abort_due_to_error;
+  rc = vdbeDoltliteSeqNameUtf8(db, pName, &tmpName, &zName);
+  if( rc ){
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
   }
+  if( zName && vdbeDoltliteSeqNameIsAutoinc(db, pOp->p3, zName) ){
+    if( (pCtr->flags & MEM_Int)==0 ){
+      chunkStoreDropSequence(pCs, zName);
+    }else{
+      rc = chunkStoreSetSequence(pCs, zName, pCtr->u.i);
+    }
+  }
+  sqlite3VdbeMemRelease(&tmpName);
+  if( rc ) goto abort_due_to_error;
   break;
 }
 
@@ -4349,17 +4408,22 @@ case OP_DoltliteSeqSet: {
 */
 case OP_DoltliteSeqDrop: {
   Mem *pName;
+  Mem tmpName;
   ChunkStore *pCs;
+  const char *zName;
   pName = &aMem[pOp->p1];
   if( (pName->flags & MEM_Str)==0 ) break;
   pCs = vdbeDoltliteSeqStore(db, pOp->p3);
   if( !pCs ) break;
-  if( !pName->z ) break;
-  if( pOp->p2
-   && !vdbeDoltliteSeqNameIsAutoinc(db, pOp->p3, (const char*)pName->z) ){
-    break;
+  rc = vdbeDoltliteSeqNameUtf8(db, pName, &tmpName, &zName);
+  if( rc ){
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
   }
-  chunkStoreDropSequence(pCs, (const char*)pName->z);
+  if( zName && (!pOp->p2 || vdbeDoltliteSeqNameIsAutoinc(db, pOp->p3, zName)) ){
+    chunkStoreDropSequence(pCs, zName);
+  }
+  sqlite3VdbeMemRelease(&tmpName);
   break;
 }
 
@@ -4373,15 +4437,33 @@ case OP_DoltliteSeqDrop: {
 case OP_DoltliteSeqRename: {
   Mem *pOld;
   Mem *pNew;
+  Mem tmpOld;
+  Mem tmpNew;
   ChunkStore *pCs;
+  const char *zOld;
+  const char *zNew;
   pOld = &aMem[pOp->p1];
   pNew = &aMem[pOp->p2];
   if( (pOld->flags & MEM_Str)==0 ) break;
   if( (pNew->flags & MEM_Str)==0 ) break;
   pCs = vdbeDoltliteSeqStore(db, pOp->p3);
   if( !pCs ) break;
-  if( !pOld->z || !pNew->z ) break;
-  rc = chunkStoreRenameSequence(pCs, (const char*)pOld->z, (const char*)pNew->z);
+  rc = vdbeDoltliteSeqNameUtf8(db, pOld, &tmpOld, &zOld);
+  if( rc ){
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
+  }
+  rc = vdbeDoltliteSeqNameUtf8(db, pNew, &tmpNew, &zNew);
+  if( rc ){
+    sqlite3VdbeMemRelease(&tmpOld);
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
+  }
+  if( zOld && zNew ){
+    rc = chunkStoreRenameSequence(pCs, zOld, zNew);
+  }
+  sqlite3VdbeMemRelease(&tmpNew);
+  sqlite3VdbeMemRelease(&tmpOld);
   if( rc ) goto abort_due_to_error;
   break;
 }
@@ -4687,17 +4769,7 @@ case OP_AutoCommit: {
   assert( p->bIsReader );
 
 #ifdef DOLTLITE_PROLLY
-  /* A version-control command that committed the caller's transaction
-  ** opened the next one, as Dolt does; BEGIN commits it, as in MySQL. */
   if( db->autoCommit ) db->bVcReopenedTxn = 0;
-  if( !desiredAutoCommit && !db->autoCommit && db->bVcReopenedTxn ){
-    db->bVcReopenedTxn = 0;
-    rc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
-    if( rc!=SQLITE_OK ){
-      sqlite3VdbeError(p, "%s", sqlite3_errmsg(db));
-      goto abort_due_to_error;
-    }
-  }
 #endif
   if( desiredAutoCommit!=db->autoCommit ){
 #ifdef DOLTLITE_PROLLY
@@ -6502,13 +6574,13 @@ case OP_NewRowid: {           /* out2 */
       assert( (pMem->flags & MEM_Int)!=0 );  /* mem(P3) holds an integer */
 #ifdef DOLTLITE_PROLLY
       if( pOp->p5 ){
-        /* The branch-shared counter does not rewind. Once it has reached
-        ** the maximum positive rowid, pick a free id instead of failing. */
-        if( pMem->u.i>=MAX_ROWID ){
+        /* The branch-shared counter does not rewind. Once it or the table
+        ** has reached the maximum positive rowid, pick a free id instead of
+        ** failing or colliding with an existing row. */
+        if( pMem->u.i>=MAX_ROWID || pC->useRandomRowid ){
           pC->useRandomRowid = 1;
         }else{
-          if( pC->useRandomRowid || v<pMem->u.i+1 ){
-            pC->useRandomRowid = 0;
+          if( v<pMem->u.i+1 ){
             v = pMem->u.i + 1;
           }
           pMem->u.i = v;
@@ -7073,6 +7145,8 @@ case OP_Rowid: {                 /* out2, ncycle */
       break;
     }
     v = sqlite3BtreeSqlRowid(pC->uc.pCursor);
+    rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
+    if( rc ) goto abort_due_to_error;
 #endif
   }else if( pC->deferredMoveto ){
     v = pC->movetoTarget;
@@ -7097,6 +7171,8 @@ case OP_Rowid: {                 /* out2, ncycle */
     }
 #ifdef DOLTLITE_PROLLY
     v = sqlite3BtreeSqlRowid(pC->uc.pCursor);
+    rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
+    if( rc ) goto abort_due_to_error;
 #else
     v = sqlite3BtreeIntegerKey(pC->uc.pCursor);
 #endif
@@ -7531,6 +7607,11 @@ case OP_IdxInsert: {        /* in2 */
   assert( !isSorter(pC) );
   pIn2 = &aMem[pOp->p2];
   assert( (pIn2->flags & MEM_Blob) || (pOp->p5 & OPFLAG_PREFORMAT) );
+#ifdef DOLTLITE_PROLLY
+  if( pOp->p4type==P4_TABLE && HAS_UPDATE_HOOK(db) ){
+    if( p->expired==1 ) goto abort_due_to_expired;
+  }
+#endif
   if( pOp->p5 & OPFLAG_NCHANGE ) p->nChange++;
   assert( pC->eCurType==CURTYPE_BTREE );
   assert( pC->isTable==0 );
@@ -10305,6 +10386,31 @@ case OP_Init: {          /* jump0 */
   }
   pOp->p1++;
   p->aCounter[SQLITE_STMTSTATUS_RUN]++;
+#ifdef DOLTLITE_PROLLY
+  /* A version-control command that committed the caller's transaction
+  ** opened the next one, as Dolt does; BEGIN (including IMMEDIATE/EXCLUSIVE)
+  ** commits it before acquiring locks, as in MySQL. */
+  if( p->isBeginTxn && pOp->opcode==OP_Init ){
+    if( db->autoCommit ) db->bVcReopenedTxn = 0;
+    if( !db->autoCommit && db->bVcReopenedTxn ){
+      int wasWrite = (p->readOnly==0);
+      if( wasWrite ){
+        p->readOnly = 1;
+        db->nVdbeWrite--;
+      }
+      rc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
+      if( wasWrite ){
+        p->readOnly = 0;
+        db->nVdbeWrite++;
+      }
+      if( rc!=SQLITE_OK ){
+        sqlite3VdbeError(p, "%s", sqlite3_errmsg(db));
+        goto abort_due_to_error;
+      }
+      db->bVcReopenedTxn = 0;
+    }
+  }
+#endif
   goto jump_to_p2;
 }
 

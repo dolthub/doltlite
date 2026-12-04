@@ -928,6 +928,9 @@ static void resolveP2Values(Vdbe *p, int *pMaxVtabArgs){
           /* no break */ deliberate_fall_through
         }
         case OP_AutoCommit:
+#ifdef DOLTLITE_PROLLY
+          if( pOp->opcode==OP_AutoCommit && pOp->p1==0 ) p->isBeginTxn = 1;
+#endif
         case OP_Savepoint: {
           p->bIsReader = 1;
           break;
@@ -4124,6 +4127,7 @@ static int vdbeFinishPkMovetoDecoded(
   u32 j;
 
   nPayload = sqlite3BtreePayloadSize(pIdx->uc.pCursor);
+  if( nPayload==0 ) return SQLITE_CORRUPT_BKPT;
   sqlite3VdbeMemInit(&m, db, 0);
   rc = sqlite3VdbeMemFromBtreeZeroOffset(pIdx->uc.pCursor, nPayload, &m);
   /* The seek can flush the pending map this payload points into. */
@@ -4149,7 +4153,7 @@ static int vdbeFinishPkMovetoDecoded(
   pPk->default_rc = 0;
   pPk->eqSeen = 0;
   for(j=0; j<aMap[0]; j++){
-    if( aMap[j+1]>=pIdxInfo->nAllField ){
+    if( aMap[j+1]>=pIdxRec->nField ){
       rc = SQLITE_CORRUPT_BKPT;
       break;
     }
