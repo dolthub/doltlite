@@ -2332,6 +2332,10 @@ int doltliteMergeAutocommitTxnEnd(sqlite3 *db, int bBegan, int rc);
 
 const char *doltliteGetAuthorName(sqlite3 *db);
 int doltliteSetAuthorName(sqlite3 *db, const char *zName);
+const char *doltliteGetSigningKey(sqlite3 *db);
+int doltliteSetSigningKey(sqlite3 *db, const char *zKey);
+void doltliteSetSignNext(sqlite3 *db, int bSign);
+char *doltliteTakeSignError(sqlite3 *db);
 const char *doltliteGetAuthorEmail(sqlite3 *db);
 int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail);
 

@@ -49,8 +49,10 @@ static void doltliteConfigFunc(sqlite3_context *context, int argc, sqlite3_value
       sqlite3_result_text(context, doltliteGetAuthorName(db), -1, SQLITE_TRANSIENT);
     }else if( strcmp(zKey, "user.email")==0 ){
       sqlite3_result_text(context, doltliteGetAuthorEmail(db), -1, SQLITE_TRANSIENT);
+    }else if( strcmp(zKey, "user.signingkey")==0 ){
+      sqlite3_result_text(context, doltliteGetSigningKey(db), -1, SQLITE_TRANSIENT);
     }else{
-      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email)", -1);
+      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email, user.signingkey)", -1);
     }
   }else{
 
@@ -65,8 +67,10 @@ static void doltliteConfigFunc(sqlite3_context *context, int argc, sqlite3_value
       rc = doltliteSetAuthorName(db, zVal);
     }else if( strcmp(zKey, "user.email")==0 ){
       rc = doltliteSetAuthorEmail(db, zVal);
+    }else if( strcmp(zKey, "user.signingkey")==0 ){
+      rc = doltliteSetSigningKey(db, zVal);
     }else{
-      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email)", -1);
+      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email, user.signingkey)", -1);
       return;
     }
     if( rc==SQLITE_OK ) sqlite3_result_int(context, 0);

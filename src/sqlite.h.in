@@ -11305,6 +11305,27 @@ SQLITE_API int SQLITE_APICALL doltlite_set_chunk_source(
 );
 
 /*
+** CAPI3REF: Sign DoltLite commits
+**
+** Register the function that signs a commit when dolt_commit is given -S.
+** DoltLite never runs a signing program itself. xSign receives the configured
+** user.signingkey (an empty string when unset) and the bytes to sign, and
+** returns a detached signature in memory from sqlite3_malloc(). On failure it
+** returns non-zero and may set *pzErr to a message from sqlite3_malloc(); the
+** commit is then not created. A NULL xSign removes the signer.
+**
+** A NULL db sets the default for every connection that has no signer of its
+** own. Set it once at start-up, before other threads use DoltLite.
+*/
+SQLITE_API int SQLITE_APICALL doltlite_commit_signer(
+  sqlite3 *db,
+  int (*xSign)(void *pArg, const char *zKeyId,
+               const unsigned char *pPayload, int nPayload,
+               unsigned char **ppSignature, int *pnSignature, char **pzErr),
+  void *pArg
+);
+
+/*
 ** CAPI3REF: Initialize a lazy DoltLite database
 **
 ** Install a serialized DoltLite refs blob as the refs state of the main
