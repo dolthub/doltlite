@@ -9,25 +9,6 @@
 
 #include <string.h>
 
-static int tableExists(sqlite3 *db, const char *zName){
-  sqlite3_stmt *pStmt = 0;
-  char *zSql;
-  int found = 0;
-  int rc;
-
-  zSql = sqlite3_mprintf(
-      "SELECT 1 FROM main.sqlite_master "
-      "WHERE type='table' AND name=%Q COLLATE NOCASE",
-      zName);
-  if( !zSql ) return -1;
-  rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
-  sqlite3_free(zSql);
-  if( rc!=SQLITE_OK ) return -1;
-  if( sqlite3_step(pStmt)==SQLITE_ROW ) found = 1;
-  sqlite3_finalize(pStmt);
-  return found;
-}
-
 static int listHasName(char *const *az, int n, const char *zName){
   int i;
   if( !zName ) return 0;
@@ -170,8 +151,8 @@ static int collectChangedTables(
   doltliteFreeCatalog(aAnc, nAnc);
   doltliteFreeCatalog(aCur, nCur);
   if( rc!=SQLITE_OK ){
-    doltliteFreeNameList(az, n);
-    doltliteFreeNameList(azDrop, nDrop);
+    doltliteFreeStringArray(az, n);
+    doltliteFreeStringArray(azDrop, nDrop);
     return rc;
   }
   *pazOut = az;
@@ -383,9 +364,9 @@ static void doltVerifyConstraintsFunc(
   if( rc!=SQLITE_OK ) goto cleanup;
   for(i=0; i<args.nPositional; i++){
     const char *zArg = args.azPositional[i];
-    int exists;
-    exists = tableExists(db, zArg);
-    if( exists<0 ){
+    int exists = 0;
+    rc = doltliteMergeMainTableExists(db, zArg, &exists);
+    if( rc!=SQLITE_OK ){
       sqlite3_result_error_nomem(context);
       goto cleanup;
     }
@@ -461,7 +442,7 @@ static void doltVerifyConstraintsFunc(
           int nNew = nInterAlloc ? nInterAlloc*2 : 4;
           char **azNew = sqlite3_realloc(azInter, nNew * (int)sizeof(char*));
           if( !azNew ){
-            doltliteFreeNameList(azInter, nInter);
+            doltliteFreeStringArray(azInter, nInter);
             sqlite3_result_error_nomem(context);
             goto cleanup;
           }
@@ -470,13 +451,13 @@ static void doltVerifyConstraintsFunc(
         }
         azInter[nInter] = sqlite3_mprintf("%s", azArgTables[i]);
         if( !azInter[nInter] ){
-          doltliteFreeNameList(azInter, nInter);
+          doltliteFreeStringArray(azInter, nInter);
           sqlite3_result_error_nomem(context);
           goto cleanup;
         }
         nInter++;
       }
-      doltliteFreeNameList(azChanged, nChanged);
+      doltliteFreeStringArray(azChanged, nChanged);
       azChanged = azInter;
       nChanged = nInter;
     }
@@ -550,8 +531,8 @@ detection_done:
 
 cleanup:
   sqlite3_free(zDetectErr);
-  doltliteFreeNameList(azChanged, nChanged);
-  doltliteFreeNameList(azDropped, nDropped);
+  doltliteFreeStringArray(azChanged, nChanged);
+  doltliteFreeStringArray(azDropped, nDropped);
   sqlite3_free((void*)azArgTables);
   doltliteCmdArgsClear(&args);
 }

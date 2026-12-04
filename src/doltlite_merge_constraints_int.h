@@ -99,6 +99,24 @@ int fetchRowByPkFromTable(
   const u8 *pPkRec, int nPkRec, int nPkField,
   u8 **ppKey, int *pnKey, u8 **ppVal, int *pnVal
 );
+int fetchMergeConstraintRow(
+  sqlite3 *db, const char *zTable, int hasRowid, const MergePkInfo *pPk,
+  sqlite3_stmt *pStmt, i64 *pIntKey,
+  u8 **ppKey, int *pnKey, u8 **ppVal, int *pnVal
+);
+int checkMergeConstraintRowPreExisting(
+  sqlite3 *db, struct TableEntry *aAnc, int nAnc, const char *zTable,
+  int hasRowid, i64 intKey, const u8 *pKey, int nKey,
+  const u8 *pVal, int nVal, int *pPreExisting
+);
+int loadMergeTableColumnFlags(
+  sqlite3 *db, const char *zTable, int bStrict,
+  char ***pazCols, char ***pazExtra, int *pnCols
+);
+int doltliteDetectMergeColumnFlagViolations(
+  sqlite3 *db, const ProllyHash *pAncCatHash, char **pzErrMsg,
+  int *pnFound, const char **azTables, int nTables, int bStrict
+);
 typedef struct MergeChangedRows MergeChangedRows;
 struct MergeChangedRows {
   int bUsable;

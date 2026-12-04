@@ -1175,37 +1175,6 @@ static int mergeRestoreKeptText(sqlite3 *db, SchemaMergeAction *pAct){
   return rc;
 }
 
-static int mergeNextTok(const char **pp, int *pType){
-  int n;
-  while( (n = sqlite3GetToken((const u8*)*pp, pType))>0
-      && (*pType==TK_SPACE || *pType==TK_COMMENT) ){
-    *pp += n;
-  }
-  return n;
-}
-
-static char *mergeQualifyCreateIndexMain(const char *zSql){
-  const char *p = zSql, *q;
-  int tt = 0, n = mergeNextTok(&p, &tt);
-  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
-  p += n; n = mergeNextTok(&p, &tt);
-  if( tt==TK_UNIQUE ){ p += n; n = mergeNextTok(&p, &tt); }
-  if( tt!=TK_INDEX ) return sqlite3_mprintf("%s", zSql);
-  p += n; n = mergeNextTok(&p, &tt);
-  if( tt==TK_IF ){
-    p += n; n = mergeNextTok(&p, &tt);
-    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
-    p += n; n = mergeNextTok(&p, &tt);
-    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
-    p += n; n = mergeNextTok(&p, &tt);
-  }
-  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
-  q = p + n;
-  mergeNextTok(&q, &tt);
-  if( tt==TK_DOT ) return sqlite3_mprintf("%s", zSql);
-  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
-}
-
 static int mergeApplySchemaActionsInTxn(
   sqlite3 *db, const ProllyHash *pAncCatHash, const ProllyHash *pTheirCatHash,
   SchemaMergeAction *aSchemaActions, int nSchemaActions,
@@ -1292,8 +1261,8 @@ static int mergeApplySchemaActionsInTxn(
     int sj;
     for(sj=0; rc==SQLITE_OK && sj<aSchemaActions[si].nCreateIndexes; sj++){
       int bWasSet = (db->mDbFlags & DBFLAG_MergeIndexNoUnique)!=0;
-      char *zCreate = mergeQualifyCreateIndexMain(
-          aSchemaActions[si].azCreateIndexes[sj]);
+      char *zCreate = doltliteQualifyCreateObjectMain(
+          aSchemaActions[si].azCreateIndexes[sj], TK_INDEX);
       if( !zCreate ) return SQLITE_NOMEM;
       db->mDbFlags |= DBFLAG_MergeIndexNoUnique;
       rc = doltliteExecStoredSqlErr(db, zCreate, &zErr);
@@ -1497,7 +1466,7 @@ static int mergeRefInstallMergedCatalog(
     rc = doltliteReindexNamedIndexes(db, *pazReindex, *pnReindex,
                                      nMergeConflicts>0);
   }
-  doltliteFreeNameList(*pazReindex, *pnReindex);
+  doltliteFreeStringArray(*pazReindex, *pnReindex);
   *pazReindex = 0; *pnReindex = 0;
   if( rc!=SQLITE_OK ) goto install_sql_done;
 
@@ -1506,7 +1475,7 @@ static int mergeRefInstallMergedCatalog(
   if( *pnRebuildVtabs>0 ){
     rc = doltliteRebuildVirtualTables(db, *pazRebuildVtabs, *pnRebuildVtabs);
   }
-  doltliteFreeNameList(*pazRebuildVtabs, *pnRebuildVtabs);
+  doltliteFreeStringArray(*pazRebuildVtabs, *pnRebuildVtabs);
   *pazRebuildVtabs = 0; *pnRebuildVtabs = 0;
   if( rc!=SQLITE_OK ) goto install_sql_done;
 
@@ -1527,9 +1496,9 @@ static int mergeRefInstallMergedCatalog(
 install_sql_done:
   rc = doltliteMergeAutocommitTxnEnd(db, bBegan, rc);
   if( rc!=SQLITE_OK ){
-    doltliteFreeNameList(*pazReindex, *pnReindex);
+    doltliteFreeStringArray(*pazReindex, *pnReindex);
     *pazReindex = 0; *pnReindex = 0;
-    doltliteFreeNameList(*pazRebuildVtabs, *pnRebuildVtabs);
+    doltliteFreeStringArray(*pazRebuildVtabs, *pnRebuildVtabs);
     *pazRebuildVtabs = 0; *pnRebuildVtabs = 0;
     return rc;
   }
@@ -1777,8 +1746,8 @@ static int mergeRefFoldVirtualBase(
 done:
   doltliteVirtualBaseCellsFree(vb.pCheck);
   freeSchemaMergeActions(aActions, nActions);
-  doltliteFreeNameList(azReindex, nReindex);
-  doltliteFreeNameList(azRebuild, nRebuild);
+  doltliteFreeStringArray(azReindex, nReindex);
+  doltliteFreeStringArray(azRebuild, nRebuild);
   if( bSaved ){
     restoreRc = doltliteRestoreTxnState(db, &saved);
     doltliteTxnStateClear(&saved);
@@ -1859,6 +1828,85 @@ done:
   return rc;
 }
 
+int doltliteMergeRejectActiveOpState(
+  sqlite3_context *ctx,
+  const char *zVerb,
+  int bRebaseStyleMessages
+){
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  u8 isMerging = 0;
+  u8 isRebasing = 0;
+  const char *zFmt = 0;
+
+  doltliteGetSessionMergeState(db, &isMerging, 0, 0);
+  doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
+  if( bRebaseStyleMessages ){
+    const char *zMsg = 0;
+    if( isRebasing ){
+      zMsg = "rebase already in progress; use --continue or --abort";
+    }else if( isMerging || doltliteSessionHasUnresolvedConflicts(db) ){
+      zMsg = "unable to start rebase while a merge is in progress; "
+             "abort the current merge before proceeding";
+    }else if( doltliteSessionHasConstraintViolations(db) ){
+      zMsg = "cannot rebase with unresolved constraint violations";
+    }else if( doltliteSessionHasPendingReplayCommit(db) ){
+      u8 replayKind = 0;
+      doltliteGetSessionReplayState(db, &replayKind, 0, 0, 0, 0);
+      zMsg = replayKind==DOLTLITE_REPLAY_REVERT
+          ? "unable to start rebase while a revert is in progress; "
+            "continue or abort the current revert before proceeding"
+          : "unable to start rebase while a cherry-pick is in progress; "
+            "continue or abort the current cherry-pick before proceeding";
+    }
+    if( zMsg ){
+      sqlite3_result_error(ctx, zMsg, -1);
+      return 1;
+    }
+    return 0;
+  }
+
+  if( doltliteSessionHasConstraintViolations(db) ){
+    zFmt = "cannot %s with unresolved constraint violations";
+  }else if( doltliteSessionHasPendingReplayCommit(db) ){
+    sqlite3_result_error(ctx, "a replay is already in progress", -1);
+    return 1;
+  }else if( doltliteSessionHasUnresolvedConflicts(db) ){
+    zFmt = "cannot %s with unresolved conflicts";
+  }else if( isMerging ){
+    zFmt = "cannot %s while a merge is in progress";
+  }else if( isRebasing ){
+    zFmt = "cannot %s while a rebase is in progress";
+  }
+  if( zFmt ){
+    char *zErr = sqlite3_mprintf(zFmt, zVerb);
+    if( zErr ){ sqlite3_result_error(ctx, zErr, -1); sqlite3_free(zErr); }
+    else sqlite3_result_error_nomem(ctx);
+    return 1;
+  }
+  return 0;
+}
+
+int doltliteMergeRejectLifecycleArgs(
+  sqlite3_context *ctx,
+  int isAbort,
+  int isContinue,
+  int hasOtherArgs,
+  const char *zOtherErr
+){
+  if( isAbort && isContinue ){
+    sqlite3_result_error(ctx,
+        "--continue and --abort are mutually exclusive", -1);
+    return 1;
+  }
+  if( (isAbort || isContinue) && hasOtherArgs ){
+    sqlite3_result_error(ctx, zOtherErr ? zOtherErr : (isAbort
+        ? "--abort does not take other arguments"
+        : "--continue does not take other arguments"), -1);
+    return 1;
+  }
+  return 0;
+}
+
 int doltliteMergeRef(
   sqlite3 *db, sqlite3_context *context, const char *zBranch,
   const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
@@ -1876,7 +1924,6 @@ int doltliteMergeRef(
   char **azReindex = 0, **azRebuildVtabs = 0;
   const char *zFail = 0;
   char *zOwnedErr = 0;
-  u8 activeMerge = 0, isRebasing = 0;
   int nLocal = 0, nMergeConflicts = 0, nBases = 0, dirty = 0, rc;
   int bHaveSaved = 0, bPeerBusy = 0, bRestoreOnFail = 0, isMerging = !squash;
   int nSchemaActions = 0, nReindex = 0, nRebuildVtabs = 0, nViolations = 0;
@@ -1903,22 +1950,14 @@ int doltliteMergeRef(
   if( rc!=SQLITE_OK ) return mergeRefAbortAfterWriteTxn(db, context, 0, rc);
 
   doltliteGetSessionHead(db, &ourHead);
-  doltliteGetSessionMergeState(db, &activeMerge, 0, 0);
-  doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
   if( prollyHashIsEmpty(&ourHead) ){
-    zFail = "no commits on current branch";
-  }else if( doltliteSessionHasConstraintViolations(db) ){
-    zFail = "cannot merge with unresolved constraint violations";
-  }else if( doltliteSessionHasPendingReplayCommit(db) ){
-    zFail = "a replay is already in progress";
-  }else if( doltliteSessionHasUnresolvedConflicts(db) ){
-    zFail = "cannot merge with unresolved conflicts";
-  }else if( activeMerge ){
-    zFail = "cannot merge while a merge is in progress";
-  }else if( isRebasing ){
-    zFail = "cannot merge while a rebase is in progress";
+    return mergeRefAbortAfterWriteTxn(db, context,
+        "no commits on current branch", rc);
   }
-  if( zFail ) return mergeRefAbortAfterWriteTxn(db, context, zFail, rc);
+  if( doltliteMergeRejectActiveOpState(context, "merge", 0) ){
+    doltliteFinishAutocommitWrite(db);
+    return SQLITE_ERROR;
+  }
 
   rc = doltliteResolveRef(db, zBranch, &theirHead);
   if( rc!=SQLITE_OK || prollyHashIsEmpty(&theirHead) ){
@@ -2197,8 +2236,8 @@ merge_fail:
   doltliteVirtualBaseCellsFree(vb.pCheck);
   doltliteFreeCatalog(aLocal, nLocal);
   freeSchemaMergeActions(aSchemaActions, nSchemaActions);
-  doltliteFreeNameList(azReindex, nReindex);
-  doltliteFreeNameList(azRebuildVtabs, nRebuildVtabs);
+  doltliteFreeStringArray(azReindex, nReindex);
+  doltliteFreeStringArray(azRebuildVtabs, nRebuildVtabs);
   doltliteCommitClear(&ourCommit);
   doltliteCommitClear(&theirCommit);
   if( bHaveSaved ){

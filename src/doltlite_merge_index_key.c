@@ -224,7 +224,7 @@ int doltlitePrepareIndexExpr(
   sqlite3DbFree(db, sParse.zErrMsg);
   sqlite3ParseObjectReset(&sParse);
   if( rc!=SQLITE_DONE ){
-    sqlite3_finalize((sqlite3_stmt*)v);
+    sqlite3VdbeFinalize(v);
     return rc;
   }
   *ppStmt = (sqlite3_stmt*)v;
@@ -350,28 +350,72 @@ int doltliteBindColumnDefault(
   return rc;
 }
 
-static int bindIndexExprRow(
+/* DoltliteColInfo omits VIRTUAL columns, so aColToRec[i] is not declared
+** column i. Match the stored column by name. */
+static int partialNamedField(const DoltliteColInfo *pCols, const char *zName){
+  int j;
+  if( !pCols || !pCols->azName || !zName ) return -1;
+  for(j=0; j<pCols->nCol; j++){
+    if( pCols->azName[j] && sqlite3_stricmp(pCols->azName[j], zName)==0 ){
+      return pCols->aColToRec ? pCols->aColToRec[j] : j;
+    }
+  }
+  return -1;
+}
+
+static int partialStoredSlot(
+  const Table *pTab,
+  const DoltliteColInfo *pCols,
+  int iCol
+){
+  int j, nBefore = 0;
+  int iField = partialNamedField(pCols, pTab->aCol[iCol].zCnName);
+  if( iField>=0 ) return iField;
+  if( pCols->bHasRowid ){
+    for(j=0; j<iCol; j++){
+      if( !doltliteColumnIsVirtual(pTab, j) ) nBefore++;
+    }
+    return nBefore;
+  }
+  for(j=0; j<iCol; j++){
+    if( doltliteColumnIsVirtual(pTab, j) ) continue;
+    if( pTab->aCol[j].colFlags & COLFLAG_PRIMKEY ) continue;
+    nBefore++;
+  }
+  return pCols->nPk + nBefore;
+}
+
+int doltliteBindRecordToExprStmt(
   sqlite3 *db,
   sqlite3_stmt *pStmt,
   Table *pTab,
   const u8 *pRec, int nRec,
-  int iPKey, i64 intKey
+  const DoltliteRecordInfo *pInfo,
+  const DoltliteColInfo *pCols,
+  int iPKey,
+  int bBindRowid,
+  i64 intKey
 ){
-  DoltliteRecordInfo info = {0};
+  DoltliteRecordInfo localInfo = {0};
+  const DoltliteRecordInfo *pUse = pInfo;
   int i, iParam, rc = SQLITE_OK;
-  doltliteParseRecord(pRec, nRec, &info);
+
+  if( !pUse ){
+    doltliteParseRecord(pRec, nRec, &localInfo);
+    pUse = &localInfo;
+  }
   for(i=0, iParam=1; i<pTab->nCol && rc==SQLITE_OK; i++){
     int iField;
     DoltliteSerialValue v;
     if( doltliteColumnIsVirtual(pTab, i) ) continue;
-    if( i==iPKey ){
-      rc = sqlite3_bind_int64(pStmt, iParam, intKey);
-      iParam++;
+    if( iPKey>=0 && i==iPKey ){
+      rc = sqlite3_bind_int64(pStmt, iParam++, intKey);
       continue;
     }
-    iField = indexRecordField(pTab, i);
-    if( iField>=0 && iField<info.nField ){
-      rc = doltliteSerialValueFromField(pRec, nRec, &info, iField, &v);
+    iField = pCols ? partialStoredSlot(pTab, pCols, i)
+                   : indexRecordField(pTab, i);
+    if( iField>=0 && iField<pUse->nField ){
+      rc = doltliteSerialValueFromField(pRec, nRec, pUse, iField, &v);
       if( rc!=SQLITE_OK ) break;
       if( v.eType==SQLITE_NULL ){
         rc = sqlite3_bind_null(pStmt, iParam);
@@ -390,38 +434,28 @@ static int bindIndexExprRow(
     }
     iParam++;
   }
-  doltliteRecordInfoClear(&info);
+  if( rc==SQLITE_OK && bBindRowid ){
+    rc = sqlite3_bind_int64(pStmt, pTab->nNVCol+1, intKey);
+  }
+  if( !pInfo ) doltliteRecordInfoClear(&localInfo);
   return rc;
 }
 
-static int evalExprOnRecord(
-  sqlite3 *db,
-  Table *pTab,
-  Expr *pExpr,
-  int iGenerated,
-  const u8 *pRec, int nRec,
-  int iPKey, i64 intKey,
+int doltliteStepExprToSerialValue(
+  sqlite3_stmt *pStmt,
+  int bFinalize,
   DoltliteSerialValue *pOut,
   u8 **ppKeep
 ){
-  sqlite3_stmt *pStmt = 0;
   sqlite3_value *pVal;
-  int n, rc;
-  int eType;
+  int eType, n, rc;
 
   *ppKeep = 0;
   memset(pOut, 0, sizeof(*pOut));
-  if( !pTab || !pExpr ) return SQLITE_ERROR;
-  rc = doltlitePrepareIndexExpr(db, pTab, pExpr, iGenerated, &pStmt);
-  if( rc==SQLITE_OK ){
-    rc = bindIndexExprRow(db, pStmt, pTab, pRec, nRec, iPKey, intKey);
-  }
-  if( rc==SQLITE_OK ){
-    rc = sqlite3_bind_int64(pStmt, pTab->nNVCol+1, intKey);
-  }
-  if( rc==SQLITE_OK ) rc = sqlite3_step(pStmt);
+  rc = sqlite3_step(pStmt);
   if( rc!=SQLITE_ROW ){
-    sqlite3_finalize(pStmt);
+    if( bFinalize ) sqlite3_finalize(pStmt);
+    else sqlite3_reset(pStmt);
     return rc==SQLITE_DONE ? SQLITE_ERROR : rc;
   }
   pVal = sqlite3_column_value(pStmt, 0);
@@ -436,16 +470,18 @@ static int evalExprOnRecord(
     const void *pSrc = 0;
     rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
     if( rc!=SQLITE_OK ){
-      sqlite3_finalize(pStmt);
+      if( bFinalize ) sqlite3_finalize(pStmt);
+      else sqlite3_reset(pStmt);
       return rc;
     }
     *ppKeep = sqlite3_malloc(n ? n : 1);
     if( !*ppKeep ){
-      sqlite3_finalize(pStmt);
+      if( bFinalize ) sqlite3_finalize(pStmt);
+      else sqlite3_reset(pStmt);
       return SQLITE_NOMEM;
     }
     if( n>0 ){
-      memcpy(*ppKeep, pSrc, n);
+      memcpy(*ppKeep, pSrc, (size_t)n);
     }
     pOut->eType = eType;
     pOut->p = *ppKeep;
@@ -453,8 +489,37 @@ static int evalExprOnRecord(
   }else{
     pOut->eType = SQLITE_NULL;
   }
-  sqlite3_finalize(pStmt);
+  if( bFinalize ) sqlite3_finalize(pStmt);
+  else sqlite3_reset(pStmt);
   return SQLITE_OK;
+}
+
+static int evalExprOnRecord(
+  sqlite3 *db,
+  Table *pTab,
+  Expr *pExpr,
+  int iGenerated,
+  const u8 *pRec, int nRec,
+  int iPKey, i64 intKey,
+  DoltliteSerialValue *pOut,
+  u8 **ppKeep
+){
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+
+  *ppKeep = 0;
+  memset(pOut, 0, sizeof(*pOut));
+  if( !pTab || !pExpr ) return SQLITE_ERROR;
+  rc = doltlitePrepareIndexExpr(db, pTab, pExpr, iGenerated, &pStmt);
+  if( rc==SQLITE_OK ){
+    rc = doltliteBindRecordToExprStmt(db, pStmt, pTab, pRec, nRec, 0, 0,
+                                      iPKey, 1, intKey);
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_finalize(pStmt);
+    return rc;
+  }
+  return doltliteStepExprToSerialValue(pStmt, 1, pOut, ppKeep);
 }
 
 static int evalIndexExprColumn(
@@ -1105,6 +1170,31 @@ int doltliteIndexFlushDelta(
   }
   if( rc==SQLITE_OK ) *pIdxRoot = mut.newRoot;
   return rc;
+}
+
+char *doltliteQualifyCreateObjectMain(const char *zSql, int wantTok){
+  const char *p = zSql, *q;
+  int tt = 0, n = doltliteMergeNextSqlToken(&p, &tt);
+  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
+  p += n; n = doltliteMergeNextSqlToken(&p, &tt);
+  if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
+    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
+  }
+  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
+  p += n; n = doltliteMergeNextSqlToken(&p, &tt);
+  if( tt==TK_IF ){
+    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
+    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
+    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
+    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
+    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
+  }
+  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
+  q = p + n;
+  if( doltliteMergeNextSqlToken(&q, &tt)>0 && tt==TK_DOT ){
+    return sqlite3_mprintf("%s", zSql);
+  }
+  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
 }
 
 

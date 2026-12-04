@@ -1,6 +1,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_internal.h"
+#include "doltlite_constraint_violations.h"
+#include "vdbeInt.h"
 
 #include <string.h>
 
@@ -527,6 +529,149 @@ int dlFramedDropTable(
 drop_done:
   sqlite3_free(out);
   return rc;
+}
+
+int dlFramedLoadAllHash(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  size_t szTable,
+  size_t offName,
+  size_t offNRows,
+  size_t offARows,
+  void **ppTables, int *pnTables,
+  void (*xFreeTables)(void *aTables, int nTables)
+){
+  u8 *data = 0;
+  int nData = 0;
+  int rc;
+
+  *ppTables = 0;
+  *pnTables = 0;
+  if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = chunkStoreGet(cs, pHash, &data, &nData);
+  if( rc==SQLITE_OK ){
+    rc = dlFramedDeserialize(data, nData, pCodec,
+                             szTable, offName, offNRows, offARows,
+                             ppTables, pnTables, xFreeTables);
+  }
+  sqlite3_free(data);
+  return rc;
+}
+
+int dlFramedLoadNamedHash(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  char **pzName, int *pnRows, void **ppRows, int *pFound
+){
+  u8 *data = 0;
+  int nData = 0;
+  int rc;
+
+  *pzName = 0;
+  *pnRows = 0;
+  *ppRows = 0;
+  *pFound = 0;
+  if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = chunkStoreGet(cs, pHash, &data, &nData);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = dlFramedLoadNamed(data, nData, pCodec, zTableName,
+                         pzName, pnRows, ppRows, pFound);
+  sqlite3_free(data);
+  return rc;
+}
+
+int dlFramedApplyRowDeletes(
+  sqlite3 *db,
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  const i64 *aRowid, int nRowid,
+  DlFramedStoreBytes xStoreBytes
+){
+  u8 *data = 0;
+  u8 *out = 0;
+  int nData = 0, nOut = 0, nOutTables = 0;
+  int deleted = 0;
+  int rc;
+
+  if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = chunkStoreGet(cs, pHash, &data, &nData);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = dlFramedDeleteRows(data, nData, pCodec, zTableName,
+                          aRowid, nRowid, &out, &nOut, &nOutTables, &deleted);
+  sqlite3_free(data);
+  if( rc==SQLITE_OK && deleted ){
+    rc = xStoreBytes(db, cs, out, nOut, nOutTables);
+  }
+  sqlite3_free(out);
+  return rc;
+}
+
+void dlRowDeletesFinishStatement(
+  Vdbe *pStmt,
+  void **ppDeletes,
+  const DlFramedCodec *pCodec,
+  DlCatalogGetHash xGetCatalog,
+  DlCatalogSetHash xSetCatalog,
+  DlFramedStoreBytes xStoreBytes
+){
+  DlRowDeletes *pDel = (DlRowDeletes*)*ppDeletes;
+  sqlite3 *db = pStmt->db;
+  int i, rc = SQLITE_OK;
+  if( pStmt->rc==SQLITE_OK ){
+    ChunkStore *cs = doltliteGetChunkStore(db);
+    ProllyHash before;
+    memset(&before, 0, sizeof(before));
+    rc = xGetCatalog(db, &before);
+    for(i=0; i<pDel->n && rc==SQLITE_OK; i++){
+      ProllyHash cur;
+      memset(&cur, 0, sizeof(cur));
+      rc = xGetCatalog(db, &cur);
+      if( rc==SQLITE_OK ){
+        rc = dlFramedApplyRowDeletes(db, cs, &cur, pCodec,
+            pDel->a[i].zTableName, pDel->a[i].aRowid, pDel->a[i].nRowid,
+            xStoreBytes);
+      }
+    }
+    if( rc!=SQLITE_OK ){
+      (void)xSetCatalog(db, &before);
+      sqlite3VdbeError(pStmt, "%s", sqlite3ErrStr(rc));
+      pStmt->rc = rc;
+      pStmt->errorAction = OE_Abort;
+    }
+  }
+  dlRowDeletesFree(pDel);
+  *ppDeletes = 0;
+}
+
+int dlRowDeletesVtabUpdate(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db,
+  const char *zTableName,
+  int bViolations,
+  const char *zErrMsg,
+  int nArg,
+  sqlite3_value **apArg
+){
+  Vdbe *pStmt = db->pWorkspaceStatement;
+  if( nArg != 1 ){
+    pVtab->zErrMsg = sqlite3_mprintf("%s", zErrMsg);
+    return SQLITE_ERROR;
+  }
+  if( !pStmt ) return SQLITE_MISUSE_BKPT;
+  return dlRowDeletesQueue(
+      bViolations ? &pStmt->pViolationDeletes : &pStmt->pConflictDeletes,
+      zTableName, sqlite3_value_int64(apArg[0]));
+}
+
+int dlRowVtabBestIndexCost10(sqlite3_vtab *v, sqlite3_index_info *p){
+  (void)v;
+  p->estimatedCost = 10;
+  return SQLITE_OK;
 }
 
 #endif
