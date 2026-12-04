@@ -225,7 +225,7 @@ static void applyRealAffinity(DoltliteSerialValue *pVal, u8 affinity){
 #endif
 }
 
-static int serialValuesEqual(
+int doltliteSerialValuesEqual(
   const DoltliteSerialValue *pA,
   const DoltliteSerialValue *pB
 ){
@@ -320,7 +320,7 @@ int doltliteRecordColValuesEqual(
   }else if( pToCi && pToCi->aDefault && toCol>=0 && toCol<pToCi->nCol ){
     vTo = pToCi->aDefault[toCol];
   }
-  return serialValuesEqual(&vFrom, &vTo);
+  return doltliteSerialValuesEqual(&vFrom, &vTo);
 }
 
 static int isDiffNonPkStored(const DoltliteColInfo *ci, int i, int *piSlot){
@@ -406,7 +406,7 @@ int doltliteDiffLayoutInit(
         return rc;
       }
       moved |= iFrom!=iTo;
-      if( !serialValuesEqual(&pSlot->fromDflt, &pSlot->toDflt) ){
+      if( !doltliteSerialValuesEqual(&pSlot->fromDflt, &pSlot->toDflt) ){
         dfltChanged = 1;
       }
       break;
@@ -434,7 +434,7 @@ int doltliteDiffLayoutInit(
         if( iFrom!=iTo ) continue;
         fromAff = diffColAffinity(pFrom, j);
         pFromDflt = pFrom->aDefault ? &pFrom->aDefault[j] : &nullVal;
-        if( fromAff!=toAff || !serialValuesEqual(pFromDflt, pToDflt) ) continue;
+        if( fromAff!=toAff || !doltliteSerialValuesEqual(pFromDflt, pToDflt) ) continue;
         aFromMatched[j] = 1;
         aToMatched[i] = 1;
         pSlot = &pLayout->aSlot[pLayout->nSlot];
@@ -576,7 +576,7 @@ static int doltliteDiffSharedValuesEqual(
       }else{
         vTo = pLayout->aSlot[i].toDflt;
       }
-      *pEqual = serialValuesEqual(&vFrom, &vTo);
+      *pEqual = doltliteSerialValuesEqual(&vFrom, &vTo);
     }
   }
   doltliteRecordInfoClear(&from);
@@ -1273,7 +1273,8 @@ int doltliteOpenSchemaScratchDb(sqlite3 *db, sqlite3 **ppTmp){
   sqlite3 *tmp = 0;
   int rc;
   *ppTmp = 0;
-  rc = sqlite3_open(":memory:", &tmp);
+  rc = sqlite3_open_v2(":memory:", &tmp,
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, 0);
   if( rc==SQLITE_OK ){
     /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
     tmp->mDbFlags |= DBFLAG_DoltliteDump;
@@ -1565,6 +1566,40 @@ int doltliteRecordFromClusteredKeyCols(
   }
   *ppRec = pBuf;
   *pnRec = nRec;
+  return SQLITE_OK;
+}
+
+int doltliteMaterializeClusteredVal(
+  sqlite3 *db,
+  const DoltliteColInfo *pCi,
+  const char *zTable,
+  const u8 *pKey,
+  int nKey,
+  const u8 **ppVal,
+  int *pnVal,
+  u8 **ppOwned,
+  int *pnOwned
+){
+  u8 *pRec = 0;
+  int nRec = 0;
+  int rc;
+
+  if( *pnVal>0 ) return SQLITE_OK;
+  sqlite3_free(*ppOwned);
+  *ppOwned = 0;
+  if( pnOwned ) *pnOwned = 0;
+  if( !pKey || nKey<=0 ) return SQLITE_OK;
+
+  rc = pCi
+    ? doltliteRecordFromClusteredKeyCols(db, pCi, pKey, nKey, &pRec, &nRec)
+    : doltliteRecordFromClusteredKey(db, zTable, pKey, nKey, &pRec, &nRec);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pRec ){
+    *ppOwned = pRec;
+    if( pnOwned ) *pnOwned = nRec;
+    *ppVal = pRec;
+    *pnVal = nRec;
+  }
   return SQLITE_OK;
 }
 

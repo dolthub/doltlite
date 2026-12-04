@@ -225,32 +225,24 @@ static int wsAppendRow(
     const DoltliteSideCols *pToSide = staged
         ? &pRows->stagedSide : &pRows->workingSide;
     if( row.nOldVal==0 && pChange->type!=PROLLY_DIFF_ADD ){
-      u8 *pRec = 0; int nRec = 0;
-      int rc2 = pFromSide->valid
-        ? doltliteRecordFromClusteredKeyCols(pVtab->db, &pFromSide->ci,
-              pChange->pKey, pChange->nKey, &pRec, &nRec)
-        : doltliteRecordFromClusteredKey(pVtab->db, pVtab->zTableName,
-              pChange->pKey, pChange->nKey, &pRec, &nRec);
-      if( rc2!=SQLITE_OK ) goto nomem;
-      if( pRec ){
-        row.pOldVal = pRec;
-        row.nOldVal = nRec;
-        row.oldEmpty = 1;
+      const u8 *pVal = 0;
+      if( doltliteMaterializeClusteredVal(
+              pVtab->db, pFromSide->valid ? &pFromSide->ci : 0,
+              pVtab->zTableName, pChange->pKey, pChange->nKey,
+              &pVal, &row.nOldVal, &row.pOldVal, 0)!=SQLITE_OK ){
+        goto nomem;
       }
+      if( row.pOldVal ) row.oldEmpty = 1;
     }
     if( row.nNewVal==0 && pChange->type!=PROLLY_DIFF_DELETE ){
-      u8 *pRec = 0; int nRec = 0;
-      int rc2 = pToSide->valid
-        ? doltliteRecordFromClusteredKeyCols(pVtab->db, &pToSide->ci,
-              pChange->pKey, pChange->nKey, &pRec, &nRec)
-        : doltliteRecordFromClusteredKey(pVtab->db, pVtab->zTableName,
-              pChange->pKey, pChange->nKey, &pRec, &nRec);
-      if( rc2!=SQLITE_OK ) goto nomem;
-      if( pRec ){
-        row.pNewVal = pRec;
-        row.nNewVal = nRec;
-        row.newEmpty = 1;
+      const u8 *pVal = 0;
+      if( doltliteMaterializeClusteredVal(
+              pVtab->db, pToSide->valid ? &pToSide->ci : 0,
+              pVtab->zTableName, pChange->pKey, pChange->nKey,
+              &pVal, &row.nNewVal, &row.pNewVal, 0)!=SQLITE_OK ){
+        goto nomem;
       }
+      if( row.pNewVal ) row.newEmpty = 1;
     }
   }
   /* An empty stored value and the record rebuilt from its key are the
@@ -444,24 +436,18 @@ static int wsChangeIsRealDiff(
   if( nOld==0 ){
     const DoltliteSideCols *pFromSide = staged
         ? &pRows->headSide : &pRows->stagedSide;
-    rc = pFromSide->valid
-      ? doltliteRecordFromClusteredKeyCols(pVtab->db, &pFromSide->ci,
-            pChange->pKey, pChange->nKey, &pOldBuf, &nOld)
-      : doltliteRecordFromClusteredKey(pVtab->db, pVtab->zTableName,
-            pChange->pKey, pChange->nKey, &pOldBuf, &nOld);
+    rc = doltliteMaterializeClusteredVal(
+        pVtab->db, pFromSide->valid ? &pFromSide->ci : 0, pVtab->zTableName,
+        pChange->pKey, pChange->nKey, &pOld, &nOld, &pOldBuf, 0);
     if( rc!=SQLITE_OK ) goto real_done;
-    if( pOldBuf ) pOld = pOldBuf;
   }
   if( nNew==0 ){
     const DoltliteSideCols *pToSide = staged
         ? &pRows->stagedSide : &pRows->workingSide;
-    rc = pToSide->valid
-      ? doltliteRecordFromClusteredKeyCols(pVtab->db, &pToSide->ci,
-            pChange->pKey, pChange->nKey, &pNewBuf, &nNew)
-      : doltliteRecordFromClusteredKey(pVtab->db, pVtab->zTableName,
-            pChange->pKey, pChange->nKey, &pNewBuf, &nNew);
+    rc = doltliteMaterializeClusteredVal(
+        pVtab->db, pToSide->valid ? &pToSide->ci : 0, pVtab->zTableName,
+        pChange->pKey, pChange->nKey, &pNew, &nNew, &pNewBuf, 0);
     if( rc!=SQLITE_OK ) goto real_done;
-    if( pNewBuf ) pNew = pNewBuf;
   }
   rc = prollyValuesEqual(pOld, nOld, pNew, nNew, &equal);
   if( rc==SQLITE_OK ) *pIsReal = !equal;

@@ -1102,14 +1102,12 @@ static int bmBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   BlameVtab *v = (BlameVtab*)pVtab;
   Table *pTab;
   Index *pPk;
-  int *aEq = 0;
-  int i, j, nArg = 0;
 
   if( blameIntPkEnabled(v) ){
     return doltliteBestIndexIntPkRange(pInfo, 0,
         BLAME_IDX_PK_EQ, BLAME_IDX_PK_GE, BLAME_IDX_PK_LE,
         BLAME_IDX_PK_GT, BLAME_IDX_PK_LT,
-        100000.0, 1000, 100.0, 1, 1000.0, 100);
+        100000.0, 1000, 100.0, 1, 1000.0, 100, 0);
   }
 
   pInfo->estimatedCost = 100000.0;
@@ -1119,35 +1117,7 @@ static int bmBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   pTab = sqlite3FindTable(v->db, v->zTableName, "main");
   pPk = pTab ? sqlite3PrimaryKeyIndex(pTab) : 0;
   if( !pPk || pPk->nKeyCol!=v->nPkCols ) return SQLITE_OK;
-  aEq = sqlite3_malloc64((sqlite3_int64)v->nPkCols * sizeof(int));
-  if( !aEq ) return SQLITE_NOMEM;
-  for(i=0; i<v->nPkCols; i++){
-    int iEq = -1;
-    for(j=0; j<pInfo->nConstraint; j++){
-      const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[j];
-      if( !pC->usable ) continue;
-      if( pC->iColumn!=i ) continue;
-      if( pC->op==SQLITE_INDEX_CONSTRAINT_EQ
-       && doltliteVtabConstraintMatchesCollation(pInfo, j, pPk->azColl[i]) ){
-        iEq = j;
-        break;
-      }
-    }
-    if( iEq<0 ){
-      sqlite3_free(aEq);
-      return SQLITE_OK;
-    }
-    aEq[i] = iEq;
-  }
-  for(i=0; i<v->nPkCols; i++){
-    pInfo->aConstraintUsage[aEq[i]].argvIndex = ++nArg;
-    pInfo->aConstraintUsage[aEq[i]].omit = 0;
-  }
-  sqlite3_free(aEq);
-  pInfo->idxNum = BLAME_IDX_PK_EQ;
-  pInfo->estimatedCost = 10.0;
-  pInfo->estimatedRows = 1;
-  return SQLITE_OK;
+  return doltliteBestIndexClusteredPkEq(pInfo, 0, pPk, BLAME_IDX_PK_EQ, 0);
 }
 
 static int bmOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){

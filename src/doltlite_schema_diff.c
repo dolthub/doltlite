@@ -21,12 +21,6 @@ struct SchemaDiffRow {
   char *zToSql;
 };
 
-typedef struct SdVtab SdVtab;
-struct SdVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
 typedef struct SdCursor SdCursor;
 struct SdCursor {
   sqlite3_vtab_cursor base;
@@ -500,7 +494,6 @@ struct SdSchemaIndex {
   int nSlot;
   SchemaEntry *aSchema;
 };
-typedef DoltliteNameIndex SdTableIndex;
 
 static unsigned sdSchemaHash(const char *zType, const char *zName){
   unsigned h = schemaEntryIsTrigger(zType) ? 0x811c9dc5u ^ 0x9e3779b9u
@@ -577,51 +570,6 @@ static SchemaEntry *sdSchemaIndexFind(
   return 0;
 }
 
-static void sdTableIndexClear(SdTableIndex *pIdx){
-  doltliteNameIndexFree(pIdx);
-}
-
-static int sdTableIndexInit(
-  SdTableIndex *pIdx,
-  struct TableEntry *aTable,
-  int nTable
-){
-  return doltliteNameIndexInit(pIdx, aTable, nTable,
-                               (int)sizeof(struct TableEntry),
-                               (int)offsetof(struct TableEntry, zName));
-}
-
-
-
-/* Pair renames the way dolt_status does. iTable is sorted-name numbering, and
-** identical content is neither necessary for a rename nor sufficient to prove
-** one; doltliteCatalogRenameMate weighs schema and content together. The
-** pairing must also be mutual, so two candidates cannot both claim one mate. */
-static struct TableEntry *sdRenamePartner(
-  sqlite3 *db,
-  struct TableEntry *aFromTables, int nFromTables,
-  struct TableEntry *aToTables, int nToTables,
-  const struct TableEntry *pRef,
-  int bRefIsFrom,
-  int *pRc
-){
-  struct TableEntry *pMate = 0;
-  struct TableEntry *pBack = 0;
-  *pRc = SQLITE_OK;
-  if( !pRef ) return 0;
-  *pRc = doltliteCatalogRenameMate(db, aFromTables, nFromTables,
-                                   aFromTables, nFromTables,
-                                   aToTables, nToTables, pRef, bRefIsFrom,
-                                   &pMate);
-  if( *pRc!=SQLITE_OK || !pMate ) return 0;
-  *pRc = doltliteCatalogRenameMate(db, aFromTables, nFromTables,
-                                   aFromTables, nFromTables,
-                                   aToTables, nToTables, pMate, !bRefIsFrom,
-                                   &pBack);
-  if( *pRc!=SQLITE_OK ) return 0;
-  return pBack==pRef ? pMate : 0;
-}
-
 static int computeSchemaDiff(
   SdCursor *pCur,
   SchemaEntry *aFrom, int nFrom,
@@ -629,11 +577,11 @@ static int computeSchemaDiff(
   struct TableEntry *aFromTables, int nFromTables,
   struct TableEntry *aToTables, int nToTables
 ){
-  sqlite3 *db = ((SdVtab*)pCur->base.pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->base.pVtab)->db;
   int i;
   u8 *fromConsumed = 0, *toConsumed = 0;
   SdSchemaIndex fromSchemaIdx, toSchemaIdx;
-  SdTableIndex fromTableIdx, toTableIdx;
+  AddNameIndex fromTableIdx, toTableIdx;
   SchemaEntry *aFromVtab = 0, *aToVtab = 0;
   int nFromVtab = 0, nToVtab = 0;
   int rc = SQLITE_OK;
@@ -660,9 +608,9 @@ static int computeSchemaDiff(
   if( rc!=SQLITE_OK ) goto done;
   rc = sdSchemaIndexInit(&toSchemaIdx, aTo, nTo);
   if( rc!=SQLITE_OK ) goto done;
-  rc = sdTableIndexInit(&fromTableIdx, aFromTables, nFromTables);
+  rc = addNameIndexInit(&fromTableIdx, aFromTables, nFromTables);
   if( rc!=SQLITE_OK ) goto done;
-  rc = sdTableIndexInit(&toTableIdx, aToTables, nToTables);
+  rc = addNameIndexInit(&toTableIdx, aToTables, nToTables);
   if( rc!=SQLITE_OK ) goto done;
   rc = doltliteSchemaVtabView(aFrom, nFrom, &aFromVtab, &nFromVtab);
   if( rc!=SQLITE_OK ) goto done;
@@ -687,10 +635,10 @@ static int computeSchemaDiff(
 
     {
       SchemaEntry *dropped;
-      struct TableEntry *pMate;
+      struct TableEntry *pMate = 0;
       int k;
-      pMate = sdRenamePartner(db, aFromTables, nFromTables,
-                              aToTables, nToTables, toTE, 0, &rc);
+      rc = doltliteCatalogRenamePartner(db, 0, 0, aFromTables, nFromTables,
+                                        aToTables, nToTables, toTE, 0, &pMate);
       if( rc!=SQLITE_OK ) goto done;
       if( !pMate || !pMate->zName ) continue;
       if( doltliteFindShadowOwner(db, aFromVtab, nFromVtab, pMate->zName) ) continue;
@@ -764,8 +712,8 @@ done:
   sqlite3_free(aToVtab);
   sdSchemaIndexClear(&fromSchemaIdx);
   sdSchemaIndexClear(&toSchemaIdx);
-  sdTableIndexClear(&fromTableIdx);
-  sdTableIndexClear(&toTableIdx);
+  addNameIndexFree(&fromTableIdx);
+  addNameIndexFree(&toTableIdx);
   sqlite3_free(fromConsumed);
   sqlite3_free(toConsumed);
   return rc;
@@ -780,7 +728,7 @@ static int sdAppendRenameIfMatches(
   const char *zFilter,
   int *pRenamed
 ){
-  sqlite3 *db = ((SdVtab*)pCur->base.pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->base.pVtab)->db;
   struct TableEntry *pTo;
   struct TableEntry *pFrom;
   SchemaEntry *pDropped;
@@ -793,8 +741,8 @@ static int sdAppendRenameIfMatches(
   pTo = doltliteFindTableByNameNoCase(aToTables, nToTables, zFilter);
   if( pTo && pTo->iTable!=0
    && !doltliteFindShadowOwner(db, aTo, nTo, pTo->zName) ){
-    pFrom = sdRenamePartner(db, aFromTables, nFromTables,
-                            aToTables, nToTables, pTo, 0, &rc);
+    rc = doltliteCatalogRenamePartner(db, 0, 0, aFromTables, nFromTables,
+                                      aToTables, nToTables, pTo, 0, &pFrom);
     if( rc!=SQLITE_OK ) return rc;
     if( pFrom && pFrom->zName
      && sqlite3_stricmp(pFrom->zName, zFilter)!=0
@@ -815,8 +763,8 @@ static int sdAppendRenameIfMatches(
   pFrom = doltliteFindTableByNameNoCase(aFromTables, nFromTables, zFilter);
   if( pFrom && pFrom->iTable!=0
    && !doltliteFindShadowOwner(db, aFrom, nFrom, pFrom->zName) ){
-    pTo = sdRenamePartner(db, aFromTables, nFromTables,
-                          aToTables, nToTables, pFrom, 1, &rc);
+    rc = doltliteCatalogRenamePartner(db, 0, 0, aFromTables, nFromTables,
+                                      aToTables, nToTables, pFrom, 1, &pTo);
     if( rc!=SQLITE_OK ) return rc;
     if( pTo && pTo->zName
      && sqlite3_stricmp(pTo->zName, zFilter)!=0
@@ -844,7 +792,7 @@ static int computeSchemaDiffFiltered(
   struct TableEntry *aToTables, int nToTables,
   const char *zFilter
 ){
-  sqlite3 *db = ((SdVtab*)pCur->base.pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->base.pVtab)->db;
   SchemaEntry *pFrom;
   SchemaEntry *pTo;
   SchemaEntry *pTrigFrom;
@@ -1049,8 +997,8 @@ static int sdLoadFilteredSchemas(
 
   pTo = doltliteFindTableByNameNoCase(aToTables, nToTables, zFilter);
   if( pTo && pTo->iTable!=0 ){
-    pFrom = sdRenamePartner(db, aFromTables, nFromTables,
-                            aToTables, nToTables, pTo, 0, &rc);
+    rc = doltliteCatalogRenamePartner(db, 0, 0, aFromTables, nFromTables,
+                                      aToTables, nToTables, pTo, 0, &pFrom);
     if( rc!=SQLITE_OK ) return rc;
     if( pFrom && pFrom->zName && sqlite3_stricmp(pFrom->zName, zFilter)!=0 ){
       if( strchr(pFrom->zName, '_') ){
@@ -1072,8 +1020,8 @@ static int sdLoadFilteredSchemas(
 
   pFrom = doltliteFindTableByNameNoCase(aFromTables, nFromTables, zFilter);
   if( pFrom && pFrom->iTable!=0 ){
-    pTo = sdRenamePartner(db, aFromTables, nFromTables,
-                          aToTables, nToTables, pFrom, 1, &rc);
+    rc = doltliteCatalogRenamePartner(db, 0, 0, aFromTables, nFromTables,
+                                      aToTables, nToTables, pFrom, 1, &pTo);
     if( rc!=SQLITE_OK ) return rc;
     if( pTo && pTo->zName && sqlite3_stricmp(pTo->zName, zFilter)!=0 ){
       rc = sdAppendSchemaEntryByName(db, cs, pCache, pFromCatHash,
@@ -1105,17 +1053,6 @@ static const char *sdSchema =
   "  to_ref TEXT HIDDEN,"
   "  table_name TEXT HIDDEN"
   ")";
-
-static int sdConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  SdVtab *v; int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, sdSchema, sizeof(*v), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  v = (SdVtab*)*ppVtab;
-  v->db = db;
-  return SQLITE_OK;
-}
 
 static int sdBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   (void)pVtab;
@@ -1351,7 +1288,7 @@ nul_byte_arg:
 static int sdFilter(sqlite3_vtab_cursor *cur,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   SdCursor *c = (SdCursor*)cur;
-  SdVtab *v = (SdVtab*)cur->pVtab;
+  DoltliteSimpleVtab *v = (DoltliteSimpleVtab*)cur->pVtab;
   sqlite3 *db = v->db;
   ChunkStore *cs = doltliteGetChunkStore(db);
   void *pBt;
@@ -1442,14 +1379,15 @@ static int sdRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
 }
 
 static sqlite3_module schemaDiffModule = {
-  0, 0, sdConnect, sdBestIndex, doltliteVtabDisconnect, 0,
+  0, 0, doltliteVtabConnectSchema, sdBestIndex, doltliteVtabDisconnect, 0,
   sdOpen, sdClose, sdFilter, sdNext, sdEof,
   sdColumn, sdRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
 int doltliteSchemaDiffRegister(sqlite3 *db){
-  return doltliteCreateShieldedModule(db, "dolt_schema_diff", &schemaDiffModule, 0);
+  return doltliteCreateShieldedModule(db, "dolt_schema_diff", &schemaDiffModule,
+                                      (void*)sdSchema);
 }
 
 #endif

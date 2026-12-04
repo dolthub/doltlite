@@ -156,7 +156,8 @@ static SQLITE_INLINE int doltlitePkRangeMatchesCursorUpper(
 }
 
 /* Equality on every clustered PK column, in key order. INTEGER PRIMARY KEY
-** uses doltliteBestIndexIntPkRange instead (iPkCol>=0). */
+** uses doltliteBestIndexIntPkRange instead (iPkCol>=0).
+** When ci is NULL, PK columns are assumed to be vtab columns 0..pPk->nKeyCol-1. */
 static SQLITE_INLINE int doltliteBestIndexClusteredPkEq(
   sqlite3_index_info *pInfo,
   const DoltliteColInfo *ci,
@@ -166,31 +167,39 @@ static SQLITE_INLINE int doltliteBestIndexClusteredPkEq(
 ){
   int *aDecl = 0;
   int *aEq = 0;
-  int i, j, nArg;
+  int i, j, nArg, nPk;
 
-  if( !pInfo || !ci || !pnArg ) return SQLITE_OK;
-  if( ci->bHasRowid || ci->nPk<=0 || !ci->aColToRec ) return SQLITE_OK;
-  if( !pPk || pPk->nKeyCol!=ci->nPk ) return SQLITE_OK;
+  if( !pInfo || !pPk ) return SQLITE_OK;
+  if( ci ){
+    if( ci->bHasRowid || ci->nPk<=0 || !ci->aColToRec ) return SQLITE_OK;
+    if( pPk->nKeyCol!=ci->nPk ) return SQLITE_OK;
+    nPk = ci->nPk;
+  }else{
+    if( pPk->nKeyCol<=0 ) return SQLITE_OK;
+    nPk = pPk->nKeyCol;
+  }
 
-  aDecl = sqlite3_malloc64((sqlite3_int64)ci->nPk * sizeof(int));
-  aEq = sqlite3_malloc64((sqlite3_int64)ci->nPk * sizeof(int));
+  aDecl = sqlite3_malloc64((sqlite3_int64)nPk * sizeof(int));
+  aEq = sqlite3_malloc64((sqlite3_int64)nPk * sizeof(int));
   if( !aDecl || !aEq ){
     sqlite3_free(aDecl);
     sqlite3_free(aEq);
     return SQLITE_NOMEM;
   }
-  for(i=0; i<ci->nPk; i++){
-    aDecl[i] = -1;
+  for(i=0; i<nPk; i++){
+    aDecl[i] = ci ? -1 : i;
     aEq[i] = -1;
   }
-  for(i=0; i<ci->nCol; i++){
-    int slot = ci->aColToRec[i];
-    if( slot>=0 && slot<ci->nPk ) aDecl[slot] = i;
+  if( ci ){
+    for(i=0; i<ci->nCol; i++){
+      int slot = ci->aColToRec[i];
+      if( slot>=0 && slot<nPk ) aDecl[slot] = i;
+    }
+    for(i=0; i<nPk; i++){
+      if( aDecl[i]<0 ) goto clustered_done;
+    }
   }
-  for(i=0; i<ci->nPk; i++){
-    if( aDecl[i]<0 ) goto clustered_done;
-  }
-  for(i=0; i<ci->nPk; i++){
+  for(i=0; i<nPk; i++){
     for(j=0; j<pInfo->nConstraint; j++){
       const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[j];
       if( !pC->usable ) continue;
@@ -203,13 +212,12 @@ static SQLITE_INLINE int doltliteBestIndexClusteredPkEq(
     }
     if( aEq[i]<0 ) goto clustered_done;
   }
-  nArg = *pnArg;
-  if( nArg<1 ) nArg = 1;
-  for(i=0; i<ci->nPk; i++){
+  nArg = (pnArg && *pnArg>=1) ? *pnArg : 1;
+  for(i=0; i<nPk; i++){
     pInfo->aConstraintUsage[aEq[i]].argvIndex = nArg++;
     pInfo->aConstraintUsage[aEq[i]].omit = 0;
   }
-  *pnArg = nArg;
+  if( pnArg ) *pnArg = nArg;
   pInfo->idxNum |= idxEq;
   pInfo->estimatedCost = 10.0;
   pInfo->estimatedRows = 1;
@@ -217,6 +225,204 @@ static SQLITE_INLINE int doltliteBestIndexClusteredPkEq(
 clustered_done:
   sqlite3_free(aDecl);
   sqlite3_free(aEq);
+  return SQLITE_OK;
+}
+
+typedef struct DoltlitePkScan DoltlitePkScan;
+struct DoltlitePkScan {
+  DoltlitePkRange pkRange;
+  u8 *pPkBlob;
+  int nPkBlob;
+  int idxNum;
+  int pkSeekable;
+  int pkBlobSeekable;
+};
+
+static SQLITE_INLINE void doltlitePkScanClear(DoltlitePkScan *p){
+  sqlite3_free(p->pPkBlob);
+  memset(p, 0, sizeof(*p));
+}
+
+static SQLITE_INLINE int doltliteVtabParsePkArgs(
+  DoltlitePkScan *pScan,
+  const DoltliteVtabCommon *v,
+  int idxNum,
+  int idxEq, int idxGe, int idxLe, int idxGt, int idxLt,
+  int argc, sqlite3_value **argv,
+  int bBuildBlob,
+  int *piArg,
+  int *pEmpty
+){
+  int iArg = 0;
+  int empty = 0;
+
+  pScan->idxNum = idxNum;
+  if( (idxNum & idxEq) && v->cols.iPkCol<0 && v->cols.nPk>0 ){
+    int iPk;
+    if( argc<v->cols.nPk ){
+      empty = 1;
+    }else{
+      for(iPk=0; iPk<v->cols.nPk; iPk++){
+        if( sqlite3_value_type(argv[iPk])==SQLITE_NULL ){
+          empty = 1;
+          break;
+        }
+      }
+      if( !empty && bBuildBlob ){
+        int rc = doltliteSortKeyFromPkValues(v->db, v->zTableName,
+                                             v->cols.nPk, argv,
+                                             &pScan->pPkBlob, &pScan->nPkBlob);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+    }
+    iArg = v->cols.nPk;
+  }else{
+    doltlitePkRangeFromArgs(idxNum, idxEq, idxGe, idxLe, idxGt, idxLt,
+                            argc, argv, &pScan->pkRange);
+    if( pScan->pkRange.isEmpty ) empty = 1;
+    if( idxNum & idxEq ){
+      iArg = 1;
+    }else{
+      if( idxNum & idxGe ) iArg++;
+      if( idxNum & idxGt ) iArg++;
+      if( idxNum & idxLe ) iArg++;
+      if( idxNum & idxLt ) iArg++;
+    }
+  }
+  if( piArg ) *piArg = iArg;
+  if( pEmpty ) *pEmpty = empty;
+  return SQLITE_OK;
+}
+
+static SQLITE_INLINE int doltliteVtabOpenPkScan(
+  DoltliteVtabCursorCommon *c,
+  DoltlitePkScan *pScan,
+  const DoltliteVtabCommon *v,
+  const DoltliteSideCols *pSide,
+  ChunkStore *cs,
+  ProllyCache *pCache,
+  const ProllyHash *pTableRoot,
+  u8 flags,
+  Table *pLiveTab,
+  int idxEq,
+  int idxAny
+){
+  int rc, res;
+  pScan->pkSeekable = 0;
+  pScan->pkBlobSeekable = 0;
+  if( prollyHashIsEmpty(pTableRoot) ) return SQLITE_OK;
+
+  prollyCursorInit(&c->tblCur, cs, pCache, pTableRoot, flags);
+  c->rootIntKey = (flags & PROLLY_NODE_INTKEY) != 0;
+
+  if( !c->rootIntKey && pScan->pPkBlob
+   && (pScan->idxNum & idxEq)
+   && doltliteSideColsMatchClusteredPk(pSide, &v->cols,
+                        pLiveTab ? sqlite3PrimaryKeyIndex(pLiveTab) : 0) ){
+    rc = prollyCursorSeekBlob(&c->tblCur, pScan->pPkBlob, pScan->nPkBlob, &res);
+    if( rc!=SQLITE_OK ){
+      prollyCursorClose(&c->tblCur);
+      return rc;
+    }
+    if( res!=0 || !prollyCursorIsValid(&c->tblCur) ){
+      prollyCursorClose(&c->tblCur);
+      return SQLITE_OK;
+    }
+    c->tblCurOpen = 1;
+    pScan->pkBlobSeekable = 1;
+    return SQLITE_OK;
+  }
+
+  pScan->pkSeekable = c->rootIntKey
+                  && (pScan->idxNum & idxAny) != 0
+                  && doltliteSideColsMatchIntPk(pSide, &v->cols);
+
+  if( pScan->pkSeekable && doltlitePkRangeIsEmptyIntKey(&pScan->pkRange) ){
+    prollyCursorClose(&c->tblCur);
+    return SQLITE_OK;
+  }
+
+  if( pScan->pkSeekable && (pScan->idxNum & idxEq) && pScan->pkRange.hasPkLo ){
+    rc = prollyCursorSeekInt(&c->tblCur, pScan->pkRange.pkLo, &res);
+    if( rc!=SQLITE_OK ){
+      prollyCursorClose(&c->tblCur);
+      return rc;
+    }
+    if( res!=0 || !prollyCursorIsValid(&c->tblCur) ){
+      prollyCursorClose(&c->tblCur);
+      return SQLITE_OK;
+    }
+    c->tblCurOpen = 1;
+    return SQLITE_OK;
+  }
+
+  if( pScan->pkSeekable && pScan->pkRange.hasPkLo ){
+    i64 startKey = pScan->pkRange.pkLo;
+    if( pScan->pkRange.pkLoStrict ) startKey++;
+    rc = prollyCursorSeekInt(&c->tblCur, startKey, &res);
+    if( rc!=SQLITE_OK ){
+      prollyCursorClose(&c->tblCur);
+      return rc;
+    }
+    if( res<0 ){
+      rc = prollyCursorNext(&c->tblCur);
+      if( rc!=SQLITE_OK ){
+        prollyCursorClose(&c->tblCur);
+        return rc;
+      }
+    }
+    if( !prollyCursorIsValid(&c->tblCur)
+     || !doltlitePkRangeMatchesCursorUpper(&pScan->pkRange, &c->tblCur) ){
+      prollyCursorClose(&c->tblCur);
+      return SQLITE_OK;
+    }
+    c->tblCurOpen = 1;
+    return SQLITE_OK;
+  }
+
+  rc = prollyCursorFirst(&c->tblCur, &res);
+  if( rc!=SQLITE_OK ){
+    prollyCursorClose(&c->tblCur);
+    return rc;
+  }
+  if( res ){
+    prollyCursorClose(&c->tblCur);
+    return SQLITE_OK;
+  }
+  if( pScan->pkSeekable && pScan->pkRange.hasPkHi
+   && !doltlitePkRangeMatchesCursorUpper(&pScan->pkRange, &c->tblCur) ){
+    prollyCursorClose(&c->tblCur);
+    return SQLITE_OK;
+  }
+  c->tblCurOpen = 1;
+  return SQLITE_OK;
+}
+
+static SQLITE_INLINE int doltliteVtabStepPkScan(
+  DoltliteVtabCursorCommon *c,
+  const DoltlitePkScan *pScan,
+  int idxEq
+){
+  int rc;
+  if( !c->tblCurOpen ) return SQLITE_OK;
+  if( (pScan->idxNum & idxEq)
+   && ((pScan->pkSeekable && pScan->pkRange.hasPkLo) || pScan->pkBlobSeekable) ){
+    prollyCursorClose(&c->tblCur);
+    c->tblCurOpen = 0;
+    return SQLITE_OK;
+  }
+  rc = prollyCursorNext(&c->tblCur);
+  if( rc!=SQLITE_OK ){
+    prollyCursorClose(&c->tblCur);
+    c->tblCurOpen = 0;
+    return rc;
+  }
+  if( !prollyCursorIsValid(&c->tblCur)
+   || (pScan->pkSeekable
+       && !doltlitePkRangeMatchesCursorUpper(&pScan->pkRange, &c->tblCur)) ){
+    prollyCursorClose(&c->tblCur);
+    c->tblCurOpen = 0;
+  }
   return SQLITE_OK;
 }
 

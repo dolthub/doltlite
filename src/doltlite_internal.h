@@ -520,18 +520,21 @@ static SQLITE_INLINE int doltliteBestIndexIntPkRange(
   double eqCost,
   sqlite3_int64 eqRows,
   double rangeCost,
-  sqlite3_int64 rangeRows
+  sqlite3_int64 rangeRows,
+  int *pnArg
 ){
   int iEq = -1, iGe = -1, iLe = -1, iGt = -1, iLt = -1;
-  int i, nArg = 0, idxNum = 0;
+  int i, nArg, idxNum = 0;
 
   pInfo->estimatedCost = fullCost;
   pInfo->estimatedRows = fullRows;
 
   if( iPkCol < 0 ){
-    pInfo->idxNum = 0;
+    if( !pnArg ) pInfo->idxNum = 0;
     return SQLITE_OK;
   }
+
+  nArg = (pnArg && *pnArg > 1) ? (*pnArg - 1) : 0;
 
   for(i=0; i<pInfo->nConstraint; i++){
     const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[i];
@@ -582,7 +585,12 @@ static SQLITE_INLINE int doltliteBestIndexIntPkRange(
     }
   }
 
-  pInfo->idxNum = idxNum;
+  if( pnArg ){
+    *pnArg = nArg + 1;
+    pInfo->idxNum |= idxNum;
+  }else{
+    pInfo->idxNum = idxNum;
+  }
   return SQLITE_OK;
 }
 
@@ -859,6 +867,27 @@ static SQLITE_INLINE int doltliteVtabConnectSimple(
   if( !pVtab ) return SQLITE_NOMEM;
   memset(pVtab, 0, nByte);
   *ppVtab = pVtab;
+  return SQLITE_OK;
+}
+
+typedef struct DoltliteSimpleVtab DoltliteSimpleVtab;
+struct DoltliteSimpleVtab {
+  sqlite3_vtab base;
+  sqlite3 *db;
+};
+
+static SQLITE_INLINE int doltliteVtabConnectSchema(
+  sqlite3 *db, void *pAux, int argc, const char *const *argv,
+  sqlite3_vtab **ppVtab, char **pzErr
+){
+  DoltliteSimpleVtab *pVtab;
+  int rc;
+  (void)argc; (void)argv; (void)pzErr;
+  rc = doltliteVtabConnectSimple(db, (const char*)pAux,
+                                 sizeof(*pVtab), ppVtab);
+  if( rc!=SQLITE_OK ) return rc;
+  pVtab = (DoltliteSimpleVtab*)*ppVtab;
+  pVtab->db = db;
   return SQLITE_OK;
 }
 
@@ -1579,20 +1608,13 @@ static SQLITE_INLINE int doltliteVtabExecBound(
   return SQLITE_OK;
 }
 
-static SQLITE_INLINE const char *doltliteVtabOnConflictOr(
-  sqlite3 *db,
-  const char *zReplace,
-  const char *zIgnore,
-  const char *zFail,
-  const char *zRollback,
-  const char *zDefault
-){
+static SQLITE_INLINE const char *doltliteVtabOnConflictClause(sqlite3 *db){
   switch( sqlite3_vtab_on_conflict(db) ){
-    case SQLITE_REPLACE: return zReplace;
-    case SQLITE_IGNORE: return zIgnore;
-    case SQLITE_FAIL: return zFail;
-    case SQLITE_ROLLBACK: return zRollback;
-    default: return zDefault;
+    case SQLITE_REPLACE: return " OR REPLACE";
+    case SQLITE_IGNORE: return " OR IGNORE";
+    case SQLITE_FAIL: return " OR FAIL";
+    case SQLITE_ROLLBACK: return " OR ROLLBACK";
+    default: return "";
   }
 }
 
@@ -1603,6 +1625,16 @@ static SQLITE_INLINE const char *doltliteVcUnavailableMessage(sqlite3 *db){
   return "no database open";
 }
 
+static SQLITE_INLINE int doltliteVtabRejectStockSqlite(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db
+){
+  if( !doltliteIsStockSqliteDb(db) ) return SQLITE_OK;
+  sqlite3_free(pVtab->zErrMsg);
+  pVtab->zErrMsg = sqlite3_mprintf("%s", doltliteVcUnavailableMessage(db));
+  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+}
+
 static SQLITE_INLINE int doltliteLazyCreateTable(
   sqlite3_vtab *pBase,
   sqlite3 *db,
@@ -1610,12 +1642,8 @@ static SQLITE_INLINE int doltliteLazyCreateTable(
   const char *zCreate
 ){
   char *zErr = 0;
-  int rc;
-  if( doltliteIsStockSqliteDb(db) ){
-    sqlite3_free(pBase->zErrMsg);
-    pBase->zErrMsg = sqlite3_mprintf("%s", doltliteVcUnavailableMessage(db));
-    return pBase->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
+  int rc = doltliteVtabRejectStockSqlite(pBase, db);
+  if( rc!=SQLITE_OK ) return rc;
   if( sqlite3FindTable(db, zName, "main") ) return SQLITE_OK;
   rc = sqlite3_exec(db, zCreate, 0, 0, &zErr);
   if( rc!=SQLITE_OK ){
@@ -1626,31 +1654,28 @@ static SQLITE_INLINE int doltliteLazyCreateTable(
   return rc;
 }
 
-static SQLITE_INLINE int doltliteLazyTwoColUpdate(
+typedef struct DoltliteLazyTableSpec DoltliteLazyTableSpec;
+struct DoltliteLazyTableSpec {
+  const char *zTable;
+  const char *zVtabSchema;
+  const char *zCreateSql;
+  int nCol;
+  int bConstraintSupport;
+  int (*xAfterCreate)(sqlite3_vtab *pBase, sqlite3 *db);
+  const char *zDeleteSql;
+  const char *zUpdateFmt;
+  const char *zInsertFmt;
+};
+
+const sqlite3_module *doltliteLazyTableModule(void);
+int doltliteLazyTableUpdate(
   sqlite3_vtab *pBase,
   sqlite3 *db,
+  const DoltliteLazyTableSpec *pSpec,
   int argc,
   sqlite3_value **argv,
-  sqlite3_int64 *pRowid,
-  int (*xMaterialize)(void*),
-  void *pMat,
-  const char *zDeleteSql,
-  const char *zUpdateSql,
-  const char *zInsertSql
-){
-  int rc = xMaterialize(pMat);
-  if( rc!=SQLITE_OK ) return rc;
-  if( argc==1 ){
-    return doltliteVtabExecBound(pBase, db, zDeleteSql, argv[0], 0, 0);
-  }
-  if( sqlite3_value_type(argv[0])!=SQLITE_NULL ){
-    return doltliteVtabExecBound(pBase, db, zUpdateSql, argv[2], argv[3], argv[0]);
-  }
-  rc = doltliteVtabExecBound(pBase, db, zInsertSql, argv[2], argv[3], 0);
-  if( rc!=SQLITE_OK ) return rc;
-  if( pRowid ) *pRowid = sqlite3_last_insert_rowid(db);
-  return SQLITE_OK;
-}
+  sqlite3_int64 *pRowid
+);
 
 static SQLITE_INLINE int doltliteTableEntryDiffers(
   const struct TableEntry *a,
@@ -1754,6 +1779,19 @@ void doltliteVtabCompareShadows(
   const SchemaEntry *pToVtab, struct TableEntry *aTo, int nTo,
   int *pbDataChanged, int *pbSchemaChanged
 );
+int doltliteVtabShadowsHaveRows(
+  sqlite3 *db,
+  const SchemaEntry *pVtab,
+  struct TableEntry *aTables,
+  int nTables,
+  int *pHasRows
+);
+int doltliteMasterHasViewOrTrigger(
+  sqlite3 *db,
+  const ProllyHash *pMasterRoot,
+  u8 masterFlags,
+  int *pFound
+);
 void addRemoveIndexEntriesOfTable(
   struct TableEntry *aStaged, int *pnStaged,
   SchemaEntry *aStagedSchema, int nStagedSchema, const char *zTable
@@ -1792,6 +1830,15 @@ int doltliteCheckoutDot(
 );
 char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok);
 int doltliteCatalogRenameMate(
+  sqlite3 *db,
+  const struct TableEntry *aBase, int nBase,
+  struct TableEntry *aFrom, int nFrom,
+  struct TableEntry *aTo, int nTo,
+  const struct TableEntry *pKnown,
+  int bKnownIsFrom,
+  struct TableEntry **ppMate
+);
+int doltliteCatalogRenamePartner(
   sqlite3 *db,
   const struct TableEntry *aBase, int nBase,
   struct TableEntry *aFrom, int nFrom,
@@ -2337,6 +2384,24 @@ void doltliteFreeNameList(char **az, int n);
 int doltliteFtsIsContentless(Table *pTab);
 int doltliteRebuildVirtualTables(sqlite3 *db, char **azRebuild, int nRebuild);
 int doltliteOpenSchemaScratchDb(sqlite3 *db, sqlite3 **ppTmp);
+#define DOLTLITE_VTAB_MODE_NONE         0
+#define DOLTLITE_VTAB_MODE_RTREE        1
+#define DOLTLITE_VTAB_MODE_FTS_CONTENT  2
+#define DOLTLITE_VTAB_MODE_FTS_EXTERNAL 3
+#define DOLTLITE_VTAB_MODE_SHADOW       4
+#define DOLTLITE_VTAB_MODE_OTHER        5
+int doltliteTextIsUtf8(const unsigned char *z, int n);
+int doltliteVtabContentMode(const Table *t);
+char *doltliteFormatStatement(const char *zSql, int bTrailingNewline);
+const char *doltlitePickRowidAlias(Table *t);
+int doltliteExportVtabInserts(
+  sqlite3 *db,
+  const char *zName,
+  int bIncludeRowid,
+  const char *zInsertPrefixFmt,
+  int (*xEmitRow)(void *pCtx, const char *zPrefix, sqlite3_stmt *pStmt, int nCol),
+  void *pCtx
+);
 int doltliteTablePkSignature(sqlite3 *db, const char *zSql,
                              const char *zTableName, char **pzSig);
 int doltliteIndexSchemaRowsDifferForTable(SchemaEntry *aA, int nA,

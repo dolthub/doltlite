@@ -990,84 +990,25 @@ int doltliteNonlocalIsSchema(const char *zSchema){
                                      sizeof(NONLOCAL_SCHEMA_PREFIX)-1)==0;
 }
 
-typedef struct NonlocalVtab NonlocalVtab;
-struct NonlocalVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
-static const char *zNonlocalVtabSchema =
+static const DoltliteLazyTableSpec nonlocalLazySpec = {
+  "dolt_nonlocal_tables",
   "CREATE TABLE x(table_name TEXT NOT NULL PRIMARY KEY, target_ref TEXT, "
-  "ref_table TEXT, options TEXT)";
-
-static const char *zNonlocalCreate =
+    "ref_table TEXT, options TEXT)",
   "CREATE TABLE main.dolt_nonlocal_tables("
-  "table_name TEXT NOT NULL, target_ref TEXT, ref_table TEXT, options TEXT, "
-  "PRIMARY KEY(table_name))";
-
-static int nonlocalConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zNonlocalVtabSchema,
-      sizeof(NonlocalVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  ((NonlocalVtab*)*ppVtab)->db = db;
-  return SQLITE_OK;
-}
-
-static int nonlocalOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(sqlite3_vtab_cursor));
-}
-
-static int nonlocalMaterialize(NonlocalVtab *p){
-  return doltliteLazyCreateTable(&p->base, p->db, "dolt_nonlocal_tables",
-                                 zNonlocalCreate);
-}
-
-static int nonlocalUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
-                          sqlite3_int64 *pRowid){
-  NonlocalVtab *p = (NonlocalVtab*)pBase;
-  sqlite3_stmt *pStmt = 0;
-  const char *zSql;
-  int i;
-  int rc = nonlocalMaterialize(p);
-  if( rc!=SQLITE_OK ) return rc;
-  if( argc==1 ) return SQLITE_OK;
-  if( sqlite3_value_type(argv[0])!=SQLITE_NULL ) return SQLITE_OK;
-  switch( sqlite3_vtab_on_conflict(p->db) ){
-    case SQLITE_REPLACE:
-      zSql = "INSERT OR REPLACE INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)";
-      break;
-    case SQLITE_IGNORE:
-      zSql = "INSERT OR IGNORE INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)";
-      break;
-    default:
-      zSql = "INSERT INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)";
-      break;
-  }
-  rc = sqlite3_prepare_v2(p->db, zSql, -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  for(i=0; i<4; i++) sqlite3_bind_value(pStmt, i+1, argv[i+2]);
-  sqlite3_step(pStmt);
-  rc = sqlite3_finalize(pStmt);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  if( pRowid ) *pRowid = sqlite3_last_insert_rowid(p->db);
-  return SQLITE_OK;
-}
-
-static sqlite3_module doltliteNonlocalModule = {
-  0, 0, nonlocalConnect, doltliteVtabBestIndexEmpty, doltliteVtabDisconnect, 0,
-  nonlocalOpen, doltliteVtabClose, doltliteVtabEmptyFilter,
-  doltliteVtabEmptyNext, doltliteVtabEofAlways, doltliteVtabEmptyColumn,
-  doltliteVtabZeroRowid, nonlocalUpdate, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0
+    "table_name TEXT NOT NULL, target_ref TEXT, ref_table TEXT, options TEXT, "
+    "PRIMARY KEY(table_name))",
+  4,
+  0,
+  0,
+  0,
+  0,
+  "INSERT%s INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)"
 };
 
 int doltliteNonlocalRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_nonlocal_tables",
-                                      &doltliteNonlocalModule, 0);
+                                      doltliteLazyTableModule(),
+                                      (void*)&nonlocalLazySpec);
 }
 
 #endif

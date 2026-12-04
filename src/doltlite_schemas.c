@@ -20,12 +20,6 @@ struct SchemasRow {
   char *zFragment;
 };
 
-typedef struct SchemasVtab SchemasVtab;
-struct SchemasVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
 typedef struct SchemasCursor SchemasCursor;
 struct SchemasCursor {
   sqlite3_vtab_cursor base;
@@ -42,18 +36,6 @@ static const char *zSchemasSchema =
   "  extra    TEXT,"
   "  sql_mode TEXT"
   ")";
-
-static int schemasConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  SchemasVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zSchemasSchema, sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (SchemasVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
 
 static int schemasBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   int i;
@@ -127,7 +109,7 @@ static int schemasClose(sqlite3_vtab_cursor *pCursor){
 static int schemasFilter(sqlite3_vtab_cursor *pCursor,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   SchemasCursor *pCur = (SchemasCursor*)pCursor;
-  SchemasVtab *pVtab = (SchemasVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   sqlite3_stmt *pStmt = 0;
   sqlite3_str *pSql;
   int rc;
@@ -255,7 +237,7 @@ static int schemasRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
 }
 
 static sqlite3_module doltliteSchemasModule = {
-  0, 0, schemasConnect, schemasBestIndex, doltliteVtabDisconnect, 0,
+  0, 0, doltliteVtabConnectSchema, schemasBestIndex, doltliteVtabDisconnect, 0,
   schemasOpen, schemasClose, schemasFilter, schemasNext, schemasEof,
   schemasColumn, schemasRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
@@ -913,7 +895,8 @@ static sqlite3_module doltliteSchemasHistoryModule = {
 
 int doltliteSchemasRegister(sqlite3 *db){
   int rc = doltliteCreateShieldedModule(db, "dolt_schemas",
-                                        &doltliteSchemasModule, 0);
+                                        &doltliteSchemasModule,
+                                        (void*)zSchemasSchema);
   int i;
   for(i=0; rc==SQLITE_OK && i<ArraySize(azShName); i++){
     rc = doltliteCreateShieldedModule(db, azShName[i],
