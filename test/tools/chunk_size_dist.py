@@ -6,7 +6,7 @@ import struct
 import sys
 from statistics import mean, median, stdev
 
-MANIFEST_SIZE = 168
+MANIFEST_SIZE = 192
 INDEX_ENTRY_SIZE = 32
 HASH_SIZE = 20
 WAL_TAG_CHUNK = 0x01
