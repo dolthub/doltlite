@@ -1299,21 +1299,26 @@ int doltliteMergeAutocommitTxnBegin(sqlite3 *db, int *pbBegan){
   return rc;
 }
 
+void doltliteAbortInternalTxn(sqlite3 *db, int *pRc){
+  int rc2;
+  if( db->autoCommit ) return;
+  db->nVcInterruptMask++;
+  rc2 = sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+  if( rc2!=SQLITE_OK ){
+    sqlite3RollbackAll(db, SQLITE_OK);
+    sqlite3CloseSavepoints(db);
+    db->autoCommit = 1;
+    if( pRc ) *pRc = rc2;
+  }
+  db->nVcInterruptMask--;
+}
+
 int doltliteMergeAutocommitTxnEnd(sqlite3 *db, int bBegan, int rc){
   if( bBegan && rc==SQLITE_OK ){
     rc = doltliteCommitInternalTxn(db);
   }
-  if( bBegan && rc!=SQLITE_OK && !db->autoCommit ){
-    int rc2;
-    db->nVcInterruptMask++;
-    rc2 = sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
-    if( rc2!=SQLITE_OK ){
-      sqlite3RollbackAll(db, SQLITE_OK);
-      sqlite3CloseSavepoints(db);
-      db->autoCommit = 1;
-      rc = rc2;
-    }
-    db->nVcInterruptMask--;
+  if( bBegan && rc!=SQLITE_OK ){
+    doltliteAbortInternalTxn(db, &rc);
   }
   return rc;
 }
@@ -1387,47 +1392,6 @@ int doltliteRebuildVirtualTables(sqlite3 *db, char **azRebuild, int nRebuild){
   return rc;
 }
 
-/* A constraint's autoindex is named after its table, so a table rename
-** applied with the schema actions renames it too. */
-static int mergeReindexFollowTableRenames(
-  SchemaMergeAction *aActions, int nActions, char **azReindex, int nReindex
-){
-  int i, j;
-  for(j=0; j<nReindex; j++){
-    if( !azReindex[j]
-     || sqlite3_strnicmp(azReindex[j], "sqlite_autoindex_", 17)!=0 ){
-      continue;
-    }
-    for(i=0; i<nActions; i++){
-      const char *zTab = aActions[i].zTableName;
-      const char *zSuffix;
-      char *zNew;
-      int nTab, nOff, allDigits;
-      if( !aActions[i].zRenameTable || !zTab ) continue;
-      nTab = sqlite3Strlen30(zTab);
-      if( sqlite3_strnicmp(azReindex[j]+17, zTab, nTab)!=0
-       || azReindex[j][17+nTab]!='_' ){
-        continue;
-      }
-      nOff = 17 + nTab + 1;
-      zSuffix = azReindex[j] + nOff;
-      allDigits = zSuffix[0]!=0;
-      while( *zSuffix && allDigits ){
-        if( !sqlite3Isdigit(*zSuffix) ) allDigits = 0;
-        zSuffix++;
-      }
-      if( !allDigits ) continue;
-      zNew = sqlite3_mprintf("sqlite_autoindex_%s_%s",
-                             aActions[i].zRenameTable, azReindex[j]+nOff);
-      if( !zNew ) return SQLITE_NOMEM;
-      sqlite3_free(azReindex[j]);
-      azReindex[j] = zNew;
-      break;
-    }
-  }
-  return SQLITE_OK;
-}
-
 static int mergeRefInstallMergedCatalog(
   sqlite3 *db, const ProllyHash *pAncCat, const ProllyHash *pTheirCat,
   ProllyHash *pMergedCat, const ProllyHash *pIgnored, ProllyHash *pWorkingCat,
@@ -1437,71 +1401,23 @@ static int mergeRefInstallMergedCatalog(
   char ***pazRebuildVtabs, int *pnRebuildVtabs, char **pzErr
 ){
   ProllyHash trackedBaseHash = *pMergedCat;
-  int bBegan = 0, rc = SQLITE_OK;
+  int flags = DOLTLITE_POST_MERGE_WRAP_TXN
+      | (nMergeConflicts>0 ? DOLTLITE_POST_MERGE_IGNORE_MISSING_INDEX
+                           : DOLTLITE_POST_MERGE_ANALYZE);
+  int rc;
 
   if( xTestMergeInstall ) xTestMergeInstall(pTestMergeInstallArg);
 
-  if( *pnSchemaActions>0 || *pnReindex>0
-   || (*pnRebuildVtabs>0 && nMergeConflicts==0) ){
-    rc = doltliteMergeAutocommitTxnBegin(db, &bBegan);
-  }
-  if( rc==SQLITE_OK && *pnSchemaActions > 0 ){
-    rc = doltliteApplyMergeSchemaActions(db, pAncCat, pTheirCat,
-                                         *paSchemaActions, *pnSchemaActions,
-                                         pWorkingCat, pzErr);
-  }
-  if( rc==SQLITE_OK ){
-    rc = mergeReindexFollowTableRenames(*paSchemaActions, *pnSchemaActions,
-                                        *pazReindex, *pnReindex);
-  }
+  rc = doltliteApplyPostMergeCatalogActions(db, pAncCat, pTheirCat, pWorkingCat,
+      *paSchemaActions, *pnSchemaActions, *pazReindex, *pnReindex,
+      *pazRebuildVtabs, *pnRebuildVtabs, flags, pzErr);
   freeSchemaMergeActions(*paSchemaActions, *pnSchemaActions);
   *paSchemaActions = 0; *pnSchemaActions = 0;
-  if( rc!=SQLITE_OK ) goto install_sql_done;
-
-  /* Adopted indexes cover only their branch's rows; rebuild over merged
-  ** tables before the flush, conflicted rows included, since those hold our
-  ** value. On a conflicted merge a name may belong to an excluded
-  ** dual-rename parent that the merged schema no longer has. */
-  if( *pnReindex>0 ){
-    rc = doltliteReindexNamedIndexes(db, *pazReindex, *pnReindex,
-                                     nMergeConflicts>0);
-  }
   doltliteFreeStringArray(*pazReindex, *pnReindex);
   *pazReindex = 0; *pnReindex = 0;
-  if( rc!=SQLITE_OK ) goto install_sql_done;
-
-  /* Rebuild derived vtab shadows from merged content while the catalog
-  ** is live, including rebuildable vtabs alongside unrelated conflicts. */
-  if( *pnRebuildVtabs>0 ){
-    rc = doltliteRebuildVirtualTables(db, *pazRebuildVtabs, *pnRebuildVtabs);
-  }
   doltliteFreeStringArray(*pazRebuildVtabs, *pnRebuildVtabs);
   *pazRebuildVtabs = 0; *pnRebuildVtabs = 0;
-  if( rc!=SQLITE_OK ) goto install_sql_done;
-
-  /* sqlite_stat* is derived; ANALYZE after a clean merge. */
-  if( nMergeConflicts==0 ){
-    sqlite3_stmt *pProbe = 0;
-    int hasStat1 = 0;
-    if( sqlite3_prepare_v2(db,
-        "SELECT 1 FROM main.sqlite_master "
-        "WHERE type='table' AND name='sqlite_stat1' LIMIT 1",
-        -1, &pProbe, 0)==SQLITE_OK ){
-      if( sqlite3_step(pProbe)==SQLITE_ROW ) hasStat1 = 1;
-      sqlite3_finalize(pProbe);
-    }
-    if( hasStat1 ) (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
-  }
-
-install_sql_done:
-  rc = doltliteMergeAutocommitTxnEnd(db, bBegan, rc);
-  if( rc!=SQLITE_OK ){
-    doltliteFreeStringArray(*pazReindex, *pnReindex);
-    *pazReindex = 0; *pnReindex = 0;
-    doltliteFreeStringArray(*pazRebuildVtabs, *pnRebuildVtabs);
-    *pazRebuildVtabs = 0; *pnRebuildVtabs = 0;
-    return rc;
-  }
+  if( rc!=SQLITE_OK ) return rc;
 
   rc = sqlite3VtabSync(db, db->pVcCommand);
   if( rc!=SQLITE_OK ) return rc;
@@ -1720,19 +1636,10 @@ static int mergeRefFoldVirtualBase(
   }
   if( rc==SQLITE_OK ) rc = doltliteSwitchCatalog(db, &merged);
   if( rc==SQLITE_OK ) rc = doltlitePrimeSchemaCache(db);
-  if( rc==SQLITE_OK && nActions>0 ){
-    rc = doltliteApplyMergeSchemaActions(db, &base.catalogHash,
-        &right.catalogHash, aActions, nActions, &merged, pzErr);
-  }
-  if( rc==SQLITE_OK && nReindex>0 ){
-    rc = mergeReindexFollowTableRenames(aActions, nActions,
-        azReindex, nReindex);
-    if( rc==SQLITE_OK ){
-      rc = doltliteReindexNamedIndexes(db, azReindex, nReindex, 0);
-    }
-  }
-  if( rc==SQLITE_OK && nRebuild>0 ){
-    rc = doltliteRebuildVirtualTables(db, azRebuild, nRebuild);
+  if( rc==SQLITE_OK ){
+    rc = doltliteApplyPostMergeCatalogActions(db, &base.catalogHash,
+        &right.catalogHash, &merged, aActions, nActions,
+        azReindex, nReindex, azRebuild, nRebuild, 0, pzErr);
   }
   if( rc==SQLITE_OK ) rc = sqlite3VtabSync(db, db->pVcCommand);
   if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &merged);

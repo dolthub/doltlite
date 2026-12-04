@@ -870,4 +870,26 @@ int doltliteMergeRejectLifecycleArgs(
   const char *zOtherErr
 );
 
+void doltliteAbortInternalTxn(sqlite3 *db, int *pRc);
+
+#define DOLTLITE_POST_MERGE_WRAP_TXN              0x01
+#define DOLTLITE_POST_MERGE_IGNORE_MISSING_INDEX  0x02
+#define DOLTLITE_POST_MERGE_ANALYZE               0x04
+#define DOLTLITE_POST_MERGE_REINDEX_BEFORE_SCHEMA 0x08
+
+int doltliteApplyPostMergeCatalogActions(
+  sqlite3 *db,
+  const ProllyHash *pAncCat,
+  const ProllyHash *pTheirCat,
+  ProllyHash *pCatalogHash,
+  SchemaMergeAction *aSchemaActions,
+  int nSchemaActions,
+  char **azReindex,
+  int nReindex,
+  char **azRebuildVtabs,
+  int nRebuildVtabs,
+  int flags,
+  char **pzErr
+);
+
 #endif /* DOLTLITE_MERGE_INT_H */

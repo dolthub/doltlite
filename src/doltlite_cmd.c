@@ -5,6 +5,7 @@
 #include "prolly_hash.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_branch_int.h"
 #include "prolly_btree_int.h"
 
 #include <string.h>
@@ -1490,45 +1491,32 @@ static int persistPendingAndError(
   return SQLITE_OK;
 }
 
-static int cmdReportConflicts(
+static int cmdReportProblems(
   sqlite3 *db,
   sqlite3_context *ctx,
   int nConflicts,
-  const char *zOp
-){
-  char msg[256];
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s has %d conflict(s). Resolve and then commit with dolt_commit.",
-    zOp, nConflicts);
-  return persistPendingAndError(db, ctx, 1, msg);
-}
-
-static int cmdReportConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  const char *zOp
-){
-  char msg[256];
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s resulted in constraint violations. Resolve the rows in "
-    "dolt_constraint_violations and then commit with dolt_commit.",
-    zOp);
-  return persistPendingAndError(db, ctx, 0, msg);
-}
-
-static int cmdReportConflictsAndConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  int nConflicts,
+  int bHasViolations,
   const char *zOp
 ){
   char msg[384];
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s has %d conflict(s) and constraint violations. Resolve "
-    "dolt_conflicts and dolt_constraint_violations, then commit with "
-    "dolt_commit.",
-    zOp ? zOp : "Operation", nConflicts);
-  return persistPendingAndError(db, ctx, 1, msg);
+  const char *zLabel = zOp ? zOp : "Operation";
+  if( nConflicts>0 && bHasViolations ){
+    sqlite3_snprintf(sizeof(msg), msg,
+      "%s has %d conflict(s) and constraint violations. Resolve "
+      "dolt_conflicts and dolt_constraint_violations, then commit with "
+      "dolt_commit.",
+      zLabel, nConflicts);
+  }else if( bHasViolations ){
+    sqlite3_snprintf(sizeof(msg), msg,
+      "%s resulted in constraint violations. Resolve the rows in "
+      "dolt_constraint_violations and then commit with dolt_commit.",
+      zLabel);
+  }else{
+    sqlite3_snprintf(sizeof(msg), msg,
+      "%s has %d conflict(s). Resolve and then commit with dolt_commit.",
+      zLabel, nConflicts);
+  }
+  return persistPendingAndError(db, ctx, !bHasViolations || nConflicts>0, msg);
 }
 
 static int cmdFinishPlainAfterReport(
@@ -1556,26 +1544,11 @@ static int cmdFinishPlainAfterReport(
   return SQLITE_OK;
 }
 
-static int cmdPersistRestored(sqlite3 *db, const ProllyHash *pCatalog){
-  int rc = doltlitePersistWorkingSetWithHash(db, pCatalog);
-  if( rc==SQLITE_OK ) doltliteAdoptRollbackBaseline(db, pCatalog);
-  return rc;
-}
-
 static int cmdRollbackAutocommitConflict(
   sqlite3 *db,
-  sqlite3_context *ctx,
   DoltliteTxnState *pSaved
 ){
   int rc;
-  if( doltliteSavepointIsTopLevelTxn(db) ){
-    /* The saved catalog holds the savepoint's own unflushed writes;
-    ** RollbackAll would drop their chunks and then publish a catalog
-    ** that names them. Undo the merge inside the transaction instead. */
-    rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
-    if( rc==SQLITE_OK ) rc = doltliteVcSealTopLevelSavepointTxn(db);
-    goto report;
-  }
   sqlite3RollbackAll(db, SQLITE_OK);
   rc = doltliteRestoreTxnState(db, pSaved);
   /* Restore merge markers even if the catalog restore failed; pSaved is
@@ -1591,18 +1564,12 @@ static int cmdRollbackAutocommitConflict(
     if( rc==SQLITE_OK ) rc = rc2;
   }
   if( rc==SQLITE_OK ){
-    rc = cmdPersistRestored(db, &pSaved->sessionCatalogHash);
+    rc = doltlitePersistWorkingSetWithHash(db, &pSaved->sessionCatalogHash);
+    if( rc==SQLITE_OK ){
+      doltliteAdoptRollbackBaseline(db, &pSaved->sessionCatalogHash);
+    }
   }
   doltliteTxnStateClear(pSaved);
-report:
-  if( rc==SQLITE_OK ){
-    sqlite3_result_error(ctx,
-      "cannot merge: conflicts detected, autocommit transaction rolled back. "
-      "Run the merge inside BEGIN/COMMIT to inspect dolt_conflicts and "
-      "dolt_schema_conflicts, resolve with dolt_conflicts_resolve(), then commit "
-      "with dolt_commit(). Conflicts are never committed as conflicts",
-      -1);
-  }
   return rc;
 }
 
@@ -1611,128 +1578,91 @@ static int cmdRollbackAutocommitToSaved(
   DoltliteTxnState *pSaved
 ){
   int rc;
-  /* The saved catalog holds the writes a top-level savepoint made before
-  ** the command. Persisting it would make them durable inside a
-  ** transaction that can still roll back, so end the transaction. */
-  if( doltliteSavepointIsTopLevelTxn(db) ){
-    rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
-    if( rc==SQLITE_OK ) rc = doltliteVcSealTopLevelSavepointTxn(db);
-    return rc;
-  }
   /* One durable write: persisting the catalog before the merge and
   ** violation state are restored would leave them paired on a crash. */
   rc = doltliteApplyHardReset(db, &pSaved->sessionCatalogHash);
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionBranch(db, pSaved->zSessionBranch);
-  }
-  if( rc==SQLITE_OK ){
-    doltliteSetSessionHead(db, &pSaved->sessionHead);
-    rc = doltliteSetSessionStaged(db, &pSaved->sessionStaged);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionMergeState(
-        db, pSaved->sessionIsMerging,
-        &pSaved->sessionMergeCommit,
-        &pSaved->sessionConflictsCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionConflictsBaseCatalog(
-        db, &pSaved->sessionConflictsBaseCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionConstraintViolationsCatalog(
-        db, &pSaved->sessionConstraintViolationsCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionReplayState(
-        db, pSaved->sessionReplayKind,
-        &pSaved->sessionReplaySnapshot, &pSaved->sessionReplayStaged,
-        &pSaved->sessionReplayViolations,
-        &pSaved->sessionReplayWorkingSetBasis);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionPendingReplayCommit(db, pSaved->sessionPendingReplay);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionReplaySeries(db, &pSaved->sessionReplaySeries);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltlitePersistWorkingSet(db);
-  }
+  if( rc==SQLITE_OK ) rc = doltliteRestoreSessionFields(db, pSaved, 0);
+  if( rc==SQLITE_OK ) rc = doltlitePersistWorkingSet(db);
   doltliteTxnStateClear(pSaved);
   return rc;
 }
 
-static int cmdRollbackAutocommitConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved
-){
-  int rc = cmdRollbackAutocommitToSaved(db, pSaved);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(ctx, rc);
-    return rc;
-  }
-  sqlite3_result_error(ctx,
-    "Committing this transaction resulted in a working set with "
-    "constraint violations, transaction rolled back.", -1);
-  return SQLITE_OK;
-}
-
-static int cmdNestedRestoreOrError(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved
-){
-  int rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
-  if( rc!=SQLITE_OK ) sqlite3_result_error_code(ctx, rc);
-  return rc;
-}
-
-int doltliteCmdFinishWithConflicts(
+static int cmdFinishWithProblems(
   sqlite3 *db,
   sqlite3_context *ctx,
   DoltliteTxnState *pSaved,
   int nConflicts,
-  const char *zOp,
-  int bSealOnPlain
-){
-  int rc;
-  switch( doltliteVcTxnMode(db) ){
-  case DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE:
-    rc = cmdRollbackAutocommitConflict(db, ctx, pSaved);
-    if( rc!=SQLITE_OK ) sqlite3_result_error_code(ctx, rc);
-    return rc==SQLITE_OK ? SQLITE_OK : rc;
-  case DOLTLITE_VC_TXN_PLAIN:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConflicts(db, ctx, nConflicts, zOp), bSealOnPlain);
-  case DOLTLITE_VC_TXN_NESTED_SAVEPOINT:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConflicts(db, ctx, nConflicts, zOp), 0);
-  }
-  return SQLITE_OK;
-}
-
-int doltliteCmdFinishWithConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved,
+  int bHasViolations,
   const char *zOp,
   int bSealOnPlain,
   const char *zNestedMsg
 ){
+  char msg[384];
+  const char *zLabel = zOp ? zOp : "Operation";
+  int mode = doltliteVcTxnMode(db);
   int rc;
-  switch( doltliteVcTxnMode(db) ){
-  case DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE:
-    return cmdRollbackAutocommitConstraintViolations(db, ctx, pSaved);
-  case DOLTLITE_VC_TXN_PLAIN:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConstraintViolations(db, ctx, zOp), bSealOnPlain);
-  case DOLTLITE_VC_TXN_NESTED_SAVEPOINT:
-    rc = cmdNestedRestoreOrError(db, ctx, pSaved);
-    if( rc!=SQLITE_OK ) return rc;
+
+  if( mode==DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE ){
+    if( doltliteSavepointIsTopLevelTxn(db) ){
+      /* The saved catalog holds the top-level savepoint's own unflushed
+      ** writes; RollbackAll would drop their chunks and persisting would
+      ** make them durable inside a transaction that can still roll back. */
+      rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
+      if( rc==SQLITE_OK ) rc = doltliteVcSealTopLevelSavepointTxn(db);
+    }else if( !bHasViolations ){
+      rc = cmdRollbackAutocommitConflict(db, pSaved);
+    }else{
+      rc = cmdRollbackAutocommitToSaved(db, pSaved);
+    }
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return rc;
+    }
+    if( !bHasViolations ){
+      sqlite3_result_error(ctx,
+        "cannot merge: conflicts detected, autocommit transaction rolled back. "
+        "Run the merge inside BEGIN/COMMIT to inspect dolt_conflicts and "
+        "dolt_schema_conflicts, resolve with dolt_conflicts_resolve(), then commit "
+        "with dolt_commit(). Conflicts are never committed as conflicts",
+        -1);
+    }else if( nConflicts>0 ){
+      sqlite3_snprintf(sizeof(msg), msg,
+        "%s has %d conflict(s) and constraint violations; transaction "
+        "rolled back. Run inside BEGIN/COMMIT to inspect dolt_conflicts and "
+        "dolt_constraint_violations.",
+        zLabel, nConflicts);
+      sqlite3_result_error(ctx, msg, -1);
+    }else{
+      sqlite3_result_error(ctx,
+        "Committing this transaction resulted in a working set with "
+        "constraint violations, transaction rolled back.", -1);
+    }
+    return SQLITE_OK;
+  }
+
+  if( mode==DOLTLITE_VC_TXN_PLAIN
+   || (mode==DOLTLITE_VC_TXN_NESTED_SAVEPOINT && !bHasViolations) ){
+    int reportRc = cmdReportProblems(db, ctx, nConflicts, bHasViolations, zOp);
+    return cmdFinishPlainAfterReport(db, ctx, pSaved, reportRc,
+        mode==DOLTLITE_VC_TXN_PLAIN ? bSealOnPlain : 0);
+  }
+
+  if( mode==DOLTLITE_VC_TXN_NESTED_SAVEPOINT ){
+    rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return rc;
+    }
     if( zNestedMsg ){
       sqlite3_result_error(ctx, zNestedMsg, -1);
+    }else if( nConflicts>0 ){
+      sqlite3_snprintf(sizeof(msg), msg,
+        "%s has %d conflict(s) and constraint violations. The merge and "
+        "would-be violations have been rolled back with the enclosing "
+        "savepoint. Re-run inside BEGIN/COMMIT (no nested SAVEPOINT) to "
+        "inspect dolt_conflicts and dolt_constraint_violations.",
+        zLabel, nConflicts);
+      sqlite3_result_error(ctx, msg, -1);
     }else{
       sqlite3_result_error(ctx,
         "Merge aborted: would have introduced constraint violations. "
@@ -1742,74 +1672,32 @@ int doltliteCmdFinishWithConstraintViolations(
         "inspect the violations in dolt_constraint_violations.",
         -1);
     }
-    return SQLITE_OK;
   }
   return SQLITE_OK;
 }
 
-static int cmdRollbackAutocommitConflictsAndCVs(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved,
-  int nConflicts,
-  const char *zOp
+int doltliteCmdFinishWithConflicts(
+  sqlite3 *db, sqlite3_context *ctx, DoltliteTxnState *pSaved,
+  int nConflicts, const char *zOp, int bSealOnPlain
 ){
-  char msg[384];
-  int rc = cmdRollbackAutocommitToSaved(db, pSaved);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(ctx, rc);
-    return rc;
-  }
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s has %d conflict(s) and constraint violations; transaction "
-    "rolled back. Run inside BEGIN/COMMIT to inspect dolt_conflicts and "
-    "dolt_constraint_violations.",
-    zOp ? zOp : "Operation", nConflicts);
-  sqlite3_result_error(ctx, msg, -1);
-  return SQLITE_OK;
+  return cmdFinishWithProblems(db, ctx, pSaved, nConflicts, 0,
+                               zOp, bSealOnPlain, 0);
+}
+
+int doltliteCmdFinishWithConstraintViolations(
+  sqlite3 *db, sqlite3_context *ctx, DoltliteTxnState *pSaved,
+  const char *zOp, int bSealOnPlain, const char *zNestedMsg
+){
+  return cmdFinishWithProblems(db, ctx, pSaved, 0, 1,
+                               zOp, bSealOnPlain, zNestedMsg);
 }
 
 int doltliteCmdFinishWithConflictsAndConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved,
-  int nConflicts,
-  const char *zOp,
-  int bSealOnPlain,
-  const char *zNestedMsg
+  sqlite3 *db, sqlite3_context *ctx, DoltliteTxnState *pSaved,
+  int nConflicts, const char *zOp, int bSealOnPlain, const char *zNestedMsg
 ){
-  int rc;
-  if( nConflicts<=0 ){
-    return doltliteCmdFinishWithConstraintViolations(
-        db, ctx, pSaved, zOp, bSealOnPlain, zNestedMsg);
-  }
-  switch( doltliteVcTxnMode(db) ){
-  case DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE:
-    return cmdRollbackAutocommitConflictsAndCVs(
-        db, ctx, pSaved, nConflicts, zOp);
-  case DOLTLITE_VC_TXN_PLAIN:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConflictsAndConstraintViolations(
-            db, ctx, nConflicts, zOp),
-        bSealOnPlain);
-  case DOLTLITE_VC_TXN_NESTED_SAVEPOINT:
-    rc = cmdNestedRestoreOrError(db, ctx, pSaved);
-    if( rc!=SQLITE_OK ) return rc;
-    if( zNestedMsg ){
-      sqlite3_result_error(ctx, zNestedMsg, -1);
-    }else{
-      char msg[384];
-      sqlite3_snprintf(sizeof(msg), msg,
-        "%s has %d conflict(s) and constraint violations. The merge and "
-        "would-be violations have been rolled back with the enclosing "
-        "savepoint. Re-run inside BEGIN/COMMIT (no nested SAVEPOINT) to "
-        "inspect dolt_conflicts and dolt_constraint_violations.",
-        zOp ? zOp : "Operation", nConflicts);
-      sqlite3_result_error(ctx, msg, -1);
-    }
-    return SQLITE_OK;
-  }
-  return SQLITE_OK;
+  return cmdFinishWithProblems(db, ctx, pSaved, nConflicts>0 ? nConflicts : 0,
+                               1, zOp, bSealOnPlain, zNestedMsg);
 }
 
 int doltliteCmdSourceResultError(

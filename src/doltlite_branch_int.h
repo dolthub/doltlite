@@ -37,6 +37,12 @@ int doltliteVcSealRefMutationTxn(
 extern sqlite3_module doltliteBranchesModule;
 extern sqlite3_module doltliteRemoteBranchesModule;
 
+int doltliteRestoreSessionFields(
+  sqlite3 *db,
+  const DoltliteTxnState *p,
+  int bSetWsBasis
+);
+
 void doltCheckoutFunc(sqlite3_context*, int, sqlite3_value**);
 void doltConnectBranchFunc(sqlite3_context*, int, sqlite3_value**);
 

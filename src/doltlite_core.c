@@ -160,6 +160,50 @@ int doltliteSaveTxnState(sqlite3 *db, DoltliteTxnState *p){
   return rc;
 }
 
+int doltliteRestoreSessionFields(
+  sqlite3 *db,
+  const DoltliteTxnState *p,
+  int bSetWsBasis
+){
+  int rc;
+  rc = doltliteSetSessionBranch(db, p->zSessionBranch);
+  if( rc==SQLITE_OK ){
+    if( bSetWsBasis ){
+      ChunkStore *cs = doltliteGetChunkStore(db);
+      /* The restored catalog belongs to its saved snapshot, even if the refs
+      ** reload picked up a peer's newer working set. */
+      if( cs ) chunkStoreSetWorkingSetBasis(cs, p->zSessionBranch, &p->wsBasis);
+    }
+    doltliteSetSessionHead(db, &p->sessionHead);
+    rc = doltliteSetSessionStaged(db, &p->sessionStaged);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteSetSessionMergeState(db, p->sessionIsMerging,
+                                      &p->sessionMergeCommit,
+                                      &p->sessionConflictsCatalog);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteSetSessionConflictsBaseCatalog(
+        db, &p->sessionConflictsBaseCatalog);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteSetSessionConstraintViolationsCatalog(
+        db, &p->sessionConstraintViolationsCatalog);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteSetSessionReplayState(db, p->sessionReplayKind,
+        &p->sessionReplaySnapshot, &p->sessionReplayStaged,
+        &p->sessionReplayViolations, &p->sessionReplayWorkingSetBasis);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteSetSessionPendingReplayCommit(db, p->sessionPendingReplay);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteSetSessionReplaySeries(db, &p->sessionReplaySeries);
+  }
+  return rc;
+}
+
 int doltliteRestoreTxnState(sqlite3 *db, DoltliteTxnState *p){
   ChunkStore *cs;
   int rc;
@@ -209,37 +253,7 @@ int doltliteRestoreTxnState(sqlite3 *db, DoltliteTxnState *p){
   }
   if( rcFirst==SQLITE_OK ) rcFirst = rc;
 
-  rc = doltliteSetSessionBranch(db, p->zSessionBranch);
-  if( rc==SQLITE_OK ){
-    /* The restored catalog belongs to its saved snapshot, even if the refs
-    ** reload picked up a peer's newer working set. */
-    chunkStoreSetWorkingSetBasis(cs, p->zSessionBranch, &p->wsBasis);
-    doltliteSetSessionHead(db, &p->sessionHead);
-    rc = doltliteSetSessionStaged(db, &p->sessionStaged);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionMergeState(db, p->sessionIsMerging,
-                                      &p->sessionMergeCommit,
-                                      &p->sessionConflictsCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionConflictsBaseCatalog(db, &p->sessionConflictsBaseCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionConstraintViolationsCatalog(
-        db, &p->sessionConstraintViolationsCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionReplayState(db, p->sessionReplayKind,
-        &p->sessionReplaySnapshot, &p->sessionReplayStaged,
-        &p->sessionReplayViolations, &p->sessionReplayWorkingSetBasis);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionPendingReplayCommit(db, p->sessionPendingReplay);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionReplaySeries(db, &p->sessionReplaySeries);
-  }
+  rc = doltliteRestoreSessionFields(db, p, 1);
   if( rcFirst==SQLITE_OK ) rcFirst = rc;
   if( rcFirst!=SQLITE_OK || bSwept || (bRefsMoved && db->autoCommit) ){
     doltliteInvalidateSessionWorkingState(db);
