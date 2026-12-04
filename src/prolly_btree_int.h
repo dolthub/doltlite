@@ -752,10 +752,7 @@ void refreshCursorRoot(BtCursor*);
 int applyMutMapToTableRoot(BtShared*, struct TableEntry*, ProllyMutMap*);
 void doltliteBtreeCarryNocaseNulMemo(struct TableEntry*, ProllyMutMap*,
                                      const ProllyHash*);
-void doltliteBtreeCarryNumericDescMemo(struct TableEntry*, ProllyMutMap*,
-                                       const ProllyHash*);
 int doltliteBtreeNocaseNulInsert(BtCursor*, const u8*, int);
-int doltliteBtreeNumericDescInsert(BtCursor*, const u8*, int);
 void doltliteBtreeDropOrderMemos(Btree*);
 int flushAllPending(Btree*, BtShared*, Pgno);
 void doltliteBtreeReleasePresence(Btree *p);

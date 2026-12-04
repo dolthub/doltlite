@@ -52,7 +52,6 @@ int applyMutMapToTableRoot(
   if( rc!=SQLITE_OK ) return rc;
 
   doltliteBtreeCarryNocaseNulMemo(pTE, pMap, &mut.newRoot);
-  doltliteBtreeCarryNumericDescMemo(pTE, pMap, &mut.newRoot);
   pTE->root = mut.newRoot;
   return SQLITE_OK;
 }
@@ -1530,9 +1529,6 @@ static int btCursorInsertImpl(
   if( rc==SQLITE_OK && !pCur->curIntKey ){
     rc = doltliteBtreeNocaseNulInsert(
         pCur, (const u8*)pPayload->pKey, (int)pPayload->nKey);
-    if( rc==SQLITE_OK ){
-      rc = doltliteBtreeNumericDescInsert(pCur, pSortKey, nSortKey);
-    }
   }
   if( rc!=SQLITE_OK ){
     return rc;
