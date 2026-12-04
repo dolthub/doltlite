@@ -54,4 +54,49 @@ int doltliteConstraintViolationsRegister(sqlite3 *db);
 void *doltliteGetCvBatch(sqlite3 *db);
 void doltliteSetCvBatch(sqlite3 *db, void *pBatch);
 
+int doltliteMergeMainTableExists(sqlite3 *db, const char *zTable, int *pExists);
+
+typedef int (*DlFramedStoreBytes)(
+  sqlite3 *db, ChunkStore *cs, const u8 *pData, int nData, int nTables
+);
+typedef int (*DlCatalogGetHash)(sqlite3 *db, ProllyHash *pHash);
+typedef int (*DlCatalogSetHash)(sqlite3 *db, const ProllyHash *pHash);
+
+int dlFramedLoadAllHash(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  size_t szTable,
+  size_t offName,
+  size_t offNRows,
+  size_t offARows,
+  void **ppTables, int *pnTables,
+  void (*xFreeTables)(void *aTables, int nTables)
+);
+int dlFramedLoadNamedHash(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  char **pzName, int *pnRows, void **ppRows, int *pFound
+);
+void dlRowDeletesFinishStatement(
+  Vdbe *pStmt,
+  void **ppDeletes,
+  const DlFramedCodec *pCodec,
+  DlCatalogGetHash xGetCatalog,
+  DlCatalogSetHash xSetCatalog,
+  DlFramedStoreBytes xStoreBytes
+);
+int dlRowDeletesVtabUpdate(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db,
+  const char *zTableName,
+  int bViolations,
+  const char *zErrMsg,
+  int nArg,
+  sqlite3_value **apArg
+);
+int dlRowVtabBestIndexCost10(sqlite3_vtab *v, sqlite3_index_info *p);
+
 #endif

@@ -4,41 +4,6 @@
 #include "doltlite_merge_int.h"
 #include "vdbeInt.h"
 
-/* DoltliteColInfo omits VIRTUAL columns, so aColToRec[i] is not declared
-** column i. Match the stored column by name. */
-static int partialNamedField(const DoltliteColInfo *pCols, const char *zName){
-  int j;
-  if( !pCols || !pCols->azName || !zName ) return -1;
-  for(j=0; j<pCols->nCol; j++){
-    if( pCols->azName[j] && sqlite3_stricmp(pCols->azName[j], zName)==0 ){
-      return pCols->aColToRec ? pCols->aColToRec[j] : j;
-    }
-  }
-  return -1;
-}
-
-static int partialStoredSlot(
-  const Table *pTab,
-  const DoltliteColInfo *pCols,
-  int iCol
-){
-  int j, nBefore = 0;
-  int iField = partialNamedField(pCols, pTab->aCol[iCol].zCnName);
-  if( iField>=0 ) return iField;
-  if( !pCols || pCols->bHasRowid ){
-    for(j=0; j<iCol; j++){
-      if( !doltliteColumnIsVirtual(pTab, j) ) nBefore++;
-    }
-    return nBefore;
-  }
-  for(j=0; j<iCol; j++){
-    if( doltliteColumnIsVirtual(pTab, j) ) continue;
-    if( pTab->aCol[j].colFlags & COLFLAG_PRIMKEY ) continue;
-    nBefore++;
-  }
-  return pCols->nPk + nBefore;
-}
-
 /* Record every member of a colliding group, including pre-merge
 ** rows. Dolt records both sides; the other detectors' skip halved this.
 ** pPk non-NULL selects the WITHOUT ROWID fetch; rowid is then ignored. */
@@ -104,14 +69,8 @@ static int uniqueIndexRecordHasNull(UnpackedRecord *pRecord, int nKeyCol){
 }
 
 static int uniqueNextToken(const char **pz, int *pType){
-  int n;
-  while( **pz ){
-    n = sqlite3GetToken((const u8*)*pz, pType);
-    if( n<=0 || *pType==TK_ILLEGAL ) return -1;
-    if( *pType!=TK_SPACE && *pType!=TK_COMMENT ) return n;
-    *pz += n;
-  }
-  return 0;
+  int n = doltliteMergeNextSqlToken(pz, pType);
+  return (n>0 && *pType==TK_ILLEGAL) ? -1 : n;
 }
 
 static char *uniqueIndexWhereFromSql(const char *zSql, int *pRc){
@@ -187,7 +146,7 @@ int doltlitePartialIndexMatchesRecord(
   Table *pTab;
   sqlite3_stmt *pStmt = 0;
   DoltliteRecordInfo info = {0};
-  int i, iParam, rc;
+  int rc;
 
   *pMatch = 0;
   if( !zWhere || !zWhere[0] ){
@@ -210,39 +169,9 @@ int doltlitePartialIndexMatchesRecord(
     }
     if( ppCached ) *ppCached = pStmt;
   }
-  for(i=0, iParam=1; i<pTab->nCol && rc==SQLITE_OK; i++){
-    int iField;
-    DoltliteSerialValue v;
-    if( doltliteColumnIsVirtual(pTab, i) ) continue;
-    if( HasRowid(pTab) && i==pTab->iPKey ){
-      rc = sqlite3_bind_int64(pStmt, iParam, intKey);
-      iParam++;
-      continue;
-    }
-    iField = partialStoredSlot(pTab, pCols, i);
-    if( iField<0 || iField>=info.nField ){
-      rc = doltliteBindColumnDefault(db, pStmt, iParam, pTab, i);
-      iParam++;
-      continue;
-    }
-    rc = doltliteSerialValueFromField(pRec, nRec, &info, iField, &v);
-    if( rc!=SQLITE_OK ) break;
-    if( v.eType==SQLITE_NULL ){
-      rc = sqlite3_bind_null(pStmt, iParam);
-    }else if( v.eType==SQLITE_INTEGER ){
-      rc = sqlite3_bind_int64(pStmt, iParam, v.i);
-    }else if( v.eType==SQLITE_FLOAT ){
-      rc = sqlite3_bind_double(pStmt, iParam, v.r);
-    }else if( v.eType==SQLITE_TEXT ){
-      rc = sqlite3_bind_text(pStmt, iParam, (const char*)v.p, v.n, SQLITE_TRANSIENT);
-    }else{
-      rc = sqlite3_bind_blob(pStmt, iParam, v.p, v.n, SQLITE_TRANSIENT);
-    }
-    iParam++;
-  }
-  if( rc==SQLITE_OK && HasRowid(pTab) ){
-    rc = sqlite3_bind_int64(pStmt, pTab->nNVCol+1, intKey);
-  }
+  rc = doltliteBindRecordToExprStmt(db, pStmt, pTab, pRec, nRec, &info,
+                                    pCols, HasRowid(pTab) ? pTab->iPKey : -1,
+                                    HasRowid(pTab), intKey);
   if( rc==SQLITE_OK ){
     rc = sqlite3_step(pStmt);
     if( rc==SQLITE_ROW ){
@@ -285,35 +214,6 @@ struct UniqueIndexEntry {
 };
 
 #ifndef SQLITE_OMIT_GENERATED_COLUMNS
-static int uniqueBindStoredColumn(
-  sqlite3 *db,
-  sqlite3_stmt *pStmt,
-  int iParam,
-  const u8 *pRecord,
-  int nRecord,
-  const DoltliteRecordInfo *pInfo,
-  Table *pTab,
-  int iColumn
-){
-  DoltliteSerialValue v;
-  int iField;
-  int rc;
-  iField = mergeConstraintStoredField(pTab, iColumn);
-  if( iField<0 || iField>=pInfo->nField ){
-    return doltliteBindColumnDefault(db, pStmt, iParam, pTab, iColumn);
-  }
-  rc = doltliteSerialValueFromField(pRecord, nRecord, pInfo, iField, &v);
-  if( rc!=SQLITE_OK ) return rc;
-  if( v.eType==SQLITE_NULL ) return sqlite3_bind_null(pStmt, iParam);
-  if( v.eType==SQLITE_INTEGER ) return sqlite3_bind_int64(pStmt, iParam, v.i);
-  if( v.eType==SQLITE_FLOAT ) return sqlite3_bind_double(pStmt, iParam, v.r);
-  if( v.eType==SQLITE_TEXT ){
-    return sqlite3_bind_text(pStmt, iParam, (const char*)v.p, v.n,
-                             SQLITE_TRANSIENT);
-  }
-  return sqlite3_bind_blob(pStmt, iParam, v.p, v.n, SQLITE_TRANSIENT);
-}
-
 /* A VIRTUAL column is not a field of the WITHOUT ROWID record. Evaluate its
 ** generation expression via SQLite's code generator against the stored
 ** columns of the record. */
@@ -329,8 +229,7 @@ static int uniqueEvalVirtualColumn(
 ){
   sqlite3_stmt *pStmt = 0;
   Expr *pExpr;
-  sqlite3_value *pVal;
-  int i, iParam, eType, n, rc;
+  int rc;
 
   *ppOwned = 0;
   memset(pOut, 0, sizeof(*pOut));
@@ -339,47 +238,13 @@ static int uniqueEvalVirtualColumn(
   if( !pExpr ) return SQLITE_CORRUPT;
   rc = doltlitePrepareIndexExpr(db, pTab, pExpr, iCol, &pStmt);
   if( rc!=SQLITE_OK ) return rc;
-  for(i=0, iParam=1; i<pTab->nCol && rc==SQLITE_OK; i++){
-    if( doltliteColumnIsVirtual(pTab, i) ) continue;
-    rc = uniqueBindStoredColumn(
-        db, pStmt, iParam++, pRecord, nRecord, pInfo, pTab, i);
-  }
-  if( rc==SQLITE_OK ) rc = sqlite3_step(pStmt);
-  if( rc!=SQLITE_ROW ){
+  rc = doltliteBindRecordToExprStmt(db, pStmt, pTab, pRecord, nRecord,
+                                    pInfo, 0, -1, 0, 0);
+  if( rc!=SQLITE_OK ){
     sqlite3_finalize(pStmt);
-    return rc==SQLITE_DONE ? SQLITE_ERROR : rc;
+    return rc;
   }
-  pVal = sqlite3_column_value(pStmt, 0);
-  eType = sqlite3_value_type(pVal);
-  if( eType==SQLITE_INTEGER ){
-    pOut->eType = SQLITE_INTEGER;
-    pOut->i = sqlite3_value_int64(pVal);
-  }else if( eType==SQLITE_FLOAT ){
-    pOut->eType = SQLITE_FLOAT;
-    pOut->r = sqlite3_value_double(pVal);
-  }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    const void *pSrc = 0;
-    rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
-    if( rc!=SQLITE_OK ){
-      sqlite3_finalize(pStmt);
-      return rc;
-    }
-    *ppOwned = sqlite3_malloc(n ? n : 1);
-    if( !*ppOwned ){
-      sqlite3_finalize(pStmt);
-      return SQLITE_NOMEM;
-    }
-    if( n>0 ){
-      memcpy(*ppOwned, pSrc, (size_t)n);
-    }
-    pOut->eType = eType;
-    pOut->p = *ppOwned;
-    pOut->n = n;
-  }else{
-    pOut->eType = SQLITE_NULL;
-  }
-  sqlite3_finalize(pStmt);
-  return SQLITE_OK;
+  return doltliteStepExprToSerialValue(pStmt, 1, pOut, ppOwned);
 }
 #endif
 
@@ -613,12 +478,13 @@ static int uniqueReportCollisions(
   return rc;
 }
 
-static int detectUniqueViolationsForIndex(
+static int detectUniqueViolationsByScan(
   sqlite3 *db,
   const char *zTable,
   Index *pIdx,
   const char *zSelect,
   const char *zJson,
+  const MergePkInfo *pPk,
   int *pnFound,
   char **pzErrMsg
 ){
@@ -626,28 +492,33 @@ static int detectUniqueViolationsForIndex(
   KeyInfo *pKeyInfo = 0;
   UniqueIndexEntry *aEntry = 0;
   char *zQuery = 0;
+  char *zWhere = 0;
+  char *zRowid = 0;
+  const char *zKeyCols;
   int nEntry = 0;
   int nAlloc = 0;
   int rc;
-  char *zRowid = 0;
 
-  rc = loadMergeRowidSql(db, zTable, &zRowid, pzErrMsg);
-  if( rc!=SQLITE_OK ) goto unique_done;
+  if( pPk ){
+    if( pPk->nPk<=0 || !pPk->zPkCols ) return SQLITE_CORRUPT;
+    zKeyCols = pPk->zPkCols;
+  }else{
+    rc = loadMergeRowidSql(db, zTable, &zRowid, pzErrMsg);
+    if( rc!=SQLITE_OK ) goto unique_done;
+    zKeyCols = zRowid;
+  }
   pKeyInfo = uniqueIndexKeyInfo(db, pIdx, &rc);
   if( !pKeyInfo ) goto unique_done;
-  {
-    char *zWhere = 0;
-    rc = doltlitePartialIndexWhereSql(db, pIdx, &zWhere);
-    if( rc!=SQLITE_OK ) goto unique_done;
-    if( zWhere ){
-      zQuery = sqlite3_mprintf(
-          "SELECT %s, %s FROM main.\"%w\" NOT INDEXED WHERE (%s\n)",
-          zRowid, zSelect, zTable, zWhere);
-      sqlite3_free(zWhere);
-    }else{
-      zQuery = sqlite3_mprintf(
-          "SELECT %s, %s FROM main.\"%w\" NOT INDEXED", zRowid, zSelect, zTable);
-    }
+  rc = doltlitePartialIndexWhereSql(db, pIdx, &zWhere);
+  if( rc!=SQLITE_OK ) goto unique_done;
+  if( zWhere ){
+    zQuery = sqlite3_mprintf(
+        "SELECT %s, %s FROM main.\"%w\" NOT INDEXED WHERE (%s\n)",
+        zKeyCols, zSelect, zTable, zWhere);
+  }else{
+    zQuery = sqlite3_mprintf(
+        "SELECT %s, %s FROM main.\"%w\" NOT INDEXED",
+        zKeyCols, zSelect, zTable);
   }
   if( !zQuery ){ rc = SQLITE_NOMEM; goto unique_done; }
   rc = mergeConstraintPrepareNoStrict(db, zTable, 0, 0, zQuery, 1, &pScan);
@@ -657,10 +528,21 @@ static int detectUniqueViolationsForIndex(
     UniqueIndexEntry entry;
 
     memset(&entry, 0, sizeof(entry));
-    entry.rowid = sqlite3_column_int64(pScan, 0);
-    entry.pKey = buildRecordFromStmtCols(
-        pScan, 1, pIdx->nKeyCol, &entry.nKey);
-    if( !entry.pKey ){ rc = SQLITE_NOMEM; break; }
+    if( pPk ){
+      entry.pPk = buildRecordFromStmtCols(pScan, 0, pPk->nPk, &entry.nPk);
+      entry.pKey = buildRecordFromStmtCols(
+          pScan, pPk->nPk, pIdx->nKeyCol, &entry.nKey);
+      if( !entry.pPk || !entry.pKey ){
+        uniqueEntryClear(db, &entry);
+        rc = SQLITE_NOMEM;
+        break;
+      }
+    }else{
+      entry.rowid = sqlite3_column_int64(pScan, 0);
+      entry.pKey = buildRecordFromStmtCols(
+          pScan, 1, pIdx->nKeyCol, &entry.nKey);
+      if( !entry.pKey ){ rc = SQLITE_NOMEM; break; }
+    }
     rc = uniqueEntryUnpack(db, pKeyInfo, pIdx, &entry);
     if( rc!=SQLITE_OK ){
       uniqueEntryClear(db, &entry);
@@ -679,11 +561,12 @@ static int detectUniqueViolationsForIndex(
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   if( rc==SQLITE_OK ){
     rc = uniqueReportCollisions(
-        db, zTable, pIdx, zJson, aEntry, nEntry, 0, pnFound);
+        db, zTable, pIdx, zJson, aEntry, nEntry, pPk, pnFound);
   }
 
 unique_done:
   rc = finishConstraintStmt(pScan, rc);
+  sqlite3_free(zWhere);
   sqlite3_free(zRowid);
   sqlite3_free(zQuery);
   uniqueIndexEntriesFree(db, aEntry, nEntry);
@@ -1021,83 +904,6 @@ static int uniqueIndexExprLists(
   return SQLITE_OK;
 }
 
-static int detectUniqueExprViolationsWithoutRowid(
-  sqlite3 *db,
-  const char *zTable,
-  Index *pIdx,
-  const char *zSelect,
-  const char *zJson,
-  const MergePkInfo *pPk,
-  int *pnFound
-){
-  sqlite3_stmt *pScan = 0;
-  KeyInfo *pKeyInfo = 0;
-  UniqueIndexEntry *aEntry = 0;
-  char *zQuery = 0;
-  char *zWhere = 0;
-  int nEntry = 0;
-  int nAlloc = 0;
-  int rc;
-
-  if( !pPk || pPk->nPk<=0 || !pPk->zPkCols ) return SQLITE_CORRUPT;
-  pKeyInfo = uniqueIndexKeyInfo(db, pIdx, &rc);
-  if( !pKeyInfo ) goto expr_wo_done;
-  rc = doltlitePartialIndexWhereSql(db, pIdx, &zWhere);
-  if( rc!=SQLITE_OK ) goto expr_wo_done;
-  if( zWhere ){
-    zQuery = sqlite3_mprintf(
-        "SELECT %s, %s FROM main.\"%w\" NOT INDEXED WHERE (%s\n)",
-        pPk->zPkCols, zSelect, zTable, zWhere);
-  }else{
-    zQuery = sqlite3_mprintf(
-        "SELECT %s, %s FROM main.\"%w\" NOT INDEXED",
-        pPk->zPkCols, zSelect, zTable);
-  }
-  if( !zQuery ){ rc = SQLITE_NOMEM; goto expr_wo_done; }
-  rc = mergeConstraintPrepareNoStrict(db, zTable, 0, 0, zQuery, 1, &pScan);
-  if( rc!=SQLITE_OK ) goto expr_wo_done;
-
-  while( (rc = sqlite3_step(pScan))==SQLITE_ROW ){
-    UniqueIndexEntry entry;
-    memset(&entry, 0, sizeof(entry));
-    entry.pPk = buildRecordFromStmtCols(pScan, 0, pPk->nPk, &entry.nPk);
-    entry.pKey = buildRecordFromStmtCols(
-        pScan, pPk->nPk, pIdx->nKeyCol, &entry.nKey);
-    if( !entry.pPk || !entry.pKey ){
-      uniqueEntryClear(db, &entry);
-      rc = SQLITE_NOMEM;
-      break;
-    }
-    rc = uniqueEntryUnpack(db, pKeyInfo, pIdx, &entry);
-    if( rc!=SQLITE_OK ){
-      uniqueEntryClear(db, &entry);
-      break;
-    }
-    if( uniqueIndexRecordHasNull(entry.pUnpacked, pIdx->nKeyCol) ){
-      uniqueEntryClear(db, &entry);
-      continue;
-    }
-    rc = uniqueEntryPush(&aEntry, &nEntry, &nAlloc, &entry);
-    if( rc!=SQLITE_OK ){
-      uniqueEntryClear(db, &entry);
-      break;
-    }
-  }
-  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
-  if( rc==SQLITE_OK ){
-    rc = uniqueReportCollisions(
-        db, zTable, pIdx, zJson, aEntry, nEntry, pPk, pnFound);
-  }
-
-expr_wo_done:
-  rc = finishConstraintStmt(pScan, rc);
-  sqlite3_free(zWhere);
-  sqlite3_free(zQuery);
-  uniqueIndexEntriesFree(db, aEntry, nEntry);
-  sqlite3KeyInfoUnref(pKeyInfo);
-  return rc;
-}
-
 static int uniqueWalkTable(
   sqlite3 *db,
   const char *zTable,
@@ -1217,12 +1023,10 @@ static int uniqueWalkTable(
         zJson = zJsonCols;
       }
       if( rc==SQLITE_OK && supported && zSelect && *zSelect ){
-        if( hasRowid ){
-          rc = detectUniqueViolationsForIndex(
-              db, zTable, pIdx, zSelect, zJson, pnFound, pWalk->pzErrMsg);
-        }else if( hasExpr ){
-          rc = detectUniqueExprViolationsWithoutRowid(
-              db, zTable, pIdx, zSelect, zJson, &pkInfo, pnFound);
+        if( hasRowid || hasExpr ){
+          rc = detectUniqueViolationsByScan(
+              db, zTable, pIdx, zSelect, zJson, hasRowid ? 0 : &pkInfo,
+              pnFound, pWalk->pzErrMsg);
         }else{
           rc = detectUniqueViolationsForIndexWithoutRowid(
               db, doltliteFindTableByNameNoCase(aCur, nCur, zTable),

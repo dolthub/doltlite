@@ -6,19 +6,15 @@
 ** reads added columns at the right ordinal. Missing fields take declared
 ** defaults; encoded NULLs stay NULL. */
 
-static int mergeNextSqlTok(const unsigned char **pz, int *pType){
-  int n;
-  while( **pz ){
-    n = sqlite3GetToken(*pz, pType);
-    if( n<=0 || *pType==TK_ILLEGAL ) return 0;
-    *pz += n;
-    if( *pType!=TK_SPACE && *pType!=TK_COMMENT ) return 1;
-  }
-  return 0;
+static int mergeNextSqlTok(const char **pz, int *pType){
+  int n = doltliteMergeNextSqlToken(pz, pType);
+  if( n<=0 || *pType==TK_ILLEGAL ) return 0;
+  *pz += n;
+  return 1;
 }
 
 int mergeTriggerIsInsteadOf(const char *zSql){
-  const unsigned char *z = (const unsigned char*)zSql;
+  const char *z = zSql;
   int tt = 0;
   if( !z ) return 0;
   if( !mergeNextSqlTok(&z, &tt) || tt!=TK_CREATE ) return 0;
@@ -70,9 +66,7 @@ void freeConflictRows(DoltliteConflictRow *aRows, int nRows){
 }
 
 void freeAddedColumns(char **azCols, int nCols){
-  int i;
-  for(i=0; i<nCols; i++) sqlite3_free(azCols[i]);
-  sqlite3_free(azCols);
+  doltliteFreeStringArray(azCols, nCols);
 }
 
 int appendConflictTable(
@@ -1747,9 +1741,7 @@ merge_cleanup:
 #endif
 
 void doltliteFreeNameList(char **az, int n){
-  int i;
-  for(i=0; i<n; i++) sqlite3_free(az[i]);
-  sqlite3_free(az);
+  doltliteFreeStringArray(az, n);
 }
 
 /* Rebuild adopted indexes with uniqueness off. Collisions must surface

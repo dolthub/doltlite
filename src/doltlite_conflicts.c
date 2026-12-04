@@ -170,23 +170,11 @@ static int loadAllConflicts(
   ConflictTableInfo **ppTables, int *pnTables
 ){
   ProllyHash hash;
-  u8 *data = 0;
-  int nData = 0;
-  int rc;
-
-  rc = doltliteGetSessionConflictsCatalog(db, &hash);
+  int rc = doltliteGetSessionConflictsCatalog(db, &hash);
   if( rc!=SQLITE_OK ) return rc;
-  if( prollyHashIsEmpty(&hash) ){
-    *ppTables = 0;
-    *pnTables = 0;
-    return SQLITE_OK;
-  }
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc==SQLITE_OK ){
-    rc = deserializeAllConflicts(data, nData, ppTables, pnTables);
-  }
-  sqlite3_free(data);
-  return rc;
+  return dlFramedLoadAllHash(cs, &hash, conflictCodec(),
+      DL_FRAMED_TABLE(ConflictTableInfo, zName, nConflicts, aRows),
+      (void**)ppTables, pnTables, freeConflictTablesVoid);
 }
 
 int doltliteRenameConflictTables(
@@ -273,22 +261,15 @@ static int loadConflictTable(
   int *pFound
 ){
   ProllyHash hash;
-  u8 *data = 0; int nData = 0;
   void *aRows = 0;
   int rc;
 
   memset(pTable, 0, sizeof(*pTable));
   *pFound = 0;
-
   rc = doltliteGetSessionConflictsCatalog(db, &hash);
   if( rc!=SQLITE_OK ) return rc;
-  if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
-
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = dlFramedLoadNamed(data, nData, conflictCodec(), zTableName,
-                         &pTable->zName, &pTable->nConflicts, &aRows, pFound);
-  sqlite3_free(data);
+  rc = dlFramedLoadNamedHash(cs, &hash, conflictCodec(), zTableName,
+                             &pTable->zName, &pTable->nConflicts, &aRows, pFound);
   pTable->aRows = (DoltliteConflictRow*)aRows;
   if( rc!=SQLITE_OK ){
     freeConflictTable(pTable);
@@ -353,36 +334,6 @@ static int storeConflictBytes(
     return doltliteVcSealActiveSavepoints(db);
   }
   return SQLITE_OK;
-}
-
-static int deleteConflictRowsFromCatalog(
-  sqlite3 *db,
-  ChunkStore *cs,
-  const char *zTableName,
-  const i64 *aRowid,
-  int nRowid
-){
-  ProllyHash hash;
-  u8 *data = 0;
-  u8 *out = 0;
-  int nData = 0, nOut = 0, nOutTables = 0;
-  int deleted = 0;
-  int rc;
-
-  rc = doltliteGetSessionConflictsCatalog(db, &hash);
-  if( rc!=SQLITE_OK ) return rc;
-  if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
-
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = dlFramedDeleteRows(data, nData, conflictCodec(), zTableName,
-                          aRowid, nRowid, &out, &nOut, &nOutTables, &deleted);
-  sqlite3_free(data);
-  if( rc==SQLITE_OK && deleted ){
-    rc = storeConflictBytes(db, cs, out, nOut, nOutTables);
-  }
-  sqlite3_free(out);
-  return rc;
 }
 
 static int removeConflictTableFromCatalog(
@@ -1098,14 +1049,6 @@ static sqlite3_module schemaConflictsModule = {
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
-typedef struct CfRowVtab CfRowVtab;
-struct CfRowVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-  char *zTableName;
-  DoltliteColInfo cols;
-};
-
 typedef struct CfRowCur CfRowCur;
 struct CfRowCur {
   sqlite3_vtab_cursor base;
@@ -1162,7 +1105,7 @@ static int cfrConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
   return doltliteVtabConnectUserTable(db, argc, argv, "dolt_conflicts_",
-                                      sizeof(CfRowVtab), cfrBuildSchema,
+                                      sizeof(DoltliteVtabCommon), cfrBuildSchema,
                                       ppVtab, pzErr);
 }
 
@@ -1183,7 +1126,7 @@ static int cfrClose(sqlite3_vtab_cursor *cur){
 
 static int cfrFilter(sqlite3_vtab_cursor *cur, int n, const char *s, int a, sqlite3_value **v){
   CfRowCur *c = (CfRowCur*)cur;
-  CfRowVtab *vt = (CfRowVtab*)cur->pVtab;
+  DoltliteVtabCommon *vt = (DoltliteVtabCommon*)cur->pVtab;
   int rc;
   (void)n;(void)s;(void)a;(void)v;
 
@@ -1225,7 +1168,7 @@ static const char *cfrDiffType(const u8 *pBase, int nBase,
 
 static int cfrColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   CfRowCur *c = (CfRowCur*)cur;
-  CfRowVtab *v = (CfRowVtab*)cur->pVtab;
+  DoltliteVtabCommon *v = (DoltliteVtabCommon*)cur->pVtab;
   DoltliteConflictRow *cr;
   int nUserCols;
   int colBaseStart, colOurStart, colOurDiff;
@@ -1292,35 +1235,12 @@ static int cfrRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-static int cfrBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
-  (void)v;
-  p->estimatedCost = 10;
-  return SQLITE_OK;
-}
-
 /* Each delete rewrites the whole conflict catalog, so a statement's deletes
 ** are applied together when it halts, like dolt_workspace changes. */
 void doltliteConflictsFinishStatement(Vdbe *pStmt){
-  DlRowDeletes *pDel = (DlRowDeletes*)pStmt->pConflictDeletes;
-  sqlite3 *db = pStmt->db;
-  int i, rc = SQLITE_OK;
-  if( pStmt->rc==SQLITE_OK ){
-    ChunkStore *cs = doltliteGetChunkStore(db);
-    ProllyHash before;
-    rc = doltliteGetSessionConflictsCatalog(db, &before);
-    for(i=0; i<pDel->n && rc==SQLITE_OK; i++){
-      rc = deleteConflictRowsFromCatalog(db, cs, pDel->a[i].zTableName,
-                                         pDel->a[i].aRowid, pDel->a[i].nRowid);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteSetSessionConflictsCatalog(db, &before);
-      sqlite3VdbeError(pStmt, "%s", sqlite3ErrStr(rc));
-      pStmt->rc = rc;
-      pStmt->errorAction = OE_Abort;
-    }
-  }
-  dlRowDeletesFree(pDel);
-  pStmt->pConflictDeletes = 0;
+  dlRowDeletesFinishStatement(pStmt, &pStmt->pConflictDeletes,
+      conflictCodec(), doltliteGetSessionConflictsCatalog,
+      doltliteSetSessionConflictsCatalog, storeConflictBytes);
 }
 
 static int cfrUpdate(
@@ -1329,25 +1249,17 @@ static int cfrUpdate(
   sqlite3_value **apArg,
   sqlite3_int64 *pRowid
 ){
-  CfRowVtab *v = (CfRowVtab*)pVtab;
-  Vdbe *pStmt = v->db->pWorkspaceStatement;
-
+  DoltliteVtabCommon *v = (DoltliteVtabCommon*)pVtab;
   (void)pRowid;
-
-  if( nArg != 1 ){
-    pVtab->zErrMsg = sqlite3_mprintf("only DELETE is supported on conflict tables");
-    return SQLITE_ERROR;
-  }
-  if( !pStmt ) return SQLITE_MISUSE_BKPT;
-  return dlRowDeletesQueue(&pStmt->pConflictDeletes, v->zTableName,
-                           sqlite3_value_int64(apArg[0]));
+  return dlRowDeletesVtabUpdate(pVtab, v->db, v->zTableName, 0,
+      "only DELETE is supported on conflict tables", nArg, apArg);
 }
 
 static sqlite3_module cfRowModule = {
   0,
   cfrConnect,
   cfrConnect,
-  cfrBestIndex,
+  dlRowVtabBestIndexCost10,
   doltliteVtabCommonDisconnect,
   doltliteVtabCommonDisconnect,
   cfrOpen,
@@ -1364,8 +1276,6 @@ static sqlite3_module cfRowModule = {
 int doltliteRegisterConflictTables(sqlite3 *db){
   ProllyHash hash;
   ChunkStore *cs;
-  u8 *data = 0;
-  int nData = 0;
   ConflictTableInfo *aTables = 0;
   int nTables = 0, i, rc;
 
@@ -1376,11 +1286,9 @@ int doltliteRegisterConflictTables(sqlite3 *db){
   if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
   cs = doltliteGetChunkStore(db);
   if( !cs ) return SQLITE_OK;
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc==SQLITE_OK ){
-    rc = deserializeAllConflicts(data, nData, &aTables, &nTables);
-  }
-  sqlite3_free(data);
+  rc = dlFramedLoadAllHash(cs, &hash, conflictCodec(),
+      DL_FRAMED_TABLE(ConflictTableInfo, zName, nConflicts, aRows),
+      (void**)&aTables, &nTables, freeConflictTablesVoid);
   if( rc!=SQLITE_OK ) return rc;
   for(i=0; rc==SQLITE_OK && i<nTables; i++){
     if( aTables[i].nConflicts>0 && aTables[i].zName ){
@@ -1394,30 +1302,6 @@ int doltliteRegisterConflictTables(sqlite3 *db){
     }
   }
   freeConflictTables(aTables, nTables);
-  return rc;
-}
-
-static int conflictsResolveTableExists(sqlite3 *db, const char *zTable, int *pExists){
-  sqlite3_stmt *pStmt = 0;
-  int rc;
-
-  *pExists = 0;
-  rc = sqlite3_prepare_v2(db,
-      "SELECT 1 FROM main.sqlite_master "
-      "WHERE type='table' AND name=?1 COLLATE NOCASE",
-      -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = sqlite3_bind_text(pStmt, 1, zTable, -1, SQLITE_TRANSIENT);
-  if( rc==SQLITE_OK ){
-    rc = sqlite3_step(pStmt);
-    if( rc==SQLITE_ROW ){
-      *pExists = 1;
-      rc = SQLITE_OK;
-    }else if( rc==SQLITE_DONE ){
-      rc = SQLITE_OK;
-    }
-  }
-  sqlite3_finalize(pStmt);
   return rc;
 }
 
@@ -2013,28 +1897,6 @@ static void conflictsFreeFkCounts(ConflictsFkCount *a, int n){
   sqlite3_free(a);
 }
 
-static int conflictsAppendCheckTable(
-  char ***paz, int *pn, const char *zName
-){
-  int i;
-  char **aNew;
-  char *zCopy;
-  if( !zName ) return SQLITE_OK;
-  for(i=0; i<*pn; i++){
-    if( sqlite3_stricmp((*paz)[i], zName)==0 ) return SQLITE_OK;
-  }
-  zCopy = sqlite3_mprintf("%s", zName);
-  if( !zCopy ) return SQLITE_NOMEM;
-  aNew = sqlite3_realloc64(*paz, sizeof(char*)*(u64)(*pn + 1));
-  if( !aNew ){
-    sqlite3_free(zCopy);
-    return SQLITE_NOMEM;
-  }
-  *paz = aNew;
-  (*paz)[(*pn)++] = zCopy;
-  return SQLITE_OK;
-}
-
 static int conflictsAddFkCount(
   ConflictsFkCount **pa,
   int *pn,
@@ -2251,11 +2113,11 @@ static int conflictsCountFkViolations(
     return SQLITE_OK;
   }
   if( pTab->u.tab.pFKey ){
-    rc = conflictsAppendCheckTable(&azTables, &nTables, pTab->zName);
+    rc = conflictsAppendUniqueName(&azTables, &nTables, pTab->zName);
   }
   for(pFk = sqlite3FkReferences(pTab); rc==SQLITE_OK && pFk; pFk = pFk->pNextTo){
     if( pFk->pFrom && IsOrdinaryTable(pFk->pFrom) ){
-      rc = conflictsAppendCheckTable(&azTables, &nTables, pFk->pFrom->zName);
+      rc = conflictsAppendUniqueName(&azTables, &nTables, pFk->pFrom->zName);
     }
   }
   for(i=0; rc==SQLITE_OK && i<nTables; i++){
@@ -2354,44 +2216,6 @@ static int conflictsFkViolationsAdded(
     if( aAfter[i].n>nPrior ) return 1;
   }
   return 0;
-}
-
-static int conflictsNextTok(const char **pp, int *pType){
-  int n;
-  while( (n = (int)sqlite3GetToken((const u8*)*pp, pType))>0
-      && (*pType==TK_SPACE || *pType==TK_COMMENT) ){
-    *pp += n;
-  }
-  return n;
-}
-
-/* Stored trigger and view DDL omits the schema qualifier. Without main., a
-** TEMP table with the same name as a trigger's target causes SQLite to bind
-** the trigger into temp.sqlite_temp_master instead of main. */
-static char *conflictsQualifySchemaObjectMain(const char *zSql, u8 eObject){
-  const char *p = zSql, *q;
-  int tt = 0, n = conflictsNextTok(&p, &tt);
-  int wantTok = eObject==CF_SCHEMA_OBJECT_VIEW ? TK_VIEW : TK_TRIGGER;
-  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
-  p += n; n = conflictsNextTok(&p, &tt);
-  if( tt==TK_TEMP ){
-    return sqlite3_mprintf("%s", zSql);
-  }
-  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
-  p += n; n = conflictsNextTok(&p, &tt);
-  if( tt==TK_IF ){
-    p += n; n = conflictsNextTok(&p, &tt);
-    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
-    p += n; n = conflictsNextTok(&p, &tt);
-    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
-    p += n; n = conflictsNextTok(&p, &tt);
-  }
-  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
-  q = p + n;
-  if( conflictsNextTok(&q, &tt)>0 && tt==TK_DOT ){
-    return sqlite3_mprintf("%s", zSql);
-  }
-  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
 }
 
 static int conflictsSaveViewTriggers(
@@ -2606,7 +2430,7 @@ static void conflictsResolveParsedFunc(
       goto resolve_free;
     }
     freeConflictTable(&table);
-    rc = conflictsResolveTableExists(db, azTables[i], &tableExists);
+    rc = doltliteMergeMainTableExists(db, azTables[i], &tableExists);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(ctx, rc);
       goto resolve_free;
@@ -2688,14 +2512,15 @@ static void conflictsResolveParsedFunc(
         sqlite3_free(zDrop);
       }
       if( rc==SQLITE_OK && azSideView[i] ){
-        char *zCreate = conflictsQualifySchemaObjectMain(
-            azSideView[i], aObject[i]);
+        char *zCreate = doltliteQualifyCreateObjectMain(
+            azSideView[i],
+            aObject[i]==CF_SCHEMA_OBJECT_VIEW ? TK_VIEW : TK_TRIGGER);
         rc = zCreate ? doltliteExecStoredSql(db, zCreate) : SQLITE_NOMEM;
         sqlite3_free(zCreate);
       }
       for(k=0; rc==SQLITE_OK && k<nKeepTrigs; k++){
-        char *zCreate = conflictsQualifySchemaObjectMain(
-            azKeepTrigs[k], CF_SCHEMA_OBJECT_TRIGGER);
+        char *zCreate = doltliteQualifyCreateObjectMain(
+            azKeepTrigs[k], TK_TRIGGER);
         rc = zCreate ? doltliteExecStoredSql(db, zCreate) : SQLITE_NOMEM;
         sqlite3_free(zCreate);
       }

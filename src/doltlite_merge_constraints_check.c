@@ -4,35 +4,43 @@
 #include "doltlite_merge_int.h"
 #include <ctype.h>
 
+typedef struct CheckClauseSpan CheckClauseSpan;
+struct CheckClauseSpan {
+  const char *zRawStart;
+  const char *zRawEnd;
+  const char *zExprStart;
+  const char *zExprEnd;
+  const char *zName;
+  int nName;
+};
+
 static int nextCheckToken(const char **pzSql, int *pType){
-  int n;
-  do{
-    if( !**pzSql ) return 0;
-    n = sqlite3GetToken((const u8*)*pzSql, pType);
-    if( n<=0 || *pType==TK_ILLEGAL ) return -SQLITE_CORRUPT;
-    if( *pType!=TK_SPACE && *pType!=TK_COMMENT ) return n;
-    *pzSql += n;
-  }while( 1 );
+  int n = doltliteMergeNextSqlToken(pzSql, pType);
+  if( n>0 && *pType==TK_ILLEGAL ) return -SQLITE_CORRUPT;
+  return n;
 }
 
-static int nextCheckClause(
-  const char *zSql, int *pOffset, char **pzExpr, char **pzName
+static int scanNextCheckSpan(
+  const char *zSql,
+  int *pOffset,
+  CheckClauseSpan *pSpan
 ){
   const char *p = zSql + *pOffset;
   const char *zName = 0;
+  const char *zRaw = 0;
   int nName = 0;
   int type, n;
 
-  *pzExpr = 0;
-  *pzName = 0;
-
+  memset(pSpan, 0, sizeof(*pSpan));
   while( (n = nextCheckToken(&p, &type))>0 ){
+    const char *tok = p;
     p += n;
     if( type==TK_CONSTRAINT ){
       n = nextCheckToken(&p, &type);
       if( n<=0 ) return n<0 ? n : -SQLITE_CORRUPT;
       zName = p;
       nName = n;
+      zRaw = tok;
       p += n;
       continue;
     }
@@ -44,6 +52,7 @@ static int nextCheckClause(
       if( n<=0 || type!=TK_LP ) return -SQLITE_CORRUPT;
       p += n;
       pExprStart = p;
+      pEnd = p;
       while( depth>0 ){
         n = nextCheckToken(&p, &type);
         if( n<=0 ) return n<0 ? n : -SQLITE_CORRUPT;
@@ -52,24 +61,46 @@ static int nextCheckClause(
         pEnd = p;
         p += n;
       }
-      *pzExpr = sqlite3_mprintf("%.*s", (int)(pEnd-pExprStart), pExprStart);
-      if( !*pzExpr ) return -SQLITE_NOMEM;
-      if( zName ){
-        *pzName = sqlite3_mprintf("%.*s", nName, zName);
-        if( !*pzName ){
-          sqlite3_free(*pzExpr);
-          *pzExpr = 0;
-          return -SQLITE_NOMEM;
-        }
-        sqlite3Dequote(*pzName);
-      }
+      pSpan->zRawStart = zRaw ? zRaw : tok;
+      pSpan->zRawEnd = p;
+      pSpan->zExprStart = pExprStart;
+      pSpan->zExprEnd = pEnd;
+      pSpan->zName = zName;
+      pSpan->nName = nName;
       *pOffset = (int)(p - zSql);
       return 1;
     }
     zName = 0;
+    nName = 0;
+    zRaw = 0;
   }
   *pOffset = (int)(p - zSql);
   return n;
+}
+
+static int nextCheckClause(
+  const char *zSql, int *pOffset, char **pzExpr, char **pzName
+){
+  CheckClauseSpan span;
+  int got;
+
+  *pzExpr = 0;
+  *pzName = 0;
+  got = scanNextCheckSpan(zSql, pOffset, &span);
+  if( got<=0 ) return got;
+  *pzExpr = sqlite3_mprintf("%.*s",
+      (int)(span.zExprEnd - span.zExprStart), span.zExprStart);
+  if( !*pzExpr ) return -SQLITE_NOMEM;
+  if( span.zName ){
+    *pzName = sqlite3_mprintf("%.*s", span.nName, span.zName);
+    if( !*pzName ){
+      sqlite3_free(*pzExpr);
+      *pzExpr = 0;
+      return -SQLITE_NOMEM;
+    }
+    sqlite3Dequote(*pzName);
+  }
+  return 1;
 }
 
 static int checkWalkTable(
@@ -166,17 +197,8 @@ static int checkWalkTable(
         int appendRc;
         i64 intKey = 0;
 
-        if( hasRowid ){
-          intKey = sqlite3_column_int64(pQ, 0);
-          rc = fetchOrphanRow(db, zTable, intKey, &pKey, &nKey, &pVal, &nVal);
-        }else{
-          u8 *pPkRec = 0; int nPkRec = 0;
-          pPkRec = buildRecordFromStmtCols(pQ, 0, pkInfo.nPk, &nPkRec);
-          if( !pPkRec ){ rc = SQLITE_NOMEM; break; }
-          rc = fetchRowByPkFromTable(db, zTable, pPkRec, nPkRec, pkInfo.nPk,
-                                     &pKey, &nKey, &pVal, &nVal);
-          sqlite3_free(pPkRec);
-        }
+        rc = fetchMergeConstraintRow(db, zTable, hasRowid, &pkInfo, pQ,
+                                     &intKey, &pKey, &nKey, &pVal, &nVal);
         if( rc == SQLITE_NOTFOUND ){ rc = SQLITE_OK; continue; }
         if( rc != SQLITE_OK ){
           sqlite3_free(pKey);
@@ -185,24 +207,14 @@ static int checkWalkTable(
         }
 
         if( bSchemaUnchanged ){
-          u8 *pAncVal = 0; int nAncVal = 0;
-          int ancRc = hasRowid
-              ? fetchAncestorRowByName(db, aAnc, nAnc, zTable,
-                                       intKey, &pAncVal, &nAncVal)
-              : fetchAncestorRowByKey(db, aAnc, nAnc, zTable,
-                                      pKey, nKey, &pAncVal, &nAncVal);
-          int preExisting = (ancRc==SQLITE_OK)
-              && isRowPreExisting(pVal, nVal, pAncVal, nAncVal);
-          sqlite3_free(pAncVal);
-          if( ancRc!=SQLITE_OK && ancRc!=SQLITE_NOTFOUND ){
+          int preExisting = 0;
+          rc = checkMergeConstraintRowPreExisting(
+              db, aAnc, nAnc, zTable, hasRowid, intKey, pKey, nKey, pVal, nVal,
+              &preExisting);
+          if( rc!=SQLITE_OK || preExisting ){
             sqlite3_free(pKey);
             sqlite3_free(pVal);
-            rc = ancRc;
-            break;
-          }
-          if( preExisting ){
-            sqlite3_free(pKey);
-            sqlite3_free(pVal);
+            if( rc!=SQLITE_OK ) break;
             continue;
           }
         }
@@ -414,83 +426,34 @@ static int nextDlCheck(
   ParsedColumn *aCols,
   int nCols
 ){
-  const char *p = zSql + *pOffset;
-  const char *zNameTok = 0;
-  const char *zRaw = 0;
-  int nName = 0;
-  int type, n;
+  CheckClauseSpan span;
+  int got, rc;
 
   memset(pChk, 0, sizeof(*pChk));
-  while( (n = nextCheckToken(&p, &type))>0 ){
-    const char *tok = p;
-    p += n;
-    if( type==TK_CONSTRAINT ){
-      const char *zSave;
-      int kt, kn, nt;
-      kn = nextCheckToken(&p, &nt);
-      if( kn<=0 ) return kn<0 ? kn : -SQLITE_CORRUPT;
-      zNameTok = p;
-      nName = kn;
-      p += kn;
-      zSave = p;
-      kn = nextCheckToken(&p, &kt);
-      if( kn<=0 ) return kn<0 ? kn : -SQLITE_CORRUPT;
-      if( kt!=TK_CHECK ){
-        zNameTok = 0;
-        nName = 0;
-        zRaw = 0;
-        continue;
-      }
-      zRaw = tok;
-      p = zSave;
-      continue;
+  got = scanNextCheckSpan(zSql, pOffset, &span);
+  if( got<=0 ) return got;
+  pChk->zExpr = sqlite3_mprintf("%.*s",
+      (int)(span.zExprEnd - span.zExprStart), span.zExprStart);
+  pChk->zRaw = sqlite3_mprintf("%.*s",
+      (int)(span.zRawEnd - span.zRawStart), span.zRawStart);
+  pChk->iOffset = (int)(span.zRawStart - zSql);
+  if( !pChk->zExpr || !pChk->zRaw ) return -SQLITE_NOMEM;
+  if( span.zName ){
+    int i;
+    pChk->zName = sqlite3_mprintf("%.*s", span.nName, span.zName);
+    if( !pChk->zName ) return -SQLITE_NOMEM;
+    sqlite3Dequote(pChk->zName);
+    for(i=0; pChk->zName[i]; i++){
+      pChk->zName[i] = (char)tolower((unsigned char)pChk->zName[i]);
     }
-    if( type==TK_CHECK ){
-      const char *zStart = zRaw ? zRaw : tok;
-      const char *zExpr;
-      const char *zExprEnd;
-      int depth = 1;
-      int rc;
-      n = nextCheckToken(&p, &type);
-      if( n<=0 || type!=TK_LP ) return -SQLITE_CORRUPT;
-      p += n;
-      zExpr = p;
-      zExprEnd = p;
-      while( depth>0 ){
-        n = nextCheckToken(&p, &type);
-        if( n<=0 ) return n<0 ? n : -SQLITE_CORRUPT;
-        if( type==TK_LP ) depth++;
-        if( type==TK_RP ) depth--;
-        zExprEnd = p;
-        p += n;
-      }
-      pChk->zExpr = sqlite3_mprintf("%.*s", (int)(zExprEnd-zExpr), zExpr);
-      pChk->zRaw = sqlite3_mprintf("%.*s", (int)(p-zStart), zStart);
-      pChk->iOffset = (int)(zStart-zSql);
-      if( !pChk->zExpr || !pChk->zRaw ) return -SQLITE_NOMEM;
-      if( zNameTok ){
-        int i;
-        pChk->zName = sqlite3_mprintf("%.*s", nName, zNameTok);
-        if( !pChk->zName ) return -SQLITE_NOMEM;
-        sqlite3Dequote(pChk->zName);
-        for(i=0; pChk->zName[i]; i++){
-          pChk->zName[i] = (char)tolower((unsigned char)pChk->zName[i]);
-        }
-        if( !pChk->zName[0] ){
-          sqlite3_free(pChk->zName);
-          pChk->zName = 0;
-        }
-      }
-      rc = dlCheckNoteCols(pChk, aCols, nCols);
-      if( rc!=SQLITE_OK ) return -rc;
-      *pOffset = (int)(p - zSql);
-      return 1;
+    if( !pChk->zName[0] ){
+      sqlite3_free(pChk->zName);
+      pChk->zName = 0;
     }
-    zNameTok = 0;
-    nName = 0;
-    zRaw = 0;
   }
-  return n;
+  rc = dlCheckNoteCols(pChk, aCols, nCols);
+  if( rc!=SQLITE_OK ) return -rc;
+  return 1;
 }
 
 static int dlCollectChecks(
@@ -1231,9 +1194,9 @@ done:
     }
   }
   sqlite3_free(zWork);
-  dlFreeRaws(azCut, nCut);
-  dlFreeRaws(azSplice, nSplice);
-  dlFreeRaws(azDefer, nDefer);
+  doltliteFreeStringArray(azCut, nCut);
+  doltliteFreeStringArray(azSplice, nSplice);
+  doltliteFreeStringArray(azDefer, nDefer);
   sqlite3_free(azRepName);
   for(i=0; i<nRep; i++) sqlite3_free(azRepDef[i]);
   sqlite3_free(azRepDef);
@@ -1245,7 +1208,7 @@ done:
   dlChecksFree(aCkWin, nCkWin);
   dlChecksFree(aCkOth, nCkOth);
   sqlite3_free(aUnion);
-  dlFreeNames(azMerged, nMerged);
+  doltliteFreeStringArray(azMerged, nMerged);
   freeColumns(aAnc, nAnc);
   freeColumns(aOurs, nOurs);
   freeColumns(aTheirs, nTheirs);

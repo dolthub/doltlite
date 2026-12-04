@@ -10,6 +10,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_merge_int.h"
 #include <stdio.h>
 #include <stddef.h>
 #include "doltlite_ignore.h"
@@ -4131,61 +4132,22 @@ static void doltliteRebaseFunc(
   }
   if( args.nPositional>0 ) zArg0 = args.azPositional[0];
 
+  if( doltliteMergeRejectLifecycleArgs(context, isAbort, isContinue,
+      args.nPositional!=0 || zEmpty!=0, 0) ){
+    goto rebase_cleanup;
+  }
   if( isAbort ){
-    if( args.nPositional!=0 || zEmpty!=0 ){
-      sqlite3_result_error(context, "--abort does not take other arguments", -1);
-      goto rebase_cleanup;
-    }
     doltliteRebaseInteractiveAbort(context, db);
     goto rebase_cleanup;
   }
   if( isContinue ){
-    if( args.nPositional!=0 || zEmpty!=0 ){
-      sqlite3_result_error(context, "--continue does not take other arguments", -1);
-      goto rebase_cleanup;
-    }
     keepTopLevelSavepoint = 1;
     doltliteRebaseInteractiveContinue(context, db);
     goto rebase_cleanup;
   }
-  {
-    u8 curIsRebasing = 0;
-    doltliteGetSessionRebaseState(db, &curIsRebasing, 0, 0, 0, 0);
-    if( curIsRebasing ){
-      sqlite3_result_error(context,
-        "rebase already in progress; use --continue or --abort", -1);
-      keepTopLevelSavepoint = 1;
-      goto rebase_cleanup;
-    }
-  }
-  {
-    u8 isMerging = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( isMerging || doltliteSessionHasUnresolvedConflicts(db) ){
-      sqlite3_result_error(context,
-        "unable to start rebase while a merge is in progress; "
-        "abort the current merge before proceeding", -1);
-      keepTopLevelSavepoint = 1;
-      goto rebase_cleanup;
-    }
-    if( doltliteSessionHasConstraintViolations(db) ){
-      sqlite3_result_error(context,
-        "cannot rebase with unresolved constraint violations", -1);
-      keepTopLevelSavepoint = 1;
-      goto rebase_cleanup;
-    }
-    if( doltliteSessionHasPendingReplayCommit(db) ){
-      u8 replayKind = 0;
-      doltliteGetSessionReplayState(db, &replayKind, 0, 0, 0, 0);
-      sqlite3_result_error(context,
-        replayKind==DOLTLITE_REPLAY_REVERT
-          ? "unable to start rebase while a revert is in progress; "
-            "continue or abort the current revert before proceeding"
-          : "unable to start rebase while a cherry-pick is in progress; "
-            "continue or abort the current cherry-pick before proceeding", -1);
-      keepTopLevelSavepoint = 1;
-      goto rebase_cleanup;
-    }
+  if( doltliteMergeRejectActiveOpState(context, "rebase", 1) ){
+    keepTopLevelSavepoint = 1;
+    goto rebase_cleanup;
   }
   if( isInteractive ){
     const char *zUpstream;

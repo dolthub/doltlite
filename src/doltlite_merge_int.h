@@ -457,9 +457,7 @@ void dlFksFree(DlFk *a, int n);
 int dlCollectFks(const char *zSql, DlFk **pp, int *pn);
 int dlFkSame(const DlFk *a, const DlFk *b);
 int dlFkCorresponds(const DlFk *a, const DlFk *b);
-void dlFreeNames(char **az, int n);
 int dlPushRaw(char ***paz, int *pn, int *pAlloc, const char *z);
-void dlFreeRaws(char **az, int n);
 int mergePromoteMasterSchemaConflicts(
   struct TableEntry *aAnc, int nAnc,
   SchemaEntry *aAncSchema, int nAncSchema,
@@ -652,10 +650,25 @@ int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown);
 int doltliteColumnIsVirtual(const Table *pTab, int iCol);
 int doltliteColumnDefaultSerialValue(sqlite3 *db, Table *pTab, int iCol,
                                      DoltliteSerialValue *pOut, u8 **ppKeep);
-int doltliteBindColumnDefault(sqlite3 *db, sqlite3_stmt *pStmt, int iParam,
-                              Table *pTab, int iCol);
 int doltlitePrepareIndexExpr(sqlite3 *db, Table *pTab, Expr *pExpr,
                               int iGenerated, sqlite3_stmt **ppStmt);
+int doltliteBindRecordToExprStmt(
+  sqlite3 *db,
+  sqlite3_stmt *pStmt,
+  Table *pTab,
+  const u8 *pRec, int nRec,
+  const DoltliteRecordInfo *pInfo,
+  const DoltliteColInfo *pCols,
+  int iPKey,
+  int bBindRowid,
+  i64 intKey
+);
+int doltliteStepExprToSerialValue(
+  sqlite3_stmt *pStmt,
+  int bFinalize,
+  DoltliteSerialValue *pOut,
+  u8 **ppKeep
+);
 int doltlitePartialIndexWhereSql(sqlite3 *db, Index *pIdx, char **pzWhere);
 int doltlitePartialIndexMatchesRecord(sqlite3 *db, Index *pIdx,
                                       const char *zWhere,
@@ -827,5 +840,34 @@ char *mergeRewriteInverse(
   const char *zSql, const char *zType, char **az, int n
 );
 char *mergeRewriteIdent(const char *zSql, const char *zOld, const char *zNew);
+
+static SQLITE_INLINE int doltliteMergeNextSqlToken(
+  const char **pp,
+  int *pType
+){
+  int n;
+  *pType = 0;
+  while( **pp ){
+    n = sqlite3GetToken((const u8*)*pp, pType);
+    if( n<=0 ) return 0;
+    if( *pType!=TK_SPACE && *pType!=TK_COMMENT ) return n;
+    *pp += n;
+  }
+  return 0;
+}
+
+char *doltliteQualifyCreateObjectMain(const char *zSql, int wantTok);
+int doltliteMergeRejectActiveOpState(
+  sqlite3_context *ctx,
+  const char *zVerb,
+  int bRebaseStyleMessages
+);
+int doltliteMergeRejectLifecycleArgs(
+  sqlite3_context *ctx,
+  int isAbort,
+  int isContinue,
+  int hasOtherArgs,
+  const char *zOtherErr
+);
 
 #endif /* DOLTLITE_MERGE_INT_H */

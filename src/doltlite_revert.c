@@ -11,6 +11,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_merge_int.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
 
@@ -438,12 +439,9 @@ static void doltliteRevertFunc(
   memset(&series, 0, sizeof(series));
   rc = doltliteCmdParseArgs(context, argc, argv, options, ArraySize(options), 0, &args);
   if( rc!=SQLITE_OK ) return;
-  if( isAbort && isContinue ){
-    sqlite3_result_error(context, "--continue and --abort are mutually exclusive", -1);
-    goto done;
-  }
-  if( (isAbort || isContinue) && (args.nPositional || (isAbort && zAuthor)) ){
-    sqlite3_result_error(context, "replay lifecycle does not take a revision", -1);
+  if( doltliteMergeRejectLifecycleArgs(context, isAbort, isContinue,
+      args.nPositional || (isAbort && zAuthor),
+      "replay lifecycle does not take a revision") ){
     goto done;
   }
   if( !isAbort && !isContinue && !args.nPositional ){
@@ -493,36 +491,7 @@ static void doltliteRevertFunc(
     doltliteCommitClear(&snapshot);
     goto done;
   }
-  if( doltliteSessionHasConstraintViolations(db) ){
-    sqlite3_result_error(context,
-      "cannot revert with unresolved constraint violations", -1);
-    goto done;
-  }
-  if( doltliteSessionHasPendingReplayCommit(db) ){
-    sqlite3_result_error(context, "a replay is already in progress", -1);
-    goto done;
-  }
-  if( doltliteSessionHasUnresolvedConflicts(db) ){
-    sqlite3_result_error(context,
-      "cannot revert with unresolved conflicts", -1);
-    goto done;
-  }
-  {
-    u8 isMerging = 0;
-    u8 isRebasing = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( isMerging ){
-      sqlite3_result_error(context,
-        "cannot revert while a merge is in progress", -1);
-      goto done;
-    }
-    doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
-    if( isRebasing ){
-      sqlite3_result_error(context,
-        "cannot revert while a rebase is in progress", -1);
-      goto done;
-    }
-  }
+  if( doltliteMergeRejectActiveOpState(context, "revert", 0) ) goto done;
   aHashes = sqlite3_malloc64((sqlite3_uint64)args.nPositional*sizeof(*aHashes));
   if( !aHashes ){ sqlite3_result_error_nomem(context); goto done; }
   for(i=0; i<args.nPositional; i++){

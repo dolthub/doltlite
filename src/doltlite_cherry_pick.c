@@ -11,6 +11,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_merge_int.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
 
@@ -370,7 +371,7 @@ stage_done:
   doltliteFreeCatalog(aBase, nBase);
   freeSchemaEntries(aMergedSchema, nMergedSchema);
   freeSchemaEntries(aBaseSchema, nBaseSchema);
-  doltliteFreeNameList(names.az, names.n);
+  doltliteFreeStringArray(names.az, names.n);
   return rc;
 }
 
@@ -480,8 +481,8 @@ static int applyMergedCatalogAndCommitInTxn(
       }
       sqlite3_free(zMergeErr);
       doltliteTxnStateClear(&savedState);
-      doltliteFreeNameList(azReindex, nReindex);
-      doltliteFreeNameList(azRebuild, nRebuild);
+      doltliteFreeStringArray(azReindex, nReindex);
+      doltliteFreeStringArray(azRebuild, nRebuild);
       freeSchemaMergeActions(aSchemaActions, nSchemaActions);
       return rc;
     }
@@ -493,8 +494,8 @@ static int applyMergedCatalogAndCommitInTxn(
       if( rc!=SQLITE_OK ) chunkStoreUnlock(cs);
     }
     if( rc!=SQLITE_OK ){
-      doltliteFreeNameList(azReindex, nReindex);
-      doltliteFreeNameList(azRebuild, nRebuild);
+      doltliteFreeStringArray(azReindex, nReindex);
+      doltliteFreeStringArray(azRebuild, nRebuild);
       freeSchemaMergeActions(aSchemaActions, nSchemaActions);
       return doltliteRestoreTxnStateOnFailure(db, &savedState, rc);
     }
@@ -532,8 +533,8 @@ static int applyMergedCatalogAndCommitInTxn(
       rc = doltliteRebuildVirtualTables(db, azRebuild, nRebuild);
     }
     rc = doltliteMergeAutocommitTxnEnd(db, bInstallTxn, rc);
-    doltliteFreeNameList(azReindex, nReindex);
-    doltliteFreeNameList(azRebuild, nRebuild);
+    doltliteFreeStringArray(azReindex, nReindex);
+    doltliteFreeStringArray(azRebuild, nRebuild);
     freeSchemaMergeActions(aSchemaActions, nSchemaActions);
     if( rc!=SQLITE_OK ) goto apply_rollback;
   }
@@ -569,7 +570,7 @@ static int applyMergedCatalogAndCommitInTxn(
                                &nCommitConflicts, &zCErr, 0, 0, 0, 0,
                                &azReindexC, &nReindexC, 0, 0);
     sqlite3_free(zCErr);
-    doltliteFreeNameList(azReindexC, nReindexC);
+    doltliteFreeStringArray(azReindexC, nReindexC);
     if( rc==SQLITE_OK && (nCommitConflicts>0 || nReindexC>0) ){
       rc = SQLITE_CONSTRAINT;
     }
@@ -1027,19 +1028,12 @@ static void doltliteCherryPickFunc(
   rc = doltliteCmdParseArgs(context, argc, argv, aOption, ArraySize(aOption),
                             0, &args);
   if( rc!=SQLITE_OK ) return;
-  if( isAbort && isContinue ){
+  if( doltliteMergeRejectLifecycleArgs(context, isAbort, isContinue,
+      args.nPositional>0 || allowEmpty || recordOrigin, 0) ){
     doltliteCmdArgsClear(&args);
-    sqlite3_result_error(context, "--continue and --abort are mutually exclusive", -1);
     return;
   }
   if( isAbort || isContinue ){
-    if( args.nPositional>0 || allowEmpty || recordOrigin ){
-      doltliteCmdArgsClear(&args);
-      sqlite3_result_error(context, isAbort
-          ? "--abort does not take other arguments"
-          : "--continue does not take other arguments", -1);
-      return;
-    }
     doltliteCmdArgsClear(&args);
     doltliteReplayFinish(context, DOLTLITE_REPLAY_CHERRY_PICK, isAbort, 0, 0);
     return;
@@ -1059,38 +1053,7 @@ static void doltliteCherryPickFunc(
   }
   doltliteCmdArgsClear(&args);
 
-  if( doltliteSessionHasConstraintViolations(db) ){
-    sqlite3_result_error(context,
-      "cannot cherry-pick with unresolved constraint violations", -1);
-    return;
-  }
-  if( doltliteSessionHasPendingReplayCommit(db) ){
-    sqlite3_result_error(context, "a replay is already in progress", -1);
-    return;
-  }
-  /* A merge whose only effect so far is a conflict leaves nothing
-  ** uncommitted for the check below to see. */
-  if( doltliteSessionHasUnresolvedConflicts(db) ){
-    sqlite3_result_error(context,
-      "cannot cherry-pick with unresolved conflicts", -1);
-    return;
-  }
-  {
-    u8 isMerging = 0;
-    u8 isRebasing = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( isMerging ){
-      sqlite3_result_error(context,
-        "cannot cherry-pick while a merge is in progress", -1);
-      return;
-    }
-    doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
-    if( isRebasing ){
-      sqlite3_result_error(context,
-        "cannot cherry-pick while a rebase is in progress", -1);
-      return;
-    }
-  }
+  if( doltliteMergeRejectActiveOpState(context, "cherry-pick", 0) ) return;
 
   rc = doltliteHasUncommittedChanges(db, &dirty);
   if( rc!=SQLITE_OK ){

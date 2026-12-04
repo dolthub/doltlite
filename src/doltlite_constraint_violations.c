@@ -181,28 +181,21 @@ int doltliteDeserializeConstraintViolationsForTest(const u8 *data, int nData){
   return rc;
 }
 
+static int cvGetCatalog(sqlite3 *db, ProllyHash *pHash){
+  doltliteGetSessionConstraintViolationsCatalog(db, pHash);
+  return SQLITE_OK;
+}
+
 static int loadAllViolations(
   sqlite3 *db,
   ChunkStore *cs,
   ConstraintViolationTable **ppTables, int *pnTables
 ){
   ProllyHash hash;
-  u8 *data = 0;
-  int nData = 0;
-  int rc;
-
   doltliteGetSessionConstraintViolationsCatalog(db, &hash);
-  if( prollyHashIsEmpty(&hash) ){
-    *ppTables = 0;
-    *pnTables = 0;
-    return SQLITE_OK;
-  }
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc==SQLITE_OK ){
-    rc = deserializeAllViolations(data, nData, ppTables, pnTables);
-  }
-  sqlite3_free(data);
-  return rc;
+  return dlFramedLoadAllHash(cs, &hash, violationCodec(),
+      DL_FRAMED_TABLE(ConstraintViolationTable, zName, nRows, aRows),
+      (void**)ppTables, pnTables, freeViolationTablesVoid);
 }
 
 static int loadViolationTable(
@@ -213,21 +206,13 @@ static int loadViolationTable(
   int *pFound
 ){
   ProllyHash hash;
-  u8 *data = 0; int nData = 0;
   void *aRows = 0;
   int rc;
 
   memset(pTable, 0, sizeof(*pTable));
-  *pFound = 0;
-
   doltliteGetSessionConstraintViolationsCatalog(db, &hash);
-  if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
-
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = dlFramedLoadNamed(data, nData, violationCodec(), zTableName,
-                         &pTable->zName, &pTable->nRows, &aRows, pFound);
-  sqlite3_free(data);
+  rc = dlFramedLoadNamedHash(cs, &hash, violationCodec(), zTableName,
+                             &pTable->zName, &pTable->nRows, &aRows, pFound);
   pTable->aRows = (ConstraintViolationRow*)aRows;
   if( rc!=SQLITE_OK ){
     freeViolationTable(pTable);
@@ -301,35 +286,6 @@ static int storeViolationBytes(
   ** sqlite3VdbeHalt() runs FK checks and vdbeCommit()/xCommitCallback.
   ** Save into the open write txn so vdbeCommit() publishes atomically. */
   return doltlitePersistOrSaveWorkingSetAs(db, DOLTLITE_VC_TXN_PLAIN);
-}
-
-static int deleteViolationRowsFromCatalog(
-  sqlite3 *db,
-  ChunkStore *cs,
-  const char *zTableName,
-  const i64 *aRowid,
-  int nRowid
-){
-  ProllyHash hash;
-  u8 *data = 0;
-  u8 *out = 0;
-  int nData = 0, nOut = 0, nOutTables = 0;
-  int deleted = 0;
-  int rc;
-
-  doltliteGetSessionConstraintViolationsCatalog(db, &hash);
-  if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
-
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = dlFramedDeleteRows(data, nData, violationCodec(), zTableName,
-                          aRowid, nRowid, &out, &nOut, &nOutTables, &deleted);
-  sqlite3_free(data);
-  if( rc==SQLITE_OK && deleted ){
-    rc = storeViolationBytes(db, cs, out, nOut, nOutTables);
-  }
-  sqlite3_free(out);
-  return rc;
 }
 
 static int cvAppendRow(
@@ -635,14 +591,6 @@ static sqlite3_module cvSummaryModule = {
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
-typedef struct CvRowVtab CvRowVtab;
-struct CvRowVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-  char *zTableName;
-  DoltliteColInfo cols;
-};
-
 typedef struct CvRowCur CvRowCur;
 struct CvRowCur {
   sqlite3_vtab_cursor base;
@@ -678,7 +626,7 @@ static int cvrConnect(sqlite3 *db, void *pAux, int argc,
   (void)pAux;
   return doltliteVtabConnectUserTable(db, argc, argv,
                                       "dolt_constraint_violations_",
-                                      sizeof(CvRowVtab), cvrBuildSchema,
+                                      sizeof(DoltliteVtabCommon), cvrBuildSchema,
                                       ppVtab, pzErr);
 }
 
@@ -699,7 +647,7 @@ static int cvrClose(sqlite3_vtab_cursor *cur){
 
 static int cvrFilter(sqlite3_vtab_cursor *cur, int n, const char *s, int a, sqlite3_value **vp){
   CvRowCur *c = (CvRowCur*)cur;
-  CvRowVtab *v = (CvRowVtab*)cur->pVtab;
+  DoltliteVtabCommon *v = (DoltliteVtabCommon*)cur->pVtab;
   int rc;
   (void)n;(void)s;(void)a;(void)vp;
 
@@ -733,7 +681,7 @@ static const char *violationTypeName(u8 t){
 }
 
 static int cvrResultUserCol(
-  CvRowVtab *v,
+  DoltliteVtabCommon *v,
   sqlite3_context *ctx,
   ConstraintViolationRow *r,
   int iCol
@@ -773,7 +721,7 @@ static int cvrResultUserCol(
 
 static int cvrColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   CvRowCur *c = (CvRowCur*)cur;
-  CvRowVtab *v = (CvRowVtab*)cur->pVtab;
+  DoltliteVtabCommon *v = (DoltliteVtabCommon*)cur->pVtab;
   ConstraintViolationRow *r;
   int nUserCols;
 
@@ -820,35 +768,12 @@ static int cvrRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-static int cvrBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
-  (void)v;
-  p->estimatedCost = 10;
-  return SQLITE_OK;
-}
-
 /* Each delete rewrites the whole violations catalog, so a statement's
 ** deletes are applied together when it halts. */
 void doltliteConstraintViolationsFinishStatement(Vdbe *pStmt){
-  DlRowDeletes *pDel = (DlRowDeletes*)pStmt->pViolationDeletes;
-  sqlite3 *db = pStmt->db;
-  int i, rc = SQLITE_OK;
-  if( pStmt->rc==SQLITE_OK ){
-    ChunkStore *cs = doltliteGetChunkStore(db);
-    ProllyHash before;
-    doltliteGetSessionConstraintViolationsCatalog(db, &before);
-    for(i=0; i<pDel->n && rc==SQLITE_OK; i++){
-      rc = deleteViolationRowsFromCatalog(db, cs, pDel->a[i].zTableName,
-                                          pDel->a[i].aRowid, pDel->a[i].nRowid);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteSetSessionConstraintViolationsCatalog(db, &before);
-      sqlite3VdbeError(pStmt, "%s", sqlite3ErrStr(rc));
-      pStmt->rc = rc;
-      pStmt->errorAction = OE_Abort;
-    }
-  }
-  dlRowDeletesFree(pDel);
-  pStmt->pViolationDeletes = 0;
+  dlRowDeletesFinishStatement(pStmt, &pStmt->pViolationDeletes,
+      violationCodec(), cvGetCatalog,
+      doltliteSetSessionConstraintViolationsCatalog, storeViolationBytes);
 }
 
 static int cvrUpdate(
@@ -857,25 +782,18 @@ static int cvrUpdate(
   sqlite3_value **apArg,
   sqlite3_int64 *pRowid
 ){
-  CvRowVtab *v = (CvRowVtab*)pVtab;
-  Vdbe *pStmt = v->db->pWorkspaceStatement;
+  DoltliteVtabCommon *v = (DoltliteVtabCommon*)pVtab;
   (void)pRowid;
-
-  if( nArg != 1 ){
-    pVtab->zErrMsg = sqlite3_mprintf(
-        "only DELETE is supported on dolt_constraint_violations_<table>");
-    return SQLITE_ERROR;
-  }
-  if( !pStmt ) return SQLITE_MISUSE_BKPT;
-  return dlRowDeletesQueue(&pStmt->pViolationDeletes, v->zTableName,
-                           sqlite3_value_int64(apArg[0]));
+  return dlRowDeletesVtabUpdate(pVtab, v->db, v->zTableName, 1,
+      "only DELETE is supported on dolt_constraint_violations_<table>",
+      nArg, apArg);
 }
 
 static sqlite3_module cvRowModule = {
   0,
   cvrConnect,
   cvrConnect,
-  cvrBestIndex,
+  dlRowVtabBestIndexCost10,
   doltliteVtabCommonDisconnect,
   doltliteVtabCommonDisconnect,
   cvrOpen,
