@@ -877,7 +877,7 @@ int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg){
 /* Validate ref preconditions before invoking doltliteVcSealPrecheck(), so
 ** invalid ref commands inside BEGIN never fire sqlite3_commit_hook or roll
 ** back the caller's transaction. */
-int doltlitePrecheckRefMutation(
+static int doltlitePrecheckRefMutation(
   sqlite3_context *ctx,
   int hadExplicitTxn,
   int *pbHookApproved,

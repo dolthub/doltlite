@@ -1729,9 +1729,6 @@ static SQLITE_INLINE struct TableEntry *addNameIndexFind(
   int r = doltliteNameIndexFind(pIdx, zName);
   return r<0 ? 0 : (struct TableEntry*)(pIdx->aBase + (size_t)r*(size_t)pIdx->stride);
 }
-int amTableStagedByName(
-  struct TableEntry *aStaged, int nStaged, const char *zTbl
-);
 int doltliteSchemaSqlIsVirtualTable(const char *zSql);
 int doltliteSchemaEntryIsVtab(const SchemaEntry *p);
 int doltliteVtabShadowNameMatch(
@@ -1777,7 +1774,6 @@ int doltliteCheckoutTables(
 );
 int doltliteSuspendForeignKeys(sqlite3 *db, int *pWasOn);
 int doltliteResumeForeignKeys(sqlite3 *db, int wasOn, int rc);
-int doltliteCheckoutSqlIsVtab(const char *zSql);
 int doltliteRefuseShadowTableArg(sqlite3_context*, sqlite3*, const char*);
 int doltliteRefuseShadowTableArgs(sqlite3_context*, sqlite3*, sqlite3_value**,
                                   int, int);
@@ -2233,14 +2229,6 @@ int doltliteMutateRefsExpected(
   void *pArg
 );
 int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg);
-int doltlitePrecheckRefMutation(
-  sqlite3_context *ctx,
-  int hadExplicitTxn,
-  int *pbHookApproved,
-  int *pbPrecheckFailed,
-  DoltliteRefsMutation xValidate,
-  void *pArg
-);
 void doltliteTestCrashFinalize(const char *zOperation);
 void doltliteTestFailNextVcSeal(void);
 void doltliteTestSetBeforeRefInstallHook(void (*xHook)(void*), void *pArg);
