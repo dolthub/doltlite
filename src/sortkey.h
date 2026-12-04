@@ -19,6 +19,11 @@ static inline int sortKeyVarlenSerialType(u32 nLen, int isText, u32 *pSerialType
   return SQLITE_OK;
 }
 
+/* Starts the exact-integer extension of a numeric whose value no double
+** holds. Above every ASC and DESC field tag, so the 18-byte form sorts after
+** every key that continues past the same 9-byte base. */
+#define SORTKEY_NUM_EXT 0xFE
+
 /* DESC 9-byte numeric terminator so it is not a prefix of the 18-byte form. */
 #define SORTKEY_NUM_DESC_END 0x00
 
@@ -124,8 +129,5 @@ void sortKeyFieldCopy(const SortKeyField *pField, u8 *pOut);
 int sortKeyFieldOffset(
   const u8 *pSortKey, int nSortKey, const KeyInfo *pKeyInfo, int iField
 );
-int sortKeyHasWideNumericDesc(const u8*, int, int*);
-int sortKeyInfoHasAscBeforeDesc(const KeyInfo*, int);
-int sortKeyUnpackedHasWideNumericDesc(const KeyInfo*, const UnpackedRecord*);
 
 #endif
