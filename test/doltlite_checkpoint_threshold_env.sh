@@ -25,11 +25,11 @@ path = sys.argv[1]
 with open(path, "rb") as f:
     f.seek(0, 2)
     n = f.tell()
-    if n < 169:
+    if n < 193:
         sys.stderr.write("file too short for a checkpoint stamp: %d bytes\n" % n)
         raise SystemExit(2)
-    f.seek(n - 169)
-    rec = f.read(169)
+    f.seek(n - 193)
+    rec = f.read(193)
 print(struct.unpack_from("<I", rec, 1 + 8)[0])
 ' "$1"
 }

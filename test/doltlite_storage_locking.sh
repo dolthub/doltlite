@@ -77,10 +77,10 @@ db_rm "$DB"
 DB=/tmp/test_torn_creation_$$.db; db_rm "$DB"
 $DOLTLITE "$DB" "SELECT 1;" > /dev/null 2>&1
 FULL=$(wc -c < "$DB" | tr -d ' ')
-# The closed file ends with a clean-close root (169 bytes) written after the
+# The closed file ends with a clean-close root (193 bytes) written after the
 # first fsync; a torn creation never reached it.
-PRECLOSE=$((FULL - 169))
-for cut in 168 169 200 400 500 600 1000 $((PRECLOSE - 100)); do
+PRECLOSE=$((FULL - 193))
+for cut in 192 193 200 400 500 600 1000 $((PRECLOSE - 100)); do
   T="$DB.cut$cut"; head -c "$cut" "$DB" > "$T"
   SUM=$(cksum < "$T")
   dltest_expect_integrity "$T" 'skip:truncated creation has no recoverable root'
@@ -90,7 +90,7 @@ for cut in 168 169 200 400 500 600 1000 $((PRECLOSE - 100)); do
   rm -f "$T" "$(dirname "$T")/.$(basename "$T")-lock"
 done
 T="$DB.zero"; head -c "$PRECLOSE" "$DB" > "$T"
-dd if=/dev/zero of="$T" bs=1 seek=168 count=$((PRECLOSE - 169 - 168)) conv=notrunc 2>/dev/null
+dd if=/dev/zero of="$T" bs=1 seek=192 count=$((PRECLOSE - 193 - 192)) conv=notrunc 2>/dev/null
 SUM=$(cksum < "$T")
 dltest_expect_integrity "$T" 'skip:zeroed creation data is corrupt'
 run_test_error_match "torn_creation_zeroed_data_refused" \
@@ -106,10 +106,10 @@ DB=/tmp/test_open_empty_$$.db
 FRESH="$DB.fresh"
 $DOLTLITE "$FRESH" "SELECT 1;" > /dev/null 2>&1
 FULL=$(byte_size "$FRESH")
-PRECLOSE=$((FULL - 169))
+PRECLOSE=$((FULL - 193))
 TORN="$DB.torn"
 head -c "$PRECLOSE" "$FRESH" > "$TORN"
-dd if=/dev/zero of="$TORN" bs=1 count=168 conv=notrunc 2>/dev/null
+dd if=/dev/zero of="$TORN" bs=1 count=192 conv=notrunc 2>/dev/null
 TORN_SUM=$(cksum < "$TORN")
 
 ZERO="$DB.zero"
@@ -156,7 +156,7 @@ lock_rm "$GARB"
 COMMITTED="$DB.committed"
 $DOLTLITE "$COMMITTED" "CREATE TABLE t(a INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-Am','c1'); INSERT INTO t VALUES(2); SELECT dolt_commit('-am','c2');" > /dev/null 2>&1
 cp "$COMMITTED" "$DB.poison"
-dd if=/dev/zero of="$DB.poison" bs=1 count=168 conv=notrunc 2>/dev/null
+dd if=/dev/zero of="$DB.poison" bs=1 count=192 conv=notrunc 2>/dev/null
 dltest_expect_integrity "$DB.poison" 'skip:a later commit under a zeroed header stays closed'
 run_test_error_match "zeroed_header_after_a_later_commit_stays_closed" \
   "SELECT count(*) FROM t;" "file is not a database" "file:$DB.poison?mode=rw"
