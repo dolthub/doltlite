@@ -50,6 +50,8 @@ static inline int doltliteRemotePersistRefs(ChunkStore *cs){
   return rc;
 }
 
+int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs);
+
 int doltliteSyncChunks(
   DoltliteRemote *pSrc,
   DoltliteRemote *pDst,

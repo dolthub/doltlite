@@ -1780,23 +1780,11 @@ done:
   return rc;
 }
 
-static int credsValidUrlComponent(const char *z, size_t n, int allowAt) {
-  size_t i;
-  for (i = 0; i < n; i++) {
-    unsigned char c = (unsigned char)z[i];
-    if (c <= 0x20 || c == 0x7f || c == '?' || c == '#' ||
-        c == '"' || c == '\\' || (!allowAt && c == '@')) {
-      return 0;
-    }
-  }
-  return 1;
-}
-
 static char *credsRemoteKey(const char *url, int *pOom) {
   const char *sep;
   const char *authStart;
   const char *authEnd;
-  size_t schemeLen, urlLen, pathLen, outLen;
+  size_t schemeLen, urlLen, outLen;
   int isHttps = 0, isHttp = 0;
   char *canonical = NULL;
   char *key = NULL, *hash = NULL;
@@ -1819,51 +1807,12 @@ static char *credsRemoteKey(const char *url, int *pOom) {
   if (!authEnd) authEnd = url + urlLen;
 
   if (isHttps || isHttp) {
-    const char *hostStart = authStart;
-    const char *hostEnd;
-    const char *p = authStart;
-    int bracketed = 0;
-    int hasPort = 0;
-    uint64_t portVal = 0;
-    uint64_t defaultPort = isHttps ? 443 : 80;
-    size_t hostLen, i;
+    DoltliteHttpUrl parsed;
+    int defaultPort = isHttps ? 443 : 80;
+    size_t i;
     char *dst;
 
-    if (p >= authEnd) return NULL;
-    if (*p == '[') {
-      bracketed = 1;
-      p++;
-      hostStart = p;
-      while (p < authEnd && *p != ']' && *p != '[') p++;
-      if (p >= authEnd || *p != ']') return NULL;
-      hostEnd = p;
-      p++;
-      if (p < authEnd && *p != ':') return NULL;
-    } else {
-      while (p < authEnd && *p != ':') {
-        if (*p == '[' || *p == ']') return NULL;
-        p++;
-      }
-      hostEnd = p;
-    }
-    hostLen = (size_t)(hostEnd - hostStart);
-    if (hostLen == 0 || !credsValidUrlComponent(hostStart, hostLen, 0)) {
-      return NULL;
-    }
-    if (p < authEnd) {
-      if (doltliteParseDecimal(p + 1, authEnd, 65535, &portVal)
-              != DOLTLITE_DECIMAL_OK ||
-          portVal == 0) {
-        return NULL;
-      }
-      hasPort = 1;
-    }
-
-    pathLen = (size_t)((url + urlLen) - authEnd);
-    if (pathLen > 0 && !credsValidUrlComponent(authEnd, pathLen, 1)) {
-      return NULL;
-    }
-    while (pathLen > 0 && authEnd[pathLen - 1] == '/') pathLen--;
+    if (!doltliteParseHttpUrl(url, &parsed)) return NULL;
 
     canonical = (char *)sqlite3_malloc((int)(urlLen + 1));
     if (!canonical) {
@@ -1876,23 +1825,23 @@ static char *credsRemoteKey(const char *url, int *pOom) {
     }
     memcpy(dst, "://", 3);
     dst += 3;
-    if (bracketed) *dst++ = '[';
-    for (i = 0; i < hostLen; i++) {
-      *dst++ = (char)credsAsciiLower((unsigned char)hostStart[i]);
+    if (parsed.bracketed) *dst++ = '[';
+    for (i = 0; i < parsed.nHost; i++) {
+      *dst++ = (char)credsAsciiLower((unsigned char)parsed.zHost[i]);
     }
-    if (bracketed) *dst++ = ']';
-    if (hasPort && portVal != defaultPort) {
+    if (parsed.bracketed) *dst++ = ']';
+    if (parsed.hasPort && parsed.port != defaultPort) {
       int nPort = snprintf(dst, (size_t)((canonical + urlLen + 1) - dst),
-                           ":%u", (unsigned int)portVal);
+                           ":%u", (unsigned int)parsed.port);
       if (nPort < 0) {
         sqlite3_free(canonical);
         return NULL;
       }
       dst += nPort;
     }
-    if (pathLen > 0) {
-      memcpy(dst, authEnd, pathLen);
-      dst += pathLen;
+    if (parsed.nPath > 0) {
+      memcpy(dst, parsed.zPath, parsed.nPath);
+      dst += parsed.nPath;
     }
     *dst = '\0';
     outLen = (size_t)(dst - canonical);

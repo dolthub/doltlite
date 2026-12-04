@@ -6,6 +6,7 @@
 #include "chunk_store.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_branch_int.h"
 #include <string.h>
 #include <time.h>
 
@@ -24,24 +25,6 @@ struct TagMutationCtx {
 static void tagSealSavepointError(sqlite3_context *ctx){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   (void)doltliteVcSealSavepointError(db);
-}
-
-/* A tag change ends the enclosing transaction, as a branch change does. */
-static int tagSealTxn(
-  sqlite3_context *ctx, int hadExplicitTxn, int bHookApproved
-){
-  sqlite3 *db = sqlite3_context_db_handle(ctx);
-  int rc;
-  if( hadExplicitTxn ){
-    int (*xHook)(void*) = db->xCommitCallback;
-    if( bHookApproved ) db->xCommitCallback = 0;
-    rc = doltliteVcSealBranchStyleTxn(db);
-    db->xCommitCallback = xHook;
-  }else{
-    rc = doltliteVcSealAutocommitSavepoint(db);
-  }
-  if( rc!=SQLITE_OK ) doltliteVcResultSealError(ctx, db, rc);
-  return rc;
 }
 
 static int mutateTagRef(sqlite3 *db, ChunkStore *cs, void *pArg){
@@ -118,13 +101,10 @@ static void doltTagParsedFunc(
     TagDeleteCtx d;
     d.nName = nPositional;
     d.azName = azPositional;
-    rc = doltlitePrecheckRefMutation(
+    rc = doltliteRunRefPrecheck(
         ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-        mutateTagDelete, &d);
-    if( bPrecheckFailed ){
-      tagSealSavepointError(ctx);
-      return;
-    }
+        mutateTagDelete, &d, 0);
+    if( bPrecheckFailed ) return;
     if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateTagDelete, &d);
     if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
       doltliteVcResultError(ctx, db,
@@ -136,7 +116,9 @@ static void doltTagParsedFunc(
       doltliteRefResultError(ctx, rc, "tag not found", 0);
       return;
     }
-    if( tagSealTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
+    if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
+      return;
+    }
     sqlite3_result_int(ctx, 0);
     return;
   }
@@ -170,18 +152,15 @@ static void doltTagParsedFunc(
   m.zMessage = zMessage ? zMessage : "";
   m.zName = arg0;
 
-  rc = doltlitePrecheckRefMutation(
+  rc = doltliteRunRefPrecheck(
       ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-      mutateTagRef, &m);
+      mutateTagRef, &m, 0);
   if( !bPrecheckFailed && rc==SQLITE_OK ){
     rc = doltliteMutateRefs(db, mutateTagRef, &m);
   }
   sqlite3_free(zParsedTagger);
   sqlite3_free(zParsedEmail);
-  if( bPrecheckFailed ){
-    tagSealSavepointError(ctx);
-    return;
-  }
+  if( bPrecheckFailed ) return;
   if( m.resolveRc!=SQLITE_OK ){
     tagSealSavepointError(ctx);
     doltliteRefResultError(ctx, m.resolveRc,
@@ -198,7 +177,9 @@ static void doltTagParsedFunc(
     doltliteRefResultError(ctx, rc, "tag not found", "tag already exists");
     return;
   }
-  if( tagSealTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ) return;
+  if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
+    return;
+  }
   sqlite3_result_int(ctx, 0);
 }
 

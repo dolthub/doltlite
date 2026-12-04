@@ -18,33 +18,6 @@
 #include <ctype.h>
 #include <time.h>
 
-static int resetPathMatchesName(const struct TableEntry *pEntry, const char *zName){
-  return pEntry->zName && sqlite3_stricmp(pEntry->zName, zName)==0;
-}
-
-static int resetFindTableIndex(struct TableEntry *aTables, int nTables,
-                               const char *zTable){
-  int i;
-  for(i=0; i<nTables; i++){
-    if( resetPathMatchesName(&aTables[i], zTable) ) return i;
-  }
-  return -1;
-}
-
-static int resetSchemaIsVtab(const SchemaEntry *p){
-  return p && p->zType && strcmp(p->zType, "table")==0
-      && doltliteCheckoutSqlIsVtab(p->zSql);
-}
-
-static SchemaEntry *resetFindVtabSchema(
-  SchemaEntry *aSchema,
-  int nSchema,
-  const char *zName
-){
-  SchemaEntry *p = findSchemaEntry(aSchema, nSchema, zName);
-  return resetSchemaIsVtab(p) ? p : 0;
-}
-
 static int resetCatalogHasVtab(
   sqlite3 *db,
   ChunkStore *cs,
@@ -57,7 +30,7 @@ static int resetCatalogHasVtab(
   int rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pHash,
                                  &aSchema, &nSchema);
   if( rc==SQLITE_OK ){
-    *pFound = resetFindVtabSchema(aSchema, nSchema, zName)!=0;
+    *pFound = doltliteFindVtabSchemaByName(aSchema, nSchema, zName)!=0;
     freeSchemaEntries(aSchema, nSchema);
   }
   return rc;
@@ -101,7 +74,7 @@ static int resetNameIsTablePath(
     if( rc!=SQLITE_OK ){
       if( doltliteCmdSourceResultError(context, cs, &rc) ) return rc;
     }else{
-      *pFound = resetFindTableIndex(aCat, nCat, zName)>=0;
+      *pFound = doltliteFindTableByNameNoCase(aCat, nCat, zName)!=0;
       doltliteFreeCatalog(aCat, nCat);
       if( *pFound ) return SQLITE_OK;
       aCat = 0;
@@ -124,7 +97,7 @@ static int resetNameIsTablePath(
     if( rc!=SQLITE_OK ){
       if( doltliteCmdSourceResultError(context, cs, &rc) ) return rc;
     }else{
-      *pFound = resetFindTableIndex(aCat, nCat, zName)>=0;
+      *pFound = doltliteFindTableByNameNoCase(aCat, nCat, zName)!=0;
       doltliteFreeCatalog(aCat, nCat);
       if( !*pFound ){
         rc = resetCatalogHasVtab(db, cs, &hash, zName, pFound);
@@ -230,7 +203,7 @@ static int resetCollectVtabShadows(
      || aSchema[i].iRootpage<=1 || !zName ){
       continue;
     }
-    if( resetFindTableIndex(aCatalog, nCatalog, zName)<0 ) continue;
+    if( !doltliteFindTableByNameNoCase(aCatalog, nCatalog, zName) ) continue;
     if( bUseLiveMatch && pLiveVtab ){
       isShadow = sqlite3IsShadowTableOf(db, pLiveVtab, zName);
     }else{
@@ -255,8 +228,10 @@ static int resetOneTableEntry(
   const char *zTable,
   int *pbChanged
 ){
-  int iH = resetFindTableIndex(aHead, nHead, zTable);
-  int iS = resetFindTableIndex(*paStaged, *pnStaged, zTable);
+  struct TableEntry *pH = doltliteFindTableByNameNoCase(aHead, nHead, zTable);
+  struct TableEntry *pS = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, zTable);
+  int iH = pH ? (int)(pH - aHead) : -1;
+  int iS = pS ? (int)(pS - *paStaged) : -1;
   const char *zHeadTable = iH>=0 ? aHead[iH].zName : 0;
   const char *zStagedTable = iS>=0 ? (*paStaged)[iS].zName : 0;
   char *zDup;
@@ -283,7 +258,8 @@ static int resetOneTableEntry(
     if( rc!=SQLITE_OK ) return rc;
     addRemoveIndexEntriesOfTable(*paStaged, pnStaged,
                                  aStagedSchema, nStagedSchema, zStagedTable);
-    iS = resetFindTableIndex(*paStaged, *pnStaged, zStagedTable);
+    pS = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, zStagedTable);
+    iS = pS ? (int)(pS - *paStaged) : -1;
     sqlite3_free((*paStaged)[iS].zName);
     if( iS+1<*pnStaged ){
       memmove(&(*paStaged)[iS], &(*paStaged)[iS+1],
@@ -303,7 +279,7 @@ static int resetOneTableEntry(
     if( rc!=SQLITE_OK ) return rc;
     if( pMate ){
       char *zMateName = sqlite3_mprintf("%s", pMate->zName);
-      int iM;
+      struct TableEntry *pM;
       if( !zMateName ) return SQLITE_NOMEM;
       rc = resetAppendNameUnique(pazReset, pnReset, zMateName, 1);
       if( rc!=SQLITE_OK ){
@@ -312,9 +288,10 @@ static int resetOneTableEntry(
       }
       addRemoveIndexEntriesOfTable(*paStaged, pnStaged,
                                    aStagedSchema, nStagedSchema, zMateName);
-      iM = resetFindTableIndex(*paStaged, *pnStaged, zMateName);
+      pM = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, zMateName);
       sqlite3_free(zMateName);
-      if( iM>=0 ){
+      if( pM ){
+        int iM = (int)(pM - *paStaged);
         sqlite3_free((*paStaged)[iM].zName);
         if( iM+1<*pnStaged ){
           memmove(&(*paStaged)[iM], &(*paStaged)[iM+1],
@@ -354,7 +331,8 @@ static int resetOneTableEntry(
     addRemoveIndexEntriesOfTable(*paStaged, pnStaged,
                                  aStagedSchema, nStagedSchema,
                                  zStagedTable);
-    iS = resetFindTableIndex(*paStaged, *pnStaged, zStagedTable);
+    pS = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, zStagedTable);
+    iS = pS ? (int)(pS - *paStaged) : -1;
     iKeep = (*paStaged)[iS].iTable;
     zDup = aHead[iH].zName ? sqlite3_mprintf("%s", aHead[iH].zName) : 0;
     if( aHead[iH].zName && !zDup ) return SQLITE_NOMEM;
@@ -432,8 +410,8 @@ static int resetStageNamedPaths(
     const char *zPath = azPaths[p];
     int bSchemas = sqlite3_stricmp(zPath, "dolt_schemas")==0
                 && !sqlite3FindTable(db, zPath, "main");
-    SchemaEntry *pHeadVtab;
-    SchemaEntry *pStagedVtab;
+    const SchemaEntry *pHeadVtab;
+    const SchemaEntry *pStagedVtab;
     if( sqlite3_stricmp(zPath, "dolt_database")==0 ){
       u32 headVersion, headId, stagedVersion, stagedId;
       rc = doltliteCatalogReadMeta(db, &headCatHash, &headVersion, &headId);
@@ -454,8 +432,8 @@ static int resetStageNamedPaths(
       *pbChanged = 1;
       continue;
     }
-    pHeadVtab = resetFindVtabSchema(aHeadSchema, nHeadSchema, zPath);
-    pStagedVtab = resetFindVtabSchema(aStagedSchema, nStagedSchema, zPath);
+    pHeadVtab = doltliteFindVtabSchemaByName(aHeadSchema, nHeadSchema, zPath);
+    pStagedVtab = doltliteFindVtabSchemaByName(aStagedSchema, nStagedSchema, zPath);
     if( pHeadVtab || pStagedVtab ){
       Table *pLiveTab = sqlite3FindTable(db, zPath, "main");
       Table *pLiveVtab = (pLiveTab && IsVirtual(pLiveTab)) ? pLiveTab : 0;
@@ -491,8 +469,8 @@ static int resetStageNamedPaths(
       }
       doltliteFreeNameList(azShadows, nShadows);
       if( rc!=SQLITE_OK ) goto done;
-      if( resetFindTableIndex(aHead, nHead, zPath)>=0
-       || resetFindTableIndex(aStaged, nStaged, zPath)>=0 ){
+      if( doltliteFindTableByNameNoCase(aHead, nHead, zPath)
+       || doltliteFindTableByNameNoCase(aStaged, nStaged, zPath) ){
         rc = resetOneTableEntry(db, aHead, nHead, aHeadSchema, nHeadSchema,
                                 &aStaged, &nStaged,
                                 aStagedSchema, nStagedSchema,
@@ -567,14 +545,8 @@ done:
   doltliteFreeNameList(azReset, nReset);
   doltliteFreeCatalog(aHead, nHead);
   doltliteFreeCatalog(aStaged, nStaged);
-  if( aHeadSchema ){
-    for(k=0; k<nHeadSchema; k++) clearSchemaEntry(&aHeadSchema[k]);
-    sqlite3_free(aHeadSchema);
-  }
-  if( aStagedSchema ){
-    for(k=0; k<nStagedSchema; k++) clearSchemaEntry(&aStagedSchema[k]);
-    sqlite3_free(aStagedSchema);
-  }
+  freeSchemaEntries(aHeadSchema, nHeadSchema);
+  freeSchemaEntries(aStagedSchema, nStagedSchema);
   return rc;
 }
 
@@ -1077,15 +1049,11 @@ static int doltlitePreserveUntrackedOnHardReset(
     }
     doltliteFreeCatalog(aWorking, nWorking);
     doltliteFreeCatalog(aTarget, nTarget);
-    if( aWorkSchema ){
-      for(j=0; j<nWorkSchema; j++) clearSchemaEntry(&aWorkSchema[j]);
-      sqlite3_free(aWorkSchema);
-    }
+    freeSchemaEntries(aWorkSchema, nWorkSchema);
   }
 
   if( pStmt ) sqlite3_finalize(pStmt);
-  for(j=0; j<nUntracked; j++) sqlite3_free(azUntracked[j]);
-  sqlite3_free(azUntracked);
+  doltliteFreeNameList(azUntracked, nUntracked);
   doltliteFreeNameList(azRenamed, nRenamed);
   doltliteFreeCatalog(aStaged, nStaged);
   freeSchemaEntries(aStagedSchema, nStagedSchema);

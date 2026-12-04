@@ -364,16 +364,10 @@ static void csSourceSetHashError(
   const char *zPrefix,
   const ProllyHash *pHash
 ){
-  static const char zHex[] = "0123456789abcdef";
   char zHash[PROLLY_HASH_SIZE*2 + 1];
-  int i;
   csSourceClearError(p);
   p->errRc = rc;
-  for(i=0; i<PROLLY_HASH_SIZE; i++){
-    zHash[i*2] = zHex[pHash->data[i] >> 4];
-    zHash[i*2 + 1] = zHex[pHash->data[i] & 0x0f];
-  }
-  zHash[PROLLY_HASH_SIZE*2] = 0;
+  doltliteHashToHex(pHash, zHash);
   p->zErr = sqlite3_mprintf("%s %s", zPrefix, zHash);
 }
 
@@ -1090,21 +1084,15 @@ static int csDisabledSetHashError(
   const char *zPrefix,
   int errRc
 ){
-  static const char zHex[] = "0123456789abcdef";
   DoltliteChunkSourceState *p;
   char zHash[PROLLY_HASH_SIZE*2 + 1];
   int rc;
-  int i;
   rc = csDisabledEnsureState(cs);
   if( rc!=SQLITE_OK ) return rc;
   p = cs->pChunkSource;
   sqlite3_free(p->zErr);
   p->zErr = 0;
-  for(i=0; i<PROLLY_HASH_SIZE; i++){
-    zHash[i*2] = zHex[pHash->data[i] >> 4];
-    zHash[i*2 + 1] = zHex[pHash->data[i] & 0x0f];
-  }
-  zHash[PROLLY_HASH_SIZE*2] = 0;
+  doltliteHashToHex(pHash, zHash);
   p->zErr = sqlite3_mprintf("%s %s", zPrefix, zHash);
   if( !p->zErr ) return SQLITE_NOMEM;
   p->errRc = errRc;
