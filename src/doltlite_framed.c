@@ -164,7 +164,7 @@ int dlFramedDeserialize(
   return SQLITE_OK;
 }
 
-int dlFramedLoadNamed(
+static int dlFramedLoadNamed(
   const u8 *data, int nData,
   const DlFramedCodec *pCodec,
   const char *zTableName,
@@ -281,7 +281,7 @@ static int framedTakeRowid(const i64 *aRowid, u8 *aUsed, int nRowid, i64 iRowid)
   return 0;
 }
 
-int dlRowDeletesQueue(void **ppDeletes, const char *zTableName, i64 iRowid){
+static int dlRowDeletesQueue(void **ppDeletes, const char *zTableName, i64 iRowid){
   DlRowDeletes *pDel = (DlRowDeletes*)*ppDeletes;
   DlRowDeleteBatch *pBatch;
   int i;
@@ -316,7 +316,7 @@ int dlRowDeletesQueue(void **ppDeletes, const char *zTableName, i64 iRowid){
   return SQLITE_OK;
 }
 
-void dlRowDeletesFree(DlRowDeletes *pDel){
+static void dlRowDeletesFree(DlRowDeletes *pDel){
   int i;
   if( !pDel ) return;
   for(i=0; i<pDel->n; i++){
@@ -327,7 +327,7 @@ void dlRowDeletesFree(DlRowDeletes *pDel){
   sqlite3_free(pDel);
 }
 
-int dlFramedDeleteRows(
+static int dlFramedDeleteRows(
   const u8 *data, int nData,
   const DlFramedCodec *pCodec,
   const char *zTableName,
@@ -583,7 +583,7 @@ int dlFramedLoadNamedHash(
   return rc;
 }
 
-int dlFramedApplyRowDeletes(
+static int dlFramedApplyRowDeletes(
   sqlite3 *db,
   ChunkStore *cs,
   const ProllyHash *pHash,

@@ -699,7 +699,7 @@ static int fetchAncestorRow(
   return rc;
 }
 
-int fetchAncestorRowByName(
+static int fetchAncestorRowByName(
   sqlite3 *db,
   struct TableEntry *aAnc, int nAnc,
   const char *zTable,
@@ -710,7 +710,7 @@ int fetchAncestorRowByName(
                           ppAncVal, pnAncVal);
 }
 
-int fetchAncestorRowByKey(
+static int fetchAncestorRowByKey(
   sqlite3 *db,
   struct TableEntry *aAnc, int nAnc,
   const char *zTable,
@@ -721,7 +721,7 @@ int fetchAncestorRowByKey(
                           ppAncVal, pnAncVal);
 }
 
-int isRowPreExisting(
+static int isRowPreExisting(
   const u8 *pMergedVal, int nMergedVal,
   const u8 *pAncVal, int nAncVal
 ){
@@ -1172,7 +1172,7 @@ static void appendColumnFlagViolationPred(
   }
 }
 
-int scanMergeColumnFlagViolations(
+static int scanMergeColumnFlagViolations(
   sqlite3 *db,
   const char *zTable,
   struct TableEntry *aAnc, int nAnc,
@@ -1321,7 +1321,7 @@ static const char *strictAllowedTypeof(const char *zDecl){
   return 0;
 }
 
-int loadMergeTableColumnFlags(
+static int loadMergeTableColumnFlags(
   sqlite3 *db,
   const char *zTable,
   int bStrict,

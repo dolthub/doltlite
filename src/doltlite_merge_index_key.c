@@ -306,7 +306,7 @@ int doltliteColumnDefaultSerialValue(
   return SQLITE_OK;
 }
 
-int doltliteBindColumnDefault(
+static int doltliteBindColumnDefault(
   sqlite3 *db,
   sqlite3_stmt *pStmt,
   int iParam,

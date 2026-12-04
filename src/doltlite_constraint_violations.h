@@ -80,15 +80,6 @@ int dlFramedLoadNamedHash(
   const char *zTableName,
   char **pzName, int *pnRows, void **ppRows, int *pFound
 );
-int dlFramedApplyRowDeletes(
-  sqlite3 *db,
-  ChunkStore *cs,
-  const ProllyHash *pHash,
-  const DlFramedCodec *pCodec,
-  const char *zTableName,
-  const i64 *aRowid, int nRowid,
-  DlFramedStoreBytes xStoreBytes
-);
 void dlRowDeletesFinishStatement(
   Vdbe *pStmt,
   void **ppDeletes,

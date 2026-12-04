@@ -1343,12 +1343,6 @@ int dlFramedDeserialize(
   void **ppTables, int *pnTables,
   void (*xFreeTables)(void *aTables, int nTables)
 );
-int dlFramedLoadNamed(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  const char *zTableName,
-  char **pzName, int *pnRows, void **ppRows, int *pFound
-);
 typedef struct DlRowDeleteBatch DlRowDeleteBatch;
 struct DlRowDeleteBatch {
   char *zTableName;
@@ -1361,15 +1355,6 @@ struct DlRowDeletes {
   DlRowDeleteBatch *a;
   int n;
 };
-int dlRowDeletesQueue(void **ppDeletes, const char *zTableName, i64 iRowid);
-void dlRowDeletesFree(DlRowDeletes *pDel);
-int dlFramedDeleteRows(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  const char *zTableName,
-  const i64 *aDeleteRowid, int nDeleteRowid,
-  u8 **ppOut, int *pnOut, int *pnOutTables, int *pnDeleted
-);
 int dlFramedDropTable(
   const u8 *data, int nData,
   const DlFramedCodec *pCodec,
