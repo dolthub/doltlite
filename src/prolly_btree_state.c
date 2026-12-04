@@ -1183,6 +1183,13 @@ void doltliteSetSessionDetached(sqlite3 *db, int isDetached){
   }
 }
 
+void doltliteFreeSessionIdentity(Btree *p){
+  sqlite3_free(p->zAuthorName);
+  sqlite3_free(p->zAuthorEmail);
+  sqlite3_free(p->zSigningKey);
+  sqlite3_free(p->zSignErr);
+}
+
 static int replaceSessionString(char **pzDest, const char *zValue){
   char *zNew = 0;
   if( zValue ){

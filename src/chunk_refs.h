@@ -79,7 +79,6 @@ void refsTableGetTags(const RefsTable *rt, int *pn, const TagRef **par);
 void refsTableGetRemotes(const RefsTable *rt, int *pn, const RemoteRef **par);
 void refsTableGetTracking(const RefsTable *rt, int *pn, const TrackingBranch **par);
 void refsTableGetSequences(const RefsTable *rt, int *pn, const SequenceRef **par);
-void refsTableGetUpstreams(const RefsTable *rt, int *pn, const UpstreamRef **par);
 
 int csFindNamedRef(const void *aBase, int n, int stride, const char *zName);
 int csRefArrayGrow(void **paBase, int n, int stride);

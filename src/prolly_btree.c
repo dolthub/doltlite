@@ -1570,10 +1570,7 @@ int prollyBtreeClose(Btree *p){
   sqlite3_free(p->zTxnLeaving);
   sqlite3_free(p->zCommandBranch);
   sqlite3_free(p->zCommandParkedBranch);
-  sqlite3_free(p->zAuthorName);
-  sqlite3_free(p->zAuthorEmail);
-  sqlite3_free(p->zSigningKey);
-  sqlite3_free(p->zSignErr);
+  doltliteFreeSessionIdentity(p);
   sqlite3_free(p->zRebaseOrigBranch);
   sqlite3_free(p->zRebaseReturnBranch);
   doltliteNonlocalFree(p->pNonlocal);
