@@ -431,6 +431,12 @@ struct Btree {
   char *zBranch;
   char *zAuthorName;
   char *zAuthorEmail;
+  int (*xCommitSign)(void*, const char*, const unsigned char*, int,
+                     unsigned char**, int*, char**);
+  void *pCommitSignArg;
+  char *zSigningKey;
+  char *zSignErr;
+  u8 bSignNext;
   u8 isDetached;
   ProllyHash headCommit;
   DoltVcState vc;

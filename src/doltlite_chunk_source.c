@@ -1178,6 +1178,17 @@ SQLITE_API int SQLITE_APICALL doltlite_set_chunk_source(
   return rc;
 }
 
+SQLITE_API int SQLITE_APICALL doltlite_commit_signer(
+  sqlite3 *db,
+  int (*xSign)(void*, const char*, const unsigned char*, int,
+               unsigned char**, int*, char**),
+  void *pArg
+){
+  UNUSED_PARAMETER(db);
+  UNUSED_PARAMETER(pArg);
+  return xSign ? SQLITE_NOTFOUND : SQLITE_OK;
+}
+
 SQLITE_API int SQLITE_APICALL doltlite_init_lazy(
   sqlite3 *db,
   const void *pRefs,

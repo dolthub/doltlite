@@ -103,6 +103,7 @@ typedef struct DoltliteCommitOptions {
   int skipEmpty;
   int skipVerification;
   int force;
+  int sign;
   i64 explicitTimestamp;
 } DoltliteCommitOptions;
 
@@ -124,7 +125,8 @@ static int doltliteCommitParseOptions(
     { "amend", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->amend, 0 },
     { "allow-empty", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->allowEmpty, 0 },
     { "skip-empty", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->skipEmpty, 0 },
-    { "skip-verification", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->skipVerification, 0 }
+    { "skip-verification", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->skipVerification, 0 },
+    { "gpg-sign", 'S', DOLTLITE_CMD_OPTION_FLAG, &opts->sign, 0 }
   };
   int rc;
   memset(opts, 0, sizeof(*opts));
@@ -788,14 +790,22 @@ static int doltliteCommitCreateObject(
     }
   }
 
+  doltliteSetSignNext(db, opts->sign);
   rc = doltliteCreateAndStoreCommitWithTime(db, &parentHash, pCatalogHash,
       zMessage, zParsedName, zParsedEmail, aExtraParents, nExtraParents,
       opts->zDate!=0, opts->explicitTimestamp, pCommitHashOut);
+  doltliteSetSignNext(db, 0);
   sqlite3_free(zAmendMessage);
   sqlite3_free(zParsedName);
   sqlite3_free(zParsedEmail);
   if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context, rc);
+    char *zSignErr = doltliteTakeSignError(db);
+    if( zSignErr ){
+      sqlite3_result_error(context, zSignErr, -1);
+      sqlite3_free(zSignErr);
+    }else{
+      sqlite3_result_error_code(context, rc);
+    }
     return rc;
   }
   return SQLITE_OK;
@@ -1860,9 +1870,42 @@ commit_all_done:
   sqlite3_free(all.a);
 }
 
+/* dolt_signature(ref): the stored signature of a commit, or NULL. */
+static void doltliteSignatureFunc(
+  sqlite3_context *context,
+  int argc,
+  sqlite3_value **argv
+){
+  sqlite3 *db = sqlite3_context_db_handle(context);
+  const char *zRef = (const char*)sqlite3_value_text(argv[0]);
+  ProllyHash hash;
+  DoltliteCommit commit;
+  int rc;
+  (void)argc;
+  if( !zRef ){
+    sqlite3_result_null(context);
+    return;
+  }
+  rc = doltliteResolveRef(db, zRef, &hash);
+  if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, &hash, &commit);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return;
+  }
+  if( commit.nSignature>0 ){
+    sqlite3_result_text(context, (const char*)commit.aSignature,
+                        commit.nSignature, SQLITE_TRANSIENT);
+  }
+  doltliteCommitClear(&commit);
+}
+
 int doltliteCommitCmdRegister(sqlite3 *db){
   int rc = doltliteCreateCommandFunc(db, "dolt_commit", -1,
                                      doltliteCommitFunc);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_create_function(db, "dolt_signature", 1, SQLITE_UTF8, 0,
+                                 doltliteSignatureFunc, 0, 0);
+  }
   if( rc==SQLITE_OK ){
     rc = doltliteCreateCommandFunc(db, "dolt_commit_all", -1,
                                    doltliteCommitAllFunc);

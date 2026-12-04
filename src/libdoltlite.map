@@ -14,6 +14,7 @@
   global:
     sqlite3_*;
     doltliteServe*;
+    doltlite_commit_signer;
     doltlite_dump_sql;
     doltlite_export_sqlite;
     doltlite_init_lazy;
