@@ -395,25 +395,125 @@ static int applySaveReplayMetadata(
   return rc;
 }
 
+/* A constraint's autoindex is named after its table, so a table rename
+** applied with the schema actions renames it too. */
+static int mergeReindexFollowTableRenames(
+  SchemaMergeAction *aActions, int nActions, char **azReindex, int nReindex
+){
+  int i, j;
+  for(j=0; j<nReindex; j++){
+    if( !azReindex[j]
+     || sqlite3_strnicmp(azReindex[j], "sqlite_autoindex_", 17)!=0 ){
+      continue;
+    }
+    for(i=0; i<nActions; i++){
+      const char *zTab = aActions[i].zTableName;
+      const char *zSuffix;
+      char *zNew;
+      int nTab, nOff, allDigits;
+      if( !aActions[i].zRenameTable || !zTab ) continue;
+      nTab = sqlite3Strlen30(zTab);
+      if( sqlite3_strnicmp(azReindex[j]+17, zTab, nTab)!=0
+       || azReindex[j][17+nTab]!='_' ){
+        continue;
+      }
+      nOff = 17 + nTab + 1;
+      zSuffix = azReindex[j] + nOff;
+      allDigits = zSuffix[0]!=0;
+      while( *zSuffix && allDigits ){
+        if( !sqlite3Isdigit(*zSuffix) ) allDigits = 0;
+        zSuffix++;
+      }
+      if( !allDigits ) continue;
+      zNew = sqlite3_mprintf("sqlite_autoindex_%s_%s",
+                             aActions[i].zRenameTable, azReindex[j]+nOff);
+      if( !zNew ) return SQLITE_NOMEM;
+      sqlite3_free(azReindex[j]);
+      azReindex[j] = zNew;
+      break;
+    }
+  }
+  return SQLITE_OK;
+}
+
+int doltliteApplyPostMergeCatalogActions(
+  sqlite3 *db, const ProllyHash *pAncCat, const ProllyHash *pTheirCat,
+  ProllyHash *pCatalogHash,
+  SchemaMergeAction *aSchemaActions, int nSchemaActions,
+  char **azReindex, int nReindex,
+  char **azRebuildVtabs, int nRebuildVtabs,
+  int flags, char **pzErr
+){
+  int bBegan = 0;
+  int rc = SQLITE_OK;
+  int bIgnoreMissing = (flags & DOLTLITE_POST_MERGE_IGNORE_MISSING_INDEX)!=0;
+  int bReindexFirst = (flags & DOLTLITE_POST_MERGE_REINDEX_BEFORE_SCHEMA)!=0;
+
+  if( (flags & DOLTLITE_POST_MERGE_WRAP_TXN)!=0
+   && (nSchemaActions>0 || nReindex>0
+    || (nRebuildVtabs>0 && !bIgnoreMissing)) ){
+    rc = doltliteMergeAutocommitTxnBegin(db, &bBegan);
+  }
+  if( rc==SQLITE_OK && bReindexFirst && nReindex>0 ){
+    rc = doltliteReindexNamedIndexes(db, azReindex, nReindex, bIgnoreMissing);
+  }
+  if( rc==SQLITE_OK && nSchemaActions>0 ){
+    char *zActionErr = 0;
+    rc = doltliteApplyMergeSchemaActions(db, pAncCat, pTheirCat,
+                                         aSchemaActions, nSchemaActions,
+                                         pCatalogHash, &zActionErr);
+    if( zActionErr ){
+      if( pzErr && *pzErr==0 ){
+        *pzErr = zActionErr;
+        zActionErr = 0;
+      }
+      sqlite3_free(zActionErr);
+    }
+  }
+  /* Adopted indexes cover only their branch's rows; rebuild over merged
+  ** tables before the flush, conflicted rows included, since those hold our
+  ** value. On a conflicted merge a name may belong to an excluded
+  ** dual-rename parent that the merged schema no longer has. */
+  if( rc==SQLITE_OK && !bReindexFirst && nReindex>0 ){
+    rc = mergeReindexFollowTableRenames(aSchemaActions, nSchemaActions,
+                                        azReindex, nReindex);
+    if( rc==SQLITE_OK ){
+      rc = doltliteReindexNamedIndexes(db, azReindex, nReindex, bIgnoreMissing);
+    }
+  }
+  /* Rebuild derived vtab shadows from merged content while the catalog
+  ** is live, including rebuildable vtabs alongside unrelated conflicts. */
+  if( rc==SQLITE_OK && nRebuildVtabs>0 ){
+    rc = doltliteRebuildVirtualTables(db, azRebuildVtabs, nRebuildVtabs);
+  }
+  /* sqlite_stat* is derived; ANALYZE after a clean merge. */
+  if( rc==SQLITE_OK && (flags & DOLTLITE_POST_MERGE_ANALYZE)!=0 ){
+    sqlite3_stmt *pProbe = 0;
+    int hasStat1 = 0;
+    if( sqlite3_prepare_v2(db,
+        "SELECT 1 FROM main.sqlite_master "
+        "WHERE type='table' AND name='sqlite_stat1' LIMIT 1",
+        -1, &pProbe, 0)==SQLITE_OK ){
+      if( sqlite3_step(pProbe)==SQLITE_ROW ) hasStat1 = 1;
+      sqlite3_finalize(pProbe);
+    }
+    if( hasStat1 ) (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
+  }
+  if( flags & DOLTLITE_POST_MERGE_WRAP_TXN ){
+    rc = doltliteMergeAutocommitTxnEnd(db, bBegan, rc);
+  }
+  return rc;
+}
+
 static int applyMergedCatalogAndCommitInTxn(
-  sqlite3 *db,
-  sqlite3_context *context,
-  const ProllyHash *ancCatHash,
-  const ProllyHash *ourCatHash,
-  const ProllyHash *theirCatHash,
-  const ProllyHash *ourHead,
+  sqlite3 *db, sqlite3_context *context,
+  const ProllyHash *ancCatHash, const ProllyHash *ourCatHash,
+  const ProllyHash *theirCatHash, const ProllyHash *ourHead,
   const ProllyHash *pCommitOurCatHash,
-  const char *zMessage,
-  const char *zAuthorName,
-  const char *zAuthorEmail,
-  int bPreferOurMaster,
-  int bRejectUnchanged,
-  const ProllyHash *pTheirCommit,
-  int bSealTxn,
-  int *pnConflicts,
-  int *pnViolations,
-  char **pzApplyErr,
-  char *hexBuf
+  const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
+  int bPreferOurMaster, int bRejectUnchanged,
+  const ProllyHash *pTheirCommit, int bSealTxn,
+  int *pnConflicts, int *pnViolations, char **pzApplyErr, char *hexBuf
 ){
   ChunkStore *cs;
   DoltliteTxnState savedState;
@@ -427,7 +527,6 @@ static int applyMergedCatalogAndCommitInTxn(
   ProllyHash wsBasis;
   char *zMergeErr = 0;
   int graphLocked = 0;
-  int bInstallTxn = 0;
   const char *zOpLabel;
   const char *zBranch;
   int rc;
@@ -508,31 +607,14 @@ static int applyMergedCatalogAndCommitInTxn(
     if( rc==SQLITE_OK ){
       rc = doltlitePrimeSchemaCache(db);
     }
-    if( rc==SQLITE_OK && (nReindex>0 || nSchemaActions>0 || nRebuild>0) ){
-      rc = doltliteMergeAutocommitTxnBegin(db, &bInstallTxn);
+    if( rc==SQLITE_OK ){
+      rc = doltliteApplyPostMergeCatalogActions(db, ancCatHash, theirCatHash,
+          &mergedCatHash, aSchemaActions, nSchemaActions,
+          azReindex, nReindex, azRebuild, nRebuild,
+          DOLTLITE_POST_MERGE_WRAP_TXN
+              | DOLTLITE_POST_MERGE_REINDEX_BEFORE_SCHEMA,
+          pzApplyErr);
     }
-    if( rc==SQLITE_OK && nReindex>0 ){
-      rc = doltliteReindexNamedIndexes(db, azReindex, nReindex, 0);
-    }
-    /* Column adds, drops and renames the three-way produced are applied here
-    ** for the same reason the branch merge applies them: the rows were relaid
-    ** out for the merged schema, and without these the live catalog never
-    ** adopts it and the leftover divergence surfaces as a schema conflict. */
-    if( rc==SQLITE_OK && nSchemaActions>0 ){
-      char *zActionErr = 0;
-      rc = doltliteApplyMergeSchemaActions(db, ancCatHash, theirCatHash,
-                                           aSchemaActions, nSchemaActions,
-                                           &mergedCatHash, &zActionErr);
-      if( rc!=SQLITE_OK && zActionErr && pzApplyErr && *pzApplyErr==0 ){
-        *pzApplyErr = zActionErr;
-        zActionErr = 0;
-      }
-      sqlite3_free(zActionErr);
-    }
-    if( rc==SQLITE_OK && nRebuild>0 ){
-      rc = doltliteRebuildVirtualTables(db, azRebuild, nRebuild);
-    }
-    rc = doltliteMergeAutocommitTxnEnd(db, bInstallTxn, rc);
     doltliteFreeStringArray(azReindex, nReindex);
     doltliteFreeStringArray(azRebuild, nRebuild);
     freeSchemaMergeActions(aSchemaActions, nSchemaActions);
@@ -703,24 +785,14 @@ apply_rollback:
 }
 
 static int applyMergedCatalogAndCommitImpl(
-  sqlite3 *db,
-  sqlite3_context *context,
-  const ProllyHash *ancCatHash,
-  const ProllyHash *ourCatHash,
-  const ProllyHash *theirCatHash,
-  const ProllyHash *ourHead,
+  sqlite3 *db, sqlite3_context *context,
+  const ProllyHash *ancCatHash, const ProllyHash *ourCatHash,
+  const ProllyHash *theirCatHash, const ProllyHash *ourHead,
   const ProllyHash *pCommitOurCatHash,
-  const char *zMessage,
-  const char *zAuthorName,
-  const char *zAuthorEmail,
-  int bPreferOurMaster,
-  int bRejectUnchanged,
-  const ProllyHash *pTheirCommit,
-  int bSealCallerTxn,
-  int *pnConflicts,
-  int *pnViolations,
-  char **pzApplyErr,
-  char *hexBuf
+  const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
+  int bPreferOurMaster, int bRejectUnchanged,
+  const ProllyHash *pTheirCommit, int bSealCallerTxn,
+  int *pnConflicts, int *pnViolations, char **pzApplyErr, char *hexBuf
 ){
   int bOwnTxn = db->autoCommit;
   int rc = SQLITE_OK;
@@ -739,39 +811,20 @@ static int applyMergedCatalogAndCommitImpl(
         pTheirCommit, bSealCallerTxn || bOwnTxn,
         pnConflicts, pnViolations, pzApplyErr, hexBuf);
   }
-  if( bOwnTxn && !db->autoCommit ){
-    int erc;
-    db->nVcInterruptMask++;
-    erc = sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
-    if( erc!=SQLITE_OK ){
-      sqlite3RollbackAll(db, SQLITE_OK);
-      sqlite3CloseSavepoints(db);
-      db->autoCommit = 1;
-      rc = erc;
-    }
-    db->nVcInterruptMask--;
+  if( bOwnTxn ){
+    doltliteAbortInternalTxn(db, &rc);
   }
   return rc;
 }
 
 int applyMergedCatalogAndCommit(
-  sqlite3 *db,
-  sqlite3_context *context,
-  const ProllyHash *ancCatHash,
-  const ProllyHash *ourCatHash,
-  const ProllyHash *theirCatHash,
-  const ProllyHash *ourHead,
+  sqlite3 *db, sqlite3_context *context,
+  const ProllyHash *ancCatHash, const ProllyHash *ourCatHash,
+  const ProllyHash *theirCatHash, const ProllyHash *ourHead,
   const ProllyHash *pCommitOurCatHash,
-  const char *zMessage,
-  const char *zAuthorName,
-  const char *zAuthorEmail,
-  int bPreferOurMaster,
-  int bRejectUnchanged,
-  const ProllyHash *pTheirCommit,
-  int *pnConflicts,
-  int *pnViolations,
-  char **pzApplyErr,
-  char *hexBuf
+  const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
+  int bPreferOurMaster, int bRejectUnchanged, const ProllyHash *pTheirCommit,
+  int *pnConflicts, int *pnViolations, char **pzApplyErr, char *hexBuf
 ){
   return applyMergedCatalogAndCommitImpl(db, context, ancCatHash,
       ourCatHash, theirCatHash, ourHead, pCommitOurCatHash, zMessage,
@@ -780,23 +833,13 @@ int applyMergedCatalogAndCommit(
 }
 
 int applyMergedCatalogAndCommitNoSeal(
-  sqlite3 *db,
-  sqlite3_context *context,
-  const ProllyHash *ancCatHash,
-  const ProllyHash *ourCatHash,
-  const ProllyHash *theirCatHash,
-  const ProllyHash *ourHead,
+  sqlite3 *db, sqlite3_context *context,
+  const ProllyHash *ancCatHash, const ProllyHash *ourCatHash,
+  const ProllyHash *theirCatHash, const ProllyHash *ourHead,
   const ProllyHash *pCommitOurCatHash,
-  const char *zMessage,
-  const char *zAuthorName,
-  const char *zAuthorEmail,
-  int bPreferOurMaster,
-  int bRejectUnchanged,
-  const ProllyHash *pTheirCommit,
-  int *pnConflicts,
-  int *pnViolations,
-  char **pzApplyErr,
-  char *hexBuf
+  const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
+  int bPreferOurMaster, int bRejectUnchanged, const ProllyHash *pTheirCommit,
+  int *pnConflicts, int *pnViolations, char **pzApplyErr, char *hexBuf
 ){
   return applyMergedCatalogAndCommitImpl(db, context, ancCatHash,
       ourCatHash, theirCatHash, ourHead, pCommitOurCatHash, zMessage,
