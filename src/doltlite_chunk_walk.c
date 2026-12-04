@@ -91,7 +91,7 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
     }
   }
 
-  if( nData >= 5 && data[0] == 7 ){
+  if( nData >= 5 && data[0] == CS_REFS_FORMAT ){
     return CHUNK_REFS;
   }
 
@@ -262,9 +262,9 @@ static int enumerateRefsChildren(
   DoltliteChildCb xChild,
   void *ctx
 ){
-  int rc = csDecodeRefsV7(data, nData, 0, 0, 0);
+  int rc = csDecodeRefsV8(data, nData, 0, 0, 0);
   if( rc!=SQLITE_OK ) return rc;
-  return csDecodeRefsV7(data, nData, 0, xChild, ctx);
+  return csDecodeRefsV8(data, nData, 0, xChild, ctx);
 }
 
 int doltliteEnumerateChunkChildren(

@@ -10,6 +10,7 @@ typedef struct TagRef TagRef;
 typedef struct RemoteRef RemoteRef;
 typedef struct TrackingBranch TrackingBranch;
 typedef struct SequenceRef SequenceRef;
+typedef struct UpstreamRef UpstreamRef;
 typedef struct RefsTable RefsTable;
 typedef int (*CsRefsHashCb)(void *ctx, const ProllyHash *pHash);
 
@@ -39,6 +40,13 @@ struct TrackingBranch {
   ProllyHash commitHash;
 };
 
+/* Local configuration, like remotes: a push never carries it. */
+struct UpstreamRef {
+  char *zName;
+  char *zRemote;
+  char *zBranch;
+};
+
 /* Non-versioned AUTOINCREMENT high-water, shared across branches. */
 struct SequenceRef {
   char *zTableName;
@@ -62,6 +70,8 @@ struct RefsTable {
   int nTracking;
   SequenceRef *aSequences;
   int nSequences;
+  UpstreamRef *aUpstreams;
+  int nUpstreams;
 };
 
 void refsTableGetBranches(const RefsTable *rt, int *pn, const BranchRef **par);
@@ -69,6 +79,7 @@ void refsTableGetTags(const RefsTable *rt, int *pn, const TagRef **par);
 void refsTableGetRemotes(const RefsTable *rt, int *pn, const RemoteRef **par);
 void refsTableGetTracking(const RefsTable *rt, int *pn, const TrackingBranch **par);
 void refsTableGetSequences(const RefsTable *rt, int *pn, const SequenceRef **par);
+void refsTableGetUpstreams(const RefsTable *rt, int *pn, const UpstreamRef **par);
 
 int csFindNamedRef(const void *aBase, int n, int stride, const char *zName);
 int csRefArrayGrow(void **paBase, int n, int stride);
@@ -95,6 +106,8 @@ struct SavedRefsState {
   int nTracking;
   SequenceRef *aSequences;
   int nSequences;
+  UpstreamRef *aUpstreams;
+  int nUpstreams;
 };
 
 #define REFS_OWNED_COPY(D, S) do {             \
@@ -110,6 +123,8 @@ struct SavedRefsState {
   (D).nTracking        = (S).nTracking;        \
   (D).aSequences       = (S).aSequences;       \
   (D).nSequences       = (S).nSequences;       \
+  (D).aUpstreams       = (S).aUpstreams;       \
+  (D).nUpstreams       = (S).nUpstreams;       \
 } while(0)
 
 #define REFS_OWNED_CLEAR(D) do {             \
@@ -125,6 +140,8 @@ struct SavedRefsState {
   (D).nTracking      = 0;                    \
   (D).aSequences     = 0;                    \
   (D).nSequences     = 0;                    \
+  (D).aUpstreams     = 0;                    \
+  (D).nUpstreams     = 0;                    \
 } while(0)
 
 struct ChunkStore;
@@ -143,6 +160,7 @@ int csEnsureDefaultBranch(struct ChunkStore *cs);
 void csFreeBranches(struct ChunkStore *cs);
 void csFreeTags(struct ChunkStore *cs);
 void csFreeRemotes(struct ChunkStore *cs);
+void csFreeUpstreams(struct ChunkStore *cs);
 void csFreeTracking(struct ChunkStore *cs);
 void csFreeSequences(struct ChunkStore *cs);
 /* Savepoint rollback has to put back the counter a rolled-back
@@ -168,7 +186,7 @@ void csRestoreCommittedRefsHash(struct ChunkStore *cs);
 void csDetachSavedRefsState(struct ChunkStore *cs, SavedRefsState *pSaved);
 int csDeserializeRefs(struct ChunkStore *cs, const u8 *data, int nData);
 int csDeserializeRefsIntoTemp(struct ChunkStore *pTmp, const u8 *data, int nData);
-int csDecodeRefsV7(const u8 *data, int nData, RefsTable *pRefs,
+int csDecodeRefsV8(const u8 *data, int nData, RefsTable *pRefs,
                    CsRefsHashCb xHash, void *pCtx);
 
 #endif

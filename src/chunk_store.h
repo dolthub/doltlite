@@ -14,6 +14,7 @@
 
 #define CHUNK_STORE_MAGIC 0x444C5443
 #define CHUNK_STORE_VERSION 13
+#define CS_REFS_FORMAT 8
 #define CHUNK_MANIFEST_SIZE 168
 #define CHUNK_INDEX_ENTRY_SIZE 32
 
@@ -568,6 +569,11 @@ int chunkStoreFindTag(ChunkStore *cs, const char *zName, ProllyHash *pCommit);
 
 int chunkStoreAddRemote(ChunkStore *cs, const char *zName, const char *zUrl);
 int chunkStoreDeleteRemote(ChunkStore *cs, const char *zName);
+int chunkStoreFindUpstream(ChunkStore *cs, const char *zName,
+                           const char **pzRemote, const char **pzBranch);
+int chunkStoreSetUpstream(ChunkStore *cs, const char *zName,
+                          const char *zRemote, const char *zBranch);
+int chunkStoreDeleteUpstream(ChunkStore *cs, const char *zName);
 int chunkStoreFindRemote(ChunkStore *cs, const char *zName, const char **pzUrl);
 
 int chunkStoreDeleteTracking(ChunkStore *cs, const char *zRemote,

@@ -1365,6 +1365,7 @@ int chunkStoreClose(ChunkStore *cs){
   csFreeBranches(cs);
   csFreeTags(cs);
   csFreeRemotes(cs);
+  csFreeUpstreams(cs);
   csFreeTracking(cs);
   csFreeSequences(cs);
   csDropTxnSequences(cs);
@@ -2822,6 +2823,7 @@ void chunkStoreClearRefs(ChunkStore *cs){
   csFreeBranches(cs);
   csFreeTags(cs);
   csFreeRemotes(cs);
+  csFreeUpstreams(cs);
   csFreeTracking(cs);
   csFreeSequences(cs);
   csDropTxnSequences(cs);

@@ -43,6 +43,7 @@ doltlite_vc_seal_refusal.sh
 doltlite_zero_tail.sh
 doltlite_branch.sh
 doltlite_default_branch.sh
+doltlite_upstream.sh
 doltlite_connect_branch.sh
 doltlite_tag.sh
 doltlite_merge.sh

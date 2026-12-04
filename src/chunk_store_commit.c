@@ -163,6 +163,7 @@ static int csRestoreCommittedRefsStateInner(ChunkStore *cs){
     csFreeBranches(cs);
     csFreeTags(cs);
     csFreeRemotes(cs);
+    csFreeUpstreams(cs);
     csFreeTracking(cs);
     csFreeSequences(cs);
     return csEnsureDefaultBranch(cs);
@@ -174,6 +175,7 @@ static int csRestoreCommittedRefsStateInner(ChunkStore *cs){
       csFreeBranches(cs);
       csFreeTags(cs);
       csFreeRemotes(cs);
+      csFreeUpstreams(cs);
       csFreeTracking(cs);
       csFreeSequences(cs);
       cs->bRefsStale = 1;

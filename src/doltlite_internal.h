@@ -2309,6 +2309,8 @@ int doltliteMutateRefsExpected(
   void *pArg
 );
 int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg);
+int doltliteSetBranchUpstream(sqlite3 *db, const char *zBranch,
+                              const char *zRemote, const char *zRemoteBranch);
 void doltliteTestCrashFinalize(const char *zOperation);
 void doltliteTestFailNextVcSeal(void);
 void doltliteTestSetBeforeRefInstallHook(void (*xHook)(void*), void *pArg);
