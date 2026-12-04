@@ -26,6 +26,54 @@ typedef struct DoltliteCommitQueue DoltliteCommitQueue;
 #define DOLTLITE_RANGE_TWO_DOT   2
 #define DOLTLITE_RANGE_THREE_DOT 3
 
+#define DOLTLITE_RANGE_F_TABLE_ARG  0x01
+#define DOLTLITE_RANGE_F_TIMESTAMPS 0x02
+#define DOLTLITE_RANGE_F_LABELS     0x04
+#define DOLTLITE_RANGE_F_MAP_CS_ERR 0x08
+
+#define DOLTLITE_RANGE_ERR_DIFF_STAT   0
+#define DOLTLITE_RANGE_ERR_SCHEMA_DIFF 1
+#define DOLTLITE_RANGE_ERR_PATCH       2
+#define DOLTLITE_RANGE_ERR_DIFF_TABLE  3
+#define DOLTLITE_RANGE_ERR_SCHEMAS     4
+
+typedef struct DoltliteRefEnd DoltliteRefEnd;
+struct DoltliteRefEnd {
+  ProllyHash catHash;
+  ProllyHash commitHash;
+  char zLabel[PROLLY_HASH_SIZE*2+1];
+  i64 date;
+  u8 isWorking;
+  u8 isStaged;
+  u8 hasDate;
+};
+
+typedef struct DoltliteRefRange DoltliteRefRange;
+struct DoltliteRefRange {
+  DoltliteRefEnd from;
+  DoltliteRefEnd to;
+  const char *zTableFilter;
+  int rangeType;
+};
+
+typedef struct DoltliteRefRangeOpts DoltliteRefRangeOpts;
+struct DoltliteRefRangeOpts {
+  const char *zVtabPrefix;
+  const char *zVtabSuffix;
+  int eErrStyle;
+  int flags;
+};
+
+int doltliteResolveRefRange(
+  sqlite3 *db,
+  sqlite3_vtab *pVtab,
+  int idxMask,
+  int argc,
+  sqlite3_value **argv,
+  const DoltliteRefRangeOpts *pOpts,
+  DoltliteRefRange *pOut
+);
+
 /* Commands must not run from persistent schema objects. */
 #define DOLTLITE_COMMAND_FUNC_FLAGS (SQLITE_UTF8 | SQLITE_DIRECTONLY)
 
@@ -182,7 +230,7 @@ static SQLITE_INLINE int doltliteSplitRevisionRange(
     *pzRight = 0;
     return SQLITE_NOMEM;
   }
-  *pRangeType = nSep;
+  *pRangeType = nSep==3 ? DOLTLITE_RANGE_THREE_DOT : DOLTLITE_RANGE_TWO_DOT;
   return SQLITE_OK;
 }
 

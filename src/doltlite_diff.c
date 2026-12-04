@@ -12,6 +12,7 @@
 
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_vtab_util.h"
 #include "doltlite_ignore.h"
 #include "prolly_record.h"
 #include <stddef.h>
@@ -1292,6 +1293,354 @@ static sqlite3_module doltliteDiffModule = {
 int doltliteDiffRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_diff", &doltliteDiffModule,
                                       (void*)diffSchema);
+}
+
+static int rangeSetErr(sqlite3_vtab *pVtab, char *zMsg, int errRc){
+  sqlite3_free(pVtab->zErrMsg);
+  pVtab->zErrMsg = zMsg;
+  return zMsg ? errRc : SQLITE_NOMEM;
+}
+
+static int rangeMapCsErr(
+  sqlite3 *db,
+  sqlite3_vtab *pVtab,
+  const DoltliteRefRangeOpts *pOpts,
+  int rc
+){
+  if( !(pOpts->flags & DOLTLITE_RANGE_F_MAP_CS_ERR) ) return SQLITE_OK;
+  sqlite3_free(pVtab->zErrMsg);
+  pVtab->zErrMsg = 0;
+  return doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
+}
+
+static int rangeRefError(
+  sqlite3 *db,
+  sqlite3_vtab *pVtab,
+  const DoltliteRefRangeOpts *pOpts,
+  const char *zWhich,
+  const char *zRef,
+  const char *zRangeSpec,
+  int rc
+){
+  const char *zPrefix = pOpts->zVtabPrefix ? pOpts->zVtabPrefix : "";
+  const char *zSuffix = pOpts->zVtabSuffix ? pOpts->zVtabSuffix : "";
+  int csRc = rangeMapCsErr(db, pVtab, pOpts, rc);
+  if( csRc!=SQLITE_OK ) return csRc;
+  if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_ERROR ) return rc;
+  switch( pOpts->eErrStyle ){
+    case DOLTLITE_RANGE_ERR_SCHEMA_DIFF:
+      return rangeSetErr(pVtab, sqlite3_mprintf(
+          "%s: %s '%s' could not be resolved",
+          zPrefix, zWhich, zRef ? zRef : ""), SQLITE_ERROR);
+    case DOLTLITE_RANGE_ERR_PATCH:
+      return rangeSetErr(pVtab, sqlite3_mprintf(
+          "%s: ref '%s' could not be resolved",
+          zPrefix, zRef ? zRef : ""), SQLITE_ERROR);
+    case DOLTLITE_RANGE_ERR_DIFF_TABLE:
+      if( zRangeSpec ){
+        return rangeSetErr(pVtab, sqlite3_mprintf(
+            "%s%s: invalid revision range '%s'",
+            zPrefix, zSuffix, zRangeSpec), SQLITE_ERROR);
+      }
+      /* fall through */
+    default:
+      return rangeSetErr(pVtab, sqlite3_mprintf(
+          "%s%s: %s: %s", zPrefix, zSuffix,
+          rc==SQLITE_NOTFOUND ? "ref not found" : "invalid ref",
+          zRef ? zRef : ""), SQLITE_ERROR);
+  }
+}
+
+static int rangeLoadCommitEnd(
+  sqlite3 *db,
+  const ProllyHash *pCommit,
+  int flags,
+  DoltliteRefEnd *pEnd
+){
+  int rc;
+  memset(pEnd, 0, sizeof(*pEnd));
+  pEnd->commitHash = *pCommit;
+  if( flags & DOLTLITE_RANGE_F_TIMESTAMPS ){
+    DoltliteCommit commit;
+    memset(&commit, 0, sizeof(commit));
+    rc = doltliteLoadCommit(db, pCommit, &commit);
+    if( rc!=SQLITE_OK ) return rc;
+    pEnd->catHash = commit.catalogHash;
+    pEnd->date = commit.timestamp;
+    pEnd->hasDate = 1;
+    doltliteCommitClear(&commit);
+  }else{
+    rc = doltliteCommitCatalogHash(db, pCommit, &pEnd->catHash);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( flags & DOLTLITE_RANGE_F_LABELS ){
+    doltliteHashToHex(pCommit, pEnd->zLabel);
+  }
+  return SQLITE_OK;
+}
+
+static int rangeResolveEnd(
+  sqlite3 *db,
+  const char *zRef,
+  int flags,
+  int bNeedCommit,
+  i64 *pNowCache,
+  DoltliteRefEnd *pEnd
+){
+  int rc;
+  memset(pEnd, 0, sizeof(*pEnd));
+  pEnd->isWorking = (u8)doltliteRefIsWorking(zRef);
+  pEnd->isStaged = (u8)doltliteRefIsStaged(zRef);
+  if( pEnd->isWorking || pEnd->isStaged ){
+    rc = doltliteResolveCatalogHashForRef(db, zRef, &pEnd->catHash);
+    if( rc!=SQLITE_OK ) return rc;
+    if( flags & DOLTLITE_RANGE_F_LABELS ){
+      memcpy(pEnd->zLabel, pEnd->isWorking ? "WORKING" : "STAGED",
+             pEnd->isWorking ? 8 : 7);
+    }
+    if( flags & DOLTLITE_RANGE_F_TIMESTAMPS ){
+      if( !*pNowCache ){
+        rc = sqlite3OsCurrentTimeInt64(db->pVfs, pNowCache);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+      pEnd->date = *pNowCache/1000 - 10000*(i64)21086676;
+      pEnd->hasDate = 1;
+    }
+    return SQLITE_OK;
+  }
+  if( bNeedCommit ){
+    ProllyHash commitHash;
+    rc = doltliteResolveRef(db, zRef, &commitHash);
+    if( rc!=SQLITE_OK ) return rc;
+    return rangeLoadCommitEnd(db, &commitHash, flags, pEnd);
+  }
+  return doltliteResolveCatalogHashForRef(db, zRef, &pEnd->catHash);
+}
+
+static int rangeArgText(
+  sqlite3_vtab *pVtab,
+  sqlite3_value *pVal,
+  const char *zPrefix,
+  const char *zSuffix,
+  const char **pzOut
+){
+  if( zSuffix && zSuffix[0] ){
+    return doltliteVtabArgText2(pVtab, pVal, zPrefix, zSuffix, pzOut);
+  }
+  return doltliteVtabArgText(pVtab, pVal, zPrefix, pzOut);
+}
+
+static int rangeBadSpecError(
+  sqlite3_vtab *pVtab,
+  const DoltliteRefRangeOpts *pOpts,
+  const char *zArg1,
+  int bNotRange
+){
+  const char *zPrefix = pOpts->zVtabPrefix ? pOpts->zVtabPrefix : "";
+  const char *zSuffix = pOpts->zVtabSuffix ? pOpts->zVtabSuffix : "";
+  switch( pOpts->eErrStyle ){
+    case DOLTLITE_RANGE_ERR_DIFF_STAT:
+      return rangeSetErr(pVtab, bNotRange
+          ? sqlite3_mprintf("%s requires from_ref and to_ref", zPrefix)
+          : sqlite3_mprintf("%s: invalid range: %s", zPrefix, zArg1),
+          SQLITE_ERROR);
+    case DOLTLITE_RANGE_ERR_SCHEMA_DIFF:
+      return rangeSetErr(pVtab, sqlite3_mprintf(
+          "Invalid argument to %s: %s", zPrefix, zArg1), SQLITE_ERROR);
+    case DOLTLITE_RANGE_ERR_PATCH:
+      return rangeSetErr(pVtab, sqlite3_mprintf(
+          "%s: invalid arguments near '%s'", zPrefix, zArg1), SQLITE_ERROR);
+    case DOLTLITE_RANGE_ERR_DIFF_TABLE:
+      return bNotRange
+          ? rangeSetErr(pVtab, sqlite3_mprintf(
+                "%s%s requires a '..' or '...' revision range",
+                zPrefix, zSuffix), SQLITE_MISMATCH)
+          : rangeSetErr(pVtab, sqlite3_mprintf(
+                "%s%s: invalid revision range '%s'",
+                zPrefix, zSuffix, zArg1), SQLITE_ERROR);
+    default:
+      return rangeSetErr(pVtab, bNotRange
+          ? sqlite3_mprintf(
+                "%s requires both a from and a to revision", zPrefix)
+          : sqlite3_mprintf(
+                "%s: invalid revision range '%s'", zPrefix, zArg1),
+          SQLITE_ERROR);
+  }
+}
+
+int doltliteResolveRefRange(
+  sqlite3 *db,
+  sqlite3_vtab *pVtab,
+  int idxMask,
+  int argc,
+  sqlite3_value **argv,
+  const DoltliteRefRangeOpts *pOpts,
+  DoltliteRefRange *pOut
+){
+  const char *zPrefix = pOpts->zVtabPrefix ? pOpts->zVtabPrefix : "";
+  const char *zSuffix = pOpts->zVtabSuffix ? pOpts->zVtabSuffix : "";
+  const char *azArg[3] = {0, 0, 0};
+  const char *zFrom = 0, *zTo = 0, *zRangeSpec = 0;
+  char *zLeft = 0, *zRight = 0;
+  int rangeType = DOLTLITE_RANGE_NONE;
+  int i, iArg = 0, bNeedCommit;
+  i64 nowCache = 0;
+  int rc = SQLITE_OK;
+
+  memset(pOut, 0, sizeof(*pOut));
+
+  if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_STAT && (idxMask & 1)==0 ){
+    return rangeSetErr(pVtab, sqlite3_mprintf(
+        "%s requires from_ref and to_ref", zPrefix), SQLITE_ERROR);
+  }
+
+  if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_PATCH ){
+    for(i=0; i<3; i++){
+      if( (idxMask & (1<<i)) && iArg<argc ){
+        rc = doltliteValueText(argv[iArg++], &azArg[i]);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+    }
+    if( !azArg[0] || ((idxMask & 2) && !azArg[1])
+     || ((idxMask & 4) && !azArg[2]) ){
+      return rangeSetErr(pVtab, sqlite3_mprintf(
+          "%s: invalid arguments", zPrefix), SQLITE_ERROR);
+    }
+    for(i=0; i<iArg; i++){
+      const char *zTmp = 0;
+      rc = doltliteVtabArgText(pVtab, argv[i], zPrefix, &zTmp);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }else if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_TABLE
+         && (idxMask & 2)==0 && (idxMask & 1)!=0 && argc>=1 ){
+    rc = doltliteValueText(argv[0], &azArg[0]);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !azArg[0] ){
+      return rangeBadSpecError(pVtab, pOpts, "", 1);
+    }
+    if( doltliteValueHasNul(argv[0]) ){
+      return doltliteVtabArgText2(pVtab, argv[0], zPrefix, zSuffix, &azArg[0]);
+    }
+  }else{
+    for(i=0; i<3; i++){
+      if( (idxMask & (1<<i)) && iArg<argc ){
+        rc = rangeArgText(pVtab, argv[iArg++], zPrefix, zSuffix, &azArg[i]);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+    }
+    if( !azArg[0] ){
+      return rangeSetErr(pVtab, sqlite3_mprintf(
+          "%s requires from_ref and to_ref", zPrefix), SQLITE_ERROR);
+    }
+  }
+
+  if( (pOpts->flags & DOLTLITE_RANGE_F_TABLE_ARG) || !azArg[1] ){
+    rc = doltliteSplitRevisionRange(azArg[0], &zLeft, &zRight, &rangeType);
+    if( rc==SQLITE_OK ){
+      if( azArg[2] ){
+        rc = rangeSetErr(pVtab,
+            pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMA_DIFF
+              ? sqlite3_mprintf("Invalid argument to %s: %s", zPrefix, azArg[0])
+              : sqlite3_mprintf("%s: invalid arguments near '%s'",
+                                zPrefix, azArg[0]),
+            SQLITE_ERROR);
+        goto done;
+      }
+      zFrom = zLeft;
+      zTo = zRight;
+      pOut->zTableFilter = azArg[1];
+      pOut->rangeType = rangeType;
+      zRangeSpec = azArg[0];
+    }else if( rc==SQLITE_NOTFOUND && azArg[1] ){
+      zFrom = azArg[0];
+      zTo = azArg[1];
+      pOut->zTableFilter = azArg[2];
+      rangeType = DOLTLITE_RANGE_NONE;
+      rc = SQLITE_OK;
+    }else if( rc!=SQLITE_NOMEM ){
+      rc = rangeBadSpecError(pVtab, pOpts, azArg[0], rc==SQLITE_NOTFOUND);
+      goto done;
+    }else{
+      goto done;
+    }
+  }else{
+    zFrom = azArg[0];
+    zTo = azArg[1];
+  }
+
+  bNeedCommit = (rangeType==DOLTLITE_RANGE_THREE_DOT)
+             || (pOpts->flags
+                 & (DOLTLITE_RANGE_F_LABELS | DOLTLITE_RANGE_F_TIMESTAMPS))!=0;
+
+  rc = rangeResolveEnd(db, zFrom, pOpts->flags, bNeedCommit, &nowCache,
+                       &pOut->from);
+  if( rc!=SQLITE_OK ){
+    rc = rangeRefError(db, pVtab, pOpts, "from_ref", zFrom, zRangeSpec, rc);
+    goto done;
+  }
+  rc = rangeResolveEnd(db, zTo, pOpts->flags, bNeedCommit, &nowCache,
+                       &pOut->to);
+  if( rc!=SQLITE_OK ){
+    rc = rangeRefError(db, pVtab, pOpts, "to_ref", zTo, zRangeSpec, rc);
+    goto done;
+  }
+
+  if( rangeType==DOLTLITE_RANGE_THREE_DOT ){
+    ProllyHash ancestor;
+    if( prollyHashIsEmpty(&pOut->from.commitHash)
+     || prollyHashIsEmpty(&pOut->to.commitHash) ){
+      int bFromEmpty = prollyHashIsEmpty(&pOut->from.commitHash);
+      const char *zBad = bFromEmpty ? zFrom : zTo;
+      int bWorkspace = bFromEmpty
+          ? (pOut->from.isWorking || pOut->from.isStaged)
+          : (pOut->to.isWorking || pOut->to.isStaged);
+      if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_PATCH ){
+        rc = rangeSetErr(pVtab, sqlite3_mprintf(
+            "%s: three-dot range requires commit refs, not '%s'",
+            zPrefix, zBad), SQLITE_ERROR);
+      }else if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_TABLE
+             || pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMAS ){
+        rc = rangeBadSpecError(pVtab, pOpts, azArg[0], 0);
+      }else if( bWorkspace ){
+        rc = rangeRefError(db, pVtab, pOpts,
+                           bFromEmpty ? "from_ref" : "to_ref",
+                           zBad, 0, SQLITE_NOTFOUND);
+      }else{
+        rc = rangeSetErr(pVtab, sqlite3_mprintf(
+            "%s: three-dot range requires commit refs", zPrefix), SQLITE_ERROR);
+      }
+      goto done;
+    }
+    rc = doltliteFindAncestor(db, &pOut->from.commitHash,
+                              &pOut->to.commitHash, &ancestor);
+    if( rc!=SQLITE_OK ){
+      int csRc = rangeMapCsErr(db, pVtab, pOpts, rc);
+      if( csRc!=SQLITE_OK ){ rc = csRc; goto done; }
+      if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMA_DIFF
+       && rc==SQLITE_NOTFOUND ){
+        rc = rangeSetErr(pVtab, sqlite3_mprintf(
+            "%s: no common ancestor for '%s...%s'", zPrefix, zFrom, zTo),
+            SQLITE_ERROR);
+      }else if( (pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_TABLE
+              || pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMAS)
+             && (rc==SQLITE_NOTFOUND || rc==SQLITE_ERROR) ){
+        rc = rangeBadSpecError(pVtab, pOpts, azArg[0], 0);
+      }
+      goto done;
+    }
+    rc = rangeLoadCommitEnd(db, &ancestor, pOpts->flags, &pOut->from);
+    if( rc!=SQLITE_OK ){
+      char zAncHex[PROLLY_HASH_SIZE*2+1];
+      doltliteHashToHex(&ancestor, zAncHex);
+      rc = rangeRefError(db, pVtab, pOpts, "from_ref", zAncHex, zRangeSpec, rc);
+      goto done;
+    }
+  }
+
+done:
+  sqlite3_free(zLeft);
+  sqlite3_free(zRight);
+  return rc;
 }
 
 #endif

@@ -9,7 +9,6 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
-#include "doltlite_ancestor.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -1071,220 +1070,6 @@ static int sdClose(sqlite3_vtab_cursor *cur){
   return SQLITE_OK;
 }
 
-static int sdRefError(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  const char *zWhich,
-  const char *zRef,
-  int rc
-){
-  int csRc;
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = 0;
-  csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
-  if( csRc!=SQLITE_OK ) return csRc;
-  if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_ERROR ) return rc;
-  pVtab->zErrMsg = sqlite3_mprintf(
-    "dolt_schema_diff: %s '%s' could not be resolved",
-    zWhich, zRef ? zRef : "");
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-}
-
-static int sdResolveOne(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  const char *zRef,
-  const char *zWhich,
-  ProllyHash *pCatHash
-){
-  int rc = doltliteResolveCatalogHashForRef(db, zRef, pCatHash);
-  if( rc!=SQLITE_OK ){
-    return sdRefError(db, pVtab, zWhich, zRef, rc);
-  }
-  return SQLITE_OK;
-}
-
-static int sdResolveRefs(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  const char *zFromRef,
-  const char *zToRef,
-  ProllyHash *pFromCatHash,
-  ProllyHash *pToCatHash
-){
-  int rc;
-
-  if( !zFromRef || !zToRef ){
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf(
-      "dolt_schema_diff requires from_ref and to_ref"
-    );
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-
-  rc = sdResolveOne(db, pVtab, zFromRef, "from_ref", pFromCatHash);
-  if( rc!=SQLITE_OK ) return rc;
-  return sdResolveOne(db, pVtab, zToRef, "to_ref", pToCatHash);
-}
-
-static int sdParseArgs(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  int idxNum,
-  int argc,
-  sqlite3_value **argv,
-  const char **pzFromRef,
-  const char **pzToRef,
-  const char **pzTableFilter,
-  int *pRangeAlloc
-){
-  int argIdx = 0;
-  const char *zFromRef = 0;
-  const char *zToRef = 0;
-  const char *zTableFilter = 0;
-  sqlite3_value *pArg;
-
-  *pRangeAlloc = 0;
-  if( (idxNum & 1) && argIdx<argc ){
-    pArg = argv[argIdx++];
-    if( sqlite3_value_type(pArg)==SQLITE_NULL ) goto null_arg;
-    if( doltliteValueHasNul(pArg) ) goto nul_byte_arg;
-    zFromRef = (const char*)sqlite3_value_text(pArg);
-    if( !zFromRef ) return SQLITE_NOMEM;
-  }
-  if( (idxNum & 2) && argIdx<argc ){
-    pArg = argv[argIdx++];
-    if( sqlite3_value_type(pArg)==SQLITE_NULL ) goto null_arg;
-    if( doltliteValueHasNul(pArg) ) goto nul_byte_arg;
-    zToRef = (const char*)sqlite3_value_text(pArg);
-    if( !zToRef ) return SQLITE_NOMEM;
-  }
-  if( (idxNum & 4) && argIdx<argc ){
-    pArg = argv[argIdx++];
-    if( sqlite3_value_type(pArg)==SQLITE_NULL ) goto null_arg;
-    if( doltliteValueHasNul(pArg) ) goto nul_byte_arg;
-    zTableFilter = (const char*)sqlite3_value_text(pArg);
-    if( !zTableFilter ) return SQLITE_NOMEM;
-  }
-
-  if( zFromRef ){
-    char *zRangeFrom = 0;
-    char *zRangeTo = 0;
-    int rangeType = DOLTLITE_RANGE_NONE;
-    int rc;
-
-    rc = doltliteSplitRevisionRange(zFromRef, &zRangeFrom, &zRangeTo,
-                                    &rangeType);
-    if( rc==SQLITE_OK && (rangeType==DOLTLITE_RANGE_TWO_DOT
-                       || rangeType==DOLTLITE_RANGE_THREE_DOT) ){
-      ProllyHash probe;
-
-      if( zTableFilter ){
-        sqlite3_free(zRangeFrom);
-        sqlite3_free(zRangeTo);
-        sqlite3_free(pVtab->zErrMsg);
-        pVtab->zErrMsg = sqlite3_mprintf(
-          "Invalid argument to dolt_schema_diff: %s",
-          zFromRef
-        );
-        return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-      }
-      if( zToRef ) zTableFilter = zToRef;
-
-      rc = doltliteResolveCatalogHashForRef(db, zRangeFrom, &probe);
-      if( rc!=SQLITE_OK ){
-        rc = sdRefError(db, pVtab, "from_ref", zRangeFrom, rc);
-      }else{
-        rc = doltliteResolveCatalogHashForRef(db, zRangeTo, &probe);
-        if( rc!=SQLITE_OK ){
-          rc = sdRefError(db, pVtab, "to_ref", zRangeTo, rc);
-        }
-      }
-      if( rc==SQLITE_OK && rangeType==DOLTLITE_RANGE_THREE_DOT ){
-        ProllyHash leftHash, rightHash, ancestor;
-        char zAncestor[PROLLY_HASH_SIZE*2+1];
-        rc = doltliteResolveRef(db, zRangeFrom, &leftHash);
-        if( rc!=SQLITE_OK ){
-          rc = sdRefError(db, pVtab, "from_ref", zRangeFrom, rc);
-        }else{
-          rc = doltliteResolveRef(db, zRangeTo, &rightHash);
-          if( rc!=SQLITE_OK ){
-            rc = sdRefError(db, pVtab, "to_ref", zRangeTo, rc);
-          }
-        }
-        if( rc==SQLITE_OK ){
-          if( prollyHashIsEmpty(&leftHash) || prollyHashIsEmpty(&rightHash) ){
-            sqlite3_free(pVtab->zErrMsg);
-            pVtab->zErrMsg = sqlite3_mprintf(
-              "dolt_schema_diff: three-dot range requires commit refs");
-            rc = pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-          }else{
-            rc = doltliteFindAncestor(db, &leftHash, &rightHash, &ancestor);
-            if( rc!=SQLITE_OK ){
-              int csRc;
-              sqlite3_free(pVtab->zErrMsg);
-              pVtab->zErrMsg = 0;
-              csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
-              if( csRc!=SQLITE_OK ){
-                rc = csRc;
-              }else if( rc==SQLITE_NOTFOUND ){
-                pVtab->zErrMsg = sqlite3_mprintf(
-                  "dolt_schema_diff: no common ancestor for '%s...%s'",
-                  zRangeFrom, zRangeTo);
-                rc = pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-              }
-            }
-          }
-        }
-        if( rc==SQLITE_OK ){
-          doltliteHashToHex(&ancestor, zAncestor);
-          sqlite3_free(zRangeFrom);
-          zRangeFrom = sqlite3_mprintf("%s", zAncestor);
-          if( !zRangeFrom ) rc = SQLITE_NOMEM;
-        }
-      }
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(zRangeFrom);
-        sqlite3_free(zRangeTo);
-        return rc;
-      }
-
-      zFromRef = zRangeFrom;
-      zToRef = zRangeTo;
-      *pRangeAlloc = 1;
-    }else{
-      sqlite3_free(zRangeFrom);
-      sqlite3_free(zRangeTo);
-      if( rc==SQLITE_NOMEM ) return rc;
-      if( rc!=SQLITE_NOTFOUND || !zToRef ){
-        sqlite3_free(pVtab->zErrMsg);
-        pVtab->zErrMsg = sqlite3_mprintf(
-          "Invalid argument to dolt_schema_diff: %s",
-          zFromRef
-        );
-        return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-      }
-    }
-  }
-
-  *pzFromRef = zFromRef;
-  *pzToRef = zToRef;
-  *pzTableFilter = zTableFilter;
-  return SQLITE_OK;
-
-null_arg:
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = sqlite3_mprintf(
-      "dolt_schema_diff: invalid argument: NULL");
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-
-nul_byte_arg:
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = sqlite3_mprintf(
-      "dolt_schema_diff: invalid argument: contains a NUL byte");
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-}
-
 static int sdFilter(sqlite3_vtab_cursor *cur,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   SdCursor *c = (SdCursor*)cur;
@@ -1293,13 +1078,14 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   ChunkStore *cs = doltliteGetChunkStore(db);
   void *pBt;
   ProllyCache *pCache;
-  const char *zFromRef = 0, *zToRef = 0;
   const char *zTableFilter = 0;
+  DoltliteRefRangeOpts opts;
+  DoltliteRefRange range;
   ProllyHash fromCatHash, toCatHash;
   SchemaEntry *aFrom = 0, *aTo = 0;
   int nFrom = 0, nTo = 0;
   struct TableEntry *aFromTables = 0, *aToTables = 0;
-  int nFromTables = 0, nToTables = 0, freeRangeRefs = 0;
+  int nFromTables = 0, nToTables = 0;
   int rc;
   (void)idxStr;
 
@@ -1313,12 +1099,15 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   if( !pBt ) return SQLITE_OK;
   pCache = doltliteGetCache(db);
 
-  rc = sdParseArgs(db, &v->base, idxNum, argc, argv,
-                   &zFromRef, &zToRef, &zTableFilter, &freeRangeRefs);
+  opts.zVtabPrefix = "dolt_schema_diff";
+  opts.zVtabSuffix = 0;
+  opts.eErrStyle = DOLTLITE_RANGE_ERR_SCHEMA_DIFF;
+  opts.flags = DOLTLITE_RANGE_F_TABLE_ARG | DOLTLITE_RANGE_F_MAP_CS_ERR;
+  rc = doltliteResolveRefRange(db, &v->base, idxNum, argc, argv, &opts, &range);
   if( rc!=SQLITE_OK ) return rc;
-
-  rc = sdResolveRefs(db, &v->base, zFromRef, zToRef, &fromCatHash, &toCatHash);
-  if( rc!=SQLITE_OK ) goto sd_filter_done;
+  fromCatHash = range.from.catHash;
+  toCatHash = range.to.catHash;
+  zTableFilter = range.zTableFilter;
 
   rc = doltliteLoadCatalog(db, &fromCatHash, &aFromTables, &nFromTables, 0);
   if( rc!=SQLITE_OK ) goto sd_filter_done;
@@ -1351,10 +1140,6 @@ sd_filter_done:
   freeSchemaEntries(aTo, nTo);
   doltliteFreeCatalog(aFromTables, nFromTables);
   doltliteFreeCatalog(aToTables, nToTables);
-  if( freeRangeRefs ){
-    sqlite3_free((char*)zFromRef);
-    sqlite3_free((char*)zToRef);
-  }
   return rc;
 }
 

@@ -553,4 +553,40 @@ static SQLITE_INLINE int doltliteVtabConnectHistoricalTable(
                                   xBuildSchema, 1, ppVtab, pzErr);
 }
 
+static SQLITE_INLINE int doltliteVtabArgText2(
+  sqlite3_vtab *pVtab,
+  sqlite3_value *pVal,
+  const char *zPrefix,
+  const char *zSuffix,
+  const char **pzOut
+){
+  const char *z;
+  if( !pVal || sqlite3_value_type(pVal)==SQLITE_NULL ){
+    sqlite3_free(pVtab->zErrMsg);
+    pVtab->zErrMsg = sqlite3_mprintf(
+        "%s%s: invalid argument: NULL", zPrefix, zSuffix ? zSuffix : "");
+    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+  }
+  z = (const char*)sqlite3_value_text(pVal);
+  if( !z ) return SQLITE_NOMEM;
+  if( memchr(z, 0, (size_t)sqlite3_value_bytes(pVal))!=0 ){
+    sqlite3_free(pVtab->zErrMsg);
+    pVtab->zErrMsg = sqlite3_mprintf(
+        "%s%s: invalid argument: contains a NUL byte",
+        zPrefix, zSuffix ? zSuffix : "");
+    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+  }
+  *pzOut = z;
+  return SQLITE_OK;
+}
+
+static SQLITE_INLINE int doltliteVtabArgText(
+  sqlite3_vtab *pVtab,
+  sqlite3_value *pVal,
+  const char *zVtabName,
+  const char **pzOut
+){
+  return doltliteVtabArgText2(pVtab, pVal, zVtabName, "", pzOut);
+}
+
 #endif

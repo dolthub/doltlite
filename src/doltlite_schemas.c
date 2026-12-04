@@ -7,7 +7,6 @@
 #include "prolly_hashset.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
-#include "doltlite_ancestor.h"
 #include <string.h>
 
 #define SCHEMAS_IDX_TYPE_EQ 0x01
@@ -283,14 +282,6 @@ struct ShCursor {
   int iRow;
 };
 
-typedef struct ShEnd ShEnd;
-struct ShEnd {
-  ProllyHash cat;
-  char zLabel[PROLLY_HASH_SIZE*2+1];
-  i64 date;
-  u8 hasDate;
-};
-
 static const char *const azShSchema[] = {
   "CREATE TABLE x(type TEXT, name TEXT, fragment TEXT, extra TEXT,"
   " sql_mode TEXT, commit_hash TEXT, committer TEXT, commit_date TEXT)",
@@ -389,27 +380,12 @@ static int shSameSql(const SchemaEntry *pA, const SchemaEntry *pB){
   return strcmp(pA->zSql ? pA->zSql : "", pB->zSql ? pB->zSql : "")==0;
 }
 
-static int shEndForCommit(sqlite3 *db, const ProllyHash *pCommit, ShEnd *pEnd){
-  DoltliteCommit commit;
-  int rc;
-  memset(&commit, 0, sizeof(commit));
-  memset(pEnd, 0, sizeof(*pEnd));
-  rc = doltliteLoadCommit(db, pCommit, &commit);
-  if( rc!=SQLITE_OK ) return rc;
-  pEnd->cat = commit.catalogHash;
-  pEnd->date = commit.timestamp;
-  pEnd->hasDate = 1;
-  doltliteHashToHex(pCommit, pEnd->zLabel);
-  doltliteCommitClear(&commit);
-  return SQLITE_OK;
-}
-
 static int shDiffRow(
   ShCursor *pCur,
   const SchemaEntry *pFrom,
   const SchemaEntry *pTo,
-  const ShEnd *pFromEnd,
-  const ShEnd *pToEnd
+  const DoltliteRefEnd *pFromEnd,
+  const DoltliteRefEnd *pToEnd
 ){
   const char *az[SH_NTEXT];
   ShRow *pRow;
@@ -440,14 +416,14 @@ static int shDiffRow(
 static int shDiffEnds(
   ShCursor *pCur,
   sqlite3 *db,
-  const ShEnd *pFromEnd,
-  const ShEnd *pToEnd
+  const DoltliteRefEnd *pFromEnd,
+  const DoltliteRefEnd *pToEnd
 ){
   SchemaEntry *aFrom = 0, *aTo = 0;
   int nFromAll = 0, nToAll = 0, nFrom = 0, nTo = 0;
   int i = 0, j = 0;
-  int rc = shLoad(db, &pFromEnd->cat, &aFrom, &nFromAll, &nFrom);
-  if( rc==SQLITE_OK ) rc = shLoad(db, &pToEnd->cat, &aTo, &nToAll, &nTo);
+  int rc = shLoad(db, &pFromEnd->catHash, &aFrom, &nFromAll, &nFrom);
+  if( rc==SQLITE_OK ) rc = shLoad(db, &pToEnd->catHash, &aTo, &nToAll, &nTo);
   while( rc==SQLITE_OK && (i<nFrom || j<nTo) ){
     int c = i>=nFrom ? 1 : j>=nTo ? -1 : shEntryCmp(&aFrom[i], &aTo[j]);
     if( c<0 ){
@@ -514,12 +490,12 @@ static int shHistory(ShCursor *pCur, sqlite3 *db){
 /* WORKING against HEAD, then every commit reachable from HEAD against
 ** each of its parents, as the per-table diff modules walk history. */
 static int shDiffWalk(ShCursor *pCur, sqlite3 *db){
-  typedef struct ShEdge { ProllyHash parent; ShEnd child; } ShEdge;
+  typedef struct ShEdge { ProllyHash parent; DoltliteRefEnd child; } ShEdge;
   ShEdge *aStack = 0;
   int nStack = 0, nAlloc = 0;
   ProllyHashSet seen;
   ProllyHash head;
-  ShEnd from, to;
+  DoltliteRefEnd from, to;
   int rc;
   doltliteGetSessionHead(db, &head);
   if( prollyHashIsEmpty(&head) ) return SQLITE_OK;
@@ -527,7 +503,7 @@ static int shDiffWalk(ShCursor *pCur, sqlite3 *db){
   if( rc!=SQLITE_OK ) return rc;
   memset(&to, 0, sizeof(to));
   memcpy(to.zLabel, "WORKING", 8);
-  rc = doltliteFlushCatalogToHash(db, &to.cat);
+  rc = doltliteFlushCatalogToHash(db, &to.catHash);
   if( rc==SQLITE_OK ){
     rc = DOLTLITE_GROW_ARRAY(&aStack, &nAlloc, 1, 16);
   }
@@ -544,7 +520,7 @@ static int shDiffWalk(ShCursor *pCur, sqlite3 *db){
     rc = doltliteLoadCommit(db, &edge.parent, &commit);
     if( rc!=SQLITE_OK ) break;
     memset(&from, 0, sizeof(from));
-    from.cat = commit.catalogHash;
+    from.catHash = commit.catalogHash;
     from.date = commit.timestamp;
     from.hasDate = 1;
     doltliteHashToHex(&edge.parent, from.zLabel);
@@ -567,109 +543,6 @@ static int shDiffWalk(ShCursor *pCur, sqlite3 *db){
   }
   sqlite3_free(aStack);
   prollyHashSetFree(&seen);
-  return rc;
-}
-
-static int shSliceEndText(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  const char *zRef,
-  int bHasNul,
-  ShEnd *pEnd
-){
-  const char *zErr = 0;
-  int rc = SQLITE_OK;
-  memset(pEnd, 0, sizeof(*pEnd));
-  if( !zRef ){
-    zErr = "invalid argument: NULL";
-    zRef = "";
-  }else if( bHasNul ){
-    zErr = "invalid argument: contains a NUL byte";
-    zRef = "";
-  }else if( doltliteRefIsWorking(zRef) || doltliteRefIsStaged(zRef) ){
-    i64 now = 0;
-    rc = doltliteResolveCatalogHashForRef(db, zRef, &pEnd->cat);
-    if( rc==SQLITE_OK ) rc = sqlite3OsCurrentTimeInt64(db->pVfs, &now);
-    pEnd->date = now/1000 - 10000*(i64)21086676;
-    pEnd->hasDate = 1;
-    memcpy(pEnd->zLabel, doltliteRefIsWorking(zRef) ? "WORKING" : "STAGED",
-           doltliteRefIsWorking(zRef) ? 8 : 7);
-  }else{
-    ProllyHash commit;
-    rc = doltliteResolveRef(db, zRef, &commit);
-    if( rc==SQLITE_OK ) rc = shEndForCommit(db, &commit, pEnd);
-  }
-  if( !zErr && (rc==SQLITE_NOTFOUND || rc==SQLITE_ERROR) ){
-    zErr = rc==SQLITE_NOTFOUND ? "ref not found: " : "invalid ref: ";
-  }
-  if( zErr ){
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf("dolt_diff_dolt_schemas: %s%s",
-                                     zErr, zRef);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  return rc;
-}
-
-static int shSliceEnd(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  sqlite3_value *pArg,
-  ShEnd *pEnd
-){
-  const char *zRef = 0;
-  int rc = doltliteValueText(pArg, &zRef);
-  if( rc!=SQLITE_OK ) return rc;
-  return shSliceEndText(db, pVtab, zRef, doltliteValueHasNul(pArg), pEnd);
-}
-
-/* One argument is a range: 'a..b' diffs a to b, 'a...b' diffs their merge
-** base to b. */
-static int shRangeEnds(
-  sqlite3 *db,
-  sqlite3_vtab *pVtab,
-  sqlite3_value *pArg,
-  ShEnd *pFrom,
-  ShEnd *pTo
-){
-  const char *zSpec = 0;
-  char *zLeft = 0;
-  char *zRight = 0;
-  int rangeType = DOLTLITE_RANGE_NONE;
-  int rc;
-  rc = doltliteValueText(pArg, &zSpec);
-  if( rc!=SQLITE_OK ) return rc;
-  if( !zSpec || doltliteValueHasNul(pArg) ){
-    return shSliceEndText(db, pVtab, zSpec, doltliteValueHasNul(pArg), pFrom);
-  }
-  rc = doltliteSplitRevisionRange(zSpec, &zLeft, &zRight, &rangeType);
-  if( rc==SQLITE_NOTFOUND || rc==SQLITE_ERROR || rc==SQLITE_MISMATCH ){
-    sqlite3_free(pVtab->zErrMsg);
-    pVtab->zErrMsg = sqlite3_mprintf(rc==SQLITE_ERROR
-        ? "dolt_diff_dolt_schemas: invalid revision range '%s'"
-        : "dolt_diff_dolt_schemas requires both a from and a to revision",
-        zSpec);
-    return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  if( rc!=SQLITE_OK ) return rc;
-  rc = shSliceEndText(db, pVtab, zRight, 0, pTo);
-  if( rc==SQLITE_OK ) rc = shSliceEndText(db, pVtab, zLeft, 0, pFrom);
-  if( rc==SQLITE_OK && rangeType==DOLTLITE_RANGE_THREE_DOT ){
-    ProllyHash left, right, ancestor;
-    rc = doltliteResolveRef(db, zLeft, &left);
-    if( rc==SQLITE_OK ) rc = doltliteResolveRef(db, zRight, &right);
-    if( rc==SQLITE_OK ) rc = doltliteFindAncestor(db, &left, &right, &ancestor);
-    if( rc==SQLITE_OK ) rc = shEndForCommit(db, &ancestor, pFrom);
-    if( rc==SQLITE_NOTFOUND || rc==SQLITE_ERROR ){
-      sqlite3_free(pVtab->zErrMsg);
-      pVtab->zErrMsg = sqlite3_mprintf(
-          "dolt_diff_dolt_schemas: invalid revision range '%s...%s'",
-          zLeft, zRight);
-      rc = pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-    }
-  }
-  sqlite3_free(zLeft);
-  sqlite3_free(zRight);
   return rc;
 }
 
@@ -831,14 +704,17 @@ static int shFilter(sqlite3_vtab_cursor *pCursor,
   }else if( pVtab->eKind==SH_BLAME ){
     rc = shBlame(pCur, pVtab->db);
   }else if( idxNum && argc>=1 ){
-    ShEnd from, to;
-    if( argc==1 ){
-      rc = shRangeEnds(pVtab->db, &pVtab->base, argv[0], &from, &to);
-    }else{
-      rc = shSliceEnd(pVtab->db, &pVtab->base, argv[0], &from);
-      if( rc==SQLITE_OK ) rc = shSliceEnd(pVtab->db, &pVtab->base, argv[1], &to);
+    DoltliteRefRangeOpts opts;
+    DoltliteRefRange range;
+    opts.zVtabPrefix = "dolt_diff_dolt_schemas";
+    opts.zVtabSuffix = 0;
+    opts.eErrStyle = DOLTLITE_RANGE_ERR_SCHEMAS;
+    opts.flags = DOLTLITE_RANGE_F_LABELS | DOLTLITE_RANGE_F_TIMESTAMPS;
+    rc = doltliteResolveRefRange(pVtab->db, &pVtab->base,
+                                 argc>=2 ? 3 : 1, argc, argv, &opts, &range);
+    if( rc==SQLITE_OK ){
+      rc = shDiffEnds(pCur, pVtab->db, &range.from, &range.to);
     }
-    if( rc==SQLITE_OK ) rc = shDiffEnds(pCur, pVtab->db, &from, &to);
   }else{
     rc = shDiffWalk(pCur, pVtab->db);
   }
