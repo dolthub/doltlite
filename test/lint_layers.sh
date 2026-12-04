@@ -9,139 +9,141 @@ lint() {
   echo "LINT: $1"
 }
 
-# prolly_btree*.c split; private header excluded (shared types).
-for f in "$SRCDIR"/prolly_btree*.c; do
+require_file() {
+  local path="$SRCDIR/$1"
+  local reason="$2"
+  if [ ! -f "$path" ]; then
+    lint "$path: missing — $reason"
+  fi
+}
+
+check_line_cap() {
+  local f="$1"
+  local cap="$2"
+  local label="$3"
+  local nline
+  nline=$(wc -l < "$f" | tr -d ' ')
+  if [ "$nline" -gt "$cap" ]; then
+    lint "$f:$nline lines — $label must stay at or below $cap lines"
+  fi
+}
+
+# Required split modules (must not be re-merged into monoliths).
+require_file "prolly_btree_cursor_count.c"   "prolly cursor count must stay split"
+require_file "prolly_btree_cursor_payload.c" "prolly cursor payload must stay split"
+require_file "prolly_btree_cursor_seek.c"    "prolly cursor seek must stay split"
+require_file "doltlite_branches.c"           "dolt_branches vtab must stay split"
+require_file "doltlite_checkout.c"           "doltlite checkout must stay split"
+require_file "chunk_store_lock.c"            "chunk_store lock must stay split"
+require_file "chunk_store_refs_api.c"        "chunk_store refs api must stay split"
+require_file "chunk_store_commit.c"          "chunk_store commit must stay split"
+for base in \
+  doltlite_merge.c \
+  doltlite_merge_pass1.c \
+  doltlite_merge_pass2.c \
+  doltlite_merge_predetect.c \
+  doltlite_merge_rebuild.c \
+  doltlite_merge_rows.c \
+  doltlite_merge_vbase.c \
+  doltlite_merge_index_key.c \
+  doltlite_merge_generated.c \
+  doltlite_merge_schema.c
+do
+  require_file "$base" "doltlite merge must stay split (catalog/pass1/pass2/rows/schema)"
+done
+require_file "doltlite_merge_cmd.c" "expected doltlite merge command module"
+for base in \
+  doltlite_merge_constraints.c \
+  doltlite_merge_constraints_unique.c \
+  doltlite_merge_constraints_check.c \
+  doltlite_merge_constraints_fk.c
+do
+  require_file "$base" "doltlite merge constraints must stay split (shared/unique/check/fk)"
+done
+require_file "doltlite_merge_constraints_int.h" "merge constraints private header"
+
+# Line-count ceilings for Prolly modules (private headers excluded).
+# Large pre-existing btree modules have explicit grandfather caps; new or
+# split btree modules default to 1800, and non-btree prolly modules to 1900.
+for f in "$SRCDIR"/prolly_*.c; do
   [ -f "$f" ] || continue
-  nline=$(wc -l < "$f" | tr -d ' ')
-  if [ "$nline" -gt 3600 ]; then
-    lint "$f:$nline lines — Prolly B-tree modules must stay at or below 3600 lines"
-  fi
+  base=$(basename "$f")
+  case "$base" in
+    prolly_btree.c)                check_line_cap "$f" 3600 "$base" ;;
+    prolly_btree_catalog.c)        check_line_cap "$f" 3400 "$base" ;;
+    prolly_btree_txn.c)            check_line_cap "$f" 3350 "$base" ;;
+    prolly_btree_mutation.c)       check_line_cap "$f" 2850 "$base" ;;
+    prolly_btree_state.c)          check_line_cap "$f" 2550 "$base" ;;
+    prolly_btree_cursor_seek.c)    check_line_cap "$f" 1700 "$base" ;;
+    prolly_btree_cursor.c)         check_line_cap "$f" 1250 "$base" ;;
+    prolly_btree_cursor_payload.c) check_line_cap "$f" 1200 "$base" ;;
+    prolly_btree_cursor_count.c)   check_line_cap "$f" 900  "$base" ;;
+    prolly_btree*.c)               check_line_cap "$f" 1800 "Prolly B-tree modules" ;;
+    *)                             check_line_cap "$f" 1900 "Prolly modules" ;;
+  esac
 done
 
-# Require cursor split files; cap extracted modules at 1500.
-if [ ! -f "$SRCDIR/prolly_btree_cursor_count.c" ]; then
-  lint "$SRCDIR/prolly_btree_cursor_count.c: missing — prolly cursor count must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/prolly_btree_cursor_count.c" | tr -d ' ')
-  if [ "$nline" -gt 1800 ]; then
-    lint "$SRCDIR/prolly_btree_cursor_count.c:$nline lines — prolly_btree_cursor_count.c must stay at or below 1800 lines"
-  fi
-fi
-
-if [ ! -f "$SRCDIR/prolly_btree_cursor_payload.c" ]; then
-  lint "$SRCDIR/prolly_btree_cursor_payload.c: missing — prolly cursor payload must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/prolly_btree_cursor_payload.c" | tr -d ' ')
-  if [ "$nline" -gt 1800 ]; then
-    lint "$SRCDIR/prolly_btree_cursor_payload.c:$nline lines — prolly_btree_cursor_payload.c must stay at or below 1800 lines"
-  fi
-fi
-
-if [ ! -f "$SRCDIR/prolly_btree_cursor_seek.c" ]; then
-  lint "$SRCDIR/prolly_btree_cursor_seek.c: missing — prolly cursor seek must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/prolly_btree_cursor_seek.c" | tr -d ' ')
-  if [ "$nline" -gt 1800 ]; then
-    lint "$SRCDIR/prolly_btree_cursor_seek.c:$nline lines — prolly_btree_cursor_seek.c must stay at or below 1800 lines"
-  fi
-fi
-
-if [ ! -f "$SRCDIR/doltlite_branches.c" ]; then
-  lint "$SRCDIR/doltlite_branches.c: missing — dolt_branches vtab must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/doltlite_branches.c" | tr -d ' ')
-  if [ "$nline" -gt 1800 ]; then
-    lint "$SRCDIR/doltlite_branches.c:$nline lines — doltlite_branches.c must stay at or below 1800 lines"
-  fi
-fi
-
-if [ ! -f "$SRCDIR/doltlite_checkout.c" ]; then
-  lint "$SRCDIR/doltlite_checkout.c: missing — doltlite checkout must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/doltlite_checkout.c" | tr -d ' ')
-  if [ "$nline" -gt 1800 ]; then
-    lint "$SRCDIR/doltlite_checkout.c:$nline lines — doltlite_checkout.c must stay at or below 1800 lines"
-  fi
-fi
-
-if [ ! -f "$SRCDIR/chunk_store_lock.c" ]; then
-  lint "$SRCDIR/chunk_store_lock.c: missing — chunk_store lock must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/chunk_store_lock.c" | tr -d ' ')
-  if [ "$nline" -gt 1500 ]; then
-    lint "$SRCDIR/chunk_store_lock.c:$nline lines — chunk_store_lock.c must stay at or below 1500 lines"
-  fi
-fi
-
-if [ ! -f "$SRCDIR/chunk_store_refs_api.c" ]; then
-  lint "$SRCDIR/chunk_store_refs_api.c: missing — chunk_store refs api must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/chunk_store_refs_api.c" | tr -d ' ')
-  if [ "$nline" -gt 1500 ]; then
-    lint "$SRCDIR/chunk_store_refs_api.c:$nline lines — chunk_store_refs_api.c must stay at or below 1500 lines"
-  fi
-fi
-
-if [ ! -f "$SRCDIR/chunk_store_commit.c" ]; then
-  lint "$SRCDIR/chunk_store_commit.c: missing — chunk_store commit must stay split"
-else
-  nline=$(wc -l < "$SRCDIR/chunk_store_commit.c" | tr -d ' ')
-  if [ "$nline" -gt 1500 ]; then
-    lint "$SRCDIR/chunk_store_commit.c:$nline lines — chunk_store_commit.c must stay at or below 1500 lines"
-  fi
-fi
-
-# Merge core modules must exist and stay under 1800; cmd/constraints have a higher cap.
-for f in \
-  "$SRCDIR"/doltlite_merge.c \
-  "$SRCDIR"/doltlite_merge_pass1.c \
-  "$SRCDIR"/doltlite_merge_pass2.c \
-  "$SRCDIR"/doltlite_merge_predetect.c \
-  "$SRCDIR"/doltlite_merge_rebuild.c \
-  "$SRCDIR"/doltlite_merge_rows.c \
-  "$SRCDIR"/doltlite_merge_vbase.c \
-  "$SRCDIR"/doltlite_merge_index_key.c \
-  "$SRCDIR"/doltlite_merge_generated.c \
-  "$SRCDIR"/doltlite_merge_schema.c
-do
-  if [ ! -f "$f" ]; then
-    lint "$f: missing — doltlite merge must stay split (catalog/pass1/pass2/rows/schema)"
-    continue
-  fi
-  nline=$(wc -l < "$f" | tr -d ' ')
-  if [ "$nline" -gt 1800 ]; then
-    lint "$f:$nline lines — doltlite merge core modules must stay at or below 1800 lines"
-  fi
+# Line-count ceilings for ChunkStore modules.
+for f in "$SRCDIR"/chunk_*.c; do
+  [ -f "$f" ] || continue
+  base=$(basename "$f")
+  case "$base" in
+    chunk_store.c)          check_line_cap "$f" 3000 "$base" ;;
+    chunk_store_lock.c)     check_line_cap "$f" 1500 "$base" ;;
+    chunk_store_refs_api.c) check_line_cap "$f" 1350 "$base" ;;
+    chunk_store_commit.c)   check_line_cap "$f" 1250 "$base" ;;
+    *)                      check_line_cap "$f" 1800 "chunk_* modules" ;;
+  esac
 done
 
-if [ ! -f "$SRCDIR"/doltlite_merge_cmd.c ]; then
-  lint "$SRCDIR/doltlite_merge_cmd.c: missing — expected doltlite merge command module"
-else
-  nline=$(wc -l < "$SRCDIR"/doltlite_merge_cmd.c | tr -d ' ')
-  if [ "$nline" -gt 2400 ]; then
-    lint "$SRCDIR/doltlite_merge_cmd.c:$nline lines — doltlite merge cmd must stay at or below 2400 lines"
-  fi
-fi
+# Line-count ceilings for DoltLite modules.
+# Explicit grandfather caps cover legacy >2200-line modules; split merge,
+# constraint, checkout, branch, and mid-size modules have tighter per-file
+# caps; all other doltlite*.c modules must stay at or below 2200 lines.
+for f in "$SRCDIR"/doltlite*.c; do
+  [ -f "$f" ] || continue
+  base=$(basename "$f")
+  case "$base" in
+    # Legacy >2200 grandfather ceilings
+    doltlite_rebase.c)                    check_line_cap "$f" 4050 "$base" ;;
+    doltlite_remote.c)                    check_line_cap "$f" 3650 "$base" ;;
+    doltlite_remote_sql.c)                check_line_cap "$f" 3550 "$base" ;;
+    doltlite_remotesrv.c)                 check_line_cap "$f" 3100 "$base" ;;
+    doltlite_conflicts.c)                 check_line_cap "$f" 2900 "$base" ;;
+    doltlite_patch.c)                     check_line_cap "$f" 2800 "$base" ;;
+    doltlite_merge_cmd.c)                 check_line_cap "$f" 2350 "doltlite merge cmd" ;;
 
-for f in \
-  "$SRCDIR"/doltlite_merge_constraints.c \
-  "$SRCDIR"/doltlite_merge_constraints_unique.c \
-  "$SRCDIR"/doltlite_merge_constraints_check.c \
-  "$SRCDIR"/doltlite_merge_constraints_fk.c
-do
-  if [ ! -f "$f" ]; then
-    lint "$f: missing — doltlite merge constraints must stay split (shared/unique/check/fk)"
-    continue
-  fi
-  nline=$(wc -l < "$f" | tr -d ' ')
-  if [ "$nline" -gt 1800 ]; then
-    lint "$f:$nline lines — doltlite merge constraint modules must stay at or below 1800 lines"
-  fi
+    # Mid-size modules locked near post-dedup size
+    doltlite_commit_cmd.c)                check_line_cap "$f" 2100 "$base" ;;
+    doltlite_gc.c)                        check_line_cap "$f" 2100 "$base" ;;
+    doltlite_diff_stat.c)                 check_line_cap "$f" 2050 "$base" ;;
+    doltlite_core.c)                      check_line_cap "$f" 2000 "$base" ;;
+    doltlite_cmd.c)                       check_line_cap "$f" 2000 "$base" ;;
+
+    # Split merge core & constraint modules
+    doltlite_merge.c|\
+    doltlite_merge_pass1.c|\
+    doltlite_merge_pass2.c|\
+    doltlite_merge_predetect.c|\
+    doltlite_merge_rebuild.c|\
+    doltlite_merge_rows.c|\
+    doltlite_merge_schema.c)              check_line_cap "$f" 1800 "doltlite merge core modules" ;;
+    doltlite_merge_index_key.c)           check_line_cap "$f" 1400 "$base" ;;
+    doltlite_merge_generated.c)           check_line_cap "$f" 1100 "$base" ;;
+    doltlite_merge_vbase.c)               check_line_cap "$f" 600  "$base" ;;
+    doltlite_merge_constraints_fk.c)      check_line_cap "$f" 1750 "$base" ;;
+    doltlite_merge_constraints_check.c)   check_line_cap "$f" 1600 "$base" ;;
+    doltlite_merge_constraints.c)         check_line_cap "$f" 1600 "$base" ;;
+    doltlite_merge_constraints_unique.c)  check_line_cap "$f" 1250 "$base" ;;
+
+    # Other required split modules
+    doltlite_checkout.c)                  check_line_cap "$f" 1750 "$base" ;;
+    doltlite_branches.c)                  check_line_cap "$f" 600  "$base" ;;
+
+    # Global ceiling for all other doltlite*.c modules
+    *)                                    check_line_cap "$f" 2200 "doltlite modules" ;;
+  esac
 done
-
-if [ ! -f "$SRCDIR"/doltlite_merge_constraints_int.h ]; then
-  lint "$SRCDIR/doltlite_merge_constraints_int.h: missing — merge constraints private header"
-fi
 
 for f in "$SRCDIR"/prolly_*.c; do
   while IFS= read -r line; do

@@ -86,13 +86,26 @@ $out"
 
 expect_clean "baseline_unperturbed_src_passes"
 
-# GUARDED is "<file>:<cap>".
+pad_to_exceed() {
+  local path="$1" cap="$2"
+  python3 - "$path" "$cap" <<'PY'
+import sys
+path, cap = sys.argv[1], int(sys.argv[2])
+have = open(path).read().count("\n")
+with open(path, "a") as fh:
+    fh.write("\n".join(["/* pad */"] * (cap + 6 - have)) + "\n")
+PY
+}
+
+# GUARDED is "<file>:<cap>" for required split files (must exist AND stay <= cap).
 GUARDED="
 chunk_store_lock.c:1500
-prolly_btree_cursor_count.c:1800
-prolly_btree_cursor_payload.c:1800
-doltlite_branches.c:1800
+chunk_store_refs_api.c:1350
+prolly_btree_cursor_count.c:900
+prolly_btree_cursor_payload.c:1200
+doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
+doltlite_merge_constraints_unique.c:1250
 "
 
 for entry in $GUARDED; do
@@ -105,15 +118,49 @@ for entry in $GUARDED; do
   mv "$WORK/.hidden" "$WORK/$file"
 
   cp "$WORK/$file" "$WORK/.orig"
-  python3 - "$WORK/$file" "$cap" <<'PY'
-import sys
-path, cap = sys.argv[1], int(sys.argv[2])
-have = open(path).read().count("\n")
-with open(path, "a") as fh:
-    fh.write("\n".join(["/* pad */"] * (cap + 6 - have)) + "\n")
-PY
+  pad_to_exceed "$WORK/$file" "$cap"
   expect_violation "oversized_is_rejected:$file" "$file"
   mv "$WORK/.orig" "$WORK/$file"
+done
+
+# CAPPED is "<file>:<cap>" for per-file grandfather, mid-size, and default ceilings.
+CAPPED="
+prolly_btree_cursor.c:1250
+prolly_mutate.c:1900
+chunk_store.c:3000
+chunk_wal.c:1800
+doltlite_rebase.c:4050
+doltlite_patch.c:2800
+doltlite_core.c:2000
+doltlite_status.c:2200
+"
+
+for entry in $CAPPED; do
+  file="${entry%%:*}"
+  cap="${entry##*:}"
+  [ -f "$WORK/$file" ] || { bad "capped_file_present:$file" "not in src/"; continue; }
+
+  cp "$WORK/$file" "$WORK/.orig"
+  pad_to_exceed "$WORK/$file" "$cap"
+  expect_violation "oversized_is_rejected:$file" "$file"
+  mv "$WORK/.orig" "$WORK/$file"
+done
+
+# Synthetic new files must be caught by the default catch-all ceilings.
+SYNTHETIC="
+doltlite_synthetic_cap_test.c:2200
+prolly_btree_synthetic_cap_test.c:1800
+prolly_synthetic_cap_test.c:1900
+chunk_synthetic_cap_test.c:1800
+"
+
+for entry in $SYNTHETIC; do
+  file="${entry%%:*}"
+  cap="${entry##*:}"
+  : > "$WORK/$file"
+  pad_to_exceed "$WORK/$file" "$cap"
+  expect_violation "synthetic_oversized_is_rejected:$file" "$file"
+  rm -f "$WORK/$file"
 done
 
 expect_clean "restored_src_passes_again"
