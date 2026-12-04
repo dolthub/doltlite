@@ -884,6 +884,7 @@ static int csReplayWalFrom(
 
       cs->index.nChunks = (int)CS_READ_U32(m + CS_MANIFEST_CHUNK_COUNT_OFF);
       memcpy(cs->refs.refsHash.data, m + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+      memcpy(cs->aStoreId, m + CS_MANIFEST_STORE_ID_OFF, CS_STORE_ID_SIZE);
 
       pos = recPos + 1 + CHUNK_MANIFEST_SIZE;
       lastRootEnd = pos;

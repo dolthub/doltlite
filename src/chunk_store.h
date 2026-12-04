@@ -15,7 +15,7 @@
 #define CHUNK_STORE_MAGIC 0x444C5443
 #define CHUNK_STORE_VERSION 13
 #define CS_REFS_FORMAT 8
-#define CHUNK_MANIFEST_SIZE 168
+#define CHUNK_MANIFEST_SIZE 192
 #define CHUNK_INDEX_ENTRY_SIZE 32
 
 #define CS_READ_U32(p) (             \
@@ -83,6 +83,10 @@
 #define CS_MANIFEST_SELF_HASH_OFF    124
 #define CS_MANIFEST_CHECKPOINT_HASH_OFF 144
 #define CS_MANIFEST_CHECKPOINT_COUNT_OFF 164
+/* Minted when the file is created and carried by every later manifest,
+** including the one gc writes. Tells this file from another at its path. */
+#define CS_MANIFEST_STORE_ID_OFF 168
+#define CS_STORE_ID_SIZE 16
 
 #define CS_MANIFEST_HASH_LEGACY 0
 #define CS_MANIFEST_HASH_OK     1
@@ -351,6 +355,7 @@ struct CsWsSession {
 struct ChunkStore {
   ChunkFile file;
   RefsTable refs;
+  u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
   ** the savepoint that opened a transaction reaches no btree savepoint, so
   ** this is the only copy of what that rollback has to put back. */
