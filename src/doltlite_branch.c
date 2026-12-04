@@ -641,6 +641,38 @@ static void doltBranchParsedFunc(
   sqlite3_result_int(ctx, 0);
 }
 
+typedef struct UpstreamMutation UpstreamMutation;
+struct UpstreamMutation {
+  const char *zBranch;
+  const char *zRemote;
+  const char *zRemoteBranch;
+};
+
+static int mutateUpstream(sqlite3 *db, ChunkStore *cs, void *pArg){
+  UpstreamMutation *p = (UpstreamMutation*)pArg;
+  (void)db;
+  if( chunkStoreFindBranch(cs, p->zBranch, 0)!=SQLITE_OK ) return SQLITE_NOTFOUND;
+  if( !p->zRemote ){
+    int rc = chunkStoreDeleteUpstream(cs, p->zBranch);
+    return rc==SQLITE_NOTFOUND ? SQLITE_OK : rc;
+  }
+  return chunkStoreSetUpstream(cs, p->zBranch, p->zRemote, p->zRemoteBranch);
+}
+
+/* A null zRemote clears the upstream. */
+int doltliteSetBranchUpstream(
+  sqlite3 *db,
+  const char *zBranch,
+  const char *zRemote,
+  const char *zRemoteBranch
+){
+  UpstreamMutation m;
+  m.zBranch = zBranch;
+  m.zRemote = zRemote;
+  m.zRemoteBranch = zRemoteBranch;
+  return doltliteMutateRefs(db, mutateUpstream, &m);
+}
+
 static void doltBranchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   DoltliteCmdArgs args;
