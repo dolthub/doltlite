@@ -830,7 +830,8 @@ static int remoteSqlCopyUpstream(
   const char *zRemoteBranch = 0;
   *pzRemote = 0;
   *pzRemoteBranch = 0;
-  if( !zBranch
+  /* A stock SQLite file has no chunk store. */
+  if( !zBranch || !doltliteGetChunkStore(db)
    || chunkStoreFindUpstream(doltliteGetChunkStore(db), zBranch,
                              &zRemote, &zRemoteBranch)!=SQLITE_OK ){
     return SQLITE_NOTFOUND;

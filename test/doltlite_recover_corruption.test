@@ -104,7 +104,7 @@ do_test doltlite_recover_corruption-1.6 {
 
 do_test doltlite_recover_corruption-1.7 {
   set ::ncSz [file size rch1.db]
-  csDetect 169 rch1.db
+  csDetect 193 rch1.db
 } {detected}
 
 do_test doltlite_recover_corruption-1.8 {
@@ -112,7 +112,7 @@ do_test doltlite_recover_corruption-1.8 {
 } {detected}
 
 do_test doltlite_recover_corruption-1.9 {
-  csDetect [expr {168 + ($::ncSz - 168)/2}] rch1.db
+  csDetect [expr {192 + ($::ncSz - 192)/2}] rch1.db
 } {detected}
 
 do_test doltlite_recover_corruption-1.10 {
@@ -164,7 +164,7 @@ do_test doltlite_recover_corruption-2.2 {
   set ::csIo [rdI64 rch2.db 32]
   set ::csIs [rdI64 rch2.db 40]
   list [expr {$::csCc > 0}] \
-       [expr {$::csIo > 168}] \
+       [expr {$::csIo > 192}] \
        [expr {$::csIs == $::csCc * 32}] \
        [expr {$::csIo + $::csIs <= $::csSz}]
 } {1 1 1 1}
@@ -174,15 +174,15 @@ do_test doltlite_recover_corruption-2.3 {
 } {detected}
 
 do_test doltlite_recover_corruption-2.4 {
-  csDetect [expr {168 + ($::csIo - 168)/4}]
+  csDetect [expr {192 + ($::csIo - 192)/4}]
 } {detected}
 
 do_test doltlite_recover_corruption-2.5 {
-  csDetect [expr {168 + ($::csIo - 168)/2}]
+  csDetect [expr {192 + ($::csIo - 192)/2}]
 } {detected}
 
 do_test doltlite_recover_corruption-2.6 {
-  csDetect [expr {168 + 3*($::csIo - 168)/4}]
+  csDetect [expr {192 + 3*($::csIo - 192)/4}]
 } {detected}
 
 do_test doltlite_recover_corruption-2.7 {
@@ -317,7 +317,7 @@ do_test doltlite_recover_corruption-5.1 {
     SELECT dolt_commit('-A','-m','checkpoint');
   }
   set ::cpSize [file size checkpoint.db]
-  set ::cpTail [expr {$::cpSize - 169}]
+  set ::cpTail [expr {$::cpSize - 193}]
   set ::cpOffset [rdI64 checkpoint.db [expr {$::cpTail + 13}]]
   file copy -force checkpoint.db checkpoint-crash.db
   list [format %08x [rdU32 checkpoint.db [expr {$::cpTail + 9}]]] \
@@ -413,7 +413,7 @@ do_test doltlite_recover_corruption-6.2 {
 
 do_test doltlite_recover_corruption-6.3 {
   set res {}
-  for {set off 0} {$off < 168} {incr off} {
+  for {set off 0} {$off < 192} {incr off} {
     set r [csDetect $off header.db]
     if {$r ne "detected"} { lappend res "$off:$r" }
   }
@@ -515,7 +515,7 @@ forcedelete compact-base.db compact-tail.db
 set f [open rch1.db rb]
 set prefix [read $f 1000]
 close $f
-foreach cut {100 167 168 169 200 400 500 600 900 1000} {
+foreach cut {100 191 192 193 200 400 500 600 900 1000} {
   foreach mode {create existing readonly} {
     do_test doltlite_recover_corruption-truncated.$cut.$mode {
       forcedelete rcor.db
