@@ -144,6 +144,7 @@ static int tableSqlClusteredPkAutoindex(
   int rc;
 
   *pzName = 0;
+  /* Open READONLY so the scratch :memory: db never seeds a DoltLite commit. */
   rc = sqlite3_open_v2(":memory:", &tmp, SQLITE_OPEN_READONLY, 0);
   if( rc==SQLITE_OK ){
     sqlite3_mutex_enter(tmp->mutex);
@@ -436,18 +437,15 @@ static int retargetRelayoutIndexBeforeActions(
         if( !pSource || !pSource->zSql ){ rc = SQLITE_CORRUPT; goto done; }
         rc = parseColumns(pSource->zSql, &aSrcCol, &nSrcCol);
         if( rc!=SQLITE_OK ) goto done;
-        rc = sqlite3_open(":memory:", &tmp);
-        if( rc==SQLITE_OK ){
-          /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-          tmp->mDbFlags |= DBFLAG_DoltliteDump;
-          rc = sqlite3_exec(tmp, pSource->zSql, 0, 0, 0);
-        }
+        rc = doltliteOpenScratchTable(db, pSource->zSql, pIndex->zTblName,
+                                      &tmp, &pSrcTable);
         if( rc!=SQLITE_OK ) goto done;
+      }else{
+        rc = doltlitePrimeSchemaCache(tmp);
+        if( rc!=SQLITE_OK ) goto done;
+        pSrcTable = sqlite3FindTable(tmp, pIndex->zTblName, "main");
+        if( !pSrcTable ){ rc = SQLITE_CORRUPT; goto done; }
       }
-      rc = sqlite3_exec(tmp, "SELECT 1 FROM main.sqlite_schema LIMIT 1", 0, 0, 0);
-      if( rc!=SQLITE_OK ) goto done;
-      pSrcTable = sqlite3FindTable(tmp, pIndex->zTblName, "main");
-      if( !pSrcTable ){ rc = SQLITE_CORRUPT; goto done; }
       if( sqlite3ColumnIndex(pSrcTable, zNew)<0
        || sqlite3ColumnIndex(pSrcTable, zOld)>=0 ) continue;
       if( !bRewrite ){
@@ -523,16 +521,8 @@ static int appendMergedSchemaCatalogRecord(
 static int tableSqlLacksIndex(const char *zSql, const char *zIndex){
   sqlite3 *tmp = 0;
   int bLacks = 0;
-  if( sqlite3_open(":memory:", &tmp)==SQLITE_OK ){
-    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-    tmp->mDbFlags |= DBFLAG_DoltliteDump;
-    if( sqlite3_exec(tmp, zSql, 0, 0, 0)==SQLITE_OK
-     && sqlite3_exec(tmp, "SELECT 1 FROM main.sqlite_schema LIMIT 1", 0, 0, 0)
-          ==SQLITE_OK ){
-      sqlite3_mutex_enter(tmp->mutex);
-      bLacks = sqlite3FindIndex(tmp, zIndex, "main")==0;
-      sqlite3_mutex_leave(tmp->mutex);
-    }
+  if( doltliteOpenScratchTable(0, zSql, 0, &tmp, 0)==SQLITE_OK ){
+    bLacks = sqlite3FindIndex(tmp, zIndex, "main")==0;
   }
   sqlite3_close(tmp);
   return bLacks;
@@ -999,12 +989,7 @@ int mergeColDefaultsLoad(
   int rc;
 
   memset(pOut, 0, sizeof(*pOut));
-  rc = sqlite3_open(":memory:", &tmp);
-  if( tmp ) sqlite3_mutex_enter(tmp->mutex);
-  if( rc!=SQLITE_OK ) goto done;
-  /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-  tmp->mDbFlags |= DBFLAG_DoltliteDump;
-  rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
+  rc = doltliteOpenScratchTable(0, zSql, zTable, &tmp, &pTab);
   if( rc!=SQLITE_OK ) goto done;
 
   zQuery = sqlite3_mprintf("PRAGMA main.table_xinfo(\"%w\")", zTable);
@@ -1016,7 +1001,6 @@ int mergeColDefaultsLoad(
   sqlite3_reset(pStmt);
 
   if( nCol>0 ){
-    pTab = sqlite3FindTable(tmp, zTable, "main");
     if( !pTab || pTab->nCol!=nCol ){ rc = SQLITE_CORRUPT; goto done; }
     if( bTrackKnown ){
       pOut->aKnown = sqlite3_malloc(nCol);
@@ -1083,10 +1067,7 @@ int mergeColDefaultsLoad(
 done:
   if( pStmt ) sqlite3_finalize(pStmt);
   sqlite3_free(zQuery);
-  if( tmp ){
-    sqlite3_mutex_leave(tmp->mutex);
-    sqlite3_close(tmp);
-  }
+  sqlite3_close(tmp);
   if( rc!=SQLITE_OK ) mergeColDefaultsFree(pOut);
   return rc;
 }
@@ -1225,18 +1206,11 @@ static int mergeRecordLayoutLoad(
   int *aRecord, int *pnRecord, char *aAff, DoltliteColInfo *pCi
 ){
   sqlite3 *tmp = 0;
-  Table *pTab;
+  Table *pTab = 0;
   int i, rc;
-  rc = sqlite3_open(":memory:", &tmp);
+  rc = doltliteOpenScratchTable(0, zSql, zTable, &tmp, &pTab);
   if( rc==SQLITE_OK ){
-    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-    tmp->mDbFlags |= DBFLAG_DoltliteDump;
-    rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
-  }
-  if( rc==SQLITE_OK ) rc = doltlitePrimeSchemaCache(tmp);
-  if( rc==SQLITE_OK ){
-    pTab = sqlite3FindTable(tmp, zTable, "main");
-    if( !pTab || pTab->nCol!=nCol ){
+    if( pTab->nCol!=nCol ){
       rc = SQLITE_CORRUPT;
     }else{
       if( aRecord && pnRecord ){
@@ -1256,7 +1230,7 @@ static int mergeRecordLayoutLoad(
       if( pCi ) rc = doltliteGetColumnNames(tmp, zTable, pCi);
     }
   }
-  if( tmp ) sqlite3_close(tmp);
+  sqlite3_close(tmp);
   return rc;
 }
 

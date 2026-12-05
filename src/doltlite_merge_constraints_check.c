@@ -350,7 +350,7 @@ static int dlCheckNoteCols(DlCheck *p, ParsedColumn *aCols, int nCols){
   zSql = sqlite3_mprintf("CREATE TEMP VIEW dl_check AS SELECT (%s\n)",
                         p->zExpr ? p->zExpr : "");
   if( !zSql ) return SQLITE_NOMEM;
-  rc = sqlite3_open(":memory:", &tmp);
+  rc = doltliteOpenSchemaScratchDb(0, &tmp);
   if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc==SQLITE_OK ){
     Table *pTab;
@@ -360,7 +360,6 @@ static int dlCheckNoteCols(DlCheck *p, ParsedColumn *aCols, int nCols){
     walk.pCheck = p;
     walk.aCols = aCols;
     walk.nCols = nCols;
-    sqlite3_mutex_enter(tmp->mutex);
     pTab = sqlite3FindTable(tmp, "dl_check", "temp");
     if( !pTab || !IsView(pTab) || !pTab->u.view.pSelect ){
       rc = SQLITE_CORRUPT;
@@ -368,9 +367,8 @@ static int dlCheckNoteCols(DlCheck *p, ParsedColumn *aCols, int nCols){
       sqlite3WalkExprList(&walk.walker, pTab->u.view.pSelect->pEList);
       rc = walk.rc;
     }
-    sqlite3_mutex_leave(tmp->mutex);
   }
-  if( tmp ) sqlite3_close(tmp);
+  sqlite3_close(tmp);
   sqlite3_free(zSql);
   return rc;
 }

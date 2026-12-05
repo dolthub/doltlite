@@ -234,7 +234,6 @@ static int resetOneTableEntry(
   int iS = pS ? (int)(pS - *paStaged) : -1;
   const char *zHeadTable = iH>=0 ? aHead[iH].zName : 0;
   const char *zStagedTable = iS>=0 ? (*paStaged)[iS].zName : 0;
-  char *zDup;
   int rc;
 
   if( iH<0 && iS<0 ) return SQLITE_NOTFOUND;
@@ -260,17 +259,12 @@ static int resetOneTableEntry(
                                  aStagedSchema, nStagedSchema, zStagedTable);
     pS = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, zStagedTable);
     iS = pS ? (int)(pS - *paStaged) : -1;
-    sqlite3_free((*paStaged)[iS].zName);
-    if( iS+1<*pnStaged ){
-      memmove(&(*paStaged)[iS], &(*paStaged)[iS+1],
-              (*pnStaged-iS-1)*(int)sizeof(struct TableEntry));
-    }
-    (*pnStaged)--;
+    doltliteCatalogRemoveAt(*paStaged, pnStaged, iS);
   }else if( iS<0 ){
     /* HEAD-only: staged drop, or old name of a staged rename. Reset a
     ** rename as one object: retire the staged new-name entry and indexes. */
     struct TableEntry *pMate = 0;
-    struct TableEntry *aNew;
+    struct TableEntry restored;
     rc = resetAppendNameUnique(pazReset, pnReset, zHeadTable, 1);
     if( rc!=SQLITE_OK ) return rc;
     rc = doltliteCatalogRenameMate(db, aHead, nHead, aHead, nHead,
@@ -291,29 +285,18 @@ static int resetOneTableEntry(
       pM = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, zMateName);
       sqlite3_free(zMateName);
       if( pM ){
-        int iM = (int)(pM - *paStaged);
-        sqlite3_free((*paStaged)[iM].zName);
-        if( iM+1<*pnStaged ){
-          memmove(&(*paStaged)[iM], &(*paStaged)[iM+1],
-                  (*pnStaged-iM-1)*(int)sizeof(struct TableEntry));
-        }
-        (*pnStaged)--;
+        doltliteCatalogRemoveAt(*paStaged, pnStaged, (int)(pM - *paStaged));
       }
     }
     /* Restoring a staged-dropped table: HEAD numbering/schema do not
     ** match staged, so give it a fresh number and take the HEAD row. */
-    aNew = sqlite3_realloc(*paStaged,
-        (*pnStaged+1)*(int)sizeof(struct TableEntry));
-    if( !aNew ) return SQLITE_NOMEM;
-    *paStaged = aNew;
     addRemoveIndexEntriesOfTable(*paStaged, pnStaged,
                                  aStagedSchema, nStagedSchema, zHeadTable);
-    zDup = aHead[iH].zName ? sqlite3_mprintf("%s", aHead[iH].zName) : 0;
-    if( aHead[iH].zName && !zDup ) return SQLITE_NOMEM;
-    (*paStaged)[*pnStaged] = aHead[iH];
-    (*paStaged)[*pnStaged].zName = zDup;
-    (*paStaged)[*pnStaged].iTable = (*piNextFree)++;
-    (*pnStaged)++;
+    restored = aHead[iH];
+    restored.iTable = *piNextFree;
+    rc = doltliteCatalogAppendEntry(paStaged, pnStaged, &restored);
+    if( rc!=SQLITE_OK ) return rc;
+    (*piNextFree)++;
     rc = addAppendIndexEntriesOfTable(0, paStaged, pnStaged,
                                       aHead, nHead,
                                       aHeadSchema, nHeadSchema,
@@ -322,7 +305,7 @@ static int resetOneTableEntry(
   }else{
     /* Take HEAD content under the STAGED number so it still pairs with
     ** the staged schema row. Replace staged index entries with HEAD's. */
-    Pgno iKeep;
+    struct TableEntry updated;
     rc = resetAppendNameUnique(pazReset, pnReset, zHeadTable, 1);
     if( rc==SQLITE_OK && strcmp(zHeadTable, zStagedTable)!=0 ){
       rc = resetAppendNameUnique(pazReset, pnReset, zStagedTable, 1);
@@ -333,13 +316,10 @@ static int resetOneTableEntry(
                                  zStagedTable);
     pS = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, zStagedTable);
     iS = pS ? (int)(pS - *paStaged) : -1;
-    iKeep = (*paStaged)[iS].iTable;
-    zDup = aHead[iH].zName ? sqlite3_mprintf("%s", aHead[iH].zName) : 0;
-    if( aHead[iH].zName && !zDup ) return SQLITE_NOMEM;
-    sqlite3_free((*paStaged)[iS].zName);
-    (*paStaged)[iS] = aHead[iH];
-    (*paStaged)[iS].zName = zDup;
-    (*paStaged)[iS].iTable = iKeep;
+    updated = aHead[iH];
+    updated.iTable = (*paStaged)[iS].iTable;
+    rc = doltliteCatalogReplaceEntry(&(*paStaged)[iS], &updated);
+    if( rc!=SQLITE_OK ) return rc;
     rc = addAppendIndexEntriesOfTable(0, paStaged, pnStaged,
                                       aHead, nHead,
                                       aHeadSchema, nHeadSchema,
@@ -467,7 +447,7 @@ static int resetStageNamedPaths(
                                 &iNextFree, &azReset, &nReset,
                                 azShadows[s], pbChanged);
       }
-      doltliteFreeNameList(azShadows, nShadows);
+      doltliteFreeStringArray(azShadows, nShadows);
       if( rc!=SQLITE_OK ) goto done;
       if( doltliteFindTableByNameNoCase(aHead, nHead, zPath)
        || doltliteFindTableByNameNoCase(aStaged, nStaged, zPath) ){
@@ -507,42 +487,18 @@ static int resetStageNamedPaths(
   ** the reset tables' rows from HEAD and every other row, views and triggers
   ** included, left as staged. */
   if( rc==SQLITE_OK && (nReset>0 || resetSchemas) ){
-    struct TableEntry *pHeadMaster = doltliteFindTableByNumber(aHead, nHead, 1);
-    struct TableEntry *pStagedMaster =
-        doltliteFindTableByNumber(aStaged, nStaged, 1);
-    if( pStagedMaster ){
-      ProllyHash emptyMaster;
-      ProllyHash composedRoot;
-      memset(&emptyMaster, 0, sizeof(emptyMaster));
-      rc = doltliteBuildNamedStageMasterRoot(db,
-              pHeadMaster ? &pHeadMaster->root : &emptyMaster,
-              pHeadMaster ? pHeadMaster->flags : pStagedMaster->flags,
-              &pStagedMaster->root, pStagedMaster->flags,
-              (const char**)azReset, nReset, aStaged, nStaged, resetSchemas,
-              &composedRoot, pzErr);
-      if( rc!=SQLITE_OK ) goto done;
-      pStagedMaster->root = composedRoot;
-    }
+    rc = doltliteComposeAndInstallMaster(db, aHead, nHead, &aStaged, &nStaged,
+                                         (const char**)azReset, nReset,
+                                         resetSchemas, 0, 1, pzErr);
+    if( rc!=SQLITE_OK ) goto done;
   }
 
-  {
-    u8 *buf = 0;
-    int nBuf = 0;
-    ProllyHash newStagedHash;
-    rc = doltliteSerializeCatalogEntriesFromCatalog(
-        db, aStaged, nStaged,
-        resetDatabase ? &headCatHash : &stagedHash, &buf, &nBuf);
-    if( rc==SQLITE_OK ){
-      rc = chunkStorePut(cs, buf, nBuf, &newStagedHash);
-    }
-    sqlite3_free(buf);
-    if( rc==SQLITE_OK ){
-      rc = doltliteSetSessionStaged(db, &newStagedHash);
-    }
-  }
+  rc = doltliteWriteCatalogEntries(db, cs, aStaged, nStaged,
+                                   resetDatabase ? &headCatHash : &stagedHash,
+                                   0);
 
 done:
-  doltliteFreeNameList(azReset, nReset);
+  doltliteFreeStringArray(azReset, nReset);
   doltliteFreeCatalog(aHead, nHead);
   doltliteFreeCatalog(aStaged, nStaged);
   freeSchemaEntries(aHeadSchema, nHeadSchema);
@@ -575,14 +531,6 @@ static int resetIsRenamedTarget(
      && memcmp(&azRenamed[k][nPair-nName-4], " -> ", 4)==0 ){
       return 1;
     }
-  }
-  return 0;
-}
-
-static int resetNameInList(char **az, int n, const char *zName){
-  int i;
-  for(i=0; i<n; i++){
-    if( az[i] && sqlite3_stricmp(az[i], zName)==0 ) return 1;
   }
   return 0;
 }
@@ -660,11 +608,11 @@ static int resetTriggerTargetValid(
   pTarget = resetFindTableOrView(aWorkSchema, nWorkSchema, pTrig->zTblName);
   if( !pTarget ) return 0;
   if( strcmp(pTarget->zType, "view")==0 ) return isInsteadOf;
-  if( !resetNameInList(azUntracked, nUntracked, pTarget->zName) ) return 0;
+  if( !doltliteNameInListNoCase(azUntracked, nUntracked, pTarget->zName) ) return 0;
   if( doltliteSchemaEntryIsVtab(pTarget) ) return 0;
   pOwner = doltliteFindShadowOwner(db, aWorkSchema, nWorkSchema,
                                    pTrig->zTblName);
-  if( pOwner && resetNameInList(azUntracked, nUntracked, pOwner->zName) ){
+  if( pOwner && doltliteNameInListNoCase(azUntracked, nUntracked, pOwner->zName) ){
     return 0;
   }
   return !isInsteadOf;
@@ -843,7 +791,7 @@ static int doltlitePreserveUntrackedOnHardReset(
             Table *pOther = sqliteHashData(h);
             if( pOther && IsOrdinaryTable(pOther)
              && sqlite3IsShadowTableOf(db, pLive, pOther->zName)
-             && !resetNameInList(azUntracked, nUntracked, pOther->zName) ){
+             && !doltliteNameInListNoCase(azUntracked, nUntracked, pOther->zName) ){
               aDrop[j] = 1;
               break;
             }
@@ -1033,7 +981,7 @@ static int doltlitePreserveUntrackedOnHardReset(
         SchemaEntry *p = &aWorkSchema[k];
         if( p->zName && p->zType && strcmp(p->zType, "table")==0
          && p->iRootpage==0
-         && !resetNameInList(azUntracked, nUntracked, p->zName) ){
+         && !doltliteNameInListNoCase(azUntracked, nUntracked, p->zName) ){
           clearSchemaEntry(p);
         }
       }
@@ -1053,8 +1001,8 @@ static int doltlitePreserveUntrackedOnHardReset(
   }
 
   if( pStmt ) sqlite3_finalize(pStmt);
-  doltliteFreeNameList(azUntracked, nUntracked);
-  doltliteFreeNameList(azRenamed, nRenamed);
+  doltliteFreeStringArray(azUntracked, nUntracked);
+  doltliteFreeStringArray(azRenamed, nRenamed);
   doltliteFreeCatalog(aStaged, nStaged);
   freeSchemaEntries(aStagedSchema, nStagedSchema);
   freeSchemaEntries(aTargetSchema, nTargetSchema);

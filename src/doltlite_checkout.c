@@ -651,7 +651,7 @@ static int checkoutReconcileVtabShadowIndexes(
     zDup = azNew ? sqlite3_mprintf("%s", aSourceSchema[i].zName) : 0;
     if( azNew ) azShadow = azNew;
     if( !azNew || !zDup ){
-      doltliteFreeNameList(azShadow, nShadow);
+      doltliteFreeStringArray(azShadow, nShadow);
       return SQLITE_NOMEM;
     }
     azShadow[nShadow++] = zDup;
@@ -661,7 +661,7 @@ static int checkoutReconcileVtabShadowIndexes(
     rc = doltliteCheckoutReconcileTableIndexes(db, aSourceSchema, nSourceSchema,
                                        azShadow[i]);
   }
-  doltliteFreeNameList(azShadow, nShadow);
+  doltliteFreeStringArray(azShadow, nShadow);
   return rc;
 }
 
@@ -715,31 +715,16 @@ static int checkoutInstallSourceEntry(
   const char *zName,
   int workIdx
 ){
-  char *zDup;
+  struct TableEntry entry;
   if( !pSource || !zName ) return SQLITE_MISUSE;
-  zDup = sqlite3_mprintf("%s", zName);
-  if( !zDup ) return SQLITE_NOMEM;
+  entry = *pSource;
+  entry.zName = (char*)zName;
   if( workIdx<0 ){
-    struct TableEntry *aNew = sqlite3_realloc(*paWorking,
-        (*pnWorking+1)*(int)sizeof(struct TableEntry));
-    if( !aNew ){
-      sqlite3_free(zDup);
-      return SQLITE_NOMEM;
-    }
-    *paWorking = aNew;
-    workIdx = *pnWorking;
-    (*pnWorking)++;
-    (*paWorking)[workIdx] = *pSource;
-    (*paWorking)[workIdx].zName = zDup;
-    (*paWorking)[workIdx].iTable = checkoutNextTableNumber(*paWorking, workIdx);
-  }else{
-    Pgno iKeep = (*paWorking)[workIdx].iTable;
-    sqlite3_free((*paWorking)[workIdx].zName);
-    (*paWorking)[workIdx] = *pSource;
-    (*paWorking)[workIdx].iTable = iKeep;
-    (*paWorking)[workIdx].zName = zDup;
+    entry.iTable = checkoutNextTableNumber(*paWorking, *pnWorking);
+    return doltliteCatalogAppendEntry(paWorking, pnWorking, &entry);
   }
-  return SQLITE_OK;
+  entry.iTable = (*paWorking)[workIdx].iTable;
+  return doltliteCatalogReplaceEntry(&(*paWorking)[workIdx], &entry);
 }
 
 /* Table-level checkout of a vtab swaps shadow catalog entries. Shadow
@@ -788,12 +773,7 @@ static int checkoutAdoptVtabShadows(
       if( srcIdx<0 && workIdx<0 ) continue;
 
       if( srcIdx<0 ){
-        sqlite3_free((*paWorking)[workIdx].zName);
-        if( workIdx+1<*pnWorking ){
-          memmove(&(*paWorking)[workIdx], &(*paWorking)[workIdx+1],
-                  (*pnWorking-workIdx-1)*(int)sizeof(struct TableEntry));
-        }
-        (*pnWorking)--;
+        doltliteCatalogRemoveAt(*paWorking, pnWorking, workIdx);
       }else{
         int rcInstall = checkoutInstallSourceEntry(paWorking, pnWorking,
                                                   &aSource[srcIdx], zName,
@@ -1137,12 +1117,7 @@ static int checkoutTablesInTxn(
     }
 
     if( srcIdx<0 ){
-      sqlite3_free(aWorking[workIdx].zName);
-      if( workIdx+1<nWorking ){
-        memmove(&aWorking[workIdx], &aWorking[workIdx+1],
-                (nWorking-workIdx-1)*(int)sizeof(struct TableEntry));
-      }
-      nWorking--;
+      doltliteCatalogRemoveAt(aWorking, &nWorking, workIdx);
     }else{
       rc = checkoutInstallSourceEntry(&aWorking, &nWorking,
                                       &aRestore[srcIdx],
@@ -1174,16 +1149,9 @@ static int checkoutTablesInTxn(
   }
 
   {
-    u8 *buf = 0;
-    int nBuf = 0;
-    rc = restoreDatabase
-       ? doltliteSerializeCatalogEntriesFromCatalog(db, aWorking, nWorking,
-           &sourceCatHash, &buf, &nBuf)
-       : doltliteSerializeCatalogEntries(db, aWorking, nWorking, &buf, &nBuf);
-    if( rc==SQLITE_OK ){
-      rc = chunkStorePut(cs, buf, nBuf, &newWorkingHash);
-    }
-    sqlite3_free(buf);
+    rc = doltliteWriteCatalogEntries(db, cs, aWorking, nWorking,
+                                     restoreDatabase ? &sourceCatHash : 0,
+                                     &newWorkingHash);
     if( rc==SQLITE_OK ){
       VTable **apRb = 0;
       int nRb = 0;

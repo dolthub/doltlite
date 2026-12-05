@@ -20,24 +20,9 @@ static void cleanNamesClear(CleanNames *pNames){
   memset(pNames, 0, sizeof(*pNames));
 }
 
-static int cleanNamesContains(const CleanNames *pNames, const char *zName){
-  int i;
-  for(i=0; i<pNames->n; i++){
-    if( sqlite3_stricmp(pNames->az[i], zName)==0 ) return 1;
-  }
-  return 0;
-}
-
 static int cleanNamesAppend(CleanNames *pNames, const char *zName){
-  char *zCopy;
-  int rc;
-  if( cleanNamesContains(pNames, zName) ) return SQLITE_OK;
-  rc = DOLTLITE_GROW_ARRAY(&pNames->az, &pNames->nAlloc, pNames->n+1, 8);
-  if( rc!=SQLITE_OK ) return rc;
-  zCopy = sqlite3_mprintf("%s", zName);
-  if( !zCopy ) return SQLITE_NOMEM;
-  pNames->az[pNames->n++] = zCopy;
-  return SQLITE_OK;
+  return doltliteAppendUniqueName(&pNames->az, &pNames->n,
+                                  &pNames->nAlloc, zName);
 }
 
 static int cleanIsSystemName(const char *zName){
@@ -315,7 +300,7 @@ static void doltliteCleanFunc(
   rc = cleanLoadStagedNames(db, cs, &staged);
   if( rc!=SQLITE_OK ) goto clean_error;
   for(i=0; i<selected.n; i++){
-    if( !cleanNamesContains(&staged, selected.az[i]) ){
+    if( !doltliteNameInListNoCase(staged.az, staged.n, selected.az[i]) ){
       if( doltliteNonlocalMatches(db, selected.az[i]) ) continue;
       if( args.nPositional==0 && !includeIgnored ){
         int ignored = 0;

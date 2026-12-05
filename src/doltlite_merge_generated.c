@@ -22,12 +22,8 @@ int mergeRowTable(
       ? findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName)
       : findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
   if( !pSchema || !pSchema->zSql ) return SQLITE_CORRUPT;
-  rc = sqlite3_open(":memory:", &tmp);
-  if( rc==SQLITE_OK ){
-    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-    tmp->mDbFlags |= DBFLAG_DoltliteDump;
-    rc = sqlite3_exec(tmp, pSchema->zSql, 0, 0, &zErr);
-  }
+  rc = doltliteOpenSchemaScratchDb(c->db, &tmp);
+  if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp, pSchema->zSql, 0, 0, &zErr);
   /* Bind pre-rename indexes first so RENAME COLUMN rewrites them alongside the
   ** table, then retry after actions for indexes already using post-rename names. */
   for(i=0; rc==SQLITE_OK && i<c->nOursSchema; i++){
@@ -63,14 +59,12 @@ int mergeRowTable(
   }
   if( rc==SQLITE_OK ){
     Parse sParse;
-    sqlite3_mutex_enter(tmp->mutex);
     sqlite3ParseObjectInit(&sParse, tmp);
     *ppTab = sqlite3LocateTable(&sParse, 0, zName, "main");
     rc = sParse.rc;
     if( !*ppTab && rc==SQLITE_OK ) rc = SQLITE_CORRUPT;
     sqlite3DbFree(tmp, sParse.zErrMsg);
     sqlite3ParseObjectReset(&sParse);
-    sqlite3_mutex_leave(tmp->mutex);
   }
   if( rc!=SQLITE_OK ){
     if( zErr && c->pzErrMsg ){

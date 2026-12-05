@@ -458,6 +458,53 @@ static SQLITE_INLINE struct TableEntry *doltliteFindTableByNameNoCase(
   return 0;
 }
 
+static SQLITE_INLINE void doltliteCatalogRemoveAt(
+  struct TableEntry *a, int *pn, int idx
+){
+  assert( a!=0 && pn!=0 && idx>=0 && idx<*pn );
+  sqlite3_free(a[idx].zName);
+  if( idx+1 < *pn ){
+    memmove(&a[idx], &a[idx+1],
+            (size_t)(*pn - idx - 1) * sizeof(struct TableEntry));
+  }
+  (*pn)--;
+}
+
+static SQLITE_INLINE int doltliteCatalogReplaceEntry(
+  struct TableEntry *pDst, const struct TableEntry *pSrc
+){
+  char *zDup = 0;
+  if( pSrc->zName ){
+    zDup = sqlite3_mprintf("%s", pSrc->zName);
+    if( !zDup ) return SQLITE_NOMEM;
+  }
+  sqlite3_free(pDst->zName);
+  *pDst = *pSrc;
+  pDst->zName = zDup;
+  return SQLITE_OK;
+}
+
+static SQLITE_INLINE int doltliteCatalogAppendEntry(
+  struct TableEntry **pa, int *pn, const struct TableEntry *pSrc
+){
+  struct TableEntry *aNew;
+  char *zDup = 0;
+  if( pSrc->zName ){
+    zDup = sqlite3_mprintf("%s", pSrc->zName);
+    if( !zDup ) return SQLITE_NOMEM;
+  }
+  aNew = sqlite3_realloc(*pa, (*pn + 1) * (int)sizeof(struct TableEntry));
+  if( !aNew ){
+    sqlite3_free(zDup);
+    return SQLITE_NOMEM;
+  }
+  *pa = aNew;
+  (*pa)[*pn] = *pSrc;
+  (*pa)[*pn].zName = zDup;
+  (*pn)++;
+  return SQLITE_OK;
+}
+
 static SQLITE_INLINE int doltliteVtabConstraintMatchesCollation(
   sqlite3_index_info *pInfo,
   int iConstraint,
@@ -2405,6 +2452,9 @@ void doltliteFreeNameList(char **az, int n);
 int doltliteFtsIsContentless(Table *pTab);
 int doltliteRebuildVirtualTables(sqlite3 *db, char **azRebuild, int nRebuild);
 int doltliteOpenSchemaScratchDb(sqlite3 *db, sqlite3 **ppTmp);
+int doltliteOpenScratchTable(sqlite3 *pSrcDb, const char *zSql,
+                             const char *zTable, sqlite3 **ppTmp,
+                             Table **ppTab);
 #define DOLTLITE_VTAB_MODE_NONE         0
 #define DOLTLITE_VTAB_MODE_RTREE        1
 #define DOLTLITE_VTAB_MODE_FTS_CONTENT  2
@@ -2430,6 +2480,19 @@ int doltliteIndexSchemaRowsDifferForTable(SchemaEntry *aA, int nA,
 int doltliteDisjoinCatalogEntries(sqlite3 *db,
   struct TableEntry *aWorking, int nWorking,
   struct TableEntry *aStaged, int nStaged, Pgno *pOffset);
+int doltliteDisjoinCatalogWithSchema(sqlite3 *db,
+  struct TableEntry *aWorking, int nWorking,
+  struct TableEntry *aStaged, int nStaged,
+  SchemaEntry *aStagedSchema, int nStagedSchema);
+int doltliteComposeAndInstallMaster(sqlite3 *db,
+  struct TableEntry *aSrc, int nSrc,
+  struct TableEntry **paDst, int *pnDst,
+  const char **azTouched, int nTouched,
+  int bSchemas, int bAlignToSrc, int bAllowEmptySrcMaster,
+  char **pzErr);
+int doltliteWriteCatalogEntries(sqlite3 *db, ChunkStore *cs,
+  struct TableEntry *aEntries, int nEntries,
+  const ProllyHash *pMetaSource, ProllyHash *pHashOut);
 int doltliteBuildNamedStageMasterRoot(sqlite3 *db,
     const ProllyHash *pWorkingMaster, u8 workingFlags,
     const ProllyHash *pOldMaster, u8 oldFlags,
@@ -2437,12 +2500,6 @@ int doltliteBuildNamedStageMasterRoot(sqlite3 *db,
     struct TableEntry *aFinal, int nFinal,
     int bEntrylessFromWorking,
     ProllyHash *pNewRoot, char **pzErr);
-void doltliteRenumberStaleStagedEntries(
-    struct TableEntry *aStaged, int nStaged,
-    struct TableEntry *aWorking, int nWorking);
-void doltliteAlignStagedEntriesToWorking(
-    struct TableEntry *aWorking, int nWorking,
-    struct TableEntry *aStaged, int nStaged);
 int doltliteReindexNamedIndexes(sqlite3 *db, char **az, int n,
                                 int bSkipMissing);
 int doltliteTableSchemaConflictDetail(const char *zAncestorSql,
@@ -2481,5 +2538,42 @@ static SQLITE_INLINE int doltliteGrowArrayImpl(
 #define DOLTLITE_GROW_ARRAY(ppArr, pnAlloc, nNeeded, seed) \
   doltliteGrowArrayImpl((void**)(ppArr), (pnAlloc), (nNeeded), \
                         (int)sizeof(**(ppArr)), (seed))
+
+static SQLITE_INLINE int doltliteNameInListNoCase(
+  char *const *az, int n, const char *zName
+){
+  int i;
+  if( !zName ) return 0;
+  for(i=0; i<n; i++){
+    if( az[i] && sqlite3_stricmp(az[i], zName)==0 ) return 1;
+  }
+  return 0;
+}
+
+static SQLITE_INLINE int doltliteAppendUniqueName(
+  char ***paz, int *pn, int *pnAlloc, const char *zName
+){
+  char *zCopy;
+  if( !paz || !zName ) return SQLITE_OK;
+  if( doltliteNameInListNoCase(*paz, *pn, zName) ) return SQLITE_OK;
+  zCopy = sqlite3_mprintf("%s", zName);
+  if( !zCopy ) return SQLITE_NOMEM;
+  if( pnAlloc ){
+    int rc = DOLTLITE_GROW_ARRAY(paz, pnAlloc, *pn + 1, 8);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(zCopy);
+      return rc;
+    }
+  }else{
+    char **aNew = sqlite3_realloc64(*paz, (sqlite3_uint64)(*pn + 1) * sizeof(char*));
+    if( !aNew ){
+      sqlite3_free(zCopy);
+      return SQLITE_NOMEM;
+    }
+    *paz = aNew;
+  }
+  (*paz)[(*pn)++] = zCopy;
+  return SQLITE_OK;
+}
 
 #endif

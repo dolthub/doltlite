@@ -1199,27 +1199,6 @@ static char *dlPieceName(const char *z, int n){
   return dlTokName(p, k);
 }
 
-static int dlHasName(char **az, int n, const char *z){
-  int i;
-  if( !z ) return 0;
-  for(i=0; i<n; i++){
-    if( az[i] && sqlite3_stricmp(az[i], z)==0 ) return 1;
-  }
-  return 0;
-}
-
-static int dlAddName(char ***paz, int *pn, int *pAlloc, const char *z){
-  char *c;
-  int rc;
-  if( !z || !z[0] || dlHasName(*paz, *pn, z) ) return SQLITE_OK;
-  rc = DOLTLITE_GROW_ARRAY(paz, pAlloc, *pn+1, 4);
-  if( rc!=SQLITE_OK ) return rc;
-  c = sqlite3_mprintf("%s", z);
-  if( !c ) return SQLITE_NOMEM;
-  (*paz)[(*pn)++] = c;
-  return SQLITE_OK;
-}
-
 static void dlRemoveName(char **az, int *pn, const char *z){
   int i;
   for(i=0; i<*pn; i++){
@@ -1242,19 +1221,25 @@ int dlMergedNames(
   *paz = 0;
   *pn = 0;
   for(i=0; i<nWin && rc==SQLITE_OK; i++){
-    rc = dlAddName(paz, pn, &nAlloc, aWin[i].zName);
+    if( aWin[i].zName && aWin[i].zName[0] ){
+      rc = doltliteAppendUniqueName(paz, pn, &nAlloc, aWin[i].zName);
+    }
   }
   for(i=0; i<nOth && rc==SQLITE_OK; i++){
     if( parsedColumnIndexByName(aAnc, nAnc, aOth[i].zName)>=0 ) continue;
     if( parsedColumnIndexByName(aWin, nWin, aOth[i].zName)>=0 ) continue;
-    rc = dlAddName(paz, pn, &nAlloc, aOth[i].zName);
+    if( aOth[i].zName && aOth[i].zName[0] ){
+      rc = doltliteAppendUniqueName(paz, pn, &nAlloc, aOth[i].zName);
+    }
   }
   for(i=0; i<nAnc && rc==SQLITE_OK; i++){
     if( parsedColumnIndexByName(aWin, nWin, aAnc[i].zName)<0 ) continue;
     if( parsedColumnIndexByName(aOth, nOth, aAnc[i].zName)>=0 ) continue;
     if( columnRenamedAt(aOth, nOth, aAnc, nAnc, i, aWin, nWin) ){
       dlRemoveName(*paz, pn, aAnc[i].zName);
-      if( i<nOth ) rc = dlAddName(paz, pn, &nAlloc, aOth[i].zName);
+      if( i<nOth && aOth[i].zName && aOth[i].zName[0] ){
+        rc = doltliteAppendUniqueName(paz, pn, &nAlloc, aOth[i].zName);
+      }
     }else{
       dlRemoveName(*paz, pn, aAnc[i].zName);
     }
@@ -1298,7 +1283,7 @@ int dlRefClass(
     char *z = sqlite3_mprintf("%.*s", n, p);
     int inWin;
     if( !z ) return -SQLITE_NOMEM;
-    if( !dlHasName(azMerged, nMerged, z) ){
+    if( !doltliteNameInListNoCase(azMerged, nMerged, z) ){
       sqlite3_free(z);
       return 2;
     }

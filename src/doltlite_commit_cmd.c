@@ -267,7 +267,6 @@ static int doltliteCommitStageModifiedOnly(
   const char **azTouched = 0;
   int nTouched = 0;
   int nFromWorking = 0;
-  Pgno stagedOffset = 0;
   SchemaEntry *aWorkSchema = 0, *aOldSchema = 0, *aHeadSchema = 0;
   int nWorkSchema = 0, nOldSchema = 0, nHeadSchema = 0;
   int bSchemas = 0;
@@ -344,18 +343,9 @@ static int doltliteCommitStageModifiedOnly(
     return rc;
   }
 
-  rc = doltliteDisjoinCatalogEntries(db, aWorking, nWorking,
-                                     aStaged, nStaged, &stagedOffset);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context, rc);
-    FREE_ADD_MODIFIED_CATALOGS();
-    return rc;
-  }
-
   {
     const ProllyHash *pOldSrcHash =
         !prollyHashIsEmpty(&stagedHash) ? &stagedHash : &headCatHash;
-    int i2;
     rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingHash,
                                &aWorkSchema, &nWorkSchema);
     if( rc==SQLITE_OK && !prollyHashIsEmpty(pOldSrcHash) ){
@@ -372,11 +362,15 @@ static int doltliteCommitStageModifiedOnly(
       FREE_ADD_MODIFIED_CATALOGS();
       return rc;
     }
-    for(i2=0; i2<nOldSchema; i2++){
-      if( aOldSchema[i2].iRootpage>1 ){
-        aOldSchema[i2].iRootpage += stagedOffset;
-      }
-    }
+  }
+
+  rc = doltliteDisjoinCatalogWithSchema(db, aWorking, nWorking,
+                                        aStaged, nStaged,
+                                        aOldSchema, nOldSchema);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    FREE_ADD_MODIFIED_CATALOGS();
+    return rc;
   }
 
   nStagedAlloc = nStaged + nWorking + 1;
@@ -420,8 +414,6 @@ static int doltliteCommitStageModifiedOnly(
 
   for(j=0; j<nWorking; j++){
     const char *zName = aWorking[j].zName;
-    int updated = 0;
-    char *zDup;
     struct TableEntry *pStaged;
     if( aWorking[j].iTable==1 ) continue;
     /* As in Dolt, -a covers every tracked table: one in HEAD, one already
@@ -441,28 +433,16 @@ static int doltliteCommitStageModifiedOnly(
     azTouched[nTouched++] = zName;
     pStaged = addNameIndexFind(&stagedIdx, zName);
     if( pStaged ){
-        k = (int)(pStaged - aStaged);
-        zDup = zName ? sqlite3_mprintf("%s", zName) : 0;
-        if( zName && !zDup ){
-          sqlite3_result_error_nomem(context);
-          FREE_ADD_MODIFIED_CATALOGS();
-          return SQLITE_NOMEM;
-        }
-        sqlite3_free(aStaged[k].zName);
-        aStaged[k] = aWorking[j];
-        aStaged[k].zName = zDup;
-        updated = 1;
+      rc = doltliteCatalogReplaceEntry(pStaged, &aWorking[j]);
+    }else{
+      aStaged[nStaged].zName = 0;
+      rc = doltliteCatalogReplaceEntry(&aStaged[nStaged], &aWorking[j]);
+      if( rc==SQLITE_OK ) nStaged++;
     }
-    if( !updated ){
-      zDup = zName ? sqlite3_mprintf("%s", zName) : 0;
-      if( zName && !zDup ){
-        sqlite3_result_error_nomem(context);
-        FREE_ADD_MODIFIED_CATALOGS();
-        return SQLITE_NOMEM;
-      }
-      aStaged[nStaged] = aWorking[j];
-      aStaged[nStaged].zName = zDup;
-      nStaged++;
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_nomem(context);
+      FREE_ADD_MODIFIED_CATALOGS();
+      return rc;
     }
   }
 
@@ -554,7 +534,7 @@ static int doltliteCommitStageModifiedOnly(
   ** theirs, deleted tables drop them. Parents resolve through each catalog's
   ** own schema rows. */
   {
-    int i2, k2, nAppend = 0;
+    int i2, k2;
 
     for(k2=0; k2<nStaged; ){
       const char *zParent = 0;
@@ -575,36 +555,9 @@ static int doltliteCommitStageModifiedOnly(
         k2++;
         continue;
       }
-      sqlite3_free(aStaged[k2].zName);
-      if( k2+1<nStaged ){
-        memmove(&aStaged[k2], &aStaged[k2+1],
-                (nStaged-k2-1)*(int)sizeof(struct TableEntry));
-      }
-      nStaged--;
+      doltliteCatalogRemoveAt(aStaged, &nStaged, k2);
     }
 
-    for(i2=0; i2<nWorkSchema; i2++){
-      if( aWorkSchema[i2].zType
-       && strcmp(aWorkSchema[i2].zType, "index")==0
-       && aWorkSchema[i2].iRootpage>1
-       && aWorkSchema[i2].zTblName
-       && amNameListed(azTouched, nFromWorking, aWorkSchema[i2].zTblName)
-       && doltliteFindTableByNameNoCase(aStaged, nStaged,
-                                        aWorkSchema[i2].zTblName) ){
-        nAppend++;
-      }
-    }
-    if( nAppend>0 && nStaged+nAppend>nStagedAlloc ){
-      struct TableEntry *aGrown = sqlite3_realloc(
-          aStaged, (nStaged+nAppend)*(int)sizeof(struct TableEntry));
-      if( !aGrown ){
-        sqlite3_result_error_nomem(context);
-        FREE_ADD_MODIFIED_CATALOGS();
-        return SQLITE_NOMEM;
-      }
-      aStaged = aGrown;
-      nStagedAlloc = nStaged + nAppend;
-    }
     for(i2=0; i2<nWorkSchema; i2++){
       if( !aWorkSchema[i2].zType
        || strcmp(aWorkSchema[i2].zType, "index")!=0
@@ -618,9 +571,12 @@ static int doltliteCommitStageModifiedOnly(
       for(j=0; j<nWorking; j++){
         if( aWorking[j].iTable==aWorkSchema[i2].iRootpage
          && aWorking[j].zName==0 ){
-          aStaged[nStaged] = aWorking[j];
-          aStaged[nStaged].zName = 0;
-          nStaged++;
+          rc = doltliteCatalogAppendEntry(&aStaged, &nStaged, &aWorking[j]);
+          if( rc!=SQLITE_OK ){
+            sqlite3_result_error_nomem(context);
+            FREE_ADD_MODIFIED_CATALOGS();
+            return rc;
+          }
           break;
         }
       }
@@ -656,42 +612,6 @@ static int doltliteCommitStageModifiedOnly(
     }
   }
 
-  /* Settle numbering, then compose the staged master: touched tables from
-  ** working, everything else keeps prior rows. Wholesale working-master
-  ** adoption dropped rename-kept tables from the commit. */
-  doltliteAlignStagedEntriesToWorking(aWorking, nWorking, aStaged, nStaged);
-  doltliteRenumberStaleStagedEntries(aStaged, nStaged, aWorking, nWorking);
-  {
-    struct TableEntry *pWorkingMaster =
-        doltliteFindTableByNumber(aWorking, nWorking, 1);
-    struct TableEntry *pStagedMaster =
-        doltliteFindTableByNumber(aStaged, nStaged, 1);
-    if( pWorkingMaster && pStagedMaster ){
-      ProllyHash composedRoot;
-      char *zErr = 0;
-      rc = doltliteBuildNamedStageMasterRoot(db,
-              &pWorkingMaster->root, pWorkingMaster->flags,
-              &pStagedMaster->root, pStagedMaster->flags,
-              azTouched, nTouched,
-              aStaged, nStaged, bSchemas,
-              &composedRoot, &zErr);
-      if( rc!=SQLITE_OK ){
-        if( zErr ){
-          sqlite3_result_error(context, zErr, -1);
-          sqlite3_free(zErr);
-        }else{
-          sqlite3_result_error_code(context, rc);
-        }
-        FREE_ADD_MODIFIED_CATALOGS();
-        return rc;
-      }
-      sqlite3_free(zErr);
-      pStagedMaster->root = composedRoot;
-      pStagedMaster->schemaHash = pWorkingMaster->schemaHash;
-      pStagedMaster->flags = pWorkingMaster->flags;
-    }
-  }
-
   if( nStaged==0 ){
     /* --amend of the initial commit still rewrites that commit when -a
     ** finds no tracked table. */
@@ -705,23 +625,31 @@ static int doltliteCommitStageModifiedOnly(
     return SQLITE_ERROR;
   }
 
+  /* Settle numbering, then compose the staged master: touched tables from
+  ** working, everything else keeps prior rows. Wholesale working-master
+  ** adoption dropped rename-kept tables from the commit. */
   {
-    u8 *buf = 0;
-    int nBuf = 0;
-    ProllyHash newStagedHash;
-    rc = pBranch
-        ? doltliteSerializeCatalogEntriesFromCatalog(db, aStaged, nStaged,
-            &pBranch->working, &buf, &nBuf)
-        : doltliteSerializeCatalogEntries(db, aStaged, nStaged, &buf, &nBuf);
-    if( rc==SQLITE_OK ){
-      rc = chunkStorePut(cs, buf, nBuf, &newStagedHash);
+    char *zErr = 0;
+    rc = doltliteComposeAndInstallMaster(db, aWorking, nWorking,
+                                         &aStaged, &nStaged,
+                                         azTouched, nTouched,
+                                         bSchemas, 1, 0, &zErr);
+    if( rc!=SQLITE_OK ){
+      if( zErr ){
+        sqlite3_result_error(context, zErr, -1);
+        sqlite3_free(zErr);
+      }else{
+        sqlite3_result_error_code(context, rc);
+      }
+      FREE_ADD_MODIFIED_CATALOGS();
+      return rc;
     }
-    sqlite3_free(buf);
-    if( rc==SQLITE_OK ){
-      if( pStagedOut ) *pStagedOut = newStagedHash;
-      else rc = doltliteSetSessionStaged(db, &newStagedHash);
-    }
+    sqlite3_free(zErr);
   }
+
+  rc = doltliteWriteCatalogEntries(db, cs, aStaged, nStaged,
+                                   pBranch ? &pBranch->working : 0,
+                                   pStagedOut);
 
   FREE_ADD_MODIFIED_CATALOGS();
   #undef FREE_ADD_MODIFIED_CATALOGS

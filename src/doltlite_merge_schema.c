@@ -83,14 +83,9 @@ int mergeLoadReaderColumns(
   int rc;
   memset(ci, 0, sizeof(*ci));
   if( !zSql || !zTable ) return SQLITE_OK;
-  rc = sqlite3_open(":memory:", &tmp);
-  if( rc==SQLITE_OK ){
-    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-    tmp->mDbFlags |= DBFLAG_DoltliteDump;
-    rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
-  }
+  rc = doltliteOpenScratchTable(0, zSql, 0, &tmp, 0);
   if( rc==SQLITE_OK ) rc = doltliteGetReaderColumnNames(tmp, zTable, ci);
-  if( tmp ) sqlite3_close(tmp);
+  sqlite3_close(tmp);
   return rc;
 }
 
@@ -1032,34 +1027,6 @@ static int schemaUniqueIndexesSame(Table *pA, Table *pB){
   return nA==nB;
 }
 
-static int schemaCompileTable(const char *zSql, sqlite3 **ppDb, Table **ppTab){
-  sqlite3_stmt *pStmt = 0;
-  int rc = sqlite3_open(":memory:", ppDb);
-  *ppTab = 0;
-  if( rc==SQLITE_OK ){
-    /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-    (*ppDb)->mDbFlags |= DBFLAG_DoltliteDump;
-    rc = sqlite3_exec(*ppDb, zSql, 0, 0, 0);
-  }
-  if( rc==SQLITE_OK ){
-    rc = sqlite3_prepare_v2(*ppDb,
-        "SELECT name FROM main.sqlite_schema WHERE type='table'"
-        " AND name<>'sqlite_sequence' LIMIT 1", -1, &pStmt, 0);
-  }
-  if( rc==SQLITE_OK ){
-    rc = sqlite3_step(pStmt);
-    if( rc==SQLITE_ROW ){
-      *ppTab = sqlite3FindTable(*ppDb,
-          (const char*)sqlite3_column_text(pStmt, 0), "main");
-      rc = *ppTab ? SQLITE_OK : SQLITE_CORRUPT;
-    }else if( rc==SQLITE_DONE ){
-      rc = SQLITE_CORRUPT;
-    }
-  }
-  sqlite3_finalize(pStmt);
-  return rc;
-}
-
 int schemaUniqueSideChoice(
   const char *zAnc, const char *zOurs, const char *zTheirs, int *pChoice
 ){
@@ -1073,7 +1040,7 @@ int schemaUniqueSideChoice(
   }
   if( i==3 ) return SQLITE_OK;
   for(i=0; i<3 && rc==SQLITE_OK; i++){
-    rc = schemaCompileTable(azSql[i], &aDb[i], &aTab[i]);
+    rc = doltliteOpenScratchTable(0, azSql[i], 0, &aDb[i], &aTab[i]);
   }
   if( rc==SQLITE_OK ){
     sameOurs = schemaUniqueIndexesSame(aTab[0], aTab[1]);
@@ -1149,7 +1116,7 @@ int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB){
   azSql[0] = pA->zSql;
   azSql[1] = pB->zSql;
   for(i=0; i<2 && rc==SQLITE_OK; i++){
-    rc = schemaCompileTable(azSql[i], &aDb[i], &aTab[i]);
+    rc = doltliteOpenScratchTable(0, azSql[i], 0, &aDb[i], &aTab[i]);
   }
   if( rc==SQLITE_OK ) bSame = schemaTablesSame(aTab[0], aTab[1]);
   for(i=0; i<2; i++) sqlite3_close(aDb[i]);

@@ -3,20 +3,7 @@
 #include "doltlite_merge_int.h"
 
 int mergeAppendReindexName(char ***paz, int *pn, const char *zName){
-  char **azNew;
-  char *zDup;
-  int i;
-  if( !paz ) return SQLITE_OK;
-  for(i=0; i<*pn; i++){
-    if( sqlite3_stricmp((*paz)[i], zName)==0 ) return SQLITE_OK;
-  }
-  azNew = sqlite3_realloc(*paz, (*pn+1)*(int)sizeof(char*));
-  if( !azNew ) return SQLITE_NOMEM;
-  *paz = azNew;
-  zDup = sqlite3_mprintf("%s", zName);
-  if( !zDup ) return SQLITE_NOMEM;
-  (*paz)[(*pn)++] = zDup;
-  return SQLITE_OK;
+  return doltliteAppendUniqueName(paz, pn, 0, zName);
 }
 
 /* A same-name index redefined on either side pairs trees built from
@@ -966,7 +953,7 @@ int mergeFilterDerivedShadowConflicts(
             "drop and recreate '%s' after merging",
             azOwner[i], azOwner[i]);
       }
-      doltliteFreeNameList(azOwner, nOrig);
+      doltliteFreeStringArray(azOwner, nOrig);
       sqlite3_free(aMode);
       return SQLITE_OK;
     }
@@ -978,7 +965,7 @@ int mergeFilterDerivedShadowConflicts(
     }
   }
   if( rc!=SQLITE_OK ){
-    doltliteFreeNameList(azOwner, nOrig);
+    doltliteFreeStringArray(azOwner, nOrig);
     sqlite3_free(aMode);
     return rc;
   }
@@ -998,7 +985,7 @@ int mergeFilterDerivedShadowConflicts(
     memset(&aConflictTables[i], 0, sizeof(aConflictTables[i]));
   }
   *pnConflictTables = iOut;
-  doltliteFreeNameList(azOwner, nOrig);
+  doltliteFreeStringArray(azOwner, nOrig);
   sqlite3_free(aMode);
   return SQLITE_OK;
 }
