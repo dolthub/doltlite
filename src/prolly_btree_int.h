@@ -623,6 +623,7 @@ int cacheCursorPayloadReconstructed(
   BtCursor *pCur, const u8 *pSortKey, int nSortKey
 );
 int prollyBtreeClose(Btree*);
+void btreeCloseStore(BtShared *pBt);
 void prollyBtreeRefreshIndexBudget(Btree*);
 int prollyBtreeBeginTrans(Btree*, int, int*);
 int prollyBtreeCommitPhaseOne(Btree*, const char*);

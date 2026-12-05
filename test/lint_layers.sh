@@ -29,6 +29,8 @@ check_line_cap() {
 }
 
 # Required split modules (must not be re-merged into monoliths).
+require_file "prolly_btree_open.c"           "prolly btree open/registration must stay split"
+require_file "prolly_btree_check.c"          "prolly btree check/order memos must stay split"
 require_file "prolly_btree_cursor_count.c"   "prolly cursor count must stay split"
 require_file "prolly_btree_cursor_payload.c" "prolly cursor payload must stay split"
 require_file "prolly_btree_cursor_seek.c"    "prolly cursor seek must stay split"
@@ -69,14 +71,15 @@ for f in "$SRCDIR"/prolly_*.c; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
   case "$base" in
-    prolly_btree.c)                check_line_cap "$f" 3600 "$base" ;;
     prolly_btree_catalog.c)        check_line_cap "$f" 3400 "$base" ;;
     prolly_btree_txn.c)            check_line_cap "$f" 3350 "$base" ;;
     prolly_btree_mutation.c)       check_line_cap "$f" 2850 "$base" ;;
     prolly_btree_state.c)          check_line_cap "$f" 2550 "$base" ;;
     prolly_btree_cursor_seek.c)    check_line_cap "$f" 1700 "$base" ;;
+    prolly_btree_open.c)           check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_cursor.c)         check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_cursor_payload.c) check_line_cap "$f" 1200 "$base" ;;
+    prolly_btree_check.c)          check_line_cap "$f" 900  "$base" ;;
     prolly_btree_cursor_count.c)   check_line_cap "$f" 900  "$base" ;;
     prolly_btree*.c)               check_line_cap "$f" 1800 "Prolly B-tree modules" ;;
     *)                             check_line_cap "$f" 1900 "Prolly modules" ;;
