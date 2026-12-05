@@ -53,6 +53,10 @@ char *doltliteResolveTableNumber(sqlite3 *db, Pgno iTable);
 #define SAVEPOINT_ROLLBACK 2
 #endif
 
+static SQLITE_INLINE u32 prollyBtreeGetU32LE(const u8 *p){
+  return ((u32)p[0]) | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
+}
+
 #define CURSOR_VALID       0
 #define CURSOR_INVALID     1
 #define CURSOR_SKIPNEXT    2

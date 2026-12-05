@@ -2,10 +2,6 @@
 
 #include "prolly_btree_int.h"
 
-static u32 prollyBtreeGetU32LE(const u8 *p){
-  return ((u32)p[0]) | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
-}
-
 static void putU32LE(u8 *p, u32 v){
   p[0] = (u8)v;
   p[1] = (u8)(v>>8);
