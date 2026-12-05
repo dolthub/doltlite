@@ -426,61 +426,48 @@ static void sendBadRequest(DoltliteConn *fd){
 }
 
 static void sendSqliteError(DoltliteConn *fd, int rc){
-  switch( rc ){
-    case SQLITE_LOCKED:
-      sendStructuredError(fd, 409, "Conflict", "working_set", rc,
-                          "remote branch has uncommitted changes and cannot be "
-                          "overwritten by push");
+  static const struct {
+    int rc;
+    int status;
+    const char *zStatusText;
+    const char *zCode;
+    const char *zMsg;
+  } aMap[] = {
+    { SQLITE_LOCKED,        409, "Conflict",              "working_set",
+      "remote branch has uncommitted changes and cannot be overwritten by push" },
+    { SQLITE_BUSY,          503, "Service Unavailable",   "busy",
+      "database is locked by another connection" },
+    { SQLITE_BUSY_SNAPSHOT, 409, "Conflict",              "refs_changed",
+      "remote refs changed; pull and retry" },
+    { SQLITE_CONSTRAINT,    400, "Bad Request",           "non_ff",
+      "not a fast-forward of the remote branch (use force to overwrite)" },
+    { SQLITE_NOMEM,         500, "Internal Server Error", "nomem",
+      "out of memory" },
+    { SQLITE_READONLY,      500, "Internal Server Error", "readonly",
+      "database is read-only" },
+    { SQLITE_CORRUPT,       500, "Internal Server Error", "corrupt",
+      "database is corrupt" },
+    { SQLITE_NOTADB,        500, "Internal Server Error", "notadb",
+      "file is not a database" },
+    { SQLITE_IOERR,         500, "Internal Server Error", "io",
+      "I/O error" },
+    { SQLITE_TOOBIG,        413, "Payload Too Large",     "toobig",
+      "payload too large" },
+    { SQLITE_AUTH,          401, "Unauthorized",          "unauthorized",
+      "unauthorized" },
+    { SQLITE_NOTFOUND,      404, "Not Found",             "not_found",
+      "not found" },
+  };
+  int i;
+  for(i=0; i<(int)(sizeof(aMap)/sizeof(aMap[0])); i++){
+    if( aMap[i].rc==rc ){
+      sendStructuredError(fd, aMap[i].status, aMap[i].zStatusText,
+                          aMap[i].zCode, rc, aMap[i].zMsg);
       return;
-    case SQLITE_BUSY:
-      sendStructuredError(fd, 503, "Service Unavailable", "busy", rc,
-                          "database is locked by another connection");
-      return;
-    case SQLITE_BUSY_SNAPSHOT:
-      sendStructuredError(fd, 409, "Conflict", "refs_changed", rc,
-                          "remote refs changed; pull and retry");
-      return;
-    case SQLITE_CONSTRAINT:
-      sendStructuredError(fd, 400, "Bad Request", "non_ff", rc,
-                          "not a fast-forward of the remote branch "
-                          "(use force to overwrite)");
-      return;
-    case SQLITE_NOMEM:
-      sendStructuredError(fd, 500, "Internal Server Error", "nomem", rc,
-                          "out of memory");
-      return;
-    case SQLITE_READONLY:
-      sendStructuredError(fd, 500, "Internal Server Error", "readonly", rc,
-                          "database is read-only");
-      return;
-    case SQLITE_CORRUPT:
-      sendStructuredError(fd, 500, "Internal Server Error", "corrupt", rc,
-                          "database is corrupt");
-      return;
-    case SQLITE_NOTADB:
-      sendStructuredError(fd, 500, "Internal Server Error", "notadb", rc,
-                          "file is not a database");
-      return;
-    case SQLITE_IOERR:
-      sendStructuredError(fd, 500, "Internal Server Error", "io", rc,
-                          "I/O error");
-      return;
-    case SQLITE_TOOBIG:
-      sendStructuredError(fd, 413, "Payload Too Large", "toobig", rc,
-                          "payload too large");
-      return;
-    case SQLITE_AUTH:
-      sendStructuredError(fd, 401, "Unauthorized", "unauthorized", rc,
-                          "unauthorized");
-      return;
-    case SQLITE_NOTFOUND:
-      sendNotFound(fd);
-      return;
-    default:
-      sendStructuredError(fd, 500, "Internal Server Error", "error",
-                          rc ? rc : SQLITE_ERROR, "internal error");
-      return;
+    }
   }
+  sendStructuredError(fd, 500, "Internal Server Error", "error",
+                      rc ? rc : SQLITE_ERROR, "internal error");
 }
 
 static void sendPayloadTooLarge(DoltliteConn *fd){
@@ -565,16 +552,6 @@ static int remoteSrvGrowRespBuf(
   *pp = pTmp;
   *pnAlloc = nNew;
   return SQLITE_OK;
-}
-
-static int headerNameEquals(
-  const char *zName,
-  int nName,
-  const char *zExpected
-){
-  int nExpected = (int)strlen(zExpected);
-  return nName==nExpected
-      && sqlite3_strnicmp(zName, zExpected, nExpected)==0;
 }
 
 static int parseContentLength(
@@ -671,7 +648,7 @@ static int parseRequestHeaders(
     pValue = pColon + 1;
     pValueEnd = pEnd;
 
-    if( headerNameEquals(p, nName, "Content-Length") ){
+    if( doltliteHttpHeaderNameEquals(p, nName, "Content-Length") ){
       int rc;
       if( seenContentLength ){
         if( contentRc==0 ) contentRc = -1;
@@ -680,11 +657,11 @@ static int parseRequestHeaders(
         rc = parseContentLength(pValue, pValueEnd, &contentLength);
         if( rc!=0 ) contentRc = rc;
       }
-    }else if( headerNameEquals(p, nName, "Transfer-Encoding") ){
+    }else if( doltliteHttpHeaderNameEquals(p, nName, "Transfer-Encoding") ){
       /* Chunked request bodies are not implemented. */
       if( contentRc==0 ) contentRc = -1;
     }else if( zAuth && nAuthMax>0
-           && headerNameEquals(p, nName, "Authorization") ){
+           && doltliteHttpHeaderNameEquals(p, nName, "Authorization") ){
       int len;
       if( seenAuthorization ) return -1;
       seenAuthorization = 1;
@@ -2292,6 +2269,7 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
   struct in_addr bindIn;
   int opt = 1;
   int i;
+  int rc = SQLITE_ERROR;
   const char *zBindAddr;
   int hasCert;
   int hasKey;
@@ -2331,55 +2309,34 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
   for(i=0; i<SERVER_WORKERS; i++) pSrv->activeFd[i] = -1;
   if( pthread_mutex_init(&pSrv->mutex, 0)!=0 ) return SQLITE_ERROR;
   pSrv->mutexInit = 1;
-  if( pthread_cond_init(&pSrv->workReady, 0)!=0 ){
-    serverCleanup(pSrv);
-    return SQLITE_ERROR;
-  }
+  if( pthread_cond_init(&pSrv->workReady, 0)!=0 ) goto fail;
   pSrv->condInit = 1;
   pSrv->aPending = sqlite3_malloc(sizeof(PendingConn) * SERVER_PENDING_MAX);
-  if( !pSrv->aPending ){
-    serverCleanup(pSrv);
-    return SQLITE_NOMEM;
-  }
+  if( !pSrv->aPending ){ rc = SQLITE_NOMEM; goto fail; }
   for(i=0; i<SERVER_PENDING_MAX; i++) pSrv->aPending[i].fd = -1;
 
   if( zBindAddr==0 || zBindAddr[0]=='\0' ){
     zBindAddr = "127.0.0.1";
   }
-  if( inet_pton(AF_INET, zBindAddr, &bindIn)!=1 ){
-    serverCleanup(pSrv);
-    return SQLITE_ERROR;
-  }
+  if( inet_pton(AF_INET, zBindAddr, &bindIn)!=1 ) goto fail;
 
   pSrv->zDir = dupStr(o->zDir);
-  if( !pSrv->zDir ){
-    serverCleanup(pSrv);
-    return SQLITE_NOMEM;
-  }
+  if( !pSrv->zDir ){ rc = SQLITE_NOMEM; goto fail; }
 
   if( o->authKeysDir && o->authKeysDir[0] ){
-    if( !o->audience || !o->audience[0] ){
-      serverCleanup(pSrv);
-      return SQLITE_ERROR;
-    }
-    if( doltliteCredsValidateAuthDir(o->authKeysDir)!=0 ){
-      serverCleanup(pSrv);
-      return SQLITE_ERROR;
-    }
+    if( !o->audience || !o->audience[0] ) goto fail;
+    if( doltliteCredsValidateAuthDir(o->authKeysDir)!=0 ) goto fail;
     pSrv->authKeysDir = dupStr(o->authKeysDir);
-    if( !pSrv->authKeysDir ){ serverCleanup(pSrv); return SQLITE_NOMEM; }
+    if( !pSrv->authKeysDir ){ rc = SQLITE_NOMEM; goto fail; }
   }
   if( o->audience && o->audience[0] ){
     pSrv->audience = dupStr(o->audience);
-    if( !pSrv->audience ){ serverCleanup(pSrv); return SQLITE_NOMEM; }
+    if( !pSrv->audience ){ rc = SQLITE_NOMEM; goto fail; }
   }
-  if( hasCert != hasKey ){
-    serverCleanup(pSrv);
-    return SQLITE_ERROR;
-  }
+  if( hasCert != hasKey ) goto fail;
   if( hasCert ){
     pSrv->tls = doltliteTlsServerNew(o->certFile, o->keyFile);
-    if( !pSrv->tls ){ serverCleanup(pSrv); return SQLITE_ERROR; }
+    if( !pSrv->tls ) goto fail;
   }
 
   /* Loopback is 127/8, not just 127.0.0.1. Warn TLS and auth separately;
@@ -2401,9 +2358,9 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
     }
   }
 
-  if( doltliteNetInit()!=0 ){ serverCleanup(pSrv); return SQLITE_ERROR; }
+  if( doltliteNetInit()!=0 ) goto fail;
   pSrv->listenFd = (int)socket(AF_INET, SOCK_STREAM, 0);
-  if( pSrv->listenFd < 0 ){ serverCleanup(pSrv); return SQLITE_ERROR; }
+  if( pSrv->listenFd < 0 ) goto fail;
 
   setsockopt(pSrv->listenFd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
@@ -2412,18 +2369,9 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
   addr.sin_addr = bindIn;
   addr.sin_port = htons((u16)o->port);
 
-  if( bind(pSrv->listenFd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ){
-    serverCleanup(pSrv);
-    return SQLITE_ERROR;
-  }
-  if( listen(pSrv->listenFd, SERVER_LISTEN_BACKLOG) < 0 ){
-    serverCleanup(pSrv);
-    return SQLITE_ERROR;
-  }
-  if( doltliteSocketSetBlocking(pSrv->listenFd, 0)!=0 ){
-    serverCleanup(pSrv);
-    return SQLITE_ERROR;
-  }
+  if( bind(pSrv->listenFd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ) goto fail;
+  if( listen(pSrv->listenFd, SERVER_LISTEN_BACKLOG) < 0 ) goto fail;
+  if( doltliteSocketSetBlocking(pSrv->listenFd, 0)!=0 ) goto fail;
 
   addrLen = sizeof(addr);
   if( getsockname(pSrv->listenFd, (struct sockaddr*)&addr, &addrLen)==0 ){
@@ -2433,11 +2381,12 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
   }
 
   pSrv->running = 1;
-  if( serverStartWorkers(pSrv)!=SQLITE_OK ){
-    serverCleanup(pSrv);
-    return SQLITE_ERROR;
-  }
+  if( serverStartWorkers(pSrv)!=SQLITE_OK ) goto fail;
   return SQLITE_OK;
+
+fail:
+  serverCleanup(pSrv);
+  return rc;
 }
 
 static int serverHeaderBudget(const DoltliteServer *pSrv){
@@ -2502,17 +2451,6 @@ static int pendingAppendBody(DoltliteServer *pSrv, PendingConn *p,
   if( nData>0 ) memcpy(p->pBody+p->nBody, aData, (size_t)nData);
   p->nBody += nData;
   return SQLITE_OK;
-}
-
-static int pendingHeaderEnd(const char *aBuf, int nBuf){
-  int i;
-  for(i=0; i+3<nBuf; i++){
-    if( aBuf[i]=='\r' && aBuf[i+1]=='\n'
-     && aBuf[i+2]=='\r' && aBuf[i+3]=='\n' ){
-      return i + 4;
-    }
-  }
-  return 0;
 }
 
 static int enqueueJob(
@@ -2635,7 +2573,7 @@ static int pendingIngest(DoltliteServer *pSrv, PendingConn *p){
       return 1;
     }
     p->nBuf += n;
-    nHeader = pendingHeaderEnd(p->aBuf, p->nBuf);
+    nHeader = doltliteHttpFindHeaderEnd(p->aBuf, p->nBuf);
     if( nHeader ){
       int nCopy;
       p->nHeader = nHeader;
@@ -2814,6 +2752,14 @@ static void serverCleanup(DoltliteServer *pSrv){
   }
 }
 
+static void serverStopAndFree(DoltliteServer *pSrv, int bJoinThread, int bFree){
+  serverRequestStop(pSrv);
+  if( bJoinThread ) pthread_join(pSrv->thread, 0);
+  serverJoinWorkers(pSrv);
+  serverCleanup(pSrv);
+  if( bFree ) sqlite3_free(pSrv);
+}
+
 int doltliteRemoteSrvInitForTest(
   const DoltliteServeOpts *o,
   int *pMutexInit,
@@ -2826,10 +2772,10 @@ int doltliteRemoteSrvInitForTest(
   *pMutexInit = server.mutexInit;
   *pCondInit = server.condInit;
   if( rc==SQLITE_OK ){
-    serverRequestStop(&server);
-    serverJoinWorkers(&server);
+    serverStopAndFree(&server, 0, 0);
+  }else{
+    serverCleanup(&server);
   }
-  serverCleanup(&server);
   return rc;
 }
 
@@ -2853,10 +2799,10 @@ int doltliteRemoteSrvListenNonBlockForTest(
   rc = serverInit(&server, o);
   if( rc==SQLITE_OK ){
     *pNonBlock = doltliteSocketIsNonBlocking(server.listenFd);
-    serverRequestStop(&server);
-    serverJoinWorkers(&server);
+    serverStopAndFree(&server, 0, 0);
+  }else{
+    serverCleanup(&server);
   }
-  serverCleanup(&server);
   return rc;
 }
 
@@ -2868,9 +2814,7 @@ int doltliteServeOpts(const DoltliteServeOpts *o){
   if( rc!=SQLITE_OK ) return rc;
 
   serverLoop(&server);
-  serverRequestStop(&server);
-  serverJoinWorkers(&server);
-  serverCleanup(&server);
+  serverStopAndFree(&server, 0, 0);
   return SQLITE_OK;
 }
 
@@ -2909,19 +2853,13 @@ DoltliteServer *doltliteServeAsyncHooks(
     pSrv->preReceiveTimeoutMs = pHooks->preReceiveTimeoutMs>0
         ? pHooks->preReceiveTimeoutMs : SERVER_HOOK_TIMEOUT_MS;
     if( !pSrv->zPreReceive ){
-      serverRequestStop(pSrv);
-      serverJoinWorkers(pSrv);
-      serverCleanup(pSrv);
-      sqlite3_free(pSrv);
+      serverStopAndFree(pSrv, 0, 1);
       return 0;
     }
   }
 
   if( pthread_create(&pSrv->thread, 0, serverThreadEntry, pSrv)!=0 ){
-    serverRequestStop(pSrv);
-    serverJoinWorkers(pSrv);
-    serverCleanup(pSrv);
-    sqlite3_free(pSrv);
+    serverStopAndFree(pSrv, 0, 1);
     return 0;
   }
 
@@ -2944,11 +2882,7 @@ DoltliteServer *doltliteServeAsync(const char *zDir, int port,
 
 void doltliteServerStop(DoltliteServer *pServer){
   if( !pServer ) return;
-  serverRequestStop(pServer);
-  pthread_join(pServer->thread, 0);
-  serverJoinWorkers(pServer);
-  serverCleanup(pServer);
-  sqlite3_free(pServer);
+  serverStopAndFree(pServer, 1, 1);
 }
 
 int doltliteServerPort(DoltliteServer *pServer){

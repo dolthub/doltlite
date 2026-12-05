@@ -31,8 +31,7 @@ src/doltlite_rebase.c:rebaseClaimActiveEnd
 src/doltlite_rebase.c:rebaseUnclaimActiveEnd
 
 # Clone installs unscoped by design.
-src/doltlite_remote.c:doltliteClone
-src/doltlite_remote.c:doltliteCloneLazy
+src/doltlite_remote.c:remoteCloneImpl
 src/doltlite_remote.c:remotePrepareCloneRefs
 src/doltlite_remote_sql.c:doltCloneFunc
 src/doltlite_remote_sql.c:remoteSqlUndoInstalledClone
@@ -43,8 +42,7 @@ src/doltlite_chunk_source.c:csInstallRefsKeepingRemotes
 src/doltlite_remote.c:installFetchedRefs
 src/doltlite_remote.c:doltliteInstallPushedRefsBlob
 src/doltlite_remote.c:doltlitePushAs
-src/doltlite_remote.c:doltlitePushTag
-src/doltlite_remote.c:doltliteDeleteRemoteTag
+src/doltlite_remote.c:remoteUpdateTag
 src/doltlite_remotesrv.c:remoteSrvPersistRefs
 src/doltlite_remotesrv.c:doltliteRemoteSrvApplyRefsForTest
 

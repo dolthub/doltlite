@@ -410,6 +410,7 @@ static int remoteSqlResetSessionToCommit(
   sqlite3 *db,
   const char *zBranch,
   const ProllyHash *pCommitHash,
+  int bHardReset,
   ProllyHash *pOutCatHash
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
@@ -425,7 +426,8 @@ static int remoteSqlResetSessionToCommit(
     rc = doltliteSetSessionBranch(db, zBranch);
     if( rc!=SQLITE_OK ) return rc;
   }
-  rc = doltliteHardReset(db, &catHash);
+  rc = bHardReset ? doltliteHardReset(db, &catHash)
+                  : doltliteSwitchCatalog(db, &catHash);
   if( rc==SQLITE_OK ){
     doltliteSetSessionHead(db, pCommitHash);
     rc = doltliteSetSessionStaged(db, &catHash);
@@ -756,6 +758,34 @@ static int remoteSqlIsSelfFileUrl(
                                     zUrl + 7, pbSame);
 }
 
+static int remoteSqlCopyNamedRefs(
+  const void *aBase,
+  int nItems,
+  int stride,
+  char ***pazNames,
+  int *pnNames
+){
+  char **azNames = 0;
+  int i;
+  *pazNames = 0;
+  *pnNames = 0;
+  if( nItems<=0 ) return SQLITE_OK;
+  azNames = sqlite3_malloc64((sqlite3_uint64)nItems * sizeof(char*));
+  if( !azNames ) return SQLITE_NOMEM;
+  memset(azNames, 0, (size_t)nItems * sizeof(char*));
+  for(i=0; i<nItems; i++){
+    const char *zName = *(const char *const*)((const char*)aBase + (size_t)i * stride);
+    azNames[i] = sqlite3_mprintf("%s", zName);
+    if( !azNames[i] ){
+      doltliteFreeStringArray(azNames, nItems);
+      return SQLITE_NOMEM;
+    }
+  }
+  *pazNames = azNames;
+  *pnNames = nItems;
+  return SQLITE_OK;
+}
+
 static int pushResolveSrcCommit(
   sqlite3 *db,
   ChunkStore *cs,
@@ -870,24 +900,21 @@ static int doltPushParsedFunc(
 
   rc = remoteSqlRefreshLocal(db, cs);
   if( rc!=SQLITE_OK ){
-    sqlite3_free(zSrc);
-    sqlite3_free(zDelete);
     (void)doltliteVcSealSavepointError(db);
     remoteSqlResultError(ctx, rc, 0);
-    return rc;
+    goto push_cleanup;
   }
 
   if( zSrc ){
     rc = pushResolveSrcCommit(db, cs, zSrc, &srcCommit);
     if( rc==SQLITE_NOMEM ){
-      sqlite3_free(zSrc);
       sqlite3_result_error_nomem(ctx);
-      return SQLITE_NOMEM;
+      goto push_cleanup;
     }
     if( rc!=SQLITE_OK ){
-      sqlite3_free(zSrc);
       doltliteVcResultError(ctx, db, "push failed: branch or tag not found");
-      return SQLITE_NOTFOUND;
+      rc = SQLITE_NOTFOUND;
+      goto push_cleanup;
     }
   }
 
@@ -895,26 +922,22 @@ static int doltPushParsedFunc(
     int bSameFile = 0;
     rc = remoteSqlIsSelfFileUrl(db, cs, zUrl, &bSameFile);
     if( rc!=SQLITE_OK ){
-      sqlite3_free(zSrc);
-      sqlite3_free(zDelete);
       (void)doltliteVcSealSavepointError(db);
       remoteSqlResultError(ctx, rc, 0);
-      return rc;
+      goto push_cleanup;
     }
     if( bSameFile ){
-      sqlite3_free(zSrc);
-      sqlite3_free(zDelete);
       doltliteVcResultError(ctx, db,
           "cannot push to remote pointing to the same database");
-      return SQLITE_ERROR;
+      rc = SQLITE_ERROR;
+      goto push_cleanup;
     }
   }
 
   rc = remoteSqlOpenNamedRemote(db, cs, zRemoteName, 1, &zUrl, &pRemote);
   if( remoteSqlReportOpenError(ctx, db, rc, 0) ){
-    sqlite3_free(zSrc);
-    sqlite3_free(zDelete);
-    return rc ? rc : SQLITE_ERROR;
+    if( !rc ) rc = SQLITE_ERROR;
+    goto push_cleanup;
   }
 
   if( bTagDelete ){
@@ -926,22 +949,7 @@ static int doltPushParsedFunc(
     int bStale = 0;
     int i;
     refsTableGetTags(&cs->refs, &nTag, &aTag);
-    rc = SQLITE_OK;
-    if( nTag>0 ){
-      azTag = sqlite3_malloc64((sqlite3_uint64)nTag * sizeof(char*));
-      if( !azTag ){
-        rc = SQLITE_NOMEM;
-      }else{
-        memset(azTag, 0, (size_t)nTag * sizeof(char*));
-        for(i=0; i<nTag; i++){
-          azTag[i] = sqlite3_mprintf("%s", aTag[i].zName);
-          if( !azTag[i] ){
-            rc = SQLITE_NOMEM;
-            break;
-          }
-        }
-      }
-    }
+    rc = remoteSqlCopyNamedRefs(aTag, nTag, (int)sizeof(TagRef), &azTag, &nTag);
     for(i=0; i<nTag && rc==SQLITE_OK; i++){
       rc = doltlitePushTag(cs, pRemote, azTag[i], bLease);
       if( bLease && rc==SQLITE_MISMATCH ){
@@ -951,27 +959,11 @@ static int doltPushParsedFunc(
     }
     doltliteFreeStringArray(azTag, nTag);
     if( rc==SQLITE_OK && bStale ) rc = SQLITE_MISMATCH;
-  }else if( zSrc ){
+  }else if( zSrc
+         || (!bTagRef
+             && (zRef[0]==':' || chunkStoreFindBranch(cs, zRef, 0)==SQLITE_OK)) ){
     mutation.zRemote = zRemoteName;
-    mutation.bDelete = 0;
-    mutation.zBranch = zRef;
-    bBranch = 1;
-    rc = pushAcquireLocal(db, cs);
-    if( rc!=SQLITE_OK ){
-      bPrecondition = 1;
-    }else{
-      bLocalLock = 1;
-      doltliteNoteSessionMissedDiskTip(db);
-      rc = pushResolveSrcCommit(db, cs, zSrc, &srcCommit);
-      if( rc==SQLITE_OK ){
-        memcpy(&mutation.commit, &srcCommit, sizeof(mutation.commit));
-        rc = pushBranch(cs, pRemote, &mutation, zRef, bForce, bLease);
-      }
-    }
-  }else if( !bTagRef
-         && (zRef[0]==':' || chunkStoreFindBranch(cs, zRef, 0)==SQLITE_OK) ){
-    mutation.zRemote = zRemoteName;
-    mutation.bDelete = zRef[0]==':';
+    mutation.bDelete = !zSrc && zRef[0]==':';
     mutation.zBranch = zRef + mutation.bDelete;
     bBranch = 1;
     rc = pushAcquireLocal(db, cs);
@@ -980,7 +972,9 @@ static int doltPushParsedFunc(
     }else{
       bLocalLock = 1;
       doltliteNoteSessionMissedDiskTip(db);
-      if( !mutation.bDelete ){
+      if( zSrc ){
+        rc = pushResolveSrcCommit(db, cs, zSrc, &mutation.commit);
+      }else if( !mutation.bDelete ){
         rc = chunkStoreFindBranch(cs, zRef, &mutation.commit);
       }
       if( rc==SQLITE_OK ){
@@ -994,11 +988,10 @@ static int doltPushParsedFunc(
   }
   if( bPrecondition ){
     pRemote->xClose(pRemote);
-    sqlite3_free(zSrc);
-    sqlite3_free(zDelete);
+    pRemote = 0;
     (void)doltliteVcSealSavepointError(db);
     remoteSqlResultError(ctx, rc, 0);
-    return rc;
+    goto push_cleanup;
   }
   if( bBranch && mutation.bDelete && rc==SQLITE_NOTFOUND
    && ((bLease && zDelete)
@@ -1036,20 +1029,23 @@ static int doltPushParsedFunc(
     }else{
       zOwned = zMsg && !bRejected ? sqlite3_mprintf("%s", zMsg) : 0;
     }
-    if( bLocalLock ) chunkStoreUnlock(cs);
+    if( bLocalLock ){
+      chunkStoreUnlock(cs);
+      bLocalLock = 0;
+    }
     pRemote->xClose(pRemote);
-    sqlite3_free(zSrc);
-    sqlite3_free(zDelete);
+    pRemote = 0;
     if( bRejected ){
       *pbRejected = 1;
-      return rc;
+      goto push_cleanup;
     }
     (void)doltliteVcSealSavepointError(db);
     remoteSqlResultError(ctx, bStale ? SQLITE_CONSTRAINT : rc, zOwned);
     sqlite3_free(zOwned);
-    return rc;
+    goto push_cleanup;
   }
   pRemote->xClose(pRemote);
+  pRemote = 0;
   if( bBranch ){
     rc = doltliteMutateRefs(db, mutatePushTracking, &mutation);
     /* The remote already moved. A missing tracking row on delete, or a
@@ -1059,15 +1055,21 @@ static int doltPushParsedFunc(
       rc = SQLITE_OK;
     }
   }
-  sqlite3_free(zSrc);
-  sqlite3_free(zDelete);
-  if( bLocalLock ) chunkStoreUnlock(cs);
+  if( bLocalLock ){
+    chunkStoreUnlock(cs);
+    bLocalLock = 0;
+  }
   if( rc!=SQLITE_OK ){
     (void)doltliteVcSealSavepointError(db);
     remoteSqlResultError(ctx, rc, 0);
-    return rc;
   }
-  return SQLITE_OK;
+
+push_cleanup:
+  if( bLocalLock ) chunkStoreUnlock(cs);
+  if( pRemote ) pRemote->xClose(pRemote);
+  sqlite3_free(zSrc);
+  sqlite3_free(zDelete);
+  return rc;
 }
 
 static int pushRefList(
@@ -1132,7 +1134,6 @@ static int pushEveryLocalBranch(
   const BranchRef *aBr = 0;
   char **azBranch = 0;
   int nBr = 0;
-  int i;
   int rc = SQLITE_OK;
 
   if( !cs ){
@@ -1150,19 +1151,11 @@ static int pushEveryLocalBranch(
     doltliteVcResultError(ctx, db, "push failed: branch or tag not found");
     return SQLITE_NOTFOUND;
   }
-  azBranch = sqlite3_malloc(nBr * (int)sizeof(char*));
-  if( !azBranch ){
+  rc = remoteSqlCopyNamedRefs(aBr, nBr, (int)sizeof(BranchRef),
+                              &azBranch, &nBr);
+  if( rc==SQLITE_NOMEM ){
     sqlite3_result_error_nomem(ctx);
     return SQLITE_NOMEM;
-  }
-  memset(azBranch, 0, nBr * sizeof(char*));
-  for(i=0; i<nBr; i++){
-    azBranch[i] = sqlite3_mprintf("%s", aBr[i].zName);
-    if( !azBranch[i] ){
-      doltliteFreeStringArray(azBranch, nBr);
-      sqlite3_result_error_nomem(ctx);
-      return SQLITE_NOMEM;
-    }
   }
   rc = pushRefList(ctx, db, cs, zRemoteName,
                    (const char**)azBranch, nBr, bForce, bLease);
@@ -1259,9 +1252,8 @@ static int parseRemoteBranchNames(
   int nRefsData = 0;
   int rc;
   ChunkStore refsView;
-  char **azNames = 0;
-  int nNames = 0;
-  int i;
+  int nBr = 0;
+  const BranchRef *aBr = 0;
 
   *pazNames = 0;
   *pnNames = 0;
@@ -1280,36 +1272,56 @@ static int parseRemoteBranchNames(
     chunkStoreClose(&refsView);
     return rc;
   }
-  {
-    int nBr;
-    const BranchRef *aBr;
-    refsTableGetBranches(&refsView.refs, &nBr, &aBr);
-    if( nBr > nRefsData / 44 ){
-      chunkStoreClose(&refsView);
-      return SQLITE_CORRUPT;
-    }
-    if( nBr>0 ){
-      azNames = sqlite3_malloc(nBr * sizeof(char*));
-      if( !azNames ){
-        chunkStoreClose(&refsView);
-        return SQLITE_NOMEM;
-      }
-      memset(azNames, 0, nBr * sizeof(char*));
-      for(i=0; i<nBr; i++){
-        azNames[nNames] = sqlite3_mprintf("%s", aBr[i].zName);
-        if( !azNames[nNames] ){
-          doltliteFreeStringArray(azNames, nNames);
-          chunkStoreClose(&refsView);
-          return SQLITE_NOMEM;
-        }
-        nNames++;
-      }
-    }
+  refsTableGetBranches(&refsView.refs, &nBr, &aBr);
+  if( nBr > nRefsData / 44 ){
+    chunkStoreClose(&refsView);
+    return SQLITE_CORRUPT;
   }
+  rc = remoteSqlCopyNamedRefs(aBr, nBr, (int)sizeof(BranchRef),
+                              pazNames, pnNames);
   chunkStoreClose(&refsView);
-  *pazNames = azNames;
-  *pnNames = nNames;
-  return SQLITE_OK;
+  return rc;
+}
+
+static int fetchSpecNamePresent(char **azNames, int nNames, const char *zBranch){
+  int k;
+  if( !zBranch || zBranch[0]==0 ) return 0;
+  for(k=0; k<nNames; k++){
+    if( azNames[k] && strcmp(azNames[k], zBranch)==0 ) return 1;
+  }
+  return 0;
+}
+
+/* Read remote branch names; on error closes *ppRemote (setting it to NULL)
+** and reports the error (restoring pSaved if non-NULL). */
+static int remoteSqlReadRemoteBranches(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  DoltliteRemote **ppRemote,
+  DoltliteTxnState *pSaved,
+  char ***pazNames,
+  int *pnNames
+){
+  DoltliteRemote *pRemote = *ppRemote;
+  int rc = parseRemoteBranchNames(pRemote, pazNames, pnNames);
+  if( rc!=SQLITE_OK ){
+    const char *zMsg = remoteSqlRemoteMsg(pRemote, rc);
+    char *zOwned = zMsg ? sqlite3_mprintf("%s", zMsg) : 0;
+    const char *zErr = zOwned ? zOwned
+        : (rc==SQLITE_CORRUPT || rc==SQLITE_NOTFOUND
+           ? "failed to read remote refs" : 0);
+    pRemote->xClose(pRemote);
+    *ppRemote = 0;
+    if( pSaved ){
+      remoteSqlRestoreAndReport(ctx, db, cs, pSaved, rc, zErr);
+    }else{
+      (void)doltliteVcSealSavepointError(db);
+      remoteSqlResultError(ctx, rc, zErr);
+    }
+    sqlite3_free(zOwned);
+  }
+  return rc;
 }
 
 typedef struct PruneTrackingCtx PruneTrackingCtx;
@@ -1326,19 +1338,42 @@ static int mutatePruneTracking(sqlite3 *db, ChunkStore *cs, void *pArg){
   (void)db;
   for(;;){
     const TrackingBranch *aTrk = 0;
-    int nTrk = 0, i, j;
+    int nTrk = 0, i;
     refsTableGetTracking(&cs->refs, &nTrk, &aTrk);
     for(i=0; i<nTrk; i++){
       if( strcmp(aTrk[i].zRemote, p->zRemote)!=0 ) continue;
-      for(j=0; j<p->nKeep; j++){
-        if( p->azKeep[j] && strcmp(aTrk[i].zBranch, p->azKeep[j])==0 ) break;
-      }
-      if( j>=p->nKeep ) break;
+      if( !fetchSpecNamePresent(p->azKeep, p->nKeep, aTrk[i].zBranch) ) break;
     }
     if( i>=nTrk ) return rc;
     rc = chunkStoreDeleteTracking(cs, p->zRemote, aTrk[i].zBranch);
     if( rc!=SQLITE_OK ) return rc;
   }
+}
+
+static int remoteSqlPruneTracking(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zRemoteName,
+  char **azKeep,
+  int nKeep,
+  DoltliteTxnState *pSaved
+){
+  PruneTrackingCtx prune;
+  int rc;
+  prune.zRemote = zRemoteName;
+  prune.azKeep = azKeep;
+  prune.nKeep = nKeep;
+  rc = doltliteMutateRefs(db, mutatePruneTracking, &prune);
+  if( rc!=SQLITE_OK ){
+    if( pSaved ){
+      remoteSqlRestoreAndReport(ctx, db, cs, pSaved, rc, 0);
+    }else{
+      (void)doltliteVcSealSavepointError(db);
+      remoteSqlResultError(ctx, rc, 0);
+    }
+  }
+  return rc;
 }
 
 /* One fetch of zBranch into zRemoteName/zTrack over pOpen, or over a fresh
@@ -1546,15 +1581,6 @@ static int fetchSpecParseColon(
   return SQLITE_OK;
 }
 
-static int fetchSpecNamePresent(char **azNames, int nNames, const char *zBranch){
-  int k;
-  if( !zBranch || zBranch[0]==0 ) return 0;
-  for(k=0; k<nNames; k++){
-    if( strcmp(azNames[k], zBranch)==0 ) return 1;
-  }
-  return 0;
-}
-
 /* zFmt takes one %s, the spec or the source branch name. */
 static int fetchSpecResultInvalid(
   sqlite3_context *ctx,
@@ -1592,6 +1618,36 @@ static int remoteSqlCopyDefaultName(ChunkStore *cs, char **pzName){
   if( !z ) z = "origin";
   *pzName = sqlite3_mprintf("%s", z);
   return *pzName ? SQLITE_OK : SQLITE_NOMEM;
+}
+
+static int remoteSqlRefreshAndResolveRemote(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zExplicitRemote,
+  const char **pzRemote,
+  char **pzOwned
+){
+  int rc;
+  *pzRemote = 0;
+  *pzOwned = 0;
+  rc = remoteSqlRefreshLocal(db, cs);
+  if( rc!=SQLITE_OK ){
+    (void)doltliteVcSealSavepointError(db);
+    remoteSqlResultError(ctx, rc, 0);
+    return rc;
+  }
+  if( zExplicitRemote ){
+    *pzRemote = zExplicitRemote;
+    return SQLITE_OK;
+  }
+  rc = remoteSqlCopyDefaultName(cs, pzOwned);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_nomem(ctx);
+    return rc;
+  }
+  *pzRemote = *pzOwned;
+  return SQLITE_OK;
 }
 
 typedef struct FetchPlanItem FetchPlanItem;
@@ -1675,23 +1731,11 @@ static void doltFetchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
         "--prune option cannot be provided with a ref spec");
     return;
   }
-  rc = remoteSqlRefreshLocal(db, cs);
-  if( rc!=SQLITE_OK ){
+  if( remoteSqlRefreshAndResolveRemote(
+        ctx, db, cs, args.nPositional>0 ? args.azPositional[0] : 0,
+        &zRemoteName, &zRemoteOwned)!=SQLITE_OK ){
     doltliteCmdArgsClear(&args);
-    (void)doltliteVcSealSavepointError(db);
-    remoteSqlResultError(ctx, rc, 0);
     return;
-  }
-  if( args.nPositional>0 ){
-    zRemoteName = args.azPositional[0];
-  }else{
-    rc = remoteSqlCopyDefaultName(cs, &zRemoteOwned);
-    if( rc!=SQLITE_OK ){
-      doltliteCmdArgsClear(&args);
-      sqlite3_result_error_nomem(ctx);
-      return;
-    }
-    zRemoteName = zRemoteOwned;
   }
 
   rc = remoteSqlOpenNamedRemote(db, cs, zRemoteName, 0, &zUrl, &pRemote);
@@ -1701,18 +1745,10 @@ static void doltFetchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     return;
   }
   /* Explicit refspecs are matched against this list before any fetch. */
-  rc = parseRemoteBranchNames(pRemote, &azNames, &nNames);
-  if( rc!=SQLITE_OK ){
-    const char *zMsg = remoteSqlRemoteMsg(pRemote, rc);
-    char *zOwned = zMsg ? sqlite3_mprintf("%s", zMsg) : 0;
-    pRemote->xClose(pRemote);
+  if( remoteSqlReadRemoteBranches(ctx, db, cs, &pRemote, 0,
+                                  &azNames, &nNames)!=SQLITE_OK ){
     sqlite3_free(zRemoteOwned);
     doltliteCmdArgsClear(&args);
-    (void)doltliteVcSealSavepointError(db);
-    remoteSqlResultError(ctx, rc, zOwned ? zOwned
-        : (rc==SQLITE_CORRUPT || rc==SQLITE_NOTFOUND
-           ? "failed to read remote refs" : 0));
-    sqlite3_free(zOwned);
     return;
   }
 
@@ -1818,15 +1854,7 @@ static void doltFetchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }
 
   if( rc==SQLITE_OK && bPrune ){
-    PruneTrackingCtx prune;
-    prune.zRemote = zRemoteName;
-    prune.azKeep = azNames;
-    prune.nKeep = nNames;
-    rc = doltliteMutateRefs(db, mutatePruneTracking, &prune);
-    if( rc!=SQLITE_OK ){
-      (void)doltliteVcSealSavepointError(db);
-      remoteSqlResultError(ctx, rc, 0);
-    }
+    rc = remoteSqlPruneTracking(ctx, db, cs, zRemoteName, azNames, nNames, 0);
   }
   if( rc==SQLITE_OK ){
     rc = doltliteVcSealAutocommitSavepoint(db);
@@ -2126,16 +2154,8 @@ static void doltPullParsed(
   ** --prune needs the remote's branch list either way, and unlike fetch
   ** it is allowed together with a branch. */
   if( bFetchAll || bPrune ){
-    rc = parseRemoteBranchNames(pRemote, &azKeep, &nKeep);
-    if( rc!=SQLITE_OK ){
-      const char *zMsg = remoteSqlRemoteMsg(pRemote, rc);
-      char *zOwned = zMsg ? sqlite3_mprintf("%s", zMsg) : 0;
-      pRemote->xClose(pRemote);
-      remoteSqlRestoreAndReport(ctx, db, cs, &savedState, rc,
-          zOwned ? zOwned
-          : (rc==SQLITE_CORRUPT || rc==SQLITE_NOTFOUND
-             ? "failed to read remote refs" : 0));
-      sqlite3_free(zOwned);
+    if( remoteSqlReadRemoteBranches(ctx, db, cs, &pRemote, &savedState,
+                                    &azKeep, &nKeep)!=SQLITE_OK ){
       return;
     }
   }
@@ -2176,53 +2196,38 @@ static void doltPullParsed(
     }
     sqlite3_free(zUrlOwned);
   }else{
+    char *zFetchErr = 0;
     int missingBranch = 0;
-    rc = doltliteFetchInto(cs, pRemote, zRemoteName, zRemoteBranch,
-                            zRemoteBranch, &missingBranch);
+    rc = remoteSqlFetchBranch(db, cs, pRemote, zUrl, zRemoteName,
+                              zRemoteBranch, zRemoteBranch,
+                              &missingBranch, &zFetchErr);
+    pRemote->xClose(pRemote);
+    pRemote = 0;
     if( rc!=SQLITE_OK ){
-      /* The message lives in the remote; copy it before closing. */
-      const char *zMsg = remoteSqlFetchMsg(pRemote, rc);
-      char *zOwned = zMsg ? sqlite3_mprintf("%s", zMsg) : 0;
-      pRemote->xClose(pRemote);
       doltliteFreeStringArray(azKeep, nKeep);
       remoteSqlRestoreAndReport(ctx, db, cs, &savedState, rc,
-        missingBranch ? "fetch failed: branch not found on remote"
-                      : zOwned ? zOwned : "fetch failed");
-      sqlite3_free(zOwned);
+          zFetchErr ? zFetchErr : "fetch failed");
+      sqlite3_free(zFetchErr);
       return;
     }
-    pRemote->xClose(pRemote);
   }
   if( rc==SQLITE_OK && bPrune ){
-    PruneTrackingCtx prune;
-    prune.zRemote = zRemoteName;
-    prune.azKeep = azKeep;
-    prune.nKeep = nKeep;
-    rc = doltliteMutateRefs(db, mutatePruneTracking, &prune);
+    rc = remoteSqlPruneTracking(ctx, db, cs, zRemoteName, azKeep, nKeep,
+                                &savedState);
     if( rc!=SQLITE_OK ){
       doltliteFreeStringArray(azKeep, nKeep);
-      remoteSqlRestoreAndReport(ctx, db, cs, &savedState, rc, 0);
       return;
     }
   }
   /* Fetch-all only visits branches the remote still lists. The branch
   ** this pull would merge can be gone, and its old tracking ref must
   ** not be fast-forwarded into the session. */
-  if( rc==SQLITE_OK && bFetchAll ){
-    int i;
-    int foundUpstream = 0;
-    for(i=0; i<nKeep; i++){
-      if( azKeep[i] && strcmp(azKeep[i], zRemoteBranch)==0 ){
-        foundUpstream = 1;
-        break;
-      }
-    }
-    if( !foundUpstream ){
-      doltliteFreeStringArray(azKeep, nKeep);
-      remoteSqlRestoreAndReport(ctx, db, cs, &savedState, SQLITE_NOTFOUND,
-          "fetch failed: branch not found on remote");
-      return;
-    }
+  if( rc==SQLITE_OK && bFetchAll
+   && !fetchSpecNamePresent(azKeep, nKeep, zRemoteBranch) ){
+    doltliteFreeStringArray(azKeep, nKeep);
+    remoteSqlRestoreAndReport(ctx, db, cs, &savedState, SQLITE_NOTFOUND,
+        "fetch failed: branch not found on remote");
+    return;
   }
   doltliteFreeStringArray(azKeep, nKeep);
   azKeep = 0;
@@ -2295,28 +2300,23 @@ static void doltPullFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     doltliteVcResultError(ctx, db, "cannot pull in detached head");
     return;
   }
-  rc = remoteSqlRefreshLocal(db, doltliteGetChunkStore(db));
-  if( rc!=SQLITE_OK ){
+  if( remoteSqlRefreshAndResolveRemote(
+        ctx, db, doltliteGetChunkStore(db),
+        args.nPositional>0 ? args.azPositional[0] : 0,
+        &zRemote, &zRemoteOwned)!=SQLITE_OK ){
     doltliteCmdArgsClear(&args);
-    (void)doltliteVcSealSavepointError(db);
-    remoteSqlResultError(ctx, rc, 0);
     return;
-  }
-  if( args.nPositional>0 ){
-    zRemote = args.azPositional[0];
-  }else{
-    rc = remoteSqlCopyDefaultName(doltliteGetChunkStore(db), &zRemoteOwned);
-    if( rc!=SQLITE_OK ){
-      doltliteCmdArgsClear(&args);
-      sqlite3_result_error_nomem(ctx);
-      return;
-    }
-    zRemote = zRemoteOwned;
   }
   doltPullParsed(ctx, zRemote, zBranch, bFfOnly, bNoFf, bSquash,
                  args.nPositional<=1, bPrune);
   sqlite3_free(zRemoteOwned);
   doltliteCmdArgsClear(&args);
+}
+
+static const char *remoteSqlCloneOccupiedMsg(int occupied){
+  return occupied==2
+    ? "database has uncommitted changes — clone into a fresh database"
+    : "database is not empty — clone into a fresh database";
 }
 
 static int clonePruneOtherBranches(ChunkStore *cs, const char *zKeepBranch){
@@ -2447,9 +2447,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   occupied = doltliteCloneTargetOccupied(cs);
   if( occupied ){
     sqlite3_free(zRemoteOwned);
-    doltliteVcResultError(ctx, db, occupied==2
-      ? "database has uncommitted changes — clone into a fresh database"
-      : "database is not empty — clone into a fresh database");
+    doltliteVcResultError(ctx, db, remoteSqlCloneOccupiedMsg(occupied));
     return;
   }
 
@@ -2486,11 +2484,9 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   /* Refuse a missing --branch before the clone installs anything. */
   if( zBranchOpt ){
     char **azNames = 0;
-    int nNames = 0, found = 0, k;
+    int nNames = 0, found = 0;
     rc = parseRemoteBranchNames(pRemote, &azNames, &nNames);
-    for(k=0; rc==SQLITE_OK && k<nNames; k++){
-      if( strcmp(azNames[k], zBranchOpt)==0 ) found = 1;
-    }
+    if( rc==SQLITE_OK ) found = fetchSpecNamePresent(azNames, nNames, zBranchOpt);
     doltliteFreeStringArray(azNames, nNames);
     if( rc!=SQLITE_OK || !found ){
       pRemote->xClose(pRemote);
@@ -2532,11 +2528,8 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   if( rc!=SQLITE_OK ){
     const char *zMsg = remoteSqlCloneMsg(pRemote, rc);
     char *zOwned = 0;
-    if( occupied==1 ){
-      zMsg = "database is not empty — clone into a fresh database";
-      rc = SQLITE_ERROR;
-    }else if( occupied==2 ){
-      zMsg = "database has uncommitted changes — clone into a fresh database";
+    if( occupied ){
+      zMsg = remoteSqlCloneOccupiedMsg(occupied);
       rc = SQLITE_ERROR;
     }else if( branchMissing ){
       zMsg = zBranchOpt ? "branch not found on remote"
@@ -2569,13 +2562,13 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     Btree *pBtree = sqlite3DbNameToBtree(db, 0);
     char *zPreparedBranch = 0;
     u8 savedDeferredOpen = 0;
+    int bSavedDeferred = 0;
     if( !pBtree || !sqlite3BtreeIsDoltliteFormat(pBtree) ){
-      if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
-      remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, SQLITE_ERROR,
-                                    "failed to initialize lazy clone");
-      return;
+      rc = SQLITE_ERROR;
+      goto lazy_fail;
     }
     savedDeferredOpen = pBtree->bDeferredOpen;
+    bSavedDeferred = 1;
     pBtree->bDeferredOpen = 1;
     if( zRevision ){
       rc = remoteSqlSelectLazyRevision(db, pBtree, cs, zRevision);
@@ -2597,13 +2590,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
         rc = doltliteRemotePersistRefs(cs);
       }
     }
-    if( rc!=SQLITE_OK ){
-      pBtree->bDeferredOpen = savedDeferredOpen;
-      if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
-      remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
-                                    "failed to initialize lazy clone");
-      return;
-    }
+    if( rc!=SQLITE_OK ) goto lazy_fail;
     if( pBtree->bDeferredOpen
      && (pBtree->inTrans!=TRANS_NONE || pBtree->inTransaction!=TRANS_NONE) ){
       /* Already inside an active transaction/savepoint: leaving bDeferredOpen=1
@@ -2617,13 +2604,8 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
       if( zBr ) rc = chunkStoreFindBranch(cs, zBr, &lazyCommit);
       if( rc==SQLITE_OK && zBr && !prollyHashIsEmpty(&lazyCommit) ){
         pBtree->bDeferredOpen = 0;
-        rc = doltliteCommitCatalogHash(db, &lazyCommit, &clonedCatHash);
-        if( rc==SQLITE_OK ) rc = doltliteSetSessionBranch(db, zBr);
-        if( rc==SQLITE_OK ) rc = doltliteSwitchCatalog(db, &clonedCatHash);
-        if( rc==SQLITE_OK ){
-          doltliteSetSessionHead(db, &lazyCommit);
-          rc = doltliteSetSessionStaged(db, &clonedCatHash);
-        }
+        rc = remoteSqlResetSessionToCommit(db, zBr, &lazyCommit, 0,
+                                           &clonedCatHash);
         if( rc==SQLITE_OK && !prollyHashIsEmpty(&clonedCatHash) ){
           doltliteAdoptRollbackBaseline(db, &clonedCatHash);
         }
@@ -2631,17 +2613,18 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
           chunkStoreAdoptWorkingSetBasis(cs, zBr);
         }
       }
-      if( rc!=SQLITE_OK ){
-        pBtree->bDeferredOpen = savedDeferredOpen;
-        if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
-        remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
-                                      "failed to initialize lazy clone");
-        return;
-      }
+      if( rc!=SQLITE_OK ) goto lazy_fail;
     }
     remoteSqlExpireCurrentStatement(db);
     doltliteTxnStateClear(&savedState);
     sqlite3_result_int(ctx, 0);
+    return;
+
+  lazy_fail:
+    if( bSavedDeferred ) pBtree->bDeferredOpen = savedDeferredOpen;
+    if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
+    remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
+                                  "failed to initialize lazy clone");
     return;
   }
 
@@ -2667,7 +2650,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
                        : "default branch missing from cloned refs");
         return;
       }
-      rc = remoteSqlResetSessionToCommit(db, zDefault, &branchCommit,
+      rc = remoteSqlResetSessionToCommit(db, zDefault, &branchCommit, 1,
                                          &clonedCatHash);
       if( rc!=SQLITE_OK ){
         remoteSqlFailAfterCloneCommit(
@@ -2851,9 +2834,10 @@ static sqlite3_module remotesModule = {
 #define DOLTLITE_DEFAULT_LOGIN_URL "https://dolthub.com/settings/credentials"
 
 #ifdef DOLTLITE_HAVE_AUTH
-static DoltliteCreds *credsSqlCurrent(sqlite3 *db){
+static char *credsSqlActiveKid(sqlite3 *db){
   const char *session = sqlite3_get_clientdata(db, DOLTLITE_CREDS_SESSION);
   DoltliteCreds *cred = 0;
+  char *kid = 0;
   if( session ){
     char *error = 0;
     doltliteCredsResolve(0, session, 0, &cred, 0, &error);
@@ -2861,7 +2845,22 @@ static DoltliteCreds *credsSqlCurrent(sqlite3 *db){
   }else{
     doltliteCredsLoadDefault(0, &cred);
   }
-  return cred;
+  if( cred ) kid = doltliteCredsKid(cred);
+  doltliteCredsFree(cred);
+  return kid;
+}
+
+static void credsSqlResultOwnedText(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  char *zText
+){
+  if( zText ){
+    sqlite3_result_text(ctx, zText, -1, SQLITE_TRANSIENT);
+    sqlite3_free(zText);
+  }else{
+    doltliteVcResultError(ctx, db, "out of memory");
+  }
 }
 
 static int credsSqlSelectDefault(DoltliteCreds *cred){
@@ -3073,16 +3072,13 @@ static int credsFilter(sqlite3_vtab_cursor *cur, int idx, const char *str,
                        int argc, sqlite3_value **argv){
   CredsCur *c = (CredsCur*)cur;
   sqlite3 *db = ((CredsVtab*)cur->pVtab)->db;
-  DoltliteCreds *active = 0;
   char *activeKid = 0;
   char **kids = 0;
   int n = 0, i, rc = SQLITE_OK;
   (void)idx; (void)str; (void)argc; (void)argv;
   credsRowsClear(c);
   if( doltliteCredsList(0, &kids, &n) ) return SQLITE_IOERR;
-  active = credsSqlCurrent(db);
-  if( active ) activeKid = doltliteCredsKid(active);
-  doltliteCredsFree(active);
+  activeKid = credsSqlActiveKid(db);
   if( n ){
     c->rows = sqlite3_malloc64(n * sizeof(CredsRow));
     if( !c->rows ){ rc = SQLITE_NOMEM; goto done; }
@@ -3175,12 +3171,7 @@ static void doltCredsNewFunc(sqlite3_context *ctx, int argc, sqlite3_value **arg
         "(public key: %s)",
         kid, loginUrl, pub, pub);
   }
-  if( msg ){
-    sqlite3_result_text(ctx, msg, -1, SQLITE_TRANSIENT);
-    sqlite3_free(msg);
-  }else{
-    doltliteVcResultError(ctx, db, "out of memory");
-  }
+  credsSqlResultOwnedText(ctx, db, msg);
 
   sqlite3_free(kid);
   sqlite3_free(pub);
@@ -3214,25 +3205,13 @@ static void doltCredsExportFunc(sqlite3_context *ctx, int argc, sqlite3_value **
     return;
   }
   if( argc==1 ){
-    char *json = doltliteCredsToPublicJwk(cred);
-    if( json ){
-      sqlite3_result_text(ctx, json, -1, SQLITE_TRANSIENT);
-      sqlite3_free(json);
-    }else{
-      doltliteVcResultError(ctx, db, "out of memory");
-    }
+    credsSqlResultOwnedText(ctx, db, doltliteCredsToPublicJwk(cred));
   }else{
     if( doltliteCredsSavePublic(cred, dir)!=0 ){
       doltliteVcResultError(ctx, db, "failed to export public credential");
     }else{
-      char *msg = sqlite3_mprintf(
-          "Exported public credential %s to %s", kid, dir);
-      if( msg ){
-        sqlite3_result_text(ctx, msg, -1, SQLITE_TRANSIENT);
-        sqlite3_free(msg);
-      }else{
-        doltliteVcResultError(ctx, db, "out of memory");
-      }
+      credsSqlResultOwnedText(ctx, db, sqlite3_mprintf(
+          "Exported public credential %s to %s", kid, dir));
     }
   }
   doltliteCredsFree(cred);
@@ -3261,7 +3240,6 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     char **kids = 0;
     int n = 0, i;
     char *msg, *activeKid = 0;
-    DoltliteCreds *active = 0;
     if( doltliteCredsList(0, &kids, &n)!=0 ){
       doltliteVcResultError(ctx, db, "failed to read ~/.doltlite/creds");
       return;
@@ -3272,9 +3250,7 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
       doltliteCredsFreeList(kids, n);
       return;
     }
-    active = credsSqlCurrent(db);
-    if( active ) activeKid = doltliteCredsKid(active);
-    doltliteCredsFree(active);
+    activeKid = credsSqlActiveKid(db);
     msg = sqlite3_mprintf("%d credential(s):", n);
     for(i=0; i<n && msg; i++){
       char *nx = sqlite3_mprintf("%s\n%s %s", msg,
@@ -3282,12 +3258,7 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
       sqlite3_free(msg);
       msg = nx;
     }
-    if( msg ){
-      sqlite3_result_text(ctx, msg, -1, SQLITE_TRANSIENT);
-      sqlite3_free(msg);
-    }else{
-      doltliteVcResultError(ctx, db, "out of memory");
-    }
+    credsSqlResultOwnedText(ctx, db, msg);
     sqlite3_free(activeKid);
     doltliteCredsFreeList(kids, n);
   }else if( strcmp(action, "rm")==0 || strcmp(action, "remove")==0 ){
