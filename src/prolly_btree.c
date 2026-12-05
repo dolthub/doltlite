@@ -1205,10 +1205,12 @@ static int prollyBtreeOpenImpl(
   int hasMainBtree;
   u8 poisonAfterOpen = 0;
   char *zStoreFilename = 0;
+  char *zSharedFilename = 0;
   char *zResolvedBranch = 0;
   const char *zBranchFromPath = 0;
   const char *zOpenFilename = zFilename;
   int bStoreUri = 0;
+  int bProbeFile = 0;
   int bStoreOpen = 0;
   int bCacheInit = 0;
   int bBtreeReady = 0;
@@ -1271,37 +1273,17 @@ static int prollyBtreeOpenImpl(
                || strcmp(zFilename, ":memory:")==0))) ){
     int n = sqlite3Strlen30(zFilename);
     int bSlash = zFilename[0]=='/';
-    char *z = sqlite3_malloc(n + 3);
-    if( !z ) return SQLITE_NOMEM;
-    z[0] = '/';
-    memcpy(z + (bSlash ? 0 : 1), zFilename, n);
-    z[n + (bSlash ? 0 : 1)] = 0;
-    z[n + (bSlash ? 0 : 1) + 1] = 0;
+    zSharedFilename = sqlite3_malloc(n + 3);
+    if( !zSharedFilename ) return SQLITE_NOMEM;
+    zSharedFilename[0] = '/';
+    memcpy(zSharedFilename + (bSlash ? 0 : 1), zFilename, n);
+    zSharedFilename[n + (bSlash ? 0 : 1)] = 0;
+    zSharedFilename[n + (bSlash ? 0 : 1) + 1] = 0;
     pVfs = sqlite3DoltliteSharedMemVfs();
-    rc = doltliteResolveOpenBranchPath(pVfs, z, &zStoreFilename,
+    rc = doltliteResolveOpenBranchPath(pVfs, zSharedFilename, &zStoreFilename,
                                        &zBranchFromPath);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(z);
-      return rc;
-    }
-    if( zStoreFilename ){
-      int nStore = sqlite3Strlen30(zStoreFilename);
-      int nBranch = sqlite3Strlen30(zBranchFromPath);
-      char *zStore = sqlite3_malloc(nStore + nBranch + 3);
-      if( zStore ){
-        memcpy(zStore, zStoreFilename, nStore);
-        zStore[nStore] = 0;
-        zStore[nStore + 1] = 0;
-        memcpy(zStore + nStore + 2, zBranchFromPath, nBranch + 1);
-        zBranchFromPath = zStore + nStore + 2;
-      }
-      sqlite3_free(zStoreFilename);
-      sqlite3_free(z);
-      if( !zStore ) return SQLITE_NOMEM;
-      z = zStore;
-    }
-    zStoreFilename = z;
-    zOpenFilename = z;
+    if( rc!=SQLITE_OK ) goto open_err;
+    zOpenFilename = zStoreFilename ? zStoreFilename : zSharedFilename;
     /* mode=memory replaces the access mode; the store still needs to create. */
     vfsFlags &= ~SQLITE_OPEN_MEMORY;
     if( (vfsFlags & SQLITE_OPEN_READONLY)==0 ){
@@ -1311,17 +1293,18 @@ static int prollyBtreeOpenImpl(
     rc = doltliteResolveOpenBranchPath(pVfs, zFilename, &zStoreFilename,
                                        &zBranchFromPath);
     if( rc!=SQLITE_OK ) return rc;
-    /* nolock is read from this name. A plain copy has no ParseUri prefix,
-    ** so the read walks off the front of the allocation. */
-    if( zStoreFilename && (vfsFlags & SQLITE_OPEN_URI)!=0 ){
-      char *zUri = 0;
-      rc = doltliteUriStoreFilename(zStoreFilename, zFilename, &zUri);
-      releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-      zStoreFilename = zUri;
-      if( rc!=SQLITE_OK ) return rc;
-      bStoreUri = 1;
-    }
     if( zStoreFilename ) zOpenFilename = zStoreFilename;
+    bProbeFile = 1;
+  }
+  if( !useOrig && zOpenFilename!=zFilename && (vfsFlags & SQLITE_OPEN_URI)!=0 ){
+    char *zUri = 0;
+    rc = doltliteUriStoreFilename(zOpenFilename, zFilename, &zUri);
+    if( rc!=SQLITE_OK ) goto open_err;
+    sqlite3_free(zStoreFilename);
+    zOpenFilename = zStoreFilename = zUri;
+    bStoreUri = 1;
+  }
+  if( bProbeFile ){
     rc = origBtreeIsSqliteFile(pVfs, zOpenFilename, &useOrig);
     if( rc==SQLITE_OK && !useOrig && !zStoreFilename ){
       rc = doltliteEmptyFileInSqliteCreation(pVfs, zOpenFilename, &useOrig);
@@ -1643,6 +1626,7 @@ static int prollyBtreeOpenImpl(
     p->pendingEngineVfsFlags = vfsFlags;
   }
   releaseOpenStoreFilename(zStoreFilename, bStoreUri);
+  sqlite3_free(zSharedFilename);
   return SQLITE_OK;
 
 open_err:
@@ -1664,6 +1648,7 @@ open_err:
     sqlite3_free(p);
   }
   releaseOpenStoreFilename(zStoreFilename, bStoreUri);
+  sqlite3_free(zSharedFilename);
   sqlite3_free(zResolvedBranch);
   return rc;
 }
