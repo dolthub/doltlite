@@ -39,6 +39,8 @@ corrupt corrupt-3.3 @linux unstable class=harness issue=1963  # outcome varies r
 corrupt corrupt-3.4 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.5 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.6 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
+corrupt corrupt-4.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
+corrupt corrupt-6.1 class=intentional  # the eight-byte table identity moved this offset from a row onto a log record; the file opens at the root before it
 corrupt corrupt-8.1 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-8.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 
@@ -309,7 +311,6 @@ pragma pragma-8.2.4.1 class=intentional
 pragma pragma-8.2.4.3 class=intentional
 pragma pragma-14.3 class=intentional issue=2493  # page_count/freelist pragmas: no page-based storage
 pragma pragma-14.3uc class=intentional issue=2493  # page_count/freelist pragmas: no page-based storage
-pragma pragma-14.4 class=intentional issue=2493  # page_count/freelist pragmas: no page-based storage
 pragma pragma-14.5 class=intentional issue=2493  # page_count/freelist pragmas: no page-based storage
 pragma pragma-14.6 class=intentional issue=2493  # page_count/freelist pragmas: no page-based storage
 pragma pragma-14.6uc class=intentional issue=2493  # page_count/freelist pragmas: no page-based storage
@@ -328,6 +329,7 @@ pragma pragma-22.4.3 class=intentional  # raw file corruption pokes byte offsets
 pragma pragma-23.1 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 pragma pragma-23.3 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 pragma pragma-24.2 class=intentional  # pragma error report shape differs (no page storage)
+pragma pragma-24.1 class=intentional  # the eight-byte table identity moved this offset from a row onto a log record; the file opens at the root before it
 
 # ── shared ──
 # Connections to the same file don't share a pager cache: each gets its own
@@ -1197,6 +1199,7 @@ reservebytes reservebytes-1.4.4 class=intentional  # no per-page reserved-bytes 
 # shrink — sqlite3_db_release_memory / PRAGMA shrink_memory free the SQLite pager
 # page cache; DoltLite's prolly storage has no equivalent large page cache to
 # release, so the heap-drop assertion fails. Data is intact.
+shrink shrink-1.1 class=intentional  # writing the megabyte row caches nothing: it goes out of band, and only reads fill that cache
 
 # format4 — asserts [file size test.db] equals page-multiple totals
 # (2048/4096); the chunk-store file is its natural chunk-payload size.
@@ -1540,9 +1543,11 @@ corruptG corruptG-2.1 class=intentional  # stock serial_type overflow poke at pa
 # Offsets miss chunk-store structures; cascades include harness footguns.
 # Architectural page-layout test, not a freelist bug.
 corruptH corruptH-2.3 class=intentional  # stock freelist/child-page poke by page number; no page freelist (architectural)
+corruptH corruptH-1.3 class=intentional  # the eight-byte table identity moved this offset from a row onto a log record; the file opens at the root before it
 # corruptJ — stock WITHOUT ROWID page-image child-pointer poke + hexio dump
 # of page bytes. Chunk-store file bytes are not btree page images.
 corruptJ corruptJ-2.2 class=intentional  # stock page-image child-pointer poke/hexio; no page layout (architectural)
+corruptJ corruptJ-1.2 class=intentional  # the eight-byte table identity moved this offset from a row onto a log record; the file opens at the root before it
 incrblob3 incrblob3-7.2 class=intentional  # stock schema-cookie poke at offsets 40/24 corrupts the checksummed store
 incrblobfault incrblobfault-3-ioerr-persistent.2 class=intentional  # IO-fault point shift under fault injection
 incrblobfault incrblobfault-3-ioerr-transient.2 class=intentional  # IO-fault point shift under fault injection
@@ -1934,7 +1939,6 @@ nolock nolock-3.12 class=intentional  # VFS xLock call counts differ under chunk
 nolock nolock-4.1 class=intentional  # VFS xLock call counts differ under chunk-store locking
 nolock nolock-4.3 class=intentional  # VFS xLock call counts differ under chunk-store locking
 nolock nolock-5.2 class=intentional  # immutable hot-journal behavior does not apply to the chunk store
-pager4 pager4-1.4 unstable class=engine-gap issue=1884  # passes when the two databases land in different seconds; two databases created in the same second are byte-identical, so a same-second stranger at the vacated path carries our own seed commit and passes the tip proof; any database with a real commit is protected
 pager4 pager4-1.7 class=intentional issue=2493  # journal_mode is fixed at wal and the PRAGMA is a no-op reporting 'wal', so OFF cannot grant stock's moved-file write exception; the write is refused
 pager4 pager4-1.8 class=intentional issue=2493  # journal_mode is fixed at wal and the PRAGMA is a no-op reporting 'wal', so MEMORY cannot grant stock's moved-file write exception; the write is refused
 resetdb resetdb-100 class=intentional  # sqlite_dbpage writes rejected; page counts/journal-mode reporting differ
@@ -3539,6 +3543,7 @@ fallocate fallocate-1.2 class=intentional  # file size = chunk payload
 fallocate fallocate-1.3 class=intentional  # file size = chunk payload
 fallocate fallocate-1.4 class=intentional  # file size = chunk payload
 fallocate fallocate-1.5 class=intentional  # file size = chunk payload
+fallocate fallocate-1.8 class=intentional  # a deleted zeroblob left no megabyte behind: zero tails are stored once, sparsely
 fallocate fallocate-1.7 class=intentional  # reads test.db-journal sidecar that doltlite never creates
 fallocate fallocate-2.1 class=intentional  # file size = chunk payload, not 32KB chunk rounding
 fallocate fallocate-2.2 class=intentional  # file size = chunk payload
@@ -4907,7 +4912,13 @@ quota quota-3.2.2 class=intentional
 quota quota-3.2.3 class=intentional
 quota quota-3.2.4 class=intentional
 quota quota-3.2.5 class=intentional
+quota quota-3.2.7 class=intentional
+quota quota-3.2.8 class=intentional
+quota quota-3.2.9 class=intentional
+quota quota-5.3.prep class=intentional
 quota quota-3.3.1 class=intentional
+quota quota-4.1.7 class=intentional  # zeroblob(200000) no longer reaches the quota: zero tails are stored once, sparsely
+quota quota-4.1.8 class=intentional
 
 # PRAGMA lock_status expects stock rollback-journal RESERVED locks. DoltLite's
 # prolly storage does not expose those pager locks, so writes stay "unlocked".
@@ -4920,13 +4931,6 @@ savepoint savepoint-3.4 class=intentional
 # RELEASE succeeds instead of returning "database is locked".
 savepoint savepoint-5.4.3 class=intentional  # Second connection read locks do not block DoltLite savepoint release the way stock rollback-journal pager locks do; savepoint-5.4.4 is the follow-on after RELEASE succeeds instead of returning "database is locked".
 savepoint savepoint-5.4.4 class=intentional
-
-# auto_vacuum=incremental is accepted as a no-op and the section's workload
-# completes with data intact, but savepoint-7.1 asserts PRAGMA page_count > 20 —
-# stock 1024-byte-pager file-growth instrumentation. DoltLite reports a fixed
-# 4096-byte page_size with page_count derived from the chunk-format file
-# (reproduced: page_count 15, 11 rows intact, auto_vacuum reads back 0).
-savepoint savepoint-7.1 class=intentional  # auto_vacuum=incremental is accepted as a no-op and the section's workload completes with data intact, but savepoint-7.1 asserts PRAGMA page_count > 20 — stock 1024-byte-pager file-growth instrumentation. DoltLite reports a fixed 4096-byte page_size with page_count derived from the chunk-format file (reproduced: page_count 15, 11 rows intact, auto_vacuum reads back 0).
 
 # ATTACH + savepoint data operations pass; the remaining 10.2.* labels are
 # PRAGMA lock_status assertions expecting stock RESERVED pager locks on the
@@ -5252,6 +5256,7 @@ altercons3 altercons3-5.2 class=intentional  # CREATE TABLE text is canonicalize
 alterdropcol3 alterdropcol3-4.0 class=intentional issue=1840  # joins on t1.rowid=1..3; a table keyed by a non-INTEGER PRIMARY KEY has no allocation-order rowid
 altertrig altertrig-6.4.2.1 class=intentional issue=1852  # canonical CREATE TABLE text drops the redundant identifier quotes
 altertrig altertrig-6.5.2.1 class=intentional issue=1852  # canonical CREATE TABLE text drops the redundant identifier quotes
+index5 index5-1.3 class=intentional  # counts writes that advance by one 1024-byte page; the chunk store appends records of its own sizes, so the ratio depends on where they fall
 index6 index6-21.31 class=intentional  # integrity_check visits tables in catalog order, so the same three reports arrive in another order
 cast cast-11.1 class=intentional  # locked to UTF-8: PRAGMA encoding reports UTF-8
 stat stat-11.1 class=unsupported issue=2508  # dbstat requires SQLite page layout

@@ -26,7 +26,7 @@ struct StatusRow {
 
 typedef struct StatusNumberSlot StatusNumberSlot;
 struct StatusNumberSlot {
-  Pgno iTable;
+  u64 iTable;
   int iEntry;
 };
 
@@ -67,8 +67,8 @@ static int statusReadSeqOwner(
   *ppVal = 0;
   *pnVal = 0;
   *pzOwner = 0;
-  prollyCursorValue(pCur, &pVal, &nVal);
-  rc = doltliteParseRecordStrict(pVal, nVal, &info);
+  rc = prollyCursorValueFull(pCur, &pVal, &nVal);
+  if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &info);
   if( rc==SQLITE_OK && info.nField<1 ) rc = SQLITE_CORRUPT;
   if( rc==SQLITE_OK ) rc = dlRecordTextField(pVal, nVal, &info, 0, pzOwner);
   doltliteRecordInfoClear(&info);
@@ -201,12 +201,14 @@ static void statusFreeRows(DoltliteStatusCursor *pCur){
 static const char *statusSchema =
   "CREATE TABLE x(table_name TEXT, staged INTEGER, status TEXT)";
 
-static u32 statusNumberHash(Pgno iTable){
-  return ((u32)iTable * 2654435761u);
+static u32 statusNumberHash(u64 iTable){
+  return ((u32)(iTable ^ (iTable>>32)) * 2654435761u);
 }
 
-static Pgno statusRenameNumber(const struct TableEntry *pEntry){
-  return pEntry->iRenameTable ? pEntry->iRenameTable : pEntry->iTable;
+/* What an entry is found by across a rename: a table's identity, and for an
+** entry that has none (an index, the schema table) its number. */
+static u64 statusRenameNumber(const struct TableEntry *pEntry){
+  return pEntry->iIdent ? pEntry->iIdent : (u64)pEntry->iTable;
 }
 
 static int statusCatalogIndexInit(
@@ -238,7 +240,7 @@ static int statusCatalogIndexInit(
   pIdx->nSlot = nSlot;
 
   for(i=0; i<nEntry; i++){
-    Pgno iTable = statusRenameNumber(&aEntry[i]);
+    u64 iTable = statusRenameNumber(&aEntry[i]);
     u32 slot = statusNumberHash(iTable) & (u32)(nSlot - 1);
     while( pIdx->aNumberSlot[slot].iEntry ){
       if( pIdx->aNumberSlot[slot].iTable==iTable ){
@@ -270,7 +272,7 @@ static struct TableEntry *statusCatalogFindName(
 
 static struct TableEntry *statusCatalogFindNumber(
   const StatusCatalogIndex *pIdx,
-  Pgno iTable
+  u64 iTable
 ){
   u32 slot;
   int i;
@@ -340,7 +342,7 @@ static int statusCatalogMetadata(
   if( rc==SQLITE_OK ){
     if( !catalogParseHeaderEx(pData, nData, &version, &nTables, &pEntries) ){
       rc = SQLITE_CORRUPT;
-    }else if( version==CATALOG_FORMAT_V5 ){
+    }else if( version>=CATALOG_FORMAT_V5 ){
       memcpy(aMeta, pData+CAT_HEADER_SIZE_V3, CAT_HEADER_META_SIZE_V5);
     }
   }
@@ -882,290 +884,18 @@ static int statusCompareVtabs(
   return SQLITE_OK;
 }
 
-static int statusSchemaHashMatchesRename(
-  const ProllyHash *pOldSchemaHash,
-  const char *zCurrentSql,
-  const char *zOldName,
-  int *pMatch
-){
-  static const char *azFmt[] = {
-    "CREATE TABLE %w%s",
-    "CREATE TABLE \"%w\"%s",
-    "CREATE TABLE `%w`%s",
-    "CREATE TABLE [%w]%s"
-  };
-  char *zCanon;
-  char *zNorm;
-  const char *zParen;
-  int i;
-
-  *pMatch = 0;
-  if( !pOldSchemaHash || !zCurrentSql || !zOldName ) return SQLITE_OK;
-
-  zCanon = doltliteCanonicalizeSchemaSql(zCurrentSql, zOldName);
-  if( !zCanon ) return SQLITE_NOMEM;
-  {
-    ProllyHash h;
-    prollyHashCompute(zCanon, (int)strlen(zCanon), &h);
-    sqlite3_free(zCanon);
-    if( prollyHashCompare(&h, pOldSchemaHash)==0 ){
-      *pMatch = 1;
-      return SQLITE_OK;
-    }
-  }
-
-  /* Also handle DDL with comments or extra whitespace between CREATE and TABLE
-  ** by normalizing first so doltliteCanonicalizeSchemaSql rewrites the name. */
-  zNorm = doltliteCanonicalizeSchemaSql(zCurrentSql, 0);
-  if( !zNorm ) return SQLITE_NOMEM;
-  zCanon = doltliteCanonicalizeSchemaSql(zNorm, zOldName);
-  sqlite3_free(zNorm);
-  if( !zCanon ) return SQLITE_NOMEM;
-  {
-    ProllyHash h;
-    prollyHashCompute(zCanon, (int)strlen(zCanon), &h);
-    sqlite3_free(zCanon);
-    if( prollyHashCompare(&h, pOldSchemaHash)==0 ){
-      *pMatch = 1;
-      return SQLITE_OK;
-    }
-  }
-
-  zParen = strchr(zCurrentSql, '(');
-  if( !zParen ) return SQLITE_OK;
-
-  for(i=0; i<(int)(sizeof(azFmt)/sizeof(azFmt[0])); i++){
-    char *zCandidate = sqlite3_mprintf(azFmt[i], zOldName, zParen);
-    if( !zCandidate ) return SQLITE_NOMEM;
-    {
-      ProllyHash h;
-      prollyHashCompute(zCandidate, (int)strlen(zCandidate), &h);
-      sqlite3_free(zCandidate);
-      if( prollyHashCompare(&h, pOldSchemaHash)==0 ){
-        *pMatch = 1;
-        return SQLITE_OK;
-      }
-    }
-  }
-  return SQLITE_OK;
-}
-
-static int statusRootsMatchRename(
-  sqlite3 *db,
-  const struct TableEntry *pOld,
-  const struct TableEntry *pNew,
-  int *pShared
-){
-  ChunkStore *cs;
-  ProllyCache *cache;
-  ProllyCursor curOld, curNew;
-  int rc, res, keysEqual = 1;
-
-  *pShared = 0;
-  if( !pOld || !pNew ) return SQLITE_OK;
-  if( prollyHashIsEmpty(&pOld->root) || prollyHashIsEmpty(&pNew->root) ){
-    return SQLITE_OK;
-  }
-
-  cs = doltliteGetChunkStore(db);
-  cache = doltliteGetCache(db);
-  if( !cs || !cache ) return SQLITE_ERROR;
-
-  prollyCursorInit(&curOld, cs, cache, &pOld->root, pOld->flags);
-  prollyCursorInit(&curNew, cs, cache, &pNew->root, pNew->flags);
-  rc = prollyCursorFirst(&curOld, &res);
-  if( rc==SQLITE_OK ) rc = prollyCursorFirst(&curNew, &res);
-  while( rc==SQLITE_OK && prollyCursorIsValid(&curOld)
-                      && prollyCursorIsValid(&curNew) ){
-    const u8 *pOldKey, *pNewKey;
-    int nOldKey, nNewKey, cmp;
-    prollyCursorKey(&curOld, &pOldKey, &nOldKey);
-    prollyCursorKey(&curNew, &pNewKey, &nNewKey);
-    cmp = prollyKeyCmp(pOldKey, nOldKey, pNewKey, nNewKey);
-    if( cmp!=0 ) keysEqual = 0;
-    if( cmp==0 ){
-      const u8 *pOldVal, *pNewVal;
-      int nOldVal, nNewVal;
-      prollyCursorValue(&curOld, &pOldVal, &nOldVal);
-      prollyCursorValue(&curNew, &pNewVal, &nNewVal);
-      rc = prollyValuesEqual(pOldVal, nOldVal, pNewVal, nNewVal, pShared);
-      if( rc!=SQLITE_OK || *pShared ) break;
-    }
-    if( cmp<=0 ) rc = prollyCursorNext(&curOld);
-    if( rc==SQLITE_OK && cmp>=0 ) rc = prollyCursorNext(&curNew);
-  }
-  if( rc==SQLITE_OK && keysEqual && !prollyCursorIsValid(&curOld)
-                                && !prollyCursorIsValid(&curNew) ){
-    *pShared = 1;
-  }
-  prollyCursorClose(&curOld);
-  prollyCursorClose(&curNew);
-  return rc;
-}
-
-/* The to-side table's CREATE text as that catalog stores it, so a pair
-** between two commits does not depend on the live schema. */
-static int statusCatalogTableSql(
-  sqlite3 *db,
-  const StatusCatalogIndex *pIdx,
-  const char *zName,
-  int *pFound,
-  char **pzSql
-){
-  struct TableEntry *pMaster = statusCatalogFindNumber(pIdx, 1);
-  SchemaEntry e;
-  int found = 0;
-  int rc;
-  *pFound = 0;
-  *pzSql = 0;
-  if( !pMaster || prollyHashIsEmpty(&pMaster->root) ) return SQLITE_OK;
-  rc = loadSchemaEntryFromMaster(doltliteGetChunkStore(db), doltliteGetCache(db),
-      &pMaster->root, pMaster->flags, zName, &e, &found);
-  if( rc!=SQLITE_OK ) return rc;
-  if( found && e.zType && strcmp(e.zType, "table")==0 && e.zSql ){
-    *pFound = 1;
-    *pzSql = e.zSql;
-    e.zSql = 0;
-  }
-  clearSchemaEntry(&e);
-  return SQLITE_OK;
-}
-
-/* Like isRenamePair but without the same-number gate. EMPTY roots compare
-** equal without being the same object, so emptiness uses schema comparison. */
-static int isRenamePairContent(
-  sqlite3 *db,
-  const StatusCatalogIndex *pFromIdx,
-  const StatusCatalogIndex *pToIdx,
-  const struct TableEntry *pA,
-  const struct TableEntry *pB,
-  int *pMatch
-){
-  int rc;
-  int foundSql = 0;
-  int shared = 0;
-  char *zSql = 0;
-
-  int rootsEqual;
-  int schemaAgrees = 0;
-
-  *pMatch = 0;
-  if( !pA->zName || !pB->zName ) return SQLITE_OK;
-  if( strcmp(pA->zName, pB->zName)==0 ) return SQLITE_OK;
-  if( statusCatalogFindName(pFromIdx, pB->zName)!=0 ) return SQLITE_OK;
-  if( statusCatalogFindName(pToIdx, pA->zName)!=0 ) return SQLITE_OK;
-
-  rootsEqual = !prollyHashIsEmpty(&pA->root)
-            && prollyHashCompare(&pA->root, &pB->root)==0;
-
-  rc = statusCatalogTableSql(db, pToIdx, pB->zName, &foundSql, &zSql);
-  if( rc!=SQLITE_OK ) goto content_done;
-  if( foundSql && zSql ){
-    rc = statusSchemaHashMatchesRename(&pA->schemaHash, zSql, pA->zName,
-                                       &schemaAgrees);
-    if( rc!=SQLITE_OK ) goto content_done;
-    goto content_check;
-  }
-  sqlite3_free(zSql);
-  zSql = 0;
-
-  /* Only one of the two names is live, and which one depends on the
-  ** direction of the range, so try the new name and then the old. */
-  rc = doltliteLoadLiveTableSql(db, pB->zName, &foundSql, &zSql);
-  if( rc!=SQLITE_OK ) goto content_done;
-  if( foundSql && zSql && zSql[0] ){
-    rc = statusSchemaHashMatchesRename(&pA->schemaHash, zSql, pA->zName,
-                                       &schemaAgrees);
-    if( rc!=SQLITE_OK ) goto content_done;
-  }else{
-    sqlite3_free(zSql);
-    zSql = 0;
-    rc = doltliteLoadLiveTableSql(db, pA->zName, &foundSql, &zSql);
-    if( rc!=SQLITE_OK ) goto content_done;
-    if( foundSql && zSql && zSql[0] ){
-      rc = statusSchemaHashMatchesRename(&pB->schemaHash, zSql, pB->zName,
-                                         &schemaAgrees);
-      if( rc!=SQLITE_OK ) goto content_done;
-    }
-  }
-content_check:
-  if( foundSql && zSql && zSql[0] ){
-    /* Equal roots cannot tell a rename from an unrelated table that happens
-    ** to hold the same rows; the schema is what separates them. */
-    if( !schemaAgrees ) goto content_done;
-    if( rootsEqual
-     || (prollyHashIsEmpty(&pA->root) && prollyHashIsEmpty(&pB->root)) ){
-      shared = 1;
-    }else{
-      rc = statusRootsMatchRename(db, pA, pB, &shared);
-    }
-    if( rc==SQLITE_OK && shared ) *pMatch = 1;
-  }else if( rootsEqual ){
-    /* Neither name is live, so the rows are the only evidence left. */
-    *pMatch = 1;
-  }
-
-content_done:
-  sqlite3_free(zSql);
-  return rc;
-}
-
+/* A rename is one table under two names: the same identity, with neither
+** name in use on the other side. */
 static int isRenamePair(
-  sqlite3 *db,
   const StatusCatalogIndex *pFromIdx,
   const StatusCatalogIndex *pToIdx,
   const struct TableEntry *pA,
-  const struct TableEntry *pB,
-  int *pMatch
+  const struct TableEntry *pB
 ){
-  *pMatch = 0;
-  if( statusRenameNumber(pA)!=statusRenameNumber(pB) ) return SQLITE_OK;
-  return isRenamePairContent(db, pFromIdx, pToIdx, pA, pB, pMatch);
-}
-
-/* True if another new to-side table has the same non-empty content: the
-** rename pairing cannot choose. A table the base commit already holds,
-** unchanged under that name, is not new, so it cannot be a rename's other
-** half; the base is not the from side when that is the staged catalog, where
-** a staged new table is still new. From-side duplicates and empty tables do
-** not contest.
-** A same-number rename's new half is spoken for. Staging is ignored so staging
-** one of two identical new tables cannot steal the dropped identity. */
-static int renameMateIsContested(
-  const struct TableEntry *aBase, int nBase,
-  struct TableEntry *aFrom, int nFrom,
-  struct TableEntry *aTo, int nTo,
-  const struct TableEntry *pFrom,
-  const struct TableEntry *pTo
-){
-  int i, j;
-  if( prollyHashIsEmpty(&pFrom->root) ) return 0;
-  for(i=0; i<nTo; i++){
-    int spokenFor = 0;
-    if( &aTo[i]==pTo || aTo[i].iTable<=1 || !aTo[i].zName ) continue;
-    if( pFrom->zName && strcmp(aTo[i].zName, pFrom->zName)==0 ) continue;
-    if( prollyHashCompare(&aTo[i].root, &pFrom->root)!=0 ) continue;
-    for(j=0; j<nBase; j++){
-      if( aBase[j].zName && strcmp(aBase[j].zName, aTo[i].zName)==0
-       && prollyHashCompare(&aBase[j].root, &aTo[i].root)==0 ){
-        break;
-      }
-    }
-    if( j<nBase ) continue;
-    if( doltliteFindTableByName(aFrom, nFrom, aTo[i].zName) ) return 1;
-    for(j=0; j<nFrom; j++){
-      if( statusRenameNumber(&aFrom[j])==statusRenameNumber(&aTo[i])
-       && aFrom[j].zName
-       && strcmp(aFrom[j].zName, aTo[i].zName)!=0
-       && !doltliteFindTableByName(aTo, nTo, aFrom[j].zName)
-       && prollyHashCompare(&aFrom[j].root, &aTo[i].root)==0 ){
-        spokenFor = 1;
-        break;
-      }
-    }
-    if( !spokenFor ) return 1;
-  }
-  return 0;
+  return pA->iIdent!=0 && pA->iIdent==pB->iIdent
+      && pA->zName && pB->zName && strcmp(pA->zName, pB->zName)!=0
+      && statusCatalogFindName(pFromIdx, pB->zName)==0
+      && statusCatalogFindName(pToIdx, pA->zName)==0;
 }
 
 /* Rename mate using the same pairing dolt_status renders. */
@@ -1182,8 +912,11 @@ int doltliteCatalogRenameMate(
   struct TableEntry *pMate;
   int rc;
 
+  (void)db; (void)aBase; (void)nBase;
   *ppMate = 0;
-  if( !pKnown->zName || pKnown->iTable<=1 ) return SQLITE_OK;
+  if( !pKnown->zName || pKnown->iTable<=1 || pKnown->iIdent==0 ){
+    return SQLITE_OK;
+  }
   rc = statusCatalogIndexInit(&fromIdx, aFrom, nFrom);
   if( rc!=SQLITE_OK ) return rc;
   rc = statusCatalogIndexInit(&toIdx, aTo, nTo);
@@ -1192,60 +925,16 @@ int doltliteCatalogRenameMate(
     return rc;
   }
   pMate = statusCatalogFindNumber(bKnownIsFrom ? &toIdx : &fromIdx,
-                                  statusRenameNumber(pKnown));
-  if( pMate ){
-    const struct TableEntry *pA = bKnownIsFrom ? pKnown : pMate;
-    const struct TableEntry *pB = bKnownIsFrom ? pMate : pKnown;
-    int isPair = 0;
-    rc = isRenamePair(db, &fromIdx, &toIdx, pA, pB, &isPair);
-    if( rc!=SQLITE_OK ) goto rename_done;
-    if( !isPair ) pMate = 0;
+                                  pKnown->iIdent);
+  if( pMate && !isRenamePair(&fromIdx, &toIdx,
+                             bKnownIsFrom ? pKnown : pMate,
+                             bKnownIsFrom ? pMate : pKnown) ){
+    pMate = 0;
   }
-  if( !pMate ){
-    /* Number lookup misses order-shifting renames; scan by content, require uniqueness. */
-    struct TableEntry *aOther = bKnownIsFrom ? aTo : aFrom;
-    int nOther = bKnownIsFrom ? nTo : nFrom;
-    int i;
-    for(i=0; i<nOther; i++){
-      const struct TableEntry *pA = bKnownIsFrom ? pKnown : &aOther[i];
-      const struct TableEntry *pB = bKnownIsFrom ? &aOther[i] : pKnown;
-      int isPair = 0;
-      if( aOther[i].iTable<=1 || !aOther[i].zName ) continue;
-      rc = isRenamePairContent(
-          db, &fromIdx, &toIdx, pA, pB, &isPair);
-      if( rc!=SQLITE_OK ) goto rename_done;
-      if( !isPair ) continue;
-      {
-        struct TableEntry *pNumberMate = statusCatalogFindNumber(
-            bKnownIsFrom ? &fromIdx : &toIdx, statusRenameNumber(&aOther[i]));
-        if( pNumberMate && pNumberMate!=pKnown ){
-          const struct TableEntry *pF = bKnownIsFrom ? pNumberMate : pA;
-          const struct TableEntry *pT = bKnownIsFrom ? pB : pNumberMate;
-          int isNumberPair = 0;
-          rc = isRenamePair(db, &fromIdx, &toIdx, pF, pT, &isNumberPair);
-          if( rc!=SQLITE_OK ) goto rename_done;
-          if( isNumberPair ) continue;
-        }
-      }
-      if( pMate ){
-        pMate = 0;
-        break;
-      }
-      pMate = &aOther[i];
-    }
-  }
-  if( pMate ){
-    const struct TableEntry *pF = bKnownIsFrom ? pKnown : pMate;
-    const struct TableEntry *pT = bKnownIsFrom ? pMate : pKnown;
-    if( renameMateIsContested(aBase, nBase, aFrom, nFrom, aTo, nTo, pF, pT) ){
-      pMate = 0;
-    }
-  }
-rename_done:
   statusCatalogIndexFree(&fromIdx);
   statusCatalogIndexFree(&toIdx);
-  if( rc==SQLITE_OK ) *ppMate = pMate;
-  return rc;
+  *ppMate = pMate;
+  return SQLITE_OK;
 }
 
 int doltliteCatalogRenamePartner(
@@ -1409,24 +1098,19 @@ static int compareCatalogs(
   if( useRename ){
     for(i=0; i<nFrom; i++){
       struct TableEntry *pTo;
-      int isPair = 0;
       if( aFrom[i].iTable<=1 || fromHandled[i] ) continue;
       if( doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab, aFrom[i].zName) ){
         continue;
       }
-      pTo = statusCatalogFindNumber(&toIdx, statusRenameNumber(&aFrom[i]));
+      if( aFrom[i].iIdent==0 ) continue;
+      pTo = statusCatalogFindNumber(&toIdx, aFrom[i].iIdent);
       if( !pTo ) continue;
       j = (int)(pTo - aTo);
       if( j<0 || j>=nTo || toHandled[j] || pTo->iTable<=1 ) continue;
       if( doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab, pTo->zName) ){
         continue;
       }
-      rc = isRenamePair(
-          db, &fromIdx, &toIdx, &aFrom[i], pTo, &isPair);
-      if( rc!=SQLITE_OK ) goto compare_done;
-      if( isPair
-       && !renameMateIsContested(STATUS_BASE(pCur, aFrom, nFrom),
-                                 aFrom, nFrom, aTo, nTo, &aFrom[i], pTo) ){
+      if( isRenamePair(&fromIdx, &toIdx, &aFrom[i], pTo) ){
         char *zCompound = sqlite3_mprintf("%s -> %s", aFrom[i].zName, pTo->zName);
         if( !zCompound ){ rc = SQLITE_NOMEM; goto compare_done; }
         rc = addRow(pCur, zCompound, staged, "renamed");
@@ -1434,67 +1118,6 @@ static int compareCatalogs(
         if( rc!=SQLITE_OK ) goto compare_done;
         fromHandled[i] = 1;
         toHandled[j] = 1;
-      }
-    }
-    /* Second pass: order-shifted renames pair by content, unambiguous mate only. */
-    for(i=0; i<nFrom; i++){
-      int jMate = -1;
-      if( aFrom[i].iTable<=1 || fromHandled[i] || !aFrom[i].zName ) continue;
-      if( doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab, aFrom[i].zName) ){
-        continue;
-      }
-      if( statusCatalogFindName(&toIdx, aFrom[i].zName) ) continue;
-      for(j=0; j<nTo; j++){
-        int isPair = 0;
-        if( toHandled[j] || aTo[j].iTable<=1 || !aTo[j].zName ) continue;
-        if( doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab, aTo[j].zName) ){
-          continue;
-        }
-        rc = isRenamePairContent(
-            db, &fromIdx, &toIdx, &aFrom[i], &aTo[j], &isPair);
-        if( rc!=SQLITE_OK ) goto compare_done;
-        if( !isPair ) continue;
-        if( jMate>=0 ){
-          jMate = -1;
-          break;
-        }
-        jMate = j;
-      }
-      if( jMate>=0
-       && renameMateIsContested(STATUS_BASE(pCur, aFrom, nFrom),
-                                aFrom, nFrom, aTo, nTo,
-                                &aFrom[i], &aTo[jMate]) ){
-        jMate = -1;
-      }
-      if( jMate>=0 ){
-        int k;
-        for(k=0; k<nFrom; k++){
-          int isPair = 0;
-          if( k==i || fromHandled[k] || aFrom[k].iTable<=1 || !aFrom[k].zName ){
-            continue;
-          }
-          if( doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab, aFrom[k].zName) ){
-            continue;
-          }
-          if( statusCatalogFindName(&toIdx, aFrom[k].zName) ) continue;
-          rc = isRenamePairContent(
-              db, &fromIdx, &toIdx, &aFrom[k], &aTo[jMate], &isPair);
-          if( rc!=SQLITE_OK ) goto compare_done;
-          if( isPair ){
-            jMate = -1;
-            break;
-          }
-        }
-      }
-      if( jMate>=0 ){
-        char *zCompound = sqlite3_mprintf("%s -> %s",
-                                          aFrom[i].zName, aTo[jMate].zName);
-        if( !zCompound ){ rc = SQLITE_NOMEM; goto compare_done; }
-        rc = addRow(pCur, zCompound, staged, "renamed");
-        sqlite3_free(zCompound);
-        if( rc!=SQLITE_OK ) goto compare_done;
-        fromHandled[i] = 1;
-        toHandled[jMate] = 1;
       }
     }
   }

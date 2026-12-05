@@ -26,12 +26,14 @@ static int copyCursorRow(
 ){
   const u8 *pKey = 0, *pVal = 0;
   int nKey = 0, nVal = 0;
+  int rc;
 
   *ppKey = 0; *pnKey = 0;
   *ppVal = 0; *pnVal = 0;
 
   prollyCursorKey(pCur, &pKey, &nKey);
-  prollyCursorValue(pCur, &pVal, &nVal);
+  rc = prollyCursorValueFull(pCur, &pVal, &nVal);
+  if( rc!=SQLITE_OK ) return rc;
   if( pKey && nKey>0 ){
     *ppKey = sqlite3_malloc(nKey);
     if( !*ppKey ) return SQLITE_NOMEM;
@@ -609,7 +611,11 @@ static int fetchRowByPkRecord(
   while( res==0 && prollyCursorIsValid(&cur) ){
     const u8 *pVal = 0;
     int nVal = 0;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ){
+      prollyCursorClose(&cur);
+      return rc;
+    }
     if( pVal && nVal>0
      && recordPrefixEquals(pVal, nVal, pPkRec, nPkRec, nPkField) ){
       rc = copyCursorRow(&cur, ppKey, pnKey, ppVal, pnVal);

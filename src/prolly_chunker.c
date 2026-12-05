@@ -3,6 +3,7 @@
 
 #include "prolly_chunker.h"
 #include "prolly_cursor.h"
+#include "prolly_overflow.h"
 #include "prolly_xxhash.h"
 
 #include <stdio.h>
@@ -331,19 +332,25 @@ int prollyChunkerInitWithCache(ProllyChunker *ch, ChunkStore *pStore,
 int prollyChunkerAdd(ProllyChunker *ch,
                      const u8 *pKey, int nKey,
                      const u8 *pVal, int nVal){
+  u8 *pRef = 0;
+  int nRef = 0;
   int rc;
-
-  rc = addToLevel(ch, 0, pKey, nKey, pVal, nVal, 0, 0);
-  if( rc!=SQLITE_OK ) return rc;
-
-  return SQLITE_OK;
+  if( !prollyOverflowNeeded(pVal, nVal, 0) ){
+    return addToLevel(ch, 0, pKey, nKey, pVal, nVal, 0, 0);
+  }
+  rc = prollyOverflowEncode(ch->pStore, pVal, nVal, 0, &pRef, &nRef);
+  if( rc==SQLITE_OK ){
+    rc = addToLevel(ch, 0, pKey, nKey, pRef, nRef, 0, 0);
+  }
+  sqlite3_free(pRef);
+  return rc;
 }
 
-int prollyChunkerAddZeroTail(ProllyChunker *ch,
-                             const u8 *pKey, int nKey,
-                             const u8 *pVal, int nValPrefix,
-                             i64 nZeroTail){
-  return addToLevel(ch, 0, pKey, nKey, pVal, nValPrefix, nZeroTail, 0);
+int prollyChunkerAddStored(ProllyChunker *ch,
+                           const u8 *pKey, int nKey,
+                           const u8 *pVal, int nVal,
+                           i64 nZeroTail){
+  return addToLevel(ch, 0, pKey, nKey, pVal, nVal, nZeroTail, 0);
 }
 
 int prollyChunkerFinish(ProllyChunker *ch){

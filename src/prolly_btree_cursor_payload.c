@@ -2,6 +2,7 @@
 
 #include "prolly_btree_int.h"
 #include "prolly_diff.h"
+#include "prolly_overflow.h"
 
 int doltliteSyntheticRowidFromSortKey(const u8*, int, const KeyInfo*, i64*);
 static SQLITE_NOINLINE i64 prollyBtCursorSyntheticRowid(BtCursor *pCur);
@@ -129,6 +130,55 @@ int prollyBtreeCursorCurrentTreeValueCopy(
     prollyBtreeCursorCurrentTreeValueSpan(pCur, &pData, &nData, &nAvail);
   }
   return copyPrefixZeroTail(pData, (u32)nAvail, (i64)nData, offset, amt, pBuf);
+}
+
+/* True when the tree row under the cursor is stored as a reference. A leaf
+** cached as value prefixes is reloaded whole first: a prefix can cut the
+** reference short. */
+int prollyBtreeCursorTreeOverflow(
+  BtCursor *pCur,
+  ProllyOverflowRef *pRef,
+  int *pRc
+){
+  const u8 *pVal;
+  int nVal;
+  int nAvail;
+  *pRc = SQLITE_OK;
+  if( pCur->pCur.eState!=PROLLY_CURSOR_VALID
+   || (pCur->mmActive && (pCur->mergeSrc==MERGE_SRC_MUT
+                         || pCur->mergeSrc==MERGE_SRC_BOTH)) ){
+    return 0;
+  }
+  prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
+  if( nVal<=0 ) return 0;
+  if( nAvail<nVal && (nAvail==0 || pVal[0]==0) && cursorHasTreePrefix(pCur) ){
+    *pRc = cursorLoadFullLeaf(pCur, ~(u32)0);
+    if( *pRc!=SQLITE_OK ) return 0;
+    prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
+  }
+  if( nAvail<1 || pVal[0]!=0 ) return 0;
+  *pRc = prollyOverflowParse(pVal, nAvail, pRef);
+  return *pRc==SQLITE_OK;
+}
+
+static int cacheCursorPayloadOverflow(
+  BtCursor *pCur,
+  const ProllyOverflowRef *pRef
+){
+  u8 *pCopy = sqlite3_malloc64((u64)pRef->nTotal + PROLLY_OVERFLOW_PAD);
+  int rc;
+  if( !pCopy ) return SQLITE_NOMEM;
+  rc = prollyOverflowRead(pCur->pCur.pStore, pRef, 0, pRef->nTotal, pCopy);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(pCopy);
+    return rc;
+  }
+  memset(pCopy+pRef->nTotal, 0, PROLLY_OVERFLOW_PAD);
+  CLEAR_CACHED_PAYLOAD(pCur);
+  pCur->pCachedPayload = pCopy;
+  pCur->nCachedPayload = (int)pRef->nTotal;
+  pCur->cachedPayloadOwned = BTCACHE_HEAP;
+  return SQLITE_OK;
 }
 
 /* No error channel: fault the cursor and stash rc in skipNext, else OOM
@@ -566,6 +616,20 @@ int getCursorPayload(BtCursor *pCur, const u8 **ppData, int *pnData){
     if( rc!=SQLITE_OK ) return cursorPayloadFault(pCur, rc, ppData, pnData);
   }
 
+  {
+    ProllyOverflowRef ref;
+    int rc;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      rc = cacheCursorPayloadOverflow(pCur, &ref);
+      if( rc==SQLITE_OK ){
+        *ppData = pCur->pCachedPayload;
+        *pnData = pCur->nCachedPayload;
+        return SQLITE_OK;
+      }
+    }
+    if( rc!=SQLITE_OK ) return cursorPayloadFault(pCur, rc, ppData, pnData);
+  }
+
   if( pCur->curIntKey ){
     int nAvail;
     prollyBtreeCursorCurrentTreeValueSpan(pCur, ppData, pnData, &nAvail);
@@ -626,6 +690,18 @@ static SQLITE_NOINLINE u32 prollyBtCursorPayloadSizeSlow(BtCursor *pCur){
     }
     /* BOTH landings still have a valid tree cursor; its value is stale. */
     return (u32)((i64)e->nVal + e->nZeroTail);
+  }
+  {
+    ProllyOverflowRef ref;
+    int rc;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      return (u32)ref.nTotal;
+    }
+    if( rc!=SQLITE_OK ){
+      pCur->eState = CURSOR_FAULT;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
+      return 0;
+    }
   }
   if( (pCur->curIntKey || cursorHasTreePrefix(pCur))
    && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
@@ -703,6 +779,15 @@ int prollyBtCursorPayload(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
       return SQLITE_OK;
     }
   }
+  {
+    ProllyOverflowRef ref;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      if( (i64)offset + (i64)amt > ref.nTotal ) return SQLITE_CORRUPT_BKPT;
+      return prollyOverflowRead(pCur->pCur.pStore, &ref, offset, amt,
+                                (u8*)pBuf);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( (pCur->curIntKey || cursorHasTreePrefix(pCur))
    && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
     const u8 *pVal;
@@ -765,6 +850,20 @@ static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchSlow(
     /* Never fall through to pCur->pCur: BOTH landings hold a stale tree row. */
     if( pAmt ) *pAmt = 0;
     return e ? (const void*)"" : 0;
+  }
+  {
+    ProllyOverflowRef ref;
+    int rc;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      if( pAmt ) *pAmt = (u32)ref.nLocal;
+      return (const void*)ref.pLocal;
+    }
+    if( rc!=SQLITE_OK ){
+      pCur->eState = CURSOR_FAULT;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
+      if( pAmt ) *pAmt = 0;
+      return 0;
+    }
   }
   if( (pCur->curIntKey || cursorHasTreePrefix(pCur))
    && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
@@ -938,10 +1037,12 @@ int prollyBaseBytesOverPendingDelete(
   rc = pKey ? prollyCursorSeekBlob(&base, pKey, nKey, &res)
             : prollyCursorSeekInt(&base, intKey, &res);
   if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&base) ){
-    prollyCursorValue(&base, &pOld, &nOld);
-    rc = prollyValuesInterchangeable(pOld, nOld, pNew, nNew,
-                                    nSchemaField, xAbsentIsNull, pAbsentCtx,
-                                    &equal);
+    rc = prollyCursorValueFull(&base, &pOld, &nOld);
+    if( rc==SQLITE_OK ){
+      rc = prollyValuesInterchangeable(pOld, nOld, pNew, nNew,
+                                      nSchemaField, xAbsentIsNull, pAbsentCtx,
+                                      &equal);
+    }
     if( rc==SQLITE_OK && equal && nOld>0 ){
       *ppKeep = sqlite3_malloc(nOld);
       if( *ppKeep ){

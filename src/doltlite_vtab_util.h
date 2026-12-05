@@ -66,7 +66,10 @@ static SQLITE_INLINE int doltliteVtabCommonCaptureRowSide(
   /* Blob-key nodes have no integer key; follow the node, not the table, when
   ** history spans a key-shape change. */
   c->intKey = c->rootIntKey ? prollyCursorIntKey(&c->tblCur) : 0;
-  prollyCursorValue(&c->tblCur, &pVal, &nVal);
+  {
+    int rc = prollyCursorValueFull(&c->tblCur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( pVal && nVal>0 ){
     c->pVal = sqlite3_malloc(nVal);
     if( !c->pVal ) return SQLITE_NOMEM;

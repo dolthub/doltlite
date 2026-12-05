@@ -70,6 +70,43 @@ catalog_hash() {
   run_query "$db" "$name" "SELECT dolt_hashof_catalog();" | tr -d '\n'
 }
 
+# The name table t was created under: its renames followed back from t.
+table_origin() {
+  python3 - "$1" <<'PYEOF'
+import re, sys
+name = "t"
+for stmt in reversed(sys.argv[1].split(";")):
+    m = re.match(r"\s*ALTER\s+TABLE\s+(\w+)\s+RENAME\s+TO\s+(\w+)\s*$", stmt, re.I | re.S)
+    if m and m.group(2).lower() == name.lower():
+        name = m.group(1)
+    elif re.match(r"\s*CREATE\s+TABLE\s+%s\b" % re.escape(name), stmt, re.I):
+        break
+print(name.lower())
+PYEOF
+}
+
+# A catalog records each table's identity, which comes from the name it was
+# created under and survives a rename. Two histories that end in the same
+# schema therefore share a catalog exactly when they created the table under
+# the same name. The row and schema hashes above do not depend on that.
+assert_catalog_by_origin() {
+  local name="$1" a="$2" b="$3"
+  local origin_a origin_b
+  origin_a=$(table_origin "$4")
+  origin_b=$(table_origin "$5")
+  if [ "$origin_a" = "$origin_b" ]; then
+    assert_equal "$name" "$a" "$b"
+  elif [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]; then
+    PASS=$((PASS+1))
+    echo "  PASS: $name (created as $origin_a and as $origin_b)"
+  else
+    FAIL=$((FAIL+1))
+    FAILED="$FAILED $name"
+    echo "  FAIL: $name"
+    echo "    created as $origin_a and as $origin_b, yet catalogs match: $a"
+  fi
+}
+
 assert_equal() {
   local name="$1"
   local a="$2"
@@ -340,8 +377,10 @@ run_ddl_case() {
   assert_hash_shape "${family}_ddl_catalog_hash_shape_a" "$cat_a"
   assert_hash_shape "${family}_ddl_catalog_hash_shape_b" "$cat_b"
   assert_hash_shape "${family}_ddl_catalog_hash_shape_c" "$cat_c"
-  assert_equal "${family}_ddl_catalog_hash_a_vs_b" "$cat_a" "$cat_b"
-  assert_equal "${family}_ddl_catalog_hash_a_vs_c" "$cat_a" "$cat_c"
+  assert_catalog_by_origin "${family}_ddl_catalog_hash_a_vs_b" \
+    "$cat_a" "$cat_b" "$history_a" "$history_b"
+  assert_catalog_by_origin "${family}_ddl_catalog_hash_a_vs_c" \
+    "$cat_a" "$cat_c" "$history_a" "$history_c"
 
   echo ""
 }

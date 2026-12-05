@@ -3,6 +3,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "chunk_store_int.h"
+#include "prolly_overflow.h"
 #include "prolly_chunk_walk.h"
 #include "prolly_hashset.h"
 #include "../ext/blake3/blake3.h"
@@ -554,6 +555,7 @@ void csSerializeManifest(const ChunkStore *cs, u8 *aBuf){
 
   CS_WRITE_I64(aBuf + CS_MANIFEST_WAL_OFFSET_OFF, cs->wal.iWalOffset);
   memcpy(aBuf + CS_MANIFEST_REFS_HASH_OFF, cs->refs.refsHash.data, PROLLY_HASH_SIZE);
+  memcpy(aBuf + CS_MANIFEST_STORE_ID_OFF, cs->aStoreId, CS_STORE_ID_SIZE);
 }
 
 static void csManifestHashOffset(blake3_hasher *pHasher, i64 iOffset){
@@ -753,6 +755,7 @@ static int csReadManifest(ChunkStore *cs){
     cs->wal.iWalOffset = iWalOffset;
   }
   memcpy(cs->refs.refsHash.data, aBuf + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+  memcpy(cs->aStoreId, aBuf + CS_MANIFEST_STORE_ID_OFF, CS_STORE_ID_SIZE);
 
   return SQLITE_OK;
 }
@@ -826,6 +829,8 @@ static int csOpen(
   int emptyFile = 0;
 
   memset(cs, 0, sizeof(*cs));
+  /* Kept only if this handle creates the file; an existing manifest's wins. */
+  sqlite3_randomness(CS_STORE_ID_SIZE, cs->aStoreId);
   csIndexCacheSetBudget(cs, 200*1024);
   if( !pVfs ){
     pVfs = sqlite3_vfs_find(0);
@@ -1434,6 +1439,7 @@ int chunkStoreClose(ChunkStore *cs){
   csDropTxnSequences(cs);
   chunkStoreFreeWsBranches(cs);
   sqlite3_mutex_free(cs->pLockMutex);
+  prollyOverflowCacheFree(cs);
   memset(cs, 0, sizeof(*cs));
   return SQLITE_OK;
 }
@@ -1967,7 +1973,8 @@ void csFillChunkHdr(u8 *p, const ProllyHash *pHash, u32 size){
   CS_WRITE_U32(p + CS_WAL_CHUNK_LEN_OFF, size);
 }
 
-#define CS_COMMIT_V2 2
+#define CS_COMMIT_V3 3
+#define CS_COMMIT_HDR_SIZE 4
 #define CS_COMMIT_MAX_PARENTS 8
 #define CS_ANCESTOR_WALK_MAX 65536
 
@@ -1981,8 +1988,9 @@ static int csDecodeCommitParents(
   const u8 *pEnd = data + nData;
   int nPar, i;
   *pnParents = 0;
-  if( nData < 2 + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
-  if( *p++ != CS_COMMIT_V2 ) return 0;
+  if( nData < CS_COMMIT_HDR_SIZE + 1 + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
+  if( p[0]!='D' || p[1]!='C' || p[2]!='M' || p[3]!=CS_COMMIT_V3 ) return 0;
+  p += CS_COMMIT_HDR_SIZE;
   nPar = *p++;
   if( nPar > CS_COMMIT_MAX_PARENTS ) return 0;
   if( pEnd - p < nPar*PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
@@ -1999,7 +2007,14 @@ static int csDecodeCommitParents(
     if( pEnd - p < len ) return 0;
     p += len;
   }
-  if( p != pEnd ) return 0;
+  while( p != pEnd ){
+    u32 nExt;
+    if( pEnd - p < 5 ) return 0;
+    nExt = (u32)p[1] | ((u32)p[2]<<8) | ((u32)p[3]<<16) | ((u32)p[4]<<24);
+    p += 5;
+    if( nExt > (u32)(pEnd - p) ) return 0;
+    p += nExt;
+  }
   *pnParents = nPar;
   return 1;
 }
@@ -2739,16 +2754,13 @@ static int csCopyDrainWalk(
     int has = 0;
     u8 *pData = 0;
     int nData = 0;
-    int nPhys = 0;
     rc = chunkStoreHas(pDest, &cur, &has);
     if( rc!=SQLITE_OK ) break;
     if( has ){
-      rc = chunkStoreGetSparse(pDest, &cur, &pData, &nData, &nPhys);
+      rc = chunkStoreGet(pDest, &cur, &pData, &nData);
       if( rc!=SQLITE_OK ) break;
-      if( nPhys==nData ){
-        rc = doltliteEnumerateChunkChildren(pData, nData,
-                                            csCopyWalkChildCb, pWalk);
-      }
+      rc = doltliteEnumerateChunkChildren(pData, nData,
+                                          csCopyWalkChildCb, pWalk);
       sqlite3_free(pData);
     }else{
       rc = chunkStoreGet(pSrc, &cur, &pData, &nData);

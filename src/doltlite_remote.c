@@ -139,6 +139,7 @@ typedef struct SyncEnqCtx SyncEnqCtx;
 struct SyncEnqCtx {
   SyncQueue *q;
   ProllyHashSet *seen;
+  ProllyHashSet *pChildless;
   int nChild;
 };
 
@@ -153,6 +154,37 @@ static int syncChildCb(void *pCtx, const ProllyHash *pHash){
   return rc;
 }
 
+static int syncChildlessCb(void *pCtx, const ProllyHash *pHash){
+  SyncEnqCtx *ctx = (SyncEnqCtx*)pCtx;
+  int rc = SQLITE_OK;
+  if( ctx->pChildless && !prollyHashIsEmpty(pHash) ){
+    rc = prollyHashSetAdd(ctx->pChildless, pHash);
+  }
+  return rc==SQLITE_OK ? syncChildCb(pCtx, pHash) : rc;
+}
+
+/* pChildless, when set, collects the children that need no walk of their
+** own. */
+static int syncEnqueueChildrenEx(
+  const u8 *data,
+  int nData,
+  SyncQueue *q,
+  ProllyHashSet *seen,
+  ProllyHashSet *pChildless,
+  int *pnChild
+){
+  SyncEnqCtx ctx;
+  int rc;
+  ctx.q = q;
+  ctx.seen = seen;
+  ctx.pChildless = pChildless;
+  ctx.nChild = 0;
+  rc = doltliteEnumerateChunkChildrenEx(data, nData, syncChildCb,
+                                        syncChildlessCb, &ctx);
+  if( pnChild ) *pnChild = ctx.nChild;
+  return rc;
+}
+
 static int syncEnqueueChildren(
   const u8 *data,
   int nData,
@@ -160,14 +192,7 @@ static int syncEnqueueChildren(
   ProllyHashSet *seen,
   int *pnChild
 ){
-  SyncEnqCtx ctx;
-  int rc;
-  ctx.q = q;
-  ctx.seen = seen;
-  ctx.nChild = 0;
-  rc = doltliteEnumerateChunkChildren(data, nData, syncChildCb, &ctx);
-  if( pnChild ) *pnChild = ctx.nChild;
-  return rc;
+  return syncEnqueueChildrenEx(data, nData, q, seen, 0, pnChild);
 }
 
 static int remoteValidateGraphEx(
@@ -180,6 +205,7 @@ static int remoteValidateGraphEx(
 ){
   SyncQueue queue;
   ProllyHashSet seen;
+  ProllyHashSet childless;
   ProllyHash hash;
   int rc;
   int i;
@@ -188,6 +214,12 @@ static int remoteValidateGraphEx(
   if( rc!=SQLITE_OK ) return rc;
   rc = prollyHashSetInit(&seen, 256);
   if( rc!=SQLITE_OK ){
+    syncQueueFree(&queue);
+    return rc;
+  }
+  rc = prollyHashSetInit(&childless, 256);
+  if( rc!=SQLITE_OK ){
+    prollyHashSetFree(&seen);
     syncQueueFree(&queue);
     return rc;
   }
@@ -202,7 +234,8 @@ static int remoteValidateGraphEx(
     u8 *pData = 0;
     int nData = 0;
     if( pTrusted && prollyHashSetContains(pTrusted, &hash) ) continue;
-    if( pLeaves && prollyHashSetContains(pLeaves, &hash) ){
+    if( (pLeaves && prollyHashSetContains(pLeaves, &hash))
+     || prollyHashSetContains(&childless, &hash) ){
       int has = 0;
       rc = chunkStoreHas(pStore, &hash, &has);
       if( rc==SQLITE_OK && !has ){
@@ -217,10 +250,11 @@ static int remoteValidateGraphEx(
       rc = SQLITE_CORRUPT;
     }
     if( rc==SQLITE_OK ){
-      rc = syncEnqueueChildren(pData, nData, &queue, &seen, 0);
+      rc = syncEnqueueChildrenEx(pData, nData, &queue, &seen, &childless, 0);
     }
     sqlite3_free(pData);
   }
+  prollyHashSetFree(&childless);
   prollyHashSetFree(&seen);
   syncQueueFree(&queue);
   return rc;
@@ -1556,6 +1590,24 @@ static int scopedNamedSetsMatch(
   return 1;
 }
 
+/* Upstreams are the receiver's own configuration; no push changes them. */
+static int scopedUpstreamsMatch(const RefsTable *pCur, const RefsTable *pInc){
+  int i, j;
+  if( pCur->nUpstreams!=pInc->nUpstreams ) return 0;
+  for(i=0; i<pCur->nUpstreams; i++){
+    const UpstreamRef *a = &pCur->aUpstreams[i];
+    for(j=0; j<pInc->nUpstreams; j++){
+      if( scopedSameText(pInc->aUpstreams[j].zName, a->zName) ) break;
+    }
+    if( j>=pInc->nUpstreams
+     || !scopedSameText(pInc->aUpstreams[j].zRemote, a->zRemote)
+     || !scopedSameText(pInc->aUpstreams[j].zBranch, a->zBranch) ){
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int scopedTrackingMatch(const TrackingBranch *aCur, int nCur,
                                const TrackingBranch *aInc, int nInc){
   int i, j;
@@ -1624,8 +1676,9 @@ static int scopedCatalogIsEmpty(
     ProllyHash root;
     int nSkip;
     u32 iTable;
-    int nFixed = version==CATALOG_FORMAT_V3 ?
-                 CAT_ENTRY_FIXED_SIZE_V3 : CAT_ENTRY_FIXED_SIZE_V4;
+    int nIdent = version==CATALOG_FORMAT_V6 ? CAT_ENTRY_IDENT_SIZE : 0;
+    int nFixed = nIdent + (version==CATALOG_FORMAT_V3 ?
+                 CAT_ENTRY_FIXED_SIZE_V3 : CAT_ENTRY_FIXED_SIZE_V4);
     if( pEnd-q<nFixed ){
       sqlite3_free(pData);
       return SQLITE_CORRUPT;
@@ -1639,7 +1692,7 @@ static int scopedCatalogIsEmpty(
       nSkip = q[0] | (q[1]<<8);
       q += 2;
     }else{
-      q += CAT_ENTRY_FIXED_SIZE_V4 - 6;
+      q += CAT_ENTRY_FIXED_SIZE_V4 - 6 + nIdent;
       nSkip = (q[0] | (q[1]<<8))
             + (q[2] | (q[3]<<8))
             + (q[4] | (q[5]<<8));
@@ -1654,7 +1707,7 @@ static int scopedCatalogIsEmpty(
   }else{
     *pEmpty = 0;
   }
-  if( *pEmpty && version==CATALOG_FORMAT_V5 ){
+  if( *pEmpty && version>=CATALOG_FORMAT_V5 ){
     for(i=CAT_HEADER_SIZE_V3; i<CAT_HEADER_SIZE_V5; i++){
       if( pData[i]!=0 ){
         *pEmpty = 0;
@@ -1806,7 +1859,8 @@ static int remoteValidateScopedRefsUpdate(
    || !scopedNamesAreUnique(aIncTag, nIncTag, (int)sizeof(TagRef))
    || !scopedNamesAreUnique(aIncRem, nIncRem, (int)sizeof(RemoteRef))
    || !scopedNamesAreUnique(aIncSeq, nIncSeq, (int)sizeof(SequenceRef))
-   || !scopedTrackingIsUnique(aIncTrk, nIncTrk) ){
+   || !scopedTrackingIsUnique(aIncTrk, nIncTrk)
+   || !scopedUpstreamsMatch(pBasis, &inc.refs) ){
     rc = SQLITE_CONSTRAINT;
     goto done;
   }
@@ -1944,8 +1998,10 @@ static int remoteCatalogSequences(
         DoltliteSerialValue name, seq;
         const u8 *pValue;
         int nValue;
-        prollyCursorValue(&cursor, &pValue, &nValue);
-        rc = doltliteParseRecordStrict(pValue, nValue, &info);
+        rc = prollyCursorValueFull(&cursor, &pValue, &nValue);
+        if( rc==SQLITE_OK ){
+          rc = doltliteParseRecordStrict(pValue, nValue, &info);
+        }
         if( rc==SQLITE_OK && info.nField!=2 ) rc = SQLITE_CORRUPT;
         if( rc==SQLITE_OK ){
           rc = doltliteSerialValueFromPayload(pValue, nValue,
@@ -2964,6 +3020,7 @@ static int remotePrepareCloneRefs(
     }
   }
   csFreeRemotes(pStore);
+  csFreeUpstreams(pStore);
   csFreeTracking(pStore);
   rc = chunkStoreAddRemote(pStore, zRemoteName, zUrl);
   bKeepIsBranch = zKeep && zKeep[0]
@@ -3010,6 +3067,11 @@ static int remotePrepareCloneRefs(
       }
       if( zCheckout ) rc = chunkStoreSetDefaultBranch(pStore, zCheckout);
     }
+  }
+  refsTableGetBranches(&pStore->refs, &nBranch, &aBranch);
+  for(i=0; i<nBranch && rc==SQLITE_OK; i++){
+    rc = chunkStoreSetUpstream(pStore, aBranch[i].zName, zRemoteName,
+                               aBranch[i].zName);
   }
   sqlite3_free(zKeepOwned);
   return rc;

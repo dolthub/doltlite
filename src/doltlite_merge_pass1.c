@@ -851,8 +851,8 @@ static int mergeSeqLoad(
     const u8 *pVal = 0;
     int nVal = 0;
     DoltliteRecordInfo info = {0};
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = doltliteParseRecordStrict(pVal, nVal, &info);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &info);
     if( rc==SQLITE_OK && info.nField<2 ) rc = SQLITE_CORRUPT;
     if( rc==SQLITE_OK ){
       rc = DOLTLITE_GROW_ARRAY(&a, &nAlloc, n + 1, 16);

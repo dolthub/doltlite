@@ -292,7 +292,7 @@ int doltliteCatalogReadMeta(sqlite3 *db, const ProllyHash *hash,
   rc = chunkStoreGet(doltliteGetChunkStore(db),hash,&data,&n);
   if( rc!=SQLITE_OK ) return rc;
   if( !catalogParseHeaderEx(data,n,&format,&count,&entries) ) rc = SQLITE_CORRUPT;
-  else if( format==CATALOG_FORMAT_V5 ){
+  else if( format>=CATALOG_FORMAT_V5 ){
     *userVersion = prollyBtreeGetU32LE(data+CAT_HEADER_SIZE_V3);
     *applicationId = prollyBtreeGetU32LE(data+CAT_HEADER_SIZE_V3+4);
   }
@@ -313,6 +313,7 @@ struct CatalogEntryMeta {
 typedef struct CatalogSerializeEntry CatalogSerializeEntry;
 struct CatalogSerializeEntry {
   Pgno iTable;
+  u64 iIdent;
   ProllyHash root;
   ProllyHash schemaHash;
   u8 flags;
@@ -562,6 +563,27 @@ done:
   *ppMeta = aMeta;
   *pnMeta = nMeta;
   return SQLITE_OK;
+}
+
+/* A table's identity is a hash of the name it was created with, so the same
+** CREATE TABLE gives the same catalog on every branch and clone, as it did
+** before tables had identities. A second table created under a name another
+** table still carries the identity of takes the next value in the sequence. */
+static u64 catalogMintIdent(
+  const struct TableEntry *aTables, int nTables, const char *zName
+){
+  u32 salt;
+  for(salt=0; ; salt++){
+    u64 h = 0xcbf29ce484222325ULL ^ salt;
+    const unsigned char *z;
+    int i;
+    for(z=(const unsigned char*)zName; *z; z++){
+      h = (h ^ sqlite3UpperToLower[*z]) * 0x100000001b3ULL;
+    }
+    if( h==0 ) continue;
+    for(i=0; i<nTables && aTables[i].iIdent!=h; i++){}
+    if( i==nTables ) return h;
+  }
 }
 
 static int catalogSerializeEntryCmp(const void *a, const void *b){
@@ -912,7 +934,8 @@ static int loadSchemaCatalogRows(
     const u8 *pVal;
     int nVal;
     DoltliteRecordInfo ri = {0};
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( pVal && nVal>0 ){
       char *zType = 0, *zName = 0, *zTblName = 0, *zSql = 0;
       i64 iRootpage = 0;
@@ -1319,9 +1342,6 @@ int doltliteDisjoinCatalogEntries(
     pMaster->root = master.root;
     for(i=0; i<nStaged; i++){
       if( aStaged[i].iTable>1 ){
-        if( aStaged[i].iRenameTable==0 ){
-          aStaged[i].iRenameTable = aStaged[i].iTable;
-        }
         aStaged[i].iTable += offset;
       }
     }
@@ -2065,6 +2085,17 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
      && pBtree->bSchemaChangedTxn ){
       for(i=0; i<nTables; i++) aTables[i].iCommitTable = aSorted[i].iTable;
     }
+    for(i=0; i<nTables; i++){
+      if( aTables[i].iTable<=1 || !aSorted[i].zType || !aSorted[i].zName
+       || strcmp(aSorted[i].zType, "table")!=0 ){
+        continue;
+      }
+      if( aTables[i].iIdent==0 ){
+        aTables[i].iIdent = catalogMintIdent(aTables, nTables,
+                                             aSorted[i].zName);
+      }
+      aSorted[i].iIdent = aTables[i].iIdent;
+    }
     qsort(aSorted, nTables, sizeof(CatalogSerializeEntry), catalogSerializeEntryCmp);
   }
   sqlite3_free(aRowRef);
@@ -2109,12 +2140,13 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
     size_t nTbl = aSorted[i].zTblName ? strlen(aSorted[i].zTblName) : 0;
     if( nType>0xffff || nName>0xffff || nTbl>0xffff
      || sz > 0x7FFFFFFF - (4 + 1 + PROLLY_HASH_SIZE*2 + 6
+                           + CAT_ENTRY_IDENT_SIZE
                            + (int)nType + (int)nName + (int)nTbl) ){
       rc = SQLITE_TOOBIG;
       goto cleanup;
     }
-    sz += 4 + 1 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 6
-        + (int)nType + (int)nName + (int)nTbl;
+    sz += 4 + 1 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + CAT_ENTRY_IDENT_SIZE
+        + 6 + (int)nType + (int)nName + (int)nTbl;
   }
 
   buf = sqlite3_malloc(sz);
@@ -2124,7 +2156,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
   }
   q = buf;
 
-  *q++ = CATALOG_FORMAT_V5;
+  *q++ = CATALOG_FORMAT_V6;
   putU32LE(q, (u32)nTables);
   q += 4;
   putU32LE(q, userVersion);
@@ -2145,6 +2177,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
     q += PROLLY_HASH_SIZE;
     memcpy(q, e->schemaHash.data, PROLLY_HASH_SIZE);
     q += PROLLY_HASH_SIZE;
+    for(j=0; j<CAT_ENTRY_IDENT_SIZE; j++) *q++ = (u8)(e->iIdent>>(8*j));
     q[0]=(u8)nType; q[1]=(u8)(nType>>8); q+=2;
     q[0]=(u8)nName; q[1]=(u8)(nName>>8); q+=2;
     q[0]=(u8)nTbl; q[1]=(u8)(nTbl>>8); q+=2;
@@ -2259,7 +2292,7 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
   }
   if( !buf || !catalogParseHeaderEx(buf, nData, &iFormat, &nTables, &pEntries)
    || nTables!=pBtree->cat.n
-   || iFormat!=CATALOG_FORMAT_V5 ){
+   || iFormat!=CATALOG_FORMAT_V6 ){
     sqlite3_free(buf);
     return SQLITE_NOTFOUND;
   }
@@ -2408,7 +2441,7 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
   aMetaNew[BTREE_USER_VERSION] = pBtree->aMeta[BTREE_USER_VERSION];
   aMetaNew[BTREE_INCR_VACUUM] = pBtree->aMeta[BTREE_INCR_VACUUM];
   aMetaNew[BTREE_APPLICATION_ID] = pBtree->aMeta[BTREE_APPLICATION_ID];
-  if( iFormat==CATALOG_FORMAT_V5 ){
+  if( iFormat>=CATALOG_FORMAT_V5 ){
     aMetaNew[BTREE_USER_VERSION] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3);
     aMetaNew[BTREE_APPLICATION_ID] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3 + 4);
   }
@@ -2436,6 +2469,7 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
     }
     memcpy(pTE->root.data, e.pRoot, PROLLY_HASH_SIZE);
     memcpy(pTE->schemaHash.data, e.pSchemaHash, PROLLY_HASH_SIZE);
+    if( e.iIdent ) pTE->iIdent = e.iIdent;
     if( iFormat!=CATALOG_FORMAT_V3 ){
       pTE->tableRootKnown = 1;
       if( e.nType==5 && memcmp(e.pType, "table", 5)==0 ){

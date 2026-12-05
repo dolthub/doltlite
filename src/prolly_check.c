@@ -7,6 +7,7 @@
 #include "prolly_hash.h"
 #include "prolly_cursor.h"
 #include "prolly_check.h"
+#include "prolly_overflow.h"
 #include "chunk_store.h"
 #include <string.h>
 
@@ -146,6 +147,27 @@ static int checkSubtree(
     prollyNodeKey(&node, i, &pKey, &nKey);
     if( isInt ){
       iKey = prollyNodeIntKey(&node, i);
+    }
+
+    if( node.level==0 ){
+      const u8 *pVal;
+      int nVal;
+      int nAvail;
+      ProllyOverflowRef ref;
+      prollyNodeValueSpan(&node, i, &pVal, &nVal, &nAvail);
+      if( nAvail>0 && pVal[0]==0
+       ? (nAvail<nVal || prollyOverflowParse(pVal, nVal, &ref)!=SQLITE_OK)
+       : nVal>PROLLY_OVERFLOW_THRESHOLD ){
+        if( pzErr ){
+          *pzErr = sqlite3_mprintf(
+            "leaf value at idx=%d is neither inline nor a reference: %d bytes",
+            i, nVal);
+        }
+        sqlite3_free(pFirstKey);
+        sqlite3_free(pPrevKey);
+        sqlite3_free(pData);
+        return SQLITE_CORRUPT;
+      }
     }
 
     if( i==0 && node.level==0 && ppFirstKey ){

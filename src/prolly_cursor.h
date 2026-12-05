@@ -38,6 +38,8 @@ struct ProllyCursor {
   u8 eState;
   /* One restored prefix. OP_Column holds this until the cursor moves. */
   u8 aPrefixExpand[PROLLY_PREFIX_EXPAND + PROLLY_NODE_BUFFER_SLOP];
+  /* The last value prollyCursorValueFull() had to fetch. */
+  u8 *pFullVal;
 };
 
 #define PROLLY_CURSOR_VALID    0
@@ -68,6 +70,10 @@ void prollyCursorKey(ProllyCursor *cur, const u8 **ppKey, int *pnKey);
 i64 prollyCursorIntKey(ProllyCursor *cur);
 
 void prollyCursorValue(ProllyCursor *cur, const u8 **ppVal, int *pnVal);
+
+/* The value itself where prollyCursorValue() would give a reference to it.
+** It stays valid until the next call on this cursor or its close. */
+int prollyCursorValueFull(ProllyCursor *cur, const u8 **ppVal, int *pnVal);
 
 void prollyCursorReleaseAll(ProllyCursor *cur);
 

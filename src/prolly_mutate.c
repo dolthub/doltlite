@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_mutate.h"
+#include "prolly_overflow.h"
 #include "prolly_cursor.h"
 #include "prolly_check.h"
 #include "prolly_xxhash.h"
@@ -56,7 +57,7 @@ static int buildFromEdits(
     ProllyMutMapEntry *pEntry = prollyMutMapIterEntry(&iter);
     prollyStatAdd(pMut->pEdits->pStats, nPendingMerge, 1);
     if( pEntry->op==PROLLY_EDIT_INSERT ){
-      rc = prollyChunkerAddZeroTail(&chunker, pEntry->pKey, pEntry->nKey,
+      rc = prollyChunkerAddStored(&chunker, pEntry->pKey, pEntry->nKey,
                                     pEntry->pVal, pEntry->nVal,
                                     pEntry->nZeroTail);
       if( rc!=SQLITE_OK ){
@@ -132,12 +133,12 @@ static int mergeLeaf(
       const u8 *pVal;
       int nVal, nAvail;
       prollyNodeValueSpanInline(pLeaf, j, &pVal, &nVal, &nAvail);
-      rc = prollyChunkerAdd(pCh, pCurKey, nCurKey, pVal, nVal);
+      rc = prollyChunkerAddStored(pCh, pCurKey, nCurKey, pVal, nVal, 0);
       if( rc!=SQLITE_OK ) return rc;
       j++;
     }else{
       if( pEd->op==PROLLY_EDIT_INSERT ){
-        rc = prollyChunkerAddZeroTail(pCh, pEd->pKey, pEd->nKey,
+        rc = prollyChunkerAddStored(pCh, pEd->pKey, pEd->nKey,
                                       pEd->pVal, pEd->nVal, pEd->nZeroTail);
         if( rc!=SQLITE_OK ) return rc;
       }
@@ -151,7 +152,7 @@ static int mergeLeaf(
     while( prollyMutMapIterValid(pIter) ){
       ProllyMutMapEntry *pEd = prollyMutMapIterEntry(pIter);
       if( pEd->op==PROLLY_EDIT_INSERT ){
-        rc = prollyChunkerAddZeroTail(pCh, pEd->pKey, pEd->nKey,
+        rc = prollyChunkerAddStored(pCh, pEd->pKey, pEd->nKey,
                                       pEd->pVal, pEd->nVal, pEd->nZeroTail);
         if( rc!=SQLITE_OK ) return rc;
       }
@@ -1561,7 +1562,73 @@ replace_batch_cleanup:
   return rc;
 }
 
+static int mutateFlushEdits(ProllyMutator *pMut);
+
+typedef struct MutateOverflowSwap MutateOverflowSwap;
+struct MutateOverflowSwap {
+  int iEntry;
+  u8 *pVal;
+  int nVal;
+  i64 nZeroTail;
+  u8 *pRef;
+};
+
+/* An edit map holds values. The paths below copy an edit into a leaf as it
+** is, so each value that needs a reference is replaced by one for the length
+** of the flush; cursors still read pending rows from the map afterwards. */
 int prollyMutateFlush(ProllyMutator *pMut){
+  ProllyMutMap *mm = pMut->pEdits;
+  MutateOverflowSwap *aSwap = 0;
+  int nSwap = 0;
+  int nAlloc = 0;
+  int rc = SQLITE_OK;
+  int i;
+
+  for(i=0; i<mm->nEntries && rc==SQLITE_OK; i++){
+    ProllyMutMapEntry *e = &mm->aEntries[i];
+    u8 *pRef = 0;
+    int nRef = 0;
+    if( e->op!=PROLLY_EDIT_INSERT
+     || !prollyOverflowNeeded(e->pVal, e->nVal, e->nZeroTail) ){
+      continue;
+    }
+    if( nSwap==nAlloc ){
+      int nNew = nAlloc ? nAlloc*2 : 8;
+      MutateOverflowSwap *aNew = sqlite3_realloc64(aSwap,
+          (u64)nNew*sizeof(MutateOverflowSwap));
+      if( !aNew ){
+        rc = SQLITE_NOMEM;
+        break;
+      }
+      aSwap = aNew;
+      nAlloc = nNew;
+    }
+    rc = prollyOverflowEncode(pMut->pStore, e->pVal, e->nVal, e->nZeroTail,
+                              &pRef, &nRef);
+    if( rc!=SQLITE_OK ) break;
+    aSwap[nSwap].iEntry = i;
+    aSwap[nSwap].pVal = e->pVal;
+    aSwap[nSwap].nVal = e->nVal;
+    aSwap[nSwap].nZeroTail = e->nZeroTail;
+    aSwap[nSwap].pRef = pRef;
+    nSwap++;
+    e->pVal = pRef;
+    e->nVal = nRef;
+    e->nZeroTail = 0;
+  }
+  if( rc==SQLITE_OK ) rc = mutateFlushEdits(pMut);
+  for(i=0; i<nSwap; i++){
+    ProllyMutMapEntry *e = &mm->aEntries[aSwap[i].iEntry];
+    e->pVal = aSwap[i].pVal;
+    e->nVal = aSwap[i].nVal;
+    e->nZeroTail = aSwap[i].nZeroTail;
+    sqlite3_free(aSwap[i].pRef);
+  }
+  sqlite3_free(aSwap);
+  return rc;
+}
+
+static int mutateFlushEdits(ProllyMutator *pMut){
   int rc;
 
   assert( pMut!=0 && pMut->pEdits!=0 && pMut->pStore!=0 );

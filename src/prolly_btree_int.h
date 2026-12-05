@@ -12,6 +12,7 @@
 #include "prolly_hashset.h"
 #include "prolly_mutmap.h"
 #include "prolly_mutate.h"
+#include "prolly_overflow.h"
 #include "prolly_chunk_walk.h"
 #include "pager_shim.h"
 #include "doltlite_commit.h"
@@ -431,6 +432,12 @@ struct Btree {
   char *zBranch;
   char *zAuthorName;
   char *zAuthorEmail;
+  int (*xCommitSign)(void*, const char*, const unsigned char*, int,
+                     unsigned char**, int*, char**);
+  void *pCommitSignArg;
+  char *zSigningKey;
+  char *zSignErr;
+  u8 bSignNext;
   u8 isDetached;
   ProllyHash headCommit;
   DoltVcState vc;
@@ -594,6 +601,8 @@ int serializeUnpackedRecordBuffer(
   UnpackedRecord *pRec, u8 **ppBuf, int *pnAlloc, int *pnOut
 );
 int mutMapShouldDrain(BtCursor *pCur);
+int prollyBtreeCursorTreeOverflow(BtCursor *pCur, ProllyOverflowRef *pRef,
+                                  int *pRc);
 int cacheCursorPayloadZeroTail(BtCursor *pCur, const u8 *pData,
                                int nData, i64 nZeroTail);
 int currentMutMapEntry(BtCursor *pCur, ProllyMutMapEntry **ppEntry);
@@ -746,10 +755,7 @@ void refreshCursorRoot(BtCursor*);
 int applyMutMapToTableRoot(BtShared*, struct TableEntry*, ProllyMutMap*);
 void doltliteBtreeCarryNocaseNulMemo(struct TableEntry*, ProllyMutMap*,
                                      const ProllyHash*);
-void doltliteBtreeCarryNumericDescMemo(struct TableEntry*, ProllyMutMap*,
-                                       const ProllyHash*);
 int doltliteBtreeNocaseNulInsert(BtCursor*, const u8*, int);
-int doltliteBtreeNumericDescInsert(BtCursor*, const u8*, int);
 void doltliteBtreeDropOrderMemos(Btree*);
 int flushAllPending(Btree*, BtShared*, Pgno);
 void doltliteBtreeReleasePresence(Btree *p);
@@ -794,6 +800,7 @@ void doltliteBtreeBackupFinish(Btree*);
 void doltliteInvalidateBtreeWorkingState(Btree*);
 int doltliteBtreePrepareBackupBranch(Btree*, ChunkStore*, char**, ProllyHash*);
 void doltliteBtreeInstallBackupBranch(Btree*, char*);
+void doltliteFreeSessionIdentity(Btree*);
 BtShared *doltliteGetBtShared(sqlite3*);
 ProllyCache *doltliteGetCache(sqlite3*);
 int doltliteRegister(sqlite3*);

@@ -206,34 +206,54 @@ foreach key {INTEGER INT} {
           }
           if {$reopen} {db close; sqlite3 db test.db}
           set prefix "ignored-rename-conservative-$key-$rows-$change-$stage-$reopen"
+          # A rename into an ignored name is one change that cannot be staged
+          # in part, so nothing is. A drop beside a new ignored table is a
+          # drop, which stages and commits; the ignored table stays out.
+          set committed [expr {$change eq "drop-create"
+                               && [string match commit-* $stage]}]
+          set staged [expr {$change eq "drop-create" && !$committed}]
           switch $stage {
             named {execsql {SELECT dolt_add('keep')}}
             dot {execsql {SELECT dolt_add('.')}}
             all {execsql {SELECT dolt_add('-A')}}
-            commit-all {
-              do_catchsql_test $prefix-commit {
-                SELECT dolt_commit('-Am','ignored rename');
-              } {1 {nothing to commit, working tree clean (use dolt_add to stage changes)}}
-            }
-            commit-modified {
-              do_catchsql_test $prefix-commit {
-                SELECT dolt_commit('-am','ignored rename');
-              } {1 {nothing to commit, working tree clean (use dolt_add to stage changes)}}
+            commit-all - commit-modified {
+              set flag [expr {$stage eq "commit-all" ? "-Am" : "-am"}]
+              if {$committed} {
+                do_test $prefix-commit {
+                  string length [db one "SELECT dolt_commit('$flag','ignored rename')"]
+                } 40
+              } else {
+                do_catchsql_test $prefix-commit "
+                  SELECT dolt_commit('$flag','ignored rename');
+                " {1 {nothing to commit, working tree clean (use dolt_add to stage changes)}}
+              }
             }
           }
           foreach phase {first reopen} {
             if {$phase eq "reopen"} {db close; sqlite3 db test.db}
             do_execsql_test $prefix-$phase-staged {
-              SELECT count(*) FROM dolt_status WHERE staged=1;
-            } 0
-            do_execsql_test $prefix-$phase-head {
-              SELECT dolt_hashof('HEAD');
-            } $head
-            do_execsql_test $prefix-$phase-preserved {
-              SELECT * FROM dolt_at_keep('HEAD') ORDER BY id;
-              SELECT * FROM scratch_x ORDER BY id;
-              PRAGMA integrity_check;
-            } [concat $expected $expected ok]
+              SELECT table_name, status FROM dolt_status WHERE staged=1;
+            } [expr {$staged ? {keep deleted} : {}}]
+            do_test $prefix-$phase-head {
+              expr {[db one {SELECT dolt_hashof('HEAD')}] eq $head}
+            } [expr {!$committed}]
+            if {$committed} {
+              do_catchsql_test $prefix-$phase-preserved {
+                SELECT * FROM dolt_at_keep('HEAD');
+              } {1 {table not found: keep at HEAD}}
+              do_execsql_test $prefix-$phase-ignored-stays-out {
+                SELECT count(*) FROM dolt_schema_diff('HEAD~1','HEAD')
+                 WHERE to_table_name='scratch_x';
+                SELECT * FROM scratch_x ORDER BY id;
+                PRAGMA integrity_check;
+              } [concat 0 $expected ok]
+            } else {
+              do_execsql_test $prefix-$phase-preserved {
+                SELECT * FROM dolt_at_keep('HEAD') ORDER BY id;
+                SELECT * FROM scratch_x ORDER BY id;
+                PRAGMA integrity_check;
+              } [concat $expected $expected ok]
+            }
           }
         }
       }
