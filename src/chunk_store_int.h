@@ -34,6 +34,7 @@ struct CsReadLock {
 
 int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,
                CsFileLock *ppFile, char **pzName);
+int csOsLockExclusive(sqlite3_file *pFile, int maxRetries);
 int csReadLock(ChunkStore *cs, CsReadLock *pLock);
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
 int csWasmReplaceLockedFile(ChunkStore *cs, const char *zTmp, int *pRetainTmp, int *pReplaced);
@@ -63,10 +64,16 @@ int csOpenWithOptions(ChunkStore *cs, sqlite3_vfs *pVfs,
                       const char *zFilename, int flags, int noReadLock);
 int csSyncFile(ChunkStore *cs);
 int csClampedSectorSize(sqlite3_file *pFile);
+i64 csAlignUpSector(i64 off, int sectorSize);
 int csTailHasRecord(ChunkStore *cs, i64 physSize, int *pHas);
 int csTailHasRecordAt(ChunkStore *cs, i64 iOff, i64 physSize, int *pHas);
+int csWalkWalTail(ChunkStore *cs, i64 iFrom, i64 iEnd, int sectorSize,
+                  int bValidateManifest, int bStopAtFirstRoot,
+                  int *pHasRoot, i64 *pLastRootEnd);
 int csTailHasSealedRoot(ChunkStore *cs, i64 iFrom, i64 physSize,
                         int sectorSize, int *pHas);
+int csTruncateUnsealedTail(ChunkStore *cs, i64 iLogicalEnd, i64 iPhysSize,
+                           int bNeedLock);
 int csTailIsZero(ChunkStore *cs, i64 iFrom, i64 iEnd, int *pZero);
 #define CS_NOLOCK_READ_RETRIES 5
 int csContentFileSize(ChunkStore *cs, i64 *pSize);
@@ -74,10 +81,33 @@ void csAdoptPeerCloseMarker(ChunkStore *cs);
 int csScrubFailedRoot(ChunkStore *cs);
 int csVerifyStoredHits(ChunkStore *cs);
 void csFillChunkHdr(u8 *p, const ProllyHash *pHash, u32 size);
+int csWritePendingChunkData(ChunkStore *cs, sqlite3_file *pFile,
+                            i64 *pWriteOff, int bForcePerChunk,
+                            void (*xBeforeWrite)(void*), void *pBeforeCtx,
+                            int *pbWrote);
+void csResetPendingWriteBuf(ChunkStore *cs);
 void csSerializeManifest(const ChunkStore *cs, u8 *aBuf);
 int csManifestHashStateOffsetless(const u8 *aBuf);
 int csValidateWalRootManifest(const ChunkStore *cs, const u8 *aBuf,
                               i64 iRootOffset);
+int csWalRootRecordValid(const ChunkStore *cs, const u8 *aRoot, i64 iRootOff,
+                         int bAllowOffsetless, int bValidateManifest);
+void csWalFormatRootRecord(const ChunkStore *cs, u8 *aRoot, i64 iRootOff,
+                           i64 iDurableTo, i64 iBatchStart, i64 iNextOff);
+int csVerifyWalTailPrefixEx(const ChunkStore *cs, const ProllyHash *pRefsHash,
+                            int bStrictHeader, int bValidateRoot);
+int csLoadRefsViewByHash(ChunkStore *cs, const ProllyHash *pHash,
+                         ChunkStore *pView);
+void csFreeTagEntry(TagRef *t);
+void csFreeRemoteEntry(RemoteRef *r);
+void csFreeTrackingEntry(TrackingBranch *t);
+static SQLITE_INLINE void csFreeRefArrays(ChunkStore *cs){
+  csFreeBranches(cs);
+  csFreeTags(cs);
+  csFreeRemotes(cs);
+  csFreeTracking(cs);
+  csFreeSequences(cs);
+}
 int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut);
 void csCaptureDamageFinger(ChunkStore *cs);
 int csDamageFingerDiffers(ChunkStore *cs);

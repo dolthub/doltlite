@@ -109,5 +109,19 @@ int csSearchIndex(const ChunkIndexEntry *aIdx, int nIdx, const ProllyHash *pHash
 int csIndexEntryCmp(const void *a, const void *b);
 int csMergeIndex(struct ChunkStore *cs, ChunkIndexEntry **ppMerged, int *pnMerged);
 void csReleaseIndexBuf(ChunkIndexEntry *aIndex, void *mmapBase, i64 mmapSize);
+int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e);
+int csVerifyIndexPageChunk(struct ChunkStore *cs, i64 iOffset, int nBody,
+                           const ProllyHash *pHash, int bCheckShape, u8 *aOut);
+
+static SQLITE_INLINE int csIndexEntryInBounds(
+  const ChunkIndexEntry *e,
+  i64 iMinOffset,
+  i64 iDataEnd
+){
+  return e->size >= 0
+      && e->offset >= iMinOffset
+      && e->offset <= iDataEnd - 4
+      && (i64)e->size <= iDataEnd - e->offset - 4;
+}
 
 #endif

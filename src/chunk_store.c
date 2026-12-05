@@ -362,6 +362,14 @@ int csClampedSectorSize(sqlite3_file *pFile){
   return sz;
 }
 
+i64 csAlignUpSector(i64 off, int sectorSize){
+  if( sectorSize > 1 ){
+    i64 rem = off % sectorSize;
+    if( rem != 0 ) off += sectorSize - rem;
+  }
+  return off;
+}
+
 static int csZeroTailProbeSize(sqlite3_file *pFile){
   int sz = csClampedSectorSize(pFile);
   return sz < CS_ZERO_TAIL_PROBE ? CS_ZERO_TAIL_PROBE : sz;
@@ -401,6 +409,54 @@ int csTailHasRecordAt(ChunkStore *cs, i64 iOff, i64 physSize, int *pHas){
   return SQLITE_OK;
 }
 
+int csWalkWalTail(
+  ChunkStore *cs,
+  i64 iFrom,
+  i64 iEnd,
+  int sectorSize,
+  int bValidateManifest,
+  int bStopAtFirstRoot,
+  int *pHasRoot,
+  i64 *pLastRootEnd
+){
+  u8 aRec[1 + CHUNK_MANIFEST_SIZE];
+  i64 iPos = iFrom;
+  int bSkipped = 0;
+
+  if( pHasRoot ) *pHasRoot = 0;
+  while( iPos < iEnd ){
+    int n = (int)MIN(iEnd - iPos, (i64)sizeof(aRec));
+    i64 iNext;
+    int rc = sqlite3OsRead(cs->file.pFile, aRec, n, iPos);
+    if( rc==SQLITE_IOERR_SHORT_READ ) break;
+    if( rc!=SQLITE_OK ) return rc;
+    if( aRec[0]==CS_WAL_TAG_CHUNK && n>=CS_WAL_CHUNK_HDR_SIZE ){
+      iNext = iPos + CS_WAL_CHUNK_HDR_SIZE
+            + (i64)CS_READ_U32(aRec + CS_WAL_CHUNK_LEN_OFF);
+    }else if( aRec[0]==CS_WAL_TAG_ROOT && n==(int)sizeof(aRec)
+           && csWalRootRecordValid(cs, aRec, iPos, 1, bValidateManifest) ){
+      iNext = iPos + (i64)sizeof(aRec);
+      if( pHasRoot ) *pHasRoot = 1;
+      if( pLastRootEnd ) *pLastRootEnd = iNext;
+      if( bStopAtFirstRoot ) break;
+      if( CS_READ_I64(aRec + 1 + CS_MANIFEST_NEXT_OFF_OFF) > iNext ){
+        iNext = CS_READ_I64(aRec + 1 + CS_MANIFEST_NEXT_OFF_OFF);
+      }
+      bSkipped = 0;
+    }else if( aRec[0]==0 && sectorSize>1 && !bSkipped
+           && (iPos % sectorSize)!=0 ){
+      /* A writer that pads its batches starts on the next sector. */
+      iNext = csAlignUpSector(iPos, sectorSize);
+      bSkipped = 1;
+    }else{
+      break;
+    }
+    if( iNext<=iPos ) break;
+    iPos = iNext;
+  }
+  return SQLITE_OK;
+}
+
 /* Whether the records from iFrom reach a sealed root. What a failed append
 ** leaves has none: its root was never written, or was zeroed. A sealed root
 ** is a peer's commit, and a handle that finds one past its own logical end
@@ -413,35 +469,34 @@ int csTailHasSealedRoot(
   int sectorSize,
   int *pHas
 ){
-  u8 aRec[1 + CHUNK_MANIFEST_SIZE];
-  i64 iOff = iFrom;
-  int bSkipped = 0;
-  *pHas = 0;
-  while( iOff<physSize ){
-    int n = (int)MIN(physSize-iOff, (i64)sizeof(aRec));
-    int rc = sqlite3OsRead(cs->file.pFile, aRec, n, iOff);
-    if( rc==SQLITE_IOERR_SHORT_READ ) return SQLITE_OK;
+  return csWalkWalTail(cs, iFrom, physSize, sectorSize, 0, 1, pHas, 0);
+}
+
+int csTruncateUnsealedTail(
+  ChunkStore *cs,
+  i64 iLogicalEnd,
+  i64 iPhysSize,
+  int bNeedLock
+){
+  int rc;
+  if( iPhysSize <= iLogicalEnd ) return SQLITE_OK;
+  if( !cs->isBuffer ){
+    int bSealed = 0;
+    rc = csTailHasSealedRoot(cs, iLogicalEnd, iPhysSize,
+                             csClampedSectorSize(cs->file.pFile), &bSealed);
     if( rc!=SQLITE_OK ) return rc;
-    if( aRec[0]==CS_WAL_TAG_CHUNK && n>=CS_WAL_CHUNK_HDR_SIZE ){
-      iOff += CS_WAL_CHUNK_HDR_SIZE
-            + (i64)CS_READ_U32(aRec + CS_WAL_CHUNK_LEN_OFF);
-      continue;
+    if( bSealed ) return SQLITE_BUSY_SNAPSHOT;
+    if( bNeedLock ){
+      rc = csOsLockExclusive(cs->file.pFile, 100);
+      if( rc!=SQLITE_OK ) return rc;
     }
-    if( aRec[0]==CS_WAL_TAG_ROOT && n==(int)sizeof(aRec)
-     && CS_READ_U32(aRec+1)==CHUNK_STORE_MAGIC
-     && (csManifestHashState(aRec+1, iOff)==CS_MANIFEST_HASH_OK
-         || csManifestHashStateOffsetless(aRec+1)==CS_MANIFEST_HASH_OK) ){
-      *pHas = 1;
-    }else if( aRec[0]==0 && sectorSize>1 && !bSkipped
-           && (iOff % sectorSize)!=0 ){
-      /* A writer that pads its batches starts on the next sector. */
-      iOff += sectorSize - (iOff % sectorSize);
-      bSkipped = 1;
-      continue;
-    }
-    break;
   }
-  return SQLITE_OK;
+  rc = sqlite3OsTruncate(cs->file.pFile, iLogicalEnd);
+  if( bNeedLock && !cs->isBuffer ){
+    int rc2 = sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
+    if( rc==SQLITE_OK ) rc = rc2;
+  }
+  return rc;
 }
 
 int csTailHasRecord(ChunkStore *cs, i64 physSize, int *pHas){
@@ -595,6 +650,48 @@ int csValidateWalRootManifest(
   return SQLITE_OK;
 }
 
+int csWalRootRecordValid(
+  const ChunkStore *cs,
+  const u8 *aRoot,
+  i64 iRootOff,
+  int bAllowOffsetless,
+  int bValidateManifest
+){
+  const u8 *aManifest = aRoot + 1;
+  int hashState;
+  if( aRoot[0]!=CS_WAL_TAG_ROOT ) return 0;
+  if( CS_READ_U32(aManifest + CS_MANIFEST_MAGIC_OFF)!=CHUNK_STORE_MAGIC ){
+    return 0;
+  }
+  hashState = csManifestHashState(aManifest, iRootOff);
+  if( hashState==CS_MANIFEST_HASH_BAD && bAllowOffsetless ){
+    hashState = csManifestHashStateOffsetless(aManifest);
+  }
+  if( hashState!=CS_MANIFEST_HASH_OK ) return 0;
+  if( bValidateManifest
+   && csValidateWalRootManifest(cs, aManifest, iRootOff)!=SQLITE_OK ){
+    return 0;
+  }
+  return 1;
+}
+
+void csWalFormatRootRecord(
+  const ChunkStore *cs,
+  u8 *aRoot,
+  i64 iRootOff,
+  i64 iDurableTo,
+  i64 iBatchStart,
+  i64 iNextOff
+){
+  aRoot[0] = CS_WAL_TAG_ROOT;
+  csSerializeManifest(cs, aRoot + 1);
+  csStampWalCheckpoint(cs, aRoot + 1);
+  CS_WRITE_I64(aRoot + 1 + CS_MANIFEST_DURABLE_TO_OFF, iDurableTo);
+  CS_WRITE_I64(aRoot + 1 + CS_MANIFEST_NEXT_OFF_OFF, iNextOff);
+  CS_WRITE_I64(aRoot + 1 + CS_MANIFEST_BATCH_START_OFF, iBatchStart);
+  csManifestSeal(aRoot + 1, iRootOff);
+}
+
 static int csReadManifest(ChunkStore *cs){
   u8 aBuf[CHUNK_MANIFEST_SIZE];
   u32 magic, version;
@@ -692,16 +789,14 @@ static int csReadOpenBoundary(ChunkStore *cs, i64 *pEnd, ProllyHash *pRefs){
       rc = sqlite3OsRead(cs->file.pFile, aBuf, n, start);
       if( rc!=SQLITE_OK ) return rc;
       for(i=0; i+rootSize<=n && start+i<=last; i++){
-        const u8 *root = aBuf+i+1;
         i64 offset = start+i;
-        if( offset+rootSize<=last || aBuf[i]!=CS_WAL_TAG_ROOT
-         || CS_READ_U32(root)!=CHUNK_STORE_MAGIC
-         || csManifestHashState(root, offset)!=CS_MANIFEST_HASH_OK
-         || csValidateWalRootManifest(cs, root, offset)!=SQLITE_OK ){
+        if( offset+rootSize<=last
+         || !csWalRootRecordValid(cs, aBuf+i, offset, 0, 1) ){
           continue;
         }
         *pEnd = offset+rootSize;
-        memcpy(pRefs->data, root+CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+        memcpy(pRefs->data, aBuf+i+1+CS_MANIFEST_REFS_HASH_OFF,
+               PROLLY_HASH_SIZE);
         return SQLITE_OK;
       }
       break;
@@ -1182,9 +1277,7 @@ static int csLogicalEndIsOurs(ChunkStore *cs){
         !=SQLITE_OK ){
     return 0;
   }
-  return aRoot[0]==CS_WAL_TAG_ROOT
-      && csManifestHashState(aRoot+1, iOff)==CS_MANIFEST_HASH_OK
-      && csValidateWalRootManifest(cs, aRoot+1, iOff)==SQLITE_OK;
+  return csWalRootRecordValid(cs, aRoot, iOff, 0, 1);
 }
 
 /* Give the zero tail back on close. A peer's append under the commit lock
@@ -1210,12 +1303,10 @@ static void csTrimZeroTail(ChunkStore *cs){
    && physSize>cs->file.iFileSize
    && csTailHasRecord(cs, physSize, &bRecord)==SQLITE_OK
    && !bRecord && csLogicalEndIsOurs(cs) ){
-    if( sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED)==SQLITE_OK
-     && sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED)==SQLITE_OK
-     && sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE)==SQLITE_OK ){
+    if( csOsLockExclusive(cs->file.pFile, 0)==SQLITE_OK ){
       (void)sqlite3OsTruncate(cs->file.pFile, cs->file.iFileSize);
+      sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
     }
-    sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
   }
   if( !lockHeld ) csFileUnlock(lockFd, &lockName);
 }
@@ -1264,13 +1355,8 @@ static void csWriteCleanCloseMarker(ChunkStore *cs){
     if( !csLogicalEndIsOurs(cs) ) goto done;
   }
 
-  rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED);
-  if( rc==SQLITE_OK ) rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
-  if( rc==SQLITE_OK ) rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE);
-  if( rc!=SQLITE_OK ){
-    sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
-    goto done;
-  }
+  rc = csOsLockExclusive(cs->file.pFile, 0);
+  if( rc!=SQLITE_OK ) goto done;
   fileLocked = 1;
 
   if( (sqlite3OsDeviceCharacteristics(cs->file.pFile)
@@ -1291,19 +1377,10 @@ static void csWriteCleanCloseMarker(ChunkStore *cs){
   markerStart = cs->file.iFileSize;
   if( markerStart <= 0 ) goto done;
   markerEnd = markerStart + (i64)sizeof(rootRec);
-  markerNext = markerEnd;
-  if( sectorSize > 1 ){
-    markerNext = markerEnd + (sectorSize - 1);
-    markerNext -= markerNext % sectorSize;
-  }
+  markerNext = csAlignUpSector(markerEnd, sectorSize);
 
-  rootRec[0] = CS_WAL_TAG_ROOT;
-  csSerializeManifest(cs, rootRec + 1);
-  csStampWalCheckpoint(cs, rootRec + 1);
-  CS_WRITE_I64(rootRec + 1 + CS_MANIFEST_DURABLE_TO_OFF, markerStart);
-  CS_WRITE_I64(rootRec + 1 + CS_MANIFEST_NEXT_OFF_OFF, markerNext);
-  CS_WRITE_I64(rootRec + 1 + CS_MANIFEST_BATCH_START_OFF, markerStart);
-  csManifestSeal(rootRec + 1, markerStart);
+  csWalFormatRootRecord(cs, rootRec, markerStart,
+                        markerStart, markerStart, markerNext);
 
   rc = sqlite3OsWrite(cs->file.pFile, rootRec, sizeof(rootRec), markerStart);
   if( rc==SQLITE_OK ){
@@ -1361,12 +1438,7 @@ int chunkStoreClose(ChunkStore *cs){
   csRecentHTClear(cs);
   sqlite3_free(cs->staging.pWriteBuf);
   csMemSegFreeAll(cs);
-  sqlite3_free(cs->refs.zDefaultBranch);
-  csFreeBranches(cs);
-  csFreeTags(cs);
-  csFreeRemotes(cs);
-  csFreeTracking(cs);
-  csFreeSequences(cs);
+  csFreeRefsState(cs);
   csDropTxnSequences(cs);
   chunkStoreFreeWsBranches(cs);
   sqlite3_mutex_free(cs->pLockMutex);
@@ -2115,14 +2187,107 @@ int csStoreHasAnyBranchTipOrAncestor(
   return rc;
 }
 
+int csWritePendingChunkData(
+  ChunkStore *cs,
+  sqlite3_file *pFile,
+  i64 *pWriteOff,
+  int bForcePerChunk,
+  void (*xBeforeWrite)(void*),
+  void *pBeforeCtx,
+  int *pbWrote
+){
+  static const u8 aZeroWin[65536];
+  i64 writeOff = *pWriteOff;
+  i64 totalBytes = 0;
+  int dense = !bForcePerChunk;
+  int i;
+  int rc = SQLITE_OK;
+
+  if( cs->staging.nPending<=0 ) return SQLITE_OK;
+  for(i=0; i<cs->staging.nPending; i++){
+    ChunkIndexEntry *pe = &cs->staging.aPending[i];
+    i64 recBytes = (i64)CS_WAL_CHUNK_HDR_SIZE + (i64)pe->size;
+    if( totalBytes > LARGEST_INT64 - recBytes ) return SQLITE_TOOBIG;
+    if( cs->staging.aPendingZeroTail[i]!=0
+     || pe->offset != totalBytes + CS_WAL_CHUNK_LEN_OFF ){
+      dense = 0;
+    }
+    totalBytes += recBytes;
+  }
+  if( writeOff > LARGEST_INT64 - totalBytes ) return SQLITE_TOOBIG;
+  if( dense && totalBytes!=cs->staging.nWriteBuf ) dense = 0;
+
+  if( dense ){
+    i64 remaining = totalBytes;
+    const u8 *pSrc = cs->staging.pWriteBuf;
+    while( remaining > 0 ){
+      int toWrite = remaining > 65536 ? 65536 : (int)remaining;
+      if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
+      if( pbWrote ) *pbWrote = 1;
+      rc = sqlite3OsWrite(pFile, pSrc, toWrite, writeOff);
+      pSrc += toWrite;
+      writeOff += toWrite;
+      remaining -= toWrite;
+      if( rc!=SQLITE_OK ) break;
+    }
+    *pWriteOff = writeOff;
+    return rc;
+  }
+
+  for(i=0; i<cs->staging.nPending; i++){
+    ChunkIndexEntry *pe = &cs->staging.aPending[i];
+    u8 recHdr[CS_WAL_CHUNK_HDR_SIZE];
+    const u8 *pSrc = cs->staging.pWriteBuf + pe->offset + 4;
+    i64 zeroTail = cs->staging.aPendingZeroTail[i];
+    int remaining = (int)(pe->size - zeroTail);
+
+    csFillChunkHdr(recHdr, &pe->hash, (u32)pe->size);
+    if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
+    if( pbWrote ) *pbWrote = 1;
+    rc = sqlite3OsWrite(pFile, recHdr, CS_WAL_CHUNK_HDR_SIZE, writeOff);
+    writeOff += CS_WAL_CHUNK_HDR_SIZE;
+    if( rc!=SQLITE_OK ) break;
+
+    while( remaining > 0 && rc==SQLITE_OK ){
+      int toWrite = remaining > 65536 ? 65536 : remaining;
+      if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
+      rc = sqlite3OsWrite(pFile, pSrc, toWrite, writeOff);
+      pSrc += toWrite;
+      writeOff += toWrite;
+      remaining -= toWrite;
+    }
+    while( zeroTail > 0 && rc==SQLITE_OK ){
+      int toWrite = zeroTail > (i64)sizeof(aZeroWin)
+                  ? (int)sizeof(aZeroWin) : (int)zeroTail;
+      if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
+      rc = sqlite3OsWrite(pFile, aZeroWin, toWrite, writeOff);
+      writeOff += toWrite;
+      zeroTail -= toWrite;
+    }
+    if( rc!=SQLITE_OK ) break;
+  }
+  *pWriteOff = writeOff;
+  return rc;
+}
+
+void csResetPendingWriteBuf(ChunkStore *cs){
+  cs->staging.nWriteBuf = 0;
+  if( cs->staging.nWriteBufAlloc > CS_WRITEBUF_RETAIN_MAX ){
+    sqlite3_free(cs->staging.pWriteBuf);
+    cs->staging.pWriteBuf = 0;
+    cs->staging.nWriteBufAlloc = 0;
+  }
+  cs->staging.nPending = 0;
+  csPendHTReset(cs);
+}
+
 static int csDrainPendingToWal(ChunkStore *cs){
   int rc;
   int i;
-  int dense;
-  i64 nDense = 0;
   i64 origFileSize;
   i64 origWalOffset;
   i64 writeOff;
+  i64 chunkOff;
   int sectorSize = 1;
   int bWrote = 0;
   int drainLocked = 0;
@@ -2177,22 +2342,8 @@ static int csDrainPendingToWal(ChunkStore *cs){
     origWalOffset = cs->wal.iWalOffset;
 
     if( !cs->isBuffer ){
-      int retries = 0;
-      rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED);
-      if( rc==SQLITE_OK ){
-        rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
-      }
-      if( rc==SQLITE_OK ){
-        do {
-          rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE);
-          if( rc!=SQLITE_BUSY || retries++>=100 ) break;
-          sqlite3_sleep(1);
-        }while( rc==SQLITE_BUSY );
-      }
-      if( rc!=SQLITE_OK ){
-        sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
-        return rc;
-      }
+      rc = csOsLockExclusive(cs->file.pFile, 100);
+      if( rc!=SQLITE_OK ) return rc;
       drainLocked = 1;
       pDrainFile = cs->file.pFile;
     }
@@ -2201,21 +2352,8 @@ static int csDrainPendingToWal(ChunkStore *cs){
       i64 physSize = 0;
       rc = sqlite3OsFileSize(cs->file.pFile, &physSize);
       if( rc!=SQLITE_OK ) goto drain_error;
-      if( physSize > origFileSize ){
-        if( !cs->isBuffer ){
-          int bSealed = 0;
-          rc = csTailHasSealedRoot(cs, origFileSize, physSize,
-                                   csClampedSectorSize(cs->file.pFile),
-                                   &bSealed);
-          if( rc!=SQLITE_OK ) goto drain_error;
-          if( bSealed ){
-            rc = SQLITE_BUSY_SNAPSHOT;
-            goto drain_error;
-          }
-        }
-        rc = sqlite3OsTruncate(cs->file.pFile, origFileSize);
-        if( rc!=SQLITE_OK ) goto drain_error;
-      }
+      rc = csTruncateUnsealedTail(cs, origFileSize, physSize, 0);
+      if( rc!=SQLITE_OK ) goto drain_error;
       cs->staging.iUncommittedStart = origFileSize;
       if( (sqlite3OsDeviceCharacteristics(cs->file.pFile)
            & (SQLITE_IOCAP_POWERSAFE_OVERWRITE|SQLITE_IOCAP_ATOMIC))==0 ){
@@ -2224,87 +2362,24 @@ static int csDrainPendingToWal(ChunkStore *cs){
     }
 
     writeOff = origFileSize;
-    if( cs->staging.nRecentUncommitted==0 && sectorSize>1
-     && (writeOff % sectorSize)!=0 ){
-      writeOff += sectorSize - (writeOff % sectorSize);
-    }
     if( cs->staging.nRecentUncommitted==0 ){
+      writeOff = csAlignUpSector(writeOff, sectorSize);
       cs->staging.iUncommittedBatchStart = writeOff;
     }
   }
 
+  chunkOff = writeOff;
+  rc = csWritePendingChunkData(cs, pTarget, &writeOff, 0, 0, 0, &bWrote);
+  if( rc!=SQLITE_OK ) goto drain_error;
+
   for(i=0; i<cs->staging.nPending; i++){
     ChunkIndexEntry *pe = &cs->staging.aPending[i];
-    if( cs->staging.aPendingZeroTail[i]!=0
-     || pe->offset!=nDense+CS_WAL_CHUNK_LEN_OFF ) break;
-    nDense += CS_WAL_CHUNK_HDR_SIZE+(i64)pe->size;
-  }
-  dense = i==cs->staging.nPending && nDense==cs->staging.nWriteBuf;
-  if( dense ){
-    int pos = 0;
-    if( writeOff>LARGEST_INT64-nDense ){
-      rc = SQLITE_TOOBIG;
-      goto drain_error;
-    }
-    while( pos<cs->staging.nWriteBuf ){
-      int n = cs->staging.nWriteBuf-pos;
-      if( n>65536 ) n = 65536;
-      bWrote = 1;
-      rc = sqlite3OsWrite(pTarget, cs->staging.pWriteBuf+pos,
-                          n, writeOff+pos);
-      if( rc!=SQLITE_OK ) goto drain_error;
-      pos += n;
-    }
-  }
-
-  for( i=0; i<cs->staging.nPending; i++ ){
-    ChunkIndexEntry *pe = &cs->staging.aPending[i];
     ChunkIndexEntry *pr = &cs->staging.aRecent[cs->staging.nRecent+i];
-    u8 recHdr[CS_WAL_CHUNK_HDR_SIZE];
-    const u8 *pSrc = cs->staging.pWriteBuf + pe->offset + 4;
-    i64 zeroTail = cs->staging.aPendingZeroTail[i];
-    int remaining = (int)(pe->size - zeroTail);
-
-    if( writeOff > LARGEST_INT64 - (i64)CS_WAL_CHUNK_HDR_SIZE
-     || writeOff + (i64)CS_WAL_CHUNK_HDR_SIZE > LARGEST_INT64 - (i64)pe->size ){
-      rc = SQLITE_TOOBIG;
-      goto drain_error;
-    }
-
     *pr = *pe;
-    pr->offset = writeOff + CS_WAL_CHUNK_LEN_OFF;
+    pr->offset = chunkOff + CS_WAL_CHUNK_LEN_OFF;
     cs->staging.aRecentZeroTail[cs->staging.nRecent+i] =
       cs->staging.aPendingZeroTail[i];
-
-    if( dense ){
-      writeOff += CS_WAL_CHUNK_HDR_SIZE+(i64)pe->size;
-      continue;
-    }
-
-    csFillChunkHdr(recHdr, &pe->hash, (u32)pe->size);
-
-    bWrote = 1;
-    rc = sqlite3OsWrite(pTarget, recHdr, CS_WAL_CHUNK_HDR_SIZE, writeOff);
-    if( rc!=SQLITE_OK ) goto drain_error;
-    writeOff += CS_WAL_CHUNK_HDR_SIZE;
-
-    while( remaining > 0 ){
-      int toWrite = remaining > 65536 ? 65536 : remaining;
-      rc = sqlite3OsWrite(pTarget, pSrc, toWrite, writeOff);
-      if( rc!=SQLITE_OK ) goto drain_error;
-      pSrc += toWrite;
-      writeOff += toWrite;
-      remaining -= toWrite;
-    }
-    while( zeroTail > 0 ){
-      static const u8 aZeroWin[65536];
-      int toWrite = zeroTail > (i64)sizeof(aZeroWin)
-                  ? (int)sizeof(aZeroWin) : (int)zeroTail;
-      rc = sqlite3OsWrite(pTarget, aZeroWin, toWrite, writeOff);
-      if( rc!=SQLITE_OK ) goto drain_error;
-      writeOff += toWrite;
-      zeroTail -= toWrite;
-    }
+    chunkOff += (i64)CS_WAL_CHUNK_HDR_SIZE + (i64)pe->size;
   }
 
   cs->staging.nRecent += cs->staging.nPending;
@@ -2318,14 +2393,7 @@ static int csDrainPendingToWal(ChunkStore *cs){
     }
   }
 
-  cs->staging.nPending = 0;
-  csPendHTReset(cs);
-  cs->staging.nWriteBuf = 0;
-  if( cs->staging.nWriteBufAlloc > CS_WRITEBUF_RETAIN_MAX ){
-    sqlite3_free(cs->staging.pWriteBuf);
-    cs->staging.pWriteBuf = 0;
-    cs->staging.nWriteBufAlloc = 0;
-  }
+  csResetPendingWriteBuf(cs);
   if( drainLocked ) sqlite3OsUnlock(pDrainFile, SQLITE_LOCK_NONE);
   return SQLITE_OK;
 
@@ -2810,11 +2878,7 @@ int chunkStoreIsEmpty(ChunkStore *cs){
 }
 
 void chunkStoreClearRefs(ChunkStore *cs){
-  csFreeBranches(cs);
-  csFreeTags(cs);
-  csFreeRemotes(cs);
-  csFreeTracking(cs);
-  csFreeSequences(cs);
+  csFreeRefArrays(cs);
   csDropTxnSequences(cs);
   memset(&cs->refs.refsHash, 0, sizeof(cs->refs.refsHash));
 }

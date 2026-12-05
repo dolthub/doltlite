@@ -246,7 +246,7 @@ int csSearchIndex(
   return -1;
 }
 
-static int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e){
+int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e){
   u32 sz = CS_READ_U32(aBuf + PROLLY_HASH_SIZE + 8);
   if( sz > (u32)0x7fffffff ) return SQLITE_CORRUPT;
   memcpy(e->hash.data, aBuf, PROLLY_HASH_SIZE);
@@ -269,9 +269,8 @@ static int csVisitFlat(ChunkStore *cs, CsIndexVisitor xVisit, void *pCtx){
     for(j=0; j<n; j++, i++){
       ChunkIndexEntry e;
       rc = csDeserializeIndexEntry(a+j*CHUNK_INDEX_ENTRY_SIZE, &e);
-      if( rc!=SQLITE_OK || e.offset<CHUNK_MANIFEST_SIZE
-       || e.offset>cs->index.iIndexOffset-4
-       || (i64)e.size>cs->index.iIndexOffset-e.offset-4
+      if( rc!=SQLITE_OK
+       || !csIndexEntryInBounds(&e, CHUNK_MANIFEST_SIZE, cs->index.iIndexOffset)
        || (i>0 && prollyHashCompare(&previous, &e.hash)>=0) ){
         return SQLITE_CORRUPT;
       }
@@ -440,9 +439,7 @@ static int csValidateLazyPage(
       ChunkIndexEntry e;
       rc = csDeserializeIndexEntry(p, &e);
       if( rc!=SQLITE_OK
-       || e.offset<CHUNK_MANIFEST_SIZE
-       || e.offset>pLazy->iDataEnd-4
-       || (i64)e.size>pLazy->iDataEnd-e.offset-4
+       || !csIndexEntryInBounds(&e, CHUNK_MANIFEST_SIZE, pLazy->iDataEnd)
        || (i>0 && prollyHashCompare(&previous, &e.hash)>=0) ){
         return SQLITE_CORRUPT;
       }
@@ -476,6 +473,53 @@ static int csValidateLazyPage(
   return SQLITE_OK;
 }
 
+int csVerifyIndexPageChunk(
+  ChunkStore *cs,
+  i64 iOffset,
+  int nBody,
+  const ProllyHash *pHash,
+  int bCheckShape,
+  u8 *aOut
+){
+  ProllyHash actual;
+  u8 *aRaw;
+  int rc;
+
+  if( nBody<CS_INDEX_PAGE_HEADER_SIZE || nBody>CS_INDEX_PAGE_SIZE ){
+    return SQLITE_CORRUPT;
+  }
+  aRaw = aOut ? aOut : sqlite3_malloc(nBody + CS_WAL_CHUNK_HDR_SIZE);
+  if( !aRaw ) return SQLITE_NOMEM;
+  rc = sqlite3OsRead(cs->file.pFile, aRaw,
+                     nBody + CS_WAL_CHUNK_HDR_SIZE, iOffset);
+  if( rc==SQLITE_OK
+   && (aRaw[0]!=CS_WAL_TAG_CHUNK
+       || CS_READ_U32(aRaw + CS_WAL_CHUNK_LEN_OFF)!=(u32)nBody
+       || memcmp(aRaw + CS_WAL_CHUNK_HASH_OFF, pHash->data,
+                 PROLLY_HASH_SIZE)!=0) ){
+    rc = SQLITE_CORRUPT;
+  }
+  if( rc==SQLITE_OK ){
+    const u8 *aBody = aRaw + CS_WAL_CHUNK_HDR_SIZE;
+    prollyHashCompute(aBody, nBody, &actual);
+    if( prollyHashCompare(&actual, pHash)!=0 ){
+      rc = SQLITE_CORRUPT;
+    }else if( bCheckShape ){
+      u32 magic;
+      int nCell, nCellSize;
+      rc = csLazyPageShape(aBody, nBody, &magic, &nCell, &nCellSize);
+    }
+  }
+  if( aOut ){
+    if( rc==SQLITE_OK ){
+      memmove(aOut, aOut + CS_WAL_CHUNK_HDR_SIZE, nBody);
+    }
+  }else{
+    sqlite3_free(aRaw);
+  }
+  return rc;
+}
+
 /* Cached bodies are borrowed until the next page read. */
 static int csReadLazyPage(
   ChunkStore *cs,
@@ -487,7 +531,6 @@ static int csReadLazyPage(
   u8 *aBuffer,
   u8 **ppBody
 ){
-  ProllyHash actual;
   u8 *aBody;
   int rc;
 
@@ -507,24 +550,11 @@ static int csReadLazyPage(
   }
   aBody = aBuffer ? aBuffer : sqlite3_malloc(nBody+CS_WAL_CHUNK_HDR_SIZE);
   if( !aBody ) return SQLITE_NOMEM;
-  rc = sqlite3OsRead(cs->file.pFile, aBody,
-                     nBody+CS_WAL_CHUNK_HDR_SIZE, iOffset);
-  if( rc==SQLITE_OK
-   && (aBody[0]!=CS_WAL_TAG_CHUNK
-       || CS_READ_U32(aBody+CS_WAL_CHUNK_LEN_OFF)!=(u32)nBody
-       || memcmp(aBody+CS_WAL_CHUNK_HASH_OFF, pHash->data,
-                 PROLLY_HASH_SIZE)!=0) ){
-    rc = SQLITE_CORRUPT;
-  }
-  if( rc==SQLITE_OK ){
-    prollyHashCompute(aBody+CS_WAL_CHUNK_HDR_SIZE, nBody, &actual);
-    if( prollyHashCompare(&actual, pHash)!=0 ) rc = SQLITE_CORRUPT;
-  }
+  rc = csVerifyIndexPageChunk(cs, iOffset, nBody, pHash, 0, aBody);
   if( rc!=SQLITE_OK ){
     if( !aBuffer ) sqlite3_free(aBody);
     return rc;
   }
-  memmove(aBody, aBody+CS_WAL_CHUNK_HDR_SIZE, nBody);
   if( aBuffer ){
     rc = csValidateLazyPage(pRun, iOffset, aBody, nBody);
     if( rc!=SQLITE_OK ) return rc;
@@ -592,10 +622,8 @@ static int csRunLookup(
         else{
           rc = csDeserializeIndexEntry(p, pEntry);
           if( rc==SQLITE_OK
-           && (pEntry->offset<CHUNK_MANIFEST_SIZE
-               || pEntry->offset>pLazy->iDataEnd-4
-               || (i64)pEntry->size
-                    >pLazy->iDataEnd-pEntry->offset-4) ){
+           && !csIndexEntryInBounds(pEntry, CHUNK_MANIFEST_SIZE,
+                                    pLazy->iDataEnd) ){
             rc = SQLITE_CORRUPT;
           }
           if( rc==SQLITE_OK ) *pFound = 1;
@@ -703,8 +731,7 @@ static int csCollectLazyPage(
                   +i*CHUNK_INDEX_ENTRY_SIZE;
       rc = csDeserializeIndexEntry(p, &e);
       if( rc!=SQLITE_OK ) goto collect_done;
-      if( e.offset<CHUNK_MANIFEST_SIZE || e.offset>pRun->iDataEnd-4
-       || (i64)e.size>pRun->iDataEnd-e.offset-4
+      if( !csIndexEntryInBounds(&e, CHUNK_MANIFEST_SIZE, pRun->iDataEnd)
        || *pPos>=nOut
        || (*pPos>0
            && prollyHashCompare(pLast, &e.hash)>=0) ){
@@ -922,10 +949,7 @@ static int csValidateIndexEntries(
   int i;
   for( i=0; i<nIndex; i++ ){
     const ChunkIndexEntry *e = &aIndex[i];
-    if( e->offset < CHUNK_MANIFEST_SIZE ) return SQLITE_CORRUPT;
-    if( e->size < 0 ) return SQLITE_CORRUPT;
-    if( e->offset > iIndexOffset - 4 ) return SQLITE_CORRUPT;
-    if( (i64)e->size > iIndexOffset - e->offset - 4 ){
+    if( !csIndexEntryInBounds(e, CHUNK_MANIFEST_SIZE, iIndexOffset) ){
       return SQLITE_CORRUPT;
     }
     if( i>0 && prollyHashCompare(&aIndex[i-1].hash, &e->hash) >= 0 ){
