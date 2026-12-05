@@ -489,17 +489,11 @@ static int finishAndWriteBuilderNode(ChunkStore *pStore, ProllyCache *pCache,
   if( rc==SQLITE_OK && !nodeHasSameChunkShape(&node, requireBoundary) ){
     rc = SQLITE_NOTFOUND;
   }
-  if( rc==SQLITE_OK ){
-    rc = chunkStorePut(pStore, pData, nData, pHash);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(pData);
+    return rc;
   }
-  if( rc==SQLITE_OK && pCache ){
-    ProllyCacheEntry *pEntry;
-    pEntry = prollyCachePutOwned(pCache, pHash, pData, nData, &rc);
-    pData = 0;
-    if( pEntry ) prollyCacheRelease(pCache, pEntry);
-  }
-  sqlite3_free(pData);
-  return rc;
+  return writeOwnedNode(pStore, pCache, pData, nData, pHash);
 }
 
 static int cursorLeafIsRightmost(ProllyCursor *pCur){
@@ -1391,22 +1385,15 @@ static int replaceBatchNodeNoRechunk(
     prollyNodeKey(pNode, i, &pBoundKey, &nBoundKey);
     prollyNodeValue(pNode, i, &pChildVal, &nChildVal);
     if( nChildVal!=PROLLY_HASH_SIZE ){
-      freeHeldLeaves(aHeld, nHeld);
-      sqlite3_free(pData);
-      prollyNodeBuilderFree(&b);
-      return SQLITE_CORRUPT;
+      rc = SQLITE_CORRUPT;
+      goto batch_done;
     }
     memcpy(&childHash, pChildVal, PROLLY_HASH_SIZE);
     newChildHash = childHash;
     if( pData==0 ){
       rc = parentChildSubtreeCount(pMut->pStore, pMut->pCache,
                                    pNode, i, &childCount);
-      if( rc!=SQLITE_OK ){
-        freeHeldLeaves(aHeld, nHeld);
-        sqlite3_free(pData);
-        prollyNodeBuilderFree(&b);
-        return rc;
-      }
+      if( rc!=SQLITE_OK ) goto batch_done;
     }
 
     if( forceDescend || subtreeHasEdits(pIter, pBoundKey, nBoundKey) ){
@@ -1468,10 +1455,7 @@ static int replaceBatchNodeNoRechunk(
       }
       if( rc!=SQLITE_OK ){
         sqlite3_free(pLeafData);
-        freeHeldLeaves(aHeld, nHeld);
-        sqlite3_free(pData);
-        prollyNodeBuilderFree(&b);
-        return rc;
+        goto batch_done;
       }
       if( childChanged ){
         changed = 1;
@@ -1487,21 +1471,14 @@ static int replaceBatchNodeNoRechunk(
           &b, pBoundKey, nBoundKey,
           (childChanged ? newChildHash.data : childHash.data),
           PROLLY_HASH_SIZE, childCount);
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(pData);
-        prollyNodeBuilderFree(&b);
-        return rc;
-      }
+      if( rc!=SQLITE_OK ) goto batch_done;
     }
   }
 
   if( nHeld ){
     rc = writeHeldLeaves(pMut->pStore, aHeld, nHeld, pData);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(pData);
-      prollyNodeBuilderFree(&b);
-      return rc;
-    }
+    nHeld = 0;
+    if( rc!=SQLITE_OK ) goto batch_done;
   }
   if( changed ){
     if( pData ){
@@ -1511,6 +1488,8 @@ static int replaceBatchNodeNoRechunk(
       rc = writeBuilderNode(pMut->pStore, 0, &b, pHash);
     }
   }
+batch_done:
+  freeHeldLeaves(aHeld, nHeld);
   sqlite3_free(pData);
   prollyNodeBuilderFree(&b);
   if( rc!=SQLITE_OK ) return rc;

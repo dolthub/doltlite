@@ -488,12 +488,20 @@ static int builderAddCore(
   ProllyNodeBuilder *b,
   const u8 *pKey, int nKey,
   const u8 *pVal, int nVal,
-  u64 subtreeCount, int haveCount
+  u64 subtreeCount, int haveCount,
+  i64 nZeroTail
 ){
   int rc;
 
   if( b->nItems>=PROLLY_NODE_MAX_ITEMS ){
     return SQLITE_FULL;
+  }
+  if( nZeroTail>0 ){
+    assert( b->level==0 );
+    if( nVal < 0 || nZeroTail > (i64)0x7fffffff
+     || (i64)b->nValBytes + (i64)nVal + nZeroTail > (i64)0x7fffffff ){
+      return SQLITE_NOMEM;
+    }
   }
 
   rc = builderMaterializeZeroTail(b);
@@ -525,7 +533,10 @@ static int builderAddCore(
 
   if( nVal > 0 ){
     memcpy(b->pValBuf + b->nValBytes, pVal, nVal);
-    b->nValBytes += nVal;
+  }
+  b->nValBytes += nVal + (int)nZeroTail;
+  if( nZeroTail>0 ){
+    b->nValZeroTail = nZeroTail;
   }
   b->aValOff[b->nItems + 1] = (u32)b->nValBytes;
 
@@ -542,7 +553,7 @@ int prollyNodeBuilderAdd(
   const u8 *pKey, int nKey,
   const u8 *pVal, int nVal
 ){
-  return builderAddCore(b, pKey, nKey, pVal, nVal, 0, 0);
+  return builderAddCore(b, pKey, nKey, pVal, nVal, 0, 0, 0);
 }
 
 int prollyNodeBuilderAddWithCount(
@@ -551,7 +562,7 @@ int prollyNodeBuilderAddWithCount(
   const u8 *pVal, int nVal,
   u64 subtreeCount
 ){
-  return builderAddCore(b, pKey, nKey, pVal, nVal, subtreeCount, 1);
+  return builderAddCore(b, pKey, nKey, pVal, nVal, subtreeCount, 1, 0);
 }
 
 /* Value is pVal[0..nValPrefix) plus nZeroTail zeros, recorded symbolically
@@ -562,51 +573,8 @@ int prollyNodeBuilderAddZeroTail(
   const u8 *pVal, int nValPrefix,
   i64 nZeroTail
 ){
-  int rc;
-
-  if( nZeroTail<=0 ){
-    return builderAddCore(b, pKey, nKey, pVal, nValPrefix, 0, 0);
-  }
-  assert( b->level==0 );
-
-  if( b->nItems>=PROLLY_NODE_MAX_ITEMS ){
-    return SQLITE_FULL;
-  }
-  if( nValPrefix < 0 || nZeroTail > (i64)0x7fffffff
-   || (i64)b->nValBytes + (i64)nValPrefix + nZeroTail > (i64)0x7fffffff ){
-    return SQLITE_NOMEM;
-  }
-
-  rc = builderMaterializeZeroTail(b);
-  if( rc ) return rc;
-
-  rc = builderGrowOffsets(b);
-  if( rc ) return rc;
-  rc = builderGrowKeyBuf(b, nKey);
-  if( rc ) return rc;
-  rc = builderGrowValBuf(b, nValPrefix);
-  if( rc ) return rc;
-
-  if( b->nItems==0 ){
-    b->aKeyOff[0] = 0;
-    b->aValOff[0] = 0;
-  }
-
-  if( nKey > 0 ){
-    memcpy(b->pKeyBuf + b->nKeyBytes, pKey, nKey);
-    b->nKeyBytes += nKey;
-  }
-  b->aKeyOff[b->nItems + 1] = (u32)b->nKeyBytes;
-
-  if( nValPrefix > 0 ){
-    memcpy(b->pValBuf + b->nValBytes, pVal, nValPrefix);
-  }
-  b->nValBytes += nValPrefix + (int)nZeroTail;
-  b->nValZeroTail = nZeroTail;
-  b->aValOff[b->nItems + 1] = (u32)b->nValBytes;
-
-  b->nItems++;
-  return SQLITE_OK;
+  return builderAddCore(b, pKey, nKey, pVal, nValPrefix, 0, 0,
+                        nZeroTail>0 ? nZeroTail : 0);
 }
 
 int prollyNodeBuilderFinish(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut){

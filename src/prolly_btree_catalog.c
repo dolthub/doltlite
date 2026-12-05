@@ -3164,14 +3164,12 @@ int doltliteWriteBranchCleanWorkingState(sqlite3 *db, const char *zBranch,
                                          const ProllyHash *pCatHash,
                                          const ProllyHash *pCommitHash){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyHash emptyHash;
+  BtreeBranchState ws;
   if( !cs ) return SQLITE_ERROR;
-  memset(&emptyHash, 0, sizeof(emptyHash));
-  return btreeStoreWorkingSetBlob(cs, zBranch, pCatHash, pCommitHash,
-                                  &emptyHash, 0,
-                                  &emptyHash, &emptyHash,
-                                  0, &emptyHash, &emptyHash,
-                                  0, 0, &emptyHash);
+  memset(&ws, 0, sizeof(ws));
+  if( pCatHash ) ws.catalog = *pCatHash;
+  if( pCommitHash ) ws.headCommit = *pCommitHash;
+  return btreeStoreWorkingSetState(cs, zBranch, &ws);
 }
 
 /*

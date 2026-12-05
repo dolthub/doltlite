@@ -616,21 +616,6 @@ int copyZeroTailPayload(ProllyMutMapEntry *e, u32 offset, u32 amt, void *pBuf);
 void btreeMarkWorkingStateChanged(Btree *p, int bLocal);
 int btreeWorkingSetMoved(Btree*);
 int rollbackNeedsSchemaReset(Btree *pBtree);
-int btreeFillWorkingSetBlob(
-  u8 *buf,
-  const ProllyHash *pWorkingCat,
-  const ProllyHash *pWorkingCommit,
-  const ProllyHash *pStaged,
-  u8 isMerging,
-  const ProllyHash *pMergeCommit,
-  const ProllyHash *pConflicts,
-  u8 isRebasing,
-  const ProllyHash *pPreRebaseCat,
-  const ProllyHash *pRebaseOnto,
-  const char *zRebaseOrigBranch,
-  const char *zRebaseReturnBranch,
-  const ProllyHash *pConstraintViolations
-);
 void prollyBtreeCursorCurrentTreeValueSpan(
   BtCursor *pCur,
   const u8 **ppData,
@@ -843,11 +828,14 @@ void btreeClearBranchState(BtreeBranchState*);
 int btreeLoadWorkingSetBlob(ChunkStore*, const char*, ProllyHash*, ProllyHash*,
                             ProllyHash*, u8*, ProllyHash*, ProllyHash*, u8*,
                             ProllyHash*, ProllyHash*, char**, char**, ProllyHash*);
-int btreeStoreWorkingSetBlob(ChunkStore*, const char*, const ProllyHash*,
-                             const ProllyHash*, const ProllyHash*, u8,
-                             const ProllyHash*, const ProllyHash*, u8,
-                             const ProllyHash*, const ProllyHash*, const char*,
-                             const char*, const ProllyHash*);
+int btreeFillWorkingSetState(u8 *buf, const BtreeBranchState *pState);
+int btreeStoreWorkingSetState(ChunkStore *cs, const char *zBranch,
+                              const BtreeBranchState *pState);
+void btreeSessionWorkingSetState(const Btree *p, const ProllyHash *pCat,
+                                 const ProllyHash *pCommit,
+                                 BtreeBranchState *pOut);
+void btreeApplyBranchStateToSession(Btree *p, BtreeBranchState *pState,
+                                    int bPreserveReplay);
 int btreeReadWorkingCatalog(ChunkStore*, const char*, ProllyHash*, ProllyHash*);
 int btreeWriteWorkingState(ChunkStore*, const char*, const ProllyHash*,
                            const ProllyHash*);
