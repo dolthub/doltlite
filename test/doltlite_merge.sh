@@ -780,15 +780,23 @@ INSERT INTO t VALUES(2,'f');
 SELECT dolt_commit('-Am','f');
 SELECT dolt_checkout('main');
 EOF
-run_test_match "threeway_squash_hash" \
-  "SELECT dolt_merge('--squash','f');" "^[0-9a-f]{40}$" "$DB50"
+run_test "threeway_squash_stages" \
+  "SELECT dolt_merge('--squash','f');" "0" "$DB50"
 run_test "threeway_squash_count" "SELECT count(*) FROM t;" "3" "$DB50"
 run_test "threeway_squash_log" \
-  "SELECT message FROM dolt_log LIMIT 1;" "Merge branch 'f' into main" "$DB50"
+  "SELECT message FROM dolt_log LIMIT 1;" "m" "$DB50"
 run_test "threeway_squash_feat_absent" \
   "SELECT count(*) FROM dolt_log WHERE message='f';" "0" "$DB50"
-run_test "threeway_squash_status" "SELECT count(*) FROM dolt_status;" "0" "$DB50"
+run_test "threeway_squash_status" \
+  "SELECT table_name || '|' || staged || '|' || status FROM dolt_status;" \
+  "t|1|modified" "$DB50"
 run_test "threeway_squash_merging" "SELECT is_merging FROM dolt_merge_status;" "0" "$DB50"
+run_test_match "threeway_squash_commit" \
+  "SELECT dolt_commit('-m','squashed');" "^[0-9a-f]{40}$" "$DB50"
+run_test "threeway_squash_single_parent" \
+  "SELECT l.message FROM dolt_commit_ancestors a
+   JOIN dolt_log l ON l.commit_hash=a.parent_hash
+   WHERE a.commit_hash=dolt_hashof('HEAD');" "m" "$DB50"
 
 DB51=/tmp/test_merge51_$$.db; rm -f "$DB51"
 cat <<'EOF' | $DOLTLITE "$DB51" > /dev/null 2>&1
@@ -834,7 +842,10 @@ EOF
 run_test_error_match "squash_noff_rejected" \
   "SELECT dolt_merge('--squash','--no-ff','f');" \
   "cannot be used together" "$DB52"
-run_test "squash_noff_unchanged" "SELECT count(*) FROM t;" "1" "$DB52"
+run_test_error_match "squash_commit_rejected" \
+  "SELECT dolt_merge('--squash','--commit','f');" \
+  "flags '--squash' and '--commit' cannot be used together" "$DB52"
+run_test "squash_rejected_unchanged" "SELECT count(*) FROM t;" "1" "$DB52"
 
 DB53=/tmp/test_merge53_$$.db; rm -f "$DB53"
 cat <<'EOF' | $DOLTLITE "$DB53" > /dev/null 2>&1

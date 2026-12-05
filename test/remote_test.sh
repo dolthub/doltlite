@@ -1512,22 +1512,26 @@ shadow_pull "$TMPDIR/shadow_squash" diverge
 result=$("$DB" "$TMPDIR/shadow_squash/b.db" \
   "SELECT dolt_pull('--squash','origin','main');")
 check "squash pull past a local origin/main returns 0" "0" "$result"
-url=$("$DB" "$TMPDIR/shadow_squash/b.db" "SELECT url FROM dolt_remotes WHERE name='origin';")
 result=$("$DB" "$TMPDIR/shadow_squash/b.db" "SELECT message FROM dolt_log LIMIT 1;")
-check "squash pull message names the remote branch and url" \
-  "Merge branch 'main' of $url into main" "$result"
+check "squash pull leaves the local tip in place" "b5" "$result"
+result=$("$DB" "$TMPDIR/shadow_squash/b.db" \
+  "SELECT table_name || '|' || staged || '|' || status FROM dolt_status;
+   SELECT is_merging FROM dolt_merge_status;")
+check "squash pull stages the merge without recording merge state" "t|1|modified
+0" "$result"
 result=$("$DB" "$TMPDIR/shadow_squash/b.db" "SELECT id || ',' || v FROM t ORDER BY id;")
 check "squash pull keeps the remote row" "1,1
 2,2
 5,5" "$result"
+"$DB" "$TMPDIR/shadow_squash/b.db" "SELECT dolt_commit('-m','squashed');" >/dev/null
 result=$("$DB" "$TMPDIR/shadow_squash/b.db" \
   "SELECT count(*) FROM dolt_log WHERE message='unrelated local work';")
-check "squash pull does not record the local branch" "0" "$result"
+check "squash commit does not record the local branch" "0" "$result"
 result=$("$DB" "$TMPDIR/shadow_squash/b.db" \
-  "SELECT count(*) FROM dolt_commit_ancestors
-   WHERE commit_hash = (SELECT commit_hash FROM dolt_log LIMIT 1)
-     AND parent_index = 1;")
-check "squash pull has no second parent" "0" "$result"
+  "SELECT l.message FROM dolt_commit_ancestors a
+   JOIN dolt_log l ON l.commit_hash=a.parent_hash
+   WHERE a.commit_hash=dolt_hashof('HEAD');")
+check "squash commit has only the old local tip as a parent" "b5" "$result"
 
 echo "=== Checkout a fetched branch whose name contains a slash ==="
 SL="$TMPDIR/slashbr"
