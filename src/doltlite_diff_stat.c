@@ -112,39 +112,46 @@ static int dsLoadCreateSql(
 
 /* 1 when the primary-key set differs. A signature that cannot be read
 ** counts as a different keyspace, except out-of-memory. */
-static int dsPkSetChanged(
+static int dsCheckTablePkChanged(
   sqlite3 *db,
+  const ProllyHash *pFromCat, const char *zFromName, u8 fromFlags,
   const char *zFromSql,
-  const char *zFromName,
-  u8 fromFlags,
+  const ProllyHash *pToCat, const char *zToName, u8 toFlags,
   const char *zToSql,
-  const char *zToName,
-  u8 toFlags,
+  int bLoadSql,
   int *pChanged
 ){
-  char *zFromSig;
-  char *zToSig;
-  int rc;
+  char *zFromOwned = 0, *zToOwned = 0;
+  char *zFromSig = 0, *zToSig = 0;
+  int rc = SQLITE_OK;
 
-  zFromSig = 0;
-  zToSig = 0;
+  *pChanged = 0;
+  if( bLoadSql ){
+    rc = dsLoadCreateSql(db, pFromCat, zFromName, &zFromOwned);
+    if( rc==SQLITE_OK ) rc = dsLoadCreateSql(db, pToCat, zToName, &zToOwned);
+    if( rc!=SQLITE_OK ) goto pk_done;
+    zFromSql = zFromOwned;
+    zToSql = zToOwned;
+  }
   *pChanged = ((fromFlags ^ toFlags) & PROLLY_NODE_INTKEY)!=0;
-  if( *pChanged ) return SQLITE_OK;
+  if( *pChanged ) goto pk_done;
   rc = doltliteTablePkSignature(db, zFromSql, zFromName, &zFromSig);
   if( rc==SQLITE_OK ){
     rc = doltliteTablePkSignature(db, zToSql, zToName, &zToSig);
   }
-  if( rc==SQLITE_NOMEM ){
-    sqlite3_free(zFromSig);
-    sqlite3_free(zToSig);
-    return rc;
+  if( rc!=SQLITE_NOMEM ){
+    *pChanged = rc!=SQLITE_OK
+             || sqlite3_stricmp(zFromSig ? zFromSig : "",
+                                zToSig ? zToSig : "")!=0;
+    rc = SQLITE_OK;
   }
-  *pChanged = rc!=SQLITE_OK
-           || sqlite3_stricmp(zFromSig ? zFromSig : "",
-                              zToSig ? zToSig : "")!=0;
+
+pk_done:
+  sqlite3_free(zFromOwned);
+  sqlite3_free(zToOwned);
   sqlite3_free(zFromSig);
   sqlite3_free(zToSig);
-  return SQLITE_OK;
+  return rc;
 }
 
 static int dsCountRows(sqlite3 *db, const ProllyHash *pRoot, u8 flags,
@@ -359,6 +366,69 @@ static int dsCountModifiedRow(
   return rc;
 }
 
+static int dsWalkTableDiff(
+  sqlite3 *db,
+  const ProllyHash *pFromRoot, u8 fromFlags,
+  const ProllyHash *pToRoot, u8 toFlags,
+  const DoltliteColInfo *pFromCi,
+  const DoltliteColInfo *pToCi,
+  const DsColMap *pColMap,
+  DoltliteDiffLayout *pLayout,
+  int bStopOnFirst,
+  i64 *pnRowsAdd,
+  i64 *pnRowsDel,
+  i64 *pnRowsMod,
+  i64 *pnCellsMod,
+  int *pChanged
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *pCache = doltliteGetCache(db);
+  ProllyDiffIter iter;
+  ProllyDiffChange *pChange = 0;
+  u8 ff = fromFlags ? fromFlags : toFlags;
+  u8 tf = toFlags ? toFlags : fromFlags;
+  int rcRow = SQLITE_OK;
+  int changed = 0;
+  int rc;
+
+  if( !cs || !pCache ) return SQLITE_ERROR;
+  rc = prollyDiffIterOpenCompare(&iter, cs, pCache, pFromRoot, pToRoot,
+        ff, tf, pLayout->nSlot ? doltliteDiffRecordsEqual : 0, pLayout);
+  if( rc!=SQLITE_OK ){
+    prollyDiffIterClose(&iter);
+    return rc;
+  }
+  while( (rc = prollyDiffIterStep(&iter, &pChange))==SQLITE_ROW && pChange ){
+    switch( pChange->type ){
+      case PROLLY_DIFF_ADD:
+        if( pnRowsAdd ) (*pnRowsAdd)++;
+        changed = 1;
+        break;
+      case PROLLY_DIFF_DELETE:
+        if( pnRowsDel ) (*pnRowsDel)++;
+        changed = 1;
+        break;
+      case PROLLY_DIFF_MODIFY: {
+        int nDiffer = 0, nModified = 0;
+        rcRow = dsCountModifiedRow(db, pChange, pFromCi, pToCi,
+                                   pColMap, &nDiffer, &nModified);
+        if( rcRow==SQLITE_OK && nDiffer>0 ){
+          if( pnRowsMod ) (*pnRowsMod)++;
+          if( pnCellsMod ) (*pnCellsMod) += nModified;
+          changed = 1;
+        }
+        break;
+      }
+    }
+    if( rcRow!=SQLITE_OK || (bStopOnFirst && changed) ) break;
+  }
+  prollyDiffIterClose(&iter);
+  if( rcRow!=SQLITE_OK ) return rcRow;
+  if( rc!=SQLITE_DONE && rc!=SQLITE_ROW ) return rc;
+  if( pChanged ) *pChanged = changed;
+  return SQLITE_OK;
+}
+
 typedef struct DsStatRow DsStatRow;
 struct DsStatRow {
   char *zTableName;
@@ -547,8 +617,9 @@ static int dsComputeTableStats(
   ** re-keyed rows; the stat row is all zeros. */
   pkChanged = 0;
   if( schemaChanged ){
-    rc = dsPkSetChanged(db, zFromSql, zFromName, fromFlags,
-                        zToSql, zToName, toFlags, &pkChanged);
+    rc = dsCheckTablePkChanged(db, pFromCatHash, zFromName, fromFlags, zFromSql,
+                               pToCatHash, zToName, toFlags, zToSql,
+                               0, &pkChanged);
     if( rc!=SQLITE_OK ) goto done;
   }
 
@@ -572,51 +643,10 @@ static int dsComputeTableStats(
 
   if( !pkChanged && hasFrom && hasTo
    && (layout.nSlot || prollyHashCompare(&fromRoot, &toRoot)!=0) ){
-    ChunkStore *cs = doltliteGetChunkStore(db);
-    ProllyCache *pCache = doltliteGetCache(db);
-    ProllyDiffIter iter;
-    ProllyDiffChange *pChange = 0;
-    u8 ff = fromFlags ? fromFlags : toFlags;
-    u8 tf = toFlags ? toFlags : fromFlags;
-    int rcRow = SQLITE_OK;
-    if( !cs || !pCache ){
-      rc = SQLITE_ERROR;
-      goto done;
-    }
-    rc = prollyDiffIterOpenCompare(&iter, cs, pCache, &fromRoot, &toRoot,
-          ff, tf, layout.nSlot ? doltliteDiffRecordsEqual : 0, &layout);
-    if( rc!=SQLITE_OK ){
-      prollyDiffIterClose(&iter);
-      goto done;
-    }
-    while( (rc = prollyDiffIterStep(&iter, &pChange))==SQLITE_ROW && pChange ){
-      switch( pChange->type ){
-        case PROLLY_DIFF_ADD:
-          rowsAdd++;
-          break;
-        case PROLLY_DIFF_DELETE:
-          rowsDel++;
-          break;
-        case PROLLY_DIFF_MODIFY: {
-          int nDiffer = 0, nModified = 0;
-          rcRow = dsCountModifiedRow(db, pChange, &fromCi, &toCi,
-                                     &colMap, &nDiffer, &nModified);
-          if( rcRow==SQLITE_OK && nDiffer>0 ){
-            rowsMod++;
-            cellsMod += nModified;
-          }
-          break;
-        }
-      }
-      if( rcRow!=SQLITE_OK ) break;
-    }
-    prollyDiffIterClose(&iter);
-    if( rcRow!=SQLITE_OK ){
-      rc = rcRow;
-      goto done;
-    }
-    if( rc!=SQLITE_DONE && rc!=SQLITE_ROW ) goto done;
-    rc = SQLITE_OK;
+    rc = dsWalkTableDiff(db, &fromRoot, fromFlags, &toRoot, toFlags,
+                         &fromCi, &toCi, &colMap, &layout, 0,
+                         &rowsAdd, &rowsDel, &rowsMod, &cellsMod, 0);
+    if( rc!=SQLITE_OK ) goto done;
   }
 
   /* Dolt's net formula: row adds and deletes at the new width, with the
@@ -858,7 +888,7 @@ static int dsCollectTableNames(
 ){
   char **az = 0;
   int n = 0, alloc = 0;
-  int rc, j;
+  int rc;
 
   *pazOut = 0;
   *pnOut = 0;
@@ -892,8 +922,7 @@ static int dsCollectTableNames(
     }
   }
   if( rc!=SQLITE_OK ){
-    for(j=0; j<n; j++) sqlite3_free(az[j]);
-    sqlite3_free(az);
+    doltliteFreeStringArray(az, n);
     return rc;
   }
 
@@ -1068,6 +1097,29 @@ static int dstFillSchemasStat(DstCursor *c, sqlite3 *db){
   return SQLITE_OK;
 }
 
+static int dstCollectVtabShadows(
+  sqlite3 *db,
+  const SchemaEntry *pVtab,
+  const struct TableEntry *aCat,
+  int nCat,
+  char ***pazShadows,
+  int *pnShadows,
+  int *pnAlloc
+){
+  int i, rc;
+  if( !pVtab ) return SQLITE_OK;
+  for(i=0; i<nCat; i++){
+    const char *zS = aCat[i].zName;
+    if( aCat[i].iTable<=1 || !zS ) continue;
+    if( !doltliteVtabShadowNameMatch(db, pVtab, zS) ) continue;
+    if( !dsNameInList(*pazShadows, *pnShadows, zS) ){
+      rc = dsAppendName(pazShadows, pnShadows, pnAlloc, zS);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+  return SQLITE_OK;
+}
+
 static int dstFillVtabStat(
   DstCursor *c,
   sqlite3 *db,
@@ -1093,28 +1145,12 @@ static int dstFillVtabStat(
     if( !dataChanged && !schemaChanged ) return SQLITE_OK;
   }
 
-  if( pFromVtab ){
-    for(i=0; i<pCat->nFromCat; i++){
-      const char *zS = pCat->aFromCat[i].zName;
-      if( pCat->aFromCat[i].iTable<=1 || !zS ) continue;
-      if( !doltliteVtabShadowNameMatch(db, pFromVtab, zS) ) continue;
-      if( !dsNameInList(azShadows, nShadows, zS) ){
-        rc = dsAppendName(&azShadows, &nShadows, &nAlloc, zS);
-        if( rc!=SQLITE_OK ) goto vtab_stat_done;
-      }
-    }
-  }
-  if( pToVtab ){
-    for(i=0; i<pCat->nToCat; i++){
-      const char *zS = pCat->aToCat[i].zName;
-      if( pCat->aToCat[i].iTable<=1 || !zS ) continue;
-      if( !doltliteVtabShadowNameMatch(db, pToVtab, zS) ) continue;
-      if( !dsNameInList(azShadows, nShadows, zS) ){
-        rc = dsAppendName(&azShadows, &nShadows, &nAlloc, zS);
-        if( rc!=SQLITE_OK ) goto vtab_stat_done;
-      }
-    }
-  }
+  rc = dstCollectVtabShadows(db, pFromVtab, pCat->aFromCat, pCat->nFromCat,
+                             &azShadows, &nShadows, &nAlloc);
+  if( rc!=SQLITE_OK ) goto vtab_stat_done;
+  rc = dstCollectVtabShadows(db, pToVtab, pCat->aToCat, pCat->nToCat,
+                             &azShadows, &nShadows, &nAlloc);
+  if( rc!=SQLITE_OK ) goto vtab_stat_done;
 
   for(i=0; i<nShadows; i++){
     const char *zS = azShadows[i];
@@ -1467,19 +1503,13 @@ static int dssDataActuallyChanged(
   DoltliteColInfo fromCi, toCi;
   DsColMap colMap;
   DoltliteDiffLayout layout = {0};
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  ProllyDiffIter iter;
-  ProllyDiffChange *pChange = 0;
-  int changed = 0;
-  int iterOpen = 0;
   int rc;
 
   memset(&fromCi, 0, sizeof(fromCi));
   memset(&toCi, 0, sizeof(toCi));
   memset(&colMap, 0, sizeof(colMap));
   *pChanged = 1;
-  if( !cs || !pCache ) return SQLITE_OK;
+  if( !doltliteGetChunkStore(db) || !doltliteGetCache(db) ) return SQLITE_OK;
 
   rc = dsLoadColInfo(db, &pCtx->fromCat, zTableName, &fromCi);
   if( rc!=SQLITE_OK ) goto done;
@@ -1492,35 +1522,12 @@ static int dssDataActuallyChanged(
     if( rc!=SQLITE_OK ) goto done;
   }
 
-  rc = prollyDiffIterOpenCompare(&iter, cs, pCache, &pFromEntry->root,
-                          &pToEntry->root,
-                          pFromEntry->flags ? pFromEntry->flags
-                                            : pToEntry->flags,
-                          pToEntry->flags ? pToEntry->flags
-                                          : pFromEntry->flags,
-                          layout.nSlot ? doltliteDiffRecordsEqual : 0, &layout);
-  iterOpen = 1;
-  if( rc!=SQLITE_OK ) goto done;
-
-  while( (rc = prollyDiffIterStep(&iter, &pChange))==SQLITE_ROW && pChange ){
-    int nDiffer = 0, nModified = 0;
-    if( pChange->type!=PROLLY_DIFF_MODIFY ){
-      changed = 1;
-      break;
-    }
-    rc = dsCountModifiedRow(db, pChange, &fromCi, &toCi,
-                            &colMap, &nDiffer, &nModified);
-    if( rc!=SQLITE_OK ) goto done;
-    if( nDiffer>0 ){
-      changed = 1;
-      break;
-    }
-  }
-  if( rc==SQLITE_ROW || rc==SQLITE_DONE ) rc = SQLITE_OK;
-  if( rc==SQLITE_OK ) *pChanged = changed;
+  rc = dsWalkTableDiff(db, &pFromEntry->root, pFromEntry->flags,
+                       &pToEntry->root, pToEntry->flags,
+                       &fromCi, &toCi, &colMap, &layout, 1,
+                       0, 0, 0, 0, pChanged);
 
 done:
-  if( iterOpen ) prollyDiffIterClose(&iter);
   doltliteFreeColInfo(&fromCi);
   doltliteFreeColInfo(&toCi);
   dsFreeColMap(&colMap);
@@ -1558,24 +1565,11 @@ static int dssAppendTableChange(
     }
     if( !rootsDiffer && !schemasDiffer ) return SQLITE_OK;
     if( schemasDiffer ){
-      char *zFromSql;
-      char *zToSql;
-      int pkChanged;
-
-      zFromSql = 0;
-      zToSql = 0;
-      pkChanged = 0;
-      rc = dsLoadCreateSql(db, &c->fctx.fromCat, pFromEntry->zName, &zFromSql);
-      if( rc==SQLITE_OK ){
-        rc = dsLoadCreateSql(db, &c->fctx.toCat, pToEntry->zName, &zToSql);
-      }
-      if( rc==SQLITE_OK ){
-        rc = dsPkSetChanged(db, zFromSql, pFromEntry->zName, pFromEntry->flags,
-                            zToSql, pToEntry->zName, pToEntry->flags,
-                            &pkChanged);
-      }
-      sqlite3_free(zFromSql);
-      sqlite3_free(zToSql);
+      int pkChanged = 0;
+      rc = dsCheckTablePkChanged(db,
+          &c->fctx.fromCat, pFromEntry->zName, pFromEntry->flags, 0,
+          &c->fctx.toCat, pToEntry->zName, pToEntry->flags, 0,
+          1, &pkChanged);
       if( rc!=SQLITE_OK ) return rc;
       if( pkChanged ){
         /* Unfiltered summary skips the table. Naming it is an error. */
@@ -1614,6 +1608,41 @@ static int dssAppendTableChange(
   schemaChange = 1;
   zDiffType = "dropped";
   return dssSetRow(c, zTableName, "", zDiffType, dataChange, schemaChange);
+}
+
+static int dssShouldSkipIgnoredWorking(
+  DssCursor *c,
+  sqlite3 *db,
+  const char *zFromName,
+  const char *zToName,
+  int bIsVtab,
+  int *pSkip
+){
+  const DsFilterCtx *pCtx = &c->fctx;
+  const char *zIgnName;
+  int inStaged;
+
+  *pSkip = 0;
+  if( !((pCtx->toIsWorking && !zFromName && zToName)
+     || (pCtx->fromIsWorking && zFromName && !zToName)) ){
+    return SQLITE_OK;
+  }
+  zIgnName = zToName ? zToName : zFromName;
+  if( bIsVtab ){
+    inStaged = doltliteFindVtabSchemaByName(c->aStagedVtab, c->nStagedVtab,
+                                            zIgnName)!=0;
+  }else{
+    struct TableEntry *pStaged =
+        doltliteFindTableByNameNoCase(c->aStagedCat, c->nStagedCat, zIgnName);
+    if( pStaged
+     && doltliteFindShadowOwner(db, c->aStagedVtab, c->nStagedVtab,
+                                pStaged->zName) ){
+      pStaged = 0;
+    }
+    inStaged = pStaged!=0;
+  }
+  if( inStaged ) return SQLITE_OK;
+  return doltliteVtabSkipIgnored(db, c->base.pVtab, zIgnName, pSkip);
 }
 
 static int dssAdvance(DssCursor *c, sqlite3 *db){
@@ -1658,17 +1687,13 @@ static int dssAdvance(DssCursor *c, sqlite3 *db){
                                              zName);
     pToVtab = doltliteFindVtabSchemaByName(pCat->aToVtab, pCat->nToVtab, zName);
     if( pFromVtab || pToVtab ){
-      if( (pCtx->toIsWorking && !pFromVtab && pToVtab)
-       || (pCtx->fromIsWorking && pFromVtab && !pToVtab) ){
-        const char *zIgnName = pToVtab ? pToVtab->zName : pFromVtab->zName;
-        if( !doltliteFindVtabSchemaByName(c->aStagedVtab, c->nStagedVtab,
-                                          zIgnName) ){
-          int ignSkip = 0;
-          rc = doltliteVtabSkipIgnored(db, c->base.pVtab, zIgnName, &ignSkip);
-          if( rc!=SQLITE_OK ) return rc;
-          if( ignSkip ) continue;
-        }
-      }
+      int ignSkip = 0;
+      rc = dssShouldSkipIgnoredWorking(c, db,
+          pFromVtab ? pFromVtab->zName : 0,
+          pToVtab ? pToVtab->zName : 0,
+          1, &ignSkip);
+      if( rc!=SQLITE_OK ) return rc;
+      if( ignSkip ) continue;
       if( pFromVtab && pToVtab ){
         int dataChanged = 0;
         int schemaChanged = 0;
@@ -1707,22 +1732,14 @@ static int dssAdvance(DssCursor *c, sqlite3 *db){
       if( pToEntry ) zName = pToEntry->zName;
       else if( pFromEntry ) zName = pFromEntry->zName;
     }
-    if( (pCtx->toIsWorking && !pFromEntry && pToEntry)
-     || (pCtx->fromIsWorking && pFromEntry && !pToEntry) ){
-      const char *zIgnName = pToEntry ? pToEntry->zName : pFromEntry->zName;
-      struct TableEntry *pStaged =
-          doltliteFindTableByNameNoCase(c->aStagedCat, c->nStagedCat, zIgnName);
-      if( pStaged
-       && doltliteFindShadowOwner(db, c->aStagedVtab, c->nStagedVtab,
-                                  pStaged->zName) ){
-        pStaged = 0;
-      }
-      if( !pStaged ){
-        int ignSkip = 0;
-        rc = doltliteVtabSkipIgnored(db, c->base.pVtab, zIgnName, &ignSkip);
-        if( rc!=SQLITE_OK ) return rc;
-        if( ignSkip ) continue;
-      }
+    {
+      int ignSkip = 0;
+      rc = dssShouldSkipIgnoredWorking(c, db,
+          pFromEntry ? pFromEntry->zName : 0,
+          pToEntry ? pToEntry->zName : 0,
+          0, &ignSkip);
+      if( rc!=SQLITE_OK ) return rc;
+      if( ignSkip ) continue;
     }
     rc = dssAppendTableChange(c, db, zName, pFromEntry, pToEntry);
     if( rc!=SQLITE_OK ) return rc;

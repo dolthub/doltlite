@@ -91,9 +91,7 @@ static int masterCollectViewTriggerRows(
   }
   prollyCursorClose(&cur);
   if( rc!=SQLITE_OK ){
-    int i;
-    for(i=0; i<n; i++) sqlite3_free(az[i]);
-    sqlite3_free(az);
+    doltliteFreeStringArray(az, n);
     return rc;
   }
   *pazRows = az;
@@ -132,10 +130,8 @@ int doltliteMasterViewTriggerRowsDiffer(
       }
     }
   }
-  for(i=0; i<nOld; i++) sqlite3_free(azOld[i]);
-  for(i=0; i<nNew; i++) sqlite3_free(azNew[i]);
-  sqlite3_free(azOld);
-  sqlite3_free(azNew);
+  doltliteFreeStringArray(azOld, nOld);
+  doltliteFreeStringArray(azNew, nNew);
   return rc;
 }
 
@@ -200,10 +196,8 @@ int doltliteSchemasRowDiff(
     if( pDeleted ) *pDeleted = nDel;
     if( pModified ) *pModified = nMod;
   }
-  for(i=0; i<nOld; i++) sqlite3_free(azOld[i]);
-  for(j=0; j<nNew; j++) sqlite3_free(azNew[j]);
-  sqlite3_free(azOld);
-  sqlite3_free(azNew);
+  doltliteFreeStringArray(azOld, nOld);
+  doltliteFreeStringArray(azNew, nNew);
   return rc;
 }
 
@@ -648,68 +642,32 @@ filtered_done:
   return rc;
 }
 
-static int diffCatalogPairOne(
-  DoltliteDiffCursor *pCur, sqlite3 *db,
-  struct TableEntry *aChild, int nChild,
-  struct TableEntry *aParent, int nParent,
-  const char *zHex, const DoltliteCommit *pCommit
+static int diffCompareDoltSchemas(
+  DoltliteDiffCursor *pCur,
+  sqlite3 *db,
+  const struct TableEntry *pNewMaster,
+  struct TableEntry *aParent,
+  int nParent,
+  const char *zHex,
+  const DoltliteCommit *pCommit
 ){
-  struct TableEntry *e;
-  struct TableEntry *p;
-  u8 dataChange;
-  u8 schemaChange;
+  ProllyHash emptyRoot;
+  const ProllyHash *pOldRoot;
+  struct TableEntry *pOldMaster;
+  int hasDiff = 0;
+  int oldHas = 0;
   int rc;
 
-  if( !pCur->zFilterTable ) return SQLITE_OK;
-
-  if( strcmp(pCur->zFilterTable, "dolt_schemas")==0 ){
-    ProllyHash emptyRoot;
-    const ProllyHash *pOldRoot;
-    struct TableEntry *pNewMaster;
-    struct TableEntry *pOldMaster;
-    int hasDiff;
-    int oldHas;
-
-    memset(&emptyRoot, 0, sizeof(emptyRoot));
-    pNewMaster = doltliteFindTableByNumber(aChild, nChild, 1);
-    pOldMaster = doltliteFindTableByNumber(aParent, nParent, 1);
-    if( !pNewMaster ) return SQLITE_OK;
-
-    pOldRoot = pOldMaster ? &pOldMaster->root : &emptyRoot;
-    rc = doltliteMasterViewTriggerRowsDiffer(db, pOldRoot, &pNewMaster->root,
-                                    pNewMaster->flags, &hasDiff);
-    if( rc!=SQLITE_OK ) return rc;
-    if( hasDiff ){
-      rc = doltliteMasterHasViewOrTrigger(db, pOldRoot, pNewMaster->flags, &oldHas);
-      if( rc!=SQLITE_OK ) return rc;
-      return batchAppend(pCur, zHex, "dolt_schemas", pCommit,
-                         1, oldHas ? 0 : 1);
-    }
-    return SQLITE_OK;
-  }
-
-  e = doltliteFindTableByName(aChild, nChild, pCur->zFilterTable);
-  p = doltliteFindTableByName(aParent, nParent, pCur->zFilterTable);
-  if( !e && !p ) return SQLITE_OK;
-
-  if( !p || !e ){
-    if( e && !p && pCur->ignoreUntracked ){
-      int skip = 0;
-      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, pCur->zFilterTable, &skip);
-      if( rc!=SQLITE_OK ) return rc;
-      if( skip ) return SQLITE_OK;
-    }
-    rc = diffRootHasRows(db, e ? &e->root : &p->root, &dataChange);
-    if( rc!=SQLITE_OK ) return rc;
-    schemaChange = 1;
-  }else{
-    dataChange   = (prollyHashCompare(&e->root, &p->root) != 0) ? 1 : 0;
-    schemaChange =
-      (prollyHashCompare(&e->schemaHash, &p->schemaHash) != 0) ? 1 : 0;
-    if( !dataChange && !schemaChange ) return SQLITE_OK;
-  }
-  return batchAppend(pCur, zHex, pCur->zFilterTable, pCommit,
-                     dataChange, schemaChange);
+  if( !pNewMaster ) return SQLITE_OK;
+  memset(&emptyRoot, 0, sizeof(emptyRoot));
+  pOldMaster = doltliteFindTableByNumber(aParent, nParent, 1);
+  pOldRoot = pOldMaster ? &pOldMaster->root : &emptyRoot;
+  rc = doltliteMasterViewTriggerRowsDiffer(db, pOldRoot, &pNewMaster->root,
+                                           pNewMaster->flags, &hasDiff);
+  if( rc!=SQLITE_OK || !hasDiff ) return rc;
+  rc = doltliteMasterHasViewOrTrigger(db, pOldRoot, pNewMaster->flags, &oldHas);
+  if( rc!=SQLITE_OK ) return rc;
+  return batchAppend(pCur, zHex, "dolt_schemas", pCommit, 1, oldHas ? 0 : 1);
 }
 
 static int diffCatalogPair(
@@ -729,8 +687,12 @@ static int diffCatalogPair(
   memset(&parentIdx, 0, sizeof(parentIdx));
 
   if( pCur->zFilterTable ){
-    return diffCatalogPairOne(pCur, db, aChild, nChild, aParent, nParent,
-                              zHex, pCommit);
+    if( strcmp(pCur->zFilterTable, "dolt_schemas")==0 ){
+      return diffCompareDoltSchemas(pCur, db,
+          doltliteFindTableByNumber(aChild, nChild, 1),
+          aParent, nParent, zHex, pCommit);
+    }
+    return SQLITE_OK;
   }
 
   rc = doltliteSchemaVtabView(aChildRows, nChildRows, &aChildVtab, &nChildVtab);
@@ -748,26 +710,10 @@ static int diffCatalogPair(
     struct TableEntry *p;
     u8 dataChange, schemaChange;
     if( !e->zName ){
-      ProllyHash emptyRoot;
-      const ProllyHash *pOldRoot;
-      struct TableEntry *pOldMaster;
-      int hasDiff;
-      int oldHas;
       /* Only the master entry carries schema rows; indexes attribute via row comparison. */
       if( e->iTable!=1 ) continue;
-      memset(&emptyRoot, 0, sizeof(emptyRoot));
-      pOldMaster = doltliteFindTableByNumber(aParent, nParent, 1);
-      pOldRoot = pOldMaster ? &pOldMaster->root : &emptyRoot;
-      rc = doltliteMasterViewTriggerRowsDiffer(db, pOldRoot, &e->root, e->flags,
-                                      &hasDiff);
+      rc = diffCompareDoltSchemas(pCur, db, e, aParent, nParent, zHex, pCommit);
       if( rc!=SQLITE_OK ) goto diff_done;
-      if( hasDiff ){
-        rc = doltliteMasterHasViewOrTrigger(db, pOldRoot, e->flags, &oldHas);
-        if( rc!=SQLITE_OK ) goto diff_done;
-        rc = batchAppend(pCur, zHex, "dolt_schemas", pCommit,
-                         1, oldHas ? 0 : 1);
-        if( rc!=SQLITE_OK ) goto diff_done;
-      }
       continue;
     }
     if( doltliteFindShadowOwner(db, aChildVtab, nChildVtab, e->zName) ){
@@ -849,46 +795,50 @@ diff_done:
 static int computeCatalogPairBatch(
   DoltliteDiffCursor *pCur, sqlite3 *db,
   const ProllyHash *pChildCat, const ProllyHash *pParentCat,
-  const char *zLabel
+  int hasParent, int bSkipEqual,
+  const char *zLabel, const DoltliteCommit *pCommit
 ){
   struct TableEntry *aChild = 0, *aParent = 0;
   int nChild = 0, nParent = 0;
-  int rc;
+  SchemaEntry *aChildRows = 0, *aParentRows = 0;
+  int nChildRows = 0, nParentRows = 0;
+  ProllyHash emptyCat;
+  const ProllyHash *pParent;
   char zHexBuf[PROLLY_HASH_SIZE*2+1];
+  int rc;
 
-  if( prollyHashCompare(pChildCat, pParentCat)==0 ) return SQLITE_OK;
+  memset(&emptyCat, 0, sizeof(emptyCat));
+  pParent = (hasParent && pParentCat) ? pParentCat : &emptyCat;
+  if( bSkipEqual && prollyHashCompare(pChildCat, pParent)==0 ) return SQLITE_OK;
 
   memset(zHexBuf, 0, sizeof(zHexBuf));
   sqlite3_snprintf(sizeof(zHexBuf), zHexBuf, "%s", zLabel);
 
   if( pCur->zFilterTable && strcmp(pCur->zFilterTable, "dolt_schemas")!=0 ){
-    return diffFilteredTableRoots(pCur, db, pChildCat, pParentCat, zHexBuf, 0);
+    return diffFilteredTableRoots(pCur, db, pChildCat, pParent,
+                                  zHexBuf, pCommit);
   }
 
-  rc = doltliteLoadCatalog(db, pParentCat, &aParent, &nParent, 0);
-  if( rc!=SQLITE_OK ) return rc;
   rc = doltliteLoadCatalog(db, pChildCat, &aChild, &nChild, 0);
-  if( rc!=SQLITE_OK ){
-    doltliteFreeCatalog(aParent, nParent);
-    return rc;
+  if( rc!=SQLITE_OK ) return rc;
+  if( hasParent ){
+    rc = doltliteLoadCatalog(db, pParent, &aParent, &nParent, 0);
+    if( rc!=SQLITE_OK ) goto batch_done;
   }
 
-  {
-    SchemaEntry *aChildRows = 0, *aParentRows = 0;
-    int nChildRows = 0, nParentRows = 0;
-    rc = loadIndexSchemaRows(db, pChildCat, &aChildRows, &nChildRows);
-    if( rc==SQLITE_OK ){
-      rc = loadIndexSchemaRows(db, pParentCat, &aParentRows, &nParentRows);
-    }
-    if( rc==SQLITE_OK ){
-      rc = diffCatalogPair(pCur, db, aChild, nChild, aParent, nParent,
-                           aChildRows, nChildRows, aParentRows, nParentRows,
-                           zHexBuf, 0);
-    }
-    freeSchemaEntries(aChildRows, nChildRows);
-    freeSchemaEntries(aParentRows, nParentRows);
+  rc = loadIndexSchemaRows(db, pChildCat, &aChildRows, &nChildRows);
+  if( rc==SQLITE_OK && hasParent ){
+    rc = loadIndexSchemaRows(db, pParent, &aParentRows, &nParentRows);
+  }
+  if( rc==SQLITE_OK ){
+    rc = diffCatalogPair(pCur, db, aChild, nChild, aParent, nParent,
+                         aChildRows, nChildRows, aParentRows, nParentRows,
+                         zHexBuf, pCommit);
   }
 
+batch_done:
+  freeSchemaEntries(aChildRows, nChildRows);
+  freeSchemaEntries(aParentRows, nParentRows);
   doltliteFreeCatalog(aParent, nParent);
   doltliteFreeCatalog(aChild, nChild);
   return rc;
@@ -911,12 +861,14 @@ static int computeWorkingBatch(DoltliteDiffCursor *pCur, sqlite3 *db){
   if( rc!=SQLITE_OK ) return rc;
 
   if( pCur->pseudoFilter!=1 ){
-    rc = computeCatalogPairBatch(pCur, db, &stagedCat, &headCat, "STAGED");
+    rc = computeCatalogPairBatch(pCur, db, &stagedCat, &headCat,
+                                 1, 1, "STAGED", 0);
     if( rc!=SQLITE_OK ) return rc;
   }
   if( pCur->pseudoFilter!=2 ){
     pCur->ignoreUntracked = 1;
-    rc = computeCatalogPairBatch(pCur, db, &workCat, &stagedCat, "WORKING");
+    rc = computeCatalogPairBatch(pCur, db, &workCat, &stagedCat,
+                                 1, 1, "WORKING", 0);
     pCur->ignoreUntracked = 0;
     if( rc!=SQLITE_OK ) return rc;
   }
@@ -926,68 +878,18 @@ static int computeWorkingBatch(DoltliteDiffCursor *pCur, sqlite3 *db){
 static int computeCommitBatch(DoltliteDiffCursor *pCur, sqlite3 *db,
                               const DoltliteCommit *pCommit,
                               const char *zCommitHex){
-  struct TableEntry *aChild = 0, *aParent = 0;
-  int nChild = 0, nParent = 0;
-  int rc;
   const ProllyHash *pParentHash = doltliteCommitParentHash(pCommit, 0);
   int hasParent = (pParentHash && !prollyHashIsEmpty(pParentHash));
+  ProllyHash parentCat;
+  int rc;
 
-  if( pCur->zFilterTable && strcmp(pCur->zFilterTable, "dolt_schemas")!=0 ){
-    ProllyHash parentCat;
-    memset(&parentCat, 0, sizeof(parentCat));
-    if( hasParent ){
-      rc = doltliteCommitCatalogHash(db, pParentHash, &parentCat);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-    return diffFilteredTableRoots(pCur, db, &pCommit->catalogHash, &parentCat,
-                                  zCommitHex, pCommit);
-  }
-
-  rc = doltliteLoadCatalog(db, &pCommit->catalogHash, &aChild, &nChild, 0);
-  if( rc!=SQLITE_OK ) return rc;
-
+  memset(&parentCat, 0, sizeof(parentCat));
   if( hasParent ){
-    ProllyHash parentCat;
     rc = doltliteCommitCatalogHash(db, pParentHash, &parentCat);
-    if( rc==SQLITE_OK ){
-      rc = doltliteLoadCatalog(db, &parentCat, &aParent, &nParent, 0);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteFreeCatalog(aChild, nChild);
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) return rc;
   }
-
-  {
-    SchemaEntry *aChildRows = 0, *aParentRows = 0;
-    int nChildRows = 0, nParentRows = 0;
-    ProllyHash parentCat;
-    memset(&parentCat, 0, sizeof(parentCat));
-    if( hasParent ){
-      rc = doltliteCommitCatalogHash(db, pParentHash, &parentCat);
-      if( rc!=SQLITE_OK ){
-        doltliteFreeCatalog(aChild, nChild);
-        doltliteFreeCatalog(aParent, nParent);
-        return rc;
-      }
-    }
-    rc = loadIndexSchemaRows(db, &pCommit->catalogHash,
-                             &aChildRows, &nChildRows);
-    if( rc==SQLITE_OK && hasParent ){
-      rc = loadIndexSchemaRows(db, &parentCat, &aParentRows, &nParentRows);
-    }
-    if( rc==SQLITE_OK ){
-      rc = diffCatalogPair(pCur, db, aChild, nChild, aParent, nParent,
-                           aChildRows, nChildRows, aParentRows, nParentRows,
-                           zCommitHex, pCommit);
-    }
-    freeSchemaEntries(aChildRows, nChildRows);
-    freeSchemaEntries(aParentRows, nParentRows);
-  }
-
-  doltliteFreeCatalog(aChild, nChild);
-  doltliteFreeCatalog(aParent, nParent);
-  return rc;
+  return computeCatalogPairBatch(pCur, db, &pCommit->catalogHash, &parentCat,
+                                 hasParent, 0, zCommitHex, pCommit);
 }
 
 static int diffAdvance(DoltliteDiffCursor *pCur, sqlite3 *db){
