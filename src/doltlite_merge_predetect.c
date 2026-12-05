@@ -83,7 +83,7 @@ static int mergeIndexSameKey(const char *zSqlA, const char *zSqlB){
 /* One side added an index over columns another index already covers.
 ** Dolt refuses ("cannot be merged"): keeping both would impose one
 ** side's uniqueness. Solo additions are the user's business. */
-static int mergePass1CheckDuplicateIndexColumns(MergePass1Ctx *c){
+static int mergePass1CheckDuplicateIndexColumns(MergeCatalogCtx *c){
   int side, i, j;
 
   /* Merge only. Replay (revert/cherry-pick/rebase) has one intended
@@ -130,7 +130,7 @@ static int mergePass1CheckDuplicateIndexColumns(MergePass1Ctx *c){
 
 /* Drop on one side, edit of that column on the other, in a shared
 ** row. Dolt reports a conflict; refuse rather than pick a winner. */
-static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
+static int mergePass1CheckRowEditOfDroppedColumn(MergeCatalogCtx *c){
   int side, i, j;
 
   for(side=0; side<2; side++){
@@ -366,7 +366,7 @@ static int mergeSideRenamedAnyColumn(const char *zAncSql, const char *zSideSql){
 /* Dual column-rename plus a dependent that names a renamed column.
 ** Merged catalog takes the table from one side and the object from
 ** the other, so it cannot load. Dolt retargets the object; we refuse. */
-static int mergePass1CheckDependentOverDualRename(MergePass1Ctx *c){
+static int mergePass1CheckDependentOverDualRename(MergeCatalogCtx *c){
   int side, i, j;
 
   for(side=0; side<2; side++){
@@ -460,7 +460,7 @@ static int mergePass1CheckDependentOverDualRename(MergePass1Ctx *c){
 /* Trigger on a table the other side renamed or dropped. Triggers
 ** resolve at schema load, so a dangling one cannot be represented.
 ** Dolt keeps the old name; we refuse. Distinguish drop from rename. */
-static int mergePass1CheckTriggerOverRenamedTable(MergePass1Ctx *c){
+static int mergePass1CheckTriggerOverRenamedTable(MergeCatalogCtx *c){
   int side, i, j;
 
   for(side=0; side<2; side++){
@@ -531,7 +531,7 @@ static int mergePass1CheckTriggerOverRenamedTable(MergePass1Ctx *c){
 
 /* Index added over a column the other side renamed. Nothing retargets
 ** it, and the catalog cannot load. Dolt keeps the index; we refuse. */
-static int mergePass1CheckIndexOverRenamedColumn(MergePass1Ctx *c){
+static int mergePass1CheckIndexOverRenamedColumn(MergeCatalogCtx *c){
   int side, i;
 
   for(side=0; side<2; side++){
@@ -633,7 +633,7 @@ int mergeIndexOverDivergentAdd(
 
 /* Whatever the pre-pass could not lift out to create after the column
 ** actions is refused. */
-static int mergePass1CheckIndexOverDivergentAdd(MergePass1Ctx *c){
+static int mergePass1CheckIndexOverDivergentAdd(MergeCatalogCtx *c){
   int side;
   for(side=0; side<2; side++){
     SchemaEntry *aNew = side ? c->aTheirsSchema : c->aOursSchema;
@@ -1374,32 +1374,22 @@ static int mergeNextDependentEntry(
   return 1;
 }
 
-int mergePreNormalizeRenamedDependents(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  SchemaMergeAction **ppActions, int *pnActions,
-  int bTableRenames,
-  char **pzErrMsg
-){
+int mergePreNormalizeRenamedDependents(MergeCatalogCtx *c){
   int t, i, rc = SQLITE_OK;
 
-  if( bTableRenames ){
-    rc = mergePreNormalizeTableRename(db, aAnc, nAnc, aOurs, nOurs,
-                                      aTheirs, nTheirs,
-                                      aAncSchema, nAncSchema,
-                                      aOursSchema, nOursSchema,
-                                      aTheirsSchema, nTheirsSchema,
-                                      ppActions, pnActions);
+  if( c->bBranchMerge ){
+    rc = mergePreNormalizeTableRename(c->db, c->aAnc, c->nAnc,
+                                      c->aOurs, c->nOurs,
+                                      c->aTheirs, c->nTheirs,
+                                      c->aAncSchema, c->nAncSchema,
+                                      c->aOursSchema, c->nOursSchema,
+                                      c->aTheirsSchema, c->nTheirsSchema,
+                                      c->ppSchemaActions, c->pnSchemaActions);
   }
   if( rc!=SQLITE_OK ) return rc;
 
-  for(t=0; t<nAncSchema; t++){
-    SchemaEntry *pAncT = &aAncSchema[t];
+  for(t=0; t<c->nAncSchema; t++){
+    SchemaEntry *pAncT = &c->aAncSchema[t];
     SchemaEntry *pOurT, *pTheirT;
     char **azRenO = 0, **azRenT = 0, **azUni = 0;
     int nRenO = 0, nRenT = 0, nUni = 0;
@@ -1410,8 +1400,8 @@ int mergePreNormalizeRenamedDependents(
 
     if( !pAncT->zType || strcmp(pAncT->zType, "table")!=0 ) continue;
     if( !pAncT->zName || !pAncT->zSql ) continue;
-    pOurT = findSchemaEntry(aOursSchema, nOursSchema, pAncT->zName);
-    pTheirT = findSchemaEntry(aTheirsSchema, nTheirsSchema, pAncT->zName);
+    pOurT = findSchemaEntry(c->aOursSchema, c->nOursSchema, pAncT->zName);
+    pTheirT = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, pAncT->zName);
     if( !pOurT || !pTheirT || !pOurT->zSql || !pTheirT->zSql ) continue;
 
     rc = mergePureRenamePairs(pAncT->zSql, pOurT->zSql, &azRenO, &nRenO, &bPureO);
@@ -1421,11 +1411,11 @@ int mergePreNormalizeRenamedDependents(
     if( rc!=SQLITE_OK ) goto table_done;
     /* A name-reusing rename is ambiguous once the other side edited a row. */
     if( bPureO && mergeRenameBlockedByOtherEdit(pAncT->zName, pAncT->zSql,
-        azRenO, nRenO, aAnc, nAnc, aTheirs, nTheirs) ){
+        azRenO, nRenO, c->aAnc, c->nAnc, c->aTheirs, c->nTheirs) ){
       bPureO = 0;
     }
     if( bPureT && mergeRenameBlockedByOtherEdit(pAncT->zName, pAncT->zSql,
-        azRenT, nRenT, aAnc, nAnc, aOurs, nOurs) ){
+        azRenT, nRenT, c->aAnc, c->nAnc, c->aOurs, c->nOurs) ){
       bPureT = 0;
     }
     if( !bPureO || !bPureT || (nRenO==0 && nRenT==0) ) goto table_done;
@@ -1437,11 +1427,12 @@ int mergePreNormalizeRenamedDependents(
 
     for(i=0; i<2; i++){
       SchemaEntry *pSide = i ? pTheirT : pOurT;
-      struct TableEntry *pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
+      struct TableEntry *pAnc = doltliteFindTableByNameNoCase(
+          c->aAnc, c->nAnc, pAncT->zName);
       struct TableEntry *pSideEnt = doltliteFindTableByNameNoCase(
-          i ? aTheirs : aOurs, i ? nTheirs : nOurs, pAncT->zName);
+          i ? c->aTheirs : c->aOurs, i ? c->nTheirs : c->nOurs, pAncT->zName);
       struct TableEntry *pOther = doltliteFindTableByNameNoCase(
-          i ? aOurs : aTheirs, i ? nOurs : nTheirs, pAncT->zName);
+          i ? c->aOurs : c->aTheirs, i ? c->nOurs : c->nTheirs, pAncT->zName);
       int bEvidence;
       if( !(i ? nRenT : nRenO) || !pAnc || !pOther || !pSideEnt ) continue;
       if( prollyHashCompare(&pAnc->root, &pOther->root)==0 ){
@@ -1450,30 +1441,30 @@ int mergePreNormalizeRenamedDependents(
         ** rows that kept their slot show a rename. */
         if( !mergePairsReuseAncestorName(pAncT->zSql, i ? azRenT : azRenO,
                                          i ? nRenT : nRenO) ) continue;
-        rc = mergeRenameHasEvidence(db, pAnc, pSideEnt, 0, pAncT->zSql,
+        rc = mergeRenameHasEvidence(c->db, pAnc, pSideEnt, 0, pAncT->zSql,
                                     pSide->zSql, pAncT->zName, &bEvidence);
         if( rc!=SQLITE_OK || !bEvidence ) goto table_done;
         continue;
       }
-      rc = mergeRenamedValuesLost(db, &pAnc->root, &pSideEnt->root,
+      rc = mergeRenamedValuesLost(c->db, &pAnc->root, &pSideEnt->root,
           pAnc->flags, pSideEnt->flags, pAncT->zSql, pSide->zSql,
           pAncT->zName, 0, 0, &bEvidence);
       if( rc!=SQLITE_OK || bEvidence ) goto table_done;
-      rc = mergeRenameHasEvidence(db, pAnc, pSideEnt, pOther, pAncT->zSql,
+      rc = mergeRenameHasEvidence(c->db, pAnc, pSideEnt, pOther, pAncT->zSql,
                                   pSide->zSql, pAncT->zName, &bEvidence);
       if( rc!=SQLITE_OK ) goto table_done;
       if( !bEvidence ){
-        if( pzErrMsg ){
-          *pzErrMsg = sqlite3_mprintf(
+        if( c->pzErrMsg ){
+          *c->pzErrMsg = sqlite3_mprintf(
               "cannot merge: table '%s' has ambiguous ancestry for renamed columns",
               pAncT->zName);
         }
-        rc = pzErrMsg && !*pzErrMsg ? SQLITE_NOMEM : SQLITE_ERROR;
+        rc = c->pzErrMsg && !*c->pzErrMsg ? SQLITE_NOMEM : SQLITE_ERROR;
         goto table_done;
       }
     }
-    for(i=0; i<nAncSchema; i++){
-      SchemaEntry *pDepAnc = &aAncSchema[i];
+    for(i=0; i<c->nAncSchema; i++){
+      SchemaEntry *pDepAnc = &c->aAncSchema[i];
       SchemaEntry *pDepOurs, *pDepTheirs, *pSurvivor;
       char **azRen;
       int nRen;
@@ -1485,9 +1476,9 @@ int mergePreNormalizeRenamedDependents(
       }else if( strcmp(pDepAnc->zType, "view")!=0 ){
         continue;
       }
-      pDepOurs = findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+      pDepOurs = findSchemaEntryInNamespace(c->aOursSchema, c->nOursSchema,
                                             pDepAnc->zType, pDepAnc->zName);
-      pDepTheirs = findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
+      pDepTheirs = findSchemaEntryInNamespace(c->aTheirsSchema, c->nTheirsSchema,
                                               pDepAnc->zType, pDepAnc->zName);
       if( (pDepOurs!=0)==(pDepTheirs!=0) ) continue;
       pSurvivor = pDepOurs ? pDepOurs : pDepTheirs;
@@ -1513,19 +1504,19 @@ int mergePreNormalizeRenamedDependents(
     ** dependent can load against. */
     {
       const char *azCand[3];
-      int c;
+      int ci;
       azCand[0] = pAncT->zSql;
       azCand[1] = pOurT->zSql;
       azCand[2] = pTheirT->zSql;
       zBase = 0;
       bBail = 0;
-      for(c=0; c<3 && !bBail; c++){
+      for(ci=0; ci<3 && !bBail; ci++){
         int bOk = 1;
-        for(i=0; i<nOursSchema+nTheirsSchema && bOk && !bBail; i++){
+        for(i=0; i<c->nOursSchema+c->nTheirsSchema && bOk && !bBail; i++){
           SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pPick;
           int bMech = 0, q;
-          if( !mergeNextDependentEntry(i, pAncT, aAncSchema, nAncSchema,
-                  aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
+          if( !mergeNextDependentEntry(i, pAncT, c->aAncSchema, c->nAncSchema,
+                  c->aOursSchema, c->nOursSchema, c->aTheirsSchema, c->nTheirsSchema,
                   &pDepAnc, &pDepOurs, &pDepTheirs) ){
             continue;
           }
@@ -1549,21 +1540,21 @@ int mergePreNormalizeRenamedDependents(
           {
             char *zBack = 0, *zKeep = 0;
             if( pPick && pPick->zSql && !pDepAnc ){
-              if( pDepTheirs && !pDepOurs && c!=2 && nRenT>0 )
+              if( pDepTheirs && !pDepOurs && ci!=2 && nRenT>0 )
                 zBack = mergeRewriteInverse(pPick->zSql, pPick->zType, azRenT, nRenT);
-              else if( pDepOurs && !pDepTheirs && c!=1 && nRenO>0 )
+              else if( pDepOurs && !pDepTheirs && ci!=1 && nRenO>0 )
                 zBack = mergeRewriteInverse(pPick->zSql, pPick->zType, azRenO, nRenO);
               if( zBack ){ zKeep = pPick->zSql; pPick->zSql = zBack; }
             }
-            if( !pPick || !mergeDependentCoherent(pPick, azCand[c], azUni, nUni) ) bOk = 0;
+            if( !pPick || !mergeDependentCoherent(pPick, azCand[ci], azUni, nUni) ) bOk = 0;
             if( zKeep ){ pPick->zSql = zKeep; sqlite3_free(zBack); }
           }
         }
         if( bBail ) break;
         if( bOk ){
-          zBase = azCand[c];
-          bBaseOurs = (c==1);
-          bBaseTheirs = (c==2);
+          zBase = azCand[ci];
+          bBaseOurs = (ci==1);
+          bBaseTheirs = (ci==2);
           break;
         }
       }
@@ -1595,7 +1586,8 @@ int mergePreNormalizeRenamedDependents(
         freeAddedColumns(azQ, nQ);
         azQ = 0;
         if( rc!=SQLITE_OK ) goto table_done;
-        rc = recordSchemaColumnChanges(ppActions, pnActions, pAncT->zName,
+        rc = recordSchemaColumnChanges(c->ppSchemaActions, c->pnSchemaActions,
+                                       pAncT->zName,
                                        0, 0, 0, 0, azApply, nApply);
         if( rc!=SQLITE_OK ){ freeAddedColumns(azApply, nApply); goto table_done; }
       }else{
@@ -1615,12 +1607,12 @@ int mergePreNormalizeRenamedDependents(
       sqlite3_free(zBaseOwned);
       if( rc!=SQLITE_OK ) goto table_done;
     }
-    for(i=0; i<nOursSchema+nTheirsSchema; i++){
+    for(i=0; i<c->nOursSchema+c->nTheirsSchema; i++){
       SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pFrom;
       char *zDepOwned;
       int bMech = 0, q;
-      if( !mergeNextDependentEntry(i, pAncT, aAncSchema, nAncSchema,
-              aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
+      if( !mergeNextDependentEntry(i, pAncT, c->aAncSchema, c->nAncSchema,
+              c->aOursSchema, c->nOursSchema, c->aTheirsSchema, c->nTheirsSchema,
               &pDepAnc, &pDepOurs, &pDepTheirs) ){
         continue;
       }
@@ -1656,11 +1648,11 @@ int mergePreNormalizeRenamedDependents(
     }
     {
       struct TableEntry *pEntAnc =
-          doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
+          doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, pAncT->zName);
       struct TableEntry *pEntOurs =
-          doltliteFindTableByNameNoCase(aOurs, nOurs, pAncT->zName);
+          doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pAncT->zName);
       struct TableEntry *pEntTheirs =
-          doltliteFindTableByNameNoCase(aTheirs, nTheirs, pAncT->zName);
+          doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, pAncT->zName);
       struct TableEntry *pEntBase = bBaseOurs ? pEntOurs
                                   : (bBaseTheirs ? pEntTheirs : pEntAnc);
       if( pEntAnc && pEntOurs && pEntTheirs && pEntBase ){
@@ -1679,7 +1671,7 @@ table_done:
   return SQLITE_OK;
 }
 
-int mergePass1RunChecks(MergePass1Ctx *c){
+int mergePass1RunChecks(MergeCatalogCtx *c){
   int rc = mergePass1CheckRenameReusingColumnName(c);
   if( rc==SQLITE_OK ) rc = mergePass1CheckIndexOverRenamedColumn(c);
   if( rc==SQLITE_OK ) rc = mergePass1CheckIndexOverDivergentAdd(c);

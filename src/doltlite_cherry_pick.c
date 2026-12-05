@@ -201,26 +201,19 @@ static int applyStageCleanTables(
   int includeViolations
 ){
   ChunkStore *cs;
-  struct TableEntry *aBase = 0;
-  struct TableEntry *aMerged = 0;
+  DoltliteCatSchema mergedCs = {0}, baseCs = {0};
   struct TableEntry *pWorkMaster;
   struct TableEntry *pBaseMaster;
   struct TableEntry *pBaseEntry;
   ApplyTableNames names;
-  SchemaEntry *aMergedSchema = 0;
-  SchemaEntry *aBaseSchema = 0;
-  int nMergedSchema = 0;
-  int nBaseSchema = 0;
   Pgno offset = 0;
   const char **azTouched = 0;
   ProllyHash composedRoot;
   ProllyHash stagedHash;
   u8 *buf = 0;
   int nBuf = 0;
-  int nBase = 0;
-  int nMerged = 0;
   int nTouched = 0;
-  int i;
+  int i, s;
   int rc;
 
   memset(&names, 0, sizeof(names));
@@ -234,21 +227,15 @@ static int applyStageCleanTables(
     rc = doltliteForEachConstraintViolationTable(db, applyCollectTableName, &names);
   }
   if( rc!=SQLITE_OK ) goto stage_done;
-  rc = doltliteLoadCatalog(db, pMergedCat, &aMerged, &nMerged, 0);
+  rc = doltliteLoadCatalogAndSchema(db, pMergedCat, 0, &mergedCs);
   if( rc!=SQLITE_OK ) goto stage_done;
-  rc = doltliteLoadCatalog(db, pBaseCat, &aBase, &nBase, 0);
+  rc = doltliteLoadCatalogAndSchema(db, pBaseCat, 0, &baseCs);
   if( rc!=SQLITE_OK ) goto stage_done;
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pMergedCat,
-                             &aMergedSchema, &nMergedSchema);
+  rc = doltliteDisjoinCatalogEntries(db, mergedCs.aCat, mergedCs.nCat,
+                                     baseCs.aCat, baseCs.nCat, &offset);
   if( rc!=SQLITE_OK ) goto stage_done;
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pBaseCat,
-                             &aBaseSchema, &nBaseSchema);
-  if( rc!=SQLITE_OK ) goto stage_done;
-  rc = doltliteDisjoinCatalogEntries(db, aMerged, nMerged, aBase, nBase,
-                                     &offset);
-  if( rc!=SQLITE_OK ) goto stage_done;
-  for(i=0; i<nBaseSchema; i++){
-    if( aBaseSchema[i].iRootpage>1 ) aBaseSchema[i].iRootpage += offset;
+  for(i=0; i<baseCs.nSchema; i++){
+    if( baseCs.aSchema[i].iRootpage>1 ) baseCs.aSchema[i].iRootpage += offset;
   }
 
   /* If any shadow table (or the vtab itself) is conflicted, expand the
@@ -256,30 +243,25 @@ static int applyStageCleanTables(
   ** virtual table across base and merged. */
   {
     int nOrig = names.n;
-    int s, k;
+    int t, k;
     for(s=0; s<2; s++){
-      SchemaEntry *aSch = s==0 ? aMergedSchema : aBaseSchema;
-      int nSch = s==0 ? nMergedSchema : nBaseSchema;
+      SchemaEntry *aSch = s==0 ? mergedCs.aSchema : baseCs.aSchema;
+      int nSch = s==0 ? mergedCs.nSchema : baseCs.nSchema;
       for(i=0; i<nSch; i++){
         if( !doltliteSchemaEntryIsVtab(&aSch[i]) ) continue;
         if( !applyVtabConflicted(db, &aSch[i], names.az, nOrig) ) continue;
-        for(k=0; k<nMerged; k++){
-          if( aMerged[k].iTable<=1 || !aMerged[k].zName ) continue;
-          if( !doltliteVtabShadowNameMatch(db, &aSch[i], aMerged[k].zName) ){
-            continue;
+        for(t=0; t<2; t++){
+          struct TableEntry *aTbl = t==0 ? mergedCs.aCat : baseCs.aCat;
+          int nTbl = t==0 ? mergedCs.nCat : baseCs.nCat;
+          for(k=0; k<nTbl; k++){
+            if( aTbl[k].iTable<=1 || !aTbl[k].zName ) continue;
+            if( !doltliteVtabShadowNameMatch(db, &aSch[i], aTbl[k].zName) ){
+              continue;
+            }
+            if( applyNameInList(names.az, names.n, aTbl[k].zName) ) continue;
+            rc = applyCollectTableName(&names, aTbl[k].zName, 0);
+            if( rc!=SQLITE_OK ) goto stage_done;
           }
-          if( applyNameInList(names.az, names.n, aMerged[k].zName) ) continue;
-          rc = applyCollectTableName(&names, aMerged[k].zName, 0);
-          if( rc!=SQLITE_OK ) goto stage_done;
-        }
-        for(k=0; k<nBase; k++){
-          if( aBase[k].iTable<=1 || !aBase[k].zName ) continue;
-          if( !doltliteVtabShadowNameMatch(db, &aSch[i], aBase[k].zName) ){
-            continue;
-          }
-          if( applyNameInList(names.az, names.n, aBase[k].zName) ) continue;
-          rc = applyCollectTableName(&names, aBase[k].zName, 0);
-          if( rc!=SQLITE_OK ) goto stage_done;
         }
       }
     }
@@ -289,19 +271,19 @@ static int applyStageCleanTables(
     struct TableEntry *pMergedEntry;
     const char *zName = names.az[i];
     if( applyNameInList(names.az, i, zName) ) continue;
-    pMergedEntry = doltliteFindTableByName(aMerged, nMerged, zName);
-    pBaseEntry = doltliteFindTableByName(aBase, nBase, zName);
+    pMergedEntry = doltliteFindTableByName(mergedCs.aCat, mergedCs.nCat, zName);
+    pBaseEntry = doltliteFindTableByName(baseCs.aCat, baseCs.nCat, zName);
     if( !pMergedEntry || pMergedEntry->iTable<=1 ) continue;
     if( !pBaseEntry ){
       int j;
-      addRemoveIndexEntriesOfTable(aMerged, &nMerged,
-                                   aMergedSchema, nMergedSchema, zName);
-      pMergedEntry = doltliteFindTableByName(aMerged, nMerged, zName);
-      j = (int)(pMergedEntry-aMerged);
+      addRemoveIndexEntriesOfTable(mergedCs.aCat, &mergedCs.nCat,
+                                   mergedCs.aSchema, mergedCs.nSchema, zName);
+      pMergedEntry = doltliteFindTableByName(mergedCs.aCat, mergedCs.nCat, zName);
+      j = (int)(pMergedEntry - mergedCs.aCat);
       sqlite3_free(pMergedEntry->zName);
-      nMerged--;
-      memmove(&aMerged[j], &aMerged[j+1],
-              (nMerged-j)*(int)sizeof(*aMerged));
+      mergedCs.nCat--;
+      memmove(&mergedCs.aCat[j], &mergedCs.aCat[j+1],
+              (mergedCs.nCat-j)*(int)sizeof(*mergedCs.aCat));
       continue;
     }
     pMergedEntry->root = pBaseEntry->root;
@@ -309,41 +291,41 @@ static int applyStageCleanTables(
     pMergedEntry->flags = pBaseEntry->flags;
     /* The table's index rows come from the base master, so its index
     ** entries must too. */
-    addRemoveIndexEntriesOfTable(aMerged, &nMerged,
-                                 aMergedSchema, nMergedSchema, zName);
-    rc = addAppendIndexEntriesOfTable(0, &aMerged, &nMerged, aBase, nBase,
-                                      aBaseSchema, nBaseSchema, zName);
+    addRemoveIndexEntriesOfTable(mergedCs.aCat, &mergedCs.nCat,
+                                 mergedCs.aSchema, mergedCs.nSchema, zName);
+    rc = addAppendIndexEntriesOfTable(0, &mergedCs.aCat, &mergedCs.nCat,
+                                      baseCs.aCat, baseCs.nCat,
+                                      baseCs.aSchema, baseCs.nSchema, zName);
     if( rc!=SQLITE_OK ) goto stage_done;
   }
 
-  if( nMerged + nMergedSchema + nBaseSchema > 0 ){
+  if( mergedCs.nCat + mergedCs.nSchema + baseCs.nSchema > 0 ){
     azTouched = sqlite3_malloc64(
-        ((sqlite3_uint64)nMerged + nMergedSchema + nBaseSchema)
+        ((sqlite3_uint64)mergedCs.nCat + mergedCs.nSchema + baseCs.nSchema)
         * sizeof(*azTouched));
     if( !azTouched ){
       rc = SQLITE_NOMEM;
       goto stage_done;
     }
   }
-  for(i=0; i<nMerged; i++){
-    if( aMerged[i].iTable<=1 || !aMerged[i].zName ) continue;
-    if( applyNameInList(names.az, names.n, aMerged[i].zName) ) continue;
-    if( sqlite3_stricmp(aMerged[i].zName, "dolt_rebase")==0 ) continue;
-    azTouched[nTouched++] = aMerged[i].zName;
+  for(i=0; i<mergedCs.nCat; i++){
+    if( mergedCs.aCat[i].iTable<=1 || !mergedCs.aCat[i].zName ) continue;
+    if( applyNameInList(names.az, names.n, mergedCs.aCat[i].zName) ) continue;
+    if( sqlite3_stricmp(mergedCs.aCat[i].zName, "dolt_rebase")==0 ) continue;
+    azTouched[nTouched++] = mergedCs.aCat[i].zName;
   }
-  for(i=0; i<nMergedSchema; i++){
-    if( !doltliteSchemaEntryIsVtab(&aMergedSchema[i]) ) continue;
-    if( applyVtabConflicted(db, &aMergedSchema[i], names.az, names.n) ) continue;
-    azTouched[nTouched++] = aMergedSchema[i].zName;
-  }
-  for(i=0; i<nBaseSchema; i++){
-    if( !doltliteSchemaEntryIsVtab(&aBaseSchema[i]) ) continue;
-    if( applyVtabConflicted(db, &aBaseSchema[i], names.az, names.n) ) continue;
-    azTouched[nTouched++] = aBaseSchema[i].zName;
+  for(s=0; s<2; s++){
+    SchemaEntry *aSch = s==0 ? mergedCs.aSchema : baseCs.aSchema;
+    int nSch = s==0 ? mergedCs.nSchema : baseCs.nSchema;
+    for(i=0; i<nSch; i++){
+      if( !doltliteSchemaEntryIsVtab(&aSch[i]) ) continue;
+      if( applyVtabConflicted(db, &aSch[i], names.az, names.n) ) continue;
+      azTouched[nTouched++] = aSch[i].zName;
+    }
   }
 
-  pWorkMaster = doltliteFindTableByNumber(aMerged, nMerged, 1);
-  pBaseMaster = doltliteFindTableByNumber(aBase, nBase, 1);
+  pWorkMaster = doltliteFindTableByNumber(mergedCs.aCat, mergedCs.nCat, 1);
+  pBaseMaster = doltliteFindTableByNumber(baseCs.aCat, baseCs.nCat, 1);
   if( !pWorkMaster ){
     rc = SQLITE_CORRUPT;
     goto stage_done;
@@ -352,11 +334,12 @@ static int applyStageCleanTables(
       &pWorkMaster->root, pWorkMaster->flags,
       pBaseMaster ? &pBaseMaster->root : 0,
       pBaseMaster ? pBaseMaster->flags : 0,
-      azTouched, nTouched, aMerged, nMerged, 1, &composedRoot, 0);
+      azTouched, nTouched, mergedCs.aCat, mergedCs.nCat, 1, &composedRoot, 0);
   if( rc!=SQLITE_OK ) goto stage_done;
   pWorkMaster->root = composedRoot;
 
-  rc = doltliteSerializeCatalogEntries(db, aMerged, nMerged, &buf, &nBuf);
+  rc = doltliteSerializeCatalogEntries(db, mergedCs.aCat, mergedCs.nCat,
+                                       &buf, &nBuf);
   if( rc==SQLITE_OK ){
     rc = chunkStorePut(cs, buf, nBuf, &stagedHash);
   }
@@ -367,10 +350,8 @@ static int applyStageCleanTables(
 stage_done:
   sqlite3_free(buf);
   sqlite3_free(azTouched);
-  doltliteFreeCatalog(aMerged, nMerged);
-  doltliteFreeCatalog(aBase, nBase);
-  freeSchemaEntries(aMergedSchema, nMergedSchema);
-  freeSchemaEntries(aBaseSchema, nBaseSchema);
+  doltliteFreeCatalogAndSchema(&mergedCs);
+  doltliteFreeCatalogAndSchema(&baseCs);
   doltliteFreeStringArray(names.az, names.n);
   return rc;
 }
@@ -662,21 +643,18 @@ static int applyMergedCatalogAndCommitInTxn(
 
   {
     const ProllyHash *pStageBase =
-        pCommitOurCatHash ? pCommitOurCatHash : ourCatHash;
-    if( !prollyHashIsEmpty(&savedState.sessionStaged) ){
-      pStageBase = &savedState.sessionStaged;
-    }
+        !prollyHashIsEmpty(&savedState.sessionStaged)
+          ? &savedState.sessionStaged
+          : (pCommitOurCatHash ? pCommitOurCatHash : ourCatHash);
+    int nViolations = 0;
+    char *zDetectErrMsg = 0;
+
     if( *pnConflicts>0 ){
       rc = applyStageCleanTables(db, pStageBase, &commitCatHash, 0);
     }else{
       rc = doltliteSetSessionStaged(db, &commitCatHash);
     }
     if( rc!=SQLITE_OK ) goto apply_rollback;
-  }
-
-  {
-    int nViolations = 0;
-    char *zDetectErrMsg = 0;
 
     rc = doltliteDetectConstraintViolationsInTxn(
         db, ancCatHash, &nViolations, &zDetectErrMsg);
@@ -694,15 +672,8 @@ static int applyMergedCatalogAndCommitInTxn(
     sqlite3_free(zDetectErrMsg);
 
     if( nViolations > 0 ){
-      {
-        const ProllyHash *pStageBase =
-            pCommitOurCatHash ? pCommitOurCatHash : ourCatHash;
-        if( !prollyHashIsEmpty(&savedState.sessionStaged) ){
-          pStageBase = &savedState.sessionStaged;
-        }
-        rc = applyStageCleanTables(db, pStageBase, &commitCatHash, 1);
-        if( rc!=SQLITE_OK ) goto apply_rollback;
-      }
+      rc = applyStageCleanTables(db, pStageBase, &commitCatHash, 1);
+      if( rc!=SQLITE_OK ) goto apply_rollback;
       rc = applySaveReplayMetadata(db, &savedState, bPreferOurMaster,
                                    zMessage, zAuthorName, zAuthorEmail);
       if( rc!=SQLITE_OK ) goto apply_rollback;
@@ -847,6 +818,52 @@ int applyMergedCatalogAndCommitNoSeal(
       pTheirCommit, 0, pnConflicts, pnViolations, pzApplyErr, hexBuf);
 }
 
+int doltliteAbortLockedResetAndPersist(
+  sqlite3 *db,
+  const ProllyHash *pExpectedHead,
+  const ProllyHash *pCleanWorkingSet,
+  const ProllyHash *pRestoreCatalog,
+  const ProllyHash *pStaged,
+  const ProllyHash *pViolations,
+  const ProllyHash *pRewindHead,
+  const ProllyHash *pRewindHeadCatalog
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyHash emptyHash;
+  int rc;
+
+  memset(&emptyHash, 0, sizeof(emptyHash));
+  rc = doltliteRefreshAndConfirmHead(db, cs, pExpectedHead);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = doltliteConfirmWorkingSet(db, cs, pCleanWorkingSet);
+  if( rc==SQLITE_OK ) rc = doltliteApplyHardReset(db, pRestoreCatalog);
+  if( rc==SQLITE_OK ) rc = doltliteClearSessionMergeState(db);
+  if( rc==SQLITE_OK ) rc = doltliteSetSessionStaged(db, pStaged);
+  if( rc==SQLITE_OK ){
+    if( pViolations ){
+      rc = doltliteSetSessionConstraintViolationsCatalog(db, pViolations);
+    }else if( doltliteSessionHasConstraintViolations(db) ){
+      rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
+    }
+  }
+  if( rc==SQLITE_OK ) rc = doltliteSetSessionPendingReplayCommit(db, 0);
+  if( rc==SQLITE_OK && pRewindHead ){
+    rc = doltliteCompareAndAdvanceBranch(db, pExpectedHead, pCleanWorkingSet,
+        pRewindHead, pRewindHeadCatalog, pRestoreCatalog);
+    if( rc==SQLITE_OK ) rc = doltliteSetSessionStaged(db, pStaged);
+  }
+  if( rc==SQLITE_OK ){
+    rc = pRewindHead ? doltlitePersistWorkingSet(db)
+                     : doltlitePersistOrSaveWorkingSet(db);
+  }
+  chunkStoreUnlock(cs);
+  if( rc==SQLITE_OK ){
+    rc = pRewindHead ? doltliteVcSealEnclosingTxn(db)
+                     : doltliteVcSealActiveSavepoints(db);
+  }
+  return rc;
+}
+
 void doltliteReplayFinish(
   sqlite3_context *context, int kind, int isAbort,
   const char *zAuthorName, const char *zAuthorEmail
@@ -863,7 +880,6 @@ void doltliteReplayFinish(
   const char *zError = 0;
   sqlite3_stmt *pStmt = 0;
   u8 pendingKind = 0;
-  int graphLocked = 0;
   int haveSaved = 0;
   int hasSchemaConflicts = 0;
   int rc;
@@ -911,33 +927,11 @@ void doltliteReplayFinish(
     rc = doltliteSaveTxnState(db, &saved);
     if( rc!=SQLITE_OK ) goto replay_done;
     haveSaved = 1;
-    rc = doltliteRefreshAndConfirmHead(db, cs, pHead);
-    if( rc!=SQLITE_OK ) goto replay_done;
-    graphLocked = 1;
-    rc = doltliteConfirmWorkingSet(db, cs, &cleanWorkingSet);
-    if( rc==SQLITE_OK ) rc = doltliteApplyHardReset(db, pRestoreCatalog);
-    if( rc==SQLITE_OK ) rc = doltliteClearSessionMergeState(db);
-    if( rc==SQLITE_OK ) rc = doltliteSetSessionStaged(db, &originalStaged);
-    if( rc==SQLITE_OK ){
-      rc = doltliteSetSessionConstraintViolationsCatalog(db, &originalViolations);
-    }
-    if( rc==SQLITE_OK ) rc = doltliteSetSessionPendingReplayCommit(db, 0);
-    if( rc==SQLITE_OK && isSeries ){
-      newHead = *pOriginalHead;
-      rc = doltliteCompareAndAdvanceBranch(db, pHead, &cleanWorkingSet,
-          pOriginalHead, &originalHeadCatalog, pRestoreCatalog);
-      if( rc==SQLITE_OK ) rc = doltliteSetSessionStaged(db, &originalStaged);
-    }
-    if( rc==SQLITE_OK ){
-      rc = isSeries ? doltlitePersistWorkingSet(db)
-                    : doltlitePersistOrSaveWorkingSet(db);
-    }
-    chunkStoreUnlock(cs);
-    graphLocked = 0;
-    if( rc==SQLITE_OK ){
-      rc = isSeries ? doltliteVcSealEnclosingTxn(db)
-                    : doltliteVcSealActiveSavepoints(db);
-    }
+    if( isSeries ) newHead = *pOriginalHead;
+    rc = doltliteAbortLockedResetAndPersist(db, pHead, &cleanWorkingSet,
+        pRestoreCatalog, &originalStaged, &originalViolations,
+        isSeries ? pOriginalHead : 0,
+        isSeries ? &originalHeadCatalog : 0);
     if( rc==SQLITE_OK ) sqlite3_result_int(context, 0);
     goto replay_done;
   }
@@ -1008,7 +1002,6 @@ void doltliteReplayFinish(
   }
 
 replay_done:
-  if( graphLocked ) chunkStoreUnlock(cs);
   if( haveSaved ){
     if( rc!=SQLITE_OK ){
       rc = cherryPickRestoreAndPersist(db, &saved, &newHead, rc);

@@ -782,22 +782,11 @@ static int fkWalkTable(
     }
 
     if( nCol >= nAlloc ){
-      int nNew = nAlloc ? nAlloc*2 : 4;
-      char **azFromNew;
-      char **azToNew;
-      azFromNew = sqlite3_realloc64(azFrom, (sqlite3_int64)nNew * sizeof(char*));
-      if( !azFromNew ){
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      azFrom = azFromNew;
-      azToNew = sqlite3_realloc64(azTo, (sqlite3_int64)nNew * sizeof(char*));
-      if( !azToNew ){
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      azTo = azToNew;
-      nAlloc = nNew;
+      int nAllocTmp = nAlloc;
+      rc = DOLTLITE_GROW_ARRAY(&azFrom, &nAllocTmp, nCol + 1, 4);
+      if( rc!=SQLITE_OK ) break;
+      rc = DOLTLITE_GROW_ARRAY(&azTo, &nAlloc, nCol + 1, 4);
+      if( rc!=SQLITE_OK ) break;
     }
     azFrom[nCol] = sqlite3_mprintf("%s", zFromRaw ? zFromRaw : "");
     azTo[nCol] = zToRaw ? sqlite3_mprintf("%s", zToRaw) : 0;

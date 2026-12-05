@@ -78,8 +78,9 @@ struct IndexMergePatch {
   ProllyHash mergedRoot;
 };
 
-typedef struct MergePass1Ctx MergePass1Ctx;
-struct MergePass1Ctx {
+typedef struct MergeCatalogCtx MergeCatalogCtx;
+typedef MergeCatalogCtx MergePass1Ctx;
+struct MergeCatalogCtx {
   sqlite3 *db;
   struct TableEntry *aAnc; int nAnc;
   struct TableEntry *aOurs; int nOurs;
@@ -88,6 +89,7 @@ struct MergePass1Ctx {
   SchemaEntry *aOursSchema; int nOursSchema;
   SchemaEntry *aTheirsSchema; int nTheirsSchema;
   struct TableEntry *aMerged; int *pnMerged;
+  Pgno *piNextMerged;
   MergeConflictTable **ppConflictTables; int *pnConflictTables;
   int *pTotalConflicts;
   char **pzErrMsg;
@@ -95,6 +97,7 @@ struct MergePass1Ctx {
   const ProllyHash *pCatOurs;
   const ProllyHash *pCatTheirs;
   SchemaMergeAction **ppSchemaActions; int *pnSchemaActions;
+  SchemaRootpageRemap **ppaRemap; int *pnRemap;
   int bDisjointSchemaChanges;
   int bPreferOurMaster;
   /* Branch merge, not revert/cherry-pick/rebase. Dolt merge refusals
@@ -106,7 +109,7 @@ struct MergePass1Ctx {
   int nPatchesAlloc;
 };
 
-int mergePass1RunChecks(MergePass1Ctx *c);
+int mergePass1RunChecks(MergeCatalogCtx *c);
 int mergeShadowHasVtabSchemaConflict(
   sqlite3 *db,
   SchemaEntry *aSchema,
@@ -115,45 +118,19 @@ int mergeShadowHasVtabSchemaConflict(
   int nConflictTables,
   const char *zShadow
 );
-int mergeNoteAuxSchemaConflicts(MergePass1Ctx *c);
-int mergeNoteRedefinedIndex(MergePass1Ctx *c, const char *zIndex);
+int mergeNoteAuxSchemaConflicts(MergeCatalogCtx *c);
+int mergeNoteRedefinedIndex(MergeCatalogCtx *c, const char *zIndex);
 int mergeTriggerIsInsteadOf(const char *zSql);
 int mergeTriggerTargetSurvives(
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
+  MergeCatalogCtx *c,
   const char *zTblName,
   const char *zTriggerSql
 );
-int rebuildDisjointSchemaRows(
-  sqlite3 *db,
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
-  SchemaRootpageRemap *aRemap, int nRemap,
-  const ProllyHash *pOurCatalog, const ProllyHash *pTheirCatalog,
-  SchemaMergeAction *aActions, int nActions,
-  char ***pazReindex, int *pnReindex
-);
+int rebuildDisjointSchemaRows(MergeCatalogCtx *c);
 int mergeIndexOverDivergentAdd(
   SchemaEntry *aAnc, int nAnc, SchemaEntry *aNew, int nNew,
   SchemaEntry *aOther, int nOther, int iFrom, char **pzCol, int *pbMixed);
-int mergePreNormalizeRenamedDependents(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  SchemaMergeAction **ppActions, int *pnActions,
-  int bTableRenames,
-  char **pzErrMsg
-);
+int mergePreNormalizeRenamedDependents(MergeCatalogCtx *c);
 
 /* One side column: its stored field (-1 for VIRTUAL), the ancestor slot
 ** holding its name (-1 if none), and whether ADD COLUMN would fill it
@@ -458,15 +435,7 @@ int dlCollectFks(const char *zSql, DlFk **pp, int *pn);
 int dlFkSame(const DlFk *a, const DlFk *b);
 int dlFkCorresponds(const DlFk *a, const DlFk *b);
 int dlPushRaw(char ***paz, int *pn, int *pAlloc, const char *z);
-int mergePromoteMasterSchemaConflicts(
-  struct TableEntry *aAnc, int nAnc,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  MergeConflictTable **ppConflictTables,
-  int *pnConflictTables,
-  int *pTotalConflicts
-);
+int mergePromoteMasterSchemaConflicts(MergeCatalogCtx *c);
 
 void freeConflictRows(DoltliteConflictRow *aRows, int nRows);
 void freeAddedColumns(char **azCols, int nCols);
@@ -750,48 +719,8 @@ int mergeScheduleChangedDerivedShadows(sqlite3 *db,
     const MergeConflictTable *aConflictTables, int nConflictTables,
     char ***pazRebuild, int *pnRebuild, char **pzRefuse);
 
-int mergeCatalogPass1(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  struct TableEntry *aMerged, int *pnMerged,
-  MergeConflictTable **ppConflictTables, int *pnConflictTables,
-  int *pTotalConflicts,
-  char **pzErrMsg,
-  const ProllyHash *pCatAnc,
-  const ProllyHash *pCatOurs,
-  const ProllyHash *pCatTheirs,
-  SchemaMergeAction **ppSchemaActions, int *pnSchemaActions,
-  int bDisjointSchemaChanges,
-  int bPreferOurMaster,
-  int bBranchMerge,
-  char ***pazReindex, int *pnReindex
-);
-
-int mergeCatalogPass2(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  struct TableEntry *aMerged, int *pnMerged,
-  Pgno *piNextMerged,
-  int bDisjointSchemaChanges,
-  int bBranchMerge,
-  MergeConflictTable *aConflictTables,
-  int nConflictTables,
-  SchemaRootpageRemap **ppaRemap,
-  int *pnRemap,
-  char ***pazReindex,
-  int *pnReindex,
-  char **pzErrMsg
-);
+int mergeCatalogPass1(MergeCatalogCtx *c);
+int mergeCatalogPass2(MergeCatalogCtx *c);
 
 /* Cells where the merge bases of a virtual merge base conflicted. The base
 ** keeps the older value there, so a merge against it must treat each such
@@ -917,6 +846,32 @@ int doltliteApplyPostMergeCatalogActions(
   int nRebuildVtabs,
   int flags,
   char **pzErr
+);
+
+typedef struct DoltliteCatSchema DoltliteCatSchema;
+struct DoltliteCatSchema {
+  struct TableEntry *aCat;
+  int nCat;
+  SchemaEntry *aSchema;
+  int nSchema;
+};
+int doltliteLoadCatalogAndSchema(
+  sqlite3 *db,
+  const ProllyHash *pHash,
+  int bUnfiltered,
+  DoltliteCatSchema *pOut
+);
+void doltliteFreeCatalogAndSchema(DoltliteCatSchema *p);
+
+int doltliteAbortLockedResetAndPersist(
+  sqlite3 *db,
+  const ProllyHash *pExpectedHead,
+  const ProllyHash *pCleanWorkingSet,
+  const ProllyHash *pRestoreCatalog,
+  const ProllyHash *pStaged,
+  const ProllyHash *pViolations,
+  const ProllyHash *pRewindHead,
+  const ProllyHash *pRewindHeadCatalog
 );
 
 #endif /* DOLTLITE_MERGE_INT_H */

@@ -1,29 +1,14 @@
 #ifdef DOLTLITE_PROLLY
 
-#include "sqliteInt.h"
-#include "vdbeInt.h"
-#include "prolly_hash.h"
-#include "prolly_hashset.h"
-#include "chunk_store.h"
-#include "prolly_cursor.h"
-#include "prolly_cache.h"
-#include "prolly_diff.h"
-#include "prolly_mutmap.h"
-#include "prolly_mutate.h"
-#include "prolly_record.h"
-#include "doltlite_commit.h"
-#include "doltlite_record.h"
-#include "doltlite_internal.h"
 #include "doltlite_merge_int.h"
+#include "vdbeInt.h"
+#include "prolly_diff.h"
+#include "prolly_record.h"
 #include "doltlite_ancestor.h"
 #include "record_codec.h"
-#include <stddef.h>
 #include "doltlite_ignore.h"
 #include "doltlite_constraint_violations.h"
-
-#include <string.h>
-#include <ctype.h>
-#include <time.h>
+#include <stddef.h>
 
 static void (*xTestMergeInstall)(void*) = 0;
 static void *pTestMergeInstallArg = 0;
@@ -43,17 +28,34 @@ int doltliteMergeInstallStepFails(void){
   return nTestFailInstallStepAt>0 && --nTestFailInstallStepAt==0;
 }
 
-static int mergeLoadCatSchema(
-  sqlite3 *db, const ProllyHash *pHash,
-  struct TableEntry **paCat, int *pnCat,
-  SchemaEntry **paSchema, int *pnSchema
+int doltliteLoadCatalogAndSchema(
+  sqlite3 *db,
+  const ProllyHash *pHash,
+  int bUnfiltered,
+  DoltliteCatSchema *pOut
 ){
-  int rc = doltliteLoadCatalog(db, pHash, paCat, pnCat, 0);
+  int rc;
+  memset(pOut, 0, sizeof(*pOut));
+  if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = doltliteLoadCatalog(db, pHash, &pOut->aCat, &pOut->nCat, 0);
   if( rc==SQLITE_OK ){
-    rc = loadSchemaFromCatalogUnfiltered(db, doltliteGetChunkStore(db),
-        doltliteGetCache(db), pHash, paSchema, pnSchema);
+    ChunkStore *cs = doltliteGetChunkStore(db);
+    ProllyCache *pCache = doltliteGetCache(db);
+    rc = bUnfiltered
+      ? loadSchemaFromCatalogUnfiltered(db, cs, pCache, pHash,
+                                        &pOut->aSchema, &pOut->nSchema)
+      : loadSchemaFromCatalog(db, cs, pCache, pHash,
+                              &pOut->aSchema, &pOut->nSchema);
   }
+  if( rc!=SQLITE_OK ) doltliteFreeCatalogAndSchema(pOut);
   return rc;
+}
+
+void doltliteFreeCatalogAndSchema(DoltliteCatSchema *p){
+  if( !p ) return;
+  doltliteFreeCatalog(p->aCat, p->nCat);
+  freeSchemaEntries(p->aSchema, p->nSchema);
+  memset(p, 0, sizeof(*p));
 }
 
 static int mergeStoreCatalog(
@@ -71,41 +73,27 @@ static int mergeStoreCatalog(
   return rc;
 }
 
-static int mergeSchemaIsVirtual(const SchemaEntry *p){
-  const char *z;
-  if( !p || !p->zType || !p->zName || !p->zSql || p->iRootpage!=0 ) return 0;
-  if( strcmp(p->zType, "table")!=0 ) return 0;
-  z = p->zSql;
-  while( sqlite3Isspace(*z) ) z++;
-  return sqlite3_strnicmp(z, "CREATE VIRTUAL TABLE ", 21)==0;
-}
-
 static const char *mergeVirtualOwner(
-  sqlite3 *db, SchemaEntry *aSchema, int nSchema, const char *zName
+  sqlite3 *db, const SchemaEntry *aSchema, int nSchema, const char *zName
 ){
-  int i;
-  if( !zName ) return 0;
-  for(i=0; i<nSchema; i++){
-    if( !mergeSchemaIsVirtual(&aSchema[i]) || !aSchema[i].zName ) continue;
-    if( strcmp(aSchema[i].zName, zName)==0 ) return zName;
-    if( doltliteVtabShadowNameMatch(db, &aSchema[i], zName) ){
-      return aSchema[i].zName;
-    }
+  const SchemaEntry *pOwner;
+  if( !zName || doltliteFindVtabSchemaByName(aSchema, nSchema, zName) ){
+    return zName;
   }
-  return zName;
+  pOwner = doltliteFindShadowOwner(db, aSchema, nSchema, zName);
+  return pOwner ? pOwner->zName : zName;
 }
 
 static int mergeOwnerListed(
-  struct TableEntry *aBase, int nBase,
-  SchemaEntry *aBaseSchema, int nBaseSchema, const char *zOwner
+  const DoltliteCatSchema *pBase, const char *zOwner
 ){
   int i;
   if( !zOwner ) return 0;
-  if( doltliteFindTableByNameNoCase(aBase, nBase, zOwner) ) return 1;
-  for(i=0; i<nBaseSchema; i++){
-    if( aBaseSchema[i].zType && aBaseSchema[i].zName
-     && strcmp(aBaseSchema[i].zType, "table")==0
-     && strcmp(aBaseSchema[i].zName, zOwner)==0 ){
+  if( doltliteFindTableByNameNoCase(pBase->aCat, pBase->nCat, zOwner) ) return 1;
+  for(i=0; i<pBase->nSchema; i++){
+    if( pBase->aSchema[i].zType && pBase->aSchema[i].zName
+     && strcmp(pBase->aSchema[i].zType, "table")==0
+     && strcmp(pBase->aSchema[i].zName, zOwner)==0 ){
       return 1;
     }
   }
@@ -113,14 +101,13 @@ static int mergeOwnerListed(
 }
 
 static int mergeOwnerIgnored(
-  sqlite3 *db, struct TableEntry *aBase, int nBase,
-  SchemaEntry *aBaseSchema, int nBaseSchema, int bIgnoreListed,
+  sqlite3 *db, const DoltliteCatSchema *pBase, int bIgnoreListed,
   const char *zOwner, int *pIgnored, char **pzErr
 ){
   int listed;
   *pIgnored = 0;
   if( !zOwner ) return SQLITE_OK;
-  listed = mergeOwnerListed(aBase, nBase, aBaseSchema, nBaseSchema, zOwner);
+  listed = mergeOwnerListed(pBase, zOwner);
   if( bIgnoreListed ){
     *pIgnored = listed;
     return SQLITE_OK;
@@ -187,8 +174,7 @@ static int mergeFlushSequenceMap(
 
 static int mergeSplitSequenceRoot(
   sqlite3 *db, const struct TableEntry *pSequence,
-  struct TableEntry *aBase, int nBase,
-  SchemaEntry *aBaseSchema, int nBaseSchema, int bIgnoreListed,
+  const DoltliteCatSchema *pBase, int bIgnoreListed,
   ProllyHash *pTrackedRoot, int *pnTracked,
   ProllyHash *pIgnoredRoot, int *pnIgnored, char **pzErr
 ){
@@ -226,8 +212,7 @@ static int mergeSplitSequenceRoot(
     if( rc==SQLITE_OK && info.nField<1 ) rc = SQLITE_CORRUPT;
     if( rc==SQLITE_OK ) rc = dlRecordTextField(pVal, nVal, &info, 0, &zOwner);
     if( rc==SQLITE_OK ){
-      rc = mergeOwnerIgnored(db, aBase, nBase, aBaseSchema, nBaseSchema,
-                             bIgnoreListed, zOwner, &isIgnored, pzErr);
+      rc = mergeOwnerIgnored(db, pBase, bIgnoreListed, zOwner, &isIgnored, pzErr);
     }
     pMap = isIgnored ? &ignored : &tracked;
     if( rc==SQLITE_OK ) rc = prollyMutMapInsert(pMap, 0, 0, intKey, pVal, nVal);
@@ -290,14 +275,14 @@ static int mergeSplitWorkingCatalog(
   sqlite3 *db, const ProllyHash *pBase, const ProllyHash *pTrackedBase,
   int bIgnoreListed, ProllyHash *pTracked, ProllyHash *pIgnored, char **pzErr
 ){
-  struct TableEntry *aBase = 0, *aTrackedBase = 0, *aWorking = 0;
+  DoltliteCatSchema baseCs = {0}, workCs = {0};
+  struct TableEntry *aTrackedBase = 0;
   struct TableEntry *aTracked = 0, *aIgnored = 0;
-  SchemaEntry *aBaseSchema = 0, *aSchema = 0;
   ProllyHash workingHash, trackedSequenceRoot, ignoredSequenceRoot;
   ProllyHash trackedSchemaRoot, ignoredSchemaRoot;
-  int nBase = 0, nTrackedBase = 0, nWorking = 0, nBaseSchema = 0, nSchema = 0;
+  int nTrackedBase = 0;
   int nTracked = 0, nIgnored = 0, nTrackedSequence = 0, nIgnoredSequence = 0;
-  int hasTrackedSequence = 0, hasIgnoredSequence = 0, i, j, rc;
+  int hasTrackedSequence = 0, hasIgnoredSequence = 0, i, rc;
   const struct TableEntry *pWorkingSequence = 0;
   u8 masterFlags = 0;
 
@@ -305,27 +290,24 @@ static int mergeSplitWorkingCatalog(
   rc = doltliteFlushCatalogToHash(db, &workingHash);
   if( rc!=SQLITE_OK ) return rc;
   *pTracked = workingHash;
-  rc = mergeLoadCatSchema(db, pBase, &aBase, &nBase, &aBaseSchema, &nBaseSchema);
+  rc = doltliteLoadCatalogAndSchema(db, pBase, 1, &baseCs);
   if( rc==SQLITE_OK ){
     rc = doltliteLoadCatalog(db, pTrackedBase, &aTrackedBase, &nTrackedBase, 0);
   }
   if( rc==SQLITE_OK ){
-    rc = mergeLoadCatSchema(db, &workingHash, &aWorking, &nWorking,
-                            &aSchema, &nSchema);
+    rc = doltliteLoadCatalogAndSchema(db, &workingHash, 1, &workCs);
   }
-  if( rc!=SQLITE_OK || nWorking==0 ) goto split_done;
-  aTracked = sqlite3_malloc64((sqlite3_uint64)nWorking * sizeof(*aTracked));
-  aIgnored = sqlite3_malloc64((sqlite3_uint64)nWorking * sizeof(*aIgnored));
+  if( rc!=SQLITE_OK || workCs.nCat==0 ) goto split_done;
+  aTracked = sqlite3_malloc64((sqlite3_uint64)workCs.nCat * sizeof(*aTracked));
+  aIgnored = sqlite3_malloc64((sqlite3_uint64)workCs.nCat * sizeof(*aIgnored));
   if( !aTracked || !aIgnored ){
     rc = SQLITE_NOMEM;
     goto split_done;
   }
-  pWorkingSequence = doltliteFindTableByNameNoCase(aWorking, nWorking,
+  pWorkingSequence = doltliteFindTableByNameNoCase(workCs.aCat, workCs.nCat,
                                               "sqlite_sequence");
   if( pWorkingSequence ){
-    rc = mergeSplitSequenceRoot(db, pWorkingSequence,
-                                aBase, nBase, aBaseSchema, nBaseSchema,
-                                bIgnoreListed,
+    rc = mergeSplitSequenceRoot(db, pWorkingSequence, &baseCs, bIgnoreListed,
                                 &trackedSequenceRoot, &nTrackedSequence,
                                 &ignoredSequenceRoot, &nIgnoredSequence,
                                 pzErr);
@@ -335,20 +317,21 @@ static int mergeSplitWorkingCatalog(
                                  "sqlite_sequence")!=0;
     hasIgnoredSequence = nIgnoredSequence>0;
     if( !hasIgnoredSequence ){
-      for(i=0; i<nSchema; i++){
+      for(i=0; i<workCs.nSchema; i++){
         const char *zOwner;
         Table *pTab;
         int ignored = 0;
-        if( !aSchema[i].zType || !aSchema[i].zName
-         || strcmp(aSchema[i].zType, "table")!=0
-         || strcmp(aSchema[i].zName, "sqlite_sequence")==0 ){
+        if( !workCs.aSchema[i].zType || !workCs.aSchema[i].zName
+         || strcmp(workCs.aSchema[i].zType, "table")!=0
+         || strcmp(workCs.aSchema[i].zName, "sqlite_sequence")==0 ){
           continue;
         }
-        pTab = sqlite3FindTable(db, aSchema[i].zName, "main");
+        pTab = sqlite3FindTable(db, workCs.aSchema[i].zName, "main");
         if( !pTab || (pTab->tabFlags & TF_Autoincrement)==0 ) continue;
-        zOwner = mergeVirtualOwner(db, aSchema, nSchema, aSchema[i].zName);
-        rc = mergeOwnerIgnored(db, aBase, nBase, aBaseSchema, nBaseSchema,
-                               bIgnoreListed, zOwner, &ignored, pzErr);
+        zOwner = mergeVirtualOwner(db, workCs.aSchema, workCs.nSchema,
+                                   workCs.aSchema[i].zName);
+        rc = mergeOwnerIgnored(db, &baseCs, bIgnoreListed, zOwner,
+                               &ignored, pzErr);
         if( rc!=SQLITE_OK ) goto split_done;
         if( ignored ){
           hasIgnoredSequence = 1;
@@ -357,88 +340,84 @@ static int mergeSplitWorkingCatalog(
       }
     }
   }
-  for(i=0; i<nWorking; i++){
-    const char *zOwner = aWorking[i].zName;
+  for(i=0; i<workCs.nCat; i++){
+    const char *zOwner = workCs.aCat[i].zName;
     int ignored = 0;
-    if( aWorking[i].iTable==1 ){
-      aTracked[nTracked++] = aWorking[i];
-      aIgnored[nIgnored++] = aWorking[i];
-      masterFlags = aWorking[i].flags;
+    if( workCs.aCat[i].iTable==1 ){
+      aTracked[nTracked++] = workCs.aCat[i];
+      aIgnored[nIgnored++] = workCs.aCat[i];
+      masterFlags = workCs.aCat[i].flags;
       continue;
     }
     if( zOwner && strcmp(zOwner, "sqlite_sequence")==0 ){
       if( hasTrackedSequence ){
-        aTracked[nTracked] = aWorking[i];
+        aTracked[nTracked] = workCs.aCat[i];
         aTracked[nTracked++].root = trackedSequenceRoot;
       }
       if( hasIgnoredSequence ){
-        aIgnored[nIgnored] = aWorking[i];
+        aIgnored[nIgnored] = workCs.aCat[i];
         aIgnored[nIgnored++].root = ignoredSequenceRoot;
       }
       continue;
     }
     if( !zOwner ){
-      for(j=0; j<nSchema; j++){
-        if( aSchema[j].iRootpage==aWorking[i].iTable
-         && aSchema[j].zType && strcmp(aSchema[j].zType, "index")==0 ){
-          zOwner = aSchema[j].zTblName;
-          break;
-        }
+      SchemaEntry *pSe = findSchemaEntryByRootpage(
+          workCs.aSchema, workCs.nSchema, workCs.aCat[i].iTable);
+      if( pSe && pSe->zType && strcmp(pSe->zType, "index")==0 ){
+        zOwner = pSe->zTblName;
       }
     }
-    zOwner = mergeVirtualOwner(db, aSchema, nSchema, zOwner);
-    rc = mergeOwnerIgnored(db, aBase, nBase, aBaseSchema, nBaseSchema,
-                           bIgnoreListed, zOwner, &ignored, pzErr);
+    zOwner = mergeVirtualOwner(db, workCs.aSchema, workCs.nSchema, zOwner);
+    rc = mergeOwnerIgnored(db, &baseCs, bIgnoreListed, zOwner, &ignored, pzErr);
     if( rc!=SQLITE_OK ) goto split_done;
-    if( ignored ) aIgnored[nIgnored++] = aWorking[i];
-    else aTracked[nTracked++] = aWorking[i];
+    if( ignored ) aIgnored[nIgnored++] = workCs.aCat[i];
+    else aTracked[nTracked++] = workCs.aCat[i];
   }
   if( nIgnored>1 ){
+    struct TableEntry *pM;
     i64 trackedRowid = 1;
     i64 ignoredRowid = 1;
     memset(&trackedSchemaRoot, 0, sizeof(trackedSchemaRoot));
     memset(&ignoredSchemaRoot, 0, sizeof(ignoredSchemaRoot));
-    for(i=0; i<nSchema; i++){
+    for(i=0; i<workCs.nSchema; i++){
       const char *zOwner = 0;
       int ignored = 0;
       int keepTracked = 1;
       int keepIgnored = 0;
-      if( !aSchema[i].zType || !aSchema[i].zName ) continue;
-      if( strcmp(aSchema[i].zName, "sqlite_sequence")==0 ){
+      if( !workCs.aSchema[i].zType || !workCs.aSchema[i].zName ) continue;
+      if( strcmp(workCs.aSchema[i].zName, "sqlite_sequence")==0 ){
         keepTracked = hasTrackedSequence;
         keepIgnored = hasIgnoredSequence;
-      }else if( strcmp(aSchema[i].zType, "table")==0 ){
-        zOwner = aSchema[i].zName;
-      }else if( strcmp(aSchema[i].zType, "index")==0 ){
-        zOwner = aSchema[i].zTblName;
-      }else if( strcmp(aSchema[i].zType, "trigger")==0
-             && aSchema[i].zTblName ){
-        zOwner = aSchema[i].zTblName;
+      }else if( strcmp(workCs.aSchema[i].zType, "table")==0 ){
+        zOwner = workCs.aSchema[i].zName;
+      }else if( strcmp(workCs.aSchema[i].zType, "index")==0 ){
+        zOwner = workCs.aSchema[i].zTblName;
+      }else if( strcmp(workCs.aSchema[i].zType, "trigger")==0
+             && workCs.aSchema[i].zTblName ){
+        zOwner = workCs.aSchema[i].zTblName;
       }
       if( zOwner ){
-        zOwner = mergeVirtualOwner(db, aSchema, nSchema, zOwner);
-        rc = mergeOwnerIgnored(db, aBase, nBase, aBaseSchema, nBaseSchema,
-                               bIgnoreListed, zOwner, &ignored, pzErr);
+        zOwner = mergeVirtualOwner(db, workCs.aSchema, workCs.nSchema, zOwner);
+        rc = mergeOwnerIgnored(db, &baseCs, bIgnoreListed, zOwner,
+                               &ignored, pzErr);
         if( rc!=SQLITE_OK ) goto split_done;
         keepTracked = !ignored;
         keepIgnored = ignored;
       }
       if( keepTracked ){
         rc = mergeAppendSchemaEntry(db, &trackedSchemaRoot, masterFlags,
-                                    trackedRowid++, &aSchema[i]);
+                                    trackedRowid++, &workCs.aSchema[i]);
       }
       if( rc==SQLITE_OK && keepIgnored ){
         rc = mergeAppendSchemaEntry(db, &ignoredSchemaRoot, masterFlags,
-                                    ignoredRowid++, &aSchema[i]);
+                                    ignoredRowid++, &workCs.aSchema[i]);
       }
       if( rc!=SQLITE_OK ) goto split_done;
     }
-    for(i=0; i<nTracked; i++){
-      if( aTracked[i].iTable==1 ) aTracked[i].root = trackedSchemaRoot;
-    }
-    for(i=0; i<nIgnored; i++){
-      if( aIgnored[i].iTable==1 ) aIgnored[i].root = ignoredSchemaRoot;
-    }
+    pM = doltliteFindTableByNumber(aTracked, nTracked, 1);
+    if( pM ) pM->root = trackedSchemaRoot;
+    pM = doltliteFindTableByNumber(aIgnored, nIgnored, 1);
+    if( pM ) pM->root = ignoredSchemaRoot;
     rc = mergeStoreCatalog(db, aTracked, nTracked, 0, 0, pTracked);
     if( rc==SQLITE_OK ){
       rc = mergeStoreCatalog(db, aIgnored, nIgnored, 0, 0, pIgnored);
@@ -448,11 +427,9 @@ static int mergeSplitWorkingCatalog(
 split_done:
   sqlite3_free(aTracked);
   sqlite3_free(aIgnored);
-  doltliteFreeCatalog(aBase, nBase);
   doltliteFreeCatalog(aTrackedBase, nTrackedBase);
-  doltliteFreeCatalog(aWorking, nWorking);
-  freeSchemaEntries(aBaseSchema, nBaseSchema);
-  freeSchemaEntries(aSchema, nSchema);
+  doltliteFreeCatalogAndSchema(&baseCs);
+  doltliteFreeCatalogAndSchema(&workCs);
   return rc;
 }
 
@@ -460,10 +437,8 @@ static int mergeWorkingCatalog(
   sqlite3 *db, const ProllyHash *pIgnored, const ProllyHash *pTarget,
   ProllyHash *pWorking, char **pzErr
 ){
-  struct TableEntry *aIgnored = 0, *aTarget = 0;
-  SchemaEntry *aSchema = 0, *aTargetSchema = 0;
+  DoltliteCatSchema ignCs = {0}, tgtCs = {0};
   ProllyHash schemaRoot;
-  int nIgnored = 0, nTarget = 0, nSchema = 0, nTargetSchema = 0;
   int i, j, nKeep = 0, rc;
   i64 iSchemaRowid = 1;
   u8 masterFlags = 0;
@@ -471,106 +446,89 @@ static int mergeWorkingCatalog(
 
   *pWorking = *pTarget;
   if( prollyHashIsEmpty(pIgnored) ) return SQLITE_OK;
-  rc = mergeLoadCatSchema(db, pIgnored, &aIgnored, &nIgnored, &aSchema, &nSchema);
+  rc = doltliteLoadCatalogAndSchema(db, pIgnored, 1, &ignCs);
   if( rc==SQLITE_OK ){
-    rc = mergeLoadCatSchema(db, pTarget, &aTarget, &nTarget,
-                            &aTargetSchema, &nTargetSchema);
+    rc = doltliteLoadCatalogAndSchema(db, pTarget, 1, &tgtCs);
   }
   if( rc!=SQLITE_OK ) goto working_done;
-  for(i=0; i<nSchema; i++){
-    if( !aSchema[i].zType || !aSchema[i].zName ){
-      clearSchemaEntry(&aSchema[i]);
+  for(i=0; i<ignCs.nSchema; i++){
+    if( !ignCs.aSchema[i].zType || !ignCs.aSchema[i].zName ){
+      clearSchemaEntry(&ignCs.aSchema[i]);
       continue;
     }
-    for(j=0; j<nTargetSchema; j++){
-      if( aSchema[i].zName && aTargetSchema[j].zName
-       && sqlite3_stricmp(aSchema[i].zName, aTargetSchema[j].zName)==0 ){
-        if( sqlite3_stricmp(aSchema[i].zName, "sqlite_sequence")==0 ){
-          clearSchemaEntry(&aSchema[i]);
+    for(j=0; j<tgtCs.nSchema; j++){
+      if( ignCs.aSchema[i].zName && tgtCs.aSchema[j].zName
+       && sqlite3_stricmp(ignCs.aSchema[i].zName, tgtCs.aSchema[j].zName)==0 ){
+        if( sqlite3_stricmp(ignCs.aSchema[i].zName, "sqlite_sequence")==0 ){
+          clearSchemaEntry(&ignCs.aSchema[i]);
           break;
         }
         *pzErr = sqlite3_mprintf("merge would overwrite ignored object: %s",
-                                 aSchema[i].zName);
+                                 ignCs.aSchema[i].zName);
         rc = *pzErr ? SQLITE_ERROR : SQLITE_NOMEM;
         goto working_done;
       }
     }
-    if( !aSchema[i].zName ) continue;
+    if( !ignCs.aSchema[i].zName ) continue;
     if( i!=nKeep ){
-      aSchema[nKeep] = aSchema[i];
-      memset(&aSchema[i], 0, sizeof(aSchema[i]));
+      ignCs.aSchema[nKeep] = ignCs.aSchema[i];
+      memset(&ignCs.aSchema[i], 0, sizeof(ignCs.aSchema[i]));
     }
     nKeep++;
   }
-  nSchema = nKeep;
-  for(i=0; i<nTarget; i++){
-    if( aTarget[i].iTable>=iNext ) iNext = aTarget[i].iTable+1;
+  ignCs.nSchema = nKeep;
+  for(i=0; i<tgtCs.nCat; i++){
+    if( tgtCs.aCat[i].iTable>=iNext ) iNext = tgtCs.aCat[i].iTable+1;
   }
-  for(i=0; i<nIgnored; i++){
-    if( aIgnored[i].iTable>=iNext ) iNext = aIgnored[i].iTable+1;
+  for(i=0; i<ignCs.nCat; i++){
+    if( ignCs.aCat[i].iTable>=iNext ) iNext = ignCs.aCat[i].iTable+1;
   }
-  for(i=0; i<nIgnored; i++){
-    struct TableEntry *aNew;
+  for(i=0; i<ignCs.nCat; i++){
+    struct TableEntry ent;
     struct TableEntry *pTargetSequence;
     Pgno iOld;
-    char *zName;
-    if( aIgnored[i].iTable<=1 ) continue;
-    if( aIgnored[i].zName
-     && strcmp(aIgnored[i].zName, "sqlite_sequence")==0
+    if( ignCs.aCat[i].iTable<=1 ) continue;
+    if( ignCs.aCat[i].zName
+     && strcmp(ignCs.aCat[i].zName, "sqlite_sequence")==0
      && (pTargetSequence = doltliteFindTableByNameNoCase(
-                              aTarget, nTarget, "sqlite_sequence"))!=0 ){
-      rc = mergeSequenceRoots(db, pTargetSequence, &aIgnored[i],
+                              tgtCs.aCat, tgtCs.nCat, "sqlite_sequence"))!=0 ){
+      rc = mergeSequenceRoots(db, pTargetSequence, &ignCs.aCat[i],
                               &pTargetSequence->root);
       if( rc!=SQLITE_OK ) goto working_done;
       continue;
     }
-    zName = aIgnored[i].zName ? sqlite3_mprintf("%s", aIgnored[i].zName) : 0;
-    if( aIgnored[i].zName && !zName ){
-      rc = SQLITE_NOMEM;
-      goto working_done;
-    }
-    aNew = sqlite3_realloc64(aTarget,
-        ((sqlite3_uint64)nTarget+1) * sizeof(*aTarget));
-    if( !aNew ){
-      sqlite3_free(zName);
-      rc = SQLITE_NOMEM;
-      goto working_done;
-    }
-    aTarget = aNew;
-    aTarget[nTarget] = aIgnored[i];
-    aTarget[nTarget].zName = zName;
-    aTarget[nTarget++].iTable = iNext;
-    iOld = aIgnored[i].iTable;
+    ent = ignCs.aCat[i];
+    ent.iTable = iNext;
+    rc = doltliteCatalogAppendEntry(&tgtCs.aCat, &tgtCs.nCat, &ent);
+    if( rc!=SQLITE_OK ) goto working_done;
+    iOld = ignCs.aCat[i].iTable;
     /* Table and clustered primary-key rows share a number. */
-    for(j=0; j<nSchema; j++){
-      if( aSchema[j].iRootpage==iOld ) aSchema[j].iRootpage = iNext;
+    for(j=0; j<ignCs.nSchema; j++){
+      if( ignCs.aSchema[j].iRootpage==iOld ) ignCs.aSchema[j].iRootpage = iNext;
     }
     iNext++;
   }
   memset(&schemaRoot, 0, sizeof(schemaRoot));
-  for(i=0; i<nTarget; i++){
-    if( aTarget[i].iTable==1 ) masterFlags = aTarget[i].flags;
-  }
-  for(i=0; i<nTargetSchema && rc==SQLITE_OK; i++){
-    rc = mergeAppendSchemaEntry(db, &schemaRoot, masterFlags,
-                                iSchemaRowid++, &aTargetSchema[i]);
-  }
-  for(i=0; i<nSchema && rc==SQLITE_OK; i++){
-    rc = mergeAppendSchemaEntry(db, &schemaRoot, masterFlags,
-                                iSchemaRowid++, &aSchema[i]);
-  }
-  for(i=0; i<nTarget; i++){
-    if( aTarget[i].iTable==1 ) aTarget[i].root = schemaRoot;
+  {
+    struct TableEntry *pM = doltliteFindTableByNumber(tgtCs.aCat, tgtCs.nCat, 1);
+    if( pM ) masterFlags = pM->flags;
+    for(i=0; i<tgtCs.nSchema && rc==SQLITE_OK; i++){
+      rc = mergeAppendSchemaEntry(db, &schemaRoot, masterFlags,
+                                  iSchemaRowid++, &tgtCs.aSchema[i]);
+    }
+    for(i=0; i<ignCs.nSchema && rc==SQLITE_OK; i++){
+      rc = mergeAppendSchemaEntry(db, &schemaRoot, masterFlags,
+                                  iSchemaRowid++, &ignCs.aSchema[i]);
+    }
+    if( pM ) pM->root = schemaRoot;
   }
   if( rc==SQLITE_OK ){
-    rc = mergeStoreCatalog(db, aTarget, nTarget, 0, 0, pWorking);
+    rc = mergeStoreCatalog(db, tgtCs.aCat, tgtCs.nCat, 0, 0, pWorking);
   }
 
 working_done:
-  doltliteFreeCatalog(aIgnored, nIgnored);
-  doltliteFreeCatalog(aTarget, nTarget);
-  freeSchemaEntries(aSchema, nSchema);
-  freeSchemaEntries(aTargetSchema, nTargetSchema);
+  doltliteFreeCatalogAndSchema(&ignCs);
+  doltliteFreeCatalogAndSchema(&tgtCs);
   return rc;
 }
 
@@ -581,35 +539,38 @@ static const char *mergeSchemaOwner(const SchemaEntry *p){
 }
 
 static int mergeOwnerSame(
-  struct TableEntry *aA, int nA, SchemaEntry *aAs, int nAs,
-  struct TableEntry *aB, int nB, SchemaEntry *aBs, int nBs,
+  const DoltliteCatSchema *pA,
+  const DoltliteCatSchema *pB,
   const char *zOwner
 ){
   int side, i;
   for(side=0; side<2; side++){
-    SchemaEntry *aFrom = side ? aBs : aAs;
-    SchemaEntry *aTo = side ? aAs : aBs;
-    int nFrom = side ? nBs : nAs;
-    int nTo = side ? nAs : nBs;
-    for(i=0; i<nFrom; i++){
-      const char *z = mergeSchemaOwner(&aFrom[i]);
+    const DoltliteCatSchema *pFrom = side ? pB : pA;
+    const DoltliteCatSchema *pTo = side ? pA : pB;
+    for(i=0; i<pFrom->nSchema; i++){
+      const char *z = mergeSchemaOwner(&pFrom->aSchema[i]);
       SchemaEntry *pOther;
-      struct TableEntry *pA, *pB;
+      struct TableEntry *pEntA, *pEntB;
       if( !z || sqlite3_stricmp(z,zOwner)!=0 ) continue;
-      if( schemaEntryChangedByType(aFrom,nFrom,aTo,nTo,
-                                   aFrom[i].zType,aFrom[i].zName) ){
+      if( schemaEntryChangedByType(pFrom->aSchema, pFrom->nSchema,
+                                   pTo->aSchema, pTo->nSchema,
+                                   pFrom->aSchema[i].zType,
+                                   pFrom->aSchema[i].zName) ){
         return 0;
       }
-      pOther = findSchemaEntryInNamespace(aTo,nTo,aFrom[i].zType,aFrom[i].zName);
-      if( aFrom[i].iRootpage<=1 || !pOther ) continue;
-      pA = doltliteFindTableByNumber(side ? aB : aA,
-          side ? nB : nA,aFrom[i].iRootpage);
-      pB = doltliteFindTableByNumber(side ? aA : aB,
-          side ? nA : nB,pOther->iRootpage);
-      if( (pA==0)!=(pB==0) ) return 0;
-      if( pA && (pA->flags!=pB->flags
-       || prollyHashCompare(&pA->root,&pB->root)!=0
-       || prollyHashCompare(&pA->schemaHash,&pB->schemaHash)!=0) ) return 0;
+      pOther = findSchemaEntryInNamespace(pTo->aSchema, pTo->nSchema,
+          pFrom->aSchema[i].zType, pFrom->aSchema[i].zName);
+      if( pFrom->aSchema[i].iRootpage<=1 || !pOther ) continue;
+      pEntA = doltliteFindTableByNumber(pFrom->aCat, pFrom->nCat,
+          pFrom->aSchema[i].iRootpage);
+      pEntB = doltliteFindTableByNumber(pTo->aCat, pTo->nCat,
+          pOther->iRootpage);
+      if( (pEntA==0)!=(pEntB==0) ) return 0;
+      if( pEntA && (pEntA->flags!=pEntB->flags
+       || prollyHashCompare(&pEntA->root,&pEntB->root)!=0
+       || prollyHashCompare(&pEntA->schemaHash,&pEntB->schemaHash)!=0) ){
+        return 0;
+      }
     }
   }
   return 1;
@@ -643,27 +604,20 @@ static int mergeStagedDiffersFromWorking(
   struct TableEntry *aTables, int nTables, const char **pzDiff
 ){
   const ProllyHash *apHash[2] = {pStaged, pWorking};
-  struct TableEntry *aCat[2] = {0, 0};
-  SchemaEntry *aSchema[2] = {0, 0};
-  int anCat[2] = {0, 0}, anSchema[2] = {0, 0};
+  DoltliteCatSchema aCs[2];
   int i, rc = SQLITE_OK;
+  memset(aCs, 0, sizeof(aCs));
   *pzDiff = 0;
   for(i=0; i<2 && rc==SQLITE_OK; i++){
-    rc = mergeLoadCatSchema(db, apHash[i], &aCat[i], &anCat[i],
-                            &aSchema[i], &anSchema[i]);
+    rc = doltliteLoadCatalogAndSchema(db, apHash[i], 1, &aCs[i]);
   }
   for(i=0; i<nTables && rc==SQLITE_OK; i++){
-    if( !mergeOwnerSame(aCat[0], anCat[0], aSchema[0], anSchema[0],
-                        aCat[1], anCat[1], aSchema[1], anSchema[1],
-                        aTables[i].zName) ){
+    if( !mergeOwnerSame(&aCs[0], &aCs[1], aTables[i].zName) ){
       *pzDiff = aTables[i].zName;
       break;
     }
   }
-  for(i=0; i<2; i++){
-    doltliteFreeCatalog(aCat[i], anCat[i]);
-    freeSchemaEntries(aSchema[i], anSchema[i]);
-  }
+  for(i=0; i<2; i++) doltliteFreeCatalogAndSchema(&aCs[i]);
   return rc;
 }
 
@@ -673,55 +627,46 @@ static int mergeFindLocalTables(
   int bRefuse, char **pzErr
 ){
   const ProllyHash *apHash[3] = {pHead,pWorking,pTheirHead};
-  struct TableEntry *aCat[3] = {0,0,0};
-  SchemaEntry *aSchema[3] = {0,0,0};
-  int anCat[3] = {0,0,0}, anSchema[3] = {0,0,0};
+  DoltliteCatSchema aCs[3];
   int side, i, rc = SQLITE_OK;
+  memset(aCs, 0, sizeof(aCs));
   for(i=0; i<3 && rc==SQLITE_OK; i++){
-    rc = mergeLoadCatSchema(db, apHash[i], &aCat[i], &anCat[i],
-                            &aSchema[i], &anSchema[i]);
+    rc = doltliteLoadCatalogAndSchema(db, apHash[i], 1, &aCs[i]);
   }
   for(side=0; side<2 && rc==SQLITE_OK; side++){
-    for(i=0; i<anSchema[side] && rc==SQLITE_OK; i++){
-      const char *z = mergeSchemaOwner(&aSchema[side][i]);
-      struct TableEntry *aNew;
+    for(i=0; i<aCs[side].nSchema && rc==SQLITE_OK; i++){
+      const char *z = mergeSchemaOwner(&aCs[side].aSchema[i]);
+      struct TableEntry ent;
       int ignored;
       if( !z || strcmp(z,"sqlite_sequence")==0
        || doltliteFindTableByNameNoCase(*paLocal,*pnLocal,z) ) continue;
-      if( mergeOwnerSame(aCat[0],anCat[0],aSchema[0],anSchema[0],
-                         aCat[1],anCat[1],aSchema[1],anSchema[1],z) ) continue;
-      rc = mergeOwnerIgnored(db,aCat[0],anCat[0],aSchema[0],anSchema[0],
-          0,mergeVirtualOwner(db,aSchema[side],anSchema[side],z),
-          &ignored,pzErr);
+      if( mergeOwnerSame(&aCs[0], &aCs[1], z) ) continue;
+      rc = mergeOwnerIgnored(db, &aCs[0], 0,
+          mergeVirtualOwner(db, aCs[side].aSchema, aCs[side].nSchema, z),
+          &ignored, pzErr);
       if( rc!=SQLITE_OK || ignored ) continue;
-      if( !mergeOwnerSame(aCat[0],anCat[0],aSchema[0],anSchema[0],
-                          aCat[2],anCat[2],aSchema[2],anSchema[2],z) ){
+      if( !mergeOwnerSame(&aCs[0], &aCs[2], z) ){
         if( !bRefuse ) continue;
         *pzErr = sqlite3_mprintf(
             "uncommitted changes would be stomped by merge: %s",z);
         rc = *pzErr ? SQLITE_ERROR : SQLITE_NOMEM;
         break;
       }
-      aNew = sqlite3_realloc64(*paLocal,
-          ((sqlite3_uint64)*pnLocal+1)*sizeof(*aNew));
-      if( !aNew ){ rc = SQLITE_NOMEM; break; }
-      *paLocal = aNew;
-      memset(&aNew[*pnLocal],0,sizeof(*aNew));
-      aNew[*pnLocal].zName = sqlite3_mprintf("%s",z);
-      if( !aNew[*pnLocal].zName ){ rc = SQLITE_NOMEM; break; }
-      (*pnLocal)++;
+      memset(&ent, 0, sizeof(ent));
+      ent.zName = (char*)z;
+      rc = doltliteCatalogAppendEntry(paLocal, pnLocal, &ent);
     }
   }
   while( rc==SQLITE_OK ){
     int removed = 0;
     for(i=0; i<*pnLocal; i++){
       const char *z = (*paLocal)[i].zName;
-      if( mergeLocalOwnerCollides(aSchema[1],anSchema[1],
-                                  aSchema[2],anSchema[2],
-                                  *paLocal,*pnLocal,z)
-       || mergeLocalOwnerCollides(aSchema[1],anSchema[1],
-                                  aSchema[0],anSchema[0],
-                                  *paLocal,*pnLocal,z) ){
+      if( mergeLocalOwnerCollides(aCs[1].aSchema, aCs[1].nSchema,
+                                  aCs[2].aSchema, aCs[2].nSchema,
+                                  *paLocal, *pnLocal, z)
+       || mergeLocalOwnerCollides(aCs[1].aSchema, aCs[1].nSchema,
+                                  aCs[0].aSchema, aCs[0].nSchema,
+                                  *paLocal, *pnLocal, z) ){
         if( bRefuse ){
           *pzErr = sqlite3_mprintf(
               "uncommitted changes would be stomped by merge: %s",z);
@@ -736,10 +681,7 @@ static int mergeFindLocalTables(
     }
     if( !removed ) break;
   }
-  for(i=0; i<3; i++){
-    doltliteFreeCatalog(aCat[i],anCat[i]);
-    freeSchemaEntries(aSchema[i],anSchema[i]);
-  }
+  for(i=0; i<3; i++) doltliteFreeCatalogAndSchema(&aCs[i]);
   return rc;
 }
 
@@ -748,65 +690,62 @@ static int mergeCopyLocalTables(
   struct TableEntry *aLocal, int nLocal, ProllyHash *pOut, char **pzErr
 ){
   const ProllyHash *apHash[2] = {pTarget,pSource};
-  struct TableEntry *aCat[2] = {0,0}, *aFinal = 0;
-  SchemaEntry *aSchema[2] = {0,0};
-  int anCat[2] = {0,0}, anSchema[2] = {0,0};
+  DoltliteCatSchema aCs[2];
+  struct TableEntry *aFinal = 0;
   struct TableEntry sequence, *pMaster, *pSequence[2] = {0,0};
   SchemaEntry *pSequenceSchema[2] = {0,0};
   ProllyHash root;
   Pgno offset;
   i64 rowid = 1;
-  int side, i, j, nFinal = 0, rc = SQLITE_OK;
+  int side, i, nFinal = 0, rc = SQLITE_OK;
+  memset(aCs, 0, sizeof(aCs));
   *pOut = *pTarget;
   if( nLocal==0 ) return SQLITE_OK;
   for(i=0; i<2 && rc==SQLITE_OK; i++){
-    rc = mergeLoadCatSchema(db, apHash[i], &aCat[i], &anCat[i],
-                            &aSchema[i], &anSchema[i]);
+    rc = doltliteLoadCatalogAndSchema(db, apHash[i], 1, &aCs[i]);
   }
   if( rc!=SQLITE_OK ) goto copy_done;
-  rc = doltliteDisjoinCatalogEntries(db,aCat[1],anCat[1],
-                                     aCat[0],anCat[0],&offset);
+  rc = doltliteDisjoinCatalogEntries(db, aCs[1].aCat, aCs[1].nCat,
+                                     aCs[0].aCat, aCs[0].nCat, &offset);
   if( rc!=SQLITE_OK ) goto copy_done;
-  for(i=0; i<anSchema[0]; i++){
-    if( aSchema[0][i].iRootpage>1 ) aSchema[0][i].iRootpage += offset;
+  for(i=0; i<aCs[0].nSchema; i++){
+    if( aCs[0].aSchema[i].iRootpage>1 ) aCs[0].aSchema[i].iRootpage += offset;
   }
-  aFinal = sqlite3_malloc64(((sqlite3_uint64)anCat[0]+anCat[1]+1)
+  aFinal = sqlite3_malloc64(((sqlite3_uint64)aCs[0].nCat+aCs[1].nCat+1)
                             * sizeof(*aFinal));
   if( !aFinal ){ rc = SQLITE_NOMEM; goto copy_done; }
-  pMaster = doltliteFindTableByNumber(aCat[0],anCat[0],1);
+  pMaster = doltliteFindTableByNumber(aCs[0].aCat, aCs[0].nCat, 1);
   if( !pMaster ){ rc = SQLITE_CORRUPT; goto copy_done; }
   aFinal[nFinal++] = *pMaster;
   memset(&root,0,sizeof(root));
   for(side=0; side<2; side++){
-    for(i=0; i<anCat[side]; i++){
-      struct TableEntry *p = &aCat[side][i];
+    for(i=0; i<aCs[side].nCat; i++){
+      struct TableEntry *p = &aCs[side].aCat[i];
       const char *z = p->zName;
       if( p->iTable<=1 ) continue;
       if( z && strcmp(z,"sqlite_sequence")==0 ){
         pSequence[side] = p;
-        pSequenceSchema[side] = findSchemaEntry(aSchema[side],anSchema[side],z);
+        pSequenceSchema[side] = findSchemaEntry(
+            aCs[side].aSchema, aCs[side].nSchema, z);
         continue;
       }
       if( !z ){
-        for(j=0; j<anSchema[side]; j++){
-          if( aSchema[side][j].iRootpage==p->iTable ){
-            z = mergeSchemaOwner(&aSchema[side][j]);
-            break;
-          }
-        }
+        SchemaEntry *pSe = findSchemaEntryByRootpage(
+            aCs[side].aSchema, aCs[side].nSchema, p->iTable);
+        if( pSe ) z = mergeSchemaOwner(pSe);
       }
       if( (doltliteFindTableByNameNoCase(aLocal,nLocal,z)!=0)==side ){
         aFinal[nFinal++] = *p;
       }
     }
-    for(i=0; i<anSchema[side] && rc==SQLITE_OK; i++){
-      SchemaEntry *p = &aSchema[side][i];
+    for(i=0; i<aCs[side].nSchema && rc==SQLITE_OK; i++){
+      SchemaEntry *p = &aCs[side].aSchema[i];
       const char *z = mergeSchemaOwner(p);
       if( z && strcmp(z,"sqlite_sequence")==0 ) continue;
       if( (doltliteFindTableByNameNoCase(aLocal,nLocal,z)!=0)==side ){
         if( side==1 ){
           SchemaEntry *pDup = findSchemaEntryInNamespace(
-              aSchema[0],anSchema[0],p->zType,p->zName);
+              aCs[0].aSchema, aCs[0].nSchema, p->zType, p->zName);
           if( pDup ){
             const char *zDupOwner = mergeSchemaOwner(pDup);
             if( !zDupOwner
@@ -826,6 +765,7 @@ static int mergeCopyLocalTables(
     }
   }
   if( rc==SQLITE_OK && (pSequence[0] || pSequence[1]) ){
+    DoltliteCatSchema localCs = {aLocal, nLocal, 0, 0};
     struct TableEntry parts[2];
     int nDiscard, nKeep;
     ProllyHash discard;
@@ -833,9 +773,9 @@ static int mergeCopyLocalTables(
     for(side=0; side<2 && rc==SQLITE_OK; side++){
       if( !pSequence[side] ) continue;
       parts[side] = *pSequence[side];
-      rc = mergeSplitSequenceRoot(db,pSequence[side],aLocal,nLocal,0,0,1,
-          side ? &discard : &parts[side].root,&nDiscard,
-          side ? &parts[side].root : &discard,&nKeep,pzErr);
+      rc = mergeSplitSequenceRoot(db, pSequence[side], &localCs, 1,
+          side ? &discard : &parts[side].root, &nDiscard,
+          side ? &parts[side].root : &discard, &nKeep, pzErr);
     }
     side = pSequence[0] ? 0 : 1;
     sequence = *pSequence[side];
@@ -853,10 +793,7 @@ static int mergeCopyLocalTables(
   if( rc==SQLITE_OK ) rc = mergeStoreCatalog(db,aFinal,nFinal,0,0,pOut);
 copy_done:
   sqlite3_free(aFinal);
-  for(i=0; i<2; i++){
-    doltliteFreeCatalog(aCat[i],anCat[i]);
-    freeSchemaEntries(aSchema[i],anSchema[i]);
-  }
+  for(i=0; i<2; i++) doltliteFreeCatalogAndSchema(&aCs[i]);
   return rc;
 }
 
@@ -935,14 +872,13 @@ static int mergeAbortInPlace(sqlite3 *db){
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyHash ourHead, cleanWorkingSet;
   ProllyHash headCatHash, stagedHash, trackedHash, ignoredHash, workingHash;
-  ProllyHash localHash, mergeHead, emptyHash;
+  ProllyHash localHash, mergeHead;
   DoltliteCommit theirCommit;
   struct TableEntry *aLocal = 0;
   DoltliteTxnState saved;
   char *zErr = 0;
-  int nLocal = 0, graphLocked = 0, rc;
+  int nLocal = 0, rc;
 
-  memset(&emptyHash, 0, sizeof(emptyHash));
   memset(&theirCommit, 0, sizeof(theirCommit));
   memset(&saved, 0, sizeof(saved));
   if( !cs ) return SQLITE_ERROR;
@@ -977,30 +913,41 @@ static int mergeAbortInPlace(sqlite3 *db){
                              aLocal, nLocal, 0, &workingHash, &zErr);
   }
   if( rc==SQLITE_OK ){
-    rc = doltliteRefreshAndConfirmHead(db, cs, &ourHead);
-    if( rc==SQLITE_OK ){
-      graphLocked = 1;
-      rc = doltliteConfirmWorkingSet(db, cs, &cleanWorkingSet);
-    }
+    rc = doltliteAbortLockedResetAndPersist(db, &ourHead, &cleanWorkingSet,
+        &workingHash, &headCatHash, 0, 0, 0);
   }
-  if( rc==SQLITE_OK ) rc = doltliteApplyHardReset(db, &workingHash);
-  if( rc==SQLITE_OK ) rc = doltliteSetSessionStaged(db, &headCatHash);
-  if( rc==SQLITE_OK ) rc = doltliteClearSessionMergeState(db);
-  if( rc==SQLITE_OK ) rc = doltliteSetSessionPendingReplayCommit(db, 0);
-  if( rc==SQLITE_OK && doltliteSessionHasConstraintViolations(db) ){
-    rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
-  }
-  if( rc==SQLITE_OK ) rc = doltlitePersistOrSaveWorkingSet(db);
-  if( graphLocked ){
-    chunkStoreUnlock(cs);
-    graphLocked = 0;
-  }
-  if( rc==SQLITE_OK ) rc = doltliteVcSealActiveSavepoints(db);
   sqlite3_free(zErr);
   doltliteFreeCatalog(aLocal, nLocal);
   if( rc!=SQLITE_OK ) return doltliteRestoreTxnStateOnFailure(db, &saved, rc);
   doltliteTxnStateClear(&saved);
   return SQLITE_OK;
+}
+
+static int mergeConfirmAndPersistWorkingSet(
+  sqlite3 *db,
+  ChunkStore *cs,
+  const ProllyHash *pOurHead,
+  const ProllyHash *pCleanWorkingSet,
+  const ProllyHash *pWorkingCat,
+  int *pbConfirmErr
+){
+  int rc;
+  if( pbConfirmErr ) *pbConfirmErr = 0;
+  rc = doltliteRefreshAndConfirmHead(db, cs, pOurHead);
+  if( rc!=SQLITE_OK ){
+    if( pbConfirmErr ) *pbConfirmErr = 1;
+    return rc;
+  }
+  rc = doltliteConfirmWorkingSet(db, cs, pCleanWorkingSet);
+  if( rc!=SQLITE_OK ){
+    chunkStoreUnlock(cs);
+    if( pbConfirmErr ) *pbConfirmErr = 1;
+    return rc;
+  }
+  rc = db->autoCommit ? doltlitePersistWorkingSetWithHash(db, pWorkingCat)
+                      : doltliteSaveWorkingSet(db);
+  chunkStoreUnlock(cs);
+  return rc;
 }
 
 #define DOLTLITE_MERGE_FAST_FORWARD_SUBTYPE 'F'
@@ -1049,16 +996,8 @@ static int mergeFastForward(
       rc = doltliteSetSessionStaged(db, &theirCommit.catalogHash);
     }
     if( rc==SQLITE_OK ){
-      rc = doltliteRefreshAndConfirmHead(db, cs, pOurHead);
-      if( rc==SQLITE_OK ){
-        rc = doltliteConfirmWorkingSet(db, cs, &cleanWorkingSet);
-        if( rc==SQLITE_OK ){
-          rc = db->autoCommit
-              ? doltlitePersistWorkingSetWithHash(db, &workingCatHash)
-              : doltliteSaveWorkingSet(db);
-        }
-        chunkStoreUnlock(cs);
-      }
+      rc = mergeConfirmAndPersistWorkingSet(db, cs, pOurHead, &cleanWorkingSet,
+                                            &workingCatHash, 0);
     }
   }else{
     if( rc==SQLITE_OK ){
@@ -1392,13 +1331,25 @@ int doltliteRebuildVirtualTables(sqlite3 *db, char **azRebuild, int nRebuild){
   return rc;
 }
 
+typedef struct MergePostActions MergePostActions;
+struct MergePostActions {
+  SchemaMergeAction *aSchema; int nSchema;
+  char **azReindex; int nReindex;
+  char **azRebuild; int nRebuild;
+};
+
+static void mergePostActionsClear(MergePostActions *p){
+  freeSchemaMergeActions(p->aSchema, p->nSchema);
+  doltliteFreeStringArray(p->azReindex, p->nReindex);
+  doltliteFreeStringArray(p->azRebuild, p->nRebuild);
+  memset(p, 0, sizeof(*p));
+}
+
 static int mergeRefInstallMergedCatalog(
   sqlite3 *db, const ProllyHash *pAncCat, const ProllyHash *pTheirCat,
   ProllyHash *pMergedCat, const ProllyHash *pIgnored, ProllyHash *pWorkingCat,
   struct TableEntry *aLocal, int nLocal, int nMergeConflicts,
-  SchemaMergeAction **paSchemaActions, int *pnSchemaActions,
-  char ***pazReindex, int *pnReindex,
-  char ***pazRebuildVtabs, int *pnRebuildVtabs, char **pzErr
+  MergePostActions *pAct, char **pzErr
 ){
   ProllyHash trackedBaseHash = *pMergedCat;
   int flags = DOLTLITE_POST_MERGE_WRAP_TXN
@@ -1409,14 +1360,9 @@ static int mergeRefInstallMergedCatalog(
   if( xTestMergeInstall ) xTestMergeInstall(pTestMergeInstallArg);
 
   rc = doltliteApplyPostMergeCatalogActions(db, pAncCat, pTheirCat, pWorkingCat,
-      *paSchemaActions, *pnSchemaActions, *pazReindex, *pnReindex,
-      *pazRebuildVtabs, *pnRebuildVtabs, flags, pzErr);
-  freeSchemaMergeActions(*paSchemaActions, *pnSchemaActions);
-  *paSchemaActions = 0; *pnSchemaActions = 0;
-  doltliteFreeStringArray(*pazReindex, *pnReindex);
-  *pazReindex = 0; *pnReindex = 0;
-  doltliteFreeStringArray(*pazRebuildVtabs, *pnRebuildVtabs);
-  *pazRebuildVtabs = 0; *pnRebuildVtabs = 0;
+      pAct->aSchema, pAct->nSchema, pAct->azReindex, pAct->nReindex,
+      pAct->azRebuild, pAct->nRebuild, flags, pzErr);
+  mergePostActionsClear(pAct);
   if( rc!=SQLITE_OK ) return rc;
 
   rc = sqlite3VtabSync(db, db->pVcCommand);
@@ -1523,7 +1469,7 @@ static int mergeRefLeaveUncommitted(
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyHash empty;
-  int rc;
+  int confirmErr = 0, rc;
 
   memset(&empty, 0, sizeof(empty));
   if( bSetMergeState ){
@@ -1534,22 +1480,15 @@ static int mergeRefLeaveUncommitted(
     if( rc!=SQLITE_OK ) return mergeFailRestore(db, context, pSaved, rc);
   }
 
-  rc = doltliteRefreshAndConfirmHead(db, cs, pOurHead);
-  if( rc==SQLITE_OK ){
-    rc = doltliteConfirmWorkingSet(db, cs, pCleanWorkingSet);
-    if( rc!=SQLITE_OK ) chunkStoreUnlock(cs);
-  }
-  if( rc==SQLITE_BUSY ){
+  rc = mergeConfirmAndPersistWorkingSet(db, cs, pOurHead, pCleanWorkingSet,
+                                        pWorkingCat, &confirmErr);
+  if( confirmErr && rc==SQLITE_BUSY ){
     int restoreRc;
     doltliteCmdResultBranchBusyOrGone(context, db, "merge");
     restoreRc = doltliteRestoreTxnStateOnFailure(db, pSaved, rc);
     if( restoreRc!=rc ) sqlite3_result_error_code(context, restoreRc);
     return SQLITE_ERROR;
   }
-  if( rc!=SQLITE_OK ) return mergeFailRestore(db, context, pSaved, rc);
-  rc = db->autoCommit ? doltlitePersistWorkingSetWithHash(db, pWorkingCat)
-                      : doltliteSaveWorkingSet(db);
-  chunkStoreUnlock(cs);
   if( rc!=SQLITE_OK ) return mergeFailRestore(db, context, pSaved, rc);
   if( db->autoCommit ) rc = doltliteVcSealEnclosingTxn(db);
   doltliteTxnStateClear(pSaved);
@@ -1588,9 +1527,7 @@ static int mergeRefFoldVirtualBase(
   DoltliteCommit left, right, base;
   DoltliteTxnState saved;
   ProllyHash ancestor, merged;
-  SchemaMergeAction *aActions = 0;
-  char **azReindex = 0, **azRebuild = 0;
-  int nActions = 0, nReindex = 0, nRebuild = 0;
+  MergePostActions act = {0};
   int nConflicts = 0, bSaved = 0, bBegan = 0;
   int rc, restoreRc;
   VirtualBaseMerge vb;
@@ -1622,8 +1559,8 @@ static int mergeRefFoldVirtualBase(
     pPrevVb = doltliteSetVirtualBaseMerge(db, &vb);
     rc = doltliteMergeCatalogs(db, &base.catalogHash,
         &left.catalogHash, &right.catalogHash, &merged, &nConflicts, pzErr,
-        &aActions, &nActions, 0, 1, &azReindex, &nReindex,
-        &azRebuild, &nRebuild);
+        &act.aSchema, &act.nSchema, 0, 1, &act.azReindex, &act.nReindex,
+        &act.azRebuild, &act.nRebuild);
     doltliteSetVirtualBaseMerge(db, pPrevVb);
   }
   if( (rc==SQLITE_OK && nConflicts>0) || vb.bRefuse ){
@@ -1636,8 +1573,8 @@ static int mergeRefFoldVirtualBase(
   if( rc==SQLITE_OK ) rc = doltlitePrimeSchemaCache(db);
   if( rc==SQLITE_OK ){
     rc = doltliteApplyPostMergeCatalogActions(db, &base.catalogHash,
-        &right.catalogHash, &merged, aActions, nActions,
-        azReindex, nReindex, azRebuild, nRebuild, 0, pzErr);
+        &right.catalogHash, &merged, act.aSchema, act.nSchema,
+        act.azReindex, act.nReindex, act.azRebuild, act.nRebuild, 0, pzErr);
   }
   if( rc==SQLITE_OK ) rc = sqlite3VtabSync(db, db->pVcCommand);
   if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &merged);
@@ -1650,9 +1587,7 @@ static int mergeRefFoldVirtualBase(
   }
 done:
   doltliteVirtualBaseCellsFree(vb.pCheck);
-  freeSchemaMergeActions(aActions, nActions);
-  doltliteFreeStringArray(azReindex, nReindex);
-  doltliteFreeStringArray(azRebuild, nRebuild);
+  mergePostActionsClear(&act);
   if( bSaved ){
     restoreRc = doltliteRestoreTxnState(db, &saved);
     doltliteTxnStateClear(&saved);
@@ -1812,6 +1747,28 @@ int doltliteMergeRejectLifecycleArgs(
   return 0;
 }
 
+static int mergeVerifyCleanAgainstHead(
+  sqlite3 *db, const ProllyHash *pHead, const ProllyHash *pCat,
+  const ProllyHash *pTheirCat, ProllyHash *pIgnoredOut,
+  struct TableEntry **paLocal, int *pnLocal, char **pzErr
+){
+  ProllyHash base = *pCat;
+  int rc = mergeFindLocalTables(db, pHead, pCat, pTheirCat,
+                                paLocal, pnLocal, 1, pzErr);
+  if( rc==SQLITE_OK && pIgnoredOut ){
+    rc = mergeSplitWorkingCatalog(db, pHead, pHead, 0, &base, pIgnoredOut, pzErr);
+  }
+  if( rc==SQLITE_OK ){
+    rc = mergeCopyLocalTables(db, pHead, &base, *paLocal, *pnLocal, &base, pzErr);
+  }
+  if( rc==SQLITE_OK && prollyHashCompare(&base, pHead)!=0 ){
+    *pzErr = sqlite3_mprintf(
+        "uncommitted changes \xe2\x80\x94 commit or reset before merging");
+    rc = *pzErr ? SQLITE_ERROR : SQLITE_NOMEM;
+  }
+  return rc;
+}
+
 int doltliteMergeRef(
   sqlite3 *db, sqlite3_context *context, const char *zBranch,
   const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
@@ -1825,13 +1782,12 @@ int doltliteMergeRef(
   DoltliteTxnState savedState;
   ProllyHash *aBases = 0;
   DoltliteCommit ourCommit, theirCommit;
-  SchemaMergeAction *aSchemaActions = 0;
-  char **azReindex = 0, **azRebuildVtabs = 0;
+  MergePostActions postAct = {0};
   const char *zFail = 0;
   char *zOwnedErr = 0;
   int nLocal = 0, nMergeConflicts = 0, nBases = 0, dirty = 0, rc;
   int bHaveSaved = 0, bPeerBusy = 0, bRestoreOnFail = 0, isMerging = !squash;
-  int nSchemaActions = 0, nReindex = 0, nRebuildVtabs = 0, nViolations = 0;
+  int nViolations = 0;
   VirtualBaseMerge vb;
   void *pPrevVb;
 
@@ -1881,28 +1837,15 @@ int doltliteMergeRef(
   rc = doltliteHasUncommittedChanges(db, &dirty);
   if( rc!=SQLITE_OK ) return mergeRefAbortAfterWriteTxn(db, context, 0, rc);
   if( dirty ){
-    ProllyHash headCatHash, trackedHash, stagedHash;
+    ProllyHash headCatHash, stagedHash;
     DoltliteCommit source;
     memset(&source, 0, sizeof(source));
     rc = doltliteGetHeadCatalogHash(db, &headCatHash);
     if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &localCatHash);
     if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, &theirHead, &source);
     if( rc==SQLITE_OK ){
-      rc = mergeFindLocalTables(db, &headCatHash, &localCatHash,
-          &source.catalogHash, &aLocal, &nLocal, 1, &zOwnedErr);
-    }
-    if( rc==SQLITE_OK ){
-      rc = mergeSplitWorkingCatalog(db, &headCatHash, &headCatHash, 0,
-                                     &trackedHash, &ignoredCatHash, &zOwnedErr);
-    }
-    if( rc==SQLITE_OK ){
-      rc = mergeCopyLocalTables(db, &headCatHash, &trackedHash,
-                                aLocal, nLocal, &trackedHash, &zOwnedErr);
-    }
-    if( rc==SQLITE_OK && prollyHashCompare(&trackedHash,&headCatHash)!=0 ){
-      zOwnedErr = sqlite3_mprintf(
-          "uncommitted changes \xe2\x80\x94 commit or reset before merging");
-      rc = zOwnedErr ? SQLITE_ERROR : SQLITE_NOMEM;
+      rc = mergeVerifyCleanAgainstHead(db, &headCatHash, &localCatHash,
+          &source.catalogHash, &ignoredCatHash, &aLocal, &nLocal, &zOwnedErr);
     }
     if( rc==SQLITE_OK ){
       doltliteGetSessionStaged(db, &stagedHash);
@@ -1911,20 +1854,9 @@ int doltliteMergeRef(
        && prollyHashCompare(&stagedHash, &localCatHash)!=0 ){
         struct TableEntry *aStagedLocal = 0;
         int nStagedLocal = 0;
-        ProllyHash stagedCheckHash;
         const char *zStagedDiff = 0;
-        rc = mergeFindLocalTables(db, &headCatHash, &stagedHash,
-            &source.catalogHash, &aStagedLocal, &nStagedLocal, 1, &zOwnedErr);
-        if( rc==SQLITE_OK ){
-          rc = mergeCopyLocalTables(db, &headCatHash, &stagedHash,
-              aStagedLocal, nStagedLocal, &stagedCheckHash, &zOwnedErr);
-        }
-        if( rc==SQLITE_OK
-         && prollyHashCompare(&stagedCheckHash, &headCatHash)!=0 ){
-          zOwnedErr = sqlite3_mprintf(
-              "uncommitted changes \xe2\x80\x94 commit or reset before merging");
-          rc = zOwnedErr ? SQLITE_ERROR : SQLITE_NOMEM;
-        }
+        rc = mergeVerifyCleanAgainstHead(db, &headCatHash, &stagedHash,
+            &source.catalogHash, 0, &aStagedLocal, &nStagedLocal, &zOwnedErr);
         if( rc==SQLITE_OK && nStagedLocal>0 ){
           rc = mergeStagedDiffersFromWorking(db, &stagedHash, &localCatHash,
               aStagedLocal, nStagedLocal, &zStagedDiff);
@@ -2002,9 +1934,9 @@ int doltliteMergeRef(
   pPrevVb = doltliteSetVirtualBaseMerge(db, &vb);
   rc = doltliteMergeCatalogs(db, &ancCatHash, &ourCatHash, &theirCatHash,
                               &mergedCatHash, &nMergeConflicts, &zOwnedErr,
-                              &aSchemaActions, &nSchemaActions, 0, 1,
-                              &azReindex, &nReindex,
-                              &azRebuildVtabs, &nRebuildVtabs);
+                              &postAct.aSchema, &postAct.nSchema, 0, 1,
+                              &postAct.azReindex, &postAct.nReindex,
+                              &postAct.azRebuild, &postAct.nRebuild);
   doltliteSetVirtualBaseMerge(db, pPrevVb);
   doltliteVirtualBaseCellsFree(vb.pCheck);
   vb.pCheck = 0;
@@ -2056,10 +1988,8 @@ int doltliteMergeRef(
 
   rc = mergeRefInstallMergedCatalog(db, &ancCatHash, &theirCatHash,
                                     &mergedCatHash, &ignoredCatHash,
-                                    &workingCatHash, aLocal, nLocal, nMergeConflicts,
-                                    &aSchemaActions, &nSchemaActions,
-                                    &azReindex, &nReindex,
-                                    &azRebuildVtabs, &nRebuildVtabs, &zOwnedErr);
+                                    &workingCatHash, aLocal, nLocal,
+                                    nMergeConflicts, &postAct, &zOwnedErr);
   if( rc!=SQLITE_OK ){
     bRestoreOnFail = 1;
     goto merge_fail;
@@ -2129,9 +2059,7 @@ int doltliteMergeRef(
 merge_fail:
   doltliteVirtualBaseCellsFree(vb.pCheck);
   doltliteFreeCatalog(aLocal, nLocal);
-  freeSchemaMergeActions(aSchemaActions, nSchemaActions);
-  doltliteFreeStringArray(azReindex, nReindex);
-  doltliteFreeStringArray(azRebuildVtabs, nRebuildVtabs);
+  mergePostActionsClear(&postAct);
   doltliteCommitClear(&ourCommit);
   doltliteCommitClear(&theirCommit);
   if( bHaveSaved ){
@@ -2202,9 +2130,9 @@ static void doltliteMergeFunc(
 
   if( isAbort ){
     ProllyHash mergeHead;
-    if( zBranch || zMessage || zAuthor || noFastForward || fastForwardOnly
-     || noCommit || commit || noEdit || squash || skipVerification ){
-      zErr = "--abort does not take other arguments";
+    if( doltliteMergeRejectLifecycleArgs(context, 1, 0,
+          zBranch || zMessage || zAuthor || noFastForward || fastForwardOnly
+          || noCommit || commit || noEdit || squash || skipVerification, 0) ){
       goto merge_func_done;
     }
     doltliteGetSessionMergeState(db, &isMerging, &mergeHead, 0);
