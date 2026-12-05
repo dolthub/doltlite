@@ -886,6 +886,100 @@ fail_early:
   return rc;
 }
 
+/* Load a commit, its first parent, and the current session HEAD, then
+** replay the commit onto HEAD via applyMergedCatalogAndCommitNoSeal.
+** When bInteractive is set, reject merge commits (parentCount!=1) with an
+** error message in *pzErr and short-circuit empty commits when !keepEmpty.
+** Otherwise require parentCount>0 and capture the commit message summary in
+** *pzFailedMsg when requested. If pReplayOut/pHeadOut are non-NULL and the
+** apply produces a clean commit, ownership of replayC/headC transfers to them.
+** Returns SQLITE_DONE when the commit was skipped as empty. */
+static int rebaseLoadAndApplyCommit(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const ProllyHash *pCommitHash,
+  const char *zMsgOverride,
+  int keepEmpty,
+  int bInteractive,
+  int *pnConflicts,
+  int *pnViolations,
+  char **pzErr,
+  char **pzFailedMsg,
+  DoltliteCommit *pReplayOut,
+  DoltliteCommit *pHeadOut
+){
+  DoltliteCommit replayC, parentC, headC;
+  ProllyHash curHead;
+  const char *zMsg;
+  char hexBuf[PROLLY_HASH_SIZE*2+1];
+  int nParents;
+  int rc;
+
+  *pnConflicts = 0;
+  *pnViolations = 0;
+  memset(&replayC, 0, sizeof(replayC));
+  memset(&parentC, 0, sizeof(parentC));
+  memset(&headC, 0, sizeof(headC));
+
+  rc = doltliteLoadCommit(db, pCommitHash, &replayC);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( pzFailedMsg ){
+    sqlite3_free(*pzFailedMsg);
+    *pzFailedMsg = sqlite3_mprintf("%.200s",
+        replayC.zMessage ? replayC.zMessage : "");
+  }
+
+  nParents = doltliteCommitParentCount(&replayC);
+  if( bInteractive ? (nParents!=1) : (nParents==0) ){
+    if( bInteractive && pzErr ){
+      *pzErr = sqlite3_mprintf(
+          nParents==0
+            ? "cannot rebase the initial commit"
+            : "rebasing a merge commit is not supported");
+    }
+    rc = SQLITE_ERROR;
+    goto done;
+  }
+
+  rc = doltliteLoadFirstParentCommit(db, &replayC, &parentC);
+  if( rc!=SQLITE_OK ) goto done;
+
+  if( bInteractive && !keepEmpty
+   && prollyHashCompare(&parentC.catalogHash, &replayC.catalogHash)==0 ){
+    rc = SQLITE_DONE;
+    goto done;
+  }
+
+  doltliteGetSessionHead(db, &curHead);
+  rc = doltliteLoadCommit(db, &curHead, &headC);
+  if( rc!=SQLITE_OK ) goto done;
+
+  zMsg = (zMsgOverride && zMsgOverride[0]) ? zMsgOverride : replayC.zMessage;
+  rc = applyMergedCatalogAndCommitNoSeal(db, context,
+      &parentC.catalogHash, &headC.catalogHash, &replayC.catalogHash,
+      &curHead, 0, zMsg ? zMsg : "",
+      0, 0, 0, keepEmpty ? 0 : 1, pCommitHash,
+      pnConflicts, pnViolations, pzErr, hexBuf);
+
+  if( rc==SQLITE_OK && *pnConflicts==0 && *pnViolations==0 ){
+    if( pReplayOut ){
+      *pReplayOut = replayC;
+      memset(&replayC, 0, sizeof(replayC));
+    }
+    if( pHeadOut ){
+      *pHeadOut = headC;
+      memset(&headC, 0, sizeof(headC));
+    }
+  }
+
+done:
+  doltliteCommitClear(&replayC);
+  doltliteCommitClear(&parentC);
+  doltliteCommitClear(&headC);
+  return rc;
+}
+
 static int doltliteRebaseLinearReplay(
   sqlite3 *db,
   sqlite3_context *context,
@@ -944,55 +1038,12 @@ static int doltliteRebaseLinearReplay(
   if( rc!=SQLITE_OK ) goto rollback;
 
   for(i=0; i<setup.nReplay; i++){
-    DoltliteCommit replayCommit, parentCommit, curHeadCommit;
-    ProllyHash stepHead;
     int nConflicts = 0;
     int nViolations = 0;
-    char hexBuf[PROLLY_HASH_SIZE*2+1];
 
-    memset(&replayCommit, 0, sizeof(replayCommit));
-    memset(&parentCommit, 0, sizeof(parentCommit));
-    memset(&curHeadCommit, 0, sizeof(curHeadCommit));
-
-    rc = doltliteLoadCommit(db, &setup.aReplay[i], &replayCommit);
-    if( rc!=SQLITE_OK ) goto rollback;
-
-    sqlite3_free(zFailedMsg);
-    zFailedMsg = sqlite3_mprintf("%.200s",
-        replayCommit.zMessage ? replayCommit.zMessage : "");
-
-    if( doltliteCommitParentCount(&replayCommit)==0 ){
-      doltliteCommitClear(&replayCommit);
-      rc = SQLITE_ERROR;
-      goto rollback;
-    }
-    rc = doltliteLoadFirstParentCommit(db, &replayCommit, &parentCommit);
-    if( rc!=SQLITE_OK ){
-      doltliteCommitClear(&replayCommit);
-      goto rollback;
-    }
-
-    doltliteGetSessionHead(db, &stepHead);
-    rc = doltliteLoadCommit(db, &stepHead, &curHeadCommit);
-    if( rc!=SQLITE_OK ){
-      doltliteCommitClear(&replayCommit);
-      doltliteCommitClear(&parentCommit);
-      goto rollback;
-    }
-
-    rc = applyMergedCatalogAndCommitNoSeal(db, context,
-        &parentCommit.catalogHash,
-        &curHeadCommit.catalogHash,
-        &replayCommit.catalogHash,
-        &stepHead, 0,
-        replayCommit.zMessage ? replayCommit.zMessage : "",
-        0, 0, 0, keepEmpty ? 0 : 1, &setup.aReplay[i],
-        &nConflicts, &nViolations, &zApplyErr, hexBuf);
-
-    doltliteCommitClear(&replayCommit);
-    doltliteCommitClear(&parentCommit);
-    doltliteCommitClear(&curHeadCommit);
-
+    rc = rebaseLoadAndApplyCommit(db, context, &setup.aReplay[i], 0,
+        keepEmpty, 0, &nConflicts, &nViolations, &zApplyErr, &zFailedMsg,
+        0, 0);
     if( rc==SQLITE_DONE ){
       sqlite3_free(zApplyErr);
       zApplyErr = 0;
@@ -1736,10 +1787,8 @@ static int rebaseReplayStep(
   int *pnViolations,
   char **pzErr
 ){
-  DoltliteCommit replayC, parentC, headC;
-  ProllyHash curHead;
-  const char *zMsg;
-  char hexBuf[PROLLY_HASH_SIZE*2+1];
+  DoltliteCommit replayC, headC;
+  const char *zMsgOverride = 0;
   int bAmend;
   int rc;
 
@@ -1749,47 +1798,16 @@ static int rebaseReplayStep(
   bAmend = allowAmend
         && (strcmp(pRow->zAction, "squash")==0
          || strcmp(pRow->zAction, "fixup")==0);
-  memset(&replayC, 0, sizeof(replayC));
-  memset(&parentC, 0, sizeof(parentC));
-  memset(&headC, 0, sizeof(headC));
-  rc = doltliteLoadCommit(db, &pRow->commitHash, &replayC);
-  if( rc!=SQLITE_OK ) return rc;
-  if( doltliteCommitParentCount(&replayC)!=1 ){
-    if( pzErr ){
-      *pzErr = sqlite3_mprintf(
-          doltliteCommitParentCount(&replayC)==0
-            ? "cannot rebase the initial commit"
-            : "rebasing a merge commit is not supported");
-    }
-    rc = SQLITE_ERROR;
-    goto step_done;
-  }
-  rc = doltliteLoadFirstParentCommit(db, &replayC, &parentC);
-  if( rc!=SQLITE_OK ) goto step_done;
-  if( !keepEmpty
-   && prollyHashCompare(&parentC.catalogHash, &replayC.catalogHash)==0 ){
-    rc = SQLITE_OK;
-    goto step_done;
-  }
-  doltliteGetSessionHead(db, &curHead);
-  rc = doltliteLoadCommit(db, &curHead, &headC);
-  if( rc!=SQLITE_OK ) goto step_done;
-
-  zMsg = replayC.zMessage;
   if( strcmp(pRow->zAction, "reword")==0 && pRow->zCommitMessage[0] ){
-    zMsg = pRow->zCommitMessage;
+    zMsgOverride = pRow->zCommitMessage;
   }
-  rc = applyMergedCatalogAndCommitNoSeal(db, context,
-      &parentC.catalogHash, &headC.catalogHash, &replayC.catalogHash,
-      &curHead, 0, zMsg ? zMsg : "",
-      0, 0, 0, keepEmpty ? 0 : 1, &pRow->commitHash,
-      pnConflicts, pnViolations, pzErr, hexBuf);
-  if( rc==SQLITE_DONE ){
-    rc = SQLITE_OK;
-    goto step_done;
-  }
-  if( rc!=SQLITE_OK || *pnConflicts>0 || *pnViolations>0 ) goto step_done;
-  if( bAmend ){
+  memset(&replayC, 0, sizeof(replayC));
+  memset(&headC, 0, sizeof(headC));
+  rc = rebaseLoadAndApplyCommit(db, context, &pRow->commitHash,
+      zMsgOverride, keepEmpty, 1, pnConflicts, pnViolations, pzErr, 0,
+      bAmend ? &replayC : 0, bAmend ? &headC : 0);
+  if( rc==SQLITE_DONE ) return SQLITE_OK;
+  if( rc==SQLITE_OK && *pnConflicts==0 && *pnViolations==0 && bAmend ){
     ProllyHash stepHead, stepCat;
     doltliteGetSessionHead(db, &stepHead);
     rc = doltliteFlushCatalogToHash(db, &stepCat);
@@ -1799,10 +1817,7 @@ static int rebaseReplayStep(
             ? (replayC.zMessage ? replayC.zMessage : "") : 0);
     }
   }
-
-step_done:
   doltliteCommitClear(&replayC);
-  doltliteCommitClear(&parentC);
   doltliteCommitClear(&headC);
   return rc;
 }
@@ -3160,14 +3175,98 @@ static void doltliteRebasePausedAbort(
   }
 }
 
+/* Copy the active session's rebase identity (orig, return, working branch
+** names and optional pre-rebase hashes) before replay/claim can clear the
+** session strings, and reject an orig branch that is ATTACHed. Reports the
+** SQL error on context and returns non-OK on failure. */
+static int rebaseCopySessionContext(
+  sqlite3_context *context,
+  sqlite3 *db,
+  int bRequireActive,
+  ProllyHash *pPreRebaseCat,
+  ProllyHash *pExpectedOrigHead,
+  char **pzOrig,
+  char **pzReturn,
+  char **pzWorking
+){
+  u8 isRebasing = 0;
+  const char *zOrigConst = 0;
+  const char *zReturnConst = 0;
+  char *zOrig = 0;
+  char *zReturn = 0;
+  char *zWorking = 0;
+
+  *pzOrig = 0;
+  *pzReturn = 0;
+  *pzWorking = 0;
+  doltliteGetSessionRebaseState(db, bRequireActive ? &isRebasing : 0,
+                                pPreRebaseCat, pExpectedOrigHead,
+                                &zOrigConst, &zReturnConst);
+  if( (bRequireActive && !isRebasing)
+   || !zOrigConst || (!bRequireActive && !zOrigConst[0])
+   || !zReturnConst || (!bRequireActive && !zReturnConst[0]) ){
+    sqlite3_result_error(context, "no rebase in progress", -1);
+    return SQLITE_ERROR;
+  }
+  zOrig = sqlite3_mprintf("%s", zOrigConst);
+  zReturn = sqlite3_mprintf("%s", zReturnConst);
+  zWorking = rebaseBuildWorkingBranchName(zOrigConst);
+  if( !zOrig || !zReturn || !zWorking ){
+    sqlite3_free(zOrig);
+    sqlite3_free(zReturn);
+    sqlite3_free(zWorking);
+    sqlite3_result_error_nomem(context);
+    return SQLITE_NOMEM;
+  }
+  if( rebaseRejectAttachedBranch(context, db, zOrig) ){
+    sqlite3_free(zOrig);
+    sqlite3_free(zReturn);
+    sqlite3_free(zWorking);
+    return SQLITE_ERROR;
+  }
+  *pzOrig = zOrig;
+  *pzReturn = zReturn;
+  *pzWorking = zWorking;
+  return SQLITE_OK;
+}
+
+static void rebaseReportAbortOutcome(
+  sqlite3_context *context,
+  sqlite3 *db,
+  int recoveryRc,
+  int rc,
+  int bConflict,
+  const char *zDetail
+){
+  if( recoveryRc!=SQLITE_OK ){
+    rebaseResultRecoveryFailure(context, recoveryRc);
+    return;
+  }
+  doltliteCommandKeepEffects(db);
+  if( bConflict ){
+    doltliteVcResultErrorCode(context, db,
+        "data conflicts from rebase — rebase has been aborted", rc);
+  }else if( zDetail ){
+    char *zMsg = sqlite3_mprintf(
+        "rebase failed — %s — branch restored to pre-rebase state", zDetail);
+    if( zMsg ){
+      doltliteVcResultErrorCode(context, db, zMsg, rc);
+      sqlite3_free(zMsg);
+    }else{
+      sqlite3_result_error_nomem(context);
+    }
+  }else{
+    doltliteVcResultErrorCode(context, db,
+        "rebase failed — branch restored to pre-rebase state", rc);
+  }
+}
+
 static void doltliteRebasePausedContinue(
   sqlite3_context *context,
   sqlite3 *db
 ){
-  const char *zOrigConst = 0;
-  const char *zReturnConst = 0;
-  char zPauseOrig[WS_REBASE_BRANCH_LEN];
-  char zPauseReturn[WS_REBASE_BRANCH_LEN];
+  char *zPauseOrig = 0;
+  char *zPauseReturn = 0;
   char *zWorking = 0;
   RebasePlanRow *aPlan = 0;
   int nPlan = 0;
@@ -3183,25 +3282,10 @@ static void doltliteRebasePausedContinue(
 
   memset(&pauseCat, 0, sizeof(pauseCat));
   memset(&pauseHead, 0, sizeof(pauseHead));
-  zPauseOrig[0] = 0;
-  zPauseReturn[0] = 0;
-  /* Copy the rebase identity before replay. A later commit can free the
-  ** session strings while this transaction still owns the pause. */
-  doltliteGetSessionRebaseState(db, 0, &pauseCat, &pauseHead,
-                                &zOrigConst, &zReturnConst);
-  if( !zOrigConst || !zOrigConst[0]
-   || !zReturnConst || !zReturnConst[0] ){
-    sqlite3_result_error(context, "no rebase in progress", -1);
-    return;
+  if( rebaseCopySessionContext(context, db, 0, &pauseCat, &pauseHead,
+                               &zPauseOrig, &zPauseReturn, &zWorking)!=SQLITE_OK ){
+    goto done;
   }
-  sqlite3_snprintf(sizeof(zPauseOrig), zPauseOrig, "%s", zOrigConst);
-  sqlite3_snprintf(sizeof(zPauseReturn), zPauseReturn, "%s", zReturnConst);
-  zWorking = rebaseBuildWorkingBranchName(zPauseOrig);
-  if( !zWorking ){
-    sqlite3_result_error_nomem(context);
-    return;
-  }
-  if( rebaseRejectAttachedBranch(context, db, zPauseOrig) ) goto done;
 
   rc = rebaseCheckContinueCleanAndLoadPlan(
       db, context, 1, 1, zWorking, 0, 0, &aPlan, &nPlan, 0);
@@ -3257,25 +3341,13 @@ static void doltliteRebasePausedContinue(
   goto done;
 
 abort_paused:
-  {
-    int arc = rebaseAbortPausedSession(db);
-    if( arc!=SQLITE_OK ){
-      rebaseResultRecoveryFailure(context, arc);
-    }else{
-      doltliteCommandKeepEffects(db);
-      if( bConflict ){
-        doltliteVcResultErrorCode(context, db,
-            "data conflicts from rebase — rebase has been aborted",
-            SQLITE_CONSTRAINT);
-      }else{
-        doltliteVcResultErrorCode(context, db,
-            "rebase failed — branch restored to pre-rebase state", rc);
-      }
-    }
-  }
+  rebaseReportAbortOutcome(context, db, rebaseAbortPausedSession(db),
+                           bConflict ? SQLITE_CONSTRAINT : rc, bConflict, 0);
 
 done:
   rebaseFreePlan(aPlan, nPlan);
+  sqlite3_free(zPauseOrig);
+  sqlite3_free(zPauseReturn);
   sqlite3_free(zWorking);
 }
 
@@ -3338,9 +3410,6 @@ static void doltliteRebaseInteractiveAbort(
   sqlite3_context *context,
   sqlite3 *db
 ){
-  u8 isRebasing = 0;
-  const char *zOrigBranchConst = 0;
-  const char *zReturnBranchConst = 0;
   char *zReturnBranch = 0;
   char *zOrigBranch = 0;
   char *zWorking = 0;
@@ -3370,20 +3439,10 @@ static void doltliteRebaseInteractiveAbort(
     sqlite3_result_error_code(context, rc);
     return;
   }
-  doltliteGetSessionRebaseState(db, &isRebasing, 0, 0,
-                                &zOrigBranchConst, &zReturnBranchConst);
-  if( !isRebasing || !zOrigBranchConst || !zReturnBranchConst ){
-    sqlite3_result_error(context, "no rebase in progress", -1);
-    return;
-  }
-  zOrigBranch = sqlite3_mprintf("%s", zOrigBranchConst);
-  zReturnBranch = sqlite3_mprintf("%s", zReturnBranchConst);
-  zWorking = rebaseBuildWorkingBranchName(zOrigBranchConst);
-  if( !zReturnBranch || !zWorking || !zOrigBranch ){
-    sqlite3_result_error_code(context, SQLITE_NOMEM);
+  if( rebaseCopySessionContext(context, db, 1, 0, 0,
+                               &zOrigBranch, &zReturnBranch, &zWorking)!=SQLITE_OK ){
     goto done;
   }
-  if( rebaseRejectAttachedBranch(context, db, zOrigBranch) ) goto done;
 
   /* Names before claim clears session rebase state. */
   rc = rebaseClaimActiveEnd(db, zWorking);
@@ -3391,21 +3450,13 @@ static void doltliteRebaseInteractiveAbort(
     sqlite3_result_error(context, "no rebase in progress", -1);
     goto done;
   }
-  if( rc!=SQLITE_OK ){
-    /* Only claim returns DONE when a durable read showed isRebasing clear.
-    ** Any other error is recovery failure. */
-    rebaseResultRecoveryFailure(context, rc);
-    goto done;
+  /* Only claim returns DONE when a durable read showed isRebasing clear.
+  ** Any other error is recovery failure. */
+  if( rc==SQLITE_OK ) rc = rebaseDropPlan(db);
+  if( rc==SQLITE_OK ){
+    rc = rebaseFinishAbortCleanup(
+        db, zOrigBranch, zReturnBranch, zWorking, &origMissing);
   }
-
-  rc = rebaseDropPlan(db);
-  if( rc!=SQLITE_OK ){
-    rebaseResultRecoveryFailure(context, rc);
-    goto done;
-  }
-
-  rc = rebaseFinishAbortCleanup(
-      db, zOrigBranch, zReturnBranch, zWorking, &origMissing);
   if( rc!=SQLITE_OK ){
     rebaseResultRecoveryFailure(context, rc);
     goto done;
@@ -3453,9 +3504,6 @@ static void doltliteRebaseInteractiveContinue(
   sqlite3 *db
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  u8 isRebasing = 0;
-  const char *zOrigBranchConst = 0;
-  const char *zReturnBranchConst = 0;
   char *zReturnBranch = 0;
   char *zOrigBranch = 0;
   char *zWorking = 0;
@@ -3513,27 +3561,18 @@ static void doltliteRebaseInteractiveContinue(
     sqlite3_result_error_code(context, rc);
     goto abort_err_silent;
   }
-  doltliteGetSessionRebaseState(db, &isRebasing, &preRebaseCat, &expectedOrigHead,
-                                &zOrigBranchConst, &zReturnBranchConst);
-  if( !isRebasing || !zOrigBranchConst || !zReturnBranchConst ){
-    sqlite3_result_error(context, "no rebase in progress", -1);
-    goto abort_err_silent;
-  }
   if( rebaseSessionIsPaused(db) ){
     sqlite3_free(zPrevBranch);
     doltliteRebasePausedContinue(context, db);
     return;
   }
+  if( rebaseCopySessionContext(context, db, 1, &preRebaseCat, &expectedOrigHead,
+                               &zOrigBranch, &zReturnBranch, &zWorking)!=SQLITE_OK ){
+    goto abort_err_silent;
+  }
   keepEmpty = (doltliteGetSessionRebaseFlags(db) & WS_REBASE_FLAG_EMPTY_KEEP)!=0;
   wasEdit = (doltliteGetSessionRebaseFlags(db) & WS_REBASE_FLAG_EDIT)!=0;
   if( wasEdit ) doltliteGetSessionRebaseEditCommit(db, &savedEditCommit);
-  zOrigBranch = sqlite3_mprintf("%s", zOrigBranchConst);
-  zReturnBranch = sqlite3_mprintf("%s", zReturnBranchConst);
-  zWorking = rebaseBuildWorkingBranchName(zOrigBranchConst);
-  if( !zReturnBranch || !zWorking || !zOrigBranch ){ rc = SQLITE_NOMEM; goto abort_err; }
-  if( rebaseRejectAttachedBranch(context, db, zOrigBranch) ){
-    goto abort_err_silent;
-  }
 
   rc = rebaseCheckContinueCleanAndLoadPlan(
       db, context, 0, wasEdit, zWorking, zPrevBranch, wasEdit,
@@ -3666,13 +3705,7 @@ abort_err_conflict:
    && doltliteVcTxnMode(db)==DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE ){
     (void)sqlite3_exec(db, "COMMIT", 0, 0, 0);
   }
-  if( recoveryRc!=SQLITE_OK ){
-    rebaseResultRecoveryFailure(context, recoveryRc);
-  }else{
-    doltliteCommandKeepEffects(db);
-    doltliteVcResultErrorCode(context, db,
-      "data conflicts from rebase — rebase has been aborted", rc);
-  }
+  rebaseReportAbortOutcome(context, db, recoveryRc, rc, 1, 0);
   goto abort_err_silent;
 
 abort_err_cas:
@@ -3722,24 +3755,7 @@ abort_err:
     rc2 = rebaseRestoreReturnBranchWorkingState(db, zReturnBranch);
     rebaseKeepFirstError(&recoveryRc, rc2);
   }
-  if( recoveryRc!=SQLITE_OK ){
-    rebaseResultRecoveryFailure(context, recoveryRc);
-    goto abort_err_silent;
-  }
-  doltliteCommandKeepEffects(db);
-  if( zReplayErr ){
-    char *zMsg = sqlite3_mprintf(
-      "rebase failed — %s — branch restored to pre-rebase state", zReplayErr);
-    if( zMsg ){
-      doltliteVcResultErrorCode(context, db, zMsg, rc);
-      sqlite3_free(zMsg);
-    }else{
-      sqlite3_result_error_nomem(context);
-    }
-  }else{
-    doltliteVcResultErrorCode(context, db,
-      "rebase failed — branch restored to pre-rebase state", rc);
-  }
+  rebaseReportAbortOutcome(context, db, recoveryRc, rc, 0, zReplayErr);
 
 abort_err_silent:
   sqlite3_free(zPrevBranch);

@@ -243,19 +243,16 @@ static int patchBuildTables(
   PatchTable *aOut = 0;
   u8 *aFromUsed = 0;
   u8 *aFromVtabUsed = 0;
-  int nOut = 0;
-  int i;
+  int nOut = 0, nOutAlloc = 0;
+  int i, rc = SQLITE_OK;
   if( nFromTable>0 ){
     aFromUsed = sqlite3_malloc64((sqlite3_uint64)nFromTable);
-    if( !aFromUsed ) return SQLITE_NOMEM;
+    if( !aFromUsed ){ rc = SQLITE_NOMEM; goto fail; }
     memset(aFromUsed,0,(size_t)nFromTable);
   }
   if( nFromSchema>0 ){
     aFromVtabUsed = sqlite3_malloc64((sqlite3_uint64)nFromSchema);
-    if( !aFromVtabUsed ){
-      sqlite3_free(aFromUsed);
-      return SQLITE_NOMEM;
-    }
+    if( !aFromVtabUsed ){ rc = SQLITE_NOMEM; goto fail; }
     memset(aFromVtabUsed,0,(size_t)nFromSchema);
   }
   for(i=0; i<nToTable; i++){
@@ -294,17 +291,8 @@ static int patchBuildTables(
         }
       }
     }
-    {
-      PatchTable *aNew = sqlite3_realloc64(
-          aOut,(sqlite3_uint64)(nOut+1)*sizeof(PatchTable));
-      if( !aNew ){
-        sqlite3_free(aFromVtabUsed);
-        sqlite3_free(aFromUsed);
-        sqlite3_free(aOut);
-        return SQLITE_NOMEM;
-      }
-      aOut = aNew;
-    }
+    rc = DOLTLITE_GROW_ARRAY(&aOut, &nOutAlloc, nOut+1, 16);
+    if( rc!=SQLITE_OK ) goto fail;
     memset(&aOut[nOut], 0, sizeof(PatchTable));
     aOut[nOut].pToTable = pTo;
     aOut[nOut].pToSchema = pToSchema;
@@ -320,20 +308,13 @@ static int patchBuildTables(
   }
   for(i=0; i<nFromTable; i++){
     struct TableEntry *pFrom = &aFromTable[i];
-    PatchTable *aNew;
     if( aFromUsed[i] || pFrom->iTable<=1 || !pFrom->zName ) continue;
     if( doltliteFindShadowOwner(db, aFromSchema, nFromSchema, pFrom->zName) ){
       continue;
     }
     if( !patchFindTableSchema(aFromSchema, nFromSchema, pFrom->zName) ) continue;
-    aNew = sqlite3_realloc64(aOut, (sqlite3_uint64)(nOut+1)*sizeof(PatchTable));
-    if( !aNew ){
-      sqlite3_free(aFromVtabUsed);
-      sqlite3_free(aFromUsed);
-      sqlite3_free(aOut);
-      return SQLITE_NOMEM;
-    }
-    aOut = aNew;
+    rc = DOLTLITE_GROW_ARRAY(&aOut, &nOutAlloc, nOut+1, 16);
+    if( rc!=SQLITE_OK ) goto fail;
     memset(&aOut[nOut], 0, sizeof(PatchTable));
     aOut[nOut].pFromTable = pFrom;
     aOut[nOut].pFromSchema = patchFindTableSchema(aFromSchema, nFromSchema,
@@ -347,7 +328,6 @@ static int patchBuildTables(
   for(i=0; i<nToSchema; i++){
     SchemaEntry *pToVtab = &aToSchema[i];
     SchemaEntry *pFromVtab = 0;
-    PatchTable *aNew;
     int j, jFrom = -1;
     if( !doltliteSchemaEntryIsVtab(pToVtab) ) continue;
     for(j=0; j<nFromSchema; j++){
@@ -360,14 +340,8 @@ static int patchBuildTables(
         break;
       }
     }
-    aNew = sqlite3_realloc64(aOut, (sqlite3_uint64)(nOut+1)*sizeof(PatchTable));
-    if( !aNew ){
-      sqlite3_free(aFromVtabUsed);
-      sqlite3_free(aFromUsed);
-      sqlite3_free(aOut);
-      return SQLITE_NOMEM;
-    }
-    aOut = aNew;
+    rc = DOLTLITE_GROW_ARRAY(&aOut, &nOutAlloc, nOut+1, 16);
+    if( rc!=SQLITE_OK ) goto fail;
     memset(&aOut[nOut], 0, sizeof(PatchTable));
     aOut[nOut].isVirtual = 1;
     aOut[nOut].pToSchema = pToVtab;
@@ -385,16 +359,9 @@ static int patchBuildTables(
   }
   for(i=0; i<nFromSchema; i++){
     SchemaEntry *pFromVtab = &aFromSchema[i];
-    PatchTable *aNew;
     if( aFromVtabUsed[i] || !doltliteSchemaEntryIsVtab(pFromVtab) ) continue;
-    aNew = sqlite3_realloc64(aOut, (sqlite3_uint64)(nOut+1)*sizeof(PatchTable));
-    if( !aNew ){
-      sqlite3_free(aFromVtabUsed);
-      sqlite3_free(aFromUsed);
-      sqlite3_free(aOut);
-      return SQLITE_NOMEM;
-    }
-    aOut = aNew;
+    rc = DOLTLITE_GROW_ARRAY(&aOut, &nOutAlloc, nOut+1, 16);
+    if( rc!=SQLITE_OK ) goto fail;
     memset(&aOut[nOut], 0, sizeof(PatchTable));
     aOut[nOut].isVirtual = 1;
     aOut[nOut].pFromSchema = pFromVtab;
@@ -407,6 +374,11 @@ static int patchBuildTables(
   *ppTable = aOut;
   *pnTable = nOut;
   return SQLITE_OK;
+fail:
+  sqlite3_free(aFromVtabUsed);
+  sqlite3_free(aFromUsed);
+  sqlite3_free(aOut);
+  return rc;
 }
 
 typedef struct PatchFkEdge PatchFkEdge;
@@ -442,24 +414,13 @@ static int patchTableHasInlineUnique(const Table *pTab){
   return 0;
 }
 
-static int patchFindTableByFromName(const PatchTable *aTable, int nTable,
-                                    const char *zName){
+static int patchFindTableByName(const PatchTable *aTable, int nTable,
+                                const char *zName, int bToName){
   int i;
   if( !zName ) return -1;
   for(i=0; i<nTable; i++){
-    if( aTable[i].zFromName && sqlite3_stricmp(aTable[i].zFromName, zName)==0 ){
-      return i;
-    }
-  }
-  return -1;
-}
-
-static int patchFindTableByToName(const PatchTable *aTable, int nTable,
-                                  const char *zName){
-  int i;
-  if( !zName ) return -1;
-  for(i=0; i<nTable; i++){
-    if( aTable[i].zToName && sqlite3_stricmp(aTable[i].zToName, zName)==0 ){
+    const char *zCand = bToName ? aTable[i].zToName : aTable[i].zFromName;
+    if( zCand && sqlite3_stricmp(zCand, zName)==0 ){
       return i;
     }
   }
@@ -483,6 +444,29 @@ static int patchAddFkEdge(
   (*pnEdge)++;
   return SQLITE_OK;
 }
+
+#ifndef SQLITE_OMIT_FOREIGN_KEY
+static int patchCollectFkEdges(
+  PatchTable *aTable, int nTable, int iChild,
+  Table *pTab, int bToName,
+  PatchFkEdge **ppEdge, int *pnEdge, int *pnAlloc
+){
+  FKey *pFk;
+  int rc = SQLITE_OK;
+  if( !pTab || !IsOrdinaryTable(pTab) ) return SQLITE_OK;
+  for(pFk = pTab->u.tab.pFKey; pFk && rc==SQLITE_OK; pFk = pFk->pNextFrom){
+    int iParent = patchFindTableByName(aTable, nTable, pFk->zTo, bToName);
+    if( iParent>=0 ){
+      aTable[iParent].isFkParent = 1;
+      if( iParent!=iChild ){
+        aTable[iChild].isFkChild = 1;
+        rc = patchAddFkEdge(ppEdge, pnEdge, pnAlloc, iParent, iChild);
+      }
+    }
+  }
+  return rc;
+}
+#endif
 
 /* Precompute UNIQUE-constraint presence, contentless shadow vtab flag, and
 ** FK relationships across tables, then topologically sort aTable[] into
@@ -573,31 +557,11 @@ static int patchOrderTables(
       }
     }
 #ifndef SQLITE_OMIT_FOREIGN_KEY
-    if( pFromTab && IsOrdinaryTable(pFromTab) ){
-      FKey *pFk;
-      for(pFk = pFromTab->u.tab.pFKey; pFk && rc==SQLITE_OK; pFk = pFk->pNextFrom){
-        int iParent = patchFindTableByFromName(aTable, nTable, pFk->zTo);
-        if( iParent>=0 ){
-          aTable[iParent].isFkParent = 1;
-          if( iParent!=i ){
-            aTable[i].isFkChild = 1;
-            rc = patchAddFkEdge(&aEdge, &nEdge, &nEdgeAlloc, iParent, i);
-          }
-        }
-      }
-    }
-    if( pToTab && IsOrdinaryTable(pToTab) ){
-      FKey *pFk;
-      for(pFk = pToTab->u.tab.pFKey; pFk && rc==SQLITE_OK; pFk = pFk->pNextFrom){
-        int iParent = patchFindTableByToName(aTable, nTable, pFk->zTo);
-        if( iParent>=0 ){
-          aTable[iParent].isFkParent = 1;
-          if( iParent!=i ){
-            aTable[i].isFkChild = 1;
-            rc = patchAddFkEdge(&aEdge, &nEdge, &nEdgeAlloc, iParent, i);
-          }
-        }
-      }
+    rc = patchCollectFkEdges(aTable, nTable, i, pFromTab, 0,
+                             &aEdge, &nEdge, &nEdgeAlloc);
+    if( rc==SQLITE_OK ){
+      rc = patchCollectFkEdges(aTable, nTable, i, pToTab, 1,
+                               &aEdge, &nEdge, &nEdgeAlloc);
     }
 #endif
   }
@@ -821,115 +785,79 @@ static int patchAppendIndexCreates(
   return SQLITE_OK;
 }
 
-static int patchAppendViewTriggerDrops(
+/* Emit view-trigger drops (bDrop=1, iterating aFrom) or creates (bDrop=0,
+** iterating aTo) whenever the owning view or the trigger itself changed. */
+static int patchAppendViewTriggers(
   PatchCursor *pCur, const char *zFilter,
   SchemaEntry *aFrom, int nFrom,
   SchemaEntry *aTo, int nTo,
-  int *pFound
+  int bDrop, int *pFound
 ){
+  SchemaEntry *aSrc = bDrop ? aFrom : aTo;
+  int nSrc = bDrop ? nFrom : nTo;
+  SchemaEntry *aOther = bDrop ? aTo : aFrom;
+  int nOther = bDrop ? nTo : nFrom;
   int i, rc;
-  for(i=0; i<nFrom; i++){
-    SchemaEntry *p = &aFrom[i];
-    SchemaEntry *pFromView, *pToView, *pToTrig;
+  for(i=0; i<nSrc; i++){
+    SchemaEntry *p = &aSrc[i];
+    SchemaEntry *pSrcView, *pOtherView, *pOtherTrig;
     int bViewChanged;
     if( !p->zType || sqlite3_stricmp(p->zType, "trigger")!=0 ) continue;
     if( !p->zName || !p->zTblName || !p->zSql ) continue;
-    pFromView = findSchemaEntryByType(aFrom, nFrom, "view", p->zTblName);
-    if( !pFromView ) continue;
-    if( zFilter && sqlite3_stricmp(zFilter, pFromView->zName)!=0 ) continue;
+    pSrcView = findSchemaEntryByType(aSrc, nSrc, "view", p->zTblName);
+    if( !pSrcView ) continue;
+    if( zFilter && sqlite3_stricmp(zFilter, pSrcView->zName)!=0 ) continue;
     if( pFound ) *pFound = 1;
-    pToView = findSchemaEntryByType(aTo, nTo, "view", pFromView->zName);
-    bViewChanged = !pToView || !pToView->zSql || !pFromView->zSql
-                || strcmp(pFromView->zSql, pToView->zSql)!=0;
-    pToTrig = findSchemaEntryByType(aTo, nTo, "trigger", p->zName);
+    pOtherView = findSchemaEntryByType(aOther, nOther, "view", pSrcView->zName);
+    bViewChanged = !pOtherView || !pOtherView->zSql || !pSrcView->zSql
+                || strcmp(pSrcView->zSql, pOtherView->zSql)!=0;
+    pOtherTrig = findSchemaEntryByType(aOther, nOther, "trigger", p->zName);
     if( bViewChanged
-     || !pToTrig || !pToTrig->zSql || !pToTrig->zTblName
-     || sqlite3_stricmp(p->zTblName, pToTrig->zTblName)!=0
-     || strcmp(p->zSql, pToTrig->zSql)!=0 ){
-      rc = patchAppendDropObject(pCur, pFromView->zName, p);
+     || !pOtherTrig || !pOtherTrig->zSql || !pOtherTrig->zTblName
+     || sqlite3_stricmp(p->zTblName, pOtherTrig->zTblName)!=0
+     || strcmp(p->zSql, pOtherTrig->zSql)!=0 ){
+      if( bDrop ){
+        rc = patchAppendDropObject(pCur, pSrcView->zName, p);
+      }else{
+        rc = patchAppendRow(pCur, pSrcView->zName, "schema", p->zSql);
+      }
       if( rc!=SQLITE_OK ) return rc;
     }
   }
   return SQLITE_OK;
 }
 
-/* Views are not in the table walk. Drop views first (name reuse); create last
-** (they may reference tables/triggers). */
-static int patchAppendViewDrops(
+/* Views are not in the table walk. Drop views first (bDrop=1, iterating aFrom
+** for name reuse); create last (bDrop=0, iterating aTo since they may
+** reference tables/triggers). */
+static int patchAppendViewObjects(
   PatchCursor *pCur, const char *zFilter,
   SchemaEntry *aFrom, int nFrom,
   SchemaEntry *aTo, int nTo,
-  int *pFound
+  int bDrop, int *pFound
 ){
+  SchemaEntry *aSrc = bDrop ? aFrom : aTo;
+  int nSrc = bDrop ? nFrom : nTo;
+  SchemaEntry *aOther = bDrop ? aTo : aFrom;
+  int nOther = bDrop ? nTo : nFrom;
   int i, rc;
-  for(i=0; i<nFrom; i++){
-    SchemaEntry *p = &aFrom[i];
+  for(i=0; i<nSrc; i++){
+    SchemaEntry *p = &aSrc[i];
     SchemaEntry *q;
     if( !p->zType || sqlite3_stricmp(p->zType,"view")!=0 ) continue;
     if( !p->zName || !p->zSql ) continue;
     if( zFilter && sqlite3_stricmp(zFilter,p->zName)!=0 ) continue;
     if( pFound ) *pFound = 1;
-    q = findSchemaEntryByType(aTo, nTo, "view", p->zName);
+    q = findSchemaEntryByType(aOther, nOther, "view", p->zName);
     if( !q || !q->zSql || strcmp(p->zSql,q->zSql)!=0 ){
-      char *zSql = sqlite3_mprintf("DROP VIEW \"%w\"", p->zName);
-      if( !zSql ) return SQLITE_NOMEM;
-      rc = patchAppendRow(pCur, p->zName, "schema", zSql);
-      sqlite3_free(zSql);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-  }
-  return SQLITE_OK;
-}
-
-static int patchAppendViewCreates(
-  PatchCursor *pCur, const char *zFilter,
-  SchemaEntry *aFrom, int nFrom,
-  SchemaEntry *aTo, int nTo,
-  int *pFound
-){
-  int i, rc;
-  for(i=0; i<nTo; i++){
-    SchemaEntry *p = &aTo[i];
-    SchemaEntry *q;
-    if( !p->zType || sqlite3_stricmp(p->zType,"view")!=0 ) continue;
-    if( !p->zName || !p->zSql ) continue;
-    if( zFilter && sqlite3_stricmp(zFilter,p->zName)!=0 ) continue;
-    if( pFound ) *pFound = 1;
-    q = findSchemaEntryByType(aFrom, nFrom, "view", p->zName);
-    if( !q || !q->zSql || strcmp(p->zSql,q->zSql)!=0 ){
-      rc = patchAppendRow(pCur, p->zName, "schema", p->zSql);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-  }
-  return SQLITE_OK;
-}
-
-static int patchAppendViewTriggerCreates(
-  PatchCursor *pCur, const char *zFilter,
-  SchemaEntry *aFrom, int nFrom,
-  SchemaEntry *aTo, int nTo,
-  int *pFound
-){
-  int i, rc;
-  for(i=0; i<nTo; i++){
-    SchemaEntry *p = &aTo[i];
-    SchemaEntry *pToView, *pFromView, *pFromTrig;
-    int bViewChanged;
-    if( !p->zType || sqlite3_stricmp(p->zType, "trigger")!=0 ) continue;
-    if( !p->zName || !p->zTblName || !p->zSql ) continue;
-    pToView = findSchemaEntryByType(aTo, nTo, "view", p->zTblName);
-    if( !pToView ) continue;
-    if( zFilter && sqlite3_stricmp(zFilter, pToView->zName)!=0 ) continue;
-    if( pFound ) *pFound = 1;
-    pFromView = findSchemaEntryByType(aFrom, nFrom, "view", pToView->zName);
-    bViewChanged = !pFromView || !pFromView->zSql || !pToView->zSql
-                || strcmp(pFromView->zSql, pToView->zSql)!=0;
-    pFromTrig = findSchemaEntryByType(aFrom, nFrom, "trigger", p->zName);
-    if( bViewChanged
-     || !pFromTrig || !pFromTrig->zSql || !pFromTrig->zTblName
-     || sqlite3_stricmp(p->zTblName, pFromTrig->zTblName)!=0
-     || strcmp(p->zSql, pFromTrig->zSql)!=0 ){
-      rc = patchAppendRow(pCur, pToView->zName, "schema", p->zSql);
+      if( bDrop ){
+        char *zSql = sqlite3_mprintf("DROP VIEW \"%w\"", p->zName);
+        if( !zSql ) return SQLITE_NOMEM;
+        rc = patchAppendRow(pCur, p->zName, "schema", zSql);
+        sqlite3_free(zSql);
+      }else{
+        rc = patchAppendRow(pCur, p->zName, "schema", p->zSql);
+      }
       if( rc!=SQLITE_OK ) return rc;
     }
   }
@@ -956,33 +884,32 @@ static int patchAppendTargetTriggers(
   return SQLITE_OK;
 }
 
+static int patchObjectsMissingIn(
+  const char *zTable,
+  SchemaEntry *aSrc, int nSrc,
+  SchemaEntry *aOther, int nOther
+){
+  int i;
+  for(i=0; i<nSrc; i++){
+    SchemaEntry *p = &aSrc[i];
+    SchemaEntry *q;
+    if( !p->zTblName || sqlite3_stricmp(p->zTblName,zTable)!=0 ) continue;
+    if( !p->zSql ) continue;
+    if( !p->zType || (sqlite3_stricmp(p->zType,"index")!=0
+                   && sqlite3_stricmp(p->zType,"trigger")!=0) ) continue;
+    q = findSchemaEntryByType(aOther,nOther,p->zType,p->zName);
+    if( !q || !q->zSql || strcmp(p->zSql,q->zSql)!=0 ) return 1;
+  }
+  return 0;
+}
+
 static int patchObjectsDiffer(
   const char *zTable,
   SchemaEntry *aFrom, int nFrom,
   SchemaEntry *aTo, int nTo
 ){
-  int i;
-  for(i=0; i<nFrom; i++){
-    SchemaEntry *p = &aFrom[i];
-    SchemaEntry *q;
-    if( !p->zTblName || sqlite3_stricmp(p->zTblName,zTable)!=0 ) continue;
-    if( !p->zSql ) continue;
-    if( !p->zType || (sqlite3_stricmp(p->zType,"index")!=0
-                   && sqlite3_stricmp(p->zType,"trigger")!=0) ) continue;
-    q = findSchemaEntryByType(aTo,nTo,p->zType,p->zName);
-    if( !q || !q->zSql || strcmp(p->zSql,q->zSql)!=0 ) return 1;
-  }
-  for(i=0; i<nTo; i++){
-    SchemaEntry *p = &aTo[i];
-    SchemaEntry *q;
-    if( !p->zTblName || sqlite3_stricmp(p->zTblName,zTable)!=0 ) continue;
-    if( !p->zSql ) continue;
-    if( !p->zType || (sqlite3_stricmp(p->zType,"index")!=0
-                   && sqlite3_stricmp(p->zType,"trigger")!=0) ) continue;
-    q = findSchemaEntryByType(aFrom,nFrom,p->zType,p->zName);
-    if( !q || !q->zSql || strcmp(p->zSql,q->zSql)!=0 ) return 1;
-  }
-  return 0;
+  return patchObjectsMissingIn(zTable, aFrom, nFrom, aTo, nTo)
+      || patchObjectsMissingIn(zTable, aTo, nTo, aFrom, nFrom);
 }
 
 static const char *patchSchemaBodyEnd(const char *zBody){
@@ -1353,21 +1280,43 @@ static void patchAppendWhere(
   }
 }
 
+static int patchCheckRowidAlias(
+  PatchCursor *pCur, const char *zTable,
+  const PatchSchema *pPkSchema, const PatchSchema *pTo,
+  const u8 *pRec, int nRec, i64 intKey, int isIntKey,
+  const char **pzRowid
+){
+  int bNeedRowid = !patchHasPrimaryKey(pTo)
+                || (isIntKey && patchHasNullPk(pPkSchema, pRec, nRec, intKey));
+  const char *zRowid = bNeedRowid ? patchRowidName(pTo) : 0;
+  if( bNeedRowid && !zRowid ){
+    patchSetError(pCur->base.pVtab,
+      "dolt_patch: table '%s' shadows every rowid alias", zTable);
+    return SQLITE_ERROR;
+  }
+  if( pzRowid ) *pzRowid = zRowid;
+  return SQLITE_OK;
+}
+
+static int patchFinishDataRow(PatchCursor *pCur, const char *zTable,
+                              sqlite3_str *pStr){
+  char *zSql = sqlite3_str_finish(pStr);
+  int rc;
+  if( !zSql ) return SQLITE_NOMEM;
+  rc = patchAppendRow(pCur, zTable, "data", zSql);
+  sqlite3_free(zSql);
+  return rc;
+}
+
 static int patchAppendInsert(PatchCursor *pCur, const char *zTable,
   const PatchSchema *pTo, const u8 *pRec, int nRec, i64 intKey, int isIntKey){
   sqlite3_str *pStr;
   DoltliteSerialValue v;
-  const char *zRowid;
-  char *zSql;
-  int i, bNeedRowid, rc;
-  bNeedRowid = !patchHasPrimaryKey(pTo)
-            || (isIntKey && patchHasNullPk(pTo, pRec, nRec, intKey));
-  zRowid = bNeedRowid ? patchRowidName(pTo) : 0;
-  if( bNeedRowid && !zRowid ){
-    patchSetError(pCur->base.pVtab,
-      "dolt_patch: table '%s' shadows every rowid alias",zTable);
-    return SQLITE_ERROR;
-  }
+  const char *zRowid = 0;
+  int i, rc;
+  rc = patchCheckRowidAlias(pCur, zTable, pTo, pTo, pRec, nRec, intKey,
+                            isIntKey, &zRowid);
+  if( rc!=SQLITE_OK ) return rc;
   pStr = sqlite3_str_new(0);
   sqlite3_str_appendall(pStr,"INSERT INTO ");
   patchAppendIdent(pStr,zTable);
@@ -1385,35 +1334,21 @@ static int patchAppendInsert(PatchCursor *pCur, const char *zTable,
     patchAppendValue(pStr,&v);
   }
   sqlite3_str_appendchar(pStr,1,')');
-  zSql = sqlite3_str_finish(pStr);
-  if( !zSql ) return SQLITE_NOMEM;
-  rc = patchAppendRow(pCur,zTable,"data",zSql);
-  sqlite3_free(zSql);
-  return rc;
+  return patchFinishDataRow(pCur, zTable, pStr);
 }
 
 static int patchAppendDelete(PatchCursor *pCur, const char *zTable,
   const PatchSchema *pFrom, const PatchSchema *pTo,
   const u8 *pRec, int nRec, i64 intKey, int isIntKey){
   sqlite3_str *pStr;
-  char *zSql;
-  int rc;
-  int bNeedRowid = !patchHasPrimaryKey(pTo)
-                || (isIntKey && patchHasNullPk(pFrom, pRec, nRec, intKey));
-  if( bNeedRowid && !patchRowidName(pTo) ){
-    patchSetError(pCur->base.pVtab,
-      "dolt_patch: table '%s' shadows every rowid alias",zTable);
-    return SQLITE_ERROR;
-  }
+  int rc = patchCheckRowidAlias(pCur, zTable, pFrom, pTo, pRec, nRec, intKey,
+                                isIntKey, 0);
+  if( rc!=SQLITE_OK ) return rc;
   pStr = sqlite3_str_new(0);
   sqlite3_str_appendall(pStr,"DELETE FROM ");
   patchAppendIdent(pStr,zTable);
   patchAppendWhere(pStr,pFrom,pTo,pRec,nRec,intKey,isIntKey);
-  zSql = sqlite3_str_finish(pStr);
-  if( !zSql ) return SQLITE_NOMEM;
-  rc = patchAppendRow(pCur,zTable,"data",zSql);
-  sqlite3_free(zSql);
-  return rc;
+  return patchFinishDataRow(pCur, zTable, pStr);
 }
 
 static int patchAppendUpdate(PatchCursor *pCur, const char *zTable,
@@ -1422,15 +1357,10 @@ static int patchAppendUpdate(PatchCursor *pCur, const char *zTable,
   int isIntKey){
   sqlite3_str *pStr;
   DoltliteSerialValue oldV, newV;
-  char *zSql;
   int i, j, nSet = 0, rc;
-  int bNeedRowid = !patchHasPrimaryKey(pTo)
-                || (isIntKey && patchHasNullPk(pFrom, pOld, nOld, intKey));
-  if( bNeedRowid && !patchRowidName(pTo) ){
-    patchSetError(pCur->base.pVtab,
-      "dolt_patch: table '%s' shadows every rowid alias",zTable);
-    return SQLITE_ERROR;
-  }
+  rc = patchCheckRowidAlias(pCur, zTable, pFrom, pTo, pOld, nOld, intKey,
+                            isIntKey, 0);
+  if( rc!=SQLITE_OK ) return rc;
   pStr = sqlite3_str_new(0);
   sqlite3_str_appendall(pStr,"UPDATE ");
   patchAppendIdent(pStr,zTable);
@@ -1447,17 +1377,14 @@ static int patchAppendUpdate(PatchCursor *pCur, const char *zTable,
     patchAppendValue(pStr,&newV);
   }
   if( nSet==0 ){
+    char *zSql;
     rc = sqlite3_str_errcode(pStr);
     zSql = sqlite3_str_finish(pStr);
     sqlite3_free(zSql);
     return rc;
   }
   patchAppendWhere(pStr,pFrom,pTo,pOld,nOld,intKey,isIntKey);
-  zSql = sqlite3_str_finish(pStr);
-  if( !zSql ) return SQLITE_NOMEM;
-  rc = patchAppendRow(pCur,zTable,"data",zSql);
-  sqlite3_free(zSql);
-  return rc;
+  return patchFinishDataRow(pCur, zTable, pStr);
 }
 
 #define PATCH_DML_ALL            0
@@ -1812,6 +1739,67 @@ static int patchEmitVtabRow(
   return rc;
 }
 
+/* Replay owned shadow tables of a virtual table: when pExecDb is NULL,
+** emit DELETE + INSERT rows directly into pCur (contentless shadow vtabs);
+** when pExecDb is non-NULL, execute them against the scratch DB so the
+** vtab can then be queried logically. */
+static int patchReplayShadowTables(
+  PatchCursor *pCur,
+  sqlite3 *db,
+  sqlite3 *pExecDb,
+  const PatchTable *pTable,
+  struct TableEntry *aToTable, int nToTable,
+  SchemaEntry *aToSchema, int nToSchema
+){
+  int i, rc = SQLITE_OK;
+  for(i=0; i<nToTable && rc==SQLITE_OK; i++){
+    SchemaEntry *pShadowSchema;
+    PatchSchema shadowSchema;
+    PatchTable shadowPt;
+    PatchCursor shadowCur;
+    char *zDel;
+    if( aToTable[i].iTable<=1 || !aToTable[i].zName ) continue;
+    if( !doltliteVtabShadowNameMatch(db, pTable->pToSchema, aToTable[i].zName) ){
+      continue;
+    }
+    pShadowSchema = patchFindTableSchema(aToSchema, nToSchema, aToTable[i].zName);
+    if( !pShadowSchema ) continue;
+    zDel = sqlite3_mprintf(pExecDb ? "DELETE FROM main.\"%w\""
+                                   : "DELETE FROM \"%w\"",
+                           aToTable[i].zName);
+    if( !zDel ){ rc = SQLITE_NOMEM; break; }
+    if( pExecDb ){
+      rc = sqlite3_exec(pExecDb, zDel, 0, 0, 0);
+    }else{
+      rc = patchAppendRow(pCur, aToTable[i].zName, "data", zDel);
+    }
+    sqlite3_free(zDel);
+    if( rc!=SQLITE_OK ) break;
+
+    memset(&shadowSchema, 0, sizeof(shadowSchema));
+    memset(&shadowPt, 0, sizeof(shadowPt));
+    memset(&shadowCur, 0, sizeof(shadowCur));
+    shadowCur.base.pVtab = pCur->base.pVtab;
+    shadowPt.pToTable = &aToTable[i];
+    shadowPt.pToSchema = pShadowSchema;
+    shadowPt.zToName = aToTable[i].zName;
+    rc = patchSchemaLoad(pShadowSchema, &shadowSchema);
+    if( rc==SQLITE_OK ){
+      rc = patchAppendAllData(pExecDb ? &shadowCur : pCur, db,
+                              &shadowPt, &shadowSchema);
+    }
+    if( pExecDb ){
+      int k;
+      for(k=0; rc==SQLITE_OK && k<shadowCur.nRow; k++){
+        rc = sqlite3_exec(pExecDb, shadowCur.aRow[k].zSql, 0, 0, 0);
+      }
+      patchRowsClear(&shadowCur);
+    }
+    patchSchemaClear(&shadowSchema);
+  }
+  return rc;
+}
+
 static int patchAppendVtabData(
   PatchCursor *pCur,
   sqlite3 *db,
@@ -1853,73 +1841,13 @@ static int patchAppendVtabData(
   if( mode==DOLTLITE_VTAB_MODE_SHADOW ){
     /* Contentless FTS4/FTS5 tables cannot be queried for source text, so
     ** patch their owned shadow tables directly (matching doltlite_dump.c). */
-    for(i=0; i<nToTable && rc==SQLITE_OK; i++){
-      SchemaEntry *pShadowSchema;
-      PatchSchema shadowSchema;
-      PatchTable shadowPt;
-      char *zDel;
-      if( aToTable[i].iTable<=1 || !aToTable[i].zName ) continue;
-      if( !doltliteVtabShadowNameMatch(db, pTable->pToSchema, aToTable[i].zName) ){
-        continue;
-      }
-      pShadowSchema = patchFindTableSchema(aToSchema, nToSchema, aToTable[i].zName);
-      if( !pShadowSchema ) continue;
-      zDel = sqlite3_mprintf("DELETE FROM \"%w\"", aToTable[i].zName);
-      if( !zDel ){ rc = SQLITE_NOMEM; break; }
-      rc = patchAppendRow(pCur, aToTable[i].zName, "data", zDel);
-      sqlite3_free(zDel);
-      if( rc!=SQLITE_OK ) break;
-
-      memset(&shadowSchema, 0, sizeof(shadowSchema));
-      memset(&shadowPt, 0, sizeof(shadowPt));
-      shadowPt.pToTable = &aToTable[i];
-      shadowPt.pToSchema = pShadowSchema;
-      shadowPt.zToName = aToTable[i].zName;
-      rc = patchSchemaLoad(pShadowSchema, &shadowSchema);
-      if( rc==SQLITE_OK ){
-        rc = patchAppendAllData(pCur, db, &shadowPt, &shadowSchema);
-      }
-      patchSchemaClear(&shadowSchema);
-    }
+    rc = patchReplayShadowTables(pCur, db, 0, pTable, aToTable, nToTable,
+                                 aToSchema, nToSchema);
     goto done;
   }
 
-  for(i=0; i<nToTable && rc==SQLITE_OK; i++){
-    SchemaEntry *pShadowSchema;
-    PatchSchema shadowSchema;
-    PatchTable shadowPt;
-    PatchCursor shadowCur;
-    char *zDel;
-    int k;
-    if( aToTable[i].iTable<=1 || !aToTable[i].zName ) continue;
-    if( !doltliteVtabShadowNameMatch(db, pTable->pToSchema, aToTable[i].zName) ){
-      continue;
-    }
-    pShadowSchema = patchFindTableSchema(aToSchema, nToSchema, aToTable[i].zName);
-    if( !pShadowSchema ) continue;
-    zDel = sqlite3_mprintf("DELETE FROM main.\"%w\"", aToTable[i].zName);
-    if( !zDel ){ rc = SQLITE_NOMEM; break; }
-    rc = sqlite3_exec(tmp, zDel, 0, 0, 0);
-    sqlite3_free(zDel);
-    if( rc!=SQLITE_OK ) break;
-
-    memset(&shadowSchema, 0, sizeof(shadowSchema));
-    memset(&shadowPt, 0, sizeof(shadowPt));
-    memset(&shadowCur, 0, sizeof(shadowCur));
-    shadowCur.base.pVtab = pCur->base.pVtab;
-    shadowPt.pToTable = &aToTable[i];
-    shadowPt.pToSchema = pShadowSchema;
-    shadowPt.zToName = aToTable[i].zName;
-    rc = patchSchemaLoad(pShadowSchema, &shadowSchema);
-    if( rc==SQLITE_OK ){
-      rc = patchAppendAllData(&shadowCur, db, &shadowPt, &shadowSchema);
-    }
-    for(k=0; rc==SQLITE_OK && k<shadowCur.nRow; k++){
-      rc = sqlite3_exec(tmp, shadowCur.aRow[k].zSql, 0, 0, 0);
-    }
-    patchRowsClear(&shadowCur);
-    patchSchemaClear(&shadowSchema);
-  }
+  rc = patchReplayShadowTables(pCur, db, tmp, pTable, aToTable, nToTable,
+                               aToSchema, nToSchema);
   if( rc!=SQLITE_OK ) goto done;
 
   if( bDeleteFirst ){
@@ -2092,25 +2020,10 @@ static int patchGenerateTable(
     case PATCH_PHASE_DATA:
       if( bRebuild ){
         rc = patchAppendAllData(pCur,db,pTable,&to);
-      }else if( nFkEdge>0 ){
+      }else if( nFkEdge>0 || pTable->bHasUnique ){
         int bSwapMod = 0;
         rc = patchShouldSwapModifies(db, pTable, &from, &to, &bSwapMod);
-        if( rc==SQLITE_OK && !bSwapMod ){
-          rc = patchAppendData(pCur, db, pTable, &from, &to, PATCH_DML_UPDATE);
-        }
-        if( rc==SQLITE_OK && iAddedDefault>=0 ){
-          rc = patchAppendDefaultNulls(pCur, db, pTable, &from, &to,
-                                       iAddedDefault);
-        }
-        if( rc==SQLITE_OK ){
-          rc = patchAppendData(pCur, db, pTable, &from, &to,
-                               bSwapMod ? PATCH_DML_INSERT_AND_MOD
-                                        : PATCH_DML_INSERT);
-        }
-      }else if( pTable->bHasUnique ){
-        int bSwapMod = 0;
-        rc = patchShouldSwapModifies(db, pTable, &from, &to, &bSwapMod);
-        if( rc==SQLITE_OK ){
+        if( rc==SQLITE_OK && !(nFkEdge>0) ){
           rc = patchAppendData(pCur, db, pTable, &from, &to,
                                bSwapMod ? PATCH_DML_DELETE_AND_MOD
                                         : PATCH_DML_DELETE);
@@ -2479,12 +2392,12 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
   if( rc==SQLITE_OK ) rc=patchOrderTables(aTable,nTable,
       aFromSchema,nFromSchema,aToSchema,nToSchema,&nFkEdge,&bAnyFkUnique);
   if( rc==SQLITE_OK ){
-    rc=patchAppendViewTriggerDrops(pCur,zFilter,aFromSchema,nFromSchema,
-                                   aToSchema,nToSchema,&found);
+    rc=patchAppendViewTriggers(pCur,zFilter,aFromSchema,nFromSchema,
+                               aToSchema,nToSchema,1,&found);
   }
   if( rc==SQLITE_OK ){
-    rc=patchAppendViewDrops(pCur,zFilter,aFromSchema,nFromSchema,
-                            aToSchema,nToSchema,&found);
+    rc=patchAppendViewObjects(pCur,zFilter,aFromSchema,nFromSchema,
+                              aToSchema,nToSchema,1,&found);
   }
   for(ePhase=0; ePhase<PATCH_NPHASE; ePhase++){
     int bReverse;
@@ -2527,12 +2440,12 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
     rc=patchAppendTargetTriggers(pCur,&aTable[i],aToSchema,nToSchema);
   }
   if( rc==SQLITE_OK ){
-    rc=patchAppendViewCreates(pCur,zFilter,aFromSchema,nFromSchema,
-                              aToSchema,nToSchema,&found);
+    rc=patchAppendViewObjects(pCur,zFilter,aFromSchema,nFromSchema,
+                              aToSchema,nToSchema,0,&found);
   }
   if( rc==SQLITE_OK ){
-    rc=patchAppendViewTriggerCreates(pCur,zFilter,aFromSchema,nFromSchema,
-                                     aToSchema,nToSchema,&found);
+    rc=patchAppendViewTriggers(pCur,zFilter,aFromSchema,nFromSchema,
+                               aToSchema,nToSchema,0,&found);
   }
   /* Emit deferred external-content FTS rebuilds after views are created. */
   for(i=0; rc==SQLITE_OK && i<nTable; i++){
