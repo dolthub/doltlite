@@ -112,6 +112,36 @@ static void cacheEntryFree(ProllyCacheEntry *pEntry){
   }
 }
 
+static void cacheGetLruLists(
+  ProllyCache *c,
+  ProllyCacheEntry *aHead[5],
+  ProllyCacheEntry *aTail[5]
+){
+  aHead[0] = &c->lruHead;      aTail[0] = &c->lruTail;
+  aHead[1] = &c->rowHead;      aTail[1] = &c->rowTail;
+  aHead[2] = &c->internalHead; aTail[2] = &c->internalTail;
+  aHead[3] = &c->wideHead;     aTail[3] = &c->wideTail;
+  aHead[4] = &c->prefixHead;   aTail[4] = &c->prefixTail;
+}
+
+static u8 *cachePadOwnedData(
+  u8 *pData,
+  int nDataPhys,
+  ProllyCacheEntry *pEntry,
+  int *pRc
+){
+  u8 *pPadded = (u8*)sqlite3_realloc64(
+      pData, (u64)nDataPhys + PROLLY_NODE_BUFFER_SLOP);
+  if( pPadded==0 ){
+    sqlite3_free(pData);
+    sqlite3_free(pEntry);
+    if( pRc ) *pRc = SQLITE_NOMEM;
+    return 0;
+  }
+  memset(pPadded + nDataPhys, 0, PROLLY_NODE_BUFFER_SLOP);
+  return pPadded;
+}
+
 static ProllyCacheEntry *cacheEntryNewOwned(
   const ProllyHash *hash,
   u8 *pData,
@@ -143,18 +173,8 @@ static ProllyCacheEntry *cacheEntryNewOwned(
   }
   memset(pEntry, 0, sizeof(*pEntry));
 
-  {
-    u8 *pPadded = (u8*)sqlite3_realloc64(
-        pData, (u64)nDataPhys + PROLLY_NODE_BUFFER_SLOP);
-    if( pPadded==0 ){
-      sqlite3_free(pData);
-      sqlite3_free(pEntry);
-      if( pRc ) *pRc = SQLITE_NOMEM;
-      return 0;
-    }
-    pData = pPadded;
-    memset(pData + nDataPhys, 0, PROLLY_NODE_BUFFER_SLOP);
-  }
+  pData = cachePadOwnedData(pData, nDataPhys, pEntry, pRc);
+  if( pData==0 ) return 0;
 
   memcpy(pEntry->hash.data, hash->data, PROLLY_HASH_SIZE);
   pEntry->pData = pData;
@@ -172,7 +192,9 @@ static ProllyCacheEntry *cacheEntryNewOwned(
 }
 
 int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
+  ProllyCacheEntry *aHead[5], *aTail[5];
   int nBucket = 16;
+  int i;
 
   memset(cache, 0, sizeof(*cache));
   cache->nMaxByte = MAX(nMaxByte, 4096);
@@ -189,26 +211,13 @@ int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
   memset(cache->aBucket, 0, sizeof(ProllyCacheEntry *) * nBucket);
   cache->nByte = sqlite3_msize(cache->aBucket);
 
-  cache->lruHead.pLruNext = &cache->lruTail;
-  cache->lruHead.pLruPrev = 0;
-  cache->lruTail.pLruPrev = &cache->lruHead;
-  cache->lruTail.pLruNext = 0;
-  cache->prefixHead.pLruNext = &cache->prefixTail;
-  cache->prefixHead.pLruPrev = 0;
-  cache->prefixTail.pLruPrev = &cache->prefixHead;
-  cache->prefixTail.pLruNext = 0;
-  cache->wideHead.pLruNext = &cache->wideTail;
-  cache->wideHead.pLruPrev = 0;
-  cache->wideTail.pLruPrev = &cache->wideHead;
-  cache->wideTail.pLruNext = 0;
-  cache->rowHead.pLruNext = &cache->rowTail;
-  cache->rowHead.pLruPrev = 0;
-  cache->rowTail.pLruPrev = &cache->rowHead;
-  cache->rowTail.pLruNext = 0;
-  cache->internalHead.pLruNext = &cache->internalTail;
-  cache->internalHead.pLruPrev = 0;
-  cache->internalTail.pLruPrev = &cache->internalHead;
-  cache->internalTail.pLruNext = 0;
+  cacheGetLruLists(cache, aHead, aTail);
+  for(i=0; i<5; i++){
+    aHead[i]->pLruNext = aTail[i];
+    aHead[i]->pLruPrev = 0;
+    aTail[i]->pLruPrev = aHead[i];
+    aTail[i]->pLruNext = 0;
+  }
 
   return SQLITE_OK;
 }
@@ -289,27 +298,27 @@ static ProllyCacheEntry *cacheGet(
   return pEntry;
 }
 
-ProllyCacheEntry *prollyCacheGet(ProllyCache *cache, const ProllyHash *hash){
-  ProllyCacheEntry *pEntry = cacheGet(cache, hash, 0, 0);
+static ProllyCacheEntry *cacheGetCounted(
+  ProllyCache *cache, const ProllyHash *hash, int bScan, int bPrefix
+){
+  ProllyCacheEntry *pEntry = cacheGet(cache, hash, bScan, bPrefix);
   if( pEntry ) prollyStatAdd(cache->pStats, nCacheHit, 1);
   else prollyStatAdd(cache->pStats, nCacheMiss, 1);
   return pEntry;
 }
 
+ProllyCacheEntry *prollyCacheGet(ProllyCache *cache, const ProllyHash *hash){
+  return cacheGetCounted(cache, hash, 0, 0);
+}
+
 ProllyCacheEntry *prollyCacheGetForScan(ProllyCache *cache, const ProllyHash *hash){
-  ProllyCacheEntry *pEntry = cacheGet(cache, hash, 1, 0);
-  if( pEntry ) prollyStatAdd(cache->pStats, nCacheHit, 1);
-  else prollyStatAdd(cache->pStats, nCacheMiss, 1);
-  return pEntry;
+  return cacheGetCounted(cache, hash, 1, 0);
 }
 
 ProllyCacheEntry *prollyCacheGetPrefix(
   ProllyCache *cache, const ProllyHash *hash, int bScan
 ){
-  ProllyCacheEntry *pEntry = cacheGet(cache, hash, bScan, 1);
-  if( pEntry ) prollyStatAdd(cache->pStats, nCacheHit, 1);
-  else prollyStatAdd(cache->pStats, nCacheMiss, 1);
-  return pEntry;
+  return cacheGetCounted(cache, hash, bScan, 1);
 }
 
 /* Header must sit inside n. Field 0's payload may extend past n. */
@@ -708,6 +717,20 @@ static ProllyCacheEntry *cacheInternalCandidate(ProllyCache *cache){
   return cacheOldestUnpinned(&cache->internalHead, &cache->internalTail);
 }
 
+static void cacheEvictUnlinkData(ProllyCache *cache, ProllyCacheEntry *pEntry){
+  if( pEntry->bReadAheadUnused ){
+    prollyStatAdd(cache->pStats, nReadAheadUnused, 1);
+  }
+  cacheNoteEvicted(cache, pEntry);
+  cacheWideForget(cache, pEntry);
+  lruRemove(pEntry);
+  hashRemove(cache, pEntry);
+  cache->nByte -= cacheEntryBytes(pEntry);
+  if( pEntry->pPacked ) cache->nSharedPrefix--;
+  cache->nUsed--;
+  cacheEntryFreeData(pEntry);
+}
+
 static ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
   ProllyCacheEntry *pEntry = 0;
   if( !cache->nScanHold
@@ -730,35 +753,16 @@ static ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
     if( pPrefix ) pEntry = pPrefix;
   }
   if( pEntry && cacheKeepPrefixes(cache, pEntry) ) return 0;
-  if( pEntry && pEntry->bReadAheadUnused ){
-    prollyStatAdd(cache->pStats, nReadAheadUnused, 1);
-  }
   if( pEntry ){
-    cacheNoteEvicted(cache, pEntry);
-    cacheWideForget(cache, pEntry);
-    lruRemove(pEntry);
-    hashRemove(cache, pEntry);
-    cache->nByte -= cacheEntryBytes(pEntry);
-    if( pEntry->pPacked ) cache->nSharedPrefix--;
-    cacheEntryFreeData(pEntry);
+    cacheEvictUnlinkData(cache, pEntry);
     memset(pEntry, 0, sizeof(*pEntry));
-    cache->nUsed--;
   }
   return pEntry;
 }
 
 static void cacheEvictEntry(ProllyCache *cache, ProllyCacheEntry *pEntry){
-  if( pEntry->bReadAheadUnused ){
-    prollyStatAdd(cache->pStats, nReadAheadUnused, 1);
-  }
-  cacheNoteEvicted(cache, pEntry);
-  cacheWideForget(cache, pEntry);
-  lruRemove(pEntry);
-  hashRemove(cache, pEntry);
-  cache->nByte -= cacheEntryBytes(pEntry);
-  cache->nUsed--;
-  if( pEntry->pPacked ) cache->nSharedPrefix--;
-  cacheEntryFree(pEntry);
+  cacheEvictUnlinkData(cache, pEntry);
+  sqlite3_free(pEntry);
 }
 
 static void cacheDrainWide(ProllyCache *cache, i64 nCap, i64 nMaxByte){
@@ -847,8 +851,10 @@ static void cacheTrim(ProllyCache *cache, i64 nMaxByte){
 }
 
 static void cacheRehash(ProllyCache *cache, int nBucket){
+  ProllyCacheEntry *aHead[5], *aTail[5];
   ProllyCacheEntry **aBucket;
   ProllyCacheEntry *pEntry;
+  int i;
   sqlite3BeginBenignMalloc();
   aBucket = sqlite3_malloc64((u64)nBucket * sizeof(*aBucket));
   sqlite3EndBenignMalloc();
@@ -859,35 +865,13 @@ static void cacheRehash(ProllyCache *cache, int nBucket){
   sqlite3_free(cache->aBucket);
   cache->aBucket = aBucket;
   cache->nBucket = nBucket;
-  for(pEntry=cache->lruHead.pLruNext; pEntry!=&cache->lruTail;
-      pEntry=pEntry->pLruNext){
-    int iBucket = cacheHashBucket(cache, &pEntry->hash);
-    pEntry->pHashNext = cache->aBucket[iBucket];
-    cache->aBucket[iBucket] = pEntry;
-  }
-  for(pEntry=cache->rowHead.pLruNext; pEntry!=&cache->rowTail;
-      pEntry=pEntry->pLruNext){
-    int iBucket = cacheHashBucket(cache, &pEntry->hash);
-    pEntry->pHashNext = cache->aBucket[iBucket];
-    cache->aBucket[iBucket] = pEntry;
-  }
-  for(pEntry=cache->internalHead.pLruNext; pEntry!=&cache->internalTail;
-      pEntry=pEntry->pLruNext){
-    int iBucket = cacheHashBucket(cache, &pEntry->hash);
-    pEntry->pHashNext = cache->aBucket[iBucket];
-    cache->aBucket[iBucket] = pEntry;
-  }
-  for(pEntry=cache->wideHead.pLruNext; pEntry!=&cache->wideTail;
-      pEntry=pEntry->pLruNext){
-    int iBucket = cacheHashBucket(cache, &pEntry->hash);
-    pEntry->pHashNext = cache->aBucket[iBucket];
-    cache->aBucket[iBucket] = pEntry;
-  }
-  for(pEntry=cache->prefixHead.pLruNext; pEntry!=&cache->prefixTail;
-      pEntry=pEntry->pLruNext){
-    int iBucket = cacheHashBucket(cache, &pEntry->hash);
-    pEntry->pHashNext = cache->aBucket[iBucket];
-    cache->aBucket[iBucket] = pEntry;
+  cacheGetLruLists(cache, aHead, aTail);
+  for(i=0; i<5; i++){
+    for(pEntry=aHead[i]->pLruNext; pEntry!=aTail[i]; pEntry=pEntry->pLruNext){
+      int iBucket = cacheHashBucket(cache, &pEntry->hash);
+      pEntry->pHashNext = cache->aBucket[iBucket];
+      cache->aBucket[iBucket] = pEntry;
+    }
   }
 }
 
@@ -962,16 +946,8 @@ static ProllyCacheEntry *cacheInsert(
   }
 
   if( !pBorrow ){
-    u8 *pPadded = (u8*)sqlite3_realloc64(
-        pData, (u64)nData + PROLLY_NODE_BUFFER_SLOP);
-    if( pPadded==0 ){
-      sqlite3_free(pData);
-      sqlite3_free(pEntry);
-      if( pRc ) *pRc = SQLITE_NOMEM;
-      return 0;
-    }
-    pData = pPadded;
-    memset(pData + nData, 0, PROLLY_NODE_BUFFER_SLOP);
+    pData = cachePadOwnedData(pData, nData, pEntry, pRc);
+    if( pData==0 ) return 0;
   }
 
   memcpy(pEntry->hash.data, hash->data, PROLLY_HASH_SIZE);
@@ -1091,45 +1067,20 @@ void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry){
 }
 
 void prollyCacheFree(ProllyCache *cache){
-  ProllyCacheEntry *pEntry;
-  ProllyCacheEntry *pNext;
+  ProllyCacheEntry *aHead[5], *aTail[5];
+  int i;
 
   if( cache->aBucket==0 ) return;
 
-  pEntry = cache->lruHead.pLruNext;
-  while( pEntry!=&cache->lruTail ){
-    pNext = pEntry->pLruNext;
-    assert( pEntry->nRef==0 );
-    cacheEntryFree(pEntry);
-    pEntry = pNext;
-  }
-  pEntry = cache->rowHead.pLruNext;
-  while( pEntry!=&cache->rowTail ){
-    pNext = pEntry->pLruNext;
-    assert( pEntry->nRef==0 );
-    cacheEntryFree(pEntry);
-    pEntry = pNext;
-  }
-  pEntry = cache->internalHead.pLruNext;
-  while( pEntry!=&cache->internalTail ){
-    pNext = pEntry->pLruNext;
-    assert( pEntry->nRef==0 );
-    cacheEntryFree(pEntry);
-    pEntry = pNext;
-  }
-  pEntry = cache->wideHead.pLruNext;
-  while( pEntry!=&cache->wideTail ){
-    pNext = pEntry->pLruNext;
-    assert( pEntry->nRef==0 );
-    cacheEntryFree(pEntry);
-    pEntry = pNext;
-  }
-  pEntry = cache->prefixHead.pLruNext;
-  while( pEntry!=&cache->prefixTail ){
-    pNext = pEntry->pLruNext;
-    assert( pEntry->nRef==0 );
-    cacheEntryFree(pEntry);
-    pEntry = pNext;
+  cacheGetLruLists(cache, aHead, aTail);
+  for(i=0; i<5; i++){
+    ProllyCacheEntry *pEntry = aHead[i]->pLruNext;
+    while( pEntry!=aTail[i] ){
+      ProllyCacheEntry *pNext = pEntry->pLruNext;
+      assert( pEntry->nRef==0 );
+      cacheEntryFree(pEntry);
+      pEntry = pNext;
+    }
   }
 
   sqlite3_free(cache->aBucket);

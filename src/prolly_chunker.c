@@ -19,7 +19,6 @@ static int addToLevel(ProllyChunker *ch, int level,
 static int finishFlushLevel(ProllyChunker *ch, int level, int bDefer,
                             ProllyHash *pHash);
 static int hasPendingAncestorLevels(const ProllyChunker *ch, int level);
-static int finishPropagateLevel(ProllyChunker *ch, int level);
 
 static int initLevel(ProllyChunker *ch, int level){
   ProllyChunkerLevel *pLevel;
@@ -251,27 +250,6 @@ static int hasPendingAncestorLevels(const ProllyChunker *ch, int level){
   return 0;
 }
 
-static int finishPropagateLevel(ProllyChunker *ch, int level){
-  ProllyChunkerLevel *pLevel = &ch->aLevel[level];
-  ProllyHash hash;
-  const u8 *pLastKey;
-  int nLastKey;
-  u64 flushedCount;
-  int rc;
-
-  builderLastKey(&pLevel->builder, &pLastKey, &nLastKey);
-  flushedCount = pLevel->subtreeCount;
-  rc = finishFlushLevel(ch, level, 1, &hash);
-  if( rc!=SQLITE_OK ) return rc;
-
-  rc = addToLevel(ch, level + 1, pLastKey, nLastKey,
-                  hash.data, PROLLY_HASH_SIZE, 0, flushedCount);
-  if( rc!=SQLITE_OK ) return rc;
-
-  resetLevel(pLevel);
-  return SQLITE_OK;
-}
-
 static int addToLevel(ProllyChunker *ch, int level,
                       const u8 *pKey, int nKey,
                       const u8 *pVal, int nVal, i64 nZeroTail,
@@ -389,7 +367,7 @@ int prollyChunkerFinish(ProllyChunker *ch){
 
     {
       if( hasPendingAncestorLevels(ch, level) ){
-        rc = finishPropagateLevel(ch, level);
+        rc = flushLevel(ch, level);
         if( rc!=SQLITE_OK ) return rc;
       } else {
 
@@ -408,9 +386,7 @@ int prollyChunkerFinish(ProllyChunker *ch){
 
         memcpy(&ch->root, &hash, sizeof(ProllyHash));
 
-        prollyNodeBuilderReset(&pLevel->builder);
-        pLevel->nItems = 0;
-        pLevel->nBytes = 0;
+        resetLevel(pLevel);
         return SQLITE_OK;
       }
     }

@@ -2,7 +2,7 @@
 
 #include "prolly_btree_int.h"
 
-int origBtreeCloseVt(Btree *p){
+static int origBtreeCloseVt(Btree *p){
   int rc;
   assert( p!=0 && p->pOrigBtree!=0 );
   rc = origBtreeClose(p->pOrigBtree);
@@ -18,146 +18,146 @@ int origBtreeCloseVt(Btree *p){
   sqlite3_free(p);
   return rc;
 }
-int origBtreeNewDbVt(Btree *p){
+static int origBtreeNewDbVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeNewDb(p->pOrigBtree);
 }
-int origBtreeSetCacheSizeVt(Btree *p, int mxPage){
+static int origBtreeSetCacheSizeVt(Btree *p, int mxPage){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSetCacheSize(p->pOrigBtree, mxPage);
 }
-int origBtreeSetSpillSizeVt(Btree *p, int mxPage){
+static int origBtreeSetSpillSizeVt(Btree *p, int mxPage){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSetSpillSize(p->pOrigBtree, mxPage);
 }
-int origBtreeSetMmapLimitVt(Btree *p, sqlite3_int64 szMmap){
+static int origBtreeSetMmapLimitVt(Btree *p, sqlite3_int64 szMmap){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSetMmapLimit(p->pOrigBtree, szMmap);
 }
-int origBtreeSetPagerFlagsVt(Btree *p, unsigned pgFlags){
+static int origBtreeSetPagerFlagsVt(Btree *p, unsigned pgFlags){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSetPagerFlags(p->pOrigBtree, pgFlags);
 }
-int origBtreeSetPageSizeVt(Btree *p, int nPagesize, int nReserve, int eFix){
+static int origBtreeSetPageSizeVt(Btree *p, int nPagesize, int nReserve, int eFix){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSetPageSize(p->pOrigBtree, nPagesize, nReserve, eFix);
 }
-int origBtreeGetPageSizeVt(Btree *p){
+static int origBtreeGetPageSizeVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeGetPageSize(p->pOrigBtree);
 }
-Pgno origBtreeMaxPageCountVt(Btree *p, Pgno mxPage){
+static Pgno origBtreeMaxPageCountVt(Btree *p, Pgno mxPage){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeMaxPageCount(p->pOrigBtree, mxPage);
 }
-Pgno origBtreeLastPageVt(Btree *p){
+static Pgno origBtreeLastPageVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeLastPage(p->pOrigBtree);
 }
-int origBtreeSecureDeleteVt(Btree *p, int newFlag){
+static int origBtreeSecureDeleteVt(Btree *p, int newFlag){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSecureDelete(p->pOrigBtree, newFlag);
 }
-int origBtreeGetRequestedReserveVt(Btree *p){
+static int origBtreeGetRequestedReserveVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeGetRequestedReserve(p->pOrigBtree);
 }
-int origBtreeGetReserveNoMutexVt(Btree *p){
+static int origBtreeGetReserveNoMutexVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeGetReserveNoMutex(p->pOrigBtree);
 }
-int origBtreeSetAutoVacuumVt(Btree *p, int autoVacuum){
+static int origBtreeSetAutoVacuumVt(Btree *p, int autoVacuum){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSetAutoVacuum(p->pOrigBtree, autoVacuum);
 }
-int origBtreeGetAutoVacuumVt(Btree *p){
+static int origBtreeGetAutoVacuumVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeGetAutoVacuum(p->pOrigBtree);
 }
-int origBtreeIncrVacuumVt(Btree *p){
+static int origBtreeIncrVacuumVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeIncrVacuum(p->pOrigBtree);
 }
-const char *origBtreeGetFilenameVt(Btree *p){
+static const char *origBtreeGetFilenameVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeGetFilename(p->pOrigBtree);
 }
-const char *origBtreeGetJournalnameVt(Btree *p){
+static const char *origBtreeGetJournalnameVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeGetJournalname(p->pOrigBtree);
 }
-int origBtreeIsReadonlyVt(Btree *p){
+static int origBtreeIsReadonlyVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   if( p->zPendingEngineFilename
    && (p->pendingEngineVfsFlags & SQLITE_OPEN_READONLY)!=0 ) return 1;
   return origBtreeIsReadonly(p->pOrigBtree);
 }
-int origBtreeBeginTransVt(Btree *p, int wrFlag, int *pSchemaVersion){
+static int origBtreeBeginTransVt(Btree *p, int wrFlag, int *pSchemaVersion){
   assert( p!=0 && p->pOrigBtree!=0 );
   if( wrFlag && origBtreeIsReadonlyVt(p) ) return SQLITE_READONLY;
   return origBtreeBeginTrans(p->pOrigBtree, wrFlag, pSchemaVersion);
 }
-int origBtreeCommitPhaseOneVt(Btree *p, const char *zSuperJrnl){
+static int origBtreeCommitPhaseOneVt(Btree *p, const char *zSuperJrnl){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeCommitPhaseOne(p->pOrigBtree, zSuperJrnl);
 }
-int origBtreeCommitPhaseTwoVt(Btree *p, int bCleanup){
+static int origBtreeCommitPhaseTwoVt(Btree *p, int bCleanup){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeCommitPhaseTwo(p->pOrigBtree, bCleanup);
 }
-int origBtreeCommitVt(Btree *p){
+static int origBtreeCommitVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeCommit(p->pOrigBtree);
 }
-int origBtreeRollbackVt(Btree *p, int tripCode, int writeOnly){
+static int origBtreeRollbackVt(Btree *p, int tripCode, int writeOnly){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeRollback(p->pOrigBtree, tripCode, writeOnly);
 }
-int origBtreeBeginStmtVt(Btree *p, int iStatement){
+static int origBtreeBeginStmtVt(Btree *p, int iStatement){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeBeginStmt(p->pOrigBtree, iStatement);
 }
-int origBtreeSavepointVt(Btree *p, int op, int iSavepoint){
+static int origBtreeSavepointVt(Btree *p, int op, int iSavepoint){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSavepoint(p->pOrigBtree, op, iSavepoint);
 }
-int origBtreeTxnStateVt(Btree *p){
+static int origBtreeTxnStateVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeTxnState(p->pOrigBtree);
 }
-int origBtreeCreateTableVt(Btree *p, Pgno *piTable, int flags){
+static int origBtreeCreateTableVt(Btree *p, Pgno *piTable, int flags){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeCreateTable(p->pOrigBtree, piTable, flags);
 }
-int origBtreeDropTableVt(Btree *p, int iTable, int *piMoved){
+static int origBtreeDropTableVt(Btree *p, int iTable, int *piMoved){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeDropTable(p->pOrigBtree, iTable, piMoved);
 }
-int origBtreeClearTableVt(Btree *p, int iTable, i64 *pnChange){
+static int origBtreeClearTableVt(Btree *p, int iTable, i64 *pnChange){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeClearTable(p->pOrigBtree, iTable, pnChange);
 }
-void origBtreeGetMetaVt(Btree *p, int idx, u32 *pValue){
+static void origBtreeGetMetaVt(Btree *p, int idx, u32 *pValue){
   assert( p!=0 && p->pOrigBtree!=0 );
   origBtreeGetMeta(p->pOrigBtree, idx, pValue);
 }
-int origBtreeUpdateMetaVt(Btree *p, int idx, u32 value){
+static int origBtreeUpdateMetaVt(Btree *p, int idx, u32 value){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeUpdateMeta(p->pOrigBtree, idx, value);
 }
-void *origBtreeSchemaVt(Btree *p, int nBytes, void (*xFree)(void*)){
+static void *origBtreeSchemaVt(Btree *p, int nBytes, void (*xFree)(void*)){
   assert( p!=0 && p->pOrigBtree!=0 );
   return (void*)origBtreeSchema(p->pOrigBtree, nBytes, xFree);
 }
-int origBtreeSchemaLockedVt(Btree *p){
+static int origBtreeSchemaLockedVt(Btree *p){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeSchemaLocked(p->pOrigBtree);
 }
-int origBtreeLockTableVt(Btree *p, int iTab, u8 isWriteLock){
+static int origBtreeLockTableVt(Btree *p, int iTab, u8 isWriteLock){
   assert( p!=0 && p->pOrigBtree!=0 );
   return origBtreeLockTable(p->pOrigBtree, iTab, isWriteLock);
 }
-int origBtreeCursorVt(Btree *p, Pgno iTable, int wrFlag,
+static int origBtreeCursorVt(Btree *p, Pgno iTable, int wrFlag,
                              struct KeyInfo *pKeyInfo, BtCursor *pCur){
   void *pOC;
   int rc;
@@ -175,27 +175,27 @@ int origBtreeCursorVt(Btree *p, Pgno iTable, int wrFlag,
   }
   return rc;
 }
-void origBtreeEnterVt(Btree *p){
+static void origBtreeEnterVt(Btree *p){
   origBtreeEnter(p->pOrigBtree);
 }
-void origBtreeLeaveVt(Btree *p){
+static void origBtreeLeaveVt(Btree *p){
   origBtreeLeave(p->pOrigBtree);
 }
-struct Pager *origBtreePagerVt(Btree *p){
+static struct Pager *origBtreePagerVt(Btree *p){
   return (struct Pager*)origBtreePager(p->pOrigBtree);
 }
 #ifdef SQLITE_DEBUG
-int origBtreeClosesWithCursorVt(Btree *p, BtCursor *pCur){
+static int origBtreeClosesWithCursorVt(Btree *p, BtCursor *pCur){
   if( !p || !p->pOrigBtree || !pCur || !pCur->pOrigCursor ) return 0;
   if( pCur->pBtree!=p ) return 0;
   return origBtreeCursorIsLastOnSingle(pCur->pOrigCursor);
 }
 #endif
 
-int origCursorClearTableOfCursorVt(BtCursor *pCur){
+static int origCursorClearTableOfCursorVt(BtCursor *pCur){
   return origBtreeClearTableOfCursor(pCur->pOrigCursor);
 }
-int origCursorCloseCursorVt(BtCursor *pCur){
+static int origCursorCloseCursorVt(BtCursor *pCur){
   Btree *pWrapper = pCur->pBtree;
   int willAutoCloseInner;
   int rc;
@@ -210,72 +210,72 @@ int origCursorCloseCursorVt(BtCursor *pCur){
   }
   return rc;
 }
-int origCursorCursorHasMovedVt(BtCursor *pCur){
+static int origCursorCursorHasMovedVt(BtCursor *pCur){
   return origBtreeCursorHasMoved(pCur->pOrigCursor);
 }
-int origCursorCursorRestoreVt(BtCursor *pCur, int *pDifferentRow){
+static int origCursorCursorRestoreVt(BtCursor *pCur, int *pDifferentRow){
   return origBtreeCursorRestore(pCur->pOrigCursor, pDifferentRow);
 }
-int origCursorFirstVt(BtCursor *pCur, int *pRes){
+static int origCursorFirstVt(BtCursor *pCur, int *pRes){
   return origBtreeFirst(pCur->pOrigCursor, pRes);
 }
-int origCursorLastVt(BtCursor *pCur, int *pRes){
+static int origCursorLastVt(BtCursor *pCur, int *pRes){
   return origBtreeLast(pCur->pOrigCursor, pRes);
 }
-int origCursorNextVt(BtCursor *pCur, int flags){
+static int origCursorNextVt(BtCursor *pCur, int flags){
   return origBtreeNext(pCur->pOrigCursor, flags);
 }
-int origCursorPreviousVt(BtCursor *pCur, int flags){
+static int origCursorPreviousVt(BtCursor *pCur, int flags){
   return origBtreePrevious(pCur->pOrigCursor, flags);
 }
-int origCursorEofVt(BtCursor *pCur){
+static int origCursorEofVt(BtCursor *pCur){
   return origBtreeEof(pCur->pOrigCursor);
 }
-int origCursorIsEmptyVt(BtCursor *pCur, int *pRes){
+static int origCursorIsEmptyVt(BtCursor *pCur, int *pRes){
   return origBtreeIsEmpty(pCur->pOrigCursor, pRes);
 }
-int origCursorTableMovetoVt(BtCursor *pCur, i64 intKey, int bias, int *pRes){
+static int origCursorTableMovetoVt(BtCursor *pCur, i64 intKey, int bias, int *pRes){
   return origBtreeTableMoveto(pCur->pOrigCursor, intKey, bias, pRes);
 }
-int origCursorIndexMovetoVt(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes){
+static int origCursorIndexMovetoVt(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes){
   return origBtreeIndexMoveto(pCur->pOrigCursor, pIdxKey, pRes);
 }
-i64 origCursorIntegerKeyVt(BtCursor *pCur){
+static i64 origCursorIntegerKeyVt(BtCursor *pCur){
   return origBtreeIntegerKey(pCur->pOrigCursor);
 }
-u32 origCursorPayloadSizeVt(BtCursor *pCur){
+static u32 origCursorPayloadSizeVt(BtCursor *pCur){
   u32 (*xFn)(void*) = origBtreePayloadSize;
   return xFn(pCur->pOrigCursor);
 }
-int origCursorPayloadVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
+static int origCursorPayloadVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   return origBtreePayload(pCur->pOrigCursor, offset, amt, pBuf);
 }
-const void *origCursorPayloadFetchVt(BtCursor *pCur, u32 *pAmt){
+static const void *origCursorPayloadFetchVt(BtCursor *pCur, u32 *pAmt){
   return origBtreePayloadFetch(pCur->pOrigCursor, pAmt);
 }
-sqlite3_int64 origCursorMaxRecordSizeVt(BtCursor *pCur){
+static sqlite3_int64 origCursorMaxRecordSizeVt(BtCursor *pCur){
   sqlite3_int64 (*xFn)(void*) = origBtreeMaxRecordSize;
   return xFn(pCur->pOrigCursor);
 }
-i64 origCursorOffsetVt(BtCursor *pCur){
+static i64 origCursorOffsetVt(BtCursor *pCur){
   return origBtreeOffset(pCur->pOrigCursor);
 }
-int origCursorInsertVt(BtCursor *pCur, const BtreePayload *pPayload, int flags, int seekResult){
+static int origCursorInsertVt(BtCursor *pCur, const BtreePayload *pPayload, int flags, int seekResult){
   return origBtreeInsert(pCur->pOrigCursor, pPayload, flags, seekResult);
 }
-int origCursorDeleteVt(BtCursor *pCur, u8 flags){
+static int origCursorDeleteVt(BtCursor *pCur, u8 flags){
   return origBtreeDelete(pCur->pOrigCursor, flags);
 }
-int origCursorTransferRowVt(BtCursor *pDest, BtCursor *pSrc, i64 iKey){
+static int origCursorTransferRowVt(BtCursor *pDest, BtCursor *pSrc, i64 iKey){
   return origBtreeTransferRow(pDest->pOrigCursor, pSrc->pOrigCursor, iKey);
 }
-void origCursorClearCursorVt(BtCursor *pCur){
+static void origCursorClearCursorVt(BtCursor *pCur){
   origBtreeClearCursor(pCur->pOrigCursor);
 }
-int origCursorCountVt(sqlite3 *db, BtCursor *pCur, i64 *pnEntry){
+static int origCursorCountVt(sqlite3 *db, BtCursor *pCur, i64 *pnEntry){
   return origBtreeCount(db, pCur->pOrigCursor, pnEntry);
 }
-int origCursorCountRangeVt(
+static int origCursorCountRangeVt(
   sqlite3 *db,
   BtCursor *pCur,
   i64 iLower,
@@ -284,7 +284,7 @@ int origCursorCountRangeVt(
 ){
   return origBtreeCountRange(db, pCur->pOrigCursor, iLower, iUpper, pnEntry);
 }
-int origCursorCountIndexRangeVt(
+static int origCursorCountIndexRangeVt(
   sqlite3 *db,
   BtCursor *pCur,
   UnpackedRecord *pLower,
@@ -294,44 +294,131 @@ int origCursorCountIndexRangeVt(
   return origBtreeCountIndexRange(db, pCur->pOrigCursor,
                                   pLower, pUpper, pnEntry);
 }
-i64 origCursorRowCountEstVt(BtCursor *pCur){
+static i64 origCursorRowCountEstVt(BtCursor *pCur){
   if( !pCur->pOrigCursor ) return -1;
   return origBtreeRowCountEst(pCur->pOrigCursor);
 }
-void origCursorCursorPinVt(BtCursor *pCur){
+static void origCursorCursorPinVt(BtCursor *pCur){
   origBtreeCursorPin(pCur->pOrigCursor);
 }
-void origCursorCursorUnpinVt(BtCursor *pCur){
+static void origCursorCursorUnpinVt(BtCursor *pCur){
   origBtreeCursorUnpin(pCur->pOrigCursor);
 }
 /* A cursor whose open failed has no stock cursor behind it. */
-void origCursorCursorHintFlagsVt(BtCursor *pCur, unsigned x){
+static void origCursorCursorHintFlagsVt(BtCursor *pCur, unsigned x){
   if( pCur->pOrigCursor ) origBtreeCursorHintFlags(pCur->pOrigCursor, x);
 }
-int origCursorCursorHasHintVt(BtCursor *pCur, unsigned int mask){
+static int origCursorCursorHasHintVt(BtCursor *pCur, unsigned int mask){
   return pCur->pOrigCursor && origBtreeCursorHasHint(pCur->pOrigCursor, mask);
 }
 #ifndef SQLITE_OMIT_INCRBLOB
-int origCursorPayloadCheckedVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
+static int origCursorPayloadCheckedVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   int (*xFn)(void*, u32, u32, void*) = origBtreePayloadChecked;
   return xFn(pCur->pOrigCursor, offset, amt, pBuf);
 }
-int origCursorPutDataVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
+static int origCursorPutDataVt(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   return origBtreePutData(pCur->pOrigCursor, offset, amt, pBuf);
 }
-void origCursorIncrblobCursorVt(BtCursor *pCur){
+static void origCursorIncrblobCursorVt(BtCursor *pCur){
   /* Stock incrblob reseeks on write; omitting this left blob handles stale. */
   origBtreeIncrblobCursor(pCur->pOrigCursor);
 }
 #endif
 #ifndef NDEBUG
-int origCursorCursorIsValidVt(BtCursor *pCur){
+static int origCursorCursorIsValidVt(BtCursor *pCur){
   (void)pCur;
   return 1;
 }
 #endif
-int origCursorCursorIsValidNNVt(BtCursor *pCur){
+static int origCursorCursorIsValidNNVt(BtCursor *pCur){
   return origBtreeCursorIsValidNN(pCur->pOrigCursor);
 }
+
+const struct BtreeOps origBtreeVtOps = {
+  origBtreeCloseVt,
+  origBtreeNewDbVt,
+  origBtreeSetCacheSizeVt,
+  origBtreeSetSpillSizeVt,
+  origBtreeSetMmapLimitVt,
+  origBtreeSetPagerFlagsVt,
+  origBtreeSetPageSizeVt,
+  origBtreeGetPageSizeVt,
+  origBtreeMaxPageCountVt,
+  origBtreeLastPageVt,
+  origBtreeSecureDeleteVt,
+  origBtreeGetRequestedReserveVt,
+  origBtreeGetReserveNoMutexVt,
+  origBtreeSetAutoVacuumVt,
+  origBtreeGetAutoVacuumVt,
+  origBtreeIncrVacuumVt,
+  origBtreeGetFilenameVt,
+  origBtreeGetJournalnameVt,
+  origBtreeIsReadonlyVt,
+  origBtreeBeginTransVt,
+  origBtreeCommitPhaseOneVt,
+  origBtreeCommitPhaseTwoVt,
+  origBtreeCommitVt,
+  origBtreeRollbackVt,
+  origBtreeBeginStmtVt,
+  origBtreeSavepointVt,
+  origBtreeTxnStateVt,
+  origBtreeCreateTableVt,
+  origBtreeDropTableVt,
+  origBtreeClearTableVt,
+  origBtreeGetMetaVt,
+  origBtreeUpdateMetaVt,
+  origBtreeSchemaVt,
+  origBtreeSchemaLockedVt,
+  origBtreeLockTableVt,
+  origBtreeCursorVt,
+  origBtreeEnterVt,
+  origBtreeLeaveVt,
+  origBtreePagerVt,
+#ifdef SQLITE_DEBUG
+  origBtreeClosesWithCursorVt,
+#endif
+};
+
+const struct BtCursorOps origCursorVtOps = {
+  origCursorClearTableOfCursorVt,
+  origCursorCloseCursorVt,
+  origCursorCursorHasMovedVt,
+  origCursorCursorRestoreVt,
+  origCursorFirstVt,
+  origCursorLastVt,
+  origCursorNextVt,
+  origCursorPreviousVt,
+  origCursorEofVt,
+  origCursorIsEmptyVt,
+  origCursorTableMovetoVt,
+  origCursorIndexMovetoVt,
+  origCursorIntegerKeyVt,
+  origCursorPayloadSizeVt,
+  origCursorPayloadVt,
+  origCursorPayloadFetchVt,
+  origCursorMaxRecordSizeVt,
+  origCursorOffsetVt,
+  origCursorInsertVt,
+  origCursorDeleteVt,
+  origCursorTransferRowVt,
+  origCursorClearCursorVt,
+  origCursorCountVt,
+  origCursorCountRangeVt,
+  origCursorCountIndexRangeVt,
+  origCursorRowCountEstVt,
+  origCursorCursorPinVt,
+  origCursorCursorUnpinVt,
+  origCursorCursorHintFlagsVt,
+  origCursorCursorHasHintVt,
+#ifndef SQLITE_OMIT_INCRBLOB
+  origCursorPayloadCheckedVt,
+  origCursorPutDataVt,
+  origCursorIncrblobCursorVt,
+#endif
+#ifndef NDEBUG
+  origCursorCursorIsValidVt,
+#endif
+  origCursorCursorIsValidNNVt,
+};
 
 #endif /* DOLTLITE_PROLLY */

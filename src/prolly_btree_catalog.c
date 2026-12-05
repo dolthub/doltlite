@@ -2,7 +2,7 @@
 
 #include "prolly_btree_int.h"
 
-u32 prollyBtreeGetU32LE(const u8 *p){
+static u32 prollyBtreeGetU32LE(const u8 *p){
   return ((u32)p[0]) | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
 }
 
@@ -36,12 +36,7 @@ void catRemove(Catalog *cat, Pgno iTable){
   for(i=0; i<cat->n; i++){
     if( cat->a[i].iTable==iTable ){
       sqlite3_free(cat->a[i].zName);
-      if( cat->a[i].pPending ){
-        ProllyMutMap *pMap = (ProllyMutMap*)cat->a[i].pPending;
-        prollyMutMapFree(pMap);
-        sqlite3_free(pMap);
-        cat->a[i].pPending = 0;
-      }
+      tableEntryFreePending(&cat->a[i]);
       if( i<cat->n-1 ){
         memmove(&cat->a[i], &cat->a[i+1],
                 (cat->n-i-1)*(int)sizeof(struct TableEntry));
@@ -62,12 +57,7 @@ void catFree(Catalog *cat){
   assert( cat!=0 );
   for(k=0; k<cat->n; k++){
     sqlite3_free(cat->a[k].zName);
-    if( cat->a[k].pPending ){
-      ProllyMutMap *pMap = (ProllyMutMap*)cat->a[k].pPending;
-      prollyMutMapFree(pMap);
-      sqlite3_free(pMap);
-      cat->a[k].pPending = 0;
-    }
+    tableEntryFreePending(&cat->a[k]);
   }
   sqlite3_free(cat->a);
   cat->a = 0;
@@ -157,17 +147,21 @@ int rollbackNeedsSchemaReset(Btree *pBtree){
       || hasActiveSchemaProgram(pBtree);
 }
 
+static void faultCursor(BtCursor *p, int errCode){
+  p->eState = CURSOR_FAULT;
+  p->skipNext = errCode;
+  p->pMutMap = 0;
+  CLEAR_CACHED_PAYLOAD(p);
+  clearMergeCursorState(p);
+  prollyCursorReleaseAll(&p->pCur);
+}
+
 void invalidateCursors(BtShared *pBt, Pgno iTable, int errCode){
   BtCursor *p;
   assert( pBt!=0 );
   for(p=pBt->pCursor; p; p=p->pNext){
     if( iTable==0 || p->pgnoRoot==iTable ){
-      p->eState = CURSOR_FAULT;
-      p->skipNext = errCode;
-      p->pMutMap = 0;
-      CLEAR_CACHED_PAYLOAD(p);
-      clearMergeCursorState(p);
-      prollyCursorReleaseAll(&p->pCur);
+      faultCursor(p, errCode);
     }
   }
 }
@@ -237,15 +231,6 @@ static void invalidateCursorsFinished(sqlite3 *db, BtShared *pBt){
   }
 }
 
-static void faultIncrblobCursor(BtCursor *p){
-  p->eState = CURSOR_FAULT;
-  p->skipNext = SQLITE_ABORT;
-  p->pMutMap = 0;
-  CLEAR_CACHED_PAYLOAD(p);
-  clearMergeCursorState(p);
-  prollyCursorReleaseAll(&p->pCur);
-}
-
 /* Abort incrblob handles on this row; skip when the writer is itself incrblob. */
 void prollyInvalidateIncrblobCursors(BtShared *pBt, Pgno pgnoRoot,
                                       i64 iRow, int isClearTable){
@@ -260,7 +245,7 @@ void prollyInvalidateIncrblobCursors(BtShared *pBt, Pgno pgnoRoot,
         if( p->cachedIntKey!=iRow ) continue;
       }
     }
-    faultIncrblobCursor(p);
+    faultCursor(p, SQLITE_ABORT);
   }
 }
 
@@ -288,7 +273,7 @@ void prollyInvalidateIncrblobCursorsByKey(BtShared *pBt, Pgno pgnoRoot,
      || (nKey>0 && memcmp(pCursorKey, pKey, nKey)!=0) ){
       continue;
     }
-    faultIncrblobCursor(p);
+    faultCursor(p, SQLITE_ABORT);
   }
 }
 
@@ -868,61 +853,6 @@ static int schemaCatalogRowIsClusteredPrimaryKey(
   return 0;
 }
 
-typedef struct SchemaFieldValue SchemaFieldValue;
-struct SchemaFieldValue {
-  int eType;
-  i64 i;
-  const void *p;
-  int n;
-};
-
-static u32 schemaCatalogSerialType(const SchemaFieldValue *pMem, u32 *pLen){
-  if( pMem->eType == SQLITE_NULL ){ *pLen = 0; return 0; }
-  if( pMem->eType == SQLITE_INTEGER ){
-    i64 v = pMem->i;
-    if( v==0 ){ *pLen = 0; return 8; }
-    if( v==1 ){ *pLen = 0; return 9; }
-    if( v>=-128 && v<=127 ){ *pLen = 1; return 1; }
-    if( v>=-32768 && v<=32767 ){ *pLen = 2; return 2; }
-    if( v>=-8388608 && v<=8388607 ){ *pLen = 3; return 3; }
-    if( v>=-2147483648LL && v<=2147483647LL ){ *pLen = 4; return 4; }
-    if( v>=-140737488355328LL && v<=140737488355327LL ){ *pLen = 6; return 5; }
-    *pLen = 8; return 6;
-  }
-  if( pMem->eType == SQLITE_TEXT ){
-    *pLen = (u32)pMem->n;
-    return (u32)(pMem->n * 2 + 13);
-  }
-  *pLen = 0;
-  return 0;
-}
-
-static void schemaCatalogWriteIntBe(u8 *pOut, i64 v, int nByte){
-  int i;
-  for(i=nByte-1; i>=0; i--){
-    pOut[i] = (u8)(v & 0xFF);
-    v >>= 8;
-  }
-}
-
-static void schemaCatalogSerialPut(u8 *pOut, const SchemaFieldValue *pMem, u32 serialType){
-  switch( serialType ){
-    case 0:
-    case 8:
-    case 9:
-      return;
-    case 1: schemaCatalogWriteIntBe(pOut, pMem->i, 1); return;
-    case 2: schemaCatalogWriteIntBe(pOut, pMem->i, 2); return;
-    case 3: schemaCatalogWriteIntBe(pOut, pMem->i, 3); return;
-    case 4: schemaCatalogWriteIntBe(pOut, pMem->i, 4); return;
-    case 5: schemaCatalogWriteIntBe(pOut, pMem->i, 6); return;
-    case 6: schemaCatalogWriteIntBe(pOut, pMem->i, 8); return;
-    default:
-      if( serialType>=13 ) memcpy(pOut, pMem->p, (size_t)pMem->n);
-      return;
-  }
-}
-
 static u8 *buildSchemaCatalogRecord(
   const char *zType,
   const char *zName,
@@ -931,12 +861,7 @@ static u8 *buildSchemaCatalogRecord(
   const char *zSql,
   int *pnOut
 ){
-  SchemaFieldValue aMem[5];
-  u32 aType[5];
-  u32 aLen[5];
-  int i, hdrSize = 0, bodySize = 0, pos;
-  u8 *pOut, *pHdr, *pBody;
-
+  DoltliteSerialValue aMem[5];
   memset(aMem, 0, sizeof(aMem));
   *pnOut = 0;
   aMem[0].eType = SQLITE_TEXT;    aMem[0].p = zType;    aMem[0].n = (int)strlen(zType);
@@ -950,27 +875,7 @@ static u8 *buildSchemaCatalogRecord(
   }else{
     aMem[4].eType = SQLITE_NULL;
   }
-
-  for(i=0; i<5; i++){
-    aType[i] = schemaCatalogSerialType(&aMem[i], &aLen[i]);
-    hdrSize += sqlite3VarintLen(aType[i]);
-    bodySize += (int)aLen[i];
-  }
-  hdrSize += sqlite3VarintLen(hdrSize);
-  pOut = sqlite3_malloc(hdrSize + bodySize);
-  if( !pOut ) return 0;
-  pos = sqlite3PutVarint(pOut, hdrSize);
-  pHdr = pOut + pos;
-  pBody = pOut + hdrSize;
-  for(i=0; i<5; i++){
-    pHdr += sqlite3PutVarint(pHdr, aType[i]);
-    if( aLen[i]>0 ){
-      schemaCatalogSerialPut(pBody, &aMem[i], aType[i]);
-      pBody += aLen[i];
-    }
-  }
-  *pnOut = hdrSize + bodySize;
-  return pOut;
+  return doltliteBuildRecord(aMem, 5, pnOut);
 }
 
 static int loadSchemaCatalogRows(
@@ -1353,17 +1258,6 @@ static int appendFallbackSchemaCatalogRows(
                                            bVirtualTables, &pSet);
   sqlite3BitvecDestroy(pSet);
   return rc;
-}
-
-int doltliteSerializeCatalogEntries(
-  sqlite3 *db,
-  struct TableEntry *aTables,
-  int nTables,
-  u8 **ppOut,
-  int *pnOut
-){
-  return doltliteSerializeCatalogEntriesWithFallbackSchema(
-      db, aTables, nTables, 0, 0, 0, ppOut, pnOut);
 }
 
 int doltliteDisjoinCatalogEntries(
@@ -2235,8 +2129,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
   q = buf;
 
   *q++ = CATALOG_FORMAT_V5;
-  q[0]=(u8)nTables; q[1]=(u8)(nTables>>8);
-  q[2]=(u8)(nTables>>16); q[3]=(u8)(nTables>>24);
+  putU32LE(q, (u32)nTables);
   q += 4;
   putU32LE(q, userVersion);
   q += 4;
@@ -2249,7 +2142,7 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
     int nType = e->zType ? (int)strlen(e->zType) : 0;
     int nName = e->zName ? (int)strlen(e->zName) : 0;
     int nTbl = e->zTblName ? (int)strlen(e->zTblName) : 0;
-    q[0]=(u8)pg; q[1]=(u8)(pg>>8); q[2]=(u8)(pg>>16); q[3]=(u8)(pg>>24);
+    putU32LE(q, pg);
     q += 4;
     *q++ = e->flags;
     memcpy(q, e->root.data, PROLLY_HASH_SIZE);
@@ -2280,66 +2173,59 @@ cleanup:
   return rc;
 }
 
-int doltliteSerializeCatalogEntriesWithFallbackSchema(
+static int serializeCatalogEntriesDb(
   sqlite3 *db,
-  struct TableEntry *aTables,
-  int nTables,
-  SchemaEntry *aFallbackSchema,
-  int nFallbackSchema,
+  struct TableEntry *aTables, int nTables,
+  SchemaEntry *aFallbackSchema, int nFallbackSchema,
+  int bForeignDomain,
   const ProllyHash *pMetaCatalog,
-  u8 **ppOut,
-  int *pnOut
+  u8 **ppOut, int *pnOut
 ){
   if( !db ) return SQLITE_MISUSE;
   if( db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
   return doltliteSerializeCatalogEntriesForBtreeImpl(
       db->aDb[0].pBt, aTables, nTables,
+      aFallbackSchema, nFallbackSchema, bForeignDomain, pMetaCatalog,
+      ppOut, pnOut);
+}
+
+int doltliteSerializeCatalogEntries(
+  sqlite3 *db, struct TableEntry *aTables, int nTables, u8 **ppOut, int *pnOut
+){
+  return serializeCatalogEntriesDb(db, aTables, nTables, 0, 0, 0, 0, ppOut, pnOut);
+}
+
+int doltliteSerializeCatalogEntriesWithFallbackSchema(
+  sqlite3 *db, struct TableEntry *aTables, int nTables,
+  SchemaEntry *aFallbackSchema, int nFallbackSchema,
+  const ProllyHash *pMetaCatalog, u8 **ppOut, int *pnOut
+){
+  return serializeCatalogEntriesDb(db, aTables, nTables,
       aFallbackSchema, nFallbackSchema, 0, pMetaCatalog, ppOut, pnOut);
 }
 
 int doltliteSerializeCatalogEntriesForeignDomain(
-  sqlite3 *db,
-  struct TableEntry *aTables,
-  int nTables,
-  SchemaEntry *aFallbackSchema,
-  int nFallbackSchema,
-  u8 **ppOut,
-  int *pnOut
+  sqlite3 *db, struct TableEntry *aTables, int nTables,
+  SchemaEntry *aFallbackSchema, int nFallbackSchema, u8 **ppOut, int *pnOut
 ){
-  if( !db ) return SQLITE_MISUSE;
-  if( db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
-  return doltliteSerializeCatalogEntriesForBtreeImpl(
-      db->aDb[0].pBt, aTables, nTables,
+  return serializeCatalogEntriesDb(db, aTables, nTables,
       aFallbackSchema, nFallbackSchema, 1, 0, ppOut, pnOut);
 }
 
 /* As above, and every virtual table row of the fallback schema is kept. */
 int doltliteSerializeCatalogEntriesKeepVirtual(
-  sqlite3 *db,
-  struct TableEntry *aTables,
-  int nTables,
-  SchemaEntry *aFallbackSchema,
-  int nFallbackSchema,
-  u8 **ppOut,
-  int *pnOut
+  sqlite3 *db, struct TableEntry *aTables, int nTables,
+  SchemaEntry *aFallbackSchema, int nFallbackSchema, u8 **ppOut, int *pnOut
 ){
-  if( !db ) return SQLITE_MISUSE;
-  if( db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
-  return doltliteSerializeCatalogEntriesForBtreeImpl(
-      db->aDb[0].pBt, aTables, nTables,
+  return serializeCatalogEntriesDb(db, aTables, nTables,
       aFallbackSchema, nFallbackSchema, 3, 0, ppOut, pnOut);
 }
 
 int doltliteSerializeCatalogEntriesFromCatalog(
-  sqlite3 *db,
-  struct TableEntry *aTables,
-  int nTables,
-  const ProllyHash *pSource,
-  u8 **ppOut,
-  int *pnOut
+  sqlite3 *db, struct TableEntry *aTables, int nTables,
+  const ProllyHash *pSource, u8 **ppOut, int *pnOut
 ){
-  return doltliteSerializeCatalogEntriesForBtreeImpl(
-      db->aDb[0].pBt, aTables, nTables, 0, 0, 1, pSource, ppOut, pnOut);
+  return serializeCatalogEntriesDb(db, aTables, nTables, 0, 0, 1, pSource, ppOut, pnOut);
 }
 
 static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
@@ -2469,10 +2355,8 @@ static int catalogSchemaCookie(
   buf = sqlite3_malloc(nData+16);
   if( !buf ) return SQLITE_NOMEM;
   buf[n++] = (u8)iFormat;
-  buf[n++] = (u8)(nTables & 0xff);
-  buf[n++] = (u8)((nTables>>8) & 0xff);
-  buf[n++] = (u8)((nTables>>16) & 0xff);
-  buf[n++] = (u8)((nTables>>24) & 0xff);
+  putU32LE(buf + n, (u32)nTables);
+  n += 4;
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     const u8 *pEntryStart = q;
@@ -2491,20 +2375,14 @@ static int catalogSchemaCookie(
   if( q!=end ) goto walk_mismatch;
   prollyHashCompute(buf, n, &h);
   sqlite3_free(buf);
-  *pCookie = ((((u32)h.data[0])
-        | ((u32)h.data[1] << 8)
-        | ((u32)h.data[2] << 16)
-        | ((u32)h.data[3] << 24)) | 1);
+  *pCookie = prollyBtreeGetU32LE(h.data) | 1;
   return SQLITE_OK;
 
 walk_mismatch:
 whole_blob:
   sqlite3_free(buf);
   prollyHashCompute(data, nData, &h);
-  *pCookie = ((((u32)h.data[0])
-        | ((u32)h.data[1] << 8)
-        | ((u32)h.data[2] << 16)
-        | ((u32)h.data[3] << 24)) | 1);
+  *pCookie = prollyBtreeGetU32LE(h.data) | 1;
   return SQLITE_OK;
 }
 
@@ -2674,18 +2552,10 @@ static int serializeCatalogOverPending(Btree *pBtree, u8 **ppOut, int *pnOut){
   for(i=0; i<pBtree->cat.n; i++) aLive[i] = pBtree->cat.a[i].root;
   for(i=0; rc==SQLITE_OK && i<pBtree->cat.n; i++){
     struct TableEntry *pTE = &pBtree->cat.a[i];
-    ProllyMutator mut;
     if( !pTE->pPending || prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending) ){
       continue;
     }
-    memset(&mut, 0, sizeof(mut));
-    mut.pStore = pBt->pStore;
-    mut.pCache = &pBt->cache;
-    mut.oldRoot = pTE->root;
-    mut.pEdits = (ProllyMutMap*)pTE->pPending;
-    mut.flags = pTE->flags;
-    rc = prollyMutateFlush(&mut);
-    if( rc==SQLITE_OK ) pTE->root = mut.newRoot;
+    rc = flushPendingToScratchRoot(pBt, pTE, &pTE->root);
   }
   if( rc==SQLITE_OK ) rc = serializeCatalog(pBtree, ppOut, pnOut);
   for(i=0; i<pBtree->cat.n; i++) pBtree->cat.a[i].root = aLive[i];
@@ -3006,15 +2876,47 @@ int doltliteSwitchCatalog(sqlite3 *db, const ProllyHash *catHash){
 
   pBtree->bMasterRootChangedTxn = 1;
   btreeBumpLocalDataVersion(pBtree);
-
-  if( pBtree->db ){
-    sqlite3ExpirePreparedStatements(pBtree->db, 0);
-    sqlite3ResetAllSchemasOfConnection(pBtree->db);
-  }else{
-    invalidateSchema(pBtree);
-  }
+  resetConnectionSchema(pBtree);
 
   return SQLITE_OK;
+}
+
+static void hardResetRestoreOnError(
+  Btree *pBtree,
+  BtShared *pBt,
+  const u8 *oldCatData,
+  int nOldCatData,
+  const DoltVcState *pOldVc,
+  int bRestoreCatalog,
+  int bPostPersist
+){
+  int bRestoreFailed = 0;
+  if( bRestoreCatalog ){
+    btreeFreeCatalogTables(pBtree);
+    if( oldCatData
+     && deserializeCatalog(pBtree, oldCatData, nOldCatData)!=SQLITE_OK ){
+      btreeFreeCatalogTables(pBtree);
+      memset(&pBtree->committedCatalogHash, 0,
+             sizeof(pBtree->committedCatalogHash));
+      pBtree->bCatalogDropped = 1;
+      pBtree->bForceCatalogReload = 1;
+      pBtree->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
+      bRestoreFailed = 1;
+    }
+  }
+  pBtree->vc.stagedCatalog = pOldVc->stagedCatalog;
+  pBtree->vc.isMerging = pOldVc->isMerging;
+  pBtree->vc.mergeCommitHash = pOldVc->mergeCommitHash;
+  pBtree->vc.conflictsCatalogHash = pOldVc->conflictsCatalogHash;
+  if( bPostPersist ){
+    if( bRestoreCatalog ){
+      resetConnectionSchema(pBtree);
+      btreeBumpLocalDataVersion(pBtree);
+    }
+    chunkStoreRollback(pBt->pStore);
+  }else if( bRestoreFailed ){
+    resetConnectionSchema(pBtree);
+  }
 }
 
 static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
@@ -3023,10 +2925,7 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
   ChunkStore *cs;
   u8 *oldCatData = 0;
   int nOldCatData = 0;
-  ProllyHash oldStagedCatalog;
-  u8 oldIsMerging;
-  ProllyHash oldMergeCommitHash;
-  ProllyHash oldConflictsCatalogHash;
+  DoltVcState oldVc;
   u8 *data = 0;
   int nData = 0;
   int bKeepCatalog = 0;
@@ -3053,10 +2952,10 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
     return rc;
   }
 
-  oldStagedCatalog = pBtree->vc.stagedCatalog;
-  oldIsMerging = pBtree->vc.isMerging;
-  oldMergeCommitHash = pBtree->vc.mergeCommitHash;
-  oldConflictsCatalogHash = pBtree->vc.conflictsCatalogHash;
+  oldVc.stagedCatalog = pBtree->vc.stagedCatalog;
+  oldVc.isMerging = pBtree->vc.isMerging;
+  oldVc.mergeCommitHash = pBtree->vc.mergeCommitHash;
+  oldVc.conflictsCatalogHash = pBtree->vc.conflictsCatalogHash;
 
   if( bKeepCatalog ){
     sqlite3_free(data);
@@ -3067,22 +2966,8 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
     sqlite3_free(data);
   }
   if( rc!=SQLITE_OK ){
-    btreeFreeCatalogTables(pBtree);
-    if( oldCatData
-     && deserializeCatalog(pBtree, oldCatData, nOldCatData)!=SQLITE_OK ){
-      btreeFreeCatalogTables(pBtree);
-      memset(&pBtree->committedCatalogHash, 0,
-             sizeof(pBtree->committedCatalogHash));
-      pBtree->bCatalogDropped = 1;
-      pBtree->bForceCatalogReload = 1;
-      pBtree->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
-      resetConnectionSchema(pBtree);
-    }
+    hardResetRestoreOnError(pBtree, pBt, oldCatData, nOldCatData, &oldVc, 1, 0);
     sqlite3_free(oldCatData);
-    pBtree->vc.stagedCatalog = oldStagedCatalog;
-    pBtree->vc.isMerging = oldIsMerging;
-    pBtree->vc.mergeCommitHash = oldMergeCommitHash;
-    pBtree->vc.conflictsCatalogHash = oldConflictsCatalogHash;
     return rc;
   }
 
@@ -3109,33 +2994,9 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
   if( rc==SQLITE_OK ){
     rc = chunkStoreCommitWithBusyHandler(cs, prollyInvokeBusyHandler, pBt);
   }
-  if( rc!=SQLITE_OK && bKeepCatalog ){
-    pBtree->vc.stagedCatalog = oldStagedCatalog;
-    pBtree->vc.isMerging = oldIsMerging;
-    pBtree->vc.mergeCommitHash = oldMergeCommitHash;
-    pBtree->vc.conflictsCatalogHash = oldConflictsCatalogHash;
-    chunkStoreRollback(cs);
-    sqlite3_free(oldCatData);
-    return rc;
-  }
   if( rc!=SQLITE_OK ){
-    btreeFreeCatalogTables(pBtree);
-    if( oldCatData
-     && deserializeCatalog(pBtree, oldCatData, nOldCatData)!=SQLITE_OK ){
-      btreeFreeCatalogTables(pBtree);
-      memset(&pBtree->committedCatalogHash, 0,
-             sizeof(pBtree->committedCatalogHash));
-      pBtree->bCatalogDropped = 1;
-      pBtree->bForceCatalogReload = 1;
-      pBtree->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
-    }
-    pBtree->vc.stagedCatalog = oldStagedCatalog;
-    pBtree->vc.isMerging = oldIsMerging;
-    pBtree->vc.mergeCommitHash = oldMergeCommitHash;
-    pBtree->vc.conflictsCatalogHash = oldConflictsCatalogHash;
-    resetConnectionSchema(pBtree);
-    btreeBumpLocalDataVersion(pBtree);
-    chunkStoreRollback(cs);
+    hardResetRestoreOnError(pBtree, pBt, oldCatData, nOldCatData, &oldVc,
+                            !bKeepCatalog, 1);
     sqlite3_free(oldCatData);
     return rc;
   }
@@ -3226,10 +3087,7 @@ int doltliteVacuumResetCurrentBranch(sqlite3 *db, int iDb, char **pzErrMsg){
   if( rc==SQLITE_OK ){
     pMaster = findTable(p, 1);
     if( pMaster && pMaster->pPending ){
-      ProllyMutMap *pMap = (ProllyMutMap*)pMaster->pPending;
-      prollyMutMapFree(pMap);
-      sqlite3_free(pMap);
-      pMaster->pPending = 0;
+      tableEntryFreePending(pMaster);
       refreshCursorMutMapAliases(p, p->pBt, 1, 0);
     }
     rc = sqlite3BtreeNewDb(p);

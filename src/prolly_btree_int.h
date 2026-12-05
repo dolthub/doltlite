@@ -24,21 +24,6 @@
 #include <string.h>
 #include <assert.h>
 
-#define SERIAL_TYPE_NULL      0
-#define SERIAL_TYPE_INT8      1
-#define SERIAL_TYPE_INT16     2
-#define SERIAL_TYPE_INT24     3
-#define SERIAL_TYPE_INT32     4
-#define SERIAL_TYPE_INT48     5
-#define SERIAL_TYPE_INT64     6
-#define SERIAL_TYPE_FLOAT64   7
-#define SERIAL_TYPE_ZERO      8
-#define SERIAL_TYPE_ONE       9
-#define SERIAL_TYPE_TEXT_BASE 13
-#define SERIAL_TYPE_BLOB_BASE 12
-#define MAX_RECORD_FIELDS    256
-#define MAX_ONEBYTE_HEADER   126
-
 void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead);
 char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName);
 int doltliteUpdateSchemaHashesForBtree(Btree *pBtree);
@@ -55,18 +40,6 @@ int doltliteResolveOpenRevision(
 int doltliteStoreLacksRefCommit(ChunkStore*);
 int doltliteResolveTableName(sqlite3 *db, const char *zTable, Pgno *piTable);
 char *doltliteResolveTableNumber(sqlite3 *db, Pgno iTable);
-int doltliteSerializeCatalogEntriesWithFallbackSchema(
-  sqlite3 *db,
-  struct TableEntry *aTables,
-  int nTables,
-  SchemaEntry *aFallbackSchema,
-  int nFallbackSchema,
-  const ProllyHash *pMetaCatalog,
-  u8 **ppOut,
-  int *pnOut
-);
-
-u32 prollyBtreeGetU32LE(const u8 *p);
 
 #ifndef TRANS_NONE
 #define TRANS_NONE  0
@@ -565,9 +538,18 @@ static inline void removeTable(Btree *p, Pgno iTable){
 }
 void clearMergeCursorState(BtCursor *pCur);
 
+static SQLITE_INLINE void tableEntryFreePending(struct TableEntry *pTE){
+  if( pTE && pTE->pPending ){
+    ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
+    prollyMutMapFree(pMap);
+    sqlite3_free(pMap);
+    pTE->pPending = 0;
+  }
+}
+
 /* Cursors alias the pending map of a TableEntry; a statement left open
 ** across a catalog swap would otherwise reach the freed entry. */
-static inline void btreeFreeCatalogTables(Btree *p){
+static inline void btreeDetachCatalogCursors(Btree *p){
   BtCursor *pC;
   sqlite3BtreeClearSqlRowidCache(p, 0);
   for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
@@ -576,6 +558,10 @@ static inline void btreeFreeCatalogTables(Btree *p){
     CLEAR_CACHED_PAYLOAD(pC);
     clearMergeCursorState(pC);
   }
+}
+
+static inline void btreeFreeCatalogTables(Btree *p){
+  btreeDetachCatalogCursors(p);
   catFree(&p->cat);
 }
 
@@ -593,12 +579,12 @@ int prollyBaseBytesOverPendingDelete(BtCursor *pCur,
                                      void *pAbsentCtx,
                                      u8 **ppKeep, int *pnKeep);
 int prollyBtCursorCurrentSortKey(BtCursor *pCur, const u8 **ppKey, int *pnKey);
-int prollyIndexMovetoExactSortKey(BtCursor *pCur, const u8 *pKey, int nKey,
-                                  int *pRes);
 int flushIfNeeded(BtCursor *pCur);
 int flushScanDeletes(BtCursor *pCur);
 int flushPendingForTable(Btree *pBtree, BtShared *pBt,
                                 struct TableEntry *pTE, int clearInPlace);
+int flushPendingToScratchRoot(BtShared *pBt, const struct TableEntry *pTE,
+                              ProllyHash *pNewRoot);
 int cacheCursorPayloadCopy(BtCursor *pCur, const u8 *pData, int nData);
 int serializeUnpackedRecordBuffer(
   UnpackedRecord *pRec, u8 **ppBuf, int *pnAlloc, int *pnOut
@@ -632,28 +618,8 @@ int prollyBtreeCursorCurrentTreeValueCopy(
 int cacheCursorPayloadReconstructed(
   BtCursor *pCur, const u8 *pSortKey, int nSortKey
 );
-int prollyBtCursorNext(BtCursor *pCur, int flags);
-int prollyBtCursorPrevious(BtCursor *pCur, int flags);
 int prollyBtreeClose(Btree*);
-int prollyBtreeNewDb(Btree*);
-int prollyBtreeSetCacheSize(Btree*, int);
-int prollyBtreeSetSpillSize(Btree*, int);
 void prollyBtreeRefreshIndexBudget(Btree*);
-int prollyBtreeSetMmapLimit(Btree*, sqlite3_int64);
-int prollyBtreeSetPagerFlags(Btree*, unsigned);
-int prollyBtreeSetPageSize(Btree*, int, int, int);
-int prollyBtreeGetPageSize(Btree*);
-Pgno prollyBtreeMaxPageCount(Btree*, Pgno);
-Pgno prollyBtreeLastPage(Btree*);
-int prollyBtreeSecureDelete(Btree*, int);
-int prollyBtreeGetRequestedReserve(Btree*);
-int prollyBtreeGetReserveNoMutex(Btree*);
-int prollyBtreeSetAutoVacuum(Btree*, int);
-int prollyBtreeGetAutoVacuum(Btree*);
-int prollyBtreeIncrVacuum(Btree*);
-const char *prollyBtreeGetFilename(Btree*);
-const char *prollyBtreeGetJournalname(Btree*);
-int prollyBtreeIsReadonly(Btree*);
 int prollyBtreeBeginTrans(Btree*, int, int*);
 int prollyBtreeCommitPhaseOne(Btree*, const char*);
 int prollyBtreeCommitPhaseTwo(Btree*, int);
@@ -661,70 +627,8 @@ int prollyBtreeCommit(Btree*);
 int prollyBtreeRollback(Btree*, int, int);
 int prollyBtreeBeginStmt(Btree*, int);
 int prollyBtreeSavepoint(Btree*, int, int);
-int prollyBtreeTxnState(Btree*);
-int prollyBtreeCreateTable(Btree*, Pgno*, int);
-int prollyBtreeDropTable(Btree*, int, int*);
-int prollyBtreeClearTable(Btree*, int, i64*);
-void prollyBtreeGetMeta(Btree*, int, u32*);
-int prollyBtreeUpdateMeta(Btree*, int, u32);
-void *prollyBtreeSchema(Btree*, int, void(*)(void*));
-int prollyBtreeSchemaLocked(Btree*);
-int prollyBtreeLockTable(Btree*, int, u8);
-int prollyBtreeCursor(Btree*, Pgno, int, struct KeyInfo*, BtCursor*);
-void prollyBtreeEnter(Btree*);
-void prollyBtreeLeave(Btree*);
-struct Pager *prollyBtreePager(Btree*);
-#ifdef SQLITE_DEBUG
-int prollyBtreeClosesWithCursor(Btree*, BtCursor*);
-#endif
 int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db);
-int origBtreeCloseVt(Btree*);
-int origBtreeNewDbVt(Btree*);
-int origBtreeSetCacheSizeVt(Btree*, int);
-int origBtreeSetSpillSizeVt(Btree*, int);
-int origBtreeSetMmapLimitVt(Btree*, sqlite3_int64);
-int origBtreeSetPagerFlagsVt(Btree*, unsigned);
-int origBtreeSetPageSizeVt(Btree*, int, int, int);
-int origBtreeGetPageSizeVt(Btree*);
-Pgno origBtreeMaxPageCountVt(Btree*, Pgno);
-Pgno origBtreeLastPageVt(Btree*);
-int origBtreeSecureDeleteVt(Btree*, int);
-int origBtreeGetRequestedReserveVt(Btree*);
-int origBtreeGetReserveNoMutexVt(Btree*);
-int origBtreeSetAutoVacuumVt(Btree*, int);
-int origBtreeGetAutoVacuumVt(Btree*);
-int origBtreeIncrVacuumVt(Btree*);
-const char *origBtreeGetFilenameVt(Btree*);
-const char *origBtreeGetJournalnameVt(Btree*);
-int origBtreeIsReadonlyVt(Btree*);
-int origBtreeBeginTransVt(Btree*, int, int*);
-int origBtreeCommitPhaseOneVt(Btree*, const char*);
-int origBtreeCommitPhaseTwoVt(Btree*, int);
-int origBtreeCommitVt(Btree*);
-int origBtreeRollbackVt(Btree*, int, int);
-int origBtreeBeginStmtVt(Btree*, int);
-int origBtreeSavepointVt(Btree*, int, int);
-int origBtreeTxnStateVt(Btree*);
-int origBtreeCreateTableVt(Btree*, Pgno*, int);
-int origBtreeDropTableVt(Btree*, int, int*);
-int origBtreeClearTableVt(Btree*, int, i64*);
-void origBtreeGetMetaVt(Btree*, int, u32*);
-int origBtreeUpdateMetaVt(Btree*, int, u32);
-void *origBtreeSchemaVt(Btree*, int, void(*)(void*));
-int origBtreeSchemaLockedVt(Btree*);
-int origBtreeLockTableVt(Btree*, int, u8);
-int origBtreeCursorVt(Btree*, Pgno, int, struct KeyInfo*, BtCursor*);
-void origBtreeEnterVt(Btree*);
-void origBtreeLeaveVt(Btree*);
-struct Pager *origBtreePagerVt(Btree*);
-#ifdef SQLITE_DEBUG
-int origBtreeClosesWithCursorVt(Btree*, BtCursor*);
-#endif
 
-int prollyBtCursorClearTableOfCursor(BtCursor*);
-int prollyBtCursorCloseCursor(BtCursor*);
-int prollyBtCursorCursorHasMoved(BtCursor*);
-int prollyBtCursorCursorRestore(BtCursor*, int*);
 int prollyBtCursorFirst(BtCursor*, int*);
 int prollyBtCursorLast(BtCursor*, int*);
 int prollyBtCursorNext(BtCursor*, int);
@@ -761,47 +665,6 @@ void prollyBtCursorIncrblobCursor(BtCursor*);
 int prollyBtCursorCursorIsValid(BtCursor*);
 #endif
 int prollyBtCursorCursorIsValidNN(BtCursor*);
-
-int origCursorClearTableOfCursorVt(BtCursor*);
-int origCursorCloseCursorVt(BtCursor*);
-int origCursorCursorHasMovedVt(BtCursor*);
-int origCursorCursorRestoreVt(BtCursor*, int*);
-int origCursorFirstVt(BtCursor*, int*);
-int origCursorLastVt(BtCursor*, int*);
-int origCursorNextVt(BtCursor*, int);
-int origCursorPreviousVt(BtCursor*, int);
-int origCursorEofVt(BtCursor*);
-int origCursorIsEmptyVt(BtCursor*, int*);
-int origCursorTableMovetoVt(BtCursor*, i64, int, int*);
-int origCursorIndexMovetoVt(BtCursor*, UnpackedRecord*, int*);
-i64 origCursorIntegerKeyVt(BtCursor*);
-u32 origCursorPayloadSizeVt(BtCursor*);
-int origCursorPayloadVt(BtCursor*, u32, u32, void*);
-const void *origCursorPayloadFetchVt(BtCursor*, u32*);
-sqlite3_int64 origCursorMaxRecordSizeVt(BtCursor*);
-i64 origCursorOffsetVt(BtCursor*);
-int origCursorInsertVt(BtCursor*, const BtreePayload*, int, int);
-int origCursorDeleteVt(BtCursor*, u8);
-int origCursorTransferRowVt(BtCursor*, BtCursor*, i64);
-void origCursorClearCursorVt(BtCursor*);
-int origCursorCountVt(sqlite3*, BtCursor*, i64*);
-int origCursorCountRangeVt(sqlite3*, BtCursor*, i64, i64, i64*);
-int origCursorCountIndexRangeVt(sqlite3*, BtCursor*, UnpackedRecord*,
-                                       UnpackedRecord*, i64*);
-i64 origCursorRowCountEstVt(BtCursor*);
-void origCursorCursorPinVt(BtCursor*);
-void origCursorCursorUnpinVt(BtCursor*);
-void origCursorCursorHintFlagsVt(BtCursor*, unsigned);
-int origCursorCursorHasHintVt(BtCursor*, unsigned int);
-#ifndef SQLITE_OMIT_INCRBLOB
-int origCursorPayloadCheckedVt(BtCursor*, u32, u32, void*);
-int origCursorPutDataVt(BtCursor*, u32, u32, void*);
-void origCursorIncrblobCursorVt(BtCursor*);
-#endif
-#ifndef NDEBUG
-int origCursorCursorIsValidVt(BtCursor*);
-#endif
-int origCursorCursorIsValidNNVt(BtCursor*);
 
 extern const struct BtreeOps prollyBtreeOps;
 extern const struct BtreeOps origBtreeVtOps;
@@ -900,7 +763,7 @@ int unpackedRecordHasNocaseNul(const KeyInfo*, const UnpackedRecord*);
 int sortKeyFromUnpackedRecordBuffer(BtCursor*, UnpackedRecord*, int,
                                     u8**, int*, int*, u8**, int*);
 int sortKeyFromUnpackedForCount(BtCursor*, UnpackedRecord*, u8**, int*, int*);
-int materializeDeferredMergedSeekBackward(BtCursor *pCur);
+int cursorEnsureMaterialized(BtCursor *pCur, int bFaultOnErr);
 int tableEntryIsTableRoot(Btree*, struct TableEntry*, int*);
 int mergeLast(BtCursor *pCur, int *pRes);
 int mergeScan(BtCursor *pCur, int dir, int *pRes);

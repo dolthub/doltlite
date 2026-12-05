@@ -6,7 +6,8 @@
 #include <assert.h>
 #include <limits.h>
 
-static void cacheNoteLargeScan(ProllyCacheEntry *pEntry, ProllyCursor *cur){
+static void cursorTagLoadedEntry(ProllyCursor *cur, ProllyCacheEntry *pEntry){
+  pEntry->bAllowPrefix = cur->bAllowPrefix;
   if( cur->bLargeScan ){
     pEntry->bScanOnly |= PROLLY_CACHE_SCAN_ONLY;
   }else{
@@ -14,10 +15,7 @@ static void cacheNoteLargeScan(ProllyCacheEntry *pEntry, ProllyCursor *cur){
     prollyCacheNotePointRead(cur->pCache, pEntry);
   }
   if( cur->bDropScan ) pEntry->bScanOnly |= PROLLY_CACHE_SCAN_DROP;
-}
-
-static void cacheNoteWriteScan(ProllyCacheEntry *pEntry, int bWrite){
-  if( bWrite ) pEntry->bScanOnly |= PROLLY_CACHE_SCAN_KEEP;
+  if( cur->bWriteScan ) pEntry->bScanOnly |= PROLLY_CACHE_SCAN_KEEP;
 }
 
 /* SQLITE_NOTFOUND when the store cannot lend the chunk in place. */
@@ -92,9 +90,7 @@ static int cacheReadAheadNode(
   if( nData>0 ) memcpy(pCopy, pData, nData);
   pEntry = prollyCachePutOwned(pCache, pHash, pCopy, nData, &rc);
   if( pEntry ){
-    pEntry->bAllowPrefix = cur->bAllowPrefix;
-    cacheNoteLargeScan(pEntry, cur);
-    cacheNoteWriteScan(pEntry, cur->bWriteScan);
+    cursorTagLoadedEntry(cur, pEntry);
     pEntry->bReadAheadUnused = 1;
     prollyCacheRelease(pCache, pEntry);
   }
@@ -147,9 +143,7 @@ static int prollyLoadNodeMaybeSparse(
   }
   rc = loadBorrowedNode(cur->pStore, cur->pCache, pHash, &pEntry);
   if( rc==SQLITE_OK ){
-    pEntry->bAllowPrefix = cur->bAllowPrefix;
-    cacheNoteLargeScan(pEntry, cur);
-    cacheNoteWriteScan(pEntry, cur->bWriteScan);
+    cursorTagLoadedEntry(cur, pEntry);
     *ppEntry = pEntry;
     return SQLITE_OK;
   }
@@ -167,9 +161,7 @@ static int prollyLoadNodeMaybeSparse(
     pEntry = prollyCachePutTransientOwned(pHash, pData, nData, nDataPhys, &rc);
   }
   if( !pEntry ) return rc;
-  pEntry->bAllowPrefix = cur->bAllowPrefix;
-  cacheNoteLargeScan(pEntry, cur);
-  cacheNoteWriteScan(pEntry, cur->bWriteScan);
+  cursorTagLoadedEntry(cur, pEntry);
   *ppEntry = pEntry;
   return SQLITE_OK;
 }
@@ -576,22 +568,36 @@ static ProllyCacheEntry *cursorCurrentLeaf(ProllyCursor *cur){
   return cur->aLevel[cur->iLevel].pEntry;
 }
 
-int prollyCursorSeekInt(ProllyCursor *cur, i64 intKey, int *pRes){
-  int rc;
+static int cursorSeekDescend(
+  ProllyCursor *cur,
+  int bReuseRoot,
+  ProllyCacheEntry *pPrevLeaf,
+  int bInt,
+  i64 intKey,
+  const u8 *pKey,
+  int nKey,
+  int *pRes
+){
   ProllyCacheEntry *pEntry = 0;
   int leafRes;
   int leafIdx;
+  int rc;
 
-  pEntry = cursorCurrentLeaf(cur);
-  if( pEntry && intKey>=prollyNodeIntKey(&pEntry->node, 0)
-   && intKey<=prollyNodeIntKey(&pEntry->node, pEntry->node.nItems-1) ){
-    leafIdx = prollyNodeSearchInt(&pEntry->node, intKey, &leafRes,
-                                 cur->pCache->pStats);
-    return finalizeSeekOnLeaf(cur, pEntry, leafIdx, leafRes, pRes);
+  if( bReuseRoot && cursorCurrentLeaf(cur) ){
+    int i;
+    for(i=1; i<=cur->iLevel; i++){
+      prollyCacheRelease(cur->pCache, cur->aLevel[i].pEntry);
+      cur->aLevel[i].pEntry = 0;
+      cur->aLevel[i].idx = 0;
+    }
+    cur->iLevel = 0;
+    cur->aLevel[0].idx = 0;
+    cur->eState = PROLLY_CURSOR_INVALID;
+    pEntry = cur->aLevel[0].pEntry;
+  }else{
+    rc = initCursorAtRoot(cur, &pEntry);
+    if( rc!=SQLITE_OK ) return rc;
   }
-
-  rc = initCursorAtRoot(cur, &pEntry);
-  if( rc!=SQLITE_OK ) return rc;
   if( cur->eState==PROLLY_CURSOR_EOF ){
     cur->eState = PROLLY_CURSOR_INVALID;
     *pRes = -1;
@@ -600,8 +606,11 @@ int prollyCursorSeekInt(ProllyCursor *cur, i64 intKey, int *pRes){
 
   while( pEntry->node.level>0 ){
     int searchRes;
-    int idx = prollyNodeSearchInt(&pEntry->node, intKey, &searchRes,
-                                 cur->pCache->pStats);
+    int idx = bInt
+        ? prollyNodeSearchInt(&pEntry->node, intKey, &searchRes,
+                              cur->pCache->pStats)
+        : prollyNodeSearchBlob(&pEntry->node, pKey, nKey, &searchRes,
+                               cur->pCache->pStats);
     idx = childIndexForSearchResult(idx, searchRes, pEntry->node.nItems);
     cur->aLevel[cur->iLevel].idx = idx;
     rc = descendToChild(cur, idx, 0, &pEntry);
@@ -613,15 +622,36 @@ int prollyCursorSeekInt(ProllyCursor *cur, i64 intKey, int *pRes){
     *pRes = -1;
     return SQLITE_OK;
   }
-  leafIdx = prollyNodeSearchInt(&pEntry->node, intKey, &leafRes,
-                               cur->pCache->pStats);
+  if( !bInt ){
+    if( pEntry==pPrevLeaf ){
+      cur->nFarSeek = 0;
+    }else if( pPrevLeaf && cur->nFarSeek<PROLLY_CURSOR_FAR_SEEKS ){
+      cur->nFarSeek++;
+    }
+  }
+  leafIdx = bInt
+      ? prollyNodeSearchInt(&pEntry->node, intKey, &leafRes,
+                            cur->pCache->pStats)
+      : prollyNodeSearchBlob(&pEntry->node, pKey, nKey, &leafRes,
+                             cur->pCache->pStats);
   return finalizeSeekOnLeaf(cur, pEntry, leafIdx, leafRes, pRes);
+}
+
+int prollyCursorSeekInt(ProllyCursor *cur, i64 intKey, int *pRes){
+  ProllyCacheEntry *pEntry = cursorCurrentLeaf(cur);
+  if( pEntry && intKey>=prollyNodeIntKey(&pEntry->node, 0)
+   && intKey<=prollyNodeIntKey(&pEntry->node, pEntry->node.nItems-1) ){
+    int leafRes;
+    int leafIdx = prollyNodeSearchInt(&pEntry->node, intKey, &leafRes,
+                                      cur->pCache->pStats);
+    return finalizeSeekOnLeaf(cur, pEntry, leafIdx, leafRes, pRes);
+  }
+  return cursorSeekDescend(cur, 0, 0, 1, intKey, 0, 0, pRes);
 }
 
 int prollyCursorSeekBlob(ProllyCursor *cur,
                          const u8 *pKey, int nKey, int *pRes){
-  int rc;
-  ProllyCacheEntry *pEntry = 0;
+  ProllyCacheEntry *pEntry;
   int leafRes;
   int leafIdx;
   ProllyStats *pStats;
@@ -667,50 +697,7 @@ int prollyCursorSeekBlob(ProllyCursor *cur,
     }
   }
 
-  if( cursorCurrentLeaf(cur) ){
-    int i;
-    for(i=1; i<=cur->iLevel; i++){
-      prollyCacheRelease(cur->pCache, cur->aLevel[i].pEntry);
-      cur->aLevel[i].pEntry = 0;
-      cur->aLevel[i].idx = 0;
-    }
-    cur->iLevel = 0;
-    cur->aLevel[0].idx = 0;
-    cur->eState = PROLLY_CURSOR_INVALID;
-    pEntry = cur->aLevel[0].pEntry;
-  }else{
-    rc = initCursorAtRoot(cur, &pEntry);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  if( cur->eState==PROLLY_CURSOR_EOF ){
-    cur->eState = PROLLY_CURSOR_INVALID;
-    *pRes = -1;
-    return SQLITE_OK;
-  }
-
-  while( pEntry->node.level>0 ){
-    int searchRes;
-    int idx = prollyNodeSearchBlob(&pEntry->node, pKey, nKey, &searchRes,
-                                  cur->pCache->pStats);
-    idx = childIndexForSearchResult(idx, searchRes, pEntry->node.nItems);
-    cur->aLevel[cur->iLevel].idx = idx;
-    rc = descendToChild(cur, idx, 0, &pEntry);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-
-  if( pEntry->node.nItems==0 ){
-    cur->eState = PROLLY_CURSOR_EOF;
-    *pRes = -1;
-    return SQLITE_OK;
-  }
-  if( pEntry==pPrevLeaf ){
-    cur->nFarSeek = 0;
-  }else if( pPrevLeaf && cur->nFarSeek<PROLLY_CURSOR_FAR_SEEKS ){
-    cur->nFarSeek++;
-  }
-  leafIdx = prollyNodeSearchBlob(&pEntry->node, pKey, nKey, &leafRes,
-                                cur->pCache->pStats);
-  return finalizeSeekOnLeaf(cur, pEntry, leafIdx, leafRes, pRes);
+  return cursorSeekDescend(cur, 1, pPrevLeaf, 0, 0, pKey, nKey, pRes);
 }
 
 int prollyCursorIsValid(ProllyCursor *cur){

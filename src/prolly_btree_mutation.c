@@ -3,6 +3,21 @@
 #include "prolly_btree_int.h"
 #include "prolly_diff.h"
 
+#define SERIAL_TYPE_NULL      0
+#define SERIAL_TYPE_INT8      1
+#define SERIAL_TYPE_INT16     2
+#define SERIAL_TYPE_INT24     3
+#define SERIAL_TYPE_INT32     4
+#define SERIAL_TYPE_INT48     5
+#define SERIAL_TYPE_INT64     6
+#define SERIAL_TYPE_FLOAT64   7
+#define SERIAL_TYPE_ZERO      8
+#define SERIAL_TYPE_ONE       9
+#define SERIAL_TYPE_TEXT_BASE 13
+#define SERIAL_TYPE_BLOB_BASE 12
+#define MAX_RECORD_FIELDS    256
+#define MAX_ONEBYTE_HEADER   126
+
 static int keyInfoHasLossyCollation(const KeyInfo *pKeyInfo){
   int i;
   if( !pKeyInfo ) return 0;
@@ -539,9 +554,7 @@ int flushPendingForTable(
       prollyMutMapClear(pMap);
       refreshCursorMutMapAliases(pBtree, pBt, pTE->iTable, pMap);
     }else{
-      prollyMutMapFree(pMap);
-      sqlite3_free(pMap);
-      pTE->pPending = 0;
+      tableEntryFreePending(pTE);
       refreshCursorMutMapAliases(pBtree, pBt, pTE->iTable, 0);
     }
   }else{

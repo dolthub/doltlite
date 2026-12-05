@@ -15,7 +15,6 @@ from pathlib import Path
 
 src = Path(sys.argv[1])
 orig_c = (src / "prolly_btree_orig.c").read_text()
-btree_c = (src / "prolly_btree.c").read_text()
 api_c = (src / "btree_orig_api.c").read_text()
 
 allow = {
@@ -27,7 +26,7 @@ allow = {
 
 m = re.search(
     r"const struct BtCursorOps origCursorVtOps = \{([^}]+)\}",
-    btree_c,
+    orig_c,
 )
 if not m:
     print("lint_orig_btree_adapter: origCursorVtOps not found", file=sys.stderr)

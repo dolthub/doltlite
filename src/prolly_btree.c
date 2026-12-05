@@ -499,181 +499,6 @@ int prollyInvokeBusyHandler(void *pArg){
   return sqlite3InvokeBusyHandler(&pBt->db->busyHandler);
 }
 
-const struct BtreeOps prollyBtreeOps = {
-  prollyBtreeClose,
-  prollyBtreeNewDb,
-  prollyBtreeSetCacheSize,
-  prollyBtreeSetSpillSize,
-  prollyBtreeSetMmapLimit,
-  prollyBtreeSetPagerFlags,
-  prollyBtreeSetPageSize,
-  prollyBtreeGetPageSize,
-  prollyBtreeMaxPageCount,
-  prollyBtreeLastPage,
-  prollyBtreeSecureDelete,
-  prollyBtreeGetRequestedReserve,
-  prollyBtreeGetReserveNoMutex,
-  prollyBtreeSetAutoVacuum,
-  prollyBtreeGetAutoVacuum,
-  prollyBtreeIncrVacuum,
-  prollyBtreeGetFilename,
-  prollyBtreeGetJournalname,
-  prollyBtreeIsReadonly,
-  prollyBtreeBeginTrans,
-  prollyBtreeCommitPhaseOne,
-  prollyBtreeCommitPhaseTwo,
-  prollyBtreeCommit,
-  prollyBtreeRollback,
-  prollyBtreeBeginStmt,
-  prollyBtreeSavepoint,
-  prollyBtreeTxnState,
-  prollyBtreeCreateTable,
-  prollyBtreeDropTable,
-  prollyBtreeClearTable,
-  prollyBtreeGetMeta,
-  prollyBtreeUpdateMeta,
-  prollyBtreeSchema,
-  prollyBtreeSchemaLocked,
-  prollyBtreeLockTable,
-  prollyBtreeCursor,
-  prollyBtreeEnter,
-  prollyBtreeLeave,
-  prollyBtreePager,
-#ifdef SQLITE_DEBUG
-  prollyBtreeClosesWithCursor,
-#endif
-};
-
-const struct BtreeOps origBtreeVtOps = {
-  origBtreeCloseVt,
-  origBtreeNewDbVt,
-  origBtreeSetCacheSizeVt,
-  origBtreeSetSpillSizeVt,
-  origBtreeSetMmapLimitVt,
-  origBtreeSetPagerFlagsVt,
-  origBtreeSetPageSizeVt,
-  origBtreeGetPageSizeVt,
-  origBtreeMaxPageCountVt,
-  origBtreeLastPageVt,
-  origBtreeSecureDeleteVt,
-  origBtreeGetRequestedReserveVt,
-  origBtreeGetReserveNoMutexVt,
-  origBtreeSetAutoVacuumVt,
-  origBtreeGetAutoVacuumVt,
-  origBtreeIncrVacuumVt,
-  origBtreeGetFilenameVt,
-  origBtreeGetJournalnameVt,
-  origBtreeIsReadonlyVt,
-  origBtreeBeginTransVt,
-  origBtreeCommitPhaseOneVt,
-  origBtreeCommitPhaseTwoVt,
-  origBtreeCommitVt,
-  origBtreeRollbackVt,
-  origBtreeBeginStmtVt,
-  origBtreeSavepointVt,
-  origBtreeTxnStateVt,
-  origBtreeCreateTableVt,
-  origBtreeDropTableVt,
-  origBtreeClearTableVt,
-  origBtreeGetMetaVt,
-  origBtreeUpdateMetaVt,
-  origBtreeSchemaVt,
-  origBtreeSchemaLockedVt,
-  origBtreeLockTableVt,
-  origBtreeCursorVt,
-  origBtreeEnterVt,
-  origBtreeLeaveVt,
-  origBtreePagerVt,
-#ifdef SQLITE_DEBUG
-  origBtreeClosesWithCursorVt,
-#endif
-};
-
-
-const struct BtCursorOps prollyCursorOps = {
-  prollyBtCursorClearTableOfCursor,
-  prollyBtCursorCloseCursor,
-  prollyBtCursorCursorHasMoved,
-  prollyBtCursorCursorRestore,
-  prollyBtCursorFirst,
-  prollyBtCursorLast,
-  prollyBtCursorNext,
-  prollyBtCursorPrevious,
-  prollyBtCursorEof,
-  prollyBtCursorIsEmpty,
-  prollyBtCursorTableMoveto,
-  prollyBtCursorIndexMoveto,
-  prollyBtCursorIntegerKey,
-  prollyBtCursorPayloadSize,
-  prollyBtCursorPayload,
-  prollyBtCursorPayloadFetch,
-  prollyBtCursorMaxRecordSize,
-  prollyBtCursorOffset,
-  prollyBtCursorInsert,
-  prollyBtCursorDelete,
-  prollyBtCursorTransferRow,
-  prollyBtCursorClearCursor,
-  prollyBtCursorCount,
-  prollyBtCursorCountRange,
-  prollyBtCursorCountIndexRange,
-  prollyBtCursorRowCountEst,
-  prollyBtCursorCursorPin,
-  prollyBtCursorCursorUnpin,
-  prollyBtCursorCursorHintFlags,
-  prollyBtCursorCursorHasHint,
-#ifndef SQLITE_OMIT_INCRBLOB
-  prollyBtCursorPayloadChecked,
-  prollyBtCursorPutData,
-  prollyBtCursorIncrblobCursor,
-#endif
-#ifndef NDEBUG
-  prollyBtCursorCursorIsValid,
-#endif
-  prollyBtCursorCursorIsValidNN,
-};
-
-const struct BtCursorOps origCursorVtOps = {
-  origCursorClearTableOfCursorVt,
-  origCursorCloseCursorVt,
-  origCursorCursorHasMovedVt,
-  origCursorCursorRestoreVt,
-  origCursorFirstVt,
-  origCursorLastVt,
-  origCursorNextVt,
-  origCursorPreviousVt,
-  origCursorEofVt,
-  origCursorIsEmptyVt,
-  origCursorTableMovetoVt,
-  origCursorIndexMovetoVt,
-  origCursorIntegerKeyVt,
-  origCursorPayloadSizeVt,
-  origCursorPayloadVt,
-  origCursorPayloadFetchVt,
-  origCursorMaxRecordSizeVt,
-  origCursorOffsetVt,
-  origCursorInsertVt,
-  origCursorDeleteVt,
-  origCursorTransferRowVt,
-  origCursorClearCursorVt,
-  origCursorCountVt,
-  origCursorCountRangeVt,
-  origCursorCountIndexRangeVt,
-  origCursorRowCountEstVt,
-  origCursorCursorPinVt,
-  origCursorCursorUnpinVt,
-  origCursorCursorHintFlagsVt,
-  origCursorCursorHasHintVt,
-#ifndef SQLITE_OMIT_INCRBLOB
-  origCursorPayloadCheckedVt,
-  origCursorPutDataVt,
-  origCursorIncrblobCursorVt,
-#endif
-#ifndef NDEBUG
-  origCursorCursorIsValidVt,
-#endif
-  origCursorCursorIsValidNNVt,
-};
-
 struct TableEntry *catFind(Catalog *cat, Pgno iTable){
   int lo = 0, hi;
   assert( cat!=0 );
@@ -928,6 +753,37 @@ int doltliteStoreLacksRefCommit(ChunkStore *cs){
   return 0;
 }
 
+static int btreeOpenCanonicalReadonly(
+  sqlite3_vfs *pVfs,
+  const char *zFilename,
+  sqlite3_file **ppFile,
+  char **pzDup,
+  int *pbOpened
+){
+  int outFlags = 0;
+  int rc;
+  *ppFile = 0;
+  *pzDup = 0;
+  *pbOpened = 0;
+  rc = chunkStoreCanonicalFilename(pVfs, zFilename, pzDup, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  /* The handle stores zPath, not a copy; unixClose logs it on close. */
+  rc = sqlite3OsOpenMalloc(pVfs, *pzDup, ppFile,
+                           SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
+                           &outFlags);
+  if( rc!=SQLITE_OK ){
+    if( *ppFile ){
+      sqlite3OsCloseFree(*ppFile);
+      *ppFile = 0;
+    }
+    sqlite3_free(*pzDup);
+    *pzDup = 0;
+    return SQLITE_OK;
+  }
+  *pbOpened = 1;
+  return SQLITE_OK;
+}
+
 /* Non-empty file: keep doltlite_engine from reinterpreting an existing db. */
 static int doltliteFileHasContent(
   sqlite3_vfs *pVfs,
@@ -936,7 +792,7 @@ static int doltliteFileHasContent(
 ){
   sqlite3_file *pFile = 0;
   int exists = 0;
-  int outFlags = 0;
+  int bOpened = 0;
   i64 sz = 0;
   char *zDup = 0;
   int rc;
@@ -950,15 +806,9 @@ static int doltliteFileHasContent(
   if( rc!=SQLITE_OK ) return rc;
   if( !exists ) return SQLITE_OK;
 
-  rc = chunkStoreCanonicalFilename(pVfs, zFilename, &zDup, 0);
+  rc = btreeOpenCanonicalReadonly(pVfs, zFilename, &pFile, &zDup, &bOpened);
   if( rc!=SQLITE_OK ) return rc;
-  /* The handle stores zPath, not a copy; unixClose logs it on close. */
-  rc = sqlite3OsOpenMalloc(pVfs, zDup, &pFile,
-                           SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
-                           &outFlags);
-  if( rc!=SQLITE_OK ){
-    if( pFile ) sqlite3OsCloseFree(pFile);
-    sqlite3_free(zDup);
+  if( !bOpened ){
     *pHasContent = 1;  /* unreadable is not empty */
     return SQLITE_OK;
   }
@@ -1014,7 +864,7 @@ static int doltliteEmptyFileInSqliteCreation(
 ){
   sqlite3_file *pFile = 0;
   char *zDup = 0;
-  int outFlags = 0;
+  int bOpened = 0;
   int res = 0;
   int rc;
 
@@ -1024,19 +874,13 @@ static int doltliteEmptyFileInSqliteCreation(
     pVfs = sqlite3_vfs_find(0);
     if( !pVfs ) return SQLITE_OK;
   }
-  rc = chunkStoreCanonicalFilename(pVfs, zFilename, &zDup, 0);
+  rc = btreeOpenCanonicalReadonly(pVfs, zFilename, &pFile, &zDup, &bOpened);
   if( rc!=SQLITE_OK ) return rc;
-  rc = sqlite3OsOpenMalloc(pVfs, zDup, &pFile,
-                           SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
-                           &outFlags);
-  if( rc==SQLITE_OK ){
+  if( bOpened ){
     rc = sqlite3OsCheckReservedLock(pFile, &res);
     sqlite3OsCloseFree(pFile);
-  }else{
-    if( pFile ) sqlite3OsCloseFree(pFile);
-    rc = SQLITE_OK;
+    sqlite3_free(zDup);
   }
-  sqlite3_free(zDup);
   if( rc==SQLITE_OK && res ){
     *pbSqlite = 1;
     return SQLITE_OK;
@@ -1741,7 +1585,7 @@ int sqlite3BtreeClose(Btree *p){
   return p->pOps->xClose(p);
 }
 
-int prollyBtreeNewDb(Btree *p){
+static int prollyBtreeNewDb(Btree *p){
   initDefaultMeta(p);
 
   if( !findTable(p, 1) ){
@@ -1765,7 +1609,7 @@ int sqlite3BtreeDefaultCacheSize(Btree *p){
       ? DOLTLITE_DEFAULT_CACHE_SIZE : SQLITE_DEFAULT_CACHE_SIZE;
 }
 
-int prollyBtreeSetCacheSize(Btree *p, int mxPage){
+static int prollyBtreeSetCacheSize(Btree *p, int mxPage){
   i64 nByte;
   if( !p || !p->pBt ) return SQLITE_OK;
   sqlite3BtreeClearSqlRowidCache(p, 0);
@@ -1798,7 +1642,7 @@ int sqlite3BtreeSetCacheSize(Btree *p, int mxPage){
   return p->pOps->xSetCacheSize(p, mxPage);
 }
 
-int prollyBtreeSetSpillSize(Btree *p, int mxPage){
+static int prollyBtreeSetSpillSize(Btree *p, int mxPage){
   (void)p; (void)mxPage;
   return SQLITE_OK;
 }
@@ -1807,7 +1651,7 @@ int sqlite3BtreeSetSpillSize(Btree *p, int mxPage){
   return p->pOps->xSetSpillSize(p, mxPage);
 }
 
-int prollyBtreeSetMmapLimit(Btree *p, sqlite3_int64 szMmap){
+static int prollyBtreeSetMmapLimit(Btree *p, sqlite3_int64 szMmap){
   (void)p; (void)szMmap;
   return SQLITE_OK;
 }
@@ -1816,7 +1660,7 @@ int sqlite3BtreeSetMmapLimit(Btree *p, sqlite3_int64 szMmap){
   return p->pOps->xSetMmapLimit(p, szMmap);
 }
 
-int prollyBtreeSetPagerFlags(Btree *p, unsigned pgFlags){
+static int prollyBtreeSetPagerFlags(Btree *p, unsigned pgFlags){
   if( p && p->pBt ){
     p->pBt->pStore->fullFsync = (pgFlags & PAGER_FULLFSYNC) ? 1 : 0;
     p->pBt->pStore->noSync =
@@ -1829,7 +1673,7 @@ int sqlite3BtreeSetPagerFlags(Btree *p, unsigned pgFlags){
   return p->pOps->xSetPagerFlags(p, pgFlags);
 }
 
-int prollyBtreeSetPageSize(Btree *p, int nPagesize, int nReserve, int eFix){
+static int prollyBtreeSetPageSize(Btree *p, int nPagesize, int nReserve, int eFix){
   (void)nReserve; (void)eFix;
   /* Stock range: power of two in [512,65536]. Layout-inert either way. */
   if( nPagesize>=512 && nPagesize<=65536 && ((nPagesize-1)&nPagesize)==0 ){
@@ -1845,14 +1689,14 @@ int sqlite3BtreeSetPageSize(Btree *p, int nPagesize, int nReserve, int eFix){
   return p->pOps->xSetPageSize(p, nPagesize, nReserve, eFix);
 }
 
-int prollyBtreeGetPageSize(Btree *p){
+static int prollyBtreeGetPageSize(Btree *p){
   return (int)p->pBt->pageSize;
 }
 int sqlite3BtreeGetPageSize(Btree *p){
   return p->pOps->xGetPageSize(p);
 }
 
-Pgno prollyBtreeMaxPageCount(Btree *p, Pgno mxPage){
+static Pgno prollyBtreeMaxPageCount(Btree *p, Pgno mxPage){
   Pgno nCurrent;
   if( !p ) return 0;
   nCurrent = (Pgno)prollyBtreeSyntheticPageCount(p);
@@ -1871,14 +1715,14 @@ Pgno sqlite3BtreeMaxPageCount(Btree *p, Pgno mxPage){
   return p->pOps->xMaxPageCount(p, mxPage);
 }
 
-Pgno prollyBtreeLastPage(Btree *p){
+static Pgno prollyBtreeLastPage(Btree *p){
   return (Pgno)prollyBtreeSyntheticPageCount(p);
 }
 Pgno sqlite3BtreeLastPage(Btree *p){
   return p->pOps->xLastPage(p);
 }
 
-int prollyBtreeSecureDelete(Btree *p, int newFlag){
+static int prollyBtreeSecureDelete(Btree *p, int newFlag){
   (void)p; (void)newFlag;
   return 0;
 }
@@ -1887,7 +1731,7 @@ int sqlite3BtreeSecureDelete(Btree *p, int newFlag){
   return p->pOps->xSecureDelete(p, newFlag);
 }
 
-int prollyBtreeGetRequestedReserve(Btree *p){
+static int prollyBtreeGetRequestedReserve(Btree *p){
   (void)p;
   return 0;
 }
@@ -1896,7 +1740,7 @@ int sqlite3BtreeGetRequestedReserve(Btree *p){
   return p->pOps->xGetRequestedReserve(p);
 }
 
-int prollyBtreeGetReserveNoMutex(Btree *p){
+static int prollyBtreeGetReserveNoMutex(Btree *p){
   (void)p;
   return 0;
 }
@@ -2018,7 +1862,7 @@ int sqlite3BtreeHasPendingChanges(Btree *p){
   return !sqlite3PagerOkToChangeJournalMode(pPager);
 }
 
-int prollyBtreeSetAutoVacuum(Btree *p, int autoVacuum){
+static int prollyBtreeSetAutoVacuum(Btree *p, int autoVacuum){
   (void)p; (void)autoVacuum;
   return SQLITE_OK;
 }
@@ -2027,7 +1871,7 @@ int sqlite3BtreeSetAutoVacuum(Btree *p, int autoVacuum){
   return p->pOps->xSetAutoVacuum(p, autoVacuum);
 }
 
-int prollyBtreeGetAutoVacuum(Btree *p){
+static int prollyBtreeGetAutoVacuum(Btree *p){
   (void)p;
   return BTREE_AUTOVACUUM_NONE;
 }
@@ -2036,7 +1880,7 @@ int sqlite3BtreeGetAutoVacuum(Btree *p){
   return p->pOps->xGetAutoVacuum(p);
 }
 
-int prollyBtreeIncrVacuum(Btree *p){
+static int prollyBtreeIncrVacuum(Btree *p){
   /* No freelist: SQLITE_DONE, like stock auto_vacuum=none. */
   (void)p;
   return SQLITE_DONE;
@@ -2046,7 +1890,7 @@ int sqlite3BtreeIncrVacuum(Btree *p){
   return p->pOps->xIncrVacuum(p);
 }
 
-const char *prollyBtreeGetFilename(Btree *p){
+static const char *prollyBtreeGetFilename(Btree *p){
   return chunkStoreFilename(p->pBt->pStore);
 }
 const char *sqlite3BtreeGetFilename(Btree *p){
@@ -2054,7 +1898,7 @@ const char *sqlite3BtreeGetFilename(Btree *p){
   return p->pOps->xGetFilename(p);
 }
 
-const char *prollyBtreeGetJournalname(Btree *p){
+static const char *prollyBtreeGetJournalname(Btree *p){
   (void)p;
   return 0;
 }
@@ -2069,7 +1913,7 @@ void doltliteBtreeInheritReadonly(Btree *pFrom, Btree *p){
   }
 }
 
-int prollyBtreeIsReadonly(Btree *p){
+static int prollyBtreeIsReadonly(Btree *p){
   return p->isDetached || (p->pBt->btsFlags & BTS_READ_ONLY) ? 1 : 0;
 }
 int sqlite3BtreeIsReadonly(Btree *p){
@@ -2078,7 +1922,7 @@ int sqlite3BtreeIsReadonly(Btree *p){
 }
 
 
-int prollyBtreeTxnState(Btree *p){
+static int prollyBtreeTxnState(Btree *p){
   return (int)p->inTrans;
 }
 SQLITE_NOINLINE int sqlite3BtreeTxnState(Btree *p){
@@ -2092,7 +1936,7 @@ static int prepareBtreeWriteSavepoints(Btree *p){
   return rc;
 }
 
-int prollyBtreeCreateTable(Btree *p, Pgno *piTable, int flags){
+static int prollyBtreeCreateTable(Btree *p, Pgno *piTable, int flags){
   struct TableEntry *pTE;
   Pgno iTable;
   int rc;
@@ -2130,7 +1974,7 @@ int sqlite3BtreeCreateTable(Btree *p, Pgno *piTable, int flags){
   return p->pOps->xCreateTable(p, piTable, flags);
 }
 
-int prollyBtreeDropTable(Btree *p, int iTable, int *piMoved){
+static int prollyBtreeDropTable(Btree *p, int iTable, int *piMoved){
   BtShared *pBt = p->pBt;
   int rc;
 
@@ -2177,7 +2021,7 @@ int sqlite3BtreeDropTable(Btree *p, int iTable, int *piMoved){
   return p->pOps->xDropTable(p, iTable, piMoved);
 }
 
-int prollyBtreeClearTable(Btree *p, int iTable, i64 *pnChange){
+static int prollyBtreeClearTable(Btree *p, int iTable, i64 *pnChange){
   BtShared *pBt = p->pBt;
   struct TableEntry *pTE;
   int rc;
@@ -2227,9 +2071,7 @@ int prollyBtreeClearTable(Btree *p, int iTable, i64 *pnChange){
       refreshCursorMutMapAliases(p, pBt, (Pgno)iTable,
                                  (ProllyMutMap*)pTE->pPending);
     }else{
-      prollyMutMapFree(pMap);
-      sqlite3_free(pMap);
-      pTE->pPending = 0;
+      tableEntryFreePending(pTE);
       refreshCursorMutMapAliases(p, pBt, (Pgno)iTable, 0);
     }
   }
@@ -2242,7 +2084,7 @@ int sqlite3BtreeClearTable(Btree *p, int iTable, i64 *pnChange){
   return btreeReadResult(p, p->pOps->xClearTable(p, iTable, pnChange));
 }
 
-int prollyBtCursorClearTableOfCursor(BtCursor *pCur){
+static int prollyBtCursorClearTableOfCursor(BtCursor *pCur){
   if( pCur->eState==CURSOR_FAULT && pCur->bCatalogGone ){
     return doltliteBtreeCursorFaultCode(pCur);
   }
@@ -2253,7 +2095,7 @@ int sqlite3BtreeClearTableOfCursor(BtCursor *pCur){
   return pCur->pCurOps->xClearTableOfCursor(pCur);
 }
 
-void prollyBtreeGetMeta(Btree *p, int idx, u32 *pValue){
+static void prollyBtreeGetMeta(Btree *p, int idx, u32 *pValue){
   BtShared *pBt = p->pBt;
   assert( idx>=0 && idx<SQLITE_N_BTREE_META );
 
@@ -2275,7 +2117,7 @@ void sqlite3BtreeGetMeta(Btree *p, int idx, u32 *pValue){
   p->pOps->xGetMeta(p, idx, pValue);
 }
 
-int prollyBtreeUpdateMeta(Btree *p, int idx, u32 value){
+static int prollyBtreeUpdateMeta(Btree *p, int idx, u32 value){
   int rc;
   if( p->inTrans!=TRANS_WRITE ){
     return SQLITE_ERROR;
@@ -2311,7 +2153,7 @@ void sqlite3BtreeMarkMasterRootChanged(Btree *p){
   }
 }
 
-void *prollyBtreeSchema(Btree *p, int nBytes, void (*xFree)(void*)){
+static void *prollyBtreeSchema(Btree *p, int nBytes, void (*xFree)(void*)){
   if( !p->pSchema && nBytes>0 ){
     p->pSchema = sqlite3_malloc(nBytes);
     if( p->pSchema ){
@@ -2326,7 +2168,7 @@ void *sqlite3BtreeSchema(Btree *p, int nBytes, void (*xFree)(void*)){
   return p->pOps->xSchema(p, nBytes, xFree);
 }
 
-int prollyBtreeSchemaLocked(Btree *p){
+static int prollyBtreeSchemaLocked(Btree *p){
   (void)p;
   return 0;
 }
@@ -2335,7 +2177,7 @@ int sqlite3BtreeSchemaLocked(Btree *p){
   return p->pOps->xSchemaLocked(p);
 }
 
-int prollyBtreeLockTable(Btree *p, int iTab, u8 isWriteLock){
+static int prollyBtreeLockTable(Btree *p, int iTab, u8 isWriteLock){
   (void)p; (void)iTab; (void)isWriteLock;
   return SQLITE_OK;
 }
@@ -2357,7 +2199,7 @@ void sqlite3BtreeCursorZero(BtCursor *p){
   p->pCurOps = &prollyCursorOps;
 }
 
-int prollyBtreeCursor(
+static int prollyBtreeCursor(
   Btree *p,
   Pgno iTable,
   int wrFlag,
@@ -2458,7 +2300,7 @@ int sqlite3BtreeCursor(
       p->pOps->xCursor(p, iTable, wrFlag, pKeyInfo, pCur));
 }
 
-int prollyBtCursorCloseCursor(BtCursor *pCur){
+static int prollyBtCursorCloseCursor(BtCursor *pCur){
   BtShared *pBt;
   BtCursor **pp;
   if( !pCur ) return SQLITE_OK;
@@ -2531,7 +2373,7 @@ int sqlite3BtreeCloseCursor(BtCursor *pCur){
   return pCur->pCurOps->xCloseCursor(pCur);
 }
 
-int prollyBtCursorCursorHasMoved(BtCursor *pCur){
+static int prollyBtCursorCursorHasMoved(BtCursor *pCur){
   return (pCur->eState!=CURSOR_VALID);
 }
 /* -1 abort, 1 reseek, 0 ok. Orig incrblob never moves. */
@@ -2561,7 +2403,7 @@ int sqlite3BtreeCursorHasMoved(BtCursor *pCur){
   return pCur->pCurOps->xCursorHasMoved(pCur);
 }
 
-int prollyBtCursorCursorRestore(BtCursor *pCur, int *pDifferentRow){
+static int prollyBtCursorCursorRestore(BtCursor *pCur, int *pDifferentRow){
   int rc = SQLITE_OK;
 
   if( pCur->eState==CURSOR_VALID ){
@@ -2587,7 +2429,7 @@ int sqlite3BtreeCursorRestore(BtCursor *pCur, int *pDifferentRow){
 }
 
 #ifdef SQLITE_DEBUG
-int prollyBtreeClosesWithCursor(Btree *p, BtCursor *pCur){
+static int prollyBtreeClosesWithCursor(Btree *p, BtCursor *pCur){
   BtCursor *pX;
   if( !p || !p->pBt ) return 0;
   for(pX=p->pBt->pCursor; pX; pX=pX->pNext){
@@ -2602,7 +2444,7 @@ int sqlite3BtreeClosesWithCursor(Btree *p, BtCursor *pCur){
 #endif
 
 
-void prollyBtreeEnter(Btree *p){ (void)p; }
+static void prollyBtreeEnter(Btree *p){ (void)p; }
 #ifndef SQLITE_OMIT_SHARED_CACHE
 void sqlite3BtreeEnter(Btree *p){
   if( p ) p->pOps->xEnter(p);
@@ -2628,7 +2470,7 @@ int sqlite3BtreeConnectionCount(Btree *p){
 }
 #endif
 
-void prollyBtreeLeave(Btree *p){ (void)p; }
+static void prollyBtreeLeave(Btree *p){ (void)p; }
 #if !defined(SQLITE_OMIT_SHARED_CACHE) && SQLITE_THREADSAFE
 void sqlite3BtreeLeave(Btree *p){
   if( p ) p->pOps->xLeave(p);
@@ -2749,7 +2591,7 @@ void sqlite3BtreeClearCache(Btree *p){
   }
 }
 
-struct Pager *prollyBtreePager(Btree *p){
+static struct Pager *prollyBtreePager(Btree *p){
   return (struct Pager*)(p->pBt->pPagerShim);
 }
 struct Pager *sqlite3BtreePager(Btree *p){
@@ -3334,23 +3176,11 @@ void doltliteBtreeBackupFinish(Btree *p){
 
 static void btreeResetCatalogInPlace(Btree *p){
   int k;
-  BtCursor *pC;
   if( !p || p->inTrans!=TRANS_NONE ) return;
-  sqlite3BtreeClearSqlRowidCache(p, 0);
-  for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
-    if( pC->pBtree!=p ) continue;
-    pC->pMutMap = 0;
-    CLEAR_CACHED_PAYLOAD(pC);
-    clearMergeCursorState(pC);
-  }
+  btreeDetachCatalogCursors(p);
   for(k=0; k<p->cat.n; k++){
     sqlite3_free(p->cat.a[k].zName);
-    if( p->cat.a[k].pPending ){
-      ProllyMutMap *pMap = (ProllyMutMap*)p->cat.a[k].pPending;
-      prollyMutMapFree(pMap);
-      sqlite3_free(pMap);
-      p->cat.a[k].pPending = 0;
-    }
+    tableEntryFreePending(&p->cat.a[k]);
   }
   if( p->cat.a && p->cat.nAlloc>0 ){
     memset(&p->cat.a[0], 0, sizeof(p->cat.a[0]));
@@ -3510,4 +3340,91 @@ static int doltliteExtInit(
 int doltliteInstallAutoExt(void){
   return sqlite3_auto_extension((void(*)(void))doltliteExtInit);
 }
+
+const struct BtreeOps prollyBtreeOps = {
+  prollyBtreeClose,
+  prollyBtreeNewDb,
+  prollyBtreeSetCacheSize,
+  prollyBtreeSetSpillSize,
+  prollyBtreeSetMmapLimit,
+  prollyBtreeSetPagerFlags,
+  prollyBtreeSetPageSize,
+  prollyBtreeGetPageSize,
+  prollyBtreeMaxPageCount,
+  prollyBtreeLastPage,
+  prollyBtreeSecureDelete,
+  prollyBtreeGetRequestedReserve,
+  prollyBtreeGetReserveNoMutex,
+  prollyBtreeSetAutoVacuum,
+  prollyBtreeGetAutoVacuum,
+  prollyBtreeIncrVacuum,
+  prollyBtreeGetFilename,
+  prollyBtreeGetJournalname,
+  prollyBtreeIsReadonly,
+  prollyBtreeBeginTrans,
+  prollyBtreeCommitPhaseOne,
+  prollyBtreeCommitPhaseTwo,
+  prollyBtreeCommit,
+  prollyBtreeRollback,
+  prollyBtreeBeginStmt,
+  prollyBtreeSavepoint,
+  prollyBtreeTxnState,
+  prollyBtreeCreateTable,
+  prollyBtreeDropTable,
+  prollyBtreeClearTable,
+  prollyBtreeGetMeta,
+  prollyBtreeUpdateMeta,
+  prollyBtreeSchema,
+  prollyBtreeSchemaLocked,
+  prollyBtreeLockTable,
+  prollyBtreeCursor,
+  prollyBtreeEnter,
+  prollyBtreeLeave,
+  prollyBtreePager,
+#ifdef SQLITE_DEBUG
+  prollyBtreeClosesWithCursor,
+#endif
+};
+
+const struct BtCursorOps prollyCursorOps = {
+  prollyBtCursorClearTableOfCursor,
+  prollyBtCursorCloseCursor,
+  prollyBtCursorCursorHasMoved,
+  prollyBtCursorCursorRestore,
+  prollyBtCursorFirst,
+  prollyBtCursorLast,
+  prollyBtCursorNext,
+  prollyBtCursorPrevious,
+  prollyBtCursorEof,
+  prollyBtCursorIsEmpty,
+  prollyBtCursorTableMoveto,
+  prollyBtCursorIndexMoveto,
+  prollyBtCursorIntegerKey,
+  prollyBtCursorPayloadSize,
+  prollyBtCursorPayload,
+  prollyBtCursorPayloadFetch,
+  prollyBtCursorMaxRecordSize,
+  prollyBtCursorOffset,
+  prollyBtCursorInsert,
+  prollyBtCursorDelete,
+  prollyBtCursorTransferRow,
+  prollyBtCursorClearCursor,
+  prollyBtCursorCount,
+  prollyBtCursorCountRange,
+  prollyBtCursorCountIndexRange,
+  prollyBtCursorRowCountEst,
+  prollyBtCursorCursorPin,
+  prollyBtCursorCursorUnpin,
+  prollyBtCursorCursorHintFlags,
+  prollyBtCursorCursorHasHint,
+#ifndef SQLITE_OMIT_INCRBLOB
+  prollyBtCursorPayloadChecked,
+  prollyBtCursorPutData,
+  prollyBtCursorIncrblobCursor,
+#endif
+#ifndef NDEBUG
+  prollyBtCursorCursorIsValid,
+#endif
+  prollyBtCursorCursorIsValidNN,
+};
 #endif
