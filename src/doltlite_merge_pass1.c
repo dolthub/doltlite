@@ -754,33 +754,66 @@ static int mergePass1SchemaAddsColumns(
   return rc;
 }
 
-/* One side changed columns: that layout wins; move the other and ancestor. */
-static int mergePass1RelayoutOneSidedSchema(
+/* Relayout the off-layout side and ancestor onto the winning schema and
+** patch the merge pointers. When zOursPrevSql is non-NULL, ours was
+** overwritten with the merged SQL and zOursPrevSql holds our old layout. */
+static int mergePass1ApplyRelayout(
   MergePass1Ctx *c,
   const char *zName,
   int bMergedIsOurs,
+  const char *zOursPrevSql,
+  int bTheirsFromAnc,
   struct TableEntry *pOurs,
   struct TableEntry *pAnc,
   struct TableEntry *pTheirs,
-  ProllyHash *pOtherOut,
-  ProllyHash *pAncOut,
+  struct TableEntry *pOursAdj,
+  struct TableEntry *pAncAdj,
+  ProllyHash *pOtherNormRoot,
+  ProllyHash *pAncNormRoot,
+  struct TableEntry **ppMergeOurs,
+  struct TableEntry **ppMergeAnc,
+  const ProllyHash **ppMergeTheirsRoot,
   int *pbRelaid
 ){
-  SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-  SchemaEntry *theirSE = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
   SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
+  SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
+  SchemaEntry *theirSE = zOursPrevSql
+      ? 0 : findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
+  const char *zMergedSql, *zOtherSql;
+  int bRelaid = 0, rc;
 
-  *pbRelaid = 0;
-  if( !ancSE || !ourSE || !theirSE ) return SQLITE_OK;
-
-  return mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
-      bMergedIsOurs ? ourSE->zSql : theirSE->zSql,
-      bMergedIsOurs ? theirSE->zSql : ourSE->zSql,
+  if( pbRelaid ) *pbRelaid = 0;
+  if( zOursPrevSql ){
+    if( !ancSE || !ourSE ) return SQLITE_OK;
+    zMergedSql = ourSE->zSql;
+    zOtherSql = zOursPrevSql;
+  }else{
+    if( !ancSE || !ourSE || !theirSE ) return SQLITE_OK;
+    zMergedSql = bMergedIsOurs ? ourSE->zSql : theirSE->zSql;
+    zOtherSql = bMergedIsOurs ? theirSE->zSql : ourSE->zSql;
+  }
+  rc = mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
+      zMergedSql, zOtherSql,
       pOurs->flags, bMergedIsOurs ? pTheirs->flags : pOurs->flags, pAnc->flags,
       bMergedIsOurs ? &pOurs->root : &pTheirs->root,
       bMergedIsOurs ? &pTheirs->root : &pOurs->root,
-      &pAnc->root,
-      pOtherOut, pAncOut, pbRelaid);
+      &pAnc->root, pOtherNormRoot, pAncNormRoot, &bRelaid);
+  if( rc!=SQLITE_OK ) return rc;
+  if( bRelaid ){
+    *pAncAdj = *pAnc;
+    pAncAdj->root = *pAncNormRoot;
+    *ppMergeAnc = pAncAdj;
+    if( bMergedIsOurs ){
+      *ppMergeTheirsRoot = pOtherNormRoot;
+    }else{
+      *pOursAdj = *pOurs;
+      pOursAdj->root = *pOtherNormRoot;
+      *ppMergeOurs = pOursAdj;
+      if( bTheirsFromAnc ) *ppMergeTheirsRoot = &pAncAdj->root;
+    }
+    if( pbRelaid ) *pbRelaid = 1;
+  }
+  return SQLITE_OK;
 }
 
 typedef struct MergeSeqRow MergeSeqRow;
@@ -1044,23 +1077,12 @@ static int mergePass1BothSides(
       if( rc!=SQLITE_OK ) goto fail;
     }
     if( !bSchemaConflict && skipRowMerge && zName ){
-      SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-      SchemaEntry *theirSE = findSchemaEntry(
-          c->aTheirsSchema, c->nTheirsSchema, zName);
-      SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
-      if( ancSE && ancSE->zSql && ourSE && ourSE->zSql
-       && theirSE && theirSE->zSql ){
-        int bRelaid = 0;
-        rc = mergePass1RelayoutToMergedSchema(c, zName,
-            ancSE->zSql, ourSE->zSql, theirSE->zSql,
-            c->aOurs[iOurs].flags, theirsEntry->flags, ancEntry->flags,
-            &c->aOurs[iOurs].root, &theirsEntry->root, &ancEntry->root,
-            &theirsNormRoot, &ancNormRoot, &bRelaid);
-        if( rc!=SQLITE_OK ) goto fail;
-        ancAdj = *ancEntry;
-        memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-        pMergeAnc = &ancAdj;
-        pMergeTheirsRoot = &theirsNormRoot;
+      int bRelaid = 0;
+      rc = mergePass1ApplyRelayout(c, zName, 1, 0, 0, &c->aOurs[iOurs],
+          ancEntry, theirsEntry, &oursAdj, &ancAdj, &theirsNormRoot,
+          &ancNormRoot, &pMergeOurs, &pMergeAnc, &pMergeTheirsRoot, &bRelaid);
+      if( rc!=SQLITE_OK ) goto fail;
+      if( bRelaid ){
         bDualAddColMerge = 1;
         skipRowMerge = 0;
       }else{
@@ -1107,25 +1129,11 @@ static int mergePass1BothSides(
   /* Adopted their schema for a rename: our rows are off-layout. Judge
   ** the move on the schema, not on whether either side wrote rows. */
   if( zName && zOursPrevSql ){
-    SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
-    SchemaEntry *mergedSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-    int bRelaid = 0;
-    if( ancSE && mergedSE ){
-      rc = mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
-          mergedSE->zSql, zOursPrevSql,
-          c->aOurs[iOurs].flags, c->aOurs[iOurs].flags, ancEntry->flags,
-          &theirsEntry->root, &c->aOurs[iOurs].root, &ancEntry->root,
-          &otherNormRoot, &ancNormRoot, &bRelaid);
-      if( rc!=SQLITE_OK ) goto fail;
-    }
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      oursAdj = c->aOurs[iOurs];
-      memcpy(&oursAdj.root, &otherNormRoot, sizeof(ProllyHash));
-      pMergeOurs = &oursAdj;
-    }
+    rc = mergePass1ApplyRelayout(c, zName, 0, zOursPrevSql, 0,
+        &c->aOurs[iOurs], ancEntry, theirsEntry, &oursAdj, &ancAdj,
+        &otherNormRoot, &ancNormRoot, &pMergeOurs, &pMergeAnc,
+        &pMergeTheirsRoot, 0);
+    if( rc!=SQLITE_OK ) goto fail;
   }
   sqlite3_free(zOursPrevSql);
   zOursPrevSql = 0;
@@ -1137,78 +1145,37 @@ static int mergePass1BothSides(
            && ourSchemaChanged && theirSchemaChanged
            && prollyHashCompare(&c->aOurs[iOurs].schemaHash,
                                 &theirsEntry->schemaHash)!=0)) ){
-    SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
-    SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-    SchemaEntry *theirSE = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
-    int bRelaid = 0;
-    if( ancSE && ourSE && theirSE ){
-      rc = mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
-          ourSE->zSql, theirSE->zSql,
-          c->aOurs[iOurs].flags, theirsEntry->flags, ancEntry->flags,
-          &c->aOurs[iOurs].root, &theirsEntry->root, &ancEntry->root,
-          &otherNormRoot, &ancNormRoot, &bRelaid);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      pMergeTheirsRoot = &otherNormRoot;
-    }
+    rc = mergePass1ApplyRelayout(c, zName, 1, 0, 0, &c->aOurs[iOurs],
+        ancEntry, theirsEntry, &oursAdj, &ancAdj, &otherNormRoot,
+        &ancNormRoot, &pMergeOurs, &pMergeAnc, &pMergeTheirsRoot, 0);
+    if( rc!=SQLITE_OK ) return rc;
   }
 
   if( zName && ourSchemaChanged && theirSchemaChanged
    && prollyHashCompare(&c->aOurs[iOurs].schemaHash,
                         &theirsEntry->schemaHash)==0 ){
-    int bRelaid = 0;
-    rc = mergePass1RelayoutOneSidedSchema(
-        c, zName, 1, &c->aOurs[iOurs], ancEntry, theirsEntry,
-        &otherNormRoot, &ancNormRoot, &bRelaid);
+    rc = mergePass1ApplyRelayout(c, zName, 1, 0, 0, &c->aOurs[iOurs],
+        ancEntry, theirsEntry, &oursAdj, &ancAdj, &otherNormRoot,
+        &ancNormRoot, &pMergeOurs, &pMergeAnc, &pMergeTheirsRoot, 0);
     if( rc!=SQLITE_OK ) return rc;
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      ancAdj.root = ancNormRoot;
-      pMergeAnc = &ancAdj;
-      pMergeTheirsRoot = &otherNormRoot;
-    }
   }
 
   if( zName && oursChanged && theirsChanged
    && ourSchemaChanged!=theirSchemaChanged ){
-    int bRelaid = 0;
-    rc = mergePass1RelayoutOneSidedSchema(
-        c, zName, ourSchemaChanged, &c->aOurs[iOurs], ancEntry, theirsEntry,
-        &otherNormRoot, &ancNormRoot, &bRelaid);
+    rc = mergePass1ApplyRelayout(c, zName, ourSchemaChanged, 0, 0,
+        &c->aOurs[iOurs], ancEntry, theirsEntry, &oursAdj, &ancAdj,
+        &otherNormRoot, &ancNormRoot, &pMergeOurs, &pMergeAnc,
+        &pMergeTheirsRoot, 0);
     if( rc!=SQLITE_OK ) return rc;
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      if( ourSchemaChanged ){
-        pMergeTheirsRoot = &otherNormRoot;
-      }else{
-        oursAdj = c->aOurs[iOurs];
-        memcpy(&oursAdj.root, &otherNormRoot, sizeof(ProllyHash));
-        pMergeOurs = &oursAdj;
-      }
-    }
   }
 
   /* A theirs-only schema change moves no rows, so theirsChanged hides it. */
   if( zName && theirSchemaChanged && !ourSchemaChanged && !theirsChanged
    && !bDualAddColMerge && pMergeOurs==&c->aOurs[iOurs] ){
-    int bRelaid = 0;
-    oursAdj = c->aOurs[iOurs];
-    rc = mergePass1RelayoutOneSidedSchema(c, zName, 0, &c->aOurs[iOurs],
-        ancEntry, theirsEntry, &oursAdj.root, &ancNormRoot, &bRelaid);
+    rc = mergePass1ApplyRelayout(c, zName, 0, 0, 1, &c->aOurs[iOurs],
+        ancEntry, theirsEntry, &oursAdj, &ancAdj, &otherNormRoot,
+        &ancNormRoot, &pMergeOurs, &pMergeAnc, &pMergeTheirsRoot, 0);
     if( rc!=SQLITE_OK ) return rc;
-    if( bRelaid ){
-      pMergeOurs = &oursAdj;
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      pMergeTheirsRoot = &ancAdj.root;
-    }
   }
 
   /* Both index roots moved though at most one side changed the table's

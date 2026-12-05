@@ -492,6 +492,72 @@ static int fkParentExistedInAncestor(
   return fkParentExistsInCatalog(db, pAnc, pStmt, iFirst, pExisted);
 }
 
+typedef struct FkViolationRowCtx FkViolationRowCtx;
+struct FkViolationRowCtx {
+  sqlite3 *db;
+  struct TableEntry *aCur;
+  int nCur;
+  struct TableEntry *aAnc;
+  int nAnc;
+  const char *zChildTable;
+  const char *zParentTable;
+  int fkid;
+  char **azTo;
+  int nCol;
+  int nKeyCol;
+  int bParentKeysRemoved;
+  int bParentMissing;
+  FkParentLookup parent;
+  FkParentLookup ancParent;
+  char *zInfo;
+};
+
+static int fkViolationRowCb(
+  sqlite3_stmt *pStmt,
+  int preExisting,
+  const char **pzInfo,
+  int *pbFreeInfo,
+  void *pCtx
+){
+  FkViolationRowCtx *p = (FkViolationRowCtx*)pCtx;
+  int iCol, rc = SQLITE_OK;
+
+  for(iCol=0; iCol<p->nCol; iCol++){
+    if( sqlite3_column_type(pStmt, p->nKeyCol + iCol)==SQLITE_NULL ){
+      return SQLITE_OK;
+    }
+  }
+  if( !p->bParentMissing ){
+    int parentExists = 0;
+    if( !p->parent.ready ){
+      rc = fkParentLookupInit(p->db, p->aCur, p->nCur, p->zParentTable,
+                              p->azTo, p->nCol, &p->parent);
+    }
+    if( rc==SQLITE_OK ){
+      rc = fkParentExistsInCatalog(p->db, &p->parent, pStmt, p->nKeyCol,
+                                   &parentExists);
+    }
+    if( rc!=SQLITE_OK || parentExists ) return rc;
+  }
+  if( preExisting ){
+    int existed = 0;
+    if( p->bParentKeysRemoved ){
+      rc = fkParentExistedInAncestor(p->db, p->aAnc, p->nAnc, p->aCur, p->nCur,
+          p->zParentTable, p->azTo, p->nCol, &p->ancParent, pStmt,
+          p->nKeyCol, &existed);
+    }
+    if( rc!=SQLITE_OK || !existed ) return rc;
+  }
+  if( !p->zInfo ){
+    p->zInfo = buildFkViolationInfo(p->db, p->zChildTable, p->fkid,
+                                    p->azTo, p->nCol, p->bParentMissing, &rc);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  *pzInfo = p->zInfo;
+  *pbFreeInfo = 0;
+  return SQLITE_OK;
+}
+
 static int detectFkViolationsForSpec(
   sqlite3 *db,
   struct TableEntry *aCur, int nCur,
@@ -513,14 +579,9 @@ static int detectFkViolationsForSpec(
   sqlite3_str *pSql = 0;
   char *zQuery = 0;
   sqlite3_stmt *pStmt = 0;
-  int nKeyCol;
   char *zRowid = 0;
-  FkParentLookup parent = {0};
-  FkParentLookup ancParent = {0};
-  char *zInfo = 0;
+  FkViolationRowCtx rowCtx;
   int rc;
-  int stepRc = SQLITE_DONE;
-  int iRow;
   int bChildSchemaUnchanged = aAnc
       && catalogTableSchemaMatches(aAnc, nAnc, aCur, nCur, zChildTable);
 
@@ -566,98 +627,30 @@ static int detectFkViolationsForSpec(
   }
   sqlite3_free(zQuery);
   if( rc!=SQLITE_OK ) return rc;
-  nKeyCol = hasRowid ? 1 : pChildPk->nPk;
 
-  for(iRow=0; rc==SQLITE_OK && iRow<(pRows ? pRows->nRow : 1); iRow++){
-    if( pRows ){
-      rc = mergeChangedRowBind(pRows, iRow, pStmt);
-      if( rc!=SQLITE_OK ) break;
-    }
-    while( (stepRc = sqlite3_step(pStmt))==SQLITE_ROW ){
-      u8 *pKey = 0; int nKey = 0;
-      u8 *pVal = 0; int nVal = 0;
-      i64 intKey = 0;
-      int appendRc;
-      int bAnyNull = 0;
-      int iCol;
+  memset(&rowCtx, 0, sizeof(rowCtx));
+  rowCtx.db = db;
+  rowCtx.aCur = aCur;
+  rowCtx.nCur = nCur;
+  rowCtx.aAnc = aAnc;
+  rowCtx.nAnc = nAnc;
+  rowCtx.zChildTable = zChildTable;
+  rowCtx.zParentTable = zParentTable;
+  rowCtx.fkid = fkid;
+  rowCtx.azTo = azTo;
+  rowCtx.nCol = nCol;
+  rowCtx.nKeyCol = hasRowid ? 1 : pChildPk->nPk;
+  rowCtx.bParentKeysRemoved = bParentKeysRemoved;
+  rowCtx.bParentMissing = bParentMissing;
 
-      for(iCol=0; iCol<nCol; iCol++){
-        if( sqlite3_column_type(pStmt, nKeyCol + iCol)==SQLITE_NULL ){
-          bAnyNull = 1;
-          break;
-        }
-      }
-      if( bAnyNull ) continue;
+  rc = mergeConstraintScanViolationStmt(
+      db, pStmt, zChildTable, DOLTLITE_CV_FOREIGN_KEY, hasRowid, pChildPk,
+      pRows, aAnc, nAnc, bChildSchemaUnchanged, bParentKeysRemoved,
+      fkViolationRowCb, &rowCtx, pnFound);
 
-      rc = fetchMergeConstraintRow(db, zChildTable, hasRowid, pChildPk, pStmt,
-                                   &intKey, &pKey, &nKey, &pVal, &nVal);
-      if( rc == SQLITE_NOTFOUND ){ rc = SQLITE_OK; continue; }
-      if( rc != SQLITE_OK ){
-        sqlite3_free(pKey);
-        sqlite3_free(pVal);
-        break;
-      }
-
-      if( !bParentMissing ){
-        int parentExists = 0;
-        if( !parent.ready ){
-          rc = fkParentLookupInit(db, aCur, nCur, zParentTable, azTo, nCol, &parent);
-        }
-        if( rc==SQLITE_OK ){
-          rc = fkParentExistsInCatalog(db, &parent, pStmt, nKeyCol, &parentExists);
-        }
-        if( rc!=SQLITE_OK || parentExists ){
-          sqlite3_free(pKey);
-          sqlite3_free(pVal);
-          if( rc!=SQLITE_OK ) break;
-          continue;
-        }
-      }
-
-      if( bChildSchemaUnchanged ){
-        int preExisting = 0;
-        int existed = 0;
-        rc = checkMergeConstraintRowPreExisting(
-            db, aAnc, nAnc, zChildTable, hasRowid, intKey, pKey, nKey,
-            pVal, nVal, &preExisting);
-        if( rc==SQLITE_OK && preExisting && bParentKeysRemoved ){
-          rc = fkParentExistedInAncestor(db, aAnc, nAnc, aCur, nCur,
-              zParentTable, azTo, nCol, &ancParent, pStmt, nKeyCol, &existed);
-        }
-        if( rc!=SQLITE_OK || (preExisting && !existed) ){
-          sqlite3_free(pKey);
-          sqlite3_free(pVal);
-          if( rc!=SQLITE_OK ) break;
-          continue;
-        }
-      }
-
-      if( !zInfo ){
-        zInfo = buildFkViolationInfo(db, zChildTable, fkid, azTo, nCol,
-                                     bParentMissing, &rc);
-      }
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(pKey);
-        sqlite3_free(pVal);
-        break;
-      }
-      appendRc = doltliteAppendConstraintViolation(
-          db, zChildTable, DOLTLITE_CV_FOREIGN_KEY,
-          intKey, pKey, nKey, pVal, nVal, zInfo);
-      sqlite3_free(pKey);
-      sqlite3_free(pVal);
-      if( appendRc != SQLITE_OK ){
-        rc = appendRc;
-        break;
-      }
-      if( pnFound ) (*pnFound)++;
-    }
-    if( rc==SQLITE_OK && stepRc!=SQLITE_DONE ) rc = stepRc;
-  }
-
-  fkParentLookupClear(db, &parent);
-  fkParentLookupClear(db, &ancParent);
-  sqlite3_free(zInfo);
+  fkParentLookupClear(db, &rowCtx.parent);
+  fkParentLookupClear(db, &rowCtx.ancParent);
+  sqlite3_free(rowCtx.zInfo);
   rc = finishConstraintStmt(pStmt, rc);
   return rc;
 }
@@ -734,8 +727,7 @@ static int fkWalkTable(
 ){
   char *zFkQ = 0;
   sqlite3_stmt *pFk = 0;
-  int hasRowid = 1;
-  MergePkInfo childPk;
+  MergeConstraintTableState st;
   int curId = -1;
   char *zParent = 0;
   char **azFrom = 0;
@@ -745,38 +737,24 @@ static int fkWalkTable(
   int childChanged;
   int fkStepRc;
   int rc;
-  MergeChangedRows rows;
   MergeConstraintWalk *pWalk = (MergeConstraintWalk*)pCtx;
   (void)zSql;
 
   childChanged = catalogTableChanged(aAnc, nAnc, aCur, nCur, zTable);
-  memset(&childPk, 0, sizeof(childPk));
-  memset(&rows, 0, sizeof(rows));
-  rc = tableHasRowid(db, zTable, &hasRowid);
+  rc = mergeConstraintTableStateInit(
+      db, zTable, "c", aAnc, nAnc, aCur, nCur, childChanged, 0,
+      pWalk->pzErrMsg, &st);
   if( rc!=SQLITE_OK ) return rc;
-  if( !hasRowid ){
-    rc = loadMergePkInfo(db, zTable, &childPk);
-    if( rc != SQLITE_OK ) return rc;
-  }
-  if( childChanged ){
-    rc = mergeChangedRowsLoad(db, zTable, "c", aAnc, nAnc, aCur, nCur, &rows);
-    if( rc!=SQLITE_OK ){
-      freeMergePkInfo(&childPk);
-      return rc;
-    }
-  }
 
   zFkQ = sqlite3_mprintf("PRAGMA main.foreign_key_list(%Q)", zTable);
   if( !zFkQ ){
-    freeMergePkInfo(&childPk);
-    mergeChangedRowsClear(&rows);
+    mergeConstraintTableStateClear(&st);
     return SQLITE_NOMEM;
   }
   rc = sqlite3_prepare_v2(db, zFkQ, -1, &pFk, 0);
   sqlite3_free(zFkQ);
   if( rc != SQLITE_OK ){
-    freeMergePkInfo(&childPk);
-    mergeChangedRowsClear(&rows);
+    mergeConstraintTableStateClear(&st);
     return rc;
   }
 
@@ -787,8 +765,9 @@ static int fkWalkTable(
     const char *zToRaw = (const char*)sqlite3_column_text(pFk, 4);
 
     if( curId>=0 && id!=curId ){
-      rc = fkCheckSpec(db, zTable, hasRowid, &childPk, childChanged, &rows,
-          zParent, curId, azFrom, azTo, nCol, aAnc, nAnc, aCur, nCur, pWalk);
+      rc = fkCheckSpec(db, zTable, st.hasRowid, &st.pkInfo, childChanged,
+          &st.rows, zParent, curId, azFrom, azTo, nCol,
+          aAnc, nAnc, aCur, nCur, pWalk);
       doltliteFreeStringArray(azFrom, nCol);
       doltliteFreeStringArray(azTo, nCol);
       azFrom = 0; azTo = 0; nCol = 0; nAlloc = 0;
@@ -833,8 +812,9 @@ static int fkWalkTable(
 
   if( rc==SQLITE_OK && fkStepRc!=SQLITE_DONE ) rc = fkStepRc;
   if( rc==SQLITE_OK && curId>=0 ){
-    rc = fkCheckSpec(db, zTable, hasRowid, &childPk, childChanged, &rows,
-        zParent, curId, azFrom, azTo, nCol, aAnc, nAnc, aCur, nCur, pWalk);
+    rc = fkCheckSpec(db, zTable, st.hasRowid, &st.pkInfo, childChanged,
+        &st.rows, zParent, curId, azFrom, azTo, nCol,
+        aAnc, nAnc, aCur, nCur, pWalk);
   }
 
   doltliteFreeStringArray(azFrom, nCol);
@@ -842,8 +822,7 @@ static int fkWalkTable(
   sqlite3_free(zParent);
   setConstraintError(db, pWalk->pzErrMsg, rc);
   rc = finishConstraintStmt(pFk, rc);
-  freeMergePkInfo(&childPk);
-  mergeChangedRowsClear(&rows);
+  mergeConstraintTableStateClear(&st);
   return rc;
 }
 

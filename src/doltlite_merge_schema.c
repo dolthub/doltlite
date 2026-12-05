@@ -106,6 +106,48 @@ struct MergeReaddedColumn {
   int seenName;
 };
 
+typedef struct UnmatchedWalkCtx UnmatchedWalkCtx;
+struct UnmatchedWalkCtx {
+  const DoltliteColInfo *pAncCi;
+  const DoltliteColInfo *pSideCi;
+  MergeReaddedColumn *aReadded;
+  u8 *aCandidate;
+  int nAnc;
+  int nSide;
+};
+
+static int unmatchedWalkRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  UnmatchedWalkCtx *p = (UnmatchedWalkCtx*)pCtx;
+  int i, k;
+  for(i=0; i<p->nSide; i++){
+    if( p->aReadded[i].iNameSlot>=0 ){
+      int bySlot = mergeStoredFieldsEqual(
+          pSideVal, nSideVal, pSideInfo, mergeReaderRecordSlot(p->pSideCi, i),
+          pAncVal, nAncVal, pAncInfo, mergeReaderRecordSlot(p->pAncCi, i));
+      int byName = mergeStoredFieldsEqual(
+          pSideVal, nSideVal, pSideInfo,
+          mergeReaderRecordSlot(p->pSideCi, p->aReadded[i].iNameSlot),
+          pAncVal, nAncVal, pAncInfo, mergeReaderRecordSlot(p->pAncCi, i));
+      if( bySlot && !byName ) p->aReadded[i].seenSlot = 1;
+      if( byName && !bySlot ) p->aReadded[i].seenName = 1;
+      continue;
+    }
+    for(k=0; k<p->nAnc; k++){
+      if( p->aCandidate[i*p->nAnc+k]==1
+       && !mergeStoredFieldsEqual(
+            pSideVal, nSideVal, pSideInfo, mergeReaderRecordSlot(p->pSideCi, i),
+            pAncVal, nAncVal, pAncInfo, mergeReaderRecordSlot(p->pAncCi, k)) ){
+        p->aCandidate[i*p->nAnc+k] = 2;
+      }
+    }
+  }
+  return SQLITE_OK;
+}
+
 int mergeMapUnmatchedColumns(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -117,19 +159,15 @@ int mergeMapUnmatchedColumns(
   ParsedColumn *aAnc = 0, *aSide = 0;
   int nAnc = 0, nParsed = 0;
   DoltliteColInfo ancCi, sideCi;
-  DoltliteRecordInfo ancInfo, sideInfo;
-  ProllyCursor ancCur, sideCur;
   u8 *aCandidate = 0;
   MergeReaddedColumn *aReadded = 0;
-  int i, k, j, res, rc, bPending = 0, bReadded = 0, bCleared, curInit = 0, nLone;
+  int i, k, j, rc, bPending = 0, bReadded = 0, bCleared, nLone;
   int *aLone = 0;
   u8 *aLost = 0;
   const char *zAmbiguous = 0;
 
   memset(&ancCi, 0, sizeof(ancCi));
   memset(&sideCi, 0, sizeof(sideCi));
-  doltliteRecordInfoInit(&ancInfo);
-  doltliteRecordInfoInit(&sideInfo);
   rc = parseColumns(zAncSql, &aAnc, &nAnc);
   if( rc==SQLITE_OK ) rc = parseColumns(zSideSql, &aSide, &nParsed);
   if( rc!=SQLITE_OK || nParsed!=nSide || nAnc==0 ) goto done;
@@ -220,61 +258,16 @@ int mergeMapUnmatchedColumns(
     rc = SQLITE_ERROR;
     goto done;
   }
-  if( !prollyHashIsEmpty(pAncRoot) && !prollyHashIsEmpty(pSideRoot)
-   && ((ancFlags ^ sideFlags) & PROLLY_NODE_INTKEY)==0 ){
-    ChunkStore *cs = doltliteGetChunkStore(db);
-    ProllyCache *cache = doltliteGetCache(db);
-    prollyCursorInit(&ancCur, cs, cache, pAncRoot, ancFlags);
-    prollyCursorInit(&sideCur, cs, cache, pSideRoot, sideFlags);
-    curInit = 1;
-    rc = prollyCursorFirst(&ancCur, &res);
-    while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
-      const u8 *pAncVal, *pSideVal, *pKey;
-      int nAncVal, nSideVal, nKey, sideRes;
-      if( ancFlags & PROLLY_NODE_INTKEY ){
-        rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-      }else{
-        prollyCursorKey(&ancCur, &pKey, &nKey);
-        rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-      }
-      if( rc!=SQLITE_OK ) break;
-      if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-        prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-        prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-        doltliteRecordInfoClear(&ancInfo);
-        doltliteRecordInfoClear(&sideInfo);
-        if( nAncVal>0 ){
-          rc = doltliteParseRecordStrict(pAncVal, nAncVal, &ancInfo);
-        }
-        if( rc==SQLITE_OK && nSideVal>0 ){
-          rc = doltliteParseRecordStrict(pSideVal, nSideVal, &sideInfo);
-        }
-        if( rc!=SQLITE_OK ) break;
-        for(i=0; i<nSide; i++){
-          if( aReadded[i].iNameSlot>=0 ){
-            int bySlot = mergeStoredFieldsEqual(
-                pSideVal, nSideVal, &sideInfo, mergeReaderRecordSlot(&sideCi, i),
-                pAncVal, nAncVal, &ancInfo, mergeReaderRecordSlot(&ancCi, i));
-            int byName = mergeStoredFieldsEqual(
-                pSideVal, nSideVal, &sideInfo,
-                mergeReaderRecordSlot(&sideCi, aReadded[i].iNameSlot),
-                pAncVal, nAncVal, &ancInfo, mergeReaderRecordSlot(&ancCi, i));
-            if( bySlot && !byName ) aReadded[i].seenSlot = 1;
-            if( byName && !bySlot ) aReadded[i].seenName = 1;
-            continue;
-          }
-          for(k=0; k<nAnc; k++){
-            if( aCandidate[i*nAnc+k]==1
-             && !mergeStoredFieldsEqual(
-                  pSideVal, nSideVal, &sideInfo, mergeReaderRecordSlot(&sideCi, i),
-                  pAncVal, nAncVal, &ancInfo, mergeReaderRecordSlot(&ancCi, k)) ){
-              aCandidate[i*nAnc+k] = 2;
-            }
-          }
-        }
-      }
-      rc = prollyCursorNext(&ancCur);
-    }
+  {
+    UnmatchedWalkCtx ctx;
+    ctx.pAncCi = &ancCi;
+    ctx.pSideCi = &sideCi;
+    ctx.aReadded = aReadded;
+    ctx.aCandidate = aCandidate;
+    ctx.nAnc = nAnc;
+    ctx.nSide = nSide;
+    rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                             MERGE_WALK_PARSE_STRICT, unmatchedWalkRowCb, &ctx);
   }
   if( rc!=SQLITE_OK ) goto done;
   for(i=0; i<nSide; i++){
@@ -325,12 +318,6 @@ done:
         zAmbiguous, zTable);
     if( !*pzErrMsg ) rc = SQLITE_NOMEM;
   }
-  if( curInit ){
-    prollyCursorClose(&ancCur);
-    prollyCursorClose(&sideCur);
-  }
-  doltliteRecordInfoClear(&ancInfo);
-  doltliteRecordInfoClear(&sideInfo);
   doltliteFreeColInfo(&ancCi);
   doltliteFreeColInfo(&sideCi);
   freeColumns(aAnc, nAnc);

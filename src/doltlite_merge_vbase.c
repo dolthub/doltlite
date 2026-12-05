@@ -366,4 +366,73 @@ int mergeWithKeyRecords(
   return rc;
 }
 
+int mergeWalkSharedRows(
+  sqlite3 *db,
+  const ProllyHash *pAncRoot,
+  const ProllyHash *pSideRoot,
+  u8 ancFlags,
+  u8 sideFlags,
+  int parseMode,
+  MergeSharedRowCb xRow,
+  void *pCtx
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *pCache = doltliteGetCache(db);
+  ProllyCursor ancCur, sideCur;
+  DoltliteRecordInfo ancInfo, sideInfo;
+  int res = 0, rc;
+
+  if( !cs || !pCache || !pAncRoot || !pSideRoot
+   || prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot)
+   || ((ancFlags ^ sideFlags) & PROLLY_NODE_INTKEY)!=0 ){
+    return SQLITE_OK;
+  }
+  doltliteRecordInfoInit(&ancInfo);
+  doltliteRecordInfoInit(&sideInfo);
+  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
+  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
+  rc = prollyCursorFirst(&ancCur, &res);
+  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
+    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
+    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
+    if( ancFlags & PROLLY_NODE_INTKEY ){
+      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
+    }else{
+      prollyCursorKey(&ancCur, &pKey, &nKey);
+      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
+    }
+    if( rc!=SQLITE_OK ) break;
+    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
+      const DoltliteRecordInfo *pAInfo = 0, *pSInfo = 0;
+      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
+      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
+      if( parseMode!=MERGE_WALK_RAW ){
+        doltliteRecordInfoClear(&ancInfo);
+        doltliteRecordInfoClear(&sideInfo);
+        if( parseMode==MERGE_WALK_PARSE_STRICT ){
+          if( nAncVal>0 ) rc = doltliteParseRecordStrict(pAncVal, nAncVal, &ancInfo);
+          if( rc==SQLITE_OK && nSideVal>0 ){
+            rc = doltliteParseRecordStrict(pSideVal, nSideVal, &sideInfo);
+          }
+          if( rc!=SQLITE_OK ) break;
+        }else{
+          doltliteParseRecord(pAncVal, nAncVal, &ancInfo);
+          doltliteParseRecord(pSideVal, nSideVal, &sideInfo);
+        }
+        pAInfo = &ancInfo;
+        pSInfo = &sideInfo;
+      }
+      rc = xRow(pAncVal, nAncVal, pAInfo, pSideVal, nSideVal, pSInfo, pCtx);
+      if( rc==SQLITE_DONE ){ rc = SQLITE_OK; break; }
+      if( rc!=SQLITE_OK ) break;
+    }
+    rc = prollyCursorNext(&ancCur);
+  }
+  prollyCursorClose(&ancCur);
+  prollyCursorClose(&sideCur);
+  doltliteRecordInfoClear(&ancInfo);
+  doltliteRecordInfoClear(&sideInfo);
+  return rc;
+}
+
 #endif

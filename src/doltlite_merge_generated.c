@@ -655,34 +655,9 @@ int mergeDefaultRecordInit(sqlite3 *db, Table *pTab, u8 **ppRec, int *pnRec){
     rc = sqlite3ValueFromExpr(db, sqlite3ColumnExpr(pTab, pCol),
                               SQLITE_UTF8, pCol->affinity, &apVal[i]);
     if( rc!=SQLITE_OK || !apVal[i] ) continue;
-    switch( sqlite3_value_type(apVal[i]) ){
-      case SQLITE_INTEGER:
-        aMem[i].eType = SQLITE_INTEGER;
-        aMem[i].i = sqlite3_value_int64(apVal[i]);
-        hasNonNull = 1;
-        break;
-      case SQLITE_FLOAT:
-        aMem[i].eType = SQLITE_FLOAT;
-        aMem[i].r = sqlite3_value_double(apVal[i]);
-        hasNonNull = 1;
-        break;
-      case SQLITE_TEXT:
-      case SQLITE_BLOB: {
-        int eType = sqlite3_value_type(apVal[i]);
-        const void *pSrc = 0;
-        int nSrc = 0;
-        rc = doltliteValueTextOrBlob(apVal[i], eType, &pSrc, &nSrc);
-        if( rc!=SQLITE_OK ) break;
-        aMem[i].eType = eType;
-        aMem[i].p = (const u8*)pSrc;
-        aMem[i].n = nSrc;
-        hasNonNull = 1;
-        break;
-      }
-      default:
-        break;
-    }
+    rc = doltliteSerialValueFromSqliteValue(apVal[i], 0, 0, &aMem[i], 0);
     if( rc!=SQLITE_OK ) break;
+    if( aMem[i].eType!=SQLITE_NULL ) hasNonNull = 1;
   }
 
   if( rc==SQLITE_OK && hasNonNull ){

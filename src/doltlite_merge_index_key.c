@@ -58,24 +58,6 @@ static int indexKeyInfoNeedsPayload(
   return sortKeyRecordNeedsPayload(pIdxRec, nIdxRec, 0);
 }
 
-static int indexColumnIsExpr(const i16 *aiColumn, int nIdxCol){
-  int i;
-  for(i=0; i<nIdxCol; i++){
-    if( aiColumn[i]==XN_EXPR ) return 1;
-  }
-  return 0;
-}
-
-static int indexNeedsExprBuild(Index *pIdx, const i16 *aiColumn, int nIdxCol){
-  Table *pTab = pIdx ? pIdx->pTable : 0;
-  if( indexColumnIsExpr(aiColumn, nIdxCol) ) return 1;
-  /* VIRTUAL columns are not record fields, so table column numbers after
-  ** them are not record field numbers. Evaluate those keys through the
-  ** expression path, which maps storage columns and computes VIRTUAL. */
-  if( pTab && (pTab->tabFlags & TF_HasVirtual) ) return 1;
-  return 0;
-}
-
 int doltliteColumnIsVirtual(const Table *pTab, int iCol){
 #ifndef SQLITE_OMIT_GENERATED_COLUMNS
   return (pTab->aCol[iCol].colFlags & COLFLAG_VIRTUAL)!=0;
@@ -237,6 +219,47 @@ static int indexRecordField(Table *pTab, int iCol){
   return sqlite3TableColumnToIndex(sqlite3PrimaryKeyIndex(pTab), iCol);
 }
 
+int doltliteSerialValueFromSqliteValue(
+  sqlite3_value *pVal,
+  u8 aff,
+  int bCopyBytes,
+  DoltliteSerialValue *pOut,
+  u8 **ppOwned
+){
+  int eType;
+
+  memset(pOut, 0, sizeof(*pOut));
+  pOut->eType = SQLITE_NULL;
+  if( ppOwned ) *ppOwned = 0;
+  if( !pVal ) return SQLITE_OK;
+  if( aff ) sqlite3ValueApplyAffinity(pVal, aff, SQLITE_UTF8);
+  eType = sqlite3_value_type(pVal);
+  if( eType==SQLITE_INTEGER ){
+    pOut->eType = SQLITE_INTEGER;
+    pOut->i = sqlite3_value_int64(pVal);
+  }else if( eType==SQLITE_FLOAT ){
+    pOut->eType = SQLITE_FLOAT;
+    pOut->r = sqlite3_value_double(pVal);
+  }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
+    const void *pSrc = 0;
+    int n = 0;
+    int rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
+    if( rc!=SQLITE_OK ) return rc;
+    if( bCopyBytes ){
+      u8 *pCopy = sqlite3_malloc(n ? n : 1);
+      if( !pCopy ) return SQLITE_NOMEM;
+      if( n>0 && pSrc ) memcpy(pCopy, pSrc, (size_t)n);
+      pOut->p = pCopy;
+      if( ppOwned ) *ppOwned = pCopy;
+    }else{
+      pOut->p = pSrc;
+    }
+    pOut->eType = eType;
+    pOut->n = n;
+  }
+  return SQLITE_OK;
+}
+
 int doltliteColumnDefaultSerialValue(
   sqlite3 *db,
   Table *pTab,
@@ -247,7 +270,7 @@ int doltliteColumnDefaultSerialValue(
   Column *pCol;
   Expr *pDflt;
   sqlite3_value *pVal = 0;
-  int eType, rc;
+  int rc;
 
   memset(pOut, 0, sizeof(*pOut));
   pOut->eType = SQLITE_NULL;
@@ -265,45 +288,16 @@ int doltliteColumnDefaultSerialValue(
     return rc;
   }
   if( !pVal ) return SQLITE_OK;
-  eType = sqlite3_value_type(pVal);
-  if( eType==SQLITE_INTEGER ){
+  rc = doltliteSerialValueFromSqliteValue(pVal, 0, 1, pOut, ppKeep);
 #ifndef SQLITE_OMIT_FLOATING_POINT
-    if( pCol->affinity==SQLITE_AFF_REAL ){
-      pOut->eType = SQLITE_FLOAT;
-      pOut->r = sqlite3_value_double(pVal);
-    }else
-#endif
-    {
-      pOut->eType = SQLITE_INTEGER;
-      pOut->i = sqlite3_value_int64(pVal);
-    }
-  }else if( eType==SQLITE_FLOAT ){
+  if( rc==SQLITE_OK && pCol->affinity==SQLITE_AFF_REAL
+   && pOut->eType==SQLITE_INTEGER ){
     pOut->eType = SQLITE_FLOAT;
     pOut->r = sqlite3_value_double(pVal);
-  }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    const void *pSrc = 0;
-    int n = 0;
-    u8 *pCopy;
-    rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
-    if( rc!=SQLITE_OK ){
-      sqlite3ValueFree(pVal);
-      return rc;
-    }
-    pCopy = sqlite3_malloc(n ? n : 1);
-    if( !pCopy ){
-      sqlite3ValueFree(pVal);
-      return SQLITE_NOMEM;
-    }
-    if( n>0 && pSrc ) memcpy(pCopy, pSrc, n);
-    if( ppKeep ) *ppKeep = pCopy;
-    pOut->eType = eType;
-    pOut->p = pCopy;
-    pOut->n = n;
-  }else{
-    pOut->eType = SQLITE_NULL;
   }
+#endif
   sqlite3ValueFree(pVal);
-  return SQLITE_OK;
+  return rc;
 }
 
 static int doltliteBindColumnDefault(
@@ -447,51 +441,20 @@ int doltliteStepExprToSerialValue(
   DoltliteSerialValue *pOut,
   u8 **ppKeep
 ){
-  sqlite3_value *pVal;
-  int eType, n, rc;
+  int rc;
 
   *ppKeep = 0;
   memset(pOut, 0, sizeof(*pOut));
   rc = sqlite3_step(pStmt);
   if( rc!=SQLITE_ROW ){
-    if( bFinalize ) sqlite3_finalize(pStmt);
-    else sqlite3_reset(pStmt);
-    return rc==SQLITE_DONE ? SQLITE_ERROR : rc;
-  }
-  pVal = sqlite3_column_value(pStmt, 0);
-  eType = sqlite3_value_type(pVal);
-  if( eType==SQLITE_INTEGER ){
-    pOut->eType = SQLITE_INTEGER;
-    pOut->i = sqlite3_value_int64(pVal);
-  }else if( eType==SQLITE_FLOAT ){
-    pOut->eType = SQLITE_FLOAT;
-    pOut->r = sqlite3_value_double(pVal);
-  }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    const void *pSrc = 0;
-    rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
-    if( rc!=SQLITE_OK ){
-      if( bFinalize ) sqlite3_finalize(pStmt);
-      else sqlite3_reset(pStmt);
-      return rc;
-    }
-    *ppKeep = sqlite3_malloc(n ? n : 1);
-    if( !*ppKeep ){
-      if( bFinalize ) sqlite3_finalize(pStmt);
-      else sqlite3_reset(pStmt);
-      return SQLITE_NOMEM;
-    }
-    if( n>0 ){
-      memcpy(*ppKeep, pSrc, (size_t)n);
-    }
-    pOut->eType = eType;
-    pOut->p = *ppKeep;
-    pOut->n = n;
+    rc = rc==SQLITE_DONE ? SQLITE_ERROR : rc;
   }else{
-    pOut->eType = SQLITE_NULL;
+    rc = doltliteSerialValueFromSqliteValue(
+        sqlite3_column_value(pStmt, 0), 0, 1, pOut, ppKeep);
   }
   if( bFinalize ) sqlite3_finalize(pStmt);
   else sqlite3_reset(pStmt);
-  return SQLITE_OK;
+  return rc;
 }
 
 static int evalExprOnRecord(
@@ -558,7 +521,7 @@ static int evalGeneratedColumn(
 }
 #endif
 
-static int doltliteBuildIndexEntryWithExpr(
+static int doltliteBuildIndexEntry(
   sqlite3 *db,
   Index *pIdx,
   const u8 *pRec, int nRec,
@@ -576,9 +539,18 @@ static int doltliteBuildIndexEntryWithExpr(
   int nIdxRec = 0;
   int nOut = 0;
   int nAlloc;
-  int hasRowid;
+  Table *pTab = pIdx ? pIdx->pTable : 0;
+  int hasRowid = pTab && HasRowid(pTab);
+  int ipkSlot = iPKey>=0 ? indexRecordField(pTab, iPKey) : -1;
+  int bUseStoredIpk = 0;
   int storePayload = 0;
   int i, rc;
+
+  if( ppSortKey ) *ppSortKey = 0;
+  if( pnSortKey ) *pnSortKey = 0;
+  if( ppIdxRec ) *ppIdxRec = 0;
+  if( pnIdxRec ) *pnIdxRec = 0;
+  if( pStorePayload ) *pStorePayload = 0;
 
   /* A parsed record with no fields is every column NULL. */
   rc = doltliteParseRecordStrict(pRec, nRec, &info);
@@ -586,7 +558,10 @@ static int doltliteBuildIndexEntryWithExpr(
     doltliteRecordInfoClear(&info);
     return rc;
   }
-  hasRowid = pIdx && pIdx->pTable && HasRowid(pIdx->pTable);
+  if( ipkSlot>=0 && ipkSlot<info.nField ){
+    int st = info.aType[ipkSlot];
+    if( st!=0 && st!=8 && st!=9 ) bUseStoredIpk = 1;
+  }
 
   nAlloc = nIdxCol + 1;
   if( pIdx && pIdx->nColumn+1>nAlloc ) nAlloc = pIdx->nColumn + 1;
@@ -601,40 +576,45 @@ static int doltliteBuildIndexEntryWithExpr(
 
   for(i=0; i<nIdxCol; i++){
     int col = aiColumn[i];
-    Table *pTab = pIdx ? pIdx->pTable : 0;
     if( col==XN_EXPR ){
       rc = evalIndexExprColumn(db, pIdx, pRec, nRec, iPKey, intKey,
                                i, &aMem[nOut], &apKeep[nOut]);
-      if( rc!=SQLITE_OK ) goto expr_fail;
+      if( rc!=SQLITE_OK ) goto entry_fail;
       nOut++;
-    }else if( col==XN_ROWID || col==iPKey ){
+    }else if( col==XN_ROWID ){
       aMem[nOut].eType = SQLITE_INTEGER;
       aMem[nOut].i = intKey;
+      nOut++;
+    }else if( iPKey>=0 && col==iPKey ){
+      if( bUseStoredIpk ){
+        rc = doltliteSerialValueFromField(pRec, nRec, &info, ipkSlot, &aMem[nOut]);
+        if( rc!=SQLITE_OK ) goto entry_fail;
+      }else{
+        aMem[nOut].eType = SQLITE_INTEGER;
+        aMem[nOut].i = intKey;
+      }
       nOut++;
 #ifndef SQLITE_OMIT_GENERATED_COLUMNS
     }else if( pTab && col>=0 && col<pTab->nCol
            && (pTab->aCol[col].colFlags & COLFLAG_VIRTUAL) ){
       rc = evalGeneratedColumn(db, pTab, pRec, nRec, iPKey, intKey, col,
                                &aMem[nOut], &apKeep[nOut]);
-      if( rc!=SQLITE_OK ) goto expr_fail;
+      if( rc!=SQLITE_OK ) goto entry_fail;
       nOut++;
 #endif
     }else if( pTab && col>=0 && col<pTab->nCol ){
       int iStore = indexRecordField(pTab, col);
-      if( iPKey>=0 && col==iPKey ){
-        aMem[nOut].eType = SQLITE_INTEGER;
-        aMem[nOut].i = intKey;
-      }else if( iStore>=0 && iStore<info.nField ){
+      if( iStore>=0 && iStore<info.nField ){
         rc = doltliteSerialValueFromField(pRec, nRec, &info, iStore, &aMem[nOut]);
-        if( rc!=SQLITE_OK ) goto expr_fail;
+        if( rc!=SQLITE_OK ) goto entry_fail;
       }else{
         rc = doltliteColumnDefaultSerialValue(db, pTab, col, &aMem[nOut], &apKeep[nOut]);
-        if( rc!=SQLITE_OK ) goto expr_fail;
+        if( rc!=SQLITE_OK ) goto entry_fail;
       }
       nOut++;
     }else if( col>=0 && col<info.nField ){
       rc = doltliteSerialValueFromField(pRec, nRec, &info, col, &aMem[nOut]);
-      if( rc!=SQLITE_OK ) goto expr_fail;
+      if( rc!=SQLITE_OK ) goto entry_fail;
       nOut++;
     }else if( col>=0 ){
       aMem[nOut].eType = SQLITE_NULL;
@@ -642,9 +622,14 @@ static int doltliteBuildIndexEntryWithExpr(
     }
   }
   /* SQLite appends rowid even when an IPK is already an index term. */
-  if( hasRowid ){
-    aMem[nOut].eType = SQLITE_INTEGER;
-    aMem[nOut].i = intKey;
+  if( hasRowid || (!pIdx && iPKey>=0) ){
+    if( iPKey>=0 && bUseStoredIpk ){
+      rc = doltliteSerialValueFromField(pRec, nRec, &info, ipkSlot, &aMem[nOut]);
+      if( rc!=SQLITE_OK ) goto entry_fail;
+    }else{
+      aMem[nOut].eType = SQLITE_INTEGER;
+      aMem[nOut].i = intKey;
+    }
     nOut++;
   }
   /* Primary-key columns live in the value record. A payload that omits
@@ -652,17 +637,16 @@ static int doltliteBuildIndexEntryWithExpr(
   if( !hasRowid && pIdx && pIdx->aiColumn ){
     for(i=nIdxCol; i<pIdx->nColumn && nOut<nAlloc; i++){
       int col = pIdx->aiColumn[i];
-      Table *pTab = pIdx->pTable;
       if( col<0 || !pTab || col>=pTab->nCol ) continue;
       {
         int iStore = indexRecordField(pTab, col);
         if( iStore>=0 && iStore<info.nField ){
           rc = doltliteSerialValueFromField(
               pRec, nRec, &info, iStore, &aMem[nOut]);
-          if( rc!=SQLITE_OK ) goto expr_fail;
+          if( rc!=SQLITE_OK ) goto entry_fail;
         }else{
           rc = doltliteColumnDefaultSerialValue(db, pTab, col, &aMem[nOut], &apKeep[nOut]);
-          if( rc!=SQLITE_OK ) goto expr_fail;
+          if( rc!=SQLITE_OK ) goto entry_fail;
         }
       }
       nOut++;
@@ -672,7 +656,7 @@ static int doltliteBuildIndexEntryWithExpr(
   pIdxRec = doltliteBuildRecord(aMem, nOut, &nIdxRec);
   if( !pIdxRec ){
     rc = SQLITE_NOMEM;
-    goto expr_fail;
+    goto entry_fail;
   }
   for(i=0; i<nOut; i++) sqlite3_free(apKeep[i]);
   sqlite3_free(apKeep);
@@ -698,7 +682,7 @@ static int doltliteBuildIndexEntryWithExpr(
   doltliteRecordInfoClear(&info);
   return SQLITE_OK;
 
-expr_fail:
+entry_fail:
   if( apKeep ){
     for(i=0; i<nAlloc; i++) sqlite3_free(apKeep[i]);
   }
@@ -707,195 +691,6 @@ expr_fail:
   sqlite3_free(pIdxRec);
   doltliteRecordInfoClear(&info);
   return rc;
-}
-
-static int doltliteBuildIndexEntry(
-  sqlite3 *db,
-  Index *pIdx,
-  const u8 *pRec, int nRec,
-  const i16 *aiColumn, int nIdxCol,
-  KeyInfo *pKeyInfo,
-  int iPKey, i64 intKey,
-  u8 **ppSortKey, int *pnSortKey,
-  u8 **ppIdxRec, int *pnIdxRec,
-  int *pStorePayload
-){
-  DoltliteRecordInfo info = {0};
-  u8 *pIdxRec = 0;
-  int nIdxRec = 0;
-  u32 ipkType = 0;
-  u32 ipkLen = 0;
-  int useIpk = 0;
-  int storePayload = 0;
-  int nOutField = 0;
-  int rc;
-
-  if( ppSortKey ) *ppSortKey = 0;
-  if( pnSortKey ) *pnSortKey = 0;
-  if( ppIdxRec ) *ppIdxRec = 0;
-  if( pnIdxRec ) *pnIdxRec = 0;
-  if( pStorePayload ) *pStorePayload = 0;
-
-  if( indexNeedsExprBuild(pIdx, aiColumn, nIdxCol)
-   || (iPKey<0 && pIdx && pIdx->pTable && HasRowid(pIdx->pTable)) ){
-    return doltliteBuildIndexEntryWithExpr(
-        db, pIdx, pRec, nRec, aiColumn, nIdxCol, pKeyInfo, iPKey, intKey,
-        ppSortKey, pnSortKey, ppIdxRec, pnIdxRec, pStorePayload);
-  }
-
-  /* A record may stop short of the table's last columns; the missing
-  ** trailing fields are NULL, and the index key must still carry them.
-  ** A parsed record with no fields is every column NULL. */
-  rc = doltliteParseRecordStrict(pRec, nRec, &info);
-  if( rc!=SQLITE_OK ){
-    doltliteRecordInfoClear(&info);
-    return rc;
-  }
-  if( iPKey>=0 ){
-    int st = iPKey<info.nField ? info.aType[iPKey] : 0;
-    if( st==0 || st==8 || st==9 ){
-      useIpk = 1;
-      dlIpkSerialType(intKey, &ipkType, &ipkLen);
-    }
-  }
-
-  {
-    int i, nHdrLen;
-    u64 hdrBody = 0, hdrSize, bodyLen = 0, totalSize;
-    u8 *p;
-
-    int nOrderAlloc;
-    int *aFieldOrder;
-    nOrderAlloc = nIdxCol + 1;
-    if( pIdx && pIdx->nColumn+1>nOrderAlloc ) nOrderAlloc = pIdx->nColumn + 1;
-    aFieldOrder = sqlite3_malloc64((sqlite3_uint64)nOrderAlloc * sizeof(int));
-    if( !aFieldOrder ){ doltliteRecordInfoClear(&info); return SQLITE_NOMEM; }
-
-    {
-      int out = 0;
-      Table *pTab = pIdx ? pIdx->pTable : 0;
-      for(i=0; i<nIdxCol; i++){
-        int col = aiColumn[i];
-        if( col>=0 ){
-          int iField = indexRecordField(pTab, col);
-          if( iField>=info.nField && col!=iPKey && pTab && col<pTab->nCol
-           && pTab->aCol[col].iDflt ){
-            sqlite3_free(aFieldOrder);
-            doltliteRecordInfoClear(&info);
-            return doltliteBuildIndexEntryWithExpr(
-                db, pIdx, pRec, nRec, aiColumn, nIdxCol, pKeyInfo,
-                iPKey, intKey, ppSortKey, pnSortKey,
-                ppIdxRec, pnIdxRec, pStorePayload);
-          }
-          aFieldOrder[out++] = iField;
-        }
-      }
-      if( iPKey>=0 ){
-        aFieldOrder[out++] = iPKey;
-      }
-      if( pTab && !HasRowid(pTab) ){
-        for(i=nIdxCol; i<pIdx->nColumn; i++){
-          int col = pIdx->aiColumn[i];
-          if( col>=0 ){
-            int iField = indexRecordField(pTab, col);
-            if( iField>=info.nField && col<pTab->nCol
-             && pTab->aCol[col].iDflt ){
-              sqlite3_free(aFieldOrder);
-              doltliteRecordInfoClear(&info);
-              return doltliteBuildIndexEntryWithExpr(
-                  db, pIdx, pRec, nRec, aiColumn, nIdxCol, pKeyInfo,
-                  iPKey, intKey, ppSortKey, pnSortKey,
-                  ppIdxRec, pnIdxRec, pStorePayload);
-            }
-            aFieldOrder[out++] = iField;
-          }
-        }
-      }
-      nOutField = out;
-    }
-
-    for(i=0; i<nOutField; i++){
-      int col = aFieldOrder[i];
-      u64 st = (useIpk && col==iPKey) ? (u64)ipkType
-             : (col>=0 && col<info.nField ? (u64)(u32)info.aType[col] : 0);
-      int flen = st>0 ? dlSerialTypeLen(st) : 0;
-      if( flen<0 ){
-        sqlite3_free(aFieldOrder);
-        doltliteRecordInfoClear(&info);
-        return SQLITE_CORRUPT;
-      }
-      hdrBody += (u64)sqlite3VarintLen(st);
-      bodyLen += (u64)flen;
-    }
-
-    nHdrLen = sqlite3VarintLen(hdrBody + 1);
-    while( sqlite3VarintLen(hdrBody + (u64)nHdrLen) != nHdrLen ){
-      nHdrLen = sqlite3VarintLen(hdrBody + (u64)nHdrLen);
-    }
-    hdrSize = hdrBody + (u64)nHdrLen;
-
-    totalSize = hdrSize + bodyLen;
-    if( totalSize < hdrSize || totalSize > 0x7fffffff ){
-      sqlite3_free(aFieldOrder);
-      doltliteRecordInfoClear(&info);
-      return SQLITE_TOOBIG;
-    }
-    pIdxRec = sqlite3_malloc64(totalSize);
-    if( !pIdxRec ){
-      sqlite3_free(aFieldOrder);
-      doltliteRecordInfoClear(&info);
-      return SQLITE_NOMEM;
-    }
-
-    p = pIdxRec;
-    p += sqlite3PutVarint(p, hdrSize);
-    for(i=0; i<nOutField; i++){
-      int col = aFieldOrder[i];
-      u64 st = (useIpk && col==iPKey) ? (u64)ipkType
-             : (col>=0 && col<info.nField ? (u64)(u32)info.aType[col] : 0);
-      p += sqlite3PutVarint(p, st);
-    }
-
-    for(i=0; i<nOutField; i++){
-      int col = aFieldOrder[i];
-      u64 st;
-      int flen;
-      if( useIpk && col==iPKey ){
-        flen = (int)ipkLen;
-        if( flen>0 ){
-          dlIpkWriteBE(p, intKey, flen);
-          p += flen;
-        }
-        continue;
-      }
-      if( col<0 || col>=info.nField ) continue;
-      st = (u64)(u32)info.aType[col];
-      flen = st>0 ? dlSerialTypeLen(st) : 0;
-      if( flen>0 ){
-        memcpy(p, pRec + info.aOffset[col], flen);
-        p += flen;
-      }
-    }
-    nIdxRec = (int)(p - pIdxRec);
-    sqlite3_free(aFieldOrder);
-  }
-  doltliteRecordInfoClear(&info);
-
-  storePayload = indexKeyInfoNeedsPayload(pKeyInfo, pIdxRec, nIdxRec);
-  rc = sortKeyFromRecordPrefixColl(
-      pIdxRec, nIdxRec, 0, pKeyInfo, ppSortKey, pnSortKey);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(pIdxRec);
-    return rc;
-  }
-  if( pStorePayload ) *pStorePayload = storePayload;
-  if( storePayload && ppIdxRec ){
-    *ppIdxRec = pIdxRec;
-    if( pnIdxRec ) *pnIdxRec = nIdxRec;
-  }else{
-    sqlite3_free(pIdxRec);
-  }
-  return SQLITE_OK;
 }
 
 /* Apply old/new row values to one index mutmap. Shared so NOCASE/

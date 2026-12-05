@@ -478,6 +478,29 @@ static int uniqueReportCollisions(
   return rc;
 }
 
+static int uniqueEntryAccept(
+  sqlite3 *db,
+  KeyInfo *pKeyInfo,
+  Index *pIdx,
+  UniqueIndexEntry **paEntry,
+  int *pnEntry,
+  int *pnAlloc,
+  UniqueIndexEntry *pEntry,
+  int bCheckNull
+){
+  int rc = uniqueEntryUnpack(db, pKeyInfo, pIdx, pEntry);
+  if( rc==SQLITE_OK && bCheckNull
+   && uniqueIndexRecordHasNull(pEntry->pUnpacked, pIdx->nKeyCol) ){
+    uniqueEntryClear(db, pEntry);
+    return SQLITE_OK;
+  }
+  if( rc==SQLITE_OK ){
+    rc = uniqueEntryPush(paEntry, pnEntry, pnAlloc, pEntry);
+  }
+  if( rc!=SQLITE_OK ) uniqueEntryClear(db, pEntry);
+  return rc;
+}
+
 static int detectUniqueViolationsByScan(
   sqlite3 *db,
   const char *zTable,
@@ -543,20 +566,9 @@ static int detectUniqueViolationsByScan(
           pScan, 1, pIdx->nKeyCol, &entry.nKey);
       if( !entry.pKey ){ rc = SQLITE_NOMEM; break; }
     }
-    rc = uniqueEntryUnpack(db, pKeyInfo, pIdx, &entry);
-    if( rc!=SQLITE_OK ){
-      uniqueEntryClear(db, &entry);
-      break;
-    }
-    if( uniqueIndexRecordHasNull(entry.pUnpacked, pIdx->nKeyCol) ){
-      uniqueEntryClear(db, &entry);
-      continue;
-    }
-    rc = uniqueEntryPush(&aEntry, &nEntry, &nAlloc, &entry);
-    if( rc!=SQLITE_OK ){
-      uniqueEntryClear(db, &entry);
-      break;
-    }
+    rc = uniqueEntryAccept(
+        db, pKeyInfo, pIdx, &aEntry, &nEntry, &nAlloc, &entry, 1);
+    if( rc!=SQLITE_OK ) break;
   }
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   if( rc==SQLITE_OK ){
@@ -664,14 +676,9 @@ static int detectUniqueViolationsForIndexWithoutRowid(
       break;
     }
     if( !hasNull ){
-      rc = uniqueEntryUnpack(db, pKeyInfo, pIdx, &entry);
-      if( rc==SQLITE_OK ){
-        rc = uniqueEntryPush(&aEntry, &nEntry, &nAlloc, &entry);
-      }
-      if( rc!=SQLITE_OK ){
-        uniqueEntryClear(db, &entry);
-        break;
-      }
+      rc = uniqueEntryAccept(
+          db, pKeyInfo, pIdx, &aEntry, &nEntry, &nAlloc, &entry, 0);
+      if( rc!=SQLITE_OK ) break;
     }else{
       uniqueEntryClear(db, &entry);
     }

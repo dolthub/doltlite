@@ -1309,64 +1309,34 @@ int tryResolveSchemaDivergence(
   }
   sqlite3_free(zSchemaErr);
 
-  if( schemaChoice!=SCHEMA_MERGE_DEFAULT ){
-    if( ppSchemaActions && pnSchemaActions ){
-      rc = recordSchemaColumnChanges(ppSchemaActions, pnSchemaActions, zName,
-                                     azAddCols, nAddCols,
-                                     azDropCols, nDropCols,
-                                     azRenameCols, nRenameCols);
-      if( rc!=SQLITE_OK ){
-        freeAddedColumns(azAddCols, nAddCols);
-        freeAddedColumns(azDropCols, nDropCols);
-        freeAddedColumns(azRenameCols, nRenameCols);
-        return rc;
-      }
-      azAddCols = 0;
-      nAddCols = 0;
-      azDropCols = 0;
-      nDropCols = 0;
-      azRenameCols = 0;
-      nRenameCols = 0;
-    }
-    *pSchemaChoice = schemaChoice;
-    freeAddedColumns(azAddCols, nAddCols);
-    freeAddedColumns(azDropCols, nDropCols);
-    freeAddedColumns(azRenameCols, nRenameCols);
-    return SQLITE_OK;
-  }
-
   /* Record their deletions too, or sqlite_master conflicts over a
   ** table that merged cleanly. */
-  if( nAddCols>0 || nDropCols>0 || nRenameCols>0 || resolvedDivergence ){
+  if( schemaChoice!=SCHEMA_MERGE_DEFAULT || nAddCols>0 || nDropCols>0
+   || nRenameCols>0 || resolvedDivergence ){
     if( ppSchemaActions && pnSchemaActions ){
       rc = recordSchemaColumnChanges(ppSchemaActions, pnSchemaActions, zName,
                                      azAddCols, nAddCols,
                                      azDropCols, nDropCols,
                                      azRenameCols, nRenameCols);
-      if( rc!=SQLITE_OK ){
-        freeAddedColumns(azAddCols, nAddCols);
-        freeAddedColumns(azDropCols, nDropCols);
-        freeAddedColumns(azRenameCols, nRenameCols);
-        return rc;
+      if( rc==SQLITE_OK ){
+        azAddCols = 0; nAddCols = 0;
+        azDropCols = 0; nDropCols = 0;
+        azRenameCols = 0; nRenameCols = 0;
       }
-      azAddCols = 0;
-      nAddCols = 0;
-      azDropCols = 0;
-      nDropCols = 0;
-      azRenameCols = 0;
-      nRenameCols = 0;
     }
-    freeAddedColumns(azAddCols, nAddCols);
-    freeAddedColumns(azDropCols, nDropCols);
-    freeAddedColumns(azRenameCols, nRenameCols);
-    *pSkipRowMerge = 1;
-    return SQLITE_OK;
+    if( rc==SQLITE_OK ){
+      if( schemaChoice!=SCHEMA_MERGE_DEFAULT ){
+        *pSchemaChoice = schemaChoice;
+      }else{
+        *pSkipRowMerge = 1;
+      }
+    }
   }
 
   freeAddedColumns(azAddCols, nAddCols);
   freeAddedColumns(azDropCols, nDropCols);
   freeAddedColumns(azRenameCols, nRenameCols);
-  return SQLITE_OK;
+  return rc;
 }
 
 
@@ -1620,29 +1590,19 @@ int doltliteMergeCatalogs(
                                  pazReindex, pnReindex);
   if( rc!=SQLITE_OK ) goto merge_cleanup;
 
-  if( rc==SQLITE_OK && nConflictTables>0 && pazRebuildVtabs ){
-    char *zRefuse = 0;
-    rc = mergeFilterDerivedShadowConflicts(db, aMerged, nMerged,
-        aConflictTables, &nConflictTables, &totalConflicts,
-        pazRebuildVtabs, pnRebuildVtabs, &zRefuse);
-    if( rc==SQLITE_OK && zRefuse ){
-      if( pzErrMsg ){
-        sqlite3_free(*pzErrMsg);
-        *pzErrMsg = zRefuse;
-      }else{
-        sqlite3_free(zRefuse);
-      }
-      rc = SQLITE_ERROR;
-    }
-  }
-  if( rc!=SQLITE_OK ) goto merge_cleanup;
-
   if( pazRebuildVtabs ){
     char *zRefuse = 0;
-    rc = mergeScheduleChangedDerivedShadows(db,
-        aAnc, nAnc, aOurs, nOurs, aTheirs, nTheirs,
-        aMerged, nMerged, aConflictTables, nConflictTables,
-        pazRebuildVtabs, pnRebuildVtabs, &zRefuse);
+    if( nConflictTables>0 ){
+      rc = mergeFilterDerivedShadowConflicts(db, aMerged, nMerged,
+          aConflictTables, &nConflictTables, &totalConflicts,
+          pazRebuildVtabs, pnRebuildVtabs, &zRefuse);
+    }
+    if( rc==SQLITE_OK && !zRefuse ){
+      rc = mergeScheduleChangedDerivedShadows(db,
+          aAnc, nAnc, aOurs, nOurs, aTheirs, nTheirs,
+          aMerged, nMerged, aConflictTables, nConflictTables,
+          pazRebuildVtabs, pnRebuildVtabs, &zRefuse);
+    }
     if( rc==SQLITE_OK && zRefuse ){
       if( pzErrMsg ){
         sqlite3_free(*pzErrMsg);
@@ -1652,8 +1612,8 @@ int doltliteMergeCatalogs(
       }
       rc = SQLITE_ERROR;
     }
+    if( rc!=SQLITE_OK ) goto merge_cleanup;
   }
-  if( rc!=SQLITE_OK ) goto merge_cleanup;
 
   /* Their schema would reinstall objects we deleted; drop those their
   ** side left alone. Tables/indexes are already excluded. A deletion
@@ -1683,13 +1643,8 @@ int doltliteMergeCatalogs(
         }
         /* They put a view or virtual table where the merge kept a table
         ** or recorded a schema conflict on that name. */
-        if( pT->zType && pT->zName && strcmp(pT->zType, "view")==0
-         && (doltliteFindTableByNameNoCase(aMerged, nMerged, pT->zName)
-          || hasSchemaConflictObject(aConflictTables, nConflictTables,
-                                     pT->zName)) ){
-          continue;
-        }
-        if( doltliteSchemaEntryIsVtab(pT)
+        if( ((pT->zType && pT->zName && strcmp(pT->zType, "view")==0)
+             || doltliteSchemaEntryIsVtab(pT))
          && (doltliteFindTableByNameNoCase(aMerged, nMerged, pT->zName)
           || hasSchemaConflictObject(aConflictTables, nConflictTables,
                                      pT->zName)) ){
