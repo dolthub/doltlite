@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_internal.h"
+#include "doltlite_checkout_int.h"
 #include "sqliteInt.h"
 #include "prolly_hash.h"
 #include "chunk_store.h"
@@ -678,7 +679,7 @@ int doltliteCheckoutReconcileTableIndexes(
       if( azNew ) azDrop = azNew;
       if( !azNew || !zOwn ){
         sqlite3_finalize(pStmt);
-        doltliteFreeNameList(azDrop, nDrop);
+        doltliteFreeStringArray(azDrop, nDrop);
         return SQLITE_NOMEM;
       }
       azDrop[nDrop++] = zOwn;
@@ -686,7 +687,7 @@ int doltliteCheckoutReconcileTableIndexes(
   }
   rc = sqlite3_finalize(pStmt);
   if( rc!=SQLITE_OK ){
-    doltliteFreeNameList(azDrop, nDrop);
+    doltliteFreeStringArray(azDrop, nDrop);
     return rc;
   }
 
@@ -696,7 +697,7 @@ int doltliteCheckoutReconcileTableIndexes(
     rc = sqlite3_exec(db, zSql, 0, 0, 0);
     sqlite3_free(zSql);
   }
-  doltliteFreeNameList(azDrop, nDrop);
+  doltliteFreeStringArray(azDrop, nDrop);
   if( rc!=SQLITE_OK ) return rc;
 
   for(j=0; j<nSourceSchema; j++){

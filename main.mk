@@ -1641,6 +1641,9 @@ doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_merge_
 doltlite_framed.o:	$(TOP)/src/doltlite_framed.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_framed.c
 
+doltlite_vtab_util.o:	$(TOP)/src/doltlite_vtab_util.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_vtab_util.c
+
 doltlite_gc.o:	$(TOP)/src/doltlite_gc.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_gc.c
 
@@ -1724,12 +1727,6 @@ doltlite_merge_constraints_check.o:	$(TOP)/src/doltlite_merge_constraints_check.
 
 doltlite_merge_constraints_fk.o:	$(TOP)/src/doltlite_merge_constraints_fk.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_fk.c
-
-doltlite_merge_constraints_notnull.o:	$(TOP)/src/doltlite_merge_constraints_notnull.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_notnull.c
-
-doltlite_merge_constraints_strict.o:	$(TOP)/src/doltlite_merge_constraints_strict.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_strict.c
 
 doltlite_merge.o:	$(TOP)/src/doltlite_merge.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge.c

@@ -742,7 +742,7 @@ struct DstCursor {
   sqlite3_int64 iRowid;
 };
 
-static const char *dstSchema =
+static const DoltliteSimpleVtabSpec dstSpec = {
   "CREATE TABLE x("
   "  table_name       TEXT,"
   "  rows_unmodified  INTEGER,"
@@ -759,7 +759,9 @@ static const char *dstSchema =
   "  from_ref         TEXT HIDDEN,"
   "  to_ref           TEXT HIDDEN,"
   "  tbl              TEXT HIDDEN"
-  ")";
+  ")",
+  sizeof(DstCursor)
+};
 
 #define DST_COL_FROM_REF 12
 #define DST_COL_TO_REF   13
@@ -782,11 +784,6 @@ static int dstBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   (void)pVtab;
   return doltliteBestIndexRefs(pInfo, DST_COL_FROM_REF, DST_COL_TO_REF,
                                DST_COL_TBL);
-}
-
-static int dstOpen(sqlite3_vtab *v, sqlite3_vtab_cursor **pp){
-  (void)v;
-  return doltliteVtabOpenCursor(pp, sizeof(DstCursor));
 }
 
 static int dstClose(sqlite3_vtab_cursor *cur){
@@ -1339,10 +1336,8 @@ static int dstFilter(sqlite3_vtab_cursor *cur,
         || doltliteFindVtabSchemaByName(pCat->aToVtab, pCat->nToVtab,
                                         c->fctx.zTblFilter)!=0;
     if( !bHasFrom && !bHasTo && !bHasVtab ){
-      sqlite3_free(v->base.zErrMsg);
-      v->base.zErrMsg = sqlite3_mprintf("table not found: %s",
-                                        c->fctx.zTblFilter);
-      rc = v->base.zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+      rc = doltliteVtabSetErr(&v->base, SQLITE_ERROR,
+                              "table not found: %s", c->fctx.zTblFilter);
       goto done;
     }
   }
@@ -1394,8 +1389,8 @@ static int dstRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
 }
 
 static sqlite3_module diffStatModule = {
-  0, 0, doltliteVtabConnectSchema, dstBestIndex, doltliteVtabDisconnect, 0,
-  dstOpen, dstClose, dstFilter, dstNext, dstEof,
+  0, 0, doltliteVtabConnectSpec, dstBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, dstClose, dstFilter, dstNext, dstEof,
   dstColumn, dstRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
@@ -1416,7 +1411,7 @@ struct DssCursor {
   sqlite3_int64 iRowid;
 };
 
-static const char *dssSchema =
+static const DoltliteSimpleVtabSpec dssSpec = {
   "CREATE TABLE x("
   "  from_table_name TEXT,"
   "  to_table_name   TEXT,"
@@ -1426,7 +1421,9 @@ static const char *dssSchema =
   "  from_ref        TEXT HIDDEN,"
   "  to_ref          TEXT HIDDEN,"
   "  tbl             TEXT HIDDEN"
-  ")";
+  ")",
+  sizeof(DssCursor)
+};
 
 #define DSS_COL_FROM_REF 5
 #define DSS_COL_TO_REF   6
@@ -1460,11 +1457,6 @@ static int dssBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   (void)pVtab;
   return doltliteBestIndexRefs(pInfo, DSS_COL_FROM_REF, DSS_COL_TO_REF,
                                DSS_COL_TBL);
-}
-
-static int dssOpen(sqlite3_vtab *v, sqlite3_vtab_cursor **pp){
-  (void)v;
-  return doltliteVtabOpenCursor(pp, sizeof(DssCursor));
 }
 
 static int dssClose(sqlite3_vtab_cursor *cur){
@@ -1824,18 +1816,18 @@ static int dssRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
 }
 
 static sqlite3_module diffSummaryModule = {
-  0, 0, doltliteVtabConnectSchema, dssBestIndex, doltliteVtabDisconnect, 0,
-  dssOpen, dssClose, dssFilter, dssNext, dssEof,
+  0, 0, doltliteVtabConnectSpec, dssBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, dssClose, dssFilter, dssNext, dssEof,
   dssColumn, dssRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteDiffStatRegister(sqlite3 *db){
   int rc = doltliteCreateShieldedModule(db, "dolt_diff_stat",
-                                        &diffStatModule, (void*)dstSchema);
+                                        &diffStatModule, (void*)&dstSpec);
   if( rc==SQLITE_OK ){
     rc = doltliteCreateShieldedModule(db, "dolt_diff_summary",
-                                      &diffSummaryModule, (void*)dssSchema);
+                                      &diffSummaryModule, (void*)&dssSpec);
   }
   return rc;
 }

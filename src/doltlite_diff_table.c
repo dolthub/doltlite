@@ -793,9 +793,9 @@ static int advanceToNextRow(DiffTblCursor *pCur, sqlite3 *db){
 static int dtConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectHistoricalTable(db, argc, argv, "dolt_diff_",
-                                            sizeof(DoltliteVtabCommon),
-                                            buildDiffSchema, ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv, "dolt_diff_",
+                                  sizeof(DoltliteVtabCommon),
+                                  buildDiffSchema, 1, ppVtab, pzErr);
 }
 
 static int dtBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
