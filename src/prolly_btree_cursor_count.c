@@ -21,25 +21,35 @@ int countTreeEntries(Btree *pBtree, Pgno iTable, i64 *pCount){
   return rc;
 }
 
+int flushPendingToScratchRoot(
+  BtShared *pBt,
+  const struct TableEntry *pTE,
+  ProllyHash *pNewRoot
+){
+  ProllyMutator mut;
+  int rc;
+  memset(&mut, 0, sizeof(mut));
+  mut.pStore = pBt->pStore;
+  mut.pCache = &pBt->cache;
+  mut.oldRoot = pTE->root;
+  mut.pEdits = (ProllyMutMap*)pTE->pPending;
+  mut.flags = pTE->flags;
+  rc = prollyMutateFlush(&mut);
+  if( rc==SQLITE_OK ) *pNewRoot = mut.newRoot;
+  return rc;
+}
+
 /* Counts the tree as a reader sees it. Unflushed edits are applied to a
 ** scratch root, because a positioned cursor still reads the live one. */
 int countTreeEntriesLive(Btree *pBtree, Pgno iTable, i64 *pCount){
   struct TableEntry *pTE = findTable(pBtree, iTable);
   ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
   if( pMap && !prollyMutMapIsEmpty(pMap) ){
-    ProllyMutator mut;
-    ProllyHash live;
-    int rc;
-    memset(&mut, 0, sizeof(mut));
-    mut.pStore = pBtree->pBt->pStore;
-    mut.pCache = &pBtree->pBt->cache;
-    mut.oldRoot = pTE->root;
-    mut.pEdits = pMap;
-    mut.flags = pTE->flags;
-    rc = prollyMutateFlush(&mut);
+    ProllyHash newRoot, live;
+    int rc = flushPendingToScratchRoot(pBtree->pBt, pTE, &newRoot);
     if( rc!=SQLITE_OK ) return rc;
     live = pTE->root;
-    pTE->root = mut.newRoot;
+    pTE->root = newRoot;
     rc = countTreeEntries(pBtree, iTable, pCount);
     pTE->root = live;
     return rc;
@@ -112,11 +122,14 @@ static int prollyCursorCurrentRank(
   return SQLITE_OK;
 }
 
-static int countIntKeysUpTo(
+static int countKeysBeforeOrUpTo(
   Btree *pBtree,
   const ProllyHash *pRoot,
   u8 flags,
+  int bIntKey,
   i64 intKey,
+  const u8 *pKey,
+  int nKey,
   i64 *pCount
 ){
   BtShared *pBt = pBtree->pBt;
@@ -131,7 +144,8 @@ static int countIntKeysUpTo(
   }
 
   prollyCursorInit(&cur, pBt->pStore, &pBt->cache, pRoot, flags);
-  rc = prollyCursorSeekInt(&cur, intKey, &res);
+  rc = bIntKey ? prollyCursorSeekInt(&cur, intKey, &res)
+               : prollyCursorSeekBlob(&cur, pKey, nKey, &res);
   if( rc!=SQLITE_OK ){ prollyCursorClose(&cur); return rc; }
   if( cur.eState!=PROLLY_CURSOR_VALID ){
     prollyCursorClose(&cur);
@@ -140,7 +154,7 @@ static int countIntKeysUpTo(
   }
   rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nRank);
   if( rc==SQLITE_OK ){
-    *pCount = nRank + (res<=0 ? 1 : 0);
+    *pCount = nRank + ((bIntKey ? (res<=0) : (res<0)) ? 1 : 0);
   }
   prollyCursorClose(&cur);
   return rc;
@@ -166,12 +180,12 @@ static int countTreeIntRange(
   if( iLower==SMALLEST_INT64 ){
     nBeforeLower = 0;
   }else{
-    rc = countIntKeysUpTo(pBtree, &pTE->root, pTE->flags,
-                          iLower-1, &nBeforeLower);
+    rc = countKeysBeforeOrUpTo(pBtree, &pTE->root, pTE->flags, 1,
+                               iLower-1, 0, 0, &nBeforeLower);
     if( rc!=SQLITE_OK ) return rc;
   }
-  rc = countIntKeysUpTo(pBtree, &pTE->root, pTE->flags,
-                        iUpper, &nThroughUpper);
+  rc = countKeysBeforeOrUpTo(pBtree, &pTE->root, pTE->flags, 1,
+                             iUpper, 0, 0, &nThroughUpper);
   if( rc!=SQLITE_OK ) return rc;
   *pCount = nThroughUpper - nBeforeLower;
   if( *pCount<0 ) *pCount = 0;
@@ -241,41 +255,6 @@ static int blobFieldSuccessor(const u8 *pKey, int nKey, u8 **ppOut, int *pnOut){
     return SQLITE_OK;
   }
   return sortKeyPrefixSuccessor(pKey, nKey, ppOut, pnOut);
-}
-
-static int countBlobKeysBefore(
-  Btree *pBtree,
-  const ProllyHash *pRoot,
-  u8 flags,
-  const u8 *pKey,
-  int nKey,
-  i64 *pCount
-){
-  BtShared *pBt = pBtree->pBt;
-  ProllyCursor cur;
-  i64 nRank = 0;
-  int res = 0;
-  int rc;
-
-  if( prollyHashIsEmpty(pRoot) ){
-    *pCount = 0;
-    return SQLITE_OK;
-  }
-
-  prollyCursorInit(&cur, pBt->pStore, &pBt->cache, pRoot, flags);
-  rc = prollyCursorSeekBlob(&cur, pKey, nKey, &res);
-  if( rc!=SQLITE_OK ){ prollyCursorClose(&cur); return rc; }
-  if( cur.eState!=PROLLY_CURSOR_VALID ){
-    prollyCursorClose(&cur);
-    *pCount = 0;
-    return SQLITE_OK;
-  }
-  rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nRank);
-  if( rc==SQLITE_OK ){
-    *pCount = nRank + (res<0 ? 1 : 0);
-  }
-  prollyCursorClose(&cur);
-  return rc;
 }
 
 static int estimateBlobRank(
@@ -424,12 +403,12 @@ static int countTreeBlobPrefixRange(
   rc = blobFieldSuccessor(pUpperKey, nUpperKey, &pUpperNext, &nUpperNext);
   if( rc!=SQLITE_OK ) goto done;
 
-  rc = countBlobKeysBefore(pCur->pBtree, &pTE->root, pTE->flags,
-                           pLowerKey, nLowerKey, &nLower);
+  rc = countKeysBeforeOrUpTo(pCur->pBtree, &pTE->root, pTE->flags, 0,
+                             0, pLowerKey, nLowerKey, &nLower);
   if( rc!=SQLITE_OK ) goto done;
   if( pUpperNext ){
-    rc = countBlobKeysBefore(pCur->pBtree, &pTE->root, pTE->flags,
-                             pUpperNext, nUpperNext, &nUpper);
+    rc = countKeysBeforeOrUpTo(pCur->pBtree, &pTE->root, pTE->flags, 0,
+                               0, pUpperNext, nUpperNext, &nUpper);
   }else{
     rc = countTreeEntries(pCur->pBtree, pCur->pgnoRoot, &nUpper);
   }
@@ -467,17 +446,11 @@ static int flushPendingForCount(
          && p!=pCur
          && p->pgnoRoot==pCur->pgnoRoot
          && (p->eState==CURSOR_VALID || p->eState==CURSOR_SKIPNEXT) ){
-          ProllyMutator mut;
-          memset(&mut, 0, sizeof(mut));
-          mut.pStore = pCur->pBt->pStore;
-          mut.pCache = &pCur->pBt->cache;
-          mut.oldRoot = pTE->root;
-          mut.pEdits = pMap;
-          mut.flags = pTE->flags;
-          rc = prollyMutateFlush(&mut);
+          ProllyHash newRoot;
+          rc = flushPendingToScratchRoot(pCur->pBt, pTE, &newRoot);
           if( rc!=SQLITE_OK ) return rc;
           *pLive = pTE->root;
-          pTE->root = mut.newRoot;
+          pTE->root = newRoot;
           *ppScratch = pTE;
           return SQLITE_OK;
         }

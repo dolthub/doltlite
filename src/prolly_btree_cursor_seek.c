@@ -206,6 +206,69 @@ int sqlite3BtreeTableMoveto(
   return btreeReadResult(pCur->pBtree,
       pCur->pCurOps->xTableMoveto(pCur, intKey, bias, pRes));
 }
+static int cursorCompareRecordOrSortKey(
+  KeyInfo *pKeyInfo,
+  const u8 *pKey, int nKey,
+  const u8 *pVal, int nVal,
+  UnpackedRecord *pIdxKey,
+  u8 **ppRecBuf, int *pnRecBufAlloc,
+  int *pCmp
+){
+  if( nVal==0 ){
+    int rc = recordFromSortKeyBufferColl(pKey, nKey, pKeyInfo,
+                                         ppRecBuf, pnRecBufAlloc, &nVal);
+    if( rc!=SQLITE_OK ) return rc;
+    pVal = *ppRecBuf;
+  }
+  pIdxKey->eqSeen = 0;
+  *pCmp = sqlite3VdbeRecordCompare(nVal, pVal, pIdxKey);
+  return SQLITE_OK;
+}
+
+static int cursorIsExactFullKey(
+  const BtCursor *pCur,
+  int nIdxField,
+  int exactMutMapKey
+){
+  return pCur->pKeyInfo
+      && (exactMutMapKey
+          || (!pCur->isTableRoot && nIdxField >= pCur->pKeyInfo->nAllField));
+}
+
+static int cursorKeyDeletedInMaps(
+  BtCursor *pCur,
+  const u8 *pKey,
+  int nKey,
+  int bAnyMap,
+  int *pDeleted
+){
+  struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+  ProllyMutMap *pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+  ProllyMutMapEntry *pEntry = 0;
+  int rc;
+  int deleted = 0;
+
+  if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
+    rc = prollyMutMapFindRc(pCur->pMutMap, pKey, nKey, 0, &pEntry);
+    if( rc!=SQLITE_OK ) return rc;
+    if( pEntry && pEntry->op==PROLLY_EDIT_DELETE ) deleted = 1;
+  }
+  if( pPending && pPending!=pCur->pMutMap && !prollyMutMapIsEmpty(pPending) ){
+    if( deleted || bAnyMap ){
+      pEntry = 0;
+      rc = prollyMutMapFindRc(pPending, pKey, nKey, 0, &pEntry);
+      if( rc!=SQLITE_OK ) return rc;
+      if( bAnyMap ){
+        if( pEntry && pEntry->op==PROLLY_EDIT_DELETE ) deleted = 1;
+      }else if( pEntry && pEntry->op==PROLLY_EDIT_INSERT ){
+        deleted = 0;
+      }
+    }
+  }
+  if( deleted ) *pDeleted = 1;
+  return SQLITE_OK;
+}
+
 static int findMatchingMutMapEntry(
   ProllyMutMap *pMap,
   KeyInfo *pKeyInfo,
@@ -251,20 +314,16 @@ static int findMatchingMutMapEntry(
 
   while( rc==SQLITE_OK && lo < pMap->nEntries ){
     ProllyMutMapEntry *pEntry;
-    const u8 *pRec;
-    int nRec;
     int cmpLen;
     int prefixCmp;
 
     rc = prollyMutMapEntryAt(pMap, lo, &pEntry);
     if( rc!=SQLITE_OK ) break;
-    if( pTreeKey ){
-      int nCmp = pEntry->nKey < nTreeKey ? pEntry->nKey : nTreeKey;
-      int treeCmp = memcmp(pEntry->pKey, pTreeKey, nCmp);
-      if( treeCmp>0 || (treeCmp==0 && pEntry->nKey>nTreeKey) ) break;
+    if( pTreeKey
+     && prollyCompareKeys(0, pEntry->pKey, pEntry->nKey, 0,
+                          pTreeKey, nTreeKey, 0) > 0 ){
+      break;
     }
-    pRec = pEntry->pVal;
-    nRec = pEntry->nVal;
     if( pEntry->op!=PROLLY_EDIT_INSERT ){ pMap->nScanSkip++; lo++; continue; }
 
     if( pMap->isIntKey ){
@@ -282,15 +341,10 @@ static int findMatchingMutMapEntry(
     if( prefixCmp==0 && pEntry->nKey < nSortKey ){
       break;
     }
-    if( nRec==0 ){
-      rc = recordFromSortKeyBufferColl(pEntry->pKey, pEntry->nKey,
-                                    pKeyInfo,
-                                    &pRecBuf, &nRecBufAlloc, &nRec);
-      if( rc!=SQLITE_OK ) break;
-      pRec = pRecBuf;
-    }
-    pIdxKey->eqSeen = 0;
-    cmp = sqlite3VdbeRecordCompare(nRec, pRec, pIdxKey);
+    rc = cursorCompareRecordOrSortKey(pKeyInfo, pEntry->pKey, pEntry->nKey,
+                                      pEntry->pVal, pEntry->nVal, pIdxKey,
+                                      &pRecBuf, &nRecBufAlloc, &cmp);
+    if( rc!=SQLITE_OK ) break;
     if( cmp<0 && !pIdxKey->eqSeen ){
       /* The seek key stops at the primary key when the probe also bounds a
       ** non-key column. This row has the probe's key and sorts below it on
@@ -341,27 +395,18 @@ static int scanMutMapForCustomCollation(
       i>=0 && i<pMap->nEntries;
       i += dir){
     ProllyMutMapEntry *pEntry = 0;
-    const u8 *pRec;
-    int nRec;
     int cmp;
 
     rc = orderedMutMapEntryAt(pMap, i, &pEntry);
     if( rc!=SQLITE_OK ) break;
-    pRec = pEntry->pVal;
-    nRec = pEntry->nVal;
     if( pEntry->op!=PROLLY_EDIT_INSERT ){
       pMap->nScanSkip++;
       continue;
     }
-    if( nRec==0 ){
-      rc = recordFromSortKeyBufferColl(pEntry->pKey, pEntry->nKey,
-                                    pCur->pKeyInfo,
-                                    &pRecBuf, &nRecBufAlloc, &nRec);
-      if( rc!=SQLITE_OK ) break;
-      pRec = pRecBuf;
-    }
-    pIdxKey->eqSeen = 0;
-    cmp = sqlite3VdbeRecordCompare(nRec, pRec, pIdxKey);
+    rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pEntry->pKey, pEntry->nKey,
+                                      pEntry->pVal, pEntry->nVal, pIdxKey,
+                                      &pRecBuf, &nRecBufAlloc, &cmp);
+    if( rc!=SQLITE_OK ) break;
     if( cmp==0 || pIdxKey->eqSeen ){
       *ppMatch = pEntry;
       *pCmp = cmp;
@@ -413,18 +458,11 @@ static int scanTreeForCustomCollation(
                           &pLevel->pEntry->hash, &pFull);
       if( rc!=SQLITE_OK ) break;
       prollyNodeValue(&pFull->node, pLevel->idx, &pRec, &nRec);
-      if( nRec==0 ){
-        rc = recordFromSortKeyBufferColl(pKey, nKey, pCur->pKeyInfo,
-                                         &pRecBuf, &nRecBufAlloc, &nRec);
-        if( rc!=SQLITE_OK ){
-          prollyCacheRelease(pCur->pCur.pCache, pFull);
-          break;
-        }
-        pRec = pRecBuf;
-      }
-      pIdxKey->eqSeen = 0;
-      cmp = sqlite3VdbeRecordCompare(nRec, pRec, pIdxKey);
+      rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pKey, nKey,
+                                        pRec, nRec, pIdxKey,
+                                        &pRecBuf, &nRecBufAlloc, &cmp);
       prollyCacheRelease(pCur->pCur.pCache, pFull);
+      if( rc!=SQLITE_OK ) break;
       if( cmp==0 || pIdxKey->eqSeen ){
         *pFound = 1;
         *pCmp = cmp;
@@ -541,8 +579,7 @@ static int indexMovetoExactMutMap(
 
   *pDone = 0;
   *pDeleted = 0;
-  if( !pCur->pKeyInfo
-   || !(exactMutMapKey || (!pCur->isTableRoot && nIdxField >= pCur->pKeyInfo->nAllField)) ){
+  if( !cursorIsExactFullKey(pCur, nIdxField, exactMutMapKey) ){
     return SQLITE_OK;
   }
   pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
@@ -577,27 +614,13 @@ static int indexMovetoEqDeleted(
   int nSeekKeyField,
   int *pDeleted
 ){
-  struct TableEntry *pTE;
-  ProllyMutMap *pPending;
-  ProllyMutMapEntry *pEntry = 0;
-  int rc;
-
   if( *pDeleted ) return SQLITE_OK;
   if( !pCur->isTableRoot || !pCur->pKeyInfo
    || nSeekKeyField!=pCur->pKeyInfo->nKeyField
    || !pCur->pMutMap || prollyMutMapIsEmpty(pCur->pMutMap) ){
     return SQLITE_OK;
   }
-  rc = prollyMutMapFindRc(pCur->pMutMap, pSortKey, nSortKey, 0, &pEntry);
-  if( rc!=SQLITE_OK || !pEntry || pEntry->op!=PROLLY_EDIT_DELETE ) return rc;
-  pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
-  pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
-  if( pPending && pPending!=pCur->pMutMap && !prollyMutMapIsEmpty(pPending) ){
-    rc = prollyMutMapFindRc(pPending, pSortKey, nSortKey, 0, &pEntry);
-    if( rc!=SQLITE_OK || (pEntry && pEntry->op==PROLLY_EDIT_INSERT) ) return rc;
-  }
-  *pDeleted = 1;
-  return SQLITE_OK;
+  return cursorKeyDeletedInMaps(pCur, pSortKey, nSortKey, 0, pDeleted);
 }
 
 static int indexMovetoCustomCollation(
@@ -651,16 +674,11 @@ static int indexMovetoCustomCollation(
     if( treeFound ){
       const u8 *pTreeKey = 0;
       int nTreeKey = 0;
-      int nCmp;
-      int keyCmp;
       prollyCursorKey(&pCur->pCur, &pTreeKey, &nTreeKey);
-      nCmp = nTreeKey < pEntry->nKey ? nTreeKey : pEntry->nKey;
-      keyCmp = memcmp(pTreeKey, pEntry->pKey, nCmp);
-      if( keyCmp==0 ){
-        keyCmp = (nTreeKey < pEntry->nKey) ? -1
-               : (nTreeKey > pEntry->nKey) ? 1 : 0;
+      if( prollyCompareKeys(0, pTreeKey, nTreeKey, 0,
+                            pEntry->pKey, pEntry->nKey, 0) * dir >= 0 ){
+        useMut = 1;
       }
-      if( keyCmp * dir >= 0 ) useMut = 1;
     }
     if( useMut ){
       setCursorToMutMapEntryPhys(
@@ -789,15 +807,10 @@ static int indexMovetoScanTreeLeaf(
               rc = indexMovetoLeafValue(pCur, &pLeaf, i, &pVal2, &nVal2);
               if( rc!=SQLITE_OK ) break;
               prollyNodeKey(&pLeaf->node, i, &pSK, &nSK);
-              if( nVal2==0 ){
-                rc = recordFromSortKeyBufferColl(
-                    pSK, nSK, pCur->pKeyInfo,
-                    &pRecBuf, &nRecBufAlloc, &nVal2);
-                if( rc!=SQLITE_OK ) break;
-                pVal2 = pRecBuf;
-              }
-              pIdxKey->eqSeen = 0;
-              bestCmp = sqlite3VdbeRecordCompare(nVal2, pVal2, pIdxKey);
+              rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pSK, nSK,
+                                                pVal2, nVal2, pIdxKey,
+                                                &pRecBuf, &nRecBufAlloc, &bestCmp);
+              if( rc!=SQLITE_OK ) break;
               eqLanding = (bestCmp==0 || pIdxKey->eqSeen);
             }
           }
@@ -824,14 +837,10 @@ static int indexMovetoScanTreeLeaf(
       rc = indexMovetoLeafValue(pCur, &pLeaf, i, &pVal, &nVal);
       if( rc!=SQLITE_OK ) break;
       prollyNodeKey(&pLeaf->node, i, &pSK, &nSK);
-      if( nVal==0 ){
-        rc = recordFromSortKeyBufferColl(
-            pSK, nSK, pCur->pKeyInfo, &pRecBuf, &nRecBufAlloc, &nVal);
-        if( rc!=SQLITE_OK ) break;
-        pVal = pRecBuf;
-      }
-      pIdxKey->eqSeen = 0;
-      recCmp = sqlite3VdbeRecordCompare(nVal, pVal, pIdxKey);
+      rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pSK, nSK,
+                                        pVal, nVal, pIdxKey,
+                                        &pRecBuf, &nRecBufAlloc, &recCmp);
+      if( rc!=SQLITE_OK ) break;
 
       if( recCmp==0 || pIdxKey->eqSeen ){
         rc = treeKeyMaskedInMutMap(pCur, pSK, nSK, bSkipOverwritten, &masked);
@@ -912,26 +921,14 @@ static int indexMovetoExactTreeHit(
     prollyCursorKey(&pCur->pCur,&pStored,&nStored);
     if( nStored>nSortKey && memcmp(pStored,pSortKey,nSortKey)==0
      && sortKeyByteStartsField(pStored[nSortKey]) ){
-      struct TableEntry *pTE = findTable(pCur->pBtree,pCur->pgnoRoot);
-      ProllyMutMap *pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
-      ProllyMutMapEntry *pEntry = 0;
       seekRes = 0;
-      if( pCur->pMutMap ){
-        rc = prollyMutMapFindRc(pCur->pMutMap,pStored,nStored,0,&pEntry);
-        if( rc!=SQLITE_OK ) return rc;
-        if( pEntry && pEntry->op==PROLLY_EDIT_DELETE ) isDeleted = 1;
-      }
-      if( pPending && pPending!=pCur->pMutMap ){
-        rc = prollyMutMapFindRc(pPending,pStored,nStored,0,&pEntry);
-        if( rc!=SQLITE_OK ) return rc;
-        if( pEntry && pEntry->op==PROLLY_EDIT_DELETE ) isDeleted = 1;
-      }
+      rc = cursorKeyDeletedInMaps(pCur, pStored, nStored, 1, &isDeleted);
+      if( rc!=SQLITE_OK ) return rc;
     }
   }
   if( seekRes==0
    && pCur->pCur.eState==PROLLY_CURSOR_VALID
-   && pCur->pKeyInfo
-   && (exactMutMapKey || (!pCur->isTableRoot && nIdxField >= pCur->pKeyInfo->nAllField)) ){
+   && cursorIsExactFullKey(pCur, nIdxField, exactMutMapKey) ){
     if( !isDeleted ){
       *pRes = 0;
       *pEqSeen = 1;
@@ -1222,8 +1219,7 @@ static int prollyIndexMoveto(
     }
 
     exactOnly = exactOnly && pIdxKey->default_rc==0
-        && (exactMutMapKey || (!pCur->isTableRoot && pCur->pKeyInfo
-                              && pIdxKey->nField>=pCur->pKeyInfo->nAllField));
+        && cursorIsExactFullKey(pCur, (int)pIdxKey->nField, exactMutMapKey);
     rc = indexMovetoTryExactTree(
         pCur, (int)pIdxKey->nField, &pIdxKey->eqSeen, pSortKey, nSortKey,
         exactMutMapKey, isDeleted, exactOnly, pRes, &done);
@@ -1242,9 +1238,7 @@ static int prollyIndexMoveto(
              && !prollyMutMapIsEmpty(pPending)))
        && !(treeFound && treeCmp==0)
        && !(pIdxKey->default_rc==0
-            && (exactMutMapKey
-                || (!pCur->isTableRoot && pCur->pKeyInfo
-                    && pIdxKey->nField>=pCur->pKeyInfo->nAllField))) ){
+            && cursorIsExactFullKey(pCur, (int)pIdxKey->nField, exactMutMapKey)) ){
       int savedEqSeen = pIdxKey->eqSeen;
       const u8 *pTreeKey = 0;
       int nTreeKey = 0;
@@ -1298,12 +1292,9 @@ static int prollyIndexMoveto(
       if( treeFound ){
         const u8 *pTreeKey = 0;
         int nTreeKey = 0;
-        int nCmp;
-        int cmp;
         prollyCursorKey(&pCur->pCur, &pTreeKey, &nTreeKey);
-        nCmp = nTreeKey < mutE->nKey ? nTreeKey : mutE->nKey;
-        cmp = memcmp(pTreeKey, mutE->pKey, nCmp);
-        if( cmp>0 || (cmp==0 && nTreeKey>mutE->nKey) ){
+        if( prollyCompareKeys(0, pTreeKey, nTreeKey, 0,
+                              mutE->pKey, mutE->nKey, 0) > 0 ){
           useMut = 1;
         }
       }

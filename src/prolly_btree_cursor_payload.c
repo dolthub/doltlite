@@ -90,6 +90,26 @@ void prollyBtreeCursorCurrentTreeValueSpan(
   }
 }
 
+static int copyPrefixZeroTail(
+  const u8 *pPrefix,
+  u32 nAvail,
+  i64 nTotal,
+  u32 offset,
+  u32 amt,
+  void *pBuf
+){
+  if( (i64)offset + (i64)amt > nTotal ){
+    return SQLITE_CORRUPT_BKPT;
+  }
+  if( amt>0 ){
+    u32 nPrefix = offset < nAvail ? nAvail - offset : 0;
+    if( nPrefix>amt ) nPrefix = amt;
+    if( nPrefix>0 ) memcpy(pBuf, pPrefix + offset, nPrefix);
+    if( nPrefix<amt ) memset((u8*)pBuf + nPrefix, 0, amt - nPrefix);
+  }
+  return SQLITE_OK;
+}
+
 int prollyBtreeCursorCurrentTreeValueCopy(
   BtCursor *pCur,
   u32 offset,
@@ -108,28 +128,13 @@ int prollyBtreeCursorCurrentTreeValueCopy(
     if( rc!=SQLITE_OK ) return rc;
     prollyBtreeCursorCurrentTreeValueSpan(pCur, &pData, &nData, &nAvail);
   }
-  if( amt>0 ){
-    u32 nPrefix = offset < (u32)nAvail ? (u32)nAvail - offset : 0;
-    if( nPrefix>amt ) nPrefix = amt;
-    if( nPrefix>0 ) memcpy(pBuf, pData + offset, nPrefix);
-    if( nPrefix<amt ) memset((u8*)pBuf + nPrefix, 0, amt - nPrefix);
-  }
-  return SQLITE_OK;
+  return copyPrefixZeroTail(pData, (u32)nAvail, (i64)nData, offset, amt, pBuf);
 }
 
 /* No error channel: fault the cursor and stash rc in skipNext, else OOM
 ** during a deferred seek would return a fake row under SQLITE_OK. */
 static SQLITE_NOINLINE i64 prollyBtCursorIntegerKeySlow(BtCursor *pCur){
-  if( pCur->eState==CURSOR_FAULT ) return 0;
-  if( pCur->deferredMergedSeek && pCur->pMutMap ){
-    int rc = materializeDeferredMergedSeekBackward(pCur);
-    if( rc!=SQLITE_OK ){
-      pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
-      return 0;
-    }
-    if( pCur->eState!=CURSOR_VALID ) return 0;
-  }
+  if( cursorEnsureMaterialized(pCur, 1)!=SQLITE_OK ) return 0;
   assert( pCur->eState==CURSOR_VALID );
   assert( pCur->curIntKey );
 
@@ -185,16 +190,7 @@ static SQLITE_NOINLINE i64 prollyBtCursorSyntheticRowid(BtCursor *pCur){
   i64 v = 0;
   int rc;
 
-  if( pCur->eState==CURSOR_FAULT ) return 0;
-  if( pCur->deferredMergedSeek && pCur->pMutMap ){
-    rc = materializeDeferredMergedSeekBackward(pCur);
-    if( rc!=SQLITE_OK ){
-      pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
-      return 0;
-    }
-    if( pCur->eState!=CURSOR_VALID ) return 0;
-  }
+  if( cursorEnsureMaterialized(pCur, 1)!=SQLITE_OK ) return 0;
   if( pCur->eState!=CURSOR_VALID ) return 0;
 
   rc = currentMergedKey(pCur, &pKey, &nKey);
@@ -614,16 +610,7 @@ int getCursorPayload(BtCursor *pCur, const u8 **ppData, int *pnData){
 static SQLITE_NOINLINE u32 prollyBtCursorPayloadSizeSlow(BtCursor *pCur){
   const u8 *pData;
   int nData;
-  if( pCur->eState==CURSOR_FAULT ) return 0;
-  if( pCur->deferredMergedSeek && pCur->pMutMap ){
-    int rc = materializeDeferredMergedSeekBackward(pCur);
-    if( rc!=SQLITE_OK ){
-      pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
-      return 0;
-    }
-    if( pCur->eState!=CURSOR_VALID ) return 0;
-  }
+  if( cursorEnsureMaterialized(pCur, 1)!=SQLITE_OK ) return 0;
   assert( pCur->eState==CURSOR_VALID );
   if( pCur->pCachedPayload && pCur->nCachedPayload > 0 ){
     return (u32)pCur->nCachedPayload;
@@ -680,17 +667,8 @@ int copyZeroTailPayload(
   u32 amt,
   void *pBuf
 ){
-  i64 nTotal = (i64)e->nVal + e->nZeroTail;
-  if( (i64)offset + (i64)amt > nTotal ){
-    return SQLITE_CORRUPT_BKPT;
-  }
-  if( amt>0 ){
-    u32 nPrefix = offset < (u32)e->nVal ? (u32)e->nVal - offset : 0;
-    if( nPrefix>amt ) nPrefix = amt;
-    if( nPrefix>0 ) memcpy(pBuf, e->pVal + offset, nPrefix);
-    if( nPrefix<amt ) memset((u8*)pBuf + nPrefix, 0, amt - nPrefix);
-  }
-  return SQLITE_OK;
+  return copyPrefixZeroTail(e->pVal, (u32)e->nVal,
+                            (i64)e->nVal + e->nZeroTail, offset, amt, pBuf);
 }
 
 int prollyBtCursorPayload(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
@@ -698,14 +676,8 @@ int prollyBtCursorPayload(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   int nData;
   int rc;
 
-  if( pCur->eState==CURSOR_FAULT ){
-    return pCur->skipNext ? pCur->skipNext : SQLITE_ABORT;
-  }
-  if( pCur->deferredMergedSeek && pCur->pMutMap ){
-    rc = materializeDeferredMergedSeekBackward(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-    if( pCur->eState!=CURSOR_VALID ) return SQLITE_ABORT;
-  }
+  rc = cursorEnsureMaterialized(pCur, 0);
+  if( rc!=SQLITE_OK ) return rc;
   assert( pCur->eState==CURSOR_VALID );
   if( pCur->pCachedPayload && pCur->nCachedPayload > 0 ){
     if( (i64)offset + (i64)amt > (i64)pCur->nCachedPayload ){
@@ -766,22 +738,9 @@ static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchSlow(
   const u8 *pData;
   int nData;
 
-  if( pCur->eState==CURSOR_FAULT ){
+  if( cursorEnsureMaterialized(pCur, 1)!=SQLITE_OK ){
     if( pAmt ) *pAmt = 0;
     return 0;
-  }
-  if( pCur->deferredMergedSeek && pCur->pMutMap ){
-    int rc = materializeDeferredMergedSeekBackward(pCur);
-    if( rc!=SQLITE_OK ){
-      pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
-      if( pAmt ) *pAmt = 0;
-      return 0;
-    }
-    if( pCur->eState!=CURSOR_VALID ){
-      if( pAmt ) *pAmt = 0;
-      return 0;
-    }
   }
   assert( pCur->eState==CURSOR_VALID );
   if( pCur->pCachedPayload && pCur->nCachedPayload > 0 ){
