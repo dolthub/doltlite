@@ -99,6 +99,8 @@ PY
 
 # GUARDED is "<file>:<cap>" for required split files (must exist AND stay <= cap).
 GUARDED="
+chunk_store_io.c:1300
+chunk_store_copy.c:500
 chunk_store_lock.c:1500
 chunk_store_refs_api.c:1350
 prolly_btree_open.c:1250
@@ -131,7 +133,7 @@ CAPPED="
 prolly_btree.c:1800
 prolly_btree_cursor.c:1250
 prolly_mutate.c:1900
-chunk_store.c:3000
+chunk_store.c:1700
 chunk_wal.c:1800
 doltlite_rebase.c:4050
 doltlite_patch.c:1700
