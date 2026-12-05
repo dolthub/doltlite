@@ -641,23 +641,12 @@ static SQLITE_INLINE int doltliteVtabArgText(
   return doltliteVtabArgText2(pVtab, pVal, zVtabName, "", pzOut);
 }
 
-static SQLITE_INLINE int doltliteVtabSetNotFoundError(
+int doltliteVtabSetNotFoundError(
   sqlite3_vtab *pVtab,
   sqlite3 *db,
   int rc,
   const char *zFmt,
   ...
-){
-  int csRc;
-  va_list ap;
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = 0;
-  csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
-  if( csRc!=SQLITE_OK ) return csRc;
-  va_start(ap, zFmt);
-  pVtab->zErrMsg = sqlite3_vmprintf(zFmt, ap);
-  va_end(ap);
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-}
+);
 
 #endif
