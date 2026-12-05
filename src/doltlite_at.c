@@ -82,18 +82,24 @@ struct AtCursor {
   DoltlitePkScan pk;
 };
 
-static int atTakeChunkSourceError(
-  ChunkStore *cs,
-  char **pzErr,
-  int *pRc
+static int atMapChunkSourceErr(
+  sqlite3 *db,
+  int rc,
+  int mappedRc,
+  char **pzErr
 ){
-  int sourceRc = SQLITE_OK;
-  char *zErr = chunkStoreSourceTakeError(cs, &sourceRc);
-  if( !zErr && sourceRc==SQLITE_OK ) return 0;
-  if( pzErr ) *pzErr = zErr;
-  else sqlite3_free(zErr);
-  if( pRc && sourceRc!=SQLITE_OK ) *pRc = sourceRc;
-  return 1;
+  sqlite3_vtab tmpVtab;
+  memset(&tmpVtab, 0, sizeof(tmpVtab));
+  rc = doltliteVtabMapChunkSourceError(&tmpVtab, db, rc, mappedRc);
+  if( tmpVtab.zErrMsg ){
+    if( pzErr ){
+      sqlite3_free(*pzErr);
+      *pzErr = tmpVtab.zErrMsg;
+    }else{
+      sqlite3_free(tmpVtab.zErrMsg);
+    }
+  }
+  return rc;
 }
 
 static int atEnqueueReachableRoots(
@@ -176,6 +182,23 @@ static int atCreateSchemaTable(sqlite3 *db, const SchemaEntry *entry){
   return sqlite3_exec(db,sql,0,0,0);
 }
 
+/* Affinity belongs to this commit. The live REAL affinity rounds an
+** integer the commit stored exactly. */
+static int atLoadColsFromSchemaEntry(
+  sqlite3 *db,
+  const SchemaEntry *pEntry,
+  const char *zTableName,
+  DoltliteColInfo *pCols
+){
+  sqlite3 *tmp = 0;
+  int rc = doltliteOpenSchemaScratchDb(db, &tmp);
+  if( rc==SQLITE_OK ) rc = atCreateSchemaTable(tmp, pEntry);
+  if( rc==SQLITE_OK ) rc = doltliteGetReaderColumnNames(tmp, zTableName, pCols);
+  if( rc==SQLITE_OK ) rc = doltliteLoadColumnDeclarations(tmp, zTableName, pCols);
+  if( tmp ) sqlite3_close(tmp);
+  return rc;
+}
+
 /* Load columns as pCatHash declares them. Invalid-side fallback to declared
 ** layout is allowed only when the table is absent or the live schema is
 ** identical; otherwise fail rather than decode with the wrong layout. */
@@ -192,7 +215,6 @@ int doltliteSideColsLoad(
   ProllyCache *pCache = doltliteGetCache(db);
   SchemaEntry entry;
   int found = 0;
-  sqlite3 *tmp = 0;
   int i, j;
   int rc;
 
@@ -212,13 +234,7 @@ int doltliteSideColsLoad(
     return bSideHasData ? SQLITE_CORRUPT : SQLITE_OK;
   }
 
-  rc = doltliteOpenSchemaScratchDb(db, &tmp);
-  if( rc==SQLITE_OK ) rc = atCreateSchemaTable(tmp, &entry);
-  if( rc==SQLITE_OK ) rc = doltliteGetReaderColumnNames(tmp, zTable, &pSide->ci);
-  /* Affinity belongs to this commit. The live REAL affinity rounds an
-  ** integer the commit stored exactly. */
-  if( rc==SQLITE_OK ) rc = doltliteLoadColumnDeclarations(tmp, zTable, &pSide->ci);
-  if( tmp ) sqlite3_close(tmp);
+  rc = atLoadColsFromSchemaEntry(db, &entry, zTable, &pSide->ci);
   clearSchemaEntry(&entry);
   if( rc!=SQLITE_OK || pSide->ci.nCol<=0 ){
     int match = 0;
@@ -295,7 +311,6 @@ static int atResolveLiteralScope(
   int *pScoped,
   char **pzErr
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
   ExprList *pArgs = db->pDoltliteHistoricalArgs;
   const char *azRef[2] = {0, 0};
   char *zLeft = 0;
@@ -370,8 +385,9 @@ static int atResolveLiteralScope(
 
 resolve_failed:
   primary = rc & 0xff;
-  if( atTakeChunkSourceError(cs, pzErr, &rc) ) goto done;
-  if( primary==SQLITE_ERROR || primary==SQLITE_NOTFOUND ) rc = SQLITE_OK;
+  rc = atMapChunkSourceErr(db, rc,
+      (primary==SQLITE_ERROR || primary==SQLITE_NOTFOUND) ? SQLITE_OK : rc,
+      pzErr);
 
 done:
   sqlite3_free(zLeft);
@@ -434,7 +450,6 @@ static int atLoadSchemaColumns(
 ){
   SchemaEntry entry;
   int found = 0;
-  sqlite3 *tmp = 0;
   int rc;
 
   if( pbIsVtab ) *pbIsVtab = 0;
@@ -449,10 +464,7 @@ static int atLoadSchemaColumns(
       clearSchemaEntry(&entry);
       return SQLITE_ERROR;
     }
-    rc = doltliteOpenSchemaScratchDb(db, &tmp);
-    if( rc==SQLITE_OK ) rc = atCreateSchemaTable(tmp, &entry);
-    if( rc==SQLITE_OK ) rc = doltliteGetReaderColumnNames(tmp, zTableName, pCols);
-    if( rc==SQLITE_OK ) rc = doltliteLoadColumnDeclarations(tmp, zTableName, pCols);
+    rc = atLoadColsFromSchemaEntry(db, &entry, zTableName, pCols);
     if( rc!=SQLITE_OK ){
       doltliteFreeColInfo(pCols);
     }else if( pCols->nCol<=0 ){
@@ -460,7 +472,6 @@ static int atLoadSchemaColumns(
       rc = SQLITE_NOTFOUND;
     }
   }
-  if( tmp ) sqlite3_close(tmp);
   clearSchemaEntry(&entry);
   return rc;
 }
@@ -619,6 +630,28 @@ static int atMergeCommittedHeadColumns(
   return rc;
 }
 
+static int atCheckHistoricalLoadResult(
+  sqlite3 *db,
+  const char *zModule,
+  const char *zTableName,
+  int isVtab,
+  int rc,
+  char **pzErr
+){
+  if( isVtab ){
+    if( pzErr ){
+      *pzErr = sqlite3_mprintf("virtual table '%s' is not supported by %s",
+                               zTableName, zModule ? zModule : "");
+    }
+    return SQLITE_ERROR;
+  }
+  if( rc!=SQLITE_OK ){
+    rc = atMapChunkSourceErr(db, rc,
+                             rc==SQLITE_NOTFOUND ? SQLITE_OK : rc, pzErr);
+  }
+  return rc;
+}
+
 int doltliteLoadHistoricalTableColumns(
   sqlite3 *db,
   const char *zModule,
@@ -672,18 +705,8 @@ int doltliteLoadHistoricalTableColumns(
   for(i=0; rc==SQLITE_OK && i<nRef && pCols->nCol<=0; i++){
     rc = atLoadSchemaColumns(
         db, cs, pCache, &aCatalog[i], zTableName, pCols, &isVtab);
-    if( isVtab ){
-      if( pzErr ){
-        *pzErr = sqlite3_mprintf("virtual table '%s' is not supported by %s",
-                                 zTableName, zModule ? zModule : "");
-      }
-      return SQLITE_ERROR;
-    }
-    if( rc==SQLITE_NOTFOUND ){
-      if( !atTakeChunkSourceError(cs, pzErr, &rc) ) rc = SQLITE_OK;
-    }else if( rc!=SQLITE_OK ){
-      atTakeChunkSourceError(cs, pzErr, &rc);
-    }
+    rc = atCheckHistoricalLoadResult(
+        db, zModule, zTableName, isVtab, rc, pzErr);
   }
   if( rc!=SQLITE_OK ) return rc;
   if( pCols->nCol>0 ){
@@ -724,19 +747,8 @@ int doltliteLoadHistoricalTableColumns(
           db, cs, pCache, &commit.catalogHash, zTableName, pCols, &isVtab);
     }
     doltliteCommitClear(&commit);
-    if( isVtab ){
-      doltliteCommitQueueClear(&q);
-      if( pzErr ){
-        *pzErr = sqlite3_mprintf("virtual table '%s' is not supported by %s",
-                                 zTableName, zModule ? zModule : "");
-      }
-      return SQLITE_ERROR;
-    }
-    if( rc==SQLITE_NOTFOUND ){
-      if( !atTakeChunkSourceError(cs, pzErr, &rc) ) rc = SQLITE_OK;
-    }else if( rc!=SQLITE_OK ){
-      atTakeChunkSourceError(cs, pzErr, &rc);
-    }
+    rc = atCheckHistoricalLoadResult(
+        db, zModule, zTableName, isVtab, rc, pzErr);
   }
   doltliteCommitQueueClear(&q);
 
@@ -859,11 +871,8 @@ static int atFilter(sqlite3_vtab_cursor *cur,
 
   rc=doltliteResolveCatalogHashForRef(db,zRef,&catHash);
   if(rc==SQLITE_NOTFOUND){
-    sqlite3_free(cur->pVtab->zErrMsg);
-    cur->pVtab->zErrMsg = 0;
-    if( atTakeChunkSourceError(cs, &cur->pVtab->zErrMsg, &rc) ) return rc;
-    cur->pVtab->zErrMsg = sqlite3_mprintf("ref not found: %s", zRef);
-    return SQLITE_ERROR;
+    return doltliteVtabSetNotFoundError(
+        cur->pVtab, db, rc, "ref not found: %s", zRef);
   }
   if(rc!=SQLITE_OK) return rc;
 
@@ -877,12 +886,8 @@ static int atFilter(sqlite3_vtab_cursor *cur,
                               !prollyHashIsEmpty(&tableRoot), &c->side);
   }
   if(rc==SQLITE_NOTFOUND){
-    sqlite3_free(cur->pVtab->zErrMsg);
-    cur->pVtab->zErrMsg = 0;
-    if( atTakeChunkSourceError(cs, &cur->pVtab->zErrMsg, &rc) ) return rc;
-    cur->pVtab->zErrMsg = sqlite3_mprintf(
-        "table not found: %s at %s", v->zTableName, zRef);
-    return cur->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+    return doltliteVtabSetNotFoundError(
+        cur->pVtab, db, rc, "table not found: %s at %s", v->zTableName, zRef);
   }
   if(rc!=SQLITE_OK) return rc;
 
@@ -972,47 +977,41 @@ static int atRegisterModule(
   return rc;
 }
 
-Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
-  const sqlite3_module *pModule;
+typedef struct HistoricalPrefixDesc HistoricalPrefixDesc;
+struct HistoricalPrefixDesc {
   const char *zPrefix;
   int nPrefix;
-  int rc;
+  int bRequireSuffix;
+  const sqlite3_module *pModule;
+  const sqlite3_module *(*xModule)(void);
+};
+
+static const HistoricalPrefixDesc aHistoricalPrefixes[] = {
+  { "dolt_at_",                    8, 0, &atModule, 0 },
+  { "dolt_diff_",                 10, 1, 0, doltliteDiffTableModule },
+  { "dolt_history_",              13, 1, 0, doltliteHistoryTableModule },
+  { "dolt_workspace_",            15, 1, 0, doltliteWorkspaceTableModule },
+  { "dolt_blame_",                11, 1, 0, doltliteBlameTableModule },
+  { "dolt_constraint_violations_",27, 1, 0, doltliteConstraintViolationTableModule },
+};
+
+Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
+  int i, rc;
 
   if( db->nDb<=0 || !sqlite3BtreeIsDoltliteFormat(db->aDb[0].pBt) ){
     return 0;
   }
-  if( sqlite3_strnicmp(zName, "dolt_at_", 8)==0 ){
-    zPrefix = "dolt_at_";
-    nPrefix = 8;
-    pModule = &atModule;
-  }else if( sqlite3_strnicmp(zName, "dolt_diff_", 10)==0 && zName[10] ){
-    zPrefix = "dolt_diff_";
-    nPrefix = 10;
-    pModule = doltliteDiffTableModule();
-  }else if( sqlite3_strnicmp(zName, "dolt_history_", 13)==0 && zName[13] ){
-    zPrefix = "dolt_history_";
-    nPrefix = 13;
-    pModule = doltliteHistoryTableModule();
-  }else if( sqlite3_strnicmp(zName, "dolt_workspace_", 15)==0 && zName[15] ){
-    zPrefix = "dolt_workspace_";
-    nPrefix = 15;
-    pModule = doltliteWorkspaceTableModule();
-  }else if( sqlite3_strnicmp(zName, "dolt_blame_", 11)==0 && zName[11] ){
-    zPrefix = "dolt_blame_";
-    nPrefix = 11;
-    pModule = doltliteBlameTableModule();
-  }else if( sqlite3_strnicmp(zName, "dolt_constraint_violations_", 27)==0
-         && zName[27] ){
-    zPrefix = "dolt_constraint_violations_";
-    nPrefix = 27;
-    pModule = doltliteConstraintViolationTableModule();
-  }else{
-    return 0;
+  for(i=0; i<ArraySize(aHistoricalPrefixes); i++){
+    const HistoricalPrefixDesc *p = &aHistoricalPrefixes[i];
+    if( sqlite3_strnicmp(zName, p->zPrefix, p->nPrefix)==0
+     && (!p->bRequireSuffix || zName[p->nPrefix]) ){
+      const sqlite3_module *pMod = p->pModule ? p->pModule : p->xModule();
+      rc = atRegisterModule(db, p->zPrefix, zName + p->nPrefix, pMod);
+      if( rc!=SQLITE_OK ) return 0;
+      return (Module*)sqlite3HashFind(&db->aModule, zName);
+    }
   }
-
-  rc = atRegisterModule(db, zPrefix, zName+nPrefix, pModule);
-  if( rc!=SQLITE_OK ) return 0;
-  return (Module*)sqlite3HashFind(&db->aModule, zName);
+  return 0;
 }
 
 /* The eponymous table keeps the columns from its first xConnect.
@@ -1119,13 +1118,13 @@ void doltliteHistoricalModulesReset(sqlite3 *db){
       pElem=sqliteHashNext(pElem)){
     Module *pModule = (Module*)sqliteHashData(pElem);
     const char *zName = pModule->zName;
-    if( sqlite3_strnicmp(zName, "dolt_at_", 8)==0
-     || sqlite3_strnicmp(zName, "dolt_diff_", 10)==0
-     || sqlite3_strnicmp(zName, "dolt_history_", 13)==0
-     || sqlite3_strnicmp(zName, "dolt_workspace_", 15)==0
-     || sqlite3_strnicmp(zName, "dolt_blame_", 11)==0
-     || sqlite3_strnicmp(zName, "dolt_constraint_violations_", 27)==0 ){
-      sqlite3VtabEponymousTableClear(db, pModule);
+    int i;
+    for(i=0; i<ArraySize(aHistoricalPrefixes); i++){
+      if( sqlite3_strnicmp(zName, aHistoricalPrefixes[i].zPrefix,
+                           aHistoricalPrefixes[i].nPrefix)==0 ){
+        sqlite3VtabEponymousTableClear(db, pModule);
+        break;
+      }
     }
   }
   sqlite3_mutex_leave(db->mutex);

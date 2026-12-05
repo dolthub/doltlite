@@ -968,28 +968,7 @@ int doltliteIndexFlushDelta(
 }
 
 char *doltliteQualifyCreateObjectMain(const char *zSql, int wantTok){
-  const char *p = zSql, *q;
-  int tt = 0, n = doltliteMergeNextSqlToken(&p, &tt);
-  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
-  p += n; n = doltliteMergeNextSqlToken(&p, &tt);
-  if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
-    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
-  }
-  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
-  p += n; n = doltliteMergeNextSqlToken(&p, &tt);
-  if( tt==TK_IF ){
-    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
-    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
-    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
-    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
-    p += n; n = doltliteMergeNextSqlToken(&p, &tt);
-  }
-  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
-  q = p + n;
-  if( doltliteMergeNextSqlToken(&q, &tt)>0 && tt==TK_DOT ){
-    return sqlite3_mprintf("%s", zSql);
-  }
-  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
+  return doltliteQualifyCreateMain(zSql, wantTok);
 }
 
 
