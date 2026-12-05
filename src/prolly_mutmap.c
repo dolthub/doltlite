@@ -796,6 +796,79 @@ static int replaceExistingEntry(
   return SQLITE_OK;
 }
 
+static int mutMapFindForWrite(
+  ProllyMutMap *mm,
+  const u8 *pKey, int nKey,
+  int bTryAppendEnd,
+  int *pIdx, int *pPhys
+){
+  int found = 0;
+  int idx = 0;
+  int phys = -1;
+  if( mm->keepSorted || !mm->orderDirty ){
+    if( bTryAppendEnd ){
+      idx = mm->nEntries;
+      if( idx>0 && compareEntryToKey(mm, entryAtOrder(mm, idx-1),
+                                     pKey, nKey, keyPrefix64(pKey, nKey))>=0 ){
+        idx = bsearch_key(mm, pKey, nKey, &found);
+      }
+    }else{
+      idx = bsearch_key(mm, pKey, nKey, &found);
+    }
+    if( found ){
+      phys = prollyMutMapOrderPhys(mm, idx);
+    }
+  }else{
+    int rc = findPhysLazy(mm, pKey, nKey, &phys);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  *pIdx = idx;
+  *pPhys = phys;
+  return SQLITE_OK;
+}
+
+static int deleteExistingEntry(ProllyMutMap *mm, int phys){
+  ProllyMutMapEntry *e = &mm->aEntries[phys];
+  if( e->op!=PROLLY_EDIT_INSERT ){
+    return SQLITE_OK;
+  }
+  if( mm->currentSavepointLevel > 0
+   && decodeLevel(mm, e->bornAt) < mm->currentSavepointLevel ){
+    int rc = appendUndoRec(mm, phys);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  e->op = PROLLY_EDIT_DELETE;
+  mm->bHasDelete = 1;
+  e->nVal = 0;
+  e->bornAt = encodeLevel(mm, mm->currentSavepointLevel);
+  return SQLITE_OK;
+}
+
+static int mutMapInsertCore(
+  ProllyMutMap *mm,
+  const u8 *pKey, int nKey, i64 intKey,
+  const u8 *pVal, int nVal,
+  i64 nZeroTail,
+  int bTryAppendEnd,
+  ProllyMutMapEntry **ppEntry
+){
+  int idx = 0, phys = -1, rc;
+  u8 keyBuf[8];
+  if( ppEntry ) *ppEntry = 0;
+  prepKey(mm, &pKey, &nKey, intKey, keyBuf);
+  rc = mutMapFindForWrite(mm, pKey, nKey, bTryAppendEnd, &idx, &phys);
+  if( rc!=SQLITE_OK ) return rc;
+  if( phys >= 0 ){
+    rc = replaceExistingEntry(mm, phys, pVal, nVal, nZeroTail);
+    if( rc==SQLITE_OK && ppEntry ) *ppEntry = &mm->aEntries[phys];
+    return rc;
+  }
+  rc = appendEntry(mm, pKey, nKey, pVal, nVal, idx,
+                   PROLLY_EDIT_INSERT, nZeroTail);
+  if( rc==SQLITE_OK && ppEntry ) *ppEntry = &mm->aEntries[mm->nEntries-1];
+  return rc;
+}
+
 int prollyMutMapInsert(
   ProllyMutMap *mm,
   const u8 *pKey, int nKey, i64 intKey,
@@ -810,39 +883,10 @@ int prollyMutMapInsertGetEntry(
   const u8 *pVal, int nVal,
   ProllyMutMapEntry **ppEntry
 ){
-  int found = 0, idx = 0, rc, phys = -1;
-  u8 keyBuf[8];
   assert( mm!=0 );
   assert( nKey>=0 && nVal>=0 );
   prollyStatAdd(mm->pStats, nPendingInsert, 1);
-  if( ppEntry ) *ppEntry = 0;
-  prepKey(mm, &pKey, &nKey, intKey, keyBuf);
-
-  if( mm->keepSorted || !mm->orderDirty ){
-    idx = mm->nEntries;
-    if( idx>0 && compareEntryToKey(mm, entryAtOrder(mm, idx-1),
-                                  pKey, nKey, keyPrefix64(pKey, nKey))>=0 ){
-      idx = bsearch_key(mm, pKey, nKey, &found);
-    }
-    if( found ){
-      phys = prollyMutMapOrderPhys(mm, idx);
-    }
-  }else{
-    rc = findPhysLazy(mm, pKey, nKey, &phys);
-    if( rc!=SQLITE_OK ) return rc;
-    found = (phys >= 0);
-  }
-
-  if( found ){
-    rc = replaceExistingEntry(mm, phys, pVal, nVal, 0);
-    if( rc!=SQLITE_OK ) return rc;
-    if( ppEntry ) *ppEntry = &mm->aEntries[phys];
-    return SQLITE_OK;
-  }
-
-  rc = appendEntry(mm, pKey, nKey, pVal, nVal, idx, PROLLY_EDIT_INSERT, 0);
-  if( rc==SQLITE_OK && ppEntry ) *ppEntry = &mm->aEntries[mm->nEntries-1];
-  return rc;
+  return mutMapInsertCore(mm, pKey, nKey, intKey, pVal, nVal, 0, 1, ppEntry);
 }
 
 int prollyMutMapInsertAbsent(
@@ -868,34 +912,11 @@ int prollyMutMapInsertZeroTail(
   const u8 *pVal, int nValPrefix,
   i64 nZeroTail
 ){
-  int found = 0, idx = 0, rc, phys = -1;
-  const u8 *pKey = 0;
-  int nKey = 0;
-  u8 keyBuf[8];
-
   assert( mm->isIntKey );
   if( nZeroTail<=0 ){
     return prollyMutMapInsert(mm, 0, 0, intKey, pVal, nValPrefix);
   }
-  prepKey(mm, &pKey, &nKey, intKey, keyBuf);
-
-  if( mm->keepSorted || !mm->orderDirty ){
-    idx = bsearch_key(mm, pKey, nKey, &found);
-    if( found ){
-      phys = prollyMutMapOrderPhys(mm, idx);
-    }
-  }else{
-    rc = findPhysLazy(mm, pKey, nKey, &phys);
-    if( rc!=SQLITE_OK ) return rc;
-    found = (phys >= 0);
-  }
-
-  if( found ){
-    return replaceExistingEntry(mm, phys, pVal, nValPrefix, nZeroTail);
-  }
-
-  return appendEntry(mm, pKey, nKey, pVal, nValPrefix, idx,
-                     PROLLY_EDIT_INSERT, nZeroTail);
+  return mutMapInsertCore(mm, 0, 0, intKey, pVal, nValPrefix, nZeroTail, 0, 0);
 }
 
 int prollyMutMapReplaceEntry(
@@ -924,37 +945,18 @@ int prollyMutMapDeleteGetEntry(
   const u8 *pKey, int nKey, i64 intKey,
   ProllyMutMapEntry **ppEntry
 ){
-  int found = 0, idx = 0, rc, phys = -1;
+  int idx = 0, phys = -1, rc;
   u8 keyBuf[8];
   *ppEntry = 0;
   prepKey(mm, &pKey, &nKey, intKey, keyBuf);
 
-  if( mm->keepSorted || !mm->orderDirty ){
-    idx = bsearch_key(mm, pKey, nKey, &found);
-    if( found ){
-      phys = prollyMutMapOrderPhys(mm, idx);
-    }
-  }else{
-    rc = findPhysLazy(mm, pKey, nKey, &phys);
-    if( rc!=SQLITE_OK ) return rc;
-    found = (phys >= 0);
-  }
+  rc = mutMapFindForWrite(mm, pKey, nKey, 0, &idx, &phys);
+  if( rc!=SQLITE_OK ) return rc;
 
-  if( found ){
-    ProllyMutMapEntry *e = &mm->aEntries[phys];
-    if( e->op == PROLLY_EDIT_INSERT ){
-      if( mm->currentSavepointLevel > 0
-       && decodeLevel(mm, e->bornAt) < mm->currentSavepointLevel ){
-        rc = appendUndoRec(mm, phys);
-        if( rc!=SQLITE_OK ) return rc;
-      }
-      e->op = PROLLY_EDIT_DELETE;
-      mm->bHasDelete = 1;
-      e->nVal = 0;
-      e->bornAt = encodeLevel(mm, mm->currentSavepointLevel);
-    }
-    *ppEntry = e;
-    return SQLITE_OK;
+  if( phys >= 0 ){
+    rc = deleteExistingEntry(mm, phys);
+    if( rc==SQLITE_OK ) *ppEntry = &mm->aEntries[phys];
+    return rc;
   }
 
   rc = appendEntry(mm, pKey, nKey, 0, 0, idx, PROLLY_EDIT_DELETE, 0);
@@ -981,24 +983,11 @@ int prollyMutMapDeleteEntry(
   ProllyMutMap *mm,
   ProllyMutMapEntry *e
 ){
-  int rc;
   int phys;
   if( !mm || !e ) return SQLITE_MISUSE;
   phys = (int)(e - mm->aEntries);
   if( phys<0 || phys>=mm->nEntries ) return SQLITE_CORRUPT_BKPT;
-  if( e->op!=PROLLY_EDIT_INSERT ){
-    return SQLITE_OK;
-  }
-  if( mm->currentSavepointLevel > 0
-   && decodeLevel(mm, e->bornAt) < mm->currentSavepointLevel ){
-    rc = appendUndoRec(mm, phys);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  e->op = PROLLY_EDIT_DELETE;
-  mm->bHasDelete = 1;
-  e->nVal = 0;
-  e->bornAt = encodeLevel(mm, mm->currentSavepointLevel);
-  return SQLITE_OK;
+  return deleteExistingEntry(mm, phys);
 }
 
 void prollyMutMapNoteInTree(

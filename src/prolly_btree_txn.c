@@ -1513,6 +1513,63 @@ static void commitPhaseTwoAbort(
   commitPhaseTwoReleaseGraph(p, pBt);
 }
 
+static void faultBtreeCursor(
+  BtCursor *pC,
+  int faultRc,
+  int bCatalogGone,
+  int bPreserveExistingFault
+){
+  if( !bPreserveExistingFault || pC->eState!=CURSOR_FAULT ){
+    pC->eState = CURSOR_FAULT;
+    pC->skipNext = faultRc;
+  }
+  if( bCatalogGone ) pC->bCatalogGone = 1;
+  pC->pMutMap = 0;
+  CLEAR_CACHED_PAYLOAD(pC);
+  clearMergeCursorState(pC);
+  prollyCursorReleaseAll(&pC->pCur);
+}
+
+static void detachBtreeCursors(
+  Btree *p,
+  BtShared *pBt,
+  int faultRc,
+  int bCatalogGone,
+  int bPreserveExistingFault
+){
+  BtCursor *pC;
+  for(pC=pBt->pCursor; pC; pC=pC->pNext){
+    if( pC->pBtree!=p ) continue;
+    if( faultRc!=SQLITE_OK ){
+      faultBtreeCursor(pC, faultRc, bCatalogGone, bPreserveExistingFault);
+    }else{
+      pC->pMutMap = 0;
+      CLEAR_CACHED_PAYLOAD(pC);
+      clearMergeCursorState(pC);
+    }
+  }
+}
+
+static void dropCatalogAfterRestoreOom(Btree *p, BtShared *pBt, int faultRc){
+  if( faultRc!=SQLITE_OK ){
+    detachBtreeCursors(p, pBt, faultRc, 1, 1);
+  }
+  btreeFreeCatalogTables(p);
+  memset(&p->committedCatalogHash, 0, sizeof(p->committedCatalogHash));
+  p->bCatalogDropped = 1;
+  p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
+  resetConnectionSchema(p);
+}
+
+static void clearWriteTxnMeta(Btree *p){
+  btreeDiscardAllSavepoints(p);
+  p->bSchemaChangedTxn = 0;
+  p->bMasterRootChangedTxn = 0;
+  p->bTxnCheckout = 0;
+  sqlite3_free(p->zTxnLeftDirty);
+  p->zTxnLeftDirty = 0;
+}
+
 static int commitPhaseTwoStageCatalog(
   Btree *p,
   BtShared *pBt,
@@ -1520,6 +1577,7 @@ static int commitPhaseTwoStageCatalog(
   int *pnCatData,
   ProllyHash *pCatHash
 ){
+  BtreeBranchState ws;
   int rc;
   const char *zBr;
 
@@ -1532,17 +1590,8 @@ static int commitPhaseTwoStageCatalog(
   if( rc!=SQLITE_OK ) return rc;
 
   zBr = p->zBranch ? p->zBranch : "main";
-  rc = btreeStoreWorkingSetBlob(pBt->pStore, zBr, pCatHash,
-                                &p->headCommit,
-                                &p->vc.stagedCatalog, p->vc.isMerging,
-                                &p->vc.mergeCommitHash,
-                                &p->vc.conflictsCatalogHash,
-                                p->isRebasing,
-                                &p->preRebaseWorkingCat,
-                                &p->rebaseOntoCommit,
-                                p->zRebaseOrigBranch,
-                                p->zRebaseReturnBranch,
-                                &p->vc.constraintViolationsHash);
+  btreeSessionWorkingSetState(p, pCatHash, &p->headCommit, &ws);
+  rc = btreeStoreWorkingSetState(pBt->pStore, zBr, &ws);
   if( rc!=SQLITE_OK ) return rc;
   return chunkStoreSerializeRefs(pBt->pStore);
 }
@@ -1567,20 +1616,14 @@ static int commitPhaseTwoPrepSchemaReload(
     if( pC->pBtree==p ){
       if( (pC->eState==CURSOR_VALID || pC->eState==CURSOR_SKIPNEXT)
        && saveCursorPosition(pC)!=SQLITE_OK ){
-        pC->eState = CURSOR_FAULT;
-        pC->skipNext = SQLITE_ABORT;
-        prollyCursorReleaseAll(&pC->pCur);
+        faultBtreeCursor(pC, SQLITE_ABORT, 0, 0);
+      }else{
+        pC->pMutMap = 0;
+        CLEAR_CACHED_PAYLOAD(pC);
+        clearMergeCursorState(pC);
       }
-      pC->pMutMap = 0;
-      CLEAR_CACHED_PAYLOAD(pC);
-      clearMergeCursorState(pC);
     }else{
-      pC->eState = CURSOR_FAULT;
-      pC->skipNext = SQLITE_ABORT;
-      pC->pMutMap = 0;
-      CLEAR_CACHED_PAYLOAD(pC);
-      clearMergeCursorState(pC);
-      prollyCursorReleaseAll(&pC->pCur);
+      faultBtreeCursor(pC, SQLITE_ABORT, 0, 0);
     }
   }
   return SQLITE_OK;
@@ -1626,12 +1669,7 @@ static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
     if( pTE && findTable(pReload, pTE->iCommitTable) ){
       pC->pgnoRoot = pTE->iCommitTable;
     }else{
-      pC->eState = CURSOR_FAULT;
-      pC->skipNext = SQLITE_ABORT;
-      pC->pMutMap = 0;
-      CLEAR_CACHED_PAYLOAD(pC);
-      clearMergeCursorState(pC);
-      prollyCursorReleaseAll(&pC->pCur);
+      faultBtreeCursor(pC, SQLITE_ABORT, 0, 0);
     }
   }
 }
@@ -1672,12 +1710,7 @@ static void commitPhaseTwoEndWriteTxn(Btree *p){
     p->inTrans = TRANS_NONE;
   }
   p->inTransaction = p->inTrans;
-  btreeDiscardAllSavepoints(p);
-  p->bSchemaChangedTxn = 0;
-  p->bMasterRootChangedTxn = 0;
-  p->bTxnCheckout = 0;
-  sqlite3_free(p->zTxnLeftDirty);
-  p->zTxnLeftDirty = 0;
+  clearWriteTxnMeta(p);
 }
 
 static int commitPhaseTwoFailRestore(
@@ -1698,30 +1731,15 @@ static int commitPhaseTwoFailRestore(
   *ppCatData = 0;
   if( commitRc==SQLITE_BUSY ) return commitRc;
   /* Null map aliases before restoreFromCommitted frees them (UAF). */
-  {
-    BtCursor *pC;
-    for(pC = pBt->pCursor; pC; pC = pC->pNext){
-      if( pC->pBtree!=p ) continue;
-      pC->pMutMap = 0;
-      CLEAR_CACHED_PAYLOAD(pC);
-      clearMergeCursorState(pC);
-    }
-  }
+  detachBtreeCursors(p, pBt, SQLITE_OK, 0, 0);
   rc2 = restoreFromCommitted(p);
   if( rc2!=SQLITE_OK ){
     /* Restore OOM'd; discard partial state so autocommit cannot publish it. */
-    btreeFreeCatalogTables(p);
-    memset(&p->committedCatalogHash, 0, sizeof(p->committedCatalogHash));
-    p->bCatalogDropped = 1;
-    p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
+    dropCatalogAfterRestoreOom(p, pBt, SQLITE_OK);
+  }else{
+    invalidateCursors(pBt, 0, commitRc);
     resetConnectionSchema(p);
-    chunkStoreRollback(pBt->pStore);
-    commitPhaseTwoEndWriteTxn(p);
-    commitPhaseTwoReleaseGraph(p, pBt);
-    return commitRc;
   }
-  invalidateCursors(pBt, 0, commitRc);
-  resetConnectionSchema(p);
   chunkStoreRollback(pBt->pStore);
   commitPhaseTwoEndWriteTxn(p);
   commitPhaseTwoReleaseGraph(p, pBt);
@@ -2513,12 +2531,7 @@ static int restoreFromCommitted(Btree *p){
 static void rollbackAbandonWriteTxn(Btree *p, BtShared *pBt){
   p->inTrans = TRANS_NONE;
   p->inTransaction = TRANS_NONE;
-  btreeDiscardAllSavepoints(p);
-  p->bSchemaChangedTxn = 0;
-  p->bMasterRootChangedTxn = 0;
-  p->bTxnCheckout = 0;
-  sqlite3_free(p->zTxnLeftDirty);
-  p->zTxnLeftDirty = 0;
+  clearWriteTxnMeta(p);
   btreeReleaseTxnGraphLock(pBt);
   btreeUnpinSnapshot(pBt);
 }
@@ -2545,19 +2558,8 @@ static void rollbackResetSchema(Btree *p, int bImmediate){
 ** transaction the command's code opened, or, with none, everything the
 ** command did so far; the command's transaction and lock stay. */
 static int commandRollback(Btree *p, BtShared *pBt, int tripCode){
-  BtCursor *pC;
   int rc;
-  for(pC=pBt->pCursor; pC; pC=pC->pNext){
-    if( pC->pBtree!=p ) continue;
-    if( pC->eState!=CURSOR_FAULT ){
-      pC->eState = CURSOR_FAULT;
-      pC->skipNext = tripCode ? tripCode : SQLITE_ABORT;
-    }
-    pC->pMutMap = 0;
-    CLEAR_CACHED_PAYLOAD(pC);
-    clearMergeCursorState(pC);
-    prollyCursorReleaseAll(&pC->pCur);
-  }
+  detachBtreeCursors(p, pBt, tripCode ? tripCode : SQLITE_ABORT, 0, 1);
   rc = p->db ? doltliteNestedTxnRestore(p->db) : SQLITE_NOTFOUND;
   if( rc==SQLITE_NOTFOUND ){
     ProllyHash loadedCatHash;
@@ -2580,6 +2582,60 @@ static int commandRollback(Btree *p, BtShared *pBt, int tripCode){
   }
   resetConnectionSchema(p);
   return rc;
+}
+
+static int stageRolledBackSessionState(
+  Btree *p,
+  BtShared *pBt,
+  int *pbDirty
+){
+  u8 *catData = 0;
+  int nCatData = 0;
+  ProllyHash catHash = p->committedCatalogHash;
+  ProllyHash wsHashWouldBe;
+  ProllyHash wsHashOnDisk;
+  BtreeBranchState ws;
+  u8 wsBuf[WS_TOTAL_SIZE];
+  const char *zBr = p->zBranch ? p->zBranch : "main";
+  int rc = SQLITE_OK;
+
+  *pbDirty = 0;
+  if( pBt->bOwnsGraphLock ) PROLLY_ASSERT_GRAPH_LOCKED(pBt);
+
+  if( prollyHashIsEmpty(&catHash) ){
+    pBt->inCatalogSerialize = 1;
+    rc = serializeCatalog(p, &catData, &nCatData);
+    pBt->inCatalogSerialize = 0;
+    if( rc!=SQLITE_OK ) return rc;
+    prollyHashCompute(catData, nCatData, &catHash);
+  }
+  btreeSessionWorkingSetState(p, &catHash, &p->headCommit, &ws);
+  rc = btreeFillWorkingSetState(wsBuf, &ws);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(catData);
+    return rc;
+  }
+  prollyHashCompute(wsBuf, WS_TOTAL_SIZE, &wsHashWouldBe);
+  if( chunkStoreGetBranchWorkingSet(pBt->pStore, zBr, &wsHashOnDisk)
+      ==SQLITE_OK
+   && prollyHashCompare(&wsHashWouldBe, &wsHashOnDisk)==0 ){
+    sqlite3_free(catData);
+    return SQLITE_OK;
+  }
+  if( catData ){
+    rc = chunkStorePut(pBt->pStore, catData, nCatData, &catHash);
+    ws.catalog = catHash;
+  }
+  sqlite3_free(catData);
+  if( rc==SQLITE_OK ){
+    rc = btreeStoreWorkingSetState(pBt->pStore, zBr, &ws);
+  }
+  if( rc!=SQLITE_OK ){
+    chunkStoreRollback(pBt->pStore);
+    return rc;
+  }
+  *pbDirty = 1;
+  return SQLITE_OK;
 }
 
 int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
@@ -2622,36 +2678,17 @@ int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
       for(pC = pBt->pCursor; pC; pC = pC->pNext){
         if( pC->pBtree!=p ) continue;
         if( tripCode && (!writeOnly || (pC->curFlags & BTCF_WriteFlag)!=0) ){
-          pC->eState = CURSOR_FAULT;
-          pC->skipNext = tripCode;
-          pC->bCatalogGone = 1;
-          prollyCursorReleaseAll(&pC->pCur);
+          faultBtreeCursor(pC, tripCode, 1, 0);
+        }else{
+          pC->pMutMap = 0;
+          CLEAR_CACHED_PAYLOAD(pC);
+          clearMergeCursorState(pC);
         }
-        pC->pMutMap = 0;
-        CLEAR_CACHED_PAYLOAD(pC);
-        clearMergeCursorState(pC);
       }
     }
     rc = restoreFromCommitted(p);
     if( rc!=SQLITE_OK ){
-      BtCursor *pC;
-      for(pC=pBt->pCursor; pC; pC=pC->pNext){
-        if( pC->pBtree!=p ) continue;
-        if( pC->eState!=CURSOR_FAULT ){
-          pC->eState = CURSOR_FAULT;
-          pC->skipNext = rc;
-        }
-        pC->bCatalogGone = 1;
-        pC->pMutMap = 0;
-        CLEAR_CACHED_PAYLOAD(pC);
-        clearMergeCursorState(pC);
-        prollyCursorReleaseAll(&pC->pCur);
-      }
-      btreeFreeCatalogTables(p);
-      memset(&p->committedCatalogHash, 0, sizeof(p->committedCatalogHash));
-      p->bCatalogDropped = 1;
-      p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
-      resetConnectionSchema(p);
+      dropCatalogAfterRestoreOom(p, pBt, rc);
       chunkStoreRollback(pBt->pStore);
       rollbackAbandonWriteTxn(p, pBt);
       return rc;
@@ -2667,76 +2704,15 @@ int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
     /* Autocommit OOM: do not persist a failed DDL as the new baseline. */
     if( !bAutocommitOomRollback && !p->bCatalogDropped
      && !pBt->pStore->bRefsStale ){
-      u8 *catData = 0;
-      int nCatData = 0;
-      ProllyHash catHash = p->committedCatalogHash;
-      ProllyHash wsHashWouldBe;
-      ProllyHash wsHashOnDisk;
-      u8 wsBuf[WS_TOTAL_SIZE];
-      int bMatchesDisk = 0;
-      const char *zBr = p->zBranch ? p->zBranch : "main";
-
-      rc = sqlite3FaultSim(957) ? SQLITE_NOMEM : SQLITE_OK;
-      if( rc==SQLITE_OK && prollyHashIsEmpty(&catHash) ){
-        pBt->inCatalogSerialize = 1;
-        rc = serializeCatalog(p, &catData, &nCatData);
-        pBt->inCatalogSerialize = 0;
-        if( rc==SQLITE_OK ){
-          prollyHashCompute(catData, nCatData, &catHash);
-        }
+      int bDirty = 0;
+      rc = sqlite3FaultSim(957) ? SQLITE_NOMEM
+                                : stageRolledBackSessionState(p, pBt, &bDirty);
+      if( rc==SQLITE_OK && bDirty ){
+        rc = chunkStoreSerializeRefs(pBt->pStore);
+        if( rc==SQLITE_OK ) rc = commitChunkStore(pBt, 0);
+        if( rc!=SQLITE_OK ) chunkStoreRollback(pBt->pStore);
       }
       if( rc!=SQLITE_OK ){
-        rollbackAbandonWriteTxn(p, pBt);
-        return rc;
-      }
-      rc = btreeFillWorkingSetBlob(wsBuf, &catHash, &p->headCommit,
-                                   &p->vc.stagedCatalog, p->vc.isMerging,
-                                   &p->vc.mergeCommitHash,
-                                   &p->vc.conflictsCatalogHash,
-                                   p->isRebasing, &p->preRebaseWorkingCat,
-                                   &p->rebaseOntoCommit,
-                                   p->zRebaseOrigBranch,
-                                   p->zRebaseReturnBranch,
-                                   &p->vc.constraintViolationsHash);
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(catData);
-        rollbackAbandonWriteTxn(p, pBt);
-        return rc;
-      }
-      prollyHashCompute(wsBuf, WS_TOTAL_SIZE, &wsHashWouldBe);
-
-      if( chunkStoreGetBranchWorkingSet(pBt->pStore, zBr, &wsHashOnDisk)
-          ==SQLITE_OK
-       && prollyHashCompare(&wsHashWouldBe, &wsHashOnDisk)==0 ){
-        bMatchesDisk = 1;
-      }
-
-      if( !bMatchesDisk ){
-        if( catData ){
-          rc = chunkStorePut(pBt->pStore, catData, nCatData, &catHash);
-        }
-        if( rc==SQLITE_OK ){
-          rc = btreeStoreWorkingSetBlob(pBt->pStore, zBr, &catHash,
-                                        &p->headCommit, &p->vc.stagedCatalog,
-                                        p->vc.isMerging, &p->vc.mergeCommitHash,
-                                        &p->vc.conflictsCatalogHash,
-                                        p->isRebasing,
-                                        &p->preRebaseWorkingCat,
-                                        &p->rebaseOntoCommit,
-                                        p->zRebaseOrigBranch,
-                                        p->zRebaseReturnBranch,
-                                        &p->vc.constraintViolationsHash);
-        }
-        if( rc==SQLITE_OK ){
-          rc = chunkStoreSerializeRefs(pBt->pStore);
-        }
-        if( rc==SQLITE_OK ){
-          rc = commitChunkStore(pBt, 0);
-        }
-      }
-      sqlite3_free(catData);
-      if( rc!=SQLITE_OK ){
-        chunkStoreRollback(pBt->pStore);
         rollbackAbandonWriteTxn(p, pBt);
         return rc;
       }
@@ -2800,106 +2776,35 @@ static int rollbackCommittedState(Btree *p, BtShared *pBt, int bKeepReaders){
   rc = restoreFromCommitted(p);
   if( rc!=SQLITE_OK ){
     /* Reload OOM: drop pointers into chunks rollback is about to discard. */
-    btreeFreeCatalogTables(p);
-    memset(&p->committedCatalogHash, 0, sizeof(p->committedCatalogHash));
-    p->bCatalogDropped = 1;
-    p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
-    for(pC=pBt->pCursor; pC; pC=pC->pNext){
-      if( pC->pBtree!=p ) continue;
-      if( pC->eState!=CURSOR_FAULT ){
-        pC->eState = CURSOR_FAULT;
-        pC->skipNext = SQLITE_ABORT;
-      }
-      pC->bCatalogGone = 1;
-      pC->pMutMap = 0;
-      CLEAR_CACHED_PAYLOAD(pC);
-      clearMergeCursorState(pC);
-      prollyCursorReleaseAll(&pC->pCur);
-    }
-    resetConnectionSchema(p);
+    dropCatalogAfterRestoreOom(p, pBt, SQLITE_ABORT);
     return rc;
   }
   /* Keep an existing fault code; do not clobber SQLITE_ABORT_ROLLBACK. */
-  for(pC=pBt->pCursor; pC; pC=pC->pNext){
-    if( pC->pBtree!=p ) continue;
-    pC->pMutMap = 0;
-    CLEAR_CACHED_PAYLOAD(pC);
-    clearMergeCursorState(pC);
-    if( bKeepReaders && pC->eState!=CURSOR_FAULT ){
-      continue;
+  if( bKeepReaders ){
+    for(pC=pBt->pCursor; pC; pC=pC->pNext){
+      if( pC->pBtree!=p ) continue;
+      if( pC->eState==CURSOR_FAULT ){
+        faultBtreeCursor(pC, SQLITE_ABORT, 1, 1);
+      }else{
+        pC->pMutMap = 0;
+        CLEAR_CACHED_PAYLOAD(pC);
+        clearMergeCursorState(pC);
+      }
     }
-    if( pC->eState!=CURSOR_FAULT ){
-      pC->eState = CURSOR_FAULT;
-      pC->skipNext = SQLITE_ABORT;
-    }
-    pC->bCatalogGone = 1;
-    prollyCursorReleaseAll(&pC->pCur);
+  }else{
+    detachBtreeCursors(p, pBt, SQLITE_ABORT, 1, 1);
   }
   if( bSchemaChangedRollback ) resetConnectionSchema(p);
   return SQLITE_OK;
 }
 
 static int persistRolledBackSessionState(Btree *p, BtShared *pBt){
-  u8 *catData = 0;
-  int nCatData = 0;
-  ProllyHash catHash = p->committedCatalogHash;
-  ProllyHash wsHashWouldBe;
-  ProllyHash wsHashOnDisk;
-  u8 wsBuf[WS_TOTAL_SIZE];
-  const char *zBr = p->zBranch ? p->zBranch : "main";
-  int rc = SQLITE_OK;
-
-  PROLLY_ASSERT_GRAPH_LOCKED(pBt);
-
-  if( prollyHashIsEmpty(&catHash) ){
-    pBt->inCatalogSerialize = 1;
-    rc = serializeCatalog(p, &catData, &nCatData);
-    pBt->inCatalogSerialize = 0;
-    if( rc!=SQLITE_OK ) return rc;
-    prollyHashCompute(catData, nCatData, &catHash);
-  }
-  rc = btreeFillWorkingSetBlob(wsBuf, &catHash, &p->headCommit,
-                               &p->vc.stagedCatalog, p->vc.isMerging,
-                               &p->vc.mergeCommitHash,
-                               &p->vc.conflictsCatalogHash,
-                               p->isRebasing,
-                               &p->preRebaseWorkingCat,
-                               &p->rebaseOntoCommit,
-                               p->zRebaseOrigBranch,
-                               p->zRebaseReturnBranch,
-                               &p->vc.constraintViolationsHash);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(catData);
-    return rc;
-  }
-  prollyHashCompute(wsBuf, WS_TOTAL_SIZE, &wsHashWouldBe);
-  if( chunkStoreGetBranchWorkingSet(pBt->pStore, zBr, &wsHashOnDisk)
-      ==SQLITE_OK
-   && prollyHashCompare(&wsHashWouldBe, &wsHashOnDisk)==0 ){
-    sqlite3_free(catData);
-    return SQLITE_OK;
-  }
-  if( catData ){
-    rc = chunkStorePut(pBt->pStore, catData, nCatData, &catHash);
-  }
-  sqlite3_free(catData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = btreeStoreWorkingSetBlob(pBt->pStore, zBr, &catHash,
-                                &p->headCommit, &p->vc.stagedCatalog,
-                                p->vc.isMerging, &p->vc.mergeCommitHash,
-                                &p->vc.conflictsCatalogHash,
-                                p->isRebasing,
-                                &p->preRebaseWorkingCat,
-                                &p->rebaseOntoCommit,
-                                p->zRebaseOrigBranch,
-                                p->zRebaseReturnBranch,
-                                &p->vc.constraintViolationsHash);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = chunkStoreSerializeRefs(pBt->pStore);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = commitChunkStore(pBt, 0);
-  if( rc!=SQLITE_OK ){
-    chunkStoreRollback(pBt->pStore);
+  int bDirty = 0;
+  int rc = stageRolledBackSessionState(p, pBt, &bDirty);
+  if( rc==SQLITE_OK && bDirty ){
+    rc = chunkStoreSerializeRefs(pBt->pStore);
+    if( rc==SQLITE_OK ) rc = commitChunkStore(pBt, 0);
+    if( rc!=SQLITE_OK ) chunkStoreRollback(pBt->pStore);
   }
   return rc;
 }
@@ -3008,16 +2913,9 @@ static int rollbackSavepointBranches(
     }
     sqlite3_free(catData);
     if( rc==SQLITE_OK ){
-      rc = btreeStoreWorkingSetBlob(cs, pState->zBranch, &catHash, &head,
-                                    &p->vc.stagedCatalog, p->vc.isMerging,
-                                    &p->vc.mergeCommitHash,
-                                    &p->vc.conflictsCatalogHash,
-                                    p->isRebasing,
-                                    &p->preRebaseWorkingCat,
-                                    &p->rebaseOntoCommit,
-                                    p->zRebaseOrigBranch,
-                                    p->zRebaseReturnBranch,
-                                    &p->vc.constraintViolationsHash);
+      BtreeBranchState ws;
+      btreeSessionWorkingSetState(p, &catHash, &head, &ws);
+      rc = btreeStoreWorkingSetState(cs, pState->zBranch, &ws);
     }
   }else if( rc==SQLITE_NOTFOUND ){
     rc = SQLITE_OK;
@@ -3028,28 +2926,6 @@ static int rollbackSavepointBranches(
   return btreeReloadBranchWorkingStateInto(p, 1, &catHash);
 }
 
-static void detachSavepointRollbackCursors(
-  Btree *p,
-  BtShared *pBt,
-  int faultRc
-){
-  BtCursor *pC;
-  for(pC=pBt->pCursor; pC; pC=pC->pNext){
-    if( pC->pBtree!=p ) continue;
-    pC->pMutMap = 0;
-    CLEAR_CACHED_PAYLOAD(pC);
-    clearMergeCursorState(pC);
-    if( faultRc!=SQLITE_OK ){
-      if( pC->eState!=CURSOR_FAULT ){
-        pC->eState = CURSOR_FAULT;
-        pC->skipNext = faultRc;
-      }
-      pC->bCatalogGone = 1;
-      prollyCursorReleaseAll(&pC->pCur);
-    }
-  }
-}
-
 static int rollbackNamedSavepoint(Btree *p, BtShared *pBt, int iSavepoint){
   struct SavepointTableState *pState = &p->aSavepointTables[iSavepoint];
   BtCursor *pC;
@@ -3058,22 +2934,22 @@ static int rollbackNamedSavepoint(Btree *p, BtShared *pBt, int iSavepoint){
   int bSchemaChangedRollback = rollbackNeedsSchemaReset(p);
   int bStatement = pState->bStatement;
   if( p->db && p->db->mallocFailed ){
-    detachSavepointRollbackCursors(p, pBt, SQLITE_NOMEM);
+    detachBtreeCursors(p, pBt, SQLITE_NOMEM, 1, 1);
   }else{
     rc = saveAllCursors(p, pBt, 0, 0);
     if( rc!=SQLITE_OK ) return rc;
-    detachSavepointRollbackCursors(p, pBt, SQLITE_OK);
+    detachBtreeCursors(p, pBt, SQLITE_OK, 1, 1);
   }
 
   rc = rollbackMutMapsToSavepoint(p, iSavepoint + 1, iSavepoint);
   if( rc!=SQLITE_OK ){
-    detachSavepointRollbackCursors(p, pBt, rc);
+    detachBtreeCursors(p, pBt, rc, 1, 1);
     return rc;
   }
   if( pState->bTablesCaptured ){
     rc = restoreTablesFromSavepoint(p, pState);
     if( rc!=SQLITE_OK ){
-      detachSavepointRollbackCursors(p, pBt, rc);
+      detachBtreeCursors(p, pBt, rc, 1, 1);
       return rc;
     }
   }
@@ -3084,7 +2960,7 @@ static int rollbackNamedSavepoint(Btree *p, BtShared *pBt, int iSavepoint){
   if( pState->bRefs ){
     rc = rollbackSavepointBranches(p, pState, &bSchemaChangedRollback);
     if( rc!=SQLITE_OK ){
-      detachSavepointRollbackCursors(p, pBt, rc);
+      detachBtreeCursors(p, pBt, rc, 1, 1);
       return rc;
     }
   }
@@ -3097,17 +2973,11 @@ static int rollbackNamedSavepoint(Btree *p, BtShared *pBt, int iSavepoint){
     struct TableEntry *pTE;
     if( pC->pBtree!=p ) continue;
     pTE = findTable(p, pC->pgnoRoot);
-    CLEAR_CACHED_PAYLOAD(pC);
-    clearMergeCursorState(pC);
     if( !pTE ){
-      pC->pMutMap = 0;
-      if( pC->eState!=CURSOR_FAULT ){
-        pC->eState = CURSOR_FAULT;
-        pC->skipNext = SQLITE_ABORT_ROLLBACK;
-      }
-      pC->bCatalogGone = 1;
-      prollyCursorReleaseAll(&pC->pCur);
+      faultBtreeCursor(pC, SQLITE_ABORT_ROLLBACK, 1, 1);
     }else{
+      CLEAR_CACHED_PAYLOAD(pC);
+      clearMergeCursorState(pC);
       pC->pMutMap = (pC->eState!=CURSOR_FAULT)
                       ? (ProllyMutMap*)pTE->pPending : 0;
     }

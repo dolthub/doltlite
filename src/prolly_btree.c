@@ -1561,19 +1561,7 @@ static int prollyBtreeOpenImpl(
       btreeClearBranchState(&state);
     }else{
       p->headCommit = state.headCommit;
-      p->vc.stagedCatalog = state.stagedCatalog;
-      p->vc.isMerging = state.isMerging;
-      p->vc.pendingReplayCommit = 0;
-      p->vc.mergeCommitHash = state.mergeCommit;
-      p->vc.conflictsCatalogHash = state.conflictsCatalog;
-      p->isRebasing = state.isRebasing;
-      p->preRebaseWorkingCat = state.preRebaseCatalog;
-      p->rebaseOntoCommit = state.rebaseOnto;
-      p->zRebaseOrigBranch = state.zRebaseOrigBranch;
-      p->zRebaseReturnBranch = state.zRebaseReturnBranch;
-      state.zRebaseOrigBranch = 0;
-      state.zRebaseReturnBranch = 0;
-      p->vc.constraintViolationsHash = state.constraintViolations;
+      btreeApplyBranchStateToSession(p, &state, 0);
     }
     p->bDeferredOpen = bDeferredOpen;
     p->bDeferredDefaultBranch = pBt->pStore->openPending && !zBranchFromPath;

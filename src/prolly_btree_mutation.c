@@ -1140,6 +1140,110 @@ static struct TableEntry *rebindCursorAfterFlush(BtCursor *pCur){
   return pTE;
 }
 
+static int cursorMatchesExactMiss(
+  const BtCursor *pCur,
+  const u8 *pKey, int nKey, i64 iKey
+){
+  if( !pCur->mmExactMiss || !pCur->pMutMap
+   || pCur->mmMissGeneration!=pCur->pMutMap->generation ){
+    return 0;
+  }
+  if( pCur->curIntKey ){
+    return pCur->mmMissIntKey==iKey;
+  }
+  return pCur->nMmMissKey==nKey
+      && memcmp(pCur->aSeekSortKey, pKey, nKey)==0;
+}
+
+static int cursorCurrentIntKey(BtCursor *pCur, i64 *pKey, int *pFound){
+  if( pFound ) *pFound = 0;
+  if( pCur->mmActive
+   && (pCur->mergeSrc==MERGE_SRC_MUT
+       || pCur->mergeSrc==MERGE_SRC_BOTH) ){
+    ProllyMutMapEntry *pEntry;
+    int rc = currentMutMapEntry(pCur, &pEntry);
+    if( rc!=SQLITE_OK ) return rc;
+    *pKey = prollyMutMapEntryIntKey(pEntry);
+    if( pFound ) *pFound = 1;
+  }else if( prollyCursorIsValid(&pCur->pCur) ){
+    *pKey = cursorCurrentTreeIntKey(pCur);
+    if( pFound ) *pFound = 1;
+  }else if( pCur->curFlags & BTCF_ValidNKey ){
+    *pKey = pCur->cachedIntKey;
+    if( pFound ) *pFound = 1;
+  }
+  return SQLITE_OK;
+}
+
+static int preserveCanonicalRowBytes(
+  BtCursor *pCur,
+  const u8 *pKey, int nKey, i64 iKey,
+  int bSameKey,
+  int nSchemaField,
+  Table *pTab,
+  ProllyAbsentNullCtx *pAbsentCtx,
+  int bCanonApplied,
+  int baseCheckMode,
+  int *pbKeyOnly,
+  const u8 **ppData, int *pnData,
+  u8 **ppKeep
+){
+  int rc = SQLITE_OK;
+  int bReusedCurrent = 0;
+
+  if( bSameKey ){
+    const u8 *pOld;
+    int nOld;
+    int equal = 0;
+    rc = getCursorPayload(pCur, &pOld, &nOld);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = prollyValuesInterchangeable(
+        pOld, nOld, *ppData, *pnData, nSchemaField,
+        pTab ? prollyTableFieldAbsentIsNull : 0,
+        pAbsentCtx, &equal);
+    if( rc!=SQLITE_OK ) return rc;
+    if( equal && pbKeyOnly && *pbKeyOnly ){
+      /* The payload of a row stored with no record is rebuilt from its
+      ** key. Keep it only if those bytes are really in storage. */
+      int nRaw = 0;
+      if( pCur->mmActive
+       && (pCur->mergeSrc==MERGE_SRC_MUT
+           || pCur->mergeSrc==MERGE_SRC_BOTH) ){
+        ProllyMutMapEntry *pEntry;
+        rc = currentMutMapEntry(pCur, &pEntry);
+        if( rc!=SQLITE_OK ) return rc;
+        nRaw = pEntry->nVal;
+      }else if( prollyCursorIsValid(&pCur->pCur) ){
+        const u8 *pRaw;
+        prollyCursorValue(&pCur->pCur, &pRaw, &nRaw);
+      }
+      if( nRaw<=0 ) equal = 0;
+    }
+    if( equal ){
+      *ppData = pOld;
+      *pnData = nOld;
+      if( pbKeyOnly ) *pbKeyOnly = 0;
+      bReusedCurrent = 1;
+    }
+  }
+  if( !bReusedCurrent ){
+    int nKeep = 0;
+    rc = prollyBaseBytesOverPendingDelete(
+        pCur, pKey, nKey, iKey,
+        *ppData, *pnData, nSchemaField,
+        bCanonApplied, baseCheckMode,
+        pTab ? prollyTableFieldAbsentIsNull : 0,
+        pAbsentCtx, ppKeep, &nKeep);
+    if( rc!=SQLITE_OK ) return rc;
+    if( *ppKeep ){
+      *ppData = *ppKeep;
+      *pnData = nKeep;
+      if( pbKeyOnly ) *pbKeyOnly = 0;
+    }
+  }
+  return SQLITE_OK;
+}
+
 static int btCursorInsertImpl(
   BtCursor *pCur,
   const BtreePayload *pPayload,
@@ -1202,56 +1306,20 @@ static int btCursorInsertImpl(
           nData = nCanon;
         }
       }
-    }
-    if( cursorCanonicalRowWrite(pCur)
-     && pPayload->nZero==0 && pCur->eState==CURSOR_VALID
-     && !(flags & BTREE_REWRITE)
-     && !pCur->deferredMergedSeek ){
-      const u8 *pOld;
-      int nOld;
-      int equal;
-      int sameKey = 0;
-      if( pCur->mmActive
-       && (pCur->mergeSrc==MERGE_SRC_MUT
-           || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-        ProllyMutMapEntry *pEntry;
-        rc = currentMutMapEntry(pCur, &pEntry);
-        if( rc!=SQLITE_OK ) return rc;
-        sameKey = prollyMutMapEntryIntKey(pEntry)==pPayload->nKey;
-      }else if( prollyCursorIsValid(&pCur->pCur) ){
-        sameKey = cursorCurrentTreeIntKey(pCur)==pPayload->nKey;
-      }else if( pCur->curFlags & BTCF_ValidNKey ){
-        sameKey = pCur->cachedIntKey==pPayload->nKey;
-      }
-      if( sameKey ){
-        rc = getCursorPayload(pCur, &pOld, &nOld);
-        if( rc!=SQLITE_OK ) return rc;
-        rc = prollyValuesInterchangeable(pOld, nOld, pData, nData,
-                                        nSchemaField,
-                                        pTab ? prollyTableFieldAbsentIsNull : 0,
-                                        &absentCtx, &equal);
-        if( rc!=SQLITE_OK ) return rc;
-        if( equal ){
-          pData = pOld;
-          nData = nOld;
+      if( pPayload->nZero==0 && !(flags & BTREE_REWRITE) ){
+        int sameKey = 0;
+        if( pCur->eState==CURSOR_VALID && !pCur->deferredMergedSeek ){
+          i64 curKey = 0;
+          int hasKey = 0;
+          rc = cursorCurrentIntKey(pCur, &curKey, &hasKey);
+          if( rc!=SQLITE_OK ) return rc;
+          sameKey = hasKey && curKey==pPayload->nKey;
         }
-      }
-    }
-    if( cursorCanonicalRowWrite(pCur)
-     && pPayload->nZero==0 && !(flags & BTREE_REWRITE)
-     && (pData==(const u8*)pPayload->pData
-         || (ppCanon && *ppCanon && pData==*ppCanon)) ){
-      int nKeep = 0;
-      rc = prollyBaseBytesOverPendingDelete(pCur, 0, 0, pPayload->nKey,
-                                            pData, nData, nSchemaField,
-                                            ppCanon && *ppCanon, 0,
-                                            pTab ? prollyTableFieldAbsentIsNull : 0,
-                                            &absentCtx,
-                                            ppKeep, &nKeep);
-      if( rc!=SQLITE_OK ) return rc;
-      if( *ppKeep ){
-        pData = *ppKeep;
-        nData = nKeep;
+        rc = preserveCanonicalRowBytes(
+            pCur, 0, 0, pPayload->nKey, sameKey, nSchemaField,
+            pTab, &absentCtx, ppCanon && *ppCanon, 0, 0,
+            &pData, &nData, ppKeep);
+        if( rc!=SQLITE_OK ) return rc;
       }
     }
     pInsertedPayload = pData;
@@ -1261,10 +1329,7 @@ static int btCursorInsertImpl(
       /* Zero tail stays symbolic through the chunk store. */
       rc = prollyMutMapInsertZeroTail(pCur->pMutMap, pPayload->nKey,
                                       pData, nData, (i64)pPayload->nZero);
-    }else if( pCur->mmExactMiss
-     && pCur->pMutMap
-     && pCur->mmMissGeneration==pCur->pMutMap->generation
-     && pCur->mmMissIntKey==pPayload->nKey ){
+    }else if( cursorMatchesExactMiss(pCur, 0, 0, pPayload->nKey) ){
       rc = prollyMutMapInsertAbsent(pCur->pMutMap,
                                     NULL, 0, pPayload->nKey,
                                     pData, nData);
@@ -1385,44 +1450,6 @@ static int btCursorInsertImpl(
       }else{
         bKeyOnly = 0;
       }
-      if( rc==SQLITE_OK
-       && cursorCanonicalRowWrite(pCur)
-       && storePayload && pCurrentKey
-       && !(flags & BTREE_REWRITE)
-       && nCurrentKey==nSortKey
-       && memcmp(pCurrentKey, pSortKey, nSortKey)==0 ){
-        const u8 *pOld;
-        int nOld;
-        int equal;
-        rc = getCursorPayload(pCur, &pOld, &nOld);
-        if( rc==SQLITE_OK ){
-          rc = prollyValuesInterchangeable(
-              pOld, nOld, pStoredPayload, nStoredPayload,
-              nSchemaField,
-              pTab ? prollyTableFieldAbsentIsNull : 0, &absentCtx, &equal);
-        }
-        if( rc==SQLITE_OK && equal && bKeyOnly ){
-          /* The payload of a row stored with no record is rebuilt from its
-          ** key. Keep it only if those bytes are really in storage. */
-          int nRaw = 0;
-          if( pCur->mmActive
-           && (pCur->mergeSrc==MERGE_SRC_MUT
-               || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-            ProllyMutMapEntry *pEntry;
-            rc = currentMutMapEntry(pCur, &pEntry);
-            if( rc==SQLITE_OK ) nRaw = pEntry->nVal;
-          }else if( prollyCursorIsValid(&pCur->pCur) ){
-            const u8 *pRaw;
-            prollyCursorValue(&pCur->pCur, &pRaw, &nRaw);
-          }
-          if( nRaw<=0 ) equal = 0;
-        }
-        if( rc==SQLITE_OK && equal ){
-          pStoredPayload = pOld;
-          nStoredPayload = nOld;
-          bKeyOnly = 0;
-        }
-      }
       if( rc==SQLITE_OK && !isIndex && splitKey ){
         if( pCurrentKey && nCurrentKey>nSortKey
          && memcmp(pCurrentKey,pSortKey,nSortKey)==0
@@ -1450,22 +1477,17 @@ static int btCursorInsertImpl(
       }
       if( rc==SQLITE_OK && storePayload
        && !(flags & BTREE_REWRITE)
-       && cursorCanonicalRowWrite(pCur)
-       && (pStoredPayload==(const u8*)pPayload->pKey
-           || (ppCanon && *ppCanon && pStoredPayload==*ppCanon)) ){
-        int nKeep = 0;
+       && cursorCanonicalRowWrite(pCur) ){
+        int sameKey = pCurrentKey
+            && nCurrentKey==nSortKey
+            && memcmp(pCurrentKey, pSortKey, nSortKey)==0;
         /* A REPLACE over a clustered key overwrites without deleting; the
         ** seek that found the conflict leaves seekResult 0. */
-        rc = prollyBaseBytesOverPendingDelete(pCur, pSortKey, nSortKey, 0,
-                 pStoredPayload, nStoredPayload, nSchemaField,
-                 ppCanon && *ppCanon, bKeyOnly ? 2 : seekResult==0,
-                 pTab ? prollyTableFieldAbsentIsNull : 0, &absentCtx,
-                 ppKeep, &nKeep);
-        if( rc==SQLITE_OK && *ppKeep ){
-          pStoredPayload = *ppKeep;
-          nStoredPayload = nKeep;
-          bKeyOnly = 0;
-        }
+        rc = preserveCanonicalRowBytes(
+            pCur, pSortKey, nSortKey, 0, sameKey, nSchemaField,
+            pTab, &absentCtx, ppCanon && *ppCanon,
+            bKeyOnly ? 2 : seekResult==0, &bKeyOnly,
+            &pStoredPayload, &nStoredPayload, ppKeep);
       }
       if( rc==SQLITE_OK && bKeyOnly ){
         storePayload = 0;
@@ -1477,24 +1499,17 @@ static int btCursorInsertImpl(
         prollyInvalidateIncrblobCursorsByKey(
             pCur->pBt, pCur->pgnoRoot, pSortKey, nSortKey);
       }
-      if( pCur->mmExactMiss
-       && pCur->pMutMap
-       && pCur->mmMissGeneration==pCur->pMutMap->generation
-       && pCur->nMmMissKey==nSortKey
-       && memcmp(pCur->aSeekSortKey, pSortKey, nSortKey)==0 ){
+      if( cursorMatchesExactMiss(pCur, pSortKey, nSortKey, 0) ){
         if( flags & BTREE_SAVEPOSITION ) pCur->pMutMap->preferSorted = 0;
         rc = prollyMutMapInsertAbsent(
             pCur->pMutMap, pSortKey, nSortKey, 0,
             storePayload ? pStoredPayload : NULL,
             storePayload ? nStoredPayload : 0);
-      }else if( storePayload ){
-        rc = prollyMutMapInsertGetEntry(pCur->pMutMap,
-                                 pSortKey, nSortKey, 0,
-                                 pStoredPayload, nStoredPayload, &pInsertedEntry);
       }else{
-        rc = prollyMutMapInsertGetEntry(pCur->pMutMap,
-                                 pSortKey, nSortKey, 0,
-                                 NULL, 0, &pInsertedEntry);
+        rc = prollyMutMapInsertGetEntry(
+            pCur->pMutMap, pSortKey, nSortKey, 0,
+            storePayload ? pStoredPayload : NULL,
+            storePayload ? nStoredPayload : 0, &pInsertedEntry);
       }
     }
   }
@@ -1735,14 +1750,7 @@ static int mutMapDeleteCursorKey(
   i64 iKey,
   ProllyMutMapEntry **ppDelEntry
 ){
-  int isExactMiss = pCur->mmExactMiss
-    && pCur->pMutMap
-    && pCur->mmMissGeneration==pCur->pMutMap->generation
-    && (pCur->curIntKey
-        ? pCur->mmMissIntKey==iKey
-        : (pCur->nMmMissKey==nKey
-           && memcmp(pCur->aSeekSortKey, pKey, nKey)==0));
-  if( isExactMiss ){
+  if( cursorMatchesExactMiss(pCur, pKey, nKey, iKey) ){
     return prollyMutMapDeleteAbsent(pCur->pMutMap, pKey, nKey, iKey);
   }
   if( pCur->mmActive
@@ -1834,21 +1842,8 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
 
   if( pCur->eState==CURSOR_VALID || pCur->eState==CURSOR_INVALID ){
     if( pCur->curIntKey ){
-      if( pCur->mmActive
-       && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-        ProllyMutMapEntry *pEntry;
-        int rcEntry = currentMutMapEntry(pCur, &pEntry);
-        if( rcEntry!=SQLITE_OK ) return rcEntry;
-        savedIntKey = prollyMutMapEntryIntKey(pEntry);
-        hasSavedKey = 1;
-      }else if( !prollyCursorIsValid(&pCur->pCur)
-       && (pCur->curFlags & BTCF_ValidNKey) ){
-        savedIntKey = pCur->cachedIntKey;
-        hasSavedKey = 1;
-      }else if( prollyCursorIsValid(&pCur->pCur) ){
-        savedIntKey = prollyCursorIntKey(&pCur->pCur);
-        hasSavedKey = 1;
-      }
+      rc = cursorCurrentIntKey(pCur, &savedIntKey, &hasSavedKey);
+      if( rc!=SQLITE_OK ) return rc;
     } else {
       if( pCur->nSeekSortKey>0
        && pCur->nSeekKeyField==0
