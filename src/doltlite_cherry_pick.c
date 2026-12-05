@@ -469,16 +469,13 @@ int doltliteApplyPostMergeCatalogActions(
   }
   /* sqlite_stat* is derived; ANALYZE after a clean merge. */
   if( rc==SQLITE_OK && (flags & DOLTLITE_POST_MERGE_ANALYZE)!=0 ){
-    sqlite3_stmt *pProbe = 0;
     int hasStat1 = 0;
-    if( sqlite3_prepare_v2(db,
+    if( doltliteSqlHasRow(db,
         "SELECT 1 FROM main.sqlite_master "
         "WHERE type='table' AND name='sqlite_stat1' LIMIT 1",
-        -1, &pProbe, 0)==SQLITE_OK ){
-      if( sqlite3_step(pProbe)==SQLITE_ROW ) hasStat1 = 1;
-      sqlite3_finalize(pProbe);
+        &hasStat1)==SQLITE_OK && hasStat1 ){
+      (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
     }
-    if( hasStat1 ) (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
   }
   if( flags & DOLTLITE_POST_MERGE_WRAP_TXN ){
     rc = doltliteMergeAutocommitTxnEnd(db, bBegan, rc);
@@ -878,7 +875,6 @@ void doltliteReplayFinish(
   ProllyHash cleanWorkingSet;
   const ProllyHash *pHead;
   const char *zError = 0;
-  sqlite3_stmt *pStmt = 0;
   u8 pendingKind = 0;
   int haveSaved = 0;
   int hasSchemaConflicts = 0;
@@ -964,19 +960,14 @@ void doltliteReplayFinish(
       goto replay_done;
     }
   }else{
-    rc = sqlite3_prepare_v2(db,
-        "SELECT 1 FROM main.dolt_status WHERE staged=0 LIMIT 1", -1, &pStmt, 0);
-    if( rc==SQLITE_OK ){
-      rc = sqlite3_step(pStmt);
-      if( rc==SQLITE_ROW ){
-        zError = "cannot continue revert with unstaged changes";
-        rc = SQLITE_ERROR;
-      }else if( rc==SQLITE_DONE ){
-        rc = SQLITE_OK;
-      }
+    int hasUnstaged = 0;
+    rc = doltliteSqlHasRow(db,
+        "SELECT 1 FROM main.dolt_status WHERE staged=0 LIMIT 1",
+        &hasUnstaged);
+    if( rc==SQLITE_OK && hasUnstaged ){
+      zError = "cannot continue revert with unstaged changes";
+      rc = SQLITE_ERROR;
     }
-    sqlite3_finalize(pStmt);
-    pStmt = 0;
     if( rc!=SQLITE_OK ) goto replay_done;
   }
   rc = doltliteCommitValidateForeignKeyParents(db, context, &staged);
@@ -1009,7 +1000,6 @@ replay_done:
       doltliteTxnStateClear(&saved);
     }
   }
-  sqlite3_finalize(pStmt);
   doltliteCommitClear(&snapshot);
   doltliteCommitClear(&original);
   if( rc!=SQLITE_OK ){

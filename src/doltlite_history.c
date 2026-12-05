@@ -121,7 +121,8 @@ static int htAdvance(HistCursor *c, sqlite3 *db, const char *zTableName){
   int rc;
 
   if( c->common.tblCurOpen ){
-    rc = doltliteVtabStepPkScan(&c->common, &c->pk, HIST_IDX_PK_EQ);
+    rc = doltlitePkCursorNext(&c->common.tblCur, &c->common.tblCurOpen,
+                              &c->pk, HIST_IDX_PK_EQ);
     if( rc!=SQLITE_OK ) return rc;
     if( c->common.tblCurOpen ){
       return doltliteVtabCommonCaptureRowSide(&c->common, db, zTableName,
@@ -153,11 +154,11 @@ static int htAdvance(HistCursor *c, sqlite3 *db, const char *zTableName){
 static int htConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectHistoricalTable(db, argc, argv,
-                                            "dolt_history_",
-                                            sizeof(DoltliteVtabCommon),
-                                            htBuildSchema,
-                                            ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv,
+                                  "dolt_history_",
+                                  sizeof(DoltliteVtabCommon),
+                                  htBuildSchema, 1,
+                                  ppVtab, pzErr);
 }
 
 static int htBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){

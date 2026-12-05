@@ -454,7 +454,7 @@ int doltliteRefreshAndConfirmHead(
   return rc;
 }
 
-static int doltliteSqlHasRow(sqlite3 *db, const char *zSql, int *pFound){
+int doltliteSqlHasRow(sqlite3 *db, const char *zSql, int *pFound){
   sqlite3_stmt *pStmt = 0;
   int rc, finRc;
   if( pFound ) *pFound = 0;
@@ -1557,7 +1557,7 @@ int doltliteIndexHasNonBinaryCollation(const Index *pIdx){
   return 0;
 }
 
-static int doltliteTableHasRowConstraints(
+int doltliteTableHasRowConstraints(
   Table *pTab,
   int bIncludeFk,
   int bIncludePkCollation
@@ -1610,7 +1610,7 @@ static int schemaNeedsConstraintDetection(sqlite3 *db, int *pNeeds){
   return SQLITE_OK;
 }
 
-static int doltliteDetectRowConstraintViolationsBatch(
+int doltliteDetectRowConstraintViolationsBatch(
   sqlite3 *db,
   const ProllyHash *pAncCatHash,
   const char **azTables,
@@ -1642,12 +1642,14 @@ static int doltliteDetectRowConstraintViolationsBatch(
                                             azTables, nTables);
   }
   if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeNotNullViolations(db, pAncCatHash, pzErr, &nNotNull,
-                                              azTables, nTables);
+    rc = doltliteDetectMergeColumnFlagViolations(db, pAncCatHash, pzErr,
+                                                 &nNotNull, azTables,
+                                                 nTables, 0);
   }
   if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeStrictViolations(db, pAncCatHash, pzErr, &nStrict,
-                                             azTables, nTables);
+    rc = doltliteDetectMergeColumnFlagViolations(db, pAncCatHash, pzErr,
+                                                 &nStrict, azTables,
+                                                 nTables, 1);
   }
   if( bOwnBatch ){
     int erc = doltliteConstraintViolationBatchEnd(
@@ -1889,25 +1891,6 @@ int doltlitePrimeSchemaCache(sqlite3 *db){
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   sqlite3_finalize(pStmt);
   return rc;
-}
-
-int doltliteVtabSetNotFoundError(
-  sqlite3_vtab *pVtab,
-  sqlite3 *db,
-  int rc,
-  const char *zFmt,
-  ...
-){
-  int csRc;
-  va_list ap;
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = 0;
-  csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
-  if( csRc!=SQLITE_OK ) return csRc;
-  va_start(ap, zFmt);
-  pVtab->zErrMsg = sqlite3_vmprintf(zFmt, ap);
-  va_end(ap);
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
 }
 
 #endif

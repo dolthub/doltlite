@@ -265,7 +265,7 @@ struct DoltliteDiffCursor {
 
 
 
-static const char *diffSchema =
+static const DoltliteSimpleVtabSpec diffSpec = {
   "CREATE TABLE x("
   "  commit_hash   TEXT,"
   "  committer     TEXT,"
@@ -275,7 +275,9 @@ static const char *diffSchema =
   "  data_change   INTEGER,"
   "  schema_change INTEGER,"
   "  table_name    TEXT"
-  ")";
+  ")",
+  sizeof(DoltliteDiffCursor)
+};
 
 #define DIFF_COL_COMMIT_HASH   0
 #define DIFF_COL_COMMITTER     1
@@ -1010,11 +1012,6 @@ static int diffBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   return SQLITE_OK;
 }
 
-static int diffOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(DoltliteDiffCursor));
-}
-
 static int diffClose(sqlite3_vtab_cursor *pCursor){
   DoltliteDiffCursor *pCur = (DoltliteDiffCursor*)pCursor;
   diffCursorReset(pCur);
@@ -1186,15 +1183,15 @@ static int diffRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
 }
 
 static sqlite3_module doltliteDiffModule = {
-  0, 0, doltliteVtabConnectSchema, diffBestIndex, doltliteVtabDisconnect, 0,
-  diffOpen, diffClose, diffFilter, diffNext, diffEof,
+  0, 0, doltliteVtabConnectSpec, diffBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, diffClose, diffFilter, diffNext, diffEof,
   diffColumn, diffRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteDiffRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_diff", &doltliteDiffModule,
-                                      (void*)diffSchema);
+                                      (void*)&diffSpec);
 }
 
 static int rangeSetErr(sqlite3_vtab *pVtab, char *zMsg, int errRc){
@@ -1326,10 +1323,7 @@ static int rangeArgText(
   const char *zSuffix,
   const char **pzOut
 ){
-  if( zSuffix && zSuffix[0] ){
-    return doltliteVtabArgText2(pVtab, pVal, zPrefix, zSuffix, pzOut);
-  }
-  return doltliteVtabArgText(pVtab, pVal, zPrefix, pzOut);
+  return doltliteVtabArgText2(pVtab, pVal, zPrefix, zSuffix, pzOut);
 }
 
 static int rangeBadSpecError(
@@ -1410,7 +1404,7 @@ int doltliteResolveRefRange(
     }
     for(i=0; i<iArg; i++){
       const char *zTmp = 0;
-      rc = doltliteVtabArgText(pVtab, argv[i], zPrefix, &zTmp);
+      rc = doltliteVtabArgText2(pVtab, argv[i], zPrefix, "", &zTmp);
       if( rc!=SQLITE_OK ) return rc;
     }
   }else if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_TABLE

@@ -1672,10 +1672,6 @@ merge_cleanup:
 
 #endif
 
-void doltliteFreeNameList(char **az, int n){
-  doltliteFreeStringArray(az, n);
-}
-
 /* Rebuild adopted indexes with uniqueness off. Collisions must surface
 ** as constraint violations, as Dolt does, not abort the merge. */
 int doltliteReindexNamedIndexes(sqlite3 *db, char **az, int n,

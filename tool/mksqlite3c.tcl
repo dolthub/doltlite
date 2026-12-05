@@ -279,8 +279,8 @@ if {$doltlite} {
     prolly_diff.h prolly_encoding.h prolly_hash.h prolly_hashset.h prolly_mutate.h
     prolly_mutmap.h prolly_node.h prolly_record.h prolly_stats.h prolly_three_way_diff.h
     prolly_three_way_merge.h prolly_xxhash.h prolly_btree_int.h
-    doltlite_ancestor.h doltlite_catalog_types.h doltlite_commit.h
-    doltlite_constraint_violations.h doltlite_ignore.h doltlite_internal.h
+    doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_commit.h
+    doltlite_constraint_violations.h doltlite_framed.h doltlite_ignore.h doltlite_internal.h
     doltlite_branch_int.h doltlite_merge_int.h doltlite_merge_constraints_int.h
     doltlite_patch_int.h doltlite_name_index.h doltlite_parse.h
     doltlite_record.h doltlite_remote.h doltlite_vtab_util.h
@@ -1017,14 +1017,14 @@ proc emit_doltlite_engine_block {} {
     doltlite_commit_ancestors.c doltlite_status.c doltlite_merge_status.c doltlite_diff.c doltlite_diff_table.c
     doltlite_workspace.c
     doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_schema.c
-    doltlite_framed.c doltlite_conflicts.c doltlite_gc.c doltlite_chunk_walk.c
+    doltlite_framed.c doltlite_vtab_util.c doltlite_conflicts.c doltlite_gc.c doltlite_chunk_walk.c
     doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch_schema.c doltlite_patch.c doltlite_dump.c
     doltlite_schemas.c doltlite_diff_stat.c doltlite_record.c doltlite_ignore.c
     doltlite_docs.c
     doltlite_nonlocal.c
     doltlite_engine_stats.c
     doltlite_tests.c
-    doltlite_hashof.c doltlite_constraint_violations.c doltlite_verify_constraints.c doltlite_merge_constraints.c doltlite_merge_constraints_unique.c doltlite_merge_constraints_check.c doltlite_merge_constraints_fk.c doltlite_merge_constraints_notnull.c doltlite_merge_constraints_strict.c
+    doltlite_hashof.c doltlite_constraint_violations.c doltlite_verify_constraints.c doltlite_merge_constraints.c doltlite_merge_constraints_unique.c doltlite_merge_constraints_check.c doltlite_merge_constraints_fk.c
     doltlite_dbpage.c doltlite_remote.c doltlite_remote_sql.c
     doltlite_http_remote.c
   }

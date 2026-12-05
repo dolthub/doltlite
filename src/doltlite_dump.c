@@ -1062,23 +1062,20 @@ static int dumpAuthorize(void *ctx, int op, const char *a, const char *b,
 #endif
 
 static int dumpCheckBindings(DlDump *p){
-  sqlite3_stmt *q = 0;
   char *sql;
+  int found = 0;
   int rc;
   if( !findSchemaEntry(p->aSchema,p->nSchema,"dolt_nonlocal_tables") ) return SQLITE_OK;
   sql = p->working
       ? sqlite3_mprintf("SELECT 1 FROM main.dolt_nonlocal_tables LIMIT 1")
       : sqlite3_mprintf("SELECT 1 FROM main.dolt_at_dolt_nonlocal_tables(%Q) LIMIT 1",p->zRef);
   if( !sql ) return SQLITE_NOMEM;
-  rc = sqlite3_prepare_v2(p->db,sql,-1,&q,0);
+  rc = doltliteSqlHasRow(p->db, sql, &found);
   sqlite3_free(sql);
-  if( rc==SQLITE_OK ){
-    rc = sqlite3_step(q);
-    if( rc==SQLITE_ROW ) rc = dumpError(p,SQLITE_ERROR,"dolt_nonlocal_tables",
+  if( rc==SQLITE_OK && found ){
+    rc = dumpError(p,SQLITE_ERROR,"dolt_nonlocal_tables",
         "nonlocal table bindings require DoltLite");
-    else if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   }
-  sqlite3_finalize(q);
   return rc;
 }
 

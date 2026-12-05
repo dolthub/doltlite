@@ -177,8 +177,8 @@ static int statusSequenceTrackedEqual(
 
 typedef struct DoltliteStatusCursor DoltliteStatusCursor;
 struct DoltliteStatusCursor {
-  sqlite3_vtab_cursor base;
-  StatusRow *aRows; int nRows; int nRowsAlloc; int iRow;
+  DoltliteRowCursor row;
+  StatusRow *aRows; int nRowsAlloc;
   /* HEAD while comparing; rename contests are judged against it. */
   struct TableEntry *aCommitBase; int nCommitBase;
 };
@@ -189,17 +189,19 @@ struct DoltliteStatusCursor {
 
 static void statusFreeRows(DoltliteStatusCursor *pCur){
   int i;
-  for( i = 0; i < pCur->nRows; i++ ){
+  for( i = 0; i < pCur->row.nRows; i++ ){
     sqlite3_free(pCur->aRows[i].zName);
   }
   sqlite3_free(pCur->aRows);
   pCur->aRows = 0;
-  pCur->nRows = 0;
+  pCur->row.nRows = 0;
   pCur->nRowsAlloc = 0;
 }
 
-static const char *statusSchema =
-  "CREATE TABLE x(table_name TEXT, staged INTEGER, status TEXT)";
+static const DoltliteSimpleVtabSpec statusSpec = {
+  "CREATE TABLE x(table_name TEXT, staged INTEGER, status TEXT)",
+  sizeof(DoltliteStatusCursor)
+};
 
 static u32 statusNumberHash(Pgno iTable){
   return ((u32)iTable * 2654435761u);
@@ -314,14 +316,14 @@ static int statusTableName(sqlite3 *db, const struct TableEntry *pEntry, char **
 static int addRow(DoltliteStatusCursor *pCur, const char *zName,
                   int staged, const char *zStatus){
   StatusRow *pRow;
-  int rc = DOLTLITE_GROW_ARRAY(&pCur->aRows, &pCur->nRowsAlloc, pCur->nRows+1, 16);
+  int rc = DOLTLITE_GROW_ARRAY(&pCur->aRows, &pCur->nRowsAlloc, pCur->row.nRows+1, 16);
   if( rc!=SQLITE_OK ) return rc;
-  pRow = &pCur->aRows[pCur->nRows];
+  pRow = &pCur->aRows[pCur->row.nRows];
   pRow->zName = sqlite3_mprintf("%s", zName);
   if( !pRow->zName ) return SQLITE_NOMEM;
   pRow->staged = staged;
   pRow->zStatus = zStatus;
-  pCur->nRows++;
+  pCur->row.nRows++;
   return SQLITE_OK;
 }
 
@@ -410,7 +412,7 @@ static int statusCompareDoltSchemas(
   if( !oldHas && newHas ){
     if( staged==0 ){
       int ignored = 0;
-      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, "dolt_schemas",
+      rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab, "dolt_schemas",
                                    &ignored);
       if( rc!=SQLITE_OK ) return rc;
       if( ignored ) return SQLITE_OK;
@@ -429,7 +431,7 @@ static int statusRowExists(
   int staged
 ){
   int i;
-  for(i=0; i<pCur->nRows; i++){
+  for(i=0; i<pCur->row.nRows; i++){
     if( pCur->aRows[i].staged==staged
      && pCur->aRows[i].zName
      && strcmp(pCur->aRows[i].zName, zName)==0 ){
@@ -451,7 +453,7 @@ static int statusReplaceTableRows(
   const char *zStatus
 ){
   int i, j;
-  for(i=j=0; i<pCur->nRows; i++){
+  for(i=j=0; i<pCur->row.nRows; i++){
     if( pCur->aRows[i].zName
      && sqlite3_stricmp(pCur->aRows[i].zName, zTable)==0 ){
       sqlite3_free(pCur->aRows[i].zName);
@@ -459,7 +461,7 @@ static int statusReplaceTableRows(
     }
     pCur->aRows[j++] = pCur->aRows[i];
   }
-  pCur->nRows = j;
+  pCur->row.nRows = j;
   return addRow(pCur, zTable, 0, zStatus);
 }
 
@@ -805,7 +807,7 @@ static int statusCompareIndexSchemaObjects(
     }
     if( !staged && !pFromEnt && pToEnt ){
       int ignored = 0;
-      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, pRow->zTblName,
+      rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab, pRow->zTblName,
                                    &ignored);
       if( rc!=SQLITE_OK ) goto index_schema_done;
       if( ignored ) continue;
@@ -849,7 +851,7 @@ static int statusCompareVtabs(
     if( !pFromVtab ){
       if( staged==0 ){
         int ignored = 0;
-        rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab,
+        rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab,
                                      aToSchema[i].zName, &ignored);
         if( rc!=SQLITE_OK ) return rc;
         if( ignored ) continue;
@@ -1353,8 +1355,8 @@ static int statusClassifyTableEntry(
     rc = statusSequenceTrackedEqual(db, pFrom, pTo, aFrom, nFrom,
                                     &equal, &zIgnErr);
     if( rc==SQLITE_CONSTRAINT ){
-      sqlite3_free(pCur->base.pVtab->zErrMsg);
-      pCur->base.pVtab->zErrMsg = zIgnErr;
+      sqlite3_free(pCur->row.base.pVtab->zErrMsg);
+      pCur->row.base.pVtab->zErrMsg = zIgnErr;
       return SQLITE_ERROR;
     }
     sqlite3_free(zIgnErr);
@@ -1363,7 +1365,7 @@ static int statusClassifyTableEntry(
   if( !pFrom ){
     if( staged==0 ){
       int ignored = 0;
-      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, zName, &ignored);
+      rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab, zName, &ignored);
       if( rc!=SQLITE_OK || ignored ) return rc;
     }
     return addRow(pCur, zName, staged, "new table");
@@ -1616,12 +1618,12 @@ static int compareCatalogsFiltered(
 
   if( statusHasUnnamedUserTable(aFrom, nFrom)
    || statusHasUnnamedUserTable(aTo, nTo) ){
-    int nStart = pCur->nRows;
+    int nStart = pCur->row.nRows;
     rc = compareCatalogs(pCur, db, pFromCat, pToCat,
                          aFrom, nFrom, aTo, nTo, staged);
     if( rc==SQLITE_OK ){
       int i, j = nStart;
-      for(i=nStart; i<pCur->nRows; i++){
+      for(i=nStart; i<pCur->row.nRows; i++){
         if( pCur->aRows[i].zName
          && strcmp(pCur->aRows[i].zName, zFilter)==0 ){
           if( j!=i ) pCur->aRows[j] = pCur->aRows[i];
@@ -1630,7 +1632,7 @@ static int compareCatalogsFiltered(
           sqlite3_free(pCur->aRows[i].zName);
         }
       }
-      pCur->nRows = j;
+      pCur->row.nRows = j;
     }
     return rc;
   }
@@ -1740,10 +1742,6 @@ filtered_done:
   return rc;
 }
 
-static int statusOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(DoltliteStatusCursor));
-}
 static int statusClose(sqlite3_vtab_cursor *pCursor){
   DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
   statusFreeRows(pCur);
@@ -1777,7 +1775,7 @@ static int statusFilter(sqlite3_vtab_cursor *pCursor,
   (void)idxStr;
 
   statusFreeRows(pCur);
-  pCur->iRow = 0;
+  pCur->row.iRow = 0;
   memset(&headCatHash, 0, sizeof(headCatHash));
   memset(&stagedCatHash, 0, sizeof(stagedCatHash));
   memset(&workingCatHash, 0, sizeof(workingCatHash));
@@ -1876,7 +1874,7 @@ static int statusFilter(sqlite3_vtab_cursor *pCursor,
 status_done:
   pCur->aCommitBase = 0;
   pCur->nCommitBase = 0;
-  if( rc==SQLITE_OK && (iStagedOnly!=1 || pCur->nRows>0) ){
+  if( rc==SQLITE_OK && (iStagedOnly!=1 || pCur->row.nRows>0) ){
     StatusConflictCtx ctx;
     ctx.pCur = pCur;
     ctx.zFilter = zTableFilter;
@@ -1887,7 +1885,7 @@ status_done:
     }
     if( rc==SQLITE_OK && iStagedOnly==1 ){
       int i, j = 0;
-      for(i=0; i<pCur->nRows; i++){
+      for(i=0; i<pCur->row.nRows; i++){
         if( pCur->aRows[i].staged==1 ){
           if( j!=i ) pCur->aRows[j] = pCur->aRows[i];
           j++;
@@ -1895,7 +1893,7 @@ status_done:
           sqlite3_free(pCur->aRows[i].zName);
         }
       }
-      pCur->nRows = j;
+      pCur->row.nRows = j;
     }
   }
   if( headLoaded ) doltliteFreeCatalog(aHead, nHead);
@@ -1905,19 +1903,11 @@ status_done:
   return rc;
 }
 
-static int statusNext(sqlite3_vtab_cursor *pCursor){
-  ((DoltliteStatusCursor*)pCursor)->iRow++;
-  return SQLITE_OK;
-}
-static int statusEof(sqlite3_vtab_cursor *pCursor){
-  DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
-  return pCur->iRow >= pCur->nRows;
-}
 static int statusColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int iCol){
   DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
   StatusRow *pRow;
-  if( pCur->iRow >= pCur->nRows ) return SQLITE_OK;
-  pRow = &pCur->aRows[pCur->iRow];
+  if( pCur->row.iRow >= pCur->row.nRows ) return SQLITE_OK;
+  pRow = &pCur->aRows[pCur->row.iRow];
   switch( iCol ){
     case 0:
       sqlite3_result_text(ctx, pRow->zName, -1, SQLITE_TRANSIENT);
@@ -1933,7 +1923,7 @@ static int statusColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int 
 }
 static int statusRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
   DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
-  StatusRow *r = &pCur->aRows[pCur->iRow];
+  StatusRow *r = &pCur->aRows[pCur->row.iRow];
   u64 h = doltliteFnv1aStr(DOLTLITE_FNV1A_OFFSET, r->zName);
   h = doltliteFnv1aSep(h);
   h = doltliteFnv1aI64(h, r->staged);
@@ -1987,15 +1977,15 @@ static int statusBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 }
 
 static sqlite3_module doltliteStatusModule = {
-  0,0,doltliteVtabConnectSchema,statusBestIndex,doltliteVtabDisconnect,0,
-  statusOpen,statusClose,statusFilter,statusNext,statusEof,
-  statusColumn,statusRowid,
+  0,0,doltliteVtabConnectSpec,statusBestIndex,doltliteVtabDisconnect,0,
+  doltliteVtabOpenSpec,statusClose,statusFilter,doltliteRowCursorNext,
+  doltliteRowCursorEof,statusColumn,statusRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
 int doltliteStatusRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db,"dolt_status",&doltliteStatusModule,
-                                      (void*)statusSchema);
+                                      (void*)&statusSpec);
 }
 
 #endif

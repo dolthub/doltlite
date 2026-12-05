@@ -37,18 +37,10 @@ static void logHeightMapFree(LogHeightMap *p){
   memset(p, 0, sizeof(*p));
 }
 
-static unsigned logHashSlot(const ProllyHash *pHash, int nSlot){
-  unsigned h = ((unsigned)pHash->data[0])
-             | ((unsigned)pHash->data[1] << 8)
-             | ((unsigned)pHash->data[2] << 16)
-             | ((unsigned)pHash->data[3] << 24);
-  return h & (unsigned)(nSlot - 1);
-}
-
 static int logHeightMapFind(LogHeightMap *p, const ProllyHash *pHash, i64 *pVal){
   unsigned i;
   if( p->nSlot==0 ) return 0;
-  i = logHashSlot(pHash, p->nSlot);
+  i = doltliteHashSlot(pHash, p->nSlot);
   while( p->aSlot[i].used ){
     if( memcmp(&p->aSlot[i].key, pHash, sizeof(ProllyHash))==0 ){
       *pVal = p->aSlot[i].val;
@@ -78,7 +70,7 @@ static int logHeightMapPut(LogHeightMap *p, const ProllyHash *pHash, i64 val){
     logHeightMapFree(p);
     *p = grown;
   }
-  i = logHashSlot(pHash, p->nSlot);
+  i = doltliteHashSlot(pHash, p->nSlot);
   while( p->aSlot[i].used ){
     if( memcmp(&p->aSlot[i].key, pHash, sizeof(ProllyHash))==0 ){
       p->aSlot[i].val = val;
@@ -312,7 +304,7 @@ struct DoltliteLogCursor {
 
 
 
-static const char *doltliteLogSchema =
+static const DoltliteSimpleVtabSpec doltliteLogSpec = {
   "CREATE TABLE x("
   "  commit_hash TEXT,"
   "  committer TEXT,"
@@ -320,12 +312,9 @@ static const char *doltliteLogSchema =
   "  date TEXT,"
   "  message TEXT,"
   "  revision TEXT HIDDEN"
-  ")";
-
-static int doltliteLogOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(DoltliteLogCursor));
-}
+  ")",
+  sizeof(DoltliteLogCursor)
+};
 
 static void logCursorReset(DoltliteLogCursor *pCur){
   doltliteCommitClear(&pCur->curCommit);
@@ -471,10 +460,8 @@ static int doltliteLogFilter(
     if( rc!=SQLITE_OK ) return rc;
     if( !zSpec ) return SQLITE_OK;
     if( doltliteValueHasNul(argv[0]) ){
-      sqlite3_free(pCursor->pVtab->zErrMsg);
-      pCursor->pVtab->zErrMsg = sqlite3_mprintf(
+      return doltliteVtabSetErr(pCursor->pVtab, SQLITE_ERROR,
           "dolt_log: invalid argument: contains a NUL byte");
-      return pCursor->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
     }
 
     rc = doltliteSplitRevisionRange(zSpec, &zLeft, &zRight, &rangeType);
@@ -636,15 +623,15 @@ static int doltliteLogBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 
 static sqlite3_module doltliteLogModule = {
   0, 0,
-  doltliteVtabConnectSchema, doltliteLogBestIndex, doltliteVtabDisconnect, 0,
-  doltliteLogOpen, doltliteLogClose, doltliteLogFilter, doltliteLogNext,
+  doltliteVtabConnectSpec, doltliteLogBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, doltliteLogClose, doltliteLogFilter, doltliteLogNext,
   doltliteLogEof, doltliteLogColumn, doltliteLogRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteLogRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_log", &doltliteLogModule,
-                                      (void*)doltliteLogSchema);
+                                      (void*)&doltliteLogSpec);
 }
 
 #endif

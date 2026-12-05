@@ -13,9 +13,11 @@ struct DocsCursor {
   int synthetic;
 };
 
-static const char *zDocsVtabSchema =
+static const DoltliteSimpleVtabSpec docsSpec = {
   "CREATE TABLE x(doc_name TEXT NOT NULL PRIMARY KEY, "
-  "doc_text TEXT NOT NULL) WITHOUT ROWID";
+  "doc_text TEXT NOT NULL) WITHOUT ROWID",
+  sizeof(DocsCursor)
+};
 
 static const char *zDocsAgentName = "AGENT.md";
 
@@ -127,13 +129,6 @@ static int docsBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   return SQLITE_OK;
 }
 
-static int docsOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(DocsCursor));
-}
-
-
-
 static int docsAdvance(DocsCursor *c){
   DoltliteSimpleVtab *p = (DoltliteSimpleVtab*)c->base.pVtab;
   int rc;
@@ -243,15 +238,15 @@ static int docsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
 }
 
 static sqlite3_module doltliteDocsModule = {
-  0, 0, doltliteVtabConnectSchema, docsBestIndex, doltliteVtabDisconnect, 0,
-  docsOpen, docsClose, docsFilter, docsNext, docsEof,
+  0, 0, doltliteVtabConnectSpec, docsBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, docsClose, docsFilter, docsNext, docsEof,
   docsColumn, doltliteVtabZeroRowid,
   docsUpdate, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteDocsRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_docs", &doltliteDocsModule,
-                                      (void*)zDocsVtabSchema);
+                                      (void*)&docsSpec);
 }
 
 #endif

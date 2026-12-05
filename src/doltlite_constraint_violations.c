@@ -3,6 +3,7 @@
 
 #include "doltlite_vtab_util.h"
 #include "doltlite_internal.h"
+#include "doltlite_framed.h"
 #include "doltlite_constraint_violations.h"
 #include "vdbeInt.h"
 
@@ -490,48 +491,27 @@ int doltliteClearAllConstraintViolations(sqlite3 *db){
           ? DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE : DOLTLITE_VC_TXN_PLAIN);
 }
 
-typedef struct CvSumVtab CvSumVtab;
-struct CvSumVtab { sqlite3_vtab base; sqlite3 *db; };
 typedef struct CvSumCur CvSumCur;
 struct CvSumCur {
-  sqlite3_vtab_cursor base;
+  DoltliteRowCursor row;
   ConstraintViolationTable *aTables;
-  int nTables;
-  int iRow;
 };
 
-static int cvsConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  CvSumVtab *v;
-  int rc;
-  (void)pAux;(void)argc;(void)argv;(void)pzErr;
-  rc = doltliteVtabConnectSimple(db,
-      "CREATE TABLE x(\"table\" TEXT, num_violations INTEGER)",
-      sizeof(*v), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  v = (CvSumVtab*)*ppVtab;
-  v->db = db;
-  return SQLITE_OK;
-}
-static int cvsOpen(sqlite3_vtab *v, sqlite3_vtab_cursor **pp){
-  (void)v;
-  return doltliteVtabOpenCursor(pp, sizeof(CvSumCur));
-}
 static int cvsClose(sqlite3_vtab_cursor *cur){
   CvSumCur *c = (CvSumCur*)cur;
-  freeViolationTables(c->aTables, c->nTables);
+  freeViolationTables(c->aTables, c->row.nRows);
   sqlite3_free(c);
   return SQLITE_OK;
 }
 static int cvsFilter(sqlite3_vtab_cursor *cur, int n, const char *s, int a, sqlite3_value **v){
   CvSumCur *c = (CvSumCur*)cur;
-  CvSumVtab *vt = (CvSumVtab*)cur->pVtab;
+  DoltliteSimpleVtab *vt = (DoltliteSimpleVtab*)cur->pVtab;
   int rc;
   (void)s;
-  freeViolationTables(c->aTables, c->nTables);
+  freeViolationTables(c->aTables, c->row.nRows);
   c->aTables = 0;
-  c->nTables = 0;
-  c->iRow = 0;
+  c->row.nRows = 0;
+  c->row.iRow = 0;
   if( n==1 && a>=1 ){
     const char *zTable;
     ConstraintViolationTable table;
@@ -549,26 +529,21 @@ static int cvsFilter(sqlite3_vtab_cursor *cur, int n, const char *s, int a, sqli
         return SQLITE_NOMEM;
       }
       c->aTables[0] = table;
-      c->nTables = 1;
+      c->row.nRows = 1;
     }
     return SQLITE_OK;
   }
   return loadAllViolations(vt->db, doltliteGetChunkStore(vt->db),
-                           &c->aTables, &c->nTables);
-}
-static int cvsNext(sqlite3_vtab_cursor *cur){ ((CvSumCur*)cur)->iRow++; return SQLITE_OK; }
-static int cvsEof(sqlite3_vtab_cursor *cur){
-  CvSumCur *c = (CvSumCur*)cur;
-  return c->iRow >= c->nTables;
+                           &c->aTables, &c->row.nRows);
 }
 static int cvsColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   CvSumCur *c = (CvSumCur*)cur;
   switch( col ){
     case 0:
-      sqlite3_result_text(ctx, c->aTables[c->iRow].zName, -1, SQLITE_TRANSIENT);
+      sqlite3_result_text(ctx, c->aTables[c->row.iRow].zName, -1, SQLITE_TRANSIENT);
       break;
     case 1:
-      sqlite3_result_int(ctx, c->aTables[c->iRow].nRows);
+      sqlite3_result_int(ctx, c->aTables[c->row.iRow].nRows);
       break;
   }
   return SQLITE_OK;
@@ -576,7 +551,7 @@ static int cvsColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
 static int cvsRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   CvSumCur *c = (CvSumCur*)cur;
   *r = doltliteFnv1aRowid(doltliteFnv1aStr(DOLTLITE_FNV1A_OFFSET,
-                                         c->aTables[c->iRow].zName));
+                                         c->aTables[c->row.iRow].zName));
   return SQLITE_OK;
 }
 static int cvsBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
@@ -585,18 +560,23 @@ static int cvsBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
   return doltliteBestIndexEq(p, 0);
 }
 
+static const DoltliteSimpleVtabSpec cvSummarySpec = {
+  "CREATE TABLE x(\"table\" TEXT, num_violations INTEGER)",
+  sizeof(CvSumCur)
+};
+
 static sqlite3_module cvSummaryModule = {
-  0, 0, cvsConnect, cvsBestIndex, doltliteVtabDisconnect, 0, cvsOpen, cvsClose,
-  cvsFilter, cvsNext, cvsEof, cvsColumn, cvsRowid,
+  0, 0, doltliteVtabConnectSpec, cvsBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, cvsClose,
+  cvsFilter, doltliteRowCursorNext, doltliteRowCursorEof, cvsColumn, cvsRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 typedef struct CvRowCur CvRowCur;
 struct CvRowCur {
-  sqlite3_vtab_cursor base;
+  DoltliteRowCursor row;
   ConstraintViolationTable table;
   int hasTable;
-  int iRow;
 };
 
 static char *cvrBuildSchema(const DoltliteColInfo *ci){
@@ -624,10 +604,10 @@ static char *cvrBuildSchema(const DoltliteColInfo *ci){
 static int cvrConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectUserTable(db, argc, argv,
-                                      "dolt_constraint_violations_",
-                                      sizeof(DoltliteVtabCommon), cvrBuildSchema,
-                                      ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv,
+                                  "dolt_constraint_violations_",
+                                  sizeof(DoltliteVtabCommon), cvrBuildSchema, 0,
+                                  ppVtab, pzErr);
 }
 
 static int cvrOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **pp){
@@ -652,21 +632,15 @@ static int cvrFilter(sqlite3_vtab_cursor *cur, int n, const char *s, int a, sqli
   (void)n;(void)s;(void)a;(void)vp;
 
   freeViolationTable(&c->table);
-  c->iRow = 0;
+  c->row.iRow = 0;
+  c->row.nRows = 0;
   c->hasTable = 0;
   rc = loadViolationTable(v->db, doltliteGetChunkStore(v->db),
                           v->zTableName, &c->table, &c->hasTable);
+  if( rc==SQLITE_OK && c->hasTable ){
+    c->row.nRows = c->table.nRows;
+  }
   return rc;
-}
-
-static int cvrNext(sqlite3_vtab_cursor *cur){
-  ((CvRowCur*)cur)->iRow++;
-  return SQLITE_OK;
-}
-
-static int cvrEof(sqlite3_vtab_cursor *cur){
-  CvRowCur *c = (CvRowCur*)cur;
-  return !c->hasTable || c->iRow >= c->table.nRows;
 }
 
 static const char *violationTypeName(u8 t){
@@ -726,8 +700,8 @@ static int cvrColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   int nUserCols;
 
   if( !c->hasTable ) return SQLITE_OK;
-  if( c->iRow >= c->table.nRows ) return SQLITE_OK;
-  r = &c->table.aRows[c->iRow];
+  if( c->row.iRow >= c->table.nRows ) return SQLITE_OK;
+  r = &c->table.aRows[c->row.iRow];
 
   nUserCols = v->cols.nCol;
 
@@ -760,8 +734,8 @@ static int cvrColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
 
 static int cvrRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   CvRowCur *c = (CvRowCur*)cur;
-  if( c->hasTable && c->iRow < c->table.nRows ){
-    *r = cvrViolationRowid(&c->table.aRows[c->iRow]);
+  if( c->hasTable && c->row.iRow < c->table.nRows ){
+    *r = cvrViolationRowid(&c->table.aRows[c->row.iRow]);
   }else{
     *r = 0;
   }
@@ -799,8 +773,8 @@ static sqlite3_module cvRowModule = {
   cvrOpen,
   cvrClose,
   cvrFilter,
-  cvrNext,
-  cvrEof,
+  doltliteRowCursorNext,
+  doltliteRowCursorEof,
   cvrColumn,
   cvrRowid,
   cvrUpdate,
@@ -818,7 +792,7 @@ int doltliteRefreshConstraintViolationTables(sqlite3 *db){
 int doltliteConstraintViolationsRegister(sqlite3 *db){
   int rc;
   rc = doltliteCreateShieldedModule(db, "dolt_constraint_violations",
-                             &cvSummaryModule, 0);
+                                    &cvSummaryModule, (void*)&cvSummarySpec);
   if( rc==SQLITE_OK ){
     rc = doltliteRefreshConstraintViolationTables(db);
   }

@@ -521,6 +521,74 @@ struct DoltliteLazyVtab {
   const DoltliteLazyTableSpec *pSpec;
 };
 
+static const char *lazyOnConflictClause(sqlite3 *db){
+  switch( sqlite3_vtab_on_conflict(db) ){
+    case SQLITE_REPLACE: return " OR REPLACE";
+    case SQLITE_IGNORE: return " OR IGNORE";
+    case SQLITE_FAIL: return " OR FAIL";
+    case SQLITE_ROLLBACK: return " OR ROLLBACK";
+    default: return "";
+  }
+}
+
+static int lazyCreateTable(
+  sqlite3_vtab *pBase,
+  sqlite3 *db,
+  const char *zName,
+  const char *zCreate
+){
+  char *zErr = 0;
+  int rc = doltliteVtabRejectStockSqlite(pBase, db);
+  if( rc!=SQLITE_OK ) return rc;
+  if( sqlite3FindTable(db, zName, "main") ) return SQLITE_OK;
+  rc = sqlite3_exec(db, zCreate, 0, 0, &zErr);
+  if( rc!=SQLITE_OK ){
+    doltliteVtabSetErr(pBase, rc, "%s", zErr ? zErr : sqlite3_errstr(rc));
+    sqlite3_free(zErr);
+  }
+  return rc;
+}
+
+static int lazyBestIndexEmpty(
+  sqlite3_vtab *pVtab,
+  sqlite3_index_info *pInfo
+){
+  (void)pVtab;
+  pInfo->estimatedCost = 10.0;
+  pInfo->estimatedRows = 0;
+  return SQLITE_OK;
+}
+
+static int lazyEmptyFilter(
+  sqlite3_vtab_cursor *pCursor,
+  int idxNum,
+  const char *idxStr,
+  int argc,
+  sqlite3_value **argv
+){
+  (void)pCursor; (void)idxNum; (void)idxStr; (void)argc; (void)argv;
+  return SQLITE_OK;
+}
+
+static int lazyEmptyNext(sqlite3_vtab_cursor *pCursor){
+  (void)pCursor;
+  return SQLITE_OK;
+}
+
+static int lazyEofAlways(sqlite3_vtab_cursor *pCursor){
+  (void)pCursor;
+  return 1;
+}
+
+static int lazyEmptyColumn(
+  sqlite3_vtab_cursor *pCursor,
+  sqlite3_context *ctx,
+  int iCol
+){
+  (void)pCursor; (void)ctx; (void)iCol;
+  return SQLITE_OK;
+}
+
 static int lazyExecBoundN(
   sqlite3_vtab *pBase,
   sqlite3 *db,
@@ -554,7 +622,7 @@ int doltliteLazyTableUpdate(
   sqlite3_int64 *pRowid
 ){
   int existed = sqlite3FindTable(db, pSpec->zTable, "main")!=0;
-  int rc = doltliteLazyCreateTable(pBase, db, pSpec->zTable, pSpec->zCreateSql);
+  int rc = lazyCreateTable(pBase, db, pSpec->zTable, pSpec->zCreateSql);
   char *zSql;
   if( rc!=SQLITE_OK ) return rc;
   if( !existed && pSpec->xAfterCreate ){
@@ -563,17 +631,17 @@ int doltliteLazyTableUpdate(
   }
   if( argc==1 ){
     if( !pSpec->zDeleteSql ) return SQLITE_OK;
-    return doltliteVtabExecBound(pBase, db, pSpec->zDeleteSql, argv[0], 0, 0);
+    return lazyExecBoundN(pBase, db, pSpec->zDeleteSql, 1, argv, 0);
   }
   if( sqlite3_value_type(argv[0])!=SQLITE_NULL ){
     if( !pSpec->zUpdateFmt ) return SQLITE_OK;
-    zSql = sqlite3_mprintf(pSpec->zUpdateFmt, doltliteVtabOnConflictClause(db));
+    zSql = sqlite3_mprintf(pSpec->zUpdateFmt, lazyOnConflictClause(db));
     if( !zSql ) return SQLITE_NOMEM;
     rc = lazyExecBoundN(pBase, db, zSql, pSpec->nCol, argv+2, argv[0]);
     sqlite3_free(zSql);
     return rc;
   }
-  zSql = sqlite3_mprintf(pSpec->zInsertFmt, doltliteVtabOnConflictClause(db));
+  zSql = sqlite3_mprintf(pSpec->zInsertFmt, lazyOnConflictClause(db));
   if( !zSql ) return SQLITE_NOMEM;
   rc = lazyExecBoundN(pBase, db, zSql, pSpec->nCol, argv+2, 0);
   sqlite3_free(zSql);
@@ -612,10 +680,10 @@ static int doltliteLazyUpdate(sqlite3_vtab *pBase, int argc,
 }
 
 static sqlite3_module lazyTableModule = {
-  0, 0, doltliteLazyConnect, doltliteVtabBestIndexEmpty,
+  0, 0, doltliteLazyConnect, lazyBestIndexEmpty,
   doltliteVtabDisconnect, 0,
-  doltliteLazyOpen, doltliteVtabClose, doltliteVtabEmptyFilter,
-  doltliteVtabEmptyNext, doltliteVtabEofAlways, doltliteVtabEmptyColumn,
+  doltliteLazyOpen, doltliteVtabClose, lazyEmptyFilter,
+  lazyEmptyNext, lazyEofAlways, lazyEmptyColumn,
   doltliteVtabZeroRowid, doltliteLazyUpdate,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };

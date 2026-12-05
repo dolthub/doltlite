@@ -497,9 +497,9 @@ static int wsLoadNextRow(WorkspaceCursor *c, WorkspaceVtab *pVtab){
 static int wsConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectUserTable(db, argc, argv, "dolt_workspace_",
-                                      sizeof(WorkspaceVtab), wsBuildSchema,
-                                      ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv, "dolt_workspace_",
+                                  sizeof(WorkspaceVtab), wsBuildSchema, 0,
+                                  ppVtab, pzErr);
 }
 
 static int wsDisconnect(sqlite3_vtab *pBase){
