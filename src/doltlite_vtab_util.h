@@ -641,4 +641,12 @@ static SQLITE_INLINE int doltliteVtabArgText(
   return doltliteVtabArgText2(pVtab, pVal, zVtabName, "", pzOut);
 }
 
+int doltliteVtabSetNotFoundError(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db,
+  int rc,
+  const char *zFmt,
+  ...
+);
+
 #endif

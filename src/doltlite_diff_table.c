@@ -193,19 +193,14 @@ static int pairsAppend(DiffTblCursor *pCur,
                        const ProllyHash *pToCatHash,
                        const ProllyHash *pToSchemaHash,
                        u8 toFlags, i64 toDate){
-  DiffPair *aNew, *r;
-  int nNew;
+  DiffPair *r;
   if( (pCur->zFromFilter[0] && strcmp(pCur->zFromFilter,zFromHex)!=0)
    || (pCur->zToFilter[0] && strcmp(pCur->zToFilter,zToHex)!=0) ){
     return SQLITE_OK;
   }
-  if( pCur->nPairs>=pCur->nPairsAlloc ){
-    nNew = pCur->nPairsAlloc ? pCur->nPairsAlloc*2 : 16;
-    aNew = sqlite3_realloc(pCur->aPairs,
-                           nNew*(int)sizeof(DiffPair));
-    if( !aNew ) return SQLITE_NOMEM;
-    pCur->aPairs = aNew;
-    pCur->nPairsAlloc = nNew;
+  if( DOLTLITE_GROW_ARRAY(&pCur->aPairs, &pCur->nPairsAlloc,
+                          pCur->nPairs+1, 16)!=SQLITE_OK ){
+    return SQLITE_NOMEM;
   }
   r = &pCur->aPairs[pCur->nPairs++];
   memset(r, 0, sizeof(*r));
@@ -321,16 +316,9 @@ static int registerCommitParents(
 ){
   int i;
   int nParent = doltliteCommitParentCount(pCommit);
-  int nNeeded = pCur->nWalkStack + nParent;
-  if( nNeeded>pCur->nWalkStackAlloc ){
-    int nNew = pCur->nWalkStackAlloc ? pCur->nWalkStackAlloc*2 : 16;
-    CmTblInfo *aNew;
-    if( nNew<nNeeded ) nNew = nNeeded;
-    aNew = sqlite3_realloc64(pCur->aWalkStack,
-                            (sqlite3_uint64)nNew*sizeof(CmTblInfo));
-    if( !aNew ) return SQLITE_NOMEM;
-    pCur->aWalkStack = aNew;
-    pCur->nWalkStackAlloc = nNew;
+  if( DOLTLITE_GROW_ARRAY(&pCur->aWalkStack, &pCur->nWalkStackAlloc,
+                          pCur->nWalkStack + nParent, 16)!=SQLITE_OK ){
+    return SQLITE_NOMEM;
   }
   for(i=0; i<nParent; i++){
     const ProllyHash *pParent = doltliteCommitParentHash(pCommit, i);
@@ -902,15 +890,31 @@ static int dtOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **pp){
   return doltliteVtabOpenCursor(pp, sizeof(DiffTblCursor));
 }
 
-static int dtClose(sqlite3_vtab_cursor *cur){
-  DiffTblCursor *c = (DiffTblCursor*)cur;
+static void dtCursorReset(DiffTblCursor *c){
   closeDiffIter(c);
   clearAuditRow(&c->row);
   freePairCols(c);
   clearHistoryWalk(c);
   sqlite3_free(c->aPairs);
+  c->aPairs = 0;
+  c->nPairs = 0;
+  c->nPairsAlloc = 0;
   sqlite3_free(c->zSliceFromTable);
   sqlite3_free(c->zSliceToTable);
+  c->zSliceFromTable = 0;
+  c->zSliceToTable = 0;
+  c->iPair = 0;
+  c->pairsDone = 0;
+  c->hasRow = 0;
+  c->tableMissing = 0;
+  c->zFromFilter[0] = 0;
+  c->zToFilter[0] = 0;
+  c->pkEq = 0;
+}
+
+static int dtClose(sqlite3_vtab_cursor *cur){
+  DiffTblCursor *c = (DiffTblCursor*)cur;
+  dtCursorReset(c);
   sqlite3_free(c);
   return SQLITE_OK;
 }
@@ -937,25 +941,7 @@ static int dtFilter(sqlite3_vtab_cursor *cur,
   int rc;
   (void)idxStr;
 
-  closeDiffIter(c);
-  clearAuditRow(&c->row);
-  freePairCols(c);
-  clearHistoryWalk(c);
-  sqlite3_free(c->aPairs);
-  c->aPairs = 0;
-  c->nPairs = 0;
-  sqlite3_free(c->zSliceFromTable);
-  sqlite3_free(c->zSliceToTable);
-  c->zSliceFromTable = 0;
-  c->zSliceToTable = 0;
-  c->nPairsAlloc = 0;
-  c->iPair = 0;
-  c->pairsDone = 0;
-  c->hasRow = 0;
-  c->tableMissing = 0;
-  c->zFromFilter[0] = 0;
-  c->zToFilter[0] = 0;
-  c->pkEq = 0;
+  dtCursorReset(c);
   c->isHistory = (idxNum & (DT_IDX_SLICE|DT_IDX_RANGE_SPEC))==0;
 
   {

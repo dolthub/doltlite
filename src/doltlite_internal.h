@@ -1904,7 +1904,6 @@ int doltliteCheckoutDot(
   sqlite3 *db, sqlite3_context *context, const char *zSourceRef,
   char **pzMissing
 );
-char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok);
 int doltliteCatalogRenameMate(
   sqlite3 *db,
   const struct TableEntry *aBase, int nBase,
@@ -2162,6 +2161,7 @@ int doltliteCheckoutReconcileTableIndexes(
 int doltliteSchemaHasViewOrTrigger(const struct SchemaEntry *aSchema,
                                    int nSchema);
 int doltliteAdvanceSqlToken(const char **pp, int prevLen, int *pType);
+char *doltliteQualifyCreateMain(const char *zSql, int wantTok);
 int doltliteMasterViewTriggerRowsDiffer(sqlite3 *db, const ProllyHash *pOldRoot,
                                         const ProllyHash *pNewRoot, u8 flags,
                                         int *pDiffer);

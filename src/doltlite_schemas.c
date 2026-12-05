@@ -137,28 +137,19 @@ static int schemasFilter(sqlite3_vtab_cursor *pCursor,
   rc = sqlite3_prepare_v2(pVtab->db, zSql, -1, &pStmt, 0);
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ) return rc;
-  if( idxNum & SCHEMAS_IDX_TYPE_EQ ){
-    iArg++;
-    if( iArg>argc ){
-      sqlite3_finalize(pStmt);
-      return SQLITE_OK;
-    }
-    rc = sqlite3_bind_value(pStmt, iArg, argv[iArg-1]);
-    if( rc!=SQLITE_OK ){
-      sqlite3_finalize(pStmt);
-      return rc;
-    }
-  }
-  if( idxNum & SCHEMAS_IDX_NAME_EQ ){
-    iArg++;
-    if( iArg>argc ){
-      sqlite3_finalize(pStmt);
-      return SQLITE_OK;
-    }
-    rc = sqlite3_bind_value(pStmt, iArg, argv[iArg-1]);
-    if( rc!=SQLITE_OK ){
-      sqlite3_finalize(pStmt);
-      return rc;
+  {
+    int nBind = ((idxNum & SCHEMAS_IDX_TYPE_EQ)!=0)
+              + ((idxNum & SCHEMAS_IDX_NAME_EQ)!=0);
+    for(iArg=1; iArg<=nBind; iArg++){
+      if( iArg>argc ){
+        sqlite3_finalize(pStmt);
+        return SQLITE_OK;
+      }
+      rc = sqlite3_bind_value(pStmt, iArg, argv[iArg-1]);
+      if( rc!=SQLITE_OK ){
+        sqlite3_finalize(pStmt);
+        return rc;
+      }
     }
   }
 
@@ -791,6 +782,36 @@ int doltliteAdvanceSqlToken(const char **pp, int prevLen, int *pType){
   return n;
 }
 
+/* Stored index, view, and trigger DDL omits the schema qualifier. Without
+** main., a TEMP table with the same name causes SQLite to bind the object
+** into temp instead of main. */
+char *doltliteQualifyCreateMain(const char *zSql, int wantTok){
+  const char *p = zSql, *q;
+  int tt = 0, n = doltliteAdvanceSqlToken(&p, 0, &tt);
+  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
+  n = doltliteAdvanceSqlToken(&p, n, &tt);
+  if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+  }else if( (wantTok==TK_TRIGGER || wantTok==TK_VIEW) && tt==TK_TEMP ){
+    return sqlite3_mprintf("%s", zSql);
+  }
+  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
+  n = doltliteAdvanceSqlToken(&p, n, &tt);
+  if( tt==TK_IF ){
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
+    n = doltliteAdvanceSqlToken(&p, n, &tt);
+  }
+  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
+  q = p;
+  if( doltliteAdvanceSqlToken(&q, n, &tt)>0 && tt==TK_DOT ){
+    return sqlite3_mprintf("%s", zSql);
+  }
+  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
+}
+
 int doltliteSchemaHasViewOrTrigger(const SchemaEntry *aSchema, int nSchema){
   int i;
   for(i=0; i<nSchema; i++){
@@ -805,7 +826,7 @@ int doltliteSchemaHasViewOrTrigger(const SchemaEntry *aSchema, int nSchema){
 int doltliteDropViewsAndTriggers(sqlite3 *db){
   sqlite3_stmt *pStmt = 0;
   char **azDrop = 0;
-  int nDrop = 0;
+  int nDrop = 0, nAlloc = 0;
   int i, rc;
 
   /* Collect first: dropping while the statement walks the schema would
@@ -818,11 +839,9 @@ int doltliteDropViewsAndTriggers(sqlite3 *db){
     while( (stepRc = sqlite3_step(pStmt))==SQLITE_ROW ){
       const char *zType = (const char*)sqlite3_column_text(pStmt, 0);
       const char *zName = (const char*)sqlite3_column_text(pStmt, 1);
-      char **azNew;
       if( !zType || !zName ) continue;
-      azNew = sqlite3_realloc(azDrop, (nDrop+1)*(int)sizeof(char*));
-      if( !azNew ){ rc = SQLITE_NOMEM; break; }
-      azDrop = azNew;
+      rc = DOLTLITE_GROW_ARRAY(&azDrop, &nAlloc, nDrop+1, 8);
+      if( rc!=SQLITE_OK ) break;
       /* Dropping a view drops its INSTEAD OF triggers with it. */
       azDrop[nDrop] = sqlite3_mprintf("DROP %s IF EXISTS main.\"%w\"",
           strcmp(zType, "view")==0 ? "VIEW" : "TRIGGER", zName);
@@ -838,8 +857,7 @@ int doltliteDropViewsAndTriggers(sqlite3 *db){
   for(i=0; rc==SQLITE_OK && i<nDrop; i++){
     rc = sqlite3_exec(db, azDrop[i], 0, 0, 0);
   }
-  for(i=0; i<nDrop; i++) sqlite3_free(azDrop[i]);
-  sqlite3_free(azDrop);
+  doltliteFreeStringArray(azDrop, nDrop);
   return rc;
 }
 
@@ -860,7 +878,7 @@ int doltliteRestoreViewsAndTriggers(
     char *zMsg = 0;
     if( !zType || !aSourceSchema[i].zSql ) continue;
     if( strcmp(zType, bTrigger ? "trigger" : "view")!=0 ) continue;
-    zCreate = doltliteCheckoutQualifyCreateMain(
+    zCreate = doltliteQualifyCreateMain(
         aSourceSchema[i].zSql, bTrigger ? TK_TRIGGER : TK_VIEW);
     if( !zCreate ){ rc = SQLITE_NOMEM; break; }
     rc = doltliteExecStoredSql(db, zCreate);
@@ -878,50 +896,6 @@ int doltliteRestoreViewsAndTriggers(
     sqlite3ErrorWithMsg(db, rc, "%s", zMsg);
     sqlite3_free(zMsg);
     break;
-  }
-  return rc;
-}
-
-int doltliteLoadLiveTableSql(
-  sqlite3 *db,
-  const char *zName,
-  int *pFound,
-  char **pzSql
-){
-  sqlite3_stmt *pStmt = 0;
-  char *zQry;
-  int rc;
-
-  *pFound = 0;
-  *pzSql = 0;
-  zQry = sqlite3_mprintf(
-      "SELECT sql FROM main.sqlite_master "
-      "WHERE type='table' AND name='%q' COLLATE NOCASE",
-      zName);
-  if( !zQry ) return SQLITE_NOMEM;
-  rc = sqlite3_prepare_v2(db, zQry, -1, &pStmt, 0);
-  sqlite3_free(zQry);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = sqlite3_step(pStmt);
-  if( rc==SQLITE_ROW ){
-    const char *zSql = (const char*)sqlite3_column_text(pStmt, 0);
-    *pzSql = sqlite3_mprintf("%s", zSql ? zSql : "");
-    if( !*pzSql ){
-      sqlite3_finalize(pStmt);
-      return SQLITE_NOMEM;
-    }
-    *pFound = 1;
-    rc = sqlite3_finalize(pStmt);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(*pzSql);
-      *pzSql = 0;
-      *pFound = 0;
-    }
-    return rc;
-  }
-  {
-    int rcFinal = sqlite3_finalize(pStmt);
-    if( rc==SQLITE_DONE ) rc = rcFinal;
   }
   return rc;
 }

@@ -287,13 +287,8 @@ static int htFilter(sqlite3_vtab_cursor *cur,
     if( rc!=SQLITE_OK ) return rc;
     rc = doltliteResolveRef(v->db, zRef, &head);
     if( rc==SQLITE_NOTFOUND ){
-      int csRc;
-      sqlite3_free(cur->pVtab->zErrMsg);
-      cur->pVtab->zErrMsg = 0;
-      csRc = doltliteVtabMapChunkSourceError(cur->pVtab, v->db, rc, SQLITE_OK);
-      if( csRc!=SQLITE_OK ) return csRc;
-      cur->pVtab->zErrMsg = sqlite3_mprintf("ref not found: %s", zRef);
-      return cur->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+      return doltliteVtabSetNotFoundError(
+          cur->pVtab, v->db, rc, "ref not found: %s", zRef);
     }
     if( rc!=SQLITE_OK ){
       return doltliteVtabMapChunkSourceError(cur->pVtab, v->db, rc, rc);

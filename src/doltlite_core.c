@@ -454,6 +454,23 @@ int doltliteRefreshAndConfirmHead(
   return rc;
 }
 
+static int doltliteSqlHasRow(sqlite3 *db, const char *zSql, int *pFound){
+  sqlite3_stmt *pStmt = 0;
+  int rc, finRc;
+  if( pFound ) *pFound = 0;
+  rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = sqlite3_step(pStmt);
+  if( rc==SQLITE_ROW ){
+    if( pFound ) *pFound = 1;
+    rc = SQLITE_OK;
+  }else if( rc==SQLITE_DONE ){
+    rc = SQLITE_OK;
+  }
+  finRc = sqlite3_finalize(pStmt);
+  return rc==SQLITE_OK ? finRc : rc;
+}
+
 int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
   ProllyHash headCatHash, stagedHash, workingCatHash;
   u8 *wCatData = 0; int nWCat = 0;
@@ -465,10 +482,7 @@ int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
   rc = doltliteGetHeadCatalogHash(db, &headCatHash);
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashIsEmpty(&headCatHash) ){
-    sqlite3_stmt *pStmt = 0;
     const char *zSql;
-    int stepRc;
-    int finalizeRc;
     doltliteGetSessionStaged(db, &stagedHash);
     if( !prollyHashIsEmpty(&stagedHash) ){
       *pDirty = 1;
@@ -484,19 +498,7 @@ int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
         "WHERE type IN ('table','view','trigger') "
         "AND substr(lower(name),1,7)!='sqlite_' "
         "LIMIT 1";
-    rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
-    if( rc!=SQLITE_OK ) return rc;
-    stepRc = sqlite3_step(pStmt);
-    if( stepRc==SQLITE_ROW ){
-      *pDirty = 1;
-      rc = SQLITE_OK;
-    }else if( stepRc==SQLITE_DONE ){
-      rc = SQLITE_OK;
-    }else{
-      rc = stepRc;
-    }
-    finalizeRc = sqlite3_finalize(pStmt);
-    return rc==SQLITE_OK ? finalizeRc : rc;
+    return doltliteSqlHasRow(db, zSql, pDirty);
   }
 
   doltliteGetSessionStaged(db, &stagedHash);
@@ -604,18 +606,22 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
   return rc;
 }
 
-int doltliteLoadLiveSchemaSql(
+static int loadLiveSchemaSql(
   sqlite3 *db,
   const char *zType,
   const char *zDb,
   const char *zName,
   const char *zTblName,
+  int bNullAsEmpty,
+  int *pFound,
   char **pzSql
 ){
   sqlite3_stmt *pStmt = 0;
   char *zQuery = 0;
   int rc;
+  int rcFinal;
 
+  if( pFound ) *pFound = 0;
   *pzSql = 0;
   if( !db || !zType || !zName ) return SQLITE_OK;
 
@@ -641,19 +647,46 @@ int doltliteLoadLiveSchemaSql(
   rc = sqlite3_step(pStmt);
   if( rc==SQLITE_ROW ){
     const char *zSql = (const char*)sqlite3_column_text(pStmt, 0);
-    if( zSql ){
-      *pzSql = sqlite3_mprintf("%s", zSql);
+    if( zSql || bNullAsEmpty ){
+      *pzSql = sqlite3_mprintf("%s", zSql ? zSql : "");
       if( !*pzSql ){
         sqlite3_finalize(pStmt);
         return SQLITE_NOMEM;
       }
     }
+    if( pFound ) *pFound = 1;
     rc = SQLITE_OK;
   }else if( rc==SQLITE_DONE ){
     rc = SQLITE_OK;
   }
-  sqlite3_finalize(pStmt);
+  rcFinal = sqlite3_finalize(pStmt);
+  if( rc==SQLITE_OK && rcFinal!=SQLITE_OK ){
+    rc = rcFinal;
+    sqlite3_free(*pzSql);
+    *pzSql = 0;
+    if( pFound ) *pFound = 0;
+  }
   return rc;
+}
+
+int doltliteLoadLiveSchemaSql(
+  sqlite3 *db,
+  const char *zType,
+  const char *zDb,
+  const char *zName,
+  const char *zTblName,
+  char **pzSql
+){
+  return loadLiveSchemaSql(db, zType, zDb, zName, zTblName, 0, 0, pzSql);
+}
+
+int doltliteLoadLiveTableSql(
+  sqlite3 *db,
+  const char *zName,
+  int *pFound,
+  char **pzSql
+){
+  return loadLiveSchemaSql(db, "table", "main", zName, 0, 1, pFound, pzSql);
 }
 
 int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs){
@@ -680,6 +713,34 @@ int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs){
   }
   sqlite3_free(aLands);
   return rc;
+}
+
+static int sessionBranchMoved(
+  sqlite3 *db,
+  ChunkStore *cs,
+  int bReadDisk,
+  int *pbMoved
+){
+  const char *zBranch = doltliteGetSessionBranch(db);
+  ProllyHash head, tip;
+  int found = 0;
+  int rc = SQLITE_OK;
+
+  *pbMoved = 0;
+  memset(&head, 0, sizeof(head));
+  memset(&tip, 0, sizeof(tip));
+  if( bReadDisk ){
+    rc = chunkStoreReadDiskBranchTip(cs, zBranch, &tip, &found);
+    if( rc!=SQLITE_OK ) return rc;
+  }else if( chunkStoreFindBranch(cs, zBranch, &tip)==SQLITE_OK ){
+    found = 1;
+  }
+  doltliteGetSessionHead(db, &head);
+  if( (found && prollyHashCompare(&tip, &head)!=0)
+   || chunkStoreWorkingSetMovedFromBasis(cs, zBranch) ){
+    *pbMoved = 1;
+  }
+  return SQLITE_OK;
 }
 
 /* Lock, force-refresh, snapshot refs, check expected tips, run xMutate,
@@ -726,13 +787,8 @@ static int mutateRefsLockAndRun(
   {
     /* The refresh consumed the store-changed signal; a peer that moved this
     ** session's branch would otherwise leave its head stale for good. */
-    ProllyHash head, tip;
-    int found = 0;
-    doltliteGetSessionHead(db, &head);
-    if( chunkStoreReadDiskBranchTip(cs, doltliteGetSessionBranch(db),
-                                    &tip, &found)!=SQLITE_OK
-     || (found && prollyHashCompare(&tip, &head)!=0)
-     || chunkStoreWorkingSetMovedFromBasis(cs, doltliteGetSessionBranch(db)) ){
+    int moved = 0;
+    if( sessionBranchMoved(db, cs, 1, &moved)!=SQLITE_OK || moved ){
       doltliteInvalidateSessionWorkingState(db);
     }
   }
@@ -834,8 +890,7 @@ int doltliteMutateRefsExpected(
 ** before the wait; inside a transaction the snapshot's head stands. */
 int doltliteSyncSessionToBranchTip(sqlite3 *db){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyHash head, tip;
-  int found = 0;
+  int moved = 0;
   int rc;
   if( !cs || !db->autoCommit || doltliteIsDetached(db)
    || sqlite3_txn_state(db, "main")!=SQLITE_TXN_NONE ){
@@ -844,14 +899,8 @@ int doltliteSyncSessionToBranchTip(sqlite3 *db){
   rc = doltliteLockAndRefreshBusy(db, cs);
   if( rc!=SQLITE_OK ) return rc;
   rc = chunkStoreForceRefresh(cs);
-  if( rc==SQLITE_OK ){
-    rc = chunkStoreReadDiskBranchTip(cs, doltliteGetSessionBranch(db),
-                                     &tip, &found);
-  }
-  doltliteGetSessionHead(db, &head);
-  if( rc==SQLITE_OK
-   && ((found && prollyHashCompare(&tip, &head)!=0)
-       || chunkStoreWorkingSetMovedFromBasis(cs, doltliteGetSessionBranch(db))) ){
+  if( rc==SQLITE_OK ) rc = sessionBranchMoved(db, cs, 1, &moved);
+  if( rc==SQLITE_OK && moved ){
     doltliteInvalidateSessionWorkingState(db);
     rc = doltliteReloadSessionWorkingState(db);
   }
@@ -864,22 +913,13 @@ int doltliteSyncSessionToBranchTip(sqlite3 *db){
 ** reloads when the marker says this session missed that tip. */
 void doltliteNoteSessionMissedDiskTip(sqlite3 *db){
   ChunkStore *cs;
-  ProllyHash head;
-  ProllyHash tip;
-  const char *zBranch;
-  int found;
+  int moved = 0;
 
   if( !db || doltliteIsDetached(db) ) return;
   cs = doltliteGetChunkStore(db);
   if( !cs ) return;
-  zBranch = doltliteGetSessionBranch(db);
-  memset(&head, 0, sizeof(head));
-  memset(&tip, 0, sizeof(tip));
-  found = 0;
-  if( chunkStoreFindBranch(cs, zBranch, &tip)==SQLITE_OK ) found = 1;
-  doltliteGetSessionHead(db, &head);
-  if( (found && prollyHashCompare(&tip, &head)!=0)
-   || chunkStoreWorkingSetMovedFromBasis(cs, zBranch) ){
+  (void)sessionBranchMoved(db, cs, 0, &moved);
+  if( moved ){
     doltliteInvalidateSessionWorkingState(db);
   }
 }
@@ -1011,32 +1051,14 @@ int doltliteSerializeDb(sqlite3 *db, Btree *pBt,
 }
 
 void freeSchemaMergeActions(SchemaMergeAction *a, int n){
-  int i, j;
+  int i;
   for(i=0; i<n; i++){
-    for(j=0; j<a[i].nAddColumns; j++){
-      sqlite3_free(a[i].azAddColumns[j]);
-    }
-    sqlite3_free(a[i].azAddColumns);
-    for(j=0; j<a[i].nDropColumns; j++){
-      sqlite3_free(a[i].azDropColumns[j]);
-    }
-    sqlite3_free(a[i].azDropColumns);
-    for(j=0; j<a[i].nRenameColumns; j++){
-      sqlite3_free(a[i].azRenameColumns[j]);
-    }
-    sqlite3_free(a[i].azRenameColumns);
-    for(j=0; j<a[i].nClauses; j++){
-      sqlite3_free(a[i].azClauses[j]);
-    }
-    sqlite3_free(a[i].azClauses);
-    for(j=0; j<a[i].nKeepText; j++){
-      sqlite3_free(a[i].azKeepText[j]);
-    }
-    sqlite3_free(a[i].azKeepText);
-    for(j=0; j<a[i].nCreateIndexes; j++){
-      sqlite3_free(a[i].azCreateIndexes[j]);
-    }
-    sqlite3_free(a[i].azCreateIndexes);
+    doltliteFreeStringArray(a[i].azAddColumns, a[i].nAddColumns);
+    doltliteFreeStringArray(a[i].azDropColumns, a[i].nDropColumns);
+    doltliteFreeStringArray(a[i].azRenameColumns, a[i].nRenameColumns);
+    doltliteFreeStringArray(a[i].azClauses, a[i].nClauses);
+    doltliteFreeStringArray(a[i].azKeepText, a[i].nKeepText);
+    doltliteFreeStringArray(a[i].azCreateIndexes, a[i].nCreateIndexes);
     sqlite3_free(a[i].zRenameTable);
     sqlite3_free(a[i].zTableName);
   }
@@ -1190,6 +1212,27 @@ int doltliteCreateSeedCommit(sqlite3 *db, ChunkStore *cs, ProllyHash *pHash){
       zMessage,0,0,0,0,0,0,pHash);
 }
 
+static int storeNeedsSeed(
+  ChunkStore *cs,
+  const char *zBranch,
+  int *pnBranches,
+  int *pbNeedsSeed
+){
+  ProllyHash tip;
+  int nBranches = refsTableBranchCount(&cs->refs);
+  *pbNeedsSeed = 0;
+  if( pnBranches ) *pnBranches = nBranches;
+  if( nBranches>1 ) return SQLITE_OK;
+  if( nBranches>0 ){
+    int rc = chunkStoreFindBranch(cs, zBranch, &tip);
+    if( rc!=SQLITE_OK || !prollyHashIsEmpty(&tip) ){
+      return rc==SQLITE_NOTFOUND ? SQLITE_OK : rc;
+    }
+  }
+  *pbNeedsSeed = 1;
+  return SQLITE_OK;
+}
+
 int doltliteSeedStoreIfNeeded(
   sqlite3 *db,
   ChunkStore *cs,
@@ -1197,34 +1240,21 @@ int doltliteSeedStoreIfNeeded(
   ProllyHash *pSeedHash,
   int *pSeeded
 ){
-  ProllyHash tip;
-  int nBranches;
+  int nBranches = 0;
+  int needsSeed = 0;
   int rc;
 
   *pSeeded = 0;
   if( cs->readOnly ) return SQLITE_OK;
-  nBranches = refsTableBranchCount(&cs->refs);
-  if( nBranches>1 ) return SQLITE_OK;
-  if( nBranches>0 ){
-    rc = chunkStoreFindBranch(cs, zBranch, &tip);
-    if( rc!=SQLITE_OK || !prollyHashIsEmpty(&tip) ){
-      return rc==SQLITE_NOTFOUND ? SQLITE_OK : rc;
-    }
-  }
+  rc = storeNeedsSeed(cs, zBranch, &nBranches, &needsSeed);
+  if( rc!=SQLITE_OK || !needsSeed ) return rc;
   rc = chunkStoreLockAndRefresh(cs);
   if( rc!=SQLITE_OK ) return rc;
 
-  nBranches = refsTableBranchCount(&cs->refs);
-  if( nBranches>1 ){
+  rc = storeNeedsSeed(cs, zBranch, &nBranches, &needsSeed);
+  if( rc!=SQLITE_OK || !needsSeed ){
     chunkStoreUnlock(cs);
-    return SQLITE_OK;
-  }
-  if( nBranches>0 ){
-    rc = chunkStoreFindBranch(cs, zBranch, &tip);
-    if( rc!=SQLITE_OK || !prollyHashIsEmpty(&tip) ){
-      chunkStoreUnlock(cs);
-      return rc==SQLITE_NOTFOUND ? SQLITE_OK : rc;
-    }
+    return rc;
   }
 
   rc = doltliteCreateSeedCommit(db,cs,pSeedHash);
@@ -1527,6 +1557,32 @@ int doltliteIndexHasNonBinaryCollation(const Index *pIdx){
   return 0;
 }
 
+static int doltliteTableHasRowConstraints(
+  Table *pTab,
+  int bIncludeFk,
+  int bIncludePkCollation
+){
+  Index *pIdx;
+  int i;
+  if( !pTab ) return 0;
+  if( (bIncludeFk && pTab->u.tab.pFKey)
+   || pTab->pCheck
+   || (pTab->tabFlags & TF_Strict)!=0 ){
+    return 1;
+  }
+  for(i=0; i<pTab->nCol; i++){
+    if( pTab->aCol[i].notNull ) return 1;
+  }
+  for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+    if( IsUniqueIndex(pIdx)
+     && (HasRowid(pTab) || !IsPrimaryKeyIndex(pIdx)
+      || (bIncludePkCollation && doltliteIndexHasNonBinaryCollation(pIdx))) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int schemaNeedsConstraintDetection(sqlite3 *db, int *pNeeds){
   HashElem *e;
   *pNeeds = 0;
@@ -1543,31 +1599,65 @@ static int schemaNeedsConstraintDetection(sqlite3 *db, int *pNeeds){
   if( !db->aDb[0].pSchema ) return SQLITE_OK;
   for(e=sqliteHashFirst(&db->aDb[0].pSchema->tblHash); e; e=sqliteHashNext(e)){
     Table *p = (Table*)sqliteHashData(e);
-    Index *pIdx;
-    int i;
     if( !IsOrdinaryTable(p) ) continue;
     if( sqlite3_strnicmp(p->zName, "sqlite_", 7)==0
      || sqlite3_strnicmp(p->zName, "dolt_", 5)==0 ) continue;
-    if( p->u.tab.pFKey || p->pCheck || (p->tabFlags & TF_Strict)!=0 ){
+    if( doltliteTableHasRowConstraints(p, 1, 1) ){
       *pNeeds = 1;
       return SQLITE_OK;
     }
-    for(i=0; i<p->nCol; i++){
-      if( p->aCol[i].notNull ){
-        *pNeeds = 1;
-        return SQLITE_OK;
-      }
-    }
-    for(pIdx=p->pIndex; pIdx; pIdx=pIdx->pNext){
-      if( IsUniqueIndex(pIdx)
-       && (HasRowid(p) || !IsPrimaryKeyIndex(pIdx)
-        || doltliteIndexHasNonBinaryCollation(pIdx)) ){
-        *pNeeds = 1;
-        return SQLITE_OK;
-      }
-    }
   }
   return SQLITE_OK;
+}
+
+static int doltliteDetectRowConstraintViolationsBatch(
+  sqlite3 *db,
+  const ProllyHash *pAncCatHash,
+  const char **azTables,
+  int nTables,
+  int bIncludeFk,
+  int bPersist,
+  int bAllowMissingParent,
+  int *pnViolations,
+  char **pzErr
+){
+  int nFk = 0, nUnique = 0, nCheck = 0, nNotNull = 0, nStrict = 0;
+  /* A caller that already opened a batch (dolt_verify_constraints, which
+  ** drops the tables it re-scans into it first) commits or discards it
+  ** itself, so the clear and the new findings land in one write. */
+  int bOwnBatch = !doltliteConstraintViolationBatchActive(db);
+  int rc = bOwnBatch ? doltliteConstraintViolationBatchBegin(db) : SQLITE_OK;
+
+  if( rc==SQLITE_OK && bIncludeFk ){
+    rc = doltliteDetectMergeFkViolations(db, pAncCatHash, pzErr, &nFk,
+                                         azTables, nTables,
+                                         bAllowMissingParent);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeUniqueViolations(db, pAncCatHash, pzErr, &nUnique,
+                                             azTables, nTables);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeCheckViolations(db, pAncCatHash, pzErr, &nCheck,
+                                            azTables, nTables);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeNotNullViolations(db, pAncCatHash, pzErr, &nNotNull,
+                                              azTables, nTables);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDetectMergeStrictViolations(db, pAncCatHash, pzErr, &nStrict,
+                                             azTables, nTables);
+  }
+  if( bOwnBatch ){
+    int erc = doltliteConstraintViolationBatchEnd(
+        db, rc==SQLITE_OK && bPersist);
+    if( rc==SQLITE_OK ) rc = erc;
+  }
+  if( rc==SQLITE_OK && pnViolations ){
+    *pnViolations = nFk + nUnique + nCheck + nNotNull + nStrict;
+  }
+  return rc;
 }
 
 int doltliteDetectConstraintViolationsFiltered(
@@ -1580,20 +1670,13 @@ int doltliteDetectConstraintViolationsFiltered(
   int *pnViolations,
   char **pzErr
 ){
-  int nViolations = 0;
-  int nUnique = 0;
-  int nCheck = 0;
-  int nNotNull = 0;
-  int nStrict = 0;
   char *zDetectErrMsg = 0;
   int rc;
-  sqlite3_stmt *pStmt = 0;
   int needsDetection = 0;
-  int bOwnBatch = 1;
 
   if( pzErr ) *pzErr = 0;
 
-  rc = sqlite3_prepare_v2(db,
+  rc = doltliteSqlHasRow(db,
       "SELECT 1 "
       "FROM main.sqlite_master "
       "WHERE (type='table' AND substr(lower(name),1,7)!='sqlite_' "
@@ -1607,19 +1690,7 @@ int doltliteDetectConstraintViolationsFiltered(
       "   OR (type='index' AND sql IS NOT NULL "
       "       AND instr(upper(sql), 'CREATE UNIQUE INDEX')>0) "
       "LIMIT 1",
-      -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = sqlite3_step(pStmt);
-  if( rc==SQLITE_ROW ){
-    needsDetection = 1;
-    rc = SQLITE_OK;
-  }else if( rc==SQLITE_DONE ){
-    rc = SQLITE_OK;
-  }
-  {
-    int finalizeRc = sqlite3_finalize(pStmt);
-    if( rc==SQLITE_OK ) rc = finalizeRc;
-  }
+      &needsDetection);
   if( rc!=SQLITE_OK ) return rc;
   if( !needsDetection ){
     rc = schemaNeedsConstraintDetection(db, &needsDetection);
@@ -1630,53 +1701,15 @@ int doltliteDetectConstraintViolationsFiltered(
     return SQLITE_OK;
   }
 
-  /* A caller that already opened a batch (dolt_verify_constraints, which
-  ** drops the tables it re-scans into it first) commits or discards it
-  ** itself, so the clear and the new findings land in one write. */
-  bOwnBatch = !doltliteConstraintViolationBatchActive(db);
-  rc = bOwnBatch ? doltliteConstraintViolationBatchBegin(db) : SQLITE_OK;
-  if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeFkViolations(db, pAncCatHash,
-                                         &zDetectErrMsg, &nViolations,
-                                         azTables, nTables,
-                                         bAllowMissingParent);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeUniqueViolations(db, pAncCatHash,
-                                             &zDetectErrMsg, &nUnique,
-                                             azTables, nTables);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeCheckViolations(db, pAncCatHash,
-                                            &zDetectErrMsg, &nCheck,
-                                            azTables, nTables);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeNotNullViolations(db, pAncCatHash,
-                                             &zDetectErrMsg, &nNotNull,
-                                             azTables, nTables);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeStrictViolations(db, pAncCatHash,
-                                            &zDetectErrMsg, &nStrict,
-                                            azTables, nTables);
-  }
-  if( bOwnBatch ){
-    int erc = doltliteConstraintViolationBatchEnd(
-        db, rc==SQLITE_OK && bPersist);
-    if( rc==SQLITE_OK ) rc = erc;
-  }
+  rc = doltliteDetectRowConstraintViolationsBatch(
+      db, pAncCatHash, azTables, nTables, 1, bPersist, bAllowMissingParent,
+      pnViolations, &zDetectErrMsg);
   if( pzErr ){
     *pzErr = zDetectErrMsg;
   }else{
     sqlite3_free(zDetectErrMsg);
   }
-  if( rc!=SQLITE_OK ) return rc;
-
-  if( pnViolations ){
-    *pnViolations = nViolations + nUnique + nCheck + nNotNull + nStrict;
-  }
-  return SQLITE_OK;
+  return rc;
 }
 
 int doltliteSavepointIsTopLevelTxn(sqlite3 *db){
@@ -1856,6 +1889,25 @@ int doltlitePrimeSchemaCache(sqlite3 *db){
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   sqlite3_finalize(pStmt);
   return rc;
+}
+
+int doltliteVtabSetNotFoundError(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db,
+  int rc,
+  const char *zFmt,
+  ...
+){
+  int csRc;
+  va_list ap;
+  sqlite3_free(pVtab->zErrMsg);
+  pVtab->zErrMsg = 0;
+  csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
+  if( csRc!=SQLITE_OK ) return csRc;
+  va_start(ap, zFmt);
+  pVtab->zErrMsg = sqlite3_vmprintf(zFmt, ap);
+  va_end(ap);
+  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
 }
 
 #endif

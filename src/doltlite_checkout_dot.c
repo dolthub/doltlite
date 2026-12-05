@@ -366,36 +366,6 @@ static int keepTableDependents(
   return SQLITE_OK;
 }
 
-/* Stored index, view, and trigger DDL omits the schema qualifier. Without
-** main., a TEMP table with the same name causes SQLite to bind the object
-** into temp instead of main. */
-char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok){
-  const char *p = zSql, *q;
-  int tt = 0, n = doltliteAdvanceSqlToken(&p, 0, &tt);
-  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
-  n = doltliteAdvanceSqlToken(&p, n, &tt);
-  if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-  }else if( (wantTok==TK_TRIGGER || wantTok==TK_VIEW) && tt==TK_TEMP ){
-    return sqlite3_mprintf("%s", zSql);
-  }
-  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
-  n = doltliteAdvanceSqlToken(&p, n, &tt);
-  if( tt==TK_IF ){
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-  }
-  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
-  q = p;
-  if( doltliteAdvanceSqlToken(&q, n, &tt)>0 && tt==TK_DOT ){
-    return sqlite3_mprintf("%s", zSql);
-  }
-  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
-}
-
 static int restoreTableDependents(
   sqlite3 *db,
   const char *zName,
@@ -405,7 +375,7 @@ static int restoreTableDependents(
   int i;
   int rc = SQLITE_OK;
   for(i=0; rc==SQLITE_OK && i<p->nTrigger; i++){
-    char *zCreate = doltliteCheckoutQualifyCreateMain(
+    char *zCreate = doltliteQualifyCreateMain(
         p->azTrigger[i], TK_TRIGGER);
     if( !zCreate ) return SQLITE_NOMEM;
     rc = doltliteExecStoredSql(db, zCreate);
@@ -739,7 +709,7 @@ int doltliteCheckoutReconcileTableIndexes(
                                     &exists);
     if( rc!=SQLITE_OK ) return rc;
     if( !exists ){
-      char *zCreate = doltliteCheckoutQualifyCreateMain(
+      char *zCreate = doltliteQualifyCreateMain(
           aSourceSchema[j].zSql, TK_INDEX);
       if( !zCreate ) return SQLITE_NOMEM;
       rc = doltliteExecStoredSql(db, zCreate);
