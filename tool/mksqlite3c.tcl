@@ -283,7 +283,7 @@ if {$doltlite} {
     doltlite_constraint_violations.h doltlite_framed.h doltlite_ignore.h doltlite_internal.h
     doltlite_branch_int.h doltlite_merge_int.h doltlite_merge_constraints_int.h
     doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h
-    doltlite_record.h doltlite_remote.h doltlite_vtab_util.h
+    doltlite_record.h doltlite_remote.h doltlite_remote_int.h doltlite_vtab_util.h
     doltlite_creds.h doltlite_mbedtls_config.h doltlite_net.h doltlite_tls.h
   } {
     set available_hdr($hdr) 1
@@ -1027,11 +1027,11 @@ proc emit_doltlite_engine_block {} {
     doltlite_engine_stats.c
     doltlite_tests.c
     doltlite_hashof.c doltlite_constraint_violations.c doltlite_verify_constraints.c doltlite_merge_constraints.c doltlite_merge_constraints_unique.c doltlite_merge_constraints_check.c doltlite_merge_constraints_fk.c
-    doltlite_dbpage.c doltlite_remote.c doltlite_remote_sql.c
+    doltlite_dbpage.c doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c
     doltlite_http_remote.c
   }
   set doltlite_remote_sources {
-    doltlite_remote.c doltlite_remote_sql.c doltlite_http_remote.c
+    doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c doltlite_http_remote.c
   }
   foreach f $doltlite_emitted {
     if {$f in {doltlite_creds.c doltlite_tls.c}} continue
