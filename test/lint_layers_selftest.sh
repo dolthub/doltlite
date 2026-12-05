@@ -106,6 +106,7 @@ prolly_btree_cursor_payload.c:1200
 doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
 doltlite_merge_constraints_unique.c:1250
+doltlite_patch_schema.c:1150
 "
 
 for entry in $GUARDED; do
@@ -130,7 +131,7 @@ prolly_mutate.c:1900
 chunk_store.c:3000
 chunk_wal.c:1800
 doltlite_rebase.c:4050
-doltlite_patch.c:2800
+doltlite_patch.c:1700
 doltlite_core.c:2000
 doltlite_status.c:2200
 "
