@@ -1004,7 +1004,8 @@ proc emit_doltlite_engine_block {} {
     prolly_cursor.c prolly_mutmap.c prolly_chunker.c prolly_mutate.c prolly_check.c
     prolly_diff.c prolly_three_way_diff.c prolly_three_way_merge.c
     prolly_btree.c prolly_btree_open.c prolly_btree_check.c
-    prolly_btree_catalog.c prolly_btree_cursor.c
+    prolly_btree_catalog.c prolly_btree_catalog_serialize.c
+    prolly_btree_catalog_stage.c prolly_btree_cursor.c
     prolly_btree_cursor_seek.c
     prolly_btree_cursor_payload.c
     prolly_btree_cursor_count.c
