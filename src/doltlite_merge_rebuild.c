@@ -11,6 +11,40 @@
 ** Rows with nothing to show, or no shared rows, leave it a rename.
 ** aGuess[i] names the ancestor column for side column i, or is NULL to
 ** take every same-slot candidate; aLost[i], when given, flags each one. */
+typedef struct RenamedLostCtx RenamedLostCtx;
+struct RenamedLostCtx {
+  const DoltliteColInfo *pAncCi;
+  const DoltliteColInfo *pSideCi;
+  const int *aFrom;
+  u8 *aSeen;
+  int nSide;
+  int nOpen;
+};
+
+static int renamedLostRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  RenamedLostCtx *p = (RenamedLostCtx*)pCtx;
+  int i;
+  for(i=0; i<p->nSide; i++){
+    int a, b;
+    if( p->aFrom[i]<0 || p->aSeen[i]==1 ) continue;
+    a = mergeReaderRecordSlot(p->pAncCi, p->aFrom[i]);
+    b = mergeReaderRecordSlot(p->pSideCi, i);
+    if( a<0 || b<0 || a>=pAncInfo->nField || pAncInfo->aType[a]==0 ) continue;
+    if( mergeStoredFieldsEqual(pAncVal, nAncVal, pAncInfo, a,
+                               pSideVal, nSideVal, pSideInfo, b) ){
+      p->aSeen[i] = 1;
+      p->nOpen--;
+    }else{
+      p->aSeen[i] = 2;
+    }
+  }
+  return p->nOpen>0 ? SQLITE_OK : SQLITE_DONE;
+}
+
 int mergeRenamedValuesLost(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -21,17 +55,13 @@ int mergeRenamedValuesLost(
 ){
   ParsedColumn *aAnc = 0, *aSide = 0;
   DoltliteColInfo ancCi, sideCi;
-  DoltliteRecordInfo ancInfo, sideInfo;
-  ProllyCursor ancCur, sideCur;
   int *aFrom = 0;
   u8 *aSeen = 0;
-  int nAnc = 0, nSide = 0, nOpen = 0, i, res, rc;
+  int nAnc = 0, nSide = 0, nOpen = 0, i, rc;
 
   *pbLost = 0;
   memset(&ancCi, 0, sizeof(ancCi));
   memset(&sideCi, 0, sizeof(sideCi));
-  doltliteRecordInfoInit(&ancInfo);
-  doltliteRecordInfoInit(&sideInfo);
   if( !pAncRoot || !pSideRoot || prollyHashIsEmpty(pAncRoot)
    || prollyHashIsEmpty(pSideRoot)
    || ((ancFlags ^ sideFlags) & PROLLY_NODE_INTKEY)!=0 ){
@@ -61,58 +91,21 @@ int mergeRenamedValuesLost(
   if( rc==SQLITE_OK ) rc = mergeLoadReaderColumns(zSideSql, zTable, &sideCi);
   if( rc!=SQLITE_OK || ancCi.nCol!=nAnc || sideCi.nCol!=nSide ) goto done;
   {
-    ChunkStore *cs = doltliteGetChunkStore(db);
-    ProllyCache *cache = doltliteGetCache(db);
-    prollyCursorInit(&ancCur, cs, cache, pAncRoot, ancFlags);
-    prollyCursorInit(&sideCur, cs, cache, pSideRoot, sideFlags);
-    rc = prollyCursorFirst(&ancCur, &res);
-    while( rc==SQLITE_OK && !res && nOpen>0 && prollyCursorIsValid(&ancCur) ){
-      const u8 *pAncVal, *pSideVal, *pKey;
-      int nAncVal, nSideVal, nKey, sideRes;
-      if( ancFlags & PROLLY_NODE_INTKEY ){
-        rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-      }else{
-        prollyCursorKey(&ancCur, &pKey, &nKey);
-        rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-      }
-      if( rc!=SQLITE_OK ) break;
-      if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-        prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-        prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-        doltliteRecordInfoClear(&ancInfo);
-        doltliteRecordInfoClear(&sideInfo);
-        if( nAncVal>0 ) rc = doltliteParseRecordStrict(pAncVal, nAncVal, &ancInfo);
-        if( rc==SQLITE_OK && nSideVal>0 ){
-          rc = doltliteParseRecordStrict(pSideVal, nSideVal, &sideInfo);
-        }
-        if( rc!=SQLITE_OK ) break;
-        for(i=0; i<nSide; i++){
-          int a, b;
-          if( aFrom[i]<0 || aSeen[i]==1 ) continue;
-          a = mergeReaderRecordSlot(&ancCi, aFrom[i]);
-          b = mergeReaderRecordSlot(&sideCi, i);
-          if( a<0 || b<0 || a>=ancInfo.nField || ancInfo.aType[a]==0 ) continue;
-          if( mergeStoredFieldsEqual(pAncVal, nAncVal, &ancInfo, a,
-                                     pSideVal, nSideVal, &sideInfo, b) ){
-            aSeen[i] = 1;
-            nOpen--;
-          }else{
-            aSeen[i] = 2;
-          }
-        }
-      }
-      rc = prollyCursorNext(&ancCur);
-    }
-    prollyCursorClose(&ancCur);
-    prollyCursorClose(&sideCur);
+    RenamedLostCtx ctx;
+    ctx.pAncCi = &ancCi;
+    ctx.pSideCi = &sideCi;
+    ctx.aFrom = aFrom;
+    ctx.aSeen = aSeen;
+    ctx.nSide = nSide;
+    ctx.nOpen = nOpen;
+    rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                             MERGE_WALK_PARSE_STRICT, renamedLostRowCb, &ctx);
   }
   for(i=0; rc==SQLITE_OK && i<nSide; i++){
     if( aLost ) aLost[i] = aSeen[i]==2;
     if( aSeen[i]==2 ) *pbLost = 1;
   }
 done:
-  doltliteRecordInfoClear(&ancInfo);
-  doltliteRecordInfoClear(&sideInfo);
   doltliteFreeColInfo(&ancCi);
   doltliteFreeColInfo(&sideCi);
   freeColumns(aAnc, nAnc);
@@ -992,41 +985,6 @@ int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown){
   return rc;
 }
 
-static int serialValueFromSqliteValue(
-  sqlite3_value *pVal,
-  u8 aff,
-  DoltliteSerialValue *m,
-  u8 **ppOwned
-){
-  int eType;
-  sqlite3ValueApplyAffinity(pVal, aff, SQLITE_UTF8);
-  eType = sqlite3_value_type(pVal);
-  memset(m, 0, sizeof(*m));
-  m->eType = eType;
-  if( eType==SQLITE_INTEGER ){
-    m->i = sqlite3_value_int64(pVal);
-  }else if( eType==SQLITE_FLOAT ){
-    m->r = sqlite3_value_double(pVal);
-  }else if( eType==SQLITE_TEXT || eType==SQLITE_BLOB ){
-    const void *p = 0;
-    int n = 0;
-    u8 *pCopy = 0;
-    int rc = doltliteValueTextOrBlob(pVal, eType, &p, &n);
-    if( rc!=SQLITE_OK ) return rc;
-    if( n>0 ){
-      pCopy = sqlite3_malloc(n);
-      if( !pCopy ) return SQLITE_NOMEM;
-      memcpy(pCopy, p, n);
-    }
-    m->p = pCopy;
-    m->n = n;
-    *ppOwned = pCopy;
-  }else{
-    m->eType = SQLITE_NULL;
-  }
-  return SQLITE_OK;
-}
-
 int mergeColDefaultsLoad(
   const char *zSql,
   const char *zTable,
@@ -1100,9 +1058,8 @@ int mergeColDefaultsLoad(
       }
     }
     if( pVal ){
-      int vrc = serialValueFromSqliteValue(pVal, pCol->affinity,
-                                           &pOut->aVal[cid],
-                                           &pOut->apOwned[cid]);
+      int vrc = doltliteSerialValueFromSqliteValue(
+          pVal, pCol->affinity, 1, &pOut->aVal[cid], &pOut->apOwned[cid]);
       sqlite3ValueFree(pVal);
       if( vrc!=SQLITE_OK ){ rc = vrc; goto done; }
     }else{
@@ -1112,9 +1069,9 @@ int mergeColDefaultsLoad(
       if( !zEval ){ rc = SQLITE_NOMEM; goto done; }
       if( sqlite3_prepare_v2(tmp, zEval, -1, &pEval, 0)==SQLITE_OK
        && sqlite3_step(pEval)==SQLITE_ROW ){
-        vrc = serialValueFromSqliteValue(sqlite3_column_value(pEval, 0),
-                                         pCol->affinity,
-                                         &pOut->aVal[cid], &pOut->apOwned[cid]);
+        vrc = doltliteSerialValueFromSqliteValue(
+            sqlite3_column_value(pEval, 0), pCol->affinity, 1,
+            &pOut->aVal[cid], &pOut->apOwned[cid]);
       }
       sqlite3_finalize(pEval);
       sqlite3_free(zEval);
@@ -1198,39 +1155,69 @@ static int relayoutApplyAffinity(
       break;
   }
   if( rc==SQLITE_OK ){
-    rc = serialValueFromSqliteValue(pVal, (u8)aff, m, ppOwned);
+    rc = doltliteSerialValueFromSqliteValue(pVal, (u8)aff, 1, m, ppOwned);
   }
   sqlite3ValueFree(pVal);
   return rc;
 }
 
-static void relayoutFieldValue(
-  const u8 *pRec,
+static int relayoutProjectRecord(
+  sqlite3 *db,
+  const u8 *pRec, int nRec,
   const DoltliteRecordInfo *pInfo,
-  int src,
-  DoltliteSerialValue *m
+  const int *aTheirsRecord, const int *aMap, const int *aMergedRecord,
+  int nTheirs, int nOurs, int bSameKey,
+  const char *aOursAff, const char *aTheirsAff,
+  DoltliteSerialValue *aMem, u8 *aSupplied, u8 **apOwned,
+  int *pnEmit
 ){
-  int st = pInfo->aType[src];
-  const u8 *body = pRec + pInfo->aOffset[src];
-  memset(m, 0, sizeof(*m));
-  m->eType = SQLITE_NULL;
-  if( st==0 ) return;
-  if( dlSerialIsInt(st) ){
-    m->eType = SQLITE_INTEGER;
-    if( st==8 ) m->i = 0;
-    else if( st==9 ) m->i = 1;
-    else m->i = dlReadIntBytes(body, dlSerialTypeLen((u64)st));
-  }else if( st==7 ){
-    u64 bits = (u64)dlReadIntBytes(body, 8);
-    double d;
-    memcpy(&d, &bits, sizeof(d));
-    m->eType = SQLITE_FLOAT;
-    m->r = d;
-  }else if( st>=12 ){
-    m->eType = (st & 1) ? SQLITE_TEXT : SQLITE_BLOB;
-    m->p = body;
-    m->n = dlSerialTypeLen((u64)st);
+  int j;
+  for(j=0; j<nTheirs; j++){
+    int src = aTheirsRecord[j];
+    int tgt;
+    DoltliteSerialValue *m;
+    int rc;
+    if( src<0 || src>=pInfo->nField || aMap[j]<0 ) continue;
+    tgt = aMergedRecord[aMap[j]];
+    if( tgt<0 ) continue;
+    m = &aMem[tgt];
+    rc = doltliteSerialValueFromField(pRec, nRec, pInfo, src, m);
+    if( rc!=SQLITE_OK ) return rc;
+    aSupplied[tgt] = 1;
+    if( bSameKey && aMap[j]<nOurs ){
+      char affTo = aOursAff[aMap[j]];
+      char affFrom = aTheirsAff[j];
+      if( affTo!=affFrom ){
+        u8 *pOwned = 0;
+        rc = relayoutApplyAffinity(db, m, affTo, &pOwned);
+        if( rc!=SQLITE_OK ) return rc;
+        sqlite3_free(apOwned[tgt]);
+        apOwned[tgt] = pOwned;
+      }
+    }
+    if( tgt+1>*pnEmit ) *pnEmit = tgt+1;
   }
+  return SQLITE_OK;
+}
+
+static int sideUsesSlotRenames(
+  sqlite3 *db,
+  const ProllyHash *pAncRoot, const ProllyHash *pSideRoot,
+  u8 ancFlags, u8 sideFlags,
+  const char *zAncSql, const char *zSideSql, const char *zTable,
+  int *pbSlots
+){
+  int bLost = 0, rc;
+  *pbSlots = 0;
+  if( strcmp(zAncSql, zSideSql)==0 ) return SQLITE_OK;
+  rc = mergeSchemaReusesColumnSlots(db, pAncRoot, pSideRoot,
+      ancFlags, sideFlags, zAncSql, zSideSql, zTable, 1, pbSlots);
+  if( rc==SQLITE_OK && *pbSlots ){
+    rc = mergeRenamedValuesLost(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+        zAncSql, zSideSql, zTable, 0, 0, &bLost);
+    if( bLost ) *pbSlots = 0;
+  }
+  return rc;
 }
 
 static int mergeRecordLayoutLoad(
@@ -1358,27 +1345,13 @@ int normalizeSideToMergedLayout(
 
   if( bSlotRenames && pAncRoot ){
     int bOurSlots = 0, bTheirSlots = 0;
-    int bLost = 0;
-    if( strcmp(zAncSql, zOursSql)!=0 ){
-      rc = mergeSchemaReusesColumnSlots(db, pAncRoot, pOursRoot,
-          ancFlags, flags, zAncSql, zOursSql, zTable, 1, &bOurSlots);
-      if( rc==SQLITE_OK && bOurSlots ){
-        rc = mergeRenamedValuesLost(db, pAncRoot, pOursRoot, ancFlags, flags,
-            zAncSql, zOursSql, zTable, 0, 0, &bLost);
-        if( bLost ) bOurSlots = 0;
-      }
-      if( rc!=SQLITE_OK ) goto done;
+    rc = sideUsesSlotRenames(db, pAncRoot, pOursRoot, ancFlags, flags,
+                             zAncSql, zOursSql, zTable, &bOurSlots);
+    if( rc==SQLITE_OK ){
+      rc = sideUsesSlotRenames(db, pAncRoot, pTheirsRoot, ancFlags, srcFlags,
+                               zAncSql, zTheirsSql, zTable, &bTheirSlots);
     }
-    if( strcmp(zAncSql, zTheirsSql)!=0 ){
-      rc = mergeSchemaReusesColumnSlots(db, pAncRoot, pTheirsRoot,
-          ancFlags, srcFlags, zAncSql, zTheirsSql, zTable, 1, &bTheirSlots);
-      if( rc==SQLITE_OK && bTheirSlots ){
-        rc = mergeRenamedValuesLost(db, pAncRoot, pTheirsRoot, ancFlags,
-            srcFlags, zAncSql, zTheirsSql, zTable, 0, 0, &bLost);
-        if( bLost ) bTheirSlots = 0;
-      }
-      if( rc!=SQLITE_OK ) goto done;
-    }
+    if( rc!=SQLITE_OK ) goto done;
     bSlotRenames = bOurSlots || bTheirSlots;
   }
 
@@ -1646,31 +1619,12 @@ mapped:
         }
       }
     }
-    for(j=0; j<nTheirs; j++){
-      int src = aTheirsRecord[j];
-      int tgt;
-      DoltliteSerialValue *m;
-      if( src<0 || src>=info.nField || aMap[j]<0 ) continue;
-      tgt = aMergedRecord[aMap[j]];
-      if( tgt<0 ) continue;
-      m = &aMem[tgt];
-      relayoutFieldValue(pVal, &info, src, m);
-      aSupplied[tgt] = 1;
-      if( bSameKey && aMap[j]<nOurs ){
-        char affTo = aOursAff[aMap[j]];
-        char affFrom = aTheirsAff[j];
-        if( affTo!=affFrom ){
-          u8 *pOwned = 0;
-          rc = relayoutApplyAffinity(db, m, affTo, &pOwned);
-          if( rc!=SQLITE_OK ) goto done;
-          sqlite3_free(apOwned[tgt]);
-          apOwned[tgt] = pOwned;
-        }
-      }
-      /* Copied from the source record, so an encoded NULL is present.
-      ** A column this loop skipped stays omitted and keeps its default. */
-      if( tgt+1>nEmit ) nEmit = tgt+1;
-    }
+    /* Copied from the source record, so an encoded NULL is present.
+    ** A column this loop skipped stays omitted and keeps its default. */
+    rc = relayoutProjectRecord(db, pVal, nVal, &info,
+        aTheirsRecord, aMap, aMergedRecord, nTheirs, nOurs, bSameKey,
+        aOursAff, aTheirsAff, aMem, aSupplied, apOwned, &nEmit);
+    if( rc!=SQLITE_OK ) goto done;
     for(k=0; k<nMergedRecord; k++){
       if( aMem[k].eType!=SQLITE_NULL && k+1>nEmit ) nEmit = k+1;
     }
@@ -1684,29 +1638,11 @@ mapped:
                                               &pKeyRec, &nKeyRec);
       if( rc!=SQLITE_OK ) goto done;
       doltliteParseRecord(pKeyRec, nKeyRec, &kinfo);
-      for(j=0; j<nTheirs; j++){
-        int src = aTheirsRecord[j];
-        int tgt;
-        if( src<0 || src>=kinfo.nField || aMap[j]<0 ) continue;
-        tgt = aMergedRecord[aMap[j]];
-        if( tgt<0 ) continue;
-        relayoutFieldValue(pKeyRec, &kinfo, src, &aMem[tgt]);
-        aSupplied[tgt] = 1;
-        if( bSameKey && aMap[j]<nOurs ){
-          char affTo = aOursAff[aMap[j]];
-          char affFrom = aTheirsAff[j];
-          if( affTo!=affFrom ){
-            u8 *pOwned = 0;
-            rc = relayoutApplyAffinity(db, &aMem[tgt], affTo, &pOwned);
-            if( rc!=SQLITE_OK ) goto done;
-            sqlite3_free(apOwned[tgt]);
-            apOwned[tgt] = pOwned;
-          }
-        }
-        /* Parsed from the key record, including an encoded NULL. */
-        if( tgt+1>nEmit ) nEmit = tgt+1;
-      }
+      rc = relayoutProjectRecord(db, pKeyRec, nKeyRec, &kinfo,
+          aTheirsRecord, aMap, aMergedRecord, nTheirs, nOurs, bSameKey,
+          aOursAff, aTheirsAff, aMem, aSupplied, apOwned, &nEmit);
       doltliteRecordInfoClear(&kinfo);
+      if( rc!=SQLITE_OK ) goto done;
     }
 
     /* Only a PK-covering clustered row may store an empty record. */

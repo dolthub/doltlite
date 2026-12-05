@@ -159,6 +159,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
       int *aHeld = 0;
       u8 *aLost = 0;
       int nAncCols = 0, nDropCols = 0, nEditCols = 0;
+      int rc = SQLITE_OK;
       memset(&ancCi, 0, sizeof(ancCi));
       memset(&editCi, 0, sizeof(editCi));
       memset(&ancDef, 0, sizeof(ancDef));
@@ -179,8 +180,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
         continue;
       }
       if( parseColumns(pDropSe->zSql, &aDropCols, &nDropCols)!=SQLITE_OK ){
-        freeColumns(aAncCols, nAncCols);
-        continue;
+        goto table_done;
       }
       /* The schema merge turns our edits of a column theirs dropped into
       ** row conflicts, but relays their edits onto our layout, which no
@@ -189,74 +189,46 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
       if( strcmp(pEditSe->zSql, c->aAncSchema[i].zSql)!=0 ){
         if( side
          || parseColumns(pEditSe->zSql, &aEditCols, &nEditCols)!=SQLITE_OK ){
-          freeColumns(aAncCols, nAncCols);
-          freeColumns(aDropCols, nDropCols);
-          continue;
+          goto table_done;
         }
       }
       /* A rename onto a dropped name removes the old name without dropping
       ** the column. Its cells still belong to that ancestor column. */
       if( pDropCatEnt && nDropCols<nAncCols ){
         char *zReuse = 0;
-        int rcHold;
         aHeld = sqlite3_malloc((nDropCols>0 ? nDropCols : 1) * (int)sizeof(int));
-        if( !aHeld ){
-          freeColumns(aAncCols, nAncCols);
-          freeColumns(aDropCols, nDropCols);
-          freeColumns(aEditCols, nEditCols);
-          return SQLITE_NOMEM;
-        }
+        if( !aHeld ){ rc = SQLITE_NOMEM; goto table_done; }
         mergeMapColumnsToAncestor(
             aAncCols, nAncCols, aDropCols, nDropCols, aHeld);
-        rcHold = mergeRenameHoldingDroppedName(
+        rc = mergeRenameHoldingDroppedName(
             c->db, &pAncCat->root, &pDropCatEnt->root,
             pAncCat->flags, pDropCatEnt->flags,
             c->aAncSchema[i].zSql, pDropSe->zSql, zTable,
             aHeld, nDropCols, &zReuse);
-        if( rcHold==SQLITE_OK ){
-          rcHold = mergeMapUnmatchedColumns(
+        if( rc==SQLITE_OK ){
+          rc = mergeMapUnmatchedColumns(
               c->db, &pAncCat->root, &pDropCatEnt->root,
               pAncCat->flags, pDropCatEnt->flags,
               c->aAncSchema[i].zSql, pDropSe->zSql, zTable,
               aHeld, nDropCols, c->pzErrMsg);
         }
-        if( rcHold!=SQLITE_OK ){
-          sqlite3_free(zReuse);
-          sqlite3_free(aHeld);
-          freeColumns(aAncCols, nAncCols);
-          freeColumns(aDropCols, nDropCols);
-          freeColumns(aEditCols, nEditCols);
-          return rcHold;
-        }
         sqlite3_free(zReuse);
+        if( rc!=SQLITE_OK ) goto table_done;
       }else if( pDropCatEnt && nDropCols>=nAncCols && nDropCols>0 ){
         int bLost = 0;
-        int rcLost;
         aLost = sqlite3_malloc(nDropCols);
-        if( !aLost ){
-          freeColumns(aAncCols, nAncCols);
-          freeColumns(aDropCols, nDropCols);
-          freeColumns(aEditCols, nEditCols);
-          return SQLITE_NOMEM;
-        }
+        if( !aLost ){ rc = SQLITE_NOMEM; goto table_done; }
         memset(aLost, 0, (size_t)nDropCols);
-        rcLost = mergeRenamedValuesLost(
+        rc = mergeRenamedValuesLost(
             c->db, &pAncCat->root, &pDropCatEnt->root,
             pAncCat->flags, pDropCatEnt->flags,
             c->aAncSchema[i].zSql, pDropSe->zSql, zTable,
             0, aLost, &bLost);
-        if( rcLost!=SQLITE_OK ){
-          sqlite3_free(aLost);
-          freeColumns(aAncCols, nAncCols);
-          freeColumns(aDropCols, nDropCols);
-          freeColumns(aEditCols, nEditCols);
-          return rcLost;
-        }
+        if( rc!=SQLITE_OK ) goto table_done;
       }
       for(j=0; j<nAncCols; j++){
         int bEdited = 0;
         int iField, iEditField;
-        int rc;
         if( parsedColumnIndexByName(aDropCols, nDropCols,
                                     aAncCols[j].zName)>=0 ){
           continue;
@@ -285,18 +257,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
               rc = mergeDefaultFieldsInitFromColInfo(&editCi, &editDef);
             }
           }
-          if( rc!=SQLITE_OK ){
-            mergeDefaultFieldsFree(&ancDef);
-            mergeDefaultFieldsFree(&editDef);
-            doltliteFreeColInfo(&ancCi);
-            doltliteFreeColInfo(&editCi);
-            sqlite3_free(aHeld);
-            sqlite3_free(aLost);
-            freeColumns(aAncCols, nAncCols);
-            freeColumns(aDropCols, nDropCols);
-            freeColumns(aEditCols, nEditCols);
-            return rc;
-          }
+          if( rc!=SQLITE_OK ) goto table_done;
           bLoadedCi = 1;
         }
         iField = mergeReaderRecordSlot(&ancCi, j);
@@ -317,18 +278,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
                                  iField, iEditField,
                                  &ancDef, aEditCols ? &editDef : &ancDef,
                                  !c->bBranchMerge && side==1, &bEdited);
-        if( rc!=SQLITE_OK ){
-          mergeDefaultFieldsFree(&ancDef);
-          mergeDefaultFieldsFree(&editDef);
-          doltliteFreeColInfo(&ancCi);
-          doltliteFreeColInfo(&editCi);
-          sqlite3_free(aHeld);
-          sqlite3_free(aLost);
-          freeColumns(aAncCols, nAncCols);
-          freeColumns(aDropCols, nDropCols);
-          freeColumns(aEditCols, nEditCols);
-          return rc;
-        }
+        if( rc!=SQLITE_OK ) goto table_done;
         if( bEdited ){
           if( c->pzErrMsg ){
             sqlite3_free(*c->pzErrMsg);
@@ -345,18 +295,11 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
                   aAncCols[j].zName, zTable);
             }
           }
-          mergeDefaultFieldsFree(&ancDef);
-          mergeDefaultFieldsFree(&editDef);
-          doltliteFreeColInfo(&ancCi);
-          doltliteFreeColInfo(&editCi);
-          sqlite3_free(aHeld);
-          sqlite3_free(aLost);
-          freeColumns(aAncCols, nAncCols);
-          freeColumns(aDropCols, nDropCols);
-          freeColumns(aEditCols, nEditCols);
-          return SQLITE_ERROR;
+          rc = SQLITE_ERROR;
+          goto table_done;
         }
       }
+table_done:
       mergeDefaultFieldsFree(&ancDef);
       mergeDefaultFieldsFree(&editDef);
       doltliteFreeColInfo(&ancCi);
@@ -366,6 +309,7 @@ static int mergePass1CheckRowEditOfDroppedColumn(MergePass1Ctx *c){
       freeColumns(aAncCols, nAncCols);
       freeColumns(aDropCols, nDropCols);
       freeColumns(aEditCols, nEditCols);
+      if( rc!=SQLITE_OK ) return rc;
     }
   }
   return SQLITE_OK;
@@ -1283,6 +1227,38 @@ static int mergePairsReuseAncestorName(
   return bReuse;
 }
 
+typedef struct RenameEvidenceCtx RenameEvidenceCtx;
+struct RenameEvidenceCtx {
+  const DoltliteColInfo *pAncCi;
+  const DoltliteColInfo *pSideCi;
+  const u8 *pDefault;
+  int nDefault;
+  const DoltliteRecordInfo *pDefaultInfo;
+  u8 *aSeen;
+};
+
+static int renameEvidenceRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  RenameEvidenceCtx *p = (RenameEvidenceCtx*)pCtx;
+  int i;
+  for(i=0; i<p->pAncCi->nCol; i++){
+    int a = mergeReaderRecordSlot(p->pAncCi, i);
+    int b = mergeReaderRecordSlot(p->pSideCi, i);
+    if( !p->aSeen[i] && a>=0 && a<pAncInfo->nField
+     && pAncInfo->aType[a]!=0
+     && !mergeStoredFieldsEqual(pAncVal, nAncVal, pAncInfo, a,
+                                p->pDefault, p->nDefault, p->pDefaultInfo, i)
+     && mergeStoredFieldsEqual(pAncVal, nAncVal, pAncInfo, a,
+                               pSideVal, nSideVal, pSideInfo, b) ){
+      p->aSeen[i] = 1;
+    }
+  }
+  return SQLITE_OK;
+}
+
 static int mergeRenameHasEvidence(
   sqlite3 *db,
   struct TableEntry *pAnc,
@@ -1295,11 +1271,10 @@ static int mergeRenameHasEvidence(
 ){
   DoltliteColInfo ancCi = {0}, sideCi = {0};
   MergeColDefaults defaults = {0};
-  DoltliteRecordInfo ancInfo = {0}, sideInfo = {0}, defaultInfo = {0};
-  ProllyCursor ancCur, sideCur;
+  DoltliteRecordInfo defaultInfo = {0};
   struct TableEntry *aSide[2] = {pSide, pOther};
   u8 *aSeen = 0, *pDefault = 0;
-  int nDefault = 0, res, i, side, rc;
+  int nDefault = 0, i, side, rc;
 
   *pbEvidence = 0;
   if( !pAnc || !pSide ) return SQLITE_OK;
@@ -1325,55 +1300,23 @@ static int mergeRenameHasEvidence(
   rc = doltliteParseRecordStrict(pDefault, nDefault, &defaultInfo);
   if( rc!=SQLITE_OK ) goto done;
   /* Both pure-renaming sides retain the ancestor's physical column layout. */
-  for(side=0; rc==SQLITE_OK && side<2; side++){
-    for(i=0; i<ancCi.nCol && aSeen[i]; i++){}
-    if( i==ancCi.nCol ) break;
-    pSide = aSide[side];
-    if( !pSide ) continue;
-    if( !prollyHashIsEmpty(&pAnc->root) && !prollyHashIsEmpty(&pSide->root)
-     && ((pAnc->flags ^ pSide->flags) & PROLLY_NODE_INTKEY)==0 ){
-      ChunkStore *cs = doltliteGetChunkStore(db);
-      ProllyCache *cache = doltliteGetCache(db);
-      prollyCursorInit(&ancCur, cs, cache, &pAnc->root, pAnc->flags);
-      prollyCursorInit(&sideCur, cs, cache, &pSide->root, pSide->flags);
-      rc = prollyCursorFirst(&ancCur, &res);
-      while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
-        const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
-        int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes;
-        if( pAnc->flags & PROLLY_NODE_INTKEY ){
-          rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-        }else{
-          prollyCursorKey(&ancCur, &pKey, &nKey);
-          rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-        }
-        if( rc!=SQLITE_OK ) break;
-        if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-          prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-          prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-          doltliteRecordInfoClear(&ancInfo);
-          doltliteRecordInfoClear(&sideInfo);
-          if( nAncVal>0 ) rc = doltliteParseRecordStrict(pAncVal, nAncVal, &ancInfo);
-          if( rc==SQLITE_OK && nSideVal>0 ){
-            rc = doltliteParseRecordStrict(pSideVal, nSideVal, &sideInfo);
-          }
-          if( rc!=SQLITE_OK ) break;
-          for(i=0; i<ancCi.nCol; i++){
-            int a = mergeReaderRecordSlot(&ancCi, i);
-            int b = mergeReaderRecordSlot(&sideCi, i);
-            if( !aSeen[i] && a>=0 && a<ancInfo.nField
-             && ancInfo.aType[a]!=0
-             && !mergeStoredFieldsEqual(pAncVal, nAncVal, &ancInfo, a,
-                                        pDefault, nDefault, &defaultInfo, i)
-             && mergeStoredFieldsEqual(pAncVal, nAncVal, &ancInfo, a,
-                                        pSideVal, nSideVal, &sideInfo, b) ){
-              aSeen[i] = 1;
-            }
-          }
-        }
-        rc = prollyCursorNext(&ancCur);
-      }
-      prollyCursorClose(&ancCur);
-      prollyCursorClose(&sideCur);
+  {
+    RenameEvidenceCtx ctx;
+    ctx.pAncCi = &ancCi;
+    ctx.pSideCi = &sideCi;
+    ctx.pDefault = pDefault;
+    ctx.nDefault = nDefault;
+    ctx.pDefaultInfo = &defaultInfo;
+    ctx.aSeen = aSeen;
+    for(side=0; rc==SQLITE_OK && side<2; side++){
+      for(i=0; i<ancCi.nCol && aSeen[i]; i++){}
+      if( i==ancCi.nCol ) break;
+      pSide = aSide[side];
+      if( !pSide ) continue;
+      rc = mergeWalkSharedRows(db, &pAnc->root, &pSide->root,
+                               pAnc->flags, pSide->flags,
+                               MERGE_WALK_PARSE_STRICT,
+                               renameEvidenceRowCb, &ctx);
     }
   }
   if( rc==SQLITE_OK ){
@@ -1381,8 +1324,6 @@ static int mergeRenameHasEvidence(
     *pbEvidence = i==ancCi.nCol;
   }
 done:
-  doltliteRecordInfoClear(&ancInfo);
-  doltliteRecordInfoClear(&sideInfo);
   doltliteRecordInfoClear(&defaultInfo);
   mergeColDefaultsFree(&defaults);
   doltliteFreeColInfo(&ancCi);
@@ -1390,6 +1331,47 @@ done:
   sqlite3_free(aSeen);
   sqlite3_free(pDefault);
   return rc;
+}
+
+static int mergeRenameBlockedByOtherEdit(
+  const char *zTable, const char *zAncSql,
+  char **azRen, int nRen,
+  struct TableEntry *aAnc, int nAnc,
+  struct TableEntry *aOther, int nOther
+){
+  struct TableEntry *pAncEnt, *pOthEnt;
+  if( !mergePairsReuseAncestorName(zAncSql, azRen, nRen) ) return 0;
+  pAncEnt = doltliteFindTableByNameNoCase(aAnc, nAnc, zTable);
+  pOthEnt = doltliteFindTableByNameNoCase(aOther, nOther, zTable);
+  return pAncEnt && pOthEnt
+      && prollyHashCompare(&pAncEnt->root, &pOthEnt->root)!=0;
+}
+
+static int mergeNextDependentEntry(
+  int i,
+  const SchemaEntry *pAncT,
+  SchemaEntry *aAncSchema, int nAncSchema,
+  SchemaEntry *aOursSchema, int nOursSchema,
+  SchemaEntry *aTheirsSchema, int nTheirsSchema,
+  SchemaEntry **ppAnc, SchemaEntry **ppOurs, SchemaEntry **ppTheirs
+){
+  SchemaEntry *pSide = i<nOursSchema ? &aOursSchema[i]
+                                     : &aTheirsSchema[i-nOursSchema];
+  if( !pSide->zName ) return 0;
+  /* Each dependent once: ours' array wins when present on both. */
+  if( i>=nOursSchema
+   && findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                 pSide->zType, pSide->zName) ){
+    return 0;
+  }
+  *ppAnc = findSchemaEntryInNamespace(aAncSchema, nAncSchema,
+                                      pSide->zType, pSide->zName);
+  if( *ppAnc==pAncT ) return 0;
+  *ppOurs = findSchemaEntryInNamespace(aOursSchema, nOursSchema,
+                                       pSide->zType, pSide->zName);
+  *ppTheirs = findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
+                                         pSide->zType, pSide->zName);
+  return 1;
 }
 
 int mergePreNormalizeRenamedDependents(
@@ -1438,25 +1420,13 @@ int mergePreNormalizeRenamedDependents(
     }
     if( rc!=SQLITE_OK ) goto table_done;
     /* A name-reusing rename is ambiguous once the other side edited a row. */
-    if( bPureO && mergePairsReuseAncestorName(pAncT->zSql, azRenO, nRenO) ){
-      struct TableEntry *pAncEnt =
-          doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
-      struct TableEntry *pOthEnt =
-          doltliteFindTableByNameNoCase(aTheirs, nTheirs, pAncT->zName);
-      if( pAncEnt && pOthEnt
-       && prollyHashCompare(&pAncEnt->root, &pOthEnt->root)!=0 ){
-        bPureO = 0;
-      }
+    if( bPureO && mergeRenameBlockedByOtherEdit(pAncT->zName, pAncT->zSql,
+        azRenO, nRenO, aAnc, nAnc, aTheirs, nTheirs) ){
+      bPureO = 0;
     }
-    if( bPureT && mergePairsReuseAncestorName(pAncT->zSql, azRenT, nRenT) ){
-      struct TableEntry *pAncEnt =
-          doltliteFindTableByNameNoCase(aAnc, nAnc, pAncT->zName);
-      struct TableEntry *pOthEnt =
-          doltliteFindTableByNameNoCase(aOurs, nOurs, pAncT->zName);
-      if( pAncEnt && pOthEnt
-       && prollyHashCompare(&pAncEnt->root, &pOthEnt->root)!=0 ){
-        bPureT = 0;
-      }
+    if( bPureT && mergeRenameBlockedByOtherEdit(pAncT->zName, pAncT->zSql,
+        azRenT, nRenT, aAnc, nAnc, aOurs, nOurs) ){
+      bPureT = 0;
     }
     if( !bPureO || !bPureT || (nRenO==0 && nRenT==0) ) goto table_done;
     /* The same ancestor column renamed on both sides is a real conflict
@@ -1552,24 +1522,13 @@ int mergePreNormalizeRenamedDependents(
       for(c=0; c<3 && !bBail; c++){
         int bOk = 1;
         for(i=0; i<nOursSchema+nTheirsSchema && bOk && !bBail; i++){
-          SchemaEntry *pSide = i<nOursSchema ? &aOursSchema[i]
-                                             : &aTheirsSchema[i-nOursSchema];
           SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pPick;
           int bMech = 0, q;
-          if( !pSide->zName ) continue;
-          /* Each dependent once: ours' array wins when present on both. */
-          if( i>=nOursSchema
-           && findSchemaEntryInNamespace(aOursSchema, nOursSchema,
-                                         pSide->zType, pSide->zName) ){
+          if( !mergeNextDependentEntry(i, pAncT, aAncSchema, nAncSchema,
+                  aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
+                  &pDepAnc, &pDepOurs, &pDepTheirs) ){
             continue;
           }
-          pDepAnc = findSchemaEntryInNamespace(aAncSchema, nAncSchema,
-                                               pSide->zType, pSide->zName);
-          pDepOurs = findSchemaEntryInNamespace(aOursSchema, nOursSchema,
-                                                pSide->zType, pSide->zName);
-          pDepTheirs = findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
-                                                  pSide->zType, pSide->zName);
-          if( pDepAnc==pAncT ) continue;
           q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
                                     azRenO, nRenO, azRenT, nRenT, &bMech);
           if( q<0 ){
@@ -1657,24 +1616,14 @@ int mergePreNormalizeRenamedDependents(
       if( rc!=SQLITE_OK ) goto table_done;
     }
     for(i=0; i<nOursSchema+nTheirsSchema; i++){
-      SchemaEntry *pSide = i<nOursSchema ? &aOursSchema[i]
-                                         : &aTheirsSchema[i-nOursSchema];
       SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pFrom;
       char *zDepOwned;
       int bMech = 0, q;
-      if( !pSide->zName ) continue;
-      if( i>=nOursSchema
-       && findSchemaEntryInNamespace(aOursSchema, nOursSchema,
-                                     pSide->zType, pSide->zName) ){
+      if( !mergeNextDependentEntry(i, pAncT, aAncSchema, nAncSchema,
+              aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
+              &pDepAnc, &pDepOurs, &pDepTheirs) ){
         continue;
       }
-      pDepAnc = findSchemaEntryInNamespace(aAncSchema, nAncSchema,
-                                           pSide->zType, pSide->zName);
-      pDepOurs = findSchemaEntryInNamespace(aOursSchema, nOursSchema,
-                                            pSide->zType, pSide->zName);
-      pDepTheirs = findSchemaEntryInNamespace(aTheirsSchema, nTheirsSchema,
-                                              pSide->zType, pSide->zName);
-      if( pDepAnc==pAncT ) continue;
       q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
                                 azRenO, nRenO, azRenT, nRenT, &bMech);
       if( q>0 && !bMech && !pDepAnc ){

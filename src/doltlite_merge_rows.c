@@ -824,35 +824,13 @@ static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
     case THREE_WAY_LEFT_DELETE:
       break;
 
-    case THREE_WAY_RIGHT_ADD: {
-      const u8 *pTheirs;
-      int nTheirs;
-      u8 *pOwned;
-
-      pTheirs = pChange->pTheirVal;
-      nTheirs = pChange->nTheirVal;
-      rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-          &ctx->pGeneratedStmt, pChange->intKey, &pTheirs, &nTheirs, &pOwned);
-      if( rc!=SQLITE_OK ) return rc;
-      rc = ctx->pVbCheck
-          ? mergeCanonicalInsert(ctx, pChange, pTheirs, nTheirs)
-          : prollyMutMapInsert(ctx->pEdits,
-                pChange->pKey, pChange->nKey, pChange->intKey,
-                pTheirs, nTheirs);
-      if( rc==SQLITE_OK ){
-        rc = mergeIndexRowDelta(ctx, pChange, 0, 0, 0, 1, pTheirs, nTheirs);
-      }
-      sqlite3_free(pOwned);
-      break;
-    }
-
+    case THREE_WAY_RIGHT_ADD:
     case THREE_WAY_RIGHT_MODIFY: {
-      const u8 *pTheirs;
-      int nTheirs;
+      const u8 *pTheirs = pChange->pTheirVal;
+      int nTheirs = pChange->nTheirVal;
+      int hasOld = (pChange->type==THREE_WAY_RIGHT_MODIFY);
       u8 *pOwned;
 
-      pTheirs = pChange->pTheirVal;
-      nTheirs = pChange->nTheirVal;
       rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
           &ctx->pGeneratedStmt, pChange->intKey, &pTheirs, &nTheirs, &pOwned);
       if( rc!=SQLITE_OK ) return rc;
@@ -863,7 +841,8 @@ static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
                 pTheirs, nTheirs);
       if( rc==SQLITE_OK ){
         rc = mergeIndexRowDelta(ctx, pChange,
-            1, pChange->pBaseVal, pChange->nBaseVal, 1, pTheirs, nTheirs);
+            hasOld, hasOld ? pChange->pBaseVal : 0,
+            hasOld ? pChange->nBaseVal : 0, 1, pTheirs, nTheirs);
       }
       sqlite3_free(pOwned);
       break;
@@ -1146,6 +1125,34 @@ static int layoutFitsRow(
 ** ancestor schema, so any row this layout cannot explain as a drop and
 ** re-add is ambiguous even if this side rewrote it. Otherwise only a row
 ** still byte-for-byte from the ancestor counts. */
+typedef struct LayoutWalkCtx LayoutWalkCtx;
+struct LayoutWalkCtx {
+  const MergeLayout *pLayout;
+  u8 *aTailOk;
+  int bOtherUnchanged;
+  int bKept;
+  int bNameSeen;
+  int bSlotSeen;
+  int bUnfit;
+};
+
+static int keptAncestorRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  LayoutWalkCtx *p = (LayoutWalkCtx*)pCtx;
+  (void)pAncInfo; (void)pSideInfo;
+  if( (p->bOtherUnchanged || (nSideVal==nAncVal
+                              && memcmp(pSideVal, pAncVal, nAncVal)==0))
+   && !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
+                      p->pLayout, p->aTailOk) ){
+    p->bKept = 1;
+    return SQLITE_DONE;
+  }
+  return SQLITE_OK;
+}
+
 static int mergeSideKeptAncestorRow(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -1156,48 +1163,58 @@ static int mergeSideKeptAncestorRow(
   int bOtherUnchanged,
   int *pbKept
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  ProllyCursor ancCur, sideCur;
-  u8 *aTailOk = 0;
-  int res = 0;
+  LayoutWalkCtx ctx;
   int rc;
 
   *pbKept = 0;
-  if( !cs || !pCache || prollyHashIsEmpty(pAncRoot) ) return SQLITE_OK;
-  if( prollyHashIsEmpty(pSideRoot) ) return SQLITE_OK;
-  aTailOk = sqlite3_malloc64((u64)pLayout->nCol + 1);
-  if( !aTailOk ) return SQLITE_NOMEM;
-  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
-  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
-  rc = prollyCursorFirst(&ancCur, &res);
-  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
-    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
-    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
-    if( ancFlags & PROLLY_NODE_INTKEY ){
-      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-    }else{
-      prollyCursorKey(&ancCur, &pKey, &nKey);
-      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-    }
-    if( rc!=SQLITE_OK ) break;
-    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-      if( (bOtherUnchanged || (nSideVal==nAncVal
-                              && memcmp(pSideVal, pAncVal, nAncVal)==0))
-       && !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
-                          pLayout, aTailOk) ){
-        *pbKept = 1;
-        break;
+  if( prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot) ){
+    return SQLITE_OK;
+  }
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.pLayout = pLayout;
+  ctx.bOtherUnchanged = bOtherUnchanged;
+  ctx.aTailOk = sqlite3_malloc64((u64)pLayout->nCol + 1);
+  if( !ctx.aTailOk ) return SQLITE_NOMEM;
+  rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                           MERGE_WALK_RAW, keptAncestorRowCb, &ctx);
+  sqlite3_free(ctx.aTailOk);
+  *pbKept = ctx.bKept;
+  return rc;
+}
+
+static int movedReuseRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  LayoutWalkCtx *p = (LayoutWalkCtx*)pCtx;
+  const MergeLayout *pL = p->pLayout;
+  (void)pAncInfo; (void)pSideInfo;
+  if( p->bOtherUnchanged
+   || (nSideVal==nAncVal && memcmp(pSideVal, pAncVal, nAncVal)==0) ){
+    RecField *aF = 0, *aA = 0;
+    int nF = 0, nA = 0, bByName = 1, bBySlot = 1, i;
+    if( parseRecordFields(pSideVal, nSideVal, &aF, &nF)==SQLITE_OK
+     && parseRecordFields(pAncVal, nAncVal, &aA, &nA)==SQLITE_OK ){
+      for(i=0; i<pL->nCol && i<pL->nAnc; i++){
+        const MergeLayoutCol *pC = &pL->aCol[i];
+        if( pC->iSrcSlot<0 || pC->iSrcSlot==i ) continue;
+        bByName = bByName && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
+            pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[pC->iSrcSlot]);
+        bBySlot = bBySlot && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
+            pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[i]);
+      }
+      if( bByName && !bBySlot ) p->bNameSeen = 1;
+      if( bBySlot && !bByName ) p->bSlotSeen = 1;
+      if( !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
+                         pL, p->aTailOk) ){
+        p->bUnfit = 1;
       }
     }
-    rc = prollyCursorNext(&ancCur);
+    sqlite3_free(aF);
+    sqlite3_free(aA);
   }
-  prollyCursorClose(&ancCur);
-  prollyCursorClose(&sideCur);
-  sqlite3_free(aTailOk);
-  return rc;
+  return p->bSlotSeen ? SQLITE_DONE : SQLITE_OK;
 }
 
 /* Columns that kept their name but changed slot read two ways: by name (a
@@ -1216,71 +1233,28 @@ static int mergeMovedColumnsReuseSlots(
   int bOtherUnchanged,
   int *pbReuses
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  ProllyCursor ancCur, sideCur;
-  u8 *aTailOk = 0;
-  int nMoved = 0, bNameSeen = 0, bSlotSeen = 0, bUnfit = 0;
-  int p, res = 0, rc;
+  LayoutWalkCtx ctx;
+  int nMoved = 0, p, rc;
 
   for(p=0; p<pL->nCol && p<pL->nAnc; p++){
     if( pL->aCol[p].iSrcSlot>=0 && pL->aCol[p].iSrcSlot!=p ) nMoved++;
   }
   if( nMoved==0 ) return -1;
   *pbReuses = 0;
-  if( !cs || !pCache || prollyHashIsEmpty(pAncRoot)
-   || prollyHashIsEmpty(pSideRoot) ){
+  if( prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot) ){
     return SQLITE_OK;
   }
-  aTailOk = sqlite3_malloc64((u64)pL->nCol + 1);
-  if( !aTailOk ) return SQLITE_NOMEM;
-  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
-  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
-  rc = prollyCursorFirst(&ancCur, &res);
-  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) && !bSlotSeen ){
-    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
-    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
-    if( ancFlags & PROLLY_NODE_INTKEY ){
-      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-    }else{
-      prollyCursorKey(&ancCur, &pKey, &nKey);
-      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-    }
-    if( rc!=SQLITE_OK ) break;
-    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-      if( bOtherUnchanged
-       || (nSideVal==nAncVal && memcmp(pSideVal, pAncVal, nAncVal)==0) ){
-        RecField *aF = 0, *aA = 0;
-        int nF = 0, nA = 0, bByName = 1, bBySlot = 1;
-        if( parseRecordFields(pSideVal, nSideVal, &aF, &nF)==SQLITE_OK
-         && parseRecordFields(pAncVal, nAncVal, &aA, &nA)==SQLITE_OK ){
-          for(p=0; p<pL->nCol && p<pL->nAnc; p++){
-            const MergeLayoutCol *pC = &pL->aCol[p];
-            if( pC->iSrcSlot<0 || pC->iSrcSlot==p ) continue;
-            bByName = bByName && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
-                pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[pC->iSrcSlot]);
-            bBySlot = bBySlot && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
-                pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[p]);
-          }
-          if( bByName && !bBySlot ) bNameSeen = 1;
-          if( bBySlot && !bByName ) bSlotSeen = 1;
-          if( !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
-                             pL, aTailOk) ){
-            bUnfit = 1;
-          }
-        }
-        sqlite3_free(aF);
-        sqlite3_free(aA);
-      }
-    }
-    rc = prollyCursorNext(&ancCur);
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.pLayout = pL;
+  ctx.bOtherUnchanged = bOtherUnchanged;
+  ctx.aTailOk = sqlite3_malloc64((u64)pL->nCol + 1);
+  if( !ctx.aTailOk ) return SQLITE_NOMEM;
+  rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                           MERGE_WALK_RAW, movedReuseRowCb, &ctx);
+  sqlite3_free(ctx.aTailOk);
+  if( rc==SQLITE_OK ){
+    *pbReuses = ctx.bSlotSeen || (ctx.bUnfit && !ctx.bNameSeen);
   }
-  prollyCursorClose(&ancCur);
-  prollyCursorClose(&sideCur);
-  sqlite3_free(aTailOk);
-  if( rc==SQLITE_OK ) *pbReuses = bSlotSeen || (bUnfit && !bNameSeen);
   return rc;
 }
 
@@ -1420,6 +1394,43 @@ static int assignColumnsByCells(
   return 1;
 }
 
+typedef struct DroppedNameWalkCtx DroppedNameWalkCtx;
+struct DroppedNameWalkCtx {
+  const DoltliteColInfo *pAncCi;
+  const DoltliteColInfo *pSideCi;
+  int *aAssign;
+  int sawName;
+  int sawAssign;
+};
+
+static int droppedNameRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  DroppedNameWalkCtx *p = (DroppedNameWalkCtx*)pCtx;
+  if( rowFitsColumnNames(p->pSideCi, p->pAncCi, pSideVal, nSideVal, pSideInfo,
+                         pAncVal, nAncVal, pAncInfo) ){
+    p->sawName = 1;
+  }else if( !p->sawAssign ){
+    p->sawAssign = assignColumnsByCells(
+        p->pSideCi, p->pAncCi, pSideVal, nSideVal, pSideInfo,
+        pAncVal, nAncVal, pAncInfo, p->aAssign);
+  }else{
+    int *aTmp = sqlite3_malloc(p->pSideCi->nCol * (int)sizeof(int));
+    int i, same = 1;
+    if( !aTmp ) return SQLITE_NOMEM;
+    if( assignColumnsByCells(p->pSideCi, p->pAncCi, pSideVal, nSideVal, pSideInfo,
+                             pAncVal, nAncVal, pAncInfo, aTmp) ){
+      for(i=0; i<p->pSideCi->nCol; i++) if( aTmp[i]!=p->aAssign[i] ) same = 0;
+      if( !same ) p->sawAssign = 0;
+    }
+    sqlite3_free(aTmp);
+    if( !p->sawAssign ) return SQLITE_DONE;
+  }
+  return SQLITE_OK;
+}
+
 int mergeRenameHoldingDroppedName(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -1433,20 +1444,15 @@ int mergeRenameHoldingDroppedName(
   int nSide,
   char **pzReused
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
   DoltliteColInfo ancCi, sideCi;
-  ProllyCursor ancCur, sideCur;
-  DoltliteRecordInfo ancInfo, sideInfo;
+  DroppedNameWalkCtx ctx;
   int *aAssign = 0;
-  int sawName = 0, sawAssign = 0;
-  int ancInit = 0, sideInit = 0;
-  int i, res = 0, rc = SQLITE_OK;
+  int i, rc = SQLITE_OK;
 
   if( pzReused ) *pzReused = 0;
   memset(&ancCi, 0, sizeof(ancCi));
   memset(&sideCi, 0, sizeof(sideCi));
-  if( !cs || !pCache || !zAncSql || !zSideSql || !zTable ) return SQLITE_OK;
+  if( !zAncSql || !zSideSql || !zTable ) return SQLITE_OK;
   if( prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot) ){
     return SQLITE_OK;
   }
@@ -1466,53 +1472,13 @@ int mergeRenameHoldingDroppedName(
   if( i!=1 ) goto done;
   aAssign = sqlite3_malloc(sideCi.nCol * (int)sizeof(int));
   if( !aAssign ){ rc = SQLITE_NOMEM; goto done; }
-  doltliteRecordInfoInit(&ancInfo);
-  doltliteRecordInfoInit(&sideInfo);
-  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
-  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
-  ancInit = 1;
-  sideInit = 1;
-  rc = prollyCursorFirst(&ancCur, &res);
-  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
-    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
-    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
-    prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-    if( (ancFlags & PROLLY_NODE_INTKEY)!=0 ){
-      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-    }else{
-      prollyCursorKey(&ancCur, &pKey, &nKey);
-      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-    }
-    if( rc!=SQLITE_OK ) break;
-    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-      doltliteParseRecord(pAncVal, nAncVal, &ancInfo);
-      doltliteParseRecord(pSideVal, nSideVal, &sideInfo);
-      if( rowFitsColumnNames(&sideCi, &ancCi, pSideVal, nSideVal, &sideInfo,
-                             pAncVal, nAncVal, &ancInfo) ){
-        sawName = 1;
-      }else if( !sawAssign ){
-        sawAssign = assignColumnsByCells(
-            &sideCi, &ancCi, pSideVal, nSideVal, &sideInfo,
-            pAncVal, nAncVal, &ancInfo, aAssign);
-      }else{
-        int *aTmp = sqlite3_malloc(sideCi.nCol * (int)sizeof(int));
-        int same = 1;
-        if( !aTmp ){ rc = SQLITE_NOMEM; break; }
-        if( assignColumnsByCells(&sideCi, &ancCi, pSideVal, nSideVal, &sideInfo,
-                                 pAncVal, nAncVal, &ancInfo, aTmp) ){
-          for(i=0; i<sideCi.nCol; i++) if( aTmp[i]!=aAssign[i] ) same = 0;
-          if( !same ) sawAssign = 0;
-        }
-        sqlite3_free(aTmp);
-        if( !sawAssign ) break;
-      }
-    }
-    rc = prollyCursorNext(&ancCur);
-  }
-  doltliteRecordInfoClear(&ancInfo);
-  doltliteRecordInfoClear(&sideInfo);
-  if( rc==SQLITE_OK && !sawName && sawAssign && pzReused ){
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.pAncCi = &ancCi;
+  ctx.pSideCi = &sideCi;
+  ctx.aAssign = aAssign;
+  rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                           MERGE_WALK_PARSE_LENIENT, droppedNameRowCb, &ctx);
+  if( rc==SQLITE_OK && !ctx.sawName && ctx.sawAssign && pzReused ){
     const char *zReuse = 0;
     for(i=0; i<sideCi.nCol; i++){
       int k = colInfoIndex(&ancCi, sideCi.azName[i]);
@@ -1525,8 +1491,6 @@ int mergeRenameHoldingDroppedName(
     }
   }
 done:
-  if( ancInit ) prollyCursorClose(&ancCur);
-  if( sideInit ) prollyCursorClose(&sideCur);
   sqlite3_free(aAssign);
   doltliteFreeColInfo(&ancCi);
   doltliteFreeColInfo(&sideCi);

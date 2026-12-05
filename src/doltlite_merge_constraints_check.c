@@ -103,6 +103,38 @@ static int nextCheckClause(
   return 1;
 }
 
+typedef struct CheckViolationCtx CheckViolationCtx;
+struct CheckViolationCtx {
+  sqlite3 *db;
+  const char *zCkName;
+  const char *zExpr;
+  char *zInfo;
+};
+
+static int checkViolationRowCb(
+  sqlite3_stmt *pStmt,
+  int preExisting,
+  const char **pzInfo,
+  int *pbFreeInfo,
+  void *pCtx
+){
+  CheckViolationCtx *p = (CheckViolationCtx*)pCtx;
+  (void)pStmt; (void)preExisting;
+  if( !p->zInfo ){
+    sqlite3_str *pJson = sqlite3_str_new(p->db);
+    sqlite3_str_appendall(pJson, "{\"Name\": ");
+    doltliteMergeAppendJsonString(pJson, p->zCkName ? p->zCkName : "");
+    sqlite3_str_appendall(pJson, ", \"Expression\": ");
+    doltliteMergeAppendJsonString(pJson, p->zExpr);
+    sqlite3_str_appendchar(pJson, 1, '}');
+    p->zInfo = sqlite3_str_finish(pJson);
+    if( !p->zInfo ) return SQLITE_NOMEM;
+  }
+  *pzInfo = p->zInfo;
+  *pbFreeInfo = 0;
+  return SQLITE_OK;
+}
+
 static int checkWalkTable(
   sqlite3 *db,
   const char *zTable,
@@ -112,27 +144,13 @@ static int checkWalkTable(
   void *pCtx
 ){
   MergeConstraintWalk *pWalk = (MergeConstraintWalk*)pCtx;
+  MergeConstraintTableState st;
   int offset = 0;
-  int hasRowid = 1;
-  int bSchemaUnchanged = aAnc
-      && catalogTableSchemaMatches(aAnc, nAnc, aCur, nCur, zTable);
-  MergePkInfo pkInfo;
-  MergeChangedRows rows;
-  char *zRowid = 0;
   int rc;
 
-  memset(&pkInfo, 0, sizeof(pkInfo));
-  rc = tableHasRowid(db, zTable, &hasRowid);
+  rc = mergeConstraintTableStateInit(
+      db, zTable, 0, aAnc, nAnc, aCur, nCur, 1, 0, pWalk->pzErrMsg, &st);
   if( rc!=SQLITE_OK ) return rc;
-  if( !hasRowid ){
-    rc = loadMergePkInfo(db, zTable, &pkInfo);
-    if( rc != SQLITE_OK ) return rc;
-  }
-  rc = mergeChangedRowsLoad(db, zTable, 0, aAnc, nAnc, aCur, nCur, &rows);
-  if( rc!=SQLITE_OK ){
-    freeMergePkInfo(&pkInfo);
-    return rc;
-  }
 
   for(;;){
     char *zExpr = 0;
@@ -140,8 +158,7 @@ static int checkWalkTable(
     int clauseRc = nextCheckClause(zSql, &offset, &zExpr, &zCkName);
     char *zQuery;
     sqlite3_stmt *pQ = 0;
-    int queryStepRc = SQLITE_DONE;
-    int iRow;
+    CheckViolationCtx rowCtx;
 
     if( clauseRc <= 0 ){
       sqlite3_free(zExpr);
@@ -150,9 +167,9 @@ static int checkWalkTable(
       break;
     }
 
-    if( hasRowid ){
-      if( !zRowid ){
-        rc = loadMergeRowidSql(db, zTable, &zRowid, pWalk->pzErrMsg);
+    if( st.hasRowid ){
+      if( !st.zRowid ){
+        rc = loadMergeRowidSql(db, zTable, &st.zRowid, pWalk->pzErrMsg);
       }
       if( rc!=SQLITE_OK ){
         sqlite3_free(zExpr);
@@ -161,13 +178,13 @@ static int checkWalkTable(
       }
       zQuery = sqlite3_mprintf(
           "SELECT %s FROM main.\"%w\" NOT INDEXED WHERE %s%sNOT (%s)",
-          zRowid, zTable, rows.bUsable ? rows.zKeyPred : "",
-          rows.bUsable ? " AND " : "", zExpr);
+          st.zRowid, zTable, st.rows.bUsable ? st.rows.zKeyPred : "",
+          st.rows.bUsable ? " AND " : "", zExpr);
     }else{
       zQuery = sqlite3_mprintf(
           "SELECT %s FROM main.\"%w\" NOT INDEXED WHERE %s%sNOT (%s)",
-          pkInfo.zPkCols, zTable, rows.bUsable ? rows.zKeyPred : "",
-          rows.bUsable ? " AND " : "", zExpr);
+          st.pkInfo.zPkCols, zTable, st.rows.bUsable ? st.rows.zKeyPred : "",
+          st.rows.bUsable ? " AND " : "", zExpr);
     }
     if( !zQuery ){
       sqlite3_free(zExpr);
@@ -184,65 +201,15 @@ static int checkWalkTable(
       break;
     }
 
-    for(iRow=0; rc==SQLITE_OK && iRow<(rows.bUsable ? rows.nRow : 1); iRow++){
-      if( rows.bUsable ){
-        rc = mergeChangedRowBind(&rows, iRow, pQ);
-        if( rc!=SQLITE_OK ) break;
-      }
-      while( (queryStepRc = sqlite3_step(pQ)) == SQLITE_ROW ){
-        u8 *pKey = 0; int nKey = 0;
-        u8 *pVal = 0; int nVal = 0;
-        char *zInfo;
-        sqlite3_str *pJson;
-        int appendRc;
-        i64 intKey = 0;
-
-        rc = fetchMergeConstraintRow(db, zTable, hasRowid, &pkInfo, pQ,
-                                     &intKey, &pKey, &nKey, &pVal, &nVal);
-        if( rc == SQLITE_NOTFOUND ){ rc = SQLITE_OK; continue; }
-        if( rc != SQLITE_OK ){
-          sqlite3_free(pKey);
-          sqlite3_free(pVal);
-          break;
-        }
-
-        if( bSchemaUnchanged ){
-          int preExisting = 0;
-          rc = checkMergeConstraintRowPreExisting(
-              db, aAnc, nAnc, zTable, hasRowid, intKey, pKey, nKey, pVal, nVal,
-              &preExisting);
-          if( rc!=SQLITE_OK || preExisting ){
-            sqlite3_free(pKey);
-            sqlite3_free(pVal);
-            if( rc!=SQLITE_OK ) break;
-            continue;
-          }
-        }
-
-        pJson = sqlite3_str_new(db);
-        sqlite3_str_appendall(pJson, "{\"Name\": ");
-        doltliteMergeAppendJsonString(pJson, zCkName ? zCkName : "");
-        sqlite3_str_appendall(pJson, ", \"Expression\": ");
-        doltliteMergeAppendJsonString(pJson, zExpr);
-        sqlite3_str_appendchar(pJson, 1, '}');
-        zInfo = sqlite3_str_finish(pJson);
-        if( !zInfo ){
-          sqlite3_free(pKey);
-          sqlite3_free(pVal);
-          rc = SQLITE_NOMEM;
-          break;
-        }
-        appendRc = doltliteAppendConstraintViolation(
-            db, zTable, DOLTLITE_CV_CHECK_CONSTRAINT,
-            intKey, pKey, nKey, pVal, nVal, zInfo);
-        sqlite3_free(zInfo);
-        sqlite3_free(pKey);
-        sqlite3_free(pVal);
-        if( appendRc != SQLITE_OK ){ rc = appendRc; break; }
-        if( pWalk->pnFound ) (*pWalk->pnFound)++;
-      }
-      if( rc==SQLITE_OK && queryStepRc!=SQLITE_DONE ) rc = queryStepRc;
-    }
+    rowCtx.db = db;
+    rowCtx.zCkName = zCkName;
+    rowCtx.zExpr = zExpr;
+    rowCtx.zInfo = 0;
+    rc = mergeConstraintScanViolationStmt(
+        db, pQ, zTable, DOLTLITE_CV_CHECK_CONSTRAINT, st.hasRowid,
+        &st.pkInfo, &st.rows, aAnc, nAnc, st.bSchemaUnchanged, 0,
+        checkViolationRowCb, &rowCtx, pWalk->pnFound);
+    sqlite3_free(rowCtx.zInfo);
     setConstraintError(db, pWalk->pzErrMsg, rc);
     rc = finishConstraintStmt(pQ, rc);
     setConstraintError(db, pWalk->pzErrMsg, rc);
@@ -251,9 +218,7 @@ static int checkWalkTable(
     if( rc != SQLITE_OK ) break;
   }
 
-  freeMergePkInfo(&pkInfo);
-  mergeChangedRowsClear(&rows);
-  sqlite3_free(zRowid);
+  mergeConstraintTableStateClear(&st);
   return rc;
 }
 

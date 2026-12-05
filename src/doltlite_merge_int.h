@@ -648,6 +648,13 @@ int mergeColDefaultsLoad(const char *zSql, const char *zTable,
                          int bTrackKnown, MergeColDefaults *pOut);
 int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown);
 int doltliteColumnIsVirtual(const Table *pTab, int iCol);
+int doltliteSerialValueFromSqliteValue(
+  sqlite3_value *pVal,
+  u8 aff,
+  int bCopyBytes,
+  DoltliteSerialValue *pOut,
+  u8 **ppOwned
+);
 int doltliteColumnDefaultSerialValue(sqlite3 *db, Table *pTab, int iCol,
                                      DoltliteSerialValue *pOut, u8 **ppKeep);
 int doltlitePrepareIndexExpr(sqlite3 *db, Table *pTab, Expr *pExpr,
@@ -827,6 +834,26 @@ int mergeWithKeyRecords(sqlite3*, const char *zTable, int bDropPolicy,
                         ThreeWayDiffCallback, void*);
 void mergeVbConflictChange(
   const ThreeWayChange *p, const MergeVbSides *pSides, ThreeWayChange *pOut
+);
+
+#define MERGE_WALK_RAW           0
+#define MERGE_WALK_PARSE_LENIENT 1
+#define MERGE_WALK_PARSE_STRICT  2
+
+typedef int (*MergeSharedRowCb)(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+);
+int mergeWalkSharedRows(
+  sqlite3 *db,
+  const ProllyHash *pAncRoot,
+  const ProllyHash *pSideRoot,
+  u8 ancFlags,
+  u8 sideFlags,
+  int parseMode,
+  MergeSharedRowCb xRow,
+  void *pCtx
 );
 
 int mergeSqlNamesColumn(const char *zSql, const char *zType,

@@ -831,7 +831,7 @@ int fetchRowByPkFromTable(
                             ppKey, pnKey, ppVal, pnVal);
 }
 
-int fetchMergeConstraintRow(
+static int fetchMergeConstraintRow(
   sqlite3 *db,
   const char *zTable,
   int hasRowid,
@@ -860,7 +860,7 @@ int fetchMergeConstraintRow(
   }
 }
 
-int checkMergeConstraintRowPreExisting(
+static int checkMergeConstraintRowPreExisting(
   sqlite3 *db,
   struct TableEntry *aAnc, int nAnc,
   const char *zTable,
@@ -911,7 +911,7 @@ int doltliteMergeMainTableExists(sqlite3 *db, const char *zTable, int *pExists){
 /* Above this many changed rows a full scan is cheaper than a lookup per row. */
 #define MERGE_CHANGED_ROWS_MAX 16384
 
-void mergeChangedRowsClear(MergeChangedRows *p){
+static void mergeChangedRowsClear(MergeChangedRows *p){
   int i;
   if( p->apRec ){
     for(i=0; i<p->nRow; i++) sqlite3_free(p->apRec[i]);
@@ -1016,7 +1016,7 @@ static int mergeChangedRowsKeys(
 ** a WHERE term naming one of them by the table's own key. bUsable stays 0
 ** when only a full scan can answer: no ancestor table, a schema change, or
 ** too many rows. */
-int mergeChangedRowsLoad(
+static int mergeChangedRowsLoad(
   sqlite3 *db, const char *zTable, const char *zAlias,
   struct TableEntry *aAnc, int nAnc,
   struct TableEntry *aCur, int nCur,
@@ -1061,7 +1061,7 @@ int mergeChangedRowsLoad(
   return rc;
 }
 
-int mergeChangedRowBind(MergeChangedRows *p, int iRow, sqlite3_stmt *pStmt){
+static int mergeChangedRowBind(MergeChangedRows *p, int iRow, sqlite3_stmt *pStmt){
   DoltliteRecordInfo info = {0};
   int i, rc;
   sqlite3_reset(pStmt);
@@ -1172,6 +1172,144 @@ static void appendColumnFlagViolationPred(
   }
 }
 
+int mergeConstraintTableStateInit(
+  sqlite3 *db,
+  const char *zTable,
+  const char *zAlias,
+  struct TableEntry *aAnc, int nAnc,
+  struct TableEntry *aCur, int nCur,
+  int bLoadChangedRows,
+  int bLoadRowidSql,
+  char **pzErrMsg,
+  MergeConstraintTableState *pState
+){
+  int rc;
+  memset(pState, 0, sizeof(*pState));
+  pState->hasRowid = 1;
+  pState->bSchemaUnchanged = aAnc
+      && catalogTableSchemaMatches(aAnc, nAnc, aCur, nCur, zTable);
+  rc = tableHasRowid(db, zTable, &pState->hasRowid);
+  if( rc!=SQLITE_OK ) return rc;
+  if( !pState->hasRowid ){
+    rc = loadMergePkInfo(db, zTable, &pState->pkInfo);
+    if( rc!=SQLITE_OK ) return rc;
+  }else if( bLoadRowidSql ){
+    rc = loadMergeRowidSql(db, zTable, &pState->zRowid, pzErrMsg);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( bLoadChangedRows ){
+    rc = mergeChangedRowsLoad(
+        db, zTable, zAlias, aAnc, nAnc, aCur, nCur, &pState->rows);
+    if( rc!=SQLITE_OK ){
+      mergeConstraintTableStateClear(pState);
+      return rc;
+    }
+  }
+  return SQLITE_OK;
+}
+
+void mergeConstraintTableStateClear(MergeConstraintTableState *pState){
+  freeMergePkInfo(&pState->pkInfo);
+  mergeChangedRowsClear(&pState->rows);
+  sqlite3_free(pState->zRowid);
+  pState->zRowid = 0;
+}
+
+int mergeConstraintScanViolationStmt(
+  sqlite3 *db,
+  sqlite3_stmt *pStmt,
+  const char *zTable,
+  u8 cvType,
+  int hasRowid,
+  const MergePkInfo *pPk,
+  MergeChangedRows *pRows,
+  struct TableEntry *aAnc,
+  int nAnc,
+  int bSchemaUnchanged,
+  int bDeferPreExisting,
+  MergeConstraintRowCb xRow,
+  void *pCtx,
+  int *pnFound
+){
+  int useRows = pRows && pRows->bUsable;
+  int nIter = useRows ? pRows->nRow : 1;
+  int iRow, stepRc = SQLITE_DONE, rc = SQLITE_OK;
+
+  for(iRow=0; rc==SQLITE_OK && iRow<nIter; iRow++){
+    if( useRows ){
+      rc = mergeChangedRowBind(pRows, iRow, pStmt);
+      if( rc!=SQLITE_OK ) break;
+    }
+    while( (stepRc = sqlite3_step(pStmt))==SQLITE_ROW ){
+      u8 *pKey = 0, *pVal = 0;
+      int nKey = 0, nVal = 0;
+      i64 intKey = 0;
+      int preExisting = 0;
+      const char *zInfo = 0;
+      int bFreeInfo = 0;
+
+      rc = fetchMergeConstraintRow(db, zTable, hasRowid, pPk, pStmt,
+                                   &intKey, &pKey, &nKey, &pVal, &nVal);
+      if( rc==SQLITE_NOTFOUND ){ rc = SQLITE_OK; continue; }
+      if( rc==SQLITE_OK && bSchemaUnchanged ){
+        rc = checkMergeConstraintRowPreExisting(
+            db, aAnc, nAnc, zTable, hasRowid, intKey, pKey, nKey, pVal, nVal,
+            &preExisting);
+      }
+      if( rc==SQLITE_OK && (!preExisting || bDeferPreExisting) ){
+        rc = xRow(pStmt, preExisting, &zInfo, &bFreeInfo, pCtx);
+      }
+      if( rc==SQLITE_OK && zInfo ){
+        rc = doltliteAppendConstraintViolation(
+            db, zTable, cvType, intKey, pKey, nKey, pVal, nVal, zInfo);
+        if( rc==SQLITE_OK && pnFound ) (*pnFound)++;
+      }
+      if( bFreeInfo ) sqlite3_free((char*)zInfo);
+      sqlite3_free(pKey);
+      sqlite3_free(pVal);
+      if( rc!=SQLITE_OK ) break;
+    }
+    if( rc==SQLITE_OK && stepRc!=SQLITE_DONE ) rc = stepRc;
+  }
+  return rc;
+}
+
+typedef struct ColFlagViolationCtx ColFlagViolationCtx;
+struct ColFlagViolationCtx {
+  sqlite3 *db;
+  char **azCols;
+  int nCols;
+  int nKeyCol;
+};
+
+static int colFlagViolationRowCb(
+  sqlite3_stmt *pStmt,
+  int preExisting,
+  const char **pzInfo,
+  int *pbFreeInfo,
+  void *pCtx
+){
+  ColFlagViolationCtx *p = (ColFlagViolationCtx*)pCtx;
+  sqlite3_str *pInfo = sqlite3_str_new(p->db);
+  char *zInfo;
+  int i, nNamed = 0;
+  (void)preExisting;
+  sqlite3_str_appendall(pInfo, "{\"Columns\": [");
+  for(i=0; i<p->nCols; i++){
+    if( sqlite3_column_int(pStmt, p->nKeyCol + i) ){
+      if( nNamed ) sqlite3_str_appendall(pInfo, ", ");
+      doltliteMergeAppendJsonString(pInfo, p->azCols[i]);
+      nNamed++;
+    }
+  }
+  sqlite3_str_appendall(pInfo, "]}");
+  zInfo = sqlite3_str_finish(pInfo);
+  if( !zInfo ) return SQLITE_NOMEM;
+  *pzInfo = zInfo;
+  *pbFreeInfo = 1;
+  return SQLITE_OK;
+}
+
 static int scanMergeColumnFlagViolations(
   sqlite3 *db,
   const char *zTable,
@@ -1182,49 +1320,26 @@ static int scanMergeColumnFlagViolations(
   int *pnFound,
   char **pzErrMsg
 ){
-  int hasRowid;
-  int nKeyCol;
-  MergePkInfo pkInfo;
-  char *zRowid = 0;
+  MergeConstraintTableState st;
+  ColFlagViolationCtx rowCtx;
   sqlite3_str *pStr;
   char *zQuery = 0;
   sqlite3_stmt *pQ = 0;
-  int i;
-  int rc;
-  int queryStepRc = SQLITE_DONE;
-  int iRow;
-  int bSchemaUnchanged = aAnc
-      && catalogTableSchemaMatches(aAnc, nAnc, aCur, nCur, zTable);
-  MergeChangedRows rows;
+  int i, rc;
 
-  memset(&pkInfo, 0, sizeof(pkInfo));
-  rc = tableHasRowid(db, zTable, &hasRowid);
+  rc = mergeConstraintTableStateInit(
+      db, zTable, 0, aAnc, nAnc, aCur, nCur, 1, 1, pzErrMsg, &st);
   if( rc!=SQLITE_OK ) return rc;
-  if( !hasRowid ){
-    rc = loadMergePkInfo(db, zTable, &pkInfo);
-    if( rc!=SQLITE_OK ) return rc;
-  }else{
-    rc = loadMergeRowidSql(db, zTable, &zRowid, pzErrMsg);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  nKeyCol = hasRowid ? 1 : pkInfo.nPk;
-  rc = mergeChangedRowsLoad(db, zTable, 0, aAnc, nAnc, aCur, nCur, &rows);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(zRowid);
-    freeMergePkInfo(&pkInfo);
-    return rc;
-  }
 
   pStr = sqlite3_str_new(db);
   sqlite3_str_appendf(pStr, "SELECT %s",
-                      hasRowid ? zRowid : pkInfo.zPkCols);
-  sqlite3_free(zRowid);
+                      st.hasRowid ? st.zRowid : st.pkInfo.zPkCols);
   for(i=0; i<nCols; i++){
     sqlite3_str_appendall(pStr, ", ");
     appendColumnFlagViolationPred(pStr, azCols[i], azExtra ? azExtra[i] : 0);
   }
   sqlite3_str_appendf(pStr, " FROM main.\"%w\" NOT INDEXED WHERE ", zTable);
-  if( rows.bUsable ) sqlite3_str_appendf(pStr, "%s AND ", rows.zKeyPred);
+  if( st.rows.bUsable ) sqlite3_str_appendf(pStr, "%s AND ", st.rows.zKeyPred);
   sqlite3_str_appendall(pStr, "(0");
   for(i=0; i<nCols; i++){
     sqlite3_str_appendall(pStr, " OR ");
@@ -1235,77 +1350,20 @@ static int scanMergeColumnFlagViolations(
   rc = mergeConstraintPrepareNoStrict(db, zTable, 0, 0, zQuery, 0, &pQ);
   sqlite3_free(zQuery);
   if( rc!=SQLITE_OK ){
-    freeMergePkInfo(&pkInfo);
-    mergeChangedRowsClear(&rows);
+    mergeConstraintTableStateClear(&st);
     return rc;
   }
 
-  for(iRow=0; rc==SQLITE_OK && iRow<(rows.bUsable ? rows.nRow : 1); iRow++){
-    if( rows.bUsable ){
-      rc = mergeChangedRowBind(&rows, iRow, pQ);
-      if( rc!=SQLITE_OK ) break;
-    }
-    while( (queryStepRc = sqlite3_step(pQ))==SQLITE_ROW ){
-      u8 *pKey = 0; int nKey = 0;
-      u8 *pVal = 0; int nVal = 0;
-      i64 intKey = 0;
-      sqlite3_str *pInfo;
-      char *zInfo;
-      int nNamed = 0;
-      int appendRc;
-
-      rc = fetchMergeConstraintRow(db, zTable, hasRowid, &pkInfo, pQ,
-                                   &intKey, &pKey, &nKey, &pVal, &nVal);
-      if( rc==SQLITE_NOTFOUND ){ rc = SQLITE_OK; continue; }
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(pKey);
-        sqlite3_free(pVal);
-        break;
-      }
-
-      if( bSchemaUnchanged ){
-        int preExisting = 0;
-        rc = checkMergeConstraintRowPreExisting(
-            db, aAnc, nAnc, zTable, hasRowid, intKey, pKey, nKey, pVal, nVal,
-            &preExisting);
-        if( rc!=SQLITE_OK || preExisting ){
-          sqlite3_free(pKey);
-          sqlite3_free(pVal);
-          if( rc!=SQLITE_OK ) break;
-          continue;
-        }
-      }
-
-      pInfo = sqlite3_str_new(db);
-      sqlite3_str_appendall(pInfo, "{\"Columns\": [");
-      for(i=0; i<nCols; i++){
-        if( sqlite3_column_int(pQ, nKeyCol + i) ){
-          if( nNamed ) sqlite3_str_appendall(pInfo, ", ");
-          doltliteMergeAppendJsonString(pInfo, azCols[i]);
-          nNamed++;
-        }
-      }
-      sqlite3_str_appendall(pInfo, "]}");
-      zInfo = sqlite3_str_finish(pInfo);
-      if( !zInfo ){
-        sqlite3_free(pKey);
-        sqlite3_free(pVal);
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      appendRc = doltliteAppendConstraintViolation(
-          db, zTable, cvType, intKey, pKey, nKey, pVal, nVal, zInfo);
-      sqlite3_free(zInfo);
-      sqlite3_free(pKey);
-      sqlite3_free(pVal);
-      if( appendRc!=SQLITE_OK ){ rc = appendRc; break; }
-      if( pnFound ) (*pnFound)++;
-    }
-    if( rc==SQLITE_OK && queryStepRc!=SQLITE_DONE ) rc = queryStepRc;
-  }
+  rowCtx.db = db;
+  rowCtx.azCols = azCols;
+  rowCtx.nCols = nCols;
+  rowCtx.nKeyCol = st.hasRowid ? 1 : st.pkInfo.nPk;
+  rc = mergeConstraintScanViolationStmt(
+      db, pQ, zTable, cvType, st.hasRowid, &st.pkInfo, &st.rows,
+      aAnc, nAnc, st.bSchemaUnchanged, 0, colFlagViolationRowCb,
+      &rowCtx, pnFound);
   rc = finishConstraintStmt(pQ, rc);
-  freeMergePkInfo(&pkInfo);
-  mergeChangedRowsClear(&rows);
+  mergeConstraintTableStateClear(&st);
   return rc;
 }
 
