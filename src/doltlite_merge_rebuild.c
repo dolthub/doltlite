@@ -144,8 +144,10 @@ static int tableSqlClusteredPkAutoindex(
   int rc;
 
   *pzName = 0;
-  rc = doltliteOpenSchemaScratchDb(0, &tmp);
+  /* Open READONLY so the scratch :memory: db never seeds a DoltLite commit. */
+  rc = sqlite3_open_v2(":memory:", &tmp, SQLITE_OPEN_READONLY, 0);
   if( rc==SQLITE_OK ){
+    sqlite3_mutex_enter(tmp->mutex);
     rc = sqlite3Init(tmp, &zErr);
     if( rc==SQLITE_OK ){
       memset(&initData, 0, sizeof(initData));
@@ -171,6 +173,7 @@ static int tableSqlClusteredPkAutoindex(
       }
     }
     sqlite3DbFree(tmp, zErr);
+    sqlite3_mutex_leave(tmp->mutex);
   }
   sqlite3_close(tmp);
   return rc;
