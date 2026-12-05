@@ -79,9 +79,8 @@ CREATE UNIQUE INDEX flex_pu_main ON t_flex(trail) WHERE trail IS NOT NULL;
 SELECT dolt_commit('-Am', 'main');
 "
 if dltest_require "rename_plus_idx_setup" "$DB3" "$SETUP3"; then
-  run_test_match "rename_plus_idx_merge" \
-    "SELECT dolt_merge('--squash','side');" \
-    "^[0-9a-f]{40}$" "$DB3"
+  run_test "rename_plus_idx_merge" \
+    "SELECT dolt_merge('--squash','side');" "0" "$DB3"
   run_test "rename_plus_idx_integrity" \
     "PRAGMA integrity_check;" "ok" "$DB3"
   run_test "rename_plus_idx_retargeted" \
@@ -176,8 +175,8 @@ CREATE UNIQUE INDEX flex_xu_18 ON t_flex(length(coalesce(r, '')));
 SELECT dolt_commit('-Am', 'main');
 "
 if dltest_require "rename_shared_idx_setup" "$DB6" "$SETUP6"; then
-  run_test_match "rename_shared_idx_merge" \
-    "SELECT dolt_merge('--squash', 'side');" "^[0-9a-f]{40}$" "$DB6"
+  run_test "rename_shared_idx_merge" \
+    "SELECT dolt_merge('--squash', 'side');" "0" "$DB6"
   run_test "rename_shared_idx_partial" \
     "SELECT sql FROM sqlite_schema WHERE name='t_flex_partial';" \
     "CREATE UNIQUE INDEX t_flex_partial ON t_flex(flex_251) WHERE flex_251 IS NOT NULL" "$DB6"

@@ -1458,8 +1458,7 @@ static int mergeRefCreateMergeCommit(
   const ProllyHash *pOurHead, const ProllyHash *pTheirHead,
   const ProllyHash *pMergedCat, const ProllyHash *pWorkingCat,
   const ProllyHash *pCleanWorkingSet, const char *zBranch,
-  const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
-  int nExtraParents
+  const char *zMessage, const char *zAuthorName, const char *zAuthorEmail
 ){
   ProllyHash commitHash;
   char hexBuf[PROLLY_HASH_SIZE*2+1];
@@ -1479,8 +1478,7 @@ static int mergeRefCreateMergeCommit(
     zCommitMsg = zDefaultMsg;
   }
   rc = doltliteCreateAndStoreCommit(db, pOurHead, pMergedCat,
-      zCommitMsg, zAuthorName, zAuthorEmail, nExtraParents ? pTheirHead : NULL,
-      nExtraParents, &commitHash);
+      zCommitMsg, zAuthorName, zAuthorEmail, pTheirHead, 1, &commitHash);
   sqlite3_free(zDefaultMsg);
   if( rc!=SQLITE_OK ){
     /* Catalog is already live; leaving it lets dolt_commit drop theirHead
@@ -2001,17 +1999,6 @@ int doltliteMergeRef(
     bRestoreOnFail = 0;
   }
 
-  /* A squash commit stores only the merged catalog. That catalog is HEAD
-  ** when the two branches already have the same tree, and when their tree
-  ** is still the merge base. Refuse before sealing the caller's BEGIN. */
-  if( squash && !noCommit
-   && (prollyHashCompare(&ourCatHash, &theirCatHash)==0
-    || prollyHashCompare(&theirCatHash, &ancCatHash)==0) ){
-    zFail = "nothing to commit";
-    rc = SQLITE_ERROR;
-    goto merge_fail;
-  }
-
   pPrevVb = doltliteSetVirtualBaseMerge(db, &vb);
   rc = doltliteMergeCatalogs(db, &ancCatHash, &ourCatHash, &theirCatHash,
                               &mergedCatHash, &nMergeConflicts, &zOwnedErr,
@@ -2129,7 +2116,7 @@ int doltliteMergeRef(
   doltliteFreeCatalog(aLocal, nLocal);
   aLocal = 0;
   nLocal = 0;
-  if( noCommit ){
+  if( noCommit || squash ){
     return mergeRefLeaveUncommitted(
         db, context, &savedState, &ourHead, &theirHead, &workingCatHash,
         &cleanWorkingSet, zBranch, !squash);
@@ -2137,7 +2124,7 @@ int doltliteMergeRef(
   return mergeRefCreateMergeCommit(
       db, context, &savedState, &ourHead, &theirHead, &mergedCatHash,
       &workingCatHash, &cleanWorkingSet,
-      zBranch, zMessage, zAuthorName, zAuthorEmail, squash ? 0 : 1);
+      zBranch, zMessage, zAuthorName, zAuthorEmail);
 
 merge_fail:
   doltliteVirtualBaseCellsFree(vb.pCheck);
@@ -2240,6 +2227,8 @@ static void doltliteMergeFunc(
 
   if( commit && noCommit ){
     zErr = "cannot define both 'commit' and 'no-commit' flags at the same time";
+  }else if( squash && commit ){
+    zErr = "flags '--squash' and '--commit' cannot be used together";
   }else if( squash && noFastForward ){
     zErr = "flags '--squash' and '--no-ff' cannot be used together";
   }else if( fastForwardOnly && (noFastForward || squash) ){

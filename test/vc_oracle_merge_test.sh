@@ -233,7 +233,8 @@ INSERT INTO t VALUES(3); SELECT dolt_commit('-am','main');"
         if [ "$mode" = squash ]; then options_args="$options_args,'--squash'"; fi
         if [ "$message" = explicit ]; then options_args="$options_args,'-m','chosen'"; fi
         options_case=$(( ${options_case:-0} + 1 ))
-        if [ "$mode" = ffonly ] && [ "$graph" = diverged ]; then
+        if { [ "$mode" = ffonly ] && [ "$graph" = diverged ]; } \
+          || { [ "$mode" = squash ] && [[ "$flags" == *"'--commit'"* ]]; }; then
           vc_oracle_error "merge_options_$options_case" "$options_setup
 SELECT dolt_merge($options_args,'source');"
         else
@@ -552,23 +553,20 @@ SELECT dolt_commit('--allow-empty', '-m', 'main empty');
 vc_oracle_error "squash_empty_nothing_to_commit" "
 $SQUASH_EMPTY
 SELECT dolt_merge('f', '--squash');
-"
-if ! grep -q "nothing to commit" \
-    "$TMPROOT/squash_empty_nothing_to_commit_err/dl.err" \
- || ! grep -q "nothing to commit" \
-    "$TMPROOT/squash_empty_nothing_to_commit_err/dt.err"; then
-  fail=$((fail+1))
-  FAILED_NAMES="$FAILED_NAMES squash_empty_message"
-  echo "  FAIL: squash_empty_message"
-  sed 's/^/      /' "$TMPROOT/squash_empty_nothing_to_commit_err/dl.err" \
-    "$TMPROOT/squash_empty_nothing_to_commit_err/dt.err"
-fi
+SELECT dolt_commit('-m', 'empty squash');
+" "" "nothing to commit"
 
-oracle_error_poststate "squash_empty_keeps_head" "
+oracle_reopen_state "squash_empty_keeps_head" "
 $SQUASH_EMPTY
 SELECT dolt_merge('f', '--squash');
-" "SELECT message || '|' || (SELECT count(*) FROM dolt_status) || '|' || (SELECT is_merging FROM dolt_merge_status) || '|' || (SELECT id || ',' || v FROM t) FROM dolt_log LIMIT 1;" \
-"SELECT concat(message, '|', (SELECT count(*) FROM dolt_status), '|', (SELECT is_merging FROM dolt_merge_status), '|', (SELECT concat(id, ',', v) FROM t)) FROM dolt_log ORDER BY commit_order DESC LIMIT 1;"
+" "SELECT concat('Q', char(9), message) FROM dolt_log LIMIT 1;
+SELECT concat('Q', char(9), count(*)) FROM dolt_status;
+SELECT concat('Q', char(9), is_merging) FROM dolt_merge_status;
+SELECT concat('Q', char(9), id, ',', v) FROM t;" \
+"SELECT concat('Q', char(9), message) FROM dolt_log ORDER BY commit_order DESC LIMIT 1;
+SELECT concat('Q', char(9), count(*)) FROM dolt_status;
+SELECT concat('Q', char(9), is_merging) FROM dolt_merge_status;
+SELECT concat('Q', char(9), id, ',', v) FROM t;"
 
 oracle "empty_merge_still_commits" "
 $SQUASH_EMPTY
@@ -592,7 +590,8 @@ SELECT dolt_checkout('main');
 UPDATE t SET v = 5 WHERE id = 1;
 SELECT dolt_commit('-am', 'main edit');
 SELECT dolt_merge('f', '--squash');
-"
+SELECT dolt_commit('-m', 'empty squash');
+" "" "nothing to commit"
 
 vc_oracle_error "squash_reverted_feature_nothing_to_commit" "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -608,7 +607,8 @@ SELECT dolt_checkout('main');
 INSERT INTO t VALUES (2, 9);
 SELECT dolt_commit('-am', 'main row');
 SELECT dolt_merge('f', '--squash');
-"
+SELECT dolt_commit('-m', 'empty squash');
+" "" "nothing to commit"
 
 oracle "squash_after_our_empty_commit_keeps_their_edit" "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -637,7 +637,7 @@ SELECT dolt_merge('f', '--squash');
 " "SELECT CONCAT('Q', CHAR(9), v) FROM t;" \
 "SELECT concat('Q', char(9), v) FROM t;"
 
-VC_ORACLE_EXPECTATION=allow-error oracle_same_session "squash_empty_txn_rollback" "
+oracle_same_session "squash_empty_txn_rollback" "
 $SQUASH_EMPTY
 BEGIN;
 SELECT dolt_merge('f', '--squash');
@@ -650,7 +650,7 @@ SELECT CONCAT('Q', CHAR(9), count(*)) FROM dolt_status;" \
 SELECT concat('Q', char(9), message) FROM dolt_log ORDER BY commit_order DESC LIMIT 1;
 SELECT concat('Q', char(9), count(*)) FROM dolt_status;"
 
-VC_ORACLE_EXPECTATION=allow-error oracle_same_session "squash_empty_txn_commit" "
+oracle_same_session "squash_empty_txn_commit" "
 $SQUASH_EMPTY
 BEGIN;
 SELECT dolt_merge('f', '--squash');

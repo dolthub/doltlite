@@ -46,6 +46,7 @@ foreach {name diverged flags merging} {
   no-ff-no-commit 0 {'--no-ff','--no-commit',} 1
   ff-squash 0 {'--squash',} 0
   three-way-no-commit 1 {'--no-commit',} 1
+  three-way-squash 1 {'--squash',} 0
   three-way-squash-no-commit 1 {'--squash','--no-commit',} 0
 } {
   foreach boundary {begin nested savepoint} {

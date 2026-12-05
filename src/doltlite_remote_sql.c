@@ -1985,10 +1985,6 @@ static void doltPullIntegrate(
           "materialize the store first");
         return;
       }
-      /* A fast-forward refuses a dirty working set below. Merge would
-      ** keep unconflicted local edits and commit them, so refuse here
-      ** too, including --no-ff and --squash. An ignored table is not
-      ** one of those edits; merge puts it back. */
       if( pullCheckNotDirty(ctx, db, cs, pSavedState, &ignoredCat)!=SQLITE_OK ){
         return;
       }

@@ -188,6 +188,13 @@ remote_flow "pull_squash_stages_without_commit" "$SEED" "$MAIN_ADVANCE" \
   "SELECT 'R|'||count(*) FROM dolt_log; SELECT 'R|'||table_name||'|'||staged||'|'||status FROM dolt_status; SELECT 'R|rows|'||count(*) FROM t;" \
   "SELECT CONCAT('R|',count(*)) FROM dolt_log; SELECT CONCAT('R|',table_name,'|',staged,'|',status) FROM dolt_status; SELECT CONCAT('R|rows|',count(*)) FROM t;"
 
+remote_flow "diverged_pull_squash_stages_without_commit" "$SEED" "$MAIN_ADVANCE" \
+  "INSERT INTO t VALUES (2,'two');
+SELECT dolt_commit('-Am','local');
+SELECT dolt_pull('--squash','origin','main');" \
+  "SELECT 'R|'||count(*) FROM dolt_log; SELECT 'R|'||table_name||'|'||staged||'|'||status FROM dolt_status; SELECT 'R|rows|'||count(*) FROM t;" \
+  "SELECT CONCAT('R|',count(*)) FROM dolt_log; SELECT CONCAT('R|',table_name,'|',staged,'|',status) FROM dolt_status; SELECT CONCAT('R|rows|',count(*)) FROM t;"
+
 echo "--- tracking ref name resolves as a ref ---"
 remote_flow "tracking_name_resolves" "$SEED" "$ADVANCE" "$FETCH" \
   "SELECT 'R|'||count(*) FROM dolt_at_t('remotes/origin/feature');" \
