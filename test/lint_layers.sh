@@ -34,6 +34,8 @@ require_file "prolly_btree_cursor_payload.c" "prolly cursor payload must stay sp
 require_file "prolly_btree_cursor_seek.c"    "prolly cursor seek must stay split"
 require_file "doltlite_branches.c"           "dolt_branches vtab must stay split"
 require_file "doltlite_checkout.c"           "doltlite checkout must stay split"
+require_file "chunk_store_io.c"              "chunk_store io must stay split"
+require_file "chunk_store_copy.c"            "chunk_store copy must stay split"
 require_file "chunk_store_lock.c"            "chunk_store lock must stay split"
 require_file "chunk_store_refs_api.c"        "chunk_store refs api must stay split"
 require_file "chunk_store_commit.c"          "chunk_store commit must stay split"
@@ -88,7 +90,9 @@ for f in "$SRCDIR"/chunk_*.c; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
   case "$base" in
-    chunk_store.c)          check_line_cap "$f" 3000 "$base" ;;
+    chunk_store.c)          check_line_cap "$f" 1700 "$base" ;;
+    chunk_store_io.c)       check_line_cap "$f" 1300 "$base" ;;
+    chunk_store_copy.c)     check_line_cap "$f" 500  "$base" ;;
     chunk_store_lock.c)     check_line_cap "$f" 1500 "$base" ;;
     chunk_store_refs_api.c) check_line_cap "$f" 1350 "$base" ;;
     chunk_store_commit.c)   check_line_cap "$f" 1250 "$base" ;;
