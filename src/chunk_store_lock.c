@@ -890,8 +890,12 @@ static int csMovedFileMatchesRefs(
                            cs->noReadLock);
   }
   if( rc==SQLITE_OK ){
-    rc = csStoreHasAnyBranchTipOrAncestor(pSrc, pCommittedRefsHash, &cand,
-                                          aBranches, nBranches, pIsOurs);
+    /* Two stores can hold the same commits: seed commits made in the same
+    ** second are byte-identical. Only the store id tells them apart. */
+    if( memcmp(cand.aStoreId, cs->aStoreId, CS_STORE_ID_SIZE)==0 ){
+      rc = csStoreHasAnyBranchTipOrAncestor(pSrc, pCommittedRefsHash, &cand,
+                                            aBranches, nBranches, pIsOurs);
+    }
     if( rc==SQLITE_OK && !*pIsOurs && lockBusy ){
       rc = SQLITE_BUSY;
     }else if( rc==SQLITE_OK && !*pIsOurs && !lockUnavailable ){

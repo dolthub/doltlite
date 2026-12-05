@@ -222,10 +222,17 @@ static int brColumn(sqlite3_vtab_cursor *c, sqlite3_context *ctx, int col){
       sqlite3_result_text(ctx, h, -1, SQLITE_TRANSIENT);
       return SQLITE_OK;
     }
-    case 6: case 7:
-
-      sqlite3_result_text(ctx, "", -1, SQLITE_STATIC);
+    case 6: case 7: {
+      const char *zRemote = 0;
+      const char *zBranch = 0;
+      if( chunkStoreFindUpstream(cs, br->zName, &zRemote, &zBranch)==SQLITE_OK ){
+        sqlite3_result_text(ctx, col==6 ? zRemote : zBranch, -1,
+                            SQLITE_TRANSIENT);
+      }else{
+        sqlite3_result_text(ctx, "", -1, SQLITE_STATIC);
+      }
       return SQLITE_OK;
+    }
     case 8: {
       int dirty = 0;
       int rc = doltliteBranchRefIsDirty(v->db, cs, br, &dirty);

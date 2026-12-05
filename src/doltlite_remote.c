@@ -1546,6 +1546,24 @@ static int scopedRemotesMatch(const RemoteRef *aCur, int nCur,
   return 1;
 }
 
+/* Upstreams are the receiver's own configuration; no push changes them. */
+static int scopedUpstreamsMatch(const RefsTable *pCur, const RefsTable *pInc){
+  int i, j;
+  if( pCur->nUpstreams!=pInc->nUpstreams ) return 0;
+  for(i=0; i<pCur->nUpstreams; i++){
+    const UpstreamRef *a = &pCur->aUpstreams[i];
+    for(j=0; j<pInc->nUpstreams; j++){
+      if( scopedSameText(pInc->aUpstreams[j].zName, a->zName) ) break;
+    }
+    if( j>=pInc->nUpstreams
+     || !scopedSameText(pInc->aUpstreams[j].zRemote, a->zRemote)
+     || !scopedSameText(pInc->aUpstreams[j].zBranch, a->zBranch) ){
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int scopedTrackingMatch(const TrackingBranch *aCur, int nCur,
                                const TrackingBranch *aInc, int nInc){
   int i, j;
@@ -1808,7 +1826,8 @@ static int remoteValidateScopedRefsUpdate(
    || !scopedNamesAreUnique(aIncTag, nIncTag, (int)sizeof(TagRef))
    || !scopedNamesAreUnique(aIncRem, nIncRem, (int)sizeof(RemoteRef))
    || !scopedNamesAreUnique(aIncSeq, nIncSeq, (int)sizeof(SequenceRef))
-   || !scopedTrackingIsUnique(aIncTrk, nIncTrk) ){
+   || !scopedTrackingIsUnique(aIncTrk, nIncTrk)
+   || !scopedUpstreamsMatch(pBasis, &inc.refs) ){
     rc = SQLITE_CONSTRAINT;
     goto done;
   }
@@ -3056,6 +3075,7 @@ static int remotePrepareCloneRefs(
     }
   }
   csFreeRemotes(pStore);
+  csFreeUpstreams(pStore);
   csFreeTracking(pStore);
   rc = chunkStoreAddRemote(pStore, zRemoteName, zUrl);
   bKeepIsBranch = zKeep && zKeep[0]
@@ -3102,6 +3122,11 @@ static int remotePrepareCloneRefs(
       }
       if( zCheckout ) rc = chunkStoreSetDefaultBranch(pStore, zCheckout);
     }
+  }
+  refsTableGetBranches(&pStore->refs, &nBranch, &aBranch);
+  for(i=0; i<nBranch && rc==SQLITE_OK; i++){
+    rc = chunkStoreSetUpstream(pStore, aBranch[i].zName, zRemoteName,
+                               aBranch[i].zName);
   }
   sqlite3_free(zKeepOwned);
   return rc;

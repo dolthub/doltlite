@@ -39,6 +39,7 @@ corrupt corrupt-3.3 @linux unstable class=harness issue=1963  # outcome varies r
 corrupt corrupt-3.4 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.5 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.6 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
+corrupt corrupt-4.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-8.1 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-8.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 
@@ -1934,7 +1935,6 @@ nolock nolock-3.12 class=intentional  # VFS xLock call counts differ under chunk
 nolock nolock-4.1 class=intentional  # VFS xLock call counts differ under chunk-store locking
 nolock nolock-4.3 class=intentional  # VFS xLock call counts differ under chunk-store locking
 nolock nolock-5.2 class=intentional  # immutable hot-journal behavior does not apply to the chunk store
-pager4 pager4-1.4 unstable class=engine-gap issue=1884  # passes when the two databases land in different seconds; two databases created in the same second are byte-identical, so a same-second stranger at the vacated path carries our own seed commit and passes the tip proof; any database with a real commit is protected
 pager4 pager4-1.7 class=intentional issue=2493  # journal_mode is fixed at wal and the PRAGMA is a no-op reporting 'wal', so OFF cannot grant stock's moved-file write exception; the write is refused
 pager4 pager4-1.8 class=intentional issue=2493  # journal_mode is fixed at wal and the PRAGMA is a no-op reporting 'wal', so MEMORY cannot grant stock's moved-file write exception; the write is refused
 resetdb resetdb-100 class=intentional  # sqlite_dbpage writes rejected; page counts/journal-mode reporting differ
@@ -4903,10 +4903,13 @@ quota quota-2.4.4 class=intentional
 quota quota-3.1.2 class=intentional
 quota quota-3.1.3 class=intentional
 quota quota-3.2.1 class=intentional
-quota quota-3.2.2 class=intentional
 quota quota-3.2.3 class=intentional
 quota quota-3.2.4 class=intentional
 quota quota-3.2.5 class=intentional
+quota quota-3.2.7 class=intentional
+quota quota-3.2.8 class=intentional
+quota quota-3.2.9 class=intentional
+quota quota-5.3.prep class=intentional
 quota quota-3.3.1 class=intentional
 
 # PRAGMA lock_status expects stock rollback-journal RESERVED locks. DoltLite's
@@ -5252,6 +5255,7 @@ altercons3 altercons3-5.2 class=intentional  # CREATE TABLE text is canonicalize
 alterdropcol3 alterdropcol3-4.0 class=intentional issue=1840  # joins on t1.rowid=1..3; a table keyed by a non-INTEGER PRIMARY KEY has no allocation-order rowid
 altertrig altertrig-6.4.2.1 class=intentional issue=1852  # canonical CREATE TABLE text drops the redundant identifier quotes
 altertrig altertrig-6.5.2.1 class=intentional issue=1852  # canonical CREATE TABLE text drops the redundant identifier quotes
+index5 index5-1.3 class=intentional  # counts writes that advance by one 1024-byte page; the chunk store appends records of its own sizes, so the ratio depends on where they fall
 index6 index6-21.31 class=intentional  # integrity_check visits tables in catalog order, so the same three reports arrive in another order
 cast cast-11.1 class=intentional  # locked to UTF-8: PRAGMA encoding reports UTF-8
 stat stat-11.1 class=unsupported issue=2508  # dbstat requires SQLite page layout

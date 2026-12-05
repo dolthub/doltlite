@@ -12,15 +12,19 @@
 #include <string.h>
 
 /* Strict: every length prefix is bounds-checked and the record must end at
-** nData. A V2 working set shares this tag and one colliding size. */
+** nData. */
 static int isCommitChunk(const u8 *data, int nData){
   const u8 *p = data;
   const u8 *pEnd = data + nData;
   int nPar;
   int i;
 
-  if( nData < 1 || *p++ != DOLTLITE_COMMIT_V2 ) return 0;
-  if( p >= pEnd ) return 0;
+  if( nData < DOLTLITE_COMMIT_HDR_SIZE + 1
+   || p[0]!=DOLTLITE_COMMIT_MAGIC0 || p[1]!=DOLTLITE_COMMIT_MAGIC1
+   || p[2]!=DOLTLITE_COMMIT_MAGIC2 || p[3]!=DOLTLITE_COMMIT_V3 ){
+    return 0;
+  }
+  p += DOLTLITE_COMMIT_HDR_SIZE;
   nPar = *p++;
   if( nPar > DOLTLITE_MAX_PARENTS ) return 0;
   if( pEnd - p < nPar*PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 8 + 6 ){
@@ -35,14 +39,21 @@ static int isCommitChunk(const u8 *data, int nData){
     if( pEnd - p < n ) return 0;
     p += n;
   }
-  return p == pEnd;
+  while( p != pEnd ){
+    u32 nExt;
+    if( pEnd - p < 5 ) return 0;
+    nExt = (u32)p[1] | ((u32)p[2]<<8) | ((u32)p[3]<<16) | ((u32)p[4]<<24);
+    p += 5;
+    if( nExt > (u32)(pEnd - p) ) return 0;
+    p += nExt;
+  }
+  return 1;
 }
 
-/* COMMIT_V2 and WS_V2 share tag 2; author+email+message of 46 bytes is
-** exactly WS_TOTAL_SIZE_V2. Order is load-bearing: a colliding check must
-** run first or reject the impostor. Misreads are not parse errors — the
-** walker treats bytes as child hashes, reports held chunks missing, and
-** the damage is permanent. Check new formats against every tag and size. */
+/* Order is load-bearing: a colliding check must run first or reject the
+** impostor. Misreads are not parse errors — the walker treats bytes as
+** child hashes, reports held chunks missing, and the damage is permanent.
+** Check new formats against every tag and size. */
 DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
   u32 m;
 
@@ -80,7 +91,7 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
     }
   }
 
-  if( nData >= 5 && data[0] == 7 ){
+  if( nData >= 5 && data[0] == CS_REFS_FORMAT ){
     return CHUNK_REFS;
   }
 
@@ -251,9 +262,9 @@ static int enumerateRefsChildren(
   DoltliteChildCb xChild,
   void *ctx
 ){
-  int rc = csDecodeRefsV7(data, nData, 0, 0, 0);
+  int rc = csDecodeRefsV8(data, nData, 0, 0, 0);
   if( rc!=SQLITE_OK ) return rc;
-  return csDecodeRefsV7(data, nData, 0, xChild, ctx);
+  return csDecodeRefsV8(data, nData, 0, xChild, ctx);
 }
 
 int doltliteEnumerateChunkChildren(

@@ -121,25 +121,6 @@ int doltliteBtreeNocaseNulInsert(BtCursor *pCur, const u8 *pRec, int nRec){
   return rc;
 }
 
-int doltliteBtreeNumericDescInsert(
-  BtCursor *pCur, const u8 *pSortKey, int nSortKey
-){
-  struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
-  int has = 0;
-  int rc;
-  if( !pTE || (pTE->numericDescState!=1
-            && !(pTE->orderedPlanMask & ORDERED_PLAN_NUMERIC)) ){
-    return SQLITE_OK;
-  }
-  rc = sortKeyHasWideNumericDesc(pSortKey, nSortKey, &has);
-  if( rc==SQLITE_OK && has ){
-    pTE->numericDescState = 0;
-    pTE->orderedPlanMask &= ~ORDERED_PLAN_NUMERIC;
-    sqlite3ExpirePreparedStatements(pCur->pBtree->db, 1);
-  }
-  return rc;
-}
-
 static void orderedPlanNote(struct TableEntry *pTE, u8 kind, int has){
   if( has ) return;
   pTE->orderedPlanMask |= kind;
@@ -158,7 +139,6 @@ void doltliteBtreeDropOrderMemos(Btree *pBtree){
     pTE->orderedPlanMask = 0;
     pTE->nocaseNulState = 0;
     pTE->nocaseNulMaskValid = 0;
-    pTE->numericDescState = 0;
   }
   /* A statement-level rollback runs under statements still in flight;
   ** they finish on their plan and only re-prepare on their next run. */
@@ -172,13 +152,6 @@ struct NocaseNulCheckCtx {
   int nKeyCol;
   const char *const *azColl;
 };
-
-static int checkWideNumericDescCb(
-  const u8 *pBuf, int nBuf, void *pCtx, int *pHas
-){
-  (void)pCtx;
-  return sortKeyHasWideNumericDesc(pBuf, nBuf, pHas);
-}
 
 static int checkNocaseNulCb(
   const u8 *pBuf, int nBuf, void *pCtx, int *pHas
@@ -270,36 +243,6 @@ static int carryNegativeOrderMemo(
       && !has;
 }
 
-int sqlite3BtreeProllyIndexHasWideNumericDesc(
-  Btree *pBtree,
-  Pgno iTable,
-  int *pHas
-){
-  struct TableEntry *pTE = findTable(pBtree, iTable);
-  int rc, hitPending = 0;
-  *pHas = 0;
-  if( !pTE ) return SQLITE_CORRUPT;
-  /* A memo covers the edits pending when it was taken, and every insert
-  ** since has been checked on its way in: one bringing a wide key drops
-  ** the memo. Walking the pending edits again on each plan made a
-  ** transaction of writes and reads quadratic. */
-  if( pTE->numericDescState
-   && prollyHashCompare(&pTE->numericDescRoot, &pTE->root)==0 ){
-    *pHas = pTE->numericDescState==2;
-    orderedPlanNote(pTE, ORDERED_PLAN_NUMERIC, *pHas);
-    return SQLITE_OK;
-  }
-  rc = indexScanEntries(pBtree, pTE, 0, checkWideNumericDescCb, 0,
-                        pHas, &hitPending);
-  if( hitPending ) return rc;
-  if( rc==SQLITE_OK ){
-    pTE->numericDescRoot = pTE->root;
-    pTE->numericDescState = *pHas ? 2 : 1;
-    orderedPlanNote(pTE, ORDERED_PLAN_NUMERIC, *pHas);
-  }
-  return btreeReadResult(pBtree, rc);
-}
-
 int sqlite3BtreeProllyIndexHasNocaseNul(
   Btree *pBtree,
   Pgno iTable,
@@ -382,27 +325,6 @@ void doltliteBtreeCarryNocaseNulMemo(
   }else{
     pTE->nocaseNulState = 0;
     pTE->nocaseNulMaskValid = 0;
-  }
-}
-
-/* As above for the wide-numeric memo, which the insert path keeps the same
-** way; without the carry every commit that touches the index costs the next
-** plan a scan of it. */
-void doltliteBtreeCarryNumericDescMemo(
-  struct TableEntry *pTE,
-  ProllyMutMap *pMap,
-  const ProllyHash *pNewRoot
-){
-  if( !pTE ) return;
-  if( pTE->numericDescState!=1
-   || prollyHashCompare(&pTE->numericDescRoot, &pTE->root)!=0 ){
-    pTE->numericDescState = 0;
-    return;
-  }
-  if( carryNegativeOrderMemo(pMap, 0, checkWideNumericDescCb, 0) ){
-    pTE->numericDescRoot = *pNewRoot;
-  }else{
-    pTE->numericDescState = 0;
   }
 }
 
@@ -1753,8 +1675,7 @@ int prollyBtreeClose(Btree *p){
   sqlite3_free(p->zTxnLeaving);
   sqlite3_free(p->zCommandBranch);
   sqlite3_free(p->zCommandParkedBranch);
-  sqlite3_free(p->zAuthorName);
-  sqlite3_free(p->zAuthorEmail);
+  doltliteFreeSessionIdentity(p);
   sqlite3_free(p->zRebaseOrigBranch);
   sqlite3_free(p->zRebaseReturnBranch);
   doltliteNonlocalFree(p->pNonlocal);

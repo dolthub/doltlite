@@ -125,6 +125,18 @@ void csFreeRemotes(ChunkStore *cs){
   cs->refs.nRemotes = 0;
 }
 
+void csFreeUpstreams(ChunkStore *cs){
+  int k;
+  for(k=0; k<cs->refs.nUpstreams; k++){
+    sqlite3_free(cs->refs.aUpstreams[k].zName);
+    sqlite3_free(cs->refs.aUpstreams[k].zRemote);
+    sqlite3_free(cs->refs.aUpstreams[k].zBranch);
+  }
+  sqlite3_free(cs->refs.aUpstreams);
+  cs->refs.aUpstreams = 0;
+  cs->refs.nUpstreams = 0;
+}
+
 void csFreeTracking(ChunkStore *cs){
   int k;
   for(k=0; k<cs->refs.nTracking; k++){
@@ -316,6 +328,7 @@ void csFreeRefsState(ChunkStore *cs){
   csFreeRemotes(cs);
   csFreeTracking(cs);
   csFreeSequences(cs);
+  csFreeUpstreams(cs);
   sqlite3_free(cs->refs.zDefaultBranch);
   cs->refs.zDefaultBranch = 0;
   cs->refs.bDefaultExplicit = 0;
@@ -422,7 +435,7 @@ static int refsAllocArray(void **ppArray, int n, sqlite3_uint64 nElem){
   return SQLITE_OK;
 }
 
-int csDecodeRefsV7(
+int csDecodeRefsV8(
   const u8 *data,
   int nData,
   RefsTable *pRefs,
@@ -438,6 +451,7 @@ int csDecodeRefsV7(
   int nRemotes;
   int nTracking;
   int nSequences;
+  int nUpstreams;
   int hasDefaultBranch = 0;
   int i;
   int rc;
@@ -446,7 +460,7 @@ int csDecodeRefsV7(
   reader.p = data;
   reader.n = nData;
   rc = refsTake(&reader, 1, &pVersion);
-  if( rc!=SQLITE_OK || pVersion[0]!=7 ) return SQLITE_CORRUPT;
+  if( rc!=SQLITE_OK || pVersion[0]!=CS_REFS_FORMAT ) return SQLITE_CORRUPT;
   rc = refsReadStringView(&reader,
       pRefs ? &pRefs->zDefaultBranch : 0,
       &pDefaultBranch, &nDefaultBranch);
@@ -573,6 +587,22 @@ int csDecodeRefsV7(
     }
     if( rc!=SQLITE_OK ) return rc;
   }
+
+  rc = refsReadCount(&reader, 12, &nUpstreams);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pRefs ){
+    rc = refsAllocArray((void**)&pRefs->aUpstreams, nUpstreams,
+                        sizeof(UpstreamRef));
+    if( rc!=SQLITE_OK ) return rc;
+    pRefs->nUpstreams = nUpstreams;
+  }
+  for(i=0; i<nUpstreams; i++){
+    UpstreamRef *pUp = pRefs ? &pRefs->aUpstreams[i] : 0;
+    rc = refsReadString(&reader, pUp ? &pUp->zName : 0);
+    if( rc==SQLITE_OK ) rc = refsReadString(&reader, pUp ? &pUp->zRemote : 0);
+    if( rc==SQLITE_OK ) rc = refsReadString(&reader, pUp ? &pUp->zBranch : 0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   return reader.n==0 ? SQLITE_OK : SQLITE_CORRUPT;
 }
 
@@ -580,7 +610,7 @@ int csDeserializeRefs(ChunkStore *cs, const u8 *data, int nData){
   ChunkStore tmp;
   int rc;
   memset(&tmp, 0, sizeof(tmp));
-  rc = csDecodeRefsV7(data, nData, &tmp.refs, 0, 0);
+  rc = csDecodeRefsV8(data, nData, &tmp.refs, 0, 0);
   if( rc!=SQLITE_OK ){
     csFreeRefsState(&tmp);
     return rc;
@@ -593,7 +623,7 @@ int csDeserializeRefs(ChunkStore *cs, const u8 *data, int nData){
 int csDeserializeRefsIntoTemp(ChunkStore *pTmp, const u8 *data, int nData){
   int rc;
   memset(pTmp, 0, sizeof(*pTmp));
-  rc = csDecodeRefsV7(data, nData, &pTmp->refs, 0, 0);
+  rc = csDecodeRefsV8(data, nData, &pTmp->refs, 0, 0);
   if( rc!=SQLITE_OK ) csFreeRefsState(pTmp);
   return rc;
 }
@@ -655,6 +685,11 @@ static int refsMergeTagEqual(const TagRef *a, const TagRef *b){
 
 static int refsMergeRemoteEqual(const RemoteRef *a, const RemoteRef *b){
   return refsMergeStrEqual(a->zUrl, b->zUrl);
+}
+
+static int refsMergeUpstreamEqual(const UpstreamRef *a, const UpstreamRef *b){
+  return refsMergeStrEqual(a->zRemote, b->zRemote)
+      && refsMergeStrEqual(a->zBranch, b->zBranch);
 }
 
 static int refsMergeTrackingEqual(const TrackingBranch *a, const TrackingBranch *b){
@@ -822,6 +857,27 @@ static void refsMergeRemoteFree(void *pEntry){
   sqlite3_free(r->zUrl);
 }
 
+static int refsMergeUpstreamFind(const void *aBase, int n, const void *pEntry){
+  return csFindNamedRef(aBase, n, sizeof(UpstreamRef), *(char* const*)pEntry);
+}
+
+static int refsMergeUpstreamCopy(void *pDst, const void *pSrc){
+  const UpstreamRef *s = (const UpstreamRef*)pSrc;
+  UpstreamRef *d = (UpstreamRef*)pDst;
+  memset(d, 0, sizeof(*d));
+  d->zName = sqlite3_mprintf("%s", s->zName);
+  d->zRemote = sqlite3_mprintf("%s", s->zRemote);
+  d->zBranch = sqlite3_mprintf("%s", s->zBranch);
+  return d->zName==0 || d->zRemote==0 || d->zBranch==0;
+}
+
+static void refsMergeUpstreamFree(void *pEntry){
+  UpstreamRef *r = (UpstreamRef*)pEntry;
+  sqlite3_free(r->zName);
+  sqlite3_free(r->zRemote);
+  sqlite3_free(r->zBranch);
+}
+
 static int refsMergeTrackingCopy(void *pDst, const void *pSrc){
   const TrackingBranch *s = (const TrackingBranch*)pSrc;
   TrackingBranch *d = (TrackingBranch*)pDst;
@@ -843,7 +899,7 @@ int csMergeSavedRefsOntoDisk(
   const SavedRefsState *pLocal,
   const RefsTable *pBase
 ){
-  RefsMergeCat aCat[4];
+  RefsMergeCat aCat[5];
   int pass, i, rc;
 
   memset(aCat, 0, sizeof(aCat));
@@ -887,6 +943,16 @@ int csMergeSavedRefsOntoDisk(
   aCat[3].xFreeEntry = refsMergeTrackingFree;
   aCat[3].xFind = refsMergeTrackingFind;
 
+  aCat[4].aLocal = pLocal->aUpstreams; aCat[4].nLocal = pLocal->nUpstreams;
+  aCat[4].aBase = pBase->aUpstreams;   aCat[4].nBase = pBase->nUpstreams;
+  aCat[4].paDisk = (void**)&cs->refs.aUpstreams;
+  aCat[4].pnDisk = &cs->refs.nUpstreams;
+  aCat[4].stride = (int)sizeof(UpstreamRef);
+  aCat[4].xEqual = (int(*)(const void*,const void*))refsMergeUpstreamEqual;
+  aCat[4].xCopyInto = refsMergeUpstreamCopy;
+  aCat[4].xFreeEntry = refsMergeUpstreamFree;
+  aCat[4].xFind = refsMergeUpstreamFind;
+
   {
     const char *zL = pLocal->zDefaultBranch;
     const char *zB = pBase->zDefaultBranch;
@@ -903,7 +969,7 @@ int csMergeSavedRefsOntoDisk(
   }
 
   for(pass=0; pass<2; pass++){
-    for(i=0; i<4; i++){
+    for(i=0; i<5; i++){
       rc = refsMergeCategory(&aCat[i], pass==0);
       if( rc!=SQLITE_OK ) return rc;
     }

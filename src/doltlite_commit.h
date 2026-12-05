@@ -5,7 +5,21 @@
 #include "sqliteInt.h"
 #include "prolly_hash.h"
 
-#define DOLTLITE_COMMIT_V2 2
+#define DOLTLITE_COMMIT_V3 3
+
+/* Every commit record starts with these four bytes, so a chunk is classified
+** by its header and never by how its lengths happen to add up. */
+#define DOLTLITE_COMMIT_MAGIC0 'D'
+#define DOLTLITE_COMMIT_MAGIC1 'C'
+#define DOLTLITE_COMMIT_MAGIC2 'M'
+#define DOLTLITE_COMMIT_HDR_SIZE 4
+
+/* A commit record ends with extension fields: (tag, u32 length, bytes),
+** tags strictly ascending so the encoding is canonical. A reader skips an
+** unknown tag only when it has DOLTLITE_COMMIT_EXT_IGNORABLE set. */
+#define DOLTLITE_COMMIT_EXT_IGNORABLE 0x80
+/* Detached signature over the record with this field left out. */
+#define DOLTLITE_COMMIT_EXT_SIGNATURE 0x81
 
 #define DOLTLITE_MAX_PARENTS 8
 
@@ -15,15 +29,20 @@ struct DoltliteCommit {
   ProllyHash parentHash;
   ProllyHash catalogHash;
   i64 timestamp;
+  int iMillis;
   char *zName;
   char *zEmail;
   char *zMessage;
 
   ProllyHash aParents[DOLTLITE_MAX_PARENTS];
   int nParents;
+  u8 *aSignature;
+  int nSignature;
 };
 
 int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut);
+/* The bytes a signature covers: the record without its signature field. */
+int doltliteCommitSignedPayload(const DoltliteCommit *c, u8 **ppOut, int *pnOut);
 
 int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c);
 

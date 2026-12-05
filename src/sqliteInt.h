@@ -2914,7 +2914,6 @@ struct Index {
                            ** expression, or a reference to a VIRTUAL column */
 #ifdef DOLTLITE_PROLLY
   unsigned bNocaseNul:1;
-  unsigned bNumericDesc:1;
   /* Only undo bUnordered when the storage guard, not ANALYZE, set it. */
   unsigned bProllyUnordered:1;
 #endif

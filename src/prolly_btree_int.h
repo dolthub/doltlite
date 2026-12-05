@@ -454,6 +454,12 @@ struct Btree {
   char *zBranch;
   char *zAuthorName;
   char *zAuthorEmail;
+  int (*xCommitSign)(void*, const char*, const unsigned char*, int,
+                     unsigned char**, int*, char**);
+  void *pCommitSignArg;
+  char *zSigningKey;
+  char *zSignErr;
+  u8 bSignNext;
   u8 isDetached;
   ProllyHash headCommit;
   DoltVcState vc;
@@ -891,10 +897,7 @@ void refreshCursorRoot(BtCursor*);
 int applyMutMapToTableRoot(BtShared*, struct TableEntry*, ProllyMutMap*);
 void doltliteBtreeCarryNocaseNulMemo(struct TableEntry*, ProllyMutMap*,
                                      const ProllyHash*);
-void doltliteBtreeCarryNumericDescMemo(struct TableEntry*, ProllyMutMap*,
-                                       const ProllyHash*);
 int doltliteBtreeNocaseNulInsert(BtCursor*, const u8*, int);
-int doltliteBtreeNumericDescInsert(BtCursor*, const u8*, int);
 void doltliteBtreeDropOrderMemos(Btree*);
 int flushAllPending(Btree*, BtShared*, Pgno);
 void doltliteBtreeReleasePresence(Btree *p);
@@ -939,6 +942,7 @@ void doltliteBtreeBackupFinish(Btree*);
 void doltliteInvalidateBtreeWorkingState(Btree*);
 int doltliteBtreePrepareBackupBranch(Btree*, ChunkStore*, char**, ProllyHash*);
 void doltliteBtreeInstallBackupBranch(Btree*, char*);
+void doltliteFreeSessionIdentity(Btree*);
 BtShared *doltliteGetBtShared(sqlite3*);
 ProllyCache *doltliteGetCache(sqlite3*);
 int doltliteRegister(sqlite3*);

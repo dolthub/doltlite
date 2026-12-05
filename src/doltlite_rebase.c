@@ -382,7 +382,7 @@ static int rebaseOrderReplayCommits(
     p = &aAll[nAll++];
     memset(p, 0, sizeof(*p));
     p->hash = cur;
-    p->timestamp = c.timestamp;
+    p->timestamp = c.timestamp*1000 + c.iMillis;
     p->height = -1;
     nParents = doltliteCommitParentCount(&c);
     if( nParents>DOLTLITE_MAX_PARENTS ) nParents = DOLTLITE_MAX_PARENTS;

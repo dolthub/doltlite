@@ -625,7 +625,6 @@ static int indexMovetoCustomCollation(
   ** bytes after a NUL, so an equality seek has to compare the records. */
   hasNocaseNul = unpackedRecordHasNocaseNul(pCur->pKeyInfo, pIdxKey);
   if( !hasNocaseNul
-   && !sortKeyUnpackedHasWideNumericDesc(pCur->pKeyInfo, pIdxKey)
    && (!(exactMutMapKey || pIdxKey->nField >= pCur->pKeyInfo->nAllField)
        || !keyInfoHasUnsupportedCollation(
             pCur->pKeyInfo,
@@ -1031,8 +1030,8 @@ static int positionBeforeBound(
 ** key inside the b-tree search; here the same position is the predecessor
 ** of the prefix's successor. An exact numeric prefix is also a byte prefix
 ** of the 18-byte inexact neighbours that sort right after its matches, so
-** when the landing is one of those the bound moves to prefix+0x80, which
-** every neighbour starts with and no field start does. */
+** when the landing is one of those the bound moves to prefix plus the
+** extension marker, which every neighbour starts with and no field does. */
 static int indexMovetoPrefixLast(
   BtCursor *pCur,
   UnpackedRecord *pIdxKey,
@@ -1082,7 +1081,7 @@ static int indexMovetoPrefixLast(
     pBound = sqlite3_malloc(nSortKey+1);
     if( !pBound ) return SQLITE_NOMEM;
     memcpy(pBound, pSortKey, nSortKey);
-    pBound[nSortKey] = 0x80;
+    pBound[nSortKey] = SORTKEY_NUM_EXT;
     nBound = nSortKey+1;
   }
   /* First/Last/Previous cleared the cached seek key the following
@@ -1504,7 +1503,6 @@ int sqlite3BtreeProllyCachedIndexKeyCompare(
 ){
   const u8 *pKey = 0;
   int nKey = 0;
-  int bAscBeforeDesc = 0;
   int rc;
 
   if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey ){
@@ -1513,17 +1511,11 @@ int sqlite3BtreeProllyCachedIndexKeyCompare(
   if( pCur->eState!=CURSOR_VALID || !pIdxKey || !pCur->pKeyInfo ){
     return SQLITE_NOTFOUND;
   }
-  /* Sort keys disagree with SQL order on custom collations, NOCASE NULs,
-  ** and ASC wide numerics preceding a DESC column. */
+  /* Sort keys disagree with SQL order on custom collations and NOCASE
+  ** NULs. */
   if( !bStorageOrder ){
     if( keyInfoHasUnsupportedCollation(pCur->pKeyInfo, (int)pIdxKey->nField)
      || unpackedRecordHasNocaseNul(pCur->pKeyInfo, pIdxKey) ){
-      return SQLITE_NOTFOUND;
-    }
-    bAscBeforeDesc = sortKeyInfoHasAscBeforeDesc(pCur->pKeyInfo,
-                                                 (int)pIdxKey->nField);
-    if( bAscBeforeDesc
-     && sortKeyUnpackedHasWideNumericDesc(pCur->pKeyInfo, pIdxKey) ){
       return SQLITE_NOTFOUND;
     }
   }
@@ -1536,13 +1528,6 @@ int sqlite3BtreeProllyCachedIndexKeyCompare(
 
   rc = currentMergedKey(pCur, &pKey, &nKey);
   if( rc!=SQLITE_OK ) return rc;
-
-  if( bAscBeforeDesc ){
-    int hasWideDesc = 0;
-    int rc = sortKeyHasWideNumericDesc(pKey, nKey, &hasWideDesc);
-    if( rc!=SQLITE_OK ) return rc;
-    if( hasWideDesc ) return SQLITE_NOTFOUND;
-  }
 
   if( prollyBtCursorCursorHasHint(pCur, BTREE_SEEK_EQ)
    && pCur->nSeekSortKey>0

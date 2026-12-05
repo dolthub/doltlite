@@ -808,7 +808,7 @@ static void run_serialize_deserialize(void){
           "SELECT dolt_branch('feature');"
           "INSERT INTO t VALUES(3,'working');")==SQLITE_OK);
   pData = sqlite3_serialize(db, "main", &nData, 0);
-  check("serialize_native_image", pData!=0 && nData>168
+  check("serialize_native_image", pData!=0 && nData>CHUNK_MANIFEST_SIZE
         && memcmp(pData, "CTLD", 4)==0);
   f = fopen(imagePath, "wb");
   check("serialize_image_file_open", f!=0);
@@ -970,7 +970,7 @@ static void run_serialize_deserialize(void){
   check("serialize_empty_dest_open", open_db(":memory:", &emptyDest)==SQLITE_OK);
   if( emptySrc && emptyDest ){
     pEmpty = sqlite3_serialize(emptySrc, 0, &nEmpty, 0);
-    check("serialize_empty_image", pEmpty!=0 && nEmpty>168);
+    check("serialize_empty_image", pEmpty!=0 && nEmpty>CHUNK_MANIFEST_SIZE);
     if( pEmpty ){
       rc = sqlite3_deserialize(emptyDest, 0, pEmpty, nEmpty, nEmpty,
           SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);
@@ -5696,8 +5696,18 @@ static void run_chunk_walk_corruption(void){
       0, 0, 0, 0,
       0, 0, 0, 0
     };
-    static const u8 currentRefsV7[] = {
+    static const u8 legacyRefsV7[] = {
       7,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0
+    };
+    static const u8 currentRefsV8[] = {
+      CS_REFS_FORMAT,
+      0, 0, 0, 0,
       0, 0, 0, 0,
       0, 0, 0, 0,
       0, 0, 0, 0,
@@ -5711,9 +5721,12 @@ static void run_chunk_walk_corruption(void){
     rc = doltliteEnumerateChunkChildren(legacyRefsV6,
                                         (int)sizeof(legacyRefsV6), 0, 0);
     check("legacy_refs_v6_is_corrupt_to_chunk_walk", rc==SQLITE_CORRUPT);
-    rc = doltliteEnumerateChunkChildren(currentRefsV7,
-                                        (int)sizeof(currentRefsV7), 0, 0);
-    check("current_refs_v7_is_accepted_by_chunk_walk", rc==SQLITE_OK);
+    rc = doltliteEnumerateChunkChildren(legacyRefsV7,
+                                        (int)sizeof(legacyRefsV7), 0, 0);
+    check("legacy_refs_v7_is_corrupt_to_chunk_walk", rc==SQLITE_CORRUPT);
+    rc = doltliteEnumerateChunkChildren(currentRefsV8,
+                                        (int)sizeof(currentRefsV8), 0, 0);
+    check("current_refs_v8_is_accepted_by_chunk_walk", rc==SQLITE_OK);
   }
 }
 
@@ -20306,7 +20319,7 @@ static void run_refs_deserialize_overflow_guard(void){
     u8 *p = buf;
     ChunkStore cs;
     int n, rc;
-    *p++ = 7;                                 /* version */
+    *p++ = CS_REFS_FORMAT;                    /* version */
     CS_WRITE_U32(p, 4); p += 4;               /* default branch name length */
     memcpy(p, "main", 4); p += 4;
     CS_WRITE_U32(p, 1); p += 4;               /* nBranches */
@@ -20318,6 +20331,7 @@ static void run_refs_deserialize_overflow_guard(void){
     CS_WRITE_U32(p, 0); p += 4;               /* nRemotes */
     CS_WRITE_U32(p, 0); p += 4;               /* nTracking */
     CS_WRITE_U32(p, 0); p += 4;               /* nSequences */
+    CS_WRITE_U32(p, 0); p += 4;               /* nUpstreams */
     n = (int)(p - buf);
 
     memset(&cs, 0, sizeof(cs));
@@ -20599,7 +20613,7 @@ static void storageFormatCheckNotadb(
   sqlite3_close(db);
 }
 
-static void run_storage_format_v12(void){
+static void run_storage_format_v13(void){
   sqlite3 *db = 0;
   ChunkStore *cs;
   ProllyHash wsHash;
@@ -20613,22 +20627,22 @@ static void run_storage_format_v12(void){
   char dbpath[256];
 
   printf("=== Storage Format Version 12 Test ===\n\n");
-  make_dbpath(dbpath, sizeof(dbpath), "test_storage_format_v12");
+  make_dbpath(dbpath, sizeof(dbpath), "test_storage_format_v13");
   removeDbFiles(dbpath);
   memset(&commit, 0, sizeof(commit));
 
-  check("storage_v12_open", open_db(dbpath, &db)==SQLITE_OK);
-  check("storage_v12_setup", execSql(db,
+  check("storage_v13_open", open_db(dbpath, &db)==SQLITE_OK);
+  check("storage_v13_setup", execSql(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
     "CREATE INDEX idx_v ON t(v);"
     "INSERT INTO t VALUES(1,'a');"
-    "SELECT dolt_commit('-A', '-m', 'v12');")==SQLITE_OK);
+    "SELECT dolt_commit('-A', '-m', 'v13');")==SQLITE_OK);
   cs = doltliteGetChunkStore(db);
-  check("storage_v12_chunk_store", cs!=0);
+  check("storage_v13_chunk_store", cs!=0);
 
   rc = chunkStoreGetBranchWorkingSet(cs, "main", &wsHash);
   if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &wsHash, &pData, &nData);
-  check("storage_v12_working_set_is_v5",
+  check("storage_v13_working_set_is_v5",
         rc==SQLITE_OK && nData>0 && pData[0]==WS_FORMAT_VERSION_V5);
   sqlite3_free(pData);
   pData = 0;
@@ -20637,45 +20651,45 @@ static void run_storage_format_v12(void){
   doltliteGetSessionHead(db, &headHash);
   rc = doltliteLoadCommit(db, &headHash, &commit);
   if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &commit.catalogHash, &pData, &nData);
-  check("storage_v12_catalog_is_v5",
+  check("storage_v13_catalog_is_v5",
         rc==SQLITE_OK && nData>0 && pData[0]==CATALOG_FORMAT_V5);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;
 
   rc = chunkStoreGet(cs, &headHash, &pData, &nData);
-  check("storage_v12_commit_is_v2",
-        rc==SQLITE_OK && nData>0 && pData[0]==DOLTLITE_COMMIT_V2);
+  check("storage_v13_commit_is_v3",
+        rc==SQLITE_OK && nData>3 && pData[0]==DOLTLITE_COMMIT_MAGIC0 && pData[3]==DOLTLITE_COMMIT_V3);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;
 
   rc = chunkStoreSerializeRefsToBlob(cs, &pData, &nData);
-  check("storage_v12_refs_are_v7",
-        rc==SQLITE_OK && nData>0 && pData[0]==7);
+  check("storage_v13_refs_are_v8",
+        rc==SQLITE_OK && nData>0 && pData[0]==CS_REFS_FORMAT);
   sqlite3_free(pData);
   doltliteCommitClear(&commit);
 
   sqlite3_close(db);
   db = 0;
-  check("storage_v12_header_read",
+  check("storage_v13_header_read",
         storageFormatReadHeader(dbpath, &magic, &version));
-  check("storage_v12_header_magic", magic==CHUNK_STORE_MAGIC);
-  check("storage_v12_header_version", version==CHUNK_STORE_VERSION);
+  check("storage_v13_header_magic", magic==CHUNK_STORE_MAGIC);
+  check("storage_v13_header_version", version==CHUNK_STORE_VERSION);
 
-  check("storage_v12_patch_v13", storageFormatWriteU32(dbpath, 4, 13));
-  storageFormatCheckNotadb(dbpath, "storage_v12_v13_open",
-                          "storage_v12_v13_returns_exact_notadb");
+  check("storage_v13_patch_v14", storageFormatWriteU32(dbpath, 4, 14));
+  storageFormatCheckNotadb(dbpath, "storage_v13_v14_open",
+                          "storage_v13_v14_returns_exact_notadb");
 
-  check("storage_v12_patch_v11", storageFormatWriteU32(dbpath, 4, 11));
-  storageFormatCheckNotadb(dbpath, "storage_v12_v11_open",
-                          "storage_v12_v11_returns_exact_notadb");
+  check("storage_v13_patch_v12", storageFormatWriteU32(dbpath, 4, 12));
+  storageFormatCheckNotadb(dbpath, "storage_v13_v12_open",
+                          "storage_v13_v12_returns_exact_notadb");
 
-  check("storage_v12_restore_version", storageFormatWriteU32(dbpath, 4, 12));
-  check("storage_v12_patch_magic",
+  check("storage_v13_restore_version", storageFormatWriteU32(dbpath, 4, 13));
+  check("storage_v13_patch_magic",
         storageFormatWriteU32(dbpath, 0, 0x01234567));
-  storageFormatCheckNotadb(dbpath, "storage_v12_bad_magic_open",
-                          "storage_v12_bad_magic_returns_exact_notadb");
+  storageFormatCheckNotadb(dbpath, "storage_v13_bad_magic_open",
+                          "storage_v13_bad_magic_returns_exact_notadb");
 
   removeDbFiles(dbpath);
 }
@@ -26137,7 +26151,7 @@ static void run_remote_sql_guards_readonly_detached_write_stmt(void){
 
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
-  { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
+  { "storage_format_v13", "Storage Format Version 13 Test", run_storage_format_v13 },
   { "directonly_dolt_functions", "Direct-Only Dolt Functions Test", run_directonly_dolt_functions },
   { "refs_deserialize_overflow_guard", "Refs Deserialize Overflow Guard Test", run_refs_deserialize_overflow_guard },
   { "alter_default_authorizer", "ALTER Default Authorizer Test", run_alter_default_authorizer },

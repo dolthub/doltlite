@@ -2309,6 +2309,8 @@ int doltliteMutateRefsExpected(
   void *pArg
 );
 int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg);
+int doltliteSetBranchUpstream(sqlite3 *db, const char *zBranch,
+                              const char *zRemote, const char *zRemoteBranch);
 void doltliteTestCrashFinalize(const char *zOperation);
 void doltliteTestFailNextVcSeal(void);
 void doltliteTestSetBeforeRefInstallHook(void (*xHook)(void*), void *pArg);
@@ -2330,6 +2332,10 @@ int doltliteMergeAutocommitTxnEnd(sqlite3 *db, int bBegan, int rc);
 
 const char *doltliteGetAuthorName(sqlite3 *db);
 int doltliteSetAuthorName(sqlite3 *db, const char *zName);
+const char *doltliteGetSigningKey(sqlite3 *db);
+int doltliteSetSigningKey(sqlite3 *db, const char *zKey);
+void doltliteSetSignNext(sqlite3 *db, int bSign);
+char *doltliteTakeSignError(sqlite3 *db);
 const char *doltliteGetAuthorEmail(sqlite3 *db);
 int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail);
 
