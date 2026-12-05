@@ -1600,7 +1600,13 @@ doltlite_cherry_pick.o:	$(TOP)/src/doltlite_cherry_pick.c $(DEPS_OBJ_COMMON)
 doltlite_revert.o:	$(TOP)/src/doltlite_revert.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_revert.c
 
-doltlite_rebase.o:	$(TOP)/src/doltlite_rebase.c $(DEPS_OBJ_COMMON)
+doltlite_rebase_plan.o:	$(TOP)/src/doltlite_rebase_plan.c $(TOP)/src/doltlite_rebase_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase_plan.c
+
+doltlite_rebase_replay.o:	$(TOP)/src/doltlite_rebase_replay.c $(TOP)/src/doltlite_rebase_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase_replay.c
+
+doltlite_rebase.o:	$(TOP)/src/doltlite_rebase.c $(TOP)/src/doltlite_rebase_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase.c
 
 doltlite_config.o:	$(TOP)/src/doltlite_config.c $(DEPS_OBJ_COMMON)
