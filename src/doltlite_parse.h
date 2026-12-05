@@ -74,6 +74,39 @@ static inline int doltliteAsciiPrefixNoCase(const char *z, const char *zPfx){
   return 1;
 }
 
+static inline int doltliteHttpHeaderNameEquals(
+  const void *pName,
+  int nName,
+  const char *zExpected
+){
+  const unsigned char *z = (const unsigned char*)pName;
+  int i;
+  if( nName<0 || !z || !zExpected ) return 0;
+  for(i=0; i<nName; i++){
+    unsigned char a = z[i];
+    unsigned char b = (unsigned char)zExpected[i];
+    if( b==0 ) return 0;
+    if( a>='A' && a<='Z' ) a = (unsigned char)(a + ('a' - 'A'));
+    if( b>='A' && b<='Z' ) b = (unsigned char)(b + ('a' - 'A'));
+    if( a!=b ) return 0;
+  }
+  return zExpected[nName]==0;
+}
+
+/* Return byte offset just past the first "\r\n\r\n" in pBuf[0..nBuf-1],
+** or 0 if not found. */
+static inline int doltliteHttpFindHeaderEnd(const void *pBuf, int nBuf){
+  const unsigned char *z = (const unsigned char*)pBuf;
+  int i;
+  for(i=0; i+3<nBuf; i++){
+    if( z[i]=='\r' && z[i+1]=='\n'
+     && z[i+2]=='\r' && z[i+3]=='\n' ){
+      return i + 4;
+    }
+  }
+  return 0;
+}
+
 /* Parse an http:// or https:// URL into non-owning slices. Trailing slashes
 ** are trimmed from zPath/nPath; nPath may be 0. Returns 1 on success, 0 on
 ** invalid or non-HTTP(S) URLs. */
