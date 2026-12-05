@@ -42,7 +42,7 @@ foreach indexed {0 1} {
     noff      0 {'--no-ff',}               0
     threeway  1 {}                         0
     squashff  0 {'--squash',}              1
-    squash    1 {'--squash',}              0
+    squash    1 {'--squash',}              1
     nocommit  1 {'--no-commit',}           1
   } {
     do_test $indexed.$mode.1 {

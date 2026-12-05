@@ -70,7 +70,7 @@ foreach storage {file memory} {
           do_test $prefix.result {lindex [catchsql "SELECT dolt_merge($args)"] 0} 0
           do_execsql_test $prefix.rows {SELECT id FROM t ORDER BY id} $rows
           do_execsql_test $prefix.manual {SELECT status FROM dolt_test_run('bad')} FAIL
-          set staged [expr {($graph eq "ff" && $mode eq "squash") || ($graph eq "diverged" && $mode eq "nocommit")}]
+          set staged [expr {$mode eq "squash" || ($graph eq "diverged" && $mode eq "nocommit")}]
           do_test $prefix.head {
             expr {[db one {SELECT dolt_hashof('HEAD')}] eq $head}
           } $staged

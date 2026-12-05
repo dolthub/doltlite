@@ -1904,8 +1904,7 @@ def merge_branch(doltlite, db_path, branches, model, rng):
         if refused(output, MERGE_ROLLED_BACK):
             outcomes.append(("refused", pre))
         if not conflict:
-            if kind == 1 and fast_forward:
-                # Dolt stages a fast-forward squash; any other squash commits.
+            if kind == 1:
                 outcomes.append(("squashed", state_of(merged, merged, head)))
             elif kind == 3:
                 outcomes.append(("aborted", clean_state(merged) if fast_forward else pre))

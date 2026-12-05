@@ -86,7 +86,7 @@ foreach {layout key} {
         } $localStatusCount
         do_execsql_test $name-staged {
           SELECT count(*) FROM dolt_status WHERE staged=1;
-        } $noCommit
+        } [expr {$noCommit || $kind eq "squash"}]
         do_execsql_test $name-integrity {PRAGMA integrity_check} {ok}
         execsql {SELECT dolt_branch('committed','HEAD')}
         sqlite3 clean test.db/committed
@@ -110,6 +110,10 @@ foreach {layout key} {
             SELECT count(*) FROM dolt_status WHERE staged=0;
             SELECT count(*) FROM dolt_status WHERE staged=1;
           } [list $localStatusCount 0]
+        } elseif {$kind eq "squash"} {
+          do_execsql_test $name-no-merge-state {
+            SELECT is_merging FROM dolt_merge_status;
+          } 0
         }
       }
     }

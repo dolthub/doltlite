@@ -44,7 +44,8 @@ foreach storage {file memory} {
             if {$boundary eq "begin"} {db eval BEGIN}
             if {$boundary eq "savepoint"} {db eval {SAVEPOINT caller}}
             set prefix merge-options-$storage.$graph.$mode.$options.$message.$boundary
-            if {$graph eq "diverged" && $mode eq "ffonly"} {
+            if {($graph eq "diverged" && $mode eq "ffonly") ||
+                ($mode eq "squash" && [string match {*'--commit'*} $options])} {
               do_test $prefix.result {lindex [catchsql "SELECT dolt_merge($arguments,'source')"] 0} 1
               do_test $prefix.unchanged {merge_options_state} $before
               if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
@@ -57,19 +58,19 @@ foreach storage {file memory} {
             do_execsql_test $prefix.rows {SELECT id FROM t ORDER BY id} $rows
             if {$graph eq "ff" && $mode in {default ffonly}} {
               do_test $prefix.head {db one {SELECT dolt_hashof('HEAD')}} $target
-            } elseif {$graph eq "ff" && $mode eq "squash"} {
+            } elseif {$mode eq "squash"} {
               do_test $prefix.head {db one {SELECT dolt_hashof('HEAD')}} $head
               do_execsql_test $prefix.staged {
                 SELECT table_name,staged,status FROM dolt_status
               } {t 1 modified}
+              do_execsql_test $prefix.merge-state {SELECT is_merging FROM dolt_merge_status} 0
             } else {
               do_execsql_test $prefix.message {SELECT message FROM dolt_log LIMIT 1} [list $expected_message]
-              set parents [expr {$mode eq "squash" ? 1 : 2}]
               do_execsql_test $prefix.parents {
                 SELECT count(parent_hash) FROM dolt_commit_ancestors WHERE commit_hash=dolt_hashof('HEAD')
-              } $parents
+              } 2
             }
-            if {$graph ne "ff" || $mode ne "squash"} {
+            if {$mode ne "squash"} {
               do_execsql_test $prefix.clean {SELECT count(*) FROM dolt_status} 0
             }
             if {![sqlite3_get_autocommit db]} {db eval COMMIT}

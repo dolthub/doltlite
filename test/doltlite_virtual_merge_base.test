@@ -60,11 +60,10 @@ foreach {layout key suffix} {
           if {$mode eq "squash"} {set flag {,'--squash'}}
           if {$mode eq "no_commit"} {set flag {,'--no-commit'}}
           execsql {BEGIN; SAVEPOINT before_merge}
-          set expectedRc [expr {$mode eq "squash" && $direction eq "forward"}]
           do_test $name-merge {
             set rc [lindex [catchsql "SELECT dolt_merge('$target'$flag)"] 0]
-          } $expectedRc
-          if {$rc!=$expectedRc} {catchsql ROLLBACK; continue}
+          } 0
+          if {$rc} {catchsql ROLLBACK; continue}
           do_execsql_test $name-data {
             SELECT id,a FROM t ORDER BY id;
             SELECT count(*) FROM dolt_conflicts;
@@ -79,6 +78,15 @@ foreach {layout key suffix} {
           if {$mode eq "no_commit"} {
             do_execsql_test $name-head "SELECT dolt_hashof('HEAD')='$head'" 1
             execsql {SELECT dolt_commit('-am','finish merge')}
+          } elseif {$mode eq "squash"} {
+            do_execsql_test $name-head "SELECT dolt_hashof('HEAD')='$head'" 1
+            do_execsql_test $name-staged {
+              SELECT count(*) FROM dolt_status WHERE staged;
+              SELECT is_merging FROM dolt_merge_status;
+            } [list [expr {$direction eq "reverse"}] 0]
+            if {$direction eq "reverse"} {
+              execsql {SELECT dolt_commit('-m','finish squash')}
+            }
           }
           if {![sqlite3_get_autocommit db]} {execsql COMMIT}
           do_execsql_test $name-clean {SELECT count(*) FROM dolt_status} 0
