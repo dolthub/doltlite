@@ -57,6 +57,13 @@ static SQLITE_INLINE u32 prollyBtreeGetU32LE(const u8 *p){
   return ((u32)p[0]) | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
 }
 
+static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
+  p[0] = (u8)v;
+  p[1] = (u8)(v>>8);
+  p[2] = (u8)(v>>16);
+  p[3] = (u8)(v>>24);
+}
+
 #define CURSOR_VALID       0
 #define CURSOR_INVALID     1
 #define CURSOR_SKIPNEXT    2
@@ -733,6 +740,41 @@ int pushSavepoint(Btree*, int);
 void freeSavepointTables(struct SavepointTableState*);
 int snapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap**, int*);
 void undoSnapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap*);
+typedef struct SchemaCatalogRow SchemaCatalogRow;
+struct SchemaCatalogRow {
+  i64 iRowid;
+  Pgno oldPg;
+  Pgno newPg;
+  char *zType;
+  char *zName;
+  char *zTblName;
+  char *zSql;
+};
+
+void freeSchemaCatalogRows(SchemaCatalogRow *aRows, int nRows);
+int schemaNameIsInternalAutoindex(const char *zName);
+u8 *buildSchemaCatalogRecord(
+  const char *zType,
+  const char *zName,
+  const char *zTblName,
+  i64 iRootpage,
+  const char *zSql,
+  int *pnOut
+);
+int loadSchemaCatalogRows(
+  Btree *pBtree,
+  struct TableEntry *aTables,
+  int nTables,
+  SchemaCatalogRow **ppRows,
+  int *pnRows,
+  ProllyHash *pMasterRoot,
+  u8 *pMasterFlags
+);
+int doltliteCatalogReadMeta(sqlite3*, const ProllyHash*, u32*, u32*);
+int doltliteSerializeCatalogEntries(
+  sqlite3*, struct TableEntry*, int, u8**, int*
+);
+
 int serializeCatalog(Btree*, u8**, int*);
 int doltliteFlushAndSerializeBtreeCatalog(Btree*, u8**, int*);
 int doltliteBtreeTxnWrote(Btree*);

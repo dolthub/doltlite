@@ -776,6 +776,8 @@ SRC += \
   $(TOP)/src/prolly_btree_open.c \
   $(TOP)/src/prolly_btree_check.c \
   $(TOP)/src/prolly_btree_catalog.c \
+  $(TOP)/src/prolly_btree_catalog_serialize.c \
+  $(TOP)/src/prolly_btree_catalog_stage.c \
   $(TOP)/src/prolly_btree_cursor.c \
   $(TOP)/src/prolly_btree_cursor_seek.c \
   $(TOP)/src/prolly_btree_cursor_payload.c \
@@ -1509,6 +1511,12 @@ prolly_btree_check.o:	$(TOP)/src/prolly_btree_check.c $(TOP)/src/prolly_btree_in
 
 prolly_btree_catalog.o:	$(TOP)/src/prolly_btree_catalog.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog.c
+
+prolly_btree_catalog_serialize.o:	$(TOP)/src/prolly_btree_catalog_serialize.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog_serialize.c
+
+prolly_btree_catalog_stage.o:	$(TOP)/src/prolly_btree_catalog_stage.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog_stage.c
 
 prolly_btree_cursor.o:	$(TOP)/src/prolly_btree_cursor.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor.c
