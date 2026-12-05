@@ -6,12 +6,6 @@
 #include "doltlite_internal.h"
 #include <string.h>
 
-typedef struct MergeStatusVtab MergeStatusVtab;
-struct MergeStatusVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
 typedef struct MergeStatusCursor MergeStatusCursor;
 struct MergeStatusCursor {
   sqlite3_vtab_cursor base;
@@ -31,18 +25,6 @@ static const char *zMergeStatusSchema =
   "  target          TEXT,"
   "  unmerged_tables TEXT"
   ")";
-
-static int mergeStatusConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  MergeStatusVtab *v;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zMergeStatusSchema, sizeof(*v), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  v = (MergeStatusVtab*)*ppVtab;
-  v->db = db;
-  return SQLITE_OK;
-}
 
 static int mergeStatusBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   (void)pVtab;
@@ -149,7 +131,7 @@ static int mergeStatusUnmergedTables(sqlite3 *db, char **pzOut){
 static int mergeStatusFilter(sqlite3_vtab_cursor *pCursor,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   MergeStatusCursor *pCur = (MergeStatusCursor*)pCursor;
-  sqlite3 *db = ((MergeStatusVtab*)pCursor->pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCursor->pVtab)->db;
   ProllyHash mergeCommit;
   char hex[PROLLY_HASH_SIZE*2+1];
   const char *zBranch;
@@ -225,7 +207,7 @@ static int mergeStatusRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid)
 }
 
 static sqlite3_module doltliteMergeStatusModule = {
-  0, 0, mergeStatusConnect, mergeStatusBestIndex, doltliteVtabDisconnect, 0,
+  0, 0, doltliteVtabConnectSchema, mergeStatusBestIndex, doltliteVtabDisconnect, 0,
   mergeStatusOpen, mergeStatusClose, mergeStatusFilter, mergeStatusNext,
   mergeStatusEof, mergeStatusColumn, mergeStatusRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
@@ -233,7 +215,8 @@ static sqlite3_module doltliteMergeStatusModule = {
 
 int doltliteMergeStatusRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_merge_status",
-                               &doltliteMergeStatusModule, 0);
+                                      &doltliteMergeStatusModule,
+                                      (void*)zMergeStatusSchema);
 }
 
 #endif

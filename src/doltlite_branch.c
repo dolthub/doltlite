@@ -187,20 +187,16 @@ struct BranchCopyCtx {
 
 static int mutateBranchCopy(sqlite3 *db, ChunkStore *cs, void *pArg){
   BranchCopyCtx *p = (BranchCopyCtx*)pArg;
-  ProllyHash srcCommit;
+  BranchMutationCtx ref;
   int rc;
-  (void)db;
 
-  rc = chunkStoreFindBranch(cs, p->zSrc, &srcCommit);
+  memset(&ref, 0, sizeof(ref));
+  rc = chunkStoreFindBranch(cs, p->zSrc, &ref.head);
   if( rc!=SQLITE_OK ) return rc;
-  if( !doltliteUserRefNameIsValid(p->zDest) ) return SQLITE_CONSTRAINT;
-  if( p->force ){
-    if( chunkStoreFindBranch(cs, p->zDest, 0)==SQLITE_OK ){
-      return resetBranchRef(db, cs, p->zDest, &srcCommit, p->dryRun);
-    }
-  }
-  if( branchNameTakenIgnoringCase(cs, p->zDest, 0) ) return SQLITE_ERROR;
-  return chunkStoreAddBranch(cs, p->zDest, &srcCommit);
+  ref.zName = p->zDest;
+  ref.force = p->force;
+  ref.dryRun = p->dryRun;
+  return mutateBranchRef(db, cs, &ref);
 }
 
 static const char zBranchInUse[] = "unsafe to delete or rename branches in use "
@@ -671,8 +667,7 @@ int doltliteBranchRegister(sqlite3 *db){
   if(rc==SQLITE_OK) rc = sqlite3_create_function(db, "active_branch", 0, SQLITE_UTF8, 0, activeBranchFunc, 0, 0);
   if(rc==SQLITE_OK) rc = doltliteCreateCommandFunc(db, "dolt_connect_branch", 1,
                                  doltConnectBranchFunc);
-  if(rc==SQLITE_OK) rc = doltliteCreateShieldedModule(db, "dolt_branches", &doltliteBranchesModule, 0);
-  if(rc==SQLITE_OK) rc = doltliteCreateShieldedModule(db, "dolt_remote_branches", &doltliteRemoteBranchesModule, 0);
+  if(rc==SQLITE_OK) rc = doltliteBranchesRegister(db);
   return rc;
 }
 

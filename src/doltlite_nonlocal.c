@@ -57,9 +57,7 @@ static void nonlocalRulesClear(DoltliteNonlocal *p){
 }
 
 static void nonlocalMissingClear(DoltliteNonlocal *p){
-  int i;
-  for(i=0; i<p->nMissing; i++) sqlite3_free(p->azMissing[i]);
-  sqlite3_free(p->azMissing);
+  doltliteFreeStringArray(p->azMissing, p->nMissing);
   p->azMissing = 0;
   p->nMissing = 0;
 }
@@ -589,12 +587,8 @@ static int nonlocalSync(sqlite3 *db){
   }
   nonlocalResetViews(db);
   p->bSyncing = 0;
-  if( bReload ){
-    return (bRuleChanged && !bPending) || db->nDb!=nAttach || nDetached>0
-        || nMissing!=0 || p->nMissing!=0
-        || !DbHasProperty(db, 0, DB_SchemaLoaded);
-  }
-  return db->nDb!=nAttach || nDetached>0 || nMissing!=0 || p->nMissing!=0
+  return (bReload && bRuleChanged && !bPending)
+      || db->nDb!=nAttach || nDetached>0 || nMissing!=0 || p->nMissing!=0
       || !DbHasProperty(db, 0, DB_SchemaLoaded);
 }
 
@@ -865,19 +859,6 @@ void doltliteNonlocalNoteUse(Parse *pParse, Table *pTab, const char *zName){
   }
 }
 
-/* Whether this statement reached pTab through a session name. *ppLocal is
-** the session's own table of that name, or 0 when it has none. */
-int doltliteNonlocalLocalTable(Parse *pParse, Table *pTab, Table **ppLocal){
-  DoltliteNonlocalUse *p = sqlite3ParseToplevel(pParse)->pNonlocalUse;
-  for(; p; p=p->pNext){
-    if( p->pTab==pTab ){
-      if( ppLocal ) *ppLocal = sqlite3FindTable(pParse->db, p->zName, "main");
-      return 1;
-    }
-  }
-  return 0;
-}
-
 /* The session name this statement reached pTab through, or 0. */
 const char *doltliteNonlocalLocalName(Parse *pParse, Table *pTab){
   DoltliteNonlocalUse *p = sqlite3ParseToplevel(pParse)->pNonlocalUse;
@@ -885,6 +866,15 @@ const char *doltliteNonlocalLocalName(Parse *pParse, Table *pTab){
     if( p->pTab==pTab ) return p->zName;
   }
   return 0;
+}
+
+/* Whether this statement reached pTab through a session name. *ppLocal is
+** the session's own table of that name, or 0 when it has none. */
+int doltliteNonlocalLocalTable(Parse *pParse, Table *pTab, Table **ppLocal){
+  const char *zName = doltliteNonlocalLocalName(pParse, pTab);
+  if( !zName ) return 0;
+  if( ppLocal ) *ppLocal = sqlite3FindTable(pParse->db, zName, "main");
+  return 1;
 }
 
 static int nonlocalResolveName(

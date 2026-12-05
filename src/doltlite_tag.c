@@ -68,6 +68,31 @@ static int mutateTagDelete(sqlite3 *db, ChunkStore *cs, void *pArg){
   return SQLITE_OK;
 }
 
+static void tagFinishRefMutation(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  int hadExplicitTxn,
+  int bHookApproved,
+  int rc,
+  const char *zNotFound,
+  const char *zExists
+){
+  if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
+    doltliteVcResultError(ctx, db,
+      "cannot update refs: unresolved merge conflicts");
+    return;
+  }
+  if( rc!=SQLITE_OK ){
+    tagSealSavepointError(ctx);
+    doltliteRefResultError(ctx, rc, zNotFound, zExists);
+    return;
+  }
+  if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
+    return;
+  }
+  sqlite3_result_int(ctx, 0);
+}
+
 static void doltTagParsedFunc(
   sqlite3_context *ctx,
   int isDelete,
@@ -106,20 +131,8 @@ static void doltTagParsedFunc(
         mutateTagDelete, &d, 0);
     if( bPrecheckFailed ) return;
     if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateTagDelete, &d);
-    if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
-      doltliteVcResultError(ctx, db,
-        "cannot update refs: unresolved merge conflicts");
-      return;
-    }
-    if( rc!=SQLITE_OK ){
-      tagSealSavepointError(ctx);
-      doltliteRefResultError(ctx, rc, "tag not found", 0);
-      return;
-    }
-    if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
-      return;
-    }
-    sqlite3_result_int(ctx, 0);
+    tagFinishRefMutation(ctx, db, hadExplicitTxn, bHookApproved, rc,
+                         "tag not found", 0);
     return;
   }
 
@@ -167,20 +180,8 @@ static void doltTagParsedFunc(
                            "commit not found", "commit not found");
     return;
   }
-  if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
-    doltliteVcResultError(ctx, db,
-      "cannot update refs: unresolved merge conflicts");
-    return;
-  }
-  if( rc!=SQLITE_OK ){
-    tagSealSavepointError(ctx);
-    doltliteRefResultError(ctx, rc, "tag not found", "tag already exists");
-    return;
-  }
-  if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
-    return;
-  }
-  sqlite3_result_int(ctx, 0);
+  tagFinishRefMutation(ctx, db, hadExplicitTxn, bHookApproved, rc,
+                       "tag not found", "tag already exists");
 }
 
 static void doltTagFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
@@ -220,8 +221,6 @@ static void doltTagFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   doltliteCmdArgsClear(&args);
 }
 
-typedef struct TagVtab TagVtab;
-struct TagVtab { sqlite3_vtab base; sqlite3 *db; };
 typedef struct TagCur TagCur;
 struct TagCur {
   sqlite3_vtab_cursor base;
@@ -230,6 +229,16 @@ struct TagCur {
   int nRows;
   TagRef *aSnap;
 };
+
+static const char *zTagSchema =
+  "CREATE TABLE x("
+    "tag_name TEXT, "
+    "tag_hash TEXT, "
+    "tagger TEXT, "
+    "email TEXT, "
+    "date TEXT, "
+    "message TEXT"
+  ")";
 
 static void tagCurClearSnapshot(TagCur *pCur){
   int i;
@@ -280,36 +289,13 @@ static int tagClose(sqlite3_vtab_cursor *pCursor){
   return SQLITE_OK;
 }
 
-static int tagConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  TagVtab *pVtab;
-  int rc;
-  (void)pAux;
-  (void)argc;
-  (void)argv;
-  (void)pzErr;
-  rc = doltliteVtabConnectSimple(db,
-    "CREATE TABLE x("
-      "tag_name TEXT, "
-      "tag_hash TEXT, "
-      "tagger TEXT, "
-      "email TEXT, "
-      "date TEXT, "
-      "message TEXT"
-    ")",
-    sizeof(*pVtab), ppVtab);
-  if( rc != SQLITE_OK ) return rc;
-  pVtab = (TagVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
 static int tagOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
   (void)pVtab;
   return doltliteVtabOpenCursor(ppCursor, sizeof(TagCur));
 }
 static int tagFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
     const char *idxStr, int argc, sqlite3_value **argv){
-  TagVtab *pVtab = (TagVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   TagCur *pCur = (TagCur*)pCursor;
   ChunkStore *cs = doltliteGetChunkStore(pVtab->db);
   int nTg = 0;
@@ -388,7 +374,7 @@ static int tagBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 }
 
 static sqlite3_module tagModule = {
-  0,0,tagConnect,tagBestIndex,doltliteVtabDisconnect,0,
+  0,0,doltliteVtabConnectSchema,tagBestIndex,doltliteVtabDisconnect,0,
   tagOpen,tagClose,tagFilter,tagNext,tagEof,tagColumn,tagRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
@@ -397,7 +383,10 @@ int doltliteTagRegister(sqlite3 *db){
   int rc;
   rc = doltliteCreateCommandFunc(db, "dolt_tag", -1,
                                  doltTagFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateShieldedModule(db, "dolt_tags", &tagModule, 0);
+  if( rc==SQLITE_OK ){
+    rc = doltliteCreateShieldedModule(db, "dolt_tags", &tagModule,
+                                      (void*)zTagSchema);
+  }
   return rc;
 }
 
