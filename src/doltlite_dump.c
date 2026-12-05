@@ -58,6 +58,21 @@ static int dumpWrite(DlDump *p, const char *z){
   return dumpBytes(p,z,sqlite3Strlen30(z));
 }
 
+static int dumpWriteFree(DlDump *p, char *z){
+  int rc = dumpWrite(p, z);
+  sqlite3_free(z);
+  return rc;
+}
+
+static int dumpPrepare(
+  DlDump *p, sqlite3 *db, const char *zName, const char *zSql,
+  sqlite3_stmt **ppStmt
+){
+  int rc = sqlite3_prepare_v2(db, zSql, -1, ppStmt, 0);
+  if( rc!=SQLITE_OK ) dumpError(p, rc, zName, sqlite3_errmsg(db));
+  return rc;
+}
+
 char *doltliteFormatStatement(const char *zSql, int bTrailingNewline){
   static const char *const azTerm[] = { "", "*/", "\n" };
   const char *zEnd = bTrailingNewline ? ";\n" : ";";
@@ -80,6 +95,23 @@ static char *dumpStatement(const char *zSql){
 static int dumpExec(DlDump *p, const char *zObject, const char *zSql){
   int rc = doltliteExecStoredSql(p->out, zSql);
   if( rc!=SQLITE_OK ) return dumpError(p, rc, zObject, sqlite3_errmsg(p->out));
+  return rc;
+}
+
+static int dumpFlagEnter(DlDump *p){
+  int wasDump = (p->out->mDbFlags & DBFLAG_DoltliteDump)!=0;
+  p->out->mDbFlags |= DBFLAG_DoltliteDump;
+  return wasDump;
+}
+
+static void dumpFlagLeave(DlDump *p, int wasDump){
+  if( !wasDump ) p->out->mDbFlags &= ~DBFLAG_DoltliteDump;
+}
+
+static int dumpExecFlagged(DlDump *p, const char *zObject, const char *zSql){
+  int wasDump = dumpFlagEnter(p);
+  int rc = dumpExec(p, zObject, zSql);
+  dumpFlagLeave(p, wasDump);
   return rc;
 }
 
@@ -187,22 +219,12 @@ static char *dumpMainSql(const SchemaEntry *e){
 
 static int dumpCreate(DlDump *p, SchemaEntry *e){
   Table *t;
-  int wasDump = (p->out->mDbFlags & DBFLAG_DoltliteDump)!=0;
-  int rc;
-  p->out->mDbFlags |= DBFLAG_DoltliteDump;
-  rc = dumpExec(p, e->zName, e->zSql);
-  if( !wasDump ) p->out->mDbFlags &= ~DBFLAG_DoltliteDump;
+  int rc = dumpExecFlagged(p, e->zName, e->zSql);
   if( rc!=SQLITE_OK ) return rc;
   t = sqlite3FindTable(p->out, e->zName, "main");
-  if( t && IsVirtual(t) ){
-    const char *z = t->u.vtab.azArg[0];
-    if( sqlite3_stricmp(z,"fts3") && sqlite3_stricmp(z,"fts4")
-     && sqlite3_stricmp(z,"fts5") && sqlite3_stricmp(z,"fts3tokenize")
-     && sqlite3_stricmp(z,"fts4aux") && sqlite3_stricmp(z,"fts5vocab")
-     && sqlite3_stricmp(z,"rtree") && sqlite3_stricmp(z,"rtree_i32") ){
-      return dumpError(p, SQLITE_ERROR, e->zName,
-                       "virtual-table module is not part of ordinary SQLite");
-    }
+  if( doltliteVtabContentMode(t)==DOLTLITE_VTAB_MODE_OTHER ){
+    return dumpError(p, SQLITE_ERROR, e->zName,
+                     "virtual-table module is not part of ordinary SQLite");
   }
   return rc;
 }
@@ -314,14 +336,17 @@ static int dumpText(DlDump *p, const unsigned char *z, int n){
   return rc;
 }
 
+static int dumpInt64(DlDump *p, i64 val){
+  char num[64];
+  sqlite3_snprintf(sizeof(num), num, "%lld", val);
+  return dumpWrite(p, num);
+}
+
 static int dumpValue(DlDump *p, sqlite3_stmt *q, int i){
   int type = sqlite3_column_type(q,i);
   char number[64];
   if( type==SQLITE_NULL ) return dumpWrite(p,"NULL");
-  if( type==SQLITE_INTEGER ){
-    sqlite3_snprintf(sizeof(number),number,"%lld",sqlite3_column_int64(q,i));
-    return dumpWrite(p,number);
-  }
+  if( type==SQLITE_INTEGER ) return dumpInt64(p, sqlite3_column_int64(q,i));
   if( type==SQLITE_FLOAT ){
     double value = sqlite3_column_double(q,i);
     if( value==0.0 && signbit(value) ) return dumpWrite(p,"-0.0");
@@ -356,8 +381,70 @@ static int dumpValue(DlDump *p, sqlite3_stmt *q, int i){
   }
 }
 
-static int dumpTable(DlDump *p, const char *zName){
+/* Inspect dolt_at_<t>'s declared columns once: HEAD (and live working for
+** STAGED) can add columns that shadow a rowid alias or push SELECT
+** src.<rowid>,src.* over SQLITE_LIMIT_COLUMN. */
+static int dumpProbeRowidAlias(
+  DlDump *p, const char *zName, const char *zFrom, int bRowid,
+  const char **pzReadRowid, int *pbCursorRowid, int *pnVtabCols
+){
   static const char *const aliases[] = {"rowid","_rowid_","oid"};
+  sqlite3_stmt *probe = 0;
+  char *zProbe = sqlite3_mprintf("SELECT src.* FROM %s LIMIT 0", zFrom);
+  int rc, i, j, nCols;
+  if( !zProbe ) return SQLITE_NOMEM;
+  rc = dumpPrepare(p, p->db, zName, zProbe, &probe);
+  sqlite3_free(zProbe);
+  if( rc!=SQLITE_OK ) return rc;
+  nCols = sqlite3_column_count(probe);
+  *pnVtabCols = nCols;
+  if( bRowid ){
+    for(i=0; i<3 && !*pzReadRowid && rc==SQLITE_OK; i++){
+      int used = 0;
+      for(j=0; j<nCols; j++){
+        const char *zCol = sqlite3_column_name(probe, j);
+        if( !zCol ){ rc = SQLITE_NOMEM; break; }
+        if( sqlite3_stricmp(zCol, aliases[i])==0 ){ used = 1; break; }
+      }
+      if( rc==SQLITE_OK && !used ) *pzReadRowid = aliases[i];
+    }
+    if( rc==SQLITE_OK && !*pzReadRowid ) *pbCursorRowid = 1;
+  }
+  sqlite3_finalize(probe);
+  return rc;
+}
+
+static int dumpEmitRowSql(
+  DlDump *p, const char *zName, const char *zNames, const char *zOutRowid,
+  sqlite3_stmt *read, sqlite3_stmt *rowidRead, const int *aHist,
+  int nCol, int bSplit, int bCursorRowid, i64 iRowidVal
+){
+  int i, rc;
+  rc = dumpWriteFree(p, sqlite3_mprintf("INSERT INTO main.\"%w\"(%s) VALUES(",
+                                        zName, zNames));
+  for(i=0; i<nCol && rc==SQLITE_OK; i++){
+    if( i ) rc = dumpWrite(p, ",");
+    if( rc==SQLITE_OK ){
+      if( bCursorRowid && !bSplit && i==0 ) rc = dumpInt64(p, iRowidVal);
+      else rc = dumpValue(p, read, p->working ? i : aHist[i]);
+    }
+  }
+  if( rc==SQLITE_OK ) rc = dumpWrite(p, ");\n");
+  if( rc==SQLITE_OK && bSplit ){
+    rc = dumpWriteFree(p, sqlite3_mprintf("UPDATE main.\"%w\" SET \"%w\"=",
+                                          zName, zOutRowid));
+    if( rc==SQLITE_OK ){
+      rc = bCursorRowid ? dumpInt64(p, iRowidVal) : dumpValue(p, rowidRead, 0);
+    }
+    if( rc==SQLITE_OK ){
+      rc = dumpWriteFree(p, sqlite3_mprintf(
+          " WHERE \"%w\"=last_insert_rowid();\n", zOutRowid));
+    }
+  }
+  return rc;
+}
+
+static int dumpTable(DlDump *p, const char *zName){
   sqlite3_stmt *cols = 0, *read = 0, *insert = 0, *rowidRead = 0, *rowidFix = 0;
   sqlite3_str *names = sqlite3_str_new(p->db);
   sqlite3_str *params = sqlite3_str_new(p->db);
@@ -369,7 +456,6 @@ static int dumpTable(DlDump *p, const char *zName){
   ProllyCursor rowidCur;
   u8 tableFlags = 0;
   int *aHist = 0;
-  int *aGrow;
   int nCol = 0, nData = 0, nHist = 0, nLimit = 0, nVtabCols = 0;
   int rc, i, iSrc, bRowid = 0, bSplit = 0, bCursorRowid = 0, bReadHasRowid = 0;
   int rowidCurOpen = 0;
@@ -392,52 +478,8 @@ static int dumpTable(DlDump *p, const char *zName){
   if( rc==SQLITE_OK && p->working ){
     zReadRowid = zOutRowid;
   }else if( rc==SQLITE_OK ){
-    /* Inspect dolt_at_<t>'s declared columns once: HEAD (and live working for
-    ** STAGED) can add columns that shadow a rowid alias or push SELECT
-    ** src.<rowid>,src.* over SQLITE_LIMIT_COLUMN. */
-    sqlite3_stmt *probe = 0;
-    char *zProbe = sqlite3_mprintf("SELECT src.* FROM %s LIMIT 0",zFrom);
-    if( !zProbe ){
-      rc = SQLITE_NOMEM;
-    }else{
-      rc = sqlite3_prepare_v2(p->db,zProbe,-1,&probe,0);
-      sqlite3_free(zProbe);
-      if( rc!=SQLITE_OK ){
-        dumpError(p,rc,zName,sqlite3_errmsg(p->db));
-      }else{
-        int j;
-        nVtabCols = sqlite3_column_count(probe);
-        if( bRowid ){
-          for(i=0; i<3 && !zReadRowid && rc==SQLITE_OK; i++){
-            int used = 0;
-            for(j=0; j<nVtabCols; j++){
-              const char *zCol = sqlite3_column_name(probe,j);
-              if( !zCol ){
-                rc = SQLITE_NOMEM;
-                break;
-              }
-              if( sqlite3_stricmp(zCol,aliases[i])==0 ){
-                used = 1;
-                break;
-              }
-            }
-            if( rc==SQLITE_OK && !used ) zReadRowid = aliases[i];
-          }
-          if( rc==SQLITE_OK && !zReadRowid ) bCursorRowid = 1;
-        }
-        sqlite3_finalize(probe);
-      }
-    }
-  }
-  /* dolt_at hides its ref argument under the name commit_ref and renames a
-  ** user column of that name. Declared columns stay in order at the front
-  ** of that result, ahead of columns that exist only on a later tip. */
-  if( rc==SQLITE_OK && !p->working ){
-    aHist = sqlite3_malloc(16*sizeof(int));
-    if( !aHist ) rc = SQLITE_NOMEM;
-    else{
-      nHist = 16;
-    }
+    rc = dumpProbeRowidAlias(p, zName, zFrom, bRowid,
+                             &zReadRowid, &bCursorRowid, &nVtabCols);
   }
   if( rc==SQLITE_OK ){
     char *pragma = sqlite3_mprintf("PRAGMA main.table_xinfo(%Q)",zName);
@@ -464,8 +506,12 @@ static int dumpTable(DlDump *p, const char *zName){
     }
   }
   bReadHasRowid = bRowid && !bSplit && !bCursorRowid;
+  /* dolt_at hides its ref argument under the name commit_ref and renames a
+  ** user column of that name. Declared columns stay in order at the front
+  ** of that result, ahead of columns that exist only on a later tip. */
   if( rc==SQLITE_OK && !p->working && bRowid && !bSplit ){
-    aHist[0] = bCursorRowid ? -1 : 0;
+    rc = DOLTLITE_GROW_ARRAY(&aHist, &nHist, 1, 16);
+    if( rc==SQLITE_OK ) aHist[0] = bCursorRowid ? -1 : 0;
   }
   if( rc==SQLITE_OK && bRowid && !bSplit ){
     sqlite3_str_appendf(names,"\"%w\"",zOutRowid);
@@ -476,12 +522,8 @@ static int dumpTable(DlDump *p, const char *zName){
   while( rc==SQLITE_OK && sqlite3_step(cols)==SQLITE_ROW ){
     if( sqlite3_column_int(cols,6)!=0 ) continue;
     if( !p->working ){
-      if( nCol>=nHist ){
-        aGrow = sqlite3_realloc(aHist,(nHist+16)*sizeof(int));
-        if( !aGrow ){ rc = SQLITE_NOMEM; break; }
-        aHist = aGrow;
-        nHist += 16;
-      }
+      rc = DOLTLITE_GROW_ARRAY(&aHist, &nHist, nCol+1, 16);
+      if( rc!=SQLITE_OK ) break;
       aHist[nCol] = sqlite3_column_int(cols,0) + bReadHasRowid;
     }
     sqlite3_str_appendf(names,"%s\"%w\"",nCol ? "," : "",
@@ -536,30 +578,19 @@ static int dumpTable(DlDump *p, const char *zName){
       rc = SQLITE_NOMEM;
     }
   }
-  if( rc==SQLITE_OK ) rc = sqlite3_prepare_v2(p->db,zRead,-1,&read,0);
   if( rc!=SQLITE_OK ){
-    dumpError(p,rc,zName,sqlite3_errmsg(p->db));
+    dumpError(p, rc, zName, sqlite3_errmsg(p->db));
     goto table_done;
   }
-  rc = sqlite3_prepare_v2(p->out,zInsert,-1,&insert,0);
-  if( rc!=SQLITE_OK ){
-    dumpError(p,rc,zName,sqlite3_errmsg(p->out));
-    goto table_done;
+  rc = dumpPrepare(p, p->db, zName, zRead, &read);
+  if( rc==SQLITE_OK ) rc = dumpPrepare(p, p->out, zName, zInsert, &insert);
+  if( rc==SQLITE_OK && bSplit && !bCursorRowid ){
+    rc = dumpPrepare(p, p->db, zName, zRowidRead, &rowidRead);
   }
-  if( bSplit ){
-    if( !bCursorRowid ){
-      rc = sqlite3_prepare_v2(p->db,zRowidRead,-1,&rowidRead,0);
-      if( rc!=SQLITE_OK ){
-        dumpError(p,rc,zName,sqlite3_errmsg(p->db));
-        goto table_done;
-      }
-    }
-    rc = sqlite3_prepare_v2(p->out,zRowidFix,-1,&rowidFix,0);
-    if( rc!=SQLITE_OK ){
-      dumpError(p,rc,zName,sqlite3_errmsg(p->out));
-      goto table_done;
-    }
+  if( rc==SQLITE_OK && bSplit ){
+    rc = dumpPrepare(p, p->out, zName, zRowidFix, &rowidFix);
   }
+  if( rc!=SQLITE_OK ) goto table_done;
   if( bCursorRowid && !prollyHashIsEmpty(&tableRoot) ){
     ChunkStore *cs = doltliteGetChunkStore(p->db);
     ProllyCache *cache = doltliteGetCache(p->db);
@@ -584,9 +615,8 @@ static int dumpTable(DlDump *p, const char *zName){
     int step = sqlite3_step(read);
     i64 iRowidVal = 0;
     if( step==SQLITE_DONE ){
-      if( bSplit && !bCursorRowid && sqlite3_step(rowidRead)!=SQLITE_DONE ){
-        rc = dumpError(p,SQLITE_ERROR,zName,"rowid export did not line up");
-      }else if( bCursorRowid && rowidCurOpen && prollyCursorIsValid(&rowidCur) ){
+      if( (bSplit && !bCursorRowid && sqlite3_step(rowidRead)!=SQLITE_DONE)
+       || (bCursorRowid && rowidCurOpen && prollyCursorIsValid(&rowidCur)) ){
         rc = dumpError(p,SQLITE_ERROR,zName,"rowid export did not line up");
       }
       break;
@@ -636,41 +666,8 @@ static int dumpTable(DlDump *p, const char *zName){
     sqlite3_reset(insert);
     if( bSplit ) sqlite3_reset(rowidFix);
     if( rc==SQLITE_OK && p->xWrite ){
-      char num[64];
-      char *prefix = sqlite3_mprintf("INSERT INTO main.\"%w\"(%s) VALUES(",zName,zNames);
-      rc = dumpWrite(p,prefix);
-      sqlite3_free(prefix);
-      for(i=0; i<nCol && rc==SQLITE_OK; i++){
-        if( i ) rc = dumpWrite(p,",");
-        if( rc==SQLITE_OK ){
-          if( bCursorRowid && !bSplit && i==0 ){
-            sqlite3_snprintf(sizeof(num),num,"%lld",iRowidVal);
-            rc = dumpWrite(p,num);
-          }else{
-            iSrc = p->working ? i : aHist[i];
-            rc = dumpValue(p,read,iSrc);
-          }
-        }
-      }
-      if( rc==SQLITE_OK ) rc = dumpWrite(p,");\n");
-      if( rc==SQLITE_OK && bSplit ){
-        prefix = sqlite3_mprintf("UPDATE main.\"%w\" SET \"%w\"=",zName,zOutRowid);
-        rc = dumpWrite(p,prefix);
-        sqlite3_free(prefix);
-        if( rc==SQLITE_OK ){
-          if( bCursorRowid ){
-            sqlite3_snprintf(sizeof(num),num,"%lld",iRowidVal);
-            rc = dumpWrite(p,num);
-          }else{
-            rc = dumpValue(p,rowidRead,0);
-          }
-        }
-        if( rc==SQLITE_OK ){
-          prefix = sqlite3_mprintf(" WHERE \"%w\"=last_insert_rowid();\n",zOutRowid);
-          rc = dumpWrite(p,prefix);
-          sqlite3_free(prefix);
-        }
-      }
+      rc = dumpEmitRowSql(p, zName, zNames, zOutRowid, read, rowidRead,
+                          aHist, nCol, bSplit, bCursorRowid, iRowidVal);
     }
     if( rc==SQLITE_OK && bCursorRowid && rowidCurOpen ){
       rc = prollyCursorNext(&rowidCur);
@@ -828,18 +825,12 @@ static int dumpVtabRows(DlDump *p, const char *zName, int bIncludeRowid){
 
 static int dumpObjects(DlDump *p){
   int i, rc = SQLITE_OK;
-  int wasDump = (p->out->mDbFlags & DBFLAG_DoltliteDump)!=0;
   for(i=0; i<p->nSchema && rc==SQLITE_OK; i++){
     SchemaEntry *e = &p->aSchema[i];
-    char *z;
     if( dumpSkip(e->zName) || dumpSkip(e->zTblName)
      || !e->zSql || !e->zSql[0] || !e->zType || !strcmp(e->zType,"table") ) continue;
-    p->out->mDbFlags |= DBFLAG_DoltliteDump;
-    rc = dumpExec(p,e->zName,e->zSql);
-    if( !wasDump ) p->out->mDbFlags &= ~DBFLAG_DoltliteDump;
-    z = dumpStatement(e->zSql);
-    if( rc==SQLITE_OK ) rc = dumpWrite(p,z);
-    sqlite3_free(z);
+    rc = dumpExecFlagged(p, e->zName, e->zSql);
+    if( rc==SQLITE_OK ) rc = dumpWriteFree(p, dumpStatement(e->zSql));
   }
   return rc;
 }
@@ -1045,11 +1036,9 @@ static int dumpValidateSchema(DlDump *p){
 }
 
 static int dumpValidate(DlDump *p){
-  int wasDump = (p->out->mDbFlags & DBFLAG_DoltliteDump)!=0;
-  int rc;
-  p->out->mDbFlags |= DBFLAG_DoltliteDump;
-  rc = dumpValidateSchema(p);
-  if( !wasDump ) p->out->mDbFlags &= ~DBFLAG_DoltliteDump;
+  int wasDump = dumpFlagEnter(p);
+  int rc = dumpValidateSchema(p);
+  dumpFlagLeave(p, wasDump);
   return rc;
 }
 
@@ -1189,7 +1178,6 @@ static int dumpRun(DlDump *p){
     for(i=0; i<p->nSchema && rc==SQLITE_OK; i++){
       SchemaEntry *e = &p->aSchema[i];
       Table *t;
-      char *z = 0;
       if( dumpSkip(e->zName) || !e->zType || strcmp(e->zType,"table") || !e->zSql
        || !e->zSql[0] ) continue;
       if( pass==0 && (!p->aCreated[i] || dumpVirtual(e)) ) continue;
@@ -1198,15 +1186,11 @@ static int dumpRun(DlDump *p){
       t = sqlite3FindTable(p->out,e->zName,"main");
       if( !t ) { rc = SQLITE_CORRUPT; break; }
       if( pass==0 ){
-        z = dumpStatement(e->zSql);
-        rc = dumpWrite(p,z);
-        sqlite3_free(z);
+        rc = dumpWriteFree(p, dumpStatement(e->zSql));
         if( rc==SQLITE_OK ) rc = dumpTable(p,e->zName);
       }else if( pass==1 ){
         int mode = doltliteVtabContentMode(t);
-        z = dumpStatement(e->zSql);
-        rc = dumpWrite(p,z);
-        sqlite3_free(z);
+        rc = dumpWriteFree(p, dumpStatement(e->zSql));
         if( rc==SQLITE_OK
          && (mode==DOLTLITE_VTAB_MODE_RTREE
           || mode==DOLTLITE_VTAB_MODE_FTS_CONTENT
@@ -1223,7 +1207,7 @@ static int dumpRun(DlDump *p){
           }
         }
       }else{
-        z = sqlite3_mprintf("DELETE FROM main.\"%w\";\n",e->zName);
+        char *z = sqlite3_mprintf("DELETE FROM main.\"%w\";\n",e->zName);
         if( z ) rc = dumpExec(p,e->zName,z);
         if( rc==SQLITE_OK ) rc = dumpWrite(p,z);
         sqlite3_free(z);
@@ -1258,11 +1242,9 @@ static int dumpRun(DlDump *p){
   if( rc==SQLITE_OK ) rc = dumpObjects(p);
   for(i=0; i<p->nSchema && rc==SQLITE_OK; i++){
     if( aRebuild[i] ){
-      char *zReb = sqlite3_mprintf(
+      rc = dumpWriteFree(p, sqlite3_mprintf(
           "INSERT INTO main.\"%w\"(\"%w\") VALUES('rebuild');\n",
-          p->aSchema[i].zName, p->aSchema[i].zName);
-      rc = dumpWrite(p, zReb);
-      sqlite3_free(zReb);
+          p->aSchema[i].zName, p->aSchema[i].zName));
     }
   }
   if( rc==SQLITE_OK ) rc = dumpStats(p);
@@ -1291,60 +1273,54 @@ dump_done:
   return rc==SQLITE_OK ? rc : dumpError(p,rc,0,0);
 }
 
+static int dumpRunApi(DlDump *p, int bCloseOut, char **pzErr){
+  char *zError = 0;
+  int rc;
+  p->pzErr = &zError;
+  sqlite3_mutex_enter(p->db->mutex);
+  if( !bCloseOut ) sqlite3_mutex_enter(p->out->mutex);
+  rc = dumpRun(p);
+  if( bCloseOut ) sqlite3_close(p->out);
+  if( rc!=SQLITE_OK ){
+    sqlite3ErrorWithMsg(p->db, rc, "%s", zError ? zError : sqlite3_errstr(rc));
+  }else{
+    sqlite3Error(p->db, SQLITE_OK);
+  }
+  rc = sqlite3ApiExit(p->db, rc);
+  if( !bCloseOut ) sqlite3_mutex_leave(p->out->mutex);
+  sqlite3_mutex_leave(p->db->mutex);
+  if( pzErr ) *pzErr = zError;
+  else sqlite3_free(zError);
+  return rc;
+}
+
 SQLITE_API int SQLITE_APICALL doltlite_dump_sql(sqlite3 *db, const char *zRef,
     int (SQLITE_CALLBACK *xWrite)(void*,const void*,int), void *pCtx, char **pzErr){
   DlDump p;
-  char *zError = 0;
-  int rc;
   if( pzErr ) *pzErr = 0;
   if( !sqlite3SafetyCheckOk(db) || !xWrite ) return SQLITE_MISUSE;
-  memset(&p,0,sizeof(p));
+  memset(&p, 0, sizeof(p));
   p.db = db;
   p.zRef = zRef ? zRef : "WORKING";
   p.xWrite = xWrite;
   p.pCtx = pCtx;
-  p.pzErr = &zError;
-  sqlite3_mutex_enter(db->mutex);
-  rc = dumpRun(&p);
-  sqlite3_close(p.out);
-  if( rc!=SQLITE_OK ) sqlite3ErrorWithMsg(db,rc,"%s",zError ? zError : sqlite3_errstr(rc));
-  else sqlite3Error(db,SQLITE_OK);
-  rc = sqlite3ApiExit(db,rc);
-  sqlite3_mutex_leave(db->mutex);
-  if( pzErr ) *pzErr = zError;
-  else sqlite3_free(zError);
-  return rc;
+  return dumpRunApi(&p, 1, pzErr);
 }
 
 SQLITE_API int SQLITE_APICALL doltlite_export_sqlite(sqlite3 *db, const char *zRef,
     sqlite3 *out, char **pzErr){
   DlDump p;
-  char *zError = 0;
-  int rc;
   if( pzErr ) *pzErr = 0;
   if( !sqlite3SafetyCheckOk(db) || !sqlite3SafetyCheckOk(out) || db==out ){
     return SQLITE_MISUSE;
   }
-  memset(&p,0,sizeof(p));
+  memset(&p, 0, sizeof(p));
   p.db = db;
   p.out = out;
   p.zRef = zRef ? zRef : "WORKING";
-  p.pzErr = &zError;
-  sqlite3_mutex_enter(db->mutex);
-  sqlite3_mutex_enter(out->mutex);
-  rc = dumpRun(&p);
-  if( rc!=SQLITE_OK ) sqlite3ErrorWithMsg(db,rc,"%s",zError ? zError : sqlite3_errstr(rc));
-  else sqlite3Error(db,SQLITE_OK);
-  rc = sqlite3ApiExit(db,rc);
-  sqlite3_mutex_leave(out->mutex);
-  sqlite3_mutex_leave(db->mutex);
-  if( pzErr ) *pzErr = zError;
-  else sqlite3_free(zError);
-  return rc;
+  return dumpRunApi(&p, 0, pzErr);
 }
-#endif
 
-#ifdef DOLTLITE_PROLLY
 typedef struct DumpFile DumpFile;
 #define DUMP_FILE_BUFFER 65536
 struct DumpFile { sqlite3_file *file; i64 offset; u8 *aBuf; int nBuf; };

@@ -110,9 +110,7 @@ static int ancestorGraphAdd(
   const ProllyHash *pHash,
   int *pIndex
 ){
-  AncestorNode *aNode;
   int iNode;
-  int nAlloc;
   int rc;
 
   iNode = ancestorGraphFind(pGraph, pHash);
@@ -124,18 +122,9 @@ static int ancestorGraphAdd(
     rc = ancestorGraphGrowSlots(pGraph);
     if( rc!=SQLITE_OK ) return rc;
   }
-  if( pGraph->nNode>=pGraph->nAlloc ){
-    nAlloc = pGraph->nAlloc ? pGraph->nAlloc * 2 : 64;
-    if( nAlloc<0 || (sqlite3_uint64)nAlloc >
-        (sqlite3_uint64)0x7fffffff/sizeof(AncestorNode) ){
-      return SQLITE_NOMEM;
-    }
-    aNode = sqlite3_realloc64(pGraph->aNode,
-        (sqlite3_uint64)nAlloc * sizeof(AncestorNode));
-    if( !aNode ) return SQLITE_NOMEM;
-    pGraph->aNode = aNode;
-    pGraph->nAlloc = nAlloc;
-  }
+  rc = DOLTLITE_GROW_ARRAY(&pGraph->aNode, &pGraph->nAlloc,
+                           pGraph->nNode + 1, 64);
+  if( rc!=SQLITE_OK ) return rc;
   iNode = pGraph->nNode++;
   memset(&pGraph->aNode[iNode], 0, sizeof(AncestorNode));
   pGraph->aNode[iNode].hash = *pHash;
@@ -393,17 +382,13 @@ int doltliteFindAncestors(
     aCandidate[j] = i;
     nAncestor++;
   }
-  if( nAncestor==0 ){
-    rc = SQLITE_NOTFOUND;
-  }else{
-    for(i=0; i<nAncestor; i++){
-      aAncestor[i] = graph.aNode[aCandidate[i]].hash;
-    }
-    *paAncestors = aAncestor;
-    *pnAncestors = nAncestor;
-    aAncestor = 0;
-    rc = SQLITE_OK;
+  for(i=0; i<nAncestor; i++){
+    aAncestor[i] = graph.aNode[aCandidate[i]].hash;
   }
+  *paAncestors = aAncestor;
+  *pnAncestors = nAncestor;
+  aAncestor = 0;
+  rc = SQLITE_OK;
 
 done:
   sqlite3_free(aCandidate);

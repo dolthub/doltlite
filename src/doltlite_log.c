@@ -18,19 +18,22 @@
 ** date descending and then on the order a parent was reached. Height needs the
 ** ancestor walk, so keys are computed only once more than one commit is
 ** pending: a linear history never pays for them. */
+typedef struct LogHeightSlot LogHeightSlot;
+struct LogHeightSlot {
+  ProllyHash key;
+  i64 val;
+  u8 used;
+};
+
 typedef struct LogHeightMap LogHeightMap;
 struct LogHeightMap {
-  ProllyHash *aKey;
-  i64 *aVal;
-  u8 *aUsed;
+  LogHeightSlot *aSlot;
   int nSlot;
   int nUsed;
 };
 
 static void logHeightMapFree(LogHeightMap *p){
-  sqlite3_free(p->aKey);
-  sqlite3_free(p->aVal);
-  sqlite3_free(p->aUsed);
+  sqlite3_free(p->aSlot);
   memset(p, 0, sizeof(*p));
 }
 
@@ -46,9 +49,9 @@ static int logHeightMapFind(LogHeightMap *p, const ProllyHash *pHash, i64 *pVal)
   unsigned i;
   if( p->nSlot==0 ) return 0;
   i = logHashSlot(pHash, p->nSlot);
-  while( p->aUsed[i] ){
-    if( memcmp(&p->aKey[i], pHash, sizeof(ProllyHash))==0 ){
-      *pVal = p->aVal[i];
+  while( p->aSlot[i].used ){
+    if( memcmp(&p->aSlot[i].key, pHash, sizeof(ProllyHash))==0 ){
+      *pVal = p->aSlot[i].val;
       return 1;
     }
     i = (i + 1) & (unsigned)(p->nSlot - 1);
@@ -63,32 +66,29 @@ static int logHeightMapPut(LogHeightMap *p, const ProllyHash *pHash, i64 val){
     LogHeightMap grown;
     int j;
     memset(&grown, 0, sizeof(grown));
-    grown.aKey = sqlite3_malloc64((sqlite3_int64)nNew * sizeof(ProllyHash));
-    grown.aVal = sqlite3_malloc64((sqlite3_int64)nNew * sizeof(i64));
-    grown.aUsed = sqlite3_malloc64((sqlite3_int64)nNew);
-    if( !grown.aKey || !grown.aVal || !grown.aUsed ){
-      logHeightMapFree(&grown);
-      return SQLITE_NOMEM;
-    }
-    memset(grown.aUsed, 0, (size_t)nNew);
+    grown.aSlot = sqlite3_malloc64((sqlite3_uint64)nNew * sizeof(LogHeightSlot));
+    if( !grown.aSlot ) return SQLITE_NOMEM;
+    memset(grown.aSlot, 0, (size_t)nNew * sizeof(LogHeightSlot));
     grown.nSlot = nNew;
     for(j=0; j<p->nSlot; j++){
-      if( p->aUsed[j] ) logHeightMapPut(&grown, &p->aKey[j], p->aVal[j]);
+      if( p->aSlot[j].used ){
+        logHeightMapPut(&grown, &p->aSlot[j].key, p->aSlot[j].val);
+      }
     }
     logHeightMapFree(p);
     *p = grown;
   }
   i = logHashSlot(pHash, p->nSlot);
-  while( p->aUsed[i] ){
-    if( memcmp(&p->aKey[i], pHash, sizeof(ProllyHash))==0 ){
-      p->aVal[i] = val;
+  while( p->aSlot[i].used ){
+    if( memcmp(&p->aSlot[i].key, pHash, sizeof(ProllyHash))==0 ){
+      p->aSlot[i].val = val;
       return SQLITE_OK;
     }
     i = (i + 1) & (unsigned)(p->nSlot - 1);
   }
-  p->aKey[i] = *pHash;
-  p->aVal[i] = val;
-  p->aUsed[i] = 1;
+  p->aSlot[i].key = *pHash;
+  p->aSlot[i].val = val;
+  p->aSlot[i].used = 1;
   p->nUsed++;
   return SQLITE_OK;
 }
@@ -113,12 +113,8 @@ static int logCommitHeight(
   rc = prollyHashSetInit(&pushed, 16);
   if( rc!=SQLITE_OK ) return rc;
   pushedInit = 1;
-  aStack = sqlite3_malloc64(16 * sizeof(ProllyHash));
-  if( !aStack ){
-    rc = SQLITE_NOMEM;
-    goto done;
-  }
-  nAlloc = 16;
+  rc = DOLTLITE_GROW_ARRAY(&aStack, &nAlloc, 1, 16);
+  if( rc!=SQLITE_OK ) goto done;
   rc = prollyHashSetAdd(&pushed, pHash);
   if( rc!=SQLITE_OK ) goto done;
   aStack[nStack++] = *pHash;
@@ -157,18 +153,8 @@ static int logCommitHeight(
     doltliteCommitClear(&commit);
     if( rc!=SQLITE_OK ) break;
     if( hasNext ){
-      if( nStack >= nAlloc ){
-        i64 nNew = (i64)nAlloc * 2;
-        ProllyHash *tmp;
-        if( nNew > (i64)0x7fffffff/(i64)sizeof(ProllyHash) ){
-          rc = SQLITE_NOMEM;
-          break;
-        }
-        tmp = sqlite3_realloc64(aStack, (sqlite3_uint64)nNew * sizeof(ProllyHash));
-        if( !tmp ){ rc = SQLITE_NOMEM; break; }
-        aStack = tmp;
-        nAlloc = (int)nNew;
-      }
+      rc = DOLTLITE_GROW_ARRAY(&aStack, &nAlloc, nStack + 1, 16);
+      if( rc!=SQLITE_OK ) break;
       rc = prollyHashSetAdd(&pushed, &nextParent);
       if( rc!=SQLITE_OK ) break;
       aStack[nStack++] = nextParent;
@@ -187,12 +173,17 @@ done:
   return SQLITE_OK;
 }
 
+typedef struct LogFrontierEntry LogFrontierEntry;
+struct LogFrontierEntry {
+  ProllyHash hash;
+  i64 height;
+  i64 date;
+  u8 haveKey;
+};
+
 typedef struct LogFrontier LogFrontier;
 struct LogFrontier {
-  ProllyHash *aPend;
-  i64 *aHeight;
-  i64 *aDate;
-  u8 *aHaveKey;
+  LogFrontierEntry *aPend;
   int nPend;
   int nAlloc;
   ProllyHashSet visited;
@@ -203,9 +194,6 @@ struct LogFrontier {
 
 static void logFrontierClear(LogFrontier *f){
   sqlite3_free(f->aPend);
-  sqlite3_free(f->aHeight);
-  sqlite3_free(f->aDate);
-  sqlite3_free(f->aHaveKey);
   if( f->setsInit ){
     prollyHashSetFree(&f->visited);
     prollyHashSetFree(&f->queued);
@@ -215,32 +203,14 @@ static void logFrontierClear(LogFrontier *f){
 }
 
 static int logFrontierEnqueue(LogFrontier *f, const ProllyHash *pHash){
+  int rc;
   if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
   if( prollyHashSetContains(&f->visited, pHash) ) return SQLITE_OK;
   if( prollyHashSetContains(&f->queued, pHash) ) return SQLITE_OK;
-  if( f->nPend >= f->nAlloc ){
-    i64 nNew = f->nAlloc ? (i64)f->nAlloc * 2 : (i64)8;
-    ProllyHash *aP;
-    i64 *aH; i64 *aD; u8 *aK;
-    if( nNew > (i64)0x7fffffff/(i64)sizeof(ProllyHash) ) return SQLITE_NOMEM;
-    aP = sqlite3_realloc64(f->aPend, (sqlite3_uint64)nNew * sizeof(ProllyHash));
-    if( !aP ) return SQLITE_NOMEM;
-    f->aPend = aP;
-    aH = sqlite3_realloc64(f->aHeight, (sqlite3_uint64)nNew * sizeof(i64));
-    if( !aH ) return SQLITE_NOMEM;
-    f->aHeight = aH;
-    aD = sqlite3_realloc64(f->aDate, (sqlite3_uint64)nNew * sizeof(i64));
-    if( !aD ) return SQLITE_NOMEM;
-    f->aDate = aD;
-    aK = sqlite3_realloc64(f->aHaveKey, (sqlite3_uint64)nNew);
-    if( !aK ) return SQLITE_NOMEM;
-    f->aHaveKey = aK;
-    f->nAlloc = (int)nNew;
-  }
-  f->aPend[f->nPend] = *pHash;
-  f->aHeight[f->nPend] = 0;
-  f->aDate[f->nPend] = 0;
-  f->aHaveKey[f->nPend] = 0;
+  rc = DOLTLITE_GROW_ARRAY(&f->aPend, &f->nAlloc, f->nPend + 1, 8);
+  if( rc!=SQLITE_OK ) return rc;
+  memset(&f->aPend[f->nPend], 0, sizeof(f->aPend[0]));
+  f->aPend[f->nPend].hash = *pHash;
   f->nPend++;
   return prollyHashSetAdd(&f->queued, pHash);
 }
@@ -272,17 +242,18 @@ static int logFrontierEnqueueParents(LogFrontier *f, const DoltliteCommit *pComm
 }
 
 static int logFrontierKey(LogFrontier *f, sqlite3 *db, int i){
+  LogFrontierEntry *pEnt = &f->aPend[i];
   DoltliteCommit commit;
   int rc;
-  if( f->aHaveKey[i] ) return SQLITE_OK;
-  rc = logCommitHeight(db, &f->heights, &f->aPend[i], &f->aHeight[i]);
+  if( pEnt->haveKey ) return SQLITE_OK;
+  rc = logCommitHeight(db, &f->heights, &pEnt->hash, &pEnt->height);
   if( rc!=SQLITE_OK ) return rc;
   memset(&commit, 0, sizeof(commit));
-  rc = doltliteLoadCommit(db, &f->aPend[i], &commit);
-  if( rc==SQLITE_OK ) f->aDate[i] = commit.timestamp;
+  rc = doltliteLoadCommit(db, &pEnt->hash, &commit);
+  if( rc==SQLITE_OK ) pEnt->date = commit.timestamp;
   doltliteCommitClear(&commit);
   if( rc!=SQLITE_OK ) return rc;
-  f->aHaveKey[i] = 1;
+  pEnt->haveKey = 1;
   return SQLITE_OK;
 }
 
@@ -304,19 +275,17 @@ static int logFrontierNext(
         if( rc!=SQLITE_OK ) return rc;
       }
       for(i=1; i<f->nPend; i++){
-        if( f->aHeight[i] > f->aHeight[iBest]
-         || (f->aHeight[i]==f->aHeight[iBest] && f->aDate[i] > f->aDate[iBest]) ){
+        if( f->aPend[i].height > f->aPend[iBest].height
+         || (f->aPend[i].height==f->aPend[iBest].height
+          && f->aPend[i].date > f->aPend[iBest].date) ){
           iBest = i;
         }
       }
     }
-    cur = f->aPend[iBest];
+    cur = f->aPend[iBest].hash;
     if( iBest < f->nPend-1 ){
-      int nMove = f->nPend - iBest - 1;
-      memmove(&f->aPend[iBest], &f->aPend[iBest+1], (size_t)nMove * sizeof(ProllyHash));
-      memmove(&f->aHeight[iBest], &f->aHeight[iBest+1], (size_t)nMove * sizeof(i64));
-      memmove(&f->aDate[iBest], &f->aDate[iBest+1], (size_t)nMove * sizeof(i64));
-      memmove(&f->aHaveKey[iBest], &f->aHaveKey[iBest+1], (size_t)nMove);
+      memmove(&f->aPend[iBest], &f->aPend[iBest+1],
+              (size_t)(f->nPend - iBest - 1) * sizeof(f->aPend[0]));
     }
     f->nPend--;
     if( prollyHashSetContains(&f->visited, &cur) ) continue;
