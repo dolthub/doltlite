@@ -929,21 +929,16 @@ static int mergeChangedRowsPush(
   const ProllyDiffChange *pChange
 ){
   if( p->nRow==p->nAlloc ){
-    int nAlloc = p->nAlloc ? p->nAlloc*2 : 64;
     if( p->bIntKey ){
-      i64 *a = sqlite3_realloc64(p->aRowid, (sqlite3_uint64)nAlloc*sizeof(i64));
-      if( !a ) return SQLITE_NOMEM;
-      p->aRowid = a;
+      int rc = DOLTLITE_GROW_ARRAY(&p->aRowid, &p->nAlloc, p->nRow + 1, 64);
+      if( rc!=SQLITE_OK ) return rc;
     }else{
-      u8 **ap = sqlite3_realloc64(p->apRec, (sqlite3_uint64)nAlloc*sizeof(u8*));
-      int *an;
-      if( !ap ) return SQLITE_NOMEM;
-      p->apRec = ap;
-      an = sqlite3_realloc64(p->anRec, (sqlite3_uint64)nAlloc*sizeof(int));
-      if( !an ) return SQLITE_NOMEM;
-      p->anRec = an;
+      int nAllocTmp = p->nAlloc;
+      int rc = DOLTLITE_GROW_ARRAY(&p->apRec, &nAllocTmp, p->nRow + 1, 64);
+      if( rc!=SQLITE_OK ) return rc;
+      rc = DOLTLITE_GROW_ARRAY(&p->anRec, &p->nAlloc, p->nRow + 1, 64);
+      if( rc!=SQLITE_OK ) return rc;
     }
-    p->nAlloc = nAlloc;
   }
   if( p->bIntKey ){
     p->aRowid[p->nRow++] = pChange->intKey;
@@ -1419,16 +1414,15 @@ static int loadMergeTableColumnFlags(
       continue;
     }
     if( n==nAlloc ){
-      int nNew = nAlloc ? nAlloc*2 : 4;
-      char **azNew = sqlite3_realloc(azCols, nNew*(int)sizeof(char*));
-      if( !azNew ){ rc = SQLITE_NOMEM; break; }
-      azCols = azNew;
+      int nAllocTmp = nAlloc;
+      rc = DOLTLITE_GROW_ARRAY(&azCols, &nAllocTmp, n + 1, 4);
+      if( rc!=SQLITE_OK ) break;
       if( pazExtra ){
-        char **azNew2 = sqlite3_realloc(azExtra, nNew*(int)sizeof(char*));
-        if( !azNew2 ){ rc = SQLITE_NOMEM; break; }
-        azExtra = azNew2;
+        rc = DOLTLITE_GROW_ARRAY(&azExtra, &nAlloc, n + 1, 4);
+        if( rc!=SQLITE_OK ) break;
+      }else{
+        nAlloc = nAllocTmp;
       }
-      nAlloc = nNew;
     }
     azCols[n] = sqlite3_mprintf("%s", zName);
     if( !azCols[n] ){ rc = SQLITE_NOMEM; break; }

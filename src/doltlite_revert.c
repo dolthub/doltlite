@@ -21,21 +21,6 @@
 
 
 
-static int revertSchemaEntriesDiffer(
-  const SchemaEntry *pA,
-  const SchemaEntry *pB
-){
-  if( (pA==0) != (pB==0) ) return 1;
-  if( !pA ) return 0;
-  if( (pA->zType==0) != (pB->zType==0) ) return 1;
-  if( pA->zType && sqlite3_stricmp(pA->zType, pB->zType)!=0 ) return 1;
-  if( (pA->zTblName==0) != (pB->zTblName==0) ) return 1;
-  if( pA->zTblName && sqlite3_stricmp(pA->zTblName, pB->zTblName)!=0 ) return 1;
-  if( (pA->zSql==0) != (pB->zSql==0) ) return 1;
-  if( pA->zSql && strcmp(pA->zSql, pB->zSql)!=0 ) return 1;
-  return 0;
-}
-
 static int revertTouchesSchemaObject(
   SchemaEntry *aCommitSchema, int nCommitSchema,
   SchemaEntry *aParentSchema, int nParentSchema,
@@ -47,7 +32,7 @@ static int revertTouchesSchemaObject(
   if( !zType || !zName ) return 0;
   pInCommit = findSchemaEntryByType(aCommitSchema, nCommitSchema, zType, zName);
   pInParent = findSchemaEntryByType(aParentSchema, nParentSchema, zType, zName);
-  return revertSchemaEntriesDiffer(pInCommit, pInParent);
+  return !doltliteSchemaEntriesSame(pInCommit, pInParent);
 }
 
 static int revertTouchesTable(
@@ -122,15 +107,9 @@ static int doltliteRevertCheckDirty(
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyHash headCatHash, stagedHash, workingCatHash;
   u8 *wBuf = 0; int nWBuf = 0;
-  struct TableEntry *aCommit = 0, *aParent = 0;
-  struct TableEntry *aWorking = 0, *aCompare = 0;
-  SchemaEntry *aCommitSchema = 0, *aParentSchema = 0;
-  SchemaEntry *aWorkingSchema = 0, *aCompareSchema = 0;
-  int nCommit = 0, nParent = 0;
-  int nWorking = 0, nCompare = 0;
-  int nCommitSchema = 0, nParentSchema = 0;
-  int nWorkingSchema = 0, nCompareSchema = 0;
-  int i, rc;
+  DoltliteCatSchema commitCs = {0}, parentCs = {0};
+  DoltliteCatSchema workingCs = {0}, compareCs = {0};
+  int pass, i, rc;
 
   *pConflict = 0;
 
@@ -154,113 +133,78 @@ static int doltliteRevertCheckDirty(
 
   if( prollyHashCompare(&headCatHash, &workingCatHash)==0 ) return SQLITE_OK;
 
-  rc = doltliteLoadCatalog(db, pCommitCat, &aCommit, &nCommit, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = doltliteLoadCatalog(db, pParentCat, &aParent, &nParent, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = doltliteLoadCatalog(db, &workingCatHash, &aWorking, &nWorking, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  if( !prollyHashIsEmpty(&headCatHash) ){
-    rc = doltliteLoadCatalog(db, &headCatHash, &aCompare, &nCompare, 0);
-    if( rc!=SQLITE_OK ) goto done;
+  rc = doltliteLoadCatalogAndSchema(db, pCommitCat, 0, &commitCs);
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalogAndSchema(db, pParentCat, 0, &parentCs);
   }
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pCommitCat,
-                             &aCommitSchema, &nCommitSchema);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pParentCat,
-                             &aParentSchema, &nParentSchema);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingCatHash,
-                             &aWorkingSchema, &nWorkingSchema);
-  if( rc!=SQLITE_OK ) goto done;
-  if( !prollyHashIsEmpty(&headCatHash) ){
-    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &headCatHash,
-                               &aCompareSchema, &nCompareSchema);
-    if( rc!=SQLITE_OK ) goto done;
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalogAndSchema(db, &workingCatHash, 0, &workingCs);
   }
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalogAndSchema(db, &headCatHash, 0, &compareCs);
+  }
+  if( rc!=SQLITE_OK ) goto done;
 
-  for(i=0; i<nWorking; i++){
-    struct TableEntry *pCmp;
-    if( !aWorking[i].zName ) continue;
-    pCmp = doltliteFindTableByName(aCompare, nCompare, aWorking[i].zName);
-    if( !doltliteTableEntryDiffers(pCmp, &aWorking[i]) ) continue;
-    if( revertTouchesTable(aCommit, nCommit, aParent, nParent,
-                           aCommitSchema, nCommitSchema,
-                           aParentSchema, nParentSchema,
-                           aWorking[i].zName)
-     || revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
-                                  aParentSchema, nParentSchema,
-                                  "view", aWorking[i].zName) ){
-      *pConflict = 1;
-      goto done;
+  for(pass=0; pass<2; pass++){
+    const DoltliteCatSchema *pFrom = pass==0 ? &workingCs : &compareCs;
+    const DoltliteCatSchema *pTo = pass==0 ? &compareCs : &workingCs;
+    for(i=0; i<pFrom->nCat; i++){
+      struct TableEntry *pOther;
+      if( !pFrom->aCat[i].zName ) continue;
+      pOther = doltliteFindTableByName(pTo->aCat, pTo->nCat,
+                                       pFrom->aCat[i].zName);
+      if( pass==0 ? !doltliteTableEntryDiffers(pOther, &pFrom->aCat[i])
+                  : pOther!=0 ){
+        continue;
+      }
+      if( revertTouchesTable(commitCs.aCat, commitCs.nCat,
+                             parentCs.aCat, parentCs.nCat,
+                             commitCs.aSchema, commitCs.nSchema,
+                             parentCs.aSchema, parentCs.nSchema,
+                             pFrom->aCat[i].zName)
+       || revertTouchesSchemaObject(commitCs.aSchema, commitCs.nSchema,
+                                    parentCs.aSchema, parentCs.nSchema,
+                                    "view", pFrom->aCat[i].zName) ){
+        *pConflict = 1;
+        goto done;
+      }
     }
   }
-  for(i=0; i<nCompare; i++){
-    if( !aCompare[i].zName ) continue;
-    if( doltliteFindTableByName(aWorking, nWorking, aCompare[i].zName) ) continue;
-    if( revertTouchesTable(aCommit, nCommit, aParent, nParent,
-                           aCommitSchema, nCommitSchema,
-                           aParentSchema, nParentSchema,
-                           aCompare[i].zName)
-     || revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
-                                  aParentSchema, nParentSchema,
-                                  "view", aCompare[i].zName) ){
-      *pConflict = 1;
-      goto done;
-    }
-  }
-  for(i=0; i<nWorkingSchema; i++){
-    SchemaEntry *pSe = &aWorkingSchema[i];
-    SchemaEntry *pCmp;
-    if( !pSe->zType || !pSe->zName ) continue;
-    if( strcmp(pSe->zType, "view")!=0
-     && strcmp(pSe->zType, "trigger")!=0
-     && strcmp(pSe->zType, "index")!=0 ){
-      continue;
-    }
-    pCmp = findSchemaEntryByType(aCompareSchema, nCompareSchema,
-                                 pSe->zType, pSe->zName);
-    if( !revertSchemaEntriesDiffer(pCmp, pSe) ) continue;
-    if( revertSchemaEntryConflicts(aCommit, nCommit, aParent, nParent,
-                                   aCommitSchema, nCommitSchema,
-                                   aParentSchema, nParentSchema,
-                                   aWorkingSchema, nWorkingSchema,
-                                   aCompareSchema, nCompareSchema, pSe) ){
-      *pConflict = 1;
-      goto done;
-    }
-  }
-  for(i=0; i<nCompareSchema; i++){
-    SchemaEntry *pSe = &aCompareSchema[i];
-    if( !pSe->zType || !pSe->zName ) continue;
-    if( strcmp(pSe->zType, "view")!=0
-     && strcmp(pSe->zType, "trigger")!=0
-     && strcmp(pSe->zType, "index")!=0 ){
-      continue;
-    }
-    if( findSchemaEntryByType(aWorkingSchema, nWorkingSchema,
-                              pSe->zType, pSe->zName) ){
-      continue;
-    }
-    if( revertSchemaEntryConflicts(aCommit, nCommit, aParent, nParent,
-                                   aCommitSchema, nCommitSchema,
-                                   aParentSchema, nParentSchema,
-                                   aWorkingSchema, nWorkingSchema,
-                                   aCompareSchema, nCompareSchema, pSe) ){
-      *pConflict = 1;
-      goto done;
+  for(pass=0; pass<2; pass++){
+    const DoltliteCatSchema *pFrom = pass==0 ? &workingCs : &compareCs;
+    const DoltliteCatSchema *pTo = pass==0 ? &compareCs : &workingCs;
+    for(i=0; i<pFrom->nSchema; i++){
+      SchemaEntry *pSe = &pFrom->aSchema[i];
+      SchemaEntry *pOther;
+      if( !pSe->zType || !pSe->zName ) continue;
+      if( strcmp(pSe->zType, "view")!=0
+       && strcmp(pSe->zType, "trigger")!=0
+       && strcmp(pSe->zType, "index")!=0 ){
+        continue;
+      }
+      pOther = findSchemaEntryByType(pTo->aSchema, pTo->nSchema,
+                                     pSe->zType, pSe->zName);
+      if( pass==0 ? doltliteSchemaEntriesSame(pOther, pSe) : pOther!=0 ){
+        continue;
+      }
+      if( revertSchemaEntryConflicts(commitCs.aCat, commitCs.nCat,
+                                     parentCs.aCat, parentCs.nCat,
+                                     commitCs.aSchema, commitCs.nSchema,
+                                     parentCs.aSchema, parentCs.nSchema,
+                                     workingCs.aSchema, workingCs.nSchema,
+                                     compareCs.aSchema, compareCs.nSchema,
+                                     pSe) ){
+        *pConflict = 1;
+        goto done;
+      }
     }
   }
 
 done:
-  doltliteFreeCatalog(aCommit, nCommit);
-  doltliteFreeCatalog(aParent, nParent);
-  doltliteFreeCatalog(aWorking, nWorking);
-  doltliteFreeCatalog(aCompare, nCompare);
-  freeSchemaEntries(aCommitSchema, nCommitSchema);
-  freeSchemaEntries(aParentSchema, nParentSchema);
-  freeSchemaEntries(aWorkingSchema, nWorkingSchema);
-  freeSchemaEntries(aCompareSchema, nCompareSchema);
+  doltliteFreeCatalogAndSchema(&commitCs);
+  doltliteFreeCatalogAndSchema(&parentCs);
+  doltliteFreeCatalogAndSchema(&workingCs);
+  doltliteFreeCatalogAndSchema(&compareCs);
   return rc;
 }
 

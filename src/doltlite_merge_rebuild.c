@@ -529,60 +529,53 @@ static int tableSqlLacksIndex(const char *zSql, const char *zIndex){
 }
 
 static int appendMergedHiddenIndexRow(
-  sqlite3 *db,
+  MergeCatalogCtx *c,
   ProllyHash *pRoot,
   u8 flags,
   i64 *piNextRowid,
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
-  SchemaRootpageRemap *aRemap, int nRemap,
   const char *zName
 ){
   SchemaEntry *pSe;
   SchemaEntry *pTblSe;
   Pgno iRootpage;
   struct TableEntry *pTable;
+  MergeConflictTable *aConflictTables = *c->ppConflictTables;
+  int nConflictTables = *c->pnConflictTables;
 
   if( !zName ) return SQLITE_OK;
-  pSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
-                           aOursSchema, nOursSchema,
-                           aTheirsSchema, nTheirsSchema,
+  pSe = mergedSchemaChoice(c->db, c->aAncSchema, c->nAncSchema,
+                           c->aOursSchema, c->nOursSchema,
+                           c->aTheirsSchema, c->nTheirsSchema,
                            aConflictTables, nConflictTables,
                            0, zName);
   if( !pSe || !pSe->zType || !pSe->zName ) return SQLITE_OK;
   if( strcmp(pSe->zType, "index")!=0 ) return SQLITE_OK;
   if( pSe->zSql ) return SQLITE_OK;
   if( !pSe->zTblName
-   || !doltliteFindTableByNameNoCase(aMerged, nMerged, pSe->zTblName) ){
+   || !doltliteFindTableByNameNoCase(c->aMerged, *c->pnMerged, pSe->zTblName) ){
     return SQLITE_OK;
   }
 
   iRootpage = pSe->iRootpage;
-  if( pSe>=aTheirsSchema && pSe<aTheirsSchema+nTheirsSchema ){
-    iRootpage = remapSchemaRootpage(aRemap, nRemap, iRootpage);
+  if( pSe>=c->aTheirsSchema && pSe<c->aTheirsSchema+c->nTheirsSchema ){
+    iRootpage = remapSchemaRootpage(*c->ppaRemap, *c->pnRemap, iRootpage);
   }
-  pTable = doltliteFindTableByNameNoCase(aMerged, nMerged, pSe->zTblName);
+  pTable = doltliteFindTableByNameNoCase(c->aMerged, *c->pnMerged, pSe->zTblName);
   if( iRootpage==pTable->iTable ) return SQLITE_OK;
-  pTblSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
-                              aOursSchema, nOursSchema,
-                              aTheirsSchema, nTheirsSchema,
+  pTblSe = mergedSchemaChoice(c->db, c->aAncSchema, c->nAncSchema,
+                              c->aOursSchema, c->nOursSchema,
+                              c->aTheirsSchema, c->nTheirsSchema,
                               aConflictTables, nConflictTables,
                               0, pSe->zTblName);
   if( pTblSe && pTblSe->zSql && tableSqlLacksIndex(pTblSe->zSql, zName) ){
     return SQLITE_OK;
   }
-  return appendMergedSchemaCatalogRecord(db, pRoot, flags, (*piNextRowid)++, pSe, iRootpage);
+  return appendMergedSchemaCatalogRecord(c->db, pRoot, flags, (*piNextRowid)++,
+                                         pSe, iRootpage);
 }
 
 int mergeTriggerTargetSurvives(
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
+  MergeCatalogCtx *c,
   const char *zTblName,
   const char *zTriggerSql
 ){
@@ -591,42 +584,36 @@ int mergeTriggerTargetSurvives(
   int i;
   if( !zTblName ) return 0;
   bInsteadOf = mergeTriggerIsInsteadOf(zTriggerSql);
-  for(i=0; i<nMerged; i++){
-    if( aMerged[i].iTable>1 && aMerged[i].zName
-     && sqlite3_stricmp(aMerged[i].zName, zTblName)==0 ){
+  for(i=0; i<*c->pnMerged; i++){
+    if( c->aMerged[i].iTable>1 && c->aMerged[i].zName
+     && sqlite3_stricmp(c->aMerged[i].zName, zTblName)==0 ){
       return !bInsteadOf;
     }
   }
   if( !bInsteadOf ) return 0;
-  pTarget = mergedSchemaChoice(0, aAncSchema, nAncSchema,
-                               aOursSchema, nOursSchema,
-                               aTheirsSchema, nTheirsSchema,
-                               aConflictTables, nConflictTables,
+  pTarget = mergedSchemaChoice(0, c->aAncSchema, c->nAncSchema,
+                               c->aOursSchema, c->nOursSchema,
+                               c->aTheirsSchema, c->nTheirsSchema,
+                               *c->ppConflictTables, *c->pnConflictTables,
                                0, zTblName);
   return pTarget && pTarget->zType && strcmp(pTarget->zType, "view")==0;
 }
 
 static int appendMergedAuxSchemaRow(
-  sqlite3 *db,
+  MergeCatalogCtx *c,
   ProllyHash *pRoot,
   u8 flags,
   i64 *piNextRowid,
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
-  SchemaRootpageRemap *aRemap, int nRemap,
   const char *zType, const char *zName
 ){
   SchemaEntry *pSe;
   Pgno iRootpage;
 
   if( !zName ) return SQLITE_OK;
-  pSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
-                           aOursSchema, nOursSchema,
-                           aTheirsSchema, nTheirsSchema,
-                           aConflictTables, nConflictTables,
+  pSe = mergedSchemaChoice(c->db, c->aAncSchema, c->nAncSchema,
+                           c->aOursSchema, c->nOursSchema,
+                           c->aTheirsSchema, c->nTheirsSchema,
+                           *c->ppConflictTables, *c->pnConflictTables,
                            zType, zName);
   if( !pSe || !pSe->zType || !pSe->zName ) return SQLITE_OK;
   /* Virtual tables have no catalog entry; their schema rows (type "table",
@@ -640,34 +627,27 @@ static int appendMergedAuxSchemaRow(
   ** resolved lazily and stay, matching how a plain DROP TABLE leaves them. */
   if( strcmp(pSe->zType, "trigger")==0
    && pSe->zTblName
-   && !mergeTriggerTargetSurvives(aMerged, nMerged,
-                                  aAncSchema, nAncSchema,
-                                  aOursSchema, nOursSchema,
-                                  aTheirsSchema, nTheirsSchema,
-                                  aConflictTables, nConflictTables,
-                                  pSe->zTblName, pSe->zSql) ){
+   && !mergeTriggerTargetSurvives(c, pSe->zTblName, pSe->zSql) ){
     return SQLITE_OK;
   }
 
   iRootpage = pSe->iRootpage;
-  if( pSe>=aTheirsSchema && pSe<aTheirsSchema+nTheirsSchema ){
-    iRootpage = remapSchemaRootpage(aRemap, nRemap, iRootpage);
+  if( pSe>=c->aTheirsSchema && pSe<c->aTheirsSchema+c->nTheirsSchema ){
+    iRootpage = remapSchemaRootpage(*c->ppaRemap, *c->pnRemap, iRootpage);
   }
-  return appendMergedSchemaCatalogRecord(db, pRoot, flags, (*piNextRowid)++, pSe, iRootpage);
+  return appendMergedSchemaCatalogRecord(c->db, pRoot, flags, (*piNextRowid)++,
+                                         pSe, iRootpage);
 }
 
-int rebuildDisjointSchemaRows(
-  sqlite3 *db,
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
-  SchemaRootpageRemap *aRemap, int nRemap,
-  const ProllyHash *pOurCatalog, const ProllyHash *pTheirCatalog,
-  SchemaMergeAction *aActions, int nActions,
-  char ***pazReindex, int *pnReindex
-){
+int rebuildDisjointSchemaRows(MergeCatalogCtx *c){
+  struct TableEntry *aMerged = c->aMerged;
+  int nMerged = *c->pnMerged;
+  MergeConflictTable *aConflictTables = *c->ppConflictTables;
+  int nConflictTables = *c->pnConflictTables;
+  SchemaRootpageRemap *aRemap = *c->ppaRemap;
+  int nRemap = *c->pnRemap;
+  SchemaMergeAction *aActions = c->ppSchemaActions ? *c->ppSchemaActions : 0;
+  int nActions = c->pnSchemaActions ? *c->pnSchemaActions : 0;
   struct TableEntry *pMaster = 0;
   ProllyHash root;
   i64 iNextRowid = 1;
@@ -688,13 +668,13 @@ int rebuildDisjointSchemaRows(
     char *zAuto = 0;
 
     if( aMerged[i].iTable<=1 || !zName ) continue;
-    pSe = mergedSchemaChoice(db, aAncSchema, nAncSchema,
-                             aOursSchema, nOursSchema,
-                             aTheirsSchema, nTheirsSchema,
+    pSe = mergedSchemaChoice(c->db, c->aAncSchema, c->nAncSchema,
+                             c->aOursSchema, c->nOursSchema,
+                             c->aTheirsSchema, c->nTheirsSchema,
                              aConflictTables, nConflictTables,
                              0, zName);
-    rc = appendMergedSchemaCatalogRecord(db, &root, pMaster->flags, iNextRowid++,
-                                         pSe, aMerged[i].iTable);
+    rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
+                                         iNextRowid++, pSe, aMerged[i].iTable);
     if( rc!=SQLITE_OK ) return rc;
     if( pSe && pSe->zType && strcmp(pSe->zType, "table")==0
      && pSe->zSql ){
@@ -708,8 +688,9 @@ int rebuildDisjointSchemaRows(
       autoIdx.zName = zAuto;
       autoIdx.zTblName = (char*)zName;
       autoIdx.zSql = 0;
-      rc = appendMergedSchemaCatalogRecord(db, &root, pMaster->flags, iNextRowid++,
-                                           &autoIdx, aMerged[i].iTable);
+      rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
+                                           iNextRowid++, &autoIdx,
+                                           aMerged[i].iTable);
       sqlite3_free(zAuto);
       if( rc!=SQLITE_OK ) return rc;
     }
@@ -718,8 +699,8 @@ int rebuildDisjointSchemaRows(
   /* Build surviving index rows from the merged arrays so a live-schema
   ** top-up cannot restore pre-merge column names. Match by name
   ** because a drop and recreate can reuse a rootpage. */
-  for(i=0; i<nOursSchema; i++){
-    SchemaEntry *pSe = &aOursSchema[i];
+  for(i=0; i<c->nOursSchema; i++){
+    SchemaEntry *pSe = &c->aOursSchema[i];
     if( !pSe->zName || !pSe->zType || !pSe->zSql ) continue;
     if( strcmp(pSe->zType, "index")!=0 ) continue;
     if( !pSe->zTblName
@@ -727,13 +708,13 @@ int rebuildDisjointSchemaRows(
       continue;
     }
     if( !hasSchemaConflictTable(aConflictTables, nConflictTables, pSe->zTblName)
-     && findSchemaEntry(aAncSchema, nAncSchema, pSe->zName)
-     && !findSchemaEntry(aTheirsSchema, nTheirsSchema, pSe->zName)
-     && (!schemaEntryChangedByName(aAncSchema, nAncSchema,
-                                   aOursSchema, nOursSchema,
+     && findSchemaEntry(c->aAncSchema, c->nAncSchema, pSe->zName)
+     && !findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, pSe->zName)
+     && (!schemaEntryChangedByName(c->aAncSchema, c->nAncSchema,
+                                   c->aOursSchema, c->nOursSchema,
                                    pSe->zName)
-      || mergeIndexRenamedOnly(aAncSchema, nAncSchema,
-                               aOursSchema, nOursSchema,
+      || mergeIndexRenamedOnly(c->aAncSchema, c->nAncSchema,
+                               c->aOursSchema, c->nOursSchema,
                                pSe->zName)) ){
       /* Theirs dropped it. */
       continue;
@@ -742,40 +723,41 @@ int rebuildDisjointSchemaRows(
     ** other side dropped; its row would name a column the merged table
     ** lacks. */
     if( !hasSchemaConflictTable(aConflictTables, nConflictTables, pSe->zTblName)
-     && mergeIndexOverGoneColumn(aAncSchema, nAncSchema,
-          aOursSchema, nOursSchema, aTheirsSchema, nTheirsSchema,
+     && mergeIndexOverGoneColumn(c->aAncSchema, c->nAncSchema,
+          c->aOursSchema, c->nOursSchema, c->aTheirsSchema, c->nTheirsSchema,
           pSe->zName, pSe->zTblName) ){
       continue;
     }
     if( !hasSchemaConflictTable(aConflictTables, nConflictTables, pSe->zTblName)
-     && !schemaEntryChangedByName(aAncSchema, nAncSchema,
-                                  aOursSchema, nOursSchema,
+     && !schemaEntryChangedByName(c->aAncSchema, c->nAncSchema,
+                                  c->aOursSchema, c->nOursSchema,
                                   pSe->zName) ){
       /* Unchanged here: theirs' loop writes it when they changed it.
       ** A schema conflict must not skip the row. The live-schema top-up
       ** would otherwise put this connection's pre-merge text beside a
       ** table the merge already rewrote. */
-      if( findSchemaEntry(aTheirsSchema, nTheirsSchema, pSe->zName)
-       && schemaEntryChangedByName(aAncSchema, nAncSchema,
-                                   aTheirsSchema, nTheirsSchema,
+      if( findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, pSe->zName)
+       && schemaEntryChangedByName(c->aAncSchema, c->nAncSchema,
+                                   c->aTheirsSchema, c->nTheirsSchema,
                                    pSe->zName) ){
         continue;
       }
     }
     {
-      SchemaEntry *pSrcTbl = findSchemaEntry(aOursSchema, nOursSchema, pSe->zTblName);
+      SchemaEntry *pSrcTbl = findSchemaEntry(c->aOursSchema, c->nOursSchema,
+                                             pSe->zTblName);
       SchemaEntry *pWinTbl = mergedSchemaChoice(
-          db, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-          aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+          c->db, c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema,
+          c->aTheirsSchema, c->nTheirsSchema, aConflictTables, nConflictTables,
           0, pSe->zTblName);
       char *zSql;
-      rc = retargetRelayoutIndexBeforeActions(db, pSe, pWinTbl,
-          pOurCatalog, aActions, nActions, pazReindex, pnReindex);
+      rc = retargetRelayoutIndexBeforeActions(c->db, pSe, pWinTbl,
+          c->pCatOurs, aActions, nActions, c->pazReindex, c->pnReindex);
       if( rc!=SQLITE_OK ) return rc;
       if( pSrcTbl && pWinTbl && pSrcTbl->zSql && pWinTbl->zSql
        && pSrcTbl!=pWinTbl ){
-        rc = retargetIndexSqlToRenamedSlots(db, pSe->zSql, pSrcTbl, pWinTbl,
-            pOurCatalog, aMerged, nMerged, &zSql);
+        rc = retargetIndexSqlToRenamedSlots(c->db, pSe->zSql, pSrcTbl, pWinTbl,
+            c->pCatOurs, aMerged, nMerged, &zSql);
         if( rc!=SQLITE_OK ) return rc;
         if( zSql ){
           sqlite3_free(pSe->zSql);
@@ -783,13 +765,13 @@ int rebuildDisjointSchemaRows(
         }
       }
     }
-    rc = appendMergedSchemaCatalogRecord(db, &root, pMaster->flags, iNextRowid++,
-                                         pSe, pSe->iRootpage);
+    rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
+                                         iNextRowid++, pSe, pSe->iRootpage);
     if( rc!=SQLITE_OK ) return rc;
   }
 
-  for(i=0; i<nTheirsSchema; i++){
-    SchemaEntry *pSe = &aTheirsSchema[i];
+  for(i=0; i<c->nTheirsSchema; i++){
+    SchemaEntry *pSe = &c->aTheirsSchema[i];
     Pgno iRootpage;
     if( !pSe->zName || !pSe->zType || !pSe->zSql ) continue;
     if( strcmp(pSe->zType, "index")!=0 ) continue;
@@ -802,30 +784,30 @@ int rebuildDisjointSchemaRows(
                                pSe->zTblName) ){
       continue;
     }
-    if( !schemaEntryChangedByName(aAncSchema, nAncSchema,
-                                  aTheirsSchema, nTheirsSchema,
+    if( !schemaEntryChangedByName(c->aAncSchema, c->nAncSchema,
+                                  c->aTheirsSchema, c->nTheirsSchema,
                                   pSe->zName) ){
       continue;
     }
-    if( findSchemaEntry(aOursSchema, nOursSchema, pSe->zName)
-     && schemaEntryChangedByName(aAncSchema, nAncSchema,
-                                 aOursSchema, nOursSchema,
+    if( findSchemaEntry(c->aOursSchema, c->nOursSchema, pSe->zName)
+     && schemaEntryChangedByName(c->aAncSchema, c->nAncSchema,
+                                 c->aOursSchema, c->nOursSchema,
                                  pSe->zName) ){
       continue;
     }
     /* We dropped it and they only renamed a column under it. */
-    if( findSchemaEntry(aAncSchema, nAncSchema, pSe->zName)
-     && !findSchemaEntry(aOursSchema, nOursSchema, pSe->zName)
-     && mergeIndexRenamedOnly(aAncSchema, nAncSchema,
-                              aTheirsSchema, nTheirsSchema, pSe->zName) ){
+    if( findSchemaEntry(c->aAncSchema, c->nAncSchema, pSe->zName)
+     && !findSchemaEntry(c->aOursSchema, c->nOursSchema, pSe->zName)
+     && mergeIndexRenamedOnly(c->aAncSchema, c->nAncSchema,
+                              c->aTheirsSchema, c->nTheirsSchema, pSe->zName) ){
       continue;
     }
     /* Pass 2 already declined this index: writing it here would displace
     ** one of ours with an index the catalog cannot load. */
     {
-      SchemaEntry *pAncTbl = findSchemaEntry(aAncSchema, nAncSchema,
+      SchemaEntry *pAncTbl = findSchemaEntry(c->aAncSchema, c->nAncSchema,
                                              pSe->zTblName);
-      SchemaEntry *pOurTbl = findSchemaEntry(aOursSchema, nOursSchema,
+      SchemaEntry *pOurTbl = findSchemaEntry(c->aOursSchema, c->nOursSchema,
                                              pSe->zTblName);
       if( pAncTbl && pOurTbl
        && mergeIndexColumnGoneFrom(pSe->zSql, pAncTbl->zSql,
@@ -850,7 +832,7 @@ int rebuildDisjointSchemaRows(
         ** when ours holds the same object by name AND table, so a
         ** same-named index on a different table stays pass-2-installed
         ** at theirs' own number. */
-        SchemaEntry *pOurSe = findSchemaEntry(aOursSchema, nOursSchema,
+        SchemaEntry *pOurSe = findSchemaEntry(c->aOursSchema, c->nOursSchema,
                                               pSe->zName);
         if( pOurSe && pOurSe->zType && strcmp(pOurSe->zType, "index")==0
          && pOurSe->zTblName && pSe->zTblName
@@ -862,19 +844,20 @@ int rebuildDisjointSchemaRows(
       }
     }
     {
-      SchemaEntry *pSrcTbl = findSchemaEntry(aTheirsSchema, nTheirsSchema, pSe->zTblName);
+      SchemaEntry *pSrcTbl = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema,
+                                             pSe->zTblName);
       SchemaEntry *pWinTbl = mergedSchemaChoice(
-          db, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-          aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
+          c->db, c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema,
+          c->aTheirsSchema, c->nTheirsSchema, aConflictTables, nConflictTables,
           0, pSe->zTblName);
       char *zSql;
-      rc = retargetRelayoutIndexBeforeActions(db, pSe, pWinTbl,
-          pTheirCatalog, aActions, nActions, pazReindex, pnReindex);
+      rc = retargetRelayoutIndexBeforeActions(c->db, pSe, pWinTbl,
+          c->pCatTheirs, aActions, nActions, c->pazReindex, c->pnReindex);
       if( rc!=SQLITE_OK ) return rc;
       if( pSrcTbl && pWinTbl && pSrcTbl->zSql && pWinTbl->zSql
        && pSrcTbl!=pWinTbl ){
-        rc = retargetIndexSqlToRenamedSlots(db, pSe->zSql, pSrcTbl, pWinTbl,
-            pTheirCatalog, aMerged, nMerged, &zSql);
+        rc = retargetIndexSqlToRenamedSlots(c->db, pSe->zSql, pSrcTbl, pWinTbl,
+            c->pCatTheirs, aMerged, nMerged, &zSql);
         if( rc!=SQLITE_OK ) return rc;
         if( zSql ){
           sqlite3_free(pSe->zSql);
@@ -882,61 +865,55 @@ int rebuildDisjointSchemaRows(
         }
       }
     }
-    rc = appendMergedSchemaCatalogRecord(db, &root, pMaster->flags, iNextRowid++,
-                                         pSe, iRootpage);
+    rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
+                                         iNextRowid++, pSe, iRootpage);
     if( rc!=SQLITE_OK ) return rc;
   }
 
-  for(i=0; i<nAncSchema; i++){
-    rc = appendMergedHiddenIndexRow(db, &root, pMaster->flags, &iNextRowid,
-        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
-        aRemap, nRemap, aAncSchema[i].zName);
+  for(i=0; i<c->nAncSchema; i++){
+    rc = appendMergedHiddenIndexRow(c, &root, pMaster->flags, &iNextRowid,
+                                    c->aAncSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
-  for(i=0; i<nOursSchema; i++){
-    if( findSchemaEntry(aAncSchema, nAncSchema, aOursSchema[i].zName) ) continue;
-    rc = appendMergedHiddenIndexRow(db, &root, pMaster->flags, &iNextRowid,
-        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
-        aRemap, nRemap, aOursSchema[i].zName);
+  for(i=0; i<c->nOursSchema; i++){
+    if( findSchemaEntry(c->aAncSchema, c->nAncSchema,
+                        c->aOursSchema[i].zName) ) continue;
+    rc = appendMergedHiddenIndexRow(c, &root, pMaster->flags, &iNextRowid,
+                                    c->aOursSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
-  for(i=0; i<nTheirsSchema; i++){
-    if( findSchemaEntry(aAncSchema, nAncSchema, aTheirsSchema[i].zName) ) continue;
-    if( findSchemaEntry(aOursSchema, nOursSchema, aTheirsSchema[i].zName) ) continue;
-    rc = appendMergedHiddenIndexRow(db, &root, pMaster->flags, &iNextRowid,
-        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
-        aRemap, nRemap, aTheirsSchema[i].zName);
+  for(i=0; i<c->nTheirsSchema; i++){
+    if( findSchemaEntry(c->aAncSchema, c->nAncSchema,
+                        c->aTheirsSchema[i].zName) ) continue;
+    if( findSchemaEntry(c->aOursSchema, c->nOursSchema,
+                        c->aTheirsSchema[i].zName) ) continue;
+    rc = appendMergedHiddenIndexRow(c, &root, pMaster->flags, &iNextRowid,
+                                    c->aTheirsSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
 
-  for(i=0; i<nAncSchema; i++){
-    rc = appendMergedAuxSchemaRow(db, &root, pMaster->flags, &iNextRowid,
-        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
-        aRemap, nRemap, aAncSchema[i].zType, aAncSchema[i].zName);
+  for(i=0; i<c->nAncSchema; i++){
+    rc = appendMergedAuxSchemaRow(c, &root, pMaster->flags, &iNextRowid,
+        c->aAncSchema[i].zType, c->aAncSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
-  for(i=0; i<nOursSchema; i++){
-    if( findSchemaEntryInNamespace(aAncSchema, nAncSchema,
-                                   aOursSchema[i].zType, aOursSchema[i].zName) ) continue;
-    rc = appendMergedAuxSchemaRow(db, &root, pMaster->flags, &iNextRowid,
-        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
-        aRemap, nRemap, aOursSchema[i].zType, aOursSchema[i].zName);
+  for(i=0; i<c->nOursSchema; i++){
+    if( findSchemaEntryInNamespace(c->aAncSchema, c->nAncSchema,
+                                   c->aOursSchema[i].zType,
+                                   c->aOursSchema[i].zName) ) continue;
+    rc = appendMergedAuxSchemaRow(c, &root, pMaster->flags, &iNextRowid,
+        c->aOursSchema[i].zType, c->aOursSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
-  for(i=0; i<nTheirsSchema; i++){
-    if( findSchemaEntryInNamespace(aAncSchema, nAncSchema,
-                                   aTheirsSchema[i].zType, aTheirsSchema[i].zName) ) continue;
-    if( findSchemaEntryInNamespace(aOursSchema, nOursSchema,
-                                   aTheirsSchema[i].zType, aTheirsSchema[i].zName) ) continue;
-    rc = appendMergedAuxSchemaRow(db, &root, pMaster->flags, &iNextRowid,
-        aMerged, nMerged, aAncSchema, nAncSchema, aOursSchema, nOursSchema,
-        aTheirsSchema, nTheirsSchema, aConflictTables, nConflictTables,
-        aRemap, nRemap, aTheirsSchema[i].zType, aTheirsSchema[i].zName);
+  for(i=0; i<c->nTheirsSchema; i++){
+    if( findSchemaEntryInNamespace(c->aAncSchema, c->nAncSchema,
+                                   c->aTheirsSchema[i].zType,
+                                   c->aTheirsSchema[i].zName) ) continue;
+    if( findSchemaEntryInNamespace(c->aOursSchema, c->nOursSchema,
+                                   c->aTheirsSchema[i].zType,
+                                   c->aTheirsSchema[i].zName) ) continue;
+    rc = appendMergedAuxSchemaRow(c, &root, pMaster->flags, &iNextRowid,
+        c->aTheirsSchema[i].zType, c->aTheirsSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
 

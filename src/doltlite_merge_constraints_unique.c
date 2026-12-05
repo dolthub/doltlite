@@ -418,18 +418,8 @@ static int uniqueEntryPush(
   int *pnAlloc,
   UniqueIndexEntry *pEntry
 ){
-  if( *pnEntry==*pnAlloc ){
-    int nNew = *pnAlloc ? *pnAlloc*2 : 64;
-    UniqueIndexEntry *aNew;
-    if( nNew<*pnAlloc || nNew>0x7fffffff/(int)sizeof(UniqueIndexEntry) ){
-      return SQLITE_TOOBIG;
-    }
-    aNew = sqlite3_realloc64(
-        *paEntry, (sqlite3_int64)nNew * sizeof(UniqueIndexEntry));
-    if( !aNew ) return SQLITE_NOMEM;
-    *paEntry = aNew;
-    *pnAlloc = nNew;
-  }
+  int rc = DOLTLITE_GROW_ARRAY(paEntry, pnAlloc, *pnEntry + 1, 64);
+  if( rc!=SQLITE_OK ) return rc;
   (*paEntry)[(*pnEntry)++] = *pEntry;
   return SQLITE_OK;
 }

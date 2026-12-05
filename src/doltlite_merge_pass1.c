@@ -2,14 +2,14 @@
 
 #include "doltlite_merge_int.h"
 
-static void mergePass1Free(MergePass1Ctx *c){
+static void mergePass1Free(MergeCatalogCtx *c){
   sqlite3_free(c->aPatches);
   c->aPatches = 0;
   c->nPatches = c->nPatchesAlloc = 0;
 }
 
 static int mergePass1NoteSchemaConflict(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zTable,
   const char *zObject
 ){
@@ -36,7 +36,7 @@ static void mergePass1FreeIdxInfo(MergeIndexInfo *aIdxInfo, int nIdxInfo){
 }
 
 static int mergePass1CollectIndexes(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   MergeIndexInfo **paIdxInfo,
   int *pnIdxInfo
@@ -112,20 +112,15 @@ static int mergePass1CollectIndexes(
 }
 
 static int mergePass1RecordIndexPatches(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   MergeIndexInfo *aIdxInfo,
   int nIdxInfo
 ){
   int ix;
   for(ix=0; ix<nIdxInfo; ix++){
-    if( c->nPatches >= c->nPatchesAlloc ){
-      int newAlloc = c->nPatchesAlloc ? c->nPatchesAlloc*2 : 4;
-      void *pNew = sqlite3_realloc(c->aPatches,
-          newAlloc * (int)sizeof(IndexMergePatch));
-      if( !pNew ) return SQLITE_NOMEM;
-      c->aPatches = pNew;
-      c->nPatchesAlloc = newAlloc;
-    }
+    int rc = DOLTLITE_GROW_ARRAY(&c->aPatches, &c->nPatchesAlloc,
+                                 c->nPatches + 1, 4);
+    if( rc!=SQLITE_OK ) return rc;
     c->aPatches[c->nPatches].iTable = aIdxInfo[ix].iTable;
     memcpy(&c->aPatches[c->nPatches].mergedRoot,
            &aIdxInfo[ix].mergedRoot, sizeof(ProllyHash));
@@ -135,7 +130,7 @@ static int mergePass1RecordIndexPatches(
 }
 
 static int mergePass1MergeTableData(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   const char *zLogicalName,
   struct TableEntry *pOurs,
@@ -263,7 +258,7 @@ static int mergePass1MergeTableData(
 }
 
 static int mergePass1ResolveOursEntry(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   int iOurs,
   const char **pzName,
   const char **pzLogicalName,
@@ -368,7 +363,7 @@ static int mergePass1ResolveOursEntry(
 }
 
 static int mergePass1AddedSchemaMatches(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zObjectName,
   int iOurs,
   struct TableEntry *theirsEntry
@@ -393,7 +388,7 @@ static int mergePass1AddedSchemaMatches(
 ** affinity, collation or generated expression reaches it not at all, so an
 ** index that has no patches must be rebuilt. */
 static int mergePass1ReindexIfTheirRowsMoved(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zIndex,
   const char *zTable
 ){
@@ -421,7 +416,7 @@ static int mergeSequenceThreeWay(
 );
 
 static int mergePass1OursAdded(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   int iOurs,
   const char *zName,
   const char *zSchemaMergeName,
@@ -500,7 +495,7 @@ static int mergePass1OursAdded(
 }
 
 static int mergePass1OursModifyTheirsDelete(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   int iOurs,
   const char *zName,
   const char *zSchemaMergeName,
@@ -637,7 +632,7 @@ done:
 
 /* Different PKs are different keyspaces; refuse, as Dolt does. */
 static int mergePass1CheckPrimaryKeysMatch(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   struct TableEntry *pOurs,
   struct TableEntry *pAnc,
@@ -694,7 +689,7 @@ static int mergePass1SchemaAddsColumns(
 ** changed. zOtherSql is that side's layout, not always the schema array
 ** (adopting theirs overwrites our SQL). */
 static int mergePass1RelayoutToMergedSchema(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   const char *zAncSql,
   const char *zMergedSql,
@@ -758,7 +753,7 @@ static int mergePass1SchemaAddsColumns(
 ** patch the merge pointers. When zOursPrevSql is non-NULL, ours was
 ** overwritten with the merged SQL and zOursPrevSql holds our old layout. */
 static int mergePass1ApplyRelayout(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   int bMergedIsOurs,
   const char *zOursPrevSql,
@@ -859,12 +854,8 @@ static int mergeSeqLoad(
     prollyCursorValue(&cur, &pVal, &nVal);
     rc = doltliteParseRecordStrict(pVal, nVal, &info);
     if( rc==SQLITE_OK && info.nField<2 ) rc = SQLITE_CORRUPT;
-    if( rc==SQLITE_OK && n>=nAlloc ){
-      MergeSeqRow *aNew;
-      nAlloc = nAlloc ? nAlloc*2 : 16;
-      aNew = sqlite3_realloc64(a, (sqlite3_uint64)nAlloc*sizeof(*a));
-      if( !aNew ) rc = SQLITE_NOMEM;
-      else a = aNew;
+    if( rc==SQLITE_OK ){
+      rc = DOLTLITE_GROW_ARRAY(&a, &nAlloc, n + 1, 16);
     }
     if( rc==SQLITE_OK ){
       memset(&a[n], 0, sizeof(a[n]));
@@ -977,7 +968,7 @@ static int mergeSequenceThreeWay(
 }
 
 static int mergePass1BothSides(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   int iOurs,
   const char *zName,
   const char *zLogicalName,
@@ -1248,7 +1239,7 @@ fail:
   return rc;
 }
 
-static int mergePass1MergeOursEntry(MergePass1Ctx *c, int iOurs){
+static int mergePass1MergeOursEntry(MergeCatalogCtx *c, int iOurs){
   const char *zName = 0;
   const char *zLogicalName = 0;
   const char *zSchemaMergeName = 0;
@@ -1310,7 +1301,7 @@ static int mergePass1MergeOursEntry(MergePass1Ctx *c, int iOurs){
       zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
 }
 
-static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
+static int mergePass1TheirsModifyDelete(MergeCatalogCtx *c){
   int i, rc;
 
   for(i=0; i<c->nTheirs; i++){
@@ -1402,7 +1393,7 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
 /* Ancestor names one side renamed and the other dropped. Dolt keeps
 ** the renamed table from either branch. */
 static int mergePass1CollectRenameOverDrop(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   MergeRowPolicy *pPolicy
 ){
   int dir;
@@ -1437,7 +1428,7 @@ static int mergePass1CollectRenameOverDrop(
 }
 
 static int mergePass1CollectDualRename(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   MergeRowPolicy *pPolicy
 ){
   int i;
@@ -1472,7 +1463,7 @@ static void mergePass1FreeRowPolicy(MergeRowPolicy *pPolicy){
   pPolicy->nDeleteCompareFields = 0;
 }
 
-static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
+static int mergePass1MergeMaster(MergeCatalogCtx *c, int iTable1Idx){
   struct TableEntry *ancEntry;
   struct TableEntry *theirsEntry;
   int bPreferOurMasterHere;
@@ -1558,12 +1549,7 @@ static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
       freeConflictRows(aConflictRows, nConflicts);
       if( nConflicts>0
        && !hasAnySchemaConflict(*c->ppConflictTables, *c->pnConflictTables) ){
-        rc = mergePromoteMasterSchemaConflicts(
-            c->aAnc, c->nAnc,
-            c->aAncSchema, c->nAncSchema,
-            c->aOursSchema, c->nOursSchema,
-            c->aTheirsSchema, c->nTheirsSchema,
-            c->ppConflictTables, c->pnConflictTables, c->pTotalConflicts);
+        rc = mergePromoteMasterSchemaConflicts(c);
       }
     }else if( theirsChanged ){
       struct TableEntry merged = c->aOurs[iTable1Idx];
@@ -1578,7 +1564,7 @@ static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
   return rc;
 }
 
-static void mergePass1ApplyIndexPatches(MergePass1Ctx *c){
+static void mergePass1ApplyIndexPatches(MergeCatalogCtx *c){
   int ip, k;
   for(ip=0; ip<c->nPatches; ip++){
     for(k=0; k<*c->pnMerged; k++){
@@ -1591,7 +1577,7 @@ static void mergePass1ApplyIndexPatches(MergePass1Ctx *c){
   }
 }
 
-static int mergePass1KeepSchemaConflictRoots(MergePass1Ctx *c){
+static int mergePass1KeepSchemaConflictRoots(MergeCatalogCtx *c){
   int i, k;
   if( !hasAnySchemaConflict(*c->ppConflictTables, *c->pnConflictTables) ){
     return SQLITE_OK;
@@ -1628,101 +1614,60 @@ static int mergePass1KeepSchemaConflictRoots(MergePass1Ctx *c){
   return SQLITE_OK;
 }
 
-int mergeCatalogPass1(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  struct TableEntry *aMerged, int *pnMerged,
-  MergeConflictTable **ppConflictTables, int *pnConflictTables,
-  int *pTotalConflicts,
-  char **pzErrMsg,
-  const ProllyHash *pCatAnc,
-  const ProllyHash *pCatOurs,
-  const ProllyHash *pCatTheirs,
-  SchemaMergeAction **ppSchemaActions, int *pnSchemaActions,
-  int bDisjointSchemaChanges,
-  int bPreferOurMaster,
-  int bBranchMerge,
-  char ***pazReindex, int *pnReindex
-){
-  MergePass1Ctx c;
+int mergeCatalogPass1(MergeCatalogCtx *c){
   int i, rc = SQLITE_OK;
   int iTable1Idx = -1;
 
-  memset(&c, 0, sizeof(c));
-  c.db = db;
-  c.aAnc = aAnc; c.nAnc = nAnc;
-  c.aOurs = aOurs; c.nOurs = nOurs;
-  c.aTheirs = aTheirs; c.nTheirs = nTheirs;
-  c.aAncSchema = aAncSchema; c.nAncSchema = nAncSchema;
-  c.aOursSchema = aOursSchema; c.nOursSchema = nOursSchema;
-  c.aTheirsSchema = aTheirsSchema; c.nTheirsSchema = nTheirsSchema;
-  c.aMerged = aMerged; c.pnMerged = pnMerged;
-  c.ppConflictTables = ppConflictTables;
-  c.pnConflictTables = pnConflictTables;
-  c.pTotalConflicts = pTotalConflicts;
-  c.pzErrMsg = pzErrMsg;
-  c.pCatAnc = pCatAnc; c.pCatOurs = pCatOurs; c.pCatTheirs = pCatTheirs;
-  c.ppSchemaActions = ppSchemaActions; c.pnSchemaActions = pnSchemaActions;
-  c.bDisjointSchemaChanges = bDisjointSchemaChanges;
-  c.bPreferOurMaster = bPreferOurMaster;
-  c.bBranchMerge = bBranchMerge;
-  c.pazReindex = pazReindex; c.pnReindex = pnReindex;
-
-  rc = mergePass1RunChecks(&c);
+  rc = mergePass1RunChecks(c);
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
   /* Detect catalog-only schema conflicts (views, triggers, virtual tables,
   ** table-vs-vtab collisions, and vtab delete/modify) before merging table
   ** entries so shadow tables of conflicted vtabs stay intact on ours. */
-  rc = mergeNoteAuxSchemaConflicts(&c);
+  rc = mergeNoteAuxSchemaConflicts(c);
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
-  for(i=0; i<nOurs; i++){
-    if( aOurs[i].iTable==1 ){
+  for(i=0; i<c->nOurs; i++){
+    if( c->aOurs[i].iTable==1 ){
       iTable1Idx = i;
       continue;
     }
-    rc = mergePass1MergeOursEntry(&c, i);
+    rc = mergePass1MergeOursEntry(c, i);
     if( rc!=SQLITE_OK ){
-      mergePass1Free(&c);
+      mergePass1Free(c);
       return rc;
     }
   }
 
   /* Record theirs-surviving conflicts before choosing the master root. */
-  rc = mergePass1TheirsModifyDelete(&c);
+  rc = mergePass1TheirsModifyDelete(c);
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
-  rc = mergePass1MergeMaster(&c, iTable1Idx);
+  rc = mergePass1MergeMaster(c, iTable1Idx);
   if( rc==SQLITE_DONE ){
-    mergePass1ApplyIndexPatches(&c);
-    rc = mergePass1KeepSchemaConflictRoots(&c);
-    mergePass1Free(&c);
+    mergePass1ApplyIndexPatches(c);
+    rc = mergePass1KeepSchemaConflictRoots(c);
+    mergePass1Free(c);
     return rc;
   }
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
   /* Inline index roots already include row conflicts. */
-  mergePass1ApplyIndexPatches(&c);
-  rc = mergePass1KeepSchemaConflictRoots(&c);
-  mergePass1Free(&c);
+  mergePass1ApplyIndexPatches(c);
+  rc = mergePass1KeepSchemaConflictRoots(c);
+  mergePass1Free(c);
   return rc;
 }
 
