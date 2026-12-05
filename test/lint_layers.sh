@@ -63,6 +63,8 @@ done
 require_file "doltlite_merge_constraints_int.h" "merge constraints private header"
 require_file "doltlite_patch_schema.c"          "dolt_patch schema/DDL must stay split"
 require_file "doltlite_patch_int.h"             "dolt_patch private header"
+require_file "doltlite_remotesrv_http.c"        "remotesrv HTTP/route/refs layer must stay split"
+require_file "doltlite_remotesrv_int.h"         "remotesrv private header"
 
 # Line-count ceilings for Prolly modules (private headers excluded).
 # Large pre-existing btree modules have explicit grandfather caps; new or
@@ -110,7 +112,6 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_rebase.c)                    check_line_cap "$f" 4050 "$base" ;;
     doltlite_remote.c)                    check_line_cap "$f" 3650 "$base" ;;
     doltlite_remote_sql.c)                check_line_cap "$f" 3550 "$base" ;;
-    doltlite_remotesrv.c)                 check_line_cap "$f" 3100 "$base" ;;
     doltlite_conflicts.c)                 check_line_cap "$f" 2900 "$base" ;;
     doltlite_merge_cmd.c)                 check_line_cap "$f" 2350 "doltlite merge cmd" ;;
 
@@ -138,6 +139,8 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_merge_constraints_unique.c)  check_line_cap "$f" 1250 "$base" ;;
 
     # Other required split modules
+    doltlite_remotesrv_http.c)            check_line_cap "$f" 1800 "$base" ;;
+    doltlite_remotesrv.c)                 check_line_cap "$f" 1400 "$base" ;;
     doltlite_checkout.c)                  check_line_cap "$f" 1750 "$base" ;;
     doltlite_patch.c)                     check_line_cap "$f" 1700 "$base" ;;
     doltlite_patch_schema.c)              check_line_cap "$f" 1150 "$base" ;;
