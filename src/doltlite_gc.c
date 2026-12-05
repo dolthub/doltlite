@@ -93,6 +93,8 @@ static const char *gcChunkTypeName(DoltliteChunkType type){
     case CHUNK_REFS: return "refs";
     case CHUNK_CONFLICTS: return "conflicts";
     case CHUNK_CONSTRAINT_VIOLATIONS: return "constraint-violations";
+    case CHUNK_OVERFLOW_DATA: return "overflow-data";
+    case CHUNK_OVERFLOW_INDEX: return "overflow-index";
     case CHUNK_UNKNOWN:
     default: return "unknown";
   }

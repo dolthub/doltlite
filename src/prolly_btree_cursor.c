@@ -6,7 +6,7 @@ void cacheCurrentTreeStoredPayloadNonIntKey(BtCursor *pCur){
   const u8 *pVal; int nVal; int nAvail;
   CLEAR_CACHED_PAYLOAD(pCur);
   prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
-  if( nVal > 0 && nAvail==nVal ){
+  if( nVal > 0 && nAvail==nVal && pVal[0]!=0 ){
     pCur->pCachedPayload = (u8*)pVal;
     pCur->nCachedPayload = nVal;
     pCur->cachedPayloadOwned = 0;
@@ -108,7 +108,7 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   if( rc!=SQLITE_OK ) return rc;
   pLevel->idx++;
   prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-  if( nVal>0 && nAvail==nVal ){
+  if( nVal>0 && nAvail==nVal && pVal[0]!=0 ){
     pCur->pCachedPayload = (u8*)pVal;
     pCur->nCachedPayload = nVal;
   }else{
@@ -166,7 +166,10 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
   }
   CLEAR_CACHED_SEEK_KEY(pCur);
   prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-  if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0 ) nVal = 0;
+  if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0
+   || (nVal>0 && pVal[0]==0) ){
+    nVal = 0;
+  }
   pCur->pCachedPayload = nVal>0 ? (u8*)pVal : 0;
   pCur->nCachedPayload = nVal>0 ? nVal : 0;
   pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);

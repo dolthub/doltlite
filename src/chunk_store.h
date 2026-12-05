@@ -355,6 +355,8 @@ struct CsWsSession {
 struct ChunkStore {
   ChunkFile file;
   RefsTable refs;
+  /* Recently read overflow data chunks; owned by prolly_overflow.c. */
+  void *pOverflowCache;
   u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
   ** the savepoint that opened a transaction reaches no btree savepoint, so

@@ -12,6 +12,7 @@
 #include "prolly_hashset.h"
 #include "prolly_mutmap.h"
 #include "prolly_mutate.h"
+#include "prolly_overflow.h"
 #include "prolly_chunk_walk.h"
 #include "pager_shim.h"
 #include "doltlite_commit.h"
@@ -600,6 +601,8 @@ int serializeUnpackedRecordBuffer(
   UnpackedRecord *pRec, u8 **ppBuf, int *pnAlloc, int *pnOut
 );
 int mutMapShouldDrain(BtCursor *pCur);
+int prollyBtreeCursorTreeOverflow(BtCursor *pCur, ProllyOverflowRef *pRef,
+                                  int *pRc);
 int cacheCursorPayloadZeroTail(BtCursor *pCur, const u8 *pData,
                                int nData, i64 nZeroTail);
 int currentMutMapEntry(BtCursor *pCur, ProllyMutMapEntry **ppEntry);

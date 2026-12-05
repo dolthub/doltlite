@@ -67,8 +67,8 @@ static int statusReadSeqOwner(
   *ppVal = 0;
   *pnVal = 0;
   *pzOwner = 0;
-  prollyCursorValue(pCur, &pVal, &nVal);
-  rc = doltliteParseRecordStrict(pVal, nVal, &info);
+  rc = prollyCursorValueFull(pCur, &pVal, &nVal);
+  if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &info);
   if( rc==SQLITE_OK && info.nField<1 ) rc = SQLITE_CORRUPT;
   if( rc==SQLITE_OK ) rc = dlRecordTextField(pVal, nVal, &info, 0, pzOwner);
   doltliteRecordInfoClear(&info);
@@ -986,9 +986,13 @@ static int statusRootsMatchRename(
     if( cmp==0 ){
       const u8 *pOldVal, *pNewVal;
       int nOldVal, nNewVal;
-      prollyCursorValue(&curOld, &pOldVal, &nOldVal);
-      prollyCursorValue(&curNew, &pNewVal, &nNewVal);
-      rc = prollyValuesEqual(pOldVal, nOldVal, pNewVal, nNewVal, pShared);
+      rc = prollyCursorValueFull(&curOld, &pOldVal, &nOldVal);
+      if( rc==SQLITE_OK ){
+        rc = prollyCursorValueFull(&curNew, &pNewVal, &nNewVal);
+      }
+      if( rc==SQLITE_OK ){
+        rc = prollyValuesEqual(pOldVal, nOldVal, pNewVal, nNewVal, pShared);
+      }
       if( rc!=SQLITE_OK || *pShared ) break;
     }
     if( cmp<=0 ) rc = prollyCursorNext(&curOld);

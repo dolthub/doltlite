@@ -245,7 +245,8 @@ static int fkParentLookupInit(
     int nRecord = 0;
     DoltliteRecordInfo info = {0};
     BtreePayload payload;
-    prollyCursorValue(&p->cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&p->cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( nVal==0 && !bHasRowid ){
       const u8 *pKey;
       int nKey;

@@ -1620,7 +1620,8 @@ static int patchAppendDefaultNulls(
       rc=prollyCursorNext(&newCur)){
     ProllyDiffChange change = {0};
     int equal;
-    prollyCursorValue(&newCur,&change.pNewVal,&change.nNewVal);
+    rc = prollyCursorValueFull(&newCur,&change.pNewVal,&change.nNewVal);
+    if( rc!=SQLITE_OK ) break;
     if( !patchRecordHasExplicitNull(pTo,change.pNewVal,change.nNewVal,iAdded) ){
       continue;
     }
@@ -1636,7 +1637,8 @@ static int patchAppendDefaultNulls(
     if( res!=0 || !prollyCursorIsValid(&oldCur) ) continue;
 
     /* The ordinary diff already emits inserts and unequal records. */
-    prollyCursorValue(&oldCur,&change.pOldVal,&change.nOldVal);
+    rc = prollyCursorValueFull(&oldCur,&change.pOldVal,&change.nOldVal);
+    if( rc!=SQLITE_OK ) break;
     rc = prollyValuesEqual(change.pOldVal,change.nOldVal,
                            change.pNewVal,change.nNewVal,&equal);
     if( rc!=SQLITE_OK ) break;

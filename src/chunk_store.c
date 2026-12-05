@@ -3,6 +3,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "chunk_store_int.h"
+#include "prolly_overflow.h"
 #include "prolly_chunk_walk.h"
 #include "prolly_hashset.h"
 #include "../ext/blake3/blake3.h"
@@ -1438,6 +1439,7 @@ int chunkStoreClose(ChunkStore *cs){
   csDropTxnSequences(cs);
   chunkStoreFreeWsBranches(cs);
   sqlite3_mutex_free(cs->pLockMutex);
+  prollyOverflowCacheFree(cs);
   memset(cs, 0, sizeof(*cs));
   return SQLITE_OK;
 }
@@ -2752,16 +2754,13 @@ static int csCopyDrainWalk(
     int has = 0;
     u8 *pData = 0;
     int nData = 0;
-    int nPhys = 0;
     rc = chunkStoreHas(pDest, &cur, &has);
     if( rc!=SQLITE_OK ) break;
     if( has ){
-      rc = chunkStoreGetSparse(pDest, &cur, &pData, &nData, &nPhys);
+      rc = chunkStoreGet(pDest, &cur, &pData, &nData);
       if( rc!=SQLITE_OK ) break;
-      if( nPhys==nData ){
-        rc = doltliteEnumerateChunkChildren(pData, nData,
-                                            csCopyWalkChildCb, pWalk);
-      }
+      rc = doltliteEnumerateChunkChildren(pData, nData,
+                                          csCopyWalkChildCb, pWalk);
       sqlite3_free(pData);
     }else{
       rc = chunkStoreGet(pSrc, &cur, &pData, &nData);

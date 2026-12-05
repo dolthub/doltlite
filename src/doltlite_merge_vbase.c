@@ -404,8 +404,11 @@ int mergeWalkSharedRows(
     if( rc!=SQLITE_OK ) break;
     if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
       const DoltliteRecordInfo *pAInfo = 0, *pSInfo = 0;
-      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
+      rc = prollyCursorValueFull(&ancCur, &pAncVal, &nAncVal);
+      if( rc==SQLITE_OK ){
+        rc = prollyCursorValueFull(&sideCur, &pSideVal, &nSideVal);
+      }
+      if( rc!=SQLITE_OK ) break;
       if( parseMode!=MERGE_WALK_RAW ){
         doltliteRecordInfoClear(&ancInfo);
         doltliteRecordInfoClear(&sideInfo);

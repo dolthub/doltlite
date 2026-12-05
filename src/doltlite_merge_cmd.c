@@ -207,8 +207,8 @@ static int mergeSplitSequenceRoot(
     int isIgnored = 0;
     ProllyMutMap *pMap;
 
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = doltliteParseRecordStrict(pVal, nVal, &info);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &info);
     if( rc==SQLITE_OK && info.nField<1 ) rc = SQLITE_CORRUPT;
     if( rc==SQLITE_OK ) rc = dlRecordTextField(pVal, nVal, &info, 0, &zOwner);
     if( rc==SQLITE_OK ){
@@ -248,7 +248,8 @@ static int mergeAppendSequenceRows(
   while( rc==SQLITE_OK && !res && prollyCursorIsValid(&cur) ){
     const u8 *pVal = 0;
     int nVal = 0;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     rc = prollyMutMapInsert(pMap, 0, 0, (*piNext)++, pVal, nVal);
     if( rc==SQLITE_OK ) rc = prollyCursorNext(&cur);
   }

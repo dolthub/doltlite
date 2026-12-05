@@ -912,7 +912,8 @@ static int loadSchemaCatalogRows(
     const u8 *pVal;
     int nVal;
     DoltliteRecordInfo ri = {0};
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( pVal && nVal>0 ){
       char *zType = 0, *zName = 0, *zTblName = 0, *zSql = 0;
       i64 iRootpage = 0;

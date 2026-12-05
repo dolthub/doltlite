@@ -629,7 +629,8 @@ static int detectUniqueViolationsForIndexWithoutRowid(
 
     memset(&entry, 0, sizeof(entry));
     prollyCursorKey(&cursor, &pKey, &nKey);
-    prollyCursorValue(&cursor, &pValue, &nValue);
+    rc = prollyCursorValueFull(&cursor, &pValue, &nValue);
+    if( rc!=SQLITE_OK ) break;
     pRecord = pValue;
     nRecord = nValue;
     if( nRecord<=0 ){

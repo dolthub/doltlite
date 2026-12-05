@@ -441,6 +441,7 @@ static int scanTreeForCustomCollation(
     int nRec = 0;
     int cmp;
     int isShadowed = 0;
+    u8 *pOverflow = 0;
 
     rc = prollyCursorCheckInterrupt(pCur);
     if( rc!=SQLITE_OK ) break;
@@ -458,10 +459,16 @@ static int scanTreeForCustomCollation(
                           &pLevel->pEntry->hash, &pFull);
       if( rc!=SQLITE_OK ) break;
       prollyNodeValue(&pFull->node, pLevel->idx, &pRec, &nRec);
-      rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pKey, nKey,
-                                        pRec, nRec, pIdxKey,
-                                        &pRecBuf, &nRecBufAlloc, &cmp);
+      rc = prollyOverflowResolve(pCur->pCur.pStore, pRec, nRec,
+                                 &pRec, &nRec, &pOverflow);
+      if( rc==SQLITE_OK ){
+        rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pKey, nKey,
+                                          pRec, nRec, pIdxKey,
+                                          &pRecBuf, &nRecBufAlloc, &cmp);
+      }
       prollyCacheRelease(pCur->pCur.pCache, pFull);
+      sqlite3_free(pOverflow);
+      pOverflow = 0;
       if( rc!=SQLITE_OK ) break;
       if( cmp==0 || pIdxKey->eqSeen ){
         *pFound = 1;
@@ -719,6 +726,14 @@ static int indexMovetoLeafValue(
     pCur->pCur.aLevel[pCur->pCur.iLevel].pEntry = pLeaf;
   }
   prollyNodeValue(&pLeaf->node, i, ppVal, pnVal);
+  if( prollyValueIsOverflow(*ppVal, *pnVal) ){
+    u8 *pFree = 0;
+    int rc = prollyOverflowResolve(pCur->pCur.pStore, *ppVal, *pnVal,
+                                   ppVal, pnVal, &pFree);
+    if( rc!=SQLITE_OK ) return rc;
+    sqlite3_free(pCur->pCur.pFullVal);
+    pCur->pCur.pFullVal = pFree;
+  }
   return SQLITE_OK;
 }
 

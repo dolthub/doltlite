@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_diff.h"
+#include "prolly_overflow.h"
 #include "prolly_record.h"
 
 #include <string.h>
@@ -222,6 +223,12 @@ int prollyValuesEqual(
   int *pEqual
 ){
   int rc;
+  /* No store to fetch from here: references are equal only when identical,
+  ** and a caller that needs more resolves them first. */
+  if( prollyValueIsOverflow(pA, nA) || prollyValueIsOverflow(pB, nB) ){
+    *pEqual = nA==nB && memcmp(pA, pB, nA)==0;
+    return SQLITE_OK;
+  }
   if( nA==nB ){
     if( nA==0 ){
       *pEqual = 1;
@@ -240,8 +247,22 @@ int prollyValuesEqual(
 static int diffValuesEqual(ProllyDiffIter *pIter, int *pEqual){
   const u8 *pOldVal; int nOldVal;
   const u8 *pNewVal; int nNewVal;
+  int rc;
   prollyCursorValue(pIter->pCurOld, &pOldVal, &nOldVal);
   prollyCursorValue(pIter->pCurNew, &pNewVal, &nNewVal);
+  if( prollyValueIsOverflow(pOldVal, nOldVal)
+   || prollyValueIsOverflow(pNewVal, nNewVal) ){
+    /* A reference is a function of the value, so equal ones need no fetch. */
+    if( nOldVal==nNewVal && memcmp(pOldVal, pNewVal, nOldVal)==0 ){
+      *pEqual = 1;
+      return SQLITE_OK;
+    }
+    rc = prollyCursorValueFull(pIter->pCurOld, &pOldVal, &nOldVal);
+    if( rc==SQLITE_OK ){
+      rc = prollyCursorValueFull(pIter->pCurNew, &pNewVal, &nNewVal);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( pIter->xEqual ){
     return pIter->xEqual(pIter->pCompare, pOldVal, nOldVal,
                          pNewVal, nNewVal, pEqual);
@@ -863,7 +884,8 @@ static int diffIterEmitSingleSide(
   pCh->type = isAdd ? PROLLY_DIFF_ADD : PROLLY_DIFF_DELETE;
   pIter->rc = diffIterCopyKey(pIter, pCh, pCur, flags);
   if( pIter->rc!=SQLITE_OK ) return pIter->rc;
-  prollyCursorValue(pCur, &pVal, &nVal);
+  pIter->rc = prollyCursorValueFull(pCur, &pVal, &nVal);
+  if( pIter->rc!=SQLITE_OK ) return pIter->rc;
   if( diffSetChangeVal(pIter, ppCopy, pnCopy, ppValOut, pnValOut,
                        pVal, nVal) ){
     return SQLITE_NOMEM;
@@ -939,8 +961,10 @@ int prollyDiffIterStep(ProllyDiffIter *pIter, ProllyDiffChange **ppChange){
           pCh->type = PROLLY_DIFF_MODIFY;
           pIter->rc = diffIterCopyKey(pIter, pCh, pNew, pIter->newFlags);
           if( pIter->rc!=SQLITE_OK ) return pIter->rc;
-          prollyCursorValue(pOld, &pOV, &nOV);
-          prollyCursorValue(pNew, &pNV, &nNV);
+          pIter->rc = prollyCursorValueFull(pOld, &pOV, &nOV);
+          if( pIter->rc!=SQLITE_OK ) return pIter->rc;
+          pIter->rc = prollyCursorValueFull(pNew, &pNV, &nNV);
+          if( pIter->rc!=SQLITE_OK ) return pIter->rc;
           if( diffSetChangeVal(pIter, &pIter->pOldValCopy, &pIter->nOldValCopy,
                                &pCh->pOldVal, &pCh->nOldVal, pOV, nOV) ) return SQLITE_NOMEM;
           if( diffSetChangeVal(pIter, &pIter->pNewValCopy, &pIter->nNewValCopy,

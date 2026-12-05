@@ -8,6 +8,7 @@
 #include "chunk_refs.h"
 #include "doltlite_commit.h"
 #include "prolly_chunk_walk.h"
+#include "prolly_overflow.h"
 
 #include <string.h>
 
@@ -69,6 +70,11 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
     return CHUNK_COMMIT;
   }
 
+  /* The bytes after an overflow chunk's tag are the user's, so nothing
+  ** below may get a chance to read meaning into them. */
+  if( prollyOverflowIsDataChunk(data, nData) ) return CHUNK_OVERFLOW_DATA;
+  if( prollyOverflowIsIndexChunk(data, nData) ) return CHUNK_OVERFLOW_INDEX;
+
   /* DLC/DCV framed blobs lead with 'D' == CATALOG_FORMAT_V3; match them
   ** before catalog parse. Both are leaves (no child hashes). */
   if( nData >= 6
@@ -102,6 +108,7 @@ static int enumerateProllyNodeChildren(
   const u8 *data,
   int nData,
   DoltliteChildCb xChild,
+  DoltliteChildCb xLeaf,
   void *ctx
 ){
   ProllyNode node;
@@ -110,7 +117,22 @@ static int enumerateProllyNodeChildren(
 
   rc = prollyNodeParse(&node, data, nData);
   if( rc!=SQLITE_OK ) return rc;
-  if( node.level == 0 ) return SQLITE_OK;
+  if( node.level == 0 ){
+    for(i=0; i<(int)node.nItems; i++){
+      const u8 *pVal;
+      int nVal;
+      ProllyOverflowRef ref;
+      prollyNodeValue(&node, i, &pVal, &nVal);
+      if( !prollyValueIsOverflow(pVal, nVal) ) continue;
+      rc = prollyOverflowParse(pVal, nVal, &ref);
+      if( rc!=SQLITE_OK ) return rc;
+      if( ref.nTotal==ref.nLocal ) continue;
+      rc = (ref.nTotal-ref.nLocal<=PROLLY_OVERFLOW_CHUNK ? xLeaf : xChild)(
+          ctx, &ref.tail);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    return SQLITE_OK;
+  }
 
   for(i=0; i<(int)node.nItems; i++){
     ProllyHash childHash;
@@ -119,6 +141,24 @@ static int enumerateProllyNodeChildren(
     if( rc!=SQLITE_OK ) return rc;
   }
   return SQLITE_OK;
+}
+
+static int enumerateOverflowIndexChildren(
+  const u8 *data,
+  int nData,
+  DoltliteChildCb xChild,
+  DoltliteChildCb xLeaf,
+  void *ctx
+){
+  int rc = SQLITE_OK;
+  int i;
+  if( data[PROLLY_OVERFLOW_HDR-1]==1 ) xChild = xLeaf;
+  for(i=PROLLY_OVERFLOW_HDR; i<nData && rc==SQLITE_OK; i+=PROLLY_HASH_SIZE){
+    ProllyHash child;
+    memcpy(child.data, data+i, PROLLY_HASH_SIZE);
+    rc = xChild(ctx, &child);
+  }
+  return rc;
 }
 
 static int enumerateCommitChildren(
@@ -273,11 +313,21 @@ int doltliteEnumerateChunkChildren(
   DoltliteChildCb xChild,
   void *ctx
 ){
+  return doltliteEnumerateChunkChildrenEx(data, nData, xChild, xChild, ctx);
+}
+
+int doltliteEnumerateChunkChildrenEx(
+  const u8 *data,
+  int nData,
+  DoltliteChildCb xChild,
+  DoltliteChildCb xLeaf,
+  void *ctx
+){
   DoltliteChunkType type = doltliteClassifyChunk(data, nData);
 
   switch( type ){
     case CHUNK_PROLLY_NODE:
-      return enumerateProllyNodeChildren(data, nData, xChild, ctx);
+      return enumerateProllyNodeChildren(data, nData, xChild, xLeaf, ctx);
     case CHUNK_COMMIT:
       return enumerateCommitChildren(data, nData, xChild, ctx);
     case CHUNK_CATALOG:
@@ -286,8 +336,11 @@ int doltliteEnumerateChunkChildren(
       return enumerateWorkingSetChildren(data, nData, xChild, ctx);
     case CHUNK_REFS:
       return enumerateRefsChildren(data, nData, xChild, ctx);
+    case CHUNK_OVERFLOW_INDEX:
+      return enumerateOverflowIndexChildren(data, nData, xChild, xLeaf, ctx);
     case CHUNK_CONFLICTS:
     case CHUNK_CONSTRAINT_VIOLATIONS:
+    case CHUNK_OVERFLOW_DATA:
       return SQLITE_OK;
     case CHUNK_UNKNOWN:
     default:

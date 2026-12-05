@@ -74,7 +74,8 @@ static int masterCollectViewTriggerRows(
   }
   while( prollyCursorIsValid(&cur) ){
     const u8 *pVal; int nVal; char *z = 0;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     rc = masterRowCanonical(pVal, nVal, &z);
     if( rc!=SQLITE_OK ) break;
     if( z ){
@@ -220,7 +221,8 @@ int doltliteMasterHasViewOrTrigger(sqlite3 *db,
   }
   while( prollyCursorIsValid(&cur) ){
     const u8 *pVal; int nVal;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( doltliteSchemaRecordIsViewOrTrigger(pVal, nVal) ){
       *pFound = 1;
       break;

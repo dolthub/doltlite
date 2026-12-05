@@ -344,7 +344,13 @@ static int blameCollectLiveRows(
       }
     }
 
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(r->pKey);
+      r->pKey = 0;
+      prollyCursorClose(&cur);
+      return rc;
+    }
     if( pVal && nVal>0 ){
       r->pCurVal = sqlite3_malloc(nVal);
       if( !r->pCurVal ){ blameFreeRow(r); rc = SQLITE_NOMEM; break; }
@@ -683,7 +689,8 @@ static int blameCompareAgainstRef(
     }
     if( refCurValid && cmp==0 ){
       refFound = 1;
-      prollyCursorValue(&refCur, &pRefVal, &nRefVal);
+      rc = prollyCursorValueFull(&refCur, &pRefVal, &nRefVal);
+      if( rc!=SQLITE_OK ) goto blame_compare_done;
     }
 
     /* Rebuild the ref's all-column-PK empty value from the key too, or it

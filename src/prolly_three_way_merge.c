@@ -59,7 +59,7 @@ static int fmEmitSubtreeRows(
       int nKey, nVal;
       prollyNodeKey(&node, i, &pKey, &nKey);
       prollyNodeValue(&node, i, &pVal, &nVal);
-      rc = prollyChunkerAdd(pCh, pKey, nKey, pVal, nVal);
+      rc = prollyChunkerAddStored(pCh, pKey, nKey, pVal, nVal, 0);
       if( rc != SQLITE_OK ){ sqlite3_free(pData); return rc; }
     }
   }else{
@@ -89,16 +89,16 @@ static int fmResolveAndEmit(
     rc = prollyValuesEqual(pTV, nTV, pAV, nAV, &same_t);
     if( rc != SQLITE_OK ) return rc;
     if( same_o && same_t ){
-      return prollyChunkerAdd(pCh, pK, nK, pAV, nAV);
+      return prollyChunkerAddStored(pCh, pK, nK, pAV, nAV, 0);
     }else if( same_o ){
-      return prollyChunkerAdd(pCh, pK, nK, pTV, nTV);
+      return prollyChunkerAddStored(pCh, pK, nK, pTV, nTV, 0);
     }else if( same_t ){
-      return prollyChunkerAdd(pCh, pK, nK, pOV, nOV);
+      return prollyChunkerAddStored(pCh, pK, nK, pOV, nOV, 0);
     }
     rc = prollyValuesEqual(pOV, nOV, pTV, nTV, &same_ot);
     if( rc != SQLITE_OK ) return rc;
     if( same_ot ){
-      return prollyChunkerAdd(pCh, pK, nK, pOV, nOV);
+      return prollyChunkerAddStored(pCh, pK, nK, pOV, nOV, 0);
     }
     return FM_FALLBACK;
   }else if( has_a && has_o && !has_t ){
@@ -120,13 +120,13 @@ static int fmResolveAndEmit(
     rc = prollyValuesEqual(pOV, nOV, pTV, nTV, &same_ot);
     if( rc != SQLITE_OK ) return rc;
     if( same_ot ){
-      return prollyChunkerAdd(pCh, pK, nK, pOV, nOV);
+      return prollyChunkerAddStored(pCh, pK, nK, pOV, nOV, 0);
     }
     return FM_FALLBACK;
   }else if( !has_a && has_o && !has_t ){
-    return prollyChunkerAdd(pCh, pK, nK, pOV, nOV);
+    return prollyChunkerAddStored(pCh, pK, nK, pOV, nOV, 0);
   }else if( !has_a && !has_o && has_t ){
-    return prollyChunkerAdd(pCh, pK, nK, pTV, nTV);
+    return prollyChunkerAddStored(pCh, pK, nK, pTV, nTV, 0);
   }
   return SQLITE_OK;
 }

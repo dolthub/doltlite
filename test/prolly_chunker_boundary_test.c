@@ -1362,7 +1362,7 @@ static void test_sparse_canonical_root(void){
     rc = prollyChunkerAdd(&ch, key, 8, (const u8*)"x", 1);
     if( rc==SQLITE_OK ){
       encodeIntKey(2, key);
-      rc = prollyChunkerAddZeroTail(&ch, key, 8, 0, 0, 64*1024*1024);
+      rc = prollyChunkerAddStored(&ch, key, 8, 0, 0, 64*1024*1024);
     }
     check("sparse root: add", rc==SQLITE_OK);
     check("sparse root: last row flushed leaf",

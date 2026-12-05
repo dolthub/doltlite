@@ -1198,6 +1198,7 @@ reservebytes reservebytes-1.4.4 class=intentional  # no per-page reserved-bytes 
 # shrink — sqlite3_db_release_memory / PRAGMA shrink_memory free the SQLite pager
 # page cache; DoltLite's prolly storage has no equivalent large page cache to
 # release, so the heap-drop assertion fails. Data is intact.
+shrink shrink-1.1 class=intentional  # writing the megabyte row caches nothing: it goes out of band, and only reads fill that cache
 
 # format4 — asserts [file size test.db] equals page-multiple totals
 # (2048/4096); the chunk-store file is its natural chunk-payload size.
@@ -3539,6 +3540,7 @@ fallocate fallocate-1.2 class=intentional  # file size = chunk payload
 fallocate fallocate-1.3 class=intentional  # file size = chunk payload
 fallocate fallocate-1.4 class=intentional  # file size = chunk payload
 fallocate fallocate-1.5 class=intentional  # file size = chunk payload
+fallocate fallocate-1.8 class=intentional  # a deleted zeroblob left no megabyte behind: zero tails are stored once, sparsely
 fallocate fallocate-1.7 class=intentional  # reads test.db-journal sidecar that doltlite never creates
 fallocate fallocate-2.1 class=intentional  # file size = chunk payload, not 32KB chunk rounding
 fallocate fallocate-2.2 class=intentional  # file size = chunk payload
@@ -4911,6 +4913,8 @@ quota quota-3.2.8 class=intentional
 quota quota-3.2.9 class=intentional
 quota quota-5.3.prep class=intentional
 quota quota-3.3.1 class=intentional
+quota quota-4.1.7 class=intentional  # zeroblob(200000) no longer reaches the quota: zero tails are stored once, sparsely
+quota quota-4.1.8 class=intentional
 
 # PRAGMA lock_status expects stock rollback-journal RESERVED locks. DoltLite's
 # prolly storage does not expose those pager locks, so writes stay "unlocked".
@@ -4923,13 +4927,6 @@ savepoint savepoint-3.4 class=intentional
 # RELEASE succeeds instead of returning "database is locked".
 savepoint savepoint-5.4.3 class=intentional  # Second connection read locks do not block DoltLite savepoint release the way stock rollback-journal pager locks do; savepoint-5.4.4 is the follow-on after RELEASE succeeds instead of returning "database is locked".
 savepoint savepoint-5.4.4 class=intentional
-
-# auto_vacuum=incremental is accepted as a no-op and the section's workload
-# completes with data intact, but savepoint-7.1 asserts PRAGMA page_count > 20 —
-# stock 1024-byte-pager file-growth instrumentation. DoltLite reports a fixed
-# 4096-byte page_size with page_count derived from the chunk-format file
-# (reproduced: page_count 15, 11 rows intact, auto_vacuum reads back 0).
-savepoint savepoint-7.1 class=intentional  # auto_vacuum=incremental is accepted as a no-op and the section's workload completes with data intact, but savepoint-7.1 asserts PRAGMA page_count > 20 — stock 1024-byte-pager file-growth instrumentation. DoltLite reports a fixed 4096-byte page_size with page_count derived from the chunk-format file (reproduced: page_count 15, 11 rows intact, auto_vacuum reads back 0).
 
 # ATTACH + savepoint data operations pass; the remaining 10.2.* labels are
 # PRAGMA lock_status assertions expecting stock RESERVED pager locks on the

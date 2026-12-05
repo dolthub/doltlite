@@ -139,6 +139,7 @@ typedef struct SyncEnqCtx SyncEnqCtx;
 struct SyncEnqCtx {
   SyncQueue *q;
   ProllyHashSet *seen;
+  ProllyHashSet *pChildless;
   int nChild;
 };
 
@@ -153,6 +154,37 @@ static int syncChildCb(void *pCtx, const ProllyHash *pHash){
   return rc;
 }
 
+static int syncChildlessCb(void *pCtx, const ProllyHash *pHash){
+  SyncEnqCtx *ctx = (SyncEnqCtx*)pCtx;
+  int rc = SQLITE_OK;
+  if( ctx->pChildless && !prollyHashIsEmpty(pHash) ){
+    rc = prollyHashSetAdd(ctx->pChildless, pHash);
+  }
+  return rc==SQLITE_OK ? syncChildCb(pCtx, pHash) : rc;
+}
+
+/* pChildless, when set, collects the children that need no walk of their
+** own. */
+static int syncEnqueueChildrenEx(
+  const u8 *data,
+  int nData,
+  SyncQueue *q,
+  ProllyHashSet *seen,
+  ProllyHashSet *pChildless,
+  int *pnChild
+){
+  SyncEnqCtx ctx;
+  int rc;
+  ctx.q = q;
+  ctx.seen = seen;
+  ctx.pChildless = pChildless;
+  ctx.nChild = 0;
+  rc = doltliteEnumerateChunkChildrenEx(data, nData, syncChildCb,
+                                        syncChildlessCb, &ctx);
+  if( pnChild ) *pnChild = ctx.nChild;
+  return rc;
+}
+
 static int syncEnqueueChildren(
   const u8 *data,
   int nData,
@@ -160,14 +192,7 @@ static int syncEnqueueChildren(
   ProllyHashSet *seen,
   int *pnChild
 ){
-  SyncEnqCtx ctx;
-  int rc;
-  ctx.q = q;
-  ctx.seen = seen;
-  ctx.nChild = 0;
-  rc = doltliteEnumerateChunkChildren(data, nData, syncChildCb, &ctx);
-  if( pnChild ) *pnChild = ctx.nChild;
-  return rc;
+  return syncEnqueueChildrenEx(data, nData, q, seen, 0, pnChild);
 }
 
 static int remoteValidateGraphEx(
@@ -180,6 +205,7 @@ static int remoteValidateGraphEx(
 ){
   SyncQueue queue;
   ProllyHashSet seen;
+  ProllyHashSet childless;
   ProllyHash hash;
   int rc;
   int i;
@@ -188,6 +214,12 @@ static int remoteValidateGraphEx(
   if( rc!=SQLITE_OK ) return rc;
   rc = prollyHashSetInit(&seen, 256);
   if( rc!=SQLITE_OK ){
+    syncQueueFree(&queue);
+    return rc;
+  }
+  rc = prollyHashSetInit(&childless, 256);
+  if( rc!=SQLITE_OK ){
+    prollyHashSetFree(&seen);
     syncQueueFree(&queue);
     return rc;
   }
@@ -202,7 +234,8 @@ static int remoteValidateGraphEx(
     u8 *pData = 0;
     int nData = 0;
     if( pTrusted && prollyHashSetContains(pTrusted, &hash) ) continue;
-    if( pLeaves && prollyHashSetContains(pLeaves, &hash) ){
+    if( (pLeaves && prollyHashSetContains(pLeaves, &hash))
+     || prollyHashSetContains(&childless, &hash) ){
       int has = 0;
       rc = chunkStoreHas(pStore, &hash, &has);
       if( rc==SQLITE_OK && !has ){
@@ -217,10 +250,11 @@ static int remoteValidateGraphEx(
       rc = SQLITE_CORRUPT;
     }
     if( rc==SQLITE_OK ){
-      rc = syncEnqueueChildren(pData, nData, &queue, &seen, 0);
+      rc = syncEnqueueChildrenEx(pData, nData, &queue, &seen, &childless, 0);
     }
     sqlite3_free(pData);
   }
+  prollyHashSetFree(&childless);
   prollyHashSetFree(&seen);
   syncQueueFree(&queue);
   return rc;
@@ -1963,8 +1997,10 @@ static int remoteCatalogSequences(
         DoltliteSerialValue name, seq;
         const u8 *pValue;
         int nValue;
-        prollyCursorValue(&cursor, &pValue, &nValue);
-        rc = doltliteParseRecordStrict(pValue, nValue, &info);
+        rc = prollyCursorValueFull(&cursor, &pValue, &nValue);
+        if( rc==SQLITE_OK ){
+          rc = doltliteParseRecordStrict(pValue, nValue, &info);
+        }
         if( rc==SQLITE_OK && info.nField!=2 ) rc = SQLITE_CORRUPT;
         if( rc==SQLITE_OK ){
           rc = doltliteSerialValueFromPayload(pValue, nValue,

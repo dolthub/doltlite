@@ -1528,7 +1528,8 @@ mapped:
     int rowOnlyTheirs;
     u8 *pNew = 0; int nNew = 0;
 
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) goto done;
     if( isIntKey ){
       intKey = prollyCursorIntKey(&cur);
     }else{

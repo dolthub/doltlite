@@ -764,6 +764,8 @@ SRC += \
   $(TOP)/src/prolly_mutmap.h \
   $(TOP)/src/prolly_chunker.c \
   $(TOP)/src/prolly_chunker.h \
+  $(TOP)/src/prolly_overflow.c \
+  $(TOP)/src/prolly_overflow.h \
   $(TOP)/src/prolly_mutate.c \
   $(TOP)/src/prolly_mutate.h \
   $(TOP)/src/prolly_diff.c \
@@ -1031,6 +1033,7 @@ HDR += \
    $(TOP)/src/prolly_cursor.h \
    $(TOP)/src/prolly_mutmap.h \
    $(TOP)/src/prolly_chunker.h \
+   $(TOP)/src/prolly_overflow.h \
    $(TOP)/src/prolly_mutate.h \
    $(TOP)/src/prolly_diff.h \
    $(TOP)/src/prolly_three_way_diff.h \
@@ -1480,6 +1483,9 @@ prolly_mutate.o:	$(TOP)/src/prolly_mutate.c $(DEPS_OBJ_COMMON)
 
 prolly_check.o:	$(TOP)/src/prolly_check.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_check.c
+
+prolly_overflow.o:	$(TOP)/src/prolly_overflow.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_overflow.c
 
 prolly_diff.o:	$(TOP)/src/prolly_diff.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_diff.c

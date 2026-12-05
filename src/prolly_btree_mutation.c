@@ -2116,6 +2116,15 @@ int prollyBtCursorPayloadChecked(BtCursor *pCur, u32 offset, u32 amt, void *pBuf
     }
   }
 
+  {
+    ProllyOverflowRef ref;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      if( (i64)offset + (i64)amt > ref.nTotal ) return SQLITE_CORRUPT_BKPT;
+      return prollyOverflowRead(pCur->pCur.pStore, &ref, offset, amt,
+                                (u8*)pBuf);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( pCur->curIntKey && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
     const u8 *pVal;
     int nVal;
@@ -2326,8 +2335,8 @@ int doltliteMaterializeDefaultColumn(
       rc = SQLITE_INTERRUPT;
       break;
     }
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = doltliteParseRecordStrict(pVal, nVal, &ri);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &ri);
     if( rc!=SQLITE_OK ) break;
     /* Short records need their earlier defaults materialized by the VDBE. */
     if( ri.nField!=pTab->nCol-1 ){
@@ -2435,7 +2444,11 @@ static int readRowValue(
     const u8 *pVal = 0;
     int nVal = 0;
     if( pbFound ) *pbFound = 1;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ){
+      prollyCursorClose(&cur);
+      return rc;
+    }
     if( nVal>0 ){
       *ppOld = sqlite3_malloc(nVal);
       if( !*ppOld ){

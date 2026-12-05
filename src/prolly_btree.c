@@ -216,7 +216,8 @@ static int indexScanEntries(
     const u8 *pBuf;
     int nBuf;
     if( bCheckVal ){
-      prollyCursorValue(&cur, &pBuf, &nBuf);
+      rc = prollyCursorValueFull(&cur, &pBuf, &nBuf);
+      if( rc!=SQLITE_OK ) break;
       if( nBuf<=0 ){
         rc = SQLITE_CORRUPT;
         break;
@@ -2580,9 +2581,14 @@ static int integrityCheckChunkData(
       const u8 *pVal;
       int nVal;
       DoltliteRecordInfo ri;
+      u8 *pFree = 0;
       prollyNodeValue(&node, i, &pVal, &nVal);
+      rc = prollyOverflowResolve(pCtx->pBt->pStore, pVal, nVal,
+                                 &pVal, &nVal, &pFree);
+      if( rc!=SQLITE_OK ) break;
       doltliteRecordInfoInit(&ri);
       doltliteParseRecord(pVal, nVal, &ri);
+      sqlite3_free(pFree);
       if( ri.nField>pCtx->nExpect ){
         (*pCtx->pnErr)++;
         if( !pCtx->zWidthMsg ){
