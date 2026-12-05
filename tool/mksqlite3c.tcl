@@ -282,7 +282,7 @@ if {$doltlite} {
     doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_commit.h
     doltlite_constraint_violations.h doltlite_framed.h doltlite_ignore.h doltlite_internal.h
     doltlite_branch_int.h doltlite_merge_int.h doltlite_merge_constraints_int.h
-    doltlite_patch_int.h doltlite_name_index.h doltlite_parse.h
+    doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h
     doltlite_record.h doltlite_remote.h doltlite_vtab_util.h
     doltlite_creds.h doltlite_mbedtls_config.h doltlite_net.h doltlite_tls.h
   } {
@@ -1013,7 +1013,7 @@ proc emit_doltlite_engine_block {} {
     doltlite_creds.c doltlite_tls.c
     doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
     doltlite_reset.c doltlite_merge_cmd.c doltlite_cherry_pick.c
-    doltlite_revert.c doltlite_rebase.c doltlite_config.c
+    doltlite_revert.c doltlite_rebase_plan.c doltlite_rebase_replay.c doltlite_rebase.c doltlite_config.c
     doltlite_commit.c doltlite_ref.c doltlite_log.c
     doltlite_commit_ancestors.c doltlite_status.c doltlite_merge_status.c doltlite_diff.c doltlite_diff_table.c
     doltlite_workspace.c
