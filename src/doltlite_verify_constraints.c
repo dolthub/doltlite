@@ -9,15 +9,6 @@
 
 #include <string.h>
 
-static int listHasName(char *const *az, int n, const char *zName){
-  int i;
-  if( !zName ) return 0;
-  for(i=0; i<n; i++){
-    if( az[i] && sqlite3_stricmp(az[i], zName)==0 ) return 1;
-  }
-  return 0;
-}
-
 static int isUserTableName(const char *zName){
   if( !zName ) return 0;
   if( sqlite3_strnicmp(zName, "sqlite_", 7)==0 ) return 0;
@@ -114,16 +105,8 @@ static int collectChangedTables(
       continue;
     }
     if( !pA && !pC ) continue;
-    if( n >= nAlloc ){
-      int nNew = nAlloc ? nAlloc*2 : 8;
-      char **azNew = sqlite3_realloc(az, nNew * (int)sizeof(char*));
-      if( !azNew ){ rc = SQLITE_NOMEM; break; }
-      az = azNew;
-      nAlloc = nNew;
-    }
-    az[n] = sqlite3_mprintf("%s", zName);
-    if( !az[n] ){ rc = SQLITE_NOMEM; break; }
-    n++;
+    rc = doltliteAppendUniqueName(&az, &n, &nAlloc, zName);
+    if( rc!=SQLITE_OK ) break;
   }
   if( rc==SQLITE_OK && stepRc!=SQLITE_DONE && stepRc!=SQLITE_ROW ){
     rc = stepRc;
@@ -134,17 +117,7 @@ static int collectChangedTables(
     const char *zName = aAnc[i].zName;
     if( !isUserTableName(zName) ) continue;
     if( doltliteFindTableByName(aCur, nCur, zName) ) continue;
-    if( listHasName(azDrop, nDrop, zName) ) continue;
-    if( nDrop >= nDropAlloc ){
-      int nNew = nDropAlloc ? nDropAlloc*2 : 8;
-      char **azNew = sqlite3_realloc(azDrop, nNew * (int)sizeof(char*));
-      if( !azNew ){ rc = SQLITE_NOMEM; break; }
-      azDrop = azNew;
-      nDropAlloc = nNew;
-    }
-    azDrop[nDrop] = sqlite3_mprintf("%s", zName);
-    if( !azDrop[nDrop] ){ rc = SQLITE_NOMEM; break; }
-    nDrop++;
+    rc = doltliteAppendUniqueName(&azDrop, &nDrop, &nDropAlloc, zName);
   }
   freeSchemaEntries(aAncSchema, nAncSchema);
   freeSchemaEntries(aCurSchema, nCurSchema);
@@ -173,13 +146,11 @@ static int appendFkChildren(
   int nDropped
 ){
   int nParents;
-  int nAlloc;
   sqlite3_stmt *pTbls = 0;
   int rc;
   int stepRc;
 
   nParents = *pn;
-  nAlloc = *pn;
   if( nParents<=0 && nDropped<=0 ) return SQLITE_OK;
 
   rc = sqlite3_prepare_v2(db,
@@ -198,7 +169,7 @@ static int appendFkChildren(
     int hit = 0;
 
     zRaw = (const char*)sqlite3_column_text(pTbls, 0);
-    if( !zRaw || listHasName(*paz, *pn, zRaw) ) continue;
+    if( !zRaw || doltliteNameInListNoCase(*paz, *pn, zRaw) ) continue;
     zChild = sqlite3_mprintf("%s", zRaw);
     if( !zChild ){ rc = SQLITE_NOMEM; break; }
     zFkSql = sqlite3_mprintf("PRAGMA main.foreign_key_list(%Q)", zChild);
@@ -215,8 +186,8 @@ static int appendFkChildren(
     }
     while( (fkStep = sqlite3_step(pFk))==SQLITE_ROW ){
       const char *zParent = (const char*)sqlite3_column_text(pFk, 2);
-      if( listHasName(*paz, nParents, zParent)
-       || listHasName(azDropped, nDropped, zParent) ){
+      if( doltliteNameInListNoCase(*paz, nParents, zParent)
+       || doltliteNameInListNoCase(azDropped, nDropped, zParent) ){
         hit = 1;
         break;
       }
@@ -229,23 +200,11 @@ static int appendFkChildren(
       sqlite3_free(zChild);
       break;
     }
-    if( !hit ){
-      sqlite3_free(zChild);
-      continue;
+    if( hit ){
+      rc = doltliteAppendUniqueName(paz, pn, 0, zChild);
     }
-    if( *pn >= nAlloc ){
-      int nNew = nAlloc ? nAlloc*2 : 8;
-      char **azNew = sqlite3_realloc(*paz, nNew * (int)sizeof(char*));
-      if( !azNew ){
-        sqlite3_free(zChild);
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      *paz = azNew;
-      nAlloc = nNew;
-    }
-    (*paz)[*pn] = zChild;
-    (*pn)++;
+    sqlite3_free(zChild);
+    if( rc!=SQLITE_OK ) break;
   }
   if( rc==SQLITE_OK && stepRc!=SQLITE_DONE && stepRc!=SQLITE_ROW ){
     rc = stepRc;
@@ -380,16 +339,9 @@ static void doltVerifyConstraintsFunc(
       }
       goto cleanup;
     }
-    if( nArgTables >= nArgAlloc ){
-      int nNew = nArgAlloc ? nArgAlloc*2 : 4;
-      const char **azNew = sqlite3_realloc(
-          (void*)azArgTables, nNew * (int)sizeof(const char*));
-      if( !azNew ){
-        sqlite3_result_error_nomem(context);
-        goto cleanup;
-      }
-      azArgTables = azNew;
-      nArgAlloc = nNew;
+    if( DOLTLITE_GROW_ARRAY(&azArgTables, &nArgAlloc, nArgTables+1, 4)!=SQLITE_OK ){
+      sqlite3_result_error_nomem(context);
+      goto cleanup;
     }
     azArgTables[nArgTables++] = zArg;
   }
@@ -428,34 +380,16 @@ static void doltVerifyConstraintsFunc(
     if( nArgTables>0 ){
       char **azInter = 0;
       int nInter = 0, nInterAlloc = 0;
-      int j;
       for(i=0; i<nArgTables; i++){
-        int hit = 0;
-        for(j=0; j<nChanged; j++){
-          if( sqlite3_stricmp(azArgTables[i], azChanged[j])==0 ){
-            hit = 1;
-            break;
-          }
+        if( !doltliteNameInListNoCase(azChanged, nChanged, azArgTables[i]) ){
+          continue;
         }
-        if( !hit ) continue;
-        if( nInter >= nInterAlloc ){
-          int nNew = nInterAlloc ? nInterAlloc*2 : 4;
-          char **azNew = sqlite3_realloc(azInter, nNew * (int)sizeof(char*));
-          if( !azNew ){
-            doltliteFreeStringArray(azInter, nInter);
-            sqlite3_result_error_nomem(context);
-            goto cleanup;
-          }
-          azInter = azNew;
-          nInterAlloc = nNew;
-        }
-        azInter[nInter] = sqlite3_mprintf("%s", azArgTables[i]);
-        if( !azInter[nInter] ){
+        if( doltliteAppendUniqueName(&azInter, &nInter, &nInterAlloc,
+                                     azArgTables[i])!=SQLITE_OK ){
           doltliteFreeStringArray(azInter, nInter);
           sqlite3_result_error_nomem(context);
           goto cleanup;
         }
-        nInter++;
       }
       doltliteFreeStringArray(azChanged, nChanged);
       azChanged = azInter;

@@ -1394,30 +1394,6 @@ static int conflictsNamesInConflict(
   return SQLITE_OK;
 }
 
-static int conflictsAppendUniqueName(
-  char ***paz,
-  int *pn,
-  const char *zName
-){
-  int i;
-  char **aNew;
-  char *zCopy;
-  if( !zName ) return SQLITE_OK;
-  for(i=0; i<*pn; i++){
-    if( sqlite3_stricmp((*paz)[i], zName)==0 ) return SQLITE_OK;
-  }
-  zCopy = sqlite3_mprintf("%s", zName);
-  if( !zCopy ) return SQLITE_NOMEM;
-  aNew = sqlite3_realloc64(*paz, sizeof(char*)*(sqlite3_uint64)(*pn + 1));
-  if( !aNew ){
-    sqlite3_free(zCopy);
-    return SQLITE_NOMEM;
-  }
-  *paz = aNew;
-  (*paz)[(*pn)++] = zCopy;
-  return SQLITE_OK;
-}
-
 static int conflictsLoadWorkVtabs(
   sqlite3 *db,
   SchemaEntry **paOut,
@@ -1572,7 +1548,7 @@ static int conflictsExpandSchemasName(
                                            &zTheirs);
         sqlite3_free(zTheirs);
         if( rc==SQLITE_OK && eType ){
-          rc = conflictsAppendUniqueName(&azOut, &nOut, aAll[j].zName);
+          rc = doltliteAppendUniqueName(&azOut, &nOut, 0, aAll[j].zName);
           nViews++;
         }
       }
@@ -1597,14 +1573,14 @@ static int conflictsExpandSchemasName(
         if( !aAll[j].zName ) continue;
         if( sqlite3_stricmp(aAll[j].zName, pVtab->zName)==0
          || doltliteVtabShadowNameMatch(db, pVtab, aAll[j].zName) ){
-          rc = conflictsAppendUniqueName(&azOut, &nOut, aAll[j].zName);
+          rc = doltliteAppendUniqueName(&azOut, &nOut, 0, aAll[j].zName);
           nMatched++;
         }
       }
       if( rc!=SQLITE_OK ) break;
       if( nMatched>0 ) continue;
     }
-    rc = conflictsAppendUniqueName(&azOut, &nOut, azIn[i]);
+    rc = doltliteAppendUniqueName(&azOut, &nOut, 0, azIn[i]);
   }
   freeSchemaEntries(aWorkVtabs, nWorkVtabs);
   freeSchemaEntries(aTheirSchema, nTheirSchema);
@@ -1772,8 +1748,8 @@ static int conflictsCollectRebuildVtabs(
       if( bHasRem ) break;
       rc = conflictsVtabIsRebuildable(db, aWorkVtabs[k].zName, &bRebuildable);
       if( rc==SQLITE_OK && bRebuildable ){
-        rc = conflictsAppendUniqueName(&azRebuild, &nRebuild,
-                                       aWorkVtabs[k].zName);
+        rc = doltliteAppendUniqueName(&azRebuild, &nRebuild, 0,
+                                      aWorkVtabs[k].zName);
       }
       break;
     }
@@ -2113,11 +2089,11 @@ static int conflictsCountFkViolations(
     return SQLITE_OK;
   }
   if( pTab->u.tab.pFKey ){
-    rc = conflictsAppendUniqueName(&azTables, &nTables, pTab->zName);
+    rc = doltliteAppendUniqueName(&azTables, &nTables, 0, pTab->zName);
   }
   for(pFk = sqlite3FkReferences(pTab); rc==SQLITE_OK && pFk; pFk = pFk->pNextTo){
     if( pFk->pFrom && IsOrdinaryTable(pFk->pFrom) ){
-      rc = conflictsAppendUniqueName(&azTables, &nTables, pFk->pFrom->zName);
+      rc = doltliteAppendUniqueName(&azTables, &nTables, 0, pFk->pFrom->zName);
     }
   }
   for(i=0; rc==SQLITE_OK && i<nTables; i++){

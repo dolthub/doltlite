@@ -687,25 +687,9 @@ static void wsEmptyEntryRoot(struct TableEntry *p){
 static int wsCloneEmptyEntry(
   struct TableEntry **pa, int *pn, const struct TableEntry *pSrc
 ){
-  struct TableEntry *aNew;
-  struct TableEntry e;
-  char *zDup = 0;
-  if( pSrc->zName ){
-    zDup = sqlite3_mprintf("%s", pSrc->zName);
-    if( !zDup ) return SQLITE_NOMEM;
-  }
-  aNew = sqlite3_realloc(*pa, (*pn + 1) * (int)sizeof(struct TableEntry));
-  if( !aNew ){
-    sqlite3_free(zDup);
-    return SQLITE_NOMEM;
-  }
-  *pa = aNew;
-  e = *pSrc;
-  e.zName = zDup;
-  wsEmptyEntryRoot(&e);
-  (*pa)[*pn] = e;
-  (*pn)++;
-  return SQLITE_OK;
+  int rc = doltliteCatalogAppendEntry(pa, pn, pSrc);
+  if( rc==SQLITE_OK ) wsEmptyEntryRoot(&(*pa)[*pn - 1]);
+  return rc;
 }
 
 static int wsIndexSchemaChangedBetween(
@@ -944,11 +928,9 @@ static int wsEnsureEmptyStagedTable(
   struct TableEntry **paStaged,
   int *pnStaged
 ){
-  ProllyHash workCat, composedRoot;
+  ProllyHash workCat;
   struct TableEntry *aWork = 0;
   struct TableEntry *pWork;
-  struct TableEntry *pWorkMaster;
-  struct TableEntry *pStagedMaster;
   SchemaEntry *aWorkSchema = 0;
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyCache *pCache = doltliteGetCache(db);
@@ -983,32 +965,13 @@ static int wsEnsureEmptyStagedTable(
   }
   for(i=nBefore+1; i<*pnStaged; i++) wsEmptyEntryRoot(&(*paStaged)[i]);
   if( rc==SQLITE_OK ){
-    doltliteAlignStagedEntriesToWorking(aWork, nWork, *paStaged, *pnStaged);
-    doltliteRenumberStaleStagedEntries(*paStaged, *pnStaged, aWork, nWork);
-    pWorkMaster = doltliteFindTableByNumber(aWork, nWork, 1);
-    pStagedMaster = doltliteFindTableByNumber(*paStaged, *pnStaged, 1);
-    if( !pWorkMaster ){
+    if( !doltliteFindTableByNumber(aWork, nWork, 1) ){
       rc = SQLITE_CORRUPT;
     }else{
       azTouched[0] = zTable;
-      rc = doltliteBuildNamedStageMasterRoot(
-          db, &pWorkMaster->root, pWorkMaster->flags,
-          pStagedMaster ? &pStagedMaster->root : 0,
-          pStagedMaster ? pStagedMaster->flags : 0,
-          azTouched, 1, *paStaged, *pnStaged, 0, &composedRoot, 0);
-      if( rc==SQLITE_OK && pStagedMaster ){
-        pStagedMaster->root = composedRoot;
-        pStagedMaster->schemaHash = pWorkMaster->schemaHash;
-        pStagedMaster->flags = pWorkMaster->flags;
-      }else if( rc==SQLITE_OK ){
-        struct TableEntry composed = *pWorkMaster;
-        composed.zName = 0;
-        composed.root = composedRoot;
-        rc = wsCloneEmptyEntry(paStaged, pnStaged, &composed);
-        if( rc==SQLITE_OK ){
-          (*paStaged)[*pnStaged-1].root = composedRoot;
-        }
-      }
+      rc = doltliteComposeAndInstallMaster(db, aWork, nWork,
+                                           paStaged, pnStaged,
+                                           azTouched, 1, 0, 1, 0, 0);
     }
   }
   freeSchemaEntries(aWorkSchema, nWorkSchema);
@@ -1094,7 +1057,7 @@ static int wsApplyChangesToStaged(
   sqlite3 *db = p->db;
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyCache *pCache = doltliteGetCache(db);
-  ProllyHash headHash, headCat, stagedCat, newCat;
+  ProllyHash headHash, headCat, stagedCat;
   struct TableEntry *aTables = 0;
   int nTables = 0;
   struct TableEntry *pData;
@@ -1107,8 +1070,6 @@ static int wsApplyChangesToStaged(
   ProllyMutMap mm;
   ProllyMutator mut;
   DoltliteSideCols *pSide = &p->applySide;
-  u8 *pCatBuf = 0;
-  int nCatBuf = 0;
   int mmInit = 0;
   int stagedExisted;
   int anyStaged = 0;
@@ -1249,12 +1210,8 @@ static int wsApplyChangesToStaged(
     }
   }
   if( rc==SQLITE_OK ){
-    rc = doltliteSerializeCatalogEntries(db, aTables, nTables,
-                                         &pCatBuf, &nCatBuf);
+    rc = doltliteWriteCatalogEntries(db, cs, aTables, nTables, 0, 0);
   }
-  if( rc==SQLITE_OK ) rc = chunkStorePut(cs, pCatBuf, nCatBuf, &newCat);
-  sqlite3_free(pCatBuf);
-  if( rc==SQLITE_OK ) rc = doltliteSetSessionStaged(db, &newCat);
 
 apply_done:
   if( mmInit ) prollyMutMapFree(&mm);
