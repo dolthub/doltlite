@@ -203,6 +203,7 @@ static int enumerateCatalogChildren(
   pEnd = data + nData;
   minEntrySize = (iFormat!=CATALOG_FORMAT_V3)
                  ? CAT_ENTRY_FIXED_SIZE_V4 : CAT_ENTRY_FIXED_SIZE_V3;
+  if( iFormat==CATALOG_FORMAT_V6 ) minEntrySize += CAT_ENTRY_IDENT_SIZE;
   if( nTables < 0 || nTables > (int)((pEnd - p) / minEntrySize) ){
     return SQLITE_CORRUPT;
   }
@@ -221,6 +222,7 @@ static int enumerateCatalogChildren(
 
     p += CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE
        + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE;
+    if( iFormat==CATALOG_FORMAT_V6 ) p += CAT_ENTRY_IDENT_SIZE;
     if( iFormat!=CATALOG_FORMAT_V3 ){
       int nType, nName, nTbl;
       if( pEnd - p < 6 ) return SQLITE_CORRUPT;

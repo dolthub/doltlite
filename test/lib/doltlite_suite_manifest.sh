@@ -47,6 +47,7 @@ doltlite_upstream.sh
 doltlite_commit_sign.sh
 doltlite_store_identity.sh
 doltlite_overflow.sh
+doltlite_table_identity.sh
 doltlite_connect_branch.sh
 doltlite_tag.sh
 doltlite_merge.sh

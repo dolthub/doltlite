@@ -74,6 +74,14 @@ END;
 CREATE VIEW deep_even AS
 SELECT id, label, score FROM deep WHERE id % 2 = 0;
 
+CREATE TABLE long_values(id INTEGER PRIMARY KEY, body BLOB, tail TEXT);
+INSERT INTO long_values VALUES
+  (1, CAST(printf('%05000d', 7) AS BLOB), 'after-5000'),
+  (2, zeroblob(100000), 'after-zero'),
+  (3, CAST(printf('%040000d', 9) AS BLOB), 'after-40000');
+CREATE TABLE before_rename(id INTEGER PRIMARY KEY, note TEXT);
+INSERT INTO before_rename VALUES(1, 'kept');
+
 CREATE VIRTUAL TABLE docs USING fts5(title, body);
 INSERT INTO docs VALUES
   ('format', 'content addressed prolly tree storage'),
@@ -92,6 +100,7 @@ SELECT dolt_checkout('-b', 'feature');
 INSERT INTO branch_data VALUES(2, 'feature');
 CREATE TABLE feature_only(id TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID;
 INSERT INTO feature_only VALUES('feature', 'branch catalog');
+ALTER TABLE before_rename RENAME TO after_rename;
 SELECT dolt_commit('-A', '-m', 'v13 feature',
                    '--author', 'Feature Writer <feature@example.com>');
 

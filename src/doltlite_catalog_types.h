@@ -39,7 +39,9 @@ typedef struct SchemaEntry SchemaEntry;
 struct TableEntry {
   Pgno iTable;
   Pgno iCommitTable;
-  Pgno iRenameTable;
+  /* Given when the table is created, from its name then, and kept when it
+  ** is renamed. Zero on an index, and on a table not yet written. */
+  u64 iIdent;
   ProllyHash root;
   ProllyHash schemaHash;
   u8 flags;

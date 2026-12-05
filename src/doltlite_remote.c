@@ -1676,8 +1676,9 @@ static int scopedCatalogIsEmpty(
     ProllyHash root;
     int nSkip;
     u32 iTable;
-    int nFixed = version==CATALOG_FORMAT_V3 ?
-                 CAT_ENTRY_FIXED_SIZE_V3 : CAT_ENTRY_FIXED_SIZE_V4;
+    int nIdent = version==CATALOG_FORMAT_V6 ? CAT_ENTRY_IDENT_SIZE : 0;
+    int nFixed = nIdent + (version==CATALOG_FORMAT_V3 ?
+                 CAT_ENTRY_FIXED_SIZE_V3 : CAT_ENTRY_FIXED_SIZE_V4);
     if( pEnd-q<nFixed ){
       sqlite3_free(pData);
       return SQLITE_CORRUPT;
@@ -1691,7 +1692,7 @@ static int scopedCatalogIsEmpty(
       nSkip = q[0] | (q[1]<<8);
       q += 2;
     }else{
-      q += CAT_ENTRY_FIXED_SIZE_V4 - 6;
+      q += CAT_ENTRY_FIXED_SIZE_V4 - 6 + nIdent;
       nSkip = (q[0] | (q[1]<<8))
             + (q[2] | (q[3]<<8))
             + (q[4] | (q[5]<<8));
@@ -1706,7 +1707,7 @@ static int scopedCatalogIsEmpty(
   }else{
     *pEmpty = 0;
   }
-  if( *pEmpty && version==CATALOG_FORMAT_V5 ){
+  if( *pEmpty && version>=CATALOG_FORMAT_V5 ){
     for(i=CAT_HEADER_SIZE_V3; i<CAT_HEADER_SIZE_V5; i++){
       if( pData[i]!=0 ){
         *pEmpty = 0;

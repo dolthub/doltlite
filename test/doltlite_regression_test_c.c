@@ -20651,8 +20651,8 @@ static void run_storage_format_v13(void){
   doltliteGetSessionHead(db, &headHash);
   rc = doltliteLoadCommit(db, &headHash, &commit);
   if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &commit.catalogHash, &pData, &nData);
-  check("storage_v13_catalog_is_v5",
-        rc==SQLITE_OK && nData>0 && pData[0]==CATALOG_FORMAT_V5);
+  check("storage_v13_catalog_is_v6",
+        rc==SQLITE_OK && nData>0 && pData[0]==CATALOG_FORMAT_V6);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;

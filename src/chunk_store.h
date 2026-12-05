@@ -201,6 +201,10 @@ int btreeParseWorkingSetBlob(const u8 *data, int nData,
 #define CATALOG_FORMAT_V3       0x44
 #define CATALOG_FORMAT_V4       0x45
 #define CATALOG_FORMAT_V5       0x46
+/* V5 plus, in each entry after the schema hash, the table's identity: a
+** number given when the table is created and kept when it is renamed. */
+#define CATALOG_FORMAT_V6       0x47
+#define CAT_ENTRY_IDENT_SIZE    8
 #define CAT_HEADER_SIZE_V3      5
 #define CAT_HEADER_META_SIZE_V5 8
 #define CAT_HEADER_SIZE_V5      (CAT_HEADER_SIZE_V3 + CAT_HEADER_META_SIZE_V5)
@@ -217,16 +221,17 @@ static SQLITE_INLINE int catalogParseHeaderEx(
   if( nData < CAT_HEADER_SIZE_V3 ) return 0;
   if( data[0] != CATALOG_FORMAT_V3
    && data[0] != CATALOG_FORMAT_V4
-   && data[0] != CATALOG_FORMAT_V5 ){
+   && data[0] != CATALOG_FORMAT_V5
+   && data[0] != CATALOG_FORMAT_V6 ){
     return 0;
   }
-  if( data[0]==CATALOG_FORMAT_V5 && nData < CAT_HEADER_SIZE_V5 ) return 0;
+  if( data[0]>=CATALOG_FORMAT_V5 && nData < CAT_HEADER_SIZE_V5 ) return 0;
   q = data + CAT_HEADER_SIZE_V3 - 4;
   nTablesU = (u32)q[0] | ((u32)q[1]<<8) | ((u32)q[2]<<16) | ((u32)q[3]<<24);
   if( nTablesU > (u32)0x7fffffff ) return 0;
   if( pVersion ) *pVersion = data[0];
   *pnTables = (int)nTablesU;
-  *ppEntries = data + (data[0]==CATALOG_FORMAT_V5 ?
+  *ppEntries = data + (data[0]>=CATALOG_FORMAT_V5 ?
                        CAT_HEADER_SIZE_V5 : CAT_HEADER_SIZE_V3);
   return 1;
 }
@@ -235,6 +240,7 @@ typedef struct CatalogRawEntry CatalogRawEntry;
 struct CatalogRawEntry {
   u32 iTable;
   u8 flags;
+  u64 iIdent;
   const u8 *pRoot;
   const u8 *pSchemaHash;
   const u8 *pType;
@@ -265,6 +271,15 @@ static SQLITE_INLINE int catalogReadEntry(
   q += PROLLY_HASH_SIZE;
   pOut->pSchemaHash = q;
   q += PROLLY_HASH_SIZE;
+  pOut->iIdent = 0;
+  if( iFormat==CATALOG_FORMAT_V6 ){
+    int i;
+    if( pEnd - q < CAT_ENTRY_IDENT_SIZE ) return 0;
+    for(i=CAT_ENTRY_IDENT_SIZE-1; i>=0; i--){
+      pOut->iIdent = (pOut->iIdent<<8) | q[i];
+    }
+    q += CAT_ENTRY_IDENT_SIZE;
+  }
   pOut->pStrSection = q;
   if( iFormat!=CATALOG_FORMAT_V3 ){
     int nType, nName, nTbl;

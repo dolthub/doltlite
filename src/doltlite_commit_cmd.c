@@ -964,7 +964,7 @@ static int commitCatalogIsPristine(
   if( rc!=SQLITE_OK ) return rc;
   if( catalogParseHeaderEx(pData, nData, &iFormat, &nTables, &pEntries)
    && nTables==1
-   && (iFormat!=CATALOG_FORMAT_V5
+   && (iFormat<CATALOG_FORMAT_V5
        || memcmp(pData + CAT_HEADER_SIZE_V3, "\0\0\0\0\0\0\0\0", 8)==0) ){
     rc = doltliteLoadCatalog(db, pCat, &aTables, &nTables, 0);
     if( rc==SQLITE_OK ){

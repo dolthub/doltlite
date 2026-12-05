@@ -109,6 +109,23 @@ run_test "corpus_v13_secondary_indexes" \
 run_test "corpus_v13_composite_blob_rows" \
   "SELECT group_concat(a || ':' || hex(b) || ':' || v, ',') FROM (SELECT * FROM keyed ORDER BY a, b);" \
   "Alpha:00FF:1.5,beta:1020:-2.25,gamma:FF00:3.75" "$OPEN_DB/main"
+run_test "corpus_v13_long_values" \
+  "SELECT id, length(body), tail FROM long_values ORDER BY id;
+   SELECT body=CAST(printf('%05000d', 7) AS BLOB) FROM long_values WHERE id=1;
+   SELECT body=zeroblob(100000) FROM long_values WHERE id=2;
+   SELECT body=CAST(printf('%040000d', 9) AS BLOB) FROM long_values WHERE id=3;" \
+  "1|5000|after-5000
+2|100000|after-zero
+3|40000|after-40000
+1
+1
+1" "$OPEN_DB/main"
+run_test "corpus_v13_renamed_table" \
+  "SELECT from_table_name, to_table_name, diff_type
+     FROM dolt_diff_summary('v13-base', 'feature') WHERE diff_type='renamed';
+   SELECT note FROM after_rename;" \
+  "before_rename|after_rename|renamed
+kept" "$OPEN_DB/feature"
 run_test "corpus_v13_catalog_objects" \
   "SELECT count(*) FROM sqlite_schema
     WHERE name IN ('deep','deep_grp_score','deep_score_partial','keyed',
