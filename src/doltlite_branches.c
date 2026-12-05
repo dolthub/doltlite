@@ -70,11 +70,6 @@ static const char *zBrSchema =
     "dirty INTEGER"
   ")";
 
-static int brConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  (void)pAux;
-  return doltliteVtabConnectSchema(db, (void*)zBrSchema, argc, argv, ppVtab, pzErr);
-}
 static int brOpen(sqlite3_vtab *v, sqlite3_vtab_cursor **pp){
   int rc;
   BrCur *c;
@@ -284,8 +279,8 @@ static int brBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
   p->estimatedRows=5;
   return doltliteBestIndexEq(p, 0);
 }
-sqlite3_module doltliteBranchesModule = {
-  0,0,brConnect,brBestIndex,doltliteVtabDisconnect,0,
+static sqlite3_module doltliteBranchesModule = {
+  0,0,doltliteVtabConnectSchema,brBestIndex,doltliteVtabDisconnect,0,
   brOpen,brClose,brFilter,brNext,brEof,brColumn,brRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
@@ -299,12 +294,6 @@ static const char *zRbSchema =
     "latest_commit_date TEXT, "
     "latest_commit_message TEXT"
   ")";
-
-static int rbConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  (void)pAux;
-  return doltliteVtabConnectSchema(db, (void*)zRbSchema, argc, argv, ppVtab, pzErr);
-}
 
 /* Snapshot name+hash so dolt_remote_branches can share dolt_branches machinery. */
 static int rbFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3_value **v){
@@ -350,11 +339,22 @@ static int rbFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3
   return SQLITE_OK;
 }
 
-sqlite3_module doltliteRemoteBranchesModule = {
-  0,0,rbConnect,brBestIndex,doltliteVtabDisconnect,0,
+static sqlite3_module doltliteRemoteBranchesModule = {
+  0,0,doltliteVtabConnectSchema,brBestIndex,doltliteVtabDisconnect,0,
   brOpen,brClose,rbFilter,brNext,brEof,brColumn,brRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
+int doltliteBranchesRegister(sqlite3 *db){
+  int rc = doltliteCreateShieldedModule(db, "dolt_branches",
+                                        &doltliteBranchesModule,
+                                        (void*)zBrSchema);
+  if( rc==SQLITE_OK ){
+    rc = doltliteCreateShieldedModule(db, "dolt_remote_branches",
+                                      &doltliteRemoteBranchesModule,
+                                      (void*)zRbSchema);
+  }
+  return rc;
+}
 
 #endif

@@ -10,8 +10,6 @@
 #include <string.h>
 #include <ctype.h>
 
-char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName);
-
 static int hashofUnavailable(sqlite3_context *ctx){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   if( doltliteGetChunkStore(db) ) return 0;
@@ -338,16 +336,14 @@ static int hashofFoldTableIndexes(
     azNew = sqlite3_realloc64(azIndex, (sqlite3_uint64)(nIndex+1) * sizeof(char*));
     if( !azNew ){
       freeSchemaEntries(aSchema, nSchema);
-      for(j=0; j<nIndex; j++) sqlite3_free(azIndex[j]);
-      sqlite3_free(azIndex);
+      doltliteFreeStringArray(azIndex, nIndex);
       return SQLITE_NOMEM;
     }
     azIndex = azNew;
     azIndex[nIndex] = sqlite3_mprintf("%s", aSchema[i].zName);
     if( !azIndex[nIndex] ){
       freeSchemaEntries(aSchema, nSchema);
-      for(j=0; j<nIndex; j++) sqlite3_free(azIndex[j]);
-      sqlite3_free(azIndex);
+      doltliteFreeStringArray(azIndex, nIndex);
       return SQLITE_NOMEM;
     }
     nIndex++;
@@ -375,8 +371,7 @@ static int hashofFoldTableIndexes(
       break;
     }
   }
-  for(i=0; i<nIndex; i++) sqlite3_free(azIndex[i]);
-  sqlite3_free(azIndex);
+  doltliteFreeStringArray(azIndex, nIndex);
   return rc;
 }
 
@@ -544,10 +539,7 @@ static const char *skipSchemaIdent(const char *z){
 char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName){
   sqlite3_str *pStr;
   const char *z = zSql;
-  int inSingle = 0;
-  int inDouble = 0;
-  int inBacktick = 0;
-  int inBracket = 0;
+  char quote = 0;
   int pendingSpace = 0;
   int rc;
 
@@ -555,103 +547,45 @@ char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName){
   pStr = sqlite3_str_new(0);
   if( !pStr ) return 0;
 
-  if( zName && ciStartsWith(z, "CREATE TABLE") ){
-    sqlite3_str_appendall(pStr, "CREATE TABLE ");
-    appendCanonicalIdent(pStr, zName);
-    z += 12;
-    while( *z && isspace((unsigned char)*z) ) z++;
-    z = skipSchemaIdent(z);
-  }else if( zName && ciStartsWith(z, "CREATE UNIQUE INDEX") ){
-    sqlite3_str_appendall(pStr, "CREATE UNIQUE INDEX ");
-    appendCanonicalIdent(pStr, zName);
-    z += 19;
-    while( *z && isspace((unsigned char)*z) ) z++;
-    z = skipSchemaIdent(z);
-  }else if( zName && ciStartsWith(z, "CREATE INDEX") ){
-    sqlite3_str_appendall(pStr, "CREATE INDEX ");
-    appendCanonicalIdent(pStr, zName);
-    z += 12;
-    while( *z && isspace((unsigned char)*z) ) z++;
-    z = skipSchemaIdent(z);
+  if( zName ){
+    static const char *const azPrefix[] = {
+      "CREATE TABLE", "CREATE UNIQUE INDEX", "CREATE INDEX"
+    };
+    int i;
+    for(i=0; i<ArraySize(azPrefix); i++){
+      if( ciStartsWith(z, azPrefix[i]) ){
+        sqlite3_str_appendall(pStr, azPrefix[i]);
+        sqlite3_str_appendchar(pStr, 1, ' ');
+        appendCanonicalIdent(pStr, zName);
+        z += strlen(azPrefix[i]);
+        while( *z && isspace((unsigned char)*z) ) z++;
+        z = skipSchemaIdent(z);
+        break;
+      }
+    }
   }
 
   for(; *z; z++){
     unsigned char c = (unsigned char)*z;
-    if( inSingle ){
+    if( quote ){
       sqlite3_str_appendchar(pStr, 1, (char)c);
-      if( c=='\'' ){
-        if( z[1]=='\'' ){
-          sqlite3_str_appendchar(pStr, 1, '\'');
+      if( c==(unsigned char)quote ){
+        if( quote!=']' && z[1]==quote ){
+          sqlite3_str_appendchar(pStr, 1, quote);
           z++;
         }else{
-          inSingle = 0;
+          quote = 0;
         }
       }
       continue;
     }
-    if( inDouble ){
+    if( c=='\'' || c=='"' || c=='`' || c=='[' ){
+      if( pendingSpace && sqlite3_str_length(pStr)>0 ){
+        sqlite3_str_appendchar(pStr, 1, ' ');
+      }
+      pendingSpace = 0;
+      quote = (c=='[') ? ']' : (char)c;
       sqlite3_str_appendchar(pStr, 1, (char)c);
-      if( c=='"' ){
-        if( z[1]=='"' ){
-          sqlite3_str_appendchar(pStr, 1, '"');
-          z++;
-        }else{
-          inDouble = 0;
-        }
-      }
-      continue;
-    }
-    if( inBacktick ){
-      sqlite3_str_appendchar(pStr, 1, (char)c);
-      if( c=='`' ){
-        if( z[1]=='`' ){
-          sqlite3_str_appendchar(pStr, 1, '`');
-          z++;
-        }else{
-          inBacktick = 0;
-        }
-      }
-      continue;
-    }
-    if( inBracket ){
-      sqlite3_str_appendchar(pStr, 1, (char)c);
-      if( c==']' ) inBracket = 0;
-      continue;
-    }
-    if( c=='\'' ){
-      if( pendingSpace && sqlite3_str_length(pStr)>0 ){
-        sqlite3_str_appendchar(pStr, 1, ' ');
-      }
-      pendingSpace = 0;
-      inSingle = 1;
-      sqlite3_str_appendchar(pStr, 1, '\'');
-      continue;
-    }
-    if( c=='"' ){
-      if( pendingSpace && sqlite3_str_length(pStr)>0 ){
-        sqlite3_str_appendchar(pStr, 1, ' ');
-      }
-      pendingSpace = 0;
-      inDouble = 1;
-      sqlite3_str_appendchar(pStr, 1, '"');
-      continue;
-    }
-    if( c=='`' ){
-      if( pendingSpace && sqlite3_str_length(pStr)>0 ){
-        sqlite3_str_appendchar(pStr, 1, ' ');
-      }
-      pendingSpace = 0;
-      inBacktick = 1;
-      sqlite3_str_appendchar(pStr, 1, '`');
-      continue;
-    }
-    if( c=='[' ){
-      if( pendingSpace && sqlite3_str_length(pStr)>0 ){
-        sqlite3_str_appendchar(pStr, 1, ' ');
-      }
-      pendingSpace = 0;
-      inBracket = 1;
-      sqlite3_str_appendchar(pStr, 1, '[');
       continue;
     }
     if( isspace(c) ){

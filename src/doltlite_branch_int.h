@@ -34,8 +34,7 @@ int doltliteVcSealRefMutationTxn(
   int bHookApproved
 );
 
-extern sqlite3_module doltliteBranchesModule;
-extern sqlite3_module doltliteRemoteBranchesModule;
+int doltliteBranchesRegister(sqlite3 *db);
 
 int doltliteRestoreSessionFields(
   sqlite3 *db,
