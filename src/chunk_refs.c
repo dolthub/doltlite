@@ -2,7 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "chunk_refs.h"
-#include "chunk_store.h"
+#include "chunk_store_int.h"
 #include <limits.h>
 #include <string.h>
 
@@ -93,6 +93,23 @@ void refsTableSetHash(RefsTable *rt, const ProllyHash *h){
   memcpy(&rt->refsHash, h, sizeof(ProllyHash));
 }
 
+void csFreeTagEntry(TagRef *t){
+  sqlite3_free(t->zName);
+  sqlite3_free(t->zTagger);
+  sqlite3_free(t->zEmail);
+  sqlite3_free(t->zMessage);
+}
+
+void csFreeRemoteEntry(RemoteRef *r){
+  sqlite3_free(r->zName);
+  sqlite3_free(r->zUrl);
+}
+
+void csFreeTrackingEntry(TrackingBranch *t){
+  sqlite3_free(t->zRemote);
+  sqlite3_free(t->zBranch);
+}
+
 void csFreeBranches(ChunkStore *cs){
   int k;
   for(k=0; k<cs->refs.nBranches; k++) sqlite3_free(cs->refs.aBranches[k].zName);
@@ -104,10 +121,7 @@ void csFreeBranches(ChunkStore *cs){
 void csFreeTags(ChunkStore *cs){
   int k;
   for(k=0; k<cs->refs.nTags; k++){
-    sqlite3_free(cs->refs.aTags[k].zName);
-    sqlite3_free(cs->refs.aTags[k].zTagger);
-    sqlite3_free(cs->refs.aTags[k].zEmail);
-    sqlite3_free(cs->refs.aTags[k].zMessage);
+    csFreeTagEntry(&cs->refs.aTags[k]);
   }
   sqlite3_free(cs->refs.aTags);
   cs->refs.aTags = 0;
@@ -117,8 +131,7 @@ void csFreeTags(ChunkStore *cs){
 void csFreeRemotes(ChunkStore *cs){
   int k;
   for(k=0; k<cs->refs.nRemotes; k++){
-    sqlite3_free(cs->refs.aRemotes[k].zName);
-    sqlite3_free(cs->refs.aRemotes[k].zUrl);
+    csFreeRemoteEntry(&cs->refs.aRemotes[k]);
   }
   sqlite3_free(cs->refs.aRemotes);
   cs->refs.aRemotes = 0;
@@ -128,8 +141,7 @@ void csFreeRemotes(ChunkStore *cs){
 void csFreeTracking(ChunkStore *cs){
   int k;
   for(k=0; k<cs->refs.nTracking; k++){
-    sqlite3_free(cs->refs.aTracking[k].zRemote);
-    sqlite3_free(cs->refs.aTracking[k].zBranch);
+    csFreeTrackingEntry(&cs->refs.aTracking[k]);
   }
   sqlite3_free(cs->refs.aTracking);
   cs->refs.aTracking = 0;
@@ -311,11 +323,7 @@ void csFreeSavedRefsState(SavedRefsState *pSaved){
 }
 
 void csFreeRefsState(ChunkStore *cs){
-  csFreeBranches(cs);
-  csFreeTags(cs);
-  csFreeRemotes(cs);
-  csFreeTracking(cs);
-  csFreeSequences(cs);
+  csFreeRefArrays(cs);
   sqlite3_free(cs->refs.zDefaultBranch);
   cs->refs.zDefaultBranch = 0;
   cs->refs.bDefaultExplicit = 0;
@@ -603,6 +611,22 @@ void csAdoptRefsState(ChunkStore *pDst, ChunkStore *pSrc){
   REFS_OWNED_CLEAR(pSrc->refs);
 }
 
+int csLoadRefsViewByHash(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  ChunkStore *pView
+){
+  u8 *data = 0;
+  int nData = 0;
+  int rc;
+  memset(pView, 0, sizeof(*pView));
+  rc = chunkStoreGet(cs, pHash, &data, &nData);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = csDeserializeRefsIntoTemp(pView, data, nData);
+  sqlite3_free(data);
+  return rc;
+}
+
 int csReplaceRefsStateFromBlob(
   ChunkStore *cs,
   const u8 *data,
@@ -622,8 +646,6 @@ int csReplaceRefsStateFromBlob(
   }
   return SQLITE_OK;
 }
-
-#endif
 
 /* Three-way merge of uncommitted refs onto reloaded disk. Untouched refs
 ** keep disk (wholesale restore clobbered peer tips). Local changes apply
@@ -800,11 +822,7 @@ static int refsMergeTagCopy(void *pDst, const void *pSrc){
 }
 
 static void refsMergeTagFree(void *pEntry){
-  TagRef *t = (TagRef*)pEntry;
-  sqlite3_free(t->zName);
-  sqlite3_free(t->zTagger);
-  sqlite3_free(t->zEmail);
-  sqlite3_free(t->zMessage);
+  csFreeTagEntry((TagRef*)pEntry);
 }
 
 static int refsMergeRemoteCopy(void *pDst, const void *pSrc){
@@ -817,9 +835,7 @@ static int refsMergeRemoteCopy(void *pDst, const void *pSrc){
 }
 
 static void refsMergeRemoteFree(void *pEntry){
-  RemoteRef *r = (RemoteRef*)pEntry;
-  sqlite3_free(r->zName);
-  sqlite3_free(r->zUrl);
+  csFreeRemoteEntry((RemoteRef*)pEntry);
 }
 
 static int refsMergeTrackingCopy(void *pDst, const void *pSrc){
@@ -833,9 +849,7 @@ static int refsMergeTrackingCopy(void *pDst, const void *pSrc){
 }
 
 static void refsMergeTrackingFree(void *pEntry){
-  TrackingBranch *t = (TrackingBranch*)pEntry;
-  sqlite3_free(t->zRemote);
-  sqlite3_free(t->zBranch);
+  csFreeTrackingEntry((TrackingBranch*)pEntry);
 }
 
 int csMergeSavedRefsOntoDisk(
@@ -949,3 +963,5 @@ int csMergeSavedRefsOntoDisk(
 
   return SQLITE_OK;
 }
+
+#endif

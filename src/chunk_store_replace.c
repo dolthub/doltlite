@@ -125,14 +125,6 @@ static int csWasmCopyReplacement(
   return rc;
 }
 
-static int csWasmReplacementLock(ChunkStore *cs){
-  int rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED);
-  if( rc==SQLITE_OK ) rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
-  if( rc==SQLITE_OK ) rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE);
-  if( rc!=SQLITE_OK ) sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
-  return rc;
-}
-
 int csWasmReplaceLockedFile(
   ChunkStore *cs, const char *zTmp, int *pRetainTmp, int *pReplaced
 ){
@@ -148,7 +140,7 @@ int csWasmReplaceLockedFile(
   PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
   if( pRetainTmp ) *pRetainTmp = 0;
   if( pReplaced ) *pReplaced = 0;
-  rc = csWasmReplacementLock(cs);
+  rc = csOsLockExclusive(cs->file.pFile, 0);
   if( rc!=SQLITE_OK ) return rc;
   rc = csOpenFile(cs->file.pVfs, zTmp, &pIn,
                    SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB, 0);
@@ -253,7 +245,7 @@ int csWasmRecoverReplacement(ChunkStore *cs){
   rc = csFileLock(cs->file.pVfs, cs->file.zFilename, SQLITE_OPEN_READONLY,
                   &lock, &zLock);
   if( rc!=SQLITE_OK ) return rc;
-  rc = csWasmReplacementLock(cs);
+  rc = csOsLockExclusive(cs->file.pFile, 0);
   locked = rc==SQLITE_OK;
   if( rc==SQLITE_OK ){
     rc = csWasmOpenSidecar(cs, "-gc-replace", SQLITE_OPEN_READWRITE,

@@ -35,6 +35,18 @@ static int csCrashWriteInjectionActive(void){
 #endif
 }
 
+#ifdef SQLITE_TEST
+static int csCrashWriteTarget = -2;
+static int csCrashWriteCount = 0;
+
+static void csCrashCheckWrite(void *pUnused){
+  (void)pUnused;
+  if( csCrashWriteTarget>0 && ++csCrashWriteCount>=csCrashWriteTarget ){
+    _exit(99);
+  }
+}
+#endif
+
 #if defined(SQLITE_TEST) || defined(DOLTLITE_MECH_REPRO)
 static int csReloadInjectionActive(void){
   const char *zEnv = getenv("DOLTLITE_RELOAD_INJECT");
@@ -160,22 +172,14 @@ int csScrubFailedRoot(ChunkStore *cs){
 static int csRestoreCommittedRefsStateInner(ChunkStore *cs){
   csRestoreCommittedRefsHash(cs);
   if( prollyHashIsEmpty(&cs->refs.committedRefsHash) ){
-    csFreeBranches(cs);
-    csFreeTags(cs);
-    csFreeRemotes(cs);
-    csFreeTracking(cs);
-    csFreeSequences(cs);
+    csFreeRefArrays(cs);
     return csEnsureDefaultBranch(cs);
   }
   {
     int rc = chunkStoreReloadRefs(cs);
     if( rc!=SQLITE_OK ){
       /* Discard refs without allocating; rollback drops staged chunks. */
-      csFreeBranches(cs);
-      csFreeTags(cs);
-      csFreeRemotes(cs);
-      csFreeTracking(cs);
-      csFreeSequences(cs);
+      csFreeRefArrays(cs);
       cs->bRefsStale = 1;
       return rc;
     }
@@ -199,11 +203,7 @@ static int csCommitToMemory(ChunkStore *cs){
     int nMem = 0;
     int rc = csMergeIndex(cs, &aMem, &nMem);
     if( rc!=SQLITE_OK ) return rc;
-    csReleaseIndexBuf(cs->index.aIndex, cs->index.aIndexMmapBase, cs->index.aIndexMmapSize);
-    cs->index.aIndex = aMem;
-    cs->index.nIndex = nMem;
-    cs->index.aIndexMmapBase = 0;
-    cs->index.aIndexMmapSize = 0;
+    chunkIndexReplaceEntries(&cs->index, aMem, nMem);
     cs->staging.nPending = 0;
     csPendHTReset(cs);
     cs->staging.nCommittedWriteBuf = cs->staging.nWriteBuf;
@@ -324,18 +324,8 @@ static int csCommitResolveAppendPoint(
   }
   *pFileSize = fileSize;
   *pOrigFileSize = fileSize;
-  if( cs->staging.pSpillFile ){
-    *pDurableTo = fileSize > 0 ? fileSize : (i64)CHUNK_MANIFEST_SIZE;
-    *pBatchStart = *pDurableTo;
-    if( fileSize > 0 && sectorSize > 1 && (*pBatchStart % sectorSize)!=0 ){
-      *pBatchStart += sectorSize - 1;
-      *pBatchStart -= *pBatchStart % sectorSize;
-    }
-    if( *pBatchStart > LARGEST_INT64 - cs->staging.nSpillSize ){
-      return SQLITE_TOOBIG;
-    }
-    *pPendingStart = *pBatchStart + cs->staging.nSpillSize;
-  }else if( cs->staging.nRecentUncommitted > 0 && cs->staging.iUncommittedStart > 0 ){
+  if( cs->staging.nRecentUncommitted > 0 && cs->staging.iUncommittedStart > 0
+   && !cs->staging.pSpillFile ){
     *pDurableTo = cs->staging.iUncommittedStart;
     *pBatchStart = cs->staging.iUncommittedBatchStart > 0
                  ? cs->staging.iUncommittedBatchStart
@@ -343,12 +333,16 @@ static int csCommitResolveAppendPoint(
     *pPendingStart = fileSize;
   }else{
     *pDurableTo = fileSize > 0 ? fileSize : (i64)CHUNK_MANIFEST_SIZE;
-    *pBatchStart = *pDurableTo;
-    if( fileSize > 0 && sectorSize > 1 && (*pBatchStart % sectorSize)!=0 ){
-      *pBatchStart += sectorSize - 1;
-      *pBatchStart -= *pBatchStart % sectorSize;
+    *pBatchStart = fileSize > 0 ? csAlignUpSector(*pDurableTo, sectorSize)
+                                : *pDurableTo;
+    if( cs->staging.pSpillFile ){
+      if( *pBatchStart > LARGEST_INT64 - cs->staging.nSpillSize ){
+        return SQLITE_TOOBIG;
+      }
+      *pPendingStart = *pBatchStart + cs->staging.nSpillSize;
+    }else{
+      *pPendingStart = *pBatchStart;
     }
-    *pPendingStart = *pBatchStart;
   }
   *pSectorSize = sectorSize;
   return SQLITE_OK;
@@ -476,11 +470,7 @@ static void csCommitPublishStaging(
       cs->staging.nRecent += cs->staging.nPending;
       sqlite3_free(aMerged);
     }else{
-      csReleaseIndexBuf(cs->index.aIndex, cs->index.aIndexMmapBase, cs->index.aIndexMmapSize);
-      cs->index.aIndex = aMerged;
-      cs->index.nIndex = nMerged;
-      cs->index.aIndexMmapBase = 0;
-      cs->index.aIndexMmapSize = 0;
+      chunkIndexReplaceEntries(&cs->index, aMerged, nMerged);
       cs->staging.nRecent = 0;
       if( cs->staging.aRecentZeroTail ){
         memset(cs->staging.aRecentZeroTail, 0,
@@ -496,14 +486,7 @@ static void csCommitPublishStaging(
   cs->staging.iUncommittedStart = 0;
   cs->staging.iUncommittedBatchStart = 0;
   chunkStagingCloseSpill(&cs->staging);
-  cs->staging.nWriteBuf = 0;
-  if( cs->staging.nWriteBufAlloc > CS_WRITEBUF_RETAIN_MAX ){
-    sqlite3_free(cs->staging.pWriteBuf);
-    cs->staging.pWriteBuf = 0;
-    cs->staging.nWriteBufAlloc = 0;
-  }
-  cs->staging.nPending = 0;
-  csPendHTReset(cs);
+  csResetPendingWriteBuf(cs);
   csMarkRefsCommitted(cs);
 }
 
@@ -514,7 +497,6 @@ static int csCommitToFile(
   int retryBusy
 ){
   int rc;
-  int i;
   i64 fileSize = 0;
   i64 origFileSize = 0;
   i64 rootOff = -1;
@@ -634,16 +616,8 @@ static int csCommitToFile(
         }
         if( rc!=SQLITE_OK ) goto commit_done;
       }
-      if( bRecord && !cs->isBuffer ){
-        int bSealed = 0;
-        rc = csTailHasSealedRoot(cs, fileSize, physFileSize,
-                                 csClampedSectorSize(cs->file.pFile),
-                                 &bSealed);
-        if( rc==SQLITE_OK && bSealed ) rc = SQLITE_BUSY_SNAPSHOT;
-        if( rc!=SQLITE_OK ) goto commit_done;
-      }
       if( bRecord ){
-        rc = sqlite3OsTruncate(cs->file.pFile, fileSize);
+        rc = csTruncateUnsealedTail(cs, fileSize, physFileSize, 0);
         if( rc!=SQLITE_OK ) goto commit_done;
         cs->iFailedTailEnd = 0;
         physFileSize = fileSize;
@@ -654,6 +628,7 @@ static int csCommitToFile(
      && sectorSize==1 && !crashWriteActive && !cs->isBuffer && !cs->noSync
      && !cs->bTailFull && fileSize>0 ){
       i64 nNeed = 1 + CHUNK_MANIFEST_SIZE;
+      int i;
       for( i = 0; i < cs->staging.nPending; i++ ){
         nNeed += (i64)CS_WAL_CHUNK_HDR_SIZE + (i64)cs->staging.aPending[i].size;
       }
@@ -685,19 +660,12 @@ static int csCommitToFile(
   }
 
 #ifdef SQLITE_TEST
-  {
-    static int crashWriteTarget = -2;
-    static int crashWriteCount = 0;
-    if( crashWriteTarget == -2 ){
-      const char *zEnv = getenv("DOLTLITE_CRASH_WRITE");
-      crashWriteTarget = zEnv ? atoi(zEnv) : -1;
-    }
-    if( crashWriteTarget > 0 ) crashWriteCount = 0;
-#define CRASH_CHECK_WRITE() do{ \
-  if( crashWriteTarget>0 && ++crashWriteCount>=crashWriteTarget ){ \
-    _exit(99); \
-  } \
-}while(0)
+  if( csCrashWriteTarget == -2 ){
+    const char *zEnv = getenv("DOLTLITE_CRASH_WRITE");
+    csCrashWriteTarget = zEnv ? atoi(zEnv) : -1;
+  }
+  if( csCrashWriteTarget > 0 ) csCrashWriteCount = 0;
+#define CRASH_CHECK_WRITE() csCrashCheckWrite(0)
 #else
 #define CRASH_CHECK_WRITE() ((void)0)
 #endif
@@ -740,64 +708,14 @@ static int csCommitToFile(
 
   /* Chunks before the root; recovery ignores them until a later valid root. */
   if( cs->staging.nPending > 0 ){
-    i64 walBytes = 0;
-    int hasSparse = 0;
-    for( i = 0; i < cs->staging.nPending; i++ ){
-      walBytes += (i64)CS_WAL_CHUNK_HDR_SIZE
-                + (i64)cs->staging.aPending[i].size;
-      if( cs->staging.aPendingZeroTail[i] ) hasSparse = 1;
-    }
-    if( !crashWriteActive && !hasSparse ){
-      i64 remaining = walBytes;
-      const u8 *pSrc = cs->staging.pWriteBuf;
-      assert( walBytes == cs->staging.nWriteBuf );
-      while( remaining > 0 ){
-        int toWrite = remaining > 65536 ? 65536 : (int)remaining;
-        CRASH_CHECK_WRITE();
-        rc = sqlite3OsWrite(cs->file.pFile, pSrc, toWrite, writeOff);
-        pSrc += toWrite;
-        writeOff += toWrite;
-        remaining -= toWrite;
-        if( rc != SQLITE_OK ) goto commit_done;
-      }
-    }else{
-      for( i = 0; i < cs->staging.nPending; i++ ){
-        ChunkIndexEntry *pe = &cs->staging.aPending[i];
-        u8 recHdr[CS_WAL_CHUNK_HDR_SIZE];
-        i64 bufOff;
-        csFillChunkHdr(recHdr, &pe->hash, (u32)pe->size);
-
-        bufOff = pe->offset + 4;
-        CRASH_CHECK_WRITE();
-        rc = sqlite3OsWrite(cs->file.pFile, recHdr, CS_WAL_CHUNK_HDR_SIZE, writeOff);
-        writeOff += CS_WAL_CHUNK_HDR_SIZE;
-        if( rc != SQLITE_OK ) goto commit_done;
-
-        {
-          const u8 *pSrc = cs->staging.pWriteBuf + bufOff;
-          i64 zeroTail = cs->staging.aPendingZeroTail[i];
-          int remaining = (int)(pe->size - zeroTail);
-          while( remaining > 0 && rc==SQLITE_OK ){
-            int toWrite = remaining > 65536 ? 65536 : remaining;
-            CRASH_CHECK_WRITE();
-            rc = sqlite3OsWrite(cs->file.pFile, pSrc, toWrite, writeOff);
-            pSrc += toWrite;
-            writeOff += toWrite;
-            remaining -= toWrite;
-          }
-          while( zeroTail > 0 && rc==SQLITE_OK ){
-            static const u8 aZeroWin[65536];
-            int toWrite = zeroTail > (i64)sizeof(aZeroWin)
-                        ? (int)sizeof(aZeroWin) : (int)zeroTail;
-            CRASH_CHECK_WRITE();
-            rc = sqlite3OsWrite(cs->file.pFile, aZeroWin, toWrite, writeOff);
-            writeOff += toWrite;
-            zeroTail -= toWrite;
-          }
-        }
-        if( rc != SQLITE_OK ) goto commit_done;
-      }
-    }
+#ifdef SQLITE_TEST
+    rc = csWritePendingChunkData(cs, cs->file.pFile, &writeOff,
+                                 crashWriteActive, csCrashCheckWrite, 0, 0);
+#else
+    rc = csWritePendingChunkData(cs, cs->file.pFile, &writeOff,
+                                 crashWriteActive, 0, 0, 0);
+#endif
+    if( rc != SQLITE_OK ) goto commit_done;
   }
 
   /* Drains append without a sync; the root below claims them durable, so
@@ -811,18 +729,9 @@ static int csCommitToFile(
   {
     u8 rootRec[1 + CHUNK_MANIFEST_SIZE];
     i64 rootEnd = writeOff + (i64)sizeof(rootRec);
-    i64 nextOff = rootEnd;
-    if( sectorSize > 1 ){
-      nextOff = rootEnd + (sectorSize - 1);
-      nextOff -= nextOff % sectorSize;
-    }
-    rootRec[0] = CS_WAL_TAG_ROOT;
-    csSerializeManifest(cs, rootRec + 1);
-    csStampWalCheckpoint(cs, rootRec + 1);
-    CS_WRITE_I64(rootRec + 1 + CS_MANIFEST_DURABLE_TO_OFF, durableTo);
-    CS_WRITE_I64(rootRec + 1 + CS_MANIFEST_NEXT_OFF_OFF, nextOff);
-    CS_WRITE_I64(rootRec + 1 + CS_MANIFEST_BATCH_START_OFF, batchStart);
-    csManifestSeal(rootRec + 1, writeOff);
+    i64 nextOff = csAlignUpSector(rootEnd, sectorSize);
+    csWalFormatRootRecord(cs, rootRec, writeOff,
+                          durableTo, batchStart, nextOff);
     CRASH_CHECK_WRITE();
     rootOff = writeOff;
     rc = sqlite3OsWrite(cs->file.pFile, rootRec, sizeof(rootRec), writeOff);
@@ -834,10 +743,7 @@ static int csCommitToFile(
   CRASH_CHECK_WRITE();
   rc = csSyncFile(cs);
 
-#ifdef SQLITE_TEST
-  }
 #undef CRASH_CHECK_WRITE
-#endif
   if( rc != SQLITE_OK ) goto commit_done;
 
   /* iFileSize is NEXT_OFF; nWalData is physically present WAL. */
