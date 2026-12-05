@@ -43,8 +43,8 @@ src/doltlite_remote.c:installFetchedRefs
 src/doltlite_remote.c:doltliteInstallPushedRefsBlob
 src/doltlite_remote.c:doltlitePushAs
 src/doltlite_remote.c:remoteUpdateTag
-src/doltlite_remotesrv.c:remoteSrvPersistRefs
-src/doltlite_remotesrv.c:doltliteRemoteSrvApplyRefsForTest
+src/doltlite_remotesrv_http.c:remoteSrvPersistRefs
+src/doltlite_remotesrv_http.c:doltliteRemoteSrvApplyRefsForTest
 
 # Serializes into a scratch destination store.
 src/prolly_btree.c:doltliteBtreeSerialize

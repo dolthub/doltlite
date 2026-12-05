@@ -44,22 +44,24 @@ raw_matches() {
 # and a host open would drop the process's POSIX locks when it closed.
 # doltlite_remotesrv: stat validates the served directory at startup (VFS
 # xAccess cannot distinguish a directory from a file) and records (dev, ino)
-# for pDbCache deduplication without opening DB files; fcntl sets FD_CLOEXEC
-# and relocates pipe descriptors for pre-receive hooks, not database files.
+# for pDbCache deduplication without opening DB files.
+# doltlite_remotesrv_http: read/close/fcntl set FD_CLOEXEC, relocate pipe
+# descriptors, and drain output for pre-receive hooks, not database files.
 raw_matches \
   | grep -Ev '^src/doltlite_creds\.c:' \
   | grep -Ev '^src/(doltlite_gc|chunk_store_commit)\.c:[0-9]+:#include <unistd\.h>' \
   | grep -Ev '^src/doltlite_net\.h:[0-9]+:#include <(unistd|fcntl)\.h>' \
   | grep -Ev '^src/doltlite_net\.h:[0-9]+:.*\bfcntl[[:space:]]*\(' \
-  | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:.*\b(read|close|fcntl|stat)[[:space:]]*\(' \
+  | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:.*\bstat[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:#include <sys/stat\.h>' \
+  | grep -Ev '^src/doltlite_remotesrv_http\.c:[0-9]+:.*\b(read|close|fcntl)[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_http_remote\.c:[0-9]+:.*\b(read|close)[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_http_remote\.c:[0-9]+:.*\bxhr\.open[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_remote\.c:[0-9]+:.*\bwrite[[:space:]]*\(' \
   | grep -Ev '^src/os_kv\.c:[0-9]+:.*\b(fopen|fclose|fread|unlink|access|stat)[[:space:]]*\(' \
   | grep -Ev '^src/chunk_store\.c:[0-9]+:.*\bstat\(zPath, &st\)' \
   | grep -Ev '^src/chunk_store\.c:[0-9]+:#include <sys/stat\.h>' \
-  | grep -Ev '^src/(doltlite_remotesrv|doltlite_http_remote|doltlite_remote|os_kv)\.c:[0-9]+:#include <unistd\.h>' \
+  | grep -Ev '^src/(doltlite_remotesrv|doltlite_remotesrv_http|doltlite_http_remote|doltlite_remote|os_kv)\.c:[0-9]+:#include <unistd\.h>' \
   | grep -Ev '^src/os_kv\.c:[0-9]+:#include <sys/stat\.h>' \
   > "$TMPFILE"
 

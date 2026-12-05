@@ -56,7 +56,7 @@ DOLTLITE_VERSION ?= $(shell cat $(TOP)/.dolt_release_version 2>/dev/null || git 
 ifeq ($(DOLTLITE_ENABLE_REMOTES),1)
   DOLTLITE_REMOTE_OBJS = $(DOLTLITE_AUTH_OBJS) doltlite_remote.o \
                          doltlite_remote_sql.o doltlite_http_remote.o \
-                         doltlite_remotesrv.o
+                         doltlite_remotesrv.o doltlite_remotesrv_http.o
 else
   ifeq ($(DOLTLITE_ENABLE_REMOTES),0)
     DOLTLITE_REMOTE_OBJS = doltlite_remote_sql.o
@@ -96,7 +96,8 @@ ifeq ($(DOLTLITE_PROLLY),1)
   #
   # The remote server stays in the native build.
   DOLTLITE_TSRC_EXCLUDE = \
-    $(TOP)/src/doltlite_remotesrv.c $(TOP)/src/doltlite_remotesrv.h
+    $(TOP)/src/doltlite_remotesrv.c $(TOP)/src/doltlite_remotesrv.h \
+    $(TOP)/src/doltlite_remotesrv_http.c $(TOP)/src/doltlite_remotesrv_int.h
   DOLTLITE_AUTH_TSRC = \
     $(wildcard $(TOP)/ext/ed25519/*.c) $(wildcard $(TOP)/ext/ed25519/*.h) \
     $(wildcard $(TOP)/ext/mbedtls/include/mbedtls/*.h) \

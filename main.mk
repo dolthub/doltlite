@@ -1771,8 +1771,14 @@ doltlite_http_remote.o:	$(TOP)/src/doltlite_http_remote.c \
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_http_remote.c
 
 doltlite_remotesrv.o:	$(TOP)/src/doltlite_remotesrv.c \
+		$(TOP)/src/doltlite_remotesrv_int.h \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remotesrv.c
+
+doltlite_remotesrv_http.o:	$(TOP)/src/doltlite_remotesrv_http.c \
+		$(TOP)/src/doltlite_remotesrv_int.h \
+		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remotesrv_http.c
 
 build.o:	$(TOP)/src/build.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/build.c
