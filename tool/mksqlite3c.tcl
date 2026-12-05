@@ -1003,7 +1003,8 @@ proc emit_doltlite_engine_block {} {
     chunk_store.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
     prolly_cursor.c prolly_mutmap.c prolly_chunker.c prolly_mutate.c prolly_check.c
     prolly_diff.c prolly_three_way_diff.c prolly_three_way_merge.c
-    prolly_btree.c prolly_btree_catalog.c prolly_btree_cursor.c
+    prolly_btree.c prolly_btree_open.c prolly_btree_check.c
+    prolly_btree_catalog.c prolly_btree_cursor.c
     prolly_btree_cursor_seek.c
     prolly_btree_cursor_payload.c
     prolly_btree_cursor_count.c

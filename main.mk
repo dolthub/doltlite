@@ -773,6 +773,8 @@ SRC += \
   $(TOP)/src/prolly_three_way_merge.c \
   $(TOP)/src/prolly_three_way_merge.h \
   $(TOP)/src/prolly_btree.c \
+  $(TOP)/src/prolly_btree_open.c \
+  $(TOP)/src/prolly_btree_check.c \
   $(TOP)/src/prolly_btree_catalog.c \
   $(TOP)/src/prolly_btree_cursor.c \
   $(TOP)/src/prolly_btree_cursor_seek.c \
@@ -1492,6 +1494,12 @@ prolly_three_way_merge.o:	$(TOP)/src/prolly_three_way_merge.c $(DEPS_OBJ_COMMON)
 
 prolly_btree.o:	$(TOP)/src/prolly_btree.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree.c
+
+prolly_btree_open.o:	$(TOP)/src/prolly_btree_open.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_open.c
+
+prolly_btree_check.o:	$(TOP)/src/prolly_btree_check.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_check.c
 
 prolly_btree_catalog.o:	$(TOP)/src/prolly_btree_catalog.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog.c

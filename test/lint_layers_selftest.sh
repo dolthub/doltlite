@@ -101,6 +101,8 @@ PY
 GUARDED="
 chunk_store_lock.c:1500
 chunk_store_refs_api.c:1350
+prolly_btree_open.c:1250
+prolly_btree_check.c:900
 prolly_btree_cursor_count.c:900
 prolly_btree_cursor_payload.c:1200
 doltlite_branches.c:600
@@ -126,6 +128,7 @@ done
 
 # CAPPED is "<file>:<cap>" for per-file grandfather, mid-size, and default ceilings.
 CAPPED="
+prolly_btree.c:1800
 prolly_btree_cursor.c:1250
 prolly_mutate.c:1900
 chunk_store.c:3000
