@@ -202,6 +202,134 @@ for entry in $SYNTHETIC; do
   rm -f "$WORK/$file"
 done
 
+# Per-function 200-line ceiling checks (#ifdef-aware, comment/string-aware,
+# non-function struct initializers excluded).
+FUNC_TEST="$WORK/doltlite_func_len_test.c"
+
+python3 - "$FUNC_TEST" <<'PY'
+import sys
+with open(sys.argv[1], "w") as fh:
+    fh.write("static int exactTwoHundred(\n  int x\n){\n")
+    for _ in range(196):
+        fh.write("  x++;\n")
+    fh.write("}\n")
+PY
+expect_clean "func_len_200_lines_passes"
+
+python3 - "$FUNC_TEST" <<'PY'
+import sys
+with open(sys.argv[1], "w") as fh:
+    fh.write("static int tooLongFunc(\n  int x\n){\n")
+    for _ in range(197):
+        fh.write("  x++;\n")
+    fh.write("}\n")
+PY
+expect_violation "func_len_201_lines_rejected" \
+  "doltlite_func_len_test.c:1-201: function tooLongFunc is 201 lines — must stay at or below 200 lines"
+
+python3 - "$FUNC_TEST" <<'PY'
+import sys
+with open(sys.argv[1], "w") as fh:
+    fh.write(
+        "static int ifdefAltBraces(int x){\n"
+        "#ifdef USE_ALT_BRANCH\n"
+        "  if( x>0 ){\n"
+        "#else\n"
+        "  if( x>=0 ){\n"
+        "#endif\n"
+        "    return 1;\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "\n"
+        "static int afterIfdefOk(int x){\n"
+    )
+    for _ in range(193):
+        fh.write("  x++;\n")
+    fh.write("}\n")
+PY
+expect_clean "func_len_ifdef_alt_braces_passes"
+
+python3 - "$FUNC_TEST" <<'PY'
+import sys
+with open(sys.argv[1], "w") as fh:
+    fh.write(
+        "static int ifdefAltBraces(int x){\n"
+        "#ifdef USE_ALT_BRANCH\n"
+        "  if( x>0 ){\n"
+        "#else\n"
+        "  if( x>=0 ){\n"
+        "#endif\n"
+        "    return 1;\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "\n"
+        "static int afterIfdefTooLong(int x){\n"
+    )
+    for _ in range(199):
+        fh.write("  x++;\n")
+    fh.write("}\n")
+PY
+expect_violation "func_len_after_ifdef_201_rejected" \
+  "doltlite_func_len_test.c:12-212: function afterIfdefTooLong is 201 lines — must stay at or below 200 lines"
+
+python3 - "$FUNC_TEST" <<'PY'
+import sys
+with open(sys.argv[1], "w") as fh:
+    fh.write(
+        "#ifdef PLATFORM_A\n"
+        "static int platformFn(int x){\n"
+        "  return x;\n"
+        "}\n"
+        "#else\n"
+        "static int platformFn(int x){\n"
+    )
+    for _ in range(199):
+        fh.write("  x++;\n")
+    fh.write("}\n#endif\n")
+PY
+expect_violation "func_len_ifdef_else_branch_201_rejected" \
+  "doltlite_func_len_test.c:6-206: function platformFn is 201 lines — must stay at or below 200 lines"
+
+python3 - "$FUNC_TEST" <<'PY'
+import sys
+with open(sys.argv[1], "w") as fh:
+    fh.write(
+        'static int bracesInLiterals(const char *z){\n'
+        '  const char *a = "{ { {";\n'
+        '  const char *b = "} } }";\n'
+        "  if( z[0]=='{' || z[0]=='}' ) return 1;\n"
+        '  /* } } } unbalanced comment braces { */\n'
+        '  // { { unbalanced line-comment braces\n'
+        '  return a[0] + b[0];\n'
+        '}\n'
+        '\n'
+        'static int afterLiteralsOk(int x){\n'
+    )
+    for _ in range(193):
+        fh.write("  x++;\n")
+    fh.write("}\n")
+PY
+expect_clean "func_len_strings_comments_braces_passes"
+
+python3 - "$FUNC_TEST" <<'PY'
+import sys
+with open(sys.argv[1], "w") as fh:
+    fh.write(
+        "static const struct {\n"
+        "  const char *zName;\n"
+        "  int (*xFn)(int);\n"
+        "} aBigTable[] = {\n"
+    )
+    for i in range(240):
+        fh.write(f'  {{ "entry_{i}", 0 }},\n')
+    fh.write("};\n")
+PY
+expect_clean "func_len_large_struct_init_passes"
+
+rm -f "$FUNC_TEST"
+
 expect_clean "restored_src_passes_again"
 
 echo

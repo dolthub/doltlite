@@ -1,5 +1,6 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRCDIR="${1:-src}"
 TMPFILE=$(mktemp)
 trap "rm -f $TMPFILE" EXIT
@@ -258,6 +259,17 @@ for f in "$SRCDIR"/doltlite_*.c; do
     lint "$f:$line — branch advances must use doltliteCompareAndAdvanceBranch()"
   done < <(grep -n 'doltliteAdvanceBranch[[:space:]]*(' "$f")
 done
+
+# Per-function line-count ceiling across all owned .c files (zero exceptions).
+func_len_out=$(python3 "$SCRIPT_DIR/lib/check_func_len.py" --max-lines 200 "$SRCDIR")
+func_len_rc=$?
+if [ "$func_len_rc" -eq 1 ]; then
+  while IFS= read -r line; do
+    [ -n "$line" ] && lint "$line"
+  done <<< "$func_len_out"
+elif [ "$func_len_rc" -ne 0 ]; then
+  lint "check_func_len.py failed with exit code $func_len_rc"
+fi
 
 NFAIL=$(wc -l < "$TMPFILE" | tr -d ' ')
 if [ "$NFAIL" -eq 0 ]; then
