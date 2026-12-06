@@ -723,6 +723,60 @@ int doltliteVtabShadowNameMatch(
 int doltliteSchemaVtabView(
   const SchemaEntry *aSchema, int nSchema, SchemaEntry **paVtab, int *pnVtab
 );
+
+typedef struct DoltliteCatalogView DoltliteCatalogView;
+struct DoltliteCatalogView {
+  struct TableEntry *aCat;
+  int nCat;
+  SchemaEntry *aSchema;
+  int nSchema;
+  SchemaEntry *aVtab;
+  int nVtab;
+  AddNameIndex idx;
+};
+
+#define DOLTLITE_CATVIEW_TABLES 0x01
+#define DOLTLITE_CATVIEW_SCHEMA 0x02
+#define DOLTLITE_CATVIEW_VTAB   0x04
+#define DOLTLITE_CATVIEW_INDEX  0x08
+
+void doltliteCatalogViewClear(DoltliteCatalogView *p);
+int doltliteCatalogViewLoad(
+  sqlite3 *db,
+  const ProllyHash *pCatHash,
+  int flags,
+  DoltliteCatalogView *p
+);
+int doltliteCatalogViewLoadPair(
+  sqlite3 *db,
+  const ProllyHash *pFromCat,
+  const ProllyHash *pToCat,
+  int flags,
+  DoltliteCatalogView *pFrom,
+  DoltliteCatalogView *pTo
+);
+
+#define DOLTLITE_LOAD_ROOT_EXACT   0x01
+#define DOLTLITE_LOAD_ROOT_WORKING 0x02
+
+int doltliteVtabLoadTableRootOrEmpty(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db,
+  const ProllyHash *pCatHash,
+  const char *zTableName,
+  int loadFlags,
+  ProllyHash *pRoot,
+  u8 *pFlags,
+  ProllyHash *pSchemaHash,
+  int *pFound
+);
+int doltliteCatalogMasterRoots(
+  struct TableEntry *aFrom, int nFrom,
+  struct TableEntry *aTo, int nTo,
+  const ProllyHash **ppOld, u8 *pOldFlags,
+  const ProllyHash **ppNew, u8 *pNewFlags
+);
+int doltliteCountRootRows(sqlite3 *db, const ProllyHash *pRoot, i64 *pnRow);
 const SchemaEntry *doltliteFindShadowOwner(
   sqlite3 *db, const SchemaEntry *aSchema, int nSchema, const char *zShadow
 );

@@ -65,15 +65,8 @@ int doltliteCommitQueueEnqueue(
   if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
   if( prollyHashSetContains(&q->visited, pHash) ) return SQLITE_OK;
   if( prollyHashSetContains(&q->queued, pHash) ) return SQLITE_OK;
-  if( q->qTail >= q->qAlloc ){
-    i64 nNew = q->qAlloc ? (i64)q->qAlloc * 2 : (i64)16;
-    ProllyHash *tmp;
-    if( nNew > (i64)0x7fffffff/(i64)sizeof(ProllyHash) ) return SQLITE_NOMEM;
-    tmp = sqlite3_realloc(q->aQueue, (int)(nNew * (i64)sizeof(ProllyHash)));
-    if( !tmp ) return SQLITE_NOMEM;
-    q->aQueue = tmp;
-    q->qAlloc = (int)nNew;
-  }
+  rc = DOLTLITE_GROW_ARRAY(&q->aQueue, &q->qAlloc, q->qTail + 1, 16);
+  if( rc!=SQLITE_OK ) return rc;
   q->aQueue[q->qTail++] = *pHash;
   rc = prollyHashSetAdd(&q->queued, pHash);
   return rc;
@@ -396,6 +389,40 @@ static int pkRangeMatchesCursorUpper(
   return pkRangeMatchesUpper(pRange, prollyCursorIntKey(pCur));
 }
 
+static int pkRangeApplyBound(
+  int argc,
+  sqlite3_value **argv,
+  int *piArg,
+  DoltlitePkRange *pRange,
+  int isUpper,
+  int isStrict
+){
+  int eArg;
+  i64 v;
+  if( *piArg >= argc ) return 1;
+  eArg = doltliteExactInt64Arg(argv[(*piArg)++], &v);
+  if( eArg<0 ){
+    pRange->isEmpty = 1;
+    return 0;
+  }
+  if( eArg>0 ){
+    if( isUpper ){
+      if( !isStrict || !pRange->hasPkHi || v <= pRange->pkHi ){
+        pRange->pkHi = v;
+        pRange->hasPkHi = 1;
+        pRange->pkHiStrict = isStrict;
+      }
+    }else{
+      if( !isStrict || !pRange->hasPkLo || v >= pRange->pkLo ){
+        pRange->pkLo = v;
+        pRange->hasPkLo = 1;
+        pRange->pkLoStrict = isStrict;
+      }
+    }
+  }
+  return 1;
+}
+
 static void pkRangeFromArgs(
   int idxNum,
   int idxEq,
@@ -408,83 +435,15 @@ static void pkRangeFromArgs(
   DoltlitePkRange *pRange
 ){
   int iArg = 0;
-  int eArg;
-  i64 v;
   memset(pRange, 0, sizeof(*pRange));
 
   if( idxNum & idxEq ){
-    if( iArg < argc ){
-      eArg = doltliteExactInt64Arg(argv[iArg++], &v);
-      if( eArg<0 ){
-        pRange->isEmpty = 1;
-        return;
-      }
-      if( eArg>0 ){
-        pRange->pkLo = v;
-        pRange->hasPkLo = 1;
-      }
-    }
+    pkRangeApplyBound(argc, argv, &iArg, pRange, 0, 0);
   }else{
-    if( idxNum & idxGe ){
-      if( iArg < argc ){
-        eArg = doltliteExactInt64Arg(argv[iArg++], &v);
-        if( eArg<0 ){
-          pRange->isEmpty = 1;
-          return;
-        }
-        if( eArg>0 ){
-          pRange->pkLo = v;
-          pRange->hasPkLo = 1;
-          pRange->pkLoStrict = 0;
-        }
-      }
-    }
-    if( idxNum & idxGt ){
-      if( iArg < argc ){
-        eArg = doltliteExactInt64Arg(argv[iArg++], &v);
-        if( eArg<0 ){
-          pRange->isEmpty = 1;
-          return;
-        }
-        if( eArg>0 ){
-          if( !pRange->hasPkLo || v >= pRange->pkLo ){
-            pRange->pkLo = v;
-            pRange->hasPkLo = 1;
-            pRange->pkLoStrict = 1;
-          }
-        }
-      }
-    }
-    if( idxNum & idxLe ){
-      if( iArg < argc ){
-        eArg = doltliteExactInt64Arg(argv[iArg++], &v);
-        if( eArg<0 ){
-          pRange->isEmpty = 1;
-          return;
-        }
-        if( eArg>0 ){
-          pRange->pkHi = v;
-          pRange->hasPkHi = 1;
-          pRange->pkHiStrict = 0;
-        }
-      }
-    }
-    if( idxNum & idxLt ){
-      if( iArg < argc ){
-        eArg = doltliteExactInt64Arg(argv[iArg++], &v);
-        if( eArg<0 ){
-          pRange->isEmpty = 1;
-          return;
-        }
-        if( eArg>0 ){
-          if( !pRange->hasPkHi || v <= pRange->pkHi ){
-            pRange->pkHi = v;
-            pRange->hasPkHi = 1;
-            pRange->pkHiStrict = 1;
-          }
-        }
-      }
-    }
+    if( (idxNum & idxGe) && !pkRangeApplyBound(argc, argv, &iArg, pRange, 0, 0) ) return;
+    if( (idxNum & idxGt) && !pkRangeApplyBound(argc, argv, &iArg, pRange, 0, 1) ) return;
+    if( (idxNum & idxLe) && !pkRangeApplyBound(argc, argv, &iArg, pRange, 1, 0) ) return;
+    if( (idxNum & idxLt) && !pkRangeApplyBound(argc, argv, &iArg, pRange, 1, 1) ) return;
   }
 }
 
@@ -1076,7 +1035,7 @@ int doltlitePkCursorOpen(
   int idxAny
 ){
   int rootIntKey;
-  int rc, res;
+  int rc = SQLITE_OK, res;
   *pCurOpen = 0;
   pScan->pkSeekable = 0;
   pScan->pkBlobSeekable = 0;
@@ -1088,14 +1047,7 @@ int doltlitePkCursorOpen(
   if( !rootIntKey && bAllowBlobSeek && pScan->pPkBlob && pScan->nPkBlob>0
    && (pScan->idxNum & idxEq) ){
     rc = prollyCursorSeekBlob(pCur, pScan->pPkBlob, pScan->nPkBlob, &res);
-    if( rc!=SQLITE_OK ){
-      prollyCursorClose(pCur);
-      return rc;
-    }
-    if( res!=0 || !prollyCursorIsValid(pCur) ){
-      prollyCursorClose(pCur);
-      return SQLITE_OK;
-    }
+    if( rc!=SQLITE_OK || res!=0 || !prollyCursorIsValid(pCur) ) goto close_done;
     *pCurOpen = 1;
     pScan->pkBlobSeekable = 1;
     return SQLITE_OK;
@@ -1106,20 +1058,12 @@ int doltlitePkCursorOpen(
                   && (pScan->idxNum & idxAny) != 0;
 
   if( pScan->pkSeekable && pkRangeIsEmptyIntKey(&pScan->pkRange) ){
-    prollyCursorClose(pCur);
-    return SQLITE_OK;
+    goto close_done;
   }
 
   if( pScan->pkSeekable && (pScan->idxNum & idxEq) && pScan->pkRange.hasPkLo ){
     rc = prollyCursorSeekInt(pCur, pScan->pkRange.pkLo, &res);
-    if( rc!=SQLITE_OK ){
-      prollyCursorClose(pCur);
-      return rc;
-    }
-    if( res!=0 || !prollyCursorIsValid(pCur) ){
-      prollyCursorClose(pCur);
-      return SQLITE_OK;
-    }
+    if( rc!=SQLITE_OK || res!=0 || !prollyCursorIsValid(pCur) ) goto close_done;
     *pCurOpen = 1;
     return SQLITE_OK;
   }
@@ -1128,42 +1072,31 @@ int doltlitePkCursorOpen(
     i64 startKey = pScan->pkRange.pkLo;
     if( pScan->pkRange.pkLoStrict ) startKey++;
     rc = prollyCursorSeekInt(pCur, startKey, &res);
-    if( rc!=SQLITE_OK ){
-      prollyCursorClose(pCur);
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) goto close_done;
     if( res<0 ){
       rc = prollyCursorNext(pCur);
-      if( rc!=SQLITE_OK ){
-        prollyCursorClose(pCur);
-        return rc;
-      }
+      if( rc!=SQLITE_OK ) goto close_done;
     }
     if( !prollyCursorIsValid(pCur)
      || !pkRangeMatchesCursorUpper(&pScan->pkRange, pCur) ){
-      prollyCursorClose(pCur);
-      return SQLITE_OK;
+      goto close_done;
     }
     *pCurOpen = 1;
     return SQLITE_OK;
   }
 
   rc = prollyCursorFirst(pCur, &res);
-  if( rc!=SQLITE_OK ){
-    prollyCursorClose(pCur);
-    return rc;
-  }
-  if( res ){
-    prollyCursorClose(pCur);
-    return SQLITE_OK;
-  }
+  if( rc!=SQLITE_OK || res ) goto close_done;
   if( pScan->pkSeekable && pScan->pkRange.hasPkHi
    && !pkRangeMatchesCursorUpper(&pScan->pkRange, pCur) ){
-    prollyCursorClose(pCur);
-    return SQLITE_OK;
+    goto close_done;
   }
   *pCurOpen = 1;
   return SQLITE_OK;
+
+close_done:
+  prollyCursorClose(pCur);
+  return rc;
 }
 
 int doltlitePkCursorNext(
@@ -1355,6 +1288,139 @@ int doltliteVtabSetNotFoundError(
   pVtab->zErrMsg = sqlite3_vmprintf(zFmt, ap);
   va_end(ap);
   return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+}
+
+void doltliteCatalogViewClear(DoltliteCatalogView *p){
+  addNameIndexFree(&p->idx);
+  doltliteFreeCatalog(p->aCat, p->nCat);
+  sqlite3_free(p->aVtab);
+  freeSchemaEntries(p->aSchema, p->nSchema);
+  memset(p, 0, sizeof(*p));
+}
+
+int doltliteCatalogViewLoad(
+  sqlite3 *db,
+  const ProllyHash *pCatHash,
+  int flags,
+  DoltliteCatalogView *p
+){
+  int rc = SQLITE_OK;
+  memset(p, 0, sizeof(*p));
+  if( !pCatHash ) return SQLITE_OK;
+  if( flags & (DOLTLITE_CATVIEW_TABLES | DOLTLITE_CATVIEW_INDEX) ){
+    rc = doltliteLoadCatalog(db, pCatHash, &p->aCat, &p->nCat, 0);
+    if( rc!=SQLITE_OK ) goto fail;
+  }
+  if( flags & (DOLTLITE_CATVIEW_SCHEMA | DOLTLITE_CATVIEW_VTAB) ){
+    ChunkStore *cs = doltliteGetChunkStore(db);
+    ProllyCache *pCache = doltliteGetCache(db);
+    if( cs && pCache && !prollyHashIsEmpty(pCatHash) ){
+      rc = loadSchemaFromCatalog(db, cs, pCache, pCatHash,
+                                 &p->aSchema, &p->nSchema);
+      if( rc!=SQLITE_OK ) goto fail;
+    }
+  }
+  if( flags & DOLTLITE_CATVIEW_VTAB ){
+    rc = doltliteSchemaVtabView(p->aSchema, p->nSchema, &p->aVtab, &p->nVtab);
+    if( rc!=SQLITE_OK ) goto fail;
+  }
+  if( flags & DOLTLITE_CATVIEW_INDEX ){
+    rc = addNameIndexInit(&p->idx, p->aCat, p->nCat);
+    if( rc!=SQLITE_OK ) goto fail;
+  }
+  return SQLITE_OK;
+
+fail:
+  doltliteCatalogViewClear(p);
+  return rc;
+}
+
+int doltliteCatalogViewLoadPair(
+  sqlite3 *db,
+  const ProllyHash *pFromCat,
+  const ProllyHash *pToCat,
+  int flags,
+  DoltliteCatalogView *pFrom,
+  DoltliteCatalogView *pTo
+){
+  int rc;
+  memset(pFrom, 0, sizeof(*pFrom));
+  memset(pTo, 0, sizeof(*pTo));
+  rc = doltliteCatalogViewLoad(db, pFromCat, flags, pFrom);
+  if( rc==SQLITE_OK ){
+    rc = doltliteCatalogViewLoad(db, pToCat, flags, pTo);
+  }
+  if( rc!=SQLITE_OK ){
+    doltliteCatalogViewClear(pFrom);
+    doltliteCatalogViewClear(pTo);
+  }
+  return rc;
+}
+
+int doltliteVtabLoadTableRootOrEmpty(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db,
+  const ProllyHash *pCatHash,
+  const char *zTableName,
+  int loadFlags,
+  ProllyHash *pRoot,
+  u8 *pFlags,
+  ProllyHash *pSchemaHash,
+  int *pFound
+){
+  int rc;
+  if( pFound ) *pFound = 0;
+  if( loadFlags & DOLTLITE_LOAD_ROOT_WORKING ){
+    rc = doltliteGetWorkingTableState(db, zTableName, pRoot, pFlags, pSchemaHash);
+  }else if( !pCatHash || prollyHashIsEmpty(pCatHash) ){
+    memset(pRoot, 0, sizeof(*pRoot));
+    if( pFlags ) *pFlags = 0;
+    if( pSchemaHash ) memset(pSchemaHash, 0, sizeof(*pSchemaHash));
+    return SQLITE_OK;
+  }else if( loadFlags & DOLTLITE_LOAD_ROOT_EXACT ){
+    rc = doltliteLoadTableRootByNameExact(db, pCatHash, zTableName,
+                                          pRoot, pFlags, pSchemaHash);
+  }else{
+    rc = doltliteLoadTableRootByName(db, pCatHash, zTableName,
+                                     pRoot, pFlags, pSchemaHash);
+  }
+  if( rc==SQLITE_OK ){
+    if( pFound ) *pFound = 1;
+    return SQLITE_OK;
+  }
+  if( rc==SQLITE_NOTFOUND ){
+    return doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
+  }
+  return rc;
+}
+
+int doltliteCatalogMasterRoots(
+  struct TableEntry *aFrom, int nFrom,
+  struct TableEntry *aTo, int nTo,
+  const ProllyHash **ppOld, u8 *pOldFlags,
+  const ProllyHash **ppNew, u8 *pNewFlags
+){
+  static const ProllyHash empty;
+  struct TableEntry *pOld = doltliteFindTableByNumber(aFrom, nFrom, 1);
+  struct TableEntry *pNew = doltliteFindTableByNumber(aTo, nTo, 1);
+  if( ppOld ) *ppOld = pOld ? &pOld->root : &empty;
+  if( ppNew ) *ppNew = pNew ? &pNew->root : &empty;
+  if( pOldFlags ) *pOldFlags = pOld ? pOld->flags : (pNew ? pNew->flags : 0);
+  if( pNewFlags ) *pNewFlags = pNew ? pNew->flags : (pOld ? pOld->flags : 0);
+  return (pOld || pNew) ? 1 : 0;
+}
+
+int doltliteCountRootRows(sqlite3 *db, const ProllyHash *pRoot, i64 *pnRow){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *pCache = doltliteGetCache(db);
+  u64 n = 0;
+  int rc;
+  if( pnRow ) *pnRow = 0;
+  if( !cs || !pCache ) return SQLITE_ERROR;
+  if( !pRoot || prollyHashIsEmpty(pRoot) ) return SQLITE_OK;
+  rc = prollySubtreeCount(cs, pCache, pRoot, &n);
+  if( rc==SQLITE_OK && pnRow ) *pnRow = (i64)n;
+  return rc;
 }
 
 #endif

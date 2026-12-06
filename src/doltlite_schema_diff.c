@@ -1014,11 +1014,7 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   const char *zTableFilter = 0;
   DoltliteRefRangeOpts opts;
   DoltliteRefRange range;
-  ProllyHash fromCatHash, toCatHash;
-  SchemaEntry *aFrom = 0, *aTo = 0;
-  int nFrom = 0, nTo = 0;
-  struct TableEntry *aFromTables = 0, *aToTables = 0;
-  int nFromTables = 0, nToTables = 0;
+  DoltliteCatalogView fromView, toView;
   int rc;
   (void)idxStr;
 
@@ -1038,41 +1034,40 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   opts.flags = DOLTLITE_RANGE_F_TABLE_ARG | DOLTLITE_RANGE_F_MAP_CS_ERR;
   rc = doltliteResolveRefRange(db, &v->base, idxNum, argc, argv, &opts, &range);
   if( rc!=SQLITE_OK ) return rc;
-  fromCatHash = range.from.catHash;
-  toCatHash = range.to.catHash;
   zTableFilter = range.zTableFilter;
 
-  rc = doltliteLoadCatalog(db, &fromCatHash, &aFromTables, &nFromTables, 0);
-  if( rc!=SQLITE_OK ) goto sd_filter_done;
-  rc = doltliteLoadCatalog(db, &toCatHash, &aToTables, &nToTables, 0);
-  if( rc!=SQLITE_OK ) goto sd_filter_done;
-
+  memset(&fromView, 0, sizeof(fromView));
+  memset(&toView, 0, sizeof(toView));
   if( zTableFilter && !strchr(zTableFilter, '_') ){
-    rc = sdLoadFilteredSchemas(db, cs, pCache, &fromCatHash, &toCatHash,
-                               aFromTables, nFromTables, aToTables, nToTables,
-                               zTableFilter, &aFrom, &nFrom, &aTo, &nTo);
-  }else{
-    rc = loadSchemaFromCatalog(db, cs, pCache, &fromCatHash, &aFrom, &nFrom);
+    rc = doltliteCatalogViewLoadPair(db, &range.from.catHash, &range.to.catHash,
+                                     DOLTLITE_CATVIEW_TABLES,
+                                     &fromView, &toView);
     if( rc==SQLITE_OK ){
-      rc = loadSchemaFromCatalog(db, cs, pCache, &toCatHash, &aTo, &nTo);
+      rc = sdLoadFilteredSchemas(db, cs, pCache,
+                                 &range.from.catHash, &range.to.catHash,
+                                 fromView.aCat, fromView.nCat,
+                                 toView.aCat, toView.nCat, zTableFilter,
+                                 &fromView.aSchema, &fromView.nSchema,
+                                 &toView.aSchema, &toView.nSchema);
     }
+  }else{
+    rc = doltliteCatalogViewLoadPair(db, &range.from.catHash, &range.to.catHash,
+                                     DOLTLITE_CATVIEW_TABLES | DOLTLITE_CATVIEW_SCHEMA,
+                                     &fromView, &toView);
   }
   if( rc!=SQLITE_OK ) goto sd_filter_done;
 
-  rc = computeSchemaDiffFiltered(c, aFrom, nFrom, aTo, nTo,
-                                 aFromTables, nFromTables,
-                                 aToTables, nToTables,
-                                 zTableFilter);
-  if( rc!=SQLITE_OK ) goto sd_filter_done;
+  rc = computeSchemaDiffFiltered(c, fromView.aSchema, fromView.nSchema,
+                                 toView.aSchema, toView.nSchema,
+                                 fromView.aCat, fromView.nCat,
+                                 toView.aCat, toView.nCat, zTableFilter);
 
 sd_filter_done:
   if( rc!=SQLITE_OK && !v->base.zErrMsg ){
     rc = doltliteVtabMapChunkSourceError(&v->base, db, rc, rc);
   }
-  freeSchemaEntries(aFrom, nFrom);
-  freeSchemaEntries(aTo, nTo);
-  doltliteFreeCatalog(aFromTables, nFromTables);
-  doltliteFreeCatalog(aToTables, nToTables);
+  doltliteCatalogViewClear(&fromView);
+  doltliteCatalogViewClear(&toView);
   return rc;
 }
 
