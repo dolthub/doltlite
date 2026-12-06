@@ -125,7 +125,7 @@ int doltliteConfirmBranchWorkingCatalog(sqlite3 *db, const char *zBranch,
                                          const ProllyHash *pCatHash,
                                          const ProllyHash *pCommitHash);
 
-/* Row & index mutation helpers (prolly_btree_mutation.c) */
+/* Row & index mutation helpers (prolly_btree_row.c) */
 int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db);
 int doltliteMaterializeDefaultColumn(sqlite3*, const char*, const char*,
                                      const char*);
