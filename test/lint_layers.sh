@@ -36,6 +36,8 @@ require_file "prolly_btree_catalog_stage.c"     "prolly catalog staging must sta
 require_file "prolly_btree_cursor_count.c"      "prolly cursor count must stay split"
 require_file "prolly_btree_cursor_payload.c" "prolly cursor payload must stay split"
 require_file "prolly_btree_cursor_seek.c"    "prolly cursor seek must stay split"
+require_file "prolly_btree_savepoint.c"      "prolly savepoint/statement txn must stay split"
+require_file "prolly_btree_txn_coord.c"      "prolly txn coordination/presence/command txn must stay split"
 require_file "doltlite_branches.c"           "dolt_branches vtab must stay split"
 require_file "doltlite_checkout.c"           "doltlite checkout must stay split"
 require_file "chunk_store_io.c"              "chunk_store io must stay split"
@@ -95,7 +97,6 @@ for f in "$SRCDIR"/prolly_*.c; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
   case "$base" in
-    prolly_btree_txn.c)               check_line_cap "$f" 3200 "$base" ;;
     prolly_btree_mutation.c)          check_line_cap "$f" 2800 "$base" ;;
     prolly_btree_state.c)             check_line_cap "$f" 2400 "$base" ;;
     prolly_btree.c)                   check_line_cap "$f" 1750 "$base" ;;
@@ -104,7 +105,10 @@ for f in "$SRCDIR"/prolly_*.c; do
     prolly_btree_catalog.c)           check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_open.c)              check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_cursor.c)            check_line_cap "$f" 1250 "$base" ;;
+    prolly_btree_txn.c)               check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_cursor_payload.c)    check_line_cap "$f" 1200 "$base" ;;
+    prolly_btree_savepoint.c)         check_line_cap "$f" 1200 "$base" ;;
+    prolly_btree_txn_coord.c)         check_line_cap "$f" 1050 "$base" ;;
     prolly_btree_check.c)             check_line_cap "$f" 900  "$base" ;;
     prolly_btree_cursor_count.c)      check_line_cap "$f" 900  "$base" ;;
     prolly_btree_catalog_stage.c)     check_line_cap "$f" 600  "$base" ;;

@@ -551,6 +551,12 @@ static SQLITE_INLINE void tableEntryFreePending(struct TableEntry *pTE){
   }
 }
 
+static inline void resetCursorTransientState(BtCursor *pC){
+  pC->pMutMap = 0;
+  CLEAR_CACHED_PAYLOAD(pC);
+  clearMergeCursorState(pC);
+}
+
 /* Cursors alias the pending map of a TableEntry; a statement left open
 ** across a catalog swap would otherwise reach the freed entry. */
 static inline void btreeDetachCatalogCursors(Btree *p){
@@ -558,9 +564,7 @@ static inline void btreeDetachCatalogCursors(Btree *p){
   sqlite3BtreeClearSqlRowidCache(p, 0);
   for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
     if( pC->pBtree!=p ) continue;
-    pC->pMutMap = 0;
-    CLEAR_CACHED_PAYLOAD(pC);
-    clearMergeCursorState(pC);
+    resetCursorTransientState(pC);
   }
 }
 
@@ -675,6 +679,10 @@ extern const struct BtreeOps origBtreeVtOps;
 extern const struct BtCursorOps prollyCursorOps;
 extern const struct BtCursorOps origCursorVtOps;
 
+static inline int btreeIsProlly(Btree *p){
+  return p && p->pOps==&prollyBtreeOps && p->pBt;
+}
+
 typedef struct BtreeBranchState BtreeBranchState;
 struct BtreeBranchState {
   ProllyHash catalog;
@@ -731,8 +739,28 @@ int syncBtreeSavepoints(Btree*);
 int ensureStatementSavepointsCaptured(Btree*);
 int pushSavepoint(Btree*, int);
 void freeSavepointTables(struct SavepointTableState*);
+void btreeDiscardAllSavepoints(Btree*);
 int snapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap**, int*);
 void undoSnapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap*);
+void btreeTakeCatalogCache(Btree*, u8**, int, const ProllyHash*);
+int btreeBranchDeletedByPeer(Btree*, BtShared*);
+void btreeUnpinSnapshot(BtShared*);
+void btreeReleaseTxnGraphLock(BtShared*);
+void commitPhaseTwoReleaseGraph(Btree*, BtShared*);
+void faultBtreeCursor(BtCursor*, int, int, int);
+void detachBtreeCursors(Btree*, BtShared*, int, int, int);
+void dropCatalogAfterRestoreOom(Btree*, BtShared*, int);
+int commitPhaseTwoStageCatalog(Btree*, BtShared*, u8**, int*, ProllyHash*);
+int commitPhaseTwoPrepSchemaReload(Btree*, BtShared*, const u8*, int, Btree*);
+void commitPhaseTwoAdoptReloadedCatalog(Btree*, Btree*, int*);
+void commitPhaseTwoEndWriteTxn(Btree*);
+int commitPhaseTwoFailRestore(Btree*, BtShared*, int, u8**, Btree*, int*);
+int commitChunkStore(BtShared*, int);
+int restoreFromCommitted(Btree*);
+void rollbackResetSchema(Btree*, int);
+int persistRolledBackSessionState(Btree*, BtShared*, int);
+int btreeCommitJoinedWrite(Btree*, BtShared*);
+int btreeCommandRollback(Btree*, BtShared*, int);
 typedef struct SchemaCatalogRow SchemaCatalogRow;
 struct SchemaCatalogRow {
   i64 iRowid;

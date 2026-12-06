@@ -786,6 +786,8 @@ SRC += \
   $(TOP)/src/prolly_btree_orig.c \
   $(TOP)/src/prolly_btree_state.c \
   $(TOP)/src/prolly_btree_txn.c \
+  $(TOP)/src/prolly_btree_savepoint.c \
+  $(TOP)/src/prolly_btree_txn_coord.c \
   $(TOP)/src/prolly_btree_bridge.h \
   $(TOP)/src/prolly_btree_int.h \
   $(TOP)/src/pager_shim.c \
@@ -1544,6 +1546,12 @@ prolly_btree_state.o:	$(TOP)/src/prolly_btree_state.c $(TOP)/src/prolly_btree_in
 
 prolly_btree_txn.o:	$(TOP)/src/prolly_btree_txn.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_txn.c
+
+prolly_btree_savepoint.o:	$(TOP)/src/prolly_btree_savepoint.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_savepoint.c
+
+prolly_btree_txn_coord.o:	$(TOP)/src/prolly_btree_txn_coord.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_txn_coord.c
 
 doltlite_chunk_source.o:	$(TOP)/src/doltlite_chunk_source.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_chunk_source.c
