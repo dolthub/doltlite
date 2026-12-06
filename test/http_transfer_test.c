@@ -3,6 +3,7 @@
 #include "doltlite_creds.h"
 #include "doltlite_tls.h"
 #include "doltlite_net.h"
+#include "lib/c_test_sql.h"
 
 extern int doltliteHttpRemotePrepareAuthForTest(
   DoltliteRemote *pRemote,
@@ -20,11 +21,6 @@ extern int doltliteHttpRemotePrepareAuthForTest(
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <errno.h>
-
-static int failures;
-static void check(const char *name, int ok){
-  if( !ok ){ fprintf(stderr, "FAIL: %s\n", name); failures++; }
-}
 
 enum {
   SLOW_READ, STALL_READ, SLOW_UPLOAD, STALL_UPLOAD, STALE_UPLOAD, DROP_UPLOAD, DROP_ACK,
@@ -282,11 +278,11 @@ static void runCase(int mode, const char *name, DoltliteTlsServer *tls){
   TransferServer s;
   DoltliteRemote *r;
   char url[128];
-  int before = failures, rc = SQLITE_ERROR, n = 0;
+  int before = nFail, rc = SQLITE_ERROR, n = 0;
   unsigned char *data = 0, *out = 0;
   ProllyHash hash;
   check("start test server", start(&s, mode, tls, 0));
-  if( failures!=before ) return;
+  if( nFail!=before ) return;
   snprintf(url, sizeof(url), "%s://localhost:%d/repo.db", tls ? "https" : "http", s.port);
   r = doltliteHttpRemoteOpen(url);
   check("open HTTP remote", r!=0);
@@ -395,7 +391,7 @@ static void runCase(int mode, const char *name, DoltliteTlsServer *tls){
       free(data);
     }
   }
-  if( failures!=before ) fprintf(stderr, "%s: %s\n", name, r->xErrMsg(r) ? r->xErrMsg(r) : "no transport error");
+  if( nFail!=before ) fprintf(stderr, "%s: %s\n", name, r->xErrMsg(r) ? r->xErrMsg(r) : "no transport error");
   r->xClose(r);
   stop(&s);
   check("server protocol", s.bad==0);
@@ -419,7 +415,7 @@ static void runCase(int mode, const char *name, DoltliteTlsServer *tls){
   if( mode==REJECT_UPLOAD ) check("HTTP rejection is not replayed", s.uploads==1);
   if( mode==DROP_UPLOAD || mode==DROP_ACK ) check("upload retried once", s.uploads==2 && s.stored==1 && s.commits==1);
   free(s.body);
-  printf("%s %s: %s\n", tls ? "HTTPS" : "HTTP", name, failures==before ? "PASS" : "FAIL");
+  printf("%s %s: %s\n", tls ? "HTTPS" : "HTTP", name, nFail==before ? "PASS" : "FAIL");
 }
 
 static void testInterruptSocket(DoltliteTlsServer *tls, int upload){
@@ -428,13 +424,13 @@ static void testInterruptSocket(DoltliteTlsServer *tls, int upload){
   DoltliteRemote *r = 0;
   char url[128], sql[192];
   long long began;
-  int before = failures;
+  int before = nFail;
   int rc = SQLITE_ERROR;
   check("interrupt: open database", sqlite3_open(":memory:", &db)==SQLITE_OK);
-  if( failures!=before ){ sqlite3_close(db); return; }
+  if( nFail!=before ){ sqlite3_close(db); return; }
   check("interrupt: start server", start(&s, upload ? STALL_UPLOAD : STALL_READ,
                                          tls, db));
-  if( failures!=before ){ sqlite3_close(db); return; }
+  if( nFail!=before ){ sqlite3_close(db); return; }
   snprintf(url, sizeof(url), "%s://localhost:%d/repo.db", tls ? "HTTPS" : "HTTP", s.port);
   began = doltliteMonotonicMs();
   if( upload ){
@@ -467,7 +463,7 @@ static void testInterruptSocket(DoltliteTlsServer *tls, int upload){
         && sqlite3_exec(db, "CREATE TABLE reuse(id INTEGER PRIMARY KEY)", 0, 0, 0)==SQLITE_OK);
   sqlite3_close(db);
   printf("%s interrupt %s: %s\n", tls ? "HTTPS" : "HTTP",
-         upload ? "write" : "read", failures==before ? "PASS" : "FAIL");
+         upload ? "write" : "read", nFail==before ? "PASS" : "FAIL");
 }
 static void testHostHeaderFormat(void){
   static const struct {
@@ -491,7 +487,7 @@ static void testHostHeaderFormat(void){
     { "[::1]",       8080, 0, "[::1]:8080" },
   };
   int i;
-  int before = failures;
+  int before = nFail;
   for(i=0; i<(int)(sizeof(cases)/sizeof(cases[0])); i++){
     char *zGot = doltliteHttpFormatHostHeader(
         cases[i].zHost, cases[i].port, cases[i].useTls);
@@ -504,7 +500,7 @@ static void testHostHeaderFormat(void){
     check("format Host header", ok);
     sqlite3_free(zGot);
   }
-  printf("Host header formatting: %s\n", failures==before ? "PASS" : "FAIL");
+  printf("Host header formatting: %s\n", nFail==before ? "PASS" : "FAIL");
 }
 
 typedef struct Ipv6ProbeServer Ipv6ProbeServer;
@@ -559,7 +555,7 @@ static void testIpv6UrlParsing(void){
     "http://[2001:db8::1]:9000",
   };
   int i;
-  int before = failures;
+  int before = nFail;
   for(i=0; i<(int)(sizeof(validUrls)/sizeof(validUrls[0])); i++){
     DoltliteRemote *r = doltliteHttpRemoteOpen(validUrls[i]);
     if( !r ){
@@ -611,7 +607,7 @@ static void testIpv6UrlParsing(void){
     }
     if( s.fd>=0 ) close(s.fd);
   }
-  printf("IPv6 URL parsing: %s\n", failures==before ? "PASS" : "FAIL");
+  printf("IPv6 URL parsing: %s\n", nFail==before ? "PASS" : "FAIL");
 }
 
 static void testHttpResponseParser(void){
@@ -719,7 +715,7 @@ static void testHttpResponseParser(void){
       SQLITE_PROTOCOL },
   };
   int i;
-  int before = failures;
+  int before = nFail;
   for(i=0; i<(int)(sizeof(cases)/sizeof(cases[0])); i++){
     int rc = doltliteHttpParseResponseForTest(
         (const unsigned char*)cases[i].zRaw, (int)strlen(cases[i].zRaw), 0);
@@ -729,11 +725,11 @@ static void testHttpResponseParser(void){
     }
     check(cases[i].zName, rc==cases[i].expectedRc);
   }
-  printf("HTTP response parser (1xx/304/chunked): %s\n", failures==before ? "PASS" : "FAIL");
+  printf("HTTP response parser (1xx/304/chunked): %s\n", nFail==before ? "PASS" : "FAIL");
 }
 
 static void testTcpConnectBudget(void){
-  int before = failures;
+  int before = nFail;
   int srvFd;
   int closedFd;
   struct sockaddr_in srvAddr;
@@ -777,7 +773,7 @@ static void testTcpConnectBudget(void){
     closedFd = -1;
   }
 
-  if( srvFd>=0 && failures==before ){
+  if( srvFd>=0 && nFail==before ){
     struct addrinfo ai1;
     struct addrinfo ai2;
     int cliFd;
@@ -829,7 +825,7 @@ static void testTcpConnectBudget(void){
   }
   if( closedFd>=0 ) close(closedFd);
   if( srvFd>=0 ) close(srvFd);
-  printf("TCP connect dual-stack budget: %s\n", failures==before ? "PASS" : "FAIL");
+  printf("TCP connect dual-stack budget: %s\n", nFail==before ? "PASS" : "FAIL");
 }
 
 static void testUrlAuthNormalization(DoltliteTlsServer *tls){
@@ -881,17 +877,17 @@ static void testUrlAuthNormalization(DoltliteTlsServer *tls){
     "bad\"aud",
     "bad\\aud",
     "bad\naud",
-    "bad\x7f" "aud",
+    ("bad\x7f" "aud"),
   };
   int i;
-  int before = failures;
+  int before = nFail;
   const char *savedAud = getenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE");
   const char *savedCredsDir = getenv("DOLTLITE_CREDS_DIR");
   const char *savedCredsKid = getenv("DOLTLITE_CREDS_KID");
   char *savedAudCopy = savedAud ? strdup(savedAud) : 0;
   char *savedCredsDirCopy = savedCredsDir ? strdup(savedCredsDir) : 0;
   char *savedCredsKidCopy = savedCredsKid ? strdup(savedCredsKid) : 0;
-  char credsDirBuf[] = "/tmp/dl_http_norm_creds_XXXXXX";
+  char credsDirBuf[] = DOLTLITE_TEST_TMPDIR "/dl_http_norm_creds_XXXXXX";
   char *credsDir = mkdtemp(credsDirBuf);
   char *credKid = 0;
 
@@ -1035,7 +1031,7 @@ static void testUrlAuthNormalization(DoltliteTlsServer *tls){
     }
     rmdir(credsDir);
   }
-  printf("URL/host/auth normalization: %s\n", failures==before ? "PASS" : "FAIL");
+  printf("URL/host/auth normalization: %s\n", nFail==before ? "PASS" : "FAIL");
 }
 
 int main(int argc, char **argv){
@@ -1068,6 +1064,5 @@ int main(int argc, char **argv){
   testInterruptSocket(tls, 0);
   testInterruptSocket(tls, 1);
   if( tls ) doltliteTlsServerFree(tls);
-  printf("http_transfer_test: %d failures\n", failures);
-  return failures!=0;
+  return dlTestSummary();
 }

@@ -6,89 +6,7 @@
 #include "sqlite3.h"
 #include "chunk_store.h"
 #include "doltlite_commit.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static int execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "SQL rc=%d %s\n  %s\n", rc, zErr ? zErr : "", zSql);
-  }
-  sqlite3_free(zErr);
-  return rc;
-}
-
-static int openDb(const char *zPath, sqlite3 **ppDb){
-  int rc = sqlite3_open(zPath, ppDb);
-  if( rc==SQLITE_OK ) sqlite3_busy_timeout(*ppDb, 0);
-  return rc;
-}
-
-static int queryText(sqlite3 *db, const char *zSql, char *zOut, int nOut){
-  sqlite3_stmt *st = 0;
-  int rc;
-  zOut[0] = 0;
-  rc = sqlite3_prepare_v2(db, zSql, -1, &st, 0);
-  if( rc!=SQLITE_OK ){
-    sqlite3_snprintf(nOut, zOut, "prepare:%s", sqlite3_errmsg(db));
-    return rc;
-  }
-  rc = sqlite3_step(st);
-  if( rc==SQLITE_ROW ){
-    const unsigned char *z = sqlite3_column_text(st, 0);
-    sqlite3_snprintf(nOut, zOut, "%s", z ? (const char *)z : "");
-    rc = SQLITE_OK;
-  }else if( rc==SQLITE_DONE ){
-    sqlite3_snprintf(nOut, zOut, "(no row)");
-    rc = SQLITE_DONE;
-  }else{
-    sqlite3_snprintf(nOut, zOut, "step:%s", sqlite3_errmsg(db));
-  }
-  sqlite3_finalize(st);
-  return rc;
-}
-
-static int queryInt(sqlite3 *db, const char *zSql, int *pOut){
-  sqlite3_stmt *st = 0;
-  int rc = sqlite3_prepare_v2(db, zSql, -1, &st, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = sqlite3_step(st);
-  if( rc==SQLITE_ROW ){
-    *pOut = sqlite3_column_int(st, 0);
-    rc = SQLITE_OK;
-  }
-  sqlite3_finalize(st);
-  return rc;
-}
-
-static void rmDb(const char *zPath){
-  char zBuf[512];
-  const char *zSlash = strrchr(zPath, '/');
-  remove(zPath);
-  sqlite3_snprintf(sizeof(zBuf), zBuf, "%s-lock", zPath);
-  remove(zBuf);
-  sqlite3_snprintf(sizeof(zBuf), zBuf, "%s-wal", zPath);
-  remove(zBuf);
-  if( zSlash ){
-    sqlite3_snprintf(sizeof(zBuf), zBuf, "%.*s.%s-lock",
-                     (int)(zSlash - zPath + 1), zPath, zSlash + 1);
-  }else{
-    sqlite3_snprintf(sizeof(zBuf), zBuf, ".%s-lock", zPath);
-  }
-  remove(zBuf);
-}
+#include "lib/c_test_sql.h"
 
 static int touchFile(const char *zPath){
   FILE *f = fopen(zPath, "w");
@@ -147,8 +65,8 @@ static void test_fetch_download(int bAbort){
            DOLTLITE_TEST_TMPDIR "/fetch_dl_%s_pause_%d", zTag, (int)getpid());
   snprintf(zReady, sizeof(zReady), "%s.ready", zPause);
   snprintf(zFail, sizeof(zFail), "%s.fail", zPause);
-  rmDb(zRemote);
-  rmDb(zLocal);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zLocal);
   remove(zPause);
   remove(zReady);
   remove(zFail);
@@ -156,23 +74,23 @@ static void test_fetch_download(int bAbort){
   unsetenv("DOLTLITE_FETCH_FLUSH_BYTES");
 
   check(bAbort ? "abort: open remote" : "live: open remote",
-        openDb(zRemote, &dbRemote)==SQLITE_OK);
+        dlOpenDb(zRemote, &dbRemote, 0)==SQLITE_OK);
   check(bAbort ? "abort: seed" : "live: seed",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
           "INSERT INTO t VALUES(1,'base');"
           "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
 
   check(bAbort ? "abort: open local" : "live: open local",
-        openDb(zLocal, &dbLocal)==SQLITE_OK);
+        dlOpenDb(zLocal, &dbLocal, 0)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zSql), zSql,
                    "SELECT dolt_clone('file://%s');"
                    "CREATE TABLE app(x INTEGER);"
                    "INSERT INTO app VALUES(0);"
                    "SELECT dolt_commit('-Am','app');", zRemote);
-  check(bAbort ? "abort: clone" : "live: clone", execSql(dbLocal, zSql)==SQLITE_OK);
+  check(bAbort ? "abort: clone" : "live: clone", dlExecSql(dbLocal, zSql)==SQLITE_OK);
   check(bAbort ? "abort: remote moves" : "live: remote moves",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "INSERT INTO t VALUES(2,'more');"
           "SELECT dolt_commit('-Am','more');")==SQLITE_OK);
 
@@ -190,8 +108,8 @@ static void test_fetch_download(int bAbort){
     check(bAbort ? "abort: download paused" : "live: download paused",
           waitReady(zReady));
     check(bAbort ? "abort: open writer" : "live: open writer",
-          openDb(zLocal, &dbWrite)==SQLITE_OK);
-    rc = execSql(dbWrite, "INSERT INTO app VALUES(1);");
+          dlOpenDb(zLocal, &dbWrite, 0)==SQLITE_OK);
+    rc = dlExecSql(dbWrite, "INSERT INTO app VALUES(1);");
     check(bAbort ? "fetch_abort_write_during_download"
                  : "fetch_download_allows_local_write",
           rc==SQLITE_OK);
@@ -219,12 +137,12 @@ static void test_fetch_download(int bAbort){
   remove(zFail);
 
   check(bAbort ? "abort: reopen" : "live: reopen",
-        openDb(zLocal, &dbCheck)==SQLITE_OK);
+        dlOpenDb(zLocal, &dbCheck, 0)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbCheck, "SELECT count(*) FROM app WHERE x=1", &n);
+  rc = dlQueryInt(dbCheck, "SELECT count(*) FROM app WHERE x=1", &n);
   check(bAbort ? "abort: inserted row kept" : "live: inserted row kept",
         rc==SQLITE_OK && n==1);
-  rc = queryText(dbCheck,
+  rc = dlQueryText(dbCheck,
       "SELECT message FROM dolt_log('origin/main') LIMIT 1",
       zMsg, sizeof(zMsg));
   if( bAbort ){
@@ -237,7 +155,7 @@ static void test_fetch_download(int bAbort){
   if( rc!=SQLITE_OK || strcmp(zMsg, bAbort ? "base" : "more")!=0 ){
     fprintf(stderr, "  origin/main tip is '%s'\n", zMsg);
   }
-  rc = queryText(dbCheck,
+  rc = dlQueryText(dbCheck,
       "SELECT message FROM dolt_log('main') LIMIT 1",
       zMsg, sizeof(zMsg));
   check(bAbort ? "abort: local branch stays" : "live: local branch stays",
@@ -247,8 +165,8 @@ static void test_fetch_download(int bAbort){
   if( dbWrite ) sqlite3_close(dbWrite);
   if( dbLocal ) sqlite3_close(dbLocal);
   if( dbRemote ) sqlite3_close(dbRemote);
-  rmDb(zRemote);
-  rmDb(zLocal);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zLocal);
 }
 
 static int seedSingleChunkFromRemote(
@@ -302,18 +220,18 @@ static void test_fetch_inside_begin_masks_working_sets(void){
            DOLTLITE_TEST_TMPDIR "/fetch_begin_remote_%d.db", (int)getpid());
   snprintf(zLocal, sizeof(zLocal),
            DOLTLITE_TEST_TMPDIR "/fetch_begin_local_%d.db", (int)getpid());
-  rmDb(zRemote);
-  rmDb(zLocal);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zLocal);
   setenv("DOLTLITE_FETCH_FLUSH_BYTES", "1", 1);
 
-  check("6134: open remote", openDb(zRemote, &dbRemote)==SQLITE_OK);
+  check("6134: open remote", dlOpenDb(zRemote, &dbRemote, 0)==SQLITE_OK);
   check("6134: seed remote",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
           "INSERT INTO t VALUES(1,'base');"
           "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
 
-  check("6134: open local", openDb(zLocal, &dbLocal)==SQLITE_OK);
+  check("6134: open local", dlOpenDb(zLocal, &dbLocal, 0)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zSql), zSql,
                    "SELECT dolt_clone('file://%s');"
                    "SELECT dolt_checkout('-b','conflict_br');"
@@ -326,34 +244,34 @@ static void test_fetch_inside_begin_masks_working_sets(void){
                    "SELECT dolt_checkout('main');"
                    "UPDATE t SET v='ours' WHERE id=1;"
                    "SELECT dolt_commit('-am','ours');", zRemote);
-  check("6134: setup local branches", execSql(dbLocal, zSql)==SQLITE_OK);
+  check("6134: setup local branches", dlExecSql(dbLocal, zSql)==SQLITE_OK);
 
   /* Advance origin/main so fetch actually writes chunks and installs refs. */
   check("6134: advance remote 1",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "INSERT INTO t VALUES(10,'r1');"
           "SELECT dolt_commit('-am','r1');")==SQLITE_OK);
 
   /* Case A: conflicted dolt_merge inside BEGIN, followed by dolt_fetch. */
-  check("6134a: BEGIN", execSql(dbLocal, "BEGIN;")==SQLITE_OK);
+  check("6134a: BEGIN", dlExecSql(dbLocal, "BEGIN;")==SQLITE_OK);
   rc = sqlite3_exec(dbLocal, "SELECT dolt_merge('conflict_br');", 0, 0, &zErr);
   check("6134a: merge conflicts", rc!=SQLITE_OK);
   sqlite3_free(zErr);
   zErr = 0;
 
   check("6134a: fetch succeeds inside BEGIN",
-        execSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
+        dlExecSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
 
   /* Peer connection opened BEFORE ROLLBACK must see zero conflicts and the
   ** updated tracking ref. */
-  check("6134a: open peer", openDb(zLocal, &dbPeer)==SQLITE_OK);
+  check("6134a: open peer", dlOpenDb(zLocal, &dbPeer, 0)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM dolt_conflicts", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM dolt_conflicts", &n);
   check("6134a: peer sees 0 conflicts", rc==SQLITE_OK && n==0);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM dolt_status", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM dolt_status", &n);
   check("6134a: peer sees clean status", rc==SQLITE_OK && n==0);
-  rc = queryText(dbPeer,
+  rc = dlQueryText(dbPeer,
       "SELECT message FROM dolt_log('origin/main') LIMIT 1",
       zMsg, sizeof(zMsg));
   check("6134a: peer sees fetched tracking r1",
@@ -363,12 +281,12 @@ static void test_fetch_inside_begin_masks_working_sets(void){
 
   /* Same connection inside BEGIN still sees its conflicts until ROLLBACK. */
   n = -1;
-  rc = queryInt(dbLocal, "SELECT count(*) FROM dolt_conflicts", &n);
+  rc = dlQueryInt(dbLocal, "SELECT count(*) FROM dolt_conflicts", &n);
   check("6134a: txn still sees conflict", rc==SQLITE_OK && n>0);
 
   /* Also test dolt_pull inside BEGIN while conflicted. */
   check("6134a: advance remote 2",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "INSERT INTO t VALUES(11,'r2');"
           "SELECT dolt_commit('-am','r2');")==SQLITE_OK);
   rc = sqlite3_exec(dbLocal, "SELECT dolt_pull('origin','main');", 0, 0, &zErr);
@@ -376,94 +294,94 @@ static void test_fetch_inside_begin_masks_working_sets(void){
   sqlite3_free(zErr);
   zErr = 0;
 
-  check("6134a: open peer after pull", openDb(zLocal, &dbPeer)==SQLITE_OK);
+  check("6134a: open peer after pull", dlOpenDb(zLocal, &dbPeer, 0)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM dolt_conflicts", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM dolt_conflicts", &n);
   check("6134a: peer still sees 0 conflicts after pull", rc==SQLITE_OK && n==0);
   sqlite3_close(dbPeer);
   dbPeer = 0;
 
-  check("6134a: ROLLBACK", execSql(dbLocal, "ROLLBACK;")==SQLITE_OK);
-  check("6134a: open peer after rollback", openDb(zLocal, &dbPeer)==SQLITE_OK);
+  check("6134a: ROLLBACK", dlExecSql(dbLocal, "ROLLBACK;")==SQLITE_OK);
+  check("6134a: open peer after rollback", dlOpenDb(zLocal, &dbPeer, 0)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM dolt_conflicts", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM dolt_conflicts", &n);
   check("6134a: reopened sees 0 conflicts", rc==SQLITE_OK && n==0);
-  rc = queryText(dbPeer, "PRAGMA integrity_check", zVal, sizeof(zVal));
+  rc = dlQueryText(dbPeer, "PRAGMA integrity_check", zVal, sizeof(zVal));
   check("6134a: integrity ok", rc==SQLITE_OK && strcmp(zVal, "ok")==0);
   sqlite3_close(dbPeer);
   dbPeer = 0;
 
   /* Case B: dolt_merge('--no-commit') inside BEGIN + dolt_fetch + ROLLBACK. */
   check("6134b: advance remote 3",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "INSERT INTO t VALUES(12,'r3');"
           "SELECT dolt_commit('-am','r3');")==SQLITE_OK);
   check("6134b: BEGIN + no-commit merge",
-        execSql(dbLocal,
+        dlExecSql(dbLocal,
           "BEGIN;"
           "SELECT dolt_merge('--no-commit','clean_br');")==SQLITE_OK);
   check("6134b: fetch inside BEGIN",
-        execSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
+        dlExecSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
 
-  check("6134b: open peer", openDb(zLocal, &dbPeer)==SQLITE_OK);
+  check("6134b: open peer", dlOpenDb(zLocal, &dbPeer, 0)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM t WHERE id=2", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM t WHERE id=2", &n);
   check("6134b: peer does not see uncommitted merge row", rc==SQLITE_OK && n==0);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM dolt_status", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM dolt_status", &n);
   check("6134b: peer sees clean status", rc==SQLITE_OK && n==0);
-  rc = queryText(dbPeer,
+  rc = dlQueryText(dbPeer,
       "SELECT message FROM dolt_log('origin/main') LIMIT 1",
       zMsg, sizeof(zMsg));
   check("6134b: peer sees fetched r3", rc==SQLITE_OK && strcmp(zMsg, "r3")==0);
   sqlite3_close(dbPeer);
   dbPeer = 0;
 
-  check("6134b: ROLLBACK", execSql(dbLocal, "ROLLBACK;")==SQLITE_OK);
+  check("6134b: ROLLBACK", dlExecSql(dbLocal, "ROLLBACK;")==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbLocal, "SELECT count(*) FROM t WHERE id=2", &n);
+  rc = dlQueryInt(dbLocal, "SELECT count(*) FROM t WHERE id=2", &n);
   check("6134b: rollback drops uncommitted merge row", rc==SQLITE_OK && n==0);
 
   /* Case C: fast-forward dolt_merge('--squash') inside BEGIN + two fetches + COMMIT. */
   check("6134c: create ff branch",
-        execSql(dbLocal,
+        dlExecSql(dbLocal,
           "SELECT dolt_checkout('-b','ff_br');"
           "INSERT INTO t VALUES(3,'from_ff');"
           "SELECT dolt_commit('-am','ff');"
           "SELECT dolt_checkout('main');")==SQLITE_OK);
   check("6134c: advance remote 4",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "INSERT INTO t VALUES(13,'r4');"
           "SELECT dolt_commit('-am','r4');")==SQLITE_OK);
   check("6134c: BEGIN + ff squash + fetch 1",
-        execSql(dbLocal,
+        dlExecSql(dbLocal,
           "BEGIN;"
           "SELECT dolt_merge('--squash','ff_br');"
           "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
-  check("6134c: open peer before commit", openDb(zLocal, &dbPeer)==SQLITE_OK);
+  check("6134c: open peer before commit", dlOpenDb(zLocal, &dbPeer, 0)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM t WHERE id=3", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM t WHERE id=3", &n);
   check("6134c: peer does not see uncommitted ff squash row", rc==SQLITE_OK && n==0);
   sqlite3_close(dbPeer);
   dbPeer = 0;
 
   check("6134c: advance remote 5",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "INSERT INTO t VALUES(14,'r5');"
           "SELECT dolt_commit('-am','r5');")==SQLITE_OK);
   check("6134c: fetch 2 inside same BEGIN",
-        execSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
-  check("6134c: COMMIT", execSql(dbLocal, "COMMIT;")==SQLITE_OK);
+        dlExecSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
+  check("6134c: COMMIT", dlExecSql(dbLocal, "COMMIT;")==SQLITE_OK);
 
-  check("6134c: open peer after commit", openDb(zLocal, &dbPeer)==SQLITE_OK);
+  check("6134c: open peer after commit", dlOpenDb(zLocal, &dbPeer, 0)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbPeer, "SELECT count(*) FROM t WHERE id=3", &n);
+  rc = dlQueryInt(dbPeer, "SELECT count(*) FROM t WHERE id=3", &n);
   check("6134c: committed ff squash row visible", rc==SQLITE_OK && n==1);
-  rc = queryText(dbPeer,
+  rc = dlQueryText(dbPeer,
       "SELECT message FROM dolt_log('origin/main') LIMIT 1",
       zMsg, sizeof(zMsg));
   check("6134c: peer sees fetched r5", rc==SQLITE_OK && strcmp(zMsg, "r5")==0);
-  rc = queryText(dbPeer, "PRAGMA integrity_check", zVal, sizeof(zVal));
+  rc = dlQueryText(dbPeer, "PRAGMA integrity_check", zVal, sizeof(zVal));
   check("6134c: integrity ok", rc==SQLITE_OK && strcmp(zVal, "ok")==0);
   sqlite3_close(dbPeer);
   dbPeer = 0;
@@ -471,8 +389,8 @@ static void test_fetch_inside_begin_masks_working_sets(void){
   unsetenv("DOLTLITE_FETCH_FLUSH_BYTES");
   sqlite3_close(dbLocal);
   sqlite3_close(dbRemote);
-  rmDb(zRemote);
-  rmDb(zLocal);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zLocal);
 }
 
 /* #6143: Interrupted multi-batch dolt_fetch or multi-branch dolt_clone that
@@ -491,35 +409,35 @@ static void test_interrupted_multibatch_fetch_and_clone_resume(void){
            DOLTLITE_TEST_TMPDIR "/resume_local_%d.db", (int)getpid());
   snprintf(zClone, sizeof(zClone),
            DOLTLITE_TEST_TMPDIR "/resume_clone_%d.db", (int)getpid());
-  rmDb(zRemote);
-  rmDb(zLocal);
-  rmDb(zClone);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zLocal);
+  dlTestRemoveDb(zClone);
 
-  check("6143: open remote", openDb(zRemote, &dbRemote)==SQLITE_OK);
+  check("6143: open remote", dlOpenDb(zRemote, &dbRemote, 0)==SQLITE_OK);
   check("6143: seed remote base",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);"
           "INSERT INTO t VALUES(1, zeroblob(100));"
           "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
 
   /* Clone base into local. */
-  check("6143: open local", openDb(zLocal, &dbLocal)==SQLITE_OK);
+  check("6143: open local", dlOpenDb(zLocal, &dbLocal, 0)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zSql), zSql, "SELECT dolt_clone('file://%s');", zRemote);
-  check("6143: initial clone", execSql(dbLocal, zSql)==SQLITE_OK);
+  check("6143: initial clone", dlExecSql(dbLocal, zSql)==SQLITE_OK);
   sqlite3_close(dbLocal);
   dbLocal = 0;
 
   /* Add a multi-chunk commit on remote/main and a second branch remote/feat. */
   check("6143: remote big commit on main",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "WITH RECURSIVE c(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM c WHERE i<2500)"
           " INSERT INTO t SELECT i, randomblob(100) FROM c;"
           "SELECT dolt_commit('-am','big_main');")==SQLITE_OK);
-  rc = queryText(dbRemote, "SELECT dolt_hashof('main')",
+  rc = dlQueryText(dbRemote, "SELECT dolt_hashof('main')",
                  zHashMain, sizeof(zHashMain));
   check("6143: got main hash", rc==SQLITE_OK && strlen(zHashMain)==40);
   check("6143: remote feature branch",
-        execSql(dbRemote,
+        dlExecSql(dbRemote,
           "SELECT dolt_checkout('-b','feat');"
           "CREATE TABLE f(id INTEGER PRIMARY KEY, v BLOB);"
           "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<1500)"
@@ -533,13 +451,13 @@ static void test_interrupted_multibatch_fetch_and_clone_resume(void){
   ** into local.db without its catalog/leaf chunks or tracking ref update. */
   check("6143: seed partial root into local",
         seedSingleChunkFromRemote(zRemote, zLocal, zHashMain)==SQLITE_OK);
-  check("6143: reopen local", openDb(zLocal, &dbLocal)==SQLITE_OK);
+  check("6143: reopen local", dlOpenDb(zLocal, &dbLocal, 0)==SQLITE_OK);
   check("6143: retry fetch recovers",
-        execSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
+        dlExecSql(dbLocal, "SELECT dolt_fetch('origin','main');")==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbLocal, "SELECT count(*) FROM dolt_at_t('origin/main')", &n);
+  rc = dlQueryInt(dbLocal, "SELECT count(*) FROM dolt_at_t('origin/main')", &n);
   check("6143: fetched all 2500 rows", rc==SQLITE_OK && n==2500);
-  rc = queryText(dbLocal, "PRAGMA integrity_check", zVal, sizeof(zVal));
+  rc = dlQueryText(dbLocal, "PRAGMA integrity_check", zVal, sizeof(zVal));
   check("6143: fetch integrity ok", rc==SQLITE_OK && strcmp(zVal, "ok")==0);
   sqlite3_close(dbLocal);
   dbLocal = 0;
@@ -548,24 +466,24 @@ static void test_interrupted_multibatch_fetch_and_clone_resume(void){
   ** (leaving main's children AND all of feat absent) into an empty target. */
   check("6143: seed partial main root into clone target",
         seedSingleChunkFromRemote(zRemote, zClone, zHashMain)==SQLITE_OK);
-  check("6143: open clone target", openDb(zClone, &dbClone)==SQLITE_OK);
+  check("6143: open clone target", dlOpenDb(zClone, &dbClone, 0)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zSql), zSql, "SELECT dolt_clone('file://%s');", zRemote);
   check("6143: retry multi-branch clone recovers",
-        execSql(dbClone, zSql)==SQLITE_OK);
+        dlExecSql(dbClone, zSql)==SQLITE_OK);
   n = -1;
-  rc = queryInt(dbClone, "SELECT count(*) FROM t", &n);
+  rc = dlQueryInt(dbClone, "SELECT count(*) FROM t", &n);
   check("6143: cloned main has 2500 rows", rc==SQLITE_OK && n==2500);
   n = -1;
-  rc = queryInt(dbClone, "SELECT count(*) FROM dolt_at_f('origin/feat')", &n);
+  rc = dlQueryInt(dbClone, "SELECT count(*) FROM dolt_at_f('origin/feat')", &n);
   check("6143: cloned origin/feat has 1500 rows", rc==SQLITE_OK && n==1500);
-  rc = queryText(dbClone, "PRAGMA integrity_check", zVal, sizeof(zVal));
+  rc = dlQueryText(dbClone, "PRAGMA integrity_check", zVal, sizeof(zVal));
   check("6143: clone integrity ok", rc==SQLITE_OK && strcmp(zVal, "ok")==0);
   sqlite3_close(dbClone);
   dbClone = 0;
 
-  rmDb(zRemote);
-  rmDb(zLocal);
-  rmDb(zClone);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zLocal);
+  dlTestRemoveDb(zClone);
 }
 
 int main(void){
@@ -574,6 +492,5 @@ int main(void){
   test_fetch_download(1);
   test_fetch_inside_begin_masks_working_sets();
   test_interrupted_multibatch_fetch_and_clone_resume();
-  printf("fetch_download_lock_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
