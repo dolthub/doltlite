@@ -79,7 +79,17 @@ static inline int dlQueryText(
   return rc;
 }
 
+/* Keep out-of-line under GCC/Clang so -O1/-O2 -Werror=format-truncation does
+** not assume callers copying into smaller buffers can overflow from zBuf[4096].
+*/
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline, unused)) const char *dlQueryScalarText(
+  sqlite3 *db,
+  const char *zSql
+){
+#else
 static inline const char *dlQueryScalarText(sqlite3 *db, const char *zSql){
+#endif
   static char zBuf[4096];
   sqlite3_stmt *pStmt = 0;
   int rc;
