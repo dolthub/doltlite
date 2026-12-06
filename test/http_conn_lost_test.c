@@ -10,26 +10,7 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *zName, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", zName);
-  }
-}
-
-static int execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  sqlite3_free(zErr);
-  return rc;
-}
+#include "lib/c_test_sql.h"
 
 /* Read one request, then hang up. mode 0 closes cleanly (EOF). mode 1
 ** aborts the socket (read error). */
@@ -167,7 +148,7 @@ static void test_push_drop(int mode, const char *zName){
 
   snprintf(zPath, sizeof(zPath),
            DOLTLITE_TEST_TMPDIR "/http_lost_%s_%d.db", zName, (int)getpid());
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   check(zName, startDrop(&srv, mode, &port));
   if( port==0 ) return;
 
@@ -180,7 +161,7 @@ static void test_push_drop(int mode, const char *zName){
   }
   sqlite3_extended_result_codes(db, 1);
   snprintf(zCheck, sizeof(zCheck), "%s: seed", zName);
-  check(zCheck, execSql(db,
+  check(zCheck, dlExecSqlQuiet(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY);"
     "INSERT INTO t VALUES(1);"
     "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
@@ -205,7 +186,7 @@ static void test_push_drop(int mode, const char *zName){
   sqlite3_free(zErr);
   sqlite3_close(db);
   stopDrop(&srv);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void test_connect_failure(void){
@@ -216,12 +197,12 @@ static void test_connect_failure(void){
 
   snprintf(zPath, sizeof(zPath),
            DOLTLITE_TEST_TMPDIR "/http_lost_connect_%d.db", (int)getpid());
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   rc = sqlite3_open(zPath, &db);
   check("connect: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) return;
   sqlite3_extended_result_codes(db, 1);
-  check("connect: seed", execSql(db,
+  check("connect: seed", dlExecSqlQuiet(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY);"
     "INSERT INTO t VALUES(1);"
     "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
@@ -237,7 +218,7 @@ static void test_connect_failure(void){
         zErr && strstr(zErr, "could not connect to remote")!=0);
   sqlite3_free(zErr);
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -250,6 +231,5 @@ int main(void){
   test_push_drop(1, "reset");
   test_connect_failure();
 
-  printf("\n%d passed, %d failed\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

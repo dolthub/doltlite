@@ -7,58 +7,7 @@
 #include "chunk_store.h"
 #include "doltlite_remote.h"
 #include <pthread.h>
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static int exec(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  sqlite3_free(zErr);
-  return rc;
-}
-
-static int execErr(sqlite3 *db, const char *zSql, char **pzErr){
-  return sqlite3_exec(db, zSql, 0, 0, pzErr);
-}
-
-static int value(sqlite3 *db, const char *zSql){
-  sqlite3_stmt *st = 0;
-  int result = -1;
-  if( sqlite3_prepare_v2(db, zSql, -1, &st, 0)==SQLITE_OK
-   && sqlite3_step(st)==SQLITE_ROW ){
-    result = sqlite3_column_int(st, 0);
-  }
-  sqlite3_finalize(st);
-  return result;
-}
-
-static void rm(const char *zPath){
-  char zBuf[512];
-  const char *zSlash = strrchr(zPath, '/');
-  remove(zPath);
-  sqlite3_snprintf(sizeof(zBuf), zBuf, "%s-lock", zPath);
-  remove(zBuf);
-  sqlite3_snprintf(sizeof(zBuf), zBuf, "%s-wal", zPath);
-  remove(zBuf);
-  if( zSlash ){
-    sqlite3_snprintf(sizeof(zBuf), zBuf, "%.*s.%s-lock",
-                     (int)(zSlash - zPath + 1), zPath, zSlash+1);
-  }else{
-    sqlite3_snprintf(sizeof(zBuf), zBuf, ".%s-lock", zPath);
-  }
-  remove(zBuf);
-}
+#include "lib/c_test_sql.h"
 
 /* A peer holding the remote graph lock must not be reported as a ref race. */
 static int interruptOnBusy(void *pArg, int nBusy){
@@ -75,12 +24,12 @@ static void test_lock_busy_not_refs_changed(void){
 
   snprintf(zRemote, sizeof(zRemote), DOLTLITE_TEST_TMPDIR "/push_lock_remote_%d.db", (int)getpid());
   snprintf(zSrc, sizeof(zSrc), DOLTLITE_TEST_TMPDIR "/push_lock_src_%d.db", (int)getpid());
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 
   check("lock: open remote", sqlite3_open(zRemote, &dbRemote)==SQLITE_OK);
   check("lock: seed remote",
-        exec(dbRemote,
+        dlExecSqlQuiet(dbRemote,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
           "INSERT INTO t VALUES(1,'base');"
           "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
@@ -88,9 +37,9 @@ static void test_lock_busy_not_refs_changed(void){
   check("lock: open src", sqlite3_open(zSrc, &dbSrc)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zUrl), zUrl,
     "SELECT dolt_clone('file://%s');", zRemote);
-  check("lock: clone", exec(dbSrc, zUrl)==SQLITE_OK);
+  check("lock: clone", dlExecSqlQuiet(dbSrc, zUrl)==SQLITE_OK);
   check("lock: local commit",
-        exec(dbSrc,
+        dlExecSqlQuiet(dbSrc,
           "INSERT INTO t VALUES(2,'src');"
           "SELECT dolt_commit('-Am','src');")==SQLITE_OK);
 
@@ -103,7 +52,7 @@ static void test_lock_busy_not_refs_changed(void){
 
   sqlite3_snprintf(sizeof(zUrl), zUrl,
     "SELECT dolt_push('origin','main');");
-  rc = execErr(dbSrc, zUrl, &zErr);
+  rc = dlExecSqlErr(dbSrc, zUrl, &zErr);
   check("lock_busy_not_refs_changed", rc==SQLITE_BUSY);
   check("lock: message names the lock",
         zErr && strstr(zErr, "locked")!=0);
@@ -113,22 +62,22 @@ static void test_lock_busy_not_refs_changed(void){
 
   sqlite3_busy_handler(dbSrc, interruptOnBusy, dbSrc);
   check("interrupted file push releases the local write lock",
-        exec(dbSrc, "SELECT dolt_push('origin','main');")==SQLITE_INTERRUPT
+        dlExecSqlQuiet(dbSrc, "SELECT dolt_push('origin','main');")==SQLITE_INTERRUPT
         && sqlite3_get_autocommit(dbSrc)
         && doltliteGetChunkStore(dbSrc)->lockDepth==0);
   sqlite3_busy_handler(dbSrc, 0, 0);
   if( cs ) chunkStoreUnlock(cs);
   check("interrupted file push keeps the old remote tip",
-        value(dbRemote, "SELECT count(*) FROM t")==1);
+        dlQueryInt64(dbRemote, "SELECT count(*) FROM t", -1)==1);
   zErr = 0;
-  rc = execErr(dbSrc, "SELECT dolt_push('origin','main');", &zErr);
+  rc = dlExecSqlErr(dbSrc, "SELECT dolt_push('origin','main');", &zErr);
   check("lock: push succeeds after unlock", rc==SQLITE_OK);
   sqlite3_free(zErr);
 
   sqlite3_close(dbSrc);
   sqlite3_close(dbRemote);
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 }
 
 static void interruptBeforeInstall(void *pArg){
@@ -146,47 +95,47 @@ static void test_file_download_interrupt(void){
   snprintf(zRemote, sizeof(zRemote), DOLTLITE_TEST_TMPDIR "/interrupt_remote_%d.db", (int)getpid());
   snprintf(zSrc, sizeof(zSrc), DOLTLITE_TEST_TMPDIR "/interrupt_src_%d.db", (int)getpid());
   snprintf(zClone, sizeof(zClone), DOLTLITE_TEST_TMPDIR "/interrupt_clone_%d.db", (int)getpid());
-  rm(zRemote);
-  rm(zSrc);
-  rm(zClone);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
+  dlTestRemoveDb(zClone);
   check("interrupt: open remote", sqlite3_open(zRemote, &dbRemote)==SQLITE_OK);
-  check("interrupt: seed remote", exec(dbRemote,
+  check("interrupt: seed remote", dlExecSqlQuiet(dbRemote,
       "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);"
       "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
   sqlite3_snprintf(sizeof(zSql), zSql, "SELECT dolt_clone('file://%s');", zRemote);
   check("interrupt: open source", sqlite3_open(zSrc, &dbSrc)==SQLITE_OK);
-  check("interrupt: clone old tip", exec(dbSrc, zSql)==SQLITE_OK);
-  check("interrupt: advance remote", exec(dbRemote,
+  check("interrupt: clone old tip", dlExecSqlQuiet(dbSrc, zSql)==SQLITE_OK);
+  check("interrupt: advance remote", dlExecSqlQuiet(dbRemote,
       "INSERT INTO t VALUES(2); SELECT dolt_commit('-Am','peer');")==SQLITE_OK);
   for(i=0; i<2; i++){
     int rc;
     doltliteTestSetBeforeRefInstallHook(interruptBeforeInstall, dbSrc);
-    rc = exec(dbSrc, aSql[i]);
+    rc = dlExecSqlQuiet(dbSrc, aSql[i]);
     doltliteTestSetBeforeRefInstallHook(0, 0);
     check(i ? "file pull stops before installing refs"
             : "file fetch stops before installing refs", rc==SQLITE_INTERRUPT);
     check("interrupted download leaves tracking and working refs untouched",
           sqlite3_get_autocommit(dbSrc)
-          && value(dbSrc, "SELECT count(*) FROM t")==1
-          && value(dbSrc, "SELECT latest_commit_message='base' FROM "
-                          "dolt_remote_branches WHERE name='remotes/origin/main'")==1);
+          && dlQueryInt64(dbSrc, "SELECT count(*) FROM t", -1)==1
+          && dlQueryInt64(dbSrc, "SELECT latest_commit_message='base' FROM "
+                          "dolt_remote_branches WHERE name='remotes/origin/main'", -1)==1);
   }
   check("fetch and pull retry after interruption",
-        exec(dbSrc, aSql[0])==SQLITE_OK && exec(dbSrc, aSql[1])==SQLITE_OK
-        && value(dbSrc, "SELECT count(*) FROM t")==2);
+        dlExecSqlQuiet(dbSrc, aSql[0])==SQLITE_OK && dlExecSqlQuiet(dbSrc, aSql[1])==SQLITE_OK
+        && dlQueryInt64(dbSrc, "SELECT count(*) FROM t", -1)==2);
   check("interrupt: open clone target", sqlite3_open(zClone, &dbClone)==SQLITE_OK);
   doltliteTestSetBeforeRefInstallHook(interruptBeforeInstall, dbClone);
-  check("file clone stops before installing refs", exec(dbClone, zSql)==SQLITE_INTERRUPT);
+  check("file clone stops before installing refs", dlExecSqlQuiet(dbClone, zSql)==SQLITE_INTERRUPT);
   doltliteTestSetBeforeRefInstallHook(0, 0);
   check("interrupted clone leaves the target empty",
         sqlite3_get_autocommit(dbClone)
-        && value(dbClone, "SELECT count(*) FROM dolt_remotes")==0);
+        && dlQueryInt64(dbClone, "SELECT count(*) FROM dolt_remotes", -1)==0);
   check("file clone can retry on the same connection",
-        exec(dbClone, zSql)==SQLITE_OK && value(dbClone, "SELECT count(*) FROM t")==2);
+        dlExecSqlQuiet(dbClone, zSql)==SQLITE_OK && dlQueryInt64(dbClone, "SELECT count(*) FROM t", -1)==2);
   sqlite3_close(dbClone);
-  rm(zClone);
+  dlTestRemoveDb(zClone);
   check("resume: add a second remote root",
-        exec(dbRemote, "SELECT dolt_branch('other','HEAD~1');")==SQLITE_OK);
+        dlExecSqlQuiet(dbRemote, "SELECT dolt_branch('other','HEAD~1');")==SQLITE_OK);
   check("resume: open partial clone", sqlite3_open(zClone, &dbClone)==SQLITE_OK);
   {
     ChunkStore *src = doltliteGetChunkStore(dbRemote);
@@ -204,15 +153,15 @@ static void test_file_download_interrupt(void){
     sqlite3_free(data);
   }
   check("clone resumes with a partial root and a missing root",
-        exec(dbClone, zSql)==SQLITE_OK
-        && value(dbClone, "SELECT count(*) FROM dolt_remote_branches")==2
-        && value(dbClone, "SELECT count(*) FROM t")==2);
+        dlExecSqlQuiet(dbClone, zSql)==SQLITE_OK
+        && dlQueryInt64(dbClone, "SELECT count(*) FROM dolt_remote_branches", -1)==2
+        && dlQueryInt64(dbClone, "SELECT count(*) FROM t", -1)==2);
   sqlite3_close(dbClone);
   sqlite3_close(dbSrc);
   sqlite3_close(dbRemote);
-  rm(zClone);
-  rm(zSrc);
-  rm(zRemote);
+  dlTestRemoveDb(zClone);
+  dlTestRemoveDb(zSrc);
+  dlTestRemoveDb(zRemote);
 }
 
 /* Diverged tips are a fast-forward refusal, not lock contention. */
@@ -224,28 +173,28 @@ static void test_diverged_is_not_lock(void){
 
   snprintf(zRemote, sizeof(zRemote), DOLTLITE_TEST_TMPDIR "/push_nff_remote_%d.db", (int)getpid());
   snprintf(zSrc, sizeof(zSrc), DOLTLITE_TEST_TMPDIR "/push_nff_src_%d.db", (int)getpid());
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 
   check("nff: open remote", sqlite3_open(zRemote, &dbRemote)==SQLITE_OK);
   check("nff: seed remote",
-        exec(dbRemote,
+        dlExecSqlQuiet(dbRemote,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
           "INSERT INTO t VALUES(1,'base');"
           "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
   check("nff: open src", sqlite3_open(zSrc, &dbSrc)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zUrl), zUrl,
     "SELECT dolt_clone('file://%s');", zRemote);
-  check("nff: clone", exec(dbSrc, zUrl)==SQLITE_OK);
+  check("nff: clone", dlExecSqlQuiet(dbSrc, zUrl)==SQLITE_OK);
   check("nff: remote moves",
-        exec(dbRemote,
+        dlExecSqlQuiet(dbRemote,
           "INSERT INTO t VALUES(3,'remote');"
           "SELECT dolt_commit('-Am','remote');")==SQLITE_OK);
   check("nff: src moves",
-        exec(dbSrc,
+        dlExecSqlQuiet(dbSrc,
           "INSERT INTO t VALUES(2,'src');"
           "SELECT dolt_commit('-Am','src');")==SQLITE_OK);
-  rc = execErr(dbSrc, "SELECT dolt_push('origin','main');", &zErr);
+  rc = dlExecSqlErr(dbSrc, "SELECT dolt_push('origin','main');", &zErr);
   check("nff: push refused", rc!=SQLITE_OK);
   check("nff: not a lock message",
         !zErr || strstr(zErr, "locked")==0);
@@ -256,8 +205,8 @@ static void test_diverged_is_not_lock(void){
 
   sqlite3_close(dbSrc);
   sqlite3_close(dbRemote);
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 }
 
 static DoltliteRemote originalRemote;
@@ -274,13 +223,13 @@ static int movePeer(void){
                          "SELECT dolt_commit('-Am','peer');", 100+raceCount)
       : sqlite3_mprintf("SELECT dolt_branch('peer%d');", raceCount);
   if( !zSql ) return SQLITE_NOMEM;
-  rc = exec(racePeer, zSql);
+  rc = dlExecSqlQuiet(racePeer, zSql);
   sqlite3_free(zSql);
   if( rc==SQLITE_OK && raceSameBranch && raceTag ){
     if( chunkStoreFindTag(doltliteGetChunkStore(racePeer), "release", 0)==SQLITE_OK ){
-      rc = exec(racePeer, "SELECT dolt_tag('-d','release');");
+      rc = dlExecSqlQuiet(racePeer, "SELECT dolt_tag('-d','release');");
     }
-    if( rc==SQLITE_OK ) rc = exec(racePeer, "SELECT dolt_tag('release');");
+    if( rc==SQLITE_OK ) rc = dlExecSqlQuiet(racePeer, "SELECT dolt_tag('release');");
   }
   return rc;
 }
@@ -324,36 +273,36 @@ static void test_push_ref_race(int stage, int sameBranch, int noOp,
   int rc;
   snprintf(zRemote, sizeof(zRemote), DOLTLITE_TEST_TMPDIR "/push_race_remote_%d.db", (int)getpid());
   snprintf(zSrc, sizeof(zSrc), DOLTLITE_TEST_TMPDIR "/push_race_src_%d.db", (int)getpid());
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
   check("race: open peer", sqlite3_open(zRemote, &racePeer)==SQLITE_OK);
-  check("race: seed peer", exec(racePeer,
+  check("race: seed peer", dlExecSqlQuiet(racePeer,
     "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
     "INSERT INTO t VALUES(1,'base');"
     "SELECT dolt_commit('-Am','base');") == SQLITE_OK);
   if( tagging>1 ){
-    check("tag race: seed remote tag", exec(racePeer,
+    check("tag race: seed remote tag", dlExecSqlQuiet(racePeer,
       "SELECT dolt_tag('release');")==SQLITE_OK);
   }
   if( deleting ){
-    check("race: retain default branch", exec(racePeer,
+    check("race: retain default branch", dlExecSqlQuiet(racePeer,
       "SELECT dolt_branch('keep'); SELECT dolt_default_branch('keep');")==SQLITE_OK);
   }
   check("race: open src", sqlite3_open(zSrc, &dbSrc)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zSql), zSql, "SELECT dolt_clone('file://%s');", zRemote);
-  check("race: clone", exec(dbSrc, zSql)==SQLITE_OK);
-  check("race: checkout main", exec(dbSrc, "SELECT dolt_checkout('main');")==SQLITE_OK);
+  check("race: clone", dlExecSqlQuiet(dbSrc, zSql)==SQLITE_OK);
+  check("race: checkout main", dlExecSqlQuiet(dbSrc, "SELECT dolt_checkout('main');")==SQLITE_OK);
   if( !noOp ){
-    check("race: commit local", exec(dbSrc,
+    check("race: commit local", dlExecSqlQuiet(dbSrc,
       "INSERT INTO t VALUES(2,'local');"
       "SELECT dolt_commit('-Am','local');") == SQLITE_OK);
   }
   if( tagging ){
     if( tagging>1 ){
-      check("tag race: replace local tag", exec(dbSrc,
+      check("tag race: replace local tag", dlExecSqlQuiet(dbSrc,
         "SELECT dolt_tag('-d','release');")==SQLITE_OK);
     }
-    check("tag race: local tag", exec(dbSrc,
+    check("tag race: local tag", dlExecSqlQuiet(dbSrc,
       "SELECT dolt_tag('release');")==SQLITE_OK);
   }
   local = doltliteGetChunkStore(dbSrc);
@@ -411,8 +360,8 @@ static void test_push_ref_race(int stage, int sameBranch, int noOp,
   sqlite3_close(dbSrc);
   sqlite3_close(racePeer);
   racePeer = 0;
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 }
 
 /* A lock held by a peer is a wait, not a failure: the push must honour this
@@ -441,12 +390,12 @@ static void test_push_waits_for_busy_timeout(void){
 
   snprintf(zRemote, sizeof(zRemote), DOLTLITE_TEST_TMPDIR "/push_wait_remote_%d.db", (int)getpid());
   snprintf(zSrc, sizeof(zSrc), DOLTLITE_TEST_TMPDIR "/push_wait_src_%d.db", (int)getpid());
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 
   check("wait: open remote", sqlite3_open(zRemote, &dbRemote)==SQLITE_OK);
   check("wait: seed remote",
-        exec(dbRemote,
+        dlExecSqlQuiet(dbRemote,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
           "INSERT INTO t VALUES(1,'base');"
           "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
@@ -454,9 +403,9 @@ static void test_push_waits_for_busy_timeout(void){
   check("wait: open src", sqlite3_open(zSrc, &dbSrc)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zUrl), zUrl,
     "SELECT dolt_clone('file://%s');", zRemote);
-  check("wait: clone", exec(dbSrc, zUrl)==SQLITE_OK);
+  check("wait: clone", dlExecSqlQuiet(dbSrc, zUrl)==SQLITE_OK);
   check("wait: local commit",
-        exec(dbSrc,
+        dlExecSqlQuiet(dbSrc,
           "INSERT INTO t VALUES(2,'src');"
           "SELECT dolt_commit('-Am','src');")==SQLITE_OK);
 
@@ -474,7 +423,7 @@ static void test_push_waits_for_busy_timeout(void){
   check("wait: start holder", pthread_create(&tid, 0, holdGraphLock, &holder)==0);
 
   sqlite3_busy_timeout(dbSrc, 20000);
-  rc = execErr(dbSrc, "SELECT dolt_push('origin','main');", &zErr);
+  rc = dlExecSqlErr(dbSrc, "SELECT dolt_push('origin','main');", &zErr);
   check("wait: push waits out the peer instead of failing", rc==SQLITE_OK);
   if( rc!=SQLITE_OK && zErr ) printf("  got: %s\n", zErr);
   sqlite3_free(zErr);
@@ -482,8 +431,8 @@ static void test_push_waits_for_busy_timeout(void){
 
   sqlite3_close(dbSrc);
   sqlite3_close(dbRemote);
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 }
 
 /* The same holds for the local store: fetch and pull install refs under
@@ -497,19 +446,19 @@ static void test_fetch_pull_wait_for_local_busy_timeout(void){
 
   snprintf(zRemote, sizeof(zRemote), DOLTLITE_TEST_TMPDIR "/fetch_wait_remote_%d.db", (int)getpid());
   snprintf(zSrc, sizeof(zSrc), DOLTLITE_TEST_TMPDIR "/fetch_wait_src_%d.db", (int)getpid());
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 
   check("local wait: open remote", sqlite3_open(zRemote, &dbRemote)==SQLITE_OK);
   check("local wait: seed remote",
-        exec(dbRemote,
+        dlExecSqlQuiet(dbRemote,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
           "INSERT INTO t VALUES(1,'base');"
           "SELECT dolt_commit('-Am','base');")==SQLITE_OK);
   check("local wait: open src", sqlite3_open(zSrc, &dbSrc)==SQLITE_OK);
   sqlite3_snprintf(sizeof(zUrl), zUrl,
     "SELECT dolt_clone('file://%s');", zRemote);
-  check("local wait: clone", exec(dbSrc, zUrl)==SQLITE_OK);
+  check("local wait: clone", dlExecSqlQuiet(dbSrc, zUrl)==SQLITE_OK);
   check("local wait: open peer", sqlite3_open(zSrc, &dbPeer)==SQLITE_OK);
   sqlite3_busy_timeout(dbSrc, 20000);
 
@@ -522,14 +471,14 @@ static void test_fetch_pull_wait_for_local_busy_timeout(void){
     sqlite3_snprintf(sizeof(zUrl), zUrl,
       "INSERT INTO t VALUES(%d,'remote'); SELECT dolt_commit('-am','r%d');",
       10+i, i);
-    check("local wait: remote commit", exec(dbRemote, zUrl)==SQLITE_OK);
+    check("local wait: remote commit", dlExecSqlQuiet(dbRemote, zUrl)==SQLITE_OK);
     holder.cs = doltliteGetChunkStore(dbPeer);
     holder.holdMs = 1500;
     check("local wait: acquire local graph lock",
           chunkStoreLockAndRefresh(holder.cs)==SQLITE_OK);
     check("local wait: start holder",
           pthread_create(&tid, 0, holdGraphLock, &holder)==0);
-    rc = execErr(dbSrc, aOp[i], &zErr);
+    rc = dlExecSqlErr(dbSrc, aOp[i], &zErr);
     sqlite3_snprintf(sizeof(zName), zName, "local wait: %s waits out the peer",
                      i ? "pull" : "fetch");
     check(zName, rc==SQLITE_OK);
@@ -537,23 +486,14 @@ static void test_fetch_pull_wait_for_local_busy_timeout(void){
     sqlite3_free(zErr);
     pthread_join(tid, 0);
   }
-  {
-    sqlite3_stmt *pStmt = 0;
-    int n = -1;
-    if( sqlite3_prepare_v2(dbSrc, "SELECT count(*) FROM t WHERE id IN (10,11)",
-                           -1, &pStmt, 0)==SQLITE_OK
-     && sqlite3_step(pStmt)==SQLITE_ROW ){
-      n = sqlite3_column_int(pStmt, 0);
-    }
-    sqlite3_finalize(pStmt);
-    check("local wait: pull landed both remote commits", n==2);
-  }
+  check("local wait: pull landed both remote commits",
+        dlQueryInt64(dbSrc, "SELECT count(*) FROM t WHERE id IN (10,11)", -1)==2);
 
   sqlite3_close(dbPeer);
   sqlite3_close(dbSrc);
   sqlite3_close(dbRemote);
-  rm(zRemote);
-  rm(zSrc);
+  dlTestRemoveDb(zRemote);
+  dlTestRemoveDb(zSrc);
 }
 
 int main(void){
@@ -585,6 +525,5 @@ int main(void){
   test_push_ref_race(2, 1, 0, 0, 1, 0, 1);
   test_push_ref_race(2, 1, 0, 0, 1, 0, 2);
   test_push_ref_race(2, 0, 0, 0, 100, 0, 1);
-  printf("remote_push_lock_busy_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
