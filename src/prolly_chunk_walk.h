@@ -17,7 +17,9 @@ typedef enum {
   CHUNK_OVERFLOW_DATA,
   CHUNK_OVERFLOW_INDEX,
   CHUNK_REFS_SEGMENT,
-  CHUNK_REFS_INDEX
+  CHUNK_CATALOG_HEADER,
+  CHUNK_CATALOG_SEGMENT,
+  CHUNK_SEGMENT_INDEX
 } DoltliteChunkType;
 
 typedef int (*DoltliteChildCb)(void *ctx, const ProllyHash *pHash);

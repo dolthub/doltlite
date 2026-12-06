@@ -1379,7 +1379,7 @@ int doltliteBtreeSerialize(
     ProllyHash liveCat;
     ProllyHash headCommit;
     const ProllyHash *pCommit = 0;
-    rc = chunkStorePut(&dest, pLiveCatData, nLiveCatData, &liveCat);
+    rc = chunkStorePutCatalog(&dest, pLiveCatData, nLiveCatData, &liveCat);
     if( rc==SQLITE_OK ){
       if( chunkStoreFindBranch(&dest, zBranch, &headCommit)==SQLITE_OK ){
         pCommit = &headCommit;

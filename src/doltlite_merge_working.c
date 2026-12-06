@@ -14,7 +14,7 @@ static int mergeStoreCatalog(
   int rc = doltliteSerializeCatalogEntriesForeignDomain(
       db, aCatalog, nCatalog, aSchema, nSchema, &pData, &nData);
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(doltliteGetChunkStore(db), pData, nData, pHash);
+    rc = chunkStorePutCatalog(doltliteGetChunkStore(db), pData, nData, pHash);
   }
   sqlite3_free(pData);
   return rc;

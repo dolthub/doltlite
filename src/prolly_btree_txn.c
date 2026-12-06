@@ -515,7 +515,7 @@ int commitPhaseTwoStageCatalog(
   rc = serializeCatalogForCommit(p, ppCatData, pnCatData);
   pBt->inCatalogSerialize = 0;
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
+    rc = chunkStorePutCatalog(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
   }
   if( rc!=SQLITE_OK ) return rc;
 
@@ -886,7 +886,7 @@ int restoreFromCommitted(Btree *p){
       }
     }
     if( rc==SQLITE_NOTFOUND ){
-      rc = chunkStoreGet(p->pBt->pStore, &p->committedCatalogHash,
+      rc = chunkStoreGetCatalog(p->pBt->pStore, &p->committedCatalogHash,
                          &catData, &nCatData);
       if( rc!=SQLITE_OK ) return rc;
       rc = deserializeCatalog(p, catData, nCatData);
@@ -949,7 +949,11 @@ static int stageRolledBackSessionState(
     rc = serializeCatalog(p, &catData, &nCatData);
     pBt->inCatalogSerialize = 0;
     if( rc!=SQLITE_OK ) return rc;
-    prollyHashCompute(catData, nCatData, &catHash);
+    rc = chunkStoreCatalogAddress(catData, nCatData, &catHash);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(catData);
+      return rc;
+    }
   }
   btreeSessionWorkingSetState(p, &catHash, &p->headCommit, &ws);
   rc = btreeFillWorkingSetState(wsBuf, &ws);
@@ -965,7 +969,7 @@ static int stageRolledBackSessionState(
     return SQLITE_OK;
   }
   if( catData ){
-    rc = chunkStorePut(pBt->pStore, catData, nCatData, &catHash);
+    rc = chunkStorePutCatalog(pBt->pStore, catData, nCatData, &catHash);
     ws.catalog = catHash;
   }
   sqlite3_free(catData);

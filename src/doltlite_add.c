@@ -227,7 +227,7 @@ int doltliteWriteCatalogEntries(
           pMetaSource, &buf, &nBuf)
       : doltliteSerializeCatalogEntries(db, aEntries, nEntries, &buf, &nBuf);
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(cs, buf, nBuf, &newHash);
+    rc = chunkStorePutCatalog(cs, buf, nBuf, &newHash);
   }
   sqlite3_free(buf);
   if( rc==SQLITE_OK ){

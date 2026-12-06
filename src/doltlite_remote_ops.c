@@ -232,7 +232,7 @@ static int scopedCatalogIsEmpty(
 
   *pEmpty = 1;
   if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  rc = chunkStoreGet(pStore, pHash, &pData, &nData);
+  rc = chunkStoreGetCatalog(pStore, pHash, &pData, &nData);
   if( rc!=SQLITE_OK ) return rc;
   if( !catalogParseHeaderEx(pData, nData, &version, &nTables, &pEntries) ){
     sqlite3_free(pData);

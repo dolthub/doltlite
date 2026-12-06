@@ -165,7 +165,7 @@ int doltliteVcScanSwapCheck(sqlite3 *db, const ProllyHash *catHash){
   if( i>=pVdbe->nCursor ) return SQLITE_OK;
   rc = doltliteFlushAndSerializeBtreeCatalog(pBtree, &catData, &nCatData);
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(pBtree->pBt->pStore, catData, nCatData, &live);
+    rc = chunkStorePutCatalog(pBtree->pBt->pStore, catData, nCatData, &live);
   }
   sqlite3_free(catData);
   if( rc!=SQLITE_OK ) return rc;
@@ -265,7 +265,7 @@ int doltliteCatalogReadMeta(sqlite3 *db, const ProllyHash *hash,
   int n, format, count, rc;
   *userVersion = *applicationId = 0;
   if( prollyHashIsEmpty(hash) ) return SQLITE_OK;
-  rc = chunkStoreGet(doltliteGetChunkStore(db),hash,&data,&n);
+  rc = chunkStoreGetCatalog(doltliteGetChunkStore(db),hash,&data,&n);
   if( rc!=SQLITE_OK ) return rc;
   if( !catalogParseHeaderEx(data,n,&format,&count,&entries) ) rc = SQLITE_CORRUPT;
   else if( format>=CATALOG_FORMAT_V5 ){
@@ -570,7 +570,7 @@ int doltliteLoadCatalogFromStore(ChunkStore *cs, const ProllyHash *catHash,
     return SQLITE_OK;
   }
 
-  rc = chunkStoreGet(cs, catHash, &data, &nData);
+  rc = chunkStoreGetCatalog(cs, catHash, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
 
   memset(&temp, 0, sizeof(temp));
@@ -624,7 +624,7 @@ static int catalogLoadTableRoot(
     return SQLITE_NOTFOUND;
   }
 
-  rc = chunkStoreGet(cs, pCatHash, &data, &nData);
+  rc = chunkStoreGetCatalog(cs, pCatHash, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
   if( !catalogParseHeaderEx(data, nData, &iFormat, &nTables, &q) ){
     sqlite3_free(data);
@@ -791,7 +791,7 @@ int doltliteMaterializeEmptyCatalog(sqlite3 *db, ProllyHash *pCatHash){
   master.flags = PROLLY_NODE_INTKEY;
   rc = doltliteSerializeCatalogEntries(db, &master, 1, &pData, &nData);
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(doltliteGetChunkStore(db), pData, nData, pCatHash);
+    rc = chunkStorePutCatalog(doltliteGetChunkStore(db), pData, nData, pCatHash);
   }
   sqlite3_free(pData);
   return rc;
@@ -817,7 +817,7 @@ int doltliteSwitchCatalog(sqlite3 *db, const ProllyHash *catHash){
   if( rc==SQLITE_DONE ) return SQLITE_OK;
   if( rc!=SQLITE_OK ) return rc;
 
-  rc = chunkStoreGet(cs, catHash, &data, &nData);
+  rc = chunkStoreGetCatalog(cs, catHash, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
 
   invalidateCursorsFinished(db, pBt);
@@ -898,7 +898,7 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
 
   rc = serializeCatalog(pBtree, &oldCatData, &nOldCatData);
   if( rc!=SQLITE_OK ) return rc;
-  rc = chunkStoreGet(cs, catHash, &data, &nData);
+  rc = chunkStoreGetCatalog(cs, catHash, &data, &nData);
   if( rc!=SQLITE_OK ){
     sqlite3_free(oldCatData);
     return rc;

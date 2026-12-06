@@ -761,7 +761,7 @@ int rebaseStripPlanFromCatalog(
     rc = doltliteSerializeCatalogEntries(db, aStaged, nStaged, &buf, &nBuf);
   }
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(cs, buf, nBuf, pCat);
+    rc = chunkStorePutCatalog(cs, buf, nBuf, pCat);
   }
   sqlite3_free(buf);
   doltliteFreeCatalog(aWorking, nWorking);

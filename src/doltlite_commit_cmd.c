@@ -892,7 +892,7 @@ static int commitCatalogIsPristine(
 
   *pPristine = prollyHashIsEmpty(pCat);
   if( *pPristine || !cs ) return SQLITE_OK;
-  rc = chunkStoreGet(cs, pCat, &pData, &nData);
+  rc = chunkStoreGetCatalog(cs, pCat, &pData, &nData);
   if( rc!=SQLITE_OK ) return rc;
   if( catalogParseHeaderEx(pData, nData, &iFormat, &nTables, &pEntries)
    && nTables==1

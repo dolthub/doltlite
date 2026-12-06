@@ -340,7 +340,7 @@ static int statusCatalogMetadata(
   int rc;
   memset(aMeta, 0, CAT_HEADER_META_SIZE_V5);
   if( prollyHashIsEmpty(pCatalog) ) return SQLITE_OK;
-  rc = chunkStoreGet(doltliteGetChunkStore(db), pCatalog, &pData, &nData);
+  rc = chunkStoreGetCatalog(doltliteGetChunkStore(db), pCatalog, &pData, &nData);
   if( rc==SQLITE_OK ){
     if( !catalogParseHeaderEx(pData, nData, &version, &nTables, &pEntries) ){
       rc = SQLITE_CORRUPT;

@@ -1596,7 +1596,7 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
     memcpy(buf, pBtree->pCatalogCache, pBtree->nCatalogCache);
     nData = pBtree->nCatalogCache;
   }else{
-    rc = chunkStoreGet(pBtree->pBt->pStore, &pBtree->committedCatalogHash,
+    rc = chunkStoreGetCatalog(pBtree->pBt->pStore, &pBtree->committedCatalogHash,
                        &buf, &nData);
     if( rc!=SQLITE_OK ){
       sqlite3_free(buf);

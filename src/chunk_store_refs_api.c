@@ -1031,7 +1031,7 @@ int chunkStoreSerializeRefs(ChunkStore *cs){
     CS_WRITE_U32(p,0); p+=4;
     CS_WRITE_U32(p,0); p+=4;
     assert( p==aBuf+sizeof(aBuf) );
-    rc = chunkStorePut(cs, aBuf, (int)sizeof(aBuf), &refsHash);
+    rc = chunkStorePutRefsBlob(cs, aBuf, (int)sizeof(aBuf), &refsHash);
     if( rc==SQLITE_OK ) memcpy(&cs->refs.refsHash, &refsHash, sizeof(ProllyHash));
     return rc;
   }

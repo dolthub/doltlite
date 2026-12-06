@@ -127,7 +127,7 @@ static int doltliteRevertCheckDirty(
 
   rc = doltliteFlushAndSerializeCatalog(db, &wBuf, &nWBuf);
   if( rc!=SQLITE_OK ) return rc;
-  rc = chunkStorePut(cs, wBuf, nWBuf, &workingCatHash);
+  rc = chunkStorePutCatalog(cs, wBuf, nWBuf, &workingCatHash);
   sqlite3_free(wBuf);
   if( rc!=SQLITE_OK ) return rc;
 

@@ -179,7 +179,7 @@ static int checkoutCaptureOldCatalog(sqlite3 *db, ChunkStore *cs,
     int nOldCat = 0;
     rc = doltliteFlushAndSerializeCatalog(db, &oldCatData, &nOldCat);
     if( rc!=SQLITE_OK ) return rc;
-    rc = chunkStorePut(cs, oldCatData, nOldCat, pOldCatHash);
+    rc = chunkStorePutCatalog(cs, oldCatData, nOldCat, pOldCatHash);
     sqlite3_free(oldCatData);
     return rc;
   }else{

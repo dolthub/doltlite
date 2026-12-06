@@ -928,7 +928,7 @@ int doltliteTxnCheckoutSplitsCommit(sqlite3 *db){
     int nData = 0;
     int rc = doltliteFlushAndSerializeBtreeCatalog(p, &data, &nData);
     if( rc==SQLITE_OK ){
-      rc = chunkStorePut(p->pBt->pStore, data, nData, &live);
+      rc = chunkStorePutCatalog(p->pBt->pStore, data, nData, &live);
     }
     sqlite3_free(data);
     if( rc!=SQLITE_OK ) return 0;

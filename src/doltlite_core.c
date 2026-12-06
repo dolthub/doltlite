@@ -517,7 +517,7 @@ int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
       sqlite3_free(wCatData);
       return rc;
     }
-    rc = chunkStorePut(cs, wCatData, nWCat, &workingCatHash);
+    rc = chunkStorePutCatalog(cs, wCatData, nWCat, &workingCatHash);
     sqlite3_free(wCatData);
     if( rc!=SQLITE_OK ) return rc;
     if( prollyHashCompare(&headCatHash, &workingCatHash)!=0 ){
@@ -1016,7 +1016,7 @@ static int doltliteFlushBtreeCatalogToHash(Btree *pBtree, ProllyHash *pHash){
     sqlite3_free(catData);
     return rc;
   }
-  rc = chunkStorePut(cs, catData, nCatData, pHash);
+  rc = chunkStorePutCatalog(cs, catData, nCatData, pHash);
   sqlite3_free(catData);
   return rc;
 }

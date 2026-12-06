@@ -366,6 +366,7 @@ struct ChunkStore {
   void *pOverflowCache;
   /* The last refs record stored in segments: see chunk_refs.c. */
   void *pRefsSegCache;
+  void *pCatalogSegCache;
   u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
   ** the savepoint that opened a transaction reaches no btree savepoint, so
@@ -606,9 +607,19 @@ int chunkStoreGetRefsBlob(ChunkStore *cs, const ProllyHash *pHash,
                           u8 **ppBlob, int *pnBlob);
 int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
 void chunkStoreRefsSegCacheFree(ChunkStore *cs);
-int chunkStoreRefsIsSegment(const u8 *p, int n);
-int chunkStoreRefsIndexChildren(const u8 *p, int n, int *pLevel,
-                                int *pnChild, const u8 **ppHashes);
+void chunkStoreCatalogSegCacheFree(ChunkStore *cs);
+int chunkStorePutCatalog(ChunkStore *cs, const u8 *pBlob, int nBlob,
+                         ProllyHash *pOut);
+int chunkStoreGetCatalog(ChunkStore *cs, const ProllyHash *pHash,
+                         u8 **ppBlob, int *pnBlob);
+int chunkStoreCatalogAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
+#define CS_SEG_REFS        'R'
+#define CS_SEG_CATALOG     'C'
+#define CS_SEG_PART_DATA   'S'
+#define CS_SEG_PART_HEADER 'H'
+int chunkStoreSegmentPart(const u8 *p, int n, u8 *pKind);
+int chunkStoreSegmentIndex(const u8 *p, int n, u8 *pKind, int *pLevel,
+                           int *pnChild, const u8 **ppHashes);
 
 int chunkStoreSerializeRefsToBlob(ChunkStore *cs, u8 **ppOut, int *pnOut);
 
