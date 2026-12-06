@@ -278,12 +278,12 @@ if {$doltlite} {
     prolly_cache.h prolly_check.h prolly_chunk_walk.h prolly_chunker.h prolly_overflow.h prolly_cursor.h
     prolly_diff.h prolly_encoding.h prolly_hash.h prolly_hashset.h prolly_mutate.h
     prolly_mutmap.h prolly_node.h prolly_record.h prolly_stats.h prolly_three_way_diff.h
-    prolly_three_way_merge.h prolly_xxhash.h prolly_btree_int.h
-    doltlite_ancestor.h doltlite_catalog_types.h doltlite_commit.h
-    doltlite_constraint_violations.h doltlite_ignore.h doltlite_internal.h
-    doltlite_branch_int.h doltlite_merge_int.h doltlite_merge_constraints_int.h
-    doltlite_name_index.h doltlite_parse.h
-    doltlite_record.h doltlite_remote.h doltlite_vtab_util.h
+    prolly_three_way_merge.h prolly_xxhash.h prolly_btree_bridge.h prolly_btree_int.h
+    doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_commit.h
+    doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_export_int.h doltlite_framed.h doltlite_ignore.h doltlite_internal.h doltlite_test_hooks.h
+    doltlite_branch_int.h doltlite_merge_int.h doltlite_merge_ddl_int.h doltlite_merge_constraints_int.h
+    doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h
+    doltlite_record.h doltlite_remote.h doltlite_remote_int.h doltlite_remote_sql_int.h doltlite_vtab_util.h
     doltlite_creds.h doltlite_mbedtls_config.h doltlite_net.h doltlite_tls.h
   } {
     set available_hdr($hdr) 1
@@ -1000,36 +1000,42 @@ proc emit_doltlite_engine_block {} {
   set doltlite_emitted {
     prolly_hash.c prolly_xxhash.c blake3.c blake3_portable.c blake3_dispatch.c
     prolly_hashset.c prolly_node.c prolly_cache.c
-    chunk_store.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
+    chunk_store.c chunk_store_io.c chunk_store_copy.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
     prolly_cursor.c prolly_mutmap.c prolly_overflow.c prolly_chunker.c prolly_mutate.c prolly_check.c
     prolly_diff.c prolly_three_way_diff.c prolly_three_way_merge.c
-    prolly_btree.c prolly_btree_catalog.c prolly_btree_cursor.c
+    prolly_btree.c prolly_btree_open.c prolly_btree_check.c
+    prolly_btree_catalog.c prolly_btree_catalog_serialize.c
+    prolly_btree_catalog_stage.c prolly_btree_cursor.c
     prolly_btree_cursor_seek.c
     prolly_btree_cursor_payload.c
     prolly_btree_cursor_count.c
-    prolly_btree_mutation.c prolly_btree_orig.c prolly_btree_state.c
-    prolly_btree_txn.c pager_shim.c sortkey.c doltlite_chunk_source.c
+    prolly_btree_mutation.c prolly_btree_row.c prolly_btree_orig.c prolly_btree_state.c
+    prolly_btree_session.c
+    prolly_btree_txn.c prolly_btree_savepoint.c prolly_btree_txn_coord.c
+    pager_shim.c doltlite_backup.c sortkey.c doltlite_chunk_source.c
     doltlite_creds.c doltlite_tls.c
-    doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
-    doltlite_reset.c doltlite_merge_cmd.c doltlite_cherry_pick.c
-    doltlite_revert.c doltlite_rebase.c doltlite_config.c
+    doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c doltlite_sign.c
+    doltlite_reset.c doltlite_merge_cmd.c doltlite_merge_working.c doltlite_cherry_pick.c
+    doltlite_revert.c doltlite_rebase_plan.c doltlite_rebase_replay.c doltlite_rebase.c doltlite_config.c
     doltlite_commit.c doltlite_ref.c doltlite_log.c
     doltlite_commit_ancestors.c doltlite_status.c doltlite_merge_status.c doltlite_diff.c doltlite_diff_table.c
     doltlite_workspace.c
-    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_schema.c
-    doltlite_framed.c doltlite_conflicts.c doltlite_gc.c doltlite_chunk_walk.c
-    doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch.c doltlite_dump.c
+    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_schema.c doltlite_merge_ddl_parse.c doltlite_merge_ddl_compose.c
+    doltlite_framed.c doltlite_vtab_util.c doltlite_conflicts.c doltlite_conflicts_resolve.c doltlite_gc.c doltlite_chunk_walk.c
+    doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch_schema.c doltlite_patch.c doltlite_dump.c
     doltlite_schemas.c doltlite_diff_stat.c doltlite_record.c doltlite_ignore.c
     doltlite_docs.c
     doltlite_nonlocal.c
     doltlite_engine_stats.c
     doltlite_tests.c
-    doltlite_hashof.c doltlite_constraint_violations.c doltlite_verify_constraints.c doltlite_merge_constraints.c doltlite_merge_constraints_unique.c doltlite_merge_constraints_check.c doltlite_merge_constraints_fk.c doltlite_merge_constraints_notnull.c doltlite_merge_constraints_strict.c
-    doltlite_dbpage.c doltlite_remote.c doltlite_remote_sql.c
+    doltlite_hashof.c doltlite_constraint_violations.c doltlite_verify_constraints.c doltlite_merge_constraints.c doltlite_merge_constraints_unique.c doltlite_merge_constraints_check.c doltlite_merge_constraints_fk.c
+    doltlite_dbpage.c doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c
+    doltlite_remote_sync_sql.c doltlite_creds_sql.c
     doltlite_http_remote.c
   }
   set doltlite_remote_sources {
-    doltlite_remote.c doltlite_remote_sql.c doltlite_http_remote.c
+    doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c doltlite_remote_sync_sql.c
+    doltlite_creds_sql.c doltlite_http_remote.c
   }
   foreach f $doltlite_emitted {
     if {$f in {doltlite_creds.c doltlite_tls.c}} continue

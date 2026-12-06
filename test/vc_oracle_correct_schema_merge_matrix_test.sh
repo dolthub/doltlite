@@ -87,12 +87,6 @@ CORRUPT_TODAY="
 MERGE_DIFFERS_TODAY="
 "
 
-pass_name() { pass=$((pass+1)); echo "  PASS: $1"; }
-fail_name() {
-  fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES $1"
-  echo "  FAIL: $1"
-}
-
 # Some pairs only fail with an unrelated index already on the table.
 base_extra() {
   case "$1" in
@@ -273,7 +267,7 @@ EOF
   # Setup must produce the table on both sides.
   if ! vc_oracle_run_doltlite "$db" "SELECT 1 FROM sqlite_master WHERE name IN ('t','t2') LIMIT 1;" \
         >/dev/null 2>&1; then
-    fail_name "$name (doltlite setup failed)"; return
+    vc_oracle_fail "$name (doltlite setup failed)"; return
   fi
 
   # SQLite may reject DDL MySQL accepts (e.g. drop a covered column); skip mismatched setups.
@@ -289,7 +283,7 @@ EOF
   if [ -n "$dl_setup_err" ] && [ -z "$dt_setup_err" ] \
      && ! printf '%s' "$dl_setup_err" \
           | grep -qE 'error in (index|view|trigger) [^ ]+ after (drop column|rename)'; then
-    fail_name "$name (doltlite rejected a setup statement Dolt accepts: $dl_setup_err)"
+    vc_oracle_fail "$name (doltlite rejected a setup statement Dolt accepts: $dl_setup_err)"
     return
   fi
   if [ "$dl_pre" != "$dt_pre" ] || [ -n "$dl_setup_err" ] || [ -n "$dt_setup_err" ]; then
@@ -321,20 +315,20 @@ EOF
       corrupt=$((corrupt+1)); CORRUPT_NAMES="$CORRUPT_NAMES $name"
       echo "  CORRUPT: $name -- reports the database as malformed: $reason"
     else
-      fail_name "$name (merge reported the database as malformed)"
+      vc_oracle_fail "$name (merge reported the database as malformed)"
       echo "    doltlite: $(echo "$dl_out" | head -1 | cut -c1-100)"
     fi
     return
   fi
   if printf '%s\n' "$CORRUPT_TODAY" | grep -q "^$key:"; then
-    fail_name "$name (listed as corrupting but no longer does -- delete the entry)"
+    vc_oracle_fail "$name (listed as corrupting but no longer does -- delete the entry)"
     return
   fi
 
   if [ "$dl_ok" = 1 ] && [ "$dt_ok" = 0 ]; then
     reason=$(printf '%s\n' "$MERGE_WHERE_DOLT_CONFLICTS_BY_DECREE" | grep "^$key:" | cut -d: -f3-)
     if [ -n "$reason" ]; then
-      pass_name "$name (merges by decree: $reason)"
+      vc_oracle_pass "$name (merges by decree: $reason)"
       return
     fi
     reason=$(printf '%s\n' "$MERGE_WHERE_DOLT_REFUSES" | grep "^$key:" | cut -d: -f3-)
@@ -342,50 +336,50 @@ EOF
       gaps=$((gaps+1)); GAP_NAMES="$GAP_NAMES $name"
       echo "  GAP:  $name -- we merge where Dolt refuses: $reason"
     else
-      fail_name "$name (we merged; Dolt refused)"
+      vc_oracle_fail "$name (we merged; Dolt refused)"
       echo "    dolt: $(echo "$dt_out" | head -2 | tr '\n' ' ')"
     fi
     return
   fi
   if [ "$dl_ok" = 0 ] && [ "$dt_ok" = 0 ]; then
     if printf '%s\n' "$MERGE_WHERE_DOLT_REFUSES" | grep -q "^$key:"; then
-      fail_name "$name (listed as a gap but we no longer merge -- delete the entry)"
+      vc_oracle_fail "$name (listed as a gap but we no longer merge -- delete the entry)"
       return
     fi
     if printf '%s\n' "$MERGE_WHERE_DOLT_CONFLICTS_BY_DECREE" | grep -q "^$key:"; then
-      fail_name "$name (listed as merging by decree but refuses -- delete the entry)"
+      vc_oracle_fail "$name (listed as merging by decree but refuses -- delete the entry)"
       return
     fi
-    pass_name "$name (both refuse)"
+    vc_oracle_pass "$name (both refuse)"
     return
   fi
 
   reason=$(printf '%s\n' "$REFUSE_WHERE_DOLT_MERGES" | grep "^$key:" | cut -d: -f3-)
   if [ "$dl_ok" = 0 ] && [ "$dt_ok" = 1 ]; then
     if [ -n "$reason" ]; then
-      pass_name "$name (refuses by design: $reason)"
+      vc_oracle_pass "$name (refuses by design: $reason)"
     else
-      fail_name "$name (we refused; Dolt merged)"
+      vc_oracle_fail "$name (we refused; Dolt merged)"
       echo "    doltlite: $(echo "$dl_out" | head -1 | cut -c1-100)"
     fi
     return
   fi
   if [ -n "$reason" ]; then
-    fail_name "$name (listed as refusing by design but now merges -- delete the entry)"
+    vc_oracle_fail "$name (listed as refusing by design but now merges -- delete the entry)"
     return
   fi
   if printf '%s\n' "$MERGE_WHERE_DOLT_REFUSES" | grep -q "^$key:"; then
-    fail_name "$name (listed as a gap but Dolt merges it too -- delete the entry)"
+    vc_oracle_fail "$name (listed as a gap but Dolt merges it too -- delete the entry)"
     return
   fi
   if printf '%s\n' "$MERGE_WHERE_DOLT_CONFLICTS_BY_DECREE" | grep -q "^$key:"; then
-    fail_name "$name (listed as merging by decree but Dolt merges it too -- delete the entry)"
+    vc_oracle_fail "$name (listed as merging by decree but Dolt merges it too -- delete the entry)"
     return
   fi
 
   dl_st=$(dl_state "$db"); dt_st=$(dt_state "$repo")
   if printf '%s' "$dl_st" | grep -q 'dep=UNREADABLE'; then
-    fail_name "$name (doltlite could not read its own views and triggers back after the merge)"
+    vc_oracle_fail "$name (doltlite could not read its own views and triggers back after the merge)"
     return
   fi
   if printf '%s' "$dt_st" | grep -q 'dep=UNREADABLE'; then
@@ -395,17 +389,17 @@ EOF
   fi
   if [ "$dl_st" = "$dt_st" ]; then
     if printf '%s\n' "$MERGE_DIFFERS_TODAY" | grep -q "^$key:"; then
-      fail_name "$name (listed as differing but now matches -- delete the entry)"
+      vc_oracle_fail "$name (listed as differing but now matches -- delete the entry)"
       return
     fi
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
     reason=$(printf '%s\n' "$MERGE_DIFFERS_TODAY" | grep "^$key:" | cut -d: -f3-)
     if [ -n "$reason" ]; then
       differs=$((differs+1)); DIFFER_NAMES="$DIFFER_NAMES $name"
       echo "  DIFFERS: $name -- merged to a different answer than Dolt: $reason"
     else
-      fail_name "$name (merged, but not what Dolt produced)"
+      vc_oracle_fail "$name (merged, but not what Dolt produced)"
       diff <(printf '%s\n' "$dl_st") <(printf '%s\n' "$dt_st") \
         | sed 's/^/      /' | head -12
     fi

@@ -175,19 +175,29 @@ void chunkIndexReplaceEntries(ChunkIndex *idx, ChunkIndexEntry *aNew, int nNew){
   assert( idx!=0 );
   assert( nNew>=0 );
   assert( nNew==0 || aNew!=0 );
-  csReleaseIndexBuf(idx->aIndex, idx->aIndexMmapBase, idx->aIndexMmapSize);
+  sqlite3_free(idx->aIndex);
   idx->aIndex = aNew;
   idx->nIndex = nNew;
-  idx->aIndexMmapBase = 0;
-  idx->aIndexMmapSize = 0;
   memset(&idx->lazy, 0, sizeof(idx->lazy));
 }
 
-void csReleaseIndexBuf(ChunkIndexEntry *aIndex,
-                       void *mmapBase, i64 mmapSize){
-  (void)mmapBase;
-  (void)mmapSize;
-  sqlite3_free(aIndex);
+static SQLITE_INLINE int csBSearchIndexRange(
+  const ChunkIndexEntry *aIdx,
+  int lo,
+  int hi,
+  const ProllyHash *pHash
+){
+  while( lo <= hi ){
+    int mid = lo + (hi - lo) / 2;
+    int cmp = prollyHashCompare(&aIdx[mid].hash, pHash);
+    if( cmp == 0 ) return mid;
+    if( cmp < 0 ){
+      lo = mid + 1;
+    }else{
+      hi = mid - 1;
+    }
+  }
+  return -1;
 }
 
 int csSearchIndex(
@@ -199,6 +209,7 @@ int csSearchIndex(
   int hi = nIdx - 1;
   int outerLo = 0;
   int outerHi = nIdx - 1;
+  int idx;
   assert( pHash!=0 );
   assert( nIdx>=0 );
   assert( nIdx==0 || aIdx!=0 );
@@ -212,36 +223,13 @@ int csSearchIndex(
     outerLo = lo;
     outerHi = hi;
   }
-  while( lo <= hi ){
-    int mid = lo + (hi - lo) / 2;
-    int cmp = prollyHashCompare(&aIdx[mid].hash, pHash);
-    if( cmp == 0 ) return mid;
-    if( cmp < 0 ){
-      lo = mid + 1;
-    }else{
-      hi = mid - 1;
-    }
-  }
-  if( nIdx<CS_INDEX_WINDOW_MIN ) return -1;
+  idx = csBSearchIndexRange(aIdx, lo, hi, pHash);
+  if( idx>=0 || nIdx<CS_INDEX_WINDOW_MIN ) return idx;
   if( outerLo>0 && prollyHashCompare(pHash, &aIdx[outerLo].hash)<0 ){
-    lo = 0;
-    hi = outerLo - 1;
-  }else if( outerHi<nIdx-1
-         && prollyHashCompare(pHash, &aIdx[outerHi].hash)>0 ){
-    lo = outerHi + 1;
-    hi = nIdx - 1;
-  }else{
-    return -1;
+    return csBSearchIndexRange(aIdx, 0, outerLo - 1, pHash);
   }
-  while( lo <= hi ){
-    int mid = lo + (hi - lo) / 2;
-    int cmp = prollyHashCompare(&aIdx[mid].hash, pHash);
-    if( cmp == 0 ) return mid;
-    if( cmp < 0 ){
-      lo = mid + 1;
-    }else{
-      hi = mid - 1;
-    }
+  if( outerHi<nIdx-1 && prollyHashCompare(pHash, &aIdx[outerHi].hash)>0 ){
+    return csBSearchIndexRange(aIdx, outerHi + 1, nIdx - 1, pHash);
   }
   return -1;
 }
@@ -1011,8 +999,6 @@ int csReadIndex(ChunkStore *cs){
   );
   if( cs->index.aIndex == 0 ) return SQLITE_NOMEM;
   cs->index.nIndex = nEntries;
-  cs->index.aIndexMmapBase = 0;
-  cs->index.aIndexMmapSize = 0;
 
   assert( sizeof(ChunkIndexEntry)>=CHUNK_INDEX_ENTRY_SIZE );
   rc = csReadSliced(cs, cs->index.aIndex, cs->index.nIndexSize,

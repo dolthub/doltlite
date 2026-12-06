@@ -79,6 +79,9 @@ int csTailIsZero(ChunkStore *cs, i64 iFrom, i64 iEnd, int *pZero);
 int csContentFileSize(ChunkStore *cs, i64 *pSize);
 void csAdoptPeerCloseMarker(ChunkStore *cs);
 int csScrubFailedRoot(ChunkStore *cs);
+int csReadSlicedFile(sqlite3_file *pFile, void *pBuf, i64 nByte, i64 iOff);
+int csReadChunk(ChunkStore *cs, const ChunkIndexEntry *e,
+                const ProllyHash *pHash, u8 **ppData, int *pnData);
 int csVerifyStoredHits(ChunkStore *cs);
 void csFillChunkHdr(u8 *p, const ProllyHash *pHash, u32 size);
 int csWritePendingChunkData(ChunkStore *cs, sqlite3_file *pFile,

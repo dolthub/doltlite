@@ -26,17 +26,8 @@ int flushPendingToScratchRoot(
   const struct TableEntry *pTE,
   ProllyHash *pNewRoot
 ){
-  ProllyMutator mut;
-  int rc;
-  memset(&mut, 0, sizeof(mut));
-  mut.pStore = pBt->pStore;
-  mut.pCache = &pBt->cache;
-  mut.oldRoot = pTE->root;
-  mut.pEdits = (ProllyMutMap*)pTE->pPending;
-  mut.flags = pTE->flags;
-  rc = prollyMutateFlush(&mut);
-  if( rc==SQLITE_OK ) *pNewRoot = mut.newRoot;
-  return rc;
+  return prollyMutateTableRoot(pBt, &pTE->root, pTE->flags,
+                               (ProllyMutMap*)pTE->pPending, pNewRoot);
 }
 
 /* Counts the tree as a reader sees it. Unflushed edits are applied to a

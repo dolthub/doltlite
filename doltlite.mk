@@ -30,21 +30,19 @@ endif
 
 PROLLY_OBJS = \
               prolly_hash.o prolly_xxhash.o blake3.o blake3_portable.o blake3_dispatch.o $(BLAKE3_SIMD_OBJS) prolly_hashset.o prolly_node.o prolly_cache.o \
-              chunk_store.o chunk_store_lock.o chunk_store_replace.o chunk_store_refs_api.o chunk_store_commit.o chunk_wal.o chunk_refs.o chunk_index.o chunk_index_spool.o chunk_staging.o chunk_file.o prolly_cursor.o prolly_mutmap.o prolly_chunker.o \
+              chunk_store.o chunk_store_io.o chunk_store_copy.o chunk_store_lock.o chunk_store_replace.o chunk_store_refs_api.o chunk_store_commit.o chunk_wal.o chunk_refs.o chunk_index.o chunk_index_spool.o chunk_staging.o chunk_file.o prolly_cursor.o prolly_mutmap.o prolly_chunker.o \
               prolly_mutate.o prolly_overflow.o prolly_check.o prolly_diff.o prolly_three_way_diff.o prolly_three_way_merge.o \
-              prolly_btree.o prolly_btree_catalog.o prolly_btree_cursor.o prolly_btree_cursor_seek.o prolly_btree_cursor_payload.o prolly_btree_cursor_count.o prolly_btree_mutation.o \
-              prolly_btree_orig.o prolly_btree_state.o prolly_btree_txn.o pager_shim.o sortkey.o \
-              doltlite_chunk_source.o doltlite.o doltlite_core.o doltlite_cmd.o doltlite_add.o doltlite_clean.o doltlite_commit_cmd.o doltlite_reset.o doltlite_merge_cmd.o doltlite_cherry_pick.o doltlite_revert.o doltlite_rebase.o doltlite_config.o doltlite_commit.o doltlite_ref.o doltlite_log.o doltlite_commit_ancestors.o doltlite_status.o doltlite_merge_status.o \
-              doltlite_diff.o doltlite_diff_table.o doltlite_workspace.o doltlite_branch.o doltlite_branches.o doltlite_checkout.o doltlite_checkout_dot.o doltlite_tag.o doltlite_ancestor.o doltlite_merge.o doltlite_merge_pass1.o doltlite_merge_pass2.o doltlite_merge_predetect.o doltlite_merge_rebuild.o doltlite_merge_rows.o doltlite_merge_vbase.o doltlite_merge_index_key.o doltlite_merge_generated.o doltlite_merge_schema.o doltlite_conflicts.o doltlite_framed.o \
-              doltlite_gc.o doltlite_chunk_walk.o doltlite_history.o doltlite_at.o doltlite_blame.o doltlite_schema_diff.o doltlite_patch.o doltlite_dump.o doltlite_schemas.o doltlite_diff_stat.o doltlite_record.o \
+              prolly_btree.o prolly_btree_open.o prolly_btree_check.o prolly_btree_catalog.o prolly_btree_catalog_serialize.o prolly_btree_catalog_stage.o prolly_btree_cursor.o prolly_btree_cursor_seek.o prolly_btree_cursor_payload.o prolly_btree_cursor_count.o prolly_btree_mutation.o prolly_btree_row.o \
+              prolly_btree_orig.o prolly_btree_state.o prolly_btree_session.o prolly_btree_txn.o prolly_btree_savepoint.o prolly_btree_txn_coord.o pager_shim.o doltlite_backup.o sortkey.o \
+              doltlite_chunk_source.o doltlite.o doltlite_core.o doltlite_cmd.o doltlite_add.o doltlite_clean.o doltlite_commit_cmd.o doltlite_sign.o doltlite_reset.o doltlite_merge_cmd.o doltlite_merge_working.o doltlite_cherry_pick.o doltlite_revert.o doltlite_rebase_plan.o doltlite_rebase_replay.o doltlite_rebase.o doltlite_config.o doltlite_commit.o doltlite_ref.o doltlite_log.o doltlite_commit_ancestors.o doltlite_status.o doltlite_merge_status.o \
+              doltlite_diff.o doltlite_diff_table.o doltlite_workspace.o doltlite_branch.o doltlite_branches.o doltlite_checkout.o doltlite_checkout_dot.o doltlite_tag.o doltlite_ancestor.o doltlite_merge.o doltlite_merge_pass1.o doltlite_merge_pass2.o doltlite_merge_predetect.o doltlite_merge_rebuild.o doltlite_merge_rows.o doltlite_merge_vbase.o doltlite_merge_index_key.o doltlite_merge_generated.o doltlite_merge_schema.o doltlite_merge_ddl_parse.o doltlite_merge_ddl_compose.o doltlite_conflicts.o doltlite_conflicts_resolve.o doltlite_framed.o doltlite_vtab_util.o \
+              doltlite_gc.o doltlite_chunk_walk.o doltlite_history.o doltlite_at.o doltlite_blame.o doltlite_schema_diff.o doltlite_patch_schema.o doltlite_patch.o doltlite_dump.o doltlite_schemas.o doltlite_diff_stat.o doltlite_record.o \
               doltlite_ignore.o doltlite_docs.o doltlite_nonlocal.o doltlite_engine_stats.o doltlite_tests.o doltlite_hashof.o \
               doltlite_constraint_violations.o doltlite_verify_constraints.o \
               doltlite_merge_constraints.o \
               doltlite_merge_constraints_unique.o \
               doltlite_merge_constraints_check.o \
               doltlite_merge_constraints_fk.o \
-              doltlite_merge_constraints_notnull.o \
-              doltlite_merge_constraints_strict.o \
               doltlite_dbpage.o \
               $(DOLTLITE_REMOTE_OBJS)
 
@@ -55,8 +53,10 @@ DOLTLITE_ENABLE_CHUNK_SOURCE ?= 1
 DOLTLITE_VERSION ?= $(shell cat $(TOP)/.dolt_release_version 2>/dev/null || git describe --tags --always 2>/dev/null || echo "dev")
 ifeq ($(DOLTLITE_ENABLE_REMOTES),1)
   DOLTLITE_REMOTE_OBJS = $(DOLTLITE_AUTH_OBJS) doltlite_remote.o \
-                         doltlite_remote_sql.o doltlite_http_remote.o \
-                         doltlite_remotesrv.o
+                         doltlite_remote_ops.o \
+                         doltlite_remote_sql.o doltlite_remote_sync_sql.o \
+                         doltlite_creds_sql.o doltlite_http_remote.o \
+                         doltlite_remotesrv.o doltlite_remotesrv_http.o
 else
   ifeq ($(DOLTLITE_ENABLE_REMOTES),0)
     DOLTLITE_REMOTE_OBJS = doltlite_remote_sql.o
@@ -96,7 +96,8 @@ ifeq ($(DOLTLITE_PROLLY),1)
   #
   # The remote server stays in the native build.
   DOLTLITE_TSRC_EXCLUDE = \
-    $(TOP)/src/doltlite_remotesrv.c $(TOP)/src/doltlite_remotesrv.h
+    $(TOP)/src/doltlite_remotesrv.c $(TOP)/src/doltlite_remotesrv.h \
+    $(TOP)/src/doltlite_remotesrv_http.c $(TOP)/src/doltlite_remotesrv_int.h
   DOLTLITE_AUTH_TSRC = \
     $(wildcard $(TOP)/ext/ed25519/*.c) $(wildcard $(TOP)/ext/ed25519/*.h) \
     $(wildcard $(TOP)/ext/mbedtls/include/mbedtls/*.h) \

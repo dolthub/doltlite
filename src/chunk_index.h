@@ -70,8 +70,6 @@ struct ChunkIndexLazy {
 struct ChunkIndex {
   ChunkIndexEntry *aIndex;
   int nIndex;
-  void *aIndexMmapBase;
-  i64 aIndexMmapSize;
   int nChunks;
   i64 iIndexOffset;
   i64 nIndexSize;
@@ -108,7 +106,6 @@ int csMaterializeIndex(struct ChunkStore *cs);
 int csSearchIndex(const ChunkIndexEntry *aIdx, int nIdx, const ProllyHash *pHash);
 int csIndexEntryCmp(const void *a, const void *b);
 int csMergeIndex(struct ChunkStore *cs, ChunkIndexEntry **ppMerged, int *pnMerged);
-void csReleaseIndexBuf(ChunkIndexEntry *aIndex, void *mmapBase, i64 mmapSize);
 int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e);
 int csVerifyIndexPageChunk(struct ChunkStore *cs, i64 iOffset, int nBody,
                            const ProllyHash *pHash, int bCheckShape, u8 *aOut);

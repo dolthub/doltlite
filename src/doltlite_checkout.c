@@ -7,6 +7,7 @@
 #include "doltlite_ancestor.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_checkout_int.h"
 #include "doltlite_record.h"
 #include "prolly_cursor.h"
 #include <string.h>
@@ -529,14 +530,9 @@ void doltConnectBranchFunc(
   checkoutSaveSession(db, &m);
   rc = checkoutCaptureOldCatalog(db, cs, &m.oldCatHash, &m.oldWorkingSet,
                                  &m.oldBranchMissing);
-  if( rc!=SQLITE_OK ){
-    checkoutFreeSavedSession(&m);
-    sqlite3_free(zCurrentBranch);
-    sqlite3_result_error_code(ctx, rc);
-    return;
+  if( rc==SQLITE_OK ){
+    rc = checkoutLoadAndApply(db, cs, zBranch, &targetCommit, &targetCatHash);
   }
-
-  rc = checkoutLoadAndApply(db, cs, zBranch, &targetCommit, &targetCatHash);
   if( rc!=SQLITE_OK ){
     checkoutFreeSavedSession(&m);
     sqlite3_free(zCurrentBranch);
@@ -549,15 +545,7 @@ void doltConnectBranchFunc(
     doltliteSetSessionHead(db, &targetCommit);
     rc = doltliteLoadWorkingSet(db, zBranch);
   }
-  if( rc!=SQLITE_OK ){
-    int restoreRc = checkoutRestoreSession(db, &m);
-    if( restoreRc!=SQLITE_OK ) rc = restoreRc;
-    checkoutFreeSavedSession(&m);
-    sqlite3_free(zCurrentBranch);
-    sqlite3_result_error_code(ctx, rc);
-    return;
-  }
-  rc = doltliteRefreshBranchScopedTables(db);
+  if( rc==SQLITE_OK ) rc = doltliteRefreshBranchScopedTables(db);
   if( rc!=SQLITE_OK ){
     int restoreRc = checkoutRestoreSession(db, &m);
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;
@@ -653,22 +641,17 @@ static int checkoutReconcileVtabShadowIndexes(
   /* Collect shadow names first: DROP/CREATE INDEX schema reset frees pTab
   ** out from under sqlite3IsShadowTableOf. */
   for(i=0; i<nSourceSchema; i++){
-    char **azNew;
-    char *zDup;
     if( !aSourceSchema[i].zName || !aSourceSchema[i].zType
      || strcmp(aSourceSchema[i].zType, "table")!=0
      || sqlite3_stricmp(aSourceSchema[i].zName, zVtab)==0
      || !sqlite3IsShadowTableOf(db, pTab, aSourceSchema[i].zName) ){
       continue;
     }
-    azNew = sqlite3_realloc(azShadow, (nShadow+1)*(int)sizeof(char*));
-    zDup = azNew ? sqlite3_mprintf("%s", aSourceSchema[i].zName) : 0;
-    if( azNew ) azShadow = azNew;
-    if( !azNew || !zDup ){
+    rc = doltliteAppendUniqueName(&azShadow, &nShadow, 0, aSourceSchema[i].zName);
+    if( rc!=SQLITE_OK ){
       doltliteFreeStringArray(azShadow, nShadow);
-      return SQLITE_NOMEM;
+      return rc;
     }
-    azShadow[nShadow++] = zDup;
   }
 
   for(i=0; i<nShadow && rc==SQLITE_OK; i++){
@@ -714,15 +697,6 @@ static void checkoutAdoptSourceIndexRoots(
   }
 }
 
-static Pgno checkoutNextTableNumber(const struct TableEntry *a, int n){
-  Pgno iNext = 2;
-  int i;
-  for(i=0; i<n; i++){
-    if( a[i].iTable>=iNext ) iNext = a[i].iTable + 1;
-  }
-  return iNext;
-}
-
 static int checkoutInstallSourceEntry(
   struct TableEntry **paWorking, int *pnWorking,
   const struct TableEntry *pSource,
@@ -734,7 +708,7 @@ static int checkoutInstallSourceEntry(
   entry = *pSource;
   entry.zName = (char*)zName;
   if( workIdx<0 ){
-    entry.iTable = checkoutNextTableNumber(*paWorking, *pnWorking);
+    entry.iTable = doltliteNextTableNumber(*paWorking, *pnWorking);
     return doltliteCatalogAppendEntry(paWorking, pnWorking, &entry);
   }
   entry.iTable = (*paWorking)[workIdx].iTable;
@@ -754,7 +728,7 @@ static int checkoutAdoptVtabShadows(
   Table *pTab = sqlite3FindTable(db, zVtab, "main");
   SchemaEntry *aList[2];
   int aN[2];
-  int pass, i, j;
+  int pass, i;
 
   if( !pTab || !IsVirtual(pTab) ) return SQLITE_OK;
   aList[0] = aSourceSchema; aN[0] = nSourceSchema;
@@ -763,7 +737,8 @@ static int checkoutAdoptVtabShadows(
   for(pass=0; pass<2; pass++){
     for(i=0; i<aN[pass]; i++){
       const char *zName = aList[pass][i].zName;
-      int srcIdx = -1, workIdx = -1;
+      struct TableEntry *pSrc, *pWork;
+      int workIdx;
       if( !zName || !aList[pass][i].zType
        || strcmp(aList[pass][i].zType, "table")!=0
        || sqlite3_stricmp(zName, zVtab)==0
@@ -773,25 +748,15 @@ static int checkoutAdoptVtabShadows(
       if( pass==1 && findSchemaEntry(aSourceSchema, nSourceSchema, zName) ){
         continue;  /* already handled from the source list */
       }
-      for(j=0; j<nSource; j++){
-        if( aSource[j].zName && sqlite3_stricmp(aSource[j].zName, zName)==0 ){
-          srcIdx = j; break;
-        }
-      }
-      for(j=0; j<*pnWorking; j++){
-        if( (*paWorking)[j].zName
-         && sqlite3_stricmp((*paWorking)[j].zName, zName)==0 ){
-          workIdx = j; break;
-        }
-      }
-      if( srcIdx<0 && workIdx<0 ) continue;
-
-      if( srcIdx<0 ){
+      pSrc = doltliteFindTableByNameNoCase(aSource, nSource, zName);
+      pWork = doltliteFindTableByNameNoCase(*paWorking, *pnWorking, zName);
+      if( !pSrc && !pWork ) continue;
+      workIdx = pWork ? (int)(pWork - *paWorking) : -1;
+      if( !pSrc ){
         doltliteCatalogRemoveAt(*paWorking, pnWorking, workIdx);
       }else{
         int rcInstall = checkoutInstallSourceEntry(paWorking, pnWorking,
-                                                  &aSource[srcIdx], zName,
-                                                  workIdx);
+                                                   pSrc, zName, workIdx);
         if( rcInstall!=SQLITE_OK ) return rcInstall;
       }
       checkoutAdoptSourceIndexRoots(*paWorking, *pnWorking,
@@ -871,6 +836,267 @@ static int checkoutSetMissing(char **pzMissing, const char *zName){
   return *pzMissing ? SQLITE_NOTFOUND : SQLITE_NOMEM;
 }
 
+static int checkoutResolveSourceCatalog(
+  sqlite3 *db,
+  const char *zSourceRef,
+  sqlite3_value **argv,
+  int iFirstName,
+  int nNames,
+  int bSourceHead,
+  ProllyHash *pSourceCatHash,
+  int *pSourceIsStaged
+){
+  int i, rc;
+  *pSourceIsStaged = 0;
+  if( zSourceRef ){
+    ProllyHash sourceCommit;
+    rc = doltliteResolveRef(db, zSourceRef, &sourceCommit);
+    if( rc!=SQLITE_OK ) return SQLITE_NOTFOUND;
+    return doltliteCommitCatalogHash(db, &sourceCommit, pSourceCatHash);
+  }
+  if( bSourceHead ){
+    rc = doltliteGetHeadCatalogHash(db, pSourceCatHash);
+    if( rc!=SQLITE_OK ) return rc;
+    return prollyHashIsEmpty(pSourceCatHash) ? SQLITE_NOTFOUND : SQLITE_OK;
+  }
+  doltliteGetSessionStaged(db, pSourceCatHash);
+  *pSourceIsStaged = !prollyHashIsEmpty(pSourceCatHash);
+  if( !*pSourceIsStaged ){
+    rc = doltliteLoadEffectiveStagedHash(db, pSourceCatHash);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( prollyHashIsEmpty(pSourceCatHash) ){
+    for(i=0; i<nNames; i++){
+      const char *zName = (const char*)sqlite3_value_text(argv[iFirstName+i]);
+      if( !zName || sqlite3_stricmp(zName, "dolt_database")!=0 ){
+        return SQLITE_NOTFOUND;
+      }
+    }
+  }
+  return SQLITE_OK;
+}
+
+typedef struct CheckoutTablesCtx CheckoutTablesCtx;
+struct CheckoutTablesCtx {
+  CheckoutSchemaInfo *aSchema;
+  struct TableEntry *aWorking, *aSource, *aHeadSource;
+  SchemaEntry *aSourceSchema, *aWorkSchema, *aHeadSchema;
+  int nWorking, nSource, nSourceSchema, nWorkSchema;
+  int nHeadSource, nHeadSchema;
+  int sourceIsStaged, headLoaded;
+  int restoreDatabase, restoreSchemas;
+};
+
+static int checkoutPlanTableSchemas(
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zSourceRef,
+  sqlite3_value **argv,
+  int iFirstName,
+  int nNames,
+  int bDropIfAbsent,
+  char **pzMissing,
+  CheckoutTablesCtx *p
+){
+  int i, rc = SQLITE_OK;
+
+  if( zSourceRef ){
+    for(i=0; i<nNames; i++){
+      const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
+      if( !zName || sqlite3_stricmp(zName, CHECKOUT_SCHEMAS_NAME)==0
+       || sqlite3_stricmp(zName, "dolt_database")==0 ) continue;
+      if( !doltliteFindTableByNameNoCase(p->aSource, p->nSource, zName)
+       && !doltliteFindVtabSchemaByName(p->aSourceSchema, p->nSourceSchema, zName)
+       && !bDropIfAbsent ){
+        return checkoutSetMissing(pzMissing, zName);
+      }
+    }
+  }
+
+  p->aSchema = sqlite3_malloc64((sqlite3_uint64)nNames * sizeof(CheckoutSchemaInfo));
+  if( !p->aSchema ) return SQLITE_NOMEM;
+  memset(p->aSchema, 0, (size_t)nNames * sizeof(CheckoutSchemaInfo));
+
+  for(i=0; i<nNames; i++){
+    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
+    SchemaEntry *pEntry;
+    if( !zName ) continue;
+    if( sqlite3_stricmp(zName, "dolt_database")==0 ){
+      p->aSchema[i].isDatabase = p->restoreDatabase = 1;
+      continue;
+    }
+    if( sqlite3_stricmp(zName, CHECKOUT_SCHEMAS_NAME)==0 ){
+      p->aSchema[i].isSchemas = p->restoreSchemas = 1;
+      continue;
+    }
+    rc = doltliteLoadLiveTableSql(db, zName,
+                                  &p->aSchema[i].hasCurrent,
+                                  &p->aSchema[i].zCurrentSql);
+    if( rc==SQLITE_OK ){
+      pEntry = findSchemaEntryByType(p->aSourceSchema, p->nSourceSchema,
+                                     "table", zName);
+      if( !pEntry && p->sourceIsStaged && !bDropIfAbsent ){
+        if( !p->headLoaded ){
+          ProllyHash headCatHash;
+          rc = doltliteGetHeadCatalogHash(db, &headCatHash);
+          if( rc==SQLITE_OK ){
+            rc = doltliteLoadCatalog(db, &headCatHash,
+                                     &p->aHeadSource, &p->nHeadSource, 0);
+          }
+          if( rc==SQLITE_OK ){
+            rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db),
+                                       &headCatHash, &p->aHeadSchema,
+                                       &p->nHeadSchema);
+          }
+          p->headLoaded = 1;
+        }
+        if( rc==SQLITE_OK ){
+          pEntry = findSchemaEntryByType(p->aHeadSchema, p->nHeadSchema,
+                                         "table", zName);
+          if( pEntry ) p->aSchema[i].fromHead = 1;
+        }
+      }
+      if( rc==SQLITE_OK && pEntry ){
+        p->aSchema[i].hasSource = 1;
+        p->aSchema[i].zSourceSql = sqlite3_mprintf("%s",
+                                     pEntry->zSql ? pEntry->zSql : "");
+        if( !p->aSchema[i].zSourceSql ) rc = SQLITE_NOMEM;
+      }
+    }
+    if( rc==SQLITE_OK && !bDropIfAbsent
+     && !p->aSchema[i].hasCurrent && !p->aSchema[i].hasSource ){
+      rc = checkoutSetMissing(pzMissing, zName);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  return SQLITE_OK;
+}
+
+static int checkoutTablesApplyDdl(
+  sqlite3 *db,
+  sqlite3_context *context,
+  sqlite3_value **argv,
+  int iFirstName,
+  int nNames,
+  CheckoutTablesCtx *p
+){
+  int fkeys = 0;
+  int i, j, rc;
+
+  rc = doltliteSuspendForeignKeys(db, &fkeys);
+  if( rc==SQLITE_OK && p->restoreSchemas ){
+    rc = doltliteCheckoutDropSchemas(db, context);
+  }
+  /* Virtual tables go first: they create and drop their own shadow tables,
+  ** which the rebuild of a named shadow then leaves alone. */
+  for(j=0; rc==SQLITE_OK && j<2*nNames; j++){
+    const char *zName;
+    SchemaEntry *aRestoreSchema;
+    int nRestoreSchema, bSchemaChanged;
+    i = j % nNames;
+    aRestoreSchema = p->aSchema[i].fromHead ? p->aHeadSchema : p->aSourceSchema;
+    nRestoreSchema = p->aSchema[i].fromHead ? p->nHeadSchema : p->nSourceSchema;
+    zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
+    if( !zName || p->aSchema[i].isDatabase || p->aSchema[i].isSchemas ) continue;
+    if( (j<nNames)!=(doltliteSchemaSqlIsVirtualTable(p->aSchema[i].zSourceSql)
+                  || doltliteSchemaSqlIsVirtualTable(p->aSchema[i].zCurrentSql)) ){
+      continue;
+    }
+    bSchemaChanged =
+      (p->aSchema[i].hasCurrent != p->aSchema[i].hasSource)
+      || (p->aSchema[i].hasCurrent && p->aSchema[i].hasSource
+          && strcmp(p->aSchema[i].zCurrentSql ? p->aSchema[i].zCurrentSql : "",
+                    p->aSchema[i].zSourceSql ? p->aSchema[i].zSourceSql : "")!=0);
+    if( bSchemaChanged ){
+      rc = doltliteCheckoutRebuildTable(db, zName, p->aSchema[i].hasCurrent,
+               p->aSchema[i].hasSource ? p->aSchema[i].zSourceSql : 0);
+      if( rc!=SQLITE_OK ) break;
+      p->aSchema[i].rebuilt = 1;
+    }
+    if( p->aSchema[i].hasSource ){
+      rc = doltliteCheckoutReconcileTableIndexes(db, aRestoreSchema,
+                                                 nRestoreSchema, zName);
+      if( rc==SQLITE_OK ){
+        rc = checkoutReconcileVtabShadowIndexes(db, aRestoreSchema,
+                                                nRestoreSchema, zName);
+      }
+      if( rc!=SQLITE_OK ){
+        if( rc==SQLITE_ERROR ){
+          sqlite3_result_error(context, sqlite3_errmsg(db), -1);
+        }
+        break;
+      }
+    }
+  }
+  if( rc==SQLITE_OK && p->restoreSchemas ){
+    rc = doltliteCheckoutRestoreSchemas(db, context, p->aSourceSchema,
+                                        p->nSourceSchema);
+  }
+  return doltliteResumeForeignKeys(db, fkeys, rc);
+}
+
+static int checkoutTablesSwapCatalogEntries(
+  sqlite3 *db,
+  ChunkStore *cs,
+  sqlite3_value **argv,
+  int iFirstName,
+  int nNames,
+  int bDropIfAbsent,
+  char **pzMissing,
+  const ProllyHash *pWorkingHash,
+  CheckoutTablesCtx *p
+){
+  int i, rc;
+
+  for(i=0; i<nNames; i++){
+    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
+    struct TableEntry *aRestore = p->aSchema[i].fromHead ? p->aHeadSource : p->aSource;
+    int nRestore = p->aSchema[i].fromHead ? p->nHeadSource : p->nSource;
+    struct TableEntry *pSrc, *pWork;
+    if( !zName || p->aSchema[i].isSchemas || p->aSchema[i].isDatabase ) continue;
+    pSrc = doltliteFindTableByNameNoCase(aRestore, nRestore, zName);
+    pWork = doltliteFindTableByNameNoCase(p->aWorking, p->nWorking, zName);
+    if( !pSrc && !pWork ){
+      if( (p->aSchema[i].rebuilt || bDropIfAbsent) && !p->aSchema[i].hasSource ){
+        continue;
+      }
+      if( doltliteSchemaSqlIsVirtualTable(p->aSchema[i].zSourceSql)
+       || doltliteSchemaSqlIsVirtualTable(p->aSchema[i].zCurrentSql) ) continue;
+      return checkoutSetMissing(pzMissing, zName);
+    }
+    if( !pSrc ){
+      doltliteCatalogRemoveAt(p->aWorking, &p->nWorking, (int)(pWork - p->aWorking));
+    }else{
+      rc = checkoutInstallSourceEntry(&p->aWorking, &p->nWorking, pSrc,
+                                      pSrc->zName,
+                                      pWork ? (int)(pWork - p->aWorking) : -1);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+
+  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pWorkingHash,
+                             &p->aWorkSchema, &p->nWorkSchema);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i<nNames; i++){
+    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
+    struct TableEntry *aRestore = p->aSchema[i].fromHead ? p->aHeadSource : p->aSource;
+    int nRestore = p->aSchema[i].fromHead ? p->nHeadSource : p->nSource;
+    SchemaEntry *aRestoreSchema = p->aSchema[i].fromHead ? p->aHeadSchema : p->aSourceSchema;
+    int nRestoreSchema = p->aSchema[i].fromHead ? p->nHeadSchema : p->nSourceSchema;
+    if( !zName ) continue;
+    checkoutAdoptSourceIndexRoots(p->aWorking, p->nWorking,
+                                  p->aWorkSchema, p->nWorkSchema,
+                                  aRestore, nRestore,
+                                  aRestoreSchema, nRestoreSchema, zName);
+    rc = checkoutAdoptVtabShadows(db, &p->aWorking, &p->nWorking,
+                                  aRestore, nRestore,
+                                  p->aWorkSchema, p->nWorkSchema,
+                                  aRestoreSchema, nRestoreSchema, zName);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  return SQLITE_OK;
+}
+
 static int checkoutTablesInTxn(
   sqlite3 *db,
   sqlite3_context *context,
@@ -883,25 +1109,13 @@ static int checkoutTablesInTxn(
   int bDropIfAbsent
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyHash workingHash, headCatHash, stagedHash;
-  ProllyHash sourceCatHash;
-  ProllyHash newWorkingHash;
-  CheckoutSchemaInfo *aSchema = 0;
-  struct TableEntry *aWorking = 0, *aSource = 0;
-  struct TableEntry *aHeadSource = 0;
-  SchemaEntry *aSourceSchema = 0, *aWorkSchema = 0;
-  SchemaEntry *aHeadSchema = 0;
-  int nWorking = 0, nSource = 0;
-  int nSourceSchema = 0, nWorkSchema = 0;
-  int nHeadSource = 0, nHeadSchema = 0;
-  int sourceIsStaged = 0, headLoaded = 0;
-  int fkeys = 0;
-  int restoreDatabase = 0, restoreSchemas = 0;
+  ProllyHash workingHash, sourceCatHash, newWorkingHash;
+  CheckoutTablesCtx c;
   DoltliteTxnState savedState;
   int hasSavedState = 0;
-  int i, j;
   int rc;
 
+  memset(&c, 0, sizeof(c));
   if( pzMissing ) *pzMissing = 0;
   if( !cs ) return SQLITE_ERROR;
   if( nNames<=0 ) return SQLITE_NOTFOUND;
@@ -916,275 +1130,61 @@ static int checkoutTablesInTxn(
   if( rc==SQLITE_BUSY_SNAPSHOT ) doltliteInvalidateSessionWorkingState(db);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( zSourceRef ){
-    ProllyHash sourceCommit;
-    rc = doltliteResolveRef(db, zSourceRef, &sourceCommit);
-    if( rc!=SQLITE_OK ) return SQLITE_NOTFOUND;
-    rc = doltliteCommitCatalogHash(db, &sourceCommit, &sourceCatHash);
-    if( rc!=SQLITE_OK ) return rc;
-  }else if( bSourceHead ){
-    rc = doltliteGetHeadCatalogHash(db, &headCatHash);
-    if( rc!=SQLITE_OK ) return rc;
-    if( prollyHashIsEmpty(&headCatHash) ) return SQLITE_NOTFOUND;
-    memcpy(&sourceCatHash, &headCatHash, sizeof(ProllyHash));
-  }else{
-    doltliteGetSessionStaged(db, &stagedHash);
-    if( !prollyHashIsEmpty(&stagedHash) ){
-      sourceIsStaged = 1;
-      memcpy(&sourceCatHash, &stagedHash, sizeof(ProllyHash));
-    }else{
-      rc = doltliteGetHeadCatalogHash(db, &headCatHash);
-      if( rc!=SQLITE_OK ) return rc;
-      memcpy(&sourceCatHash, &headCatHash, sizeof(ProllyHash));
-    }
-    if( prollyHashIsEmpty(&sourceCatHash) ){
-      for(i=0; i<nNames; i++){
-        const char *zName = (const char*)sqlite3_value_text(argv[iFirstName+i]);
-        if( !zName || sqlite3_stricmp(zName, "dolt_database")!=0 ){
-          return SQLITE_NOTFOUND;
-        }
-      }
-    }
-  }
+  rc = checkoutResolveSourceCatalog(db, zSourceRef, argv, iFirstName, nNames,
+                                    bSourceHead, &sourceCatHash,
+                                    &c.sourceIsStaged);
+  if( rc!=SQLITE_OK ) return rc;
 
-  rc = doltliteLoadCatalog(db, &sourceCatHash, &aSource, &nSource, 0);
+  rc = doltliteLoadCatalog(db, &sourceCatHash, &c.aSource, &c.nSource, 0);
+  if( rc==SQLITE_OK ){
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &sourceCatHash,
+                               &c.aSourceSchema, &c.nSourceSchema);
+  }
+  if( rc==SQLITE_OK ){
+    rc = checkoutPlanTableSchemas(db, cs, zSourceRef, argv, iFirstName, nNames,
+                                  bDropIfAbsent, pzMissing, &c);
+  }
   if( rc!=SQLITE_OK ) goto checkout_tables_done;
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &sourceCatHash,
-                             &aSourceSchema, &nSourceSchema);
-  if( rc!=SQLITE_OK ) goto checkout_tables_done;
-
-  if( zSourceRef ){
-    for(i=0; i<nNames; i++){
-      const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
-      int srcIdx = -1;
-      if( !zName ) continue;
-      if( sqlite3_stricmp(zName, CHECKOUT_SCHEMAS_NAME)==0
-       || sqlite3_stricmp(zName, "dolt_database")==0 ) continue;
-      for(j=0; j<nSource; j++){
-        if( aSource[j].zName && sqlite3_stricmp(aSource[j].zName, zName)==0 ){
-          srcIdx = j;
-          break;
-        }
-      }
-      if( srcIdx<0 ){
-        int hasVtab = doltliteFindVtabSchemaByName(aSourceSchema,
-                                                   nSourceSchema, zName)!=0;
-        if( !hasVtab && !bDropIfAbsent ){
-          rc = checkoutSetMissing(pzMissing, zName);
-          goto checkout_tables_done;
-        }
-      }
-    }
-  }
-
-  aSchema = sqlite3_malloc64((sqlite3_uint64)nNames * sizeof(CheckoutSchemaInfo));
-  if( !aSchema ){
-    rc = SQLITE_NOMEM;
-    goto checkout_tables_done;
-  }
-  memset(aSchema, 0, (size_t)nNames * sizeof(CheckoutSchemaInfo));
-
-  for(i=0; i<nNames; i++){
-    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
-    SchemaEntry *pEntry;
-    if( !zName ) continue;
-    if( sqlite3_stricmp(zName, "dolt_database")==0 ){
-      aSchema[i].isDatabase = restoreDatabase = 1;
-      continue;
-    }
-    if( sqlite3_stricmp(zName, CHECKOUT_SCHEMAS_NAME)==0 ){
-      aSchema[i].isSchemas = restoreSchemas = 1;
-      continue;
-    }
-    rc = doltliteLoadLiveTableSql(db, zName,
-                                  &aSchema[i].hasCurrent,
-                                  &aSchema[i].zCurrentSql);
-    if( rc==SQLITE_OK ){
-      pEntry = findSchemaEntryByType(aSourceSchema, nSourceSchema,
-                                     "table", zName);
-      if( pEntry ){
-        aSchema[i].hasSource = 1;
-        aSchema[i].zSourceSql = sqlite3_mprintf("%s",
-                                    pEntry->zSql ? pEntry->zSql : "");
-        if( !aSchema[i].zSourceSql ) rc = SQLITE_NOMEM;
-      }
-    }
-    if( rc==SQLITE_OK && sourceIsStaged && !bDropIfAbsent
-     && !aSchema[i].hasSource ){
-      if( !headLoaded ){
-        rc = doltliteGetHeadCatalogHash(db, &headCatHash);
-        if( rc==SQLITE_OK ){
-          rc = doltliteLoadCatalog(db, &headCatHash,
-                                   &aHeadSource, &nHeadSource, 0);
-        }
-        if( rc==SQLITE_OK ){
-          rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db),
-                                      &headCatHash, &aHeadSchema, &nHeadSchema);
-        }
-        headLoaded = 1;
-      }
-      if( rc==SQLITE_OK ){
-        pEntry = findSchemaEntryByType(aHeadSchema, nHeadSchema,
-                                       "table", zName);
-        if( pEntry ){
-          aSchema[i].hasSource = 1;
-          aSchema[i].zSourceSql = sqlite3_mprintf("%s",
-                                      pEntry->zSql ? pEntry->zSql : "");
-          if( !aSchema[i].zSourceSql ) rc = SQLITE_NOMEM;
-          aSchema[i].fromHead = 1;
-        }
-      }
-    }
-    if( rc==SQLITE_OK && !bDropIfAbsent
-     && !aSchema[i].hasCurrent && !aSchema[i].hasSource ){
-      rc = checkoutSetMissing(pzMissing, zName);
-    }
-    if( rc!=SQLITE_OK ) goto checkout_tables_done;
-  }
 
   rc = doltliteSaveTxnState(db, &savedState);
   if( rc!=SQLITE_OK ) goto checkout_tables_done;
   hasSavedState = 1;
 
-  rc = doltliteSuspendForeignKeys(db, &fkeys);
-  if( rc==SQLITE_OK && restoreSchemas ){
-    rc = doltliteCheckoutDropSchemas(db, context);
-  }
-  /* Virtual tables go first: they create and drop their own shadow tables,
-  ** which the rebuild of a named shadow then leaves alone. */
-  for(j=0; rc==SQLITE_OK && j<2*nNames; j++){
-    const char *zName;
-    SchemaEntry *aRestoreSchema;
-    int nRestoreSchema;
-    int bSchemaChanged;
-    i = j % nNames;
-    aRestoreSchema = aSchema[i].fromHead ? aHeadSchema : aSourceSchema;
-    nRestoreSchema = aSchema[i].fromHead ? nHeadSchema : nSourceSchema;
-    zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
-    if( !zName || aSchema[i].isDatabase || aSchema[i].isSchemas ) continue;
-    if( (j<nNames)!=(doltliteSchemaSqlIsVirtualTable(aSchema[i].zSourceSql)
-                  || doltliteSchemaSqlIsVirtualTable(aSchema[i].zCurrentSql)) ) continue;
-    bSchemaChanged =
-      (aSchema[i].hasCurrent != aSchema[i].hasSource)
-      || (aSchema[i].hasCurrent && aSchema[i].hasSource
-          && strcmp(aSchema[i].zCurrentSql ? aSchema[i].zCurrentSql : "",
-                    aSchema[i].zSourceSql ? aSchema[i].zSourceSql : "")!=0);
-    if( bSchemaChanged ){
-      rc = doltliteCheckoutRebuildTable(db, zName, aSchema[i].hasCurrent,
-               aSchema[i].hasSource ? aSchema[i].zSourceSql : 0);
-      if( rc!=SQLITE_OK ) break;
-      aSchema[i].rebuilt = 1;
-    }
-    if( aSchema[i].hasSource ){
-      rc = doltliteCheckoutReconcileTableIndexes(db, aRestoreSchema, nRestoreSchema, zName);
-      if( rc==SQLITE_OK ){
-        rc = checkoutReconcileVtabShadowIndexes(db, aRestoreSchema,
-                                                nRestoreSchema, zName);
-      }
-      if( rc!=SQLITE_OK ){
-        if( rc==SQLITE_ERROR ){
-          sqlite3_result_error(context, sqlite3_errmsg(db), -1);
-        }
-        break;
-      }
-    }
-  }
-  if( rc==SQLITE_OK && restoreSchemas ){
-    rc = doltliteCheckoutRestoreSchemas(db, context, aSourceSchema,
-                                        nSourceSchema);
-  }
-  rc = doltliteResumeForeignKeys(db, fkeys, rc);
+  rc = checkoutTablesApplyDdl(db, context, argv, iFirstName, nNames, &c);
   if( rc!=SQLITE_OK ) goto checkout_tables_done;
 
   rc = doltliteFlushCatalogToHash(db, &workingHash);
-  if( rc!=SQLITE_OK ) goto checkout_tables_done;
-  rc = doltliteLoadCatalog(db, &workingHash, &aWorking, &nWorking, 0);
-  if( rc!=SQLITE_OK ) goto checkout_tables_done;
-
-  for(i=0; i<nNames; i++){
-    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
-    struct TableEntry *aRestore = aSchema[i].fromHead ? aHeadSource : aSource;
-    int nRestore = aSchema[i].fromHead ? nHeadSource : nSource;
-    int srcIdx = -1, workIdx = -1;
-    if( !zName ) continue;
-    if( aSchema[i].isSchemas || aSchema[i].isDatabase ) continue;
-
-    for(j=0; j<nRestore; j++){
-      if( aRestore[j].zName && sqlite3_stricmp(aRestore[j].zName, zName)==0 ){
-        srcIdx = j; break;
-      }
-    }
-    for(j=0; j<nWorking; j++){
-      if( aWorking[j].zName && sqlite3_stricmp(aWorking[j].zName, zName)==0 ){
-        workIdx = j; break;
-      }
-    }
-
-    if( srcIdx<0 && workIdx<0 ){
-      if( (aSchema[i].rebuilt || bDropIfAbsent) && !aSchema[i].hasSource ){
-        continue;
-      }
-      if( doltliteSchemaSqlIsVirtualTable(aSchema[i].zSourceSql)
-       || doltliteSchemaSqlIsVirtualTable(aSchema[i].zCurrentSql) ) continue;
-      rc = checkoutSetMissing(pzMissing, zName);
-      goto checkout_tables_done;
-    }
-
-    if( srcIdx<0 ){
-      doltliteCatalogRemoveAt(aWorking, &nWorking, workIdx);
-    }else{
-      rc = checkoutInstallSourceEntry(&aWorking, &nWorking,
-                                      &aRestore[srcIdx],
-                                      aRestore[srcIdx].zName, workIdx);
-      if( rc!=SQLITE_OK ) goto checkout_tables_done;
-    }
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalog(db, &workingHash, &c.aWorking, &c.nWorking, 0);
   }
-
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingHash,
-                             &aWorkSchema, &nWorkSchema);
-  if( rc!=SQLITE_OK ) goto checkout_tables_done;
-  for(i=0; i<nNames; i++){
-    const char *zName = (const char*)sqlite3_value_text(argv[iFirstName + i]);
-    struct TableEntry *aRestore = aSchema[i].fromHead ? aHeadSource : aSource;
-    int nRestore = aSchema[i].fromHead ? nHeadSource : nSource;
-    SchemaEntry *aRestoreSchema = aSchema[i].fromHead ? aHeadSchema : aSourceSchema;
-    int nRestoreSchema = aSchema[i].fromHead ? nHeadSchema : nSourceSchema;
-    if( !zName ) continue;
-    checkoutAdoptSourceIndexRoots(aWorking, nWorking,
-                                  aWorkSchema, nWorkSchema,
-                                  aRestore, nRestore,
-                                  aRestoreSchema, nRestoreSchema, zName);
-    rc = checkoutAdoptVtabShadows(db, &aWorking, &nWorking,
-                                  aRestore, nRestore,
-                                  aWorkSchema, nWorkSchema,
-                                  aRestoreSchema, nRestoreSchema,
-                                  zName);
-    if( rc!=SQLITE_OK ) goto checkout_tables_done;
+  if( rc==SQLITE_OK ){
+    rc = checkoutTablesSwapCatalogEntries(db, cs, argv, iFirstName, nNames,
+                                          bDropIfAbsent, pzMissing,
+                                          &workingHash, &c);
   }
+  if( rc!=SQLITE_OK ) goto checkout_tables_done;
 
-  {
-    rc = doltliteWriteCatalogEntries(db, cs, aWorking, nWorking,
-                                     restoreDatabase ? &sourceCatHash : 0,
-                                     &newWorkingHash);
+  rc = doltliteWriteCatalogEntries(db, cs, c.aWorking, c.nWorking,
+                                   c.restoreDatabase ? &sourceCatHash : 0,
+                                   &newWorkingHash);
+  if( rc==SQLITE_OK ){
+    VTable **apRb = 0;
+    int nRb = 0;
+    rc = vtabCollectNamed(db, argv, iFirstName, nNames, &apRb, &nRb);
     if( rc==SQLITE_OK ){
-      VTable **apRb = 0;
-      int nRb = 0;
-      rc = vtabCollectNamed(db, argv, iFirstName, nNames, &apRb, &nRb);
-      if( rc==SQLITE_OK ){
-        rc = doltliteSwitchCatalog(db, &newWorkingHash);
-        if( rc==SQLITE_OK && zSourceRef ){
-          rc = doltliteStageNamedTables(db, context, cs, &newWorkingHash,
-                                        nNames, argv+iFirstName, 0, bDropIfAbsent);
-        }
-        if( rc==SQLITE_OK ) rc = doltlitePersistWorkingSet(db);
-        if( rc==SQLITE_OK ){
-          /* Adopted shadows replace this table's storage. Pending terms
-          ** from before the swap must not be written into them. */
-          vtabRollbackNamed(db, apRb, nRb);
-        }
+      rc = doltliteSwitchCatalog(db, &newWorkingHash);
+      if( rc==SQLITE_OK && zSourceRef ){
+        rc = doltliteStageNamedTables(db, context, cs, &newWorkingHash,
+                                      nNames, argv+iFirstName, 0, bDropIfAbsent);
       }
-      sqlite3_free(apRb);
+      if( rc==SQLITE_OK ) rc = doltlitePersistWorkingSet(db);
+      if( rc==SQLITE_OK ){
+        /* Adopted shadows replace this table's storage. Pending terms
+        ** from before the swap must not be written into them. */
+        vtabRollbackNamed(db, apRb, nRb);
+      }
     }
+    sqlite3_free(apRb);
   }
 
 checkout_tables_done:
@@ -1195,13 +1195,13 @@ checkout_tables_done:
       doltliteTxnStateClear(&savedState);
     }
   }
-  freeSchemaEntries(aHeadSchema, nHeadSchema);
-  doltliteFreeCatalog(aHeadSource, nHeadSource);
-  freeSchemaEntries(aSourceSchema, nSourceSchema);
-  freeSchemaEntries(aWorkSchema, nWorkSchema);
-  checkoutSchemaInfoClear(aSchema, nNames);
-  doltliteFreeCatalog(aWorking, nWorking);
-  doltliteFreeCatalog(aSource, nSource);
+  freeSchemaEntries(c.aHeadSchema, c.nHeadSchema);
+  doltliteFreeCatalog(c.aHeadSource, c.nHeadSource);
+  freeSchemaEntries(c.aSourceSchema, c.nSourceSchema);
+  freeSchemaEntries(c.aWorkSchema, c.nWorkSchema);
+  checkoutSchemaInfoClear(c.aSchema, nNames);
+  doltliteFreeCatalog(c.aWorking, c.nWorking);
+  doltliteFreeCatalog(c.aSource, c.nSource);
   return rc;
 }
 
@@ -1256,6 +1256,210 @@ static void checkoutDetachedHeadError(sqlite3_context *ctx, sqlite3 *db){
       "<new_branch_name>)");
 }
 
+static int checkoutRejectActiveOps(sqlite3_context *ctx, sqlite3 *db){
+  u8 isMerging = 0;
+  ProllyHash mergeCommit;
+  doltliteGetSessionMergeState(db, &isMerging, &mergeCommit, 0);
+  if( isMerging ){
+    doltliteVcResultError(ctx, db,
+        "unresolved merge conflicts \xe2\x80\x94 commit or abort first");
+    return SQLITE_ERROR;
+  }
+  if( doltliteSessionHasUnresolvedConflicts(db) ){
+    doltliteVcResultError(ctx, db,
+        "unresolved conflicts \xe2\x80\x94 resolve them or roll back first");
+    return SQLITE_ERROR;
+  }
+  if( !prollyHashIsEmpty(&mergeCommit)
+   && doltliteSessionHasConstraintViolations(db) ){
+    doltliteVcResultError(ctx, db,
+        "unresolved constraint violations \xe2\x80\x94 resolve them or abort first");
+    return SQLITE_ERROR;
+  }
+  if( doltliteSessionHasPendingReplayCommit(db) ){
+    u8 replayKind = 0;
+    doltliteGetSessionReplayState(db, &replayKind, 0, 0, 0, 0);
+    doltliteVcResultError(ctx, db,
+      replayKind==DOLTLITE_REPLAY_REVERT
+        ? "revert in progress \xe2\x80\x94 commit, continue, or abort first"
+        : "cherry-pick in progress \xe2\x80\x94 commit, continue, or abort first");
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
+static int checkoutValidateCreateBranch(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  int argc,
+  sqlite3_value **argv,
+  const char *zBranch,
+  int forceBranch,
+  BranchMutationCtx *pCreate
+){
+  const char *zNeedName = forceBranch ? "branch name required after -B"
+                                      : "branch name required after -b";
+  int rc;
+  if( argc>1 ){ doltliteVcResultError(ctx, db, "too many arguments"); return SQLITE_ERROR; }
+  if( branchNameEmpty(zBranch) ){ doltliteVcResultError(ctx, db, zNeedName); return SQLITE_ERROR; }
+  if( !doltliteUserRefNameIsValid(zBranch) ){
+    doltliteVcResultError(ctx, db, "invalid branch name");
+    return SQLITE_ERROR;
+  }
+  if( argc>=1 ){
+    const char *zStart = (const char*)sqlite3_value_text(argv[0]);
+    if( !zStart || doltliteResolveRef(db, zStart, &pCreate->head)!=SQLITE_OK ){
+      doltliteVcResultError(ctx, db, "start point not found");
+      return SQLITE_ERROR;
+    }
+  }else{
+    rc = doltliteSyncSessionToBranchTip(db);
+    if( rc!=SQLITE_OK ){
+      (void)doltliteVcSealSavepointError(db);
+      sqlite3_result_error_code(ctx, rc);
+      return rc;
+    }
+    doltliteGetSessionHead(db, &pCreate->head);
+    if( prollyHashIsEmpty(&pCreate->head) ){
+      doltliteVcResultError(ctx, db, "no commits yet — commit first");
+      return SQLITE_ERROR;
+    }
+  }
+  pCreate->zName = zBranch;
+  pCreate->force = forceBranch;
+  return SQLITE_OK;
+}
+
+static int checkoutValidateDetachedTarget(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  int argc,
+  const char *zBranch,
+  int createBranch,
+  int iEndOptions
+){
+  ProllyHash probe;
+  if( createBranch ){
+    doltliteVcResultError(ctx, db,
+        "unable to create new branch in a read-only database");
+    return SQLITE_ERROR;
+  }
+  if( argc!=1 || iEndOptions==0 ){
+    doltliteVcResultError(ctx, db, "no current branch");
+    return SQLITE_ERROR;
+  }
+  if( chunkStoreFindTag(cs, zBranch, &probe)==SQLITE_OK
+   && !prollyHashIsEmpty(&probe) ){
+    checkoutDetachedHeadError(ctx, db);
+    return SQLITE_ERROR;
+  }
+  if( chunkStoreFindBranch(cs, zBranch, &probe)!=SQLITE_OK ){
+    if( doltliteResolveRef(db, zBranch, &probe)==SQLITE_OK ){
+      checkoutDetachedHeadError(ctx, db);
+    }else{
+      char *zErr = sqlite3_mprintf("no such branch or table: %s", zBranch);
+      doltliteVcResultError(ctx, db,
+          zErr ? zErr : "no such branch or table");
+      sqlite3_free(zErr);
+    }
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
+static int checkoutCheckAmbiguousTrackingTable(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zBranch
+){
+  ProllyHash probe;
+  int hasTable = 0;
+  char *zLiveSql = 0;
+  int trc;
+
+  if( chunkStoreFindBranch(cs, zBranch, &probe)==SQLITE_OK ){
+    return SQLITE_OK;
+  }
+  trc = doltliteLoadLiveTableSql(db, zBranch, &hasTable, &zLiveSql);
+  sqlite3_free(zLiveSql);
+  if( trc!=SQLITE_OK ){
+    (void)doltliteVcSealSavepointError(db);
+    sqlite3_result_error_code(ctx, trc);
+    return trc;
+  }
+  if( hasTable && checkoutTrackingNameExists(cs, zBranch) ){
+    char *zErr = sqlite3_mprintf(
+        "'%s' could be both a local table and a tracking branch.\n"
+        "Please use -- to disambiguate.", zBranch);
+    doltliteVcResultError(ctx, db, zErr ? zErr
+        : "could be both a local table and a tracking branch");
+    sqlite3_free(zErr);
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
+static void checkoutFinishBranchResult(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  int rc,
+  int hadExplicitTxn,
+  int isCreateAndSwitch,
+  const CheckoutMutationCtx *pM
+){
+  if( rc==SQLITE_EMPTY ){
+    doltliteVcResultError(ctx, db, "target branch has no commits");
+    return;
+  }
+  if( rc==SQLITE_BUSY_SNAPSHOT ){
+    (void)doltliteVcSealSavepointError(db);
+    sqlite3_result_error(ctx, "cannot checkout: another connection changed "
+        "this branch after the transaction began; roll back and retry", -1);
+    sqlite3_result_error_code(ctx, SQLITE_BUSY_SNAPSHOT);
+    return;
+  }
+  if( rc==SQLITE_BUSY ){
+    /* Keep SQLITE_BUSY so clients/busy_timeout treat peer lock as retryable. */
+    (void)doltliteVcSealSavepointError(db);
+    if( doltliteSessionBranchGone(db) ){
+      doltliteCmdResultWriteTxnError(ctx, db, SQLITE_BUSY);
+      return;
+    }
+    sqlite3_result_error(ctx, "database is locked by another connection", -1);
+    sqlite3_result_error_code(ctx, SQLITE_BUSY);
+    return;
+  }
+  if( rc==SQLITE_NOMEM ){
+    (void)doltliteVcSealSavepointError(db);
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  if( rc!=SQLITE_OK ){
+    (void)doltliteVcSealSavepointError(db);
+    doltliteVcResultErrorCode(ctx, db, "checkout failed", rc);
+    return;
+  }
+  if( hadExplicitTxn
+   && (isCreateAndSwitch || pM->createdFromTracking || pM->oldBranchMissing
+       || doltliteSavepointIsTopLevelTxn(db)) ){
+    rc = doltliteVcSealBranchStyleTxn(db);
+    if( rc!=SQLITE_OK ){
+      doltliteVcResultSealError(ctx, db, rc);
+      return;
+    }
+    doltliteAdoptRollbackBaseline(db, &pM->targetCatHash);
+  }else if( hadExplicitTxn ){
+    if( doltliteMarkTxnCheckout(db, pM->haveOldState ? &pM->oldCatHash : 0,
+                                &pM->targetCatHash)!=SQLITE_OK ){
+      sqlite3_result_error_nomem(ctx);
+      return;
+    }
+  }
+  sqlite3_result_int(ctx, 0);
+}
+
 static void doltCheckoutParsedFunc(
   sqlite3_context *ctx,
   int argc,
@@ -1300,87 +1504,19 @@ static void doltCheckoutParsedFunc(
   if( hadExplicitTxn && doltliteNoteTxnLeaving(db) ){ sqlite3_result_error_nomem(ctx); return; }
 
   if( doltliteIsDetached(db) ){
-    ProllyHash probe;
-    if( createBranch ){
-      doltliteVcResultError(ctx, db,
-          "unable to create new branch in a read-only database");
-      return;
-    }
-    if( argc!=1 || iEndOptions==0 ){
-      doltliteVcResultError(ctx, db, "no current branch");
-      return;
-    }
-    if( chunkStoreFindTag(cs, zBranch, &probe)==SQLITE_OK
-     && !prollyHashIsEmpty(&probe) ){
-      checkoutDetachedHeadError(ctx, db);
-      return;
-    }
-    if( chunkStoreFindBranch(cs, zBranch, &probe)!=SQLITE_OK ){
-      if( doltliteResolveRef(db, zBranch, &probe)==SQLITE_OK ){
-        checkoutDetachedHeadError(ctx, db);
-      }else{
-        char *zErr = sqlite3_mprintf("no such branch or table: %s", zBranch);
-        doltliteVcResultError(ctx, db,
-            zErr ? zErr : "no such branch or table");
-        sqlite3_free(zErr);
-      }
+    if( checkoutValidateDetachedTarget(ctx, db, cs, argc, zBranch,
+                                       createBranch, iEndOptions)!=SQLITE_OK ){
       return;
     }
   }
 
-  {
-    u8 isMerging = 0; ProllyHash mergeCommit;
-    doltliteGetSessionMergeState(db, &isMerging, &mergeCommit, 0);
-    if( isMerging ){ doltliteVcResultError(ctx, db, "unresolved merge conflicts \xe2\x80\x94 commit or abort first"); return; }
-    if( doltliteSessionHasUnresolvedConflicts(db) ){ doltliteVcResultError(ctx, db, "unresolved conflicts \xe2\x80\x94 resolve them or roll back first"); return; }
-    if( !prollyHashIsEmpty(&mergeCommit) && doltliteSessionHasConstraintViolations(db) ){ doltliteVcResultError(ctx, db, "unresolved constraint violations \xe2\x80\x94 resolve them or abort first"); return; }
-    if( doltliteSessionHasPendingReplayCommit(db) ){
-      u8 replayKind = 0;
-      doltliteGetSessionReplayState(db, &replayKind, 0, 0, 0, 0);
-      doltliteVcResultError(ctx, db,
-        replayKind==DOLTLITE_REPLAY_REVERT
-          ? "revert in progress \xe2\x80\x94 commit, continue, or abort first"
-          : "cherry-pick in progress \xe2\x80\x94 commit, continue, or abort first");
-      return;
-    }
-  }
+  if( checkoutRejectActiveOps(ctx, db)!=SQLITE_OK ) return;
 
   if( createBranch ){
-    const char *zNeedName = forceBranch ? "branch name required after -B"
-                                        : "branch name required after -b";
-    if( argc>1 ){ doltliteVcResultError(ctx, db, "too many arguments"); return; }
-    if( branchNameEmpty(zBranch) ){ doltliteVcResultError(ctx, db, zNeedName); return; }
-    if( !doltliteUserRefNameIsValid(zBranch) ){
-      doltliteVcResultError(ctx, db, "invalid branch name");
+    if( checkoutValidateCreateBranch(ctx, db, argc, argv, zBranch,
+                                     forceBranch, &branchCreate)!=SQLITE_OK ){
       return;
     }
-
-    if( argc>=1 ){
-      const char *zStart = (const char*)sqlite3_value_text(argv[0]);
-      if( !zStart ){
-        doltliteVcResultError(ctx, db, "start point not found");
-        return;
-      }
-      rc = doltliteResolveRef(db, zStart, &branchCreate.head);
-      if( rc!=SQLITE_OK ){
-        doltliteVcResultError(ctx, db, "start point not found");
-        return;
-      }
-    }else{
-      rc = doltliteSyncSessionToBranchTip(db);
-      if( rc!=SQLITE_OK ){
-        (void)doltliteVcSealSavepointError(db);
-        sqlite3_result_error_code(ctx, rc);
-        return;
-      }
-      doltliteGetSessionHead(db, &branchCreate.head);
-      if( prollyHashIsEmpty(&branchCreate.head) ){
-        doltliteVcResultError(ctx, db, "no commits yet — commit first");
-        return;
-      }
-    }
-    branchCreate.zName = zBranch;
-    branchCreate.force = forceBranch;
     m.pCreate = &branchCreate;
     isCreateAndSwitch = 1;
   }
@@ -1426,26 +1562,8 @@ static void doltCheckoutParsedFunc(
   /* A table and a tracking branch of the same name is ambiguous.
   ** `name --` chooses the branch; `-- name` already checked out the table. */
   if( !createBranch && argc==1 && iEndOptions<0 ){
-    ProllyHash probe;
-    if( chunkStoreFindBranch(cs, zBranch, &probe)!=SQLITE_OK ){
-      int hasTable = 0;
-      char *zLiveSql = 0;
-      int trc = doltliteLoadLiveTableSql(db, zBranch, &hasTable, &zLiveSql);
-      sqlite3_free(zLiveSql);
-      if( trc!=SQLITE_OK ){
-        (void)doltliteVcSealSavepointError(db);
-        sqlite3_result_error_code(ctx, trc);
-        return;
-      }
-      if( hasTable && checkoutTrackingNameExists(cs, zBranch) ){
-        char *zErr = sqlite3_mprintf(
-            "'%s' could be both a local table and a tracking branch.\n"
-            "Please use -- to disambiguate.", zBranch);
-        doltliteVcResultError(ctx, db, zErr ? zErr
-            : "could be both a local table and a tracking branch");
-        sqlite3_free(zErr);
-        return;
-      }
+    if( checkoutCheckAmbiguousTrackingTable(ctx, db, cs, zBranch)!=SQLITE_OK ){
+      return;
     }
   }
 
@@ -1476,7 +1594,9 @@ static void doltCheckoutParsedFunc(
     rc = doltliteEnsureWriteTxnAndSavepoints(db);
     if( rc!=SQLITE_OK ){
       sqlite3_free(zCurrentBranch);
-      goto checkout_done;
+      checkoutFinishBranchResult(ctx, db, rc, hadExplicitTxn,
+                                 isCreateAndSwitch, &m);
+      return;
     }
   }
   m.haveOldState = 1;
@@ -1506,56 +1626,8 @@ static void doltCheckoutParsedFunc(
     sqlite3_free(zMissing);
     return;
   }
-checkout_done:
-  if( rc==SQLITE_EMPTY ){
-    doltliteVcResultError(ctx, db, "target branch has no commits");
-    return;
-  }
-  if( rc==SQLITE_BUSY_SNAPSHOT ){
-    (void)doltliteVcSealSavepointError(db);
-    sqlite3_result_error(ctx, "cannot checkout: another connection changed "
-        "this branch after the transaction began; roll back and retry", -1);
-    sqlite3_result_error_code(ctx, SQLITE_BUSY_SNAPSHOT);
-    return;
-  }
-  if( rc==SQLITE_BUSY ){
-    /* Keep SQLITE_BUSY so clients/busy_timeout treat peer lock as retryable. */
-    (void)doltliteVcSealSavepointError(db);
-    if( doltliteSessionBranchGone(db) ){
-      doltliteCmdResultWriteTxnError(ctx, db, SQLITE_BUSY);
-      return;
-    }
-    sqlite3_result_error(ctx, "database is locked by another connection", -1);
-    sqlite3_result_error_code(ctx, SQLITE_BUSY);
-    return;
-  }
-  if( rc==SQLITE_NOMEM ){
-    (void)doltliteVcSealSavepointError(db);
-    sqlite3_result_error_nomem(ctx);
-    return;
-  }
-  if( rc!=SQLITE_OK ){
-    (void)doltliteVcSealSavepointError(db);
-    doltliteVcResultErrorCode(ctx, db, "checkout failed", rc);
-    return;
-  }
-  if( hadExplicitTxn
-   && (isCreateAndSwitch || m.createdFromTracking || m.oldBranchMissing
-       || doltliteSavepointIsTopLevelTxn(db)) ){
-    rc = doltliteVcSealBranchStyleTxn(db);
-    if( rc!=SQLITE_OK ){
-      doltliteVcResultSealError(ctx, db, rc);
-      return;
-    }
-    doltliteAdoptRollbackBaseline(db, &m.targetCatHash);
-  }else if( hadExplicitTxn ){
-    if( doltliteMarkTxnCheckout(db, m.haveOldState ? &m.oldCatHash : 0,
-                                &m.targetCatHash)!=SQLITE_OK ){
-      sqlite3_result_error_nomem(ctx);
-      return;
-    }
-  }
-  sqlite3_result_int(ctx, 0);
+  checkoutFinishBranchResult(ctx, db, rc, hadExplicitTxn,
+                             isCreateAndSwitch, &m);
 }
 
 void doltCheckoutFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){

@@ -84,6 +84,37 @@ vc_oracle_translate_for_dolt() {
   printf '%s\n' "$1" | sed -E 's/SELECT[[:space:]]+(dolt_[a-z_]+\()/CALL \1/g'
 }
 
+# Extends vc_oracle_translate_for_dolt() to also rewrite DoltLite's
+# dolt_diff_<table>(args...) TVF calls to Dolt's dolt_diff(args..., "<table>"),
+# while preserving dolt_diff_stat(...) and dolt_diff_summary(...).
+vc_oracle_translate_diff_for_dolt() {
+  vc_oracle_translate_for_dolt "$1" | sed -E '
+    s/dolt_diff_(stat|summary)([^a-zA-Z0-9_])/@@DOLT_DIFF_\1@@\2/g
+    s/dolt_diff_([a-zA-Z0-9_]+)\(([^)]*)\)/dolt_diff(\2, "\1")/g
+    s/@@DOLT_DIFF_(stat|summary)@@/dolt_diff_\1/g
+  '
+}
+
+vc_oracle_pass() {
+  pass=$((pass+1))
+  echo "  PASS: $1"
+}
+
+vc_oracle_fail() {
+  fail=$((fail+1))
+  FAILED_NAMES="$FAILED_NAMES $1"
+  echo "  FAIL: $1"
+}
+
+vc_oracle_dl() {
+  vc_oracle_run_doltlite "$@" 2>/dev/null
+}
+
+vc_oracle_dlq() {
+  local db="$1" sql="$2"
+  printf ".headers off\n.mode list\n%s\n" "$sql" | vc_oracle_run_doltlite "$db" 2>/dev/null
+}
+
 vc_oracle_init_repo() {
   "$DOLT" init --name oracle --email oracle@test >/dev/null 2>"${1:-/dev/null}"
 }
@@ -119,21 +150,7 @@ vc_oracle_run_doltlite_script() {
   printf '%s\n' "$sql" | vc_oracle_run_doltlite "${5:---${VC_ORACLE_EXPECTATION:-success}}" "$db" >"$out" 2>"$err"
 }
 
-vc_oracle_run_dolt_script() {
-  local repo="$1"
-  local out="$2"
-  local err="$3"
-  local sql="$4"
-  shift 4
-  : > "$out"
-  (
-    cd "$repo" 2>"$err" || exit 1
-    vc_oracle_init_repo "$err" || exit $?
-    printf '%s\n' "$sql" | "$DOLT" sql -c "$@" >"$out" 2>"$err"
-  )
-}
-
-vc_oracle_run_dolt_script_for_error() {
+_vc_oracle_run_dolt_sql_script() {
   local repo="$1"
   local out="$2"
   local err="$3"
@@ -145,6 +162,16 @@ vc_oracle_run_dolt_script_for_error() {
     vc_oracle_init_repo "$err" || exit $?
     printf '%s\n' "$sql" | "$DOLT" sql "$@" >"$out" 2>"$err"
   )
+}
+
+vc_oracle_run_dolt_script() {
+  local repo="$1" out="$2" err="$3" sql="$4"
+  shift 4
+  _vc_oracle_run_dolt_sql_script "$repo" "$out" "$err" "$sql" -c "$@"
+}
+
+vc_oracle_run_dolt_script_for_error() {
+  _vc_oracle_run_dolt_sql_script "$@"
 }
 
 # Inside BEGIN, run CALL between a savepoint and ROLLBACK TO it, then COMMIT.

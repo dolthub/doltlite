@@ -1,10 +1,7 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include "sqlite3.h"
 #include "chunk_store_int.h"
 #include "doltlite_internal.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_sql.h"
 
 #ifndef _WIN32
 # include <unistd.h>
@@ -13,43 +10,12 @@
 # include <fcntl.h>
 #endif
 
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static void rm_db(const char *zPath){
-  char zBuf[512];
-  remove(zPath);
-  snprintf(zBuf, sizeof(zBuf), "%s-lock", zPath);
-  remove(zBuf);
-  snprintf(zBuf, sizeof(zBuf), "%s-wal", zPath);
-  remove(zBuf);
-}
-
-static int exec_sql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  if( zErr ){
-    fprintf(stderr, "exec error: %s\n", zErr);
-    sqlite3_free(zErr);
-  }
-  return rc;
-}
-
 static int create_committed_db(const char *zPath){
   sqlite3 *db = 0;
   int rc;
   rc = sqlite3_open(zPath, &db);
   if( rc!=SQLITE_OK ) return rc;
-  rc = exec_sql(db,
+  rc = dlExecSql(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
     "INSERT INTO t VALUES(1,'a');"
     "SELECT dolt_commit('-A','-m','init');"
@@ -70,7 +36,7 @@ static void test_fork_child_does_not_keep_parent_lock(void){
   int rc;
 
   printf("--- fork child does not keep released chunk-store lock ---\n");
-  rm_db(zPath);
+  dlTestRemoveDb(zPath);
   rc = create_committed_db(zPath);
   check("fork_lock_setup_db", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) return;
@@ -118,7 +84,7 @@ static void test_fork_child_does_not_keep_parent_lock(void){
 
   waitpid(pid, &status, 0);
   check("fork_lock_child_exit_ok", WIFEXITED(status) && WEXITSTATUS(status)==0);
-  rm_db(zPath);
+  dlTestRemoveDb(zPath);
 #endif
 }
 
@@ -203,14 +169,14 @@ static void test_unlinked_graph_lock(int cached){
   sqlite3_stmt *stmt = 0;
   int rc;
 
-  rm_db(zPath);
+  dlTestRemoveDb(zPath);
   check("unlink_setup", create_committed_db(zPath)==SQLITE_OK);
   check("unlink_open", sqlite3_open(zPath, &db)==SQLITE_OK);
   if( cached ){
     check("unlink_cached_open", sqlite3_open(zPath, &peer)==SQLITE_OK);
-    check("unlink_cached_lock", exec_sql(peer, "BEGIN IMMEDIATE; ROLLBACK")==SQLITE_OK);
+    check("unlink_cached_lock", dlExecSql(peer, "BEGIN IMMEDIATE; ROLLBACK")==SQLITE_OK);
   }
-  check("unlink_writer_begin", exec_sql(db,
+  check("unlink_writer_begin", dlExecSql(db,
     "BEGIN IMMEDIATE; INSERT INTO t VALUES(2,'owner')")==SQLITE_OK);
   check("unlink_sidecar_removed", remove(zLock)==0);
 
@@ -227,10 +193,10 @@ static void test_unlinked_graph_lock(int cached){
   check("unlink_reader_open", sqlite3_open(zPath, &reader)==SQLITE_OK);
   check("unlink_reader_close", sqlite3_close(reader)==SQLITE_OK);
   check_process_busy(zPath, "unlink_process_busy_after_reader_close");
-  check("unlink_owner_commit", exec_sql(db, "COMMIT")==SQLITE_OK);
-  check("unlink_peer_retry", exec_sql(peer,
+  check("unlink_owner_commit", dlExecSql(db, "COMMIT")==SQLITE_OK);
+  check("unlink_peer_retry", dlExecSql(peer,
     "INSERT INTO t VALUES(3,'peer'); SELECT dolt_commit('-Am','both')")==SQLITE_OK);
-  check("unlink_old_handle_retry", exec_sql(db,
+  check("unlink_old_handle_retry", dlExecSql(db,
     "INSERT INTO t VALUES(4,'owner-again')")==SQLITE_OK);
   sqlite3_close(peer);
   sqlite3_close(db);
@@ -246,8 +212,7 @@ static void test_unlinked_graph_lock(int cached){
                            && strcmp((const char*)sqlite3_column_text(stmt,0),"ok")==0);
   sqlite3_finalize(stmt);
   sqlite3_close(db);
-  rm_db(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 #endif
 }
 
@@ -259,13 +224,13 @@ static void test_unlinked_lock_replacement(int backup){
   ChunkStore *cs;
   int rc;
 
-  rm_db(zPath);
+  dlTestRemoveDb(zPath);
   check("unlink_replace_setup", create_committed_db(zPath)==SQLITE_OK);
   check("unlink_replace_open", sqlite3_open(zPath, &db)==SQLITE_OK);
   cs = doltliteGetChunkStore(db);
   if( backup ){
     check("unlink_replace_source", sqlite3_open(":memory:", &src)==SQLITE_OK);
-    check("unlink_replace_source_rows", exec_sql(src,
+    check("unlink_replace_source_rows", dlExecSql(src,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'replacement')")==SQLITE_OK);
   }
   sqlite3_mutex_enter(sqlite3_db_mutex(db));
@@ -290,17 +255,16 @@ static void test_unlinked_lock_replacement(int backup){
       "SELECT dolt_branch('peer')",0,0,0)==SQLITE_BUSY);
     check_process_busy(zPath, "unlink_replace_process_busy");
     chunkStoreUnlock(cs);
-    check("unlink_replace_retry", exec_sql(peer,
+    check("unlink_replace_retry", dlExecSql(peer,
       "INSERT INTO t VALUES(2,'peer'); SELECT dolt_commit('-Am','peer')")==SQLITE_OK);
-    check("unlink_replace_owner_retry", exec_sql(db,
+    check("unlink_replace_owner_retry", dlExecSql(db,
       "INSERT INTO t VALUES(3,'owner')")==SQLITE_OK);
   }
   sqlite3_mutex_leave(sqlite3_db_mutex(db));
   sqlite3_close(peer);
   sqlite3_close(src);
   sqlite3_close(db);
-  rm_db(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 #else
   (void)backup;
 #endif
@@ -319,7 +283,7 @@ static void test_zero_byte_open_keeps_peer_lock(int readOnlyFirst){
   int rc;
 
   printf("--- opening a 0-byte file keeps a peer connection's locks ---\n");
-  rm_db(zPath);
+  dlTestRemoveDb(zPath);
   f = fopen(zPath, "wb");
   check("zero_lock_create_empty", f!=0);
   if( !f ) return;
@@ -328,13 +292,13 @@ static void test_zero_byte_open_keeps_peer_lock(int readOnlyFirst){
   if( readOnlyFirst ){
     check("zero_lock_readonly_peer_open", sqlite3_open_v2(zPath, &peer,
         SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
-    check("zero_lock_readonly_peer_empty", exec_sql(peer,
+    check("zero_lock_readonly_peer_empty", dlExecSql(peer,
         "SELECT count(*) FROM sqlite_master")==SQLITE_OK);
   }
   rc = sqlite3_open_v2(zUri, &owner,
     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0);
   check("zero_lock_owner_open", rc==SQLITE_OK);
-  check("zero_lock_owner_begin", exec_sql(owner,
+  check("zero_lock_owner_begin", dlExecSql(owner,
     "BEGIN IMMEDIATE; CREATE TABLE s(x)")==SQLITE_OK);
   if( !readOnlyFirst ){
     check("zero_lock_peer_open", sqlite3_open(zPath, &peer)==SQLITE_OK);
@@ -363,7 +327,7 @@ static void test_zero_byte_open_keeps_peer_lock(int readOnlyFirst){
   check("zero_lock_owner_keeps_reserved_lock",
         pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==0);
 
-  check("zero_lock_owner_commit", exec_sql(owner, "COMMIT")==SQLITE_OK);
+  check("zero_lock_owner_commit", dlExecSql(owner, "COMMIT")==SQLITE_OK);
   sqlite3_close(peer);
   sqlite3_close(owner);
 
@@ -379,21 +343,10 @@ static void test_zero_byte_open_keeps_peer_lock(int readOnlyFirst){
         && strcmp((const char*)sqlite3_column_text(stmt, 0), "s")==0);
   sqlite3_finalize(stmt);
   sqlite3_close(owner);
-  rm_db(zPath);
+  dlTestRemoveDb(zPath);
 #else
   (void)readOnlyFirst;
 #endif
-}
-
-static int count_rows(sqlite3 *db, const char *zSql){
-  sqlite3_stmt *stmt = 0;
-  int n = -1;
-  if( sqlite3_prepare_v2(db, zSql, -1, &stmt, 0)==SQLITE_OK
-   && sqlite3_step(stmt)==SQLITE_ROW ){
-    n = sqlite3_column_int(stmt, 0);
-  }
-  sqlite3_finalize(stmt);
-  return n;
 }
 
 static void test_zero_byte_peer_follows_sqlite_creator(void){
@@ -406,8 +359,7 @@ static void test_zero_byte_peer_follows_sqlite_creator(void){
   int rc;
 
   printf("--- a peer of a SQLite creator on a 0-byte file sees its tables ---\n");
-  rm_db(zPath);
-  remove(DOLTLITE_TEST_TMPDIR "/.test_zero_byte_creator.db-lock");
+  dlTestRemoveDb(zPath);
   f = fopen(zPath, "wb");
   check("creator_create_empty", f!=0);
   if( !f ) return;
@@ -416,14 +368,14 @@ static void test_zero_byte_peer_follows_sqlite_creator(void){
   rc = sqlite3_open_v2(zUri, &creator,
     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0);
   check("creator_open", rc==SQLITE_OK);
-  check("creator_begin", exec_sql(creator,
+  check("creator_begin", dlExecSql(creator,
     "BEGIN IMMEDIATE; CREATE TABLE s(a); INSERT INTO s VALUES('stock1')")==SQLITE_OK);
   check("creator_peer_open", sqlite3_open(zPath, &peer)==SQLITE_OK);
   check("creator_peer_sees_empty",
-        count_rows(peer, "SELECT count(*) FROM sqlite_master")==0);
-  check("creator_commit", exec_sql(creator, "COMMIT")==SQLITE_OK);
+        dlQueryInt64(peer, "SELECT count(*) FROM sqlite_master", -1)==0);
+  check("creator_commit", dlExecSql(creator, "COMMIT")==SQLITE_OK);
   check("creator_peer_sees_table",
-        count_rows(peer, "SELECT count(*) FROM s")==1);
+        dlQueryInt64(peer, "SELECT count(*) FROM s", -1)==1);
   rc = sqlite3_prepare_v2(peer, "SELECT doltlite_engine()", -1, &stmt, 0);
   check("creator_peer_on_sqlite_engine", rc==SQLITE_OK
         && sqlite3_step(stmt)==SQLITE_ROW
@@ -436,7 +388,7 @@ static void test_zero_byte_peer_follows_sqlite_creator(void){
     check("creator_peer_leaves_no_lock_sidecar", pLock==0);
     if( pLock ) fclose(pLock);
   }
-  rm_db(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -450,7 +402,5 @@ int main(void){
   test_unlinked_lock_replacement(0);
   test_unlinked_lock_replacement(1);
 
-  printf("\n");
-  printf("chunk_store_fork_lock_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

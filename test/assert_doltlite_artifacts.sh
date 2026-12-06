@@ -126,7 +126,8 @@ fi
 if [ "${DOLTLITE_CHECK_AMALGAMATION:-1}" != 0 ] && [ -f ./sqlite3.c ]; then
   for source in prolly_btree.c prolly_btree_catalog.c prolly_btree_cursor.c \
                 prolly_btree_mutation.c prolly_btree_orig.c \
-                prolly_btree_state.c prolly_btree_txn.c; do
+                prolly_btree_state.c prolly_btree_txn.c \
+                prolly_btree_savepoint.c prolly_btree_txn_coord.c; do
     if ! grep -q "Begin file $source" sqlite3.c; then
       echo "sqlite3.c: missing $source marker; amalgamation is incomplete" >&2
       exit 1

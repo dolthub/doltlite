@@ -391,50 +391,10 @@ int schemaInstallDeferredClauses(
   sqlite3 *db, const char *zTable, char **azClauses, int nClauses
 );
 
-/* Table-level FOREIGN KEY text collected while composing a merge. */
-typedef struct DlFk DlFk;
-struct DlFk {
-  char *zName;
-  char *zRaw;
-  char *zCols;
-};
-
-int dlColsContain(const char *zCols, const char *zName);
-int dlCoresMatch(const char *zA, const char *zB, int bStripUnique);
 int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB);
 int schemaUniqueSideChoice(
   const char *zAnc, const char *zOurs, const char *zTheirs, int *pChoice
 );
-int dlNeutralSame(const char *zA, const char *zB, int *pb);
-int dlMergedNames(
-  ParsedColumn *aAnc, int nAnc,
-  ParsedColumn *aWin, int nWin,
-  ParsedColumn *aOth, int nOth,
-  char ***paz, int *pn
-);
-int dlUnionCols(
-  ParsedColumn *a, int na, ParsedColumn *b, int nb, ParsedColumn *c, int nc,
-  ParsedColumn **pp, int *pn
-);
-int dlRefClass(
-  const char *zCols, char **azMerged, int nMerged,
-  ParsedColumn *aWin, int nWin
-);
-int dlCutSpan(char **pzSql, const char *hit, const char *end);
-int dlCutRaw(char **pzSql, const char *zRaw);
-const char *dlFindClause(const char *zSql, const char *zRaw);
-int dlRewriteColumns(
-  const char *zSql, char **azName, char **azDef, int nRep,
-  char **pzOut, int *pChanged
-);
-int dlDeferRaw(
-  SchemaMergeAction *a, int n, const char *zTable, const char *zRaw
-);
-void dlFksFree(DlFk *a, int n);
-int dlCollectFks(const char *zSql, DlFk **pp, int *pn);
-int dlFkSame(const DlFk *a, const DlFk *b);
-int dlFkCorresponds(const DlFk *a, const DlFk *b);
-int dlPushRaw(char ***paz, int *pn, int *pAlloc, const char *z);
 int mergePromoteMasterSchemaConflicts(MergeCatalogCtx *c);
 
 void freeConflictRows(DoltliteConflictRow *aRows, int nRows);
@@ -617,6 +577,21 @@ int mergeColDefaultsLoad(const char *zSql, const char *zTable,
                          int bTrackKnown, MergeColDefaults *pOut);
 int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown);
 int doltliteColumnIsVirtual(const Table *pTab, int iCol);
+int doltliteTableRecordField(Table *pTab, int iCol);
+int doltliteExtractTableColumnValue(
+  sqlite3 *db,
+  Table *pTab,
+  const u8 *pRec, int nRec,
+  const DoltliteRecordInfo *pInfo,
+  int iCol,
+  int iPKey,
+  int bHasRowid,
+  i64 intKey,
+  int bUseStoredIpk,
+  sqlite3_stmt *pVirtStmt,
+  DoltliteSerialValue *pOut,
+  u8 **ppOwned
+);
 int doltliteSerialValueFromSqliteValue(
   sqlite3_value *pVal,
   u8 aff,
@@ -624,8 +599,6 @@ int doltliteSerialValueFromSqliteValue(
   DoltliteSerialValue *pOut,
   u8 **ppOwned
 );
-int doltliteColumnDefaultSerialValue(sqlite3 *db, Table *pTab, int iCol,
-                                     DoltliteSerialValue *pOut, u8 **ppKeep);
 int doltlitePrepareIndexExpr(sqlite3 *db, Table *pTab, Expr *pExpr,
                               int iGenerated, sqlite3_stmt **ppStmt);
 int doltliteBindRecordToExprStmt(
@@ -638,12 +611,6 @@ int doltliteBindRecordToExprStmt(
   int iPKey,
   int bBindRowid,
   i64 intKey
-);
-int doltliteStepExprToSerialValue(
-  sqlite3_stmt *pStmt,
-  int bFinalize,
-  DoltliteSerialValue *pOut,
-  u8 **ppKeep
 );
 int doltlitePartialIndexWhereSql(sqlite3 *db, Index *pIdx, char **pzWhere);
 int doltlitePartialIndexMatchesRecord(sqlite3 *db, Index *pIdx,
@@ -732,9 +699,11 @@ struct VirtualBaseMerge {
   VirtualBaseCells *pCollect;
   int bRefuse;
 };
-VirtualBaseCells *doltliteVirtualBaseCellsNew(void);
 void doltliteVirtualBaseCellsFree(VirtualBaseCells *p);
-int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc);
+int mergeRefVirtualBase(
+  sqlite3 *db, const ProllyHash *pLeft, const ProllyHash *pRight,
+  int depth, ProllyHash *pBase, VirtualBaseCells **ppCells, char **pzErr
+);
 int doltliteVirtualBaseMergeChecks(sqlite3 *db, const char *zTable);
 int doltliteVirtualBaseMergeTouches(sqlite3 *db, const char *zTable);
 
@@ -872,6 +841,37 @@ int doltliteAbortLockedResetAndPersist(
   const ProllyHash *pViolations,
   const ProllyHash *pRewindHead,
   const ProllyHash *pRewindHeadCatalog
+);
+
+typedef struct MergePostActions MergePostActions;
+struct MergePostActions {
+  SchemaMergeAction *aSchema; int nSchema;
+  char **azReindex; int nReindex;
+  char **azRebuild; int nRebuild;
+};
+void mergePostActionsClear(MergePostActions *p);
+
+int mergeSplitWorkingCatalog(
+  sqlite3 *db, const ProllyHash *pBase, const ProllyHash *pTrackedBase,
+  int bIgnoreListed, ProllyHash *pTracked, ProllyHash *pIgnored, char **pzErr
+);
+int mergeStagedDiffersFromWorking(
+  sqlite3 *db, const ProllyHash *pStaged, const ProllyHash *pWorking,
+  struct TableEntry *aTables, int nTables, const char **pzDiff
+);
+int mergeFindLocalTables(
+  sqlite3 *db, const ProllyHash *pHead, const ProllyHash *pWorking,
+  const ProllyHash *pTheirHead, struct TableEntry **paLocal, int *pnLocal,
+  int bRefuse, char **pzErr
+);
+int mergeCopyLocalTables(
+  sqlite3 *db, const ProllyHash *pSource, const ProllyHash *pTarget,
+  struct TableEntry *aLocal, int nLocal, ProllyHash *pOut, char **pzErr
+);
+int mergeOverlayWorking(
+  sqlite3 *db, const ProllyHash *pBase, const ProllyHash *pIgnored,
+  const ProllyHash *pLocalCatalog, struct TableEntry *aLocal, int nLocal,
+  int bSwitch, ProllyHash *pWorking, char **pzErr
 );
 
 #endif /* DOLTLITE_MERGE_INT_H */

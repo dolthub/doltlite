@@ -3,18 +3,7 @@
 #include "sqliteInt.h"
 #include "prolly_hash.h"
 #include "prolly_hashset.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_common.h"
 
 static void hashFromInt(ProllyHash *h, u32 v){
   memset(h, 0, sizeof(*h));
@@ -182,6 +171,5 @@ int main(void){
   test_capacity_overflow_rejected();
   test_init_partial_oom();
 
-  printf("\n%d passed, %d failed\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

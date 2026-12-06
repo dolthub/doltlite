@@ -17,6 +17,7 @@
 #include "pager_shim.h"
 #include "doltlite_commit.h"
 #include "doltlite_catalog_types.h"
+#include "prolly_btree_bridge.h"
 #include "record_codec.h"
 #include "sortkey.h"
 #include "btree_orig_api.h"
@@ -25,13 +26,7 @@
 #include <string.h>
 #include <assert.h>
 
-void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead);
-char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName);
 int doltliteUpdateSchemaHashesForBtree(Btree *pBtree);
-int doltliteLoadLiveSchemaSql(sqlite3 *db, const char *zType,
-                              const char *zDb,
-                              const char *zName, const char *zTblName,
-                              char **pzSql);
 #define OPEN_REVISION_MISSING_NONE  0
 #define OPEN_REVISION_MISSING_HASH  1   /* bare commit hash absent locally */
 #define OPEN_REVISION_MISSING_CHUNK 2   /* a ref reaches an absent commit */
@@ -39,8 +34,6 @@ int doltliteResolveOpenRevision(
   ChunkStore*, const char*, ProllyHash*, ProllyHash*, char**, int*
 );
 int doltliteStoreLacksRefCommit(ChunkStore*);
-int doltliteResolveTableName(sqlite3 *db, const char *zTable, Pgno *piTable);
-char *doltliteResolveTableNumber(sqlite3 *db, Pgno iTable);
 
 #ifndef TRANS_NONE
 #define TRANS_NONE  0
@@ -56,6 +49,13 @@ char *doltliteResolveTableNumber(sqlite3 *db, Pgno iTable);
 
 static SQLITE_INLINE u32 prollyBtreeGetU32LE(const u8 *p){
   return ((u32)p[0]) | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
+}
+
+static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
+  p[0] = (u8)v;
+  p[1] = (u8)(v>>8);
+  p[2] = (u8)(v>>16);
+  p[3] = (u8)(v>>24);
 }
 
 #define CURSOR_VALID       0
@@ -558,6 +558,12 @@ static SQLITE_INLINE void tableEntryFreePending(struct TableEntry *pTE){
   }
 }
 
+static inline void resetCursorTransientState(BtCursor *pC){
+  pC->pMutMap = 0;
+  CLEAR_CACHED_PAYLOAD(pC);
+  clearMergeCursorState(pC);
+}
+
 /* Cursors alias the pending map of a TableEntry; a statement left open
 ** across a catalog swap would otherwise reach the freed entry. */
 static inline void btreeDetachCatalogCursors(Btree *p){
@@ -565,9 +571,7 @@ static inline void btreeDetachCatalogCursors(Btree *p){
   sqlite3BtreeClearSqlRowidCache(p, 0);
   for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
     if( pC->pBtree!=p ) continue;
-    pC->pMutMap = 0;
-    CLEAR_CACHED_PAYLOAD(pC);
-    clearMergeCursorState(pC);
+    resetCursorTransientState(pC);
   }
 }
 
@@ -632,6 +636,7 @@ int cacheCursorPayloadReconstructed(
   BtCursor *pCur, const u8 *pSortKey, int nSortKey
 );
 int prollyBtreeClose(Btree*);
+void btreeCloseStore(BtShared *pBt);
 void prollyBtreeRefreshIndexBudget(Btree*);
 int prollyBtreeBeginTrans(Btree*, int, int*);
 int prollyBtreeCommitPhaseOne(Btree*, const char*);
@@ -640,7 +645,6 @@ int prollyBtreeCommit(Btree*);
 int prollyBtreeRollback(Btree*, int, int);
 int prollyBtreeBeginStmt(Btree*, int);
 int prollyBtreeSavepoint(Btree*, int, int);
-int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db);
 
 int prollyBtCursorFirst(BtCursor*, int*);
 int prollyBtCursorLast(BtCursor*, int*);
@@ -684,6 +688,10 @@ extern const struct BtreeOps origBtreeVtOps;
 extern const struct BtCursorOps prollyCursorOps;
 extern const struct BtCursorOps origCursorVtOps;
 
+static inline int btreeIsProlly(Btree *p){
+  return p && p->pOps==&prollyBtreeOps && p->pBt;
+}
+
 typedef struct BtreeBranchState BtreeBranchState;
 struct BtreeBranchState {
   ProllyHash catalog;
@@ -699,11 +707,12 @@ struct BtreeBranchState {
   u8 isMerging;
   u8 isRebasing;
 };
+int btreeParseWorkingSetState(const u8 *data, int nData, int bAllocStrings,
+                              BtreeBranchState *pState);
+int btreeLoadWorkingSetState(ChunkStore *cs, const char *zBranch,
+                             int bAllocStrings, BtreeBranchState *pState);
 int btreeLoadBranchState(ChunkStore*, const char*, int, BtreeBranchState*);
 void btreeClearBranchState(BtreeBranchState*);
-int btreeLoadWorkingSetBlob(ChunkStore*, const char*, ProllyHash*, ProllyHash*,
-                            ProllyHash*, u8*, ProllyHash*, ProllyHash*, u8*,
-                            ProllyHash*, ProllyHash*, char**, char**, ProllyHash*);
 int btreeFillWorkingSetState(u8 *buf, const BtreeBranchState *pState);
 int btreeStoreWorkingSetState(ChunkStore *cs, const char *zBranch,
                               const BtreeBranchState *pState);
@@ -739,11 +748,60 @@ int syncBtreeSavepoints(Btree*);
 int ensureStatementSavepointsCaptured(Btree*);
 int pushSavepoint(Btree*, int);
 void freeSavepointTables(struct SavepointTableState*);
+void btreeDiscardAllSavepoints(Btree*);
 int snapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap**, int*);
 void undoSnapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap*);
+void btreeTakeCatalogCache(Btree*, u8**, int, const ProllyHash*);
+int btreeBranchDeletedByPeer(Btree*, BtShared*);
+void btreeUnpinSnapshot(BtShared*);
+void btreeReleaseTxnGraphLock(BtShared*);
+void commitPhaseTwoReleaseGraph(Btree*, BtShared*);
+void faultBtreeCursor(BtCursor*, int, int, int);
+void detachBtreeCursors(Btree*, BtShared*, int, int, int);
+void dropCatalogAfterRestoreOom(Btree*, BtShared*, int);
+int commitPhaseTwoStageCatalog(Btree*, BtShared*, u8**, int*, ProllyHash*);
+int commitPhaseTwoPrepSchemaReload(Btree*, BtShared*, const u8*, int, Btree*);
+void commitPhaseTwoAdoptReloadedCatalog(Btree*, Btree*, int*);
+void commitPhaseTwoEndWriteTxn(Btree*);
+int commitPhaseTwoFailRestore(Btree*, BtShared*, int, u8**, Btree*, int*);
+int commitChunkStore(BtShared*, int);
+int restoreFromCommitted(Btree*);
+void rollbackResetSchema(Btree*, int);
+int persistRolledBackSessionState(Btree*, BtShared*, int);
+int btreeCommitJoinedWrite(Btree*, BtShared*);
+int btreeCommandRollback(Btree*, BtShared*, int);
+typedef struct SchemaCatalogRow SchemaCatalogRow;
+struct SchemaCatalogRow {
+  i64 iRowid;
+  Pgno oldPg;
+  Pgno newPg;
+  char *zType;
+  char *zName;
+  char *zTblName;
+  char *zSql;
+};
+
+void freeSchemaCatalogRows(SchemaCatalogRow *aRows, int nRows);
+int schemaNameIsInternalAutoindex(const char *zName);
+u8 *buildSchemaCatalogRecord(
+  const char *zType,
+  const char *zName,
+  const char *zTblName,
+  i64 iRootpage,
+  const char *zSql,
+  int *pnOut
+);
+int loadSchemaCatalogRows(
+  Btree *pBtree,
+  struct TableEntry *aTables,
+  int nTables,
+  SchemaCatalogRow **ppRows,
+  int *pnRows,
+  ProllyHash *pMasterRoot,
+  u8 *pMasterFlags
+);
 int serializeCatalog(Btree*, u8**, int*);
 int doltliteFlushAndSerializeBtreeCatalog(Btree*, u8**, int*);
-int doltliteBtreeTxnWrote(Btree*);
 int doltliteVcScanSwapCheck(sqlite3*, const ProllyHash*);
 int serializeCatalogForCommit(Btree*, u8**, int*);
 int deserializeCatalog(Btree*, const u8*, int);
@@ -788,24 +846,66 @@ static SQLITE_INLINE int prollyCursorCheckInterrupt(BtCursor *pCur){
 int advanceTreeCursor(BtCursor*, int);
 int orderedMutMapEntryAt(ProllyMutMap*, int, ProllyMutMapEntry**);
 int unpackedRecordCanUseIntSortKey(BtCursor*, UnpackedRecord*, int);
+int sortKeyFromIntRecordLocal(BtCursor*, const u8*, int, int, u8*, int, int*);
 int sortKeyFromUnpackedIntRecordBuffer(UnpackedRecord*, int, u8**, int*, int*);
+int btreeCanonicalizeIntKeyInsert(
+  BtCursor *pCur,
+  i64 iKey,
+  int nZero,
+  int flags,
+  int sameKey,
+  const u8 **ppData,
+  int *pnData,
+  u8 **ppKeep,
+  u8 **ppCanon
+);
+int btreeCanonicalizeBlobKeyInsert(
+  BtCursor *pCur,
+  const u8 *pSortKey,
+  int nSortKey,
+  int sameKey,
+  int isIndex,
+  int nKeyField,
+  int flags,
+  int seekResult,
+  int *pStorePayload,
+  int *pbKeyOnly,
+  const u8 **ppStoredPayload,
+  int *pnStoredPayload,
+  u8 **ppKeep,
+  u8 **ppCanon
+);
+static SQLITE_INLINE int collationNameIsLossy(const char *zName){
+  return zName!=0
+      && (sqlite3StrICmp(zName, "NOCASE")==0
+       || sqlite3StrICmp(zName, "RTRIM")==0);
+}
+static SQLITE_INLINE int cursorCanonicalRowWrite(BtCursor *pCur){
+  u32 mask = DBFLAG_InternalDml | DBFLAG_CanonicalInternalDml;
+  if( pCur->curFlags & BTCF_Incrblob ) return 0;
+  return (pCur->pBtree->db->mDbFlags & mask) != DBFLAG_InternalDml;
+}
+static SQLITE_INLINE int prollyMutateTableRoot(
+  BtShared *pBt,
+  const ProllyHash *pOldRoot,
+  u8 flags,
+  ProllyMutMap *pEdits,
+  ProllyHash *pNewRoot
+){
+  ProllyMutator mut;
+  int rc;
+  memset(&mut, 0, sizeof(mut));
+  mut.pStore = pBt->pStore;
+  mut.pCache = &pBt->cache;
+  mut.oldRoot = *pOldRoot;
+  mut.pEdits = pEdits;
+  mut.flags = flags;
+  rc = prollyMutateFlush(&mut);
+  if( rc==SQLITE_OK ) *pNewRoot = mut.newRoot;
+  return rc;
+}
 int prollyInvokeBusyHandler(void*);
-void doltliteVcCommandInstalled(sqlite3*);
-void doltliteTestPause(const char *zEnv);
-ChunkStore *doltliteGetChunkStore(sqlite3*);
-ChunkStore *doltliteBtreeChunkStore(Btree*);
-ProllyCache *doltliteBtreeCache(Btree*);
-void doltliteBtreeBackupStart(Btree*);
-void doltliteBtreeBackupFinish(Btree*);
-void doltliteInvalidateBtreeWorkingState(Btree*);
-int doltliteBtreePrepareBackupBranch(Btree*, ChunkStore*, char**, ProllyHash*);
-void doltliteBtreeInstallBackupBranch(Btree*, char*);
-void doltliteFreeSessionIdentity(Btree*);
-BtShared *doltliteGetBtShared(sqlite3*);
-ProllyCache *doltliteGetCache(sqlite3*);
 int doltliteRegister(sqlite3*);
-int doltliteSeedStoreIfNeeded(sqlite3*, ChunkStore*, const char*,
-                              ProllyHash*, int*);
 
 
 static SQLITE_INLINE void cursorCurrentTreeValue(

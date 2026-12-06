@@ -72,7 +72,6 @@ VTBL_PREFIXES = (
     "origBtree",
     "origCursor",
 )
-SEAM_HDRS = frozenset({"prolly_btree_int.h", "doltlite_internal.h"})
 INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 LOCAL_EXTERN = re.compile(
     r"^\s*extern\s+.+?\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*;",
@@ -448,9 +447,6 @@ def scan_duplicate_prototypes(
     for name, paths in sorted(byname.items()):
         uniq = sorted(set(paths))
         if len(uniq) < 2:
-            continue
-        bases = {os.path.basename(p) for p in uniq}
-        if bases == SEAM_HDRS:
             continue
         shown = ", ".join(uniq)
         dead.append(f"  duplicate header prototype: {name} ({shown})")

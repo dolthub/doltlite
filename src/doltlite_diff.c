@@ -79,12 +79,8 @@ static int masterCollectViewTriggerRows(
     rc = masterRowCanonical(pVal, nVal, &z);
     if( rc!=SQLITE_OK ) break;
     if( z ){
-      if( n>=nAlloc ){
-        int nNew = nAlloc ? nAlloc*2 : 8;
-        char **aNew = sqlite3_realloc(az, nNew*(int)sizeof(char*));
-        if( !aNew ){ sqlite3_free(z); rc = SQLITE_NOMEM; break; }
-        az = aNew; nAlloc = nNew;
-      }
+      rc = DOLTLITE_GROW_ARRAY(&az, &nAlloc, n+1, 8);
+      if( rc!=SQLITE_OK ){ sqlite3_free(z); break; }
       az[n++] = z;
     }
     rc = prollyCursorNext(&cur);
@@ -267,7 +263,7 @@ struct DoltliteDiffCursor {
 
 
 
-static const char *diffSchema =
+static const DoltliteSimpleVtabSpec diffSpec = {
   "CREATE TABLE x("
   "  commit_hash   TEXT,"
   "  committer     TEXT,"
@@ -277,7 +273,9 @@ static const char *diffSchema =
   "  data_change   INTEGER,"
   "  schema_change INTEGER,"
   "  table_name    TEXT"
-  ")";
+  ")",
+  sizeof(DoltliteDiffCursor)
+};
 
 #define DIFF_COL_COMMIT_HASH   0
 #define DIFF_COL_COMMITTER     1
@@ -339,30 +337,10 @@ static int batchAppend(DoltliteDiffCursor *pCur,
   return SQLITE_OK;
 }
 
-static int loadIndexSchemaRows(
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  SchemaEntry **ppRows,
-  int *pnRows
-){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  *ppRows = 0;
-  *pnRows = 0;
-  if( !cs || !pCatHash || prollyHashIsEmpty(pCatHash) ) return SQLITE_OK;
-  return loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pCatHash,
-                               ppRows, pnRows);
-}
-
 static int diffRootHasRows(sqlite3 *db, const ProllyHash *pRoot, u8 *pHasRows){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  u64 n = 0;
-  int rc;
-  *pHasRows = 0;
-  if( !cs || !pCache ) return SQLITE_ERROR;
-  if( prollyHashIsEmpty(pRoot) ) return SQLITE_OK;
-  rc = prollySubtreeCount(cs, pCache, pRoot, &n);
-  if( rc==SQLITE_OK ) *pHasRows = n>0;
+  i64 n = 0;
+  int rc = doltliteCountRootRows(db, pRoot, &n);
+  *pHasRows = (rc==SQLITE_OK && n>0) ? 1 : 0;
   return rc;
 }
 
@@ -472,6 +450,71 @@ static const SchemaEntry *diffFindVtabExact(
   return 0;
 }
 
+static int diffClassifyTablePair(
+  DoltliteDiffCursor *pCur, sqlite3 *db,
+  const char *zName,
+  const ProllyHash *pChildRoot, const ProllyHash *pChildSchema,
+  const ProllyHash *pParentRoot, const ProllyHash *pParentSchema,
+  const DoltliteCatalogView *pChildView,
+  const DoltliteCatalogView *pParentView,
+  const struct TableEntry *pChild,
+  const struct TableEntry *pParent,
+  const char *zHex, const DoltliteCommit *pCommit
+){
+  u8 dataChange, schemaChange;
+  int rc;
+
+  if( pChildRoot && pParentRoot ){
+    dataChange = prollyHashCompare(pChildRoot, pParentRoot)!=0;
+    schemaChange = prollyHashCompare(pChildSchema, pParentSchema)!=0;
+    if( !schemaChange
+     && doltliteIndexSchemaRowsDifferForTable(
+            pChildView->aSchema, pChildView->nSchema,
+            pParentView->aSchema, pParentView->nSchema, zName) ){
+      schemaChange = 1;
+    }
+    if( !dataChange && !schemaChange ) return SQLITE_OK;
+    return batchAppend(pCur, zHex, zName, pCommit, dataChange, schemaChange);
+  }
+  if( pChild && !pParent ){
+    struct TableEntry *pRen = 0;
+    rc = doltliteCatalogRenamePartner(db, 0, 0,
+                                      pParentView->aCat, pParentView->nCat,
+                                      pChildView->aCat, pChildView->nCat,
+                                      pChild, 0, &pRen);
+    if( rc!=SQLITE_OK ) return rc;
+    if( pRen && !doltliteFindShadowOwner(db, pParentView->aVtab,
+                                         pParentView->nVtab, pRen->zName) ){
+      dataChange = prollyHashCompare(&pChild->root, &pRen->root)!=0;
+      return batchAppend(pCur, zHex, pChild->zName, pCommit, dataChange, 1);
+    }
+    if( pCur->ignoreUntracked ){
+      int skip = 0;
+      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, pChild->zName, &skip);
+      if( rc!=SQLITE_OK || skip ) return rc;
+    }
+    rc = diffRootHasRows(db, &pChild->root, &dataChange);
+    if( rc!=SQLITE_OK ) return rc;
+    return batchAppend(pCur, zHex, pChild->zName, pCommit, dataChange, 1);
+  }
+  if( pParent && !pChild ){
+    struct TableEntry *pRen = 0;
+    rc = doltliteCatalogRenamePartner(db, 0, 0,
+                                      pParentView->aCat, pParentView->nCat,
+                                      pChildView->aCat, pChildView->nCat,
+                                      pParent, 1, &pRen);
+    if( rc!=SQLITE_OK ) return rc;
+    if( pRen && !doltliteFindShadowOwner(db, pChildView->aVtab,
+                                         pChildView->nVtab, pRen->zName) ){
+      return SQLITE_OK;
+    }
+    rc = diffRootHasRows(db, &pParent->root, &dataChange);
+    if( rc!=SQLITE_OK ) return rc;
+    return batchAppend(pCur, zHex, pParent->zName, pCommit, dataChange, 1);
+  }
+  return SQLITE_OK;
+}
+
 static int diffFilteredTableRoots(
   DoltliteDiffCursor *pCur,
   sqlite3 *db,
@@ -480,167 +523,91 @@ static int diffFilteredTableRoots(
   const char *zHex,
   const DoltliteCommit *pCommit
 ){
-  ProllyHash childRoot;
-  ProllyHash parentRoot;
-  ProllyHash childSchema;
-  ProllyHash parentSchema;
-  SchemaEntry *aChildRows = 0, *aParentRows = 0;
-  int nChildRows = 0, nParentRows = 0;
-  SchemaEntry *aChildVtab = 0, *aParentVtab = 0;
-  int nChildVtab = 0, nParentVtab = 0;
-  int childFound;
-  int parentFound;
+  ProllyHash childRoot, parentRoot;
+  ProllyHash childSchema, parentSchema;
+  DoltliteCatalogView childView, parentView;
+  int childFound = 0, parentFound = 0;
   int rc;
 
   if( !pCur->zFilterTable ) return SQLITE_OK;
   if( strcmp(pCur->zFilterTable, "dolt_schemas")==0 ) return SQLITE_NOTFOUND;
 
-  rc = loadIndexSchemaRows(db, pChildCat, &aChildRows, &nChildRows);
-  if( rc!=SQLITE_OK ) goto filtered_done;
-  rc = loadIndexSchemaRows(db, pParentCat, &aParentRows, &nParentRows);
-  if( rc!=SQLITE_OK ) goto filtered_done;
-  rc = doltliteSchemaVtabView(aChildRows, nChildRows, &aChildVtab, &nChildVtab);
-  if( rc!=SQLITE_OK ) goto filtered_done;
-  rc = doltliteSchemaVtabView(aParentRows, nParentRows,
-                              &aParentVtab, &nParentVtab);
+  memset(&childView, 0, sizeof(childView));
+  memset(&parentView, 0, sizeof(parentView));
+  rc = doltliteCatalogViewLoadPair(db, pChildCat, pParentCat,
+                                   DOLTLITE_CATVIEW_SCHEMA | DOLTLITE_CATVIEW_VTAB,
+                                   &childView, &parentView);
   if( rc!=SQLITE_OK ) goto filtered_done;
 
-  if( diffFindVtabExact(aChildVtab, nChildVtab, pCur->zFilterTable)
-   || diffFindVtabExact(aParentVtab, nParentVtab, pCur->zFilterTable) ){
-    struct TableEntry *aChild = 0, *aParent = 0;
-    int nChild = 0, nParent = 0;
-    rc = doltliteLoadCatalog(db, pChildCat, &aChild, &nChild, 0);
+  if( diffFindVtabExact(childView.aVtab, childView.nVtab, pCur->zFilterTable)
+   || diffFindVtabExact(parentView.aVtab, parentView.nVtab, pCur->zFilterTable) ){
+    rc = doltliteLoadCatalog(db, pChildCat, &childView.aCat, &childView.nCat, 0);
     if( rc==SQLITE_OK ){
-      rc = doltliteLoadCatalog(db, pParentCat, &aParent, &nParent, 0);
+      rc = doltliteLoadCatalog(db, pParentCat, &parentView.aCat, &parentView.nCat, 0);
     }
     if( rc==SQLITE_OK ){
-      rc = diffCompareVtabs(pCur, db, aChild, nChild, aParent, nParent,
-                            aChildVtab, nChildVtab, aParentVtab, nParentVtab,
+      rc = diffCompareVtabs(pCur, db,
+                            childView.aCat, childView.nCat,
+                            parentView.aCat, parentView.nCat,
+                            childView.aVtab, childView.nVtab,
+                            parentView.aVtab, parentView.nVtab,
                             zHex, pCommit, pCur->zFilterTable);
     }
-    doltliteFreeCatalog(aChild, nChild);
-    doltliteFreeCatalog(aParent, nParent);
     goto filtered_done;
   }
 
-  rc = doltliteLoadTableRootByNameExact(db, pChildCat, pCur->zFilterTable,
-                                       &childRoot, 0, &childSchema);
-  if( rc==SQLITE_NOTFOUND ){
-    rc = doltliteVtabMapChunkSourceError(pCur->base.pVtab, db, rc, SQLITE_OK);
-    if( rc!=SQLITE_OK ) goto filtered_done;
-    childFound = 0;
-  }else{
-    if( rc!=SQLITE_OK ) goto filtered_done;
-    childFound = 1;
-  }
+  rc = doltliteVtabLoadTableRootOrEmpty(pCur->base.pVtab, db, pChildCat,
+                                        pCur->zFilterTable,
+                                        DOLTLITE_LOAD_ROOT_EXACT,
+                                        &childRoot, 0, &childSchema, &childFound);
+  if( rc!=SQLITE_OK ) goto filtered_done;
   if( childFound
-   && doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pCur->zFilterTable) ){
+   && doltliteFindShadowOwner(db, childView.aVtab, childView.nVtab,
+                              pCur->zFilterTable) ){
     childFound = 0;
-  }
-  if( !childFound ){
-    memset(&childRoot, 0, sizeof(childRoot));
-    memset(&childSchema, 0, sizeof(childSchema));
   }
 
-  rc = doltliteLoadTableRootByNameExact(db, pParentCat, pCur->zFilterTable,
-                                       &parentRoot, 0, &parentSchema);
-  if( rc==SQLITE_NOTFOUND ){
-    rc = doltliteVtabMapChunkSourceError(pCur->base.pVtab, db, rc, SQLITE_OK);
-    if( rc!=SQLITE_OK ) goto filtered_done;
-    parentFound = 0;
-  }else{
-    if( rc!=SQLITE_OK ) goto filtered_done;
-    parentFound = 1;
-  }
+  rc = doltliteVtabLoadTableRootOrEmpty(pCur->base.pVtab, db, pParentCat,
+                                        pCur->zFilterTable,
+                                        DOLTLITE_LOAD_ROOT_EXACT,
+                                        &parentRoot, 0, &parentSchema,
+                                        &parentFound);
+  if( rc!=SQLITE_OK ) goto filtered_done;
   if( parentFound
-   && doltliteFindShadowOwner(db, aParentVtab, nParentVtab, pCur->zFilterTable) ){
+   && doltliteFindShadowOwner(db, parentView.aVtab, parentView.nVtab,
+                              pCur->zFilterTable) ){
     parentFound = 0;
-  }
-  if( !parentFound ){
-    memset(&parentRoot, 0, sizeof(parentRoot));
-    memset(&parentSchema, 0, sizeof(parentSchema));
   }
 
   if( !childFound && !parentFound ) goto filtered_done;
 
-  if( !childFound || !parentFound ){
-    struct TableEntry *aChild = 0, *aParent = 0;
-    struct TableEntry *e, *p, *pRen;
-    int nChild = 0, nParent = 0;
-    u8 dataChange;
-
-    rc = doltliteLoadCatalog(db, pChildCat, &aChild, &nChild, 0);
+  if( childFound && parentFound ){
+    rc = diffClassifyTablePair(pCur, db, pCur->zFilterTable,
+                               &childRoot, &childSchema,
+                               &parentRoot, &parentSchema,
+                               &childView, &parentView,
+                               0, 0, zHex, pCommit);
+  }else{
+    struct TableEntry *e, *p;
+    rc = doltliteLoadCatalog(db, pChildCat, &childView.aCat, &childView.nCat, 0);
+    if( rc==SQLITE_OK ){
+      rc = doltliteLoadCatalog(db, pParentCat,
+                               &parentView.aCat, &parentView.nCat, 0);
+    }
     if( rc!=SQLITE_OK ) goto filtered_done;
-    rc = doltliteLoadCatalog(db, pParentCat, &aParent, &nParent, 0);
-    if( rc!=SQLITE_OK ){
-      doltliteFreeCatalog(aChild, nChild);
-      goto filtered_done;
-    }
-    e = childFound ? doltliteFindTableByName(aChild,nChild,pCur->zFilterTable) : 0;
-    p = parentFound ? doltliteFindTableByName(aParent,nParent,pCur->zFilterTable) : 0;
-    if( e && !p ){
-      rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
-                                        aChild, nChild, e, 0, &pRen);
-      if( rc!=SQLITE_OK ){
-        doltliteFreeCatalog(aChild, nChild);
-        doltliteFreeCatalog(aParent, nParent);
-        goto filtered_done;
-      }
-      if( pRen && !doltliteFindShadowOwner(db, aParentVtab, nParentVtab, pRen->zName) ){
-        dataChange = prollyHashCompare(&e->root,&pRen->root)!=0;
-        rc = batchAppend(pCur,zHex,e->zName,pCommit,dataChange,1);
-        doltliteFreeCatalog(aChild, nChild);
-        doltliteFreeCatalog(aParent, nParent);
-        goto filtered_done;
-      }
-      if( pCur->ignoreUntracked ){
-        int skip = 0;
-        rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, e->zName, &skip);
-        if( rc!=SQLITE_OK || skip ){
-          doltliteFreeCatalog(aChild, nChild);
-          doltliteFreeCatalog(aParent, nParent);
-          goto filtered_done;
-        }
-      }
-    }else if( p && !e ){
-      struct TableEntry *pMate = 0;
-      rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
-                                        aChild, nChild, p, 1, &pMate);
-      if( rc!=SQLITE_OK
-       || (pMate && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pMate->zName)) ){
-        doltliteFreeCatalog(aChild, nChild);
-        doltliteFreeCatalog(aParent, nParent);
-        goto filtered_done;
-      }
-    }
-    doltliteFreeCatalog(aChild, nChild);
-    doltliteFreeCatalog(aParent, nParent);
-    rc = diffRootHasRows(db, childFound ? &childRoot : &parentRoot,
-                         &dataChange);
-    if( rc!=SQLITE_OK ) goto filtered_done;
-    rc = batchAppend(pCur, zHex, pCur->zFilterTable, pCommit,
-                     dataChange, 1);
-    goto filtered_done;
-  }
-  {
-    u8 dataChange = prollyHashCompare(&childRoot, &parentRoot)!=0;
-    u8 schemaChange = prollyHashCompare(&childSchema, &parentSchema)!=0;
-    if( !schemaChange
-     && doltliteIndexSchemaRowsDifferForTable(aChildRows, nChildRows,
-                                aParentRows, nParentRows,
-                                pCur->zFilterTable) ){
-      schemaChange = 1;
-    }
-    if( !dataChange && !schemaChange ) goto filtered_done;
-    rc = batchAppend(pCur, zHex, pCur->zFilterTable, pCommit,
-                     dataChange, schemaChange);
+    e = childFound ? doltliteFindTableByName(childView.aCat, childView.nCat,
+                                             pCur->zFilterTable) : 0;
+    p = parentFound ? doltliteFindTableByName(parentView.aCat, parentView.nCat,
+                                              pCur->zFilterTable) : 0;
+    rc = diffClassifyTablePair(pCur, db, pCur->zFilterTable,
+                               0, 0, 0, 0,
+                               &childView, &parentView,
+                               e, p, zHex, pCommit);
   }
 
 filtered_done:
-  sqlite3_free(aChildVtab);
-  sqlite3_free(aParentVtab);
-  freeSchemaEntries(aChildRows, nChildRows);
-  freeSchemaEntries(aParentRows, nParentRows);
+  doltliteCatalogViewClear(&childView);
+  doltliteCatalogViewClear(&parentView);
   return rc;
 }
 
@@ -653,17 +620,13 @@ static int diffCompareDoltSchemas(
   const char *zHex,
   const DoltliteCommit *pCommit
 ){
-  ProllyHash emptyRoot;
   const ProllyHash *pOldRoot;
-  struct TableEntry *pOldMaster;
   int hasDiff = 0;
   int oldHas = 0;
   int rc;
 
   if( !pNewMaster ) return SQLITE_OK;
-  memset(&emptyRoot, 0, sizeof(emptyRoot));
-  pOldMaster = doltliteFindTableByNumber(aParent, nParent, 1);
-  pOldRoot = pOldMaster ? &pOldMaster->root : &emptyRoot;
+  doltliteCatalogMasterRoots(aParent, nParent, 0, 0, &pOldRoot, 0, 0, 0);
   rc = doltliteMasterViewTriggerRowsDiffer(db, pOldRoot, &pNewMaster->root,
                                            pNewMaster->flags, &hasDiff);
   if( rc!=SQLITE_OK || !hasDiff ) return rc;
@@ -674,124 +637,71 @@ static int diffCompareDoltSchemas(
 
 static int diffCatalogPair(
   DoltliteDiffCursor *pCur, sqlite3 *db,
-  struct TableEntry *aChild, int nChild,
-  struct TableEntry *aParent, int nParent,
-  SchemaEntry *aChildRows, int nChildRows,
-  SchemaEntry *aParentRows, int nParentRows,
+  const DoltliteCatalogView *pChildView,
+  const DoltliteCatalogView *pParentView,
   const char *zHex, const DoltliteCommit *pCommit
 ){
   int rc = SQLITE_OK, i;
-  AddNameIndex childIdx;
-  AddNameIndex parentIdx;
-  SchemaEntry *aChildVtab = 0, *aParentVtab = 0;
-  int nChildVtab = 0, nParentVtab = 0;
-  memset(&childIdx, 0, sizeof(childIdx));
-  memset(&parentIdx, 0, sizeof(parentIdx));
 
   if( pCur->zFilterTable ){
     if( strcmp(pCur->zFilterTable, "dolt_schemas")==0 ){
       return diffCompareDoltSchemas(pCur, db,
-          doltliteFindTableByNumber(aChild, nChild, 1),
-          aParent, nParent, zHex, pCommit);
+          doltliteFindTableByNumber(pChildView->aCat, pChildView->nCat, 1),
+          pParentView->aCat, pParentView->nCat, zHex, pCommit);
     }
     return SQLITE_OK;
   }
 
-  rc = doltliteSchemaVtabView(aChildRows, nChildRows, &aChildVtab, &nChildVtab);
-  if( rc!=SQLITE_OK ) goto diff_done;
-  rc = doltliteSchemaVtabView(aParentRows, nParentRows,
-                              &aParentVtab, &nParentVtab);
-  if( rc!=SQLITE_OK ) goto diff_done;
-  rc = addNameIndexInit(&childIdx, aChild, nChild);
-  if( rc!=SQLITE_OK ) goto diff_done;
-  rc = addNameIndexInit(&parentIdx, aParent, nParent);
-  if( rc!=SQLITE_OK ) goto diff_done;
-
-  for(i=0; i<nChild; i++){
-    struct TableEntry *e = &aChild[i];
+  for(i=0; i<pChildView->nCat; i++){
+    struct TableEntry *e = &pChildView->aCat[i];
     struct TableEntry *p;
-    u8 dataChange, schemaChange;
     if( !e->zName ){
       /* Only the master entry carries schema rows; indexes attribute via row comparison. */
       if( e->iTable!=1 ) continue;
-      rc = diffCompareDoltSchemas(pCur, db, e, aParent, nParent, zHex, pCommit);
-      if( rc!=SQLITE_OK ) goto diff_done;
+      rc = diffCompareDoltSchemas(pCur, db, e,
+                                  pParentView->aCat, pParentView->nCat,
+                                  zHex, pCommit);
+      if( rc!=SQLITE_OK ) return rc;
       continue;
     }
-    if( doltliteFindShadowOwner(db, aChildVtab, nChildVtab, e->zName) ){
+    if( doltliteFindShadowOwner(db, pChildView->aVtab, pChildView->nVtab,
+                                e->zName) ){
       continue;
     }
-    p = addNameIndexFind(&parentIdx, e->zName);
-    if( p && doltliteFindShadowOwner(db, aParentVtab, nParentVtab, p->zName) ){
+    p = addNameIndexFind(&pParentView->idx, e->zName);
+    if( p && doltliteFindShadowOwner(db, pParentView->aVtab, pParentView->nVtab,
+                                     p->zName) ){
       p = 0;
     }
-    if( !p ){
-      rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
-                                        aChild, nChild, e, 0, &p);
-      if( rc!=SQLITE_OK ) goto diff_done;
-      if( p && doltliteFindShadowOwner(db, aParentVtab, nParentVtab, p->zName) ){
-        p = 0;
-      }
-      if( p ){
-        dataChange = prollyHashCompare(&e->root,&p->root)!=0;
-        schemaChange = 1;
-      }else{
-        if( pCur->ignoreUntracked ){
-          int skip = 0;
-          rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, e->zName, &skip);
-          if( rc!=SQLITE_OK ) goto diff_done;
-          if( skip ) continue;
-        }
-        rc = diffRootHasRows(db, &e->root, &dataChange);
-        if( rc!=SQLITE_OK ) goto diff_done;
-        schemaChange = 1;
-      }
-    }else{
-      dataChange   = (prollyHashCompare(&e->root, &p->root) != 0) ? 1 : 0;
-      schemaChange = (prollyHashCompare(&e->schemaHash, &p->schemaHash) != 0) ? 1 : 0;
-      if( !schemaChange
-       && doltliteIndexSchemaRowsDifferForTable(aChildRows, nChildRows,
-                                  aParentRows, nParentRows, e->zName) ){
-        schemaChange = 1;
-      }
-      if( !dataChange && !schemaChange ) continue;
-    }
-    rc = batchAppend(pCur, zHex, e->zName, pCommit, dataChange, schemaChange);
-    if( rc!=SQLITE_OK ) goto diff_done;
+    rc = diffClassifyTablePair(pCur, db, e->zName,
+                               p ? &e->root : 0, p ? &e->schemaHash : 0,
+                               p ? &p->root : 0, p ? &p->schemaHash : 0,
+                               pChildView, pParentView, e, p, zHex, pCommit);
+    if( rc!=SQLITE_OK ) return rc;
   }
-  for(i=0; i<nParent; i++){
-    struct TableEntry *p = &aParent[i];
+  for(i=0; i<pParentView->nCat; i++){
+    struct TableEntry *p = &pParentView->aCat[i];
     struct TableEntry *eChild;
-    struct TableEntry *pRen;
-    u8 dataChange;
     if( !p->zName ) continue;
-    if( doltliteFindShadowOwner(db, aParentVtab, nParentVtab, p->zName) ){
+    if( doltliteFindShadowOwner(db, pParentView->aVtab, pParentView->nVtab,
+                                p->zName) ){
       continue;
     }
-    eChild = addNameIndexFind(&childIdx, p->zName);
-    if( eChild && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, eChild->zName) ){
+    eChild = addNameIndexFind(&pChildView->idx, p->zName);
+    if( eChild && !doltliteFindShadowOwner(db, pChildView->aVtab,
+                                           pChildView->nVtab, eChild->zName) ){
       continue;
     }
-    rc = doltliteCatalogRenamePartner(db, 0, 0, aParent, nParent,
-                                      aChild, nChild, p, 1, &pRen);
-    if( rc!=SQLITE_OK ) goto diff_done;
-    if( pRen && !doltliteFindShadowOwner(db, aChildVtab, nChildVtab, pRen->zName) ){
-      continue;
-    }
-    rc = diffRootHasRows(db, &p->root, &dataChange);
-    if( rc!=SQLITE_OK ) goto diff_done;
-    rc = batchAppend(pCur, zHex, p->zName, pCommit, dataChange, 1);
-    if( rc!=SQLITE_OK ) goto diff_done;
+    rc = diffClassifyTablePair(pCur, db, p->zName, 0, 0, 0, 0,
+                               pChildView, pParentView, 0, p, zHex, pCommit);
+    if( rc!=SQLITE_OK ) return rc;
   }
-  rc = diffCompareVtabs(pCur, db, aChild, nChild, aParent, nParent,
-                        aChildVtab, nChildVtab, aParentVtab, nParentVtab,
-                        zHex, pCommit, 0);
-diff_done:
-  sqlite3_free(aChildVtab);
-  sqlite3_free(aParentVtab);
-  addNameIndexFree(&childIdx);
-  addNameIndexFree(&parentIdx);
-  return rc;
+  return diffCompareVtabs(pCur, db,
+                          pChildView->aCat, pChildView->nCat,
+                          pParentView->aCat, pParentView->nCat,
+                          pChildView->aVtab, pChildView->nVtab,
+                          pParentView->aVtab, pParentView->nVtab,
+                          zHex, pCommit, 0);
 }
 
 static int computeCatalogPairBatch(
@@ -800,13 +710,11 @@ static int computeCatalogPairBatch(
   int hasParent, int bSkipEqual,
   const char *zLabel, const DoltliteCommit *pCommit
 ){
-  struct TableEntry *aChild = 0, *aParent = 0;
-  int nChild = 0, nParent = 0;
-  SchemaEntry *aChildRows = 0, *aParentRows = 0;
-  int nChildRows = 0, nParentRows = 0;
+  DoltliteCatalogView childView, parentView;
   ProllyHash emptyCat;
   const ProllyHash *pParent;
   char zHexBuf[PROLLY_HASH_SIZE*2+1];
+  int viewFlags;
   int rc;
 
   memset(&emptyCat, 0, sizeof(emptyCat));
@@ -821,28 +729,17 @@ static int computeCatalogPairBatch(
                                   zHexBuf, pCommit);
   }
 
-  rc = doltliteLoadCatalog(db, pChildCat, &aChild, &nChild, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  if( hasParent ){
-    rc = doltliteLoadCatalog(db, pParent, &aParent, &nParent, 0);
-    if( rc!=SQLITE_OK ) goto batch_done;
-  }
-
-  rc = loadIndexSchemaRows(db, pChildCat, &aChildRows, &nChildRows);
-  if( rc==SQLITE_OK && hasParent ){
-    rc = loadIndexSchemaRows(db, pParent, &aParentRows, &nParentRows);
-  }
+  viewFlags = pCur->zFilterTable
+      ? DOLTLITE_CATVIEW_TABLES
+      : (DOLTLITE_CATVIEW_TABLES | DOLTLITE_CATVIEW_SCHEMA
+         | DOLTLITE_CATVIEW_VTAB | DOLTLITE_CATVIEW_INDEX);
+  rc = doltliteCatalogViewLoadPair(db, pChildCat, hasParent ? pParent : 0,
+                                   viewFlags, &childView, &parentView);
   if( rc==SQLITE_OK ){
-    rc = diffCatalogPair(pCur, db, aChild, nChild, aParent, nParent,
-                         aChildRows, nChildRows, aParentRows, nParentRows,
-                         zHexBuf, pCommit);
+    rc = diffCatalogPair(pCur, db, &childView, &parentView, zHexBuf, pCommit);
   }
-
-batch_done:
-  freeSchemaEntries(aChildRows, nChildRows);
-  freeSchemaEntries(aParentRows, nParentRows);
-  doltliteFreeCatalog(aParent, nParent);
-  doltliteFreeCatalog(aChild, nChild);
+  doltliteCatalogViewClear(&parentView);
+  doltliteCatalogViewClear(&childView);
   return rc;
 }
 
@@ -1010,11 +907,6 @@ static int diffBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
     pInfo->estimatedRows = 100;
   }
   return SQLITE_OK;
-}
-
-static int diffOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(DoltliteDiffCursor));
 }
 
 static int diffClose(sqlite3_vtab_cursor *pCursor){
@@ -1188,21 +1080,15 @@ static int diffRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
 }
 
 static sqlite3_module doltliteDiffModule = {
-  0, 0, doltliteVtabConnectSchema, diffBestIndex, doltliteVtabDisconnect, 0,
-  diffOpen, diffClose, diffFilter, diffNext, diffEof,
+  0, 0, doltliteVtabConnectSpec, diffBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, diffClose, diffFilter, diffNext, diffEof,
   diffColumn, diffRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteDiffRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_diff", &doltliteDiffModule,
-                                      (void*)diffSchema);
-}
-
-static int rangeSetErr(sqlite3_vtab *pVtab, char *zMsg, int errRc){
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = zMsg;
-  return zMsg ? errRc : SQLITE_NOMEM;
+                                      (void*)&diffSpec);
 }
 
 static int rangeMapCsErr(
@@ -1233,25 +1119,24 @@ static int rangeRefError(
   if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_ERROR ) return rc;
   switch( pOpts->eErrStyle ){
     case DOLTLITE_RANGE_ERR_SCHEMA_DIFF:
-      return rangeSetErr(pVtab, sqlite3_mprintf(
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
           "%s: %s '%s' could not be resolved",
-          zPrefix, zWhich, zRef ? zRef : ""), SQLITE_ERROR);
+          zPrefix, zWhich, zRef ? zRef : "");
     case DOLTLITE_RANGE_ERR_PATCH:
-      return rangeSetErr(pVtab, sqlite3_mprintf(
-          "%s: ref '%s' could not be resolved",
-          zPrefix, zRef ? zRef : ""), SQLITE_ERROR);
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+          "%s: ref '%s' could not be resolved", zPrefix, zRef ? zRef : "");
     case DOLTLITE_RANGE_ERR_DIFF_TABLE:
       if( zRangeSpec ){
-        return rangeSetErr(pVtab, sqlite3_mprintf(
+        return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
             "%s%s: invalid revision range '%s'",
-            zPrefix, zSuffix, zRangeSpec), SQLITE_ERROR);
+            zPrefix, zSuffix, zRangeSpec);
       }
       /* fall through */
     default:
-      return rangeSetErr(pVtab, sqlite3_mprintf(
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
           "%s%s: %s: %s", zPrefix, zSuffix,
           rc==SQLITE_NOTFOUND ? "ref not found" : "invalid ref",
-          zRef ? zRef : ""), SQLITE_ERROR);
+          zRef ? zRef : "");
   }
 }
 
@@ -1321,19 +1206,6 @@ static int rangeResolveEnd(
   return doltliteResolveCatalogHashForRef(db, zRef, &pEnd->catHash);
 }
 
-static int rangeArgText(
-  sqlite3_vtab *pVtab,
-  sqlite3_value *pVal,
-  const char *zPrefix,
-  const char *zSuffix,
-  const char **pzOut
-){
-  if( zSuffix && zSuffix[0] ){
-    return doltliteVtabArgText2(pVtab, pVal, zPrefix, zSuffix, pzOut);
-  }
-  return doltliteVtabArgText(pVtab, pVal, zPrefix, pzOut);
-}
-
 static int rangeBadSpecError(
   sqlite3_vtab *pVtab,
   const DoltliteRefRangeOpts *pOpts,
@@ -1344,31 +1216,31 @@ static int rangeBadSpecError(
   const char *zSuffix = pOpts->zVtabSuffix ? pOpts->zVtabSuffix : "";
   switch( pOpts->eErrStyle ){
     case DOLTLITE_RANGE_ERR_DIFF_STAT:
-      return rangeSetErr(pVtab, bNotRange
-          ? sqlite3_mprintf("%s requires from_ref and to_ref", zPrefix)
-          : sqlite3_mprintf("%s: invalid range: %s", zPrefix, zArg1),
-          SQLITE_ERROR);
+      return bNotRange
+          ? doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                               "%s requires from_ref and to_ref", zPrefix)
+          : doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                               "%s: invalid range: %s", zPrefix, zArg1);
     case DOLTLITE_RANGE_ERR_SCHEMA_DIFF:
-      return rangeSetErr(pVtab, sqlite3_mprintf(
-          "Invalid argument to %s: %s", zPrefix, zArg1), SQLITE_ERROR);
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                                "Invalid argument to %s: %s", zPrefix, zArg1);
     case DOLTLITE_RANGE_ERR_PATCH:
-      return rangeSetErr(pVtab, sqlite3_mprintf(
-          "%s: invalid arguments near '%s'", zPrefix, zArg1), SQLITE_ERROR);
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                                "%s: invalid arguments near '%s'", zPrefix, zArg1);
     case DOLTLITE_RANGE_ERR_DIFF_TABLE:
       return bNotRange
-          ? rangeSetErr(pVtab, sqlite3_mprintf(
-                "%s%s requires a '..' or '...' revision range",
-                zPrefix, zSuffix), SQLITE_MISMATCH)
-          : rangeSetErr(pVtab, sqlite3_mprintf(
-                "%s%s: invalid revision range '%s'",
-                zPrefix, zSuffix, zArg1), SQLITE_ERROR);
+          ? doltliteVtabSetErr(pVtab, SQLITE_MISMATCH,
+                               "%s%s requires a '..' or '...' revision range",
+                               zPrefix, zSuffix)
+          : doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                               "%s%s: invalid revision range '%s'",
+                               zPrefix, zSuffix, zArg1);
     default:
-      return rangeSetErr(pVtab, bNotRange
-          ? sqlite3_mprintf(
-                "%s requires both a from and a to revision", zPrefix)
-          : sqlite3_mprintf(
-                "%s: invalid revision range '%s'", zPrefix, zArg1),
-          SQLITE_ERROR);
+      return bNotRange
+          ? doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                               "%s requires both a from and a to revision", zPrefix)
+          : doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                               "%s: invalid revision range '%s'", zPrefix, zArg1);
   }
 }
 
@@ -1394,8 +1266,8 @@ int doltliteResolveRefRange(
   memset(pOut, 0, sizeof(*pOut));
 
   if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_STAT && (idxMask & 1)==0 ){
-    return rangeSetErr(pVtab, sqlite3_mprintf(
-        "%s requires from_ref and to_ref", zPrefix), SQLITE_ERROR);
+    return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                              "%s requires from_ref and to_ref", zPrefix);
   }
 
   if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_PATCH ){
@@ -1407,12 +1279,12 @@ int doltliteResolveRefRange(
     }
     if( !azArg[0] || ((idxMask & 2) && !azArg[1])
      || ((idxMask & 4) && !azArg[2]) ){
-      return rangeSetErr(pVtab, sqlite3_mprintf(
-          "%s: invalid arguments", zPrefix), SQLITE_ERROR);
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                                "%s: invalid arguments", zPrefix);
     }
     for(i=0; i<iArg; i++){
       const char *zTmp = 0;
-      rc = doltliteVtabArgText(pVtab, argv[i], zPrefix, &zTmp);
+      rc = doltliteVtabArgText2(pVtab, argv[i], zPrefix, "", &zTmp);
       if( rc!=SQLITE_OK ) return rc;
     }
   }else if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_TABLE
@@ -1428,13 +1300,14 @@ int doltliteResolveRefRange(
   }else{
     for(i=0; i<3; i++){
       if( (idxMask & (1<<i)) && iArg<argc ){
-        rc = rangeArgText(pVtab, argv[iArg++], zPrefix, zSuffix, &azArg[i]);
+        rc = doltliteVtabArgText2(pVtab, argv[iArg++], zPrefix, zSuffix,
+                                  &azArg[i]);
         if( rc!=SQLITE_OK ) return rc;
       }
     }
     if( !azArg[0] ){
-      return rangeSetErr(pVtab, sqlite3_mprintf(
-          "%s requires from_ref and to_ref", zPrefix), SQLITE_ERROR);
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                                "%s requires from_ref and to_ref", zPrefix);
     }
   }
 
@@ -1442,12 +1315,11 @@ int doltliteResolveRefRange(
     rc = doltliteSplitRevisionRange(azArg[0], &zLeft, &zRight, &rangeType);
     if( rc==SQLITE_OK ){
       if( azArg[2] ){
-        rc = rangeSetErr(pVtab,
+        rc = doltliteVtabSetErr(pVtab, SQLITE_ERROR,
             pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMA_DIFF
-              ? sqlite3_mprintf("Invalid argument to %s: %s", zPrefix, azArg[0])
-              : sqlite3_mprintf("%s: invalid arguments near '%s'",
-                                zPrefix, azArg[0]),
-            SQLITE_ERROR);
+              ? "Invalid argument to %s: %s"
+              : "%s: invalid arguments near '%s'",
+            zPrefix, azArg[0]);
         goto done;
       }
       zFrom = zLeft;
@@ -1499,9 +1371,9 @@ int doltliteResolveRefRange(
           ? (pOut->from.isWorking || pOut->from.isStaged)
           : (pOut->to.isWorking || pOut->to.isStaged);
       if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_PATCH ){
-        rc = rangeSetErr(pVtab, sqlite3_mprintf(
+        rc = doltliteVtabSetErr(pVtab, SQLITE_ERROR,
             "%s: three-dot range requires commit refs, not '%s'",
-            zPrefix, zBad), SQLITE_ERROR);
+            zPrefix, zBad);
       }else if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_TABLE
              || pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMAS ){
         rc = rangeBadSpecError(pVtab, pOpts, azArg[0], 0);
@@ -1510,8 +1382,8 @@ int doltliteResolveRefRange(
                            bFromEmpty ? "from_ref" : "to_ref",
                            zBad, 0, SQLITE_NOTFOUND);
       }else{
-        rc = rangeSetErr(pVtab, sqlite3_mprintf(
-            "%s: three-dot range requires commit refs", zPrefix), SQLITE_ERROR);
+        rc = doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+            "%s: three-dot range requires commit refs", zPrefix);
       }
       goto done;
     }
@@ -1522,9 +1394,8 @@ int doltliteResolveRefRange(
       if( csRc!=SQLITE_OK ){ rc = csRc; goto done; }
       if( pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMA_DIFF
        && rc==SQLITE_NOTFOUND ){
-        rc = rangeSetErr(pVtab, sqlite3_mprintf(
-            "%s: no common ancestor for '%s...%s'", zPrefix, zFrom, zTo),
-            SQLITE_ERROR);
+        rc = doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+            "%s: no common ancestor for '%s...%s'", zPrefix, zFrom, zTo);
       }else if( (pOpts->eErrStyle==DOLTLITE_RANGE_ERR_DIFF_TABLE
               || pOpts->eErrStyle==DOLTLITE_RANGE_ERR_SCHEMAS)
              && (rc==SQLITE_NOTFOUND || rc==SQLITE_ERROR) ){

@@ -25,17 +25,14 @@ struct CommitAncestorsCursor {
 };
 
 
-static const char *commitAncestorsSchema =
+static const DoltliteSimpleVtabSpec commitAncestorsSpec = {
   "CREATE TABLE x("
   "  commit_hash TEXT,"
   "  parent_hash TEXT,"
   "  parent_index INTEGER"
-  ")";
-
-static int caOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(CommitAncestorsCursor));
-}
+  ")",
+  sizeof(CommitAncestorsCursor)
+};
 
 static void caCursorReset(CommitAncestorsCursor *pCur){
   doltliteCommitClear(&pCur->curCommit);
@@ -227,8 +224,8 @@ static int caBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 
 static sqlite3_module commitAncestorsModule = {
   0, 0,
-  doltliteVtabConnectSchema, caBestIndex, doltliteVtabDisconnect, 0,
-  caOpen, caClose, caFilter, caNext,
+  doltliteVtabConnectSpec, caBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, caClose, caFilter, caNext,
   caEof, caColumn, caRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
@@ -236,7 +233,7 @@ static sqlite3_module commitAncestorsModule = {
 int doltliteCommitAncestorsRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_commit_ancestors",
                                       &commitAncestorsModule,
-                                      (void*)commitAncestorsSchema);
+                                      (void*)&commitAncestorsSpec);
 }
 
 #endif

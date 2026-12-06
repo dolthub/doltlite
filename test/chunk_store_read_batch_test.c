@@ -1,11 +1,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_remote.h"
-#include <stdio.h>
-#include <string.h>
+#include "lib/c_test_common.h"
 
-static int nPass;
-static int nFail;
 static const sqlite3_io_methods *pMethods;
 static i64 iFirst, iLast, iFault = -1;
 static int nReadCall, nMaxRead, bIoError;
@@ -24,14 +21,6 @@ static void *testRealloc(void *p, int n){
   return allocator.xRealloc(p, n);
 }
 
-static void check(const char *zName, int ok){
-  if( ok ) nPass++;
-  else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", zName);
-  }
-}
-
 static int countedRead(sqlite3_file *pFile, void *pBuf, int n, i64 off){
   int rc;
   if( off>=iFirst && off<iLast ){
@@ -48,7 +37,7 @@ static int countedRead(sqlite3_file *pFile, void *pBuf, int n, i64 off){
 
 static void fill(u8 *p, int n, int value){
   memset(p, value, n);
-  if( n>=sizeof(value) ) memcpy(p, &value, sizeof(value));
+  if( n>=(int)sizeof(value) ) memcpy(p, &value, sizeof(value));
 }
 
 static int readAll(ChunkStore *cs, const ProllyHash *aHash, int nHash,
@@ -74,7 +63,7 @@ static void freeResults(u8 **apData, int n){
 }
 
 static void testFile(void){
-  const char *zPath = "test_chunk_store_read_batch.db";
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_chunk_store_read_batch.db";
   ChunkStore cs;
   ChunkIndexEntry aEntry[40];
   ProllyHash aHash[40], aRequest[40], large, empty, missing, pending;
@@ -84,8 +73,7 @@ static void testFile(void){
   sqlite3_io_methods methods;
   int i, nRead, nScalar, rc;
 
-  remove(zPath);
-  remove(".test_chunk_store_read_batch.db-lock");
+  dlTestRemoveDb(zPath);
   rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), zPath,
                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
   check("file open", rc==SQLITE_OK);
@@ -240,8 +228,7 @@ static void testFile(void){
   }
   chunkStoreClose(&cs);
   sqlite3_free(data);
-  remove(zPath);
-  remove(".test_chunk_store_read_batch.db-lock");
+  dlTestRemoveDb(zPath);
 }
 
 static void testMemory(void){
@@ -286,7 +273,7 @@ static void testMemory(void){
 }
 
 static void testDeferredOpenGet(void){
-  const char *zPath = "test_chunk_store_deferred_get.db";
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_chunk_store_deferred_get.db";
   const char *zPayload = "deferred open chunk payload";
   int nPayload = (int)strlen(zPayload);
   sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
@@ -296,8 +283,7 @@ static void testDeferredOpenGet(void){
   int nData = 0;
   int rc;
 
-  remove(zPath);
-  remove(".test_chunk_store_deferred_get.db-lock");
+  dlTestRemoveDb(zPath);
   memset(&writer, 0, sizeof(writer));
   memset(&reader, 0, sizeof(reader));
   rc = chunkStoreOpen(&writer, pVfs, zPath,
@@ -331,8 +317,7 @@ static void testDeferredOpenGet(void){
   sqlite3_free(pData);
   chunkStoreClose(&reader);
   chunkStoreClose(&writer);
-  remove(zPath);
-  remove(".test_chunk_store_deferred_get.db-lock");
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -346,9 +331,8 @@ int main(void){
   testFile();
   testMemory();
   testDeferredOpenGet();
-  printf("%d passed, %d failed\n", nPass, nFail);
   sqlite3_shutdown();
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
 
 #else

@@ -6,19 +6,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_remote.h"
 #include "doltlite_internal.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_common.h"
 
 static void mkhash(ProllyHash *h, u8 b){
   memset(h, 0, sizeof(*h));
@@ -27,10 +15,7 @@ static void mkhash(ProllyHash *h, u8 b){
 }
 
 static int openStore(ChunkStore *cs, const char *path){
-  char wal[512];
-  remove(path);
-  snprintf(wal, sizeof(wal), "%s-wal", path);
-  remove(wal);
+  dlTestRemoveDb(path);
   memset(cs, 0, sizeof(*cs));
   return chunkStoreOpen(cs, sqlite3_vfs_find(0), path,
       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB);
@@ -99,7 +84,7 @@ static void test_file_pushed_sequences(void){
   int nBlob = 0;
   ProllyHash expected, head;
   int rc;
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   check("file sequences: open", sqlite3_open(zPath, &db)==SQLITE_OK);
   check("file sequences: seed", sqlite3_exec(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT,v);"
@@ -131,7 +116,7 @@ static void test_file_pushed_sequences(void){
   sqlite3_free(pBlob);
   chunkStoreClose(&next);
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -155,7 +140,7 @@ int main(void){
   check("open store", openStore(&cs, path)==SQLITE_OK);
   curBlob = seedRefs(&cs, &Ha, &Hb, &nCur);
   check("seed refs (main@a, foo@b)", curBlob!=0);
-  if( !curBlob ){ printf("\n%d passed, %d failed\n", nPass, nFail); return 1; }
+  if( !curBlob ){ dlTestSummary(); return 1; }
 
   {
     const char *azName[] = {"HEAD", "head", "WORKING", "STAGED", "a..b",
@@ -219,7 +204,7 @@ int main(void){
       check("pre-fix: raw install hijacks main (vuln demo)",
             memcmp(&found, &Hc, sizeof(found))==0);
       chunkStoreClose(&victim);
-      remove(DOLTLITE_TEST_TMPDIR "/scoped_refs_victim.db");
+      dlTestRemoveDb(DOLTLITE_TEST_TMPDIR "/scoped_refs_victim.db");
     }
     sqlite3_free(blob);
   }
@@ -421,7 +406,7 @@ int main(void){
     sqlite3_free(blob);
     sqlite3_free(tagBlob);
     chunkStoreClose(&tagged);
-    remove(DOLTLITE_TEST_TMPDIR "/scoped_refs_tagged.db");
+    dlTestRemoveDb(DOLTLITE_TEST_TMPDIR "/scoped_refs_tagged.db");
   }
 
   /* Sequences are shared AUTOINCREMENT counters that a push legitimately
@@ -480,7 +465,7 @@ int main(void){
 
     sqlite3_free(seqBlob);
     chunkStoreClose(&seqStore);
-    remove(DOLTLITE_TEST_TMPDIR "/scoped_refs_seq.db");
+    dlTestRemoveDb(DOLTLITE_TEST_TMPDIR "/scoped_refs_seq.db");
   }
 
   /* A fresh target legitimately adopts the pushed branch as its default, the
@@ -501,7 +486,7 @@ int main(void){
           rc==SQLITE_OK);
     sqlite3_free(blob);
     chunkStoreClose(&fresh);
-    remove(DOLTLITE_TEST_TMPDIR "/scoped_refs_fresh.db");
+    dlTestRemoveDb(DOLTLITE_TEST_TMPDIR "/scoped_refs_fresh.db");
   }
 
   {
@@ -572,7 +557,7 @@ int main(void){
     check("allow push over clean target working set", rc==SQLITE_OK);
     sqlite3_free(blob);
     chunkStoreClose(&working);
-    remove(DOLTLITE_TEST_TMPDIR "/scoped_refs_working.db");
+    dlTestRemoveDb(DOLTLITE_TEST_TMPDIR "/scoped_refs_working.db");
   }
 
   /* Attack: an unforced push changes nothing but the declared branch's
@@ -623,13 +608,12 @@ int main(void){
           rc==SQLITE_CONSTRAINT);
     sqlite3_free(blob);
     chunkStoreClose(&fresh);
-    remove(DOLTLITE_TEST_TMPDIR "/scoped_refs_ws_fresh.db");
+    dlTestRemoveDb(DOLTLITE_TEST_TMPDIR "/scoped_refs_ws_fresh.db");
   }
 
   sqlite3_free(curBlob);
   chunkStoreClose(&cs);
-  remove(path);
+  dlTestRemoveDb(path);
 
-  printf("\n%d passed, %d failed\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

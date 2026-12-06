@@ -36,13 +36,6 @@ struct AncestorGraph {
   int nUsed;
 };
 
-static u32 ancestorHashSlot(const ProllyHash *pHash, int nSlot){
-  u32 v;
-  v = (u32)pHash->data[0] | ((u32)pHash->data[1] << 8) |
-      ((u32)pHash->data[2] << 16) | ((u32)pHash->data[3] << 24);
-  return v & (nSlot - 1);
-}
-
 static int ancestorGraphInit(AncestorGraph *pGraph){
   memset(pGraph, 0, sizeof(*pGraph));
   pGraph->nSlot = 256;
@@ -63,7 +56,7 @@ static int ancestorGraphFind(
   const AncestorGraph *pGraph,
   const ProllyHash *pHash
 ){
-  u32 iSlot = ancestorHashSlot(pHash, pGraph->nSlot);
+  u32 iSlot = doltliteHashSlot(pHash, pGraph->nSlot);
   int i;
   for(i=0; i<pGraph->nSlot; i++){
     int iNode = pGraph->aSlot[(iSlot + (u32)i) & (pGraph->nSlot - 1)];
@@ -82,7 +75,7 @@ static void ancestorGraphInsertSlot(
   int nSlot,
   int iNode
 ){
-  u32 iSlot = ancestorHashSlot(&pGraph->aNode[iNode].hash, nSlot);
+  u32 iSlot = doltliteHashSlot(&pGraph->aNode[iNode].hash, nSlot);
   while( aSlot[iSlot]!=0 ) iSlot = (iSlot + 1) & (nSlot - 1);
   aSlot[iSlot] = iNode + 1;
 }

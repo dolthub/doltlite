@@ -1,19 +1,7 @@
 #!/bin/bash
-. "$(dirname "$0")/lib/doltlite_integrity_common.sh"
-DOLTLITE="${1:-./doltlite}"
-PASS=0; FAIL=0; ERRORS=""
-run_test() {
-  local n="$1" s="$2" e="$3" d="$4"
-  local r=$(echo "$s"|perl -e 'alarm(10);exec @ARGV' $DOLTLITE "$d" 2>&1)
-  if [ "$r" = "$e" ]; then PASS=$((PASS+1))
-  else FAIL=$((FAIL+1)); ERRORS="$ERRORS\nFAIL: $n\n  expected: $e\n  got:      $r"; fi
-}
-run_test_match() {
-  local n="$1" s="$2" p="$3" d="$4"
-  local r=$(echo "$s"|perl -e 'alarm(10);exec @ARGV' $DOLTLITE "$d" 2>&1)
-  if echo "$r"|grep -qE "$p"; then PASS=$((PASS+1))
-  else FAIL=$((FAIL+1)); ERRORS="$ERRORS\nFAIL: $n\n  pattern: $p\n  got:     $r"; fi
-}
+# Guard 22 opens a >2GiB sparse DB which can exceed the 10s default under ASan/UBSan.
+DLTEST_TIMEOUT=30
+. "$(dirname "$0")/lib/doltlite_test_common.sh"
 
 echo "=== Review Regression Guards ==="
 echo ""
@@ -928,20 +916,8 @@ perl -e '
 ' "$DB" "$GUARD22_VERSION"
 
 LARGE_SIZE=$(stat -c%s "$DB" 2>/dev/null || stat -f%z "$DB")
-if [ "$LARGE_SIZE" -gt 2147483648 ]; then
-  PASS=$((PASS+1))
-else
-  FAIL=$((FAIL+1))
-  ERRORS="$ERRORS\nFAIL: large_db_sparse_size\n  expected: >2147483648\n  got:      $LARGE_SIZE"
-fi
-
-LARGE_OPEN_RESULT=$(echo "SELECT 1;" | $DOLTLITE "$DB" 2>&1)
-if [ "$LARGE_OPEN_RESULT" = "1" ]; then
-  PASS=$((PASS+1))
-else
-  FAIL=$((FAIL+1))
-  ERRORS="$ERRORS\nFAIL: large_db_sparse_open\n  expected: 1\n  got:      $LARGE_OPEN_RESULT"
-fi
+dltest_assert_int_ge "large_db_sparse_size" "$LARGE_SIZE" 2147483649
+run_test "large_db_sparse_open" "SELECT 1;" "1" "$DB"
 
 rm -rf "$TMPROOT"
 
@@ -1481,7 +1457,4 @@ run_test "nocase_nul_unique" \
   "1" "$DB"
 rm -f "$DB"
 
-echo ""
-echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"
-if [ $FAIL -gt 0 ]; then echo -e "$ERRORS"; exit 1; fi
-echo "__SUITE_COMPLETE__"
+dltest_finish

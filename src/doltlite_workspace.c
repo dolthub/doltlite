@@ -87,25 +87,6 @@ struct WorkspaceCursor {
   WorkspaceRows *pRows;
 };
 
-
-
-static int wsLoadTableRootOrEmpty(
-  WorkspaceCursor *pCur,
-  WorkspaceVtab *pVtab,
-  const ProllyHash *pCatHash,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
-){
-  int rc = doltliteLoadTableRootByName(
-      pVtab->db, pCatHash, pVtab->zTableName,
-      pRoot, pFlags, pSchemaHash);
-  if( rc==SQLITE_NOTFOUND ){
-    rc = doltliteVtabMapChunkSourceError(&pVtab->base, pVtab->db, rc, SQLITE_OK);
-  }
-  return rc;
-}
-
 static void wsFreeRows(WorkspaceRow *aRow, int nRow){
   int i;
   for(i=0; i<nRow; i++){
@@ -179,6 +160,32 @@ static char *wsBuildSchema(const DoltliteColInfo *ci){
   return z;
 }
 
+static int wsMaterializeChangeVals(
+  WorkspaceCursor *c,
+  int staged,
+  const ProllyDiffChange *pChange,
+  const u8 **ppOld, int *pnOld, u8 **ppOldOwned,
+  const u8 **ppNew, int *pnNew, u8 **ppNewOwned
+){
+  WorkspaceVtab *pVtab = (WorkspaceVtab*)c->base.pVtab;
+  WorkspaceRows *pRows = c->pRows;
+  int rc = SQLITE_OK;
+  if( *pnOld==0 && pChange->type!=PROLLY_DIFF_ADD ){
+    const DoltliteSideCols *pFrom = staged ? &pRows->headSide : &pRows->stagedSide;
+    rc = doltliteMaterializeClusteredVal(
+        pVtab->db, pFrom->valid ? &pFrom->ci : 0, pVtab->zTableName,
+        pChange->pKey, pChange->nKey, ppOld, pnOld, ppOldOwned, 0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( *pnNew==0 && pChange->type!=PROLLY_DIFF_DELETE ){
+    const DoltliteSideCols *pTo = staged ? &pRows->stagedSide : &pRows->workingSide;
+    rc = doltliteMaterializeClusteredVal(
+        pVtab->db, pTo->valid ? &pTo->ci : 0, pVtab->zTableName,
+        pChange->pKey, pChange->nKey, ppNew, pnNew, ppNewOwned, 0);
+  }
+  return rc;
+}
+
 static int wsAppendRow(
   WorkspaceCursor *c,
   int id,
@@ -189,8 +196,9 @@ static int wsAppendRow(
   WorkspaceVtab *pVtab = (WorkspaceVtab*)c->base.pVtab;
   WorkspaceRows *pRows = c->pRows;
   WorkspaceRow row;
-  WorkspaceRow *aNew;
-  int nNew;
+  const u8 *pOldVal, *pNewVal;
+  int hadOld, hadNew;
+  int rc = SQLITE_OK;
 
   memset(&row, 0, sizeof(row));
   row.id = id;
@@ -199,88 +207,52 @@ static int wsAppendRow(
   row.flags = flags;
   row.intKey = pChange->intKey;
   row.keyIsIntKey = pChange->keyIsIntKey;
-  if( pChange->nKey>0 ){
-    row.pKey = sqlite3_malloc(pChange->nKey);
-    if( !row.pKey ) goto nomem;
-    memcpy(row.pKey, pChange->pKey, pChange->nKey);
-    row.nKey = pChange->nKey;
+  if( doltliteDupBytes(pChange->pKey, pChange->nKey, &row.pKey)!=SQLITE_OK
+   || doltliteDupBytes(pChange->pOldVal, pChange->nOldVal, &row.pOldVal)!=SQLITE_OK
+   || doltliteDupBytes(pChange->pNewVal, pChange->nNewVal, &row.pNewVal)!=SQLITE_OK ){
+    rc = SQLITE_NOMEM;
+    goto fail;
   }
-  if( pChange->nOldVal>0 ){
-    row.pOldVal = sqlite3_malloc(pChange->nOldVal);
-    if( !row.pOldVal ) goto nomem;
-    memcpy(row.pOldVal, pChange->pOldVal, pChange->nOldVal);
-    row.nOldVal = pChange->nOldVal;
-  }
-  if( pChange->nNewVal>0 ){
-    row.pNewVal = sqlite3_malloc(pChange->nNewVal);
-    if( !row.pNewVal ) goto nomem;
-    memcpy(row.pNewVal, pChange->pNewVal, pChange->nNewVal);
-    row.nNewVal = pChange->nNewVal;
-  }
+  if( row.pKey ) row.nKey = pChange->nKey;
+  if( row.pOldVal ) row.nOldVal = pChange->nOldVal;
+  if( row.pNewVal ) row.nNewVal = pChange->nNewVal;
+
   /* PK-only clustered rows store an empty value; rebuild from the key. */
-  if( (row.nOldVal==0 && pChange->type!=PROLLY_DIFF_ADD)
-   || (row.nNewVal==0 && pChange->type!=PROLLY_DIFF_DELETE) ){
-    const DoltliteSideCols *pFromSide = staged
-        ? &pRows->headSide : &pRows->stagedSide;
-    const DoltliteSideCols *pToSide = staged
-        ? &pRows->stagedSide : &pRows->workingSide;
-    if( row.nOldVal==0 && pChange->type!=PROLLY_DIFF_ADD ){
-      const u8 *pVal = 0;
-      if( doltliteMaterializeClusteredVal(
-              pVtab->db, pFromSide->valid ? &pFromSide->ci : 0,
-              pVtab->zTableName, pChange->pKey, pChange->nKey,
-              &pVal, &row.nOldVal, &row.pOldVal, 0)!=SQLITE_OK ){
-        goto nomem;
-      }
-      if( row.pOldVal ) row.oldEmpty = 1;
-    }
-    if( row.nNewVal==0 && pChange->type!=PROLLY_DIFF_DELETE ){
-      const u8 *pVal = 0;
-      if( doltliteMaterializeClusteredVal(
-              pVtab->db, pToSide->valid ? &pToSide->ci : 0,
-              pVtab->zTableName, pChange->pKey, pChange->nKey,
-              &pVal, &row.nNewVal, &row.pNewVal, 0)!=SQLITE_OK ){
-        goto nomem;
-      }
-      if( row.pNewVal ) row.newEmpty = 1;
-    }
-  }
+  pOldVal = row.pOldVal;
+  pNewVal = row.pNewVal;
+  hadOld = row.nOldVal>0;
+  hadNew = row.nNewVal>0;
+  rc = wsMaterializeChangeVals(c, staged, pChange,
+                               &pOldVal, &row.nOldVal, &row.pOldVal,
+                               &pNewVal, &row.nNewVal, &row.pNewVal);
+  if( rc!=SQLITE_OK ) goto fail;
+  if( !hadOld && row.pOldVal ) row.oldEmpty = 1;
+  if( !hadNew && row.pNewVal ) row.newEmpty = 1;
+
   /* An empty stored value and the record rebuilt from its key are the
   ** same clustered row. */
   if( pChange->type==PROLLY_DIFF_MODIFY ){
     int equal = 0;
-    int rcEq = prollyValuesEqual(row.pOldVal, row.nOldVal,
-                                 row.pNewVal, row.nNewVal, &equal);
-    if( rcEq!=SQLITE_OK ){
-      sqlite3_free(row.pKey);
-      sqlite3_free(row.pOldVal);
-      sqlite3_free(row.pNewVal);
-      return rcEq;
-    }
+    rc = prollyValuesEqual(row.pOldVal, row.nOldVal,
+                           row.pNewVal, row.nNewVal, &equal);
+    if( rc!=SQLITE_OK ) goto fail;
     if( equal ){
-      sqlite3_free(row.pKey);
-      sqlite3_free(row.pOldVal);
-      sqlite3_free(row.pNewVal);
-      return SQLITE_DONE;
+      rc = SQLITE_DONE;
+      goto fail;
     }
   }
   row.xRowid = ++pVtab->nextRowid;
-  if( pRows->n>=pRows->nAlloc ){
-    nNew = pRows->nAlloc ? pRows->nAlloc*2 : 16;
-    aNew = sqlite3_realloc(pRows->a, nNew*(int)sizeof(WorkspaceRow));
-    if( !aNew ) goto nomem;
-    pRows->a = aNew;
-    pRows->nAlloc = nNew;
-  }
+  rc = DOLTLITE_GROW_ARRAY(&pRows->a, &pRows->nAlloc, pRows->n+1, 16);
+  if( rc!=SQLITE_OK ) goto fail;
   pRows->a[pRows->n] = row;
   pRows->n++;
   return SQLITE_OK;
 
-nomem:
+fail:
   sqlite3_free(row.pKey);
   sqlite3_free(row.pOldVal);
   sqlite3_free(row.pNewVal);
-  return SQLITE_NOMEM;
+  return rc;
 }
 
 static void wsCloseIter(WorkspaceCursor *c){
@@ -329,16 +301,18 @@ static int wsInitCursorRoots(WorkspaceCursor *c, WorkspaceVtab *pVtab){
     if( rc!=SQLITE_OK ) return rc;
   }
 
-  rc = wsLoadTableRootOrEmpty(
-      c, pVtab, &headCat, &c->headRoot, &c->headFlags, &headSchema);
+  rc = doltliteVtabLoadTableRootOrEmpty(
+      &pVtab->base, db, &headCat, pVtab->zTableName, 0,
+      &c->headRoot, &c->headFlags, &headSchema, 0);
   if( rc!=SQLITE_OK ) return rc;
-  rc = wsLoadTableRootOrEmpty(
-      c, pVtab, &stagedCat, &c->stagedRoot, &c->stagedFlags, &stagedSchema);
+  rc = doltliteVtabLoadTableRootOrEmpty(
+      &pVtab->base, db, &stagedCat, pVtab->zTableName, 0,
+      &c->stagedRoot, &c->stagedFlags, &stagedSchema, 0);
   if( rc!=SQLITE_OK ) return rc;
   if( c->stagedOnly!=1 ){
-    rc = wsLoadTableRootOrEmpty(c, pVtab, &workingCat,
-                                &c->workingRoot, &c->workingFlags,
-                                &workingSchema);
+    rc = doltliteVtabLoadTableRootOrEmpty(
+        &pVtab->base, db, &workingCat, pVtab->zTableName, 0,
+        &c->workingRoot, &c->workingFlags, &workingSchema, 0);
     if( rc!=SQLITE_OK ) return rc;
   }
 
@@ -420,8 +394,6 @@ static int wsChangeIsRealDiff(
   const ProllyDiffChange *pChange,
   int *pIsReal
 ){
-  WorkspaceVtab *pVtab = (WorkspaceVtab*)c->base.pVtab;
-  WorkspaceRows *pRows = c->pRows;
   const u8 *pOld = pChange->pOldVal;
   int nOld = pChange->nOldVal;
   const u8 *pNew = pChange->pNewVal;
@@ -429,29 +401,17 @@ static int wsChangeIsRealDiff(
   u8 *pOldBuf = 0;
   u8 *pNewBuf = 0;
   int equal = 0;
-  int rc = SQLITE_OK;
+  int rc;
 
   *pIsReal = 1;
   if( pChange->type!=PROLLY_DIFF_MODIFY ) return SQLITE_OK;
-  if( nOld==0 ){
-    const DoltliteSideCols *pFromSide = staged
-        ? &pRows->headSide : &pRows->stagedSide;
-    rc = doltliteMaterializeClusteredVal(
-        pVtab->db, pFromSide->valid ? &pFromSide->ci : 0, pVtab->zTableName,
-        pChange->pKey, pChange->nKey, &pOld, &nOld, &pOldBuf, 0);
-    if( rc!=SQLITE_OK ) goto real_done;
+  rc = wsMaterializeChangeVals(c, staged, pChange,
+                               &pOld, &nOld, &pOldBuf,
+                               &pNew, &nNew, &pNewBuf);
+  if( rc==SQLITE_OK ){
+    rc = prollyValuesEqual(pOld, nOld, pNew, nNew, &equal);
+    if( rc==SQLITE_OK ) *pIsReal = !equal;
   }
-  if( nNew==0 ){
-    const DoltliteSideCols *pToSide = staged
-        ? &pRows->stagedSide : &pRows->workingSide;
-    rc = doltliteMaterializeClusteredVal(
-        pVtab->db, pToSide->valid ? &pToSide->ci : 0, pVtab->zTableName,
-        pChange->pKey, pChange->nKey, &pNew, &nNew, &pNewBuf, 0);
-    if( rc!=SQLITE_OK ) goto real_done;
-  }
-  rc = prollyValuesEqual(pOld, nOld, pNew, nNew, &equal);
-  if( rc==SQLITE_OK ) *pIsReal = !equal;
-real_done:
   sqlite3_free(pOldBuf);
   sqlite3_free(pNewBuf);
   return rc;
@@ -497,9 +457,9 @@ static int wsLoadNextRow(WorkspaceCursor *c, WorkspaceVtab *pVtab){
 static int wsConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectUserTable(db, argc, argv, "dolt_workspace_",
-                                      sizeof(WorkspaceVtab), wsBuildSchema,
-                                      ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv, "dolt_workspace_",
+                                  sizeof(WorkspaceVtab), wsBuildSchema, 0,
+                                  ppVtab, pzErr);
 }
 
 static int wsDisconnect(sqlite3_vtab *pBase){
@@ -1260,16 +1220,10 @@ static int wsFkSnapshotAddImm(WsFkSnapshot *pSnap, char *zKey){
       return SQLITE_OK;
     }
   }
-  if( pSnap->nImm>=pSnap->nImmAlloc ){
-    int nNew = pSnap->nImmAlloc ? pSnap->nImmAlloc*2 : 8;
-    WsFkViolation *aNew = sqlite3_realloc64(
-        pSnap->aImm, sizeof(*aNew)*(sqlite3_uint64)nNew);
-    if( !aNew ){
-      sqlite3_free(zKey);
-      return SQLITE_NOMEM;
-    }
-    pSnap->aImm = aNew;
-    pSnap->nImmAlloc = nNew;
+  if( DOLTLITE_GROW_ARRAY(&pSnap->aImm, &pSnap->nImmAlloc,
+                          pSnap->nImm+1, 8)!=SQLITE_OK ){
+    sqlite3_free(zKey);
+    return SQLITE_NOMEM;
   }
   pSnap->aImm[pSnap->nImm].zKey = zKey;
   pSnap->aImm[pSnap->nImm].n = 1;
@@ -1277,15 +1231,14 @@ static int wsFkSnapshotAddImm(WsFkSnapshot *pSnap, char *zKey){
   return SQLITE_OK;
 }
 
-static int wsFkAppendCheckTable(Table ***pap, int *pn, Table *pTab){
-  Table **aNew;
+static int wsFkAppendCheckTable(Table ***pap, int *pn, int *pnAlloc, Table *pTab){
   int i;
   for(i=0; i<*pn; i++){
     if( (*pap)[i]==pTab ) return SQLITE_OK;
   }
-  aNew = sqlite3_realloc64(*pap, sizeof(*aNew)*(sqlite3_uint64)(*pn + 1));
-  if( !aNew ) return SQLITE_NOMEM;
-  *pap = aNew;
+  if( DOLTLITE_GROW_ARRAY(pap, pnAlloc, *pn + 1, 8)!=SQLITE_OK ){
+    return SQLITE_NOMEM;
+  }
   (*pap)[(*pn)++] = pTab;
   return SQLITE_OK;
 }
@@ -1299,17 +1252,18 @@ static int wsFkSnapshotCollect(
 ){
   Table **apTables = 0;
   int nTables = 0;
+  int nTablesAlloc = 0;
   FKey *pFk;
   DoltliteAuthShield shield;
   int i, rc = SQLITE_OK;
 
   memset(pSnap, 0, sizeof(*pSnap));
   if( pTab->u.tab.pFKey ){
-    rc = wsFkAppendCheckTable(&apTables, &nTables, pTab);
+    rc = wsFkAppendCheckTable(&apTables, &nTables, &nTablesAlloc, pTab);
   }
   for(pFk=sqlite3FkReferences(pTab); rc==SQLITE_OK && pFk; pFk=pFk->pNextTo){
     if( pFk->pFrom && IsOrdinaryTable(pFk->pFrom) ){
-      rc = wsFkAppendCheckTable(&apTables, &nTables, pFk->pFrom);
+      rc = wsFkAppendCheckTable(&apTables, &nTables, &nTablesAlloc, pFk->pFrom);
     }
   }
   if( rc!=SQLITE_OK ){
@@ -1645,13 +1599,9 @@ static int wsQueueChange(
     break;
   }
   if( pChanges->aSlot[iSlot]==0 ){
-    if( pChanges->n==pChanges->nAlloc ){
-      int nAlloc = pChanges->nAlloc ? pChanges->nAlloc*2 : 8;
-      WorkspaceChange *a = sqlite3_realloc64(pChanges->a,
-          (sqlite3_uint64)nAlloc*sizeof(*a));
-      if( !a ) return SQLITE_NOMEM;
-      pChanges->a = a;
-      pChanges->nAlloc = nAlloc;
+    if( DOLTLITE_GROW_ARRAY(&pChanges->a, &pChanges->nAlloc,
+                            pChanges->n+1, 8)!=SQLITE_OK ){
+      return SQLITE_NOMEM;
     }
     i = pChanges->n++;
     pChanges->aSlot[iSlot] = i+1;
@@ -1703,50 +1653,6 @@ void doltliteWorkspaceFinishStatement(Vdbe *pStmt){
 }
 
 
-static int wsBindDiscardDefault(
-  sqlite3 *db,
-  sqlite3_stmt *pStmt,
-  int iParam,
-  Table *pTab,
-  int iCol
-){
-  Column *pCol;
-  Expr *pDflt;
-  sqlite3_value *pVal = 0;
-  int rc;
-
-  if( !pTab || iCol<0 || iCol>=pTab->nCol ){
-    return sqlite3_bind_null(pStmt, iParam);
-  }
-  pCol = &pTab->aCol[iCol];
-  if( !pCol->iDflt || (pCol->colFlags & COLFLAG_GENERATED)!=0 ){
-    return sqlite3_bind_null(pStmt, iParam);
-  }
-  pDflt = sqlite3ColumnExpr(pTab, pCol);
-  if( !pDflt ){
-    return sqlite3_bind_null(pStmt, iParam);
-  }
-  rc = sqlite3ValueFromExpr(db, pDflt, ENC(db), pCol->affinity, &pVal);
-  if( rc!=SQLITE_OK ){
-    sqlite3ValueFree(pVal);
-    return rc;
-  }
-  if( !pVal ){
-    return sqlite3_bind_null(pStmt, iParam);
-  }
-#ifndef SQLITE_OMIT_FLOATING_POINT
-  if( pCol->affinity==SQLITE_AFF_REAL
-   && sqlite3_value_type(pVal)==SQLITE_INTEGER ){
-    rc = sqlite3_bind_double(pStmt, iParam, sqlite3_value_double(pVal));
-  }else
-#endif
-  {
-    rc = sqlite3_bind_value(pStmt, iParam, pVal);
-  }
-  sqlite3ValueFree(pVal);
-  return rc;
-}
-
 static int wsBindDiscardColumn(
   sqlite3 *db,
   sqlite3_stmt *pStmt, int iParam,
@@ -1764,7 +1670,7 @@ static int wsBindDiscardColumn(
   /* Short records omit trailing columns added with ALTER TABLE ADD COLUMN. */
   iField = pCols->aColToRec ? pCols->aColToRec[iCol] : iCol;
   if( iField<0 || !pInfo || iField>=pInfo->nField ){
-    return wsBindDiscardDefault(db, pStmt, iParam, pTab, iCol);
+    return doltliteRecordBindColumnDefault(db, pStmt, iParam, pTab, iCol);
   }
   rc = doltliteSerialValueFromField(pRec, nRec, pInfo, iField, &v);
   if( rc!=SQLITE_OK ) return rc;
@@ -1894,8 +1800,7 @@ static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab){
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   if( rc!=SQLITE_OK ){
     if( (rc&0xff)==SQLITE_CONSTRAINT ) rc = sqlite3_extended_errcode(db);
-    sqlite3_free(p->base.zErrMsg);
-    p->base.zErrMsg = sqlite3_mprintf("%s", sqlite3_errmsg(db));
+    rc = doltliteVtabSetErrmsgFromDb(&p->base, db, rc);
     if( !p->base.zErrMsg ) rc = SQLITE_NOMEM;
   }
   sqlite3_finalize(pStmt);
@@ -1947,8 +1852,8 @@ static int wsValidateUpdate(WorkspaceVtab *p, WorkspaceRows *pRows,
   sqlite3_value_free(pOld);
   if( rc!=SQLITE_ERROR ) return rc;
 invalid:
-  p->base.zErrMsg = sqlite3_mprintf("only update of column 'staged' is allowed");
-  return p->base.zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+  return doltliteVtabSetErr(&p->base, SQLITE_ERROR,
+                            "only update of column 'staged' is allowed");
 }
 
 static int wsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
@@ -1961,31 +1866,29 @@ static int wsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
   assert( p->db!=0 && p->zTableName!=0 );
   (void)pRowid;
   if( argc==1 ){
-    int rc;
     r = wsFindCachedRow(p, sqlite3_value_int64(argv[0]), &pRows);
     if( !r ){
-      pBase->zErrMsg = sqlite3_mprintf("workspace row is no longer available");
-      return SQLITE_ABORT;
+      return doltliteVtabSetErr(pBase, SQLITE_ABORT,
+                                "workspace row is no longer available");
     }
     if( r->staged ){
-      pBase->zErrMsg = sqlite3_mprintf(
-          "cannot delete staged rows from workspace");
-      return SQLITE_ERROR;
+      return doltliteVtabSetErr(pBase, SQLITE_ERROR,
+                                "cannot delete staged rows from workspace");
     }
     rc = wsRefuseSchemaChange(p);
     if( rc!=SQLITE_OK ) return rc;
     return wsQueueChange(p, pRows, r, 0, 1);
   }
   if( sqlite3_value_type(argv[0])==SQLITE_NULL ){
-    pBase->zErrMsg = sqlite3_mprintf(
-        "INSERT into dolt_workspace_%s is not supported", p->zTableName);
-    return SQLITE_CONSTRAINT;
+    return doltliteVtabSetErr(pBase, SQLITE_CONSTRAINT,
+                              "INSERT into dolt_workspace_%s is not supported",
+                              p->zTableName);
   }
   if( argc < 2 + 3 + p->cols.nCol*2 ) return SQLITE_MISUSE;
   r = wsFindCachedRow(p, sqlite3_value_int64(argv[0]), &pRows);
   if( !r ){
-    pBase->zErrMsg = sqlite3_mprintf("workspace row is no longer available");
-    return SQLITE_ABORT;
+    return doltliteVtabSetErr(pBase, SQLITE_ABORT,
+                              "workspace row is no longer available");
   }
   rc = wsValidateUpdate(p, pRows, r, argv);
   if( rc!=SQLITE_OK ) return rc;

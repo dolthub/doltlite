@@ -778,11 +778,11 @@ static void atCursorReset(AtCursor *c){
 static int atConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectHistoricalTable(db, argc, argv,
-                                            "dolt_at_",
-                                            sizeof(DoltliteVtabCommon),
-                                            atBuildSchema,
-                                            ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv,
+                                  "dolt_at_",
+                                  sizeof(DoltliteVtabCommon),
+                                  atBuildSchema, 1,
+                                  ppVtab, pzErr);
 }
 
 static int atOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **pp){
@@ -912,7 +912,8 @@ static int atNext(sqlite3_vtab_cursor *cur){
   DoltliteVtabCommon *v=(DoltliteVtabCommon*)cur->pVtab;
   int rc;
   c->common.iRowid++;
-  rc = doltliteVtabStepPkScan(&c->common, &c->pk, AT_IDX_PK_EQ);
+  rc = doltlitePkCursorNext(&c->common.tblCur, &c->common.tblCurOpen,
+                            &c->pk, AT_IDX_PK_EQ);
   if( rc!=SQLITE_OK || !c->common.tblCurOpen ){
     c->common.hasRow = 0;
     return rc;

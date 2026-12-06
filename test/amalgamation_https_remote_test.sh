@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
 build_dir="${1:-.}"
 cd "$build_dir"
 
 cc_bin="${CC:-cc}"
-remotesrv="${REMOTESRV:-./doltlite-remotesrv}"
+REMOTESRV="${REMOTESRV:-./doltlite-remotesrv}"
 if [ ! -f ./sqlite3.c ] || [ ! -f ./sqlite3.h ]; then
   echo "SKIP: sqlite3.c/sqlite3.h not found in $PWD"
   exit 0
 fi
-if [ ! -x "$remotesrv" ]; then
-  echo "SKIP: doltlite-remotesrv not found at $remotesrv"
+if [ ! -x "$REMOTESRV" ]; then
+  echo "SKIP: doltlite-remotesrv not found at $REMOTESRV"
   exit 0
 fi
 if ! command -v openssl >/dev/null 2>&1; then
@@ -28,15 +28,8 @@ for source in ssl_tls13_client.c ssl_tls13_generic.c ssl_tls13_keys.c threading.
 done
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-amalg-https.XXXXXX")"
-srv_pid=""
-cleanup() {
-  if [ -n "$srv_pid" ]; then
-    stop_process "$srv_pid" 2>/dev/null || true
-    wait "$srv_pid" 2>/dev/null || true
-  fi
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
+REMOTESRV_TMPROOT="$tmp"
+trap remotesrv_cleanup EXIT
 
 probe_libs=(-lz -lpthread -lm)
 case "$(uname -s)" in
@@ -78,21 +71,8 @@ case "$(uname -s)" in
 esac
 
 mkdir -p "$tmp/srv"
-"$remotesrv" --cert "$tmp/cert.pem" --key "$tmp/key.pem" \
-  -p 0 --bind 127.0.0.1 "$tmp/srv" >"$tmp/srv.log" 2>&1 &
-srv_pid=$!
-
-port=""
-for _ in $(seq 1 50); do
-  port="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$tmp/srv.log" | head -1)"
-  [ -n "$port" ] && break
-  sleep 0.1
-done
-if [ -z "$port" ]; then
-  echo "FAIL: HTTPS server did not start"
-  cat "$tmp/srv.log"
-  exit 1
-fi
+remotesrv_start "$tmp/srv.log" srv_pid port -- \
+  --cert "$tmp/cert.pem" --key "$tmp/key.pem" "$tmp/srv"
 
 DOLTLITE_CA_FILE="$tmp/cert.pem" DOLTLITE_CREDS_DIR="$tmp/creds" \
   "$probe" "$tmp/src.db" "$tmp/clone.db" \

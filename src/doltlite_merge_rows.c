@@ -761,6 +761,195 @@ static int vbKeepBase(
   return rc;
 }
 
+static int rowMergeRecordConflict(
+  RowMergeCtx *ctx,
+  const ThreeWayChange *pChange,
+  const VbRow *pForced
+){
+  const u8 *pBase = pChange->pBaseVal;
+  const u8 *pOurs = pChange->pOurVal;
+  const u8 *pTheirs = pChange->pTheirVal;
+  int nBase = pChange->nBaseVal;
+  int nOurs = pChange->nOurVal;
+  int nTheirs = pChange->nTheirVal;
+  u8 *pBaseOwned = 0, *pOursOwned = 0, *pTheirsOwned = 0;
+  int rc = SQLITE_OK;
+
+  if( ctx->pVbCollect && ctx->pTable && !ctx->pPolicy ){
+    return vbKeepBase(ctx, pChange, pForced);
+  }
+  if( ctx->pGeneratedTable ){
+    rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+        &ctx->pGeneratedStmt, pChange->intKey, &pBase, &nBase, &pBaseOwned);
+    if( rc==SQLITE_OK ){
+      rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+          &ctx->pGeneratedStmt, pChange->intKey, &pOurs, &nOurs, &pOursOwned);
+    }
+    if( rc==SQLITE_OK ){
+      rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+          &ctx->pGeneratedStmt, pChange->intKey,
+          &pTheirs, &nTheirs, &pTheirsOwned);
+    }
+    if( rc==SQLITE_OK && pOurs && nOurs>0
+     && (nOurs!=pChange->nOurVal
+      || memcmp(pOurs, pChange->pOurVal, nOurs)!=0) ){
+      rc = prollyMutMapInsert(ctx->pEdits,
+          pChange->pKey, pChange->nKey, pChange->intKey, pOurs, nOurs);
+      if( rc==SQLITE_OK ){
+        rc = mergeIndexRowDelta(ctx, pChange,
+            1, pChange->pOurVal, pChange->nOurVal, 1, pOurs, nOurs);
+      }
+    }
+  }
+  if( rc==SQLITE_OK ){
+    rc = DOLTLITE_GROW_ARRAY(&ctx->aConflicts, &ctx->nConflictsAlloc,
+                              ctx->nConflicts + 1, 16);
+  }
+  if( rc==SQLITE_OK ){
+    DoltliteConflictRow *cr = &ctx->aConflicts[ctx->nConflicts];
+    memset(cr, 0, sizeof(*cr));
+    cr->intKey = pChange->intKey;
+    if( pChange->pKey && pChange->nKey>0 ){
+      rc = doltliteDupBytes(pChange->pKey, pChange->nKey, &cr->pKey);
+      if( rc==SQLITE_OK ) cr->nKey = pChange->nKey;
+    }
+    if( rc==SQLITE_OK && pBase && nBase>0 ){
+      rc = copyConflictRecord(ctx->pPolicy, pBase, nBase,
+          &cr->pBaseVal, &cr->nBaseVal);
+    }
+    if( rc==SQLITE_OK && pOurs && nOurs>0 ){
+      rc = copyConflictRecord(ctx->pPolicy, pOurs, nOurs,
+          &cr->pOurVal, &cr->nOurVal);
+    }
+    if( rc==SQLITE_OK && pTheirs && nTheirs>0 ){
+      rc = copyConflictRecord(ctx->pPolicy, pTheirs, nTheirs,
+          &cr->pTheirVal, &cr->nTheirVal);
+    }
+    if( rc==SQLITE_OK ){
+      ctx->nConflicts++;
+    }else{
+      doltliteConflictRowFree(cr);
+    }
+  }
+  sqlite3_free(pBaseOwned);
+  sqlite3_free(pOursOwned);
+  sqlite3_free(pTheirsOwned);
+  return rc;
+}
+
+static int rowMergeConflictMM(
+  RowMergeCtx *ctx,
+  const ThreeWayChange *pChange,
+  const VbRow *pForced,
+  int *pbResolved
+){
+  u8 *pMerged = 0;
+  int nMerged = 0;
+  int rc;
+
+  *pbResolved = 0;
+  /* Both sides inserted this key. A unique index sorts 1 and 1.0
+  ** together. The integer fits in the key, so its value is empty;
+  ** the real is stored beside the key. The merged tree is ours. */
+  if( !pChange->pBaseVal || pChange->nBaseVal<=0 ){
+    int oursHas = pChange->pOurVal && pChange->nOurVal>0;
+    int theirsHas = pChange->pTheirVal && pChange->nTheirVal>0;
+    const u8 *pNum = 0;
+    int nNum = 0;
+    if( oursHas!=theirsHas ){
+      pNum = oursHas ? pChange->pOurVal : pChange->pTheirVal;
+      nNum = oursHas ? pChange->nOurVal : pChange->nTheirVal;
+    }
+    if( (!oursHas && !theirsHas)
+     || (!ctx->pTable && pNum && recordIsNumberOrNull(pNum, nNum))
+     || (oursHas && theirsHas
+         && recordsNumericallyEqual(&ctx->defaults,
+                                     pChange->pOurVal, pChange->nOurVal,
+                                     pChange->pTheirVal, pChange->nTheirVal)) ){
+      *pbResolved = 1;
+      return SQLITE_OK;
+    }
+  }
+
+  rc = tryCellMerge(ctx->pGeneratedTable, ctx->pPolicy, &ctx->defaults,
+      pChange->pBaseVal, pChange->nBaseVal,
+      pChange->pOurVal, pChange->nOurVal,
+      pChange->pTheirVal, pChange->nTheirVal,
+      pForced, 0, 0, &pMerged, &nMerged);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( pMerged ){
+    rc = mergeFinishRecord(ctx->db, ctx->pTable, ctx->pGeneratedTable,
+         &ctx->pGeneratedStmt, ctx->isIntKey, pChange->intKey,
+         &pMerged, &nMerged);
+    if( rc==SQLITE_OK ){
+      rc = prollyMutMapInsert(ctx->pEdits,
+          pChange->pKey, pChange->nKey, pChange->intKey, pMerged, nMerged);
+    }
+    if( rc==SQLITE_OK ){
+      rc = mergeIndexRowDelta(ctx, pChange,
+          1, pChange->pOurVal, pChange->nOurVal, 1, pMerged, nMerged);
+    }
+    sqlite3_free(pMerged);
+    *pbResolved = 1;
+    return rc;
+  }
+
+  if( catalogRowNamedByDualRename(ctx->pPolicy,
+                                  pChange->pBaseVal, pChange->nBaseVal) ){
+    *pbResolved = 1;
+  }
+  return SQLITE_OK;
+}
+
+static int rowMergeConflictDM(
+  RowMergeCtx *ctx,
+  const ThreeWayChange *pChange,
+  int *pbResolved
+){
+  int rc = SQLITE_OK;
+  *pbResolved = 0;
+
+  if( ctx->pPolicy && ctx->pPolicy->nDeleteCompareFields>0 ){
+    const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal : pChange->pTheirVal;
+    int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
+    int bSharedEqual = 0;
+    rc = recordsEqualFields(&ctx->defaults,
+        pChange->pBaseVal, pChange->nBaseVal, pSurv, nSurv,
+        ctx->pPolicy->aiDeleteCompareFields, ctx->pPolicy->nDeleteCompareFields,
+        ctx->pPolicy->aiDropFields,
+        (pChange->pOurVal!=0)==ctx->pPolicy->bSchemaIsTheirs
+          ? ctx->pPolicy->nDropFields : 0, &bSharedEqual);
+    if( rc!=SQLITE_OK ) return rc;
+    if( bSharedEqual ){
+      if( pChange->pOurVal && !pChange->pTheirVal ){
+        rc = prollyMutMapDelete(ctx->pEdits,
+            pChange->pKey, pChange->nKey, pChange->intKey);
+        if( rc==SQLITE_OK ){
+          rc = mergeIndexRowDelta(ctx, pChange,
+              1, pChange->pOurVal, pChange->nOurVal, 0, 0, 0);
+        }
+      }
+      *pbResolved = 1;
+      return rc;
+    }
+  }
+
+  /* Policy-named catalog row (rename vs drop): rename wins, as Dolt.
+  ** Inferring here would also pick a winner for a dual rename. */
+  if( catalogRowNamedByPolicy(ctx->pPolicy,
+                              pChange->pBaseVal, pChange->nBaseVal) ){
+    const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal : pChange->pTheirVal;
+    int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
+    if( pSurv && nSurv>0 ){
+      *pbResolved = 1;
+      return prollyMutMapInsert(ctx->pEdits,
+          pChange->pKey, pChange->nKey, pChange->intKey, pSurv, nSurv);
+    }
+  }
+  return SQLITE_OK;
+}
+
 static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
   RowMergeCtx *ctx = (RowMergeCtx*)pCtx;
   ThreeWayChange change;
@@ -791,8 +980,7 @@ static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
       rc = vbCheckChange(ctx, pChange, pForced, &change, &bConflict);
       if( rc!=SQLITE_OK ) return rc;
       if( bConflict ){
-        pChange = &change;
-        goto record_conflict;
+        return rowMergeRecordConflict(ctx, &change, pForced);
       }
     }
   }
@@ -861,186 +1049,19 @@ static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
       break;
 
     case THREE_WAY_CONFLICT_MM: {
-
-      u8 *pMerged = 0;
-      int nMerged = 0;
-      const u8 *pOurs = pChange->pOurVal;
-      const u8 *pTheirs = pChange->pTheirVal;
-      int nOurs = pChange->nOurVal;
-      int nTheirs = pChange->nTheirVal;
-
-      /* Both sides inserted this key. A unique index sorts 1 and 1.0
-      ** together. The integer fits in the key, so its value is empty;
-      ** the real is stored beside the key. The merged tree is ours. */
-      if( !pChange->pBaseVal || pChange->nBaseVal<=0 ){
-        int oursHas = pChange->pOurVal && pChange->nOurVal>0;
-        int theirsHas = pChange->pTheirVal && pChange->nTheirVal>0;
-        const u8 *pNum = 0;
-        int nNum = 0;
-        if( oursHas!=theirsHas ){
-          pNum = oursHas ? pChange->pOurVal : pChange->pTheirVal;
-          nNum = oursHas ? pChange->nOurVal : pChange->nTheirVal;
-        }
-        if( (!oursHas && !theirsHas)
-         || (!ctx->pTable && pNum && recordIsNumberOrNull(pNum, nNum))
-         || (oursHas && theirsHas
-             && recordsNumericallyEqual(&ctx->defaults,
-                                         pChange->pOurVal, pChange->nOurVal,
-                                         pChange->pTheirVal,
-                                         pChange->nTheirVal)) ){
-          break;
-        }
+      int bResolved = 0;
+      rc = rowMergeConflictMM(ctx, pChange, pForced, &bResolved);
+      if( rc==SQLITE_OK && !bResolved ){
+        rc = rowMergeRecordConflict(ctx, pChange, pForced);
       }
-
-      rc = tryCellMerge(
-          ctx->pGeneratedTable, ctx->pPolicy, &ctx->defaults,
-          pChange->pBaseVal, pChange->nBaseVal,
-          pOurs, nOurs, pTheirs, nTheirs, pForced, 0, 0, &pMerged, &nMerged);
-      if( rc!=SQLITE_OK ) return rc;
-
-      if( pMerged ){
-        rc = mergeFinishRecord(ctx->db, ctx->pTable, ctx->pGeneratedTable,
-             &ctx->pGeneratedStmt, ctx->isIntKey, pChange->intKey,
-             &pMerged, &nMerged);
-        if( rc!=SQLITE_OK ){
-          sqlite3_free(pMerged);
-          return rc;
-        }
-        rc = prollyMutMapInsert(ctx->pEdits,
-            pChange->pKey, pChange->nKey, pChange->intKey,
-            pMerged, nMerged);
-        if( rc==SQLITE_OK ){
-          rc = mergeIndexRowDelta(ctx, pChange,
-              1, pChange->pOurVal, pChange->nOurVal, 1, pMerged, nMerged);
-        }
-        sqlite3_free(pMerged);
-        break;
-      }
-
-      if( catalogRowNamedByDualRename(ctx->pPolicy,
-                                      pChange->pBaseVal, pChange->nBaseVal) ){
-        break;
-      }
-
+      break;
     }
-    deliberate_fall_through
+
     case THREE_WAY_CONFLICT_DM: {
-
-      if( pChange->type==THREE_WAY_CONFLICT_DM && ctx->pPolicy
-       && ctx->pPolicy->nDeleteCompareFields>0 ){
-        const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal
-                                           : pChange->pTheirVal;
-        int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
-        int bSharedEqual = 0;
-        rc = recordsEqualFields(
-            &ctx->defaults,
-            pChange->pBaseVal, pChange->nBaseVal,
-            pSurv, nSurv, ctx->pPolicy->aiDeleteCompareFields,
-            ctx->pPolicy->nDeleteCompareFields,
-            ctx->pPolicy->aiDropFields,
-            (pChange->pOurVal!=0)==ctx->pPolicy->bSchemaIsTheirs
-              ? ctx->pPolicy->nDropFields : 0, &bSharedEqual);
-        if( rc!=SQLITE_OK ) return rc;
-        if( bSharedEqual ){
-          if( pChange->pOurVal && !pChange->pTheirVal ){
-            rc = prollyMutMapDelete(ctx->pEdits,
-                pChange->pKey, pChange->nKey, pChange->intKey);
-            if( rc==SQLITE_OK ){
-              rc = mergeIndexRowDelta(ctx, pChange,
-                  1, pChange->pOurVal, pChange->nOurVal, 0, 0, 0);
-            }
-          }
-          break;
-        }
-      }
-
-      /* Policy-named catalog row (rename vs drop): rename wins, as Dolt.
-      ** Inferring here would also pick a winner for a dual rename. */
-      if( pChange->type==THREE_WAY_CONFLICT_DM
-       && catalogRowNamedByPolicy(ctx->pPolicy,
-                                  pChange->pBaseVal, pChange->nBaseVal) ){
-        const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal
-                                           : pChange->pTheirVal;
-        int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
-        if( pSurv && nSurv>0 ){
-          rc = prollyMutMapInsert(ctx->pEdits,
-              pChange->pKey, pChange->nKey, pChange->intKey, pSurv, nSurv);
-          break;
-        }
-      }
-
-record_conflict:
-      if( ctx->pVbCollect && ctx->pTable && !ctx->pPolicy ){
-        return vbKeepBase(ctx, pChange, pForced);
-      }
-      {
-        const u8 *pBase = pChange->pBaseVal;
-        const u8 *pOurs = pChange->pOurVal;
-        const u8 *pTheirs = pChange->pTheirVal;
-        int nBase = pChange->nBaseVal;
-        int nOurs = pChange->nOurVal;
-        int nTheirs = pChange->nTheirVal;
-        u8 *pBaseOwned = 0, *pOursOwned = 0, *pTheirsOwned = 0;
-
-        if( ctx->pGeneratedTable ){
-          rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-              &ctx->pGeneratedStmt, pChange->intKey,
-              &pBase, &nBase, &pBaseOwned);
-          if( rc==SQLITE_OK ){
-            rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-                &ctx->pGeneratedStmt, pChange->intKey,
-                &pOurs, &nOurs, &pOursOwned);
-          }
-          if( rc==SQLITE_OK ){
-            rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-                &ctx->pGeneratedStmt, pChange->intKey,
-                &pTheirs, &nTheirs, &pTheirsOwned);
-          }
-          if( rc==SQLITE_OK && pOurs && nOurs>0
-           && (nOurs!=pChange->nOurVal
-            || memcmp(pOurs, pChange->pOurVal, nOurs)!=0) ){
-            rc = prollyMutMapInsert(ctx->pEdits,
-                pChange->pKey, pChange->nKey, pChange->intKey, pOurs, nOurs);
-            if( rc==SQLITE_OK ){
-              rc = mergeIndexRowDelta(ctx, pChange,
-                  1, pChange->pOurVal, pChange->nOurVal, 1, pOurs, nOurs);
-            }
-          }
-        }
-        if( rc==SQLITE_OK ){
-          rc = DOLTLITE_GROW_ARRAY(&ctx->aConflicts, &ctx->nConflictsAlloc,
-                                    ctx->nConflicts + 1, 16);
-        }
-        if( rc==SQLITE_OK ){
-          DoltliteConflictRow *cr = &ctx->aConflicts[ctx->nConflicts];
-          memset(cr, 0, sizeof(*cr));
-          cr->intKey = pChange->intKey;
-          if( pChange->pKey && pChange->nKey>0 ){
-            rc = doltliteDupBytes(pChange->pKey, pChange->nKey, &cr->pKey);
-            if( rc==SQLITE_OK ) cr->nKey = pChange->nKey;
-          }
-          if( rc==SQLITE_OK && pBase && nBase>0 ){
-            rc = copyConflictRecord(ctx->pPolicy, pBase, nBase,
-                &cr->pBaseVal, &cr->nBaseVal);
-          }
-          if( rc==SQLITE_OK && pOurs && nOurs>0 ){
-            rc = copyConflictRecord(ctx->pPolicy, pOurs, nOurs,
-                &cr->pOurVal, &cr->nOurVal);
-          }
-          if( rc==SQLITE_OK && pTheirs && nTheirs>0 ){
-            rc = copyConflictRecord(ctx->pPolicy, pTheirs, nTheirs,
-                &cr->pTheirVal, &cr->nTheirVal);
-          }
-          if( rc==SQLITE_OK ){
-            ctx->nConflicts++;
-          }else{
-            doltliteConflictRowFree(cr);
-          }
-        }
-        sqlite3_free(pBaseOwned);
-        sqlite3_free(pOursOwned);
-        sqlite3_free(pTheirsOwned);
-        if( rc!=SQLITE_OK ) return rc;
+      int bResolved = 0;
+      rc = rowMergeConflictDM(ctx, pChange, &bResolved);
+      if( rc==SQLITE_OK && !bResolved ){
+        rc = rowMergeRecordConflict(ctx, pChange, pForced);
       }
       break;
     }

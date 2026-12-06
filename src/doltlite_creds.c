@@ -289,23 +289,29 @@ static char *b64urlRaw(const unsigned char *in, size_t len) {
   return s;
 }
 
+static char *credsJoinDot(const char *a, const char *b) {
+  size_t alen = strlen(a), blen = strlen(b), need;
+  char *out;
+  if (alen > (size_t)0x7fffffff - 2 ||
+      blen > (size_t)0x7fffffff - 2 - alen) {
+    return NULL;
+  }
+  need = alen + 1 + blen + 1;
+  out = (char *)sqlite3_malloc((int)need);
+  if (out) snprintf(out, need, "%s.%s", a, b);
+  return out;
+}
+
 int doltliteCredsBearerTokenAt(const DoltliteCreds *c, const char *audience,
                                long iat, char **jwtOut) {
   char *kid = NULL, *header = NULL, *claims = NULL;
   char *h64 = NULL, *c64 = NULL, *sig64 = NULL, *input = NULL, *token = NULL;
   unsigned char sig[DOLTLITE_SIG_LEN];
   int rc = 1;
-  size_t kidLen, audLen, hn, cn, h64Len, c64Len, inLen, s64Len, need;
-  const unsigned char *p;
+  size_t kidLen, audLen, hn, cn;
 
-  if( !c || !audience || !audience[0] || !jwtOut ) return 1;
+  if (!c || !jwtOut || !doltliteJwtAudienceValid(audience)) return 1;
   *jwtOut = 0;
-
-  for (p = (const unsigned char *)audience; *p; p++) {
-    if (*p < 0x20 || *p == 0x7f || *p == '"' || *p == '\\') {
-      return 1;
-    }
-  }
 
   kid = doltliteCredsKid(c);
   if (!kid) goto done;
@@ -334,31 +340,15 @@ int doltliteCredsBearerTokenAt(const DoltliteCreds *c, const char *audience,
   c64 = b64urlRaw((const unsigned char *)claims, strlen(claims));
   if (!h64 || !c64) goto done;
 
-  h64Len = strlen(h64);
-  c64Len = strlen(c64);
-  if (h64Len > (size_t)0x7fffffff - 2 ||
-      c64Len > (size_t)0x7fffffff - 2 - h64Len) {
-    goto done;
-  }
-  need = h64Len + 1 + c64Len + 1;
-  input = (char *)sqlite3_malloc((int)need);
+  input = credsJoinDot(h64, c64);
   if (!input) goto done;
-  snprintf(input, need, "%s.%s", h64, c64);
 
   doltliteCredsSign(c, (const unsigned char *)input, strlen(input), sig);
   sig64 = b64urlRaw(sig, sizeof(sig));
   if (!sig64) goto done;
 
-  inLen = strlen(input);
-  s64Len = strlen(sig64);
-  if (inLen > (size_t)0x7fffffff - 2 ||
-      s64Len > (size_t)0x7fffffff - 2 - inLen) {
-    goto done;
-  }
-  need = inLen + 1 + s64Len + 1;
-  token = (char *)sqlite3_malloc((int)need);
+  token = credsJoinDot(input, sig64);
   if (!token) goto done;
-  snprintf(token, need, "%s.%s", input, sig64);
 
   *jwtOut = token;
   token = NULL;
@@ -414,81 +404,6 @@ char *doltliteCredsToPublicJwk(const DoltliteCreds *c) {
   return json;
 }
 
-static const char *jsonSkipWs(const char *p){
-  while( p && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n') ) p++;
-  return p;
-}
-
-static const char *jsonSkipString(const char *p){
-  if( !p || *p!='"' ) return 0;
-  p++;
-  while( *p && *p!='"' ){
-    if( *p=='\\' ){
-      p++;
-      if( !*p ) return 0;
-    }
-    p++;
-  }
-  return *p=='"' ? p+1 : 0;
-}
-
-static const char *jsonSkipValue(const char *p){
-  p = jsonSkipWs(p);
-  if( !p || !*p ) return 0;
-  if( *p=='"' ) return jsonSkipString(p);
-  if( *p=='{' || *p=='[' ){
-    char open = *p;
-    char close = (open=='{') ? '}' : ']';
-    int depth = 1;
-    p++;
-    while( *p && depth ){
-      if( *p=='"' ){
-        p = jsonSkipString(p);
-        if( !p ) return 0;
-        continue;
-      }
-      if( *p==open ) depth++;
-      else if( *p==close ) depth--;
-      p++;
-    }
-    return depth ? 0 : p;
-  }
-  while( *p && *p!=',' && *p!='}' && *p!=']' ) p++;
-  return p;
-}
-
-static const char *credsJsonObjectValue(const char *json, const char *key){
-  const char *p;
-  size_t keylen;
-  if( !json || !key ) return 0;
-  keylen = strlen(key);
-  p = jsonSkipWs(json);
-  if( *p!='{' ) return 0;
-  p++;
-  for(;;){
-    const char *kstart;
-    const char *kend;
-    p = jsonSkipWs(p);
-    if( *p=='}' ) return 0;
-    if( *p!='"' ) return 0;
-    kstart = p+1;
-    p = jsonSkipString(p);
-    if( !p ) return 0;
-    kend = p-1;
-    p = jsonSkipWs(p);
-    if( *p!=':' ) return 0;
-    p = jsonSkipWs(p+1);
-    if( (size_t)(kend-kstart)==keylen && memcmp(kstart, key, keylen)==0 ){
-      return p;
-    }
-    p = jsonSkipValue(p);
-    if( !p ) return 0;
-    p = jsonSkipWs(p);
-    if( *p==',' ){ p++; continue; }
-    return 0;
-  }
-}
-
 static int credsJsonKeyIsD(const char *kstart, const char *kend) {
   size_t len = (size_t)(kend - kstart);
   if (len == 1 && kstart[0] == 'd') return 1;
@@ -502,37 +417,37 @@ static int credsJsonKeyIsD(const char *kstart, const char *kend) {
 
 static int credsJsonValueContainsD(const char *p, const char **pEnd,
                                    int depth) {
-  p = jsonSkipWs(p);
+  p = doltliteJsonSkipWs(p);
   if (!p || !*p) return 0;
   if (depth > 32) return 1;
   if (*p == '"') {
-    p = jsonSkipString(p);
+    p = doltliteJsonSkipString(p);
     if (!p) return 0;
     if (pEnd) *pEnd = p;
     return 0;
   }
   if (*p == '{') {
     p++;
-    p = jsonSkipWs(p);
+    p = doltliteJsonSkipWs(p);
     if (*p == '}') {
       if (pEnd) *pEnd = p + 1;
       return 0;
     }
     for (;;) {
       const char *kstart, *kend, *valEnd = NULL;
-      p = jsonSkipWs(p);
+      p = doltliteJsonSkipWs(p);
       if (*p != '"') return 0;
       kstart = p + 1;
-      p = jsonSkipString(p);
+      p = doltliteJsonSkipString(p);
       if (!p) return 0;
       kend = p - 1;
-      p = jsonSkipWs(p);
+      p = doltliteJsonSkipWs(p);
       if (*p != ':') return 0;
-      p = jsonSkipWs(p + 1);
+      p = doltliteJsonSkipWs(p + 1);
       if (credsJsonKeyIsD(kstart, kend)) return 1;
       if (credsJsonValueContainsD(p, &valEnd, depth + 1)) return 1;
       if (!valEnd) return 0;
-      p = jsonSkipWs(valEnd);
+      p = doltliteJsonSkipWs(valEnd);
       if (*p == ',') { p++; continue; }
       if (*p == '}') {
         if (pEnd) *pEnd = p + 1;
@@ -543,7 +458,7 @@ static int credsJsonValueContainsD(const char *p, const char **pEnd,
   }
   if (*p == '[') {
     p++;
-    p = jsonSkipWs(p);
+    p = doltliteJsonSkipWs(p);
     if (*p == ']') {
       if (pEnd) *pEnd = p + 1;
       return 0;
@@ -552,7 +467,7 @@ static int credsJsonValueContainsD(const char *p, const char **pEnd,
       const char *elemEnd = NULL;
       if (credsJsonValueContainsD(p, &elemEnd, depth + 1)) return 1;
       if (!elemEnd) return 0;
-      p = jsonSkipWs(elemEnd);
+      p = doltliteJsonSkipWs(elemEnd);
       if (*p == ',') { p++; continue; }
       if (*p == ']') {
         if (pEnd) *pEnd = p + 1;
@@ -577,12 +492,12 @@ static int credsJsonHasPrivateKey(const char *json) {
       (unsigned char)p[2] == 0xBF) {
     p += 3;
   }
-  p = jsonSkipWs(p);
+  p = doltliteJsonSkipWs(p);
   while (p && (*p == '{' || *p == '[')) {
     const char *end = NULL;
     if (credsJsonValueContainsD(p, &end, 0)) return 1;
     if (!end || end == p) break;
-    p = jsonSkipWs(end);
+    p = doltliteJsonSkipWs(end);
   }
   return 0;
 }
@@ -594,7 +509,7 @@ static char *jsonDupQuoted(const char *p){
   size_t cap;
   size_t o = 0;
   if( !p || *p!='"' ) return 0;
-  end = jsonSkipString(p);
+  end = doltliteJsonSkipString(p);
   if( !end ) return 0;
   cap = (size_t)(end - p);
   if( cap>(size_t)0x7fffffff ) return 0;
@@ -609,7 +524,7 @@ static char *jsonDupQuoted(const char *p){
 }
 
 static char *jsonFindString(const char *json, const char *key) {
-  return jsonDupQuoted(credsJsonObjectValue(json, key));
+  return jsonDupQuoted(doltliteJsonObjectValue(json, key));
 }
 
 static int jsonParseLong(const char *p, long *out) {
@@ -621,14 +536,14 @@ static int jsonParseLong(const char *p, long *out) {
   if( doltliteParseDecimal(p, end, LONG_MAX, &v)!=DOLTLITE_DECIMAL_OK ){
     return 0;
   }
-  end = jsonSkipWs(end);
+  end = doltliteJsonSkipWs(end);
   if( *end!=',' && *end!='}' ) return 0;
   *out = (long)v;
   return 1;
 }
 
 static int jsonFindLong(const char *json, const char *key, long *out) {
-  return jsonParseLong(credsJsonObjectValue(json, key), out);
+  return jsonParseLong(doltliteJsonObjectValue(json, key), out);
 }
 
 static int jsonFindOptionalLong(
@@ -637,13 +552,13 @@ static int jsonFindOptionalLong(
   long *out,
   int *present
 ) {
-  const char *p = credsJsonObjectValue(json, key);
+  const char *p = doltliteJsonObjectValue(json, key);
   *present = p != 0;
   return !p || jsonParseLong(p, out);
 }
 
 static int jsonAudienceMatches(const char *json, const char *expected){
-  const char *p = credsJsonObjectValue(json, "aud");
+  const char *p = doltliteJsonObjectValue(json, "aud");
   if( !p || !expected || !expected[0] ) return 0;
   if( *p=='"' ){
     char *s = jsonDupQuoted(p);
@@ -655,7 +570,7 @@ static int jsonAudienceMatches(const char *json, const char *expected){
   p++;
   for(;;){
     char *s;
-    p = jsonSkipWs(p);
+    p = doltliteJsonSkipWs(p);
     if( *p==']' ) return 0;
     if( *p!='"' ) return 0;
     s = jsonDupQuoted(p);
@@ -664,9 +579,9 @@ static int jsonAudienceMatches(const char *json, const char *expected){
       return 1;
     }
     sqlite3_free(s);
-    p = jsonSkipString(p);
+    p = doltliteJsonSkipString(p);
     if( !p ) return 0;
-    p = jsonSkipWs(p);
+    p = doltliteJsonSkipWs(p);
     if( *p==',' ){ p++; continue; }
     return 0;
   }
@@ -696,22 +611,46 @@ static char *decodeSegZ(const char *seg, size_t seglen) {
   return s;
 }
 
-int doltliteCredsFromJwk(const char *json, DoltliteCreds **out) {
-  char *dstr = jsonFindString(json, "d");
-  char *xstr = jsonFindString(json, "x");
+static int credsParseJwkPubKey(const char *json, int allowPair,
+                               unsigned char **pRaw, size_t *pRawLen) {
   char *kty = jsonFindString(json, "kty");
   char *crv = jsonFindString(json, "crv");
+  char *xstr = NULL;
+  unsigned char *raw = NULL;
+  size_t rawlen = 0;
+  int rc = 1;
+
+  *pRaw = NULL;
+  *pRawLen = 0;
+  if (!kty || strcmp(kty, "OKP") != 0 ||
+      !crv || strcmp(crv, "Ed25519") != 0) goto done;
+  xstr = jsonFindString(json, "x");
+  if (!xstr || doltliteBase64UrlDecode(xstr, &raw, &rawlen)) goto done;
+  if (rawlen != DOLTLITE_PUBKEY_LEN &&
+      (!allowPair || rawlen != DOLTLITE_PUBKEY_LEN * 2)) goto done;
+  *pRaw = raw;
+  *pRawLen = rawlen;
+  raw = NULL;
+  rc = 0;
+
+done:
+  credsWipeAndFree(raw, rawlen);
+  credsWipeAndFreeStr(xstr);
+  sqlite3_free(kty);
+  sqlite3_free(crv);
+  return rc;
+}
+
+int doltliteCredsFromJwk(const char *json, DoltliteCreds **out) {
+  char *dstr = jsonFindString(json, "d");
   unsigned char *d = NULL, *x = NULL;
   size_t nd = 0, nx = 0;
   DoltliteCreds *c = NULL;
   int rc = 1;
 
   *out = NULL;
-  if (!dstr || !xstr || !kty || !crv || strcmp(kty, "OKP") ||
-      strcmp(crv, "Ed25519")) goto done;
-  if (doltliteBase64UrlDecode(dstr, &d, &nd) ||
-      doltliteBase64UrlDecode(xstr, &x, &nx)) goto done;
-  if (nd != 32 || (nx != 32 && nx != 64)) goto done;
+  if (!dstr || credsParseJwkPubKey(json, 1, &x, &nx)) goto done;
+  if (doltliteBase64UrlDecode(dstr, &d, &nd) || nd != 32) goto done;
   if (doltliteCredsFromSeed(nx == 64 ? x : d, &c)) goto done;
   if (memcmp(c->pub, nx == 64 ? d : x, 32) ||
       (nx == 64 && memcmp(c->pub, x + 32, 32))) goto done;
@@ -724,9 +663,6 @@ done:
   credsWipeAndFree(d, nd);
   credsWipeAndFree(x, nx);
   credsWipeAndFreeStr(dstr);
-  credsWipeAndFreeStr(xstr);
-  sqlite3_free(kty);
-  sqlite3_free(crv);
   return rc;
 }
 
@@ -1344,9 +1280,6 @@ int doltliteCredsLoadPubKey(const char *dir, const char *kid,
   char *owned = NULL;
   char *path = NULL;
   char *json = NULL;
-  char *kty = NULL;
-  char *crv = NULL;
-  char *xstr = NULL;
   char *derivedKid = NULL;
   unsigned char *raw = NULL;
   size_t rawlen = 0;
@@ -1360,14 +1293,7 @@ int doltliteCredsLoadPubKey(const char *dir, const char *kid,
   if (credsReadTextFile(path, 1 << 20, &json, &sz)) goto done;
 
   if (credsJsonHasPrivateKey(json)) goto done;
-  kty = jsonFindString(json, "kty");
-  crv = jsonFindString(json, "crv");
-  if (!kty || strcmp(kty, "OKP") != 0) goto done;
-  if (!crv || strcmp(crv, "Ed25519") != 0) goto done;
-  xstr = jsonFindString(json, "x");
-  if (!xstr) goto done;
-  if (doltliteBase64UrlDecode(xstr, &raw, &rawlen)) goto done;
-  if (rawlen != DOLTLITE_PUBKEY_LEN) goto done;
+  if (credsParseJwkPubKey(json, 0, &raw, &rawlen)) goto done;
   derivedKid = credsKidFromPub(raw);
   if (!derivedKid || strcmp(derivedKid, kid) != 0) goto done;
   memcpy(pub, raw, DOLTLITE_PUBKEY_LEN);
@@ -1377,9 +1303,6 @@ done:
   credsWipeAndFree(json, sz + 1);
   sqlite3_free(path);
   sqlite3_free(owned);
-  sqlite3_free(kty);
-  sqlite3_free(crv);
-  sqlite3_free(xstr);
   sqlite3_free(derivedKid);
   sqlite3_free(raw);
   return rc;
@@ -1454,10 +1377,6 @@ int doltliteCredsValidateAuthDir(const char *dir) {
   }
   dirClose(&it);
   return rc;
-}
-
-static int credsAsciiLower(unsigned char c) {
-  return (c >= 'A' && c <= 'Z') ? (int)(c + ('a' - 'A')) : (int)c;
 }
 
 int doltliteCredsVerifyBearer(const char *authValue, const char *expectedAudience,
@@ -1808,13 +1727,13 @@ static char *credsRemoteKey(const char *url, int *pOom) {
     }
     dst = canonical;
     for (i = 0; i < schemeLen; i++) {
-      *dst++ = (char)credsAsciiLower((unsigned char)url[i]);
+      *dst++ = (char)doltliteAsciiLower((unsigned char)url[i]);
     }
     memcpy(dst, "://", 3);
     dst += 3;
     if (parsed.bracketed) *dst++ = '[';
     for (i = 0; i < parsed.nHost; i++) {
-      *dst++ = (char)credsAsciiLower((unsigned char)parsed.zHost[i]);
+      *dst++ = (char)doltliteAsciiLower((unsigned char)parsed.zHost[i]);
     }
     if (parsed.bracketed) *dst++ = ']';
     if (parsed.hasPort && parsed.port != defaultPort) {
@@ -1840,7 +1759,7 @@ static char *credsRemoteKey(const char *url, int *pOom) {
       return NULL;
     }
     for (i = 0; i < (size_t)(authEnd - url); i++) {
-      canonical[i] = (char)credsAsciiLower((unsigned char)canonical[i]);
+      canonical[i] = (char)doltliteAsciiLower((unsigned char)canonical[i]);
     }
     outLen = strlen(canonical);
     while (outLen > 0 && canonical[outLen - 1] == '/') {

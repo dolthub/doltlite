@@ -11,6 +11,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_test_hooks.h"
 #include "doltlite_branch_int.h"
 #include "doltlite_remote.h"
 #include "doltlite_constraint_violations.h"
@@ -454,7 +455,7 @@ int doltliteRefreshAndConfirmHead(
   return rc;
 }
 
-static int doltliteSqlHasRow(sqlite3 *db, const char *zSql, int *pFound){
+int doltliteSqlHasRow(sqlite3 *db, const char *zSql, int *pFound){
   sqlite3_stmt *pStmt = 0;
   int rc, finRc;
   if( pFound ) *pFound = 0;
@@ -698,15 +699,14 @@ int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs){
   if( rc==SQLITE_OK ){
     refsTableGetBranches(&cs->refs, &nBr, &aBr);
     for(iBr=0; rc==SQLITE_OK && iBr<nBr; iBr++){
-      ProllyHash conflicts;
+      BtreeBranchState ws;
       int loadRc;
       if( !aBr[iBr].zName || !aLands[iBr] ) continue;
-      loadRc = btreeLoadWorkingSetBlob(cs, aBr[iBr].zName, 0, 0, 0, 0, 0,
-                                       &conflicts, 0, 0, 0, 0, 0, 0);
+      loadRc = btreeLoadWorkingSetState(cs, aBr[iBr].zName, 0, &ws);
       if( loadRc==SQLITE_EMPTY ) continue;
       if( loadRc!=SQLITE_OK ){
         rc = loadRc;
-      }else if( !prollyHashIsEmpty(&conflicts) ){
+      }else if( !prollyHashIsEmpty(&ws.conflictsCatalog) ){
         rc = SQLITE_CONSTRAINT;
       }
     }
@@ -1096,109 +1096,6 @@ int doltliteCreateAndStoreCommit(
       pCommitHash);
 }
 
-const char *doltliteGetSigningKey(sqlite3 *db){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  return p && p->zSigningKey ? p->zSigningKey : "";
-}
-
-int doltliteSetSigningKey(sqlite3 *db, const char *zKey){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  char *zNew = 0;
-  if( !p ) return SQLITE_MISUSE;
-  if( zKey && zKey[0] ){
-    zNew = sqlite3_mprintf("%s", zKey);
-    if( !zNew ) return SQLITE_NOMEM;
-  }
-  sqlite3_free(p->zSigningKey);
-  p->zSigningKey = zNew;
-  return SQLITE_OK;
-}
-
-/* The next commit this connection creates is signed. Cleared by the caller
-** once its command ends, whether or not a commit was created. */
-void doltliteSetSignNext(sqlite3 *db, int bSign){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  if( p ) p->bSignNext = bSign!=0;
-}
-
-/* Ownership passes to the caller. */
-char *doltliteTakeSignError(sqlite3 *db){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  char *z = p ? p->zSignErr : 0;
-  if( p ) p->zSignErr = 0;
-  return z;
-}
-
-/* Process-wide default, set once at start-up before any connection opens. */
-static int (*xDefaultCommitSign)(void*, const char*, const unsigned char*, int,
-                                 unsigned char**, int*, char**) = 0;
-static void *pDefaultCommitSignArg = 0;
-
-static int commitSignIfAsked(sqlite3 *db, DoltliteCommit *c){
-  int (*xSign)(void*, const char*, const unsigned char*, int,
-               unsigned char**, int*, char**);
-  void *pSignArg;
-  Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
-  u8 *pPayload = 0;
-  unsigned char *pSig = 0;
-  char *zErr = 0;
-  int nPayload = 0;
-  int nSig = 0;
-  int rc;
-  if( !p || !p->bSignNext ) return SQLITE_OK;
-  sqlite3_free(p->zSignErr);
-  p->zSignErr = 0;
-  sqlite3_free(c->aSignature);
-  c->aSignature = 0;
-  c->nSignature = 0;
-  xSign = p->xCommitSign ? p->xCommitSign : xDefaultCommitSign;
-  pSignArg = p->xCommitSign ? p->pCommitSignArg : pDefaultCommitSignArg;
-  if( !xSign ){
-    p->zSignErr = sqlite3_mprintf(
-        "commit signing is not available: no signer is configured");
-    return SQLITE_AUTH;
-  }
-  rc = doltliteCommitSignedPayload(c, &pPayload, &nPayload);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = xSign(pSignArg, p->zSigningKey ? p->zSigningKey : "", pPayload,
-             nPayload, &pSig, &nSig, &zErr);
-  sqlite3_free(pPayload);
-  if( rc!=SQLITE_OK || !pSig || nSig<=0 ){
-    sqlite3_free(pSig);
-    p->zSignErr = zErr ? zErr : sqlite3_mprintf("commit signing failed");
-    return SQLITE_AUTH;
-  }
-  sqlite3_free(zErr);
-  c->aSignature = pSig;
-  c->nSignature = nSig;
-  return SQLITE_OK;
-}
-
-SQLITE_API int SQLITE_APICALL doltlite_commit_signer(
-  sqlite3 *db,
-  int (*xSign)(void*, const char*, const unsigned char*, int,
-               unsigned char**, int*, char**),
-  void *pArg
-){
-  Btree *p;
-  if( !db ){
-    xDefaultCommitSign = xSign;
-    pDefaultCommitSignArg = pArg;
-    return SQLITE_OK;
-  }
-#ifdef SQLITE_ENABLE_API_ARMOR
-  if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
-#endif
-  sqlite3_mutex_enter(db->mutex);
-  p = db->nDb>0 ? db->aDb[0].pBt : 0;
-  if( p ){
-    p->xCommitSign = xSign;
-    p->pCommitSignArg = pArg;
-  }
-  sqlite3_mutex_leave(db->mutex);
-  return p ? SQLITE_OK : SQLITE_MISUSE;
-}
-
 static int doltliteCreateAndStoreCommitOnStore(
   sqlite3 *db,
   ChunkStore *cs,
@@ -1264,7 +1161,7 @@ static int doltliteCreateAndStoreCommitOnStore(
 
   for(;;){
     int exists = 0;
-    rc = commitSignIfAsked(db, &c);
+    rc = doltliteCommitSignIfAsked(db, &c);
     if( rc!=SQLITE_OK ) break;
     rc = doltliteCommitSerialize(&c, &commitData, &nCommitData);
     if( rc!=SQLITE_OK || hasExplicitTimestamp ) break;
@@ -1466,7 +1363,7 @@ void doltliteGetSessionWorkingSetBasis(sqlite3 *db, ProllyHash *pHash){
     memset(pHash, 0, sizeof(ProllyHash));
     return;
   }
-  chunkStoreGetWorkingSetBasis(cs, doltliteGetSessionBranch(db), pHash);
+  chunkStorePeekWorkingSetBasis(cs, doltliteGetSessionBranch(db), pHash);
 }
 
 /* The command replaces the working set it checked clean; a peer write since
@@ -1663,7 +1560,7 @@ int doltliteIndexHasNonBinaryCollation(const Index *pIdx){
   return 0;
 }
 
-static int doltliteTableHasRowConstraints(
+int doltliteTableHasRowConstraints(
   Table *pTab,
   int bIncludeFk,
   int bIncludePkCollation
@@ -1716,7 +1613,7 @@ static int schemaNeedsConstraintDetection(sqlite3 *db, int *pNeeds){
   return SQLITE_OK;
 }
 
-static int doltliteDetectRowConstraintViolationsBatch(
+int doltliteDetectRowConstraintViolationsBatch(
   sqlite3 *db,
   const ProllyHash *pAncCatHash,
   const char **azTables,
@@ -1748,12 +1645,14 @@ static int doltliteDetectRowConstraintViolationsBatch(
                                             azTables, nTables);
   }
   if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeNotNullViolations(db, pAncCatHash, pzErr, &nNotNull,
-                                              azTables, nTables);
+    rc = doltliteDetectMergeColumnFlagViolations(db, pAncCatHash, pzErr,
+                                                 &nNotNull, azTables,
+                                                 nTables, 0);
   }
   if( rc==SQLITE_OK ){
-    rc = doltliteDetectMergeStrictViolations(db, pAncCatHash, pzErr, &nStrict,
-                                             azTables, nTables);
+    rc = doltliteDetectMergeColumnFlagViolations(db, pAncCatHash, pzErr,
+                                                 &nStrict, azTables,
+                                                 nTables, 1);
   }
   if( bOwnBatch ){
     int erc = doltliteConstraintViolationBatchEnd(
@@ -1997,23 +1896,26 @@ int doltlitePrimeSchemaCache(sqlite3 *db){
   return rc;
 }
 
-int doltliteVtabSetNotFoundError(
-  sqlite3_vtab *pVtab,
-  sqlite3 *db,
-  int rc,
-  const char *zFmt,
-  ...
+int doltliteLoadEffectiveStagedHash(sqlite3 *db, ProllyHash *pOut){
+  doltliteGetSessionStaged(db, pOut);
+  if( prollyHashIsEmpty(pOut) ){
+    return doltliteGetHeadCatalogHash(db, pOut);
+  }
+  return SQLITE_OK;
+}
+
+void doltliteCatalogRemoveByNameNoCase(
+  struct TableEntry *a, int *pn, const char *zName
 ){
-  int csRc;
-  va_list ap;
-  sqlite3_free(pVtab->zErrMsg);
-  pVtab->zErrMsg = 0;
-  csRc = doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
-  if( csRc!=SQLITE_OK ) return csRc;
-  va_start(ap, zFmt);
-  pVtab->zErrMsg = sqlite3_vmprintf(zFmt, ap);
-  va_end(ap);
-  return pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+  int i;
+  if( !a || !pn || !zName ) return;
+  for(i=0; i<*pn; ){
+    if( a[i].zName && sqlite3_stricmp(a[i].zName, zName)==0 ){
+      doltliteCatalogRemoveAt(a, pn, i);
+      continue;
+    }
+    i++;
+  }
 }
 
 #endif

@@ -693,11 +693,6 @@ void chunkStoreReadoptWorkingSetBasis(ChunkStore *cs){
   }
 }
 
-void chunkStoreGetWorkingSetBasis(ChunkStore *cs, const char *zBranch,
-                                  ProllyHash *pHash){
-  chunkStorePeekWorkingSetBasis(cs, zBranch, pHash);
-}
-
 void chunkStorePeekWorkingSetBasis(ChunkStore *cs, const char *zBranch,
                                    ProllyHash *pHash){
   CsWsSession *w = csWsFor(cs, zBranch);
@@ -1097,12 +1092,7 @@ int chunkStoreSnapshotRefs(ChunkStore *cs, ChunkStoreRefsSnapshot *pSnapshot){
   rc = csReplaceRefsStateFromBlob(cs, pRefs, nRefs, 0);
   sqlite3_free(pRefs);
   if( rc!=SQLITE_OK ){
-    csRestoreSavedRefsState(cs, &pSnapshot->state);
-    REFS_OWNED_CLEAR(pSnapshot->state);
-    cs->refs.refsHash = pSnapshot->refsHash;
-    cs->refs.committedRefsHash = pSnapshot->committedRefsHash;
-    cs->bRefsStale = 0;
-    memset(pSnapshot, 0, sizeof(*pSnapshot));
+    chunkStoreRestoreRefsSnapshot(cs, pSnapshot);
     return rc;
   }
   cs->refs.refsHash = pSnapshot->refsHash;

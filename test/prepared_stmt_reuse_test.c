@@ -4,18 +4,7 @@
 #include <unistd.h>
 #include "lib/temp_db_dir.h"
 #include "sqlite3.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_sql.h"
 
 static void check_int(const char *name, int got, int expected){
   if( got==expected ){
@@ -24,27 +13,6 @@ static void check_int(const char *name, int got, int expected){
     nFail++;
     fprintf(stderr, "FAIL: %s: expected %d, got %d\n", name, expected, got);
   }
-}
-
-static void check_str(const char *name, const char *got, const char *expected){
-  if( got && expected && strcmp(got, expected)==0 ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s: expected '%s', got '%s'\n",
-            name, expected ? expected : "(null)", got ? got : "(null)");
-  }
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "  SQL error: %s (rc=%d)\n  SQL: %s\n",
-            err ? err : "?", rc, sql);
-    sqlite3_free(err);
-  }
-  return rc;
 }
 
 static int count_rows(sqlite3_stmt *pStmt){
@@ -64,18 +32,6 @@ static int step_int(sqlite3_stmt *pStmt){
   return v;
 }
 
-static char sBuf[4096];
-static const char *step_text(sqlite3_stmt *pStmt){
-  const char *v;
-  sBuf[0] = 0;
-  if( sqlite3_step(pStmt)==SQLITE_ROW ){
-    v = (const char*)sqlite3_column_text(pStmt, 0);
-    if( v ) snprintf(sBuf, sizeof(sBuf), "%s", v);
-  }
-  sqlite3_reset(pStmt);
-  return sBuf;
-}
-
 static void test_insert_reuse(void){
   sqlite3 *db = 0;
   sqlite3_stmt *pIns = 0;
@@ -85,7 +41,7 @@ static void test_insert_reuse(void){
   rc = sqlite3_open(":memory:", &db);
   check("insert_reuse: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
 
   rc = sqlite3_prepare_v2(db, "INSERT INTO t VALUES(?,?)", -1, &pIns, 0);
   check("insert_reuse: prepare insert", rc==SQLITE_OK);
@@ -132,11 +88,11 @@ static void test_update_delete_reuse(void){
   rc = sqlite3_open(":memory:", &db);
   check("upd_del_reuse: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
   for(i=1; i<=10; i++){
     char sql[64];
     snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, %d)", i, i*10);
-    execSql(db, sql);
+    dlExecSql(db, sql);
   }
 
   rc = sqlite3_prepare_v2(db, "UPDATE t SET v=? WHERE id=?", -1, &pUpd, 0);
@@ -185,9 +141,9 @@ static void test_vtable_reuse(void){
   rc = sqlite3_open("test_vtable_reuse.db", &db);
   check("vtable_reuse: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "INSERT INTO t VALUES(1, 10)");
-  execSql(db, "SELECT dolt_commit('-A','-m','c1')");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "INSERT INTO t VALUES(1, 10)");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c1')");
 
   rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM dolt_log", -1, &pLog, 0);
   check("vtable_reuse: prepare log", rc==SQLITE_OK);
@@ -200,20 +156,20 @@ static void test_vtable_reuse(void){
   check_int("vtable_reuse: status count pass 1", step_int(pStatus), 0);
   check_int("vtable_reuse: branch count pass 1", step_int(pBranch), 1);
 
-  execSql(db, "INSERT INTO t VALUES(2, 20)");
+  dlExecSql(db, "INSERT INTO t VALUES(2, 20)");
 
   check_int("vtable_reuse: log count pass 2 (same)", step_int(pLog), 2);
   check_int("vtable_reuse: status count pass 2 (dirty)", step_int(pStatus), 1);
 
-  execSql(db, "SELECT dolt_commit('-A','-m','c2')");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c2')");
   check_int("vtable_reuse: log count pass 3", step_int(pLog), 3);
   check_int("vtable_reuse: status count pass 3 (clean)", step_int(pStatus), 0);
 
-  execSql(db, "SELECT dolt_branch('feature')");
+  dlExecSql(db, "SELECT dolt_branch('feature')");
   check_int("vtable_reuse: branch count pass 2", step_int(pBranch), 2);
 
-  execSql(db, "INSERT INTO t VALUES(3, 30)");
-  execSql(db, "SELECT dolt_commit('-A','-m','c3')");
+  dlExecSql(db, "INSERT INTO t VALUES(3, 30)");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c3')");
   check_int("vtable_reuse: log count pass 4", step_int(pLog), 4);
   check_int("vtable_reuse: status count pass 4", step_int(pStatus), 0);
 
@@ -221,7 +177,7 @@ static void test_vtable_reuse(void){
   sqlite3_finalize(pStatus);
   sqlite3_finalize(pBranch);
   sqlite3_close(db);
-  unlink("test_vtable_reuse.db");
+  dlTestRemoveDb("test_vtable_reuse.db");
 }
 
 static void test_diff_table_reuse(void){
@@ -232,9 +188,9 @@ static void test_diff_table_reuse(void){
   rc = sqlite3_open("test_diff_reuse.db", &db);
   check("diff_reuse: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "INSERT INTO t VALUES(1, 10)");
-  execSql(db, "SELECT dolt_commit('-A','-m','c1')");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "INSERT INTO t VALUES(1, 10)");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c1')");
 
   rc = sqlite3_prepare_v2(db,
     "SELECT count(*) FROM dolt_diff_t", -1, &pDiff, 0);
@@ -245,18 +201,18 @@ static void test_diff_table_reuse(void){
     check("diff_reuse: pass 1 has rows", n > 0);
   }
 
-  execSql(db, "INSERT INTO t VALUES(2, 20)");
+  dlExecSql(db, "INSERT INTO t VALUES(2, 20)");
   {
     int n1 = step_int(pDiff);
     int n2;
-    execSql(db, "SELECT dolt_commit('-A','-m','c2')");
+    dlExecSql(db, "SELECT dolt_commit('-A','-m','c2')");
     n2 = step_int(pDiff);
     check("diff_reuse: pass 2 more rows after working", n1 > 0);
     check("diff_reuse: pass 3 committed", n2 > 0);
   }
 
-  execSql(db, "UPDATE t SET v=99 WHERE id=1");
-  execSql(db, "SELECT dolt_commit('-A','-m','c3')");
+  dlExecSql(db, "UPDATE t SET v=99 WHERE id=1");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c3')");
   {
     int n = step_int(pDiff);
     check("diff_reuse: pass 4 after update+commit", n > 0);
@@ -264,7 +220,7 @@ static void test_diff_table_reuse(void){
 
   sqlite3_finalize(pDiff);
   sqlite3_close(db);
-  unlink("test_diff_reuse.db");
+  dlTestRemoveDb("test_diff_reuse.db");
 }
 
 static void test_diff_summary_reuse(void){
@@ -275,9 +231,9 @@ static void test_diff_summary_reuse(void){
   rc = sqlite3_open("test_diff_summary_reuse.db", &db);
   check("diff_summary_reuse: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "INSERT INTO t VALUES(1, 10)");
-  execSql(db, "SELECT dolt_commit('-A','-m','c1')");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "INSERT INTO t VALUES(1, 10)");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c1')");
 
   rc = sqlite3_prepare_v2(db,
     "SELECT count(*) FROM dolt_diff", -1, &pDiff, 0);
@@ -289,25 +245,25 @@ static void test_diff_summary_reuse(void){
       printf("  (dolt_diff no-arg summary not available, skipping)\n");
       sqlite3_finalize(pDiff);
       sqlite3_close(db);
-      unlink("test_diff_summary_reuse.db");
+      dlTestRemoveDb("test_diff_summary_reuse.db");
       return;
     }
     check_int("diff_summary_reuse: pass 1", n1, 1);
   }
 
-  execSql(db, "INSERT INTO t VALUES(2, 20)");
-  execSql(db, "SELECT dolt_commit('-A','-m','c2')");
+  dlExecSql(db, "INSERT INTO t VALUES(2, 20)");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c2')");
   check_int("diff_summary_reuse: pass 2", step_int(pDiff), 2);
 
-  execSql(db, "UPDATE t SET v=99 WHERE id=1");
+  dlExecSql(db, "UPDATE t SET v=99 WHERE id=1");
   check_int("diff_summary_reuse: pass 3 working", step_int(pDiff), 3);
 
-  execSql(db, "SELECT dolt_commit('-A','-m','c3')");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c3')");
   check_int("diff_summary_reuse: pass 4", step_int(pDiff), 3);
 
   sqlite3_finalize(pDiff);
   sqlite3_close(db);
-  unlink("test_diff_summary_reuse.db");
+  dlTestRemoveDb("test_diff_summary_reuse.db");
 }
 
 static void test_commit_reuse(void){
@@ -319,7 +275,7 @@ static void test_commit_reuse(void){
   rc = sqlite3_open("test_commit_reuse.db", &db);
   check("commit_reuse: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
 
   rc = sqlite3_prepare_v2(db,
     "SELECT dolt_commit('-A','-m',?)", -1, &pCommit, 0);
@@ -329,21 +285,21 @@ static void test_commit_reuse(void){
     "SELECT count(*) FROM dolt_log", -1, &pLog, 0);
   check("commit_reuse: prepare log", rc==SQLITE_OK);
 
-  execSql(db, "INSERT INTO t VALUES(1, 10)");
+  dlExecSql(db, "INSERT INTO t VALUES(1, 10)");
   sqlite3_bind_text(pCommit, 1, "c1", -1, SQLITE_STATIC);
   rc = sqlite3_step(pCommit);
   check("commit_reuse: step c1", rc==SQLITE_ROW);
   sqlite3_reset(pCommit);
   check_int("commit_reuse: log after c1", step_int(pLog), 2);
 
-  execSql(db, "INSERT INTO t VALUES(2, 20)");
+  dlExecSql(db, "INSERT INTO t VALUES(2, 20)");
   sqlite3_bind_text(pCommit, 1, "c2", -1, SQLITE_STATIC);
   rc = sqlite3_step(pCommit);
   check("commit_reuse: step c2", rc==SQLITE_ROW);
   sqlite3_reset(pCommit);
   check_int("commit_reuse: log after c2", step_int(pLog), 3);
 
-  execSql(db, "INSERT INTO t VALUES(3, 30)");
+  dlExecSql(db, "INSERT INTO t VALUES(3, 30)");
   sqlite3_bind_text(pCommit, 1, "c3", -1, SQLITE_STATIC);
   rc = sqlite3_step(pCommit);
   check("commit_reuse: step c3", rc==SQLITE_ROW);
@@ -362,7 +318,7 @@ static void test_commit_reuse(void){
   sqlite3_finalize(pCommit);
   sqlite3_finalize(pLog);
   sqlite3_close(db);
-  unlink("test_commit_reuse.db");
+  dlTestRemoveDb("test_commit_reuse.db");
 }
 
 static void test_rapid_interleave(void){
@@ -374,8 +330,8 @@ static void test_rapid_interleave(void){
   rc = sqlite3_open("test_interleave.db", &db);
   check("interleave: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "SELECT dolt_commit('-A','-m','init_t')");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','init_t')");
 
   rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM t", -1, &pCnt, 0);
   check("interleave: prepare count", rc==SQLITE_OK);
@@ -398,7 +354,7 @@ static void test_rapid_interleave(void){
       snprintf(msg, sizeof(msg), "batch_%d", i/5);
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A','-m','%s')", msg);
-      execSql(db, sql);
+      dlExecSql(db, sql);
     }
   }
 
@@ -407,7 +363,7 @@ static void test_rapid_interleave(void){
   sqlite3_finalize(pCnt);
   sqlite3_finalize(pIns);
   sqlite3_close(db);
-  unlink("test_interleave.db");
+  dlTestRemoveDb("test_interleave.db");
 }
 
 static void test_partial_step(void){
@@ -418,9 +374,9 @@ static void test_partial_step(void){
   rc = sqlite3_open("test_partial.db", &db);
   check("partial: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "INSERT INTO t VALUES(1,10),(2,20),(3,30),(4,40),(5,50)");
-  execSql(db, "SELECT dolt_commit('-A','-m','c1')");
+  dlExecSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "INSERT INTO t VALUES(1,10),(2,20),(3,30),(4,40),(5,50)");
+  dlExecSql(db, "SELECT dolt_commit('-A','-m','c1')");
 
   rc = sqlite3_prepare_v2(db,
     "SELECT id FROM t ORDER BY id", -1, &pSel, 0);
@@ -460,7 +416,7 @@ static void test_partial_step(void){
 
   sqlite3_finalize(pSel);
   sqlite3_close(db);
-  unlink("test_partial.db");
+  dlTestRemoveDb("test_partial.db");
 }
 
 static void test_v1_stmt_survives_data_rollback(void){
@@ -469,11 +425,11 @@ static void test_v1_stmt_survives_data_rollback(void){
   const char *zTail = 0;
   int rc;
 
-  unlink("test_v1_rollback.db");
+  dlTestRemoveDb("test_v1_rollback.db");
   rc = sqlite3_open("test_v1_rollback.db", &db);
   check("v1_rollback: open", rc==SQLITE_OK);
 
-  execSql(db,
+  dlExecSql(db,
     "CREATE TABLE t1(a);"
     "INSERT INTO t1 VALUES(1);"
     "INSERT INTO t1 VALUES(2);");
@@ -488,7 +444,7 @@ static void test_v1_stmt_survives_data_rollback(void){
   rc = sqlite3_reset(pSel);
   check("v1_rollback: reset", rc==SQLITE_OK);
 
-  execSql(db, "BEGIN; INSERT INTO t1 VALUES(3); ROLLBACK;");
+  dlExecSql(db, "BEGIN; INSERT INTO t1 VALUES(3); ROLLBACK;");
 
   rc = sqlite3_step(pSel);
   check("v1_rollback: step after data rollback", rc==SQLITE_ROW);
@@ -500,7 +456,7 @@ static void test_v1_stmt_survives_data_rollback(void){
   check("v1_rollback: finalize", rc==SQLITE_OK);
 
   sqlite3_close(db);
-  unlink("test_v1_rollback.db");
+  dlTestRemoveDb("test_v1_rollback.db");
 }
 
 static void test_open_cursor_add(void){
@@ -509,10 +465,10 @@ static void test_open_cursor_add(void){
   sqlite3_stmt *pIndex = 0;
   int rc;
 
-  unlink("test_open_cursor_add.db");
+  dlTestRemoveDb("test_open_cursor_add.db");
   rc = sqlite3_open("test_open_cursor_add.db", &db);
   check("open_cursor_add: open", rc==SQLITE_OK);
-  execSql(db,
+  dlExecSql(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
     "CREATE INDEX tv ON t(v);"
     "INSERT INTO t VALUES(1,'v1'),(2,'v2'),(3,'v3'),(4,'v4');"
@@ -531,7 +487,7 @@ static void test_open_cursor_add(void){
   check("open_cursor_add: index first", sqlite3_step(pIndex)==SQLITE_ROW);
   check_int("open_cursor_add: index row 1", sqlite3_column_int(pIndex, 0), 1);
 
-  rc = execSql(db, "SELECT dolt_add('-A')");
+  rc = dlExecSql(db, "SELECT dolt_add('-A')");
   check("open_cursor_add: add", rc==SQLITE_OK);
   check("open_cursor_add: table continues", sqlite3_step(pTable)==SQLITE_ROW);
   check_int("open_cursor_add: table row 2", sqlite3_column_int(pTable, 0), 2);
@@ -551,7 +507,7 @@ static void test_open_cursor_add(void){
   sqlite3_finalize(pTable);
   sqlite3_finalize(pIndex);
   sqlite3_close(db);
-  unlink("test_open_cursor_add.db");
+  dlTestRemoveDb("test_open_cursor_add.db");
 }
 
 static void test_open_cursor_commit(void){
@@ -560,10 +516,10 @@ static void test_open_cursor_commit(void){
   sqlite3_stmt *pIndex = 0;
   int rc;
 
-  unlink("test_open_cursor_commit.db");
+  dlTestRemoveDb("test_open_cursor_commit.db");
   rc = sqlite3_open("test_open_cursor_commit.db", &db);
   check("open_cursor_commit: open", rc==SQLITE_OK);
-  execSql(db,
+  dlExecSql(db,
     "CREATE TABLE t(a TEXT, b INT, v TEXT, PRIMARY KEY(a,b)) WITHOUT ROWID;"
     "CREATE INDEX tv ON t(v);"
     "INSERT INTO t VALUES('a',1,'v1'),('b',2,'v2'),"
@@ -579,31 +535,31 @@ static void test_open_cursor_commit(void){
   check("open_cursor_commit: prepare index", rc==SQLITE_OK);
 
   check("open_cursor_commit: table first", sqlite3_step(pTable)==SQLITE_ROW);
-  check_str("open_cursor_commit: table row a",
+  dlCheckStrEq("open_cursor_commit: table row a",
             (const char*)sqlite3_column_text(pTable, 0), "a");
   check("open_cursor_commit: index first", sqlite3_step(pIndex)==SQLITE_ROW);
-  check_str("open_cursor_commit: index row a",
+  dlCheckStrEq("open_cursor_commit: index row a",
             (const char*)sqlite3_column_text(pIndex, 0), "a");
 
-  rc = execSql(db, "SELECT dolt_commit('-am','open cursors')");
+  rc = dlExecSql(db, "SELECT dolt_commit('-am','open cursors')");
   check("open_cursor_commit: commit", rc==SQLITE_OK);
   check("open_cursor_commit: table continues", sqlite3_step(pTable)==SQLITE_ROW);
-  check_str("open_cursor_commit: table row b",
+  dlCheckStrEq("open_cursor_commit: table row b",
             (const char*)sqlite3_column_text(pTable, 0), "b");
   check("open_cursor_commit: index continues", sqlite3_step(pIndex)==SQLITE_ROW);
-  check_str("open_cursor_commit: index row b",
+  dlCheckStrEq("open_cursor_commit: index row b",
             (const char*)sqlite3_column_text(pIndex, 0), "b");
   check("open_cursor_commit: table third", sqlite3_step(pTable)==SQLITE_ROW);
-  check_str("open_cursor_commit: table row c",
+  dlCheckStrEq("open_cursor_commit: table row c",
             (const char*)sqlite3_column_text(pTable, 0), "c");
   check("open_cursor_commit: index third", sqlite3_step(pIndex)==SQLITE_ROW);
-  check_str("open_cursor_commit: index row c",
+  dlCheckStrEq("open_cursor_commit: index row c",
             (const char*)sqlite3_column_text(pIndex, 0), "c");
   check("open_cursor_commit: table fourth", sqlite3_step(pTable)==SQLITE_ROW);
-  check_str("open_cursor_commit: table row d",
+  dlCheckStrEq("open_cursor_commit: table row d",
             (const char*)sqlite3_column_text(pTable, 0), "d");
   check("open_cursor_commit: index fourth", sqlite3_step(pIndex)==SQLITE_ROW);
-  check_str("open_cursor_commit: index row d",
+  dlCheckStrEq("open_cursor_commit: index row d",
             (const char*)sqlite3_column_text(pIndex, 0), "d");
   check("open_cursor_commit: table done", sqlite3_step(pTable)==SQLITE_DONE);
   check("open_cursor_commit: index done", sqlite3_step(pIndex)==SQLITE_DONE);
@@ -611,7 +567,7 @@ static void test_open_cursor_commit(void){
   sqlite3_finalize(pTable);
   sqlite3_finalize(pIndex);
   sqlite3_close(db);
-  unlink("test_open_cursor_commit.db");
+  dlTestRemoveDb("test_open_cursor_commit.db");
 }
 
 static void test_content_change_aborts_open_cursor(void){
@@ -619,10 +575,10 @@ static void test_content_change_aborts_open_cursor(void){
   sqlite3_stmt *pScan = 0;
   int rc;
 
-  unlink("test_content_change_cursor.db");
+  dlTestRemoveDb("test_content_change_cursor.db");
   rc = sqlite3_open("test_content_change_cursor.db", &db);
   check("content_change_cursor: open", rc==SQLITE_OK);
-  execSql(db,
+  dlExecSql(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
     "INSERT INTO t VALUES(1,'v1'),(2,'v2'),(3,'v3');"
     "SELECT dolt_commit('-Am','base');"
@@ -635,24 +591,24 @@ static void test_content_change_aborts_open_cursor(void){
                           &pScan, 0);
   check("content_change_cursor: prepare checkout", rc==SQLITE_OK);
   check("content_change_cursor: checkout first", sqlite3_step(pScan)==SQLITE_ROW);
-  rc = execSql(db, "SELECT dolt_checkout('side')");
+  rc = dlExecSql(db, "SELECT dolt_checkout('side')");
   check("content_change_cursor: checkout", rc==SQLITE_OK);
   check("content_change_cursor: checkout aborts", sqlite3_step(pScan)==SQLITE_ABORT);
   sqlite3_finalize(pScan);
   pScan = 0;
 
-  execSql(db, "UPDATE t SET v='dirty' WHERE id=3");
+  dlExecSql(db, "UPDATE t SET v='dirty' WHERE id=3");
   rc = sqlite3_prepare_v2(db, "SELECT id,v FROM t ORDER BY id", -1,
                           &pScan, 0);
   check("content_change_cursor: prepare reset", rc==SQLITE_OK);
   check("content_change_cursor: reset first", sqlite3_step(pScan)==SQLITE_ROW);
-  rc = execSql(db, "SELECT dolt_reset('--hard')");
+  rc = dlExecSql(db, "SELECT dolt_reset('--hard')");
   check("content_change_cursor: reset", rc==SQLITE_OK);
   check("content_change_cursor: reset aborts", sqlite3_step(pScan)==SQLITE_ABORT);
 
   sqlite3_finalize(pScan);
   sqlite3_close(db);
-  unlink("test_content_change_cursor.db");
+  dlTestRemoveDb("test_content_change_cursor.db");
 }
 
 
@@ -714,18 +670,18 @@ static void test_deferred_pk_seek_after_write(void){
   sqlite3 *db = 0;
   int i, txn;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   sqlite3_open(zPath, &db);
   for(i=0; i<(int)(sizeof(aCase)/sizeof(aCase[0])); i++){
     for(txn=0; txn<2; txn++){
       scanDeletingCurrentRow(db, aCase[i].zSql, txn, zOut, sizeof(zOut));
       snprintf(zName, sizeof(zName), "%s_%s",
                aCase[i].zName, txn ? "txn" : "autocommit");
-      check_str(zName, zOut, aCase[i].zExpect);
+      dlCheckStrEq(zName, zOut, aCase[i].zExpect);
     }
   }
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void collectIntRows(
@@ -749,44 +705,44 @@ static void test_custom_collation_eq_lookup(void){
   char zOut[256];
   int rc;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   rc = sqlite3_open(zPath, &db);
   check("custom_coll_eq: open", rc==SQLITE_OK);
 
   /* Wide numeric (ASC, DESC): reverse insertion order in pMutMap (pPending != pCur->pMutMap) */
-  execSql(db, "CREATE TABLE p1(id INTEGER PRIMARY KEY, a INTEGER)");
-  execSql(db, "INSERT INTO p1 VALUES(1, 1),(2, 9007199254740992)");
-  execSql(db, "CREATE TABLE t1(a INTEGER, b INTEGER)");
-  execSql(db, "CREATE INDEX idx1 ON t1(a ASC, b DESC)");
-  execSql(db, "INSERT INTO t1 VALUES(1, 99)");
+  dlExecSql(db, "CREATE TABLE p1(id INTEGER PRIMARY KEY, a INTEGER)");
+  dlExecSql(db, "INSERT INTO p1 VALUES(1, 1),(2, 9007199254740992)");
+  dlExecSql(db, "CREATE TABLE t1(a INTEGER, b INTEGER)");
+  dlExecSql(db, "CREATE INDEX idx1 ON t1(a ASC, b DESC)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(1, 99)");
 
   rc = sqlite3_prepare_v2(db,
       "SELECT t1.b FROM p1 CROSS JOIN t1 INDEXED BY idx1 ON t1.a = p1.a ORDER BY p1.id",
       -1, &st, 0);
   check("custom_coll_eq: prepare wide mutmap", rc==SQLITE_OK);
-  execSql(db, "BEGIN");
+  dlExecSql(db, "BEGIN");
   check("custom_coll_eq: wide mutmap step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: wide mutmap reverse insert", zOut, "20 10");
+  dlCheckStrEq("custom_coll_eq: wide mutmap reverse insert", zOut, "20 10");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   /* Wide numeric (ASC, DESC): pCur->pMutMap already attached before seek */
   rc = sqlite3_prepare_v2(db,
       "SELECT t1.b FROM p1 CROSS JOIN t1 INDEXED BY idx1 ON t1.a = p1.a ORDER BY p1.id",
       -1, &st, 0);
   check("custom_coll_eq: prepare wide attached", rc==SQLITE_OK);
-  execSql(db, "BEGIN");
-  execSql(db, "INSERT INTO t1 VALUES(2, 88)");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "INSERT INTO t1 VALUES(2, 88)");
   check("custom_coll_eq: wide attached step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: wide attached reverse insert", zOut, "20 10");
+  dlCheckStrEq("custom_coll_eq: wide attached reverse insert", zOut, "20 10");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   /* Wide numeric (ASC, DESC): interleaved committed tree + pMutMap */
   rc = sqlite3_prepare_v2(db,
@@ -794,15 +750,15 @@ static void test_custom_collation_eq_lookup(void){
       -1, &st, 0);
   check("custom_coll_eq: prepare wide interleaved", rc==SQLITE_OK);
   check("custom_coll_eq: wide interleaved step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
-  execSql(db, "BEGIN");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 30)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 30)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: wide interleaved tree+mutmap", zOut, "30 20 10");
+  dlCheckStrEq("custom_coll_eq: wide interleaved tree+mutmap", zOut, "30 20 10");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
-  execSql(db, "DELETE FROM t1 WHERE a = 9007199254740992");
+  dlExecSql(db, "ROLLBACK");
+  dlExecSql(db, "DELETE FROM t1 WHERE a = 9007199254740992");
 
   /* Wide numeric (ASC, DESC): tree smallest + delete tombstone in pMutMap */
   rc = sqlite3_prepare_v2(db,
@@ -810,16 +766,16 @@ static void test_custom_collation_eq_lookup(void){
       -1, &st, 0);
   check("custom_coll_eq: prepare wide tree-first", rc==SQLITE_OK);
   check("custom_coll_eq: wide tree-first step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 40),(9007199254740992, 30)");
-  execSql(db, "BEGIN");
-  execSql(db, "DELETE FROM t1 WHERE a = 9007199254740992 AND b = 40");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 40),(9007199254740992, 30)");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "DELETE FROM t1 WHERE a = 9007199254740992 AND b = 40");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: wide tree-first + delete tombstone", zOut, "30 20 10");
+  dlCheckStrEq("custom_coll_eq: wide tree-first + delete tombstone", zOut, "30 20 10");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
-  execSql(db, "DELETE FROM t1 WHERE a = 9007199254740992");
+  dlExecSql(db, "ROLLBACK");
+  dlExecSql(db, "DELETE FROM t1 WHERE a = 9007199254740992");
 
   /* Wide numeric (ASC, DESC): SeekLE / reverse scan (ORDER BY b ASC) */
   rc = sqlite3_prepare_v2(db,
@@ -828,34 +784,34 @@ static void test_custom_collation_eq_lookup(void){
       -1, &st, 0);
   check("custom_coll_eq: prepare wide reverse scan", rc==SQLITE_OK);
   check("custom_coll_eq: wide reverse step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
-  execSql(db, "BEGIN");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 30)");
-  execSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 20)");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 30)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(9007199254740992, 10)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: wide SeekLE tree+mutmap", zOut, "10 20 30");
+  dlCheckStrEq("custom_coll_eq: wide SeekLE tree+mutmap", zOut, "10 20 30");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   /* COLLATE NOCASE with embedded NUL: reverse insert in pMutMap */
-  execSql(db, "CREATE TABLE p2(id INTEGER PRIMARY KEY, a TEXT)");
-  execSql(db, "INSERT INTO p2 VALUES(1, 'normal'),(2, 'a' || char(0) || 'b')");
-  execSql(db, "CREATE TABLE t2(a TEXT COLLATE NOCASE, b INTEGER)");
-  execSql(db, "CREATE INDEX idx2 ON t2(a, b)");
-  execSql(db, "INSERT INTO t2 VALUES('normal', 99)");
+  dlExecSql(db, "CREATE TABLE p2(id INTEGER PRIMARY KEY, a TEXT)");
+  dlExecSql(db, "INSERT INTO p2 VALUES(1, 'normal'),(2, 'a' || char(0) || 'b')");
+  dlExecSql(db, "CREATE TABLE t2(a TEXT COLLATE NOCASE, b INTEGER)");
+  dlExecSql(db, "CREATE INDEX idx2 ON t2(a, b)");
+  dlExecSql(db, "INSERT INTO t2 VALUES('normal', 99)");
 
   rc = sqlite3_prepare_v2(db,
       "SELECT t2.b FROM p2 CROSS JOIN t2 INDEXED BY idx2 ON t2.a = p2.a ORDER BY p2.id",
       -1, &st, 0);
   check("custom_coll_eq: prepare nocase mutmap", rc==SQLITE_OK);
-  execSql(db, "BEGIN");
+  dlExecSql(db, "BEGIN");
   check("custom_coll_eq: nocase mutmap step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 20)");
-  execSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 10)");
+  dlExecSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 20)");
+  dlExecSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 10)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: nocase mutmap reverse insert", zOut, "10 20");
+  dlCheckStrEq("custom_coll_eq: nocase mutmap reverse insert", zOut, "10 20");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   /* COLLATE NOCASE with embedded NUL: committed tree + pMutMap + delete tombstone */
   rc = sqlite3_prepare_v2(db,
@@ -863,16 +819,16 @@ static void test_custom_collation_eq_lookup(void){
       -1, &st, 0);
   check("custom_coll_eq: prepare nocase tree+mutmap", rc==SQLITE_OK);
   check("custom_coll_eq: nocase tree+mutmap step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 1),('a' || char(0) || 'b', 3)");
-  execSql(db, "BEGIN");
-  execSql(db, "DELETE FROM t2 WHERE a = ('a' || char(0) || 'b') AND b = 1");
-  execSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 4)");
-  execSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 2)");
+  dlExecSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 1),('a' || char(0) || 'b', 3)");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "DELETE FROM t2 WHERE a = ('a' || char(0) || 'b') AND b = 1");
+  dlExecSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 4)");
+  dlExecSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 2)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: nocase tree+mutmap+delete", zOut, "2 3 4");
+  dlCheckStrEq("custom_coll_eq: nocase tree+mutmap+delete", zOut, "2 3 4");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
-  execSql(db, "DELETE FROM t2 WHERE a = ('a' || char(0) || 'b')");
+  dlExecSql(db, "ROLLBACK");
+  dlExecSql(db, "DELETE FROM t2 WHERE a = ('a' || char(0) || 'b')");
 
   /* COLLATE NOCASE with embedded NUL: tree smallest + mutmap larger */
   rc = sqlite3_prepare_v2(db,
@@ -880,16 +836,16 @@ static void test_custom_collation_eq_lookup(void){
       -1, &st, 0);
   check("custom_coll_eq: prepare nocase tree-smallest", rc==SQLITE_OK);
   check("custom_coll_eq: nocase tree-smallest step 1", sqlite3_step(st)==SQLITE_ROW);
-  execSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 1)");
-  execSql(db, "BEGIN");
-  execSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 2)");
+  dlExecSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 1)");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "INSERT INTO t2 VALUES('a' || char(0) || 'b', 2)");
   collectIntRows(st, zOut, sizeof(zOut));
-  check_str("custom_coll_eq: nocase tree-smallest + mutmap", zOut, "1 2");
+  dlCheckStrEq("custom_coll_eq: nocase tree-smallest + mutmap", zOut, "1 2");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void collectNullableIntRows(
@@ -918,15 +874,15 @@ static void test_save_cursor_deferred_merged_seek(void){
   char zOut[256];
   int rc;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   rc = sqlite3_open(zPath, &db);
   check("deferred_seek_save: open", rc==SQLITE_OK);
 
-  execSql(db, "CREATE TABLE y(k INT); INSERT INTO y VALUES(0),(1);");
+  dlExecSql(db, "CREATE TABLE y(k INT); INSERT INTO y VALUES(0),(1);");
 
   /* Case 1: delete-masked intKey (pCur->pCur invalid) on reverse scan. */
-  execSql(db, "CREATE TABLE t1(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "INSERT INTO t1 VALUES(1, 10),(2, 20),(3, 30),(5, 50)");
+  dlExecSql(db, "CREATE TABLE t1(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(1, 10),(2, 20),(3, 30),(5, 50)");
   rc = sqlite3_prepare_v2(db,
       "SELECT t1.id FROM t1 CROSS JOIN y WHERE t1.id <= 3 ORDER BY t1.id DESC",
       -1, &st, 0);
@@ -935,20 +891,20 @@ static void test_save_cursor_deferred_merged_seek(void){
         sqlite3_step(st)==SQLITE_ROW);
   check_int("deferred_seek_save: delete-masked desc row 1",
             sqlite3_column_int(st, 0), 3);
-  execSql(db, "BEGIN");
-  execSql(db, "DELETE FROM t1 WHERE id = 3");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "DELETE FROM t1 WHERE id = 3");
   check("deferred_seek_save: delete-masked desc step 2",
         sqlite3_step(st)==SQLITE_ROW);
   check("deferred_seek_save: delete-masked desc row 2 null",
         sqlite3_column_type(st, 0)==SQLITE_NULL);
-  execSql(db, "INSERT INTO t1 VALUES(10, 100)");
+  dlExecSql(db, "INSERT INTO t1 VALUES(10, 100)");
   collectNullableIntRows(st, zOut, sizeof(zOut));
-  check_str("deferred_seek_save: delete-masked desc rest", zOut, "2 2 1 1");
+  dlCheckStrEq("deferred_seek_save: delete-masked desc rest", zOut, "2 2 1 1");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
-  execSql(db, "CREATE TABLE t1f(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "INSERT INTO t1f VALUES(3, 30),(5, 50)");
+  dlExecSql(db, "CREATE TABLE t1f(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "INSERT INTO t1f VALUES(3, 30),(5, 50)");
   rc = sqlite3_prepare_v2(db,
       "SELECT t1f.id FROM t1f CROSS JOIN y ORDER BY t1f.id ASC",
       -1, &st, 0);
@@ -957,21 +913,21 @@ static void test_save_cursor_deferred_merged_seek(void){
         sqlite3_step(st)==SQLITE_ROW);
   check_int("deferred_seek_save: delete-masked asc row 1",
             sqlite3_column_int(st, 0), 3);
-  execSql(db, "BEGIN");
-  execSql(db, "DELETE FROM t1f WHERE id = 3");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "DELETE FROM t1f WHERE id = 3");
   check("deferred_seek_save: delete-masked asc step 2",
         sqlite3_step(st)==SQLITE_ROW);
   check("deferred_seek_save: delete-masked asc row 2 null",
         sqlite3_column_type(st, 0)==SQLITE_NULL);
-  execSql(db, "INSERT INTO t1f VALUES(10, 100)");
+  dlExecSql(db, "INSERT INTO t1f VALUES(10, 100)");
   collectNullableIntRows(st, zOut, sizeof(zOut));
-  check_str("deferred_seek_save: delete-masked asc rest", zOut, "5 5 10 10");
+  dlCheckStrEq("deferred_seek_save: delete-masked asc rest", zOut, "5 5 10 10");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   /* Case 3: absent intKey (tree cursor at neighbor > intKey) on forward scan. */
-  execSql(db, "CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT)");
-  execSql(db, "INSERT INTO t2 VALUES(1, 10),(2, 20),(3, 30),(5, 50)");
+  dlExecSql(db, "CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT)");
+  dlExecSql(db, "INSERT INTO t2 VALUES(1, 10),(2, 20),(3, 30),(5, 50)");
   rc = sqlite3_prepare_v2(db,
       "SELECT t2.id FROM t2 CROSS JOIN y WHERE t2.id >= 3 ORDER BY t2.id ASC",
       -1, &st, 0);
@@ -980,21 +936,21 @@ static void test_save_cursor_deferred_merged_seek(void){
         sqlite3_step(st)==SQLITE_ROW);
   check_int("deferred_seek_save: absent asc row 1",
             sqlite3_column_int(st, 0), 3);
-  execSql(db, "DELETE FROM t2 WHERE id = 3");
-  execSql(db, "BEGIN");
-  execSql(db, "INSERT INTO t2 VALUES(10, 100)");
+  dlExecSql(db, "DELETE FROM t2 WHERE id = 3");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "INSERT INTO t2 VALUES(10, 100)");
   check("deferred_seek_save: absent asc step 2",
         sqlite3_step(st)==SQLITE_ROW);
   check("deferred_seek_save: absent asc row 2 null",
         sqlite3_column_type(st, 0)==SQLITE_NULL);
-  execSql(db, "INSERT INTO t2 VALUES(11, 110)");
+  dlExecSql(db, "INSERT INTO t2 VALUES(11, 110)");
   collectNullableIntRows(st, zOut, sizeof(zOut));
-  check_str("deferred_seek_save: absent asc rest", zOut, "5 5 10 10 11 11");
+  dlCheckStrEq("deferred_seek_save: absent asc rest", zOut, "5 5 10 10 11 11");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   /* Case 4: absent intKey (tree cursor at neighbor > intKey) on reverse scan. */
-  execSql(db, "INSERT INTO t2 VALUES(3, 30)");
+  dlExecSql(db, "INSERT INTO t2 VALUES(3, 30)");
   rc = sqlite3_prepare_v2(db,
       "SELECT t2.id FROM t2 CROSS JOIN y WHERE t2.id <= 3 ORDER BY t2.id DESC",
       -1, &st, 0);
@@ -1003,21 +959,21 @@ static void test_save_cursor_deferred_merged_seek(void){
         sqlite3_step(st)==SQLITE_ROW);
   check_int("deferred_seek_save: absent desc row 1",
             sqlite3_column_int(st, 0), 3);
-  execSql(db, "DELETE FROM t2 WHERE id = 3");
-  execSql(db, "BEGIN");
-  execSql(db, "INSERT INTO t2 VALUES(10, 100)");
+  dlExecSql(db, "DELETE FROM t2 WHERE id = 3");
+  dlExecSql(db, "BEGIN");
+  dlExecSql(db, "INSERT INTO t2 VALUES(10, 100)");
   check("deferred_seek_save: absent desc step 2",
         sqlite3_step(st)==SQLITE_ROW);
   check("deferred_seek_save: absent desc row 2 null",
         sqlite3_column_type(st, 0)==SQLITE_NULL);
-  execSql(db, "INSERT INTO t2 VALUES(4, 40)");
+  dlExecSql(db, "INSERT INTO t2 VALUES(4, 40)");
   collectNullableIntRows(st, zOut, sizeof(zOut));
-  check_str("deferred_seek_save: absent desc rest", zOut, "2 2 1 1");
+  dlCheckStrEq("deferred_seek_save: absent desc rest", zOut, "2 2 1 1");
   sqlite3_finalize(st);
-  execSql(db, "ROLLBACK");
+  dlExecSql(db, "ROLLBACK");
 
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(int argc, char **argv){
@@ -1076,6 +1032,5 @@ int main(int argc, char **argv){
   test_save_cursor_deferred_merged_seek();
 
   check("temporary directory cleanup", testTempDirCleanup(&temp));
-  printf("\n=== Results: %d passed, %d failed ===\n", nPass, nFail);
-  return nFail > 0 ? 1 : 0;
+  return dlTestSummary();
 }

@@ -61,10 +61,8 @@ struct TestResult {
 
 typedef struct TestRunCursor TestRunCursor;
 struct TestRunCursor {
-  sqlite3_vtab_cursor base;
+  DoltliteRowCursor row;
   TestResult *aResult;
-  int nResult;
-  int iRow;
 };
 
 #define TEST_RUN_FIRST_ARG 5
@@ -91,11 +89,11 @@ static void testResultClear(TestResult *p){
 
 static void testRunReset(TestRunCursor *p){
   int i;
-  for(i=0; i<p->nResult; i++) testResultClear(&p->aResult[i]);
+  for(i=0; i<p->row.nRows; i++) testResultClear(&p->aResult[i]);
   sqlite3_free(p->aResult);
   p->aResult = 0;
-  p->nResult = 0;
-  p->iRow = 0;
+  p->row.nRows = 0;
+  p->row.iRow = 0;
 }
 
 static char *testColumnDup(sqlite3_stmt *pStmt, int iCol){
@@ -670,6 +668,7 @@ static int testRunConnect(sqlite3 *db, void *pAux, int argc,
   if( rc!=SQLITE_OK ) return rc;
   pVtab = (DoltliteSimpleVtab*)*ppVtab;
   pVtab->db = db;
+  pVtab->szCursor = sizeof(TestRunCursor);
   return SQLITE_OK;
 }
 
@@ -715,12 +714,6 @@ static int testRunBestIndex(sqlite3_vtab *pVtab,
   return SQLITE_OK;
 }
 
-static int testRunOpen(sqlite3_vtab *pVtab,
-    sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(TestRunCursor));
-}
-
 static int testRunClose(sqlite3_vtab_cursor *pCursor){
   testRunReset((TestRunCursor*)pCursor);
   sqlite3_free(pCursor);
@@ -748,18 +741,14 @@ static int testRunFilter(sqlite3_vtab_cursor *pCursor,
       rc = testLoadArgument(pVtab->db, z ? z : "NULL",
           &aDef, &nDef);
       if( rc==SQLITE_OK && nDef==nBefore ){
-        sqlite3_free(pVtab->base.zErrMsg);
-        pVtab->base.zErrMsg = sqlite3_mprintf(
+        rc = doltliteVtabSetErr(&pVtab->base, SQLITE_ERROR,
             "could not find tests for argument: %s", z ? z : "NULL");
-        rc = SQLITE_ERROR;
       }
     }
   }
   if( rc==SQLITE_OK && nDef==0 ){
-    sqlite3_free(pVtab->base.zErrMsg);
-    pVtab->base.zErrMsg = sqlite3_mprintf(
+    rc = doltliteVtabSetErr(&pVtab->base, SQLITE_ERROR,
         "could not find tests for argument: *");
-    rc = SQLITE_ERROR;
   }
   if( rc==SQLITE_OK ){
     p->aResult = sqlite3_malloc64((sqlite3_uint64)nDef * sizeof(*p->aResult));
@@ -770,7 +759,7 @@ static int testRunFilter(sqlite3_vtab_cursor *pCursor,
     for(i=0; i<nDef; i++){
       rc = testRunOne(pVtab->db, &aDef[i], &p->aResult[i]);
       if( rc!=SQLITE_OK ) break;
-      p->nResult++;
+      p->row.nRows++;
     }
   }
   for(i=0; i<nDef; i++) testDefClear(&aDef[i]);
@@ -779,20 +768,10 @@ static int testRunFilter(sqlite3_vtab_cursor *pCursor,
   return rc;
 }
 
-static int testRunNext(sqlite3_vtab_cursor *pCursor){
-  ((TestRunCursor*)pCursor)->iRow++;
-  return SQLITE_OK;
-}
-
-static int testRunEof(sqlite3_vtab_cursor *pCursor){
-  TestRunCursor *p = (TestRunCursor*)pCursor;
-  return p->iRow>=p->nResult;
-}
-
 static int testRunColumn(sqlite3_vtab_cursor *pCursor,
     sqlite3_context *ctx, int iCol){
   TestRunCursor *p = (TestRunCursor*)pCursor;
-  TestResult *pResult = &p->aResult[p->iRow];
+  TestResult *pResult = &p->aResult[p->row.iRow];
   const char *z = iCol==0 ? pResult->zName
       : iCol==1 ? pResult->zGroup
       : iCol==2 ? pResult->zQuery
@@ -806,7 +785,7 @@ static int testRunColumn(sqlite3_vtab_cursor *pCursor,
 static int testRunRowid(sqlite3_vtab_cursor *pCursor,
     sqlite3_int64 *pRowid){
   TestRunCursor *p = (TestRunCursor*)pCursor;
-  TestResult *r = &p->aResult[p->iRow];
+  TestResult *r = &p->aResult[p->row.iRow];
   u64 h = doltliteFnv1aStr(DOLTLITE_FNV1A_OFFSET, r->zGroup);
   h = doltliteFnv1aSep(h);
   h = doltliteFnv1aStr(h, r->zName);
@@ -816,8 +795,8 @@ static int testRunRowid(sqlite3_vtab_cursor *pCursor,
 
 static sqlite3_module doltliteTestRunModule = {
   0, 0, testRunConnect, testRunBestIndex, doltliteVtabDisconnect, 0,
-  testRunOpen, testRunClose, testRunFilter, testRunNext, testRunEof,
-  testRunColumn, testRunRowid,
+  doltliteVtabOpenSpec, testRunClose, testRunFilter, doltliteRowCursorNext,
+  doltliteRowCursorEof, testRunColumn, testRunRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 

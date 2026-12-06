@@ -1,39 +1,10 @@
 #!/bin/bash
 
 set -u
+. "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-DOLTLITE="${1:-./doltlite}"
 TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0
-fail=0
-FAILED_NAMES=""
-
-check() {
-  local name="$1" expected="$2" actual="$3"
-  if [ "$expected" = "$actual" ]; then
-    pass=$((pass+1))
-  else
-    fail=$((fail+1))
-    FAILED_NAMES="$FAILED_NAMES $name"
-    echo "  FAIL: $name"
-    echo "    expected: $expected"
-    echo "    actual:   $actual"
-  fi
-}
-
-check_match() {
-  local name="$1" pattern="$2" actual="$3"
-  if echo "$actual" | grep -qE "$pattern"; then
-    pass=$((pass+1))
-  else
-    fail=$((fail+1))
-    FAILED_NAMES="$FAILED_NAMES $name"
-    echo "  FAIL: $name"
-    echo "    pattern: $pattern"
-    echo "    got:     $actual"
-  fi
-}
+trap 'rm -rf "$TMPROOT"' EXIT
 
 DB="$TMPROOT/both.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -61,17 +32,13 @@ SELECT dolt_merge('feat');
 EOF
 
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t;")
-check "both_analyzed_rows_merged" "300" "$out"
+dltest_assert_equal "both_analyzed_rows_merged" "$out" "300"
 
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "both_analyzed_no_conflicts" "0" "$out"
+dltest_assert_equal "both_analyzed_no_conflicts" "$out" "0"
 
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in
-  300\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES both_analyzed_stats_fresh"
-     echo "  FAIL: both_analyzed_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "both_analyzed_stats_fresh" "$out" "^300 "
 
 DB="$TMPROOT/onefeat.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -88,15 +55,11 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t;")
-check "one_analyzed_rows_merged" "3" "$out"
+dltest_assert_equal "one_analyzed_rows_merged" "$out" "3"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "one_analyzed_no_conflicts" "0" "$out"
+dltest_assert_equal "one_analyzed_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in
-  3\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES one_analyzed_stats_fresh"
-     echo "  FAIL: one_analyzed_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "one_analyzed_stats_fresh" "$out" "^3 "
 
 DB="$TMPROOT/none.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -112,7 +75,7 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1';")
-check "no_analyze_no_stat_table_created" "0" "$out"
+dltest_assert_equal "no_analyze_no_stat_table_created" "$out" "0"
 
 DB="$TMPROOT/realconf.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -133,7 +96,7 @@ BEGIN; SELECT dolt_merge('feat');
 SELECT "table" FROM dolt_conflicts; ROLLBACK;
 SQL
 )
-check_match "real_table_conflict_still_surfaces" "^t$" "$err"
+dltest_assert_match "real_table_conflict_still_surfaces" "$err" "^t$"
 
 DB="$TMPROOT/freshboth.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -151,14 +114,11 @@ SELECT dolt_commit('-A','-m','main-first-analyze');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t;")
-check "fresh_on_both_rows_merged" "8" "$out"
+dltest_assert_equal "fresh_on_both_rows_merged" "$out" "8"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "fresh_on_both_no_conflicts" "0" "$out"
+dltest_assert_equal "fresh_on_both_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 8\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES fresh_on_both_stats_fresh"
-     echo "  FAIL: fresh_on_both_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "fresh_on_both_stats_fresh" "$out" "^8 "
 
 DB="$TMPROOT/identical.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -174,12 +134,9 @@ SELECT dolt_commit('-A','-m','main-analyze');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "identical_stats_no_conflicts" "0" "$out"
+dltest_assert_equal "identical_stats_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 3\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES identical_stats_post_merge"
-     echo "  FAIL: identical_stats_post_merge"; echo "    got: $out" ;;
-esac
+dltest_assert_match "identical_stats_post_merge" "$out" "^3 "
 
 DB="$TMPROOT/remerge.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -198,10 +155,7 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('f1');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 4\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES remerge_stats_fresh"
-     echo "  FAIL: remerge_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "remerge_stats_fresh" "$out" "^4 "
 
 DB="$TMPROOT/dropidx.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -221,18 +175,15 @@ SELECT dolt_commit('-A','-m','main drop iw+analyze');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "drop_index_no_conflicts" "0" "$out"
+dltest_assert_equal "drop_index_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t;")
-check "drop_index_rows_merged" "5" "$out"
+dltest_assert_equal "drop_index_rows_merged" "$out" "5"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='iw';")
-check "drop_index_iw_gone" "0" "$out"
+dltest_assert_equal "drop_index_iw_gone" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM sqlite_stat1 WHERE idx='iw';")
-check "drop_index_no_iw_stat" "0" "$out"
+dltest_assert_equal "drop_index_no_iw_stat" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 5\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES drop_index_iv_fresh"
-     echo "  FAIL: drop_index_iv_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "drop_index_iv_fresh" "$out" "^5 "
 
 
 DB="$TMPROOT/twoidx.db"
@@ -253,19 +204,13 @@ SELECT dolt_commit('-A','-m','main add+analyze');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "two_idx_no_conflicts" "0" "$out"
+dltest_assert_equal "two_idx_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM sqlite_stat1 WHERE idx IN ('iv','iw');")
-check "two_idx_both_have_stats" "2" "$out"
+dltest_assert_equal "two_idx_both_have_stats" "$out" "2"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 5\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES two_idx_iv_fresh"
-     echo "  FAIL: two_idx_iv_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "two_idx_iv_fresh" "$out" "^5 "
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iw';")
-case "$out" in 5\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES two_idx_iw_fresh"
-     echo "  FAIL: two_idx_iw_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "two_idx_iw_fresh" "$out" "^5 "
 
 DB="$TMPROOT/compidx.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -285,12 +230,9 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "composite_idx_no_conflicts" "0" "$out"
+dltest_assert_equal "composite_idx_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='ivw';")
-case "$out" in 4\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES composite_idx_stats_fresh"
-     echo "  FAIL: composite_idx_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "composite_idx_stats_fresh" "$out" "^4 "
 
 DB="$TMPROOT/multi.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -313,17 +255,11 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "multi_table_no_conflicts" "0" "$out"
+dltest_assert_equal "multi_table_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='av';")
-case "$out" in 4\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES multi_table_av_fresh"
-     echo "  FAIL: multi_table_av_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "multi_table_av_fresh" "$out" "^4 "
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='bw';")
-case "$out" in 4\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES multi_table_bw_fresh"
-     echo "  FAIL: multi_table_bw_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "multi_table_bw_fresh" "$out" "^4 "
 
 DB="$TMPROOT/persist.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -342,12 +278,9 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 6\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES stats_persisted_in_commit"
-     echo "  FAIL: stats_persisted_in_commit"; echo "    got: $out" ;;
-esac
+dltest_assert_match "stats_persisted_in_commit" "$out" "^6 "
 out=$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;")
-check_match "no_extra_analyze_commit" "Merge branch.*feat" "$out"
+dltest_assert_match "no_extra_analyze_commit" "$out" "Merge branch.*feat"
 
 DB="$TMPROOT/empty.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -364,9 +297,9 @@ SELECT dolt_commit('-A','-m','main re-analyze still empty');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "empty_then_filled_no_conflicts" "0" "$out"
+dltest_assert_equal "empty_then_filled_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t;")
-check "empty_then_filled_row_count" "1" "$out"
+dltest_assert_equal "empty_then_filled_row_count" "$out" "1"
 
 DB="$TMPROOT/abort.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -388,9 +321,9 @@ SELECT dolt_merge('feat');
 SELECT dolt_merge('--abort');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT v FROM t WHERE id=1;")
-check "abort_restores_main_value" "88" "$out"
+dltest_assert_equal "abort_restores_main_value" "$out" "88"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "abort_clears_conflicts" "0" "$out"
+dltest_assert_equal "abort_clears_conflicts" "$out" "0"
 
 DB="$TMPROOT/uniq.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -410,12 +343,9 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "unique_idx_no_conflicts" "0" "$out"
+dltest_assert_equal "unique_idx_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 4\ 1) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES unique_idx_dups_one"
-     echo "  FAIL: unique_idx_dups_one (expected '4 1'); got: $out" ;;
-esac
+dltest_assert_equal "unique_idx_dups_one" "$out" "4 1"
 
 DB="$TMPROOT/textidx.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -435,12 +365,9 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "text_idx_no_conflicts" "0" "$out"
+dltest_assert_equal "text_idx_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iname';")
-case "$out" in 4\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES text_idx_fresh"
-     echo "  FAIL: text_idx_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "text_idx_fresh" "$out" "^4 "
 
 DB="$TMPROOT/noff.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -456,12 +383,9 @@ SELECT dolt_checkout('main');
 SELECT dolt_merge('feat','--no-ff','-m','forced merge');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "no_ff_no_conflicts" "0" "$out"
+dltest_assert_equal "no_ff_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 3\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES no_ff_stats_fresh"
-     echo "  FAIL: no_ff_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "no_ff_stats_fresh" "$out" "^3 "
 
 DB="$TMPROOT/twomerges.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -489,14 +413,11 @@ SELECT dolt_commit('-A','-m','main2');
 SELECT dolt_merge('f2');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "two_merges_no_conflicts" "0" "$out"
+dltest_assert_equal "two_merges_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t;")
-check "two_merges_row_count" "6" "$out"
+dltest_assert_equal "two_merges_row_count" "$out" "6"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 6\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES two_merges_stats_fresh"
-     echo "  FAIL: two_merges_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "two_merges_stats_fresh" "$out" "^6 "
 
 DB="$TMPROOT/asymm.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -514,12 +435,9 @@ SELECT dolt_commit('-A','-m','main-analyze');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "asymm_no_conflicts" "0" "$out"
+dltest_assert_equal "asymm_no_conflicts" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in 4\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES asymm_stats_fresh"
-     echo "  FAIL: asymm_stats_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "asymm_stats_fresh" "$out" "^4 "
 
 DB="$TMPROOT/resolve.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -543,9 +461,8 @@ COMMIT;
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
 case "$out" in
-  "1 1"|""|"NULL") fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES resolve_commit_reanalyzed"
-     echo "  FAIL: resolve_commit_reanalyzed (expected refresh away from pre-merge '1 1'); got: $out" ;;
-  *) pass=$((pass+1)) ;;
+  "1 1"|""|"NULL") dltest_fail "resolve_commit_reanalyzed" "  expected refresh away from pre-merge '1 1'\n  got: $out" ;;
+  *) dltest_pass ;;
 esac
 
 DB="$TMPROOT/noop_reanalyze.db"
@@ -563,7 +480,7 @@ SELECT dolt_commit('--allow-empty','-A','-m','main re-analyze');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_conflicts;")
-check "noop_reanalyze_no_conflicts" "0" "$out"
+dltest_assert_equal "noop_reanalyze_no_conflicts" "$out" "0"
 
 # sqlite_stat1 is an ordinary versioned table here, so every read surface has
 # to handle it. Replaying its stored CREATE to learn its columns is refused
@@ -581,16 +498,16 @@ EOF
 
 out=$("$DOLTLITE" -list "$DB" \
   "SELECT group_concat(table_name) FROM (SELECT table_name FROM dolt_diff_stat('HEAD~1','HEAD') ORDER BY table_name);" 2>&1)
-check "diff_stat_range_includes_stat1" "sqlite_stat1,t" "$out"
+dltest_assert_equal "diff_stat_range_includes_stat1" "$out" "sqlite_stat1,t"
 
 out=$("$DOLTLITE" -list "$DB" \
   "SELECT table_name||'|'||rows_added FROM dolt_diff_stat('HEAD~1','HEAD','sqlite_stat1');" 2>&1)
-check "diff_stat_filter_on_stat1" "sqlite_stat1|1" "$out"
+dltest_assert_equal "diff_stat_filter_on_stat1" "$out" "sqlite_stat1|1"
 
 # diff_stat and diff_summary must agree on which tables changed.
 out=$("$DOLTLITE" -list "$DB" \
   "SELECT group_concat(n) FROM (SELECT to_table_name AS n FROM dolt_diff_summary('HEAD~1','HEAD') ORDER BY to_table_name);" 2>&1)
-check "diff_summary_agrees_with_stat" "sqlite_stat1,t" "$out"
+dltest_assert_equal "diff_summary_agrees_with_stat" "$out" "sqlite_stat1,t"
 
 # Dropping it leaves a range whose stored definition is the only source for
 # the column list, so the live schema cannot stand in.
@@ -600,7 +517,7 @@ SELECT dolt_commit('-Am','dropped');
 EOF
 out=$("$DOLTLITE" -list "$DB" \
   "SELECT table_name||'|'||rows_deleted FROM dolt_diff_stat('HEAD~1','HEAD');" 2>&1)
-check "diff_stat_over_dropped_stat1" "sqlite_stat1|1" "$out"
+dltest_assert_equal "diff_stat_over_dropped_stat1" "$out" "sqlite_stat1|1"
 
 DB="$TMPROOT/attach_auto_main.db"
 AUX="$TMPROOT/attach_auto_aux.db"
@@ -634,17 +551,13 @@ SELECT dolt_commit('-A','-m','resolved-autocommit');
 EOF
 )
 rc=$?
-check "attach_autocommit_exit_ok" "0" "$rc"
+dltest_assert_equal "attach_autocommit_exit_ok" "$rc" "0"
 out=$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;")
-check "attach_autocommit_msg" "resolved-autocommit" "$out"
+dltest_assert_equal "attach_autocommit_msg" "$out" "resolved-autocommit"
 out=$("$DOLTLITE" "$AUX" "SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1';")
-check "attach_autocommit_aux_no_stat1" "0" "$out"
+dltest_assert_equal "attach_autocommit_aux_no_stat1" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in
-  3\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES attach_autocommit_main_stat1_fresh"
-     echo "  FAIL: attach_autocommit_main_stat1_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "attach_autocommit_main_stat1_fresh" "$out" "^3 "
 
 DB="$TMPROOT/attach_tx_main.db"
 AUX="$TMPROOT/attach_tx_aux.db"
@@ -680,22 +593,12 @@ COMMIT;
 EOF
 )
 rc=$?
-check "attach_tx_exit_ok" "0" "$rc"
+dltest_assert_equal "attach_tx_exit_ok" "$rc" "0"
 out=$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;")
-check "attach_tx_msg" "resolved-tx" "$out"
+dltest_assert_equal "attach_tx_msg" "$out" "resolved-tx"
 out=$("$DOLTLITE" "$AUX" "SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1';")
-check "attach_tx_aux_no_stat1" "0" "$out"
+dltest_assert_equal "attach_tx_aux_no_stat1" "$out" "0"
 out=$("$DOLTLITE" "$DB" "SELECT stat FROM sqlite_stat1 WHERE idx='iv';")
-case "$out" in
-  3\ *) pass=$((pass+1)) ;;
-  *) fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES attach_tx_main_stat1_fresh"
-     echo "  FAIL: attach_tx_main_stat1_fresh"; echo "    got: $out" ;;
-esac
+dltest_assert_match "attach_tx_main_stat1_fresh" "$out" "^3 "
 
-echo
-echo "doltlite_stats_merge: $pass passed, $fail failed"
-if [ "$fail" -gt 0 ]; then
-  echo "FAILED:$FAILED_NAMES"
-  exit 1
-fi
-echo "__SUITE_COMPLETE__"
+dltest_finish

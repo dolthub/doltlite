@@ -1,32 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
 build_dir="${1:-.}"
 cd "$build_dir"
 
 cc_bin="${CC:-cc}"
-remotesrv="${REMOTESRV:-./doltlite-remotesrv}"
+REMOTESRV="${REMOTESRV:-./doltlite-remotesrv}"
 if [ ! -f ./sqlite3.c ] || [ ! -f ./sqlite3.h ]; then
   echo "SKIP: sqlite3.c/sqlite3.h not found in $PWD"
   exit 0
 fi
-if [ ! -x "$remotesrv" ]; then
-  echo "SKIP: doltlite-remotesrv not found at $remotesrv"
+if [ ! -x "$REMOTESRV" ]; then
+  echo "SKIP: doltlite-remotesrv not found at $REMOTESRV"
   exit 0
 fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-amalg-http.XXXXXX")"
-srv_pid=""
-cleanup() {
-  if [ -n "$srv_pid" ]; then
-    stop_process "$srv_pid" 2>/dev/null || true
-    wait "$srv_pid" 2>/dev/null || true
-    srv_pid=""
-  fi
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
+REMOTESRV_TMPROOT="$tmp"
+trap remotesrv_cleanup EXIT
 
 for invalid_setting in 2 "" "1 0"; do
   if make -n "DOLTLITE_ENABLE_REMOTES=$invalid_setting" doltlite >"$tmp/invalid-option.log" 2>&1; then
@@ -56,7 +48,8 @@ if grep -Eq 'Begin file doltlite_remotesrv\.c|doltliteServe' ./sqlite3.c; then
   echo "FAIL: remote server implementation present in amalgamation"
   exit 1
 fi
-for source in doltlite_remote.c doltlite_remote_sql.c doltlite_http_remote.c \
+for source in doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c \
+              doltlite_remote_sync_sql.c doltlite_creds_sql.c doltlite_http_remote.c \
               doltlite_creds.c doltlite_tls.c; do
   if ! grep -q "Begin file $source" ./sqlite3.c; then
     echo "FAIL: remote client source missing from amalgamation: $source"
@@ -86,20 +79,7 @@ if [ ! -x "$probe" ]; then
 fi
 
 mkdir -p "$tmp/srv"
-"$remotesrv" -p 0 --bind 127.0.0.1 "$tmp/srv" >"$tmp/srv.log" 2>&1 &
-srv_pid=$!
-
-port=""
-for _ in $(seq 1 50); do
-  port="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$tmp/srv.log" | head -1)"
-  [ -n "$port" ] && break
-  sleep 0.1
-done
-if [ -z "$port" ]; then
-  echo "FAIL: server did not start"
-  cat "$tmp/srv.log"
-  exit 1
-fi
+remotesrv_start "$tmp/srv.log" srv_pid port -- "$tmp/srv"
 
 DOLTLITE_CREDS_DIR="$tmp/creds" \
   "$probe" "$tmp/src.db" "$tmp/clone.db" "http://127.0.0.1:$port/repo.db" \

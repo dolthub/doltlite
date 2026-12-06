@@ -1,26 +1,10 @@
 #!/bin/bash
 
 set -u
+. "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-DOLTLITE="${1:-./doltlite}"
 TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0
-fail=0
-FAILED_NAMES=""
-
-check() {
-  local name="$1" expected="$2" actual="$3"
-  if [ "$expected" = "$actual" ]; then
-    pass=$((pass+1))
-  else
-    fail=$((fail+1))
-    FAILED_NAMES="$FAILED_NAMES $name"
-    echo "  FAIL: $name"
-    echo "    expected: $expected"
-    echo "    actual:   $actual"
-  fi
-}
+trap 'rm -rf "$TMPROOT"' EXIT
 
 objs() {
   "$DOLTLITE" "$1" \
@@ -45,17 +29,17 @@ SELECT dolt_checkout('main');
 SELECT dolt_merge('side');
 EOF
 
-check "failed_merge_keeps_our_schema" "table:t" "$(objs "$DB")"
-check "failed_merge_keeps_our_rows" "1|a1" \
-  "$("$DOLTLITE" "$DB" "SELECT k || '|' || a FROM t ORDER BY k;")"
-check "failed_merge_keeps_our_columns" "k,a" \
-  "$("$DOLTLITE" "$DB" "SELECT group_concat(name) FROM pragma_table_info('t');")"
-check "failed_merge_leaves_no_edits" "" \
-  "$("$DOLTLITE" "$DB" "SELECT group_concat(table_name || '/' || status) FROM dolt_status;")"
-check "failed_merge_keeps_our_head" "ours drop" \
-  "$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;")"
-check "failed_merge_side_untouched" "1|a1|edit" \
-  "$("$DOLTLITE" "$DB/side" "SELECT k || '|' || a || '|' || b FROM t;")"
+dltest_assert_equal "failed_merge_keeps_our_schema" "$(objs "$DB")" "table:t"
+dltest_assert_equal "failed_merge_keeps_our_rows" \
+  "$("$DOLTLITE" "$DB" "SELECT k || '|' || a FROM t ORDER BY k;")" "1|a1"
+dltest_assert_equal "failed_merge_keeps_our_columns" \
+  "$("$DOLTLITE" "$DB" "SELECT group_concat(name) FROM pragma_table_info('t');")" "k,a"
+dltest_assert_equal "failed_merge_leaves_no_edits" \
+  "$("$DOLTLITE" "$DB" "SELECT group_concat(table_name || '/' || status) FROM dolt_status;")" ""
+dltest_assert_equal "failed_merge_keeps_our_head" \
+  "$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;")" "ours drop"
+dltest_assert_equal "failed_merge_side_untouched" \
+  "$("$DOLTLITE" "$DB/side" "SELECT k || '|' || a || '|' || b FROM t;")" "1|a1|edit"
 
 # Same-session checkout used to serialize the catalog of the branch we left.
 DB="$TMPROOT/checkout_then_write.db"
@@ -71,9 +55,10 @@ SELECT dolt_checkout('main');
 INSERT INTO t VALUES(2,'a2');
 EOF
 
-check "write_after_checkout_keeps_our_schema" "table:t" "$(objs "$DB")"
-check "write_after_checkout_keeps_rows" "1|a1
-2|a2" "$("$DOLTLITE" "$DB" "SELECT k || '|' || a FROM t ORDER BY k;")"
+dltest_assert_equal "write_after_checkout_keeps_our_schema" "$(objs "$DB")" "table:t"
+dltest_assert_equal "write_after_checkout_keeps_rows" \
+  "$("$DOLTLITE" "$DB" "SELECT k || '|' || a FROM t ORDER BY k;")" "1|a1
+2|a2"
 
 # ROLLBACK after same-session checkout must restore the branch we are on.
 DB="$TMPROOT/rollback_after_checkout.db"
@@ -91,14 +76,8 @@ INSERT INTO t VALUES(3,'a3');
 ROLLBACK;
 EOF
 
-check "rollback_after_checkout_keeps_our_schema" "table:t" "$(objs "$DB")"
-check "rollback_after_checkout_discards_row" "1|a1" \
-  "$("$DOLTLITE" "$DB" "SELECT k || '|' || a FROM t ORDER BY k;")"
+dltest_assert_equal "rollback_after_checkout_keeps_our_schema" "$(objs "$DB")" "table:t"
+dltest_assert_equal "rollback_after_checkout_discards_row" \
+  "$("$DOLTLITE" "$DB" "SELECT k || '|' || a FROM t ORDER BY k;")" "1|a1"
 
-echo
-echo "=== Results: $pass passed, $fail failed ==="
-if [ "$fail" -ne 0 ]; then
-  echo "failed:$FAILED_NAMES"
-  exit 1
-fi
-echo "__SUITE_COMPLETE__"
+dltest_finish

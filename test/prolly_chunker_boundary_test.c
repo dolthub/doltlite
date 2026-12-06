@@ -12,19 +12,7 @@
 #include "prolly_mutate.h"
 #include "prolly_node.h"
 #include "chunk_store.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int cond){
-  if( cond ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_common.h"
 
 static void encodeIntKey(i64 v, u8 key[8]){
   int j;
@@ -1738,7 +1726,7 @@ static void test_mutate_corrupt_validation(void){
   int i, rc;
   const char *path = DOLTLITE_TEST_TMPDIR "/test_prolly_mutate_corrupt";
 
-  remove(path);
+  dlTestRemoveDb(path);
   rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), path,
                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
   check("mutate_corrupt: open store", rc==SQLITE_OK);
@@ -1898,7 +1886,7 @@ static void test_mutate_corrupt_validation(void){
   prollyMutMapFree(&delEdits);
   prollyCacheFree(&cache);
   chunkStoreClose(&cs);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 int main(void){
@@ -1920,6 +1908,5 @@ int main(void){
   test_append_history();
   test_mutate_corrupt_validation();
 
-  printf("\n%d passed, %d failed\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

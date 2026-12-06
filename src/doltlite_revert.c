@@ -268,12 +268,26 @@ static int doltliteRevertOne(
       goto revert_error;
     }
 
-    rc = applyMergedCatalogAndCommit(db, context,
-        &revertCommit.catalogHash, &liveOurCatalog,
-        &parentCommit.catalogHash, &ourHead, pCommitOurs, msg,
-        zAuthorName, zAuthorEmail, 1, 1,
-        doltliteCommitParentHash(&revertCommit, 0),
-        &nConflicts, 0, &zApplyErr, hexBuf);
+    {
+      DoltliteApplyMergeOpts opts;
+      memset(&opts, 0, sizeof(opts));
+      opts.context = context;
+      opts.ancCatHash = &revertCommit.catalogHash;
+      opts.ourCatHash = &liveOurCatalog;
+      opts.theirCatHash = &parentCommit.catalogHash;
+      opts.ourHead = &ourHead;
+      opts.pCommitOurCatHash = pCommitOurs;
+      opts.zMessage = msg;
+      opts.zAuthorName = zAuthorName;
+      opts.zAuthorEmail = zAuthorEmail;
+      opts.bPreferOurMaster = 1;
+      opts.bRejectUnchanged = 1;
+      opts.pTheirCommit = doltliteCommitParentHash(&revertCommit, 0);
+      opts.pnConflicts = &nConflicts;
+      opts.pzApplyErr = &zApplyErr;
+      opts.hexBuf = hexBuf;
+      rc = applyMergedCatalogAndCommit(db, &opts);
+    }
     sqlite3_free(msg);
   }
 

@@ -3,13 +3,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define DOLTLITE_DECIMAL_OK       0
 #define DOLTLITE_DECIMAL_INVALID  1
 #define DOLTLITE_DECIMAL_RANGE    2
 
 /* Unsigned decimal in [zBegin,zEnd). RANGE if value > mxValue, before overflow. */
-static int doltliteParseDecimal(
+static inline int doltliteParseDecimal(
   const char *zBegin,
   const char *zEnd,
   uint64_t mxValue,
@@ -64,11 +65,23 @@ static inline int doltliteValidUrlComponent(
   return 1;
 }
 
+static inline unsigned char doltliteAsciiLower(unsigned char c){
+  return (c>='A' && c<='Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static inline void doltliteTrimOws(const char **ppStart, const char **ppEnd){
+  const char *s = *ppStart;
+  const char *e = *ppEnd;
+  while( s<e && (*s==' ' || *s=='\t') ) s++;
+  while( e>s && (e[-1]==' ' || e[-1]=='\t') ) e--;
+  *ppStart = s;
+  *ppEnd = e;
+}
+
 static inline int doltliteAsciiPrefixNoCase(const char *z, const char *zPfx){
   while( *zPfx ){
-    unsigned char a = (unsigned char)*z++;
+    unsigned char a = doltliteAsciiLower((unsigned char)*z++);
     unsigned char b = (unsigned char)*zPfx++;
-    if( a>='A' && a<='Z' ) a = (unsigned char)(a + ('a' - 'A'));
     if( a!=b ) return 0;
   }
   return 1;
@@ -86,11 +99,151 @@ static inline int doltliteHttpHeaderNameEquals(
     unsigned char a = z[i];
     unsigned char b = (unsigned char)zExpected[i];
     if( b==0 ) return 0;
-    if( a>='A' && a<='Z' ) a = (unsigned char)(a + ('a' - 'A'));
-    if( b>='A' && b<='Z' ) b = (unsigned char)(b + ('a' - 'A'));
-    if( a!=b ) return 0;
+    if( doltliteAsciiLower(a)!=doltliteAsciiLower(b) ) return 0;
   }
   return zExpected[nName]==0;
+}
+
+typedef struct DoltliteHttpHeader DoltliteHttpHeader;
+struct DoltliteHttpHeader {
+  const char *zName;
+  size_t nName;
+  const char *zValue;
+  size_t nValue;
+};
+
+/* Advance *ppPos across one CRLF-terminated HTTP header line in [*ppPos, pEnd).
+** Returns:
+**   1: parsed header in *pHdr (value OWS-trimmed)
+**   0: terminating blank "\r\n" reached (*ppPos advanced past it)
+**  -1: truncated (no "\r\n")
+**  -2: malformed line (no ':', empty name, or OWS in name when bStrict!=0) */
+static inline int doltliteHttpNextHeader(
+  const char **ppPos,
+  const char *pEnd,
+  int bStrict,
+  DoltliteHttpHeader *pHdr
+){
+  const char *p = *ppPos;
+  const char *pLineEnd = 0;
+  const char *pColon;
+  const char *pScan;
+  const char *vStart;
+  const char *vEnd;
+  if( p+1<pEnd && p[0]=='\r' && p[1]=='\n' ){
+    *ppPos = p + 2;
+    return 0;
+  }
+  for(pScan=p; pScan+1<pEnd; pScan++){
+    if( pScan[0]=='\r' && pScan[1]=='\n' ){
+      pLineEnd = pScan;
+      break;
+    }
+  }
+  if( !pLineEnd ) return -1;
+  *ppPos = pLineEnd + 2;
+  pColon = (const char*)memchr(p, ':', (size_t)(pLineEnd - p));
+  if( !pColon || pColon==p ) return -2;
+  if( bStrict ){
+    for(pScan=p; pScan<pColon; pScan++){
+      if( *pScan==' ' || *pScan=='\t' ) return -2;
+    }
+  }
+  vStart = pColon + 1;
+  vEnd = pLineEnd;
+  doltliteTrimOws(&vStart, &vEnd);
+  pHdr->zName = p;
+  pHdr->nName = (size_t)(pColon - p);
+  pHdr->zValue = vStart;
+  pHdr->nValue = (size_t)(vEnd - vStart);
+  return 1;
+}
+
+static inline const char *doltliteJsonSkipWs(const char *p){
+  while( p && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n') ) p++;
+  return p;
+}
+
+static inline const char *doltliteJsonSkipString(const char *p){
+  if( !p || *p!='"' ) return 0;
+  p++;
+  while( *p && *p!='"' ){
+    if( *p=='\\' ){
+      p++;
+      if( !*p ) return 0;
+    }
+    p++;
+  }
+  return *p=='"' ? p+1 : 0;
+}
+
+static inline const char *doltliteJsonSkipValue(const char *p){
+  p = doltliteJsonSkipWs(p);
+  if( !p || !*p ) return 0;
+  if( *p=='"' ) return doltliteJsonSkipString(p);
+  if( *p=='{' || *p=='[' ){
+    char open = *p;
+    char close = (open=='{') ? '}' : ']';
+    int depth = 1;
+    p++;
+    while( *p && depth ){
+      if( *p=='"' ){
+        p = doltliteJsonSkipString(p);
+        if( !p ) return 0;
+        continue;
+      }
+      if( *p==open ) depth++;
+      else if( *p==close ) depth--;
+      p++;
+    }
+    return depth ? 0 : p;
+  }
+  while( *p && *p!=',' && *p!='}' && *p!=']' ) p++;
+  return p;
+}
+
+static inline const char *doltliteJsonObjectValue(
+  const char *zJson,
+  const char *zKey
+){
+  const char *p;
+  size_t keylen;
+  if( !zJson || !zKey ) return 0;
+  keylen = strlen(zKey);
+  p = doltliteJsonSkipWs(zJson);
+  if( *p!='{' ) return 0;
+  p++;
+  for(;;){
+    const char *kstart;
+    const char *kend;
+    p = doltliteJsonSkipWs(p);
+    if( *p=='}' ) return 0;
+    if( *p!='"' ) return 0;
+    kstart = p + 1;
+    p = doltliteJsonSkipString(p);
+    if( !p ) return 0;
+    kend = p - 1;
+    p = doltliteJsonSkipWs(p);
+    if( *p!=':' ) return 0;
+    p = doltliteJsonSkipWs(p + 1);
+    if( (size_t)(kend - kstart)==keylen && memcmp(kstart, zKey, keylen)==0 ){
+      return p;
+    }
+    p = doltliteJsonSkipValue(p);
+    if( !p ) return 0;
+    p = doltliteJsonSkipWs(p);
+    if( *p==',' ){ p++; continue; }
+    return 0;
+  }
+}
+
+static inline int doltliteJwtAudienceValid(const char *zAud){
+  const unsigned char *p = (const unsigned char*)zAud;
+  if( !p || !*p ) return 0;
+  for(; *p; p++){
+    if( *p<0x20 || *p==0x7f || *p=='"' || *p=='\\' ) return 0;
+  }
+  return 1;
 }
 
 /* Return byte offset just past the first "\r\n\r\n" in pBuf[0..nBuf-1],

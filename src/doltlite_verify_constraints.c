@@ -1,139 +1,8 @@
 
 #ifdef DOLTLITE_PROLLY
 
-#include "sqliteInt.h"
-#include "prolly_hash.h"
+#include "doltlite_merge_constraints_int.h"
 #include "doltlite_commit.h"
-#include "doltlite_internal.h"
-#include "doltlite_constraint_violations.h"
-
-#include <string.h>
-
-static int isUserTableName(const char *zName){
-  if( !zName ) return 0;
-  if( sqlite3_strnicmp(zName, "sqlite_", 7)==0 ) return 0;
-  if( sqlite3_strnicmp(zName, "dolt_", 5)==0 ) return 0;
-  return 1;
-}
-
-static int collectChangedTables(
-  sqlite3 *db,
-  const ProllyHash *pAncCat,
-  char ***pazOut,
-  int *pnOut,
-  char ***pazDropped,
-  int *pnDropped
-){
-  struct TableEntry *aAnc = 0, *aCur = 0;
-  int nAnc = 0, nCur = 0;
-  SchemaEntry *aAncSchema = 0, *aCurSchema = 0;
-  int nAncSchema = 0, nCurSchema = 0;
-  ProllyHash curHash;
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  char **az = 0;
-  int n = 0, nAlloc = 0;
-  char **azDrop = 0;
-  int nDrop = 0, nDropAlloc = 0;
-  sqlite3_stmt *pTbls = 0;
-  int rc, stepRc, i;
-
-  *pazOut = 0;
-  *pnOut = 0;
-  *pazDropped = 0;
-  *pnDropped = 0;
-  memset(&curHash, 0, sizeof(curHash));
-
-  if( pAncCat && !prollyHashIsEmpty(pAncCat) ){
-    rc = doltliteLoadCatalog(db, pAncCat, &aAnc, &nAnc, 0);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  rc = doltliteFlushCatalogToHash(db, &curHash);
-  if( rc!=SQLITE_OK ){
-    doltliteFreeCatalog(aAnc, nAnc);
-    return rc;
-  }
-  rc = doltliteLoadCatalog(db, &curHash, &aCur, &nCur, 0);
-  if( rc!=SQLITE_OK ){
-    doltliteFreeCatalog(aAnc, nAnc);
-    return rc;
-  }
-  if( pAncCat && !prollyHashIsEmpty(pAncCat) ){
-    if( !cs || !pCache ){
-      rc = SQLITE_ERROR;
-    }else{
-      rc = loadSchemaFromCatalog(db, cs, pCache, pAncCat,
-                                 &aAncSchema, &nAncSchema);
-      if( rc==SQLITE_OK ){
-        rc = loadSchemaFromCatalog(db, cs, pCache, &curHash,
-                                   &aCurSchema, &nCurSchema);
-      }
-    }
-    if( rc!=SQLITE_OK ){
-      freeSchemaEntries(aAncSchema, nAncSchema);
-      freeSchemaEntries(aCurSchema, nCurSchema);
-      doltliteFreeCatalog(aAnc, nAnc);
-      doltliteFreeCatalog(aCur, nCur);
-      return rc;
-    }
-  }
-
-  rc = sqlite3_prepare_v2(db,
-      "SELECT name FROM main.sqlite_master WHERE type='table' "
-      "AND substr(lower(name),1,7)!='sqlite_' "
-      "AND substr(lower(name),1,5)!='dolt_'",
-      -1, &pTbls, 0);
-  if( rc!=SQLITE_OK ){
-    freeSchemaEntries(aAncSchema, nAncSchema);
-    freeSchemaEntries(aCurSchema, nCurSchema);
-    doltliteFreeCatalog(aAnc, nAnc);
-    doltliteFreeCatalog(aCur, nCur);
-    return rc;
-  }
-
-  while( (stepRc = sqlite3_step(pTbls))==SQLITE_ROW ){
-    const char *zName = (const char*)sqlite3_column_text(pTbls, 0);
-    struct TableEntry *pA, *pC;
-    if( !zName ) continue;
-    pA = doltliteFindTableByName(aAnc, nAnc, zName);
-    pC = doltliteFindTableByName(aCur, nCur, zName);
-    if( pA && pC
-     && prollyHashCompare(&pA->root, &pC->root)==0
-     && prollyHashCompare(&pA->schemaHash, &pC->schemaHash)==0
-     && !doltliteIndexSchemaRowsDifferForTable(
-            aAncSchema, nAncSchema, aCurSchema, nCurSchema, zName) ){
-      continue;
-    }
-    if( !pA && !pC ) continue;
-    rc = doltliteAppendUniqueName(&az, &n, &nAlloc, zName);
-    if( rc!=SQLITE_OK ) break;
-  }
-  if( rc==SQLITE_OK && stepRc!=SQLITE_DONE && stepRc!=SQLITE_ROW ){
-    rc = stepRc;
-  }
-  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
-  sqlite3_finalize(pTbls);
-  for(i=0; rc==SQLITE_OK && i<nAnc; i++){
-    const char *zName = aAnc[i].zName;
-    if( !isUserTableName(zName) ) continue;
-    if( doltliteFindTableByName(aCur, nCur, zName) ) continue;
-    rc = doltliteAppendUniqueName(&azDrop, &nDrop, &nDropAlloc, zName);
-  }
-  freeSchemaEntries(aAncSchema, nAncSchema);
-  freeSchemaEntries(aCurSchema, nCurSchema);
-  doltliteFreeCatalog(aAnc, nAnc);
-  doltliteFreeCatalog(aCur, nCur);
-  if( rc!=SQLITE_OK ){
-    doltliteFreeStringArray(az, n);
-    doltliteFreeStringArray(azDrop, nDrop);
-    return rc;
-  }
-  *pazOut = az;
-  *pnOut = n;
-  *pazDropped = azDrop;
-  *pnDropped = nDrop;
-  return SQLITE_OK;
-}
 
 /* A parent edit can orphan rows in a child whose own root did not change.
 ** Append those direct children. Tables added here are not parents, so a
@@ -153,11 +22,8 @@ static int appendFkChildren(
   nParents = *pn;
   if( nParents<=0 && nDropped<=0 ) return SQLITE_OK;
 
-  rc = sqlite3_prepare_v2(db,
-      "SELECT name FROM main.sqlite_master WHERE type='table' "
-      "AND substr(lower(name),1,7)!='sqlite_' "
-      "AND substr(lower(name),1,5)!='dolt_'",
-      -1, &pTbls, 0);
+  rc = sqlite3_prepare_v2(db, "SELECT name" MERGE_USER_TABLES_FROM,
+                          -1, &pTbls, 0);
   if( rc!=SQLITE_OK ) return rc;
 
   while( (stepRc = sqlite3_step(pTbls))==SQLITE_ROW ){
@@ -195,7 +61,7 @@ static int appendFkChildren(
     if( rc==SQLITE_OK && fkStep!=SQLITE_DONE && fkStep!=SQLITE_ROW ){
       rc = fkStep;
     }
-    sqlite3_finalize(pFk);
+    rc = finishConstraintStmt(pFk, rc);
     if( rc!=SQLITE_OK ){
       sqlite3_free(zChild);
       break;
@@ -209,8 +75,7 @@ static int appendFkChildren(
   if( rc==SQLITE_OK && stepRc!=SQLITE_DONE && stepRc!=SQLITE_ROW ){
     rc = stepRc;
   }
-  sqlite3_finalize(pTbls);
-  return rc;
+  return finishConstraintStmt(pTbls, rc);
 }
 
 static int hasRecordedViolations(
@@ -231,34 +96,154 @@ static int hasRecordedViolations(
   if( rc!=SQLITE_OK ) return rc;
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
     const char *zTable = (const char*)sqlite3_column_text(pStmt, 0);
-    int i;
-    int bExcluded = 0;
-    for(i=0; zTable && i<nExclude; i++){
-      if( azExclude[i] && sqlite3_stricmp(zTable, azExclude[i])==0 ){
-        bExcluded = 1;
-        break;
-      }
+    if( doltliteNameInListNoCase((char *const *)azExclude, nExclude, zTable) ){
+      continue;
     }
-    if( bExcluded ) continue;
-    if( nTables==0 ){
+    if( nTables==0
+     || doltliteNameInListNoCase((char *const *)azTables, nTables, zTable) ){
       *pFound = 1;
       break;
     }
-    for(i=0; zTable && i<nTables; i++){
-      if( sqlite3_stricmp(zTable, azTables[i])==0 ){
-        *pFound = 1;
-        break;
+  }
+  if( rc==SQLITE_ROW || rc==SQLITE_DONE ) rc = SQLITE_OK;
+  return finishConstraintStmt(pStmt, rc);
+}
+
+static int verifyConstraintsParseArgs(
+  sqlite3 *db,
+  sqlite3_context *context,
+  int argc,
+  sqlite3_value **argv,
+  int *pbAll,
+  int *pbOutputOnly,
+  DoltliteCmdArgs *pArgs,
+  const char ***pazArgTables,
+  int *pnArgTables
+){
+  DoltliteCmdOption aOption[] = {
+    { "all", 'a', DOLTLITE_CMD_OPTION_FLAG, pbAll, 0 },
+    { "output-only", 0, DOLTLITE_CMD_OPTION_FLAG, pbOutputOnly, 0 }
+  };
+  int nArgAlloc = 0;
+  int i;
+  int rc;
+
+  for(i=0; i<argc; i++){
+    const char *zArg = 0;
+    rc = doltliteValueText(argv[i], &zArg);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
+    if( !zArg || !zArg[0] ){
+      sqlite3_result_error(context, "invalid empty argument", -1);
+      return SQLITE_ERROR;
+    }
+  }
+  rc = doltliteCmdParseArgs(context, argc, argv, aOption, ArraySize(aOption),
+                            0, pArgs);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i<pArgs->nPositional; i++){
+    const char *zArg = pArgs->azPositional[i];
+    int exists = 0;
+    rc = doltliteMergeMainTableExists(db, zArg, &exists);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_nomem(context);
+      return rc;
+    }
+    if( !exists ){
+      char *zErr = sqlite3_mprintf("table not found: %s", zArg);
+      if( zErr ){
+        sqlite3_result_error(context, zErr, -1);
+        sqlite3_free(zErr);
+      }else{
+        sqlite3_result_error_nomem(context);
+      }
+      return SQLITE_ERROR;
+    }
+    if( DOLTLITE_GROW_ARRAY(pazArgTables, &nArgAlloc,
+                            (*pnArgTables)+1, 4)!=SQLITE_OK ){
+      sqlite3_result_error_nomem(context);
+      return SQLITE_NOMEM;
+    }
+    (*pazArgTables)[(*pnArgTables)++] = zArg;
+  }
+  return SQLITE_OK;
+}
+
+static int verifyConstraintsResolveScanTables(
+  sqlite3 *db,
+  sqlite3_context *context,
+  int bAll,
+  const char **azArgTables,
+  int nArgTables,
+  char ***pazChanged,
+  int *pnChanged,
+  char ***pazDropped,
+  int *pnDropped,
+  const char ***pazScan,
+  int *pnScan
+){
+  ProllyHash headCat;
+  ProllyHash headHash;
+  DoltliteCommit headCommit;
+  int rc;
+  int i;
+
+  memset(&headCat, 0, sizeof(headCat));
+  memset(&headHash, 0, sizeof(headHash));
+  memset(&headCommit, 0, sizeof(headCommit));
+
+  doltliteGetSessionHead(db, &headHash);
+  if( !prollyHashIsEmpty(&headHash) ){
+    rc = doltliteLoadCommit(db, &headHash, &headCommit);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
+    memcpy(&headCat, &headCommit.catalogHash, sizeof(headCat));
+    doltliteCommitClear(&headCommit);
+  }
+
+  if( bAll ){
+    *pazScan = azArgTables;
+    *pnScan = nArgTables;
+    return SQLITE_OK;
+  }
+
+  rc = doltliteCollectChangedUserTables(db, &headCat, pazChanged, pnChanged,
+                                        pazDropped, pnDropped);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  rc = appendFkChildren(db, pazChanged, pnChanged, *pazDropped, *pnDropped);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  if( nArgTables>0 ){
+    char **azInter = 0;
+    int nInter = 0, nInterAlloc = 0;
+    for(i=0; i<nArgTables; i++){
+      if( !doltliteNameInListNoCase(*pazChanged, *pnChanged, azArgTables[i]) ){
+        continue;
+      }
+      if( doltliteAppendUniqueName(&azInter, &nInter, &nInterAlloc,
+                                   azArgTables[i])!=SQLITE_OK ){
+        doltliteFreeStringArray(azInter, nInter);
+        sqlite3_result_error_nomem(context);
+        return SQLITE_NOMEM;
       }
     }
-    if( *pFound ) break;
+    doltliteFreeStringArray(*pazChanged, *pnChanged);
+    *pazChanged = azInter;
+    *pnChanged = nInter;
   }
-  if( rc==SQLITE_ROW ) rc = SQLITE_OK;
-  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
-  {
-    int finalizeRc = sqlite3_finalize(pStmt);
-    if( rc==SQLITE_OK ) rc = finalizeRc;
-  }
-  return rc;
+  if( *pnChanged==0 ) return SQLITE_DONE;
+  *pazScan = (const char**)*pazChanged;
+  *pnScan = *pnChanged;
+  return SQLITE_OK;
 }
 
 static void doltVerifyConstraintsFunc(
@@ -270,137 +255,43 @@ static void doltVerifyConstraintsFunc(
   int bAll = 0;
   int bOutputOnly = 0;
   DoltliteCmdArgs args;
-  DoltliteCmdOption aOption[] = {
-    { "all", 'a', DOLTLITE_CMD_OPTION_FLAG, &bAll, 0 },
-    { "output-only", 0, DOLTLITE_CMD_OPTION_FLAG, &bOutputOnly, 0 }
-  };
   const char **azArgTables = 0;
   int nArgTables = 0;
-  int nArgAlloc = 0;
   char **azChanged = 0;
   int nChanged = 0;
   char **azDropped = 0;
   int nDropped = 0;
   const char **azScan = 0;
   int nScan = 0;
-  int i;
   int rc;
   int nViolations = 0;
   char *zDetectErr = 0;
-  ProllyHash headCat;
   ProllyHash emptyCat;
-  DoltliteCommit headCommit;
-  ProllyHash headHash;
-  const ProllyHash *pDetectAnc = 0;
 
   if( doltliteIsStockSqliteDb(db) ){
     sqlite3_result_error(context, doltliteVcUnavailableMessage(db), -1);
     return;
   }
-  memset(&headCat, 0, sizeof(headCat));
   memset(&emptyCat, 0, sizeof(emptyCat));
-  memset(&headCommit, 0, sizeof(headCommit));
-  memset(&headHash, 0, sizeof(headHash));
   memset(&args, 0, sizeof(args));
 
   if( doltliteCmdRejectInWriteStatement(context, "verify constraints") ) return;
   if( doltliteCmdRejectDetached(context) ) return;
   if( doltliteCmdRejectReadOnly(context) ) return;
-  for(i=0; i<argc; i++){
-    const char *zArg = 0;
-    rc = doltliteValueText(argv[i], &zArg);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(context, rc);
-      goto cleanup;
-    }
-    if( !zArg || !zArg[0] ){
-      sqlite3_result_error(context, "invalid empty argument", -1);
-      goto cleanup;
-    }
-  }
-  rc = doltliteCmdParseArgs(context, argc, argv, aOption, ArraySize(aOption),
-                            0, &args);
-  if( rc!=SQLITE_OK ) goto cleanup;
-  for(i=0; i<args.nPositional; i++){
-    const char *zArg = args.azPositional[i];
-    int exists = 0;
-    rc = doltliteMergeMainTableExists(db, zArg, &exists);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_nomem(context);
-      goto cleanup;
-    }
-    if( !exists ){
-      char *zErr = sqlite3_mprintf("table not found: %s", zArg);
-      if( zErr ){
-        sqlite3_result_error(context, zErr, -1);
-        sqlite3_free(zErr);
-      }else{
-        sqlite3_result_error_nomem(context);
-      }
-      goto cleanup;
-    }
-    if( DOLTLITE_GROW_ARRAY(&azArgTables, &nArgAlloc, nArgTables+1, 4)!=SQLITE_OK ){
-      sqlite3_result_error_nomem(context);
-      goto cleanup;
-    }
-    azArgTables[nArgTables++] = zArg;
-  }
 
-  doltliteGetSessionHead(db, &headHash);
-  if( !prollyHashIsEmpty(&headHash) ){
-    rc = doltliteLoadCommit(db, &headHash, &headCommit);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(context, rc);
-      goto cleanup;
-    }
-    memcpy(&headCat, &headCommit.catalogHash, sizeof(headCat));
-    doltliteCommitClear(&headCommit);
-  }
+  rc = verifyConstraintsParseArgs(db, context, argc, argv,
+                                  &bAll, &bOutputOnly, &args,
+                                  &azArgTables, &nArgTables);
+  if( rc!=SQLITE_OK ) goto cleanup;
 
   /* Empty ancestor so every violating row on a scanned table is reported.
   ** Default mode scans tables that differ from HEAD, plus direct foreign-key
   ** children of those tables. */
-  pDetectAnc = &emptyCat;
-
-  if( bAll ){
-    azScan = azArgTables;
-    nScan = nArgTables;
-  }else{
-    rc = collectChangedTables(db, &headCat, &azChanged, &nChanged,
-                              &azDropped, &nDropped);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(context, rc);
-      goto cleanup;
-    }
-    rc = appendFkChildren(db, &azChanged, &nChanged, azDropped, nDropped);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(context, rc);
-      goto cleanup;
-    }
-    if( nArgTables>0 ){
-      char **azInter = 0;
-      int nInter = 0, nInterAlloc = 0;
-      for(i=0; i<nArgTables; i++){
-        if( !doltliteNameInListNoCase(azChanged, nChanged, azArgTables[i]) ){
-          continue;
-        }
-        if( doltliteAppendUniqueName(&azInter, &nInter, &nInterAlloc,
-                                     azArgTables[i])!=SQLITE_OK ){
-          doltliteFreeStringArray(azInter, nInter);
-          sqlite3_result_error_nomem(context);
-          goto cleanup;
-        }
-      }
-      doltliteFreeStringArray(azChanged, nChanged);
-      azChanged = azInter;
-      nChanged = nInter;
-    }
-    if( nChanged==0 ){
-      goto detection_done;
-    }
-    azScan = (const char**)azChanged;
-    nScan = nChanged;
-  }
+  rc = verifyConstraintsResolveScanTables(
+      db, context, bAll, azArgTables, nArgTables,
+      &azChanged, &nChanged, &azDropped, &nDropped, &azScan, &nScan);
+  if( rc==SQLITE_DONE ) goto detection_done;
+  if( rc!=SQLITE_OK ) goto cleanup;
 
   /* Drop only the tables about to be re-checked (default verify scans those
   ** that differ from HEAD; an empty scan set is --all with no names) and
@@ -421,7 +312,7 @@ static void doltVerifyConstraintsFunc(
   }
 
   rc = doltliteDetectConstraintViolationsFiltered(
-      db, pDetectAnc, azScan, nScan, !bOutputOnly, 1, &nViolations, &zDetectErr);
+      db, &emptyCat, azScan, nScan, !bOutputOnly, 1, &nViolations, &zDetectErr);
   if( !bOutputOnly ){
     int erc = doltliteConstraintViolationBatchEnd(db, rc==SQLITE_OK);
     if( rc==SQLITE_OK ) rc = erc;

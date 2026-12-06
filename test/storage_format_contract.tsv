@@ -1,7 +1,7 @@
 id	status	evidence	contract
 format.version	frozen	src/chunk_store.h#CHUNK_STORE_VERSION 13,test/format-corpus/v13/MANIFEST#chunk_store_version=13	The DoltLite beta chunk-store format version is 13
 format.ws_write	frozen	src/prolly_btree_state.c#buf[0] = WS_FORMAT_VERSION,test/doltlite_regression_test_c.c#storage_v13_working_set_is_v5	Version 13 writers emit working-set format v5
-format.catalog_write	frozen	src/prolly_btree_catalog.c#*q++ = CATALOG_FORMAT_V6,test/doltlite_regression_test_c.c#storage_v13_catalog_is_v6	Version 13 writers emit catalog format v6
+format.catalog_write	frozen	src/prolly_btree_catalog_serialize.c#*q++ = CATALOG_FORMAT_V6,test/doltlite_regression_test_c.c#storage_v13_catalog_is_v6	Version 13 writers emit catalog format v6
 format.refs_write	frozen	src/chunk_store_refs_api.c#*bufCur++ = CS_REFS_FORMAT,test/doltlite_regression_test_c.c#storage_v13_refs_are_v8	Version 13 writers emit refs format v8
 format.commit_write	frozen	src/doltlite_commit.c#*p++ = DOLTLITE_COMMIT_V3,test/doltlite_regression_test_c.c#storage_v13_commit_is_v3	Version 13 writers emit commit format v3
 open.exact_version	adapted	test/storage_format_contract_test.sh#skew_version_14_notadb,test/storage_format_contract_test.sh#skew_version_12_notadb,test/doltlite_regression_test_c.c#storage_v13_v14_returns_exact_notadb,test/doltlite_regression_test_c.c#storage_v13_v12_returns_exact_notadb	Header versions other than 13 fail normally with SQLITE_NOTADB

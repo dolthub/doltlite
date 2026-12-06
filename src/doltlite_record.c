@@ -270,7 +270,7 @@ static int copySerialValue(
   return SQLITE_OK;
 }
 
-int doltliteRecordColValuesEqual(
+static int recordColValuesEqual(
   const DoltliteColInfo *pFromCi, int fromCol,
   const DoltliteRecordInfo *pFromRi, const u8 *pFromRec, int nFromRec,
   const DoltliteColInfo *pToCi, int toCol,
@@ -321,6 +321,164 @@ int doltliteRecordColValuesEqual(
     vTo = pToCi->aDefault[toCol];
   }
   return doltliteSerialValuesEqual(&vFrom, &vTo);
+}
+
+/* -2: VIRTUAL (present, unstored). -1: not stored on this side. */
+static int recordColSlot(const DoltliteColInfo *ci, int i){
+  if( doltliteColIsVirtual(ci, i) ) return -2;
+  return ci->aColToRec ? ci->aColToRec[i] : i;
+}
+
+static int recordFindColByName(const DoltliteColInfo *ci, const char *zName){
+  int j;
+  for(j=0; j<ci->nCol; j++){
+    if( sqlite3_stricmp(ci->azName[j], zName)==0 ) return j;
+  }
+  return -1;
+}
+
+void doltliteRecordColMapClear(DoltliteRecordColMap *pMap){
+  sqlite3_free(pMap->aToRecTo);
+  sqlite3_free(pMap->aToRecFrom);
+  sqlite3_free(pMap->aToColFrom);
+  sqlite3_free(pMap->aFromRec);
+  sqlite3_free(pMap->aFromMatched);
+  memset(pMap, 0, sizeof(*pMap));
+}
+
+int doltliteRecordColMapInit(
+  const DoltliteColInfo *pFrom,
+  const DoltliteColInfo *pTo,
+  DoltliteRecordColMap *pMap
+){
+  int i, j;
+  memset(pMap, 0, sizeof(*pMap));
+  pMap->nTo = pTo->nCol;
+  pMap->nFrom = pFrom->nCol;
+  if( pTo->nCol>0 ){
+    pMap->aToRecTo = sqlite3_malloc(pTo->nCol * (int)sizeof(int));
+    pMap->aToRecFrom = sqlite3_malloc(pTo->nCol * (int)sizeof(int));
+    pMap->aToColFrom = sqlite3_malloc(pTo->nCol * (int)sizeof(int));
+    if( !pMap->aToRecTo || !pMap->aToRecFrom || !pMap->aToColFrom ){
+      doltliteRecordColMapClear(pMap);
+      return SQLITE_NOMEM;
+    }
+  }
+  if( pFrom->nCol>0 ){
+    pMap->aFromRec = sqlite3_malloc(pFrom->nCol * (int)sizeof(int));
+    pMap->aFromMatched = sqlite3_malloc(pFrom->nCol * (int)sizeof(u8));
+    if( !pMap->aFromRec || !pMap->aFromMatched ){
+      doltliteRecordColMapClear(pMap);
+      return SQLITE_NOMEM;
+    }
+    memset(pMap->aFromMatched, 0, pFrom->nCol * (int)sizeof(u8));
+    for(j=0; j<pFrom->nCol; j++){
+      pMap->aFromRec[j] = recordColSlot(pFrom, j);
+    }
+  }
+  for(i=0; i<pTo->nCol; i++){
+    pMap->aToRecTo[i] = recordColSlot(pTo, i);
+    pMap->aToRecFrom[i] = -1;
+    pMap->aToColFrom[i] = -1;
+    j = recordFindColByName(pFrom, pTo->azName[i]);
+    if( j>=0 ){
+      pMap->aToRecFrom[i] = pMap->aFromRec[j];
+      pMap->aToColFrom[i] = j;
+      pMap->aFromMatched[j] = 1;
+    }
+  }
+  return SQLITE_OK;
+}
+
+void doltliteCompareSchemaRecords(
+  const u8 *pFromRec, int nFromRec,
+  const u8 *pToRec,   int nToRec,
+  const DoltliteColInfo *pFromCi,
+  const DoltliteColInfo *pToCi,
+  const DoltliteRecordColMap *pColMap,
+  int bShortCircuit,
+  int *pnDiffer,
+  int *pnModified
+){
+  DoltliteRecordInfo fromRi = {0}, toRi = {0};
+  int i;
+  int nDiffer = 0;
+  int nModified = 0;
+
+  if( pnDiffer ) *pnDiffer = 0;
+  if( pnModified ) *pnModified = 0;
+  if( !pFromRec || !pToRec || !pFromCi || !pToCi ) return;
+  doltliteParseRecord(pFromRec, nFromRec, &fromRi);
+  doltliteParseRecord(pToRec,   nToRec,   &toRi);
+
+  for(i=0; i<pToCi->nCol; i++){
+    int toRec, fromCol, fromRec;
+    if( pColMap ){
+      toRec = pColMap->aToRecTo ? pColMap->aToRecTo[i] : i;
+      fromRec = pColMap->aToRecFrom ? pColMap->aToRecFrom[i] : -1;
+      fromCol = pColMap->aToColFrom ? pColMap->aToColFrom[i] : -1;
+    }else{
+      toRec = recordColSlot(pToCi, i);
+      fromCol = recordFindColByName(pFromCi, pToCi->azName[i]);
+      fromRec = fromCol>=0 ? recordColSlot(pFromCi, fromCol) : -1;
+    }
+    if( toRec<0 && fromRec<0 ) continue;
+    if( fromCol<0 ){
+      if( toRec<0 ) continue;
+      nModified++;
+      if( toRec<toRi.nField ){
+        nDiffer++;
+        if( bShortCircuit ) goto done;
+      }
+      continue;
+    }
+    if( toRec<0 ){
+      if( bShortCircuit && fromRec<fromRi.nField && fromRi.aType[fromRec]!=0 ){
+        nDiffer++;
+        goto done;
+      }
+      continue;
+    }
+    if( fromRec<0 ){
+      if( bShortCircuit ){
+        if( toRec<toRi.nField && toRi.aType[toRec]!=0 ){
+          nDiffer++;
+          goto done;
+        }
+      }else{
+        nModified++;
+        if( toRec<toRi.nField ) nDiffer++;
+      }
+      continue;
+    }
+    if( !recordColValuesEqual(
+            pFromCi, fromCol, &fromRi, pFromRec, nFromRec,
+            pToCi,   i,       &toRi,   pToRec,   nToRec) ){
+      nDiffer++;
+      nModified++;
+      if( bShortCircuit ) goto done;
+    }
+  }
+
+  for(i=0; i<pFromCi->nCol; i++){
+    int fromRec;
+    if( pColMap ){
+      if( pColMap->aFromMatched && pColMap->aFromMatched[i] ) continue;
+      fromRec = pColMap->aFromRec ? pColMap->aFromRec[i] : i;
+    }else{
+      if( recordFindColByName(pToCi, pFromCi->azName[i])>=0 ) continue;
+      fromRec = recordColSlot(pFromCi, i);
+    }
+    if( fromRec<0 || fromRec>=fromRi.nField ) continue;
+    nDiffer++;
+    if( bShortCircuit ) goto done;
+  }
+
+done:
+  if( pnDiffer ) *pnDiffer = nDiffer;
+  if( pnModified ) *pnModified = nModified;
+  doltliteRecordInfoClear(&fromRi);
+  doltliteRecordInfoClear(&toRi);
 }
 
 static int isDiffNonPkStored(const DoltliteColInfo *ci, int i, int *piSlot){
@@ -649,44 +807,79 @@ void doltliteFreeColInfo(DoltliteColInfo *ci){
   ci->bHasRowid = 0;
 }
 
+static int recordEvalColumnDefault(
+  sqlite3 *db,
+  Table *pTab,
+  int iCol,
+  u8 enc,
+  sqlite3_value **ppVal,
+  u8 *pAffinity
+){
+  Column *pCol;
+  Expr *pDflt;
+  int rc;
+
+  *ppVal = 0;
+  if( pAffinity ) *pAffinity = SQLITE_AFF_BLOB;
+  if( !db || !pTab || iCol<0 || iCol>=pTab->nCol ) return SQLITE_OK;
+  pCol = &pTab->aCol[iCol];
+  if( pAffinity ) *pAffinity = pCol->affinity;
+  if( !pCol->iDflt || (pCol->colFlags & COLFLAG_GENERATED)!=0 ){
+    return SQLITE_OK;
+  }
+  pDflt = sqlite3ColumnExpr(pTab, pCol);
+  if( !pDflt ) return SQLITE_OK;
+  rc = sqlite3ValueFromExpr(db, pDflt, enc, pCol->affinity, ppVal);
+  if( rc!=SQLITE_OK ){
+    sqlite3ValueFree(*ppVal);
+    *ppVal = 0;
+  }
+  return rc;
+}
+
+int doltliteRecordBindColumnDefault(
+  sqlite3 *db,
+  sqlite3_stmt *pStmt,
+  int iParam,
+  Table *pTab,
+  int iCol
+){
+  sqlite3_value *pVal = 0;
+  u8 affinity = SQLITE_AFF_BLOB;
+  int rc = recordEvalColumnDefault(db, pTab, iCol, ENC(db), &pVal, &affinity);
+  if( rc!=SQLITE_OK ) return rc;
+  if( !pVal ) return sqlite3_bind_null(pStmt, iParam);
+#ifndef SQLITE_OMIT_FLOATING_POINT
+  if( affinity==SQLITE_AFF_REAL && sqlite3_value_type(pVal)==SQLITE_INTEGER ){
+    rc = sqlite3_bind_double(pStmt, iParam, sqlite3_value_double(pVal));
+  }else
+#endif
+  {
+    rc = sqlite3_bind_value(pStmt, iParam, pVal);
+  }
+  sqlite3ValueFree(pVal);
+  return rc;
+}
+
 static int loadColumnDefault(
   sqlite3 *db,
   Table *pTab,
   int iTabCol,
   DoltliteSerialValue *pOut
 ){
-  Column *pCol;
-  Expr *pDflt;
   sqlite3_value *pVal = 0;
+  u8 affinity = SQLITE_AFF_BLOB;
   int eType, rc;
 
   memset(pOut, 0, sizeof(*pOut));
   pOut->eType = SQLITE_NULL;
-  if( !db || !pTab || iTabCol<0 || iTabCol>=pTab->nCol ) return SQLITE_OK;
-  pCol = &pTab->aCol[iTabCol];
-  if( !pCol->iDflt || (pCol->colFlags & COLFLAG_GENERATED)!=0 ){
-    return SQLITE_OK;
-  }
-  pDflt = sqlite3ColumnExpr(pTab, pCol);
-  if( !pDflt ) return SQLITE_OK;
-  rc = sqlite3ValueFromExpr(db, pDflt, SQLITE_UTF8, pCol->affinity, &pVal);
-  if( rc!=SQLITE_OK ){
-    sqlite3ValueFree(pVal);
-    return rc;
-  }
-  if( !pVal ) return SQLITE_OK;
+  rc = recordEvalColumnDefault(db, pTab, iTabCol, SQLITE_UTF8, &pVal, &affinity);
+  if( rc!=SQLITE_OK || !pVal ) return rc;
   eType = sqlite3_value_type(pVal);
   if( eType==SQLITE_INTEGER ){
-#ifndef SQLITE_OMIT_FLOATING_POINT
-    if( pCol->affinity==SQLITE_AFF_REAL ){
-      pOut->eType = SQLITE_FLOAT;
-      pOut->r = sqlite3_value_double(pVal);
-    }else
-#endif
-    {
-      pOut->eType = SQLITE_INTEGER;
-      pOut->i = sqlite3_value_int64(pVal);
-    }
+    pOut->eType = SQLITE_INTEGER;
+    pOut->i = sqlite3_value_int64(pVal);
+    applyRealAffinity(pOut, affinity);
   }else if( eType==SQLITE_FLOAT ){
     pOut->eType = SQLITE_FLOAT;
     pOut->r = sqlite3_value_double(pVal);
@@ -695,25 +888,21 @@ static int loadColumnDefault(
     int n = 0;
     u8 *pCopy;
     rc = doltliteValueTextOrBlob(pVal, eType, &pSrc, &n);
-    if( rc!=SQLITE_OK ){
-      sqlite3ValueFree(pVal);
-      return rc;
+    if( rc==SQLITE_OK ){
+      pCopy = sqlite3_malloc64((sqlite3_uint64)n + 1);
+      if( !pCopy ){
+        rc = SQLITE_NOMEM;
+      }else{
+        if( n>0 && pSrc ) memcpy(pCopy, pSrc, (size_t)n);
+        pCopy[n] = 0;
+        pOut->eType = eType;
+        pOut->p = pCopy;
+        pOut->n = n;
+      }
     }
-    pCopy = sqlite3_malloc64((sqlite3_uint64)n + 1);
-    if( !pCopy ){
-      sqlite3ValueFree(pVal);
-      return SQLITE_NOMEM;
-    }
-    if( n>0 && pSrc ) memcpy(pCopy, pSrc, (size_t)n);
-    pCopy[n] = 0;
-    pOut->eType = eType;
-    pOut->p = pCopy;
-    pOut->n = n;
-  }else{
-    pOut->eType = SQLITE_NULL;
   }
   sqlite3ValueFree(pVal);
-  return SQLITE_OK;
+  return rc;
 }
 
 static int columnNamesLoadCreateSql(sqlite3 *db, DoltliteColInfo *ci){
@@ -743,6 +932,109 @@ static int columnNamesLoadCreateSql(sqlite3 *db, DoltliteColInfo *ci){
   return sqlite3_finalize(pStmt);
 }
 
+/* iPkCol is a rowid alias. WITHOUT ROWID has no integer key; treating
+** INTEGER pk as an alias yields raw key bytes and drops xBestIndex pk
+** constraints. */
+static int colNamesLoadTableMeta(
+  sqlite3 *db, const char *zSchema, const char *zTable, DoltliteColInfo *ci
+){
+  Table *pTab;
+  int i, rc = SQLITE_OK;
+
+  sqlite3_mutex_enter(db->mutex);
+  pTab = sqlite3FindTable(db, zTable, zSchema);
+  if( !pTab ){
+    ci->bHasRowid = 1;
+    sqlite3_mutex_leave(db->mutex);
+    return SQLITE_OK;
+  }
+  ci->bHasRowid = HasRowid(pTab);
+  if( ci->bHasRowid && pTab->iPKey>=0 ){
+    for(i=0; i<ci->nCol; i++){
+      if( sqlite3_stricmp(ci->azName[i],
+            pTab->aCol[pTab->iPKey].zCnName)==0 ){
+        ci->iPkCol = i;
+        break;
+      }
+    }
+  }
+  if( !ci->bHasRowid ){
+    Index *pPk = sqlite3PrimaryKeyIndex(pTab);
+    if( pPk && pPk->nKeyCol>0 ){
+      ci->nPk = pPk->nKeyCol;
+      ci->aPkSortFlags = sqlite3_malloc(pPk->nKeyCol);
+      ci->azPkColl = sqlite3MallocZero(
+          (sqlite3_uint64)pPk->nKeyCol * sizeof(char*));
+      if( !ci->aPkSortFlags || !ci->azPkColl ){
+        rc = SQLITE_NOMEM;
+        goto meta_done;
+      }
+      for(i=0; i<pPk->nKeyCol; i++){
+        ci->aPkSortFlags[i] = pPk->aSortOrder[i];
+        ci->azPkColl[i] = sqlite3_mprintf("%s", pPk->azColl[i]);
+        if( !ci->azPkColl[i] ){
+          rc = SQLITE_NOMEM;
+          goto meta_done;
+        }
+      }
+    }
+  }
+  if( ci->nCol>0 ){
+    ci->aDefault = sqlite3_malloc64(
+        (sqlite3_uint64)ci->nCol * sizeof(DoltliteSerialValue));
+    if( !ci->aDefault ){ rc = SQLITE_NOMEM; goto meta_done; }
+    memset(ci->aDefault, 0,
+           (size_t)ci->nCol * sizeof(DoltliteSerialValue));
+    for(i=0; i<ci->nCol; i++) ci->aDefault[i].eType = SQLITE_NULL;
+    for(i=0; rc==SQLITE_OK && i<ci->nCol; i++){
+      int iTabCol = sqlite3ColumnIndex(pTab, ci->azName[i]);
+      rc = loadColumnDefault(db, pTab, iTabCol, &ci->aDefault[i]);
+    }
+  }
+
+meta_done:
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}
+
+static int colNamesBuildColToRec(
+  DoltliteColInfo *ci,
+  const int *aPk,
+  const int *aRecPos,
+  const int *aStoredPk,
+  const int *aStoredDecl,
+  int nPkCols,
+  int nStored
+){
+  int i;
+  if( ci->nCol<=0 ) return SQLITE_OK;
+  ci->aColToRec = sqlite3_malloc(ci->nCol * (int)sizeof(int));
+  if( !ci->aColToRec ) return SQLITE_NOMEM;
+  for(i=0; i<ci->nCol; i++) ci->aColToRec[i] = -1;
+  if( ci->bHasRowid ){
+    /* Declared order over record slots: a stored generated column consumes one.
+    ** A virtual column keeps -1. */
+    for(i=0; i<ci->nCol; i++){
+      if( aRecPos[i]>=0 ) ci->aColToRec[i] = aRecPos[i];
+    }
+  }else{
+    /* Clustered: key columns in key order, then other stored columns in
+    ** declared order (generated included). */
+    int iSlot, iNonPk = nPkCols;
+    for(i=0; i<ci->nCol; i++){
+      if( aPk[i]>0 ) ci->aColToRec[i] = aPk[i] - 1;
+    }
+    for(iSlot=0; iSlot<nStored; iSlot++){
+      if( aStoredPk[iSlot]>0 ) continue;
+      if( aStoredDecl[iSlot]>=0 ){
+        ci->aColToRec[aStoredDecl[iSlot]] = iNonPk;
+      }
+      iNonPk++;
+    }
+  }
+  return SQLITE_OK;
+}
+
 static int columnNamesLoad(
   sqlite3 *db, const char *zSchema, const char *zTable, DoltliteColInfo *ci,
   int includeGen
@@ -758,8 +1050,6 @@ static int columnNamesLoad(
   u8 *aGen = 0;
   int nStored = 0;
   int nRecPos = 0;
-  int bMutexHeld = 0;
-  int i, iNonPk;
 
   memset(ci, 0, sizeof(*ci));
   ci->iPkCol = -1;
@@ -783,35 +1073,24 @@ static int columnNamesLoad(
     goto done;
   }
 
-  ci->azName = sqlite3_malloc(nCol * (int)sizeof(char*));
-  if( !ci->azName ){ rc = SQLITE_NOMEM; goto done; }
-  memset(ci->azName, 0, nCol * (int)sizeof(char*));
-  ci->nCol = 0;
-
+  ci->azName = sqlite3MallocZero((sqlite3_uint64)nCol * sizeof(char*));
   aPk = sqlite3_malloc(nCol * (int)sizeof(int));
   aRecPos = sqlite3_malloc(nCol * (int)sizeof(int));
   aStoredPk = sqlite3_malloc(nCol * (int)sizeof(int));
   aStoredDecl = sqlite3_malloc(nCol * (int)sizeof(int));
-  if( includeGen ) aGen = sqlite3_malloc(nCol);
-  if( !aPk || !aRecPos || !aStoredPk || !aStoredDecl || (includeGen && !aGen) ){
+  if( includeGen ) aGen = sqlite3MallocZero((sqlite3_uint64)nCol);
+  if( !ci->azName || !aPk || !aRecPos || !aStoredPk || !aStoredDecl
+   || (includeGen && !aGen) ){
     rc = SQLITE_NOMEM;
     goto done;
   }
-  if( aGen ) memset(aGen, 0, (size_t)nCol);
 
   while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
     const char *zName = (const char*)sqlite3_column_text(pStmt, 1);
     int pk = sqlite3_column_int(pStmt, 5);
     int hidden = sqlite3_column_int(pStmt, 6);
 
-    if( hidden==1 ){
-      /* Virtual table hidden column: not a stored table column. */
-      continue;
-    }
-    if( hidden==2 && !includeGen ){
-      /* Virtual: absent from the record and from this name list. */
-      continue;
-    }
+    if( hidden==1 || (hidden==2 && !includeGen) ) continue;
     if( hidden==3 && !includeGen ){
       /* Stored: occupies a field every later column sits behind. */
       aStoredPk[nStored] = pk;
@@ -832,7 +1111,6 @@ static int columnNamesLoad(
         aGen[ci->nCol] = hidden==3 ? DOLTLITE_GEN_STORED : DOLTLITE_GEN_NONE;
       }
     }else{
-      /* Virtual: named, but no record slot. */
       aPk[ci->nCol] = 0;
       aRecPos[ci->nCol] = -1;
       if( aGen ) aGen[ci->nCol] = DOLTLITE_GEN_VIRTUAL;
@@ -842,97 +1120,13 @@ static int columnNamesLoad(
     ci->nCol++;
   }
   if( rc!=SQLITE_DONE ) goto done;
-  rc = SQLITE_OK;
 
-  /* iPkCol is a rowid alias. WITHOUT ROWID has no integer key; treating
-  ** INTEGER pk as an alias yields raw key bytes and drops xBestIndex pk
-  ** constraints. */
-  {
-    Table *pTab;
-    sqlite3_mutex_enter(db->mutex);
-    bMutexHeld = 1;
-    pTab = sqlite3FindTable(db, zTable, zSchema);
-    if( pTab ){
-      ci->bHasRowid = HasRowid(pTab);
-      if( ci->bHasRowid && pTab->iPKey>=0 ){
-        for(i=0; i<ci->nCol; i++){
-          if( sqlite3_stricmp(ci->azName[i],
-                pTab->aCol[pTab->iPKey].zCnName)==0 ){
-            ci->iPkCol = i;
-            break;
-          }
-        }
-      }
-      if( !ci->bHasRowid ){
-        Index *pPk = sqlite3PrimaryKeyIndex(pTab);
-        if( pPk && pPk->nKeyCol>0 ){
-          ci->nPk = pPk->nKeyCol;
-          ci->aPkSortFlags = sqlite3_malloc(pPk->nKeyCol);
-          ci->azPkColl = sqlite3MallocZero(
-              (sqlite3_uint64)pPk->nKeyCol * sizeof(char*));
-          if( !ci->aPkSortFlags || !ci->azPkColl ){
-            rc = SQLITE_NOMEM;
-            goto done;
-          }
-          for(i=0; i<pPk->nKeyCol; i++){
-            ci->aPkSortFlags[i] = pPk->aSortOrder[i];
-            ci->azPkColl[i] = sqlite3_mprintf("%s", pPk->azColl[i]);
-            if( !ci->azPkColl[i] ){
-              rc = SQLITE_NOMEM;
-              goto done;
-            }
-          }
-        }
-      }
-      if( ci->nCol>0 ){
-        ci->aDefault = sqlite3_malloc64(
-            (sqlite3_uint64)ci->nCol * sizeof(DoltliteSerialValue));
-        if( !ci->aDefault ){ rc = SQLITE_NOMEM; goto done; }
-        memset(ci->aDefault, 0,
-               (size_t)ci->nCol * sizeof(DoltliteSerialValue));
-        for(i=0; i<ci->nCol; i++){
-          ci->aDefault[i].eType = SQLITE_NULL;
-        }
-        for(i=0; rc==SQLITE_OK && i<ci->nCol; i++){
-          int iTabCol = sqlite3ColumnIndex(pTab, ci->azName[i]);
-          rc = loadColumnDefault(db, pTab, iTabCol, &ci->aDefault[i]);
-        }
-        if( rc!=SQLITE_OK ) goto done;
-      }
-    }else{
-      ci->bHasRowid = 1;
-    }
-    sqlite3_mutex_leave(db->mutex);
-    bMutexHeld = 0;
-  }
+  rc = colNamesLoadTableMeta(db, zSchema, zTable, ci);
+  if( rc!=SQLITE_OK ) goto done;
 
-  if( ci->nCol>0 ){
-    ci->aColToRec = sqlite3_malloc(ci->nCol * (int)sizeof(int));
-    if( !ci->aColToRec ){ rc = SQLITE_NOMEM; goto done; }
-    for(i=0; i<ci->nCol; i++) ci->aColToRec[i] = -1;
-    if( ci->bHasRowid ){
-      /* Declared order over record slots: a stored generated column consumes one.
-      ** A virtual column keeps -1. */
-      for(i=0; i<ci->nCol; i++){
-        if( aRecPos[i]>=0 ) ci->aColToRec[i] = aRecPos[i];
-      }
-    }else{
-      /* Clustered: key columns in key order, then other stored columns in
-      ** declared order (generated included). */
-      int iSlot;
-      for(i=0; i<ci->nCol; i++){
-        if( aPk[i]>0 ) ci->aColToRec[i] = aPk[i] - 1;
-      }
-      iNonPk = nPkCols;
-      for(iSlot=0; iSlot<nStored; iSlot++){
-        if( aStoredPk[iSlot]>0 ) continue;
-        if( aStoredDecl[iSlot]>=0 ){
-          ci->aColToRec[aStoredDecl[iSlot]] = iNonPk;
-        }
-        iNonPk++;
-      }
-    }
-  }
+  rc = colNamesBuildColToRec(ci, aPk, aRecPos, aStoredPk, aStoredDecl,
+                             nPkCols, nStored);
+  if( rc!=SQLITE_OK ) goto done;
 
   if( includeGen && ci->nCol>0 ){
     ci->aGenerated = sqlite3_malloc(ci->nCol);
@@ -950,7 +1144,6 @@ static int columnNamesLoad(
   }
 
 done:
-  if( bMutexHeld ) sqlite3_mutex_leave(db->mutex);
   sqlite3_free(aPk);
   sqlite3_free(aRecPos);
   sqlite3_free(aStoredPk);
@@ -1039,32 +1232,6 @@ void doltliteParseRecord(const u8 *pData, int nData, DoltliteRecordInfo *pInfo){
   (void)doltliteParseRecordStrict(pData, nData, pInfo);
 }
 
-void doltliteResultField(
-  sqlite3_context *ctx, const u8 *pData, int nData,
-  int st, int off
-){
-  DoltliteSerialValue f;
-  if( doltliteSerialValueFromPayload(pData, nData, st, off, &f)!=SQLITE_OK ){
-    sqlite3_result_null(ctx);
-    return;
-  }
-  switch( f.eType ){
-    case SQLITE_INTEGER:
-      sqlite3_result_int64(ctx, f.i);
-      return;
-    case SQLITE_FLOAT:
-      sqlite3_result_double(ctx, f.r);
-      return;
-    case SQLITE_TEXT:
-      sqlite3_result_text(ctx, (const char*)f.p, f.n, SQLITE_TRANSIENT);
-      return;
-    case SQLITE_BLOB:
-      sqlite3_result_blob(ctx, f.p, f.n, SQLITE_TRANSIENT);
-      return;
-  }
-  sqlite3_result_null(ctx);
-}
-
 static void resultSerialValue(
   sqlite3_context *ctx,
   const DoltliteSerialValue *v,
@@ -1089,6 +1256,18 @@ static void resultSerialValue(
       return;
   }
   sqlite3_result_null(ctx);
+}
+
+void doltliteResultFieldAffinity(
+  sqlite3_context *ctx, const u8 *pData, int nData,
+  int st, int off, u8 affinity
+){
+  DoltliteSerialValue f;
+  if( doltliteSerialValueFromPayload(pData, nData, st, off, &f)!=SQLITE_OK ){
+    sqlite3_result_null(ctx);
+    return;
+  }
+  resultSerialValue(ctx, &f, affinity);
 }
 
 static void resultUserCol(
@@ -1135,18 +1314,9 @@ static void resultUserCol(
     }
     return;
   }
-  if( affinity==SQLITE_AFF_REAL ){
-    DoltliteSerialValue f;
-    if( doltliteSerialValueFromPayload(pRec,nRec,
-            ri.aType[iRecField],ri.aOffset[iRecField],&f)==SQLITE_OK
-     && f.eType==SQLITE_INTEGER ){
-      doltliteRecordInfoClear(&ri);
-      sqlite3_result_double(ctx, (double)f.i);
-      return;
-    }
-  }
-  doltliteResultField(ctx, pRec, nRec,
-                      ri.aType[iRecField], ri.aOffset[iRecField]);
+  doltliteResultFieldAffinity(ctx, pRec, nRec,
+                              ri.aType[iRecField], ri.aOffset[iRecField],
+                              affinity);
   doltliteRecordInfoClear(&ri);
 }
 
@@ -1470,34 +1640,19 @@ void doltliteResultHistoricalCol(
   resultUserCol(ctx, ci, pRec, nRec, intKey, bRootIntKey, iCol, affinity);
 }
 
-/* Reconstruct a clustered row whose stored value is empty (PK covers every
-** column). Decode the sort key like getCursorPayload's non-intkey branch.
-** *ppRec is sqlite3_malloc'd or 0 for rowid tables. */
-int doltliteRecordFromClusteredKey(
-  sqlite3 *db, const char *zTable,
+static int recordFromClusteredKeyFlags(
+  sqlite3 *db, int nPk, const u8 *aSortOrder,
   const u8 *pKey, int nKey,
   u8 **ppRec, int *pnRec
 ){
-  Table *pTab;
-  Index *pPk;
   KeyInfo *pKI;
   u8 *pBuf = 0;
   int nAlloc = 0, nRec = 0;
   int i, rc;
 
-  *ppRec = 0;
-  *pnRec = 0;
-  if( !pKey || nKey<=0 || !zTable ) return SQLITE_OK;
-  pTab = sqlite3FindTable(db, zTable, "main");
-  if( !pTab || HasRowid(pTab) ) return SQLITE_OK;
-  pPk = sqlite3PrimaryKeyIndex(pTab);
-  if( !pPk ) return SQLITE_OK;
-
-  pKI = sqlite3KeyInfoAlloc(db, pPk->nKeyCol, 0);
+  pKI = sqlite3KeyInfoAlloc(db, nPk, 0);
   if( !pKI ) return SQLITE_NOMEM;
-  for(i=0; i<pPk->nKeyCol; i++){
-    pKI->aSortFlags[i] = pPk->aSortOrder[i];
-  }
+  for(i=0; i<nPk; i++) pKI->aSortFlags[i] = aSortOrder[i];
   rc = recordFromSortKeyBufferColl(pKey, nKey, pKI, &pBuf, &nAlloc, &nRec);
   sqlite3KeyInfoUnref(pKI);
   if( rc!=SQLITE_OK ){
@@ -1509,6 +1664,28 @@ int doltliteRecordFromClusteredKey(
   return SQLITE_OK;
 }
 
+/* Reconstruct a clustered row whose stored value is empty (PK covers every
+** column). Decode the sort key like getCursorPayload's non-intkey branch.
+** *ppRec is sqlite3_malloc'd or 0 for rowid tables. */
+int doltliteRecordFromClusteredKey(
+  sqlite3 *db, const char *zTable,
+  const u8 *pKey, int nKey,
+  u8 **ppRec, int *pnRec
+){
+  Table *pTab;
+  Index *pPk;
+
+  *ppRec = 0;
+  *pnRec = 0;
+  if( !pKey || nKey<=0 || !zTable ) return SQLITE_OK;
+  pTab = sqlite3FindTable(db, zTable, "main");
+  if( !pTab || HasRowid(pTab) ) return SQLITE_OK;
+  pPk = sqlite3PrimaryKeyIndex(pTab);
+  if( !pPk ) return SQLITE_OK;
+  return recordFromClusteredKeyFlags(db, pPk->nKeyCol, pPk->aSortOrder,
+                                     pKey, nKey, ppRec, pnRec);
+}
+
 /* Same reconstruction keyed by DoltliteColInfo, so a historical schema
 ** decodes keys its own PK wrote. */
 int doltliteRecordFromClusteredKeyCols(
@@ -1516,30 +1693,12 @@ int doltliteRecordFromClusteredKeyCols(
   const u8 *pKey, int nKey,
   u8 **ppRec, int *pnRec
 ){
-  KeyInfo *pKI;
-  u8 *pBuf = 0;
-  int nAlloc = 0, nRec = 0;
-  int i, rc;
-
   *ppRec = 0;
   *pnRec = 0;
   if( !pKey || nKey<=0 || !ci ) return SQLITE_OK;
   if( ci->bHasRowid || ci->nPk<=0 || !ci->aPkSortFlags ) return SQLITE_OK;
-
-  pKI = sqlite3KeyInfoAlloc(db, ci->nPk, 0);
-  if( !pKI ) return SQLITE_NOMEM;
-  for(i=0; i<ci->nPk; i++){
-    pKI->aSortFlags[i] = ci->aPkSortFlags[i];
-  }
-  rc = recordFromSortKeyBufferColl(pKey, nKey, pKI, &pBuf, &nAlloc, &nRec);
-  sqlite3KeyInfoUnref(pKI);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(pBuf);
-    return rc;
-  }
-  *ppRec = pBuf;
-  *pnRec = nRec;
-  return SQLITE_OK;
+  return recordFromClusteredKeyFlags(db, ci->nPk, ci->aPkSortFlags,
+                                     pKey, nKey, ppRec, pnRec);
 }
 
 int doltliteMaterializeClusteredVal(

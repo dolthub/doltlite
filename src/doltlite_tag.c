@@ -223,14 +223,12 @@ static void doltTagFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
 
 typedef struct TagCur TagCur;
 struct TagCur {
-  sqlite3_vtab_cursor base;
-  int iRow;
   /* Cursor-owned copy at xFilter: dolt_tag() in the same statement may reallocate cs->refs. */
-  int nRows;
+  DoltliteRowCursor row;
   TagRef *aSnap;
 };
 
-static const char *zTagSchema =
+static const DoltliteSimpleVtabSpec tagSpec = {
   "CREATE TABLE x("
     "tag_name TEXT, "
     "tag_hash TEXT, "
@@ -238,11 +236,13 @@ static const char *zTagSchema =
     "email TEXT, "
     "date TEXT, "
     "message TEXT"
-  ")";
+  ")",
+  sizeof(TagCur)
+};
 
 static void tagCurClearSnapshot(TagCur *pCur){
   int i;
-  for(i=0; i<pCur->nRows; i++){
+  for(i=0; i<pCur->row.nRows; i++){
     sqlite3_free(pCur->aSnap[i].zName);
     sqlite3_free(pCur->aSnap[i].zTagger);
     sqlite3_free(pCur->aSnap[i].zEmail);
@@ -250,8 +250,8 @@ static void tagCurClearSnapshot(TagCur *pCur){
   }
   sqlite3_free(pCur->aSnap);
   pCur->aSnap = 0;
-  pCur->nRows = 0;
-  pCur->iRow = 0;
+  pCur->row.nRows = 0;
+  pCur->row.iRow = 0;
 }
 
 static int tagCurSnapshot(TagCur *pCur, const TagRef *aTg, int nTg){
@@ -264,7 +264,7 @@ static int tagCurSnapshot(TagCur *pCur, const TagRef *aTg, int nTg){
   for(i=0; i<nTg; i++){
     TagRef *pDst = &pCur->aSnap[i];
     const TagRef *pSrc = &aTg[i];
-    pCur->nRows = i+1;
+    pCur->row.nRows = i+1;
     pDst->commitHash = pSrc->commitHash;
     pDst->timestamp = pSrc->timestamp;
     pDst->zName = sqlite3_mprintf("%s", pSrc->zName ? pSrc->zName : "");
@@ -289,10 +289,6 @@ static int tagClose(sqlite3_vtab_cursor *pCursor){
   return SQLITE_OK;
 }
 
-static int tagOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(TagCur));
-}
 static int tagFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
     const char *idxStr, int argc, sqlite3_value **argv){
   DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
@@ -318,19 +314,11 @@ static int tagFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
   }
   return tagCurSnapshot(pCur, aTg, nTg);
 }
-static int tagNext(sqlite3_vtab_cursor *pCursor){
-  ((TagCur*)pCursor)->iRow++;
-  return SQLITE_OK;
-}
-static int tagEof(sqlite3_vtab_cursor *pCursor){
-  TagCur *pCur = (TagCur*)pCursor;
-  return pCur->iRow >= pCur->nRows;
-}
 static int tagColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int col){
   TagCur *pCur = (TagCur*)pCursor;
   const TagRef *t;
-  if( pCur->iRow >= pCur->nRows ) return SQLITE_OK;
-  t = &pCur->aSnap[pCur->iRow];
+  if( pCur->row.iRow >= pCur->row.nRows ) return SQLITE_OK;
+  t = &pCur->aSnap[pCur->row.iRow];
   switch(col){
     case 0:
       sqlite3_result_text(ctx, t->zName, -1, SQLITE_TRANSIENT);
@@ -363,7 +351,7 @@ static int tagColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int col
 static int tagRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
   TagCur *c = (TagCur*)pCursor;
   *pRowid = doltliteFnv1aRowid(doltliteFnv1aStr(DOLTLITE_FNV1A_OFFSET,
-                                              c->aSnap[c->iRow].zName));
+                                              c->aSnap[c->row.iRow].zName));
   return SQLITE_OK;
 }
 static int tagBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
@@ -374,8 +362,9 @@ static int tagBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 }
 
 static sqlite3_module tagModule = {
-  0,0,doltliteVtabConnectSchema,tagBestIndex,doltliteVtabDisconnect,0,
-  tagOpen,tagClose,tagFilter,tagNext,tagEof,tagColumn,tagRowid,
+  0,0,doltliteVtabConnectSpec,tagBestIndex,doltliteVtabDisconnect,0,
+  doltliteVtabOpenSpec,tagClose,tagFilter,doltliteRowCursorNext,
+  doltliteRowCursorEof,tagColumn,tagRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
@@ -385,7 +374,7 @@ int doltliteTagRegister(sqlite3 *db){
                                  doltTagFunc);
   if( rc==SQLITE_OK ){
     rc = doltliteCreateShieldedModule(db, "dolt_tags", &tagModule,
-                                      (void*)zTagSchema);
+                                      (void*)&tagSpec);
   }
   return rc;
 }

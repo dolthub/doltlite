@@ -177,8 +177,8 @@ static int statusSequenceTrackedEqual(
 
 typedef struct DoltliteStatusCursor DoltliteStatusCursor;
 struct DoltliteStatusCursor {
-  sqlite3_vtab_cursor base;
-  StatusRow *aRows; int nRows; int nRowsAlloc; int iRow;
+  DoltliteRowCursor row;
+  StatusRow *aRows; int nRowsAlloc;
   /* HEAD while comparing; rename contests are judged against it. */
   struct TableEntry *aCommitBase; int nCommitBase;
 };
@@ -189,17 +189,19 @@ struct DoltliteStatusCursor {
 
 static void statusFreeRows(DoltliteStatusCursor *pCur){
   int i;
-  for( i = 0; i < pCur->nRows; i++ ){
+  for( i = 0; i < pCur->row.nRows; i++ ){
     sqlite3_free(pCur->aRows[i].zName);
   }
   sqlite3_free(pCur->aRows);
   pCur->aRows = 0;
-  pCur->nRows = 0;
+  pCur->row.nRows = 0;
   pCur->nRowsAlloc = 0;
 }
 
-static const char *statusSchema =
-  "CREATE TABLE x(table_name TEXT, staged INTEGER, status TEXT)";
+static const DoltliteSimpleVtabSpec statusSpec = {
+  "CREATE TABLE x(table_name TEXT, staged INTEGER, status TEXT)",
+  sizeof(DoltliteStatusCursor)
+};
 
 static u32 statusNumberHash(u64 iTable){
   return ((u32)(iTable ^ (iTable>>32)) * 2654435761u);
@@ -316,14 +318,14 @@ static int statusTableName(sqlite3 *db, const struct TableEntry *pEntry, char **
 static int addRow(DoltliteStatusCursor *pCur, const char *zName,
                   int staged, const char *zStatus){
   StatusRow *pRow;
-  int rc = DOLTLITE_GROW_ARRAY(&pCur->aRows, &pCur->nRowsAlloc, pCur->nRows+1, 16);
+  int rc = DOLTLITE_GROW_ARRAY(&pCur->aRows, &pCur->nRowsAlloc, pCur->row.nRows+1, 16);
   if( rc!=SQLITE_OK ) return rc;
-  pRow = &pCur->aRows[pCur->nRows];
+  pRow = &pCur->aRows[pCur->row.nRows];
   pRow->zName = sqlite3_mprintf("%s", zName);
   if( !pRow->zName ) return SQLITE_NOMEM;
   pRow->staged = staged;
   pRow->zStatus = zStatus;
-  pCur->nRows++;
+  pCur->row.nRows++;
   return SQLITE_OK;
 }
 
@@ -379,11 +381,8 @@ static int statusCompareDoltSchemas(
   int staged,
   const char *zFilter
 ){
-  ProllyHash emptyRoot;
   const ProllyHash *pOldRoot;
   const ProllyHash *pNewRoot;
-  struct TableEntry *pOldMaster;
-  struct TableEntry *pNewMaster;
   u8 flags;
   int changed;
   int oldHas;
@@ -392,14 +391,10 @@ static int statusCompareDoltSchemas(
 
   if( zFilter && strcmp(zFilter, "dolt_schemas")!=0 ) return SQLITE_OK;
 
-  memset(&emptyRoot, 0, sizeof(emptyRoot));
-  pOldMaster = doltliteFindTableByNumber(aFrom, nFrom, 1);
-  pNewMaster = doltliteFindTableByNumber(aTo, nTo, 1);
-  if( !pOldMaster && !pNewMaster ) return SQLITE_OK;
-
-  pOldRoot = pOldMaster ? &pOldMaster->root : &emptyRoot;
-  pNewRoot = pNewMaster ? &pNewMaster->root : &emptyRoot;
-  flags = pNewMaster ? pNewMaster->flags : pOldMaster->flags;
+  if( !doltliteCatalogMasterRoots(aFrom, nFrom, aTo, nTo,
+                                  &pOldRoot, 0, &pNewRoot, &flags) ){
+    return SQLITE_OK;
+  }
 
   rc = doltliteMasterViewTriggerRowsDiffer(
       db, pOldRoot, pNewRoot, flags, &changed);
@@ -412,7 +407,7 @@ static int statusCompareDoltSchemas(
   if( !oldHas && newHas ){
     if( staged==0 ){
       int ignored = 0;
-      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, "dolt_schemas",
+      rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab, "dolt_schemas",
                                    &ignored);
       if( rc!=SQLITE_OK ) return rc;
       if( ignored ) return SQLITE_OK;
@@ -431,7 +426,7 @@ static int statusRowExists(
   int staged
 ){
   int i;
-  for(i=0; i<pCur->nRows; i++){
+  for(i=0; i<pCur->row.nRows; i++){
     if( pCur->aRows[i].staged==staged
      && pCur->aRows[i].zName
      && strcmp(pCur->aRows[i].zName, zName)==0 ){
@@ -453,7 +448,7 @@ static int statusReplaceTableRows(
   const char *zStatus
 ){
   int i, j;
-  for(i=j=0; i<pCur->nRows; i++){
+  for(i=j=0; i<pCur->row.nRows; i++){
     if( pCur->aRows[i].zName
      && sqlite3_stricmp(pCur->aRows[i].zName, zTable)==0 ){
       sqlite3_free(pCur->aRows[i].zName);
@@ -461,7 +456,7 @@ static int statusReplaceTableRows(
     }
     pCur->aRows[j++] = pCur->aRows[i];
   }
-  pCur->nRows = j;
+  pCur->row.nRows = j;
   return addRow(pCur, zTable, 0, zStatus);
 }
 
@@ -722,15 +717,17 @@ static int statusIndexTableSeenBefore(
 static int statusCompareIndexSchemaObjects(
   DoltliteStatusCursor *pCur,
   sqlite3 *db,
-  SchemaEntry *aFrom, int nFrom,
-  SchemaEntry *aTo, int nTo,
-  const SchemaEntry *aFromVtab, int nFromVtab,
-  const SchemaEntry *aToVtab, int nToVtab,
+  const DoltliteCatalogView *pFromView,
+  const DoltliteCatalogView *pToView,
   struct TableEntry *aFromEnt, int nFromEnt,
   struct TableEntry *aToEnt, int nToEnt,
   int staged,
   const char *zFilter
 ){
+  SchemaEntry *aFrom = pFromView->aSchema;
+  int nFrom = pFromView->nSchema;
+  SchemaEntry *aTo = pToView->aSchema;
+  int nTo = pToView->nSchema;
   int i;
   int rc;
   StatusIndexRows fromRows, toRows;
@@ -757,8 +754,10 @@ static int statusCompareIndexSchemaObjects(
     if( pRow->zName && strncmp(pRow->zName, "sqlite_autoindex_", 17)==0 ){
       continue;
     }
-    if( doltliteFindShadowOwner(db, aToVtab, nToVtab, pRow->zTblName)
-     || doltliteFindShadowOwner(db, aFromVtab, nFromVtab, pRow->zTblName) ){
+    if( doltliteFindShadowOwner(db, pToView->aVtab, pToView->nVtab,
+                                pRow->zTblName)
+     || doltliteFindShadowOwner(db, pFromView->aVtab, pFromView->nVtab,
+                                pRow->zTblName) ){
       continue;
     }
     nF = statusIndexRowsFor(&fromRows, pRow->zTblName, &aF, &aFPos);
@@ -772,34 +771,23 @@ static int statusCompareIndexSchemaObjects(
     if( statusHideRebasePlan(db, pRow->zTblName) ) continue;
     pFromEnt = doltliteFindTableByName(aFromEnt, nFromEnt, pRow->zTblName);
     pToEnt = doltliteFindTableByName(aToEnt, nToEnt, pRow->zTblName);
-    if( pFromEnt && !pToEnt ){
+    if( (pFromEnt!=0) != (pToEnt!=0) ){
+      int bFrom = pFromEnt!=0;
       rc = doltliteCatalogRenameMate(db,
                                      STATUS_BASE(pCur, aFromEnt, nFromEnt),
                                      aFromEnt, nFromEnt, aToEnt, nToEnt,
-                                     pFromEnt, 1, &pMate);
+                                     bFrom ? pFromEnt : pToEnt, bFrom, &pMate);
       if( rc!=SQLITE_OK ) goto index_schema_done;
       if( pMate ){
-        nMate = statusIndexRowsFor(&toRows, pMate->zName, &aMate, 0);
-        if( !statusIndexNameSetsMatch(aF, nF, pRow->zTblName,
-                                      aMate, nMate, pMate->zName) ){
-          rc = statusMaybeAddParentSchemaChange(pCur, pMate->zName,
-                                                staged, zFilter);
-          if( rc!=SQLITE_OK ) goto index_schema_done;
-        }
-        continue;
-      }
-    }else if( pToEnt && !pFromEnt ){
-      rc = doltliteCatalogRenameMate(db,
-                                     STATUS_BASE(pCur, aFromEnt, nFromEnt),
-                                     aFromEnt, nFromEnt, aToEnt, nToEnt,
-                                     pToEnt, 0, &pMate);
-      if( rc!=SQLITE_OK ) goto index_schema_done;
-      if( pMate ){
-        nMate = statusIndexRowsFor(&fromRows, pMate->zName, &aMate, 0);
-        if( !statusIndexNameSetsMatch(aMate, nMate, pMate->zName,
-                                      aT, nT, pRow->zTblName) ){
-          rc = statusMaybeAddParentSchemaChange(pCur, pRow->zTblName,
-                                                staged, zFilter);
+        nMate = statusIndexRowsFor(bFrom ? &toRows : &fromRows,
+                                   pMate->zName, &aMate, 0);
+        if( !(bFrom
+              ? statusIndexNameSetsMatch(aF, nF, pRow->zTblName,
+                                         aMate, nMate, pMate->zName)
+              : statusIndexNameSetsMatch(aMate, nMate, pMate->zName,
+                                         aT, nT, pRow->zTblName)) ){
+          rc = statusMaybeAddParentSchemaChange(pCur,
+                   bFrom ? pMate->zName : pRow->zTblName, staged, zFilter);
           if( rc!=SQLITE_OK ) goto index_schema_done;
         }
         continue;
@@ -807,7 +795,7 @@ static int statusCompareIndexSchemaObjects(
     }
     if( !staged && !pFromEnt && pToEnt ){
       int ignored = 0;
-      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, pRow->zTblName,
+      rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab, pRow->zTblName,
                                    &ignored);
       if( rc!=SQLITE_OK ) goto index_schema_done;
       if( ignored ) continue;
@@ -834,11 +822,15 @@ static int statusCompareVtabs(
   sqlite3 *db,
   struct TableEntry *aFrom, int nFrom,
   struct TableEntry *aTo, int nTo,
-  const SchemaEntry *aFromSchema, int nFromSchema,
-  const SchemaEntry *aToSchema, int nToSchema,
+  const DoltliteCatalogView *pFromView,
+  const DoltliteCatalogView *pToView,
   int staged,
   const char *zFilter
 ){
+  const SchemaEntry *aFromSchema = pFromView->aVtab;
+  int nFromSchema = pFromView->nVtab;
+  const SchemaEntry *aToSchema = pToView->aVtab;
+  int nToSchema = pToView->nVtab;
   int i;
   int rc = SQLITE_OK;
 
@@ -851,7 +843,7 @@ static int statusCompareVtabs(
     if( !pFromVtab ){
       if( staged==0 ){
         int ignored = 0;
-        rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab,
+        rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab,
                                      aToSchema[i].zName, &ignored);
         if( rc!=SQLITE_OK ) return rc;
         if( ignored ) continue;
@@ -974,55 +966,71 @@ static int statusHideRebasePlan(sqlite3 *db, const char *zName){
 
 #define DOLT_STATUS_RENAME_CAP 4096
 
-typedef struct StatusSchemaViews StatusSchemaViews;
-struct StatusSchemaViews {
-  SchemaEntry *aFromSchema;
-  int nFromSchema;
-  SchemaEntry *aToSchema;
-  int nToSchema;
-  SchemaEntry *aFromVtab;
-  int nFromVtab;
-  SchemaEntry *aToVtab;
-  int nToVtab;
-};
-
-static void statusFreeSchemaViews(StatusSchemaViews *p){
-  sqlite3_free(p->aFromVtab);
-  sqlite3_free(p->aToVtab);
-  freeSchemaEntries(p->aFromSchema, p->nFromSchema);
-  freeSchemaEntries(p->aToSchema, p->nToSchema);
-  memset(p, 0, sizeof(*p));
+static struct TableEntry *statusFindNonShadowTable(
+  sqlite3 *db,
+  struct TableEntry *aCat,
+  int nCat,
+  const DoltliteCatalogView *pView,
+  const char *zName
+){
+  struct TableEntry *p = doltliteFindTableByName(aCat, nCat, zName);
+  if( !p || p->iTable<=1 ) return 0;
+  if( doltliteFindShadowOwner(db, pView->aVtab, pView->nVtab, zName) ) return 0;
+  return p;
 }
 
-static int statusLoadSchemaViews(
-  sqlite3 *db,
-  const ProllyHash *pFromCat,
-  const ProllyHash *pToCat,
-  StatusSchemaViews *p
+static int statusAddRenameRow(
+  DoltliteStatusCursor *pCur,
+  const char *zFrom,
+  const char *zTo,
+  int staged
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
+  char *zCompound = sqlite3_mprintf("%s -> %s", zFrom, zTo);
   int rc;
-  memset(p, 0, sizeof(*p));
-  if( cs && pCache ){
-    rc = loadSchemaFromCatalog(db, cs, pCache, pFromCat,
-                               &p->aFromSchema, &p->nFromSchema);
-    if( rc!=SQLITE_OK ) goto fail;
-    rc = loadSchemaFromCatalog(db, cs, pCache, pToCat,
-                               &p->aToSchema, &p->nToSchema);
-    if( rc!=SQLITE_OK ) goto fail;
-  }
-  rc = doltliteSchemaVtabView(p->aFromSchema, p->nFromSchema,
-                              &p->aFromVtab, &p->nFromVtab);
-  if( rc!=SQLITE_OK ) goto fail;
-  rc = doltliteSchemaVtabView(p->aToSchema, p->nToSchema,
-                              &p->aToVtab, &p->nToVtab);
-  if( rc!=SQLITE_OK ) goto fail;
-  return SQLITE_OK;
-
-fail:
-  statusFreeSchemaViews(p);
+  if( !zCompound ) return SQLITE_NOMEM;
+  rc = addRow(pCur, zCompound, staged, "renamed");
+  sqlite3_free(zCompound);
   return rc;
+}
+
+static int statusEmitRenames(
+  DoltliteStatusCursor *pCur,
+  sqlite3 *db,
+  struct TableEntry *aFrom, int nFrom,
+  struct TableEntry *aTo, int nTo,
+  const StatusCatalogIndex *pFromIdx,
+  const StatusCatalogIndex *pToIdx,
+  const DoltliteCatalogView *pFromView,
+  const DoltliteCatalogView *pToView,
+  int staged,
+  unsigned char *fromHandled,
+  unsigned char *toHandled
+){
+  int i, j, rc;
+  for(i=0; i<nFrom; i++){
+    struct TableEntry *pTo;
+    if( aFrom[i].iTable<=1 || fromHandled[i] ) continue;
+    if( doltliteFindShadowOwner(db, pFromView->aVtab, pFromView->nVtab,
+                                aFrom[i].zName) ){
+      continue;
+    }
+    if( aFrom[i].iIdent==0 ) continue;
+    pTo = statusCatalogFindNumber(pToIdx, aFrom[i].iIdent);
+    if( !pTo ) continue;
+    j = (int)(pTo - aTo);
+    if( j<0 || j>=nTo || toHandled[j] || pTo->iTable<=1 ) continue;
+    if( doltliteFindShadowOwner(db, pToView->aVtab, pToView->nVtab,
+                                pTo->zName) ){
+      continue;
+    }
+    if( isRenamePair(pFromIdx, pToIdx, &aFrom[i], pTo) ){
+      rc = statusAddRenameRow(pCur, aFrom[i].zName, pTo->zName, staged);
+      if( rc!=SQLITE_OK ) return rc;
+      fromHandled[i] = 1;
+      toHandled[j] = 1;
+    }
+  }
+  return SQLITE_OK;
 }
 
 static int statusClassifyTableEntry(
@@ -1042,8 +1050,8 @@ static int statusClassifyTableEntry(
     rc = statusSequenceTrackedEqual(db, pFrom, pTo, aFrom, nFrom,
                                     &equal, &zIgnErr);
     if( rc==SQLITE_CONSTRAINT ){
-      sqlite3_free(pCur->base.pVtab->zErrMsg);
-      pCur->base.pVtab->zErrMsg = zIgnErr;
+      sqlite3_free(pCur->row.base.pVtab->zErrMsg);
+      pCur->row.base.pVtab->zErrMsg = zIgnErr;
       return SQLITE_ERROR;
     }
     sqlite3_free(zIgnErr);
@@ -1052,7 +1060,7 @@ static int statusClassifyTableEntry(
   if( !pFrom ){
     if( staged==0 ){
       int ignored = 0;
-      rc = doltliteVtabSkipIgnored(db, pCur->base.pVtab, zName, &ignored);
+      rc = doltliteVtabSkipIgnored(db, pCur->row.base.pVtab, zName, &ignored);
       if( rc!=SQLITE_OK || ignored ) return rc;
     }
     return addRow(pCur, zName, staged, "new table");
@@ -1076,18 +1084,21 @@ static int compareCatalogs(
   struct TableEntry *aTo, int nTo,
   int staged
 ){
-  int i, j, rc;
+  int i, rc;
   StatusCatalogIndex fromIdx;
   StatusCatalogIndex toIdx;
-  StatusSchemaViews sv;
+  DoltliteCatalogView fromView, toView;
   unsigned char fromHandled[DOLT_STATUS_RENAME_CAP] = {0};
   unsigned char toHandled[DOLT_STATUS_RENAME_CAP] = {0};
   int useRename = (nFrom <= DOLT_STATUS_RENAME_CAP && nTo <= DOLT_STATUS_RENAME_CAP);
 
   memset(&fromIdx, 0, sizeof(fromIdx));
   memset(&toIdx, 0, sizeof(toIdx));
-  memset(&sv, 0, sizeof(sv));
-  rc = statusLoadSchemaViews(db, pFromCat, pToCat, &sv);
+  memset(&fromView, 0, sizeof(fromView));
+  memset(&toView, 0, sizeof(toView));
+  rc = doltliteCatalogViewLoadPair(db, pFromCat, pToCat,
+                                   DOLTLITE_CATVIEW_SCHEMA | DOLTLITE_CATVIEW_VTAB,
+                                   &fromView, &toView);
   if( rc!=SQLITE_OK ) goto compare_done;
 
   rc = statusCatalogIndexInit(&fromIdx, aFrom, nFrom);
@@ -1096,30 +1107,10 @@ static int compareCatalogs(
   if( rc!=SQLITE_OK ) goto compare_done;
 
   if( useRename ){
-    for(i=0; i<nFrom; i++){
-      struct TableEntry *pTo;
-      if( aFrom[i].iTable<=1 || fromHandled[i] ) continue;
-      if( doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab, aFrom[i].zName) ){
-        continue;
-      }
-      if( aFrom[i].iIdent==0 ) continue;
-      pTo = statusCatalogFindNumber(&toIdx, aFrom[i].iIdent);
-      if( !pTo ) continue;
-      j = (int)(pTo - aTo);
-      if( j<0 || j>=nTo || toHandled[j] || pTo->iTable<=1 ) continue;
-      if( doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab, pTo->zName) ){
-        continue;
-      }
-      if( isRenamePair(&fromIdx, &toIdx, &aFrom[i], pTo) ){
-        char *zCompound = sqlite3_mprintf("%s -> %s", aFrom[i].zName, pTo->zName);
-        if( !zCompound ){ rc = SQLITE_NOMEM; goto compare_done; }
-        rc = addRow(pCur, zCompound, staged, "renamed");
-        sqlite3_free(zCompound);
-        if( rc!=SQLITE_OK ) goto compare_done;
-        fromHandled[i] = 1;
-        toHandled[j] = 1;
-      }
-    }
+    rc = statusEmitRenames(pCur, db, aFrom, nFrom, aTo, nTo,
+                           &fromIdx, &toIdx, &fromView, &toView,
+                           staged, fromHandled, toHandled);
+    if( rc!=SQLITE_OK ) goto compare_done;
   }
 
   rc = statusCompareDoltSchemas(pCur, db, aFrom, nFrom, aTo, nTo,
@@ -1135,11 +1126,11 @@ static int compareCatalogs(
     rc = statusTableName(db, &aTo[i], &zName);
     if( rc==SQLITE_NOTFOUND ) continue;
     if( rc!=SQLITE_OK ) goto compare_done;
-    if( doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab, zName) ){
+    if( doltliteFindShadowOwner(db, toView.aVtab, toView.nVtab, zName) ){
       sqlite3_free(zName);
       continue;
     }
-    if( pFrom && doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab,
+    if( pFrom && doltliteFindShadowOwner(db, fromView.aVtab, fromView.nVtab,
                                          pFrom->zName ? pFrom->zName : zName) ){
       pFrom = 0;
     }
@@ -1158,14 +1149,14 @@ static int compareCatalogs(
     if(aFrom[i].iTable<=1) continue;
     if( useRename && fromHandled[i] ) continue;
     pTo = statusCatalogFindEntry(&toIdx, &aFrom[i]);
-    if( pTo && doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab, pTo->zName) ){
+    if( pTo && doltliteFindShadowOwner(db, toView.aVtab, toView.nVtab, pTo->zName) ){
       pTo = 0;
     }
     if( !pTo ){
       rc = statusTableName(db, &aFrom[i], &zName);
       if( rc==SQLITE_NOTFOUND ) continue;
       if( rc!=SQLITE_OK ) goto compare_done;
-      if( doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab, zName) ){
+      if( doltliteFindShadowOwner(db, fromView.aVtab, fromView.nVtab, zName) ){
         sqlite3_free(zName);
         continue;
       }
@@ -1179,19 +1170,14 @@ static int compareCatalogs(
     }
   }
   rc = statusCompareVtabs(pCur, db, aFrom, nFrom, aTo, nTo,
-                          sv.aFromVtab, sv.nFromVtab, sv.aToVtab, sv.nToVtab,
-                          staged, 0);
+                          &fromView, &toView, staged, 0);
   if( rc!=SQLITE_OK ) goto compare_done;
-  rc = statusCompareIndexSchemaObjects(pCur, db,
-                                       sv.aFromSchema, sv.nFromSchema,
-                                       sv.aToSchema, sv.nToSchema,
-                                       sv.aFromVtab, sv.nFromVtab,
-                                       sv.aToVtab, sv.nToVtab,
-                                       aFrom, nFrom, aTo, nTo,
-                                       staged, 0);
+  rc = statusCompareIndexSchemaObjects(pCur, db, &fromView, &toView,
+                                       aFrom, nFrom, aTo, nTo, staged, 0);
 
 compare_done:
-  statusFreeSchemaViews(&sv);
+  doltliteCatalogViewClear(&fromView);
+  doltliteCatalogViewClear(&toView);
   statusCatalogIndexFree(&fromIdx);
   statusCatalogIndexFree(&toIdx);
   return rc;
@@ -1215,7 +1201,7 @@ static int compareCatalogsFiltered(
 ){
   struct TableEntry *pFrom;
   struct TableEntry *pTo;
-  StatusSchemaViews sv;
+  DoltliteCatalogView fromView, toView;
   int rc;
   int useRename = (nFrom <= DOLT_STATUS_RENAME_CAP && nTo <= DOLT_STATUS_RENAME_CAP);
 
@@ -1239,12 +1225,12 @@ static int compareCatalogsFiltered(
 
   if( statusHasUnnamedUserTable(aFrom, nFrom)
    || statusHasUnnamedUserTable(aTo, nTo) ){
-    int nStart = pCur->nRows;
+    int nStart = pCur->row.nRows;
     rc = compareCatalogs(pCur, db, pFromCat, pToCat,
                          aFrom, nFrom, aTo, nTo, staged);
     if( rc==SQLITE_OK ){
       int i, j = nStart;
-      for(i=nStart; i<pCur->nRows; i++){
+      for(i=nStart; i<pCur->row.nRows; i++){
         if( pCur->aRows[i].zName
          && strcmp(pCur->aRows[i].zName, zFilter)==0 ){
           if( j!=i ) pCur->aRows[j] = pCur->aRows[i];
@@ -1253,13 +1239,16 @@ static int compareCatalogsFiltered(
           sqlite3_free(pCur->aRows[i].zName);
         }
       }
-      pCur->nRows = j;
+      pCur->row.nRows = j;
     }
     return rc;
   }
 
-  memset(&sv, 0, sizeof(sv));
-  rc = statusLoadSchemaViews(db, pFromCat, pToCat, &sv);
+  memset(&fromView, 0, sizeof(fromView));
+  memset(&toView, 0, sizeof(toView));
+  rc = doltliteCatalogViewLoadPair(db, pFromCat, pToCat,
+                                   DOLTLITE_CATVIEW_SCHEMA | DOLTLITE_CATVIEW_VTAB,
+                                   &fromView, &toView);
   if( rc!=SQLITE_OK ) goto filtered_done;
 
   if( useRename && strstr(zFilter, " -> ")!=0 ){
@@ -1267,15 +1256,15 @@ static int compareCatalogsFiltered(
     for(i=0; i<nFrom; i++){
       size_t nOld;
       if( aFrom[i].iTable<=1 || !aFrom[i].zName ) continue;
-      if( doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab, aFrom[i].zName) ){
+      if( doltliteFindShadowOwner(db, fromView.aVtab, fromView.nVtab,
+                                  aFrom[i].zName) ){
         continue;
       }
       nOld = strlen(aFrom[i].zName);
       if( strncmp(zFilter, aFrom[i].zName, nOld)==0
        && strncmp(zFilter + nOld, " -> ", 4)==0 ){
-        pTo = doltliteFindTableByName(aTo, nTo, zFilter + nOld + 4);
-        if( pTo && pTo->iTable>1
-         && !doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab, pTo->zName) ){
+        pTo = statusFindNonShadowTable(db, aTo, nTo, &toView, zFilter + nOld + 4);
+        if( pTo ){
           struct TableEntry *pMate = 0;
           rc = doltliteCatalogRenamePartner(
               db, STATUS_BASE(pCur, aFrom, nFrom),
@@ -1290,83 +1279,40 @@ static int compareCatalogsFiltered(
     }
   }
 
-  pTo = doltliteFindTableByName(aTo, nTo, zFilter);
-  if( pTo && pTo->iTable>1
-   && doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab, zFilter) ){
-    pTo = 0;
-  }
-  if( pTo && pTo->iTable>1 ){
+  pTo = statusFindNonShadowTable(db, aTo, nTo, &toView, zFilter);
+  pFrom = statusFindNonShadowTable(db, aFrom, nFrom, &fromView, zFilter);
+  if( pTo || pFrom ){
     int isRename = 0;
-    pFrom = pTo->zName ? doltliteFindTableByName(aFrom, nFrom, pTo->zName)
-                       : doltliteFindTableByNumber(aFrom, nFrom, pTo->iTable);
-    if( pFrom && doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab,
-                                         pFrom->zName ? pFrom->zName : zFilter) ){
-      pFrom = 0;
-    }
-    if( useRename && !pFrom && pTo->zName ){
+    if( useRename && (!pFrom || !pTo) ){
+      struct TableEntry *pKnown = pFrom ? pFrom : pTo;
       struct TableEntry *pMate = 0;
       rc = doltliteCatalogRenamePartner(
           db, STATUS_BASE(pCur, aFrom, nFrom),
-          aFrom, nFrom, aTo, nTo, pTo, 0, &pMate);
+          aFrom, nFrom, aTo, nTo, pKnown, pFrom!=0, &pMate);
       if( rc!=SQLITE_OK ) goto filtered_done;
-      if( pMate ) isRename = 1;
+      isRename = pMate!=0;
     }
     if( !isRename ){
-      rc = statusClassifyTableEntry(pCur, db, zFilter, pFrom, pTo,
-                                    aFrom, nFrom, staged);
+      rc = pTo
+        ? statusClassifyTableEntry(pCur, db, zFilter, pFrom, pTo,
+                                   aFrom, nFrom, staged)
+        : addRow(pCur, zFilter, staged, "deleted");
       if( rc!=SQLITE_OK ) goto filtered_done;
-    }
-  }
-
-  pFrom = doltliteFindTableByName(aFrom, nFrom, zFilter);
-  if( pFrom && pFrom->iTable>1
-   && doltliteFindShadowOwner(db, sv.aFromVtab, sv.nFromVtab, zFilter) ){
-    pFrom = 0;
-  }
-  if( pFrom && pFrom->iTable>1 ){
-    int isRename = 0;
-    pTo = pFrom->zName ? doltliteFindTableByName(aTo, nTo, pFrom->zName)
-                       : doltliteFindTableByNumber(aTo, nTo, pFrom->iTable);
-    if( pTo && doltliteFindShadowOwner(db, sv.aToVtab, sv.nToVtab,
-                                       pTo->zName ? pTo->zName : zFilter) ){
-      pTo = 0;
-    }
-    if( !pTo ){
-      if( useRename && pFrom->zName ){
-        struct TableEntry *pMate = 0;
-        rc = doltliteCatalogRenamePartner(
-            db, STATUS_BASE(pCur, aFrom, nFrom),
-            aFrom, nFrom, aTo, nTo, pFrom, 1, &pMate);
-        if( rc!=SQLITE_OK ) goto filtered_done;
-        if( pMate ) isRename = 1;
-      }
-      if( !isRename ){
-        rc = addRow(pCur, zFilter, staged, "deleted");
-        if( rc!=SQLITE_OK ) goto filtered_done;
-      }
     }
   }
   rc = statusCompareVtabs(pCur, db, aFrom, nFrom, aTo, nTo,
-                          sv.aFromVtab, sv.nFromVtab, sv.aToVtab, sv.nToVtab,
-                          staged, zFilter);
+                          &fromView, &toView, staged, zFilter);
   if( rc!=SQLITE_OK ) goto filtered_done;
-  rc = statusCompareIndexSchemaObjects(pCur, db,
-                                       sv.aFromSchema, sv.nFromSchema,
-                                       sv.aToSchema, sv.nToSchema,
-                                       sv.aFromVtab, sv.nFromVtab,
-                                       sv.aToVtab, sv.nToVtab,
+  rc = statusCompareIndexSchemaObjects(pCur, db, &fromView, &toView,
                                        aFrom, nFrom, aTo, nTo,
                                        staged, zFilter);
 
 filtered_done:
-  statusFreeSchemaViews(&sv);
+  doltliteCatalogViewClear(&fromView);
+  doltliteCatalogViewClear(&toView);
   return rc;
 }
 
-static int statusOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(DoltliteStatusCursor));
-}
 static int statusClose(sqlite3_vtab_cursor *pCursor){
   DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
   statusFreeRows(pCur);
@@ -1400,7 +1346,7 @@ static int statusFilter(sqlite3_vtab_cursor *pCursor,
   (void)idxStr;
 
   statusFreeRows(pCur);
-  pCur->iRow = 0;
+  pCur->row.iRow = 0;
   memset(&headCatHash, 0, sizeof(headCatHash));
   memset(&stagedCatHash, 0, sizeof(stagedCatHash));
   memset(&workingCatHash, 0, sizeof(workingCatHash));
@@ -1499,7 +1445,7 @@ static int statusFilter(sqlite3_vtab_cursor *pCursor,
 status_done:
   pCur->aCommitBase = 0;
   pCur->nCommitBase = 0;
-  if( rc==SQLITE_OK && (iStagedOnly!=1 || pCur->nRows>0) ){
+  if( rc==SQLITE_OK && (iStagedOnly!=1 || pCur->row.nRows>0) ){
     StatusConflictCtx ctx;
     ctx.pCur = pCur;
     ctx.zFilter = zTableFilter;
@@ -1510,7 +1456,7 @@ status_done:
     }
     if( rc==SQLITE_OK && iStagedOnly==1 ){
       int i, j = 0;
-      for(i=0; i<pCur->nRows; i++){
+      for(i=0; i<pCur->row.nRows; i++){
         if( pCur->aRows[i].staged==1 ){
           if( j!=i ) pCur->aRows[j] = pCur->aRows[i];
           j++;
@@ -1518,7 +1464,7 @@ status_done:
           sqlite3_free(pCur->aRows[i].zName);
         }
       }
-      pCur->nRows = j;
+      pCur->row.nRows = j;
     }
   }
   if( headLoaded ) doltliteFreeCatalog(aHead, nHead);
@@ -1528,19 +1474,11 @@ status_done:
   return rc;
 }
 
-static int statusNext(sqlite3_vtab_cursor *pCursor){
-  ((DoltliteStatusCursor*)pCursor)->iRow++;
-  return SQLITE_OK;
-}
-static int statusEof(sqlite3_vtab_cursor *pCursor){
-  DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
-  return pCur->iRow >= pCur->nRows;
-}
 static int statusColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int iCol){
   DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
   StatusRow *pRow;
-  if( pCur->iRow >= pCur->nRows ) return SQLITE_OK;
-  pRow = &pCur->aRows[pCur->iRow];
+  if( pCur->row.iRow >= pCur->row.nRows ) return SQLITE_OK;
+  pRow = &pCur->aRows[pCur->row.iRow];
   switch( iCol ){
     case 0:
       sqlite3_result_text(ctx, pRow->zName, -1, SQLITE_TRANSIENT);
@@ -1556,7 +1494,7 @@ static int statusColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int 
 }
 static int statusRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
   DoltliteStatusCursor *pCur = (DoltliteStatusCursor*)pCursor;
-  StatusRow *r = &pCur->aRows[pCur->iRow];
+  StatusRow *r = &pCur->aRows[pCur->row.iRow];
   u64 h = doltliteFnv1aStr(DOLTLITE_FNV1A_OFFSET, r->zName);
   h = doltliteFnv1aSep(h);
   h = doltliteFnv1aI64(h, r->staged);
@@ -1610,15 +1548,15 @@ static int statusBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 }
 
 static sqlite3_module doltliteStatusModule = {
-  0,0,doltliteVtabConnectSchema,statusBestIndex,doltliteVtabDisconnect,0,
-  statusOpen,statusClose,statusFilter,statusNext,statusEof,
-  statusColumn,statusRowid,
+  0,0,doltliteVtabConnectSpec,statusBestIndex,doltliteVtabDisconnect,0,
+  doltliteVtabOpenSpec,statusClose,statusFilter,doltliteRowCursorNext,
+  doltliteRowCursorEof,statusColumn,statusRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
 int doltliteStatusRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db,"dolt_status",&doltliteStatusModule,
-                                      (void*)statusSchema);
+                                      (void*)&statusSpec);
 }
 
 #endif

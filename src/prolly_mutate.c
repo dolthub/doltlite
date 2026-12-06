@@ -687,9 +687,40 @@ static int finishSingleLeafNoRechunk(
   return rc;
 }
 
+static int compareEditToCursorKey(
+  const ProllyMutator *pMut,
+  const ProllyMutMapEntry *pEdit,
+  ProllyCursor *pCur
+){
+  if( pMut->flags & PROLLY_NODE_INTKEY ){
+    i64 a = prollyMutMapEntryIntKey(pEdit);
+    i64 b = prollyCursorIntKey(pCur);
+    return a<b ? -1 : (a>b ? 1 : 0);
+  }else{
+    const u8 *pCurKey;
+    int nCurKey;
+    prollyCursorKey(pCur, &pCurKey, &nCurKey);
+    return prollyKeyCmp(pEdit->pKey, pEdit->nKey, pCurKey, nCurKey);
+  }
+}
+
+static int writeAndFreeBuilderNode(
+  ProllyMutator *pMut,
+  ProllyNodeBuilder *pB,
+  int rc,
+  ProllyHash *pOut
+){
+  if( rc==SQLITE_OK ){
+    rc = writeBuilderNode(pMut->pStore, pMut->pCache, pB, pOut);
+  }
+  prollyNodeBuilderFree(pB);
+  return rc;
+}
+
 static int tryInsertOrReplaceSingleNoRechunk(ProllyMutator *pMut){
   ProllyMutMapEntry *pEdit;
   ProllyCursor cur;
+  ProllyNodeBuilder b;
   int rc;
   int res = 0;
   int level;
@@ -704,7 +735,6 @@ static int tryInsertOrReplaceSingleNoRechunk(ProllyMutator *pMut){
     const u8 *pOldVal;
     u8 *pData;
     int nOldVal;
-    ProllyNodeBuilder b;
     int sameSize;
     int i;
 
@@ -729,39 +759,24 @@ static int tryInsertOrReplaceSingleNoRechunk(ProllyMutator *pMut){
       return rc;
     }
     prollyNodeBuilderInit(&b, 0, pMut->flags);
-    for(i=0; i<(int)pLeaf->nItems; i++){
+    for(i=0; rc==SQLITE_OK && i<(int)pLeaf->nItems; i++){
       if( i==idx ){
         rc = prollyNodeBuilderAdd(&b, pEdit->pKey, pEdit->nKey,
                                   pEdit->pVal, pEdit->nVal);
       }else{
         rc = appendNodeEntryToBuilder(&b, pLeaf, i, 0);
       }
-      if( rc!=SQLITE_OK ){
-        prollyNodeBuilderFree(&b);
-        prollyCursorClose(&cur);
-        return rc;
-      }
     }
+    if( rc!=SQLITE_OK ) goto fail_builder;
     return finishSingleLeafNoRechunk(pMut, &cur, &b, !sameSize, 0);
   }else{
     ProllyNode *pLeaf;
-    ProllyNodeBuilder b;
     int idx;
     int i;
 
-    if( pMut->flags & PROLLY_NODE_INTKEY ){
-      if( prollyMutMapEntryIntKey(pEdit)>=prollyCursorIntKey(&cur) ){
-        prollyCursorClose(&cur);
-        return SQLITE_NOTFOUND;
-      }
-    }else{
-      const u8 *pCurKey;
-      int nCurKey;
-      prollyCursorKey(&cur, &pCurKey, &nCurKey);
-      if( prollyKeyCmp(pEdit->pKey, pEdit->nKey, pCurKey, nCurKey)>=0 ){
-        prollyCursorClose(&cur);
-        return SQLITE_NOTFOUND;
-      }
+    if( compareEditToCursorKey(pMut, pEdit, &cur)>=0 ){
+      prollyCursorClose(&cur);
+      return SQLITE_NOTFOUND;
     }
 
     pLeaf = &cur.aLevel[level].pEntry->node;
@@ -772,25 +787,23 @@ static int tryInsertOrReplaceSingleNoRechunk(ProllyMutator *pMut){
     }
 
     prollyNodeBuilderInit(&b, 0, pMut->flags);
-    for(i=0; i<(int)pLeaf->nItems; i++){
+    for(i=0; rc==SQLITE_OK && i<(int)pLeaf->nItems; i++){
       if( i==idx ){
         rc = prollyNodeBuilderAdd(&b, pEdit->pKey, pEdit->nKey,
                                   pEdit->pVal, pEdit->nVal);
-        if( rc!=SQLITE_OK ){
-          prollyNodeBuilderFree(&b);
-          prollyCursorClose(&cur);
-          return rc;
-        }
       }
-      rc = appendNodeEntryToBuilder(&b, pLeaf, i, 0);
-      if( rc!=SQLITE_OK ){
-        prollyNodeBuilderFree(&b);
-        prollyCursorClose(&cur);
-        return rc;
+      if( rc==SQLITE_OK ){
+        rc = appendNodeEntryToBuilder(&b, pLeaf, i, 0);
       }
     }
+    if( rc!=SQLITE_OK ) goto fail_builder;
     return finishSingleLeafNoRechunk(pMut, &cur, &b, 1, 1);
   }
+
+fail_builder:
+  prollyNodeBuilderFree(&b);
+  prollyCursorClose(&cur);
+  return rc;
 }
 
 static int tryDeleteSingleNoRechunk(ProllyMutator *pMut){
@@ -818,14 +831,14 @@ static int tryDeleteSingleNoRechunk(ProllyMutator *pMut){
   }
 
   prollyNodeBuilderInit(&b, 0, pMut->flags);
-  for(i=0; i<(int)pLeaf->nItems; i++){
+  for(i=0; rc==SQLITE_OK && i<(int)pLeaf->nItems; i++){
     if( i==idx ) continue;
     rc = appendNodeEntryToBuilder(&b, pLeaf, i, 0);
-    if( rc!=SQLITE_OK ){
-      prollyNodeBuilderFree(&b);
-      prollyCursorClose(&cur);
-      return rc;
-    }
+  }
+  if( rc!=SQLITE_OK ){
+    prollyNodeBuilderFree(&b);
+    prollyCursorClose(&cur);
+    return rc;
   }
   return finishSingleLeafNoRechunk(pMut, &cur, &b, 1, -1);
 }
@@ -844,19 +857,9 @@ static int tryAppendSingleNoSplit(ProllyMutator *pMut){
 
   pNewKey = pEdit->pKey;
   nNewKey = pEdit->nKey;
-  if( pMut->flags & PROLLY_NODE_INTKEY ){
-    if( prollyMutMapEntryIntKey(pEdit) <= prollyCursorIntKey(&cur) ){
-      prollyCursorClose(&cur);
-      return SQLITE_NOTFOUND;
-    }
-  }else{
-    const u8 *pLastKey;
-    int nLastKey;
-    prollyCursorKey(&cur, &pLastKey, &nLastKey);
-    if( prollyKeyCmp(pNewKey, nNewKey, pLastKey, nLastKey)<=0 ){
-      prollyCursorClose(&cur);
-      return SQLITE_NOTFOUND;
-    }
+  if( compareEditToCursorKey(pMut, pEdit, &cur)<=0 ){
+    rc = SQLITE_NOTFOUND;
+    goto out;
   }
 
   level = cur.iLevel;
@@ -870,8 +873,8 @@ static int tryAppendSingleNoSplit(ProllyMutator *pMut){
       int j;
       for(j=0; j<level; j++){
         if( nodeEndsAtChunkBoundary(&cur.aLevel[j].pEntry->node) ){
-          prollyCursorClose(&cur);
-          return SQLITE_NOTFOUND;
+          rc = SQLITE_NOTFOUND;
+          goto out;
         }
       }
       {
@@ -879,14 +882,8 @@ static int tryAppendSingleNoSplit(ProllyMutator *pMut){
         prollyNodeBuilderInit(&b, 0, pMut->flags);
         rc = prollyNodeBuilderAdd(&b, pNewKey, nNewKey,
                                   pEdit->pVal, pEdit->nVal);
-        if( rc==SQLITE_OK ){
-          rc = writeBuilderNode(pMut->pStore, pMut->pCache, &b, &childHash);
-        }
-        prollyNodeBuilderFree(&b);
-        if( rc!=SQLITE_OK ){
-          prollyCursorClose(&cur);
-          return rc;
-        }
+        rc = writeAndFreeBuilderNode(pMut, &b, rc, &childHash);
+        if( rc!=SQLITE_OK ) goto out;
       }
       if( level==0 ){
         ProllyNode *pLeaf = &cur.aLevel[level].pEntry->node;
@@ -901,85 +898,57 @@ static int tryAppendSingleNoSplit(ProllyMutator *pMut){
           rc = prollyNodeBuilderAddWithCount(&b, pNewKey, nNewKey,
               childHash.data, PROLLY_HASH_SIZE, 1);
         }
-        if( rc!=SQLITE_OK ){
-          prollyNodeBuilderFree(&b);
-          prollyCursorClose(&cur);
-          return rc;
+        rc = writeAndFreeBuilderNode(pMut, &b, rc, &childHash);
+        if( rc==SQLITE_OK ){
+          pMut->newRoot = childHash;
         }
-        rc = writeBuilderNode(pMut->pStore, pMut->pCache, &b, &childHash);
-        prollyNodeBuilderFree(&b);
-        if( rc!=SQLITE_OK ){
-          prollyCursorClose(&cur);
-          return rc;
-        }
-        pMut->newRoot = childHash;
-        prollyCursorClose(&cur);
-        return SQLITE_OK;
+        goto out;
       }else{
         ProllyNode *pParent = &cur.aLevel[level - 1].pEntry->node;
         ProllyNodeBuilder b;
         ProllyHash parentHash;
         int i;
         if( appendWouldSplitNode(pParent, pNewKey, nNewKey, PROLLY_HASH_SIZE) ){
-          prollyCursorClose(&cur);
-          return SQLITE_NOTFOUND;
+          rc = SQLITE_NOTFOUND;
+          goto out;
         }
         prollyNodeBuilderInit(&b, (u8)pParent->level, pMut->flags);
-        for(i=0; i<(int)pParent->nItems; i++){
+        for(i=0; rc==SQLITE_OK && i<(int)pParent->nItems; i++){
           u64 cnt = 0;
           rc = parentChildSubtreeCount(pMut->pStore, pMut->pCache,
                                        pParent, i, &cnt);
           if( rc==SQLITE_OK ){
             rc = appendNodeEntryToBuilder(&b, pParent, i, cnt);
           }
-          if( rc!=SQLITE_OK ){
-            prollyNodeBuilderFree(&b);
-            prollyCursorClose(&cur);
-            return rc;
-          }
         }
-        rc = prollyNodeBuilderAddWithCount(&b, pNewKey, nNewKey,
-                                           childHash.data, PROLLY_HASH_SIZE, 1);
         if( rc==SQLITE_OK ){
-          rc = writeBuilderNode(pMut->pStore, pMut->pCache, &b, &parentHash);
+          rc = prollyNodeBuilderAddWithCount(&b, pNewKey, nNewKey,
+                                             childHash.data, PROLLY_HASH_SIZE, 1);
         }
-        prollyNodeBuilderFree(&b);
-        if( rc!=SQLITE_OK ){
-          prollyCursorClose(&cur);
-          return rc;
-        }
+        rc = writeAndFreeBuilderNode(pMut, &b, rc, &parentHash);
+        if( rc!=SQLITE_OK ) goto out;
         childHash = parentHash;
         level--;
       }
     }else{
+      ProllyNode *pLeaf;
+      ProllyNodeBuilder b;
+      int i;
       if( leafWouldSplit ){
-        prollyCursorClose(&cur);
-        return SQLITE_NOTFOUND;
+        rc = SQLITE_NOTFOUND;
+        goto out;
       }
-      {
-        ProllyNode *pLeaf = &cur.aLevel[level].pEntry->node;
-        ProllyNodeBuilder b;
-        int i;
-        prollyNodeBuilderInit(&b, 0, pMut->flags);
-        for(i=0; i<(int)pLeaf->nItems; i++){
-          rc = appendNodeEntryToBuilder(&b, pLeaf, i, 0);
-          if( rc!=SQLITE_OK ){
-            prollyNodeBuilderFree(&b);
-            prollyCursorClose(&cur);
-            return rc;
-          }
-        }
+      pLeaf = &cur.aLevel[level].pEntry->node;
+      prollyNodeBuilderInit(&b, 0, pMut->flags);
+      for(i=0; rc==SQLITE_OK && i<(int)pLeaf->nItems; i++){
+        rc = appendNodeEntryToBuilder(&b, pLeaf, i, 0);
+      }
+      if( rc==SQLITE_OK ){
         rc = prollyNodeBuilderAdd(&b, pNewKey, nNewKey,
                                   pEdit->pVal, pEdit->nVal);
-        if( rc==SQLITE_OK ){
-          rc = writeBuilderNode(pMut->pStore, pMut->pCache, &b, &childHash);
-        }
-        prollyNodeBuilderFree(&b);
-        if( rc!=SQLITE_OK ){
-          prollyCursorClose(&cur);
-          return rc;
-        }
       }
+      rc = writeAndFreeBuilderNode(pMut, &b, rc, &childHash);
+      if( rc!=SQLITE_OK ) goto out;
     }
   }
 
@@ -987,6 +956,7 @@ static int tryAppendSingleNoSplit(ProllyMutator *pMut){
   if( rc==SQLITE_OK ){
     pMut->newRoot = childHash;
   }
+out:
   prollyCursorClose(&cur);
   return rc;
 }

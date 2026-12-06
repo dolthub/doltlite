@@ -22,11 +22,9 @@ struct SchemaDiffRow {
 
 typedef struct SdCursor SdCursor;
 struct SdCursor {
-  sqlite3_vtab_cursor base;
+  DoltliteRowCursor row;
   SchemaDiffRow *aRows;
-  int nRows;
   int nAlloc;
-  int iRow;
 };
 
 static int sdIsSqliteAutoindex(const SchemaEntry *p){
@@ -40,7 +38,7 @@ static int schemaEntryIsTrigger(const char *zType){
 
 static void freeSchemaDiffRows(SdCursor *c){
   int i;
-  for(i=0; i<c->nRows; i++){
+  for(i=0; i<c->row.nRows; i++){
     sqlite3_free(c->aRows[i].zFromName);
     sqlite3_free(c->aRows[i].zToName);
     sqlite3_free(c->aRows[i].zFromSql);
@@ -48,7 +46,7 @@ static void freeSchemaDiffRows(SdCursor *c){
   }
   sqlite3_free(c->aRows);
   c->aRows = 0;
-  c->nRows = 0;
+  c->row.nRows = 0;
   c->nAlloc = 0;
 }
 
@@ -84,9 +82,9 @@ static int appendSchemaDiffRow(
   const char *zToSql
 ){
   SchemaDiffRow *r;
-  int rc = DOLTLITE_GROW_ARRAY(&pCur->aRows, &pCur->nAlloc, pCur->nRows+1, 16);
+  int rc = DOLTLITE_GROW_ARRAY(&pCur->aRows, &pCur->nAlloc, pCur->row.nRows+1, 16);
   if( rc!=SQLITE_OK ) return rc;
-  r = &pCur->aRows[pCur->nRows];
+  r = &pCur->aRows[pCur->row.nRows];
   memset(r, 0, sizeof(*r));
   r->zFromName = sqlite3_mprintf("%s", zFromName ? zFromName : "");
   r->zToName   = sqlite3_mprintf("%s", zToName   ? zToName   : "");
@@ -100,7 +98,7 @@ static int appendSchemaDiffRow(
     memset(r, 0, sizeof(*r));
     return SQLITE_NOMEM;
   }
-  pCur->nRows++;
+  pCur->row.nRows++;
   return SQLITE_OK;
 }
 
@@ -528,7 +526,7 @@ static int computeSchemaDiff(
   struct TableEntry *aFromTables, int nFromTables,
   struct TableEntry *aToTables, int nToTables
 ){
-  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->base.pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->row.base.pVtab)->db;
   int i;
   u8 *fromConsumed = 0, *toConsumed = 0;
   SdSchemaIndex fromSchemaIdx, toSchemaIdx;
@@ -680,7 +678,7 @@ static int sdAppendRenameDirection(
   int bKnownIsFrom,
   int *pRenamed
 ){
-  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->base.pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->row.base.pVtab)->db;
   struct TableEntry *aKnown = bKnownIsFrom ? aFromTables : aToTables;
   int nKnown = bKnownIsFrom ? nFromTables : nToTables;
   SchemaEntry *aKnownSchema = bKnownIsFrom ? aFrom : aTo;
@@ -775,7 +773,7 @@ static int computeSchemaDiffFiltered(
   struct TableEntry *aToTables, int nToTables,
   const char *zFilter
 ){
-  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->base.pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCur->row.base.pVtab)->db;
   SchemaEntry *pFrom;
   SchemaEntry *pTo;
   SchemaEntry *pTrigFrom;
@@ -980,7 +978,7 @@ static int sdLoadFilteredSchemas(
                                     paFrom, pnFrom, paTo, pnTo);
 }
 
-static const char *sdSchema =
+static const DoltliteSimpleVtabSpec sdSpec = {
   "CREATE TABLE x("
   "  from_table_name TEXT,"
   "  to_table_name TEXT,"
@@ -989,16 +987,13 @@ static const char *sdSchema =
   "  from_ref TEXT HIDDEN,"
   "  to_ref TEXT HIDDEN,"
   "  table_name TEXT HIDDEN"
-  ")";
+  ")",
+  sizeof(SdCursor)
+};
 
 static int sdBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   (void)pVtab;
   return doltliteBestIndexRefs(pInfo, 4, 5, 6);
-}
-
-static int sdOpen(sqlite3_vtab *v, sqlite3_vtab_cursor **pp){
-  (void)v;
-  return doltliteVtabOpenCursor(pp, sizeof(SdCursor));
 }
 
 static int sdClose(sqlite3_vtab_cursor *cur){
@@ -1019,16 +1014,12 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   const char *zTableFilter = 0;
   DoltliteRefRangeOpts opts;
   DoltliteRefRange range;
-  ProllyHash fromCatHash, toCatHash;
-  SchemaEntry *aFrom = 0, *aTo = 0;
-  int nFrom = 0, nTo = 0;
-  struct TableEntry *aFromTables = 0, *aToTables = 0;
-  int nFromTables = 0, nToTables = 0;
+  DoltliteCatalogView fromView, toView;
   int rc;
   (void)idxStr;
 
   freeSchemaDiffRows(c);
-  c->iRow = 0;
+  c->row.iRow = 0;
   sqlite3_free(v->base.zErrMsg);
   v->base.zErrMsg = 0;
 
@@ -1043,50 +1034,46 @@ static int sdFilter(sqlite3_vtab_cursor *cur,
   opts.flags = DOLTLITE_RANGE_F_TABLE_ARG | DOLTLITE_RANGE_F_MAP_CS_ERR;
   rc = doltliteResolveRefRange(db, &v->base, idxNum, argc, argv, &opts, &range);
   if( rc!=SQLITE_OK ) return rc;
-  fromCatHash = range.from.catHash;
-  toCatHash = range.to.catHash;
   zTableFilter = range.zTableFilter;
 
-  rc = doltliteLoadCatalog(db, &fromCatHash, &aFromTables, &nFromTables, 0);
-  if( rc!=SQLITE_OK ) goto sd_filter_done;
-  rc = doltliteLoadCatalog(db, &toCatHash, &aToTables, &nToTables, 0);
-  if( rc!=SQLITE_OK ) goto sd_filter_done;
-
+  memset(&fromView, 0, sizeof(fromView));
+  memset(&toView, 0, sizeof(toView));
   if( zTableFilter && !strchr(zTableFilter, '_') ){
-    rc = sdLoadFilteredSchemas(db, cs, pCache, &fromCatHash, &toCatHash,
-                               aFromTables, nFromTables, aToTables, nToTables,
-                               zTableFilter, &aFrom, &nFrom, &aTo, &nTo);
-  }else{
-    rc = loadSchemaFromCatalog(db, cs, pCache, &fromCatHash, &aFrom, &nFrom);
+    rc = doltliteCatalogViewLoadPair(db, &range.from.catHash, &range.to.catHash,
+                                     DOLTLITE_CATVIEW_TABLES,
+                                     &fromView, &toView);
     if( rc==SQLITE_OK ){
-      rc = loadSchemaFromCatalog(db, cs, pCache, &toCatHash, &aTo, &nTo);
+      rc = sdLoadFilteredSchemas(db, cs, pCache,
+                                 &range.from.catHash, &range.to.catHash,
+                                 fromView.aCat, fromView.nCat,
+                                 toView.aCat, toView.nCat, zTableFilter,
+                                 &fromView.aSchema, &fromView.nSchema,
+                                 &toView.aSchema, &toView.nSchema);
     }
+  }else{
+    rc = doltliteCatalogViewLoadPair(db, &range.from.catHash, &range.to.catHash,
+                                     DOLTLITE_CATVIEW_TABLES | DOLTLITE_CATVIEW_SCHEMA,
+                                     &fromView, &toView);
   }
   if( rc!=SQLITE_OK ) goto sd_filter_done;
 
-  rc = computeSchemaDiffFiltered(c, aFrom, nFrom, aTo, nTo,
-                                 aFromTables, nFromTables,
-                                 aToTables, nToTables,
-                                 zTableFilter);
-  if( rc!=SQLITE_OK ) goto sd_filter_done;
+  rc = computeSchemaDiffFiltered(c, fromView.aSchema, fromView.nSchema,
+                                 toView.aSchema, toView.nSchema,
+                                 fromView.aCat, fromView.nCat,
+                                 toView.aCat, toView.nCat, zTableFilter);
 
 sd_filter_done:
   if( rc!=SQLITE_OK && !v->base.zErrMsg ){
     rc = doltliteVtabMapChunkSourceError(&v->base, db, rc, rc);
   }
-  freeSchemaEntries(aFrom, nFrom);
-  freeSchemaEntries(aTo, nTo);
-  doltliteFreeCatalog(aFromTables, nFromTables);
-  doltliteFreeCatalog(aToTables, nToTables);
+  doltliteCatalogViewClear(&fromView);
+  doltliteCatalogViewClear(&toView);
   return rc;
 }
 
-static int sdNext(sqlite3_vtab_cursor *cur){ ((SdCursor*)cur)->iRow++; return SQLITE_OK; }
-static int sdEof(sqlite3_vtab_cursor *cur){ return ((SdCursor*)cur)->iRow >= ((SdCursor*)cur)->nRows; }
-
 static int sdColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   SdCursor *c = (SdCursor*)cur;
-  SchemaDiffRow *r = &c->aRows[c->iRow];
+  SchemaDiffRow *r = &c->aRows[c->row.iRow];
 
   switch( col ){
     case 0: sqlite3_result_text(ctx, r->zFromName, -1, SQLITE_TRANSIENT); break;
@@ -1097,20 +1084,16 @@ static int sdColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   return SQLITE_OK;
 }
 
-static int sdRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
-  *r = ((SdCursor*)cur)->iRow; return SQLITE_OK;
-}
-
 static sqlite3_module schemaDiffModule = {
-  0, 0, doltliteVtabConnectSchema, sdBestIndex, doltliteVtabDisconnect, 0,
-  sdOpen, sdClose, sdFilter, sdNext, sdEof,
-  sdColumn, sdRowid,
+  0, 0, doltliteVtabConnectSpec, sdBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, sdClose, sdFilter, doltliteRowCursorNext,
+  doltliteRowCursorEof, sdColumn, doltliteRowCursorRowid0,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
 int doltliteSchemaDiffRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_schema_diff", &schemaDiffModule,
-                                      (void*)sdSchema);
+                                      (void*)&sdSpec);
 }
 
 #endif

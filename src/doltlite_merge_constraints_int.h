@@ -32,14 +32,22 @@ int loadMergePkInfo(sqlite3 *db, const char *zTable, MergePkInfo *pPk);
 int finishConstraintStmt(sqlite3_stmt *pStmt, int rc);
 void setConstraintError(sqlite3 *db, char **pzErrMsg, int rc);
 void doltliteMergeAppendJsonString(sqlite3_str *pJson, const char *z);
-int mergeConstraintStoredField(Table *pTab, int iColumn);
+
+#define MERGE_USER_TABLES_FROM \
+  " FROM main.sqlite_master WHERE type='table' " \
+  "AND substr(lower(name),1,7)!='sqlite_' " \
+  "AND substr(lower(name),1,5)!='dolt_'"
+
+int doltliteCollectChangedUserTables(
+  sqlite3 *db,
+  const ProllyHash *pAncCat,
+  char ***pazOut,
+  int *pnOut,
+  char ***pazDropped,
+  int *pnDropped
+);
 
 int catalogTableChanged(
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aCur, int nCur,
-  const char *zTable
-);
-int catalogTableSchemaMatches(
   struct TableEntry *aAnc, int nAnc,
   struct TableEntry *aCur, int nCur,
   const char *zTable
@@ -75,7 +83,6 @@ int walkMergeUserTables(
 u8 *buildRecordFromStmtCols(
   sqlite3_stmt *pStmt, int iStart, int nField, int *pnOut
 );
-int tableHasRowid(sqlite3 *db, const char *zTable, int *pHasRowid);
 int loadMergeRowidSql(sqlite3 *db, const char *zTable,
     char **pzSql, char **pzErrMsg);
 int fetchOrphanRow(
@@ -86,10 +93,6 @@ int fetchRowByPkFromTable(
   sqlite3 *db, const char *zTable,
   const u8 *pPkRec, int nPkRec, int nPkField,
   u8 **ppKey, int *pnKey, u8 **ppVal, int *pnVal
-);
-int doltliteDetectMergeColumnFlagViolations(
-  sqlite3 *db, const ProllyHash *pAncCatHash, char **pzErrMsg,
-  int *pnFound, const char **azTables, int nTables, int bStrict
 );
 typedef struct MergeChangedRows MergeChangedRows;
 struct MergeChangedRows {

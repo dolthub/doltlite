@@ -357,6 +357,289 @@ static int mutateBranchDelete(sqlite3 *db, ChunkStore *cs, void *pArg){
   return SQLITE_OK;
 }
 
+typedef struct BranchCmdState BranchCmdState;
+struct BranchCmdState {
+  sqlite3_context *ctx;
+  sqlite3 *db;
+  ChunkStore *cs;
+  int force;
+  int nPositional;
+  const char **aPositional;
+  const char *zTrackRemote;
+  const char *zTrackBranch;
+  int hadExplicitTxn;
+  int hadSavepoint;
+  int bHookApproved;
+};
+
+static int branchExecDelete(BranchCmdState *p){
+  BranchDeleteCtx m;
+  int bPrecheckFailed = 0;
+  int i, rc;
+  if( p->nPositional<1 ){
+    branchError(p->ctx, p->hadSavepoint, "branch name required");
+    return SQLITE_ERROR;
+  }
+  for(i=0; i<p->nPositional; i++){
+    if( branchNameEmpty(p->aPositional[i]) ){
+      branchError(p->ctx, p->hadSavepoint, "branch name required");
+      return SQLITE_ERROR;
+    }
+    if( strcmp(p->aPositional[i], doltliteGetSessionBranch(p->db))==0 ){
+      branchError(p->ctx, p->hadSavepoint, "cannot delete the current branch");
+      return SQLITE_ERROR;
+    }
+    if( branchHeldBySibling(p->ctx, p->hadSavepoint, p->aPositional[i]) ){
+      return SQLITE_ERROR;
+    }
+  }
+  memset(&m, 0, sizeof(m));
+  m.nName = p->nPositional;
+  m.azName = p->aPositional;
+  m.force = p->force;
+  rc = doltliteRunRefPrecheck(
+      p->ctx, p->hadExplicitTxn, &p->bHookApproved, &bPrecheckFailed,
+      mutateBranchDelete, &m, 0);
+  if( bPrecheckFailed ) return SQLITE_ERROR;
+  if( rc==SQLITE_OK ) rc = doltliteMutateRefs(p->db, mutateBranchDelete, &m);
+  if( rc==SQLITE_CONSTRAINT ){
+    if( doltliteSessionHasUnresolvedConflicts(p->db) ){
+      branchError(p->ctx, p->hadSavepoint,
+        "cannot update refs: unresolved merge conflicts");
+    }else if( m.isDefault ){
+      branchError(p->ctx, p->hadSavepoint,
+        "cannot delete the default branch; "
+        "call dolt_default_branch(<other>) first");
+    }else if( m.notMerged ){
+      branchError(p->ctx, p->hadSavepoint, "branch is not fully merged");
+    }else if( m.inUse ){
+      branchError(p->ctx, p->hadSavepoint, zBranchInUse);
+    }else if( m.isDirty ){
+      branchError(p->ctx, p->hadSavepoint,
+        "branch has uncommitted changes; use --force to delete it");
+    }else{
+      branchErrorCode(p->ctx, p->hadSavepoint, rc);
+    }
+    return SQLITE_ERROR;
+  }
+  if( m.notMerged ){
+    branchError(p->ctx, p->hadSavepoint, "branch is not fully merged");
+    return SQLITE_ERROR;
+  }
+  if( rc!=SQLITE_OK ){
+    branchNamedResultError(p->ctx, p->hadSavepoint, rc, "branch not found", 0);
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
+static int branchExecCopy(BranchCmdState *p){
+  BranchCopyCtx m;
+  int bPrecheckFailed = 0;
+  int rc;
+  if( p->nPositional>2 ){
+    branchError(p->ctx, p->hadSavepoint, "too many arguments");
+    return SQLITE_ERROR;
+  }
+  if( p->nPositional<2 ){
+    branchError(p->ctx, p->hadSavepoint, "copy requires source and destination");
+    return SQLITE_ERROR;
+  }
+  if( branchNameEmpty(p->aPositional[0]) || branchNameEmpty(p->aPositional[1]) ){
+    branchError(p->ctx, p->hadSavepoint, "branch name required");
+    return SQLITE_ERROR;
+  }
+  if( !doltliteUserRefNameIsValid(p->aPositional[1]) ){
+    branchError(p->ctx, p->hadSavepoint, "invalid branch name");
+    return SQLITE_ERROR;
+  }
+  if( p->force
+   && strcmp(p->aPositional[0], p->aPositional[1])!=0
+   && strcmp(p->aPositional[1], doltliteGetSessionBranch(p->db))==0 ){
+    branchError(p->ctx, p->hadSavepoint,
+      "cannot force-update the current branch");
+    return SQLITE_ERROR;
+  }
+  if( p->force && strcmp(p->aPositional[0], p->aPositional[1])!=0
+   && branchHeldBySibling(p->ctx, p->hadSavepoint, p->aPositional[1]) ){
+    return SQLITE_ERROR;
+  }
+  memset(&m, 0, sizeof(m));
+  m.zSrc = p->aPositional[0];
+  m.zDest = p->aPositional[1];
+  m.force = p->force;
+  rc = doltliteRunRefPrecheck(
+      p->ctx, p->hadExplicitTxn, &p->bHookApproved, &bPrecheckFailed,
+      mutateBranchCopy, &m, &m.dryRun);
+  if( bPrecheckFailed ) return SQLITE_ERROR;
+  if( rc==SQLITE_OK ) rc = doltliteMutateRefs(p->db, mutateBranchCopy, &m);
+  if( rc!=SQLITE_OK ){
+    branchNamedResultError(p->ctx, p->hadSavepoint, rc,
+      "source branch not found", "branch already exists");
+    return SQLITE_ERROR;
+  }
+  if( p->force && strcmp(p->aPositional[1], doltliteGetSessionBranch(p->db))==0 ){
+    doltliteInvalidateSessionWorkingState(p->db);
+    rc = doltliteReloadSessionWorkingState(p->db);
+    if( rc!=SQLITE_OK ){
+      branchErrorCode(p->ctx, p->hadSavepoint, rc);
+      return SQLITE_ERROR;
+    }
+  }
+  return SQLITE_OK;
+}
+
+static int branchExecMove(BranchCmdState *p){
+  BranchMoveCtx m;
+  int renamingCurrent;
+  int bPrecheckFailed = 0;
+  char *zPreparedBranch = 0;
+  int rc;
+  if( p->nPositional>2 ){
+    branchError(p->ctx, p->hadSavepoint, "too many arguments");
+    return SQLITE_ERROR;
+  }
+  if( p->nPositional<2 ){
+    branchError(p->ctx, p->hadSavepoint, "move requires source and destination");
+    return SQLITE_ERROR;
+  }
+  if( branchNameEmpty(p->aPositional[0]) || branchNameEmpty(p->aPositional[1]) ){
+    branchError(p->ctx, p->hadSavepoint, "branch name required");
+    return SQLITE_ERROR;
+  }
+  /* Checked before the destination-name rules. A missing self-move is
+  ** branch not found, including a name that would otherwise be invalid,
+  ** and an existing branch stays where it is. */
+  if( strcmp(p->aPositional[0], p->aPositional[1])==0 ){
+    rc = chunkStoreFindBranch(p->cs, p->aPositional[0], 0);
+    if( rc==SQLITE_NOTFOUND ){
+      branchNamedResultError(p->ctx, p->hadSavepoint, rc, "branch not found", 0);
+      return SQLITE_ERROR;
+    }
+    if( rc!=SQLITE_OK ){
+      branchErrorCode(p->ctx, p->hadSavepoint, rc);
+      return SQLITE_ERROR;
+    }
+    return SQLITE_OK;
+  }
+  if( !doltliteUserRefNameIsValid(p->aPositional[1]) ){
+    branchError(p->ctx, p->hadSavepoint, "invalid branch name");
+    return SQLITE_ERROR;
+  }
+  if( p->force
+   && strcmp(p->aPositional[0], doltliteGetSessionBranch(p->db))!=0
+   && strcmp(p->aPositional[1], doltliteGetSessionBranch(p->db))==0 ){
+    branchError(p->ctx, p->hadSavepoint,
+      "cannot force-update the current branch");
+    return SQLITE_ERROR;
+  }
+  if( branchHeldBySibling(p->ctx, p->hadSavepoint, p->aPositional[0])
+   || (p->force && branchHeldBySibling(p->ctx, p->hadSavepoint, p->aPositional[1])) ){
+    return SQLITE_ERROR;
+  }
+  memset(&m, 0, sizeof(m));
+  m.zSrc = p->aPositional[0];
+  m.zDest = p->aPositional[1];
+  m.force = p->force;
+  renamingCurrent = strcmp(m.zSrc, doltliteGetSessionBranch(p->db))==0;
+  if( renamingCurrent ){
+    rc = doltlitePrepareSessionBranch(p->db, m.zDest, &zPreparedBranch);
+    if( rc!=SQLITE_OK ){
+      branchErrorCode(p->ctx, p->hadSavepoint, rc);
+      return SQLITE_ERROR;
+    }
+  }
+  rc = doltliteRunRefPrecheck(
+      p->ctx, p->hadExplicitTxn, &p->bHookApproved, &bPrecheckFailed,
+      mutateBranchMove, &m, 0);
+  if( bPrecheckFailed ){
+    sqlite3_free(zPreparedBranch);
+    return SQLITE_ERROR;
+  }
+  if( rc==SQLITE_OK ) rc = doltliteMutateRefs(p->db, mutateBranchMove, &m);
+  if( rc!=SQLITE_OK && m.inUse ){
+    sqlite3_free(zPreparedBranch);
+    branchError(p->ctx, p->hadSavepoint, zBranchInUse);
+    return SQLITE_ERROR;
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(zPreparedBranch);
+    branchNamedResultError(p->ctx, p->hadSavepoint, rc,
+      "source branch not found", "destination already exists");
+    return SQLITE_ERROR;
+  }
+  if( renamingCurrent ){
+    assert( zPreparedBranch!=0 );
+    doltliteInstallPreparedSessionBranch(p->db, zPreparedBranch);
+  }
+  return SQLITE_OK;
+}
+
+static int branchExecCreate(BranchCmdState *p){
+  BranchCreateCtx m;
+  const char *zName, *zStart;
+  int bPrecheckFailed = 0;
+  int rc;
+  if( p->nPositional>2 ){
+    branchError(p->ctx, p->hadSavepoint, "too many arguments");
+    return SQLITE_ERROR;
+  }
+  if( p->nPositional<1 ){
+    branchError(p->ctx, p->hadSavepoint, "branch name required");
+    return SQLITE_ERROR;
+  }
+  zName = p->aPositional[0];
+  if( branchNameEmpty(zName) ){
+    branchError(p->ctx, p->hadSavepoint, "branch name required");
+    return SQLITE_ERROR;
+  }
+  if( !doltliteUserRefNameIsValid(zName) ){
+    branchError(p->ctx, p->hadSavepoint, "invalid branch name");
+    return SQLITE_ERROR;
+  }
+  zStart = p->nPositional>=2 ? p->aPositional[1] : 0;
+  memset(&m, 0, sizeof(m));
+  m.zStart = zStart;
+  m.ref.zName = zName;
+  m.ref.force = p->force;
+  m.ref.zTrackRemote = p->zTrackRemote;
+  m.ref.zTrackBranch = p->zTrackBranch;
+  if( p->force
+   && strcmp(zName, doltliteGetSessionBranch(p->db))==0
+   && chunkStoreFindBranch(p->cs, zName, 0)==SQLITE_OK ){
+    branchError(p->ctx, p->hadSavepoint,
+      "cannot force-update the current branch");
+    return SQLITE_ERROR;
+  }
+  if( p->force && branchHeldBySibling(p->ctx, p->hadSavepoint, zName) ){
+    return SQLITE_ERROR;
+  }
+  rc = doltliteRunRefPrecheck(
+      p->ctx, p->hadExplicitTxn, &p->bHookApproved, &bPrecheckFailed,
+      mutateBranchCreate, &m, &m.ref.dryRun);
+  if( bPrecheckFailed ) return SQLITE_ERROR;
+  if( rc==SQLITE_OK ) rc = doltliteMutateRefs(p->db, mutateBranchCreate, &m);
+  if( rc!=SQLITE_OK ){
+    if( (rc&0xff)==SQLITE_BUSY && (m.resolveRc&0xff)==SQLITE_BUSY
+     && p->db->nDb>0
+     && (doltliteBtreeMissingWriteBranch(p->db->aDb[0].pBt)
+         || doltliteSessionBranchGone(p->db)) ){
+      branchSealSavepointsOnError(p->ctx, p->hadSavepoint);
+      doltliteCmdResultWriteTxnError(p->ctx, p->db, SQLITE_BUSY);
+      return SQLITE_ERROR;
+    }
+    if( m.resolveRc!=SQLITE_OK ){
+      branchNamedResultError(p->ctx, p->hadSavepoint, m.resolveRc,
+        "start point not found", "start point not found");
+      return SQLITE_ERROR;
+    }
+    branchNamedResultError(p->ctx, p->hadSavepoint, rc,
+      "branch not found", "branch already exists");
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
 static void doltBranchParsedFunc(
   sqlite3_context *ctx,
   enum DoltliteBranchMode mode,
@@ -366,272 +649,36 @@ static void doltBranchParsedFunc(
   const char *zTrackRemote,
   const char *zTrackBranch
 ){
-  sqlite3 *db = sqlite3_context_db_handle(ctx);
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  int hadExplicitTxn = !db->autoCommit;
-  int hadSavepoint = db->pSavepoint!=0;
-  int bHookApproved = 0;
-  int bPrecheckFailed = 0;
-  int rc;
+  BranchCmdState st;
+  int rc = SQLITE_OK;
 
-  if( !cs ){ branchError(ctx, hadSavepoint, doltliteVcUnavailableMessage(db)); return; }
+  memset(&st, 0, sizeof(st));
+  st.ctx = ctx;
+  st.db = sqlite3_context_db_handle(ctx);
+  st.cs = doltliteGetChunkStore(st.db);
+  st.force = force;
+  st.nPositional = nPositional;
+  st.aPositional = aPositional;
+  st.zTrackRemote = zTrackRemote;
+  st.zTrackBranch = zTrackBranch;
+  st.hadExplicitTxn = !st.db->autoCommit;
+  st.hadSavepoint = st.db->pSavepoint!=0;
 
-  switch( mode ){
-    case MODE_DELETE: {
-      BranchDeleteCtx m;
-      int i;
-      if( nPositional<1 ){
-        branchError(ctx, hadSavepoint, "branch name required"); return;
-      }
-      for(i=0; i<nPositional; i++){
-        if( branchNameEmpty(aPositional[i]) ){
-          branchError(ctx, hadSavepoint, "branch name required"); return;
-        }
-        if( strcmp(aPositional[i], doltliteGetSessionBranch(db))==0 ){
-          branchError(ctx, hadSavepoint, "cannot delete the current branch");
-          return;
-        }
-        if( branchHeldBySibling(ctx, hadSavepoint, aPositional[i]) ) return;
-      }
-      memset(&m, 0, sizeof(m));
-      m.nName = nPositional;
-      m.azName = aPositional;
-      m.force = force;
-      rc = doltliteRunRefPrecheck(
-          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchDelete, &m, 0);
-      if( bPrecheckFailed ) return;
-      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchDelete, &m);
-      if( rc==SQLITE_CONSTRAINT ){
-        if( doltliteSessionHasUnresolvedConflicts(db) ){
-          branchError(ctx, hadSavepoint,
-            "cannot update refs: unresolved merge conflicts");
-        }else if( m.isDefault ){
-          branchError(ctx, hadSavepoint,
-            "cannot delete the default branch; "
-            "call dolt_default_branch(<other>) first");
-        }else if( m.notMerged ){
-          branchError(ctx, hadSavepoint, "branch is not fully merged");
-        }else if( m.inUse ){
-          branchError(ctx, hadSavepoint, zBranchInUse);
-        }else if( m.isDirty ){
-          branchError(ctx, hadSavepoint,
-            "branch has uncommitted changes; use --force to delete it");
-        }else{
-          branchErrorCode(ctx, hadSavepoint, rc);
-        }
-        return;
-      }
-      if( m.notMerged ){
-        branchError(ctx, hadSavepoint, "branch is not fully merged");
-        return;
-      }
-      if( rc!=SQLITE_OK ){
-        branchNamedResultError(ctx, hadSavepoint, rc, "branch not found", 0);
-        return;
-      }
-      break;
-    }
-
-    case MODE_COPY: {
-      BranchCopyCtx m;
-      if( nPositional>2 ){
-        branchError(ctx, hadSavepoint, "too many arguments");
-        return;
-      }
-      if( nPositional<2 ){
-        branchError(ctx, hadSavepoint, "copy requires source and destination");
-        return;
-      }
-      if( branchNameEmpty(aPositional[0]) || branchNameEmpty(aPositional[1]) ){
-        branchError(ctx, hadSavepoint, "branch name required");
-        return;
-      }
-      if( !doltliteUserRefNameIsValid(aPositional[1]) ){
-        branchError(ctx, hadSavepoint, "invalid branch name");
-        return;
-      }
-      if( force
-       && strcmp(aPositional[0], aPositional[1])!=0
-       && strcmp(aPositional[1], doltliteGetSessionBranch(db))==0 ){
-        branchError(ctx, hadSavepoint,
-          "cannot force-update the current branch");
-        return;
-      }
-      if( force && strcmp(aPositional[0], aPositional[1])!=0
-       && branchHeldBySibling(ctx, hadSavepoint, aPositional[1]) ){
-        return;
-      }
-      memset(&m, 0, sizeof(m));
-      m.zSrc = aPositional[0];
-      m.zDest = aPositional[1];
-      m.force = force;
-      rc = doltliteRunRefPrecheck(
-          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchCopy, &m, &m.dryRun);
-      if( bPrecheckFailed ) return;
-      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchCopy, &m);
-      if( rc!=SQLITE_OK ){
-        branchNamedResultError(ctx, hadSavepoint, rc,
-          "source branch not found", "branch already exists");
-        return;
-      }
-      if( force && strcmp(aPositional[1], doltliteGetSessionBranch(db))==0 ){
-        doltliteInvalidateSessionWorkingState(db);
-        rc = doltliteReloadSessionWorkingState(db);
-        if( rc!=SQLITE_OK ){
-          branchErrorCode(ctx, hadSavepoint, rc);
-          return;
-        }
-      }
-      break;
-    }
-
-    case MODE_MOVE: {
-      BranchMoveCtx m;
-      int renamingCurrent;
-      char *zPreparedBranch = 0;
-      if( nPositional>2 ){
-        branchError(ctx, hadSavepoint, "too many arguments");
-        return;
-      }
-      if( nPositional<2 ){
-        branchError(ctx, hadSavepoint, "move requires source and destination");
-        return;
-      }
-      if( branchNameEmpty(aPositional[0]) || branchNameEmpty(aPositional[1]) ){
-        branchError(ctx, hadSavepoint, "branch name required");
-        return;
-      }
-      /* Checked before the destination-name rules. A missing self-move is
-      ** branch not found, including a name that would otherwise be invalid,
-      ** and an existing branch stays where it is. */
-      if( strcmp(aPositional[0], aPositional[1])==0 ){
-        rc = chunkStoreFindBranch(cs, aPositional[0], 0);
-        if( rc==SQLITE_NOTFOUND ){
-          branchNamedResultError(ctx, hadSavepoint, rc, "branch not found", 0);
-          return;
-        }
-        if( rc!=SQLITE_OK ){
-          branchErrorCode(ctx, hadSavepoint, rc);
-          return;
-        }
-        break;
-      }
-      if( !doltliteUserRefNameIsValid(aPositional[1]) ){
-        branchError(ctx, hadSavepoint, "invalid branch name");
-        return;
-      }
-      if( force
-       && strcmp(aPositional[0], doltliteGetSessionBranch(db))!=0
-       && strcmp(aPositional[1], doltliteGetSessionBranch(db))==0 ){
-        branchError(ctx, hadSavepoint,
-          "cannot force-update the current branch");
-        return;
-      }
-      if( branchHeldBySibling(ctx, hadSavepoint, aPositional[0])
-       || (force && branchHeldBySibling(ctx, hadSavepoint, aPositional[1])) ){
-        return;
-      }
-      memset(&m, 0, sizeof(m));
-      m.zSrc = aPositional[0];
-      m.zDest = aPositional[1];
-      m.force = force;
-      renamingCurrent = strcmp(m.zSrc, doltliteGetSessionBranch(db))==0;
-      if( renamingCurrent ){
-        rc = doltlitePrepareSessionBranch(db, m.zDest, &zPreparedBranch);
-        if( rc!=SQLITE_OK ){
-          branchErrorCode(ctx, hadSavepoint, rc);
-          return;
-        }
-      }
-      rc = doltliteRunRefPrecheck(
-          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchMove, &m, 0);
-      if( bPrecheckFailed ){
-        sqlite3_free(zPreparedBranch);
-        return;
-      }
-      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchMove, &m);
-      if( rc!=SQLITE_OK && m.inUse ){
-        sqlite3_free(zPreparedBranch);
-        branchError(ctx, hadSavepoint, zBranchInUse);
-        return;
-      }
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(zPreparedBranch);
-        branchNamedResultError(ctx, hadSavepoint, rc,
-          "source branch not found", "destination already exists");
-        return;
-      }
-      if( renamingCurrent ){
-        assert( zPreparedBranch!=0 );
-        doltliteInstallPreparedSessionBranch(db, zPreparedBranch);
-      }
-      break;
-    }
-
-    case MODE_CREATE: {
-      BranchCreateCtx m;
-      const char *zName, *zStart;
-      if( nPositional>2 ){
-        branchError(ctx, hadSavepoint, "too many arguments");
-        return;
-      }
-      if( nPositional<1 ){
-        branchError(ctx, hadSavepoint, "branch name required"); return;
-      }
-      zName = aPositional[0];
-      if( branchNameEmpty(zName) ){
-        branchError(ctx, hadSavepoint, "branch name required"); return;
-      }
-      if( !doltliteUserRefNameIsValid(zName) ){
-        branchError(ctx, hadSavepoint, "invalid branch name"); return;
-      }
-      zStart = nPositional>=2 ? aPositional[1] : 0;
-      memset(&m, 0, sizeof(m));
-      m.zStart = zStart;
-      m.ref.zName = zName;
-      m.ref.force = force;
-      m.ref.zTrackRemote = zTrackRemote;
-      m.ref.zTrackBranch = zTrackBranch;
-      if( force
-       && strcmp(zName, doltliteGetSessionBranch(db))==0
-       && chunkStoreFindBranch(cs, zName, 0)==SQLITE_OK ){
-        branchError(ctx, hadSavepoint,
-          "cannot force-update the current branch");
-        return;
-      }
-      if( force && branchHeldBySibling(ctx, hadSavepoint, zName) ) return;
-      rc = doltliteRunRefPrecheck(
-          ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-          mutateBranchCreate, &m, &m.ref.dryRun);
-      if( bPrecheckFailed ) return;
-      if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateBranchCreate, &m);
-      if( rc!=SQLITE_OK ){
-        if( (rc&0xff)==SQLITE_BUSY && (m.resolveRc&0xff)==SQLITE_BUSY
-         && db->nDb>0
-         && (doltliteBtreeMissingWriteBranch(db->aDb[0].pBt)
-             || doltliteSessionBranchGone(db)) ){
-          branchSealSavepointsOnError(ctx, hadSavepoint);
-          doltliteCmdResultWriteTxnError(ctx, db, SQLITE_BUSY);
-          return;
-        }
-        if( m.resolveRc!=SQLITE_OK ){
-          branchNamedResultError(ctx, hadSavepoint, m.resolveRc,
-            "start point not found", "start point not found");
-          return;
-        }
-        branchNamedResultError(ctx, hadSavepoint, rc,
-          "branch not found", "branch already exists");
-        return;
-      }
-      break;
-    }
+  if( !st.cs ){
+    branchError(ctx, st.hadSavepoint, doltliteVcUnavailableMessage(st.db));
+    return;
   }
 
-  if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
-    branchSealSavepointsOnError(ctx, hadSavepoint);
+  switch( mode ){
+    case MODE_DELETE: rc = branchExecDelete(&st); break;
+    case MODE_COPY:   rc = branchExecCopy(&st); break;
+    case MODE_MOVE:   rc = branchExecMove(&st); break;
+    case MODE_CREATE: rc = branchExecCreate(&st); break;
+  }
+  if( rc!=SQLITE_OK ) return;
+
+  if( doltliteVcSealRefMutationTxn(ctx, st.hadExplicitTxn, st.bHookApproved)!=SQLITE_OK ){
+    branchSealSavepointsOnError(ctx, st.hadSavepoint);
     return;
   }
   sqlite3_result_int(ctx, 0);
@@ -812,6 +859,78 @@ int doltliteBranchRegister(sqlite3 *db){
                                  doltConnectBranchFunc);
   if(rc==SQLITE_OK) rc = doltliteBranchesRegister(db);
   return rc;
+}
+
+/* Copies, because a fetch or push may reallocate the refs arrays. */
+int doltliteCopyBranchUpstream(
+  sqlite3 *db,
+  const char *zBranch,
+  char **pzRemote,
+  char **pzRemoteBranch
+){
+  const char *zRemote = 0;
+  const char *zRemoteBranch = 0;
+  *pzRemote = 0;
+  *pzRemoteBranch = 0;
+  /* A stock SQLite file has no chunk store. */
+  if( !zBranch || !doltliteGetChunkStore(db)
+   || chunkStoreFindUpstream(doltliteGetChunkStore(db), zBranch,
+                             &zRemote, &zRemoteBranch)!=SQLITE_OK ){
+    return SQLITE_NOTFOUND;
+  }
+  *pzRemote = sqlite3_mprintf("%s", zRemote);
+  *pzRemoteBranch = sqlite3_mprintf("%s", zRemoteBranch);
+  if( !*pzRemote || !*pzRemoteBranch ){
+    sqlite3_free(*pzRemote);
+    sqlite3_free(*pzRemoteBranch);
+    *pzRemote = 0;
+    *pzRemoteBranch = 0;
+    return SQLITE_NOMEM;
+  }
+  return SQLITE_OK;
+}
+
+/* With no branch named, push the current branch to its upstream. A remote
+** named alone must be the upstream's remote. Returns nonzero once it has
+** reported an error. */
+int doltlitePushResolveUpstream(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  const DoltliteCmdArgs *pArgs,
+  char **pzUpRemote,
+  char **pzUpSpec
+){
+  const char *zCur = doltliteGetSessionBranch(db);
+  char *zUpBranch = 0;
+  int rc = doltliteCopyBranchUpstream(db, zCur, pzUpRemote, &zUpBranch);
+  if( rc==SQLITE_OK && pArgs->nPositional==1
+   && strcmp(*pzUpRemote, pArgs->azPositional[0])!=0 ){
+    rc = SQLITE_NOTFOUND;
+  }
+  if( rc==SQLITE_OK ){
+    *pzUpSpec = sqlite3_mprintf("%s:%s", zCur, zUpBranch);
+    if( !*pzUpSpec ) rc = SQLITE_NOMEM;
+  }
+  sqlite3_free(zUpBranch);
+  if( rc==SQLITE_OK ) return 0;
+  sqlite3_free(*pzUpRemote);
+  *pzUpRemote = 0;
+  if( rc==SQLITE_NOMEM ){
+    sqlite3_result_error_nomem(ctx);
+    return 1;
+  }
+  if( pArgs->nPositional==0 ){
+    char *zErr = sqlite3_mprintf(
+        "fatal: The current branch %s has no upstream branch.\n"
+        "To push the current branch and set the remote as upstream, use\n\n"
+        "    dolt_push('--set-upstream', 'origin', '%s')",
+        zCur ? zCur : "", zCur ? zCur : "");
+    if( zErr ) doltliteVcResultError(ctx, db, zErr);
+    else sqlite3_result_error_nomem(ctx);
+    sqlite3_free(zErr);
+    return 1;
+  }
+  return 0;
 }
 
 #endif

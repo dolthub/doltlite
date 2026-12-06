@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_common.h"
 
 typedef struct FakeRemote FakeRemote;
 struct FakeRemote {
@@ -18,18 +18,9 @@ struct FakeRemote {
   ProllyHash missingHash;
 };
 
-static int failures;
-
 int doltliteRemoteSrvStoreChunkBatchForTest(
   ChunkStore *pStore, const u8 *pBody, int nBody
 );
-
-static void check(const char *zName, int ok){
-  if( !ok ){
-    fprintf(stderr, "FAIL: %s\n", zName);
-    failures++;
-  }
-}
 
 static int fakeGetChunk(
   DoltliteRemote *pRemote,
@@ -135,7 +126,7 @@ static void testVerifyingDestination(
     wrong.data[0] ^= 0xff;
     sqlite3_snprintf(sizeof(zPath), zPath,
         DOLTLITE_TEST_TMPDIR "/remote-integrity-%d.db", (int)getpid());
-    unlink(zPath);
+    dlTestRemoveDb(zPath);
     pDst = doltliteFsRemoteOpen(sqlite3_vfs_find(0), zPath);
     check("open verifying destination", pDst!=0 && pDst->bPutVerifies);
     if( !pDst ) return;
@@ -155,7 +146,7 @@ static void testVerifyingDestination(
     rc = pDst->xHasChunks(pDst, pHash, 1, &has);
     check("verifying destination stores chunk", rc==SQLITE_OK && has);
     pDst->xClose(pDst);
-    unlink(zPath);
+    dlTestRemoveDb(zPath);
   }
 }
 
@@ -317,12 +308,7 @@ done:
   sqlite3_free(pRefs);
   sqlite3_free(pBody);
   sqlite3_free(pCommit);
-  if( failures ){
-    fprintf(stderr, "remote_chunk_integrity_test: %d failure(s)\n", failures);
-    return 1;
-  }
-  printf("remote_chunk_integrity_test: all passed\n");
-  return 0;
+  return dlTestSummary();
 }
 
 #else

@@ -1173,6 +1173,107 @@ static int indexMovetoTryExactTree(
   return SQLITE_OK;
 }
 
+static int indexMovetoFindMutCandidate(
+  BtCursor *pCur,
+  UnpackedRecord *pIdxKey,
+  const u8 *pSortKey,
+  int nSortKey,
+  int exactMutMapKey,
+  int treeFound,
+  int treeCmp,
+  ProllyMutMapEntry **ppMutE,
+  const u8 **ppMutKey,
+  int *pnMutKey,
+  int *pMutCmp,
+  int *pMutEqSeen,
+  int *pMutFromCursorMap,
+  int *pMutFound
+){
+  struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+  ProllyMutMap *pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+  int savedEqSeen;
+  const u8 *pTreeKey = 0;
+  int nTreeKey = 0;
+  ProllyMutMapEntry *mutE = 0;
+  int mutFromCursorMap = 0;
+  int rc;
+
+  if( !((pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
+      || (pPending && pPending!=pCur->pMutMap
+          && !prollyMutMapIsEmpty(pPending)))
+   || (treeFound && treeCmp==0)
+   || (pIdxKey->default_rc==0
+       && cursorIsExactFullKey(pCur, (int)pIdxKey->nField, exactMutMapKey)) ){
+    return SQLITE_OK;
+  }
+
+  savedEqSeen = pIdxKey->eqSeen;
+  if( treeFound ) prollyCursorKey(&pCur->pCur, &pTreeKey, &nTreeKey);
+  rc = findMatchingMutMapEntry((ProllyMutMap*)pCur->pMutMap,
+                               pCur->pKeyInfo,
+                               pIdxKey, pSortKey, nSortKey,
+                               exactMutMapKey,
+                               pTreeKey, nTreeKey,
+                               &mutE, pMutCmp, pMutEqSeen);
+  if( rc!=SQLITE_OK ) return rc;
+  if( mutE ) mutFromCursorMap = 1;
+  if( !mutE && pPending && pPending!=pCur->pMutMap ){
+    rc = findMatchingMutMapEntry(pPending,
+                                 pCur->pKeyInfo,
+                                 pIdxKey, pSortKey, nSortKey,
+                                 exactMutMapKey,
+                                 pTreeKey, nTreeKey,
+                                 &mutE, pMutCmp, pMutEqSeen);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( mutE ){
+    const u8 *pMutVal = mutE->pVal;
+    int nMutVal = mutE->nVal;
+    if( mutFromCursorMap && nMutVal==0 ){
+      *pMutFound = 1;
+    }else if( nMutVal==0 ){
+      rc = recordFromSortKeyBufferColl(
+          mutE->pKey, mutE->nKey, pCur->pKeyInfo,
+          &pCur->pMovetoRec, &pCur->nMovetoRecAlloc, &nMutVal);
+      if( rc!=SQLITE_OK ) return rc;
+      pMutVal = pCur->pMovetoRec;
+    }
+    if( pMutVal ){
+      *ppMutKey = pMutVal;
+      *pnMutKey = nMutVal;
+      *pMutFound = 1;
+    }
+  }
+  pIdxKey->eqSeen = savedEqSeen;
+  *ppMutE = mutE;
+  *pMutFromCursorMap = mutFromCursorMap;
+  return SQLITE_OK;
+}
+
+static int indexMovetoFallbackLast(BtCursor *pCur, int *pRes){
+  int lastRes = 0;
+  int rc = prollyCursorLast(&pCur->pCur, &lastRes);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
+    pCur->mmActive = 1;
+    rc = mergeLast(pCur, &lastRes);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( lastRes==0 ){
+    pCur->eState = CURSOR_VALID;
+    *pRes = -1;
+    if( !pCur->mmActive || pCur->mergeSrc==MERGE_SRC_TREE ){
+      cacheCurrentTreeStoredPayloadNonIntKey(pCur);
+    }else if( pCur->mergeSrc==MERGE_SRC_MUT ){
+      pCur->deferredTreeSeek = 1;
+    }
+  } else {
+    pCur->eState = CURSOR_INVALID;
+    *pRes = -1;
+  }
+  return SQLITE_OK;
+}
+
 static int prollyIndexMoveto(
   BtCursor *pCur,
   UnpackedRecord *pIdxKey,
@@ -1244,62 +1345,11 @@ static int prollyIndexMoveto(
         &treeFound, &treeCmp, &treeEqSeen);
     if( rc!=SQLITE_OK ) return rc;
 
-    {
-      struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
-      ProllyMutMap *pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
-      if( ((pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
-         || (pPending && pPending!=pCur->pMutMap
-             && !prollyMutMapIsEmpty(pPending)))
-       && !(treeFound && treeCmp==0)
-       && !(pIdxKey->default_rc==0
-            && cursorIsExactFullKey(pCur, (int)pIdxKey->nField, exactMutMapKey)) ){
-      int savedEqSeen = pIdxKey->eqSeen;
-      const u8 *pTreeKey = 0;
-      int nTreeKey = 0;
-      if( treeFound ) prollyCursorKey(&pCur->pCur, &pTreeKey, &nTreeKey);
-      rc = findMatchingMutMapEntry((ProllyMutMap*)pCur->pMutMap,
-                                   pCur->pKeyInfo,
-                                   pIdxKey, pSortKey, nSortKey,
-                                   exactMutMapKey,
-                                   pTreeKey, nTreeKey,
-                                   &mutE, &mutCmp, &mutEqSeen);
-      if( rc!=SQLITE_OK ){
-        return rc;
-      }
-      if( mutE ) mutFromCursorMap = 1;
-      if( !mutE && pPending && pPending!=pCur->pMutMap ){
-        rc = findMatchingMutMapEntry(pPending,
-                                     pCur->pKeyInfo,
-                                     pIdxKey, pSortKey, nSortKey,
-                                     exactMutMapKey,
-                                     pTreeKey, nTreeKey,
-                                     &mutE, &mutCmp, &mutEqSeen);
-        if( rc!=SQLITE_OK ){
-          return rc;
-        }
-      }
-      if( mutE ){
-
-        const u8 *pMutVal = mutE->pVal;
-        int nMutVal = mutE->nVal;
-        if( mutFromCursorMap && nMutVal==0 ){
-          mutFound = 1;
-        }else if( nMutVal==0 ){
-          rc = recordFromSortKeyBufferColl(
-              mutE->pKey, mutE->nKey, pCur->pKeyInfo,
-              &pCur->pMovetoRec, &pCur->nMovetoRecAlloc, &nMutVal);
-          if( rc!=SQLITE_OK ) return rc;
-          pMutVal = pCur->pMovetoRec;
-        }
-        if( pMutVal ){
-          mutKey = pMutVal;
-          mutNKey = nMutVal;
-          mutFound = 1;
-        }
-      }
-      pIdxKey->eqSeen = savedEqSeen;
-    }
-    }
+    rc = indexMovetoFindMutCandidate(
+        pCur, pIdxKey, pSortKey, nSortKey, exactMutMapKey,
+        treeFound, treeCmp, &mutE, &mutKey, &mutNKey,
+        &mutCmp, &mutEqSeen, &mutFromCursorMap, &mutFound);
+    if( rc!=SQLITE_OK ) return rc;
 
     if( mutFound ){
       int useMut = !treeFound;
@@ -1355,29 +1405,7 @@ static int prollyIndexMoveto(
     }
   }
 
-  {
-    int lastRes = 0;
-    rc = prollyCursorLast(&pCur->pCur, &lastRes);
-    if( rc!=SQLITE_OK ) return rc;
-    if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
-      pCur->mmActive = 1;
-      rc = mergeLast(pCur, &lastRes);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-    if( lastRes==0 ){
-      pCur->eState = CURSOR_VALID;
-      *pRes = -1;
-      if( !pCur->mmActive || pCur->mergeSrc==MERGE_SRC_TREE ){
-        cacheCurrentTreeStoredPayloadNonIntKey(pCur);
-      }else if( pCur->mergeSrc==MERGE_SRC_MUT ){
-        pCur->deferredTreeSeek = 1;
-      }
-    } else {
-      pCur->eState = CURSOR_INVALID;
-      *pRes = -1;
-    }
-  }
-  return SQLITE_OK;
+  return indexMovetoFallbackLast(pCur, pRes);
 }
 /* Exact full-primary-key seek on a table root from its stored key bytes:
 ** the exact-match half of prollyIndexMoveto, without an unpacked record. */

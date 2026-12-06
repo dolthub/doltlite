@@ -11,13 +11,6 @@ pass=0; fail=0
 FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
-translate_for_dolt() {
-  sed -E '
-    s/SELECT[[:space:]]+(dolt_[a-z_]+\()/CALL \1/g
-    s/dolt_diff_([a-zA-Z0-9_]+)\(([^)]*)\)/dolt_diff(\2, "\1")/g
-  '
-}
-
 oracle() {
   local name="$1" setup="$2" query="$3" dolt_query_override="${4:-}"
   local dir="$TMPROOT/$name"
@@ -30,11 +23,11 @@ oracle() {
            | grep '^R|' | sort)
 
   local dolt_setup dolt_query
-  dolt_setup=$(echo "$setup" | translate_for_dolt)
+  dolt_setup=$(vc_oracle_translate_diff_for_dolt "$setup")
   if [ -n "$dolt_query_override" ]; then
     dolt_query="$dolt_query_override"
   else
-    dolt_query=$(echo "$query" | translate_for_dolt)
+    dolt_query=$(vc_oracle_translate_diff_for_dolt "$query")
   fi
 
   local dt_out

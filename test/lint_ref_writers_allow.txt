@@ -20,7 +20,6 @@ src/prolly_btree_state.c:btreeStoreWorkingSetBlob
 src/prolly_btree_state.c:doltlitePersistWorkingSetWithHash
 src/prolly_btree_txn.c:commitPhaseTwoStageCatalog
 src/prolly_btree_txn.c:persistRolledBackSessionState
-src/prolly_btree_txn.c:prollyBtreeRollback
 src/prolly_btree_catalog.c:hardReset
 
 # Moves the session branch under the command transaction's lock.
@@ -31,20 +30,20 @@ src/doltlite_rebase.c:rebaseClaimActiveEnd
 src/doltlite_rebase.c:rebaseUnclaimActiveEnd
 
 # Clone installs unscoped by design.
-src/doltlite_remote.c:remoteCloneImpl
-src/doltlite_remote.c:remotePrepareCloneRefs
+src/doltlite_remote_ops.c:remoteCloneImpl
+src/doltlite_remote_ops.c:remotePrepareCloneRefs
 src/doltlite_remote_sql.c:doltCloneFunc
 src/doltlite_remote_sql.c:remoteSqlUndoInstalledClone
 src/doltlite_chunk_source.c:csInstallRefsKeepingRemotes
 
 # Fetch, push, and the remote server write refs through the scoped
 # validator or into the remote's own store.
-src/doltlite_remote.c:installFetchedRefs
-src/doltlite_remote.c:doltliteInstallPushedRefsBlob
-src/doltlite_remote.c:doltlitePushAs
-src/doltlite_remote.c:remoteUpdateTag
-src/doltlite_remotesrv.c:remoteSrvPersistRefs
-src/doltlite_remotesrv.c:doltliteRemoteSrvApplyRefsForTest
+src/doltlite_remote_ops.c:installFetchedRefs
+src/doltlite_remote_ops.c:doltliteInstallPushedRefsBlob
+src/doltlite_remote_ops.c:doltlitePushAs
+src/doltlite_remote_ops.c:remoteUpdateTag
+src/doltlite_remotesrv_http.c:remoteSrvPersistRefs
+src/doltlite_remotesrv_http.c:doltliteRemoteSrvApplyRefsForTest
 
 # Serializes into a scratch destination store.
 src/prolly_btree.c:doltliteBtreeSerialize
