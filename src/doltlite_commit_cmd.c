@@ -1238,6 +1238,136 @@ static int commitRefreshMergeStats(
   return SQLITE_OK;
 }
 
+static int commitResolveStagedCatalog(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const DoltliteCommitOptions *pOpts,
+  ProllyHash *pCatalogHash
+){
+  int rc;
+  u8 isMerging = 0;
+
+  doltliteGetSessionStaged(db, pCatalogHash);
+  if( prollyHashIsEmpty(pCatalogHash) ){
+    if( pOpts->skipEmpty ){
+      sqlite3_result_int(context, 0);
+      return SQLITE_DONE;
+    }
+    /* Nothing staged: --amend reuses HEAD's tree, as --allow-empty does. */
+    if( (pOpts->allowEmpty || pOpts->amend)
+     && doltliteGetHeadCatalogHash(db, pCatalogHash)==SQLITE_OK ){
+      /* catalogHash populated from HEAD */
+    }else{
+      sqlite3_result_error(context,
+        "nothing to commit (use dolt_add first, or dolt_commit('-A', '-m', 'msg'))", -1);
+      return SQLITE_ERROR;
+    }
+  }
+
+  doltliteGetSessionMergeState(db, &isMerging, 0, 0);
+  if( !isMerging && (!pOpts->amend || pOpts->skipEmpty)
+   && !doltliteSessionHasPendingReplayCommit(db) ){
+    ProllyHash headCatHash;
+    int bSame = 0;
+    rc = doltliteGetHeadCatalogHash(db, &headCatHash);
+    if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash) ){
+      bSame = prollyHashCompare(pCatalogHash, &headCatHash)==0;
+    }else if( rc==SQLITE_OK ){
+      rc = commitCatalogIsPristine(db, pCatalogHash, &bSame);
+    }
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
+    if( bSame && !pOpts->allowEmpty ){
+      if( pOpts->skipEmpty ){
+        sqlite3_result_int(context, 0);
+      }else{
+        sqlite3_result_error(context,
+          "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
+      }
+      return SQLITE_DONE;
+    }
+  }
+  return SQLITE_OK;
+}
+
+static int commitRegisterAndAdvanceBranch(
+  sqlite3 *db,
+  sqlite3_context *context,
+  int pinnedRead,
+  const ProllyHash *pPinnedHead,
+  const ProllyHash *pCatalogHash,
+  const ProllyHash *pCommitHash
+){
+  DoltliteTxnState mutationState;
+  ProllyHash sessionHeadBeforeLock;
+  ProllyHash workingCatHash;
+  ProllyHash mergeCommit;
+  u8 wasMerging = 0;
+  int rc;
+
+  memset(&mutationState, 0, sizeof(mutationState));
+
+  rc = doltliteForEachUserTableInCatalog(db, "dolt_workspace_",
+      doltliteWorkspaceTableModule(), pCatalogHash);
+  if( rc==SQLITE_OK ){
+    rc = doltliteForEachUserTableInCatalog(db, "dolt_blame_",
+        doltliteBlameTableModule(), pCatalogHash);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteForEachUserTableInCatalog(db, "dolt_constraint_violations_",
+        doltliteConstraintViolationTableModule(), pCatalogHash);
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+
+  if( pinnedRead ){
+    sessionHeadBeforeLock = *pPinnedHead;
+  }else{
+    doltliteGetSessionHead(db, &sessionHeadBeforeLock);
+  }
+  rc = doltliteSaveTxnState(db, &mutationState);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+
+  doltliteGetSessionMergeState(db, &wasMerging, &mergeCommit, 0);
+  if( wasMerging || !prollyHashIsEmpty(&mergeCommit) ){
+    rc = doltliteClearSessionMergeState(db);
+  }
+  if( rc==SQLITE_OK ) rc = doltliteSetSessionPendingReplayCommit(db, 0);
+  /* --force is the only way to reach here with CVs present. Leave them on
+  ** the working set so they follow the branch, matching Dolt. */
+  if( rc==SQLITE_OK ){
+    rc = doltliteFlushCatalogToHash(db, &workingCatHash);
+    /* Test hook: stop after the catalog hash exists and before it is stored,
+    ** so a peer insert can land in that gap. */
+    if( rc==SQLITE_OK ) doltliteTestPause("DOLTLITE_PAUSE_BEFORE_BRANCH_ADVANCE");
+    if( rc==SQLITE_OK ){
+      rc = doltliteCompareAndAdvanceBranchCurrentCatalog(
+          db, &sessionHeadBeforeLock, pCommitHash, pCatalogHash,
+          &workingCatHash);
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    int origRc = rc;
+    rc = doltliteRestoreTxnStateOnFailure(db, &mutationState, rc);
+    if( origRc==SQLITE_BUSY && rc==SQLITE_BUSY ){
+      sqlite3_result_error(context,
+          "cannot commit: database is busy or branch HEAD changed. "
+          "Please retry your transaction.", -1);
+    }
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  doltliteTxnStateClear(&mutationState);
+  return SQLITE_OK;
+}
+
 static void doltliteCommitFuncImpl(
   sqlite3_context *context,
   int argc,
@@ -1248,7 +1378,6 @@ static void doltliteCommitFuncImpl(
   sqlite3 *db = sqlite3_context_db_handle(context);
   ChunkStore *cs = doltliteGetChunkStore(db);
   DoltliteCommitOptions opts;
-  DoltliteTxnState mutationState;
   ProllyHash commitHash;
   ProllyHash catalogHash;
   ProllyHash sessionHeadBeforeLock;
@@ -1259,8 +1388,6 @@ static void doltliteCommitFuncImpl(
                 && sqlite3_txn_state(db, "main")==SQLITE_TXN_READ;
   int rc;
   int parseRc;
-
-  memset(&mutationState, 0, sizeof(mutationState));
 
   if( commitCheckEntryPreconditions(context, db, cs)!=SQLITE_OK ) return;
 
@@ -1339,51 +1466,8 @@ static void doltliteCommitFuncImpl(
   }
 
   if( commitRefreshMergeStats(db, context)!=SQLITE_OK ) return;
-
-  doltliteGetSessionStaged(db, &catalogHash);
-  if( prollyHashIsEmpty(&catalogHash) ){
-    if( opts.skipEmpty ){
-      sqlite3_result_int(context, 0);
-      return;
-    }
-    /* Nothing staged: --amend reuses HEAD's tree, as --allow-empty does. */
-    if( (opts.allowEmpty || opts.amend)
-     && doltliteGetHeadCatalogHash(db, &catalogHash)==SQLITE_OK ){
-      /* catalogHash populated from HEAD */
-    }else{
-      sqlite3_result_error(context,
-        "nothing to commit (use dolt_add first, or dolt_commit('-A', '-m', 'msg'))", -1);
-      return;
-    }
-  }
-
-  {
-    u8 isMerging = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( !isMerging && (!opts.amend || opts.skipEmpty)
-     && !doltliteSessionHasPendingReplayCommit(db) ){
-      ProllyHash headCatHash;
-      int bSame = 0;
-      rc = doltliteGetHeadCatalogHash(db, &headCatHash);
-      if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash) ){
-        bSame = prollyHashCompare(&catalogHash, &headCatHash)==0;
-      }else if( rc==SQLITE_OK ){
-        rc = commitCatalogIsPristine(db, &catalogHash, &bSame);
-      }
-      if( rc!=SQLITE_OK ){
-        sqlite3_result_error_code(context, rc);
-        return;
-      }
-      if( bSame && !opts.allowEmpty ){
-        if( opts.skipEmpty ){
-          sqlite3_result_int(context, 0);
-        }else{
-          sqlite3_result_error(context,
-            "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
-        }
-        return;
-      }
-    }
+  if( commitResolveStagedCatalog(db, context, &opts, &catalogHash)!=SQLITE_OK ){
+    return;
   }
 
   if( !opts.force
@@ -1394,63 +1478,9 @@ static void doltliteCommitFuncImpl(
   rc = doltliteCommitCreateObject(db, context, &opts, &catalogHash, &commitHash, 0);
   if( rc!=SQLITE_OK ) return;
 
-  rc = doltliteForEachUserTableInCatalog(db, "dolt_workspace_",
-      doltliteWorkspaceTableModule(), &catalogHash);
-  if( rc==SQLITE_OK ){
-    rc = doltliteForEachUserTableInCatalog(db, "dolt_blame_",
-        doltliteBlameTableModule(), &catalogHash);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteForEachUserTableInCatalog(db, "dolt_constraint_violations_",
-        doltliteConstraintViolationTableModule(), &catalogHash);
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context, rc);
-    return;
-  }
-
-  if( !pinnedRead ) doltliteGetSessionHead(db, &sessionHeadBeforeLock);
-  rc = doltliteSaveTxnState(db, &mutationState);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context, rc);
-    return;
-  }
-
-  {
-    u8 wasMerging = 0;
-    ProllyHash mergeCommit;
-    doltliteGetSessionMergeState(db, &wasMerging, &mergeCommit, 0);
-    if( wasMerging || !prollyHashIsEmpty(&mergeCommit) ){
-      rc = doltliteClearSessionMergeState(db);
-    }
-  }
-  if( rc==SQLITE_OK ) rc = doltliteSetSessionPendingReplayCommit(db, 0);
-  /* --force is the only way to reach here with CVs present. Leave them on
-  ** the working set so they follow the branch, matching Dolt. */
-  if( rc==SQLITE_OK ){
-    ProllyHash workingCatHash;
-    rc = doltliteFlushCatalogToHash(db, &workingCatHash);
-    /* Test hook: stop after the catalog hash exists and before it is stored,
-    ** so a peer insert can land in that gap. */
-    if( rc==SQLITE_OK ) doltliteTestPause("DOLTLITE_PAUSE_BEFORE_BRANCH_ADVANCE");
-    if( rc==SQLITE_OK ){
-      rc = doltliteCompareAndAdvanceBranchCurrentCatalog(
-          db, &sessionHeadBeforeLock, &commitHash, &catalogHash,
-          &workingCatHash);
-    }
-  }
-  if( rc!=SQLITE_OK ){
-    int origRc = rc;
-    rc = doltliteRestoreTxnStateOnFailure(db, &mutationState, rc);
-    if( origRc==SQLITE_BUSY && rc==SQLITE_BUSY ){
-      sqlite3_result_error(context,
-          "cannot commit: database is busy or branch HEAD changed. "
-          "Please retry your transaction.", -1);
-    }
-    sqlite3_result_error_code(context, rc);
-    return;
-  }
-  doltliteTxnStateClear(&mutationState);
+  rc = commitRegisterAndAdvanceBranch(
+      db, context, pinnedRead, &sessionHeadBeforeLock, &catalogHash, &commitHash);
+  if( rc!=SQLITE_OK ) return;
 
   doltliteHashToHex(&commitHash, hexBuf);
   doltliteHistoricalModulesReset(db);

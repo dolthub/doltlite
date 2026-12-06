@@ -1347,6 +1347,113 @@ static void mergeTokScannerInit(MergeTokScanner *s, const char *zSql){
   else { s->inBody = 1; }
 }
 
+static int mergeTokScannerStepHeader(
+  MergeTokScanner *s,
+  int bIdent,
+  int type,
+  int nextType
+){
+  int role = MERGE_TOK_OTHER;
+  if( s->hdrKind==1 ){
+    if( type==TK_LP ){
+      s->inBody = 1;
+      s->bIndexBody = 1;
+      s->parenDepth = 1;
+    }else if( s->hdrState==0 && type==TK_ON ){
+      s->hdrState = 1;
+    }else if( s->hdrState==1 ){
+      if( nextType==TK_DOT ) s->hdrState = 2;
+      else { role = MERGE_TOK_TABLE; s->hdrState = 3; }
+    }else if( s->hdrState==2 && type==TK_DOT ){
+      s->hdrState = 1;
+    }
+  }else if( s->hdrKind==2 ){
+    if( type==TK_LP ) s->parenDepth++;
+    else if( type==TK_RP && s->parenDepth>0 ) s->parenDepth--;
+    else if( type==TK_AS && s->parenDepth==0 ) s->inBody = 1;
+  }else if( s->hdrKind==3 ){
+    if( s->hdrState==0 ){
+      if( type==TK_UPDATE ) s->hdrState = 10;
+      else if( type==TK_ON ) s->hdrState = 20;
+    }else if( s->hdrState==10 ){
+      if( type==TK_OF ) s->hdrState = 11;
+      else if( type==TK_ON ) s->hdrState = 20;
+    }else if( s->hdrState==11 ){
+      if( type==TK_ON ) s->hdrState = 20;
+      else if( type!=TK_COMMA && bIdent ) role = MERGE_TOK_COLUMN;
+    }else if( s->hdrState==20 ){
+      if( nextType==TK_DOT ) s->hdrState = 21;
+      else { role = MERGE_TOK_TABLE; s->hdrState = 30; }
+    }else if( s->hdrState==21 && type==TK_DOT ){
+      s->hdrState = 20;
+    }else if( s->hdrState==30 ){
+      if( type==TK_WHEN ){ s->inBody = 1; s->inWhen = 1; }
+      else if( type==TK_BEGIN ){ s->inBody = 1; s->inWhen = 0; }
+    }
+  }
+  s->prevType = type;
+  return role;
+}
+
+static int mergeTokScannerStepExpectTable(
+  MergeTokScanner *s,
+  int bQuoted,
+  int bIdent,
+  int type,
+  int nextType,
+  int *pRole
+){
+  int role = MERGE_TOK_OTHER;
+  if( s->expectTable==2 ){
+    if( type==TK_OR ){
+      s->expectTable = 3;
+      s->prevType = type;
+      *pRole = MERGE_TOK_OTHER;
+      return 1;
+    }
+    s->expectTable = 1;
+  }else if( s->expectTable==3 ){
+    s->expectTable = 1;
+    s->prevType = type;
+    *pRole = MERGE_TOK_OTHER;
+    return 1;
+  }else if( s->expectTable==4 ){
+    if( type==TK_DOT ) s->expectTable = 1;
+    else s->expectTable = 0;
+    s->prevType = type;
+    *pRole = MERGE_TOK_OTHER;
+    return 1;
+  }
+
+  if( s->expectTable==1 ){
+    if( type==TK_LP ){
+      s->expectTable = 0;
+      s->parenDepth++;
+      s->prevType = type;
+      *pRole = MERGE_TOK_OTHER;
+      return 1;
+    }
+    if( bIdent && (bQuoted || type==TK_ID
+                   || !mergeIsFallbackKeywordUse(type, s->prevType, nextType,
+                                                 s->caseDepth)) ){
+      if( nextType==TK_LP ){
+        s->expectTable = 0;
+      }else if( nextType==TK_DOT ){
+        s->expectTable = 4;
+      }else{
+        role = MERGE_TOK_TABLE;
+        s->expectTable = 0;
+        s->afterTableName = 1;
+      }
+      s->prevType = type;
+      *pRole = role;
+      return 1;
+    }
+    s->expectTable = 0;
+  }
+  return 0;
+}
+
 static int mergeTokScannerStep(
   MergeTokScanner *s,
   const char *z,
@@ -1361,45 +1468,7 @@ static int mergeTokScannerStep(
   if( type==TK_SPACE || type==TK_COMMENT ) return MERGE_TOK_OTHER;
 
   if( !s->inBody ){
-    if( s->hdrKind==1 ){
-      if( type==TK_LP ){
-        s->inBody = 1;
-        s->bIndexBody = 1;
-        s->parenDepth = 1;
-      }else if( s->hdrState==0 && type==TK_ON ){
-        s->hdrState = 1;
-      }else if( s->hdrState==1 ){
-        if( nextType==TK_DOT ) s->hdrState = 2;
-        else { role = MERGE_TOK_TABLE; s->hdrState = 3; }
-      }else if( s->hdrState==2 && type==TK_DOT ){
-        s->hdrState = 1;
-      }
-    }else if( s->hdrKind==2 ){
-      if( type==TK_LP ) s->parenDepth++;
-      else if( type==TK_RP && s->parenDepth>0 ) s->parenDepth--;
-      else if( type==TK_AS && s->parenDepth==0 ) s->inBody = 1;
-    }else if( s->hdrKind==3 ){
-      if( s->hdrState==0 ){
-        if( type==TK_UPDATE ) s->hdrState = 10;
-        else if( type==TK_ON ) s->hdrState = 20;
-      }else if( s->hdrState==10 ){
-        if( type==TK_OF ) s->hdrState = 11;
-        else if( type==TK_ON ) s->hdrState = 20;
-      }else if( s->hdrState==11 ){
-        if( type==TK_ON ) s->hdrState = 20;
-        else if( type!=TK_COMMA && bIdent ) role = MERGE_TOK_COLUMN;
-      }else if( s->hdrState==20 ){
-        if( nextType==TK_DOT ) s->hdrState = 21;
-        else { role = MERGE_TOK_TABLE; s->hdrState = 30; }
-      }else if( s->hdrState==21 && type==TK_DOT ){
-        s->hdrState = 20;
-      }else if( s->hdrState==30 ){
-        if( type==TK_WHEN ){ s->inBody = 1; s->inWhen = 1; }
-        else if( type==TK_BEGIN ){ s->inBody = 1; s->inWhen = 0; }
-      }
-    }
-    s->prevType = type;
-    return role;
+    return mergeTokScannerStepHeader(s, bIdent, type, nextType);
   }
 
   if( s->inWhen && type==TK_BEGIN && s->parenDepth==0 ){
@@ -1443,47 +1512,8 @@ static int mergeTokScannerStep(
     return role;
   }
 
-  if( s->expectTable==2 ){
-    if( type==TK_OR ){
-      s->expectTable = 3;
-      s->prevType = type;
-      return MERGE_TOK_OTHER;
-    }
-    s->expectTable = 1;
-  }else if( s->expectTable==3 ){
-    s->expectTable = 1;
-    s->prevType = type;
-    return MERGE_TOK_OTHER;
-  }else if( s->expectTable==4 ){
-    if( type==TK_DOT ) s->expectTable = 1;
-    else s->expectTable = 0;
-    s->prevType = type;
-    return MERGE_TOK_OTHER;
-  }
-
-  if( s->expectTable==1 ){
-    if( type==TK_LP ){
-      s->expectTable = 0;
-      s->parenDepth++;
-      s->prevType = type;
-      return MERGE_TOK_OTHER;
-    }
-    if( bIdent && (bQuoted || type==TK_ID
-                   || !mergeIsFallbackKeywordUse(type, s->prevType, nextType,
-                                                 s->caseDepth)) ){
-      if( nextType==TK_LP ){
-        s->expectTable = 0;
-      }else if( nextType==TK_DOT ){
-        s->expectTable = 4;
-      }else{
-        role = MERGE_TOK_TABLE;
-        s->expectTable = 0;
-        s->afterTableName = 1;
-      }
-      s->prevType = type;
-      return role;
-    }
-    s->expectTable = 0;
+  if( mergeTokScannerStepExpectTable(s, bQuoted, bIdent, type, nextType, &role) ){
+    return role;
   }
 
   if( s->afterTableName ){

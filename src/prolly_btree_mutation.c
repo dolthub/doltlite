@@ -1056,6 +1056,128 @@ int sqlite3BtreeInsert(
       pCur->pCurOps->xInsert(pCur, pPayload, flags, seekResult));
 }
 
+static int captureDeleteCursorKey(
+  BtCursor *pCur,
+  u8 flags,
+  i64 *pSavedIntKey,
+  u8 **ppSavedDelKey,
+  int *pnSavedDelKey,
+  int *pSavedDelKeyOwned,
+  int *pHasSavedKey
+){
+  int rc;
+  if( pCur->curIntKey ){
+    return cursorCurrentIntKey(pCur, pSavedIntKey, pHasSavedKey);
+  }
+  if( pCur->nSeekSortKey>0
+   && pCur->nSeekKeyField==0
+   && ((flags & BTREE_AUXDELETE) || cachedSeekKeyMatchesCurrent(pCur)) ){
+    *ppSavedDelKey = pCur->pSeekSortKey;
+    *pnSavedDelKey = pCur->nSeekSortKey;
+    *pHasSavedKey = 1;
+    return SQLITE_OK;
+  }
+  if( pCur->mmActive
+   && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
+    ProllyMutMapEntry *e;
+    u8 *pCopy;
+    rc = currentMutMapEntry(pCur, &e);
+    if( rc!=SQLITE_OK ) return rc;
+    pCopy = sqlite3_malloc(e->nKey);
+    if( !pCopy ) return SQLITE_NOMEM;
+    memcpy(pCopy, e->pKey, e->nKey);
+    *ppSavedDelKey = pCopy;
+    *pnSavedDelKey = e->nKey;
+    *pSavedDelKeyOwned = 1;
+    *pHasSavedKey = 1;
+    return SQLITE_OK;
+  }
+  if( pCur->pCachedPayload && pCur->nCachedPayload > 0
+   && !prollyCursorIsValid(&pCur->pCur) ){
+    int nDelKeyField = 0;
+    if( pCur->pKeyInfo
+     && pCur->pKeyInfo->nKeyField < pCur->pKeyInfo->nAllField ){
+      struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+      int rcRoot = SQLITE_OK;
+      if( pTE && !tableEntryIsTableRoot(pCur->pBtree, pTE, &rcRoot) ){
+        if( rcRoot!=SQLITE_OK ) return rcRoot;
+        nDelKeyField = 0;
+      }else{
+        nDelKeyField = (int)pCur->pKeyInfo->nKeyField;
+      }
+    }
+    CLEAR_CACHED_SEEK_KEY(pCur);
+    if( pCur->pSeekSortKey==pCur->aSeekSortKey ){
+      pCur->pSeekSortKey = 0;
+      pCur->nSeekSortKeyAlloc = 0;
+    }
+    rc = sortKeyFromRecordPrefixCollBuffer(
+        pCur->pCachedPayload, pCur->nCachedPayload,
+        nDelKeyField, pCur->pKeyInfo,
+        &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc,
+        pnSavedDelKey);
+    if( rc!=SQLITE_OK ) return rc;
+    *ppSavedDelKey = pCur->pSeekSortKey;
+    *pHasSavedKey = 1;
+    return SQLITE_OK;
+  }
+  if( prollyCursorIsValid(&pCur->pCur) ){
+    const u8 *pTmp;
+    int nTmp;
+    u8 *pCopy;
+    prollyCursorKey(&pCur->pCur, &pTmp, &nTmp);
+    pCopy = sqlite3_malloc(nTmp);
+    if( !pCopy ) return SQLITE_NOMEM;
+    memcpy(pCopy, pTmp, nTmp);
+    *ppSavedDelKey = pCopy;
+    *pnSavedDelKey = nTmp;
+    *pSavedDelKeyOwned = 1;
+    *pHasSavedKey = 1;
+  }
+  return SQLITE_OK;
+}
+
+static int btreeDeleteImmediateAndReseek(
+  BtCursor *pCur,
+  u8 flags,
+  const u8 *pKey,
+  int nKey,
+  i64 iKey
+){
+  int rc = btreeDeleteImmediate(pCur);
+  if( rc!=SQLITE_OK ) return rc;
+  CLEAR_CACHED_SEEK_KEY(pCur);
+
+  if( flags & BTREE_SAVEPOSITION ){
+    int res = 0;
+    if( pCur->curIntKey ){
+      rc = prollyCursorSeekInt(&pCur->pCur, iKey, &res);
+    } else if( pKey && nKey > 0 ){
+      u8 *pReseek = sqlite3_malloc(nKey);
+      if( pReseek ){
+        memcpy(pReseek, pKey, nKey);
+        rc = prollyCursorSeekBlob(&pCur->pCur, pReseek, nKey, &res);
+        sqlite3_free(pReseek);
+      } else {
+        rc = SQLITE_NOMEM;
+      }
+    } else {
+      rc = SQLITE_OK;
+      res = -1;
+    }
+    if( rc==SQLITE_OK && prollyCursorIsValid(&pCur->pCur) ){
+      pCur->eState = CURSOR_SKIPNEXT;
+      pCur->skipNext = (res>=0) ? 1 : -1;
+    } else {
+      pCur->eState = CURSOR_INVALID;
+    }
+  } else {
+    pCur->eState = CURSOR_INVALID;
+    rc = SQLITE_OK;
+  }
+  return rc;
+}
+
 int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
   int rc;
   const u8 *pKey = 0;
@@ -1091,65 +1213,9 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
   }
 
   if( pCur->eState==CURSOR_VALID || pCur->eState==CURSOR_INVALID ){
-    if( pCur->curIntKey ){
-      rc = cursorCurrentIntKey(pCur, &savedIntKey, &hasSavedKey);
-      if( rc!=SQLITE_OK ) return rc;
-    } else {
-      if( pCur->nSeekSortKey>0
-       && pCur->nSeekKeyField==0
-       && ((flags & BTREE_AUXDELETE) || cachedSeekKeyMatchesCurrent(pCur)) ){
-        pSavedDelKey = pCur->pSeekSortKey;
-        nSavedDelKey = pCur->nSeekSortKey;
-        hasSavedKey = 1;
-      }else if( pCur->mmActive
-       && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-        ProllyMutMapEntry *e;
-        int rcEntry = currentMutMapEntry(pCur, &e);
-        if( rcEntry!=SQLITE_OK ) return rcEntry;
-        pSavedDelKey = sqlite3_malloc(e->nKey);
-        if( !pSavedDelKey ) return SQLITE_NOMEM;
-        memcpy(pSavedDelKey, e->pKey, e->nKey);
-        nSavedDelKey = e->nKey;
-        savedDelKeyOwned = 1;
-        hasSavedKey = 1;
-      }else if( pCur->pCachedPayload && pCur->nCachedPayload > 0
-             && !prollyCursorIsValid(&pCur->pCur) ){
-        int nDelKeyField = 0;
-        if( pCur->pKeyInfo
-         && pCur->pKeyInfo->nKeyField < pCur->pKeyInfo->nAllField ){
-          struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
-          int rcRoot = SQLITE_OK;
-          if( pTE && !tableEntryIsTableRoot(pCur->pBtree, pTE, &rcRoot) ){
-            if( rcRoot!=SQLITE_OK ) return rcRoot;
-            nDelKeyField = 0;
-          }else{
-            nDelKeyField = (int)pCur->pKeyInfo->nKeyField;
-          }
-        }
-        CLEAR_CACHED_SEEK_KEY(pCur);
-        if( pCur->pSeekSortKey==pCur->aSeekSortKey ){
-          pCur->pSeekSortKey = 0;
-          pCur->nSeekSortKeyAlloc = 0;
-        }
-        rc = sortKeyFromRecordPrefixCollBuffer(
-            pCur->pCachedPayload, pCur->nCachedPayload,
-            nDelKeyField, pCur->pKeyInfo,
-            &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc,
-            &nSavedDelKey);
-        if( rc!=SQLITE_OK ) return rc;
-        pSavedDelKey = pCur->pSeekSortKey;
-        hasSavedKey = 1;
-      }else if( prollyCursorIsValid(&pCur->pCur) ){
-        const u8 *pTmp; int nTmp;
-        prollyCursorKey(&pCur->pCur, &pTmp, &nTmp);
-        pSavedDelKey = sqlite3_malloc(nTmp);
-        if( !pSavedDelKey ) return SQLITE_NOMEM;
-        memcpy(pSavedDelKey, pTmp, nTmp);
-        nSavedDelKey = nTmp;
-        savedDelKeyOwned = 1;
-        hasSavedKey = 1;
-      }
-    }
+    rc = captureDeleteCursorKey(pCur, flags, &savedIntKey, &pSavedDelKey,
+                                &nSavedDelKey, &savedDelKeyOwned, &hasSavedKey);
+    if( rc!=SQLITE_OK ) return rc;
   }
 
   rc = prepareCursorWrite(pCur);
@@ -1230,37 +1296,7 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
     }
   }
 
-  rc = btreeDeleteImmediate(pCur);
-  if( rc!=SQLITE_OK ) goto delete_cleanup;
-  CLEAR_CACHED_SEEK_KEY(pCur);
-
-  if( flags & BTREE_SAVEPOSITION ){
-    int res = 0;
-    if( pCur->curIntKey ){
-      rc = prollyCursorSeekInt(&pCur->pCur, iKey, &res);
-    } else if( pKey && nKey > 0 ){
-      u8 *pReseek = sqlite3_malloc(nKey);
-      if( pReseek ){
-        memcpy(pReseek, pKey, nKey);
-        rc = prollyCursorSeekBlob(&pCur->pCur, pReseek, nKey, &res);
-        sqlite3_free(pReseek);
-      } else {
-        rc = SQLITE_NOMEM;
-      }
-    } else {
-      rc = SQLITE_OK;
-      res = -1;
-    }
-    if( rc==SQLITE_OK && prollyCursorIsValid(&pCur->pCur) ){
-      pCur->eState = CURSOR_SKIPNEXT;
-      pCur->skipNext = (res>=0) ? 1 : -1;
-    } else {
-      pCur->eState = CURSOR_INVALID;
-    }
-  } else {
-    pCur->eState = CURSOR_INVALID;
-    rc = SQLITE_OK;
-  }
+  rc = btreeDeleteImmediateAndReseek(pCur, flags, pKey, nKey, iKey);
 
 delete_cleanup:
   if( savedDelKeyOwned ) sqlite3_free(pSavedDelKey);
