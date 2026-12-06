@@ -790,6 +790,246 @@ static int csReadOpenBoundary(ChunkStore *cs, i64 *pEnd, ProllyHash *pRefs){
   return SQLITE_OK;
 }
 
+static int csOpenExistingFile(
+  ChunkStore *cs,
+  sqlite3_vfs *pVfs,
+  int flags
+){
+  int wantReadOnly = (flags & SQLITE_OPEN_READONLY)!=0;
+  int openFlags = (wantReadOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE)
+                | SQLITE_OPEN_MAIN_DB
+                | (flags & SQLITE_OPEN_NOFOLLOW);
+  int outFlags = 0;
+  int rc;
+
+  rc = csOpenFile(pVfs, cs->file.zFilename, &cs->file.pFile, openFlags, &outFlags);
+  if( rc != SQLITE_OK ){
+    /* Do not fall back to read-only after an OOM on the writable open. */
+    if( wantReadOnly || rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+      return rc;
+    }
+    openFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB
+              | (flags & SQLITE_OPEN_NOFOLLOW);
+    rc = csOpenFile(pVfs, cs->file.zFilename, &cs->file.pFile, openFlags, 0);
+    if( rc != SQLITE_OK ){
+      return rc;
+    }
+    /* Probe the fallback handle so a directory fails at open. */
+    {
+      u8 probe;
+      if( sqlite3OsRead(cs->file.pFile, &probe, 1, 0)==SQLITE_IOERR_READ ){
+        return SQLITE_CANTOPEN;
+      }
+    }
+    cs->readOnly = 1;
+  }else if( wantReadOnly || (outFlags & SQLITE_OPEN_READONLY) ){
+    /* Caller asked, or the VFS silently opened read-only. */
+    cs->readOnly = 1;
+  }else if( sqlite3OsDoltliteHasMultipleLinks(cs->file.pFile) ){
+    /* The graph lock is keyed by path and gc replaces the file by rename,
+    ** so writers through another hard link are neither serialized nor
+    ** kept on the same file. */
+    cs->readOnly = 1;
+  }
+  return SQLITE_OK;
+}
+
+static int csOpenLoadExistingStore(
+  ChunkStore *cs,
+  sqlite3_vfs *pVfs,
+  int flags,
+  int deferBusy,
+  CsReadLock *pReadLock,
+  int *pRetryLocked,
+  int *pbEarlyReturn
+){
+  i64 iSnapshotEnd = -1;
+  ProllyHash snapshotRefs;
+  int rc;
+
+  rc = csOpenExistingFile(cs, pVfs, flags);
+  if( rc != SQLITE_OK ){
+    chunkStoreClose(cs);
+    return rc;
+  }
+
+  if( !cs->isBuffer && !cs->noReadLock ){
+    int retry = 0;
+    do {
+      rc = csReadLock(cs, pReadLock);
+      if( rc!=SQLITE_BUSY || retry++>=100 ) break;
+      csReadUnlock(cs, pReadLock);
+      sqlite3_sleep(1);
+    }while( rc==SQLITE_BUSY );
+    if( rc==SQLITE_BUSY && deferBusy ){
+      cs->openPending = 1;
+      *pbEarlyReturn = 1;
+      return SQLITE_OK;
+    }
+    if( rc!=SQLITE_OK ){
+      chunkStoreClose(cs);
+      return rc;
+    }
+  }
+#if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
+  {
+    int pending = 0;
+    rc = csWasmReplacementPending(cs, &pending);
+    if( rc==SQLITE_OK && pending && deferBusy && !cs->readOnly ){
+      rc = csReadUnlock(cs, pReadLock);
+      if( rc==SQLITE_OK ) rc = csWasmRecoverReplacement(cs);
+      if( rc==SQLITE_OK ) rc = csReadLock(cs, pReadLock);
+      if( rc==SQLITE_OK ) rc = csWasmReplacementPending(cs, &pending);
+    }
+    if( rc==SQLITE_OK && pending ){
+      rc = cs->readOnly ? SQLITE_READONLY_RECOVERY : SQLITE_BUSY_RECOVERY;
+    }
+    if( rc!=SQLITE_OK ){
+      csReadUnlock(cs, pReadLock);
+      chunkStoreClose(cs);
+      return rc;
+    }
+  }
+#endif
+  rc = csReadManifest(cs);
+  /* Stock defers NOTADB and damaged headers until first use; keep bytes. */
+  if( rc==SQLITE_NOTADB || rc==SQLITE_CORRUPT ){
+    if( rc==SQLITE_NOTADB ){
+      cs->notADatabase = 1;
+    }else{
+      cs->corruptHeader = 1;
+      cs->corruptMidStream = 1;
+    }
+    cs->index.nChunks = 0;
+    cs->index.iIndexOffset = 0;
+    cs->index.nIndexSize = 0;
+    cs->wal.iWalOffset = CHUNK_MANIFEST_SIZE;
+    csCaptureDamageFinger(cs);
+    csMarkRefsCommitted(cs);
+    *pbEarlyReturn = 1;
+    return SQLITE_OK;
+  }
+  if( rc != SQLITE_OK ) goto fail_unlock;
+
+  if( pRetryLocked && pReadLock->pFile && !pReadLock->zName ){
+    rc = csReadOpenBoundary(cs, &iSnapshotEnd, &snapshotRefs);
+    if( rc==SQLITE_OK && iSnapshotEnd>=0 ) rc = csReadUnlock(cs, pReadLock);
+    if( rc!=SQLITE_OK ) goto fail_unlock;
+  }
+  {
+    int loadedCheckpoint = 0;
+    i64 iSkipStart = 0;
+    i64 iSkipEnd = 0;
+    if( pRetryLocked ) doltliteTestPause("DOLTLITE_PAUSE_READONLY_OPEN_REPLAY");
+    rc = csTryLoadWalCheckpoint(cs, &loadedCheckpoint,
+                                &iSkipStart, &iSkipEnd, iSnapshotEnd);
+    if( rc==SQLITE_OK && !loadedCheckpoint ) rc = csReadIndex(cs);
+    if( rc==SQLITE_OK && !loadedCheckpoint ){
+      rc = csReplayWalSkipping(cs, iSkipStart, iSkipEnd, iSnapshotEnd);
+    }
+  }
+  if( iSnapshotEnd>=0 ){
+    int moved = 0;
+    int movedRc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED,
+                                       &moved);
+    if( rc!=SQLITE_NOMEM && (moved
+     || (rc==SQLITE_OK && (movedRc!=SQLITE_OK || cs->corruptMidStream
+         || cs->wal.nWalData!=iSnapshotEnd-cs->wal.iWalOffset
+         || prollyHashCompare(&snapshotRefs, &cs->refs.refsHash)!=0))) ){
+      *pRetryLocked = 1;
+      rc = SQLITE_BUSY;
+      goto fail_unlock;
+    }
+  }
+  if( rc != SQLITE_OK ) goto fail_unlock;
+
+  if( prollyHashIsEmpty(&cs->refs.refsHash) && cs->index.nIndexSize>0 ){
+    rc = SQLITE_CORRUPT;
+    goto fail_unlock;
+  }
+
+  if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
+    u8 *refsData = 0;
+    int nRefsData = 0;
+    rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+    if( rc==SQLITE_OK ){
+      rc = csDeserializeRefs(cs, refsData, nRefsData);
+      sqlite3_free(refsData);
+    }
+    if( rc!=SQLITE_OK ) goto fail_unlock;
+  }
+  rc = csEnsureDefaultBranch(cs);
+  if( rc!=SQLITE_OK ) goto fail_unlock;
+  return SQLITE_OK;
+
+fail_unlock:
+  csReadUnlock(cs, pReadLock);
+  chunkStoreClose(cs);
+  return rc;
+}
+
+static int csOpenCheckNewFileParent(
+  ChunkStore *cs,
+  sqlite3_vfs *pVfs,
+  int flags,
+  int emptyFile
+){
+  const char *zPath = cs->file.zFilename;
+  const char *zSlash = strrchr(zPath, '/');
+  int parentOk = 1;
+  int rc;
+
+  if( !emptyFile && !(flags & SQLITE_OPEN_CREATE) ){
+    return SQLITE_CANTOPEN;
+  }
+  /* Report a missing parent at open. Probe both access modes: Windows can
+  ** miss an empty directory and WASM VFSes can reject READWRITE on one.
+  ** An I/O error is inconclusive. */
+#ifdef _WIN32
+  {
+    const char *zB = strrchr(zPath, '\\');
+    if( zB && (!zSlash || zB>zSlash) ) zSlash = zB;
+  }
+#endif
+  if( zSlash && zSlash!=zPath ){
+    int nDir = (int)(zSlash - zPath);
+    int canWrite = 0;
+    int exists = 0;
+    char *zDir = (char*)sqlite3_malloc(nDir + 1);
+    if( !zDir ) return SQLITE_NOMEM;
+    memcpy(zDir, zPath, (size_t)nDir);
+    zDir[nDir] = 0;
+    rc = sqlite3OsAccess(pVfs, zDir, SQLITE_ACCESS_READWRITE, &canWrite);
+    if( rc==SQLITE_OK && !canWrite ){
+      rc = sqlite3OsAccess(pVfs, zDir, SQLITE_ACCESS_EXISTS, &exists);
+#if SQLITE_OS_UNIX && !defined(__EMSCRIPTEN__)
+      /* A new file cannot be created here. An existing empty file
+      ** still opens, as it does in stock. */
+      if( !emptyFile ) exists = 0;
+#endif
+    }
+    sqlite3_free(zDir);
+    if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+      return rc;
+    }
+    if( rc==SQLITE_OK ){
+      parentOk = canWrite || exists;
+      if( !parentOk ){
+        /* OsOpen so the VFS logs the create-path failure (oserror-1.3.2). */
+        sqlite3_file *pProbe = 0;
+        int openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+                      | SQLITE_OPEN_MAIN_DB
+                      | (flags & SQLITE_OPEN_NOFOLLOW);
+        (void)csOpenFile(pVfs, cs->file.zFilename, &pProbe, openFlags, 0);
+        if( pProbe ) sqlite3OsCloseFree(pProbe);
+        return SQLITE_CANTOPEN;
+      }
+    }
+    /* Probe IOERR: defer the open. */
+  }
+  return SQLITE_OK;
+}
+
 static int csOpen(
   ChunkStore *cs,
   sqlite3_vfs *pVfs,
@@ -884,231 +1124,15 @@ static int csOpen(
   }
 
   if( exists ){
-    int wantReadOnly = (flags & SQLITE_OPEN_READONLY)!=0;
-    i64 iSnapshotEnd = -1;
-    ProllyHash snapshotRefs;
-    int openFlags = (wantReadOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE)
-                  | SQLITE_OPEN_MAIN_DB
-                  | (flags & SQLITE_OPEN_NOFOLLOW);
-    int outFlags = 0;
-    rc = csOpenFile(pVfs, cs->file.zFilename, &cs->file.pFile, openFlags, &outFlags);
-    if( rc != SQLITE_OK ){
-      /* Do not fall back to read-only after an OOM on the writable open. */
-      if( wantReadOnly || rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
-        chunkStoreClose(cs);
-        return rc;
-      }
-      openFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB
-                | (flags & SQLITE_OPEN_NOFOLLOW);
-      rc = csOpenFile(pVfs, cs->file.zFilename, &cs->file.pFile, openFlags, 0);
-      if( rc != SQLITE_OK ){
-        chunkStoreClose(cs);
-        return rc;
-      }
-      /* Probe the fallback handle so a directory fails at open. */
-      {
-        u8 probe;
-        if( sqlite3OsRead(cs->file.pFile, &probe, 1, 0)==SQLITE_IOERR_READ ){
-          chunkStoreClose(cs);
-          return SQLITE_CANTOPEN;
-        }
-      }
-      cs->readOnly = 1;
-    }else if( wantReadOnly || (outFlags & SQLITE_OPEN_READONLY) ){
-      /* Caller asked, or the VFS silently opened read-only. */
-      cs->readOnly = 1;
-    }else if( sqlite3OsDoltliteHasMultipleLinks(cs->file.pFile) ){
-      /* The graph lock is keyed by path and gc replaces the file by rename,
-      ** so writers through another hard link are neither serialized nor
-      ** kept on the same file. */
-      cs->readOnly = 1;
-    }
-
-    if( !cs->isBuffer && !cs->noReadLock ){
-      int retry = 0;
-      do {
-        rc = csReadLock(cs, pReadLock);
-        if( rc!=SQLITE_BUSY || retry++>=100 ) break;
-        csReadUnlock(cs, pReadLock);
-        sqlite3_sleep(1);
-      }while( rc==SQLITE_BUSY );
-      if( rc==SQLITE_BUSY && deferBusy ){
-        cs->openPending = 1;
-        return SQLITE_OK;
-      }
-      if( rc!=SQLITE_OK ){
-        chunkStoreClose(cs);
-        return rc;
-      }
-    }
-#if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
-    {
-      int pending = 0;
-      rc = csWasmReplacementPending(cs, &pending);
-      if( rc==SQLITE_OK && pending && deferBusy && !cs->readOnly ){
-        rc = csReadUnlock(cs, pReadLock);
-        if( rc==SQLITE_OK ) rc = csWasmRecoverReplacement(cs);
-        if( rc==SQLITE_OK ) rc = csReadLock(cs, pReadLock);
-        if( rc==SQLITE_OK ) rc = csWasmReplacementPending(cs, &pending);
-      }
-      if( rc==SQLITE_OK && pending ){
-        rc = cs->readOnly ? SQLITE_READONLY_RECOVERY : SQLITE_BUSY_RECOVERY;
-      }
-      if( rc!=SQLITE_OK ){
-        csReadUnlock(cs, pReadLock);
-        chunkStoreClose(cs);
-        return rc;
-      }
-    }
-#endif
-    rc = csReadManifest(cs);
-    /* Stock defers NOTADB and damaged headers until first use; keep bytes. */
-    if( rc==SQLITE_NOTADB || rc==SQLITE_CORRUPT ){
-      if( rc==SQLITE_NOTADB ){
-        cs->notADatabase = 1;
-      }else{
-        cs->corruptHeader = 1;
-        cs->corruptMidStream = 1;
-      }
-      cs->index.nChunks = 0;
-      cs->index.iIndexOffset = 0;
-      cs->index.nIndexSize = 0;
-      cs->wal.iWalOffset = CHUNK_MANIFEST_SIZE;
-      csCaptureDamageFinger(cs);
-      csMarkRefsCommitted(cs);
-      return SQLITE_OK;
-    }
-    if( rc != SQLITE_OK ){
-      csReadUnlock(cs, pReadLock);
-      chunkStoreClose(cs);
-      return rc;
-    }
-
-    if( pRetryLocked && pReadLock->pFile && !pReadLock->zName ){
-      rc = csReadOpenBoundary(cs, &iSnapshotEnd, &snapshotRefs);
-      if( rc==SQLITE_OK && iSnapshotEnd>=0 ) rc = csReadUnlock(cs, pReadLock);
-      if( rc!=SQLITE_OK ){
-        csReadUnlock(cs, pReadLock);
-        chunkStoreClose(cs);
-        return rc;
-      }
-    }
-    {
-      int loadedCheckpoint = 0;
-      i64 iSkipStart = 0;
-      i64 iSkipEnd = 0;
-      if( pRetryLocked ) doltliteTestPause("DOLTLITE_PAUSE_READONLY_OPEN_REPLAY");
-      rc = csTryLoadWalCheckpoint(cs, &loadedCheckpoint,
-                                  &iSkipStart, &iSkipEnd, iSnapshotEnd);
-      if( rc==SQLITE_OK && !loadedCheckpoint ) rc = csReadIndex(cs);
-      if( rc==SQLITE_OK && !loadedCheckpoint ){
-        rc = csReplayWalSkipping(cs, iSkipStart, iSkipEnd, iSnapshotEnd);
-      }
-    }
-    if( iSnapshotEnd>=0 ){
-      int moved = 0;
-      int movedRc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED,
-                                         &moved);
-      if( rc!=SQLITE_NOMEM && (moved
-       || (rc==SQLITE_OK && (movedRc!=SQLITE_OK || cs->corruptMidStream
-           || cs->wal.nWalData!=iSnapshotEnd-cs->wal.iWalOffset
-           || prollyHashCompare(&snapshotRefs, &cs->refs.refsHash)!=0))) ){
-        *pRetryLocked = 1;
-        csReadUnlock(cs, pReadLock);
-        chunkStoreClose(cs);
-        return SQLITE_BUSY;
-      }
-    }
-    if( rc != SQLITE_OK ){
-      csReadUnlock(cs, pReadLock);
-      chunkStoreClose(cs);
-      return rc;
-    }
-
-    if( prollyHashIsEmpty(&cs->refs.refsHash) && cs->index.nIndexSize>0 ){
-      csReadUnlock(cs, pReadLock);
-      chunkStoreClose(cs);
-      return SQLITE_CORRUPT;
-    }
-
-    if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
-      u8 *refsData = 0; int nRefsData = 0;
-      rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
-      if( rc==SQLITE_OK ){
-        rc = csDeserializeRefs(cs, refsData, nRefsData);
-        sqlite3_free(refsData);
-      }
-      if( rc!=SQLITE_OK ){
-        csReadUnlock(cs, pReadLock);
-        chunkStoreClose(cs);
-        return rc;
-      }
-    }
-    rc = csEnsureDefaultBranch(cs);
-    if( rc!=SQLITE_OK ){
-      csReadUnlock(cs, pReadLock);
-      chunkStoreClose(cs);
-      return rc;
-    }
+    int bEarlyReturn = 0;
+    rc = csOpenLoadExistingStore(cs, pVfs, flags, deferBusy, pReadLock,
+                                 pRetryLocked, &bEarlyReturn);
+    if( rc!=SQLITE_OK || bEarlyReturn ) return rc;
   }else{
-    if( !emptyFile && !(flags & SQLITE_OPEN_CREATE) ){
+    rc = csOpenCheckNewFileParent(cs, pVfs, flags, emptyFile);
+    if( rc!=SQLITE_OK ){
       chunkStoreClose(cs);
-      return SQLITE_CANTOPEN;
-    }
-    /* Report a missing parent at open. Probe both access modes: Windows can
-    ** miss an empty directory and WASM VFSes can reject READWRITE on one.
-    ** An I/O error is inconclusive. */
-    {
-      const char *zPath = cs->file.zFilename;
-      const char *zSlash = strrchr(zPath, '/');
-      int parentOk = 1;
-#ifdef _WIN32
-      {
-        const char *zB = strrchr(zPath, '\\');
-        if( zB && (!zSlash || zB>zSlash) ) zSlash = zB;
-      }
-#endif
-      if( zSlash && zSlash!=zPath ){
-        int nDir = (int)(zSlash - zPath);
-        int canWrite = 0;
-        int exists = 0;
-        char *zDir = (char*)sqlite3_malloc(nDir + 1);
-        if( !zDir ){
-          chunkStoreClose(cs);
-          return SQLITE_NOMEM;
-        }
-        memcpy(zDir, zPath, (size_t)nDir);
-        zDir[nDir] = 0;
-        rc = sqlite3OsAccess(pVfs, zDir, SQLITE_ACCESS_READWRITE, &canWrite);
-        if( rc==SQLITE_OK && !canWrite ){
-          rc = sqlite3OsAccess(pVfs, zDir, SQLITE_ACCESS_EXISTS, &exists);
-#if SQLITE_OS_UNIX && !defined(__EMSCRIPTEN__)
-          /* A new file cannot be created here. An existing empty file
-          ** still opens, as it does in stock. */
-          if( !emptyFile ) exists = 0;
-#endif
-        }
-        sqlite3_free(zDir);
-        if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
-          chunkStoreClose(cs);
-          return rc;
-        }
-        if( rc==SQLITE_OK ){
-          parentOk = canWrite || exists;
-          if( !parentOk ){
-            /* OsOpen so the VFS logs the create-path failure (oserror-1.3.2). */
-            sqlite3_file *pProbe = 0;
-            int openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-                          | SQLITE_OPEN_MAIN_DB
-                          | (flags & SQLITE_OPEN_NOFOLLOW);
-            (void)csOpenFile(pVfs, cs->file.zFilename, &pProbe, openFlags, 0);
-            if( pProbe ) sqlite3OsCloseFree(pProbe);
-            chunkStoreClose(cs);
-            return SQLITE_CANTOPEN;
-          }
-        }
-        /* Probe IOERR: defer the open. */
-      }
+      return rc;
     }
     cs->index.nChunks = 0;
     cs->index.iIndexOffset = 0;

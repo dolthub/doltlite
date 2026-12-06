@@ -482,41 +482,32 @@ static int btreeFindStoreOwner(
   return SQLITE_OK;
 }
 
-static int prollyBtreeOpenImpl(
-  sqlite3_vfs *pVfs,
-  const char *zFilename,
-  sqlite3 *db,
-  Btree **ppBtree,
-  int flags,
-  int vfsFlags
-){
-  Btree *p = 0;
-  BtShared *pBt = 0;
-  BtreeBranchState state;
-  int rc = SQLITE_OK;
+typedef struct BtreeOpenTarget BtreeOpenTarget;
+struct BtreeOpenTarget {
+  sqlite3_vfs *pVfs;
+  const char *zFilename;
+  const char *zOpenFilename;
+  const char *zBranchFromPath;
+  char *zStoreFilename;
+  char *zSharedFilename;
+  int vfsFlags;
   int useOrig;
-  int useOriginSource = 0;
-  int hasMainBtree;
-  u8 poisonAfterOpen = 0;
-  char *zStoreFilename = 0;
-  char *zSharedFilename = 0;
-  char *zResolvedBranch = 0;
-  const char *zBranchFromPath = 0;
-  const char *zOpenFilename = zFilename;
-  int bStoreUri = 0;
+  int useOriginSource;
+  int bStoreUri;
+};
+
+static int btreeResolveOpenTarget(
+  sqlite3 *db,
+  int flags,
+  BtreeOpenTarget *pT
+){
+  int rc = SQLITE_OK;
   int bProbeFile = 0;
-  int bStoreOpen = 0;
-  int bCacheInit = 0;
-  int bBtreeReady = 0;
 
-  *ppBtree = 0;
-  memset(&state, 0, sizeof(state));
-  hasMainBtree = db && db->nDb>0 && db->aDb[0].pBt!=0;
-
-  useOrig = !zFilename || zFilename[0]=='\0'
-   || (strcmp(zFilename, ":memory:")==0 && db->aDb[0].pBt!=0)
+  pT->useOrig = !pT->zFilename || pT->zFilename[0]=='\0'
+   || (strcmp(pT->zFilename, ":memory:")==0 && db->aDb[0].pBt!=0)
    || (flags & BTREE_SINGLE)
-   || (vfsFlags & SQLITE_OPEN_TEMP_DB)
+   || (pT->vfsFlags & SQLITE_OPEN_TEMP_DB)
    /* VACUUM copies pages; the target must match the legacy source engine. */
    || (db && (db->mDbFlags & DBFLAG_VacuumOrig)!=0)
    /* sqlite3_deserialize reopening a stock image over memdb: the pager gets
@@ -526,24 +517,25 @@ static int prollyBtreeOpenImpl(
   ** VACUUM INTO). Ignored once the file has content. sqlite3_uri_parameter
   ** only works on ParseUri names (MAIN_DB / ATTACH); a plain C string is
   ** under-read. */
-  if( !useOrig && (vfsFlags & SQLITE_OPEN_MAIN_DB)!=0 ){
-    const char *zEngine = sqlite3_uri_parameter(zFilename, "doltlite_engine");
-    useOriginSource = sqlite3_uri_boolean(zFilename, "lazy_origin", 0);
-    if( sqlite3_uri_boolean(zFilename, "immutable", 0)
-     && (vfsFlags & SQLITE_OPEN_MEMORY)==0
-     && strcmp(zFilename, ":memory:")!=0
-     && !sqlite3IsMemdb(pVfs) ){
-      vfsFlags &= ~(SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
-      vfsFlags |= SQLITE_OPEN_READONLY;
+  if( !pT->useOrig && (pT->vfsFlags & SQLITE_OPEN_MAIN_DB)!=0 ){
+    const char *zEngine = sqlite3_uri_parameter(pT->zFilename, "doltlite_engine");
+    pT->useOriginSource = sqlite3_uri_boolean(pT->zFilename, "lazy_origin", 0);
+    if( sqlite3_uri_boolean(pT->zFilename, "immutable", 0)
+     && (pT->vfsFlags & SQLITE_OPEN_MEMORY)==0
+     && strcmp(pT->zFilename, ":memory:")!=0
+     && !sqlite3IsMemdb(pT->pVfs) ){
+      pT->vfsFlags &= ~(SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
+      pT->vfsFlags |= SQLITE_OPEN_READONLY;
     }
     if( zEngine && sqlite3StrICmp(zEngine, "sqlite")==0 ){
-      if( (vfsFlags & SQLITE_OPEN_MEMORY)!=0 || strcmp(zFilename, ":memory:")==0 ){
-        useOrig = 1;
+      if( (pT->vfsFlags & SQLITE_OPEN_MEMORY)!=0
+       || strcmp(pT->zFilename, ":memory:")==0 ){
+        pT->useOrig = 1;
       }else{
         int hasContent = 1;
-        rc = doltliteFileHasContent(pVfs, zFilename, &hasContent);
+        rc = doltliteFileHasContent(pT->pVfs, pT->zFilename, &hasContent);
         if( rc!=SQLITE_OK ) return rc;
-        if( !hasContent ) useOrig = 1;
+        if( !hasContent ) pT->useOrig = 1;
       }
     }
   }
@@ -551,111 +543,120 @@ static int prollyBtreeOpenImpl(
   ** mode=memory (or :memory:) under shared cache, or the memdb VFS with a
   ** leading slash. Route those onto the shared-memory VFS as an ordinary
   ** named file so every connection reads and writes the same store. */
-  if( !useOrig && sqlite3IsMemdb(pVfs) && zFilename[0]!='/' ){
+  if( !pT->useOrig && sqlite3IsMemdb(pT->pVfs) && pT->zFilename[0]!='/' ){
     /* A slash-less memdb name is private in stock too; keep it in the
     ** connection's own memory store. */
-    pVfs = sqlite3_vfs_find(0);
-    zOpenFilename = ":memory:";
-    vfsFlags |= SQLITE_OPEN_MEMORY;
-  }else if( !useOrig
-   && (sqlite3IsMemdb(pVfs)
-       || (((vfsFlags & SQLITE_OPEN_SHAREDCACHE)!=0
-            || ((vfsFlags & SQLITE_OPEN_PRIVATECACHE)==0
+    pT->pVfs = sqlite3_vfs_find(0);
+    pT->zOpenFilename = ":memory:";
+    pT->vfsFlags |= SQLITE_OPEN_MEMORY;
+  }else if( !pT->useOrig
+   && (sqlite3IsMemdb(pT->pVfs)
+       || (((pT->vfsFlags & SQLITE_OPEN_SHAREDCACHE)!=0
+            || ((pT->vfsFlags & SQLITE_OPEN_PRIVATECACHE)==0
                 && sqlite3GlobalConfig.sharedCacheEnabled))
-           && (vfsFlags & SQLITE_OPEN_URI)!=0
-           && ((vfsFlags & SQLITE_OPEN_MEMORY)!=0
-               || strcmp(zFilename, ":memory:")==0))) ){
-    int n = sqlite3Strlen30(zFilename);
-    int bSlash = zFilename[0]=='/';
-    zSharedFilename = sqlite3_malloc(n + 3);
-    if( !zSharedFilename ) return SQLITE_NOMEM;
-    zSharedFilename[0] = '/';
-    memcpy(zSharedFilename + (bSlash ? 0 : 1), zFilename, n);
-    zSharedFilename[n + (bSlash ? 0 : 1)] = 0;
-    zSharedFilename[n + (bSlash ? 0 : 1) + 1] = 0;
-    pVfs = sqlite3DoltliteSharedMemVfs();
-    rc = doltliteResolveOpenBranchPath(pVfs, zSharedFilename, &zStoreFilename,
-                                       &zBranchFromPath);
-    if( rc!=SQLITE_OK ) goto open_err;
-    zOpenFilename = zStoreFilename ? zStoreFilename : zSharedFilename;
-    /* mode=memory replaces the access mode; the store still needs to create. */
-    vfsFlags &= ~SQLITE_OPEN_MEMORY;
-    if( (vfsFlags & SQLITE_OPEN_READONLY)==0 ){
-      vfsFlags |= SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-    }
-  }else if( !useOrig ){
-    rc = doltliteResolveOpenBranchPath(pVfs, zFilename, &zStoreFilename,
-                                       &zBranchFromPath);
+           && (pT->vfsFlags & SQLITE_OPEN_URI)!=0
+           && ((pT->vfsFlags & SQLITE_OPEN_MEMORY)!=0
+               || strcmp(pT->zFilename, ":memory:")==0))) ){
+    int n = sqlite3Strlen30(pT->zFilename);
+    int bSlash = pT->zFilename[0]=='/';
+    pT->zSharedFilename = sqlite3_malloc(n + 3);
+    if( !pT->zSharedFilename ) return SQLITE_NOMEM;
+    pT->zSharedFilename[0] = '/';
+    memcpy(pT->zSharedFilename + (bSlash ? 0 : 1), pT->zFilename, n);
+    pT->zSharedFilename[n + (bSlash ? 0 : 1)] = 0;
+    pT->zSharedFilename[n + (bSlash ? 0 : 1) + 1] = 0;
+    pT->pVfs = sqlite3DoltliteSharedMemVfs();
+    rc = doltliteResolveOpenBranchPath(pT->pVfs, pT->zSharedFilename,
+                                       &pT->zStoreFilename,
+                                       &pT->zBranchFromPath);
     if( rc!=SQLITE_OK ) return rc;
-    if( zStoreFilename ) zOpenFilename = zStoreFilename;
+    pT->zOpenFilename = pT->zStoreFilename ? pT->zStoreFilename
+                                           : pT->zSharedFilename;
+    /* mode=memory replaces the access mode; the store still needs to create. */
+    pT->vfsFlags &= ~SQLITE_OPEN_MEMORY;
+    if( (pT->vfsFlags & SQLITE_OPEN_READONLY)==0 ){
+      pT->vfsFlags |= SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    }
+  }else if( !pT->useOrig ){
+    rc = doltliteResolveOpenBranchPath(pT->pVfs, pT->zFilename,
+                                       &pT->zStoreFilename,
+                                       &pT->zBranchFromPath);
+    if( rc!=SQLITE_OK ) return rc;
+    if( pT->zStoreFilename ) pT->zOpenFilename = pT->zStoreFilename;
     bProbeFile = 1;
   }
-  if( !useOrig && zOpenFilename!=zFilename && (vfsFlags & SQLITE_OPEN_URI)!=0 ){
+  if( !pT->useOrig && pT->zOpenFilename!=pT->zFilename
+   && (pT->vfsFlags & SQLITE_OPEN_URI)!=0 ){
     char *zUri = 0;
-    rc = doltliteUriStoreFilename(zOpenFilename, zFilename, &zUri);
-    if( rc!=SQLITE_OK ) goto open_err;
-    sqlite3_free(zStoreFilename);
-    zOpenFilename = zStoreFilename = zUri;
-    bStoreUri = 1;
+    rc = doltliteUriStoreFilename(pT->zOpenFilename, pT->zFilename, &zUri);
+    if( rc!=SQLITE_OK ) return rc;
+    sqlite3_free(pT->zStoreFilename);
+    pT->zOpenFilename = pT->zStoreFilename = zUri;
+    pT->bStoreUri = 1;
   }
   if( bProbeFile ){
-    rc = origBtreeIsSqliteFile(pVfs, zOpenFilename, &useOrig);
-    if( rc==SQLITE_OK && !useOrig && !zStoreFilename ){
-      rc = doltliteEmptyFileInSqliteCreation(pVfs, zOpenFilename, &useOrig);
+    rc = origBtreeIsSqliteFile(pT->pVfs, pT->zOpenFilename, &pT->useOrig);
+    if( rc==SQLITE_OK && !pT->useOrig && !pT->zStoreFilename ){
+      rc = doltliteEmptyFileInSqliteCreation(pT->pVfs, pT->zOpenFilename,
+                                             &pT->useOrig);
     }
-    if( rc==SQLITE_OK && !useOrig && !zStoreFilename ){
-      rc = doltliteTornSqliteFile(pVfs, zOpenFilename, &useOrig);
+    if( rc==SQLITE_OK && !pT->useOrig && !pT->zStoreFilename ){
+      rc = doltliteTornSqliteFile(pT->pVfs, pT->zOpenFilename, &pT->useOrig);
     }
-    if( useOrig && zStoreFilename ){
-      useOrig = 0;
+    if( pT->useOrig && pT->zStoreFilename ){
+      pT->useOrig = 0;
     }
-    if( rc!=SQLITE_OK ) goto open_err;
+    if( rc!=SQLITE_OK ) return rc;
   }
-  if( useOrig ){
-    p = sqlite3_malloc(sizeof(Btree));
-    if( !p ){
-      rc = SQLITE_NOMEM;
-      goto open_err;
-    }
-    memset(p, 0, sizeof(*p));
-    p->db = db;
-    p->pOps = &origBtreeVtOps;
-    rc = origBtreeOpen(pVfs, zFilename, db, &p->pOrigBtree, flags, vfsFlags);
-    if( rc!=SQLITE_OK ) goto open_err;
-    *ppBtree = p;  /* registerDoltiteFunctions reads db->aDb[0].pBt */
-    bBtreeReady = 1;
-    rc = hasMainBtree ? SQLITE_OK : registerDoltiteFunctions(db);
-    if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
-      *ppBtree = 0;
-      goto open_err;
-    }
-    releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-    return SQLITE_OK;
-  }
+  return SQLITE_OK;
+}
+
+static int btreeOpenOrig(
+  const BtreeOpenTarget *pT,
+  sqlite3 *db,
+  int flags,
+  int hasMainBtree,
+  Btree **ppBtree
+){
+  Btree *p;
+  int rc;
 
   p = sqlite3_malloc(sizeof(Btree));
-  if( !p ){
-    rc = SQLITE_NOMEM;
-    goto open_err;
-  }
+  if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
-
-  pBt = sqlite3_malloc(sizeof(BtShared));
-  if( !pBt ){
-    rc = SQLITE_NOMEM;
-    goto open_err;
+  p->db = db;
+  p->pOps = &origBtreeVtOps;
+  rc = origBtreeOpen(pT->pVfs, pT->zFilename, db, &p->pOrigBtree,
+                     flags, pT->vfsFlags);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(p);
+    return rc;
   }
-  memset(pBt, 0, sizeof(*pBt));
-  pBt->pStore = &pBt->store;
-
-  if( !zFilename || zFilename[0]=='\0' ){
-    zFilename = ":memory:";
-    zOpenFilename = zFilename;
+  *ppBtree = p;  /* registerDoltiteFunctions reads db->aDb[0].pBt */
+  rc = hasMainBtree ? SQLITE_OK : registerDoltiteFunctions(db);
+  if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+    *ppBtree = 0;
+    sqlite3BtreeClose(p);
+    return rc;
   }
+  return SQLITE_OK;
+}
 
-  if( !useOriginSource ){
-    rc = btreeFindStoreOwner(db, pVfs, zOpenFilename, zBranchFromPath,
-                             vfsFlags, &pBt->pStoreOwner);
+static int btreeOpenInitStoreAndShared(
+  Btree *p,
+  BtShared *pBt,
+  sqlite3 *db,
+  const BtreeOpenTarget *pT,
+  int *pbStoreOpen,
+  int *pbCacheInit,
+  u8 *pPoisonAfterOpen
+){
+  int rc = SQLITE_OK;
+
+  if( !pT->useOriginSource ){
+    rc = btreeFindStoreOwner(db, pT->pVfs, pT->zOpenFilename,
+                             pT->zBranchFromPath, pT->vfsFlags,
+                             &pBt->pStoreOwner);
   }
   if( rc==SQLITE_OK ){
     if( pBt->pStoreOwner ){
@@ -663,33 +664,32 @@ static int prollyBtreeOpenImpl(
       pBt->pStoreOwner->nRef++;
       chunkStoreAttachWsSession(pBt->pStore, &pBt->wsSession);
     }else{
-      rc = chunkStoreOpenDeferred(pBt->pStore, pVfs, zOpenFilename, vfsFlags);
+      rc = chunkStoreOpenDeferred(pBt->pStore, pT->pVfs, pT->zOpenFilename,
+                                  pT->vfsFlags);
     }
   }
-  if( rc!=SQLITE_OK ) goto open_err;
-  bStoreOpen = 1;
-  if( useOriginSource ){
+  if( rc!=SQLITE_OK ) return rc;
+  *pbStoreOpen = 1;
+  if( pT->useOriginSource ){
     rc = doltliteOriginSourceEnable(pBt->pStore, db, 0);
-    if( rc!=SQLITE_OK ) goto open_err;
+    if( rc!=SQLITE_OK ) return rc;
   }
   /* Serve the recovered prefix to open-time catalog reads, then re-arm. */
   if( pBt->pStoreOwner ){
     rc = prollyCacheInit(&pBt->cache, PROLLY_DEFAULT_CACHE_BYTES);
   }else{
-    poisonAfterOpen = pBt->pStore->corruptMidStream;
+    *pPoisonAfterOpen = pBt->pStore->corruptMidStream;
     pBt->pStore->corruptMidStream = 0;
     rc = prollyCacheInit(&pBt->cache, PROLLY_DEFAULT_CACHE_BYTES
         - csIndexCacheSetBudget(pBt->pStore,
               csIndexCacheBudgetFor(pBt->pStore, PROLLY_DEFAULT_CACHE_BYTES)));
   }
-  if( rc!=SQLITE_OK ) goto open_err;
-  bCacheInit = 1;
+  if( rc!=SQLITE_OK ) return rc;
+  *pbCacheInit = 1;
 
-  pBt->pPagerShim = pagerShimCreate(pVfs, zOpenFilename, chunkFileGetHandle(&pBt->pStore->file));
-  if( !pBt->pPagerShim ){
-    rc = SQLITE_NOMEM;
-    goto open_err;
-  }
+  pBt->pPagerShim = pagerShimCreate(pT->pVfs, pT->zOpenFilename,
+                                    chunkFileGetHandle(&pBt->pStore->file));
+  if( !pBt->pPagerShim ) return SQLITE_NOMEM;
   pagerShimSetStore(pBt->pPagerShim, pBt->pStore, &pBt->cache);
   pBt->cache.pStats = &pBt->stats;
   pBt->pPagerShim->pStats = &pBt->stats;
@@ -719,132 +719,214 @@ static int prollyBtreeOpenImpl(
   }
 
   initDefaultMeta(p);
+  return SQLITE_OK;
+}
 
-  {
-    ProllyHash branchCommit;
-    ProllyHash revisionCatalog;
-    u8 bDeferredOpen = 0;
-    u8 bDeferredRevision = 0;
-    int eMissing = OPEN_REVISION_MISSING_NONE;
-    const char *zDef = zBranchFromPath ? zBranchFromPath :
-      chunkStoreGetDefaultBranch(pBt->pStore);
-    if( !zDef ) zDef = "main";
-    memset(&branchCommit, 0, sizeof(branchCommit));
-    memset(&revisionCatalog, 0, sizeof(revisionCatalog));
-    if( zBranchFromPath && !pBt->pStore->openPending ){
-      rc = doltliteResolveOpenRevision(pBt->pStore, zDef, &branchCommit,
-                                       &revisionCatalog, &zResolvedBranch,
-                                       &eMissing);
+static int btreeOpenLoadInitialState(
+  Btree *p,
+  BtShared *pBt,
+  sqlite3 *db,
+  const char **pzBranchFromPath,
+  char **pzResolvedBranch,
+  BtreeBranchState *pState
+){
+  ProllyHash branchCommit;
+  ProllyHash revisionCatalog;
+  u8 bDeferredOpen = 0;
+  u8 bDeferredRevision = 0;
+  int eMissing = OPEN_REVISION_MISSING_NONE;
+  int rc = SQLITE_OK;
+  const char *zBranchFromPath = *pzBranchFromPath;
+  const char *zDef = zBranchFromPath ? zBranchFromPath :
+    chunkStoreGetDefaultBranch(pBt->pStore);
+
+  if( !zDef ) zDef = "main";
+  memset(&branchCommit, 0, sizeof(branchCommit));
+  memset(&revisionCatalog, 0, sizeof(revisionCatalog));
+  if( zBranchFromPath && !pBt->pStore->openPending ){
+    rc = doltliteResolveOpenRevision(pBt->pStore, zDef, &branchCommit,
+                                     &revisionCatalog, pzResolvedBranch,
+                                     &eMissing);
 #if DOLTLITE_ENABLE_CHUNK_SOURCE
-      if( rc==SQLITE_NOTFOUND && zResolvedBranch
+    if( rc==SQLITE_NOTFOUND && *pzResolvedBranch
+     && !chunkStoreOriginSourceEnabled(pBt->pStore) ){
+      bDeferredOpen = 1;
+      rc = SQLITE_OK;
+    }else if( rc==SQLITE_NOTFOUND
+     && !chunkStoreOriginSourceEnabled(pBt->pStore)
+     && (eMissing==OPEN_REVISION_MISSING_CHUNK
+         || (eMissing==OPEN_REVISION_MISSING_HASH
+             && doltliteStoreLacksRefCommit(pBt->pStore))) ){
+      sqlite3_free(chunkStoreSourceTakeError(pBt->pStore, 0));
+      sqlite3_free(chunkStoreTakeMissingChunkError(pBt->pStore));
+      bDeferredRevision = 1;
+      rc = SQLITE_OK;
+    }
+#endif
+  }
+  if( zBranchFromPath && rc!=SQLITE_OK ){
+    int openRc;
+    if( rc==SQLITE_NOTFOUND && eMissing!=OPEN_REVISION_MISSING_NONE ){
+      rc = btreeOpenRevisionMissingError(db, pBt->pStore, zDef, eMissing);
+    }else{
+      rc = btreeApplyChunkSourceError(db, pBt->pStore, rc);
+    }
+    if( rc==SQLITE_CANTOPEN ){
+      openRc = rc;
+    }else if( rc==SQLITE_NOTFOUND ){
+      openRc = SQLITE_CANTOPEN;
+      sqlite3ErrorWithMsg(db, openRc,
+                          "branch or revision \"%s\" not found", zDef);
+    }else{
+      openRc = rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM
+             || rc==SQLITE_IOERR_CHUNK_SOURCE ? rc : SQLITE_ERROR;
+      if( openRc==SQLITE_ERROR ){
+        sqlite3ErrorWithMsg(db, openRc,
+                            "unable to select branch \"%s\"", zDef);
+      }
+    }
+    return openRc;
+  }
+  if( *pzResolvedBranch ){
+    zDef = zBranchFromPath = *pzResolvedBranch;
+    *pzBranchFromPath = zBranchFromPath;
+  }
+  if( pBt->pStore->openPending || bDeferredRevision ){
+    memset(pState, 0, sizeof(*pState));
+    bDeferredOpen = 1;
+  }else if( zBranchFromPath && !*pzResolvedBranch ){
+    memset(pState, 0, sizeof(*pState));
+    pState->catalog = revisionCatalog;
+    pState->stagedCatalog = revisionCatalog;
+    pState->headCommit = branchCommit;
+    p->isDetached = 1;
+    rc = SQLITE_OK;
+  }else{
+    rc = btreeLoadBranchState(pBt->pStore, zDef, 1, pState);
+    if( rc==SQLITE_OK ){
+      CsWsSession *pPrior = chunkStoreUseWsSession(pBt->pStore,
+          pBt->pStoreOwner ? &pBt->wsSession : 0);
+      chunkStoreAdoptWorkingSetBasis(pBt->pStore, zDef);
+      chunkStoreUseWsSession(pBt->pStore, pPrior);
+    }
+#if DOLTLITE_ENABLE_CHUNK_SOURCE
+    if( rc==SQLITE_NOTFOUND
+     && !chunkStoreOriginSourceEnabled(pBt->pStore) ){
+      bDeferredOpen = 1;
+      rc = SQLITE_OK;
+    }
+#endif
+  }
+  if( rc!=SQLITE_OK ){
+    return btreeApplyChunkSourceError(db, pBt->pStore, rc);
+  }
+  if( !bDeferredOpen && !prollyHashIsEmpty(&pState->catalog) ){
+    u8 *catData = 0;
+    int nCatData = 0;
+    rc = chunkStoreGet(pBt->pStore, &pState->catalog, &catData, &nCatData);
+    if( rc==SQLITE_OK && catData ){
+      rc = deserializeCatalog(p, catData, nCatData);
+      sqlite3_free(catData);
+      if( rc!=SQLITE_OK ) return rc;
+    }else{
+      sqlite3_free(catData);
+#if DOLTLITE_ENABLE_CHUNK_SOURCE
+      if( rc==SQLITE_NOTFOUND && !p->isDetached
        && !chunkStoreOriginSourceEnabled(pBt->pStore) ){
         bDeferredOpen = 1;
         rc = SQLITE_OK;
-      }else if( rc==SQLITE_NOTFOUND
-       && !chunkStoreOriginSourceEnabled(pBt->pStore)
-       && (eMissing==OPEN_REVISION_MISSING_CHUNK
-           || (eMissing==OPEN_REVISION_MISSING_HASH
-               && doltliteStoreLacksRefCommit(pBt->pStore))) ){
-        sqlite3_free(chunkStoreSourceTakeError(pBt->pStore, 0));
-        sqlite3_free(chunkStoreTakeMissingChunkError(pBt->pStore));
-        bDeferredRevision = 1;
-        rc = SQLITE_OK;
       }
 #endif
-    }
-    if( zBranchFromPath && rc!=SQLITE_OK ){
-      int openRc;
-      if( rc==SQLITE_NOTFOUND && eMissing!=OPEN_REVISION_MISSING_NONE ){
-        rc = btreeOpenRevisionMissingError(db, pBt->pStore, zDef, eMissing);
-      }else{
+      if( rc==SQLITE_NOTFOUND && p->isDetached ){
+        rc = btreeOpenRevisionMissingError(db, pBt->pStore, zDef,
+                                           OPEN_REVISION_MISSING_CHUNK);
+      }else if( rc!=SQLITE_OK ){
         rc = btreeApplyChunkSourceError(db, pBt->pStore, rc);
       }
-      if( rc==SQLITE_CANTOPEN ){
-        openRc = rc;
-      }else if( rc==SQLITE_NOTFOUND ){
-        openRc = SQLITE_CANTOPEN;
-        sqlite3ErrorWithMsg(db, openRc,
-                            "branch or revision \"%s\" not found", zDef);
-      }else{
-        openRc = rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM
-               || rc==SQLITE_IOERR_CHUNK_SOURCE ? rc : SQLITE_ERROR;
-        if( openRc==SQLITE_ERROR ){
-          sqlite3ErrorWithMsg(db, openRc,
-                              "unable to select branch \"%s\"", zDef);
-        }
-      }
-      rc = openRc;
-      goto open_err;
+      if( rc!=SQLITE_OK ) return rc;
     }
-    if( zResolvedBranch ) zDef = zBranchFromPath = zResolvedBranch;
-    if( pBt->pStore->openPending || bDeferredRevision ){
-      memset(&state, 0, sizeof(state));
-      bDeferredOpen = 1;
-    }else if( zBranchFromPath && !zResolvedBranch ){
-      memset(&state, 0, sizeof(state));
-      state.catalog = revisionCatalog;
-      state.stagedCatalog = revisionCatalog;
-      state.headCommit = branchCommit;
-      p->isDetached = 1;
-      rc = SQLITE_OK;
-    }else{
-      rc = btreeLoadBranchState(pBt->pStore, zDef, 1, &state);
-      if( rc==SQLITE_OK ){
-        CsWsSession *pPrior = chunkStoreUseWsSession(pBt->pStore,
-            pBt->pStoreOwner ? &pBt->wsSession : 0);
-        chunkStoreAdoptWorkingSetBasis(pBt->pStore, zDef);
-        chunkStoreUseWsSession(pBt->pStore, pPrior);
-      }
-#if DOLTLITE_ENABLE_CHUNK_SOURCE
-      if( rc==SQLITE_NOTFOUND
-       && !chunkStoreOriginSourceEnabled(pBt->pStore) ){
-        bDeferredOpen = 1;
-        rc = SQLITE_OK;
-      }
-#endif
-    }
-    if( rc!=SQLITE_OK ){
-      rc = btreeApplyChunkSourceError(db, pBt->pStore, rc);
-      goto open_err;
-    }
-    if( !bDeferredOpen && !prollyHashIsEmpty(&state.catalog) ){
-      u8 *catData = 0;
-      int nCatData = 0;
-      rc = chunkStoreGet(pBt->pStore, &state.catalog, &catData, &nCatData);
-      if( rc==SQLITE_OK && catData ){
-        rc = deserializeCatalog(p, catData, nCatData);
-        sqlite3_free(catData);
-        if( rc!=SQLITE_OK ) goto open_err;
-      }else{
-        sqlite3_free(catData);
-#if DOLTLITE_ENABLE_CHUNK_SOURCE
-        if( rc==SQLITE_NOTFOUND && !p->isDetached
-         && !chunkStoreOriginSourceEnabled(pBt->pStore) ){
-          bDeferredOpen = 1;
-          rc = SQLITE_OK;
-        }
-#endif
-        if( rc==SQLITE_NOTFOUND && p->isDetached ){
-          rc = btreeOpenRevisionMissingError(db, pBt->pStore, zDef,
-                                             OPEN_REVISION_MISSING_CHUNK);
-        }else if( rc!=SQLITE_OK ){
-          rc = btreeApplyChunkSourceError(db, pBt->pStore, rc);
-        }
-        if( rc!=SQLITE_OK ) goto open_err;
-      }
-    }
-
-    if( bDeferredOpen ){
-      btreeClearBranchState(&state);
-    }else{
-      p->headCommit = state.headCommit;
-      btreeApplyBranchStateToSession(p, &state, 0);
-    }
-    p->bDeferredOpen = bDeferredOpen;
-    p->bDeferredDefaultBranch = pBt->pStore->openPending && !zBranchFromPath;
-    p->bDeferredRevision = (pBt->pStore->openPending || bDeferredRevision)
-                        && zBranchFromPath;
   }
+
+  if( bDeferredOpen ){
+    btreeClearBranchState(pState);
+  }else{
+    p->headCommit = pState->headCommit;
+    btreeApplyBranchStateToSession(p, pState, 0);
+  }
+  p->bDeferredOpen = bDeferredOpen;
+  p->bDeferredDefaultBranch = pBt->pStore->openPending && !zBranchFromPath;
+  p->bDeferredRevision = (pBt->pStore->openPending || bDeferredRevision)
+                      && zBranchFromPath;
+  return SQLITE_OK;
+}
+
+static int prollyBtreeOpenImpl(
+  sqlite3_vfs *pVfs,
+  const char *zFilename,
+  sqlite3 *db,
+  Btree **ppBtree,
+  int flags,
+  int vfsFlags
+){
+  Btree *p = 0;
+  BtShared *pBt = 0;
+  BtreeBranchState state;
+  BtreeOpenTarget target;
+  int rc = SQLITE_OK;
+  int hasMainBtree;
+  u8 poisonAfterOpen = 0;
+  char *zResolvedBranch = 0;
+  int bStoreOpen = 0;
+  int bCacheInit = 0;
+  int bBtreeReady = 0;
+
+  *ppBtree = 0;
+  memset(&state, 0, sizeof(state));
+  memset(&target, 0, sizeof(target));
+  target.pVfs = pVfs;
+  target.zFilename = zFilename;
+  target.zOpenFilename = zFilename;
+  target.vfsFlags = vfsFlags;
+  hasMainBtree = db && db->nDb>0 && db->aDb[0].pBt!=0;
+
+  rc = btreeResolveOpenTarget(db, flags, &target);
+  if( rc!=SQLITE_OK ) goto open_err;
+
+  if( target.useOrig ){
+    rc = btreeOpenOrig(&target, db, flags, hasMainBtree, ppBtree);
+    if( rc!=SQLITE_OK ) goto open_err;
+    releaseOpenStoreFilename(target.zStoreFilename, target.bStoreUri);
+    sqlite3_free(target.zSharedFilename);
+    return SQLITE_OK;
+  }
+
+  p = sqlite3_malloc(sizeof(Btree));
+  if( !p ){
+    rc = SQLITE_NOMEM;
+    goto open_err;
+  }
+  memset(p, 0, sizeof(*p));
+
+  pBt = sqlite3_malloc(sizeof(BtShared));
+  if( !pBt ){
+    rc = SQLITE_NOMEM;
+    goto open_err;
+  }
+  memset(pBt, 0, sizeof(*pBt));
+  pBt->pStore = &pBt->store;
+
+  if( !target.zFilename || target.zFilename[0]=='\0' ){
+    target.zFilename = ":memory:";
+    target.zOpenFilename = target.zFilename;
+  }
+
+  rc = btreeOpenInitStoreAndShared(p, pBt, db, &target,
+                                   &bStoreOpen, &bCacheInit, &poisonAfterOpen);
+  if( rc!=SQLITE_OK ) goto open_err;
+
+  rc = btreeOpenLoadInitialState(p, pBt, db, &target.zBranchFromPath,
+                                 &zResolvedBranch, &state);
+  if( rc!=SQLITE_OK ) goto open_err;
 
   if( p->cat.iNextTable<2 ) p->cat.iNextTable = 2;
   if( !addTable(p, 1, BTREE_INTKEY) ){
@@ -862,7 +944,7 @@ static int prollyBtreeOpenImpl(
   bBtreeReady = 1;
 
   {
-    const char *defBranch = zBranchFromPath ? zBranchFromPath :
+    const char *defBranch = target.zBranchFromPath ? target.zBranchFromPath :
       chunkStoreGetDefaultBranch(pBt->pStore);
     ProllyHash branchCommit;
     if( !defBranch ) defBranch = "main";
@@ -909,18 +991,20 @@ static int prollyBtreeOpenImpl(
   p->iLoadedRefreshGen = pBt->pStore->refreshGen;
   if( pBt->pStore->readOnly && !pBt->pStore->file.pFile
    && !pBt->pStore->isMemory && !pBt->pStore->isBuffer
-   && !pBt->pStore->isSharedMemory && !useOriginSource && !zBranchFromPath ){
-    rc = doltliteUriStoreFilename(pBt->pStore->file.zFilename, zFilename,
-                                    &p->zPendingEngineFilename);
+   && !pBt->pStore->isSharedMemory && !target.useOriginSource
+   && !target.zBranchFromPath ){
+    rc = doltliteUriStoreFilename(pBt->pStore->file.zFilename,
+                                  target.zFilename,
+                                  &p->zPendingEngineFilename);
     if( rc!=SQLITE_OK ){
       *ppBtree = 0;
       goto open_err;
     }
     p->pendingEngineFlags = flags;
-    p->pendingEngineVfsFlags = vfsFlags;
+    p->pendingEngineVfsFlags = target.vfsFlags;
   }
-  releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-  sqlite3_free(zSharedFilename);
+  releaseOpenStoreFilename(target.zStoreFilename, target.bStoreUri);
+  sqlite3_free(target.zSharedFilename);
   return SQLITE_OK;
 
 open_err:
@@ -941,8 +1025,8 @@ open_err:
     }
     sqlite3_free(p);
   }
-  releaseOpenStoreFilename(zStoreFilename, bStoreUri);
-  sqlite3_free(zSharedFilename);
+  releaseOpenStoreFilename(target.zStoreFilename, target.bStoreUri);
+  sqlite3_free(target.zSharedFilename);
   sqlite3_free(zResolvedBranch);
   return rc;
 }
