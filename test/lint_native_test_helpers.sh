@@ -19,6 +19,13 @@ if [ "${1:-}" = --selftest ]; then
     echo 'FAIL: shared helper used without sourcing the harness' >&2
     exit 1
   fi
+  printf '%s\n' 'run_test() { :; }' > "$tmp/test/review_probe.sh"
+  if ROOT="$tmp" bash "$0" > "$tmp/log" 2>&1; then
+    echo 'FAIL: private helper in non-doltlite script accepted' >&2
+    exit 1
+  fi
+  grep -q 'private run_test' "$tmp/log"
+  rm -f "$tmp/test/review_probe.sh"
   printf '%s\n' '. "lib/doltlite_test_common.sh"' 'run_test_match probe "SELECT 1;" "^1$" :memory:' > "$tmp/test/doltlite_probe.sh"
   ROOT="$tmp" bash "$0"
   echo 'lint_native_test_helpers: selftest passed'
@@ -28,7 +35,7 @@ python3 - "${ROOT:-$REPO_ROOT}" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 bad = []
-for path in sorted((root / 'test').glob('doltlite_*.sh')):
+for path in sorted((root / 'test').glob('*.sh')):
     text = path.read_text()
     definitions = re.findall(r'^\s*(?:function\s+)?(run_test\w*)\s*(?:\(\s*\))?\s*\{', text, re.M)
     if definitions:
