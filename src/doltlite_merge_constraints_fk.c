@@ -257,32 +257,10 @@ static int fkParentLookupInit(
     memset(aValue, 0, (size_t)nCol * sizeof(*aValue));
     memset(apOwned, 0, (size_t)nCol * sizeof(*apOwned));
     for(int i=0; i<nCol && rc==SQLITE_OK; i++){
-      int decl = p->aiDecl[i];
-      if( bHasRowid && decl==pTab->iPKey ){
-        aValue[i].eType = SQLITE_INTEGER;
-        aValue[i].i = intKey;
-#ifndef SQLITE_OMIT_GENERATED_COLUMNS
-      }else if( doltliteColumnIsVirtual(pTab, decl) ){
-        sqlite3_reset(apVirtStmt[i]);
-        sqlite3_clear_bindings(apVirtStmt[i]);
-        rc = doltliteBindRecordToExprStmt(db, apVirtStmt[i], pTab, pVal, nVal,
-                                          &info, 0, bHasRowid ? pTab->iPKey : -1,
-                                          bHasRowid, intKey);
-        if( rc==SQLITE_OK ){
-          rc = doltliteStepExprToSerialValue(apVirtStmt[i], 0,
-                                             &aValue[i], &apOwned[i]);
-        }
-#endif
-      }else{
-        int iField = mergeConstraintStoredField(pTab, decl);
-        if( iField<0 || iField>=info.nField ){
-          rc = doltliteColumnDefaultSerialValue(db, pTab, decl,
-                                                &aValue[i], &apOwned[i]);
-        }else{
-          rc = doltliteSerialValueFromField(pVal, nVal, &info,
-                                            iField, &aValue[i]);
-        }
-      }
+      rc = doltliteExtractTableColumnValue(
+          db, pTab, pVal, nVal, &info, p->aiDecl[i],
+          bHasRowid ? pTab->iPKey : -1, bHasRowid, intKey, 0,
+          apVirtStmt[i], &aValue[i], &apOwned[i]);
     }
     if( rc==SQLITE_OK ){
       pRecord = doltliteBuildRecord(aValue, nCol, &nRecord);
@@ -563,8 +541,7 @@ static int detectFkViolationsForSpec(
   struct TableEntry *aCur, int nCur,
   struct TableEntry *aAnc, int nAnc,
   const char *zChildTable,
-  int hasRowid,
-  const MergePkInfo *pChildPk,
+  MergeConstraintTableState *pSt,
   const char *zParentTable,
   int fkid,
   char **azFrom,
@@ -579,19 +556,16 @@ static int detectFkViolationsForSpec(
   sqlite3_str *pSql = 0;
   char *zQuery = 0;
   sqlite3_stmt *pStmt = 0;
-  char *zRowid = 0;
   FkViolationRowCtx rowCtx;
   int rc;
-  int bChildSchemaUnchanged = aAnc
-      && catalogTableSchemaMatches(aAnc, nAnc, aCur, nCur, zChildTable);
 
-  if( hasRowid ){
-    rc = loadMergeRowidSql(db, zChildTable, &zRowid, pzErrMsg);
+  if( pSt->hasRowid && !pSt->zRowid ){
+    rc = loadMergeRowidSql(db, zChildTable, &pSt->zRowid, pzErrMsg);
     if( rc!=SQLITE_OK ) return rc;
   }
   pSql = sqlite3_str_new(0);
-  sqlite3_str_appendf(pSql, "SELECT %s", hasRowid ? zRowid : pChildPk->zPkCols);
-  sqlite3_free(zRowid);
+  sqlite3_str_appendf(pSql, "SELECT %s",
+                      pSt->hasRowid ? pSt->zRowid : pSt->pkInfo.zPkCols);
   for(int i=0; i<nCol; i++){
     sqlite3_str_appendf(pSql, ", c.\"%w\"", azFrom[i]);
   }
@@ -639,14 +613,14 @@ static int detectFkViolationsForSpec(
   rowCtx.fkid = fkid;
   rowCtx.azTo = azTo;
   rowCtx.nCol = nCol;
-  rowCtx.nKeyCol = hasRowid ? 1 : pChildPk->nPk;
+  rowCtx.nKeyCol = pSt->hasRowid ? 1 : pSt->pkInfo.nPk;
   rowCtx.bParentKeysRemoved = bParentKeysRemoved;
   rowCtx.bParentMissing = bParentMissing;
 
   rc = mergeConstraintScanViolationStmt(
-      db, pStmt, zChildTable, DOLTLITE_CV_FOREIGN_KEY, hasRowid, pChildPk,
-      pRows, aAnc, nAnc, bChildSchemaUnchanged, bParentKeysRemoved,
-      fkViolationRowCb, &rowCtx, pnFound);
+      db, pStmt, zChildTable, DOLTLITE_CV_FOREIGN_KEY, pSt->hasRowid,
+      &pSt->pkInfo, pRows, aAnc, nAnc, pSt->bSchemaUnchanged,
+      bParentKeysRemoved, fkViolationRowCb, &rowCtx, pnFound);
 
   fkParentLookupClear(db, &rowCtx.parent);
   fkParentLookupClear(db, &rowCtx.ancParent);
@@ -672,10 +646,8 @@ static int fkFindSchemaConflict(void *pCtx, const char *zTable, int nConflicts){
 static int fkCheckSpec(
   sqlite3 *db,
   const char *zTable,
-  int hasRowid,
-  const MergePkInfo *pChildPk,
+  MergeConstraintTableState *pSt,
   int childChanged,
-  MergeChangedRows *pRows,
   const char *zParent,
   int fkid,
   char **azFrom, char **azTo, int nCol,
@@ -712,9 +684,9 @@ static int fkCheckSpec(
   }
   if( keysKept && !childChanged ) return SQLITE_OK;
   return detectFkViolationsForSpec(db, aCur, nCur, aAnc, nAnc,
-      zTable, hasRowid, pChildPk, zParent, fkid, azFrom, azTo, nCol,
-      keysKept && pRows->bUsable ? pRows : 0, !keysKept, bParentMissing,
-      pWalk->pnFound, pWalk->pzErrMsg);
+      zTable, pSt, zParent, fkid, azFrom, azTo, nCol,
+      keysKept && pSt->rows.bUsable ? &pSt->rows : 0, !keysKept,
+      bParentMissing, pWalk->pnFound, pWalk->pzErrMsg);
 }
 
 static int fkWalkTable(
@@ -765,8 +737,8 @@ static int fkWalkTable(
     const char *zToRaw = (const char*)sqlite3_column_text(pFk, 4);
 
     if( curId>=0 && id!=curId ){
-      rc = fkCheckSpec(db, zTable, st.hasRowid, &st.pkInfo, childChanged,
-          &st.rows, zParent, curId, azFrom, azTo, nCol,
+      rc = fkCheckSpec(db, zTable, &st, childChanged,
+          zParent, curId, azFrom, azTo, nCol,
           aAnc, nAnc, aCur, nCur, pWalk);
       doltliteFreeStringArray(azFrom, nCol);
       doltliteFreeStringArray(azTo, nCol);
@@ -801,8 +773,8 @@ static int fkWalkTable(
 
   if( rc==SQLITE_OK && fkStepRc!=SQLITE_DONE ) rc = fkStepRc;
   if( rc==SQLITE_OK && curId>=0 ){
-    rc = fkCheckSpec(db, zTable, st.hasRowid, &st.pkInfo, childChanged,
-        &st.rows, zParent, curId, azFrom, azTo, nCol,
+    rc = fkCheckSpec(db, zTable, &st, childChanged,
+        zParent, curId, azFrom, azTo, nCol,
         aAnc, nAnc, aCur, nCur, pWalk);
   }
 
@@ -1004,31 +976,38 @@ int dlCoresMatch(const char *zA, const char *zB, int bStripUnique){
   return rc==SQLITE_OK ? same : -rc;
 }
 
+#define DL_PIECE_COLUMN 0
+#define DL_PIECE_CHECK  1
+#define DL_PIECE_FK     2
+#define DL_PIECE_OTHER  3
+
 typedef struct DlPiece DlPiece;
 struct DlPiece {
   const char *z;
   int n;
-  int kind; /* 0 column, 1 drop (check/fk), 2 other table constraint */
+  int kind;
 };
 
 static int dlSegmentKind(const char *z, int n){
   const char *p = z, *e = z + n;
-  int type, k, t2, n2;
+  int type, k;
   k = dlNext(&p, e, &type);
-  if( k<=0 ) return 0;
-  if( type==TK_CHECK || type==TK_FOREIGN ) return 1;
-  if( type==TK_PRIMARY || type==TK_UNIQUE ) return 2;
+  if( k<=0 ) return DL_PIECE_COLUMN;
+  if( type==TK_CHECK ) return DL_PIECE_CHECK;
+  if( type==TK_FOREIGN ) return DL_PIECE_FK;
+  if( type==TK_PRIMARY || type==TK_UNIQUE ) return DL_PIECE_OTHER;
   if( type==TK_CONSTRAINT ){
     p += k;
     k = dlNext(&p, e, &type);
-    if( k<=0 ) return 2;
+    if( k<=0 ) return DL_PIECE_OTHER;
     p += k;
-    n2 = dlNext(&p, e, &t2);
-    if( n2<=0 ) return 2;
-    if( t2==TK_CHECK || t2==TK_FOREIGN ) return 1;
-    return 2;
+    k = dlNext(&p, e, &type);
+    if( k<=0 ) return DL_PIECE_OTHER;
+    if( type==TK_CHECK ) return DL_PIECE_CHECK;
+    if( type==TK_FOREIGN ) return DL_PIECE_FK;
+    return DL_PIECE_OTHER;
   }
-  return 0;
+  return DL_PIECE_COLUMN;
 }
 
 static int dlPushPiece(DlPiece **pp, int *pn, int *pAlloc,
@@ -1130,10 +1109,10 @@ static int dlNeutralSql(const char *zSql, char **pzOut){
   sqlite3_str_append(pStr, zHead, nHead);
   for(i=0; i<n && rc==SQLITE_OK; i++){
     char *zPiece = 0, *zCol = 0;
-    if( a[i].kind==1 ) continue;
+    if( a[i].kind==DL_PIECE_CHECK || a[i].kind==DL_PIECE_FK ) continue;
     if( nKept ) sqlite3_str_appendchar(pStr, 1, ',');
     nKept++;
-    if( a[i].kind==2 ){
+    if( a[i].kind==DL_PIECE_OTHER ){
       sqlite3_str_append(pStr, a[i].z, a[i].n);
       if( dlEndsWithLineComment(a[i].z, a[i].n) ){
         sqlite3_str_appendchar(pStr, 1, '\n');
@@ -1375,7 +1354,7 @@ int dlRewriteColumns(
     const char *zEmit = a[i].z;
     int nEmit = a[i].n;
     int r;
-    if( a[i].kind==0 && nRep>0 ){
+    if( a[i].kind==DL_PIECE_COLUMN && nRep>0 ){
       zName = dlPieceName(a[i].z, a[i].n);
       if( !zName ){ rc = SQLITE_NOMEM; break; }
       for(r=0; r<nRep; r++){
@@ -1450,23 +1429,6 @@ void dlFksFree(DlFk *a, int n){
   sqlite3_free(a);
 }
 
-static int dlFkAddCol(DlFk *p, const char *z, int n){
-  char *zName = dlTokName(z, n);
-  char *zNew;
-  if( !zName ) return SQLITE_NOMEM;
-  if( !zName[0] || dlColsContain(p->zCols, zName) ){
-    sqlite3_free(zName);
-    return SQLITE_OK;
-  }
-  zNew = sqlite3_mprintf("%s%s%s", p->zCols ? p->zCols : "",
-                         p->zCols ? "\n" : "", zName);
-  sqlite3_free(zName);
-  if( !zNew ) return SQLITE_NOMEM;
-  sqlite3_free(p->zCols);
-  p->zCols = zNew;
-  return SQLITE_OK;
-}
-
 static int dlFillFk(const char *z, int n, DlFk *p){
   const char *q = z, *e = z + n, *zName = 0;
   int type, k, nName = 0, depth, rc;
@@ -1509,7 +1471,7 @@ static int dlFillFk(const char *z, int n, DlFk *p){
     if( type==TK_LP ) depth++;
     else if( type==TK_RP ) depth--;
     else if( depth==1 && type!=TK_COMMA ){
-      rc = dlFkAddCol(p, tok, k);
+      rc = dlColsAppend(&p->zCols, tok, 1, k);
       if( rc!=SQLITE_OK ) return rc;
     }
   }
@@ -1526,23 +1488,7 @@ int dlCollectFks(const char *zSql, DlFk **pp, int *pn){
   if( rc!=SQLITE_OK ) return rc;
   for(i=0; i<n && rc==SQLITE_OK; i++){
     DlFk fk;
-    if( a[i].kind!=1 || dlSegmentKind(a[i].z, a[i].n)!=1 ) continue;
-    if( dlSegmentKind(a[i].z, a[i].n)==1 ){
-      const char *p = a[i].z, *e = a[i].z + a[i].n;
-      int type, k, t2, n2, isFk = 0;
-      k = dlNext(&p, e, &type);
-      if( k>0 && type==TK_FOREIGN ) isFk = 1;
-      if( k>0 && type==TK_CONSTRAINT ){
-        p += k;
-        k = dlNext(&p, e, &type);
-        if( k>0 ){
-          p += k;
-          n2 = dlNext(&p, e, &t2);
-          if( n2>0 && t2==TK_FOREIGN ) isFk = 1;
-        }
-      }
-      if( !isFk ) continue;
-    }
+    if( a[i].kind!=DL_PIECE_FK ) continue;
     rc = dlFillFk(a[i].z, a[i].n, &fk);
     if( rc!=SQLITE_OK ){
       sqlite3_free(fk.zName);

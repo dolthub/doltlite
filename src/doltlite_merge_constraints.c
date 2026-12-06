@@ -85,11 +85,6 @@ static int fetchRowAtCursor(
 
 
 
-int mergeConstraintStoredField(Table *pTab, int iColumn){
-  if( HasRowid(pTab) ) return sqlite3TableColumnToStorage(pTab, iColumn);
-  return sqlite3TableColumnToIndex(sqlite3PrimaryKeyIndex(pTab), iColumn);
-}
-
 int catalogTableChanged(
   struct TableEntry *aAnc, int nAnc,
   struct TableEntry *aCur, int nCur,
@@ -100,7 +95,7 @@ int catalogTableChanged(
       doltliteFindTableByNameNoCase(aCur, nCur, zTable));
 }
 
-int catalogTableSchemaMatches(
+static int catalogTableSchemaMatches(
   struct TableEntry *aAnc, int nAnc,
   struct TableEntry *aCur, int nCur,
   const char *zTable
@@ -221,13 +216,9 @@ static int cvTableAllowed(
   const char **azTables,
   int nTables
 ){
-  int i;
   if( !zTable ) return 0;
   if( nTables<=0 || !azTables ) return 1;
-  for(i=0; i<nTables; i++){
-    if( azTables[i] && sqlite3_stricmp(azTables[i], zTable)==0 ) return 1;
-  }
-  return 0;
+  return doltliteNameInListNoCase((char *const *)azTables, nTables, zTable);
 }
 
 static int loadAncestorAndCurrentCatalogs(
@@ -252,13 +243,9 @@ static int loadAncestorAndCurrentCatalogs(
   }
 
   rc = doltliteFlushCatalogToHash(db, &curHash);
-  if( rc!=SQLITE_OK ){
-    doltliteFreeCatalog(*paAnc, *pnAnc);
-    *paAnc = 0;
-    *pnAnc = 0;
-    return rc;
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalog(db, &curHash, paCur, pnCur, 0);
   }
-  rc = doltliteLoadCatalog(db, &curHash, paCur, pnCur, 0);
   if( rc!=SQLITE_OK ){
     doltliteFreeCatalog(*paAnc, *pnAnc);
     *paAnc = 0;
@@ -269,7 +256,7 @@ static int loadAncestorAndCurrentCatalogs(
   return rc;
 }
 
-int walkMergeUserTables(
+static int walkMergeUserTablesCore(
   sqlite3 *db,
   const ProllyHash *pAncCatHash,
   char **pzErrMsg,
@@ -278,20 +265,19 @@ int walkMergeUserTables(
   int skipUnchanged,
   int wantSql,
   MergeUserTableWalk xWalk,
-  void *pCtx
+  void *pCtx,
+  char ***pazDropped,
+  int *pnDropped
 ){
   sqlite3_stmt *pTbls = 0;
-  struct TableEntry *aAnc = 0;
-  int nAnc = 0;
-  struct TableEntry *aCur = 0;
-  int nCur = 0;
-  SchemaEntry *aAncSchema = 0;
-  int nAncSchema = 0;
-  SchemaEntry *aCurSchema = 0;
-  int nCurSchema = 0;
+  struct TableEntry *aAnc = 0, *aCur = 0;
+  SchemaEntry *aAncSchema = 0, *aCurSchema = 0;
+  int nAnc = 0, nCur = 0, nAncSchema = 0, nCurSchema = 0;
   ProllyHash curHash;
-  int rc;
-  int stepRc;
+  int rc, stepRc = SQLITE_DONE;
+
+  if( pazDropped ) *pazDropped = 0;
+  if( pnDropped ) *pnDropped = 0;
 
   rc = loadAncestorAndCurrentCatalogs(db, pAncCatHash, &aAnc, &nAnc,
                                       &aCur, &nCur, &curHash);
@@ -310,61 +296,34 @@ int walkMergeUserTables(
                                    &aCurSchema, &nCurSchema);
       }
     }
-    if( rc!=SQLITE_OK ){
-      freeSchemaEntries(aAncSchema, nAncSchema);
-      freeSchemaEntries(aCurSchema, nCurSchema);
-      doltliteFreeCatalog(aAnc, nAnc);
-      doltliteFreeCatalog(aCur, nCur);
-      setConstraintError(db, pzErrMsg, rc);
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) goto walk_done;
   }
 
   rc = sqlite3_prepare_v2(db,
-      wantSql
-        ? "SELECT name, sql FROM main.sqlite_master WHERE type='table' "
-          "AND substr(lower(name),1,7)!='sqlite_' "
-          "AND substr(lower(name),1,5)!='dolt_'"
-        : "SELECT name FROM main.sqlite_master WHERE type='table' "
-          "AND substr(lower(name),1,7)!='sqlite_' "
-          "AND substr(lower(name),1,5)!='dolt_'",
+      wantSql ? "SELECT name, sql" MERGE_USER_TABLES_FROM
+              : "SELECT name" MERGE_USER_TABLES_FROM,
       -1, &pTbls, 0);
-  if( rc!=SQLITE_OK ){
-    freeSchemaEntries(aAncSchema, nAncSchema);
-    freeSchemaEntries(aCurSchema, nCurSchema);
-    doltliteFreeCatalog(aAnc, nAnc);
-    doltliteFreeCatalog(aCur, nCur);
-    return rc;
-  }
+  if( rc!=SQLITE_OK ) goto walk_done;
 
   while( (stepRc = sqlite3_step(pTbls))==SQLITE_ROW ){
     const char *zTableRaw = (const char*)sqlite3_column_text(pTbls, 0);
     const char *zSqlRaw = wantSql ? (const char*)sqlite3_column_text(pTbls, 1) : 0;
-    char *zTable;
-    char *zSql = 0;
+    char *zTable, *zSql = 0;
 
-    if( !zTableRaw ) continue;
-    if( wantSql && !zSqlRaw ) continue;
+    if( !zTableRaw || (wantSql && !zSqlRaw) ) continue;
     zTable = sqlite3_mprintf("%s", zTableRaw);
     if( !zTable ){ rc = SQLITE_NOMEM; break; }
     if( wantSql ){
       zSql = sqlite3_mprintf("%s", zSqlRaw);
-      if( !zSql ){
-        sqlite3_free(zTable);
-        rc = SQLITE_NOMEM;
-        break;
-      }
+      if( !zSql ){ sqlite3_free(zTable); rc = SQLITE_NOMEM; break; }
     }
-    if( !cvTableAllowed(zTable, azTables, nTables)
-     || (skipUnchanged
-         && !catalogTableChanged(aAnc, nAnc, aCur, nCur, zTable)
-         && !doltliteIndexSchemaRowsDifferForTable(
+    if( cvTableAllowed(zTable, azTables, nTables)
+     && (!skipUnchanged
+         || catalogTableChanged(aAnc, nAnc, aCur, nCur, zTable)
+         || doltliteIndexSchemaRowsDifferForTable(
                 aAncSchema, nAncSchema, aCurSchema, nCurSchema, zTable)) ){
-      sqlite3_free(zTable);
-      sqlite3_free(zSql);
-      continue;
+      rc = xWalk(db, zTable, zSql, aAnc, nAnc, aCur, nCur, pCtx);
     }
-    rc = xWalk(db, zTable, zSql, aAnc, nAnc, aCur, nCur, pCtx);
     sqlite3_free(zTable);
     sqlite3_free(zSql);
     if( rc!=SQLITE_OK ) break;
@@ -373,12 +332,93 @@ int walkMergeUserTables(
     rc = stepRc;
   }
   rc = finishConstraintStmt(pTbls, rc);
+  if( rc==SQLITE_OK && pazDropped && pnDropped ){
+    int i, nDropAlloc = 0;
+    for(i=0; rc==SQLITE_OK && i<nAnc; i++){
+      const char *zName = aAnc[i].zName;
+      if( !zName
+       || sqlite3_strnicmp(zName, "sqlite_", 7)==0
+       || sqlite3_strnicmp(zName, "dolt_", 5)==0 ){
+        continue;
+      }
+      if( doltliteFindTableByNameNoCase(aCur, nCur, zName) ) continue;
+      rc = doltliteAppendUniqueName(pazDropped, pnDropped, &nDropAlloc, zName);
+    }
+    if( rc!=SQLITE_OK ){
+      doltliteFreeStringArray(*pazDropped, *pnDropped);
+      *pazDropped = 0;
+      *pnDropped = 0;
+    }
+  }
+walk_done:
   freeSchemaEntries(aAncSchema, nAncSchema);
   freeSchemaEntries(aCurSchema, nCurSchema);
   doltliteFreeCatalog(aAnc, nAnc);
   doltliteFreeCatalog(aCur, nCur);
   setConstraintError(db, pzErrMsg, rc);
   return rc;
+}
+
+int walkMergeUserTables(
+  sqlite3 *db,
+  const ProllyHash *pAncCatHash,
+  char **pzErrMsg,
+  const char **azTables,
+  int nTables,
+  int skipUnchanged,
+  int wantSql,
+  MergeUserTableWalk xWalk,
+  void *pCtx
+){
+  return walkMergeUserTablesCore(db, pAncCatHash, pzErrMsg, azTables, nTables,
+                                 skipUnchanged, wantSql, xWalk, pCtx, 0, 0);
+}
+
+typedef struct CollectChangedCtx CollectChangedCtx;
+struct CollectChangedCtx {
+  char **az;
+  int n;
+  int nAlloc;
+};
+
+static int collectChangedTableWalk(
+  sqlite3 *db,
+  const char *zTable,
+  const char *zSql,
+  struct TableEntry *aAnc, int nAnc,
+  struct TableEntry *aCur, int nCur,
+  void *pCtx
+){
+  CollectChangedCtx *p = (CollectChangedCtx*)pCtx;
+  (void)db; (void)zSql; (void)aAnc; (void)nAnc; (void)aCur; (void)nCur;
+  return doltliteAppendUniqueName(&p->az, &p->n, &p->nAlloc, zTable);
+}
+
+int doltliteCollectChangedUserTables(
+  sqlite3 *db,
+  const ProllyHash *pAncCat,
+  char ***pazOut,
+  int *pnOut,
+  char ***pazDropped,
+  int *pnDropped
+){
+  CollectChangedCtx ctx;
+  int rc;
+  memset(&ctx, 0, sizeof(ctx));
+  *pazOut = 0;
+  *pnOut = 0;
+  *pazDropped = 0;
+  *pnDropped = 0;
+  rc = walkMergeUserTablesCore(db, pAncCat, 0, 0, 0, 1, 0,
+                               collectChangedTableWalk, &ctx,
+                               pazDropped, pnDropped);
+  if( rc!=SQLITE_OK ){
+    doltliteFreeStringArray(ctx.az, ctx.n);
+    return rc;
+  }
+  *pazOut = ctx.az;
+  *pnOut = ctx.n;
+  return SQLITE_OK;
 }
 
 void freeMergePkInfo(MergePkInfo *pPk){
@@ -731,7 +771,7 @@ static int isRowPreExisting(
   return memcmp(pMergedVal, pAncVal, nMergedVal)==0 ? 1 : 0;
 }
 
-int tableHasRowid(sqlite3 *db, const char *zTable, int *pHasRowid){
+static int tableHasRowid(sqlite3 *db, const char *zTable, int *pHasRowid){
   Table *pTab = sqlite3FindTable(db, zTable, "main");
   *pHasRowid = 0;
   if( !pTab ) return SQLITE_NOTFOUND;

@@ -2,6 +2,22 @@
 
 #include "doltlite_merge_int.h"
 
+static void replayTableIndexSql(
+  sqlite3 *tmp,
+  SchemaEntry *aSchema,
+  int nSchema,
+  const char *zTable
+){
+  int i;
+  for(i=0; i<nSchema; i++){
+    SchemaEntry *pSe = &aSchema[i];
+    if( !pSe->zType || strcmp(pSe->zType, "index")!=0 ) continue;
+    if( !pSe->zSql || !pSe->zTblName ) continue;
+    if( sqlite3_stricmp(pSe->zTblName, zTable)!=0 ) continue;
+    sqlite3_exec(tmp, pSe->zSql, 0, 0, 0);
+  }
+}
+
 int mergeRowTable(
   MergePass1Ctx *c,
   const char *zName,
@@ -26,12 +42,8 @@ int mergeRowTable(
   if( rc==SQLITE_OK ) rc = sqlite3_exec(tmp, pSchema->zSql, 0, 0, &zErr);
   /* Bind pre-rename indexes first so RENAME COLUMN rewrites them alongside the
   ** table, then retry after actions for indexes already using post-rename names. */
-  for(i=0; rc==SQLITE_OK && i<c->nOursSchema; i++){
-    SchemaEntry *pSe = &c->aOursSchema[i];
-    if( !pSe->zType || strcmp(pSe->zType, "index")!=0 ) continue;
-    if( !pSe->zSql || !pSe->zTblName ) continue;
-    if( sqlite3_stricmp(pSe->zTblName, zName)!=0 ) continue;
-    sqlite3_exec(tmp, pSe->zSql, 0, 0, 0);
+  if( rc==SQLITE_OK ){
+    replayTableIndexSql(tmp, c->aOursSchema, c->nOursSchema, zName);
   }
   for(i=0; rc==SQLITE_OK && c->pnSchemaActions && i<*c->pnSchemaActions; i++){
     SchemaMergeAction *pAction = &(*c->ppSchemaActions)[i];
@@ -50,12 +62,8 @@ int mergeRowTable(
       sqlite3_free(zSql);
     }
   }
-  for(i=0; rc==SQLITE_OK && i<c->nOursSchema; i++){
-    SchemaEntry *pSe = &c->aOursSchema[i];
-    if( !pSe->zType || strcmp(pSe->zType, "index")!=0 ) continue;
-    if( !pSe->zSql || !pSe->zTblName ) continue;
-    if( sqlite3_stricmp(pSe->zTblName, zName)!=0 ) continue;
-    sqlite3_exec(tmp, pSe->zSql, 0, 0, 0);
+  if( rc==SQLITE_OK ){
+    replayTableIndexSql(tmp, c->aOursSchema, c->nOursSchema, zName);
   }
   if( rc==SQLITE_OK ){
     Parse sParse;
@@ -91,7 +99,6 @@ int mergeRowAddedDefaults(
   struct TableEntry *pAncestorTable;
   int nOriginal = 0, nOurs = 0, nOther = 0, i, rc = SQLITE_OK;
   ParsedColumn *aOurs = 0, *aOther = 0;
-  sqlite3_stmt *stmt = 0;
   sqlite3_str *shared = 0;
   char *zShared = 0, *zSql = 0;
   int bAdds = 0;
@@ -132,19 +139,8 @@ int mergeRowAddedDefaults(
   zShared = sqlite3_str_finish(shared);
   shared = 0;
   if( !zShared ){ rc = SQLITE_NOMEM; goto done; }
-  rc = sqlite3_prepare_v2(pSchemaDb,
-      "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=? COLLATE NOCASE",
-      -1, &stmt, 0);
-  if( rc==SQLITE_OK ) rc = sqlite3_bind_text(stmt, 1, zName, -1, SQLITE_STATIC);
-  if( rc==SQLITE_OK ){
-    rc = sqlite3_step(stmt);
-    if( rc==SQLITE_ROW ){
-      zSql = sqlite3_mprintf("%s", sqlite3_column_text(stmt, 0));
-      rc = zSql ? SQLITE_OK : SQLITE_NOMEM;
-    }else if( rc==SQLITE_DONE ){
-      rc = SQLITE_CORRUPT;
-    }
-  }
+  rc = doltliteLoadLiveSchemaSql(pSchemaDb, "table", "main", zName, 0, &zSql);
+  if( rc==SQLITE_OK && !zSql ) rc = SQLITE_CORRUPT;
   if( rc!=SQLITE_OK ) goto done;
   rc = normalizeSideToMergedLayout(c->db, zName, &pOurs->root, &pOurs->root,
       pOurs->flags, pOurs->flags, zSql, zSql, zSql,
@@ -168,7 +164,6 @@ int mergeRowAddedDefaults(
         1, zShared, 0, pAncestorTable->flags, pAncOut, c->pzErrMsg);
   }
 done:
-  sqlite3_finalize(stmt);
   sqlite3_free(sqlite3_str_finish(shared));
   sqlite3_free(zSql);
   sqlite3_free(zShared);
@@ -253,8 +248,7 @@ int mergeRowPolicy(
     int bDrop = 0;
     int iField;
     if( pTab->aCol[i].colFlags & COLFLAG_VIRTUAL ) continue;
-    iField = HasRowid(pTab) ? sqlite3TableColumnToStorage(pTab, i)
-        : sqlite3TableColumnToIndex(sqlite3PrimaryKeyIndex(pTab), i);
+    iField = doltliteTableRecordField(pTab, i);
     if( iAnc<0 && i<nAnc && i<nSelected
      && parsedColumnDefinitionsMatch(&aAnc[i], &aSelected[i]) ){
       for(j=0; j<pTab->nCol; j++){
@@ -434,8 +428,7 @@ static int mergeGeneratedPrepare(
       sqlite3VdbeAddOp2(v, OP_Copy, 1, reg);
       continue;
     }
-    iField = HasRowid(pTab) ? sqlite3TableColumnToStorage(pTab, i)
-        : sqlite3TableColumnToIndex(sqlite3PrimaryKeyIndex(pTab), i);
+    iField = doltliteTableRecordField(pTab, i);
     sqlite3VdbeAddOp3(v, OP_Column, 0, iField, reg);
     sqlite3ColumnDefault(v, pTab, i, reg);
   }
