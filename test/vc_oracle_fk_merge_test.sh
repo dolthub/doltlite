@@ -20,23 +20,12 @@ dl_setup() {
   vc_oracle_run_doltlite "$db" >"$TMPROOT/$tag.out" 2>"$TMPROOT/$tag.err"
 }
 
-pass_name() {
-  pass=$((pass+1))
-  echo "  PASS: $1"
-}
-
-fail_name() {
-  fail=$((fail+1))
-  FAILED_NAMES="$FAILED_NAMES $1"
-  echo "  FAIL: $1"
-}
-
 expect_eq() {
   local name="$1" want="$2" got="$3"
   if [ "$want" = "$got" ]; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    want: |$want|"
     echo "    got:  |$got|"
   fi
@@ -47,11 +36,11 @@ expect_error_match() {
   local out
   out=$(vc_oracle_run_doltlite --expect-error "$db" "$sql" 2>"$TMPROOT/$tag.err" || true)
   if printf '%s\n' "$out" && cat "$TMPROOT/$tag.err" | grep -qiE "$pat"; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   elif printf '%s\n%s\n' "$out" "$(cat "$TMPROOT/$tag.err")" | grep -qiE "$pat"; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    wanted pattern: $pat"
     echo "    stdout: |$out|"
     echo "    stderr: |$(cat "$TMPROOT/$tag.err")|"

@@ -7,63 +7,47 @@ trap "rm -rf $TMPROOT" EXIT
 pass=0; fail=0; FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
-pass_name() { pass=$((pass+1)); echo "  PASS: $1"; }
-fail_name() {
-  fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES $1"
-  echo "  FAIL: $1"
-}
-
-dl() {
-  local db="$1"; shift
-  vc_oracle_run_doltlite "$db" "$@" 2>/dev/null
-}
-
-dlq() {
-  local db="$1" sql="$2"
-  printf ".headers off\n.mode list\n%s\n" "$sql" | vc_oracle_run_doltlite "$db" 2>/dev/null
-}
-
 echo "=== Generated Columns + Version Control Tests ==="
 
 echo ""
 echo "--- A: STORED generated column commit + reopen ---"
 
 DB="$TMPROOT/a.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*2) STORED);
 INSERT INTO t(id,x) VALUES(1,10),(2,20),(3,30);
 SELECT dolt_commit('-Am','init');
 SQL
 )" >/dev/null
 
-R1=$(dl "$DB" "SELECT y FROM t WHERE id=1;")
-R2=$(dl "$DB" "SELECT y FROM t WHERE id=2;")
-R3=$(dl "$DB" "SELECT y FROM t WHERE id=3;")
-[ "$R1" = "20" ] && pass_name "a_stored_reopen_r1" || fail_name "a_stored_reopen_r1; got $R1"
-[ "$R2" = "40" ] && pass_name "a_stored_reopen_r2" || fail_name "a_stored_reopen_r2; got $R2"
-[ "$R3" = "60" ] && pass_name "a_stored_reopen_r3" || fail_name "a_stored_reopen_r3; got $R3"
+R1=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=1;")
+R2=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=2;")
+R3=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=3;")
+[ "$R1" = "20" ] && vc_oracle_pass "a_stored_reopen_r1" || vc_oracle_fail "a_stored_reopen_r1; got $R1"
+[ "$R2" = "40" ] && vc_oracle_pass "a_stored_reopen_r2" || vc_oracle_fail "a_stored_reopen_r2; got $R2"
+[ "$R3" = "60" ] && vc_oracle_pass "a_stored_reopen_r3" || vc_oracle_fail "a_stored_reopen_r3; got $R3"
 
 echo ""
 echo "--- B: VIRTUAL generated column commit + reopen ---"
 
 DB="$TMPROOT/b.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x+100) VIRTUAL);
 INSERT INTO t(id,x) VALUES(1,5),(2,15);
 SELECT dolt_commit('-Am','init');
 SQL
 )" >/dev/null
 
-R1=$(dl "$DB" "SELECT y FROM t WHERE id=1;")
-R2=$(dl "$DB" "SELECT y FROM t WHERE id=2;")
-[ "$R1" = "105" ] && pass_name "b_virtual_reopen_r1" || fail_name "b_virtual_reopen_r1; got $R1"
-[ "$R2" = "115" ] && pass_name "b_virtual_reopen_r2" || fail_name "b_virtual_reopen_r2; got $R2"
+R1=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=1;")
+R2=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=2;")
+[ "$R1" = "105" ] && vc_oracle_pass "b_virtual_reopen_r1" || vc_oracle_fail "b_virtual_reopen_r1; got $R1"
+[ "$R2" = "115" ] && vc_oracle_pass "b_virtual_reopen_r2" || vc_oracle_fail "b_virtual_reopen_r2; got $R2"
 
 echo ""
 echo "--- C: Non-overlapping merge with STORED generated column ---"
 
 DB="$TMPROOT/c.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*2) STORED);
 INSERT INTO t(id,x) VALUES(1,10),(2,20);
 SELECT dolt_commit('-Am','base');
@@ -78,16 +62,16 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-R1=$(dl "$DB" "SELECT y FROM t WHERE id=1;")
-R2=$(dl "$DB" "SELECT y FROM t WHERE id=2;")
-[ "$R1" = "30" ] && pass_name "c_merge_stored_r1" || fail_name "c_merge_stored_r1; got $R1"
-[ "$R2" = "50" ] && pass_name "c_merge_stored_r2" || fail_name "c_merge_stored_r2; got $R2"
+R1=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=1;")
+R2=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=2;")
+[ "$R1" = "30" ] && vc_oracle_pass "c_merge_stored_r1" || vc_oracle_fail "c_merge_stored_r1; got $R1"
+[ "$R2" = "50" ] && vc_oracle_pass "c_merge_stored_r2" || vc_oracle_fail "c_merge_stored_r2; got $R2"
 
 echo ""
 echo "--- D: Non-overlapping merge with VIRTUAL generated column ---"
 
 DB="$TMPROOT/d.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*3) VIRTUAL);
 INSERT INTO t(id,x) VALUES(1,10),(2,20);
 SELECT dolt_commit('-Am','base');
@@ -102,18 +86,18 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-R2=$(dl "$DB" "SELECT y FROM t WHERE id=2;")
-R3=$(dl "$DB" "SELECT y FROM t WHERE id=3;")
-CNT=$(dl "$DB" "SELECT count(*) FROM t;")
-[ "$R2" = "75" ] && pass_name "d_merge_virtual_r2" || fail_name "d_merge_virtual_r2; got $R2"
-[ "$R3" = "90" ] && pass_name "d_merge_virtual_r3" || fail_name "d_merge_virtual_r3; got $R3"
-[ "$CNT" = "3" ] && pass_name "d_merge_virtual_count" || fail_name "d_merge_virtual_count; got $CNT"
+R2=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=2;")
+R3=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=3;")
+CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
+[ "$R2" = "75" ] && vc_oracle_pass "d_merge_virtual_r2" || vc_oracle_fail "d_merge_virtual_r2; got $R2"
+[ "$R3" = "90" ] && vc_oracle_pass "d_merge_virtual_r3" || vc_oracle_fail "d_merge_virtual_r3; got $R3"
+[ "$CNT" = "3" ] && vc_oracle_pass "d_merge_virtual_count" || vc_oracle_fail "d_merge_virtual_count; got $CNT"
 
 echo ""
 echo "--- E: Conflict on base column of generated col ---"
 
 DB="$TMPROOT/e.db"
-VC_ORACLE_EXPECTATION=error dl "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*2) STORED);
 INSERT INTO t(id,x) VALUES(1,10);
 SELECT dolt_commit('-Am','base');
@@ -129,31 +113,31 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-CONFLICTS=$(VC_ORACLE_EXPECTATION=error dlq "$DB" "BEGIN;
+CONFLICTS=$(VC_ORACLE_EXPECTATION=error vc_oracle_dlq "$DB" "BEGIN;
 SELECT dolt_merge('feat');
 SELECT count(*) FROM dolt_conflicts;
 ROLLBACK;")
-XVAL=$(VC_ORACLE_EXPECTATION=error dlq "$DB" "BEGIN;
+XVAL=$(VC_ORACLE_EXPECTATION=error vc_oracle_dlq "$DB" "BEGIN;
 SELECT dolt_merge('feat');
 SELECT x FROM t WHERE id=1;
 ROLLBACK;")
-YVAL=$(VC_ORACLE_EXPECTATION=error dlq "$DB" "BEGIN;
+YVAL=$(VC_ORACLE_EXPECTATION=error vc_oracle_dlq "$DB" "BEGIN;
 SELECT dolt_merge('feat');
 SELECT y FROM t WHERE id=1;
 ROLLBACK;")
-[ "$CONFLICTS" = "1" ] && pass_name "e_conflict_detected" || fail_name "e_conflict_detected; got $CONFLICTS"
+[ "$CONFLICTS" = "1" ] && vc_oracle_pass "e_conflict_detected" || vc_oracle_fail "e_conflict_detected; got $CONFLICTS"
 # Engine output is untrusted: arithmetic on a non-number aborts the suite.
 if [ -n "$XVAL" ] && [ -z "${XVAL//[0-9-]/}" ] && [ "$YVAL" = "$((XVAL*2))" ]; then
-  pass_name "e_generated_consistent"
+  vc_oracle_pass "e_generated_consistent"
 else
-  fail_name "e_generated_consistent; x=$XVAL y=$YVAL"
+  vc_oracle_fail "e_generated_consistent; x=$XVAL y=$YVAL"
 fi
 
 echo ""
 echo "--- F: Cherry-pick with generated column ---"
 
 DB="$TMPROOT/f.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*2) STORED);
 INSERT INTO t(id,x) VALUES(1,10);
 SELECT dolt_commit('-Am','base');
@@ -167,16 +151,16 @@ SELECT dolt_cherry_pick(dolt_hashof('feat'));
 SQL
 )" >/dev/null
 
-R1=$(dl "$DB" "SELECT y FROM t WHERE id=1;")
-R2=$(dl "$DB" "SELECT y FROM t WHERE id=2;")
-[ "$R1" = "30" ] && pass_name "f_cherry_pick_r1" || fail_name "f_cherry_pick_r1; got $R1"
-[ "$R2" = "40" ] && pass_name "f_cherry_pick_r2" || fail_name "f_cherry_pick_r2; got $R2"
+R1=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=1;")
+R2=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=2;")
+[ "$R1" = "30" ] && vc_oracle_pass "f_cherry_pick_r1" || vc_oracle_fail "f_cherry_pick_r1; got $R1"
+[ "$R2" = "40" ] && vc_oracle_pass "f_cherry_pick_r2" || vc_oracle_fail "f_cherry_pick_r2; got $R2"
 
 echo ""
 echo "--- G: Revert with generated column ---"
 
 DB="$TMPROOT/g.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*2) STORED);
 INSERT INTO t(id,x) VALUES(1,10);
 SELECT dolt_commit('-Am','base');
@@ -187,16 +171,16 @@ SELECT dolt_revert('HEAD');
 SQL
 )" >/dev/null
 
-CNT=$(dl "$DB" "SELECT count(*) FROM t;")
-R1=$(dl "$DB" "SELECT y FROM t WHERE id=1;")
-[ "$CNT" = "1" ] && pass_name "g_revert_count" || fail_name "g_revert_count; got $CNT"
-[ "$R1" = "20" ] && pass_name "g_revert_r1_restored" || fail_name "g_revert_r1_restored; got $R1"
+CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
+R1=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=1;")
+[ "$CNT" = "1" ] && vc_oracle_pass "g_revert_count" || vc_oracle_fail "g_revert_count; got $CNT"
+[ "$R1" = "20" ] && vc_oracle_pass "g_revert_r1_restored" || vc_oracle_fail "g_revert_r1_restored; got $R1"
 
 echo ""
 echo "--- H: Expression preserved across checkout ---"
 
 DB="$TMPROOT/h.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*3) STORED);
 INSERT INTO t(id,x) VALUES(1,10);
 SELECT dolt_commit('-Am','base');
@@ -210,17 +194,17 @@ SELECT dolt_commit('-Am','main');
 SQL
 )" >/dev/null
 
-R3=$(dl "$DB" "SELECT y FROM t WHERE id=3;")
-[ "$R3" = "90" ] && pass_name "h_main_expression" || fail_name "h_main_expression; got $R3"
+R3=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=3;")
+[ "$R3" = "90" ] && vc_oracle_pass "h_main_expression" || vc_oracle_fail "h_main_expression; got $R3"
 
-R2=$(dl "$DB/other" "SELECT y FROM t WHERE id=2;")
-[ "$R2" = "60" ] && pass_name "h_other_expression" || fail_name "h_other_expression; got $R2"
+R2=$(vc_oracle_dl "$DB/other" "SELECT y FROM t WHERE id=2;")
+[ "$R2" = "60" ] && vc_oracle_pass "h_other_expression" || vc_oracle_fail "h_other_expression; got $R2"
 
 echo ""
 echo "--- I: Convergent merge with generated column ---"
 
 DB="$TMPROOT/i.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, y INT GENERATED ALWAYS AS (x*2) STORED);
 INSERT INTO t(id,x) VALUES(1,10);
 SELECT dolt_commit('-Am','base');
@@ -235,16 +219,16 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-CONFLICTS=$(dl "$DB" "SELECT count(*) FROM dolt_conflicts;")
-YVAL=$(dl "$DB" "SELECT y FROM t WHERE id=1;")
-[ "$CONFLICTS" = "0" ] && pass_name "i_convergent_no_conflict" || fail_name "i_convergent_no_conflict; got $CONFLICTS"
-[ "$YVAL" = "100" ] && pass_name "i_convergent_value" || fail_name "i_convergent_value; got $YVAL"
+CONFLICTS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_conflicts;")
+YVAL=$(vc_oracle_dl "$DB" "SELECT y FROM t WHERE id=1;")
+[ "$CONFLICTS" = "0" ] && vc_oracle_pass "i_convergent_no_conflict" || vc_oracle_fail "i_convergent_no_conflict; got $CONFLICTS"
+[ "$YVAL" = "100" ] && vc_oracle_pass "i_convergent_value" || vc_oracle_fail "i_convergent_value; got $YVAL"
 
 echo ""
 echo "--- J: Multiple generated columns through merge ---"
 
 DB="$TMPROOT/j.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(
   id INTEGER PRIMARY KEY,
   a INT,
@@ -265,14 +249,14 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-SUM1=$(dl "$DB" "SELECT sum_ab FROM t WHERE id=1;")
-PROD1=$(dl "$DB" "SELECT prod_ab FROM t WHERE id=1;")
-SUM2=$(dl "$DB" "SELECT sum_ab FROM t WHERE id=2;")
-PROD2=$(dl "$DB" "SELECT prod_ab FROM t WHERE id=2;")
-[ "$SUM1" = "14" ] && pass_name "j_multi_sum1" || fail_name "j_multi_sum1; got $SUM1"
-[ "$PROD1" = "40" ] && pass_name "j_multi_prod1" || fail_name "j_multi_prod1; got $PROD1"
-[ "$SUM2" = "25" ] && pass_name "j_multi_sum2" || fail_name "j_multi_sum2; got $SUM2"
-[ "$PROD2" = "100" ] && pass_name "j_multi_prod2" || fail_name "j_multi_prod2; got $PROD2"
+SUM1=$(vc_oracle_dl "$DB" "SELECT sum_ab FROM t WHERE id=1;")
+PROD1=$(vc_oracle_dl "$DB" "SELECT prod_ab FROM t WHERE id=1;")
+SUM2=$(vc_oracle_dl "$DB" "SELECT sum_ab FROM t WHERE id=2;")
+PROD2=$(vc_oracle_dl "$DB" "SELECT prod_ab FROM t WHERE id=2;")
+[ "$SUM1" = "14" ] && vc_oracle_pass "j_multi_sum1" || vc_oracle_fail "j_multi_sum1; got $SUM1"
+[ "$PROD1" = "40" ] && vc_oracle_pass "j_multi_prod1" || vc_oracle_fail "j_multi_prod1; got $PROD1"
+[ "$SUM2" = "25" ] && vc_oracle_pass "j_multi_sum2" || vc_oracle_fail "j_multi_sum2; got $SUM2"
+[ "$PROD2" = "100" ] && vc_oracle_pass "j_multi_prod2" || vc_oracle_fail "j_multi_prod2; got $PROD2"
 
 echo ""
 echo "======================================="

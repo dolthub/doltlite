@@ -9,12 +9,6 @@ trap "rm -rf $TMPROOT" EXIT
 pass=0; fail=0; FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
-pass_name() { pass=$((pass+1)); echo "  PASS: $1"; }
-fail_name() {
-  fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES $1"
-  echo "  FAIL: $1"
-}
-
 dl_setup() {
   local db="$1" tag="$2"
   local sql dt_sql repo dl_rc dt_rc
@@ -35,7 +29,7 @@ dl_setup() {
 
   if output_is_error "$dl_rc" "$TMPROOT/$tag.out" "$TMPROOT/$tag.err" \
      || output_is_error "$dt_rc" "$TMPROOT/$tag.dt.out" "$TMPROOT/$tag.dt.err"; then
-    fail_name "${tag}_setup"
+    vc_oracle_fail "${tag}_setup"
     echo "    setup failed: doltlite rc=$dl_rc, dolt rc=$dt_rc"
     echo "    doltlite stderr: $(head -2 "$TMPROOT/$tag.err")"
     echo "    dolt stderr: $(head -2 "$TMPROOT/$tag.dt.err")"
@@ -93,9 +87,9 @@ expect_merge_outcome() {
   dl_got=$(run_merge_outcome doltlite "$db" "$name" "$expectation")
   dt_got=$(run_merge_outcome dolt "$db" "$name")
   if [ "$dl_got" = "$want" ] && [ "$dt_got" = "$want" ]; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    expected $want; doltlite=$dl_got dolt=$dt_got"
     echo "    doltlite: $(cat "$TMPROOT/$name.dl.out" "$TMPROOT/$name.dl.err" 2>/dev/null | head -2)"
     echo "    dolt: $(cat "$TMPROOT/$name.dt.out" "$TMPROOT/$name.dt.err" 2>/dev/null | head -2)"
@@ -113,9 +107,9 @@ expect_merge_divergence() {
   dl_got=$(run_merge_outcome doltlite "$db" "$name" "$expectation")
   dt_got=$(run_merge_outcome dolt "$db" "$name")
   if [ "$dl_got" = "$dl_want" ] && [ "$dt_got" = "$dt_want" ]; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    expected doltlite=$dl_want dolt=$dt_want; got doltlite=$dl_got dolt=$dt_got"
   fi
 }
@@ -135,9 +129,9 @@ run_dual_command_outcome() {
   if output_is_error "$dl_rc" "$TMPROOT/$name.dl.out" "$TMPROOT/$name.dl.err"; then dl_got=error; fi
   if output_is_error "$dt_rc" "$TMPROOT/$name.dt.out" "$TMPROOT/$name.dt.err"; then dt_got=error; fi
   if [ "$dl_got" = "$want" ] && [ "$dt_got" = "$want" ]; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    expected $want; doltlite=$dl_got dolt=$dt_got"
   fi
 }
@@ -162,9 +156,9 @@ expect_dual_value() {
   dl_got=$(query_doltlite_scalar "$db" "$dl_sql" "$name" "$expectation")
   dt_got=$(query_dolt_scalar "$db" "$dt_sql" "$name")
   if [ "$dl_got" = "$want" ] && [ "$dt_got" = "$want" ]; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    expected: |$want|"
     echo "    doltlite: |$dl_got|"
     echo "    dolt:     |$dt_got|"
