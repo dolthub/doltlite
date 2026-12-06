@@ -80,6 +80,7 @@ struct WorkspaceCursor {
   int iterStaged;
   u8 iterFlags;
   ProllyDiffIter iter;
+  DoltliteDiffLayout layout;
   ProllyHash headRoot, stagedRoot, workingRoot;
   u8 headFlags, stagedFlags, workingFlags;
   int stagedOnly;
@@ -186,6 +187,21 @@ static int wsMaterializeChangeVals(
   return rc;
 }
 
+/* Equal bytes are still two different rows when the schemas on the two
+** sides read them differently. */
+static int wsValuesEqual(
+  WorkspaceCursor *c,
+  const u8 *pOld, int nOld,
+  const u8 *pNew, int nNew,
+  int *pEqual
+){
+  if( c->layout.nSlot ){
+    return doltliteDiffRecordsEqual(&c->layout, pOld, nOld, pNew, nNew,
+                                    pEqual);
+  }
+  return prollyValuesEqual(pOld, nOld, pNew, nNew, pEqual);
+}
+
 static int wsAppendRow(
   WorkspaceCursor *c,
   int id,
@@ -233,8 +249,8 @@ static int wsAppendRow(
   ** same clustered row. */
   if( pChange->type==PROLLY_DIFF_MODIFY ){
     int equal = 0;
-    rc = prollyValuesEqual(row.pOldVal, row.nOldVal,
-                           row.pNewVal, row.nNewVal, &equal);
+    rc = wsValuesEqual(c, row.pOldVal, row.nOldVal,
+                       row.pNewVal, row.nNewVal, &equal);
     if( rc!=SQLITE_OK ) goto fail;
     if( equal ){
       rc = SQLITE_DONE;
@@ -260,6 +276,7 @@ static void wsCloseIter(WorkspaceCursor *c){
     prollyDiffIterClose(&c->iter);
     c->iterOpen = 0;
   }
+  doltliteDiffLayoutClear(&c->layout);
 }
 
 static int wsInitCursorRoots(WorkspaceCursor *c, WorkspaceVtab *pVtab){
@@ -350,6 +367,8 @@ static int wsOpenNextIter(WorkspaceCursor *c, WorkspaceVtab *pVtab){
   ProllyCache *pCache = doltliteGetCache(pVtab->db);
   const ProllyHash *pFromRoot;
   const ProllyHash *pToRoot;
+  const DoltliteSideCols *pFromSide;
+  const DoltliteSideCols *pToSide;
   u8 fromFlags;
   u8 toFlags;
   int staged;
@@ -364,20 +383,33 @@ static int wsOpenNextIter(WorkspaceCursor *c, WorkspaceVtab *pVtab){
     if( c->phase==0 ){
       pFromRoot = &c->headRoot;
       pToRoot = &c->stagedRoot;
+      pFromSide = &c->pRows->headSide;
+      pToSide = &c->pRows->stagedSide;
       fromFlags = c->headFlags;
       toFlags = c->stagedFlags;
       staged = 1;
     }else{
       pFromRoot = &c->stagedRoot;
       pToRoot = &c->workingRoot;
+      pFromSide = &c->pRows->stagedSide;
+      pToSide = &c->pRows->workingSide;
       fromFlags = c->stagedFlags;
       toFlags = c->workingFlags;
       staged = 0;
     }
     c->phase++;
-    if( prollyHashCompare(pFromRoot, pToRoot)==0 ) continue;
-    rc = prollyDiffIterOpen(&c->iter, cs, pCache, pFromRoot, pToRoot,
-                            fromFlags, toFlags);
+    doltliteDiffLayoutClear(&c->layout);
+    if( pFromSide->valid && pToSide->valid
+     && prollyHashCompare(&pFromSide->schemaHash, &pToSide->schemaHash)!=0 ){
+      rc = doltliteDiffLayoutInit(&c->layout, &pFromSide->ci, &pToSide->ci);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    if( !c->layout.nSlot && prollyHashCompare(pFromRoot, pToRoot)==0 ){
+      continue;
+    }
+    rc = prollyDiffIterOpenCompare(&c->iter, cs, pCache, pFromRoot, pToRoot,
+            fromFlags, toFlags,
+            c->layout.nSlot ? doltliteDiffRecordsEqual : 0, &c->layout);
     if( rc!=SQLITE_OK ) return rc;
     c->iterOpen = 1;
     c->iterStaged = staged;
@@ -409,7 +441,7 @@ static int wsChangeIsRealDiff(
                                &pOld, &nOld, &pOldBuf,
                                &pNew, &nNew, &pNewBuf);
   if( rc==SQLITE_OK ){
-    rc = prollyValuesEqual(pOld, nOld, pNew, nNew, &equal);
+    rc = wsValuesEqual(c, pOld, nOld, pNew, nNew, &equal);
     if( rc==SQLITE_OK ) *pIsReal = !equal;
   }
   sqlite3_free(pOldBuf);

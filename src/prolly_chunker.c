@@ -3,7 +3,6 @@
 
 #include "prolly_chunker.h"
 #include "prolly_cursor.h"
-#include "prolly_overflow.h"
 #include "prolly_xxhash.h"
 
 #include <stdio.h>
@@ -327,23 +326,6 @@ int prollyChunkerInitWithCache(ProllyChunker *ch, ChunkStore *pStore,
   ch->nLevels = 0;
   memset(&ch->root, 0, sizeof(ProllyHash));
   return SQLITE_OK;
-}
-
-int prollyChunkerAdd(ProllyChunker *ch,
-                     const u8 *pKey, int nKey,
-                     const u8 *pVal, int nVal){
-  u8 *pRef = 0;
-  int nRef = 0;
-  int rc;
-  if( !prollyOverflowNeeded(pVal, nVal, 0) ){
-    return addToLevel(ch, 0, pKey, nKey, pVal, nVal, 0, 0);
-  }
-  rc = prollyOverflowEncode(ch->pStore, pVal, nVal, 0, &pRef, &nRef);
-  if( rc==SQLITE_OK ){
-    rc = addToLevel(ch, 0, pKey, nKey, pRef, nRef, 0, 0);
-  }
-  sqlite3_free(pRef);
-  return rc;
 }
 
 int prollyChunkerAddStored(ProllyChunker *ch,

@@ -157,7 +157,7 @@ static int mergePass1MergeTableData(
   rc = mergePass1CollectIndexes(c, zName, &aIdxInfo, &nIdxInfo);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( nIdxInfo==0
+  if( nIdxInfo==0 && !c->bDefaultsExpanded
    && !doltliteVirtualBaseMergeTouches(c->db, zName)
    && canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
     rc = prollyThreeWayMergeFast(
@@ -204,7 +204,7 @@ static int mergePass1MergeTableData(
                         pAnc->flags, pTheirsEntry->flags,
                         &mergedTableRoot, &nConflicts, &aConflictRows,
                         aIdxInfo, nIdxInfo, pRowPolicy);
-    if( rc==SQLITE_OK && pRowPolicy ){
+    if( rc==SQLITE_OK && (pRowPolicy || c->bDefaultsExpanded) ){
       rc = mergeCanonicalRows(c->db, pTab, pOurs->flags, &mergedTableRoot);
     }
     if( rc==SQLITE_OK ) rc = mergePass1RecordIndexPatches(c, aIdxInfo, nIdxInfo);
@@ -1355,8 +1355,16 @@ static int mergePass1MergeOursEntry(MergeCatalogCtx *c, int iOurs){
     return mergePass1OursModifyTheirsDelete(c, iOurs, zName,
         zSchemaMergeName, zSchemaConflictTable, ancEntry);
   }
-  return mergePass1BothSides(c, iOurs, zName, zLogicalName,
-      zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
+  {
+    MergeDefaultsExpand expand;
+    rc = mergeDefaultsExpandSides(c, iOurs, zName, ancEntry, theirsEntry,
+                                  &expand);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = mergePass1BothSides(c, iOurs, zName, zLogicalName,
+        zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
+    mergeDefaultsRestoreSides(c, iOurs, ancEntry, theirsEntry, &expand);
+    return rc;
+  }
 }
 
 static int mergePass1TheirsModifyDelete(MergeCatalogCtx *c){

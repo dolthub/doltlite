@@ -1155,7 +1155,7 @@ static void test_chunker_root_golden(void){
       u8 key[8];
       u8 val[4] = {1,2,3,4};
       encodeIntKey(k, key);
-      if( prollyChunkerAdd(&ch, key, 8, val, 4)!=SQLITE_OK ){
+      if( prollyChunkerAddStored(&ch, key, 8, val, 4, 0)!=SQLITE_OK ){
         ok = 0;
         break;
       }
@@ -1189,7 +1189,7 @@ static void test_chunker_repeatable(void){
     u8 val[8];
     encodeIntKey(k, key);
     encodeIntKey(k*3+1, val);
-    if( prollyChunkerAdd(&ch, key, 8, val, 8)!=SQLITE_OK ){
+    if( prollyChunkerAddStored(&ch, key, 8, val, 8, 0)!=SQLITE_OK ){
       check("repeatable: add1", 0);
       prollyChunkerFree(&ch);
       chunkStoreClose(&cs);
@@ -1207,7 +1207,7 @@ static void test_chunker_repeatable(void){
     u8 val[8];
     encodeIntKey(k, key);
     encodeIntKey(k*3+1, val);
-    if( prollyChunkerAdd(&ch, key, 8, val, 8)!=SQLITE_OK ){
+    if( prollyChunkerAddStored(&ch, key, 8, val, 8, 0)!=SQLITE_OK ){
       check("repeatable: add2", 0);
       prollyChunkerFree(&ch);
       chunkStoreClose(&cs);
@@ -1347,7 +1347,7 @@ static void test_sparse_canonical_root(void){
     prollyChunkerInitWithCache(&ch, &cs, useCache ? &cache : 0,
                               PROLLY_NODE_INTKEY | PROLLY_NODE_SUBTREE_COUNTS);
     encodeIntKey(1, key);
-    rc = prollyChunkerAdd(&ch, key, 8, (const u8*)"x", 1);
+    rc = prollyChunkerAddStored(&ch, key, 8, (const u8*)"x", 1, 0);
     if( rc==SQLITE_OK ){
       encodeIntKey(2, key);
       rc = prollyChunkerAddStored(&ch, key, 8, 0, 0, 64*1024*1024);
@@ -1428,7 +1428,7 @@ static void test_append_history(void){
         for(k=1; rc==SQLITE_OK && k<=n; k++){
           encodeIntKey(k, key+nKey-8);
           key[nKey-8] ^= 0x80;
-          rc = prollyChunkerAdd(&ch, key, nKey, val, sizeof(val));
+          rc = prollyChunkerAddStored(&ch, key, nKey, val, sizeof(val), 0);
         }
         if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
         prollyChunkerGetRoot(&ch, &want);
@@ -1496,7 +1496,7 @@ static void test_mixed_merge_history(void){
               rc = prollyMutMapInsert(&edits, key, nKey, k, val, nVal);
             }
           }else if( phase==0 ? present : (!deleted && (present || inserted)) ){
-            rc = prollyChunkerAdd(&ch, key, nKey, val, nVal);
+            rc = prollyChunkerAddStored(&ch, key, nKey, val, nVal, 0);
           }
         }
         if( phase!=1 && rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);

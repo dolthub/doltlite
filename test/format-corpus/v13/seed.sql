@@ -81,6 +81,11 @@ INSERT INTO long_values VALUES
   (3, CAST(printf('%040000d', 9) AS BLOB), 'after-40000');
 CREATE TABLE before_rename(id INTEGER PRIMARY KEY, note TEXT);
 INSERT INTO before_rename VALUES(1, 'kept');
+CREATE TABLE added_default(id INTEGER PRIMARY KEY, note TEXT);
+INSERT INTO added_default VALUES(1, 'short'), (2, 'explicit');
+ALTER TABLE added_default ADD COLUMN level INT NOT NULL DEFAULT 7;
+UPDATE added_default SET level=9 WHERE id=2;
+INSERT INTO added_default VALUES(3, 'written', 7);
 
 CREATE VIRTUAL TABLE docs USING fts5(title, body);
 INSERT INTO docs VALUES

@@ -1808,6 +1808,9 @@ doltlite_merge_index_key.o:	$(TOP)/src/doltlite_merge_index_key.c $(TOP)/src/dol
 doltlite_merge_generated.o:	$(TOP)/src/doltlite_merge_generated.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_generated.c
 
+doltlite_merge_defaults.o:	$(TOP)/src/doltlite_merge_defaults.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_defaults.c
+
 doltlite_merge_schema.o:	$(TOP)/src/doltlite_merge_schema.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_schema.c
 

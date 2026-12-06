@@ -473,6 +473,19 @@ static int diffClassifyTablePair(
             pParentView->aSchema, pParentView->nSchema, zName) ){
       schemaChange = 1;
     }
+    if( !dataChange && schemaChange && !prollyHashIsEmpty(pChildRoot) ){
+      SchemaEntry *pTo = findSchemaEntry(pChildView->aSchema,
+                                         pChildView->nSchema, zName);
+      SchemaEntry *pFrom = findSchemaEntry(pParentView->aSchema,
+                                           pParentView->nSchema, zName);
+      int bAlter = 0;
+      if( pTo && pFrom ){
+        rc = doltliteSchemaDefaultsAlterRows(zName, pFrom->zSql, pTo->zSql,
+                                             &bAlter);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+      dataChange = (u8)bAlter;
+    }
     if( !dataChange && !schemaChange ) return SQLITE_OK;
     return batchAppend(pCur, zHex, zName, pCommit, dataChange, schemaChange);
   }

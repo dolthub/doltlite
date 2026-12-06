@@ -25,6 +25,7 @@
 #include "prolly_cursor.h"
 #include "prolly_diff.h"
 #include "prolly_chunker.h"
+#include "prolly_overflow.h"
 #include "prolly_mutate.h"
 #include "prolly_node.h"
 #include "prolly_mutmap.h"
@@ -17503,6 +17504,25 @@ static int testMutateDelete(
   return rc;
 }
 
+
+/* The chunker takes what a leaf holds, so a value that needs a reference
+** is given one first, as the write path does. */
+static int chunkerAddValue(
+  ProllyChunker *ch, const u8 *pKey, int nKey, const u8 *pVal, int nVal
+){
+  u8 *pRef = 0;
+  int nRef = 0;
+  int rc;
+  if( !prollyOverflowNeeded(pVal, nVal, 0) ){
+    return prollyChunkerAddStored(ch, pKey, nKey, pVal, nVal, 0);
+  }
+  rc = prollyOverflowEncode(ch->pStore, pVal, nVal, 0, &pRef, &nRef);
+  if( rc==SQLITE_OK ){
+    rc = prollyChunkerAddStored(ch, pKey, nKey, pRef, nRef, 0);
+  }
+  sqlite3_free(pRef);
+  return rc;
+}
 static void run_prolly_mutate_preserves_order_across_skipped_subtrees(void){
   ChunkStore cs;
   ProllyCache cache;
@@ -17537,7 +17557,7 @@ static void run_prolly_mutate_preserves_order_across_skipped_subtrees(void){
   for( i = 0; i < nItem; i++ ){
     make_prolly_blob_key(i, aKey, sizeof(aKey));
     check("add_key_to_chunker_for_prolly_mutate_skip",
-          prollyChunkerAdd(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
+          chunkerAddValue(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
   }
   check("finish_chunker_for_prolly_mutate_skip", prollyChunkerFinish(&chunker)==SQLITE_OK);
   prollyChunkerGetRoot(&chunker, &rootHash);
@@ -17620,7 +17640,7 @@ static void run_prolly_mutate_appends_blob_key_to_right_edge(void){
   for( i = 0; i < nItem; i++ ){
     make_prolly_blob_key(i, aKey, sizeof(aKey));
     check("add_key_to_chunker_for_prolly_blob_append",
-          prollyChunkerAdd(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
+          chunkerAddValue(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
   }
   check("finish_chunker_for_prolly_blob_append",
         prollyChunkerFinish(&chunker)==SQLITE_OK);
@@ -17689,7 +17709,7 @@ static void run_prolly_mutate_batches_existing_int_replacements(void){
     prollyEncodeIntKey(i, aKey);
     sqlite3_snprintf(sizeof(aVal), (char*)aVal, "row-%d", i);
     check("add_key_to_chunker_for_prolly_batch_replace",
-          prollyChunkerAdd(&chunker, aKey, sizeof(aKey),
+          chunkerAddValue(&chunker, aKey, sizeof(aKey),
                            aVal, (int)strlen((char*)aVal))==SQLITE_OK);
   }
   check("finish_chunker_for_prolly_batch_replace",
@@ -17840,7 +17860,7 @@ static void run_prolly_mutate_mixed_leaf_replacements(void){
           nKey = 32;
         }
         memset(aVal, aFill[i], aSize[i]);
-        rc = prollyChunkerAdd(&chunker, aKey, nKey, aVal, aSize[i]);
+        rc = chunkerAddValue(&chunker, aKey, nKey, aVal, aSize[i]);
       }
       check("mixed_leaf_canonical_rows", rc==SQLITE_OK);
       check("mixed_leaf_canonical_finish", prollyChunkerFinish(&chunker)==SQLITE_OK);
@@ -20343,30 +20363,14 @@ static void run_directonly_dolt_functions(void){
     sqlite3_free(zSql);
   }
 
-  /* The ALTER materialize helper is internal-only: hidden from the
-  ** function list and unresolvable from user SQL, like stock's own
-  ** internal helpers. ALTER's codegen resolves the FuncDef directly. */
-  zResult = queryScalarText(db,
-    "SELECT count(*) FROM pragma_function_list "
-    "WHERE name='doltlite_internal_materialize_default_column'");
-  check("materialize_helper_not_listed", strcmp(zResult, "0")==0);
-  {
-    sqlite3_stmt *pStmt = 0;
-    rc = sqlite3_prepare_v2(db,
-      "SELECT doltlite_internal_materialize_default_column('main','t','c')",
-      -1, &pStmt, 0);
-    check("materialize_helper_unresolvable", rc==SQLITE_ERROR
-          && strstr(sqlite3_errmsg(db), "no such function")!=0);
-    sqlite3_finalize(pStmt);
-  }
   {
     const char *zB;
-    check("materialize_alter_setup", execSql(db,
+    check("alter_default_setup", execSql(db,
       "CREATE TABLE mat_t(a INTEGER PRIMARY KEY);"
       "INSERT INTO mat_t VALUES(1);"
       "ALTER TABLE mat_t ADD COLUMN b TEXT DEFAULT 'z';")==SQLITE_OK);
     zB = queryScalarText(db, "SELECT b FROM mat_t WHERE a=1");
-    check("materialize_alter_still_fills_default", strcmp(zB, "z")==0);
+    check("alter_default_reads_default", strcmp(zB, "z")==0);
   }
 
   zSql = sqlite3_mprintf(

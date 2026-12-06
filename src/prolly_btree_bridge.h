@@ -136,9 +136,7 @@ int doltliteConfirmBranchWorkingCatalog(sqlite3 *db, const char *zBranch,
 
 /* Row & index mutation helpers (prolly_btree_row.c) */
 int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db);
-int doltliteMaterializeDefaultColumn(sqlite3*, const char*, const char*,
-                                     const char*);
-int doltliteCanonicalRowValue(Table *pTab, int bIntKey,
+int doltliteCanonicalRowValue(sqlite3 *db, Table *pTab, int bIntKey,
                               u8 **ppRec, int *pnRec);
 int doltliteApplyRawRowMutations(sqlite3 *db, const char *zTable,
                                  const struct DoltliteRawRow *aRow, int nRow,

@@ -1059,7 +1059,8 @@ static int conflictsResolveApplyTheirsTable(
       aRow[j].intKey = cr->intKey;
       if( cr->pTheirVal && cr->nTheirVal>0 && pTab ){
         int nCanon = cr->nTheirVal;
-        rc = doltliteCanonicalRowValue(pTab, bIntKey, &cr->pTheirVal, &nCanon);
+        rc = doltliteCanonicalRowValue(db, pTab, bIntKey,
+                                       &cr->pTheirVal, &nCanon);
         cr->nTheirVal = nCanon;
         aRow[j].pVal = cr->pTheirVal ? cr->pTheirVal : &zEmptyVal;
         aRow[j].nVal = cr->nTheirVal;

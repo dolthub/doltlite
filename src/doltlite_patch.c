@@ -539,24 +539,36 @@ static int patchAppendData(
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyCache *pCache = doltliteGetCache(db);
   ProllyHash oldRoot, newRoot;
+  DoltliteDiffLayout layout;
   u8 fromFlags;
   u8 toFlags;
   int rc;
   memset(&oldRoot,0,sizeof(oldRoot));
   memset(&newRoot,0,sizeof(newRoot));
+  memset(&layout,0,sizeof(layout));
   if( pTable->pFromTable ) oldRoot = pTable->pFromTable->root;
   if( pTable->pToTable ) newRoot = pTable->pToTable->root;
   fromFlags = pTable->pFromTable ? pTable->pFromTable->flags
                                  : pTable->pToTable->flags;
   toFlags = pTable->pToTable ? pTable->pToTable->flags
                              : pTable->pFromTable->flags;
-  rc = prollyDiffIterOpen(&it,cs,pCache,&oldRoot,&newRoot,fromFlags,toFlags);
-  if( rc!=SQLITE_OK ) return rc;
+  if( pTable->pFromTable && pTable->pToTable ){
+    rc = doltliteDiffLayoutInit(&layout, &pFrom->col, &pTo->col);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  rc = prollyDiffIterOpenCompare(&it,cs,pCache,&oldRoot,&newRoot,
+          fromFlags,toFlags,
+          layout.nSlot ? doltliteDiffRecordsEqual : 0,&layout);
+  if( rc!=SQLITE_OK ){
+    doltliteDiffLayoutClear(&layout);
+    return rc;
+  }
   while( (rc=prollyDiffIterStep(&it,&pChange))==SQLITE_ROW ){
     rc = patchAppendChange(pCur,pTable,pFrom,pTo,pChange,eDmlMode);
     if( rc!=SQLITE_OK ) break;
   }
   prollyDiffIterClose(&it);
+  doltliteDiffLayoutClear(&layout);
   return rc==SQLITE_DONE ? SQLITE_OK : rc;
 }
 

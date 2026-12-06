@@ -1155,6 +1155,8 @@ int loadSchemaEntryFromMaster(ChunkStore *cs, ProllyCache *pCache,
                               const char *zName, SchemaEntry *pEntry,
                               int *pFound);
 SchemaEntry *findSchemaEntry(SchemaEntry *a, int n, const char *zName);
+int doltliteSchemaDefaultsAlterRows(const char *zTable, const char *zFromSql,
+                                    const char *zToSql, int *pbAlter);
 SchemaEntry *findSchemaEntryByType(SchemaEntry *a, int n, const char *zType,
                                    const char *zName);
 SchemaEntry *findSchemaEntryInNamespace(SchemaEntry *a, int n, const char *zType,

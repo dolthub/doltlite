@@ -485,6 +485,16 @@ struct BtCursor {
   ProllyCacheEntry *pCachedFrom;
   u8 *pReconPayload;
   int nReconPayloadAlloc;
+  /* The last column default this cursor encoded, kept while the table's
+  ** schema cookie stands. */
+  struct ProllyAbsentCache {
+    Table *pTab;
+    int iCol;
+    int cookie;
+    int eAbsent;
+    u8 *pEnc;
+    int nEnc;
+  } absent;
   u8 *pSeekRecord;
   int nSeekRecordAlloc;
   u8 *pSeekSortKey;

@@ -694,7 +694,7 @@ static int mergeCanonicalInsert(
     u8 *pOwned = 0;
     int rc = doltliteDupBytes(pVal, nVal, &pOwned);
     if( rc!=SQLITE_OK ) return rc;
-    rc = doltliteCanonicalRowValue(ctx->pTable, 0, &pOwned, &nVal);
+    rc = doltliteCanonicalRowValue(ctx->db, ctx->pTable, 0, &pOwned, &nVal);
     if( rc==SQLITE_OK ){
       rc = prollyMutMapInsert(ctx->pEdits, p->pKey, p->nKey, p->intKey,
                               nVal>0 ? pOwned : 0, nVal);

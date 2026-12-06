@@ -120,6 +120,11 @@ run_test "corpus_v13_long_values" \
 1
 1
 1" "$OPEN_DB/main"
+run_test "corpus_v13_absent_defaults" \
+  "SELECT id, note, level FROM added_default ORDER BY id;" \
+  "1|short|7
+2|explicit|9
+3|written|7" "$OPEN_DB/main"
 run_test "corpus_v13_renamed_table" \
   "SELECT from_table_name, to_table_name, diff_type
      FROM dolt_diff_summary('v13-base', 'feature') WHERE diff_type='renamed';

@@ -107,6 +107,9 @@ struct MergeCatalogCtx {
   IndexMergePatch *aPatches;
   int nPatches;
   int nPatchesAlloc;
+  /* The table being merged had its rows expanded: see
+  ** mergeDefaultsExpandSides(). */
+  int bDefaultsExpanded;
 };
 
 int mergePass1RunChecks(MergeCatalogCtx *c);
@@ -570,11 +573,40 @@ struct MergeColDefaults {
   DoltliteSerialValue *aVal;
   u8 **apOwned;
   u8 *aKnown;
+  /* MERGE_ABSENT_*: what a record that ends before the column reads as. */
+  u8 *aAbsent;
   int nCol;
 };
+#define MERGE_ABSENT_NONE  0
+#define MERGE_ABSENT_NULL  1
+#define MERGE_ABSENT_VALUE 2
 void mergeColDefaultsFree(MergeColDefaults *p);
 int mergeColDefaultsLoad(const char *zSql, const char *zTable,
                          int bTrackKnown, MergeColDefaults *pOut);
+int mergeRecordLayoutLoad(const char *zSql, const char *zTable, int nCol,
+                          int *aRecord, int *pnRecord, char *aAff,
+                          DoltliteColInfo *pCi);
+int mergeTrimAbsentTail(
+  const MergeColDefaults *pOurs, const int *aMergedRecord, int nOurs,
+  const MergeColDefaults *pTheirs, const int *aMap, int nTheirs,
+  const DoltliteSerialValue *aMem, const u8 *aSupplied,
+  int nEmit, int nKeyField);
+
+typedef struct MergeDefaultsExpand MergeDefaultsExpand;
+struct MergeDefaultsExpand {
+  int bActive;
+  int nMergedBefore;
+  ProllyHash origOurs, origAnc, origTheirs;
+  ProllyHash expOurs, expTheirs;
+};
+int mergeDefaultsExpandSides(MergeCatalogCtx *c, int iOurs, const char *zName,
+                             struct TableEntry *pAnc,
+                             struct TableEntry *pTheirs,
+                             MergeDefaultsExpand *p);
+void mergeDefaultsRestoreSides(MergeCatalogCtx *c, int iOurs,
+                               struct TableEntry *pAnc,
+                               struct TableEntry *pTheirs,
+                               MergeDefaultsExpand *p);
 int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown);
 int doltliteColumnIsVirtual(const Table *pTab, int iCol);
 int doltliteTableRecordField(Table *pTab, int iCol);

@@ -5260,7 +5260,6 @@ index5 index5-1.3 class=intentional  # counts writes that advance by one 1024-by
 index6 index6-21.31 class=intentional  # integrity_check visits tables in catalog order, so the same three reports arrive in another order
 cast cast-11.1 class=intentional  # locked to UTF-8: PRAGMA encoding reports UTF-8
 stat stat-11.1 class=unsupported issue=2508  # dbstat requires SQLite page layout
-strict1 strict1-10.4.1 class=intentional  # ADD COLUMN with a non-NULL default writes it into every row, so the whole table is read
 fts5limits fts5limits-2.3.2 class=intentional  # virtual-table writes run under a statement journal, so SQLITE_TOOBIG undoes the statement and the transaction stays open
 dbdata dbdata-1.1 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files
 dbdata dbdata-1.2 class=unsupported issue=947  # sqlite_dbdata decodes stock page images through sqlite_dbpage; the suite runs against SQLite files

@@ -951,131 +951,6 @@ int rebuildDisjointSchemaRows(MergeCatalogCtx *c){
 /* Evaluate declared defaults once. A pre-ADD-COLUMN row omits the
 ** new field; reads materialize the default. Rewriting into a wider
 ** record covers that slot, so leaving NULL would replace the default. */
-void mergeColDefaultsFree(MergeColDefaults *p){
-  int i;
-  if( p->apOwned ){
-    for(i=0; i<p->nCol; i++) sqlite3_free(p->apOwned[i]);
-    sqlite3_free(p->apOwned);
-  }
-  sqlite3_free(p->aVal);
-  sqlite3_free(p->aKnown);
-  memset(p, 0, sizeof(*p));
-}
-
-int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown){
-  Column *pCol = &pTab->aCol[iCol];
-  Expr *pDflt = sqlite3ColumnExpr(pTab, pCol);
-  sqlite3_value *pValue = 0;
-  int rc = SQLITE_OK;
-
-  if( pDflt ){
-    rc = sqlite3ValueFromExpr(db, pDflt, SQLITE_UTF8, pCol->affinity, &pValue);
-    *pbKnown = pValue!=0;
-  }else{
-    *pbKnown = !pCol->notNull;
-  }
-  sqlite3ValueFree(pValue);
-  return rc;
-}
-
-int mergeColDefaultsLoad(
-  const char *zSql,
-  const char *zTable,
-  int bTrackKnown,
-  MergeColDefaults *pOut
-){
-  sqlite3 *tmp = 0;
-  sqlite3_stmt *pStmt = 0;
-  Table *pTab = 0;
-  char *zQuery = 0;
-  int nCol = 0;
-  int rc;
-
-  memset(pOut, 0, sizeof(*pOut));
-  rc = doltliteOpenScratchTable(0, zSql, zTable, &tmp, &pTab);
-  if( rc!=SQLITE_OK ) goto done;
-
-  zQuery = sqlite3_mprintf("PRAGMA main.table_xinfo(\"%w\")", zTable);
-  if( !zQuery ){ rc = SQLITE_NOMEM; goto done; }
-  rc = sqlite3_prepare_v2(tmp, zQuery, -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ) nCol++;
-  if( rc!=SQLITE_DONE ) goto done;
-  sqlite3_reset(pStmt);
-
-  if( nCol>0 ){
-    if( !pTab || pTab->nCol!=nCol ){ rc = SQLITE_CORRUPT; goto done; }
-    if( bTrackKnown ){
-      pOut->aKnown = sqlite3_malloc(nCol);
-      if( !pOut->aKnown ){ rc = SQLITE_NOMEM; goto done; }
-    }
-    pOut->aVal = sqlite3_malloc(nCol * (int)sizeof(DoltliteSerialValue));
-    pOut->apOwned = sqlite3_malloc(nCol * (int)sizeof(u8*));
-    if( !pOut->aVal || !pOut->apOwned ){ rc = SQLITE_NOMEM; goto done; }
-    memset(pOut->aVal, 0, nCol * (int)sizeof(DoltliteSerialValue));
-    memset(pOut->apOwned, 0, nCol * (int)sizeof(u8*));
-    pOut->nCol = nCol;
-    do{
-      pOut->aVal[--nCol].eType = SQLITE_NULL;
-    }while( nCol>0 );
-  }
-
-  while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
-    int cid = sqlite3_column_int(pStmt, 0);
-    const char *zDflt = (const char*)sqlite3_column_text(pStmt, 4);
-    Column *pCol;
-    Expr *pDflt;
-    sqlite3_value *pVal = 0;
-    if( cid<0 || cid>=pOut->nCol ) continue;
-    if( bTrackKnown ){
-      int bKnown;
-      rc = mergeColBackfillKnown(tmp, pTab, cid, &bKnown);
-      if( rc!=SQLITE_OK ) goto done;
-      pOut->aKnown[cid] = (u8)bKnown;
-    }
-    if( !zDflt || !zDflt[0] ) continue;
-    pCol = &pTab->aCol[cid];
-    pDflt = (pCol->iDflt && (pCol->colFlags & COLFLAG_GENERATED)==0)
-        ? sqlite3ColumnExpr(pTab, pCol) : 0;
-    if( pDflt ){
-      rc = sqlite3ValueFromExpr(tmp, pDflt, SQLITE_UTF8, pCol->affinity, &pVal);
-      if( rc!=SQLITE_OK ){
-        sqlite3ValueFree(pVal);
-        goto done;
-      }
-    }
-    if( pVal ){
-      int vrc = doltliteSerialValueFromSqliteValue(
-          pVal, pCol->affinity, 1, &pOut->aVal[cid], &pOut->apOwned[cid]);
-      sqlite3ValueFree(pVal);
-      if( vrc!=SQLITE_OK ){ rc = vrc; goto done; }
-    }else{
-      sqlite3_stmt *pEval = 0;
-      char *zEval = sqlite3_mprintf("SELECT %s", zDflt);
-      int vrc = SQLITE_OK;
-      if( !zEval ){ rc = SQLITE_NOMEM; goto done; }
-      if( sqlite3_prepare_v2(tmp, zEval, -1, &pEval, 0)==SQLITE_OK
-       && sqlite3_step(pEval)==SQLITE_ROW ){
-        vrc = doltliteSerialValueFromSqliteValue(
-            sqlite3_column_value(pEval, 0), pCol->affinity, 1,
-            &pOut->aVal[cid], &pOut->apOwned[cid]);
-      }
-      sqlite3_finalize(pEval);
-      sqlite3_free(zEval);
-      if( vrc!=SQLITE_OK ){ rc = vrc; goto done; }
-    }
-  }
-  rc = rc==SQLITE_DONE ? SQLITE_OK : rc;
-
-done:
-  if( pStmt ) sqlite3_finalize(pStmt);
-  sqlite3_free(zQuery);
-  sqlite3_close(tmp);
-  if( rc!=SQLITE_OK ) mergeColDefaultsFree(pOut);
-  return rc;
-}
-
-
 /* True when a column kept its position but the merged declaration
 ** would store a different serial type than this side wrote. */
 static int sideAffinityDiffers(
@@ -1204,7 +1079,7 @@ static int sideUsesSlotRenames(
   return rc;
 }
 
-static int mergeRecordLayoutLoad(
+int mergeRecordLayoutLoad(
   const char *zSql, const char *zTable, int nCol,
   int *aRecord, int *pnRecord, char *aAff, DoltliteColInfo *pCi
 ){
@@ -1580,6 +1455,12 @@ static int sideRelayoutBuildRowRecord(
         ? p->aMergedRecord[p->aMap[j]] : -1;
     if( tgt<0 || tgt>=k || aSupplied[tgt] ) continue;
     aMem[tgt] = p->theirsDefaults.aVal[j];
+  }
+
+  if( !p->bAncestorGap ){
+    nEmit = mergeTrimAbsentTail(&p->oursDefaults, p->aMergedRecord, p->nOurs,
+        &p->theirsDefaults, p->aMap, p->nTheirs, aMem, aSupplied, nEmit,
+        p->isIntKey ? -1 : (p->sideCiInit ? p->sideCi.nPk : 0));
   }
 
   /* Past the real columns, so neither side has this field. The diff

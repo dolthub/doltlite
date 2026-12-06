@@ -420,15 +420,52 @@ static Table *cursorRowTable(BtCursor *pCur){
   return 0;
 }
 
-/* Absent record fields read as NULL when the column has no other default.
-** A DEFAULT NULL clause is stored as a span whose child is TK_NULL. */
-static int columnAbsentIsNull(Table *pTab, Column *pCol){
-  Expr *pExpr;
-  if( pCol->colFlags & (COLFLAG_PRIMKEY|COLFLAG_GENERATED) ) return 0;
-  if( pCol->iDflt==0 ) return 1;
-  pExpr = sqlite3ColumnExpr(pTab, pCol);
-  while( pExpr && pExpr->op==TK_SPAN ) pExpr = pExpr->pLeft;
-  return pExpr && pExpr->op==TK_NULL;
+#define ABSENT_NONE  0
+#define ABSENT_NULL  1
+#define ABSENT_VALUE 2
+
+/* What a record that ends before this column reads as: NULL, or the column's
+** constant default, returned as a one-field record the caller frees. A key
+** or generated column, or a default with no constant value, is ABSENT_NONE:
+** its field is always stored. */
+static int columnAbsentValue(
+  sqlite3 *db,
+  Table *pTab,
+  Column *pCol,
+  int *peAbsent,
+  u8 **ppEnc,
+  int *pnEnc
+){
+  sqlite3_value *pVal = 0;
+  int rc;
+
+  *peAbsent = ABSENT_NONE;
+  if( ppEnc ) *ppEnc = 0;
+  if( pCol->colFlags & (COLFLAG_PRIMKEY|COLFLAG_GENERATED) ) return SQLITE_OK;
+  if( pCol->iDflt==0 ){
+    *peAbsent = ABSENT_NULL;
+    return SQLITE_OK;
+  }
+  if( !db ) return SQLITE_OK;
+  rc = sqlite3ValueFromExpr(db, sqlite3ColumnExpr(pTab, pCol), ENC(db),
+                            pCol->affinity, &pVal);
+  if( rc==SQLITE_OK && pVal ){
+    if( pVal->flags & MEM_Null ){
+      *peAbsent = ABSENT_NULL;
+    }else if( ppEnc ){
+      UnpackedRecord rec;
+      int nAlloc = 0;
+      memset(&rec, 0, sizeof(rec));
+      rec.nField = 1;
+      rec.aMem = pVal;
+      rc = serializeUnpackedRecordBuffer(&rec, ppEnc, &nAlloc, pnEnc);
+      if( rc==SQLITE_OK ) *peAbsent = ABSENT_VALUE;
+    }else{
+      *peAbsent = ABSENT_VALUE;
+    }
+  }
+  sqlite3ValueFree(pVal);
+  return rc;
 }
 
 static int recordFieldColumn(
@@ -458,14 +495,19 @@ typedef struct ProllyAbsentNullCtx ProllyAbsentNullCtx;
 struct ProllyAbsentNullCtx {
   Table *pTab;
   int bIntKey;
+  sqlite3 *db;
 };
 
 static int prollyTableFieldAbsentIsNull(void *pCtx, int iField){
   ProllyAbsentNullCtx *p = (ProllyAbsentNullCtx*)pCtx;
   Column *pCol = 0;
+  int eAbsent;
   if( !p || !p->pTab ) return 0;
   if( !recordFieldColumn(p->pTab, p->bIntKey, iField, &pCol) ) return 0;
-  return columnAbsentIsNull(p->pTab, pCol);
+  if( columnAbsentValue(p->db, p->pTab, pCol, &eAbsent, 0, 0)!=SQLITE_OK ){
+    return 0;
+  }
+  return eAbsent==ABSENT_NULL;
 }
 
 static int rebuildTrimmedRecord(
@@ -499,12 +541,94 @@ static int rebuildTrimmedRecord(
   return SQLITE_OK;
 }
 
-/* Drop trailing NULLs that an absent field would already read as NULL.
-** *ppOut is a new buffer when the record shrinks, otherwise left alone.
-** The caller frees it. A record that does not parse is returned unchanged. */
-static int trimTrailingAbsentNulls(
+/* An integer has more than one encoding: 0 and 1 are a serial type of their
+** own or a one-byte value, as the record's writer chose. */
+static int recordFieldInt(u32 st, const u8 *p, i64 *pValue){
+  static const u8 aLen[] = { 0, 1, 2, 3, 4, 6, 8 };
+  u64 v;
+  int i;
+  if( st==8 || st==9 ){
+    *pValue = (i64)st - 8;
+    return 1;
+  }
+  if( st<1 || st>6 ) return 0;
+  v = (p[0] & 0x80) ? ~(u64)0 : 0;
+  for(i=0; i<aLen[st]; i++) v = (v<<8) | p[i];
+  *pValue = (i64)v;
+  return 1;
+}
+
+/* Whether field iField, of serial type stHave with its bytes at pHave,
+** holds exactly what a record ending before it would read as. */
+static int fieldIsAbsentValue(
+  sqlite3 *db,
   Table *pTab,
   int bIntKey,
+  struct ProllyAbsentCache *pCache,
+  int iField,
+  u32 stHave,
+  const u8 *pHave,
+  int *pbAbsent
+){
+  Column *pCol = 0;
+  u8 *pEnc = 0;
+  int nEnc = 0;
+  int iCol, eAbsent, rc;
+
+  *pbAbsent = 0;
+  if( !recordFieldColumn(pTab, bIntKey, iField, &pCol) ) return SQLITE_OK;
+  if( pCol->iDflt==0 ){
+    *pbAbsent = stHave==0
+             && (pCol->colFlags & (COLFLAG_PRIMKEY|COLFLAG_GENERATED))==0;
+    return SQLITE_OK;
+  }
+  iCol = (int)(pCol - pTab->aCol);
+  if( pCache && pCache->pTab==pTab && pCache->iCol==iCol
+   && pCache->cookie==pTab->pSchema->schema_cookie ){
+    eAbsent = pCache->eAbsent;
+    pEnc = pCache->pEnc;
+    nEnc = pCache->nEnc;
+    rc = SQLITE_OK;
+  }else{
+    rc = columnAbsentValue(db, pTab, pCol, &eAbsent, &pEnc, &nEnc);
+    if( rc==SQLITE_OK && pCache ){
+      sqlite3_free(pCache->pEnc);
+      pCache->pTab = pTab;
+      pCache->iCol = iCol;
+      pCache->cookie = pTab->pSchema->schema_cookie;
+      pCache->eAbsent = eAbsent;
+      pCache->pEnc = pEnc;
+      pCache->nEnc = nEnc;
+    }
+  }
+  if( rc==SQLITE_OK && eAbsent==ABSENT_NULL ){
+    *pbAbsent = stHave==0;
+  }else if( rc==SQLITE_OK && eAbsent==ABSENT_VALUE ){
+    u32 st;
+    int nHdr = pEnc[0];
+    int nBody = (int)sqlite3VdbeSerialTypeLen(stHave);
+    i64 iHave, iWant;
+    getVarint32(&pEnc[1], st);
+    if( recordFieldInt(stHave, pHave, &iHave) ){
+      *pbAbsent = recordFieldInt(st, pEnc+nHdr, &iWant) && iHave==iWant;
+    }else{
+      *pbAbsent = st==stHave && nBody==nEnc-nHdr
+               && memcmp(pHave, pEnc+nHdr, (size_t)nBody)==0;
+    }
+  }
+  if( !pCache ) sqlite3_free(pEnc);
+  return rc;
+}
+
+/* Drop the trailing fields that a record ending before them would read the
+** same way. *ppOut is a new buffer when the record shrinks, otherwise left
+** alone. The caller frees it. A record that does not parse is returned
+** unchanged. */
+static int trimTrailingAbsentFields(
+  sqlite3 *db,
+  Table *pTab,
+  int bIntKey,
+  struct ProllyAbsentCache *pCache,
   const u8 *pIn,
   int nIn,
   u8 **ppOut,
@@ -512,7 +636,7 @@ static int trimTrailingAbsentNulls(
 ){
   DoltliteRecordInfo ri;
   u64 hdrSize;
-  int nKeep, drop, hdrBytes, nType, nBody, i, rc;
+  int nKeep, hdrBytes, nType, nDropType = 0, nBody, rc = SQLITE_OK;
 
   *pnOut = 0;
   if( !pTab || !pIn || nIn<=0 || !ppOut ) return SQLITE_OK;
@@ -523,40 +647,31 @@ static int trimTrailingAbsentNulls(
   }
   nKeep = ri.nField;
   while( nKeep>1 ){
-    Column *pCol = 0;
-    if( !recordFieldColumn(pTab, bIntKey, nKeep-1, &pCol) ) break;
-    if( !columnAbsentIsNull(pTab, pCol) ) break;
-    if( ri.aType[nKeep-1]!=0 ) break;
+    int bAbsent = 0;
+    rc = fieldIsAbsentValue(db, pTab, bIntKey, pCache, nKeep-1,
+                            (u32)ri.aType[nKeep-1],
+                            pIn + ri.aOffset[nKeep-1], &bAbsent);
+    if( rc!=SQLITE_OK || !bAbsent ) break;
+    nDropType += sqlite3VarintLen((u64)ri.aType[nKeep-1]);
     nKeep--;
   }
-  if( nKeep==ri.nField ){
+  if( rc!=SQLITE_OK || nKeep==ri.nField ){
     doltliteRecordInfoClear(&ri);
-    return SQLITE_OK;
+    return rc;
   }
-  drop = ri.nField - nKeep;
   hdrBytes = dlReadVarint(pIn, pIn+nIn, &hdrSize);
   if( hdrBytes<=0 || hdrSize<(u64)hdrBytes || hdrSize>(u64)nIn ){
     doltliteRecordInfoClear(&ri);
     return SQLITE_OK;
   }
   nType = (int)hdrSize - hdrBytes;
-  if( drop>nType ){
-    doltliteRecordInfoClear(&ri);
-    return SQLITE_OK;
-  }
-  for(i=0; i<drop; i++){
-    if( pIn[(int)hdrSize-1-i]!=0 ){
-      doltliteRecordInfoClear(&ri);
-      return SQLITE_OK;
-    }
-  }
   nBody = ri.aOffset[nKeep] - (int)hdrSize;
-  if( nBody<0 || (int)hdrSize+nBody>nIn ){
+  if( nDropType>nType || nBody<0 || (int)hdrSize+nBody>nIn ){
     doltliteRecordInfoClear(&ri);
     return SQLITE_OK;
   }
   rc = rebuildTrimmedRecord(pIn, hdrBytes, (int)hdrSize,
-                            nType - drop, nBody, ppOut, pnOut);
+                            nType - nDropType, nBody, ppOut, pnOut);
   doltliteRecordInfoClear(&ri);
   return rc;
 }
@@ -565,7 +680,7 @@ static int trimTrailingAbsentNulls(
 ** of the same row stores. *pnRec is 0 for a row that is stored with no
 ** record; *ppRec stays owned by the caller either way. */
 int doltliteCanonicalRowValue(
-  Table *pTab, int bIntKey, u8 **ppRec, int *pnRec
+  sqlite3 *db, Table *pTab, int bIntKey, u8 **ppRec, int *pnRec
 ){
   u8 *pCanon = 0;
   int nCanon = 0;
@@ -575,7 +690,8 @@ int doltliteCanonicalRowValue(
 
   if( !pTab || !*ppRec || *pnRec<=0 ) return SQLITE_OK;
   if( !bIntKey && HasRowid(pTab) ) return SQLITE_OK;
-  rc = trimTrailingAbsentNulls(pTab, bIntKey, *ppRec, *pnRec, &pCanon, &nCanon);
+  rc = trimTrailingAbsentFields(db, pTab, bIntKey, 0, *ppRec, *pnRec,
+                                &pCanon, &nCanon);
   if( rc!=SQLITE_OK ) return rc;
   if( pCanon ){
     sqlite3_free(*ppRec);
@@ -604,10 +720,12 @@ int doltliteCanonicalRowValue(
 
 /* The same trim for a record whose last value ends in a symbolic run of
 ** zeros. Its length does not match its header until the zeros are added,
-** so only the header is read: a trailing NULL has no body bytes, and the
-** body carries over as it is. */
-static int trimTrailingAbsentNullsZeroTail(
+** so only the header is read: the fields after the run have no body bytes,
+** and the body carries over as it is. */
+static int trimTrailingAbsentFieldsZeroTail(
+  sqlite3 *db,
   Table *pTab,
+  struct ProllyAbsentCache *pCache,
   const u8 *pIn,
   int nIn,
   u8 **ppOut,
@@ -626,11 +744,13 @@ static int trimTrailingAbsentNullsZeroTail(
   if( i!=(int)hdrSize ) return SQLITE_OK;
   nKeep = nField;
   iEnd = (int)hdrSize;
-  while( nKeep>1 && pIn[iEnd-1]==0
+  while( nKeep>1 && sqlite3VdbeSerialTypeLen(pIn[iEnd-1])==0
       && (iEnd-1==hdrBytes || (pIn[iEnd-2] & 0x80)==0) ){
-    Column *pCol = 0;
-    if( !recordFieldColumn(pTab, 1, nKeep-1, &pCol) ) break;
-    if( !columnAbsentIsNull(pTab, pCol) ) break;
+    int bAbsent = 0;
+    int rc = fieldIsAbsentValue(db, pTab, 1, pCache, nKeep-1, pIn[iEnd-1],
+                                pIn, &bAbsent);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !bAbsent ) break;
     nKeep--;
     iEnd--;
   }
@@ -724,14 +844,18 @@ int btreeCanonicalizeIntKeyInsert(
   int nSchemaField = 0;
   int nCanon = 0;
   Table *pTab = cursorRowTable(pCur);
-  ProllyAbsentNullCtx absentCtx = {0, 1};
+  ProllyAbsentNullCtx absentCtx = {0, 1, 0};
+  sqlite3 *db = pCur->pBtree->db;
 
   absentCtx.pTab = pTab;
+  absentCtx.db = db;
   if( pTab ){
     nSchemaField = pTab->nNVCol;
     rc = nZero>0
-       ? trimTrailingAbsentNullsZeroTail(pTab, *ppData, *pnData, ppCanon, &nCanon)
-       : trimTrailingAbsentNulls(pTab, 1, *ppData, *pnData, ppCanon, &nCanon);
+       ? trimTrailingAbsentFieldsZeroTail(db, pTab, &pCur->absent,
+                                         *ppData, *pnData, ppCanon, &nCanon)
+       : trimTrailingAbsentFields(db, pTab, 1, &pCur->absent, *ppData, *pnData,
+                                  ppCanon, &nCanon);
     if( rc!=SQLITE_OK ) return rc;
     if( *ppCanon ){
       *ppData = *ppCanon;
@@ -766,17 +890,19 @@ int btreeCanonicalizeBlobKeyInsert(
   int rc = SQLITE_OK;
   int nSchemaField = 0;
   Table *pTab = 0;
-  ProllyAbsentNullCtx absentCtx = {0, 0};
+  ProllyAbsentNullCtx absentCtx = {0, 0, 0};
 
   if( *pStorePayload && !isIndex && cursorCanonicalRowWrite(pCur) ){
     Index *pPk;
     int nCanon = 0;
     pTab = cursorRowTable(pCur);
     absentCtx.pTab = pTab;
+    absentCtx.db = pCur->pBtree->db;
     if( pTab && (pPk = sqlite3PrimaryKeyIndex(pTab))!=0 ){
       nSchemaField = pPk->nColumn;
-      rc = trimTrailingAbsentNulls(pTab, 0, *ppStoredPayload, *pnStoredPayload,
-                                   ppCanon, &nCanon);
+      rc = trimTrailingAbsentFields(pCur->pBtree->db, pTab, 0, &pCur->absent,
+                                    *ppStoredPayload, *pnStoredPayload,
+                                    ppCanon, &nCanon);
       if( rc!=SQLITE_OK ) return rc;
       if( *ppCanon ){
         *ppStoredPayload = *ppCanon;
@@ -818,140 +944,6 @@ int btreeCanonicalizeBlobKeyInsert(
     *pnStoredPayload = 0;
   }
   return SQLITE_OK;
-}
-
-int doltliteMaterializeDefaultColumn(
-  sqlite3 *db,
-  const char *zDb,
-  const char *zTable,
-  const char *zColumn
-){
-  int iDb = sqlite3FindDbName(db, zDb);
-  Table *pTab = sqlite3FindTable(db, zTable, zDb);
-  Column *pCol;
-  Btree *pBtree;
-  BtShared *pBt;
-  struct TableEntry *pTE;
-  sqlite3_value *pDefault = 0;
-  ProllyCursor cur;
-  ProllyChunker chunker;
-  DoltliteRecordInfo ri;
-  UnpackedRecord record = {0};
-  u8 *pDefaultRecord = 0;
-  u8 *pOut = 0;
-  int nAlloc = 0;
-  int nDefaultAlloc = 0;
-  int nDefaultRecord, nDefaultHdr, nDefault;
-  int rc, res;
-
-  if( iDb<0 || !pTab || !IsOrdinaryTable(pTab) || !HasRowid(pTab)
-   || pTab->iPKey<0 || pTab->pCheck || pTab->u.tab.pFKey
-   || (pTab->tabFlags & (TF_HasGenerated | TF_Strict)) ){
-    return SQLITE_NOTFOUND;
-  }
-#ifndef SQLITE_OMIT_PROGRESS_CALLBACK
-  if( db->xProgress ) return SQLITE_NOTFOUND;
-#endif
-  pCol = &pTab->aCol[pTab->nCol-1];
-  if( sqlite3StrICmp(pCol->zCnName, zColumn)!=0 ) return SQLITE_NOTFOUND;
-  pBtree = db->aDb[iDb].pBt;
-  if( !pBtree || pBtree->pOrigBtree || pBtree->inTrans!=TRANS_WRITE ){
-    return SQLITE_NOTFOUND;
-  }
-  pBt = pBtree->pBt;
-  pTE = findTable(pBtree, pTab->tnum);
-  if( !pTE || !(pTE->flags & PROLLY_NODE_INTKEY) ) return SQLITE_NOTFOUND;
-  rc = sqlite3ValueFromExpr(db, sqlite3ColumnExpr(pTab, pCol), ENC(db),
-                           pCol->affinity, &pDefault);
-  if( rc!=SQLITE_OK ) return rc;
-  if( !pDefault || (pDefault->flags & MEM_Null) ){
-    sqlite3ValueFree(pDefault);
-    return SQLITE_NOTFOUND;
-  }
-  record.nField = 1;
-  record.aMem = pDefault;
-  rc = serializeUnpackedRecordBuffer(&record, &pDefaultRecord,
-                                      &nDefaultAlloc, &nDefaultRecord);
-  sqlite3ValueFree(pDefault);
-  if( rc!=SQLITE_OK ) goto default_cleanup;
-  nDefaultHdr = pDefaultRecord[0];
-  nDefault = nDefaultRecord-nDefaultHdr;
-
-  rc = syncBtreeSavepoints(pBtree);
-  if( rc==SQLITE_OK ) rc = ensureStatementSavepointsCaptured(pBtree);
-  if( rc==SQLITE_OK ) rc = saveAllCursors(pBtree, pBt, pTab->tnum, 0);
-  if( rc==SQLITE_OK ) rc = flushPendingForTable(pBtree, pBt, pTE, 0);
-  if( rc!=SQLITE_OK ) goto default_cleanup;
-  rc = prollyChunkerInitWithCache(&chunker, pBt->pStore, &pBt->cache,
-                                  pTE->flags);
-  if( rc!=SQLITE_OK ) goto default_cleanup;
-  doltliteRecordInfoInit(&ri);
-  prollyCursorInit(&cur, pBt->pStore, &pBt->cache, &pTE->root, pTE->flags);
-  rc = prollyCursorFirst(&cur, &res);
-  while( rc==SQLITE_OK && prollyCursorIsValid(&cur) ){
-    const u8 *pVal, *pKey;
-    int nVal, nKey, nHdrVarint, nHdr, nNewHdr, nNewVarint, nOut, i;
-    u64 hdr;
-    if( AtomicLoad(&db->u1.isInterrupted) ){
-      rc = SQLITE_INTERRUPT;
-      break;
-    }
-    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
-    if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &ri);
-    if( rc!=SQLITE_OK ) break;
-    /* Short records need their earlier defaults materialized by the VDBE. */
-    if( ri.nField!=pTab->nCol-1 ){
-      rc = SQLITE_NOTFOUND;
-      break;
-    }
-    for(i=0; i<ri.nField; i++){
-      if( i!=pTab->iPKey && pTab->aCol[i].notNull && ri.aType[i]==0 ){
-        rc = SQLITE_NOTFOUND;
-        break;
-      }
-    }
-    if( rc!=SQLITE_OK ) break;
-    nHdrVarint = dlReadVarint(pVal, pVal+nVal, &hdr);
-    nHdr = (int)hdr;
-    nNewHdr = nHdr-nHdrVarint+nDefaultHdr-1;
-    nNewVarint = sqlite3VarintLen(nNewHdr);
-    nNewHdr += nNewVarint;
-    if( sqlite3VarintLen(nNewHdr)>nNewVarint ) nNewHdr++;
-    if( (i64)nVal+nNewHdr-nHdr+nDefault>db->aLimit[SQLITE_LIMIT_LENGTH] ){
-      rc = SQLITE_TOOBIG;
-      break;
-    }
-    nOut = nVal+nNewHdr-nHdr+nDefault;
-    if( nAlloc<nOut ){
-      u8 *pNew = sqlite3_realloc64(pOut, (sqlite3_uint64)nOut);
-      if( !pNew ){
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      pOut = pNew;
-      nAlloc = nOut;
-    }
-    nNewVarint = sqlite3PutVarint(pOut, nNewHdr);
-    memcpy(pOut+nNewVarint, pVal+nHdrVarint, nHdr-nHdrVarint);
-    memcpy(pOut+nNewHdr-nDefaultHdr+1, pDefaultRecord+1, nDefaultHdr-1);
-    memcpy(pOut+nNewHdr, pVal+nHdr, nVal-nHdr);
-    memcpy(pOut+nOut-nDefault, pDefaultRecord+nDefaultHdr, nDefault);
-    prollyCursorKey(&cur, &pKey, &nKey);
-    rc = prollyChunkerAdd(&chunker, pKey, nKey, pOut, nOut);
-    if( rc==SQLITE_OK ) rc = prollyCursorNext(&cur);
-  }
-  if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&chunker);
-  if( rc==SQLITE_OK ){
-    prollyInvalidateIncrblobCursors(pBt, pTab->tnum, 0, 1);
-    prollyChunkerGetRoot(&chunker, &pTE->root);
-  }
-  prollyCursorClose(&cur);
-  prollyChunkerFree(&chunker);
-  doltliteRecordInfoClear(&ri);
-default_cleanup:
-  sqlite3_free(pDefaultRecord);
-  sqlite3_free(pOut);
-  return rc;
 }
 
 /* Forward-declared: doltlite_internal.h redefines TableEntry incompatibly. */

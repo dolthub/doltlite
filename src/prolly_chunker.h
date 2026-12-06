@@ -49,12 +49,8 @@ int prollyChunkerInit(ProllyChunker *ch, ChunkStore *pStore, u8 flags);
 int prollyChunkerInitWithCache(ProllyChunker *ch, ChunkStore *pStore,
                                ProllyCache *pCache, u8 flags);
 
-int prollyChunkerAdd(ProllyChunker *ch,
-                     const u8 *pKey, int nKey,
-                     const u8 *pVal, int nVal);
-
-/* The call above takes a value and stores a reference to it when it needs
-** one. This takes bytes that already are what a leaf holds. */
+/* pVal is what a leaf holds: a value that needs a reference is already
+** one. */
 int prollyChunkerAddStored(ProllyChunker *ch,
                            const u8 *pKey, int nKey,
                            const u8 *pVal, int nVal,
