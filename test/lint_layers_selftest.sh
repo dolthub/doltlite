@@ -109,6 +109,8 @@ prolly_btree_catalog_serialize.c:1750
 prolly_btree_catalog_stage.c:600
 prolly_btree_cursor_count.c:900
 prolly_btree_cursor_payload.c:1200
+prolly_btree_savepoint.c:1200
+prolly_btree_txn_coord.c:1050
 doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
 doltlite_merge_constraints_unique.c:1250
@@ -143,6 +145,7 @@ CAPPED="
 prolly_btree.c:1750
 prolly_btree_state.c:2400
 prolly_btree_cursor.c:1250
+prolly_btree_txn.c:1250
 prolly_mutate.c:1900
 chunk_store.c:1600
 chunk_wal.c:1650

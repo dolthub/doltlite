@@ -20,7 +20,8 @@ struct BtShared *doltliteGetBtShared(sqlite3 *db);
 int doltliteIsStockSqliteDb(sqlite3 *db);
 struct ProllyCache *doltliteGetCache(sqlite3 *db);
 
-/* Command transaction & sibling coordination (prolly_btree_txn.c) */
+/* Command transaction & sibling coordination (prolly_btree_txn_coord.c,
+** prolly_btree_savepoint.c) */
 int doltliteBtreeBeginCommandTxn(Btree*, int bWait);
 int doltliteBtreeBeginJoinedCommand(Btree*);
 int doltliteBtreePrepareJoinedCatalog(Btree*, const ProllyHash*, void**);
