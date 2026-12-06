@@ -1,4 +1,6 @@
 #!/bin/bash
+# Guard 22 opens a >2GiB sparse DB which can exceed the 10s default under ASan/UBSan.
+DLTEST_TIMEOUT=30
 . "$(dirname "$0")/lib/doltlite_test_common.sh"
 
 echo "=== Review Regression Guards ==="
