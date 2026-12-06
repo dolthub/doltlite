@@ -840,7 +840,64 @@ static SQLITE_INLINE int prollyCursorCheckInterrupt(BtCursor *pCur){
 int advanceTreeCursor(BtCursor*, int);
 int orderedMutMapEntryAt(ProllyMutMap*, int, ProllyMutMapEntry**);
 int unpackedRecordCanUseIntSortKey(BtCursor*, UnpackedRecord*, int);
+int sortKeyFromIntRecordLocal(BtCursor*, const u8*, int, int, u8*, int, int*);
 int sortKeyFromUnpackedIntRecordBuffer(UnpackedRecord*, int, u8**, int*, int*);
+int btreeCanonicalizeIntKeyInsert(
+  BtCursor *pCur,
+  i64 iKey,
+  int nZero,
+  int flags,
+  int sameKey,
+  const u8 **ppData,
+  int *pnData,
+  u8 **ppKeep,
+  u8 **ppCanon
+);
+int btreeCanonicalizeBlobKeyInsert(
+  BtCursor *pCur,
+  const u8 *pSortKey,
+  int nSortKey,
+  int sameKey,
+  int isIndex,
+  int nKeyField,
+  int flags,
+  int seekResult,
+  int *pStorePayload,
+  int *pbKeyOnly,
+  const u8 **ppStoredPayload,
+  int *pnStoredPayload,
+  u8 **ppKeep,
+  u8 **ppCanon
+);
+static SQLITE_INLINE int collationNameIsLossy(const char *zName){
+  return zName!=0
+      && (sqlite3StrICmp(zName, "NOCASE")==0
+       || sqlite3StrICmp(zName, "RTRIM")==0);
+}
+static SQLITE_INLINE int cursorCanonicalRowWrite(BtCursor *pCur){
+  u32 mask = DBFLAG_InternalDml | DBFLAG_CanonicalInternalDml;
+  if( pCur->curFlags & BTCF_Incrblob ) return 0;
+  return (pCur->pBtree->db->mDbFlags & mask) != DBFLAG_InternalDml;
+}
+static SQLITE_INLINE int prollyMutateTableRoot(
+  BtShared *pBt,
+  const ProllyHash *pOldRoot,
+  u8 flags,
+  ProllyMutMap *pEdits,
+  ProllyHash *pNewRoot
+){
+  ProllyMutator mut;
+  int rc;
+  memset(&mut, 0, sizeof(mut));
+  mut.pStore = pBt->pStore;
+  mut.pCache = &pBt->cache;
+  mut.oldRoot = *pOldRoot;
+  mut.pEdits = pEdits;
+  mut.flags = flags;
+  rc = prollyMutateFlush(&mut);
+  if( rc==SQLITE_OK ) *pNewRoot = mut.newRoot;
+  return rc;
+}
 int prollyInvokeBusyHandler(void*);
 void doltliteBtreeBackupStart(Btree*);
 void doltliteBtreeBackupFinish(Btree*);
