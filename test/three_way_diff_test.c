@@ -7,19 +7,7 @@
 #include "chunk_store.h"
 #include "prolly_mutate.h"
 #include "prolly_three_way_diff.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_common.h"
 
 #define MAX_CHANGES 64
 static ThreeWayChange aChanges[MAX_CHANGES];
@@ -162,9 +150,9 @@ static int treeInsertBlob(
 static int openTestStore(ChunkStore *cs, ProllyCache *cache, const char *path){
   int rc;
   char chunks[512];
-  remove(path);
   snprintf(chunks, sizeof(chunks), "%s-chunks", path);
-  remove(chunks);
+  dlTestRemoveDb(path);
+  dlTestRemoveDb(chunks);
 
   memset(cs, 0, sizeof(*cs));
   rc = chunkStoreOpen(cs, sqlite3_vfs_find(0), chunks, SQLITE_OPEN_CREATE);
@@ -179,9 +167,9 @@ static void closeTestStore(ChunkStore *cs, ProllyCache *cache, const char *path)
   chunkStoreClose(cs);
   prollyCacheFree(cache);
   if( path ){
-    remove(path);
     snprintf(chunks, sizeof(chunks), "%s-chunks", path);
-    remove(chunks);
+    dlTestRemoveDb(path);
+    dlTestRemoveDb(chunks);
   }
 }
 
@@ -989,7 +977,6 @@ static void test_sorted_output(void){
   ProllyHash ancestor, ours, theirs, tmp;
   int rc;
   const char *path = DOLTLITE_TEST_TMPDIR "/test_3wd_sorted";
-  int i;
 
   rc = openTestStore(&cs, &cache, path);
   check("sorted: open", rc==SQLITE_OK);
@@ -1234,6 +1221,5 @@ int main(void){
   test_open_failure_cleanup();
   test_corrupt_value_error();
 
-  printf("\n%d passed, %d failed\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

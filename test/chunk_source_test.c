@@ -6,14 +6,11 @@
 
 #include "prolly_btree_int.h"
 #include "doltlite_internal.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_sql.h"
 
 #define BASE_ROWS 2400
 #define EXTRA_ROWS 100
@@ -47,32 +44,10 @@ struct SourceCtx {
   unsigned char faultHash[PROLLY_HASH_SIZE];
 };
 
-static int nPass;
-static int nFail;
 static int faultCode;
 
 static int chunkSourceFaultCallback(int iCode){
   return iCode==faultCode;
-}
-
-static void check(const char *zName, int ok){
-  if( ok ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", zName);
-  }
-}
-
-static int execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "SQL error %d: %s\nSQL: %s\n", rc,
-            zErr ? zErr : sqlite3_errmsg(db), zSql);
-  }
-  sqlite3_free(zErr);
-  return rc;
 }
 
 static int runToError(sqlite3 *db, const char *zSql, char **pzErr);
@@ -84,22 +59,6 @@ static int openDb(const char *zPath, int flags, sqlite3 **ppDb){
     sqlite3_busy_timeout(*ppDb, 5000);
   }
   return rc;
-}
-
-static void removeStore(const char *zPath){
-  const char *zBase = strrchr(zPath, '/');
-  char zAux[512];
-  remove(zPath);
-  snprintf(zAux, sizeof(zAux), "%s-wal", zPath);
-  remove(zAux);
-  if( zBase ){
-    int nDir = (int)(zBase - zPath) + 1;
-    snprintf(zAux, sizeof(zAux), "%.*s.%s-lock",
-             nDir, zPath, zBase + 1);
-  }else{
-    snprintf(zAux, sizeof(zAux), ".%s-lock", zPath);
-  }
-  remove(zAux);
 }
 
 static int queryInt64(sqlite3 *db, const char *zSql, sqlite3_int64 *pValue){
@@ -261,10 +220,10 @@ static int insertRows(sqlite3 *db, int iFirst, int nRow){
 static int buildSource(const char *zPath, sqlite3 **ppDb){
   sqlite3 *db = 0;
   int rc;
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   if( rc!=SQLITE_OK ) goto build_done;
-  rc = execSql(db,
+  rc = dlExecSql(db,
       "CREATE TABLE items("
       " id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, payload TEXT NOT NULL);"
       "CREATE INDEX items_grp ON items(grp);"
@@ -275,24 +234,24 @@ static int buildSource(const char *zPath, sqlite3 **ppDb){
       "INSERT INTO oversize_payload VALUES(1,zeroblob(17825792));"
       "BEGIN");
   if( rc==SQLITE_OK ) rc = insertRows(db, 1, BASE_ROWS);
-  if( rc==SQLITE_OK ) rc = execSql(db, "COMMIT");
-  else execSql(db, "ROLLBACK");
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, "COMMIT");
+  else dlExecSql(db, "ROLLBACK");
   if( rc==SQLITE_OK ){
-    rc = execSql(db, "SELECT dolt_commit('-A','-m','base fixture')");
+    rc = dlExecSql(db, "SELECT dolt_commit('-A','-m','base fixture')");
   }
-  if( rc==SQLITE_OK ) rc = execSql(db, "SELECT dolt_branch('sparse')");
-  if( rc==SQLITE_OK ) rc = execSql(db, "SELECT dolt_checkout('sparse')");
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, "SELECT dolt_branch('sparse')");
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, "SELECT dolt_checkout('sparse')");
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "UPDATE items SET payload=substr('sparse-'||payload,1,700) "
       "WHERE id%97=0;"
       "SELECT dolt_commit('-am','sparse changes')");
   }
-  if( rc==SQLITE_OK ) rc = execSql(db, "SELECT dolt_checkout('main')");
-  if( rc==SQLITE_OK ) rc = execSql(db, "SELECT dolt_branch('feature')");
-  if( rc==SQLITE_OK ) rc = execSql(db, "SELECT dolt_checkout('feature')");
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, "SELECT dolt_checkout('main')");
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, "SELECT dolt_branch('feature')");
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, "SELECT dolt_checkout('feature')");
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "BEGIN;"
       "UPDATE items SET grp=grp+200, payload='feature-'||payload "
       " WHERE id%19=0;"
@@ -301,9 +260,9 @@ static int buildSource(const char *zPath, sqlite3 **ppDb){
       "COMMIT;"
       "SELECT dolt_commit('-A','-m','feature work')");
   }
-  if( rc==SQLITE_OK ) rc = execSql(db, "SELECT dolt_checkout('main')");
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, "SELECT dolt_checkout('main')");
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "BEGIN;"
       "UPDATE items SET grp=grp+100, payload='main-'||payload "
       " WHERE id%17=0;"
@@ -312,13 +271,13 @@ static int buildSource(const char *zPath, sqlite3 **ppDb){
   }
   if( rc==SQLITE_OK ) rc = insertRows(db, 3001, EXTRA_ROWS);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "COMMIT; SELECT dolt_commit('-A','-m','main work')");
   }else{
-    execSql(db, "ROLLBACK");
+    dlExecSql(db, "ROLLBACK");
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "SELECT dolt_remote('add','origin',"
       "'https://example.invalid/doltlite/chunks')");
   }
@@ -333,15 +292,15 @@ build_done:
 }
 
 static int advanceSource(sqlite3 *db){
-  int rc = execSql(db,
+  int rc = dlExecSql(db,
       "BEGIN; UPDATE items SET grp=grp+1000, payload='advanced-'||payload "
       "WHERE id=1;");
   if( rc==SQLITE_OK ) rc = insertRows(db, 5001, ADVANCE_ROWS);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "COMMIT; SELECT dolt_commit('-A','-m','remote advance')");
   }else{
-    execSql(db, "ROLLBACK");
+    dlExecSql(db, "ROLLBACK");
   }
   return rc;
 }
@@ -493,7 +452,7 @@ static int createLazyFile(
 ){
   sqlite3 *db = 0;
   int rc;
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   if( rc==SQLITE_OK ) rc = doltlite_init_lazy(db, pRefs, nRefs);
   if( db ){
@@ -508,7 +467,7 @@ static int createOriginLazyFile(const char *zPath, const char *zSource){
   char *zUrl = 0;
   char *zSql = 0;
   int rc;
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   if( rc==SQLITE_OK ){
     zUrl = sqlite3_mprintf("file://%s", zSource);
@@ -516,7 +475,7 @@ static int createOriginLazyFile(const char *zPath, const char *zSource){
         "SELECT dolt_clone('--lazy',%Q)", zUrl) : 0;
     if( !zSql ) rc = SQLITE_NOMEM;
   }
-  if( rc==SQLITE_OK ) rc = execSql(db, zSql);
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, zSql);
   sqlite3_free(zSql);
   sqlite3_free(zUrl);
   if( db ){
@@ -649,7 +608,7 @@ static void testLocalGc(
 
   snprintf(zPath, sizeof(zPath), "%s_gc.db", zPrefix);
   snprintf(zCopy, sizeof(zCopy), "%s_gc_copy.db", zPrefix);
-  removeStore(zCopy);
+  dlTestRemoveDb(zCopy);
   pCtx->mode = SOURCE_NORMAL;
   sqlite3_mutex_enter(sourceDb->mutex);
   sqlite3BtreeEnter(sourceDb->aDb[0].pBt);
@@ -672,7 +631,7 @@ static void testLocalGc(
   if( rc!=SQLITE_OK ) goto local_gc_done;
   rc = queryInt64(db, "SELECT id FROM items WHERE id=1", &value);
   check("materialize one row before local GC", rc==SQLITE_OK && value==1);
-  rc = execSql(db,
+  rc = dlExecSql(db,
       "CREATE TABLE local_work(id INTEGER PRIMARY KEY);"
       "INSERT INTO local_work VALUES(42);"
       "SELECT dolt_commit('-Am','local work');"
@@ -691,7 +650,7 @@ static void testLocalGc(
     has = 1;
     rc = chunkStoreHas(doltliteGetChunkStore(db), &missingTip, &has);
     check("GC fixture still has an uncached branch tip", rc==SQLITE_OK && !has);
-    rc = execSql(db, "SELECT dolt_gc(); SELECT dolt_gc();");
+    rc = dlExecSql(db, "SELECT dolt_gc(); SELECT dolt_gc();");
     check("repeated GC succeeds on partial store", rc==SQLITE_OK);
     check("GC never requests source chunks",
           pCtx->nGet==0 && pCtx->nGetMany==0 && pCtx->nRequest==0);
@@ -730,11 +689,11 @@ static void testLocalGc(
           zVacErr && strstr(zVacErr, "chunk source did not contain")!=0);
     sqlite3_free(zVacErr);
   }
-  removeStore(zCopy);
+  dlTestRemoveDb(zCopy);
 
   pCtx->mode = SOURCE_NORMAL;
   sourceResetCounters(pCtx);
-  rc = zSql ? execSql(db, zSql) : SQLITE_NOMEM;
+  rc = zSql ? dlExecSql(db, zSql) : SQLITE_NOMEM;
   check("VACUUM INTO materializes partial store when source online", rc==SQLITE_OK);
   check("VACUUM INTO fetches missing source chunks when materializing",
         pCtx->nGet>0 || pCtx->nGetMany>0);
@@ -766,8 +725,8 @@ local_gc_done:
   if( db ) sqlite3_close(db);
   pCtx->mode = SOURCE_NORMAL;
   sourceResetCounters(pCtx);
-  removeStore(zPath);
-  removeStore(zCopy);
+  dlTestRemoveDb(zPath);
+  dlTestRemoveDb(zCopy);
 }
 
 static int resetTreeCache(sqlite3 *db){
@@ -797,10 +756,10 @@ static void testCompleteGcWithSource(
   int rc, has = 0;
 
   snprintf(zPath, sizeof(zPath), "%s_complete_gc.db", zPrefix);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
         "CREATE TABLE t(id INTEGER PRIMARY KEY);"
         "SELECT dolt_commit('-Am','base');"
         "SELECT dolt_checkout('-b','garbage');"
@@ -810,7 +769,7 @@ static void testCompleteGcWithSource(
   if( rc==SQLITE_OK ) rc = queryText(db, "SELECT dolt_hashof('HEAD')", &zHash);
   if( rc==SQLITE_OK ) rc = doltliteHexToHash(zHash, &discarded);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
         "SELECT dolt_checkout('main'); SELECT dolt_branch('-D','garbage');");
   }
   if( rc==SQLITE_OK ) rc = doltlite_set_chunk_source(db, "main", pApi);
@@ -821,7 +780,7 @@ static void testCompleteGcWithSource(
   pCtx->mode = SOURCE_IOERR;
   pCtx->failAfter = 0;
   sourceResetCounters(pCtx);
-  rc = execSql(db, "SELECT dolt_gc()");
+  rc = dlExecSql(db, "SELECT dolt_gc()");
   check("complete graph GC succeeds with offline source", rc==SQLITE_OK);
   rc = chunkStoreHas(doltliteGetChunkStore(db), &discarded, &has);
   check("complete graph GC still collects unreachable chunks", rc==SQLITE_OK && !has);
@@ -833,7 +792,7 @@ complete_gc_done:
   if( db ) sqlite3_close(db);
   pCtx->mode = SOURCE_NORMAL;
   sourceResetCounters(pCtx);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
@@ -858,12 +817,12 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
   memset(&localExtra, 0, sizeof(localExtra));
   snprintf(zSrc, sizeof(zSrc), "%s_diamond_src.db", zPrefix);
   snprintf(zLazy, sizeof(zLazy), "%s_diamond_lazy.db", zPrefix);
-  removeStore(zSrc);
-  removeStore(zLazy);
+  dlTestRemoveDb(zSrc);
+  dlTestRemoveDb(zLazy);
 
   rc = openDb(zSrc, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &srcDb);
   if( rc==SQLITE_OK ){
-    rc = execSql(srcDb,
+    rc = dlExecSql(srcDb,
         "CREATE TABLE d(id INTEGER PRIMARY KEY, side TEXT NOT NULL);"
         "INSERT INTO d VALUES(0,'base');"
         "SELECT dolt_commit('-Am','diamond base');"
@@ -881,7 +840,7 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
         "SELECT dolt_merge('side');"
         "SELECT dolt_branch('-D','side');",
         i*2, i, i*2+1, i);
-    rc = zSql ? execSql(srcDb, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(srcDb, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -892,7 +851,7 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
     rc = doltliteHexToHash(zTipHex, &diamondTip);
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(srcDb,
+    rc = dlExecSql(srcDb,
         "SELECT dolt_branch('diamond_alias');"
         "SELECT dolt_checkout('main');");
   }
@@ -916,13 +875,13 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
 
   /* Load the diamond DAG under a graph lock so chunks land in csSourceCache
   ** without being persisted into the local chunk store. */
-  rc = execSql(db, "BEGIN IMMEDIATE");
+  rc = dlExecSql(db, "BEGIN IMMEDIATE");
   if( rc==SQLITE_OK ) inTxn = 1;
   if( rc==SQLITE_OK ){
     rc = queryInt64(db, "SELECT count(*) FROM dolt_log('diamond')", &nLog);
   }
   if( inTxn ){
-    int rrc = execSql(db, "ROLLBACK");
+    int rrc = dlExecSql(db, "ROLLBACK");
     if( rc==SQLITE_OK ) rc = rrc;
     inTxn = 0;
   }
@@ -930,7 +889,7 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
         rc==SQLITE_OK && nLog==nDiamond*3+2);
   if( rc!=SQLITE_OK ) goto diamond_done;
 
-  rc = execSql(db,
+  rc = dlExecSql(db,
       "CREATE TABLE local_keep(id INTEGER PRIMARY KEY);"
       "INSERT INTO local_keep VALUES(77);"
       "SELECT dolt_commit('-Am','local commit on cached diamond');"
@@ -944,7 +903,7 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
   }
   if( rc==SQLITE_OK ) rc = doltliteHexToHash(zTipHex, &localExtra);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
         "SELECT dolt_checkout('main');"
         "SELECT dolt_branch('-D','local_extra');");
   }
@@ -968,7 +927,7 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
   ctx.mode = SOURCE_IOERR;
   ctx.failAfter = 0;
   sourceResetCounters(&ctx);
-  rc = execSql(db, "SELECT dolt_gc()");
+  rc = dlExecSql(db, "SELECT dolt_gc()");
   check("GC succeeds with cached remote diamond DAG", rc==SQLITE_OK);
   check("diamond GC never requests source chunks",
         ctx.nGet==0 && ctx.nGetMany==0 && ctx.nRequest==0);
@@ -994,7 +953,7 @@ static void testGcSkipsSourceCacheDiamond(const char *zPrefix){
         rc==SQLITE_OK && val==77);
 
 diamond_done:
-  if( inTxn && db ) execSql(db, "ROLLBACK");
+  if( inTxn && db ) dlExecSql(db, "ROLLBACK");
   csIndexSpoolFree(pSpool);
   sqlite3_free(zSql);
   sqlite3_free(zTipHex);
@@ -1005,8 +964,8 @@ diamond_done:
   }
   if( srcDb ) sqlite3_close(srcDb);
   sourceClose(&ctx);
-  removeStore(zSrc);
-  removeStore(zLazy);
+  dlTestRemoveDb(zSrc);
+  dlTestRemoveDb(zLazy);
 }
 
 static int runToError(sqlite3 *db, const char *zSql, char **pzErr){
@@ -1094,14 +1053,14 @@ static void testOriginPeerWriter(
     close(releaseFd[1]);
     childRc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &peer);
     if( childRc==SQLITE_OK ){
-      childRc = execSql(peer,
+      childRc = dlExecSql(peer,
           "BEGIN; INSERT INTO meta VALUES('peer-writer','pending')");
     }
     c = childRc==SQLITE_OK ? '1' : '0';
     if( write(readyFd[1], &c, 1)!=1 ) childRc = SQLITE_IOERR;
     if( childRc==SQLITE_OK ){
       if( read(releaseFd[0], &c, 1)!=1 ) childRc = SQLITE_IOERR;
-      else childRc = execSql(peer, "COMMIT");
+      else childRc = dlExecSql(peer, "COMMIT");
     }
     if( peer ) sqlite3_close(peer);
     close(readyFd[1]);
@@ -1206,7 +1165,7 @@ static void testOriginRemoval(const char *zPath, const char *zSource){
       check("failed lazy origin removal preserves configuration", rc==SQLITE_OK && n==1);
       rc = queryInt64(db, "SELECT count(*) FROM items", &n);
       check("uncached data remains readable after refused origin removal", rc==SQLITE_OK && n>0);
-      rc = execSql(db,
+      rc = dlExecSql(db,
           "SELECT dolt_remote('add','backup','file:///unused');"
           "SELECT dolt_remote('remove','backup')");
       check("lazy clone can remove another remote", rc==SQLITE_OK);
@@ -1236,8 +1195,8 @@ static void testOriginPrecedenceAndReuse(
   char *zUri = 0;
   int rc;
 
-  removeStore(zPath);
-  removeStore(zSourceAway);
+  dlTestRemoveDb(zPath);
+  dlTestRemoveDb(zSourceAway);
   rc = createOriginLazyFile(zPath, zSource);
   check("create origin-backed lazy clone", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto origin_done;
@@ -1309,7 +1268,7 @@ static void testOriginPrecedenceAndReuse(
   sqlite3_free(zErr);
   zErr = 0;
 
-  rc = execSql(db, "SELECT dolt_gc(); SELECT dolt_gc();");
+  rc = dlExecSql(db, "SELECT dolt_gc(); SELECT dolt_gc();");
   check("origin-backed GC succeeds while origin is offline", rc==SQLITE_OK);
   rc = queryInt64(db, "PRAGMA wal_checkpoint", &value);
   check("origin-backed checkpoint succeeds offline", rc==SQLITE_OK && value==0);
@@ -1759,7 +1718,7 @@ static void testGraphLockFetch(
   int inTxn = 0;
   int rc;
   memset(&missing, 0, sizeof(missing));
-  removeStore(zAuxPath);
+  dlTestRemoveDb(zAuxPath);
   rc = openDb(zAuxPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &auxDb);
   check("create graph-lock peer database", rc==SQLITE_OK);
   if( auxDb ) sqlite3_close(auxDb);
@@ -1777,7 +1736,7 @@ static void testGraphLockFetch(
   rc = findMissingHashes(db, pCtx, &missing, 1);
   check("find graph-lock source miss", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto graph_lock_done;
-  rc = execSql(db, "BEGIN IMMEDIATE");
+  rc = dlExecSql(db, "BEGIN IMMEDIATE");
   check("begin graph-lock transaction", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto graph_lock_done;
   inTxn = 1;
@@ -1787,7 +1746,7 @@ static void testGraphLockFetch(
   check("graph-lock miss invokes callback", pCtx->nRequest>0);
   sqlite3_free(pData);
   pData = 0;
-  rc = execSql(db, "ROLLBACK");
+  rc = dlExecSql(db, "ROLLBACK");
   check("rollback graph-lock transaction", rc==SQLITE_OK);
   if( rc==SQLITE_OK ) inTxn = 0;
   if( rc!=SQLITE_OK ) goto graph_lock_done;
@@ -1798,7 +1757,7 @@ static void testGraphLockFetch(
   sqlite3_free(pData);
   pData = 0;
   zAttach = sqlite3_mprintf("ATTACH %Q AS aux", zAuxPath);
-  rc = zAttach ? execSql(db, zAttach) : SQLITE_NOMEM;
+  rc = zAttach ? dlExecSql(db, zAttach) : SQLITE_NOMEM;
   sqlite3_free(zAttach);
   zAttach = 0;
   check("attach graph-lock peer database", rc==SQLITE_OK);
@@ -1824,7 +1783,7 @@ static void testGraphLockFetch(
 graph_lock_done:
   sqlite3_free(pData);
   sqlite3_free(zAttach);
-  if( inTxn ) execSql(db, "ROLLBACK");
+  if( inTxn ) dlExecSql(db, "ROLLBACK");
   if( auxLocked ){
     sqlite3_mutex_enter(db->mutex);
     sqlite3BtreeEnter(pAux);
@@ -1836,7 +1795,7 @@ graph_lock_done:
     doltlite_set_chunk_source(db, "main", 0);
     sqlite3_close(db);
   }
-  removeStore(zAuxPath);
+  dlTestRemoveDb(zAuxPath);
   pCtx->mode = SOURCE_NORMAL;
 }
 
@@ -2082,7 +2041,7 @@ static void testMovedWriterFallsBack(
   memset(aMissing, 0, sizeof(aMissing));
   memset(&beforeClear, 0, sizeof(beforeClear));
   memset(&afterClear, 0, sizeof(afterClear));
-  removeStore(zAway);
+  dlTestRemoveDb(zAway);
   check("create moved-writer lazy store",
         createLazyFile(zPath, pRefs, nRefs)==SQLITE_OK);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE, &db);
@@ -2135,7 +2094,7 @@ moved_done:
   if( moved && rename(zAway, zPath)==0 ) moved = 0;
   if( db ) sqlite3_close(db);
   if( moved ) rename(zAway, zPath);
-  removeStore(zAway);
+  dlTestRemoveDb(zAway);
   pCtx->mode = SOURCE_NORMAL;
 }
 
@@ -2160,7 +2119,7 @@ static void testNotFound(
   rc = doltlite_set_chunk_source(db, "main", pApi);
   check("register NOTFOUND source", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto notfound_done;
-  rc = execSql(db,
+  rc = dlExecSql(db,
       "SELECT count(*) FROM sqlite_master WHERE name='items'");
   check("warm schema before NOTFOUND injection", rc==SQLITE_OK);
   sourceResetCounters(pCtx);
@@ -2203,7 +2162,7 @@ static void testCorruptNotPersisted(
   rc = doltlite_set_chunk_source(db, "main", pApi);
   check("register corrupt-byte source", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
         "SELECT count(*) FROM sqlite_master WHERE name='items'");
     check("warm schema before corrupt-byte injection", rc==SQLITE_OK);
     sourceResetCounters(pCtx);
@@ -2473,7 +2432,7 @@ commit_ancestors_done:
   sqlite3_free(zSql);
   sqlite3_free(zErr);
   if( db ) sqlite3_close(db);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   pCtx->mode = SOURCE_NORMAL;
 }
 
@@ -2491,7 +2450,7 @@ static void testRegistrationRefreshesPeerAdvance(
   rc = openDb(zPath, SQLITE_OPEN_READWRITE, &peer);
   check("open peer before source registration", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
-    rc = execSql(peer,
+    rc = dlExecSql(peer,
         "INSERT INTO items VALUES(700001,70,'peer-before-register');"
         "SELECT dolt_commit('-A','-m','peer before source registration')");
   }
@@ -2511,7 +2470,7 @@ static void testRegistrationRefreshesPeerAdvance(
   rc = openDb(zPath, SQLITE_OPEN_READWRITE, &peer);
   check("open peer before source clear", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
-    rc = execSql(peer,
+    rc = dlExecSql(peer,
         "INSERT INTO items VALUES(700002,70,'peer-before-clear');"
         "SELECT dolt_commit('-A','-m','peer before source clear')");
   }
@@ -2605,7 +2564,7 @@ static void testCatalogMissSurface(
 catalog_surface_done:
   sqlite3_free(zErr);
   if( db ) sqlite3_close(db);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   pCtx->mode = SOURCE_NORMAL;
 }
 
@@ -2627,7 +2586,7 @@ static void testResetCatalogMiss(
   int rc;
 
   snprintf(zPath, sizeof(zPath), "%s_catalog_reset.db", zPrefix);
-  rc = execSql(sourceDb,
+  rc = dlExecSql(sourceDb,
       "SELECT dolt_branch('meta'); DROP TABLE meta");
   check("create same-name reset ref with table absent from working", rc==SQLITE_OK);
   sourceClose(pCtx);
@@ -2674,7 +2633,7 @@ reset_miss_done:
   sqlite3_free(zErr);
   sqlite3_free(pRefs);
   if( db ) sqlite3_close(db);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   pCtx->mode = SOURCE_NORMAL;
 }
 
@@ -2697,7 +2656,7 @@ static void testCatalogMissSurfaces(
 
   memset(&head, 0, sizeof(head));
   memset(&headCatalog, 0, sizeof(headCatalog));
-  rc = execSql(sourceDb,
+  rc = dlExecSql(sourceDb,
       "INSERT INTO items VALUES(800001,80,'dirty-working-catalog')");
   check("create distinct working catalog for miss surfaces", rc==SQLITE_OK);
   doltliteGetSessionHead(sourceDb, &head);
@@ -2755,12 +2714,12 @@ static void testDeferredAttach(
   int rc;
   check("create refs-only attached store",
         createLazyFile(zAux, pRefs, nRefs)==SQLITE_OK);
-  removeStore(zMain);
+  dlTestRemoveDb(zMain);
   rc = openDb(zMain, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   check("open refs-only attach host", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto attach_done;
   zSql = sqlite3_mprintf("ATTACH %Q AS aux", zAux);
-  rc = zSql ? execSql(db, zSql) : SQLITE_NOMEM;
+  rc = zSql ? dlExecSql(db, zSql) : SQLITE_NOMEM;
   sqlite3_free(zSql);
   zSql = 0;
   check("refs-only ATTACH finishes before source registration", rc==SQLITE_OK);
@@ -2794,8 +2753,8 @@ static void testDeferredAttach(
 
 attach_done:
   if( db ) sqlite3_close(db);
-  removeStore(zMain);
-  removeStore(zAux);
+  dlTestRemoveDb(zMain);
+  dlTestRemoveDb(zAux);
 }
 
 static void testDeferredRetry(
@@ -2810,7 +2769,7 @@ static void testDeferredRetry(
   sqlite3_int64 nRow = 0;
   Btree *pMain;
   int rc;
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   check("open transient-hydration retry host", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto retry_done;
@@ -2847,7 +2806,7 @@ static void testDeferredRetry(
 retry_done:
   pCtx->mode = SOURCE_NORMAL;
   if( db ) sqlite3_close(db);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void testDeferredSchemaCookie(
@@ -2886,7 +2845,7 @@ static void testDeferredSchemaCookie(
 
 cookie_done:
   if( db ) sqlite3_close(db);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void testDeferredRefsCommitFailure(
@@ -2901,7 +2860,7 @@ static void testDeferredRefsCommitFailure(
   sqlite3_int64 nRow = 0;
   Btree *pMain;
   int rc;
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   check("open post-commit fallback-failure store", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto refs_failure_done;
@@ -2927,7 +2886,7 @@ refs_failure_done:
   sqlite3_test_control(SQLITE_TESTCTRL_FAULT_INSTALL, 0);
   faultCode = 0;
   if( db ) sqlite3_close(db);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void testBareBeginApiGuards(
@@ -2938,26 +2897,26 @@ static void testBareBeginApiGuards(
 ){
   sqlite3 *db = 0;
   int rc;
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   rc = openDb(zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &db);
   check("open bare-BEGIN API guard store", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto guard_done;
-  rc = execSql(db, "BEGIN");
+  rc = dlExecSql(db, "BEGIN");
   check("begin transaction before source registration", rc==SQLITE_OK);
   rc = doltlite_set_chunk_source(db, "main", pApi);
   check("bare BEGIN blocks chunk source registration", rc==SQLITE_BUSY);
-  rc = execSql(db, "ROLLBACK");
+  rc = dlExecSql(db, "ROLLBACK");
   check("rollback source-registration guard transaction", rc==SQLITE_OK);
-  rc = execSql(db, "BEGIN");
+  rc = dlExecSql(db, "BEGIN");
   check("begin transaction before lazy refs install", rc==SQLITE_OK);
   rc = doltlite_init_lazy(db, pRefs, nRefs);
   check("bare BEGIN blocks lazy refs install", rc==SQLITE_BUSY);
-  rc = execSql(db, "ROLLBACK");
+  rc = dlExecSql(db, "ROLLBACK");
   check("rollback lazy-refs guard transaction", rc==SQLITE_OK);
 
 guard_done:
   if( db ) sqlite3_close(db);
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void testDeferredHydrationInfrastructure(const char *zPrefix){
@@ -2987,7 +2946,7 @@ static void testDeferredHydrationInfrastructure(const char *zPrefix){
   rc = buildSource(zSource, &sourceDb);
   check("build renamed-default source repository", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto deferred_done;
-  rc = execSql(sourceDb, "SELECT dolt_branch('-m','main','trunk')");
+  rc = dlExecSql(sourceDb, "SELECT dolt_branch('-m','main','trunk')");
   check("rename source default branch", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto deferred_done;
   rc = queryInt64(sourceDb, "SELECT count(*) FROM items", &expectedRows);
@@ -3010,13 +2969,13 @@ deferred_done:
   sourceClose(&source);
   if( sourceDb ) sqlite3_close(sourceDb);
   sqlite3_free(pRefs);
-  removeStore(zSource);
-  removeStore(zAttachMain);
-  removeStore(zAttachAux);
-  removeStore(zRetry);
-  removeStore(zCookie);
-  removeStore(zRefsFailure);
-  removeStore(zGuard);
+  dlTestRemoveDb(zSource);
+  dlTestRemoveDb(zAttachMain);
+  dlTestRemoveDb(zAttachAux);
+  dlTestRemoveDb(zRetry);
+  dlTestRemoveDb(zCookie);
+  dlTestRemoveDb(zRefsFailure);
+  dlTestRemoveDb(zGuard);
 }
 
 static void testDeferredRegistrationScope(const char *zPrefix){
@@ -3040,10 +2999,10 @@ static void testDeferredRegistrationScope(const char *zPrefix){
   memset(&noiseHash, 0, sizeof(noiseHash));
   snprintf(zSource, sizeof(zSource), "%s_registration_source.db", zPrefix);
   snprintf(zLazy, sizeof(zLazy), "%s_registration_lazy.db", zPrefix);
-  removeStore(zSource);
+  dlTestRemoveDb(zSource);
   rc = openDb(zSource, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &sourceDb);
   if( rc==SQLITE_OK ){
-    rc = execSql(sourceDb,
+    rc = dlExecSql(sourceDb,
       "CREATE TABLE main_only(id INTEGER PRIMARY KEY, v INTEGER);"
       "INSERT INTO main_only VALUES(1,1);"
       "SELECT dolt_commit('-A','-m','main');"
@@ -3061,13 +3020,13 @@ static void testDeferredRegistrationScope(const char *zPrefix){
     snprintf(zSql, sizeof(zSql),
       "UPDATE history_only SET v=%d;"
       "SELECT dolt_commit('-am','deep %d')", i, i);
-    rc = execSql(sourceDb, zSql);
+    rc = dlExecSql(sourceDb, zSql);
   }
   if( rc==SQLITE_OK ){
     rc = queryText(sourceDb, "SELECT dolt_hashof('noise')", &zNoiseHash);
   }
   if( rc==SQLITE_OK ) rc = doltliteHexToHash(zNoiseHash, &noiseHash);
-  if( rc==SQLITE_OK ) rc = execSql(sourceDb, "SELECT dolt_checkout('main')");
+  if( rc==SQLITE_OK ) rc = dlExecSql(sourceDb, "SELECT dolt_checkout('main')");
   check("build deep non-current registration history", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto registration_done;
 
@@ -3142,8 +3101,8 @@ registration_done:
   if( sourceDb ) sqlite3_close(sourceDb);
   sqlite3_free(zNoiseHash);
   sqlite3_free(pRefs);
-  removeStore(zSource);
-  removeStore(zLazy);
+  dlTestRemoveDb(zSource);
+  dlTestRemoveDb(zLazy);
 }
 
 static void checkErrContains(
@@ -3203,7 +3162,7 @@ static int createLazyFileWithOrigin(
   char *zOpen = 0;
   char *zSql = 0;
   int rc;
-  removeStore(zPath);
+  dlTestRemoveDb(zPath);
   zOpen = sqlite3_mprintf("file:%s?lazy_origin=1", zPath);
   zSql = sqlite3_mprintf(
       "SELECT dolt_remote('add','origin','file://%q')", zSource);
@@ -3213,7 +3172,7 @@ static int createLazyFileWithOrigin(
   }
   rc = openDb(zOpen, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
                      | SQLITE_OPEN_URI, &db);
-  if( rc==SQLITE_OK ) rc = execSql(db, zSql);
+  if( rc==SQLITE_OK ) rc = dlExecSql(db, zSql);
   if( rc==SQLITE_OK ) rc = doltlite_init_lazy(db, pRefs, nRefs);
 
 origin_done:
@@ -3397,10 +3356,10 @@ static void testLazyRevisionOpens(const char *zPrefix){
   snprintf(zSource, sizeof(zSource), "%s_rev_source.db", zPrefix);
   snprintf(zLazy, sizeof(zLazy), "%s_rev_lazy.db", zPrefix);
   snprintf(zOrigin, sizeof(zOrigin), "%s_rev_origin.db", zPrefix);
-  removeStore(zSource);
+  dlTestRemoveDb(zSource);
   rc = openDb(zSource, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &sourceDb);
   if( rc==SQLITE_OK ){
-    rc = execSql(sourceDb,
+    rc = dlExecSql(sourceDb,
       "CREATE TABLE rev_t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO rev_t VALUES(1,'one');"
       "SELECT dolt_commit('-Am','first');"
@@ -3528,9 +3487,9 @@ rev_done:
   sqlite3_free(zHead1);
   sqlite3_free(zHead2);
   sqlite3_free(pRefs);
-  removeStore(zSource);
-  removeStore(zLazy);
-  removeStore(zOrigin);
+  dlTestRemoveDb(zSource);
+  dlTestRemoveDb(zLazy);
+  dlTestRemoveDb(zOrigin);
 }
 
 /* Issue #6137: csSourceOpenWriter must not call chunkStoreLockAndRefresh(cs)
@@ -3546,14 +3505,14 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
   snprintf(zOrig, sizeof(zOrig), "%s_6137_orig.db", zPrefix);
   snprintf(zOther, sizeof(zOther), "%s_6137_other.db", zPrefix);
   snprintf(zLazy, sizeof(zLazy), "%s_6137_lazy.db", zPrefix);
-  removeStore(zOrig);
-  removeStore(zOther);
-  removeStore(zLazy);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zOther);
+  dlTestRemoveDb(zLazy);
 
   /* Build a 1-commit origin with multiple tags and a push destination. */
   rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
   if( rc==SQLITE_OK ){
-    rc = execSql(orig,
+    rc = dlExecSql(orig,
         "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
         "INSERT INTO t VALUES(1,'a'),(2,'b');"
         "SELECT dolt_commit('-Am','c1');"
@@ -3565,7 +3524,7 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
     rc = openDb(zOther, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &other);
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(other,
+    rc = dlExecSql(other,
         "CREATE TABLE seed(id INTEGER PRIMARY KEY);"
         "SELECT dolt_commit('-Am','seed');");
   }
@@ -3579,7 +3538,7 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &c1);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(c1, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(c1, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -3595,7 +3554,7 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
   if( rc==SQLITE_OK ){
     /* Peer commits a ref update while c1 has writerOpen==0. */
     zSql = sqlite3_mprintf("SELECT dolt_remote('add','other','file://%s');", zOther);
-    rc = zSql ? execSql(c2, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(c2, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -3617,13 +3576,13 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
   c2 = 0;
 
   /* 2) dolt_push('other', '--tags') after peer ref update before first hydration. */
-  removeStore(zLazy);
+  dlTestRemoveDb(zLazy);
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &c1);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf(
         "SELECT dolt_clone('--lazy','file://%s');"
         "SELECT dolt_remote('add','other','file://%s');", zOrig, zOther);
-    rc = zSql ? execSql(c1, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(c1, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -3636,10 +3595,10 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
     rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c2);
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(c2, "SELECT dolt_remote('add','peer_r','file:///unused');");
+    rc = dlExecSql(c2, "SELECT dolt_remote('add','peer_r','file:///unused');");
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(c1, "SELECT dolt_push('other','--tags');");
+    rc = dlExecSql(c1, "SELECT dolt_push('other','--tags');");
   }
   check("6137 dolt_push --tags after peer ref update succeeds without UAF",
         rc==SQLITE_OK);
@@ -3650,19 +3609,19 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
 
   /* 3) dolt_fetch('origin') with multiple remote tags after peer ref update. */
   if( rc==SQLITE_OK ){
-    rc = execSql(orig,
+    rc = dlExecSql(orig,
         "INSERT INTO t VALUES(3,'c');"
         "SELECT dolt_commit('-Am','c2');"
         "SELECT dolt_tag('tag4');"
         "SELECT dolt_tag('tag5');");
   }
-  removeStore(zLazy);
+  dlTestRemoveDb(zLazy);
   if( rc==SQLITE_OK ){
     rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &c1);
   }
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(c1, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(c1, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -3675,10 +3634,10 @@ static void testLazyHydrationPeerRefreshNoUaf(const char *zPrefix){
     rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &c2);
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(c2, "SELECT dolt_remote('add','peer_r2','file:///unused');");
+    rc = dlExecSql(c2, "SELECT dolt_remote('add','peer_r2','file:///unused');");
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(c1, "SELECT dolt_fetch('origin');");
+    rc = dlExecSql(c1, "SELECT dolt_fetch('origin');");
   }
   check("6137 dolt_fetch with multiple tags after peer ref update succeeds without UAF",
         rc==SQLITE_OK);
@@ -3690,16 +3649,16 @@ done_6137:
   if( c2 ) sqlite3_close(c2);
   if( other ) sqlite3_close(other);
   if( orig ) sqlite3_close(orig);
-  removeStore(zOrig);
-  removeStore(zOther);
-  removeStore(zLazy);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zOther);
+  dlTestRemoveDb(zLazy);
 }
 
 static int backupDbToFile(sqlite3 *pSrc, const char *zDestPath){
   sqlite3 *pDest = 0;
   sqlite3_backup *pBak = 0;
   int rc;
-  removeStore(zDestPath);
+  dlTestRemoveDb(zDestPath);
   rc = openDb(zDestPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &pDest);
   if( rc!=SQLITE_OK ) return rc;
   pBak = sqlite3_backup_init(pDest, "main", pSrc, "main");
@@ -3819,23 +3778,23 @@ static void testLazyExportMaterialization(const char *zPrefix){
   snprintf(zNoLazyVac, sizeof(zNoLazyVac), "%s_6145_nolazy_vac.db", zPrefix);
   snprintf(zOffBak, sizeof(zOffBak), "%s_6145_off_bak.db", zPrefix);
   snprintf(zOffVac, sizeof(zOffVac), "%s_6145_off_vac.db", zPrefix);
-  removeStore(zOrig);
-  removeStore(zOrigAway);
-  removeStore(zLazy);
-  removeStore(zLazyRo);
-  removeStore(zBakOut);
-  removeStore(zVacOut);
-  removeStore(zRoBakOut);
-  removeStore(zRoVacOut);
-  removeStore(zMemBakOut);
-  removeStore(zNoLazyBak);
-  removeStore(zNoLazyVac);
-  removeStore(zOffBak);
-  removeStore(zOffVac);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zOrigAway);
+  dlTestRemoveDb(zLazy);
+  dlTestRemoveDb(zLazyRo);
+  dlTestRemoveDb(zBakOut);
+  dlTestRemoveDb(zVacOut);
+  dlTestRemoveDb(zRoBakOut);
+  dlTestRemoveDb(zRoVacOut);
+  dlTestRemoveDb(zMemBakOut);
+  dlTestRemoveDb(zNoLazyBak);
+  dlTestRemoveDb(zNoLazyVac);
+  dlTestRemoveDb(zOffBak);
+  dlTestRemoveDb(zOffVac);
 
   rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
   if( rc==SQLITE_OK ){
-    rc = execSql(orig,
+    rc = dlExecSql(orig,
         "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);"
         "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);"
         "INSERT INTO t1 VALUES(1,'a'),(2,'b'),(3,'c');"
@@ -3854,7 +3813,7 @@ static void testLazyExportMaterialization(const char *zPrefix){
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -3868,7 +3827,7 @@ static void testLazyExportMaterialization(const char *zPrefix){
   checkSerializedExport("6145 rw lazy serialize", pImg, nImg, 3, 4);
   pImg = 0;
   zSql = sqlite3_mprintf("VACUUM INTO %Q", zVacOut);
-  rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+  rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
   sqlite3_free(zSql);
   zSql = 0;
   check("6145 rw lazy VACUUM INTO succeeds", rc==SQLITE_OK);
@@ -3880,7 +3839,7 @@ static void testLazyExportMaterialization(const char *zPrefix){
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -3902,7 +3861,7 @@ static void testLazyExportMaterialization(const char *zPrefix){
     checkSerializedExport("6145 mode=ro lazy serialize", pImg, nImg, 3, 4);
     pImg = 0;
     zSql = sqlite3_mprintf("VACUUM INTO %Q", zRoVacOut);
-    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
     check("6145 mode=ro lazy VACUUM INTO succeeds", rc==SQLITE_OK);
@@ -3919,7 +3878,7 @@ static void testLazyExportMaterialization(const char *zPrefix){
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -3936,24 +3895,24 @@ static void testLazyExportMaterialization(const char *zPrefix){
   lazy = 0;
 
   /* 4) Active write txn on lazy clone: serialize captures dirty t1 AND un-hydrated t2. */
-  removeStore(zLazy);
+  dlTestRemoveDb(zLazy);
   snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zLazy);
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(lazy, "BEGIN; INSERT INTO t1 VALUES(999,'dirty');");
+    rc = dlExecSql(lazy, "BEGIN; INSERT INTO t1 VALUES(999,'dirty');");
   }
   check("6145 open dirty write txn on un-hydrated lazy clone", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
     pImg = sqlite3_serialize(lazy, "main", &nImg, 0);
     checkSerializedExport("6145 dirty write txn lazy serialize", pImg, nImg, 4, 4);
     pImg = 0;
-    (void)execSql(lazy, "ROLLBACK;");
+    (void)dlExecSql(lazy, "ROLLBACK;");
   }
   sqlite3_close(lazy);
   lazy = 0;
@@ -4017,19 +3976,19 @@ done_6145:
   sqlite3_free(pImg);
   if( lazy ) sqlite3_close(lazy);
   if( orig ) sqlite3_close(orig);
-  removeStore(zOrig);
-  removeStore(zOrigAway);
-  removeStore(zLazy);
-  removeStore(zLazyRo);
-  removeStore(zBakOut);
-  removeStore(zVacOut);
-  removeStore(zRoBakOut);
-  removeStore(zRoVacOut);
-  removeStore(zMemBakOut);
-  removeStore(zNoLazyBak);
-  removeStore(zNoLazyVac);
-  removeStore(zOffBak);
-  removeStore(zOffVac);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zOrigAway);
+  dlTestRemoveDb(zLazy);
+  dlTestRemoveDb(zLazyRo);
+  dlTestRemoveDb(zBakOut);
+  dlTestRemoveDb(zVacOut);
+  dlTestRemoveDb(zRoBakOut);
+  dlTestRemoveDb(zRoVacOut);
+  dlTestRemoveDb(zMemBakOut);
+  dlTestRemoveDb(zNoLazyBak);
+  dlTestRemoveDb(zNoLazyVac);
+  dlTestRemoveDb(zOffBak);
+  dlTestRemoveDb(zOffVac);
 }
 
 /* Issue #6159: concurrent dolt_gc() or VACUUM on an un-hydrated lazy clone
@@ -4043,12 +4002,12 @@ static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
 
   snprintf(zOrig, sizeof(zOrig), "%s_6159_orig.db", zPrefix);
   snprintf(zLazy, sizeof(zLazy), "%s_6159_lazy.db", zPrefix);
-  removeStore(zOrig);
-  removeStore(zLazy);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zLazy);
 
   rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
   if( rc==SQLITE_OK ){
-    rc = execSql(orig,
+    rc = dlExecSql(orig,
         "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
         "INSERT INTO t VALUES(1,'one'),(2,'two');"
         "SELECT dolt_commit('-Am','c1');");
@@ -4063,7 +4022,7 @@ static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &cA);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(cA, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(cA, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -4080,7 +4039,7 @@ static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
     check("6159 peer B opens un-hydrated lazy clone (branch tip absent)",
           rc==SQLITE_OK && !has);
   }
-  if( rc==SQLITE_OK ) rc = execSql(cA, "SELECT dolt_gc();");
+  if( rc==SQLITE_OK ) rc = dlExecSql(cA, "SELECT dolt_gc();");
   check("6159 conn A runs dolt_gc() on un-hydrated lazy clone", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
     /* Verify cB's store lock+refresh adopts the GC'd inode (not movedReadOnly). */
@@ -4100,11 +4059,11 @@ static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
     sqlite3 *cA2 = 0, *cB2 = 0;
     snprintf(zLazy2, sizeof(zLazy2), "%s_6159_lazy2.db", zPrefix);
     snprintf(zUri2, sizeof(zUri2), "file:%s?lazy_origin=1", zLazy2);
-    removeStore(zLazy2);
+    dlTestRemoveDb(zLazy2);
     rc = openDb(zUri2, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &cA2);
     if( rc==SQLITE_OK ){
       zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-      rc = zSql ? execSql(cA2, zSql) : SQLITE_NOMEM;
+      rc = zSql ? dlExecSql(cA2, zSql) : SQLITE_NOMEM;
       sqlite3_free(zSql);
       zSql = 0;
     }
@@ -4119,7 +4078,7 @@ static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
       check("6159 peer B2 has un-hydrated tip before VACUUM",
             rc==SQLITE_OK && !has);
     }
-    if( rc==SQLITE_OK ) rc = execSql(cA2, "VACUUM;");
+    if( rc==SQLITE_OK ) rc = dlExecSql(cA2, "VACUUM;");
     check("6159 conn A2 runs VACUUM on un-hydrated lazy clone", rc==SQLITE_OK);
     if( rc==SQLITE_OK ){
       ChunkStore *pCsB2 = doltliteGetChunkStore(cB2);
@@ -4133,12 +4092,12 @@ static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
       rc = doltliteOriginSourceEnable(doltliteGetChunkStore(cB2), cB2, &changed);
     }
     if( rc==SQLITE_OK ){
-      rc = execSql(cB2, "SELECT dolt_remote('add','peer_r','file:///unused');");
+      rc = dlExecSql(cB2, "SELECT dolt_remote('add','peer_r','file:///unused');");
     }
     check("6159 peer B2 dolt_remote write after conn A2 VACUUM succeeds",
           rc==SQLITE_OK);
     if( rc==SQLITE_OK ){
-      rc = execSql(cB2,
+      rc = dlExecSql(cB2,
           "INSERT INTO t VALUES(3,'three');"
           "SELECT dolt_commit('-Am','peer write after vacuum');");
     }
@@ -4147,7 +4106,7 @@ static void testLazyConcurrentGcPeerNotWedged(const char *zPrefix){
     check("6159 conn A2 sees peer B2 commit after VACUUM", rc==SQLITE_OK && cnt==3);
     if( cB2 ) sqlite3_close(cB2);
     if( cA2 ) sqlite3_close(cA2);
-    removeStore(zLazy2);
+    dlTestRemoveDb(zLazy2);
   }
 
 done_6159:
@@ -4155,8 +4114,8 @@ done_6159:
   if( cB ) sqlite3_close(cB);
   if( cA ) sqlite3_close(cA);
   if( orig ) sqlite3_close(orig);
-  removeStore(zOrig);
-  removeStore(zLazy);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zLazy);
 }
 
 /* Issue #6160: csSourceOpenWriter must fall back to memoryOnly in a read-only
@@ -4174,14 +4133,14 @@ static void testLazyReadOnlyDirAndQueryOnly(const char *zPrefix){
   snprintf(zRoLazy, sizeof(zRoLazy), "%s/lazy.db", zRoDir);
   snprintf(zQoLazy, sizeof(zQoLazy), "%s_6160_qo.db", zPrefix);
   chmod(zRoDir, 0755);
-  removeStore(zRoLazy);
+  dlTestRemoveDb(zRoLazy);
   rmdir(zRoDir);
-  removeStore(zOrig);
-  removeStore(zQoLazy);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zQoLazy);
 
   rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
   if( rc==SQLITE_OK ){
-    rc = execSql(orig,
+    rc = dlExecSql(orig,
         "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);"
         "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);"
         "CREATE TABLE t3(id INTEGER PRIMARY KEY, v TEXT);"
@@ -4203,7 +4162,7 @@ static void testLazyReadOnlyDirAndQueryOnly(const char *zPrefix){
     rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
     if( rc==SQLITE_OK ){
       zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-      rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+      rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
       sqlite3_free(zSql);
       zSql = 0;
     }
@@ -4234,7 +4193,7 @@ static void testLazyReadOnlyDirAndQueryOnly(const char *zPrefix){
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, &lazy);
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
-    rc = zSql ? execSql(lazy, zSql) : SQLITE_NOMEM;
+    rc = zSql ? dlExecSql(lazy, zSql) : SQLITE_NOMEM;
     sqlite3_free(zSql);
     zSql = 0;
   }
@@ -4244,7 +4203,7 @@ static void testLazyReadOnlyDirAndQueryOnly(const char *zPrefix){
   if( rc!=SQLITE_OK ) goto done_6160;
 
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &lazy);
-  if( rc==SQLITE_OK ) rc = execSql(lazy, "PRAGMA query_only = 1;");
+  if( rc==SQLITE_OK ) rc = dlExecSql(lazy, "PRAGMA query_only = 1;");
   check("6160 set PRAGMA query_only=1 before SELECT", rc==SQLITE_OK);
   rc = stat(zQoLazy, &st1);
   check("6160 stat after PRAGMA query_only=1", rc==0);
@@ -4274,11 +4233,11 @@ static void testLazyReadOnlyDirAndQueryOnly(const char *zPrefix){
   rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &lazy);
   if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t1", &cnt);
   check("6160 hydrate t1 normally (opens writer)", rc==SQLITE_OK && cnt==2);
-  if( rc==SQLITE_OK ) rc = execSql(lazy, "PRAGMA query_only = 1;");
+  if( rc==SQLITE_OK ) rc = dlExecSql(lazy, "PRAGMA query_only = 1;");
   if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t2", &cnt);
   check("6160 SELECT t2 under PRAGMA query_only=1 after writer open succeeds",
         rc==SQLITE_OK && cnt==3);
-  if( rc==SQLITE_OK ) rc = execSql(lazy, "PRAGMA query_only = 0;");
+  if( rc==SQLITE_OK ) rc = dlExecSql(lazy, "PRAGMA query_only = 0;");
   if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM t3", &cnt);
   check("6160 SELECT t3 after PRAGMA query_only=0 succeeds",
         rc==SQLITE_OK && cnt==4);
@@ -4311,10 +4270,10 @@ done_6160:
   if( lazy ) sqlite3_close(lazy);
   if( orig ) sqlite3_close(orig);
   chmod(zRoDir, 0755);
-  removeStore(zRoLazy);
+  dlTestRemoveDb(zRoLazy);
   rmdir(zRoDir);
-  removeStore(zOrig);
-  removeStore(zQoLazy);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zQoLazy);
 }
 
 int main(void){
@@ -4459,30 +4418,29 @@ test_done:
   if( sourceDb ) sqlite3_close(sourceDb);
   sqlite3_free(pRefs);
   sqlite3_free(pNewRefs);
-  removeStore(zSource);
-  removeStore(zWrite);
-  removeStore(zReadOnly);
-  removeStore(zDiffBatch);
-  removeStore(zDetach);
-  removeStore(zWorkingSetMiss);
-  removeStore(zOtherWorkingSetMiss);
-  removeStore(zGraphLock);
-  removeStore(zGraphAux);
-  removeStore(zBusyRetry);
-  removeStore(zBatchIoerr);
-  removeStore(zMoved);
-  removeStore(zMovedAway);
-  removeStore(zNotFound);
-  removeStore(zCorrupt);
-  removeStore(zIoerr);
-  removeStore(zScalarIoerr);
-  removeStore(zPrepareIoerr);
-  removeStore(zIntegrity);
-  removeStore(zOriginLazy);
-  removeStore(zOriginAway);
+  dlTestRemoveDb(zSource);
+  dlTestRemoveDb(zWrite);
+  dlTestRemoveDb(zReadOnly);
+  dlTestRemoveDb(zDiffBatch);
+  dlTestRemoveDb(zDetach);
+  dlTestRemoveDb(zWorkingSetMiss);
+  dlTestRemoveDb(zOtherWorkingSetMiss);
+  dlTestRemoveDb(zGraphLock);
+  dlTestRemoveDb(zGraphAux);
+  dlTestRemoveDb(zBusyRetry);
+  dlTestRemoveDb(zBatchIoerr);
+  dlTestRemoveDb(zMoved);
+  dlTestRemoveDb(zMovedAway);
+  dlTestRemoveDb(zNotFound);
+  dlTestRemoveDb(zCorrupt);
+  dlTestRemoveDb(zIoerr);
+  dlTestRemoveDb(zScalarIoerr);
+  dlTestRemoveDb(zPrepareIoerr);
+  dlTestRemoveDb(zIntegrity);
+  dlTestRemoveDb(zOriginLazy);
+  dlTestRemoveDb(zOriginAway);
   sqlite3_shutdown();
-  printf("\n%d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
 
 #else

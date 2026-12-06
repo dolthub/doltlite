@@ -1,21 +1,7 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include "sqlite3.h"
 #include "doltlite_merge_int.h"
 #include "prolly_mutate.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s (sizeof=%zu)\n", name, sizeof(DoltliteRecordInfo));
-  }
-}
+#include "lib/c_test_common.h"
 
 static void test_build_record_overflow(void){
   DoltliteSerialValue aWrap[8];
@@ -427,6 +413,5 @@ int main(void){
   test_record_int_field_signed();
   test_schema_loader_wide_record_no_leak();
 
-  printf("record_info_stack_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

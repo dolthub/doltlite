@@ -2,23 +2,9 @@
 #include "chunk_store_int.h"
 #include "doltlite_remote.h"
 #include "doltlite_remotesrv.h"
-#include <stdio.h>
-#include <string.h>
 #include <limits.h>
 #include <unistd.h>
-#include "lib/test_tmpdir.h"
-
-static int nPass;
-static int nFail;
-
-static void check(const char *zName, int ok){
-  if( ok ){
-    nPass++;
-  }else{
-    fprintf(stderr, "FAIL: %s\n", zName);
-    nFail++;
-  }
-}
+#include "lib/c_test_sql.h"
 
 static sqlite3_mem_methods payloadAllocator;
 static int nPayloadAlloc;
@@ -121,11 +107,7 @@ payload_done:
 }
 
 static void execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  if( rc!=SQLITE_OK ) fprintf(stderr, "%s: %s\n", zSql, zErr);
-  check(zSql, rc==SQLITE_OK);
-  sqlite3_free(zErr);
+  check(zSql, dlExecSql(db, zSql)==SQLITE_OK);
 }
 
 static i64 indexCacheBytes(const ChunkStore *cs){
@@ -1217,7 +1199,7 @@ static void testIndexCacheSizedByIndex(void){
   i64 nReserved;
   sqlite3_snprintf(sizeof(zPath), zPath, DOLTLITE_TEST_TMPDIR "/prolly-index-budget-%d.db",
                    (int)getpid());
-  unlink(zPath);
+  dlTestRemoveDb(zPath);
   check("open index budget db", sqlite3_open(zPath, &db)==SQLITE_OK);
   execSql(db, "CREATE TABLE big(id INTEGER PRIMARY KEY, v BLOB);"
       "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c"
@@ -1265,7 +1247,7 @@ static void testIndexCacheSizedByIndex(void){
     }
   }
   testServerCachesPagedIndex(zPath);
-  unlink(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static sqlite3_int64 indexFetchReads(sqlite3 *db){
@@ -1848,7 +1830,7 @@ int main(void){
   testPayloadCopies();
   sqlite3_snprintf(sizeof(zPath), zPath, DOLTLITE_TEST_TMPDIR "/prolly-cache-budget-%d.db",
                    (int)getpid());
-  unlink(zPath);
+  dlTestRemoveDb(zPath);
   check("open", sqlite3_open(zPath, &db)==SQLITE_OK);
   execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c"
@@ -1948,13 +1930,12 @@ int main(void){
   check("reloaded cache respects tiny budget", budgetMatches(db, 4096));
 
   check("close", sqlite3_close(db)==SQLITE_OK);
-  unlink(zPath);
+  dlTestRemoveDb(zPath);
   testNodes();
   testInternalNodes();
   testSharedPrefixes();
   testPointReadLeavesNotCompacted();
   testWideReleaseScanAccounting();
   testOwnedBounds();
-  printf("%d passed, %d failed\n", nPass, nFail);
-  return nFail!=0;
+  return dlTestSummary();
 }

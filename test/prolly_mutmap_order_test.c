@@ -1,17 +1,12 @@
 #include "prolly_mutmap.h"
 #include "prolly_node.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "lib/c_test_common.h"
 
 typedef struct TestKey {
   u8 key[256];
   int nKey;
   int value;
 } TestKey;
-
-static int nPass;
-static int nFail;
 
 static sqlite3_mem_methods oomOrigAlloc;
 static int oomFailCountdown;
@@ -30,16 +25,6 @@ static void *oomMalloc(int n){
 static void *oomRealloc(void *p, int n){
   if( oomShouldFail() ) return 0;
   return oomOrigAlloc.xRealloc(p, n);
-}
-
-static int check(const char *zName, int ok){
-  if( ok ){
-    nPass++;
-  }else{
-    fprintf(stderr, "FAIL: %s\n", zName);
-    nFail++;
-  }
-  return ok;
 }
 
 static int keyCmp(const void *a, const void *b){
@@ -540,7 +525,6 @@ int main(void){
     testOrder(0, 123, wide, 0);
     testOrder(0, 124, wide, 0);
   }
-  printf("%d passed, %d failed\n", nPass, nFail);
   sqlite3_shutdown();
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

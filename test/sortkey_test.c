@@ -1,12 +1,7 @@
 #include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include "sortkey.h"
 #include "vdbeInt.h"
-
-static int nPass = 0;
-static int nFail = 0;
+#include "lib/c_test_common.h"
 
 static sqlite3_mem_methods gRealMem;
 static int gOomFailNext = 0;
@@ -41,15 +36,6 @@ static void oomShutdown(void *p){ if( gRealMem.xShutdown ) gRealMem.xShutdown(p)
 static sqlite3_mem_methods gOomMem = {
   oomMalloc, oomFree, oomRealloc, oomSize, oomRoundup, oomInit, oomShutdown, 0
 };
-
-static void check(const char *zName, int ok){
-  if( ok ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", zName);
-  }
-}
 
 static KeyInfo *allocKeyInfo(int nField, const u8 *aFlags){
   KeyInfo *p = (KeyInfo*)sqlite3_malloc64(SZ_KEYINFO(nField) + (size_t)nField);
@@ -696,6 +682,5 @@ int main(void){
   testMemSerialTypeOverflow();
   testMemZeroOom();
   testVarint32Overflow();
-  printf("sortkey_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
