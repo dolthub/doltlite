@@ -59,6 +59,201 @@ static void btreeMarkStaleSiblings(BtShared *pBt){
   }
 }
 
+static int btreeCheckReadUpgradeSnapshot(Btree *p, BtShared *pBt){
+  int bChanged = 0;
+  int rc;
+
+  rc = chunkStoreHasExternalChanges(pBt->pStore, &bChanged);
+  if( rc==SQLITE_OK && bChanged ){
+    const char *zBranch = p->zBranch ? p->zBranch : "main";
+    ProllyHash head, workingSet, basis;
+    int foundHead = 0, foundWorkingSet = 0;
+    chunkStorePeekWorkingSetBasis(pBt->pStore, zBranch, &basis);
+    rc = chunkStoreReadDiskBranchTip(
+        pBt->pStore, zBranch, &head, &foundHead);
+    if( rc==SQLITE_OK ){
+      rc = chunkStoreReadDiskBranchWorkingSet(
+          pBt->pStore, zBranch, &workingSet, &foundWorkingSet);
+    }
+    if( rc==SQLITE_OK && foundHead
+     && prollyHashCompare(&head, &p->headCommit)==0
+     && prollyHashCompare(&workingSet, &basis)==0 ){
+      rc = chunkStoreForceRefresh(pBt->pStore);
+      if( rc==SQLITE_OK ) bChanged = 0;
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    chunkStoreUnlock(pBt->pStore);
+    return rc;
+  }
+  /* A VC command's refresh consumes the external-change signal; a
+  ** peer-moved working set still means the snapshot is stale. */
+  if( bChanged
+   || btreeWorkingSetMoved(p)
+   || chunkStoreWorkingSetMovedFromBasis(pBt->pStore,
+                                         p->zBranch ? p->zBranch : "main") ){
+    chunkStoreUnlock(pBt->pStore);
+    /* The lock's refresh consumed the store-changed signal; without
+    ** this the next read after the snapshot ends never reloads. */
+    p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
+    p->bForceCatalogReload = 1;
+    return SQLITE_BUSY_SNAPSHOT;
+  }
+  return SQLITE_OK;
+}
+
+static int btreeRefreshWriteWorkingState(
+  Btree *p,
+  BtShared *pBt,
+  int bStoreChanged,
+  u32 oldReloadGen
+){
+  const char *zBranch = p->zBranch ? p->zBranch : "main";
+  int bPeerWrite;
+  int bStaleHead = 0;
+  ProllyHash loadedCatHash;
+  ProllyHash branchTip;
+  int rc;
+
+  /* bStoreChanged is any refresh, including another branch. Only a peer
+  ** write to this branch's working set changes the data version: a cached
+  ** vtab index otherwise keeps the old cookie and writes into the new
+  ** catalog. The basis is captured before the reload, which adopts it.
+  ** bStaleHead is that same peer tip already in memory while this session
+  ** still names the previous one, which is what a spent signal leaves. */
+  bPeerWrite = btreeWorkingSetMoved(p)
+      || chunkStoreWorkingSetMovedFromBasis(pBt->pStore, zBranch);
+  memset(&branchTip, 0, sizeof(branchTip));
+  if( p->inTrans==TRANS_NONE && p->db && p->db->autoCommit
+   && !p->db->pSavepoint && !p->isDetached
+   && chunkStoreFindBranch(pBt->pStore, zBranch, &branchTip)==SQLITE_OK
+   && prollyHashCompare(&branchTip, &p->headCommit)!=0 ){
+    bStaleHead = 1;
+  }
+  if( bStaleHead ) p->bForceCatalogReload = 1;
+  /* A reload still owed from before this transaction (gc, a refused
+  ** command) is paid here; left pending, the command's own end would
+  ** discard everything it wrote. */
+  if( p->inTrans==TRANS_READ
+   || bStoreChanged
+   || bPeerWrite
+   || p->bForceCatalogReload
+   || (prollyHashIsEmpty(&p->committedCatalogHash) && p->cat.n>1) ){
+    ProllyHash oldHead = p->headCommit;
+    ProllyHash oldCat = p->committedCatalogHash;
+    memset(&loadedCatHash, 0, sizeof(loadedCatHash));
+    rc = btreeReloadBranchWorkingStateInto(p, 1, &loadedCatHash);
+    if( rc!=SQLITE_OK ){
+      chunkStoreUnlock(pBt->pStore);
+      return rc;
+    }
+    btreeStoreCommittedFromCurrent(p, &loadedCatHash);
+    p->bCatalogDropped = 0;
+    if( bPeerWrite || bStaleHead ){
+      p->bForceCatalogReload = 0;
+      p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion;
+      btreeBumpExternalDataVersion(p);
+    }
+    btreeMaybeResetPeerSchema(p, &oldHead, &oldCat,
+                              oldReloadGen!=pBt->pStore->reloadGen);
+  }
+  btreeStoreCommittedFromCurrent(p, 0);
+  return SQLITE_OK;
+}
+
+static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
+  int bStoreChanged = 0;
+  int nSavepointStart = p->nSavepoint;
+  u32 oldReloadGen = pBt->pStore->reloadGen;
+  int rc;
+
+  if( p->isDetached || (pBt->btsFlags & BTS_READ_ONLY)
+   || (p->db && (p->db->flags & SQLITE_QueryOnly)!=0) ){
+    return SQLITE_READONLY;
+  }
+
+  do {
+    rc = chunkStoreLockAndRefreshChanged(pBt->pStore, &bStoreChanged);
+  }while( rc==SQLITE_BUSY && prollyInvokeBusyHandler(pBt) );
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( p->inTrans==TRANS_READ ){
+    rc = btreeCheckReadUpgradeSnapshot(p, pBt);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  /* A sibling view reading this store pinned its snapshot, so the lock
+  ** did not refresh. Committing from here would republish the pinned refs
+  ** over a peer's root. This view has read nothing in the transaction, so
+  ** it adopts the peer's refs; the sibling's own write is still checked
+  ** against the working set it read. */
+  if( p->inTrans==TRANS_NONE && btreeStoreSiblingReadOnly(pBt) ){
+    rc = chunkStoreForceRefresh(pBt->pStore);
+    if( rc!=SQLITE_OK ){
+      chunkStoreUnlock(pBt->pStore);
+      return rc;
+    }
+    btreeMarkStaleSiblings(pBt);
+    bStoreChanged = 1;
+  }
+
+  /* A refresh can adopt a peer tip and spend the change signal without
+  ** reloading this session. The next version-control command then
+  ** confirms the head it still holds. Pick up that tip before the
+  ** command reads it. An open transaction keeps its snapshot, and a
+  ** commit that lands after this point still fails the confirm. */
+  if( p->inTrans==TRANS_NONE && p->db && p->db->pVcCommand
+   && p->db->autoCommit && !p->db->pSavepoint && !p->isDetached
+   && pBt->pStore->staging.nRecentUncommitted==0
+   && pBt->pStore->staging.nPending==0
+   && prollyHashCompare(&pBt->pStore->refs.refsHash,
+                        &pBt->pStore->refs.committedRefsHash)==0 ){
+    rc = chunkStoreForceRefresh(pBt->pStore);
+    if( rc!=SQLITE_OK ){
+      chunkStoreUnlock(pBt->pStore);
+      return rc;
+    }
+  }
+
+  rc = btreeRefreshWriteWorkingState(p, pBt, bStoreChanged, oldReloadGen);
+  if( rc!=SQLITE_OK ) return rc;
+
+  /* Refuse writes onto a peer-deleted branch: persist would resurrect it.
+  ** Last safe refusal point before phase two. Empty refs/head are seeding. */
+  if( btreeBranchDeletedByPeer(p, pBt) ){
+    p->bBeginTransBranchMissing = 1;
+    chunkStoreUnlock(pBt->pStore);
+    return SQLITE_BUSY_SNAPSHOT;
+  }
+
+  /* Become a write before pushSavepoint, which asserts TRANS_WRITE. */
+  {
+    u8 inTransBefore = p->inTrans;
+    u8 inTransactionBefore = p->inTransaction;
+    if( inTransBefore!=TRANS_WRITE ) p->bTxnWrote = 0;
+    p->inTrans = TRANS_WRITE;
+    p->inTransaction = TRANS_WRITE;
+    if( p->db ){
+      while( p->nSavepoint < p->db->nSavepoint ){
+        int rc2 = pushSavepoint(p, 0);
+        if( rc2!=SQLITE_OK ){
+          while( p->nSavepoint > nSavepointStart ){
+            p->nSavepoint--;
+            freeSavepointTables(&p->aSavepointTables[p->nSavepoint]);
+          }
+          p->inTrans = inTransBefore;
+          p->inTransaction = inTransactionBefore;
+          chunkStoreUnlock(pBt->pStore);
+          return rc2;
+        }
+      }
+    }
+  }
+  PROLLY_ASSERT_GRAPH_LOCKED(pBt);
+  pBt->bOwnsGraphLock = 1;
+  return SQLITE_OK;
+}
+
 int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   BtShared *pBt = p->pBt;
   int rc;
@@ -141,177 +336,8 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   }
 
   if( wrFlag ){
-    int bStoreChanged = 0;
-    int nSavepointStart = p->nSavepoint;
-    u32 oldReloadGen = pBt->pStore->reloadGen;
-    if( p->isDetached || (pBt->btsFlags & BTS_READ_ONLY)
-     || (p->db && (p->db->flags & SQLITE_QueryOnly)!=0) ){
-      return SQLITE_READONLY;
-    }
-
-    do {
-      rc = chunkStoreLockAndRefreshChanged(pBt->pStore, &bStoreChanged);
-    }while( rc==SQLITE_BUSY && prollyInvokeBusyHandler(pBt) );
+    rc = btreeBeginWriteTrans(p, pBt);
     if( rc!=SQLITE_OK ) return rc;
-
-    if( p->inTrans==TRANS_READ ){
-      int bChanged = 0;
-      rc = chunkStoreHasExternalChanges(pBt->pStore, &bChanged);
-      if( rc==SQLITE_OK && bChanged ){
-        const char *zBranch = p->zBranch ? p->zBranch : "main";
-        ProllyHash head, workingSet, basis;
-        int foundHead = 0, foundWorkingSet = 0;
-        chunkStorePeekWorkingSetBasis(pBt->pStore, zBranch, &basis);
-        rc = chunkStoreReadDiskBranchTip(
-            pBt->pStore, zBranch, &head, &foundHead);
-        if( rc==SQLITE_OK ){
-          rc = chunkStoreReadDiskBranchWorkingSet(
-              pBt->pStore, zBranch, &workingSet, &foundWorkingSet);
-        }
-        if( rc==SQLITE_OK && foundHead
-         && prollyHashCompare(&head, &p->headCommit)==0
-         && prollyHashCompare(&workingSet, &basis)==0 ){
-          rc = chunkStoreForceRefresh(pBt->pStore);
-          if( rc==SQLITE_OK ) bChanged = 0;
-        }
-      }
-      if( rc!=SQLITE_OK ){
-        chunkStoreUnlock(pBt->pStore);
-        return rc;
-      }
-      /* A VC command's refresh consumes the external-change signal; a
-      ** peer-moved working set still means the snapshot is stale. */
-      if( bChanged
-       || btreeWorkingSetMoved(p)
-       || chunkStoreWorkingSetMovedFromBasis(pBt->pStore,
-                                             p->zBranch ? p->zBranch : "main") ){
-        chunkStoreUnlock(pBt->pStore);
-        /* The lock's refresh consumed the store-changed signal; without
-        ** this the next read after the snapshot ends never reloads. */
-        p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
-        p->bForceCatalogReload = 1;
-        return SQLITE_BUSY_SNAPSHOT;
-      }
-    }
-
-    /* A sibling view reading this store pinned its snapshot, so the lock
-    ** did not refresh. Committing from here would republish the pinned refs
-    ** over a peer's root. This view has read nothing in the transaction, so
-    ** it adopts the peer's refs; the sibling's own write is still checked
-    ** against the working set it read. */
-    if( p->inTrans==TRANS_NONE && btreeStoreSiblingReadOnly(pBt) ){
-      rc = chunkStoreForceRefresh(pBt->pStore);
-      if( rc!=SQLITE_OK ){
-        chunkStoreUnlock(pBt->pStore);
-        return rc;
-      }
-      btreeMarkStaleSiblings(pBt);
-      bStoreChanged = 1;
-    }
-
-    /* A refresh can adopt a peer tip and spend the change signal without
-    ** reloading this session. The next version-control command then
-    ** confirms the head it still holds. Pick up that tip before the
-    ** command reads it. An open transaction keeps its snapshot, and a
-    ** commit that lands after this point still fails the confirm. */
-    if( p->inTrans==TRANS_NONE && p->db && p->db->pVcCommand
-     && p->db->autoCommit && !p->db->pSavepoint && !p->isDetached
-     && pBt->pStore->staging.nRecentUncommitted==0
-     && pBt->pStore->staging.nPending==0
-     && prollyHashCompare(&pBt->pStore->refs.refsHash,
-                          &pBt->pStore->refs.committedRefsHash)==0 ){
-      rc = chunkStoreForceRefresh(pBt->pStore);
-      if( rc!=SQLITE_OK ){
-        chunkStoreUnlock(pBt->pStore);
-        return rc;
-      }
-    }
-
-    /* bStoreChanged is any refresh, including another branch. Only a peer
-    ** write to this branch's working set changes the data version: a cached
-    ** vtab index otherwise keeps the old cookie and writes into the new
-    ** catalog. The basis is captured before the reload, which adopts it.
-    ** bStaleHead is that same peer tip already in memory while this session
-    ** still names the previous one, which is what a spent signal leaves. */
-    {
-      const char *zBranch = p->zBranch ? p->zBranch : "main";
-      int bPeerWrite;
-      int bStaleHead;
-      ProllyHash loadedCatHash;
-      ProllyHash branchTip;
-      bPeerWrite = btreeWorkingSetMoved(p)
-          || chunkStoreWorkingSetMovedFromBasis(pBt->pStore, zBranch);
-      bStaleHead = 0;
-      memset(&branchTip, 0, sizeof(branchTip));
-      if( p->inTrans==TRANS_NONE && p->db && p->db->autoCommit
-       && !p->db->pSavepoint && !p->isDetached
-       && chunkStoreFindBranch(pBt->pStore, zBranch, &branchTip)==SQLITE_OK
-       && prollyHashCompare(&branchTip, &p->headCommit)!=0 ){
-        bStaleHead = 1;
-      }
-      if( bStaleHead ) p->bForceCatalogReload = 1;
-      /* A reload still owed from before this transaction (gc, a refused
-      ** command) is paid here; left pending, the command's own end would
-      ** discard everything it wrote. */
-      if( p->inTrans==TRANS_READ
-       || bStoreChanged
-       || bPeerWrite
-       || p->bForceCatalogReload
-       || (prollyHashIsEmpty(&p->committedCatalogHash) && p->cat.n>1) ){
-        ProllyHash oldHead = p->headCommit;
-        ProllyHash oldCat = p->committedCatalogHash;
-        memset(&loadedCatHash, 0, sizeof(loadedCatHash));
-        rc = btreeReloadBranchWorkingStateInto(p, 1, &loadedCatHash);
-        if( rc!=SQLITE_OK ){
-          chunkStoreUnlock(pBt->pStore);
-          return rc;
-        }
-        btreeStoreCommittedFromCurrent(p, &loadedCatHash);
-        p->bCatalogDropped = 0;
-        if( bPeerWrite || bStaleHead ){
-          p->bForceCatalogReload = 0;
-          p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion;
-          btreeBumpExternalDataVersion(p);
-        }
-        btreeMaybeResetPeerSchema(p, &oldHead, &oldCat,
-                                  oldReloadGen!=pBt->pStore->reloadGen);
-      }
-    }
-    btreeStoreCommittedFromCurrent(p, 0);
-
-    /* Refuse writes onto a peer-deleted branch: persist would resurrect it.
-    ** Last safe refusal point before phase two. Empty refs/head are seeding. */
-    if( btreeBranchDeletedByPeer(p, pBt) ){
-      p->bBeginTransBranchMissing = 1;
-      chunkStoreUnlock(pBt->pStore);
-      return SQLITE_BUSY_SNAPSHOT;
-    }
-
-    /* Become a write before pushSavepoint, which asserts TRANS_WRITE. */
-    {
-      u8 inTransBefore = p->inTrans;
-      u8 inTransactionBefore = p->inTransaction;
-      if( inTransBefore!=TRANS_WRITE ) p->bTxnWrote = 0;
-      p->inTrans = TRANS_WRITE;
-      p->inTransaction = TRANS_WRITE;
-      if( p->db ){
-        while( p->nSavepoint < p->db->nSavepoint ){
-          int rc2 = pushSavepoint(p, 0);
-          if( rc2!=SQLITE_OK ){
-            while( p->nSavepoint > nSavepointStart ){
-              p->nSavepoint--;
-              freeSavepointTables(&p->aSavepointTables[p->nSavepoint]);
-            }
-            p->inTrans = inTransBefore;
-            p->inTransaction = inTransactionBefore;
-            chunkStoreUnlock(pBt->pStore);
-            return rc2;
-          }
-        }
-      }
-    }
-    PROLLY_ASSERT_GRAPH_LOCKED(pBt);
-    pBt->bOwnsGraphLock = 1;
   } else {
     if( p->inTrans==TRANS_NONE ){
       p->inTrans = TRANS_READ;

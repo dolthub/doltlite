@@ -952,359 +952,324 @@ static int appendFallbackSchemaCatalogRows(
   return rc;
 }
 
-static int doltliteSerializeCatalogEntriesForBtreeImpl(
+static void pruneOrphanSchemaIndexRows(
+  SchemaCatalogRow *aRows,
+  int *pnRows
+){
+  int nRows = *pnRows;
+  int nOut = 0;
+  int i, j;
+
+  for(i=0; i<nRows; i++){
+    int keep = 1;
+    if( aRows[i].zType && strcmp(aRows[i].zType, "index")==0
+     && aRows[i].zTblName ){
+      keep = 0;
+      for(j=0; j<nRows && !keep; j++){
+        if( aRows[j].zType && strcmp(aRows[j].zType, "table")==0
+         && aRows[j].zName
+         && sqlite3_stricmp(aRows[j].zName, aRows[i].zTblName)==0 ){
+          keep = 1;
+        }
+      }
+    }
+    if( keep ){
+      if( nOut!=i ){
+        aRows[nOut] = aRows[i];
+        memset(&aRows[i], 0, sizeof(aRows[i]));
+      }
+      nOut++;
+    }else{
+      clearSchemaCatalogRow(&aRows[i]);
+    }
+  }
+  *pnRows = nOut;
+}
+
+static void assignCanonicalSchemaRowPgnos(
   Btree *pBtree,
   struct TableEntry *aTables,
   int nTables,
-  SchemaEntry *aFallbackSchema,
-  int nFallbackSchema,
-  int bForeignDomain,
-  const ProllyHash *pMetaCatalog,
-  u8 **ppOut,
-  int *pnOut
+  SchemaCatalogRow *aRows,
+  int *pnRows
 ){
-  int sz = CAT_HEADER_SIZE_V5;
-  u8 *buf, *q;
-  sqlite3 *db;
-  SchemaCatalogRow *aRows = 0;
-  CatalogEntryMeta *aMeta = 0;
-  CatalogPgnoRef *aRowRef = 0;
-  CatalogPgnoRef *aTabRef = 0;
+  int nRows;
+  int bLive = (aTables==pBtree->cat.a);
+  Pgno iNextPg = 2;
+  CatalogPgnoRef *aRef;
+  int i, j;
+
+  schemaCatalogDedupeTypeName(aRows, pnRows);
+  nRows = *pnRows;
+  for(i=0; i<nRows; i++){
+    Pgno iTblPg;
+    int bPhys = 0;
+    if( !aRows[i].zType || strcmp(aRows[i].zType, "index")!=0 ) continue;
+    if( !schemaNameIsInternalAutoindex(aRows[i].zName) ) continue;
+    iTblPg = schemaCatalogTableOldPg(aRows, nRows, aRows[i].zTblName);
+    if( !iTblPg || aRows[i].oldPg==iTblPg ) continue;
+    for(j=0; j<nTables; j++){
+      if( aTables[j].iTable!=aRows[i].oldPg ) continue;
+      /* Only an unnamed entry can be this index's own; a named one claiming
+      ** the number belongs to another domain, not proof of a physical
+      ** index. Live entry names may be stale after RENAME. */
+      if( aTables!=pBtree->cat.a && aTables[j].zName ) continue;
+      bPhys = 1;
+      break;
+    }
+    if( !bPhys ) aRows[i].oldPg = iTblPg;
+  }
+  qsort(aRows, nRows, sizeof(SchemaCatalogRow), schemaCatalogRowCmp);
+  /* Unique oldPg values get sequential numbers so a live serialize of
+  ** a just-committed catalog matches the bytes stored at commit.
+  ** Clustered PK autoindexes share the parent table number. A physical
+  ** index that reused a dropped number (constructed catalogs mix
+  ** staged and working domains) must not collapse into a new table. */
+  aRef = buildCatalogPgnoRefIndex(aRows, 0, nRows);
+  for(i=0; i<nRows; i++){
+    if( schemaCatalogRowIsVirtualTable(&aRows[i]) ){
+      aRows[i].newPg = 0;
+    }else if( strcmp(aRows[i].zType, "table")==0
+           || strcmp(aRows[i].zType, "index")==0 ){
+      Pgno reused = 0;
+      int k = aRef ? catalogPgnoRefFind(aRef, nRows, aRows[i].oldPg) : 0;
+      for(; k>=0 && k<nRows; k++){
+        int jTab, iTab;
+        if( aRef ){
+          if( aRef[k].iTable!=aRows[i].oldPg ) break;
+          j = aRef[k].iEntry;
+        }else{
+          j = k;
+        }
+        if( j>=i ) break;
+        if( aRows[j].oldPg!=aRows[i].oldPg || !aRows[j].newPg ) continue;
+        if( !aRows[j].zType ) continue;
+        jTab = strcmp(aRows[j].zType, "table")==0;
+        iTab = strcmp(aRows[i].zType, "table")==0;
+        if( bLive ){
+          reused = aRows[j].newPg;
+          break;
+        }
+        if( jTab==iTab ) continue;
+        if( !schemaCatalogRowIsClusteredPrimaryKey(aRows, nRows, i)
+         && !schemaCatalogRowIsClusteredPrimaryKey(aRows, nRows, j) ){
+          continue;
+        }
+        reused = aRows[j].newPg;
+        break;
+      }
+      aRows[i].newPg = reused ? reused : iNextPg++;
+    }else{
+      aRows[i].newPg = aRows[i].oldPg;
+    }
+  }
+  sqlite3_free(aRef);
+}
+
+static int buildSchemaMasterRootAndHashes(
+  Btree *pBtree,
+  struct TableEntry *aTables,
+  int nTables,
+  SchemaCatalogRow *aRows,
+  int nRows,
+  int bPreserveMasterRoot,
+  u8 masterFlags,
+  ProllyHash *pMasterRoot
+){
   ProllyMutMap mm;
   int bMmInit = 0;
-  ProllyHash masterRoot;
-  u8 masterFlags = 0;
-  CatalogSerializeEntry *aSorted = 0;
-  int nRows = 0, nMeta = 0;
+  CatalogPgnoRef *aTabRef = 0;
+  int rc = SQLITE_OK;
   int i, j;
-  int rc;
-  int bPreserveMasterRoot = (bForeignDomain & 4)!=0;
-  u32 userVersion, applicationId;
 
-  if( !pBtree ) return SQLITE_MISUSE;
-  db = pBtree->db;
-  userVersion = pBtree->aMeta[BTREE_USER_VERSION];
-  applicationId = pBtree->aMeta[BTREE_APPLICATION_ID];
-  if( pMetaCatalog ){
-    rc = doltliteCatalogReadMeta(db,pMetaCatalog,&userVersion,&applicationId);
-  }else{
-    rc = buildLiveCatalogEntryMeta(pBtree, &aMeta, &nMeta);
-  }
-  if( rc!=SQLITE_OK ) return rc;
-  rc = loadSchemaCatalogRows(pBtree, aTables, nTables, &aRows, &nRows, &masterRoot, &masterFlags);
-  if( rc!=SQLITE_OK ) goto cleanup;
+  memset(&mm, 0, sizeof(mm));
   if( !bPreserveMasterRoot ){
-    filterSchemaCatalogRows(aRows, &nRows, aTables, nTables);
-    if( !bForeignDomain ){
-      rc = appendMissingSchemaCatalogRows(db, btreeSchemaName(pBtree),
-                                          &aRows, &nRows, aMeta, nMeta,
-                                          aTables, nTables);
-    }
-    if( rc==SQLITE_OK ){
-      rc = appendFallbackSchemaCatalogRows(&aRows, &nRows, aTables, nTables,
-                                           aFallbackSchema, nFallbackSchema,
-                                           (bForeignDomain & 2)!=0);
-    }
-    if( rc!=SQLITE_OK ) goto cleanup;
-    /* Drop index rows whose parent table is gone. */
-    {
-      int nOut = 0;
-      for(i=0; i<nRows; i++){
-        int keep = 1;
-        if( aRows[i].zType && strcmp(aRows[i].zType, "index")==0
-         && aRows[i].zTblName ){
-          keep = 0;
-          for(j=0; j<nRows && !keep; j++){
-            if( aRows[j].zType && strcmp(aRows[j].zType, "table")==0
-             && aRows[j].zName
-             && sqlite3_stricmp(aRows[j].zName, aRows[i].zTblName)==0 ){
-              keep = 1;
-            }
-          }
-        }
-        if( keep ){
-          if( nOut!=i ){
-            aRows[nOut] = aRows[i];
-            memset(&aRows[i], 0, sizeof(aRows[i]));
-          }
-          nOut++;
-        }else{
-          clearSchemaCatalogRow(&aRows[i]);
-        }
-      }
-      nRows = nOut;
-    }
+    rc = prollyMutMapInit(&mm, 1);
+    if( rc!=SQLITE_OK ) return rc;
+    bMmInit = 1;
   }
-  if( nRows>0 ){
-    struct TableEntry masterEntry;
-    memset(&mm, 0, sizeof(mm));
-    if( bPreserveMasterRoot ){
-      for(i=0; i<nRows; i++) aRows[i].newPg = aRows[i].oldPg;
-    }else{
-      schemaCatalogDedupeTypeName(aRows, &nRows);
-      for(i=0; i<nRows; i++){
-        Pgno iTblPg;
-        int bPhys = 0;
-        if( !aRows[i].zType || strcmp(aRows[i].zType, "index")!=0 ) continue;
-        if( !schemaNameIsInternalAutoindex(aRows[i].zName) ) continue;
-        iTblPg = schemaCatalogTableOldPg(aRows, nRows, aRows[i].zTblName);
-        if( !iTblPg || aRows[i].oldPg==iTblPg ) continue;
-        for(j=0; j<nTables; j++){
-          if( aTables[j].iTable!=aRows[i].oldPg ) continue;
-          /* Only an unnamed entry can be this index's own; a named one claiming
-          ** the number belongs to another domain, not proof of a physical
-          ** index. Live entry names may be stale after RENAME. */
-          if( aTables!=pBtree->cat.a && aTables[j].zName ) continue;
-          bPhys = 1;
-          break;
-        }
-        if( !bPhys ) aRows[i].oldPg = iTblPg;
+  aTabRef = buildCatalogPgnoRefIndex(0, aTables, nTables);
+  for(i=0; i<nRows; i++){
+    int nRec = 0;
+    u8 *pRec = 0;
+    ProllyHash h;
+    /* Canonical SQL so ADD COLUMN / RENAME match a typed-final schema. */
+    if( aRows[i].zType
+     && (strcmp(aRows[i].zType, "table")==0
+         || strcmp(aRows[i].zType, "index")==0)
+     && aRows[i].zSql!=0 && aRows[i].zSql[0]!=0 ){
+      char *zCanon = doltliteCanonicalizeSchemaSql(aRows[i].zSql, aRows[i].zName);
+      if( !zCanon ){
+        rc = SQLITE_NOMEM;
+        goto done;
       }
-      qsort(aRows, nRows, sizeof(SchemaCatalogRow), schemaCatalogRowCmp);
-      /* Unique oldPg values get sequential numbers so a live serialize of
-      ** a just-committed catalog matches the bytes stored at commit.
-      ** Clustered PK autoindexes share the parent table number. A physical
-      ** index that reused a dropped number (constructed catalogs mix
-      ** staged and working domains) must not collapse into a new table. */
-      {
-        int bLive = (aTables==pBtree->cat.a);
-        Pgno iNextPg = 2;
-        CatalogPgnoRef *aRef = buildCatalogPgnoRefIndex(aRows, 0, nRows);
-        for(i=0; i<nRows; i++){
-          if( schemaCatalogRowIsVirtualTable(&aRows[i]) ){
-            aRows[i].newPg = 0;
-          }else if( strcmp(aRows[i].zType, "table")==0
-                 || strcmp(aRows[i].zType, "index")==0 ){
-            Pgno reused = 0;
-            int k = aRef ? catalogPgnoRefFind(aRef, nRows, aRows[i].oldPg) : 0;
-            for(; k>=0 && k<nRows; k++){
-              int jTab, iTab;
-              if( aRef ){
-                if( aRef[k].iTable!=aRows[i].oldPg ) break;
-                j = aRef[k].iEntry;
-              }else{
-                j = k;
-              }
-              if( j>=i ) break;
-              if( aRows[j].oldPg!=aRows[i].oldPg || !aRows[j].newPg ) continue;
-              if( !aRows[j].zType ) continue;
-              jTab = strcmp(aRows[j].zType, "table")==0;
-              iTab = strcmp(aRows[i].zType, "table")==0;
-              if( bLive ){
-                reused = aRows[j].newPg;
-                break;
-              }
-              if( jTab==iTab ) continue;
-              if( !schemaCatalogRowIsClusteredPrimaryKey(aRows, nRows, i)
-               && !schemaCatalogRowIsClusteredPrimaryKey(aRows, nRows, j) ){
-                continue;
-              }
-              reused = aRows[j].newPg;
-              break;
-            }
-            aRows[i].newPg = reused ? reused : iNextPg++;
-          }else{
-            aRows[i].newPg = aRows[i].oldPg;
-          }
-        }
-        sqlite3_free(aRef);
-      }
-
-      rc = prollyMutMapInit(&mm, 1);
-      if( rc!=SQLITE_OK ) goto cleanup;
-      bMmInit = 1;
-    }
-    aTabRef = buildCatalogPgnoRefIndex(0, aTables, nTables);
-    for(i=0; i<nRows; i++){
-      int nRec = 0;
-      u8 *pRec = 0;
-      ProllyHash h;
-      /* Canonical SQL so ADD COLUMN / RENAME match a typed-final schema. */
-      if( aRows[i].zType
-       && (strcmp(aRows[i].zType, "table")==0
-           || strcmp(aRows[i].zType, "index")==0)
-       && aRows[i].zSql!=0 && aRows[i].zSql[0]!=0 ){
-        char *zCanon = doltliteCanonicalizeSchemaSql(aRows[i].zSql, aRows[i].zName);
-        if( !zCanon ){
-          rc = SQLITE_NOMEM;
-          goto cleanup;
-        }
-        prollyHashCompute((const u8*)zCanon, (int)strlen(zCanon), &h);
-        if( !bPreserveMasterRoot ){
-          pRec = buildSchemaCatalogRecord(aRows[i].zType, aRows[i].zName,
-                                          aRows[i].zTblName, aRows[i].newPg,
-                                          zCanon, &nRec);
-        }
-        sqlite3_free(zCanon);
-      }else{
-        memset(&h, 0, sizeof(h));
-        if( !bPreserveMasterRoot ){
-          pRec = buildSchemaCatalogRecord(aRows[i].zType, aRows[i].zName,
-                                          aRows[i].zTblName, aRows[i].newPg,
-                                          aRows[i].zSql, &nRec);
-        }
-      }
-      if( !schemaCatalogRowIsClusteredPrimaryKey(aRows, nRows, i) ){
-        int bLiveCatalog = (aTables==pBtree->cat.a);
-        int k = aTabRef ? catalogPgnoRefFind(aTabRef,nTables,aRows[i].oldPg) : 0;
-        for(; k>=0 && k<nTables; k++){
-          if( aTabRef ){
-            if( aTabRef[k].iTable!=aRows[i].oldPg ) break;
-            j = aTabRef[k].iEntry;
-          }else{
-            j = k;
-          }
-          if( aTables[j].iTable!=aRows[i].oldPg ) continue;
-          /* Constructed catalogs mix numbering domains, so a number match
-          ** alone can land on a different object; an index row carrying a
-          ** stale number would then zero a table's schema hash. Live names
-          ** may be stale after RENAME, so only names are checked here. */
-          if( !bLiveCatalog && aTables[j].zName && aRows[i].zName
-           && sqlite3_stricmp(aTables[j].zName, aRows[i].zName)!=0 ){
-            continue;
-          }
-          aTables[j].schemaHash = h;
-          break;
-        }
-      }
+      prollyHashCompute((const u8*)zCanon, (int)strlen(zCanon), &h);
       if( !bPreserveMasterRoot ){
-        if( !pRec ){
-          rc = SQLITE_NOMEM;
-          goto cleanup;
-        }
-        rc = prollyMutMapInsert(&mm, 0, 0, (i64)(i + 1), pRec, nRec);
-        sqlite3_free(pRec);
-        if( rc!=SQLITE_OK ) goto cleanup;
+        pRec = buildSchemaCatalogRecord(aRows[i].zType, aRows[i].zName,
+                                        aRows[i].zTblName, aRows[i].newPg,
+                                        zCanon, &nRec);
+      }
+      sqlite3_free(zCanon);
+    }else{
+      memset(&h, 0, sizeof(h));
+      if( !bPreserveMasterRoot ){
+        pRec = buildSchemaCatalogRecord(aRows[i].zType, aRows[i].zName,
+                                        aRows[i].zTblName, aRows[i].newPg,
+                                        aRows[i].zSql, &nRec);
       }
     }
-    sqlite3_free(aTabRef);
-    aTabRef = 0;
-    if( !bPreserveMasterRoot ){
-      memset(&masterEntry, 0, sizeof(masterEntry));
-      masterEntry.iTable = 1;
-      memset(&masterEntry.root, 0, sizeof(masterEntry.root));
-      masterEntry.flags = masterFlags;
-      rc = applyMutMapToTableRoot(pBtree->pBt, &masterEntry, &mm);
-      prollyMutMapFree(&mm);
-      bMmInit = 0;
-      if( rc!=SQLITE_OK ) goto cleanup;
-      masterRoot = masterEntry.root;
-    }
-  }else if( !bPreserveMasterRoot ){
-    memset(&masterRoot, 0, sizeof(masterRoot));
-  }
-
-  aRowRef = buildCatalogPgnoRefIndex(aRows, 0, nRows);
-  if( nRows>=CATALOG_INDEX_MIN_ENTRIES && !aRowRef ){
-    rc = SQLITE_NOMEM;
-    goto cleanup;
-  }
-
-  if( nMeta>0 ){
-    Pgno iNextHidden = 2;
-    for(i=0; i<nRows; i++){
-      if( aRows[i].newPg >= iNextHidden ) iNextHidden = aRows[i].newPg + 1;
-    }
-    for(i=0; i<nMeta; i++){
-      if( aRowRef
-        ? catalogPgnoRefFind(aRowRef, nRows, aMeta[i].iTable)>=0
-        : schemaCatalogHasPgno(aRows, nRows, 0, aMeta[i].iTable) ){
-        continue;
-      }
-      aMeta[i].iPersistTable = bPreserveMasterRoot ? aMeta[i].iTable
-                                                   : iNextHidden++;
-    }
-  }
-
-  if( nTables > 0 ){
-    aSorted = sqlite3_malloc(nTables * (int)sizeof(CatalogSerializeEntry));
-    if( !aSorted ){
-      rc = SQLITE_NOMEM;
-      goto cleanup;
-    }
-    memset(aSorted, 0, nTables * (int)sizeof(CatalogSerializeEntry));
-    for(i=0; i<nTables; i++){
-      const SchemaCatalogRow *pRow = 0;
-      const CatalogEntryMeta *pMeta = 0;
-      aSorted[i].iTable = aTables[i].iTable;
-      aSorted[i].root = aTables[i].root;
-      aSorted[i].schemaHash = aTables[i].schemaHash;
-      aSorted[i].flags = aTables[i].flags;
-      if( aTables[i].iTable==1 ){
-        aSorted[i].root = masterRoot;
-        aSorted[i].zType = "catalog";
-        aSorted[i].zName = "sqlite_master";
-        aSorted[i].zTblName = "";
-        continue;
-      }
-      /* Pair by table number first. Live: names may be stale after RENAME.
-      ** Constructed: a number/name mismatch is a cross-domain collision. */
-      {
-        int bLiveCatalog = (aTables==pBtree->cat.a);
-        /* Unnamed constructed entries are indexes; a table-row hit is a collision. */
-        int k = aRowRef ? catalogPgnoRefFind(aRowRef, nRows, aTables[i].iTable) : 0;
-        for(; k>=0 && k<nRows; k++){
-          if( aRowRef ){
-            if( aRowRef[k].iTable!=aTables[i].iTable ) break;
-            j = aRowRef[k].iEntry;
-          }else{
-            j = k;
-          }
-          if( aRows[j].oldPg!=aTables[i].iTable ) continue;
-          if( !bLiveCatalog
-           && aTables[i].zName && aRows[j].zName
-           && sqlite3_stricmp(aRows[j].zName, aTables[i].zName)!=0 ){
-            continue;
-          }
-          if( !bLiveCatalog
-           && !aTables[i].zName
-           && aRows[j].zType && strcmp(aRows[j].zType, "index")!=0 ){
-            continue;
-          }
-          if( aRows[j].zType && strcmp(aRows[j].zType, "table")==0 ){
-            pRow = &aRows[j];
-            break;
-          }
-          if( !pRow ) pRow = &aRows[j];
-        }
-      }
-      if( !pRow && !bPreserveMasterRoot && aTables[i].zName ){
-        for(j=0; j<nRows; j++){
-          if( strcmp(aRows[j].zType, "table")==0
-           && aRows[j].zName
-           && sqlite3_stricmp(aRows[j].zName, aTables[i].zName)==0 ){
-            pRow = &aRows[j];
-            break;
-          }
-        }
-      }
-      if( pRow ){
-        aSorted[i].iTable = pRow->newPg;
-        aSorted[i].zType = pRow->zType;
-        aSorted[i].zName = pRow->zName;
-        aSorted[i].zTblName = pRow->zTblName;
-      }else{
-        pMeta = findCatalogEntryMetaByPgno(aMeta, nMeta, aTables[i].iTable);
-        if( pMeta && pMeta->iPersistTable>0 ){
-          aSorted[i].iTable = pMeta->iPersistTable;
-          aSorted[i].zType = pMeta->zType;
-          aSorted[i].zName = pMeta->zName;
-          aSorted[i].zTblName = pMeta->zTblName;
+    if( !schemaCatalogRowIsClusteredPrimaryKey(aRows, nRows, i) ){
+      int bLiveCatalog = (aTables==pBtree->cat.a);
+      int k = aTabRef ? catalogPgnoRefFind(aTabRef,nTables,aRows[i].oldPg) : 0;
+      for(; k>=0 && k<nTables; k++){
+        if( aTabRef ){
+          if( aTabRef[k].iTable!=aRows[i].oldPg ) break;
+          j = aTabRef[k].iEntry;
         }else{
-          aSorted[i].zType = "unknown";
-          aSorted[i].zName = aTables[i].zName ? aTables[i].zName : "";
-          aSorted[i].zTblName = "";
+          j = k;
+        }
+        if( aTables[j].iTable!=aRows[i].oldPg ) continue;
+        /* Constructed catalogs mix numbering domains, so a number match
+        ** alone can land on a different object; an index row carrying a
+        ** stale number would then zero a table's schema hash. Live names
+        ** may be stale after RENAME, so only names are checked here. */
+        if( !bLiveCatalog && aTables[j].zName && aRows[i].zName
+         && sqlite3_stricmp(aTables[j].zName, aRows[i].zName)!=0 ){
+          continue;
+        }
+        aTables[j].schemaHash = h;
+        break;
+      }
+    }
+    if( !bPreserveMasterRoot ){
+      if( !pRec ){
+        rc = SQLITE_NOMEM;
+        goto done;
+      }
+      rc = prollyMutMapInsert(&mm, 0, 0, (i64)(i + 1), pRec, nRec);
+      sqlite3_free(pRec);
+      if( rc!=SQLITE_OK ) goto done;
+    }
+  }
+  if( !bPreserveMasterRoot ){
+    struct TableEntry masterEntry;
+    memset(&masterEntry, 0, sizeof(masterEntry));
+    masterEntry.iTable = 1;
+    memset(&masterEntry.root, 0, sizeof(masterEntry.root));
+    masterEntry.flags = masterFlags;
+    rc = applyMutMapToTableRoot(pBtree->pBt, &masterEntry, &mm);
+    if( rc!=SQLITE_OK ) goto done;
+    *pMasterRoot = masterEntry.root;
+  }
+
+done:
+  if( bMmInit ) prollyMutMapFree(&mm);
+  sqlite3_free(aTabRef);
+  return rc;
+}
+
+static int buildSortedCatalogSerializeEntries(
+  Btree *pBtree,
+  struct TableEntry *aTables,
+  int nTables,
+  const SchemaCatalogRow *aRows,
+  int nRows,
+  CatalogPgnoRef *aRowRef,
+  CatalogEntryMeta *aMeta,
+  int nMeta,
+  int bPreserveMasterRoot,
+  const ProllyHash *pMasterRoot,
+  CatalogSerializeEntry **ppSorted
+){
+  CatalogSerializeEntry *aSorted;
+  int i, j;
+
+  *ppSorted = 0;
+  if( nTables <= 0 ) return SQLITE_OK;
+
+  aSorted = sqlite3_malloc(nTables * (int)sizeof(CatalogSerializeEntry));
+  if( !aSorted ) return SQLITE_NOMEM;
+  memset(aSorted, 0, nTables * (int)sizeof(CatalogSerializeEntry));
+
+  for(i=0; i<nTables; i++){
+    const SchemaCatalogRow *pRow = 0;
+    const CatalogEntryMeta *pMeta = 0;
+    aSorted[i].iTable = aTables[i].iTable;
+    aSorted[i].root = aTables[i].root;
+    aSorted[i].schemaHash = aTables[i].schemaHash;
+    aSorted[i].flags = aTables[i].flags;
+    if( aTables[i].iTable==1 ){
+      aSorted[i].root = *pMasterRoot;
+      aSorted[i].zType = "catalog";
+      aSorted[i].zName = "sqlite_master";
+      aSorted[i].zTblName = "";
+      continue;
+    }
+    /* Pair by table number first. Live: names may be stale after RENAME.
+    ** Constructed: a number/name mismatch is a cross-domain collision. */
+    {
+      int bLiveCatalog = (aTables==pBtree->cat.a);
+      /* Unnamed constructed entries are indexes; a table-row hit is a collision. */
+      int k = aRowRef ? catalogPgnoRefFind(aRowRef, nRows, aTables[i].iTable) : 0;
+      for(; k>=0 && k<nRows; k++){
+        if( aRowRef ){
+          if( aRowRef[k].iTable!=aTables[i].iTable ) break;
+          j = aRowRef[k].iEntry;
+        }else{
+          j = k;
+        }
+        if( aRows[j].oldPg!=aTables[i].iTable ) continue;
+        if( !bLiveCatalog
+         && aTables[i].zName && aRows[j].zName
+         && sqlite3_stricmp(aRows[j].zName, aTables[i].zName)!=0 ){
+          continue;
+        }
+        if( !bLiveCatalog
+         && !aTables[i].zName
+         && aRows[j].zType && strcmp(aRows[j].zType, "index")!=0 ){
+          continue;
+        }
+        if( aRows[j].zType && strcmp(aRows[j].zType, "table")==0 ){
+          pRow = &aRows[j];
+          break;
+        }
+        if( !pRow ) pRow = &aRows[j];
+      }
+    }
+    if( !pRow && !bPreserveMasterRoot && aTables[i].zName ){
+      for(j=0; j<nRows; j++){
+        if( strcmp(aRows[j].zType, "table")==0
+         && aRows[j].zName
+         && sqlite3_stricmp(aRows[j].zName, aTables[i].zName)==0 ){
+          pRow = &aRows[j];
+          break;
         }
       }
     }
-    if( aTables==pBtree->cat.a && pBtree->pBt->inCatalogSerialize
-     && pBtree->bSchemaChangedTxn ){
-      for(i=0; i<nTables; i++) aTables[i].iCommitTable = aSorted[i].iTable;
+    if( pRow ){
+      aSorted[i].iTable = pRow->newPg;
+      aSorted[i].zType = pRow->zType;
+      aSorted[i].zName = pRow->zName;
+      aSorted[i].zTblName = pRow->zTblName;
+    }else{
+      pMeta = findCatalogEntryMetaByPgno(aMeta, nMeta, aTables[i].iTable);
+      if( pMeta && pMeta->iPersistTable>0 ){
+        aSorted[i].iTable = pMeta->iPersistTable;
+        aSorted[i].zType = pMeta->zType;
+        aSorted[i].zName = pMeta->zName;
+        aSorted[i].zTblName = pMeta->zTblName;
+      }else{
+        aSorted[i].zType = "unknown";
+        aSorted[i].zName = aTables[i].zName ? aTables[i].zName : "";
+        aSorted[i].zTblName = "";
+      }
     }
-    qsort(aSorted, nTables, sizeof(CatalogSerializeEntry), catalogSerializeEntryCmp);
   }
-  sqlite3_free(aRowRef);
-  aRowRef = 0;
+  if( aTables==pBtree->cat.a && pBtree->pBt->inCatalogSerialize
+   && pBtree->bSchemaChangedTxn ){
+    for(i=0; i<nTables; i++) aTables[i].iCommitTable = aSorted[i].iTable;
+  }
+  qsort(aSorted, nTables, sizeof(CatalogSerializeEntry), catalogSerializeEntryCmp);
 
 #ifdef DOLTLITE_PROLLY_CHECK
   /* Constructed catalogs only: unpaired or duplicate numbers abort. Live
@@ -1339,6 +1304,22 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
   }
 #endif
 
+  *ppSorted = aSorted;
+  return SQLITE_OK;
+}
+
+static int encodeCatalogV5Buffer(
+  const CatalogSerializeEntry *aSorted,
+  int nTables,
+  u32 userVersion,
+  u32 applicationId,
+  u8 **ppOut,
+  int *pnOut
+){
+  int sz = CAT_HEADER_SIZE_V5;
+  u8 *buf, *q;
+  int i;
+
   for(i=0; i<nTables; i++){
     size_t nType = aSorted[i].zType ? strlen(aSorted[i].zType) : 0;
     size_t nName = aSorted[i].zName ? strlen(aSorted[i].zName) : 0;
@@ -1346,18 +1327,14 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
     if( nType>0xffff || nName>0xffff || nTbl>0xffff
      || sz > 0x7FFFFFFF - (4 + 1 + PROLLY_HASH_SIZE*2 + 6
                            + (int)nType + (int)nName + (int)nTbl) ){
-      rc = SQLITE_TOOBIG;
-      goto cleanup;
+      return SQLITE_TOOBIG;
     }
     sz += 4 + 1 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 6
         + (int)nType + (int)nName + (int)nTbl;
   }
 
   buf = sqlite3_malloc(sz);
-  if( !buf ){
-    rc = SQLITE_NOMEM;
-    goto cleanup;
-  }
+  if( !buf ) return SQLITE_NOMEM;
   q = buf;
 
   *q++ = CATALOG_FORMAT_V5;
@@ -1393,11 +1370,108 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
   }
   *ppOut = buf;
   *pnOut = (int)(q - buf);
-  rc = SQLITE_OK;
+  return SQLITE_OK;
+}
+
+static int doltliteSerializeCatalogEntriesForBtreeImpl(
+  Btree *pBtree,
+  struct TableEntry *aTables,
+  int nTables,
+  SchemaEntry *aFallbackSchema,
+  int nFallbackSchema,
+  int bForeignDomain,
+  const ProllyHash *pMetaCatalog,
+  u8 **ppOut,
+  int *pnOut
+){
+  sqlite3 *db;
+  SchemaCatalogRow *aRows = 0;
+  CatalogEntryMeta *aMeta = 0;
+  CatalogPgnoRef *aRowRef = 0;
+  ProllyHash masterRoot;
+  u8 masterFlags = 0;
+  CatalogSerializeEntry *aSorted = 0;
+  int nRows = 0, nMeta = 0;
+  int i;
+  int rc;
+  int bPreserveMasterRoot = (bForeignDomain & 4)!=0;
+  u32 userVersion, applicationId;
+
+  if( !pBtree ) return SQLITE_MISUSE;
+  db = pBtree->db;
+  userVersion = pBtree->aMeta[BTREE_USER_VERSION];
+  applicationId = pBtree->aMeta[BTREE_APPLICATION_ID];
+  if( pMetaCatalog ){
+    rc = doltliteCatalogReadMeta(db,pMetaCatalog,&userVersion,&applicationId);
+  }else{
+    rc = buildLiveCatalogEntryMeta(pBtree, &aMeta, &nMeta);
+  }
+  if( rc!=SQLITE_OK ) return rc;
+  rc = loadSchemaCatalogRows(pBtree, aTables, nTables, &aRows, &nRows, &masterRoot, &masterFlags);
+  if( rc!=SQLITE_OK ) goto cleanup;
+  if( !bPreserveMasterRoot ){
+    filterSchemaCatalogRows(aRows, &nRows, aTables, nTables);
+    if( !bForeignDomain ){
+      rc = appendMissingSchemaCatalogRows(db, btreeSchemaName(pBtree),
+                                          &aRows, &nRows, aMeta, nMeta,
+                                          aTables, nTables);
+    }
+    if( rc==SQLITE_OK ){
+      rc = appendFallbackSchemaCatalogRows(&aRows, &nRows, aTables, nTables,
+                                           aFallbackSchema, nFallbackSchema,
+                                           (bForeignDomain & 2)!=0);
+    }
+    if( rc!=SQLITE_OK ) goto cleanup;
+    /* Drop index rows whose parent table is gone. */
+    pruneOrphanSchemaIndexRows(aRows, &nRows);
+  }
+  if( nRows>0 ){
+    if( bPreserveMasterRoot ){
+      for(i=0; i<nRows; i++) aRows[i].newPg = aRows[i].oldPg;
+    }else{
+      assignCanonicalSchemaRowPgnos(pBtree, aTables, nTables, aRows, &nRows);
+    }
+    rc = buildSchemaMasterRootAndHashes(pBtree, aTables, nTables, aRows, nRows,
+                                        bPreserveMasterRoot, masterFlags,
+                                        &masterRoot);
+    if( rc!=SQLITE_OK ) goto cleanup;
+  }else if( !bPreserveMasterRoot ){
+    memset(&masterRoot, 0, sizeof(masterRoot));
+  }
+
+  aRowRef = buildCatalogPgnoRefIndex(aRows, 0, nRows);
+  if( nRows>=CATALOG_INDEX_MIN_ENTRIES && !aRowRef ){
+    rc = SQLITE_NOMEM;
+    goto cleanup;
+  }
+
+  if( nMeta>0 ){
+    Pgno iNextHidden = 2;
+    for(i=0; i<nRows; i++){
+      if( aRows[i].newPg >= iNextHidden ) iNextHidden = aRows[i].newPg + 1;
+    }
+    for(i=0; i<nMeta; i++){
+      if( aRowRef
+        ? catalogPgnoRefFind(aRowRef, nRows, aMeta[i].iTable)>=0
+        : schemaCatalogHasPgno(aRows, nRows, 0, aMeta[i].iTable) ){
+        continue;
+      }
+      aMeta[i].iPersistTable = bPreserveMasterRoot ? aMeta[i].iTable
+                                                   : iNextHidden++;
+    }
+  }
+
+  rc = buildSortedCatalogSerializeEntries(
+      pBtree, aTables, nTables, aRows, nRows, aRowRef, aMeta, nMeta,
+      bPreserveMasterRoot, &masterRoot, &aSorted);
+  if( rc!=SQLITE_OK ) goto cleanup;
+  sqlite3_free(aRowRef);
+  aRowRef = 0;
+
+  rc = encodeCatalogV5Buffer(aSorted, nTables, userVersion, applicationId,
+                             ppOut, pnOut);
 
 cleanup:
-  if( bMmInit ) prollyMutMapFree(&mm);
-  sqlite3_free(aTabRef);
   sqlite3_free(aRowRef);
   sqlite3_free(aSorted);
   freeSchemaCatalogRows(aRows, nRows);
