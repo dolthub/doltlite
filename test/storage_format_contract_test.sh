@@ -163,9 +163,14 @@ run_test "corpus_v13_branches" \
   "$OPEN_DB/main"
 run_test "corpus_v13_annotated_tags" \
   "SELECT group_concat(tag_name || ':' || tagger || ':' || email || ':' || message, '|')
-     FROM (SELECT * FROM dolt_tags ORDER BY tag_name);" \
+     FROM (SELECT * FROM dolt_tags WHERE tag_name<>'v13-long'
+           ORDER BY tag_name);" \
   "v13-base:Format Tagger:tagger@example.com:annotated format baseline|v13-merge:Merge Tagger:merge@example.com:annotated merge result" \
   "$OPEN_DB/main"
+run_test "corpus_v13_segmented_refs" \
+  "SELECT length(message), message=printf('%06000d', 5), tagger
+     FROM dolt_tags WHERE tag_name='v13-long';" \
+  "6000|1|Long Tagger" "$OPEN_DB/main"
 run_test "corpus_v13_remote_tracking" \
   "SELECT group_concat(name || ':' || (url GLOB 'file://*/origin.db'), ',')
      FROM dolt_remotes;

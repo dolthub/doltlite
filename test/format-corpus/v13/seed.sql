@@ -119,6 +119,8 @@ SELECT dolt_commit('-A', '-m', 'v13 main',
 SELECT dolt_merge('feature');
 SELECT dolt_tag('v13-merge', '-m', 'annotated merge result',
                 '--author', 'Merge Tagger <merge@example.com>');
+SELECT dolt_tag('v13-long', '-m', printf('%06000d', 5),
+                '--author', 'Long Tagger <long@example.com>');
 
 SELECT dolt_checkout('-b', 'workspace');
 INSERT INTO deep(id, grp, score, payload)

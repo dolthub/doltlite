@@ -874,7 +874,8 @@ static int csWalReplayFinalizeRefs(
   if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
     u8 *refsData = 0;
     int nRefsData = 0;
-    int rc2 = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+    int rc2 = chunkStoreGetRefsBlob(cs, &cs->refs.refsHash, &refsData,
+                                    &nRefsData);
     if( rc2==SQLITE_OK && refsData ){
       rc2 = csReplaceRefsStateFromBlob(&tmpRefs, refsData, nRefsData, 0);
       sqlite3_free(refsData);

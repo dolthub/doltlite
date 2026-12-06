@@ -736,7 +736,8 @@ int doltliteMergeScopedRefsUpdate(
   memset(&incoming, 0, sizeof(incoming));
   memset(&merged, 0, sizeof(merged));
   if( !prollyHashIsEmpty(pExpectedRefsHash) ){
-    rc = chunkStoreGet(pStore, pExpectedRefsHash, &pBaseBlob, &nBaseBlob);
+    rc = chunkStoreGetRefsBlob(pStore, pExpectedRefsHash, &pBaseBlob,
+                               &nBaseBlob);
     if( rc==SQLITE_NOTFOUND ){
       remoteClearStoreMissingErrors(pStore);
       rc = SQLITE_BUSY_SNAPSHOT;
@@ -891,9 +892,11 @@ static int remoteLoadRefsWithHash(
     rc = SQLITE_OK;
   }else if( rc==SQLITE_OK && refsData && nRefsData>0 ){
     if( pExpectedRefsHash ){
-      prollyHashCompute(refsData, nRefsData, pExpectedRefsHash);
+      rc = chunkStoreRefsAddress(refsData, nRefsData, pExpectedRefsHash);
     }
-    rc = chunkStoreLoadRefsFromBlob(pRefs, refsData, nRefsData);
+    if( rc==SQLITE_OK ){
+      rc = chunkStoreLoadRefsFromBlob(pRefs, refsData, nRefsData);
+    }
   }
   if( rc==SQLITE_OK && ppRefsData && pnRefsData ){
     *ppRefsData = refsData;

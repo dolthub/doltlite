@@ -835,7 +835,8 @@ static int remoteGetRefs(DoltliteRemote *pRemote, u8 **ppData, int *pnData){
   if( prollyHashIsEmpty(refsTableGetHash(&pStore->refs)) ){
     return SQLITE_NOTFOUND;
   }
-  return chunkStoreGet(pStore, refsTableGetHash(&pStore->refs), ppData, pnData);
+  return chunkStoreGetRefsBlob(pStore, refsTableGetHash(&pStore->refs),
+                               ppData, pnData);
 }
 
 void doltliteRemoteSetBusyHandler(

@@ -364,6 +364,8 @@ struct ChunkStore {
   RefsTable refs;
   /* Recently read overflow data chunks; owned by prolly_overflow.c. */
   void *pOverflowCache;
+  /* The last refs record stored in segments: see chunk_refs.c. */
+  void *pRefsSegCache;
   u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
   ** the savepoint that opened a transaction reaches no btree savepoint, so
@@ -598,6 +600,15 @@ int chunkStoreFindTracking(ChunkStore *cs, const char *zRemote,
 int chunkStoreLoadRefsFromBlob(ChunkStore *cs, const u8 *data, int nData);
 
 int chunkStoreInstallRefsBlob(ChunkStore *cs, const u8 *data, int nData);
+int chunkStorePutRefsBlob(ChunkStore *cs, const u8 *pBlob, int nBlob,
+                          ProllyHash *pOut);
+int chunkStoreGetRefsBlob(ChunkStore *cs, const ProllyHash *pHash,
+                          u8 **ppBlob, int *pnBlob);
+int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
+void chunkStoreRefsSegCacheFree(ChunkStore *cs);
+int chunkStoreRefsIsSegment(const u8 *p, int n);
+int chunkStoreRefsIndexChildren(const u8 *p, int n, int *pLevel,
+                                int *pnChild, const u8 **ppHashes);
 
 int chunkStoreSerializeRefsToBlob(ChunkStore *cs, u8 **ppOut, int *pnOut);
 

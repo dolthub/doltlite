@@ -954,7 +954,7 @@ static int csOpenLoadExistingStore(
   if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
     u8 *refsData = 0;
     int nRefsData = 0;
-    rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+    rc = chunkStoreGetRefsBlob(cs, &cs->refs.refsHash, &refsData, &nRefsData);
     if( rc==SQLITE_OK ){
       rc = csDeserializeRefs(cs, refsData, nRefsData);
       sqlite3_free(refsData);
@@ -1434,6 +1434,7 @@ int chunkStoreClose(ChunkStore *cs){
   chunkStoreFreeWsBranches(cs);
   sqlite3_mutex_free(cs->pLockMutex);
   prollyOverflowCacheFree(cs);
+  chunkStoreRefsSegCacheFree(cs);
   memset(cs, 0, sizeof(*cs));
   return SQLITE_OK;
 }
@@ -1459,7 +1460,7 @@ int chunkStoreReloadRefs(ChunkStore *cs){
 
   if( prollyHashIsEmpty(&cs->refs.refsHash) ) return SQLITE_OK;
 
-  rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+  rc = chunkStoreGetRefsBlob(cs, &cs->refs.refsHash, &refsData, &nRefsData);
   if( rc==SQLITE_OK ){
     rc = csReplaceRefsStateFromBlob(cs, refsData, nRefsData, 0);
   }

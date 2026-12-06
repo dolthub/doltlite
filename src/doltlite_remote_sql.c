@@ -491,7 +491,7 @@ static int remoteSqlUndoInstalledClone(
   if( prollyHashIsEmpty(&pSaved->refsHash) ){
     rc = SQLITE_ERROR;
   }else{
-    rc = chunkStoreGet(cs, &pSaved->refsHash, &pData, &nData);
+    rc = chunkStoreGetRefsBlob(cs, &pSaved->refsHash, &pData, &nData);
     if( rc==SQLITE_OK ){
       rc = chunkStoreInstallRefsBlob(cs, pData, nData);
     }

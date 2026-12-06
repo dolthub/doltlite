@@ -74,6 +74,13 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
   ** below may get a chance to read meaning into them. */
   if( prollyOverflowIsDataChunk(data, nData) ) return CHUNK_OVERFLOW_DATA;
   if( prollyOverflowIsIndexChunk(data, nData) ) return CHUNK_OVERFLOW_INDEX;
+  if( chunkStoreRefsIsSegment(data, nData) ) return CHUNK_REFS_SEGMENT;
+  {
+    const u8 *aChild; int nChild, level;
+    if( chunkStoreRefsIndexChildren(data, nData, &level, &nChild, &aChild) ){
+      return CHUNK_REFS_INDEX;
+    }
+  }
 
   /* DLC/DCV framed blobs lead with 'D' == CATALOG_FORMAT_V3; match them
   ** before catalog parse. Both are leaves (no child hashes). */
@@ -309,6 +316,26 @@ static int enumerateRefsChildren(
   return csDecodeRefsV8(data, nData, 0, xChild, ctx);
 }
 
+static int enumerateRefsIndexChildren(
+  const u8 *data,
+  int nData,
+  DoltliteChildCb xChild,
+  DoltliteChildCb xLeaf,
+  void *ctx
+){
+  const u8 *aChild;
+  int nChild, level, i, rc = SQLITE_OK;
+  if( !chunkStoreRefsIndexChildren(data, nData, &level, &nChild, &aChild) ){
+    return SQLITE_CORRUPT;
+  }
+  for(i=0; rc==SQLITE_OK && i<nChild; i++){
+    ProllyHash h;
+    memcpy(h.data, aChild + i*PROLLY_HASH_SIZE, PROLLY_HASH_SIZE);
+    rc = level>0 ? xChild(ctx, &h) : xLeaf(ctx, &h);
+  }
+  return rc;
+}
+
 int doltliteEnumerateChunkChildren(
   const u8 *data,
   int nData,
@@ -340,9 +367,12 @@ int doltliteEnumerateChunkChildrenEx(
       return enumerateRefsChildren(data, nData, xChild, ctx);
     case CHUNK_OVERFLOW_INDEX:
       return enumerateOverflowIndexChildren(data, nData, xChild, xLeaf, ctx);
+    case CHUNK_REFS_INDEX:
+      return enumerateRefsIndexChildren(data, nData, xChild, xLeaf, ctx);
     case CHUNK_CONFLICTS:
     case CHUNK_CONSTRAINT_VIOLATIONS:
     case CHUNK_OVERFLOW_DATA:
+    case CHUNK_REFS_SEGMENT:
       return SQLITE_OK;
     case CHUNK_UNKNOWN:
     default:

@@ -1038,7 +1038,7 @@ int chunkStoreSerializeRefs(ChunkStore *cs){
 
   rc = csSerializeRefsBlob(cs, &buf, &sz);
   if( rc!=SQLITE_OK ) return rc;
-  rc = chunkStorePut(cs, buf, sz, &refsHash);
+  rc = chunkStorePutRefsBlob(cs, buf, sz, &refsHash);
   sqlite3_free(buf);
   if( rc==SQLITE_OK ) memcpy(&cs->refs.refsHash, &refsHash, sizeof(ProllyHash));
   return rc;
@@ -1061,7 +1061,7 @@ int chunkStoreInstallRefsBlob(ChunkStore *cs, const u8 *data, int nData){
     return rc;
   }
 
-  rc = chunkStorePut(cs, data, nData, &refsHash);
+  rc = chunkStorePutRefsBlob(cs, data, nData, &refsHash);
   if( rc!=SQLITE_OK ){
     csFreeRefsState(&refsView);
     return rc;
