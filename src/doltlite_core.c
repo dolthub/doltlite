@@ -1893,4 +1893,26 @@ int doltlitePrimeSchemaCache(sqlite3 *db){
   return rc;
 }
 
+int doltliteLoadEffectiveStagedHash(sqlite3 *db, ProllyHash *pOut){
+  doltliteGetSessionStaged(db, pOut);
+  if( prollyHashIsEmpty(pOut) ){
+    return doltliteGetHeadCatalogHash(db, pOut);
+  }
+  return SQLITE_OK;
+}
+
+void doltliteCatalogRemoveByNameNoCase(
+  struct TableEntry *a, int *pn, const char *zName
+){
+  int i;
+  if( !a || !pn || !zName ) return;
+  for(i=0; i<*pn; ){
+    if( a[i].zName && sqlite3_stricmp(a[i].zName, zName)==0 ){
+      doltliteCatalogRemoveAt(a, pn, i);
+      continue;
+    }
+    i++;
+  }
+}
+
 #endif
