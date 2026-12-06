@@ -697,11 +697,27 @@ static int clonePruneOtherBranches(ChunkStore *cs, const char *zKeepBranch){
   return rc;
 }
 
-static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
-  sqlite3 *db = sqlite3_context_db_handle(ctx);
-  ChunkStore *cs = 0;
-  DoltliteRemote *pRemote = 0;
+typedef struct CloneCmdOpts CloneCmdOpts;
+struct CloneCmdOpts {
+  const char *zUrl;
+  const char *zRevision;
+  const char *zBranchOpt;
+  const char *zRemoteName;
+  char *zRemoteOwned;
+  int bLazy;
+  int bSingle;
+};
+
+static int cloneParseArgs(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  int argc,
+  sqlite3_value **argv,
+  CloneCmdOpts *pOpts
+){
   DoltliteCmdArgs args;
+  const char *zRemoteOpt = 0;
+  const char *zArgErr = 0;
   DoltliteCmdOption aOption[] = {
     { "lazy", 0, DOLTLITE_CMD_OPTION_FLAG, 0, 0 },
     { "revision", 0, DOLTLITE_CMD_OPTION_VALUE, 0, 0 },
@@ -709,133 +725,295 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     { "remote", 0, DOLTLITE_CMD_OPTION_VALUE, 0, 0 },
     { "single-branch", 0, DOLTLITE_CMD_OPTION_FLAG, 0, 0 }
   };
-  const char *zUrl;
+  int rc;
+
+  memset(pOpts, 0, sizeof(*pOpts));
+  pOpts->zRemoteName = "origin";
+  if( argc<1 ){
+    doltliteVcResultError(ctx, db,
+      "usage: dolt_clone(['--lazy'] ['--revision' rev] ['--branch' name] "
+      "['--remote' name] ['--single-branch'], url)");
+    return SQLITE_ERROR;
+  }
+
+  aOption[0].pSeen = &pOpts->bLazy;
+  aOption[1].pzValue = &pOpts->zRevision;
+  aOption[2].pzValue = &pOpts->zBranchOpt;
+  aOption[3].pzValue = &zRemoteOpt;
+  aOption[4].pSeen = &pOpts->bSingle;
+  rc = doltliteCmdParseArgs(ctx, argc, argv, aOption, ArraySize(aOption),
+                            0, &args);
+  if( rc!=SQLITE_OK ){
+    (void)doltliteVcSealSavepointError(db);
+    return rc;
+  }
+  if( args.nPositional<1 ) zArgErr = "url required";
+  else if( args.nPositional>1 ) zArgErr = "too many arguments";
+  else if( pOpts->zBranchOpt && pOpts->zRevision ){
+    zArgErr = "--branch cannot be combined with --revision";
+  }else if( pOpts->zRevision && !pOpts->bLazy ){
+    zArgErr = "--revision requires --lazy";
+  }
+  if( !zArgErr && pOpts->zBranchOpt && pOpts->bLazy ){
+    pOpts->zRevision = pOpts->zBranchOpt;
+  }
+  if( !zArgErr && zRemoteOpt ){
+    pOpts->zRemoteName = remoteSqlNormalizeName(ctx, zRemoteOpt,
+                                                &pOpts->zRemoteOwned);
+    if( !pOpts->zRemoteName ){
+      doltliteCmdArgsClear(&args);
+      return SQLITE_ERROR;
+    }
+    if( !remoteSqlNameIsValid(pOpts->zRemoteName) ){
+      zArgErr = "remote name invalid";
+    }else if( pOpts->bLazy && strcmp(pOpts->zRemoteName, "origin")!=0 ){
+      zArgErr = "--lazy requires the remote to be named origin";
+    }
+  }
+  if( zArgErr ){
+    sqlite3_free(pOpts->zRemoteOwned);
+    pOpts->zRemoteOwned = 0;
+    doltliteCmdArgsClear(&args);
+    doltliteVcResultError(ctx, db, zArgErr);
+    return SQLITE_ERROR;
+  }
+  pOpts->zUrl = args.azPositional[0];
+  doltliteCmdArgsClear(&args);
+  return SQLITE_OK;
+}
+
+static int cloneOpenAndValidateRemote(
+  sqlite3 *db,
+  ChunkStore *cs,
+  const CloneCmdOpts *pOpts,
+  const char **pzUrl,
+  char **pzUrlOwned,
+  DoltliteRemote **ppRemote,
+  const char **pzErr
+){
+  const char *zUrl = pOpts->zUrl;
+  DoltliteRemote *pRemote = 0;
+  int rc;
+
+  *pzUrl = zUrl;
+  *pzUrlOwned = 0;
+  *ppRemote = 0;
+  *pzErr = 0;
+
+  if( zUrl && strncmp(zUrl, "file://", 7)==0 ){
+    *pzUrlOwned = remoteSqlAbsoluteFileUrl(doltliteRemoteFileVfs(db, cs), zUrl);
+    if( !*pzUrlOwned ){
+      *pzErr = "failed to resolve remote URL";
+      return SQLITE_CANTOPEN;
+    }
+    zUrl = *pzUrlOwned;
+    *pzUrl = zUrl;
+  }
+
+  pRemote = openRemoteByUrl(db, doltliteRemoteFileVfs(db, cs), zUrl, 0);
+  if( !pRemote ){
+    rc = remoteSqlOpenErrorCode(zUrl);
+    *pzErr = rc==SQLITE_CANTOPEN ? "failed to open remote"
+      : "failed to open remote (URL must start with file:// or http://)";
+    return rc;
+  }
+
+  /* Refuse a missing --branch before the clone installs anything. */
+  if( pOpts->zBranchOpt ){
+    char **azNames = 0;
+    int nNames = 0, found = 0;
+    rc = parseRemoteBranchNames(pRemote, &azNames, &nNames);
+    if( rc==SQLITE_OK ){
+      found = fetchSpecNamePresent(azNames, nNames, pOpts->zBranchOpt);
+    }
+    doltliteFreeStringArray(azNames, nNames);
+    if( rc!=SQLITE_OK || !found ){
+      pRemote->xClose(pRemote);
+      if( rc==SQLITE_OK ){
+        rc = SQLITE_ERROR;
+        *pzErr = "branch not found on remote";
+      }
+      return rc;
+    }
+  }
+
+  *ppRemote = pRemote;
+  return SQLITE_OK;
+}
+
+static void cloneFinalizeLazy(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  DoltliteTxnState *pSavedState,
+  const CloneCmdOpts *pOpts,
+  int bEnabledOrigin
+){
+  Btree *pBtree = sqlite3DbNameToBtree(db, 0);
+  char *zPreparedBranch = 0;
+  ProllyHash clonedCatHash;
+  u8 savedDeferredOpen = 0;
+  int bSavedDeferred = 0;
+  int rc = SQLITE_OK;
+
+  memset(&clonedCatHash, 0, sizeof(clonedCatHash));
+  if( !pBtree || !sqlite3BtreeIsDoltliteFormat(pBtree) ){
+    rc = SQLITE_ERROR;
+    goto lazy_fail;
+  }
+  savedDeferredOpen = pBtree->bDeferredOpen;
+  bSavedDeferred = 1;
+  pBtree->bDeferredOpen = 1;
+  if( pOpts->zRevision ){
+    rc = remoteSqlSelectLazyRevision(db, pBtree, cs, pOpts->zRevision);
+  }else{
+    rc = doltliteBtreePrepareBackupBranch(pBtree, cs, &zPreparedBranch, 0);
+  }
+  if( rc==SQLITE_OK && zPreparedBranch ){
+    doltliteBtreeInstallBackupBranch(pBtree, zPreparedBranch);
+    zPreparedBranch = 0;
+  }
+  sqlite3_free(zPreparedBranch);
+  if( rc==SQLITE_OK && pOpts->zBranchOpt ){
+    rc = chunkStoreSetDefaultBranch(cs, pOpts->zBranchOpt);
+    if( rc==SQLITE_OK ){
+      rc = clonePruneOtherBranches(cs, pOpts->zBranchOpt);
+    }
+    if( rc==SQLITE_OK ){
+      rc = doltliteRemotePersistRefs(cs);
+    }
+  }
+  if( rc!=SQLITE_OK ) goto lazy_fail;
+  if( pBtree->bDeferredOpen
+   && (pBtree->inTrans!=TRANS_NONE || pBtree->inTransaction!=TRANS_NONE) ){
+    /* Already inside an active transaction/savepoint: leaving bDeferredOpen=1
+    ** would cause doltliteBtreeHydrateDeferred() to fail with SQLITE_BUSY on
+    ** every subsequent statement (including ROLLBACK). Hydrate the cloned
+    ** branch catalog in memory now and adopt it as the rollback baseline. */
+    ProllyHash lazyCommit;
+    const char *zBr = pBtree->zBranch ? pBtree->zBranch
+                                      : chunkStoreGetDefaultBranch(cs);
+    memset(&lazyCommit, 0, sizeof(lazyCommit));
+    if( zBr ) rc = chunkStoreFindBranch(cs, zBr, &lazyCommit);
+    if( rc==SQLITE_OK && zBr && !prollyHashIsEmpty(&lazyCommit) ){
+      pBtree->bDeferredOpen = 0;
+      rc = remoteSqlResetSessionToCommit(db, zBr, &lazyCommit, 0,
+                                         &clonedCatHash);
+      if( rc==SQLITE_OK && !prollyHashIsEmpty(&clonedCatHash) ){
+        doltliteAdoptRollbackBaseline(db, &clonedCatHash);
+      }
+      if( rc==SQLITE_OK ){
+        chunkStoreAdoptWorkingSetBasis(cs, zBr);
+      }
+    }
+    if( rc!=SQLITE_OK ) goto lazy_fail;
+  }
+  remoteSqlExpireCurrentStatement(db);
+  doltliteTxnStateClear(pSavedState);
+  sqlite3_result_int(ctx, 0);
+  return;
+
+lazy_fail:
+  if( bSavedDeferred ) pBtree->bDeferredOpen = savedDeferredOpen;
+  if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
+  remoteSqlFailAfterCloneCommit(ctx, db, cs, pSavedState, rc,
+                                "failed to initialize lazy clone");
+}
+
+static int clonePrepareEagerBranch(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  DoltliteTxnState *pSavedState,
+  const char *zBranchOpt,
+  const char **pzDefault,
+  ProllyHash *pClonedCatHash
+){
+  const char *zDefault = zBranchOpt ? zBranchOpt
+                                    : chunkStoreGetDefaultBranch(cs);
+  ProllyHash branchCommit;
+  int nBr;
+  const BranchRef *aBr;
+  int rc;
+
+  *pzDefault = 0;
+  refsTableGetBranches(&cs->refs, &nBr, &aBr);
+
+  if( !zDefault && nBr > 0 ){
+    zDefault = aBr[0].zName;
+  }
+
+  if( zDefault ){
+    rc = chunkStoreFindBranch(cs, zDefault, &branchCommit);
+    if( rc!=SQLITE_OK || prollyHashIsEmpty(&branchCommit) ){
+      remoteSqlFailAfterCloneCommit(
+          ctx, db, cs, pSavedState,
+          rc!=SQLITE_OK ? rc : SQLITE_ERROR,
+          zBranchOpt ? "branch not found on remote"
+                     : "default branch missing from cloned refs");
+      return SQLITE_ERROR;
+    }
+    rc = remoteSqlResetSessionToCommit(db, zDefault, &branchCommit, 1,
+                                       pClonedCatHash);
+    if( rc!=SQLITE_OK ){
+      remoteSqlFailAfterCloneCommit(
+          ctx, db, cs, pSavedState, rc,
+          "failed to initialize working tree from default branch");
+      return rc;
+    }
+  }
+  *pzDefault = zDefault;
+  return SQLITE_OK;
+}
+
+static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  ChunkStore *cs = 0;
+  DoltliteRemote *pRemote = 0;
+  CloneCmdOpts opts;
+  const char *zUrl = 0;
   char *zUrlOwned = 0;
-  const char *zRevision = 0;
-  const char *zBranchOpt = 0;
-  const char *zRemoteOpt = 0;
-  const char *zRemoteName = "origin";
-  char *zRemoteOwned = 0;
   const char *zArgErr = 0;
   DoltliteTxnState savedState;
-  ProllyHash clonedCatHash;
-  int bLazy = 0;
   int bEnabledOrigin = 0;
-  int bSingle = 0;
   int dirty = 0;
   int branchMissing = 0;
   int occupied = 0;
   int rc;
 
-  memset(&clonedCatHash, 0, sizeof(clonedCatHash));
   if( remoteSqlCmdPreamble(ctx, "clone", 0, &cs) ) return;
-  if( argc<1 ){
-    doltliteVcResultError(ctx, db,
-      "usage: dolt_clone(['--lazy'] ['--revision' rev] ['--branch' name] "
-      "['--remote' name] ['--single-branch'], url)");
-    return;
-  }
-
-  aOption[0].pSeen = &bLazy;
-  aOption[1].pzValue = &zRevision;
-  aOption[2].pzValue = &zBranchOpt;
-  aOption[3].pzValue = &zRemoteOpt;
-  aOption[4].pSeen = &bSingle;
-  rc = doltliteCmdParseArgs(ctx, argc, argv, aOption, ArraySize(aOption),
-                            0, &args);
-  if( rc!=SQLITE_OK ){
-    (void)doltliteVcSealSavepointError(db);
-    return;
-  }
-  if( args.nPositional<1 ) zArgErr = "url required";
-  else if( args.nPositional>1 ) zArgErr = "too many arguments";
-  else if( zBranchOpt && zRevision ){
-    zArgErr = "--branch cannot be combined with --revision";
-  }else if( zRevision && !bLazy ){
-    zArgErr = "--revision requires --lazy";
-  }
-  if( !zArgErr && zBranchOpt && bLazy ) zRevision = zBranchOpt;
-  if( !zArgErr && zRemoteOpt ){
-    zRemoteName = remoteSqlNormalizeName(ctx, zRemoteOpt, &zRemoteOwned);
-    if( !zRemoteName ){
-      doltliteCmdArgsClear(&args);
-      return;
-    }
-    if( !remoteSqlNameIsValid(zRemoteName) ){
-      zArgErr = "remote name invalid";
-    }else if( bLazy && strcmp(zRemoteName, "origin")!=0 ){
-      zArgErr = "--lazy requires the remote to be named origin";
-    }
-  }
-  if( zArgErr ){
-    sqlite3_free(zRemoteOwned);
-    doltliteCmdArgsClear(&args);
-    doltliteVcResultError(ctx, db, zArgErr);
-    return;
-  }
-  zUrl = args.azPositional[0];
-  doltliteCmdArgsClear(&args);
+  if( cloneParseArgs(ctx, db, argc, argv, &opts)!=SQLITE_OK ) return;
   memset(&savedState, 0, sizeof(savedState));
 
   rc = doltliteHasUncommittedChanges(db, &dirty);
   if( rc!=SQLITE_OK ){
-    sqlite3_free(zRemoteOwned);
+    sqlite3_free(opts.zRemoteOwned);
     sqlite3_result_error_code(ctx, rc);
     return;
   }
   if( dirty || (occupied = doltliteCloneTargetOccupied(cs))!=0 ){
-    sqlite3_free(zRemoteOwned);
+    sqlite3_free(opts.zRemoteOwned);
     doltliteVcResultError(ctx, db, remoteSqlCloneOccupiedMsg(dirty ? 2 : occupied));
     return;
   }
 
   rc = doltliteSaveTxnState(db, &savedState);
   if( rc!=SQLITE_OK ){
-    sqlite3_free(zRemoteOwned);
+    sqlite3_free(opts.zRemoteOwned);
     (void)doltliteVcSealSavepointError(db);
     sqlite3_result_error_code(ctx, rc);
     return;
   }
 
-  if( zUrl && strncmp(zUrl, "file://", 7)==0 ){
-    zUrlOwned = remoteSqlAbsoluteFileUrl(doltliteRemoteFileVfs(db, cs), zUrl);
-    if( !zUrlOwned ){
-      rc = SQLITE_CANTOPEN;
-      zArgErr = "failed to resolve remote URL";
-      goto clone_pre_fail;
-    }
-    zUrl = zUrlOwned;
-  }
-
-  pRemote = openRemoteByUrl(db, doltliteRemoteFileVfs(db, cs), zUrl, 0);
-  if( !pRemote ){
-    rc = remoteSqlOpenErrorCode(zUrl);
-    zArgErr = rc==SQLITE_CANTOPEN ? "failed to open remote"
-      : "failed to open remote (URL must start with file:// or http://)";
-    goto clone_pre_fail;
-  }
-
-  /* Refuse a missing --branch before the clone installs anything. */
-  if( zBranchOpt ){
-    char **azNames = 0;
-    int nNames = 0, found = 0;
-    rc = parseRemoteBranchNames(pRemote, &azNames, &nNames);
-    if( rc==SQLITE_OK ) found = fetchSpecNamePresent(azNames, nNames, zBranchOpt);
-    doltliteFreeStringArray(azNames, nNames);
-    if( rc!=SQLITE_OK || !found ){
-      if( rc==SQLITE_OK ){
-        rc = SQLITE_ERROR;
-        zArgErr = "branch not found on remote";
-      }
-      goto clone_pre_fail;
-    }
-  }
+  rc = cloneOpenAndValidateRemote(db, cs, &opts, &zUrl, &zUrlOwned,
+                                  &pRemote, &zArgErr);
+  if( rc!=SQLITE_OK ) goto clone_pre_fail;
 
   if( !chunkStoreIsEmpty(cs) ){
     chunkStoreClearRefs(cs);
   }
 
-  if( bLazy ){
+  if( opts.bLazy ){
     int wasOriginEnabled = doltliteOriginSourceIsEnabled(cs);
     rc = doltliteOriginSourceEnable(cs, db, 0);
     if( rc!=SQLITE_OK ){
@@ -846,14 +1024,14 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }
   branchMissing = 0;
   occupied = 0;
-  rc = bLazy ? doltliteCloneLazy(cs, pRemote, zUrl, zRevision,
-                                 zRemoteName, bSingle, &occupied)
-             : doltliteClone(cs, pRemote, zUrl, zBranchOpt,
-                             zRemoteName, bSingle,
-                             &branchMissing, &occupied);
+  rc = opts.bLazy ? doltliteCloneLazy(cs, pRemote, zUrl, opts.zRevision,
+                                      opts.zRemoteName, opts.bSingle, &occupied)
+                  : doltliteClone(cs, pRemote, zUrl, opts.zBranchOpt,
+                                  opts.zRemoteName, opts.bSingle,
+                                  &branchMissing, &occupied);
   /* The clone copied the name into the remote row. */
-  sqlite3_free(zRemoteOwned);
-  zRemoteOwned = 0;
+  sqlite3_free(opts.zRemoteOwned);
+  opts.zRemoteOwned = 0;
   if( rc!=SQLITE_OK ){
     const char *zMsg = remoteSqlCloneMsg(pRemote, rc);
     char *zOwned = 0;
@@ -861,8 +1039,8 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
       zMsg = remoteSqlCloneOccupiedMsg(occupied);
       rc = SQLITE_ERROR;
     }else if( branchMissing ){
-      zMsg = zBranchOpt ? "branch not found on remote"
-                        : "default branch missing from cloned refs";
+      zMsg = opts.zBranchOpt ? "branch not found on remote"
+                             : "default branch missing from cloned refs";
       rc = SQLITE_ERROR;
     }
     zOwned = zMsg ? sqlite3_mprintf("%s", zMsg) : 0;
@@ -887,110 +1065,23 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3_free(zUrlOwned);
   zUrlOwned = 0;
 
-  if( bLazy ){
-    Btree *pBtree = sqlite3DbNameToBtree(db, 0);
-    char *zPreparedBranch = 0;
-    u8 savedDeferredOpen = 0;
-    int bSavedDeferred = 0;
-    if( !pBtree || !sqlite3BtreeIsDoltliteFormat(pBtree) ){
-      rc = SQLITE_ERROR;
-      goto lazy_fail;
-    }
-    savedDeferredOpen = pBtree->bDeferredOpen;
-    bSavedDeferred = 1;
-    pBtree->bDeferredOpen = 1;
-    if( zRevision ){
-      rc = remoteSqlSelectLazyRevision(db, pBtree, cs, zRevision);
-    }else{
-      rc = doltliteBtreePrepareBackupBranch(
-          pBtree, cs, &zPreparedBranch, 0);
-    }
-    if( rc==SQLITE_OK && zPreparedBranch ){
-      doltliteBtreeInstallBackupBranch(pBtree, zPreparedBranch);
-      zPreparedBranch = 0;
-    }
-    sqlite3_free(zPreparedBranch);
-    if( rc==SQLITE_OK && zBranchOpt ){
-      rc = chunkStoreSetDefaultBranch(cs, zBranchOpt);
-      if( rc==SQLITE_OK ){
-        rc = clonePruneOtherBranches(cs, zBranchOpt);
-      }
-      if( rc==SQLITE_OK ){
-        rc = doltliteRemotePersistRefs(cs);
-      }
-    }
-    if( rc!=SQLITE_OK ) goto lazy_fail;
-    if( pBtree->bDeferredOpen
-     && (pBtree->inTrans!=TRANS_NONE || pBtree->inTransaction!=TRANS_NONE) ){
-      /* Already inside an active transaction/savepoint: leaving bDeferredOpen=1
-      ** would cause doltliteBtreeHydrateDeferred() to fail with SQLITE_BUSY on
-      ** every subsequent statement (including ROLLBACK). Hydrate the cloned
-      ** branch catalog in memory now and adopt it as the rollback baseline. */
-      ProllyHash lazyCommit;
-      const char *zBr = pBtree->zBranch ? pBtree->zBranch
-                                        : chunkStoreGetDefaultBranch(cs);
-      memset(&lazyCommit, 0, sizeof(lazyCommit));
-      if( zBr ) rc = chunkStoreFindBranch(cs, zBr, &lazyCommit);
-      if( rc==SQLITE_OK && zBr && !prollyHashIsEmpty(&lazyCommit) ){
-        pBtree->bDeferredOpen = 0;
-        rc = remoteSqlResetSessionToCommit(db, zBr, &lazyCommit, 0,
-                                           &clonedCatHash);
-        if( rc==SQLITE_OK && !prollyHashIsEmpty(&clonedCatHash) ){
-          doltliteAdoptRollbackBaseline(db, &clonedCatHash);
-        }
-        if( rc==SQLITE_OK ){
-          chunkStoreAdoptWorkingSetBasis(cs, zBr);
-        }
-      }
-      if( rc!=SQLITE_OK ) goto lazy_fail;
-    }
-    remoteSqlExpireCurrentStatement(db);
-    doltliteTxnStateClear(&savedState);
-    sqlite3_result_int(ctx, 0);
-    return;
-
-  lazy_fail:
-    if( bSavedDeferred ) pBtree->bDeferredOpen = savedDeferredOpen;
-    if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
-    remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
-                                  "failed to initialize lazy clone");
+  if( opts.bLazy ){
+    cloneFinalizeLazy(ctx, db, cs, &savedState, &opts, bEnabledOrigin);
     return;
   }
-
   {
-    const char *zDefault = zBranchOpt ? zBranchOpt
-                                      : chunkStoreGetDefaultBranch(cs);
-    ProllyHash branchCommit;
-    int nBr;
-    const BranchRef *aBr;
-    refsTableGetBranches(&cs->refs, &nBr, &aBr);
-
-    if( !zDefault && nBr > 0 ){
-      zDefault = aBr[0].zName;
+    const char *zDefault = 0;
+    ProllyHash clonedCatHash;
+    memset(&clonedCatHash, 0, sizeof(clonedCatHash));
+    if( clonePrepareEagerBranch(ctx, db, cs, &savedState, opts.zBranchOpt,
+                                &zDefault, &clonedCatHash)!=SQLITE_OK ){
+      return;
     }
-
     if( zDefault ){
-      rc = chunkStoreFindBranch(cs, zDefault, &branchCommit);
-      if( rc!=SQLITE_OK || prollyHashIsEmpty(&branchCommit) ){
-        remoteSqlFailAfterCloneCommit(
-            ctx, db, cs, &savedState,
-            rc!=SQLITE_OK ? rc : SQLITE_ERROR,
-            zBranchOpt ? "branch not found on remote"
-                       : "default branch missing from cloned refs");
-        return;
-      }
-      rc = remoteSqlResetSessionToCommit(db, zDefault, &branchCommit, 1,
-                                         &clonedCatHash);
-      if( rc!=SQLITE_OK ){
-        remoteSqlFailAfterCloneCommit(
-            ctx, db, cs, &savedState, rc,
-            "failed to initialize working tree from default branch");
-        return;
-      }
       rc = chunkStoreSetDefaultBranch(cs, zDefault);
       /* --branch makes only that branch local, as in Dolt. */
-      if( rc==SQLITE_OK && zBranchOpt ){
-        rc = clonePruneOtherBranches(cs, zBranchOpt);
+      if( rc==SQLITE_OK && opts.zBranchOpt ){
+        rc = clonePruneOtherBranches(cs, opts.zBranchOpt);
       }
       if( rc!=SQLITE_OK ){
         remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
@@ -998,24 +1089,23 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
         return;
       }
     }
+    rc = doltliteRemotePersistRefs(cs);
+    if( rc!=SQLITE_OK ){
+      remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc, 0);
+      return;
+    }
+    if( !prollyHashIsEmpty(&clonedCatHash) ){
+      doltliteAdoptRollbackBaseline(db, &clonedCatHash);
+    }
+    remoteSqlExpireCurrentStatement(db);
+    doltliteTxnStateClear(&savedState);
+    sqlite3_result_int(ctx, 0);
   }
-
-  rc = doltliteRemotePersistRefs(cs);
-  if( rc!=SQLITE_OK ){
-    remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc, 0);
-    return;
-  }
-  if( !prollyHashIsEmpty(&clonedCatHash) ){
-    doltliteAdoptRollbackBaseline(db, &clonedCatHash);
-  }
-  remoteSqlExpireCurrentStatement(db);
-  doltliteTxnStateClear(&savedState);
-  sqlite3_result_int(ctx, 0);
   return;
 
 clone_pre_fail:
   if( pRemote ) pRemote->xClose(pRemote);
-  sqlite3_free(zRemoteOwned);
+  sqlite3_free(opts.zRemoteOwned);
   sqlite3_free(zUrlOwned);
   remoteSqlRestoreAndReport(ctx, db, &savedState, rc, zArgErr);
 }

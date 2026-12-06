@@ -483,30 +483,205 @@ int doltliteApplyPostMergeCatalogActions(
   return rc;
 }
 
+static int applyMergeAndActivateCatalog(
+  sqlite3 *db,
+  ChunkStore *cs,
+  const DoltliteApplyMergeOpts *pOpts,
+  DoltliteTxnState *pSavedState,
+  const ProllyHash *pCleanWorkingSet,
+  ProllyHash *pLiveMergedCatHash,
+  int *pbStateHandled
+){
+  ProllyHash mergedCatHash;
+  char *zMergeErr = 0;
+  char **azReindex = 0;
+  char **azRebuild = 0;
+  SchemaMergeAction *aSchemaActions = 0;
+  int nReindex = 0;
+  int nRebuild = 0;
+  int nSchemaActions = 0;
+  int rc;
+
+  *pbStateHandled = 0;
+  rc = doltliteMergeCatalogs(db, pOpts->ancCatHash, pOpts->ourCatHash,
+                             pOpts->theirCatHash, &mergedCatHash,
+                             pOpts->pnConflicts, &zMergeErr,
+                             &aSchemaActions, &nSchemaActions,
+                             pOpts->bPreferOurMaster, 0,
+                             &azReindex, &nReindex,
+                             &azRebuild, &nRebuild);
+  if( rc!=SQLITE_OK ){
+    if( pOpts->pzApplyErr && zMergeErr ){
+      *pOpts->pzApplyErr = zMergeErr;
+      zMergeErr = 0;
+    }
+    sqlite3_free(zMergeErr);
+    doltliteTxnStateClear(pSavedState);
+    doltliteFreeStringArray(azReindex, nReindex);
+    doltliteFreeStringArray(azRebuild, nRebuild);
+    freeSchemaMergeActions(aSchemaActions, nSchemaActions);
+    *pbStateHandled = 1;
+    return rc;
+  }
+  sqlite3_free(zMergeErr);
+
+  rc = doltliteRefreshAndConfirmHead(db, cs, pOpts->ourHead);
+  if( rc==SQLITE_OK ){
+    rc = doltliteConfirmWorkingSet(db, cs, pCleanWorkingSet);
+    if( rc!=SQLITE_OK ) chunkStoreUnlock(cs);
+  }
+  if( rc!=SQLITE_OK ){
+    doltliteFreeStringArray(azReindex, nReindex);
+    doltliteFreeStringArray(azRebuild, nRebuild);
+    freeSchemaMergeActions(aSchemaActions, nSchemaActions);
+    *pbStateHandled = 1;
+    return doltliteRestoreTxnStateOnFailure(db, pSavedState, rc);
+  }
+
+  rc = doltliteSwitchCatalog(db, &mergedCatHash);
+  if( rc==SQLITE_OK && *pOpts->pnConflicts>0 && pOpts->pTheirCommit ){
+    rc = doltliteSetSessionConflictsSourceCommit(db, pOpts->pTheirCommit);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltlitePrimeSchemaCache(db);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteApplyPostMergeCatalogActions(db, pOpts->ancCatHash,
+        pOpts->theirCatHash, &mergedCatHash, aSchemaActions, nSchemaActions,
+        azReindex, nReindex, azRebuild, nRebuild,
+        DOLTLITE_POST_MERGE_WRAP_TXN
+            | DOLTLITE_POST_MERGE_REINDEX_BEFORE_SCHEMA,
+        pOpts->pzApplyErr);
+  }
+  doltliteFreeStringArray(azReindex, nReindex);
+  doltliteFreeStringArray(azRebuild, nRebuild);
+  freeSchemaMergeActions(aSchemaActions, nSchemaActions);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3VtabSync(db, pOpts->context->pVdbe);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteFlushCatalogToHash(db, pLiveMergedCatHash);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteSwitchCatalog(db, pLiveMergedCatHash);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteUpdateBranchWorkingState(db,
+        doltliteGetSessionBranch(db), pLiveMergedCatHash, NULL);
+  }
+  chunkStoreUnlock(cs);
+  return rc;
+}
+
+/* Un-apply the uncommitted delta from liveMergedCatHash when the commit/stage
+** must be based on pCommitOurCatHash. Three-way with the pre-op working
+** catalog as base. Overlap gate keeps the table sets disjoint. */
+static int applyComputeCommitCatalog(
+  sqlite3 *db,
+  const ProllyHash *ourCatHash,
+  const ProllyHash *pCommitOurCatHash,
+  const ProllyHash *pLiveMergedCatHash,
+  ProllyHash *pCommitCatHash,
+  int *pCommitSplit
+){
+  *pCommitCatHash = *pLiveMergedCatHash;
+  *pCommitSplit = 0;
+  if( pCommitOurCatHash
+   && prollyHashCompare(pCommitOurCatHash, ourCatHash)!=0 ){
+    char **azReindexC = 0;
+    int nReindexC = 0;
+    int nCommitConflicts = 0;
+    char *zCErr = 0;
+    int rc = doltliteMergeCatalogs(db, ourCatHash, pLiveMergedCatHash,
+                                   pCommitOurCatHash, pCommitCatHash,
+                                   &nCommitConflicts, &zCErr, 0, 0, 0, 0,
+                                   &azReindexC, &nReindexC, 0, 0);
+    sqlite3_free(zCErr);
+    doltliteFreeStringArray(azReindexC, nReindexC);
+    if( rc==SQLITE_OK && (nCommitConflicts>0 || nReindexC>0) ){
+      rc = SQLITE_CONSTRAINT;
+    }
+    if( rc!=SQLITE_OK ) return rc;
+    *pCommitSplit = 1;
+  }
+  return SQLITE_OK;
+}
+
+static int applyStageAndCheckViolations(
+  sqlite3 *db,
+  const DoltliteApplyMergeOpts *pOpts,
+  DoltliteTxnState *pSavedState,
+  const ProllyHash *pCommitCatHash,
+  const char *zOpLabel,
+  int *pbFinished
+){
+  const ProllyHash *pStageBase =
+      !prollyHashIsEmpty(&pSavedState->sessionStaged)
+        ? &pSavedState->sessionStaged
+        : (pOpts->pCommitOurCatHash ? pOpts->pCommitOurCatHash
+                                    : pOpts->ourCatHash);
+  int nViolations = 0;
+  char *zDetectErrMsg = 0;
+  int rc;
+
+  *pbFinished = 0;
+  if( *pOpts->pnConflicts>0 ){
+    rc = applyStageCleanTables(db, pStageBase, pCommitCatHash, 0);
+  }else{
+    rc = doltliteSetSessionStaged(db, pCommitCatHash);
+  }
+  if( rc!=SQLITE_OK ) return rc;
+
+  rc = doltliteDetectConstraintViolationsInTxn(
+      db, pOpts->ancCatHash, &nViolations, &zDetectErrMsg);
+  if( rc!=SQLITE_OK ){
+    if( zDetectErrMsg ){
+      sqlite3_result_error(pOpts->context, zDetectErrMsg, -1);
+      if( pOpts->pzApplyErr && *pOpts->pzApplyErr==0 ){
+        *pOpts->pzApplyErr = zDetectErrMsg;
+      }else{
+        sqlite3_free(zDetectErrMsg);
+      }
+    }
+    return rc;
+  }
+  sqlite3_free(zDetectErrMsg);
+
+  if( nViolations > 0 ){
+    rc = applyStageCleanTables(db, pStageBase, pCommitCatHash, 1);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = applySaveReplayMetadata(db, pSavedState, pOpts->bPreferOurMaster,
+                                 pOpts->zMessage, pOpts->zAuthorName,
+                                 pOpts->zAuthorEmail);
+    if( rc!=SQLITE_OK ) return rc;
+    if( pOpts->pnViolations ){
+      *pOpts->pnViolations = nViolations;
+    }
+    *pbFinished = 1;
+    if( *pOpts->pnConflicts > 0 ){
+      return doltliteCmdFinishWithConflictsAndConstraintViolations(
+          db, pOpts->context, pSavedState, *pOpts->pnConflicts,
+          zOpLabel, 1, 0);
+    }
+    return doltliteCmdFinishWithConstraintViolations(
+        db, pOpts->context, pSavedState, zOpLabel, 1,
+        "Merge aborted: would have introduced constraint violations. "
+        "The merge and the would-be violations have been rolled back "
+        "with the enclosing savepoint, so dolt_constraint_violations "
+        "is empty. Re-run the merge in autocommit mode (outside a "
+        "transaction) to inspect the violations in "
+        "dolt_constraint_violations.");
+  }
+  return SQLITE_OK;
+}
+
 static int applyMergedCatalogAndCommitInTxn(
   sqlite3 *db,
   const DoltliteApplyMergeOpts *pOpts,
   int bSealTxn
 ){
-  sqlite3_context *context = pOpts->context;
-  const ProllyHash *ancCatHash = pOpts->ancCatHash;
-  const ProllyHash *ourCatHash = pOpts->ourCatHash;
-  const ProllyHash *theirCatHash = pOpts->theirCatHash;
-  const ProllyHash *ourHead = pOpts->ourHead;
-  const ProllyHash *pCommitOurCatHash = pOpts->pCommitOurCatHash;
-  const char *zMessage = pOpts->zMessage;
-  const char *zAuthorName = pOpts->zAuthorName;
-  const char *zAuthorEmail = pOpts->zAuthorEmail;
-  const ProllyHash *pTheirCommit = pOpts->pTheirCommit;
-  int bPreferOurMaster = pOpts->bPreferOurMaster;
-  int bRejectUnchanged = pOpts->bRejectUnchanged;
-  int *pnConflicts = pOpts->pnConflicts;
-  int *pnViolations = pOpts->pnViolations;
-  char **pzApplyErr = pOpts->pzApplyErr;
-  char *hexBuf = pOpts->hexBuf;
   ChunkStore *cs;
   DoltliteTxnState savedState;
-  ProllyHash mergedCatHash;
   ProllyHash liveMergedCatHash;
   ProllyHash commitCatHash;
   int commitSplit = 0;
@@ -514,21 +689,22 @@ static int applyMergedCatalogAndCommitInTxn(
   ProllyHash cleanWorkingSet;
   const ProllyHash *pCleanWorkingSet = 0;
   ProllyHash wsBasis;
-  char *zMergeErr = 0;
-  int graphLocked = 0;
   const char *zOpLabel;
   const char *zBranch;
+  int bStateHandled = 0;
+  int bFinished = 0;
   int rc;
 
-  assert( db!=0 && context!=0 );
-  assert( ancCatHash!=0 && ourCatHash!=0 && theirCatHash!=0 );
-  assert( ourHead!=0 && zMessage!=0 && pnConflicts!=0 );
-  if( pzApplyErr ) *pzApplyErr = 0;
+  assert( db!=0 && pOpts->context!=0 );
+  assert( pOpts->ancCatHash!=0 && pOpts->ourCatHash!=0
+       && pOpts->theirCatHash!=0 );
+  assert( pOpts->ourHead!=0 && pOpts->zMessage!=0 && pOpts->pnConflicts!=0 );
+  if( pOpts->pzApplyErr ) *pOpts->pzApplyErr = 0;
   cs = doltliteGetChunkStore(db);
   memset(&savedState, 0, sizeof(savedState));
   memset(&commitHash, 0, sizeof(commitHash));
-  if( hexBuf ) hexBuf[0] = '\0';
-  zOpLabel = bPreferOurMaster ? "Revert" : "Cherry-pick";
+  if( pOpts->hexBuf ) pOpts->hexBuf[0] = '\0';
+  zOpLabel = pOpts->bPreferOurMaster ? "Revert" : "Cherry-pick";
   zBranch = doltliteGetSessionBranch(db);
   if( !doltliteGetSessionRebaseFlags(db) ){
     doltliteGetSessionWorkingSetBasis(db, &cleanWorkingSet);
@@ -540,211 +716,65 @@ static int applyMergedCatalogAndCommitInTxn(
   rc = doltliteEnsureWriteTxnAndSavepoints(db);
   if( rc!=SQLITE_OK ){
     return applyRestoreOriginalBranch(
-        db, zBranch, ourHead, ourCatHash, &wsBasis, rc);
+        db, zBranch, pOpts->ourHead, pOpts->ourCatHash, &wsBasis, rc);
   }
 
   rc = doltliteSaveTxnState(db, &savedState);
   if( rc!=SQLITE_OK ){
     return applyRestoreOriginalBranch(
-        db, zBranch, ourHead, ourCatHash, &wsBasis, rc);
+        db, zBranch, pOpts->ourHead, pOpts->ourCatHash, &wsBasis, rc);
   }
 
-  {
-    char **azReindex = 0;
-    char **azRebuild = 0;
-    SchemaMergeAction *aSchemaActions = 0;
-    int nReindex = 0;
-    int nRebuild = 0;
-    int nSchemaActions = 0;
-    rc = doltliteMergeCatalogs(db, ancCatHash, ourCatHash, theirCatHash,
-                                &mergedCatHash, pnConflicts, &zMergeErr,
-                                &aSchemaActions, &nSchemaActions,
-                                bPreferOurMaster, 0,
-                                &azReindex, &nReindex,
-                                &azRebuild, &nRebuild);
-    if( rc!=SQLITE_OK ){
-      if( pzApplyErr && zMergeErr ){
-        *pzApplyErr = zMergeErr;
-        zMergeErr = 0;
-      }
-      sqlite3_free(zMergeErr);
-      doltliteTxnStateClear(&savedState);
-      doltliteFreeStringArray(azReindex, nReindex);
-      doltliteFreeStringArray(azRebuild, nRebuild);
-      freeSchemaMergeActions(aSchemaActions, nSchemaActions);
-      return rc;
-    }
-    sqlite3_free(zMergeErr);
-
-    rc = doltliteRefreshAndConfirmHead(db, cs, ourHead);
-    if( rc==SQLITE_OK ){
-      rc = doltliteConfirmWorkingSet(db, cs, pCleanWorkingSet);
-      if( rc!=SQLITE_OK ) chunkStoreUnlock(cs);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteFreeStringArray(azReindex, nReindex);
-      doltliteFreeStringArray(azRebuild, nRebuild);
-      freeSchemaMergeActions(aSchemaActions, nSchemaActions);
-      return doltliteRestoreTxnStateOnFailure(db, &savedState, rc);
-    }
-    graphLocked = 1;
-
-    rc = doltliteSwitchCatalog(db, &mergedCatHash);
-    if( rc==SQLITE_OK && *pnConflicts>0 && pTheirCommit ){
-      rc = doltliteSetSessionConflictsSourceCommit(db, pTheirCommit);
-    }
-    if( rc==SQLITE_OK ){
-      rc = doltlitePrimeSchemaCache(db);
-    }
-    if( rc==SQLITE_OK ){
-      rc = doltliteApplyPostMergeCatalogActions(db, ancCatHash, theirCatHash,
-          &mergedCatHash, aSchemaActions, nSchemaActions,
-          azReindex, nReindex, azRebuild, nRebuild,
-          DOLTLITE_POST_MERGE_WRAP_TXN
-              | DOLTLITE_POST_MERGE_REINDEX_BEFORE_SCHEMA,
-          pzApplyErr);
-    }
-    doltliteFreeStringArray(azReindex, nReindex);
-    doltliteFreeStringArray(azRebuild, nRebuild);
-    freeSchemaMergeActions(aSchemaActions, nSchemaActions);
-    if( rc!=SQLITE_OK ) goto apply_rollback;
+  rc = applyMergeAndActivateCatalog(db, cs, pOpts, &savedState,
+      pCleanWorkingSet, &liveMergedCatHash, &bStateHandled);
+  if( rc!=SQLITE_OK ){
+    if( bStateHandled ) return rc;
+    goto apply_rollback;
   }
 
-  rc = sqlite3VtabSync(db, context->pVdbe);
-  if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &liveMergedCatHash);
-  if( rc==SQLITE_OK ){
-    rc = doltliteSwitchCatalog(db, &liveMergedCatHash);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteUpdateBranchWorkingState(db,
-        doltliteGetSessionBranch(db), &liveMergedCatHash, NULL);
-  }
+  rc = applyComputeCommitCatalog(db, pOpts->ourCatHash,
+      pOpts->pCommitOurCatHash, &liveMergedCatHash,
+      &commitCatHash, &commitSplit);
   if( rc!=SQLITE_OK ) goto apply_rollback;
 
-  if( graphLocked ){
-    chunkStoreUnlock(cs);
-    graphLocked = 0;
-  }
+  rc = applyStageAndCheckViolations(db, pOpts, &savedState, &commitCatHash,
+      zOpLabel, &bFinished);
+  if( bFinished ) return rc;
+  if( rc!=SQLITE_OK ) goto apply_rollback;
 
-  /* Un-apply the uncommitted delta from liveMergedCatHash when the commit/stage
-  ** must be based on pCommitOurCatHash. Three-way with the pre-op working
-  ** catalog as base. Overlap gate keeps the table sets disjoint. */
-  commitCatHash = liveMergedCatHash;
-  if( pCommitOurCatHash
-   && prollyHashCompare(pCommitOurCatHash, ourCatHash)!=0 ){
-    char **azReindexC = 0;
-    int nReindexC = 0;
-    int nCommitConflicts = 0;
-    char *zCErr = 0;
-    rc = doltliteMergeCatalogs(db, ourCatHash, &liveMergedCatHash,
-                               pCommitOurCatHash, &commitCatHash,
-                               &nCommitConflicts, &zCErr, 0, 0, 0, 0,
-                               &azReindexC, &nReindexC, 0, 0);
-    sqlite3_free(zCErr);
-    doltliteFreeStringArray(azReindexC, nReindexC);
-    if( rc==SQLITE_OK && (nCommitConflicts>0 || nReindexC>0) ){
-      rc = SQLITE_CONSTRAINT;
-    }
+  if( *pOpts->pnConflicts > 0 ){
+    rc = applySaveReplayMetadata(db, &savedState, pOpts->bPreferOurMaster,
+                                 pOpts->zMessage, pOpts->zAuthorName,
+                                 pOpts->zAuthorEmail);
     if( rc!=SQLITE_OK ) goto apply_rollback;
-    commitSplit = 1;
-  }
-
-  {
-    const ProllyHash *pStageBase =
-        !prollyHashIsEmpty(&savedState.sessionStaged)
-          ? &savedState.sessionStaged
-          : (pCommitOurCatHash ? pCommitOurCatHash : ourCatHash);
-    int nViolations = 0;
-    char *zDetectErrMsg = 0;
-
-    if( *pnConflicts>0 ){
-      rc = applyStageCleanTables(db, pStageBase, &commitCatHash, 0);
-    }else{
-      rc = doltliteSetSessionStaged(db, &commitCatHash);
-    }
-    if( rc!=SQLITE_OK ) goto apply_rollback;
-
-    rc = doltliteDetectConstraintViolationsInTxn(
-        db, ancCatHash, &nViolations, &zDetectErrMsg);
-    if( rc!=SQLITE_OK ){
-      if( zDetectErrMsg ){
-        sqlite3_result_error(context, zDetectErrMsg, -1);
-        if( pzApplyErr && *pzApplyErr==0 ){
-          *pzApplyErr = zDetectErrMsg;
-        }else{
-          sqlite3_free(zDetectErrMsg);
-        }
-      }
-      goto apply_rollback;
-    }
-    sqlite3_free(zDetectErrMsg);
-
-    if( nViolations > 0 ){
-      rc = applyStageCleanTables(db, pStageBase, &commitCatHash, 1);
-      if( rc!=SQLITE_OK ) goto apply_rollback;
-      rc = applySaveReplayMetadata(db, &savedState, bPreferOurMaster,
-                                   zMessage, zAuthorName, zAuthorEmail);
-      if( rc!=SQLITE_OK ) goto apply_rollback;
-      if( pnViolations ){
-        *pnViolations = nViolations;
-      }
-      if( *pnConflicts > 0 ){
-        return doltliteCmdFinishWithConflictsAndConstraintViolations(
-            db, context, &savedState, *pnConflicts, zOpLabel, 1, 0);
-      }
-      return doltliteCmdFinishWithConstraintViolations(
-          db, context, &savedState, zOpLabel, 1,
-          "Merge aborted: would have introduced constraint violations. "
-          "The merge and the would-be violations have been rolled back "
-          "with the enclosing savepoint, so dolt_constraint_violations "
-          "is empty. Re-run the merge in autocommit mode (outside a "
-          "transaction) to inspect the violations in "
-          "dolt_constraint_violations.");
-    }
-  }
-
-  if( *pnConflicts > 0 ){
-    rc = applySaveReplayMetadata(db, &savedState, bPreferOurMaster,
-                                 zMessage, zAuthorName, zAuthorEmail);
-    if( rc!=SQLITE_OK ) goto apply_rollback;
-    if( graphLocked ){
-      chunkStoreUnlock(cs);
-      graphLocked = 0;
-    }
     return doltliteCmdFinishWithConflicts(
-        db, context, &savedState, *pnConflicts, zOpLabel, 1);
+        db, pOpts->context, &savedState, *pOpts->pnConflicts, zOpLabel, 1);
   }
 
   /* Inverse already in HEAD: do not write an empty Revert commit. Restore
   ** the pre-op working set and tell the caller. */
-  if( bRejectUnchanged && *pnConflicts==0 ){
-    const ProllyHash *pHeadCat = pCommitOurCatHash
-        ? pCommitOurCatHash : ourCatHash;
+  if( pOpts->bRejectUnchanged && *pOpts->pnConflicts==0 ){
+    const ProllyHash *pHeadCat = pOpts->pCommitOurCatHash
+        ? pOpts->pCommitOurCatHash : pOpts->ourCatHash;
     if( prollyHashCompare(&commitCatHash, pHeadCat)==0 ){
-      if( graphLocked ){
-        chunkStoreUnlock(cs);
-        graphLocked = 0;
-      }
-      return cherryPickRestoreAndPersist(db, &savedState, &commitHash, SQLITE_DONE);
+      return cherryPickRestoreAndPersist(db, &savedState, &commitHash,
+                                         SQLITE_DONE);
     }
   }
 
-  rc = doltliteCreateAndStoreCommit(db, ourHead, &commitCatHash,
-      zMessage, zAuthorName, zAuthorEmail, NULL, 0, &commitHash);
+  rc = doltliteCreateAndStoreCommit(db, pOpts->ourHead, &commitCatHash,
+      pOpts->zMessage, pOpts->zAuthorName, pOpts->zAuthorEmail, NULL, 0,
+      &commitHash);
   if( rc!=SQLITE_OK ) goto apply_rollback;
 
   rc = doltliteCompareAndAdvanceBranch(
-      db, ourHead, pCleanWorkingSet, &commitHash, &commitCatHash,
+      db, pOpts->ourHead, pCleanWorkingSet, &commitHash, &commitCatHash,
       commitSplit ? &liveMergedCatHash : 0);
   if( rc!=SQLITE_OK ) goto apply_rollback;
   if( bSealTxn ){
     doltliteAdoptRollbackBaseline(db, &liveMergedCatHash);
   }
 
-  if( graphLocked ){
-    chunkStoreUnlock(cs);
-    graphLocked = 0;
-  }
   if( bSealTxn ){
     rc = doltliteVcSealEnclosingTxn(db);
     if( rc!=SQLITE_OK ){
@@ -753,13 +783,10 @@ static int applyMergedCatalogAndCommitInTxn(
     }
   }
   doltliteTxnStateClear(&savedState);
-  doltliteHashToHex(&commitHash, hexBuf);
+  doltliteHashToHex(&commitHash, pOpts->hexBuf);
   return SQLITE_OK;
 
 apply_rollback:
-  if( graphLocked ){
-    chunkStoreUnlock(cs);
-  }
   return cherryPickRestoreAndPersist(db, &savedState, &commitHash, rc);
 }
 

@@ -1278,6 +1278,153 @@ done:
   sqlite3_free(zOrigBranch);
 }
 
+static int rebasePrepareContinueEditAndClaim(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const char *zWorking,
+  const RebasePlanRow *aPlan,
+  int nPlan,
+  int wasEdit,
+  ProllyHash *pPreReplayHead,
+  ProllyHash *pPreReplayCat,
+  int *pbPlanDropped,
+  int *pbErrReported
+){
+  int bEditPlanDropped = 0;
+  int dirty = 0;
+  int rc;
+
+  *pbPlanDropped = 0;
+  *pbErrReported = 0;
+  if( wasEdit ){
+    int bEditErrReported = 0;
+    /* Drop the plan before the commit so the new commit does not contain
+    ** dolt_rebase. Replay still has aPlan. Put the plan back on failure. */
+    rc = rebaseDropPlan(db);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      *pbErrReported = 1;
+      return rc;
+    }
+    bEditPlanDropped = 1;
+    rc = rebaseCommitEditedStaged(db, context, &bEditErrReported);
+    if( rc!=SQLITE_OK ){
+      (void)rebaseWritePlanRows(db, aPlan, nPlan);
+      if( !bEditErrReported ){
+        sqlite3_result_error_code(context, rc);
+      }
+      *pbErrReported = 1;
+      return rc;
+    }
+  }
+
+  rc = rebaseHasUncommittedChanges(db, &dirty);
+  if( rc!=SQLITE_OK ){
+    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
+    sqlite3_result_error_code(context, rc);
+    *pbErrReported = 1;
+    return rc;
+  }
+  if( dirty ){
+    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
+    sqlite3_result_error(context,
+      "cannot start a rebase with uncommitted changes", -1);
+    *pbErrReported = 1;
+    return SQLITE_ERROR;
+  }
+
+  /* Claim before replay so a concurrent --abort loses with "no rebase
+  ** in progress" rather than both failing mid-recovery. */
+  rc = rebaseClaimActiveEnd(db, zWorking);
+  if( rc==SQLITE_DONE ){
+    sqlite3_result_error(context, "no rebase in progress", -1);
+    *pbErrReported = 1;
+    return rc;
+  }
+  if( rc!=SQLITE_OK ){
+    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
+    return rc;
+  }
+  *pbPlanDropped = 1;
+
+  /* Peer may still read main.dolt_rebase; a transient lock on DROP must
+  ** not abort a claimed rebase. rebaseCleanupAfterClaim drops it this way. */
+  rc = rebaseDropPlan(db);
+  if( rc!=SQLITE_OK ) return rc;
+
+  /* Seal savepoints and enclosing BEGIN: replay constraint detection needs
+  ** claim/plan-drop committed. Releasing savepoints alone leaves BEGIN open. */
+  rc = doltliteVcSealActiveSavepoints(db);
+  if( rc==SQLITE_OK ) rc = doltliteVcSealBranchStyleTxn(db);
+  if( rc==SQLITE_OK ) rc = doltliteEnsureWriteTxnAndSavepoints(db);
+  if( rc==SQLITE_OK ) rc = rebaseRefreshWorkingRefs(db);
+  if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, pPreReplayCat);
+  if( rc!=SQLITE_OK ) return rc;
+  doltliteGetSessionHead(db, pPreReplayHead);
+  return SQLITE_OK;
+}
+
+static int rebaseFinishInteractiveContinue(
+  sqlite3 *db,
+  const char *zOrigBranch,
+  const char *zReturnBranch,
+  char *zWorking,
+  const ProllyHash *pCurCat
+){
+  int rc;
+  /* Claim already cleared durable isRebasing; finish checkout, working-branch
+  ** delete, and return-branch restore. The working branch keeps the claim's
+  ** fields until it is deleted, so a crash before then is still abortable. */
+  rc = doltlitePersistWorkingSet(db);
+  if( rc==SQLITE_OK && sqlite3FaultSim(965) ) rc = SQLITE_IOERR;
+  if( rc!=SQLITE_OK ) return rc;
+
+  /* pCurCat is the flushed catalog just persisted; do not re-serialize the
+  ** discarded branch while schema is transitional. */
+  rc = doltliteCheckoutBranchForRebaseWithOldCatalog(db, zOrigBranch, pCurCat);
+  if( rc==SQLITE_OK ){
+    rc = doltliteMutateRefs(db, rebaseDeleteWorkingBranchRefs, zWorking);
+  }
+  if( rc==SQLITE_OK ){
+    rc = rebaseRestoreReturnBranchWorkingState(db, zReturnBranch);
+  }
+  if( rc==SQLITE_OK ) rc = doltlitePersistWorkingSet(db);
+  if( rc==SQLITE_OK ) rc = doltliteVcSealBranchStyleTxn(db);
+  return rc;
+}
+
+static void rebaseHandleContinueAbortError(
+  sqlite3_context *context,
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zOrigBranch,
+  const char *zReturnBranch,
+  const char *zWorking,
+  const char *zReplayErr,
+  int bPlanDropped,
+  int rc
+){
+  int recoveryRc;
+  if( !bPlanDropped ){
+    int rebaseActive = 1;
+    int stateRc = zWorking ?
+        rebaseReadActive(db, zWorking, &rebaseActive) : SQLITE_MISUSE;
+    if( (stateRc==SQLITE_OK && !rebaseActive) || rc==SQLITE_NOTFOUND ){
+      sqlite3_result_error(context, "no rebase in progress", -1);
+    }else{
+      doltliteVcResultErrorCode(context, db, "rebase failed", rc);
+    }
+    return;
+  }
+  recoveryRc = rebaseCleanupAfterClaim(
+      db, zOrigBranch ? zOrigBranch : "main", zWorking, 0);
+  if( cs && zReturnBranch && zReturnBranch[0] ){
+    int rc2 = rebaseRestoreReturnBranchWorkingState(db, zReturnBranch);
+    rebaseKeepFirstError(&recoveryRc, rc2);
+  }
+  rebaseReportAbortOutcome(context, db, recoveryRc, rc, 0, zReplayErr);
+}
+
 static void doltliteRebaseInteractiveContinue(
   sqlite3_context *context,
   sqlite3 *db
@@ -1289,19 +1436,13 @@ static void doltliteRebaseInteractiveContinue(
   RebasePlanRow *aPlan = 0;
   int nPlan = 0;
   int rc;
-  int rc2;
   int recoveryRc;
-  int stateRc;
-  int rebaseActive = 1;
   int bPlanDropped = 0;
-  int bEditPlanDropped = 0;
   int bErrReported = 0;
   int bPaused = 0;
   int bConflict = 0;
-  int dirty = 0;
   int keepEmpty = 0;
   int wasEdit = 0;
-  int hasReplayedCommit = 0;
   ProllyHash curCat;
   ProllyHash curHead;
   ProllyHash preReplayHead;
@@ -1363,79 +1504,17 @@ static void doltliteRebaseInteractiveContinue(
   sqlite3_free(zPrevBranch);
   zPrevBranch = 0;
 
-  if( wasEdit ){
-    int bEditErrReported = 0;
-    /* Drop the plan before the commit so the new commit does not contain
-    ** dolt_rebase. Replay still has aPlan. Put the plan back on failure. */
-    rc = rebaseDropPlan(db);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(context, rc);
-      goto abort_err_silent;
-    }
-    bEditPlanDropped = 1;
-    rc = rebaseCommitEditedStaged(db, context, &bEditErrReported);
-    if( rc!=SQLITE_OK ){
-      (void)rebaseWritePlanRows(db, aPlan, nPlan);
-      if( !bEditErrReported ){
-        sqlite3_result_error_code(context, rc);
-      }
-      goto abort_err_silent;
-    }
-  }
-
-  rc = rebaseHasUncommittedChanges(db, &dirty);
+  rc = rebasePrepareContinueEditAndClaim(
+      db, context, zWorking, aPlan, nPlan, wasEdit,
+      &preReplayHead, &preReplayCat, &bPlanDropped, &bErrReported);
   if( rc!=SQLITE_OK ){
-    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
-    sqlite3_result_error_code(context, rc);
-    goto abort_err_silent;
-  }
-  if( dirty ){
-    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
-    sqlite3_result_error(context,
-      "cannot start a rebase with uncommitted changes", -1);
-    goto abort_err_silent;
-  }
-
-  /* Claim before replay so a concurrent --abort loses with "no rebase
-  ** in progress" rather than both failing mid-recovery. */
-  rc = rebaseClaimActiveEnd(db, zWorking);
-  if( rc==SQLITE_DONE ){
-    sqlite3_result_error(context, "no rebase in progress", -1);
-    goto abort_err_silent;
-  }
-  if( rc!=SQLITE_OK ){
-    if( bEditPlanDropped ) (void)rebaseWritePlanRows(db, aPlan, nPlan);
+    if( bErrReported ) goto abort_err_silent;
     goto abort_err;
   }
-  bPlanDropped = 1;
-
-  /* Peer may still read main.dolt_rebase; a transient lock on DROP must
-  ** not abort a claimed rebase. rebaseCleanupAfterClaim drops it this way. */
-  rc = rebaseDropPlan(db);
-  if( rc!=SQLITE_OK ) goto abort_err;
-
-  /* Seal savepoints and enclosing BEGIN: replay constraint detection needs
-  ** claim/plan-drop committed. Releasing savepoints alone leaves BEGIN open. */
-  rc = doltliteVcSealActiveSavepoints(db);
-  if( rc==SQLITE_OK ) rc = doltliteVcSealBranchStyleTxn(db);
-  if( rc!=SQLITE_OK ) goto abort_err;
-
-  rc = doltliteEnsureWriteTxnAndSavepoints(db);
-  if( rc!=SQLITE_OK ) goto abort_err;
-
-  rc = rebaseRefreshWorkingRefs(db);
-  if( rc!=SQLITE_OK ) goto abort_err;
-
-  rc = doltliteFlushCatalogToHash(db, &curCat);
-  if( rc!=SQLITE_OK ) goto abort_err;
-  doltliteGetSessionHead(db, &curHead);
-  preReplayHead = curHead;
-  preReplayCat = curCat;
-  hasReplayedCommit = wasEdit ? 1 : 0;
 
   rc = rebaseReplayPlanLoop(
       db, context, aPlan, 0, nPlan,
-      keepEmpty, hasReplayedCommit, 0,
+      keepEmpty, wasEdit ? 1 : 0, 0,
       &preRebaseCat, &expectedOrigHead, zOrigBranch, zReturnBranch,
       &zReplayErr, &bPaused, &bConflict);
   if( bPaused ) goto abort_err_silent;
@@ -1453,26 +1532,17 @@ static void doltliteRebaseInteractiveContinue(
   if( rc==SQLITE_BUSY ) goto abort_err_cas;
   if( rc!=SQLITE_OK ) goto abort_err;
 
-  /* Claim already cleared durable isRebasing; finish checkout, working-branch
-  ** delete, and return-branch restore. The working branch keeps the claim's
-  ** fields until it is deleted, so a crash before then is still abortable. */
-  rc = doltlitePersistWorkingSet(db);
-  if( rc==SQLITE_OK && sqlite3FaultSim(965) ) rc = SQLITE_IOERR;
-  if( rc!=SQLITE_OK ) goto finish_err;
-
-  /* curCat is the flushed catalog just persisted; do not re-serialize the
-  ** discarded branch while schema is transitional. */
-  rc = doltliteCheckoutBranchForRebaseWithOldCatalog(
-      db, zOrigBranch, &curCat);
-  if( rc!=SQLITE_OK ) goto finish_err;
-  rc = doltliteMutateRefs(db, rebaseDeleteWorkingBranchRefs, zWorking);
-  if( rc!=SQLITE_OK ) goto finish_err;
-  rc = rebaseRestoreReturnBranchWorkingState(db, zReturnBranch);
-  if( rc!=SQLITE_OK ) goto finish_err;
-  rc = doltlitePersistWorkingSet(db);
-  if( rc!=SQLITE_OK ) goto finish_err;
-  rc = doltliteVcSealBranchStyleTxn(db);
-  if( rc!=SQLITE_OK ) goto finish_err;
+  rc = rebaseFinishInteractiveContinue(
+      db, zOrigBranch, zReturnBranch, zWorking, &curCat);
+  if( rc!=SQLITE_OK ){
+    /* The original branch already names the rebased commits, so the abort
+    ** cleanup would delete the working branch while reporting a restore that
+    ** did not happen. Leave it: a command transaction discards the whole
+    ** --continue, and otherwise the working branch keeps the claim to abort. */
+    doltliteVcResultErrorCode(context, db,
+      "rebase failed while finishing; the rebase is still in progress", rc);
+    goto abort_err_silent;
+  }
 
   rebaseResultSuccess(context, zOrigBranch);
   goto abort_err_silent;
@@ -1508,33 +1578,10 @@ abort_err_cas:
   }
   goto abort_err_silent;
 
-/* The original branch already names the rebased commits, so the abort
-** cleanup would delete the working branch while reporting a restore that
-** did not happen. Leave it: a command transaction discards the whole
-** --continue, and otherwise the working branch keeps the claim to abort. */
-finish_err:
-  doltliteVcResultErrorCode(context, db,
-    "rebase failed while finishing; the rebase is still in progress", rc);
-  goto abort_err_silent;
-
 abort_err:
-  if( !bPlanDropped ){
-    stateRc = zWorking ?
-        rebaseReadActive(db, zWorking, &rebaseActive) : SQLITE_MISUSE;
-    if( (stateRc==SQLITE_OK && !rebaseActive) || rc==SQLITE_NOTFOUND ){
-      sqlite3_result_error(context, "no rebase in progress", -1);
-    }else{
-      doltliteVcResultErrorCode(context, db, "rebase failed", rc);
-    }
-    goto abort_err_silent;
-  }
-  recoveryRc = rebaseCleanupAfterClaim(
-      db, zOrigBranch ? zOrigBranch : "main", zWorking, 0);
-  if( cs && zReturnBranch && zReturnBranch[0] ){
-    rc2 = rebaseRestoreReturnBranchWorkingState(db, zReturnBranch);
-    rebaseKeepFirstError(&recoveryRc, rc2);
-  }
-  rebaseReportAbortOutcome(context, db, recoveryRc, rc, 0, zReplayErr);
+  rebaseHandleContinueAbortError(
+      context, db, cs, zOrigBranch, zReturnBranch, zWorking,
+      zReplayErr, bPlanDropped, rc);
 
 abort_err_silent:
   sqlite3_free(zPrevBranch);
