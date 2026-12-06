@@ -39,6 +39,7 @@ require_file "prolly_btree_cursor_seek.c"    "prolly cursor seek must stay split
 require_file "prolly_btree_savepoint.c"      "prolly savepoint/statement txn must stay split"
 require_file "prolly_btree_txn_coord.c"      "prolly txn coordination/presence/command txn must stay split"
 require_file "prolly_btree_row.c"            "prolly btree row encoding/canonicalization must stay split"
+require_file "prolly_btree_session.c"        "prolly btree session state must stay split"
 require_file "doltlite_branches.c"           "dolt_branches vtab must stay split"
 require_file "doltlite_checkout.c"           "doltlite checkout must stay split"
 require_file "chunk_store_io.c"              "chunk_store io must stay split"
@@ -93,17 +94,17 @@ require_file "doltlite_creds_sql.c"             "doltlite creds SQL must stay sp
 require_file "doltlite_remote_sql_int.h"        "doltlite remote SQL private header"
 
 # Line-count ceilings for Prolly modules (private headers excluded).
-# Large pre-existing btree modules have explicit grandfather caps; new or
-# split btree modules default to 1800, and non-btree prolly modules to 1900.
+# All Prolly B-tree modules must stay at or below 1800 lines (tighter per-file
+# caps below); non-btree prolly modules default to 1900.
 for f in "$SRCDIR"/prolly_*.c; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
   case "$base" in
-    prolly_btree_state.c)             check_line_cap "$f" 2400 "$base" ;;
     prolly_btree.c)                   check_line_cap "$f" 1750 "$base" ;;
     prolly_btree_catalog_serialize.c) check_line_cap "$f" 1750 "$base" ;;
     prolly_btree_cursor_seek.c)       check_line_cap "$f" 1700 "$base" ;;
     prolly_btree_mutation.c)          check_line_cap "$f" 1650 "$base" ;;
+    prolly_btree_state.c)             check_line_cap "$f" 1400 "$base" ;;
     prolly_btree_row.c)               check_line_cap "$f" 1300 "$base" ;;
     prolly_btree_catalog.c)           check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_open.c)              check_line_cap "$f" 1250 "$base" ;;
@@ -111,6 +112,7 @@ for f in "$SRCDIR"/prolly_*.c; do
     prolly_btree_txn.c)               check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_cursor_payload.c)    check_line_cap "$f" 1200 "$base" ;;
     prolly_btree_savepoint.c)         check_line_cap "$f" 1200 "$base" ;;
+    prolly_btree_session.c)           check_line_cap "$f" 1150 "$base" ;;
     prolly_btree_txn_coord.c)         check_line_cap "$f" 1050 "$base" ;;
     prolly_btree_check.c)             check_line_cap "$f" 900  "$base" ;;
     prolly_btree_cursor_count.c)      check_line_cap "$f" 900  "$base" ;;

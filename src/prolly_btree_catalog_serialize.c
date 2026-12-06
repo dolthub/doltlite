@@ -732,6 +732,14 @@ static void filterSchemaCatalogRows(
   *pnRows = nOut;
 }
 
+static int schemaCatalogRowsFail(SchemaCatalogRow **paRows, int *pnRows,
+                                 SchemaCatalogRow *aRows, int nRows, int rc){
+  freeSchemaCatalogRows(aRows, nRows);
+  *paRows = 0;
+  *pnRows = 0;
+  return rc;
+}
+
 static int appendMissingSchemaCatalogRowsImpl(
   sqlite3 *db,
   const char *zDb,
@@ -820,21 +828,11 @@ static int appendMissingSchemaCatalogRowsImpl(
                                  iNextRowid++, aMeta[i].iTable,
                                  aMeta[i].zType, aMeta[i].zName,
                                  aMeta[i].zTblName, 0, 1);
-    if( rc!=SQLITE_OK ){
-      freeSchemaCatalogRows(aRows, nRows);
-      *paRows = 0;
-      *pnRows = 0;
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) return schemaCatalogRowsFail(paRows, pnRows, aRows, nRows, rc);
     pRow = &aRows[nRows-1];
     rc = doltliteLoadLiveSchemaSql(db, pRow->zType, zDb, pRow->zName,
                                    pRow->zTblName, &pRow->zSql);
-    if( rc!=SQLITE_OK ){
-      freeSchemaCatalogRows(aRows, nRows);
-      *paRows = 0;
-      *pnRows = 0;
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) return schemaCatalogRowsFail(paRows, pnRows, aRows, nRows, rc);
     catalogPgnoSetAdd(ppSet, pRow->oldPg);
   }
 
@@ -905,12 +903,7 @@ static int appendFallbackSchemaCatalogRowsImpl(
                                  iNextRowid++, aTables[i].iTable,
                                  pSe->zType, pSe->zName, pSe->zTblName,
                                  pSe->zSql, 1);
-    if( rc!=SQLITE_OK ){
-      freeSchemaCatalogRows(aRows, nRows);
-      *paRows = 0;
-      *pnRows = 0;
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) return schemaCatalogRowsFail(paRows, pnRows, aRows, nRows, rc);
     catalogPgnoSetAdd(ppSet, aTables[i].iTable);
   }
 
@@ -931,12 +924,7 @@ static int appendFallbackSchemaCatalogRowsImpl(
                                  iNextRowid++, pSe->iRootpage,
                                  pSe->zType, pSe->zName, pSe->zTblName,
                                  pSe->zSql, 1);
-    if( rc!=SQLITE_OK ){
-      freeSchemaCatalogRows(aRows, nRows);
-      *paRows = 0;
-      *pnRows = 0;
-      return rc;
-    }
+    if( rc!=SQLITE_OK ) return schemaCatalogRowsFail(paRows, pnRows, aRows, nRows, rc);
   }
 
   *paRows = aRows;

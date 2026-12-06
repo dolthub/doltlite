@@ -4,23 +4,6 @@
 #include "prolly_three_way_diff.h"
 #include <string.h>
 
-static int valuesEqual(
-  const u8 *pA, int nA,
-  const u8 *pB, int nB,
-  int *pEqual
-){
-  return prollyValuesEqual(pA, nA, pB, nB, pEqual);
-}
-
-static int diffChangeKeyCmp(
-  const ProllyDiffChange *pA,
-  const ProllyDiffChange *pB,
-  u8 flags
-){
-  (void)flags;
-  return prollyKeyCmp(pA->pKey, pA->nKey, pB->pKey, pB->nKey);
-}
-
 static void fillKeyFromChange(ThreeWayChange *pOut,
                               const ProllyDiffChange *pCh){
   pOut->pKey = pCh->pKey;
@@ -28,67 +11,41 @@ static void fillKeyFromChange(ThreeWayChange *pOut,
   pOut->intKey = pCh->intKey;
 }
 
-static int emitLeftOnly(
-  const ProllyDiffChange *pLeft,
+static int emitSingleSide(
+  const ProllyDiffChange *pCh,
+  int bRight,
   ThreeWayDiffCallback xCallback,
   void *pCtx
 ){
   ThreeWayChange change;
   memset(&change, 0, sizeof(change));
-  fillKeyFromChange(&change, pLeft);
-  change.mPresent = (pLeft->type!=PROLLY_DIFF_ADD ? THREE_WAY_HAS_BASE : 0)
-                  | (pLeft->type!=PROLLY_DIFF_DELETE ? THREE_WAY_HAS_OURS : 0);
+  fillKeyFromChange(&change, pCh);
+  change.mPresent = (pCh->type!=PROLLY_DIFF_ADD ? THREE_WAY_HAS_BASE : 0)
+                  | (pCh->type!=PROLLY_DIFF_DELETE
+                     ? (bRight ? THREE_WAY_HAS_THEIRS : THREE_WAY_HAS_OURS) : 0);
 
-  switch( pLeft->type ){
-    case PROLLY_DIFF_ADD:
-      change.type = THREE_WAY_LEFT_ADD;
-      change.pOurVal = pLeft->pNewVal;
-      change.nOurVal = pLeft->nNewVal;
-      break;
-    case PROLLY_DIFF_DELETE:
-      change.type = THREE_WAY_LEFT_DELETE;
-      change.pBaseVal = pLeft->pOldVal;
-      change.nBaseVal = pLeft->nOldVal;
-      break;
-    case PROLLY_DIFF_MODIFY:
-      change.type = THREE_WAY_LEFT_MODIFY;
-      change.pBaseVal = pLeft->pOldVal;
-      change.nBaseVal = pLeft->nOldVal;
-      change.pOurVal = pLeft->pNewVal;
-      change.nOurVal = pLeft->nNewVal;
-      break;
+  if( pCh->type!=PROLLY_DIFF_ADD ){
+    change.pBaseVal = pCh->pOldVal;
+    change.nBaseVal = pCh->nOldVal;
   }
-  return xCallback(pCtx, &change);
-}
-
-static int emitRightOnly(
-  const ProllyDiffChange *pRight,
-  ThreeWayDiffCallback xCallback,
-  void *pCtx
-){
-  ThreeWayChange change;
-  memset(&change, 0, sizeof(change));
-  fillKeyFromChange(&change, pRight);
-  change.mPresent = (pRight->type!=PROLLY_DIFF_ADD ? THREE_WAY_HAS_BASE : 0)
-                  | (pRight->type!=PROLLY_DIFF_DELETE ? THREE_WAY_HAS_THEIRS : 0);
-
-  switch( pRight->type ){
+  if( pCh->type!=PROLLY_DIFF_DELETE ){
+    if( bRight ){
+      change.pTheirVal = pCh->pNewVal;
+      change.nTheirVal = pCh->nNewVal;
+    }else{
+      change.pOurVal = pCh->pNewVal;
+      change.nOurVal = pCh->nNewVal;
+    }
+  }
+  switch( pCh->type ){
     case PROLLY_DIFF_ADD:
-      change.type = THREE_WAY_RIGHT_ADD;
-      change.pTheirVal = pRight->pNewVal;
-      change.nTheirVal = pRight->nNewVal;
+      change.type = bRight ? THREE_WAY_RIGHT_ADD : THREE_WAY_LEFT_ADD;
       break;
     case PROLLY_DIFF_DELETE:
-      change.type = THREE_WAY_RIGHT_DELETE;
-      change.pBaseVal = pRight->pOldVal;
-      change.nBaseVal = pRight->nOldVal;
+      change.type = bRight ? THREE_WAY_RIGHT_DELETE : THREE_WAY_LEFT_DELETE;
       break;
     case PROLLY_DIFF_MODIFY:
-      change.type = THREE_WAY_RIGHT_MODIFY;
-      change.pBaseVal = pRight->pOldVal;
-      change.nBaseVal = pRight->nOldVal;
-      change.pTheirVal = pRight->pNewVal;
-      change.nTheirVal = pRight->nNewVal;
+      change.type = bRight ? THREE_WAY_RIGHT_MODIFY : THREE_WAY_LEFT_MODIFY;
       break;
   }
   return xCallback(pCtx, &change);
@@ -109,8 +66,8 @@ static int emitBothSides(
 
   if( pLeft->type==PROLLY_DIFF_ADD && pRight->type==PROLLY_DIFF_ADD ){
     int equal = 0;
-    int rc = valuesEqual(pLeft->pNewVal, pLeft->nNewVal,
-                         pRight->pNewVal, pRight->nNewVal, &equal);
+    int rc = prollyValuesEqual(pLeft->pNewVal, pLeft->nNewVal,
+                               pRight->pNewVal, pRight->nNewVal, &equal);
     if( rc!=SQLITE_OK ) return rc;
     change.type = equal ? THREE_WAY_CONVERGENT : THREE_WAY_CONFLICT_MM;
     change.pOurVal = pLeft->pNewVal;
@@ -129,8 +86,8 @@ static int emitBothSides(
 
   if( pLeft->type==PROLLY_DIFF_MODIFY && pRight->type==PROLLY_DIFF_MODIFY ){
     int equal = 0;
-    int rc = valuesEqual(pLeft->pNewVal, pLeft->nNewVal,
-                         pRight->pNewVal, pRight->nNewVal, &equal);
+    int rc = prollyValuesEqual(pLeft->pNewVal, pLeft->nNewVal,
+                               pRight->pNewVal, pRight->nNewVal, &equal);
     if( rc!=SQLITE_OK ) return rc;
     change.pBaseVal = pLeft->pOldVal;
     change.nBaseVal = pLeft->nOldVal;
@@ -211,18 +168,18 @@ int prollyThreeWayDiff(
   while( rcL==SQLITE_ROW && rcR==SQLITE_ROW ){
     int cmp;
     if( skipPair ){
-      rc = emitLeftOnly(pL, xCallback, pCtx);
+      rc = emitSingleSide(pL, 0, xCallback, pCtx);
       if( rc!=SQLITE_OK ) goto cleanup;
       rcL = prollyDiffIterStep(&iterL, &pL);
       continue;
     }
-    cmp = diffChangeKeyCmp(pL, pR, oursFlags);
+    cmp = prollyKeyCmp(pL->pKey, pL->nKey, pR->pKey, pR->nKey);
     if( cmp < 0 ){
-      rc = emitLeftOnly(pL, xCallback, pCtx);
+      rc = emitSingleSide(pL, 0, xCallback, pCtx);
       if( rc!=SQLITE_OK ) goto cleanup;
       rcL = prollyDiffIterStep(&iterL, &pL);
     }else if( cmp > 0 ){
-      rc = emitRightOnly(pR, xCallback, pCtx);
+      rc = emitSingleSide(pR, 1, xCallback, pCtx);
       if( rc!=SQLITE_OK ) goto cleanup;
       rcR = prollyDiffIterStep(&iterR, &pR);
     }else{
@@ -234,12 +191,12 @@ int prollyThreeWayDiff(
   }
 
   while( rcL==SQLITE_ROW ){
-    rc = emitLeftOnly(pL, xCallback, pCtx);
+    rc = emitSingleSide(pL, 0, xCallback, pCtx);
     if( rc!=SQLITE_OK ) goto cleanup;
     rcL = prollyDiffIterStep(&iterL, &pL);
   }
   while( rcR==SQLITE_ROW ){
-    rc = emitRightOnly(pR, xCallback, pCtx);
+    rc = emitSingleSide(pR, 1, xCallback, pCtx);
     if( rc!=SQLITE_OK ) goto cleanup;
     rcR = prollyDiffIterStep(&iterR, &pR);
   }

@@ -112,6 +112,7 @@ prolly_btree_cursor_payload.c:1200
 prolly_btree_savepoint.c:1200
 prolly_btree_txn_coord.c:1050
 prolly_btree_row.c:1300
+prolly_btree_session.c:1150
 doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
 doltlite_merge_working.c:1000
@@ -146,7 +147,7 @@ done
 CAPPED="
 prolly_btree.c:1750
 prolly_btree_mutation.c:1650
-prolly_btree_state.c:2400
+prolly_btree_state.c:1400
 prolly_btree_cursor.c:1250
 prolly_btree_txn.c:1250
 prolly_mutate.c:1900

@@ -786,6 +786,7 @@ SRC += \
   $(TOP)/src/prolly_btree_row.c \
   $(TOP)/src/prolly_btree_orig.c \
   $(TOP)/src/prolly_btree_state.c \
+  $(TOP)/src/prolly_btree_session.c \
   $(TOP)/src/prolly_btree_txn.c \
   $(TOP)/src/prolly_btree_savepoint.c \
   $(TOP)/src/prolly_btree_txn_coord.c \
@@ -1547,6 +1548,9 @@ prolly_btree_orig.o:	$(TOP)/src/prolly_btree_orig.c $(TOP)/src/prolly_btree_int.
 
 prolly_btree_state.o:	$(TOP)/src/prolly_btree_state.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_state.c
+
+prolly_btree_session.o:	$(TOP)/src/prolly_btree_session.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_session.c
 
 prolly_btree_txn.o:	$(TOP)/src/prolly_btree_txn.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_txn.c
