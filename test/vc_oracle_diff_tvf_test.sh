@@ -10,13 +10,6 @@ pass=0; fail=0
 FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
-translate_for_dolt() {
-  sed -E '
-    s/SELECT[[:space:]]+(dolt_[a-z_]+\()/CALL \1/g
-    s/dolt_diff_([a-zA-Z0-9_]+)\(([^)]*)\)/dolt_diff(\2, "\1")/g
-  '
-}
-
 oracle() {
   local name="$1" setup="$2" query="$3" allow_empty="${4:-}"
   local dir="$TMPROOT/$name"
@@ -29,8 +22,8 @@ oracle() {
            | grep '^R|' | sort)
 
   local dolt_setup dolt_query
-  dolt_setup=$(echo "$setup" | translate_for_dolt)
-  dolt_query=$(echo "$query" | translate_for_dolt)
+  dolt_setup=$(vc_oracle_translate_diff_for_dolt "$setup")
+  dolt_query=$(vc_oracle_translate_diff_for_dolt "$query")
 
   local dt_out
   (
@@ -60,8 +53,8 @@ oracle_error() {
     "$dir/dl.err" "$(printf '%s\n%s\n' "$setup" "$query")" --expect-error
   dl_rc=$?
 
-  dolt_setup=$(echo "$setup" | translate_for_dolt)
-  dolt_query=$(echo "$query" | translate_for_dolt)
+  dolt_setup=$(vc_oracle_translate_diff_for_dolt "$setup")
+  dolt_query=$(vc_oracle_translate_diff_for_dolt "$query")
   vc_oracle_run_dolt_script_for_error "$dir/dt" "$dir/dt.out" \
     "$dir/dt.err" "$(printf '%s\n%s\n' "$dolt_setup" "$dolt_query")"
   dt_rc=$?
@@ -88,8 +81,8 @@ oracle_reopen() {
            | grep '^R|' | sort)
 
   local dolt_setup dolt_query
-  dolt_setup=$(echo "$setup" | translate_for_dolt)
-  dolt_query=$(echo "$query" | translate_for_dolt)
+  dolt_setup=$(vc_oracle_translate_diff_for_dolt "$setup")
+  dolt_query=$(vc_oracle_translate_diff_for_dolt "$query")
 
   local dt_out
   (

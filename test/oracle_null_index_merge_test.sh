@@ -7,24 +7,13 @@ trap "rm -rf $TMPROOT" EXIT
 pass=0; fail=0; FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
-pass_name() { pass=$((pass+1)); echo "  PASS: $1"; }
-fail_name() {
-  fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES $1"
-  echo "  FAIL: $1"
-}
-
-dl() {
-  local db="$1"; shift
-  vc_oracle_run_doltlite "$db" "$@" 2>/dev/null
-}
-
 echo "=== NULL Index Merge Tests ==="
 
 echo ""
 echo "--- A: Duplicate NULL index keys through merge ---"
 
 DB="$TMPROOT/a.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);
 CREATE INDEX idx_ab ON t(a, b);
 INSERT INTO t VALUES(1, 10, NULL, 'base1');
@@ -46,19 +35,19 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-TABLE_CNT=$(dl "$DB" "SELECT count(*) FROM t NOT INDEXED;")
-INDEX_CNT=$(dl "$DB" "SELECT count(*) FROM t INDEXED BY idx_ab WHERE a IS NOT NULL OR a IS NULL;")
-INTEGRITY=$(dl "$DB" "PRAGMA integrity_check;")
+TABLE_CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t NOT INDEXED;")
+INDEX_CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t INDEXED BY idx_ab WHERE a IS NOT NULL OR a IS NULL;")
+INTEGRITY=$(vc_oracle_dl "$DB" "PRAGMA integrity_check;")
 
-[ "$TABLE_CNT" = "7" ] && pass_name "a_table_count" || fail_name "a_table_count; got $TABLE_CNT"
-[ "$INDEX_CNT" = "7" ] && pass_name "a_index_count" || fail_name "a_index_count; got $INDEX_CNT"
-[ "$INTEGRITY" = "ok" ] && pass_name "a_integrity" || fail_name "a_integrity; got $INTEGRITY"
+[ "$TABLE_CNT" = "7" ] && vc_oracle_pass "a_table_count" || vc_oracle_fail "a_table_count; got $TABLE_CNT"
+[ "$INDEX_CNT" = "7" ] && vc_oracle_pass "a_index_count" || vc_oracle_fail "a_index_count; got $INDEX_CNT"
+[ "$INTEGRITY" = "ok" ] && vc_oracle_pass "a_integrity" || vc_oracle_fail "a_integrity; got $INTEGRITY"
 
 echo ""
 echo "--- B: Index merge without NULL collisions ---"
 
 DB="$TMPROOT/b.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);
 CREATE INDEX idx_ab ON t(a, b);
 INSERT INTO t VALUES(1, 10, 20, 'base');
@@ -74,16 +63,16 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-CNT=$(dl "$DB" "SELECT count(*) FROM t;")
-INTEGRITY=$(dl "$DB" "PRAGMA integrity_check;")
-[ "$CNT" = "3" ] && pass_name "b_count" || fail_name "b_count; got $CNT"
-[ "$INTEGRITY" = "ok" ] && pass_name "b_integrity" || fail_name "b_integrity; got $INTEGRITY"
+CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
+INTEGRITY=$(vc_oracle_dl "$DB" "PRAGMA integrity_check;")
+[ "$CNT" = "3" ] && vc_oracle_pass "b_count" || vc_oracle_fail "b_count; got $CNT"
+[ "$INTEGRITY" = "ok" ] && vc_oracle_pass "b_integrity" || vc_oracle_fail "b_integrity; got $INTEGRITY"
 
 echo ""
 echo "--- C: Single NULL column in index through merge ---"
 
 DB="$TMPROOT/c.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v TEXT);
 CREATE INDEX idx_k ON t(k);
 INSERT INTO t VALUES(1, NULL, 'base1');
@@ -102,18 +91,18 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-TABLE_CNT=$(dl "$DB" "SELECT count(*) FROM t NOT INDEXED;")
-INDEX_CNT=$(dl "$DB" "SELECT count(*) FROM t;")
-INTEGRITY=$(dl "$DB" "PRAGMA integrity_check;")
-[ "$TABLE_CNT" = "6" ] && pass_name "c_table_count" || fail_name "c_table_count; got $TABLE_CNT"
-[ "$INDEX_CNT" = "6" ] && pass_name "c_index_count" || fail_name "c_index_count; got $INDEX_CNT"
-[ "$INTEGRITY" = "ok" ] && pass_name "c_integrity" || fail_name "c_integrity; got $INTEGRITY"
+TABLE_CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t NOT INDEXED;")
+INDEX_CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
+INTEGRITY=$(vc_oracle_dl "$DB" "PRAGMA integrity_check;")
+[ "$TABLE_CNT" = "6" ] && vc_oracle_pass "c_table_count" || vc_oracle_fail "c_table_count; got $TABLE_CNT"
+[ "$INDEX_CNT" = "6" ] && vc_oracle_pass "c_index_count" || vc_oracle_fail "c_index_count; got $INDEX_CNT"
+[ "$INTEGRITY" = "ok" ] && vc_oracle_pass "c_integrity" || vc_oracle_fail "c_integrity; got $INTEGRITY"
 
 echo ""
 echo "--- D: All-NULL index values from both branches ---"
 
 DB="$TMPROOT/d.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v TEXT);
 CREATE INDEX idx_k ON t(k);
 INSERT INTO t VALUES(1, NULL, 'base');
@@ -129,12 +118,12 @@ SELECT dolt_merge('feat');
 SQL
 )" >/dev/null
 
-TABLE_CNT=$(dl "$DB" "SELECT count(*) FROM t NOT INDEXED;")
-INDEX_CNT=$(dl "$DB" "SELECT count(*) FROM t;")
-INTEGRITY=$(dl "$DB" "PRAGMA integrity_check;")
-[ "$TABLE_CNT" = "3" ] && pass_name "d_table_count" || fail_name "d_table_count; got $TABLE_CNT"
-[ "$INDEX_CNT" = "3" ] && pass_name "d_index_count" || fail_name "d_index_count; got $INDEX_CNT"
-[ "$INTEGRITY" = "ok" ] && pass_name "d_integrity" || fail_name "d_integrity; got $INTEGRITY"
+TABLE_CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t NOT INDEXED;")
+INDEX_CNT=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
+INTEGRITY=$(vc_oracle_dl "$DB" "PRAGMA integrity_check;")
+[ "$TABLE_CNT" = "3" ] && vc_oracle_pass "d_table_count" || vc_oracle_fail "d_table_count; got $TABLE_CNT"
+[ "$INDEX_CNT" = "3" ] && vc_oracle_pass "d_index_count" || vc_oracle_fail "d_index_count; got $INDEX_CNT"
+[ "$INTEGRITY" = "ok" ] && vc_oracle_pass "d_integrity" || vc_oracle_fail "d_integrity; got $INTEGRITY"
 
 echo ""
 echo "--- E: Cell merge sets the trailing indexed column to NULL ---"
@@ -144,7 +133,7 @@ echo "--- E: Cell merge sets the trailing indexed column to NULL ---"
 # index key must still carry the NULL rather than end at the rowid.
 for OP in merge cherry_pick; do
   DB="$TMPROOT/e_$OP.db"
-  dl "$DB" "$(cat <<SQL
+  vc_oracle_dl "$DB" "$(cat <<SQL
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c INT);
 CREATE INDEX ix0 ON t(c);
 INSERT INTO t VALUES(1,1,1),(2,2,2),(3,3,3);
@@ -160,20 +149,20 @@ SELECT dolt_$OP('b');
 SQL
 )" >/dev/null
 
-  SCAN=$(dl "$DB" "SELECT group_concat(id||'|'||a||'|'||coalesce(c,'NULL'),';') FROM (SELECT * FROM t NOT INDEXED ORDER BY id);")
-  IDX=$(dl "$DB" "SELECT group_concat(id||'|'||a||'|'||coalesce(c,'NULL'),';') FROM (SELECT * FROM t INDEXED BY ix0 ORDER BY id);")
-  NULLS=$(dl "$DB" "SELECT count(*) FROM t WHERE c IS NULL;")
-  INTEGRITY=$(dl "$DB" "PRAGMA integrity_check;")
-  [ "$SCAN" = "1|1|1;2|73|NULL;3|3|3" ] && pass_name "e_${OP}_scan" || fail_name "e_${OP}_scan; got $SCAN"
-  [ "$IDX" = "$SCAN" ] && pass_name "e_${OP}_index_matches_scan" || fail_name "e_${OP}_index_matches_scan; got $IDX"
-  [ "$NULLS" = "1" ] && pass_name "e_${OP}_null_lookup" || fail_name "e_${OP}_null_lookup; got $NULLS"
-  [ "$INTEGRITY" = "ok" ] && pass_name "e_${OP}_integrity" || fail_name "e_${OP}_integrity; got $INTEGRITY"
+  SCAN=$(vc_oracle_dl "$DB" "SELECT group_concat(id||'|'||a||'|'||coalesce(c,'NULL'),';') FROM (SELECT * FROM t NOT INDEXED ORDER BY id);")
+  IDX=$(vc_oracle_dl "$DB" "SELECT group_concat(id||'|'||a||'|'||coalesce(c,'NULL'),';') FROM (SELECT * FROM t INDEXED BY ix0 ORDER BY id);")
+  NULLS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t WHERE c IS NULL;")
+  INTEGRITY=$(vc_oracle_dl "$DB" "PRAGMA integrity_check;")
+  [ "$SCAN" = "1|1|1;2|73|NULL;3|3|3" ] && vc_oracle_pass "e_${OP}_scan" || vc_oracle_fail "e_${OP}_scan; got $SCAN"
+  [ "$IDX" = "$SCAN" ] && vc_oracle_pass "e_${OP}_index_matches_scan" || vc_oracle_fail "e_${OP}_index_matches_scan; got $IDX"
+  [ "$NULLS" = "1" ] && vc_oracle_pass "e_${OP}_null_lookup" || vc_oracle_fail "e_${OP}_null_lookup; got $NULLS"
+  [ "$INTEGRITY" = "ok" ] && vc_oracle_pass "e_${OP}_integrity" || vc_oracle_fail "e_${OP}_integrity; got $INTEGRITY"
 done
 
 # Trailing INTEGER PRIMARY KEY column: the trimmed record stops before the
 # IPK slot, and the key must still end with the rowid.
 DB="$TMPROOT/e_ipk_tail.db"
-dl "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(a INT, c INT, id INTEGER PRIMARY KEY);
 CREATE INDEX ix0 ON t(c);
 INSERT INTO t VALUES(1,1,1),(2,2,2),(3,3,3);
@@ -188,10 +177,10 @@ SELECT dolt_commit('-am','a 73');
 SELECT dolt_merge('b');
 SQL
 )" >/dev/null
-IDX=$(dl "$DB" "SELECT group_concat(id||'|'||a||'|'||coalesce(c,'NULL'),';') FROM (SELECT * FROM t INDEXED BY ix0 ORDER BY id);")
-INTEGRITY=$(dl "$DB" "PRAGMA integrity_check;")
-[ "$IDX" = "1|1|1;2|73|NULL;3|3|3" ] && pass_name "e_ipk_tail_index" || fail_name "e_ipk_tail_index; got $IDX"
-[ "$INTEGRITY" = "ok" ] && pass_name "e_ipk_tail_integrity" || fail_name "e_ipk_tail_integrity; got $INTEGRITY"
+IDX=$(vc_oracle_dl "$DB" "SELECT group_concat(id||'|'||a||'|'||coalesce(c,'NULL'),';') FROM (SELECT * FROM t INDEXED BY ix0 ORDER BY id);")
+INTEGRITY=$(vc_oracle_dl "$DB" "PRAGMA integrity_check;")
+[ "$IDX" = "1|1|1;2|73|NULL;3|3|3" ] && vc_oracle_pass "e_ipk_tail_index" || vc_oracle_fail "e_ipk_tail_index; got $IDX"
+[ "$INTEGRITY" = "ok" ] && vc_oracle_pass "e_ipk_tail_integrity" || vc_oracle_fail "e_ipk_tail_integrity; got $INTEGRITY"
 
 echo ""
 echo "======================================="

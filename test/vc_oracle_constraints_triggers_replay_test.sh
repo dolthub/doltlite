@@ -11,10 +11,6 @@ pass=0; fail=0
 FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
 
-translate_for_dolt() {
-  sed -E 's/SELECT[[:space:]]+(dolt_[a-z_]+\()/CALL \1/g'
-}
-
 oracle() {
   local name="$1" setup="$2" query="$3" allow_empty="${4:-}"
   local dir="$TMPROOT/$name"
@@ -27,8 +23,8 @@ oracle() {
            | grep '^R|' | sort)
 
   local dolt_setup dolt_query
-  dolt_setup=$(echo "$setup" | translate_for_dolt)
-  dolt_query=$(echo "$query" | translate_for_dolt)
+  dolt_setup=$(vc_oracle_translate_for_dolt "$setup")
+  dolt_query=$(vc_oracle_translate_for_dolt "$query")
 
   (
     cd "$dir/dt" || exit 1
@@ -62,9 +58,9 @@ oracle_replay_fail() {
            | grep '^R|' | sort)
 
   local dolt_setup dolt_replay dolt_query
-  dolt_setup=$(echo "$setup" | translate_for_dolt)
-  dolt_replay=$(echo "$replay" | translate_for_dolt)
-  dolt_query=$(echo "$query" | translate_for_dolt)
+  dolt_setup=$(vc_oracle_translate_for_dolt "$setup")
+  dolt_replay=$(vc_oracle_translate_for_dolt "$replay")
+  dolt_query=$(vc_oracle_translate_for_dolt "$query")
 
   (
     cd "$dir/dt" || exit 1
