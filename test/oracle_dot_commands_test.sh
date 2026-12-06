@@ -2,14 +2,8 @@
 
 set -uo pipefail
 
-DOLTLITE="${1:-./doltlite}"
-SQLITE3="${2:-./sqlite3}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/stock_oracle_common.sh"
-stock_oracle_init || exit 1
+stock_oracle_setup "$@" || exit 1
 
 normalize() {
   tr -d '\r' \
