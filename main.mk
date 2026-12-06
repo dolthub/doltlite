@@ -2936,6 +2936,11 @@ crash_recovery_test_sqlite_test$(T.exe): $(T.tcl.env.sh) has_tclsh85 $(TOP)/test
 		-lz -lpthread -lm
 
 # These C probes link directly against libdoltlite.a.
+DOLTLITE_C_TEST_HDRS = \
+	$(TOP)/test/lib/test_tmpdir.h \
+	$(TOP)/test/lib/c_test_common.h \
+	$(TOP)/test/lib/c_test_sql.h
+
 DOLTLITE_C_TESTS = \
 	ancestor_test$(T.exe) \
 	sql_transaction_test$(T.exe) \
@@ -2999,6 +3004,8 @@ DOLTLITE_C_TESTS = \
 	concurrent_branch_test$(T.exe) \
 	concurrent_refs_merge_test$(T.exe) \
 	vc_model_stress_test$(T.exe)
+
+$(DOLTLITE_C_TESTS) doltlite_regression_test_c$(T.exe): $(DOLTLITE_C_TEST_HDRS)
 
 vc_model_stress_test$(T.exe): $(TOP)/test/vc_model_stress_test.c libdoltlite$(T.lib)
 	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_model_stress_test.c \

@@ -3,7 +3,7 @@
 #include "sqlite3.h"
 #include "doltlite_commit.h"
 #include "doltlite_remote.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_sql.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -11,15 +11,6 @@ int doltliteRemoteSrvApplyScopedRefsForTest(
   ChunkStore *pStore, const char *zBranch, int bForce,
   const u8 *pBody, int nBody
 );
-
-static int failures;
-
-static void check(const char *zName, int ok){
-  if( !ok ){
-    fprintf(stderr, "FAIL: %s\n", zName);
-    failures++;
-  }
-}
 
 typedef struct StoreRemote StoreRemote;
 struct StoreRemote {
@@ -123,50 +114,6 @@ static int headHash(sqlite3 *db, ProllyHash *pOut){
   return rc;
 }
 
-static int execSqlQuiet(sqlite3 *db, const char *zSql, char **pzErr){
-  if( pzErr ) *pzErr = 0;
-  return sqlite3_exec(db, zSql, 0, 0, pzErr);
-}
-
-static int queryIntScalar(sqlite3 *db, const char *zSql, int *pOut){
-  sqlite3_stmt *p = 0;
-  int rc = sqlite3_prepare_v2(db, zSql, -1, &p, 0);
-  if( rc==SQLITE_OK && sqlite3_step(p)==SQLITE_ROW ){
-    *pOut = sqlite3_column_int(p, 0);
-  }else if( rc==SQLITE_OK ){
-    rc = SQLITE_ERROR;
-  }
-  sqlite3_finalize(p);
-  return rc;
-}
-
-static int queryTextScalar(sqlite3 *db, const char *zSql, char *zOut, int nOut){
-  sqlite3_stmt *p = 0;
-  int rc = sqlite3_prepare_v2(db, zSql, -1, &p, 0);
-  zOut[0] = 0;
-  if( rc==SQLITE_OK && sqlite3_step(p)==SQLITE_ROW ){
-    const unsigned char *z = sqlite3_column_text(p, 0);
-    sqlite3_snprintf(nOut, zOut, "%s", z ? (const char*)z : "");
-  }else if( rc==SQLITE_OK ){
-    rc = SQLITE_ERROR;
-  }
-  sqlite3_finalize(p);
-  return rc;
-}
-
-static void rmDbFiles(const char *zPath){
-  char zLock[512];
-  const char *zSlash = strrchr(zPath, '/');
-  remove(zPath);
-  if( zSlash ){
-    snprintf(zLock, sizeof(zLock), "%.*s.%s-lock",
-             (int)(zSlash - zPath + 1), zPath, zSlash + 1);
-  }else{
-    snprintf(zLock, sizeof(zLock), ".%s-lock", zPath);
-  }
-  remove(zLock);
-}
-
 /* #6144: Push and fetch into a partially-hydrated lazy store must verify
 ** level-1 Prolly leaf presence instead of committing incomplete graphs. */
 static void test_lazy_store_leaf_verification(void){
@@ -180,14 +127,14 @@ static void test_lazy_store_leaf_verification(void){
   int n = -1;
   int rc;
 
-  rmDbFiles(zOrigin);
-  rmDbFiles(zLazy);
-  rmDbFiles(zLazyFetch);
-  rmDbFiles(zFull);
+  dlTestRemoveDb(zOrigin);
+  dlTestRemoveDb(zLazy);
+  dlTestRemoveDb(zLazyFetch);
+  dlTestRemoveDb(zFull);
 
   /* origin.db: table t with 3000 rows (level-1+ Prolly tree) and table t2. */
   check("6144: open origin", sqlite3_open(zOrigin, &db)==SQLITE_OK);
-  rc = execSqlQuiet(db,
+  rc = dlExecSqlErr(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);"
       "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);"
       "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<3000)"
@@ -202,7 +149,7 @@ static void test_lazy_store_leaf_verification(void){
   /* Lazily clone into zLazy and hydrate ONLY row id=1 (C1, Cat1, N, L0). */
   check("6144: open lazy", sqlite3_open(zLazy, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('--lazy','file://%s');", zOrigin);
-  check("6144: lazy clone", execSqlQuiet(db, zSql, &zErr)==SQLITE_OK);
+  check("6144: lazy clone", dlExecSqlErr(db, zSql, &zErr)==SQLITE_OK);
   sqlite3_free(zErr);
   sqlite3_close(db);
   db = 0;
@@ -213,14 +160,14 @@ static void test_lazy_store_leaf_verification(void){
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, 0)==SQLITE_OK);
   n = -1;
   check("6144: hydrate single row of t",
-        queryIntScalar(db, "SELECT count(*) FROM t WHERE id=1", &n)==SQLITE_OK && n==1);
+        dlQueryInt(db, "SELECT count(*) FROM t WHERE id=1", &n)==SQLITE_OK && n==1);
   sqlite3_close(db);
   db = 0;
 
   /* Same setup in zLazyFetch for fetch test. */
   check("6144: open lazy_fetch", sqlite3_open(zLazyFetch, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('--lazy','file://%s');", zOrigin);
-  check("6144: lazy_fetch clone", execSqlQuiet(db, zSql, &zErr)==SQLITE_OK);
+  check("6144: lazy_fetch clone", dlExecSqlErr(db, zSql, &zErr)==SQLITE_OK);
   sqlite3_free(zErr);
   sqlite3_close(db);
   db = 0;
@@ -231,7 +178,7 @@ static void test_lazy_store_leaf_verification(void){
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, 0)==SQLITE_OK);
   n = -1;
   check("6144: lazy_fetch hydrate single row",
-        queryIntScalar(db, "SELECT count(*) FROM t WHERE id=1", &n)==SQLITE_OK && n==1);
+        dlQueryInt(db, "SELECT count(*) FROM t WHERE id=1", &n)==SQLITE_OK && n==1);
   sqlite3_close(db);
   db = 0;
 
@@ -244,7 +191,7 @@ static void test_lazy_store_leaf_verification(void){
       "SELECT dolt_commit('-am','c2');"
       "SELECT dolt_remote('add','lazy','file://%s');"
       "SELECT dolt_push('lazy','main');", zOrigin, zLazy);
-  rc = execSqlQuiet(db, zSql, &zErr);
+  rc = dlExecSqlErr(db, zSql, &zErr);
   check("6144: push C2 to partially-hydrated lazy store heals and succeeds",
         rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) fprintf(stderr, "  6144 push err: %s\n", zErr ? zErr : "");
@@ -257,12 +204,12 @@ static void test_lazy_store_leaf_verification(void){
   check("6144: reopen lazy without lazy_origin", sqlite3_open(zLazy, &db)==SQLITE_OK);
   n = -1;
   check("6144: lazy store has all 3000 rows of t",
-        queryIntScalar(db, "SELECT count(*) FROM t", &n)==SQLITE_OK && n==3000);
+        dlQueryInt(db, "SELECT count(*) FROM t", &n)==SQLITE_OK && n==3000);
   n = -1;
   check("6144: lazy store has 2 rows of t2",
-        queryIntScalar(db, "SELECT count(*) FROM t2", &n)==SQLITE_OK && n==2);
+        dlQueryInt(db, "SELECT count(*) FROM t2", &n)==SQLITE_OK && n==2);
   check("6144: lazy store integrity_check ok",
-        queryTextScalar(db, "PRAGMA integrity_check", zVal, sizeof(zVal))==SQLITE_OK
+        dlQueryText(db, "PRAGMA integrity_check", zVal, sizeof(zVal))==SQLITE_OK
         && strcmp(zVal, "ok")==0);
   sqlite3_close(db);
   db = 0;
@@ -273,37 +220,37 @@ static void test_lazy_store_leaf_verification(void){
         sqlite3_open(zLazyFetch, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql),
       "SELECT dolt_remote('add','other','file://%s');", zFull);
-  check("6144: add other remote", execSqlQuiet(db, zSql, &zErr)==SQLITE_OK);
+  check("6144: add other remote", dlExecSqlErr(db, zSql, &zErr)==SQLITE_OK);
   sqlite3_free(zErr);
 
   /* Fetching at_c1 (same commit as local main, but leaves L1..Lk missing)
   ** must NOT shortcut and install other/at_c1 with missing chunks. */
-  rc = execSqlQuiet(db, "SELECT dolt_fetch('other','at_c1');", &zErr);
+  rc = dlExecSqlErr(db, "SELECT dolt_fetch('other','at_c1');", &zErr);
   check("6144: fetch of incomplete installed ref C1 refused", rc!=SQLITE_OK);
   sqlite3_free(zErr);
 
   /* First fetch of C2 must refuse incomplete graph rather than committing it;
   ** retry resumes below present C2/N and installs a complete graph. */
-  rc = execSqlQuiet(db, "SELECT dolt_fetch('other','main');", &zErr);
+  rc = dlExecSqlErr(db, "SELECT dolt_fetch('other','main');", &zErr);
   check("6144: first fetch of C2 refuses incomplete graph", rc!=SQLITE_OK);
   sqlite3_free(zErr);
-  rc = execSqlQuiet(db, "SELECT dolt_fetch('other','main');", &zErr);
+  rc = dlExecSqlErr(db, "SELECT dolt_fetch('other','main');", &zErr);
   check("6144: retry fetch of C2 resumes and completes graph", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) fprintf(stderr, "  6144 retry err: %s\n", zErr ? zErr : "");
   sqlite3_free(zErr);
   n = -1;
   check("6144: fetched other/main has all 3000 rows without lazy_origin",
-        queryIntScalar(db, "SELECT count(*) FROM dolt_at_t('other/main')", &n)==SQLITE_OK
+        dlQueryInt(db, "SELECT count(*) FROM dolt_at_t('other/main')", &n)==SQLITE_OK
         && n==3000);
   check("6144: lazy_fetch integrity_check ok",
-        queryTextScalar(db, "PRAGMA integrity_check", zVal, sizeof(zVal))==SQLITE_OK
+        dlQueryText(db, "PRAGMA integrity_check", zVal, sizeof(zVal))==SQLITE_OK
         && strcmp(zVal, "ok")==0);
   sqlite3_close(db);
 
-  rmDbFiles(zOrigin);
-  rmDbFiles(zLazy);
-  rmDbFiles(zLazyFetch);
-  rmDbFiles(zFull);
+  dlTestRemoveDb(zOrigin);
+  dlTestRemoveDb(zLazy);
+  dlTestRemoveDb(zLazyFetch);
+  dlTestRemoveDb(zFull);
 }
 
 /* #6147: Stale csSourceSetModeError must not leak from remoteTagTargetAvailable
@@ -323,14 +270,14 @@ static void test_origin_remote_error_and_ancestor_detection(void){
   char *zErr = 0;
   int rc;
 
-  rmDbFiles(zOrigin);
-  rmDbFiles(zLocal);
-  rmDbFiles(zDest);
-  rmDbFiles(zSrc);
+  dlTestRemoveDb(zOrigin);
+  dlTestRemoveDb(zLocal);
+  dlTestRemoveDb(zDest);
+  dlTestRemoveDb(zSrc);
 
   /* Part 1: origin.db with main, other, and tag v2 on other. */
   check("6147: open origin", sqlite3_open(zOrigin, &db)==SQLITE_OK);
-  rc = execSqlQuiet(db,
+  rc = dlExecSqlErr(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'main1');"
       "SELECT dolt_commit('-Am','m1');"
@@ -350,10 +297,10 @@ static void test_origin_remote_error_and_ancestor_detection(void){
       "SELECT dolt_clone('--single-branch','file://%s');"
       "INSERT INTO t VALUES(99,'dirty');", zOrigin);
   check("6147: single-branch clone + dirty edit",
-        execSqlQuiet(db, zSql, &zErr)==SQLITE_OK);
+        dlExecSqlErr(db, zSql, &zErr)==SQLITE_OK);
   sqlite3_free(zErr);
 
-  rc = execSqlQuiet(db, "SELECT dolt_pull('origin','main');", &zErr);
+  rc = dlExecSqlErr(db, "SELECT dolt_pull('origin','main');", &zErr);
   check("6147: pull fails with non-CORRUPT error",
         rc!=SQLITE_OK && (rc&0xff)!=SQLITE_CORRUPT);
   check("6147: pull error does not mention lazy_origin",
@@ -369,7 +316,7 @@ static void test_origin_remote_error_and_ancestor_detection(void){
   check("6147: open dest", sqlite3_open(zDest, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "SELECT dolt_clone('file://%s');", zOrigin);
   check("6147: dest clone (gives dest an origin remote)",
-        execSqlQuiet(db, zSql, &zErr)==SQLITE_OK);
+        dlExecSqlErr(db, zSql, &zErr)==SQLITE_OK);
   sqlite3_free(zErr);
   sqlite3_close(db);
   db = 0;
@@ -380,7 +327,7 @@ static void test_origin_remote_error_and_ancestor_detection(void){
       "WITH RECURSIVE c(i) AS (SELECT 10 UNION ALL SELECT i+1 FROM c WHERE i<2000)"
       " INSERT INTO t SELECT i, printf('row-%%d', i) FROM c;"
       "SELECT dolt_commit('-am','src_c2');", zOrigin);
-  check("6147: src commit c2", execSqlQuiet(db, zSql, &zErr)==SQLITE_OK);
+  check("6147: src commit c2", dlExecSqlErr(db, zSql, &zErr)==SQLITE_OK);
   sqlite3_free(zErr);
   check("6147: read src c2 hash", headHash(db, &c2)==SQLITE_OK);
   sqlite3_close(db);
@@ -418,23 +365,22 @@ static void test_origin_remote_error_and_ancestor_detection(void){
   snprintf(zSql, sizeof(zSql),
       "SELECT dolt_remote('add','dest','file://%s');"
       "SELECT dolt_push('dest','main');", zDest);
-  rc = execSqlQuiet(db, zSql, &zErr);
+  rc = dlExecSqlErr(db, zSql, &zErr);
   check("6147: push to partially-seeded origin-bearing dest succeeds",
         rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) fprintf(stderr, "  6147 push err: %s\n", zErr ? zErr : "");
   sqlite3_free(zErr);
   sqlite3_close(db);
 
-  rmDbFiles(zOrigin);
-  rmDbFiles(zLocal);
-  rmDbFiles(zDest);
-  rmDbFiles(zSrc);
+  dlTestRemoveDb(zOrigin);
+  dlTestRemoveDb(zLocal);
+  dlTestRemoveDb(zDest);
+  dlTestRemoveDb(zSrc);
 }
 
 int main(void){
   const char *zLocal = DOLTLITE_TEST_TMPDIR "/partial_push_local.db";
   const char *zServer = DOLTLITE_TEST_TMPDIR "/partial_push_server.db";
-  char zLock[512];
   sqlite3 *db = 0;
   ChunkStore local, server;
   ProllyHash c1, c2;
@@ -443,12 +389,8 @@ int main(void){
   int flagAfter = -1;
   int rc;
 
-  remove(zLocal);
-  remove(zServer);
-  snprintf(zLock, sizeof(zLock), DOLTLITE_TEST_TMPDIR "/.partial_push_local.db-lock");
-  remove(zLock);
-  snprintf(zLock, sizeof(zLock), DOLTLITE_TEST_TMPDIR "/.partial_push_server.db-lock");
-  remove(zLock);
+  dlTestRemoveDb(zLocal);
+  dlTestRemoveDb(zServer);
 
   rc = sqlite3_open(zLocal, &db);
   check("open local", rc==SQLITE_OK);
@@ -511,18 +453,13 @@ int main(void){
 
   chunkStoreClose(&server);
   chunkStoreClose(&local);
-  remove(zLocal);
-  remove(zServer);
+  dlTestRemoveDb(zLocal);
+  dlTestRemoveDb(zServer);
 
   test_lazy_store_leaf_verification();
   test_origin_remote_error_and_ancestor_detection();
 
-  if( failures ){
-    fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  printf("remote_partial_push_test: ok\n");
-  return 0;
+  return dlTestSummary();
 }
 
 #else

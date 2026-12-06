@@ -2,19 +2,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_sql.h"
 
 /* dolt_clone must surface the underlying error code from doltliteClone rather
 ** than flattening every failure to SQLITE_ERROR, so an embedder can react to
@@ -30,7 +18,7 @@ static void test_clone_error_code_propagates(void){
   snprintf(target, sizeof(target), DOLTLITE_TEST_TMPDIR "/dolt_clone_ec_target_%d.db", (int)getpid());
   snprintf(url, sizeof(url),
            "file://" DOLTLITE_TEST_TMPDIR "/dolt_clone_ec_nodir_%d/remote.db", (int)getpid());
-  remove(target);
+  dlTestRemoveDb(target);
 
   rc = sqlite3_open(target, &db);
   check("clone_ec: open target", rc==SQLITE_OK);
@@ -46,7 +34,7 @@ static void test_clone_error_code_propagates(void){
 
   sqlite3_free(err);
   sqlite3_close(db);
-  remove(target);
+  dlTestRemoveDb(target);
 }
 
 int main(void){
@@ -56,6 +44,5 @@ int main(void){
 
   test_clone_error_code_propagates();
 
-  printf("\n%d passed, %d failed\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

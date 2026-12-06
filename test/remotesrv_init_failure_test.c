@@ -10,6 +10,7 @@
 #endif
 #include "sqlite3.h"
 #include "doltlite_remotesrv.h"
+#include "lib/c_test_common.h"
 
 extern int doltliteRemoteSrvInitForTest(
   const DoltliteServeOpts *o,
@@ -32,17 +33,6 @@ struct FaultAllocator {
 };
 
 static FaultAllocator gFault;
-static int nPass;
-static int nFail;
-
-static void check(const char *zName, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", zName);
-  }
-}
 
 static int shouldFail(void){
   gFault.nCall++;
@@ -422,7 +412,7 @@ int main(void){
   /* DB name safety & case-insensitive pDbCache deduplication (#6154). */
   setFailure(-1);
   {
-    char zDirTmpl[] = "/tmp/doltlite-remotesrv-6154-XXXXXX";
+    char zDirTmpl[] = DOLTLITE_TEST_TMPDIR "/doltlite-remotesrv-6154-XXXXXX";
     char *zTmpDir = mkdtemp(zDirTmpl);
     check("mkdtemp_for_aliasing_test", zTmpDir!=0);
     if( zTmpDir ){
@@ -496,12 +486,7 @@ int main(void){
         }
         doltliteServerStop(pSrv);
       }
-      remove(zDbFile);
-      {
-        char zLockFile[280];
-        snprintf(zLockFile, sizeof(zLockFile), "%s/.app.db-lock", zTmpDir);
-        remove(zLockFile);
-      }
+      dlTestRemoveDb(zDbFile);
       rmdir(zTmpDir);
     }
     check("aliasing_test_frees_allocations",
@@ -513,7 +498,5 @@ int main(void){
   sqlite3_shutdown();
   sqlite3_config(SQLITE_CONFIG_MALLOC, &gFault.real);
 
-  printf("\nResults: %d passed, %d failed out of %d tests\n",
-         nPass, nFail, nPass+nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
