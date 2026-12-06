@@ -114,6 +114,7 @@ prolly_btree_txn_coord.c:1050
 prolly_btree_row.c:1300
 doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
+doltlite_merge_working.c:1000
 doltlite_merge_constraints_unique.c:1250
 doltlite_patch_schema.c:1150
 doltlite_remotesrv_http.c:1800
@@ -151,7 +152,7 @@ prolly_btree_txn.c:1250
 prolly_mutate.c:1900
 chunk_store.c:1600
 chunk_wal.c:1650
-doltlite_merge_cmd.c:2200
+doltlite_merge_cmd.c:1400
 doltlite_cmd.c:1850
 doltlite_rebase.c:1850
 doltlite_conflicts.c:1400
