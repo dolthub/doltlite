@@ -327,6 +327,8 @@ lint:
 	@bash $(TOP)/test/lint_suite_finish_exit.sh --selftest
 	@bash $(TOP)/test/lint_native_test_helpers.sh
 	@bash $(TOP)/test/lint_native_test_helpers.sh --selftest
+	@bash $(TOP)/test/lint_c_test_helpers.sh
+	@bash $(TOP)/test/lint_c_test_helpers.sh --selftest
 	@bash $(TOP)/test/doltlite_test_harness_test.sh
 	@bash $(TOP)/test/remotesrv_test_harness_test.sh
 	@bash $(TOP)/test/lint_no_raw_os_fileio.sh $(TOP)/src
