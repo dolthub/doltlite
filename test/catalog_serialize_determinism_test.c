@@ -14,10 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include "sqlite3.h"
 #include "prolly_hash.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_sql.h"
 
 extern int doltliteFlushAndSerializeCatalog(sqlite3 *db,
                                             unsigned char **ppOut, int *pnOut);
@@ -27,22 +26,6 @@ extern int doltliteDeserializeCatalogForTest(sqlite3 *db,
 extern int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty);
 extern void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead);
 extern void doltliteSetSessionHead(sqlite3 *db, const ProllyHash *pHead);
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int cond){
-  if( cond ){ nPass++; }
-  else { nFail++; fprintf(stderr, "FAIL: %s\n", name); }
-}
-
-static void execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  if( sqlite3_exec(db, zSql, 0, 0, &zErr)!=SQLITE_OK ){
-    fprintf(stderr, "  sql error: %s\n  in: %s\n", zErr ? zErr : "?", zSql);
-    sqlite3_free(zErr);
-  }
-}
 
 /* Serialize the catalog of an open connection into a malloc'd buffer. */
 static int snapshotCatalog(sqlite3 *db, unsigned char **ppBuf, int *pnBuf){
@@ -58,9 +41,9 @@ static int sameBytes(const unsigned char *a, int na,
 
 static void buildFixture(void){
   sqlite3 *db = 0;
-  unlink(DBPATH);
+  dlTestRemoveDb(DBPATH);
   sqlite3_open(DBPATH, &db);
-  execSql(db,
+  dlExecSql(db,
     "CREATE TABLE plain(id INTEGER PRIMARY KEY, v TEXT);"
     "CREATE TABLE clustered(a TEXT, b INTEGER, v TEXT, PRIMARY KEY(a,b));"
     "CREATE INDEX plain_v ON plain(v);"
@@ -74,7 +57,7 @@ static void buildFixture(void){
     sqlite3_step(p);
     sqlite3_finalize(p);
   }
-  execSql(db, "SELECT dolt_branch('side');");
+  dlExecSql(db, "SELECT dolt_branch('side');");
   sqlite3_close(db);
 }
 
@@ -85,26 +68,26 @@ typedef void (*CtxFn)(sqlite3 *db);
 static void ctx_untouched(sqlite3 *db){ (void)db; }
 
 static void ctx_schema_loaded(sqlite3 *db){
-  execSql(db, "SELECT count(*) FROM plain;");
+  dlExecSql(db, "SELECT count(*) FROM plain;");
 }
 
 static void ctx_all_tables_read(sqlite3 *db){
-  execSql(db, "SELECT count(*) FROM plain;");
-  execSql(db, "SELECT count(*) FROM clustered;");
-  execSql(db, "SELECT count(*) FROM ft WHERE ft MATCH 'hello';");
+  dlExecSql(db, "SELECT count(*) FROM plain;");
+  dlExecSql(db, "SELECT count(*) FROM clustered;");
+  dlExecSql(db, "SELECT count(*) FROM ft WHERE ft MATCH 'hello';");
 }
 
 static void ctx_ddl_rolled_back(sqlite3 *db){
-  execSql(db, "BEGIN; CREATE TABLE scratch(x); ROLLBACK;");
+  dlExecSql(db, "BEGIN; CREATE TABLE scratch(x); ROLLBACK;");
 }
 
 static void ctx_dml_rolled_back(sqlite3 *db){
-  execSql(db, "BEGIN; INSERT INTO plain VALUES (99,'tmp'); ROLLBACK;");
+  dlExecSql(db, "BEGIN; INSERT INTO plain VALUES (99,'tmp'); ROLLBACK;");
 }
 
 static void ctx_checkout_round_trip(sqlite3 *db){
-  execSql(db, "SELECT dolt_checkout('side');");
-  execSql(db, "SELECT dolt_checkout('main');");
+  dlExecSql(db, "SELECT dolt_checkout('side');");
+  dlExecSql(db, "SELECT dolt_checkout('main');");
 }
 
 static void ctx_second_serialize(sqlite3 *db){
@@ -117,7 +100,7 @@ static void ctx_second_serialize(sqlite3 *db){
 ** session schema torn down -- the internal serializeCatalog callers do not
 ** force a schema load the way the exported entry point does. */
 static void ctx_schema_reset_rollback(sqlite3 *db){
-  execSql(db,
+  dlExecSql(db,
     "BEGIN;"
     "CREATE TABLE scratch(x INTEGER PRIMARY KEY);"
     "INSERT INTO scratch VALUES (1);"
@@ -126,7 +109,7 @@ static void ctx_schema_reset_rollback(sqlite3 *db){
 }
 
 static void ctx_vtab_ddl_rollback(sqlite3 *db){
-  execSql(db, "BEGIN; CREATE VIRTUAL TABLE ft2 USING fts3(y); ROLLBACK;");
+  dlExecSql(db, "BEGIN; CREATE VIRTUAL TABLE ft2 USING fts3(y); ROLLBACK;");
 }
 
 /* Append one V5 catalog entry into buf at *pOff. */
@@ -172,7 +155,7 @@ static void testCorruptCatalogBounds6309(void){
   int off;
   int rc;
 
-  unlink(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("6309_open", rc==SQLITE_OK);
 
@@ -224,7 +207,7 @@ static void testCorruptCatalogBounds6309(void){
   (void)sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
 
   sqlite3_close(db);
-  unlink(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 int main(int argc, char **argv){
@@ -252,9 +235,8 @@ int main(int argc, char **argv){
     char zLabel[128];
     int rc;
 
-    rc = sqlite3_open(DBPATH, &db);
+    rc = dlOpenDb(DBPATH, &db, 30000);
     check("open", rc==SQLITE_OK);
-    sqlite3_busy_timeout(db, 30000);
 
     aCtx[i].xFn(db);
 
@@ -286,9 +268,8 @@ int main(int argc, char **argv){
     ** serializes to the same bytes. This is where a context-dependent
     ** serialization surfaces: as a sticky dirty state for later sessions. */
     db = 0;
-    rc = sqlite3_open(DBPATH, &db);
+    rc = dlOpenDb(DBPATH, &db, 30000);
     check("reopen", rc==SQLITE_OK);
-    sqlite3_busy_timeout(db, 30000);
     {
       unsigned char *pAfter = 0; int nAfter = 0;
       rc = snapshotCatalog(db, &pAfter, &nAfter);
@@ -322,10 +303,9 @@ int main(int argc, char **argv){
     sqlite3_close(db);
   }
   sqlite3_free(aRef);
-  unlink(DBPATH);
+  dlTestRemoveDb(DBPATH);
 
   testCorruptCatalogBounds6309();
 
-  printf("\n=== Results: %d passed, %d failed ===\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

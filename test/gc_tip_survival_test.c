@@ -5,50 +5,14 @@
 #include "sqlite3.h"
 #include "chunk_store.h"
 #include "doltlite_commit.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static const char *queryScalarText(sqlite3 *db, const char *sql){
-  static char zBuf[256];
-  sqlite3_stmt *pStmt = 0;
-  zBuf[0] = 0;
-  if( sqlite3_prepare_v2(db, sql, -1, &pStmt, 0)==SQLITE_OK ){
-    if( sqlite3_step(pStmt)==SQLITE_ROW ){
-      const unsigned char *z = sqlite3_column_text(pStmt, 0);
-      if( z ) sqlite3_snprintf(sizeof(zBuf), zBuf, "%s", (const char*)z);
-    }
-  }
-  sqlite3_finalize(pStmt);
-  return zBuf;
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  return sqlite3_exec(db, sql, 0, 0, 0);
-}
-
-static void removeDbFiles(const char *path){
-  char zSide[512];
-  unlink(path);
-  sqlite3_snprintf(sizeof(zSide), zSide, ".%s-lock", path);
-  unlink(zSide);
-}
+#include "lib/c_test_sql.h"
 
 static int captureTip(sqlite3 *db, const char *zBranch, ProllyHash *pTip){
   char zSql[256];
   const char *zHex;
   sqlite3_snprintf(sizeof(zSql), zSql,
       "SELECT hash FROM dolt_branches WHERE name='%s'", zBranch);
-  zHex = queryScalarText(db, zSql);
+  zHex = dlQueryScalarText(db, zSql);
   if( strlen(zHex)!=40 ) return SQLITE_ERROR;
   return doltliteHexToHash(zHex, pTip);
 }
@@ -89,32 +53,32 @@ static void test_tip_survives_gc(void){
   int has = 0;
 
   printf("--- Tip survival: seed and committed tips across dolt_gc ---\n");
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 
   sqlite3_open(path, &db);
   check("basic_seed_tip_captured", captureTip(db, "main", &seedTip)==SQLITE_OK);
   check("basic_gc_on_seed_only",
-        strstr(queryScalarText(db, "SELECT dolt_gc()"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_gc()"), "error")==0);
   sqlite3_close(db);
   check("basic_seed_tip_survives",
         storeHasChunk(path, &seedTip, &has)==SQLITE_OK && has);
 
   sqlite3_open(path, &db);
-  check("basic_setup", execSql(db,
+  check("basic_setup", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'a');")==SQLITE_OK);
   check("basic_commit",
-        strlen(queryScalarText(db, "SELECT dolt_commit('-A','-m','c1')"))==40);
+        strlen(dlQueryScalarText(db, "SELECT dolt_commit('-A','-m','c1')"))==40);
   check("basic_tip_captured", captureTip(db, "main", &tip1)==SQLITE_OK);
   check("basic_gc",
-        strstr(queryScalarText(db, "SELECT dolt_gc()"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_gc()"), "error")==0);
   sqlite3_close(db);
   check("basic_tip_survives",
         storeHasChunk(path, &tip1, &has)==SQLITE_OK && has);
   check("basic_seed_still_reachable_as_ancestor",
         storeHasChunk(path, &seedTip, &has)==SQLITE_OK && has);
 
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_stale_tip_survives_peer_advance_and_gc(void){
@@ -125,14 +89,14 @@ static void test_stale_tip_survives_peer_advance_and_gc(void){
   int i;
 
   printf("--- Tip survival: stale tip across peer advance + gc; working set does not ---\n");
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 
   sqlite3_open(path, &db);
-  check("stale_setup", execSql(db,
+  check("stale_setup", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'a');")==SQLITE_OK);
   check("stale_commit",
-        strlen(queryScalarText(db, "SELECT dolt_commit('-A','-m','old')"))==40);
+        strlen(dlQueryScalarText(db, "SELECT dolt_commit('-A','-m','old')"))==40);
   check("stale_tip_captured", captureTip(db, "main", &staleTip)==SQLITE_OK);
   sqlite3_close(db);
   check("stale_ws_captured",
@@ -143,11 +107,11 @@ static void test_stale_tip_survives_peer_advance_and_gc(void){
     sqlite3_open(path, &db);
     sqlite3_snprintf(sizeof(zSql), zSql,
         "INSERT INTO t VALUES(%d+10, 'p%d');", i, i);
-    check("stale_peer_write", execSql(db, zSql)==SQLITE_OK);
+    check("stale_peer_write", dlExecSqlQuiet(db, zSql)==SQLITE_OK);
     check("stale_peer_commit",
-          strlen(queryScalarText(db, "SELECT dolt_commit('-A','-m','adv')"))==40);
+          strlen(dlQueryScalarText(db, "SELECT dolt_commit('-A','-m','adv')"))==40);
     check("stale_peer_gc",
-          strstr(queryScalarText(db, "SELECT dolt_gc()"), "error")==0);
+          strstr(dlQueryScalarText(db, "SELECT dolt_gc()"), "error")==0);
     sqlite3_close(db);
   }
 
@@ -158,7 +122,7 @@ static void test_stale_tip_survives_peer_advance_and_gc(void){
   check("stale_working_set_swept",
         storeHasChunk(path, &staleWs, &has)==SQLITE_OK && !has);
 
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_tip_survives_vacuum(void){
@@ -168,23 +132,23 @@ static void test_tip_survives_vacuum(void){
   int has = 0;
 
   printf("--- Tip survival: VACUUM is gc ---\n");
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 
   sqlite3_open(path, &db);
-  check("vacuum_setup", execSql(db,
+  check("vacuum_setup", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'a');")==SQLITE_OK);
   check("vacuum_commit",
-        strlen(queryScalarText(db, "SELECT dolt_commit('-A','-m','c1')"))==40);
+        strlen(dlQueryScalarText(db, "SELECT dolt_commit('-A','-m','c1')"))==40);
   check("vacuum_tip_captured", captureTip(db, "main", &tip)==SQLITE_OK);
-  check("vacuum_more_writes", execSql(db,
+  check("vacuum_more_writes", dlExecSqlQuiet(db,
       "INSERT INTO t VALUES(2,'b'); DELETE FROM t WHERE id=2;")==SQLITE_OK);
-  check("vacuum_runs", execSql(db, "VACUUM;")==SQLITE_OK);
+  check("vacuum_runs", dlExecSqlQuiet(db, "VACUUM;")==SQLITE_OK);
   sqlite3_close(db);
   check("vacuum_tip_survives",
         storeHasChunk(path, &tip, &has)==SQLITE_OK && has);
 
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_branch_tips_across_gc(void){
@@ -194,31 +158,31 @@ static void test_branch_tips_across_gc(void){
   int has = 0;
 
   printf("--- Tip survival: side branch kept; deleted branch's unique tip collected ---\n");
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 
   sqlite3_open(path, &db);
-  check("branch_setup", execSql(db,
+  check("branch_setup", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'a');")==SQLITE_OK);
   check("branch_base_commit",
-        strlen(queryScalarText(db, "SELECT dolt_commit('-A','-m','base')"))==40);
+        strlen(dlQueryScalarText(db, "SELECT dolt_commit('-A','-m','base')"))==40);
   check("branch_create",
-        strstr(queryScalarText(db, "SELECT dolt_branch('feat')"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_branch('feat')"), "error")==0);
   check("branch_checkout",
-        strstr(queryScalarText(db, "SELECT dolt_checkout('feat')"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_checkout('feat')"), "error")==0);
   check("branch_feat_write",
-        execSql(db, "INSERT INTO t VALUES(2,'feat');")==SQLITE_OK);
+        dlExecSqlQuiet(db, "INSERT INTO t VALUES(2,'feat');")==SQLITE_OK);
   check("branch_feat_commit",
-        strlen(queryScalarText(db, "SELECT dolt_commit('-A','-m','feat')"))==40);
+        strlen(dlQueryScalarText(db, "SELECT dolt_commit('-A','-m','feat')"))==40);
   check("branch_feat_tip_captured", captureTip(db, "feat", &featTip)==SQLITE_OK);
   check("branch_back_to_main",
-        strstr(queryScalarText(db, "SELECT dolt_checkout('main')"), "error")==0);
-  check("branch_main_advance", execSql(db,
+        strstr(dlQueryScalarText(db, "SELECT dolt_checkout('main')"), "error")==0);
+  check("branch_main_advance", dlExecSqlQuiet(db,
       "INSERT INTO t VALUES(3,'main');")==SQLITE_OK);
   check("branch_main_commit",
-        strlen(queryScalarText(db, "SELECT dolt_commit('-A','-m','main2')"))==40);
+        strlen(dlQueryScalarText(db, "SELECT dolt_commit('-A','-m','main2')"))==40);
   check("branch_gc_keeps_side_branch",
-        strstr(queryScalarText(db, "SELECT dolt_gc()"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_gc()"), "error")==0);
   sqlite3_close(db);
   check("branch_feat_tip_survives",
         storeHasChunk(path, &featTip, &has)==SQLITE_OK && has);
@@ -229,14 +193,14 @@ static void test_branch_tips_across_gc(void){
   ** genuinely moved on without it. */
   sqlite3_open(path, &db);
   check("branch_delete",
-        strstr(queryScalarText(db, "SELECT dolt_branch('-D','feat')"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_branch('-D','feat')"), "error")==0);
   check("branch_gc_after_delete",
-        strstr(queryScalarText(db, "SELECT dolt_gc()"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_gc()"), "error")==0);
   sqlite3_close(db);
   check("branch_deleted_tip_collected",
         storeHasChunk(path, &featTip, &has)==SQLITE_OK && !has);
 
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 }
 
 static int seedAllocationFixture(
@@ -247,10 +211,10 @@ static int seedAllocationFixture(
   int i, wrote = 0;
   int rc;
 
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSqlQuiet(db,
         "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
         "INSERT INTO t VALUES(1,'kept');"
         "SELECT dolt_commit('-Am','kept');");
@@ -337,7 +301,7 @@ static void test_gc_allocation_budget(void){
 
   for(i=0; i<3; i++){
     const char *resultPath = i==2 ? copy : path;
-    removeDbFiles(copy);
+    dlTestRemoveDb(copy);
     rc = seedAllocationFixture(path, &dead, 0);
     check("allocation_gc_seed", rc==SQLITE_OK);
     if( rc!=SQLITE_OK ) goto allocation_done;
@@ -345,7 +309,7 @@ static void test_gc_allocation_budget(void){
     check("allocation_gc_open", rc==SQLITE_OK);
     if( rc!=SQLITE_OK ) goto allocation_done;
     oldLimit = sqlite3_hard_heap_limit64(sqlite3_memory_used()+2*1024*1024);
-    rc = execSql(db, aSql[i]);
+    rc = dlExecSqlQuiet(db, aSql[i]);
     sqlite3_hard_heap_limit64(oldLimit);
     if( rc!=SQLITE_OK ) fprintf(stderr, "%s: %s\n", aSql[i], sqlite3_errmsg(db));
     check("allocation_gc_with_2mib_headroom", rc==SQLITE_OK);
@@ -357,19 +321,19 @@ static void test_gc_allocation_budget(void){
     rc = sqlite3_open(resultPath, &db);
     check("allocation_gc_reopen", rc==SQLITE_OK);
     check("allocation_gc_preserves_rows",
-          strcmp(queryScalarText(db, "SELECT v FROM t WHERE id=1"), "kept")==0);
+          strcmp(dlQueryScalarText(db, "SELECT v FROM t WHERE id=1"), "kept")==0);
     check("allocation_gc_preserves_history",
-          strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_log"), "2")==0);
+          strcmp(dlQueryScalarText(db, "SELECT count(*) FROM dolt_log"), "2")==0);
     check("allocation_gc_integrity",
-          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+          strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
     sqlite3_close(db);
     db = 0;
   }
 
 allocation_done:
   if( db ) sqlite3_close(db);
-  removeDbFiles(path);
-  removeDbFiles(copy);
+  dlTestRemoveDb(path);
+  dlTestRemoveDb(copy);
 }
 
 static void test_gc_live_allocation_budget(void){
@@ -386,7 +350,7 @@ static void test_gc_live_allocation_budget(void){
   for(i=0; i<3; i++){
     const char *resultPath = i==2 ? copy : path;
     ChunkStore cs;
-    removeDbFiles(copy);
+    dlTestRemoveDb(copy);
     rc = seedAllocationFixture(path, &dead, 40000);
     check("live_allocation_seed", rc==SQLITE_OK);
     if( rc!=SQLITE_OK ) break;
@@ -394,14 +358,14 @@ static void test_gc_live_allocation_budget(void){
     check("live_allocation_open", rc==SQLITE_OK);
     if( rc!=SQLITE_OK ) break;
     oldLimit = sqlite3_hard_heap_limit64(sqlite3_memory_used()+5*1024*1024);
-    rc = execSql(db, aSql[i]);
+    rc = dlExecSqlQuiet(db, aSql[i]);
     sqlite3_hard_heap_limit64(oldLimit);
     if( rc!=SQLITE_OK ) fprintf(stderr, "%s: %s\n", aSql[i], sqlite3_errmsg(db));
     check("live_allocation_gc_with_5mib_headroom", rc==SQLITE_OK);
     if( rc!=SQLITE_OK ){
       check("live_allocation_failed_gc_preserves_history",
-            strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_log"), "40002")==0);
-      rc = execSql(db, aSql[i]);
+            strcmp(dlQueryScalarText(db, "SELECT count(*) FROM dolt_log"), "40002")==0);
+      rc = dlExecSqlQuiet(db, aSql[i]);
       check("live_allocation_retry", rc==SQLITE_OK);
     }
     sqlite3_close(db);
@@ -413,11 +377,11 @@ static void test_gc_live_allocation_budget(void){
     check("live_allocation_reopen", rc==SQLITE_OK);
     if( rc!=SQLITE_OK ) break;
     check("live_allocation_preserves_rows",
-          strcmp(queryScalarText(db, "SELECT v FROM t WHERE id=1"), "kept")==0);
+          strcmp(dlQueryScalarText(db, "SELECT v FROM t WHERE id=1"), "kept")==0);
     check("live_allocation_preserves_history",
-          strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_log"), "40002")==0);
+          strcmp(dlQueryScalarText(db, "SELECT count(*) FROM dolt_log"), "40002")==0);
     check("live_allocation_integrity",
-          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+          strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
     sqlite3_close(db);
     db = 0;
     rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), resultPath,
@@ -453,15 +417,15 @@ static void test_gc_live_allocation_budget(void){
     rc = sqlite3_open(resultPath, &db);
     check("live_allocation_checkpoint_reopen", rc==SQLITE_OK);
     check("live_allocation_checkpoint_history",
-          strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_log"), "40002")==0);
+          strcmp(dlQueryScalarText(db, "SELECT count(*) FROM dolt_log"), "40002")==0);
     check("live_allocation_write_after_checkpoint",
-          execSql(db, "INSERT INTO t VALUES(2,'after'); SELECT dolt_commit('-Am','after');")==SQLITE_OK);
+          dlExecSqlQuiet(db, "INSERT INTO t VALUES(2,'after'); SELECT dolt_commit('-Am','after');")==SQLITE_OK);
     sqlite3_close(db);
     db = 0;
   }
   if( db ) sqlite3_close(db);
-  removeDbFiles(path);
-  removeDbFiles(copy);
+  dlTestRemoveDb(path);
+  dlTestRemoveDb(copy);
 }
 
 static void indexTestHash(ProllyHash *h, int i){
@@ -721,9 +685,9 @@ static void test_gc_active_statements(void){
       int count = 1;
       int rc;
       snprintf(path, sizeof(path), "test_gc_active_%d_%d.db", reader, finish);
-      removeDbFiles(path);
+      dlTestRemoveDb(path);
       check("active_gc_open", sqlite3_open(path, &db)==SQLITE_OK);
-      check("active_gc_seed", execSql(db,
+      check("active_gc_seed", dlExecSqlQuiet(db,
           "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
           "INSERT INTO t VALUES(1,1),(2,2);"
           "SELECT dolt_commit('-Am','c1');"
@@ -739,10 +703,10 @@ static void test_gc_active_statements(void){
       check("active_gc_prepare",
             sqlite3_prepare_v2(db, readers[reader], -1, &stmt, 0)==SQLITE_OK);
       check("active_gc_unstepped_allows_gc",
-            execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+            dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
       check("active_gc_first_row", sqlite3_step(stmt)==SQLITE_ROW);
       check("active_gc_delete_branch",
-            execSql(db, "SELECT dolt_branch('-D','x')")==SQLITE_OK);
+            dlExecSqlQuiet(db, "SELECT dolt_branch('-D','x')")==SQLITE_OK);
       check("active_gc_prepare_gc", sqlite3_prepare_v2(
           db, "SELECT dolt_gc()", -1, &gc, 0)==SQLITE_OK);
       rc = sqlite3_step(gc);
@@ -766,14 +730,14 @@ static void test_gc_active_statements(void){
         stmt = 0;
       }
       check("active_gc_retry_after_reader",
-            execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+            dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
       check("active_gc_retry_collects_deleted_tip",
             storeHasChunk(path, &tip, &has)==SQLITE_OK && !has);
       sqlite3_finalize(stmt);
       check("active_gc_integrity",
-            strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+            strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
       check("active_gc_close", sqlite3_close(db)==SQLITE_OK);
-      removeDbFiles(path);
+      dlTestRemoveDb(path);
     }
   }
 }
@@ -793,11 +757,11 @@ static void test_moved_file_probe_no_mutate(void){
   int rc;
 
   printf("--- Moved-file probe: tail inspection does not mutate ChunkStore ---\n");
-  removeDbFiles(path);
-  removeDbFiles(foreignPath);
+  dlTestRemoveDb(path);
+  dlTestRemoveDb(foreignPath);
 
   check("probe_seed_open", sqlite3_open(path, &db)==SQLITE_OK);
-  check("probe_seed_sql", execSql(db,
+  check("probe_seed_sql", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'a');"
       "SELECT dolt_commit('-Am','c1');")==SQLITE_OK);
@@ -820,11 +784,11 @@ static void test_moved_file_probe_no_mutate(void){
 
   /* Peer amends on the old inode and GCs, sweeping origTip. */
   check("probe_peer_open", sqlite3_open(path, &db)==SQLITE_OK);
-  check("probe_peer_amend", execSql(db,
+  check("probe_peer_amend", dlExecSqlQuiet(db,
       "INSERT INTO t VALUES(2,'b');"
       "SELECT dolt_commit('-A','--amend','-m','c1-amend');")==SQLITE_OK);
   check("probe_peer_gc",
-        strstr(queryScalarText(db, "SELECT dolt_gc()"), "error")==0);
+        strstr(dlQueryScalarText(db, "SELECT dolt_gc()"), "error")==0);
   sqlite3_close(db);
   db = 0;
 
@@ -852,7 +816,7 @@ static void test_moved_file_probe_no_mutate(void){
   /* Now replace the path with a foreign database while cs still holds the
   ** grown old inode. Probe must report foreign and leave cs untouched. */
   check("probe_foreign_open", sqlite3_open(foreignPath, &db)==SQLITE_OK);
-  check("probe_foreign_seed", execSql(db,
+  check("probe_foreign_seed", dlExecSqlQuiet(db,
       "CREATE TABLE other(k INTEGER PRIMARY KEY);"
       "INSERT INTO other VALUES(99);"
       "SELECT dolt_commit('-Am','foreign');")==SQLITE_OK);
@@ -882,8 +846,8 @@ static void test_moved_file_probe_no_mutate(void){
 
 probe_done:
   if( db ) sqlite3_close(db);
-  removeDbFiles(path);
-  removeDbFiles(foreignPath);
+  dlTestRemoveDb(path);
+  dlTestRemoveDb(foreignPath);
 }
 
 static void test_pinned_snapshot_survives_peer_amend_gc(void){
@@ -897,11 +861,11 @@ static void test_pinned_snapshot_survives_peer_amend_gc(void){
   int rc;
 
   printf("--- Pinned snapshot: write upgrade after peer amend + GC preserves snapshot ---\n");
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 
   check("pinned_open_reader", sqlite3_open(path, &reader)==SQLITE_OK);
   check("pinned_open_peer", sqlite3_open(path, &peer)==SQLITE_OK);
-  check("pinned_seed", execSql(reader,
+  check("pinned_seed", dlExecSqlQuiet(reader,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'v1');"
       "SELECT dolt_commit('-Am','c1');"
@@ -909,54 +873,54 @@ static void test_pinned_snapshot_survives_peer_amend_gc(void){
       "SELECT dolt_commit('-Am','c2');")==SQLITE_OK);
   check("pinned_capture_tip", captureTip(reader, "main", &origTip)==SQLITE_OK);
   sqlite3_snprintf(sizeof(origHead), origHead, "%s",
-                   queryScalarText(reader, "SELECT dolt_hashof('HEAD')"));
+                   dlQueryScalarText(reader, "SELECT dolt_hashof('HEAD')"));
 
   /* Pin a read snapshot on reader. */
-  check("pinned_begin", execSql(reader, "BEGIN;")==SQLITE_OK);
+  check("pinned_begin", dlExecSqlQuiet(reader, "BEGIN;")==SQLITE_OK);
   check("pinned_read",
-        strcmp(queryScalarText(reader, "SELECT v FROM t WHERE id=2"), "v2")==0);
+        strcmp(dlQueryScalarText(reader, "SELECT v FROM t WHERE id=2"), "v2")==0);
 
   /* Peer amends c2 on the old inode and GCs, sweeping origTip. */
-  check("pinned_peer_amend", execSql(peer,
+  check("pinned_peer_amend", dlExecSqlQuiet(peer,
       "UPDATE t SET v='amended' WHERE id=2;"
       "SELECT dolt_commit('-A','--amend','-m','c2-amend');")==SQLITE_OK);
   check("pinned_peer_gc",
-        strstr(queryScalarText(peer, "SELECT dolt_gc()"), "error")==0);
+        strstr(dlQueryScalarText(peer, "SELECT dolt_gc()"), "error")==0);
   sqlite3_snprintf(sizeof(peerHead), peerHead, "%s",
-                   queryScalarText(peer, "SELECT dolt_hashof('HEAD')"));
+                   dlQueryScalarText(peer, "SELECT dolt_hashof('HEAD')"));
   check("pinned_head_changed", strcmp(origHead, peerHead)!=0);
   check("pinned_orig_tip_swept",
         storeHasChunk(path, &origTip, &has)==SQLITE_OK && !has);
 
   /* Write upgrade must fail with SQLITE_BUSY_SNAPSHOT and NOT mutate the
   ** pinned snapshot's refs or visible data. */
-  rc = execSql(reader, "INSERT INTO t VALUES(3,'v3');");
+  rc = dlExecSqlQuiet(reader, "INSERT INTO t VALUES(3,'v3');");
   check("pinned_upgrade_busy_snapshot",
         rc!=SQLITE_OK && sqlite3_extended_errcode(reader)==SQLITE_BUSY_SNAPSHOT);
   check("pinned_head_intact",
-        strcmp(queryScalarText(reader, "SELECT dolt_hashof('HEAD')"),
+        strcmp(dlQueryScalarText(reader, "SELECT dolt_hashof('HEAD')"),
                origHead)==0);
   check("pinned_branch_intact",
-        strcmp(queryScalarText(reader,
+        strcmp(dlQueryScalarText(reader,
                "SELECT hash FROM dolt_branches WHERE name='main'"),
                origHead)==0);
   check("pinned_row_intact",
-        strcmp(queryScalarText(reader, "SELECT v FROM t WHERE id=2"), "v2")==0);
+        strcmp(dlQueryScalarText(reader, "SELECT v FROM t WHERE id=2"), "v2")==0);
 
   /* Ending the pinned transaction lets reader adopt the peer's compacted DB. */
-  check("pinned_rollback", execSql(reader, "ROLLBACK;")==SQLITE_OK);
+  check("pinned_rollback", dlExecSqlQuiet(reader, "ROLLBACK;")==SQLITE_OK);
   check("pinned_after_rollback_head",
-        strcmp(queryScalarText(reader, "SELECT dolt_hashof('HEAD')"),
+        strcmp(dlQueryScalarText(reader, "SELECT dolt_hashof('HEAD')"),
                peerHead)==0);
   check("pinned_after_rollback_row",
-        strcmp(queryScalarText(reader, "SELECT v FROM t WHERE id=2"),
+        strcmp(dlQueryScalarText(reader, "SELECT v FROM t WHERE id=2"),
                "amended")==0);
   check("pinned_integrity",
-        strcmp(queryScalarText(reader, "PRAGMA integrity_check"), "ok")==0);
+        strcmp(dlQueryScalarText(reader, "PRAGMA integrity_check"), "ok")==0);
 
   sqlite3_close(peer);
   sqlite3_close(reader);
-  removeDbFiles(path);
+  dlTestRemoveDb(path);
 }
 
 int main(void){
@@ -976,6 +940,5 @@ int main(void){
   test_index_spool_read_error();
   test_index_over_2gib();
 
-  printf("\ngc_tip_survival_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

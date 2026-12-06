@@ -9,18 +9,7 @@
 #include "vdbeInt.h"
 #include "doltlite_internal.h"
 #include "pager_shim.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_sql.h"
 
 static void checkEq(const char *name, i64 got, i64 want){
   if( got==want ){
@@ -30,23 +19,6 @@ static void checkEq(const char *name, i64 got, i64 want){
     fprintf(stderr, "FAIL: %s: got %lld, want %lld\n", name,
             (long long)got, (long long)want);
   }
-}
-
-static int execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "SQL error: %s [%s]\n", zErr ? zErr : "?", zSql);
-    sqlite3_free(zErr);
-  }
-  return rc;
-}
-
-static void removeDb(const char *zPath){
-  char zLock[512];
-  remove(zPath);
-  sqlite3_snprintf(sizeof(zLock), zLock, ".%s-lock", zPath);
-  remove(zLock);
 }
 
 /* Collect the root pages of every table and index in the schema. */
@@ -78,17 +50,17 @@ static void oneShape(const char *zName, const char *zSchema, int nRow){
   int nRoot, i, rc, nErr = 0;
   char *zOut = 0;
 
-  removeDb("icc_test.db");
+  dlTestRemoveDb("icc_test.db");
   rc = sqlite3_open("icc_test.db", &db);
   check("open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db, zSchema)!=SQLITE_OK ){ sqlite3_close(db); nFail++; return; }
+  if( dlExecSql(db, zSchema)!=SQLITE_OK ){ sqlite3_close(db); nFail++; return; }
   zSql = sqlite3_mprintf(
       "WITH RECURSIVE s(x) AS ("
       "  SELECT 1 UNION ALL SELECT x+1 FROM s WHERE x<%d)"
       "INSERT INTO t(a,b) SELECT x, 'v'||x FROM s;", nRow);
-  rc = execSql(db, zSql);
+  rc = dlExecSql(db, zSql);
   sqlite3_free(zSql);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); nFail++; return; }
 
@@ -143,7 +115,7 @@ static void oneShape(const char *zName, const char *zSchema, int nRow){
 
   for(i=0; i<nRoot; i++) sqlite3_free(azName[i]);
   sqlite3_close(db);
-  removeDb("icc_test.db");
+  dlTestRemoveDb("icc_test.db");
 }
 
 /* A record wider than its table is the shape a merge left behind before the
@@ -162,12 +134,12 @@ static void wideRecord(int bShared){
   Pgno uRoot = 0;
   int rc;
 
-  removeDb("icc_wide.db");
+  dlTestRemoveDb("icc_wide.db");
   rc = sqlite3_open("icc_wide.db", &db);
   check("wide: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
-  if( execSql(db, "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
-                  "INSERT INTO t VALUES(1,'one');")!=SQLITE_OK ){
+  if( dlExecSql(db, "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
+                    "INSERT INTO t VALUES(1,'one');")!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
     return;
@@ -176,7 +148,7 @@ static void wideRecord(int bShared){
     /* Do not INSERT the all-NULL row. A trailing NULL is stored by leaving
     ** the field out, so that write is one field and is not wide in t. Plant
     ** the three-NULL record into both tables below. */
-    check("shared: setup", execSql(db,
+    check("shared: setup", dlExecSql(db,
         "DELETE FROM t;"
         "CREATE TABLE u(a INTEGER PRIMARY KEY, b TEXT, c TEXT);")==SQLITE_OK);
     check("shared: u root",
@@ -281,7 +253,7 @@ static void wideRecord(int bShared){
 
   /* The planted row is the one a later ADD COLUMN misreads: its default
   ** lands on the stale field, while the untouched row reads the default. */
-  check("wide: add column", execSql(db,
+  check("wide: add column", dlExecSql(db,
       "ALTER TABLE t ADD COLUMN p INTEGER DEFAULT 7;")==SQLITE_OK);
   if( sqlite3_prepare_v2(db, "SELECT count(*) FROM t WHERE p IS NULL", -1,
                          &pStmt, 0)==SQLITE_OK
@@ -294,7 +266,7 @@ static void wideRecord(int bShared){
   sqlite3_finalize(pStmt);
 
   sqlite3_close(db);
-  removeDb("icc_wide.db");
+  dlTestRemoveDb("icc_wide.db");
 }
 
 /* DROP COLUMN narrows the live schema before its row rewrite is flushed.
@@ -317,13 +289,13 @@ static void dropColumnInTxn(void){
   sqlite3 *db = 0;
   sqlite3_stmt *pStmt = 0;
 
-  removeDb("icc_drop.db");
+  dlTestRemoveDb("icc_drop.db");
   if( sqlite3_open("icc_drop.db", &db)!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
     return;
   }
-  check("drop: setup", execSql(db,
+  check("drop: setup", dlExecSql(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, c);"
       "INSERT INTO t VALUES(1,'a1','b1','c1'),(2,'a2','b2','c2');"
       "BEGIN;"
@@ -347,11 +319,11 @@ static void dropColumnInTxn(void){
     nFail += 2;
   }
   sqlite3_finalize(pStmt);
-  check("drop: commit", execSql(db, "COMMIT;")==SQLITE_OK);
+  check("drop: commit", dlExecSql(db, "COMMIT;")==SQLITE_OK);
   check("drop: after-commit integrity_check",
         pragmaIsOk(db, "PRAGMA integrity_check"));
   sqlite3_close(db);
-  removeDb("icc_drop.db");
+  dlTestRemoveDb("icc_drop.db");
 }
 
 static void sharedGraphReads(void){
@@ -362,10 +334,10 @@ static void sharedGraphReads(void){
   ProllyStats *pStats;
   int i;
 
-  removeDb("icc_reads.db");
+  dlTestRemoveDb("icc_reads.db");
   check("reads: open", sqlite3_open("icc_reads.db", &db)==SQLITE_OK);
   if( !db ) return;
-  check("reads: setup", execSql(db,
+  check("reads: setup", dlExecSql(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, p BLOB);"
       "WITH RECURSIVE s(x) AS (VALUES(1) UNION ALL"
       " SELECT x+1 FROM s WHERE x<1000)"
@@ -391,7 +363,7 @@ static void sharedGraphReads(void){
     }
   }
   sqlite3_close(db);
-  removeDb("icc_reads.db");
+  dlTestRemoveDb("icc_reads.db");
 }
 
 int main(void){
@@ -417,6 +389,5 @@ int main(void){
   sharedGraphReads();
   dropColumnInTxn();
 
-  printf("integrity_check_counts_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail==0 ? 0 : 1;
+  return dlTestSummary();
 }

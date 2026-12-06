@@ -35,7 +35,7 @@
 #endif
 #include "sortkey.h"
 #include "doltlite_remote.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_sql.h"
 
 typedef unsigned char u8;
 typedef unsigned int Pgno;
@@ -59,9 +59,6 @@ extern int btreeReadWorkingCatalog(
 extern int sqlite3BtreeProllyRangeRank(Btree*, Pgno, i64, i64*, i64*, i64*, i64*);
 extern int sqlite3BtreeHasPendingChanges(Btree*);
 
-static int nPass = 0;
-static int nFail = 0;
-static char gBuf[8192];
 static int gRegressionFaultCode = 0;
 static int gRegressionFaultHits = 0;
 
@@ -80,71 +77,12 @@ struct RegressionCase {
   void (*xRun)(void);
 };
 
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static const char *queryScalarText(sqlite3 *db, const char *sql){
-  sqlite3_stmt *stmt = 0;
-  int rc;
-  gBuf[0] = 0;
-  rc = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
-  if( rc!=SQLITE_OK ){
-    snprintf(gBuf, sizeof(gBuf), "ERROR: %s", sqlite3_errmsg(db));
-    return gBuf;
-  }
-  rc = sqlite3_step(stmt);
-  if( rc==SQLITE_ROW ){
-    const char *val = (const char*)sqlite3_column_text(stmt, 0);
-    if( val ) snprintf(gBuf, sizeof(gBuf), "%s", val);
-  }else if( rc!=SQLITE_DONE ){
-    snprintf(gBuf, sizeof(gBuf), "ERROR: %s", sqlite3_errmsg(db));
-  }
-  sqlite3_finalize(stmt);
-  return gBuf;
-}
-
-static sqlite3_int64 queryInt64(sqlite3 *db, const char *sql){
-  sqlite3_stmt *stmt = 0;
-  sqlite3_int64 v = 0;
-  if( sqlite3_prepare_v2(db, sql, -1, &stmt, 0)==SQLITE_OK
-   && sqlite3_step(stmt)==SQLITE_ROW ){
-    v = sqlite3_column_int64(stmt, 0);
-  }
-  sqlite3_finalize(stmt);
-  return v;
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "  SQL error: %s (rc=%d)\n  SQL: %s\n",
-            err ? err : "?", rc, sql);
-    sqlite3_free(err);
-  }
-  return rc;
-}
-
-static int execSqlSilent(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  sqlite3_free(err);
-  return rc;
-}
-
-static int open_db(const char *path, sqlite3 **ppDb){
-  int rc = sqlite3_open(path, ppDb);
-  if( rc==SQLITE_OK ){
-    sqlite3_busy_timeout(*ppDb, 5000);
-  }
-  return rc;
-}
+#define queryScalarText(db, sql) dlQueryScalarText((db), (sql))
+#define queryInt64(db, sql) dlQueryInt64((db), (sql), 0)
+#define execSql(db, sql) dlExecSql((db), (sql))
+#define execSqlSilent(db, sql) dlExecSqlQuiet((db), (sql))
+#define open_db(path, ppDb) dlOpenDb((path), (ppDb), 5000)
+#define removeDbFiles(path) dlTestRemoveDb((path))
 
 static int open_db_uri(const char *path, sqlite3 **ppDb){
   int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
@@ -157,7 +95,7 @@ static int open_db_uri(const char *path, sqlite3 **ppDb){
 
 static int execErr(sqlite3 *db, const char *sql, char *zErr, size_t nErr){
   char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
+  int rc = dlExecSqlErr(db, sql, &err);
   if( zErr && nErr>0 ){
     snprintf(zErr, nErr, "%s", err ? err : "");
   }
@@ -172,7 +110,6 @@ static sqlite3_int64 file_size_or_negative(const char *path){
 }
 
 static void make_dbpath(char *zBuf, size_t nBuf, const char *zBase);
-static void removeDbFiles(const char *path);
 
 static int backup_db(sqlite3 *src, sqlite3 *dest){
   sqlite3_backup *pBackup;
@@ -1115,7 +1052,6 @@ static void run_rowid_in_integer_literals_uses_rowset(void){
 }
 
 static void make_dbpath(char *zBuf, size_t nBuf, const char *zBase);
-static void removeDbFiles(const char *path);
 
 static void run_backup_safety(void){
   sqlite3 *srcBig = 0;
@@ -1959,17 +1895,6 @@ static void make_dbpath(char *zBuf, size_t nBuf, const char *zBase){
   snprintf(zBuf, nBuf, DOLTLITE_TEST_TMPDIR "/%s_%ld.db", zBase, (long)getpid());
 }
 
-static void removeDbFiles(const char *path){
-  char tmp[512];
-  remove(path);
-  snprintf(tmp, sizeof(tmp), "%s-wal", path);
-  remove(tmp);
-  snprintf(tmp, sizeof(tmp), "%s-shm", path);
-  remove(tmp);
-  snprintf(tmp, sizeof(tmp), "%s-journal", path);
-  remove(tmp);
-}
-
 static void checkBranchState(
   sqlite3 *db,
   const char *zPrefix,
@@ -2274,6 +2199,7 @@ static int failOpen(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile,
   int isGcTmp = nName>=7 && strcmp(zName+nName-7, "-gc-tmp")==0;
   int isDoltLiteLock = nName>=5 && strcmp(zName+nName-5, "-lock")==0;
 
+  (void)pVfs;
   memset(p, 0, sizeof(*p));
   if( gFailOpenMainOnce>0 && !isGcTmp && !isDoltLiteLock
    && (flags & SQLITE_OPEN_MAIN_DB)!=0
@@ -2475,10 +2401,13 @@ static void test_concurrent_refs_stale_reset_is_rejected(void){
            queryScalarText(db1, "SELECT dolt_commit('-A', '-m', 'second')"));
   check("second_commit_hash", strlen(secondCommit)==40);
 
-  snprintf(sql, sizeof(sql), "SELECT dolt_reset('%s')", firstCommit);
-  queryScalarText(db2, sql);
-  check("stale_reset_is_rejected",
-    strstr(gBuf, "ERROR")!=0 || strstr(gBuf, "conflict")!=0);
+  {
+    const char *res;
+    snprintf(sql, sizeof(sql), "SELECT dolt_reset('%s')", firstCommit);
+    res = queryScalarText(db2, sql);
+    check("stale_reset_is_rejected",
+      strstr(res, "ERROR")!=0 || strstr(res, "conflict")!=0);
+  }
   execSqlSilent(db2, "ROLLBACK");
 
   sqlite3_close(db1);
@@ -2523,9 +2452,12 @@ static void test_concurrent_refs_informed_reset_moves_branch(void){
     "SELECT dolt_commit('-A', '-m', 'second');")==SQLITE_OK);
 
   /* Unpinned db2 sees the peer commit; this reset is informed. */
-  snprintf(sql, sizeof(sql), "SELECT dolt_reset('%s')", firstCommit);
-  queryScalarText(db2, sql);
-  check("ir_reset_accepted", strstr(gBuf, "ERROR")==0 && strstr(gBuf, "conflict")==0);
+  {
+    const char *res;
+    snprintf(sql, sizeof(sql), "SELECT dolt_reset('%s')", firstCommit);
+    res = queryScalarText(db2, sql);
+    check("ir_reset_accepted", strstr(res, "ERROR")==0 && strstr(res, "conflict")==0);
+  }
 
   sqlite3_close(db1);
   sqlite3_close(db2);
@@ -2605,17 +2537,18 @@ static void test_concurrent_refs_hashof_sees_peer_commit(void){
 
   for(i=0; i<(int)(sizeof(azForm)/sizeof(azForm[0])); i++){
     char sql[128];
+    const char *after;
     snprintf(before, sizeof(before), "%s", queryScalarText(db2, azForm[i]));
     snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d)", 10+i);
     execSql(db1, sql);
     snprintf(peer, sizeof(peer), "%s",
              queryScalarText(db1, "SELECT dolt_commit('-A', '-m', 'peer')"));
-    queryScalarText(db2, azForm[i]);
+    after = queryScalarText(db2, azForm[i]);
     snprintf(name, sizeof(name), "hashof_form_%d_sees_peer_commit", i);
-    check(name, strlen(before)==40 && strcmp(gBuf, before)!=0);
+    check(name, strlen(before)==40 && strcmp(after, before)!=0);
     if( i<2 ){
       snprintf(name, sizeof(name), "hashof_form_%d_is_peer_commit", i);
-      check(name, strcmp(gBuf, peer)==0);
+      check(name, strcmp(after, peer)==0);
     }
   }
 
@@ -26536,7 +26469,5 @@ int main(int argc, char **argv){
     return 2;
   }
 
-  printf("\nResults: %d passed, %d failed out of %d tests\n",
-         nPass, nFail, nPass+nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
