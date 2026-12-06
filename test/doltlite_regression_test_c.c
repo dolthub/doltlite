@@ -17,6 +17,7 @@
 #include "prolly_chunk_walk.h"
 #include "doltlite_ancestor.h"
 #include "doltlite_internal.h"
+#include "doltlite_test_hooks.h"
 #include "doltlite_framed.h"
 #include "doltlite_constraint_violations.h"
 #include "doltlite_record.h"

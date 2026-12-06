@@ -607,21 +607,6 @@ int doltliteVtabConnectSimple(
   return SQLITE_OK;
 }
 
-int doltliteVtabConnectSchema(
-  sqlite3 *db, void *pAux, int argc, const char *const *argv,
-  sqlite3_vtab **ppVtab, char **pzErr
-){
-  DoltliteSimpleVtab *pVtab;
-  int rc;
-  (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, (const char*)pAux,
-                                 sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (DoltliteSimpleVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
-
 int doltliteVtabConnectSpec(
   sqlite3 *db, void *pAux, int argc, const char *const *argv,
   sqlite3_vtab **ppVtab, char **pzErr

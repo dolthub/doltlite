@@ -17,6 +17,7 @@ typedef struct DlRowDeletes DlRowDeletes;
 struct DlRowDeletes {
   DlRowDeleteBatch *a;
   int n;
+  int nAlloc;
 };
 
 static void dlReaderInit(DlByteReader *r, const u8 *data, int n){
@@ -442,22 +443,18 @@ static int dlRowDeletesQueue(void **ppDeletes, const char *zTableName, i64 iRowi
     if( strcmp(pDel->a[i].zTableName, zTableName)==0 ) break;
   }
   if( i==pDel->n ){
-    DlRowDeleteBatch *a = sqlite3_realloc64(pDel->a,
-        (sqlite3_uint64)(pDel->n+1)*sizeof(*a));
-    if( !a ) return SQLITE_NOMEM;
-    pDel->a = a;
-    memset(&a[i], 0, sizeof(a[i]));
-    a[i].zTableName = sqlite3_mprintf("%s", zTableName);
-    if( !a[i].zTableName ) return SQLITE_NOMEM;
+    if( DOLTLITE_GROW_ARRAY(&pDel->a, &pDel->nAlloc, pDel->n+1, 4)!=SQLITE_OK ){
+      return SQLITE_NOMEM;
+    }
+    memset(&pDel->a[i], 0, sizeof(pDel->a[i]));
+    pDel->a[i].zTableName = sqlite3_mprintf("%s", zTableName);
+    if( !pDel->a[i].zTableName ) return SQLITE_NOMEM;
     pDel->n++;
   }
   pBatch = &pDel->a[i];
-  if( pBatch->nRowid==pBatch->nAlloc ){
-    int nAlloc = pBatch->nAlloc ? pBatch->nAlloc*2 : 64;
-    i64 *a = sqlite3_realloc64(pBatch->aRowid, (sqlite3_uint64)nAlloc*sizeof(i64));
-    if( !a ) return SQLITE_NOMEM;
-    pBatch->aRowid = a;
-    pBatch->nAlloc = nAlloc;
+  if( DOLTLITE_GROW_ARRAY(&pBatch->aRowid, &pBatch->nAlloc,
+                          pBatch->nRowid+1, 64)!=SQLITE_OK ){
+    return SQLITE_NOMEM;
   }
   pBatch->aRowid[pBatch->nRowid++] = iRowid;
   return SQLITE_OK;

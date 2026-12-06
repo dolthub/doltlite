@@ -17,7 +17,7 @@ static int wsExtractFixedStr(const u8 *pSrc, char **pzOut){
   return SQLITE_OK;
 }
 
-static int btreeParseWorkingSetState(
+int btreeParseWorkingSetState(
   const u8 *data,
   int nData,
   int bAllocStrings,
@@ -71,85 +71,6 @@ static int btreeParseWorkingSetState(
   return SQLITE_OK;
 }
 
-static void wsZeroBlobOutputs(
-  ProllyHash *pWorkingCat,
-  ProllyHash *pWorkingCommit,
-  ProllyHash *pStaged,
-  u8 *pIsMerging,
-  ProllyHash *pMergeCommit,
-  ProllyHash *pConflicts,
-  u8 *pIsRebasing,
-  ProllyHash *pPreRebaseCat,
-  ProllyHash *pRebaseOnto,
-  char **pzRebaseOrigBranch,
-  char **pzRebaseReturnBranch,
-  ProllyHash *pConstraintViolations
-){
-  if( pWorkingCat ) memset(pWorkingCat, 0, sizeof(ProllyHash));
-  if( pWorkingCommit ) memset(pWorkingCommit, 0, sizeof(ProllyHash));
-  if( pStaged ) memset(pStaged, 0, sizeof(ProllyHash));
-  if( pIsMerging ) *pIsMerging = 0;
-  if( pMergeCommit ) memset(pMergeCommit, 0, sizeof(ProllyHash));
-  if( pConflicts ) memset(pConflicts, 0, sizeof(ProllyHash));
-  if( pIsRebasing ) *pIsRebasing = 0;
-  if( pPreRebaseCat ) memset(pPreRebaseCat, 0, sizeof(ProllyHash));
-  if( pRebaseOnto ) memset(pRebaseOnto, 0, sizeof(ProllyHash));
-  if( pzRebaseOrigBranch ) *pzRebaseOrigBranch = 0;
-  if( pzRebaseReturnBranch ) *pzRebaseReturnBranch = 0;
-  if( pConstraintViolations ) memset(pConstraintViolations, 0, sizeof(ProllyHash));
-}
-
-int btreeParseWorkingSetBlob(
-  const u8 *data,
-  int nData,
-  ProllyHash *pWorkingCat,
-  ProllyHash *pWorkingCommit,
-  ProllyHash *pStaged,
-  u8 *pIsMerging,
-  ProllyHash *pMergeCommit,
-  ProllyHash *pConflicts,
-  u8 *pIsRebasing,
-  ProllyHash *pPreRebaseCat,
-  ProllyHash *pRebaseOnto,
-  char **pzRebaseOrigBranch,
-  char **pzRebaseReturnBranch,
-  ProllyHash *pConstraintViolations
-){
-  BtreeBranchState state;
-  int bAllocStrings = (pzRebaseOrigBranch!=0 || pzRebaseReturnBranch!=0);
-  int rc;
-
-  wsZeroBlobOutputs(pWorkingCat, pWorkingCommit, pStaged, pIsMerging,
-                    pMergeCommit, pConflicts, pIsRebasing, pPreRebaseCat,
-                    pRebaseOnto, pzRebaseOrigBranch, pzRebaseReturnBranch,
-                    pConstraintViolations);
-  rc = btreeParseWorkingSetState(data, nData, bAllocStrings, &state);
-  if( rc!=SQLITE_OK ){
-    btreeClearBranchState(&state);
-    return rc;
-  }
-  if( pWorkingCat ) *pWorkingCat = state.catalog;
-  if( pWorkingCommit ) *pWorkingCommit = state.headCommit;
-  if( pStaged ) *pStaged = state.stagedCatalog;
-  if( pIsMerging ) *pIsMerging = state.isMerging;
-  if( pMergeCommit ) *pMergeCommit = state.mergeCommit;
-  if( pConflicts ) *pConflicts = state.conflictsCatalog;
-  if( pIsRebasing ) *pIsRebasing = state.isRebasing;
-  if( pPreRebaseCat ) *pPreRebaseCat = state.preRebaseCatalog;
-  if( pRebaseOnto ) *pRebaseOnto = state.rebaseOnto;
-  if( pzRebaseOrigBranch ){
-    *pzRebaseOrigBranch = state.zRebaseOrigBranch;
-    state.zRebaseOrigBranch = 0;
-  }
-  if( pzRebaseReturnBranch ){
-    *pzRebaseReturnBranch = state.zRebaseReturnBranch;
-    state.zRebaseReturnBranch = 0;
-  }
-  if( pConstraintViolations ) *pConstraintViolations = state.constraintViolations;
-  btreeClearBranchState(&state);
-  return SQLITE_OK;
-}
-
 static int btreeLoadWorkingSetRaw(
   ChunkStore *cs,
   const char *zBranch,
@@ -169,7 +90,7 @@ static int btreeLoadWorkingSetRaw(
   return chunkStoreGet(cs, &wsHash, ppData, pnData);
 }
 
-static int btreeLoadWorkingSetState(
+int btreeLoadWorkingSetState(
   ChunkStore *cs,
   const char *zBranch,
   int bAllocStrings,
@@ -183,40 +104,6 @@ static int btreeLoadWorkingSetState(
   rc = btreeLoadWorkingSetRaw(cs, zBranch, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
   rc = btreeParseWorkingSetState(data, nData, bAllocStrings, pState);
-  sqlite3_free(data);
-  return rc;
-}
-
-int btreeLoadWorkingSetBlob(
-  ChunkStore *cs,
-  const char *zBranch,
-  ProllyHash *pWorkingCat,
-  ProllyHash *pWorkingCommit,
-  ProllyHash *pStaged,
-  u8 *pIsMerging,
-  ProllyHash *pMergeCommit,
-  ProllyHash *pConflicts,
-  u8 *pIsRebasing,
-  ProllyHash *pPreRebaseCat,
-  ProllyHash *pRebaseOnto,
-  char **pzRebaseOrigBranch,
-  char **pzRebaseReturnBranch,
-  ProllyHash *pConstraintViolations
-){
-  u8 *data = 0;
-  int nData = 0;
-  int rc;
-
-  wsZeroBlobOutputs(pWorkingCat, pWorkingCommit, pStaged, pIsMerging,
-                    pMergeCommit, pConflicts, pIsRebasing, pPreRebaseCat,
-                    pRebaseOnto, pzRebaseOrigBranch, pzRebaseReturnBranch,
-                    pConstraintViolations);
-  rc = btreeLoadWorkingSetRaw(cs, zBranch, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = btreeParseWorkingSetBlob(
-      data, nData, pWorkingCat, pWorkingCommit, pStaged, pIsMerging,
-      pMergeCommit, pConflicts, pIsRebasing, pPreRebaseCat, pRebaseOnto,
-      pzRebaseOrigBranch, pzRebaseReturnBranch, pConstraintViolations);
   sqlite3_free(data);
   return rc;
 }

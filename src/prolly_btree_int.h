@@ -16,6 +16,7 @@
 #include "pager_shim.h"
 #include "doltlite_commit.h"
 #include "doltlite_catalog_types.h"
+#include "prolly_btree_bridge.h"
 #include "record_codec.h"
 #include "sortkey.h"
 #include "btree_orig_api.h"
@@ -24,13 +25,7 @@
 #include <string.h>
 #include <assert.h>
 
-void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead);
-char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName);
 int doltliteUpdateSchemaHashesForBtree(Btree *pBtree);
-int doltliteLoadLiveSchemaSql(sqlite3 *db, const char *zType,
-                              const char *zDb,
-                              const char *zName, const char *zTblName,
-                              char **pzSql);
 #define OPEN_REVISION_MISSING_NONE  0
 #define OPEN_REVISION_MISSING_HASH  1   /* bare commit hash absent locally */
 #define OPEN_REVISION_MISSING_CHUNK 2   /* a ref reaches an absent commit */
@@ -38,8 +33,6 @@ int doltliteResolveOpenRevision(
   ChunkStore*, const char*, ProllyHash*, ProllyHash*, char**, int*
 );
 int doltliteStoreLacksRefCommit(ChunkStore*);
-int doltliteResolveTableName(sqlite3 *db, const char *zTable, Pgno *piTable);
-char *doltliteResolveTableNumber(sqlite3 *db, Pgno iTable);
 
 #ifndef TRANS_NONE
 #define TRANS_NONE  0
@@ -639,7 +632,6 @@ int prollyBtreeCommit(Btree*);
 int prollyBtreeRollback(Btree*, int, int);
 int prollyBtreeBeginStmt(Btree*, int);
 int prollyBtreeSavepoint(Btree*, int, int);
-int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db);
 
 int prollyBtCursorFirst(BtCursor*, int*);
 int prollyBtCursorLast(BtCursor*, int*);
@@ -698,11 +690,12 @@ struct BtreeBranchState {
   u8 isMerging;
   u8 isRebasing;
 };
+int btreeParseWorkingSetState(const u8 *data, int nData, int bAllocStrings,
+                              BtreeBranchState *pState);
+int btreeLoadWorkingSetState(ChunkStore *cs, const char *zBranch,
+                             int bAllocStrings, BtreeBranchState *pState);
 int btreeLoadBranchState(ChunkStore*, const char*, int, BtreeBranchState*);
 void btreeClearBranchState(BtreeBranchState*);
-int btreeLoadWorkingSetBlob(ChunkStore*, const char*, ProllyHash*, ProllyHash*,
-                            ProllyHash*, u8*, ProllyHash*, ProllyHash*, u8*,
-                            ProllyHash*, ProllyHash*, char**, char**, ProllyHash*);
 int btreeFillWorkingSetState(u8 *buf, const BtreeBranchState *pState);
 int btreeStoreWorkingSetState(ChunkStore *cs, const char *zBranch,
                               const BtreeBranchState *pState);
@@ -770,14 +763,8 @@ int loadSchemaCatalogRows(
   ProllyHash *pMasterRoot,
   u8 *pMasterFlags
 );
-int doltliteCatalogReadMeta(sqlite3*, const ProllyHash*, u32*, u32*);
-int doltliteSerializeCatalogEntries(
-  sqlite3*, struct TableEntry*, int, u8**, int*
-);
-
 int serializeCatalog(Btree*, u8**, int*);
 int doltliteFlushAndSerializeBtreeCatalog(Btree*, u8**, int*);
-int doltliteBtreeTxnWrote(Btree*);
 int doltliteVcScanSwapCheck(sqlite3*, const ProllyHash*);
 int serializeCatalogForCommit(Btree*, u8**, int*);
 int deserializeCatalog(Btree*, const u8*, int);
@@ -827,21 +814,12 @@ int orderedMutMapEntryAt(ProllyMutMap*, int, ProllyMutMapEntry**);
 int unpackedRecordCanUseIntSortKey(BtCursor*, UnpackedRecord*, int);
 int sortKeyFromUnpackedIntRecordBuffer(UnpackedRecord*, int, u8**, int*, int*);
 int prollyInvokeBusyHandler(void*);
-void doltliteVcCommandInstalled(sqlite3*);
-void doltliteTestPause(const char *zEnv);
-ChunkStore *doltliteGetChunkStore(sqlite3*);
-ChunkStore *doltliteBtreeChunkStore(Btree*);
-ProllyCache *doltliteBtreeCache(Btree*);
 void doltliteBtreeBackupStart(Btree*);
 void doltliteBtreeBackupFinish(Btree*);
 void doltliteInvalidateBtreeWorkingState(Btree*);
 int doltliteBtreePrepareBackupBranch(Btree*, ChunkStore*, char**, ProllyHash*);
 void doltliteBtreeInstallBackupBranch(Btree*, char*);
-BtShared *doltliteGetBtShared(sqlite3*);
-ProllyCache *doltliteGetCache(sqlite3*);
 int doltliteRegister(sqlite3*);
-int doltliteSeedStoreIfNeeded(sqlite3*, ChunkStore*, const char*,
-                              ProllyHash*, int*);
 
 
 static SQLITE_INLINE void cursorCurrentTreeValue(

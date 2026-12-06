@@ -278,9 +278,9 @@ if {$doltlite} {
     prolly_cache.h prolly_check.h prolly_chunk_walk.h prolly_chunker.h prolly_cursor.h
     prolly_diff.h prolly_encoding.h prolly_hash.h prolly_hashset.h prolly_mutate.h
     prolly_mutmap.h prolly_node.h prolly_record.h prolly_stats.h prolly_three_way_diff.h
-    prolly_three_way_merge.h prolly_xxhash.h prolly_btree_int.h
+    prolly_three_way_merge.h prolly_xxhash.h prolly_btree_bridge.h prolly_btree_int.h
     doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_commit.h
-    doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_framed.h doltlite_ignore.h doltlite_internal.h
+    doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_export_int.h doltlite_framed.h doltlite_ignore.h doltlite_internal.h doltlite_test_hooks.h
     doltlite_branch_int.h doltlite_merge_int.h doltlite_merge_constraints_int.h
     doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h
     doltlite_record.h doltlite_remote.h doltlite_remote_int.h doltlite_vtab_util.h

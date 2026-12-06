@@ -78,12 +78,8 @@ static int masterCollectViewTriggerRows(
     rc = masterRowCanonical(pVal, nVal, &z);
     if( rc!=SQLITE_OK ) break;
     if( z ){
-      if( n>=nAlloc ){
-        int nNew = nAlloc ? nAlloc*2 : 8;
-        char **aNew = sqlite3_realloc(az, nNew*(int)sizeof(char*));
-        if( !aNew ){ sqlite3_free(z); rc = SQLITE_NOMEM; break; }
-        az = aNew; nAlloc = nNew;
-      }
+      rc = DOLTLITE_GROW_ARRAY(&az, &nAlloc, n+1, 8);
+      if( rc!=SQLITE_OK ){ sqlite3_free(z); break; }
       az[n++] = z;
     }
     rc = prollyCursorNext(&cur);
