@@ -60,6 +60,7 @@ do
   require_file "$base" "doltlite merge must stay split (catalog/pass1/pass2/rows/schema)"
 done
 require_file "doltlite_merge_cmd.c" "expected doltlite merge command module"
+require_file "doltlite_merge_working.c" "doltlite merge working-tree overlay must stay split"
 for base in \
   doltlite_merge_constraints.c \
   doltlite_merge_constraints_unique.c \
@@ -158,7 +159,9 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_merge_schema.c)              check_line_cap "$f" 1800 "doltlite merge core modules" ;;
     doltlite_merge_index_key.c)           check_line_cap "$f" 1400 "$base" ;;
     doltlite_merge_generated.c)           check_line_cap "$f" 1100 "$base" ;;
-    doltlite_merge_vbase.c)               check_line_cap "$f" 600  "$base" ;;
+    doltlite_merge_cmd.c)                 check_line_cap "$f" 1400 "$base" ;;
+    doltlite_merge_working.c)             check_line_cap "$f" 1000 "$base" ;;
+    doltlite_merge_vbase.c)               check_line_cap "$f" 750  "$base" ;;
     doltlite_merge_constraints_fk.c)      check_line_cap "$f" 1750 "$base" ;;
     doltlite_merge_constraints_check.c)   check_line_cap "$f" 1600 "$base" ;;
     doltlite_merge_constraints.c)         check_line_cap "$f" 1600 "$base" ;;

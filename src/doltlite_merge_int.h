@@ -739,9 +739,11 @@ struct VirtualBaseMerge {
   VirtualBaseCells *pCollect;
   int bRefuse;
 };
-VirtualBaseCells *doltliteVirtualBaseCellsNew(void);
 void doltliteVirtualBaseCellsFree(VirtualBaseCells *p);
-int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc);
+int mergeRefVirtualBase(
+  sqlite3 *db, const ProllyHash *pLeft, const ProllyHash *pRight,
+  int depth, ProllyHash *pBase, VirtualBaseCells **ppCells, char **pzErr
+);
 int doltliteVirtualBaseMergeChecks(sqlite3 *db, const char *zTable);
 int doltliteVirtualBaseMergeTouches(sqlite3 *db, const char *zTable);
 
@@ -879,6 +881,37 @@ int doltliteAbortLockedResetAndPersist(
   const ProllyHash *pViolations,
   const ProllyHash *pRewindHead,
   const ProllyHash *pRewindHeadCatalog
+);
+
+typedef struct MergePostActions MergePostActions;
+struct MergePostActions {
+  SchemaMergeAction *aSchema; int nSchema;
+  char **azReindex; int nReindex;
+  char **azRebuild; int nRebuild;
+};
+void mergePostActionsClear(MergePostActions *p);
+
+int mergeSplitWorkingCatalog(
+  sqlite3 *db, const ProllyHash *pBase, const ProllyHash *pTrackedBase,
+  int bIgnoreListed, ProllyHash *pTracked, ProllyHash *pIgnored, char **pzErr
+);
+int mergeStagedDiffersFromWorking(
+  sqlite3 *db, const ProllyHash *pStaged, const ProllyHash *pWorking,
+  struct TableEntry *aTables, int nTables, const char **pzDiff
+);
+int mergeFindLocalTables(
+  sqlite3 *db, const ProllyHash *pHead, const ProllyHash *pWorking,
+  const ProllyHash *pTheirHead, struct TableEntry **paLocal, int *pnLocal,
+  int bRefuse, char **pzErr
+);
+int mergeCopyLocalTables(
+  sqlite3 *db, const ProllyHash *pSource, const ProllyHash *pTarget,
+  struct TableEntry *aLocal, int nLocal, ProllyHash *pOut, char **pzErr
+);
+int mergeOverlayWorking(
+  sqlite3 *db, const ProllyHash *pBase, const ProllyHash *pIgnored,
+  const ProllyHash *pLocalCatalog, struct TableEntry *aLocal, int nLocal,
+  int bSwitch, ProllyHash *pWorking, char **pzErr
 );
 
 #endif /* DOLTLITE_MERGE_INT_H */

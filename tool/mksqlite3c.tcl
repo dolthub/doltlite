@@ -1014,7 +1014,7 @@ proc emit_doltlite_engine_block {} {
     pager_shim.c sortkey.c doltlite_chunk_source.c
     doltlite_creds.c doltlite_tls.c
     doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
-    doltlite_reset.c doltlite_merge_cmd.c doltlite_cherry_pick.c
+    doltlite_reset.c doltlite_merge_cmd.c doltlite_merge_working.c doltlite_cherry_pick.c
     doltlite_revert.c doltlite_rebase_plan.c doltlite_rebase_replay.c doltlite_rebase.c doltlite_config.c
     doltlite_commit.c doltlite_ref.c doltlite_log.c
     doltlite_commit_ancestors.c doltlite_status.c doltlite_merge_status.c doltlite_diff.c doltlite_diff_table.c
