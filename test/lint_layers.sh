@@ -67,6 +67,12 @@ do
   require_file "$base" "doltlite merge constraints must stay split (shared/unique/check/fk)"
 done
 require_file "doltlite_merge_constraints_int.h" "merge constraints private header"
+require_file "prolly_btree_bridge.h"            "prolly/doltlite bridge header must stay split"
+require_file "doltlite_vtab_util.c"             "shared vtab helpers must stay out-of-line"
+require_file "doltlite_framed.h"                "framed delete helpers header must stay split"
+require_file "doltlite_checkout_int.h"          "checkout internal header must stay split"
+require_file "doltlite_export_int.h"            "dump/patch export internal header must stay split"
+require_file "doltlite_test_hooks.h"            "test-only hooks header must stay split"
 require_file "doltlite_patch_schema.c"          "dolt_patch schema/DDL must stay split"
 require_file "doltlite_patch_int.h"             "dolt_patch private header"
 require_file "doltlite_remotesrv_http.c"        "remotesrv HTTP/route/refs layer must stay split"
@@ -89,18 +95,19 @@ for f in "$SRCDIR"/prolly_*.c; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
   case "$base" in
-    prolly_btree_txn.c)               check_line_cap "$f" 3350 "$base" ;;
-    prolly_btree_mutation.c)          check_line_cap "$f" 2850 "$base" ;;
-    prolly_btree_state.c)             check_line_cap "$f" 2550 "$base" ;;
+    prolly_btree_txn.c)               check_line_cap "$f" 3200 "$base" ;;
+    prolly_btree_mutation.c)          check_line_cap "$f" 2800 "$base" ;;
+    prolly_btree_state.c)             check_line_cap "$f" 2400 "$base" ;;
+    prolly_btree.c)                   check_line_cap "$f" 1750 "$base" ;;
     prolly_btree_catalog_serialize.c) check_line_cap "$f" 1750 "$base" ;;
     prolly_btree_cursor_seek.c)       check_line_cap "$f" 1700 "$base" ;;
-    prolly_btree_catalog.c)           check_line_cap "$f" 1300 "$base" ;;
+    prolly_btree_catalog.c)           check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_open.c)              check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_cursor.c)            check_line_cap "$f" 1250 "$base" ;;
     prolly_btree_cursor_payload.c)    check_line_cap "$f" 1200 "$base" ;;
     prolly_btree_check.c)             check_line_cap "$f" 900  "$base" ;;
     prolly_btree_cursor_count.c)      check_line_cap "$f" 900  "$base" ;;
-    prolly_btree_catalog_stage.c)     check_line_cap "$f" 650  "$base" ;;
+    prolly_btree_catalog_stage.c)     check_line_cap "$f" 600  "$base" ;;
     prolly_btree*.c)               check_line_cap "$f" 1800 "Prolly B-tree modules" ;;
     *)                             check_line_cap "$f" 1900 "Prolly modules" ;;
   esac
@@ -111,7 +118,8 @@ for f in "$SRCDIR"/chunk_*.c; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
   case "$base" in
-    chunk_store.c)          check_line_cap "$f" 1700 "$base" ;;
+    chunk_wal.c)            check_line_cap "$f" 1650 "$base" ;;
+    chunk_store.c)          check_line_cap "$f" 1600 "$base" ;;
     chunk_store_io.c)       check_line_cap "$f" 1300 "$base" ;;
     chunk_store_copy.c)     check_line_cap "$f" 500  "$base" ;;
     chunk_store_lock.c)     check_line_cap "$f" 1500 "$base" ;;
@@ -122,22 +130,19 @@ for f in "$SRCDIR"/chunk_*.c; do
 done
 
 # Line-count ceilings for DoltLite modules.
-# Explicit grandfather caps cover legacy >2200-line modules; split merge,
-# constraint, checkout, branch, and mid-size modules have tighter per-file
-# caps; all other doltlite*.c modules must stay at or below 2200 lines.
+# All doltlite*.c modules must stay at or below 2200 lines; split merge,
+# constraint, checkout, branch, remote, rebase, conflicts, patch, and
+# mid-size modules have tighter per-file caps.
 for f in "$SRCDIR"/doltlite*.c; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
   case "$base" in
-    # Legacy >2200 grandfather ceilings
-    doltlite_merge_cmd.c)                 check_line_cap "$f" 2350 "doltlite merge cmd" ;;
-
     # Mid-size modules locked near post-dedup size
-    doltlite_commit_cmd.c)                check_line_cap "$f" 2100 "$base" ;;
-    doltlite_gc.c)                        check_line_cap "$f" 2100 "$base" ;;
-    doltlite_diff_stat.c)                 check_line_cap "$f" 2050 "$base" ;;
+    doltlite_gc.c)                        check_line_cap "$f" 2050 "$base" ;;
+    doltlite_commit_cmd.c)                check_line_cap "$f" 2000 "$base" ;;
+    doltlite_diff_stat.c)                 check_line_cap "$f" 2000 "$base" ;;
     doltlite_core.c)                      check_line_cap "$f" 2000 "$base" ;;
-    doltlite_cmd.c)                       check_line_cap "$f" 2000 "$base" ;;
+    doltlite_cmd.c)                       check_line_cap "$f" 1850 "$base" ;;
 
     # Split merge core & constraint modules
     doltlite_merge.c|\
@@ -158,7 +163,7 @@ for f in "$SRCDIR"/doltlite*.c; do
     # Other required split modules
     doltlite_rebase.c)                    check_line_cap "$f" 1850 "$base" ;;
     doltlite_remotesrv_http.c)            check_line_cap "$f" 1800 "$base" ;;
-    doltlite_remotesrv.c)                 check_line_cap "$f" 1400 "$base" ;;
+    doltlite_remotesrv.c)                 check_line_cap "$f" 1250 "$base" ;;
     doltlite_rebase_replay.c)             check_line_cap "$f" 1350 "$base" ;;
     doltlite_rebase_plan.c)               check_line_cap "$f" 1050 "$base" ;;
     doltlite_conflicts_resolve.c)         check_line_cap "$f" 1500 "$base" ;;
@@ -166,17 +171,22 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_remote_sync_sql.c)           check_line_cap "$f" 1800 "$base" ;;
     doltlite_checkout.c)                  check_line_cap "$f" 1750 "$base" ;;
     doltlite_patch.c)                     check_line_cap "$f" 1700 "$base" ;;
-    doltlite_remote_sql.c)                check_line_cap "$f" 1450 "$base" ;;
+    doltlite_vtab_util.c)                 check_line_cap "$f" 1500 "$base" ;;
+    doltlite_remote_sql.c)                check_line_cap "$f" 1400 "$base" ;;
     doltlite_patch_schema.c)              check_line_cap "$f" 1150 "$base" ;;
     doltlite_creds_sql.c)                 check_line_cap "$f" 600  "$base" ;;
     doltlite_branches.c)                  check_line_cap "$f" 600  "$base" ;;
-    doltlite_remote.c)                    check_line_cap "$f" 1600 "$base" ;;
+    doltlite_remote.c)                    check_line_cap "$f" 1550 "$base" ;;
     doltlite_remote_ops.c)                check_line_cap "$f" 2000 "$base" ;;
 
     # Global ceiling for all other doltlite*.c modules
     *)                                    check_line_cap "$f" 2200 "doltlite modules" ;;
   esac
 done
+
+# Line-count ceilings for slimmed shared DoltLite headers.
+[ -f "$SRCDIR/doltlite_internal.h" ] && check_line_cap "$SRCDIR/doltlite_internal.h" 1400 "doltlite_internal.h"
+[ -f "$SRCDIR/doltlite_vtab_util.h" ] && check_line_cap "$SRCDIR/doltlite_vtab_util.h" 250 "doltlite_vtab_util.h"
 
 for f in "$SRCDIR"/prolly_*.c; do
   while IFS= read -r line; do
