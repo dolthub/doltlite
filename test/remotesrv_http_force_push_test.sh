@@ -1,60 +1,11 @@
 #!/usr/bin/env bash
 set -uo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
-
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-http-force.XXXXXX")"
-SRV_PID=""
-cleanup() {
-  [ -n "$SRV_PID" ] && { stop_process "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; }
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-check() {
-  local desc="$1" expected="${2//$'\r'/}" actual="${3//$'\r'/}"
-  if [ "$expected" = "$actual" ]; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    expected: |$(echo "$expected" | head -5)|"
-    echo "    actual:   |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
-check_match() {
-  local desc="$1" pattern="$2" actual="${3//$'\r'/}"
-  if echo "$actual" | grep -qE "$pattern"; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    pattern: |$pattern|"
-    echo "    actual:  |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
+remotesrv_init "doltlite-http-force" "${1:-}" "${2:-}"
 
 mkdir -p "$TMP/srv"
-"$REMOTESRV" -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv.log" 2>&1 &
-SRV_PID=$!
-SRV_PORT=""
-for _ in $(seq 1 50); do
-  SRV_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv.log" | head -1)"
-  [ -n "$SRV_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$SRV_PORT" ]; then
-  echo "FAIL: server did not start"; cat "$TMP/srv.log"; exit 1
-fi
+remotesrv_start "$TMP/srv.log" SRV_PID SRV_PORT -- "$TMP/srv"
 
 DB="$DOLTLITE"
 URL="http://127.0.0.1:$SRV_PORT/repo.db"
@@ -150,8 +101,4 @@ check "HTTP lease allows the rewind after fetch" "0
 result=$("$DB" "$TMP/srv/repo.db/feature" "SELECT message FROM dolt_log LIMIT 1;")
 check "HTTP lease publishes the rewound tip" "feature a" "$result"
 
-echo ""
-echo "======================================="
-echo "Results: $pass passed, $fail failed"
-echo "======================================="
-[ "$fail" -eq 0 ] && exit 0 || exit 1
+remotesrv_finish

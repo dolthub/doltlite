@@ -1,54 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
-
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-remotesrv-conc.XXXXXX")"
-SRV_PID=""
-cleanup() {
-  if [ -n "$SRV_PID" ]; then
-    stop_process "$SRV_PID" 2>/dev/null || true
-    wait "$SRV_PID" 2>/dev/null || true
-  fi
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-
-check() {
-  local desc="$1" expected="${2//$'\r'/}" actual="${3//$'\r'/}"
-  if [ "$expected" = "$actual" ]; then
-    echo "  PASS: $desc"
-    pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    expected: |$expected|"
-    echo "    actual:   |$actual|"
-    fail=$((fail+1))
-  fi
-}
-
-check_match() {
-  local desc="$1" pattern="$2" actual="${3//$'\r'/}"
-  if echo "$actual" | grep -qE "$pattern"; then
-    echo "  PASS: $desc"
-    pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    pattern: |$pattern|"
-    echo "    actual:  |$actual|"
-    fail=$((fail+1))
-  fi
-}
+remotesrv_init "doltlite-remotesrv-conc" "${1:-}" "${2:-}"
 
 run_push_waiting() {
   local db="$1" branch="$2" gate="$3" out="$4"
@@ -77,20 +31,7 @@ push_until_success() {
 }
 
 mkdir -p "$TMP/srv"
-"$REMOTESRV" -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv.log" 2>&1 &
-SRV_PID=$!
-
-PORT=""
-for _ in $(seq 1 50); do
-  PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv.log" | head -1)"
-  [ -n "$PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PORT" ]; then
-  echo "FAIL: server did not start"
-  cat "$TMP/srv.log"
-  exit 1
-fi
+remotesrv_start "$TMP/srv.log" SRV_PID PORT -- "$TMP/srv"
 
 URL="http://127.0.0.1:$PORT/repo.db"
 
@@ -299,8 +240,4 @@ new generation" "$result"
     ;;
 esac
 
-echo ""
-echo "======================================="
-echo "Results: $pass passed, $fail failed"
-echo "======================================="
-[ "$fail" -eq 0 ]
+remotesrv_finish

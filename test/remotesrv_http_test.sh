@@ -7,76 +7,17 @@
 # for malformed framing, unknown endpoints, or 5xx responses, and the suite
 # fails if a single one is recorded.
 set -uo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not available"
-  exit 0
-fi
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-remotesrv-http.XXXXXX")"
-SRV_PID=""
-PROXY_PID=""
-cleanup() {
-  [ -n "$PROXY_PID" ] && { stop_process "$PROXY_PID" 2>/dev/null || true; wait "$PROXY_PID" 2>/dev/null || true; }
-  [ -n "$SRV_PID" ] && { stop_process "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; }
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-check() {
-  local desc="$1" expected="${2//$'\r'/}" actual="${3//$'\r'/}"
-  if [ "$expected" = "$actual" ]; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    expected: |$(echo "$expected" | head -5)|"
-    echo "    actual:   |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
-check_match() {
-  local desc="$1" pattern="$2" actual="${3//$'\r'/}"
-  if echo "$actual" | grep -qE "$pattern"; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    pattern: |$pattern|"
-    echo "    actual:  |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
+remotesrv_require_python3
+remotesrv_init "doltlite-remotesrv-http" "${1:-}" "${2:-}"
 
 start_server() {
-  "$REMOTESRV" -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv.log" 2>&1 &
-  SRV_PID=$!
-  SRV_PORT=""
-  for _ in $(seq 1 50); do
-    SRV_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv.log" | head -1)"
-    [ -n "$SRV_PORT" ] && break
-    sleep 0.1
-  done
-  if [ -z "$SRV_PORT" ]; then
-    echo "FAIL: server did not start"; cat "$TMP/srv.log"; exit 1
-  fi
+  remotesrv_start "$TMP/srv.log" SRV_PID SRV_PORT -- "$TMP/srv"
 }
 
 restart_server_same_port() {
-  "$REMOTESRV" -p "$SRV_PORT" --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv2.log" 2>&1 &
-  SRV_PID=$!
-  for _ in $(seq 1 50); do
-    grep -q "$SRV_PORT" "$TMP/srv2.log" 2>/dev/null && break
-    sleep 0.1
-  done
+  remotesrv_start "$TMP/srv2.log" SRV_PID SRV_PORT -- -p "$SRV_PORT" "$TMP/srv"
 }
 
 mkdir -p "$TMP/srv"
@@ -197,18 +138,8 @@ for i in $(seq 1 14); do
   LONG_DIR="$LONG_DIR/$(printf 'd%02d_' "$i")aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 done
 mkdir -p "$LONG_DIR"
-"$REMOTESRV" -p 0 --bind 127.0.0.1 "$LONG_DIR" >"$TMP/longsrv.log" 2>&1 &
-LONG_SRV_PID=$!
-LONG_SRV_PORT=""
-for _ in $(seq 1 50); do
-  LONG_SRV_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/longsrv.log" | head -1)"
-  [ -n "$LONG_SRV_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$LONG_SRV_PORT" ]; then
-  echo "FAIL: long-dir server did not start"; cat "$TMP/longsrv.log"; fail=$((fail+1))
-else
-  result=$(python3 - "$LONG_SRV_PORT" "$LONG_DIR" <<'PY'
+remotesrv_start "$TMP/longsrv.log" LONG_SRV_PID LONG_SRV_PORT -- "$LONG_DIR"
+result=$(python3 - "$LONG_SRV_PORT" "$LONG_DIR" <<'PY'
 import os
 import socket
 import sys
@@ -245,14 +176,12 @@ print(f"short={status_of(short_db)}")
 print(f"exact_1024={status_of(exact_limit_db)}")
 print(f"overlong={status_of(overlong_db)}")
 PY
-  )
-  check "overlong db path rejected with 400" \
+)
+check "overlong db path rejected with 400" \
 "short=200
 exact_1024=400
 overlong=400" "$result"
-fi
-stop_process "$LONG_SRV_PID" 2>/dev/null || true
-wait "$LONG_SRV_PID" 2>/dev/null || true
+remotesrv_stop "$LONG_SRV_PID"
 
 echo "--- 0b. unknown methods and endpoints do not create database files ---"
 result=$(python3 - "$SRV_PORT" "$TMP/srv" <<'PY'
@@ -505,18 +434,8 @@ mkdir -p "$TMP/budget_srv"
 budget_hash=$("$DOLTLITE" "$TMP/budget_srv/budget.db" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); INSERT INTO t VALUES(1, randomblob(32768)); SELECT dolt_commit('-Am','budget');")
 DOLTLITE_REMOTESRV_RESP_BUFFER_MAX=10485760 \
-  "$REMOTESRV" --timeout-ms 15000 -p 0 --bind 127.0.0.1 "$TMP/budget_srv" >"$TMP/budget_srv.log" 2>&1 &
-BUDGET_SRV_PID=$!
-BUDGET_PORT=""
-for _ in $(seq 1 50); do
-  BUDGET_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/budget_srv.log" | head -1)"
-  [ -n "$BUDGET_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$BUDGET_PORT" ]; then
-  echo "FAIL: budget server did not start"; cat "$TMP/budget_srv.log"; fail=$((fail+1))
-else
-  result=$(python3 - "$BUDGET_PORT" "$budget_hash" <<'PY'
+  remotesrv_start "$TMP/budget_srv.log" BUDGET_SRV_PID BUDGET_PORT -- --timeout-ms 15000 "$TMP/budget_srv"
+result=$(python3 - "$BUDGET_PORT" "$budget_hash" <<'PY'
 import json
 import socket
 import sys
@@ -626,31 +545,19 @@ print(f"after_over={st_after_err}")
 print(f"concurrent_over={st_conc}|root_ok={st_root}|{len(body_root)}")
 print(f"recovered={st_recover}")
 PY
-  )
-  check "shared response memory budget prevents double-buffering and leaks" \
+)
+check "shared response memory budget prevents double-buffering and leaks" \
 "single_6m=200
 over_11m=503|busy
 after_over=200
 concurrent_over=503|root_ok=200|20
 recovered=200" "$result"
-fi
-stop_process "$BUDGET_SRV_PID" 2>/dev/null || true
-wait "$BUDGET_SRV_PID" 2>/dev/null || true
+remotesrv_stop "$BUDGET_SRV_PID"
 
 # Also verify GET /<db>/chunk/<hash> enforces the response memory budget cleanly.
 DOLTLITE_REMOTESRV_RESP_BUFFER_MAX=64 \
-  "$REMOTESRV" --timeout-ms 5000 -p 0 --bind 127.0.0.1 "$TMP/budget_srv" >"$TMP/budget_small.log" 2>&1 &
-BUDGET_SMALL_PID=$!
-BUDGET_SMALL_PORT=""
-for _ in $(seq 1 50); do
-  BUDGET_SMALL_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/budget_small.log" | head -1)"
-  [ -n "$BUDGET_SMALL_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$BUDGET_SMALL_PORT" ]; then
-  echo "FAIL: small-budget server did not start"; cat "$TMP/budget_small.log"; fail=$((fail+1))
-else
-  result=$(python3 - "$BUDGET_SMALL_PORT" "$budget_hash" <<'PY'
+  remotesrv_start "$TMP/budget_small.log" BUDGET_SMALL_PID BUDGET_SMALL_PORT -- --timeout-ms 5000 "$TMP/budget_srv"
+result=$(python3 - "$BUDGET_SMALL_PORT" "$budget_hash" <<'PY'
 import socket
 import sys
 
@@ -672,13 +579,11 @@ def status_of(path):
 print(f"chunk_over={status_of(f'/budget.db/chunk/{commit_hex}')}")
 print(f"root_small={status_of('/budget.db/root')}")
 PY
-  )
-  check "GET /chunk/<hash> enforces global response memory budget" \
+)
+check "GET /chunk/<hash> enforces global response memory budget" \
 "chunk_over=503
 root_small=200" "$result"
-fi
-stop_process "$BUDGET_SMALL_PID" 2>/dev/null || true
-wait "$BUDGET_SMALL_PID" 2>/dev/null || true
+remotesrv_stop "$BUDGET_SMALL_PID"
 
 cat >"$TMP/proxy.py" <<'PY'
 import re
@@ -819,17 +724,8 @@ PY
 : >"$TMP/violations.log"
 : >"$TMP/counts.log"
 : >"$TMP/response-mode"
-python3 "$TMP/proxy.py" "$SRV_PORT" "$TMP/violations.log" "$TMP/counts.log" "$TMP/response-mode" >"$TMP/proxy.log" 2>"$TMP/proxy.err" &
-PROXY_PID=$!
-PROXY_PORT=""
-for _ in $(seq 1 50); do
-  PROXY_PORT="$(head -1 "$TMP/proxy.log" 2>/dev/null || true)"
-  [ -n "$PROXY_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PROXY_PORT" ]; then
-  echo "FAIL: proxy did not start"; cat "$TMP/proxy.err" 2>/dev/null || true; exit 1
-fi
+remotesrv_start_proxy "$TMP/proxy.log" "$TMP/proxy.err" PROXY_PID PROXY_PORT -- \
+  python3 "$TMP/proxy.py" "$SRV_PORT" "$TMP/violations.log" "$TMP/counts.log" "$TMP/response-mode"
 
 URL="http://127.0.0.1:$PROXY_PORT/repo.db"
 DB="$DOLTLITE"
@@ -1045,7 +941,7 @@ check "local db intact after failed push" "$a_users
 echo "--- 11. server death mid-stream: error now, success after restart ---"
 result=$("$DB" "$A" "SELECT dolt_pull('origin','main');" 2>&1 | tail -1)
 check "A syncs with origin before the outage" "0" "$result"
-stop_process "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null || true; SRV_PID=""
+remotesrv_stop "$SRV_PID"; SRV_PID=""
 "$DB" "$A" "INSERT INTO blobs VALUES(2, randomblob(2097152)); SELECT dolt_commit('-am','blob2');" >/dev/null 2>&1
 result=$("$DB" "$A" "SELECT dolt_push('origin','main');" 2>&1)
 check_match "push with server down errors" "ERROR|Error|error|failed|refused" "$result"
@@ -1141,6 +1037,4 @@ else
   pass=$((pass+1))
 fi
 
-echo ""
-echo "Results: $pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+remotesrv_finish

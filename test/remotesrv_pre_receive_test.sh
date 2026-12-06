@@ -4,66 +4,25 @@
 # lock, and anything but exit status 0 refuses the push and leaves the ref
 # where it was.
 set -uo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 . "$(dirname "$0")/lib/openssl_test_cert.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
-
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
+remotesrv_init "doltlite-pre-receive" "${1:-}" "${2:-}"
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     out=$("$REMOTESRV" --pre-receive hook.cmd . 2>&1); rc=$?
-    if [ "$rc" != 0 ] && echo "$out" | grep -q "not supported on Windows"; then
-      echo "  PASS: --pre-receive is refused at startup on Windows"
-      echo "Results: 1 passed, 0 failed"
-      exit 0
-    fi
-    echo "  FAIL: --pre-receive on Windows: rc=$rc $out"
-    echo "Results: 0 passed, 1 failed"
-    exit 1
+    check_ne "--pre-receive exits non-zero on Windows" "0" "$rc"
+    check_match "--pre-receive is refused at startup on Windows" "not supported on Windows" "$out"
+    remotesrv_finish
+    exit $?
     ;;
 esac
 DOLTLITE="$(cd "$(dirname "$DOLTLITE")" && pwd)/$(basename "$DOLTLITE")"
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-pre-receive.XXXXXX")"
 SRV_PID=""
 stop_server() {
-  [ -n "$SRV_PID" ] && { stop_process "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; }
+  remotesrv_stop "$SRV_PID"
   SRV_PID=""
-}
-cleanup() {
-  stop_server
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-check() {
-  local desc="$1" expected="${2//$'\r'/}" actual="${3//$'\r'/}"
-  if [ "$expected" = "$actual" ]; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    expected: |$(echo "$expected" | head -5)|"
-    echo "    actual:   |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
-check_match() {
-  local desc="$1" pattern="$2" actual="${3//$'\r'/}"
-  if echo "$actual" | grep -qE "$pattern"; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    pattern: |$pattern|"
-    echo "    actual:  |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
 }
 
 # The hook appends what it was told to hook.log, then applies the policy
@@ -125,15 +84,7 @@ start_server() {  # start_server <log> <args...>
   local log="$1"; shift
   stop_server
   mkdir -p "$TMP/srv"
-  "$REMOTESRV" -p 0 --bind 127.0.0.1 "$@" "$TMP/srv" >"$log" 2>&1 &
-  SRV_PID=$!
-  SRV_PORT=""
-  for _ in $(seq 1 50); do
-    SRV_PORT="$(sed -n 's#.*://[a-z0-9.]*:\([0-9][0-9]*\).*#\1#p' "$log" | head -1)"
-    [ -n "$SRV_PORT" ] && return
-    sleep 0.1
-  done
-  echo "FAIL: server did not start"; cat "$log"; exit 1
+  remotesrv_start "$log" SRV_PID SRV_PORT -- "$@" "$TMP/srv"
 }
 last_hook() { tail -1 "$TMP/hook.log" 2>/dev/null; }
 head_of() { "$DOLTLITE" "$1" "SELECT dolt_hashof('${2:-main}');" 2>&1; }
@@ -389,13 +340,9 @@ with open(pid_path, "w") as f:
     f.write(str(pid))
 PY
   SRV_PID="$(cat "$TMP/srv-fd.pid")"
+  remotesrv_register_pid "$SRV_PID"
   SRV_PORT=""
-  for _ in $(seq 1 50); do
-    SRV_PORT="$(sed -n 's#.*://[a-z0-9.]*:\([0-9][0-9]*\).*#\1#p' "$TMP/srv-fd.log" | head -1)"
-    [ -n "$SRV_PORT" ] && break
-    sleep 0.1
-  done
-  if [ -z "$SRV_PORT" ]; then
+  if ! remotesrv_wait_port "$TMP/srv-fd.log" SRV_PORT "$SRV_PID"; then
     check "daemonized server with fd 1050 started" "started" "failed"
     cat "$TMP/srv-fd.log"
   else
@@ -410,8 +357,4 @@ else
   echo "  SKIP: python3 unavailable"
 fi
 
-echo ""
-echo "======================================="
-echo "Results: $pass passed, $fail failed"
-echo "======================================="
-[ "$fail" -eq 0 ]
+remotesrv_finish
