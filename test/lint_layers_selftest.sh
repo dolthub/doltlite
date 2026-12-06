@@ -117,6 +117,10 @@ doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
 doltlite_merge_working.c:1000
 doltlite_merge_constraints_unique.c:1250
+doltlite_merge_constraints_check.c:400
+doltlite_merge_constraints_fk.c:950
+doltlite_merge_ddl_parse.c:900
+doltlite_merge_ddl_compose.c:1350
 doltlite_patch_schema.c:1150
 doltlite_remotesrv_http.c:1800
 doltlite_rebase_plan.c:1050

@@ -391,50 +391,10 @@ int schemaInstallDeferredClauses(
   sqlite3 *db, const char *zTable, char **azClauses, int nClauses
 );
 
-/* Table-level FOREIGN KEY text collected while composing a merge. */
-typedef struct DlFk DlFk;
-struct DlFk {
-  char *zName;
-  char *zRaw;
-  char *zCols;
-};
-
-int dlColsAppend(char **pzCols, const char *zName, int bDequote, int nLen);
-int dlCoresMatch(const char *zA, const char *zB, int bStripUnique);
 int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB);
 int schemaUniqueSideChoice(
   const char *zAnc, const char *zOurs, const char *zTheirs, int *pChoice
 );
-int dlNeutralSame(const char *zA, const char *zB, int *pb);
-int dlMergedNames(
-  ParsedColumn *aAnc, int nAnc,
-  ParsedColumn *aWin, int nWin,
-  ParsedColumn *aOth, int nOth,
-  char ***paz, int *pn
-);
-int dlUnionCols(
-  ParsedColumn *a, int na, ParsedColumn *b, int nb, ParsedColumn *c, int nc,
-  ParsedColumn **pp, int *pn
-);
-int dlRefClass(
-  const char *zCols, char **azMerged, int nMerged,
-  ParsedColumn *aWin, int nWin
-);
-int dlCutSpan(char **pzSql, const char *hit, const char *end);
-int dlCutRaw(char **pzSql, const char *zRaw);
-const char *dlFindClause(const char *zSql, const char *zRaw);
-int dlRewriteColumns(
-  const char *zSql, char **azName, char **azDef, int nRep,
-  char **pzOut, int *pChanged
-);
-int dlDeferRaw(
-  SchemaMergeAction *a, int n, const char *zTable, const char *zRaw
-);
-void dlFksFree(DlFk *a, int n);
-int dlCollectFks(const char *zSql, DlFk **pp, int *pn);
-int dlFkSame(const DlFk *a, const DlFk *b);
-int dlFkCorresponds(const DlFk *a, const DlFk *b);
-int dlPushRaw(char ***paz, int *pn, int *pAlloc, const char *z);
 int mergePromoteMasterSchemaConflicts(MergeCatalogCtx *c);
 
 void freeConflictRows(DoltliteConflictRow *aRows, int nRows);
