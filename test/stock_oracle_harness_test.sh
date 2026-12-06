@@ -114,7 +114,7 @@ check_binaries missing_engine_function "$WORK/candidate" "$WORK/reference" 'not 
 export oracle_test_engine=prolly
 check_binaries failed_engine_probe "$WORK/candidate" "$WORK/reference" 'not a DoltLite'
 unset oracle_test_engine oracle_test_engine_rc
-for suite in upsert dot_commands fts5; do
+for suite in upsert dot_commands fts5 triggers; do
   for scenario in empty failure crash; do
     export oracle_test_output='' oracle_test_rc=0
     if [ "$scenario" = failure ]; then
@@ -136,5 +136,123 @@ for suite in upsert dot_commands fts5; do
     checks=$((checks+1))
   done
 done
+unset oracle_test_output oracle_test_rc
+
+check_normalize() {
+  local name="$1" input="$2" expected="$3" got
+  got=$(printf '%b' "$input" | normalize)
+  if [ "$got" != "$expected" ]; then
+    echo "FAIL: normalize $name: got [$got], want [$expected]"
+    exit 1
+  fi
+  checks=$((checks+1))
+}
+check_normalize cr_and_spaces '  a\t  b  \r\n' 'a b'
+check_normalize runtime_error 'Runtime error near line 1: boom (19)\r\n' 'Error near line 1: boom'
+check_normalize prepare_error 'Error: in prepare, no such table: t (1)\n' ' no such table: t'
+check_normalize non_numeric_parens 'value (keep)\n' 'value (keep)'
+
+# stock_oracle_setup initializes globals and cleans up TMPROOT on exit.
+setup_tmpfile="$WORK/setup_tmproot"
+(
+  stock_oracle_setup "$WORK/candidate" "$WORK/reference" > "$WORK/setup.log" 2>&1
+  [ "$DOLTLITE" = "$WORK/candidate" ]
+  [ "$SQLITE3" = "$WORK/reference" ]
+  [ -d "$TMPROOT" ]
+  [ "$pass" -eq 0 ] && [ "$fail" -eq 0 ] && [ "$nonempty" -eq 0 ] && [ -z "$FAILED_NAMES" ]
+  printf '%s' "$TMPROOT" > "$setup_tmpfile"
+)
+created_tmproot=$(cat "$setup_tmpfile")
+if [ -e "$created_tmproot" ]; then
+  echo "FAIL: stock_oracle_setup did not remove TMPROOT on exit: $created_tmproot"
+  exit 1
+fi
+checks=$((checks+1))
+
+# stock_oracle_setup falls back to env vars and lets positional args override them.
+(
+  export DOLTLITE="$WORK/candidate" SQLITE3="$WORK/reference"
+  stock_oracle_setup > "$WORK/setup_env.log" 2>&1
+  [ "$DOLTLITE" = "$WORK/candidate" ] && [ "$SQLITE3" = "$WORK/reference" ]
+)
+checks=$((checks+1))
+if (
+  export DOLTLITE="$WORK/candidate" SQLITE3="$WORK/reference"
+  stock_oracle_setup "$WORK/missing" "$WORK/reference" > "$WORK/setup_bad.log" 2>&1
+); then
+  echo "FAIL: stock_oracle_setup accepted missing positional binary over valid env"
+  exit 1
+fi
+checks=$((checks+1))
+
+# Mock engine that emits distinct outputs/rcs for candidate (/dl/db) vs reference (/sq/db).
+cat > "$WORK/split_engine" <<'SPLIT'
+#!/usr/bin/env bash
+if [ "$#" -eq 2 ]; then
+  case "$2" in
+    "SELECT 'sql-oracle-ready',6*7;") echo 'sql-oracle-ready|42'; exit 0 ;;
+    'SELECT sqlite_version();') echo '3.54.0'; exit 0 ;;
+    'SELECT doltlite_engine();') echo 'prolly'; exit 0 ;;
+    'CREATE TABLE x(y); INSERT INTO x VALUES(1);')
+      printf 'SQLite format 3\000' > "$1"; exit 0 ;;
+  esac
+fi
+cat >/dev/null
+case "$1" in
+  */dl/db) printf '%b' "$split_dl_out"; exit "${split_dl_rc:-0}" ;;
+  */sq/db) printf '%b' "$split_sq_out"; exit "${split_sq_rc:-0}" ;;
+esac
+exit 2
+SPLIT
+chmod +x "$WORK/split_engine"
+cp "$WORK/split_engine" "$WORK/split_cand"
+cp "$WORK/split_engine" "$WORK/split_ref"
+
+# Default oracle(), oracle_error(), oracle_empty() using default normalize().
+(
+  stock_oracle_setup "$WORK/split_cand" "$WORK/split_ref" > "$WORK/oracle_def.log" 2>&1
+  split_dl_out='  hello   world \r\n' split_sq_out='hello world\n' \
+    oracle default_match "SELECT 1;"
+  split_dl_out='Runtime error near line 1: boom (19)\r\n' split_dl_rc=1 \
+    split_sq_out='Error near line 1: boom\n' split_sq_rc=1 \
+    oracle_error default_err 'boom' "SELECT 1;"
+  split_dl_out='' split_sq_out='' \
+    oracle_empty default_empty "SELECT 1;"
+  [ "$pass" -eq 3 ] && [ "$fail" -eq 0 ] && [ "$nonempty" -eq 2 ]
+  split_dl_out='left\n' split_sq_out='right\n' \
+    oracle default_mismatch "SELECT 1;" > "$WORK/oracle_mismatch.log"
+  [ "$pass" -eq 3 ] && [ "$fail" -eq 1 ] && [[ "$FAILED_NAMES" == *"default_mismatch"* ]]
+)
+checks=$((checks+1))
+
+# Overriding normalize() after sourcing stock_oracle_common.sh changes default oracle().
+(
+  stock_oracle_setup "$WORK/split_cand" "$WORK/split_ref" > "$WORK/override_norm.log" 2>&1
+  normalize() { tr -d '\r'; }
+  split_dl_out='Runtime error near line 1: boom (19)\r\n' split_dl_rc=1 \
+    split_sq_out='Error near line 1: boom\n' split_sq_rc=1 \
+    oracle_error overridden_norm_rejects 'boom' "SELECT 1;" > "$WORK/override_norm_fail.log"
+  [ "$pass" -eq 0 ] && [ "$fail" -eq 1 ]
+  split_dl_out='  exact\r\n' split_sq_out='  exact\n' \
+    oracle overridden_norm_matches "SELECT 1;"
+  [ "$pass" -eq 1 ] && [ "$fail" -eq 1 ]
+)
+checks=$((checks+1))
+
+# Overriding oracle() after sourcing stock_oracle_common.sh is honored by callers and oracle_empty.
+(
+  stock_oracle_setup "$WORK/split_cand" "$WORK/split_ref" > "$WORK/override_oracle.log" 2>&1
+  override_seen=""
+  oracle() {
+    override_seen="$override_seen|$1:$2:${3-}:${4:-0}"
+    pass=$((pass+1))
+    nonempty=$((nonempty+1))
+  }
+  oracle custom_case "SQL"
+  oracle_empty custom_empty "SQL2"
+  [ "$pass" -eq 2 ] && [ "$fail" -eq 0 ]
+  [ "$override_seen" = "|custom_case:SQL::0|custom_empty:SQL2::1" ]
+)
+checks=$((checks+1))
 
 echo "Stock oracle harness: $checks checks passed"

@@ -2,37 +2,8 @@
 
 set -uo pipefail
 
-DOLTLITE="${1:-./doltlite}"
-SQLITE3="${2:-./sqlite3}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/stock_oracle_common.sh"
-stock_oracle_init || exit 1
-
-normalize() {
-  tr -d '\r' \
-    | sed -e 's/[[:space:]]\{1,\}/ /g' -e 's/^ //' -e 's/ $//' \
-          -e 's/^Runtime error /Error /' \
-          -e 's/^Error: in prepare, / /' \
-          -e 's/ ([0-9]*)$//'
-}
-
-oracle() {
-  local name="$1" sql="$2"
-  local dir="$TMPROOT/$name"
-  mkdir -p "$dir/dl" "$dir/sq"
-
-  local dl_rc=0 sq_rc=0
-  local dl_out
-  dl_out=$(printf '%s\n' "$sql" | "$DOLTLITE" "$dir/dl/db" 2>&1 | normalize) || dl_rc=$?
-
-  local sq_out
-  sq_out=$(printf '%s\n' "$sql" | "$SQLITE3" "$dir/sq/db" 2>&1 | normalize) || sq_rc=$?
-
-  stock_oracle_assert "$name" "$dl_out" "$sq_out" "$dl_rc" "$sq_rc" "${3-}" "${4:-0}"
-}
+stock_oracle_setup "$@" || exit 1
 
 echo "=== Oracle Tests: large BLOB / TEXT ==="
 echo ""
