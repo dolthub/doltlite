@@ -3,21 +3,7 @@
 #include "prolly_cursor.h"
 #include "prolly_cache.h"
 #include "chunk_store.h"
-#include "lib/test_tmpdir.h"
-#include <stdio.h>
-#include <string.h>
-
-static int nPass;
-static int nFail;
-
-static void check(const char *zName, int ok){
-  if( ok ){
-    nPass++;
-  }else{
-    fprintf(stderr, "FAIL: %s\n", zName);
-    nFail++;
-  }
-}
+#include "lib/c_test_common.h"
 
 static void search(const ProllyNode *pNode, const u8 *pKey, int nKey){
   int expected = 0;
@@ -178,7 +164,7 @@ static void testProllyCheckSparseAndNullErr(void){
 
   check("prolly_check_vfs", pVfs!=0);
   if( !pVfs ) return;
-  pVfs->xDelete(pVfs, zPath, 0);
+  dlTestRemoveDb(zPath);
 
   memset(&cs, 0, sizeof(cs));
   rc = chunkStoreOpen(&cs, pVfs, zPath,
@@ -222,7 +208,7 @@ static void testProllyCheckSparseAndNullErr(void){
   }
 
   chunkStoreClose(&cs);
-  pVfs->xDelete(pVfs, zPath, 0);
+  dlTestRemoveDb(zPath);
 }
 
 static int putIntLeaf2(ChunkStore *pCs, i64 k0, i64 k1, ProllyHash *pOut){
@@ -648,6 +634,5 @@ int main(void){
   testProllyCheckSparseAndNullErr();
   testProllyCheckCrossSubtreeAndCountsAndDepth();
 #endif
-  printf("%d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

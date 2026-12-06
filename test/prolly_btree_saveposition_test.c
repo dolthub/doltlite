@@ -1,12 +1,8 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include "sqliteInt.h"
 #include "vdbeInt.h"
 #include "prolly_btree_int.h"
+#include "lib/c_test_sql.h"
 
-static int nPass = 0;
-static int nFail = 0;
 static sqlite3_mem_methods gRealMem;
 static int gFailNextAlloc = 0;
 
@@ -24,42 +20,6 @@ static void *oomRealloc(void *p, int n){
     if( gFailNextAlloc==0 ) return 0;
   }
   return gRealMem.xRealloc(p, n);
-}
-
-static void check(const char *zName, int cond){
-  if( cond ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", zName);
-  }
-}
-
-static void checkStr(const char *zName, const char *zGot, const char *zWant){
-  if( zGot && zWant && strcmp(zGot, zWant)==0 ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s: got '%s', want '%s'\n",
-            zName, zGot ? zGot : "(null)", zWant ? zWant : "(null)");
-  }
-}
-
-static int execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "SQL error: %s [%s]\n", zErr ? zErr : "?", zSql);
-    sqlite3_free(zErr);
-  }
-  return rc;
-}
-
-static void removeDb(const char *zPath){
-  char zLock[512];
-  remove(zPath);
-  sqlite3_snprintf(sizeof(zLock), zLock, ".%s-lock", zPath);
-  remove(zLock);
 }
 
 static int makeTextIntRecord(u8 *aBuf, const char *zKey, int val){
@@ -123,7 +83,7 @@ static void checkRemainingForward(
     rc = readCursorKey(pCur, zGot, (int)sizeof(zGot));
     sqlite3_snprintf(sizeof(zLabel), zLabel, "%s: Next[%d] key", zPrefix, i);
     check(zLabel, rc==SQLITE_OK);
-    if( rc==SQLITE_OK ) checkStr(zLabel, zGot, azWant[i]);
+    if( rc==SQLITE_OK ) dlCheckStrEq(zLabel, zGot, azWant[i]);
   }
   rc = sqlite3BtreeNext(pCur, 0);
   sqlite3_snprintf(sizeof(zLabel), zLabel, "%s: Next EOF", zPrefix);
@@ -149,7 +109,7 @@ static void checkRemainingBackward(
     rc = readCursorKey(pCur, zGot, (int)sizeof(zGot));
     sqlite3_snprintf(sizeof(zLabel), zLabel, "%s: Prev[%d] key", zPrefix, i);
     check(zLabel, rc==SQLITE_OK);
-    if( rc==SQLITE_OK ) checkStr(zLabel, zGot, azWant[i]);
+    if( rc==SQLITE_OK ) dlCheckStrEq(zLabel, zGot, azWant[i]);
   }
   rc = sqlite3BtreePrevious(pCur, 0);
   sqlite3_snprintf(sizeof(zLabel), zLabel, "%s: Prev BOF", zPrefix);
@@ -173,20 +133,20 @@ static void runNonIntKeySuite(
   Pgno root = 0;
   int rc;
   int res = 0;
-  char zDb[128];
+  char zDb[256];
   char zGot[64];
   char zLabel[128];
 
-  sqlite3_snprintf(sizeof(zDb), zDb, "savepos_%s.db", zName);
-  removeDb(zDb);
+  sqlite3_snprintf(sizeof(zDb), zDb, DOLTLITE_TEST_TMPDIR "/savepos_%s.db", zName);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db, zSchema)!=SQLITE_OK || execSql(db, zSeedSql)!=SQLITE_OK ){
+  if( dlExecSql(db, zSchema)!=SQLITE_OK || dlExecSql(db, zSeedSql)!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -206,7 +166,7 @@ static void runNonIntKeySuite(
     sqlite3KeyInfoUnref(pKeyInfo);
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -216,7 +176,7 @@ static void runNonIntKeySuite(
     sqlite3KeyInfoUnref(pKeyInfo);
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
   memset(pCur, 0, sqlite3BtreeCursorSize());
@@ -230,7 +190,7 @@ static void runNonIntKeySuite(
   check("case1: insert 'e'", insertSavePos(pCur, "e", 5)==SQLITE_OK);
   check("case1: read cur", readCursorKey(pCur, zGot, sizeof(zGot))==SQLITE_OK);
   sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case1 cur", zName);
-  checkStr(zLabel, zGot, "e");
+  dlCheckStrEq(zLabel, zGot, "e");
   {
     const char *aWant[] = { "f", "h" };
     sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case1", zName);
@@ -243,7 +203,7 @@ static void runNonIntKeySuite(
   check("case2: insert 'c'", insertSavePos(pCur, "c", 3)==SQLITE_OK);
   check("case2: read cur", readCursorKey(pCur, zGot, sizeof(zGot))==SQLITE_OK);
   sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case2 cur", zName);
-  checkStr(zLabel, zGot, "c");
+  dlCheckStrEq(zLabel, zGot, "c");
   {
     const char *aWant[] = { "d", "e", "f", "h" };
     sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case2", zName);
@@ -255,7 +215,7 @@ static void runNonIntKeySuite(
   check("case3: insert 'c2'", insertSavePos(pCur, "c2", 32)==SQLITE_OK);
   check("case3: read cur", readCursorKey(pCur, zGot, sizeof(zGot))==SQLITE_OK);
   sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case3 cur", zName);
-  checkStr(zLabel, zGot, "c2");
+  dlCheckStrEq(zLabel, zGot, "c2");
   {
     const char *aWant[] = { "c", "b" };
     sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case3", zName);
@@ -267,7 +227,7 @@ static void runNonIntKeySuite(
   check("case4: insert 'a'", insertSavePos(pCur, "a", 1)==SQLITE_OK);
   check("case4: read cur", readCursorKey(pCur, zGot, sizeof(zGot))==SQLITE_OK);
   sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case4 cur", zName);
-  checkStr(zLabel, zGot, "a");
+  dlCheckStrEq(zLabel, zGot, "a");
   {
     const char *aWant[] = { "b", "c", "c2", "d", "e", "f", "h" };
     sqlite3_snprintf(sizeof(zLabel), zLabel, "%s case4", zName);
@@ -281,21 +241,21 @@ static void runNonIntKeySuite(
     rc = sqlite3BtreeNext(pCur, 0);
     if( rc!=SQLITE_OK ) break;
   }
-  checkStr("case5: reached 'd'", zGot, "d");
+  dlCheckStrEq("case5: reached 'd'", zGot, "d");
   check("case5: overwrite 'd'",
         insertSavePos(pCur, "d", zIndex ? 4 : 44)==SQLITE_OK);
   check("case5: Next -> 'e'",
         sqlite3BtreeNext(pCur, 0)==SQLITE_OK
         && readCursorKey(pCur, zGot, sizeof(zGot))==SQLITE_OK);
-  checkStr("case5: Next key", zGot, "e");
+  dlCheckStrEq("case5: Next key", zGot, "e");
   check("case5: Prev -> 'd'",
         sqlite3BtreePrevious(pCur, 0)==SQLITE_OK
         && readCursorKey(pCur, zGot, sizeof(zGot))==SQLITE_OK);
-  checkStr("case5: Prev1 key", zGot, "d");
+  dlCheckStrEq("case5: Prev1 key", zGot, "d");
   check("case5: Prev -> 'c2'",
         sqlite3BtreePrevious(pCur, 0)==SQLITE_OK
         && readCursorKey(pCur, zGot, sizeof(zGot))==SQLITE_OK);
-  checkStr("case5: Prev2 key", zGot, "c2");
+  dlCheckStrEq("case5: Prev2 key", zGot, "c2");
 
   sqlite3BtreeCloseCursor(pCur);
   sqlite3_free(pCur);
@@ -303,7 +263,7 @@ static void runNonIntKeySuite(
   sqlite3KeyInfoUnref(pKeyInfo);
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static void initIntSeekKey(
@@ -342,20 +302,20 @@ static void runCachedSeekKeyTests(void){
   int rc;
   int res = 0;
   int cmpRes = 0;
-  const char *zDb = "savepos_cached_seek.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_cached_seek.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("seekkey: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db,
+  if( dlExecSql(db,
         "CREATE TABLE t_sk(id INTEGER PRIMARY KEY, k);"
         "CREATE INDEX t_sk_k ON t_sk(k);"
         "INSERT INTO t_sk VALUES(1,10),(2,20),(3,30);")!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -373,7 +333,7 @@ static void runCachedSeekKeyTests(void){
     sqlite3KeyInfoUnref(pKeyInfo);
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -383,7 +343,7 @@ static void runCachedSeekKeyTests(void){
     sqlite3KeyInfoUnref(pKeyInfo);
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
   memset(pCur, 0, sqlite3BtreeCursorSize());
@@ -505,7 +465,7 @@ static void runCachedSeekKeyTests(void){
   sqlite3KeyInfoUnref(pKeyInfo);
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static void runAtLastSeekClearTests(void){
@@ -527,14 +487,14 @@ static void runAtLastSeekClearTests(void){
   int res = 0;
   int exact = 0;
   char zGot[64];
-  const char *zDb = "savepos_atlast_seek.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_atlast_seek.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("atlast: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db,
+  if( dlExecSql(db,
         "CREATE TABLE t_int(id INTEGER PRIMARY KEY, v TEXT);"
         "INSERT INTO t_int VALUES(10,'a'),(20,'b'),(30,'c');"
         "CREATE TABLE t_idx(id INTEGER PRIMARY KEY, k TEXT);"
@@ -542,7 +502,7 @@ static void runAtLastSeekClearTests(void){
         "INSERT INTO t_idx VALUES(2,'b'),(4,'d'),(6,'f'),(8,'h');")!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -554,7 +514,7 @@ static void runAtLastSeekClearTests(void){
   if( !pBt || !pTab || !pIdx ){
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -563,7 +523,7 @@ static void runAtLastSeekClearTests(void){
   if( !pCur ){
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
   memset(pCur, 0, sqlite3BtreeCursorSize());
@@ -664,7 +624,7 @@ static void runAtLastSeekClearTests(void){
           (pCur->curFlags & BTCF_AtLast)==0);
     check("atlast idx: current key is 'b'",
           readCursorKey(pCur, zGot, (int)sizeof(zGot))==SQLITE_OK);
-    checkStr("atlast idx: current key str", zGot, "b");
+    dlCheckStrEq("atlast idx: current key str", zGot, "b");
     {
       const char *aWant[] = { "d", "e", "f", "h" };
       checkRemainingForward("atlast idx merged", pCur, aWant, 4);
@@ -702,7 +662,7 @@ static void runAtLastSeekClearTests(void){
   check("atlast: commit", sqlite3BtreeCommit(pBt)==SQLITE_OK);
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static int insertIntSavePos(BtCursor *pCur, i64 rowid, const char *zTag, int val){
@@ -755,14 +715,14 @@ static void runIntKeySavePosTests(void){
   Pgno root = 0;
   int rc;
   int res = 0;
-  const char *zDb = "savepos_intkey.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_intkey.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("intsp: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db,
+  if( dlExecSql(db,
         "CREATE TABLE t_intsp(id INTEGER PRIMARY KEY, v BLOB);"
         "INSERT INTO t_intsp VALUES"
         "  (10, 'row10'),"
@@ -771,7 +731,7 @@ static void runIntKeySavePosTests(void){
         "  (40, 'row40');")!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -783,7 +743,7 @@ static void runIntKeySavePosTests(void){
   if( !pBt || root<=1 ){
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -795,7 +755,7 @@ static void runIntKeySavePosTests(void){
     sqlite3_free(pCur2);
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
   memset(pCur, 0, sqlite3BtreeCursorSize());
@@ -923,7 +883,7 @@ static void runIntKeySavePosTests(void){
   check("intsp: commit", sqlite3BtreeCommit(pBt)==SQLITE_OK);
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static void runPayloadFetchSlowTests(void){
@@ -941,19 +901,19 @@ static void runPayloadFetchSlowTests(void){
   int res = 0;
   int i;
   int allZero;
-  const char *zDb = "savepos_payload_fetch.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_payload_fetch.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("pfetch: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db,
+  if( dlExecSql(db,
         "CREATE TABLE t_pf(id INTEGER PRIMARY KEY, v BLOB);"
         "SELECT count(*) FROM t_pf;")!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -965,7 +925,7 @@ static void runPayloadFetchSlowTests(void){
   if( !pBt || root<=1 ){
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -974,7 +934,7 @@ static void runPayloadFetchSlowTests(void){
   if( !pCur ){
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -1098,7 +1058,7 @@ static void runPayloadFetchSlowTests(void){
   check("pfetch: rollback case3", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static void runPrefixElideFastMergedLeafTests(void){
@@ -1112,14 +1072,14 @@ static void runPrefixElideFastMergedLeafTests(void){
   int nRows = 0;
   int bShortOk = 0;
   int bPendingOk = 0;
-  const char *zDb = "savepos_prefix_elide.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_prefix_elide.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("elide: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  rc = execSql(db,
+  rc = dlExecSql(db,
       "CREATE TABLE elide_short(pk TEXT PRIMARY KEY, v TEXT);"
       "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<1024)"
       " INSERT INTO elide_short SELECT printf('key_%06d', i),"
@@ -1130,11 +1090,11 @@ static void runPrefixElideFastMergedLeafTests(void){
 
   rc = sqlite3_open(zDb, &db);
   check("elide: reopen", rc==SQLITE_OK);
-  if( rc!=SQLITE_OK ){ sqlite3_close(db); removeDb(zDb); return; }
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); dlTestRemoveDb(zDb); return; }
 
-  check("elide: small cache", execSql(db, "PRAGMA cache_size=-128;")==SQLITE_OK);
+  check("elide: small cache", dlExecSql(db, "PRAGMA cache_size=-128;")==SQLITE_OK);
   check("elide: cold scan to compact prefixes",
-        execSql(db, "SELECT sum(length(v)) FROM elide_short NOT INDEXED;")==SQLITE_OK);
+        dlExecSql(db, "SELECT sum(length(v)) FROM elide_short NOT INDEXED;")==SQLITE_OK);
 
   sqlite3BtreeEnterAll(db);
   pBt = db->aDb[0].pBt;
@@ -1163,7 +1123,7 @@ static void runPrefixElideFastMergedLeafTests(void){
   check("elide: leaf compacted with PROLLY_NODE_PREFIX_ELIDE", bFoundElided);
 
   check("elide: begin write txn with pending insert",
-        execSql(db,
+        dlExecSql(db,
             "BEGIN;"
             "INSERT INTO elide_short VALUES('zzz_pending', 'p');")==SQLITE_OK);
 
@@ -1191,9 +1151,9 @@ static void runPrefixElideFastMergedLeafTests(void){
   check("elide: short row uncorrupted", bShortOk);
   check("elide: pending row visible", bPendingOk);
 
-  execSql(db, "ROLLBACK;");
+  dlExecSql(db, "ROLLBACK;");
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static void runDeferredMergedSeekReversalTests(void){
@@ -1204,19 +1164,19 @@ static void runDeferredMergedSeekReversalTests(void){
   Pgno root = 0;
   int rc;
   int res = 0;
-  const char *zDb = "savepos_deferred_rev.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_deferred_rev.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("defrev: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db,
+  if( dlExecSql(db,
         "CREATE TABLE t_rev(id INTEGER PRIMARY KEY, v TEXT);"
         "INSERT INTO t_rev VALUES(10, 't10'), (30, 't30'), (50, 't50');")!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -1231,7 +1191,7 @@ static void runDeferredMergedSeekReversalTests(void){
     sqlite3_free(pCur);
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
   memset(pCur, 0, sqlite3BtreeCursorSize());
@@ -1297,7 +1257,7 @@ static void runDeferredMergedSeekReversalTests(void){
   check("defrev: rollback", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static void runFaultedSavepointIndexReseekTests(void){
@@ -1321,19 +1281,19 @@ static void runFaultedSavepointIndexReseekTests(void){
   int res = 0;
   int exact = 0;
   char zGot[64];
-  const char *zDb = "savepos_fault_sp_reseek.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_fault_sp_reseek.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("fsp: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  if( execSql(db,
+  if( dlExecSql(db,
         "CREATE TABLE t_fsp(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;"
         "INSERT INTO t_fsp VALUES('a', 1), ('b', 2), ('c', 3);")!=SQLITE_OK ){
     nFail++;
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
 
@@ -1356,7 +1316,7 @@ static void runFaultedSavepointIndexReseekTests(void){
     sqlite3KeyInfoUnref(pKeyInfo);
     sqlite3BtreeLeaveAll(db);
     sqlite3_close(db);
-    removeDb(zDb);
+    dlTestRemoveDb(zDb);
     return;
   }
   memset(pWr, 0, sqlite3BtreeCursorSize());
@@ -1408,7 +1368,7 @@ static void runFaultedSavepointIndexReseekTests(void){
         sqlite3BtreeIndexMoveto(pRd, pUnpacked, &res)==SQLITE_OK && res==0);
   check("fsp moveto: 'd' payload",
         readCursorKey(pRd, zGot, sizeof(zGot))==SQLITE_OK);
-  checkStr("fsp moveto: 'd' key", zGot, "d");
+  dlCheckStrEq("fsp moveto: 'd' key", zGot, "d");
 
   /* 2) prollyIndexMovetoExactSortKey must resync pMutMap. */
   pRd->pMutMap = 0;
@@ -1423,12 +1383,12 @@ static void runFaultedSavepointIndexReseekTests(void){
   check("fsp seekMergedAtOrAfter: 'b' lands on 'c'",
         prollyBtCursorSeekMergedAtOrAfter(pRd, pKeyB, nKeyB, &exact)==SQLITE_OK
         && exact==0 && readCursorKey(pRd, zGot, sizeof(zGot))==SQLITE_OK);
-  checkStr("fsp seekMergedAtOrAfter: after 'b' is 'c'", zGot, "c");
+  dlCheckStrEq("fsp seekMergedAtOrAfter: after 'b' is 'c'", zGot, "c");
   pRd->pMutMap = 0;
   check("fsp seekMergedAtOrAfter: 'd' exact match",
         prollyBtCursorSeekMergedAtOrAfter(pRd, pKeyD, nKeyD, &exact)==SQLITE_OK
         && exact==1 && readCursorKey(pRd, zGot, sizeof(zGot))==SQLITE_OK);
-  checkStr("fsp seekMergedAtOrAfter: key 'd'", zGot, "d");
+  dlCheckStrEq("fsp seekMergedAtOrAfter: key 'd'", zGot, "d");
 
   sqlite3_free(pKeyB);
   sqlite3_free(pKeyD);
@@ -1441,7 +1401,7 @@ static void runFaultedSavepointIndexReseekTests(void){
   check("fsp: rollback", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 static void runRangeRankAscDescTests(void){
@@ -1451,14 +1411,14 @@ static void runRangeRankAscDescTests(void){
   Index *pIdxWide;
   i64 less = 0, lessEq = 0, total = 0, pending = 0;
   int rc;
-  const char *zDb = "savepos_range_rank.db";
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_range_rank.db";
 
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
   rc = sqlite3_open(zDb, &db);
   check("rrank: open", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
 
-  rc = execSql(db,
+  rc = dlExecSql(db,
       "CREATE TABLE t_rr(a INT NOT NULL, b INT);"
       "CREATE INDEX idx_rr ON t_rr(a ASC, b DESC);"
       "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<10)"
@@ -1505,7 +1465,7 @@ static void runRangeRankAscDescTests(void){
   }
   sqlite3BtreeLeaveAll(db);
   sqlite3_close(db);
-  removeDb(zDb);
+  dlTestRemoveDb(zDb);
 }
 
 int main(void){
@@ -1541,6 +1501,5 @@ int main(void){
   runFaultedSavepointIndexReseekTests();
   runRangeRankAscDescTests();
 
-  printf("prolly_btree_saveposition_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

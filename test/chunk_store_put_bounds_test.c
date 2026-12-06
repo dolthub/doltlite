@@ -7,26 +7,11 @@
 #include "chunk_refs.h"
 #include "doltlite_internal.h"
 #include "../ext/blake3/blake3.h"
-#include "lib/test_tmpdir.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+#include "lib/c_test_sql.h"
 #ifndef _WIN32
 # include <sys/stat.h>
 # include <unistd.h>
 #endif
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int cond){
-  if( cond ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
 
 static sqlite3_mem_methods gReal;
 static int gFailReallocAtLeast;
@@ -337,7 +322,6 @@ static void testPendingHtResetAfterSweep(void){
 
 static void testZeroByteChunkGet(void){
   const char *zPath = DOLTLITE_TEST_TMPDIR "/test_zero_byte_chunk_get.db";
-  char zLock[512];
   ChunkStore memCs;
   ChunkStore *cs;
   sqlite3 *db = 0;
@@ -400,9 +384,7 @@ static void testZeroByteChunkGet(void){
   }
 
   /* Disk store (pending, committed/recent, reopened, readBatch) */
-  remove(zPath);
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   rc = sqlite3_open(zPath, &db);
   check("zero_disk_open", rc==SQLITE_OK && db!=0);
@@ -457,8 +439,7 @@ static void testZeroByteChunkGet(void){
     }
   }
   sqlite3_close(db);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 static ProllyHash makeOrderedHash(int v){
@@ -626,7 +607,6 @@ static void testRefsMergeCategoryOomNoLeak(void){
 
 static void testVerifyStoredHitsSwept(void){
   const char *zPath = DOLTLITE_TEST_TMPDIR "/test_verify_stored_hits.db";
-  char zLock[512];
   ChunkStore cs;
   ProllyHash hStored, hWrapper, hZero;
   u8 aWrapper[PROLLY_HASH_SIZE + 4];
@@ -634,9 +614,7 @@ static void testVerifyStoredHitsSwept(void){
   int rc;
 
   memset(&hZero, 0, sizeof(hZero));
-  remove(zPath);
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   memset(&cs, 0, sizeof(cs));
   rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
@@ -683,8 +661,7 @@ static void testVerifyStoredHitsSwept(void){
   chunkStoreRollback(&cs);
   chunkStoreUnlock(&cs);
   chunkStoreClose(&cs);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 /* Arm HAS_MOVED on reopen to fail the commit after it reloads refs. */
@@ -799,12 +776,9 @@ static void testCommitMovedRestoresCommittedRefsHash(void){
   sqlite3_vfs movedVfs;
   sqlite3_int64 memBaseline;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_commit_moved_refs.db";
-  char zLock[528];
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   gRealVfs = sqlite3_vfs_find(0);
   check("c5904_find_vfs", gRealVfs!=0);
@@ -887,8 +861,7 @@ static void testCommitMovedRestoresCommittedRefsHash(void){
   check("c5904_no_leak", sqlite3_memory_used()==memBaseline);
 
   sqlite3_vfs_unregister(&movedVfs);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 /* Replaying peer WAL commits invalidates the cached tail proof. */
@@ -896,13 +869,10 @@ static void testIncrementalTailRefreshClearsTailTrust(void){
   ChunkStore cs1, cs2;
   ProllyHash h1, h2;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_inc_tail_trust.db";
-  char zLock[528];
   int changed = 0;
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   memset(&cs1, 0, sizeof(cs1));
   memset(&cs2, 0, sizeof(cs2));
@@ -930,8 +900,7 @@ static void testIncrementalTailRefreshClearsTailTrust(void){
 
   chunkStoreClose(&cs2);
   chunkStoreClose(&cs1);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 static int alwaysRefuseWriteGate(void *pArg){
@@ -945,13 +914,10 @@ static void testDrainPendingRespectsWriteRefused(void){
   ProllyHash hInit, hBig1, hBig2;
   u8 *pBig = 0;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_drain_write_refused.db";
-  char zLock[528];
   i64 origSize;
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   pBig = (u8*)calloc(1, CS_PENDING_DRAIN_LIMIT);
   check("c5906_alloc_big", pBig!=0);
@@ -998,8 +964,7 @@ static void testDrainPendingRespectsWriteRefused(void){
   chunkStoreUnlock(&cs);
   chunkStoreClose(&cs);
   free(pBig);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 /* GC replaces the file and invalidates the cached tail proof. */
@@ -1007,12 +972,9 @@ static void testGcSweepResetsTailAndFailedRootState(void){
   sqlite3 *db = 0;
   ChunkStore *cs = 0;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_gc_sweep_reset.db";
-  char zLock[528];
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   rc = sqlite3_open(zPath, &db);
   check("c5916_open", rc==SQLITE_OK && db!=0);
@@ -1045,8 +1007,7 @@ static void testGcSweepResetsTailAndFailedRootState(void){
   }
 
   sqlite3_close(db);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 /* A failed reload must preserve the pending replacement and write refusal. */
@@ -1054,13 +1015,10 @@ static void testAdoptReplacementPreservedOnReloadNomem(void){
   ChunkStore cs;
   ProllyHash h1;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_adopt_nomem.db";
-  char zLock[528];
   int changed = 0;
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   memset(&cs, 0, sizeof(cs));
   rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
@@ -1089,8 +1047,7 @@ static void testAdoptReplacementPreservedOnReloadNomem(void){
         cs.adoptReplacement==0 && cs.movedReadOnly==0);
 
   chunkStoreClose(&cs);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 /* A pinned snapshot can skip the refs reload. A peer advance must then
@@ -1099,12 +1056,9 @@ static void testPinnedSnapshotPreserveRefsBusySnapshot(void){
   ChunkStore cs1, cs2;
   ProllyHash hMain, hKeep, hPeer, hLocal, baseRefsHash, gotHash;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_pinned_preserve_refs.db";
-  char zLock[528];
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   memset(&cs1, 0, sizeof(cs1));
   memset(&cs2, 0, sizeof(cs2));
@@ -1181,8 +1135,7 @@ static void testPinnedSnapshotPreserveRefsBusySnapshot(void){
 
   chunkStoreClose(&cs2);
   chunkStoreClose(&cs1);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 #ifndef _WIN32
@@ -1191,14 +1144,11 @@ static void testZeroByteHardLinkSmallCommitReadOnly(void){
   ProllyHash h1;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_hardlink_zero.db";
   const char *zLink = DOLTLITE_TEST_TMPDIR "/cs_hardlink_zero_alias.db";
-  char zLock[528];
   FILE *f;
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
   remove(zLink);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   f = fopen(zPath, "wb");
   check("c5957_create_zero", f!=0);
@@ -1225,8 +1175,7 @@ static void testZeroByteHardLinkSmallCommitReadOnly(void){
   }
 
   remove(zLink);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 #endif
 
@@ -1368,13 +1317,10 @@ static void testNoReadLockPreservedAcrossReload(void){
   ChunkStore *cs = 0;
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_nolock_reload.db";
   char zUri[640];
-  char zLock[528];
   int changed = 0;
   int rc;
 
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 
   gSpyParentVfs = sqlite3_vfs_find(0);
   check("c5958_parent_vfs", gSpyParentVfs!=0);
@@ -1448,36 +1394,7 @@ static void testNoReadLockPreservedAcrossReload(void){
   if( dbWriter ) sqlite3_close(dbWriter);
   sqlite3_vfs_unregister(&spyVfs);
   gSpyParentVfs = 0;
-  remove(zPath);
-  remove(zLock);
-}
-
-static int queryIntScalar(sqlite3 *db, const char *zSql, int *pOut){
-  sqlite3_stmt *pStmt = 0;
-  int rc;
-  *pOut = -1;
-  rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = sqlite3_step(pStmt);
-  if( rc==SQLITE_ROW ){
-    *pOut = sqlite3_column_int(pStmt, 0);
-    rc = SQLITE_OK;
-  }
-  sqlite3_finalize(pStmt);
-  return rc;
-}
-
-static void removeDbAndDotLock(const char *zPath){
-  const char *zSlash = strrchr(zPath, '/');
-  char zLock[600];
-  if( zSlash ){
-    int nDir = (int)(zSlash - zPath) + 1;
-    snprintf(zLock, sizeof(zLock), "%.*s.%s-lock", nDir, zPath, zSlash + 1);
-  }else{
-    snprintf(zLock, sizeof(zLock), ".%s-lock", zPath);
-  }
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 /* #6109: Idle connection across two dolt_gc() cycles with intervening amend
@@ -1491,8 +1408,8 @@ static void testIdleConnAcrossTwoGcAndAmend(void){
   int cnt = 0;
   int rc;
 
-  removeDbAndDotLock(zPath);
-  removeDbAndDotLock(zOther);
+  dlTestRemoveDb(zPath);
+  dlTestRemoveDb(zOther);
 
   rc = sqlite3_open(zPath, &dbA);
   check("c6109_open_a", rc==SQLITE_OK && dbA!=0);
@@ -1507,7 +1424,7 @@ static void testIdleConnAcrossTwoGcAndAmend(void){
     0, 0, 0);
   check("c6109_setup_c1", rc==SQLITE_OK);
 
-  rc = queryIntScalar(dbB, "SELECT count(*) FROM t;", &cnt);
+  rc = dlQueryInt(dbB, "SELECT count(*) FROM t;", &cnt);
   check("c6109_b_reads_1", rc==SQLITE_OK && cnt==1);
 
   /* GC #1 (inode 1 -> 2), rewrite history via --amend, GC #2 (inode 2 -> 3,
@@ -1522,14 +1439,14 @@ static void testIdleConnAcrossTwoGcAndAmend(void){
   rc = sqlite3_exec(dbA, "SELECT dolt_gc();", 0, 0, 0);
   check("c6109_gc2", rc==SQLITE_OK);
 
-  rc = queryIntScalar(dbB, "SELECT count(*) FROM t;", &cnt);
+  rc = dlQueryInt(dbB, "SELECT count(*) FROM t;", &cnt);
   check("c6109_b_sees_amended_rows", rc==SQLITE_OK && cnt==2);
   csB = doltliteGetChunkStore(dbB);
   check("c6109_b_not_moved_readonly", csB!=0 && csB->movedReadOnly==0);
 
   rc = sqlite3_exec(dbB, "INSERT INTO t VALUES(3, 'from_b');", 0, 0, 0);
   check("c6109_b_can_write", rc==SQLITE_OK);
-  rc = queryIntScalar(dbA, "SELECT count(*) FROM t;", &cnt);
+  rc = dlQueryInt(dbA, "SELECT count(*) FROM t;", &cnt);
   check("c6109_a_sees_b_write", rc==SQLITE_OK && cnt==3);
 
   /* Negative control: replacing path with a completely unrelated DB must
@@ -1559,8 +1476,8 @@ cleanup_6109:
   if( dbOther ) sqlite3_close(dbOther);
   if( dbB ) sqlite3_close(dbB);
   if( dbA ) sqlite3_close(dbA);
-  removeDbAndDotLock(zPath);
-  removeDbAndDotLock(zOther);
+  dlTestRemoveDb(zPath);
+  dlTestRemoveDb(zOther);
 }
 
 /* #6110: csCommitToFile must pass csClampedSectorSize to csTailHasSealedRoot,
@@ -1578,7 +1495,7 @@ static void testPsowZeroTailSealedRootAndSkipZeroTail(void){
   int cnt = 0;
   int rc;
 
-  removeDbAndDotLock(zPath);
+  dlTestRemoveDb(zPath);
   rc = sqlite3_open(zPath, &dbPsow);
   check("c6110_open_psow", rc==SQLITE_OK && dbPsow!=0);
   if( !dbPsow ) goto cleanup_6110;
@@ -1634,7 +1551,7 @@ static void testPsowZeroTailSealedRootAndSkipZeroTail(void){
   rc = sqlite3_open(zPath, &dbCheck);
   check("c6110_reopen", rc==SQLITE_OK && dbCheck!=0);
   if( dbCheck ){
-    rc = queryIntScalar(dbCheck, "SELECT count(*) FROM t;", &cnt);
+    rc = dlQueryInt(dbCheck, "SELECT count(*) FROM t;", &cnt);
     check("c6110_peer_commit_preserved", rc==SQLITE_OK && cnt==2);
     sqlite3_close(dbCheck);
     dbCheck = 0;
@@ -1713,7 +1630,7 @@ cleanup_6110:
   if( dbCheck ) sqlite3_close(dbCheck);
   if( dbNoPsow ) sqlite3_close(dbNoPsow);
   if( dbPsow ) sqlite3_close(dbPsow);
-  removeDbAndDotLock(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 /* Spy VFS for #6111: forces non-PSOW and tracks minimum write offset. */
@@ -1799,7 +1716,8 @@ static const sqlite3_io_methods gPsowSpyMethods = {
   psowSpyCheckReservedLock,
   psowSpyFileControl,
   psowSpySectorSize,
-  psowSpyDeviceCharacteristics
+  psowSpyDeviceCharacteristics,
+  0, 0, 0, 0, 0, 0
 };
 
 static int psowSpyOpen(
@@ -1845,8 +1763,8 @@ static void testDrainPendingNewDbAndNonPsowAfterGc(void){
   int has = 0, cnt = 0;
   int rc;
 
-  removeDbAndDotLock(zNew);
-  removeDbAndDotLock(zGc);
+  dlTestRemoveDb(zNew);
+  dlTestRemoveDb(zGc);
 
   /* Part A: brand-new DB with >64MB uncommitted put spills to private temp
   ** spill file (keeping heap bounded without poisoning concurrent readers). */
@@ -1996,7 +1914,7 @@ static void testDrainPendingNewDbAndNonPsowAfterGc(void){
     rc = sqlite3_open_v2(zGc, &dbR, SQLITE_OPEN_READONLY, 0);
     check("c6111_gc_reader_open", rc==SQLITE_OK && dbR!=0);
     if( dbR ){
-      rc = queryIntScalar(dbR, "SELECT count(*) FROM t;", &cnt);
+      rc = dlQueryInt(dbR, "SELECT count(*) FROM t;", &cnt);
       check("c6111_gc_reader_sees_base", rc==SQLITE_OK && cnt==1);
       sqlite3_close(dbR);
       dbR = 0;
@@ -2015,9 +1933,9 @@ static void testDrainPendingNewDbAndNonPsowAfterGc(void){
   check("c6111_gc_reopen", rc==SQLITE_OK && dbVerify!=0);
   if( dbVerify ){
     int len = 0;
-    rc = queryIntScalar(dbVerify, "SELECT count(*) FROM t;", &cnt);
+    rc = dlQueryInt(dbVerify, "SELECT count(*) FROM t;", &cnt);
     check("c6111_gc_reopen_rows", rc==SQLITE_OK && cnt==2);
-    rc = queryIntScalar(dbVerify, "SELECT length(v) FROM t WHERE id=2;", &len);
+    rc = dlQueryInt(dbVerify, "SELECT length(v) FROM t WHERE id=2;", &len);
     check("c6111_gc_reopen_blob_len", rc==SQLITE_OK && len==68000000);
     sqlite3_close(dbVerify);
     dbVerify = 0;
@@ -2030,8 +1948,8 @@ cleanup_6111_vfs:
   sqlite3_vfs_unregister(&psowVfs);
   gPsowParentVfs = 0;
 cleanup_6111:
-  removeDbAndDotLock(zNew);
-  removeDbAndDotLock(zGc);
+  dlTestRemoveDb(zNew);
+  dlTestRemoveDb(zGc);
 }
 
 /* #6112: csReadDiskRefsHash must check HAS_MOVED and
@@ -2046,7 +1964,7 @@ static void testPublishedWorkingSetAfterGcAndMovedInode(void){
   int cnt = 0;
   int rc;
 
-  removeDbAndDotLock(zPath);
+  dlTestRemoveDb(zPath);
   rc = sqlite3_open(zPath, &dbA);
   check("c6112_open_a", rc==SQLITE_OK && dbA!=0);
   rc = sqlite3_open(zPath, &dbB);
@@ -2063,7 +1981,7 @@ static void testPublishedWorkingSetAfterGcAndMovedInode(void){
   /* Pin dbB's snapshot so it keeps the old inode open. */
   rc = sqlite3_exec(dbB, "BEGIN;", 0, 0, 0);
   check("c6112_b_begin", rc==SQLITE_OK);
-  rc = queryIntScalar(dbB, "SELECT count(*) FROM t;", &cnt);
+  rc = dlQueryInt(dbB, "SELECT count(*) FROM t;", &cnt);
   check("c6112_b_read1", rc==SQLITE_OK && cnt==1);
 
   csA = doltliteGetChunkStore(dbA);
@@ -2105,7 +2023,7 @@ static void testPublishedWorkingSetAfterGcAndMovedInode(void){
 cleanup_6112:
   if( dbB ) sqlite3_close(dbB);
   if( dbA ) sqlite3_close(dbA);
-  removeDbAndDotLock(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 #ifndef _WIN32
@@ -2130,8 +2048,7 @@ static void testReadOnlyConnInUnwritableDirFollowsGc(void){
   snprintf(zLock, sizeof(zLock), "%s/.test.db-lock", zDir);
   chmod(zDir, 0755);
   chmod(zLock, 0644);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
   rmdir(zDir);
 
   check("c6114_mkdir", mkdir(zDir, 0755)==0);
@@ -2151,7 +2068,7 @@ static void testReadOnlyConnInUnwritableDirFollowsGc(void){
   check("c6114_open_r", rc==SQLITE_OK && dbR!=0);
   if( !dbR ) goto cleanup_6114;
 
-  rc = queryIntScalar(dbR, "SELECT count(*) FROM t;", &cnt);
+  rc = dlQueryInt(dbR, "SELECT count(*) FROM t;", &cnt);
   check("c6114_r_initial", rc==SQLITE_OK && cnt==1);
 
   /* Writer adds row 2, commits, and runs dolt_gc() (replacing inode). */
@@ -2168,7 +2085,7 @@ static void testReadOnlyConnInUnwritableDirFollowsGc(void){
   chmod(zLock, 0444);
   chmod(zDir, 0555);
 
-  rc = queryIntScalar(dbR, "SELECT count(*) FROM t;", &cnt);
+  rc = dlQueryInt(dbR, "SELECT count(*) FROM t;", &cnt);
   check("c6114_r_follows_gc_ro_dir", rc==SQLITE_OK && cnt==2);
   csR = doltliteGetChunkStore(dbR);
   check("c6114_r_not_moved_readonly", csR!=0 && csR->movedReadOnly==0);
@@ -2178,8 +2095,7 @@ cleanup_6114:
   chmod(zLock, 0644);
   if( dbR ) sqlite3_close(dbR);
   if( dbW ) sqlite3_close(dbW);
-  remove(zPath);
-  remove(zLock);
+  dlTestRemoveDb(zPath);
   rmdir(zDir);
 }
 #endif
@@ -2199,7 +2115,7 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
 
   for(i=0; i<3; i++){
     FILE *f;
-    removeDbAndDotLock(zPath);
+    dlTestRemoveDb(zPath);
     memset(aHdr, 0, sizeof(aHdr));
     CS_WRITE_U32(aHdr + CS_MANIFEST_MAGIC_OFF, CHUNK_STORE_MAGIC);
     CS_WRITE_U32(aHdr + CS_MANIFEST_VERSION_OFF, CHUNK_STORE_VERSION);
@@ -2245,7 +2161,7 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
       pOut = 0;
       chunkStoreClose(&cs);
     }
-    removeDbAndDotLock(zPath);
+    dlTestRemoveDb(zPath);
   }
 }
 
@@ -2263,7 +2179,7 @@ static void testIncrementalTailRefreshDetectsLargeZeroHole(void){
   int nOut = 0;
   int rc;
 
-  removeDbAndDotLock(zPath);
+  dlTestRemoveDb(zPath);
   memset(&csW, 0, sizeof(csW));
   memset(&csR, 0, sizeof(csR));
 
@@ -2281,7 +2197,7 @@ static void testIncrementalTailRefreshDetectsLargeZeroHole(void){
   check("c6118_open_r", rc==SQLITE_OK && !csR.corruptMidStream);
   if( rc!=SQLITE_OK ){
     chunkStoreClose(&csW);
-    removeDbAndDotLock(zPath);
+    dlTestRemoveDb(zPath);
     return;
   }
 
@@ -2333,7 +2249,7 @@ static void testIncrementalTailRefreshDetectsLargeZeroHole(void){
   sqlite3_free(pOut);
 
   chunkStoreClose(&csR);
-  removeDbAndDotLock(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -2385,9 +2301,8 @@ int main(void){
   testLegacyManifestIntMaxAndIndexOffsetBounds();
   testIncrementalTailRefreshDetectsLargeZeroHole();
 
-  printf("%d passed, %d failed\n", nPass, nFail);
   sqlite3_shutdown();
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
 
 #else

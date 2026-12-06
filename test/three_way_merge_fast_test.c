@@ -9,23 +9,11 @@
 #include "prolly_mutate.h"
 #include "prolly_three_way_merge.h"
 #include "chunk_store.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int cond){
-  if( cond ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_common.h"
 
 static int openStore(ChunkStore *cs, ProllyCache *cache, const char *path){
   int rc;
-  remove(path);
+  dlTestRemoveDb(path);
   memset(cs, 0, sizeof(*cs));
   rc = chunkStoreOpen(cs, sqlite3_vfs_find(0), path, SQLITE_OPEN_CREATE);
   if( rc!=SQLITE_OK ) return rc;
@@ -36,7 +24,7 @@ static int openStore(ChunkStore *cs, ProllyCache *cache, const char *path){
 static void closeStore(ChunkStore *cs, ProllyCache *cache, const char *path){
   chunkStoreClose(cs);
   prollyCacheFree(cache);
-  if( path ) remove(path);
+  if( path ) dlTestRemoveDb(path);
 }
 
 static int insertInt(
@@ -602,7 +590,7 @@ static void test_diff_open_error_frees_prefetch_buf(void){
 
   chunkStoreSourceSet(&cs, 0, 0, 0);
   chunkStoreClose(&cs);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static int putTwoBlobChildNode(
@@ -1003,6 +991,5 @@ int main(void){
   test_diff_corrupt_child_flags();
   test_corrupt_spliced_child();
   test_cursor_recover_corrupt_boundary();
-  printf("%d passed, %d failed\n", nPass, nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }
