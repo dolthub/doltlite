@@ -30,11 +30,25 @@ const char *remoteSqlRemoteMsg(DoltliteRemote *pRemote, int rc);
 void remoteSqlRestoreAndReport(
   sqlite3_context *ctx,
   sqlite3 *db,
-  ChunkStore *cs,
   DoltliteTxnState *pSavedState,
   int opRc,
   const char *zMsg
 );
+static inline void remoteSqlSealAndReport(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  int opRc,
+  const char *zMsg
+){
+  remoteSqlRestoreAndReport(ctx, db, 0, opRc, zMsg);
+}
+int remoteSqlCmdPreamble(
+  sqlite3_context *ctx,
+  const char *zCmd,
+  int bCheckStockMsg,
+  ChunkStore **ppCs
+);
+void remoteSqlSealAutocommitResult(sqlite3_context *ctx, sqlite3 *db);
 int remoteSqlOpenNamedRemote(
   sqlite3 *db,
   ChunkStore *cs,

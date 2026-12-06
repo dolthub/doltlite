@@ -50,6 +50,12 @@ static inline int doltliteRemotePersistRefs(ChunkStore *cs){
   return rc;
 }
 
+static inline int doltliteRemoteDefaultBusyRetry(int nBusy){
+  if( nBusy>=20 ) return 0;
+  sqlite3_sleep(50);
+  return 1;
+}
+
 int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs);
 
 int doltliteSyncChunks(

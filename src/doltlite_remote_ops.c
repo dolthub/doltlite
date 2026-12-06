@@ -684,6 +684,17 @@ static const TagRef *remoteFindTag(ChunkStore *pRefs, const char *zTag){
   return i>=0 ? &pRefs->refs.aTags[i] : 0;
 }
 
+static int remoteCopyRefsStore(ChunkStore *pSrc, ChunkStore *pDst){
+  u8 *pBlob = 0;
+  int nBlob = 0;
+  int rc = chunkStoreSerializeRefsToBlob(pSrc, &pBlob, &nBlob);
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreLoadRefsFromBlob(pDst, pBlob, nBlob);
+  }
+  sqlite3_free(pBlob);
+  return rc;
+}
+
 int doltliteMergeScopedRefsUpdate(
   ChunkStore *pStore, const ProllyHash *pExpectedRefsHash,
   const u8 *pBlob, int nBlob, const char *zRef, int bForce,
@@ -692,9 +703,7 @@ int doltliteMergeScopedRefsUpdate(
   ChunkStore base, incoming, merged;
   SavedRefsState local;
   u8 *pBaseBlob = 0;
-  u8 *pCurrentBlob = 0;
   int nBaseBlob = 0;
-  int nCurrentBlob = 0;
   int rc;
   const char *zTag = remoteScopedTagName(zRef + (zRef[0]==':'));
 
@@ -740,12 +749,7 @@ int doltliteMergeScopedRefsUpdate(
     }
   }
   rc = chunkStoreLoadRefsFromBlob(&incoming, pBlob, nBlob);
-  if( rc==SQLITE_OK ){
-    rc = chunkStoreSerializeRefsToBlob(pStore, &pCurrentBlob, &nCurrentBlob);
-  }
-  if( rc==SQLITE_OK ){
-    rc = chunkStoreLoadRefsFromBlob(&merged, pCurrentBlob, nCurrentBlob);
-  }
+  if( rc==SQLITE_OK ) rc = remoteCopyRefsStore(pStore, &merged);
   if( rc==SQLITE_OK ){
     csCaptureSavedRefsState(&incoming, &local);
     rc = csMergeSavedRefsOntoDisk(&merged, &local, &base.refs);
@@ -756,7 +760,6 @@ int doltliteMergeScopedRefsUpdate(
 
 done:
   sqlite3_free(pBaseBlob);
-  sqlite3_free(pCurrentBlob);
   chunkStoreClose(&base);
   chunkStoreClose(&incoming);
   chunkStoreClose(&merged);
@@ -1207,16 +1210,12 @@ static int installFetchedRefs(
 ){
   ChunkStore nextRefs;
   SavedRefsState savedRefs;
-  CsWorkingSetMask *aMask = 0;
+  RemoteWsMaskGuard wsMask;
   ProllyHash oldRefsHash;
   ProllyHash oldCommittedRefsHash;
   ProllyHash currentTracking;
-  u8 *currentData = 0;
   u8 *nextData = 0;
-  int nCurrentData = 0;
   int nNextData = 0;
-  int nMask = 0;
-  int nMasked = 0;
   const SequenceRef *aRemSeq = 0;
   const TagRef *aRemTag = 0;
   int nRemSeq = 0;
@@ -1233,6 +1232,7 @@ static int installFetchedRefs(
 
   memset(&nextRefs, 0, sizeof(nextRefs));
   memset(&savedRefs, 0, sizeof(savedRefs));
+  memset(&wsMask, 0, sizeof(wsMask));
   memset(&currentTracking, 0, sizeof(currentTracking));
   updateTracking = 0;
   commitRefs = 0;
@@ -1259,23 +1259,11 @@ static int installFetchedRefs(
       rc = SQLITE_BUSY_SNAPSHOT;
     }
   }
-  if( rc==SQLITE_OK && !pLocal->bDeferPublish ){
-    rc = chunkStoreCaptureWorkingSets(pLocal, &aMask, &nMask);
-    if( rc==SQLITE_OK ){
-      rc = chunkStoreMaskDeferredWorkingSets(pLocal, aMask, nMask, &nMasked);
-    }
-  }
+  if( rc==SQLITE_OK ) rc = remoteMaskWorkingSets(pLocal, &wsMask);
   if( rc==SQLITE_OK ){
     rc = doltliteCheckLandingWorkingSetConflicts(pLocal);
   }
-  if( rc==SQLITE_OK ){
-    rc = chunkStoreSerializeRefsToBlob(
-        pLocal, &currentData, &nCurrentData);
-  }
-  if( rc==SQLITE_OK ){
-    rc = chunkStoreLoadRefsFromBlob(
-        &nextRefs, currentData, nCurrentData);
-  }
+  if( rc==SQLITE_OK ) rc = remoteCopyRefsStore(pLocal, &nextRefs);
   if( rc==SQLITE_OK ){
     refsTableGetSequences(&pRemoteRefs->refs, &nRemSeq, &aRemSeq);
     for(i=0; i<nRemSeq && rc==SQLITE_OK; i++){
@@ -1386,18 +1374,11 @@ static int installFetchedRefs(
              sizeof(oldCommittedRefsHash));
     }
   }
-  if( nMasked>0 ){
-    if( rc==SQLITE_OK && commitRefs ){
-      chunkStoreUnmaskWorkingSets(pLocal, aMask, nMask);
-      rc = chunkStoreSerializeRefs(pLocal);
-    }else{
-      remoteRestoreMaskedWorkingSets(pLocal, aMask, nMask);
-    }
+  if( remoteFinishWorkingSetMask(pLocal, &wsMask, rc==SQLITE_OK && commitRefs) ){
+    rc = chunkStoreSerializeRefs(pLocal);
   }
-  chunkStoreFreeWorkingSetMask(aMask, nMask);
   if( locked ) chunkStoreUnlock(pLocal);
   chunkStoreClose(&nextRefs);
-  sqlite3_free(currentData);
   sqlite3_free(nextData);
   return rc;
 }

@@ -55,13 +55,12 @@ raw_matches \
   | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:.*\bstat[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_remotesrv\.c:[0-9]+:#include <sys/stat\.h>' \
   | grep -Ev '^src/doltlite_remotesrv_http\.c:[0-9]+:.*\b(read|close|fcntl)[[:space:]]*\(' \
-  | grep -Ev '^src/doltlite_http_remote\.c:[0-9]+:.*\b(read|close)[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_http_remote\.c:[0-9]+:.*\bxhr\.open[[:space:]]*\(' \
   | grep -Ev '^src/doltlite_remote\.c:[0-9]+:.*\bwrite[[:space:]]*\(' \
   | grep -Ev '^src/os_kv\.c:[0-9]+:.*\b(fopen|fclose|fread|unlink|access|stat)[[:space:]]*\(' \
   | grep -Ev '^src/chunk_store\.c:[0-9]+:.*\bstat\(zPath, &st\)' \
   | grep -Ev '^src/chunk_store\.c:[0-9]+:#include <sys/stat\.h>' \
-  | grep -Ev '^src/(doltlite_remotesrv|doltlite_remotesrv_http|doltlite_http_remote|doltlite_remote|os_kv)\.c:[0-9]+:#include <unistd\.h>' \
+  | grep -Ev '^src/(doltlite_remotesrv|doltlite_remotesrv_http|doltlite_remote|os_kv)\.c:[0-9]+:#include <unistd\.h>' \
   | grep -Ev '^src/os_kv\.c:[0-9]+:#include <sys/stat\.h>' \
   > "$TMPFILE"
 

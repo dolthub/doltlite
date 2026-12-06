@@ -37,10 +37,17 @@ int syncChunks(
   ProllyHashSet *pLeaves
 );
 int localLockWithBusy(DoltliteRemote *pRemote, ChunkStore *cs);
-void remoteRestoreMaskedWorkingSets(
+typedef struct RemoteWsMaskGuard RemoteWsMaskGuard;
+struct RemoteWsMaskGuard {
+  CsWorkingSetMask *aMask;
+  int nMask;
+  int nMasked;
+};
+int remoteMaskWorkingSets(ChunkStore *cs, RemoteWsMaskGuard *pGuard);
+int remoteFinishWorkingSetMask(
   ChunkStore *cs,
-  CsWorkingSetMask *a,
-  int n
+  RemoteWsMaskGuard *pGuard,
+  int bUnmask
 );
 int remoteWaitForPauseFile(
   const char *zEnvName,
