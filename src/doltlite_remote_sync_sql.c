@@ -168,6 +168,156 @@ static int pushResolveSrcCommit(
   return SQLITE_OK;
 }
 
+typedef struct PushRefSpec PushRefSpec;
+struct PushRefSpec {
+  const char *zRef;
+  char *zSrc;
+  char *zDelete;
+  int bHeadRef;
+  int bTagRef;
+  int bTagDelete;
+};
+
+static int pushParseRefSpec(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  const char *zRefSpec,
+  PushRefSpec *p
+){
+  const char *zColon = zRefSpec ? strchr(zRefSpec, ':') : 0;
+
+  memset(p, 0, sizeof(*p));
+  p->zRef = zRefSpec;
+
+  /* ":refs/tags/<tag>" deletes a remote tag, as in git. Dolt refuses it as an
+  ** unsupported mapping; mapping a source onto a tag is still refused. */
+  if( zColon==zRefSpec && zColon
+   && strncmp(zColon+1, REMOTE_TAGS_PREFIX, strlen(REMOTE_TAGS_PREFIX))==0 ){
+    p->bTagDelete = 1;
+    p->zRef = zColon + 1 + strlen(REMOTE_TAGS_PREFIX);
+    if( !p->zRef[0] ){
+      remoteSqlSealAndReport(ctx, db, SQLITE_MISUSE,
+                             "push failed: tag name required after ':refs/tags/'");
+      return SQLITE_MISUSE;
+    }
+  }else if( zColon
+   && strncmp(zColon+1, REMOTE_TAGS_PREFIX, strlen(REMOTE_TAGS_PREFIX))==0 ){
+    char *zMsg = sqlite3_mprintf("unsupported mapping: '%s'", zRefSpec);
+    if( !zMsg ){ sqlite3_result_error_nomem(ctx); return SQLITE_NOMEM; }
+    doltliteVcResultError(ctx, db, zMsg);
+    sqlite3_free(zMsg);
+    return SQLITE_ERROR;
+  }
+  if( zColon && zColon>zRefSpec ){
+    const char *zDst = zColon + 1;
+    p->zSrc = sqlite3_mprintf("%.*s", (int)(zColon - zRefSpec), zRefSpec);
+    if( !p->zSrc ){ sqlite3_result_error_nomem(ctx); return SQLITE_NOMEM; }
+    p->zRef = remoteSqlStripPrefix(zDst, REMOTE_HEADS_PREFIX);
+    /* Destination uses the same rules as dolt_branch. */
+    if( !doltliteUserRefNameIsValid(p->zRef) ){
+      sqlite3_free(p->zSrc);
+      p->zSrc = 0;
+      doltliteVcResultError(ctx, db, "invalid branch name");
+      return SQLITE_ERROR;
+    }
+  }else if( p->zRef && !p->bTagDelete ){
+    if( p->zRef[0]==':' ){
+      const char *zBranch = remoteSqlStripPrefix(p->zRef+1, REMOTE_HEADS_PREFIX);
+      if( zBranch!=p->zRef+1 ){
+        p->zDelete = sqlite3_mprintf(":%s", zBranch);
+        if( !p->zDelete ){ sqlite3_result_error_nomem(ctx); return SQLITE_NOMEM; }
+        p->zRef = p->zDelete;
+      }
+    }else if( strncmp(p->zRef, REMOTE_TAGS_PREFIX, strlen(REMOTE_TAGS_PREFIX))==0 ){
+      p->bTagRef = 1;
+      p->zRef += strlen(REMOTE_TAGS_PREFIX);
+    }else if( strncmp(p->zRef, REMOTE_HEADS_PREFIX, strlen(REMOTE_HEADS_PREFIX))==0 ){
+      p->bHeadRef = 1;
+      p->zRef += strlen(REMOTE_HEADS_PREFIX);
+    }
+  }
+  return SQLITE_OK;
+}
+
+static int pushAllTags(ChunkStore *cs, DoltliteRemote *pRemote, int bLease){
+  const TagRef *aTag = 0;
+  char **azTag = 0;
+  int nTag = 0;
+  int bStale = 0;
+  int i, rc;
+  refsTableGetTags(&cs->refs, &nTag, &aTag);
+  rc = remoteSqlCopyNamedRefs(aTag, nTag, (int)sizeof(TagRef), &azTag, &nTag);
+  for(i=0; i<nTag && rc==SQLITE_OK; i++){
+    rc = doltlitePushTag(cs, pRemote, azTag[i], bLease);
+    if( bLease && rc==SQLITE_MISMATCH ){
+      bStale = 1;
+      rc = SQLITE_OK;
+    }
+  }
+  doltliteFreeStringArray(azTag, nTag);
+  if( rc==SQLITE_OK && bStale ) rc = SQLITE_MISMATCH;
+  return rc;
+}
+
+static int pushReportError(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  DoltliteRemote **ppRemote,
+  const char *zRemoteName,
+  const PushRefSpec *pSpec,
+  const PushTrackingMutation *pMutation,
+  int bBranch,
+  int bLease,
+  int *pbRejected,
+  int *pbLocalLock,
+  int rc
+){
+  const char *zMsg = remoteSqlRemoteMsg(*ppRemote, rc);
+  char *zOwned;
+  int bStale = bLease && rc==SQLITE_MISMATCH;
+  int bRejected = pbRejected && (bStale ||
+      (bBranch && !pMutation->bDelete && rc==SQLITE_CONSTRAINT));
+  if( bStale ){
+    zMsg = "push rejected (stale info)";
+  }else if( bBranch && pMutation->bDelete && rc==SQLITE_CONSTRAINT ){
+    zMsg = "cannot delete the remote default branch";
+  }else if( bBranch && pMutation->bDelete && rc==SQLITE_MISUSE ){
+    zMsg = "push failed: branch name required after ':'";
+  }
+  if( !zMsg && rc==SQLITE_ERROR ){
+    zMsg = "push failed (not a fast-forward?)";
+  }else if( !zMsg && rc==SQLITE_NOTFOUND ){
+    zMsg = "push failed: branch or tag not found";
+  }
+  if( bBranch && pMutation->bDelete && rc==SQLITE_NOTFOUND ){
+    zOwned = sqlite3_mprintf(
+        "failed to delete remote; 'refs/heads/%s' from remote '%s'; "
+        "branch not found", pMutation->zBranch, zRemoteName);
+    if( !zOwned ) rc = SQLITE_NOMEM;
+  }else if( pSpec->bTagDelete && rc==SQLITE_NOTFOUND ){
+    zOwned = sqlite3_mprintf(
+        "failed to delete remote; 'refs/tags/%s' from remote '%s'; "
+        "tag not found", pSpec->zRef, zRemoteName);
+    if( !zOwned ) rc = SQLITE_NOMEM;
+  }else{
+    zOwned = zMsg && !bRejected ? sqlite3_mprintf("%s", zMsg) : 0;
+  }
+  if( *pbLocalLock ){
+    chunkStoreUnlock(cs);
+    *pbLocalLock = 0;
+  }
+  (*ppRemote)->xClose(*ppRemote);
+  *ppRemote = 0;
+  if( bRejected ){
+    *pbRejected = 1;
+    return rc;
+  }
+  remoteSqlSealAndReport(ctx, db, bStale ? SQLITE_CONSTRAINT : rc, zOwned);
+  sqlite3_free(zOwned);
+  return rc;
+}
+
 /* zRef is a branch, tag, ":branch", ":refs/tags/tag", or "src:dst" refspec.
 ** src may be any revision, not only a branch name. */
 static int doltPushParsedFunc(
@@ -183,16 +333,10 @@ static int doltPushParsedFunc(
   ChunkStore *cs = doltliteGetChunkStore(db);
   DoltliteRemote *pRemote = 0;
   const char *zUrl = 0;
-  const char *zRef = zRefSpec;
-  const char *zColon = zRefSpec ? strchr(zRefSpec, ':') : 0;
-  char *zSrc = 0;
-  char *zDelete = 0;
+  PushRefSpec spec;
   ProllyHash srcCommit;
   PushTrackingMutation mutation;
   int bBranch = 0;
-  int bHeadRef = 0;
-  int bTagRef = 0;
-  int bTagDelete = 0;
   int bLocalLock = 0;
   int bPrecondition = 0;
   int rc;
@@ -200,53 +344,10 @@ static int doltPushParsedFunc(
   if( pbRejected ) *pbRejected = 0;
   if( !cs ){ doltliteVcResultError(ctx, db, "no database"); return SQLITE_ERROR; }
   memset(&srcCommit, 0, sizeof(srcCommit));
+  memset(&mutation, 0, sizeof(mutation));
 
-  /* ":refs/tags/<tag>" deletes a remote tag, as in git. Dolt refuses it as an
-  ** unsupported mapping; mapping a source onto a tag is still refused. */
-  if( zColon==zRefSpec && zColon
-   && strncmp(zColon+1, REMOTE_TAGS_PREFIX, strlen(REMOTE_TAGS_PREFIX))==0 ){
-    bTagDelete = 1;
-    zRef = zColon + 1 + strlen(REMOTE_TAGS_PREFIX);
-    if( !zRef[0] ){
-      remoteSqlSealAndReport(ctx, db, SQLITE_MISUSE,
-                             "push failed: tag name required after ':refs/tags/'");
-      return SQLITE_MISUSE;
-    }
-  }else if( zColon
-   && strncmp(zColon+1, REMOTE_TAGS_PREFIX, strlen(REMOTE_TAGS_PREFIX))==0 ){
-    char *zMsg = sqlite3_mprintf("unsupported mapping: '%s'", zRefSpec);
-    if( !zMsg ){ sqlite3_result_error_nomem(ctx); return SQLITE_NOMEM; }
-    doltliteVcResultError(ctx, db, zMsg);
-    sqlite3_free(zMsg);
-    return SQLITE_ERROR;
-  }
-  if( zColon && zColon>zRefSpec ){
-    const char *zDst = zColon + 1;
-    zSrc = sqlite3_mprintf("%.*s", (int)(zColon - zRefSpec), zRefSpec);
-    if( !zSrc ){ sqlite3_result_error_nomem(ctx); return SQLITE_NOMEM; }
-    zRef = remoteSqlStripPrefix(zDst, REMOTE_HEADS_PREFIX);
-    /* Destination uses the same rules as dolt_branch. */
-    if( !doltliteUserRefNameIsValid(zRef) ){
-      sqlite3_free(zSrc);
-      doltliteVcResultError(ctx, db, "invalid branch name");
-      return SQLITE_ERROR;
-    }
-  }else if( zRef && !bTagDelete ){
-    if( zRef[0]==':' ){
-      const char *zBranch = remoteSqlStripPrefix(zRef+1, REMOTE_HEADS_PREFIX);
-      if( zBranch!=zRef+1 ){
-        zDelete = sqlite3_mprintf(":%s", zBranch);
-        if( !zDelete ){ sqlite3_result_error_nomem(ctx); return SQLITE_NOMEM; }
-        zRef = zDelete;
-      }
-    }else if( strncmp(zRef, REMOTE_TAGS_PREFIX, strlen(REMOTE_TAGS_PREFIX))==0 ){
-      bTagRef = 1;
-      zRef += strlen(REMOTE_TAGS_PREFIX);
-    }else if( strncmp(zRef, REMOTE_HEADS_PREFIX, strlen(REMOTE_HEADS_PREFIX))==0 ){
-      bHeadRef = 1;
-      zRef += strlen(REMOTE_HEADS_PREFIX);
-    }
-  }
+  rc = pushParseRefSpec(ctx, db, zRefSpec, &spec);
+  if( rc!=SQLITE_OK ) return rc;
 
   rc = remoteSqlRefreshLocal(db, cs);
   if( rc!=SQLITE_OK ){
@@ -254,8 +355,8 @@ static int doltPushParsedFunc(
     goto push_cleanup;
   }
 
-  if( zSrc ){
-    rc = pushResolveSrcCommit(db, cs, zSrc, &srcCommit);
+  if( spec.zSrc ){
+    rc = pushResolveSrcCommit(db, cs, spec.zSrc, &srcCommit);
     if( rc==SQLITE_NOMEM ){
       sqlite3_result_error_nomem(ctx);
       goto push_cleanup;
@@ -288,31 +389,17 @@ static int doltPushParsedFunc(
     goto push_cleanup;
   }
 
-  if( bTagDelete ){
-    rc = doltliteDeleteRemoteTag(pRemote, zRef, bLease);
+  if( spec.bTagDelete ){
+    rc = doltliteDeleteRemoteTag(pRemote, spec.zRef, bLease);
   }else if( bTags ){
-    const TagRef *aTag = 0;
-    char **azTag = 0;
-    int nTag = 0;
-    int bStale = 0;
-    int i;
-    refsTableGetTags(&cs->refs, &nTag, &aTag);
-    rc = remoteSqlCopyNamedRefs(aTag, nTag, (int)sizeof(TagRef), &azTag, &nTag);
-    for(i=0; i<nTag && rc==SQLITE_OK; i++){
-      rc = doltlitePushTag(cs, pRemote, azTag[i], bLease);
-      if( bLease && rc==SQLITE_MISMATCH ){
-        bStale = 1;
-        rc = SQLITE_OK;
-      }
-    }
-    doltliteFreeStringArray(azTag, nTag);
-    if( rc==SQLITE_OK && bStale ) rc = SQLITE_MISMATCH;
-  }else if( zSrc
-         || (!bTagRef
-             && (zRef[0]==':' || chunkStoreFindBranch(cs, zRef, 0)==SQLITE_OK)) ){
+    rc = pushAllTags(cs, pRemote, bLease);
+  }else if( spec.zSrc
+         || (!spec.bTagRef
+             && (spec.zRef[0]==':'
+                 || chunkStoreFindBranch(cs, spec.zRef, 0)==SQLITE_OK)) ){
     mutation.zRemote = zRemoteName;
-    mutation.bDelete = !zSrc && zRef[0]==':';
-    mutation.zBranch = zRef + mutation.bDelete;
+    mutation.bDelete = !spec.zSrc && spec.zRef[0]==':';
+    mutation.zBranch = spec.zRef + mutation.bDelete;
     bBranch = 1;
     rc = pushAcquireLocal(db, cs);
     if( rc!=SQLITE_OK ){
@@ -320,19 +407,19 @@ static int doltPushParsedFunc(
     }else{
       bLocalLock = 1;
       doltliteNoteSessionMissedDiskTip(db);
-      if( zSrc ){
-        rc = pushResolveSrcCommit(db, cs, zSrc, &mutation.commit);
+      if( spec.zSrc ){
+        rc = pushResolveSrcCommit(db, cs, spec.zSrc, &mutation.commit);
       }else if( !mutation.bDelete ){
-        rc = chunkStoreFindBranch(cs, zRef, &mutation.commit);
+        rc = chunkStoreFindBranch(cs, spec.zRef, &mutation.commit);
       }
       if( rc==SQLITE_OK ){
-        rc = pushBranch(cs, pRemote, &mutation, zRef, bForce, bLease);
+        rc = pushBranch(cs, pRemote, &mutation, spec.zRef, bForce, bLease);
       }
     }
-  }else if( bHeadRef ){
+  }else if( spec.bHeadRef ){
     rc = SQLITE_NOTFOUND;
   }else{
-    rc = doltlitePushTag(cs, pRemote, zRef, bLease);
+    rc = doltlitePushTag(cs, pRemote, spec.zRef, bLease);
   }
   if( bPrecondition ){
     pRemote->xClose(pRemote);
@@ -341,53 +428,13 @@ static int doltPushParsedFunc(
     goto push_cleanup;
   }
   if( bBranch && mutation.bDelete && rc==SQLITE_NOTFOUND
-   && ((bLease && zDelete)
+   && ((bLease && spec.zDelete)
     || chunkStoreFindTracking(cs, zRemoteName, mutation.zBranch, 0)==SQLITE_OK) ){
     rc = SQLITE_OK;
   }
   if( rc!=SQLITE_OK ){
-    const char *zMsg = remoteSqlRemoteMsg(pRemote, rc);
-    char *zOwned;
-    int bStale = bLease && rc==SQLITE_MISMATCH;
-    int bRejected = pbRejected && (bStale ||
-        (bBranch && !mutation.bDelete && rc==SQLITE_CONSTRAINT));
-    if( bStale ){
-      zMsg = "push rejected (stale info)";
-    }else if( bBranch && mutation.bDelete && rc==SQLITE_CONSTRAINT ){
-      zMsg = "cannot delete the remote default branch";
-    }else if( bBranch && mutation.bDelete && rc==SQLITE_MISUSE ){
-      zMsg = "push failed: branch name required after ':'";
-    }
-    if( !zMsg && rc==SQLITE_ERROR ){
-      zMsg = "push failed (not a fast-forward?)";
-    }else if( !zMsg && rc==SQLITE_NOTFOUND ){
-      zMsg = "push failed: branch or tag not found";
-    }
-    if( bBranch && mutation.bDelete && rc==SQLITE_NOTFOUND ){
-      zOwned = sqlite3_mprintf(
-          "failed to delete remote; 'refs/heads/%s' from remote '%s'; "
-          "branch not found", mutation.zBranch, zRemoteName);
-      if( !zOwned ) rc = SQLITE_NOMEM;
-    }else if( bTagDelete && rc==SQLITE_NOTFOUND ){
-      zOwned = sqlite3_mprintf(
-          "failed to delete remote; 'refs/tags/%s' from remote '%s'; "
-          "tag not found", zRef, zRemoteName);
-      if( !zOwned ) rc = SQLITE_NOMEM;
-    }else{
-      zOwned = zMsg && !bRejected ? sqlite3_mprintf("%s", zMsg) : 0;
-    }
-    if( bLocalLock ){
-      chunkStoreUnlock(cs);
-      bLocalLock = 0;
-    }
-    pRemote->xClose(pRemote);
-    pRemote = 0;
-    if( bRejected ){
-      *pbRejected = 1;
-      goto push_cleanup;
-    }
-    remoteSqlSealAndReport(ctx, db, bStale ? SQLITE_CONSTRAINT : rc, zOwned);
-    sqlite3_free(zOwned);
+    rc = pushReportError(ctx, db, cs, &pRemote, zRemoteName, &spec, &mutation,
+                         bBranch, bLease, pbRejected, &bLocalLock, rc);
     goto push_cleanup;
   }
   pRemote->xClose(pRemote);
@@ -412,8 +459,8 @@ static int doltPushParsedFunc(
 push_cleanup:
   if( bLocalLock ) chunkStoreUnlock(cs);
   if( pRemote ) pRemote->xClose(pRemote);
-  sqlite3_free(zSrc);
-  sqlite3_free(zDelete);
+  sqlite3_free(spec.zSrc);
+  sqlite3_free(spec.zDelete);
   return rc;
 }
 
@@ -1190,6 +1237,141 @@ static int pullCheckNotDirty(
   return SQLITE_OK;
 }
 
+static void pullIntegrateMerge(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zRemoteName,
+  const char *zRemoteBranch,
+  const char *zLocalBranch,
+  const ProllyHash *pTrackingCommit,
+  int bFfOnly,
+  int bNoFf,
+  int bSquash,
+  DoltliteTxnState *pSavedState,
+  ProllyHash *pIgnoredCat
+){
+  char zTrackingHash[PROLLY_HASH_SIZE*2+1];
+  const char *zMergeUrl = 0;
+  char *zMergeMsg;
+  int rc;
+
+  if( strcmp(zRemoteName, "origin")==0
+   && chunkStoreOriginSourceEnabled(cs) ){
+    remoteSqlRestoreAndReport(
+      ctx, db, pSavedState, SQLITE_ERROR,
+      "cannot merge a non-fast-forward pull in a lazy store; "
+      "materialize the store first");
+    return;
+  }
+  if( pullCheckNotDirty(ctx, db, pSavedState, pIgnoredCat)!=SQLITE_OK ){
+    return;
+  }
+  /* Merge owns txn save/restore; drop pull's snapshot first. */
+  doltliteTxnStateClear(pSavedState);
+  /* Fetch already stored this commit on the tracking ref. Merging the
+  ** "<remote>/<branch>" name would prefer a local branch of that name
+  ** and leave the fetched commit out. The message names the remote
+  ** branch and the remote URL, not the tracking ref. */
+  chunkStoreFindRemote(cs, zRemoteName, &zMergeUrl);
+  doltliteHashToHex(pTrackingCommit, zTrackingHash);
+  zMergeMsg = sqlite3_mprintf("Merge branch '%s' of %s into %s",
+                              zRemoteBranch,
+                              zMergeUrl ? zMergeUrl : zRemoteName,
+                              zLocalBranch);
+  if( !zMergeMsg ){
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  rc = doltliteMergeRef(db, ctx, zTrackingHash, zMergeMsg, 0, 0,
+                        bNoFf, bFfOnly, 0, bSquash);
+  sqlite3_free(zMergeMsg);
+  if( rc!=SQLITE_OK ){
+    return;
+  }
+  /* Pull returns 0 on success, not the merge commit hash. */
+  doltliteNoteSessionMissedDiskTip(db);
+  sqlite3_result_int(ctx, 0);
+}
+
+static void pullIntegrateFastForward(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  ChunkStore *cs,
+  const char *zLocalBranch,
+  const ProllyHash *pLocalCommit,
+  const ProllyHash *pTrackingCommit,
+  DoltliteTxnState *pSavedState,
+  ProllyHash *pIgnoredCat
+){
+  ProllyHash cleanWorkingSet, commitCat, workingCat, tip;
+  char *zErr = 0;
+  int found = 0;
+  int rc;
+
+  doltliteGetSessionWorkingSetBasis(db, &cleanWorkingSet);
+  if( pullCheckNotDirty(ctx, db, pSavedState, pIgnoredCat)!=SQLITE_OK ){
+    return;
+  }
+
+  rc = doltliteEnsureWriteTxnAndSavepoints(db);
+  if( rc!=SQLITE_OK ){
+    remoteSqlRestoreAndReport(ctx, db, pSavedState, rc, 0);
+    return;
+  }
+
+  /* Graft ignored tables onto the pulled commit before the branch moves.
+  ** The tip and that working catalog commit together. The staged catalog
+  ** stays the commit's, so an ignored table is not staged. A failure before
+  ** that commit leaves the branch at its old tip. */
+  memset(&commitCat, 0, sizeof(commitCat));
+  memset(&workingCat, 0, sizeof(workingCat));
+  rc = doltliteCommitCatalogHash(db, pTrackingCommit, &commitCat);
+  if( rc==SQLITE_OK ){
+    rc = doltliteAttachIgnoredCatalog(db, &commitCat, pIgnoredCat,
+                                      &workingCat, &zErr);
+  }
+  if( rc!=SQLITE_OK ){
+    remoteSqlRestoreAndReport(ctx, db, pSavedState, rc,
+        zErr ? zErr : "failed to update working tree from branch");
+    sqlite3_free(zErr);
+    return;
+  }
+  sqlite3_free(zErr);
+  rc = doltliteCompareAndAdvanceBranch(
+      db, pLocalCommit, &cleanWorkingSet, pTrackingCommit,
+      &commitCat, &workingCat);
+  if( rc!=SQLITE_OK ){
+    int tipRc = chunkStoreReadDiskBranchTip(
+        cs, zLocalBranch, &tip, &found);
+    if( tipRc==SQLITE_OK && found
+     && prollyHashCompare(&tip, pTrackingCommit)==0 ){
+      /* The tip and working catalog are already durable. Restoring the
+      ** saved session would point this connection at the old head. */
+      doltliteTxnStateClear(pSavedState);
+      remoteSqlResultError(ctx, rc,
+                           "failed to update working tree from branch");
+      return;
+    }
+    if( rc==SQLITE_BUSY ){
+      doltliteCmdResultPeerBranchBusy(ctx, "pull");
+      (void)doltliteRestoreTxnStateOnFailure(db, pSavedState, rc);
+    }else{
+      remoteSqlRestoreAndReport(ctx, db, pSavedState, rc,
+                                "failed to update working tree from branch");
+    }
+    return;
+  }
+  doltliteTxnStateClear(pSavedState);
+  rc = doltliteVcSealBranchStyleTxn(db);
+  if( rc!=SQLITE_OK ){
+    doltliteVcResultSealError(ctx, db, rc);
+    return;
+  }
+  doltliteNoteSessionMissedDiskTip(db);
+  sqlite3_result_int(ctx, 0);
+}
+
 /* The local half of a pull: fast-forward or merge the fetched tracking
 ** commit into the session branch. It runs as a scoped command does. */
 static void doltPullIntegrate(
@@ -1204,8 +1386,7 @@ static void doltPullIntegrate(
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   ChunkStore *cs = doltliteGetChunkStore(db);
   const char *zLocalBranch;
-  ProllyHash trackingCommit, localCommit;
-  ProllyHash cleanWorkingSet, ignoredCat;
+  ProllyHash trackingCommit, localCommit, ancestor, ignoredCat;
   int rc;
 
   memset(&ignoredCat, 0, sizeof(ignoredCat));
@@ -1266,135 +1447,30 @@ static void doltPullIntegrate(
     return;
   }
 
-  {
-    ProllyHash ancestor;
-    rc = doltliteFindAncestor(db, &trackingCommit, &localCommit, &ancestor);
-    if( rc!=SQLITE_OK ){
-      remoteSqlRestoreAndReport(ctx, db, pSavedState, rc, 0);
-      return;
-    }
-    if( prollyHashCompare(&ancestor, &trackingCommit)==0 ){
-      doltliteNoteSessionMissedDiskTip(db);
-      remoteSqlClearAndSucceed(ctx, pSavedState);
-      return;
-    }
-    if( prollyHashCompare(&ancestor, &localCommit)!=0 && bFfOnly ){
-      remoteSqlRestoreAndReport(ctx, db, pSavedState, SQLITE_ERROR,
-                                "fatal: Not possible to fast-forward, aborting");
-      return;
-    }
-    if( prollyHashCompare(&ancestor, &localCommit)!=0 || bNoFf || bSquash ){
-      char zTrackingHash[PROLLY_HASH_SIZE*2+1];
-      char *zMergeMsg;
-      if( strcmp(zRemoteName, "origin")==0
-       && chunkStoreOriginSourceEnabled(cs) ){
-        remoteSqlRestoreAndReport(
-          ctx, db, pSavedState, SQLITE_ERROR,
-          "cannot merge a non-fast-forward pull in a lazy store; "
-          "materialize the store first");
-        return;
-      }
-      if( pullCheckNotDirty(ctx, db, pSavedState, &ignoredCat)!=SQLITE_OK ){
-        return;
-      }
-      /* Merge owns txn save/restore; drop pull's snapshot first. */
-      doltliteTxnStateClear(pSavedState);
-      /* Fetch already stored this commit on the tracking ref. Merging the
-      ** "<remote>/<branch>" name would prefer a local branch of that name
-      ** and leave the fetched commit out. The message names the remote
-      ** branch and the remote URL, not the tracking ref. */
-      {
-        const char *zMergeUrl = 0;
-        chunkStoreFindRemote(cs, zRemoteName, &zMergeUrl);
-        doltliteHashToHex(&trackingCommit, zTrackingHash);
-        zMergeMsg = sqlite3_mprintf("Merge branch '%s' of %s into %s",
-                                    zRemoteBranch,
-                                    zMergeUrl ? zMergeUrl : zRemoteName,
-                                    zLocalBranch);
-      }
-      if( !zMergeMsg ){
-        sqlite3_result_error_nomem(ctx);
-        return;
-      }
-      rc = doltliteMergeRef(db, ctx, zTrackingHash, zMergeMsg, 0, 0,
-                            bNoFf, bFfOnly, 0, bSquash);
-      sqlite3_free(zMergeMsg);
-      if( rc!=SQLITE_OK ){
-        return;
-      }
-      /* Pull returns 0 on success, not the merge commit hash. */
-      doltliteNoteSessionMissedDiskTip(db);
-      sqlite3_result_int(ctx, 0);
-      return;
-    }
-  }
-
-  doltliteGetSessionWorkingSetBasis(db, &cleanWorkingSet);
-  if( pullCheckNotDirty(ctx, db, pSavedState, &ignoredCat)!=SQLITE_OK ){
-    return;
-  }
-
-  rc = doltliteEnsureWriteTxnAndSavepoints(db);
+  rc = doltliteFindAncestor(db, &trackingCommit, &localCommit, &ancestor);
   if( rc!=SQLITE_OK ){
     remoteSqlRestoreAndReport(ctx, db, pSavedState, rc, 0);
     return;
   }
-
-  /* Graft ignored tables onto the pulled commit before the branch moves.
-  ** The tip and that working catalog commit together. The staged catalog
-  ** stays the commit's, so an ignored table is not staged. A failure before
-  ** that commit leaves the branch at its old tip. */
-  {
-    ProllyHash commitCat, workingCat, tip;
-    char *zErr = 0;
-    int found = 0;
-    memset(&commitCat, 0, sizeof(commitCat));
-    memset(&workingCat, 0, sizeof(workingCat));
-    rc = doltliteCommitCatalogHash(db, &trackingCommit, &commitCat);
-    if( rc==SQLITE_OK ){
-      rc = doltliteAttachIgnoredCatalog(db, &commitCat, &ignoredCat,
-                                        &workingCat, &zErr);
-    }
-    if( rc!=SQLITE_OK ){
-      remoteSqlRestoreAndReport(ctx, db, pSavedState, rc,
-          zErr ? zErr : "failed to update working tree from branch");
-      sqlite3_free(zErr);
-      return;
-    }
-    sqlite3_free(zErr);
-    rc = doltliteCompareAndAdvanceBranch(
-        db, &localCommit, &cleanWorkingSet, &trackingCommit,
-        &commitCat, &workingCat);
-    if( rc!=SQLITE_OK ){
-      int tipRc = chunkStoreReadDiskBranchTip(
-          cs, zLocalBranch, &tip, &found);
-      if( tipRc==SQLITE_OK && found
-       && prollyHashCompare(&tip, &trackingCommit)==0 ){
-        /* The tip and working catalog are already durable. Restoring the
-        ** saved session would point this connection at the old head. */
-        doltliteTxnStateClear(pSavedState);
-        remoteSqlResultError(ctx, rc,
-                             "failed to update working tree from branch");
-        return;
-      }
-      if( rc==SQLITE_BUSY ){
-        doltliteCmdResultPeerBranchBusy(ctx, "pull");
-        (void)doltliteRestoreTxnStateOnFailure(db, pSavedState, rc);
-      }else{
-        remoteSqlRestoreAndReport(ctx, db, pSavedState, rc,
-                                  "failed to update working tree from branch");
-      }
-      return;
-    }
-  }
-  doltliteTxnStateClear(pSavedState);
-  rc = doltliteVcSealBranchStyleTxn(db);
-  if( rc!=SQLITE_OK ){
-    doltliteVcResultSealError(ctx, db, rc);
+  if( prollyHashCompare(&ancestor, &trackingCommit)==0 ){
+    doltliteNoteSessionMissedDiskTip(db);
+    remoteSqlClearAndSucceed(ctx, pSavedState);
     return;
   }
-  doltliteNoteSessionMissedDiskTip(db);
-  sqlite3_result_int(ctx, 0);
+  if( prollyHashCompare(&ancestor, &localCommit)!=0 && bFfOnly ){
+    remoteSqlRestoreAndReport(ctx, db, pSavedState, SQLITE_ERROR,
+                              "fatal: Not possible to fast-forward, aborting");
+    return;
+  }
+  if( prollyHashCompare(&ancestor, &localCommit)!=0 || bNoFf || bSquash ){
+    pullIntegrateMerge(ctx, db, cs, zRemoteName, zRemoteBranch, zLocalBranch,
+                       &trackingCommit, bFfOnly, bNoFf, bSquash,
+                       pSavedState, &ignoredCat);
+    return;
+  }
+
+  pullIntegrateFastForward(ctx, db, cs, zLocalBranch, &localCommit,
+                           &trackingCommit, pSavedState, &ignoredCat);
 }
 
 
