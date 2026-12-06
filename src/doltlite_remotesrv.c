@@ -387,16 +387,6 @@ static int serverIsRunning(DoltliteServer *pSrv){
   return running;
 }
 
-static char *dupStr(const char *z){
-  int n;
-  char *s;
-  if( !z ) return 0;
-  n = (int)strlen(z);
-  s = sqlite3_malloc(n + 1);
-  if( s ) memcpy(s, z, n + 1);
-  return s;
-}
-
 static int remoteSrvIsDirectory(const char *zDir){
 #ifdef _WIN32
   int nWide = MultiByteToWideChar(CP_UTF8, 0, zDir, -1, 0, 0);
@@ -501,17 +491,17 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
   }
   if( inet_pton(AF_INET, zBindAddr, &bindIn)!=1 ) goto fail;
 
-  pSrv->zDir = dupStr(o->zDir);
+  pSrv->zDir = sqlite3_mprintf("%s", o->zDir);
   if( !pSrv->zDir ){ rc = SQLITE_NOMEM; goto fail; }
 
   if( o->authKeysDir && o->authKeysDir[0] ){
     if( !o->audience || !o->audience[0] ) goto fail;
     if( doltliteCredsValidateAuthDir(o->authKeysDir)!=0 ) goto fail;
-    pSrv->authKeysDir = dupStr(o->authKeysDir);
+    pSrv->authKeysDir = sqlite3_mprintf("%s", o->authKeysDir);
     if( !pSrv->authKeysDir ){ rc = SQLITE_NOMEM; goto fail; }
   }
   if( o->audience && o->audience[0] ){
-    pSrv->audience = dupStr(o->audience);
+    pSrv->audience = sqlite3_mprintf("%s", o->audience);
     if( !pSrv->audience ){ rc = SQLITE_NOMEM; goto fail; }
   }
   if( hasCert != hasKey ) goto fail;
@@ -1030,7 +1020,7 @@ DoltliteServer *doltliteServeAsyncHooks(
     return 0;
   }
   if( pHooks && pHooks->zPreReceive && pHooks->zPreReceive[0] ){
-    pSrv->zPreReceive = dupStr(pHooks->zPreReceive);
+    pSrv->zPreReceive = sqlite3_mprintf("%s", pHooks->zPreReceive);
     pSrv->preReceiveTimeoutMs = pHooks->preReceiveTimeoutMs>0
         ? pHooks->preReceiveTimeoutMs : SERVER_HOOK_TIMEOUT_MS;
     if( !pSrv->zPreReceive ){

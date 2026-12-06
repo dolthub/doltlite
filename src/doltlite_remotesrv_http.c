@@ -262,11 +262,6 @@ static void sendStructuredError(
                  (const u8*)zBody, nBody);
 }
 
-static void sendNotFound(DoltliteConn *fd){
-  sendStructuredError(fd, 404, "Not Found", "not_found", SQLITE_NOTFOUND,
-                      "not found");
-}
-
 static void sendBadRequest(DoltliteConn *fd){
   sendStructuredError(fd, 400, "Bad Request", "bad_request", SQLITE_ERROR,
                       "bad request");
@@ -317,25 +312,9 @@ static void sendSqliteError(DoltliteConn *fd, int rc){
                       rc ? rc : SQLITE_ERROR, "internal error");
 }
 
-static void sendPayloadTooLarge(DoltliteConn *fd){
-  sendStructuredError(fd, 413, "Payload Too Large", "toobig", SQLITE_TOOBIG,
-                      "payload too large");
-}
-
 static void sendResponseBudgetExceeded(DoltliteConn *fd){
   sendStructuredError(fd, 503, "Service Unavailable", "busy", SQLITE_BUSY,
                       "server response buffer limit reached; retry");
-}
-
-static void sendUnauthorized(DoltliteConn *fd){
-  sendStructuredError(fd, 401, "Unauthorized", "unauthorized", SQLITE_AUTH,
-                      "unauthorized");
-}
-
-static int remoteSrvBusyRetry(int nBusy){
-  if( nBusy>=20 ) return 0;
-  sqlite3_sleep(50);
-  return 1;
 }
 
 static int remoteSrvCommitPending(ChunkStore *pStore){
@@ -343,7 +322,7 @@ static int remoteSrvCommitPending(ChunkStore *pStore){
   int rc;
   do {
     rc = chunkStoreCommit(pStore);
-  }while( rc==SQLITE_BUSY && remoteSrvBusyRetry(nBusy++) );
+  }while( rc==SQLITE_BUSY && doltliteRemoteDefaultBusyRetry(nBusy++) );
   if( rc!=SQLITE_OK ){
     chunkStoreRollback(pStore);
   }
@@ -401,24 +380,6 @@ int remoteSrvGrowRespBuf(
   return SQLITE_OK;
 }
 
-static int parseContentLength(
-  const char *zValue,
-  const char *zEnd,
-  int *pnValue
-){
-  const char *p = zValue;
-  uint64_t nValue;
-  int rc;
-
-  while( p<zEnd && (*p==' ' || *p=='\t') ) p++;
-  while( zEnd>p && (zEnd[-1]==' ' || zEnd[-1]=='\t') ) zEnd--;
-  rc = doltliteParseDecimal(p, zEnd, MAX_REQUEST_BYTES, &nValue);
-  if( rc==DOLTLITE_DECIMAL_RANGE ) return -2;
-  if( rc!=DOLTLITE_DECIMAL_OK ) return -1;
-  *pnValue = (int)nValue;
-  return 0;
-}
-
 /* zPrefix holds the header block plus any body bytes already read with it.
 ** nHeader is the index just past the blank line. Body bytes are not
 ** copied out here: a token check has to be able to reject the request
@@ -431,41 +392,49 @@ static int parseRequestHeaders(
   int *pContentLength,
   int *pContentRc
 ){
-  char aBuf[MAX_HEADER_SIZE];
   int contentLength = 0;
   int contentRc = 0;
   int seenContentLength = 0;
   int seenAuthorization = 0;
-  char *p;
+  const char *p = zPrefix;
+  const char *pEnd;
+  const char *pLineEnd = 0;
+  const char *pScan;
+  DoltliteHttpHeader hdr;
+  int hrc;
 
   *pContentLength = 0;
   *pContentRc = 0;
   if( zAuth && nAuthMax>0 ) zAuth[0] = '\0';
   if( nHeader<=0 || nHeader>nPrefix || nHeader>=MAX_HEADER_SIZE ) return -1;
-  memcpy(aBuf, zPrefix, (size_t)nHeader);
-  aBuf[nHeader] = '\0';
+  if( memchr(zPrefix, '\0', (size_t)nHeader)!=0 ) return -1;
+  pEnd = zPrefix + nHeader;
 
-  p = aBuf;
+  for(pScan=p; pScan+1<pEnd; pScan++){
+    if( pScan[0]=='\r' && pScan[1]=='\n' ){
+      pLineEnd = pScan;
+      break;
+    }
+  }
   {
-    char *pLineEnd = strstr(aBuf, "\r\n");
-    char *pSpace;
+    const char *pSpace;
     int len;
     int nVer;
     if( !pLineEnd ) return -1;
 
-    pSpace = (char*)memchr(p, ' ', (size_t)(pLineEnd - p));
+    pSpace = (const char*)memchr(p, ' ', (size_t)(pLineEnd - p));
     if( !pSpace ) return -1;
     len = (int)(pSpace - p);
     if( len<=0 || len>=nMethodMax ) return -1;
-    memcpy(zMethod, p, len);
+    memcpy(zMethod, p, (size_t)len);
     zMethod[len] = '\0';
     p = pSpace + 1;
 
-    pSpace = (char*)memchr(p, ' ', (size_t)(pLineEnd - p));
+    pSpace = (const char*)memchr(p, ' ', (size_t)(pLineEnd - p));
     if( !pSpace ) return -1;
     len = (int)(pSpace - p);
     if( len<=0 || len>=nPathMax ) return -1;
-    memcpy(zPath, p, len);
+    memcpy(zPath, p, (size_t)len);
     zPath[len] = '\0';
     p = pSpace + 1;
 
@@ -477,50 +446,33 @@ static int parseRequestHeaders(
 
     p = pLineEnd + 2;
   }
-  while( p[0]!='\r' || p[1]!='\n' ){
-    char *pEnd = strstr(p, "\r\n");
-    char *pColon;
-    char *pValue;
-    char *pValueEnd;
-    int nName;
-    int i;
-
-    if( !pEnd ) return -1;
-    pColon = (char*)memchr(p, ':', (size_t)(pEnd - p));
-    if( !pColon || pColon==p ) return -1;
-    nName = (int)(pColon - p);
-    for(i=0; i<nName; i++){
-      if( p[i]==' ' || p[i]=='\t' ) return -1;
-    }
-    pValue = pColon + 1;
-    pValueEnd = pEnd;
-
-    if( doltliteHttpHeaderNameEquals(p, nName, "Content-Length") ){
-      int rc;
+  while( (hrc = doltliteHttpNextHeader(&p, pEnd, 1, &hdr))!=0 ){
+    if( hrc<0 ) return -1;
+    if( doltliteHttpHeaderNameEquals(hdr.zName, (int)hdr.nName, "Content-Length") ){
       if( seenContentLength ){
         if( contentRc==0 ) contentRc = -1;
       }else{
+        uint64_t nValue = 0;
+        int rc = doltliteParseDecimal(
+            hdr.zValue, hdr.zValue + hdr.nValue, MAX_REQUEST_BYTES, &nValue);
         seenContentLength = 1;
-        rc = parseContentLength(pValue, pValueEnd, &contentLength);
-        if( rc!=0 ) contentRc = rc;
+        if( rc==DOLTLITE_DECIMAL_RANGE ) contentRc = -2;
+        else if( rc!=DOLTLITE_DECIMAL_OK ) contentRc = -1;
+        else contentLength = (int)nValue;
       }
-    }else if( doltliteHttpHeaderNameEquals(p, nName, "Transfer-Encoding") ){
+    }else if( doltliteHttpHeaderNameEquals(
+                 hdr.zName, (int)hdr.nName, "Transfer-Encoding") ){
       /* Chunked request bodies are not implemented. */
       if( contentRc==0 ) contentRc = -1;
     }else if( zAuth && nAuthMax>0
-           && doltliteHttpHeaderNameEquals(p, nName, "Authorization") ){
-      int len;
+           && doltliteHttpHeaderNameEquals(
+                hdr.zName, (int)hdr.nName, "Authorization") ){
       if( seenAuthorization ) return -1;
       seenAuthorization = 1;
-      while( pValue<pValueEnd && (*pValue==' ' || *pValue=='\t') ) pValue++;
-      while( pValueEnd>pValue
-          && (pValueEnd[-1]==' ' || pValueEnd[-1]=='\t') ) pValueEnd--;
-      len = (int)(pValueEnd - pValue);
-      if( len >= nAuthMax ) return -1;
-      memcpy(zAuth, pValue, len);
-      zAuth[len] = '\0';
+      if( (int)hdr.nValue >= nAuthMax ) return -1;
+      memcpy(zAuth, hdr.zValue, hdr.nValue);
+      zAuth[hdr.nValue] = '\0';
     }
-    p = pEnd + 2;
   }
 
   *pContentLength = contentRc==0 ? contentLength : 0;
@@ -818,7 +770,7 @@ get_chunks_done:
   if( bTooLarge ){
     sqlite3_free(pOut);
     remoteSrvRespRelease(pSrv, nAlloc);
-    sendPayloadTooLarge(fd);
+    sendSqliteError(fd, SQLITE_TOOBIG);
   }else if( bBudgetExceeded ){
     sqlite3_free(pOut);
     remoteSrvRespRelease(pSrv, nAlloc);
@@ -837,17 +789,13 @@ static void sendStoredChunk(DoltliteServer *pSrv, ChunkStore *pStore,
   u8 *pData = 0;
   int nData = 0;
   int rc = chunkStoreGet(pStore, pHash, &pData, &nData);
-  if( rc==SQLITE_NOTFOUND ){
-    sendNotFound(fd);
-    return;
-  }
   if( rc!=SQLITE_OK ){
     sendSqliteError(fd, rc);
     return;
   }
   if( nData<0 || (i64)nData>MAX_RESPONSE_BYTES ){
     sqlite3_free(pData);
-    sendPayloadTooLarge(fd);
+    sendSqliteError(fd, SQLITE_TOOBIG);
     return;
   }
   if( nData>0 && remoteSrvRespReserve(pSrv, nData)!=SQLITE_OK ){
@@ -943,7 +891,7 @@ static void handlePostChunks(ChunkStore *pStore, DoltliteConn *fd,
 static void handleGetRefs(DoltliteServer *pSrv, ChunkStore *pStore,
                           DoltliteConn *fd){
   if( prollyHashIsEmpty(refsTableGetHash(&pStore->refs)) ){
-    sendNotFound(fd);
+    sendSqliteError(fd, SQLITE_NOTFOUND);
     return;
   }
   sendStoredChunk(pSrv, pStore, fd, refsTableGetHash(&pStore->refs));
@@ -1218,7 +1166,7 @@ int remoteSrvLockAndForceRefresh(ChunkStore *pStore){
   int rc;
   do {
     rc = chunkStoreLockAndRefresh(pStore);
-  }while( rc==SQLITE_BUSY && remoteSrvBusyRetry(nBusy++) );
+  }while( rc==SQLITE_BUSY && doltliteRemoteDefaultBusyRetry(nBusy++) );
   if( rc==SQLITE_OK ){
     rc = chunkStoreForceRefresh(pStore);
     if( rc==SQLITE_CANTOPEN || rc==SQLITE_NOTADB ) rc = SQLITE_OK;
@@ -1526,8 +1474,8 @@ void handleRequest(
   char *zKid = 0;
 
   if( requestStatus!=200 ){
-    if( requestStatus==401 ) sendUnauthorized(fd);
-    else if( requestStatus==413 ) sendPayloadTooLarge(fd);
+    if( requestStatus==401 ) sendSqliteError(fd, SQLITE_AUTH);
+    else if( requestStatus==413 ) sendSqliteError(fd, SQLITE_TOOBIG);
     else sendBadRequest(fd);
     return;
   }
@@ -1542,12 +1490,9 @@ void handleRequest(
   }
 
   if( parsePath(zPath, zDbName, sizeof(zDbName),
-                zEndpoint, sizeof(zEndpoint))!=0 ){
-    sendNotFound(fd);
-    return;
-  }
-  if( !isSafeDbName(zDbName) ){
-    sendNotFound(fd);
+                zEndpoint, sizeof(zEndpoint))!=0
+   || !isSafeDbName(zDbName) ){
+    sendSqliteError(fd, SQLITE_NOTFOUND);
     return;
   }
 
@@ -1557,7 +1502,7 @@ void handleRequest(
     return;
   }
   if( route==REMOTE_ROUTE_NOT_FOUND ){
-    sendNotFound(fd);
+    sendSqliteError(fd, SQLITE_NOTFOUND);
     return;
   }
 
@@ -1590,7 +1535,7 @@ void handleRequest(
     return;
   }
   if( !exists && (isReadOnlyEndpoint || isCommitEndpoint) ){
-    sendNotFound(fd);
+    sendSqliteError(fd, SQLITE_NOTFOUND);
     return;
   }
 
@@ -1602,7 +1547,7 @@ void handleRequest(
      && doltliteCredsVerifyBearer(zAuth, pSrv->audience, pSrv->authKeysDir,
                                   (long)time(NULL), &zKid)!=0 ){
       sqlite3_free(zKid);
-      sendUnauthorized(fd);
+      sendSqliteError(fd, SQLITE_AUTH);
       return;
     }
     memset(&hook, 0, sizeof(hook));
@@ -1620,7 +1565,7 @@ void handleRequest(
       int stillExists = 0;
       if( pVfs->xAccess(pVfs, zDbPath, SQLITE_ACCESS_EXISTS,
                         &stillExists)==SQLITE_OK && !stillExists ){
-        sendNotFound(fd);
+        sendSqliteError(fd, SQLITE_NOTFOUND);
         return;
       }
     }
@@ -1672,7 +1617,7 @@ void handleRequest(
       handlePutRefs(pStore, fd, pBody, nBody, pHook, 1);
       break;
     default:
-      sendNotFound(fd);
+      sendSqliteError(fd, SQLITE_NOTFOUND);
       break;
   }
 

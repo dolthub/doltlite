@@ -70,19 +70,53 @@ static char *credsSqlResolveKidArg(sqlite3_context *ctx, const char *name){
   return kid;
 }
 
+static int credsSqlRequireTextArg(
+  sqlite3_context *ctx,
+  sqlite3_value *pVal,
+  const char *zUsage,
+  int bStrictType,
+  const char **pzOut
+){
+  if( bStrictType ){
+    const char *z;
+    if( sqlite3_value_type(pVal)!=SQLITE_TEXT ){
+      sqlite3_result_error(ctx, zUsage, -1);
+      return 0;
+    }
+    z = (const char*)sqlite3_value_text(pVal);
+    if( !z ){
+      sqlite3_result_error_nomem(ctx);
+      return 0;
+    }
+    *pzOut = z;
+    return 1;
+  }
+  {
+    int rc = doltliteValueText(pVal, pzOut);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return 0;
+    }
+    if( !*pzOut ){
+      doltliteVcResultError(ctx, sqlite3_context_db_handle(ctx), zUsage);
+      return 0;
+    }
+    return 1;
+  }
+}
+
 static void doltCredsUseFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  static const char zUsage[] = "usage: dolt_creds_use(key [, 'session'])";
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   const char *name, *scope = 0;
   char *kid;
   int rc;
-  if( argc<1 || argc>2 || sqlite3_value_type(argv[0])!=SQLITE_TEXT
-   || (argc==2 && sqlite3_value_type(argv[1])!=SQLITE_TEXT) ){
-    sqlite3_result_error(ctx, "usage: dolt_creds_use(key [, 'session'])", -1);
+  if( argc<1 || argc>2 ){
+    sqlite3_result_error(ctx, zUsage, -1);
     return;
   }
-  name = (const char*)sqlite3_value_text(argv[0]);
-  if( argc==2 ) scope = (const char*)sqlite3_value_text(argv[1]);
-  if( !name || (argc==2 && !scope) ){ sqlite3_result_error_nomem(ctx); return; }
+  if( !credsSqlRequireTextArg(ctx, argv[0], zUsage, 1, &name) ) return;
+  if( argc==2 && !credsSqlRequireTextArg(ctx, argv[1], zUsage, 1, &scope) ) return;
   if( scope && strcmp(scope, "session") ){
     sqlite3_result_error(ctx, "credential scope must be 'session'", -1);
     return;
@@ -102,6 +136,8 @@ static void doltCredsUseFunc(sqlite3_context *ctx, int argc, sqlite3_value **arg
 }
 
 static void doltCredsImportFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  static const char zUsage[] =
+      "usage: dolt_creds_import(['--no-profile',] jwk_filename)";
   const char *path;
   DoltliteCreds *cred = 0;
   if( argc==2 && sqlite3_value_type(argv[0])==SQLITE_TEXT ){
@@ -112,12 +148,11 @@ static void doltCredsImportFunc(sqlite3_context *ctx, int argc, sqlite3_value **
       argv++;
     }
   }
-  if( argc!=1 || sqlite3_value_type(argv[0])!=SQLITE_TEXT ){
-    sqlite3_result_error(ctx, "usage: dolt_creds_import(['--no-profile',] jwk_filename)", -1);
+  if( argc!=1 ){
+    sqlite3_result_error(ctx, zUsage, -1);
     return;
   }
-  path = (const char*)sqlite3_value_text(argv[0]);
-  if( !path ){ sqlite3_result_error_nomem(ctx); return; }
+  if( !credsSqlRequireTextArg(ctx, argv[0], zUsage, 1, &path) ) return;
   if( doltliteCredsImport(path, &cred) ){
     sqlite3_result_error(ctx, "could not read a valid private JWK credential", -1);
   }else if( doltliteCredsSave(cred, 0) || credsSqlSelectDefault(cred) ){
@@ -168,25 +203,24 @@ static const char *credsSqlRemoteUrl(sqlite3 *db, const char *name){
 }
 
 static void doltCredsBindFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  static const char zUsage[] =
+      "usage: dolt_creds_bind(remote_or_https_url, key)";
   sqlite3 *db = sqlite3_context_db_handle(ctx);
-  const char *url, *name;
+  const char *url, *name, *keyArg;
   char *key, *kid = 0;
   int rc;
-  if( argc!=2 || sqlite3_value_type(argv[0])!=SQLITE_TEXT
-   || sqlite3_value_type(argv[1])!=SQLITE_TEXT ){
-    sqlite3_result_error(ctx, "usage: dolt_creds_bind(remote_or_https_url, key)", -1);
+  if( argc!=2 ){
+    sqlite3_result_error(ctx, zUsage, -1);
     return;
   }
-  name = (const char*)sqlite3_value_text(argv[0]);
-  if( !name ){ sqlite3_result_error_nomem(ctx); return; }
+  if( !credsSqlRequireTextArg(ctx, argv[0], zUsage, 1, &name) ) return;
+  if( !credsSqlRequireTextArg(ctx, argv[1], zUsage, 1, &keyArg) ) return;
   url = credsSqlRemoteUrl(db, name);
   if( !url ){
     sqlite3_result_error(ctx, "unknown remote or HTTPS URL required", -1);
     return;
   }
-  name = (const char*)sqlite3_value_text(argv[1]);
-  if( !name ){ sqlite3_result_error_nomem(ctx); return; }
-  kid = credsSqlResolveKidArg(ctx, name);
+  kid = credsSqlResolveKidArg(ctx, keyArg);
   if( !kid ) return;
   key = doltliteCredsRemoteKey(url);
   rc = key ? doltliteCredsConfigSet(0, key, kid, 0) : 1;
@@ -202,37 +236,31 @@ struct CredsRow {
   char *pub;
   int active;
 };
-typedef struct CredsVtab CredsVtab;
-struct CredsVtab { sqlite3_vtab base; sqlite3 *db; };
 typedef struct CredsCur CredsCur;
 struct CredsCur {
-  sqlite3_vtab_cursor base;
+  DoltliteRowCursor row;
   CredsRow *rows;
-  int n;
-  int i;
+};
+
+static const DoltliteSimpleVtabSpec credsSpec = {
+  "CREATE TABLE x(kid TEXT, public_key TEXT, active BOOLEAN, error TEXT)",
+  sizeof(CredsCur)
 };
 
 static void credsRowsClear(CredsCur *c){
   int i;
-  for(i=0; i<c->n; i++){
+  for(i=0; i<c->row.nRows; i++){
     sqlite3_free(c->rows[i].kid);
     sqlite3_free(c->rows[i].pub);
   }
   sqlite3_free(c->rows);
   c->rows = 0;
-  c->n = c->i = 0;
+  c->row.nRows = c->row.iRow = 0;
 }
 static int credsConnect(sqlite3 *db, void *aux, int n, const char *const*a,
                         sqlite3_vtab **out, char **err){
-  int rc;
-  (void)aux; (void)n; (void)a; (void)err;
-  rc = doltliteVtabConnectSimple(db,
-      "CREATE TABLE x(kid TEXT, public_key TEXT, active BOOLEAN, error TEXT)",
-      sizeof(CredsVtab), out);
-  if( rc==SQLITE_OK ){
-    ((CredsVtab*)*out)->db = db;
-    sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY);
-  }
+  int rc = doltliteVtabConnectSpec(db, aux, n, a, out, err);
+  if( rc==SQLITE_OK ) sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY);
   return rc;
 }
 static int credsBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
@@ -240,10 +268,6 @@ static int credsBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
   p->estimatedCost = 10;
   p->estimatedRows = 10;
   return SQLITE_OK;
-}
-static int credsOpen(sqlite3_vtab *v, sqlite3_vtab_cursor **out){
-  (void)v;
-  return doltliteVtabOpenCursor(out, sizeof(CredsCur));
 }
 static int credsClose(sqlite3_vtab_cursor *cur){
   credsRowsClear((CredsCur*)cur);
@@ -253,7 +277,7 @@ static int credsClose(sqlite3_vtab_cursor *cur){
 static int credsFilter(sqlite3_vtab_cursor *cur, int idx, const char *str,
                        int argc, sqlite3_value **argv){
   CredsCur *c = (CredsCur*)cur;
-  sqlite3 *db = ((CredsVtab*)cur->pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)cur->pVtab)->db;
   char *activeKid = 0;
   char **kids = 0;
   int n = 0, i, rc = SQLITE_OK;
@@ -265,7 +289,7 @@ static int credsFilter(sqlite3_vtab_cursor *cur, int idx, const char *str,
     c->rows = sqlite3_malloc64(n * sizeof(CredsRow));
     if( !c->rows ){ rc = SQLITE_NOMEM; goto done; }
     memset(c->rows, 0, n * sizeof(CredsRow));
-    c->n = n;
+    c->row.nRows = n;
   }
   for(i=0; i<n; i++){
     DoltliteCreds *cred = 0;
@@ -283,24 +307,19 @@ done:
   doltliteCredsFreeList(kids, n);
   return rc;
 }
-static int credsNext(sqlite3_vtab_cursor *c){ ((CredsCur*)c)->i++; return SQLITE_OK; }
-static int credsEof(sqlite3_vtab_cursor *c){ return ((CredsCur*)c)->i>=((CredsCur*)c)->n; }
 static int credsColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   CredsCur *c = (CredsCur*)cur;
-  CredsRow *r = &c->rows[c->i];
+  CredsRow *r = &c->rows[c->row.iRow];
   if( col==0 ) sqlite3_result_text(ctx, r->kid, -1, SQLITE_TRANSIENT);
   else if( col==1 ) sqlite3_result_text(ctx, r->pub, -1, SQLITE_TRANSIENT);
   else if( col==2 ) sqlite3_result_int(ctx, r->active);
   else if( !r->pub ) sqlite3_result_text(ctx, "unreadable or invalid credential", -1, SQLITE_STATIC);
   return SQLITE_OK;
 }
-static int credsRowid(sqlite3_vtab_cursor *c, sqlite3_int64 *rowid){
-  *rowid = ((CredsCur*)c)->i;
-  return SQLITE_OK;
-}
 static sqlite3_module credsModule = {
   0,0,credsConnect,credsBestIndex,doltliteVtabDisconnect,0,
-  credsOpen,credsClose,credsFilter,credsNext,credsEof,credsColumn,credsRowid,
+  doltliteVtabOpenSpec,credsClose,credsFilter,doltliteRowCursorNext,
+  doltliteRowCursorEof,credsColumn,doltliteRowCursorRowid0,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
@@ -361,25 +380,18 @@ static void doltCredsNewFunc(sqlite3_context *ctx, int argc, sqlite3_value **arg
 }
 
 static void doltCredsExportFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  static const char zUsage[] =
+      "usage: dolt_creds('export', <kid> [, <authorized-keys-dir>])";
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   const char *kid = 0;
   const char *dir = 0;
   DoltliteCreds *cred = 0;
-  int rc;
   if( argc<1 || argc>2 ){
-    doltliteVcResultError(ctx, db,
-        "usage: dolt_creds('export', <kid> [, <authorized-keys-dir>])");
+    doltliteVcResultError(ctx, db, zUsage);
     return;
   }
-  rc = doltliteValueText(argv[0], &kid);
-  if( rc==SQLITE_OK && argc==2 ) rc = doltliteValueText(argv[1], &dir);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(ctx, rc);
-    return;
-  }
-  if( !kid || (argc==2 && !dir) ){
-    doltliteVcResultError(ctx, db,
-        "usage: dolt_creds('export', <kid> [, <authorized-keys-dir>])");
+  if( !credsSqlRequireTextArg(ctx, argv[0], zUsage, 0, &kid) ) return;
+  if( argc==2 && !credsSqlRequireTextArg(ctx, argv[1], zUsage, 0, &dir) ){
     return;
   }
   if( doltliteCredsLoadNamed(0, kid, &cred)!=0 ){
@@ -421,7 +433,8 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   if( strcmp(action, "list")==0 || strcmp(action, "ls")==0 ){
     char **kids = 0;
     int n = 0, i;
-    char *msg, *activeKid = 0;
+    char *activeKid = 0;
+    sqlite3_str *pStr;
     if( doltliteCredsList(0, &kids, &n)!=0 ){
       doltliteVcResultError(ctx, db, "failed to read ~/.doltlite/creds");
       return;
@@ -433,32 +446,23 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
       return;
     }
     activeKid = credsSqlActiveKid(db);
-    msg = sqlite3_mprintf("%d credential(s):", n);
-    for(i=0; i<n && msg; i++){
-      char *nx = sqlite3_mprintf("%s\n%s %s", msg,
+    pStr = sqlite3_str_new(db);
+    sqlite3_str_appendf(pStr, "%d credential(s):", n);
+    for(i=0; i<n; i++){
+      sqlite3_str_appendf(pStr, "\n%s %s",
           activeKid && strcmp(activeKid, kids[i])==0 ? "*" : " ", kids[i]);
-      sqlite3_free(msg);
-      msg = nx;
     }
-    credsSqlResultOwnedText(ctx, db, msg);
+    credsSqlResultOwnedText(ctx, db, sqlite3_str_finish(pStr));
     sqlite3_free(activeKid);
     doltliteCredsFreeList(kids, n);
   }else if( strcmp(action, "rm")==0 || strcmp(action, "remove")==0 ){
+    static const char zRmUsage[] = "usage: dolt_creds('rm', <kid>)";
     const char *kid = 0;
-    int rc;
     if( argc<2 ){
-      doltliteVcResultError(ctx, db, "usage: dolt_creds('rm', <kid>)");
+      doltliteVcResultError(ctx, db, zRmUsage);
       return;
     }
-    rc = doltliteValueText(argv[1], &kid);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(ctx, rc);
-      return;
-    }
-    if( !kid ){
-      doltliteVcResultError(ctx, db, "usage: dolt_creds('rm', <kid>)");
-      return;
-    }
+    if( !credsSqlRequireTextArg(ctx, argv[1], zRmUsage, 0, &kid) ) return;
     if( doltliteCredsRemove(0, kid)!=0 ){
       doltliteVcResultError(ctx, db, "no such credential");
     }else{
@@ -480,23 +484,26 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
 }
 
 int doltliteCredsSqlRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_creds_new", -1,
-                                 doltCredsNewFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_creds", -1,
-                                 doltCredsFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_creds_use", -1,
-                                 doltCredsUseFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_creds_import", -1,
-                                 doltCredsImportFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_creds_rm", -1,
-                                 doltCredsRmFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_creds_export", -1,
-                                 doltCredsExportFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_creds_bind", -1,
-                                 doltCredsBindFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateShieldedModule(db, "dolt_creds_ls",
-                                 &credsModule, 0);
+  static const struct {
+    const char *zName;
+    void (*xFunc)(sqlite3_context*, int, sqlite3_value**);
+  } aCmd[] = {
+    { "dolt_creds_new",    doltCredsNewFunc },
+    { "dolt_creds",        doltCredsFunc },
+    { "dolt_creds_use",    doltCredsUseFunc },
+    { "dolt_creds_import", doltCredsImportFunc },
+    { "dolt_creds_rm",     doltCredsRmFunc },
+    { "dolt_creds_export", doltCredsExportFunc },
+    { "dolt_creds_bind",   doltCredsBindFunc },
+  };
+  int i, rc = SQLITE_OK;
+  for(i=0; i<ArraySize(aCmd) && rc==SQLITE_OK; i++){
+    rc = doltliteCreateCommandFunc(db, aCmd[i].zName, -1, aCmd[i].xFunc);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteCreateShieldedModule(db, "dolt_creds_ls",
+                                      &credsModule, (void*)&credsSpec);
+  }
   return rc;
 }
 

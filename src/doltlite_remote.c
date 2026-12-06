@@ -130,6 +130,20 @@ int remoteCollectRootsFromRefsBlob(
   return SQLITE_OK;
 }
 
+static int syncEnqueueIfNew(
+  SyncQueue *q,
+  ProllyHashSet *seen,
+  const ProllyHash *h
+){
+  int rc;
+  if( !h || prollyHashIsEmpty(h) || prollyHashSetContains(seen, h) ){
+    return SQLITE_OK;
+  }
+  rc = prollyHashSetAdd(seen, h);
+  if( rc==SQLITE_OK ) rc = syncQueuePush(q, h);
+  return rc;
+}
+
 typedef struct SyncEnqCtx SyncEnqCtx;
 struct SyncEnqCtx {
   SyncQueue *q;
@@ -139,13 +153,9 @@ struct SyncEnqCtx {
 
 static int syncChildCb(void *pCtx, const ProllyHash *pHash){
   SyncEnqCtx *ctx = (SyncEnqCtx*)pCtx;
-  int rc;
   if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
   ctx->nChild++;
-  if( prollyHashSetContains(ctx->seen, pHash) ) return SQLITE_OK;
-  rc = prollyHashSetAdd(ctx->seen, pHash);
-  if( rc==SQLITE_OK ) rc = syncQueuePush(ctx->q, pHash);
-  return rc;
+  return syncEnqueueIfNew(ctx->q, ctx->seen, pHash);
 }
 
 static int syncEnqueueChildren(
@@ -187,11 +197,7 @@ int remoteValidateGraphEx(
     return rc;
   }
   for(i=0; i<nRoots && rc==SQLITE_OK; i++){
-    if( !prollyHashIsEmpty(&aRoots[i])
-     && !prollyHashSetContains(&seen, &aRoots[i]) ){
-      rc = prollyHashSetAdd(&seen, &aRoots[i]);
-      if( rc==SQLITE_OK ) rc = syncQueuePush(&queue, &aRoots[i]);
-    }
+    rc = syncEnqueueIfNew(&queue, &seen, &aRoots[i]);
   }
   while( rc==SQLITE_OK && syncQueuePop(&queue, &hash) ){
     u8 *pData = 0;
@@ -237,11 +243,7 @@ static int remoteBuildTrustedSet(
   rc = syncQueueInit(&queue);
   if( rc!=SQLITE_OK ) return rc;
   for(i=0; i<nAnchors && rc==SQLITE_OK; i++){
-    if( !prollyHashIsEmpty(&aAnchors[i])
-     && !prollyHashSetContains(pTrusted, &aAnchors[i]) ){
-      rc = prollyHashSetAdd(pTrusted, &aAnchors[i]);
-      if( rc==SQLITE_OK ) rc = syncQueuePush(&queue, &aAnchors[i]);
-    }
+    rc = syncEnqueueIfNew(&queue, pTrusted, &aAnchors[i]);
   }
   while( rc==SQLITE_OK && syncQueuePop(&queue, &hash) ){
     u8 *pData = 0;
@@ -280,11 +282,8 @@ static int remoteBuildTrustedSet(
             if( rc==SQLITE_OK && !has ) rc = SQLITE_NOTFOUND;
           }
         }
-        if( rc==SQLITE_OK
-         && !prollyHashIsEmpty(&commit.catalogHash)
-         && !prollyHashSetContains(pTrusted, &commit.catalogHash) ){
-          rc = prollyHashSetAdd(pTrusted, &commit.catalogHash);
-          if( rc==SQLITE_OK ) rc = syncQueuePush(&queue, &commit.catalogHash);
+        if( rc==SQLITE_OK ){
+          rc = syncEnqueueIfNew(&queue, pTrusted, &commit.catalogHash);
         }
         doltliteCommitClear(&commit);
         break;
@@ -620,10 +619,7 @@ int syncChunks(
   }
 
   for(i=0; i<nRoots && rc==SQLITE_OK; i++){
-    if( !prollyHashIsEmpty(&aRoots[i]) && !prollyHashSetContains(&seen, &aRoots[i]) ){
-      rc = prollyHashSetAdd(&seen, &aRoots[i]);
-      if( rc==SQLITE_OK ) rc = syncQueuePush(&queue, &aRoots[i]);
-    }
+    rc = syncEnqueueIfNew(&queue, &seen, &aRoots[i]);
   }
 
   while( rc==SQLITE_OK && syncQueuePending(&queue) > 0 ){
@@ -832,9 +828,7 @@ void doltliteRemoteInstalled(DoltliteRemote *p){
 static int fsBusyRetry(DoltliteRemote *pRemote, int nBusy){
   if( doltliteRemoteInterrupted(pRemote) ) return 0;
   if( pRemote && pRemote->xBusy ) return pRemote->xBusy(pRemote->pBusyArg);
-  if( nBusy>=20 ) return 0;
-  sqlite3_sleep(50);
-  return 1;
+  return doltliteRemoteDefaultBusyRetry(nBusy);
 }
 
 int localLockWithBusy(DoltliteRemote *pRemote, ChunkStore *cs){
@@ -1077,7 +1071,7 @@ struct LocalAsRemote {
   int bHadPending;
 };
 
-void remoteRestoreMaskedWorkingSets(
+static void remoteRestoreMaskedWorkingSets(
   ChunkStore *cs,
   CsWorkingSetMask *a,
   int n
@@ -1093,14 +1087,43 @@ void remoteRestoreMaskedWorkingSets(
   }
 }
 
+int remoteMaskWorkingSets(ChunkStore *cs, RemoteWsMaskGuard *pGuard){
+  int rc;
+  memset(pGuard, 0, sizeof(*pGuard));
+  if( cs->bDeferPublish ) return SQLITE_OK;
+  rc = chunkStoreCaptureWorkingSets(cs, &pGuard->aMask, &pGuard->nMask);
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreMaskDeferredWorkingSets(
+        cs, pGuard->aMask, pGuard->nMask, &pGuard->nMasked);
+  }
+  return rc;
+}
+
+int remoteFinishWorkingSetMask(
+  ChunkStore *cs,
+  RemoteWsMaskGuard *pGuard,
+  int bUnmask
+){
+  int bDidUnmask = 0;
+  if( pGuard->nMasked>0 ){
+    if( bUnmask ){
+      chunkStoreUnmaskWorkingSets(cs, pGuard->aMask, pGuard->nMask);
+      bDidUnmask = 1;
+    }else{
+      remoteRestoreMaskedWorkingSets(cs, pGuard->aMask, pGuard->nMask);
+    }
+  }
+  chunkStoreFreeWorkingSetMask(pGuard->aMask, pGuard->nMask);
+  memset(pGuard, 0, sizeof(*pGuard));
+  return bDidUnmask;
+}
+
 /* The commit adopts peer refs under the graph lock while preserving any
 ** deferred in-transaction working sets in memory. A caller already holding
 ** the lock publishes the batch in its own commit. */
 static int localFlushChunks(LocalAsRemote *p){
   ChunkStore *cs;
-  CsWorkingSetMask *aMask = 0;
-  int nMask = 0;
-  int nMasked = 0;
+  RemoteWsMaskGuard wsMask;
   int rc;
   int nBusy;
 
@@ -1115,12 +1138,7 @@ static int localFlushChunks(LocalAsRemote *p){
   }while( rc==SQLITE_BUSY && fsBusyRetry(&p->base, nBusy++) );
   if( rc!=SQLITE_OK ) return rc;
   p->locked = 1;
-  if( !cs->bDeferPublish ){
-    rc = chunkStoreCaptureWorkingSets(cs, &aMask, &nMask);
-    if( rc==SQLITE_OK ){
-      rc = chunkStoreMaskDeferredWorkingSets(cs, aMask, nMask, &nMasked);
-    }
-  }
+  rc = remoteMaskWorkingSets(cs, &wsMask);
   if( rc==SQLITE_OK ) rc = chunkStoreAdoptDiskState(cs);
   if( rc==SQLITE_OK ){
     nBusy = 0;
@@ -1133,14 +1151,7 @@ static int localFlushChunks(LocalAsRemote *p){
   }else if( !p->bHadPending ){
     chunkStoreRollback(cs);
   }
-  if( nMasked>0 ){
-    if( rc==SQLITE_OK ){
-      chunkStoreUnmaskWorkingSets(cs, aMask, nMask);
-    }else{
-      remoteRestoreMaskedWorkingSets(cs, aMask, nMask);
-    }
-  }
-  chunkStoreFreeWorkingSetMask(aMask, nMask);
+  (void)remoteFinishWorkingSetMask(cs, &wsMask, rc==SQLITE_OK);
   chunkStoreUnlock(cs);
   p->locked = 0;
   return rc;
@@ -1341,18 +1352,7 @@ int syncIsAncestor(
     return rc;
   }
 
-  rc = syncQueuePush(&queue, pDescendant);
-  if( rc!=SQLITE_OK ){
-    prollyHashSetFree(&visited);
-    syncQueueFree(&queue);
-    return rc;
-  }
-  rc = prollyHashSetAdd(&visited, pDescendant);
-  if( rc!=SQLITE_OK ){
-    prollyHashSetFree(&visited);
-    syncQueueFree(&queue);
-    return rc;
-  }
+  rc = syncEnqueueIfNew(&queue, &visited, pDescendant);
 
   while( rc==SQLITE_OK && !*pIsAncestor ){
     ProllyHash current;
@@ -1375,19 +1375,14 @@ int syncIsAncestor(
       rc = doltliteCommitDeserialize(data, nData, &commit);
       if( rc==SQLITE_OK ){
         int pi;
-        for(pi=0; pi<doltliteCommitParentCount(&commit); pi++){
+        for(pi=0; pi<doltliteCommitParentCount(&commit) && rc==SQLITE_OK; pi++){
           const ProllyHash *pParent = doltliteCommitParentHash(&commit, pi);
           if( !pParent || prollyHashIsEmpty(pParent) ) continue;
           if( prollyHashCompare(pParent, pAncestor)==0 ){
             *pIsAncestor = 1;
             break;
           }
-          if( !prollyHashSetContains(&visited, pParent) ){
-            rc = prollyHashSetAdd(&visited, pParent);
-            if( rc!=SQLITE_OK ) break;
-            rc = syncQueuePush(&queue, pParent);
-            if( rc!=SQLITE_OK ) break;
-          }
+          rc = syncEnqueueIfNew(&queue, &visited, pParent);
         }
       }
       doltliteCommitClear(&commit);
