@@ -710,60 +710,17 @@ static int appendMergedThreeWaySchemaRows(
   return rc;
 }
 
-int rebuildDisjointSchemaRows(MergeCatalogCtx *c){
+static int rebuildDisjointOursIndexes(
+  MergeCatalogCtx *c,
+  ProllyHash *pRoot,
+  u8 flags,
+  i64 *piNextRowid
+){
   struct TableEntry *aMerged = c->aMerged;
   int nMerged = *c->pnMerged;
   MergeConflictTable *aConflictTables = *c->ppConflictTables;
   int nConflictTables = *c->pnConflictTables;
-  SchemaRootpageRemap *aRemap = *c->ppaRemap;
-  int nRemap = *c->pnRemap;
-  struct TableEntry *pMaster = 0;
-  ProllyHash root;
-  i64 iNextRowid = 1;
-  int i, rc = SQLITE_OK;
-
-  for(i=0; i<nMerged; i++){
-    if( aMerged[i].iTable==1 ){
-      pMaster = &aMerged[i];
-      break;
-    }
-  }
-  if( !pMaster ) return SQLITE_OK;
-  memset(&root, 0, sizeof(root));
-
-  for(i=0; i<nMerged; i++){
-    const char *zName = aMerged[i].zName;
-    SchemaEntry *pSe = 0;
-    char *zAuto = 0;
-
-    if( aMerged[i].iTable<=1 || !zName ) continue;
-    pSe = mergedSchemaChoice(c->db, c->aAncSchema, c->nAncSchema,
-                             c->aOursSchema, c->nOursSchema,
-                             c->aTheirsSchema, c->nTheirsSchema,
-                             aConflictTables, nConflictTables,
-                             0, zName);
-    rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
-                                         iNextRowid++, pSe, aMerged[i].iTable);
-    if( rc!=SQLITE_OK ) return rc;
-    if( pSe && pSe->zType && strcmp(pSe->zType, "table")==0
-     && pSe->zSql ){
-      rc = tableSqlClusteredPkAutoindex(pSe->zSql, zName, &zAuto);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-    if( zAuto ){
-      SchemaEntry autoIdx;
-      memset(&autoIdx, 0, sizeof(autoIdx));
-      autoIdx.zType = "index";
-      autoIdx.zName = zAuto;
-      autoIdx.zTblName = (char*)zName;
-      autoIdx.zSql = 0;
-      rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
-                                           iNextRowid++, &autoIdx,
-                                           aMerged[i].iTable);
-      sqlite3_free(zAuto);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-  }
+  int i, rc;
 
   /* Build surviving index rows from the merged arrays so a live-schema
   ** top-up cannot restore pre-merge column names. Match by name
@@ -815,10 +772,26 @@ int rebuildDisjointSchemaRows(MergeCatalogCtx *c){
     rc = retargetMergedIndexEntry(c, pSe, c->aOursSchema, c->nOursSchema,
                                   c->pCatOurs);
     if( rc!=SQLITE_OK ) return rc;
-    rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
-                                         iNextRowid++, pSe, pSe->iRootpage);
+    rc = appendMergedSchemaCatalogRecord(c->db, pRoot, flags,
+                                         (*piNextRowid)++, pSe, pSe->iRootpage);
     if( rc!=SQLITE_OK ) return rc;
   }
+  return SQLITE_OK;
+}
+
+static int rebuildDisjointTheirsIndexes(
+  MergeCatalogCtx *c,
+  ProllyHash *pRoot,
+  u8 flags,
+  i64 *piNextRowid
+){
+  struct TableEntry *aMerged = c->aMerged;
+  int nMerged = *c->pnMerged;
+  MergeConflictTable *aConflictTables = *c->ppConflictTables;
+  int nConflictTables = *c->pnConflictTables;
+  SchemaRootpageRemap *aRemap = *c->ppaRemap;
+  int nRemap = *c->pnRemap;
+  int i, rc;
 
   for(i=0; i<c->nTheirsSchema; i++){
     SchemaEntry *pSe = &c->aTheirsSchema[i];
@@ -896,12 +869,74 @@ int rebuildDisjointSchemaRows(MergeCatalogCtx *c){
     rc = retargetMergedIndexEntry(c, pSe, c->aTheirsSchema, c->nTheirsSchema,
                                   c->pCatTheirs);
     if( rc!=SQLITE_OK ) return rc;
-    rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
-                                         iNextRowid++, pSe, iRootpage);
+    rc = appendMergedSchemaCatalogRecord(c->db, pRoot, flags,
+                                         (*piNextRowid)++, pSe, iRootpage);
     if( rc!=SQLITE_OK ) return rc;
   }
+  return SQLITE_OK;
+}
 
-  rc = appendMergedThreeWaySchemaRows(c, &root, pMaster->flags, &iNextRowid, 0);
+int rebuildDisjointSchemaRows(MergeCatalogCtx *c){
+  struct TableEntry *aMerged = c->aMerged;
+  int nMerged = *c->pnMerged;
+  MergeConflictTable *aConflictTables = *c->ppConflictTables;
+  int nConflictTables = *c->pnConflictTables;
+  struct TableEntry *pMaster = 0;
+  ProllyHash root;
+  i64 iNextRowid = 1;
+  int i, rc = SQLITE_OK;
+
+  for(i=0; i<nMerged; i++){
+    if( aMerged[i].iTable==1 ){
+      pMaster = &aMerged[i];
+      break;
+    }
+  }
+  if( !pMaster ) return SQLITE_OK;
+  memset(&root, 0, sizeof(root));
+
+  for(i=0; i<nMerged; i++){
+    const char *zName = aMerged[i].zName;
+    SchemaEntry *pSe = 0;
+    char *zAuto = 0;
+
+    if( aMerged[i].iTable<=1 || !zName ) continue;
+    pSe = mergedSchemaChoice(c->db, c->aAncSchema, c->nAncSchema,
+                             c->aOursSchema, c->nOursSchema,
+                             c->aTheirsSchema, c->nTheirsSchema,
+                             aConflictTables, nConflictTables,
+                             0, zName);
+    rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
+                                         iNextRowid++, pSe, aMerged[i].iTable);
+    if( rc!=SQLITE_OK ) return rc;
+    if( pSe && pSe->zType && strcmp(pSe->zType, "table")==0
+     && pSe->zSql ){
+      rc = tableSqlClusteredPkAutoindex(pSe->zSql, zName, &zAuto);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    if( zAuto ){
+      SchemaEntry autoIdx;
+      memset(&autoIdx, 0, sizeof(autoIdx));
+      autoIdx.zType = "index";
+      autoIdx.zName = zAuto;
+      autoIdx.zTblName = (char*)zName;
+      autoIdx.zSql = 0;
+      rc = appendMergedSchemaCatalogRecord(c->db, &root, pMaster->flags,
+                                           iNextRowid++, &autoIdx,
+                                           aMerged[i].iTable);
+      sqlite3_free(zAuto);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+
+  rc = rebuildDisjointOursIndexes(c, &root, pMaster->flags, &iNextRowid);
+  if( rc==SQLITE_OK ){
+    rc = rebuildDisjointTheirsIndexes(c, &root, pMaster->flags, &iNextRowid);
+  }
+  if( rc==SQLITE_OK ){
+    rc = appendMergedThreeWaySchemaRows(c, &root, pMaster->flags,
+                                        &iNextRowid, 0);
+  }
   if( rc==SQLITE_OK ){
     rc = appendMergedThreeWaySchemaRows(c, &root, pMaster->flags,
                                         &iNextRowid, 1);
@@ -1200,6 +1235,483 @@ static int mergeRecordLayoutLoad(
   return rc;
 }
 
+typedef struct SideRelayoutPlan SideRelayoutPlan;
+struct SideRelayoutPlan {
+  ParsedColumn *aAnc, *aOurs, *aTheirs;
+  int nAnc, nOurs, nTheirs;
+  int *aMap, *aMergedRecord, *aTheirsRecord, *aOursAnc, *aTheirsAnc;
+  char *aOursAff, *aTheirsAff;
+  int nMerged, nMergedRecord, nTheirsRecord, nDropped;
+  int isIntKey, bSameKey, bReuse, bSlotRenames, bAncestorGap, sideCiInit;
+  MergeColDefaults oursDefaults, theirsDefaults;
+  DoltliteColInfo sideCi;
+};
+
+static void sideRelayoutPlanClear(SideRelayoutPlan *p){
+  mergeColDefaultsFree(&p->oursDefaults);
+  mergeColDefaultsFree(&p->theirsDefaults);
+  if( p->sideCiInit ) doltliteFreeColInfo(&p->sideCi);
+  sqlite3_free(p->aMap);
+  sqlite3_free(p->aMergedRecord);
+  sqlite3_free(p->aTheirsRecord);
+  sqlite3_free(p->aOursAnc);
+  sqlite3_free(p->aTheirsAnc);
+  sqlite3_free(p->aOursAff);
+  sqlite3_free(p->aTheirsAff);
+  freeColumns(p->aAnc, p->nAnc);
+  freeColumns(p->aOurs, p->nOurs);
+  freeColumns(p->aTheirs, p->nTheirs);
+}
+
+static int sideRelayoutInitColumns(
+  SideRelayoutPlan *p,
+  sqlite3 *db,
+  const char *zTable,
+  const ProllyHash *pOursRoot,
+  const ProllyHash *pTheirsRoot,
+  u8 flags,
+  u8 srcFlags,
+  const char *zAncSql,
+  const char *zOursSql,
+  const char *zTheirsSql,
+  const ProllyHash *pAncRoot,
+  u8 ancFlags,
+  char **pzErrMsg
+){
+  int rc, j;
+
+  /* Reading an int-key tree with a clustered-key cursor (or the reverse)
+  ** is not a place to rewrite values. The fast copy stays. */
+  p->isIntKey = (flags & PROLLY_NODE_INTKEY) ? 1 : 0;
+  p->bSameKey = ((flags ^ srcFlags) & PROLLY_NODE_INTKEY)==0;
+  rc = parseColumns(zAncSql, &p->aAnc, &p->nAnc);
+  if( rc==SQLITE_OK ) rc = parseColumns(zOursSql, &p->aOurs, &p->nOurs);
+  if( rc==SQLITE_OK ) rc = parseColumns(zTheirsSql, &p->aTheirs, &p->nTheirs);
+  if( rc!=SQLITE_OK ) return rc;
+
+  p->bSlotRenames = p->nAnc==p->nOurs && p->nOurs==p->nTheirs;
+  for(j=0; p->bSlotRenames && j<p->nAnc; j++){
+    p->bSlotRenames = parsedColumnDefinitionsMatch(&p->aOurs[j], &p->aAnc[j])
+                   && parsedColumnDefinitionsMatch(&p->aTheirs[j], &p->aAnc[j]);
+  }
+  if( p->bSlotRenames && pAncRoot ){
+    int bOurSlots = 0, bTheirSlots = 0;
+    rc = sideUsesSlotRenames(db, pAncRoot, pOursRoot, ancFlags, flags,
+                             zAncSql, zOursSql, zTable, &bOurSlots);
+    if( rc==SQLITE_OK ){
+      rc = sideUsesSlotRenames(db, pAncRoot, pTheirsRoot, ancFlags, srcFlags,
+                               zAncSql, zTheirsSql, zTable, &bTheirSlots);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+    p->bSlotRenames = bOurSlots || bTheirSlots;
+  }
+
+  p->nMerged = p->nOurs;
+  p->aMap = sqlite3_malloc((p->nTheirs>0 ? p->nTheirs : 1) * (int)sizeof(int));
+  p->aMergedRecord = sqlite3_malloc(
+      (p->nOurs+p->nTheirs>0 ? p->nOurs+p->nTheirs : 1) * (int)sizeof(int));
+  p->aTheirsRecord = sqlite3_malloc(
+      (p->nTheirs>0 ? p->nTheirs : 1) * (int)sizeof(int));
+  p->aOursAnc = sqlite3_malloc((p->nOurs>0 ? p->nOurs : 1) * (int)sizeof(int));
+  p->aTheirsAnc = sqlite3_malloc(
+      (p->nTheirs>0 ? p->nTheirs : 1) * (int)sizeof(int));
+  p->aOursAff = sqlite3_malloc(p->nOurs>0 ? p->nOurs : 1);
+  p->aTheirsAff = sqlite3_malloc(p->nTheirs>0 ? p->nTheirs : 1);
+  if( !p->aMap || !p->aMergedRecord || !p->aTheirsRecord
+   || !p->aOursAnc || !p->aTheirsAnc || !p->aOursAff || !p->aTheirsAff ){
+    return SQLITE_NOMEM;
+  }
+  mergeMapColumnsToAncestor(p->aAnc, p->nAnc, p->aOurs, p->nOurs, p->aOursAnc);
+  mergeMapColumnsToAncestor(p->aAnc, p->nAnc,
+                            p->aTheirs, p->nTheirs, p->aTheirsAnc);
+  /* Dropping b and renaming a to b leaves the same names as dropping a.
+  ** Kept cells tell them apart. Pair by those cells so the dropped
+  ** column's values do not overwrite the renamed column. */
+  if( p->nOurs<p->nAnc && pAncRoot ){
+    char *zReuse = 0;
+    rc = mergeRenameHoldingDroppedName(
+        db, pAncRoot, pOursRoot, ancFlags, flags,
+        zAncSql, zOursSql, zTable, p->aOursAnc, p->nOurs, &zReuse);
+    p->bReuse = zReuse!=0;
+    sqlite3_free(zReuse);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( pAncRoot ){
+    rc = mergeMapUnmatchedColumns(db, pAncRoot, pOursRoot, ancFlags, flags,
+                                  zAncSql, zOursSql, zTable,
+                                  p->aOursAnc, p->nOurs, pzErrMsg);
+    if( rc==SQLITE_OK ){
+      rc = mergeMapUnmatchedColumns(db, pAncRoot, pTheirsRoot, ancFlags, srcFlags,
+                                    zAncSql, zTheirsSql, zTable,
+                                    p->aTheirsAnc, p->nTheirs, pzErrMsg);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  for(j=0; j<p->nOurs; j++){
+    p->aMergedRecord[j] = parsedColumnIsVirtual(&p->aOurs[j])
+        ? -1 : p->nMergedRecord++;
+  }
+  for(j=0; j<p->nTheirs; j++){
+    p->aTheirsRecord[j] = parsedColumnIsVirtual(&p->aTheirs[j])
+        ? -1 : p->nTheirsRecord++;
+  }
+  if( !p->isIntKey || p->bSameKey ){
+    rc = mergeRecordLayoutLoad(zOursSql, zTable, p->nOurs,
+        p->isIntKey ? 0 : p->aMergedRecord,
+        p->isIntKey ? 0 : &p->nMergedRecord,
+        p->bSameKey ? p->aOursAff : 0, 0);
+    if( rc==SQLITE_OK ){
+      rc = mergeRecordLayoutLoad(zTheirsSql, zTable, p->nTheirs,
+          p->isIntKey ? 0 : p->aTheirsRecord,
+          p->isIntKey ? 0 : &p->nTheirsRecord,
+          p->bSameKey ? p->aTheirsAff : 0,
+          p->isIntKey ? 0 : &p->sideCi);
+    }
+    if( !p->isIntKey ) p->sideCiInit = 1;
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  return SQLITE_OK;
+}
+
+static int sideRelayoutMapColumns(SideRelayoutPlan *p){
+  int j;
+  for(j=0; j<p->nTheirs; j++){
+    int found = -1;
+    int bInAnc = 0;
+    if( p->bReuse ){
+      int ai = parsedColumnIndexByName(p->aAnc, p->nAnc, p->aTheirs[j].zName);
+      if( ai>=0 ){
+        int k;
+        bInAnc = 1;
+        for(k=0; k<p->nOurs; k++){
+          if( p->aOursAnc[k]==ai ){ found = k; break; }
+        }
+        goto mapped;
+      }
+    }
+    found = parsedColumnIndexByName(p->aOurs, p->nOurs, p->aTheirs[j].zName);
+    if( p->aTheirsAnc[j]>=0
+     && (found<0 || p->aOursAnc[found]!=p->aTheirsAnc[j]) ){
+      int k;
+      bInAnc = 1;
+      for(k=0; k<p->nOurs; k++){
+        if( p->aOursAnc[k]==p->aTheirsAnc[j]
+         && parsedColumnIndexByName(p->aTheirs, p->nTheirs,
+                                    p->aOurs[k].zName)<0 ){
+          found = k;
+          break;
+        }
+      }
+    }
+    /* A swap keeps each value in its slot. Matching by name would move
+    ** the cell onto the column that inherited the old name. Same column
+    ** count: a drop shifts later same-typed columns and is not a swap. */
+    if( p->bSlotRenames
+     && j<p->nAnc
+     && sqlite3_stricmp(p->aTheirs[j].zName, p->aOurs[j].zName)!=0
+     && parsedColumnDefinitionsMatch(&p->aTheirs[j], &p->aAnc[j])
+     && parsedColumnDefinitionsMatch(&p->aOurs[j], &p->aAnc[j]) ){
+      int dstOfSrcName = parsedColumnIndexByName(
+          p->aOurs, p->nOurs, p->aTheirs[j].zName);
+      int srcOfDstName = parsedColumnIndexByName(
+          p->aTheirs, p->nTheirs, p->aOurs[j].zName);
+      if( dstOfSrcName>=0 && dstOfSrcName!=j
+       && srcOfDstName>=0 && srcOfDstName!=j ){
+        found = j;
+        bInAnc = 1;
+      }
+    }
+    /* The side being moved still has the ancestor name in this slot, and
+    ** the merged slot kept that definition under a new name (a->b then
+    ** b->c). The value did not follow the old name. A dropped column's
+    ** neighbor fails the ancestor-name test and is not pulled along. */
+    if( p->bSlotRenames
+     && j<p->nAnc
+     && sqlite3_stricmp(p->aTheirs[j].zName, p->aAnc[j].zName)==0
+     && sqlite3_stricmp(p->aOurs[j].zName, p->aAnc[j].zName)!=0
+     && parsedColumnDefinitionsMatch(&p->aTheirs[j], &p->aAnc[j])
+     && parsedColumnDefinitionsMatch(&p->aOurs[j], &p->aAnc[j]) ){
+      found = j;
+      bInAnc = 1;
+    }
+mapped:
+    if( found>=0 ){
+      p->aMap[j] = found;
+    }else if( bInAnc ){
+      /* Merged layout dropped it. Appending would resurrect dropped data. */
+      p->aMap[j] = -1;
+      p->nDropped++;
+    }else{
+      p->aMap[j] = p->nMerged;
+      p->aMergedRecord[p->nMerged] = parsedColumnIsVirtual(&p->aTheirs[j])
+          ? -1 : p->nMergedRecord++;
+      p->nMerged++;
+    }
+  }
+  for(j=0; j<p->nTheirs; j++){
+    int k;
+    if( p->aMap[j]<0 ) continue;
+    for(k=0; k<j; k++){
+      if( p->aMap[k]==p->aMap[j] ) return SQLITE_ERROR;
+    }
+  }
+  if( p->nMergedRecord > DOLTLITE_MAX_RECORD_FIELDS ) return SQLITE_ERROR;
+  return SQLITE_OK;
+}
+
+static int sideRelayoutLoadDefaults(
+  SideRelayoutPlan *p,
+  const char *zTable,
+  const char *zOursSql,
+  const char *zTheirsSql,
+  const char *zSharedSql
+){
+  int rc, j;
+  /* Unsupplied slots take the owning schema's declared default. */
+  rc = mergeColDefaultsLoad(zOursSql, zTable, zSharedSql!=0, &p->oursDefaults);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = mergeColDefaultsLoad(zTheirsSql, zTable, 0, &p->theirsDefaults);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( zSharedSql ){
+    ParsedColumn *aShared = 0;
+    int nShared = 0;
+    rc = parseColumns(zSharedSql, &aShared, &nShared);
+    if( rc!=SQLITE_OK ) return rc;
+    /* Use the backfill default for shared additions when SQLite can supply
+    ** one. Keep the synthetic field for additions with no known base. */
+    for(j=0; j<p->nOurs && j<p->oursDefaults.nCol; j++){
+      if( !p->oursDefaults.aKnown[j]
+       && parsedColumnIndexByName(p->aAnc, p->nAnc, p->aOurs[j].zName)<0
+       && parsedColumnIndexByName(aShared, nShared, p->aOurs[j].zName)>=0 ){
+        p->oursDefaults.aVal[j].eType = SQLITE_NULL;
+        p->bAncestorGap = 1;
+      }
+    }
+    freeColumns(aShared, nShared);
+  }
+  return SQLITE_OK;
+}
+
+static int sideRelayoutBuildRowRecord(
+  const SideRelayoutPlan *p,
+  sqlite3 *db,
+  const u8 *pKey,
+  int nKey,
+  const u8 *pVal,
+  int nVal,
+  int rowOnlyTheirs,
+  int bFillSharedDefaults,
+  DoltliteRecordInfo *pInfo,
+  DoltliteRecordInfo *pKinfo,
+  DoltliteSerialValue *aMem,
+  u8 *aSupplied,
+  u8 **apOwned,
+  u8 **ppNew,
+  int *pnNew
+){
+  u8 *pKeyRec = 0;
+  int nEmit = 0, k, j, rc;
+
+  *ppNew = 0;
+  *pnNew = 0;
+  clearOwnedFields(apOwned, p->nMergedRecord);
+  doltliteParseRecord(pVal, nVal, pInfo);
+  for(k=0; k<p->nMergedRecord; k++){
+    memset(&aMem[k], 0, sizeof(aMem[k]));
+    aMem[k].eType = SQLITE_NULL;
+    aSupplied[k] = 0;
+  }
+  if( rowOnlyTheirs || bFillSharedDefaults ){
+    for(k=0; k<p->nOurs && k<p->oursDefaults.nCol; k++){
+      int tgt = p->aMergedRecord[k];
+      if( tgt>=0 ) aMem[tgt] = p->oursDefaults.aVal[k];
+    }
+    for(j=0; j<p->nTheirs; j++){
+      if( p->aMap[j]>=p->nOurs && j<p->theirsDefaults.nCol ){
+        int tgt = p->aMergedRecord[p->aMap[j]];
+        if( tgt>=0 ) aMem[tgt] = p->theirsDefaults.aVal[j];
+      }
+    }
+  }
+  /* Copied from the source record, so an encoded NULL is present.
+  ** A column this loop skipped stays omitted and keeps its default. */
+  rc = relayoutProjectRecord(db, pVal, nVal, pInfo,
+      p->aTheirsRecord, p->aMap, p->aMergedRecord, p->nTheirs, p->nOurs,
+      p->bSameKey, p->aOursAff, p->aTheirsAff, aMem, aSupplied, apOwned,
+      &nEmit);
+  if( rc!=SQLITE_OK ) goto done;
+  for(k=0; k<p->nMergedRecord; k++){
+    if( aMem[k].eType!=SQLITE_NULL && k+1>nEmit ) nEmit = k+1;
+  }
+
+  /* A PK-covering row stores an empty record; once a filled default or
+  ** synthetic ancestor gap makes the record non-empty its key columns
+  ** must be spelled out too. */
+  if( (nEmit>0 || p->bAncestorGap) && nVal==0 && p->sideCiInit ){
+    int nKeyRec = 0;
+    rc = doltliteRecordFromClusteredKeyCols(db, &p->sideCi, pKey, nKey,
+                                            &pKeyRec, &nKeyRec);
+    if( rc!=SQLITE_OK ) goto done;
+    doltliteParseRecord(pKeyRec, nKeyRec, pKinfo);
+    rc = relayoutProjectRecord(db, pKeyRec, nKeyRec, pKinfo,
+        p->aTheirsRecord, p->aMap, p->aMergedRecord, p->nTheirs, p->nOurs,
+        p->bSameKey, p->aOursAff, p->aTheirsAff, aMem, aSupplied, apOwned,
+        &nEmit);
+    doltliteRecordInfoClear(pKinfo);
+    if( rc!=SQLITE_OK ) goto done;
+  }
+
+  /* Only a PK-covering clustered row may store an empty record. */
+  if( nEmit==0 && p->isIntKey && p->nMergedRecord>0 ) nEmit = 1;
+
+  /* A field before the last emitted one is stored, not omitted: a slot
+  ** this row never supplied must hold the default a reader would see. */
+  k = p->bAncestorGap ? p->nMergedRecord : nEmit;
+  for(j=0; j<p->nOurs && j<p->oursDefaults.nCol; j++){
+    int tgt = p->aMergedRecord[j];
+    if( tgt<0 || tgt>=k || aSupplied[tgt] || aMem[tgt].eType!=SQLITE_NULL ){
+      continue;
+    }
+    aMem[tgt] = p->oursDefaults.aVal[j];
+  }
+  for(j=0; j<p->nTheirs; j++){
+    int tgt = (p->aMap[j]>=0 && j<p->theirsDefaults.nCol)
+        ? p->aMergedRecord[p->aMap[j]] : -1;
+    if( tgt<0 || tgt>=k || aSupplied[tgt] ) continue;
+    aMem[tgt] = p->theirsDefaults.aVal[j];
+  }
+
+  /* Past the real columns, so neither side has this field. The diff
+  ** then sees both branches as edits, and the cell merge leaves it off. */
+  if( p->bAncestorGap ){
+    memset(&aMem[p->nMergedRecord], 0, sizeof(aMem[0]));
+    aMem[p->nMergedRecord].eType = SQLITE_INTEGER;
+    aMem[p->nMergedRecord].i = 1;
+    nEmit = p->nMergedRecord + 1;
+  }
+
+  if( nEmit>0 ){
+    *ppNew = doltliteBuildRecord(aMem, nEmit, pnNew);
+    if( !*ppNew ) rc = SQLITE_NOMEM;
+  }
+done:
+  sqlite3_free(pKeyRec);
+  doltliteRecordInfoClear(pInfo);
+  return rc;
+}
+
+static int sideRelayoutRewriteRows(
+  const SideRelayoutPlan *p,
+  sqlite3 *db,
+  const ProllyHash *pOursRoot,
+  const ProllyHash *pTheirsRoot,
+  u8 flags,
+  int bFillSharedDefaults,
+  ProllyHash *pOutRoot
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *cache = doltliteGetCache(db);
+  ProllyMutMap mm;
+  int mmInit = 0;
+  ProllyCursor cur, oursCur;
+  int curInit = 0, oursCurInit = 0;
+  DoltliteRecordInfo info, kinfo;
+  DoltliteSerialValue *aMem = 0;
+  u8 **apOwned = 0;
+  u8 *aSupplied = 0;
+  int nMem = p->nMergedRecord + p->bAncestorGap;
+  int rc, res;
+
+  doltliteRecordInfoInit(&info);
+  doltliteRecordInfoInit(&kinfo);
+
+  rc = prollyMutMapInit(&mm, (u8)p->isIntKey);
+  if( rc!=SQLITE_OK ) goto done;
+  mmInit = 1;
+
+  if( !prollyHashIsEmpty(pOursRoot) ){
+    prollyCursorInit(&oursCur, cs, cache, pOursRoot, flags);
+    oursCurInit = 1;
+  }
+  if( nMem>0
+   && !(aMem = sqlite3_malloc64((sqlite3_uint64)nMem * sizeof(*aMem))) ){
+    rc = SQLITE_NOMEM; goto done;
+  }
+  if( p->nMergedRecord>0 ){
+    apOwned = sqlite3_malloc64(
+        (sqlite3_uint64)p->nMergedRecord * sizeof(*apOwned));
+    if( !apOwned ){ rc = SQLITE_NOMEM; goto done; }
+    memset(apOwned, 0, (size_t)p->nMergedRecord * sizeof(*apOwned));
+    aSupplied = sqlite3_malloc64((sqlite3_uint64)p->nMergedRecord);
+    if( !aSupplied ){ rc = SQLITE_NOMEM; goto done; }
+  }
+
+  prollyCursorInit(&cur, cs, cache, pTheirsRoot, flags);
+  curInit = 1;
+  rc = prollyCursorFirst(&cur, &res);
+  if( rc!=SQLITE_OK ) goto done;
+
+  while( prollyCursorIsValid(&cur) ){
+    const u8 *pVal = 0; int nVal = 0;
+    const u8 *pKey = 0; int nKey = 0; i64 intKey = 0;
+    int rowOnlyTheirs;
+    u8 *pNew = 0; int nNew = 0;
+
+    prollyCursorValue(&cur, &pVal, &nVal);
+    if( p->isIntKey ) intKey = prollyCursorIntKey(&cur);
+    else prollyCursorKey(&cur, &pKey, &nKey);
+
+    /* Dual-schema relayout fills defaults only for rows unique to this side.
+    ** A one-sided append projects every row into the wider logical layout. */
+    if( oursCurInit ){
+      int oursRes = 0;
+      rc = p->isIntKey
+          ? prollyCursorSeekInt(&oursCur, intKey, &oursRes)
+          : prollyCursorSeekBlob(&oursCur, pKey, nKey, &oursRes);
+      if( rc!=SQLITE_OK ) goto done;
+      rowOnlyTheirs = !(oursRes==0 && prollyCursorIsValid(&oursCur));
+    }else{
+      rowOnlyTheirs = 1;
+    }
+
+    rc = sideRelayoutBuildRowRecord(p, db, pKey, nKey, pVal, nVal,
+        rowOnlyTheirs, bFillSharedDefaults, &info, &kinfo,
+        aMem, aSupplied, apOwned, &pNew, &nNew);
+    if( rc==SQLITE_OK ){
+      rc = prollyMutMapInsert(&mm, pKey, nKey, intKey, pNew, nNew);
+    }
+    sqlite3_free(pNew);
+    if( rc!=SQLITE_OK ) goto done;
+
+    rc = prollyCursorNext(&cur);
+    if( rc!=SQLITE_OK ) goto done;
+  }
+
+  {
+    ProllyMutator mut;
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = cs;
+    mut.pCache = cache;
+    mut.pEdits = &mm;
+    mut.flags = flags;
+    rc = prollyMutateFlush(&mut);
+    if( rc==SQLITE_OK ) memcpy(pOutRoot, &mut.newRoot, sizeof(ProllyHash));
+  }
+
+done:
+  doltliteRecordInfoClear(&info);
+  doltliteRecordInfoClear(&kinfo);
+  clearOwnedFields(apOwned, p->nMergedRecord);
+  sqlite3_free(apOwned);
+  sqlite3_free(aSupplied);
+  sqlite3_free(aMem);
+  if( oursCurInit ) prollyCursorClose(&oursCur);
+  if( curInit ) prollyCursorClose(&cur);
+  if( mmInit ) prollyMutMapFree(&mm);
+  return rc;
+}
+
 int normalizeSideToMergedLayout(
   sqlite3 *db,
   const char *zTable,
@@ -1217,238 +1729,31 @@ int normalizeSideToMergedLayout(
   ProllyHash *pOutRoot,
   char **pzErrMsg
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *cache = doltliteGetCache(db);
-  ParsedColumn *aAnc = 0, *aOurs = 0, *aTheirs = 0;
-  int nAnc = 0, nOurs = 0, nTheirs = 0;
-  int *aMap = 0;
-  int *aMergedRecord = 0;
-  int *aTheirsRecord = 0;
-  char *aOursAff = 0;
-  char *aTheirsAff = 0;
-  int nMerged;
-  int nMergedRecord = 0;
-  int nTheirsRecord = 0;
-  int nDropped = 0;
-  ProllyMutMap mm;
-  int mmInit = 0;
-  ProllyCursor cur;
-  int curInit = 0;
-  int isIntKey = (flags & PROLLY_NODE_INTKEY) ? 1 : 0;
-  MergeColDefaults oursDefaults;
-  MergeColDefaults theirsDefaults;
-  DoltliteColInfo sideCi;
-  int sideCiInit = 0;
-  DoltliteRecordInfo info, kinfo;
-  u8 *pKeyRec = 0;
-  ProllyCursor oursCur;
-  int oursCurInit = 0;
-  DoltliteSerialValue *aMem = 0;
-  u8 **apOwned = 0;
-  u8 *aSupplied = 0;
-  int bSameKey;
-  int bAncestorGap;
-  int nMem;
-  int *aOursAnc;
-  int *aTheirsAnc = 0;
-  int bReuse;
-  int bSlotRenames;
-  int rc, res, j;
+  SideRelayoutPlan plan;
+  int rc, j;
 
-  bAncestorGap = 0;
-  aOursAnc = 0;
-  bReuse = 0;
-  memset(&oursDefaults, 0, sizeof(oursDefaults));
-  memset(&theirsDefaults, 0, sizeof(theirsDefaults));
-  memset(&sideCi, 0, sizeof(sideCi));
-  doltliteRecordInfoInit(&info);
-  doltliteRecordInfoInit(&kinfo);
-
+  memset(&plan, 0, sizeof(plan));
   memset(pOutRoot, 0, sizeof(*pOutRoot));
-  /* Reading an int-key tree with a clustered-key cursor (or the reverse)
-  ** is not a place to rewrite values. The fast copy stays. */
-  bSameKey = ((flags ^ srcFlags) & PROLLY_NODE_INTKEY)==0;
-  rc = parseColumns(zAncSql, &aAnc, &nAnc);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = parseColumns(zOursSql, &aOurs, &nOurs);
-  if( rc!=SQLITE_OK ){ freeColumns(aAnc, nAnc); return rc; }
-  rc = parseColumns(zTheirsSql, &aTheirs, &nTheirs);
-  if( rc!=SQLITE_OK ){
-    freeColumns(aAnc, nAnc); freeColumns(aOurs, nOurs); return rc;
-  }
 
-  bSlotRenames = nAnc==nOurs && nOurs==nTheirs;
-  for(j=0; bSlotRenames && j<nAnc; j++){
-    bSlotRenames = parsedColumnDefinitionsMatch(&aOurs[j], &aAnc[j])
-                && parsedColumnDefinitionsMatch(&aTheirs[j], &aAnc[j]);
-  }
+  rc = sideRelayoutInitColumns(&plan, db, zTable, pOursRoot, pTheirsRoot,
+      flags, srcFlags, zAncSql, zOursSql, zTheirsSql,
+      pAncRoot, ancFlags, pzErrMsg);
+  if( rc!=SQLITE_OK ) goto done;
 
-  if( bSlotRenames && pAncRoot ){
-    int bOurSlots = 0, bTheirSlots = 0;
-    rc = sideUsesSlotRenames(db, pAncRoot, pOursRoot, ancFlags, flags,
-                             zAncSql, zOursSql, zTable, &bOurSlots);
-    if( rc==SQLITE_OK ){
-      rc = sideUsesSlotRenames(db, pAncRoot, pTheirsRoot, ancFlags, srcFlags,
-                               zAncSql, zTheirsSql, zTable, &bTheirSlots);
-    }
-    if( rc!=SQLITE_OK ) goto done;
-    bSlotRenames = bOurSlots || bTheirSlots;
-  }
-
-  nMerged = nOurs;
-  aMap = sqlite3_malloc((nTheirs>0 ? nTheirs : 1) * (int)sizeof(int));
-  aMergedRecord = sqlite3_malloc(
-      (nOurs+nTheirs>0 ? nOurs+nTheirs : 1) * (int)sizeof(int));
-  aTheirsRecord = sqlite3_malloc(
-      (nTheirs>0 ? nTheirs : 1) * (int)sizeof(int));
-  aOursAnc = sqlite3_malloc((nOurs>0 ? nOurs : 1) * (int)sizeof(int));
-  aTheirsAnc = sqlite3_malloc((nTheirs>0 ? nTheirs : 1) * (int)sizeof(int));
-  aOursAff = sqlite3_malloc(nOurs>0 ? nOurs : 1);
-  aTheirsAff = sqlite3_malloc(nTheirs>0 ? nTheirs : 1);
-  if( !aMap || !aMergedRecord || !aTheirsRecord
-   || !aOursAnc || !aTheirsAnc || !aOursAff || !aTheirsAff ){
-    rc = SQLITE_NOMEM;
-    goto done;
-  }
-  mergeMapColumnsToAncestor(aAnc, nAnc, aOurs, nOurs, aOursAnc);
-  mergeMapColumnsToAncestor(aAnc, nAnc, aTheirs, nTheirs, aTheirsAnc);
-  /* Dropping b and renaming a to b leaves the same names as dropping a.
-  ** Kept cells tell them apart. Pair by those cells so the dropped
-  ** column's values do not overwrite the renamed column. */
-  if( nOurs<nAnc && pAncRoot ){
-    char *zReuse = 0;
-    rc = mergeRenameHoldingDroppedName(
-        db, pAncRoot, pOursRoot, ancFlags, flags,
-        zAncSql, zOursSql, zTable, aOursAnc, nOurs, &zReuse);
-    if( rc!=SQLITE_OK ){ sqlite3_free(zReuse); goto done; }
-    bReuse = zReuse!=0;
-    sqlite3_free(zReuse);
-  }
-  if( pAncRoot ){
-    rc = mergeMapUnmatchedColumns(db, pAncRoot, pOursRoot, ancFlags, flags,
-                                  zAncSql, zOursSql, zTable, aOursAnc, nOurs, pzErrMsg);
-    if( rc==SQLITE_OK ){
-      rc = mergeMapUnmatchedColumns(db, pAncRoot, pTheirsRoot, ancFlags, srcFlags,
-                                    zAncSql, zTheirsSql, zTable, aTheirsAnc, nTheirs, pzErrMsg);
-    }
-    if( rc!=SQLITE_OK ) goto done;
-  }
-  for(j=0; j<nOurs; j++){
-    aMergedRecord[j] = parsedColumnIsVirtual(&aOurs[j])
-        ? -1 : nMergedRecord++;
-  }
-  for(j=0; j<nTheirs; j++){
-    aTheirsRecord[j] = parsedColumnIsVirtual(&aTheirs[j])
-        ? -1 : nTheirsRecord++;
-  }
-  if( !isIntKey || bSameKey ){
-    rc = mergeRecordLayoutLoad(zOursSql, zTable, nOurs,
-        isIntKey ? 0 : aMergedRecord,
-        isIntKey ? 0 : &nMergedRecord,
-        bSameKey ? aOursAff : 0, 0);
-    if( rc==SQLITE_OK ){
-      rc = mergeRecordLayoutLoad(zTheirsSql, zTable, nTheirs,
-          isIntKey ? 0 : aTheirsRecord,
-          isIntKey ? 0 : &nTheirsRecord,
-          bSameKey ? aTheirsAff : 0,
-          isIntKey ? 0 : &sideCi);
-    }
-    if( !isIntKey ) sideCiInit = 1;
-    if( rc!=SQLITE_OK ) goto done;
-  }
-  for(j=0; j<nTheirs; j++){
-    int found = -1;
-    int bInAnc = 0;
-    if( bReuse ){
-      int ai = parsedColumnIndexByName(aAnc, nAnc, aTheirs[j].zName);
-      if( ai>=0 ){
-        int k;
-        bInAnc = 1;
-        for(k=0; k<nOurs; k++){
-          if( aOursAnc[k]==ai ){ found = k; break; }
-        }
-        goto mapped;
-      }
-    }
-    found = parsedColumnIndexByName(
-        aOurs, nOurs, aTheirs[j].zName);
-    if( aTheirsAnc[j]>=0
-     && (found<0 || aOursAnc[found]!=aTheirsAnc[j]) ){
-      int k;
-      bInAnc = 1;
-      for(k=0; k<nOurs; k++){
-        if( aOursAnc[k]==aTheirsAnc[j]
-         && parsedColumnIndexByName(aTheirs, nTheirs, aOurs[k].zName)<0 ){
-          found = k;
-          break;
-        }
-      }
-    }
-    /* A swap keeps each value in its slot. Matching by name would move
-    ** the cell onto the column that inherited the old name. Same column
-    ** count: a drop shifts later same-typed columns and is not a swap. */
-    if( bSlotRenames
-     && j<nAnc
-     && sqlite3_stricmp(aTheirs[j].zName, aOurs[j].zName)!=0
-     && parsedColumnDefinitionsMatch(&aTheirs[j], &aAnc[j])
-     && parsedColumnDefinitionsMatch(&aOurs[j], &aAnc[j]) ){
-      int dstOfSrcName = parsedColumnIndexByName(
-          aOurs, nOurs, aTheirs[j].zName);
-      int srcOfDstName = parsedColumnIndexByName(
-          aTheirs, nTheirs, aOurs[j].zName);
-      if( dstOfSrcName>=0 && dstOfSrcName!=j
-       && srcOfDstName>=0 && srcOfDstName!=j ){
-        found = j;
-        bInAnc = 1;
-      }
-    }
-    /* The side being moved still has the ancestor name in this slot, and
-    ** the merged slot kept that definition under a new name (a->b then
-    ** b->c). The value did not follow the old name. A dropped column's
-    ** neighbor fails the ancestor-name test and is not pulled along. */
-    if( bSlotRenames
-     && j<nAnc
-     && sqlite3_stricmp(aTheirs[j].zName, aAnc[j].zName)==0
-     && sqlite3_stricmp(aOurs[j].zName, aAnc[j].zName)!=0
-     && parsedColumnDefinitionsMatch(&aTheirs[j], &aAnc[j])
-     && parsedColumnDefinitionsMatch(&aOurs[j], &aAnc[j]) ){
-      found = j;
-      bInAnc = 1;
-    }
-mapped:
-    if( found>=0 ){
-      aMap[j] = found;
-    }else if( bInAnc ){
-      /* Merged layout dropped it. Appending would resurrect dropped data. */
-      aMap[j] = -1;
-      nDropped++;
-    }else{
-      aMap[j] = nMerged;
-      aMergedRecord[nMerged] = parsedColumnIsVirtual(&aTheirs[j])
-          ? -1 : nMergedRecord++;
-      nMerged++;
-    }
-  }
-  for(j=0; j<nTheirs; j++){
-    int k;
-    if( aMap[j]<0 ) continue;
-    for(k=0; k<j; k++){
-      if( aMap[k]==aMap[j] ){ rc = SQLITE_ERROR; goto done; }
-    }
-  }
-  if( nMergedRecord > DOLTLITE_MAX_RECORD_FIELDS ){
-    rc = SQLITE_ERROR;
-    goto done;
-  }
+  rc = sideRelayoutMapColumns(&plan);
+  if( rc!=SQLITE_OK ) goto done;
 
   /* Already at merged positions; trailing adds read as absent anyway.
   ** A changed affinity still rewrites each field, so a TEXT column
   ** does not keep the other side's integer. */
-  if( nDropped==0 && !bFillSharedDefaults
-   && !(bSameKey && sideAffinityDiffers(aOursAff, nOurs, aTheirsAff, nTheirs, aMap)) ){
+  if( plan.nDropped==0 && !bFillSharedDefaults
+   && !(plan.bSameKey && sideAffinityDiffers(plan.aOursAff, plan.nOurs,
+                                             plan.aTheirsAff, plan.nTheirs,
+                                             plan.aMap)) ){
     int bSamePositions = 1;
-    for(j=0; j<nTheirs; j++){
-      if( aMap[j]!=j || aTheirsRecord[j]!=aMergedRecord[aMap[j]] ){
+    for(j=0; j<plan.nTheirs; j++){
+      if( plan.aMap[j]!=j
+       || plan.aTheirsRecord[j]!=plan.aMergedRecord[plan.aMap[j]] ){
         bSamePositions = 0;
         break;
       }
@@ -1459,210 +1764,15 @@ mapped:
     }
   }
 
-  /* Unsupplied slots take the owning schema's declared default. */
-  rc = mergeColDefaultsLoad(zOursSql, zTable, zSharedSql!=0, &oursDefaults);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = mergeColDefaultsLoad(zTheirsSql, zTable, 0, &theirsDefaults);
+  rc = sideRelayoutLoadDefaults(&plan, zTable, zOursSql, zTheirsSql,
+                                zSharedSql);
   if( rc!=SQLITE_OK ) goto done;
 
-  if( zSharedSql ){
-    ParsedColumn *aShared = 0;
-    int nShared = 0;
-    rc = parseColumns(zSharedSql, &aShared, &nShared);
-    if( rc!=SQLITE_OK ) goto done;
-    /* Use the backfill default for shared additions when SQLite can supply
-    ** one. Keep the synthetic field for additions with no known base. */
-    for(j=0; j<nOurs && j<oursDefaults.nCol; j++){
-      if( !oursDefaults.aKnown[j]
-       && parsedColumnIndexByName(aAnc, nAnc, aOurs[j].zName)<0
-       && parsedColumnIndexByName(aShared, nShared, aOurs[j].zName)>=0 ){
-        oursDefaults.aVal[j].eType = SQLITE_NULL;
-        bAncestorGap = 1;
-      }
-    }
-    freeColumns(aShared, nShared);
-  }
-
-  rc = prollyMutMapInit(&mm, (u8)isIntKey);
-  if( rc!=SQLITE_OK ) goto done;
-  mmInit = 1;
-
-  if( !prollyHashIsEmpty(pOursRoot) ){
-    prollyCursorInit(&oursCur, cs, cache, pOursRoot, flags);
-    oursCurInit = 1;
-  }
-
-  nMem = nMergedRecord + bAncestorGap;
-  if( nMem>0
-   && !(aMem = sqlite3_malloc64((sqlite3_uint64)nMem * sizeof(*aMem))) ){
-    rc = SQLITE_NOMEM; goto done;
-  }
-  if( nMergedRecord>0 ){
-    apOwned = sqlite3_malloc64((sqlite3_uint64)nMergedRecord * sizeof(*apOwned));
-    if( !apOwned ){ rc = SQLITE_NOMEM; goto done; }
-    memset(apOwned, 0, (size_t)nMergedRecord * sizeof(*apOwned));
-    aSupplied = sqlite3_malloc64((sqlite3_uint64)nMergedRecord);
-    if( !aSupplied ){ rc = SQLITE_NOMEM; goto done; }
-  }
-
-  prollyCursorInit(&cur, cs, cache, pTheirsRoot, flags);
-  curInit = 1;
-  rc = prollyCursorFirst(&cur, &res);
-  if( rc!=SQLITE_OK ) goto done;
-
-  while( prollyCursorIsValid(&cur) ){
-    const u8 *pVal = 0; int nVal = 0;
-    const u8 *pKey = 0; int nKey = 0; i64 intKey = 0;
-    int nEmit = 0, k;
-    int rowOnlyTheirs;
-    u8 *pNew = 0; int nNew = 0;
-
-    prollyCursorValue(&cur, &pVal, &nVal);
-    if( isIntKey ){
-      intKey = prollyCursorIntKey(&cur);
-    }else{
-      prollyCursorKey(&cur, &pKey, &nKey);
-    }
-
-    /* Dual-schema relayout fills defaults only for rows unique to this side.
-    ** A one-sided append projects every row into the wider logical layout. */
-    rowOnlyTheirs = 0;
-    if( oursCurInit ){
-      int oursRes = 0;
-      if( isIntKey ){
-        rc = prollyCursorSeekInt(&oursCur, intKey, &oursRes);
-      }else{
-        rc = prollyCursorSeekBlob(&oursCur, pKey, nKey, &oursRes);
-      }
-      if( rc!=SQLITE_OK ) goto done;
-      rowOnlyTheirs = !(oursRes==0 && prollyCursorIsValid(&oursCur));
-    }else{
-      rowOnlyTheirs = 1;
-    }
-
-    clearOwnedFields(apOwned, nMergedRecord);
-    doltliteParseRecord(pVal, nVal, &info);
-    for(k=0; k<nMergedRecord; k++){
-      memset(&aMem[k], 0, sizeof(aMem[k]));
-      aMem[k].eType = SQLITE_NULL;
-      aSupplied[k] = 0;
-    }
-    if( rowOnlyTheirs || bFillSharedDefaults ){
-      for(k=0; k<nOurs && k<oursDefaults.nCol; k++){
-        int tgt = aMergedRecord[k];
-        if( tgt>=0 ) aMem[tgt] = oursDefaults.aVal[k];
-      }
-      for(j=0; j<nTheirs; j++){
-        if( aMap[j]>=nOurs && j<theirsDefaults.nCol ){
-          int tgt = aMergedRecord[aMap[j]];
-          if( tgt>=0 ) aMem[tgt] = theirsDefaults.aVal[j];
-        }
-      }
-    }
-    /* Copied from the source record, so an encoded NULL is present.
-    ** A column this loop skipped stays omitted and keeps its default. */
-    rc = relayoutProjectRecord(db, pVal, nVal, &info,
-        aTheirsRecord, aMap, aMergedRecord, nTheirs, nOurs, bSameKey,
-        aOursAff, aTheirsAff, aMem, aSupplied, apOwned, &nEmit);
-    if( rc!=SQLITE_OK ) goto done;
-    for(k=0; k<nMergedRecord; k++){
-      if( aMem[k].eType!=SQLITE_NULL && k+1>nEmit ) nEmit = k+1;
-    }
-
-    /* A PK-covering row stores an empty record; once a filled default or
-    ** synthetic ancestor gap makes the record non-empty its key columns
-    ** must be spelled out too. */
-    if( (nEmit>0 || bAncestorGap) && nVal==0 && sideCiInit ){
-      int nKeyRec = 0;
-      rc = doltliteRecordFromClusteredKeyCols(db, &sideCi, pKey, nKey,
-                                              &pKeyRec, &nKeyRec);
-      if( rc!=SQLITE_OK ) goto done;
-      doltliteParseRecord(pKeyRec, nKeyRec, &kinfo);
-      rc = relayoutProjectRecord(db, pKeyRec, nKeyRec, &kinfo,
-          aTheirsRecord, aMap, aMergedRecord, nTheirs, nOurs, bSameKey,
-          aOursAff, aTheirsAff, aMem, aSupplied, apOwned, &nEmit);
-      doltliteRecordInfoClear(&kinfo);
-      if( rc!=SQLITE_OK ) goto done;
-    }
-
-    /* Only a PK-covering clustered row may store an empty record. */
-    if( nEmit==0 && isIntKey && nMergedRecord>0 ) nEmit = 1;
-
-    /* A field before the last emitted one is stored, not omitted: a slot
-    ** this row never supplied must hold the default a reader would see. */
-    k = bAncestorGap ? nMergedRecord : nEmit;
-    for(j=0; j<nOurs && j<oursDefaults.nCol; j++){
-      int tgt = aMergedRecord[j];
-      if( tgt<0 || tgt>=k || aSupplied[tgt] || aMem[tgt].eType!=SQLITE_NULL ){
-        continue;
-      }
-      aMem[tgt] = oursDefaults.aVal[j];
-    }
-    for(j=0; j<nTheirs; j++){
-      int tgt = (aMap[j]>=0 && j<theirsDefaults.nCol) ? aMergedRecord[aMap[j]] : -1;
-      if( tgt<0 || tgt>=k || aSupplied[tgt] ) continue;
-      aMem[tgt] = theirsDefaults.aVal[j];
-    }
-
-    /* Past the real columns, so neither side has this field. The diff
-    ** then sees both branches as edits, and the cell merge leaves it off. */
-    if( bAncestorGap ){
-      memset(&aMem[nMergedRecord], 0, sizeof(aMem[0]));
-      aMem[nMergedRecord].eType = SQLITE_INTEGER;
-      aMem[nMergedRecord].i = 1;
-      nEmit = nMergedRecord + 1;
-    }
-
-    if( nEmit>0 ){
-      pNew = doltliteBuildRecord(aMem, nEmit, &nNew);
-      if( !pNew ){ rc = SQLITE_NOMEM; goto done; }
-    }
-    rc = prollyMutMapInsert(&mm, pKey, nKey, intKey, pNew, nNew);
-    sqlite3_free(pNew);
-    sqlite3_free(pKeyRec);
-    pKeyRec = 0;
-    doltliteRecordInfoClear(&info);
-    if( rc!=SQLITE_OK ) goto done;
-
-    rc = prollyCursorNext(&cur);
-    if( rc!=SQLITE_OK ) goto done;
-  }
-
-  {
-    ProllyMutator mut;
-    memset(&mut, 0, sizeof(mut));
-    mut.pStore = cs;
-    mut.pCache = cache;
-    memset(&mut.oldRoot, 0, sizeof(mut.oldRoot));
-    mut.pEdits = &mm;
-    mut.flags = flags;
-    rc = prollyMutateFlush(&mut);
-    if( rc==SQLITE_OK ) memcpy(pOutRoot, &mut.newRoot, sizeof(ProllyHash));
-  }
+  rc = sideRelayoutRewriteRows(&plan, db, pOursRoot, pTheirsRoot,
+                               flags, bFillSharedDefaults, pOutRoot);
 
 done:
-  doltliteRecordInfoClear(&info);
-  doltliteRecordInfoClear(&kinfo);
-  clearOwnedFields(apOwned, nMergedRecord);
-  sqlite3_free(apOwned);
-  sqlite3_free(aSupplied);
-  sqlite3_free(aMem); sqlite3_free(pKeyRec);
-  mergeColDefaultsFree(&oursDefaults);
-  mergeColDefaultsFree(&theirsDefaults);
-  if( sideCiInit ) doltliteFreeColInfo(&sideCi);
-  if( oursCurInit ) prollyCursorClose(&oursCur);
-  if( curInit ) prollyCursorClose(&cur);
-  if( mmInit ) prollyMutMapFree(&mm);
-  sqlite3_free(aMap);
-  sqlite3_free(aMergedRecord);
-  sqlite3_free(aTheirsRecord);
-  sqlite3_free(aOursAnc);
-  sqlite3_free(aTheirsAnc);
-  sqlite3_free(aOursAff);
-  sqlite3_free(aTheirsAff);
-  freeColumns(aAnc, nAnc);
-  freeColumns(aOurs, nOurs);
-  freeColumns(aTheirs, nTheirs);
+  sideRelayoutPlanClear(&plan);
   return rc;
 }
 
