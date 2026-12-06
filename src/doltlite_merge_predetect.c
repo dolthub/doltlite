@@ -1374,6 +1374,258 @@ static int mergeNextDependentEntry(
   return 1;
 }
 
+static int mergeCheckTableRenameEvidence(
+  MergeCatalogCtx *c,
+  SchemaEntry *pAncT,
+  SchemaEntry *pOurT,
+  SchemaEntry *pTheirT,
+  char **azRenO,
+  int nRenO,
+  char **azRenT,
+  int nRenT,
+  int *pbOk
+){
+  int i, rc;
+  *pbOk = 1;
+  for(i=0; i<2; i++){
+    SchemaEntry *pSide = i ? pTheirT : pOurT;
+    struct TableEntry *pAnc = doltliteFindTableByNameNoCase(
+        c->aAnc, c->nAnc, pAncT->zName);
+    struct TableEntry *pSideEnt = doltliteFindTableByNameNoCase(
+        i ? c->aTheirs : c->aOurs, i ? c->nTheirs : c->nOurs, pAncT->zName);
+    struct TableEntry *pOther = doltliteFindTableByNameNoCase(
+        i ? c->aOurs : c->aTheirs, i ? c->nOurs : c->nTheirs, pAncT->zName);
+    int bEvidence;
+    if( !(i ? nRenT : nRenO) || !pAnc || !pOther || !pSideEnt ) continue;
+    if( prollyHashCompare(&pAnc->root, &pOther->root)==0 ){
+      /* Names that trade places read the same whether the columns were
+      ** renamed or the table was rebuilt in another column order. Only
+      ** rows that kept their slot show a rename. */
+      if( !mergePairsReuseAncestorName(pAncT->zSql, i ? azRenT : azRenO,
+                                       i ? nRenT : nRenO) ) continue;
+      rc = mergeRenameHasEvidence(c->db, pAnc, pSideEnt, 0, pAncT->zSql,
+                                  pSide->zSql, pAncT->zName, &bEvidence);
+      if( rc!=SQLITE_OK ) return rc;
+      if( !bEvidence ){ *pbOk = 0; return SQLITE_OK; }
+      continue;
+    }
+    rc = mergeRenamedValuesLost(c->db, &pAnc->root, &pSideEnt->root,
+        pAnc->flags, pSideEnt->flags, pAncT->zSql, pSide->zSql,
+        pAncT->zName, 0, 0, &bEvidence);
+    if( rc!=SQLITE_OK ) return rc;
+    if( bEvidence ){ *pbOk = 0; return SQLITE_OK; }
+    rc = mergeRenameHasEvidence(c->db, pAnc, pSideEnt, pOther, pAncT->zSql,
+                                pSide->zSql, pAncT->zName, &bEvidence);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !bEvidence ){
+      if( c->pzErrMsg ){
+        *c->pzErrMsg = sqlite3_mprintf(
+            "cannot merge: table '%s' has ambiguous ancestry for renamed columns",
+            pAncT->zName);
+      }
+      return c->pzErrMsg && !*c->pzErrMsg ? SQLITE_NOMEM : SQLITE_ERROR;
+    }
+  }
+  return SQLITE_OK;
+}
+
+static int mergePickRenameBaseline(
+  MergeCatalogCtx *c,
+  SchemaEntry *pAncT,
+  SchemaEntry *pOurT,
+  SchemaEntry *pTheirT,
+  char **azRenO,
+  int nRenO,
+  char **azRenT,
+  int nRenT,
+  char **azUni,
+  int nUni,
+  const char **pzBase,
+  int *pbBaseOurs,
+  int *pbBaseTheirs
+){
+  const char *azCand[3];
+  int ci, i, bBail = 0;
+
+  /* Baseline candidates, ancestor first: the text every surviving
+  ** dependent can load against. */
+  azCand[0] = pAncT->zSql;
+  azCand[1] = pOurT->zSql;
+  azCand[2] = pTheirT->zSql;
+  *pzBase = 0;
+  *pbBaseOurs = 0;
+  *pbBaseTheirs = 0;
+  for(ci=0; ci<3 && !bBail; ci++){
+    int bOk = 1;
+    for(i=0; i<c->nOursSchema+c->nTheirsSchema && bOk && !bBail; i++){
+      SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pPick;
+      int bMech = 0, q;
+      if( !mergeNextDependentEntry(i, pAncT, c->aAncSchema, c->nAncSchema,
+              c->aOursSchema, c->nOursSchema, c->aTheirsSchema, c->nTheirsSchema,
+              &pDepAnc, &pDepOurs, &pDepTheirs) ){
+        continue;
+      }
+      q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
+                                azRenO, nRenO, azRenT, nRenT, &bMech);
+      if( q<0 ){
+        SchemaEntry *pDep = pDepOurs ? pDepOurs : pDepTheirs;
+        int u;
+        for(u=0; u<nUni; u++){
+          if( mergeSqlNamesColumn(pDep->zSql, pDep->zType, azUni[u]) ){
+            bBail = 1;
+            break;
+          }
+        }
+        continue;
+      }
+      if( q==0 || bMech ) continue;
+      /* Probe a one-sided index in ancestor column names. */
+      pPick = pDepOurs ? pDepOurs : pDepTheirs;
+      {
+        char *zBack = 0, *zKeep = 0;
+        if( pPick && pPick->zSql && !pDepAnc ){
+          if( pDepTheirs && !pDepOurs && ci!=2 && nRenT>0 ){
+            zBack = mergeRewriteInverse(pPick->zSql, pPick->zType,
+                                        azRenT, nRenT);
+          }else if( pDepOurs && !pDepTheirs && ci!=1 && nRenO>0 ){
+            zBack = mergeRewriteInverse(pPick->zSql, pPick->zType,
+                                        azRenO, nRenO);
+          }
+          if( zBack ){ zKeep = pPick->zSql; pPick->zSql = zBack; }
+        }
+        if( !pPick || !mergeDependentCoherent(pPick, azCand[ci], azUni, nUni) ){
+          bOk = 0;
+        }
+        if( zKeep ){ pPick->zSql = zKeep; sqlite3_free(zBack); }
+      }
+    }
+    if( bBail ) break;
+    if( bOk ){
+      *pzBase = azCand[ci];
+      *pbBaseOurs = (ci==1);
+      *pbBaseTheirs = (ci==2);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int mergeApplyRenameBaseline(
+  MergeCatalogCtx *c,
+  SchemaEntry *pAncT,
+  SchemaEntry *pOurT,
+  SchemaEntry *pTheirT,
+  char **azRenO,
+  int nRenO,
+  char **azRenT,
+  int nRenT,
+  const char *zBase,
+  int bBaseOurs,
+  int bBaseTheirs
+){
+  int i, rc = SQLITE_OK;
+
+  /* Queue the renames the baseline still needs before mutating any text
+  ** they are derived from. */
+  {
+    char **azQ = 0;
+    int nQ = 0, k;
+    char **azFromO = bBaseOurs ? 0 : azRenO;
+    int nFromO = bBaseOurs ? 0 : nRenO;
+    char **azFromT = bBaseTheirs ? 0 : azRenT;
+    int nFromT = bBaseTheirs ? 0 : nRenT;
+    azQ = sqlite3_malloc((nFromO+nFromT)*(int)sizeof(char*)+1);
+    if( !azQ ) return SQLITE_NOMEM;
+    for(k=0; k<nFromO; k++) azQ[nQ++] = sqlite3_mprintf("%s", azFromO[k]);
+    for(k=0; k<nFromT; k++) azQ[nQ++] = sqlite3_mprintf("%s", azFromT[k]);
+    for(k=0; k<nQ; k++){
+      if( !azQ[k] ){ freeAddedColumns(azQ, nQ); return SQLITE_NOMEM; }
+    }
+    if( nQ>0 ){
+      char **azApply = 0;
+      int nApply = 0;
+      /* A swap's target is still a column. Apply through a temporary
+      ** name so the second rename does not land on the first. */
+      rc = mergeRenameApplyOrder(azQ, nQ, &azApply, &nApply);
+      freeAddedColumns(azQ, nQ);
+      if( rc!=SQLITE_OK ) return rc;
+      rc = recordSchemaColumnChanges(c->ppSchemaActions, c->pnSchemaActions,
+                                     pAncT->zName,
+                                     0, 0, 0, 0, azApply, nApply);
+      if( rc!=SQLITE_OK ){ freeAddedColumns(azApply, nApply); return rc; }
+    }else{
+      sqlite3_free(azQ);
+    }
+  }
+
+  /* One baseline text on every side: the merge no longer sees a schema
+  ** change on this table or its shadowed dependents. zBase aliases one of
+  ** the entries about to be rewritten, so it needs its own copy first. */
+  {
+    char *zBaseOwned = sqlite3_mprintf("%s", zBase);
+    if( !zBaseOwned ) return SQLITE_NOMEM;
+    rc = mergeSetEntryText(pAncT, zBaseOwned);
+    if( rc==SQLITE_OK ) rc = mergeSetEntryText(pOurT, zBaseOwned);
+    if( rc==SQLITE_OK ) rc = mergeSetEntryText(pTheirT, zBaseOwned);
+    sqlite3_free(zBaseOwned);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  for(i=0; i<c->nOursSchema+c->nTheirsSchema; i++){
+    SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pFrom;
+    char *zDepOwned;
+    int bMech = 0, q;
+    if( !mergeNextDependentEntry(i, pAncT, c->aAncSchema, c->nAncSchema,
+            c->aOursSchema, c->nOursSchema, c->aTheirsSchema, c->nTheirsSchema,
+            &pDepAnc, &pDepOurs, &pDepTheirs) ){
+      continue;
+    }
+    q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
+                              azRenO, nRenO, azRenT, nRenT, &bMech);
+    if( q>0 && !bMech && !pDepAnc ){
+      SchemaEntry *pNew = 0;
+      char **azMap = 0;
+      int nMap = 0;
+      if( pDepOurs && !pDepTheirs && !bBaseOurs ){
+        pNew = pDepOurs; azMap = azRenO; nMap = nRenO;
+      }else if( pDepTheirs && !pDepOurs && !bBaseTheirs ){
+        pNew = pDepTheirs; azMap = azRenT; nMap = nRenT;
+      }
+      if( pNew && nMap>0 && pNew->zSql ){
+        char *zBack = mergeRewriteInverse(pNew->zSql, pNew->zType, azMap, nMap);
+        if( !zBack ) return SQLITE_NOMEM;
+        sqlite3_free(pNew->zSql);
+        pNew->zSql = zBack;
+      }
+    }
+    if( q<=0 || !bMech ) continue;
+    pFrom = bBaseOurs ? pDepOurs : (bBaseTheirs ? pDepTheirs : pDepAnc);
+    if( !pFrom || !pFrom->zSql ) continue;
+    zDepOwned = sqlite3_mprintf("%s", pFrom->zSql);
+    if( !zDepOwned ) return SQLITE_NOMEM;
+    rc = mergeSetEntryText(pDepAnc, zDepOwned);
+    if( rc==SQLITE_OK ) rc = mergeSetEntryText(pDepOurs, zDepOwned);
+    if( rc==SQLITE_OK ) rc = mergeSetEntryText(pDepTheirs, zDepOwned);
+    sqlite3_free(zDepOwned);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  {
+    struct TableEntry *pEntAnc =
+        doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, pAncT->zName);
+    struct TableEntry *pEntOurs =
+        doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pAncT->zName);
+    struct TableEntry *pEntTheirs =
+        doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, pAncT->zName);
+    struct TableEntry *pEntBase = bBaseOurs ? pEntOurs
+                                : (bBaseTheirs ? pEntTheirs : pEntAnc);
+    if( pEntAnc && pEntOurs && pEntTheirs && pEntBase ){
+      pEntAnc->schemaHash = pEntBase->schemaHash;
+      pEntOurs->schemaHash = pEntBase->schemaHash;
+      pEntTheirs->schemaHash = pEntBase->schemaHash;
+    }
+  }
+  return SQLITE_OK;
+}
+
 int mergePreNormalizeRenamedDependents(MergeCatalogCtx *c){
   int t, i, rc = SQLITE_OK;
 
@@ -1393,10 +1645,9 @@ int mergePreNormalizeRenamedDependents(MergeCatalogCtx *c){
     SchemaEntry *pOurT, *pTheirT;
     char **azRenO = 0, **azRenT = 0, **azUni = 0;
     int nRenO = 0, nRenT = 0, nUni = 0;
-    int bPureO = 0, bPureT = 0;
+    int bPureO = 0, bPureT = 0, bEvOk = 0;
     const char *zBase = 0;
     int bBaseOurs = 0, bBaseTheirs = 0;
-    int bBail;
 
     if( !pAncT->zType || strcmp(pAncT->zType, "table")!=0 ) continue;
     if( !pAncT->zName || !pAncT->zSql ) continue;
@@ -1425,44 +1676,10 @@ int mergePreNormalizeRenamedDependents(MergeCatalogCtx *c){
       if( mergeRenameMapLookup(azRenT, nRenT, azRenO[i]) ) goto table_done;
     }
 
-    for(i=0; i<2; i++){
-      SchemaEntry *pSide = i ? pTheirT : pOurT;
-      struct TableEntry *pAnc = doltliteFindTableByNameNoCase(
-          c->aAnc, c->nAnc, pAncT->zName);
-      struct TableEntry *pSideEnt = doltliteFindTableByNameNoCase(
-          i ? c->aTheirs : c->aOurs, i ? c->nTheirs : c->nOurs, pAncT->zName);
-      struct TableEntry *pOther = doltliteFindTableByNameNoCase(
-          i ? c->aOurs : c->aTheirs, i ? c->nOurs : c->nTheirs, pAncT->zName);
-      int bEvidence;
-      if( !(i ? nRenT : nRenO) || !pAnc || !pOther || !pSideEnt ) continue;
-      if( prollyHashCompare(&pAnc->root, &pOther->root)==0 ){
-        /* Names that trade places read the same whether the columns were
-        ** renamed or the table was rebuilt in another column order. Only
-        ** rows that kept their slot show a rename. */
-        if( !mergePairsReuseAncestorName(pAncT->zSql, i ? azRenT : azRenO,
-                                         i ? nRenT : nRenO) ) continue;
-        rc = mergeRenameHasEvidence(c->db, pAnc, pSideEnt, 0, pAncT->zSql,
-                                    pSide->zSql, pAncT->zName, &bEvidence);
-        if( rc!=SQLITE_OK || !bEvidence ) goto table_done;
-        continue;
-      }
-      rc = mergeRenamedValuesLost(c->db, &pAnc->root, &pSideEnt->root,
-          pAnc->flags, pSideEnt->flags, pAncT->zSql, pSide->zSql,
-          pAncT->zName, 0, 0, &bEvidence);
-      if( rc!=SQLITE_OK || bEvidence ) goto table_done;
-      rc = mergeRenameHasEvidence(c->db, pAnc, pSideEnt, pOther, pAncT->zSql,
-                                  pSide->zSql, pAncT->zName, &bEvidence);
-      if( rc!=SQLITE_OK ) goto table_done;
-      if( !bEvidence ){
-        if( c->pzErrMsg ){
-          *c->pzErrMsg = sqlite3_mprintf(
-              "cannot merge: table '%s' has ambiguous ancestry for renamed columns",
-              pAncT->zName);
-        }
-        rc = c->pzErrMsg && !*c->pzErrMsg ? SQLITE_NOMEM : SQLITE_ERROR;
-        goto table_done;
-      }
-    }
+    rc = mergeCheckTableRenameEvidence(c, pAncT, pOurT, pTheirT,
+                                       azRenO, nRenO, azRenT, nRenT, &bEvOk);
+    if( rc!=SQLITE_OK || !bEvOk ) goto table_done;
+
     for(i=0; i<c->nAncSchema; i++){
       SchemaEntry *pDepAnc = &c->aAncSchema[i];
       SchemaEntry *pDepOurs, *pDepTheirs, *pSurvivor;
@@ -1500,167 +1717,15 @@ int mergePreNormalizeRenamedDependents(MergeCatalogCtx *c){
     for(i=0; i<nRenO; i++) azUni[nUni++] = azRenO[i];
     for(i=0; i<nRenT; i++) azUni[nUni++] = azRenT[i];
 
-    /* Baseline candidates, ancestor first: the text every surviving
-    ** dependent can load against. */
-    {
-      const char *azCand[3];
-      int ci;
-      azCand[0] = pAncT->zSql;
-      azCand[1] = pOurT->zSql;
-      azCand[2] = pTheirT->zSql;
-      zBase = 0;
-      bBail = 0;
-      for(ci=0; ci<3 && !bBail; ci++){
-        int bOk = 1;
-        for(i=0; i<c->nOursSchema+c->nTheirsSchema && bOk && !bBail; i++){
-          SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pPick;
-          int bMech = 0, q;
-          if( !mergeNextDependentEntry(i, pAncT, c->aAncSchema, c->nAncSchema,
-                  c->aOursSchema, c->nOursSchema, c->aTheirsSchema, c->nTheirsSchema,
-                  &pDepAnc, &pDepOurs, &pDepTheirs) ){
-            continue;
-          }
-          q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
-                                    azRenO, nRenO, azRenT, nRenT, &bMech);
-          if( q<0 ){
-            SchemaEntry *pDep = pDepOurs ? pDepOurs : pDepTheirs;
-            int u;
-            for(u=0; u<nUni; u++){
-              if( mergeSqlNamesColumn(pDep->zSql, pDep->zType, azUni[u]) ){
-                bBail = 1;
-                break;
-              }
-            }
-            continue;
-          }
-          if( q==0 ) continue;
-          if( bMech ) continue;
-          /* Probe a one-sided index in ancestor column names. */
-          pPick = pDepOurs ? pDepOurs : pDepTheirs;
-          {
-            char *zBack = 0, *zKeep = 0;
-            if( pPick && pPick->zSql && !pDepAnc ){
-              if( pDepTheirs && !pDepOurs && ci!=2 && nRenT>0 )
-                zBack = mergeRewriteInverse(pPick->zSql, pPick->zType, azRenT, nRenT);
-              else if( pDepOurs && !pDepTheirs && ci!=1 && nRenO>0 )
-                zBack = mergeRewriteInverse(pPick->zSql, pPick->zType, azRenO, nRenO);
-              if( zBack ){ zKeep = pPick->zSql; pPick->zSql = zBack; }
-            }
-            if( !pPick || !mergeDependentCoherent(pPick, azCand[ci], azUni, nUni) ) bOk = 0;
-            if( zKeep ){ pPick->zSql = zKeep; sqlite3_free(zBack); }
-          }
-        }
-        if( bBail ) break;
-        if( bOk ){
-          zBase = azCand[ci];
-          bBaseOurs = (ci==1);
-          bBaseTheirs = (ci==2);
-          break;
-        }
-      }
-      if( bBail || !zBase ) goto table_done;
+    if( !mergePickRenameBaseline(c, pAncT, pOurT, pTheirT,
+                                 azRenO, nRenO, azRenT, nRenT, azUni, nUni,
+                                 &zBase, &bBaseOurs, &bBaseTheirs) ){
+      goto table_done;
     }
 
-    /* Queue the renames the baseline still needs before mutating any text
-    ** they are derived from. */
-    {
-      char **azQ = 0;
-      int nQ = 0, k;
-      char **azFromO = bBaseOurs ? 0 : azRenO;
-      int nFromO = bBaseOurs ? 0 : nRenO;
-      char **azFromT = bBaseTheirs ? 0 : azRenT;
-      int nFromT = bBaseTheirs ? 0 : nRenT;
-      azQ = sqlite3_malloc((nFromO+nFromT)*(int)sizeof(char*)+1);
-      if( !azQ ){ rc = SQLITE_NOMEM; goto table_done; }
-      for(k=0; k<nFromO; k++) azQ[nQ++] = sqlite3_mprintf("%s", azFromO[k]);
-      for(k=0; k<nFromT; k++) azQ[nQ++] = sqlite3_mprintf("%s", azFromT[k]);
-      for(k=0; k<nQ; k++){
-        if( !azQ[k] ){ freeAddedColumns(azQ, nQ); rc = SQLITE_NOMEM; goto table_done; }
-      }
-      if( nQ>0 ){
-        char **azApply = 0;
-        int nApply = 0;
-        /* A swap's target is still a column. Apply through a temporary
-        ** name so the second rename does not land on the first. */
-        rc = mergeRenameApplyOrder(azQ, nQ, &azApply, &nApply);
-        freeAddedColumns(azQ, nQ);
-        azQ = 0;
-        if( rc!=SQLITE_OK ) goto table_done;
-        rc = recordSchemaColumnChanges(c->ppSchemaActions, c->pnSchemaActions,
-                                       pAncT->zName,
-                                       0, 0, 0, 0, azApply, nApply);
-        if( rc!=SQLITE_OK ){ freeAddedColumns(azApply, nApply); goto table_done; }
-      }else{
-        sqlite3_free(azQ);
-      }
-    }
-
-    /* One baseline text on every side: the merge no longer sees a schema
-    ** change on this table or its shadowed dependents. zBase aliases one of
-    ** the entries about to be rewritten, so it needs its own copy first. */
-    {
-      char *zBaseOwned = sqlite3_mprintf("%s", zBase);
-      if( !zBaseOwned ){ rc = SQLITE_NOMEM; goto table_done; }
-      rc = mergeSetEntryText(pAncT, zBaseOwned);
-      if( rc==SQLITE_OK ) rc = mergeSetEntryText(pOurT, zBaseOwned);
-      if( rc==SQLITE_OK ) rc = mergeSetEntryText(pTheirT, zBaseOwned);
-      sqlite3_free(zBaseOwned);
-      if( rc!=SQLITE_OK ) goto table_done;
-    }
-    for(i=0; i<c->nOursSchema+c->nTheirsSchema; i++){
-      SchemaEntry *pDepAnc, *pDepOurs, *pDepTheirs, *pFrom;
-      char *zDepOwned;
-      int bMech = 0, q;
-      if( !mergeNextDependentEntry(i, pAncT, c->aAncSchema, c->nAncSchema,
-              c->aOursSchema, c->nOursSchema, c->aTheirsSchema, c->nTheirsSchema,
-              &pDepAnc, &pDepOurs, &pDepTheirs) ){
-        continue;
-      }
-      q = mergeCollectDependent(pAncT->zName, pDepAnc, pDepOurs, pDepTheirs,
-                                azRenO, nRenO, azRenT, nRenT, &bMech);
-      if( q>0 && !bMech && !pDepAnc ){
-        SchemaEntry *pNew = 0;
-        char **azMap = 0;
-        int nMap = 0;
-        char *zBack;
-        if( pDepOurs && !pDepTheirs && !bBaseOurs ){
-          pNew = pDepOurs; azMap = azRenO; nMap = nRenO;
-        }else if( pDepTheirs && !pDepOurs && !bBaseTheirs ){
-          pNew = pDepTheirs; azMap = azRenT; nMap = nRenT;
-        }
-        if( pNew && nMap>0 && pNew->zSql ){
-          zBack = mergeRewriteInverse(pNew->zSql, pNew->zType, azMap, nMap);
-          if( !zBack ){ rc = SQLITE_NOMEM; goto table_done; }
-          sqlite3_free(pNew->zSql);
-          pNew->zSql = zBack;
-        }
-      }
-      if( q<=0 || !bMech ) continue;
-      pFrom = bBaseOurs ? pDepOurs : (bBaseTheirs ? pDepTheirs : pDepAnc);
-      if( !pFrom || !pFrom->zSql ) continue;
-      zDepOwned = sqlite3_mprintf("%s", pFrom->zSql);
-      if( !zDepOwned ){ rc = SQLITE_NOMEM; goto table_done; }
-      rc = mergeSetEntryText(pDepAnc, zDepOwned);
-      if( rc==SQLITE_OK ) rc = mergeSetEntryText(pDepOurs, zDepOwned);
-      if( rc==SQLITE_OK ) rc = mergeSetEntryText(pDepTheirs, zDepOwned);
-      sqlite3_free(zDepOwned);
-      if( rc!=SQLITE_OK ) goto table_done;
-    }
-    {
-      struct TableEntry *pEntAnc =
-          doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, pAncT->zName);
-      struct TableEntry *pEntOurs =
-          doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pAncT->zName);
-      struct TableEntry *pEntTheirs =
-          doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, pAncT->zName);
-      struct TableEntry *pEntBase = bBaseOurs ? pEntOurs
-                                  : (bBaseTheirs ? pEntTheirs : pEntAnc);
-      if( pEntAnc && pEntOurs && pEntTheirs && pEntBase ){
-        pEntAnc->schemaHash = pEntBase->schemaHash;
-        pEntOurs->schemaHash = pEntBase->schemaHash;
-        pEntTheirs->schemaHash = pEntBase->schemaHash;
-      }
-    }
+    rc = mergeApplyRenameBaseline(c, pAncT, pOurT, pTheirT,
+                                  azRenO, nRenO, azRenT, nRenT,
+                                  zBase, bBaseOurs, bBaseTheirs);
 
 table_done:
     freeAddedColumns(azRenO, nRenO);

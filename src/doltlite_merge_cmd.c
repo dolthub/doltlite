@@ -889,34 +889,217 @@ static int mergeRefFinishProblems(
   return SQLITE_OK;
 }
 
+typedef struct MergeRefInputs MergeRefInputs;
+struct MergeRefInputs {
+  ProllyHash ourHead, theirHead, ancestorHash, cleanWorkingSet;
+  ProllyHash ignoredCatHash, localCatHash;
+  struct TableEntry *aLocal;
+  int nLocal, nBases;
+};
+
+static int mergeRefPrepareInputs(
+  sqlite3 *db,
+  sqlite3_context *context,
+  ChunkStore *cs,
+  const char *zBranch,
+  int noFastForward,
+  int fastForwardOnly,
+  int squash,
+  MergeRefInputs *in,
+  int *pbDone
+){
+  ProllyHash *aBases = 0;
+  char *zOwnedErr = 0;
+  int dirty = 0, rc;
+
+  *pbDone = 1;
+  rc = doltliteEnsureWriteTxnAndSavepoints(db);
+  if( rc!=SQLITE_OK ) return mergeRefAbortAfterWriteTxn(db, context, 0, rc);
+
+  doltliteGetSessionHead(db, &in->ourHead);
+  if( prollyHashIsEmpty(&in->ourHead) ){
+    return mergeRefAbortAfterWriteTxn(db, context,
+        "no commits on current branch", rc);
+  }
+  if( doltliteMergeRejectActiveOpState(context, "merge", 0) ){
+    doltliteFinishAutocommitWrite(db);
+    return SQLITE_ERROR;
+  }
+
+  rc = doltliteResolveRef(db, zBranch, &in->theirHead);
+  if( rc!=SQLITE_OK || prollyHashIsEmpty(&in->theirHead) ){
+    return mergeRefAbortAfterWriteTxn(db, context,
+        doltliteLookupRcIsStoreError(rc) ? sqlite3_errstr(rc)
+                                         : "merge source not found", rc);
+  }
+
+  if( prollyHashCompare(&in->ourHead, &in->theirHead)==0 ){
+    doltliteFinishAutocommitWrite(db);
+    sqlite3_result_text(context, "Already up to date", -1, SQLITE_STATIC);
+    return SQLITE_OK;
+  }
+
+  doltliteGetSessionWorkingSetBasis(db, &in->cleanWorkingSet);
+  rc = doltliteHasUncommittedChanges(db, &dirty);
+  if( rc!=SQLITE_OK ) return mergeRefAbortAfterWriteTxn(db, context, 0, rc);
+  if( dirty ){
+    rc = mergeRefCheckDirtyWorking(db, &in->theirHead, &in->localCatHash,
+        &in->ignoredCatHash, &in->aLocal, &in->nLocal, &zOwnedErr);
+    if( rc!=SQLITE_OK ){
+      rc = mergeRefAbortAfterWriteTxn(db, context, zOwnedErr, rc);
+      doltliteFreeCatalog(in->aLocal, in->nLocal);
+      in->aLocal = 0;
+      in->nLocal = 0;
+      sqlite3_free(zOwnedErr);
+      return rc;
+    }
+  }
+
+  rc = doltliteFindAncestors(db, &in->ourHead, &in->theirHead,
+                             &aBases, &in->nBases);
+  if( rc==SQLITE_OK ) in->ancestorHash = aBases[0];
+  else memset(&in->ancestorHash, 0, sizeof(in->ancestorHash));
+  sqlite3_free(aBases);
+  if( rc!=SQLITE_OK || prollyHashIsEmpty(&in->ancestorHash) ){
+    doltliteFreeCatalog(in->aLocal, in->nLocal);
+    in->aLocal = 0;
+    in->nLocal = 0;
+    return mergeRefAbortAfterWriteTxn(db, context,
+        "no common ancestor found", rc);
+  }
+
+  if( prollyHashCompare(&in->ancestorHash, &in->theirHead)==0 ){
+    doltliteFreeCatalog(in->aLocal, in->nLocal);
+    in->aLocal = 0;
+    in->nLocal = 0;
+    doltliteFinishAutocommitWrite(db);
+    sqlite3_result_text(context, "Already up to date", -1, SQLITE_STATIC);
+    return SQLITE_OK;
+  }
+
+  if( fastForwardOnly && prollyHashCompare(&in->ancestorHash, &in->ourHead)!=0 ){
+    doltliteFreeCatalog(in->aLocal, in->nLocal);
+    in->aLocal = 0;
+    in->nLocal = 0;
+    return mergeRefAbortAfterWriteTxn(db, context,
+        "fatal: Not possible to fast-forward, aborting", SQLITE_ERROR);
+  }
+
+  if( prollyHashCompare(&in->ancestorHash, &in->ourHead)==0 && !noFastForward ){
+    rc = mergeFastForward(db, context, cs, &in->ourHead, &in->theirHead,
+        &in->ignoredCatHash, &in->localCatHash, in->aLocal, in->nLocal, squash);
+    doltliteFreeCatalog(in->aLocal, in->nLocal);
+    in->aLocal = 0;
+    in->nLocal = 0;
+    return rc;
+  }
+
+  *pbDone = 0;
+  return SQLITE_OK;
+}
+
+static int mergeRefRunThreeWayCatalogMerge(
+  sqlite3 *db,
+  const char *zBranch,
+  int squash,
+  MergeRefInputs *in,
+  const ProllyHash *pOurCatHash,
+  const ProllyHash *pTheirCatHash,
+  ProllyHash *pAncCatHash,
+  ProllyHash *pMergedCatHash,
+  int *pnMergeConflicts,
+  int *pIsMerging,
+  MergePostActions *pPostAct,
+  int *pbRestoreOnFail,
+  const char **pzFail,
+  char **pzOwnedErr
+){
+  VirtualBaseMerge vb;
+  void *pPrevVb;
+  int rc;
+
+  memset(&vb, 0, sizeof(vb));
+  if( in->nBases>1 ){
+    DoltliteCommit virtualBase;
+    memset(&virtualBase, 0, sizeof(virtualBase));
+    *pbRestoreOnFail = 1;
+    rc = mergeRefVirtualBase(db, &in->ourHead, &in->theirHead, 0,
+                             &in->ancestorHash, &vb.pCheck, pzOwnedErr);
+    if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, &in->ancestorHash, &virtualBase);
+    if( rc==SQLITE_OK ) *pAncCatHash = virtualBase.catalogHash;
+    doltliteCommitClear(&virtualBase);
+    if( rc!=SQLITE_OK ){
+      doltliteVirtualBaseCellsFree(vb.pCheck);
+      return rc;
+    }
+    *pbRestoreOnFail = 0;
+  }
+
+  pPrevVb = doltliteSetVirtualBaseMerge(db, &vb);
+  rc = doltliteMergeCatalogs(db, pAncCatHash, pOurCatHash, pTheirCatHash,
+                             pMergedCatHash, pnMergeConflicts, pzOwnedErr,
+                             &pPostAct->aSchema, &pPostAct->nSchema, 0, 1,
+                             &pPostAct->azReindex, &pPostAct->nReindex,
+                             &pPostAct->azRebuild, &pPostAct->nRebuild);
+  doltliteSetVirtualBaseMerge(db, pPrevVb);
+  doltliteVirtualBaseCellsFree(vb.pCheck);
+  vb.pCheck = 0;
+  if( rc!=SQLITE_OK && vb.bRefuse ){
+    sqlite3_free(*pzOwnedErr);
+    *pzOwnedErr = sqlite3_mprintf(
+        "cannot merge: common ancestors conflict while building virtual merge base");
+    if( !*pzOwnedErr ) rc = SQLITE_NOMEM;
+  }
+  if( rc!=SQLITE_OK ){
+    if( !*pzOwnedErr ) *pzFail = "merge failed";
+    return rc;
+  }
+  sqlite3_free(*pzOwnedErr);
+  *pzOwnedErr = 0;
+
+  if( *pnMergeConflicts>0 ){
+    ProllyHash conflictsHash;
+    *pbRestoreOnFail = 1;
+    if( squash ){
+      rc = doltliteSessionHasSchemaConflicts(db, pIsMerging);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    rc = doltliteGetSessionConflictsCatalog(db, &conflictsHash);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = doltliteSetSessionMergeState(db, *pIsMerging, &in->theirHead,
+                                      &conflictsHash);
+    if( rc==SQLITE_OK ){
+      rc = doltliteSetSessionConflictsSourceCommit(db, &in->theirHead);
+    }
+    /* Spec cache only sharpens dolt_merge_status.source; ignore failure. */
+    (void)doltliteSetSessionMergeSourceSpec(db, zBranch, &in->theirHead);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  return SQLITE_OK;
+}
+
 int doltliteMergeRef(
   sqlite3 *db, sqlite3_context *context, const char *zBranch,
   const char *zMessage, const char *zAuthorName, const char *zAuthorEmail,
   int noFastForward, int fastForwardOnly, int noCommit, int squash
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyHash ourHead, theirHead, ancestorHash, cleanWorkingSet;
-  ProllyHash ourCatHash, theirCatHash, ancCatHash, mergedCatHash;
-  ProllyHash ignoredCatHash, workingCatHash, localCatHash;
-  struct TableEntry *aLocal = 0;
+  MergeRefInputs in;
+  ProllyHash ourCatHash, theirCatHash, ancCatHash, mergedCatHash, workingCatHash;
   DoltliteTxnState savedState;
-  ProllyHash *aBases = 0;
   DoltliteCommit ourCommit, theirCommit;
   MergePostActions postAct = {0};
   const char *zFail = 0;
   char *zOwnedErr = 0;
-  int nLocal = 0, nMergeConflicts = 0, nBases = 0, dirty = 0, rc;
+  int nMergeConflicts = 0, rc;
   int bHaveSaved = 0, bPeerBusy = 0, bRestoreOnFail = 0, isMerging = !squash;
-  int bProblemsFinished = 0;
-  VirtualBaseMerge vb;
-  void *pPrevVb;
+  int bProblemsFinished = 0, bDone = 0;
 
-  memset(&vb, 0, sizeof(vb));
+  memset(&in, 0, sizeof(in));
   memset(&ourCommit, 0, sizeof(ourCommit));
   memset(&theirCommit, 0, sizeof(theirCommit));
   memset(&savedState, 0, sizeof(savedState));
   memset(&mergedCatHash, 0, sizeof(mergedCatHash));
-  memset(&ignoredCatHash, 0, sizeof(ignoredCatHash));
 
   if( !cs ){
     sqlite3_result_error(context, doltliteVcUnavailableMessage(db), -1);
@@ -927,77 +1110,11 @@ int doltliteMergeRef(
     return SQLITE_ERROR;
   }
 
-  rc = doltliteEnsureWriteTxnAndSavepoints(db);
-  if( rc!=SQLITE_OK ) return mergeRefAbortAfterWriteTxn(db, context, 0, rc);
+  rc = mergeRefPrepareInputs(db, context, cs, zBranch, noFastForward,
+                             fastForwardOnly, squash, &in, &bDone);
+  if( bDone ) return rc;
 
-  doltliteGetSessionHead(db, &ourHead);
-  if( prollyHashIsEmpty(&ourHead) ){
-    return mergeRefAbortAfterWriteTxn(db, context,
-        "no commits on current branch", rc);
-  }
-  if( doltliteMergeRejectActiveOpState(context, "merge", 0) ){
-    doltliteFinishAutocommitWrite(db);
-    return SQLITE_ERROR;
-  }
-
-  rc = doltliteResolveRef(db, zBranch, &theirHead);
-  if( rc!=SQLITE_OK || prollyHashIsEmpty(&theirHead) ){
-    return mergeRefAbortAfterWriteTxn(db, context,
-        doltliteLookupRcIsStoreError(rc) ? sqlite3_errstr(rc)
-                                         : "merge source not found", rc);
-  }
-
-  if( prollyHashCompare(&ourHead, &theirHead)==0 ){
-    doltliteFinishAutocommitWrite(db);
-    sqlite3_result_text(context, "Already up to date", -1, SQLITE_STATIC);
-    return SQLITE_OK;
-  }
-
-  doltliteGetSessionWorkingSetBasis(db, &cleanWorkingSet);
-  rc = doltliteHasUncommittedChanges(db, &dirty);
-  if( rc!=SQLITE_OK ) return mergeRefAbortAfterWriteTxn(db, context, 0, rc);
-  if( dirty ){
-    rc = mergeRefCheckDirtyWorking(db, &theirHead, &localCatHash,
-        &ignoredCatHash, &aLocal, &nLocal, &zOwnedErr);
-    if( rc!=SQLITE_OK ){
-      rc = mergeRefAbortAfterWriteTxn(db, context, zOwnedErr, rc);
-      doltliteFreeCatalog(aLocal, nLocal);
-      sqlite3_free(zOwnedErr);
-      return rc;
-    }
-  }
-
-  rc = doltliteFindAncestors(db, &ourHead, &theirHead, &aBases, &nBases);
-  if( rc==SQLITE_OK ) ancestorHash = aBases[0];
-  else memset(&ancestorHash, 0, sizeof(ancestorHash));
-  sqlite3_free(aBases);
-  if( rc!=SQLITE_OK || prollyHashIsEmpty(&ancestorHash) ){
-    doltliteFreeCatalog(aLocal, nLocal);
-    return mergeRefAbortAfterWriteTxn(db, context,
-        "no common ancestor found", rc);
-  }
-
-  if( prollyHashCompare(&ancestorHash, &theirHead)==0 ){
-    doltliteFreeCatalog(aLocal, nLocal);
-    doltliteFinishAutocommitWrite(db);
-    sqlite3_result_text(context, "Already up to date", -1, SQLITE_STATIC);
-    return SQLITE_OK;
-  }
-
-  if( fastForwardOnly && prollyHashCompare(&ancestorHash, &ourHead)!=0 ){
-    doltliteFreeCatalog(aLocal, nLocal);
-    return mergeRefAbortAfterWriteTxn(db, context,
-        "fatal: Not possible to fast-forward, aborting", SQLITE_ERROR);
-  }
-
-  if( prollyHashCompare(&ancestorHash, &ourHead)==0 && !noFastForward ){
-    rc = mergeFastForward(db, context, cs, &ourHead, &theirHead,
-        &ignoredCatHash, &localCatHash, aLocal, nLocal, squash);
-    doltliteFreeCatalog(aLocal, nLocal);
-    return rc;
-  }
-
-  rc = mergeRefLoadCatalogs(db, &ourHead, &theirHead, &ancestorHash,
+  rc = mergeRefLoadCatalogs(db, &in.ourHead, &in.theirHead, &in.ancestorHash,
                             &ourCommit, &theirCommit,
                             &ourCatHash, &theirCatHash, &ancCatHash, &zFail);
   if( rc!=SQLITE_OK ) goto merge_fail;
@@ -1006,58 +1123,13 @@ int doltliteMergeRef(
   if( rc!=SQLITE_OK ) goto merge_fail;
   bHaveSaved = 1;
 
-  if( nBases>1 ){
-    DoltliteCommit virtualBase;
-    memset(&virtualBase, 0, sizeof(virtualBase));
-    bRestoreOnFail = 1;
-    rc = mergeRefVirtualBase(db, &ourHead, &theirHead, 0,
-                            &ancestorHash, &vb.pCheck, &zOwnedErr);
-    if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, &ancestorHash, &virtualBase);
-    if( rc==SQLITE_OK ) ancCatHash = virtualBase.catalogHash;
-    doltliteCommitClear(&virtualBase);
-    if( rc!=SQLITE_OK ) goto merge_fail;
-    bRestoreOnFail = 0;
-  }
+  rc = mergeRefRunThreeWayCatalogMerge(db, zBranch, squash, &in,
+      &ourCatHash, &theirCatHash, &ancCatHash, &mergedCatHash,
+      &nMergeConflicts, &isMerging, &postAct, &bRestoreOnFail,
+      &zFail, &zOwnedErr);
+  if( rc!=SQLITE_OK ) goto merge_fail;
 
-  pPrevVb = doltliteSetVirtualBaseMerge(db, &vb);
-  rc = doltliteMergeCatalogs(db, &ancCatHash, &ourCatHash, &theirCatHash,
-                              &mergedCatHash, &nMergeConflicts, &zOwnedErr,
-                              &postAct.aSchema, &postAct.nSchema, 0, 1,
-                              &postAct.azReindex, &postAct.nReindex,
-                              &postAct.azRebuild, &postAct.nRebuild);
-  doltliteSetVirtualBaseMerge(db, pPrevVb);
-  doltliteVirtualBaseCellsFree(vb.pCheck);
-  vb.pCheck = 0;
-  if( rc!=SQLITE_OK && vb.bRefuse ){
-    sqlite3_free(zOwnedErr);
-    zOwnedErr = sqlite3_mprintf(
-        "cannot merge: common ancestors conflict while building virtual merge base");
-    if( !zOwnedErr ) rc = SQLITE_NOMEM;
-  }
-  if( rc!=SQLITE_OK ){
-    if( !zOwnedErr ) zFail = "merge failed";
-    goto merge_fail;
-  }
-  sqlite3_free(zOwnedErr);
-  zOwnedErr = 0;
-
-  if( nMergeConflicts>0 ){
-    ProllyHash conflictsHash;
-    bRestoreOnFail = 1;
-    if( squash ){
-      rc = doltliteSessionHasSchemaConflicts(db, &isMerging);
-      if( rc!=SQLITE_OK ) goto merge_fail;
-    }
-    rc = doltliteGetSessionConflictsCatalog(db, &conflictsHash);
-    if( rc!=SQLITE_OK ) goto merge_fail;
-    rc = doltliteSetSessionMergeState(db, isMerging, &theirHead, &conflictsHash);
-    if( rc==SQLITE_OK ) rc = doltliteSetSessionConflictsSourceCommit(db, &theirHead);
-    /* Spec cache only sharpens dolt_merge_status.source; ignore failure. */
-    (void)doltliteSetSessionMergeSourceSpec(db, zBranch, &theirHead);
-    if( rc!=SQLITE_OK ) goto merge_fail;
-  }
-
-  rc = doltliteRefreshAndConfirmHead(db, cs, &ourHead);
+  rc = doltliteRefreshAndConfirmHead(db, cs, &in.ourHead);
   if( rc==SQLITE_BUSY ){
     bPeerBusy = 1;
     goto merge_fail;
@@ -1067,16 +1139,17 @@ int doltliteMergeRef(
 
   doltliteCommitClear(&ourCommit);
   doltliteCommitClear(&theirCommit);
-  rc = mergeOverlayWorking(db, &mergedCatHash, &ignoredCatHash, &localCatHash,
-                           aLocal, nLocal, 1, &workingCatHash, &zOwnedErr);
+  rc = mergeOverlayWorking(db, &mergedCatHash, &in.ignoredCatHash,
+                           &in.localCatHash, in.aLocal, in.nLocal, 1,
+                           &workingCatHash, &zOwnedErr);
   if( rc!=SQLITE_OK ){
     bRestoreOnFail = 1;
     goto merge_fail;
   }
 
   rc = mergeRefInstallMergedCatalog(db, &ancCatHash, &theirCatHash,
-                                    &mergedCatHash, &ignoredCatHash,
-                                    &workingCatHash, aLocal, nLocal,
+                                    &mergedCatHash, &in.ignoredCatHash,
+                                    &workingCatHash, in.aLocal, in.nLocal,
                                     nMergeConflicts, &postAct, &zOwnedErr);
   if( rc!=SQLITE_OK ){
     bRestoreOnFail = 1;
@@ -1084,7 +1157,7 @@ int doltliteMergeRef(
   }
 
   rc = mergeRefFinishProblems(db, context, &savedState, &ancCatHash,
-      &theirHead, zBranch, isMerging, nMergeConflicts, &bProblemsFinished,
+      &in.theirHead, zBranch, isMerging, nMergeConflicts, &bProblemsFinished,
       &zOwnedErr);
   if( rc!=SQLITE_OK ){
     bRestoreOnFail = 1;
@@ -1092,7 +1165,7 @@ int doltliteMergeRef(
   }
   if( bProblemsFinished ){
     bHaveSaved = 0;
-    doltliteFreeCatalog(aLocal, nLocal);
+    doltliteFreeCatalog(in.aLocal, in.nLocal);
     return SQLITE_ERROR;
   }
 
@@ -1101,22 +1174,21 @@ int doltliteMergeRef(
     bRestoreOnFail = 1;
     goto merge_fail;
   }
-  doltliteFreeCatalog(aLocal, nLocal);
-  aLocal = 0;
-  nLocal = 0;
+  doltliteFreeCatalog(in.aLocal, in.nLocal);
+  in.aLocal = 0;
+  in.nLocal = 0;
   if( noCommit || squash ){
     return mergeRefLeaveUncommitted(
-        db, context, &savedState, &ourHead, &theirHead, &workingCatHash,
-        &cleanWorkingSet, zBranch, !squash);
+        db, context, &savedState, &in.ourHead, &in.theirHead, &workingCatHash,
+        &in.cleanWorkingSet, zBranch, !squash);
   }
   return mergeRefCreateMergeCommit(
-      db, context, &savedState, &ourHead, &theirHead, &mergedCatHash,
-      &workingCatHash, &cleanWorkingSet,
+      db, context, &savedState, &in.ourHead, &in.theirHead, &mergedCatHash,
+      &workingCatHash, &in.cleanWorkingSet,
       zBranch, zMessage, zAuthorName, zAuthorEmail);
 
 merge_fail:
-  doltliteVirtualBaseCellsFree(vb.pCheck);
-  doltliteFreeCatalog(aLocal, nLocal);
+  doltliteFreeCatalog(in.aLocal, in.nLocal);
   mergePostActionsClear(&postAct);
   doltliteCommitClear(&ourCommit);
   doltliteCommitClear(&theirCommit);
