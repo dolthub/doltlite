@@ -6,7 +6,16 @@
 #include "chunk_index.h"
 
 typedef struct ChunkStaging ChunkStaging;
+typedef struct ChunkStagingHT ChunkStagingHT;
 typedef struct ChunkMemSeg ChunkMemSeg;
+
+struct ChunkStagingHT {
+  int *aBucket;
+  int *aNext;
+  int nBuilt;
+  int nNextAlloc;
+  int nSize;
+};
 
 /* Committed bytes of an in-memory store. They never move or change, so cache
 ** entries borrow them; the store holds one reference. */
@@ -31,16 +40,8 @@ struct ChunkStaging {
   i64 iUncommittedBatchStart;
   sqlite3_file *pSpillFile; /* temp spill file for drains on an empty DB */
   i64 nSpillSize;           /* bytes written to pSpillFile */
-  int *aRecentHT;
-  int *aRecentHTNext;
-  int nRecentHTBuilt;
-  int nRecentHTNextAlloc;
-  int nRecentHTSize;
-  int *aPendingHT;
-  int *aPendingHTNext;
-  int nPendingHTBuilt;
-  int nPendingHTNextAlloc;
-  int nPendingHTSize;
+  ChunkStagingHT recentHT;
+  ChunkStagingHT pendingHT;
   u8 *pWriteBuf;
   i64 nWriteBuf;
   i64 nWriteBufAlloc;

@@ -1165,12 +1165,9 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
       int nMerged = 0;
       rc = csMergeIndex(cs, &aMerged, &nMerged);
       if( rc==SQLITE_OK ){
-        csReleaseIndexBuf(cs->index.aIndex, cs->index.aIndexMmapBase,
-                          cs->index.aIndexMmapSize);
+        sqlite3_free(cs->index.aIndex);
         cs->index.aIndex = aMerged;
         cs->index.nIndex = nMerged;
-        cs->index.aIndexMmapBase = 0;
-        cs->index.aIndexMmapSize = 0;
         cs->staging.nRecent = 0;
         csRecentHTClear(cs);
       }
