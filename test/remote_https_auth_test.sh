@@ -1,54 +1,18 @@
 #!/bin/bash
 set -u
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 . "$(dirname "$0")/lib/openssl_test_cert.sh"
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 CC="${CC:-cc}"
-TMP=$(mktemp -d)
-SRV_PID=""
-PRIVATE_PID=""
-PUBLIC_PID=""
-cleanup() {
-  if [ -n "$PUBLIC_PID" ]; then
-    stop_process "$PUBLIC_PID" 2>/dev/null || true
-    wait "$PUBLIC_PID" 2>/dev/null || true
-  fi
-  if [ -n "$PRIVATE_PID" ]; then
-    stop_process "$PRIVATE_PID" 2>/dev/null || true
-    wait "$PRIVATE_PID" 2>/dev/null || true
-    PRIVATE_PID=""
-  fi
-  if [ -n "$SRV_PID" ]; then
-    stop_process "$SRV_PID" 2>/dev/null || true
-    wait "$SRV_PID" 2>/dev/null || true
-    SRV_PID=""
-  fi
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-check() {
-  local a="${2//$'\r'/}" b="${3//$'\r'/}"
-  if [ "$a" = "$b" ]; then echo "  PASS: $1"; pass=$((pass+1));
-  else echo "  FAIL: $1"; echo "    expected: |$a|"; echo "    actual:   |$b|"; fail=$((fail+1)); fi
-}
-check_ne() {
-  local a="${2//$'\r'/}" b="${3//$'\r'/}"
-  if [ "$a" != "$b" ]; then echo "  PASS: $1"; pass=$((pass+1));
-  else echo "  FAIL: $1 (got the not-allowed value |$b|)"; fail=$((fail+1)); fi
-}
 
 if ! command -v openssl >/dev/null 2>&1; then
   tls_unavailable "openssl not available"
 fi
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"; exit 0
-fi
+remotesrv_init "doltlite-https-auth" "${1:-}" "${2:-}"
+SRV_PID=""
+PRIVATE_PID=""
+PUBLIC_PID=""
 
 openssl_test_cert "$TMP/key.pem" "$TMP/cert.pem" "/CN=localhost" \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
@@ -66,6 +30,7 @@ cp "$private_jwk" "$TMP/private_authkeys/"
   --auth-keys "$TMP/private_authkeys" --audience localhost \
   -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/private.log" 2>&1 &
 PRIVATE_PID=$!
+remotesrv_register_pid "$PRIVATE_PID"
 # A loaded runner can take a while to reach the check; wait for the refusal
 # rather than assuming it lands within a fixed delay.
 for _ in $(seq 1 100); do
@@ -73,13 +38,13 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 if kill -0 "$PRIVATE_PID" 2>/dev/null; then
-  stop_process "$PRIVATE_PID" 2>/dev/null || true
-  wait "$PRIVATE_PID" 2>/dev/null || true
+  remotesrv_stop "$PRIVATE_PID"
   echo "FAIL: server accepted a private credential in --auth-keys"
   exit 1
 fi
 private_rc=0
 wait "$PRIVATE_PID" 2>/dev/null || private_rc=$?
+remotesrv_unregister_pid "$PRIVATE_PID"
 PRIVATE_PID=""
 if [ "$private_rc" -eq 0 ] \
    || ! grep -q "must contain only public JWK" "$TMP/private.log"; then
@@ -93,17 +58,9 @@ DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" :memory: \
 }
 DOLTLITE_CREDS_DIR="$TMP/cc_unauth" "$DOLTLITE" "$TMP/throwaway2.db" "SELECT dolt_creds_new();" >/dev/null 2>&1
 
-"$REMOTESRV" --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
-  --auth-keys "$TMP/authkeys" --audience localhost \
-  -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv.log" 2>&1 &
-SRV_PID=$!
-PORT=""
-for _ in $(seq 1 50); do
-  PORT=$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv.log" | head -1)
-  [ -n "$PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PORT" ]; then echo "FAIL: server did not start"; cat "$TMP/srv.log"; exit 1; fi
+remotesrv_start "$TMP/srv.log" SRV_PID PORT -- \
+  --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
+  --auth-keys "$TMP/authkeys" --audience localhost "$TMP/srv"
 URL="https://localhost:$PORT/repo.db"
 echo "server on port $PORT"
 
@@ -148,23 +105,11 @@ result=$(DOLTLITE_CA_FILE="$TMP/other_ca.pem" DOLTLITE_CREDS_DIR="$TMP/cc" \
 check_ne "push with the wrong CA is rejected" "0" "$result"
 
 echo "=== 5. Backward-compat: plaintext server, no auth ==="
-"$REMOTESRV" -p 0 --bind 127.0.0.1 "$TMP/srv2" >"$TMP/srv2.log" 2>&1 &
-SRV2_PID=$!
-PORT2=""
-for _ in $(seq 1 50); do
-  PORT2=$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv2.log" | head -1)
-  [ -n "$PORT2" ] && break
-  sleep 0.1
-done
-if [ -n "$PORT2" ]; then
-  "$DOLTLITE" "$TMP/src.db" "SELECT dolt_remote('add','plainsrv','http://localhost:$PORT2/repo.db');" >/dev/null 2>&1
-  result=$("$DOLTLITE" "$TMP/src.db" "SELECT dolt_push('plainsrv','main');" 2>&1)
-  check "plaintext push to a plaintext server still works" "0" "$result"
-else
-  echo "  SKIP: plaintext server did not start"
-fi
-stop_process "$SRV2_PID" 2>/dev/null || true
-wait "$SRV2_PID" 2>/dev/null || true
+remotesrv_start "$TMP/srv2.log" SRV2_PID PORT2 -- "$TMP/srv2"
+"$DOLTLITE" "$TMP/src.db" "SELECT dolt_remote('add','plainsrv','http://localhost:$PORT2/repo.db');" >/dev/null 2>&1
+result=$("$DOLTLITE" "$TMP/src.db" "SELECT dolt_push('plainsrv','main');" 2>&1)
+check "plaintext push to a plaintext server still works" "0" "$result"
+remotesrv_stop "$SRV2_PID"
 
 echo "=== 6. Multi-chunk clone integrity (batched /get-chunks) ==="
 # Enough rows with blob payloads to span many chunks, so the pull fans out
@@ -326,16 +271,8 @@ check "binding URL normalization preserves host and path identity" "0" "$result"
 DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" :memory: "SELECT dolt_creds_use('$kid');" >/dev/null || exit 1
 
 mkdir -p "$TMP/public_srv" "$TMP/anon" "$TMP/reader"
-"$REMOTESRV" --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
-  -p 0 --bind 127.0.0.1 "$TMP/public_srv" >"$TMP/public.log" 2>&1 &
-PUBLIC_PID=$!
-PUBLIC_PORT=""
-for _ in $(seq 1 50); do
-  PUBLIC_PORT=$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/public.log" | head -1)
-  [ -n "$PUBLIC_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PUBLIC_PORT" ]; then echo "FAIL: public HTTPS server did not start"; exit 1; fi
+remotesrv_start "$TMP/public.log" PUBLIC_PID PUBLIC_PORT -- \
+  --cert "$TMP/cert.pem" --key "$TMP/key.pem" "$TMP/public_srv"
 PUBLIC_URL="https://localhost:$PUBLIC_PORT/public.db"
 "$DOLTLITE" "$TMP/src.db" "SELECT dolt_remote('add','public','$PUBLIC_URL');" >/dev/null || exit 1
 result=$(DOLTLITE_CREDS_DIR="$TMP/anon" "$DOLTLITE" "$TMP/src.db" \
@@ -392,8 +329,4 @@ userinfo_out=$(DOLTLITE_CREDS_DIR="$TMP/cc" \
   "SELECT dolt_clone('https://localhost@127.0.0.1:$PORT/repo.db');" 2>&1)
 check_ne "userinfo @ in HTTPS host is rejected" "0" "$userinfo_out"
 
-echo ""
-echo "======================================="
-echo "Results: $pass passed, $fail failed"
-echo "======================================="
-[ "$fail" -eq 0 ] && exit 0 || exit 1
+remotesrv_finish

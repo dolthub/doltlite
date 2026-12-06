@@ -1,52 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
 . "$(dirname "$0")/lib/openssl_test_cert.sh"
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not available"
-  exit 0
-fi
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-remotesrv-stall.XXXXXX")"
+remotesrv_require_python3
+remotesrv_init "doltlite-remotesrv-stall" "${1:-}" "${2:-}"
 export DOLTLITE_CREDS_DIR="$TMP/creds"
 export DOLTLITE_CREDS_KID=anonymous
 mkdir -p "$DOLTLITE_CREDS_DIR"
 SRV_PID=""
 CLIENT_PID=""
 BLACKHOLE_PID=""
-cleanup() {
-  [ -n "$BLACKHOLE_PID" ] && { stop_process "$BLACKHOLE_PID" 2>/dev/null || true; wait "$BLACKHOLE_PID" 2>/dev/null || true; }
-  [ -n "$CLIENT_PID" ] && { stop_process "$CLIENT_PID" 2>/dev/null || true; wait "$CLIENT_PID" 2>/dev/null || true; }
-  [ -n "$SRV_PID" ] && { stop_process "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; }
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
 
 start_server() {
   local log="$1"
   local timeout_ms="$2"
   shift 2
   mkdir -p "$TMP/srv"
-  "$REMOTESRV" --timeout-ms "$timeout_ms" -p 0 --bind 127.0.0.1 "$@" \
-    "$TMP/srv" >"$log" 2>&1 &
-  SRV_PID=$!
-  PORT=""
-  for _ in $(seq 1 50); do
-    PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$log" | head -1)"
-    [ -n "$PORT" ] && return
-    sleep 0.1
-  done
-  echo "FAIL: server did not start"
-  cat "$log"
-  exit 1
+  remotesrv_start "$log" SRV_PID PORT -- --timeout-ms "$timeout_ms" "$@" "$TMP/srv"
 }
 
 stop_server_with_stalled_clients() {
@@ -71,6 +43,7 @@ for _ in range(24):
 time.sleep(30)
 PY
   CLIENT_PID=$!
+  remotesrv_register_pid "$CLIENT_PID"
   sleep 0.2
   stop_process "$SRV_PID"
   for _ in $(seq 1 30); do
@@ -82,11 +55,11 @@ PY
     exit 1
   fi
   wait "$SRV_PID" 2>/dev/null || true
+  remotesrv_unregister_pid "$SRV_PID"
   SRV_PID=""
-  stop_process "$CLIENT_PID" 2>/dev/null || true
-  wait "$CLIENT_PID" 2>/dev/null || true
+  remotesrv_stop "$CLIENT_PID"
   CLIENT_PID=""
-  echo "  PASS: shutdown interrupts active and queued stalled clients"
+  remotesrv_pass "shutdown interrupts active and queued stalled clients"
 }
 
 check_stalled_bodies() {
@@ -181,7 +154,7 @@ for stalled in stalls:
     stalled.close()
 print("  PASS: four stalled bodies leave clone immediate (%.2fs)" % elapsed)
 PY
-
+  pass=$((pass + 2))
 }
 
 echo "=== remote client progress and stalls ==="
@@ -225,6 +198,7 @@ for progressing in (True, False):
 server.close()
 PY
 BLACKHOLE_PID=$!
+remotesrv_register_pid "$BLACKHOLE_PID"
 
 BLACKHOLE_PORT=""
 for _ in $(seq 1 50); do
@@ -270,8 +244,8 @@ for mode in ("progress", "stall"):
         assert 0.3 < elapsed < 3.0, elapsed
         print("  PASS: HTTP remote client cuts a response that stops progressing")
 PY
-stop_process "$BLACKHOLE_PID" 2>/dev/null || true
-wait "$BLACKHOLE_PID" 2>/dev/null || true
+pass=$((pass + 2))
+remotesrv_stop "$BLACKHOLE_PID"
 BLACKHOLE_PID=""
 
 echo "=== plaintext stalled clients ==="
@@ -355,25 +329,12 @@ expect_dribble_closed(
 healthy_request()
 print("  PASS: dribbling header and body clients are cut by the request deadline")
 PY
+pass=$((pass + 3))
 stop_server_with_stalled_clients "$PORT"
 
 echo "=== slow get-chunks reader does not pin the database ==="
 rm -rf "$TMP/srv"
-mkdir -p "$TMP/srv"
-"$REMOTESRV" --timeout-ms 15000 -p 0 --bind 127.0.0.1 \
-  "$TMP/srv" >"$TMP/slow.log" 2>&1 &
-SRV_PID=$!
-PORT=""
-for _ in $(seq 1 50); do
-  PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/slow.log" | head -1)"
-  [ -n "$PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PORT" ]; then
-  echo "FAIL: slow-read server did not start"
-  cat "$TMP/slow.log"
-  exit 1
-fi
+start_server "$TMP/slow.log" 15000
 
 "$DOLTLITE" "$TMP/seed_repo.db" <<SQL >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -569,9 +530,9 @@ print("  PASS: unread get-chunks does not block other readers "
       "(repo %.2fs/%.2fs, other %.2fs)" % (
           results["repo_a"][2], results["repo_b"][2], results["other"][2]))
 PY
+pass=$((pass + 2))
 
-stop_process "$SRV_PID" 2>/dev/null || true
-wait "$SRV_PID" 2>/dev/null || true
+remotesrv_stop "$SRV_PID"
 SRV_PID=""
 
 echo "=== idle headers do not stall the pool ==="
@@ -629,6 +590,7 @@ for idle in idles:
     idle.close()
 print("  PASS: eight idle partial headers leave clone and GET immediate")
 PY
+pass=$((pass + 1))
 stop_server_with_stalled_clients "$PORT"
 
 echo "=== stalled request bodies do not hold the worker pool ==="
@@ -801,8 +763,8 @@ label = "HTTPS" if cert else "HTTP"
 print("  PASS: four trickling %s response readers cut promptly (probes %.2fs, max bytes %d < %d)" % (
     label, probe_elapsed, max(total_bytes), target))
 PY
-  stop_process "$SRV_PID" 2>/dev/null || true
-  wait "$SRV_PID" 2>/dev/null || true
+  pass=$((pass + 1))
+  remotesrv_stop "$SRV_PID"
   SRV_PID=""
 }
 
@@ -850,6 +812,7 @@ stalled.close()
 print("  PASS: stalled TLS handshake does not block healthy requests")
 print("  PASS: TLS handshake deadline closes stalled clients")
 PY
+pass=$((pass + 2))
 stop_server_with_stalled_clients "$PORT"
 
 
@@ -910,9 +873,8 @@ SQL
       echo "FAIL: cloned value mismatch after HTTPS slow-hook push: $clone_val"
       exit 1
     fi
-    echo "  PASS: HTTPS response succeeds after pre-receive hook exceeds --timeout-ms (1 hook hit)"
-    stop_process "$SRV_PID" 2>/dev/null || true
-    wait "$SRV_PID" 2>/dev/null || true
+    remotesrv_pass "HTTPS response succeeds after pre-receive hook exceeds --timeout-ms (1 hook hit)"
+    remotesrv_stop "$SRV_PID"
     SRV_PID=""
     ;;
 esac
@@ -953,6 +915,7 @@ for t in threads:
     t.join(timeout=1)
 PY
   CLIENT_PID=$!
+  remotesrv_register_pid "$CLIENT_PID"
   sleep 0.15
   stop_process "$SRV_PID"
   for _ in $(seq 1 30); do
@@ -964,9 +927,10 @@ PY
     exit 1
   fi
   wait "$SRV_PID" 2>/dev/null || true
+  remotesrv_unregister_pid "$SRV_PID"
   SRV_PID=""
-  stop_process "$CLIENT_PID" 2>/dev/null || true
-  wait "$CLIENT_PID" 2>/dev/null || true
+  remotesrv_stop "$CLIENT_PID"
   CLIENT_PID=""
 done
-echo "  PASS: rapid connect/disconnect during shutdown completes cleanly"
+remotesrv_pass "rapid connect/disconnect during shutdown completes cleanly"
+remotesrv_finish

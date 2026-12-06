@@ -2,47 +2,13 @@
 # With --auth-keys, a request that has no valid bearer token is rejected
 # from the headers alone. The declared body is not allocated or read.
 set -u
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
+remotesrv_require_python3
+remotesrv_init "doltlite-auth-body" "${1:-}" "${2:-}"
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 CC="${CC:-cc}"
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/doltlite-auth-body.XXXXXX")
 SRV_PID=""
-
-cleanup() {
-  if [ -n "$SRV_PID" ]; then
-    stop_process "$SRV_PID" 2>/dev/null || true
-    wait "$SRV_PID" 2>/dev/null || true
-    SRV_PID=""
-  fi
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-check() {
-  if [ "$2" = "$3" ]; then
-    echo "  PASS: $1"
-    pass=$((pass + 1))
-  else
-    echo "  FAIL: $1"
-    echo "    expected: |$2|"
-    echo "    actual:   |$3|"
-    fail=$((fail + 1))
-  fi
-}
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not available"
-  exit 0
-fi
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
 
 mkdir -p "$TMP/cc" "$TMP/authkeys" "$TMP/srv"
 DOLTLITE_CREDS_DIR="$TMP/cc" "$DOLTLITE" "$TMP/throwaway.db" \
@@ -87,20 +53,8 @@ token=$("$TMP/creds_token" "$TMP/cc" localhost) || {
   exit 1
 }
 
-"$REMOTESRV" --timeout-ms 8000 --auth-keys "$TMP/authkeys" --audience localhost \
-  -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv.log" 2>&1 &
-SRV_PID=$!
-PORT=""
-for _ in $(seq 1 50); do
-  PORT=$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv.log" | head -1)
-  [ -n "$PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PORT" ]; then
-  echo "FAIL: server did not start"
-  cat "$TMP/srv.log"
-  exit 1
-fi
+remotesrv_start "$TMP/srv.log" SRV_PID PORT -- \
+  --timeout-ms 8000 --auth-keys "$TMP/authkeys" --audience localhost "$TMP/srv"
 
 py_rc=0
 py_out=$(python3 - "$PORT" "$token" "$SRV_PID" <<'PY'
@@ -257,8 +211,4 @@ if [ "$py_rc" -ne 0 ] && [ "$fail" -eq 0 ]; then
   check "auth body probe" "0" "$py_rc"
 fi
 
-echo ""
-echo "======================================="
-echo "Results: $pass passed, $fail failed"
-echo "======================================="
-[ "$fail" -eq 0 ]
+remotesrv_finish

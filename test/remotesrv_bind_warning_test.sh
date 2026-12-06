@@ -7,30 +7,10 @@
 # operators who had configured --auth-keys that they were unauthenticated.
 set -uo pipefail
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
 . "$(dirname "$0")/lib/openssl_test_cert.sh"
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-bind-warning.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
-
-pass=0
-fail=0
-check() {
-  local desc="$1" expected="$2" actual="$3"
-  if [ "$expected" = "$actual" ]; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"; echo "    expected: |$expected|"; echo "    actual:   |$actual|"
-    fail=$((fail+1))
-  fi
-}
+remotesrv_init "doltlite-bind-warning" "${1:-}" "${2:-}"
 
 mkdir -p "$TMP/srv" "$TMP/keys" "$TMP/cc"
 
@@ -66,8 +46,7 @@ warnings_for() {
     grep -q 'serving' "$out" 2>/dev/null && break
     sleep 0.1
   done
-  stop_process "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  remotesrv_stop "$pid"
   cat "$err"
 }
 
@@ -162,8 +141,4 @@ expect_cli_fail "--audience without --auth-keys is rejected" --audience localhos
 expect_cli_fail "empty --pre-receive is rejected" --pre-receive "" "$TMP/srv"
 expect_cli_fail "--timeout-ms 0 is rejected" --timeout-ms 0 "$TMP/srv"
 
-echo ""
-echo "======================================="
-echo "Results: $pass passed, $fail failed"
-echo "======================================="
-[ "$fail" -eq 0 ] && exit 0 || exit 1
+remotesrv_finish

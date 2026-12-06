@@ -1,34 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not available"
-  exit 0
-fi
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-http-cl.XXXXXX")"
-SRV_PID=""
-PROXY_PID=""
-cleanup() {
-  if [ -n "$PROXY_PID" ]; then
-    stop_process "$PROXY_PID" 2>/dev/null || true
-    wait "$PROXY_PID" 2>/dev/null || true
-  fi
-  if [ -n "$SRV_PID" ]; then
-    stop_process "$SRV_PID" 2>/dev/null || true
-    wait "$SRV_PID" 2>/dev/null || true
-  fi
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
+remotesrv_require_python3
+remotesrv_init "doltlite-http-cl" "${1:-}" "${2:-}"
 
 if "$REMOTESRV" -p 12x "$TMP/srv" >"$TMP/bad-cli.out" 2>&1 \
  || ! grep -q "invalid port" "$TMP/bad-cli.out"; then
@@ -42,22 +17,10 @@ if "$REMOTESRV" --timeout-ms 999999999999 "$TMP/srv" \
   exit 1
 fi
 echo "remote server checked CLI numbers: PASS"
+pass=$((pass + 1))
 
 mkdir -p "$TMP/srv"
-"$REMOTESRV" -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv.log" 2>&1 &
-SRV_PID=$!
-
-SRV_PORT=""
-for _ in $(seq 1 50); do
-  SRV_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv.log" | head -1)"
-  [ -n "$SRV_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$SRV_PORT" ]; then
-  echo "FAIL: server did not start"
-  cat "$TMP/srv.log"
-  exit 1
-fi
+remotesrv_start "$TMP/srv.log" SRV_PID SRV_PORT -- "$TMP/srv"
 
 cat >"$TMP/proxy.py" <<'PY'
 import os
@@ -256,22 +219,9 @@ with Server(("127.0.0.1", 0), Handler) as srv:
 PY
 
 : >"$TMP/response-mode"
-python3 "$TMP/proxy.py" "$SRV_PORT" "$TMP/commit-content-length-ok" \
-  "$TMP/response-mode" "$TMP/connections" "$TMP/requests" \
-  >"$TMP/proxy.log" 2>"$TMP/proxy.err" &
-PROXY_PID=$!
-
-PROXY_PORT=""
-for _ in $(seq 1 50); do
-  PROXY_PORT="$(head -1 "$TMP/proxy.log" 2>/dev/null || true)"
-  [ -n "$PROXY_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PROXY_PORT" ]; then
-  echo "FAIL: proxy did not start"
-  cat "$TMP/proxy.err" 2>/dev/null || true
-  exit 1
-fi
+remotesrv_start_proxy "$TMP/proxy.log" "$TMP/proxy.err" PROXY_PID PROXY_PORT -- \
+  python3 "$TMP/proxy.py" "$SRV_PORT" "$TMP/commit-content-length-ok" \
+  "$TMP/response-mode" "$TMP/connections" "$TMP/requests"
 
 URL="http://127.0.0.1:$PROXY_PORT/repo.db"
 "$DOLTLITE" "$TMP/src.db" <<SQL >/dev/null
@@ -299,6 +249,7 @@ if "$DOLTLITE" "$TMP/bad-port.db" "SELECT dolt_clone('$bad_url');" \
   exit 1
 fi
 echo "http remote checked URL port: PASS"
+pass=$((pass + 1))
 
 python3 - "$DOLTLITE" "$TMP" <<'PY'
 import socket
@@ -386,6 +337,7 @@ finally:
     srv.close()
 PY
 echo "http remote rejected unsafe URL characters: PASS"
+pass=$((pass + 1))
 
 for mode in invalid duplicate overflow over-cap truncated transfer te-gzip; do
   printf '%s\n' "$mode" >"$TMP/response-mode"
@@ -397,6 +349,7 @@ for mode in invalid duplicate overflow over-cap truncated transfer te-gzip; do
 done
 : >"$TMP/response-mode"
 echo "http remote strict response framing: PASS"
+pass=$((pass + 1))
 
 printf '%s\n' keepalive >"$TMP/response-mode"
 : >"$TMP/connections"
@@ -419,6 +372,7 @@ if [ "$connections" != "2" ] || [ "$requests" -lt 2 ]; then
   exit 1
 fi
 echo "http remote persistent lazy reads: PASS"
+pass=$((pass + 1))
 
 printf '%s\n' stale >"$TMP/response-mode"
 result=$(DOLTLITE_HTTP_TIMEOUT_MS=1000 "$DOLTLITE" \
@@ -433,6 +387,7 @@ if [ "$result" != $'0\n2' ]; then
   exit 1
 fi
 echo "http remote stale read retry: PASS"
+pass=$((pass + 1))
 
 printf '%s\n' budget >"$TMP/response-mode"
 python3 - "$DOLTLITE" "$TMP/deadline" "$URL" <<'PY'
@@ -467,6 +422,7 @@ if elapsed > 1.8:
     sys.exit(1)
 PY
 echo "http remote retry deadline: PASS"
+pass=$((pass + 1))
 
 printf '%s\n' chunked >"$TMP/response-mode"
 : >"$TMP/connections"
@@ -488,6 +444,7 @@ result=$("$DOLTLITE" "$TMP/chunked-clone.db" \
   exit 1
 }
 echo "http remote chunked keep-alive clone/push: PASS"
+pass=$((pass + 1))
 
 printf '%s\n' interim100 >"$TMP/response-mode"
 result=$("$DOLTLITE" "$TMP/interim-clone.db" \
@@ -501,6 +458,7 @@ if [ "$result" != $'0\n4' ]; then
   exit 1
 fi
 echo "http remote 100 Continue keep-alive clone: PASS"
+pass=$((pass + 1))
 
 printf '%s\n' stale >"$TMP/response-mode"
 result=$("$DOLTLITE" "$TMP/interim-clone.db" \
@@ -520,6 +478,7 @@ if [ "$result" != $'0\n5' ]; then
   exit 1
 fi
 echo "http remote stale keep-alive push: PASS"
+pass=$((pass + 1))
 
 printf '%s\n' 304-cl >"$TMP/response-mode"
 python3 - "$DOLTLITE" "$TMP/not-modified.db" "$URL" <<'PY'
@@ -549,5 +508,8 @@ if elapsed > 1.5:
     sys.exit(1)
 PY
 echo "http remote 304 Not Modified with Content-Length: PASS"
+pass=$((pass + 1))
 
 echo "http remote empty POST Content-Length: PASS"
+pass=$((pass + 1))
+remotesrv_finish
