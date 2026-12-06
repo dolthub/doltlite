@@ -130,6 +130,7 @@ doltlite_remote_ops.c:2000
 doltlite_remote_sync_sql.c:1800
 doltlite_creds_sql.c:600
 doltlite_vtab_util.c:1500
+doltlite_backup.c:900
 "
 
 for entry in $GUARDED; do
@@ -166,6 +167,7 @@ doltlite_core.c:2000
 doltlite_status.c:2200
 doltlite_internal.h:1400
 doltlite_vtab_util.h:250
+pager_shim.c:1050
 "
 
 for entry in $CAPPED; do

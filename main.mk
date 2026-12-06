@@ -794,6 +794,7 @@ SRC += \
   $(TOP)/src/prolly_btree_int.h \
   $(TOP)/src/pager_shim.c \
   $(TOP)/src/pager_shim.h \
+  $(TOP)/src/doltlite_backup.c \
   $(TOP)/src/sortkey.c \
   $(TOP)/src/sortkey.h
 
@@ -1566,6 +1567,9 @@ doltlite_chunk_source.o:	$(TOP)/src/doltlite_chunk_source.c $(TOP)/src/prolly_bt
 
 pager_shim.o:	$(TOP)/src/pager_shim.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/pager_shim.c
+
+doltlite_backup.o:	$(TOP)/src/doltlite_backup.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_backup.c
 
 btree_orig.o:	$(TOP)/src/btree_orig.c $(TOP)/src/btree_orig_prefix.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/btree_orig.c

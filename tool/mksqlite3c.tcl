@@ -1012,7 +1012,7 @@ proc emit_doltlite_engine_block {} {
     prolly_btree_mutation.c prolly_btree_row.c prolly_btree_orig.c prolly_btree_state.c
     prolly_btree_session.c
     prolly_btree_txn.c prolly_btree_savepoint.c prolly_btree_txn_coord.c
-    pager_shim.c sortkey.c doltlite_chunk_source.c
+    pager_shim.c doltlite_backup.c sortkey.c doltlite_chunk_source.c
     doltlite_creds.c doltlite_tls.c
     doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
     doltlite_reset.c doltlite_merge_cmd.c doltlite_merge_working.c doltlite_cherry_pick.c

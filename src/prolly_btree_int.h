@@ -899,11 +899,6 @@ static SQLITE_INLINE int prollyMutateTableRoot(
   return rc;
 }
 int prollyInvokeBusyHandler(void*);
-void doltliteBtreeBackupStart(Btree*);
-void doltliteBtreeBackupFinish(Btree*);
-void doltliteInvalidateBtreeWorkingState(Btree*);
-int doltliteBtreePrepareBackupBranch(Btree*, ChunkStore*, char**, ProllyHash*);
-void doltliteBtreeInstallBackupBranch(Btree*, char*);
 int doltliteRegister(sqlite3*);
 
 
