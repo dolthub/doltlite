@@ -116,18 +116,18 @@ prolly_btree_session.c:1150
 doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
 doltlite_merge_working.c:1000
-doltlite_merge_constraints_unique.c:1250
+doltlite_merge_constraints_unique.c:1150
 doltlite_merge_constraints_check.c:400
 doltlite_merge_constraints_fk.c:950
 doltlite_merge_ddl_parse.c:900
 doltlite_merge_ddl_compose.c:1350
 doltlite_patch_schema.c:1150
-doltlite_remotesrv_http.c:1800
+doltlite_remotesrv_http.c:1750
 doltlite_rebase_plan.c:1050
 doltlite_rebase_replay.c:1350
 doltlite_conflicts_resolve.c:1500
 doltlite_remote_ops.c:2000
-doltlite_remote_sync_sql.c:1800
+doltlite_remote_sync_sql.c:1750
 doltlite_creds_sql.c:600
 doltlite_vtab_util.c:1500
 doltlite_backup.c:900
@@ -148,26 +148,30 @@ for entry in $GUARDED; do
   mv "$WORK/.orig" "$WORK/$file"
 done
 
-# CAPPED is "<file>:<cap>" for per-file grandfather, mid-size, header, and default ceilings.
+# CAPPED is "<file>:<cap>" for per-file mid-size, header, shim, and default ceilings.
 CAPPED="
 prolly_btree.c:1750
 prolly_btree_mutation.c:1650
 prolly_btree_state.c:1400
 prolly_btree_cursor.c:1250
 prolly_btree_txn.c:1250
-prolly_mutate.c:1900
+prolly_mutate.c:1800
 chunk_store.c:1600
 chunk_wal.c:1650
+chunk_staging.c:550
 doltlite_merge_cmd.c:1400
 doltlite_cmd.c:1850
+doltlite_http_remote.c:1950
+doltlite_diff_stat.c:1750
 doltlite_rebase.c:1850
 doltlite_conflicts.c:1400
 doltlite_patch.c:1700
 doltlite_core.c:2000
-doltlite_status.c:2200
+doltlite_status.c:2100
 doltlite_internal.h:1400
 doltlite_vtab_util.h:250
 pager_shim.c:1050
+sortkey.c:1750
 "
 
 for entry in $CAPPED; do
@@ -183,9 +187,9 @@ done
 
 # Synthetic new files must be caught by the default catch-all ceilings.
 SYNTHETIC="
-doltlite_synthetic_cap_test.c:2200
+doltlite_synthetic_cap_test.c:2100
 prolly_btree_synthetic_cap_test.c:1800
-prolly_synthetic_cap_test.c:1900
+prolly_synthetic_cap_test.c:1800
 chunk_synthetic_cap_test.c:1800
 "
 
