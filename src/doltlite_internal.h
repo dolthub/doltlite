@@ -313,7 +313,21 @@ static SQLITE_INLINE struct TableEntry *doltliteFindTableByNameNoCase(
   return 0;
 }
 
+static SQLITE_INLINE Pgno doltliteNextTableNumber(
+  const struct TableEntry *a, int n
+){
+  Pgno iNext = 2;
+  int i;
+  for(i=0; i<n; i++){
+    if( a[i].iTable>=iNext ) iNext = a[i].iTable + 1;
+  }
+  return iNext;
+}
+
 void doltliteCatalogRemoveAt(struct TableEntry *a, int *pn, int idx);
+void doltliteCatalogRemoveByNameNoCase(
+  struct TableEntry *a, int *pn, const char *zName
+);
 int doltliteCatalogReplaceEntry(
   struct TableEntry *pDst, const struct TableEntry *pSrc
 );
@@ -460,6 +474,7 @@ int doltliteGcCompactDbWithPhase(sqlite3 *db, int iDb, const char **pzPhase);
 int doltliteGcVacuumInto(sqlite3 *db, int iDb, const char *zOut,
                          const char **pzPhase);
 int doltliteFlushCatalogToHash(sqlite3 *db, ProllyHash *pHash);
+int doltliteLoadEffectiveStagedHash(sqlite3 *db, ProllyHash *pOut);
 int doltliteCreateSeedCommit(sqlite3 *db, ChunkStore *cs, ProllyHash *pHash);
 int doltliteCreateAndStoreCommit(
   sqlite3 *db,
