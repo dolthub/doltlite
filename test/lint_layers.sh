@@ -78,6 +78,9 @@ require_file "doltlite_remote_ops.c"            "doltlite remote ops must stay s
 require_file "doltlite_remote_int.h"            "doltlite remote private header"
 require_file "doltlite_conflicts_resolve.c"     "dolt_conflicts_resolve must stay split"
 require_file "doltlite_conflicts_int.h"         "dolt_conflicts private header"
+require_file "doltlite_remote_sync_sql.c"       "doltlite remote sync SQL (push/fetch/pull) must stay split"
+require_file "doltlite_creds_sql.c"             "doltlite creds SQL must stay split"
+require_file "doltlite_remote_sql_int.h"        "doltlite remote SQL private header"
 
 # Line-count ceilings for Prolly modules (private headers excluded).
 # Large pre-existing btree modules have explicit grandfather caps; new or
@@ -127,7 +130,6 @@ for f in "$SRCDIR"/doltlite*.c; do
   base=$(basename "$f")
   case "$base" in
     # Legacy >2200 grandfather ceilings
-    doltlite_remote_sql.c)                check_line_cap "$f" 3550 "$base" ;;
     doltlite_merge_cmd.c)                 check_line_cap "$f" 2350 "doltlite merge cmd" ;;
 
     # Mid-size modules locked near post-dedup size
@@ -161,9 +163,12 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_rebase_plan.c)               check_line_cap "$f" 1050 "$base" ;;
     doltlite_conflicts_resolve.c)         check_line_cap "$f" 1500 "$base" ;;
     doltlite_conflicts.c)                 check_line_cap "$f" 1400 "$base" ;;
+    doltlite_remote_sync_sql.c)           check_line_cap "$f" 1800 "$base" ;;
     doltlite_checkout.c)                  check_line_cap "$f" 1750 "$base" ;;
     doltlite_patch.c)                     check_line_cap "$f" 1700 "$base" ;;
+    doltlite_remote_sql.c)                check_line_cap "$f" 1450 "$base" ;;
     doltlite_patch_schema.c)              check_line_cap "$f" 1150 "$base" ;;
+    doltlite_creds_sql.c)                 check_line_cap "$f" 600  "$base" ;;
     doltlite_branches.c)                  check_line_cap "$f" 600  "$base" ;;
     doltlite_remote.c)                    check_line_cap "$f" 1600 "$base" ;;
     doltlite_remote_ops.c)                check_line_cap "$f" 2000 "$base" ;;

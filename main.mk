@@ -1780,8 +1780,14 @@ doltlite_remote.o:	$(TOP)/src/doltlite_remote.c $(TOP)/src/doltlite_remote_int.h
 doltlite_remote_ops.o:	$(TOP)/src/doltlite_remote_ops.c $(TOP)/src/doltlite_remote_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_ops.c
 
-doltlite_remote_sql.o:	$(TOP)/src/doltlite_remote_sql.c $(DEPS_OBJ_COMMON)
+doltlite_remote_sql.o:	$(TOP)/src/doltlite_remote_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_sql.c
+
+doltlite_remote_sync_sql.o:	$(TOP)/src/doltlite_remote_sync_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_sync_sql.c
+
+doltlite_creds_sql.o:	$(TOP)/src/doltlite_creds_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_creds_sql.c
 
 doltlite_http_remote.o:	$(TOP)/src/doltlite_http_remote.c \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
