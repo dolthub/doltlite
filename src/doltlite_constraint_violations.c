@@ -3,6 +3,7 @@
 
 #include "doltlite_vtab_util.h"
 #include "doltlite_internal.h"
+#include "doltlite_test_hooks.h"
 #include "doltlite_framed.h"
 #include "doltlite_constraint_violations.h"
 #include "vdbeInt.h"

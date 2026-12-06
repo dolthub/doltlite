@@ -786,6 +786,7 @@ SRC += \
   $(TOP)/src/prolly_btree_orig.c \
   $(TOP)/src/prolly_btree_state.c \
   $(TOP)/src/prolly_btree_txn.c \
+  $(TOP)/src/prolly_btree_bridge.h \
   $(TOP)/src/prolly_btree_int.h \
   $(TOP)/src/pager_shim.c \
   $(TOP)/src/pager_shim.h \
@@ -1322,7 +1323,8 @@ sqlite3ext.h: .target_source
 #     opcodes.o
 #
 DEPS_OBJ_COMMON = $(MAKE_SANITY_CHECK) $(HDR) \
-  $(TOP)/src/doltlite_internal.h $(TOP)/src/prolly_btree_int.h
+  $(TOP)/src/doltlite_internal.h $(TOP)/src/prolly_btree_bridge.h \
+  $(TOP)/src/prolly_btree_int.h
 parse.o:	parse.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c parse.c
 
@@ -1573,7 +1575,7 @@ sortkey.o:	$(TOP)/src/sortkey.c $(TOP)/src/sortkey.h $(DEPS_OBJ_COMMON)
 doltlite.o:	$(TOP)/src/doltlite.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite.c
 
-doltlite_core.o:	$(TOP)/src/doltlite_core.c $(DEPS_OBJ_COMMON)
+doltlite_core.o:	$(TOP)/src/doltlite_core.c $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_core.c
 
 doltlite_cmd.o:	$(TOP)/src/doltlite_cmd.c $(DEPS_OBJ_COMMON)
@@ -1591,7 +1593,7 @@ doltlite_commit_cmd.o:	$(TOP)/src/doltlite_commit_cmd.c $(DEPS_OBJ_COMMON)
 doltlite_reset.o:	$(TOP)/src/doltlite_reset.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_reset.c
 
-doltlite_merge_cmd.o:	$(TOP)/src/doltlite_merge_cmd.c $(DEPS_OBJ_COMMON)
+doltlite_merge_cmd.o:	$(TOP)/src/doltlite_merge_cmd.c $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_cmd.c
 
 doltlite_cherry_pick.o:	$(TOP)/src/doltlite_cherry_pick.c $(DEPS_OBJ_COMMON)
@@ -1688,13 +1690,13 @@ doltlite_schema_diff.o:	$(TOP)/src/doltlite_schema_diff.c $(DEPS_OBJ_COMMON)
 doltlite_merge_status.o:	$(TOP)/src/doltlite_merge_status.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_status.c
 
-doltlite_dump.o: $(TOP)/src/doltlite_dump.c $(DEPS_OBJ_COMMON)
+doltlite_dump.o: $(TOP)/src/doltlite_dump.c $(TOP)/src/doltlite_export_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_dump.c
 
-doltlite_patch_schema.o:	$(TOP)/src/doltlite_patch_schema.c $(TOP)/src/doltlite_patch_int.h $(DEPS_OBJ_COMMON)
+doltlite_patch_schema.o:	$(TOP)/src/doltlite_patch_schema.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_patch_schema.c
 
-doltlite_patch.o:	$(TOP)/src/doltlite_patch.c $(TOP)/src/doltlite_patch_int.h $(DEPS_OBJ_COMMON)
+doltlite_patch.o:	$(TOP)/src/doltlite_patch.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_patch.c
 
 doltlite_schemas.o:	$(TOP)/src/doltlite_schemas.c $(DEPS_OBJ_COMMON)
@@ -1727,7 +1729,7 @@ doltlite_tests.o:	$(TOP)/src/doltlite_tests.c $(DEPS_OBJ_COMMON)
 doltlite_hashof.o:	$(TOP)/src/doltlite_hashof.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_hashof.c
 
-doltlite_constraint_violations.o:	$(TOP)/src/doltlite_constraint_violations.c $(DEPS_OBJ_COMMON)
+doltlite_constraint_violations.o:	$(TOP)/src/doltlite_constraint_violations.c $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_constraint_violations.c
 
 doltlite_verify_constraints.o:	$(TOP)/src/doltlite_verify_constraints.c $(DEPS_OBJ_COMMON)

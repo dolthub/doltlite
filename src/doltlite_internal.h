@@ -9,14 +9,12 @@
 #include "doltlite_name_index.h"
 #include "chunk_store.h"
 #include "doltlite_catalog_types.h"
+#include "prolly_btree_bridge.h"
 #include <time.h>
 #include <limits.h>
 #include <string.h>
 
-typedef struct BtShared BtShared;
 typedef struct ProllyCache ProllyCache;
-u64 doltliteBtreeSqlRowidScanCountForTest(Btree*);
-i64 doltliteBtreeSqlRowidCacheBytesForTest(Btree*);
 typedef struct ProllyMutMap ProllyMutMap;
 typedef struct DoltliteTxnState DoltliteTxnState;
 typedef struct DoltlitePkRange DoltlitePkRange;
@@ -77,11 +75,6 @@ int doltliteResolveRefRange(
 /* Commands must not run from persistent schema objects. */
 #define DOLTLITE_COMMAND_FUNC_FLAGS (SQLITE_UTF8 | SQLITE_DIRECTONLY)
 
-void doltliteVcCommandInstalled(sqlite3*);
-int doltliteBtreeBeginCommandTxn(Btree*, int bWait);
-int doltliteBtreeBeginJoinedCommand(Btree*);
-int doltliteBtreePrepareJoinedCatalog(Btree*, const ProllyHash*, void**);
-void doltliteBtreeFinishJoinedCommand(Btree*, const ProllyHash*, void*);
 int doltliteDeferJoinedCommandSeal(sqlite3*);
 int doltliteDeferJoinedCommandSealOnError(sqlite3*);
 int doltlitePrepareJoinedCommit(sqlite3*);
@@ -93,14 +86,6 @@ int doltliteDeferJoinedSavepointRelease(sqlite3*);
 void *doltliteSaveRollbackBaseline(sqlite3*);
 void doltliteRestoreRollbackBaseline(sqlite3*, void*);
 int doltliteLockAndRefreshBusy(sqlite3*, ChunkStore*);
-void doltliteBtreeEndJoinedCommand(Btree*);
-int doltliteStageStoreSiblings(Btree*, void**);
-int doltliteBtreeBranchSnapshot(Btree*, ProllyHash*, ProllyHash*, ProllyHash*);
-void doltliteBtreeBranchCommitted(Btree*, const ProllyHash*);
-int doltliteBtreeTxnWrote(Btree*);
-void doltliteEndBranchCommits(sqlite3*, int bPublished);
-void doltliteFinishStoreSiblings(Btree*, void*, int bPublished);
-int doltliteBtreeEndCommandTxn(Btree*, int bFailed, int bPublished);
 typedef struct DoltliteCmdScope DoltliteCmdScope;
 struct DoltliteCmdScope {
   u8 bScope;
@@ -110,7 +95,6 @@ struct DoltliteCmdScope {
 };
 int doltliteCommandScopeEnter(sqlite3_context*, DoltliteCmdScope*);
 void doltliteCommandScopeLeave(sqlite3_context*, DoltliteCmdScope*);
-void doltliteCommandKeepEffects(sqlite3*);
 int doltliteCreateCommandFunc(
   sqlite3 *db,
   const char *zName,
@@ -126,20 +110,13 @@ int doltliteCreateShieldedFunc(
 );
 /* Registers pInner behind a shield: every method runs with the user's
 ** authorizer detached, because each one issues internal SQL. */
-struct DoltliteNonlocal **doltliteNonlocalSlot(sqlite3 *db);
 int doltliteNonlocalRegister(sqlite3 *db);
 int doltliteNonlocalMatches(sqlite3 *db, const char *zName);
-int doltliteBtreeTableLiveRoot(Btree *p, Pgno iTable, ProllyHash *pRoot,
-                               u8 *pFlags);
 int doltliteNonlocalCatalogClaims(sqlite3*, const ProllyHash*, const char*,
                                   int*);
 int doltliteNonlocalFkParent(sqlite3 *db, const char *zTo,
                              const char **pzSchema, const char **pzTable);
 int doltliteTablePatternMatch(const char *zPat, const char *zStr);
-const char *doltliteBtreeBranchName(Btree *p);
-void doltliteStoreBranchMoved(sqlite3 *db, const char *zBranch);
-int doltliteBtreeTableStamp(Btree *p, Pgno iTable, ProllyHash *pRoot,
-                            int *pbPending);
 int doltliteCreateShieldedModule(
   sqlite3 *db,
   const char *zName,
@@ -419,10 +396,6 @@ struct DoltliteSimpleVtab {
   int szCursor;
 };
 
-int doltliteVtabConnectSchema(
-  sqlite3 *db, void *pAux, int argc, const char *const *argv,
-  sqlite3_vtab **ppVtab, char **pzErr
-);
 int doltliteVtabConnectSpec(
   sqlite3 *db, void *pAux, int argc, const char *const *argv,
   sqlite3_vtab **ppVtab, char **pzErr
@@ -440,15 +413,6 @@ int doltliteRowCursorNext(sqlite3_vtab_cursor *pCur);
 int doltliteRowCursorEof(sqlite3_vtab_cursor *pCur);
 int doltliteRowCursorRowid0(sqlite3_vtab_cursor *pCur, sqlite3_int64 *pRowid);
 int doltliteRowCursorRowid1(sqlite3_vtab_cursor *pCur, sqlite3_int64 *pRowid);
-
-/* Branch catalog: working-set catalog wins if recorded against this commit. */
-int doltliteResolveBranchEffectiveCatalog(
-  ChunkStore *cs,
-  const char *zBranch,
-  const ProllyHash *pBranchCommit,
-  const ProllyHash *pCommittedCatHash,
-  ProllyHash *pCatHash
-);
 
 /* The name doltliteAppendDisambiguatedColumnList gives column iName: the
 ** prefixed name, suffixed with _1, _2, ... while it collides with another
@@ -491,80 +455,10 @@ static SQLITE_INLINE int doltliteDupBytes(const u8 *pIn, int nIn, u8 **ppOut){
   return SQLITE_OK;
 }
 
-int doltliteLoadCatalogFromStore(ChunkStore *cs, const ProllyHash *catHash,
-                                 struct TableEntry **ppTables, int *pnTables,
-                                 Pgno *piNextTable);
-int doltliteLoadCatalog(sqlite3 *db, const ProllyHash *catHash,
-                        struct TableEntry **ppTables, int *pnTables,
-                        Pgno *piNextTable);
-void doltliteFreeCatalog(struct TableEntry *a, int n);
-int doltliteMaterializeEmptyCatalog(sqlite3 *db, ProllyHash *pCatHash);
-
-int doltliteLoadTableRootByName(
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  const char *zTableName,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
-);
-
-int doltliteLoadTableRootByNameExact(
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  const char *zTableName,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
-);
-
-int doltliteLoadTableRootById(
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  Pgno iTable,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
-);
-
-ChunkStore *doltliteGetChunkStore(sqlite3 *db);
-ChunkStore *doltliteBtreeChunkStore(Btree *p);
-ProllyCache *doltliteBtreeCache(Btree *p);
 int doltliteGcCompactStore(sqlite3 *db, ChunkStore *cs);
 int doltliteGcCompactDbWithPhase(sqlite3 *db, int iDb, const char **pzPhase);
 int doltliteGcVacuumInto(sqlite3 *db, int iDb, const char *zOut,
                          const char **pzPhase);
-BtShared *doltliteGetBtShared(sqlite3 *db);
-int doltliteIsStockSqliteDb(sqlite3 *db);
-ProllyCache *doltliteGetCache(sqlite3 *db);
-int doltliteSerializeCatalogEntries(sqlite3 *db, struct TableEntry *aTables,
-                                    int nTables, u8 **ppOut, int *pnOut);
-int doltliteSerializeCatalogEntriesFromCatalog(sqlite3*, struct TableEntry*, int,
-    const ProllyHash*, u8**, int*);
-int doltliteSerializeCatalogEntriesWithFallbackSchema(
-    sqlite3 *db, struct TableEntry *aTables, int nTables,
-    SchemaEntry *aFallbackSchema, int nFallbackSchema,
-    const ProllyHash *pMetaCatalog,
-    u8 **ppOut, int *pnOut);
-int doltliteSerializeCatalogEntriesForeignDomain(
-    sqlite3 *db, struct TableEntry *aTables, int nTables,
-    SchemaEntry *aFallbackSchema, int nFallbackSchema,
-    u8 **ppOut, int *pnOut);
-int doltliteSerializeCatalogEntriesKeepVirtual(
-    sqlite3 *db, struct TableEntry *aTables, int nTables,
-    SchemaEntry *aFallbackSchema, int nFallbackSchema,
-    u8 **ppOut, int *pnOut);
-int doltliteBtreeGetHeadCatalogHash(Btree *p, ProllyHash *pCatHash);
-int doltliteGetHeadCatalogHash(sqlite3 *db, ProllyHash *pCatHash);
-int doltliteFlushAndSerializeCatalog(sqlite3 *db, u8 **ppOut, int *pnOut);
-int doltliteDeserializeCatalogForTest(sqlite3 *db, const u8 *data, int nData);
-int doltliteDeserializeConflictsForTest(const u8 *data, int nData);
-int doltliteDeserializeConstraintViolationsForTest(
-  const u8 *data, int nData
-);
-int doltliteRecordHasNocaseNulForTest(
-  const u8 *pRec, int nRec, int nKeyCol, const char *const *azColl, int *pHas
-);
 int doltliteFlushCatalogToHash(sqlite3 *db, ProllyHash *pHash);
 int doltliteCreateSeedCommit(sqlite3 *db, ChunkStore *cs, ProllyHash *pHash);
 int doltliteCreateAndStoreCommit(
@@ -792,7 +686,6 @@ int doltliteDetectConstraintViolationsFiltered(
   char **pzErr
 );
 int doltliteVerifyConstraintsRegister(sqlite3 *db);
-void doltliteTestPause(const char *zEnv);
 int doltliteRefreshAndConfirmHead(
   sqlite3 *db, ChunkStore *cs, const ProllyHash *pExpectedHead
 );
@@ -947,15 +840,12 @@ int doltliteAncestorRegister(sqlite3 *db);
 int doltliteSchemaDiffRegister(sqlite3 *db);
 int doltlitePatchRegister(sqlite3 *db);
 int doltliteDumpRegister(sqlite3 *db);
-int doltliteCatalogReadMeta(sqlite3*, const ProllyHash*, u32*, u32*);
 int doltliteRemoteSqlRegister(sqlite3 *db);
 int doltliteHashofRegister(sqlite3 *db);
 int doltliteEngineStatsRegister(sqlite3 *db);
 int doltliteDocsRegister(sqlite3 *db);
 int doltliteTestsRegister(sqlite3 *db);
 int doltliteMaybeSeedRepo(sqlite3 *db);
-int doltliteSeedStoreIfNeeded(sqlite3*, ChunkStore*, const char*,
-                              ProllyHash*, int*);
 
 int doltliteRegisterConflictTables(sqlite3 *db);
 int doltliteRegisterWorkspaceTables(sqlite3 *db);
@@ -1001,9 +891,6 @@ int doltliteDetectRowConstraintViolationsBatch(
   char **pzErr
 );
 
-int doltliteGetWorkingTableState(sqlite3 *db, const char *zTable,
-                                 ProllyHash *pRoot, u8 *pFlags,
-                                 ProllyHash *pSchemaHash);
 int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty);
 int doltliteBranchRefIsDirty(sqlite3 *db, ChunkStore *cs, const BranchRef *br,
                              int *pDirty);
@@ -1031,43 +918,29 @@ int doltliteLoadHeadAndParentedCommit(
   DoltliteCommit *pParentCommit,
   DoltliteCommit *pOurCommit
 );
+typedef struct DoltliteApplyMergeOpts DoltliteApplyMergeOpts;
+struct DoltliteApplyMergeOpts {
+  sqlite3_context *context;
+  const ProllyHash *ancCatHash;
+  const ProllyHash *ourCatHash;
+  const ProllyHash *theirCatHash;
+  const ProllyHash *ourHead;
+  const ProllyHash *pCommitOurCatHash;
+  const char *zMessage;
+  const char *zAuthorName;
+  const char *zAuthorEmail;
+  const ProllyHash *pTheirCommit;
+  int bPreferOurMaster;
+  int bRejectUnchanged;
+  int noSeal;
+  int *pnConflicts;
+  int *pnViolations;
+  char **pzApplyErr;
+  char *hexBuf;
+};
 int applyMergedCatalogAndCommit(
   sqlite3 *db,
-  sqlite3_context *context,
-  const ProllyHash *ancCatHash,
-  const ProllyHash *ourCatHash,
-  const ProllyHash *theirCatHash,
-  const ProllyHash *ourHead,
-  const ProllyHash *pCommitOurCatHash,
-  const char *zMessage,
-  const char *zAuthorName,
-  const char *zAuthorEmail,
-  int bPreferOurMaster,
-  int bRejectUnchanged,
-  const ProllyHash *pTheirCommit,
-  int *pnConflicts,
-  int *pnViolations,
-  char **pzApplyErr,
-  char *hexBuf
-);
-int applyMergedCatalogAndCommitNoSeal(
-  sqlite3 *db,
-  sqlite3_context *context,
-  const ProllyHash *ancCatHash,
-  const ProllyHash *ourCatHash,
-  const ProllyHash *theirCatHash,
-  const ProllyHash *ourHead,
-  const ProllyHash *pCommitOurCatHash,
-  const char *zMessage,
-  const char *zAuthorName,
-  const char *zAuthorEmail,
-  int bPreferOurMaster,
-  int bRejectUnchanged,
-  const ProllyHash *pTheirCommit,
-  int *pnConflicts,
-  int *pnViolations,
-  char **pzApplyErr,
-  char *hexBuf
+  const DoltliteApplyMergeOpts *pOpts
 );
 
 int doltliteCommitCatalogHash(sqlite3 *db, const ProllyHash *pCommit,
@@ -1086,14 +959,7 @@ int doltliteForEachUserTableInCatalog(sqlite3 *db, const char *zPrefix,
                                     const sqlite3_module *pModule,
                                     const ProllyHash *pCatalog);
 
-int doltliteResolveTableName(sqlite3 *db, const char *zTable, Pgno *piTable);
-char *doltliteResolveTableNumber(sqlite3 *db, Pgno iTable);
-int doltliteCanonicalRowValue(Table *pTab, int bIntKey,
-                              u8 **ppRec, int *pnRec);
 typedef struct DoltliteRawRow DoltliteRawRow;
-int doltliteApplyRawRowMutations(sqlite3 *db, const char *zTable,
-                                 const DoltliteRawRow *aRow, int nRow,
-                                 int checkUnique, Index **ppUniqueViolation);
 
 typedef struct DoltliteConflictRow DoltliteConflictRow;
 struct DoltliteConflictRow {
@@ -1145,158 +1011,18 @@ int doltliteSchemasRowDiff(
   int *pOldCount, int *pNewCount,
   int *pAdded, int *pDeleted, int *pModified
 );
-int doltliteIndexAccumRowDelta(
-  sqlite3 *db,
-  Index *pIdx,
-  ProllyMutMap *pMap,
-  int iPKey, i64 intKey,
-  const u8 *pOldVal, int nOldVal,
-  const u8 *pNewVal, int nNewVal
-);
-int doltliteIndexFlushDelta(
-  sqlite3 *db,
-  ChunkStore *cs,
-  ProllyCache *cache,
-  ProllyHash *pIdxRoot,
-  u8 idxFlags,
-  Index *pIdx,
-  ProllyMutMap *pMap,
-  int checkUnique
-);
-int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db);
-int doltliteMaterializeDefaultColumn(sqlite3*, const char*, const char*,
-                                       const char*);
-int doltliteSwitchCatalog(sqlite3 *db, const ProllyHash *catHash);
-int doltliteHardReset(sqlite3 *db, const ProllyHash *catHash);
-int doltliteApplyHardReset(sqlite3 *db, const ProllyHash *catHash);
-int doltliteVacuumResetCurrentBranch(sqlite3 *db, int iDb, char **pzErrMsg);
-int doltliteReadBranchCommitState(sqlite3*, const char*, DoltliteBranchCommitState*);
-int doltliteWriteBranchCommitState(sqlite3*, const char*,
-    const DoltliteBranchCommitState*, const ProllyHash*);
 int doltliteComposeStageAll(sqlite3*, sqlite3_context*, const ProllyHash*,
     const ProllyHash*, const ProllyHash*, int, ProllyHash*);
-int doltliteUpdateBranchWorkingState(sqlite3 *db, const char *zBranch,
-                                     const ProllyHash *pCatHash,
-                                     const ProllyHash *pCommitHash);
-int doltliteWriteBranchCleanWorkingState(sqlite3 *db, const char *zBranch,
-                                         const ProllyHash *pCatHash,
-                                         const ProllyHash *pCommitHash);
-int doltliteConfirmBranchWorkingCatalog(sqlite3 *db, const char *zBranch,
-                                         const ProllyHash *pCatHash,
-                                         const ProllyHash *pCommitHash);
 
-const char *doltliteGetSessionBranch(sqlite3 *db);
-int doltliteIsDetached(sqlite3 *db);
-void doltliteSetSessionDetached(sqlite3 *db, int isDetached);
-int doltlitePrepareSessionBranch(sqlite3 *db, const char *zBranch,
-                                 char **pzPrepared);
-void doltliteInstallPreparedSessionBranch(sqlite3 *db, char *zPrepared);
-int doltliteSetSessionBranch(sqlite3 *db, const char *zBranch);
-void doltliteBtreeGetHead(Btree *p, ProllyHash *pHead);
-void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead);
-void doltliteSetSessionHead(sqlite3 *db, const ProllyHash *pHead);
-void doltliteInvalidateSessionWorkingState(sqlite3 *db);
-void doltliteInvalidateStoreWorkingState(sqlite3 *db, ChunkStore *cs);
-int doltliteReloadSessionWorkingState(sqlite3 *db);
-int doltliteRefreshAutocommitWorkingState(sqlite3 *db);
-int doltliteBeginReadSnapshot(sqlite3 *db);
-void doltliteEndReadSnapshot(sqlite3 *db);
 int doltliteSyncSessionToBranchTip(sqlite3 *db);
 void doltliteNoteSessionMissedDiskTip(sqlite3 *db);
-void doltliteGetSessionStaged(sqlite3 *db, ProllyHash *pStaged);
-int doltliteSetSessionStaged(sqlite3 *db, const ProllyHash *pStaged);
-void doltliteGetSessionMergeState(sqlite3 *db, u8 *pIsMerging,
-                                  ProllyHash *pMergeCommit,
-                                  ProllyHash *pConflictsCatalog);
-int doltliteSetSessionMergeState(sqlite3 *db, u8 isMerging,
-                                 const ProllyHash *pMergeCommit,
-                                 const ProllyHash *pConflictsCatalog);
-int doltliteClearSessionMergeState(sqlite3 *db);
-int doltliteSetSessionPendingReplayCommit(sqlite3 *db, u8 pending);
-int doltliteSessionHasPendingReplayCommit(sqlite3 *db);
 #define DOLTLITE_REPLAY_CHERRY_PICK 1
 #define DOLTLITE_REPLAY_REVERT 2
-void doltliteGetSessionReplayState(
-  sqlite3*, u8*, ProllyHash*, ProllyHash*, ProllyHash*, ProllyHash*
-);
-void doltliteGetSessionReplaySeries(sqlite3*, DoltliteReplaySeries*);
-int doltliteSetSessionReplaySeries(sqlite3*, const DoltliteReplaySeries*);
-void doltliteSaveSessionVcSnapshot(sqlite3*, DoltliteSessionVcSnapshot*);
-int doltliteRestoreSessionVcSnapshot(sqlite3*, const DoltliteSessionVcSnapshot*);
 int doltliteCheckpointCommand(sqlite3_context*);
-int doltliteSetSessionReplayState(
-  sqlite3*, u8, const ProllyHash*, const ProllyHash*, const ProllyHash*,
-  const ProllyHash*
-);
 void doltliteReplayFinish(sqlite3_context*, int, int, const char*, const char*);
 int doltliteCommitValidateForeignKeyParents(
   sqlite3*, sqlite3_context*, const ProllyHash*
 );
-
-int doltliteSetSessionMergeSourceSpec(sqlite3 *db, const char *zSpec,
-                                      const ProllyHash *pMergeCommit);
-const char *doltliteGetSessionMergeSourceSpec(sqlite3 *db,
-                                              const ProllyHash *pMergeCommit);
-void doltliteGetSessionRebaseState(sqlite3 *db, u8 *pIsRebasing,
-                                   ProllyHash *pPreRebaseCat,
-                                   ProllyHash *pRebaseOnto,
-                                   const char **pzOrigBranch,
-                                   const char **pzReturnBranch);
-u8 doltliteGetSessionRebaseFlags(sqlite3 *db);
-int doltliteSessionOnRebasePlan(sqlite3 *db);
-int doltliteSetSessionRebaseState(sqlite3 *db, u8 isRebasing,
-                                  const ProllyHash *pPreRebaseCat,
-                                  const ProllyHash *pRebaseOnto,
-                                  const char *zOrigBranch,
-                                  const char *zReturnBranch);
-int doltliteClearSessionRebaseState(sqlite3 *db);
-void doltliteGetSessionRebaseEditCommit(sqlite3 *db, ProllyHash *pCommit);
-void doltliteSetSessionRebaseEditCommit(sqlite3 *db, const ProllyHash *pCommit);
-int doltliteBranchWorkingSetRebaseFlags(sqlite3 *db, const char *zBranch, u8 *pFlags);
-int doltliteBranchWorkingSetRebaseOrig(sqlite3 *db, const char *zBranch,
-                                     u8 *pFlags, char **pzOrig,
-                                     char **pzReturn);
-int doltliteClearBranchRebaseMetadata(sqlite3 *db, const char *zBranch);
-int doltliteWriteBranchRebaseMetadata(sqlite3*, const char*, u8,
-                                      const ProllyHash*, const ProllyHash*,
-                                      const char*, const char*);
-int doltliteGetSessionConflictsCatalog(sqlite3 *db, ProllyHash *pHash);
-int doltliteSessionHasUnresolvedConflicts(sqlite3 *db);
-void *doltliteVirtualBaseMerge(sqlite3 *db);
-void *doltliteSetVirtualBaseMerge(sqlite3 *db, void *pMerge);
-int doltliteSetSessionConflictsCatalog(sqlite3 *db, const ProllyHash *pHash);
-int doltliteSetSessionConflictsTheirCatalog(sqlite3 *db, const ProllyHash *pHash);
-void doltliteGetSessionConflictsTheirCatalog(sqlite3 *db, ProllyHash *pHash);
-int doltliteSetSessionConflictsBaseCatalog(sqlite3 *db, const ProllyHash *pHash);
-void doltliteGetSessionConflictsBaseCatalog(sqlite3 *db, ProllyHash *pHash);
-int doltliteSetSessionConflictsSourceCommit(sqlite3 *db, const ProllyHash *pHash);
-void doltliteGetSessionConflictsSourceCommit(sqlite3 *db, ProllyHash *pHash);
-void doltliteGetSessionConstraintViolationsCatalog(sqlite3 *db, ProllyHash *pHash);
-int doltliteSetSessionConstraintViolationsCatalog(sqlite3 *db, const ProllyHash *pHash);
-int doltliteSessionHasConstraintViolations(sqlite3 *db);
-int doltliteSeedSessionHashes(sqlite3 *db, ChunkStore *cs,
-                              int (*xPush)(void*, const ProllyHash*),
-                              void *pCtx);
-int doltliteGetSessionTableRoot(sqlite3 *db, Pgno iTable,
-                                 ProllyHash *pRoot, u8 *pFlags);
-int doltliteSaveWorkingSet(sqlite3 *db);
-int doltliteSaveWorkingSetWithHash(sqlite3 *db, const ProllyHash *pWorkingCatHash);
-int doltlitePersistWorkingSet(sqlite3 *db);
-int doltlitePersistWorkingSetWithHash(sqlite3 *db, const ProllyHash *pWorkingCatHash);
-int doltliteCommitWorkingSetWithHash(sqlite3 *db, const ProllyHash *pWorkingCatHash);
-void doltliteAdoptRollbackBaseline(sqlite3 *db, const ProllyHash *pCatalogHash);
-int doltliteNoteTxnLeaving(sqlite3 *db);
-int doltliteMarkTxnCheckout(sqlite3 *db,
-                            const ProllyHash *pLeftCatalog,
-                            const ProllyHash *pArrival);
-int doltliteTxnCheckoutSplitsCommit(sqlite3 *db);
-int doltliteTxnCheckoutLeftOtherDirty(sqlite3 *db);
-int doltliteSavepointsNoteCheckout(sqlite3 *db);
-int doltliteTxnCheckoutOwnsGraphLock(sqlite3 *db);
-int doltliteLoadWorkingSet(sqlite3 *db, const char *zBranch);
-int doltliteBranchWorkingSetIsRebasing(sqlite3 *db, const char *zBranch,
-                                       int *pActive);
-int doltliteGetPersistedWorkingCatalogHash(sqlite3 *db, ProllyHash *pCatHash);
 int doltliteCheckoutBranchForRebase(sqlite3 *db, const char *zBranch);
 int doltliteCheckoutPersistedRebase(sqlite3 *db, const char *zBranch);
 int doltliteCheckoutBranchForRebaseWithOldCatalog(
@@ -1330,28 +1056,12 @@ int doltliteMutateRefsExpected(
 );
 int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg);
 void doltliteTestCrashFinalize(const char *zOperation);
-void doltliteTestFailNextVcSeal(void);
-void doltliteTestSetBeforeRefInstallHook(void (*xHook)(void*), void *pArg);
 void doltliteTestRunBeforeRefInstallHook(void);
-void doltliteTestSetBeforeCloneRefsHook(void (*xHook)(void*), void *pArg);
 void doltliteTestRunBeforeCloneRefsHook(void);
-void doltliteTestFailNextHeadConfirm(void);
-void doltliteTestFailNextRestore(void);
-void doltliteTestFailNextCreateCommit(void);
-void doltliteTestFailPersistAtCall(int n);
-void doltliteTestClearFaults(void);
-void doltliteTestFailNextGetBranchWorkingSet(void);
-void doltliteTestSetMergeInstallHook(void (*xHook)(void*), void *pArg);
-void doltliteTestFailMergeInstallStepAt(int n);
 int doltliteMergeInstallStepFails(void);
 int doltliteCommitInternalTxn(sqlite3 *db);
 int doltliteMergeAutocommitTxnBegin(sqlite3 *db, int *pbBegan);
 int doltliteMergeAutocommitTxnEnd(sqlite3 *db, int bBegan, int rc);
-
-const char *doltliteGetAuthorName(sqlite3 *db);
-int doltliteSetAuthorName(sqlite3 *db, const char *zName);
-const char *doltliteGetAuthorEmail(sqlite3 *db);
-int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail);
 
 int loadSchemaFromCatalog(sqlite3 *db, ChunkStore *cs, ProllyCache *pCache,
                           const ProllyHash *pCatHash,
@@ -1374,10 +1084,6 @@ SchemaEntry *findSchemaEntryInNamespace(SchemaEntry *a, int n, const char *zType
                                         const char *zName);
 void clearSchemaEntry(SchemaEntry *pEntry);
 void freeSchemaEntries(SchemaEntry *a, int n);
-char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName);
-int doltliteLoadLiveSchemaSql(sqlite3 *db, const char *zType, const char *zDb,
-                              const char *zName, const char *zTblName,
-                              char **pzSql);
 
 typedef struct SchemaMergeAction SchemaMergeAction;
 struct SchemaMergeAction {
@@ -1427,31 +1133,10 @@ int doltliteOpenSchemaScratchDb(sqlite3 *db, sqlite3 **ppTmp);
 int doltliteOpenScratchTable(sqlite3 *pSrcDb, const char *zSql,
                              const char *zTable, sqlite3 **ppTmp,
                              Table **ppTab);
-#define DOLTLITE_VTAB_MODE_NONE         0
-#define DOLTLITE_VTAB_MODE_RTREE        1
-#define DOLTLITE_VTAB_MODE_FTS_CONTENT  2
-#define DOLTLITE_VTAB_MODE_FTS_EXTERNAL 3
-#define DOLTLITE_VTAB_MODE_SHADOW       4
-#define DOLTLITE_VTAB_MODE_OTHER        5
-int doltliteTextIsUtf8(const unsigned char *z, int n);
-int doltliteVtabContentMode(const Table *t);
-char *doltliteFormatStatement(const char *zSql, int bTrailingNewline);
-const char *doltlitePickRowidAlias(Table *t);
-int doltliteExportVtabInserts(
-  sqlite3 *db,
-  const char *zName,
-  int bIncludeRowid,
-  const char *zInsertPrefixFmt,
-  int (*xEmitRow)(void *pCtx, const char *zPrefix, sqlite3_stmt *pStmt, int nCol),
-  void *pCtx
-);
 int doltliteTablePkSignature(sqlite3 *db, const char *zSql,
                              const char *zTableName, char **pzSig);
 int doltliteIndexSchemaRowsDifferForTable(SchemaEntry *aA, int nA,
     SchemaEntry *aB, int nB, const char *zTable);
-int doltliteDisjoinCatalogEntries(sqlite3 *db,
-  struct TableEntry *aWorking, int nWorking,
-  struct TableEntry *aStaged, int nStaged, Pgno *pOffset);
 int doltliteDisjoinCatalogWithSchema(sqlite3 *db,
   struct TableEntry *aWorking, int nWorking,
   struct TableEntry *aStaged, int nStaged,
@@ -1465,13 +1150,6 @@ int doltliteComposeAndInstallMaster(sqlite3 *db,
 int doltliteWriteCatalogEntries(sqlite3 *db, ChunkStore *cs,
   struct TableEntry *aEntries, int nEntries,
   const ProllyHash *pMetaSource, ProllyHash *pHashOut);
-int doltliteBuildNamedStageMasterRoot(sqlite3 *db,
-    const ProllyHash *pWorkingMaster, u8 workingFlags,
-    const ProllyHash *pOldMaster, u8 oldFlags,
-    const char **azTouched, int nTouched,
-    struct TableEntry *aFinal, int nFinal,
-    int bEntrylessFromWorking,
-    ProllyHash *pNewRoot, char **pzErr);
 int doltliteReindexNamedIndexes(sqlite3 *db, char **az, int n,
                                 int bSkipMissing);
 int doltliteTableSchemaConflictDetail(const char *zAncestorSql,

@@ -8,6 +8,7 @@
 #include "record_codec.h"
 #include "doltlite_ignore.h"
 #include "doltlite_constraint_violations.h"
+#include "doltlite_test_hooks.h"
 #include <stddef.h>
 
 static void (*xTestMergeInstall)(void*) = 0;

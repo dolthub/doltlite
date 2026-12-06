@@ -11,6 +11,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_test_hooks.h"
 #include "doltlite_branch_int.h"
 #include "doltlite_remote.h"
 #include "doltlite_constraint_violations.h"
@@ -698,15 +699,14 @@ int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs){
   if( rc==SQLITE_OK ){
     refsTableGetBranches(&cs->refs, &nBr, &aBr);
     for(iBr=0; rc==SQLITE_OK && iBr<nBr; iBr++){
-      ProllyHash conflicts;
+      BtreeBranchState ws;
       int loadRc;
       if( !aBr[iBr].zName || !aLands[iBr] ) continue;
-      loadRc = btreeLoadWorkingSetBlob(cs, aBr[iBr].zName, 0, 0, 0, 0, 0,
-                                       &conflicts, 0, 0, 0, 0, 0, 0);
+      loadRc = btreeLoadWorkingSetState(cs, aBr[iBr].zName, 0, &ws);
       if( loadRc==SQLITE_EMPTY ) continue;
       if( loadRc!=SQLITE_OK ){
         rc = loadRc;
-      }else if( !prollyHashIsEmpty(&conflicts) ){
+      }else if( !prollyHashIsEmpty(&ws.conflictsCatalog) ){
         rc = SQLITE_CONSTRAINT;
       }
     }

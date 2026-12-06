@@ -11,7 +11,7 @@
 
 static void patchRowsClear(PatchCursor *pCur){
   int i;
-  for(i=0; i<pCur->nRow; i++){
+  for(i=0; i<pCur->row.nRows; i++){
     sqlite3_free(pCur->aRow[i].zTable);
     sqlite3_free(pCur->aRow[i].zType);
     sqlite3_free(pCur->aRow[i].zSql);
@@ -20,9 +20,9 @@ static void patchRowsClear(PatchCursor *pCur){
   sqlite3_free(pCur->zFrom);
   sqlite3_free(pCur->zTo);
   pCur->aRow = 0;
-  pCur->nRow = 0;
+  pCur->row.nRows = 0;
   pCur->nAlloc = 0;
-  pCur->iRow = 0;
+  pCur->row.iRow = 0;
   pCur->zFrom = 0;
   pCur->zTo = 0;
 }
@@ -36,9 +36,9 @@ int patchAppendRow(
   PatchRow *p;
   int rc;
   if( !zSql || !zSql[0] ) return SQLITE_OK;
-  rc = DOLTLITE_GROW_ARRAY(&pCur->aRow, &pCur->nAlloc, pCur->nRow+1, 32);
+  rc = DOLTLITE_GROW_ARRAY(&pCur->aRow, &pCur->nAlloc, pCur->row.nRows+1, 32);
   if( rc!=SQLITE_OK ) return rc;
-  p = &pCur->aRow[pCur->nRow];
+  p = &pCur->aRow[pCur->row.nRows];
   memset(p, 0, sizeof(*p));
   p->zTable = sqlite3_mprintf("%s", zTable ? zTable : "");
   p->zType = sqlite3_mprintf("%s", zType ? zType : "");
@@ -50,7 +50,7 @@ int patchAppendRow(
     memset(p, 0, sizeof(*p));
     return SQLITE_NOMEM;
   }
-  pCur->nRow++;
+  pCur->row.nRows++;
   return SQLITE_OK;
 }
 
@@ -272,7 +272,7 @@ static int patchCheckRowidAlias(
                 || (isIntKey && patchHasNullPk(pPkSchema, pRec, nRec, intKey));
   const char *zRowid = bNeedRowid ? patchRowidName(pTo) : 0;
   if( bNeedRowid && !zRowid ){
-    patchSetError(pCur->base.pVtab,
+    patchSetError(pCur->row.base.pVtab,
       "dolt_patch: table '%s' shadows every rowid alias", zTable);
     return SQLITE_ERROR;
   }
@@ -761,7 +761,7 @@ static int patchReplayShadowTables(
     memset(&shadowSchema, 0, sizeof(shadowSchema));
     memset(&shadowPt, 0, sizeof(shadowPt));
     memset(&shadowCur, 0, sizeof(shadowCur));
-    shadowCur.base.pVtab = pCur->base.pVtab;
+    shadowCur.row.base.pVtab = pCur->row.base.pVtab;
     shadowPt.pToTable = &aToTable[i];
     shadowPt.pToSchema = pShadowSchema;
     shadowPt.zToName = aToTable[i].zName;
@@ -772,7 +772,7 @@ static int patchReplayShadowTables(
     }
     if( pExecDb ){
       int k;
-      for(k=0; rc==SQLITE_OK && k<shadowCur.nRow; k++){
+      for(k=0; rc==SQLITE_OK && k<shadowCur.row.nRows; k++){
         rc = sqlite3_exec(pExecDb, shadowCur.aRow[k].zSql, 0, 0, 0);
       }
       patchRowsClear(&shadowCur);
@@ -809,7 +809,7 @@ static int patchAppendVtabData(
   tmp->mDbFlags |= DBFLAG_DoltliteDump;
   rc = doltliteExecStoredSql(tmp, pTable->pToSchema->zSql);
   if( rc!=SQLITE_OK ){
-    patchSetError(pCur->base.pVtab, "dolt_patch: %s", sqlite3_errmsg(tmp));
+    patchSetError(pCur->row.base.pVtab, "dolt_patch: %s", sqlite3_errmsg(tmp));
     goto done;
   }
   t = sqlite3FindTable(tmp, pTable->zToName, "main");
@@ -1078,7 +1078,7 @@ static int patchTableUnchanged(
 ** patch re-creates the object and both ends hold the same statistics. */
 static int patchDropsObject(PatchCursor *pCur){
   int i;
-  for(i=0; i<pCur->nRow; i++){
+  for(i=0; i<pCur->row.nRows; i++){
     if( strcmp(pCur->aRow[i].zType,"schema")==0
      && sqlite3_strnicmp(pCur->aRow[i].zSql,"DROP ",5)==0 ) return 1;
   }
@@ -1091,7 +1091,7 @@ static int patchHasCreatedSequence(PatchCursor *pCur, int *pbCreated){
   sqlite3 *tmp = 0;
   int i, hasCreate = 0, rc = SQLITE_OK;
   *pbCreated = 0;
-  for(i=0; i<pCur->nRow; i++){
+  for(i=0; i<pCur->row.nRows; i++){
     if( strcmp(pCur->aRow[i].zType, "schema")==0
      && sqlite3_strnicmp(pCur->aRow[i].zSql, "CREATE ", 7)==0 ){
       hasCreate = 1;
@@ -1101,7 +1101,7 @@ static int patchHasCreatedSequence(PatchCursor *pCur, int *pbCreated){
   if( !hasCreate ) return SQLITE_OK;
   rc = doltliteOpenSchemaScratchDb(0, &tmp);
   if( rc!=SQLITE_OK ) return rc;
-  for(i=0; i<pCur->nRow; i++){
+  for(i=0; i<pCur->row.nRows; i++){
     if( strcmp(pCur->aRow[i].zType, "schema")!=0 ) continue;
     if( sqlite3_strnicmp(pCur->aRow[i].zSql, "CREATE ", 7)!=0 ) continue;
     rc = sqlite3_exec(tmp, pCur->aRow[i].zSql, 0, 0, 0);
@@ -1253,7 +1253,7 @@ static int patchAppendSystem(
   return rc;
 }
 
-static const char *patchSchemaSql =
+static const char patchSchemaSql[] =
   "CREATE TABLE x("
   "statement_order INTEGER,"
   "from_commit_hash TEXT,"
@@ -1304,11 +1304,6 @@ static int patchBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   pInfo->idxNum=(iFrom>=0?1:0)|(iTo>=0?2:0)|(iTable>=0?4:0)|(iType>=0?8:0);
   pInfo->estimatedCost=1000.0;
   return SQLITE_OK;
-}
-
-static int patchOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCur){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCur,sizeof(PatchCursor));
 }
 
 static int patchClose(sqlite3_vtab_cursor *pCursor){
@@ -1450,7 +1445,7 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
   }
   if( rc==SQLITE_OK && bTypeFilter ){
     int iRead, iWrite=0;
-    for(iRead=0; iRead<pCur->nRow; iRead++){
+    for(iRead=0; iRead<pCur->row.nRows; iRead++){
       PatchRow *pRow=&pCur->aRow[iRead];
       if( zTypeFilter && strcmp(pRow->zType,zTypeFilter)==0 ){
         if( iWrite!=iRead ){
@@ -1465,7 +1460,7 @@ static int patchFilter(sqlite3_vtab_cursor *pCursor, int idxNum,
         memset(pRow,0,sizeof(*pRow));
       }
     }
-    pCur->nRow=iWrite;
+    pCur->row.nRows=iWrite;
   }
 done:
   sqlite3_free(aTable);
@@ -1476,13 +1471,11 @@ done:
   return rc;
 }
 
-static int patchNext(sqlite3_vtab_cursor *p){ ((PatchCursor*)p)->iRow++; return SQLITE_OK; }
-static int patchEof(sqlite3_vtab_cursor *p){ PatchCursor *c=(PatchCursor*)p; return c->iRow>=c->nRow; }
 static int patchColumn(sqlite3_vtab_cursor *p, sqlite3_context *ctx, int iCol){
   PatchCursor *c=(PatchCursor*)p;
-  PatchRow *r=&c->aRow[c->iRow];
+  PatchRow *r=&c->aRow[c->row.iRow];
   switch(iCol){
-    case 0: sqlite3_result_int64(ctx,c->iRow+1); break;
+    case 0: sqlite3_result_int64(ctx,c->row.iRow+1); break;
     case 1: sqlite3_result_text(ctx,c->zFrom,-1,SQLITE_TRANSIENT); break;
     case 2: sqlite3_result_text(ctx,c->zTo,-1,SQLITE_TRANSIENT); break;
     case 3: sqlite3_result_text(ctx,r->zTable,-1,SQLITE_TRANSIENT); break;
@@ -1493,7 +1486,7 @@ static int patchColumn(sqlite3_vtab_cursor *p, sqlite3_context *ctx, int iCol){
 }
 static int patchRowid(sqlite3_vtab_cursor *p, sqlite3_int64 *pRowid){
   PatchCursor *c=(PatchCursor*)p;
-  PatchRow *r=&c->aRow[c->iRow];
+  PatchRow *r=&c->aRow[c->row.iRow];
   u64 h=DOLTLITE_FNV1A_OFFSET;
   h=doltliteFnv1aStr(h, c->zFrom);
   h=doltliteFnv1aSep(h);
@@ -1508,15 +1501,21 @@ static int patchRowid(sqlite3_vtab_cursor *p, sqlite3_int64 *pRowid){
   return SQLITE_OK;
 }
 
+static const DoltliteSimpleVtabSpec patchVtabSpec = {
+  patchSchemaSql,
+  sizeof(PatchCursor)
+};
+
 static sqlite3_module patchModule = {
-  0,0,doltliteVtabConnectSchema,patchBestIndex,doltliteVtabDisconnect,0,
-  patchOpen,patchClose,patchFilter,patchNext,patchEof,patchColumn,patchRowid,
+  0,0,doltliteVtabConnectSpec,patchBestIndex,doltliteVtabDisconnect,0,
+  doltliteVtabOpenSpec,patchClose,patchFilter,
+  doltliteRowCursorNext,doltliteRowCursorEof,patchColumn,patchRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
 int doltlitePatchRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db,"dolt_patch",&patchModule,
-                                      (void*)patchSchemaSql);
+                                      (void*)&patchVtabSpec);
 }
 
 #endif

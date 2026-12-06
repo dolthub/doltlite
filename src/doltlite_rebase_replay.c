@@ -677,7 +677,7 @@ static int rebasePauseLinearConflict(
 }
 
 /* Load a commit, its first parent, and the current session HEAD, then
-** replay the commit onto HEAD via applyMergedCatalogAndCommitNoSeal.
+** replay the commit onto HEAD via applyMergedCatalogAndCommit (noSeal=1).
 ** When bInteractive is set, reject merge commits (parentCount!=1) with an
 ** error message in *pzErr and short-circuit empty commits when !keepEmpty.
 ** Otherwise require parentCount>0 and capture the commit message summary in
@@ -746,11 +746,24 @@ static int rebaseLoadAndApplyCommit(
   if( rc!=SQLITE_OK ) goto done;
 
   zMsg = (zMsgOverride && zMsgOverride[0]) ? zMsgOverride : replayC.zMessage;
-  rc = applyMergedCatalogAndCommitNoSeal(db, context,
-      &parentC.catalogHash, &headC.catalogHash, &replayC.catalogHash,
-      &curHead, 0, zMsg ? zMsg : "",
-      0, 0, 0, keepEmpty ? 0 : 1, pCommitHash,
-      pnConflicts, pnViolations, pzErr, hexBuf);
+  {
+    DoltliteApplyMergeOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.context = context;
+    opts.ancCatHash = &parentC.catalogHash;
+    opts.ourCatHash = &headC.catalogHash;
+    opts.theirCatHash = &replayC.catalogHash;
+    opts.ourHead = &curHead;
+    opts.zMessage = zMsg ? zMsg : "";
+    opts.bRejectUnchanged = keepEmpty ? 0 : 1;
+    opts.noSeal = 1;
+    opts.pTheirCommit = pCommitHash;
+    opts.pnConflicts = pnConflicts;
+    opts.pnViolations = pnViolations;
+    opts.pzApplyErr = pzErr;
+    opts.hexBuf = hexBuf;
+    rc = applyMergedCatalogAndCommit(db, &opts);
+  }
 
   if( rc==SQLITE_OK && *pnConflicts==0 && *pnViolations==0 ){
     if( pReplayOut ){

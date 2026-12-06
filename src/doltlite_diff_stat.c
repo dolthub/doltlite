@@ -793,22 +793,9 @@ static int dstClose(sqlite3_vtab_cursor *cur){
   return SQLITE_OK;
 }
 
-static int dsNameInList(char **az, int n, const char *zName){
-  int i;
-  for(i=0; i<n; i++){
-    if( az[i] && sqlite3_stricmp(az[i], zName)==0 ) return 1;
-  }
-  return 0;
-}
-
 static int dsAppendName(char ***paz, int *pn, int *pAlloc, const char *zName){
-  if( *pn>=*pAlloc ){
-    int newAlloc = *pAlloc ? *pAlloc*2 : 8;
-    char **aNew = sqlite3_realloc(*paz, newAlloc*(int)sizeof(char*));
-    if( !aNew ) return SQLITE_NOMEM;
-    *paz = aNew;
-    *pAlloc = newAlloc;
-  }
+  int rc = DOLTLITE_GROW_ARRAY(paz, pAlloc, *pn + 1, 8);
+  if( rc!=SQLITE_OK ) return rc;
   (*paz)[*pn] = sqlite3_mprintf("%s", zName);
   if( !(*paz)[*pn] ) return SQLITE_NOMEM;
   (*pn)++;
@@ -848,8 +835,7 @@ static int dsAppendVtabNames(
   int i, rc;
   for(i=0; i<nSchema; i++){
     if( !doltliteSchemaEntryIsVtab(&aSchema[i]) ) continue;
-    if( dsNameInList(*paz, *pn, aSchema[i].zName) ) continue;
-    rc = dsAppendName(paz, pn, pAlloc, aSchema[i].zName);
+    rc = doltliteAppendUniqueName(paz, pn, pAlloc, aSchema[i].zName);
     if( rc!=SQLITE_OK ) return rc;
   }
   return SQLITE_OK;
@@ -1109,10 +1095,8 @@ static int dstCollectVtabShadows(
     const char *zS = aCat[i].zName;
     if( aCat[i].iTable<=1 || !zS ) continue;
     if( !doltliteVtabShadowNameMatch(db, pVtab, zS) ) continue;
-    if( !dsNameInList(*pazShadows, *pnShadows, zS) ){
-      rc = dsAppendName(pazShadows, pnShadows, pnAlloc, zS);
-      if( rc!=SQLITE_OK ) return rc;
-    }
+    rc = doltliteAppendUniqueName(pazShadows, pnShadows, pnAlloc, zS);
+    if( rc!=SQLITE_OK ) return rc;
   }
   return SQLITE_OK;
 }

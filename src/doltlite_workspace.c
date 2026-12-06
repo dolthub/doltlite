@@ -189,8 +189,6 @@ static int wsAppendRow(
   WorkspaceVtab *pVtab = (WorkspaceVtab*)c->base.pVtab;
   WorkspaceRows *pRows = c->pRows;
   WorkspaceRow row;
-  WorkspaceRow *aNew;
-  int nNew;
 
   memset(&row, 0, sizeof(row));
   row.id = id;
@@ -265,12 +263,8 @@ static int wsAppendRow(
     }
   }
   row.xRowid = ++pVtab->nextRowid;
-  if( pRows->n>=pRows->nAlloc ){
-    nNew = pRows->nAlloc ? pRows->nAlloc*2 : 16;
-    aNew = sqlite3_realloc(pRows->a, nNew*(int)sizeof(WorkspaceRow));
-    if( !aNew ) goto nomem;
-    pRows->a = aNew;
-    pRows->nAlloc = nNew;
+  if( DOLTLITE_GROW_ARRAY(&pRows->a, &pRows->nAlloc, pRows->n+1, 16)!=SQLITE_OK ){
+    goto nomem;
   }
   pRows->a[pRows->n] = row;
   pRows->n++;
@@ -1260,16 +1254,10 @@ static int wsFkSnapshotAddImm(WsFkSnapshot *pSnap, char *zKey){
       return SQLITE_OK;
     }
   }
-  if( pSnap->nImm>=pSnap->nImmAlloc ){
-    int nNew = pSnap->nImmAlloc ? pSnap->nImmAlloc*2 : 8;
-    WsFkViolation *aNew = sqlite3_realloc64(
-        pSnap->aImm, sizeof(*aNew)*(sqlite3_uint64)nNew);
-    if( !aNew ){
-      sqlite3_free(zKey);
-      return SQLITE_NOMEM;
-    }
-    pSnap->aImm = aNew;
-    pSnap->nImmAlloc = nNew;
+  if( DOLTLITE_GROW_ARRAY(&pSnap->aImm, &pSnap->nImmAlloc,
+                          pSnap->nImm+1, 8)!=SQLITE_OK ){
+    sqlite3_free(zKey);
+    return SQLITE_NOMEM;
   }
   pSnap->aImm[pSnap->nImm].zKey = zKey;
   pSnap->aImm[pSnap->nImm].n = 1;
@@ -1277,15 +1265,14 @@ static int wsFkSnapshotAddImm(WsFkSnapshot *pSnap, char *zKey){
   return SQLITE_OK;
 }
 
-static int wsFkAppendCheckTable(Table ***pap, int *pn, Table *pTab){
-  Table **aNew;
+static int wsFkAppendCheckTable(Table ***pap, int *pn, int *pnAlloc, Table *pTab){
   int i;
   for(i=0; i<*pn; i++){
     if( (*pap)[i]==pTab ) return SQLITE_OK;
   }
-  aNew = sqlite3_realloc64(*pap, sizeof(*aNew)*(sqlite3_uint64)(*pn + 1));
-  if( !aNew ) return SQLITE_NOMEM;
-  *pap = aNew;
+  if( DOLTLITE_GROW_ARRAY(pap, pnAlloc, *pn + 1, 8)!=SQLITE_OK ){
+    return SQLITE_NOMEM;
+  }
   (*pap)[(*pn)++] = pTab;
   return SQLITE_OK;
 }
@@ -1299,17 +1286,18 @@ static int wsFkSnapshotCollect(
 ){
   Table **apTables = 0;
   int nTables = 0;
+  int nTablesAlloc = 0;
   FKey *pFk;
   DoltliteAuthShield shield;
   int i, rc = SQLITE_OK;
 
   memset(pSnap, 0, sizeof(*pSnap));
   if( pTab->u.tab.pFKey ){
-    rc = wsFkAppendCheckTable(&apTables, &nTables, pTab);
+    rc = wsFkAppendCheckTable(&apTables, &nTables, &nTablesAlloc, pTab);
   }
   for(pFk=sqlite3FkReferences(pTab); rc==SQLITE_OK && pFk; pFk=pFk->pNextTo){
     if( pFk->pFrom && IsOrdinaryTable(pFk->pFrom) ){
-      rc = wsFkAppendCheckTable(&apTables, &nTables, pFk->pFrom);
+      rc = wsFkAppendCheckTable(&apTables, &nTables, &nTablesAlloc, pFk->pFrom);
     }
   }
   if( rc!=SQLITE_OK ){
@@ -1645,13 +1633,9 @@ static int wsQueueChange(
     break;
   }
   if( pChanges->aSlot[iSlot]==0 ){
-    if( pChanges->n==pChanges->nAlloc ){
-      int nAlloc = pChanges->nAlloc ? pChanges->nAlloc*2 : 8;
-      WorkspaceChange *a = sqlite3_realloc64(pChanges->a,
-          (sqlite3_uint64)nAlloc*sizeof(*a));
-      if( !a ) return SQLITE_NOMEM;
-      pChanges->a = a;
-      pChanges->nAlloc = nAlloc;
+    if( DOLTLITE_GROW_ARRAY(&pChanges->a, &pChanges->nAlloc,
+                            pChanges->n+1, 8)!=SQLITE_OK ){
+      return SQLITE_NOMEM;
     }
     i = pChanges->n++;
     pChanges->aSlot[iSlot] = i+1;

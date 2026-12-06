@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include "sqlite3.h"
 #include "doltlite_internal.h"
+#include "doltlite_test_hooks.h"
 #include "doltlite_remote.h"
 #include "lib/test_tmpdir.h"
 

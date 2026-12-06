@@ -2,16 +2,12 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "chunk_store.h"
+#include "prolly_btree_int.h"
 
 static int g_initialized = 0;
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-  ProllyHash cat, commit, staged, merge, conflicts, pre, onto, cv;
-  char *zOrig = 0;
-  char *zRet = 0;
-  u8 merging = 0;
-  u8 rebasing = 0;
+  BtreeBranchState state;
   int rc;
 
   if (size > 1024 * 1024 || size > (size_t)0x7fffffff) return 0;
@@ -20,16 +16,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     g_initialized = 1;
   }
 
-  rc = btreeParseWorkingSetBlob(
-      data, (int)size, &cat, &commit, &staged, &merging, &merge, &conflicts,
-      &rebasing, &pre, &onto, &zOrig, &zRet, &cv);
+  rc = btreeParseWorkingSetState(data, (int)size, 1, &state);
   if (rc == SQLITE_OK) {
-    if (zOrig) (void)strlen(zOrig);
-    if (zRet) (void)strlen(zRet);
-    (void)merging;
-    (void)rebasing;
+    if (state.zRebaseOrigBranch) (void)strlen(state.zRebaseOrigBranch);
+    if (state.zRebaseReturnBranch) (void)strlen(state.zRebaseReturnBranch);
+    (void)state.isMerging;
+    (void)state.isRebasing;
   }
-  sqlite3_free(zOrig);
-  sqlite3_free(zRet);
+  btreeClearBranchState(&state);
   return 0;
 }

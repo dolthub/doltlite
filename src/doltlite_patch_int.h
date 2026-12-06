@@ -3,6 +3,7 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_export_int.h"
 #include "doltlite_record.h"
 
 typedef struct PatchRow PatchRow;
@@ -17,11 +18,9 @@ struct PatchRow {
 };
 
 struct PatchCursor {
-  sqlite3_vtab_cursor base;
+  DoltliteRowCursor row;
   PatchRow *aRow;
-  int nRow;
   int nAlloc;
-  int iRow;
   char *zFrom;
   char *zTo;
 };
