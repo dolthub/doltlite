@@ -105,15 +105,22 @@ chunk_store_lock.c:1500
 chunk_store_refs_api.c:1350
 prolly_btree_open.c:1250
 prolly_btree_check.c:900
+prolly_btree_catalog_serialize.c:1750
+prolly_btree_catalog_stage.c:600
 prolly_btree_cursor_count.c:900
 prolly_btree_cursor_payload.c:1200
 doltlite_branches.c:600
 doltlite_merge_pass1.c:1800
 doltlite_merge_constraints_unique.c:1250
 doltlite_patch_schema.c:1150
+doltlite_remotesrv_http.c:1800
 doltlite_rebase_plan.c:1050
 doltlite_rebase_replay.c:1350
 doltlite_conflicts_resolve.c:1500
+doltlite_remote_ops.c:2000
+doltlite_remote_sync_sql.c:1800
+doltlite_creds_sql.c:600
+doltlite_vtab_util.c:1500
 "
 
 for entry in $GUARDED; do
@@ -131,18 +138,23 @@ for entry in $GUARDED; do
   mv "$WORK/.orig" "$WORK/$file"
 done
 
-# CAPPED is "<file>:<cap>" for per-file grandfather, mid-size, and default ceilings.
+# CAPPED is "<file>:<cap>" for per-file grandfather, mid-size, header, and default ceilings.
 CAPPED="
-prolly_btree.c:1800
+prolly_btree.c:1750
+prolly_btree_state.c:2400
 prolly_btree_cursor.c:1250
 prolly_mutate.c:1900
-chunk_store.c:1700
-chunk_wal.c:1800
+chunk_store.c:1600
+chunk_wal.c:1650
+doltlite_merge_cmd.c:2200
+doltlite_cmd.c:1850
 doltlite_rebase.c:1850
 doltlite_conflicts.c:1400
 doltlite_patch.c:1700
 doltlite_core.c:2000
 doltlite_status.c:2200
+doltlite_internal.h:1400
+doltlite_vtab_util.h:250
 "
 
 for entry in $CAPPED; do
