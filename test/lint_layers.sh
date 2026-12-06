@@ -71,6 +71,9 @@ do
   require_file "$base" "doltlite merge constraints must stay split (shared/unique/check/fk)"
 done
 require_file "doltlite_merge_constraints_int.h" "merge constraints private header"
+require_file "doltlite_merge_ddl_parse.c"       "DDL schema-clause parser/rewriter must stay split"
+require_file "doltlite_merge_ddl_compose.c"     "DDL schema-clause composer must stay split"
+require_file "doltlite_merge_ddl_int.h"         "DDL schema-clause private header"
 require_file "prolly_btree_bridge.h"            "prolly/doltlite bridge header must stay split"
 require_file "doltlite_vtab_util.c"             "shared vtab helpers must stay out-of-line"
 require_file "doltlite_framed.h"                "framed delete helpers header must stay split"
@@ -164,8 +167,10 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_merge_cmd.c)                 check_line_cap "$f" 1400 "$base" ;;
     doltlite_merge_working.c)             check_line_cap "$f" 1000 "$base" ;;
     doltlite_merge_vbase.c)               check_line_cap "$f" 750  "$base" ;;
-    doltlite_merge_constraints_fk.c)      check_line_cap "$f" 1750 "$base" ;;
-    doltlite_merge_constraints_check.c)   check_line_cap "$f" 1600 "$base" ;;
+    doltlite_merge_ddl_compose.c)         check_line_cap "$f" 1350 "$base" ;;
+    doltlite_merge_ddl_parse.c)           check_line_cap "$f" 900  "$base" ;;
+    doltlite_merge_constraints_fk.c)      check_line_cap "$f" 950  "$base" ;;
+    doltlite_merge_constraints_check.c)   check_line_cap "$f" 400  "$base" ;;
     doltlite_merge_constraints.c)         check_line_cap "$f" 1600 "$base" ;;
     doltlite_merge_constraints_unique.c)  check_line_cap "$f" 1250 "$base" ;;
 
