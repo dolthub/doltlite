@@ -180,49 +180,32 @@ typedef struct MergeIndexColCtx MergeIndexColCtx;
 struct MergeIndexColCtx {
   ParsedColumn *aAnc; int nAnc;
   ParsedColumn *aSide; int nSide;
+  int bWantRenamed;
   char *zMissing;
 };
 
-static int mergeIndexColSurvives(void *pCtx, const char *zCol){
+static int mergeIndexColCheck(void *pCtx, const char *zCol){
   MergeIndexColCtx *p = (MergeIndexColCtx*)pCtx;
-  int iAnc;
+  int iAnc, bRenamed;
   if( p->zMissing ) return SQLITE_OK;
   if( parsedColumnIndexByName(p->aSide, p->nSide, zCol)>=0 ) return SQLITE_OK;
   /* Other side added it; merge carries additions. */
   iAnc = parsedColumnIndexByName(p->aAnc, p->nAnc, zCol);
   if( iAnc<0 ) return SQLITE_OK;
-  /* Same position, same definition: a rename, not a drop. Index
-  ** retarget is not expressible here yet. */
-  if( iAnc<p->nSide
-   && parsedColumnIndexByName(p->aAnc, p->nAnc, p->aSide[iAnc].zName)<0
-   && parsedColumnDefinitionsMatch(&p->aSide[iAnc], &p->aAnc[iAnc]) ){
-    return SQLITE_OK;
-  }
+  /* Same position, same definition: a rename, not a drop. */
+  bRenamed = iAnc<p->nSide
+      && parsedColumnIndexByName(p->aAnc, p->nAnc, p->aSide[iAnc].zName)<0
+      && parsedColumnDefinitionsMatch(&p->aSide[iAnc], &p->aAnc[iAnc]);
+  if( bRenamed!=p->bWantRenamed ) return SQLITE_OK;
   p->zMissing = sqlite3_mprintf("%s", zCol);
   return p->zMissing ? SQLITE_OK : SQLITE_NOMEM;
-}
-
-static int mergeIndexColRenamed(void *pCtx, const char *zCol){
-  MergeIndexColCtx *p = (MergeIndexColCtx*)pCtx;
-  int iAnc;
-  if( p->zMissing ) return SQLITE_OK;
-  if( parsedColumnIndexByName(p->aSide, p->nSide, zCol)>=0 ) return SQLITE_OK;
-  iAnc = parsedColumnIndexByName(p->aAnc, p->nAnc, zCol);
-  if( iAnc<0 ) return SQLITE_OK;
-  if( iAnc<p->nSide
-   && parsedColumnIndexByName(p->aAnc, p->nAnc, p->aSide[iAnc].zName)<0
-   && parsedColumnDefinitionsMatch(&p->aSide[iAnc], &p->aAnc[iAnc]) ){
-    p->zMissing = sqlite3_mprintf("%s", zCol);
-    return p->zMissing ? SQLITE_OK : SQLITE_NOMEM;
-  }
-  return SQLITE_OK;
 }
 
 static int mergeIndexColumnScan(
   const char *zIndexSql,
   const char *zAncTableSql,
   const char *zSideTableSql,
-  int (*xEach)(void*, const char*),
+  int bWantRenamed,
   char **pzColumn
 ){
   MergeIndexColCtx ctx;
@@ -231,12 +214,13 @@ static int mergeIndexColumnScan(
   if( pzColumn ) *pzColumn = 0;
   if( !zIndexSql || !zAncTableSql || !zSideTableSql ) return 0;
   memset(&ctx, 0, sizeof(ctx));
+  ctx.bWantRenamed = bWantRenamed;
   if( parseColumns(zAncTableSql, &ctx.aAnc, &ctx.nAnc)!=SQLITE_OK ) return 0;
   if( parseColumns(zSideTableSql, &ctx.aSide, &ctx.nSide)!=SQLITE_OK ){
     freeColumns(ctx.aAnc, ctx.nAnc);
     return 0;
   }
-  rc = mergeIndexEachColumn(zIndexSql, 1, xEach, &ctx);
+  rc = mergeIndexEachColumn(zIndexSql, 1, mergeIndexColCheck, &ctx);
   freeColumns(ctx.aAnc, ctx.nAnc);
   freeColumns(ctx.aSide, ctx.nSide);
   if( rc!=SQLITE_OK || !ctx.zMissing ){
@@ -345,7 +329,7 @@ int mergeIndexColumnRenamedAway(
   char **pzColumn
 ){
   return mergeIndexColumnScan(zIndexSql, zAncTableSql, zSideTableSql,
-                              mergeIndexColRenamed, pzColumn);
+                              1, pzColumn);
 }
 
 int mergeIndexColumnGoneFrom(
@@ -355,7 +339,7 @@ int mergeIndexColumnGoneFrom(
   char **pzColumn
 ){
   return mergeIndexColumnScan(zIndexSql, zAncTableSql, zSideTableSql,
-                              mergeIndexColSurvives, pzColumn);
+                              0, pzColumn);
 }
 
 /* Whether the merged index zIndex would name a column of zTable that the

@@ -167,25 +167,19 @@ static int checkWalkTable(
       break;
     }
 
-    if( st.hasRowid ){
-      if( !st.zRowid ){
-        rc = loadMergeRowidSql(db, zTable, &st.zRowid, pWalk->pzErrMsg);
-      }
+    if( st.hasRowid && !st.zRowid ){
+      rc = loadMergeRowidSql(db, zTable, &st.zRowid, pWalk->pzErrMsg);
       if( rc!=SQLITE_OK ){
         sqlite3_free(zExpr);
         sqlite3_free(zCkName);
         break;
       }
-      zQuery = sqlite3_mprintf(
-          "SELECT %s FROM main.\"%w\" NOT INDEXED WHERE %s%sNOT (%s)",
-          st.zRowid, zTable, st.rows.bUsable ? st.rows.zKeyPred : "",
-          st.rows.bUsable ? " AND " : "", zExpr);
-    }else{
-      zQuery = sqlite3_mprintf(
-          "SELECT %s FROM main.\"%w\" NOT INDEXED WHERE %s%sNOT (%s)",
-          st.pkInfo.zPkCols, zTable, st.rows.bUsable ? st.rows.zKeyPred : "",
-          st.rows.bUsable ? " AND " : "", zExpr);
     }
+    zQuery = sqlite3_mprintf(
+        "SELECT %s FROM main.\"%w\" NOT INDEXED WHERE %s%sNOT (%s)",
+        st.hasRowid ? st.zRowid : st.pkInfo.zPkCols, zTable,
+        st.rows.bUsable ? st.rows.zKeyPred : "",
+        st.rows.bUsable ? " AND " : "", zExpr);
     if( !zQuery ){
       sqlite3_free(zExpr);
       sqlite3_free(zCkName);
@@ -260,7 +254,7 @@ static void dlChecksFree(DlCheck *a, int n){
   sqlite3_free(a);
 }
 
-int dlColsContain(const char *zCols, const char *zName){
+static int dlColsContain(const char *zCols, const char *zName){
   int n;
   const char *p;
   if( !zCols || !zName ) return 0;
@@ -295,27 +289,28 @@ static int dlChecksOverlap(const DlCheck *pA, const DlCheck *pB){
   return 0;
 }
 
-static int dlCheckAddCol(
-  DlCheck *p,
-  ParsedColumn *aCols,
-  int nCols,
-  const char *z
-){
-  char *zName;
+int dlColsAppend(char **pzCols, const char *zName, int bDequote, int nLen){
+  char *zLower;
   char *zNew;
   int i;
-  zName = sqlite3_mprintf("%s", z);
-  if( !zName ) return SQLITE_NOMEM;
-  for(i=0; zName[i]; i++) zName[i] = (char)tolower((unsigned char)zName[i]);
-  if( parsedColumnIndexByName(aCols, nCols, zName)<0 || dlColsContain(p->zCols, zName) ){
-    sqlite3_free(zName);
+  if( !zName ) return SQLITE_OK;
+  zLower = nLen>=0 ? sqlite3_mprintf("%.*s", nLen, zName)
+                   : sqlite3_mprintf("%s", zName);
+  if( !zLower ) return SQLITE_NOMEM;
+  if( bDequote ) sqlite3Dequote(zLower);
+  for(i=0; zLower[i]; i++){
+    zLower[i] = (char)tolower((unsigned char)zLower[i]);
+  }
+  if( !zLower[0] || dlColsContain(*pzCols, zLower) ){
+    sqlite3_free(zLower);
     return SQLITE_OK;
   }
-  zNew = sqlite3_mprintf("%s%s%s", p->zCols ? p->zCols : "", p->zCols ? "\n" : "", zName);
-  sqlite3_free(zName);
+  zNew = sqlite3_mprintf("%s%s%s", *pzCols ? *pzCols : "",
+                         *pzCols ? "\n" : "", zLower);
+  sqlite3_free(zLower);
   if( !zNew ) return SQLITE_NOMEM;
-  sqlite3_free(p->zCols);
-  p->zCols = zNew;
+  sqlite3_free(*pzCols);
+  *pzCols = zNew;
   return SQLITE_OK;
 }
 
@@ -335,8 +330,9 @@ static int dlCheckColumnExpr(Walker *pWalker, Expr *pExpr){
     pExpr = pExpr->pRight;
     result = WRC_Prune;
   }
-  if( pExpr->op==TK_ID ){
-    p->rc = dlCheckAddCol(p->pCheck, p->aCols, p->nCols, pExpr->u.zToken);
+  if( pExpr->op==TK_ID
+   && parsedColumnIndexByName(p->aCols, p->nCols, pExpr->u.zToken)>=0 ){
+    p->rc = dlColsAppend(&p->pCheck->zCols, pExpr->u.zToken, 0, -1);
     if( p->rc!=SQLITE_OK ) return WRC_Abort;
   }
   return result;
@@ -478,7 +474,12 @@ static int dlCoverAncestor(
   return 1;
 }
 
-static int dlSpliceChecks(const char *zSql, DlCheck *a, int n, char **pzOut){
+static int dlSpliceChecks(
+  const char *zSql,
+  const char *const *azRaw,
+  int n,
+  char **pzOut
+){
   const char *p = zSql;
   const char *zEnd = zSql + strlen(zSql);
   const char *zRp = 0;
@@ -504,8 +505,8 @@ static int dlSpliceChecks(const char *zSql, DlCheck *a, int n, char **pzOut){
   if( !pAdd ) return SQLITE_NOMEM;
   for(i=0; i<n; i++){
     sqlite3_str_appendall(pAdd, ", ");
-    sqlite3_str_appendall(pAdd, a[i].zRaw ? a[i].zRaw : "");
-    if( a[i].zRaw && dlEndsWithLineComment(a[i].zRaw, (int)strlen(a[i].zRaw)) ){
+    sqlite3_str_appendall(pAdd, azRaw[i] ? azRaw[i] : "");
+    if( azRaw[i] && dlEndsWithLineComment(azRaw[i], (int)strlen(azRaw[i])) ){
       sqlite3_str_appendchar(pAdd, 1, '\n');
     }
   }
@@ -532,7 +533,8 @@ static int dlComposeDisjointChecks(
   int *pbUnion
 ){
   ParsedColumn *aCols = 0;
-  DlCheck *aAnc = 0, *aOurs = 0, *aTheirs = 0, *aAdd = 0;
+  DlCheck *aAnc = 0, *aOurs = 0, *aTheirs = 0;
+  const char **azAdd = 0;
   u8 *aUseOurs = 0, *aUseTheirs = 0;
   int nCols = 0, nAnc = 0, nOurs = 0, nTheirs = 0, nAdd = 0, nAddAlloc = 0;
   int i, j, rc, bMatch = 0, bUnion = 0;
@@ -574,13 +576,13 @@ static int dlComposeDisjointChecks(
       if( dlChecksOverlap(&aTheirs[i], &aOurs[j]) ) goto done;
     }
     if( pzMerged ){
-      rc = DOLTLITE_GROW_ARRAY(&aAdd, &nAddAlloc, nAdd+1, 4);
+      rc = DOLTLITE_GROW_ARRAY(&azAdd, &nAddAlloc, nAdd+1, 4);
       if( rc!=SQLITE_OK ) goto done;
-      aAdd[nAdd++] = aTheirs[i];
+      azAdd[nAdd++] = aTheirs[i].zRaw;
     }
   }
   if( pzMerged && nAdd>0 ){
-    rc = dlSpliceChecks(zOurs, aAdd, nAdd, pzMerged);
+    rc = dlSpliceChecks(zOurs, (const char *const *)azAdd, nAdd, pzMerged);
     if( rc!=SQLITE_OK ){
       if( rc!=SQLITE_NOMEM ) rc = SQLITE_OK;
       goto done;
@@ -589,7 +591,7 @@ static int dlComposeDisjointChecks(
   bUnion = 1;
 done:
   if( rc==SQLITE_OK ) *pbUnion = bUnion;
-  sqlite3_free(aAdd);
+  sqlite3_free((void*)azAdd);
   dlChecksFree(aAnc, nAnc);
   dlChecksFree(aOurs, nOurs);
   dlChecksFree(aTheirs, nTheirs);
@@ -1121,21 +1123,14 @@ static int dlComposeRetained(
     }
     for(i=0; i<nCut && rc==SQLITE_OK; i++) rc = dlCutRaw(&zWork, azCut[i]);
     if( rc==SQLITE_OK && nSplice>0 ){
-      DlCheck *aAdd = sqlite3_malloc(sizeof(DlCheck)*(nSplice ? nSplice : 1));
       char *zNew = 0;
-      if( !aAdd ) rc = SQLITE_NOMEM;
-      else{
-        memset(aAdd, 0, sizeof(DlCheck)*nSplice);
-        for(i=0; i<nSplice; i++) aAdd[i].zRaw = azSplice[i];
-        rc = dlSpliceChecks(zWork, aAdd, nSplice, &zNew);
-        sqlite3_free(aAdd);
-        if( rc==SQLITE_OK && zNew ){
-          sqlite3_free(zWork);
-          zWork = zNew;
-          changed = 1;
-        }else if( rc==SQLITE_CORRUPT ){
-          rc = SQLITE_OK;
-        }
+      rc = dlSpliceChecks(zWork, (const char *const *)azSplice, nSplice, &zNew);
+      if( rc==SQLITE_OK && zNew ){
+        sqlite3_free(zWork);
+        zWork = zNew;
+        changed = 1;
+      }else if( rc==SQLITE_CORRUPT ){
+        rc = SQLITE_OK;
       }
     }
     if( rc==SQLITE_OK ){
@@ -1323,49 +1318,31 @@ int schemaAdoptMergedTableSql(
 int schemaInstallDeferredClauses(
   sqlite3 *db, const char *zTable, char **azClauses, int nClauses
 ){
-  sqlite3_stmt *pSel = 0, *pUp = 0;
-  DlCheck *aAdd = 0;
-  const char *zSql;
+  sqlite3_stmt *pUp = 0;
+  const char **azAdd = 0;
+  char *zSql = 0;
   char *zNew = 0;
   u64 savedFlags;
   int i, nAdd = 0, nChange = 0, rc;
   if( nClauses<=0 || !zTable ) return SQLITE_OK;
-  rc = sqlite3_prepare_v2(db,
-      "SELECT sql FROM main.sqlite_master"
-      " WHERE type='table' AND name=? COLLATE NOCASE",
-      -1, &pSel, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  sqlite3_bind_text(pSel, 1, zTable, -1, SQLITE_STATIC);
-  if( sqlite3_step(pSel)!=SQLITE_ROW ){
-    sqlite3_finalize(pSel);
-    return SQLITE_OK;
-  }
-  zSql = (const char*)sqlite3_column_text(pSel, 0);
-  if( !zSql ){
-    sqlite3_finalize(pSel);
-    return SQLITE_OK;
-  }
-  aAdd = sqlite3_malloc(sizeof(DlCheck) * nClauses);
-  if( !aAdd ){
-    sqlite3_finalize(pSel);
+  rc = doltliteLoadLiveSchemaSql(db, "table", "main", zTable, 0, &zSql);
+  if( rc!=SQLITE_OK || !zSql ) return rc;
+  azAdd = sqlite3_malloc64((u64)nClauses * sizeof(const char*));
+  if( !azAdd ){
+    sqlite3_free(zSql);
     return SQLITE_NOMEM;
   }
-  memset(aAdd, 0, sizeof(DlCheck) * nClauses);
   for(i=0; i<nClauses; i++){
     if( !azClauses[i] || !azClauses[i][0] ) continue;
     if( dlFindClause(zSql, azClauses[i]) ) continue;
-    aAdd[nAdd].zRaw = azClauses[i];
-    nAdd++;
+    azAdd[nAdd++] = azClauses[i];
   }
-  if( nAdd==0 ){
-    sqlite3_free(aAdd);
-    sqlite3_finalize(pSel);
-    return SQLITE_OK;
+  if( nAdd>0 ){
+    rc = dlSpliceChecks(zSql, azAdd, nAdd, &zNew);
   }
-  rc = dlSpliceChecks(zSql, aAdd, nAdd, &zNew);
-  sqlite3_free(aAdd);
-  sqlite3_finalize(pSel);
-  if( rc!=SQLITE_OK ){
+  sqlite3_free((void*)azAdd);
+  sqlite3_free(zSql);
+  if( nAdd==0 || rc!=SQLITE_OK ){
     sqlite3_free(zNew);
     return rc;
   }

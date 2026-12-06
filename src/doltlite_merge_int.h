@@ -399,7 +399,7 @@ struct DlFk {
   char *zCols;
 };
 
-int dlColsContain(const char *zCols, const char *zName);
+int dlColsAppend(char **pzCols, const char *zName, int bDequote, int nLen);
 int dlCoresMatch(const char *zA, const char *zB, int bStripUnique);
 int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB);
 int schemaUniqueSideChoice(
@@ -617,6 +617,21 @@ int mergeColDefaultsLoad(const char *zSql, const char *zTable,
                          int bTrackKnown, MergeColDefaults *pOut);
 int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown);
 int doltliteColumnIsVirtual(const Table *pTab, int iCol);
+int doltliteTableRecordField(Table *pTab, int iCol);
+int doltliteExtractTableColumnValue(
+  sqlite3 *db,
+  Table *pTab,
+  const u8 *pRec, int nRec,
+  const DoltliteRecordInfo *pInfo,
+  int iCol,
+  int iPKey,
+  int bHasRowid,
+  i64 intKey,
+  int bUseStoredIpk,
+  sqlite3_stmt *pVirtStmt,
+  DoltliteSerialValue *pOut,
+  u8 **ppOwned
+);
 int doltliteSerialValueFromSqliteValue(
   sqlite3_value *pVal,
   u8 aff,
@@ -624,8 +639,6 @@ int doltliteSerialValueFromSqliteValue(
   DoltliteSerialValue *pOut,
   u8 **ppOwned
 );
-int doltliteColumnDefaultSerialValue(sqlite3 *db, Table *pTab, int iCol,
-                                     DoltliteSerialValue *pOut, u8 **ppKeep);
 int doltlitePrepareIndexExpr(sqlite3 *db, Table *pTab, Expr *pExpr,
                               int iGenerated, sqlite3_stmt **ppStmt);
 int doltliteBindRecordToExprStmt(
@@ -638,12 +651,6 @@ int doltliteBindRecordToExprStmt(
   int iPKey,
   int bBindRowid,
   i64 intKey
-);
-int doltliteStepExprToSerialValue(
-  sqlite3_stmt *pStmt,
-  int bFinalize,
-  DoltliteSerialValue *pOut,
-  u8 **ppKeep
 );
 int doltlitePartialIndexWhereSql(sqlite3 *db, Index *pIdx, char **pzWhere);
 int doltlitePartialIndexMatchesRecord(sqlite3 *db, Index *pIdx,

@@ -743,7 +743,7 @@ int schemaEntryChangedByName(
   return schemaEntryChangedByType(aAnc, nAnc, aSide, nSide, 0, zName);
 }
 
-static int hasSchemaObject(
+static SchemaEntry *findSchemaObject(
   SchemaEntry *aSchema,
   int nSchema,
   const char *zType,
@@ -756,7 +756,7 @@ static int hasSchemaObject(
     if( sqlite3_stricmp(aSchema[i].zName ? aSchema[i].zName : "", zName ? zName : "")!=0 ) continue;
     if( sqlite3_stricmp(aSchema[i].zTblName ? aSchema[i].zTblName : "",
                zTblName ? zTblName : "")!=0 ) continue;
-    return 1;
+    return &aSchema[i];
   }
   return 0;
 }
@@ -770,10 +770,10 @@ int replayDropsDisjointSchemaObject(
     const char *zType = aAncSchema[i].zType;
     if( !zType ) continue;
     if( strcmp(zType, "table")!=0 && strcmp(zType, "index")!=0 ) continue;
-    if( !hasSchemaObject(aTheirsSchema, nTheirsSchema,
-                         aAncSchema[i].zType,
-                         aAncSchema[i].zName,
-                         aAncSchema[i].zTblName) ){
+    if( !findSchemaObject(aTheirsSchema, nTheirsSchema,
+                          aAncSchema[i].zType,
+                          aAncSchema[i].zName,
+                          aAncSchema[i].zTblName) ){
       return 1;
     }
   }
@@ -914,14 +914,8 @@ struct TableEntry *findCatalogEntryBySchemaObject(
   const char *zName,
   const char *zTblName
 ){
-  int i;
-  for(i=0; i<nSchema; i++){
-    if( strcmp(aSchema[i].zType ? aSchema[i].zType : "", zType ? zType : "")!=0 ) continue;
-    if( sqlite3_stricmp(aSchema[i].zName ? aSchema[i].zName : "", zName ? zName : "")!=0 ) continue;
-    if( sqlite3_stricmp(aSchema[i].zTblName ? aSchema[i].zTblName : "", zTblName ? zTblName : "")!=0 ) continue;
-    return doltliteFindTableByNumber(aCat, nCat, aSchema[i].iRootpage);
-  }
-  return 0;
+  SchemaEntry *pSe = findSchemaObject(aSchema, nSchema, zType, zName, zTblName);
+  return pSe ? doltliteFindTableByNumber(aCat, nCat, pSe->iRootpage) : 0;
 }
 
 static int schemaChangesOverlapByName(
