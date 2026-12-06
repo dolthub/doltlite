@@ -1360,7 +1360,7 @@ void doltliteGetSessionWorkingSetBasis(sqlite3 *db, ProllyHash *pHash){
     memset(pHash, 0, sizeof(ProllyHash));
     return;
   }
-  chunkStoreGetWorkingSetBasis(cs, doltliteGetSessionBranch(db), pHash);
+  chunkStorePeekWorkingSetBasis(cs, doltliteGetSessionBranch(db), pHash);
 }
 
 /* The command replaces the working set it checked clean; a peer write since

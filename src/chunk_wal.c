@@ -470,8 +470,6 @@ static void csCaptureReplayState(ChunkStore *cs, ChunkStoreReplayState *pSaved){
   memset(pSaved, 0, sizeof(*pSaved));
   pSaved->aIndex = cs->index.aIndex;
   pSaved->nIndex = cs->index.nIndex;
-  pSaved->aIndexMmapBase = cs->index.aIndexMmapBase;
-  pSaved->aIndexMmapSize = cs->index.aIndexMmapSize;
   pSaved->lazy = cs->index.lazy;
   pSaved->refsHash = cs->refs.refsHash;
   pSaved->nChunks = cs->index.nChunks;
@@ -487,8 +485,6 @@ static void csCaptureReplayState(ChunkStore *cs, ChunkStoreReplayState *pSaved){
 static void csRestoreReplayState(ChunkStore *cs, const ChunkStoreReplayState *pSaved){
   cs->index.aIndex = pSaved->aIndex;
   cs->index.nIndex = pSaved->nIndex;
-  cs->index.aIndexMmapBase = pSaved->aIndexMmapBase;
-  cs->index.aIndexMmapSize = pSaved->aIndexMmapSize;
   cs->index.lazy = pSaved->lazy;
   cs->refs.refsHash = pSaved->refsHash;
   cs->index.nChunks = pSaved->nChunks;
@@ -501,8 +497,6 @@ void csCaptureReloadState(ChunkStore *cs, ChunkStoreReloadState *pSaved){
   memset(pSaved, 0, sizeof(*pSaved));
   pSaved->pFile = cs->file.pFile;
   pSaved->aIndex = cs->index.aIndex;
-  pSaved->aIndexMmapBase = cs->index.aIndexMmapBase;
-  pSaved->aIndexMmapSize = cs->index.aIndexMmapSize;
   csCaptureSavedRefsState(cs, &pSaved->refs);
 }
 
@@ -511,8 +505,7 @@ static void csReleaseReplayState(
   ChunkStoreReplayState *pSaved
 ){
   if( cs->index.aIndex!=pSaved->aIndex ){
-    csReleaseIndexBuf(pSaved->aIndex, pSaved->aIndexMmapBase,
-                       pSaved->aIndexMmapSize);
+    sqlite3_free(pSaved->aIndex);
   }
   csFreeSavedRefsState(&pSaved->refs);
   memset(pSaved, 0, sizeof(*pSaved));
@@ -524,7 +517,7 @@ static void csRollbackReplayState(
   int nPendingBefore
 ){
   if( cs->index.aIndex!=pSaved->aIndex ){
-    csReleaseIndexBuf(cs->index.aIndex, cs->index.aIndexMmapBase, cs->index.aIndexMmapSize);
+    sqlite3_free(cs->index.aIndex);
   }
   csRestoreReplayState(cs, pSaved);
   cs->staging.nPending = nPendingBefore;
@@ -571,8 +564,7 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
 
 void csFreeReloadState(ChunkStoreReloadState *pSaved){
   csCloseFile(pSaved->pFile);
-  csReleaseIndexBuf(pSaved->aIndex, pSaved->aIndexMmapBase,
-                     pSaved->aIndexMmapSize);
+  sqlite3_free(pSaved->aIndex);
   csFreeSavedRefsState(&pSaved->refs);
   memset(pSaved, 0, sizeof(*pSaved));
 }
@@ -981,8 +973,6 @@ static int csReplayWalFrom(
       if( rc != SQLITE_OK ) goto replay_error;
       cs->index.aIndex = aMerged;
       cs->index.nIndex = nMerged;
-      cs->index.aIndexMmapBase = 0;
-      cs->index.aIndexMmapSize = 0;
       cs->staging.nPending = 0;
       csPendHTClear(cs);
     }
@@ -1311,6 +1301,26 @@ static int csReadCheckpointDir(
   return SQLITE_OK;
 }
 
+static int csInstallWalCheckpointAndReplay(
+  ChunkStore *cs,
+  const u8 *aRoot,
+  i64 iRoot,
+  const WalState *pStamp,
+  i64 iEnd,
+  int *pLoaded
+){
+  int rc;
+  cs->index.nChunks = (int)CS_READ_U32(aRoot+1+CS_MANIFEST_CHUNK_COUNT_OFF);
+  memcpy(cs->refs.refsHash.data,
+         aRoot+1+CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+  walStateCopyCheckpoint(&cs->wal, pStamp);
+  cs->wal.nWalData = iRoot + 1 + CHUNK_MANIFEST_SIZE - cs->wal.iWalOffset;
+  rc = csReplayWalFrom(cs, pStamp->iCheckpointReplay, 0, 0, 0, iEnd);
+  if( rc!=SQLITE_OK ) return rc;
+  *pLoaded = 1;
+  return SQLITE_OK;
+}
+
 int csTryLoadWalCheckpoint(
   ChunkStore *cs,
   int *pLoaded,
@@ -1417,12 +1427,7 @@ int csTryLoadWalCheckpoint(
       rc = csVerifyIndexPageChunk(cs, aRun[i].iRootOffset, aRun[i].nRootSize,
                                   &aRun[i].rootHash, 1, 0);
     }
-    if( rc!=SQLITE_OK ){
-      if( rc!=SQLITE_NOMEM ){
-        csCheckpointSkipRange(&stamp, pSkipStart, pSkipEnd);
-      }
-      return rc==SQLITE_NOMEM ? rc : SQLITE_OK;
-    }
+    if( rc!=SQLITE_OK ) goto checkpoint_invalid;
 
     savedNChunks = cs->index.nChunks;
     savedRefsHash = cs->refs.refsHash;
@@ -1434,15 +1439,9 @@ int csTryLoadWalCheckpoint(
     cs->index.lazy.nRun = nRun;
     cs->index.lazy.nEntries = stamp.nCheckpointEntries;
     cs->index.lazy.active = 1;
-    cs->index.nChunks = (int)CS_READ_U32(
-        aRoot+1+CS_MANIFEST_CHUNK_COUNT_OFF);
-    memcpy(cs->refs.refsHash.data,
-           aRoot+1+CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
     stamp.nCheckpointRun = nRun;
     memcpy(stamp.aCheckpointRun, aRun, nRun*sizeof(aRun[0]));
-    walStateCopyCheckpoint(&cs->wal, &stamp);
-    cs->wal.nWalData = iRoot + (i64)sizeof(aRoot) - cs->wal.iWalOffset;
-    rc = csReplayWalFrom(cs, stamp.iCheckpointReplay, 0, 0, 0, iEnd);
+    rc = csInstallWalCheckpointAndReplay(cs, aRoot, iRoot, &stamp, iEnd, pLoaded);
     if( rc!=SQLITE_OK ){
       csIndexCacheFree(cs);
       memset(&cs->index.lazy, 0, sizeof(cs->index.lazy));
@@ -1451,12 +1450,8 @@ int csTryLoadWalCheckpoint(
       cs->wal = savedWal;
       cs->file.iFileSize = savedFileSize;
       cs->corruptMidStream = savedCorruptMidStream;
-      if( rc!=SQLITE_NOMEM ){
-        csCheckpointSkipRange(&stamp, pSkipStart, pSkipEnd);
-      }
-      return rc==SQLITE_NOMEM ? rc : SQLITE_OK;
+      goto checkpoint_invalid;
     }
-    *pLoaded = 1;
     return SQLITE_OK;
   }
   nIndex = (int)(stamp.nCheckpointIndex / CHUNK_INDEX_ENTRY_SIZE);
@@ -1506,20 +1501,11 @@ int csTryLoadWalCheckpoint(
   snapshotEntry.size = (int)stamp.nCheckpointIndex;
   nIndex = csCheckpointIndexInsert(aIndex, nIndex, &snapshotEntry);
   chunkIndexReplaceEntries(&cs->index, aIndex, nIndex);
-  cs->index.nChunks = (int)CS_READ_U32(
-      aRoot+1+CS_MANIFEST_CHUNK_COUNT_OFF);
-  memcpy(cs->refs.refsHash.data,
-         aRoot+1+CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
-  stamp.nCheckpointRun = 0;
-  walStateCopyCheckpoint(&cs->wal, &stamp);
   aIndex = 0;
   sqlite3_free(aBuf);
   aBuf = 0;
-  cs->wal.nWalData = iRoot + (i64)sizeof(aRoot) - cs->wal.iWalOffset;
-  rc = csReplayWalFrom(cs, stamp.iCheckpointReplay, 0, 0, 0, iEnd);
-  if( rc!=SQLITE_OK ) return rc;
-  *pLoaded = 1;
-  return SQLITE_OK;
+  stamp.nCheckpointRun = 0;
+  return csInstallWalCheckpointAndReplay(cs, aRoot, iRoot, &stamp, iEnd, pLoaded);
 
 checkpoint_invalid:
   sqlite3_free(aIndex);

@@ -962,21 +962,14 @@ static int csOpen(
     }
 #endif
     rc = csReadManifest(cs);
-    /* Stock defers NOTADB until first use; keep the garbage bytes. */
-    if( rc==SQLITE_NOTADB ){
-      cs->notADatabase = 1;
-      cs->index.nChunks = 0;
-      cs->index.iIndexOffset = 0;
-      cs->index.nIndexSize = 0;
-      cs->wal.iWalOffset = CHUNK_MANIFEST_SIZE;
-      csCaptureDamageFinger(cs);
-      csMarkRefsCommitted(cs);
-      return SQLITE_OK;
-    }
-    /* A damaged header is likewise surfaced on first use, never served. */
-    if( rc==SQLITE_CORRUPT ){
-      cs->corruptHeader = 1;
-      cs->corruptMidStream = 1;
+    /* Stock defers NOTADB and damaged headers until first use; keep bytes. */
+    if( rc==SQLITE_NOTADB || rc==SQLITE_CORRUPT ){
+      if( rc==SQLITE_NOTADB ){
+        cs->notADatabase = 1;
+      }else{
+        cs->corruptHeader = 1;
+        cs->corruptMidStream = 1;
+      }
       cs->index.nChunks = 0;
       cs->index.iIndexOffset = 0;
       cs->index.nIndexSize = 0;
@@ -1393,10 +1386,8 @@ int chunkStoreClose(ChunkStore *cs){
   }
   sqlite3_free(cs->file.zFilename);
   csIndexCacheFree(cs);
-  csReleaseIndexBuf(cs->index.aIndex, cs->index.aIndexMmapBase, cs->index.aIndexMmapSize);
+  sqlite3_free(cs->index.aIndex);
   cs->index.aIndex = 0;
-  cs->index.aIndexMmapBase = 0;
-  cs->index.aIndexMmapSize = 0;
   sqlite3_free(cs->aStoredHit);
   cs->aStoredHit = 0;
   cs->nStoredHit = cs->nStoredHitAlloc = 0;

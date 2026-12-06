@@ -269,15 +269,15 @@ static void testPendingHtResetAfterSweep(void){
   }
   rc = chunkStoreHas(&cs, &oldHashes[0], &has);
   check("sweep_ht_pre_has", rc==SQLITE_OK && has==1);
-  check("sweep_ht_pre_built", cs.staging.aPendingHT!=0
-        && cs.staging.nPendingHTBuilt==32);
+  check("sweep_ht_pre_built", cs.staging.pendingHT.aBucket!=0
+        && cs.staging.pendingHT.nBuilt==32);
 
   chunkStagingResetAfterSweep(&cs.staging);
-  check("sweep_ht_cleared", cs.staging.aPendingHT==0
-        && cs.staging.aPendingHTNext==0
-        && cs.staging.nPendingHTBuilt==0
-        && cs.staging.nPendingHTSize==0
-        && cs.staging.nPendingHTNextAlloc==0);
+  check("sweep_ht_cleared", cs.staging.pendingHT.aBucket==0
+        && cs.staging.pendingHT.aNext==0
+        && cs.staging.pendingHT.nBuilt==0
+        && cs.staging.pendingHT.nSize==0
+        && cs.staging.pendingHT.nNextAlloc==0);
 
   for(i=0; i<24; i++){
     rc = putI(&cs, 2000 + i, &newHashes[i]);

@@ -43,6 +43,24 @@ void chunkStagingCloseSpill(ChunkStaging *st){
   st->nSpillSize = 0;
 }
 
+static void csStagingHTClear(ChunkStagingHT *pHT){
+  sqlite3_free(pHT->aBucket);
+  sqlite3_free(pHT->aNext);
+  memset(pHT, 0, sizeof(*pHT));
+}
+
+static void csStagingHTReset(ChunkStagingHT *pHT){
+  int initSize = 1 << CS_PEND_HT_INIT_BITS;
+  if( pHT->nSize > initSize ){
+    csStagingHTClear(pHT);
+    return;
+  }
+  if( pHT->aBucket ){
+    memset(pHT->aBucket, 0xff, (size_t)pHT->nSize * sizeof(int));
+  }
+  pHT->nBuilt = 0;
+}
+
 void chunkStagingResetAfterSweep(ChunkStaging *st){
   st->nPending = 0;
   st->nRecent = 0;
@@ -50,229 +68,171 @@ void chunkStagingResetAfterSweep(ChunkStaging *st){
   st->iUncommittedStart = 0;
   st->iUncommittedBatchStart = 0;
   chunkStagingCloseSpill(st);
-  sqlite3_free(st->aPendingHT);
-  sqlite3_free(st->aPendingHTNext);
-  st->aPendingHT = 0;
-  st->aPendingHTNext = 0;
-  st->nPendingHTBuilt = 0;
-  st->nPendingHTNextAlloc = 0;
-  st->nPendingHTSize = 0;
-  sqlite3_free(st->aRecentHT);
-  sqlite3_free(st->aRecentHTNext);
-  st->aRecentHT = 0;
-  st->aRecentHTNext = 0;
-  st->nRecentHTBuilt = 0;
-  st->nRecentHTNextAlloc = 0;
-  st->nRecentHTSize = 0;
+  csStagingHTClear(&st->pendingHT);
+  csStagingHTClear(&st->recentHT);
   st->nWriteBuf = 0;
 }
 
-static u32 csPendBucket(const ProllyHash *h, int nHTMask){
+static SQLITE_INLINE u32 csPendBucket(const ProllyHash *h, int nHTMask){
   return ((u32)h->data[0] | ((u32)h->data[1]<<8)
         | ((u32)h->data[2]<<16) | ((u32)h->data[3]<<24)) & (u32)nHTMask;
 }
 
 void csPendHTClear(ChunkStore *cs){
-  sqlite3_free(cs->staging.aPendingHT);
-  sqlite3_free(cs->staging.aPendingHTNext);
-  cs->staging.aPendingHT = 0;
-  cs->staging.aPendingHTNext = 0;
-  cs->staging.nPendingHTBuilt = 0;
-  cs->staging.nPendingHTNextAlloc = 0;
-  cs->staging.nPendingHTSize = 0;
+  csStagingHTClear(&cs->staging.pendingHT);
 }
 
 void csPendHTReset(ChunkStore *cs){
-  int initSize = 1 << CS_PEND_HT_INIT_BITS;
-  if( cs->staging.nPendingHTSize > initSize ){
-    csPendHTClear(cs);
-    return;
-  }
-  if( cs->staging.aPendingHT ){
-    memset(cs->staging.aPendingHT, 0xff,
-           cs->staging.nPendingHTSize * sizeof(int));
-  }
-  cs->staging.nPendingHTBuilt = 0;
+  csStagingHTReset(&cs->staging.pendingHT);
 }
 
 void csRecentHTClear(ChunkStore *cs){
-  sqlite3_free(cs->staging.aRecentHT);
-  sqlite3_free(cs->staging.aRecentHTNext);
-  cs->staging.aRecentHT = 0;
-  cs->staging.aRecentHTNext = 0;
-  cs->staging.nRecentHTBuilt = 0;
-  cs->staging.nRecentHTSize = 0;
-  cs->staging.nRecentHTNextAlloc = 0;
+  csStagingHTClear(&cs->staging.recentHT);
 }
 
-static int csPendHTRebuild(ChunkStore *cs){
+static int csStagingHTEnsure(
+  ChunkStagingHT *pHT,
+  const ChunkIndexEntry *aEntry,
+  int nEntry,
+  int nEntryAlloc
+){
   int i;
-  memset(cs->staging.aPendingHT, 0xff, cs->staging.nPendingHTSize * sizeof(int));
-  for(i=0; i<cs->staging.nPending; i++){
-    u32 b = csPendBucket(&cs->staging.aPending[i].hash, cs->staging.nPendingHTSize - 1);
-    cs->staging.aPendingHTNext[i] = cs->staging.aPendingHT[b];
-    cs->staging.aPendingHT[b] = i;
+  if( nEntry==0 ) return SQLITE_OK;
+  if( !pHT->aBucket ){
+    int initSize = 1 << CS_PEND_HT_INIT_BITS;
+    pHT->aBucket = sqlite3_malloc(initSize * (int)sizeof(int));
+    if( !pHT->aBucket ) return SQLITE_NOMEM;
+    memset(pHT->aBucket, 0xff, (size_t)initSize * sizeof(int));
+    pHT->nSize = initSize;
+    pHT->nBuilt = 0;
   }
-  cs->staging.nPendingHTBuilt = cs->staging.nPending;
+  if( !pHT->aNext || nEntryAlloc > pHT->nNextAlloc ){
+    int nAlloc = nEntryAlloc > 0 ? nEntryAlloc : 64;
+    int *aNew = sqlite3_realloc(pHT->aNext, nAlloc * (int)sizeof(int));
+    if( !aNew ) return SQLITE_NOMEM;
+    pHT->aNext = aNew;
+    pHT->nNextAlloc = nAlloc;
+  }
+  if( nEntry > pHT->nSize * CS_PEND_HT_MAX_LOAD
+   && pHT->nSize <= (0x7fffffff / (int)sizeof(int)) / 4 ){
+    int newSize = pHT->nSize * 4;
+    int *aNew = sqlite3_realloc(pHT->aBucket, newSize * (int)sizeof(int));
+    if( aNew ){
+      /* Mask follows both reallocs. A larger size with uninit buckets
+      ** misses hits and treats garbage as next-indexes. */
+      pHT->aBucket = aNew;
+      pHT->nSize = newSize;
+      memset(pHT->aBucket, 0xff, (size_t)newSize * sizeof(int));
+      pHT->nBuilt = 0;
+    }
+  }
+  for(i=pHT->nBuilt; i<nEntry; i++){
+    u32 b = csPendBucket(&aEntry[i].hash, pHT->nSize - 1);
+    pHT->aNext[i] = pHT->aBucket[b];
+    pHT->aBucket[b] = i;
+  }
+  pHT->nBuilt = nEntry;
   return SQLITE_OK;
 }
 
-static int csPendHTEnsure(ChunkStore *cs){
+static int csStagingLinearScan(
+  const ChunkIndexEntry *aEntry,
+  int nEntry,
+  const ProllyHash *pHash,
+  int bReverse
+){
   int i;
-  if( cs->staging.nPending==0 ) return SQLITE_OK;
-  if( !cs->staging.aPendingHT ){
-    int initSize = 1 << CS_PEND_HT_INIT_BITS;
-    cs->staging.aPendingHT = sqlite3_malloc(initSize * (int)sizeof(int));
-    if( !cs->staging.aPendingHT ) return SQLITE_NOMEM;
-    memset(cs->staging.aPendingHT, 0xff, initSize * sizeof(int));
-    cs->staging.nPendingHTSize = initSize;
-    cs->staging.nPendingHTBuilt = 0;
-  }
-  if( cs->staging.nPending > cs->staging.nPendingHTSize * CS_PEND_HT_MAX_LOAD ){
-    int newSize = cs->staging.nPendingHTSize * 4;
-    int *aNew = sqlite3_realloc(cs->staging.aPendingHT, newSize * (int)sizeof(int));
-    if( aNew ){
-      cs->staging.aPendingHT = aNew;
-      if( !cs->staging.aPendingHTNext || cs->staging.nPendingAlloc > cs->staging.nPendingHTNextAlloc ){
-        int nAlloc = cs->staging.nPendingAlloc > 0 ? cs->staging.nPendingAlloc : 64;
-        int *aNew2 = sqlite3_realloc(cs->staging.aPendingHTNext, nAlloc*(int)sizeof(int));
-        if( !aNew2 ) return SQLITE_NOMEM;
-        cs->staging.aPendingHTNext = aNew2;
-        cs->staging.nPendingHTNextAlloc = nAlloc;
-      }
-      /* Mask follows both reallocs. A larger size with uninit buckets
-      ** misses hits and treats garbage as next-indexes. */
-      cs->staging.nPendingHTSize = newSize;
-      return csPendHTRebuild(cs);
+  if( bReverse ){
+    for(i=nEntry-1; i>=0; i--){
+      if( prollyHashCompare(&aEntry[i].hash, pHash)==0 ) return i;
     }
+  }else{
+    for(i=0; i<nEntry; i++){
+      if( prollyHashCompare(&aEntry[i].hash, pHash)==0 ) return i;
+    }
+  }
+  return -1;
+}
 
+static int csStagingHTSearch(
+  ChunkStagingHT *pHT,
+  const ChunkIndexEntry *aEntry,
+  int nEntry,
+  int nEntryAlloc,
+  int nMinCount,
+  int bReverse,
+  const ProllyHash *pHash,
+  int *pIdx
+){
+  int i;
+  u32 b;
+  int rc;
+  *pIdx = -1;
+  if( nEntry==0 ) return SQLITE_OK;
+  if( nEntry < nMinCount ){
+    *pIdx = csStagingLinearScan(aEntry, nEntry, pHash, bReverse);
+    return SQLITE_OK;
   }
-  if( !cs->staging.aPendingHTNext || cs->staging.nPendingAlloc > cs->staging.nPendingHTNextAlloc ){
-    int nAlloc = cs->staging.nPendingAlloc > 0 ? cs->staging.nPendingAlloc : 64;
-    int *aNew = sqlite3_realloc(cs->staging.aPendingHTNext, nAlloc*(int)sizeof(int));
-    if( !aNew ) return SQLITE_NOMEM;
-    cs->staging.aPendingHTNext = aNew;
-    cs->staging.nPendingHTNextAlloc = nAlloc;
+  rc = csStagingHTEnsure(pHT, aEntry, nEntry, nEntryAlloc);
+  if( rc!=SQLITE_OK ){
+    *pIdx = csStagingLinearScan(aEntry, nEntry, pHash, bReverse);
+    return *pIdx>=0 ? SQLITE_OK : rc;
   }
-
-  for(i=cs->staging.nPendingHTBuilt; i<cs->staging.nPending; i++){
-    u32 b = csPendBucket(&cs->staging.aPending[i].hash, cs->staging.nPendingHTSize - 1);
-    cs->staging.aPendingHTNext[i] = cs->staging.aPendingHT[b];
-    cs->staging.aPendingHT[b] = i;
+  b = csPendBucket(pHash, pHT->nSize - 1);
+  i = pHT->aBucket[b];
+  while( i>=0 ){
+    if( prollyHashCompare(&aEntry[i].hash, pHash)==0 ){
+      *pIdx = i;
+      return SQLITE_OK;
+    }
+    i = pHT->aNext[i];
   }
-  cs->staging.nPendingHTBuilt = cs->staging.nPending;
   return SQLITE_OK;
 }
 
 int csSearchPending(ChunkStore *cs, const ProllyHash *pHash, int *pIdx){
-  int i; u32 b; int rc;
   assert( cs!=0 && pHash!=0 && pIdx!=0 );
   assert( cs->staging.nPending>=0 && cs->staging.nPending<=cs->staging.nPendingAlloc );
-  *pIdx = -1;
-  if( cs->staging.nPending==0 ) return SQLITE_OK;
-  if( cs->staging.nPending < CS_PEND_HT_MIN_COUNT ){
-    for(i=0; i<cs->staging.nPending; i++){
-      if( prollyHashCompare(&cs->staging.aPending[i].hash, pHash)==0 ){
-        *pIdx = i;
-        return SQLITE_OK;
-      }
-    }
-    return SQLITE_OK;
-  }
-  rc = csPendHTEnsure(cs);
-  if( rc!=SQLITE_OK ){
-
-    for(i=0; i<cs->staging.nPending; i++){
-      if( prollyHashCompare(&cs->staging.aPending[i].hash, pHash)==0 ){
-        *pIdx = i;
-        return SQLITE_OK;
-      }
-    }
-    return rc;
-  }
-  b = csPendBucket(pHash, cs->staging.nPendingHTSize - 1);
-  i = cs->staging.aPendingHT[b];
-  while( i>=0 ){
-    if( prollyHashCompare(&cs->staging.aPending[i].hash, pHash)==0 ){
-      *pIdx = i;
-      return SQLITE_OK;
-    }
-    i = cs->staging.aPendingHTNext[i];
-  }
-  return SQLITE_OK;
-}
-
-static int csRecentHTEnsure(ChunkStore *cs){
-  int i;
-  if( cs->staging.nRecent==0 ) return SQLITE_OK;
-  if( !cs->staging.aRecentHT ){
-    int initSize = 1 << CS_PEND_HT_INIT_BITS;
-    cs->staging.aRecentHT = sqlite3_malloc(initSize * (int)sizeof(int));
-    if( !cs->staging.aRecentHT ) return SQLITE_NOMEM;
-    memset(cs->staging.aRecentHT, 0xff, initSize * sizeof(int));
-    cs->staging.nRecentHTSize = initSize;
-    cs->staging.nRecentHTBuilt = 0;
-  }
-  if( cs->staging.nRecent > cs->staging.nRecentHTSize * CS_PEND_HT_MAX_LOAD ){
-    int newSize = cs->staging.nRecentHTSize * 4;
-    int *aNew = sqlite3_realloc(cs->staging.aRecentHT, newSize * (int)sizeof(int));
-    if( !aNew ) return SQLITE_NOMEM;
-    cs->staging.aRecentHT = aNew;
-    cs->staging.nRecentHTSize = newSize;
-    memset(cs->staging.aRecentHT, 0xff, cs->staging.nRecentHTSize * sizeof(int));
-    cs->staging.nRecentHTBuilt = 0;
-  }
-  if( !cs->staging.aRecentHTNext || cs->staging.nRecentAlloc > cs->staging.nRecentHTNextAlloc ){
-    int nAlloc = cs->staging.nRecentAlloc > 0 ? cs->staging.nRecentAlloc : 64;
-    int *aNew = sqlite3_realloc(cs->staging.aRecentHTNext, nAlloc*(int)sizeof(int));
-    if( !aNew ) return SQLITE_NOMEM;
-    cs->staging.aRecentHTNext = aNew;
-    cs->staging.nRecentHTNextAlloc = nAlloc;
-  }
-  for(i=cs->staging.nRecentHTBuilt; i<cs->staging.nRecent; i++){
-    u32 b = csPendBucket(&cs->staging.aRecent[i].hash, cs->staging.nRecentHTSize - 1);
-    cs->staging.aRecentHTNext[i] = cs->staging.aRecentHT[b];
-    cs->staging.aRecentHT[b] = i;
-  }
-  cs->staging.nRecentHTBuilt = cs->staging.nRecent;
-  return SQLITE_OK;
+  return csStagingHTSearch(&cs->staging.pendingHT,
+                           cs->staging.aPending, cs->staging.nPending,
+                           cs->staging.nPendingAlloc, CS_PEND_HT_MIN_COUNT,
+                           0, pHash, pIdx);
 }
 
 int csSearchRecent(ChunkStore *cs, const ProllyHash *pHash, int *pIdx){
-  int i; u32 b; int rc;
   assert( cs!=0 && pHash!=0 && pIdx!=0 );
   assert( cs->staging.nRecent>=0 && cs->staging.nRecent<=cs->staging.nRecentAlloc );
   assert( cs->staging.nRecentUncommitted>=0
        && cs->staging.nRecentUncommitted<=cs->staging.nRecent );
-  *pIdx = -1;
-  if( cs->staging.nRecent==0 ) return SQLITE_OK;
-  if( cs->staging.nRecent < CS_RECENT_HT_MIN_COUNT ){
-    for(i=cs->staging.nRecent-1; i>=0; i--){
-      if( prollyHashCompare(&cs->staging.aRecent[i].hash, pHash)==0 ){
-        *pIdx = i;
-        return SQLITE_OK;
-      }
-    }
-    return SQLITE_OK;
-  }
-  rc = csRecentHTEnsure(cs);
-  if( rc!=SQLITE_OK ){
-    for(i=cs->staging.nRecent-1; i>=0; i--){
-      if( prollyHashCompare(&cs->staging.aRecent[i].hash, pHash)==0 ){
-        *pIdx = i;
-        return SQLITE_OK;
-      }
-    }
-    return rc;
-  }
-  b = csPendBucket(pHash, cs->staging.nRecentHTSize - 1);
-  i = cs->staging.aRecentHT[b];
-  while( i>=0 ){
-    if( prollyHashCompare(&cs->staging.aRecent[i].hash, pHash)==0 ){
-      *pIdx = i;
-      return SQLITE_OK;
-    }
-    i = cs->staging.aRecentHTNext[i];
+  return csStagingHTSearch(&cs->staging.recentHT,
+                           cs->staging.aRecent, cs->staging.nRecent,
+                           cs->staging.nRecentAlloc, CS_RECENT_HT_MIN_COUNT,
+                           1, pHash, pIdx);
+}
+
+static int csGrowEntryPair(
+  ChunkIndexEntry **paEntry,
+  i64 **paZeroTail,
+  int *pnAlloc,
+  i64 nNeed
+){
+  if( nNeed > *pnAlloc ){
+    i64 nNew = *pnAlloc ? (i64)(*pnAlloc) * 2 : CS_INIT_PENDING_ALLOC;
+    ChunkIndexEntry *aNew;
+    i64 *aNewZ;
+    while( nNew < nNeed ) nNew *= 2;
+    if( nNew > (i64)0x7fffffff/(i64)sizeof(ChunkIndexEntry) ) return SQLITE_NOMEM;
+    aNew = (ChunkIndexEntry *)sqlite3_realloc64(
+      *paEntry, (sqlite3_uint64)nNew * sizeof(ChunkIndexEntry)
+    );
+    if( aNew == 0 ) return SQLITE_NOMEM;
+    *paEntry = aNew;
+    aNewZ = (i64 *)sqlite3_realloc64(
+      *paZeroTail, (sqlite3_uint64)nNew * sizeof(i64)
+    );
+    if( aNewZ == 0 ) return SQLITE_NOMEM;
+    *paZeroTail = aNewZ;
+    *pnAlloc = (int)nNew;
   }
   return SQLITE_OK;
 }
@@ -280,53 +240,18 @@ int csSearchRecent(ChunkStore *cs, const ProllyHash *pHash, int *pIdx){
 int csGrowPending(ChunkStore *cs){
   assert( cs!=0 );
   assert( cs->staging.nPending>=0 && cs->staging.nPending<=cs->staging.nPendingAlloc );
-  if( cs->staging.nPending >= cs->staging.nPendingAlloc ){
-    i64 nNew = cs->staging.nPendingAlloc ? (i64)cs->staging.nPendingAlloc * 2
-                                         : CS_INIT_PENDING_ALLOC;
-    ChunkIndexEntry *aNew;
-    i64 *aNewZ;
-    if( nNew > (i64)0x7fffffff/(i64)sizeof(ChunkIndexEntry) ) return SQLITE_NOMEM;
-    aNew = (ChunkIndexEntry *)sqlite3_realloc64(
-      cs->staging.aPending, (sqlite3_uint64)nNew * sizeof(ChunkIndexEntry)
-    );
-    if( aNew == 0 ) return SQLITE_NOMEM;
-    cs->staging.aPending = aNew;
-    aNewZ = (i64 *)sqlite3_realloc64(
-      cs->staging.aPendingZeroTail, (sqlite3_uint64)nNew * sizeof(i64)
-    );
-    if( aNewZ == 0 ) return SQLITE_NOMEM;
-    cs->staging.aPendingZeroTail = aNewZ;
-    cs->staging.nPendingAlloc = (int)nNew;
-  }
-  return SQLITE_OK;
+  return csGrowEntryPair(&cs->staging.aPending, &cs->staging.aPendingZeroTail,
+                         &cs->staging.nPendingAlloc,
+                         (i64)cs->staging.nPending + 1);
 }
 
 int csGrowRecent(ChunkStore *cs, int nAdd){
-  i64 nNeed;
   assert( cs!=0 );
   assert( nAdd>=0 );
   assert( cs->staging.nRecent>=0 && cs->staging.nRecent<=cs->staging.nRecentAlloc );
-  nNeed = (i64)cs->staging.nRecent + nAdd;
-  if( nNeed > cs->staging.nRecentAlloc ){
-    i64 nNew = cs->staging.nRecentAlloc ? (i64)cs->staging.nRecentAlloc * 2
-                                        : CS_INIT_PENDING_ALLOC;
-    ChunkIndexEntry *aNew;
-    i64 *aNewZ;
-    while( nNew < nNeed ) nNew *= 2;
-    if( nNew > (i64)0x7fffffff/(i64)sizeof(ChunkIndexEntry) ) return SQLITE_NOMEM;
-    aNew = (ChunkIndexEntry *)sqlite3_realloc64(
-      cs->staging.aRecent, (sqlite3_uint64)nNew * sizeof(ChunkIndexEntry)
-    );
-    if( aNew == 0 ) return SQLITE_NOMEM;
-    cs->staging.aRecent = aNew;
-    aNewZ = (i64 *)sqlite3_realloc64(
-      cs->staging.aRecentZeroTail, (sqlite3_uint64)nNew * sizeof(i64)
-    );
-    if( aNewZ == 0 ) return SQLITE_NOMEM;
-    cs->staging.aRecentZeroTail = aNewZ;
-    cs->staging.nRecentAlloc = (int)nNew;
-  }
-  return SQLITE_OK;
+  return csGrowEntryPair(&cs->staging.aRecent, &cs->staging.aRecentZeroTail,
+                         &cs->staging.nRecentAlloc,
+                         (i64)cs->staging.nRecent + nAdd);
 }
 
 int csGrowWriteBuf(ChunkStore *cs, i64 nNeeded){

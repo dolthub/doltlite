@@ -29,8 +29,6 @@ struct WalState {
 struct ChunkStoreReplayState {
   ChunkIndexEntry *aIndex;
   int nIndex;
-  void *aIndexMmapBase;
-  i64 aIndexMmapSize;
   ChunkIndexLazy lazy;
   SavedRefsState refs;
   /* Value state the replay loop mutates in place. Rollback must restore
@@ -46,8 +44,6 @@ struct ChunkStoreReplayState {
 struct ChunkStoreReloadState {
   sqlite3_file *pFile;
   ChunkIndexEntry *aIndex;
-  void *aIndexMmapBase;
-  i64 aIndexMmapSize;
   SavedRefsState refs;
 };
 

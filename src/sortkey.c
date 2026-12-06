@@ -27,6 +27,22 @@ static sqlite3_int64 skRecordHeaderSize(sqlite3_int64 nHdrBody){
   return nHdrBody + nHdrLen;
 }
 
+static SQLITE_INLINE int skEnsureBuf(
+  u8 **ppBuf,
+  int *pnAlloc,
+  int nNeed,
+  int nMinAlloc
+){
+  int nAlloc = nNeed < nMinAlloc ? nMinAlloc : nNeed;
+  if( *pnAlloc < nAlloc ){
+    u8 *pNew = (u8*)sqlite3_realloc64(*ppBuf, (sqlite3_uint64)nAlloc);
+    if( !pNew ) return SQLITE_NOMEM;
+    *ppBuf = pNew;
+    *pnAlloc = nAlloc;
+  }
+  return SQLITE_OK;
+}
+
 static u8 serialTypeTag(u32 serialType){
   if( serialType == 0 ) return SORTKEY_NULL;
   if( serialType <= 6 || serialType == 8 || serialType == 9 ){
@@ -274,6 +290,54 @@ static int encodeText(u8 *pOut, const u8 *pData, u32 nData, int coll){
   return pos;
 }
 
+static SQLITE_INLINE int sortKeyEncodeOrSizeField(
+  u32 serialType,
+  const u8 *pField,
+  u32 fieldLen,
+  const KeyInfo *pKeyInfo,
+  int iCol,
+  u8 *pOut,
+  int *pOutPos,
+  sqlite3_int64 *pOutSize
+){
+  int coll = collFromKeyInfo(pKeyInfo, iCol);
+  int desc = descFromKeyInfo(pKeyInfo, iCol);
+  if( pOut ){
+    u8 tag = serialTypeTag(serialType);
+    int outPos = *pOutPos;
+    int fieldStart = outPos;
+    switch( tag ){
+      case SORTKEY_NULL:
+        pOut[outPos++] = SORTKEY_NULL;
+        break;
+      case SORTKEY_NUM:
+        outPos += encodeNumeric(pOut + outPos, serialType, pField, fieldLen, desc);
+        break;
+      case SORTKEY_TEXT:
+        outPos += encodeText(pOut + outPos, pField, fieldLen, coll);
+        break;
+      case SORTKEY_BLOB:
+        outPos += encodeVarLen(pOut + outPos, tag, pField, fieldLen);
+        break;
+      default:
+        pOut[outPos++] = SORTKEY_NULL;
+        break;
+    }
+    if( desc ){
+      invertSortKeyBytes(pOut + fieldStart, outPos - fieldStart);
+    }
+    *pOutPos = outPos;
+  }else{
+    sqlite3_int64 nFieldSize = encodedFieldSize(
+        serialType, pField, fieldLen, coll, desc);
+    if( nFieldSize > INT_MAX || *pOutSize > INT_MAX - nFieldSize ){
+      return -2;
+    }
+    *pOutSize += nFieldSize;
+  }
+  return 0;
+}
+
 static int sortKeyEncode(const u8 *pRec, int nRec, u8 *pOut, int nMaxFields,
                          const KeyInfo *pKeyInfo){
   u32 hdrSize;
@@ -296,7 +360,6 @@ static int sortKeyEncode(const u8 *pRec, int nRec, u8 *pOut, int nMaxFields,
     u32 serialType;
     u32 fieldLen;
     const u8 *pField;
-    int coll;
     int n;
 
     if( nMaxFields > 0 && nField >= nMaxFields ) break;
@@ -308,39 +371,10 @@ static int sortKeyEncode(const u8 *pRec, int nRec, u8 *pOut, int nMaxFields,
 
     if( fieldLen > (u32)nRec - dataOff ) return -1;
     pField = pRec + dataOff;
-    coll = collFromKeyInfo(pKeyInfo, nField);
 
-    if( pOut ){
-      u8 tag = serialTypeTag(serialType);
-      int fieldStart = outPos;
-      switch( tag ){
-        case SORTKEY_NULL:
-          pOut[outPos++] = SORTKEY_NULL;
-          break;
-        case SORTKEY_NUM:
-          outPos += encodeNumeric(pOut + outPos, serialType, pField, fieldLen,
-                                  descFromKeyInfo(pKeyInfo, nField));
-          break;
-        case SORTKEY_TEXT:
-          outPos += encodeText(pOut + outPos, pField, fieldLen, coll);
-          break;
-        case SORTKEY_BLOB:
-          outPos += encodeVarLen(pOut + outPos, tag, pField, fieldLen);
-          break;
-        default:
-          pOut[outPos++] = SORTKEY_NULL;
-          break;
-      }
-      if( descFromKeyInfo(pKeyInfo, nField) ){
-        invertSortKeyBytes(pOut + fieldStart, outPos - fieldStart);
-      }
-    }else{
-      sqlite3_int64 nFieldSize = encodedFieldSize(
-          serialType, pField, fieldLen, coll, descFromKeyInfo(pKeyInfo, nField));
-      if( nFieldSize > INT_MAX || outSize > INT_MAX - nFieldSize ){
-        return -2;
-      }
-      outSize += nFieldSize;
+    if( sortKeyEncodeOrSizeField(serialType, pField, fieldLen, pKeyInfo,
+                                 nField, pOut, &outPos, &outSize) < 0 ){
+      return -2;
     }
 
     dataOff += fieldLen;
@@ -368,6 +402,44 @@ int sortKeyPrefixSuccessor(const u8 *pKey, int nKey, u8 **ppOut, int *pnOut){
   return SQLITE_OK;
 }
 
+static SQLITE_INLINE int sortKeyEmitSingleBinaryFast(
+  u8 tag,
+  const u8 *pData,
+  u32 nData,
+  u8 **ppBuf,
+  int *pnAlloc,
+  int *pnOut
+){
+  int hasZero;
+  int nSize;
+  int rc;
+  u8 *pOut;
+
+  hasZero = nData>0 && memchr(pData, 0, nData)!=0;
+  if( hasZero ){
+    if( nData>64 ) return SQLITE_NOTFOUND;
+    if( nData > (u32)((INT_MAX - 3) / 2) ) return SQLITE_TOOBIG;
+    nSize = (int)nData * 2 + 3;
+  }else{
+    if( nData > (u32)INT_MAX - 3 ) return SQLITE_TOOBIG;
+    nSize = (int)nData + 3;
+  }
+  rc = skEnsureBuf(ppBuf, pnAlloc, nSize, 64);
+  if( rc!=SQLITE_OK ) return rc;
+
+  pOut = *ppBuf;
+  if( hasZero ){
+    *pnOut = encodeVarLen(pOut, tag, pData, nData);
+  }else{
+    pOut[0] = tag;
+    if( nData>0 ) memcpy(pOut + 1, pData, nData);
+    pOut[1 + nData] = 0x00;
+    pOut[2 + nData] = 0x00;
+    *pnOut = nSize;
+  }
+  return SQLITE_OK;
+}
+
 static int sortKeyFromSingleBinaryFieldFast(
   const u8 *pRec, int nRec, int nKeyField, const KeyInfo *pKeyInfo,
   u8 **ppBuf, int *pnAlloc, int *pnOut
@@ -378,10 +450,6 @@ static int sortKeyFromSingleBinaryFieldFast(
   u32 fieldLen;
   u32 dataOff;
   u8 tag;
-  int nSize;
-  int nAlloc;
-  u8 *pOut;
-  int hasZero;
 
   if( !pRec || nKeyField>1 || nRec<=0 ) return SQLITE_NOTFOUND;
   if( descFromKeyInfo(pKeyInfo, 0) ) return SQLITE_NOTFOUND;
@@ -412,34 +480,8 @@ static int sortKeyFromSingleBinaryFieldFast(
   }else if( tag!=SORTKEY_BLOB ){
     return SQLITE_NOTFOUND;
   }
-  hasZero = fieldLen>0 && memchr(pRec + dataOff, 0, fieldLen)!=0;
-  if( hasZero ){
-    if( fieldLen>64 ) return SQLITE_NOTFOUND;
-    if( fieldLen > (u32)((INT_MAX - 3) / 2) ) return SQLITE_TOOBIG;
-    nSize = (int)fieldLen * 2 + 3;
-  }else{
-    if( fieldLen > (u32)INT_MAX - 3 ) return SQLITE_TOOBIG;
-    nSize = (int)fieldLen + 3;
-  }
-  nAlloc = nSize < 64 ? 64 : nSize;
-  if( *pnAlloc < nAlloc ){
-    u8 *pNew = (u8*)sqlite3_realloc64(*ppBuf, (sqlite3_uint64)nAlloc);
-    if( !pNew ) return SQLITE_NOMEM;
-    *ppBuf = pNew;
-    *pnAlloc = nAlloc;
-  }
-
-  pOut = *ppBuf;
-  if( hasZero ){
-    *pnOut = encodeVarLen(pOut, tag, pRec + dataOff, fieldLen);
-  }else{
-    pOut[0] = tag;
-    if( fieldLen>0 ) memcpy(pOut + 1, pRec + dataOff, fieldLen);
-    pOut[1 + fieldLen] = 0x00;
-    pOut[2 + fieldLen] = 0x00;
-    *pnOut = nSize;
-  }
-  return SQLITE_OK;
+  return sortKeyEmitSingleBinaryFast(
+      tag, pRec + dataOff, fieldLen, ppBuf, pnAlloc, pnOut);
 }
 
 int sortKeyFromRecordPrefixCollBuffer(
@@ -447,7 +489,6 @@ int sortKeyFromRecordPrefixCollBuffer(
   u8 **ppBuf, int *pnAlloc, int *pnOut
 ){
   int nSize;
-  int nAlloc;
   int rc;
 
   *pnOut = 0;
@@ -460,13 +501,8 @@ int sortKeyFromRecordPrefixCollBuffer(
   if( nSize == -2 ) return SQLITE_TOOBIG;
   if( nSize < 0 ) return SQLITE_CORRUPT;
 
-  nAlloc = nSize < 64 ? 64 : nSize;
-  if( *pnAlloc < nAlloc ){
-    u8 *pNew = (u8*)sqlite3_realloc64(*ppBuf, (sqlite3_uint64)nAlloc);
-    if( !pNew ) return SQLITE_NOMEM;
-    *ppBuf = pNew;
-    *pnAlloc = nAlloc;
-  }
+  rc = skEnsureBuf(ppBuf, pnAlloc, nSize, 64);
+  if( rc!=SQLITE_OK ) return rc;
 
   if( nSize != sortKeyEncode(pRec, nRec, *ppBuf, nKeyField, pKeyInfo) ){
     return SQLITE_CORRUPT;
@@ -540,7 +576,6 @@ static int sortKeyEncodeMemArray(
     u32 fieldLen;
     u8 aNum[8];
     const u8 *pField;
-    int coll;
     int rc = sortKeyMemSerialType(pMem, &serialType, &fieldLen);
     if( rc==SQLITE_NOMEM ) return -4;
     if( rc==SQLITE_NOTFOUND ) return -3;
@@ -562,38 +597,9 @@ static int sortKeyEncodeMemArray(
       pField = aNum;
     }
 
-    coll = collFromKeyInfo(pKeyInfo, i);
-    if( pOut ){
-      u8 tag = serialTypeTag(serialType);
-      int fieldStart = outPos;
-      switch( tag ){
-        case SORTKEY_NULL:
-          pOut[outPos++] = SORTKEY_NULL;
-          break;
-        case SORTKEY_NUM:
-          outPos += encodeNumeric(pOut + outPos, serialType, pField, fieldLen,
-                                  descFromKeyInfo(pKeyInfo, i));
-          break;
-        case SORTKEY_TEXT:
-          outPos += encodeText(pOut + outPos, pField, fieldLen, coll);
-          break;
-        case SORTKEY_BLOB:
-          outPos += encodeVarLen(pOut + outPos, tag, pField, fieldLen);
-          break;
-        default:
-          pOut[outPos++] = SORTKEY_NULL;
-          break;
-      }
-      if( descFromKeyInfo(pKeyInfo, i) ){
-        invertSortKeyBytes(pOut + fieldStart, outPos - fieldStart);
-      }
-    }else{
-      sqlite3_int64 nFieldSize = encodedFieldSize(
-          serialType, pField, fieldLen, coll, descFromKeyInfo(pKeyInfo, i));
-      if( nFieldSize > INT_MAX || outSize > INT_MAX - nFieldSize ){
-        return -2;
-      }
-      outSize += nFieldSize;
+    if( sortKeyEncodeOrSizeField(serialType, pField, fieldLen, pKeyInfo,
+                                 i, pOut, &outPos, &outSize) < 0 ){
+      return -2;
     }
   }
 
@@ -612,10 +618,6 @@ static int sortKeyFromSingleBinaryMemFast(
   Mem *pMem;
   int flags;
   u8 tag;
-  int nSize;
-  int nAlloc;
-  u8 *pOut;
-  int hasZero;
 
   if( !aMem || nMem<1 || nKeyField>1 ) return SQLITE_NOTFOUND;
   if( nKeyField<=0 && nMem!=1 ) return SQLITE_NOTFOUND;
@@ -641,34 +643,8 @@ static int sortKeyFromSingleBinaryMemFast(
   }
   if( (u32)pMem->n > SORTKEY_MAX_VARLEN ) return SQLITE_TOOBIG;
 
-  hasZero = pMem->n>0 && memchr(pMem->z, 0, (size_t)pMem->n)!=0;
-  if( hasZero ){
-    if( pMem->n>64 ) return SQLITE_NOTFOUND;
-    if( pMem->n > (INT_MAX - 3) / 2 ) return SQLITE_TOOBIG;
-    nSize = pMem->n * 2 + 3;
-  }else{
-    if( pMem->n > INT_MAX - 3 ) return SQLITE_TOOBIG;
-    nSize = pMem->n + 3;
-  }
-  nAlloc = nSize < 64 ? 64 : nSize;
-  if( *pnAlloc < nAlloc ){
-    u8 *pNew = (u8*)sqlite3_realloc64(*ppBuf, (sqlite3_uint64)nAlloc);
-    if( !pNew ) return SQLITE_NOMEM;
-    *ppBuf = pNew;
-    *pnAlloc = nAlloc;
-  }
-
-  pOut = *ppBuf;
-  if( hasZero ){
-    *pnOut = encodeVarLen(pOut, tag, (const u8*)pMem->z, (u32)pMem->n);
-  }else{
-    pOut[0] = tag;
-    if( pMem->n>0 ) memcpy(pOut + 1, pMem->z, (size_t)pMem->n);
-    pOut[1 + pMem->n] = 0x00;
-    pOut[2 + pMem->n] = 0x00;
-    *pnOut = nSize;
-  }
-  return SQLITE_OK;
+  return sortKeyEmitSingleBinaryFast(
+      tag, (const u8*)pMem->z, (u32)pMem->n, ppBuf, pnAlloc, pnOut);
 }
 
 int sortKeyFromMemPrefixCollBuffer(
@@ -677,7 +653,6 @@ int sortKeyFromMemPrefixCollBuffer(
 ){
   int nSize;
   int nWritten;
-  int nAlloc;
   int rc;
 
   *pnOut = 0;
@@ -693,13 +668,8 @@ int sortKeyFromMemPrefixCollBuffer(
   if( nSize == -2 ) return SQLITE_TOOBIG;
   if( nSize < 0 ) return SQLITE_CORRUPT;
 
-  nAlloc = nSize < 64 ? 64 : nSize;
-  if( *pnAlloc < nAlloc ){
-    u8 *pNew = (u8*)sqlite3_realloc64(*ppBuf, (sqlite3_uint64)nAlloc);
-    if( !pNew ) return SQLITE_NOMEM;
-    *ppBuf = pNew;
-    *pnAlloc = nAlloc;
-  }
+  rc = skEnsureBuf(ppBuf, pnAlloc, nSize, 64);
+  if( rc!=SQLITE_OK ) return rc;
 
   nWritten = sortKeyEncodeMemArray(aMem, nMem, nKeyField, pKeyInfo, *ppBuf);
   if( nWritten == -4 ) return SQLITE_NOMEM;
@@ -767,6 +737,55 @@ int sortKeyFromInt64(i64 v, u8 *pOut, int *pnOut){
 
 
 
+/* Decode a numeric sortkey payload (without leading SORTKEY_NUM tag).
+** Returns 1 if REAL (written to *pReal and big-endian IEEE bytes to pBeBuf
+** when non-NULL), or 0 if INTEGER (*pInt). */
+static SQLITE_INLINE int decodeNumericSortKeyRaw(
+  const u8 *pIn,
+  int nIn,
+  i64 *pInt,
+  double *pReal,
+  u8 *pBeBuf
+){
+  u8 buf[8];
+  double d;
+  u64 x;
+  int i;
+
+  if( nIn>=17 && (pIn[8]==0x01 || pIn[8]==0x80) ){
+    u64 u = ((u64)pIn[9] << 56) | ((u64)pIn[10] << 48)
+          | ((u64)pIn[11] << 40) | ((u64)pIn[12] << 32)
+          | ((u64)pIn[13] << 24) | ((u64)pIn[14] << 16)
+          | ((u64)pIn[15] << 8)  | (u64)pIn[16];
+    *pInt = (i64)(u ^ ((u64)1 << 63));
+    return 0;
+  }
+
+  memcpy(buf, pIn, 8);
+  if( buf[0] & 0x80 ){
+    buf[0] ^= 0x80;
+  }else{
+    for(i = 0; i < 8; i++) buf[i] = ~buf[i];
+  }
+
+  x = ((u64)buf[0] << 56) | ((u64)buf[1] << 48)
+    | ((u64)buf[2] << 40) | ((u64)buf[3] << 32)
+    | ((u64)buf[4] << 24) | ((u64)buf[5] << 16)
+    | ((u64)buf[6] << 8)  | (u64)buf[7];
+  memcpy(&d, &x, 8);
+
+  if( d >= -9223372036854775808.0 && d < 9223372036854775808.0 ){
+    i64 iv = (i64)d;
+    if( (double)iv == d ){
+      *pInt = iv;
+      return 0;
+    }
+  }
+  if( pReal ) *pReal = d;
+  if( pBeBuf ) memcpy(pBeBuf, buf, 8);
+  return 1;
+}
+
 static SQLITE_INLINE void decodeNumericSortKeyToRecord(
   const u8 *pIn,
   int nIn,
@@ -774,46 +793,14 @@ static SQLITE_INLINE void decodeNumericSortKeyToRecord(
   u32 *pLen,
   u8 *pOut
 ){
-  u8 buf[8];
-  double d;
-  u64 x;
-  int i;
-
-  if( nIn>=17 && (pIn[8]==0x01 || pIn[8]==0x80) ){
-    u64 u = ((u64)pIn[9] << 56) | ((u64)pIn[10] << 48)
-          | ((u64)pIn[11] << 40) | ((u64)pIn[12] << 32)
-          | ((u64)pIn[13] << 24) | ((u64)pIn[14] << 16)
-          | ((u64)pIn[15] << 8)  | (u64)pIn[16];
-    i64 iv = (i64)(u ^ ((u64)1 << 63));
+  i64 iv = 0;
+  if( decodeNumericSortKeyRaw(pIn, nIn, &iv, 0, pOut) ){
+    *pType = 7;
+    *pLen = 8;
+  }else{
     dlIpkSerialType(iv, pType, pLen);
     dlIpkWriteBE(pOut, iv, (int)*pLen);
-    return;
   }
-
-  memcpy(buf, pIn, 8);
-  if( buf[0] & 0x80 ){
-    buf[0] ^= 0x80;
-  }else{
-    for(i = 0; i < 8; i++) buf[i] = ~buf[i];
-  }
-
-  x = ((u64)buf[0] << 56) | ((u64)buf[1] << 48)
-    | ((u64)buf[2] << 40) | ((u64)buf[3] << 32)
-    | ((u64)buf[4] << 24) | ((u64)buf[5] << 16)
-    | ((u64)buf[6] << 8)  | (u64)buf[7];
-  memcpy(&d, &x, 8);
-
-  if( d >= -9223372036854775808.0 && d < 9223372036854775808.0 ){
-    i64 iv = (i64)d;
-    if( (double)iv == d ){
-      dlIpkSerialType(iv, pType, pLen);
-      dlIpkWriteBE(pOut, iv, (int)*pLen);
-      return;
-    }
-  }
-  *pType = 7;
-  *pLen = 8;
-  memcpy(pOut, buf, 8);
 }
 
 static void decodeNumericSortKeyField(
@@ -821,43 +808,9 @@ static void decodeNumericSortKeyField(
   int nIn,
   SortKeyField *pField
 ){
-  u8 buf[8];
-  double d;
-  u64 x;
-  int i;
-
   pField->eType = SORTKEY_NUM;
-  pField->isReal = 0;
-  if( nIn>=17 && (pIn[8]==0x01 || pIn[8]==0x80) ){
-    u64 u = ((u64)pIn[9] << 56) | ((u64)pIn[10] << 48)
-          | ((u64)pIn[11] << 40) | ((u64)pIn[12] << 32)
-          | ((u64)pIn[13] << 24) | ((u64)pIn[14] << 16)
-          | ((u64)pIn[15] << 8)  | (u64)pIn[16];
-    pField->iVal = (i64)(u ^ ((u64)1 << 63));
-    return;
-  }
-
-  memcpy(buf, pIn, 8);
-  if( buf[0] & 0x80 ){
-    buf[0] ^= 0x80;
-  }else{
-    for(i = 0; i < 8; i++) buf[i] = ~buf[i];
-  }
-  x = ((u64)buf[0] << 56) | ((u64)buf[1] << 48)
-    | ((u64)buf[2] << 40) | ((u64)buf[3] << 32)
-    | ((u64)buf[4] << 24) | ((u64)buf[5] << 16)
-    | ((u64)buf[6] << 8)  | (u64)buf[7];
-  memcpy(&d, &x, 8);
-
-  if( d >= -9223372036854775808.0 && d < 9223372036854775808.0 ){
-    i64 iv = (i64)d;
-    if( (double)iv == d ){
-      pField->iVal = iv;
-      return;
-    }
-  }
-  pField->isReal = 1;
-  pField->rVal = d;
+  pField->isReal = (u8)decodeNumericSortKeyRaw(
+      pIn, nIn, &pField->iVal, &pField->rVal, 0);
 }
 
 /* Parse the field starting at pos. Returns the position after it, or -1
@@ -1104,12 +1057,7 @@ static int recordFromAllNumericSortKeyBuffer(
   }
 
   nTotal = nHdr + nData;
-  if( *pnAlloc < nTotal ){
-    u8 *pNew = (u8*)sqlite3_realloc(*ppBuf, nTotal);
-    if( !pNew ) return SQLITE_NOMEM;
-    *ppBuf = pNew;
-    *pnAlloc = nTotal;
-  }
+  if( skEnsureBuf(ppBuf, pnAlloc, nTotal, 0)!=SQLITE_OK ) return SQLITE_NOMEM;
   pOut = *ppBuf;
 
   pOut[0] = (u8)nHdr;
@@ -1212,12 +1160,7 @@ static int recordFromNumericVarlenSortKeyBuffer(
     nHdr = (int)nHdr64;
     nTotal = (int)nTotal64;
   }
-  if( *pnAlloc < nTotal ){
-    u8 *pNew = (u8*)sqlite3_realloc(*ppBuf, nTotal);
-    if( !pNew ) return SQLITE_NOMEM;
-    *ppBuf = pNew;
-    *pnAlloc = nTotal;
-  }
+  if( skEnsureBuf(ppBuf, pnAlloc, nTotal, 0)!=SQLITE_OK ) return SQLITE_NOMEM;
   pOut = *ppBuf;
 
   off = putVarint32(pOut, (u32)nHdr);
@@ -1308,12 +1251,7 @@ static int recordFromNumericSmallBlobSortKeyBuffer(
         sqlite3VarintLen(aType0) + sqlite3VarintLen(aType1));
   }
   nTotal = nHdr + (int)aLen0 + nBlob;
-  if( *pnAlloc < nTotal ){
-    u8 *pNew = (u8*)sqlite3_realloc(*ppBuf, nTotal);
-    if( !pNew ) return SQLITE_NOMEM;
-    *ppBuf = pNew;
-    *pnAlloc = nTotal;
-  }
+  if( skEnsureBuf(ppBuf, pnAlloc, nTotal, 0)!=SQLITE_OK ) return SQLITE_NOMEM;
   pOut = *ppBuf;
 
   if( aType1<128 ){
@@ -1338,112 +1276,186 @@ static int recordFromNumericSmallBlobSortKeyBuffer(
   return SQLITE_OK;
 }
 
+typedef struct SkDecodedFields SkDecodedFields;
+struct SkDecodedFields {
+  u32 *aType;
+  u32 *aLen;
+  const u8 **aFieldPtr;
+  int *aEncLen;
+  u8 (*aIntBuf)[8];
+  u8 *pHeap;
+  int nFields;
+  int nCap;
+};
+
+static int skFieldArraysGrow(SkDecodedFields *p){
+  /* Wide index: grow the five parallel arrays. Truncating used to
+  ** drop trailing fields and corrupt the decoded record. */
+  sqlite3_int64 nNew = (sqlite3_int64)p->nCap * 2;
+  sqlite3_int64 nByte = nNew * (sizeof(const u8*) + 8
+                              + sizeof(u32)*2 + sizeof(int));
+  u8 *pNew = (u8*)sqlite3_malloc64((sqlite3_uint64)nByte);
+  const u8 **aNewFieldPtr;
+  u8 (*aNewIntBuf)[8];
+  u32 *aNewType;
+  u32 *aNewLen;
+  int *aNewEncLen;
+  int i;
+  if( !pNew ) return SQLITE_NOMEM;
+  aNewFieldPtr = (const u8**)pNew;
+  aNewIntBuf = (u8(*)[8])(pNew + nNew*sizeof(const u8*));
+  aNewType = (u32*)(pNew + nNew*(sizeof(const u8*) + 8));
+  aNewLen = aNewType + nNew;
+  aNewEncLen = (int*)(aNewLen + nNew);
+  memcpy(aNewFieldPtr, p->aFieldPtr, (size_t)p->nFields*sizeof(const u8*));
+  memcpy(aNewIntBuf, p->aIntBuf, (size_t)p->nFields*8);
+  memcpy(aNewType, p->aType, (size_t)p->nFields*sizeof(u32));
+  memcpy(aNewLen, p->aLen, (size_t)p->nFields*sizeof(u32));
+  memcpy(aNewEncLen, p->aEncLen, (size_t)p->nFields*sizeof(int));
+  /* Pointers into the old aIntBuf must follow the payloads. */
+  for(i = 0; i < p->nFields; i++){
+    if( p->aFieldPtr[i]==p->aIntBuf[i] ) aNewFieldPtr[i] = aNewIntBuf[i];
+  }
+  sqlite3_free(p->pHeap);
+  p->pHeap = pNew;
+  p->aFieldPtr = aNewFieldPtr;
+  p->aIntBuf = aNewIntBuf;
+  p->aType = aNewType;
+  p->aLen = aNewLen;
+  p->aEncLen = aNewEncLen;
+  p->nCap = (int)nNew;
+  return SQLITE_OK;
+}
+
+static int skEmitRecordFromFields(
+  const SkDecodedFields *p,
+  const u8 *pSortKeyEnd,
+  u8 **ppBuf,
+  int *pnAlloc,
+  int *pnOut
+){
+  sqlite3_int64 nHdrBody = 0;
+  sqlite3_int64 nHdr64;
+  sqlite3_int64 nData64 = 0;
+  sqlite3_int64 nTotal64;
+  int nHdr, nTotal, off, i, rc;
+  u8 *pOut;
+
+  for(i = 0; i < p->nFields; i++){
+    nHdrBody += sqlite3VarintLen(p->aType[i]);
+    nData64 += (sqlite3_int64)p->aLen[i];
+  }
+  nHdr64 = skRecordHeaderSize(nHdrBody);
+  nTotal64 = nHdr64 + nData64;
+  if( nHdr64 > INT_MAX || nTotal64 > INT_MAX ){
+    return SQLITE_TOOBIG;
+  }
+  nHdr = (int)nHdr64;
+  nTotal = (int)nTotal64;
+  rc = skEnsureBuf(ppBuf, pnAlloc, nTotal, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  pOut = *ppBuf;
+
+  off = putVarint32(pOut, (u32)nHdr);
+  for(i = 0; i < p->nFields; i++){
+    off += putVarint32(pOut + off, p->aType[i]);
+  }
+
+  for(i = 0; i < p->nFields; i++){
+    u32 serialType = p->aType[i];
+    u32 fieldLen = p->aLen[i];
+
+    if( fieldLen == 0 ) continue;
+
+    if( serialType <= 6 || serialType == 7 ){
+      memcpy(pOut + off, p->aIntBuf[i], fieldLen);
+      off += (int)fieldLen;
+    }else if( (u32)p->aEncLen[i] == fieldLen ){
+      memcpy(pOut + off, p->aFieldPtr[i], fieldLen);
+      off += (int)fieldLen;
+    }else{
+      const u8 *pSrc = p->aFieldPtr[i];
+      int j = 0;
+      u32 written = 0;
+      while( written < fieldLen ){
+        if( pSrc+j+1 < pSortKeyEnd
+         && pSrc[j] == 0x00 && pSrc[j+1] == 0x01 ){
+          pOut[off++] = 0x00;
+          j += 2;
+        }else if( pSrc+j < pSortKeyEnd ){
+          pOut[off++] = pSrc[j];
+          j++;
+        }else{
+          pOut[off++] = 0x00;
+        }
+        written++;
+      }
+    }
+  }
+
+  *pnOut = nTotal;
+  return SQLITE_OK;
+}
+
 int recordFromSortKeyBuffer(
   const u8 *pSortKey, int nSortKey,
   u8 **ppBuf, int *pnAlloc, int *pnOut
 ){
   u32 aTypeStk[64];
   u32 aLenStk[64];
-
   const u8 *aFieldPtrStk[64];
   int aEncLenStk[64];
   u8 aIntBufStk[64][8];
-  u32 *aType = aTypeStk;
-  u32 *aLen = aLenStk;
-  const u8 **aFieldPtr = aFieldPtrStk;
-  int *aEncLen = aEncLenStk;
-  u8 (*aIntBuf)[8] = aIntBufStk;
-  u8 *pFieldHeap = 0;
-  int nFieldCap = 64;
+  SkDecodedFields f;
   int rc = SQLITE_OK;
-  int nFields = 0;
   int pos = 0;
-  u8 *pOut;
-  int nHdr, nTotal;
-  int i;
 
   *pnOut = 0;
 
   if( nSortKey <= 0 ){
-    if( *pnAlloc < 1 ){
-      u8 *pNew = (u8*)sqlite3_realloc(*ppBuf, 1);
-      if( !pNew ) return SQLITE_NOMEM;
-      *ppBuf = pNew;
-      *pnAlloc = 1;
-    }
-    pOut = *ppBuf;
-    pOut[0] = 1;
+    rc = skEnsureBuf(ppBuf, pnAlloc, 1, 0);
+    if( rc!=SQLITE_OK ) return rc;
+    (*ppBuf)[0] = 1;
     *pnOut = 1;
     return SQLITE_OK;
   }
 
-  {
-    int rc = recordFromAllNumericSortKeyBuffer(pSortKey, nSortKey,
+  rc = recordFromAllNumericSortKeyBuffer(pSortKey, nSortKey,
+                                         ppBuf, pnAlloc, pnOut);
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+  rc = recordFromNumericSmallBlobSortKeyBuffer(pSortKey, nSortKey,
                                                ppBuf, pnAlloc, pnOut);
-    if( rc!=SQLITE_NOTFOUND ) return rc;
-  }
-  {
-    int rc = recordFromNumericSmallBlobSortKeyBuffer(pSortKey, nSortKey,
-                                                     ppBuf, pnAlloc, pnOut);
-    if( rc!=SQLITE_NOTFOUND ) return rc;
-  }
-  {
-    int rc = recordFromNumericVarlenSortKeyBuffer(pSortKey, nSortKey,
-                                                  ppBuf, pnAlloc, pnOut);
-    if( rc!=SQLITE_NOTFOUND ) return rc;
-  }
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+  rc = recordFromNumericVarlenSortKeyBuffer(pSortKey, nSortKey,
+                                            ppBuf, pnAlloc, pnOut);
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+
+  f.aType = aTypeStk;
+  f.aLen = aLenStk;
+  f.aFieldPtr = aFieldPtrStk;
+  f.aEncLen = aEncLenStk;
+  f.aIntBuf = aIntBufStk;
+  f.pHeap = 0;
+  f.nFields = 0;
+  f.nCap = 64;
+  rc = SQLITE_OK;
 
   while( pos < nSortKey ){
     u8 tag;
 
-    if( nFields==nFieldCap ){
-      /* Wide index: grow the five parallel arrays. Truncating used to
-      ** drop trailing fields and corrupt the decoded record. */
-      sqlite3_int64 nNew = (sqlite3_int64)nFieldCap*2;
-      sqlite3_int64 nByte = nNew*(sizeof(const u8*) + 8
-                                  + sizeof(u32)*2 + sizeof(int));
-      u8 *pNew = (u8*)sqlite3_malloc64((sqlite3_uint64)nByte);
-      const u8 **aNewFieldPtr;
-      u8 (*aNewIntBuf)[8];
-      u32 *aNewType;
-      u32 *aNewLen;
-      int *aNewEncLen;
-      if( !pNew ){
-        rc = SQLITE_NOMEM;
-        goto record_from_sortkey_done;
-      }
-      aNewFieldPtr = (const u8**)pNew;
-      aNewIntBuf = (u8(*)[8])(pNew + nNew*sizeof(const u8*));
-      aNewType = (u32*)(pNew + nNew*(sizeof(const u8*) + 8));
-      aNewLen = aNewType + nNew;
-      aNewEncLen = (int*)(aNewLen + nNew);
-      memcpy(aNewFieldPtr, aFieldPtr, nFields*sizeof(const u8*));
-      memcpy(aNewIntBuf, aIntBuf, nFields*8);
-      memcpy(aNewType, aType, nFields*sizeof(u32));
-      memcpy(aNewLen, aLen, nFields*sizeof(u32));
-      memcpy(aNewEncLen, aEncLen, nFields*sizeof(int));
-      /* Pointers into the old aIntBuf must follow the payloads. */
-      for(i = 0; i < nFields; i++){
-        if( aFieldPtr[i]==aIntBuf[i] ) aNewFieldPtr[i] = aNewIntBuf[i];
-      }
-      sqlite3_free(pFieldHeap);
-      pFieldHeap = pNew;
-      aFieldPtr = aNewFieldPtr;
-      aIntBuf = aNewIntBuf;
-      aType = aNewType;
-      aLen = aNewLen;
-      aEncLen = aNewEncLen;
-      nFieldCap = (int)nNew;
+    if( f.nFields==f.nCap ){
+      rc = skFieldArraysGrow(&f);
+      if( rc!=SQLITE_OK ) goto record_from_sortkey_done;
     }
 
     tag = pSortKey[pos++];
 
     if( tag == SORTKEY_NULL ){
-      aType[nFields] = 0;
-      aLen[nFields] = 0;
-      aFieldPtr[nFields] = 0;
-      aEncLen[nFields] = 0;
-      nFields++;
+      f.aType[f.nFields] = 0;
+      f.aLen[f.nFields] = 0;
+      f.aFieldPtr[f.nFields] = 0;
+      f.aEncLen[f.nFields] = 0;
+      f.nFields++;
 
     }else if( tag == SORTKEY_NUM ){
       int nNum;
@@ -1455,15 +1467,14 @@ int recordFromSortKeyBuffer(
       }
       decodeNumericSortKeyToRecord(pSortKey + pos + 1,
                                    numericSortKeyPayloadLen(nNum),
-                                   &aType[nFields], &aLen[nFields],
-                                   aIntBuf[nFields]);
+                                   &f.aType[f.nFields], &f.aLen[f.nFields],
+                                   f.aIntBuf[f.nFields]);
       pos += nNum;
-      aFieldPtr[nFields] = aIntBuf[nFields];
-      aEncLen[nFields] = 0;
-      nFields++;
+      f.aFieldPtr[f.nFields] = f.aIntBuf[f.nFields];
+      f.aEncLen[f.nFields] = 0;
+      f.nFields++;
 
     }else if( tag == SORTKEY_TEXT || tag == SORTKEY_BLOB ){
-
       int start = pos;
       int dataLen = 0;
       int terminated = 0;
@@ -1500,15 +1511,14 @@ int recordFromSortKeyBuffer(
         goto record_from_sortkey_done;
       }
       if( sortKeyVarlenSerialType((u32)dataLen, tag == SORTKEY_TEXT,
-                                  &aType[nFields])!=SQLITE_OK ){
+                                  &f.aType[f.nFields])!=SQLITE_OK ){
         rc = SQLITE_TOOBIG;
         goto record_from_sortkey_done;
       }
-      aLen[nFields] = (u32)dataLen;
-
-      aFieldPtr[nFields] = pSortKey + start;
-      aEncLen[nFields] = (pos - 2) - start;
-      nFields++;
+      f.aLen[f.nFields] = (u32)dataLen;
+      f.aFieldPtr[f.nFields] = pSortKey + start;
+      f.aEncLen[f.nFields] = (pos - 2) - start;
+      f.nFields++;
 
     }else{
       rc = SQLITE_CORRUPT;
@@ -1516,87 +1526,10 @@ int recordFromSortKeyBuffer(
     }
   }
 
-  {
-    sqlite3_int64 nHdrBody = 0;
-    sqlite3_int64 nHdr64;
-    sqlite3_int64 nData64 = 0;
-    sqlite3_int64 nTotal64;
-    for(i = 0; i < nFields; i++){
-      nHdrBody += sqlite3VarintLen(aType[i]);
-      nData64 += (sqlite3_int64)aLen[i];
-    }
-    nHdr64 = skRecordHeaderSize(nHdrBody);
-    nTotal64 = nHdr64 + nData64;
-    if( nHdr64 > INT_MAX || nTotal64 > INT_MAX ){
-      rc = SQLITE_TOOBIG;
-      goto record_from_sortkey_done;
-    }
-    nHdr = (int)nHdr64;
-    nTotal = (int)nTotal64;
-  }
-  if( *pnAlloc < nTotal ){
-    u8 *pNew = (u8*)sqlite3_realloc(*ppBuf, nTotal);
-    if( !pNew ){
-      rc = SQLITE_NOMEM;
-      goto record_from_sortkey_done;
-    }
-    *ppBuf = pNew;
-    *pnAlloc = nTotal;
-  }
-  pOut = *ppBuf;
-
-  {
-    int off;
-
-    off = putVarint32(pOut, (u32)nHdr);
-    for(i = 0; i < nFields; i++){
-      off += putVarint32(pOut + off, aType[i]);
-    }
-
-    for(i = 0; i < nFields; i++){
-      u32 serialType = aType[i];
-      u32 fieldLen = aLen[i];
-
-      if( fieldLen == 0 ){
-
-        continue;
-      }
-
-      if( serialType <= 6 || serialType == 7 ){
-
-        memcpy(pOut + off, aIntBuf[i], fieldLen);
-        off += (int)fieldLen;
-      }else if( (u32)aEncLen[i] == fieldLen ){
-        memcpy(pOut + off, aFieldPtr[i], fieldLen);
-        off += (int)fieldLen;
-      }else{
-
-        const u8 *pSrc = aFieldPtr[i];
-        const u8 *pSrcEnd = pSortKey + nSortKey;
-        int j = 0;
-        u32 written = 0;
-        while( written < fieldLen ){
-          if( pSrc+j+1 < pSrcEnd
-           && pSrc[j] == 0x00 && pSrc[j+1] == 0x01 ){
-            pOut[off++] = 0x00;
-            j += 2;
-          }else if( pSrc+j < pSrcEnd ){
-            pOut[off++] = pSrc[j];
-            j++;
-          }else{
-
-            pOut[off++] = 0x00;
-          }
-          written++;
-        }
-      }
-    }
-  }
-
-  *pnOut = nTotal;
+  rc = skEmitRecordFromFields(&f, pSortKey + nSortKey, ppBuf, pnAlloc, pnOut);
 
 record_from_sortkey_done:
-  sqlite3_free(pFieldHeap);
+  sqlite3_free(f.pHeap);
   return rc;
 }
 
