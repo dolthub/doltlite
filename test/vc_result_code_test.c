@@ -5,19 +5,7 @@
 #include "sqlite3.h"
 #include "doltlite_internal.h"
 #include "doltlite_test_hooks.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_sql.h"
 
 static void checkRc(const char *name, int got, int want){
   if( got==want ){
@@ -26,10 +14,6 @@ static void checkRc(const char *name, int got, int want){
     nFail++;
     fprintf(stderr, "FAIL: %s: got rc=%d, wanted rc=%d\n", name, got, want);
   }
-}
-
-static int exec(sqlite3 *db, const char *zSql){
-  return sqlite3_exec(db, zSql, 0, 0, 0);
 }
 
 static const char *seedSql =
@@ -43,45 +27,45 @@ static const char *seedSql =
 ** version control command, so an embedder can branch on the code. */
 static void test_readonly_code(const char *zPath){
   sqlite3 *db = 0;
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   check("ro: open", sqlite3_open(zPath, &db)==SQLITE_OK);
   if( !db ) return;
-  check("ro: seed", exec(db, seedSql)==SQLITE_OK);
-  check("ro: query_only", exec(db, "PRAGMA query_only=1")==SQLITE_OK);
+  check("ro: seed", dlExecSqlQuiet(db, seedSql)==SQLITE_OK);
+  check("ro: query_only", dlExecSqlQuiet(db, "PRAGMA query_only=1")==SQLITE_OK);
 
-  checkRc("ro: INSERT", exec(db, "INSERT INTO t VALUES(2,'b')"), SQLITE_READONLY);
-  checkRc("ro: dolt_add", exec(db, "SELECT dolt_add('-A')"), SQLITE_READONLY);
-  checkRc("ro: dolt_branch", exec(db, "SELECT dolt_branch('b1')"), SQLITE_READONLY);
-  checkRc("ro: dolt_tag", exec(db, "SELECT dolt_tag('t1')"), SQLITE_READONLY);
+  checkRc("ro: INSERT", dlExecSqlQuiet(db, "INSERT INTO t VALUES(2,'b')"), SQLITE_READONLY);
+  checkRc("ro: dolt_add", dlExecSqlQuiet(db, "SELECT dolt_add('-A')"), SQLITE_READONLY);
+  checkRc("ro: dolt_branch", dlExecSqlQuiet(db, "SELECT dolt_branch('b1')"), SQLITE_READONLY);
+  checkRc("ro: dolt_tag", dlExecSqlQuiet(db, "SELECT dolt_tag('t1')"), SQLITE_READONLY);
   checkRc("ro: dolt_checkout -b",
-          exec(db, "SELECT dolt_checkout('-b','b2')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_checkout('-b','b2')"), SQLITE_READONLY);
   /* These three relay the code through the shared apply-merged finish and
   ** the checkout error path, which used to report only a message. */
   checkRc("ro: dolt_checkout",
-          exec(db, "SELECT dolt_checkout('feature')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_checkout('feature')"), SQLITE_READONLY);
   checkRc("ro: dolt_revert",
-          exec(db, "SELECT dolt_revert('HEAD')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_revert('HEAD')"), SQLITE_READONLY);
   checkRc("ro: dolt_cherry_pick",
-          exec(db, "SELECT dolt_cherry_pick('HEAD')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_cherry_pick('HEAD')"), SQLITE_READONLY);
   sqlite3_close(db);
 
   check("ro: reopen readonly",
         sqlite3_open_v2(zPath, &db, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
   if( !db ) return;
   checkRc("ro_open: INSERT",
-          exec(db, "INSERT INTO t VALUES(2,'b')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "INSERT INTO t VALUES(2,'b')"), SQLITE_READONLY);
   checkRc("ro_open: dolt_branch",
-          exec(db, "SELECT dolt_branch('b1')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_branch('b1')"), SQLITE_READONLY);
   checkRc("ro_open: dolt_tag",
-          exec(db, "SELECT dolt_tag('t1')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_tag('t1')"), SQLITE_READONLY);
   checkRc("ro_open: dolt_checkout",
-          exec(db, "SELECT dolt_checkout('feature')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_checkout('feature')"), SQLITE_READONLY);
   checkRc("ro_open: dolt_revert",
-          exec(db, "SELECT dolt_revert('HEAD')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_revert('HEAD')"), SQLITE_READONLY);
   checkRc("ro_open: dolt_cherry_pick",
-          exec(db, "SELECT dolt_cherry_pick('HEAD')"), SQLITE_READONLY);
+          dlExecSqlQuiet(db, "SELECT dolt_cherry_pick('HEAD')"), SQLITE_READONLY);
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 /* Lock contention reports SQLITE_BUSY with a message about the lock, so a
@@ -105,10 +89,10 @@ static void test_busy_code(const char *zBase, const char *zWork){
   sqlite3 *db = 0;
   int i;
 
-  remove(zBase);
+  dlTestRemoveDb(zBase);
   check("busy: open base", sqlite3_open(zBase, &db)==SQLITE_OK);
   if( !db ) return;
-  check("busy: seed", exec(db, seedSql)==SQLITE_OK);
+  check("busy: seed", dlExecSqlQuiet(db, seedSql)==SQLITE_OK);
   sqlite3_close(db);
 
   for(i=0; azBusy[i]; i++){
@@ -124,19 +108,18 @@ static void test_busy_code(const char *zBase, const char *zWork){
     }
     if( sqlite3_open(zWork, &dbPeer)!=SQLITE_OK ) return;
     if( strcmp(azBusy[i], "SELECT dolt_clean()")==0 ){
-      checkRc("busy: untracked clean table", exec(dbPeer,
+      checkRc("busy: untracked clean table", dlExecSqlQuiet(dbPeer,
         "CREATE TABLE untracked(id INTEGER PRIMARY KEY)"), SQLITE_OK);
     }
-    if( exec(dbPeer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')")
+    if( dlExecSqlQuiet(dbPeer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')")
           !=SQLITE_OK ){
       check("busy: peer takes the write lock", 0);
       sqlite3_close(dbPeer);
       return;
     }
-    if( sqlite3_open(zWork, &db)!=SQLITE_OK ) return;
-    sqlite3_busy_timeout(db, 20);
+    if( dlOpenDb(zWork, &db, 20)!=SQLITE_OK ) return;
 
-    rc = sqlite3_exec(db, azBusy[i], 0, 0, &zErr);
+    rc = dlExecSqlErr(db, azBusy[i], &zErr);
     checkRc(azBusy[i], rc, SQLITE_BUSY);
     /* A code with no message left on the connection reads "not an error",
     ** which tells an operator nothing about a lock. */
@@ -145,13 +128,13 @@ static void test_busy_code(const char *zBase, const char *zWork){
     sqlite3_free(zErr);
     if( strcmp(azBusy[i], "SELECT dolt_clean()")==0 ){
       checkRc("busy: refused clean preserves untracked table",
-              exec(db, "SELECT * FROM untracked"), SQLITE_OK);
+              dlExecSqlQuiet(db, "SELECT * FROM untracked"), SQLITE_OK);
     }
     sqlite3_close(db);
     sqlite3_close(dbPeer);
   }
-  remove(zBase);
-  remove(zWork);
+  dlTestRemoveDb(zBase);
+  dlTestRemoveDb(zWork);
 }
 
 /* SQLITE_NOTFOUND is an internal sentinel these surfaces pass among
@@ -175,20 +158,20 @@ static void test_no_internal_code_escapes(const char *zPath){
   sqlite3 *db = 0;
   int i;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   check("missing: open", sqlite3_open(zPath, &db)==SQLITE_OK);
   if( !db ) return;
-  check("missing: seed", exec(db, seedSql)==SQLITE_OK);
+  check("missing: seed", dlExecSqlQuiet(db, seedSql)==SQLITE_OK);
 
   for(i=0; azMissing[i]; i++){
     char *zErr = 0;
-    int rc = sqlite3_exec(db, azMissing[i], 0, 0, &zErr);
+    int rc = dlExecSqlErr(db, azMissing[i], &zErr);
     checkRc(azMissing[i], rc, SQLITE_ERROR);
     check("missing: says why", zErr!=0 && zErr[0]!=0);
     sqlite3_free(zErr);
   }
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static int rowCount(sqlite3 *db);
@@ -203,15 +186,14 @@ static void test_detached_after_gc(const char *zPath){
     0
   };
   sqlite3 *db = 0, *peer = 0;
-  sqlite3_stmt *stmt = 0;
   char zHash[41];
   char zDetached[320];
   int i;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   zHash[0] = 0;
   check("detached_gc: open", sqlite3_open(zPath, &db)==SQLITE_OK);
-  check("detached_gc: seed", exec(db,
+  check("detached_gc: seed", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'a');"
       "SELECT dolt_commit('-Am','c1');"
@@ -221,11 +203,7 @@ static void test_detached_after_gc(const char *zPath){
       "  WHERE i<2001) INSERT INTO t SELECT i, randomblob(200) FROM n;"
       "SELECT dolt_commit('-am','on x');"
       "SELECT dolt_checkout('main');")==SQLITE_OK);
-  if( sqlite3_prepare_v2(db, "SELECT dolt_hashof('x')", -1, &stmt, 0)==SQLITE_OK
-   && sqlite3_step(stmt)==SQLITE_ROW ){
-    snprintf(zHash, sizeof(zHash), "%s", sqlite3_column_text(stmt, 0));
-  }
-  sqlite3_finalize(stmt);
+  dlQueryText(db, "SELECT dolt_hashof('x')", zHash, (int)sizeof(zHash));
   sqlite3_close(db);
   db = 0;
 
@@ -234,17 +212,17 @@ static void test_detached_after_gc(const char *zPath){
   snprintf(zDetached, sizeof(zDetached), "%s/%s", zPath, zHash);
   check("detached_gc: open detached", sqlite3_open(zDetached, &db)==SQLITE_OK);
   sqlite3_extended_result_codes(db, 1);
-  check("detached_gc: point read", exec(db,
+  check("detached_gc: point read", dlExecSqlQuiet(db,
       "SELECT count(*) FROM t WHERE id=1")==SQLITE_OK);
   check("detached_gc: peer open", sqlite3_open(zPath, &peer)==SQLITE_OK);
   check("detached_gc: peer deletes branch",
-        exec(peer, "SELECT dolt_branch('-D','x')")==SQLITE_OK);
-  check("detached_gc: peer gc", exec(peer, "SELECT dolt_gc()")==SQLITE_OK);
+        dlExecSqlQuiet(peer, "SELECT dolt_branch('-D','x')")==SQLITE_OK);
+  check("detached_gc: peer gc", dlExecSqlQuiet(peer, "SELECT dolt_gc()")==SQLITE_OK);
   sqlite3_close(peer);
 
   for(i=0; azRead[i]; i++){
     char *zErr = 0;
-    int rc = sqlite3_exec(db, azRead[i], 0, 0, &zErr);
+    int rc = dlExecSqlErr(db, azRead[i], &zErr);
     checkRc(azRead[i], rc, SQLITE_BUSY_SNAPSHOT);
     checkRc("detached_gc: extended code", sqlite3_extended_errcode(db),
             SQLITE_BUSY_SNAPSHOT);
@@ -252,17 +230,17 @@ static void test_detached_after_gc(const char *zPath){
     check("detached_gc: says unavailable", zErr && strstr(zErr,"no longer available"));
     sqlite3_free(zErr);
   }
-  checkRc("detached_gc: checkout recovers", exec(db,"SELECT dolt_checkout('main')"),
+  checkRc("detached_gc: checkout recovers", dlExecSqlQuiet(db,"SELECT dolt_checkout('main')"),
           SQLITE_OK);
   check("detached_gc: recovered writable", sqlite3_db_readonly(db,"main")==0);
-  checkRc("detached_gc: recovered write", exec(db,"INSERT INTO t VALUES(2,'recovered')"),
+  checkRc("detached_gc: recovered write", dlExecSqlQuiet(db,"INSERT INTO t VALUES(2,'recovered')"),
           SQLITE_OK);
   check("detached_gc: recovered rows", rowCount(db)==2);
   sqlite3_close(db);
   checkRc("detached_gc: reopen", sqlite3_open(zPath,&db),SQLITE_OK);
   check("detached_gc: durable rows", rowCount(db)==2);
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 typedef struct CommitBusyCtx CommitBusyCtx;
@@ -278,19 +256,12 @@ static int releaseCommitPeer(void *arg, int attempt){
   (void)attempt;
   p->calls++;
   if( p->calls>3 ) return 0;
-  p->releaseRc = exec(p->peer, p->zFinish ? p->zFinish : "ROLLBACK");
+  p->releaseRc = dlExecSqlQuiet(p->peer, p->zFinish ? p->zFinish : "ROLLBACK");
   return p->releaseRc==SQLITE_OK;
 }
 
 static int rowCount(sqlite3 *db){
-  sqlite3_stmt *stmt = 0;
-  int n = -1;
-  if( sqlite3_prepare_v2(db, "SELECT count(*) FROM t", -1, &stmt, 0)
-      ==SQLITE_OK && sqlite3_step(stmt)==SQLITE_ROW ){
-    n = sqlite3_column_int(stmt, 0);
-  }
-  sqlite3_finalize(stmt);
-  return n;
+  return (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
 }
 
 static void test_commit_busy(const char *zPath){
@@ -299,42 +270,42 @@ static void test_commit_busy(const char *zPath){
   char *zErr = 0;
   CommitBusyCtx ctx;
   int rc;
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   checkRc("commit_busy: open", sqlite3_open(zPath, &db), SQLITE_OK);
-  checkRc("commit_busy: seed", exec(db, seedSql), SQLITE_OK);
+  checkRc("commit_busy: seed", dlExecSqlQuiet(db, seedSql), SQLITE_OK);
   checkRc("commit_busy: prior insert",
-          exec(db, "INSERT INTO t VALUES(2,'prior')"), SQLITE_OK);
+          dlExecSqlQuiet(db, "INSERT INTO t VALUES(2,'prior')"), SQLITE_OK);
   checkRc("commit_busy: open peer", sqlite3_open(zPath, &peer), SQLITE_OK);
   checkRc("commit_busy: peer lock",
-          exec(peer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')"),
+          dlExecSqlQuiet(peer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')"),
           SQLITE_OK);
-  rc = sqlite3_exec(db, "SELECT dolt_commit('-Am','blocked')", 0, 0, &zErr);
+  rc = dlExecSqlErr(db, "SELECT dolt_commit('-Am','blocked')", &zErr);
   checkRc("commit_busy: retryable code", rc, SQLITE_BUSY);
   check("commit_busy: honest message", zErr && strstr(zErr,"busy")
         && !strstr(zErr,"another connection committed"));
   sqlite3_free(zErr);
   check("commit_busy: prior row survives", rowCount(db)==2);
   checkRc("commit_busy: refused insert",
-          exec(db, "INSERT INTO t VALUES(3,'retry')"), SQLITE_BUSY);
+          dlExecSqlQuiet(db, "INSERT INTO t VALUES(3,'retry')"), SQLITE_BUSY);
   check("commit_busy: refused insert absent", rowCount(db)==2);
   memset(&ctx, 0, sizeof(ctx));
   ctx.peer = peer;
   sqlite3_busy_handler(db, releaseCommitPeer, &ctx);
-  rc = exec(db, "SELECT dolt_commit('-Am','retry')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-Am','retry')");
   checkRc("commit_busy: handler permits retry", rc, SQLITE_OK);
   check("commit_busy: handler called", ctx.calls>0);
   checkRc("commit_busy: peer released", ctx.releaseRc, SQLITE_OK);
   sqlite3_busy_handler(db, 0, 0);
-  if( !sqlite3_get_autocommit(peer) ) exec(peer, "ROLLBACK");
+  if( !sqlite3_get_autocommit(peer) ) dlExecSqlQuiet(peer, "ROLLBACK");
   sqlite3_close(peer);
   checkRc("commit_busy: following insert and commit",
-          exec(db, "INSERT INTO t VALUES(3,'retry');"
-                   "SELECT dolt_commit('-Am','after')"), SQLITE_OK);
+          dlExecSqlQuiet(db, "INSERT INTO t VALUES(3,'retry');"
+                             "SELECT dolt_commit('-Am','after')"), SQLITE_OK);
   sqlite3_close(db);
   checkRc("commit_busy: reopen", sqlite3_open(zPath, &db), SQLITE_OK);
   check("commit_busy: reopened rows", rowCount(db)==3);
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 typedef struct RefBusyCtx RefBusyCtx;
@@ -350,19 +321,8 @@ static int refBusyHandler(void *arg, int attempt){
   p->calls++;
   if( !p->release || attempt>4 ) return 0;
   if( attempt<2 ) return 1;
-  p->releaseRc = exec(p->peer, "ROLLBACK");
+  p->releaseRc = dlExecSqlQuiet(p->peer, "ROLLBACK");
   return p->releaseRc==SQLITE_OK;
-}
-
-static int scalarInt(sqlite3 *db, const char *zSql){
-  sqlite3_stmt *pStmt = 0;
-  int result = -1;
-  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)==SQLITE_OK
-   && sqlite3_step(pStmt)==SQLITE_ROW ){
-    result = sqlite3_column_int(pStmt, 0);
-  }
-  sqlite3_finalize(pStmt);
-  return result;
 }
 
 static void test_waited_peer_commit(const char *zPath){
@@ -394,37 +354,37 @@ static void test_waited_peer_commit(const char *zPath){
     sqlite3 *db = 0, *peer = 0, *observer = 0;
     CommitBusyCtx ctx;
     int rc;
-    remove(zPath);
+    dlTestRemoveDb(zPath);
     checkRc("waited_peer: open", sqlite3_open(zPath,&db), SQLITE_OK);
-    checkRc("waited_peer: seed", exec(db,seedSql), SQLITE_OK);
-    checkRc("waited_peer: setup", exec(db,cases[i].setup), SQLITE_OK);
+    checkRc("waited_peer: seed", dlExecSqlQuiet(db,seedSql), SQLITE_OK);
+    checkRc("waited_peer: setup", dlExecSqlQuiet(db,cases[i].setup), SQLITE_OK);
     checkRc("waited_peer: peer open", sqlite3_open(zPath,&peer), SQLITE_OK);
-    checkRc("waited_peer: peer write", exec(peer,
+    checkRc("waited_peer: peer write", dlExecSqlQuiet(peer,
       "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')"), SQLITE_OK);
     memset(&ctx,0,sizeof(ctx));
     ctx.peer = peer;
     ctx.zFinish = "COMMIT";
     sqlite3_busy_handler(db,releaseCommitPeer,&ctx);
-    rc = exec(db,cases[i].sql);
+    rc = dlExecSqlQuiet(db,cases[i].sql);
     checkRc(cases[i].sql,rc,SQLITE_OK);
     check("waited_peer: callback called",ctx.calls>0);
     checkRc("waited_peer: peer committed",ctx.releaseRc,SQLITE_OK);
     sqlite3_busy_handler(db,0,0);
-    if( !sqlite3_get_autocommit(peer) ) exec(peer,"ROLLBACK");
-    check("waited_peer: operation took effect",scalarInt(db,cases[i].verify)==1);
-    check("waited_peer: staged contents",scalarInt(db,
-      "SELECT count(*) FROM dolt_at_t('HEAD') WHERE k=50")==cases[i].peerInHead);
-    check("waited_peer: integrity",scalarInt(db,
-      "SELECT integrity_check='ok' FROM pragma_integrity_check")==1);
+    if( !sqlite3_get_autocommit(peer) ) dlExecSqlQuiet(peer,"ROLLBACK");
+    check("waited_peer: operation took effect",dlQueryInt64(db,cases[i].verify,-1)==1);
+    check("waited_peer: staged contents",dlQueryInt64(db,
+      "SELECT count(*) FROM dolt_at_t('HEAD') WHERE k=50",-1)==cases[i].peerInHead);
+    check("waited_peer: integrity",dlQueryInt64(db,
+      "SELECT integrity_check='ok' FROM pragma_integrity_check",-1)==1);
     checkRc("waited_peer: observer open",sqlite3_open(zPath,&observer),SQLITE_OK);
     check("waited_peer: main rows preserved",rowCount(observer)==cases[i].nRows);
-    check("waited_peer: peer row durable",scalarInt(observer,
-      "SELECT count(*) FROM t WHERE k=50 AND v='peer'")==1);
+    check("waited_peer: peer row durable",dlQueryInt64(observer,
+      "SELECT count(*) FROM t WHERE k=50 AND v='peer'",-1)==1);
     sqlite3_close(observer);
     sqlite3_close(peer);
     sqlite3_close(db);
   }
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void test_ref_busy_handler(const char *zPath){
@@ -462,13 +422,13 @@ static void test_ref_busy_handler(const char *zPath){
     sqlite3 *peer = 0;
     RefBusyCtx ctx;
     int rc;
-    remove(zPath);
+    dlTestRemoveDb(zPath);
     checkRc("ref_busy: open", sqlite3_open(zPath, &db), SQLITE_OK);
-    checkRc("ref_busy: seed", exec(db, seedSql), SQLITE_OK);
-    checkRc("ref_busy: setup", exec(db, cases[i].setup), SQLITE_OK);
+    checkRc("ref_busy: seed", dlExecSqlQuiet(db, seedSql), SQLITE_OK);
+    checkRc("ref_busy: setup", dlExecSqlQuiet(db, cases[i].setup), SQLITE_OK);
     checkRc("ref_busy: peer open", sqlite3_open(zPath, &peer), SQLITE_OK);
     checkRc("ref_busy: peer lock",
-            exec(peer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')"),
+            dlExecSqlQuiet(peer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')"),
             SQLITE_OK);
     memset(&ctx, 0, sizeof(ctx));
     ctx.peer = peer;
@@ -480,17 +440,17 @@ static void test_ref_busy_handler(const char *zPath){
       checkRc("ref_busy: automatic compaction defers", rc, SQLITE_BUSY);
       check("ref_busy: automatic compaction does not wait", ctx.calls==0);
     }
-    rc = exec(db, cases[i].sql);
+    rc = dlExecSqlQuiet(db, cases[i].sql);
     if( cases[i].noWait ){
       checkRc(cases[i].sql, rc, SQLITE_OK);
       check("ref_busy: noop does not wait", ctx.calls==0);
       check("ref_busy: noop preserves peer transaction", !sqlite3_get_autocommit(peer));
       check("ref_busy: noop preserves peer pending row", rowCount(peer)==2);
       ctx.release = 1;
-      checkRc("ref_busy: repeated noop", exec(db, cases[i].sql), SQLITE_OK);
+      checkRc("ref_busy: repeated noop", dlExecSqlQuiet(db, cases[i].sql), SQLITE_OK);
       check("ref_busy: repeated noop does not wait", ctx.calls==0);
       check("ref_busy: repeated noop preserves peer transaction", !sqlite3_get_autocommit(peer));
-      checkRc("ref_busy: noop peer rollback", exec(peer, "ROLLBACK"), SQLITE_OK);
+      checkRc("ref_busy: noop peer rollback", dlExecSqlQuiet(peer, "ROLLBACK"), SQLITE_OK);
     }else{
       checkRc(cases[i].sql, rc, SQLITE_BUSY);
       if( ctx.calls==0 ) fprintf(stderr, "No busy callback: %s\n", cases[i].sql);
@@ -498,25 +458,25 @@ static void test_ref_busy_handler(const char *zPath){
       check("ref_busy: decline preserves peer transaction", !sqlite3_get_autocommit(peer));
       if( strcmp(cases[i].sql, "SELECT dolt_clean()")==0 ){
         checkRc("ref_busy: refused clean preserves untracked table",
-                exec(db, "SELECT * FROM untracked"), SQLITE_OK);
+                dlExecSqlQuiet(db, "SELECT * FROM untracked"), SQLITE_OK);
       }
       ctx.calls = 0;
       ctx.release = 1;
       sqlite3_busy_handler(db, refBusyHandler, &ctx);
-      rc = exec(db, cases[i].sql);
+      rc = dlExecSqlQuiet(db, cases[i].sql);
       checkRc(cases[i].sql, rc, SQLITE_OK);
       check("ref_busy: handler permits retry", ctx.calls>=3);
       checkRc("ref_busy: peer rollback", ctx.releaseRc, SQLITE_OK);
       check("ref_busy: peer released", sqlite3_get_autocommit(peer));
     }
     sqlite3_busy_handler(db, 0, 0);
-    check("ref_busy: operation took effect", scalarInt(db, cases[i].verify)==1);
+    check("ref_busy: operation took effect", dlQueryInt64(db, cases[i].verify, -1)==1);
     check("ref_busy: peer uncommitted row absent", rowCount(db)==1);
-    if( !sqlite3_get_autocommit(peer) ) exec(peer, "ROLLBACK");
+    if( !sqlite3_get_autocommit(peer) ) dlExecSqlQuiet(peer, "ROLLBACK");
     sqlite3_close(peer);
     sqlite3_close(db);
   }
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 /* A lock dolt_gc cannot take is retryable, including gc inside the caller's
@@ -527,32 +487,32 @@ static void test_gc_busy(const char *zPath){
   char *zErr = 0;
   int rc;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   checkRc("gc_busy: open", sqlite3_open(zPath, &db), SQLITE_OK);
   sqlite3_extended_result_codes(db, 1);
-  checkRc("gc_busy: seed", exec(db, seedSql), SQLITE_OK);
-  checkRc("gc_busy: begin", exec(db, "BEGIN"), SQLITE_OK);
-  rc = sqlite3_exec(db, "SELECT dolt_gc()", 0, 0, &zErr);
+  checkRc("gc_busy: seed", dlExecSqlQuiet(db, seedSql), SQLITE_OK);
+  checkRc("gc_busy: begin", dlExecSqlQuiet(db, "BEGIN"), SQLITE_OK);
+  rc = dlExecSqlErr(db, "SELECT dolt_gc()", &zErr);
   checkRc("gc_busy: own txn", rc, SQLITE_BUSY);
   check("gc_busy: own txn says exclusive",
         zErr && strstr(zErr, "gc requires exclusive access")!=0);
   sqlite3_free(zErr);
   zErr = 0;
-  checkRc("gc_busy: rollback", exec(db, "ROLLBACK"), SQLITE_OK);
+  checkRc("gc_busy: rollback", dlExecSqlQuiet(db, "ROLLBACK"), SQLITE_OK);
 
   checkRc("gc_busy: peer open", sqlite3_open(zPath, &peer), SQLITE_OK);
   checkRc("gc_busy: peer lock",
-          exec(peer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')"),
+          dlExecSqlQuiet(peer, "BEGIN IMMEDIATE; INSERT INTO t VALUES(50,'peer')"),
           SQLITE_OK);
   sqlite3_busy_timeout(db, 20);
-  rc = sqlite3_exec(db, "SELECT dolt_gc()", 0, 0, &zErr);
+  rc = dlExecSqlErr(db, "SELECT dolt_gc()", &zErr);
   checkRc("gc_busy: peer holds lock", rc, SQLITE_BUSY);
   check("gc_busy: peer lock names the lock",
         zErr && strstr(zErr, "failed to acquire lock for gc")!=0);
   sqlite3_free(zErr);
   sqlite3_close(db);
   sqlite3_close(peer);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 /* A clean session that read before a peer commit must cherry-pick that
@@ -573,34 +533,34 @@ static void test_stale_cherry_pick(const char *zPath){
   char *zErr = 0;
   int rc;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   checkRc("stale_pick: open", sqlite3_open(zPath, &db), SQLITE_OK);
   sqlite3_extended_result_codes(db, 1);
-  checkRc("stale_pick: seed", exec(db, zSetup), SQLITE_OK);
-  checkRc("stale_pick: read", exec(db, "SELECT count(*) FROM t"), SQLITE_OK);
+  checkRc("stale_pick: seed", dlExecSqlQuiet(db, zSetup), SQLITE_OK);
+  checkRc("stale_pick: read", dlExecSqlQuiet(db, "SELECT count(*) FROM t"), SQLITE_OK);
   checkRc("stale_pick: peer open", sqlite3_open(zPath, &peer), SQLITE_OK);
   checkRc("stale_pick: peer commit",
-          exec(peer, "INSERT INTO t VALUES(900);"
-                     "SELECT dolt_commit('-am','peer')"), SQLITE_OK);
+          dlExecSqlQuiet(peer, "INSERT INTO t VALUES(900);"
+                               "SELECT dolt_commit('-am','peer')"), SQLITE_OK);
   sqlite3_close(peer);
-  rc = sqlite3_exec(db, "SELECT dolt_cherry_pick('f')", 0, 0, &zErr);
+  rc = dlExecSqlErr(db, "SELECT dolt_cherry_pick('f')", &zErr);
   checkRc("stale_pick: cherry-pick", rc, SQLITE_OK);
   check("stale_pick: not a false dirty tree",
         zErr==0 || strstr(zErr, "uncommitted changes")==0);
   sqlite3_free(zErr);
   zErr = 0;
-  check("stale_pick: picked row", scalarInt(db, "SELECT x FROM u")==9);
-  check("stale_pick: peer row kept", scalarInt(db, "SELECT count(*) FROM t")==2);
+  check("stale_pick: picked row", dlQueryInt64(db, "SELECT x FROM u", -1)==9);
+  check("stale_pick: peer row kept", dlQueryInt64(db, "SELECT count(*) FROM t", -1)==2);
 
   checkRc("stale_pick: local edit",
-          exec(db, "INSERT INTO t VALUES(3)"), SQLITE_OK);
-  rc = sqlite3_exec(db, "SELECT dolt_cherry_pick('HEAD')", 0, 0, &zErr);
+          dlExecSqlQuiet(db, "INSERT INTO t VALUES(3)"), SQLITE_OK);
+  rc = dlExecSqlErr(db, "SELECT dolt_cherry_pick('HEAD')", &zErr);
   checkRc("stale_pick: real dirt stays an error", rc, SQLITE_ERROR);
   check("stale_pick: real dirt names uncommitted changes",
         zErr && strstr(zErr, "uncommitted changes")!=0);
   sqlite3_free(zErr);
   sqlite3_close(db);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 /* The retry message is SQLITE_BUSY, including merge, cherry-pick and revert. */
@@ -628,12 +588,12 @@ static void test_peer_branch_busy_code(const char *zPath){
     sqlite3 *db = 0;
     char *zErr = 0;
     int rc;
-    remove(zPath);
+    dlTestRemoveDb(zPath);
     checkRc("peer_busy: open", sqlite3_open(zPath, &db), SQLITE_OK);
     sqlite3_extended_result_codes(db, 1);
-    checkRc("peer_busy: seed", exec(db, zSetup), SQLITE_OK);
+    checkRc("peer_busy: seed", dlExecSqlQuiet(db, zSetup), SQLITE_OK);
     doltliteTestFailNextHeadConfirm();
-    rc = sqlite3_exec(db, azSql[i], 0, 0, &zErr);
+    rc = dlExecSqlErr(db, azSql[i], &zErr);
     checkRc(azSql[i], rc, SQLITE_BUSY);
     check("peer_busy: asks for a retry",
           zErr && strstr(zErr, "another connection committed")!=0);
@@ -641,7 +601,7 @@ static void test_peer_branch_busy_code(const char *zPath){
     doltliteTestClearFaults();
     sqlite3_close(db);
   }
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -665,6 +625,5 @@ int main(void){
   test_ref_busy_handler(zPath);
   test_detached_after_gc(zPath);
 
-  printf("vc_result_code_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

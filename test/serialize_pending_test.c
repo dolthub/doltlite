@@ -12,28 +12,12 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include "lib/temp_db_dir.h"
-
-static int failures = 0;
-
-static void check(int cond, const char *label){
-  if( cond ){
-    printf("ok %s\n", label);
-  }else{
-    fprintf(stderr, "FAIL %s\n", label);
-    failures++;
-  }
-}
+#include "lib/c_test_sql.h"
 
 static char *oneText(sqlite3 *db, const char *zSql){
-  sqlite3_stmt *pStmt = 0;
-  char *zOut = 0;
-  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)==SQLITE_OK
-   && sqlite3_step(pStmt)==SQLITE_ROW ){
-    const unsigned char *z = sqlite3_column_text(pStmt, 0);
-    if( z ) zOut = strdup((const char*)z);
-  }
-  sqlite3_finalize(pStmt);
-  return zOut;
+  char zBuf[4096];
+  if( dlQueryText(db, zSql, zBuf, (int)sizeof(zBuf))!=SQLITE_OK ) return 0;
+  return strdup(zBuf);
 }
 
 static sqlite3 *deserializeInto(unsigned char *p, sqlite3_int64 n){
@@ -54,46 +38,47 @@ static void dirtyTxnCase(const char *zPath){
   sqlite3_int64 n = 0;
   char *z;
 
-  unlink(zPath);
-  check(sqlite3_open(zPath, &db)==SQLITE_OK, "open source");
-  check(sqlite3_exec(db,
+  dlTestRemoveDb(zPath);
+  check("open source", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("populate + dirty txn",
+        sqlite3_exec(db,
       "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
       "INSERT INTO t VALUES(1,'committed');"
       "BEGIN;"
       "INSERT INTO t VALUES(2,'dirty');"
-      "CREATE TABLE u(x INT);", 0, 0, 0)==SQLITE_OK, "populate + dirty txn");
+      "CREATE TABLE u(x INT);", 0, 0, 0)==SQLITE_OK);
 
   p = sqlite3_serialize(db, "main", &n, 0);
-  check(p!=0 && n>0, "serialize returns image");
+  check("serialize returns image", p!=0 && n>0);
 
   db2 = deserializeInto(p, n);
-  check(db2!=0, "deserialize image");
+  check("deserialize image", db2!=0);
   p = 0;  /* owned by db2 */
   if( db2 ){
     z = oneText(db2,
         "SELECT group_concat(name) FROM sqlite_master"
         " WHERE type='table' ORDER BY name");
-    check(z && strstr(z,"t") && strstr(z,"u"), "image has both tables");
+    check("image has both tables", z && strstr(z,"t") && strstr(z,"u"));
     free(z);
     z = oneText(db2, "SELECT group_concat(b) FROM t");
-    check(z && strstr(z,"committed") && strstr(z,"dirty"),
-          "image has committed and dirty rows");
+    check("image has committed and dirty rows",
+          z && strstr(z,"committed") && strstr(z,"dirty"));
     free(z);
     sqlite3_close(db2);
   }
 
   /* Serialize must not disturb the source's open transaction. */
-  check(sqlite3_get_autocommit(db)==0, "source still in transaction");
-  check(sqlite3_exec(db, "ROLLBACK", 0, 0, 0)==SQLITE_OK, "rollback works");
+  check("source still in transaction", sqlite3_get_autocommit(db)==0);
+  check("rollback works", sqlite3_exec(db, "ROLLBACK", 0, 0, 0)==SQLITE_OK);
   z = oneText(db, "SELECT group_concat(b) FROM t");
-  check(z && strcmp(z,"committed")==0 , "rollback discards dirty row");
+  check("rollback discards dirty row", z && strcmp(z,"committed")==0);
   free(z);
   z = oneText(db,
       "SELECT count(*) FROM sqlite_master WHERE name='u'");
-  check(z && strcmp(z,"0")==0, "rollback discards dirty table");
+  check("rollback discards dirty table", z && strcmp(z,"0")==0);
   free(z);
   sqlite3_close(db);
-  unlink(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void createOnlyCase(const char *zPath){
@@ -103,31 +88,24 @@ static void createOnlyCase(const char *zPath){
   sqlite3_int64 n = 0;
   char *z;
 
-  unlink(zPath);
-  check(sqlite3_open(zPath, &db)==SQLITE_OK, "open fresh source");
-  check(sqlite3_exec(db,
+  dlTestRemoveDb(zPath);
+  check("open fresh source", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("create-only dirty txn",
+        sqlite3_exec(db,
       "BEGIN; CREATE TABLE only_dirty(x INT);"
-      "INSERT INTO only_dirty VALUES(7);", 0, 0, 0)==SQLITE_OK,
-      "create-only dirty txn");
+      "INSERT INTO only_dirty VALUES(7);", 0, 0, 0)==SQLITE_OK);
   p = sqlite3_serialize(db, "main", &n, 0);
-  check(p!=0 && n>0, "fresh-db serialize returns image");
+  check("fresh-db serialize returns image", p!=0 && n>0);
   db2 = deserializeInto(p, n);
-  check(db2!=0, "fresh-db image deserializes");
+  check("fresh-db image deserializes", db2!=0);
   if( db2 ){
     z = oneText(db2, "SELECT x FROM only_dirty");
-    check(z && strcmp(z,"7")==0, "image has create-only table and row");
+    check("image has create-only table and row", z && strcmp(z,"7")==0);
     free(z);
     sqlite3_close(db2);
   }
   sqlite3_close(db);
-  unlink(zPath);
-}
-
-static void unlinkDb(const char *zPath){
-  char zLock[512];
-  unlink(zPath);
-  snprintf(zLock, sizeof(zLock), "%s-lock", zPath);
-  unlink(zLock);
+  dlTestRemoveDb(zPath);
 }
 
 static void attachedDirtyTxnCase(const char *zMain, const char *zAux){
@@ -138,53 +116,52 @@ static void attachedDirtyTxnCase(const char *zMain, const char *zAux){
   char *z;
   char zSql[700];
 
-  unlinkDb(zMain);
-  unlinkDb(zAux);
-  check(sqlite3_open(zMain, &db)==SQLITE_OK, "open attached source");
+  dlTestRemoveDb(zMain);
+  dlTestRemoveDb(zAux);
+  check("open attached source", sqlite3_open(zMain, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "ATTACH '%s' AS aux;", zAux);
-  check(sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK, "attach aux");
-  check(sqlite3_exec(db,
+  check("attach aux", sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK);
+  check("populate attached + dirty txn",
+        sqlite3_exec(db,
       "CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b TEXT);"
       "INSERT INTO aux.t VALUES(1,'committed');"
       "BEGIN;"
       "INSERT INTO aux.t VALUES(2,'dirty');"
       "CREATE TABLE aux.u(x INT);"
-      "INSERT INTO aux.u VALUES(9);", 0, 0, 0)==SQLITE_OK,
-      "populate attached + dirty txn");
+      "INSERT INTO aux.u VALUES(9);", 0, 0, 0)==SQLITE_OK);
 
   p = sqlite3_serialize(db, "aux", &n, 0);
-  check(p!=0 && n>0, "serialize attached returns image");
+  check("serialize attached returns image", p!=0 && n>0);
 
   db2 = deserializeInto(p, n);
-  check(db2!=0, "deserialize attached image");
+  check("deserialize attached image", db2!=0);
   p = 0;
   if( db2 ){
     z = oneText(db2,
         "SELECT group_concat(name) FROM sqlite_master"
         " WHERE type='table' ORDER BY name");
-    check(z && strstr(z,"t") && strstr(z,"u"),
-          "attached image has both tables");
+    check("attached image has both tables", z && strstr(z,"t") && strstr(z,"u"));
     free(z);
     z = oneText(db2, "SELECT group_concat(b) FROM t");
-    check(z && strstr(z,"committed") && strstr(z,"dirty"),
-          "attached image has committed and dirty rows");
+    check("attached image has committed and dirty rows",
+          z && strstr(z,"committed") && strstr(z,"dirty"));
     free(z);
     z = oneText(db2, "SELECT x FROM u");
-    check(z && strcmp(z,"9")==0, "attached image has dirty-only table");
+    check("attached image has dirty-only table", z && strcmp(z,"9")==0);
     free(z);
     sqlite3_close(db2);
   }
 
-  check(sqlite3_get_autocommit(db)==0, "attached source still in transaction");
-  check(sqlite3_exec(db, "COMMIT", 0, 0, 0)==SQLITE_OK,
-        "attached source commit after serialize");
+  check("attached source still in transaction", sqlite3_get_autocommit(db)==0);
+  check("attached source commit after serialize",
+        sqlite3_exec(db, "COMMIT", 0, 0, 0)==SQLITE_OK);
   z = oneText(db, "SELECT group_concat(b) FROM aux.t");
-  check(z && strstr(z,"committed") && strstr(z,"dirty"),
-        "attached commit keeps dirty row");
+  check("attached commit keeps dirty row",
+        z && strstr(z,"committed") && strstr(z,"dirty"));
   free(z);
   sqlite3_close(db);
-  unlinkDb(zMain);
-  unlinkDb(zAux);
+  dlTestRemoveDb(zMain);
+  dlTestRemoveDb(zAux);
 }
 
 static void attachedCreateOnlyCase(const char *zMain, const char *zAux){
@@ -195,29 +172,28 @@ static void attachedCreateOnlyCase(const char *zMain, const char *zAux){
   char *z;
   char zSql[700];
 
-  unlinkDb(zMain);
-  unlinkDb(zAux);
-  check(sqlite3_open(zMain, &db)==SQLITE_OK, "open attached fresh source");
+  dlTestRemoveDb(zMain);
+  dlTestRemoveDb(zAux);
+  check("open attached fresh source", sqlite3_open(zMain, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "ATTACH '%s' AS aux;", zAux);
-  check(sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK, "attach fresh aux");
-  check(sqlite3_exec(db,
+  check("attach fresh aux", sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK);
+  check("attached create-only dirty txn",
+        sqlite3_exec(db,
       "BEGIN; CREATE TABLE aux.only_dirty(x INT);"
-      "INSERT INTO aux.only_dirty VALUES(7);", 0, 0, 0)==SQLITE_OK,
-      "attached create-only dirty txn");
+      "INSERT INTO aux.only_dirty VALUES(7);", 0, 0, 0)==SQLITE_OK);
   p = sqlite3_serialize(db, "aux", &n, 0);
-  check(p!=0 && n>0, "attached fresh-db serialize returns image");
+  check("attached fresh-db serialize returns image", p!=0 && n>0);
   db2 = deserializeInto(p, n);
-  check(db2!=0, "attached fresh-db image deserializes");
+  check("attached fresh-db image deserializes", db2!=0);
   if( db2 ){
     z = oneText(db2, "SELECT x FROM only_dirty");
-    check(z && strcmp(z,"7")==0,
-          "attached image has create-only table and row");
+    check("attached image has create-only table and row", z && strcmp(z,"7")==0);
     free(z);
     sqlite3_close(db2);
   }
   sqlite3_close(db);
-  unlinkDb(zMain);
-  unlinkDb(zAux);
+  dlTestRemoveDb(zMain);
+  dlTestRemoveDb(zAux);
 }
 
 static void attachedDoesNotLeakIntoMain(const char *zMain, const char *zAux){
@@ -228,52 +204,52 @@ static void attachedDoesNotLeakIntoMain(const char *zMain, const char *zAux){
   char *z;
   char zSql[700];
 
-  unlinkDb(zMain);
-  unlinkDb(zAux);
-  check(sqlite3_open(zMain, &db)==SQLITE_OK, "open crosstalk source");
+  dlTestRemoveDb(zMain);
+  dlTestRemoveDb(zAux);
+  check("open crosstalk source", sqlite3_open(zMain, &db)==SQLITE_OK);
   snprintf(zSql, sizeof(zSql), "ATTACH '%s' AS aux;", zAux);
-  check(sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK, "attach crosstalk aux");
-  check(sqlite3_exec(db,
+  check("attach crosstalk aux", sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK);
+  check("populate main and aux dirty txns",
+        sqlite3_exec(db,
       "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
       "INSERT INTO t VALUES(1,'main-committed');"
       "CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b TEXT);"
       "INSERT INTO aux.t VALUES(1,'aux-committed');"
       "BEGIN;"
       "INSERT INTO t VALUES(2,'main-dirty');"
-      "INSERT INTO aux.t VALUES(2,'aux-dirty');", 0, 0, 0)==SQLITE_OK,
-      "populate main and aux dirty txns");
+      "INSERT INTO aux.t VALUES(2,'aux-dirty');", 0, 0, 0)==SQLITE_OK);
 
   p = sqlite3_serialize(db, "main", &n, 0);
-  check(p!=0 && n>0, "serialize main with aux attached");
+  check("serialize main with aux attached", p!=0 && n>0);
   db2 = deserializeInto(p, n);
-  check(db2!=0, "deserialize main image");
+  check("deserialize main image", db2!=0);
   p = 0;
   if( db2 ){
     z = oneText(db2, "SELECT group_concat(b) FROM t");
-    check(z && strstr(z,"main-committed") && strstr(z,"main-dirty")
-          && strstr(z,"aux-dirty")==0,
-          "main image has main dirty rows only");
+    check("main image has main dirty rows only",
+          z && strstr(z,"main-committed") && strstr(z,"main-dirty")
+          && strstr(z,"aux-dirty")==0);
     free(z);
     sqlite3_close(db2);
   }
 
   p = sqlite3_serialize(db, "aux", &n, 0);
-  check(p!=0 && n>0, "serialize aux with main dirty");
+  check("serialize aux with main dirty", p!=0 && n>0);
   db2 = deserializeInto(p, n);
-  check(db2!=0, "deserialize aux image");
+  check("deserialize aux image", db2!=0);
   p = 0;
   if( db2 ){
     z = oneText(db2, "SELECT group_concat(b) FROM t");
-    check(z && strstr(z,"aux-committed") && strstr(z,"aux-dirty")
-          && strstr(z,"main-dirty")==0,
-          "aux image has aux dirty rows only");
+    check("aux image has aux dirty rows only",
+          z && strstr(z,"aux-committed") && strstr(z,"aux-dirty")
+          && strstr(z,"main-dirty")==0);
     free(z);
     sqlite3_close(db2);
   }
 
   sqlite3_close(db);
-  unlinkDb(zMain);
-  unlinkDb(zAux);
+  dlTestRemoveDb(zMain);
+  dlTestRemoveDb(zAux);
 }
 
 static void nocopyCase(const char *zPath){
@@ -282,22 +258,23 @@ static void nocopyCase(const char *zPath){
   sqlite3_int64 nNoCopy = -2;
   sqlite3_int64 nFull = -2;
 
-  unlink(zPath);
-  check(sqlite3_open(zPath, &db)==SQLITE_OK, "open nocopy source");
-  check(sqlite3_exec(db,
+  dlTestRemoveDb(zPath);
+  check("open nocopy source", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("populate nocopy",
+        sqlite3_exec(db,
       "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
-      "INSERT INTO t VALUES(1,'x');", 0, 0, 0)==SQLITE_OK, "populate nocopy");
+      "INSERT INTO t VALUES(1,'x');", 0, 0, 0)==SQLITE_OK);
 
   p = sqlite3_serialize(db, "main", &nNoCopy, SQLITE_SERIALIZE_NOCOPY);
-  check(p==0, "NOCOPY returns NULL for file-backed db");
-  check(nNoCopy>0, "NOCOPY reports a positive size");
+  check("NOCOPY returns NULL for file-backed db", p==0);
+  check("NOCOPY reports a positive size", nNoCopy>0);
 
   p = sqlite3_serialize(db, "main", &nFull, 0);
-  check(p!=0 && nFull>0, "copying serialize works");
-  check(nNoCopy==nFull, "NOCOPY size matches the copying size");
+  check("copying serialize works", p!=0 && nFull>0);
+  check("NOCOPY size matches the copying size", nNoCopy==nFull);
   sqlite3_free(p);
   sqlite3_close(db);
-  unlink(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void corruptMemoryImageCase(void){
@@ -312,27 +289,28 @@ static void corruptMemoryImageCase(void){
   int found = 0;
   int rc;
 
-  check(sqlite3_open(":memory:", &db)==SQLITE_OK, "open memory source");
-  check(sqlite3_exec(db,
+  check("open memory source", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("populate memory source",
+        sqlite3_exec(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'untrusted-deserialized-chunk-payload');",
-      0, 0, 0)==SQLITE_OK, "populate memory source");
+      0, 0, 0)==SQLITE_OK);
   p = sqlite3_serialize(db, "main", &n, 0);
-  check(p!=0, "serialize memory source");
+  check("serialize memory source", p!=0);
   sqlite3_close(db);
   if( !p ) return;
   pValid = sqlite3_malloc64(n);
-  check(pValid!=0, "copy valid memory image");
+  check("copy valid memory image", pValid!=0);
   if( !pValid ){
     sqlite3_free(p);
     return;
   }
   memcpy(pValid, p, n);
   copy = deserializeInto(pValid, n);
-  check(copy!=0, "deserialize valid memory image");
+  check("deserialize valid memory image", copy!=0);
   if( copy ){
     z = oneText(copy, "SELECT v FROM t");
-    check(z && strcmp(z, marker)==0, "valid serialized payload is readable");
+    check("valid serialized payload is readable", z && strcmp(z, marker)==0);
     free(z);
     sqlite3_close(copy);
     copy = 0;
@@ -343,12 +321,12 @@ static void corruptMemoryImageCase(void){
       found++;
     }
   }
-  check(found>0, "corrupt serialized payload");
-  check(sqlite3_open(":memory:", &copy)==SQLITE_OK, "open image destination");
+  check("corrupt serialized payload", found>0);
+  check("open image destination", sqlite3_open(":memory:", &copy)==SQLITE_OK);
   rc = sqlite3_deserialize(copy, "main", p, n, n,
                            SQLITE_DESERIALIZE_FREEONCLOSE);
   if( rc==SQLITE_OK ) rc = sqlite3_exec(copy, "SELECT * FROM t", 0, 0, 0);
-  check(rc!=SQLITE_OK, "corrupted serialized payload is not readable");
+  check("corrupted serialized payload is not readable", rc!=SQLITE_OK);
   sqlite3_close(copy);
 }
 
@@ -364,60 +342,61 @@ static void deserializedDirtyTxnCase(void){
   sqlite3_int64 nNoCopy = -2;
   char *z;
 
-  check(sqlite3_open(":memory:", &seed)==SQLITE_OK, "deser dirty: open seed");
-  check(sqlite3_exec(seed,
+  check("deser dirty: open seed", sqlite3_open(":memory:", &seed)==SQLITE_OK);
+  check("deser dirty: populate seed",
+        sqlite3_exec(seed,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
-      "INSERT INTO t VALUES(1,'base');", 0, 0, 0)==SQLITE_OK,
-      "deser dirty: populate seed");
+      "INSERT INTO t VALUES(1,'base');", 0, 0, 0)==SQLITE_OK);
   pBase = sqlite3_serialize(seed, "main", &nBase, 0);
-  check(pBase!=0 && nBase>0, "deser dirty: serialize seed");
+  check("deser dirty: serialize seed", pBase!=0 && nBase>0);
   sqlite3_close(seed);
   if( !pBase ) return;
 
-  check(sqlite3_open(":memory:", &db)==SQLITE_OK, "deser dirty: open db");
-  check(sqlite3_deserialize(db, "main", pBase, nBase, nBase,
+  check("deser dirty: open db", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("deser dirty: deserialize resizable",
+        sqlite3_deserialize(db, "main", pBase, nBase, nBase,
       SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE)
-      ==SQLITE_OK, "deser dirty: deserialize resizable");
+      ==SQLITE_OK);
   pBase = 0;
 
-  check(sqlite3_exec(db,
+  check("deser dirty: open dirty txn",
+        sqlite3_exec(db,
       "BEGIN;"
       "INSERT INTO t VALUES(2,'dirty');"
       "CREATE TABLE u(x INT);"
-      "INSERT INTO u VALUES(42);", 0, 0, 0)==SQLITE_OK,
-      "deser dirty: open dirty txn");
+      "INSERT INTO u VALUES(42);", 0, 0, 0)==SQLITE_OK);
 
   pDirty = sqlite3_serialize(db, "main", &nDirty, 0);
-  check(pDirty!=0 && nDirty>0, "deser dirty: serialize captures dirty txn");
+  check("deser dirty: serialize captures dirty txn", pDirty!=0 && nDirty>0);
 
   pNoCopy = sqlite3_serialize(db, "main", &nNoCopy, SQLITE_SERIALIZE_NOCOPY);
-  check(pNoCopy==0 && nNoCopy==nDirty,
-        "deser dirty: NOCOPY reports dirty image size without stale buffer");
+  check("deser dirty: NOCOPY reports dirty image size without stale buffer",
+        pNoCopy==0 && nNoCopy==nDirty);
 
   db2 = deserializeInto(pDirty, nDirty);
   pDirty = 0;
-  check(db2!=0, "deser dirty: deserialize dirty image");
+  check("deser dirty: deserialize dirty image", db2!=0);
   if( db2 ){
     z = oneText(db2, "SELECT group_concat(v) FROM t");
-    check(z && strcmp(z, "base,dirty")==0,
-          "deser dirty: image has committed and uncommitted rows");
+    check("deser dirty: image has committed and uncommitted rows",
+          z && strcmp(z, "base,dirty")==0);
     free(z);
     z = oneText(db2, "SELECT x FROM u");
-    check(z && strcmp(z, "42")==0,
-          "deser dirty: image has uncommitted table and row");
+    check("deser dirty: image has uncommitted table and row",
+          z && strcmp(z, "42")==0);
     free(z);
     sqlite3_close(db2);
   }
 
-  check(sqlite3_get_autocommit(db)==0, "deser dirty: txn still active");
-  check(sqlite3_exec(db, "ROLLBACK;", 0, 0, 0)==SQLITE_OK,
-        "deser dirty: rollback works");
+  check("deser dirty: txn still active", sqlite3_get_autocommit(db)==0);
+  check("deser dirty: rollback works",
+        sqlite3_exec(db, "ROLLBACK;", 0, 0, 0)==SQLITE_OK);
   z = oneText(db, "SELECT group_concat(v) FROM t");
-  check(z && strcmp(z, "base")==0, "deser dirty: rollback discards dirty row");
+  check("deser dirty: rollback discards dirty row", z && strcmp(z, "base")==0);
   free(z);
   pNoCopy = sqlite3_serialize(db, "main", &nNoCopy, SQLITE_SERIALIZE_NOCOPY);
-  check(pNoCopy!=0 && nNoCopy>0,
-        "deser dirty: post-rollback NOCOPY returns direct buffer");
+  check("deser dirty: post-rollback NOCOPY returns direct buffer",
+        pNoCopy!=0 && nNoCopy>0);
   sqlite3_close(db);
 }
 
@@ -430,50 +409,50 @@ static void detachedHeadSerializeCase(const char *zPath){
   char *zOpen = 0;
   char *z = 0;
 
-  unlinkDb(zPath);
-  check(sqlite3_open(zPath, &db)==SQLITE_OK, "detached ser: open");
-  check(sqlite3_exec(db,
+  dlTestRemoveDb(zPath);
+  check("detached ser: open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("detached ser: create two commits and tag v1",
+        sqlite3_exec(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'c1');"
       "SELECT dolt_commit('-Am', 'first');"
       "SELECT dolt_tag('v1');"
       "INSERT INTO t VALUES(2,'c2');"
-      "SELECT dolt_commit('-Am', 'second');", 0, 0, 0)==SQLITE_OK,
-      "detached ser: create two commits and tag v1");
+      "SELECT dolt_commit('-Am', 'second');", 0, 0, 0)==SQLITE_OK);
   sqlite3_close(db);
   db = 0;
 
   zOpen = sqlite3_mprintf("%s/v1", zPath);
-  check(zOpen && sqlite3_open(zOpen, &det)==SQLITE_OK,
-        "detached ser: open detached tag v1");
+  check("detached ser: open detached tag v1",
+        zOpen && sqlite3_open(zOpen, &det)==SQLITE_OK);
   sqlite3_free(zOpen);
   if( !det ){
-    unlinkDb(zPath);
+    dlTestRemoveDb(zPath);
     return;
   }
-  check(sqlite3_db_readonly(det, "main")==1,
-        "detached ser: detached session is readonly");
+  check("detached ser: detached session is readonly",
+        sqlite3_db_readonly(det, "main")==1);
   z = oneText(det, "SELECT count(*) FROM t");
-  check(z && strcmp(z, "1")==0, "detached ser: detached session sees 1 row");
+  check("detached ser: detached session sees 1 row", z && strcmp(z, "1")==0);
   free(z);
 
   p = sqlite3_serialize(det, "main", &n, 0);
-  check(p!=0 && n>0, "detached ser: serialize succeeds");
+  check("detached ser: serialize succeeds", p!=0 && n>0);
   db2 = deserializeInto(p, n);
   p = 0;
-  check(db2!=0, "detached ser: deserialize succeeds");
+  check("detached ser: deserialize succeeds", db2!=0);
   if( db2 ){
     z = oneText(db2, "SELECT group_concat(v) FROM t");
-    check(z && strcmp(z, "c1,c2")==0,
-          "detached ser: main branch working set not clobbered");
+    check("detached ser: main branch working set not clobbered",
+          z && strcmp(z, "c1,c2")==0);
     free(z);
     z = oneText(db2, "PRAGMA integrity_check");
-    check(z && strcmp(z, "ok")==0, "detached ser: integrity ok");
+    check("detached ser: integrity ok", z && strcmp(z, "ok")==0);
     free(z);
     sqlite3_close(db2);
   }
   sqlite3_close(det);
-  unlinkDb(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void serializeNoStagingLeakOrPeerRevertCase(const char *zPath){
@@ -484,48 +463,48 @@ static void serializeNoStagingLeakOrPeerRevertCase(const char *zPath){
   sqlite3_int64 n = 0;
   char *z = 0;
 
-  unlinkDb(zPath);
-  check(sqlite3_open(zPath, &db1)==SQLITE_OK, "peer ser: open db1");
-  check(sqlite3_exec(db1,
+  dlTestRemoveDb(zPath);
+  check("peer ser: open db1", sqlite3_open(zPath, &db1)==SQLITE_OK);
+  check("peer ser: db1 base commit",
+        sqlite3_exec(db1,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'v1');"
-      "SELECT dolt_commit('-Am', 'base');", 0, 0, 0)==SQLITE_OK,
-      "peer ser: db1 base commit");
+      "SELECT dolt_commit('-Am', 'base');", 0, 0, 0)==SQLITE_OK);
 
-  check(sqlite3_open(zPath, &db2)==SQLITE_OK, "peer ser: open db2");
-  check(sqlite3_exec(db2,
+  check("peer ser: open db2", sqlite3_open(zPath, &db2)==SQLITE_OK);
+  check("peer ser: db2 peer commit",
+        sqlite3_exec(db2,
       "INSERT INTO t VALUES(2,'v2');"
-      "SELECT dolt_commit('-Am', 'peer');", 0, 0, 0)==SQLITE_OK,
-      "peer ser: db2 peer commit");
+      "SELECT dolt_commit('-Am', 'peer');", 0, 0, 0)==SQLITE_OK);
 
   /* Serialize from db1 before db1 has refreshed; must include db2's commit
   ** and must not leak staged chunks into db1's live ChunkStore. */
   p = sqlite3_serialize(db1, "main", &n, 0);
-  check(p!=0 && n>0, "peer ser: db1 serialize succeeds");
+  check("peer ser: db1 serialize succeeds", p!=0 && n>0);
   chk = deserializeInto(p, n);
   p = 0;
-  check(chk!=0, "peer ser: deserialize succeeds");
+  check("peer ser: deserialize succeeds", chk!=0);
   if( chk ){
     z = oneText(chk, "SELECT group_concat(v) FROM t");
-    check(z && strcmp(z, "v1,v2")==0,
-          "peer ser: serialized image preserves concurrent peer commit");
+    check("peer ser: serialized image preserves concurrent peer commit",
+          z && strcmp(z, "v1,v2")==0);
     free(z);
     sqlite3_close(chk);
   }
 
   /* Verify db1 sees peer commit and can write cleanly with no leaked staging. */
   z = oneText(db1, "SELECT group_concat(v) FROM t");
-  check(z && strcmp(z, "v1,v2")==0, "peer ser: db1 sees peer commit");
+  check("peer ser: db1 sees peer commit", z && strcmp(z, "v1,v2")==0);
   free(z);
-  check(sqlite3_exec(db1, "INSERT INTO t VALUES(3,'v3');", 0, 0, 0)==SQLITE_OK,
-        "peer ser: db1 writes cleanly after serialize");
+  check("peer ser: db1 writes cleanly after serialize",
+        sqlite3_exec(db1, "INSERT INTO t VALUES(3,'v3');", 0, 0, 0)==SQLITE_OK);
   z = oneText(db2, "SELECT group_concat(v) FROM t");
-  check(z && strcmp(z, "v1,v2,v3")==0, "peer ser: db2 sees db1 write");
+  check("peer ser: db2 sees db1 write", z && strcmp(z, "v1,v2,v3")==0);
   free(z);
 
   sqlite3_close(db2);
   sqlite3_close(db1);
-  unlinkDb(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void deserializeCleanupCase(void){
@@ -540,24 +519,24 @@ static void deserializeCleanupCase(void){
   char *z = 0;
   int rc;
 
-  check(sqlite3_open(":memory:", &src1)==SQLITE_OK, "deser cleanup: open src1");
-  check(sqlite3_exec(src1,
+  check("deser cleanup: open src1", sqlite3_open(":memory:", &src1)==SQLITE_OK);
+  check("deser cleanup: populate src1",
+        sqlite3_exec(src1,
       "CREATE TABLE t(a INTEGER PRIMARY KEY);"
-      "INSERT INTO t VALUES(10);", 0, 0, 0)==SQLITE_OK,
-      "deser cleanup: populate src1");
+      "INSERT INTO t VALUES(10);", 0, 0, 0)==SQLITE_OK);
   pImg1 = sqlite3_serialize(src1, "main", &nImg1, 0);
-  check(pImg1!=0 && nImg1>0, "deser cleanup: serialize src1");
+  check("deser cleanup: serialize src1", pImg1!=0 && nImg1>0);
   sqlite3_close(src1);
 
-  check(sqlite3_open(":memory:", &src2)==SQLITE_OK, "deser cleanup: open src2");
-  check(sqlite3_exec(src2,
+  check("deser cleanup: open src2", sqlite3_open(":memory:", &src2)==SQLITE_OK);
+  check("deser cleanup: populate src2",
+        sqlite3_exec(src2,
       "CREATE TABLE decoy(z TEXT);"
       "INSERT INTO decoy VALUES('wrong-table');"
       "CREATE TABLE t(a INTEGER PRIMARY KEY);"
-      "INSERT INTO t VALUES(99);", 0, 0, 0)==SQLITE_OK,
-      "deser cleanup: populate src2");
+      "INSERT INTO t VALUES(99);", 0, 0, 0)==SQLITE_OK);
   pImg2 = sqlite3_serialize(src2, "main", &nImg2, 0);
-  check(pImg2!=0 && nImg2>0, "deser cleanup: serialize src2");
+  check("deser cleanup: serialize src2", pImg2!=0 && nImg2>0);
   sqlite3_close(src2);
 
   if( !pImg1 || !pImg2 ){
@@ -566,57 +545,60 @@ static void deserializeCleanupCase(void){
     return;
   }
 
-  check(sqlite3_open(":memory:", &db)==SQLITE_OK, "deser cleanup: open db");
-  check(sqlite3_deserialize(db, "main", pImg1, nImg1, nImg1,
+  check("deser cleanup: open db", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("deser cleanup: load img1",
+        sqlite3_deserialize(db, "main", pImg1, nImg1, nImg1,
       SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE)
-      ==SQLITE_OK, "deser cleanup: load img1");
+      ==SQLITE_OK);
   pImg1 = 0;
 
   /* Create TEMP trigger targeting main.t, prepare statement against main.t,
   ** and query dolt_log eponymous vtab before deserializing img2. */
-  check(sqlite3_exec(db,
+  check("deser cleanup: temp trigger fires before deserialize",
+        sqlite3_exec(db,
       "CREATE TEMP TABLE tlog(x INT);"
       "CREATE TEMP TRIGGER tr AFTER INSERT ON main.t BEGIN"
       "  INSERT INTO tlog VALUES(new.a);"
       "END;"
-      "INSERT INTO t VALUES(11);", 0, 0, 0)==SQLITE_OK,
-      "deser cleanup: temp trigger fires before deserialize");
+      "INSERT INTO t VALUES(11);", 0, 0, 0)==SQLITE_OK);
   z = oneText(db, "SELECT group_concat(x) FROM tlog");
-  check(z && strcmp(z, "11")==0, "deser cleanup: tlog has 11");
+  check("deser cleanup: tlog has 11", z && strcmp(z, "11")==0);
   free(z);
 
-  check(sqlite3_prepare_v2(db, "SELECT a FROM t ORDER BY a", -1, &pStmt, 0)
-        ==SQLITE_OK, "deser cleanup: prepare statement on img1");
-  check(sqlite3_step(pStmt)==SQLITE_ROW && sqlite3_column_int(pStmt, 0)==10,
-        "deser cleanup: stmt reads img1 row 1");
-  check(sqlite3_reset(pStmt)==SQLITE_OK, "deser cleanup: reset stmt");
+  check("deser cleanup: prepare statement on img1",
+        sqlite3_prepare_v2(db, "SELECT a FROM t ORDER BY a", -1, &pStmt, 0)
+        ==SQLITE_OK);
+  check("deser cleanup: stmt reads img1 row 1",
+        sqlite3_step(pStmt)==SQLITE_ROW && sqlite3_column_int(pStmt, 0)==10);
+  check("deser cleanup: reset stmt", sqlite3_reset(pStmt)==SQLITE_OK);
 
   z = oneText(db, "SELECT count(*) FROM dolt_log");
-  check(z && atoi(z)>=1, "deser cleanup: query dolt_log before deserialize");
+  check("deser cleanup: query dolt_log before deserialize", z && atoi(z)>=1);
   free(z);
 
-  check(sqlite3_deserialize(db, "main", pImg2, nImg2, nImg2,
+  check("deser cleanup: load img2",
+        sqlite3_deserialize(db, "main", pImg2, nImg2, nImg2,
       SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE)
-      ==SQLITE_OK, "deser cleanup: load img2");
+      ==SQLITE_OK);
   pImg2 = 0;
 
   /* Prepared statement must have been expired and reprepared against img2's t. */
   rc = sqlite3_step(pStmt);
-  check(rc==SQLITE_ROW && sqlite3_column_int(pStmt, 0)==99,
-        "deser cleanup: stmt reprepares and reads img2 row 99");
+  check("deser cleanup: stmt reprepares and reads img2 row 99",
+        rc==SQLITE_ROW && sqlite3_column_int(pStmt, 0)==99);
   sqlite3_finalize(pStmt);
 
   /* TEMP trigger must be detached (no UAF on freed schema). */
-  check(sqlite3_exec(db, "INSERT INTO t VALUES(100);", 0, 0, 0)==SQLITE_OK,
-        "deser cleanup: insert into img2.t");
+  check("deser cleanup: insert into img2.t",
+        sqlite3_exec(db, "INSERT INTO t VALUES(100);", 0, 0, 0)==SQLITE_OK);
   z = oneText(db, "SELECT group_concat(x) FROM tlog");
-  check(z && strcmp(z, "11")==0,
-        "deser cleanup: detached temp trigger did not fire");
+  check("deser cleanup: detached temp trigger did not fire",
+        z && strcmp(z, "11")==0);
   free(z);
 
   /* Eponymous dolt_log vtab must work cleanly against new schema. */
   z = oneText(db, "SELECT count(*) FROM dolt_log");
-  check(z && atoi(z)>=1, "deser cleanup: query dolt_log after deserialize");
+  check("deser cleanup: query dolt_log after deserialize", z && atoi(z)>=1);
   free(z);
 
   sqlite3_close(db);
@@ -628,36 +610,36 @@ static void pagerContractCase(const char *zPath){
   int curAfterReset = 0;
   int rc;
 
-  unlinkDb(zPath);
-  check(sqlite3_open(zPath, &db)==SQLITE_OK, "pager contract: open");
-  check(sqlite3_exec(db,
+  dlTestRemoveDb(zPath);
+  check("pager contract: open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("pager contract: populate",
+        sqlite3_exec(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1, zeroblob(8000)), (2, zeroblob(8000));"
-      "SELECT count(*) FROM t;", 0, 0, 0)==SQLITE_OK,
-      "pager contract: populate");
+      "SELECT count(*) FROM t;", 0, 0, 0)==SQLITE_OK);
 
   rc = sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_USED, &cur, &hi, 0);
-  check(rc==SQLITE_OK && cur>0,
-        "pager contract: DBSTATUS_CACHE_USED reports positive cache bytes");
+  check("pager contract: DBSTATUS_CACHE_USED reports positive cache bytes",
+        rc==SQLITE_OK && cur>0);
 
   rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_RESET_CACHE, 0);
-  check(rc==SQLITE_OK, "pager contract: SQLITE_FCNTL_RESET_CACHE succeeds");
+  check("pager contract: SQLITE_FCNTL_RESET_CACHE succeeds", rc==SQLITE_OK);
 
   rc = sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_USED, &curAfterReset, &hi, 0);
-  check(rc==SQLITE_OK && curAfterReset<cur,
-        "pager contract: RESET_CACHE shrinks DBSTATUS_CACHE_USED");
+  check("pager contract: RESET_CACHE shrinks DBSTATUS_CACHE_USED",
+        rc==SQLITE_OK && curAfterReset<cur);
 
   /* Verify SQLITE_CHECKPOINT_NOOP succeeds without error. */
   {
     int nLog = -1, nCkpt = -1;
     rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_NOOP,
                                    &nLog, &nCkpt);
-    check(rc==SQLITE_OK && nLog==0 && nCkpt==0,
-          "pager contract: SQLITE_CHECKPOINT_NOOP returns OK (0,0)");
+    check("pager contract: SQLITE_CHECKPOINT_NOOP returns OK (0,0)",
+          rc==SQLITE_OK && nLog==0 && nCkpt==0);
   }
 
   sqlite3_close(db);
-  unlinkDb(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -681,13 +663,8 @@ int main(void){
   serializeNoStagingLeakOrPeerRevertCase("serialize_peer_test.db");
   deserializeCleanupCase();
   pagerContractCase("serialize_pager_contract.db");
-  check(testTempDirCleanup(&temp), "temporary directory cleanup");
-  if( failures ){
-    fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  printf("serialize_pending_test: all cases passed\n");
-  return 0;
+  check("temporary directory cleanup", testTempDirCleanup(&temp));
+  return dlTestSummary();
 }
 
 #else

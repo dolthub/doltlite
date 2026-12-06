@@ -2,352 +2,312 @@
 #include <stdlib.h>
 #include <string.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( err ) sqlite3_free(err);
-  return rc;
-}
+#include "lib/c_test_sql.h"
 
 static int execSqlWithRetry(sqlite3 *db, const char *sql, int maxRetries){
-  char *err = 0;
   int rc;
   int attempts = 0;
   do {
-    err = 0;
-    rc = sqlite3_exec(db, sql, 0, 0, &err);
+    rc = dlExecSqlQuiet(db, sql);
     if( rc==SQLITE_BUSY ){
-      sqlite3_free(err);
       sqlite3_sleep(10);
       attempts++;
     }else{
-      if( err ) sqlite3_free(err);
       break;
     }
   } while( attempts < maxRetries );
   return rc;
 }
 
-static char result_buf[4096];
-static const char *queryScalarText(sqlite3 *db, const char *sql){
-  sqlite3_stmt *s = 0;
-  int rc;
-  result_buf[0] = 0;
-  rc = sqlite3_prepare_v2(db, sql, -1, &s, 0);
-  if( rc!=SQLITE_OK ) return "PREP_ERR";
-  rc = sqlite3_step(s);
-  if( rc==SQLITE_ROW ){
-    const char *v = (const char*)sqlite3_column_text(s, 0);
-    if( v ) snprintf(result_buf, sizeof(result_buf), "%s", v);
-  }
-  sqlite3_finalize(s);
-  return result_buf;
-}
-
-static sqlite3 *open_db(const char *path){
-  sqlite3 *db = 0;
-  sqlite3_open(path, &db);
-  sqlite3_busy_timeout(db, 5000);
-  return db;
-}
-
 static void test_insert_conflict(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_insert.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
   int rc_a_ins, rc_b_ins;
 
   printf("--- Test 1: INSERT same PK from two transactions ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlOpenDb(path, &a, 5000);
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
 
-  b = open_db(path);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "BEGIN");
-  execSql(b, "BEGIN");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(b, "BEGIN");
 
-  rc_a_ins = execSql(a, "INSERT INTO t VALUES(1, 'from_a')");
+  rc_a_ins = dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'from_a')");
   check("insert_a_ok", rc_a_ins==SQLITE_OK);
 
-  rc_b_ins = execSql(b, "INSERT INTO t VALUES(1, 'from_b')");
+  rc_b_ins = dlExecSqlQuiet(b, "INSERT INTO t VALUES(1, 'from_b')");
   check("insert_b_busy", rc_b_ins==SQLITE_BUSY);
 
-  execSql(a, "COMMIT");
+  dlExecSqlQuiet(a, "COMMIT");
 
-  rc_b_ins = execSql(b, "INSERT INTO t VALUES(1, 'from_b')");
+  rc_b_ins = dlExecSqlQuiet(b, "INSERT INTO t VALUES(1, 'from_b')");
   check("insert_b_constraint", rc_b_ins!=SQLITE_OK);
 
-  execSql(b, "ROLLBACK");
+  dlExecSqlQuiet(b, "ROLLBACK");
 
   check("insert_a_wins",
-    strcmp(queryScalarText(a, "SELECT v FROM t WHERE id=1"), "from_a")==0);
+    strcmp(dlQueryScalarText(a, "SELECT v FROM t WHERE id=1"), "from_a")==0);
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_update_conflict(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_update.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
   int rc;
 
   printf("--- Test 2: UPDATE same row from two transactions ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  execSql(a, "INSERT INTO t VALUES(1, 'original')");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlOpenDb(path, &a, 5000);
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'original')");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
   sqlite3_close(a);
+  a = 0;
 
-  a = open_db(path);
-  b = open_db(path);
+  dlOpenDb(path, &a, 5000);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "BEGIN");
-  execSql(b, "BEGIN");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(b, "BEGIN");
 
-  rc = execSql(a, "UPDATE t SET v='updated_a' WHERE id=1");
+  rc = dlExecSqlQuiet(a, "UPDATE t SET v='updated_a' WHERE id=1");
   check("update_a_ok", rc==SQLITE_OK);
 
-  rc = execSql(b, "UPDATE t SET v='updated_b' WHERE id=1");
+  rc = dlExecSqlQuiet(b, "UPDATE t SET v='updated_b' WHERE id=1");
   check("update_b_busy", rc==SQLITE_BUSY);
 
-  execSql(a, "COMMIT");
-  execSql(b, "ROLLBACK");
+  dlExecSqlQuiet(a, "COMMIT");
+  dlExecSqlQuiet(b, "ROLLBACK");
 
   check("update_a_wins",
-    strcmp(queryScalarText(a, "SELECT v FROM t WHERE id=1"), "updated_a")==0);
+    strcmp(dlQueryScalarText(a, "SELECT v FROM t WHERE id=1"), "updated_a")==0);
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_delete_update_conflict(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_delupd.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
   int rc;
 
   printf("--- Test 3: DELETE vs UPDATE same row ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  execSql(a, "INSERT INTO t VALUES(1, 'original')");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlOpenDb(path, &a, 5000);
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'original')");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
   sqlite3_close(a);
+  a = 0;
 
-  a = open_db(path);
-  b = open_db(path);
+  dlOpenDb(path, &a, 5000);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "BEGIN");
-  execSql(b, "BEGIN");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(b, "BEGIN");
 
-  rc = execSql(a, "DELETE FROM t WHERE id=1");
+  rc = dlExecSqlQuiet(a, "DELETE FROM t WHERE id=1");
   check("delupd_a_ok", rc==SQLITE_OK);
 
-  rc = execSql(b, "UPDATE t SET v='updated_b' WHERE id=1");
+  rc = dlExecSqlQuiet(b, "UPDATE t SET v='updated_b' WHERE id=1");
   check("delupd_b_busy", rc==SQLITE_BUSY);
 
-  execSql(a, "COMMIT");
-  execSql(b, "ROLLBACK");
+  dlExecSqlQuiet(a, "COMMIT");
+  dlExecSqlQuiet(b, "ROLLBACK");
 
   check("delupd_row_gone",
-    strcmp(queryScalarText(a, "SELECT count(*) FROM t WHERE id=1"), "0")==0);
+    strcmp(dlQueryScalarText(a, "SELECT count(*) FROM t WHERE id=1"), "0")==0);
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_non_conflicting_inserts(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_noconflict.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
   int rc;
 
   printf("--- Test 4: Non-conflicting INSERTs (different PKs) ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  b = open_db(path);
+  dlOpenDb(path, &a, 5000);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
 
-  execSql(a, "BEGIN");
-  execSql(a, "INSERT INTO t VALUES(1, 'from_a')");
-  rc = execSql(a, "COMMIT");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'from_a')");
+  rc = dlExecSqlQuiet(a, "COMMIT");
   check("noconflict_a_ok", rc==SQLITE_OK);
 
   sqlite3_close(b);
-  b = open_db(path);
+  b = 0;
+  dlOpenDb(path, &b, 5000);
 
-  execSql(b, "BEGIN");
-  rc = execSql(b, "INSERT INTO t VALUES(2, 'from_b')");
+  dlExecSqlQuiet(b, "BEGIN");
+  rc = dlExecSqlQuiet(b, "INSERT INTO t VALUES(2, 'from_b')");
   check("noconflict_b_insert_ok", rc==SQLITE_OK);
-  rc = execSql(b, "COMMIT");
+  rc = dlExecSqlQuiet(b, "COMMIT");
   check("noconflict_b_commit_ok", rc==SQLITE_OK);
 
   {
-    sqlite3 *c = open_db(path);
+    sqlite3 *c = 0;
+    dlOpenDb(path, &c, 5000);
     check("noconflict_both_exist",
-      strcmp(queryScalarText(c, "SELECT count(*) FROM t"), "2")==0);
+      strcmp(dlQueryScalarText(c, "SELECT count(*) FROM t"), "2")==0);
     sqlite3_close(c);
   }
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_sequential_transactions(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_seq.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
   int rc;
 
   printf("--- Test 5: Sequential transactions (no overlap) ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  b = open_db(path);
+  dlOpenDb(path, &a, 5000);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
 
-  execSql(a, "BEGIN");
-  execSql(a, "INSERT INTO t VALUES(1, 'from_a')");
-  rc = execSql(a, "COMMIT");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'from_a')");
+  rc = dlExecSqlQuiet(a, "COMMIT");
   check("seq_a_ok", rc==SQLITE_OK);
 
   sqlite3_close(b);
-  b = open_db(path);
+  b = 0;
+  dlOpenDb(path, &b, 5000);
 
-  execSql(b, "BEGIN");
-  rc = execSql(b, "INSERT INTO t VALUES(2, 'from_b')");
+  dlExecSqlQuiet(b, "BEGIN");
+  rc = dlExecSqlQuiet(b, "INSERT INTO t VALUES(2, 'from_b')");
   check("seq_b_insert_ok", rc==SQLITE_OK);
-  rc = execSql(b, "COMMIT");
+  rc = dlExecSqlQuiet(b, "COMMIT");
   check("seq_b_commit_ok", rc==SQLITE_OK);
 
   {
-    sqlite3 *c = open_db(path);
+    sqlite3 *c = 0;
+    dlOpenDb(path, &c, 5000);
     check("seq_count",
-      strcmp(queryScalarText(c, "SELECT count(*) FROM t"), "2")==0);
+      strcmp(dlQueryScalarText(c, "SELECT count(*) FROM t"), "2")==0);
     sqlite3_close(c);
   }
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_read_during_write(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_readwrite.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
 
   printf("--- Test 6: Read during write transaction ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  b = open_db(path);
+  dlOpenDb(path, &a, 5000);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  execSql(a, "INSERT INTO t VALUES(1, 'original')");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'original')");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
 
-  execSql(a, "BEGIN");
-  execSql(a, "INSERT INTO t VALUES(2, 'new_row')");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(2, 'new_row')");
 
   check("read_during_write",
-    strcmp(queryScalarText(b, "SELECT count(*) FROM t"), "0")!=0);
+    strcmp(dlQueryScalarText(b, "SELECT count(*) FROM t"), "0")!=0);
 
-  execSql(a, "COMMIT");
+  dlExecSqlQuiet(a, "COMMIT");
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_rollback_releases(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_rollback.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
   int rc;
 
   printf("--- Test 7: ROLLBACK releases lock ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  b = open_db(path);
+  dlOpenDb(path, &a, 5000);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
 
-  execSql(a, "BEGIN");
-  execSql(a, "INSERT INTO t VALUES(1, 'will_rollback')");
-  execSql(a, "ROLLBACK");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'will_rollback')");
+  dlExecSqlQuiet(a, "ROLLBACK");
 
-  execSql(b, "BEGIN");
-  rc = execSql(b, "INSERT INTO t VALUES(1, 'from_b')");
+  dlExecSqlQuiet(b, "BEGIN");
+  rc = dlExecSqlQuiet(b, "INSERT INTO t VALUES(1, 'from_b')");
   check("rollback_b_insert_ok", rc==SQLITE_OK);
-  rc = execSql(b, "COMMIT");
+  rc = dlExecSqlQuiet(b, "COMMIT");
   check("rollback_b_commit_ok", rc==SQLITE_OK);
 
   check("rollback_b_value",
-    strcmp(queryScalarText(b, "SELECT v FROM t WHERE id=1"), "from_b")==0);
+    strcmp(dlQueryScalarText(b, "SELECT v FROM t WHERE id=1"), "from_b")==0);
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
 static void test_busy_retry(void){
   const char *path = DOLTLITE_TEST_TMPDIR "/test_txn_retry.db";
-  sqlite3 *a, *b;
+  sqlite3 *a = 0, *b = 0;
   int rc;
 
   printf("--- Test 8: B waits with busy_timeout for A ---\n");
-  remove(path);
+  dlTestRemoveDb(path);
 
-  a = open_db(path);
-  b = open_db(path);
+  dlOpenDb(path, &a, 5000);
+  dlOpenDb(path, &b, 5000);
 
-  execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
-  queryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
+  dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlQueryScalarText(a, "SELECT dolt_commit('-A','-m','init')");
 
-  execSql(a, "BEGIN");
-  execSql(a, "INSERT INTO t VALUES(1, 'from_a')");
+  dlExecSqlQuiet(a, "BEGIN");
+  dlExecSqlQuiet(a, "INSERT INTO t VALUES(1, 'from_a')");
 
   sqlite3_busy_timeout(b, 100);
-  rc = execSql(b, "INSERT INTO t VALUES(2, 'from_b')");
+  rc = dlExecSqlQuiet(b, "INSERT INTO t VALUES(2, 'from_b')");
   check("retry_b_busy_timeout", rc==SQLITE_BUSY);
 
-  execSql(a, "COMMIT");
+  dlExecSqlQuiet(a, "COMMIT");
 
   rc = execSqlWithRetry(b, "INSERT INTO t VALUES(2, 'from_b')", 50);
   check("retry_b_succeeds_after", rc==SQLITE_OK);
 
   sqlite3_close(a);
   sqlite3_close(b);
-  remove(path);
+  dlTestRemoveDb(path);
 }
 
-int main(){
+int main(void){
   printf("=== SQL Transaction Concurrency Tests ===\n\n");
 
   test_insert_conflict();
@@ -359,7 +319,5 @@ int main(){
   test_rollback_releases();
   test_busy_retry();
 
-  printf("\n=== Results: %d passed, %d failed out of %d tests ===\n",
-    nPass, nFail, nPass+nFail);
-  return nFail > 0 ? 1 : 0;
+  return dlTestSummary();
 }
