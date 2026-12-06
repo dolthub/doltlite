@@ -1,38 +1,13 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_retry.h"
 
 #define N_WORKERS 2
 #define N_COMMITS_PER_WORKER 6
 /* Graph lock can span a commit; 1200 attempts covers peer wait. */
 #define N_OPERATION_ATTEMPTS 1200
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static void checkIntEquals(const char *name, int rc, int actual, int expected){
-  if( rc==SQLITE_OK && actual==expected ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s expected=%d actual=%d rc=%d\n",
-            name, expected, actual, rc);
-  }
-}
 
 static void checkIntAtLeast(const char *name, int rc, int actual, int minimum){
   if( rc==SQLITE_OK && actual>=minimum ){
@@ -44,104 +19,8 @@ static void checkIntAtLeast(const char *name, int rc, int actual, int minimum){
   }
 }
 
-static void cleanupDb(const char *path){
-  char wal[256];
-  char shm[256];
-  remove(path);
-  snprintf(wal, sizeof(wal), "%s-wal", path);
-  remove(wal);
-  snprintf(shm, sizeof(shm), "%s-shm", path);
-  remove(shm);
-}
-
-static int isRetryableRc(int rc){
-  return rc==SQLITE_BUSY || rc==SQLITE_LOCKED || rc==SQLITE_SCHEMA;
-}
-
-static int isRetryableMsg(const char *msg){
-  return msg!=0 && (
-    strstr(msg, "busy")!=0 ||
-    strstr(msg, "locked")!=0 ||
-    strstr(msg, "schema has changed")!=0 ||
-    strstr(msg, "failed to snapshot current branch state")!=0 ||
-    strstr(msg, "unknown operation")!=0
-  );
-}
-
-static int isCommitConflictMsg(const char *msg){
-  return msg!=0 && strstr(msg, "conflict: another connection committed")!=0;
-}
-
 static int isCleanWorkingTreeMsg(const char *msg){
   return msg!=0 && strstr(msg, "nothing to commit, working tree clean")!=0;
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "SQL error rc=%d: %s\n  SQL: %s\n",
-            rc, err ? err : sqlite3_errmsg(db), sql);
-  }
-  sqlite3_free(err);
-  return rc;
-}
-
-static int execSqlWithRetry(sqlite3 *db, const char *sql){
-  int attempt;
-  for( attempt=0; attempt<N_OPERATION_ATTEMPTS; attempt++ ){
-    char *err = 0;
-    int rc = sqlite3_exec(db, sql, 0, 0, &err);
-    if( rc==SQLITE_OK ){
-      sqlite3_free(err);
-      return SQLITE_OK;
-    }
-    if( rc==SQLITE_ERROR && isRetryableMsg(err ? err : sqlite3_errmsg(db)) ){
-      sqlite3_free(err);
-      sqlite3_sleep(10);
-      continue;
-    }
-    sqlite3_free(err);
-    if( !isRetryableRc(rc) ) return rc;
-    sqlite3_sleep(10);
-  }
-  return SQLITE_BUSY;
-}
-
-static int queryTextWithRetry(sqlite3 *db, const char *sql, char *out, int nOut){
-  int attempt;
-  out[0] = 0;
-  for( attempt=0; attempt<N_OPERATION_ATTEMPTS; attempt++ ){
-    sqlite3_stmt *stmt = 0;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
-    if( rc!=SQLITE_OK ){
-      if( isRetryableRc(rc) || isRetryableMsg(sqlite3_errmsg(db)) ){
-        sqlite3_sleep(10);
-        continue;
-      }
-      snprintf(out, nOut, "ERROR: %s", sqlite3_errmsg(db));
-      return rc;
-    }
-    rc = sqlite3_step(stmt);
-    if( rc==SQLITE_ROW ){
-      const char *v = (const char*)sqlite3_column_text(stmt, 0);
-      if( v ) snprintf(out, nOut, "%s", v);
-      sqlite3_finalize(stmt);
-      return SQLITE_OK;
-    }
-    sqlite3_finalize(stmt);
-    if( rc==SQLITE_DONE ){
-      out[0] = 0;
-      return SQLITE_OK;
-    }
-    if( !isRetryableRc(rc) && !isRetryableMsg(sqlite3_errmsg(db)) ){
-      snprintf(out, nOut, "STEP_ERR(%d)", rc);
-      return rc;
-    }
-    sqlite3_sleep(10);
-  }
-  snprintf(out, nOut, "BUSY");
-  return SQLITE_BUSY;
 }
 
 static int queryCommitWithRetry(sqlite3 *db, const char *sql, char *out, int nOut){
@@ -152,11 +31,11 @@ static int queryCommitWithRetry(sqlite3 *db, const char *sql, char *out, int nOu
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
     if( rc!=SQLITE_OK ){
       const char *msg = sqlite3_errmsg(db);
-      if( isCommitConflictMsg(msg) ){
+      if( dlIsCommitConflictMsg(msg) ){
         snprintf(out, nOut, "%s", msg);
         return rc;
       }
-      if( isRetryableRc(rc) || isRetryableMsg(msg) ){
+      if( dlIsRetryableRc(rc) || dlIsRetryableMsg(msg) ){
         sqlite3_sleep(10);
         continue;
       }
@@ -175,11 +54,11 @@ static int queryCommitWithRetry(sqlite3 *db, const char *sql, char *out, int nOu
       out[0] = 0;
       return SQLITE_OK;
     }
-    if( isCommitConflictMsg(sqlite3_errmsg(db)) ){
+    if( dlIsCommitConflictMsg(sqlite3_errmsg(db)) ){
       snprintf(out, nOut, "%s", sqlite3_errmsg(db));
       return rc;
     }
-    if( isRetryableRc(rc) || isRetryableMsg(sqlite3_errmsg(db)) ){
+    if( dlIsRetryableRc(rc) || dlIsRetryableMsg(sqlite3_errmsg(db)) ){
       sqlite3_sleep(10);
       continue;
     }
@@ -188,15 +67,6 @@ static int queryCommitWithRetry(sqlite3 *db, const char *sql, char *out, int nOu
   }
   snprintf(out, nOut, "BUSY");
   return SQLITE_BUSY;
-}
-
-static int queryIntWithRetry(sqlite3 *db, const char *sql, int *pOut){
-  char buf[128];
-  int rc = queryTextWithRetry(db, sql, buf, sizeof(buf));
-  if( rc==SQLITE_OK ){
-    *pOut = atoi(buf);
-  }
-  return rc;
 }
 
 static int reopenDb(const char *path, sqlite3 **pDb){
@@ -217,22 +87,22 @@ static int setupDb(const char *path){
   int rc;
   int worker;
 
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_busy_timeout(db, 5000);
 
-  rc = execSql(db, "CREATE TABLE vc_rows(id INTEGER PRIMARY KEY, branch TEXT, seq INT)");
+  rc = dlExecSql(db, "CREATE TABLE vc_rows(id INTEGER PRIMARY KEY, branch TEXT, seq INT)");
   if( rc==SQLITE_OK ){
-    rc = execSql(db, "INSERT INTO vc_rows VALUES(0, 'main', 0)");
+    rc = dlExecSql(db, "INSERT INTO vc_rows VALUES(0, 'main', 0)");
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(db, "SELECT dolt_commit('-A','-m','vc init')");
+    rc = dlExecSql(db, "SELECT dolt_commit('-A','-m','vc init')");
   }
   for( worker=0; rc==SQLITE_OK && worker<N_WORKERS; worker++ ){
     char sql[128];
     snprintf(sql, sizeof(sql), "SELECT dolt_branch('worker%d')", worker);
-    rc = execSql(db, sql);
+    rc = dlExecSql(db, sql);
   }
 
   sqlite3_close(db);
@@ -259,16 +129,16 @@ static int runWorker(const char *path, int worker){
 
     for( attempt=0; attempt<N_OPERATION_ATTEMPTS && !committed; attempt++ ){
       snprintf(sql, sizeof(sql), "SELECT dolt_checkout('%s')", branch);
-      rc = execSqlWithRetry(db, sql);
+      rc = dlExecSqlMsgRetry(db, sql, N_OPERATION_ATTEMPTS, 10);
       if( rc!=SQLITE_OK ) goto worker_error;
 
-      rc = queryTextWithRetry(db, "SELECT active_branch()", buf, sizeof(buf));
+      rc = dlQueryTextMsgRetry(db, "SELECT active_branch()", buf, sizeof(buf), N_OPERATION_ATTEMPTS, 10);
       if( rc!=SQLITE_OK || strcmp(buf, branch)!=0 ) goto worker_error;
 
       snprintf(sql, sizeof(sql),
                "INSERT OR REPLACE INTO vc_rows VALUES(%d, '%s', %d)",
                worker*100 + i, branch, i*1000 + attempt);
-      rc = execSqlWithRetry(db, sql);
+      rc = dlExecSqlMsgRetry(db, sql, N_OPERATION_ATTEMPTS, 10);
       if( rc!=SQLITE_OK ) goto worker_error;
 
       snprintf(sql, sizeof(sql),
@@ -279,9 +149,9 @@ static int runWorker(const char *path, int worker){
         snprintf(sql, sizeof(sql),
                  "SELECT count(*) FROM vc_rows WHERE branch='%s'",
                  branch);
-        rc = queryIntWithRetry(db, sql, &branchCount);
+        rc = dlQueryIntMsgRetry(db, sql, &branchCount, N_OPERATION_ATTEMPTS, 10);
         if( rc!=SQLITE_OK ){
-          if( isRetryableRc(rc) || isRetryableMsg(sqlite3_errmsg(db)) ){
+          if( dlIsRetryableRc(rc) || dlIsRetryableMsg(sqlite3_errmsg(db)) ){
             sqlite3_sleep(10);
             rc = reopenDb(path, &db);
             if( rc!=SQLITE_OK ) return 11;
@@ -299,9 +169,9 @@ static int runWorker(const char *path, int worker){
                  "SELECT count(*) FROM dolt_log "
                  "WHERE message LIKE '%s commit %%'",
                  branch);
-        rc = queryIntWithRetry(db, sql, &branchCount);
+        rc = dlQueryIntMsgRetry(db, sql, &branchCount, N_OPERATION_ATTEMPTS, 10);
         if( rc!=SQLITE_OK ){
-          if( isRetryableRc(rc) || isRetryableMsg(sqlite3_errmsg(db)) ){
+          if( dlIsRetryableRc(rc) || dlIsRetryableMsg(sqlite3_errmsg(db)) ){
             sqlite3_sleep(10);
             rc = reopenDb(path, &db);
             if( rc!=SQLITE_OK ) return 11;
@@ -318,7 +188,7 @@ static int runWorker(const char *path, int worker){
         committed = 1;
         break;
       }
-      if( isCommitConflictMsg(buf) || isCleanWorkingTreeMsg(buf) ){
+      if( dlIsCommitConflictMsg(buf) || isCleanWorkingTreeMsg(buf) ){
         sqlite3_sleep(10);
         rc = reopenDb(path, &db);
         if( rc!=SQLITE_OK ) return 11;
@@ -337,22 +207,22 @@ static int runWorker(const char *path, int worker){
       goto worker_error;
     }
 
-    rc = queryTextWithRetry(db, "SELECT message FROM dolt_log LIMIT 1",
-                            buf, sizeof(buf));
+    rc = dlQueryTextMsgRetry(db, "SELECT message FROM dolt_log LIMIT 1",
+                            buf, sizeof(buf), N_OPERATION_ATTEMPTS, 10);
     snprintf(sql, sizeof(sql), "%s commit %d", branch, i);
     if( rc!=SQLITE_OK || strcmp(buf, sql)!=0 ) goto worker_error;
 
-    rc = queryIntWithRetry(db,
-      "SELECT count(*) FROM dolt_branches", &branchCount);
+    rc = dlQueryIntMsgRetry(db,
+      "SELECT count(*) FROM dolt_branches", &branchCount, N_OPERATION_ATTEMPTS, 10);
     if( rc!=SQLITE_OK || branchCount<N_WORKERS+1 ) goto worker_error;
 
     if( i%2==0 ){
-      rc = execSqlWithRetry(db, "SELECT dolt_checkout('main')");
+      rc = dlExecSqlMsgRetry(db, "SELECT dolt_checkout('main')", N_OPERATION_ATTEMPTS, 10);
       if( rc!=SQLITE_OK ) goto worker_error;
-      rc = queryTextWithRetry(db, "SELECT active_branch()", buf, sizeof(buf));
+      rc = dlQueryTextMsgRetry(db, "SELECT active_branch()", buf, sizeof(buf), N_OPERATION_ATTEMPTS, 10);
       if( rc!=SQLITE_OK || strcmp(buf, "main")!=0 ) goto worker_error;
       snprintf(sql, sizeof(sql), "SELECT dolt_checkout('%s')", branch);
-      rc = execSqlWithRetry(db, sql);
+      rc = dlExecSqlMsgRetry(db, sql, N_OPERATION_ATTEMPTS, 10);
       if( rc!=SQLITE_OK ) goto worker_error;
     }
     if( i==3 ){
@@ -386,31 +256,31 @@ static void verifyBranchesAndMerge(const char *path){
   check("verify_open", rc==SQLITE_OK);
   sqlite3_busy_timeout(db, 5000);
 
-  rc = queryIntWithRetry(db, "SELECT count(*) FROM dolt_branches", &count);
+  rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM dolt_branches", &count, N_OPERATION_ATTEMPTS, 10);
   check("verify_branch_count", rc==SQLITE_OK && count==N_WORKERS+1);
-  rc = queryIntWithRetry(db,
-    "SELECT count(*) FROM dolt_branches WHERE name='main'", &count);
+  rc = dlQueryIntMsgRetry(db,
+    "SELECT count(*) FROM dolt_branches WHERE name='main'", &count, N_OPERATION_ATTEMPTS, 10);
   check("verify_main_branch_exists", rc==SQLITE_OK && count==1);
 
   for( worker=0; worker<N_WORKERS; worker++ ){
     snprintf(sql, sizeof(sql),
              "SELECT count(*) FROM dolt_branches WHERE name='worker%d'",
              worker);
-    rc = queryIntWithRetry(db, sql, &count);
+    rc = dlQueryIntMsgRetry(db, sql, &count, N_OPERATION_ATTEMPTS, 10);
     check("verify_worker_branch_exists", rc==SQLITE_OK && count==1);
 
     snprintf(sql, sizeof(sql), "SELECT dolt_checkout('worker%d')", worker);
-    rc = execSqlWithRetry(db, sql);
+    rc = dlExecSqlMsgRetry(db, sql, N_OPERATION_ATTEMPTS, 10);
     check("verify_checkout_worker", rc==SQLITE_OK);
 
     snprintf(sql, sizeof(sql),
              "SELECT count(*) FROM vc_rows WHERE branch='worker%d'",
              worker);
-    rc = queryIntWithRetry(db, sql, &count);
+    rc = dlQueryIntMsgRetry(db, sql, &count, N_OPERATION_ATTEMPTS, 10);
     check("verify_worker_row_count",
           rc==SQLITE_OK && count==N_COMMITS_PER_WORKER);
 
-    rc = queryIntWithRetry(db, "SELECT count(*) FROM vc_rows", &count);
+    rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM vc_rows", &count, N_OPERATION_ATTEMPTS, 10);
     check("verify_worker_total_row_count",
           rc==SQLITE_OK && count==N_COMMITS_PER_WORKER+1);
 
@@ -418,16 +288,16 @@ static void verifyBranchesAndMerge(const char *path){
              "SELECT count(*) FROM vc_rows "
              "WHERE branch NOT IN ('main','worker%d')",
              worker);
-    rc = queryIntWithRetry(db, sql, &count);
+    rc = dlQueryIntMsgRetry(db, sql, &count, N_OPERATION_ATTEMPTS, 10);
     check("verify_worker_branch_isolation", rc==SQLITE_OK && count==0);
 
-    rc = queryTextWithRetry(db, "SELECT message FROM dolt_log LIMIT 1",
-                            msg, sizeof(msg));
+    rc = dlQueryTextMsgRetry(db, "SELECT message FROM dolt_log LIMIT 1",
+                            msg, sizeof(msg), N_OPERATION_ATTEMPTS, 10);
     snprintf(sql, sizeof(sql), "worker%d commit %d", worker, N_COMMITS_PER_WORKER);
     check("verify_worker_latest_commit",
           rc==SQLITE_OK && strcmp(msg, sql)==0);
 
-    rc = queryIntWithRetry(db, "SELECT count(*) FROM dolt_log", &count);
+    rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM dolt_log", &count, N_OPERATION_ATTEMPTS, 10);
     checkIntAtLeast("verify_worker_log_count", rc, count,
                     minWorkerLogCount);
 
@@ -435,39 +305,39 @@ static void verifyBranchesAndMerge(const char *path){
              "SELECT count(*) FROM dolt_log "
              "WHERE message LIKE 'worker%d commit %%'",
              worker);
-    rc = queryIntWithRetry(db, sql, &count);
+    rc = dlQueryIntMsgRetry(db, sql, &count, N_OPERATION_ATTEMPTS, 10);
     checkIntAtLeast("verify_worker_log_messages", rc, count,
                     N_COMMITS_PER_WORKER);
 
-    rc = queryIntWithRetry(db,
-      "SELECT count(*) FROM dolt_log WHERE message='vc init'", &count);
+    rc = dlQueryIntMsgRetry(db,
+      "SELECT count(*) FROM dolt_log WHERE message='vc init'", &count, N_OPERATION_ATTEMPTS, 10);
     check("verify_worker_has_init_commit", rc==SQLITE_OK && count==1);
   }
 
-  rc = execSqlWithRetry(db, "SELECT dolt_checkout('main')");
+  rc = dlExecSqlMsgRetry(db, "SELECT dolt_checkout('main')", N_OPERATION_ATTEMPTS, 10);
   check("checkout_main_for_merge", rc==SQLITE_OK);
-  rc = queryIntWithRetry(db, "SELECT count(*) FROM vc_rows", &count);
+  rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM vc_rows", &count, N_OPERATION_ATTEMPTS, 10);
   check("main_still_initial", rc==SQLITE_OK && count==1);
-  rc = queryIntWithRetry(db, "SELECT count(*) FROM dolt_log", &count);
+  rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM dolt_log", &count, N_OPERATION_ATTEMPTS, 10);
   checkIntAtLeast("main_log_count_before_merge", rc, count,
                   minMainLogCount);
-  rc = queryTextWithRetry(db, "SELECT message FROM dolt_log LIMIT 1",
-                          msg, sizeof(msg));
+  rc = dlQueryTextMsgRetry(db, "SELECT message FROM dolt_log LIMIT 1",
+                          msg, sizeof(msg), N_OPERATION_ATTEMPTS, 10);
   check("main_latest_commit_before_merge",
         rc==SQLITE_OK && strcmp(msg, "vc init")==0);
 
   for( worker=0; worker<N_WORKERS; worker++ ){
     snprintf(sql, sizeof(sql), "SELECT dolt_merge('worker%d')", worker);
-    rc = queryTextWithRetry(db, sql, msg, sizeof(msg));
+    rc = dlQueryTextMsgRetry(db, sql, msg, sizeof(msg), N_OPERATION_ATTEMPTS, 10);
     check("merge_worker_branch", rc==SQLITE_OK && strlen(msg)==40);
   }
 
-  rc = queryIntWithRetry(db, "SELECT count(*) FROM dolt_branches", &count);
+  rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM dolt_branches", &count, N_OPERATION_ATTEMPTS, 10);
   check("merged_branch_count", rc==SQLITE_OK && count==N_WORKERS+1);
-  rc = queryIntWithRetry(db, "SELECT count(*) FROM vc_rows", &count);
+  rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM vc_rows", &count, N_OPERATION_ATTEMPTS, 10);
   check("merged_row_count",
         rc==SQLITE_OK && count==1 + N_WORKERS*N_COMMITS_PER_WORKER);
-  rc = queryIntWithRetry(db, "SELECT count(*) FROM dolt_log", &count);
+  rc = dlQueryIntMsgRetry(db, "SELECT count(*) FROM dolt_log", &count, N_OPERATION_ATTEMPTS, 10);
   checkIntAtLeast("merged_log_count", rc, count, minMergedLogCount);
 
   for( worker=0; worker<N_WORKERS; worker++ ){
@@ -475,7 +345,7 @@ static void verifyBranchesAndMerge(const char *path){
              "SELECT count(*) FROM dolt_log "
              "WHERE message LIKE 'worker%d commit %%'",
              worker);
-    rc = queryIntWithRetry(db, sql, &count);
+    rc = dlQueryIntMsgRetry(db, sql, &count, N_OPERATION_ATTEMPTS, 10);
     checkIntAtLeast("merged_log_worker_messages", rc, count,
                     N_COMMITS_PER_WORKER);
   }
@@ -508,9 +378,7 @@ int main(void){
   }
 
   verifyBranchesAndMerge(path);
-  cleanupDb(path);
+  dlTestRemoveDb(path);
 
-  printf("\nResults: %d passed, %d failed out of %d tests\n",
-         nPass, nFail, nPass+nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

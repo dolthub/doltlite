@@ -1,12 +1,9 @@
 #include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include "sqlite3.h"
 #include "prolly_hash.h"
 #include "chunk_store.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_sql.h"
 
 extern ChunkStore *doltliteGetChunkStore(sqlite3*);
 
@@ -15,62 +12,10 @@ extern ChunkStore *doltliteGetChunkStore(sqlite3*);
 ** remote, and tracking edits merge at chunk-store commit. The same name
 ** moved on both sides refuses with BUSY_SNAPSHOT and leaves the peer ref. */
 
-static int nPass = 0;
-static int nFail = 0;
 static char gPid[32];
-static char result_buf[1024];
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static void expectEq(const char *name, const char *got, const char *want){
-  if( got && want && strcmp(got, want)==0 ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n  got:  %s\n  want: %s\n",
-            name, got ? got : "(null)", want ? want : "(null)");
-  }
-}
 
 static void hold(char *dst, int n, const char *src){
   snprintf(dst, n, "%s", src ? src : "");
-}
-
-static const char *queryScalar(sqlite3 *db, const char *sql){
-  sqlite3_stmt *stmt = 0;
-  int rc;
-  result_buf[0] = 0;
-  rc = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
-  if( rc!=SQLITE_OK ){
-    snprintf(result_buf, sizeof(result_buf), "ERROR: %s", sqlite3_errmsg(db));
-    return result_buf;
-  }
-  rc = sqlite3_step(stmt);
-  if( rc==SQLITE_ROW ){
-    const char *val = (const char*)sqlite3_column_text(stmt, 0);
-    if( val ) snprintf(result_buf, sizeof(result_buf), "%s", val);
-  }else if( rc!=SQLITE_DONE ){
-    snprintf(result_buf, sizeof(result_buf), "ERROR: %s", sqlite3_errmsg(db));
-  }
-  sqlite3_finalize(stmt);
-  return result_buf;
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "  SQL rc=%d %s\n  SQL: %s\n", rc, err ? err : "", sql);
-    sqlite3_free(err);
-  }
-  return rc;
 }
 
 static int execf(sqlite3 *db, const char *fmt, ...){
@@ -81,7 +26,7 @@ static int execf(sqlite3 *db, const char *fmt, ...){
   sql = sqlite3_vmprintf(fmt, ap);
   va_end(ap);
   if( !sql ) return SQLITE_NOMEM;
-  rc = execSql(db, sql);
+  rc = dlExecSql(db, sql);
   sqlite3_free(sql);
   return rc;
 }
@@ -90,31 +35,13 @@ static void dbPath(char *out, int n, const char *role){
   snprintf(out, n, DOLTLITE_TEST_TMPDIR "/refsmerge_%s_%s.db", gPid, role);
 }
 
-static void wipe(const char *path){
-  char side[512];
-  const char *base = strrchr(path, '/');
-  remove(path);
-  snprintf(side, sizeof(side), "%s-wal", path);
-  remove(side);
-  snprintf(side, sizeof(side), "%s-journal", path);
-  remove(side);
-  snprintf(side, sizeof(side), "%s-shm", path);
-  remove(side);
-  if( base ){
-    snprintf(side, sizeof(side), "%.*s.%s-lock",
-             (int)(base - path) + 1, path, base + 1);
-    remove(side);
-  }
-}
-
 static sqlite3 *openDb(const char *path){
   sqlite3 *db = 0;
-  if( sqlite3_open(path, &db)!=SQLITE_OK ){
+  if( dlOpenDb(path, &db, 5000)!=SQLITE_OK ){
     fprintf(stderr, "open failed: %s\n", path);
     sqlite3_close(db);
     return 0;
   }
-  sqlite3_busy_timeout(db, 5000);
   return db;
 }
 
@@ -129,10 +56,10 @@ static void closeAll(sqlite3 *a, sqlite3 *b, sqlite3 *c){
 
 static sqlite3 *newLocal(const char *path){
   sqlite3 *db;
-  wipe(path);
+  dlTestRemoveDb(path);
   db = openDb(path);
   if( !db ) return 0;
-  if( execSql(db,
+  if( dlExecSql(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY);"
       "INSERT INTO t VALUES(1);"
       "SELECT dolt_commit('-Am','init');")!=SQLITE_OK ){
@@ -146,8 +73,8 @@ static sqlite3 *newLocal(const char *path){
 static sqlite3 *peerAndBegin(sqlite3 *a, const char *path){
   sqlite3 *b = openDb(path);
   if( !b ) return 0;
-  queryScalar(b, "SELECT count(*) FROM dolt_branches");
-  if( execSql(a, "BEGIN")!=SQLITE_OK ){
+  dlQueryScalarText(b, "SELECT count(*) FROM dolt_branches");
+  if( dlExecSql(a, "BEGIN")!=SQLITE_OK ){
     sqlite3_close(b);
     return 0;
   }
@@ -157,7 +84,7 @@ static sqlite3 *peerAndBegin(sqlite3 *a, const char *path){
 static int commitWrite(sqlite3 *db){
   char *err = 0;
   int rc;
-  if( execSql(db, "INSERT INTO t VALUES(9)")!=SQLITE_OK ) return SQLITE_ERROR;
+  if( dlExecSql(db, "INSERT INTO t VALUES(9)")!=SQLITE_OK ) return SQLITE_ERROR;
   rc = sqlite3_exec(db, "COMMIT", 0, 0, &err);
   if( rc!=SQLITE_OK && rc!=SQLITE_BUSY_SNAPSHOT ){
     fprintf(stderr, "  COMMIT rc=%d %s\n", rc, err ? err : "");
@@ -178,10 +105,10 @@ static int sideBranch(sqlite3 *db, const char *name, int rowid){
 
 static int makeRemote(const char *path){
   sqlite3 *db;
-  wipe(path);
+  dlTestRemoveDb(path);
   db = openDb(path);
   if( !db ) return 0;
-  if( execSql(db,
+  if( dlExecSql(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY);"
       "INSERT INTO t VALUES(1);"
       "SELECT dolt_commit('-Am','remote init');")!=SQLITE_OK ){
@@ -195,13 +122,13 @@ static int makeRemote(const char *path){
 static int advanceRemote(const char *path, char *hash, int hashN){
   sqlite3 *db = openDb(path);
   if( !db ) return 0;
-  if( execSql(db,
+  if( dlExecSql(db,
       "INSERT INTO t VALUES(2);"
       "SELECT dolt_commit('-am','remote more');")!=SQLITE_OK ){
     sqlite3_close(db);
     return 0;
   }
-  hold(hash, hashN, queryScalar(db, "SELECT commit_hash FROM dolt_log LIMIT 1"));
+  hold(hash, hashN, dlQueryScalarText(db, "SELECT commit_hash FROM dolt_log LIMIT 1"));
   sqlite3_close(db);
   return hash[0] && strncmp(hash, "ERROR:", 6)!=0;
 }
@@ -213,29 +140,29 @@ static void scenarioTagAdd(void){
   a = newLocal(path);
   check("tag_add_setup", a!=0);
   if( !a ) return;
-  check("tag_add_keep", execSql(a, "SELECT dolt_tag('keep')")==SQLITE_OK);
+  check("tag_add_keep", dlExecSql(a, "SELECT dolt_tag('keep')")==SQLITE_OK);
   b = peerAndBegin(a, path);
   check("tag_add_peer", b!=0);
   if( b ){
-    check("tag_add_new", execSql(a, "SELECT dolt_tag('t_a')")==SQLITE_OK);
-    check("tag_add_branch", execSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
+    check("tag_add_new", dlExecSql(a, "SELECT dolt_tag('t_a')")==SQLITE_OK);
+    check("tag_add_branch", dlExecSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
     check("tag_add_commit", commitWrite(a)==SQLITE_OK);
   }
   closeAll(a, b, 0);
   c = openDb(path);
   check("tag_add_reopen", c!=0);
   if( c ){
-    expectEq("tag_add_branches", queryScalar(c,
+    dlCheckStrEq("tag_add_branches", dlQueryScalarText(c,
       "SELECT group_concat(name, ',') FROM "
       "(SELECT name FROM dolt_branches ORDER BY 1)"),
       "b_b,main");
-    expectEq("tag_add_tags", queryScalar(c,
+    dlCheckStrEq("tag_add_tags", dlQueryScalarText(c,
       "SELECT group_concat(tag_name, ',') FROM "
       "(SELECT tag_name FROM dolt_tags ORDER BY 1)"),
       "keep,t_a");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void scenarioTagDelete(void){
@@ -245,37 +172,37 @@ static void scenarioTagDelete(void){
   a = newLocal(path);
   check("tag_delete_setup", a!=0);
   if( !a ) return;
-  check("tag_delete_base", execSql(a,
+  check("tag_delete_base", dlExecSql(a,
       "SELECT dolt_tag('base_tag');"
       "SELECT dolt_remote('add','origin','file://" DOLTLITE_TEST_TMPDIR "/refsmerge-origin');"
       )==SQLITE_OK);
   b = peerAndBegin(a, path);
   check("tag_delete_peer", b!=0);
   if( b ){
-    check("tag_delete_drop", execSql(a, "SELECT dolt_tag('-d','base_tag')")==SQLITE_OK);
-    check("tag_delete_branch", execSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
-    check("tag_delete_other", execSql(b, "SELECT dolt_tag('t_b')")==SQLITE_OK);
+    check("tag_delete_drop", dlExecSql(a, "SELECT dolt_tag('-d','base_tag')")==SQLITE_OK);
+    check("tag_delete_branch", dlExecSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
+    check("tag_delete_other", dlExecSql(b, "SELECT dolt_tag('t_b')")==SQLITE_OK);
     check("tag_delete_commit", commitWrite(a)==SQLITE_OK);
   }
   closeAll(a, b, 0);
   c = openDb(path);
   check("tag_delete_reopen", c!=0);
   if( c ){
-    expectEq("tag_delete_branches", queryScalar(c,
+    dlCheckStrEq("tag_delete_branches", dlQueryScalarText(c,
       "SELECT group_concat(name, ',') FROM "
       "(SELECT name FROM dolt_branches ORDER BY 1)"),
       "b_b,main");
-    expectEq("tag_delete_tags", queryScalar(c,
+    dlCheckStrEq("tag_delete_tags", dlQueryScalarText(c,
       "SELECT group_concat(tag_name, ',') FROM "
       "(SELECT tag_name FROM dolt_tags ORDER BY 1)"),
       "t_b");
-    expectEq("tag_delete_remote", queryScalar(c,
+    dlCheckStrEq("tag_delete_remote", dlQueryScalarText(c,
       "SELECT group_concat(name, ',') FROM "
       "(SELECT name FROM dolt_remotes ORDER BY 1)"),
       "origin");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void scenarioRemoteAdd(void){
@@ -285,32 +212,32 @@ static void scenarioRemoteAdd(void){
   a = newLocal(path);
   check("remote_add_setup", a!=0);
   if( !a ) return;
-  check("remote_add_origin", execSql(a,
+  check("remote_add_origin", dlExecSql(a,
       "SELECT dolt_remote('add','origin','file://" DOLTLITE_TEST_TMPDIR "/refsmerge-origin');"
       )==SQLITE_OK);
   b = peerAndBegin(a, path);
   check("remote_add_peer", b!=0);
   if( b ){
-    check("remote_add_ra", execSql(a,
+    check("remote_add_ra", dlExecSql(a,
         "SELECT dolt_remote('add','ra','file://" DOLTLITE_TEST_TMPDIR "/refsmerge-ra');")==SQLITE_OK);
-    check("remote_add_branch", execSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
+    check("remote_add_branch", dlExecSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
     check("remote_add_commit", commitWrite(a)==SQLITE_OK);
   }
   closeAll(a, b, 0);
   c = openDb(path);
   check("remote_add_reopen", c!=0);
   if( c ){
-    expectEq("remote_add_branches", queryScalar(c,
+    dlCheckStrEq("remote_add_branches", dlQueryScalarText(c,
       "SELECT group_concat(name, ',') FROM "
       "(SELECT name FROM dolt_branches ORDER BY 1)"),
       "b_b,main");
-    expectEq("remote_add_remotes", queryScalar(c,
+    dlCheckStrEq("remote_add_remotes", dlQueryScalarText(c,
       "SELECT group_concat(name, ',') FROM "
       "(SELECT name FROM dolt_remotes ORDER BY 1)"),
       "origin,ra");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void scenarioRemoteRetarget(void){
@@ -320,33 +247,33 @@ static void scenarioRemoteRetarget(void){
   a = newLocal(path);
   check("remote_retarget_setup", a!=0);
   if( !a ) return;
-  check("remote_retarget_origin", execSql(a,
+  check("remote_retarget_origin", dlExecSql(a,
       "SELECT dolt_remote('add','origin','file://" DOLTLITE_TEST_TMPDIR "/refsmerge-old');"
       )==SQLITE_OK);
   b = peerAndBegin(a, path);
   check("remote_retarget_peer", b!=0);
   if( b ){
     check("remote_retarget_remove",
-          execSql(a, "SELECT dolt_remote('remove','origin')")==SQLITE_OK);
-    check("remote_retarget_add", execSql(a,
+          dlExecSql(a, "SELECT dolt_remote('remove','origin')")==SQLITE_OK);
+    check("remote_retarget_add", dlExecSql(a,
         "SELECT dolt_remote('add','origin','file://" DOLTLITE_TEST_TMPDIR "/refsmerge-new');"
         )==SQLITE_OK);
     check("remote_retarget_branch",
-          execSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
+          dlExecSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
     check("remote_retarget_commit", commitWrite(a)==SQLITE_OK);
   }
   closeAll(a, b, 0);
   c = openDb(path);
   check("remote_retarget_reopen", c!=0);
   if( c ){
-    expectEq("remote_retarget_url", queryScalar(c,
+    dlCheckStrEq("remote_retarget_url", dlQueryScalarText(c,
       "SELECT url FROM dolt_remotes WHERE name='origin'"),
       "file://" DOLTLITE_TEST_TMPDIR "/refsmerge-new");
-    expectEq("remote_retarget_branch", queryScalar(c,
+    dlCheckStrEq("remote_retarget_branch", dlQueryScalarText(c,
       "SELECT count(*) FROM dolt_branches WHERE name='b_b'"), "1");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void scenarioTagMove(void){
@@ -357,27 +284,27 @@ static void scenarioTagMove(void){
   check("tag_move_setup", a!=0);
   if( !a ) return;
   check("tag_move_left", sideBranch(a, "left", 2)==SQLITE_OK);
-  check("tag_move_base", execSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
+  check("tag_move_base", dlExecSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
   b = peerAndBegin(a, path);
   check("tag_move_peer", b!=0);
   if( b ){
-    check("tag_move_retag", execSql(a,
+    check("tag_move_retag", dlExecSql(a,
         "SELECT dolt_tag('-d','t');"
         "SELECT dolt_tag('-m','from-a','t','left');")==SQLITE_OK);
-    check("tag_move_branch", execSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
+    check("tag_move_branch", dlExecSql(b, "SELECT dolt_branch('b_b')")==SQLITE_OK);
     check("tag_move_commit", commitWrite(a)==SQLITE_OK);
   }
   closeAll(a, b, 0);
   c = openDb(path);
   check("tag_move_reopen", c!=0);
   if( c ){
-    expectEq("tag_move_message", queryScalar(c,
+    dlCheckStrEq("tag_move_message", dlQueryScalarText(c,
       "SELECT message FROM dolt_tags WHERE tag_name='t'"), "from-a");
-    expectEq("tag_move_branch", queryScalar(c,
+    dlCheckStrEq("tag_move_branch", dlQueryScalarText(c,
       "SELECT count(*) FROM dolt_branches WHERE name='b_b'"), "1");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void hashOf(ProllyHash *out, const char *text){
@@ -411,7 +338,7 @@ static int commitRefs(ChunkStore *cs){
 static int seedBase(ChunkStore *cs, const char *path){
   ProllyHash h;
   hashOf(&h, "main-tip");
-  wipe(path);
+  dlTestRemoveDb(path);
   if( openStore(cs, path, 1)!=SQLITE_OK ) return 0;
   if( chunkStoreAddBranch(cs, "main", &h)!=SQLITE_OK ) return 0;
   if( chunkStoreSetDefaultBranch(cs, "main")!=SQLITE_OK ) return 0;
@@ -483,7 +410,7 @@ static void storeEqualUntouched(void){
     check("cs_equal_local_branch", branchIs(&fresh, "local_b"));
     chunkStoreClose(&fresh);
   }
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTagAdd(void){
@@ -502,7 +429,7 @@ static void storeTagAdd(void){
   check("cs_tag_add_tag", tagIs(&fresh, "t_new", &tag));
   check("cs_tag_add_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTagReplace(void){
@@ -526,7 +453,7 @@ static void storeTagReplace(void){
   check("cs_tag_move_tag", tagIs(&fresh, "t", &newH));
   check("cs_tag_move_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTagDelete(void){
@@ -548,7 +475,7 @@ static void storeTagDelete(void){
   check("cs_tag_del_gone", chunkStoreFindTag(&fresh, "t", 0)==SQLITE_NOTFOUND);
   check("cs_tag_del_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTagRetagConflict(void){
@@ -581,7 +508,7 @@ static void storeTagRetagConflict(void){
   check("cs_retag_reopen", openStore(&fresh, path, 0)==SQLITE_OK);
   check("cs_retag_keeps_peer", tagIs(&fresh, "t", &theirs));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTagDeleteMoved(void){
@@ -607,7 +534,7 @@ static void storeTagDeleteMoved(void){
   check("cs_delmoved_reopen", openStore(&fresh, path, 0)==SQLITE_OK);
   check("cs_delmoved_keeps_peer", tagIs(&fresh, "t", &theirs));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeRemoteAdd(void){
@@ -624,7 +551,7 @@ static void storeRemoteAdd(void){
   check("cs_remote_add_url", remoteIs(&fresh, "ra", "file://" DOLTLITE_TEST_TMPDIR "/refsmerge-ra"));
   check("cs_remote_add_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeRemoteReplace(void){
@@ -646,7 +573,7 @@ static void storeRemoteReplace(void){
         remoteIs(&fresh, "origin", "file://" DOLTLITE_TEST_TMPDIR "/refsmerge-new"));
   check("cs_remote_move_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeRemoteDelete(void){
@@ -667,7 +594,7 @@ static void storeRemoteDelete(void){
         chunkStoreFindRemote(&fresh, "origin", 0)==SQLITE_NOTFOUND);
   check("cs_remote_del_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTrackingAdd(void){
@@ -689,7 +616,7 @@ static void storeTrackingAdd(void){
   check("cs_track_add_hash", trackingIs(&fresh, &track));
   check("cs_track_add_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTrackingReplace(void){
@@ -713,7 +640,7 @@ static void storeTrackingReplace(void){
   check("cs_track_move_hash", trackingIs(&fresh, &newH));
   check("cs_track_move_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeTrackingDelete(void){
@@ -739,7 +666,7 @@ static void storeTrackingDelete(void){
         remoteIs(&fresh, "origin", "file://" DOLTLITE_TEST_TMPDIR "/refsmerge-origin"));
   check("cs_track_del_peer", branchIs(&fresh, "peer_b"));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void scenarioTrackingPeerFetch(void){
@@ -753,30 +680,30 @@ static void scenarioTrackingPeerFetch(void){
   check("track_peer_advance", advanceRemote(remote, hash, (int)sizeof(hash)));
   a = newLocal(path);
   check("track_peer_setup", a!=0);
-  if( !a ){ wipe(remote); return; }
+  if( !a ){ dlTestRemoveDb(remote); return; }
   check("track_peer_add", execf(a,
       "SELECT dolt_remote('add','origin','%q')", url)==SQLITE_OK);
   b = peerAndBegin(a, path);
   check("track_peer_begun", b!=0);
   if( b ){
-    check("track_peer_tag", execSql(a, "SELECT dolt_tag('held')")==SQLITE_OK);
+    check("track_peer_tag", dlExecSql(a, "SELECT dolt_tag('held')")==SQLITE_OK);
     check("track_peer_fetch",
-          execSql(b, "SELECT dolt_fetch('origin','main')")==SQLITE_OK);
+          dlExecSql(b, "SELECT dolt_fetch('origin','main')")==SQLITE_OK);
     check("track_peer_commit", commitWrite(a)==SQLITE_OK);
   }
   closeAll(a, b, 0);
   c = openDb(path);
   check("track_peer_reopen", c!=0);
   if( c ){
-    expectEq("track_peer_tag", queryScalar(c,
+    dlCheckStrEq("track_peer_tag", dlQueryScalarText(c,
       "SELECT count(*) FROM dolt_tags WHERE tag_name='held'"), "1");
-    expectEq("track_peer_hash", queryScalar(c,
+    dlCheckStrEq("track_peer_hash", dlQueryScalarText(c,
       "SELECT hash FROM dolt_remote_branches "
       "WHERE name='remotes/origin/main'"), hash);
   }
   closeAll(0, 0, c);
-  wipe(path);
-  wipe(remote);
+  dlTestRemoveDb(path);
+  dlTestRemoveDb(remote);
 }
 
 static void scenarioTrackingLocalFetch(void){
@@ -789,7 +716,7 @@ static void scenarioTrackingLocalFetch(void){
   check("track_local_remote", makeRemote(remote));
   a = newLocal(path);
   check("track_local_setup", a!=0);
-  if( !a ){ wipe(remote); return; }
+  if( !a ){ dlTestRemoveDb(remote); return; }
   check("track_local_first_fetch", execf(a,
       "SELECT dolt_remote('add','origin','%q');"
       "SELECT dolt_fetch('origin','main');", url)==SQLITE_OK);
@@ -798,24 +725,24 @@ static void scenarioTrackingLocalFetch(void){
   check("track_local_begun", b!=0);
   if( b ){
     check("track_local_fetch",
-          execSql(a, "SELECT dolt_fetch('origin','main')")==SQLITE_OK);
+          dlExecSql(a, "SELECT dolt_fetch('origin','main')")==SQLITE_OK);
     check("track_local_branch",
-          execSql(b, "SELECT dolt_branch('peer')")==SQLITE_OK);
+          dlExecSql(b, "SELECT dolt_branch('peer')")==SQLITE_OK);
     check("track_local_commit", commitWrite(a)==SQLITE_OK);
   }
   closeAll(a, b, 0);
   c = openDb(path);
   check("track_local_reopen", c!=0);
   if( c ){
-    expectEq("track_local_branch", queryScalar(c,
+    dlCheckStrEq("track_local_branch", dlQueryScalarText(c,
       "SELECT count(*) FROM dolt_branches WHERE name='peer'"), "1");
-    expectEq("track_local_hash", queryScalar(c,
+    dlCheckStrEq("track_local_hash", dlQueryScalarText(c,
       "SELECT hash FROM dolt_remote_branches "
       "WHERE name='remotes/origin/main'"), hash);
   }
   closeAll(0, 0, c);
-  wipe(path);
-  wipe(remote);
+  dlTestRemoveDb(path);
+  dlTestRemoveDb(remote);
 }
 
 static int wsIs(ChunkStore *cs, const char *name, const ProllyHash *want){
@@ -881,7 +808,7 @@ static void storeWorkingSetReplaceUnread(void){
   check("cs_ws_unread_reopen", openStore(&fresh, path, 0)==SQLITE_OK);
   check("cs_ws_unread_landed", wsIs(&fresh, "main", &wNext));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 /* A store can carry a working-set session for each branch one connection
@@ -954,7 +881,7 @@ static void storeWorkingSetSecondSession(void){
   check("cs_ws_second_main_landed", wsIs(&fresh, "main", &wMain));
   check("cs_ws_second_feat_landed", wsIs(&fresh, "feat", &w0));
   chunkStoreClose(&fresh);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeDedupRevertMerge(void){
@@ -965,12 +892,12 @@ static void storeDedupRevertMerge(void){
   a = newLocal(path);
   check("dedup_merge_setup", a!=0);
   if( !a ) return;
-  check("dedup_merge_tag", execSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
+  check("dedup_merge_tag", dlExecSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
   b = openDb(path);
   check("dedup_merge_peer_open", b!=0);
   if( b ){
     check("dedup_merge_peer_branch",
-          execSql(b, "SELECT dolt_branch('peer_b')")==SQLITE_OK);
+          dlExecSql(b, "SELECT dolt_branch('peer_b')")==SQLITE_OK);
     cs = doltliteGetChunkStore(a);
     check("dedup_merge_cs", cs!=0);
     if( cs ){
@@ -988,15 +915,15 @@ static void storeDedupRevertMerge(void){
   c = openDb(path);
   check("dedup_merge_reopen", c!=0);
   if( c ){
-    expectEq("dedup_merge_tag_gone",
-             queryScalar(c, "SELECT count(*) FROM dolt_tags WHERE tag_name='t'"),
+    dlCheckStrEq("dedup_merge_tag_gone",
+             dlQueryScalarText(c, "SELECT count(*) FROM dolt_tags WHERE tag_name='t'"),
              "0");
-    expectEq("dedup_merge_peer_kept",
-             queryScalar(c, "SELECT count(*) FROM dolt_branches WHERE name='peer_b'"),
+    dlCheckStrEq("dedup_merge_peer_kept",
+             dlQueryScalarText(c, "SELECT count(*) FROM dolt_branches WHERE name='peer_b'"),
              "1");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeDedupRevertConflict(void){
@@ -1007,11 +934,11 @@ static void storeDedupRevertConflict(void){
   a = newLocal(path);
   check("dedup_conflict_setup", a!=0);
   if( !a ) return;
-  check("dedup_conflict_tag", execSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
+  check("dedup_conflict_tag", dlExecSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
   b = openDb(path);
   check("dedup_conflict_peer_open", b!=0);
   if( b ){
-    check("dedup_conflict_peer_move", execSql(b,
+    check("dedup_conflict_peer_move", dlExecSql(b,
           "SELECT dolt_tag('-d','t');"
           "SELECT dolt_tag('-m','from-b','t');")==SQLITE_OK);
     cs = doltliteGetChunkStore(a);
@@ -1032,12 +959,12 @@ static void storeDedupRevertConflict(void){
   c = openDb(path);
   check("dedup_conflict_reopen", c!=0);
   if( c ){
-    expectEq("dedup_conflict_peer_kept",
-             queryScalar(c, "SELECT message FROM dolt_tags WHERE tag_name='t'"),
+    dlCheckStrEq("dedup_conflict_peer_kept",
+             dlQueryScalarText(c, "SELECT message FROM dolt_tags WHERE tag_name='t'"),
              "from-b");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeDedupRevertForceRefresh(void){
@@ -1048,12 +975,12 @@ static void storeDedupRevertForceRefresh(void){
   a = newLocal(path);
   check("dedup_refresh_setup", a!=0);
   if( !a ) return;
-  check("dedup_refresh_tag", execSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
+  check("dedup_refresh_tag", dlExecSql(a, "SELECT dolt_tag('t')")==SQLITE_OK);
   b = openDb(path);
   check("dedup_refresh_peer_open", b!=0);
   if( b ){
     check("dedup_refresh_peer_branch",
-          execSql(b, "SELECT dolt_branch('peer_b')")==SQLITE_OK);
+          dlExecSql(b, "SELECT dolt_branch('peer_b')")==SQLITE_OK);
     cs = doltliteGetChunkStore(a);
     check("dedup_refresh_cs", cs!=0);
     if( cs ){
@@ -1076,15 +1003,15 @@ static void storeDedupRevertForceRefresh(void){
   c = openDb(path);
   check("dedup_refresh_reopen", c!=0);
   if( c ){
-    expectEq("dedup_refresh_tag_gone",
-             queryScalar(c, "SELECT count(*) FROM dolt_tags WHERE tag_name='t'"),
+    dlCheckStrEq("dedup_refresh_tag_gone",
+             dlQueryScalarText(c, "SELECT count(*) FROM dolt_tags WHERE tag_name='t'"),
              "0");
-    expectEq("dedup_refresh_peer_kept",
-             queryScalar(c, "SELECT count(*) FROM dolt_branches WHERE name='peer_b'"),
+    dlCheckStrEq("dedup_refresh_peer_kept",
+             dlQueryScalarText(c, "SELECT count(*) FROM dolt_branches WHERE name='peer_b'"),
              "1");
   }
   closeAll(0, 0, c);
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 static void storeZeroBranchMerge(void){
@@ -1096,7 +1023,7 @@ static void storeZeroBranchMerge(void){
   dbPath(path, (int)sizeof(path), "cszerobranch");
   hashOf(&peerTag, "zero-peer-tag");
   hashOf(&localTag, "zero-local-tag");
-  wipe(path);
+  dlTestRemoveDb(path);
   check("cs_zero_seed",
         openStore(&local, path, 1)==SQLITE_OK
         && chunkStoreSetDefaultBranch(&local, "main")==SQLITE_OK
@@ -1127,7 +1054,7 @@ static void storeZeroBranchMerge(void){
   check("cs_zero_reopen", freshOpen);
   if( freshOpen ){
     check("cs_zero_no_branches", fresh.refs.nBranches==0);
-    expectEq("cs_zero_default_branch", fresh.refs.zDefaultBranch, "main");
+    dlCheckStrEq("cs_zero_default_branch", fresh.refs.zDefaultBranch, "main");
     check("cs_zero_peer_remote",
           remoteIs(&fresh, "origin",
                    "file://" DOLTLITE_TEST_TMPDIR "/refsmerge-zero-origin"));
@@ -1138,7 +1065,7 @@ static void storeZeroBranchMerge(void){
     check("cs_zero_local_tag", tagIs(&fresh, "t_local", &localTag));
     chunkStoreClose(&fresh);
   }
-  wipe(path);
+  dlTestRemoveDb(path);
 }
 
 int main(void){
@@ -1168,7 +1095,5 @@ int main(void){
   storeDedupRevertConflict();
   storeDedupRevertForceRefresh();
   storeZeroBranchMerge();
-  printf("Results: %d passed, %d failed out of %d tests\n",
-         nPass, nFail, nPass + nFail);
-  return nFail > 0 ? 1 : 0;
+  return dlTestSummary();
 }

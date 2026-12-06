@@ -1,6 +1,3 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -8,19 +5,7 @@
 #include <signal.h>
 #include <errno.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
+#include "lib/c_test_retry.h"
 
 /* glibc fortify marks these results warn_unused_result. A failed sync pipe
 ** means the test cannot run meaningfully, so fail the process immediately. */
@@ -34,13 +19,6 @@ static void mpWrite(int fd, const char *zByte){
 
 static void mpRead(int fd, char *pValue){
   if( read(fd,pValue,1)!=1 ) _exit(1);
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( err ) sqlite3_free(err);
-  return rc;
 }
 
 static char result_buf[4096];
@@ -69,42 +47,12 @@ static int file_exists(const char *path){
   return stat(path, &st)==0;
 }
 
-static int countRowsDiag(sqlite3 *db, const char *sql){
-  sqlite3_stmt *s = 0;
-  int rc = sqlite3_prepare_v2(db, sql, -1, &s, 0);
-  int n = -1;
-  if( rc==SQLITE_OK ){
-    if( sqlite3_step(s)==SQLITE_ROW ){
-      n = sqlite3_column_int(s, 0);
-    }
-    sqlite3_finalize(s);
-  }
-  return n;
-}
-
-static int looks_like_error(const char *s){
-  if( !s ) return 1;
-  if( strstr(s, "ERR")!=0 ) return 1;
-  if( strstr(s, "err")!=0 ) return 1;
-  return 0;
-}
-
-static int looks_like_lock_busy(const char *s){
-  if( !s ) return 0;
-  if( strlen(s)==0 ) return 1;
-  if( strstr(s, "locked")!=0 ) return 1;
-  if( strstr(s, "busy")!=0 ) return 1;
-  if( strstr(s, "BUSY")!=0 ) return 1;
-  if( strstr(s, "ERR")!=0 ) return 1;
-  return 0;
-}
-
 static const char *callWithRetry(sqlite3 *db, const char *sql, int max_attempts){
   int attempt;
   static char last[4096];
   for(attempt=0; attempt<max_attempts; attempt++){
     const char *r = queryScalarText(db, sql);
-    if( !looks_like_lock_busy(r) ){
+    if( !dlTextLooksLikeLockBusy(r) ){
       snprintf(last, sizeof(last), "%s", r);
       return last;
     }
@@ -119,11 +67,11 @@ static void setup_db_with_rows(const char *path, int n){
   int i;
   remove(path);
   sqlite3_open(path, &db);
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
   for(i=1; i<=n; i++){
     char sql[128];
     snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'v%d')", i, i);
-    execSql(db, sql);
+    dlExecSqlQuiet(db, sql);
   }
   queryScalarText(db, "SELECT dolt_commit('-A','-m','setup')");
   sqlite3_close(db);
@@ -136,10 +84,10 @@ static void make_garbage(const char *path, int n){
   for(i=0; i<n; i++){
     char sql[128];
     snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'garbage_%d')", 100000+i, i);
-    execSql(db, sql);
+    dlExecSqlQuiet(db, sql);
   }
   queryScalarText(db, "SELECT dolt_commit('-A','-m','garbage')");
-  execSql(db, "DELETE FROM t WHERE id >= 100000");
+  dlExecSqlQuiet(db, "DELETE FROM t WHERE id >= 100000");
   queryScalarText(db, "SELECT dolt_commit('-A','-m','cleanup')");
   sqlite3_close(db);
 }
@@ -161,7 +109,7 @@ static void test_gc_vs_gc_parallel(void){
     sqlite3_open(path, &db);
     r = callWithRetry(db, "SELECT dolt_gc()", 200);
     sqlite3_close(db);
-    _exit(looks_like_lock_busy(r) ? 1 : 0);
+    _exit(dlTextLooksLikeLockBusy(r) ? 1 : 0);
   }
   pid2 = fork();
   if( pid2==0 ){
@@ -170,7 +118,7 @@ static void test_gc_vs_gc_parallel(void){
     sqlite3_open(path, &db);
     r = callWithRetry(db, "SELECT dolt_gc()", 200);
     sqlite3_close(db);
-    _exit(looks_like_lock_busy(r) ? 1 : 0);
+    _exit(dlTextLooksLikeLockBusy(r) ? 1 : 0);
   }
 
   waitpid(pid1, &status1, 0);
@@ -212,12 +160,12 @@ static void test_gc_blocked_then_retries(void){
     close(pipefd[0]);
     sqlite3_open(path, &db);
     sqlite3_busy_timeout(db, 5000);
-    execSql(db, "BEGIN");
-    execSql(db, "INSERT INTO t VALUES(9999, 'pending')");
+    dlExecSqlQuiet(db, "BEGIN");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(9999, 'pending')");
     mpWrite(pipefd[1], "B");
     close(pipefd[1]);
     sleep(1);
-    execSql(db, "COMMIT");
+    dlExecSqlQuiet(db, "COMMIT");
     queryScalarText(db, "SELECT dolt_commit('-A','-m','from child')");
     sqlite3_close(db);
     _exit(0);
@@ -234,7 +182,7 @@ static void test_gc_blocked_then_retries(void){
     sqlite3_open(path, &db);
     sqlite3_busy_timeout(db, 100);
     r = queryScalarText(db, "SELECT dolt_gc()");
-    check("gc_blocked_first_attempt", looks_like_lock_busy(r));
+    check("gc_blocked_first_attempt", dlTextLooksLikeLockBusy(r));
     sqlite3_close(db);
   }
 
@@ -247,7 +195,7 @@ static void test_gc_blocked_then_retries(void){
     const char *r;
     sqlite3_open(path, &db);
     r = queryScalarText(db, "SELECT dolt_gc()");
-    check("gc_succeeds_after_writer", !looks_like_error(r));
+    check("gc_succeeds_after_writer", !dlTextLooksLikeError(r));
     check("gc_blocked_data_intact",
       strcmp(queryScalarText(db, "SELECT count(*) FROM t"), "51")==0);
     check("gc_blocked_pending_row_present",
@@ -275,12 +223,12 @@ static void test_gc_waits_for_busy_writer(void){
     close(pipefd[0]);
     sqlite3_open(path, &db);
     sqlite3_busy_timeout(db, 5000);
-    execSql(db, "BEGIN");
-    execSql(db, "INSERT INTO t VALUES(9998, 'pending_wait')");
+    dlExecSqlQuiet(db, "BEGIN");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(9998, 'pending_wait')");
     mpWrite(pipefd[1], "B");
     close(pipefd[1]);
     sleep(1);
-    execSql(db, "COMMIT");
+    dlExecSqlQuiet(db, "COMMIT");
     queryScalarText(db, "SELECT dolt_commit('-A','-m','from child wait')");
     sqlite3_close(db);
     _exit(0);
@@ -297,8 +245,8 @@ static void test_gc_waits_for_busy_writer(void){
     sqlite3_open(path, &db);
     sqlite3_busy_timeout(db, 5000);
     r = queryScalarText(db, "SELECT dolt_gc()");
-    check("gc_waits_for_busy_writer", !looks_like_error(r));
-    check("gc_waits_not_lock_busy", !looks_like_lock_busy(r));
+    check("gc_waits_for_busy_writer", !dlTextLooksLikeError(r));
+    check("gc_waits_not_lock_busy", !dlTextLooksLikeLockBusy(r));
     sqlite3_close(db);
   }
 
@@ -339,7 +287,7 @@ static void test_gc_vs_dolt_commit(void){
       char sql[128];
       const char *r;
       snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'racer_%d')", 2000+i, i);
-      if( execSql(db, sql)!=SQLITE_OK ){ sqlite3_close(db); _exit(2); }
+      if( dlExecSqlQuiet(db, sql)!=SQLITE_OK ){ sqlite3_close(db); _exit(2); }
       snprintf(sql, sizeof(sql), "SELECT dolt_commit('-A','-m','race_%d')", i);
       r = callWithRetry(db, sql, 200);
       if( strlen(r)!=40 ) commit_failures++;
@@ -357,7 +305,7 @@ static void test_gc_vs_dolt_commit(void){
       const char *r = callWithRetry(db, "SELECT dolt_gc()", 200);
       char nm[64];
       snprintf(nm, sizeof(nm), "gc_vs_commit_gc_iter_%d", i);
-      check(nm, !looks_like_lock_busy(r));
+      check(nm, !dlTextLooksLikeLockBusy(r));
       usleep(40000);
     }
     sqlite3_close(db);
@@ -407,7 +355,7 @@ static void test_reader_iterator_during_gc(void){
     sqlite3_busy_timeout(db, 30000);
     r = queryScalarText(db, "SELECT dolt_gc()");
     sqlite3_close(db);
-    _exit(looks_like_error(r) ? 1 : 0);
+    _exit(dlTextLooksLikeError(r) ? 1 : 0);
   }
 
   {
@@ -478,7 +426,7 @@ static void test_gc_vs_branch_create(void){
       const char *r;
       snprintf(sql, sizeof(sql), "SELECT dolt_branch('br_%d')", i);
       r = callWithRetry(db, sql, 200);
-      if( looks_like_lock_busy(r) ) failures++;
+      if( dlTextLooksLikeLockBusy(r) ) failures++;
     }
     sqlite3_close(db);
     _exit(failures==0 ? 0 : (20 + (failures>200 ? 200 : failures)));
@@ -493,7 +441,7 @@ static void test_gc_vs_branch_create(void){
       const char *r = callWithRetry(db, "SELECT dolt_gc()", 200);
       char nm[64];
       snprintf(nm, sizeof(nm), "gc_vs_branch_gc_iter_%d", i);
-      check(nm, !looks_like_lock_busy(r));
+      check(nm, !dlTextLooksLikeLockBusy(r));
       usleep(20000);
     }
     sqlite3_close(db);
@@ -538,13 +486,13 @@ static void test_gc_vs_merge(void){
     int i;
     sqlite3_open(path, &db);
     r = queryScalarText(db, "SELECT dolt_branch('feat')");
-    check("gc_vs_merge_setup_branch_feat", !looks_like_error(r));
+    check("gc_vs_merge_setup_branch_feat", !dlTextLooksLikeError(r));
     r = queryScalarText(db, "SELECT dolt_checkout('feat')");
-    check("gc_vs_merge_setup_checkout_feat", !looks_like_error(r));
+    check("gc_vs_merge_setup_checkout_feat", !dlTextLooksLikeError(r));
     for(i=51; i<=70; i++){
       char sql[128];
       snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'feat_%d')", i, i);
-      if( execSql(db, sql)!=SQLITE_OK ){
+      if( dlExecSqlQuiet(db, sql)!=SQLITE_OK ){
         fprintf(stderr, "[diag] gc_vs_merge feat INSERT %d failed: %s\n",
                 i, sqlite3_errmsg(db));
       }
@@ -552,11 +500,11 @@ static void test_gc_vs_merge(void){
     r = queryScalarText(db, "SELECT dolt_commit('-A','-m','feat work')");
     check("gc_vs_merge_setup_commit_feat", strlen(r)==40);
     r = queryScalarText(db, "SELECT dolt_checkout('main')");
-    check("gc_vs_merge_setup_checkout_main", !looks_like_error(r));
+    check("gc_vs_merge_setup_checkout_main", !dlTextLooksLikeError(r));
     for(i=71; i<=90; i++){
       char sql[128];
       snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'main_%d')", i, i);
-      if( execSql(db, sql)!=SQLITE_OK ){
+      if( dlExecSqlQuiet(db, sql)!=SQLITE_OK ){
         fprintf(stderr, "[diag] gc_vs_merge main INSERT %d failed: %s\n",
                 i, sqlite3_errmsg(db));
       }
@@ -579,7 +527,7 @@ static void test_gc_vs_merge(void){
     close(pipefd[1]);
     r = callWithRetry(db, "SELECT dolt_merge('feat')", 200);
     sqlite3_close(db);
-    _exit(looks_like_lock_busy(r) ? 1 : 0);
+    _exit(dlTextLooksLikeLockBusy(r) ? 1 : 0);
   }
 
   {
@@ -592,7 +540,7 @@ static void test_gc_vs_merge(void){
     sqlite3_open(path, &db);
     sqlite3_busy_timeout(db, 30000);
     r = callWithRetry(db, "SELECT dolt_gc()", 200);
-    check("gc_vs_merge_gc_ok", !looks_like_lock_busy(r));
+    check("gc_vs_merge_gc_ok", !dlTextLooksLikeLockBusy(r));
     sqlite3_close(db);
   }
 
@@ -604,13 +552,13 @@ static void test_gc_vs_merge(void){
     sqlite3 *db = 0;
     sqlite3_open(path, &db);
     check("gc_vs_merge_total_count",
-      countRowsDiag(db, "SELECT count(*) FROM t")==90);
+      (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1)==90);
     check("gc_vs_merge_feat_rows_present",
-      countRowsDiag(db,
-        "SELECT count(*) FROM t WHERE id BETWEEN 51 AND 70")==20);
+      (int)dlQueryInt64(db,
+        "SELECT count(*) FROM t WHERE id BETWEEN 51 AND 70", -1)==20);
     check("gc_vs_merge_main_rows_present",
-      countRowsDiag(db,
-        "SELECT count(*) FROM t WHERE id BETWEEN 71 AND 90")==20);
+      (int)dlQueryInt64(db,
+        "SELECT count(*) FROM t WHERE id BETWEEN 71 AND 90", -1)==20);
     sqlite3_close(db);
   }
 
@@ -637,7 +585,7 @@ static void test_gc_vs_checkout(void){
       snprintf(sql, sizeof(sql), "SELECT dolt_checkout('b%d')", b);
       queryScalarText(db, sql);
       snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'b%d_mark')", 300+b, b);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
       snprintf(sql, sizeof(sql), "SELECT dolt_commit('-A','-m','b%d work')", b);
       queryScalarText(db, sql);
       queryScalarText(db, "SELECT dolt_checkout('main')");
@@ -656,9 +604,9 @@ static void test_gc_vs_checkout(void){
       const char *r;
       snprintf(sql, sizeof(sql), "SELECT dolt_checkout('b%d')", i%5);
       r = callWithRetry(db, sql, 200);
-      if( looks_like_lock_busy(r) ) failures++;
+      if( dlTextLooksLikeLockBusy(r) ) failures++;
       r = callWithRetry(db, "SELECT dolt_checkout('main')", 200);
-      if( looks_like_lock_busy(r) ) failures++;
+      if( dlTextLooksLikeLockBusy(r) ) failures++;
     }
     sqlite3_close(db);
     _exit(failures==0 ? 0 : (30 + (failures>200 ? 200 : failures)));
@@ -673,7 +621,7 @@ static void test_gc_vs_checkout(void){
       const char *r = callWithRetry(db, "SELECT dolt_gc()", 200);
       char nm[64];
       snprintf(nm, sizeof(nm), "gc_vs_checkout_gc_iter_%d", i);
-      check(nm, !looks_like_lock_busy(r));
+      check(nm, !dlTextLooksLikeLockBusy(r));
       usleep(20000);
     }
     sqlite3_close(db);
@@ -726,7 +674,7 @@ static void test_continuous_writes_with_gc(void){
       char sql[128];
       const char *r;
       snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'w_%d')", 5000+i, i);
-      if( execSql(db, sql)!=SQLITE_OK ){ sqlite3_close(db); _exit(1); }
+      if( dlExecSqlQuiet(db, sql)!=SQLITE_OK ){ sqlite3_close(db); _exit(1); }
       snprintf(sql, sizeof(sql), "SELECT dolt_commit('-A','-m','w_%d')", i);
       r = callWithRetry(db, sql, 200);
       if( strlen(r)!=40 ) commit_failures++;
@@ -743,7 +691,7 @@ static void test_continuous_writes_with_gc(void){
     sqlite3_busy_timeout(db, 60000);
     for(i=0; i<N_GCS; i++){
       const char *r = callWithRetry(db, "SELECT dolt_gc()", 200);
-      if( looks_like_lock_busy(r) ) gc_failures++;
+      if( dlTextLooksLikeLockBusy(r) ) gc_failures++;
       usleep(60000);
     }
     sqlite3_close(db);
@@ -820,7 +768,7 @@ static void test_kill_gc_mid_sweep(void){
     const char *r;
     sqlite3_open(path, &db);
     r = queryScalarText(db, "SELECT dolt_gc()");
-    check("kill_gc_post_recovery_gc_ok", !looks_like_error(r));
+    check("kill_gc_post_recovery_gc_ok", !dlTextLooksLikeError(r));
     check("kill_gc_final_count",
       strcmp(queryScalarText(db, "SELECT count(*) FROM t"), "150")==0);
     sqlite3_close(db);
@@ -861,7 +809,7 @@ static void test_gc_tmp_file_cleanup(void){
     const char *r;
     sqlite3_open(path, &db);
     r = queryScalarText(db, "SELECT dolt_gc()");
-    check("gc_tmp_followup_gc_ok", !looks_like_error(r));
+    check("gc_tmp_followup_gc_ok", !dlTextLooksLikeError(r));
     sqlite3_close(db);
   }
 
@@ -902,10 +850,10 @@ static void test_concurrent_staging_then_gc(void){
 
     sqlite3_open(path, &db);
     sqlite3_busy_timeout(db, 30000);
-    execSql(db, "INSERT INTO t VALUES(500, 'staged_a')");
-    execSql(db, "INSERT INTO t VALUES(501, 'staged_b')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(500, 'staged_a')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(501, 'staged_b')");
     r = callWithRetry(db, "SELECT dolt_add('-A')", 200);
-    if( looks_like_lock_busy(r) ){ sqlite3_close(db); _exit(2); }
+    if( dlTextLooksLikeLockBusy(r) ){ sqlite3_close(db); _exit(2); }
 
     mpWrite(pipefd_stage[1], "S");
     close(pipefd_stage[1]);
@@ -931,7 +879,7 @@ static void test_concurrent_staging_then_gc(void){
     sqlite3_open(path, &db);
     sqlite3_busy_timeout(db, 30000);
     r = callWithRetry(db, "SELECT dolt_gc()", 200);
-    check("staging_gc_parent_gc_ok", !looks_like_lock_busy(r));
+    check("staging_gc_parent_gc_ok", !dlTextLooksLikeLockBusy(r));
     sqlite3_close(db);
 
     mpWrite(pipefd_gc[1], "G");
@@ -972,29 +920,29 @@ static void test_stale_session_roots_after_gc(void){
   sqlite3_open(path, &db1);
   sqlite3_busy_timeout(db1, 30000);
   check("stale_session_create",
-        execSql(db1, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")==SQLITE_OK);
+        dlExecSqlQuiet(db1, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")==SQLITE_OK);
   check("stale_session_insert_base",
-        execSql(db1, "INSERT INTO t VALUES(1, 'base')")==SQLITE_OK);
+        dlExecSqlQuiet(db1, "INSERT INTO t VALUES(1, 'base')")==SQLITE_OK);
   r = queryScalarText(db1, "SELECT dolt_commit('-A','-m','base')");
   check("stale_session_base_commit", strlen(r)==40);
   check("stale_session_insert_working",
-        execSql(db1, "INSERT INTO t VALUES(2, 'working')")==SQLITE_OK);
+        dlExecSqlQuiet(db1, "INSERT INTO t VALUES(2, 'working')")==SQLITE_OK);
   check("stale_session_db1_sees_working",
         strcmp(queryScalarText(db1, "SELECT count(*) FROM t"), "2")==0);
 
   sqlite3_open(path, &db2);
   sqlite3_busy_timeout(db2, 30000);
   r = queryScalarText(db2, "SELECT dolt_reset('--hard')");
-  check("stale_session_reset_ok", !looks_like_error(r));
+  check("stale_session_reset_ok", !dlTextLooksLikeError(r));
   r = queryScalarText(db2, "SELECT dolt_gc()");
-  check("stale_session_db2_gc_ok", !looks_like_error(r));
+  check("stale_session_db2_gc_ok", !dlTextLooksLikeError(r));
   check("stale_session_db2_integrity",
         strcmp(queryScalarText(db2, "PRAGMA integrity_check"), "ok")==0);
   sqlite3_close(db2);
 
   r = queryScalarText(db1, "SELECT dolt_gc()");
   check("stale_session_db1_gc_skips_missing_session_roots",
-        !looks_like_error(r));
+        !dlTextLooksLikeError(r));
   sqlite3_close(db1);
 
   sqlite3_open(path, &db3);
@@ -1027,7 +975,7 @@ static void test_peer_rewrite_then_gc(void){
       remove(path);
       sqlite3_open(path, &a);
       sqlite3_busy_timeout(a, 5000);
-      execSql(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      dlExecSqlQuiet(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
                  "INSERT INTO t VALUES(1,'base');"
                  "SELECT dolt_commit('-Am','init');"
                  "INSERT INTO t VALUES(2,'two');"
@@ -1035,13 +983,13 @@ static void test_peer_rewrite_then_gc(void){
       queryScalarText(a, "SELECT group_concat(id) FROM t");
       sqlite3_open(path, &b);
       sqlite3_busy_timeout(b, 5000);
-      execSql(b, "INSERT INTO t VALUES(3,'three')");
+      dlExecSqlQuiet(b, "INSERT INTO t VALUES(3,'three')");
       queryScalarText(b, azRewrite[i]);
       snprintf(name, sizeof(name), "peer_rewrite_%d_compact_%d_ok", i, j);
-      check(name, !looks_like_error(queryScalarText(b, azCompact[j])));
+      check(name, !dlTextLooksLikeError(queryScalarText(b, azCompact[j])));
       sqlite3_close(b);
       snprintf(name, sizeof(name), "peer_rewrite_%d_compact_%d_write", i, j);
-      check(name, execSql(a, "INSERT INTO t VALUES(4,'mine')")==SQLITE_OK);
+      check(name, dlExecSqlQuiet(a, "INSERT INTO t VALUES(4,'mine')")==SQLITE_OK);
       sqlite3_close(a);
       sqlite3_open(path, &c);
       snprintf(name, sizeof(name), "peer_rewrite_%d_compact_%d_rows", i, j);
@@ -1073,26 +1021,26 @@ static void test_compacted_peer_rewrite(void){
     int version, failures = nFail;
     remove(path);
     check("compacted_peer_open",sqlite3_open(path,&a)==SQLITE_OK);
-    check("compacted_peer_seed",execSql(a,
+    check("compacted_peer_seed",dlExecSqlQuiet(a,
         "CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT); CREATE INDEX tv ON t(v);"
         "INSERT INTO t VALUES(1,'one'); SELECT dolt_commit('-Am','c1');"
         "INSERT INTO t VALUES(2,'two'); SELECT dolt_commit('-am','c2')")==SQLITE_OK);
-    if( op==2 ) check("compacted_peer_delete",execSql(a,
+    if( op==2 ) check("compacted_peer_delete",dlExecSqlQuiet(a,
         "DELETE FROM t WHERE id=2; SELECT dolt_commit('-am','deleted')")==SQLITE_OK);
     check("compacted_peer_writer_open",sqlite3_open(path,&b)==SQLITE_OK);
-    check("compacted_peer_first_gc",execSql(b,compact[first])==SQLITE_OK);
+    check("compacted_peer_first_gc",dlExecSqlQuiet(b,compact[first])==SQLITE_OK);
     check("compacted_peer_adopts_gc",strcmp(queryScalarText(a,
         "SELECT group_concat(id) FROM t"),op==2 ? "1" : "1,2")==0);
     version = atoi(queryScalarText(a,"PRAGMA data_version"));
-    check("compacted_peer_rewrite",execSql(b,rewrite[op])==SQLITE_OK);
-    check("compacted_peer_second_gc",execSql(b,compact[last])==SQLITE_OK);
+    check("compacted_peer_rewrite",dlExecSqlQuiet(b,rewrite[op])==SQLITE_OK);
+    check("compacted_peer_second_gc",dlExecSqlQuiet(b,compact[last])==SQLITE_OK);
     if( readFirst ){
       check("compacted_peer_fresh_rows",strcmp(queryScalarText(a,
           "SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY tv ORDER BY id)"),before[op])==0);
       check("compacted_peer_data_version",atoi(queryScalarText(a,"PRAGMA data_version"))!=version);
     }
-    check("compacted_peer_write",execSql(a,"INSERT INTO t VALUES(4,'mine')")==SQLITE_OK);
-    check("compacted_peer_checkout",execSql(a,"SELECT dolt_checkout('main')")==SQLITE_OK);
+    check("compacted_peer_write",dlExecSqlQuiet(a,"INSERT INTO t VALUES(4,'mine')")==SQLITE_OK);
+    check("compacted_peer_checkout",dlExecSqlQuiet(a,"SELECT dolt_checkout('main')")==SQLITE_OK);
     sqlite3_close(a); sqlite3_close(b);
     check("compacted_peer_observer",sqlite3_open(path,&c)==SQLITE_OK);
     check("compacted_peer_durable_rows",strcmp(queryScalarText(c,
@@ -1114,20 +1062,20 @@ static void test_compacted_process_rewrite(void){
     pid_t pid;
     remove(path);
     check("compacted_process_open",sqlite3_open(path,&reader)==SQLITE_OK);
-    check("compacted_process_seed",execSql(reader,
+    check("compacted_process_seed",dlExecSqlQuiet(reader,
         "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);"
         "SELECT dolt_commit('-Am','c1'); INSERT INTO t VALUES(2);"
         "SELECT dolt_commit('-am','c2')")==SQLITE_OK);
-    check("compacted_process_first_gc",execSql(reader,compact[first])==SQLITE_OK);
+    check("compacted_process_first_gc",dlExecSqlQuiet(reader,compact[first])==SQLITE_OK);
     version = atoi(queryScalarText(reader,"PRAGMA data_version"));
     pid = fork();
     if( pid==0 ){
       sqlite3 *writer = 0;
       int rc = sqlite3_open(path,&writer);
-      if( rc==SQLITE_OK ) rc = execSql(writer,reset
+      if( rc==SQLITE_OK ) rc = dlExecSqlQuiet(writer,reset
           ? "SELECT dolt_reset('--hard','HEAD~1')"
           : "INSERT INTO t VALUES(3); SELECT dolt_commit('-a','--amend','-m','amended')");
-      if( rc==SQLITE_OK ) rc = execSql(writer,compact[last]);
+      if( rc==SQLITE_OK ) rc = dlExecSqlQuiet(writer,compact[last]);
       sqlite3_close(writer);
       _exit(rc==SQLITE_OK ? 0 : 1);
     }
@@ -1138,7 +1086,7 @@ static void test_compacted_process_rewrite(void){
       check("compacted_process_fresh_rows",strcmp(queryScalarText(reader,
           "SELECT group_concat(id) FROM t"),reset ? "1" : "1,2,3")==0);
       check("compacted_process_data_version",atoi(queryScalarText(reader,"PRAGMA data_version"))!=version);
-      check("compacted_process_write",execSql(reader,"INSERT INTO t VALUES(4)")==SQLITE_OK);
+      check("compacted_process_write",dlExecSqlQuiet(reader,"INSERT INTO t VALUES(4)")==SQLITE_OK);
     }
     sqlite3_close(reader);
   }
@@ -1172,7 +1120,7 @@ static void test_gc_vs_put_deduped_against_garbage(void){
   snprintf(orphan, sizeof(orphan), "%s", queryScalarText(db, zCommit));
   check("gc_dedup_orphan_commit", strlen(orphan)==40);
   check("gc_dedup_orphan_unreferenced",
-        execSql(db, "SELECT dolt_reset('--hard','HEAD~1')")==SQLITE_OK);
+        dlExecSqlQuiet(db, "SELECT dolt_reset('--hard','HEAD~1')")==SQLITE_OK);
   sqlite3_close(db);
   db = 0;
 
@@ -1188,7 +1136,7 @@ static void test_gc_vs_put_deduped_against_garbage(void){
     setenv("DOLTLITE_PAUSE_BEFORE_BRANCH_ADVANCE", pause, 1);
     if( sqlite3_open(path, &db)!=SQLITE_OK ) _exit(1);
     sqlite3_busy_timeout(db, 10000);
-    rc = execSql(db, zCommit);
+    rc = dlExecSqlQuiet(db, zCommit);
     sqlite3_close(db);
     if( rc==SQLITE_BUSY ) _exit(10);
     if( rc==SQLITE_OK ) _exit(0);
@@ -1200,21 +1148,21 @@ static void test_gc_vs_put_deduped_against_garbage(void){
   check("gc_dedup_gc_open", sqlite3_open(path, &db)==SQLITE_OK);
   sqlite3_busy_timeout(db, 200);
   check("gc_dedup_gc_refused",
-        (execSql(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
+        (dlExecSqlQuiet(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
   remove(pause);
   waitpid(pid, &status, 0);
   check("gc_dedup_commit_ok", WIFEXITED(status) && WEXITSTATUS(status)==0);
   sqlite3_busy_timeout(db, 10000);
-  check("gc_dedup_gc", execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+  check("gc_dedup_gc", dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
   check("gc_dedup_log_readable",
-        countRowsDiag(db, "SELECT count(*) FROM dolt_log")>0);
+        (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_log", -1)>0);
   check("gc_dedup_integrity",
         strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
   check("gc_dedup_head_is_orphan",
         strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"), orphan)==0);
   check("gc_dedup_retry_log",
-        countRowsDiag(db, "SELECT count(*) FROM dolt_log")>0);
-  check("gc_dedup_gc_after", execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+        (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_log", -1)>0);
+  check("gc_dedup_gc_after", dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
   sqlite3_close(db);
   remove(path);
   remove(pause);
@@ -1259,8 +1207,8 @@ static void test_gc_sweeps_refused_commit_catalog(void){
     setenv("DOLTLITE_PAUSE_BEFORE_BRANCH_ADVANCE", pause, 1);
     if( sqlite3_open(path, &db)!=SQLITE_OK ) _exit(1);
     sqlite3_busy_timeout(db, 10000);
-    if( execSql(db, "INSERT INTO t VALUES(100,'mine')")!=SQLITE_OK ) _exit(2);
-    rc = execSql(db, "SELECT dolt_commit('-Am','mine')");
+    if( dlExecSqlQuiet(db, "INSERT INTO t VALUES(100,'mine')")!=SQLITE_OK ) _exit(2);
+    rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-Am','mine')");
     unsetenv("DOLTLITE_PAUSE_BEFORE_BRANCH_ADVANCE");
     if( rc!=SQLITE_OK ) _exit(10);
     sqlite3_close(db);
@@ -1271,9 +1219,9 @@ static void test_gc_sweeps_refused_commit_catalog(void){
   check("gc_refused_peer_open", sqlite3_open(path, &db)==SQLITE_OK);
   sqlite3_busy_timeout(db, 200);
   check("gc_refused_peer_insert_refused",
-        (execSql(db, "INSERT INTO t VALUES(200,'peer')")&0xff)==SQLITE_BUSY);
+        (dlExecSqlQuiet(db, "INSERT INTO t VALUES(200,'peer')")&0xff)==SQLITE_BUSY);
   check("gc_refused_peer_gc_refused",
-        (execSql(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
+        (dlExecSqlQuiet(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
   remove(pause);
   waitpid(pid, &status, 0);
   if( !WIFEXITED(status) || WEXITSTATUS(status)!=0 ){
@@ -1284,12 +1232,12 @@ static void test_gc_sweeps_refused_commit_catalog(void){
         WIFEXITED(status) && WEXITSTATUS(status)==0);
   sqlite3_busy_timeout(db, 10000);
   check("gc_refused_peer_insert",
-        execSql(db, "INSERT INTO t VALUES(200,'peer')")==SQLITE_OK);
-  check("gc_refused_peer_gc", execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+        dlExecSqlQuiet(db, "INSERT INTO t VALUES(200,'peer')")==SQLITE_OK);
+  check("gc_refused_peer_gc", dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
   check("gc_refused_rows_kept",
-        countRowsDiag(db, "SELECT count(*) FROM t WHERE id IN (100,200)")==2);
+        (int)dlQueryInt64(db, "SELECT count(*) FROM t WHERE id IN (100,200)", -1)==2);
   check("gc_refused_commit_kept",
-        countRowsDiag(db, "SELECT count(*) FROM dolt_at_t('HEAD') WHERE id=100")==1);
+        (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_at_t('HEAD') WHERE id=100", -1)==1);
   check("gc_refused_integrity",
         strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
   sqlite3_close(db);
@@ -1323,17 +1271,17 @@ static void test_gc_before_add_persist(void){
     close(resume[1]);
     if( sqlite3_open(path, &db)!=SQLITE_OK ) _exit(1);
     sqlite3_busy_timeout(db, 10000);
-    if( execSql(db, "INSERT INTO t VALUES(100,'mine')")!=SQLITE_OK ) _exit(2);
+    if( dlExecSqlQuiet(db, "INSERT INTO t VALUES(100,'mine')")!=SQLITE_OK ) _exit(2);
     setenv("DOLTLITE_PAUSE_BEFORE_PERSIST", pause, 1);
-    rc = execSql(db, "SELECT dolt_add('.')");
+    rc = dlExecSqlQuiet(db, "SELECT dolt_add('.')");
     unsetenv("DOLTLITE_PAUSE_BEFORE_PERSIST");
     if( rc==SQLITE_READONLY ) _exit(10);
     if( rc!=SQLITE_OK && (rc&0xff)!=SQLITE_BUSY ) _exit(11);
     ch = 'd';
     if( write(staged[1], &ch, 1)!=1 ) _exit(14);
     if( read(resume[0], &ch, 1)!=1 || ch!='g' ) _exit(15);
-    if( execSql(db, "INSERT INTO t VALUES(300,'after')")!=SQLITE_OK ) _exit(12);
-    if( execSql(db, "SELECT dolt_add('.')")!=SQLITE_OK ) _exit(13);
+    if( dlExecSqlQuiet(db, "INSERT INTO t VALUES(300,'after')")!=SQLITE_OK ) _exit(12);
+    if( dlExecSqlQuiet(db, "SELECT dolt_add('.')")!=SQLITE_OK ) _exit(13);
     sqlite3_close(db);
     _exit(0);
   }
@@ -1343,12 +1291,12 @@ static void test_gc_before_add_persist(void){
   check("gc_addpersist_reached_pause", mpAwaitPause(ready));
   check("gc_addpersist_peer_open", sqlite3_open(path, &db)==SQLITE_OK);
   sqlite3_busy_timeout(db, 0);
-  check("gc_addpersist_peer_busy", (execSql(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
+  check("gc_addpersist_peer_busy", (dlExecSqlQuiet(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
   remove(pause);
   gotStaged = read(staged[0], &ch, 1)==1 && ch=='d';
   check("gc_addpersist_finished_staging", gotStaged);
   sqlite3_busy_timeout(db, 10000);
-  check("gc_addpersist_peer_gc", execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+  check("gc_addpersist_peer_gc", dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
   ch = 'g';
   if( gotStaged ) check("gc_addpersist_resume", write(resume[1], &ch, 1)==1);
   waitpid(pid, &status, 0);
@@ -1361,7 +1309,7 @@ static void test_gc_before_add_persist(void){
   check("gc_addpersist_not_readonly",
         WIFEXITED(status) && WEXITSTATUS(status)==0);
   check("gc_addpersist_rows",
-        countRowsDiag(db, "SELECT count(*) FROM t WHERE id IN (100,300)")==2);
+        (int)dlQueryInt64(db, "SELECT count(*) FROM t WHERE id IN (100,300)", -1)==2);
   check("gc_addpersist_integrity",
         strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
   sqlite3_close(db);
@@ -1384,12 +1332,12 @@ static void test_own_gc_sees_peer_write(void){
   check("gc_ownreload_open", sqlite3_open(path, &db)==SQLITE_OK);
   check("gc_ownreload_peer_open", sqlite3_open(path, &peer)==SQLITE_OK);
   check("gc_ownreload_local",
-        execSql(db, "INSERT INTO t VALUES(2,'mine')")==SQLITE_OK);
-  check("gc_ownreload_loaded", countRowsDiag(db, "SELECT count(*) FROM t")==2);
+        dlExecSqlQuiet(db, "INSERT INTO t VALUES(2,'mine')")==SQLITE_OK);
+  check("gc_ownreload_loaded", (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1)==2);
   check("gc_ownreload_peer_write",
-        execSql(peer, "INSERT INTO t VALUES(3,'peer'); DELETE FROM t WHERE id=2")
+        dlExecSqlQuiet(peer, "INSERT INTO t VALUES(3,'peer'); DELETE FROM t WHERE id=2")
           ==SQLITE_OK);
-  check("gc_ownreload_gc", execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+  check("gc_ownreload_gc", dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
   check("gc_ownreload_sees_peer",
         strcmp(queryScalarText(db,
           "SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id)"),
@@ -1421,13 +1369,13 @@ static void gc_sweeps_vc_source_case(const char *zName, const char *zCmd,
   snprintf(ready, sizeof(ready), "%s.ready", pause);
   setup_db_with_rows(path, 5);
   sqlite3_open(path, &db);
-  execSql(db, "SELECT dolt_checkout('-b','feat')");
-  execSql(db, "UPDATE t SET v='feat' WHERE id=4");
-  execSql(db, "SELECT dolt_commit('-Am','feat')");
-  execSql(db, "SELECT dolt_checkout('main')");
+  dlExecSqlQuiet(db, "SELECT dolt_checkout('-b','feat')");
+  dlExecSqlQuiet(db, "UPDATE t SET v='feat' WHERE id=4");
+  dlExecSqlQuiet(db, "SELECT dolt_commit('-Am','feat')");
+  dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
   if( bDiverge ){
-    execSql(db, "UPDATE t SET v='main' WHERE id=1");
-    execSql(db, "SELECT dolt_commit('-Am','main')");
+    dlExecSqlQuiet(db, "UPDATE t SET v='main' WHERE id=1");
+    dlExecSqlQuiet(db, "SELECT dolt_commit('-Am','main')");
   }
   sqlite3_close(db);
   db = 0;
@@ -1439,7 +1387,7 @@ static void gc_sweeps_vc_source_case(const char *zName, const char *zCmd,
     setenv("DOLTLITE_PAUSE_BEFORE_HEAD_CONFIRM", pause, 1);
     if( sqlite3_open(path, &db)!=SQLITE_OK ) _exit(1);
     sqlite3_busy_timeout(db, 10000);
-    rc = execSql(db, zCmd);
+    rc = dlExecSqlQuiet(db, zCmd);
     sqlite3_close(db);
     if( (rc&0xff)==SQLITE_BUSY ) _exit(10);
     _exit(rc==SQLITE_OK ? 0 : 3);
@@ -1450,26 +1398,26 @@ static void gc_sweeps_vc_source_case(const char *zName, const char *zCmd,
   sqlite3_open(path, &db);
   sqlite3_busy_timeout(db, 200);
   snprintf(label, sizeof(label), "gc_src_%s_peer_delete_refused", zName);
-  check(label, (execSql(db, "SELECT dolt_branch('-D','feat')")&0xff)==SQLITE_BUSY);
+  check(label, (dlExecSqlQuiet(db, "SELECT dolt_branch('-D','feat')")&0xff)==SQLITE_BUSY);
   snprintf(label, sizeof(label), "gc_src_%s_peer_gc_refused", zName);
-  check(label, (execSql(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
+  check(label, (dlExecSqlQuiet(db, "SELECT dolt_gc()")&0xff)==SQLITE_BUSY);
   remove(pause);
   waitpid(pid, &status, 0);
   snprintf(label, sizeof(label), "gc_src_%s_lands", zName);
   check(label, WIFEXITED(status) && WEXITSTATUS(status)==0);
   sqlite3_busy_timeout(db, 10000);
   snprintf(label, sizeof(label), "gc_src_%s_peer_delete", zName);
-  check(label, execSql(db, "SELECT dolt_branch('-D','feat')")==SQLITE_OK);
+  check(label, dlExecSqlQuiet(db, "SELECT dolt_branch('-D','feat')")==SQLITE_OK);
   snprintf(label, sizeof(label), "gc_src_%s_peer_gc", zName);
-  check(label, execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+  check(label, dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
   sqlite3_close(db);
   sqlite3_open(path, &db);
   snprintf(label, sizeof(label), "gc_src_%s_integrity", zName);
   check(label, strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
   snprintf(label, sizeof(label), "gc_src_%s_log", zName);
-  check(label, countRowsDiag(db, "SELECT count(*) FROM dolt_log")>0);
+  check(label, (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_log", -1)>0);
   snprintf(label, sizeof(label), "gc_src_%s_gc_after", zName);
-  check(label, execSql(db, "SELECT dolt_gc()")==SQLITE_OK);
+  check(label, dlExecSqlQuiet(db, "SELECT dolt_gc()")==SQLITE_OK);
   sqlite3_close(db);
   remove(path);
   remove(pause);
@@ -1503,41 +1451,41 @@ static void test_deleted_branch_checkout_after_gc(void){
 
         setup_db_with_rows(path, 5);
         check("gc_deleted_open", sqlite3_open(path, &db)==SQLITE_OK);
-        check("gc_deleted_feature", execSql(db,
+        check("gc_deleted_feature", dlExecSqlQuiet(db,
             "SELECT dolt_checkout('-b','feat');"
             "CREATE TABLE feat_only(id INTEGER PRIMARY KEY);"
             "INSERT INTO t VALUES(100,'feat');"
             "SELECT dolt_commit('-am','feat commit')")==SQLITE_OK);
         if( dirty ){
-          check("gc_deleted_dirty", execSql(db,
+          check("gc_deleted_dirty", dlExecSqlQuiet(db,
               "INSERT INTO t VALUES(200,'dirty')")==SQLITE_OK);
         }
         snprintf(head, sizeof(head), "%s",
                  queryScalarText(db, "SELECT dolt_hashof('HEAD')"));
         if( azBegin[boundary] ){
-          check("gc_deleted_begin", execSql(db, azBegin[boundary])==SQLITE_OK);
-          check("gc_deleted_pin", countRowsDiag(db,
-              "SELECT count(*) FROM t")==6+dirty);
+          check("gc_deleted_begin", dlExecSqlQuiet(db, azBegin[boundary])==SQLITE_OK);
+          check("gc_deleted_pin", (int)dlQueryInt64(db,
+              "SELECT count(*) FROM t", -1)==6+dirty);
         }
         child = fork();
         if( child<0 ){ perror("fork"); exit(1); }
         if( child==0 ){
           sqlite3 *peer = 0;
           if( sqlite3_open(path, &peer)!=SQLITE_OK ) _exit(1);
-          rc = execSql(peer, "SELECT dolt_branch('-D','feat')");
-          if( rc==SQLITE_OK && gc ) rc = execSql(peer, "SELECT dolt_gc()");
+          rc = dlExecSqlQuiet(peer, "SELECT dolt_branch('-D','feat')");
+          if( rc==SQLITE_OK && gc ) rc = dlExecSqlQuiet(peer, "SELECT dolt_gc()");
           sqlite3_close(peer);
           _exit(rc==SQLITE_OK ? 0 : 2);
         }
         check("gc_deleted_wait", waitpid(child, &status, 0)==child);
         check("gc_deleted_peer", WIFEXITED(status) && WEXITSTATUS(status)==0);
-        check("gc_deleted_release_cache", execSql(db, "PRAGMA shrink_memory")==SQLITE_OK);
-        rc = execSql(db, "SELECT count(*) FROM dolt_status");
+        check("gc_deleted_release_cache", dlExecSqlQuiet(db, "PRAGMA shrink_memory")==SQLITE_OK);
+        rc = dlExecSqlQuiet(db, "SELECT count(*) FROM dolt_status");
         check("gc_deleted_status_not_corrupt",
               rc==SQLITE_OK || (rc&0xff)==SQLITE_BUSY);
         if( gc && !boundary ) check("gc_deleted_status_busy", rc==SQLITE_BUSY);
         for(i=0; i<(int)(sizeof(azWrite)/sizeof(azWrite[0])); i++){
-          rc = execSql(db, azWrite[i]);
+          rc = dlExecSqlQuiet(db, azWrite[i]);
           snprintf(label, sizeof(label), "gc_deleted_%d_%d_%d_write_%d_busy",
                    gc, dirty, boundary, i);
           check(label, (rc&0xff)==SQLITE_BUSY);
@@ -1548,39 +1496,39 @@ static void test_deleted_branch_checkout_after_gc(void){
               zErr && (strstr(zErr, "branch 'feat' no longer exists")
                        || (boundary && strstr(zErr, "database is locked"))));
         sqlite3_free(zErr);
-        rc = execSql(db, "SELECT dolt_checkout('nosuch')");
+        rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('nosuch')");
         check("gc_deleted_invalid_checkout_refused", rc!=SQLITE_OK);
         check("gc_deleted_invalid_checkout_keeps_head", strcmp(queryScalarText(db,
               "SELECT dolt_hashof('HEAD')"), head)==0);
-        check("gc_deleted_release_checkout_cache", execSql(db,
+        check("gc_deleted_release_checkout_cache", dlExecSqlQuiet(db,
               "PRAGMA shrink_memory")==SQLITE_OK);
-        rc = execSql(db, "SELECT dolt_checkout('main')");
+        rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
         if( (rc&0xff)==SQLITE_BUSY && !sqlite3_get_autocommit(db) ){
-          check("gc_deleted_stale_rollback", execSql(db, "ROLLBACK")==SQLITE_OK);
-          rc = execSql(db, "SELECT dolt_checkout('main')");
+          check("gc_deleted_stale_rollback", dlExecSqlQuiet(db, "ROLLBACK")==SQLITE_OK);
+          rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
         }
         snprintf(label, sizeof(label), "gc_deleted_%d_%d_%d_checkout_recovers",
                  gc, dirty, boundary);
         check(label, rc==SQLITE_OK);
         if( !sqlite3_get_autocommit(db) ){
-          check("gc_deleted_end_transaction", execSql(db, "COMMIT")==SQLITE_OK);
+          check("gc_deleted_end_transaction", dlExecSqlQuiet(db, "COMMIT")==SQLITE_OK);
         }
-        check("gc_deleted_repeat_checkout", execSql(db,
+        check("gc_deleted_repeat_checkout", dlExecSqlQuiet(db,
               "SELECT dolt_checkout('main')")==SQLITE_OK);
-        check("gc_deleted_target_rows", countRowsDiag(db, "SELECT count(*) FROM t")==5);
-        check("gc_deleted_not_resurrected", countRowsDiag(db,
-              "SELECT count(*) FROM dolt_branches WHERE name='feat'")==0);
-        check("gc_deleted_target_status", countRowsDiag(db,
-              "SELECT count(*) FROM dolt_status")==0);
-        check("gc_deleted_recovered_write", execSql(db,
+        check("gc_deleted_target_rows", (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1)==5);
+        check("gc_deleted_not_resurrected", (int)dlQueryInt64(db,
+              "SELECT count(*) FROM dolt_branches WHERE name='feat'", -1)==0);
+        check("gc_deleted_target_status", (int)dlQueryInt64(db,
+              "SELECT count(*) FROM dolt_status", -1)==0);
+        check("gc_deleted_recovered_write", dlExecSqlQuiet(db,
               "INSERT INTO t VALUES(300,'recovered');"
               "SELECT dolt_commit('-am','recovered')")==SQLITE_OK);
         sqlite3_close(db);
         check("gc_deleted_reopen", sqlite3_open(path, &fresh)==SQLITE_OK);
-        check("gc_deleted_durable_rows", countRowsDiag(fresh,
-              "SELECT count(*) FROM dolt_at_t('main')")==6);
-        check("gc_deleted_durable_no_branch", countRowsDiag(fresh,
-              "SELECT count(*) FROM dolt_branches WHERE name='feat'")==0);
+        check("gc_deleted_durable_rows", (int)dlQueryInt64(fresh,
+              "SELECT count(*) FROM dolt_at_t('main')", -1)==6);
+        check("gc_deleted_durable_no_branch", (int)dlQueryInt64(fresh,
+              "SELECT count(*) FROM dolt_branches WHERE name='feat'", -1)==0);
         check("gc_deleted_integrity", strcmp(queryScalarText(fresh,
               "PRAGMA integrity_check"), "ok")==0);
         sqlite3_close(fresh);
@@ -1624,7 +1572,5 @@ int main(){
   test_gc_sweeps_vc_source();
   test_deleted_branch_checkout_after_gc();
 
-  printf("\n=== Results: %d passed, %d failed out of %d tests ===\n",
-    nPass, nFail, nPass+nFail);
-  return nFail > 0 ? 1 : 0;
+  return dlTestSummary();
 }
