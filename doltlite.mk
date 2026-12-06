@@ -53,6 +53,7 @@ DOLTLITE_ENABLE_CHUNK_SOURCE ?= 1
 DOLTLITE_VERSION ?= $(shell cat $(TOP)/.dolt_release_version 2>/dev/null || git describe --tags --always 2>/dev/null || echo "dev")
 ifeq ($(DOLTLITE_ENABLE_REMOTES),1)
   DOLTLITE_REMOTE_OBJS = $(DOLTLITE_AUTH_OBJS) doltlite_remote.o \
+                         doltlite_remote_ops.o \
                          doltlite_remote_sql.o doltlite_http_remote.o \
                          doltlite_remotesrv.o doltlite_remotesrv_http.o
 else
