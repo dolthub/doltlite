@@ -76,6 +76,8 @@ require_file "doltlite_rebase_replay.c"         "doltlite rebase replay must sta
 require_file "doltlite_rebase_int.h"            "doltlite rebase private header"
 require_file "doltlite_remote_ops.c"            "doltlite remote ops must stay split"
 require_file "doltlite_remote_int.h"            "doltlite remote private header"
+require_file "doltlite_conflicts_resolve.c"     "dolt_conflicts_resolve must stay split"
+require_file "doltlite_conflicts_int.h"         "dolt_conflicts private header"
 
 # Line-count ceilings for Prolly modules (private headers excluded).
 # Large pre-existing btree modules have explicit grandfather caps; new or
@@ -126,7 +128,6 @@ for f in "$SRCDIR"/doltlite*.c; do
   case "$base" in
     # Legacy >2200 grandfather ceilings
     doltlite_remote_sql.c)                check_line_cap "$f" 3550 "$base" ;;
-    doltlite_conflicts.c)                 check_line_cap "$f" 2900 "$base" ;;
     doltlite_merge_cmd.c)                 check_line_cap "$f" 2350 "doltlite merge cmd" ;;
 
     # Mid-size modules locked near post-dedup size
@@ -158,6 +159,8 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_remotesrv.c)                 check_line_cap "$f" 1400 "$base" ;;
     doltlite_rebase_replay.c)             check_line_cap "$f" 1350 "$base" ;;
     doltlite_rebase_plan.c)               check_line_cap "$f" 1050 "$base" ;;
+    doltlite_conflicts_resolve.c)         check_line_cap "$f" 1500 "$base" ;;
+    doltlite_conflicts.c)                 check_line_cap "$f" 1400 "$base" ;;
     doltlite_checkout.c)                  check_line_cap "$f" 1750 "$base" ;;
     doltlite_patch.c)                     check_line_cap "$f" 1700 "$base" ;;
     doltlite_patch_schema.c)              check_line_cap "$f" 1150 "$base" ;;
