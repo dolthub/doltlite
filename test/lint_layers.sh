@@ -95,6 +95,7 @@ require_file "doltlite_conflicts_int.h"         "dolt_conflicts private header"
 require_file "doltlite_remote_sync_sql.c"       "doltlite remote sync SQL (push/fetch/pull) must stay split"
 require_file "doltlite_creds_sql.c"             "doltlite creds SQL must stay split"
 require_file "doltlite_remote_sql_int.h"        "doltlite remote SQL private header"
+require_file "doltlite_backup.c"                "online backup API must stay split from pager_shim.c"
 
 # Line-count ceilings for Prolly modules (private headers excluded).
 # All Prolly B-tree modules must stay at or below 1800 lines (tighter per-file
@@ -192,6 +193,7 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_patch_schema.c)              check_line_cap "$f" 1150 "$base" ;;
     doltlite_creds_sql.c)                 check_line_cap "$f" 600  "$base" ;;
     doltlite_branches.c)                  check_line_cap "$f" 600  "$base" ;;
+    doltlite_backup.c)                    check_line_cap "$f" 900  "$base" ;;
     doltlite_remote.c)                    check_line_cap "$f" 1550 "$base" ;;
     doltlite_remote_ops.c)                check_line_cap "$f" 2000 "$base" ;;
 
@@ -200,9 +202,10 @@ for f in "$SRCDIR"/doltlite*.c; do
   esac
 done
 
-# Line-count ceilings for slimmed shared DoltLite headers.
+# Line-count ceilings for slimmed shared DoltLite headers and pager_shim.c.
 [ -f "$SRCDIR/doltlite_internal.h" ] && check_line_cap "$SRCDIR/doltlite_internal.h" 1400 "doltlite_internal.h"
 [ -f "$SRCDIR/doltlite_vtab_util.h" ] && check_line_cap "$SRCDIR/doltlite_vtab_util.h" 250 "doltlite_vtab_util.h"
+[ -f "$SRCDIR/pager_shim.c" ] && check_line_cap "$SRCDIR/pager_shim.c" 1050 "pager_shim.c"
 
 for f in "$SRCDIR"/prolly_*.c; do
   while IFS= read -r line; do

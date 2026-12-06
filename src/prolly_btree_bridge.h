@@ -20,6 +20,14 @@ struct BtShared *doltliteGetBtShared(sqlite3 *db);
 int doltliteIsStockSqliteDb(sqlite3 *db);
 struct ProllyCache *doltliteGetCache(sqlite3 *db);
 
+/* Online backup hooks (prolly_btree.c, prolly_btree_session.c) */
+void doltliteBtreeBackupStart(Btree *p);
+void doltliteBtreeBackupFinish(Btree *p);
+void doltliteInvalidateBtreeWorkingState(Btree *p);
+int doltliteBtreePrepareBackupBranch(Btree *p, ChunkStore *cs,
+                                     char **pzPrepared, ProllyHash *pTip);
+void doltliteBtreeInstallBackupBranch(Btree *p, char *zPrepared);
+
 /* Command transaction & sibling coordination (prolly_btree_txn_coord.c,
 ** prolly_btree_savepoint.c) */
 int doltliteBtreeBeginCommandTxn(Btree*, int bWait);
@@ -283,7 +291,7 @@ int doltliteSetAuthorName(sqlite3 *db, const char *zName);
 const char *doltliteGetAuthorEmail(sqlite3 *db);
 int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail);
 
-/* DoltLite callbacks invoked from prolly_btree*.c */
+/* DoltLite callbacks invoked from prolly_btree*.c and pager_shim.c */
 void doltliteVcCommandInstalled(sqlite3*);
 void doltliteTestPause(const char *zEnv);
 int doltliteSeedStoreIfNeeded(sqlite3*, ChunkStore*, const char*,
@@ -292,5 +300,6 @@ char *doltliteCanonicalizeSchemaSql(const char *zSql, const char *zName);
 int doltliteLoadLiveSchemaSql(sqlite3 *db, const char *zType, const char *zDb,
                               const char *zName, const char *zTblName,
                               char **pzSql);
+int doltliteGcCompactStore(sqlite3 *db, ChunkStore *cs);
 
 #endif /* PROLLY_BTREE_BRIDGE_H */
