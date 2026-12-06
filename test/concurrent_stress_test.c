@@ -1,12 +1,9 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_retry.h"
 
 #define N_WORKERS 4
 #define N_KEYS_PER_WORKER 32
@@ -19,87 +16,9 @@ struct KeyState {
   int val;
 };
 
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static void cleanup_db(const char *path){
-  char wal[256];
-  char shm[256];
-  remove(path);
-  snprintf(wal, sizeof(wal), "%s-wal", path);
-  remove(wal);
-  snprintf(shm, sizeof(shm), "%s-shm", path);
-  remove(shm);
-}
-
 static unsigned nextRand(unsigned *pSeed){
   *pSeed = (*pSeed * 1103515245u) + 12345u;
   return *pSeed;
-}
-
-static int isRetryableRc(int rc){
-  return rc==SQLITE_BUSY || rc==SQLITE_LOCKED || rc==SQLITE_SCHEMA;
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "SQL error rc=%d: %s\n  SQL: %s\n",
-            rc, err ? err : sqlite3_errmsg(db), sql);
-  }
-  sqlite3_free(err);
-  return rc;
-}
-
-static int execSqlWithRetry(sqlite3 *db, const char *sql){
-  int attempt;
-  for( attempt=0; attempt<200; attempt++ ){
-    char *err = 0;
-    int rc = sqlite3_exec(db, sql, 0, 0, &err);
-    if( rc==SQLITE_OK ){
-      sqlite3_free(err);
-      return SQLITE_OK;
-    }
-    sqlite3_free(err);
-    if( !isRetryableRc(rc) ) return rc;
-    sqlite3_sleep(5);
-  }
-  return SQLITE_BUSY;
-}
-
-static int queryInt64WithRetry(sqlite3 *db, const char *sql, sqlite3_int64 *pOut){
-  int attempt;
-  for( attempt=0; attempt<200; attempt++ ){
-    sqlite3_stmt *stmt = 0;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
-    if( rc!=SQLITE_OK ){
-      if( isRetryableRc(rc) ){
-        sqlite3_sleep(5);
-        continue;
-      }
-      return rc;
-    }
-    rc = sqlite3_step(stmt);
-    if( rc==SQLITE_ROW ){
-      *pOut = sqlite3_column_int64(stmt, 0);
-      sqlite3_finalize(stmt);
-      return SQLITE_OK;
-    }
-    sqlite3_finalize(stmt);
-    if( !isRetryableRc(rc) ) return rc;
-    sqlite3_sleep(5);
-  }
-  return SQLITE_BUSY;
 }
 
 static int envInt(const char *zName, int defaultValue){
@@ -152,21 +71,21 @@ static int setupDb(const char *path){
   sqlite3 *db = 0;
   int rc;
 
-  cleanup_db(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_busy_timeout(db, 5000);
-  rc = execSql(db,
+  rc = dlExecSql(db,
     "CREATE TABLE kv("
     "id INTEGER PRIMARY KEY,"
     "val INTEGER NOT NULL,"
     "worker INTEGER NOT NULL,"
     "op INTEGER NOT NULL)");
   if( rc==SQLITE_OK ){
-    rc = execSql(db, "CREATE INDEX kv_worker_idx ON kv(worker, op)");
+    rc = dlExecSql(db, "CREATE INDEX kv_worker_idx ON kv(worker, op)");
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(db, "SELECT dolt_commit('-A','-m','stress init')");
+    rc = dlExecSql(db, "SELECT dolt_commit('-A','-m','stress init')");
   }
   sqlite3_close(db);
   return rc;
@@ -188,21 +107,21 @@ static int runWriter(const char *path, int worker, unsigned baseSeed){
     buildOpSql(sql, sizeof(sql), worker, op, rnd);
 
     if( op%11==0 ){
-      rc = execSqlWithRetry(db, "BEGIN IMMEDIATE");
+      rc = dlExecSqlRetry(db, "BEGIN IMMEDIATE", 200, 5);
       if( rc!=SQLITE_OK ) goto writer_error;
       usleep(1000 + (worker * 400));
-      rc = execSqlWithRetry(db, sql);
+      rc = dlExecSqlRetry(db, sql, 200, 5);
       if( rc!=SQLITE_OK ) goto writer_rollback;
-      rc = execSqlWithRetry(db, "COMMIT");
+      rc = dlExecSqlRetry(db, "COMMIT", 200, 5);
       if( rc!=SQLITE_OK ) goto writer_rollback;
     }else{
-      rc = execSqlWithRetry(db, sql);
+      rc = dlExecSqlRetry(db, sql, 200, 5);
       if( rc!=SQLITE_OK ) goto writer_error;
     }
 
     if( op%37==0 ){
       sqlite3_int64 count = 0;
-      rc = queryInt64WithRetry(db, "SELECT count(*) FROM kv", &count);
+      rc = dlQueryInt64Retry(db, "SELECT count(*) FROM kv", &count, 200, 5);
       if( rc!=SQLITE_OK || count<0 ) goto writer_error;
     }
   }
@@ -211,7 +130,7 @@ static int runWriter(const char *path, int worker, unsigned baseSeed){
   return 0;
 
 writer_rollback:
-  execSqlWithRetry(db, "ROLLBACK");
+  dlExecSqlRetry(db, "ROLLBACK", 200, 5);
 writer_error:
   fprintf(stderr, "writer %d failed at op %d rc=%d: %s\n",
           worker, op, rc, sqlite3_errmsg(db));
@@ -229,9 +148,9 @@ static int runReader(const char *path){
   for( i=0; i<350; i++ ){
     sqlite3_int64 count = 0;
     sqlite3_int64 sum = 0;
-    rc = queryInt64WithRetry(db, "SELECT count(*) FROM kv", &count);
+    rc = dlQueryInt64Retry(db, "SELECT count(*) FROM kv", &count, 200, 5);
     if( rc!=SQLITE_OK || count<0 ) goto reader_error;
-    rc = queryInt64WithRetry(db, "SELECT coalesce(sum(val),0) FROM kv", &sum);
+    rc = dlQueryInt64Retry(db, "SELECT coalesce(sum(val),0) FROM kv", &sum, 200, 5);
     if( rc!=SQLITE_OK || sum<0 ) goto reader_error;
 
     if( i%75==0 ){
@@ -326,19 +245,19 @@ static int runStressIteration(int iter, unsigned baseSeed){
   check("open_final", rc==SQLITE_OK);
   sqlite3_busy_timeout(db, 5000);
   check("final_count_query",
-        queryInt64WithRetry(db, "SELECT count(*) FROM kv", &actualCount)==SQLITE_OK);
+        dlQueryInt64Retry(db, "SELECT count(*) FROM kv", &actualCount, 200, 5)==SQLITE_OK);
   check("final_sum_query",
-        queryInt64WithRetry(db, "SELECT coalesce(sum(val),0) FROM kv", &actualSum)==SQLITE_OK);
+        dlQueryInt64Retry(db, "SELECT coalesce(sum(val),0) FROM kv", &actualSum, 200, 5)==SQLITE_OK);
   check("final_count_matches", actualCount==expectedCount);
   check("final_sum_matches", actualSum==expectedSum);
 
-  rc = execSql(db, "SELECT dolt_commit('-A','-m','stress final')");
+  rc = dlExecSql(db, "SELECT dolt_commit('-A','-m','stress final')");
   check("final_commit", rc==SQLITE_OK);
   check("dolt_log_readable",
-        queryInt64WithRetry(db, "SELECT count(*) FROM dolt_log", &actualCount)==SQLITE_OK
+        dlQueryInt64Retry(db, "SELECT count(*) FROM dolt_log", &actualCount, 200, 5)==SQLITE_OK
         && actualCount>=2);
   sqlite3_close(db);
-  cleanup_db(path);
+  dlTestRemoveDb(path);
   return nFail>0 ? 1 : 0;
 }
 
@@ -360,8 +279,6 @@ int main(void){
     iter++;
   } while( iter<maxRuns && (seconds==0 || time(0)<deadline) );
 
-  printf("\nResults: %d passed, %d failed out of %d tests\n",
-         nPass, nFail, nPass+nFail);
   printf("Completed stress iterations: %d\n", iter);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

@@ -1,6 +1,3 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/types.h>
@@ -9,77 +6,14 @@
 #include <dirent.h>
 #include "sqlite3.h"
 #include "chunk_store.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static char g_buf[8192];
-static const char *queryScalarText(sqlite3 *db, const char *sql){
-  sqlite3_stmt *stmt = 0;
-  int rc;
-  g_buf[0] = 0;
-  rc = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
-  if( rc!=SQLITE_OK ){
-    snprintf(g_buf, sizeof(g_buf), "ERROR: %s", sqlite3_errmsg(db));
-    return g_buf;
-  }
-  rc = sqlite3_step(stmt);
-  if( rc==SQLITE_ROW ){
-    const char *val = (const char*)sqlite3_column_text(stmt, 0);
-    if( val ) snprintf(g_buf, sizeof(g_buf), "%s", val);
-  }else if( rc==SQLITE_ERROR ){
-    snprintf(g_buf, sizeof(g_buf), "ERROR: %s", sqlite3_errmsg(db));
-  }
-  sqlite3_finalize(stmt);
-  return g_buf;
-}
-
-static int queryScalarInt(sqlite3 *db, const char *sql, int dflt){
-  sqlite3_stmt *stmt;
-  int val = dflt;
-  if( sqlite3_prepare_v2(db, sql, -1, &stmt, 0)==SQLITE_OK ){
-    if( sqlite3_step(stmt)==SQLITE_ROW ){
-      val = sqlite3_column_int(stmt, 0);
-    }
-  }
-  sqlite3_finalize(stmt);
-  return val;
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( rc!=SQLITE_OK && err ){
-    sqlite3_free(err);
-  }
-  return rc;
-}
-
-static void removeDbFiles(const char *path){
-  char tmp[512];
-  remove(path);
-  snprintf(tmp, sizeof(tmp), "%s-wal", path);
-  remove(tmp);
-  snprintf(tmp, sizeof(tmp), "%s-journal", path);
-  remove(tmp);
-}
+#include "lib/c_test_sql.h"
 
 static int g_test_seq = 0;
 static char g_dbpath[512];
 static const char *fresh_db(void){
   snprintf(g_dbpath, sizeof(g_dbpath),
            DOLTLITE_TEST_TMPDIR "/crash_test_%d_%d.db", (int)getpid(), g_test_seq++);
-  removeDbFiles(g_dbpath);
+  dlTestRemoveDb(g_dbpath);
   return g_dbpath;
 }
 
@@ -129,28 +63,28 @@ static int verify_consistency(const char *dbpath, const char *label){
   }
 
   {
-    int nLog = queryScalarInt(db, "SELECT count(*) FROM dolt_log", -1);
+    int nLog = (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_log", -1);
     snprintf(desc, sizeof(desc), "%s: dolt_log has entries", label);
     check(desc, nLog>=0);
     if( nLog<0 ) ok = 0;
   }
 
   {
-    const char *integ = queryScalarText(db, "PRAGMA integrity_check");
+    const char *integ = dlQueryScalarText(db, "PRAGMA integrity_check");
     snprintf(desc, sizeof(desc), "%s: integrity_check is ok", label);
     check(desc, integ && strcmp(integ, "ok")==0);
     if( !integ || strcmp(integ, "ok")!=0 ) ok = 0;
   }
 
   {
-    int nConflicts = queryScalarInt(db, "SELECT count(*) FROM dolt_conflicts", -1);
+    int nConflicts = (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_conflicts", -1);
     snprintf(desc, sizeof(desc), "%s: no persisted conflicts", label);
     check(desc, nConflicts==0);
     if( nConflicts!=0 ) ok = 0;
   }
 
   {
-    const char *zHead = queryScalarText(db, "SELECT dolt_hashof('HEAD')");
+    const char *zHead = dlQueryScalarText(db, "SELECT dolt_hashof('HEAD')");
     int nHead = zHead ? (int)strlen(zHead) : 0;
     snprintf(desc, sizeof(desc), "%s: HEAD hash resolves", label);
     check(desc, nHead==40);
@@ -175,32 +109,14 @@ static void verify_row_count(const char *dbpath, const char *label,
     return;
   }
   snprintf(sql, sizeof(sql), "SELECT count(*) FROM %s", table);
-  cnt = queryScalarInt(db, sql, -1);
+  cnt = (int)dlQueryInt64(db, sql, -1);
   snprintf(desc, sizeof(desc), "%s: %s has %d rows", label, table, expected);
   check(desc, cnt==expected);
   sqlite3_close(db);
 }
 
-static int verify_commit_count(const char *dbpath, const char *label,
-                                int expected){
-  sqlite3 *db = 0;
-  char desc[256];
-  int rc, cnt;
-
-  rc = sqlite3_open(dbpath, &db);
-  if( rc!=SQLITE_OK ){
-    sqlite3_close(db);
-    return -1;
-  }
-  cnt = queryScalarInt(db, "SELECT count(*) FROM dolt_log", -1);
-  snprintf(desc, sizeof(desc), "%s: dolt_log has %d commits", label, expected);
-  check(desc, cnt==expected);
-  sqlite3_close(db);
-  return cnt;
-}
-
 static int exec_user_commit_count(sqlite3 *db){
-  int nLog = queryScalarInt(db, "SELECT count(*) FROM dolt_log", -1);
+  int nLog = (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_log", -1);
   if( nLog<0 ) return nLog;
   return nLog>0 ? nLog-1 : 0;
 }
@@ -234,11 +150,11 @@ static void test_01_clean_commit(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'one')");
-    execSql(db, "INSERT INTO t VALUES(2, 'two')");
-    execSql(db, "INSERT INTO t VALUES(3, 'three')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'one')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'two')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'three')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -250,7 +166,7 @@ static void test_01_clean_commit(void){
   verify_consistency(dbpath, "test_01");
   verify_row_count(dbpath, "test_01", "t", 3);
   verify_user_commit_count(dbpath, "test_01", 1);
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_02_kill_after_commit(void){
@@ -263,10 +179,10 @@ static void test_02_kill_after_commit(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'alpha')");
-    execSql(db, "INSERT INTO t VALUES(2, 'beta')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'committed')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'alpha')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'beta')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'committed')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -281,7 +197,7 @@ static void test_02_kill_after_commit(void){
   verify_consistency(dbpath, "test_02");
   verify_row_count(dbpath, "test_02", "t", 2);
   verify_user_commit_count(dbpath, "test_02", 1);
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_03_kill_during_commit(void){
@@ -294,17 +210,17 @@ static void test_03_kill_during_commit(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
     {
       int i;
       char sql[128];
       for( i=0; i<100; i++ ){
         snprintf(sql, sizeof(sql),
                  "INSERT INTO t VALUES(%d, 'row-%d')", i, i);
-        execSql(db, sql);
+        dlExecSqlQuiet(db, sql);
       }
     }
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'big commit')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'big commit')");
     sqlite3_sleep(60000);
     _exit(0);
   }
@@ -324,13 +240,13 @@ static void test_03_kill_during_commit(void){
       check("test_03: commit atomic (0 or 1)",
             nLog==0 || nLog==1);
       if( nLog==1 ){
-        int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         check("test_03: if committed, all 100 rows present", cnt==100);
       }
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_04_two_commits_kill_after_second(void){
@@ -343,11 +259,11 @@ static void test_04_two_commits_kill_after_second(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'first')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'commit-1')");
-    execSql(db, "INSERT INTO t VALUES(2, 'second')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'commit-2')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'first')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'commit-1')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'second')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'commit-2')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -367,15 +283,15 @@ static void test_04_two_commits_kill_after_second(void){
     nLog = exec_user_commit_count(db);
     check("test_04: at least commit-1 present", nLog>=1);
     if( nLog>=2 ){
-      int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+      int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
       check("test_04: both commits => 2 rows", cnt==2);
     }else if( nLog==1 ){
-      int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+      int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
       check("test_04: only first commit => 1 row", cnt==1);
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_05_kill_during_second_commit(void){
@@ -388,9 +304,9 @@ static void test_05_kill_during_second_commit(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'stable')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'stable-commit')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'stable')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'stable-commit')");
 
     {
       int i;
@@ -398,10 +314,10 @@ static void test_05_kill_during_second_commit(void){
       for( i=100; i<200; i++ ){
         snprintf(sql, sizeof(sql),
                  "INSERT INTO t VALUES(%d, 'bulk-%d')", i, i);
-        execSql(db, sql);
+        dlExecSqlQuiet(db, sql);
       }
     }
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'bulk-commit')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'bulk-commit')");
     sqlite3_sleep(60000);
     _exit(0);
   }
@@ -420,13 +336,13 @@ static void test_05_kill_during_second_commit(void){
       int nLog = exec_user_commit_count(db);
       int hasStable;
       check("test_05: at least stable-commit present", nLog>=1);
-      hasStable = queryScalarInt(db,
+      hasStable = (int)dlQueryInt64(db,
         "SELECT count(*) FROM t WHERE val='stable'", -1);
       check("test_05: stable row survives crash", hasStable==1);
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_06_reopen_then_crash(void){
@@ -439,9 +355,9 @@ static void test_06_reopen_then_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'persisted')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'first')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'persisted')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'first')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -451,8 +367,8 @@ static void test_06_reopen_then_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "INSERT INTO t VALUES(2, 'new')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'second')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'new')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'second')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -466,12 +382,12 @@ static void test_06_reopen_then_crash(void){
     sqlite3 *db = 0;
     int hasFirst;
     sqlite3_open(dbpath, &db);
-    hasFirst = queryScalarInt(db,
+    hasFirst = (int)dlQueryInt64(db,
       "SELECT count(*) FROM t WHERE val='persisted'", -1);
     check("test_06: first commit data survives", hasFirst==1);
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 
@@ -491,13 +407,13 @@ static void test_07_five_commits_random_kill(void){
     int i;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
     for( i=1; i<=5; i++ ){
       snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'v%d')", i, i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A', '-m', 'commit-%d')", i);
-      queryScalarText(db, sql);
+      dlQueryScalarText(db, sql);
     }
     sqlite3_sleep(60000);
     _exit(0);
@@ -515,8 +431,8 @@ static void test_07_five_commits_random_kill(void){
       check("test_07: commit count in [0..5]", nLog>=0 && nLog<=5);
 
       if( nLog>0 ){
-        int nRows = queryScalarInt(db, "SELECT count(*) FROM t", -1);
-        int nHeadRows = queryScalarInt(db,
+        int nRows = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
+        int nHeadRows = (int)dlQueryInt64(db,
           "SELECT count(*) FROM dolt_at_t('HEAD')", -1);
         check("test_07: committed row count matches commit count",
               nHeadRows==nLog);
@@ -526,7 +442,7 @@ static void test_07_five_commits_random_kill(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_08_branch_crash(void){
@@ -539,18 +455,18 @@ static void test_08_branch_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'main-1')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'main-1')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
 
-    queryScalarText(db, "SELECT dolt_branch('feature')");
-    queryScalarText(db, "SELECT dolt_checkout('feature')");
-    execSql(db, "INSERT INTO t VALUES(2, 'feature-1')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'feature commit')");
+    dlQueryScalarText(db, "SELECT dolt_branch('feature')");
+    dlQueryScalarText(db, "SELECT dolt_checkout('feature')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'feature-1')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'feature commit')");
 
-    queryScalarText(db, "SELECT dolt_checkout('main')");
-    execSql(db, "INSERT INTO t VALUES(3, 'main-2')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'main commit 2')");
+    dlQueryScalarText(db, "SELECT dolt_checkout('main')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'main-2')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'main commit 2')");
 
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
@@ -585,7 +501,7 @@ static void test_08_branch_crash(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_09_branch_at_commit(void){
@@ -598,14 +514,14 @@ static void test_09_branch_at_commit(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'one')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'first')");
-    execSql(db, "INSERT INTO t VALUES(2, 'two')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'second')");
-    queryScalarText(db, "SELECT dolt_branch('snap')");
-    execSql(db, "INSERT INTO t VALUES(3, 'three')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'third')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'one')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'first')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'two')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'second')");
+    dlQueryScalarText(db, "SELECT dolt_branch('snap')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'three')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'third')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -615,7 +531,7 @@ static void test_09_branch_at_commit(void){
   { int status; waitpid(pid, &status, 0); }
 
   verify_consistency(dbpath, "test_09");
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_10_very_early_kill(void){
@@ -630,13 +546,13 @@ static void test_10_very_early_kill(void){
     int i;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
     for( i=1; i<=5; i++ ){
       snprintf(sql, sizeof(sql), "INSERT INTO t VALUES(%d, 'v%d')", i, i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A', '-m', 'commit-%d')", i);
-      queryScalarText(db, sql);
+      dlQueryScalarText(db, sql);
     }
     sqlite3_sleep(60000);
     _exit(0);
@@ -652,7 +568,7 @@ static void test_10_very_early_kill(void){
       int nLog = exec_user_commit_count(db);
       check("test_10: commit count non-negative", nLog>=0);
       if( nLog>0 ){
-        int nRows = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int nRows = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         check("test_10: row count matches commits or next insert",
               nRows==nLog || nRows==nLog+1);
       }
@@ -661,7 +577,7 @@ static void test_10_very_early_kill(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_11_increasing_data_kill(void){
@@ -677,17 +593,17 @@ static void test_11_increasing_data_kill(void){
     int row_id = 1;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
 
     for( i=1; i<=5; i++ ){
       for( j=0; j<i*10; j++ ){
         snprintf(sql, sizeof(sql),
                  "INSERT INTO t VALUES(%d, 'batch%d-row%d')", row_id++, i, j);
-        execSql(db, sql);
+        dlExecSqlQuiet(db, sql);
       }
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A', '-m', 'batch-%d')", i);
-      queryScalarText(db, sql);
+      dlQueryScalarText(db, sql);
     }
     sqlite3_sleep(60000);
     _exit(0);
@@ -704,7 +620,7 @@ static void test_11_increasing_data_kill(void){
       int nLog = exec_user_commit_count(db);
       check("test_11: commit count in [0..5]", nLog>=0 && nLog<=5);
       {
-        int nRows = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int nRows = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         int expected = nLog * (nLog + 1) * 5;
         int upper = expected;
         if( nLog<5 ){
@@ -718,7 +634,7 @@ static void test_11_increasing_data_kill(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 
@@ -732,13 +648,13 @@ static void test_12_gc_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'a')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c1')");
-    execSql(db, "INSERT INTO t VALUES(2, 'b')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c2')");
-    execSql(db, "DELETE FROM t WHERE id=1");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c3')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'a')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c1')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'b')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c2')");
+    dlExecSqlQuiet(db, "DELETE FROM t WHERE id=1");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c3')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -748,7 +664,7 @@ static void test_12_gc_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    queryScalarText(db, "SELECT dolt_gc()");
+    dlQueryScalarText(db, "SELECT dolt_gc()");
     sqlite3_sleep(60000);
     _exit(0);
   }
@@ -761,7 +677,7 @@ static void test_12_gc_crash(void){
     int rc = sqlite3_open(dbpath, &db);
     check("test_12: db opens after GC crash", rc==SQLITE_OK);
     if( rc==SQLITE_OK ){
-      int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+      int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
       int nLog;
       check("test_12: table queryable after GC crash", cnt>=0);
       nLog = exec_user_commit_count(db);
@@ -769,7 +685,7 @@ static void test_12_gc_crash(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_13_gc_then_crash(void){
@@ -782,14 +698,14 @@ static void test_13_gc_then_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'a')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c1')");
-    execSql(db, "INSERT INTO t VALUES(2, 'b')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c2')");
-    queryScalarText(db, "SELECT dolt_gc()");
-    execSql(db, "INSERT INTO t VALUES(3, 'c')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'post-gc')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'a')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c1')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'b')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'c2')");
+    dlQueryScalarText(db, "SELECT dolt_gc()");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'c')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'post-gc')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -808,7 +724,7 @@ static void test_13_gc_then_crash(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_14_gc_with_branches_crash(void){
@@ -821,16 +737,16 @@ static void test_14_gc_with_branches_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'main')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'init')");
-    queryScalarText(db, "SELECT dolt_branch('dev')");
-    queryScalarText(db, "SELECT dolt_checkout('dev')");
-    execSql(db, "INSERT INTO t VALUES(2, 'dev-data')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'dev commit')");
-    queryScalarText(db, "SELECT dolt_checkout('main')");
-    execSql(db, "INSERT INTO t VALUES(3, 'main-extra')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'main extra')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'main')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'init')");
+    dlQueryScalarText(db, "SELECT dolt_branch('dev')");
+    dlQueryScalarText(db, "SELECT dolt_checkout('dev')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'dev-data')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'dev commit')");
+    dlQueryScalarText(db, "SELECT dolt_checkout('main')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'main-extra')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'main extra')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -840,7 +756,7 @@ static void test_14_gc_with_branches_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    queryScalarText(db, "SELECT dolt_gc()");
+    dlQueryScalarText(db, "SELECT dolt_gc()");
     sqlite3_sleep(60000);
     _exit(0);
   }
@@ -853,12 +769,12 @@ static void test_14_gc_with_branches_crash(void){
     sqlite3 *db = 0;
     int nBranch;
     sqlite3_open(dbpath, &db);
-    nBranch = queryScalarInt(db,
+    nBranch = (int)dlQueryInt64(db,
       "SELECT count(*) FROM dolt_branches", -1);
     check("test_14: both branches survive GC crash", nBranch==2);
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 
@@ -874,13 +790,13 @@ static void test_15_large_insert_crash(void){
     int i;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT, data TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT, data TEXT)");
     for( i=0; i<1000; i++ ){
       snprintf(sql, sizeof(sql),
         "INSERT INTO t VALUES(%d, 'row-%d', '%0128d')", i, i, i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
     }
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'thousand rows')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'thousand rows')");
     sqlite3_sleep(60000);
     _exit(0);
   }
@@ -896,13 +812,13 @@ static void test_15_large_insert_crash(void){
       int nLog = exec_user_commit_count(db);
       check("test_15: commit atomic (0 or 1)", nLog==0 || nLog==1);
       if( nLog==1 ){
-        int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         check("test_15: all 1000 rows if committed", cnt==1000);
       }
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_16_large_insert_complete_then_kill(void){
@@ -920,13 +836,13 @@ static void test_16_large_insert_complete_then_kill(void){
     int i;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
     for( i=0; i<1000; i++ ){
       snprintf(sql, sizeof(sql),
         "INSERT INTO t VALUES(%d, 'row-%d')", i, i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
     }
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'thousand rows')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'thousand rows')");
     {
       FILE *f = fopen(donepath, "w");
       if( f ){
@@ -956,7 +872,7 @@ static void test_16_large_insert_complete_then_kill(void){
   verify_row_count(dbpath, "test_16", "t", 1000);
   verify_user_commit_count(dbpath, "test_16", 1);
   unlink(donepath);
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_17_multiple_large_commits(void){
@@ -971,18 +887,18 @@ static void test_17_multiple_large_commits(void){
     int i, batch;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, batch INT, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, batch INT, val TEXT)");
 
     for( batch=1; batch<=3; batch++ ){
       for( i=0; i<200; i++ ){
         int id = (batch-1)*200 + i;
         snprintf(sql, sizeof(sql),
           "INSERT INTO t VALUES(%d, %d, 'b%d-r%d')", id, batch, batch, i);
-        execSql(db, sql);
+        dlExecSqlQuiet(db, sql);
       }
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A', '-m', 'batch-%d')", batch);
-      queryScalarText(db, sql);
+      dlQueryScalarText(db, sql);
     }
     sqlite3_sleep(60000);
     _exit(0);
@@ -999,7 +915,7 @@ static void test_17_multiple_large_commits(void){
       int nLog = exec_user_commit_count(db);
       check("test_17: commit count in [0..3]", nLog>=0 && nLog<=3);
       {
-        int nRows = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int nRows = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         int expected = nLog * 200;
         int upper = expected;
         if( nLog<3 ){
@@ -1011,7 +927,7 @@ static void test_17_multiple_large_commits(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 
@@ -1025,12 +941,12 @@ static void test_18_schema_change_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'a')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'create')");
-    execSql(db, "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'x'");
-    execSql(db, "INSERT INTO t VALUES(2, 'b', 'y')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'alter')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'a')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'create')");
+    dlExecSqlQuiet(db, "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'x'");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'b', 'y')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'alter')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1047,17 +963,17 @@ static void test_18_schema_change_crash(void){
       int nLog = exec_user_commit_count(db);
       check("test_18: at least 1 commit", nLog>=1);
       if( nLog==2 ){
-        const char *v = queryScalarText(db, "SELECT extra FROM t WHERE id=2");
+        const char *v = dlQueryScalarText(db, "SELECT extra FROM t WHERE id=2");
         check("test_18: alter committed with data", strcmp(v, "y")==0);
       }
       if( nLog==1 ){
-        int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         check("test_18: first commit has 1 row", cnt==1);
       }
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_19_delete_all_crash(void){
@@ -1070,11 +986,11 @@ static void test_19_delete_all_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'a')");
-    execSql(db, "INSERT INTO t VALUES(2, 'b')");
-    execSql(db, "INSERT INTO t VALUES(3, 'c')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'a')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'b')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'c')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -1084,8 +1000,8 @@ static void test_19_delete_all_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "DELETE FROM t");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'delete all')");
+    dlExecSqlQuiet(db, "DELETE FROM t");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'delete all')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1100,13 +1016,13 @@ static void test_19_delete_all_crash(void){
     check("test_19: db opens", rc==SQLITE_OK);
     if( rc==SQLITE_OK ){
       int nLog = exec_user_commit_count(db);
-      int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+      int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
       check("test_19: consistent state",
             (nLog==2 && cnt==0) || (nLog==1 && cnt==3));
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_20_update_crash(void){
@@ -1119,13 +1035,13 @@ static void test_20_update_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'old')");
-    execSql(db, "INSERT INTO t VALUES(2, 'old')");
-    execSql(db, "INSERT INTO t VALUES(3, 'old')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
-    execSql(db, "UPDATE t SET val='new'");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'update all')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'old')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'old')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'old')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'initial')");
+    dlExecSqlQuiet(db, "UPDATE t SET val='new'");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'update all')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1139,16 +1055,16 @@ static void test_20_update_crash(void){
     int rc = sqlite3_open(dbpath, &db);
     check("test_20: db opens", rc==SQLITE_OK);
     if( rc==SQLITE_OK ){
-      int nOld = queryScalarInt(db,
+      int nOld = (int)dlQueryInt64(db,
         "SELECT count(*) FROM t WHERE val='old'", -1);
-      int nNew = queryScalarInt(db,
+      int nNew = (int)dlQueryInt64(db,
         "SELECT count(*) FROM t WHERE val='new'", -1);
       check("test_20: atomic update (all old or all new)",
             (nOld==3 && nNew==0) || (nOld==0 && nNew==3));
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_21_drop_table_crash(void){
@@ -1161,13 +1077,13 @@ static void test_21_drop_table_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "CREATE TABLE t2(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'keep')");
-    execSql(db, "INSERT INTO t2 VALUES(1, 'drop-me')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'two tables')");
-    execSql(db, "DROP TABLE t2");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'dropped t2')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t2(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'keep')");
+    dlExecSqlQuiet(db, "INSERT INTO t2 VALUES(1, 'drop-me')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'two tables')");
+    dlExecSqlQuiet(db, "DROP TABLE t2");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'dropped t2')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1181,16 +1097,16 @@ static void test_21_drop_table_crash(void){
     int rc = sqlite3_open(dbpath, &db);
     check("test_21: db opens", rc==SQLITE_OK);
     if( rc==SQLITE_OK ){
-      int cnt_t = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+      int cnt_t = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
       int cnt_t2;
       check("test_21: table t exists", cnt_t==1);
-      cnt_t2 = queryScalarInt(db, "SELECT count(*) FROM t2", -2);
+      cnt_t2 = (int)dlQueryInt64(db, "SELECT count(*) FROM t2", -2);
       check("test_21: t2 state consistent",
             cnt_t2==1 || cnt_t2==-2);
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_22_multi_table_commit_crash(void){
@@ -1209,12 +1125,12 @@ static void test_22_multi_table_commit_crash(void){
     for( i=1; i<=10; i++ ){
       snprintf(sql, sizeof(sql),
         "CREATE TABLE t%d(id INTEGER PRIMARY KEY, val TEXT)", i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
       snprintf(sql, sizeof(sql),
         "INSERT INTO t%d VALUES(1, 'data-%d')", i, i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
     }
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', '10 tables')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', '10 tables')");
     sqlite3_sleep(60000);
     _exit(0);
   }
@@ -1236,7 +1152,7 @@ static void test_22_multi_table_commit_crash(void){
           int cnt;
           snprintf(sql, sizeof(sql),
                    "SELECT count(*) FROM t%d", i);
-          cnt = queryScalarInt(db, sql, -1);
+          cnt = (int)dlQueryInt64(db, sql, -1);
           if( cnt!=1 ) allOk = 0;
         }
         check("test_22: all 10 tables present if committed", allOk);
@@ -1246,7 +1162,7 @@ static void test_22_multi_table_commit_crash(void){
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_23_merge_crash(void){
@@ -1259,14 +1175,14 @@ static void test_23_merge_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'shared')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'init')");
-    queryScalarText(db, "SELECT dolt_branch('feature')");
-    queryScalarText(db, "SELECT dolt_checkout('feature')");
-    execSql(db, "INSERT INTO t VALUES(2, 'feature')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'feature data')");
-    queryScalarText(db, "SELECT dolt_checkout('main')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'shared')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'init')");
+    dlQueryScalarText(db, "SELECT dolt_branch('feature')");
+    dlQueryScalarText(db, "SELECT dolt_checkout('feature')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'feature')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'feature data')");
+    dlQueryScalarText(db, "SELECT dolt_checkout('main')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -1276,7 +1192,7 @@ static void test_23_merge_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    queryScalarText(db, "SELECT dolt_merge('feature')");
+    dlQueryScalarText(db, "SELECT dolt_merge('feature')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1290,12 +1206,12 @@ static void test_23_merge_crash(void){
     sqlite3 *db = 0;
     int cnt;
     sqlite3_open(dbpath, &db);
-    cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+    cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
     check("test_23: row count is 1 or 2",
           cnt==1 || cnt==2);
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_24_repeated_crash_cycles(void){
@@ -1309,9 +1225,9 @@ static void test_24_repeated_crash_cycles(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(0, 'seed')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'seed')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(0, 'seed')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'seed')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -1325,10 +1241,10 @@ static void test_24_repeated_crash_cycles(void){
       sqlite3_open(dbpath, &db);
       snprintf(sql, sizeof(sql),
                "INSERT INTO t VALUES(%d, 'cycle-%d')", cycle, cycle);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A', '-m', 'cycle-%d')", cycle);
-      queryScalarText(db, sql);
+      dlQueryScalarText(db, sql);
       sqlite3_sleep(500);
       sqlite3_sleep(60000);
       _exit(0);
@@ -1357,12 +1273,12 @@ static void test_24_repeated_crash_cycles(void){
     sqlite3 *db = 0;
     int hasSeed;
     sqlite3_open(dbpath, &db);
-    hasSeed = queryScalarInt(db,
+    hasSeed = (int)dlQueryInt64(db,
       "SELECT count(*) FROM t WHERE val='seed'", -1);
     check("test_24: seed row always present", hasSeed==1);
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_25_tag_crash(void){
@@ -1375,10 +1291,10 @@ static void test_25_tag_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'tagged')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'for tag')");
-    queryScalarText(db, "SELECT dolt_tag('v1.0')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'tagged')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'for tag')");
+    dlQueryScalarText(db, "SELECT dolt_tag('v1.0')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1395,11 +1311,11 @@ static void test_25_tag_crash(void){
     sqlite3_open(dbpath, &db);
     nLog = exec_user_commit_count(db);
     check("test_25: commit present", nLog>=1);
-    cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+    cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
     check("test_25: data intact", cnt==1);
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_26_blob_data_crash(void){
@@ -1413,7 +1329,7 @@ static void test_26_blob_data_crash(void){
     sqlite3 *db = 0;
     int i;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB)");
     for( i=0; i<50; i++ ){
       sqlite3_stmt *stmt = 0;
       char sql_text[] = "INSERT INTO t VALUES(?, randomblob(1024))";
@@ -1422,7 +1338,7 @@ static void test_26_blob_data_crash(void){
       sqlite3_step(stmt);
       sqlite3_finalize(stmt);
     }
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'blobs')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'blobs')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1439,17 +1355,17 @@ static void test_26_blob_data_crash(void){
       int nLog = exec_user_commit_count(db);
       check("test_26: commit atomic (0 or 1)", nLog==0 || nLog==1);
       if( nLog==1 ){
-        int cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         int blobLen;
         check("test_26: all 50 blob rows if committed", cnt==50);
-        blobLen = queryScalarInt(db,
+        blobLen = (int)dlQueryInt64(db,
           "SELECT length(data) FROM t WHERE id=0", -1);
         check("test_26: blob data intact", blobLen==1024);
       }
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_27_uncommitted_changes_crash(void){
@@ -1462,9 +1378,9 @@ static void test_27_uncommitted_changes_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
-    execSql(db, "INSERT INTO t VALUES(1, 'committed')");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 'baseline')");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(1, 'committed')");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 'baseline')");
     sqlite3_close(db);
     _exit(0);
   }
@@ -1474,8 +1390,8 @@ static void test_27_uncommitted_changes_crash(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    execSql(db, "INSERT INTO t VALUES(2, 'uncommitted')");
-    execSql(db, "INSERT INTO t VALUES(3, 'uncommitted')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(2, 'uncommitted')");
+    dlExecSqlQuiet(db, "INSERT INTO t VALUES(3, 'uncommitted')");
     sqlite3_sleep(500);
     sqlite3_sleep(60000);
     _exit(0);
@@ -1491,12 +1407,12 @@ static void test_27_uncommitted_changes_crash(void){
     sqlite3_open(dbpath, &db);
     nLog = exec_user_commit_count(db);
     check("test_27: only baseline commit", nLog==1);
-    committed = queryScalarInt(db,
+    committed = (int)dlQueryInt64(db,
       "SELECT count(*) FROM t WHERE val='committed'", -1);
     check("test_27: committed data present", committed==1);
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_28_rapid_small_commits(void){
@@ -1511,14 +1427,14 @@ static void test_28_rapid_small_commits(void){
     int i;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
     for( i=1; i<=10; i++ ){
       snprintf(sql, sizeof(sql),
                "INSERT INTO t VALUES(%d, 'r%d')", i, i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A', '-m', 'r%d')", i);
-      queryScalarText(db, sql);
+      dlQueryScalarText(db, sql);
     }
     sqlite3_sleep(60000);
     _exit(0);
@@ -1535,14 +1451,14 @@ static void test_28_rapid_small_commits(void){
       int nLog = exec_user_commit_count(db);
       check("test_28: commit count in [0..10]", nLog>=0 && nLog<=10);
       if( nLog>0 ){
-        int nRows = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+        int nRows = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
         check("test_28: rows match commits or next insert",
               nRows==nLog || nRows==nLog+1);
       }
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_29_gc_after_many_commits(void){
@@ -1557,14 +1473,14 @@ static void test_29_gc_after_many_commits(void){
     int i;
     char sql[256];
     sqlite3_open(dbpath, &db);
-    execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
     for( i=1; i<=10; i++ ){
       snprintf(sql, sizeof(sql),
                "INSERT INTO t VALUES(%d, 'v%d')", i, i);
-      execSql(db, sql);
+      dlExecSqlQuiet(db, sql);
       snprintf(sql, sizeof(sql),
                "SELECT dolt_commit('-A', '-m', 'c%d')", i);
-      queryScalarText(db, sql);
+      dlQueryScalarText(db, sql);
     }
     sqlite3_close(db);
     _exit(0);
@@ -1575,7 +1491,7 @@ static void test_29_gc_after_many_commits(void){
   if( pid==0 ){
     sqlite3 *db = 0;
     sqlite3_open(dbpath, &db);
-    queryScalarText(db, "SELECT dolt_gc()");
+    dlQueryScalarText(db, "SELECT dolt_gc()");
     sqlite3_sleep(60000);
     _exit(0);
   }
@@ -1591,12 +1507,12 @@ static void test_29_gc_after_many_commits(void){
       int nLog = exec_user_commit_count(db);
       int cnt;
       check("test_29: all 10 commits present", nLog==10);
-      cnt = queryScalarInt(db, "SELECT count(*) FROM t", -1);
+      cnt = (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1);
       check("test_29: all 10 rows present", cnt==10);
     }
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void test_30_crash_on_open(void){
@@ -1622,7 +1538,7 @@ static void test_30_crash_on_open(void){
     check("test_30: db openable after early crash", rc==SQLITE_OK);
     sqlite3_close(db);
   }
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 
@@ -1857,6 +1773,7 @@ static int duraOpen(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile,
   int isGcTmp = nName>=7 && strcmp(zName+nName-7, "-gc-tmp")==0;
   int isLock = nName>=5 && strcmp(zName+nName-5, "-lock")==0;
 
+  (void)pVfs;
   memset(p, 0, sizeof(*p));
   rc = gDuraBase->xOpen(gDuraBase, zName, pReal, flags, pOutFlags);
   if( rc!=SQLITE_OK ) return rc;
@@ -1913,7 +1830,7 @@ static void test_pending_drain_batch(void){
         chunkStoreClose(&cs);
         sqlite3_free(aHash);
         sqlite3_free(pData);
-        removeDbFiles(zPath);
+        dlTestRemoveDb(zPath);
         continue;
       }
       gDuraWriteCount = 0;
@@ -1977,7 +1894,7 @@ static void test_pending_drain_batch(void){
       }
       sqlite3_free(aHash);
       sqlite3_free(pData);
-      removeDbFiles(zPath);
+      dlTestRemoveDb(zPath);
     }
   }
 }
@@ -2001,39 +1918,39 @@ static void test_31_drain_durability_watermark(void){
                        SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE, "dura-track");
   check("test_31: db opens on tracking vfs", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
-    execSql(db, "CREATE TABLE t31(a INTEGER PRIMARY KEY, b BLOB)");
-    execSql(db, "BEGIN");
-    execSql(db,
+    dlExecSqlQuiet(db, "CREATE TABLE t31(a INTEGER PRIMARY KEY, b BLOB)");
+    dlExecSqlQuiet(db, "BEGIN");
+    dlExecSqlQuiet(db,
       "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<200) "
       "INSERT INTO t31 SELECT x, randomblob(2000) FROM c");
-    execSql(db, "COMMIT");
-    queryScalarText(db, "SELECT dolt_commit('-A', '-m', 't31')");
+    dlExecSqlQuiet(db, "COMMIT");
+    dlQueryScalarText(db, "SELECT dolt_commit('-A', '-m', 't31')");
     check("test_31: root records observed", gDuraRootsSeen>0);
     check("test_31: no unsynced WAL bytes below durableTo", gDuraViolations==0);
     check("test_31: rows committed",
-          queryScalarInt(db, "SELECT count(*) FROM t31", -1)==200);
+          (int)dlQueryInt64(db, "SELECT count(*) FROM t31", -1)==200);
   }
   sqlite3_close(db);
   unsetenv("DOLTLITE_CHUNK_PENDING_DRAIN_LIMIT");
-  removeDbFiles(dbpath);
+  dlTestRemoveDb(dbpath);
 }
 
 static void verify_merge_abort_local(sqlite3 *db, const char *label, int autoInc){
   char desc[256];
   snprintf(desc, sizeof(desc), "%s: untracked rows and index preserved", label);
-  check(desc, strcmp(queryScalarText(db,
+  check(desc, strcmp(dlQueryScalarText(db,
         "SELECT note FROM scratch INDEXED BY scratch_note WHERE id=1"),
         "my uncommitted work")==0);
   snprintf(desc, sizeof(desc), "%s: local view preserved", label);
-  check(desc, strcmp(queryScalarText(db, "SELECT note FROM scratch_view"),
+  check(desc, strcmp(dlQueryScalarText(db, "SELECT note FROM scratch_view"),
         "my uncommitted work")==0);
   if( autoInc ){
     snprintf(desc, sizeof(desc), "%s: local sequence preserved", label);
-    check(desc, queryScalarInt(db,
+    check(desc, (int)dlQueryInt64(db,
           "SELECT seq FROM sqlite_sequence WHERE name='scratch'", -1)==1);
   }
   snprintf(desc, sizeof(desc), "%s: untouched table edit preserved", label);
-  check(desc, queryScalarInt(db, "SELECT v FROM u WHERE id=1", -1)==99);
+  check(desc, (int)dlQueryInt64(db, "SELECT v FROM u WHERE id=1", -1)==99);
 }
 
 static void test_32_merge_abort_atomic_sync(void){
@@ -2059,38 +1976,38 @@ static void test_32_merge_abort_atomic_sync(void){
                  kind==1 ? "conflict" : kind==2 ? "ignored" : "nocommit",
                  before ? "before" : "after", at);
         check("test_32: setup open", sqlite3_open(dbpath, &db)==SQLITE_OK);
-        check("test_32: setup base", execSql(db,
+        check("test_32: setup base", dlExecSqlQuiet(db,
           "CREATE TABLE t(id INT PRIMARY KEY,v INT);"
           "CREATE TABLE u(id INT PRIMARY KEY,v INT);"
           "INSERT INTO t VALUES(1,1),(2,2); INSERT INTO u VALUES(1,1);")
           ==SQLITE_OK);
         if( kind==2 ){
-          check("test_32: ignore pattern", execSql(db,
+          check("test_32: ignore pattern", dlExecSqlQuiet(db,
                 "INSERT INTO dolt_ignore VALUES('scratch',1)")==SQLITE_OK);
         }
-        check("test_32: setup branches", execSql(db,
+        check("test_32: setup branches", dlExecSqlQuiet(db,
           "SELECT dolt_commit('-Am','base'); SELECT dolt_branch('feat');"
           "UPDATE t SET v=10 WHERE id=1; SELECT dolt_commit('-am','main change');"
           "SELECT dolt_checkout('feat');")==SQLITE_OK);
-        check("test_32: feature edit", execSql(db, kind==1
+        check("test_32: feature edit", dlExecSqlQuiet(db, kind==1
           ? "UPDATE t SET v=20 WHERE id=1" : "UPDATE t SET v=20 WHERE id=2")
           ==SQLITE_OK);
-        check("test_32: setup main", execSql(db,
+        check("test_32: setup main", dlExecSqlQuiet(db,
           "SELECT dolt_commit('-am','feat change'); SELECT dolt_checkout('main');")
           ==SQLITE_OK);
         snprintf(head, sizeof(head), "%s",
-                 queryScalarText(db, "SELECT dolt_hashof('HEAD')"));
+                 dlQueryScalarText(db, "SELECT dolt_hashof('HEAD')"));
         if( kind!=1 ){
-          check("test_32: persisted merge", execSql(db,
+          check("test_32: persisted merge", dlExecSqlQuiet(db,
                 "SELECT dolt_merge('--no-commit','feat')")==SQLITE_OK);
-          check("test_32: persisted merge active", queryScalarInt(db,
+          check("test_32: persisted merge active", (int)dlQueryInt64(db,
                 "SELECT is_merging FROM dolt_merge_status", -1)==1);
         }
-        check("test_32: untracked table", execSql(db, kind==1
+        check("test_32: untracked table", dlExecSqlQuiet(db, kind==1
           ? "CREATE TABLE scratch(id INTEGER PRIMARY KEY,note TEXT)"
           : "CREATE TABLE scratch(id INTEGER PRIMARY KEY AUTOINCREMENT,note TEXT)")
           ==SQLITE_OK);
-        check("test_32: durable local work", execSql(db, zLocal)==SQLITE_OK);
+        check("test_32: durable local work", dlExecSqlQuiet(db, zLocal)==SQLITE_OK);
         sqlite3_close(db);
         db = 0;
 
@@ -2102,10 +2019,10 @@ static void test_32_merge_abort_atomic_sync(void){
                 SQLITE_OPEN_READWRITE, "dura-track")!=SQLITE_OK ) _exit(10);
           if( kind==1 ){
             char zMergeError[256];
-            if( execSql(db, "BEGIN")!=SQLITE_OK ) _exit(11);
-            rc = execSql(db, "SELECT dolt_merge('feat')");
+            if( dlExecSqlQuiet(db, "BEGIN")!=SQLITE_OK ) _exit(11);
+            rc = dlExecSqlQuiet(db, "SELECT dolt_merge('feat')");
             snprintf(zMergeError, sizeof(zMergeError), "%s", sqlite3_errmsg(db));
-            if( queryScalarInt(db, "SELECT count(*) FROM dolt_conflicts", 0)==0 ){
+            if( (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_conflicts", 0)==0 ){
               fprintf(stderr, "%s: merge setup rc=%d: %s\n", label, rc, zMergeError);
               _exit(12);
             }
@@ -2113,9 +2030,9 @@ static void test_32_merge_abort_atomic_sync(void){
           gDuraCrashAt = at;
           gDuraSyncCount = 0;
           gDuraCrashBefore = before;
-          rc = execSql(db, "SELECT dolt_merge('--abort')");
+          rc = dlExecSqlQuiet(db, "SELECT dolt_merge('--abort')");
           if( rc==SQLITE_OK && kind==1 ){
-            rc = execSql(db, "COMMIT");
+            rc = dlExecSqlQuiet(db, "COMMIT");
           }
           gDuraCrashAt = 0;
           if( rc!=SQLITE_OK ) _exit(13);
@@ -2131,24 +2048,24 @@ static void test_32_merge_abort_atomic_sync(void){
         }
         check("test_32: recovery open", sqlite3_open(dbpath, &db)==SQLITE_OK);
         verify_merge_abort_local(db, label, kind!=1);
-        merging = queryScalarInt(db, "SELECT is_merging FROM dolt_merge_status", -1);
+        merging = (int)dlQueryInt64(db, "SELECT is_merging FROM dolt_merge_status", -1);
         snprintf(desc, sizeof(desc), "%s: complete merge or complete abort", label);
         check(desc, (merging==0 || (kind!=1 && crashed && merging==1))
-          && strcmp(queryScalarText(db, "SELECT group_concat(v) FROM "
+          && strcmp(dlQueryScalarText(db, "SELECT group_concat(v) FROM "
                "(SELECT v FROM t ORDER BY id)"), merging==1 ? "10,20" : "10,2")==0);
         snprintf(desc, sizeof(desc), "%s: HEAD unchanged", label);
-        check(desc, strcmp(queryScalarText(db, "SELECT dolt_hashof('HEAD')"),head)==0);
+        check(desc, strcmp(dlQueryScalarText(db, "SELECT dolt_hashof('HEAD')"),head)==0);
         snprintf(desc, sizeof(desc), "%s: conflicts never persisted", label);
-        check(desc, queryScalarInt(db, "SELECT count(*) FROM dolt_conflicts", -1)==0);
+        check(desc, (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_conflicts", -1)==0);
         if( merging==1 ){
-          check("test_32: recovered merge abortable", execSql(db,
+          check("test_32: recovered merge abortable", dlExecSqlQuiet(db,
                 "SELECT dolt_merge('--abort')")==SQLITE_OK);
           verify_merge_abort_local(db, label, kind!=1);
         }
         snprintf(desc, sizeof(desc), "%s: integrity ok", label);
-        check(desc, strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+        check(desc, strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
         sqlite3_close(db);
-        removeDbFiles(dbpath);
+        dlTestRemoveDb(dbpath);
         if( !crashed ) break;
       }
       check("test_32: all sync points swept", at<=8);
@@ -2175,7 +2092,7 @@ static void test_33_cv_rollback_atomic_sync(void){
       snprintf(label, sizeof(label), "cv_rollback_%s_sync_%d",
                before ? "before" : "after", at);
       check("test_33: setup open", sqlite3_open(dbpath, &db)==SQLITE_OK);
-      check("test_33: setup", execSql(db,
+      check("test_33: setup", dlExecSqlQuiet(db,
         "CREATE TABLE p(id INT PRIMARY KEY);"
         "CREATE TABLE c(id INT PRIMARY KEY, pid INT REFERENCES p(id));"
         "INSERT INTO p VALUES(1),(2); INSERT INTO c VALUES(10,1);"
@@ -2193,11 +2110,11 @@ static void test_33_cv_rollback_atomic_sync(void){
         int rc;
         if( sqlite3_open_v2(dbpath, &db,
               SQLITE_OPEN_READWRITE, "dura-track")!=SQLITE_OK ) _exit(10);
-        if( execSql(db, "PRAGMA foreign_keys=ON")!=SQLITE_OK ) _exit(11);
+        if( dlExecSqlQuiet(db, "PRAGMA foreign_keys=ON")!=SQLITE_OK ) _exit(11);
         gDuraCrashAt = at;
         gDuraSyncCount = 0;
         gDuraCrashBefore = before;
-        rc = execSql(db, "SELECT dolt_merge('feat')");
+        rc = dlExecSqlQuiet(db, "SELECT dolt_merge('feat')");
         gDuraCrashAt = 0;
         if( rc==SQLITE_OK ) _exit(12);
         _exit(gDuraSyncCount==0 ? 20 : 0);
@@ -2214,18 +2131,18 @@ static void test_33_cv_rollback_atomic_sync(void){
         check(desc, crashed || (WIFEXITED(status) && WEXITSTATUS(status)==20));
       }
       check("test_33: recovery open", sqlite3_open(dbpath, &db)==SQLITE_OK);
-      execSql(db, "SELECT dolt_checkout('feat'); SELECT dolt_checkout('main')");
+      dlExecSqlQuiet(db, "SELECT dolt_checkout('feat'); SELECT dolt_checkout('main')");
       snprintf(desc, sizeof(desc), "%s: pre-merge rows", label);
-      check(desc, strcmp(queryScalarText(db,
+      check(desc, strcmp(dlQueryScalarText(db,
             "SELECT group_concat(id) FROM c"), "10")==0);
       snprintf(desc, sizeof(desc), "%s: no constraint violations", label);
-      check(desc, queryScalarInt(db,
+      check(desc, (int)dlQueryInt64(db,
             "SELECT count(*) FROM dolt_constraint_violations", -1)==0);
       snprintf(desc, sizeof(desc), "%s: next commit succeeds", label);
-      check(desc, execSql(db,
+      check(desc, dlExecSqlQuiet(db,
             "SELECT dolt_commit('--allow-empty','-m','next')")==SQLITE_OK);
       sqlite3_close(db);
-      removeDbFiles(dbpath);
+      dlTestRemoveDb(dbpath);
     }
   }
 }
@@ -2253,7 +2170,7 @@ static void test_34_rebase_start_crash(void){
                  before ? "before" : "after", at);
         snprintf(featPath, sizeof(featPath), "%s/feat", dbpath);
         check("test_34: setup open", sqlite3_open(dbpath, &db)==SQLITE_OK);
-        check("test_34: setup", execSql(db,
+        check("test_34: setup", dlExecSqlQuiet(db,
           "CREATE TABLE t(id INT PRIMARY KEY, v INT);"
           "INSERT INTO t VALUES(1,1),(2,2),(3,3);"
           "SELECT dolt_commit('-Am','c1'); SELECT dolt_branch('feat');"
@@ -2263,7 +2180,7 @@ static void test_34_rebase_start_crash(void){
           "INSERT INTO t VALUES(11,11); SELECT dolt_commit('-am','f2');")
           ==SQLITE_OK);
         snprintf(head, sizeof(head), "%s",
-                 queryScalarText(db, "SELECT dolt_hashof('feat')"));
+                 dlQueryScalarText(db, "SELECT dolt_hashof('feat')"));
         sqlite3_close(db);
         db = 0;
 
@@ -2274,13 +2191,13 @@ static void test_34_rebase_start_crash(void){
           if( sqlite3_open_v2(featPath, &db,
                 SQLITE_OPEN_READWRITE, "dura-track")!=SQLITE_OK ) _exit(10);
           if( interactive==2
-           && execSql(db, "SELECT dolt_rebase('-i','main')")!=SQLITE_OK ){
+           && dlExecSqlQuiet(db, "SELECT dolt_rebase('-i','main')")!=SQLITE_OK ){
             _exit(12);
           }
           gDuraCrashAt = at;
           gDuraSyncCount = 0;
           gDuraCrashBefore = before;
-          rc = execSql(db, interactive==2 ? "SELECT dolt_rebase('--continue')"
+          rc = dlExecSqlQuiet(db, interactive==2 ? "SELECT dolt_rebase('--continue')"
                          : interactive ? "SELECT dolt_rebase('-i','main')"
                          : "SELECT dolt_rebase('main')");
           gDuraCrashAt = 0;
@@ -2291,47 +2208,47 @@ static void test_34_rebase_start_crash(void){
         snprintf(desc, sizeof(desc), "%s: crashed or rebased", label);
         check(desc, crashed || (WIFEXITED(status) && WEXITSTATUS(status)==0));
         if( !crashed ){
-          removeDbFiles(dbpath);
+          dlTestRemoveDb(dbpath);
           break;
         }
 
         check("test_34: recovery open", sqlite3_open(featPath, &db)==SQLITE_OK);
-        leftover = queryScalarInt(db,
+        leftover = (int)dlQueryInt64(db,
             "SELECT count(*) FROM dolt_branches WHERE name='dolt_rebase_feat'", -1);
         if( leftover && interactive!=1 ){
-          execSql(db, "SELECT dolt_rebase('--continue')");
+          dlExecSqlQuiet(db, "SELECT dolt_rebase('--continue')");
           snprintf(desc, sizeof(desc), "%s: failed continue keeps branch", label);
-          check(desc, strcmp(queryScalarText(db, "SELECT active_branch()"),
+          check(desc, strcmp(dlQueryScalarText(db, "SELECT active_branch()"),
                              "feat")==0);
         }
         if( leftover ){
           snprintf(desc, sizeof(desc), "%s: abort finds the rebase", label);
-          check(desc, execSql(db, "SELECT dolt_rebase('--abort')")==SQLITE_OK);
+          check(desc, dlExecSqlQuiet(db, "SELECT dolt_rebase('--abort')")==SQLITE_OK);
           /* A crash past the commit point leaves feat rebased; abort then
           ** only discards the leftover working branch. */
           snprintf(desc, sizeof(desc), "%s: abort restores the branch", label);
-          check(desc, strcmp(queryScalarText(db, "SELECT active_branch()"),
+          check(desc, strcmp(dlQueryScalarText(db, "SELECT active_branch()"),
                              "feat")==0
-                   && (strcmp(queryScalarText(db, "SELECT dolt_hashof('feat')"),
+                   && (strcmp(dlQueryScalarText(db, "SELECT dolt_hashof('feat')"),
                               head)==0
-                    || strcmp(queryScalarText(db,
+                    || strcmp(dlQueryScalarText(db,
                          "SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id)"),
                          "1,2,3,4,10,11")==0));
         }
         snprintf(desc, sizeof(desc), "%s: no working branch left", label);
-        check(desc, queryScalarInt(db,
+        check(desc, (int)dlQueryInt64(db,
             "SELECT count(*) FROM dolt_branches WHERE name='dolt_rebase_feat'",
             -1)==0);
-        if( strcmp(queryScalarText(db, "SELECT dolt_hashof('feat')"), head)==0 ){
+        if( strcmp(dlQueryScalarText(db, "SELECT dolt_hashof('feat')"), head)==0 ){
           snprintf(desc, sizeof(desc), "%s: retry rebases", label);
-          check(desc, execSql(db, "SELECT dolt_rebase('main')")==SQLITE_OK);
+          check(desc, dlExecSqlQuiet(db, "SELECT dolt_rebase('main')")==SQLITE_OK);
         }
         snprintf(desc, sizeof(desc), "%s: rebased rows", label);
-        check(desc, strcmp(queryScalarText(db,
+        check(desc, strcmp(dlQueryScalarText(db,
               "SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id)"),
               "1,2,3,4,10,11")==0);
         sqlite3_close(db);
-        removeDbFiles(dbpath);
+        dlTestRemoveDb(dbpath);
       }
     }
   }
@@ -2396,9 +2313,9 @@ static void test_35_backup_crash_leftovers(void){
       int status = 0, crashed;
       snprintf(zSrc, sizeof(zSrc), "%s", fresh_db());
       snprintf(zDest, sizeof(zDest), "%s-dest.db", zSrc);
-      removeDbFiles(zDest);
+      dlTestRemoveDb(zDest);
       check("test_35: setup open", sqlite3_open(zSrc, &db)==SQLITE_OK);
-      check("test_35: setup", execSql(db,
+      check("test_35: setup", dlExecSqlQuiet(db,
         "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c"
         " WHERE x<2000) INSERT INTO t SELECT x, printf('%0100d', x) FROM c;"
@@ -2420,8 +2337,8 @@ static void test_35_backup_crash_leftovers(void){
       check("test_35: child waited", waitpid(pid, &status, 0)==pid);
       crashed = WIFEXITED(status) && WEXITSTATUS(status)==99;
       if( !crashed ){
-        removeDbFiles(zSrc);
-        removeDbFiles(zDest);
+        dlTestRemoveDb(zSrc);
+        dlTestRemoveDb(zDest);
         break;
       }
       check("test_35: backup after crash", runBackup(zSrc, zDest, 0)==SQLITE_OK);
@@ -2431,10 +2348,10 @@ static void test_35_backup_crash_leftovers(void){
       check("test_35: dest open", sqlite3_open(zDest, &db)==SQLITE_OK);
       snprintf(desc, sizeof(desc), "backup_%s_%d: dest rows",
                before ? "before" : "after", at);
-      check(desc, queryScalarInt(db, "SELECT count(*) FROM t", -1)==2000);
+      check(desc, (int)dlQueryInt64(db, "SELECT count(*) FROM t", -1)==2000);
       sqlite3_close(db);
-      removeDbFiles(zSrc);
-      removeDbFiles(zDest);
+      dlTestRemoveDb(zSrc);
+      dlTestRemoveDb(zDest);
     }
   }
 }
@@ -2452,7 +2369,7 @@ static void test_36_large_sector_zero_tail_probe(void){
 
     snprintf(zPath, sizeof(zPath), "%s", fresh_db());
     check("test_36: setup open", sqlite3_open(zPath, &dbA)==SQLITE_OK);
-    check("test_36: setup commit", execSql(dbA,
+    check("test_36: setup commit", dlExecSqlQuiet(dbA,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES (1, 'base');"
       "SELECT dolt_commit('-Am', 'base');")==SQLITE_OK);
@@ -2471,32 +2388,32 @@ static void test_36_large_sector_zero_tail_probe(void){
     check(desc, rc==SQLITE_OK);
 
     snprintf(desc, sizeof(desc), "sector_%d: initial dbA count", sectorSz);
-    check(desc, queryScalarInt(dbA, "SELECT count(*) FROM t", -1)==1);
+    check(desc, (int)dlQueryInt64(dbA, "SELECT count(*) FROM t", -1)==1);
     snprintf(desc, sizeof(desc), "sector_%d: initial dbB count", sectorSz);
-    check(desc, queryScalarInt(dbB, "SELECT count(*) FROM t", -1)==1);
+    check(desc, (int)dlQueryInt64(dbB, "SELECT count(*) FROM t", -1)==1);
 
     snprintf(desc, sizeof(desc), "sector_%d: peer commit on dbB", sectorSz);
-    check(desc, execSql(dbB,
+    check(desc, dlExecSqlQuiet(dbB,
       "INSERT INTO t VALUES (2, 'from_b');"
       "SELECT dolt_commit('-am', 'peer');")==SQLITE_OK);
 
     snprintf(desc, sizeof(desc), "sector_%d: dbA sees peer commit across zero gap", sectorSz);
-    check(desc, queryScalarInt(dbA, "SELECT count(*) FROM t", -1)==2);
+    check(desc, (int)dlQueryInt64(dbA, "SELECT count(*) FROM t", -1)==2);
 
     snprintf(desc, sizeof(desc), "sector_%d: dbA commits after peer", sectorSz);
-    check(desc, execSql(dbA,
+    check(desc, dlExecSqlQuiet(dbA,
       "INSERT INTO t VALUES (3, 'from_a');"
       "SELECT dolt_commit('-am', 'after_peer');")==SQLITE_OK);
 
     snprintf(desc, sizeof(desc), "sector_%d: dbB sees dbA commit", sectorSz);
-    check(desc, queryScalarInt(dbB, "SELECT count(*) FROM t", -1)==3);
+    check(desc, (int)dlQueryInt64(dbB, "SELECT count(*) FROM t", -1)==3);
 
     /* Failed sync on dbA leaves a sealed root at an unaligned tail end;
     ** dbB adopts it and appends at the next sectorSz boundary, so closing
     ** dbA must detect dbB's commit across the >4096 zero gap and not scrub
     ** the adopted root. */
     gDuraFailSyncOnce = 1;
-    rc = execSql(dbA, "INSERT INTO t VALUES (4, 'sync_fail');");
+    rc = dlExecSqlQuiet(dbA, "INSERT INTO t VALUES (4, 'sync_fail');");
     gDuraFailSyncOnce = 0;
     gDuraFailRollbackWrite = 0;
     gDuraFailRollbackTruncate = 0;
@@ -2504,9 +2421,9 @@ static void test_36_large_sector_zero_tail_probe(void){
     check(desc, rc!=SQLITE_OK);
 
     snprintf(desc, sizeof(desc), "sector_%d: dbB adopts unaligned root", sectorSz);
-    check(desc, queryScalarInt(dbB, "SELECT count(*) FROM t", -1)==4);
+    check(desc, (int)dlQueryInt64(dbB, "SELECT count(*) FROM t", -1)==4);
     snprintf(desc, sizeof(desc), "sector_%d: dbB commits past adopted root", sectorSz);
-    check(desc, execSql(dbB, "INSERT INTO t VALUES (5, 'after_adopt');")==SQLITE_OK);
+    check(desc, dlExecSqlQuiet(dbB, "INSERT INTO t VALUES (5, 'after_adopt');")==SQLITE_OK);
 
     sqlite3_close(dbA);
     dbA = 0;
@@ -2517,15 +2434,15 @@ static void test_36_large_sector_zero_tail_probe(void){
     snprintf(desc, sizeof(desc), "sector_%d: reopen dbC", sectorSz);
     check(desc, rc==SQLITE_OK);
     snprintf(desc, sizeof(desc), "sector_%d: reopen preserves all 5 rows", sectorSz);
-    check(desc, queryScalarInt(dbC, "SELECT count(*) FROM t", -1)==5);
+    check(desc, (int)dlQueryInt64(dbC, "SELECT count(*) FROM t", -1)==5);
     snprintf(desc, sizeof(desc), "sector_%d: reopen integrity_check", sectorSz);
-    check(desc, strcmp(queryScalarText(dbC, "PRAGMA integrity_check"), "ok")==0);
+    check(desc, strcmp(dlQueryScalarText(dbC, "PRAGMA integrity_check"), "ok")==0);
     sqlite3_close(dbC);
 
     gDuraSectorSize = 0;
     gDuraDeviceCharOverride = 0;
     gDuraDeviceChar = 0;
-    removeDbFiles(zPath);
+    dlTestRemoveDb(zPath);
   }
 }
 
@@ -2561,7 +2478,7 @@ static void test_37_sector_padded_torn_tail_nwaldata(void){
                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
                        "dura-track");
   check("test_37: open db", rc==SQLITE_OK);
-  check("test_37: initial commit", execSql(db,
+  check("test_37: initial commit", dlExecSqlQuiet(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
     "INSERT INTO t VALUES (1, 'c1');"
     "SELECT dolt_commit('-Am', 'c1');")==SQLITE_OK);
@@ -2607,8 +2524,8 @@ static void test_37_sector_padded_torn_tail_nwaldata(void){
 
   rc = sqlite3_open_v2(zPath, &db2, SQLITE_OPEN_READWRITE, "dura-track");
   check("test_37: open db2 after torn tail", rc==SQLITE_OK);
-  check("test_37: db2 sees row 1", queryScalarInt(db2, "SELECT count(*) FROM t", -1)==1);
-  check("test_37: db2 commits after torn tail", execSql(db2,
+  check("test_37: db2 sees row 1", (int)dlQueryInt64(db2, "SELECT count(*) FROM t", -1)==1);
+  check("test_37: db2 commits after torn tail", dlExecSqlQuiet(db2,
     "INSERT INTO t VALUES (2, 'c2');"
     "SELECT dolt_commit('-am', 'c2');")==SQLITE_OK);
 
@@ -2657,15 +2574,15 @@ static void test_37_sector_padded_torn_tail_nwaldata(void){
 
   rc = sqlite3_open_v2(zPath, &db3, SQLITE_OPEN_READWRITE, "dura-track");
   check("test_37: reopen db3", rc==SQLITE_OK);
-  check("test_37: db3 preserves both rows", queryScalarInt(db3, "SELECT count(*) FROM t", -1)==2);
+  check("test_37: db3 preserves both rows", (int)dlQueryInt64(db3, "SELECT count(*) FROM t", -1)==2);
   check("test_37: db3 integrity_check",
-        strcmp(queryScalarText(db3, "PRAGMA integrity_check"), "ok")==0);
+        strcmp(dlQueryScalarText(db3, "PRAGMA integrity_check"), "ok")==0);
   sqlite3_close(db3);
 
   gDuraSectorSize = 0;
   gDuraDeviceCharOverride = 0;
   gDuraDeviceChar = 0;
-  removeDbFiles(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -2714,7 +2631,5 @@ int main(void){
   test_36_large_sector_zero_tail_probe();
   test_37_sector_padded_torn_tail_nwaldata();
 
-  printf("\n=== Results: %d passed, %d failed out of %d tests ===\n",
-         nPass, nFail, nPass+nFail);
-  return nFail > 0 ? 1 : 0;
+  return dlTestSummary();
 }

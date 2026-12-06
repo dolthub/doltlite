@@ -1,34 +1,8 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static int scalar(sqlite3 *db, const char *zSql){
-  sqlite3_stmt *pStmt = 0;
-  int n = -1;
-  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)==SQLITE_OK
-   && sqlite3_step(pStmt)==SQLITE_ROW ){
-    n = sqlite3_column_int(pStmt, 0);
-  }
-  sqlite3_finalize(pStmt);
-  return n;
-}
+#include "lib/c_test_sql.h"
 
 /* Reading dolt_status on a read-only connection must not take the exclusive
 ** graph lock. It used to, to refresh an idle connection's view, which starved
@@ -46,7 +20,7 @@ static void test_readonly_status_does_not_starve_a_writer(
   int i;
   int nInsErr = 0, nComErr = 0;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   check("ro_starve: open", sqlite3_open(zPath, &db)==SQLITE_OK);
   if( !db ) return;
   check("ro_starve: seed", sqlite3_exec(db,
@@ -62,7 +36,7 @@ static void test_readonly_status_does_not_starve_a_writer(
       for(;;){
         sqlite3 *ro = 0;
         if( sqlite3_open_v2(zPath, &ro, SQLITE_OPEN_READONLY, 0)==SQLITE_OK ){
-          (void)scalar(ro, "SELECT count(*) FROM dolt_status");
+          (void)(int)dlQueryInt64(ro, "SELECT count(*) FROM dolt_status", -1);
         }
         sqlite3_close(ro);
       }
@@ -91,7 +65,7 @@ static void test_readonly_status_does_not_starve_a_writer(
   check("ro_starve: no insert was refused", nInsErr==0);
   check("ro_starve: no commit was refused", nComErr==0);
   check("ro_starve: every row is present",
-        scalar(db, "SELECT count(*) FROM e")==nRound);
+        (int)dlQueryInt64(db, "SELECT count(*) FROM e", -1)==nRound);
   sqlite3_close(db);
 
   for(k=0; k<nReader; k++){
@@ -103,10 +77,10 @@ static void test_readonly_status_does_not_starve_a_writer(
   check("ro_starve: reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
   if( db ){
     check("ro_starve: rows survive reopen",
-          scalar(db, "SELECT count(*) FROM e")==nRound);
+          (int)dlQueryInt64(db, "SELECT count(*) FROM e", -1)==nRound);
     sqlite3_close(db);
   }
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 /* Skipping that refresh must not cost a read-only connection its view of a
@@ -114,7 +88,7 @@ static void test_readonly_status_does_not_starve_a_writer(
 static void test_readonly_still_sees_peer_changes(const char *zPath){
   sqlite3 *ro = 0, *rw = 0;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   if( sqlite3_open(zPath, &rw)!=SQLITE_OK ) return;
   check("ro_fresh: seed", sqlite3_exec(rw,
       "CREATE TABLE e(id TEXT PRIMARY KEY);"
@@ -126,25 +100,25 @@ static void test_readonly_still_sees_peer_changes(const char *zPath){
   if( !ro ){ sqlite3_close(rw); return; }
 
   check("ro_fresh: clean to start",
-        scalar(ro, "SELECT count(*) FROM dolt_status")==0);
+        (int)dlQueryInt64(ro, "SELECT count(*) FROM dolt_status", -1)==0);
 
   check("ro_fresh: peer insert",
         sqlite3_exec(rw, "INSERT INTO e VALUES('b')", 0, 0, 0)==SQLITE_OK);
   check("ro_fresh: sees the dirty table",
-        scalar(ro, "SELECT count(*) FROM dolt_status")==1);
+        (int)dlQueryInt64(ro, "SELECT count(*) FROM dolt_status", -1)==1);
   check("ro_fresh: sees the new row",
-        scalar(ro, "SELECT count(*) FROM e")==2);
+        (int)dlQueryInt64(ro, "SELECT count(*) FROM e", -1)==2);
 
   check("ro_fresh: peer commit",
         sqlite3_exec(rw, "SELECT dolt_commit('-Am','c')", 0, 0, 0)==SQLITE_OK);
   check("ro_fresh: clean after the commit",
-        scalar(ro, "SELECT count(*) FROM dolt_status")==0);
+        (int)dlQueryInt64(ro, "SELECT count(*) FROM dolt_status", -1)==0);
   check("ro_fresh: still sees the row",
-        scalar(ro, "SELECT count(*) FROM e")==2);
+        (int)dlQueryInt64(ro, "SELECT count(*) FROM e", -1)==2);
 
   sqlite3_close(ro);
   sqlite3_close(rw);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 static void test_readonly_open_replay(
@@ -160,7 +134,7 @@ static void test_readonly_open_replay(
 
   snprintf(pause, sizeof(pause), "%s.reader-pause", zPath);
   snprintf(ready, sizeof(ready), "%s.ready", pause);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   unlink(ready);
   check("ro_open: writer open", sqlite3_open(zPath, &writer)==SQLITE_OK);
   if( !writer ) return;
@@ -198,7 +172,7 @@ static void test_readonly_open_replay(
       rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_HAS_MOVED, &moved);
       if( rc==SQLITE_OK && moved ) rc = SQLITE_ERROR;
     }
-    if( rc==SQLITE_OK && scalar(db, "SELECT sum(length(data)) FROM t")!=16384 ){
+    if( rc==SQLITE_OK && (int)dlQueryInt64(db, "SELECT sum(length(data)) FROM t", -1)!=16384 ){
       rc = SQLITE_ERROR;
     }
     sqlite3_close(db);
@@ -226,7 +200,7 @@ done:
   unlink(pause);
   unlink(ready);
   sqlite3_close(writer);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 /* A refused reset must not clear cs->readOnly; later VC writers stay refused. */
@@ -239,7 +213,7 @@ static void test_readonly_reset_does_not_unlock_writers(const char *zPath){
   char *zBranches = 0, *zTags = 0, *zMsg = 0;
   sqlite3_stmt *p = 0;
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   check("ro_reset: seed open", sqlite3_open(zPath, &rw)==SQLITE_OK);
   if( !rw ) return;
   check("ro_reset: seed", exec_rc(rw,
@@ -286,7 +260,7 @@ static void test_readonly_reset_does_not_unlock_writers(const char *zPath){
   sqlite3_close(ro);
 
   check("ro_reset: reopen rw", sqlite3_open(zPath, &rw)==SQLITE_OK);
-  if( !rw ){ remove(zPath); return; }
+  if( !rw ){ dlTestRemoveDb(zPath); return; }
   if( sqlite3_prepare_v2(rw,
         "SELECT group_concat(name) FROM (SELECT name FROM dolt_branches ORDER BY name)",
         -1, &p, 0)==SQLITE_OK && sqlite3_step(p)==SQLITE_ROW ){
@@ -310,12 +284,12 @@ static void test_readonly_reset_does_not_unlock_writers(const char *zPath){
   sqlite3_finalize(p);
   check("ro_reset: log unchanged", zMsg && strcmp(zMsg, "c1")==0);
   check("ro_reset: still staged",
-        scalar(rw, "SELECT count(*) FROM dolt_status WHERE staged=1")==1);
+        (int)dlQueryInt64(rw, "SELECT count(*) FROM dolt_status WHERE staged=1", -1)==1);
   sqlite3_free(zBranches);
   sqlite3_free(zTags);
   sqlite3_free(zMsg);
   sqlite3_close(rw);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 typedef struct StatusSnapshotPeer StatusSnapshotPeer;
@@ -355,7 +329,7 @@ static void test_status_snapshot_during_schema_change(
   int status = 0, rc;
   char ch = 'g';
 
-  remove(zPath);
+  dlTestRemoveDb(zPath);
   check("status_snapshot: seed open", sqlite3_open(zPath, &db)==SQLITE_OK);
   check("status_snapshot: seed", exec_rc(db,
       "CREATE TABLE w(id INTEGER PRIMARY KEY, v TEXT);"
@@ -418,18 +392,18 @@ static void test_status_snapshot_during_schema_change(
       sqlite3_get_autocommit(db)==(boundary==0));
   if( boundary ){
     check("status_snapshot: caller still sees old rows",
-        scalar(db, "SELECT count(*) FROM w")==1);
+        (int)dlQueryInt64(db, "SELECT count(*) FROM w", -1)==1);
     check("status_snapshot: end caller", exec_rc(db,
         boundary==1 ? "COMMIT" : "RELEASE caller")==SQLITE_OK);
   }
   check("status_snapshot: snapshot released",
       sqlite3_txn_state(db, "main")==SQLITE_TXN_NONE);
   check("status_snapshot: next read sees peer rows",
-      scalar(db, "SELECT count(*) FROM w")==2);
+      (int)dlQueryInt64(db, "SELECT count(*) FROM w", -1)==2);
   check("status_snapshot: next status sees peer schema",
-      scalar(db, "SELECT count(*) FROM dolt_status")==3);
+      (int)dlQueryInt64(db, "SELECT count(*) FROM dolt_status", -1)==3);
   check("status_snapshot: close", sqlite3_close(db)==SQLITE_OK);
-  remove(zPath);
+  dlTestRemoveDb(zPath);
 }
 
 int main(void){
@@ -455,6 +429,5 @@ int main(void){
     }
   }
 
-  printf("readonly_reader_writer_test: %d passed, %d failed\n", nPass, nFail);
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }

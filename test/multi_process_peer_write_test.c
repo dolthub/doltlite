@@ -17,51 +17,11 @@
 ** connections in one process contend through the VFS lock exactly as two
 ** processes do.
 */
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include "sqlite3.h"
-#include "lib/test_tmpdir.h"
-
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  return sqlite3_exec(db, sql, 0, 0, 0);
-}
-
-static char result_buf[4096];
-static const char *queryText(sqlite3 *db, const char *sql){
-  sqlite3_stmt *s = 0;
-  int rc;
-  result_buf[0] = 0;
-  rc = sqlite3_prepare_v2(db, sql, -1, &s, 0);
-  if( rc!=SQLITE_OK ){
-    snprintf(result_buf, sizeof(result_buf), "ERR: %s", sqlite3_errmsg(db));
-    return result_buf;
-  }
-  while( (rc = sqlite3_step(s))==SQLITE_ROW ){
-    const char *v = (const char*)sqlite3_column_text(s, 0);
-    snprintf(result_buf, sizeof(result_buf), "%s", v ? v : "");
-  }
-  if( rc!=SQLITE_DONE ){
-    snprintf(result_buf, sizeof(result_buf), "ERR: %s", sqlite3_errmsg(db));
-  }
-  sqlite3_finalize(s);
-  return result_buf;
-}
+#include "lib/c_test_sql.h"
 
 static int isBusy(const char *z){
   return strstr(z, "busy")!=0 || strstr(z, "locked")!=0
@@ -142,7 +102,7 @@ static void buildTemplate(void){
     "SELECT dolt_remote('add','origin','file://%s');"
     "SELECT dolt_push('origin','main');",
     zTemplateRemote);
-  check("template_built", execSql(db, sql)==SQLITE_OK);
+  check("template_built", dlExecSqlQuiet(db, sql)==SQLITE_OK);
   sqlite3_close(db);
   sqlite3_open(zClient, &client);
   snprintf(sql, sizeof(sql),
@@ -150,7 +110,7 @@ static void buildTemplate(void){
     "INSERT INTO u VALUES(50);"
     "SELECT dolt_commit('-am','remote update');"
     "SELECT dolt_push('origin','main');", zTemplateRemote);
-  check("template_remote_built", execSql(client, sql)==SQLITE_OK);
+  check("template_remote_built", dlExecSqlQuiet(client, sql)==SQLITE_OK);
   sqlite3_close(client);
   remove(zClient);
 }
@@ -174,71 +134,75 @@ struct Op {
 };
 
 static const Op aOp[] = {
-  { "add", 0, "SELECT dolt_add('.')", "peer_write_kept_add" },
+  { "add", 0, "SELECT dolt_add('.')", "peer_write_kept_add", 0, 0 },
   { "commit", "INSERT INTO u VALUES(77)", "SELECT dolt_commit('-Am','mine')",
-    "peer_write_kept_commit" },
+    "peer_write_kept_commit", 0, 0 },
   { "commit_named_main", "SELECT dolt_checkout('f')",
     "SELECT dolt_commit('--branch','main','-Am','mine','--allow-empty')",
-    "peer_write_kept_commit_named_main" },
+    "peer_write_kept_commit_named_main", 0, 0 },
   { "commit_named_other", 0,
     "SELECT dolt_commit('--branch','f','-Am','mine','--allow-empty')",
-    "peer_write_kept_commit_named_other" },
+    "peer_write_kept_commit_named_other", 0, 0 },
   { "commit_amend", "INSERT INTO u VALUES(77)",
     "SELECT dolt_commit('-a','--amend','-m','mine')",
-    "peer_write_kept_commit_amend" },
+    "peer_write_kept_commit_amend", 0, 0 },
   { "branch_create", 0, "SELECT dolt_branch('x')",
-    "peer_write_kept_branch_create" },
+    "peer_write_kept_branch_create", 0, 0 },
   { "branch_copy", 0, "SELECT dolt_branch('-c','f2','f4')",
-    "peer_write_kept_branch_copy" },
+    "peer_write_kept_branch_copy", 0, 0 },
   { "branch_delete", 0, "SELECT dolt_branch('-d','f2')",
-    "peer_write_kept_branch_delete" },
+    "peer_write_kept_branch_delete", 0, 0 },
   { "branch_rename", 0, "SELECT dolt_branch('-m','f2','f3')",
-    "peer_write_kept_branch_rename" },
-  { "tag_create", 0, "SELECT dolt_tag('v1')", "peer_write_kept_tag_create" },
+    "peer_write_kept_branch_rename", 0, 0 },
+  { "tag_create", 0, "SELECT dolt_tag('v1')",
+    "peer_write_kept_tag_create", 0, 0 },
   { "tag_delete", 0, "SELECT dolt_tag('-d','v0')",
-    "peer_write_kept_tag_delete" },
+    "peer_write_kept_tag_delete", 0, 0 },
   { "remote_add", 0,
     "SELECT dolt_remote('add','o1','file:///nonexistent-peer-write-1')",
-    "peer_write_kept_remote_add" },
+    "peer_write_kept_remote_add", 0, 0 },
   { "remote_remove", 0, "SELECT dolt_remote('remove','o0')",
-    "peer_write_kept_remote_remove" },
+    "peer_write_kept_remote_remove", 0, 0 },
   { "reset_soft", 0, "SELECT dolt_reset('--soft')",
-    "peer_write_kept_reset_soft" },
+    "peer_write_kept_reset_soft", 0, 0 },
   { "reset_soft_ref", 0, "SELECT dolt_reset('--soft','HEAD')",
-    "peer_write_kept_reset_soft_ref" },
-  { "reset_mixed", 0, "SELECT dolt_reset()", "peer_write_kept_reset_mixed" },
+    "peer_write_kept_reset_soft_ref", 0, 0 },
+  { "reset_mixed", 0, "SELECT dolt_reset()",
+    "peer_write_kept_reset_mixed", 0, 0 },
   { "reset_mixed_ref", 0, "SELECT dolt_reset('HEAD')",
-    "peer_write_kept_reset_mixed_ref" },
-  { "reset_table", 0, "SELECT dolt_reset('u')", "peer_write_kept_reset_table" },
+    "peer_write_kept_reset_mixed_ref", 0, 0 },
+  { "reset_table", 0, "SELECT dolt_reset('u')",
+    "peer_write_kept_reset_table", 0, 0 },
   /* Discarding a peer's uncommitted row is what --hard is for. */
   { "reset_hard", 0, "SELECT dolt_reset('--hard')",
-    "peer_write_kept_reset_hard", 1 },
+    "peer_write_kept_reset_hard", 1, 0 },
   { "checkout_branch", 0, "SELECT dolt_checkout('f')",
-    "peer_write_kept_checkout_branch" },
+    "peer_write_kept_checkout_branch", 0, 0 },
   { "checkout_policy", 0,
     "SELECT dolt_checkout('-f','--no-overwrite-ignore','f')",
-    "peer_write_kept_checkout_policy" },
+    "peer_write_kept_checkout_policy", 0, 0 },
   { "checkout_new", 0, "SELECT dolt_checkout('-b','f5')",
-    "peer_write_kept_checkout_new" },
+    "peer_write_kept_checkout_new", 0, 0 },
   { "checkout_table", 0, "SELECT dolt_checkout('u')",
-    "peer_write_kept_checkout_table" },
-  { "merge_ff", 0, "SELECT dolt_merge('ff')", "peer_write_kept_merge_ff" },
+    "peer_write_kept_checkout_table", 0, 0 },
+  { "merge_ff", 0, "SELECT dolt_merge('ff')",
+    "peer_write_kept_merge_ff", 0, 0 },
   { "merge_ff_only", 0, "SELECT dolt_merge('--ff-only','ff')",
-    "peer_write_kept_merge_ff_only" },
+    "peer_write_kept_merge_ff_only", 0, 0 },
   { "merge_ff_squash", 0, "SELECT dolt_merge('--squash','ff')",
-    "peer_write_kept_merge_ff_squash" },
-  { "merge", 0, "SELECT dolt_merge('f')", "peer_write_kept_merge" },
+    "peer_write_kept_merge_ff_squash", 0, 0 },
+  { "merge", 0, "SELECT dolt_merge('f')", "peer_write_kept_merge", 0, 0 },
   { "merge_no_commit", 0, "SELECT dolt_merge('--no-commit','f')",
-    "peer_write_kept_merge_no_commit" },
+    "peer_write_kept_merge_no_commit", 0, 0 },
   { "merge_squash", 0, "SELECT dolt_merge('--squash','f')",
-    "peer_write_kept_merge_squash" },
+    "peer_write_kept_merge_squash", 0, 0 },
   { "merge_squash_no_commit", 0, "SELECT dolt_merge('--squash','--no-commit','f')",
-    "peer_write_kept_merge_squash_no_commit" },
+    "peer_write_kept_merge_squash_no_commit", 0, 0 },
   { "cherry_pick", 0, "SELECT dolt_cherry_pick('f')",
-    "peer_write_kept_cherry_pick" },
+    "peer_write_kept_cherry_pick", 0, 0 },
   { "revert_series", 0, "SELECT dolt_revert('c2','c2~1')",
-    "peer_write_kept_revert_series" },
-  { "revert", 0, "SELECT dolt_revert('c2')", "peer_write_kept_revert" },
+    "peer_write_kept_revert_series", 0, 0 },
+  { "revert", 0, "SELECT dolt_revert('c2')", "peer_write_kept_revert", 0, 0 },
   /* These fail by design; the rollback must not erase the peer's write. */
   { "merge_conflict", 0, "SELECT dolt_merge('fc')",
     "peer_write_kept_merge_conflict", 0, "conflicts detected" },
@@ -252,15 +216,18 @@ static const Op aOp[] = {
   { "cherry_pick_empty", 0, "SELECT dolt_cherry_pick('HEAD')",
     "peer_write_kept_cherry_pick_empty", 0, "no changes" },
   { "rebase_interactive", 0, "SELECT dolt_rebase('-i','f')",
-    "peer_write_kept_rebase_interactive" },
-  { "rebase", 0, "SELECT dolt_rebase('f')", "peer_write_kept_rebase" },
-  { "clean", 0, "SELECT dolt_clean()", "peer_write_kept_clean" },
-  { "fetch", 0, "SELECT dolt_fetch('origin')", "peer_write_kept_fetch" },
-  { "pull", 0, "SELECT dolt_pull('origin','main')", "peer_write_kept_pull" },
-  { "push", 0, "SELECT dolt_push('origin','f2')", "peer_write_kept_push" },
-  { "gc", 0, "SELECT dolt_gc()", "peer_write_kept_gc" },
-  { "vacuum", 0, "VACUUM", "peer_write_kept_vacuum" },
-  { "vacuum_into", 0, "VACUUM INTO '%s'", "peer_write_kept_vacuum_into" },
+    "peer_write_kept_rebase_interactive", 0, 0 },
+  { "rebase", 0, "SELECT dolt_rebase('f')", "peer_write_kept_rebase", 0, 0 },
+  { "clean", 0, "SELECT dolt_clean()", "peer_write_kept_clean", 0, 0 },
+  { "fetch", 0, "SELECT dolt_fetch('origin')", "peer_write_kept_fetch", 0, 0 },
+  { "pull", 0, "SELECT dolt_pull('origin','main')",
+    "peer_write_kept_pull", 0, 0 },
+  { "push", 0, "SELECT dolt_push('origin','f2')",
+    "peer_write_kept_push", 0, 0 },
+  { "gc", 0, "SELECT dolt_gc()", "peer_write_kept_gc", 0, 0 },
+  { "vacuum", 0, "VACUUM", "peer_write_kept_vacuum", 0, 0 },
+  { "vacuum_into", 0, "VACUUM INTO '%s'",
+    "peer_write_kept_vacuum_into", 0, 0 },
 };
 
 /* The peer either leaves its row in main's working set or commits it, so
@@ -313,9 +280,9 @@ static int runOpSql(const Op *p, sqlite3 *db, const char *zSql, int *pBusy){
 ** unless only a committed row is owed to the peer. */
 static int peerAct(sqlite3 *peer, int action, int bCommitOnly){
   int rc;
-  if( execSql(peer, "INSERT INTO t VALUES(900,'peer')")!=SQLITE_OK ) return 0;
+  if( dlExecSqlQuiet(peer, "INSERT INTO t VALUES(900,'peer')")!=SQLITE_OK ) return 0;
   if( action!=PEER_COMMIT ) return 1;
-  rc = execSql(peer, "SELECT dolt_commit('-am','peer')");
+  rc = dlExecSqlQuiet(peer, "SELECT dolt_commit('-am','peer')");
   return !bCommitOnly || rc==SQLITE_OK;
 }
 
@@ -326,10 +293,10 @@ static int peerRowKept(const char *zOp, const char *zMode, int action, int k){
   int ok;
   sqlite3_open(zDb, &db);
   sqlite3_busy_timeout(db, 5000);
-  z = queryText(db, "SELECT count(*) FROM t WHERE id=900");
+  z = dlQueryScalarText(db, "SELECT count(*) FROM t WHERE id=900");
   ok = strcmp(z, "1")==0;
   if( ok ){
-    z = queryText(db, "PRAGMA integrity_check");
+    z = dlQueryScalarText(db, "PRAGMA integrity_check");
     ok = strcmp(z, "ok")==0;
   }
   if( !ok ){
@@ -356,11 +323,11 @@ static void runStale(const Op *p, int action, Tally *t){
   sqlite3_open(zDb, &peer);
   sqlite3_busy_timeout(db, 5000);
   sqlite3_busy_timeout(peer, 5000);
-  if( p->zPre ) execSql(db, p->zPre);
-  queryText(db, "SELECT count(*) FROM t");
+  if( p->zPre ) dlExecSqlQuiet(db, p->zPre);
+  dlQueryScalarText(db, "SELECT count(*) FROM t");
   acked = peerAct(peer, action, p->bCommitOnly);
   opOk = runOpSql(p, db, zSql, 0);
-  execSql(db, "INSERT INTO t VALUES(3,'mine')");
+  dlExecSqlQuiet(db, "INSERT INTO t VALUES(3,'mine')");
   sqlite3_close(peer);
   sqlite3_close(db);
   tallyRun(t, acked, opOk,
@@ -402,7 +369,7 @@ static int runMidOp(const Op *p, int action, int k, Tally *t){
   sqlite3_open(zDb, &db);
   sqlite3_open(zDb, &m.peer);
   sqlite3_busy_timeout(db, 5000);
-  if( p->zPre ) execSql(db, p->zPre);
+  if( p->zPre ) dlExecSqlQuiet(db, p->zPre);
   m.action = action;
   m.bCommitOnly = p->bCommitOnly;
   m.fireAt = k;
@@ -410,7 +377,7 @@ static int runMidOp(const Op *p, int action, int k, Tally *t){
   ran = runOpSql(p, db, zSql, &busy);
   sqlite3_progress_handler(db, 0, 0, 0);
   if( m.fired && busy ) ran = runOpSql(p, db, zSql, 0);
-  execSql(db, "INSERT INTO t VALUES(3,'mine')");
+  dlExecSqlQuiet(db, "INSERT INTO t VALUES(3,'mine')");
   sqlite3_close(m.peer);
   sqlite3_close(db);
   if( !m.fired ) return 0;
@@ -431,12 +398,12 @@ static void runTxn(const Op *p, Tally *t){
   sqlite3_open(zDb, &peer);
   sqlite3_busy_timeout(db, 200);
   sqlite3_busy_timeout(peer, 5000);
-  if( p->zPre ) execSql(db, p->zPre);
-  execSql(peer, "BEGIN; INSERT INTO t VALUES(900,'peer')");
+  if( p->zPre ) dlExecSqlQuiet(db, p->zPre);
+  dlExecSqlQuiet(peer, "BEGIN; INSERT INTO t VALUES(900,'peer')");
   opOk = runOpSql(p, db, zSql, 0);
-  committed = execSql(peer, "COMMIT")==SQLITE_OK;
-  if( !committed ) execSql(peer, "ROLLBACK");
-  execSql(db, "INSERT INTO t VALUES(3,'mine')");
+  committed = dlExecSqlQuiet(peer, "COMMIT")==SQLITE_OK;
+  if( !committed ) dlExecSqlQuiet(peer, "ROLLBACK");
+  dlExecSqlQuiet(db, "INSERT INTO t VALUES(3,'mine')");
   sqlite3_close(peer);
   sqlite3_close(db);
   tallyRun(t, committed, opOk,
@@ -482,7 +449,7 @@ static int runProcPeer(const char *zPre, const char *zSql, int k, int *pLost){
   snprintf(zPath, sizeof(zPath), "%s/proc.db", zDir);
   remove(zPath);
   sqlite3_open(zPath, &db);
-  execSql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+  dlExecSqlQuiet(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
               "CREATE TABLE u(x INTEGER PRIMARY KEY);"
               "SELECT dolt_commit('-Am','init')");
   memset(&pp, 0, sizeof(pp));
@@ -495,13 +462,13 @@ static int runProcPeer(const char *zPre, const char *zSql, int k, int *pLost){
     sqlite3_open(zPath, &peer);
     sqlite3_busy_timeout(peer, 50);
     if( read(pp.toPeer[0], &ch, 1)!=1 || ch!='g' ) _exit(0);
-    ok = execSql(peer, "INSERT INTO u VALUES(1)")==SQLITE_OK;
+    ok = dlExecSqlQuiet(peer, "INSERT INTO u VALUES(1)")==SQLITE_OK;
     ch = ok ? 'a' : 'n';
     if( write(pp.fromPeer[1], &ch, 1)!=1 ) _exit(1);
     if( !ok ){
       if( read(pp.toPeer[0], &ch, 1)!=1 ) _exit(1);
       sqlite3_busy_timeout(peer, 5000);
-      ok = execSql(peer, "INSERT INTO u VALUES(1)")==SQLITE_OK;
+      ok = dlExecSqlQuiet(peer, "INSERT INTO u VALUES(1)")==SQLITE_OK;
       ch = ok ? 'a' : 'n';
       if( write(pp.fromPeer[1], &ch, 1)!=1 ) _exit(1);
     }
@@ -510,10 +477,10 @@ static int runProcPeer(const char *zPre, const char *zSql, int k, int *pLost){
   }
   if( pid<0 ){ perror("fork"); exit(1); }
   sqlite3_busy_timeout(db, 5000);
-  execSql(db, "INSERT INTO t VALUES(3,'dirty')");
-  if( zPre ) execSql(db, zPre);
+  dlExecSqlQuiet(db, "INSERT INTO t VALUES(3,'dirty')");
+  if( zPre ) dlExecSqlQuiet(db, zPre);
   sqlite3_progress_handler(db, 1, fireProcPeer, &pp);
-  execSql(db, zSql);
+  dlExecSqlQuiet(db, zSql);
   sqlite3_progress_handler(db, 0, 0, 0);
   if( !pp.fired && write(pp.toPeer[1], &ch, 1)!=1 ){ perror("write"); exit(1); }
   if( pp.fired==1 && pp.ack=='n' ){
@@ -522,7 +489,7 @@ static int runProcPeer(const char *zPre, const char *zSql, int k, int *pLost){
       perror("retry"); exit(1);
     }
   }
-  execSql(db, "SELECT dolt_clean()");
+  dlExecSqlQuiet(db, "SELECT dolt_clean()");
   waitpid(pid, &status, 0);
   sqlite3_close(db);
   close(pp.toPeer[0]); close(pp.toPeer[1]);
@@ -532,10 +499,10 @@ static int runProcPeer(const char *zPre, const char *zSql, int k, int *pLost){
     (*pLost)++;
   }else if( pp.fired==1 ){
     sqlite3_open(zPath, &db);
-    if( strcmp(queryText(db, "SELECT count(*) FROM u"), "1")!=0 ){
+    if( strcmp(dlQueryScalarText(db, "SELECT count(*) FROM u"), "1")!=0 ){
       fprintf(stderr, "  %s step %d: peer row lost\n", zSql, k);
       (*pLost)++;
-    }else if( strcmp(queryText(db, "SELECT count(*)>0 FROM t"), "1")!=0 ){
+    }else if( strcmp(dlQueryScalarText(db, "SELECT count(*)>0 FROM t"), "1")!=0 ){
       fprintf(stderr, "  %s step %d: table t emptied\n", zSql, k);
       (*pLost)++;
     }
@@ -605,12 +572,12 @@ static void test_process_add_flush_lock(const char *zArg, int boundary){
   snprintf(zPath, sizeof(zPath), "%s/add-flush.db", zDir);
   remove(zPath);
   check("add_flush_open", sqlite3_open(zPath, &db)==SQLITE_OK);
-  check("add_flush_seed", execSql(db,
+  check("add_flush_seed", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "CREATE TABLE u(x INTEGER PRIMARY KEY);"
       "SELECT dolt_commit('-Am','init');"
       "INSERT INTO t VALUES(3,'dirty')")==SQLITE_OK);
-  snprintf(zHead, sizeof(zHead), "%s", queryText(db, "SELECT dolt_hashof('HEAD')"));
+  snprintf(zHead, sizeof(zHead), "%s", dlQueryScalarText(db, "SELECT dolt_hashof('HEAD')"));
   sqlite3_close(db);
   memset(&p, 0, sizeof(p));
   p.waitForCommit = boundary==2;
@@ -621,12 +588,12 @@ static void test_process_add_flush_lock(const char *zArg, int boundary){
     sqlite3 *peer = 0;
     int peerRc = sqlite3_open(zPath, &peer);
     if( read(p.toPeer[0], &ch, 1)!=1 ) _exit(1);
-    if( peerRc==SQLITE_OK ) peerRc = execSql(peer, "INSERT INTO u VALUES(1)");
+    if( peerRc==SQLITE_OK ) peerRc = dlExecSqlQuiet(peer, "INSERT INTO u VALUES(1)");
     if( write(p.fromPeer[1], &peerRc, sizeof(peerRc))!=sizeof(peerRc) ) _exit(1);
     if( read(p.toPeer[0], &ch, 1)!=1 ) _exit(1);
     if( (peerRc&255)==SQLITE_BUSY || (peerRc&255)==SQLITE_LOCKED ){
       sqlite3_busy_timeout(peer, 5000);
-      peerRc = execSql(peer, "INSERT INTO u VALUES(1)");
+      peerRc = dlExecSqlQuiet(peer, "INSERT INTO u VALUES(1)");
     }
     sqlite3_close(peer);
     if( write(p.fromPeer[1], &peerRc, sizeof(peerRc))!=sizeof(peerRc) ) _exit(1);
@@ -634,12 +601,12 @@ static void test_process_add_flush_lock(const char *zArg, int boundary){
   }
   check("add_flush_parent_open", sqlite3_open(zPath, &db)==SQLITE_OK);
   sqlite3_busy_timeout(db, 5000);
-  if( boundary==1 ) check("add_flush_begin", execSql(db, "BEGIN")==SQLITE_OK);
-  if( boundary==2 ) check("add_flush_savepoint", execSql(db, "SAVEPOINT caller")==SQLITE_OK);
-  if( boundary==3 ) check("add_flush_nested", execSql(db, "BEGIN; SAVEPOINT caller")==SQLITE_OK);
+  if( boundary==1 ) check("add_flush_begin", dlExecSqlQuiet(db, "BEGIN")==SQLITE_OK);
+  if( boundary==2 ) check("add_flush_savepoint", dlExecSqlQuiet(db, "SAVEPOINT caller")==SQLITE_OK);
+  if( boundary==3 ) check("add_flush_nested", dlExecSqlQuiet(db, "BEGIN; SAVEPOINT caller")==SQLITE_OK);
   sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, fireAddFlushPeer, &p);
   snprintf(zSql, sizeof(zSql), "SELECT dolt_add('%s')", zArg);
-  rc = execSql(db, zSql);
+  rc = dlExecSqlQuiet(db, zSql);
   sqlite3_trace_v2(db, 0, 0, 0);
   snprintf(zCheck, sizeof(zCheck), "process_add_flush_%s_%d_lock_held", zArg, boundary);
   check(zCheck, p.fired==1 && p.txnState==SQLITE_TXN_WRITE
@@ -647,7 +614,7 @@ static void test_process_add_flush_lock(const char *zArg, int boundary){
   snprintf(zCheck, sizeof(zCheck), "process_add_flush_%s_%d_success", zArg, boundary);
   check(zCheck, rc==SQLITE_OK);
   check("add_flush_caller_boundary", sqlite3_get_autocommit(db)==(boundary==0 || boundary==2));
-  if( !sqlite3_get_autocommit(db) ) check("add_flush_commit", execSql(db, "COMMIT")==SQLITE_OK);
+  if( !sqlite3_get_autocommit(db) ) check("add_flush_commit", dlExecSqlQuiet(db, "COMMIT")==SQLITE_OK);
   if( !p.fired ){
     ch = 'g';
     if( write(p.toPeer[1], &ch, 1)!=1
@@ -661,18 +628,18 @@ static void test_process_add_flush_lock(const char *zArg, int boundary){
   check("add_flush_peer_exit", WIFEXITED(status) && WEXITSTATUS(status)==0);
   close(p.toPeer[0]); close(p.toPeer[1]);
   close(p.fromPeer[0]); close(p.fromPeer[1]);
-  check("add_flush_followup_clean", execSql(db, "SELECT dolt_clean()")==SQLITE_OK);
+  check("add_flush_followup_clean", dlExecSqlQuiet(db, "SELECT dolt_clean()")==SQLITE_OK);
   sqlite3_close(db);
   sqlite3_open(zPath, &db);
   snprintf(zCheck, sizeof(zCheck), "process_peer_write_kept_add_%s_%d", zArg, boundary);
-  check(zCheck, strcmp(queryText(db, "SELECT count(*) FROM u WHERE x=1"), "1")==0);
-  check("add_flush_dirty_kept", strcmp(queryText(db, "SELECT count(*) FROM t WHERE id=3"), "1")==0);
-  check("add_flush_head_unchanged", strcmp(queryText(db, "SELECT dolt_hashof('HEAD')"), zHead)==0);
-  check("add_flush_staged_commit", execSql(db, "SELECT dolt_commit('-m','staged')")==SQLITE_OK);
-  check("add_flush_staged_t", strcmp(queryText(db, "SELECT count(*) FROM dolt_at_t('HEAD') WHERE id=3"), "1")==0);
-  check("add_flush_unstaged_u", strcmp(queryText(db, "SELECT count(*) FROM dolt_at_u('HEAD')"), "0")==0);
-  check("add_flush_peer_kept_after_commit", strcmp(queryText(db, "SELECT count(*) FROM u WHERE x=1"), "1")==0);
-  check("add_flush_integrity", strcmp(queryText(db, "PRAGMA integrity_check"), "ok")==0);
+  check(zCheck, strcmp(dlQueryScalarText(db, "SELECT count(*) FROM u WHERE x=1"), "1")==0);
+  check("add_flush_dirty_kept", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM t WHERE id=3"), "1")==0);
+  check("add_flush_head_unchanged", strcmp(dlQueryScalarText(db, "SELECT dolt_hashof('HEAD')"), zHead)==0);
+  check("add_flush_staged_commit", dlExecSqlQuiet(db, "SELECT dolt_commit('-m','staged')")==SQLITE_OK);
+  check("add_flush_staged_t", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM dolt_at_t('HEAD') WHERE id=3"), "1")==0);
+  check("add_flush_unstaged_u", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM dolt_at_u('HEAD')"), "0")==0);
+  check("add_flush_peer_kept_after_commit", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM u WHERE x=1"), "1")==0);
+  check("add_flush_integrity", strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
   sqlite3_close(db);
   remove(zPath);
 }
@@ -710,18 +677,18 @@ static void test_process_apply_clean_peer(
   snprintf(zPath, sizeof(zPath), "%s/apply-clean.db", zDir);
   remove(zPath);
   check("apply_clean_open", sqlite3_open(zPath, &db)==SQLITE_OK);
-  check("apply_clean_seed", execSql(db,
+  check("apply_clean_seed", dlExecSqlQuiet(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
       "INSERT INTO t VALUES(1,'base');"
       "SELECT dolt_commit('-Am','base')")==SQLITE_OK);
   if( revert ){
-    check("apply_clean_revert_seed", execSql(db,
+    check("apply_clean_revert_seed", dlExecSqlQuiet(db,
         "CREATE INDEX tv ON t(v);"
         "SELECT dolt_commit('-am','index');"
         "DROP INDEX tv;"
         "SELECT dolt_commit('-am','drop index')")==SQLITE_OK);
   }else{
-    check("apply_clean_pick_seed", execSql(db,
+    check("apply_clean_pick_seed", dlExecSqlQuiet(db,
         "SELECT dolt_checkout('-b','feat');"
         "CREATE INDEX tv ON t(v);"
         "INSERT INTO t VALUES(2,'feat');"
@@ -730,7 +697,7 @@ static void test_process_apply_clean_peer(
         "INSERT INTO t VALUES(3,'main');"
         "SELECT dolt_commit('-am','main')")==SQLITE_OK);
   }
-  snprintf(zHead, sizeof(zHead), "%s", queryText(db, "SELECT dolt_hashof('HEAD')"));
+  snprintf(zHead, sizeof(zHead), "%s", dlQueryScalarText(db, "SELECT dolt_hashof('HEAD')"));
   check("apply_clean_seed_close", sqlite3_close(db)==SQLITE_OK);
   memset(&p, 0, sizeof(p));
   p.nSkipScan = revert;
@@ -744,7 +711,7 @@ static void test_process_apply_clean_peer(
     char zTip[64] = {0};
     if( read(p.toPeer[0], &ch, 1)!=1 ) _exit(1);
     if( peerRc==SQLITE_OK ){
-      peerRc = execSql(peer, "INSERT INTO t VALUES(99,'peer')");
+      peerRc = dlExecSqlQuiet(peer, "INSERT INTO t VALUES(99,'peer')");
     }
     if( write(p.fromPeer[1], &peerRc, sizeof(peerRc))!=sizeof(peerRc) ) _exit(1);
     if( read(p.toPeer[0], &ch, 1)!=1 ) _exit(1);
@@ -753,28 +720,28 @@ static void test_process_apply_clean_peer(
       const char *zExpectedTip = revert ? "Revert \"drop index\"" : "index";
       peerRc = SQLITE_OK;
       if( afterInstall
-       && strcmp(queryText(peer, "SELECT substr(message, 1, "
+       && strcmp(dlQueryScalarText(peer, "SELECT substr(message, 1, "
                  "instr(message || char(10), char(10)) - 1) "
                  "FROM dolt_log LIMIT 1"),
                  zExpectedTip)!=0 ) peerRc = SQLITE_ERROR;
       if( peerRc==SQLITE_OK && afterInstall && commitPeer ){
-        peerRc = execSql(peer,
+        peerRc = dlExecSqlQuiet(peer,
             "INSERT INTO t VALUES(98,'peer commit');"
             "SELECT dolt_commit('-am','peer')");
       }
       if( peerRc==SQLITE_OK ){
-        peerRc = execSql(peer, "INSERT INTO t VALUES(99,'peer')");
+        peerRc = dlExecSqlQuiet(peer, "INSERT INTO t VALUES(99,'peer')");
       }
       if( peerRc==SQLITE_OK && commitPeer && !afterInstall ){
-        peerRc = execSql(peer, "SELECT dolt_commit('-am','peer')");
+        peerRc = dlExecSqlQuiet(peer, "SELECT dolt_commit('-am','peer')");
       }
       if( peerRc==SQLITE_OK && afterInstall ){
-        peerRc = execSql(peer, "SELECT dolt_reset()");
+        peerRc = dlExecSqlQuiet(peer, "SELECT dolt_reset()");
       }
     }else{
       peerRc = SQLITE_ERROR;
     }
-    snprintf(zTip, sizeof(zTip), "%s", queryText(peer, "SELECT dolt_hashof('HEAD')"));
+    snprintf(zTip, sizeof(zTip), "%s", dlQueryScalarText(peer, "SELECT dolt_hashof('HEAD')"));
     if( write(p.fromPeer[1], &peerRc, sizeof(peerRc))!=sizeof(peerRc) ) _exit(1);
     if( write(p.fromPeer[1], zTip, sizeof(zTip))!=sizeof(zTip) ) _exit(1);
     sqlite3_close(peer);
@@ -782,11 +749,11 @@ static void test_process_apply_clean_peer(
   }
   check("apply_clean_parent_open", sqlite3_open(zPath, &db)==SQLITE_OK);
   sqlite3_busy_timeout(db, 5000);
-  check("apply_clean_initial_rows", strcmp(queryText(db,
+  check("apply_clean_initial_rows", strcmp(dlQueryScalarText(db,
       "SELECT count(*) FROM t"), revert ? "1" : "2")==0);
   sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE,
       afterInstall ? fireApplyInstallPeer : fireAddFlushPeer, &p);
-  rc = execSql(db, revert ? "SELECT dolt_revert('HEAD')"
+  rc = dlExecSqlQuiet(db, revert ? "SELECT dolt_revert('HEAD')"
                            : "SELECT dolt_cherry_pick('feat')");
   sqlite3_trace_v2(db, 0, 0, 0);
   check("apply_clean_hook_fired", p.fired==1);
@@ -803,14 +770,14 @@ static void test_process_apply_clean_peer(
   close(p.toPeer[0]); close(p.toPeer[1]);
   close(p.fromPeer[0]); close(p.fromPeer[1]);
 
-  check("apply_clean_followup", execSql(db,
+  check("apply_clean_followup", dlExecSqlQuiet(db,
       "INSERT INTO t(id,v) VALUES(4,'after');"
       "ALTER TABLE t ADD COLUMN extra TEXT;"
       "SELECT dolt_merge('main');"
       "SELECT dolt_reset();"
       "SELECT dolt_branch('after');"
       "SELECT dolt_commit('-a','--amend','-m','after')")==SQLITE_OK);
-  check("apply_clean_followup_peer_visible", strcmp(queryText(db,
+  check("apply_clean_followup_peer_visible", strcmp(dlQueryScalarText(db,
       "SELECT count(*) FROM t WHERE id=99"), "1")==0);
   check("apply_clean_close", sqlite3_close(db)==SQLITE_OK);
   check("apply_clean_reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
@@ -823,17 +790,17 @@ static void test_process_apply_clean_peer(
     snprintf(zCheck, sizeof(zCheck), "process_apply_%s_%d_peer_kept", zOp, commitPeer);
     zExpected = revert ? "1,4,99" : "1,2,3,4,99";
   }
-  check(zCheck, strcmp(queryText(db,
+  check(zCheck, strcmp(dlQueryScalarText(db,
       "SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id)"),
       zExpected)==0);
-  check("apply_clean_peer_in_head", strcmp(queryText(db,
+  check("apply_clean_peer_in_head", strcmp(dlQueryScalarText(db,
       "SELECT count(*) FROM dolt_at_t('HEAD') WHERE id=99"), "1")==0);
-  check("apply_install_index_kept", strcmp(queryText(db,
+  check("apply_install_index_kept", strcmp(dlQueryScalarText(db,
       "SELECT count(*) FROM sqlite_master WHERE name='tv'"), "1")==0);
-  check("apply_clean_original_tip_kept", strcmp(queryText(db,
+  check("apply_clean_original_tip_kept", strcmp(dlQueryScalarText(db,
       "SELECT dolt_hashof('after')"), zPeerHead)==0);
   check("apply_clean_peer_commit_state", strcmp(zHead,zPeerHead)!=0);
-  check("apply_clean_integrity", strcmp(queryText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("apply_clean_integrity", strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
   sqlite3_close(db);
   remove(zPath);
 }
@@ -903,7 +870,5 @@ int main(void){
 
   remove(zDb); remove(zInto); remove(zRemote); remove(zTemplate);
   remove(zTemplateRemote);
-  printf("\n=== Results: %d passed, %d failed out of %d tests ===\n",
-         nPass, nFail, nPass+nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }

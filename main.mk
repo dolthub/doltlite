@@ -2940,7 +2940,8 @@ crash_recovery_test_sqlite_test$(T.exe): $(T.tcl.env.sh) has_tclsh85 $(TOP)/test
 DOLTLITE_C_TEST_HDRS = \
 	$(TOP)/test/lib/test_tmpdir.h \
 	$(TOP)/test/lib/c_test_common.h \
-	$(TOP)/test/lib/c_test_sql.h
+	$(TOP)/test/lib/c_test_sql.h \
+	$(TOP)/test/lib/c_test_retry.h
 
 DOLTLITE_C_TESTS = \
 	ancestor_test$(T.exe) \

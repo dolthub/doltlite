@@ -1,7 +1,4 @@
 #include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -9,7 +6,7 @@
 #include "sqlite3.h"
 #include "doltlite_internal.h"
 #include "doltlite_test_hooks.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_retry.h"
 
 #define N_WORKERS 3
 #define N_ROUNDS 4
@@ -72,53 +69,8 @@ static int budgetSpent(Budget *p, const char *zOp, int rc, const char *zMsg){
   return SQLITE_BUSY;
 }
 
-static int nPass = 0;
-static int nFail = 0;
-
-static void check(const char *name, int condition){
-  if( condition ){
-    nPass++;
-  }else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", name);
-  }
-}
-
-static void cleanupDb(const char *path){
-  char wal[256];
-  char shm[256];
-  remove(path);
-  snprintf(wal, sizeof(wal), "%s-wal", path);
-  remove(wal);
-  snprintf(shm, sizeof(shm), "%s-shm", path);
-  remove(shm);
-}
-
-static int isRetryableRc(int rc){
-  return rc==SQLITE_BUSY || rc==SQLITE_LOCKED || rc==SQLITE_SCHEMA;
-}
-
 static int msgContains(const char *msg, const char *needle){
   return msg && strstr(msg, needle)!=0;
-}
-
-static int isRetryableMsg(const char *msg){
-  return msgContains(msg, "busy")
-      || msgContains(msg, "locked")
-      || msgContains(msg, "schema has changed")
-      || msgContains(msg, "failed to snapshot current branch state")
-      || msgContains(msg, "unknown operation");
-}
-
-static int execSql(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( rc!=SQLITE_OK ){
-    fprintf(stderr, "SQL error rc=%d: %s\n  SQL: %s\n",
-            rc, err ? err : sqlite3_errmsg(db), sql);
-  }
-  sqlite3_free(err);
-  return rc;
 }
 
 static int execSqlWithRetry(sqlite3 *db, const char *sql){
@@ -135,7 +87,7 @@ static int execSqlWithRetry(sqlite3 *db, const char *sql){
       sqlite3_free(err);
       return SQLITE_OK;
     }
-    if( !isRetryableRc(rc) && !isRetryableMsg(msg) ){
+    if( !dlIsRetryableRc(rc) && !dlIsRetryableMsg(msg) ){
       fprintf(stderr, "SQL error rc=%d: %s\n  SQL: %s\n", rc, msg, sql);
       sqlite3_free(err);
       return rc;
@@ -160,7 +112,7 @@ static int queryTextWithRetry(sqlite3 *db, const char *sql, char *out, int nOut)
     sqlite3_stmt *stmt = 0;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
     if( rc!=SQLITE_OK ){
-      if( isRetryableRc(rc) || isRetryableMsg(sqlite3_errmsg(db)) ){
+      if( dlIsRetryableRc(rc) || dlIsRetryableMsg(sqlite3_errmsg(db)) ){
         lastRc = rc;
         snprintf(last, sizeof(last), "%s", sqlite3_errmsg(db));
         sqlite3_sleep(5);
@@ -178,12 +130,11 @@ static int queryTextWithRetry(sqlite3 *db, const char *sql, char *out, int nOut)
     }
     sqlite3_finalize(stmt);
     if( rc==SQLITE_DONE ) return SQLITE_OK;
-    if( msgContains(sqlite3_errmsg(db),
-                    "conflict: another connection committed") ){
+    if( dlIsCommitConflictMsg(sqlite3_errmsg(db)) ){
       snprintf(out, nOut, "%s", sqlite3_errmsg(db));
       return rc;
     }
-    if( !isRetryableRc(rc) && !isRetryableMsg(sqlite3_errmsg(db)) ){
+    if( !dlIsRetryableRc(rc) && !dlIsRetryableMsg(sqlite3_errmsg(db)) ){
       snprintf(out, nOut, "%s", sqlite3_errmsg(db));
       return rc;
     }
@@ -236,7 +187,7 @@ static int reopenDb(const char *path, sqlite3 **pDb){
     }
     msg = *pDb ? sqlite3_errmsg(*pDb) : 0;
     snprintf(last, sizeof(last), "%s", msg ? msg : "");
-    if( !isRetryableRc(rc) && !isRetryableMsg(msg) ){
+    if( !dlIsRetryableRc(rc) && !dlIsRetryableMsg(msg) ){
       fprintf(stderr, "open failed rc=%d: %s\n", rc, msg ? msg : "(none)");
       return rc;
     }
@@ -250,16 +201,16 @@ static int reopenDb(const char *path, sqlite3 **pDb){
 static int setupDb(const char *path){
   sqlite3 *db = 0;
   int rc;
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_busy_timeout(db, 5000);
-  rc = execSql(db, "CREATE TABLE ref_rows(id INTEGER PRIMARY KEY, worker INT, round INT)");
+  rc = dlExecSql(db, "CREATE TABLE ref_rows(id INTEGER PRIMARY KEY, worker INT, round INT)");
   if( rc==SQLITE_OK ){
-    rc = execSql(db, "INSERT INTO ref_rows VALUES(0, -1, -1)");
+    rc = dlExecSql(db, "INSERT INTO ref_rows VALUES(0, -1, -1)");
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(db, "SELECT dolt_commit('-A','-m','ref mutation init')");
+    rc = dlExecSql(db, "SELECT dolt_commit('-A','-m','ref mutation init')");
   }
   sqlite3_close(db);
   return rc;
@@ -376,7 +327,7 @@ static int deleteBranch(sqlite3 *db, const char *zBranch){
       sqlite3_free(err);
       return SQLITE_OK;
     }
-    if( !isRetryableRc(rc) && !isRetryableMsg(msg) ){
+    if( !dlIsRetryableRc(rc) && !dlIsRetryableMsg(msg) ){
       fprintf(stderr, "delete branch failed rc=%d: %s\n", rc, msg);
       sqlite3_free(err);
       return rc;
@@ -463,10 +414,10 @@ static int pipeReceive(int fd, char *pValue){
 static int setupDefaultRenameDb(const char *path){
   sqlite3 *db = 0;
   int rc;
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "CREATE TABLE t(id INTEGER PRIMARY KEY);"
       "SELECT dolt_commit('-A','-m','init');"
       "SELECT dolt_branch('feat')");
@@ -571,7 +522,7 @@ static void runDefaultRenameStress(void){
   check("default_rename_setter_exited_cleanly",
         pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==0);
   sqlite3_close(db);
-  cleanupDb(path);
+  dlTestRemoveDb(path);
 }
 
 typedef struct FailingMutationCtx FailingMutationCtx;
@@ -628,9 +579,9 @@ static void runAtomicMutationTests(void){
   sqlite3_busy_timeout(db2, 5000);
   doltliteGetSessionHead(db1, &mutation.head);
   check("atomic_mutation_peer_insert",
-        execSql(db2, "INSERT INTO ref_rows VALUES(99, 99, 99)")==SQLITE_OK);
+        dlExecSql(db2, "INSERT INTO ref_rows VALUES(99, 99, 99)")==SQLITE_OK);
   check("atomic_mutation_peer_commit",
-        execSql(db2, "SELECT dolt_commit('-A','-m','peer advance')")==SQLITE_OK);
+        dlExecSql(db2, "SELECT dolt_commit('-A','-m','peer advance')")==SQLITE_OK);
   mutation.zBranch = "cas_probe";
   expected.zBranch = "main";
   expected.pTip = &mutation.head;
@@ -643,7 +594,7 @@ static void runAtomicMutationTests(void){
           &count)==SQLITE_OK && count==0);
   sqlite3_close(db2);
   sqlite3_close(db1);
-  cleanupDb(path);
+  dlTestRemoveDb(path);
 }
 
 static void runPeerCommitRetryTest(void){
@@ -654,10 +605,10 @@ static void runPeerCommitRetryTest(void){
   int rc;
 
   startPhase();
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   check("peer_retry_open", rc==SQLITE_OK);
-  rc = execSql(db,
+  rc = dlExecSql(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY);"
     "INSERT INTO t VALUES(1);"
     "SELECT dolt_commit('-Am','seed');"
@@ -683,7 +634,7 @@ static void runPeerCommitRetryTest(void){
   rc = queryIntWithRetry(db, "SELECT count(*) FROM t", &count);
   check("peer_retry_keeps_both_rows", rc==SQLITE_OK && count==2);
   sqlite3_close(db);
-  cleanupDb(path);
+  dlTestRemoveDb(path);
 }
 
 /* 4-dim float32 vectors: [1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1] */
@@ -824,20 +775,20 @@ static int setupGcPeerDb(const char *path){
   int rc;
   int i;
   char sql[256];
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_busy_timeout(db, 5000);
-  rc = execSql(db,
+  rc = dlExecSql(db,
     "CREATE TABLE gc_t(id INTEGER PRIMARY KEY, tag TEXT, payload TEXT);");
   for(i=1; rc==SQLITE_OK && i<=20; i++){
     snprintf(sql, sizeof(sql),
              "INSERT INTO gc_t VALUES(%d, 'init', 'payload_%d_padding_data')",
              i, i);
-    rc = execSql(db, sql);
+    rc = dlExecSql(db, sql);
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "SELECT dolt_commit('-A','-m','gc init');"
       "SELECT dolt_branch('keep_b');"
       "SELECT dolt_checkout('keep_b');"
@@ -1225,7 +1176,7 @@ static void runConcurrentGcPeerStress(void){
   }
 
   sqlite3_close(db);
-  cleanupDb(path);
+  dlTestRemoveDb(path);
 }
 
 /* =========================================================================
@@ -1235,11 +1186,11 @@ static int setupBackupSrcDb(const char *path, char *zBaseHash, int nBaseHash){
   sqlite3 *db = 0;
   int rc;
   char err[256];
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_busy_timeout(db, 5000);
-  rc = execSql(db,
+  rc = dlExecSql(db,
     "CREATE TABLE bt(id INTEGER PRIMARY KEY, val TEXT);"
     "CREATE VIRTUAL TABLE bf USING fts5(body);"
     "CREATE VIRTUAL TABLE bv USING vec1(vector);"
@@ -1265,12 +1216,12 @@ static int setupBackupSrcDb(const char *path, char *zBaseHash, int nBaseHash){
 static int setupBackupDst2dDb(const char *path){
   sqlite3 *db = 0;
   int rc;
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_busy_timeout(db, 5000);
   /* Identical sqlite_master as source, but 2-dim trained vec1 model. */
-  rc = execSql(db,
+  rc = dlExecSql(db,
     "CREATE TABLE bt(id INTEGER PRIMARY KEY, val TEXT);"
     "CREATE VIRTUAL TABLE bf USING fts5(body);"
     "CREATE VIRTUAL TABLE bv USING vec1(vector);"
@@ -1510,8 +1461,8 @@ static void runConcurrentBackupVtabStress(void){
   if( pid>0 ) waitpid(pid, &status, 0);
   check("backup_vtab_mutator_clean",
         pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==0);
-  cleanupDb(srcPath);
-  cleanupDb(dstPath);
+  dlTestRemoveDb(srcPath);
+  dlTestRemoveDb(dstPath);
 }
 
 /* =========================================================================
@@ -1527,11 +1478,11 @@ static int setupPeerVtabReloadDb(
   sqlite3 *db = 0;
   int rc;
   char err[256];
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   rc = sqlite3_open(path, &db);
   if( rc!=SQLITE_OK ) return rc;
   sqlite3_busy_timeout(db, 5000);
-  rc = execSql(db,
+  rc = dlExecSql(db,
     "CREATE VIRTUAL TABLE pv USING vec1(vector);"
     "CREATE TABLE pm(id INTEGER PRIMARY KEY, v BLOB);"
     "CREATE VIRTUAL TABLE pf USING fts5(body);"
@@ -1541,7 +1492,7 @@ static int setupPeerVtabReloadDb(
                          zC0, nC0, err, sizeof(err));
   }
   if( rc==SQLITE_OK ){
-    rc = execSql(db,
+    rc = dlExecSql(db,
       "SELECT dolt_checkout('-b', 'b4d');"
       "INSERT INTO pv(rowid, vector) VALUES"
       "  (10, " V4_1 "), (20, " V4_2 "), (30, " V4_3 "), (40, " V4_4 "),"
@@ -1850,7 +1801,7 @@ static void runPeerVtabReloadStress(void){
   check("peer_vtab_final_fts5_integrity", rc==SQLITE_OK);
 
   sqlite3_close(dbA);
-  cleanupDb(path);
+  dlTestRemoveDb(path);
 }
 
 int main(void){
@@ -1878,7 +1829,7 @@ int main(void){
   }
 
   verifyFinalState(path);
-  cleanupDb(path);
+  dlTestRemoveDb(path);
   runDefaultRenameStress();
   runAtomicMutationTests();
   runPeerCommitRetryTest();
@@ -1886,7 +1837,5 @@ int main(void){
   runConcurrentBackupVtabStress();
   runPeerVtabReloadStress();
 
-  printf("\nResults: %d passed, %d failed out of %d tests\n",
-         nPass, nFail, nPass+nFail);
-  return nFail>0 ? 1 : 0;
+  return dlTestSummary();
 }
