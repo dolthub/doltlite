@@ -2,26 +2,10 @@
 # After a schema commit the session adopts the canonical catalog; hash is independent of DDL order.
 
 set -u
+. "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-DOLTLITE="${1:-./doltlite}"
 TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0
-fail=0
-FAILED_NAMES=""
-
-check() {
-  local name="$1" expected="$2" actual="$3"
-  if [ "$expected" = "$actual" ]; then
-    pass=$((pass+1))
-  else
-    fail=$((fail+1))
-    FAILED_NAMES="$FAILED_NAMES $name"
-    echo "  FAIL: $name"
-    echo "    expected: $expected"
-    echo "    actual:   $actual"
-  fi
-}
+trap 'rm -rf "$TMPROOT"' EXIT
 
 DB="$TMPROOT/db"
 MASTER_Q="SELECT rowid||'|'||name||'|'||rootpage FROM sqlite_master;"
@@ -45,9 +29,9 @@ EOF
 )
 REOPEN=$("$DOLTLITE" "$DB" ".mode list" "$MASTER_Q" 2>/dev/null)
 
-check "post_nonempty" "7" "$(printf '%s\n' "$POST" | grep -c '|')"
-check "committed_matches_post" "$POST" "$(printf '%s\n' "$COMMITTED" | grep '|')"
-check "reopen_matches_post" "$POST" "$REOPEN"
+dltest_assert_equal "post_nonempty" "$(printf '%s\n' "$POST" | grep -c '|')" "7"
+dltest_assert_equal "committed_matches_post" "$(printf '%s\n' "$COMMITTED" | grep '|')" "$POST"
+dltest_assert_equal "reopen_matches_post" "$REOPEN" "$POST"
 
 echo "--- same-session dolt_commit keeps the adopted view (single connection) ---"
 
@@ -62,7 +46,7 @@ EOF
 )
 A=$(printf '%s\n' "$ONECONN" | grep '^A:' | sed 's/^A://')
 B=$(printf '%s\n' "$ONECONN" | grep '^B:' | sed 's/^B://')
-check "same_session_stable" "$A" "$B"
+dltest_assert_equal "same_session_stable" "$B" "$A"
 
 echo "--- SQL text identical in-session and across reopen ---"
 
@@ -73,7 +57,7 @@ SELECT sql FROM sqlite_master WHERE name='t';
 EOF
 )
 REOPEN_SQL=$("$DOLTLITE" "$TMPROOT/sql" "SELECT sql FROM sqlite_master WHERE name='t'" 2>/dev/null)
-check "sql_stable_across_reopen" "$(printf '%s\n' "$INSESSION_SQL" | grep CREATE)" "$REOPEN_SQL"
+dltest_assert_equal "sql_stable_across_reopen" "$REOPEN_SQL" "$(printf '%s\n' "$INSESSION_SQL" | grep CREATE)"
 
 echo "--- comment markers inside quoted identifiers remain schema text ---"
 
@@ -100,8 +84,8 @@ SELECT 'V:'||count(*) FROM `view--name` WHERE `back--tick`='value';
 SELECT 'K:'||integrity_check FROM pragma_integrity_check;
 EOF
 )
-check "quoted_comment_markers_in_session" "C:1 Q:3 O:3 V:1 K:ok" \
-  "$(printf '%s\n' "$QUOTED" | tr '\n' ' ' | sed 's/ $//')"
+dltest_assert_equal "quoted_comment_markers_in_session" \
+  "$(printf '%s\n' "$QUOTED" | tr '\n' ' ' | sed 's/ $//')" "C:1 Q:3 O:3 V:1 K:ok"
 QUOTED_REOPEN=$("$DOLTLITE" "$TMPROOT/quoted" 2>/dev/null <<'EOF'
 SELECT 'Q:'||count(*) FROM pragma_table_xinfo('q')
  WHERE name IN ('back--tick','bracket/*name','double"--quote');
@@ -111,8 +95,8 @@ SELECT 'V:'||count(*) FROM `view--name` WHERE `back--tick`='value';
 SELECT 'K:'||integrity_check FROM pragma_integrity_check;
 EOF
 )
-check "quoted_comment_markers_after_reopen" "Q:3 O:3 V:1 K:ok" \
-  "$(printf '%s\n' "$QUOTED_REOPEN" | tr '\n' ' ' | sed 's/ $//')"
+dltest_assert_equal "quoted_comment_markers_after_reopen" \
+  "$(printf '%s\n' "$QUOTED_REOPEN" | tr '\n' ' ' | sed 's/ $//')" "Q:3 O:3 V:1 K:ok"
 
 echo "--- rolled-back DDL leaves view and cleanliness intact ---"
 
@@ -125,8 +109,8 @@ $MASTER_Q
 SELECT 'STATUS:'||count(*) FROM dolt_status;
 EOF
 )
-check "rollback_view" "$POST" "$(printf '%s\n' "$RB" | grep -v '^STATUS:')"
-check "rollback_clean" "STATUS:0" "$(printf '%s\n' "$RB" | grep '^STATUS:')"
+dltest_assert_equal "rollback_view" "$(printf '%s\n' "$RB" | grep -v '^STATUS:')" "$POST"
+dltest_assert_equal "rollback_clean" "$(printf '%s\n' "$RB" | grep '^STATUS:')" "STATUS:0"
 
 echo "--- ALTER through commit and reopen stays clean ---"
 
@@ -140,8 +124,8 @@ SELECT 'C2:'||(dolt_commit('-A','-m','c2') IS NOT NULL);
 SELECT 'S:'||count(*) FROM dolt_status;
 EOF
 )
-check "alter_commits" "C1:1 C2:1" "$(printf '%s\n' "$ALT" | grep '^C' | tr '\n' ' ' | sed 's/ $//')"
-check "alter_clean" "S:0" "$(printf '%s\n' "$ALT" | grep '^S:')"
+dltest_assert_equal "alter_commits" "$(printf '%s\n' "$ALT" | grep '^C' | tr '\n' ' ' | sed 's/ $//')" "C1:1 C2:1"
+dltest_assert_equal "alter_clean" "$(printf '%s\n' "$ALT" | grep '^S:')" "S:0"
 ALT2=$("$DOLTLITE" "$TMPROOT/alt" 2>/dev/null <<'EOF'
 .mode list
 SELECT 'S:'||count(*) FROM dolt_status;
@@ -150,7 +134,7 @@ SELECT 'C3:'||(dolt_commit('-A','-m','c3') IS NOT NULL);
 SELECT 'S:'||count(*) FROM dolt_status;
 EOF
 )
-check "alter_reopen_clean" "S:0 C3:1 S:0" "$(printf '%s\n' "$ALT2" | tr '\n' ' ' | sed 's/ $//')"
+dltest_assert_equal "alter_reopen_clean" "$(printf '%s\n' "$ALT2" | tr '\n' ' ' | sed 's/ $//')" "S:0 C3:1 S:0"
 
 echo "--- catalog hash independent of DDL construction order ---"
 
@@ -158,13 +142,7 @@ echo "--- catalog hash independent of DDL construction order ---"
 "$DOLTLITE" "$TMPROOT/orderB" "CREATE TABLE bbb(y INTEGER PRIMARY KEY); CREATE TABLE aaa(x INTEGER PRIMARY KEY); CREATE INDEX i_a ON aaa(x); SELECT CASE WHEN dolt_commit('-A','-m','c') IS NOT NULL THEN '' END;" >/dev/null 2>&1
 HA=$("$DOLTLITE" "$TMPROOT/orderA" "SELECT dolt_hashof_catalog()" 2>/dev/null)
 HB=$("$DOLTLITE" "$TMPROOT/orderB" "SELECT dolt_hashof_catalog()" 2>/dev/null)
-check "hash_shape" "40" "${#HA}"
-check "order_independent_catalog_hash" "$HA" "$HB"
+dltest_assert_equal "hash_shape" "${#HA}" "40"
+dltest_assert_equal "order_independent_catalog_hash" "$HB" "$HA"
 
-echo ""
-echo "Results: $pass passed, $fail failed out of $((pass+fail)) tests"
-if [ -n "$FAILED_NAMES" ]; then
-  echo "Failed:$FAILED_NAMES"
-fi
-echo "__SUITE_COMPLETE__"
-[ "$fail" -eq 0 ]
+dltest_finish

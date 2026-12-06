@@ -1,26 +1,10 @@
 #!/bin/bash
 
 set -u
+. "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-DOLTLITE="${1:-./doltlite}"
 TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0
-fail=0
-FAILED_NAMES=""
-
-check() {
-  local name="$1" expected="$2" actual="$3"
-  if [ "$expected" = "$actual" ]; then
-    pass=$((pass+1))
-  else
-    fail=$((fail+1))
-    FAILED_NAMES="$FAILED_NAMES $name"
-    echo "  FAIL: $name"
-    echo "    expected: $expected"
-    echo "    actual:   $actual"
-  fi
-}
+trap 'rm -rf "$TMPROOT"' EXIT
 
 DB="$TMPROOT/ours.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -43,15 +27,15 @@ SELECT dolt_commit('-A','-m','resolved');
 COMMIT;
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || v FROM t ORDER BY id;")
-check "ours_table_state" "1|3
+dltest_assert_equal "ours_table_state" "$out" "1|3
 2|20
-3|30" "$out"
+3|30"
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || v FROM t INDEXED BY iv WHERE v > 0 ORDER BY v;")
-check "ours_iv_three_rows" "1|3
+dltest_assert_equal "ours_iv_three_rows" "$out" "1|3
 2|20
-3|30" "$out"
+3|30"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t INDEXED BY iv WHERE v > 0;")
-check "ours_iv_count_matches" "3" "$out"
+dltest_assert_equal "ours_iv_count_matches" "$out" "3"
 
 DB="$TMPROOT/theirs.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -74,13 +58,13 @@ SELECT dolt_commit('-A','-m','resolved');
 COMMIT;
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || v FROM t ORDER BY id;")
-check "theirs_table_state" "1|2
+dltest_assert_equal "theirs_table_state" "$out" "1|2
 2|20
-3|30" "$out"
+3|30"
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || v FROM t INDEXED BY iv WHERE v > 0 ORDER BY v;")
-check "theirs_iv_three_rows" "1|2
+dltest_assert_equal "theirs_iv_three_rows" "$out" "1|2
 2|20
-3|30" "$out"
+3|30"
 
 DB="$TMPROOT/clean.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -97,9 +81,9 @@ SELECT dolt_commit('-A','-m','main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || v FROM t INDEXED BY iv WHERE v > 0 ORDER BY v;")
-check "clean_merge_iv_complete" "1|1
+dltest_assert_equal "clean_merge_iv_complete" "$out" "1|1
 2|20
-3|30" "$out"
+3|30"
 
 DB="$TMPROOT/explicit_ipk_index.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -121,17 +105,17 @@ SELECT dolt_commit('-Am','main');
 SELECT dolt_merge('feature');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(id || ':' || score, ',') FROM (SELECT * FROM t NOT INDEXED ORDER BY id);")
-check "explicit_ipk_table_rows" "1:101,2:202,4:104" "$out"
+dltest_assert_equal "explicit_ipk_table_rows" "$out" "1:101,2:202,4:104"
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(id || ':' || score, ',') FROM (SELECT * FROM t INDEXED BY score_id WHERE score>0 ORDER BY score,id);")
-check "explicit_ipk_score_index_rows" "1:101,4:104,2:202" "$out"
+dltest_assert_equal "explicit_ipk_score_index_rows" "$out" "1:101,4:104,2:202"
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(id || ':' || score, ',') FROM (SELECT * FROM t INDEXED BY id_score WHERE id>0 ORDER BY id,score);")
-check "explicit_ipk_leading_index_rows" "1:101,2:202,4:104" "$out"
+dltest_assert_equal "explicit_ipk_leading_index_rows" "$out" "1:101,2:202,4:104"
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(id || ':' || score, ',') FROM (SELECT * FROM t INDEXED BY unique_score_id WHERE score>0 ORDER BY score,id);")
-check "explicit_ipk_unique_index_rows" "1:101,4:104,2:202" "$out"
+dltest_assert_equal "explicit_ipk_unique_index_rows" "$out" "1:101,4:104,2:202"
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(id || ':' || score, ',') FROM (SELECT * FROM t INDEXED BY expression_id WHERE score+1>0 ORDER BY score+1,id);")
-check "explicit_ipk_expression_index_rows" "1:101,4:104,2:202" "$out"
+dltest_assert_equal "explicit_ipk_expression_index_rows" "$out" "1:101,4:104,2:202"
 out=$("$DOLTLITE" "$DB" "PRAGMA integrity_check;")
-check "explicit_ipk_index_integrity" "ok" "$out"
+dltest_assert_equal "explicit_ipk_index_integrity" "$out" "ok"
 
 DB="$TMPROOT/twoidx.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -155,13 +139,13 @@ SELECT dolt_commit('-A','-m','resolved');
 COMMIT;
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || v FROM t INDEXED BY iv WHERE v > 0 ORDER BY v;")
-check "two_idx_iv" "1|3
+dltest_assert_equal "two_idx_iv" "$out" "1|3
 2|200
-3|300" "$out"
+3|300"
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || w FROM t INDEXED BY iw WHERE w > 0 ORDER BY w;")
-check "two_idx_iw" "1|30
+dltest_assert_equal "two_idx_iw" "$out" "1|30
 2|2000
-3|3000" "$out"
+3|3000"
 
 DB="$TMPROOT/delmod.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -182,7 +166,7 @@ SELECT dolt_commit('-A','-m','resolved');
 COMMIT;
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT id || '|' || v FROM t INDEXED BY iv WHERE v > 0 ORDER BY v;")
-check "delmod_iv_one_row" "1|3" "$out"
+dltest_assert_equal "delmod_iv_one_row" "$out" "1|3"
 
 DB="$TMPROOT/index_vs_table_drop.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -208,7 +192,7 @@ SELECT (SELECT count(*) FROM dolt_schema_conflicts) || '|' ||
 ROLLBACK;
 EOF
 )
-check "added_index_vs_table_drop_conflicts" "1|1|1|1" "$out"
+dltest_assert_equal "added_index_vs_table_drop_conflicts" "$out" "1|1|1|1"
 
 DB="$TMPROOT/table_drop_vs_index.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -237,7 +221,7 @@ SELECT (SELECT count(*) FROM dolt_schema_conflicts) || '|' ||
 ROLLBACK;
 EOF
 )
-check "table_drop_vs_added_index_conflicts" "1|1|0|1|0" "$out"
+dltest_assert_equal "table_drop_vs_added_index_conflicts" "$out" "1|1|0|1|0"
 
 DB="$TMPROOT/index_on_conflicted_add.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -268,7 +252,7 @@ SELECT (SELECT count(*) FROM dolt_schema_conflicts) || '|' ||
 ROLLBACK;
 EOF
 )
-check "source_index_on_conflicted_table_is_not_adopted" "2|0|1" "$out"
+dltest_assert_equal "source_index_on_conflicted_table_is_not_adopted" "$out" "2|0|1"
 
 DB="$TMPROOT/rename_vs_drop.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -290,13 +274,13 @@ EOF
 # Dropped t reused its catalog number as replacement; the rename cannot apply.
 out=$("$DOLTLITE" "$DB/feat" "SELECT dolt_cherry_pick('main');" 2>/dev/null)
 rc=$?
-check "rename_vs_drop_cherry_pick_refuses" "1" "$rc"
+dltest_assert_equal "rename_vs_drop_cherry_pick_refuses" "$rc" "1"
 out=$("$DOLTLITE" "$DB/feat" \
   "SELECT group_concat(name, ',') FROM sqlite_schema WHERE name IN ('first','t','renamed','iv','replacement') ORDER BY name;")
-check "rename_vs_drop_leaves_schema_untouched" "first,replacement" "$out"
+dltest_assert_equal "rename_vs_drop_leaves_schema_untouched" "$out" "first,replacement"
 out=$("$DOLTLITE" "$DB/feat" \
   "SELECT (SELECT count(*) FROM dolt_status) || '|' || (SELECT message FROM dolt_log LIMIT 1);")
-check "rename_vs_drop_commits_nothing" "0|drop-add" "$out"
+dltest_assert_equal "rename_vs_drop_commits_nothing" "$out" "0|drop-add"
 
 DB="$TMPROOT/index_drop_vs_parent_rename.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -327,9 +311,8 @@ SELECT (SELECT count(*) FROM dolt_status WHERE status='schema conflict') || '|' 
 ROLLBACK;
 EOF
 )
-check "index_drop_vs_parent_rename_keeps_state" "0|1|0|0|1|0|drop-index" "$out"
-check "index_drop_vs_parent_rename_refuses" "1" \
-  "$(grep -c 'cannot apply: schema conflicts detected' "$TMPROOT/parent-rename.err")"
+dltest_assert_equal "index_drop_vs_parent_rename_keeps_state" "$out" "0|1|0|0|1|0|drop-index"
+dltest_assert_equal "index_drop_vs_parent_rename_refuses" "$(grep -c 'cannot apply: schema conflicts detected' "$TMPROOT/parent-rename.err")" "1"
 
 DB="$TMPROOT/index_retarget_to_divergent_rename.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -360,8 +343,7 @@ SELECT (SELECT coalesce(sum(num_conflicts),0) FROM dolt_conflicts) || '|' ||
 ROLLBACK;
 EOF
 )
-check "retarget_to_divergent_rename_keeps_index_catalog_valid" \
-  "0|i1,i2,ours_a,theirs_a" "$out"
+dltest_assert_equal "retarget_to_divergent_rename_keeps_index_catalog_valid" "$out" "0|i1,i2,ours_a,theirs_a"
 
 DB="$TMPROOT/index_on_excluded_rename.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -390,7 +372,7 @@ SELECT (SELECT count(*) FROM dolt_schema_conflicts) || '|' ||
 ROLLBACK;
 EOF
 )
-check "index_on_excluded_rename_is_not_adopted" "1|c,ours_a" "$out"
+dltest_assert_equal "index_on_excluded_rename_is_not_adopted" "$out" "1|c,ours_a"
 
 # Index delta for a cell-wise merge must key against ours, not base.
 DB="$TMPROOT/cellmerge.db"
@@ -411,20 +393,20 @@ SELECT dolt_commit('-A','-m','ours');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(pk||':'||a||':'||b,' ') FROM (SELECT pk,a,b FROM t NOT INDEXED ORDER BY pk);")
-check "cellmerge_table_scan_rows" "1:a1:b1 2:p1:q1" "$out"
+dltest_assert_equal "cellmerge_table_scan_rows" "$out" "1:a1:b1 2:p1:q1"
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(pk||':'||a||':'||b,' ') FROM (SELECT pk,a,b FROM t INDEXED BY iab WHERE a>='' ORDER BY a,b,pk);")
-check "cellmerge_composite_index_has_no_stale_entry" "1:a1:b1 2:p1:q1" "$out"
+dltest_assert_equal "cellmerge_composite_index_has_no_stale_entry" "$out" "1:a1:b1 2:p1:q1"
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM (SELECT pk FROM t INDEXED BY iab WHERE a>='');")
-check "cellmerge_composite_index_count" "2" "$out"
+dltest_assert_equal "cellmerge_composite_index_count" "$out" "2"
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(pk||':'||a||':'||b||':'||c,' ') FROM (SELECT pk,a,b,c FROM t INDEXED BY iabc WHERE a>='' ORDER BY a,b,c,pk);")
-check "cellmerge_three_col_index_has_no_stale_entry" "1:a1:b1:c0 2:p1:q1:r0" "$out"
+dltest_assert_equal "cellmerge_three_col_index_has_no_stale_entry" "$out" "1:a1:b1:c0 2:p1:q1:r0"
 out=$("$DOLTLITE" "$DB" "SELECT pk||':'||a||':'||b FROM t INDEXED BY iab WHERE a='a1';")
-check "cellmerge_index_seek_serves_merged_row_only" "1:a1:b1" "$out"
+dltest_assert_equal "cellmerge_index_seek_serves_merged_row_only" "$out" "1:a1:b1"
 
 PRE=$("$DOLTLITE" "$DB" "SELECT group_concat(pk||':'||a||':'||b,' ') FROM (SELECT pk,a,b FROM t INDEXED BY iab WHERE a>='' ORDER BY a,b,pk);")
 "$DOLTLITE" "$DB" "REINDEX iab;" >/dev/null 2>&1
 POST=$("$DOLTLITE" "$DB" "SELECT group_concat(pk||':'||a||':'||b,' ') FROM (SELECT pk,a,b FROM t INDEXED BY iab WHERE a>='' ORDER BY a,b,pk);")
-check "cellmerge_index_matches_full_rebuild" "$POST" "$PRE"
+dltest_assert_equal "cellmerge_index_matches_full_rebuild" "$PRE" "$POST"
 
 DB="$TMPROOT/cellmerge_pick.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -441,9 +423,9 @@ SELECT dolt_commit('-A','-m','ours');
 SELECT dolt_cherry_pick('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(pk||':'||a||':'||b,' ') FROM (SELECT pk,a,b FROM t NOT INDEXED ORDER BY pk);")
-check "cherry_pick_cellmerge_table_scan_rows" "1:a1:b1" "$out"
+dltest_assert_equal "cherry_pick_cellmerge_table_scan_rows" "$out" "1:a1:b1"
 out=$("$DOLTLITE" "$DB" "SELECT group_concat(pk||':'||a||':'||b,' ') FROM (SELECT pk,a,b FROM t INDEXED BY iab WHERE a>='' ORDER BY a,b,pk);")
-check "cherry_pick_cellmerge_index_has_no_stale_entry" "1:a1:b1" "$out"
+dltest_assert_equal "cherry_pick_cellmerge_index_has_no_stale_entry" "$out" "1:a1:b1"
 
 # Rename vs drop keeps the table and its index.
 for direction in theirs ours; do
@@ -466,12 +448,12 @@ SELECT dolt_checkout('main');
 EOF
   if [ "$direction" = theirs ]; then merge_from=feat; else merge_from=feat; fi
   out=$("$DOLTLITE" "$DB" "SELECT length(dolt_merge('$merge_from'));" 2>/dev/null)
-  check "rename_over_drop_${direction}_merge_clean" "40" "$out"
+  dltest_assert_equal "rename_over_drop_${direction}_merge_clean" "$out" "40"
   out=$("$DOLTLITE" "$DB" \
     "SELECT (SELECT count(*) FROM t2) || '|' ||
             (SELECT group_concat(name,',') FROM (SELECT name FROM sqlite_schema WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name)) || '|' ||
             (SELECT * FROM pragma_integrity_check LIMIT 1);" 2>/dev/null)
-  check "rename_over_drop_${direction}_keeps_table" "2|i_v|ok" "$out"
+  dltest_assert_equal "rename_over_drop_${direction}_keeps_table" "$out" "2|i_v|ok"
 done
 
 # Dual rename is delete+add; both tables stay.
@@ -489,13 +471,13 @@ ALTER TABLE t RENAME TO ours_t;
 SELECT dolt_commit('-Am','ours rename');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT length(dolt_merge('feat'));" 2>/dev/null)
-check "rename_vs_rename_merge_clean" "40" "$out"
+dltest_assert_equal "rename_vs_rename_merge_clean" "$out" "40"
 out=$("$DOLTLITE" "$DB" \
   "SELECT (SELECT group_concat(name,',') FROM (SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ours_t','theirs_t','t') ORDER BY name)) || '|' ||
           (SELECT count(*) FROM ours_t) || '|' ||
           (SELECT count(*) FROM theirs_t) || '|' ||
           (SELECT coalesce(sum(num_conflicts),0) FROM dolt_conflicts);" 2>/dev/null)
-check "rename_vs_rename_keeps_both_tables" "ours_t,theirs_t|1|1|0" "$out"
+dltest_assert_equal "rename_vs_rename_keeps_both_tables" "$out" "ours_t,theirs_t|1|1|0"
 
 DB="$TMPROOT/indexed_rename_vs_rename.db"; rm -rf "$DB"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -515,12 +497,12 @@ ALTER TABLE a RENAME TO ours_a;
 SELECT dolt_commit('-Am','ours rename');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT coalesce(length(dolt_merge('feat')), 'null');")
-check "indexed_rename_vs_rename_merge_clean" "40" "$out"
+dltest_assert_equal "indexed_rename_vs_rename_merge_clean" "$out" "40"
 out=$("$DOLTLITE" "$DB" \
   "SELECT (SELECT group_concat(name,',') FROM (SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ours_a','theirs_a') ORDER BY name)) || '|' ||
           (SELECT group_concat(name || ':' || tbl_name,',') FROM (SELECT name,tbl_name FROM sqlite_master WHERE type='index' AND name IN ('i1','i2') ORDER BY name)) || '|' ||
           (SELECT * FROM pragma_integrity_check LIMIT 1);" 2>/dev/null)
-check "indexed_rename_vs_rename_keeps_catalog_valid" "ours_a,theirs_a|i1:ours_a,i2:b|ok" "$out"
+dltest_assert_equal "indexed_rename_vs_rename_keeps_catalog_valid" "$out" "ours_a,theirs_a|i1:ours_a,i2:b|ok"
 
 theirs_index_base() {
   "$DOLTLITE" "$1" <<EOF >/dev/null 2>&1
@@ -547,8 +529,8 @@ SELECT group_concat(id||':'||c1) FROM (SELECT id, c1 FROM t INDEXED BY x_t WHERE
 SELECT * FROM pragma_integrity_check;
 EOF
 )
-check "theirs_index_conflicted_merge_matches_rows" "1:9,2:3
-ok" "$out"
+dltest_assert_equal "theirs_index_conflicted_merge_matches_rows" "$out" "1:9,2:3
+ok"
 
 DB="$TMPROOT/theirs_index_resolve_ours.db"
 theirs_index_base "$DB" INTEGER 1 2 9 7
@@ -562,10 +544,10 @@ out=$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;
 SELECT count(*) FROM t WHERE c1=9;
 SELECT count(*) FROM t WHERE c1=7;
 SELECT * FROM pragma_integrity_check;" 2>/dev/null)
-check "theirs_index_resolve_ours" "resolved ours
+dltest_assert_equal "theirs_index_resolve_ours" "$out" "resolved ours
 1
 0
-ok" "$out"
+ok"
 
 DB="$TMPROOT/theirs_index_resolve_theirs.db"
 theirs_index_base "$DB" INTEGER 1 2 9 7
@@ -579,10 +561,10 @@ out=$("$DOLTLITE" "$DB" "SELECT message FROM dolt_log LIMIT 1;
 SELECT count(*) FROM t WHERE c1=9;
 SELECT count(*) FROM t WHERE c1=7;
 SELECT * FROM pragma_integrity_check;" 2>/dev/null)
-check "theirs_index_resolve_theirs" "resolved theirs
+dltest_assert_equal "theirs_index_resolve_theirs" "$out" "resolved theirs
 0
 1
-ok" "$out"
+ok"
 
 DB="$TMPROOT/theirs_index_text_pk.db"
 theirs_index_base "$DB" TEXT "'k0'" "'k1'" 9.5 NULL
@@ -595,9 +577,9 @@ EOF
 out=$("$DOLTLITE" "$DB" "SELECT quote(id) FROM t INDEXED BY x_t WHERE c1=9.5;
 SELECT count(*) FROM t INDEXED BY x_t WHERE c1 IS NULL;
 SELECT * FROM pragma_integrity_check;" 2>/dev/null)
-check "theirs_index_text_pk_resolve_ours" "'k0'
+dltest_assert_equal "theirs_index_text_pk_resolve_ours" "$out" "'k0'
 0
-ok" "$out"
+ok"
 
 DB="$TMPROOT/renumbered_dual_rename.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -617,15 +599,15 @@ SELECT dolt_commit('-Am','theirs');
 SELECT dolt_checkout('main');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT length(dolt_merge('other'))>0;" 2>&1)
-check "renumbered_dual_rename_merges" "1" "$out"
+dltest_assert_equal "renumbered_dual_rename_merges" "$out" "1"
 out=$("$DOLTLITE" "$DB" "SELECT sql FROM sqlite_master WHERE name IN ('t','t_p','t_r') ORDER BY name;
 SELECT id FROM t INDEXED BY t_r WHERE s>2;
 SELECT * FROM pragma_integrity_check;" 2>&1)
-check "renumbered_dual_rename_index_follows" "CREATE TABLE t(id INTEGER PRIMARY KEY, b INTEGER, s REAL)
+dltest_assert_equal "renumbered_dual_rename_index_follows" "$out" "CREATE TABLE t(id INTEGER PRIMARY KEY, b INTEGER, s REAL)
 CREATE UNIQUE INDEX t_p ON t(b) WHERE b IS NOT NULL
 CREATE INDEX t_r ON t(s)
 2
-ok" "$out"
+ok"
 
 # Index keys that sort equal but differ in bytes are not conflicts.
 for variant in real nocase nocase_pk; do
@@ -664,15 +646,15 @@ $OURS
 SELECT dolt_commit('-am','main');
 EOF
   out=$("$DOLTLITE" "$DB" "SELECT length(dolt_merge('feat'))=40;" 2>&1)
-  check "sortequal_${variant}_merges" "1" "$out"
+  dltest_assert_equal "sortequal_${variant}_merges" "$out" "1"
   out=$("$DOLTLITE" "$DB" "SELECT id, s, typeof(m) FROM t;
 SELECT count(*) FROM dolt_conflicts;
 SELECT count(*) FROM t INDEXED BY im WHERE m=2 OR m=1.0;
 SELECT * FROM pragma_integrity_check;" 2>&1)
-  check "sortequal_${variant}_result" "$WANT
+  dltest_assert_equal "sortequal_${variant}_result" "$out" "$WANT
 0
 1
-ok" "$out"
+ok"
 done
 
 DB="$TMPROOT/sortequal_unique.db"
@@ -697,10 +679,10 @@ SELECT id || ':' || s || ':' || m FROM t INDEXED BY sqlite_autoindex_t_1 WHERE s
 SELECT * FROM pragma_integrity_check;
 EOF
 )
-check "sortequal_unique_only_table_conflict" "t:1
+dltest_assert_equal "sortequal_unique_only_table_conflict" "$out" "t:1
 0
 1:Abc:2
-ok" "$out"
+ok"
 
 DB="$TMPROOT/short_default_normal.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -722,8 +704,8 @@ SELECT dolt_checkout('main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t INDEXED BY idx_b WHERE b = 42; PRAGMA integrity_check;")
-check "short_default_normal_index" "0
-ok" "$out"
+dltest_assert_equal "short_default_normal_index" "$out" "0
+ok"
 
 DB="$TMPROOT/short_default_expr_partial.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -750,10 +732,10 @@ out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t INDEXED BY idx_expr WHERE (b + 1
 SELECT count(*) FROM t INDEXED BY idx_vb WHERE (v + b) = 62;
 SELECT count(*) FROM t INDEXED BY idx_part WHERE b = 42 AND a = 10;
 PRAGMA integrity_check;")
-check "short_default_expr_partial_virtual" "0
+dltest_assert_equal "short_default_expr_partial_virtual" "$out" "0
 0
 0
-ok" "$out"
+ok"
 
 DB="$TMPROOT/short_default_without_rowid.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -775,8 +757,8 @@ SELECT dolt_checkout('main');
 SELECT dolt_merge('feat');
 EOF
 out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t INDEXED BY idx_b WHERE b = 42; PRAGMA integrity_check;")
-check "short_default_without_rowid" "0
-ok" "$out"
+dltest_assert_equal "short_default_without_rowid" "$out" "0
+ok"
 
 DB="$TMPROOT/short_default_types.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
@@ -809,13 +791,13 @@ SELECT count(*) FROM t INDEXED BY idx_bl WHERE bl = x'deadbeef';
 SELECT count(*) FROM t INDEXED BY idx_af WHERE af = '123';
 SELECT count(*) FROM t INDEXED BY idx_nl WHERE nl IS NULL;
 PRAGMA integrity_check;")
-check "short_default_types" "0
+dltest_assert_equal "short_default_types" "$out" "0
 0
 0
 0
 0
 0
-ok" "$out"
+ok"
 
 DB="$TMPROOT/short_default_unique_without_rowid.db"
 out=$("$DOLTLITE" "$DB" <<'EOF' 2>/dev/null
@@ -846,11 +828,11 @@ ROLLBACK;
 EOF
 )
 out=$(printf '%s\n' "$out" | grep -E '^(M|MR|V|VA)\|')
-check "short_default_unique_without_rowid" "M|t|2
+dltest_assert_equal "short_default_unique_without_rowid" "$out" "M|t|2
 MR|1|42
 MR|2|42
 V|1
-VA|t|2" "$out"
+VA|t|2"
 
 DB="$TMPROOT/short_default_unique_without_rowid_types.db"
 out=$("$DOLTLITE" "$DB" <<'EOF' 2>/dev/null
@@ -886,14 +868,14 @@ ROLLBACK;
 EOF
 )
 out=$(printf '%s\n' "$out" | grep -E '^(M|MI|V|VA)\|')
-check "short_default_unique_without_rowid_types" "M|t|10
+dltest_assert_equal "short_default_unique_without_rowid_types" "$out" "M|t|10
 MI|idx_af|2
 MI|idx_bl|2
 MI|idx_ni|2
 MI|idx_r|2
 MI|idx_tx|2
 V|1
-VA|t|10" "$out"
+VA|t|10"
 
 DB="$TMPROOT/short_default_unique_without_rowid_virtual.db"
 out=$("$DOLTLITE" "$DB" <<'EOF' 2>/dev/null
@@ -924,16 +906,10 @@ ROLLBACK;
 EOF
 )
 out=$(printf '%s\n' "$out" | grep -E '^(M|MR|V|VA)\|')
-check "short_default_unique_without_rowid_virtual" "M|t|2
+dltest_assert_equal "short_default_unique_without_rowid_virtual" "$out" "M|t|2
 MR|1|42
 MR|2|42
 V|1
-VA|t|2" "$out"
+VA|t|2"
 
-echo
-echo "doltlite_merge_index_conflict: $pass passed, $fail failed"
-if [ "$fail" -gt 0 ]; then
-  echo "FAILED:$FAILED_NAMES"
-  exit 1
-fi
-echo "__SUITE_COMPLETE__"
+dltest_finish

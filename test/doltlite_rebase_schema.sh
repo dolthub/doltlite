@@ -1,56 +1,42 @@
 #!/bin/bash
 set -u
 set -o pipefail
-
-DOLTLITE="${1:-./doltlite}"
-PASS=0; FAIL=0; ERRORS=""
+DLTEST_STRIP_CR=1
+. "$(dirname "$0")/lib/doltlite_test_common.sh"
 
 TMPROOT=$(mktemp -d)
 trap 'rm -rf "$TMPROOT"' EXIT
 
-run_db() {
-  local n="$1" s="$2" expected_error="${3:-}"
-  local db="$TMPROOT/$n.db" status
-  r=$(printf '.bail on\n%s\n' "$s" | perl -e 'alarm(10);exec @ARGV' "$DOLTLITE" "$db" 2>"$TMPROOT/error")
-  status=$?
-  error=$(tr -d '\r' < "$TMPROOT/error")
-  r=$(printf '%s\n' "$r" | tr -d '\r')
-  rm -f "$db"
-  if [ -n "$expected_error" ]; then
-    [ "$status" -eq 1 ] && [ "$(printf '%s\n' "$error" | sed -E 's/^Error near line [0-9]+: //')" = "$expected_error" ]
-  else
-    [ "$status" -eq 0 ] && [ -z "$error" ]
-  fi
-}
-
 run_db_match() {
-  local n="$1" s="$2" p="$3" r error
-  if run_db "$n" "$s" && printf '%s\n' "$r" | tail -n 1 | grep -qE "$p"; then
-    PASS=$((PASS+1))
+  local n="$1" s="$2" p="$3" db="$TMPROOT/$1.db" out rc=0
+  rm -f "$db"
+  out=$(dltest_run_sql "$s" "$db" bail) || rc=$?
+  rm -f "$db"
+  if ! dltest_check_signal "$n" "$rc" "$out"; then
+    :
+  elif [ "$rc" -eq 0 ]; then
+    dltest_assert_match "$n" "$(printf '%s\n' "$out" | tail -n 1)" "$p"
   else
-    FAIL=$((FAIL+1))
-    ERRORS="$ERRORS\nFAIL: $n\n  pattern: $p\n  got:     $r\n  stderr:  $error"
+    dltest_fail "$n" "  engine rc=$rc\n  pattern: $p\n  got: $out"
   fi
 }
 
 run_db_eq() {
-  local n="$1" s="$2" e="$3" expected_error="${4:-}" r error
-  if run_db "$n" "$s" "$expected_error" && [ "$(printf '%s\n' "$r" | tail -n 1)" = "$e" ]; then
-    PASS=$((PASS+1))
+  local db="$TMPROOT/$1.db"
+  rm -f "$db"
+  if [ -n "${4:-}" ]; then
+    run_test_error_lastline "$1" "$2" "$3" "$db" "$4"
   else
-    FAIL=$((FAIL+1))
-    ERRORS="$ERRORS\nFAIL: $n\n  expected: $e\n  got:      $r\n  stderr:   $error"
+    run_test_lastline "$1" "$2" "$3" "$db"
   fi
+  rm -f "$db"
 }
 
 run_db_error() {
-  local n="$1" s="$2" e="$3" r error
-  if run_db "$n" "$s" "$e"; then
-    PASS=$((PASS+1))
-  else
-    FAIL=$((FAIL+1))
-    ERRORS="$ERRORS\nFAIL: $n\n  expected error: $e\n  stdout: $r\n  stderr: $error"
-  fi
+  local db="$TMPROOT/$1.db"
+  rm -f "$db"
+  run_test_error_match "$1" "$2" "^Error near line [0-9]+: $3$" "$db"
+  rm -f "$db"
 }
 
 echo "=== Doltlite Rebase Schema Tests ==="
@@ -148,17 +134,19 @@ SELECT dolt_rebase('main');
   db="$TMPROOT/reopen.db"
   rm -f "$db"
   setup_ok=0
-  if r=$(printf ".bail on\n%s\nSELECT dolt_rebase('main');\n" "$INDEX_SETUP" | perl -e 'alarm(10);exec @ARGV' "$DOLTLITE" "$db" 2>&1) \
+  if r=$(dltest_run_sql "$INDEX_SETUP
+SELECT dolt_rebase('main');" "$db" bail) \
      && [ "$(printf '%s\n' "$r" | tail -n 1)" = "Successfully rebased and updated refs/heads/feat" ]; then
     setup_ok=1
   fi
   if [ "$setup_ok" -eq 1 ] \
-     && r=$(printf ".bail on\n.headers off\n.mode list\nSELECT count(*) FROM pragma_index_list('b') WHERE name='idx_b_v';\n" | "$DOLTLITE" "$db" 2>&1) \
+     && r=$(dltest_run_sql ".headers off
+.mode list
+SELECT count(*) FROM pragma_index_list('b') WHERE name='idx_b_v';" "$db" bail) \
      && [ "$r" = "0" ]; then
-    PASS=$((PASS+1))
+    dltest_pass
   else
-    FAIL=$((FAIL+1))
-    ERRORS="$ERRORS\nFAIL: rebase_schema_disjoint_idx_feat_reopen_current_dolt_behavior\n  expected: 0\n  got:      $r"
+    dltest_fail "rebase_schema_disjoint_idx_feat_reopen_current_dolt_behavior" "  expected: 0\n  got:      $r"
   fi
 }
 
@@ -619,10 +607,4 @@ SELECT (SELECT group_concat(id || '=' || flex, ',') FROM t INDEXED BY t_trail WH
   || '|' || (SELECT integrity_check FROM pragma_integrity_check LIMIT 1);
 " "0=base,5=upstream|CREATE INDEX t_trail ON t(flex)|ok"
 
-echo ""
-echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"
-if [ $FAIL -gt 0 ]; then
-  echo -e "$ERRORS"
-  exit 1
-fi
-echo "__SUITE_COMPLETE__"
+dltest_finish
