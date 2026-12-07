@@ -28,7 +28,12 @@ static void cacheTrim(ProllyCache*, i64);
 ** PROLLY_CACHE_SCAN_HOLD lookups: point reads between its runs must not push
 ** out its prefixes. */
 #define PROLLY_CACHE_INTERNAL_DIV 4
-#define PROLLY_CACHE_SCAN_HOLD 16384
+#define PROLLY_CACHE_EVICT_COOLDOWN 16
+
+static void cacheBumpEvictGen(ProllyCache *cache){
+  if( ++cache->evictGen==0 ) cache->evictGen = 1;
+  cache->nEvictCooldown = PROLLY_CACHE_EVICT_COOLDOWN;
+}
 
 static int cacheHashBucket(const ProllyCache *cache, const ProllyHash *hash){
   u32 h;
@@ -62,7 +67,7 @@ static void lruInsertHead(ProllyCache *cache, ProllyCacheEntry *pEntry){
 
 static i64 cacheEntryBytes(const ProllyCacheEntry *p){
   return sqlite3_msize((void*)p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-       + sqlite3_msize(p->pPacked);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild);
 }
 
 static void cacheEntryFreeData(ProllyCacheEntry *p){
@@ -75,6 +80,9 @@ static void cacheEntryFreeData(ProllyCacheEntry *p){
   p->pData = 0;
   sqlite3_free(p->pPacked);
   p->pPacked = 0;
+  sqlite3_free(p->apChild);
+  p->apChild = 0;
+  p->childGen = 0;
 }
 
 /* Evicting a chunk read ahead before its cursor reached it means the main
@@ -130,8 +138,13 @@ static u8 *cachePadOwnedData(
   ProllyCacheEntry *pEntry,
   int *pRc
 ){
-  u8 *pPadded = (u8*)sqlite3_realloc64(
-      pData, (u64)nDataPhys + PROLLY_NODE_BUFFER_SLOP);
+  u64 nNeed = (u64)nDataPhys + PROLLY_NODE_BUFFER_SLOP;
+  u8 *pPadded;
+  if( pData && sqlite3_msize(pData)>=nNeed ){
+    memset(pData + nDataPhys, 0, PROLLY_NODE_BUFFER_SLOP);
+    return pData;
+  }
+  pPadded = (u8*)sqlite3_realloc64(pData, nNeed);
   if( pPadded==0 ){
     sqlite3_free(pData);
     sqlite3_free(pEntry);
@@ -198,6 +211,7 @@ int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
 
   memset(cache, 0, sizeof(*cache));
   cache->nMaxByte = MAX(nMaxByte, 4096);
+  cache->evictGen = 1;
   cache->nUsed = 0;
 
   cache->nBucket = nBucket;
@@ -232,15 +246,74 @@ static ProllyCacheEntry *cacheFind(ProllyCache *cache, const ProllyHash *hash){
   return pEntry;
 }
 
+void prollyCacheTouchEntry(ProllyCache *cache, ProllyCacheEntry *pEntry){
+  pEntry->iTouch = ++cache->iClock;
+  if( pEntry->pLruPrev!=lruHeadFor(cache, pEntry) ){
+    lruRemove(pEntry);
+    lruInsertHead(cache, pEntry);
+  }
+  if( cache->nByte>cache->nMaxByte ) cacheTrim(cache, cache->nMaxByte);
+}
+
+void prollyCacheSetChild(
+  ProllyCache *cache,
+  ProllyCacheEntry *pParent,
+  int slot,
+  ProllyCacheEntry *pChild
+){
+  int nItems;
+  if( pParent->bTransient || pChild->bTransient || pParent->node.level==0 ){
+    return;
+  }
+  nItems = pParent->node.nItems;
+  if( slot<0 || slot>=nItems ) return;
+  if( pParent->childGen!=cache->evictGen ){
+    if( cache->nEvictCooldown ){
+      cache->nEvictCooldown--;
+      return;
+    }
+    if( !pParent->apChild ){
+      i64 nNeed = (i64)nItems * (i64)sizeof(ProllyCacheEntry *);
+      ProllyCacheEntry **ap;
+      i64 nActual;
+      if( cache->nByte + nNeed > cache->nMaxByte ) return;
+      if( pParent->bPointInternal
+       && cache->nInternal + nNeed
+          > cache->nMaxByte / PROLLY_CACHE_INTERNAL_DIV ){
+        return;
+      }
+      sqlite3BeginBenignMalloc();
+      ap = (ProllyCacheEntry **)sqlite3_malloc64((u64)nNeed);
+      sqlite3EndBenignMalloc();
+      if( !ap ) return;
+      nActual = sqlite3_msize(ap);
+      if( cache->nByte + nActual > cache->nMaxByte
+       || (pParent->bPointInternal
+           && cache->nInternal + nActual
+              > cache->nMaxByte / PROLLY_CACHE_INTERNAL_DIV) ){
+        sqlite3_free(ap);
+        return;
+      }
+      pParent->apChild = ap;
+      cache->nByte += nActual;
+      if( pParent->bPointInternal ) cache->nInternal += nActual;
+    }
+    memset(pParent->apChild, 0, (size_t)nItems * sizeof(ProllyCacheEntry *));
+    pParent->childGen = cache->evictGen;
+  }
+  pParent->apChild[slot] = pChild;
+}
+
 static ProllyCacheEntry *cacheGet(
   ProllyCache *cache, const ProllyHash *hash, int bScan, int bPrefix
 ){
   ProllyCacheEntry *pEntry = cacheFind(cache, hash);
+  int bDecoded = 0;
   if( bScan ) cache->nScanHold = PROLLY_CACHE_SCAN_HOLD;
   else if( cache->nScanHold ) cache->nScanHold--;
   if( !pEntry ) return 0;
   if( pEntry->node.nValuePrefix && !bPrefix ) return 0;
-  if( pEntry->pPacked && !pEntry->pData ){
+  if( !pEntry->pData && pEntry->pPacked ){
     ProllyNode node;
     int nPrefix = pEntry->node.nValuePrefix;
     int n = pEntry->node.nDataPhys;
@@ -278,23 +351,22 @@ static ProllyCacheEntry *cacheGet(
     pEntry->node = node;
     pEntry->pData = pData;
     cache->nByte += sqlite3_msize(pData);
+    bDecoded = 1;
   }
   /* A point read is not a large scan. A write scan's mark stays, so its
   ** leaf can still drop a text key when it is evicted. */
-  if( !bScan ){
+  if( !bScan
+   && (pEntry->bScanOnly & (PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP)) ){
     pEntry->bScanOnly &= (u8)~(PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP);
   }
   pEntry->nRef++;
-  pEntry->iTouch = ++cache->iClock;
-  if( pEntry->bReadAheadUnused && cache->nReadAheadStarved ){
-    cache->nReadAheadStarved--;
+  if( pEntry->bReadAheadUnused ){
+    if( cache->nReadAheadStarved ) cache->nReadAheadStarved--;
+    pEntry->bReadAheadUnused = 0;
   }
-  pEntry->bReadAheadUnused = 0;
-  if( pEntry->pLruPrev!=lruHeadFor(cache, pEntry) ){
-    lruRemove(pEntry);
-    lruInsertHead(cache, pEntry);
+  if( bDecoded || prollyCacheUnderPressure(cache) ){
+    prollyCacheTouchEntry(cache, pEntry);
   }
-  if( cache->nByte>cache->nMaxByte ) cacheTrim(cache, cache->nMaxByte);
   return pEntry;
 }
 
@@ -470,6 +542,7 @@ static int cacheKeepPrefixes(ProllyCache *cache, ProllyCacheEntry *pEntry){
     cache->nByte -= sqlite3_msize(pEntry->pData);
     sqlite3_free(pEntry->pData);
     pEntry->pData = 0;
+    cacheBumpEvictGen(cache);
     lruRemove(pEntry);
     lruInsertHead(cache, pEntry);
     return 1;
@@ -643,6 +716,7 @@ static int cacheKeepPrefixes(ProllyCache *cache, ProllyCacheEntry *pEntry){
     pEntry->pData = 0;
   }
 
+  cacheBumpEvictGen(cache);
   lruRemove(pEntry);
   lruInsertHead(cache, pEntry);
   return 1;
@@ -729,6 +803,7 @@ static void cacheEvictUnlinkData(ProllyCache *cache, ProllyCacheEntry *pEntry){
   if( pEntry->pPacked ) cache->nSharedPrefix--;
   cache->nUsed--;
   cacheEntryFreeData(pEntry);
+  cacheBumpEvictGen(cache);
 }
 
 static ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
@@ -878,6 +953,7 @@ static void cacheRehash(ProllyCache *cache, int nBucket){
 void prollyCacheShrink(ProllyCache *cache){
   if( cache->aBucket==0 ) return;
   cacheTrim(cache, 0);
+  cacheBumpEvictGen(cache);
   if( cache->nUsed==0 && cache->nBucket>16 ) cacheRehash(cache, 16);
 }
 
@@ -885,7 +961,7 @@ void prollyCacheSetBudget(ProllyCache *cache, i64 nMaxByte){
   int nBucket = cache->nBucket;
   cache->nMaxByte = MAX(nMaxByte, 4096);
   while( nBucket>16
-      && (i64)nBucket*sizeof(*cache->aBucket)>cache->nMaxByte/16 ){
+      && (i64)nBucket*(i64)sizeof(*cache->aBucket)>cache->nMaxByte/16 ){
     nBucket /= 2;
   }
   if( nBucket!=cache->nBucket ){
@@ -973,14 +1049,17 @@ static ProllyCacheEntry *cacheInsert(
       cache->nByte -= cacheEntryBytes(pOld);
       cache->nUsed--;
       if( pOld->pPacked ) cache->nSharedPrefix--;
+      cacheBumpEvictGen(cache);
       /* Other cursors may still borrow the prefix buffer. */
       pOld->bTransient = 1;
       prollyCacheRelease(cache, pOld);
     }
   }
 
-  if( cache->nUsed/2>=cache->nBucket && cache->nBucket<0x40000000
-      && (i64)cache->nBucket*2*sizeof(*cache->aBucket)<=cache->nMaxByte/16 ){
+  if( ((!prollyCacheUnderPressure(cache) && cache->nUsed>=cache->nBucket)
+       || cache->nUsed/2>=cache->nBucket)
+      && cache->nBucket<0x40000000
+      && (i64)cache->nBucket*2*(i64)sizeof(*cache->aBucket)<=cache->nMaxByte/16 ){
     cacheRehash(cache, cache->nBucket*2);
   }
   iBucket = cacheHashBucket(cache, hash);
@@ -1041,15 +1120,19 @@ ProllyCacheEntry *prollyCachePutTransientOwned(
 static int cacheIsWideLeaf(const ProllyCacheEntry *p){
   return p->node.level==0 && !p->node.nValuePrefix && p->pData
       && p->node.nItems>0
-      && p->node.nData/p->node.nItems>=PROLLY_CACHE_WIDE_VALUE;
+      && p->node.nData>=(i64)p->node.nItems*PROLLY_CACHE_WIDE_VALUE;
 }
 
 void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry){
   assert( entry->nRef>0 );
-  entry->nRef--;
+  if( --entry->nRef>0 ) return;
+  if( entry->bTransient ){
+    cacheEntryFree(entry);
+    return;
+  }
   /* A read-ahead leaf stays whole until a cursor has read it once. */
-  if( entry->nRef==0 && !entry->bTransient && !entry->bReadAheadUnused
-   && entry->bAllowPrefix && cacheIsWideLeaf(entry) ){
+  if( entry->bAllowPrefix && !entry->bReadAheadUnused
+   && cacheIsWideLeaf(entry) ){
     if( !entry->bWideFull ){
       lruRemove(entry);
       entry->bWideFull = 1;
@@ -1059,9 +1142,7 @@ void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry){
     cacheDrainWide(cache, cache->nMaxByte/PROLLY_CACHE_WIDE_WINDOW_DIV,
                    cache->nMaxByte);
   }
-  if( entry->nRef==0 && entry->bTransient ){
-    cacheEntryFree(entry);
-  }else if( entry->nRef==0 && cache->nByte>cache->nMaxByte ){
+  if( cache->nByte>cache->nMaxByte ){
     cacheTrim(cache, cache->nMaxByte);
   }
 }
