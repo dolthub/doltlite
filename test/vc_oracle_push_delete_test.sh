@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
-DOLTLITE=$(vc_oracle_resolve_binary "${1:-build/doltlite}")
-DOLT=$(vc_oracle_resolve_binary "${2:-dolt}")
-vc_oracle_check_dolt_version "$DOLT"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-vc_oracle_init_execution "$TMPROOT"
-pass=0
-fail=0
-FAILED_NAMES=""
+DOLTLITE="${DOLTLITE:-build/doltlite}"
+vc_oracle_setup --resolve-bins "$@" || exit 1
 mkdir -p "$TMPROOT/dt" "$TMPROOT/dt_remote"
 (cd "$TMPROOT/dt" && vc_oracle_init_repo)
 
