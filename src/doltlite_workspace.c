@@ -6,6 +6,8 @@
 #include "prolly_mutate.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_add_int.h"
 #include "vdbeInt.h"
 
 #include <string.h>

@@ -7,6 +7,7 @@
 #include "prolly_cache.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_merge_api.h"
 #include "doltlite_record.h"
 #include "doltlite_constraint_violations.h"
 #include "prolly_diff.h"

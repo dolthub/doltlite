@@ -2,6 +2,7 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include "doltlite_constraint_violations.h"
 #include "doltlite_ignore.h"
 

@@ -8,6 +8,7 @@
 
 #include "doltlite_ancestor.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include <string.h>
 #include <time.h>
 

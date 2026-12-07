@@ -16,6 +16,8 @@
 
 #include "chunk_store_int.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 
 typedef struct GcSlots GcSlots;
 struct GcSlots {

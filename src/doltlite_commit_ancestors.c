@@ -8,6 +8,7 @@
 #include "chunk_store.h"
 
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include <string.h>
 
 #define CA_IDX_COMMIT_EQ 0x01

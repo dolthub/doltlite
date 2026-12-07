@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_merge_int.h"
+#include "doltlite_test_hooks.h"
 
 /* Rewrite theirs' records into merged column order so cell-level merge
 ** reads added columns at the right ordinal. Missing fields take declared

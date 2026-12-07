@@ -38,6 +38,17 @@ struct DoltliteVtabCursorCommon {
   u64 keyHash;
 };
 
+typedef struct DoltlitePkRange DoltlitePkRange;
+struct DoltlitePkRange {
+  i64 pkLo;
+  i64 pkHi;
+  int hasPkLo;
+  int hasPkHi;
+  int pkLoStrict;
+  int pkHiStrict;
+  int isEmpty;            /* NULL bound: scan matches nothing. */
+};
+
 typedef struct DoltlitePkScan DoltlitePkScan;
 struct DoltlitePkScan {
   DoltlitePkRange pkRange;
@@ -148,5 +159,62 @@ int doltliteVtabSetNotFoundError(
   const char *zFmt,
   ...
 );
+
+int doltliteBestIndexIntPkRange(
+  sqlite3_index_info *pInfo,
+  int iPkCol,
+  int idxEq,
+  int idxGe,
+  int idxLe,
+  int idxGt,
+  int idxLt,
+  double fullCost,
+  sqlite3_int64 fullRows,
+  double eqCost,
+  sqlite3_int64 eqRows,
+  double rangeCost,
+  sqlite3_int64 rangeRows,
+  int *pnArg
+);
+int doltliteDeclareVtab(sqlite3 *db, const char *zSchema);
+
+/* The name doltliteAppendDisambiguatedColumnList gives column iName: the
+** prefixed name, suffixed with _1, _2, ... while it collides with another
+** column or a reserved name. NULL on OOM; the caller frees it. */
+char *doltliteDisambiguatedColumnName(
+  char *const *azName,
+  int nName,
+  int iName,
+  const char *zPrefix,
+  const char *const *azReserved,
+  int nReserved
+);
+int doltliteAppendDisambiguatedColumnList(
+  sqlite3_str *pStr,
+  char *const *azName,
+  int nName,
+  const char *zPrefix,
+  const char *zSep,
+  const char *const *azReserved,
+  int nReserved,
+  int iIntegerPk,
+  char *const *azDecl
+);
+
+#define DOLTLITE_LOAD_ROOT_EXACT   0x01
+#define DOLTLITE_LOAD_ROOT_WORKING 0x02
+
+int doltliteVtabLoadTableRootOrEmpty(
+  sqlite3_vtab *pVtab,
+  sqlite3 *db,
+  const ProllyHash *pCatHash,
+  const char *zTableName,
+  int loadFlags,
+  ProllyHash *pRoot,
+  u8 *pFlags,
+  ProllyHash *pSchemaHash,
+  int *pFound
+);
+const sqlite3_module *doltliteHistoryTableModule(void);
 
 #endif

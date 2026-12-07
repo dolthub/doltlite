@@ -2,6 +2,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_vtab_util.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 #include "doltlite_ancestor.h"
 #include "doltlite_conflicts_int.h"
 #include "doltlite_framed.h"

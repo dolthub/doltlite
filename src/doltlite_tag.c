@@ -6,6 +6,8 @@
 #include "chunk_store.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 #include "doltlite_branch_int.h"
 #include <string.h>
 #include <time.h>

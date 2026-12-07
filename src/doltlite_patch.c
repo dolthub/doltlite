@@ -1,6 +1,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_patch_int.h"
+#include "doltlite_register.h"
+#include "doltlite_diff_vtab.h"
 #include "doltlite_vtab_util.h"
 #include "record_codec.h"
 #include "prolly_cursor.h"

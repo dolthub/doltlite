@@ -14,6 +14,7 @@
 #include "prolly_cache.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_merge_api.h"
 #include "sortkey.h"
 
 #include <string.h>

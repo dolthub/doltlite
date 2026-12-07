@@ -1,6 +1,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_merge_int.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 #include "vdbeInt.h"
 #include "doltlite_ancestor.h"
 #include "doltlite_constraint_violations.h"

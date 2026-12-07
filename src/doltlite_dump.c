@@ -5,6 +5,8 @@
 #include "prolly_node.h"
 #include "prolly_cursor.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 #include "doltlite_export_int.h"
 #include <math.h>
 

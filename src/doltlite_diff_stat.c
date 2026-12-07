@@ -11,6 +11,8 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_diff_vtab.h"
 #include "doltlite_ignore.h"
 #include <stddef.h>
 #include <string.h>
