@@ -102,6 +102,9 @@ SELECT dolt_commit('--gpg-sign=KEY3','-a','-m','keyed');"
 sign_case "gpg_sign_then_key" \
   "INSERT INTO t VALUES(1);
 SELECT dolt_commit('-a','-m','keyed','--gpg-sign','KEY4');"
+sign_case "S_with_attached_key" \
+  "INSERT INTO t VALUES(1);
+SELECT dolt_commit('-SKEY5','-a','-m','keyed');"
 sign_case "S_before_an_option_takes_no_key" \
   "INSERT INTO t VALUES(1);
 SELECT dolt_commit('-a','-S','-m','signed');"

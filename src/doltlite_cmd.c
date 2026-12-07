@@ -1184,7 +1184,7 @@ int doltliteCmdParseArgs(
         }
         rc = cmdSetOption(ctx, pOption,
             pOption->zLong ? pOption->zLong : zOpt,
-            (pOption->eType==DOLTLITE_CMD_OPTION_VALUE && zArg[j+1])
+            (pOption->eType!=DOLTLITE_CMD_OPTION_FLAG && zArg[j+1])
                 ? zArg+j+1 : 0,
             argc, argv, &i);
         if( rc!=SQLITE_OK ){
@@ -1192,6 +1192,9 @@ int doltliteCmdParseArgs(
           return rc;
         }
         if( pOption->eType==DOLTLITE_CMD_OPTION_VALUE ) break;
+        if( pOption->eType==DOLTLITE_CMD_OPTION_OPTIONAL_VALUE && zArg[j+1] ){
+          break;
+        }
       }
       continue;
     }
