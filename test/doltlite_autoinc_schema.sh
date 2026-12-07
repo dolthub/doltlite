@@ -4,10 +4,8 @@
 echo "=== DoltLite AUTOINCREMENT is per schema, not per table name ==="
 echo ""
 
-DB=/tmp/test_doltlite_autoinc_schema_$$.db
-OTHER=/tmp/test_doltlite_autoinc_schema_other_$$.db
-rm -f "$DB" "$OTHER"
-trap 'rm -f "$DB" "$OTHER"' EXIT
+DB="$DLTEST_TMPDIR/test_doltlite_autoinc_schema.db"
+OTHER="$DLTEST_TMPDIR/test_doltlite_autoinc_schema_other.db"
 
 run_test "temp_same_name_starts_at_1" "
 CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);

@@ -68,8 +68,7 @@ verify_commit() {
   rm -f "$db.headcopy"
 }
 
-TDIR=$(mktemp -d /tmp/idxvc.XXXXXX)
-trap 'rm -rf "$TDIR"' EXIT
+TDIR="$DLTEST_TMPDIR"
 N=0
 newdb() { N=$((N+1)); DB="$TDIR/m$N.db"; }
 

@@ -13,8 +13,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-ckpt-runs.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$DLTEST_TMPDIR"
 export DOLTLITE_WAL_CHECKPOINT_CHUNKS=16
 
 inserts() {

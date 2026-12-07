@@ -4,7 +4,7 @@
 
 echo "=== Doltlite Branch Tests (Per-Session) ==="
 echo ""
-DB=/tmp/test_branch_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_branch.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test "default_branch" "SELECT active_branch();" "main" "$DB"
@@ -32,51 +32,51 @@ run_test "force_delete_branch" "SELECT dolt_branch('-D','feature');" "0" "$DB"
 run_test "one_branch" "SELECT count(*) FROM dolt_branches;" "1" "$DB"
 run_test_error_match "checkout_gone" "SELECT dolt_checkout('feature');" "no such branch or table" "$DB"
 
-DB2=/tmp/test_branch2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_branch2.db"; rm -f "$DB2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init'); UPDATE t SET v='dirty' WHERE id=1; SELECT dolt_checkout('t');" | $DOLTLITE "$DB2" > /dev/null 2>&1
 run_test "checkout_table_persists_across_reopen" "SELECT v FROM t WHERE id=1;" "base" "$DB2"
 
-DB2B=/tmp/test_branch2b_$$.db; rm -f "$DB2B"
+DB2B="$DLTEST_TMPDIR/test_branch2b.db"; rm -f "$DB2B"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_checkout('-b','feature'); INSERT INTO t VALUES(2,'feature'); SELECT dolt_commit('-A','-m','feature'); SELECT dolt_checkout('main'); SELECT dolt_checkout('feature','t');" | $DOLTLITE "$DB2B" > /dev/null 2>&1
 run_test "checkout_table_from_branch_ref_persists_across_reopen" "SELECT count(*) FROM t;" "2" "$DB2B"
 
-DB2C=/tmp/test_branch2c_$$.db; rm -f "$DB2C"
+DB2C="$DLTEST_TMPDIR/test_branch2c.db"; rm -f "$DB2C"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES(1,'base_a'); INSERT INTO b VALUES(1,'base_b'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_tag('v1'); UPDATE a SET v='main_a' WHERE id=1; UPDATE b SET v='main_b' WHERE id=1; SELECT dolt_commit('-A','-m','c2'); SELECT dolt_checkout('v1','a','b'); CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t SELECT id, v FROM a UNION ALL SELECT id+10, v FROM b;" | $DOLTLITE "$DB2C" > /dev/null 2>&1
 run_test "checkout_table_from_tag_ref_persists_across_reopen" "SELECT group_concat(v, ',') FROM (SELECT v FROM t ORDER BY id);" "base_a,base_b" "$DB2C"
 
-DB2D=/tmp/test_branch2d_$$.db; rm -f "$DB2D"
+DB2D="$DLTEST_TMPDIR/test_branch2d.db"; rm -f "$DB2D"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES(1,'base_a'); INSERT INTO b VALUES(1,'base_b'); SELECT dolt_commit('-A','-m','init'); UPDATE a SET v='main_a' WHERE id=1; UPDATE b SET v='main_b' WHERE id=1; SELECT dolt_commit('-A','-m','c2'); SELECT dolt_checkout(dolt_hashof('HEAD~1'),'a','b'); CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t SELECT id, v FROM a UNION ALL SELECT id+10, v FROM b;" | $DOLTLITE "$DB2D" > /dev/null 2>&1
 run_test "checkout_table_from_raw_hash_persists_across_reopen" "SELECT group_concat(v, ',') FROM (SELECT v FROM t ORDER BY id);" "base_a,base_b" "$DB2D"
 
-DB2E=/tmp/test_branch2e_$$.db; rm -f "$DB2E"
+DB2E="$DLTEST_TMPDIR/test_branch2e.db"; rm -f "$DB2E"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES(1,'base_a'); INSERT INTO b VALUES(1,'base_b'); SELECT dolt_commit('-A','-m','init'); UPDATE a SET v='main_a' WHERE id=1; UPDATE b SET v='main_b' WHERE id=1; SELECT dolt_commit('-A','-m','c2'); SELECT dolt_checkout('HEAD^1','a','b'); CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t SELECT id, v FROM a UNION ALL SELECT id+10, v FROM b;" | $DOLTLITE "$DB2E" > /dev/null 2>&1
 run_test "checkout_table_from_first_parent_ref_persists_across_reopen" "SELECT group_concat(v, ',') FROM (SELECT v FROM t ORDER BY id);" "base_a,base_b" "$DB2E"
 
-DB2F=/tmp/test_branch2f_$$.db; rm -f "$DB2F"
+DB2F="$DLTEST_TMPDIR/test_branch2f.db"; rm -f "$DB2F"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES(1,'base_a'); INSERT INTO b VALUES(1,'base_b'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_checkout('-b','feature'); INSERT INTO a VALUES(2,'feat_a'); INSERT INTO b VALUES(2,'feat_b'); SELECT dolt_commit('-A','-m','c2f'); SELECT dolt_checkout('main'); INSERT INTO a VALUES(3,'main_a'); INSERT INTO b VALUES(3,'main_b'); SELECT dolt_commit('-A','-m','c2m'); SELECT dolt_merge('feature'); SELECT dolt_checkout('HEAD^2','a','b'); CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t SELECT id, v FROM a UNION ALL SELECT id+10, v FROM b;" | $DOLTLITE "$DB2F" > /dev/null 2>&1
 run_test "checkout_table_from_second_parent_ref_persists_across_reopen" "SELECT group_concat(v, ',') FROM (SELECT v FROM t ORDER BY id);" "base_a,feat_a,base_b,feat_b" "$DB2F"
 
-DB2G=/tmp/test_branch2g_$$.db; rm -f "$DB2G"
+DB2G="$DLTEST_TMPDIR/test_branch2g.db"; rm -f "$DB2G"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES(1,'base_a'); INSERT INTO b VALUES(1,'base_b'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_checkout('-b','feature'); INSERT INTO a VALUES(2,'feat_a'); INSERT INTO b VALUES(2,'feat_b'); SELECT dolt_commit('-A','-m','c2f'); SELECT dolt_checkout('main'); INSERT INTO a VALUES(3,'main_a'); INSERT INTO b VALUES(3,'main_b'); SELECT dolt_commit('-A','-m','c2m'); SELECT dolt_merge('feature'); SELECT dolt_checkout(dolt_hashof('HEAD^2'),'a','b'); CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t SELECT id, v FROM a UNION ALL SELECT id+10, v FROM b;" | $DOLTLITE "$DB2G" > /dev/null 2>&1
 run_test "checkout_table_from_raw_second_parent_hash_persists_across_reopen" "SELECT group_concat(v, ',') FROM (SELECT v FROM t ORDER BY id);" "base_a,feat_a,base_b,feat_b" "$DB2G"
 
-DB2H=/tmp/test_branch2h_$$.db; rm -f "$DB2H"
+DB2H="$DLTEST_TMPDIR/test_branch2h.db"; rm -f "$DB2H"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO a VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); DROP TABLE a; SELECT dolt_commit('-A','-m','drop a'); SELECT dolt_checkout('HEAD~1','a');" | $DOLTLITE "$DB2H" > /dev/null 2>&1
 run_test "checkout_dropped_table_restores_rows_across_reopen" "SELECT count(*) FROM a;" "1" "$DB2H"
 run_test "checkout_dropped_table_restores_schema_across_reopen" "SELECT group_concat(name || ':' || type, '|') FROM pragma_table_info('a');" "id:INTEGER|s:TEXT" "$DB2H"
 
-DB2I=/tmp/test_branch2i_$$.db; rm -f "$DB2I"
+DB2I="$DLTEST_TMPDIR/test_branch2i.db"; rm -f "$DB2I"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO a VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); DROP TABLE a; CREATE TABLE a(k INTEGER PRIMARY KEY, n INTEGER); INSERT INTO a VALUES(7,70); SELECT dolt_commit('-A','-m','recreate a'); SELECT dolt_checkout('HEAD~1','a');" | $DOLTLITE "$DB2I" > /dev/null 2>&1
 run_test "checkout_recreated_table_restores_rows_across_reopen" "SELECT group_concat(id || ':' || s, ',') FROM a;" "1:base" "$DB2I"
 run_test "checkout_recreated_table_restores_schema_across_reopen" "SELECT group_concat(name || ':' || type, '|') FROM pragma_table_info('a');" "id:INTEGER|s:TEXT" "$DB2I"
 
-DB3=/tmp/test_branch3_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_branch3.db"; rm -f "$DB3"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','i');" | $DOLTLITE "$DB3" > /dev/null 2>&1
 echo "SELECT dolt_branch('b2');" | $DOLTLITE "$DB3" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2);" | $DOLTLITE "$DB3" > /dev/null 2>&1
 run_test "dirty_checkout" "SELECT dolt_checkout('b2');" "0" "$DB3"
 
-DB4=/tmp/test_branch4_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_branch4.db"; rm -f "$DB4"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 
 echo "INSERT INTO t VALUES(2,'b'); SELECT dolt_add('-A'); SELECT dolt_reset('--hard');" | $DOLTLITE "$DB4" > /dev/null 2>&1
@@ -86,13 +86,13 @@ run_test "active_after_hard_reset" "SELECT active_branch();" "feat" "$DB4/feat"
 
 run_test "checkout_back_after_hard_reset" "SELECT dolt_checkout('main');" "0" "$DB4"
 
-DB5=/tmp/test_branch5_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_branch5.db"; rm -f "$DB5"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2); SELECT dolt_reset('--hard');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 echo "SELECT dolt_branch('b2');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 run_test "checkout_after_hard_reset_no_stage" "SELECT dolt_checkout('b2');" "0" "$DB5"
 
-DB6=/tmp/test_branch6_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_branch6.db"; rm -f "$DB6"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2); SELECT dolt_reset('--hard');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(3); SELECT dolt_reset('--hard');" | $DOLTLITE "$DB6" > /dev/null 2>&1
@@ -100,20 +100,20 @@ echo "INSERT INTO t VALUES(4); SELECT dolt_reset('--hard');" | $DOLTLITE "$DB6" 
 echo "SELECT dolt_branch('b3');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 run_test "checkout_after_multi_hard_reset" "SELECT dolt_checkout('b3');" "0" "$DB6"
 
-DB7=/tmp/test_branch7_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_branch7.db"; rm -f "$DB7"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2); SELECT dolt_reset('--hard');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(99);" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "SELECT dolt_branch('b4');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 run_test "dirty_after_hard_reset_new_changes" "SELECT dolt_checkout('b4');" "0" "$DB7"
 
-DB8=/tmp/test_branch8_$$.db; rm -f "$DB8"
+DB8="$DLTEST_TMPDIR/test_branch8.db"; rm -f "$DB8"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB8" > /dev/null 2>&1
 echo "CREATE TABLE extra(y); SELECT dolt_reset('--hard');" | $DOLTLITE "$DB8" > /dev/null 2>&1
 echo "SELECT dolt_branch('b5');" | $DOLTLITE "$DB8" > /dev/null 2>&1
 run_test "checkout_after_schema_change_hard_reset" "SELECT dolt_checkout('b5');" "0" "$DB8"
 
-DB9=/tmp/test_branch9_$$.db; rm -f "$DB9"
+DB9="$DLTEST_TMPDIR/test_branch9.db"; rm -f "$DB9"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB9" > /dev/null 2>&1
 
 run_test "checkout_b_creates" "SELECT dolt_checkout('-b','newbr');" "0" "$DB9"
@@ -133,7 +133,7 @@ run_test_error_match "move_empty_source" "SELECT dolt_branch('-m','','renamed');
 run_test_error_match "move_empty_dest" "SELECT dolt_branch('-m','main','');" "branch name required" "$DB9"
 run_test_error_match "checkout_b_empty_name" "SELECT dolt_checkout('-b','');" "branch name required" "$DB9"
 
-DB10=/tmp/test_branch10_$$.db; rm -f "$DB10"
+DB10="$DLTEST_TMPDIR/test_branch10.db"; rm -f "$DB10"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB10" > /dev/null 2>&1
 echo "SELECT dolt_checkout('-b','other');" | $DOLTLITE "$DB10" > /dev/null 2>&1
 
@@ -146,7 +146,7 @@ run_test "old_default_name_gone" "SELECT count(*) FROM dolt_branches WHERE name=
 
 run_test "reopen_after_blocked_ops_active" "SELECT active_branch();" "other" "$DB10/other"
 
-DB11=/tmp/test_branch11_$$.db; rm -f "$DB11"
+DB11="$DLTEST_TMPDIR/test_branch11.db"; rm -f "$DB11"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB11" > /dev/null 2>&1
 echo "SELECT dolt_branch('feat');" | $DOLTLITE "$DB11" > /dev/null 2>&1
 run_test "rename_non_main_works" "SELECT dolt_branch('-m','feat','renamed');" "0" "$DB11"
@@ -155,11 +155,11 @@ run_test "delete_non_main_works" "SELECT dolt_branch('-d','renamed');" "0" "$DB1
 
 run_test "copy_from_main_works" "SELECT dolt_branch('-c','main','snapshot');" "0" "$DB11"
 
-DB12=/tmp/test_branch12_$$.db; rm -f "$DB12"
+DB12="$DLTEST_TMPDIR/test_branch12.db"; rm -f "$DB12"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); INSERT INTO t VALUES(2,'c2'); SELECT dolt_commit('-A','-m','c2'); SELECT dolt_tag('v1','HEAD~1'); SELECT dolt_branch('from_tag','v1');" | $DOLTLITE "$DB12" > /dev/null 2>&1
 run_test "branch_from_tag_persists_across_reopen" "SELECT count(*) FROM t;" "1" "$DB12/from_tag"
 
-DB13=/tmp/test_branch13_$$.db; rm -f "$DB13"
+DB13="$DLTEST_TMPDIR/test_branch13.db"; rm -f "$DB13"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); SELECT dolt_branch('feature'); SELECT dolt_checkout('feature'); INSERT INTO t VALUES(2,'feat'); SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main'); INSERT INTO t VALUES(3,'main'); SELECT dolt_commit('-A','-m','main'); SELECT dolt_merge('feature'); SELECT dolt_branch('from_p1','HEAD^1'); SELECT dolt_branch('from_p2','HEAD^2'); SELECT dolt_branch('from_hash', dolt_hashof('HEAD^2'));" | $DOLTLITE "$DB13" > /dev/null 2>&1
 run_test "branch_from_first_parent_ref_persists_across_reopen" "SELECT count(*) FROM t;" "2" "$DB13/from_p1"
 run_test "branch_from_second_parent_ref_persists_across_reopen" "SELECT count(*) FROM t;" "2" "$DB13/from_p2"
@@ -171,7 +171,7 @@ run_test "checkout_b_raw_hash_documented_order_rows" "SELECT count(*) FROM t;" "
 run_test "checkout_b_raw_hash_flag_first" "SELECT dolt_checkout('-b','checkout_from_hash_flag_first',dolt_hashof('HEAD^1'));" "0" "$DB13"
 run_test "checkout_b_raw_hash_flag_first_rows" "SELECT count(*) FROM t;" "2" "$DB13/checkout_from_hash_flag_first"
 
-DB14=/tmp/test_branch14_$$.db; rm -f "$DB14"
+DB14="$DLTEST_TMPDIR/test_branch14.db"; rm -f "$DB14"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_branch('feature'); SELECT dolt_checkout('feature'); UPDATE t SET v='working' WHERE id=1; SELECT dolt_checkout('main');" | $DOLTLITE "$DB14" > /dev/null 2>&1
 run_test "inactive_branch_unstaged_changes_are_dirty" "SELECT dirty FROM dolt_branches WHERE name='feature';" "1" "$DB14"
 run_test "inactive_branch_peer_remains_clean" "SELECT dirty FROM dolt_branches WHERE name='main';" "0" "$DB14"
@@ -180,7 +180,7 @@ run_test "inactive_branch_staged_changes_are_dirty" "SELECT dirty FROM dolt_bran
 echo "SELECT dolt_checkout('feature'); SELECT dolt_commit('-m','feature change'); SELECT dolt_checkout('main');" | $DOLTLITE "$DB14" > /dev/null 2>&1
 run_test "inactive_branch_committed_changes_are_clean" "SELECT dirty FROM dolt_branches WHERE name='feature';" "0" "$DB14"
 
-DB15=/tmp/test_branch15_$$.db; rm -f "$DB15"
+DB15="$DLTEST_TMPDIR/test_branch15.db"; rm -f "$DB15"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init'); SELECT dolt_branch('one'); SELECT dolt_branch('two');" | $DOLTLITE "$DB15" > /dev/null 2>&1
 run_test "delete_multiple_branches" "SELECT dolt_branch('-d','one','two');" "0" "$DB15"
 run_test "delete_multiple_branches_removed" "SELECT count(*) FROM dolt_branches WHERE name IN ('one','two');" "0" "$DB15"
@@ -197,7 +197,7 @@ echo "SELECT dolt_branch('b1'); SELECT dolt_checkout('b1'); INSERT INTO t VALUES
 run_test "force_delete_duplicate_branch_names" "SELECT dolt_branch('-D','b1','b1');" "0" "$DB15"
 run_test "force_delete_duplicate_branch_names_removed" "SELECT count(*) FROM dolt_branches WHERE name='b1';" "0" "$DB15"
 
-DB16=/tmp/test_branch16_$$.db; rm -f "$DB16"
+DB16="$DLTEST_TMPDIR/test_branch16.db"; rm -f "$DB16"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init'); SELECT dolt_branch('feat');" | $DOLTLITE "$DB16" > /dev/null 2>&1
 run_test_error_match "create_case_variant_refused" "SELECT dolt_branch('Feat');" "already exists" "$DB16"
 run_test_error_match "copy_to_case_variant_refused" "SELECT dolt_branch('-c','main','MAIN');" "already exists" "$DB16"
@@ -210,7 +210,7 @@ run_test "case_variant_attempts_created_nothing" \
   "feat|main" "$DB16"
 run_test "distinct_name_still_creates" "SELECT dolt_branch('feature2');" "0" "$DB16"
 
-DB17=/tmp/test_branch17_$$.db; rm -f "$DB17"
+DB17="$DLTEST_TMPDIR/test_branch17.db"; rm -f "$DB17"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init'); SELECT dolt_branch('feat');" | $DOLTLITE "$DB17" > /dev/null 2>&1
 run_test "move_self_existing" "SELECT dolt_branch('-m','feat','feat');" "0" "$DB17"
 run_test "move_self_keeps_name" \
@@ -234,7 +234,7 @@ run_test "recased_default_branch_listed_once" \
   "SELECT group_concat(name,'|') FROM (SELECT name FROM dolt_branches ORDER BY name);" \
   "FEAT|MAIN" "$DB17"
 
-DB18=/tmp/test_branch18_$$.db; rm -f "$DB18"
+DB18="$DLTEST_TMPDIR/test_branch18.db"; rm -f "$DB18"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX t_v ON t(v); CREATE TABLE dst(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'v'),(2,'v'),(3,'v'),(4,'v'),(5,'v'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_branch('feat');" | $DOLTLITE "$DB18" > /dev/null 2>&1
 run_test_error_match "checkout_during_update_errors" \
   "UPDATE t SET v='upd' || CASE WHEN id=3 THEN dolt_checkout('feat') ELSE '' END;" \
@@ -257,7 +257,7 @@ run_test "checkout_during_delete_rolls_back_main" "SELECT count(*) FROM t;" "5" 
 run_test "checkout_during_delete_leaves_target_unchanged" \
   "SELECT count(*) FROM t;" "5" "$DB18/feat"
 
-DB19=/tmp/test_branch19_$$.db
+DB19="$DLTEST_TMPDIR/test_branch19.db"
 for op in "dolt_branch('-f','b1','main')" "dolt_branch('-c','-f','main','b1')"; do
   for maint in "SELECT 1" "VACUUM" "SELECT dolt_gc()"; do
     rm -f "$DB19"
@@ -282,7 +282,7 @@ SQL
   done
 done
 
-DB20=/tmp/test_branch20_$$.db
+DB20="$DLTEST_TMPDIR/test_branch20.db"
 LONGBR=$(printf 'g%.0s' $(seq 70))
 for br in g "$LONGBR"; do
 for peercommit in "" "SELECT dolt_commit('-am','peer');"; do
@@ -310,7 +310,7 @@ SQL
 done
 done
 
-DB21=/tmp/test_branch21_$$.db
+DB21="$DLTEST_TMPDIR/test_branch21.db"
 for spec in "reset:dolt_reset('--hard')" "reset:dolt_reset('t')" "merge:dolt_merge('feat')" \
             "revert:dolt_revert('HEAD')" "cherry-pick:dolt_cherry_pick('feat')" \
             "rebase:dolt_rebase('feat')" "clean:dolt_clean()" "pull:dolt_pull()"; do
@@ -325,7 +325,7 @@ for spec in "reset:dolt_reset('--hard')" "reset:dolt_reset('t')" "merge:dolt_mer
 3" "$DB21"
 done
 
-DB22=/tmp/test_branch_dirty_delete_$$.db
+DB22="$DLTEST_TMPDIR/test_branch_dirty_delete.db"
 rm -f "$DB22"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_commit('-Am','c1'); SELECT dolt_branch('feat'); SELECT dolt_branch('clean');" | $DOLTLITE "$DB22" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2,2);" | $DOLTLITE "$DB22/feat" > /dev/null 2>&1
@@ -336,7 +336,7 @@ esac
 if [ "$PRESENCE22" = 1 ]; then
   # Another process has feat checked out: -d and -m refuse, as Dolt refuses
   # a branch active in another session, and that process's rows survive.
-  READY22=/tmp/test_branch_in_use_ready_$$
+  READY22="$DLTEST_TMPDIR/test_branch_in_use_ready"
   rm -f "$READY22"
   ( printf "SELECT 'ready';\n"; sleep 60 ) | $DOLTLITE "$DB22/feat" > "$READY22" 2>&1 &
   HOLDER22=$!
@@ -362,7 +362,7 @@ run_test "delete_clean_branch_works" "SELECT dolt_branch('-d','clean');" "0" "$D
 run_test "delete_dirty_branch_gone" \
   "SELECT group_concat(name) FROM dolt_branches;" "main" "$DB22"
 
-DB23=/tmp/test_branch_checkout_disambig_$$.db
+DB23="$DLTEST_TMPDIR/test_branch_checkout_disambig.db"
 rm -f "$DB23"
 $DOLTLITE "$DB23" > /dev/null 2>&1 <<SQL
 CREATE TABLE main(id INTEGER PRIMARY KEY, v TEXT);
@@ -392,7 +392,7 @@ run_test_error_match "checkout_dashdash_tag_named_table_matches_dolt" \
 run_test_error_match "checkout_tag_only_still_errors" \
   "SELECT dolt_checkout('tagonly');" "detached head" "$DB23"
 
-DB24=/tmp/test_branch_checkout_B_sp_$$.db
+DB24="$DLTEST_TMPDIR/test_branch_checkout_B_sp.db"
 rm -f "$DB24"
 $DOLTLITE "$DB24" > /dev/null 2>&1 <<SQL
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -406,7 +406,7 @@ run_test "checkout_B_current_head_in_savepoint_rows" "SELECT count(*) FROM t;" "
 run_test "checkout_B_current_head_in_savepoint_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB24"
 run_test "checkout_B_current_head_in_savepoint_not_dirty" "SELECT dirty FROM dolt_branches WHERE name='main';" "0" "$DB24"
 
-DB25=/tmp/test_branch_checkout_B_sp_noref_$$.db
+DB25="$DLTEST_TMPDIR/test_branch_checkout_B_sp_noref.db"
 rm -f "$DB25"
 $DOLTLITE "$DB25" > /dev/null 2>&1 <<SQL
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -419,7 +419,7 @@ SQL
 run_test "checkout_B_current_noref_in_savepoint_rows" "SELECT count(*) FROM t;" "1" "$DB25"
 run_test "checkout_B_current_noref_in_savepoint_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB25"
 
-DB26=/tmp/test_branch_checkout_B_nested_sp_$$.db
+DB26="$DLTEST_TMPDIR/test_branch_checkout_B_nested_sp.db"
 rm -f "$DB26"
 $DOLTLITE "$DB26" > /dev/null 2>&1 <<SQL
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -437,7 +437,7 @@ run_test "checkout_B_current_parent_in_nested_sp_rows" "SELECT count(*) FROM t;"
 run_test "checkout_B_current_parent_in_nested_sp_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB26"
 run_test "checkout_B_current_parent_in_nested_sp_head" "SELECT message FROM dolt_log LIMIT 1;" "c1" "$DB26"
 
-DB27=/tmp/test_branch_checkout_B_other_sp_$$.db
+DB27="$DLTEST_TMPDIR/test_branch_checkout_B_other_sp.db"
 rm -f "$DB27"
 $DOLTLITE "$DB27" > /dev/null 2>&1 <<SQL
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -451,7 +451,7 @@ SQL
 run_test "checkout_B_other_in_savepoint_keeps_main_dirty" "SELECT count(*) FROM t;" "2" "$DB27/main"
 run_test "checkout_B_other_in_savepoint_other_clean" "SELECT count(*) FROM t;" "1" "$DB27/other"
 
-DB28=/tmp/test_branch_head_case_$$.db
+DB28="$DLTEST_TMPDIR/test_branch_head_case.db"
 rm -f "$DB28"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-Am','c1'); INSERT INTO t VALUES(2); SELECT dolt_commit('-am','c2');" | $DOLTLITE "$DB28" > /dev/null 2>&1
 run_test_error_match "branch_HEAD_rejected" "SELECT dolt_branch('HEAD');" "invalid branch name" "$DB28"
@@ -463,7 +463,7 @@ run_test "branch_Head_allowed_and_not_shadowed" "SELECT dolt_branch('Head', 'HEA
 run_test "branch_header_allowed" "SELECT dolt_branch('header');" "0" "$DB28"
 run_test "branch_my_head_allowed" "SELECT dolt_branch('my_head');" "0" "$DB28"
 
-DB29=/tmp/test_branch_detached_dirty_$$.db
+DB29="$DLTEST_TMPDIR/test_branch_detached_dirty.db"
 rm -f "$DB29"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-Am','c1'); SELECT dolt_tag('v1'); SELECT dolt_branch('feature'); INSERT INTO t VALUES(2,'dirty');" | $DOLTLITE "$DB29" > /dev/null 2>&1
 HASH29=$($DOLTLITE "$DB29" "SELECT dolt_hashof('v1');" 2>/dev/null)
@@ -492,5 +492,4 @@ run_test "detached_tag_sees_all_clean" \
   "feature|0
 main|0" "$DB29/v1"
 
-rm -f "$DB" "$DB2" "$DB2B" "$DB2C" "$DB2D" "$DB2E" "$DB2F" "$DB2G" "$DB2H" "$DB2I" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DB12" "$DB13" "$DB14" "$DB15" "$DB16" "$DB17" "$DB18" "$DB19" "$DB20" "$DB21" "$DB22" "$DB23" "$DB24" "$DB25" "$DB26" "$DB27" "$DB28" "$DB29"
 dltest_finish

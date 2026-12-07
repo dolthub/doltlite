@@ -4,7 +4,7 @@
 echo "=== Clustered PK history / at / blame seek ==="
 echo ""
 
-DB=/tmp/test_clustered_pk_pushdown_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_clustered_pk_pushdown.db"; rm -f "$DB"
 echo "CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES('a','1'),('b','2'),('c','3');
 SELECT dolt_commit('-Am','c1');
@@ -99,7 +99,7 @@ run_test "history_filtered_after_pk_change" \
   "1" "$DB"
 
 rm -f "$DB"
-DPK=/tmp/test_deferred_pk_seek_$$.db
+DPK="$DLTEST_TMPDIR/test_deferred_pk_seek.db"
 rm -f "$DPK"
 echo "CREATE TABLE t(id TEXT PRIMARY KEY, g INTEGER, v INTEGER);
 CREATE INDEX t_g ON t(g);
@@ -116,6 +116,5 @@ run_test "index_scan_deferred_pk_seek_result" \
 run_test "index_write_keeps_eager_pk_seek" \
   "SELECT count(*) FROM bytecode('UPDATE t INDEXED BY t_g SET v=v+1 WHERE g%2=1') WHERE opcode='DeferredSeek';" \
   "0" "$DPK"
-rm -f "$DPK" "$(dirname "$DPK")/.$(basename "$DPK")-lock"
 
 dltest_finish

@@ -14,6 +14,65 @@ DLTEST_TIMEOUT="${DLTEST_TIMEOUT:-10}"
 DLTEST_STRIP_CR="${DLTEST_STRIP_CR:-0}"
 DLTEST_MATCH_FLAGS="${DLTEST_MATCH_FLAGS:-}"
 
+# Per-suite scratch directory under ${TMPDIR:-/tmp}, removed automatically on
+# EXIT. Prefer "$DLTEST_TMPDIR/..." over hardcoded /tmp/... paths so parallel
+# suites never collide and early exits never leak files. Scripts that need
+# additional EXIT cleanup (e.g. relative paths for MSYS2 SQL strings) should
+# register it via dltest_on_exit rather than replacing the EXIT trap.
+if [ -z "${_dltest_tmpdir_owned:-}" ]; then
+  _dltest_tmpbase="${TMPDIR:-/tmp}"
+  _dltest_tmpbase="${_dltest_tmpbase%/}"
+  DLTEST_TMPDIR=$(mktemp -d "${_dltest_tmpbase}/dltest.XXXXXX") || exit 1
+  unset _dltest_tmpbase
+  _dltest_tmpdir_owned=1
+  if [ -z "${DLTEST_INTEGRITY_EXPECTATIONS:-}" ]; then
+    export DLTEST_INTEGRITY_EXPECTATIONS="$DLTEST_TMPDIR/integrity-exceptions"
+  fi
+
+  _dltest_cleanup_extra=""
+  _dltest_prev_exit_trap=""
+  _dltest_trap_line=$(trap -p EXIT)
+  if [ -n "$_dltest_trap_line" ]; then
+    _dltest_extract_trap() {
+      shift
+      if [ "${1:-}" = "--" ]; then shift; fi
+      _dltest_prev_exit_trap="${1:-}"
+    }
+    eval "_dltest_extract_trap $_dltest_trap_line"
+    unset -f _dltest_extract_trap
+    case "$_dltest_prev_exit_trap" in
+      _dltest_cleanup*) _dltest_prev_exit_trap="" ;;
+    esac
+  fi
+  unset _dltest_trap_line
+
+  dltest_on_exit() {
+    if [ -n "$_dltest_cleanup_extra" ]; then
+      _dltest_cleanup_extra="$1"$'\n'"$_dltest_cleanup_extra"
+    else
+      _dltest_cleanup_extra="$1"
+    fi
+  }
+
+  _dltest_cleanup() {
+    local _rc=$?
+    if [ -n "${_dltest_cleanup_extra:-}" ]; then
+      eval "$_dltest_cleanup_extra"
+    fi
+    if [ -n "${DLTEST_TMPDIR:-}" ]; then
+      rm -rf "$DLTEST_TMPDIR" 2>/dev/null || {
+        chmod -R u+w "$DLTEST_TMPDIR" 2>/dev/null || true
+        rm -rf "$DLTEST_TMPDIR"
+      }
+    fi
+    if [ -n "${_dltest_prev_exit_trap:-}" ]; then
+      eval "$_dltest_prev_exit_trap"
+    fi
+    return "$_rc"
+  }
+  trap '_dltest_cleanup ${@+"$@"}' EXIT
+fi
+
 # A suite that stops early still prints whatever tallies it reached, so the
 # wrapper cannot tell a finished run from a truncated one. This line is the
 # proof, and only the real end of a suite emits it.
@@ -163,7 +222,7 @@ run_test_lastline() {
 dltest_match() {
   local mode="$1" name="$2" sql="$3" pattern="$4" db="${5:-:memory:}"
   local result rc=0 err bail="" valid=1 expected_error="${6:-}"
-  err=$(mktemp) || return 1
+  err=$(mktemp "$DLTEST_TMPDIR/err.XXXXXX") || return 1
   if [ "$mode" = success ]; then bail=bail; fi
   result=$(dltest_run_sql "$sql" "$db" "$bail" "$err") || rc=$?
   if [ "$mode" = error-output ] || [ "$mode" = error-lastline ]; then
@@ -212,7 +271,7 @@ run_test_error_lastline() {
 }
 
 dltest_init_queries() {
-  DLTEST_QUERY_FAILURES=$(mktemp)
+  DLTEST_QUERY_FAILURES=$(mktemp "$DLTEST_TMPDIR/queries.XXXXXX")
 }
 
 dltest_query() {

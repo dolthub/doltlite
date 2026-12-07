@@ -4,7 +4,7 @@
 echo "=== Doltlite Advanced Tests ==="
 echo ""
 
-DB=/tmp/test_adv_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_index.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
 CREATE INDEX idx_name ON t(name);
 CREATE INDEX idx_age ON t(age);
@@ -24,7 +24,7 @@ run_test "idx_query_persist" "SELECT count(*) FROM t WHERE name='Bob';" "1" "$DB
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_txn_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_txn.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'committed');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -47,7 +47,7 @@ run_test "txn_log" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_wide_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_wide.db"; rm -f "$DB"
 echo "CREATE TABLE wide(
   id INTEGER PRIMARY KEY,
   c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT,
@@ -67,7 +67,7 @@ run_test "wide_persist" "SELECT c5 FROM wide WHERE id=1;" "e" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_empty_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_empty.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','empty table');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -88,7 +88,7 @@ run_test "empty_merge_val" "SELECT v FROM t WHERE id=1;" "feat_row" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_pkonly_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_pkonly.db"; rm -f "$DB"
 echo "CREATE TABLE ids(id INTEGER PRIMARY KEY);
 INSERT INTO ids VALUES(10);
 INSERT INTO ids VALUES(20);
@@ -107,7 +107,7 @@ run_test "pkonly_log" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_replace_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_replace.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'original');
 INSERT INTO t VALUES(2,'keep');
@@ -128,7 +128,7 @@ run_test "or_replace_log" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_ignore_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_ignore.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'first');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -144,7 +144,7 @@ run_test "ignore_log" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_multicol_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_multicol.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'x','y','z');
 INSERT INTO t VALUES(2,'x','y','z');
@@ -168,7 +168,7 @@ run_test "multicol_count" "SELECT count(*) FROM t;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_agg_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_agg.db"; rm -f "$DB"
 echo "CREATE TABLE sales(id INTEGER PRIMARY KEY, amount INTEGER, region TEXT);
 INSERT INTO sales VALUES(1,100,'east');
 INSERT INTO sales VALUES(2,200,'west');
@@ -192,7 +192,7 @@ run_test "agg_group" "SELECT sum(amount) FROM sales WHERE region='east';" "250" 
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_view_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_view.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, score INTEGER);
 INSERT INTO t VALUES(1,'a',10);
 INSERT INTO t VALUES(2,'b',20);
@@ -211,7 +211,7 @@ run_test "view_updated" "SELECT count(*) FROM high_scores;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_multiupd_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_multiupd.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'first');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -231,7 +231,7 @@ run_test "multiupd_log" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_lifecycle_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_lifecycle.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'keep');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -253,7 +253,7 @@ run_test "lifecycle_final_count" "SELECT count(*) FROM t;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_largetext_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_largetext.db"; rm -f "$DB"
 
 BIGVAL=$(python3 -c "print('x' * 10000)" 2>/dev/null || printf '%0.sx' $(seq 1 10000))
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -269,7 +269,7 @@ run_test "large_persist" "SELECT length(v) FROM t WHERE id=1;" "10000" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_logmeta_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_logmeta.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','test message','--author','LogTest <log@test.com>');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -282,7 +282,7 @@ run_test_match "logmeta_date" "SELECT date FROM dolt_log LIMIT 1;" "^[0-9]" "$DB
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_branchmeta_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_branchmeta.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -306,7 +306,7 @@ run_test_match "branchmeta_names" \
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_tagmeta_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_tagmeta.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','release v1');
@@ -324,7 +324,7 @@ run_test_match "tagmeta_names" \
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_schemaonly_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_schemaonly.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','empty schema');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -339,7 +339,7 @@ run_test "schemaonly_tables" "SELECT count(*) FROM sqlite_master WHERE type='tab
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_checkout_preserve_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_checkout_preserve.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'main_data');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -364,7 +364,7 @@ run_test "preserve_dev_val" "SELECT v FROM t WHERE id=2;" "dev_data" "$DB/dev"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_createstatus_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_createstatus.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -377,7 +377,7 @@ run_test "createstatus_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_subquery_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_subquery.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -402,7 +402,7 @@ run_test_match "subq_diff" \
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_logorder_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_logorder.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','first');
 INSERT INTO t VALUES(2); SELECT dolt_commit('-A','-m','second');
@@ -416,7 +416,7 @@ run_test "logorder_total" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_multiwork_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_multiwork.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE orders(id INTEGER PRIMARY KEY, uid INTEGER, item TEXT);
 CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT, price INTEGER);
@@ -440,7 +440,7 @@ run_test "multiwork_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_resetstage_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_resetstage.db"; rm -f "$DB"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO a VALUES(1,'a1');
@@ -462,7 +462,7 @@ run_test "resetstage_hard" "SELECT count(*) FROM a;" "1" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_doublemerge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_doublemerge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -486,7 +486,7 @@ run_test "doublemerge_all" "SELECT group_concat(v) FROM (SELECT v FROM t ORDER B
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_adddot_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_adddot.db"; rm -f "$DB"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO a VALUES(1,'a1');
@@ -505,7 +505,7 @@ run_test "adddot_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_onesidemerge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_onesidemerge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -528,7 +528,7 @@ run_test "oneside_all_rows" "SELECT count(*) FROM t;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_expr_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_expr.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,NULL,'fallback');
 INSERT INTO t VALUES(2,'value',NULL);
@@ -544,7 +544,7 @@ run_test "expr_case" \
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_mergeidx_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_mergeidx.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, val INTEGER);
 CREATE INDEX idx_val ON t(val);
 INSERT INTO t VALUES(1,'a',10);
@@ -568,7 +568,7 @@ run_test "mergeidx_schema" "SELECT count(*) FROM sqlite_master WHERE type='index
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_unique_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_unique.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT);
 INSERT INTO t VALUES(1,'alice@test.com','Alice');
 INSERT INTO t VALUES(2,'bob@test.com','Bob');
@@ -586,7 +586,7 @@ run_test "unique_persist" "SELECT count(*) FROM t;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_notnull_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_notnull.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER DEFAULT 0);
 INSERT INTO t VALUES(1,'Alice',100);
 INSERT INTO t VALUES(2,'Bob',200);
@@ -604,7 +604,7 @@ run_test "notnull_persist" "SELECT count(*) FROM t;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_adv_join_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_adv_join.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE orders(id INTEGER PRIMARY KEY, uid INTEGER, product TEXT);
 INSERT INTO users VALUES(1,'Alice');
@@ -627,7 +627,5 @@ SELECT dolt_commit('-A','-m','add charlie');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test "join_after_commit" \
   "SELECT count(*) FROM users u JOIN orders o ON u.id=o.uid;" "4" "$DB"
-
-rm -f "$DB"
 
 dltest_finish

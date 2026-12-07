@@ -6,8 +6,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== reverse prefix seeks land on the last match ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_rev_prefix_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 DB="$ROOT/rp.db"
 
 # Every check compares the indexed plan against the same query forced through a table scan.

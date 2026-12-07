@@ -4,7 +4,7 @@
 echo "=== Doltlite dolt_history_<table> Tests ==="
 echo ""
 
-DB=/tmp/test_hist_basic_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_basic.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'Alice');
 INSERT INTO t VALUES(2,'Bob');
@@ -17,7 +17,7 @@ run_test "basic_committer" "SELECT committer FROM dolt_history_t LIMIT 1;" "dolt
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_multi.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -38,7 +38,7 @@ run_test "multi_commits" "SELECT count(DISTINCT commit_hash) FROM dolt_history_t
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_update_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_update.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','c1');
@@ -55,7 +55,7 @@ run_test_match "update_type" "SELECT typeof(v) FROM dolt_history_t LIMIT 1;" "te
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_persist.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -67,7 +67,7 @@ run_test "persist_row1" "SELECT count(*) FROM dolt_history_t WHERE id=1;" "2" "$
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_tables_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_tables.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE orders(id INTEGER PRIMARY KEY, item TEXT);
 INSERT INTO users VALUES(1,'Alice');
@@ -80,7 +80,7 @@ run_test "tables_orders" "SELECT count(*) FROM dolt_history_orders;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_author_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_author.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init','--author','TestUser <test@test.com>');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -89,7 +89,7 @@ run_test "author_name" "SELECT committer FROM dolt_history_t LIMIT 1;" "TestUser
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -106,7 +106,7 @@ run_test_match "merge_count" "SELECT count(*) FROM dolt_history_t;" "^[6-9]" "$D
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_ref_branches_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_ref_branches.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','c1');
@@ -119,7 +119,7 @@ run_test "history_from_tag_branch_reopen_distinct_commits" "SELECT count(DISTINC
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_parent_branches_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_parent_branches.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','c1');
@@ -142,7 +142,7 @@ run_test "history_filter_second_parent_hash" "SELECT count(DISTINCT commit_hash)
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_noncurrent_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_noncurrent.db"; rm -f "$DB"
 echo "SELECT dolt_checkout('-b','feature');
 CREATE TABLE feature_only(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO feature_only VALUES(1,'one');
@@ -158,7 +158,7 @@ run_test "noncurrent_start_ref_exact_commit" "SELECT count(*) FROM dolt_history_
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_join_order_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_join_order.db"; rm -f "$DB"
 echo "CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO items VALUES(1,'main');
 SELECT dolt_commit('-A','-m','main');
@@ -196,7 +196,7 @@ run_test "history_cross_join_explicit_ref" \
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_merge_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_merge_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','c1');
@@ -217,7 +217,7 @@ run_test "history_merge_replay_u_distinct_commits" "SELECT count(DISTINCT commit
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_cherrypick_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_cherrypick_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','c1');
@@ -238,7 +238,7 @@ run_test "history_cherrypick_replay_u_distinct_commits" "SELECT count(DISTINCT c
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_revert_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_revert_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','c1');
@@ -257,7 +257,7 @@ run_test "history_revert_replay_u_distinct_commits" "SELECT count(DISTINCT commi
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_rebase_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_rebase_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','c1');
@@ -279,7 +279,7 @@ run_test "history_rebase_replay_u_distinct_commits" "SELECT count(DISTINCT commi
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_empty_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_empty.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','empty');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -287,7 +287,7 @@ run_test "empty_count" "SELECT count(*) FROM dolt_history_t;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_long_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_long.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v0');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -302,7 +302,7 @@ run_test "long_commits" "SELECT count(DISTINCT commit_hash) FROM dolt_history_t;
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_late_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_late.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -316,7 +316,7 @@ run_test "late_t" "SELECT count(*) FROM dolt_history_t;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_quoted_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_quoted.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE "odd""name"(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO "odd""name" VALUES(1,'a');
@@ -328,7 +328,7 @@ run_test "quoted_value" 'SELECT v FROM "dolt_history_odd""name";' "a" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_filter_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_filter.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -346,7 +346,7 @@ run_test_match "filter_commit" \
 rm -f "$DB"
 
 # Historical root with a different key shape used to return raw sort-key bytes and drop PK filters.
-DB=/tmp/test_hist_keyshape_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_keyshape.db"; rm -f "$DB"
 echo "CREATE TABLE s(a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID;
 INSERT INTO s VALUES('x','one'),('y','two');
 SELECT dolt_commit('-Am','v1');
@@ -372,7 +372,7 @@ y" "$DB"
 rm -f "$DB"
 
 
-DBH=/tmp/test_hist_namemap_$$.db; rm -f "$DBH"
+DBH="$DLTEST_TMPDIR/test_hist_namemap.db"; rm -f "$DBH"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'BEE','CEE');
 SELECT dolt_commit('-Am','base');
@@ -405,7 +405,7 @@ pk_map_check() {
 
 while IFS='|' read -r layout schema rows; do
   [ -z "$layout" ] && continue
-  DB=/tmp/test_hist_pk_mapping_${layout}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_hist_pk_mapping_${layout}.db"; rm -f "$DB"
   echo "CREATE TABLE t($schema);
 INSERT INTO t(oldkey,id) VALUES $rows;
 SELECT dolt_commit('-Am','old');
@@ -447,7 +447,7 @@ clustered|oldkey INT, id INT, PRIMARY KEY(oldkey,id)|(-100,42),(1,99),(2,42),(10
 keyless|oldkey INT, id INT|(-100,42),(1,99),(2,42),(100,7)
 LAYOUTS
 
-DB=/tmp/test_hist_pk_missing_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_pk_missing.db"; rm -f "$DB"
 echo "CREATE TABLE t(oldkey INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1),(2);
 SELECT dolt_commit('-Am','old');
@@ -467,7 +467,7 @@ run_test "pkmap_missing_history_eq" \
 
 rm -f "$DB"
 
-DB=/tmp/test_hist_schema_pin_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_schema_pin.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
 INSERT INTO t VALUES (1, 10, 20), (2, 30, 40);
 SELECT dolt_commit('-Am', 'c1');
@@ -487,7 +487,7 @@ SELECT b FROM dolt_history_t('HEAD') WHERE id=1;" \
 
 rm -f "$DB"
 
-DB=/tmp/test_history_rolled_back_table_$$.db
+DB="$DLTEST_TMPDIR/test_history_rolled_back_table.db"
 for mod in dolt_diff_z dolt_history_z dolt_workspace_z dolt_at_z; do
   rm -f "$DB"
   run_test_error_match "${mod}_gone_after_rollback_of_create" \
@@ -507,7 +507,7 @@ SELECT count(*) FROM dolt_history_z; SELECT count(*) FROM dolt_diff_z;" \
 2" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_hist_reachability_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_reachability.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -541,7 +541,7 @@ run_test_error_match "history_commit_eq_nul_start_ref" \
   "contains a NUL byte" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_hist_lateral_start_ref_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_lateral_start_ref.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -586,7 +586,7 @@ run_test "history_lateral_correlated_subquery" \
 main|1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_hist_pk_pushdown_ref_err_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_hist_pk_pushdown_ref_err.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'a'), (2, 'b');
 CREATE TABLE w(k INT PRIMARY KEY, v TEXT) WITHOUT ROWID;
@@ -638,6 +638,5 @@ run_test_error_match "history_wor_composite_null_ref_null_pk" \
 run_test_error_match "history_wor_bad_ref_null_pk_and_bad_commit" \
   "SELECT * FROM dolt_history_w('no_such_ref') WHERE k = NULL AND commit_hash = 'notahash';" \
   "ref not found: no_such_ref" "$DB"
-rm -f "$DB"
 
 dltest_finish

@@ -3,7 +3,7 @@
 
 echo "=== Doltlite dolt_ignore Tests ==="
 
-DB=/tmp/test_ignore_$$.db
+DB="$DLTEST_TMPDIR/test_ignore.db"
 rm -f "$DB"
 
 run_test "fresh_select_empty" \
@@ -17,7 +17,7 @@ run_test "fresh_not_materialized" \
 0" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_ignore_fail_begin_$$.db
+DB="$DLTEST_TMPDIR/test_ignore_fail_begin.db"
 rm -f "$DB"
 
 run_test "failed_insert_inside_begin_leaves_nothing" \
@@ -39,7 +39,7 @@ run_test "failed_insert_inside_begin_reopen" \
 0" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_ignore_$$.db
+DB="$DLTEST_TMPDIR/test_ignore.db"
 rm -f "$DB"
 
 run_test "fresh_schema" \
@@ -105,7 +105,7 @@ run_test "drop_falls_back_to_module" \
   "0
 0" "$DB"
 
-DB2=/tmp/test_ignore_case_$$.db
+DB2="$DLTEST_TMPDIR/test_ignore_case.db"
 rm -f "$DB2"
 
 run_test "patterns_are_case_sensitive" \
@@ -117,7 +117,7 @@ run_test "patterns_are_case_sensitive" \
 dolt_ignore|1|new table
 tmp_a|1|new table" "$DB2"
 
-DB4=/tmp/test_ignore_utf8_$$.db
+DB4="$DLTEST_TMPDIR/test_ignore_utf8.db"
 rm -f "$DB4"
 
 run_test "question_mark_matches_utf8_character" \
@@ -130,7 +130,7 @@ run_test "question_mark_matches_utf8_character" \
 dolt_ignore|1|new table
 tmp_xy|1|new table" "$DB4"
 
-DB3=/tmp/test_ignore_specificity_$$.db
+DB3="$DLTEST_TMPDIR/test_ignore_specificity.db"
 rm -f "$DB3"
 
 run_test_error_match "incomparable_patterns_conflict" \
@@ -139,7 +139,7 @@ run_test_error_match "incomparable_patterns_conflict" \
    SELECT dolt_add('-A');" \
   "matches conflicting patterns" "$DB3"
 
-DB5=/tmp/test_ignore_force_$$.db
+DB5="$DLTEST_TMPDIR/test_ignore_force.db"
 rm -f "$DB5"
 
 run_test "force_add_named_ignored" \
@@ -164,7 +164,7 @@ run_test "force_added_table_commits" \
 0
 tmp_secret|0|modified" "$DB5"
 
-DB6=/tmp/test_ignore_force_all_$$.db
+DB6="$DLTEST_TMPDIR/test_ignore_force_all.db"
 rm -f "$DB6"
 
 run_test "force_add_all_stages_ignored" \
@@ -178,7 +178,7 @@ dolt_ignore|1|new table
 keep|1|new table
 tmp_secret|1|new table" "$DB6"
 
-DB7=/tmp/test_ignore_force_dot_$$.db
+DB7="$DLTEST_TMPDIR/test_ignore_force_dot.db"
 rm -f "$DB7"
 
 run_test "force_add_dot_stages_ignored" \
@@ -194,7 +194,7 @@ run_test_error_match "force_requires_name" \
   "SELECT dolt_add('-f');" \
   "requires table name" "$DB7"
 
-DB8=/tmp/test_ignore_dropped_$$.db
+DB8="$DLTEST_TMPDIR/test_ignore_dropped.db"
 rm -f "$DB8"
 
 run_test "add_all_preserves_dropped_ignored_table" \
@@ -239,7 +239,7 @@ ig_one|1|deleted" "$DB8"
 
 rm -f "$DB" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8"
 
-DIFF_DB=/tmp/test_ignore_working_diff_$$.db
+DIFF_DB="$DLTEST_TMPDIR/test_ignore_working_diff.db"
 rm -f "$DIFF_DB"
 echo "CREATE TABLE keep(id INTEGER PRIMARY KEY);
 INSERT INTO keep VALUES(1);
@@ -265,7 +265,7 @@ run_test "diff_summary_named_ignored_table_empty" \
   "SELECT count(*) FROM dolt_diff_summary('HEAD','WORKING','tmp_secret');" \
   "0" "$DIFF_DB"
 
-HIST_DB=/tmp/test_ignore_commit_diff_$$.db
+HIST_DB="$DLTEST_TMPDIR/test_ignore_commit_diff.db"
 rm -f "$HIST_DB"
 echo "CREATE TABLE keep(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-Am','c1');
@@ -284,7 +284,7 @@ run_test "commit_diff_summary_keeps_ignored_table" \
 # Issue #6247: dolt_diff_summary must not hide dropped tracked tables or
 # force-staged tables matching dolt_ignore; only untracked WORKING-only tables
 # are ignored.
-DROP_IG_DB=/tmp/test_ignore_drop_summary_$$.db
+DROP_IG_DB="$DLTEST_TMPDIR/test_ignore_drop_summary.db"
 rm -f "$DROP_IG_DB"
 echo "CREATE TABLE ig_one(id INTEGER PRIMARY KEY);
 INSERT INTO ig_one VALUES(1);
@@ -304,7 +304,7 @@ run_test "diff_summary_reverse_shows_dropped_tracked_ignored_table" \
      FROM dolt_diff_summary('WORKING','HEAD');" \
   "|ig_one|added|1|1" "$DROP_IG_DB"
 
-STAGE_IG_DB=/tmp/test_ignore_staged_summary_$$.db
+STAGE_IG_DB="$DLTEST_TMPDIR/test_ignore_staged_summary.db"
 rm -f "$STAGE_IG_DB"
 echo "CREATE TABLE keep(id INTEGER PRIMARY KEY);
 INSERT INTO dolt_ignore VALUES('ig_*', 1);
@@ -331,7 +331,5 @@ run_test "diff_summary_working_to_head_shows_force_staged_hides_untracked" \
 run_test "diff_summary_staged_to_working_hides_untracked" \
   "SELECT count(*) FROM dolt_diff_summary('STAGED','WORKING');" \
   "0" "$STAGE_IG_DB"
-
-rm -f "$DIFF_DB" "$HIST_DB" "$DROP_IG_DB" "$STAGE_IG_DB"
 
 dltest_finish

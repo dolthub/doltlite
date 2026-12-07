@@ -4,7 +4,7 @@
 echo "=== Non-covering index fetch by primary-key bytes ==="
 echo ""
 
-DB=/tmp/test_index_fetch_pk_bytes_$$.db
+DB="$DLTEST_TMPDIR/test_index_fetch_pk_bytes.db"
 
 reset_db() {
   rm -f "$DB" "$(dirname "$DB")/.$(basename "$DB")-lock"
@@ -96,5 +96,4 @@ SELECT dolt_commit('-Am','fixture');"
 same_as_scan "key_column_in_index_fetch_matches_scan" "g=3"
 fetch_record_bytes "key_column_in_index_falls_back" ">0" "1"
 
-rm -f "$DB" "$(dirname "$DB")/.$(basename "$DB")-lock"
 dltest_finish

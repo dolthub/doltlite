@@ -4,7 +4,7 @@
 echo "=== Doltlite dolt_diff_<table> Audit Log Tests ==="
 echo ""
 
-DB=/tmp/test_dt_basic_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_basic.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'Alice');
 INSERT INTO t VALUES(2,'Bob');
@@ -18,7 +18,7 @@ run_test_match "basic_to_date" "SELECT to_commit_date FROM dolt_diff_t LIMIT 1;"
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_multi.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -38,7 +38,7 @@ run_test "multi_to_commit_row" "SELECT diff_type || ':' || coalesce(to_id, from_
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_context_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_context.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -52,7 +52,7 @@ run_test_match "ctx_to_date" "SELECT to_commit_date FROM dolt_diff_t LIMIT 1;" "
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_persist.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -64,7 +64,7 @@ run_test_match "persist_type" "SELECT diff_type FROM dolt_diff_t WHERE to_v IS N
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_tables_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_tables.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE orders(id INTEGER PRIMARY KEY, item TEXT);
 INSERT INTO users VALUES(1,'Alice');
@@ -83,7 +83,7 @@ run_test "tables_orders_after" "SELECT count(*) FROM dolt_diff_orders;" "2" "$DB
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -118,7 +118,7 @@ rm -f "$DB"
 
 # Two-parent merge whose parents each change a different row: the to_commit
 # EQ pushdown must emit both parent pairs, matching the unconstrained scan.
-DBMTC=/tmp/test_dt_merge_to_commit_$$.db; rm -f "$DBMTC"
+DBMTC="$DLTEST_TMPDIR/test_dt_merge_to_commit.db"; rm -f "$DBMTC"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(100,'a'),(200,'b');
 SELECT dolt_commit('-Am','base');
@@ -143,7 +143,7 @@ run_test "merge_to_commit_plus_agrees" \
 
 rm -f "$DBMTC"
 
-DB=/tmp/test_dt_cp_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_cp.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -159,7 +159,7 @@ run_test_match "cp_has_row2" "SELECT count(*) FROM dolt_diff_t WHERE to_v IS NOT
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_revert_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_revert.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -172,7 +172,7 @@ run_test_match "revert_has_removed" "SELECT count(*) FROM dolt_diff_t WHERE diff
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_empty_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_empty.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','empty table');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -180,7 +180,7 @@ run_test "empty_count" "SELECT count(*) FROM dolt_diff_t;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_history_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_history.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v0');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -197,7 +197,7 @@ run_test "history_commits" "SELECT count(DISTINCT to_commit) FROM dolt_diff_t;" 
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_unchanged_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_unchanged.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'keep');
@@ -214,7 +214,7 @@ run_test "unchanged_table_diff_type" "SELECT diff_type FROM dolt_diff_t;" "added
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_quoted_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_quoted.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE "odd""name"(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO "odd""name" VALUES(1,'a');
@@ -226,7 +226,7 @@ run_test_match "quoted_diff_type" 'SELECT diff_type FROM "dolt_diff_odd""name";'
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_newt_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_newt.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init t');
@@ -239,7 +239,7 @@ run_test "newt_t2_type" "SELECT diff_type FROM dolt_diff_t2;" "added" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_dt_vals_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_vals.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'hello');
 SELECT dolt_commit('-A','-m','c1');
@@ -255,7 +255,7 @@ run_test_match "vals_mod_to" "SELECT typeof(to_v) FROM dolt_diff_t WHERE diff_ty
 rm -f "$DB"
 
 # Recreate across key shapes pairs nothing; a raw-key collision is remove+add.
-DBS=/tmp/test_dt_shape_$$.db; rm -f "$DBS"
+DBS="$DLTEST_TMPDIR/test_dt_shape.db"; rm -f "$DBS"
 echo "CREATE TABLE t(pk TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;
 INSERT INTO t VALUES('AAAAA', 1);
 SELECT dolt_commit('-Am','c1');
@@ -277,7 +277,7 @@ rm -f "$DBS"
 
 
 # Historical sides render by column name at that commit, not current positions.
-DBN=/tmp/test_dt_namemap_$$.db; rm -f "$DBN"
+DBN="$DLTEST_TMPDIR/test_dt_namemap.db"; rm -f "$DBN"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'BEE','CEE');
 SELECT dolt_commit('-Am','base');
@@ -293,7 +293,7 @@ run_test "namemap_to_at_old_commit" \
 
 # A NULL dropped from the middle of a record was stored. Every such row is
 # modified, not only the rows whose dropped cell held a value.
-DBNULL=/tmp/test_dt_dropnull_$$.db; rm -f "$DBNULL"
+DBNULL="$DLTEST_TMPDIR/test_dt_dropnull.db"; rm -f "$DBNULL"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1, 10, NULL, 7), (2, 10, 5, 7), (3, 10, NULL, 8);
 SELECT dolt_commit('-Am', 'c1');
@@ -309,7 +309,7 @@ run_test "drop_mixed_null_stat" \
 
 # A trailing NULL was never stored. Dropping that column leaves the row
 # unmodified, while a stored value in the same column does not.
-DBTAIL=/tmp/test_dt_droptail_$$.db; rm -f "$DBTAIL"
+DBTAIL="$DLTEST_TMPDIR/test_dt_droptail.db"; rm -f "$DBTAIL"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
 INSERT INTO t VALUES (1, 10, NULL), (2, 10, 5), (3, 10, NULL);
 SELECT dolt_commit('-Am', 'c1');
@@ -324,7 +324,7 @@ run_test "drop_trailing_null_stat" \
   "2|1|3" "$DBTAIL"
 
 # Re-adding a dropped column moves it to the declared end.
-DBR=/tmp/test_dt_readd_$$.db; rm -f "$DBR"
+DBR="$DLTEST_TMPDIR/test_dt_readd.db"; rm -f "$DBR"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'BEE','CEE');
 SELECT dolt_commit('-Am','base');
@@ -341,7 +341,7 @@ run_test "namemap_moved_col_to" \
   "NEWBEE/CEE" "$DBR"
 
 # Decode each side's key with that side's PK definition.
-DBK=/tmp/test_dt_pkswap_$$.db; rm -f "$DBK"
+DBK="$DLTEST_TMPDIR/test_dt_pkswap.db"; rm -f "$DBK"
 echo "CREATE TABLE t(a TEXT, b TEXT, PRIMARY KEY(a,b)) WITHOUT ROWID;
 INSERT INTO t VALUES('k1','k2');
 SELECT dolt_commit('-Am','base');
@@ -356,7 +356,7 @@ run_test "namemap_pkswap_from" \
 
 rm -f "$DBN" "$DBR" "$DBK" "$DBNULL" "$DBTAIL"
 # Unreachable to_commit is empty; +to_commit must agree with the unfiltered scan.
-DBG=/tmp/test_dt_ancgate_$$.db; rm -f "$DBG"
+DBG="$DLTEST_TMPDIR/test_dt_ancgate.db"; rm -f "$DBG"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','base');
@@ -378,7 +378,7 @@ rm -f "$DBG"
 
 
 # STORED generated columns occupy a record slot; VIRTUAL ones do not.
-DBG1=/tmp/test_dt_gencol_$$.db; rm -f "$DBG1"
+DBG1="$DLTEST_TMPDIR/test_dt_gencol.db"; rm -f "$DBG1"
 echo "CREATE TABLE g(a INTEGER PRIMARY KEY, b TEXT, gs TEXT GENERATED ALWAYS AS (b||'S') STORED, gv TEXT AS (b||'V') VIRTUAL, c TEXT);
 INSERT INTO g(a,b,c) VALUES(1,'x','c1');
 SELECT dolt_commit('-Am','base','--date','2020-01-01T00:00:00');
@@ -397,7 +397,7 @@ run_test "gencol_at" \
   "xS:xV" "$DBG1"
 
 # Clustered layout puts keys first, generated included.
-DBG2=/tmp/test_dt_gencol_wr_$$.db; rm -f "$DBG2"
+DBG2="$DLTEST_TMPDIR/test_dt_gencol_wr.db"; rm -f "$DBG2"
 echo "CREATE TABLE w(k TEXT, b TEXT, gs TEXT GENERATED ALWAYS AS (b||'S') STORED, c TEXT, PRIMARY KEY(k)) WITHOUT ROWID;
 INSERT INTO w(k,b,c) VALUES('k1','x','c1');
 SELECT dolt_commit('-Am','base','--date','2020-01-01T00:00:00');
@@ -411,7 +411,7 @@ run_test "gencol_clustered_history" \
   "SELECT group_concat(gs, ',') FROM (SELECT gs FROM dolt_history_w ORDER BY commit_date);" \
   "xS,xS" "$DBG2"
 
-DBG3=/tmp/test_dt_gencol_nlpk_$$.db; rm -f "$DBG3"
+DBG3="$DLTEST_TMPDIR/test_dt_gencol_nlpk.db"; rm -f "$DBG3"
 echo "CREATE TABLE z(a TEXT, k TEXT PRIMARY KEY, gs TEXT GENERATED ALWAYS AS (a||'S') STORED, c TEXT) WITHOUT ROWID;
 INSERT INTO z(a,k,c) VALUES('av','k1','c1');
 SELECT dolt_commit('-Am','base');
@@ -426,7 +426,7 @@ rm -f "$DBG1" "$DBG2" "$DBG3"
 
 # Readers name STORED generated columns and return the stored value.
 # Patch DML stays executable, so it does not assign s.
-DBGS=/tmp/test_dt_gencol_stored_$$.db; rm -f "$DBGS"
+DBGS="$DLTEST_TMPDIR/test_dt_gencol_stored.db"; rm -f "$DBGS"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT,
                s INT GENERATED ALWAYS AS (a+2) STORED, b INT);
 INSERT INTO t(pk,a,b) VALUES (1,10,7);
@@ -461,7 +461,7 @@ UPDATE \"t\" SET \"a\"=11 WHERE \"pk\"=1;
 SELECT pk||','||a||','||s||','||b FROM t;" \
   "1,11,13,7" "$DBGS"
 
-DBGW=/tmp/test_dt_gencol_ws_stored_$$.db; rm -f "$DBGW"
+DBGW="$DLTEST_TMPDIR/test_dt_gencol_ws_stored.db"; rm -f "$DBGW"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT,
                s INT GENERATED ALWAYS AS (a+2) STORED, b INT);
 INSERT INTO t(pk,a,b) VALUES (1,10,7);
@@ -474,7 +474,7 @@ run_test "gencol_stored_workspace" \
 
 # VIRTUAL columns are named. Workspace leaves the cells null.
 # Diff, history, and AS OF compute the expression from that commit's schema.
-DBGV=/tmp/test_dt_gencol_virt_$$.db; rm -f "$DBGV"
+DBGV="$DLTEST_TMPDIR/test_dt_gencol_virt.db"; rm -f "$DBGV"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT,
                s INT GENERATED ALWAYS AS (a+2) VIRTUAL, b INT);
 INSERT INTO t(pk,a,b) VALUES (1,10,7);
@@ -495,7 +495,7 @@ run_test "gencol_virtual_at" \
   "SELECT a||','||s FROM dolt_at_t WHERE commit_ref='HEAD~1';" \
   "10,12" "$DBGV"
 
-DBGWV=/tmp/test_dt_gencol_ws_virt_$$.db; rm -f "$DBGWV"
+DBGWV="$DLTEST_TMPDIR/test_dt_gencol_ws_virt.db"; rm -f "$DBGWV"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT,
                s INT GENERATED ALWAYS AS (a+2) VIRTUAL, b INT);
 INSERT INTO t(pk,a,b) VALUES (1,10,7);
@@ -507,7 +507,7 @@ run_test "gencol_virtual_workspace" \
   "11,13,10,12" "$DBGWV"
 
 # Rebuilding a STORED expression changes the stored value, so the diff is data.
-DBGE=/tmp/test_dt_gencol_expr_$$.db; rm -f "$DBGE"
+DBGE="$DLTEST_TMPDIR/test_dt_gencol_expr.db"; rm -f "$DBGE"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT, b INT,
                s INT GENERATED ALWAYS AS (a+b) STORED);
 INSERT INTO t(pk,a,b) VALUES (1,2,3),(2,4,5);
@@ -533,7 +533,7 @@ run_test "gencol_expr_patch_omits_generated" \
   "0" "$DBGE"
 
 # A VIRTUAL expression rewrite is schema-only. History still shows each commit's value.
-DBGVE=/tmp/test_dt_gencol_vexpr_$$.db; rm -f "$DBGVE"
+DBGVE="$DLTEST_TMPDIR/test_dt_gencol_vexpr.db"; rm -f "$DBGVE"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT,
                s INT GENERATED ALWAYS AS (a+1) VIRTUAL);
 INSERT INTO t(pk,a) VALUES (1,4);
@@ -559,7 +559,7 @@ run_test "gencol_vexpr_diff" \
   "~,5" "$DBGVE"
 
 # A later virtual column may read an earlier stored or virtual column.
-DBGC=/tmp/test_dt_gencol_chain_$$.db; rm -f "$DBGC"
+DBGC="$DLTEST_TMPDIR/test_dt_gencol_chain.db"; rm -f "$DBGC"
 echo "CREATE TABLE t(pk INTEGER PRIMARY KEY, a INT,
                gs INT GENERATED ALWAYS AS (a+2) STORED,
                v INT GENERATED ALWAYS AS (gs+1) VIRTUAL,
@@ -581,7 +581,7 @@ run_test "gencol_chain_at" \
 
 rm -f "$DBGS" "$DBGW" "$DBGV" "$DBGWV" "$DBGE" "$DBGVE" "$DBGC"
 
-DBRS=/tmp/test_dt_revspec_$$.db; rm -f "$DBRS"
+DBRS="$DLTEST_TMPDIR/test_dt_revspec.db"; rm -f "$DBRS"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');
 SELECT dolt_commit('-A','-m','c1');
@@ -670,7 +670,7 @@ rm -f "$DBRS"
 
 # Deep multi-level trees: the diff iterator skips shared subtrees, so pin
 # sparse edits, contiguous range deletes, and height-mismatched pairs.
-DBDEEP=/tmp/test_dt_deep_$$.db; rm -f "$DBDEEP"
+DBDEEP="$DLTEST_TMPDIR/test_dt_deep.db"; rm -f "$DBDEEP"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT);
 WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<2500)
 INSERT INTO t SELECT x, printf('v%05d', x) FROM c;
@@ -698,7 +698,7 @@ run_test "deep_slice_spans_heights" \
 
 rm -f "$DBDEEP"
 
-DBMIX=/tmp/test_dt_mixheight_$$.db; rm -f "$DBMIX"
+DBMIX="$DLTEST_TMPDIR/test_dt_mixheight.db"; rm -f "$DBMIX"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');
 SELECT dolt_commit('-Am','tiny');
@@ -715,7 +715,7 @@ run_test "mixheight_originals_untouched" \
 
 rm -f "$DBMIX"
 
-DBLAZY=/tmp/test_dt_lazy_$$.db; rm -f "$DBLAZY"
+DBLAZY="$DLTEST_TMPDIR/test_dt_lazy.db"; rm -f "$DBLAZY"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(0,'c0');
 SELECT dolt_commit('-Am','c0');" | $DOLTLITE "$DBLAZY" > /dev/null 2>&1
@@ -745,7 +745,7 @@ run_test "lazy_from_commit_limit" \
 rm -f "$DBLAZY"
 
 # Value columns carry the source column's affinity and collation.
-DBDECL=/tmp/test_diff_table_decl_$$.db
+DBDECL="$DLTEST_TMPDIR/test_diff_table_decl.db"
 rm -f "$DBDECL"
 dltest_run_sql "CREATE TABLE t(k TEXT COLLATE NOCASE PRIMARY KEY, r REAL);
 INSERT INTO t VALUES('a',1),('1',1);
@@ -761,7 +761,7 @@ run_test "decl_nocase_and_text_affinity" \
   "2" "$DBDECL"
 rm -f "$DBDECL"
 
-DBABS=/tmp/test_diff_table_absent_$$.db; rm -f "$DBABS"
+DBABS="$DLTEST_TMPDIR/test_diff_table_absent.db"; rm -f "$DBABS"
 echo "CREATE TABLE base(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-Am','c0');
 CREATE TABLE t(id INTEGER PRIMARY KEY);
@@ -785,7 +785,7 @@ run_test "slice_dropped_table_still_diffs" \
 0" "$DBABS"
 rm -f "$DBABS"
 
-DBROWID=/tmp/test_diff_table_rowid_$$.db; rm -f "$DBROWID"
+DBROWID="$DLTEST_TMPDIR/test_diff_table_rowid.db"; rm -f "$DBROWID"
 dltest_run_sql "CREATE TABLE ti(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO ti VALUES(1,'a'),(2,'b'),(3,'c'),(4,'d');
 CREATE TABLE tc(k1 TEXT, k2 INT, v TEXT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;
@@ -810,6 +810,5 @@ run_test "rowid_distinct_without_rowid_all" \
 run_test "rowid_distinct_without_rowid_commit_pair" \
   "SELECT count(DISTINCT _rowid_), count(*) FROM dolt_diff_tc WHERE to_commit=(SELECT commit_hash FROM dolt_log WHERE message='c2');" \
   "4|4" "$DBROWID"
-rm -f "$DBROWID"
 
 dltest_finish

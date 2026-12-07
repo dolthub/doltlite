@@ -4,7 +4,7 @@
 echo "=== Doltlite End-to-End Integration Tests ==="
 echo ""
 
-DB=/tmp/test_e2e_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_e2e.db"; rm -f "$DB"
 
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, email TEXT);
 CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, body TEXT);
@@ -130,5 +130,4 @@ run_test "e2e_persist_log" "SELECT message FROM dolt_log LIMIT 1;" "Add Dave" "$
 run_test "e2e_persist_tags" "SELECT count(*) FROM dolt_tags;" "2" "$DB"
 run_test "e2e_persist_branches" "SELECT count(*) FROM dolt_branches;" "2" "$DB"
 
-rm -f "$DB"
 dltest_finish

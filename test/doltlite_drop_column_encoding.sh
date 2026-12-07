@@ -7,8 +7,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== DROP COLUMN keeps the canonical row encoding ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_dropcol_enc_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 
 # The same table built two ways, in two databases, hashes the same.
 same_hash() {  # same_hash <name> <pk type> <rows with legacy> <rows without>

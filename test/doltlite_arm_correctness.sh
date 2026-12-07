@@ -11,7 +11,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== ARM-correctness (S11 + S12) ==="
 echo ""
 
-DB=/tmp/test_arm_gc_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_arm_gc.db"; db_rm "$DB"
 
 {
   echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
@@ -43,7 +43,7 @@ run_test "s11_data_still_intact" \
 
 db_rm "$DB"
 
-DB=/tmp/test_arm_churn_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_arm_churn.db"; db_rm "$DB"
 
 {
   echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
@@ -71,7 +71,5 @@ row_5000_with_some_payload_to_make_leaves_bigger" "$DB"
 run_test "s12_aggregate_consistent" \
   "SELECT sum(id), count(*) FROM t;" \
   "12502500|5000" "$DB"
-
-db_rm "$DB"
 
 dltest_finish

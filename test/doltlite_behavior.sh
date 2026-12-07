@@ -7,7 +7,7 @@ echo ""
 
 echo "--- Conflict checkout tests ---"
 
-DB=/tmp/test_bhv1_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv1.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -55,7 +55,7 @@ echo "SELECT dolt_checkout('main');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv3_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv3.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -77,7 +77,7 @@ rm -f "$DB"
 
 echo "--- Schema merge tests ---"
 
-DB=/tmp/test_bhv4_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv4.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -107,7 +107,7 @@ run_test "schema_merge_has_y_col" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv4b_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv4b.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -149,7 +149,7 @@ run_test "schema_data_migrate_orig" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv4c_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv4c.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -179,7 +179,7 @@ run_test "schema_data_migrate_main_row" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv5_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv5.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -200,7 +200,7 @@ run_test_match "schema_one_side_ok" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv6_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv6.db"; rm -f "$DB"
 echo "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t1 VALUES(1,'a');
@@ -225,7 +225,7 @@ run_test "diff_tables_t2" "SELECT v FROM t2;" "X" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv7s_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv7s.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -247,7 +247,7 @@ run_test_error_match "schema_merge_same_col_same_def" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv8s_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv8s.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -267,7 +267,7 @@ run_test_error_match "schema_merge_same_col_diff_type" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv9s_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv9s.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, extra TEXT);
 INSERT INTO t VALUES(1,'a','e');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -289,7 +289,7 @@ rm -f "$DB"
 
 echo "--- dolt_at working state tests ---"
 
-DB=/tmp/test_bhv7_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv7.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -311,7 +311,7 @@ run_test "at_branch_excludes_uncommitted_row" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv8_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv8.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -331,7 +331,7 @@ run_test "at_committed_row" \
 
 rm -f "$DB"
 
-DB=/tmp/test_bhv9_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_bhv9.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -351,7 +351,5 @@ echo "SELECT dolt_checkout('main');" | $DOLTLITE "$DB" > /dev/null 2>&1
 run_test "at_commit_hash_count" \
   "SELECT count(*) FROM dolt_at_t('$FEAT_HASH');" \
   "2" "$DB"
-
-rm -f "$DB"
 
 dltest_finish

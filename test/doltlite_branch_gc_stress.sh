@@ -17,7 +17,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Doltlite Branch & GC Stress Tests ==="
 echo ""
 
-DB=/tmp/test_branch_gc_stress_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_branch_gc_stress.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, branch_name TEXT, val INTEGER);
 INSERT INTO t VALUES(0,'main',0);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -90,7 +90,7 @@ run_test "post_gc_at_b99_val" \
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_1000rows_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_1000rows.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, data TEXT);
 INSERT INTO t VALUES(0,'base');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -131,7 +131,7 @@ run_test "gc_1000rows_val" "SELECT data FROM t WHERE id=0;" "base" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_struct_share_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_struct_share.db"; db_rm "$DB"
 
 SQL="CREATE TABLE t(id INTEGER PRIMARY KEY, data TEXT);"
 for i in $(seq 1 200); do
@@ -182,7 +182,7 @@ fi
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_noop_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_noop.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -205,7 +205,7 @@ fi
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_first_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_first.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'hello');
 SELECT dolt_commit('-A','-m','first');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -217,7 +217,7 @@ run_test "gc_first_log" "SELECT count(*) FROM dolt_log;" "2" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_recycle_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_recycle.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -243,7 +243,5 @@ run_test "recycle_post_gc_log" "SELECT count(*) FROM dolt_log;" "2" "$DB"
 
 echo "SELECT dolt_branch('recycled');" | $DOLTLITE "$DB" > /dev/null 2>&1
 run_test "recycle_reuse_after_gc" "SELECT count(*) FROM dolt_branches;" "2" "$DB"
-
-db_rm "$DB"
 
 dltest_finish
