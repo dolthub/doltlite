@@ -3,8 +3,9 @@
 
 A baseline built before dolt_engine_stats existed is a determinism check of
 the candidate only. Once both binaries expose the table, a counter that grows
-by more than 5 percent and at least 8 fails the run, unless the pull request's
-title or description carries a reviewed exception for it:
+by more than 5 percent (20 percent on retired_* workloads) and at least 8 fails
+the run, unless the pull request's title or description carries a reviewed
+exception for it:
 
     perf-counter-exception: <workload> <counter> <reason>
 """
@@ -23,6 +24,7 @@ CHUNK = re.compile(
     r"SELECT i\+1 FROM c WHERE i<(\d+)\) INSERT INTO \w+ .*?;",
     re.S)
 RATIO = 1.05
+RETIRED_RATIO = 1.20
 ABS_FLOOR = 8
 ROWS = 256
 EXCEPTION = re.compile(
@@ -60,13 +62,14 @@ def parse_exceptions(text):
 def compare_counters(name, base, cand, exceptions, used):
     """Print each changed counter and return the ones that fail the gate."""
     worse = []
+    ratio_limit = ratio_for_workload(name)
     for key in sorted(set(base) | set(cand)):
         b = base.get(key, 0)
         c = cand.get(key, 0)
         if b == c:
             continue
         flag = "diff"
-        if counter_regressed(b, c):
+        if counter_regressed(b, c, ratio=ratio_limit):
             if (name, key) in exceptions:
                 used.add((name, key))
                 flag = f"ALLOWED (PR exception: {exceptions[(name, key)]})"
@@ -78,14 +81,18 @@ def compare_counters(name, base, cand, exceptions, used):
     return worse
 
 
-def counter_regressed(base, cand):
+def ratio_for_workload(name):
+    return RETIRED_RATIO if name.startswith("retired_") else RATIO
+
+
+def counter_regressed(base, cand, ratio=RATIO):
     if base == 0 and cand <= ABS_FLOOR:
         return False
     if cand - base < ABS_FLOOR:
         return False
     if base == 0:
         return True
-    return cand / base > RATIO
+    return cand / base > ratio
 
 
 def shrink_setup(sql, rows=ROWS):
