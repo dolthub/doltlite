@@ -27,6 +27,11 @@ if {$res} {
   return -code return
 }
 
+# Seed Tcl's PRNG and reset SQLite's PRNG deterministically so vec1 suites
+# generate reproducible random vectors and k-means training results.
+expr {srand(1)}
+prng_seed 0
+
 proc vec1_load {db} {
   if {[catch {$db one {SELECT vec1_info()}}]} {
     global vec1_shlib
