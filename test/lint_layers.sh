@@ -101,6 +101,8 @@ require_file "doltlite_conflicts_int.h"         "dolt_conflicts private header"
 require_file "doltlite_remote_sync_sql.c"       "doltlite remote sync SQL (push/fetch/pull) must stay split"
 require_file "doltlite_creds_sql.c"             "doltlite creds SQL must stay split"
 require_file "doltlite_remote_sql_int.h"        "doltlite remote SQL private header"
+require_file "doltlite_http_wire.c"             "HTTP/1.1 wire codec must stay split from doltlite_http_remote.c"
+require_file "doltlite_http_wire.h"             "HTTP/1.1 wire codec private header"
 require_file "doltlite_backup.c"                "online backup API must stay split from pager_shim.c"
 
 # Line-count ceilings for Prolly modules (private headers excluded).
@@ -160,7 +162,6 @@ for f in "$SRCDIR"/doltlite*.c; do
     # Mid-size modules locked near post-dedup size
     doltlite_gc.c)                        check_line_cap "$f" 2050 "$base" ;;
     doltlite_core.c)                      check_line_cap "$f" 2000 "$base" ;;
-    doltlite_http_remote.c)               check_line_cap "$f" 1950 "$base" ;;
     doltlite_commit_cmd.c)                check_line_cap "$f" 1900 "$base" ;;
     doltlite_cmd.c)                       check_line_cap "$f" 1850 "$base" ;;
     doltlite_add.c)                       check_line_cap "$f" 1800 "$base" ;;
@@ -203,6 +204,8 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_remote_sql.c)                check_line_cap "$f" 1350 "$base" ;;
     doltlite_patch_schema.c)              check_line_cap "$f" 1150 "$base" ;;
     doltlite_creds_sql.c)                 check_line_cap "$f" 600  "$base" ;;
+    doltlite_http_remote.c)               check_line_cap "$f" 1300 "$base" ;;
+    doltlite_http_wire.c)                 check_line_cap "$f" 750  "$base" ;;
     doltlite_branches.c)                  check_line_cap "$f" 600  "$base" ;;
     doltlite_backup.c)                    check_line_cap "$f" 900  "$base" ;;
     doltlite_remote.c)                    check_line_cap "$f" 1550 "$base" ;;
