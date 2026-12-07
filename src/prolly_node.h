@@ -45,8 +45,10 @@ struct ProllyNode {
   int nDataPhys;
   int nValuePrefix;       /* Logical offsets survive; omitted bytes need a reload. */
   u8 level;
-  u16 nItems;
   u8 flags;
+  u16 nItems;
+  u16 fixedKeyLen;        /* >0 when all keys have equal length <= 0xffff */
+  u16 commonPrefixLen;    /* LCP length of first and last keys (<= minKeyLen) */
   const u32 *aKeyOff;
   const u32 *aValOff;
   const u8 *pKeyData;
