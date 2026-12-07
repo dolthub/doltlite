@@ -4,13 +4,8 @@
 
 set -u
 
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 
 # $2 feature branch; $3 main-side body; $4 feature-side. CONSUME_DL file, CONSUME_DT clone.
 consume_branch() {

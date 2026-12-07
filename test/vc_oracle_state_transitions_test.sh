@@ -3,13 +3,8 @@
 set -u
 set -o pipefail
 
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 
 normalize_log() {
   tr -d '\r' \
@@ -22,12 +17,6 @@ normalize_log() {
           print "L\t" seen[h] "\t" $3
         }
       '
-}
-
-normalize_status() {
-  tr -d '\r' \
-    | awk -F'\t' 'NF >= 4 && $1 == "S" { print }' \
-    | sort -t$'\t' -k2,2 -k3,3 -k4,4
 }
 
 normalize_table() {
@@ -61,7 +50,7 @@ oracle() {
               | vc_oracle_run_doltlite "$dir/dl/db.s" 2>>"$dir/dl.err" \
               | grep -v '^[0-9]*$' \
               | grep -v '^[0-9a-f]\{40\}$' \
-              | normalize_status)
+              | vc_oracle_normalize_status)
   dl_table=$(printf "%s\n.headers off\n.mode list\n.separator '\t'\n%s;\n" "$setup" "$table_query" \
              | vc_oracle_run_doltlite "$dir/dl/db.t" 2>>"$dir/dl.err" \
              | grep -v '^[0-9]*$' \
@@ -86,7 +75,7 @@ oracle() {
     echo "$dolt_setup" | "$DOLT" sql -c >/dev/null 2>"$dir/dt.s.err"
     "$DOLT" sql -r csv -q "SELECT concat('S', char(9), table_name, char(9), staged, char(9), status) FROM dolt_status;" 2>>"$dir/dt.s.err"
   ) > "$dir/dt.status.raw"
-  dt_status=$(tail -n +2 "$dir/dt.status.raw" | tr -d '"' | normalize_status)
+  dt_status=$(tail -n +2 "$dir/dt.status.raw" | tr -d '"' | vc_oracle_normalize_status)
 
   local dolt_table_query=""
   for tn in "${tarr[@]}"; do

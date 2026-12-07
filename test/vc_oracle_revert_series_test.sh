@@ -1,12 +1,9 @@
 #!/bin/bash
 set -u
 set -o pipefail
-DOLTLITE="${1:-build/doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0; fail=0; FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+DOLTLITE="${DOLTLITE:-build/doltlite}"
+vc_oracle_setup "$@" || exit 1
 SEED="CREATE TABLE t(id INT PRIMARY KEY,v TEXT);
 INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-Am','base');
 UPDATE t SET v='one'; SELECT dolt_commit('-am','c1'); SELECT dolt_tag('c1');
