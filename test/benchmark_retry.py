@@ -111,6 +111,130 @@ def promote_attempt(
             backup.unlink(missing_ok=True)
 
 
+def _validate_extra_artifacts(suite, extra_artifacts):
+    reserved = {f"{suite}{suffix}" for suffix in (".tsv", "-samples.tsv", ".md")}
+    if (
+        len(set(extra_artifacts)) != len(extra_artifacts)
+        or any(
+            pathlib.Path(name).name != name or name in reserved
+            for name in extra_artifacts
+        )
+    ):
+        raise ValueError(
+            "extra artifacts must be distinct filenames outside the standard outputs"
+        )
+
+
+def _format_gates(gates):
+    return "; ".join(
+        benchmark_compare.format_gate_id(gate)
+        for gate in sorted(gates)
+    )
+
+
+def _execute_attempt(suite, attempt_dir, command, command_runner):
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    result_path = attempt_dir / f"{suite}.tsv"
+    samples_path = attempt_dir / f"{suite}-samples.tsv"
+    markdown_path = attempt_dir / f"{suite}.md"
+    gate_path = attempt_dir / f"{suite}-gate.md"
+
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "BENCH_RESULTS_OUTPUT": str(result_path),
+            "BENCH_SAMPLES_OUTPUT": str(samples_path),
+            "VC_PERF_RESULTS_OUTPUT": str(result_path),
+            "VC_PERF_SAMPLES_OUTPUT": str(samples_path),
+        }
+    )
+    with markdown_path.open("w", encoding="utf-8") as output:
+        completed = command_runner(
+            command,
+            env=environment,
+            stdout=output,
+            check=False,
+        )
+    return completed, (result_path, samples_path, markdown_path, gate_path)
+
+
+def _evaluate_attempt(
+    suite,
+    attempt_paths,
+    individual_ratio,
+    aggregate_ratio,
+    min_delta_us,
+    individual_min_delta_us,
+):
+    result_path, samples_path, markdown_path, gate_path = attempt_paths
+    required = (result_path, samples_path, markdown_path)
+    missing = [
+        str(path)
+        for path in required
+        if not path.is_file() or path.stat().st_size == 0
+    ]
+    if missing:
+        return None, f"missing result files: {', '.join(missing)}"
+
+    try:
+        results = benchmark_compare.parse_input(f"{suite}={result_path}")
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+    suite_thresholds = {suite: (individual_ratio, individual_min_delta_us)}
+    analysis = benchmark_compare.analyze(
+        results,
+        individual_ratio,
+        aggregate_ratio,
+        min_delta_us,
+        suite_thresholds,
+    )
+    report = benchmark_compare.render(
+        results,
+        analysis,
+        "PR base",
+        "PR candidate",
+        individual_ratio,
+        aggregate_ratio,
+        min_delta_us,
+        suite_thresholds,
+    )
+    gate_path.write_text(report, encoding="utf-8")
+
+    failures = frozenset(
+        benchmark_compare.failure_ids(
+            analysis,
+            include_overall=False,
+        )
+    )
+    return failures, None
+
+
+def _promote_or_report(
+    attempt_dir,
+    results_dir,
+    suite,
+    producer_id,
+    extra_artifacts,
+):
+    try:
+        promote_attempt(
+            attempt_dir,
+            results_dir,
+            suite,
+            producer_id,
+            extra_artifacts=extra_artifacts,
+        )
+    except OSError as exc:
+        print(
+            f"{suite}: canonical artifact promotion failed: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
 def run_with_retries(
     suite,
     results_dir,
@@ -126,10 +250,7 @@ def run_with_retries(
     extra_artifacts=(),
 ):
     results_dir = pathlib.Path(results_dir)
-    reserved = {f"{suite}{suffix}" for suffix in (".tsv", "-samples.tsv", ".md")}
-    if (len(set(extra_artifacts)) != len(extra_artifacts)
-        or any(pathlib.Path(name).name != name or name in reserved for name in extra_artifacts)):
-        raise ValueError("extra artifacts must be distinct filenames outside the standard outputs")
+    _validate_extra_artifacts(suite, extra_artifacts)
     attempts_dir = results_dir / "attempts"
     history_path = results_dir / f"{suite}-attempts.tsv"
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -145,28 +266,12 @@ def run_with_retries(
             flush=True,
         )
         attempt_dir = attempts_dir / f"attempt-{attempt}"
-        attempt_dir.mkdir(parents=True, exist_ok=True)
-        result_path = attempt_dir / f"{suite}.tsv"
-        samples_path = attempt_dir / f"{suite}-samples.tsv"
-        markdown_path = attempt_dir / f"{suite}.md"
-        gate_path = attempt_dir / f"{suite}-gate.md"
-
-        environment = os.environ.copy()
-        environment.update(
-            {
-                "BENCH_RESULTS_OUTPUT": str(result_path),
-                "BENCH_SAMPLES_OUTPUT": str(samples_path),
-                "VC_PERF_RESULTS_OUTPUT": str(result_path),
-                "VC_PERF_SAMPLES_OUTPUT": str(samples_path),
-            }
+        completed, attempt_paths = _execute_attempt(
+            suite,
+            attempt_dir,
+            command,
+            command_runner,
         )
-        with markdown_path.open("w", encoding="utf-8") as output:
-            completed = command_runner(
-                command,
-                env=environment,
-                stdout=output,
-                check=False,
-            )
 
         if completed.returncode:
             records.append(("command_error", frozenset()))
@@ -180,76 +285,31 @@ def run_with_retries(
             )
             return completed.returncode
 
-        required = (result_path, samples_path, markdown_path)
-        missing = [
-            str(path)
-            for path in required
-            if not path.is_file() or path.stat().st_size == 0
-        ]
-        if missing:
+        failures, error_message = _evaluate_attempt(
+            suite,
+            attempt_paths,
+            individual_ratio,
+            aggregate_ratio,
+            min_delta_us,
+            individual_min_delta_us,
+        )
+        if failures is None:
             records.append(("invalid_result", frozenset()))
             write_history(history_path, suite, producer_id, records)
             print(
-                f"{suite} attempt {attempt}/{max_attempts}: "
-                f"missing result files: {', '.join(missing)}",
+                f"{suite} attempt {attempt}/{max_attempts}: {error_message}",
                 file=sys.stderr,
                 flush=True,
             )
             return 2
 
-        try:
-            results = benchmark_compare.parse_input(
-                f"{suite}={result_path}"
-            )
-        except (OSError, ValueError) as exc:
-            records.append(("invalid_result", frozenset()))
-            write_history(history_path, suite, producer_id, records)
-            print(
-                f"{suite} attempt {attempt}/{max_attempts}: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-            return 2
-
-        analysis = benchmark_compare.analyze(
-            results,
-            individual_ratio,
-            aggregate_ratio,
-            min_delta_us,
-            {suite: (individual_ratio, individual_min_delta_us)},
-        )
-        report = benchmark_compare.render(
-            results,
-            analysis,
-            "PR base",
-            "PR candidate",
-            individual_ratio,
-            aggregate_ratio,
-            min_delta_us,
-            {suite: (individual_ratio, individual_min_delta_us)},
-        )
-        gate_path.write_text(report, encoding="utf-8")
-
-        failures = frozenset(
-            benchmark_compare.failure_ids(
-                analysis,
-                include_overall=False,
-            )
-        )
         status = "regression" if failures else "pass"
         records.append((status, failures))
         write_history(history_path, suite, producer_id, records)
 
         attempt_elapsed = time.monotonic() - attempt_started
         cumulative_elapsed = time.monotonic() - suite_started
-        failure_summary = (
-            "; ".join(
-                benchmark_compare.format_gate_id(gate)
-                for gate in sorted(failures)
-            )
-            if failures
-            else "none"
-        )
+        failure_summary = _format_gates(failures) if failures else "none"
         print(
             f"{suite}: completed attempt {attempt}/{max_attempts} "
             f"in {attempt_elapsed:.1f}s "
@@ -264,20 +324,9 @@ def run_with_retries(
             candidates = candidates.intersection(failures)
 
         if not candidates:
-            try:
-                promote_attempt(
-                    attempt_dir,
-                    results_dir,
-                    suite,
-                    producer_id,
-                    extra_artifacts=extra_artifacts,
-                )
-            except OSError as exc:
-                print(
-                    f"{suite}: canonical artifact promotion failed: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            if not _promote_or_report(
+                attempt_dir, results_dir, suite, producer_id, extra_artifacts
+            ):
                 return 2
             if attempt == 1 and not failures:
                 print(
@@ -297,36 +346,19 @@ def run_with_retries(
             print(
                 f"{suite}: retrying after attempt {attempt}/{max_attempts}; "
                 "gates still eligible for confirmation: "
-                + "; ".join(
-                    benchmark_compare.format_gate_id(gate)
-                    for gate in sorted(candidates)
-                ),
+                + _format_gates(candidates),
                 flush=True,
             )
             continue
 
         # A valid measurement is always published before enforcement.
-        try:
-            promote_attempt(
-                attempt_dir,
-                results_dir,
-                suite,
-                producer_id,
-                extra_artifacts=extra_artifacts,
-            )
-        except OSError as exc:
-            print(
-                f"{suite}: canonical artifact promotion failed: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+        if not _promote_or_report(
+            attempt_dir, results_dir, suite, producer_id, extra_artifacts
+        ):
             return 2
         print(
             f"{suite}: confirmed after {attempt}/{max_attempts} attempts: "
-            + "; ".join(
-                benchmark_compare.format_gate_id(gate)
-                for gate in sorted(candidates)
-            ),
+            + _format_gates(candidates),
             flush=True,
         )
         return 1 if fail_confirmed else 0
