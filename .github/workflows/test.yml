@@ -711,13 +711,17 @@ jobs:
       run: bash test/doltlite_compat_test.sh build/doltlite
 
     # The newest prior release reads version 12 and plays the old engine.
+    # Runs whatever the step above says: a format change fails that step
+    # until it ships, and this is the test of the way across.
     - name: Migrate the version 12 corpus
+      if: ${{ !cancelled() }}
       run: |
         old=$(find .compat-cache -mindepth 2 -maxdepth 2 -name doltlite -path '*/v*' | sort -V | tail -n 1)
         test -x "$old"
         bash test/doltlite_migrate_test.sh build/doltlite "$old"
 
     - name: Contract tests
+      if: ${{ !cancelled() }}
       run: |
         bash test/sqlite_compatibility_contract_test.sh build/doltlite
         bash test/concurrency_contract_test.sh build/doltlite
