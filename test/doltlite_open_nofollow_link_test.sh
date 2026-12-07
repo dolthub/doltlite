@@ -12,8 +12,12 @@ case "$(uname -s)" in
   *) echo "SKIP: nofollow link test is unix-only"; echo "__SUITE_COMPLETE__"; exit 0 ;;
 esac
 
-work=$(mktemp -d /tmp/dl_nofollow_link_XXXXXX)
-trap 'rm -rf "$work"' EXIT
+_tmpbase="${TMPDIR:-/tmp}"
+_tmpbase="${_tmpbase%/}"
+work=$(mktemp -d "${_tmpbase}/dl_nofollow_link.XXXXXX") || exit 1
+unset _tmpbase
+trap 'rm -rf "$work" 2>/dev/null || { chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"; }' EXIT
+work=$(cd "$work" && pwd -P)
 
 if ! "$cc_bin" -fsanitize=address,undefined -x c -c -o "$work/san_check.o" - <<'EOF' >/dev/null 2>&1
 int sanitizer_probe(int a, int b){ return a / b; }

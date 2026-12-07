@@ -10,6 +10,12 @@ if [ ! -x "$DOLTLITE" ]; then
   exit 1
 fi
 
+_tmpbase="${TMPDIR:-/tmp}"
+_tmpbase="${_tmpbase%/}"
+TMP=$(mktemp -d "${_tmpbase}/dl_count_perf.XXXXXX") || exit 1
+unset _tmpbase
+trap 'rm -rf "$TMP" 2>/dev/null || { chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"; }' EXIT
+
 time_count_us() {
   local db="$1"
   local out
@@ -97,10 +103,10 @@ assert_ratio_bounded() {
   fi
 }
 
-DB_1K="/tmp/count_perf_1k_$$.db"
-DB_10K="/tmp/count_perf_10k_$$.db"
-DB_100K="/tmp/count_perf_100k_$$.db"
-DB_1M="/tmp/count_perf_1m_$$.db"
+DB_1K="$TMP/count_perf_1k.db"
+DB_10K="$TMP/count_perf_10k.db"
+DB_100K="$TMP/count_perf_100k.db"
+DB_1M="$TMP/count_perf_1m.db"
 
 echo "Building test databases..."
 build_db 1000 "$DB_1K";       echo "  1K built"
