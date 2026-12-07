@@ -29,9 +29,12 @@ int doltliteSetSigningKey(sqlite3 *db, const char *zKey){
 
 /* The next commit this connection creates is signed. Cleared by the caller
 ** once its command ends, whether or not a commit was created. */
-void doltliteSetSignNext(sqlite3 *db, int bSign){
+void doltliteSetSignNext(sqlite3 *db, int bSign, const char *zKey){
   Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  if( p ) p->bSignNext = bSign!=0;
+  if( p ){
+    p->bSignNext = bSign!=0;
+    p->zSignKeyNext = bSign && zKey && zKey[0] ? zKey : 0;
+  }
 }
 
 /* Ownership passes to the caller. */
@@ -73,7 +76,9 @@ int doltliteCommitSignIfAsked(sqlite3 *db, DoltliteCommit *c){
   }
   rc = doltliteCommitSignedPayload(c, &pPayload, &nPayload);
   if( rc!=SQLITE_OK ) return rc;
-  rc = xSign(pSignArg, p->zSigningKey ? p->zSigningKey : "", pPayload,
+  rc = xSign(pSignArg,
+             p->zSignKeyNext ? p->zSignKeyNext
+               : p->zSigningKey ? p->zSigningKey : "", pPayload,
              nPayload, &pSig, &nSig, &zErr);
   sqlite3_free(pPayload);
   if( rc!=SQLITE_OK || !pSig || nSig<=0 ){

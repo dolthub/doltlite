@@ -437,6 +437,7 @@ struct Btree {
   void *pCommitSignArg;
   char *zSigningKey;
   char *zSignErr;
+  const char *zSignKeyNext;
   u8 bSignNext;
   u8 isDetached;
   ProllyHash headCommit;

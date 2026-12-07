@@ -104,6 +104,7 @@ typedef struct DoltliteCommitOptions {
   int skipVerification;
   int force;
   int sign;
+  const char *zSignKey;
   i64 explicitTimestamp;
 } DoltliteCommitOptions;
 
@@ -126,7 +127,8 @@ static int doltliteCommitParseOptions(
     { "allow-empty", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->allowEmpty, 0 },
     { "skip-empty", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->skipEmpty, 0 },
     { "skip-verification", 0, DOLTLITE_CMD_OPTION_FLAG, &opts->skipVerification, 0 },
-    { "gpg-sign", 'S', DOLTLITE_CMD_OPTION_FLAG, &opts->sign, 0 }
+    { "gpg-sign", 'S', DOLTLITE_CMD_OPTION_OPTIONAL_VALUE, &opts->sign,
+      &opts->zSignKey }
   };
   int rc;
   memset(opts, 0, sizeof(*opts));
@@ -722,11 +724,11 @@ static int doltliteCommitCreateObject(
     }
   }
 
-  doltliteSetSignNext(db, opts->sign);
+  doltliteSetSignNext(db, opts->sign, opts->zSignKey);
   rc = doltliteCreateAndStoreCommitWithTime(db, &parentHash, pCatalogHash,
       zMessage, zParsedName, zParsedEmail, aExtraParents, nExtraParents,
       opts->zDate!=0, opts->explicitTimestamp, pCommitHashOut);
-  doltliteSetSignNext(db, 0);
+  doltliteSetSignNext(db, 0, 0);
   sqlite3_free(zAmendMessage);
   sqlite3_free(zParsedName);
   sqlite3_free(zParsedEmail);

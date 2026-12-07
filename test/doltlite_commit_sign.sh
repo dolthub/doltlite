@@ -86,6 +86,11 @@ check "signatures_survive_gc" "2" "$out"
 out=$("$DOLTLITE" "$TMPROOT/c.db" "SELECT count(*) FROM dolt_log WHERE dolt_signature(commit_hash) LIKE 'FAKESIG%';")
 check "signatures_survive_push_and_clone" "2" "$out"
 
+K="$TMPROOT/k.db"
+"$DOLTLITE" "$K" "CREATE TABLE t(id INTEGER PRIMARY KEY); SELECT dolt_config('user.signingkey','CONFIGKEY'); SELECT dolt_commit('-Am','flag key','-S','FLAGKEY'); INSERT INTO t VALUES(1); SELECT dolt_commit('-S','-am','config key');" >/dev/null 2>&1
+out=$("$DOLTLITE" "$K" "SELECT dolt_signature('HEAD~1') LIKE 'FAKESIG key=FLAGKEY bytes=%', dolt_signature('HEAD') LIKE 'FAKESIG key=CONFIGKEY bytes=%';")
+check "key_on_the_flag_wins_for_that_commit_only" "1|1" "$out"
+
 echo
 echo "doltlite_commit_sign: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

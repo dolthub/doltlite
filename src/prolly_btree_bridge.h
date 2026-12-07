@@ -289,7 +289,7 @@ const char *doltliteGetAuthorName(sqlite3 *db);
 int doltliteSetAuthorName(sqlite3 *db, const char *zName);
 const char *doltliteGetSigningKey(sqlite3 *db);
 int doltliteSetSigningKey(sqlite3 *db, const char *zKey);
-void doltliteSetSignNext(sqlite3 *db, int bSign);
+void doltliteSetSignNext(sqlite3 *db, int bSign, const char *zKey);
 char *doltliteTakeSignError(sqlite3 *db);
 const char *doltliteGetAuthorEmail(sqlite3 *db);
 int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail);
