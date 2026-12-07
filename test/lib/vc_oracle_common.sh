@@ -17,6 +17,114 @@ vc_oracle_normalize_seed() {
   sed -E 's/Initialize data repository \([0-9a-f]{32}\)/Initialize data repository/g'
 }
 
+vc_oracle_normalize_status() {
+  tr -d '\r' \
+    | awk -F'\t' 'NF >= 4 && $1 == "S" { print }' \
+    | sort -t$'\t' -k2,2 -k3,3 -k4,4
+}
+
+_vc_oracle_cleanup_extra=""
+_vc_oracle_prev_exit_trap=""
+_vc_oracle_keep_tmproot=0
+
+vc_oracle_on_exit() {
+  if [ -n "${_vc_oracle_cleanup_extra:-}" ]; then
+    _vc_oracle_cleanup_extra="$1"$'\n'"$_vc_oracle_cleanup_extra"
+  else
+    _vc_oracle_cleanup_extra="$1"
+  fi
+}
+
+_vc_oracle_cleanup() {
+  local _rc=$?
+  if [ -n "${_vc_oracle_cleanup_extra:-}" ]; then
+    eval "$_vc_oracle_cleanup_extra"
+  fi
+  if [ -n "${TMPROOT:-}" ] && [ "${_vc_oracle_keep_tmproot:-0}" -eq 0 ]; then
+    rm -rf "$TMPROOT" 2>/dev/null || {
+      chmod -R u+w "$TMPROOT" 2>/dev/null || true
+      rm -rf "$TMPROOT"
+    }
+  fi
+  if [ -n "${_vc_oracle_prev_exit_trap:-}" ]; then
+    eval "$_vc_oracle_prev_exit_trap"
+  fi
+  return "$_rc"
+}
+
+# Standard per-suite setup for VC oracle suites:
+#   vc_oracle_setup [--no-dolt|--optional-dolt] [--resolve-bins] [--keep-tmproot] [--] [doltlite] [dolt]
+# Resolves DOLTLITE (and DOLT unless --no-dolt), verifies the pinned Dolt
+# version when DOLT is required/present, creates an auto-cleaned TMPROOT under
+# ${TMPDIR:-/tmp}, initializes execution tracking, and resets suite counters.
+vc_oracle_setup() {
+  local need_dolt=1 resolve_bins=0 keep_tmproot=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-dolt) need_dolt=0; shift ;;
+      --optional-dolt) need_dolt=2; shift ;;
+      --resolve-bins) resolve_bins=1; shift ;;
+      --keep-tmproot) keep_tmproot=1; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+
+  DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
+  if [ "$need_dolt" -eq 1 ]; then
+    DOLT="${2:-${DOLT:-dolt}}"
+  elif [ "$need_dolt" -eq 2 ]; then
+    DOLT="${2:-${DOLT:-}}"
+  fi
+
+  if [ "$resolve_bins" -eq 1 ]; then
+    DOLTLITE=$(vc_oracle_resolve_binary "$DOLTLITE") || return 1
+    if [ "$need_dolt" -ne 0 ] && [ -n "${DOLT:-}" ]; then
+      DOLT=$(vc_oracle_resolve_binary "$DOLT") || return 1
+    fi
+  fi
+
+  if [ "$need_dolt" -ne 0 ] && [ -n "${DOLT:-}" ]; then
+    vc_oracle_check_dolt_version "$DOLT" || return 1
+  fi
+
+  local tmpbase="${TMPDIR:-/tmp}"
+  while [ "$tmpbase" != "/" ] && [ "${tmpbase%/}" != "$tmpbase" ]; do
+    tmpbase="${tmpbase%/}"
+  done
+  if [ "$tmpbase" = "/" ]; then
+    TMPROOT=$(mktemp -d "/vc_oracle.XXXXXX") || return 1
+  else
+    TMPROOT=$(mktemp -d "${tmpbase}/vc_oracle.XXXXXX") || return 1
+  fi
+
+  _vc_oracle_keep_tmproot="$keep_tmproot"
+  _vc_oracle_cleanup_extra=""
+  _vc_oracle_prev_exit_trap=""
+  local trap_line
+  trap_line=$(trap -p EXIT)
+  if [ -n "$trap_line" ]; then
+    _vc_oracle_extract_trap() {
+      shift
+      if [ "${1:-}" = "--" ]; then shift; fi
+      _vc_oracle_prev_exit_trap="${1:-}"
+    }
+    eval "_vc_oracle_extract_trap $trap_line"
+    unset -f _vc_oracle_extract_trap
+    case "$_vc_oracle_prev_exit_trap" in
+      _vc_oracle_cleanup*) _vc_oracle_prev_exit_trap="" ;;
+    esac
+  fi
+  trap '_vc_oracle_cleanup' EXIT
+
+  vc_oracle_init_execution "$TMPROOT"
+  pass=0
+  fail=0
+  compared=0
+  nonempty=0
+  FAILED_NAMES=""
+}
+
 vc_oracle_run_doltlite() (
   local expectation=${VC_ORACLE_EXPECTATION:-success} err rc statuses
   case "${1:-}" in
@@ -463,7 +571,9 @@ vc_oracle_assert_refusal_files() {
   }
 }
 
-if [ -n "${DOLT:-}" ]; then
-  vc_oracle_check_dolt_version "$DOLT" || exit 1
+if [ -n "${TMPROOT:-}" ]; then
+  if [ -n "${DOLT:-}" ]; then
+    vc_oracle_check_dolt_version "$DOLT" || exit 1
+  fi
+  vc_oracle_init_execution "$TMPROOT"
 fi
-if [ -n "${TMPROOT:-}" ]; then vc_oracle_init_execution "$TMPROOT"; fi

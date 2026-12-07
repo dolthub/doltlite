@@ -3,13 +3,8 @@
 set -u
 set -o pipefail
 
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 
 normalize_branch() {
   tr -d '\r' | awk -F'\t' 'NF >= 2 && $1 == "B" { print }'
@@ -19,12 +14,6 @@ normalize_rows() {
   tr -d '\r' \
     | awk -F'\t' 'NF >= 2 && $1 == "R" { print }' \
     | sort
-}
-
-normalize_status() {
-  tr -d '\r' \
-    | awk -F'\t' 'NF >= 4 && $1 == "S" { print }' \
-    | sort -t$'\t' -k2,2 -k3,3 -k4,4
 }
 
 oracle() {
@@ -52,7 +41,7 @@ oracle() {
               | vc_oracle_run_doltlite "$dir/dl/db.s" 2>>"$dir/dl.err" \
               | grep -v '^[0-9]*$' \
               | grep -v '^[0-9a-f]\{40\}$' \
-              | normalize_status)
+              | vc_oracle_normalize_status)
 
   local dolt_setup
   dolt_setup=$(vc_oracle_translate_for_dolt "$setup")
@@ -70,7 +59,7 @@ oracle() {
   ) > "$dir/dt.raw"
   dt_branch=$(tr -d '"' < "$dir/dt.raw" | normalize_branch)
   dt_rows=$(tr -d '"' < "$dir/dt.raw" | normalize_rows)
-  dt_status=$(tr -d '"' < "$dir/dt.raw" | normalize_status)
+  dt_status=$(tr -d '"' < "$dir/dt.raw" | vc_oracle_normalize_status)
 
   local dl_combined dt_combined
   dl_combined="$dl_branch"$'\n'"$dl_rows"$'\n'"$dl_status"

@@ -381,6 +381,125 @@ check grep -q 'dolt rc=25' "$VC_HARNESS_DIR/joins.log"
 check grep -q 'reference failed after printing a row' "$VC_HARNESS_DIR/joins.log"
 check grep -qx '__SUITE_COMPLETE__' "$VC_HARNESS_DIR/joins.log"
 
+# vc_oracle_setup unit tests: positional args, env vars, $TMPDIR placement +
+# trailing slash normalization, normal & early-exit cleanup (including read-only
+# files), vc_oracle_on_exit, --no-dolt, --optional-dolt, --resolve-bins,
+# --keep-tmproot, and vc_oracle_normalize_status.
+setup_tmp="$VC_HARNESS_DIR/setup-tmpdir"
+mkdir -p "$setup_tmp"
+
+# Positional args override env vars; TMPROOT placed under $TMPDIR and cleaned on normal exit.
+marker="$VC_HARNESS_DIR/on-exit.marker"
+setup_out=$(TMPDIR="$setup_tmp///" DOLTLITE="/env/ignored-dl" DOLT="/env/ignored-dt" \
+  bash -c '
+    set -euo pipefail
+    source "$1"
+    vc_oracle_setup "$2" "$3"
+    vc_oracle_on_exit "echo ran > \"$4\""
+    mkdir -p "$TMPROOT/ro"
+    touch "$TMPROOT/ro/file"
+    chmod 444 "$TMPROOT/ro/file"
+    chmod 555 "$TMPROOT/ro"
+    printf "%s\n%s\n%s\n%s|%s|%s\n" "$DOLTLITE" "$DOLT" "$TMPROOT" "$pass" "$fail" "$FAILED_NAMES"
+  ' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh" "$VC_HARNESS_DIR/candidate" "$absolute" "$marker")
+setup_dl=$(printf '%s\n' "$setup_out" | sed -n '1p')
+setup_dt=$(printf '%s\n' "$setup_out" | sed -n '2p')
+setup_root=$(printf '%s\n' "$setup_out" | sed -n '3p')
+setup_counts=$(printf '%s\n' "$setup_out" | sed -n '4p')
+check test "$setup_dl" = "$VC_HARNESS_DIR/candidate"
+check test "$setup_dt" = "$absolute"
+case "$setup_root" in
+  "$setup_tmp/vc_oracle."*) checks=$((checks+1)) ;;
+  *) echo "FAIL: TMPROOT not under TMPDIR: $setup_root" >&2; exit 1 ;;
+esac
+check test "$setup_counts" = "0|0|"
+check test ! -e "$setup_root"
+check test "$(cat "$marker")" = "ran"
+check test -z "$(ls -A "$setup_tmp")"
+
+# Early exit still removes TMPROOT and preserves exit status.
+early_rc=0
+early_root=$(TMPDIR="$setup_tmp" bash -c '
+  set -u
+  source "$1"
+  vc_oracle_setup "$2" "$3"
+  printf "%s\n" "$TMPROOT"
+  exit 17
+' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh" "$VC_HARNESS_DIR/candidate" "$absolute") || early_rc=$?
+check test "$early_rc" = "17"
+check test -n "$early_root"
+check test ! -e "$early_root"
+check test -z "$(ls -A "$setup_tmp")"
+
+# Env vars used when positional args are omitted.
+env_out=$(TMPDIR="$setup_tmp" DOLTLITE="$VC_HARNESS_DIR/candidate" DOLT="$absolute" \
+  bash -c '
+    set -euo pipefail
+    source "$1"
+    vc_oracle_setup
+    printf "%s\n%s\n" "$DOLTLITE" "$DOLT"
+  ' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh")
+check test "$(printf '%s\n' "$env_out" | sed -n '1p')" = "$VC_HARNESS_DIR/candidate"
+check test "$(printf '%s\n' "$env_out" | sed -n '2p')" = "$absolute"
+check test -z "$(ls -A "$setup_tmp")"
+
+# --no-dolt ignores $2 (e.g. sqlite3-stock) and bogus DOLT env var.
+nodolt_out=$(TMPDIR="$setup_tmp" DOLT="/nonexistent/bogus-dolt" \
+  bash -c '
+    set -euo pipefail
+    source "$1"
+    vc_oracle_setup --no-dolt "$2" /usr/bin/false
+    printf "%s\n%s\n" "$DOLTLITE" "$TMPROOT"
+  ' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh" "$VC_HARNESS_DIR/candidate")
+check test "$(printf '%s\n' "$nodolt_out" | sed -n '1p')" = "$VC_HARNESS_DIR/candidate"
+check test ! -e "$(printf '%s\n' "$nodolt_out" | sed -n '2p')"
+check test -z "$(ls -A "$setup_tmp")"
+
+# --optional-dolt skips check when $2/DOLT empty, validates when $2 supplied.
+opt_out=$(TMPDIR="$setup_tmp" DOLT="" bash -c '
+  set -euo pipefail
+  source "$1"
+  vc_oracle_setup --optional-dolt "$2"
+  printf "%s|%s\n" "$DOLTLITE" "$DOLT"
+' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh" "$VC_HARNESS_DIR/candidate")
+check test "$opt_out" = "$VC_HARNESS_DIR/candidate|"
+check test -z "$(ls -A "$setup_tmp")"
+
+# --resolve-bins resolves relative paths and leaks no TMPROOT on missing binary.
+res_out=$(cd "$VC_HARNESS_DIR" && TMPDIR="$setup_tmp" bash -c '
+  set -euo pipefail
+  source "$1"
+  vc_oracle_setup --resolve-bins ./candidate "./bin dir/reference"
+  printf "%s\n%s\n" "$DOLTLITE" "$DOLT"
+' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh")
+check test "$(printf '%s\n' "$res_out" | sed -n '1p')" = "$VC_HARNESS_DIR/./candidate"
+check test "$(printf '%s\n' "$res_out" | sed -n '2p')" = "$VC_HARNESS_DIR/./bin dir/reference"
+if TMPDIR="$setup_tmp" bash -c '
+  source "$1"
+  vc_oracle_setup --resolve-bins "$2/missing" "$3"
+' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh" "$VC_HARNESS_DIR" "$absolute" 2>/dev/null; then
+  echo 'FAIL: --resolve-bins accepted missing binary' >&2
+  exit 1
+fi
+check test -z "$(ls -A "$setup_tmp")"
+
+# --keep-tmproot preserves TMPROOT on exit.
+kept_root=$(TMPDIR="$setup_tmp" bash -c '
+  set -euo pipefail
+  source "$1"
+  vc_oracle_setup --no-dolt --keep-tmproot "$2"
+  printf "%s\n" "$TMPROOT"
+' _ "$SCRIPT_DIR/lib/vc_oracle_common.sh" "$VC_HARNESS_DIR/candidate")
+check test -d "$kept_root"
+rm -rf "$kept_root"
+check test -z "$(ls -A "$setup_tmp")"
+
+# vc_oracle_normalize_status strips CR, filters S rows with >=4 cols, sorts cols 2..4.
+norm_in=$'noise\r\nS\tb\t1\tmodified\r\nS\ta\t1\tnew table\r\nS\ta\t0\tmodified\r\nS\tshort\t1\r\n'
+norm_got=$(printf '%s' "$norm_in" | vc_oracle_normalize_status)
+norm_want=$'S\ta\t0\tmodified\nS\ta\t1\tnew table\nS\tb\t1\tmodified'
+check test "$norm_got" = "$norm_want"
+
 python3 "$SCRIPT_DIR/lib/vc_oracle_refusals.py" selftest
 
 printf 'VC oracle harness: %s checks passed\n' "$checks"
