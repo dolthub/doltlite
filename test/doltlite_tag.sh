@@ -3,7 +3,7 @@
 
 echo "=== Doltlite Tag Tests ==="
 echo ""
-DB=/tmp/test_tag_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_tag.db"; rm -f "$DB"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','first');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test "tag_head" "SELECT dolt_tag('v1.0','-m','release one');" "0" "$DB"
@@ -21,7 +21,7 @@ run_test "tag_head_tilde" \
   "SELECT dolt_tag('parenttilde','HEAD~1');" "0" "$DB"
 run_test "four_tags" "SELECT count(*) FROM dolt_tags;" "4" "$DB"
 
-DB2=/tmp/test_tag_branch_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_tag_branch.db"; rm -f "$DB2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','base');
@@ -61,7 +61,7 @@ run_test "tag_persists" "SELECT tag_name FROM dolt_tags ORDER BY tag_name;" "par
 parenttilde
 v1.0" "$DB"
 
-DB3=/tmp/test_tag_author_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_tag_author.db"; rm -f "$DB3"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-Am','base');" | $DOLTLITE "$DB3" > /dev/null 2>&1
@@ -82,7 +82,7 @@ SELECT tagger || '|' || email FROM dolt_tags WHERE tag_name='after-paren';" \
   "0
 Real Name|real@example.com" "$DB3"
 
-DB4=/tmp/test_tag_batch_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_tag_batch.db"; rm -f "$DB4"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init'); SELECT dolt_tag('one'); SELECT dolt_tag('two');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 run_test "delete_multiple_tags" "SELECT dolt_tag('-d','one','two');" "0" "$DB4"
 run_test "delete_multiple_tags_removed" "SELECT count(*) FROM dolt_tags;" "0" "$DB4"
@@ -93,7 +93,7 @@ echo "SELECT dolt_tag('v1');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 run_test "delete_duplicate_tag_names" "SELECT dolt_tag('-d','v1','v1');" "0" "$DB4"
 run_test "delete_duplicate_tag_names_removed" "SELECT count(*) FROM dolt_tags WHERE tag_name='v1';" "0" "$DB4"
 
-DB5=/tmp/test_tag_collide_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_tag_collide.db"; rm -f "$DB5"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','c');
@@ -131,7 +131,7 @@ run_test "checkout_b_from_colliding_name_at_branch_tip" \
           = (SELECT hash FROM dolt_branches WHERE name='feat');" \
   "1" "$DB5"
 
-DB6=/tmp/test_tag_collide_onbranch_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_tag_collide_onbranch.db"; rm -f "$DB6"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','c');
@@ -156,7 +156,7 @@ SELECT tag_name || '|' || length(message) FROM dolt_tags WHERE tag_name='empty-m
   "0
 empty-msg|0" "$DB4"
 
-DB7=/tmp/test_tag_head_case_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_tag_head_case.db"; rm -f "$DB7"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT dolt_commit('-Am','c1'); INSERT INTO t VALUES(2); SELECT dolt_commit('-am','c2');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 run_test_error_match "tag_HEAD_rejected" "SELECT dolt_tag('HEAD');" "invalid tag name" "$DB7"
 run_test_error_match "tag_head_rejected" "SELECT dolt_tag('head');" "invalid tag name" "$DB7"

@@ -7,7 +7,7 @@ echo "=== dolt_revert dirty-set behavior ==="
 echo ""
 
 
-DB=/tmp/test_rv_dirty_unrelated_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_dirty_unrelated.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE TABLE meta(id INTEGER PRIMARY KEY, note TEXT);
 SELECT dolt_commit('-Am','schema');
@@ -34,7 +34,7 @@ run_test "rv_dirty_unrelated_log_has_revert" \
 db_rm "$DB"
 
 
-DB=/tmp/test_rv_dirty_same_table_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_dirty_same_table.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 SELECT dolt_commit('-Am','schema');
 INSERT INTO t VALUES(1,'a');
@@ -54,7 +54,7 @@ db_rm "$DB"
 
 
 # DROP INDEX is a separate catalog object; table-entry overlap used to miss a dirty row on t.
-DB=/tmp/test_rv_dirty_same_index_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_dirty_same_index.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'one');
 CREATE INDEX t_v ON t(v);
@@ -86,7 +86,7 @@ run_test "rv_dirty_same_index_reopen_no_revert" \
 db_rm "$DB"
 
 
-DB=/tmp/test_rv_dirty_unrelated_index_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_dirty_unrelated_index.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'one');
 CREATE INDEX t_v ON t(v);
@@ -113,7 +113,7 @@ run_test "rv_dirty_unrelated_index_reopen_meta" \
 db_rm "$DB"
 
 
-DB=/tmp/test_rv_staged_unrelated_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_staged_unrelated.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE TABLE meta(id INTEGER PRIMARY KEY, note TEXT);
 SELECT dolt_commit('-Am','schema');
@@ -137,7 +137,7 @@ run_test "rv_staged_unrelated_meta_staged" \
 db_rm "$DB"
 
 
-DB=/tmp/test_rv_clean_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_clean.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 SELECT dolt_commit('-Am','schema');
 INSERT INTO t VALUES(1,'a');
@@ -152,7 +152,7 @@ db_rm "$DB"
 
 
 # Second revert of the same commit is "nothing to commit", not another Revert commit.
-DB=/tmp/test_rv_dup_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_dup.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 CREATE INDEX t_v ON t(v);
 INSERT INTO t VALUES(1,1);
@@ -191,7 +191,7 @@ run_test "rv_dup_revert_the_revert_drops_index" \
 db_rm "$DB"
 
 
-DB=/tmp/test_rv_dup_data_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_rv_dup_data.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,1);
 SELECT dolt_commit('-Am','init');

@@ -9,7 +9,7 @@ db_rm() {
 echo "=== PRAGMA user_version/application_id persistence ==="
 echo ""
 
-DB=/tmp/test_user_version_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_user_version.db"; db_rm "$DB"
 
 run_test "user_version_default" \
   "PRAGMA user_version;" \

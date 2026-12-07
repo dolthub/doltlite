@@ -5,8 +5,7 @@ DLTEST_STRIP_CR=1
 DLTEST_TIMEOUT="${DLTEST_TIMEOUT:-30}"
 source "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/doltlite_correctness.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT
+WORK="$DLTEST_TMPDIR"
 set -o pipefail
 
 file_uri() {

@@ -14,11 +14,11 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Snapshot isolation contract (P6) ==="
 echo ""
 
-DB=/tmp/test_p6_repeat_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p6_repeat.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,10);" \
   | dltest_query "$DB" > /dev/null 2>&1
 
-OUTFILE=/tmp/test_p6_conn1_$$.out
+OUTFILE="$DLTEST_TMPDIR/test_p6_conn1.out"
 (
   echo "BEGIN;"
   echo "SELECT 'first:'||v FROM t WHERE id=1;"
@@ -42,11 +42,11 @@ dltest_assert_equal "begin_repeatable_post_visible" "$post" "post:99"
 rm -f "$OUTFILE"
 db_rm "$DB"
 
-DB=/tmp/test_p6_auto_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p6_auto.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,10);" \
   | dltest_query "$DB" > /dev/null 2>&1
 
-OUTFILE=/tmp/test_p6_auto_conn1_$$.out
+OUTFILE="$DLTEST_TMPDIR/test_p6_auto_conn1.out"
 (
   echo "SELECT 'first:'||v FROM t WHERE id=1;"
   sleep 1
@@ -65,7 +65,7 @@ dltest_assert_equal "autocommit_second_sees_update" "$second" "second:42"
 rm -f "$OUTFILE"
 db_rm "$DB"
 
-DB=/tmp/test_p6_subq_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p6_subq.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10),(2,20),(3,30);" \
   | dltest_query "$DB" > /dev/null 2>&1
@@ -77,7 +77,7 @@ out=$(dltest_query "$DB" "SELECT
 dltest_assert_equal "compound_query_consistent" "$out" "10:20:60"
 db_rm "$DB"
 
-DB=/tmp/test_p6_rollback_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p6_rollback.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,10);
 SELECT dolt_commit('-A','-m','c1');" | dltest_query "$DB" > /dev/null 2>&1
 

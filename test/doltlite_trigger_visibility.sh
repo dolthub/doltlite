@@ -4,9 +4,8 @@
 echo "=== DoltLite trigger visibility tests ==="
 echo ""
 
-DB=/tmp/test_doltlite_trigger_visibility_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_trigger_visibility.db"
 rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
 
 run_test "before_delete_trigger_updates_prior_insert" "
 CREATE TABLE tbl(a PRIMARY KEY, b, c);

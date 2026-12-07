@@ -8,7 +8,7 @@ echo "=== VC commands in a stale read transaction keep peer writes ==="
 echo ""
 
 ROOT=$(mktemp -d ./.doltlite-stale-vc.XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+dltest_on_exit 'rm -rf "$ROOT"'
 SHELL_DOLTLITE="$DOLTLITE"
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) SHELL_DOLTLITE=$(cygpath -am "$DOLTLITE") ;;

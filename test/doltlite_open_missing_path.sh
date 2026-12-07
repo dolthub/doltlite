@@ -6,7 +6,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== Doltlite open missing-path (CANTOPEN) ==="
 echo ""
 
-MISSING_PARENT="/tmp/doltlite_missing_parent_$$/child.db"
+MISSING_PARENT="$DLTEST_TMPDIR/doltlite_missing_parent/child.db"
 rm -rf "$(dirname "$MISSING_PARENT")"
 
 out=$( "$DOLTLITE" "$MISSING_PARENT" "SELECT 1;" 2>&1 ) || true
@@ -23,7 +23,7 @@ else
   dltest_fail "cli_missing_parent_no_dir_created" "  parent dir was created"
 fi
 
-OK_DB="/tmp/doltlite_open_ok_$$.db"
+OK_DB="$DLTEST_TMPDIR/doltlite_open_ok.db"
 rm -f "$OK_DB"
 run_test "valid_path_create_and_query" \
   "CREATE TABLE t(x INT); INSERT INTO t VALUES(1); SELECT count(*) FROM t;" \

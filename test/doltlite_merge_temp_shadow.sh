@@ -6,8 +6,7 @@
 echo "=== Doltlite merge temp table shadowing ==="
 echo ""
 
-TDIR=$(mktemp -d /tmp/test_merge_temp_shadow_XXXXXX)
-trap 'rm -rf "$TDIR"' EXIT
+TDIR="$DLTEST_TMPDIR"
 
 # 1. Dual ADD COLUMN + lifted CREATE INDEX with shadowing TEMP TABLE t
 DB1="$TDIR/add_col.db"

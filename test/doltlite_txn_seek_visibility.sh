@@ -9,7 +9,7 @@ db_rm() {
 echo "=== In-transaction seek visibility over mut-map edits ==="
 echo ""
 
-DB=/tmp/test_txn_seek_visibility_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_seek_visibility.db"; db_rm "$DB"
 
 run_test "intkey_range_seek_skips_deleted_finds_insert" \
   "CREATE TABLE d(k INTEGER PRIMARY KEY, v);
@@ -309,7 +309,7 @@ run_test "fts4_langid_rebuild_preserves_partitions" \
 db_rm "$DB"
 
 # OP_IfEmpty must see pending inserts, not only the persisted root.
-DB=/tmp/test_txn_ifempty_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_ifempty.db"; db_rm "$DB"
 
 run_test "join_sees_table_populated_only_in_this_txn" \
   "CREATE TABLE t1(a INTEGER PRIMARY KEY);
@@ -331,7 +331,7 @@ run_test "join_sees_table_populated_only_in_this_txn" \
 db_rm "$DB"
 
 # Still empty if emptied in-transaction.
-DB=/tmp/test_txn_ifempty_neg_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_ifempty_neg.db"; db_rm "$DB"
 
 run_test "join_still_empty_for_empty_and_emptied_tables" \
   "CREATE TABLE t1(a INTEGER PRIMARY KEY);
@@ -358,7 +358,7 @@ run_test "join_still_empty_for_empty_and_emptied_tables" \
 db_rm "$DB"
 
 # After a mut-map-sourced write, resume from that key, not the tree cursor.
-DB=/tmp/test_txn_onepass_resume_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_onepass_resume.db"; db_rm "$DB"
 
 run_test "onepass_delete_covers_pending_rows" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -441,7 +441,7 @@ run_test "onepass_update_blobkey_interleaved_rows" \
 db_rm "$DB"
 
 # Resume must re-seed both sides; a leftover deferral re-seeks the departed key.
-DB=/tmp/test_txn_onepass_deferred_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_onepass_deferred.db"; db_rm "$DB"
 
 run_test "onepass_update_from_deferred_seek_landing" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -535,7 +535,7 @@ run_test "onepass_interleaved_writes_covers_late_insert" \
 db_rm "$DB"
 
 # Seek past last lands via BtreeLast (backward); a forward step must not walk back into range.
-DB=/tmp/test_txn_index_seek_past_end_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_index_seek_past_end.db"; db_rm "$DB"
 
 run_test "index_seek_past_end_after_pending_update" \
   "CREATE TABLE t(k INTEGER UNIQUE, a, b TEXT);
@@ -573,7 +573,7 @@ run_test "index_delete_past_end_spares_all_rows" \
 db_rm "$DB"
 
 # Deleted last row: backward last-landing with no mut-map side used to unmask the delete.
-DB=/tmp/test_txn_masked_last_row_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_masked_last_row.db"; db_rm "$DB"
 
 run_test "range_scan_masks_deleted_last_row" \
   "CREATE TABLE t(k NUMERIC PRIMARY KEY, a) WITHOUT ROWID;
@@ -628,7 +628,7 @@ run_test "update_over_deleted_last_row_is_not_corruption" \
 db_rm "$DB"
 
 # Prefix walk to BtreeLast: SeekGT must not serve a pending row below that landing.
-DB=/tmp/test_txn_atlast_forward_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_atlast_forward.db"; db_rm "$DB"
 
 run_test "seek_gt_after_last_landing_finds_nothing" \
   "CREATE TABLE t(k INTEGER PRIMARY KEY, b TEXT);
@@ -666,7 +666,7 @@ run_test "index_seek_past_end_steps_backward" \
 db_rm "$DB"
 
 # Keys no double represents exactly share a prefix with the neighbour; that landing used to drop pending rows.
-DB=/tmp/test_txn_extended_numeric_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_extended_numeric.db"; db_rm "$DB"
 
 run_test "range_update_reaches_pending_extended_numeric_key" \
   "CREATE TABLE t(k NUMERIC PRIMARY KEY, b TEXT);
@@ -803,7 +803,7 @@ run_test "backward_scan_reaches_pending_extended_keys" \
 db_rm "$DB"
 
 # Backward step from a below-all landing must move down, not keep a pending row above the cursor.
-DB=/tmp/test_txn_backward_landing_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_backward_landing.db"; db_rm "$DB"
 
 run_test "backward_seek_below_all_rows_finds_nothing" \
   "CREATE TABLE t(k TEXT PRIMARY KEY, a, b TEXT) WITHOUT ROWID;
@@ -841,7 +841,7 @@ run_test "desc_nulls_first_does_not_repeat_pending_row" \
 db_rm "$DB"
 
 # Prefix seek parks both merge sides for forward travel; a backward step that trusts them skips rows underneath.
-DB=/tmp/test_txn_reverse_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_reverse.db"; db_rm "$DB"
 
 run_test "reversal_serves_pending_null_row" \
   "CREATE TABLE t(k TEXT PRIMARY KEY, a, b TEXT) WITHOUT ROWID;
@@ -891,7 +891,7 @@ run_test "reversal_across_null_region_keeps_order" \
 
 db_rm "$DB"
 
-DB=/tmp/test_txn_two_cursor_flush_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_two_cursor_flush.db"; db_rm "$DB"
 
 run_test "commit_with_two_open_cursors_over_pending_edits" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, a);
@@ -964,7 +964,7 @@ db_rm "$DB"
 
 # An equality probe of a key deleted earlier in the transaction must not
 # walk the rest of the deleted run looking for a landing row.
-DB=/tmp/test_txn_seek_deleted_probe_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_txn_seek_deleted_probe.db"; db_rm "$DB"
 echo "CREATE TABLE c(s INTEGER, r INTEGER, k INTEGER, v, PRIMARY KEY(s,r,k));
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
   INSERT INTO c SELECT 1,i,1,i FROM n;

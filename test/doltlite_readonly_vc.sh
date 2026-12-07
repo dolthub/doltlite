@@ -5,9 +5,7 @@
 echo "=== readonly VC writers stay refused after a failed reset ==="
 echo ""
 
-DB=$(mktemp /tmp/dl_ro_vc_XXXXXX.db)
-rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
+DB="$DLTEST_TMPDIR/dl_ro_vc.db"
 
 "$DOLTLITE" "$DB" "
 CREATE TABLE t(a INT PRIMARY KEY, b TEXT);

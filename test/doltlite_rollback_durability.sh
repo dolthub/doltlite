@@ -2,8 +2,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/doltlite_test_common.sh"
 DOLTLITE="${1:-$DOLTLITE}"
-TMP=$(mktemp -d)
-trap "rm -rf $TMP" EXIT
+TMP="$DLTEST_TMPDIR"
 
 file_size() {
   case "$(uname -s)" in

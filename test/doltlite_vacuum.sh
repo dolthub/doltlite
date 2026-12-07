@@ -11,7 +11,7 @@ echo ""
 
 echo "--- VACUUM removes unreachable chunks (alias for dolt_gc) ---"
 
-DB=/tmp/test_vac_clean_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_clean.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t SELECT x, 'val_'||x FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<1000) SELECT x FROM r);
 SELECT dolt_commit('-A','-m','init');
@@ -30,7 +30,7 @@ db_rm "$DB"
 echo ""
 echo "--- VACUUM is idempotent ---"
 
-DB=/tmp/test_vac_idem_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_idem.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');
 SELECT dolt_commit('-A','-m','init');
@@ -47,11 +47,11 @@ db_rm "$DB"
 echo ""
 echo "--- VACUUM on empty database ---"
 
-DB=/tmp/test_vac_empty_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_empty.db"; db_rm "$DB"
 run_test "vacuum_empty" "VACUUM;" "" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_vac_no_data_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_no_data.db"; db_rm "$DB"
 echo "CREATE TABLE t(x); SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
 run_test "vacuum_after_empty_commit" "VACUUM;" "" "$DB"
 db_rm "$DB"
@@ -59,14 +59,14 @@ db_rm "$DB"
 echo ""
 echo "--- VACUUM INTO writes a working copy (basic) ---"
 
-DB=/tmp/test_vac_into_basic_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_into_basic.db"; db_rm "$DB"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1);" | $DOLTLITE "$DB" > /dev/null 2>&1
 run_test "vacuum_into_accepted" \
-  "VACUUM INTO '/tmp/test_vac_into_target_$$.db';" \
+  "VACUUM INTO '$DLTEST_TMPDIR/test_vac_into_target.db';" \
   "" "$DB"
 run_test "vacuum_into_target_readable" \
-  "SELECT x FROM t;" "1" "/tmp/test_vac_into_target_$$.db"
-rm -f "/tmp/test_vac_into_target_$$.db"
+  "SELECT x FROM t;" "1" "$DLTEST_TMPDIR/test_vac_into_target.db"
+rm -f "$DLTEST_TMPDIR/test_vac_into_target.db"
 run_test_error_match "vacuum_into_memory_refused" \
   "VACUUM INTO ':memory:';" \
   "cannot VACUUM a doltlite database INTO an in-memory target" "$DB"
@@ -79,8 +79,8 @@ db_rm "$DB"
 echo ""
 echo "--- VACUUM equivalence with dolt_gc ---"
 
-DB=/tmp/test_vac_eq_a_$$.db; db_rm "$DB"
-DB_B=/tmp/test_vac_eq_b_$$.db; db_rm "$DB_B"
+DB="$DLTEST_TMPDIR/test_vac_eq_a.db"; db_rm "$DB"
+DB_B="$DLTEST_TMPDIR/test_vac_eq_b.db"; db_rm "$DB_B"
 
 for D in "$DB" "$DB_B"; do
   echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -111,7 +111,7 @@ db_rm "$DB"; db_rm "$DB_B"
 echo ""
 echo "--- VACUUM inside a transaction errors like stock; the txn survives ---"
 
-DB=/tmp/test_vac_txn_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_txn.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,1);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -133,14 +133,14 @@ run_test "vacuum_in_txn_commit_survives_rows" \
   "SELECT count(*) FROM t;" "3" "$DB"
 run_test_error_match "vacuum_into_in_txn_errors" \
   "BEGIN;
-VACUUM INTO '/tmp/test_vac_txn_into_$$.db';" \
+VACUUM INTO '$DLTEST_TMPDIR/test_vac_txn_into.db';" \
   "cannot VACUUM from within a transaction" "$DB"
-db_rm "$DB"; rm -f "/tmp/test_vac_txn_into_$$.db"
+db_rm "$DB"; rm -f "$DLTEST_TMPDIR/test_vac_txn_into.db"
 
 echo ""
 echo "--- VACUUM INTO writes an independent compacted copy ---"
 
-DB=/tmp/test_vac_into_$$.db; COPY=/tmp/test_vac_into_copy_$$.db
+DB="$DLTEST_TMPDIR/test_vac_into.db"; COPY="$DLTEST_TMPDIR/test_vac_into_copy.db"
 db_rm "$DB"; db_rm "$COPY"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'kept');
@@ -173,7 +173,7 @@ db_rm "$DB"; db_rm "$COPY"
 echo ""
 echo "--- VACUUM INTO drops chunks history no longer reaches ---"
 
-DB=/tmp/test_vac_into_gc_$$.db; COPY=/tmp/test_vac_into_gc_copy_$$.db
+DB="$DLTEST_TMPDIR/test_vac_into_gc.db"; COPY="$DLTEST_TMPDIR/test_vac_into_gc_copy.db"
 db_rm "$DB"; db_rm "$COPY"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t SELECT x, 'val_'||x FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<2000) SELECT x FROM r);
@@ -197,7 +197,7 @@ echo "--- VACUUM replays catalog SQL like stock ---"
 
 # Malformed CREATE text left by writable_schema must fail VACUUM with the
 # parser's error, not survive the GC copy.
-DB=/tmp/test_vac_writable_schema_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_writable_schema.db"; db_rm "$DB"
 dltest_expect_integrity "$DB" 'skip:deliberately malformed writable_schema SQL'
 OUT=$(echo "CREATE TABLE t7(x);
 INSERT INTO t7 VALUES(1);
@@ -214,7 +214,7 @@ fi
 db_rm "$DB"
 
 # A healthy schema still vacuums, and the scratch replay leaves no debris.
-DB=/tmp/test_vac_replay_clean_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_vac_replay_clean.db"; db_rm "$DB"
 echo "CREATE TABLE a(x INTEGER PRIMARY KEY, y TEXT);
 CREATE INDEX ay ON a(y);
 INSERT INTO a VALUES(1,'z');
@@ -226,7 +226,7 @@ db_rm "$DB"
 
 echo ""
 echo "--- A failed VACUUM INTO leaves no lock sidecar beside the target ---"
-VD=$(mktemp -d /tmp/test_vac_sidecar_XXXXXX)
+VD="$DLTEST_TMPDIR/test_vac_sidecar"; mkdir -p "$VD"
 DB=$VD/src.db
 echo "CREATE TABLE t(a); INSERT INTO t VALUES(1);" | $DOLTLITE "$DB" > /dev/null 2>&1
 echo notes > "$VD/notes.db"

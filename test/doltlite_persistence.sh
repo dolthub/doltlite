@@ -6,7 +6,7 @@ echo ""
 
 echo "--- Basic persistence ---"
 
-DB=/tmp/test_persist_basic_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_basic.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'hello');
 INSERT INTO t VALUES(2,'world');
@@ -27,7 +27,7 @@ rm -f "$DB"
 echo ""
 echo "--- Symlink path persistence ---"
 
-BASE=/tmp/test_persist_symlink_$$; rm -rf "$BASE"; mkdir -p "$BASE/real" "$BASE/link"
+BASE="$DLTEST_TMPDIR/test_persist_symlink"; rm -rf "$BASE"; mkdir -p "$BASE/real" "$BASE/link"
 DB="$BASE/real/test.db"
 LINK="$BASE/link/test.db"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -46,7 +46,7 @@ rm -rf "$BASE"
 echo ""
 echo "--- Multiple commits ---"
 
-DB=/tmp/test_persist_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_multi.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -64,7 +64,7 @@ rm -f "$DB"
 echo ""
 echo "--- Bulk 100 rows ---"
 
-DB=/tmp/test_persist_100_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_100.db"; rm -f "$DB"
 python3 -c "
 print('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);')
 print('BEGIN;')
@@ -85,7 +85,7 @@ rm -f "$DB"
 echo ""
 echo "--- Bulk 1000 rows ---"
 
-DB=/tmp/test_persist_1k_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_1k.db"; rm -f "$DB"
 python3 -c "
 print('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);')
 print('BEGIN;')
@@ -105,7 +105,7 @@ rm -f "$DB"
 echo ""
 echo "--- UPDATE persistence ---"
 
-DB=/tmp/test_persist_update_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_update.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'original');
 SELECT dolt_commit('-A','-m','c1');
@@ -120,7 +120,7 @@ rm -f "$DB"
 echo ""
 echo "--- DELETE persistence ---"
 
-DB=/tmp/test_persist_delete_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_delete.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -139,7 +139,7 @@ rm -f "$DB"
 echo ""
 echo "--- Branch persistence ---"
 
-DB=/tmp/test_persist_branch_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_branch.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -161,7 +161,7 @@ rm -f "$DB"
 echo ""
 echo "--- Tag persistence ---"
 
-DB=/tmp/test_persist_tag_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_tag.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','init');
@@ -179,7 +179,7 @@ rm -f "$DB"
 echo ""
 echo "--- Merge persistence ---"
 
-DB=/tmp/test_persist_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -203,7 +203,7 @@ rm -f "$DB"
 echo ""
 echo "--- Schema persistence ---"
 
-DB=/tmp/test_persist_schema_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_schema.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -220,7 +220,7 @@ rm -f "$DB"
 echo ""
 echo "--- Multi-table persistence ---"
 
-DB=/tmp/test_persist_multitable_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_multitable.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE orders(id INTEGER PRIMARY KEY, item TEXT);
 CREATE TABLE products(id INTEGER PRIMARY KEY, price INTEGER);
@@ -240,7 +240,7 @@ rm -f "$DB"
 echo ""
 echo "--- GC persistence ---"
 
-DB=/tmp/test_persist_gc_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_gc.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'keep');
 SELECT dolt_commit('-A','-m','init');
@@ -261,7 +261,7 @@ rm -f "$DB"
 echo ""
 echo "--- Uncommitted data lost on reopen ---"
 
-DB=/tmp/test_persist_uncommitted_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_uncommitted.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'committed');
 SELECT dolt_commit('-A','-m','init');
@@ -275,7 +275,7 @@ rm -f "$DB"
 echo ""
 echo "--- Bulk with modifications ---"
 
-DB=/tmp/test_persist_bulkmod_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_bulkmod.db"; rm -f "$DB"
 python3 -c "
 print('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);')
 print('BEGIN;')
@@ -299,7 +299,7 @@ rm -f "$DB"
 echo ""
 echo "--- Rapid open/close ---"
 
-DB=/tmp/test_persist_rapid_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_rapid.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -317,7 +317,7 @@ rm -f "$DB"
 echo ""
 echo "--- File size sanity ---"
 
-DB=/tmp/test_persist_size_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_size.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'data');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -341,7 +341,7 @@ rm -f "$DB" "${DB}-wal"
 echo ""
 echo "--- Branch commit reopen (diverged manifest head) ---"
 
-DB=/tmp/test_persist_branch_reopen_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_persist_branch_reopen.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'from_main');

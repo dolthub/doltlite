@@ -3,7 +3,7 @@
 
 echo "=== Doltlite reserved dolt_ prefix Tests ==="
 
-DB=/tmp/test_reserved_$$.db
+DB="$DLTEST_TMPDIR/test_reserved.db"
 rm -f "$DB"
 
 run_test "setup_repo" \
@@ -147,7 +147,7 @@ run_test "create_dolt_rebase_refused_leaves_no_table" \
 # "nothing to commit" is what a rejected CREATE leaves on an otherwise empty
 # database.
 rm -f "$DB"
-DB=/tmp/test_reserved_rebase_$$.db
+DB="$DLTEST_TMPDIR/test_reserved_rebase.db"
 rm -f "$DB"
 
 run_test_error_match "create_dolt_rebase_empty_db_reserved" \
@@ -165,7 +165,7 @@ run_test_error_match "create_dolt_rebase_refused_nothing_to_commit" \
   "nothing to commit" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_reserved_fts_$$.db
+DB="$DLTEST_TMPDIR/test_reserved_fts.db"
 rm -f "$DB"
 
 run_test "fts5_virtual_table_still_works" \
@@ -178,7 +178,7 @@ run_test "fts5_virtual_table_still_works" \
 hello" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_reserved_alter_$$.db
+DB="$DLTEST_TMPDIR/test_reserved_alter.db"
 rm -f "$DB"
 
 run_test "alter_beside_dolt_rebase_plan" \
@@ -204,7 +204,7 @@ run_test_error_match "rename_to_dolt_prefix_still_reserved" \
   "table names beginning with dolt_ are reserved for internal use" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_reserved_stock_$$.db
+DB="$DLTEST_TMPDIR/test_reserved_stock.db"
 rm -f "$DB"
 
 printf '%s\n' ".dbconfig defensive off" "PRAGMA writable_schema=ON;" \

@@ -6,7 +6,7 @@
 echo "=== Doltlite merge dual ADD COLUMN + index ==="
 echo ""
 
-DB=/tmp/test_merge_dual_add_idx_$$.db
+DB="$DLTEST_TMPDIR/test_merge_dual_add_idx.db"
 rm -f "$DB"
 
 SETUP="
@@ -38,7 +38,7 @@ CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT, xcol_b TEXT, xcol_a TEXT DE
 fi
 
 # Two-sided ADD without an index still merges both columns.
-DB2=/tmp/test_merge_dual_add_noidx_$$.db
+DB2="$DLTEST_TMPDIR/test_merge_dual_add_noidx.db"
 rm -f "$DB2"
 SETUP2="
 CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT);
@@ -58,7 +58,7 @@ if dltest_require "dual_add_noidx_setup" "$DB2" "$SETUP2"; then
     "CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT, xcol_b TEXT, xcol_a TEXT DEFAULT 'da')" "$DB2"
 fi
 
-DB3=/tmp/test_merge_rename_plus_idx_$$.db
+DB3="$DLTEST_TMPDIR/test_merge_rename_plus_idx.db"
 rm -f "$DB3"
 SETUP3="
 CREATE TABLE t_flex(
@@ -100,7 +100,7 @@ fi
 # Branches created from the empty init commit both build sqlite_master.
 # A root mismatch used to return a bare "merge failed". Each branch is
 # opened on its own so the empty catalog is what that branch committed.
-DB4=/tmp/test_merge_empty_anc_same_$$.db
+DB4="$DLTEST_TMPDIR/test_merge_empty_anc_same.db"
 rm -f "$DB4"
 if dltest_require "empty_anc_same_branches" "$DB4" \
     "SELECT dolt_branch('left'); SELECT dolt_branch('right');" \
@@ -129,7 +129,7 @@ if dltest_require "empty_anc_same_branches" "$DB4" \
     "PRAGMA integrity_check;" "ok" "$DB4/$tip"
 fi
 
-DB5=/tmp/test_merge_empty_anc_diff_$$.db
+DB5="$DLTEST_TMPDIR/test_merge_empty_anc_diff.db"
 rm -f "$DB5"
 if dltest_require "empty_anc_diff_branches" "$DB5" \
     "SELECT dolt_branch('left'); SELECT dolt_branch('right');" \
@@ -153,7 +153,7 @@ fi
 # One side renames columns. Both sides add the same indexes, and the other
 # side adds one more on a renamed column. The catalog used to load with the
 # pre-rename index text and report a malformed schema.
-DB6=/tmp/test_merge_rename_shared_idx_$$.db
+DB6="$DLTEST_TMPDIR/test_merge_rename_shared_idx.db"
 rm -f "$DB6"
 SETUP6="
 CREATE TABLE t_flex(
@@ -192,7 +192,7 @@ fi
 # One side renames columns, then both sides add an index under one name on
 # that column's local spelling. The catalog used to load the pre-rename
 # index text and report a malformed schema.
-DB7=/tmp/test_merge_rename_post_idx_$$.db
+DB7="$DLTEST_TMPDIR/test_merge_rename_post_idx.db"
 rm -f "$DB7"
 SETUP7="
 CREATE TABLE t(id INTEGER PRIMARY KEY, r INTEGER, a REAL, trail TEXT);
@@ -224,7 +224,7 @@ fi
 
 # A swap plus several other renames used to stop ordering early and return
 # a bare merge failure. Values stay in their slots.
-DB8=/tmp/test_merge_rename_order_$$.db
+DB8="$DLTEST_TMPDIR/test_merge_rename_order.db"
 rm -f "$DB8"
 SETUP8="
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, r REAL, c1 NUMERIC, c2, c3 TEXT);

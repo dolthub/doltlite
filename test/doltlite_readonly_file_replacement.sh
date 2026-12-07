@@ -11,8 +11,7 @@ fi
 echo "=== Doltlite read-only and replaced-file rejection ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_ro_repl_XXXXXX)
-trap 'chmod -R u+w "$ROOT" 2>/dev/null; rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 
 # GNU stat spells the format -c and uses -f for filesystem info; BSD stat is
 # the reverse. Probing -c first keeps the Linux path from capturing statfs

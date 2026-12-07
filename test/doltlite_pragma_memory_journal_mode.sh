@@ -17,7 +17,7 @@ dltest_assert_equal "mem_journal_mode_is_memory" \
 dltest_assert_equal "mem_set_memory_idempotent" \
   "$(dltest_query ":memory:" "PRAGMA journal_mode = MEMORY;" 2>&1)" "memory"
 
-DB=/tmp/test_mwjm_file_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_mwjm_file.db"; db_rm "$DB"
 dltest_query "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY);" > /dev/null 2>&1
 dltest_assert_equal "file_journal_mode_is_wal" \
   "$(dltest_query "$DB" "PRAGMA journal_mode;" 2>&1)" "wal"

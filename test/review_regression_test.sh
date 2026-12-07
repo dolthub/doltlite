@@ -9,7 +9,7 @@ echo ""
 
 echo "--- Guard 1: Durability (data survives reopen) ---"
 
-DB=/tmp/test_rg_durable_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_durable.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'durable');
 SELECT dolt_commit('-A','-m','persist test');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -27,7 +27,7 @@ rm -f "$DB"
 
 echo "--- Guard 2: Error propagation (refs integrity) ---"
 
-DB=/tmp/test_rg_refs_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_refs.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INT);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -44,7 +44,7 @@ rm -f "$DB"
 echo "--- Guard 3: Concurrent commit detection ---"
 
 
-DB=/tmp/test_rg_conflict_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_conflict.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INT, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','first');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -65,7 +65,7 @@ rm -f "$DB"
 
 echo "--- Guard 4: Merge log shows both parents ---"
 
-DB=/tmp/test_rg_merge_log_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_merge_log.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'main1');
 SELECT dolt_commit('-A','-m','main init');
@@ -92,7 +92,7 @@ rm -f "$DB"
 
 echo "--- Guard 5: Branch reopen with diverged manifest ---"
 
-DB=/tmp/test_rg_diverge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_diverge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'from_main');
 SELECT dolt_commit('-A','-m','main commit');
@@ -112,7 +112,7 @@ rm -f "$DB"
 
 echo "--- Guard 6: Virtual table schema correctness ---"
 
-DB=/tmp/test_rg_vtab_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_vtab.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, age INT);
 INSERT INTO users VALUES(1,'alice',30);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -130,7 +130,7 @@ rm -f "$DB"
 
 echo "--- Guard 7: Commit chain integrity ---"
 
-DB=/tmp/test_rg_chain_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_chain.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -164,7 +164,7 @@ rm -f "$DB"
 
 echo "--- Guard 10: .read mixed DML on composite PK ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/mixed_dml.db"
 SQL="$TMPROOT/mixed_dml.sql"
 
@@ -215,7 +215,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 11: .read interleaved composite-PK tables ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/interleaved_dml.db"
 SQL="$TMPROOT/interleaved_dml.sql"
 
@@ -276,7 +276,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 12: .read mixed DML on WITHOUT ROWID composite PK ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/mixed_dml_wor.db"
 SQL="$TMPROOT/mixed_dml_wor.sql"
 
@@ -327,7 +327,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 13: .read interleaved WITHOUT ROWID tables ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/interleaved_wor.db"
 SQL="$TMPROOT/interleaved_wor.sql"
 
@@ -388,7 +388,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 14: .read savepoint-heavy composite PK ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/savepoint_blobkey.db"
 SQL="$TMPROOT/savepoint_blobkey.sql"
 
@@ -447,7 +447,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 15: .read savepoint-heavy WITHOUT ROWID composite PK ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/savepoint_wor.db"
 SQL="$TMPROOT/savepoint_wor.sql"
 
@@ -506,7 +506,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 16: .read mixed DML on composite PK with indexes ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/mixed_dml_idx.db"
 SQL="$TMPROOT/mixed_dml_idx.sql"
 
@@ -557,7 +557,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 17: .read mixed DML on WITHOUT ROWID composite PK with indexes ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/mixed_dml_wor_idx.db"
 SQL="$TMPROOT/mixed_dml_wor_idx.sql"
 
@@ -608,7 +608,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 18: .read indexed composite PK through add/commit/reopen ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/bulk_vc_idx.db"
 SQL="$TMPROOT/bulk_vc_idx.sql"
 
@@ -664,7 +664,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 19: .read indexed WITHOUT ROWID composite PK through add/commit/reopen ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/bulk_vc_wor_idx.db"
 SQL="$TMPROOT/bulk_vc_wor_idx.sql"
 
@@ -720,7 +720,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 20: .read indexed composite PK through branch divergence ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/bulk_branch_idx.db"
 SQL="$TMPROOT/bulk_branch_idx.sql"
 
@@ -794,7 +794,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 21: .read indexed WITHOUT ROWID composite PK through branch divergence ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/bulk_branch_wor_idx.db"
 SQL="$TMPROOT/bulk_branch_wor_idx.sql"
 
@@ -868,7 +868,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 22: sparse >2GiB database opens ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/large_open.db"
 dltest_expect_integrity "$DB" 'skip:synthetic sparse file contains an invalid chunk hash'
 
@@ -924,7 +924,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 8: Serialization round-trip ---"
 
-DB=/tmp/test_rg_serial_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_serial.db"; rm -f "$DB"
 
 echo "CREATE TABLE mixed(
   id INTEGER PRIMARY KEY,
@@ -950,7 +950,7 @@ rm -f "$DB"
 
 echo "--- Guard 9: GC preserves data ---"
 
-DB=/tmp/test_rg_gc_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_gc.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'before gc');
 SELECT dolt_commit('-A','-m','pre-gc');
@@ -969,7 +969,7 @@ rm -f "$DB"
 
 echo "--- Guard 10: .read bulk INSERT VALUES ---"
 
-TMPROOT=$(mktemp -d)
+TMPROOT=$(mktemp -d "$DLTEST_TMPDIR/rg.XXXXXX")
 DB="$TMPROOT/bulk_read.db"
 SQL="$TMPROOT/bulk_read.sql"
 
@@ -1005,7 +1005,7 @@ rm -rf "$TMPROOT"
 
 echo "--- Guard 23: Large integer index keys ---"
 
-DB=/tmp/test_rg_large_int_idx_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_large_int_idx.db"; rm -f "$DB"
 echo "CREATE TABLE t(x INTEGER UNIQUE, y TEXT);
 INSERT INTO t VALUES(9007199254740992,'a');
 INSERT INTO t VALUES(9007199254740993,'b');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -1021,7 +1021,7 @@ run_test "large_int_forced_index_lookup" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rg_negative_large_int_idx_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_negative_large_int_idx.db"; rm -f "$DB"
 echo "CREATE TABLE t(x INTEGER UNIQUE, y TEXT);
 INSERT INTO t VALUES(-9007199254740992,'a');
 INSERT INTO t VALUES(-9007199254740993,'b');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -1039,7 +1039,7 @@ rm -f "$DB"
 # of it. Probing for the base must not match the larger row: the cases above
 # only ever probe the extended value, whose whole key matches.
 
-DB=/tmp/test_rg_large_int_prefix_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_large_int_prefix.db"; rm -f "$DB"
 echo "CREATE TABLE t(x NUMERIC PRIMARY KEY, y TEXT) WITHOUT ROWID;
 INSERT INTO t VALUES(9007199254740993,'keep');
 INSERT INTO t VALUES(1,'other');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -1060,7 +1060,7 @@ run_test "large_int_base_delete_spares_extended_row" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rg_large_int_prefix_uniq_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_large_int_prefix_uniq.db"; rm -f "$DB"
 echo "CREATE TABLE t(x NUMERIC UNIQUE, y TEXT);
 INSERT INTO t VALUES(9007199254740993,'keep');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -1073,7 +1073,7 @@ run_test "large_int_prefix_integrity_check" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rg_large_int_prefix_range_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_large_int_prefix_range.db"; rm -f "$DB"
 echo "CREATE TABLE t(x NUMERIC PRIMARY KEY) WITHOUT ROWID;
 INSERT INTO t VALUES(9007199254740993);
 INSERT INTO t VALUES(9007199254740994);" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -1093,7 +1093,7 @@ rm -f "$DB"
 # first. The values below pair a base with the integer it stands for, which is
 # the only way to put both forms under one base.
 
-DB=/tmp/test_rg_desc_index_order_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_desc_index_order.db"; rm -f "$DB"
 echo "CREATE TABLE t(a NUMERIC);
 CREATE INDEX ad ON t(a DESC);
 INSERT INTO t VALUES(9007199254740992.0),(9007199254740993),(9007199254740994),
@@ -1117,7 +1117,7 @@ run_test "desc_index_integrity_large_ints" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rg_desc_pk_order_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_desc_pk_order.db"; rm -f "$DB"
 echo "CREATE TABLE d(a NUMERIC PRIMARY KEY DESC, b) WITHOUT ROWID;
 INSERT INTO d VALUES(9007199254740992.0,'x'),(9007199254740993,'y'),
                     (18014398509481983,'z');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -1135,7 +1135,7 @@ rm -f "$DB"
 # A secondary index appends the primary key. When that key is DESC its
 # inverted tag is above the 18-byte integer marker, so a short integer in
 # the index sorted after a larger inexact neighbour.
-DB=/tmp/test_rg_desc_pk_secondary_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_desc_pk_secondary.db"; rm -f "$DB"
 echo "CREATE TABLE t(k BLOB, a, b TEXT, PRIMARY KEY(k DESC)) WITHOUT ROWID;
 CREATE INDEX i_a ON t(a);
 INSERT INTO t VALUES(x'0061', 9007199254740994, 'b');
@@ -1182,7 +1182,7 @@ rm -f "$DB"
 
 # A 6-byte text or blob encodes to 9 bytes, the length of a short integer
 # that gets a terminator before a DESC field; only integers may grow.
-DB=/tmp/test_rg_desc_pk_nine_byte_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_desc_pk_nine_byte.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INT, a, b TEXT, PRIMARY KEY(k DESC)) WITHOUT ROWID;
 CREATE INDEX i_a ON t(a);" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -1207,7 +1207,7 @@ rm -f "$DB"
 # backwards) must return each inserted row once. The short DESC form is
 # 10 bytes (base + terminator); decoding must strip the terminator rather
 # than treat it as numeric payload.
-DB=/tmp/test_rg_desc_pk_asc_scan_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_desc_pk_asc_scan.db"; rm -f "$DB"
 echo "CREATE TABLE d(a NUMERIC PRIMARY KEY DESC, b) WITHOUT ROWID;
 INSERT INTO d VALUES(9007199254740992.0,'p0'),(9007199254740993,'p1'),
                     (9007199254740994,'p2'),(-9007199254740993,'n1'),
@@ -1226,7 +1226,7 @@ run_test "desc_pk_asc_scan_integrity" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rg_desc_negative_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_desc_negative.db"; rm -f "$DB"
 echo "CREATE TABLE t(a NUMERIC, b TEXT);
 CREATE INDEX ad ON t(a DESC, b);
 INSERT INTO t VALUES(-9007199254740993,'p'),(-9007199254740992,'q'),(5,'r'),
@@ -1247,7 +1247,7 @@ echo "--- Guard 24: ALTER TABLE ADD COLUMN DEFAULT is invisible to the user ---"
 # must not reach anything the user can observe: no trigger fires for it, the
 # change counters do not move, and a trigger that cannot resolve does not fail
 # the ALTER.
-DB=/tmp/test_rg_altercol_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_altercol.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a);
 CREATE TABLE log(what TEXT);
 INSERT INTO t VALUES(1,10),(2,20),(3,30);
@@ -1270,7 +1270,7 @@ rm -f "$DB"
 # The trigger body references a table that does not exist. Stock resolves
 # trigger bodies when they fire, so the ALTER succeeds; an internal UPDATE that
 # compiled the trigger would fail it instead.
-DB=/tmp/test_rg_altercol_dangling_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_altercol_dangling.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a);
 INSERT INTO t VALUES(1,10);
 CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO gone(n) VALUES(NEW.a); END;
@@ -1283,7 +1283,7 @@ run_test "altercol_dangling_trigger_value" \
 
 # The trigger still fires for a real update, so suppression is scoped to the
 # ALTER and not left switched on.
-DB=/tmp/test_rg_altercol_scope_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_altercol_scope.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a);
 CREATE TABLE log(what TEXT);
 INSERT INTO t VALUES(1,10);
@@ -1293,7 +1293,7 @@ UPDATE t SET a=99 WHERE k=1;" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test "altercol_trigger_still_fires_after" \
   "SELECT group_concat(what,',') FROM log;" "u1" "$DB"
-rm -f "$DB" /tmp/test_rg_altercol_dangling_$$.db
+rm -f "$DB" "$DLTEST_TMPDIR/test_rg_altercol_dangling.db"
 
 
 echo "--- Guard 24: SAVEPOINT rollback after INSERT RETURNING + ANALYZE (#2103) ---"
@@ -1301,7 +1301,7 @@ echo "--- Guard 24: SAVEPOINT rollback after INSERT RETURNING + ANALYZE (#2103) 
 # savepoint, so a named SAVEPOINT never captured table roots. ANALYZE after
 # INSERT RETURNING flushed the index; ROLLBACK TO then left the index entry
 # for the rolled-back row behind while the table scan was correct.
-DB=/tmp/test_rg_sp_returning_analyze_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_sp_returning_analyze.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER, a, b TEXT DEFAULT 'dflt', g AS (length(coalesce(quote(b),'')) + coalesce(a, 0)) VIRTUAL);
 CREATE INDEX i_a ON t(a);
 INSERT OR IGNORE INTO t(k, a, b) VALUES(34, -18, x'00');
@@ -1337,7 +1337,7 @@ echo "--- Guard: BOTH-landing keeps the pending value (in-txn UPDATE vs descendi
 # tree payload there on a BOTH landing served the shadowed committed value
 # instead of the one this transaction wrote. Expected values verified against
 # stock SQLite 3.54.
-DB=/tmp/test_rg_both_landing_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_both_landing.db"; rm -f "$DB"
 echo "CREATE TABLE t(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
 INSERT INTO t VALUES('a','old');
 INSERT INTO t VALUES('m','mid');
@@ -1368,7 +1368,7 @@ rm -f "$DB"
 
 echo "--- Guard 25: clustered primary-key autoindex catalog row (#2375) ---"
 
-DB=/tmp/test_rg_pk_autoindex_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_pk_autoindex.db"; rm -f "$DB"
 echo "CREATE TABLE t(k TEXT PRIMARY KEY, u TEXT UNIQUE, v INT);
 INSERT INTO t VALUES('a','one',1);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -1406,7 +1406,7 @@ run_test_match "pk_autoindex_covering_query_plan" \
 run_test "pk_autoindex_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rg_without_rowid_pk_name_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_without_rowid_pk_name.db"; rm -f "$DB"
 echo "CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
 INSERT INTO wr VALUES('a',1);
 ANALYZE wr;" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -1424,7 +1424,7 @@ rm -f "$DB"
 
 echo "--- Guard 26: NOCASE secondary-index embedded NUL parity (#2614) ---"
 
-DB=/tmp/test_rg_nocase_nul_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rg_nocase_nul.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
 CREATE INDEX ts ON t(s);
 INSERT INTO t(s) VALUES

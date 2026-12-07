@@ -13,8 +13,7 @@ fi
 echo "=== Doltlite READONLY_DIRECTORY on RO parent dir ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_ro_dir_XXXXXX)
-trap 'chmod -R u+w "$ROOT" 2>/dev/null; rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 
 SRC="$ROOT/src.db"
 DIR="$ROOT/ro"

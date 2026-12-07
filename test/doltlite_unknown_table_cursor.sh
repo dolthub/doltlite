@@ -11,14 +11,14 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== P5 — unknown-table cursor synthesis ==="
 echo ""
 
-DB=/tmp/test_p5_create_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p5_create.db"; db_rm "$DB"
 run_test "p5_create_insert_select" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');
 SELECT count(*) FROM t;" "3" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_p5_mixed_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p5_mixed.db"; db_rm "$DB"
 echo "
 CREATE TABLE rt(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE bt(k BLOB PRIMARY KEY, v TEXT) WITHOUT ROWID;
@@ -36,7 +36,7 @@ run_test "p5_composite_pk" "SELECT v FROM ct WHERE a=1 AND b=2;" "c2" "$DB"
 run_test "p5_rowid_index_lookup" "SELECT id FROM rt WHERE v='r2';" "2" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_p5_merge_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p5_merge.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_add('-A');
@@ -66,7 +66,7 @@ run_test "p5_merge_feat_table_p" "SELECT count(*) FROM p;" "1" "$DB"
 run_test "p5_merge_feat_table_c" "SELECT count(*) FROM c;" "1" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_p5_cp_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_p5_cp.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_commit('-A','-m','init');

@@ -6,8 +6,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== implicit rowid allocation is shared across branches ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_rowid_alloc_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 DB="$ROOT/a.db"
 
 run_test "ipk_two_branches_merge_clean" "

@@ -4,7 +4,7 @@
 echo "=== Doltlite Schema Diff Tests ==="
 echo ""
 
-DB=/tmp/test_sd_add_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_add.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -24,7 +24,7 @@ run_test "add_from_sql_empty" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_multi.db"; rm -f "$DB"
 echo "SELECT dolt_commit('-A','-m','empty');
 CREATE TABLE a(id INTEGER PRIMARY KEY);
 CREATE TABLE b(id INTEGER PRIMARY KEY);
@@ -37,7 +37,7 @@ run_test "multi_count" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_none_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_none.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -50,7 +50,7 @@ run_test "none_count" "SELECT count(*) FROM dolt_schema_diff('v1','v2');" "0" "$
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_badref_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_badref.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -77,7 +77,7 @@ run_test_error_match "bad_range_to_names_endpoint" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_branch_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_branch.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','init');
 SELECT dolt_branch('feat');
@@ -92,7 +92,7 @@ run_test "branch_from_name_empty" "SELECT length(from_table_name) FROM dolt_sche
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_reverse_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_reverse.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','c1');
 SELECT dolt_tag('v1');
@@ -113,7 +113,7 @@ run_test "reverse_to_empty_sql" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_same_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_same.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','init');
 SELECT dolt_tag('v1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -122,7 +122,7 @@ run_test "same_empty" "SELECT count(*) FROM dolt_schema_diff('v1','v1');" "0" "$
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_range_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_range.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','c1');
 CREATE TABLE u(id INTEGER PRIMARY KEY);
@@ -135,7 +135,7 @@ run_test "range_three_dot_linear" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_dot_range_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_dot_range.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-Am','c1');
@@ -177,7 +177,7 @@ run_test "schema_range_table" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','init');
@@ -199,7 +199,7 @@ run_test_match "merge_added" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_index.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -214,7 +214,7 @@ run_test_match "index_name" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_view_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_view.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -229,7 +229,7 @@ run_test_match "view_name" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_rename_filter_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_rename_filter.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','c1');
 ALTER TABLE t RENAME TO t2;
@@ -242,7 +242,7 @@ run_test "rename_filter_old_name" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_persist.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','c1');
 SELECT dolt_tag('v1');
@@ -254,7 +254,7 @@ run_test "persist_count" "SELECT count(*) FROM dolt_schema_diff('v1','v2');" "1"
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_stmt_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_stmt.db"; rm -f "$DB"
 echo "SELECT dolt_commit('-A','-m','empty');
 SELECT dolt_tag('v1');
 CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);
@@ -270,7 +270,7 @@ run_test_match "stmt_cols" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_branch_from_tag_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_branch_from_tag.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -287,7 +287,7 @@ run_test "branch_from_tag_name" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_parents_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_parents.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','init');
@@ -306,7 +306,7 @@ run_test "first_parent_to_merge_name" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_second_parent_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_second_parent.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','init');
@@ -325,7 +325,7 @@ run_test "second_parent_to_merge_name" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_drop_recreate_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_drop_recreate.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','c1');
@@ -345,7 +345,7 @@ run_test_match "drop_recreate_to_stmt" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_merge_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_merge_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_commit('-A','-m','c1');
@@ -369,7 +369,7 @@ run_test_match "merge_replay_u_to_stmt" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_cherrypick_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_cherrypick_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_commit('-A','-m','c1');
@@ -393,7 +393,7 @@ run_test_match "cherrypick_replay_u_to_stmt" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_revert_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_revert_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_commit('-A','-m','c1');
@@ -418,7 +418,7 @@ run_test_match "revert_replay_to_stmt" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_rebase_replay_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_rebase_replay.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_commit('-A','-m','c1');
@@ -444,7 +444,7 @@ run_test_match "rebase_replay_u_to_stmt" \
 rm -f "$DB"
 
 # WORKING/STAGED must resolve like other dolt_* surfaces, not only commit refs.
-DB=/tmp/test_sd_working_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_working.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -462,7 +462,7 @@ run_test "staged_to_name" "SELECT to_table_name FROM dolt_schema_diff('HEAD','ST
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_order_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_order_rename.db"; rm -f "$DB"
 echo "CREATE TABLE a(id INT PRIMARY KEY);
 CREATE TABLE b(id INT PRIMARY KEY);
 INSERT INTO a VALUES (1);
@@ -491,7 +491,7 @@ run_test_match "order_rename_filter_from_to_stmt" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_order_rename_data_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_order_rename_data.db"; rm -f "$DB"
 echo "CREATE TABLE a(id INT PRIMARY KEY, v TEXT);
 CREATE TABLE b(id INT PRIMARY KEY);
 INSERT INTO a VALUES (1,'x');
@@ -509,7 +509,7 @@ run_test "order_rename_data_filter_from" \
 
 rm -f "$DB"
 
-DB=/tmp/test_sd_order_rename_rev_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_order_rename_rev.db"; rm -f "$DB"
 echo "CREATE TABLE b(id INT PRIMARY KEY);
 CREATE TABLE z(id INT PRIMARY KEY);
 INSERT INTO z VALUES (1);
@@ -528,7 +528,7 @@ rm -f "$DB"
 
 # Issue #6249: different-case table filter must detect table renames (both
 # with and without '_' in table names, covering both schema load paths).
-DB=/tmp/test_sd_rename_nocase_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_rename_nocase.db"; rm -f "$DB"
 echo "CREATE TABLE old_t(id INT PRIMARY KEY, v TEXT);
 INSERT INTO old_t VALUES (1, 'a');
 CREATE TABLE oldtbl(id INT PRIMARY KEY, v TEXT);
@@ -558,7 +558,7 @@ run_test "rename_nocase_plain_range_old" \
 rm -f "$DB"
 
 # Issue #6249: shadow tables must never be paired as rename partners in filtered dolt_schema_diff.
-DB=/tmp/test_sd_rename_shadow_guard_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_rename_shadow_guard.db"; rm -f "$DB"
 dltest_require "rename_shadow_guard_setup" "$DB" "
 CREATE VIRTUAL TABLE docs USING fts5(body);
 INSERT INTO docs(rowid, body) VALUES (1, 'hello world');
@@ -579,7 +579,7 @@ run_test "rename_shadow_guard_filtered_nocase" \
 rm -f "$DB"
 
 # Issue #6269: case-only table and trigger renames must preserve from_table_name casing.
-DB=/tmp/test_sd_case_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_case_rename.db"; rm -f "$DB"
 dltest_require "case_rename_setup" "$DB" "
 CREATE TABLE foo(id INT PRIMARY KEY, v TEXT);
 INSERT INTO foo VALUES (1, 'a');
@@ -608,7 +608,7 @@ run_test "case_rename_filtered_trigger" \
 rm -f "$DB"
 
 # Issue #6270: filtered dolt_schema_diff must suppress internal sqlite_autoindex_* rows.
-DB=/tmp/test_sd_autoindex_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_sd_autoindex.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE);
 SELECT dolt_commit('-Am', 'c1');
 CREATE TABLE t2(id INTEGER PRIMARY KEY, u TEXT UNIQUE);

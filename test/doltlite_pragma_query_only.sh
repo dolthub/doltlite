@@ -6,8 +6,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== PRAGMA query_only / immutable=1 refuse version-control writes ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_query_only_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 DB="$ROOT/qo.db"
 RO="attempt to write a readonly database"
 

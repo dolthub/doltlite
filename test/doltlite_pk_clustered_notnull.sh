@@ -4,10 +4,9 @@
 echo "=== DoltLite clustered PK is NOT NULL like WITHOUT ROWID ==="
 echo ""
 
-DB=/tmp/test_doltlite_pk_clustered_notnull_$$.db
-DB2=/tmp/test_doltlite_pk_clustered_notnull2_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_pk_clustered_notnull.db"
+DB2="$DLTEST_TMPDIR/test_doltlite_pk_clustered_notnull2.db"
 rm -f "$DB" "$DB2"
-trap 'rm -f "$DB" "$DB2"' EXIT
 
 run_test "text_pk_pragma_notnull" "
 CREATE TABLE t(k TEXT PRIMARY KEY, v INT);
