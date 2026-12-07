@@ -2,6 +2,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_merge_constraints_int.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 #include "doltlite_commit.h"
 
 /* A parent edit can orphan rows in a child whose own root did not change.

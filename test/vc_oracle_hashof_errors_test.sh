@@ -3,13 +3,8 @@
 set -u
 set -o pipefail
 
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 
 SEED="
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);

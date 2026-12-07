@@ -2,6 +2,7 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include "doltlite_vtab_util.h"
 #include <errno.h> /* amalgamator: keep */
 #include <limits.h>

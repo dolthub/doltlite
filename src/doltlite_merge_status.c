@@ -4,6 +4,7 @@
 #include "prolly_hash.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include <string.h>
 
 typedef struct MergeStatusCursor MergeStatusCursor;

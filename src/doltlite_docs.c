@@ -3,6 +3,7 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include <string.h>
 
 typedef struct DocsCursor DocsCursor;

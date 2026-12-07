@@ -2,6 +2,12 @@
 DOLTLITE="${1:-./doltlite}"
 PASS=0; FAIL=0; ERRORS=""
 
+_tmpbase="${TMPDIR:-/tmp}"
+_tmpbase="${_tmpbase%/}"
+TMP=$(mktemp -d "${_tmpbase}/dl_perf.XXXXXX") || exit 1
+unset _tmpbase
+trap 'rm -rf "$TMP" 2>/dev/null || { chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"; }' EXIT
+
 echo "=== Doltlite Performance Tests ==="
 echo ""
 
@@ -16,7 +22,7 @@ session_end_ms() {
 
 time_ms() {
   local start end timer
-  timer=$(mktemp "${TMPDIR:-/tmp}/dltest_timing.XXXXXX")
+  timer=$(mktemp "$TMP/dltest_timing.XXXXXX")
   start=$(python3 -c 'import time; print(int(time.time()*1000))')
   DLTEST_ENGINE_FINISHED_MS="$timer" eval "$@" > /dev/null 2>&1
   end=$(session_end_ms "$timer")
@@ -70,7 +76,7 @@ assert_ratio() {
 echo "Setting up databases..."
 
 for SIZE in 1000 100000 1000000; do
-  DB="/tmp/perf_${SIZE}_$$.db"; rm -f "$DB"
+  DB="$TMP/perf_${SIZE}.db"; rm -f "$DB" "${DB}-wal"
   python3 -c "
 print('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);')
 print('BEGIN;')
@@ -82,9 +88,9 @@ print(\"SELECT dolt_commit('-A','-m','init');\")
   echo "  ${SIZE} rows: done"
 done
 
-DB_1K="/tmp/perf_1000_$$.db"
-DB_100K="/tmp/perf_100000_$$.db"
-DB_1M="/tmp/perf_1000000_$$.db"
+DB_1K="$TMP/perf_1000.db"
+DB_100K="$TMP/perf_100000.db"
+DB_1M="$TMP/perf_1000000.db"
 
 echo ""
 echo "--- Bulk INSERT ---"
@@ -117,13 +123,13 @@ echo "--- Point SELECT (100 lookups, one process) ---"
 # command is not a timing: the ratio checks run only after all three succeed.
 point_select_ms() {
   local db="$1" id="$2"
-  local sql="/tmp/perf_sel_$$.sql"
+  local sql="$TMP/perf_sel.sql"
   local start end rc timer
   python3 -c "
 for i in range(100):
     print('SELECT v FROM t WHERE id=$id;')
 " > "$sql"
-  timer=$(mktemp "${TMPDIR:-/tmp}/dltest_timing.XXXXXX")
+  timer=$(mktemp "$TMP/dltest_timing.XXXXXX")
   start=$(python3 -c 'import time; print(int(time.time()*1000))')
   DLTEST_ENGINE_FINISHED_MS="$timer" "$DOLTLITE" "$db" < "$sql" > /dev/null 2>&1
   rc=$?
@@ -231,7 +237,7 @@ done
 echo ""
 echo "--- Diff between commits: O(changes) ---"
 
-DB_DIFF="/tmp/perf_diff_$$.db"; rm -f "$DB_DIFF"
+DB_DIFF="$TMP/perf_diff.db"; rm -f "$DB_DIFF" "${DB_DIFF}-wal"
 
 python3 -c "
 print('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);')
@@ -286,18 +292,18 @@ echo "  (correctness: $DIFF_1000_COUNT changes)"
 
 assert_ratio "diff_10_to_1000_changes" "$T_DIFF_10" "$T_DIFF_1000" 200
 
-rm -f "$DB_DIFF"
+rm -f "$DB_DIFF" "${DB_DIFF}-wal"
 
-rm -f "$DB_1K" "$DB_100K" "$DB_1M"
+rm -f "$DB_1K" "${DB_1K}-wal" "$DB_100K" "${DB_100K}-wal" "$DB_1M" "${DB_1M}-wal"
 
 # A NOCASE index has to be checked for keys holding a NUL byte before the
 # planner can trust its order. The answer is a property of the committed tree,
 # so pending edits must not force it to be recomputed per prepared statement.
 echo ""
 echo "NOCASE index planning with edits pending..."
-DB_NC="/tmp/dl_perf_nocase_$$.db"
-NC_SQL="/tmp/dl_perf_nocase_$$.sql"
-rm -f "$DB_NC"
+DB_NC="$TMP/dl_perf_nocase.db"
+NC_SQL="$TMP/dl_perf_nocase.sql"
+rm -f "$DB_NC" "${DB_NC}-wal"
 python3 -c "
 q = chr(39)
 print('CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);')
@@ -345,7 +351,7 @@ echo ""
 echo "Index planning inside a growing transaction..."
 plan_txn_ms() {
   local kind="$1" n="$2"
-  rm -f "$DB_NC"
+  rm -f "$DB_NC" "${DB_NC}-wal"
   python3 -c "
 q = chr(39)
 kind, n = '$kind', $n
@@ -374,15 +380,15 @@ for kind in nocase desc; do
   assert_ratio "plan_in_txn_${kind}_2500_to_20000" "$T_PT_SMALL" "$T_PT_LARGE" 20
 done
 
-rm -f "$DB_NC" "$NC_SQL"
+rm -f "$DB_NC" "${DB_NC}-wal" "$NC_SQL"
 
 # The SQL export writes a few bytes per field. Unbuffered, that was a write
 # call each and many times the cost of the sqlite-format export of the same
 # rows; buffered, the two are comparable.
 echo ""
 echo "dolt_dump SQL format against sqlite format..."
-DB_DUMP="/tmp/dl_perf_dump_$$.db"
-rm -f "$DB_DUMP" "$DB_DUMP.sql" "$DB_DUMP.sqlite"
+DB_DUMP="$TMP/dl_perf_dump.db"
+rm -f "$DB_DUMP" "${DB_DUMP}-wal" "$DB_DUMP.sql" "$DB_DUMP.sqlite"
 "$DOLTLITE" "$DB_DUMP" "CREATE TABLE a(i INTEGER PRIMARY KEY, v, pad);
 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<200000)
   INSERT INTO a SELECT i,0,hex(randomblob(30)) FROM c;" > /dev/null 2>&1
@@ -390,7 +396,7 @@ T_DUMP_SQLITE=$(time_ms "\"$DOLTLITE\" '$DB_DUMP' \"SELECT dolt_dump('--file-nam
 T_DUMP_SQL=$(time_ms "\"$DOLTLITE\" '$DB_DUMP' \"SELECT dolt_dump('--file-name','$DB_DUMP.sql')\"")
 echo "  sqlite format: ${T_DUMP_SQLITE}ms, SQL format: ${T_DUMP_SQL}ms"
 assert_ratio "dump_sql_vs_sqlite_format" "$T_DUMP_SQLITE" "$T_DUMP_SQL" 4
-rm -f "$DB_DUMP" "$DB_DUMP.sql" "$DB_DUMP.sqlite"
+rm -f "$DB_DUMP" "${DB_DUMP}-wal" "$DB_DUMP.sql" "$DB_DUMP.sqlite"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"

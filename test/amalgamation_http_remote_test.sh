@@ -49,7 +49,8 @@ if grep -Eq 'Begin file doltlite_remotesrv\.c|doltliteServe' ./sqlite3.c; then
   exit 1
 fi
 for source in doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c \
-              doltlite_remote_sync_sql.c doltlite_creds_sql.c doltlite_http_remote.c \
+              doltlite_remote_sync_sql.c doltlite_creds_sql.c \
+              doltlite_http_wire.c doltlite_http_remote.c \
               doltlite_creds.c doltlite_tls.c; do
   if ! grep -q "Begin file $source" ./sqlite3.c; then
     echo "FAIL: remote client source missing from amalgamation: $source"

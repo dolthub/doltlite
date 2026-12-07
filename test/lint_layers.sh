@@ -82,6 +82,11 @@ require_file "doltlite_framed.h"                "framed delete helpers header mu
 require_file "doltlite_checkout_int.h"          "checkout internal header must stay split"
 require_file "doltlite_export_int.h"            "dump/patch export internal header must stay split"
 require_file "doltlite_test_hooks.h"            "test-only hooks header must stay split"
+require_file "doltlite_register.h"              "doltlite module registration header must stay split"
+require_file "doltlite_cmd.h"                   "doltlite command/VC-seal header must stay split"
+require_file "doltlite_merge_api.h"             "doltlite merge/constraints public API header must stay split"
+require_file "doltlite_add_int.h"               "doltlite staging/add internal header must stay split"
+require_file "doltlite_diff_vtab.h"             "doltlite diff/catalog-view vtab header must stay split"
 require_file "doltlite_patch_schema.c"          "dolt_patch schema/DDL must stay split"
 require_file "doltlite_patch_int.h"             "dolt_patch private header"
 require_file "doltlite_remotesrv_http.c"        "remotesrv HTTP/route/refs layer must stay split"
@@ -96,7 +101,11 @@ require_file "doltlite_conflicts_int.h"         "dolt_conflicts private header"
 require_file "doltlite_remote_sync_sql.c"       "doltlite remote sync SQL (push/fetch/pull) must stay split"
 require_file "doltlite_creds_sql.c"             "doltlite creds SQL must stay split"
 require_file "doltlite_remote_sql_int.h"        "doltlite remote SQL private header"
+require_file "doltlite_http_wire.c"             "HTTP/1.1 wire codec must stay split from doltlite_http_remote.c"
+require_file "doltlite_http_wire.h"             "HTTP/1.1 wire codec private header"
 require_file "doltlite_backup.c"                "online backup API must stay split from pager_shim.c"
+require_file "doltlite_vacuum_into.c"           "VACUUM INTO must stay split from doltlite_gc.c"
+require_file "doltlite_gc_int.h"                "doltlite GC private header"
 
 # Line-count ceilings for Prolly modules (private headers excluded).
 # All Prolly modules must stay at or below 1800 lines (tighter per-file
@@ -153,9 +162,7 @@ for f in "$SRCDIR"/doltlite*.c; do
   base=$(basename "$f")
   case "$base" in
     # Mid-size modules locked near post-dedup size
-    doltlite_gc.c)                        check_line_cap "$f" 2050 "$base" ;;
     doltlite_core.c)                      check_line_cap "$f" 2000 "$base" ;;
-    doltlite_http_remote.c)               check_line_cap "$f" 1950 "$base" ;;
     doltlite_commit_cmd.c)                check_line_cap "$f" 1900 "$base" ;;
     doltlite_cmd.c)                       check_line_cap "$f" 1850 "$base" ;;
     doltlite_add.c)                       check_line_cap "$f" 1800 "$base" ;;
@@ -198,8 +205,12 @@ for f in "$SRCDIR"/doltlite*.c; do
     doltlite_remote_sql.c)                check_line_cap "$f" 1350 "$base" ;;
     doltlite_patch_schema.c)              check_line_cap "$f" 1150 "$base" ;;
     doltlite_creds_sql.c)                 check_line_cap "$f" 600  "$base" ;;
+    doltlite_http_remote.c)               check_line_cap "$f" 1300 "$base" ;;
+    doltlite_http_wire.c)                 check_line_cap "$f" 750  "$base" ;;
     doltlite_branches.c)                  check_line_cap "$f" 600  "$base" ;;
     doltlite_backup.c)                    check_line_cap "$f" 900  "$base" ;;
+    doltlite_gc.c)                        check_line_cap "$f" 1650 "$base" ;;
+    doltlite_vacuum_into.c)               check_line_cap "$f" 600  "$base" ;;
     doltlite_remote.c)                    check_line_cap "$f" 1550 "$base" ;;
     doltlite_remote_ops.c)                check_line_cap "$f" 2000 "$base" ;;
 
@@ -209,7 +220,7 @@ for f in "$SRCDIR"/doltlite*.c; do
 done
 
 # Line-count ceilings for slimmed shared headers and storage shims.
-[ -f "$SRCDIR/doltlite_internal.h" ] && check_line_cap "$SRCDIR/doltlite_internal.h" 1400 "doltlite_internal.h"
+[ -f "$SRCDIR/doltlite_internal.h" ] && check_line_cap "$SRCDIR/doltlite_internal.h" 750 "doltlite_internal.h"
 [ -f "$SRCDIR/doltlite_vtab_util.h" ] && check_line_cap "$SRCDIR/doltlite_vtab_util.h" 250 "doltlite_vtab_util.h"
 [ -f "$SRCDIR/pager_shim.c" ] && check_line_cap "$SRCDIR/pager_shim.c" 1050 "pager_shim.c"
 [ -f "$SRCDIR/sortkey.c" ] && check_line_cap "$SRCDIR/sortkey.c" 1750 "sortkey.c"

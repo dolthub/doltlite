@@ -1,12 +1,9 @@
 #!/bin/bash
 
 set -u
-DOLTLITE="${1:?usage: $0 <doltlite> [dolt]}"
-DOLT="${2:-}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0; FAILED_NAMES=""
+: "${1:?usage: $0 <doltlite> [dolt]}"
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup --optional-dolt "$@" || exit 1
 
 expect_line() {
   local name="$1" expected="$2" output="$3"

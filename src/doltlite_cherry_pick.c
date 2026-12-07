@@ -11,6 +11,9 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
+#include "doltlite_add_int.h"
 #include "doltlite_merge_int.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"

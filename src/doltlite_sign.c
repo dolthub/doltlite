@@ -6,6 +6,7 @@
 #include "prolly_hash.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 
 #include <string.h>
 

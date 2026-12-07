@@ -8,6 +8,8 @@
 #include "doltlite_ancestor.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 #include "doltlite_record.h"
 #include "prolly_cursor.h"
 #include <string.h>

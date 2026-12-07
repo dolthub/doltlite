@@ -1604,113 +1604,116 @@ btree_orig_api.o:	$(TOP)/src/btree_orig_api.c $(TOP)/src/btree_orig_api.h $(TOP)
 sortkey.o:	$(TOP)/src/sortkey.c $(TOP)/src/sortkey.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/sortkey.c
 
-doltlite.o:	$(TOP)/src/doltlite.c $(DEPS_OBJ_COMMON)
+doltlite.o:	$(TOP)/src/doltlite.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite.c
 
-doltlite_core.o:	$(TOP)/src/doltlite_core.c $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
+doltlite_core.o:	$(TOP)/src/doltlite_core.c $(TOP)/src/doltlite_test_hooks.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_core.c
 
-doltlite_cmd.o:	$(TOP)/src/doltlite_cmd.c $(DEPS_OBJ_COMMON)
+doltlite_cmd.o:	$(TOP)/src/doltlite_cmd.c $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_cmd.c
 
-doltlite_add.o:	$(TOP)/src/doltlite_add.c $(DEPS_OBJ_COMMON)
+doltlite_add.o:	$(TOP)/src/doltlite_add.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_add.c
 
-doltlite_clean.o:	$(TOP)/src/doltlite_clean.c $(DEPS_OBJ_COMMON)
+doltlite_clean.o:	$(TOP)/src/doltlite_clean.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_clean.c
 
-doltlite_commit_cmd.o:	$(TOP)/src/doltlite_commit_cmd.c $(DEPS_OBJ_COMMON)
+doltlite_commit_cmd.o:	$(TOP)/src/doltlite_commit_cmd.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_add_int.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_commit_cmd.c
 
 doltlite_sign.o:	$(TOP)/src/doltlite_sign.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_sign.c
 
-doltlite_reset.o:	$(TOP)/src/doltlite_reset.c $(DEPS_OBJ_COMMON)
+doltlite_reset.o:	$(TOP)/src/doltlite_reset.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_reset.c
 
-doltlite_merge_cmd.o:	$(TOP)/src/doltlite_merge_cmd.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
+doltlite_merge_cmd.o:	$(TOP)/src/doltlite_merge_cmd.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_test_hooks.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_cmd.c
 
-doltlite_merge_working.o:	$(TOP)/src/doltlite_merge_working.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_working.o:	$(TOP)/src/doltlite_merge_working.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_working.c
 
-doltlite_cherry_pick.o:	$(TOP)/src/doltlite_cherry_pick.c $(DEPS_OBJ_COMMON)
+doltlite_cherry_pick.o:	$(TOP)/src/doltlite_cherry_pick.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_cherry_pick.c
 
-doltlite_revert.o:	$(TOP)/src/doltlite_revert.c $(DEPS_OBJ_COMMON)
+doltlite_revert.o:	$(TOP)/src/doltlite_revert.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_revert.c
 
 doltlite_rebase_plan.o:	$(TOP)/src/doltlite_rebase_plan.c $(TOP)/src/doltlite_rebase_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase_plan.c
 
-doltlite_rebase_replay.o:	$(TOP)/src/doltlite_rebase_replay.c $(TOP)/src/doltlite_rebase_int.h $(DEPS_OBJ_COMMON)
+doltlite_rebase_replay.o:	$(TOP)/src/doltlite_rebase_replay.c $(TOP)/src/doltlite_rebase_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase_replay.c
 
-doltlite_rebase.o:	$(TOP)/src/doltlite_rebase.c $(TOP)/src/doltlite_rebase_int.h $(DEPS_OBJ_COMMON)
+doltlite_rebase.o:	$(TOP)/src/doltlite_rebase.c $(TOP)/src/doltlite_rebase_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_checkout_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase.c
 
-doltlite_config.o:	$(TOP)/src/doltlite_config.c $(DEPS_OBJ_COMMON)
+doltlite_config.o:	$(TOP)/src/doltlite_config.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_config.c
 
 doltlite_commit.o:	$(TOP)/src/doltlite_commit.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_commit.c
 
-doltlite_log.o:	$(TOP)/src/doltlite_log.c $(DEPS_OBJ_COMMON)
+doltlite_log.o:	$(TOP)/src/doltlite_log.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_log.c
 
-doltlite_commit_ancestors.o:	$(TOP)/src/doltlite_commit_ancestors.c $(DEPS_OBJ_COMMON)
+doltlite_commit_ancestors.o:	$(TOP)/src/doltlite_commit_ancestors.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_commit_ancestors.c
 
-doltlite_status.o:	$(TOP)/src/doltlite_status.c $(DEPS_OBJ_COMMON)
+doltlite_status.o:	$(TOP)/src/doltlite_status.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_status.c
 
 doltlite_ref.o:	$(TOP)/src/doltlite_ref.c \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ref.c
 
-doltlite_diff.o:	$(TOP)/src/doltlite_diff.c $(DEPS_OBJ_COMMON)
+doltlite_diff.o:	$(TOP)/src/doltlite_diff.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff.c
 
-doltlite_branch.o:	$(TOP)/src/doltlite_branch.c $(TOP)/src/doltlite_branch_int.h $(DEPS_OBJ_COMMON)
+doltlite_branch.o:	$(TOP)/src/doltlite_branch.c $(TOP)/src/doltlite_branch_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_branch.c
 
 doltlite_branches.o:	$(TOP)/src/doltlite_branches.c $(TOP)/src/doltlite_branch_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_branches.c
 
-doltlite_checkout.o:	$(TOP)/src/doltlite_checkout.c $(TOP)/src/doltlite_branch_int.h $(DEPS_OBJ_COMMON)
+doltlite_checkout.o:	$(TOP)/src/doltlite_checkout.c $(TOP)/src/doltlite_branch_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_add_int.h $(TOP)/src/doltlite_checkout_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_checkout.c
 
-doltlite_checkout_dot.o:	$(TOP)/src/doltlite_checkout_dot.c $(DEPS_OBJ_COMMON)
+doltlite_checkout_dot.o:	$(TOP)/src/doltlite_checkout_dot.c $(TOP)/src/doltlite_checkout_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_checkout_dot.c
 
-doltlite_tag.o:	$(TOP)/src/doltlite_tag.c $(DEPS_OBJ_COMMON)
+doltlite_tag.o:	$(TOP)/src/doltlite_tag.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_tag.c
 
-doltlite_ancestor.o:	$(TOP)/src/doltlite_ancestor.c $(DEPS_OBJ_COMMON)
+doltlite_ancestor.o:	$(TOP)/src/doltlite_ancestor.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ancestor.c
 
-doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts.c
 
-doltlite_conflicts_resolve.o:	$(TOP)/src/doltlite_conflicts_resolve.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_conflicts_resolve.o:	$(TOP)/src/doltlite_conflicts_resolve.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts_resolve.c
 
 doltlite_framed.o:	$(TOP)/src/doltlite_framed.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_framed.c
 
-doltlite_vtab_util.o:	$(TOP)/src/doltlite_vtab_util.c $(DEPS_OBJ_COMMON)
+doltlite_vtab_util.o:	$(TOP)/src/doltlite_vtab_util.c $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_vtab_util.c
 
-doltlite_gc.o:	$(TOP)/src/doltlite_gc.c $(DEPS_OBJ_COMMON)
+doltlite_gc.o:	$(TOP)/src/doltlite_gc.c $(TOP)/src/doltlite_gc_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_gc.c
+
+doltlite_vacuum_into.o:	$(TOP)/src/doltlite_vacuum_into.c $(TOP)/src/doltlite_gc_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_vacuum_into.c
 
 doltlite_chunk_walk.o:	$(TOP)/src/doltlite_chunk_walk.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_chunk_walk.c
 
-doltlite_diff_table.o:	$(TOP)/src/doltlite_diff_table.c $(DEPS_OBJ_COMMON)
+doltlite_diff_table.o:	$(TOP)/src/doltlite_diff_table.c $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff_table.c
 
-doltlite_workspace.o:	$(TOP)/src/doltlite_workspace.c $(DEPS_OBJ_COMMON)
+doltlite_workspace.o:	$(TOP)/src/doltlite_workspace.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_workspace.c
 
 doltlite_history.o:	$(TOP)/src/doltlite_history.c $(DEPS_OBJ_COMMON)
@@ -1719,28 +1722,28 @@ doltlite_history.o:	$(TOP)/src/doltlite_history.c $(DEPS_OBJ_COMMON)
 doltlite_at.o:	$(TOP)/src/doltlite_at.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_at.c
 
-doltlite_blame.o:	$(TOP)/src/doltlite_blame.c $(DEPS_OBJ_COMMON)
+doltlite_blame.o:	$(TOP)/src/doltlite_blame.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_blame.c
 
-doltlite_schema_diff.o:	$(TOP)/src/doltlite_schema_diff.c $(DEPS_OBJ_COMMON)
+doltlite_schema_diff.o:	$(TOP)/src/doltlite_schema_diff.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_schema_diff.c
 
-doltlite_merge_status.o:	$(TOP)/src/doltlite_merge_status.c $(DEPS_OBJ_COMMON)
+doltlite_merge_status.o:	$(TOP)/src/doltlite_merge_status.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_status.c
 
-doltlite_dump.o: $(TOP)/src/doltlite_dump.c $(TOP)/src/doltlite_export_int.h $(DEPS_OBJ_COMMON)
+doltlite_dump.o: $(TOP)/src/doltlite_dump.c $(TOP)/src/doltlite_export_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_dump.c
 
-doltlite_patch_schema.o:	$(TOP)/src/doltlite_patch_schema.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(DEPS_OBJ_COMMON)
+doltlite_patch_schema.o:	$(TOP)/src/doltlite_patch_schema.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_patch_schema.c
 
-doltlite_patch.o:	$(TOP)/src/doltlite_patch.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(DEPS_OBJ_COMMON)
+doltlite_patch.o:	$(TOP)/src/doltlite_patch.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_patch.c
 
-doltlite_schemas.o:	$(TOP)/src/doltlite_schemas.c $(DEPS_OBJ_COMMON)
+doltlite_schemas.o:	$(TOP)/src/doltlite_schemas.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_schemas.c
 
-doltlite_diff_stat.o:	$(TOP)/src/doltlite_diff_stat.c $(DEPS_OBJ_COMMON)
+doltlite_diff_stat.o:	$(TOP)/src/doltlite_diff_stat.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff_stat.c
 
 doltlite_dbpage.o:	$(TOP)/src/doltlite_dbpage.c $(DEPS_OBJ_COMMON)
@@ -1752,93 +1755,99 @@ doltlite_record.o:	$(TOP)/src/doltlite_record.c $(DEPS_OBJ_COMMON)
 doltlite_ignore.o:	$(TOP)/src/doltlite_ignore.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ignore.c
 
-doltlite_docs.o:	$(TOP)/src/doltlite_docs.c $(DEPS_OBJ_COMMON)
+doltlite_docs.o:	$(TOP)/src/doltlite_docs.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_docs.c
 
-doltlite_nonlocal.o:	$(TOP)/src/doltlite_nonlocal.c $(DEPS_OBJ_COMMON)
+doltlite_nonlocal.o:	$(TOP)/src/doltlite_nonlocal.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_nonlocal.c
 
-doltlite_engine_stats.o:	$(TOP)/src/doltlite_engine_stats.c $(DEPS_OBJ_COMMON)
+doltlite_engine_stats.o:	$(TOP)/src/doltlite_engine_stats.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_engine_stats.c
 
-doltlite_tests.o:	$(TOP)/src/doltlite_tests.c $(DEPS_OBJ_COMMON)
+doltlite_tests.o:	$(TOP)/src/doltlite_tests.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_tests.c
 
-doltlite_hashof.o:	$(TOP)/src/doltlite_hashof.c $(DEPS_OBJ_COMMON)
+doltlite_hashof.o:	$(TOP)/src/doltlite_hashof.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_hashof.c
 
 doltlite_constraint_violations.o:	$(TOP)/src/doltlite_constraint_violations.c $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_constraint_violations.c
 
-doltlite_verify_constraints.o:	$(TOP)/src/doltlite_verify_constraints.c $(DEPS_OBJ_COMMON)
+doltlite_verify_constraints.o:	$(TOP)/src/doltlite_verify_constraints.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_verify_constraints.c
 
-doltlite_merge_constraints.o:	$(TOP)/src/doltlite_merge_constraints.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints.o:	$(TOP)/src/doltlite_merge_constraints.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints.c
 
-doltlite_merge_constraints_unique.o:	$(TOP)/src/doltlite_merge_constraints_unique.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints_unique.o:	$(TOP)/src/doltlite_merge_constraints_unique.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_unique.c
 
-doltlite_merge_constraints_check.o:	$(TOP)/src/doltlite_merge_constraints_check.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints_check.o:	$(TOP)/src/doltlite_merge_constraints_check.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_check.c
 
-doltlite_merge_constraints_fk.o:	$(TOP)/src/doltlite_merge_constraints_fk.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints_fk.o:	$(TOP)/src/doltlite_merge_constraints_fk.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_fk.c
 
-doltlite_merge.o:	$(TOP)/src/doltlite_merge.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge.o:	$(TOP)/src/doltlite_merge.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge.c
 
-doltlite_merge_pass1.o:	$(TOP)/src/doltlite_merge_pass1.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_pass1.o:	$(TOP)/src/doltlite_merge_pass1.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_pass1.c
 
-doltlite_merge_pass2.o:	$(TOP)/src/doltlite_merge_pass2.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_pass2.o:	$(TOP)/src/doltlite_merge_pass2.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_pass2.c
-doltlite_merge_predetect.o:	$(TOP)/src/doltlite_merge_predetect.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_predetect.o:	$(TOP)/src/doltlite_merge_predetect.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_predetect.c
 
-doltlite_merge_rebuild.o:	$(TOP)/src/doltlite_merge_rebuild.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_rebuild.o:	$(TOP)/src/doltlite_merge_rebuild.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rebuild.c
 
-doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rows.c
 
-doltlite_merge_vbase.o:	$(TOP)/src/doltlite_merge_vbase.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_vbase.o:	$(TOP)/src/doltlite_merge_vbase.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_vbase.c
 
-doltlite_merge_index_key.o:	$(TOP)/src/doltlite_merge_index_key.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_index_key.o:	$(TOP)/src/doltlite_merge_index_key.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_index_key.c
 
-doltlite_merge_generated.o:	$(TOP)/src/doltlite_merge_generated.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_generated.o:	$(TOP)/src/doltlite_merge_generated.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_generated.c
 
 doltlite_merge_defaults.o:	$(TOP)/src/doltlite_merge_defaults.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_defaults.c
 
-doltlite_merge_schema.o:	$(TOP)/src/doltlite_merge_schema.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_schema.o:	$(TOP)/src/doltlite_merge_schema.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_schema.c
 
-doltlite_merge_ddl_parse.o:	$(TOP)/src/doltlite_merge_ddl_parse.c $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_ddl_parse.o:	$(TOP)/src/doltlite_merge_ddl_parse.c $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_ddl_parse.c
 
-doltlite_merge_ddl_compose.o:	$(TOP)/src/doltlite_merge_ddl_compose.c $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_ddl_compose.o:	$(TOP)/src/doltlite_merge_ddl_compose.c $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_ddl_compose.c
 
 doltlite_remote.o:	$(TOP)/src/doltlite_remote.c $(TOP)/src/doltlite_remote_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote.c
 
-doltlite_remote_ops.o:	$(TOP)/src/doltlite_remote_ops.c $(TOP)/src/doltlite_remote_int.h $(DEPS_OBJ_COMMON)
+doltlite_remote_ops.o:	$(TOP)/src/doltlite_remote_ops.c $(TOP)/src/doltlite_remote_int.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_ops.c
 
-doltlite_remote_sql.o:	$(TOP)/src/doltlite_remote_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(DEPS_OBJ_COMMON)
+doltlite_remote_sql.o:	$(TOP)/src/doltlite_remote_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_sql.c
 
-doltlite_remote_sync_sql.o:	$(TOP)/src/doltlite_remote_sync_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(DEPS_OBJ_COMMON)
+doltlite_remote_sync_sql.o:	$(TOP)/src/doltlite_remote_sync_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_sync_sql.c
 
-doltlite_creds_sql.o:	$(TOP)/src/doltlite_creds_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(DEPS_OBJ_COMMON)
+doltlite_creds_sql.o:	$(TOP)/src/doltlite_creds_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_creds_sql.c
 
+doltlite_http_wire.o:	$(TOP)/src/doltlite_http_wire.c \
+		$(TOP)/src/doltlite_http_wire.h \
+		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_http_wire.c
+
 doltlite_http_remote.o:	$(TOP)/src/doltlite_http_remote.c \
+		$(TOP)/src/doltlite_http_wire.h \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_http_remote.c
 

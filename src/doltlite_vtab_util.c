@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_vtab_util.h"
+#include "doltlite_diff_vtab.h"
 #include <stdarg.h>
 #include <string.h>
 

@@ -1,6 +1,9 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_rebase_int.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
+#include "doltlite_checkout_int.h"
 #include "doltlite_merge_int.h"
 
 #include <string.h>

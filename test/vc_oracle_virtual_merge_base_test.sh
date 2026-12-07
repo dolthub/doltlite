@@ -1,13 +1,8 @@
 #!/bin/bash
 set -u
 set -o pipefail
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 
 check_virtual_base() {
   local name="$1" script="$2" expected="$3" rc_expected="${4:-0}"

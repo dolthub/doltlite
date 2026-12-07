@@ -2,6 +2,7 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include "doltlite_vtab_util.h"
 #include "prolly_cursor.h"
 #include "doltlite_record.h"
