@@ -748,7 +748,7 @@ static int cvrRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
 void doltliteConstraintViolationsFinishStatement(Vdbe *pStmt){
   dlRowDeletesFinishStatement(pStmt, &pStmt->pViolationDeletes,
       violationCodec(), cvGetCatalog,
-      doltliteSetSessionConstraintViolationsCatalog, storeViolationBytes);
+      doltliteSetSessionConstraintViolationsCatalog, storeViolationBytes, 0);
 }
 
 static int cvrUpdate(

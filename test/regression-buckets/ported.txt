@@ -139,6 +139,7 @@ doltlite_rebase_dirty
 doltlite_rebase_conflict
 doltlite_rebase_peer_write
 doltlite_rebase_io
+doltlite_conflicts_lookup_cache
 doltlite_conflicts_multi
 doltlite_conflict_rollback_baseline
 doltlite_replay_conflict_indexes

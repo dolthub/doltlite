@@ -1680,6 +1680,9 @@ doltlite_ancestor.o:	$(TOP)/src/doltlite_ancestor.c $(TOP)/src/doltlite_register
 doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts.c
 
+doltlite_conflicts_table.o:	$(TOP)/src/doltlite_conflicts_table.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_vtab_util.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts_table.c
+
 doltlite_conflicts_resolve.o:	$(TOP)/src/doltlite_conflicts_resolve.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts_resolve.c
 
