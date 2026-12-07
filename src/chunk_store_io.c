@@ -160,8 +160,18 @@ int chunkStoreGet(
     if( pCopy == 0 ) return SQLITE_NOMEM;
 
     if( sz > nZ ){
-      memcpy(pCopy, cs->staging.pWriteBuf + (off - cs->staging.iMemBase) + 4,
-             (size_t)(sz - nZ));
+      if( cs->isMemory ){
+        ChunkMemSeg *pSeg = 0;
+        const u8 *pChunk = csMemChunk(cs, off, sz, &pSeg);
+        if( !pChunk ){
+          sqlite3_free(pCopy);
+          return SQLITE_CORRUPT;
+        }
+        memcpy(pCopy, pChunk, (size_t)sz);
+      }else{
+        memcpy(pCopy, cs->staging.pWriteBuf + (off - cs->staging.iMemBase) + 4,
+               (size_t)(sz - nZ));
+      }
     }
     if( nZ>0 ) memset(pCopy + (sz - nZ), 0, (size_t)nZ);
     *ppData = pCopy;
@@ -628,7 +638,7 @@ int csWritePendingChunkData(
 
 void csResetPendingWriteBuf(ChunkStore *cs){
   cs->staging.nWriteBuf = 0;
-  if( cs->staging.nWriteBufAlloc > CS_WRITEBUF_RETAIN_MAX ){
+  if( cs->staging.nWriteBufAlloc > (i64)CS_WRITEBUF_RETAIN_MAX * 32 ){
     sqlite3_free(cs->staging.pWriteBuf);
     cs->staging.pWriteBuf = 0;
     cs->staging.nWriteBufAlloc = 0;

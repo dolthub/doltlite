@@ -130,10 +130,17 @@ static int resolveLeaves(ProllyChunker *ch){
                                      p->nData, &rc);
         p->pData = 0;
         if( pEntry ) prollyCacheRelease(ch->pCache, pEntry);
+      }else{
+        sqlite3_free(p->pData);
+        p->pData = 0;
       }
     }
   }
-  for(i=0; i<ch->nLeaf; i++) sqlite3_free(ch->aLeaf[i].pData);
+  if( rc!=SQLITE_OK ){
+    for(i=0; i<ch->nLeaf; i++){
+      if( ch->aLeaf[i].pData ) sqlite3_free(ch->aLeaf[i].pData);
+    }
+  }
   ch->nLeaf = 0;
   return rc;
 }
