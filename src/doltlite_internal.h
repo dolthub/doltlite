@@ -627,6 +627,8 @@ int doltliteSetBranchUpstream(sqlite3 *db, const char *zBranch,
 int doltliteCopyBranchUpstream(sqlite3 *db, const char *zBranch,
                                char **pzRemote, char **pzRemoteBranch);
 int doltliteCommitSignIfAsked(sqlite3 *db, DoltliteCommit *c);
+void doltliteResultCommitSignature(sqlite3_context *ctx, sqlite3 *db,
+                                   const DoltliteCommit *c);
 
 int loadSchemaFromCatalog(sqlite3 *db, ChunkStore *cs, ProllyCache *pCache,
                           const ProllyHash *pCatHash,

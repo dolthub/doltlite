@@ -435,6 +435,9 @@ struct Btree {
   int (*xCommitSign)(void*, const char*, const unsigned char*, int,
                      unsigned char**, int*, char**);
   void *pCommitSignArg;
+  int (*xCommitVerify)(void*, const unsigned char*, int,
+                       const unsigned char*, int, char**);
+  void *pCommitVerifyArg;
   char *zSigningKey;
   char *zSignErr;
   const char *zSignKeyNext;

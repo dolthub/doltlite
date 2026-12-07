@@ -118,6 +118,78 @@ SQLITE_API int SQLITE_APICALL doltlite_commit_signer(
   return p ? SQLITE_OK : SQLITE_MISUSE;
 }
 
+static int (*xDefaultCommitVerify)(void*, const unsigned char*, int,
+                                   const unsigned char*, int, char**) = 0;
+static void *pDefaultCommitVerifyArg = 0;
+
+SQLITE_API int SQLITE_APICALL doltlite_commit_verifier(
+  sqlite3 *db,
+  int (*xVerify)(void*, const unsigned char*, int,
+                 const unsigned char*, int, char**),
+  void *pArg
+){
+  Btree *p;
+  if( !db ){
+    xDefaultCommitVerify = xVerify;
+    pDefaultCommitVerifyArg = pArg;
+    return SQLITE_OK;
+  }
+#ifdef SQLITE_ENABLE_API_ARMOR
+  if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
+#endif
+  sqlite3_mutex_enter(db->mutex);
+  p = db->nDb>0 ? db->aDb[0].pBt : 0;
+  if( p ){
+    p->xCommitVerify = xVerify;
+    p->pCommitVerifyArg = pArg;
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return p ? SQLITE_OK : SQLITE_MISUSE;
+}
+
+/* What dolt_log.signature shows: the verifier's account of the signature, or
+** the stored signature when no verifier is registered. */
+void doltliteResultCommitSignature(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  const DoltliteCommit *c
+){
+  int (*xVerify)(void*, const unsigned char*, int,
+                 const unsigned char*, int, char**);
+  void *pArg;
+  Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
+  u8 *pPayload = 0;
+  int nPayload = 0;
+  char *zResult = 0;
+  int rc;
+  if( !c->aSignature || c->nSignature<=0 ){
+    sqlite3_result_text(ctx, "", 0, SQLITE_STATIC);
+    return;
+  }
+  xVerify = p && p->xCommitVerify ? p->xCommitVerify : xDefaultCommitVerify;
+  pArg = p && p->xCommitVerify ? p->pCommitVerifyArg : pDefaultCommitVerifyArg;
+  if( !xVerify ){
+    sqlite3_result_text(ctx, (const char*)c->aSignature, c->nSignature,
+                        SQLITE_TRANSIENT);
+    return;
+  }
+  rc = doltliteCommitSignedPayload(c, &pPayload, &nPayload);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(ctx, rc);
+    return;
+  }
+  rc = xVerify(pArg, pPayload, nPayload, c->aSignature, c->nSignature,
+               &zResult);
+  sqlite3_free(pPayload);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error(ctx,
+        zResult ? zResult : "commit signature verification failed", -1);
+    sqlite3_free(zResult);
+    return;
+  }
+  sqlite3_result_text(ctx, zResult ? zResult : "", -1, sqlite3_free);
+}
+
 /* dolt_signature(ref): the stored signature of a commit, or NULL. */
 static void doltliteSignatureFunc(
   sqlite3_context *context,

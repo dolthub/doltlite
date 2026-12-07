@@ -15,6 +15,7 @@
     sqlite3_*;
     doltliteServe*;
     doltlite_commit_signer;
+    doltlite_commit_verifier;
     doltlite_dump_sql;
     doltlite_export_sqlite;
     doltlite_init_lazy;

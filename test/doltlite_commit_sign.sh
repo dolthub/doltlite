@@ -36,6 +36,7 @@ check_match() {
 
 SIGNER="$TMPROOT/signer.sh"
 printf '%s\n' '#!/bin/sh' \
+  'case " $* " in *" --verify "*) printf "CHECKED %s over %s bytes" "$(cat <&3)" "$(wc -c | tr -d " ")"; exit 1;; esac' \
   'key=""' \
   'while [ $# -gt 0 ]; do [ "$1" = "--local-user" ] && key="$2"; shift; done' \
   'printf "FAKESIG key=%s bytes=%s" "$key" "$(wc -c | tr -d " ")"' > "$SIGNER"
@@ -90,10 +91,17 @@ K="$TMPROOT/k.db"
 "$DOLTLITE" "$K" "CREATE TABLE t(id INTEGER PRIMARY KEY); SELECT dolt_config('user.signingkey','CONFIGKEY'); SELECT dolt_commit('-Am','flag key','-S','FLAGKEY'); INSERT INTO t VALUES(1); SELECT dolt_commit('-S','-am','config key');" >/dev/null 2>&1
 out=$("$DOLTLITE" "$K" "SELECT dolt_signature('HEAD~1') LIKE 'FAKESIG key=FLAGKEY bytes=%', dolt_signature('HEAD') LIKE 'FAKESIG key=CONFIGKEY bytes=%';")
 check "key_on_the_flag_wins_for_that_commit_only" "1|1" "$out"
-out=$("$DOLTLITE" "$K" "SELECT message, signature=coalesce(dolt_signature(commit_hash),'') , length(signature)>0 FROM dolt_log WHERE message LIKE '%key' ORDER BY message; SELECT count(*) FROM dolt_log('HEAD') WHERE signature LIKE 'FAKESIG key=CONFIGKEY%';")
+out=$("$DOLTLITE" "$K" "SELECT message, signature LIKE 'CHECKED '||dolt_signature(commit_hash)||' over % bytes', length(signature)>0 FROM dolt_log WHERE message LIKE '%key' ORDER BY message; SELECT count(*) FROM dolt_log('HEAD') WHERE signature LIKE 'CHECKED FAKESIG key=CONFIGKEY%';")
 check "dolt_log_signature_column" "config key|1|1
 flag key|1|1
 1" "$out"
+out=$("$DOLTLITE" "$K" "SELECT count(*) FROM dolt_log WHERE signature LIKE '% over '||(SELECT min(substr(dolt_signature(commit_hash), instr(dolt_signature(commit_hash),'bytes=')+6)) FROM dolt_log WHERE message='config key')||' bytes' AND message='config key';")
+check "verifier_gets_the_bytes_that_were_signed" "1" "$out"
+out=$(DOLTLITE_GPG_PROGRAM="$TMPROOT/missing" "$DOLTLITE" "$K" "SELECT signature FROM dolt_log;" 2>&1)
+check_match "missing_verifier_program_is_reported" "cannot run" "$out"
+out=$(DOLTLITE_GPG_PROGRAM="$TMPROOT/missing" "$DOLTLITE" "$K" "SELECT count(*) FROM dolt_log; SELECT count(message) FROM dolt_log;" 2>&1)
+check "unread_signature_column_runs_no_verifier" "3
+3" "$out"
 out=$("$DOLTLITE" "$DB" "SELECT signature FROM dolt_log WHERE message='unsigned';")
 check "dolt_log_signature_empty_when_unsigned" "" "$out"
 

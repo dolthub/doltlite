@@ -571,8 +571,7 @@ static int doltliteLogColumn(
                           -1, SQLITE_TRANSIENT);
       break;
     case 5:
-      sqlite3_result_text(ctx, c->aSignature ? (const char*)c->aSignature : "",
-                          c->aSignature ? c->nSignature : 0, SQLITE_TRANSIENT);
+      doltliteResultCommitSignature(ctx, sqlite3_context_db_handle(ctx), c);
       break;
   }
   return SQLITE_OK;

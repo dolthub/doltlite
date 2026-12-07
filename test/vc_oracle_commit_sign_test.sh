@@ -10,7 +10,8 @@ vc_oracle_setup "$@" || exit 1
 
 mkdir -p "$TMPROOT/bin"
 # DoltLite's shell runs $DOLTLITE_GPG_PROGRAM --local-user <key>; Dolt runs
-# gpg --clear-sign -u <key>, and gpg --verify when dolt_log.signature is read.
+# gpg --clear-sign -u <key>. Reading dolt_log.signature runs --verify on both,
+# and the column is what the program printed.
 printf '%s\n' '#!/bin/sh' \
   'case " $* " in *" --verify "*) cat >/dev/null; echo verified >&2; exit 0;; esac' \
   'key=""' \
@@ -26,9 +27,9 @@ printf '%s\n' '#!/bin/sh' \
   'echo "-----END PGP SIGNATURE-----"' > "$TMPROOT/bin/gpg"
 chmod +x "$TMPROOT/bin/gpg"
 
-DL_QUERY="SELECT 'R|'||message||'|'||(length(signature)>0) FROM dolt_log;
+DL_QUERY="SELECT 'R|'||message||'|'||(length(signature)>0)||'|'||replace(signature,char(10),'') FROM dolt_log;
 SELECT 'R|rows|'||count(*) FROM t;"
-DT_QUERY="SELECT CONCAT('R|',message,'|',length(coalesce(signature,''))>0) FROM dolt_log;
+DT_QUERY="SELECT CONCAT('R|',message,'|',length(coalesce(signature,''))>0,'|',replace(coalesce(signature,''),char(10),'')) FROM dolt_log;
 SELECT CONCAT('R|rows|',count(*)) FROM t;"
 
 SEED="
@@ -49,7 +50,7 @@ sign_case() {
       | vc_oracle_run_doltlite --allow-error "$dir/dl.db" >/dev/null 2>"$dir/dl.err"
   )
   dl_out=$( { printf '.headers off\n.mode list\n%s\n' "$DL_QUERY" \
-              | vc_oracle_run_doltlite "$dir/dl.db" 2>>"$dir/dl.err" | tr -d '\r' | grep '^R|' | sort
+              | DOLTLITE_GPG_PROGRAM="$TMPROOT/bin/gpg" vc_oracle_run_doltlite "$dir/dl.db" 2>>"$dir/dl.err" | tr -d '\r' | grep '^R|' | sort
               cat "$dir/dl.keys"; } )
 
   : > "$dir/dt.keys"
