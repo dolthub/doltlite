@@ -105,6 +105,21 @@ class ExceptionTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("unused exception: w seek (no regression to allow)", out)
 
+    def test_retired_workloads_use_20_percent_threshold(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                counters.compare_counters(
+                    "retired_issue_1234", {"compare": 100}, {"compare": 120}, {}, set()),
+                [])
+            self.assertEqual(
+                counters.compare_counters(
+                    "retired_issue_1234", {"compare": 100}, {"compare": 121}, {}, set()),
+                ["compare"])
+            self.assertEqual(
+                counters.compare_counters(
+                    "hotspot_index_edit", {"compare": 200}, {"compare": 212}, {}, set()),
+                ["compare"])
+
 
 if __name__ == "__main__":
     unittest.main()

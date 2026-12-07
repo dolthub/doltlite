@@ -16,7 +16,7 @@ static void search(const ProllyNode *pNode, const u8 *pKey, int nKey){
     int nStored;
     int c;
     prollyNodeKey(pNode, i, &pStored, &nStored);
-    c = memcmp(pKey, pStored, MIN(nKey, nStored));
+    c = MIN(nKey, nStored)>0 ? memcmp(pKey, pStored, (size_t)MIN(nKey, nStored)) : 0;
     if( c==0 ) c = nKey-nStored;
     expected = i;
     expectedRes = c<0 ? -1 : c>0;
@@ -618,18 +618,339 @@ static void testCompareKeysNullZeroLen(void){
         prollyCompareKeys(PROLLY_NODE_BLOBKEY, key, 3, 0, key, 3, 0) == 0);
 }
 
+static void testEncodingHelpers(void){
+  u8 buf[32];
+  int off;
+  for(off=0; off<8; off++){
+    u8 *p = buf + off;
+    p[0] = 0x11; p[1] = 0x22; p[2] = 0x33; p[3] = 0x44;
+    p[4] = 0x55; p[5] = 0x66; p[6] = 0x77; p[7] = 0x88;
+    check("get_u16_unaligned", PROLLY_GET_U16(p) == 0x2211U);
+    check("get_u32_unaligned", PROLLY_GET_U32(p) == 0x44332211U);
+    check("get_u64_unaligned", PROLLY_GET_U64(p) == 0x8877665544332211ULL);
+    check("get_be16_unaligned", PROLLY_GET_BE16(p) == 0x1122U);
+    check("get_be32_unaligned", PROLLY_GET_BE32(p) == 0x11223344U);
+    check("get_be64_unaligned", PROLLY_GET_BE64(p) == 0x1122334455667788ULL);
+  }
+}
+
+static void testFixedKeySearchCase(int keyLen, int prefixLen, int nItems){
+  ProllyNodeBuilder builder;
+  ProllyNode node;
+  u8 key[256];
+  u8 *pData = 0;
+  int nData = 0;
+  int rc;
+  int i;
+
+  assert( keyLen > 0 && keyLen < (int)sizeof(key) - 4 );
+  assert( prefixLen >= 0 && prefixLen < keyLen );
+
+  prollyNodeBuilderInit(&builder, 0, PROLLY_NODE_BLOBKEY);
+  for(i=0; i<nItems; i++){
+    memset(key, '0', (size_t)keyLen);
+    if( keyLen - prefixLen >= 2 ){
+      key[prefixLen] = (u8)('0' + (i / 4));
+      key[keyLen - 1] = (u8)('0' + (i % 4) * 2 + 1);
+    }else{
+      key[keyLen - 1] = (u8)(i * 2 + 1);
+    }
+    rc = prollyNodeBuilderAdd(&builder, key, keyLen, (const u8*)"v", 1);
+    check("fixed_add_key", rc==SQLITE_OK);
+  }
+  rc = prollyNodeBuilderFinish(&builder, &pData, &nData);
+  check("fixed_finish", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    rc = prollyNodeParse(&node, pData, nData);
+    check("fixed_parse", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      check("fixed_key_len_set", (int)node.fixedKeyLen == keyLen);
+      if( nItems >= 2 ){
+        check("fixed_common_prefix_ge", (int)node.commonPrefixLen >= prefixLen);
+      }else{
+        check("fixed_common_prefix_single", node.commonPrefixLen == 0);
+      }
+      /* Empty key (NULL and non-NULL) */
+      search(&node, 0, 0);
+      search(&node, (const u8*)"", 0);
+
+      /* Prefix < commonPrefix and > commonPrefix */
+      memset(key, '0', (size_t)keyLen);
+      key[0] = 0x00;
+      search(&node, key, keyLen);
+      key[0] = 0xff;
+      search(&node, key, keyLen);
+
+      /* Test exact, shorter, longer, and +/-1 around every stored key */
+      for(i=0; i<node.nItems; i++){
+        const u8 *pStored;
+        int nStored;
+        prollyNodeKey(&node, i, &pStored, &nStored);
+        check("fixed_node_key_len", nStored == keyLen);
+        memcpy(key, pStored, (size_t)nStored);
+        search(&node, key, nStored);
+        if( nStored > 1 ) search(&node, key, nStored - 1);
+        if( prefixLen > 0 ) search(&node, key, prefixLen);
+        if( prefixLen > 1 ) search(&node, key, prefixLen - 1);
+        key[nStored] = 0x00;
+        search(&node, key, nStored + 1);
+        key[nStored] = 0xff;
+        search(&node, key, nStored + 1);
+        if( key[nStored - 1] > 0 ){
+          key[nStored - 1]--;
+          search(&node, key, nStored);
+          key[nStored - 1]++;
+        }
+        if( key[nStored - 1] < 0xff ){
+          key[nStored - 1]++;
+          search(&node, key, nStored);
+          key[nStored - 1]--;
+        }
+      }
+    }
+  }
+  sqlite3_free(pData);
+  prollyNodeBuilderFree(&builder);
+}
+
+static void testFixedKeyBlobSearch(void){
+  static const int aLen[] = { 1, 2, 3, 4, 5, 7, 8, 9, 10, 15, 16, 17, 18, 27, 32, 33, 64, 72, 80, 128 };
+  int i;
+  for(i=0; i<(int)(sizeof(aLen)/sizeof(aLen[0])); i++){
+    int len = aLen[i];
+    testFixedKeySearchCase(len, 0, 1);
+    testFixedKeySearchCase(len, 0, 32);
+    if( len >= 4 ) testFixedKeySearchCase(len, len - 2, 32);
+    if( len >= 10 ) testFixedKeySearchCase(len, len - 4, 64);
+    if( len >= 16 ) testFixedKeySearchCase(len, len - 9, 64);
+  }
+}
+
+static int build3LevelIntTree(ChunkStore *pCs, i64 baseVal, ProllyHash *pRoot){
+  ProllyHash aLeaf[4];
+  ProllyHash aMid[2];
+  ProllyNodeBuilder b;
+  u8 aKey[8];
+  u8 v[1] = { 'v' };
+  u8 *pData = 0;
+  int nData = 0;
+  int i, j, rc;
+
+  for(i=0; i<4; i++){
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    for(j=0; j<4; j++){
+      prollyEncodeIntKey(baseVal + (i64)(i*10 + j*2 + 1), aKey);
+      rc = prollyNodeBuilderAdd(&b, aKey, 8, v, 1);
+      if( rc!=SQLITE_OK ){ prollyNodeBuilderFree(&b); return rc; }
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    prollyNodeBuilderFree(&b);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = chunkStorePut(pCs, pData, nData, &aLeaf[i]);
+    sqlite3_free(pData); pData = 0;
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  for(i=0; i<2; i++){
+    prollyNodeBuilderInit(&b, 1, PROLLY_NODE_INTKEY);
+    for(j=0; j<2; j++){
+      int leafIdx = i*2 + j;
+      prollyEncodeIntKey(baseVal + (i64)(leafIdx*10 + 7), aKey);
+      rc = prollyNodeBuilderAdd(&b, aKey, 8, aLeaf[leafIdx].data, PROLLY_HASH_SIZE);
+      if( rc!=SQLITE_OK ){ prollyNodeBuilderFree(&b); return rc; }
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    prollyNodeBuilderFree(&b);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = chunkStorePut(pCs, pData, nData, &aMid[i]);
+    sqlite3_free(pData); pData = 0;
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  prollyNodeBuilderInit(&b, 2, PROLLY_NODE_INTKEY);
+  prollyEncodeIntKey(baseVal + 17, aKey);
+  rc = prollyNodeBuilderAdd(&b, aKey, 8, aMid[0].data, PROLLY_HASH_SIZE);
+  if( rc==SQLITE_OK ){
+    prollyEncodeIntKey(baseVal + 37, aKey);
+    rc = prollyNodeBuilderAdd(&b, aKey, 8, aMid[1].data, PROLLY_HASH_SIZE);
+  }
+  if( rc==SQLITE_OK ) rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+  prollyNodeBuilderFree(&b);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = chunkStorePut(pCs, pData, nData, pRoot);
+  sqlite3_free(pData);
+  return rc;
+}
+
+static int build3LevelBlobTree(ChunkStore *pCs, char tag, ProllyHash *pRoot){
+  ProllyHash aLeaf[4];
+  ProllyHash aMid[2];
+  ProllyNodeBuilder b;
+  char key[33];
+  u8 v[1] = { 'v' };
+  u8 *pData = 0;
+  int nData = 0;
+  int i, j, rc;
+
+  for(i=0; i<4; i++){
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(j=0; j<4; j++){
+      sqlite3_snprintf(sizeof(key), key, "%c000000000000000000000000000%04x",
+                       tag, i*10 + j*2 + 1);
+      rc = prollyNodeBuilderAdd(&b, (const u8*)key, 32, v, 1);
+      if( rc!=SQLITE_OK ){ prollyNodeBuilderFree(&b); return rc; }
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    prollyNodeBuilderFree(&b);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = chunkStorePut(pCs, pData, nData, &aLeaf[i]);
+    sqlite3_free(pData); pData = 0;
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  for(i=0; i<2; i++){
+    prollyNodeBuilderInit(&b, 1, PROLLY_NODE_BLOBKEY);
+    for(j=0; j<2; j++){
+      int leafIdx = i*2 + j;
+      sqlite3_snprintf(sizeof(key), key, "%c000000000000000000000000000%04x",
+                       tag, leafIdx*10 + 7);
+      rc = prollyNodeBuilderAdd(&b, (const u8*)key, 32,
+                                aLeaf[leafIdx].data, PROLLY_HASH_SIZE);
+      if( rc!=SQLITE_OK ){ prollyNodeBuilderFree(&b); return rc; }
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    prollyNodeBuilderFree(&b);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = chunkStorePut(pCs, pData, nData, &aMid[i]);
+    sqlite3_free(pData); pData = 0;
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  prollyNodeBuilderInit(&b, 2, PROLLY_NODE_BLOBKEY);
+  sqlite3_snprintf(sizeof(key), key, "%c000000000000000000000000000%04x", tag, 17);
+  rc = prollyNodeBuilderAdd(&b, (const u8*)key, 32, aMid[0].data, PROLLY_HASH_SIZE);
+  if( rc==SQLITE_OK ){
+    sqlite3_snprintf(sizeof(key), key, "%c000000000000000000000000000%04x", tag, 37);
+    rc = prollyNodeBuilderAdd(&b, (const u8*)key, 32, aMid[1].data, PROLLY_HASH_SIZE);
+  }
+  if( rc==SQLITE_OK ) rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+  prollyNodeBuilderFree(&b);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = chunkStorePut(pCs, pData, nData, pRoot);
+  sqlite3_free(pData);
+  return rc;
+}
+
+static void testCursorAncestorReuse(void){
+  ChunkStore cs;
+  ProllyCache cache;
+  ProllyCursor cur;
+  ProllyHash intRoot1, intRoot2, blobRoot1, blobRoot2;
+  ProllyCacheEntry *pRoot0, *pMid0, *pLeaf0;
+  int rc, res;
+  char key[33];
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0);
+  check("ancestor_open_store", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+  rc = prollyCacheInit(&cache, 64*4096);
+  check("ancestor_init_cache", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ chunkStoreClose(&cs); return; }
+
+  check("ancestor_int_tree1", build3LevelIntTree(&cs, 0, &intRoot1)==SQLITE_OK);
+  check("ancestor_int_tree2", build3LevelIntTree(&cs, 1000, &intRoot2)==SQLITE_OK);
+  check("ancestor_blob_tree1", build3LevelBlobTree(&cs, 'a', &blobRoot1)==SQLITE_OK);
+  check("ancestor_blob_tree2", build3LevelBlobTree(&cs, 'b', &blobRoot2)==SQLITE_OK);
+
+  /* INTKEY 3-level ancestor reuse */
+  prollyCursorInit(&cur, &cs, &cache, &intRoot1, PROLLY_NODE_INTKEY);
+  rc = prollyCursorSeekInt(&cur, 3, &res);
+  check("ancestor_int_seek_3", rc==SQLITE_OK && res==0 && cur.iLevel==2
+        && prollyCursorIntKey(&cur)==3);
+  pRoot0 = cur.aLevel[0].pEntry;
+  pMid0 = cur.aLevel[1].pEntry;
+  pLeaf0 = cur.aLevel[2].pEntry;
+
+  /* Same mid subtree, sibling leaf: root and mid reused! */
+  rc = prollyCursorSeekInt(&cur, 13, &res);
+  check("ancestor_int_seek_13", rc==SQLITE_OK && res==0 && cur.iLevel==2
+        && prollyCursorIntKey(&cur)==13);
+  check("ancestor_int_reuse_root_mid",
+        cur.aLevel[0].pEntry==pRoot0 && cur.aLevel[1].pEntry==pMid0
+        && cur.aLevel[2].pEntry!=pLeaf0);
+
+  /* Different mid subtree: root reused, mid replaced! */
+  rc = prollyCursorSeekInt(&cur, 33, &res);
+  check("ancestor_int_seek_33", rc==SQLITE_OK && res==0 && cur.iLevel==2
+        && prollyCursorIntKey(&cur)==33);
+  check("ancestor_int_reuse_root_only",
+        cur.aLevel[0].pEntry==pRoot0 && cur.aLevel[1].pEntry!=pMid0);
+
+  /* Root hash changes: must NOT reuse stale root or ancestors! */
+  cur.root = intRoot2;
+  rc = prollyCursorSeekInt(&cur, 1003, &res);
+  check("ancestor_int_new_root_seek", rc==SQLITE_OK && res==0 && cur.iLevel==2
+        && prollyCursorIntKey(&cur)==1003);
+  check("ancestor_int_no_stale_reuse",
+        cur.aLevel[0].pEntry!=pRoot0 && cur.aLevel[1].pEntry!=pMid0);
+  prollyCursorClose(&cur);
+
+  /* BLOBKEY 3-level ancestor reuse + nFarSeek path */
+  prollyCursorInit(&cur, &cs, &cache, &blobRoot1, PROLLY_NODE_BLOBKEY);
+  sqlite3_snprintf(sizeof(key), key, "a000000000000000000000000000%04x", 3);
+  rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+  check("ancestor_blob_seek_3", rc==SQLITE_OK && res==0 && cur.iLevel==2);
+  pRoot0 = cur.aLevel[0].pEntry;
+  pMid0 = cur.aLevel[1].pEntry;
+  pLeaf0 = cur.aLevel[2].pEntry;
+
+  sqlite3_snprintf(sizeof(key), key, "a000000000000000000000000000%04x", 13);
+  rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+  check("ancestor_blob_seek_13", rc==SQLITE_OK && res==0 && cur.iLevel==2);
+  check("ancestor_blob_reuse_root_mid",
+        cur.aLevel[0].pEntry==pRoot0 && cur.aLevel[1].pEntry==pMid0
+        && cur.aLevel[2].pEntry!=pLeaf0);
+
+  /* Force nFarSeek >= 3 by bouncing across leaves, then hit same leaf */
+  sqlite3_snprintf(sizeof(key), key, "a000000000000000000000000000%04x", 23);
+  check("ancestor_blob_far1", prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res)==SQLITE_OK && res==0);
+  sqlite3_snprintf(sizeof(key), key, "a000000000000000000000000000%04x", 33);
+  check("ancestor_blob_far2", prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res)==SQLITE_OK && res==0);
+  sqlite3_snprintf(sizeof(key), key, "a000000000000000000000000000%04x", 3);
+  check("ancestor_blob_far3", prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res)==SQLITE_OK && res==0);
+  check("ancestor_blob_far_same_leaf",
+        prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res)==SQLITE_OK && res==0
+        && cur.aLevel[2].pEntry==pLeaf0);
+
+  /* Root hash changes: must NOT reuse stale root or ancestors! */
+  cur.root = blobRoot2;
+  sqlite3_snprintf(sizeof(key), key, "b000000000000000000000000000%04x", 13);
+  rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+  check("ancestor_blob_new_root", rc==SQLITE_OK && res==0 && cur.iLevel==2);
+  check("ancestor_blob_no_stale_reuse", cur.aLevel[0].pEntry!=pRoot0);
+  prollyCursorClose(&cur);
+
+  /* Verify all cache pins were released cleanly (shrink to 0 evicts everything). */
+  prollyCacheSetBudget(&cache, 0);
+  prollyCacheShrink(&cache);
+  check("ancestor_no_pinned_leaks", cache.nUsed==0);
+
+  prollyCacheFree(&cache);
+  chunkStoreClose(&cs);
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
+  testEncodingHelpers();
   testKeys(0, 0);
   testKeys(0, 1);
   for(i=0; i<=40; i++) testKeys(i, 64);
   for(i=63; i<=73; i++) testKeys(i, 64);
   testKeys(255, 64);
   testKeys(1024, 64);
+  testFixedKeyBlobSearch();
   testFinishSparseOverflow();
   testCompareKeysNullZeroLen();
   testCursorPrevBofDoesNotWrap();
+  testCursorAncestorReuse();
 #ifdef DOLTLITE_PROLLY_CHECK
   testProllyCheckSparseAndNullErr();
   testProllyCheckCrossSubtreeAndCountsAndDepth();
