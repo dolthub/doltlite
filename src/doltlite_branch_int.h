@@ -16,6 +16,8 @@ struct BranchMutationCtx {
 };
 
 int branchNameEmpty(const char *zName);
+int doltliteBranchRefIsDirty(sqlite3 *db, ChunkStore *cs, const BranchRef *br,
+                             int *pDirty);
 int doltliteRefreshBranchScopedTables(sqlite3 *db);
 int mutateBranchRef(sqlite3 *db, ChunkStore *cs, void *pArg);
 

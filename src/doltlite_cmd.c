@@ -5,6 +5,7 @@
 #include "prolly_hash.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_cmd.h"
 #include "doltlite_branch_int.h"
 #include "prolly_btree_int.h"
 

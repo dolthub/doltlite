@@ -5,6 +5,8 @@
 #include "doltlite_commit.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 #include <string.h>
 
 static int loadCommitByHash(sqlite3 *db, const ProllyHash *hash,

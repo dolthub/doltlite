@@ -11,6 +11,8 @@
 #include "doltlite_remote.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_cmd.h"
+#include "doltlite_merge_api.h"
 #include "doltlite_remote_sql_int.h"
 #include <string.h>
 

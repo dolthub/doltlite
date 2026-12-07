@@ -8,6 +8,7 @@
 #include "doltlite_remote_int.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_test_hooks.h"
 #include "prolly_cursor.h"
 #include "record_codec.h"
 #include "prolly_chunk_walk.h"

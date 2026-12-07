@@ -168,7 +168,7 @@ doltlite_conflicts.c:1400
 doltlite_patch.c:1700
 doltlite_core.c:2000
 doltlite_status.c:2100
-doltlite_internal.h:1400
+doltlite_internal.h:750
 doltlite_vtab_util.h:250
 pager_shim.c:1050
 sortkey.c:1750

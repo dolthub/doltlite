@@ -82,6 +82,11 @@ require_file "doltlite_framed.h"                "framed delete helpers header mu
 require_file "doltlite_checkout_int.h"          "checkout internal header must stay split"
 require_file "doltlite_export_int.h"            "dump/patch export internal header must stay split"
 require_file "doltlite_test_hooks.h"            "test-only hooks header must stay split"
+require_file "doltlite_register.h"              "doltlite module registration header must stay split"
+require_file "doltlite_cmd.h"                   "doltlite command/VC-seal header must stay split"
+require_file "doltlite_merge_api.h"             "doltlite merge/constraints public API header must stay split"
+require_file "doltlite_add_int.h"               "doltlite staging/add internal header must stay split"
+require_file "doltlite_diff_vtab.h"             "doltlite diff/catalog-view vtab header must stay split"
 require_file "doltlite_patch_schema.c"          "dolt_patch schema/DDL must stay split"
 require_file "doltlite_patch_int.h"             "dolt_patch private header"
 require_file "doltlite_remotesrv_http.c"        "remotesrv HTTP/route/refs layer must stay split"
@@ -209,7 +214,7 @@ for f in "$SRCDIR"/doltlite*.c; do
 done
 
 # Line-count ceilings for slimmed shared headers and storage shims.
-[ -f "$SRCDIR/doltlite_internal.h" ] && check_line_cap "$SRCDIR/doltlite_internal.h" 1400 "doltlite_internal.h"
+[ -f "$SRCDIR/doltlite_internal.h" ] && check_line_cap "$SRCDIR/doltlite_internal.h" 750 "doltlite_internal.h"
 [ -f "$SRCDIR/doltlite_vtab_util.h" ] && check_line_cap "$SRCDIR/doltlite_vtab_util.h" 250 "doltlite_vtab_util.h"
 [ -f "$SRCDIR/pager_shim.c" ] && check_line_cap "$SRCDIR/pager_shim.c" 1050 "pager_shim.c"
 [ -f "$SRCDIR/sortkey.c" ] && check_line_cap "$SRCDIR/sortkey.c" 1750 "sortkey.c"

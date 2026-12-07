@@ -6,6 +6,7 @@
 #include "prolly_diff.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_diff_vtab.h"
 
 #include <assert.h>
 #include <string.h>

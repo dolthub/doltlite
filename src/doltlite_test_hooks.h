@@ -26,4 +26,9 @@ void doltliteTestFailNextGetBranchWorkingSet(void);
 void doltliteTestSetMergeInstallHook(void (*xHook)(void*), void *pArg);
 void doltliteTestFailMergeInstallStepAt(int n);
 
+void doltliteTestCrashFinalize(const char *zOperation);
+void doltliteTestRunBeforeRefInstallHook(void);
+void doltliteTestRunBeforeCloneRefsHook(void);
+int doltliteMergeInstallStepFails(void);
+
 #endif /* DOLTLITE_TEST_HOOKS_H */

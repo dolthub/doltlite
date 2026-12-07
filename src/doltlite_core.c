@@ -11,6 +11,8 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_cmd.h"
+#include "doltlite_merge_api.h"
 #include "doltlite_test_hooks.h"
 #include "doltlite_branch_int.h"
 #include "doltlite_remote.h"

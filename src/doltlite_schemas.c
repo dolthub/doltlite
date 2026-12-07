@@ -7,6 +7,8 @@
 #include "prolly_hashset.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_diff_vtab.h"
 #include <string.h>
 
 #define SCHEMAS_IDX_TYPE_EQ 0x01

@@ -7,6 +7,8 @@
 #include "doltlite_ancestor.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
+#include "doltlite_cmd.h"
+#include "doltlite_add_int.h"
 #include "doltlite_checkout_int.h"
 #include "doltlite_record.h"
 #include "prolly_cursor.h"

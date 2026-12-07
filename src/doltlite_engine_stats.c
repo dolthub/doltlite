@@ -2,6 +2,7 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include "pager_shim.h"
 
 /* Returned by sqlite3_db_status before that call zeroes the same fields.

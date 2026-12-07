@@ -32,5 +32,12 @@ int doltliteCheckoutReconcileTableIndexes(
   int nSourceSchema,
   const char *zTable
 );
+int doltliteCheckoutBranchForRebase(sqlite3 *db, const char *zBranch);
+int doltliteCheckoutPersistedRebase(sqlite3 *db, const char *zBranch);
+int doltliteCheckoutBranchForRebaseWithOldCatalog(
+  sqlite3 *db,
+  const char *zBranch,
+  const ProllyHash *pOldCatHash
+);
 
 #endif

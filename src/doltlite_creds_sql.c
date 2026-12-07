@@ -7,6 +7,7 @@
 #include "sqliteInt.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_cmd.h"
 #include "doltlite_creds.h"
 #include "doltlite_remote_sql_int.h"
 #include <string.h>

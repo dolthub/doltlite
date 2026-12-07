@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_conflicts_int.h"
+#include "doltlite_cmd.h"
 #include "doltlite_constraint_violations.h"
 #include "vdbeInt.h"
 #include <string.h>
