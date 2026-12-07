@@ -1,0 +1,369 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+proc eqp_detail {sql} {
+  set out {}
+  db eval "EXPLAIN QUERY PLAN $sql" {
+    lappend out $detail
+  }
+  return [join $out "\n"]
+}
+
+# 1. Integer PK table: modify/modify, add/add, modify/delete, delete/modify,
+#    negative / zero / large 64-bit PKs.
+reset_db
+execsql {
+  CREATE TABLE t_int(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t_int VALUES(-42,'b_neg'),(0,'b_zero'),(5,'b5'),(11,'b11'),(12,'b12'),(1000000000000,'b_big');
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_checkout('-b','side');
+  UPDATE t_int SET v='side_neg' WHERE id=-42;
+  UPDATE t_int SET v='side_zero' WHERE id=0;
+  UPDATE t_int SET v='side_5' WHERE id=5;
+  DELETE FROM t_int WHERE id=11;
+  UPDATE t_int SET v='side_12' WHERE id=12;
+  UPDATE t_int SET v='side_big' WHERE id=1000000000000;
+  INSERT INTO t_int VALUES(10,'side_add');
+  SELECT dolt_commit('-am','side');
+  SELECT dolt_checkout('main');
+  UPDATE t_int SET v='main_neg' WHERE id=-42;
+  UPDATE t_int SET v='main_zero' WHERE id=0;
+  UPDATE t_int SET v='main_5' WHERE id=5;
+  UPDATE t_int SET v='main_11' WHERE id=11;
+  DELETE FROM t_int WHERE id=12;
+  UPDATE t_int SET v='main_big' WHERE id=1000000000000;
+  INSERT INTO t_int VALUES(10,'main_add');
+  SELECT dolt_commit('-am','main');
+  BEGIN;
+}
+set mres [catchsql {SELECT dolt_merge('side')}]
+do_test cflc-int-merge { lindex $mres 0 } 1
+
+do_execsql_test cflc-int-count {
+  SELECT count(*) FROM dolt_conflicts_t_int;
+} {7}
+
+# EXPLAIN QUERY PLAN checks for integer PK table.
+do_test cflc-eqp-scan {
+  string match {*VIRTUAL TABLE INDEX 0:*} [eqp_detail {SELECT * FROM dolt_conflicts_t_int}]
+} 1
+do_test cflc-eqp-cid {
+  string match {*VIRTUAL TABLE INDEX 2:dolt_conflict_id*} [eqp_detail {SELECT * FROM dolt_conflicts_t_int WHERE dolt_conflict_id='0000000000000000'}]
+} 1
+do_test cflc-eqp-cid-nocase-fallback {
+  string match {*VIRTUAL TABLE INDEX 0:*} [eqp_detail {SELECT * FROM dolt_conflicts_t_int WHERE dolt_conflict_id='0000000000000000' COLLATE NOCASE}]
+} 1
+do_test cflc-eqp-rowid {
+  string match {*VIRTUAL TABLE INDEX 1:rowid*} [eqp_detail {SELECT * FROM dolt_conflicts_t_int WHERE rowid=123}]
+} 1
+do_test cflc-eqp-base-ipk {
+  string match {*VIRTUAL TABLE INDEX 3:int_pk*} [eqp_detail {SELECT * FROM dolt_conflicts_t_int WHERE base_id=5}]
+} 1
+do_test cflc-eqp-our-ipk {
+  string match {*VIRTUAL TABLE INDEX 3:int_pk*} [eqp_detail {SELECT * FROM dolt_conflicts_t_int WHERE our_id=5}]
+} 1
+do_test cflc-eqp-their-ipk {
+  string match {*VIRTUAL TABLE INDEX 3:int_pk*} [eqp_detail {SELECT * FROM dolt_conflicts_t_int WHERE their_id=5}]
+} 1
+
+# Equality lookup by dolt_conflict_id (hit, miss, NULL, non-text, uppercase, NOCASE, subquery).
+set cid5 [db one {SELECT dolt_conflict_id FROM dolt_conflicts_t_int WHERE base_id=5}]
+set rid5 [db one {SELECT rowid FROM dolt_conflicts_t_int WHERE base_id=5}]
+set cid5_upper [string toupper $cid5]
+
+do_execsql_test cflc-cid-hit {
+  SELECT base_id, base_v, our_v, their_v FROM dolt_conflicts_t_int WHERE dolt_conflict_id = $cid5;
+} {5 b5 main_5 side_5}
+
+do_execsql_test cflc-cid-misses {
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = '0000000000000000';
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = 'nonexistent';
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = '0123456789abcde';
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = '0123456789abcdef0';
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = '8000000000000000';
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = NULL;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = 12345;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = 1.5;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = CAST($cid5 AS BLOB);
+} {0 0 0 0 0 0 0 0 0}
+
+if {$cid5 ne $cid5_upper} {
+  do_execsql_test cflc-cid-case {
+    SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = $cid5_upper;
+    SELECT count(*) FROM dolt_conflicts_t_int WHERE dolt_conflict_id = $cid5_upper COLLATE NOCASE;
+  } {0 1}
+}
+
+do_execsql_test cflc-cid-subquery {
+  SELECT count(*) FROM dolt_conflicts_t_int
+   WHERE dolt_conflict_id = (SELECT dolt_conflict_id FROM dolt_conflicts_t_int LIMIT 1);
+} {1}
+
+# Equality lookup by rowid.
+do_execsql_test cflc-rowid-lookups {
+  SELECT base_id FROM dolt_conflicts_t_int WHERE rowid = $rid5;
+  SELECT base_id FROM dolt_conflicts_t_int WHERE rowid = CAST($rid5 AS TEXT);
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE rowid = NULL;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE rowid = -1;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE rowid = 1.5;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE rowid = 'notanint';
+} {5 5 0 0 0 0}
+
+# Integer PK lookups: negative, zero, large, affinity ('5', 5.0), miss, NULL, absent sides.
+do_execsql_test cflc-ipk-lookups {
+  SELECT base_id, our_v, their_v FROM dolt_conflicts_t_int WHERE base_id = -42;
+  SELECT base_id, our_v, their_v FROM dolt_conflicts_t_int WHERE our_id = 0;
+  SELECT base_id, our_v, their_v FROM dolt_conflicts_t_int WHERE their_id = 1000000000000;
+  SELECT base_id FROM dolt_conflicts_t_int WHERE base_id = '5';
+  SELECT base_id FROM dolt_conflicts_t_int WHERE base_id = 5.0;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE base_id = 5.5;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE base_id = 'abc';
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE base_id = NULL;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE base_id = 99999;
+} {-42 main_neg side_neg 0 main_zero side_zero 1000000000000 main_big side_big 5 5 0 0 0 0}
+
+# Absent-side safety (add/add id=10, modify/delete id=11, delete/modify id=12).
+do_execsql_test cflc-ipk-absent-sides {
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE base_id = 10;
+  SELECT our_id, our_v, their_v FROM dolt_conflicts_t_int WHERE our_id = 10;
+  SELECT their_id, our_v, their_v FROM dolt_conflicts_t_int WHERE their_id = 10;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE their_id = 11;
+  SELECT base_id, our_v FROM dolt_conflicts_t_int WHERE base_id = 11;
+  SELECT count(*) FROM dolt_conflicts_t_int WHERE our_id = 12;
+  SELECT their_id, their_v FROM dolt_conflicts_t_int WHERE their_id = 12;
+} {0 10 main_add side_add 10 main_add side_add 0 11 main_11 0 12 side_12}
+
+# Self-joins (concurrent open cursors on the same ConflictsRowVtab).
+do_execsql_test cflc-self-join {
+  SELECT count(*) FROM dolt_conflicts_t_int a
+   JOIN dolt_conflicts_t_int b ON a.dolt_conflict_id = b.dolt_conflict_id;
+  SELECT a.base_id, b.their_v FROM dolt_conflicts_t_int a
+   JOIN dolt_conflicts_t_int b ON a.base_id = b.our_id
+   ORDER BY a.base_id;
+} {7 -42 side_neg 0 side_zero 5 side_5 11 {} 1000000000000 side_big}
+
+# Open SELECT cursor while DELETE runs concurrently (nRef > 1 safety).
+do_test cflc-concurrent-select-and-delete {
+  set seen {}
+  set deleted 0
+  db eval {SELECT dolt_conflict_id AS cid, our_id AS oid FROM dolt_conflicts_t_int ORDER BY rowid} {
+    lappend seen $oid
+    if {!$deleted} {
+      set deleted 1
+      db eval {DELETE FROM dolt_conflicts_t_int WHERE dolt_conflict_id = $cid}
+    }
+  }
+  list [llength $seen] [db one {SELECT count(*) FROM dolt_conflicts_t_int}]
+} {7 6}
+
+execsql {ROLLBACK}
+
+# 2. TEXT PK (BINARY & NOCASE) and Composite PK (mixed affinity + NOCASE + DESC).
+reset_db
+execsql {
+  CREATE TABLE t_txt(k TEXT PRIMARY KEY, v TEXT);
+  CREATE TABLE t_nc(k TEXT COLLATE NOCASE PRIMARY KEY, v TEXT);
+  CREATE TABLE t_comp(a INT, b TEXT COLLATE NOCASE, v TEXT, PRIMARY KEY(a DESC, b));
+  INSERT INTO t_txt VALUES('alpha','b_a'),('5','b_5');
+  INSERT INTO t_nc VALUES('Alpha','b_a'),('Beta','b_b');
+  INSERT INTO t_comp VALUES(1,'Foo','b_1'),(2,'Bar','b_2');
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_checkout('-b','side');
+  UPDATE t_txt SET v='s_a' WHERE k='alpha';
+  UPDATE t_txt SET v='s_5' WHERE k='5';
+  INSERT INTO t_txt VALUES('only_add','s_add');
+  UPDATE t_nc SET v='s_a' WHERE k='Alpha';
+  UPDATE t_nc SET v='s_b' WHERE k='Beta';
+  UPDATE t_comp SET v='s_1' WHERE a=1 AND b='Foo';
+  UPDATE t_comp SET v='s_2' WHERE a=2 AND b='Bar';
+  INSERT INTO t_comp VALUES(3,'Add','s_3');
+  SELECT dolt_commit('-am','side');
+  SELECT dolt_checkout('main');
+  UPDATE t_txt SET v='m_a' WHERE k='alpha';
+  UPDATE t_txt SET v='m_5' WHERE k='5';
+  INSERT INTO t_txt VALUES('only_add','m_add');
+  UPDATE t_nc SET v='m_a' WHERE k='Alpha';
+  UPDATE t_nc SET v='m_b' WHERE k='Beta';
+  UPDATE t_comp SET v='m_1' WHERE a=1 AND b='Foo';
+  UPDATE t_comp SET v='m_2' WHERE a=2 AND b='Bar';
+  INSERT INTO t_comp VALUES(3,'Add','m_3');
+  SELECT dolt_commit('-am','main');
+  BEGIN;
+}
+set mres [catchsql {SELECT dolt_merge('side')}]
+do_test cflc-clustered-merge { lindex $mres 0 } 1
+
+do_test cflc-eqp-txt-pk {
+  string match {*VIRTUAL TABLE INDEX 4:pk*} [eqp_detail {SELECT * FROM dolt_conflicts_t_txt WHERE base_k='alpha'}]
+} 1
+do_test cflc-eqp-txt-pk-nocase-fallback {
+  string match {*VIRTUAL TABLE INDEX 0:*} [eqp_detail {SELECT * FROM dolt_conflicts_t_txt WHERE base_k='ALPHA' COLLATE NOCASE}]
+} 1
+do_test cflc-eqp-nc-pk {
+  string match {*VIRTUAL TABLE INDEX 4:pk*} [eqp_detail {SELECT * FROM dolt_conflicts_t_nc WHERE our_k='ALPHA'}]
+} 1
+do_test cflc-eqp-nc-pk-binary-fallback {
+  string match {*VIRTUAL TABLE INDEX 0:*} [eqp_detail {SELECT * FROM dolt_conflicts_t_nc WHERE our_k='ALPHA' COLLATE BINARY}]
+} 1
+do_test cflc-eqp-comp-pk {
+  string match {*VIRTUAL TABLE INDEX 4:pk*} [eqp_detail {SELECT * FROM dolt_conflicts_t_comp WHERE base_a=1 AND base_b='foo'}]
+} 1
+do_test cflc-eqp-comp-partial-fallback {
+  string match {*VIRTUAL TABLE INDEX 0:*} [eqp_detail {SELECT * FROM dolt_conflicts_t_comp WHERE base_a=1}]
+} 1
+do_test cflc-eqp-comp-cross-side-fallback {
+  string match {*VIRTUAL TABLE INDEX 0:*} [eqp_detail {SELECT * FROM dolt_conflicts_t_comp WHERE base_a=1 AND our_b='foo'}]
+} 1
+
+do_execsql_test cflc-txt-pk-lookups {
+  SELECT base_k, our_v, their_v FROM dolt_conflicts_t_txt WHERE base_k = 'alpha';
+  SELECT base_k, our_v, their_v FROM dolt_conflicts_t_txt WHERE base_k = 5;
+  SELECT count(*) FROM dolt_conflicts_t_txt WHERE base_k = 'ALPHA';
+  SELECT base_k FROM dolt_conflicts_t_txt WHERE base_k = 'ALPHA' COLLATE NOCASE;
+  SELECT count(*) FROM dolt_conflicts_t_txt WHERE base_k = NULL;
+  SELECT count(*) FROM dolt_conflicts_t_txt WHERE base_k = 'only_add';
+  SELECT our_k, our_v, their_v FROM dolt_conflicts_t_txt WHERE our_k = 'only_add';
+  SELECT their_k, our_v, their_v FROM dolt_conflicts_t_txt WHERE their_k = 'only_add';
+} {alpha m_a s_a 5 m_5 s_5 0 alpha 0 0 only_add m_add s_add only_add m_add s_add}
+
+do_execsql_test cflc-nc-pk-lookups {
+  SELECT base_k, our_v, their_v FROM dolt_conflicts_t_nc WHERE base_k = 'ALPHA';
+  SELECT our_k, our_v FROM dolt_conflicts_t_nc WHERE our_k = 'beta';
+  SELECT count(*) FROM dolt_conflicts_t_nc WHERE base_k = 'ALPHA' COLLATE BINARY;
+  SELECT base_k FROM dolt_conflicts_t_nc WHERE base_k = 'Alpha' COLLATE BINARY;
+} {Alpha m_a s_a Beta m_b 0 Alpha}
+
+do_execsql_test cflc-comp-pk-lookups {
+  SELECT base_a, base_b, our_v, their_v FROM dolt_conflicts_t_comp WHERE base_a = 1 AND base_b = 'FOO';
+  SELECT base_a, base_b, our_v, their_v FROM dolt_conflicts_t_comp WHERE our_a = '2' AND our_b = 'bar';
+  SELECT count(*) FROM dolt_conflicts_t_comp WHERE base_a = 1 AND base_b = NULL;
+  SELECT count(*) FROM dolt_conflicts_t_comp WHERE base_a = 3 AND base_b = 'add';
+  SELECT our_a, our_b, our_v, their_v FROM dolt_conflicts_t_comp WHERE our_a = 3 AND our_b = 'ADD';
+  SELECT their_a, their_b, their_v FROM dolt_conflicts_t_comp WHERE their_a = 3 AND their_b = 'add';
+  SELECT base_a, base_b FROM dolt_conflicts_t_comp WHERE base_a = 1 AND our_b = 'foo';
+} {1 Foo m_1 s_1 2 Bar m_2 s_2 0 0 3 Add m_3 s_3 3 Add s_3 1 Foo}
+
+# Multi-table isolation: delete from t_txt does not disturb t_nc or t_comp.
+do_execsql_test cflc-multi-table-delete {
+  DELETE FROM dolt_conflicts_t_txt WHERE base_k = 'alpha';
+  SELECT count(*) FROM dolt_conflicts_t_txt;
+  SELECT count(*) FROM dolt_conflicts_t_nc;
+  SELECT count(*) FROM dolt_conflicts_t_comp;
+} {2 2 3}
+
+execsql {ROLLBACK}
+
+# 3. Sequential single-row DELETEs crossing compaction threshold (>64 rows,
+#    deleting >50% and all the way down to 0), plus SAVEPOINT / ROLLBACK TO /
+#    ROLLBACK / dolt_conflicts_resolve invalidation.
+reset_db
+execsql {
+  CREATE TABLE t_many(id INTEGER PRIMARY KEY, v TEXT);
+  WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<150)
+  INSERT INTO t_many SELECT x, 'base_' || x FROM c;
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_checkout('-b','side');
+  UPDATE t_many SET v = 'side_' || id;
+  SELECT dolt_commit('-am','side');
+  SELECT dolt_checkout('main');
+  UPDATE t_many SET v = 'main_' || id;
+  SELECT dolt_commit('-am','main');
+  BEGIN;
+}
+set mres [catchsql {SELECT dolt_merge('side')}]
+do_test cflc-many-merge { lindex $mres 0 } 1
+
+# Warm both id and pk indices.
+do_execsql_test cflc-many-warm {
+  SELECT count(*) FROM dolt_conflicts_t_many;
+  SELECT base_v FROM dolt_conflicts_t_many WHERE base_id = 100;
+} {150 base_100}
+
+# SAVEPOINT + DELETE + ROLLBACK TO must invalidate cache and restore row.
+do_execsql_test cflc-savepoint-rollback-to {
+  SAVEPOINT sp1;
+  DELETE FROM dolt_conflicts_t_many WHERE base_id = 100;
+  SELECT count(*) FROM dolt_conflicts_t_many WHERE base_id = 100;
+  SELECT count(*) FROM dolt_conflicts_t_many;
+  ROLLBACK TO sp1;
+  RELEASE sp1;
+  SELECT base_v FROM dolt_conflicts_t_many WHERE base_id = 100;
+  SELECT count(*) FROM dolt_conflicts_t_many;
+} {0 149 base_100 150}
+
+# Delete 100 rows sequentially (crossing compaction threshold at >75 deletes):
+# mix LIMIT 1 conflict_id deletes from the front and explicit PK deletes.
+do_test cflc-sequential-deletes-and-compact {
+  for {set i 1} {$i <= 50} {incr i} {
+    db eval {DELETE FROM dolt_conflicts_t_many WHERE dolt_conflict_id = (SELECT dolt_conflict_id FROM dolt_conflicts_t_many LIMIT 1)}
+  }
+  set c1 [db one {SELECT count(*) FROM dolt_conflicts_t_many}]
+  set h1 [db one {SELECT base_id FROM dolt_conflicts_t_many WHERE base_id = 100}]
+  for {set i 1} {$i <= 50} {incr i} {
+    db eval {DELETE FROM dolt_conflicts_t_many WHERE base_id = (50 + $i)}
+  }
+  set c2 [db one {SELECT count(*) FROM dolt_conflicts_t_many}]
+  set miss [db one {SELECT count(*) FROM dolt_conflicts_t_many WHERE base_id = 100}]
+  set hit [db one {SELECT base_v FROM dolt_conflicts_t_many WHERE base_id = 150}]
+  list $c1 $h1 $c2 $miss $hit
+} {100 100 50 0 base_150}
+
+# Delete remaining 50 rows down to 0.
+do_test cflc-delete-to-zero {
+  for {set i 1} {$i <= 50} {incr i} {
+    db eval {DELETE FROM dolt_conflicts_t_many WHERE dolt_conflict_id = (SELECT dolt_conflict_id FROM dolt_conflicts_t_many LIMIT 1)}
+  }
+  list [db one {SELECT count(*) FROM dolt_conflicts_t_many}] \
+       [db one {SELECT count(*) FROM dolt_conflicts}] \
+       [db one {SELECT count(*) FROM dolt_conflicts_t_many WHERE base_id = 150}]
+} {0 0 0}
+
+# ROLLBACK restores all 150 conflicts on the next merge (and cache invalidates cleanly).
+execsql {ROLLBACK}
+do_execsql_test cflc-after-rollback-empty {
+  SELECT count(*) FROM dolt_conflicts_t_many;
+} {0}
+
+# dolt_conflicts_resolve invalidates warm cache immediately.
+execsql {BEGIN}
+catchsql {SELECT dolt_merge('side')}
+do_execsql_test cflc-resolve-invalidates {
+  SELECT base_v FROM dolt_conflicts_t_many WHERE base_id = 1;
+  SELECT dolt_conflicts_resolve('--ours', 't_many');
+  SELECT count(*) FROM dolt_conflicts_t_many;
+  SELECT count(*) FROM dolt_conflicts_t_many WHERE base_id = 1;
+} {base_1 0 0 0}
+execsql {ROLLBACK}
+
+# 4. Keyless table: dolt_conflict_id index works, data column falls back to scan.
+reset_db
+execsql {
+  CREATE TABLE t_kl(a INT, b TEXT);
+  INSERT INTO t_kl VALUES(1,'x'),(2,'y');
+  SELECT dolt_commit('-Am','base');
+  SELECT dolt_checkout('-b','side');
+  UPDATE t_kl SET b='s_x' WHERE a=1;
+  SELECT dolt_commit('-am','side');
+  SELECT dolt_checkout('main');
+  UPDATE t_kl SET b='m_x' WHERE a=1;
+  SELECT dolt_commit('-am','main');
+  BEGIN;
+}
+catchsql {SELECT dolt_merge('side')}
+do_test cflc-eqp-keyless-cid {
+  string match {*VIRTUAL TABLE INDEX 2:dolt_conflict_id*} [eqp_detail {SELECT * FROM dolt_conflicts_t_kl WHERE dolt_conflict_id='0000000000000000'}]
+} 1
+do_test cflc-eqp-keyless-col-scan {
+  string match {*VIRTUAL TABLE INDEX 0:*} [eqp_detail {SELECT * FROM dolt_conflicts_t_kl WHERE base_a=1}]
+} 1
+do_test cflc-keyless-lookup-and-delete {
+  set n0 [db one {SELECT count(*) FROM dolt_conflicts_t_kl}]
+  set cid [db one {SELECT dolt_conflict_id FROM dolt_conflicts_t_kl LIMIT 1}]
+  set hit [db one {SELECT count(*) FROM dolt_conflicts_t_kl WHERE dolt_conflict_id = $cid}]
+  db eval {DELETE FROM dolt_conflicts_t_kl WHERE dolt_conflict_id = $cid}
+  set n1 [db one {SELECT count(*) FROM dolt_conflicts_t_kl}]
+  list [expr {$n0 > 0}] $hit [expr {$n1 == $n0 - 1}]
+} {1 1 1}
+execsql {ROLLBACK}
+
+finish_test

@@ -712,7 +712,8 @@ static int dlFramedApplyRowDeletes(
   const DlFramedCodec *pCodec,
   const char *zTableName,
   const i64 *aRowid, int nRowid,
-  DlFramedStoreBytes xStoreBytes
+  DlFramedStoreBytes xStoreBytes,
+  int *pnDeleted
 ){
   u8 *data = 0;
   u8 *out = 0;
@@ -720,6 +721,7 @@ static int dlFramedApplyRowDeletes(
   int deleted = 0;
   int rc;
 
+  if( pnDeleted ) *pnDeleted = 0;
   if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
   rc = chunkStoreGet(cs, pHash, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
@@ -730,6 +732,7 @@ static int dlFramedApplyRowDeletes(
     rc = xStoreBytes(db, cs, out, nOut, nOutTables);
   }
   sqlite3_free(out);
+  if( rc==SQLITE_OK && pnDeleted ) *pnDeleted = deleted;
   return rc;
 }
 
@@ -739,7 +742,8 @@ void dlRowDeletesFinishStatement(
   const DlFramedCodec *pCodec,
   DlCatalogGetHash xGetCatalog,
   DlCatalogSetHash xSetCatalog,
-  DlFramedStoreBytes xStoreBytes
+  DlFramedStoreBytes xStoreBytes,
+  DlRowDeletesAfterTable xAfterTable
 ){
   DlRowDeletes *pDel = (DlRowDeletes*)*ppDeletes;
   sqlite3 *db = pStmt->db;
@@ -750,17 +754,32 @@ void dlRowDeletesFinishStatement(
     memset(&before, 0, sizeof(before));
     rc = xGetCatalog(db, &before);
     for(i=0; i<pDel->n && rc==SQLITE_OK; i++){
-      ProllyHash cur;
+      ProllyHash cur, after;
+      int nDeleted = 0;
       memset(&cur, 0, sizeof(cur));
+      memset(&after, 0, sizeof(after));
       rc = xGetCatalog(db, &cur);
       if( rc==SQLITE_OK ){
         rc = dlFramedApplyRowDeletes(db, cs, &cur, pCodec,
             pDel->a[i].zTableName, pDel->a[i].aRowid, pDel->a[i].nRowid,
-            xStoreBytes);
+            xStoreBytes, &nDeleted);
+      }
+      if( rc==SQLITE_OK && nDeleted>0 && xAfterTable ){
+        if( xGetCatalog(db, &after)==SQLITE_OK ){
+          xAfterTable(db, pDel->a[i].zTableName, &cur, &after,
+              pDel->a[i].aRowid, pDel->a[i].nRowid, nDeleted, 1);
+        }else{
+          xAfterTable(db, pDel->a[i].zTableName, 0, 0, 0, 0, 0, 0);
+        }
       }
     }
     if( rc!=SQLITE_OK ){
       (void)xSetCatalog(db, &before);
+      if( xAfterTable ){
+        for(i=0; i<pDel->n; i++){
+          xAfterTable(db, pDel->a[i].zTableName, 0, 0, 0, 0, 0, 0);
+        }
+      }
       sqlite3VdbeError(pStmt, "%s", sqlite3ErrStr(rc));
       pStmt->rc = rc;
       pStmt->errorAction = OE_Abort;
