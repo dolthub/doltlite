@@ -5,7 +5,7 @@ DLTEST_TIMEOUT=30
 echo "=== Doltlite Deep Commit History Stress Tests ==="
 echo ""
 
-DB=/tmp/test_deep_history_$$.db
+DB="$DLTEST_TMPDIR/test_deep_history.db"
 rm -f "$DB"
 
 echo "Building 500 commits..."
@@ -126,7 +126,5 @@ else
   FAIL=$((FAIL+1))
   ERRORS="$ERRORS\nFAIL: perf_log_under_5s\n  expected: count>0 in <5s\n  got:      count=$LOG_COUNT in ${ELAPSED}s"
 fi
-
-rm -f "$DB"
 
 dltest_finish

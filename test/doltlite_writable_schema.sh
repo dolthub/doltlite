@@ -6,7 +6,7 @@ echo ""
 
 # The CLI starts in DEFENSIVE mode like sqlite3: PRAGMA writable_schema=ON
 # stays off until `.dbconfig defensive off` (or -unsafe-testing).
-DB=/tmp/test_dl_writable_schema_pragma_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dl_writable_schema_pragma.db"; rm -f "$DB"
 run_test "writable_schema_default_off" \
   "PRAGMA writable_schema;" \
   "0" "$DB"
@@ -23,7 +23,7 @@ PRAGMA writable_schema=ON; PRAGMA writable_schema=OFF; PRAGMA writable_schema;" 
   "^0\$" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_dl_writable_schema_null_row_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dl_writable_schema_null_row.db"; rm -f "$DB"
 dltest_expect_integrity "$DB" 'skip:deliberately malformed all-NULL schema row'
 cat <<'SQL' | "$DOLTLITE" "$DB" >/dev/null
 CREATE TABLE t(a);
@@ -36,7 +36,7 @@ run_test_error_match "all_null_schema_row_malformed_on_reopen" \
   "malformed database schema" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_dl_writable_schema_root_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dl_writable_schema_root.db"; rm -f "$DB"
 dltest_expect_integrity "$DB" 'skip:deliberately swapped table and index rootpages'
 cat <<'SQL' | "$DOLTLITE" "$DB" >/dev/null
 CREATE TABLE t1(oid INTEGER PRIMARY KEY, a INT);
@@ -62,7 +62,7 @@ run_test_error_match "rootpage_swap_fails_loudly" \
   "malformed database schema" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_dl_writable_schema_xfer_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dl_writable_schema_xfer.db"; rm -f "$DB"
 dltest_expect_integrity "$DB" '^row [0-9]+ missing from index t2a$'
 cat <<'SQL' | "$DOLTLITE" "$DB" >/dev/null
 CREATE TABLE t1(a, b, c, d INTEGER PRIMARY KEY);

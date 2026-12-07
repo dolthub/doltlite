@@ -14,7 +14,7 @@ run_sql() {
 echo "=== Doltlite Commit & Log Tests ==="
 echo ""
 
-DB=/tmp/test_dolt_commit_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_commit.db"
 rm -f "$DB"
 
 run_test_match "commit_returns_hash" \
@@ -25,7 +25,7 @@ run_test "commit_requires_message" \
   "SELECT dolt_commit();" \
   "Error near line 1: dolt_commit requires a message: SELECT dolt_commit('-m', 'msg')" "$DB"
 
-DB_DUP=/tmp/test_dolt_commit_dup_$$.db
+DB_DUP="$DLTEST_TMPDIR/test_dolt_commit_dup.db"
 rm -f "$DB_DUP"
 run_test "commit_repeated_message" \
   "SELECT dolt_commit('-m', 'a', '-m', 'b');" \
@@ -77,7 +77,7 @@ run_test "log_count_three" \
   "SELECT count(*) FROM dolt_log;" \
   "4" "$DB"
 
-DB2=/tmp/test_dolt_persist_$$.db
+DB2="$DLTEST_TMPDIR/test_dolt_persist.db"
 rm -f "$DB2"
 
 echo "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES(1,'hat'),(2,'coat'); SELECT dolt_commit('-A', '-m', 'create items');" | $DOLTLITE "$DB2" > /dev/null 2>&1
@@ -99,7 +99,7 @@ run_test "log_after_alter" \
   "SELECT count(*) FROM dolt_log;" \
   "3" "$DB2"
 
-DB7=/tmp/test_dolt_commit_rename_reopen_$$.db
+DB7="$DLTEST_TMPDIR/test_dolt_commit_rename_reopen.db"
 rm -f "$DB7"
 
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT);
@@ -123,7 +123,7 @@ run_test "reopen_rename_commit_rows" \
   "base
 x" "$DB7"
 
-DB8=/tmp/test_dolt_commit_recreate_reopen_$$.db
+DB8="$DLTEST_TMPDIR/test_dolt_commit_recreate_reopen.db"
 rm -f "$DB8"
 
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT);
@@ -147,7 +147,7 @@ run_test "reopen_recreate_commit_rows" \
   "SELECT k || '|' || n FROM a;" \
   "7|70" "$DB8"
 
-DB9=/tmp/test_dolt_commit_schema_only_$$.db
+DB9="$DLTEST_TMPDIR/test_dolt_commit_schema_only.db"
 rm -f "$DB9"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
@@ -175,7 +175,7 @@ run_test "empty_log" \
   "SELECT count(*) FROM dolt_log;" \
   "1" ":memory:"
 
-DB3=/tmp/test_dolt_nochange_$$.db
+DB3="$DLTEST_TMPDIR/test_dolt_nochange.db"
 rm -f "$DB3"
 
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A', '-m', 'first');" | $DOLTLITE "$DB3" > /dev/null 2>&1
@@ -188,7 +188,7 @@ run_test "one_commit_after_no_change" \
   "SELECT count(*) FROM dolt_log;" \
   "2" "$DB3"
 
-DB_BOTH=/tmp/test_dolt_allow_skip_empty_$$.db
+DB_BOTH="$DLTEST_TMPDIR/test_dolt_allow_skip_empty.db"
 rm -f "$DB_BOTH"
 echo "CREATE TABLE t(a INT PRIMARY KEY); SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB_BOTH" >/dev/null 2>&1
 run_test "commit_allow_and_skip_empty_refused" \
@@ -198,7 +198,7 @@ run_test "commit_allow_and_skip_empty_no_commit" \
   "SELECT count(*) FROM dolt_log;" \
   "2" "$DB_BOTH"
 
-DB4=/tmp/test_dolt_multi_$$.db
+DB4="$DLTEST_TMPDIR/test_dolt_multi.db"
 rm -f "$DB4"
 
 run_test_match "multi_table_commit" \
@@ -221,7 +221,7 @@ run_test_match "log_select_columns" \
   "SELECT commit_hash, committer, email, date, message FROM dolt_log LIMIT 1;" \
   "." "$DB"
 
-DB5=/tmp/test_dolt_compound_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_dolt_compound.db"; rm -f "$DB5"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
@@ -240,7 +240,7 @@ run_test "compound_am_data" \
   "SELECT v FROM t WHERE id=2;" \
   "a" "$DB5"
 
-DB6=/tmp/test_dolt_compound2_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_dolt_compound2.db"; rm -f "$DB6"
 
 run_test_match "compound_Am" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -252,7 +252,7 @@ run_test "compound_Am_message" \
   "SELECT message FROM dolt_log LIMIT 1;" \
   "uppercase A compound" "$DB6"
 
-DB7=/tmp/test_dolt_compound3_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_dolt_compound3.db"; rm -f "$DB7"
 
 run_test_match "compound_ma_with_add" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY);
@@ -265,7 +265,7 @@ run_test "compound_ma_message_is_a" \
   "SELECT message FROM dolt_log LIMIT 1;" \
   "a" "$DB7"
 
-DB8=/tmp/test_dolt_compound4_$$.db; rm -f "$DB8"
+DB8="$DLTEST_TMPDIR/test_dolt_compound4.db"; rm -f "$DB8"
 
 run_test_match "compound_am_multi_1" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
@@ -287,7 +287,7 @@ run_test "compound_am_multi_data" \
   "2" "$DB8"
 
 # Named dolt_add stages the table's indexes; -am must keep index roots paired across catalog domains.
-DB9=/tmp/test_dolt_stageidx_$$.db; rm -f "$DB9"
+DB9="$DLTEST_TMPDIR/test_dolt_stageidx.db"; rm -f "$DB9"
 
 run_test_match "staged_index_named_add_setup"   "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
 INSERT INTO a VALUES(1,10);
@@ -309,7 +309,7 @@ SELECT group_concat(w) FROM b INDEXED BY bw;"   "0
 
 run_test "staged_index_integrity"   "PRAGMA integrity_check;"   "ok" "$DB9"
 
-DB10=/tmp/test_dolt_stagedrop_$$.db; rm -f "$DB10"
+DB10="$DLTEST_TMPDIR/test_dolt_stagedrop.db"; rm -f "$DB10"
 
 run_test_match "staged_drop_index_setup"   "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
 INSERT INTO a VALUES(1,10);
@@ -328,7 +328,7 @@ ok" "$DB10"
 
 # Named add must not adopt unstaged views/triggers, and neither does -am
 # until dolt_schemas is tracked; -A does.
-DB11=/tmp/test_dolt_viewstage_$$.db; rm -f "$DB11"
+DB11="$DLTEST_TMPDIR/test_dolt_viewstage.db"; rm -f "$DB11"
 
 run_test_match "view_stage_setup"   "CREATE TABLE t(a INTEGER PRIMARY KEY);
 SELECT dolt_commit('-Am','base');"   "^[0-9a-f]{40}$" "$DB11"
@@ -382,7 +382,7 @@ vv
 1" "$DB11"
 
 # Named add must not adopt other tables' unstaged schema; staged index roots must survive.
-DB12=/tmp/test_dolt_namedscope_$$.db; rm -f "$DB12"
+DB12="$DLTEST_TMPDIR/test_dolt_namedscope.db"; rm -f "$DB12"
 
 run_test_match "named_scope_setup"   "CREATE TABLE p(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO p VALUES(1,1);
@@ -401,7 +401,7 @@ PRAGMA integrity_check;"   "0
 0
 ok" "$DB12"
 
-DB13=/tmp/test_dolt_stagedidx_$$.db; rm -f "$DB13"
+DB13="$DLTEST_TMPDIR/test_dolt_stagedidx.db"; rm -f "$DB13"
 
 run_test_match "staged_index_collision_setup"   "CREATE TABLE p(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO p VALUES(1,1);
@@ -423,7 +423,7 @@ PRAGMA integrity_check;"   "0
 0
 ok" "$DB13"
 
-DB14=/tmp/test_dolt_staged_untracked_$$.db; rm -f "$DB14"
+DB14="$DLTEST_TMPDIR/test_dolt_staged_untracked.db"; rm -f "$DB14"
 
 run_test_match "staged_untracked_setup"   "CREATE TABLE kv(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO kv VALUES(1,'base');
@@ -444,7 +444,7 @@ PRAGMA integrity_check;"   "0
 aux|kv
 ok" "$DB14"
 
-DB15=/tmp/test_dolt_author_$$.db; rm -f "$DB15"
+DB15="$DLTEST_TMPDIR/test_dolt_author.db"; rm -f "$DB15"
 
 run_test_error_match "author_validation_setup"   "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
@@ -484,7 +484,7 @@ run_test "author_removes_closing_brackets_fields" \
   "SELECT committer || '|' || email FROM dolt_log WHERE message='brackets';" \
   "Angle|ab" "$DB15"
 
-DB16=/tmp/test_dolt_nul_args_$$.db; rm -f "$DB16"
+DB16="$DLTEST_TMPDIR/test_dolt_nul_args.db"; rm -f "$DB16"
 
 run_test_match "nul_argument_setup" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY);
@@ -551,7 +551,7 @@ SELECT count(*) FROM dolt_diff WHERE table_name='t' || char(0);" \
 0
 0" "$DB16"
 
-DB17=/tmp/test_dolt_commit_missing_fk_$$.db; rm -f "$DB17"
+DB17="$DLTEST_TMPDIR/test_dolt_commit_missing_fk.db"; rm -f "$DB17"
 
 run_test "missing_fk_empty_setup" \
   "CREATE TABLE parents(id INTEGER PRIMARY KEY);
@@ -584,7 +584,7 @@ run_test_match "missing_fk_child_then_parent_commits" \
 SELECT dolt_commit('-m','both');" \
   "[0-9a-f]{40}$" "$DB17"
 
-DB18=/tmp/test_dolt_commit_missing_fk_force_$$.db; rm -f "$DB18"
+DB18="$DLTEST_TMPDIR/test_dolt_commit_missing_fk_force.db"; rm -f "$DB18"
 
 run_test "missing_fk_populated_setup" \
   "CREATE TABLE parents(id INTEGER PRIMARY KEY);
@@ -607,7 +607,7 @@ run_test "missing_fk_force_advances_head" \
   "SELECT count(*) FROM dolt_log WHERE message='child only';" \
   "1" "$DB18"
 
-DB19=/tmp/test_dolt_commit_fk_parent_first_$$.db; rm -f "$DB19"
+DB19="$DLTEST_TMPDIR/test_dolt_commit_fk_parent_first.db"; rm -f "$DB19"
 
 run_test_match "missing_fk_parent_then_child_commits" \
   "CREATE TABLE parents(id INTEGER PRIMARY KEY);
@@ -618,7 +618,7 @@ SELECT dolt_add('children');
 SELECT dolt_commit('-m','both');" \
   "[0-9a-f]{40}$" "$DB19"
 
-DB20=/tmp/test_dolt_commit_fk_self_$$.db; rm -f "$DB20"
+DB20="$DLTEST_TMPDIR/test_dolt_commit_fk_self.db"; rm -f "$DB20"
 
 run_test_match "missing_fk_quoted_self_reference_commits" \
   "CREATE TABLE \"Node Table\"(id INTEGER PRIMARY KEY, parent_id INTEGER,
@@ -627,7 +627,7 @@ SELECT dolt_add('Node Table');
 SELECT dolt_commit('-m','self');" \
   "[0-9a-f]{40}$" "$DB20"
 
-DB21=/tmp/test_dolt_commit_fk_drop_$$.db; rm -f "$DB21"
+DB21="$DLTEST_TMPDIR/test_dolt_commit_fk_drop.db"; rm -f "$DB21"
 
 run_test_match "missing_fk_drop_setup" \
   "CREATE TABLE parents(id INTEGER PRIMARY KEY);
@@ -647,7 +647,7 @@ run_test "missing_fk_dropped_parent_does_not_commit" \
   "SELECT count(*) FROM dolt_log WHERE message='drop parent';" \
   "0" "$DB21"
 
-DB22=/tmp/test_dolt_commit_fk_rename_$$.db; rm -f "$DB22"
+DB22="$DLTEST_TMPDIR/test_dolt_commit_fk_rename.db"; rm -f "$DB22"
 
 run_test_match "missing_fk_rename_setup" \
   "CREATE TABLE parents(id INTEGER PRIMARY KEY);
@@ -676,7 +676,7 @@ SELECT table_name || '|' || staged || '|' || status
   "$HEAD22
 $STATUS22" "$DB22"
 
-DB23=/tmp/test_dolt_commit_fk_multiple_$$.db; rm -f "$DB23"
+DB23="$DLTEST_TMPDIR/test_dolt_commit_fk_multiple.db"; rm -f "$DB23"
 
 run_test "missing_fk_multiple_setup" \
   "CREATE TABLE present(id INTEGER PRIMARY KEY);
@@ -693,7 +693,7 @@ run_test_error_match "missing_fk_multiple_checks_every_reference" \
   "SELECT dolt_commit('-m','two parents');" \
   "foreign key.*children.*absent" "$DB23"
 
-DB24=/tmp/test_dolt_commit_fk_token_context_$$.db; rm -f "$DB24"
+DB24="$DLTEST_TMPDIR/test_dolt_commit_fk_token_context.db"; rm -f "$DB24"
 
 run_test_match "missing_fk_ignores_comments_and_literals" \
   "CREATE TABLE tokens(id INTEGER PRIMARY KEY,
@@ -703,7 +703,7 @@ SELECT dolt_add('tokens');
 SELECT dolt_commit('-m','tokens');" \
   "[0-9a-f]{40}$" "$DB24"
 
-DB25=/tmp/test_dolt_commit_amend_nomsg_$$.db; rm -f "$DB25"
+DB25="$DLTEST_TMPDIR/test_dolt_commit_amend_nomsg.db"; rm -f "$DB25"
 
 run_test_match "amend_setup" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -764,7 +764,7 @@ run_test "amend_date_without_message_sets_date" \
 
 rm -f "$DB25"
 
-DB26=/tmp/test_dolt_commit_amend_merge_$$.db; rm -f "$DB26"
+DB26="$DLTEST_TMPDIR/test_dolt_commit_amend_merge.db"; rm -f "$DB26"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-Am','c1');
@@ -797,7 +797,7 @@ run_test "amend_during_merge_then_finish_msg" \
   "SELECT message FROM dolt_log LIMIT 1;" \
   "merged" "$DB26"
 
-DB27=/tmp/test_dolt_commit_begin_error_staged_$$.db; rm -f "$DB27"
+DB27="$DLTEST_TMPDIR/test_dolt_commit_begin_error_staged.db"; rm -f "$DB27"
 run_test "begin_failed_commit_A_fk_does_not_leak_staged" \
   "BEGIN;
 CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES nonexistent(id));
@@ -810,7 +810,7 @@ run_test "begin_failed_commit_A_fk_reopen_unstaged" \
   "SELECT table_name || '|' || staged || '|' || status FROM dolt_status;" \
   "child|0|new table" "$DB27"
 
-DB28=/tmp/test_dolt_commit_begin_ws_staged_$$.db; rm -f "$DB28"
+DB28="$DLTEST_TMPDIR/test_dolt_commit_begin_ws_staged.db"; rm -f "$DB28"
 run_test "begin_failed_commit_A_whitespace_msg_does_not_leak_staged" \
   "BEGIN;
 CREATE TABLE t(id INTEGER PRIMARY KEY);
@@ -823,7 +823,7 @@ run_test "begin_failed_commit_A_whitespace_msg_reopen_unstaged" \
   "SELECT table_name || '|' || staged || '|' || status FROM dolt_status;" \
   "t|0|new table" "$DB28"
 
-DB29=/tmp/test_dolt_commit_begin_a_preserve_staged_$$.db; rm -f "$DB29"
+DB29="$DLTEST_TMPDIR/test_dolt_commit_begin_a_preserve_staged.db"; rm -f "$DB29"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY);
 CREATE TABLE b(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A', '-m', 'init');
@@ -846,7 +846,7 @@ run_test "begin_failed_commit_a_reopen_preserves_prior_staged" \
   "a|1|modified
 b|0|modified" "$DB29"
 
-DB30=/tmp/test_dolt_commit_savepoint_error_staged_$$.db; rm -f "$DB30"
+DB30="$DLTEST_TMPDIR/test_dolt_commit_savepoint_error_staged.db"; rm -f "$DB30"
 run_test "savepoint_failed_commit_A_fk_does_not_leak_staged" \
   "SAVEPOINT sp;
 CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES nonexistent(id));
@@ -859,7 +859,7 @@ run_test "savepoint_failed_commit_A_fk_reopen_unstaged" \
   "SELECT table_name || '|' || staged || '|' || status FROM dolt_status;" \
   "child|0|new table" "$DB30"
 
-DB31=/tmp/test_dolt_commit_all_begin_error_staged_$$.db; rm -f "$DB31"
+DB31="$DLTEST_TMPDIR/test_dolt_commit_all_begin_error_staged.db"; rm -f "$DB31"
 run_test "begin_failed_commit_all_A_does_not_leak_staged" \
   "BEGIN;
 CREATE TABLE t(id INTEGER PRIMARY KEY);
@@ -872,7 +872,7 @@ run_test "begin_failed_commit_all_A_reopen_unstaged" \
   "SELECT table_name || '|' || staged || '|' || status FROM dolt_status;" \
   "t|0|new table" "$DB31"
 
-DB32=/tmp/test_dolt_commit_all_sibling_opts_$$.db; rm -f "$DB32"
+DB32="$DLTEST_TMPDIR/test_dolt_commit_all_sibling_opts.db"; rm -f "$DB32"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A', '-m', 'init');
@@ -988,7 +988,7 @@ run_test "commit_short_group_attached_value_logged" \
   "SELECT message FROM dolt_log LIMIT 1;" \
   "attached msg" "$DB3"
 
-DB33=/tmp/test_dolt_commit_vtab_references_col_$$.db; rm -f "$DB33"
+DB33="$DLTEST_TMPDIR/test_dolt_commit_vtab_references_col.db"; rm -f "$DB33"
 run_test_match "commit_vtab_references_col_trailing" \
   "CREATE VIRTUAL TABLE papers USING fts5(title, references); SELECT dolt_commit('-A', '-m', 'add papers');" \
   "^[0-9a-f]{40}$" "$DB33"
@@ -1005,7 +1005,7 @@ run_test_error_match "commit_normal_table_missing_fk_still_rejected" \
   "CREATE TABLE bad_child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES missing_parent(id)); SELECT dolt_commit('-A', '-m', 'bad fk');" \
   "foreign key on table \`bad_child\` requires the referenced table \`missing_parent\`" "$DB33"
 
-DB34=/tmp/test_dolt_commit_replay_clear_cp_$$.db; rm -f "$DB34"
+DB34="$DLTEST_TMPDIR/test_dolt_commit_replay_clear_cp.db"; rm -f "$DB34"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1, 'base');
 SELECT dolt_commit('-A', '-m', 'init');
@@ -1038,7 +1038,7 @@ run_test "commit_clears_cherry_pick_replay_state_rows" \
   "1:resolved
 2:two" "$DB34"
 
-DB35=/tmp/test_dolt_commit_replay_clear_rev_$$.db; rm -f "$DB35"
+DB35="$DLTEST_TMPDIR/test_dolt_commit_replay_clear_rev.db"; rm -f "$DB35"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1, 'base');
 SELECT dolt_commit('-A', '-m', 'init');
@@ -1070,7 +1070,5 @@ run_test "commit_clears_revert_replay_state_rows" \
   "SELECT id || ':' || v FROM t ORDER BY id;" \
   "1:reverted
 2:other" "$DB35"
-
-rm -f "$DB" "$DB_DUP" "$DB2" "$DB3" "$DB_BOTH" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DB12" "$DB13" "$DB14" "$DB15" "$DB16" "$DB17" "$DB18" "$DB19" "$DB20" "$DB21" "$DB22" "$DB23" "$DB24" "$DB25" "$DB26" "$DB27" "$DB28" "$DB29" "$DB30" "$DB31" "$DB32" "$DB33" "$DB34" "$DB35"
 
 dltest_finish

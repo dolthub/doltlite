@@ -3,7 +3,7 @@
 
 echo "=== Doltlite dolt_tests Tests ==="
 
-DB=/tmp/test_dolt_tests_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests.db"
 rm -f "$DB"
 
 run_test "fresh_select_empty" \
@@ -292,7 +292,7 @@ run_test "drop_materialized_table" \
 0" "$DB"
 
 rm -f "$DB" "$CONTROL_FILE"
-DB=/tmp/test_dolt_tests_zero_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_zero.db"
 rm -f "$DB"
 
 run_test "zero_row_write_stays_lazy" \
@@ -303,7 +303,7 @@ run_test "zero_row_write_stays_lazy" \
 0" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_txn_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_txn.db"
 rm -f "$DB"
 
 run_test "rollback_undoes_materialization" \
@@ -316,7 +316,7 @@ run_test "rollback_undoes_materialization" \
 0" "$DB"
 
 TXN_DB="$DB"
-DB=/tmp/test_dolt_tests_fail_begin_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_fail_begin.db"
 rm -f "$DB"
 
 run_test "failed_insert_inside_begin_leaves_nothing" \
@@ -380,7 +380,7 @@ run_test_error_match "runner_without_tests_errors" \
   "could not find tests for argument: *" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_schema_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_schema.db"
 rm -f "$DB"
 
 run_test "hand_created_exact_schema" \
@@ -402,7 +402,7 @@ run_test "hand_created_exact_schema" \
   "hand|PASS" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_bad_schema_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_bad_schema.db"
 rm -f "$DB"
 
 run_test_error_match "hand_created_wrong_check_rejected" \
@@ -422,7 +422,7 @@ run_test_error_match "hand_created_wrong_check_rejected" \
   "wrong expressions" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_branch_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_branch.db"
 rm -f "$DB"
 
 run_test "branch_isolation" \
@@ -473,7 +473,7 @@ b_txt_true|PASS|" "$DB"
 rm -f "$DB"
 
 # Issue #6349: lazy dolt_tests honors INSERT OR ROLLBACK and INSERT OR FAIL.
-DB=/tmp/test_dolt_tests_conflict_rb_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_conflict_rb.db"
 rm -f "$DB"
 run_test "lazy_insert_or_rollback_rolls_back_txn" \
   "BEGIN;
@@ -489,7 +489,7 @@ run_test "lazy_insert_or_rollback_rolls_back_txn" \
 0" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_dolt_tests_conflict_fail_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_conflict_fail.db"
 rm -f "$DB"
 run_test "lazy_insert_or_fail_preserves_prior_rows" \
   "BEGIN;

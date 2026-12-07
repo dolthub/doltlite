@@ -4,7 +4,7 @@
 echo "=== Doltlite Reset Tests ==="
 echo ""
 
-DB=/tmp/test_reset_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_reset.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 echo "INSERT INTO t VALUES(2,'b'); SELECT dolt_add('-A');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -51,7 +51,7 @@ run_test "correct_data_after_hard" \
   "SELECT v FROM t;" \
   "a" "$DB"
 
-DB2=/tmp/test_reset2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_reset2.db"; rm -f "$DB2"
 echo "CREATE TABLE a(x); CREATE TABLE b(y); INSERT INTO a VALUES(1); INSERT INTO b VALUES(2); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB2" > /dev/null 2>&1
 echo "INSERT INTO a VALUES(10); INSERT INTO b VALUES(20); CREATE TABLE c(z);" | $DOLTLITE "$DB2" > /dev/null 2>&1
 
@@ -77,7 +77,7 @@ run_test "b_reverted" \
   "SELECT * FROM b;" \
   "2" "$DB2"
 
-DB3=/tmp/test_reset3_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_reset3.db"; rm -f "$DB3"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB3" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2); SELECT dolt_add('t');" | $DOLTLITE "$DB3" > /dev/null 2>&1
 
@@ -91,7 +91,7 @@ run_test "default_is_soft" \
   "SELECT staged FROM dolt_status;" \
   "0" "$DB3"
 
-DB3B=/tmp/test_reset3b_$$.db; rm -f "$DB3B"
+DB3B="$DLTEST_TMPDIR/test_reset3b.db"; rm -f "$DB3B"
 echo "CREATE TABLE a(x); CREATE TABLE b(y); INSERT INTO a VALUES(1); INSERT INTO b VALUES(1); SELECT dolt_commit('-A','-m','init'); INSERT INTO a VALUES(2); INSERT INTO b VALUES(2); SELECT dolt_add('-A'); SELECT dolt_reset('a','nope');" | $DOLTLITE "$DB3B" > /dev/null 2>&1
 run_test "multipath_reset_with_missing_unstages_all" \
   "SELECT count(*) FROM dolt_status WHERE staged=1;" \
@@ -100,13 +100,13 @@ run_test "multipath_reset_with_missing_leaves_both_unstaged" \
   "SELECT count(*) FROM dolt_status WHERE staged=0;" \
   "2" "$DB3B"
 
-DB3C=/tmp/test_reset3c_$$.db; rm -f "$DB3C"
+DB3C="$DLTEST_TMPDIR/test_reset3c.db"; rm -f "$DB3C"
 echo "CREATE TABLE a(x); INSERT INTO a VALUES(1); SELECT dolt_commit('-A','-m','init'); INSERT INTO a VALUES(2); SELECT dolt_add('-A'); SELECT dolt_reset('nope','nope2');" | $DOLTLITE "$DB3C" > /dev/null 2>&1
 run_test "multipath_reset_all_missing_unstages_all" \
   "SELECT count(*) FROM dolt_status WHERE staged=1;" \
   "0" "$DB3C"
 
-DB3D=/tmp/test_reset3d_$$.db; rm -f "$DB3D"
+DB3D="$DLTEST_TMPDIR/test_reset3d.db"; rm -f "$DB3D"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); CREATE TABLE u(id INTEGER PRIMARY KEY); SELECT dolt_commit('-Am','c1'); INSERT INTO t VALUES(1); SELECT dolt_commit('-am','c2'); INSERT INTO t VALUES(2); INSERT INTO u VALUES(2); SELECT dolt_add('.'); SELECT dolt_reset('HEAD~1','t');" | $DOLTLITE "$DB3D" > /dev/null 2>&1
 run_test "ref_and_table_reset_unstages_all" \
   "SELECT table_name || '|' || staged || '|' || status FROM dolt_status ORDER BY 1; SELECT count(*) FROM dolt_log; SELECT count(*) FROM t;" \
@@ -116,7 +116,7 @@ u|0|modified
 2" "$DB3D"
 rm -f "$DB3D"
 
-DB3DOT=/tmp/test_reset3dot_$$.db; rm -f "$DB3DOT"
+DB3DOT="$DLTEST_TMPDIR/test_reset3dot.db"; rm -f "$DB3DOT"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); CREATE TABLE u(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); INSERT INTO u VALUES(2); SELECT dolt_commit('-Am','init'); INSERT INTO t VALUES(3); INSERT INTO u VALUES(4); SELECT dolt_add('.'); SELECT dolt_reset('.');" | $DOLTLITE "$DB3DOT" > /dev/null 2>&1
 run_test "dot_reset_clears_every_stage" \
   "SELECT count(*) FROM dolt_status WHERE staged=1;" \
@@ -131,7 +131,7 @@ run_test "dot_reset_reports_unstaged" \
   "SELECT staged||'|'||status FROM dolt_status WHERE table_name='t';" \
   "0|modified" "$DB3DOT"
 
-DB3D=/tmp/test_reset3d_$$.db; rm -f "$DB3D"
+DB3D="$DLTEST_TMPDIR/test_reset3d.db"; rm -f "$DB3D"
 echo "CREATE TABLE Camel(id INTEGER PRIMARY KEY, v INT); CREATE INDEX Camel_v ON Camel(v); INSERT INTO Camel VALUES(1,10); SELECT dolt_commit('-Am','base'); UPDATE Camel SET v=20; SELECT dolt_add('Camel'); SELECT dolt_reset('cAmEl');" | $DOLTLITE "$DB3D" > /dev/null 2>&1
 run_test "path_reset_is_case_insensitive" \
   "SELECT staged, status FROM dolt_status WHERE table_name='Camel';" \
@@ -143,7 +143,7 @@ run_test_error_match "case_insensitive_reset_clears_staged_indexes" \
   "SELECT dolt_commit('-m','unexpected');" \
   "nothing to commit" "$DB3D"
 
-DB4=/tmp/test_reset4_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_reset4.db"; rm -f "$DB4"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2);" | $DOLTLITE "$DB4" > /dev/null 2>&1
 echo "SELECT dolt_reset('--hard');" | $DOLTLITE "$DB4" > /dev/null 2>&1
@@ -152,7 +152,7 @@ run_test "hard_reset_persists" \
   "SELECT * FROM t;" \
   "1" "$DB4"
 
-DB5=/tmp/test_reset5_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_reset5.db"; rm -f "$DB5"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'v1'); SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 C1=$(echo "SELECT commit_hash FROM dolt_log LIMIT 1;" | $DOLTLITE "$DB5" 2>/dev/null)
 echo "UPDATE t SET v='v2' WHERE x=1; SELECT dolt_commit('-A','-m','c2');" | $DOLTLITE "$DB5" > /dev/null 2>&1
@@ -172,7 +172,7 @@ run_test "reset_to_hash_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB5"
 run_test "reset_to_hash_reopen_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB5"
 run_test "reset_to_hash_reopen_rows" "SELECT v FROM t;" "v1" "$DB5"
 
-DB5B=/tmp/test_reset5b_$$.db; rm -f "$DB5B"
+DB5B="$DLTEST_TMPDIR/test_reset5b.db"; rm -f "$DB5B"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO a VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); ALTER TABLE a ADD COLUMN extra INTEGER; UPDATE a SET extra=99 WHERE id=1; SELECT dolt_commit('-A','-m','c2'); SELECT dolt_reset('--hard','HEAD^1');" | $DOLTLITE "$DB5B" > /dev/null 2>&1
 run_test "reset_head_parent_schema" \
   "SELECT group_concat(name || ':' || lower(type), '|') FROM pragma_table_info('a');" \
@@ -181,7 +181,7 @@ run_test "reset_head_parent_rows" \
   "SELECT s FROM a;" \
   "base" "$DB5B"
 
-DB5C=/tmp/test_reset5c_$$.db; rm -f "$DB5C"
+DB5C="$DLTEST_TMPDIR/test_reset5c.db"; rm -f "$DB5C"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO a VALUES(1,'base'); SELECT dolt_commit('-A','-m','base'); SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); INSERT INTO a VALUES(2,'feat'); SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main'); INSERT INTO a VALUES(3,'main'); SELECT dolt_commit('-A','-m','main'); SELECT dolt_merge('feat');" | $DOLTLITE "$DB5C" > /dev/null 2>&1
 run_test "reset_head_second_parent" \
   "SELECT dolt_reset('--hard','HEAD^2'); SELECT group_concat(s, '|') FROM (SELECT s FROM a ORDER BY id);" \
@@ -195,7 +195,7 @@ run_test "reset_raw_second_parent_hash" \
   "0
 base|feat" "$DB5C.hash"
 
-DB6=/tmp/test_reset6_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_reset6.db"; rm -f "$DB6"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 C_INIT=$(echo "SELECT commit_hash FROM dolt_log LIMIT 1;" | $DOLTLITE "$DB6" 2>/dev/null)
 echo "SELECT dolt_branch('other'); SELECT dolt_checkout('other'); UPDATE t SET v='OTHER'; SELECT dolt_commit('-A','-m','other');" | $DOLTLITE "$DB6" > /dev/null 2>&1
@@ -220,7 +220,7 @@ run_test_error_match "reset_bad_ref" \
   "SELECT dolt_reset('--hard','not_a_real_ref');" \
   "not found" "$DB6"
 
-DB7=/tmp/test_reset7_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_reset7.db"; rm -f "$DB7"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); UPDATE t SET v='feat'; SELECT dolt_commit('-A','-m','feat');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "SELECT dolt_checkout('main'); UPDATE t SET v='main'; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB7" > /dev/null 2>&1
@@ -239,7 +239,7 @@ run_test_error_output_match "hard_reset_restores_head_row_after_conflict" \
 SELECT dolt_reset('--hard'); SELECT 'HV|' || v FROM t; ROLLBACK;" \
   "^HV\\|main$" "$DB7" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 
-DB8=/tmp/test_reset8_$$.db; rm -f "$DB8"
+DB8="$DLTEST_TMPDIR/test_reset8.db"; rm -f "$DB8"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB8" > /dev/null 2>&1
 echo "SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); UPDATE t SET v='feat'; SELECT dolt_commit('-A','-m','feat');" | $DOLTLITE "$DB8" > /dev/null 2>&1
 echo "SELECT dolt_checkout('main'); UPDATE t SET v='main'; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB8" > /dev/null 2>&1
@@ -283,7 +283,7 @@ SELECT dolt_reset('t');
 SELECT 'GT|' || count(*) FROM dolt_conflicts_t; ROLLBACK;" \
   "^GT\\|1$" "$DB8" 'Merge has [1-9][0-9]* conflict\(s\)|cannot merge: conflicts detected'
 
-DB9=/tmp/test_reset9_$$.db; rm -f "$DB9"
+DB9="$DLTEST_TMPDIR/test_reset9.db"; rm -f "$DB9"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO a VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); DROP TABLE a; SELECT dolt_reset('a');" | $DOLTLITE "$DB9" > /dev/null 2>&1
 run_test "path_reset_dropped_table_stays_dropped" \
   "SELECT count(*) FROM dolt_status WHERE table_name='a' AND staged=0 AND status='deleted';" \
@@ -292,7 +292,7 @@ run_test "path_reset_dropped_table_not_restored_on_reopen" \
   "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='a';" \
   "0" "$DB9"
 
-DB10=/tmp/test_reset10_$$.db; rm -f "$DB10"
+DB10="$DLTEST_TMPDIR/test_reset10.db"; rm -f "$DB10"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO a VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); DROP TABLE a; CREATE TABLE a(k INTEGER PRIMARY KEY, n INTEGER); INSERT INTO a VALUES(7,70); SELECT dolt_reset('a');" | $DOLTLITE "$DB10" > /dev/null 2>&1
 run_test "path_reset_recreated_table_keeps_live_schema" \
   "SELECT group_concat(name || ':' || type, '|') FROM pragma_table_info('a');" \
@@ -302,7 +302,7 @@ run_test "path_reset_recreated_table_keeps_live_row" \
   "7|70" "$DB10"
 
 # Hard reset with untracked tables: restore tracked (incl. dropped), keep untracked indexes across numbering domains.
-DB11=/tmp/test_reset11_$$.db; rm -f "$DB11"
+DB11="$DLTEST_TMPDIR/test_reset11.db"; rm -f "$DB11"
 $DOLTLITE "$DB11" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t1(a INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE t2(a INTEGER PRIMARY KEY, v TEXT);
@@ -329,7 +329,7 @@ run_test "hard_reset_untracked_status" \
 run_test "hard_reset_untracked_integrity" \
   "PRAGMA integrity_check;" "ok" "$DB11"
 
-DB12=/tmp/test_reset12_$$.db; rm -f "$DB12"
+DB12="$DLTEST_TMPDIR/test_reset12.db"; rm -f "$DB12"
 $DOLTLITE "$DB12" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE INDEX idx ON t(v);
@@ -346,7 +346,7 @@ run_test "hard_reset_drops_tracked_rename" \
 run_test "hard_reset_tracked_rename_integrity" \
   "PRAGMA integrity_check;" "ok" "$DB12"
 
-DB13=/tmp/test_reset13_$$.db; rm -f "$DB13"
+DB13="$DLTEST_TMPDIR/test_reset13.db"; rm -f "$DB13"
 $DOLTLITE "$DB13" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
@@ -367,7 +367,7 @@ run_test "hard_reset_preserves_only_untracked_new_table" \
 run_test "hard_reset_mixed_new_tables_integrity" \
   "PRAGMA integrity_check;" "ok" "$DB13"
 
-DB14=/tmp/test_reset14_$$.db; rm -f "$DB14"
+DB14="$DLTEST_TMPDIR/test_reset14.db"; rm -f "$DB14"
 $DOLTLITE "$DB14" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','base');
@@ -386,7 +386,7 @@ run_test "hard_reset_keeps_untracked_lazy_system_table_rows" \
   "SELECT (SELECT count(*) FROM dolt_ignore) || '|' || (SELECT count(*) FROM dolt_docs WHERE doc_name='README.md') || '|' || (SELECT count(*) FROM dolt_tests) || '|' || (SELECT count(*) FROM custom);" \
   "1|1|1|1" "$DB14"
 
-DB15=/tmp/test_reset15_$$.db; rm -f "$DB15"
+DB15="$DLTEST_TMPDIR/test_reset15.db"; rm -f "$DB15"
 $DOLTLITE "$DB15" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO dolt_ignore VALUES('keep_%',1);
@@ -400,7 +400,7 @@ run_test "hard_reset_reverts_tracked_lazy_system_tables" \
   "SELECT (SELECT count(*) FROM dolt_ignore) || '|' || (SELECT doc_text FROM dolt_docs WHERE doc_name='README.md') || '|' || (SELECT count(*) FROM dolt_status);" \
   "1|committed|0" "$DB15"
 
-DB16=/tmp/test_reset16_$$.db; rm -f "$DB16"
+DB16="$DLTEST_TMPDIR/test_reset16.db"; rm -f "$DB16"
 $DOLTLITE "$DB16" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE tracked(id INTEGER PRIMARY KEY);
 INSERT INTO tracked VALUES(1);
@@ -421,7 +421,7 @@ run_test "hard_reset_untracked_unique_autoindex_status" \
 run_test_error_match "hard_reset_untracked_unique_still_enforced" \
   "INSERT INTO untracked VALUES(3,'label');" "UNIQUE constraint failed" "$DB16"
 
-DB17=/tmp/test_reset17_$$.db; rm -f "$DB17"
+DB17="$DLTEST_TMPDIR/test_reset17.db"; rm -f "$DB17"
 $DOLTLITE "$DB17" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE tracked(id INTEGER PRIMARY KEY);
 INSERT INTO tracked VALUES(1);
@@ -450,7 +450,7 @@ run_test "hard_reset_multiple_untracked_indexed_status" \
 run_test "hard_reset_multiple_untracked_indexed_tracked_intact" \
   "SELECT * FROM tracked;" "1" "$DB17"
 
-DB18=/tmp/test_reset18_$$.db; rm -f "$DB18"
+DB18="$DLTEST_TMPDIR/test_reset18.db"; rm -f "$DB18"
 reset18_seed() {
   rm -f "$DB18"
   $DOLTLITE "$DB18" > /dev/null 2>&1 <<'SQL'
@@ -509,7 +509,7 @@ run_test "table_reset_beside_staged_new_indexed_table_status" "$(reset18_status)
 
 # Resetting one staged table must not publish another table's rows under its
 # name, including when the reset table has a secondary index.
-DBWIRE=/tmp/test_reset_wire_$$.db; rm -f "$DBWIRE"
+DBWIRE="$DLTEST_TMPDIR/test_reset_wire.db"; rm -f "$DBWIRE"
 echo "CREATE TABLE t(id INT PRIMARY KEY, v INT); CREATE TABLE u(id INT PRIMARY KEY, w TEXT); INSERT INTO t VALUES(1,1),(2,2); INSERT INTO u VALUES(10,'x'); SELECT dolt_add('.'); SELECT dolt_commit('-m','base'); CREATE TABLE a(id INT PRIMARY KEY); INSERT INTO a VALUES(100); INSERT INTO u VALUES(11,'y'); SELECT dolt_add('.'); SELECT dolt_reset('u'); SELECT dolt_commit('-m','c2'); SELECT dolt_branch('wire');" | $DOLTLITE "$DBWIRE" > /dev/null 2>&1
 run_test "table_reset_beside_new_table_commits_head_rows" \
   "SELECT id||w FROM u; SELECT id FROM a; PRAGMA integrity_check;" \
@@ -522,7 +522,7 @@ run_test "table_reset_beside_new_table_keeps_unstaged_row" \
 11y
 0|modified" "$DBWIRE"
 
-DBIDX=/tmp/test_reset_idx_$$.db; rm -f "$DBIDX"
+DBIDX="$DLTEST_TMPDIR/test_reset_idx.db"; rm -f "$DBIDX"
 echo "CREATE TABLE t(id INT PRIMARY KEY, v INT); CREATE INDEX t_v ON t(v); CREATE TABLE u(id INT PRIMARY KEY, w TEXT); CREATE INDEX u_w ON u(w); INSERT INTO t VALUES(1,1); INSERT INTO u VALUES(10,'x'); SELECT dolt_add('.'); SELECT dolt_commit('-m','base'); CREATE TABLE a(id INT PRIMARY KEY); INSERT INTO a VALUES(100); INSERT INTO u VALUES(11,'y'); INSERT INTO t VALUES(2,2); SELECT dolt_add('.'); SELECT dolt_reset('u'); SELECT dolt_commit('-m','c2'); SELECT dolt_branch('wire');" | $DOLTLITE "$DBIDX" > /dev/null 2>&1
 run_test "table_reset_indexed_beside_new_table_commits_head_index" \
   "SELECT id||w FROM u; SELECT count(*) FROM u INDEXED BY u_w; SELECT id||v FROM t ORDER BY id; SELECT count(*) FROM t INDEXED BY t_v; SELECT id FROM a; PRAGMA integrity_check;" \
@@ -534,7 +534,7 @@ run_test "table_reset_indexed_beside_new_table_commits_head_index" \
 100
 ok" "$DBIDX/wire"
 
-DBDROP=/tmp/test_reset_drop_$$.db; rm -f "$DBDROP"
+DBDROP="$DLTEST_TMPDIR/test_reset_drop.db"; rm -f "$DBDROP"
 echo "CREATE TABLE t(id INT PRIMARY KEY, v INT); CREATE INDEX t_v ON t(v); CREATE TABLE u(id INT PRIMARY KEY, w TEXT); INSERT INTO t VALUES(1,1),(2,2); INSERT INTO u VALUES(10,'x'); SELECT dolt_commit('-Am','base'); INSERT INTO u VALUES(11,'y'); DROP TABLE t; SELECT dolt_add('t'); SELECT dolt_reset('t');" | $DOLTLITE "$DBDROP" > /dev/null 2>&1
 run_test "table_reset_staged_drop_unstages" \
   "SELECT coalesce(group_concat(table_name||'|'||staged||'|'||status,' '),'clean') FROM (SELECT * FROM dolt_status ORDER BY table_name, staged); SELECT id FROM dolt_at_t('HEAD') ORDER BY id; SELECT id||w FROM u ORDER BY id; PRAGMA integrity_check;" \
@@ -549,7 +549,7 @@ run_test_error_match "table_reset_staged_drop_commit_is_empty" \
   "nothing to commit" "$DBDROP"
 rm -f "$DBWIRE" "$DBIDX" "$DBDROP"
 
-TXN_DB=/tmp/test_reset_txn_seal_$$.db; rm -f "$TXN_DB"
+TXN_DB="$DLTEST_TMPDIR/test_reset_txn_seal.db"; rm -f "$TXN_DB"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); INSERT INTO t VALUES(1,'x'),(2,'y'),(3,'z'); SELECT dolt_commit('-Am','c1');" | $DOLTLITE "$TXN_DB" >/dev/null 2>&1
 run_test "soft_reset_in_txn_survives_rollback" \
   "BEGIN; INSERT INTO t VALUES(8,'q'); SELECT dolt_reset('--soft'); ROLLBACK; SELECT count(*) FROM t;" \
@@ -568,7 +568,7 @@ rm -f "$TXN_DB"
 # A branch created at HEAD has no working-set blob, so the staged hash is
 # empty and means "the index is HEAD". Moving HEAD must keep that tree.
 echo "--- soft reset with an empty staged hash ---"
-EMPTY_DB=/tmp/test_reset_empty_staged_$$.db; rm -f "$EMPTY_DB"
+EMPTY_DB="$DLTEST_TMPDIR/test_reset_empty_staged.db"; rm -f "$EMPTY_DB"
 echo "CREATE TABLE kv(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO kv VALUES(1,'a'); SELECT dolt_commit('-Am','c1'); INSERT INTO kv VALUES(2,'b'); SELECT dolt_commit('-Am','c2'); SELECT dolt_branch('side','HEAD');" | $DOLTLITE "$EMPTY_DB" > /dev/null 2>&1
 echo "SELECT dolt_reset('--soft','HEAD');" | $DOLTLITE "$EMPTY_DB/side" > /dev/null 2>&1
 run_test "soft_reset_same_commit_stays_clean_when_staged_empty" \
@@ -590,7 +590,7 @@ run_test "commit_after_soft_reset_publishes_empty_staged_index" \
 2b
 clean" "$EMPTY_DB/side"
 
-DIRTY_DB=/tmp/test_reset_empty_staged_dirty_$$.db; rm -f "$DIRTY_DB"
+DIRTY_DB="$DLTEST_TMPDIR/test_reset_empty_staged_dirty.db"; rm -f "$DIRTY_DB"
 echo "CREATE TABLE kv(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO kv VALUES(1,'a'); SELECT dolt_commit('-Am','c1'); INSERT INTO kv VALUES(2,'b'); SELECT dolt_commit('-Am','c2'); SELECT dolt_branch('side','HEAD');" | $DOLTLITE "$DIRTY_DB" > /dev/null 2>&1
 echo "INSERT INTO kv VALUES(3,'c');" | $DOLTLITE "$DIRTY_DB/side" > /dev/null 2>&1
 echo "SELECT dolt_reset('--soft','HEAD~1');" | $DOLTLITE "$DIRTY_DB/side" > /dev/null 2>&1
@@ -604,7 +604,7 @@ run_test "soft_reset_empty_staged_keeps_unstaged_working" \
 3c
 kv|0|modified kv|1|modified" "$DIRTY_DB/side"
 
-HARD_DB=/tmp/test_reset_empty_staged_hard_$$.db; rm -f "$HARD_DB"
+HARD_DB="$DLTEST_TMPDIR/test_reset_empty_staged_hard.db"; rm -f "$HARD_DB"
 echo "CREATE TABLE kv(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO kv VALUES(1,'a'); SELECT dolt_commit('-Am','c1'); INSERT INTO kv VALUES(2,'b'); SELECT dolt_commit('-Am','c2'); SELECT dolt_branch('side','HEAD');" | $DOLTLITE "$HARD_DB" > /dev/null 2>&1
 echo "SELECT dolt_reset('--hard','HEAD~1');" | $DOLTLITE "$HARD_DB/side" > /dev/null 2>&1
 run_test "hard_reset_still_drops_index_when_staged_hash_empty" \
@@ -616,7 +616,7 @@ rm -f "$EMPTY_DB" "$DIRTY_DB" "$HARD_DB"
 # A branch that has never been written stores an empty staged hash, which
 # means the index is HEAD. Naming a committed table unstages nothing.
 echo "--- named reset on a never-written branch ---"
-NW_DB=/tmp/test_reset_never_written_$$.db; rm -f "$NW_DB"
+NW_DB="$DLTEST_TMPDIR/test_reset_never_written.db"; rm -f "$NW_DB"
 echo "CREATE TABLE u(x INTEGER PRIMARY KEY, v TEXT); CREATE INDEX u_v ON u(v); INSERT INTO u VALUES(1,'a'); SELECT dolt_commit('-Am','i'); SELECT dolt_branch('g');" | $DOLTLITE "$NW_DB" > /dev/null 2>&1
 run_test "named_reset_on_unwritten_branch" \
   "SELECT dolt_reset('u');" \
@@ -634,7 +634,7 @@ run_test_error_match "named_reset_missing_on_unwritten_branch" \
   "SELECT dolt_reset('nope');" \
   "table not found" "$NW_DB/g"
 
-NW_WORK=/tmp/test_reset_never_written_work_$$.db; rm -f "$NW_WORK"
+NW_WORK="$DLTEST_TMPDIR/test_reset_never_written_work.db"; rm -f "$NW_WORK"
 echo "CREATE TABLE u(x INTEGER PRIMARY KEY); INSERT INTO u VALUES(1); SELECT dolt_commit('-Am','i'); SELECT dolt_branch('g');" | $DOLTLITE "$NW_WORK" > /dev/null 2>&1
 echo "INSERT INTO u VALUES(2);" | $DOLTLITE "$NW_WORK/g" > /dev/null 2>&1
 run_test "named_reset_keeps_unstaged_on_unwritten_branch" \
@@ -644,7 +644,7 @@ run_test "named_reset_keeps_unstaged_on_unwritten_branch" \
 2
 0|modified" "$NW_WORK/g"
 
-NW_STAGE=/tmp/test_reset_never_written_stage_$$.db; rm -f "$NW_STAGE"
+NW_STAGE="$DLTEST_TMPDIR/test_reset_never_written_stage.db"; rm -f "$NW_STAGE"
 echo "CREATE TABLE u(x INTEGER PRIMARY KEY); INSERT INTO u VALUES(1); SELECT dolt_commit('-Am','i'); SELECT dolt_branch('g');" | $DOLTLITE "$NW_STAGE" > /dev/null 2>&1
 echo "INSERT INTO u VALUES(2); SELECT dolt_add('u');" | $DOLTLITE "$NW_STAGE/g" > /dev/null 2>&1
 run_test "named_reset_unstages_real_change_on_unwritten_branch" \
@@ -658,7 +658,7 @@ run_test_error_match "commit_after_named_reset_sees_nothing_staged" \
   "nothing to commit" "$NW_STAGE/g"
 rm -f "$NW_DB" "$NW_WORK" "$NW_STAGE"
 
-RB_DB=/tmp/test_reset_hard_rollback_$$.db; rm -f "$RB_DB"
+RB_DB="$DLTEST_TMPDIR/test_reset_hard_rollback.db"; rm -f "$RB_DB"
 echo "CREATE TABLE u(x INTEGER PRIMARY KEY); INSERT INTO u VALUES(1); SELECT dolt_commit('-Am','i');" | $DOLTLITE "$RB_DB" > /dev/null 2>&1
 run_test "rollback_after_hard_reset_keeps_reset" \
   "INSERT INTO u VALUES(2); SELECT dolt_reset('--hard'); BEGIN IMMEDIATE; ROLLBACK; SELECT group_concat(x) FROM u;" \
@@ -671,7 +671,7 @@ rm -f "$RB_DB"
 
 # A working table that is untracked before the reset but tracked in the
 # target is reset to the target's table, whatever its schema.
-UT_DB=/tmp/test_reset_hard_untracked_in_target_$$.db
+UT_DB="$DLTEST_TMPDIR/test_reset_hard_untracked_in_target.db"
 for ddl in "CREATE TABLE d(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO d VALUES(9,'new');" \
            "CREATE TABLE d(k INTEGER PRIMARY KEY, y INT, z TEXT); INSERT INTO d VALUES(9,9,'new');"; do
   rm -f "$UT_DB"
@@ -694,7 +694,7 @@ rm -f "$DB" "$DB2" "$DB3" "$DB3B" "$DB3C" "$DB4" "$DB5" "$DB5B" "$DB5C" "$DB5C.h
 # AUTOINCREMENT high-water marks of exactly those tables, so dropping it left a
 # preserved table unusable and rewound allocation over deleted IDs.
 
-DB19=/tmp/test_reset19_$$.db; rm -f "$DB19"
+DB19="$DLTEST_TMPDIR/test_reset19.db"; rm -f "$DB19"
 
 reset19_seed() {
   rm -f "$DB19"
@@ -729,7 +729,7 @@ ok" "$DB19"
 
 # A tracked sqlite_sequence still belongs to the target catalog: the reset
 # rewinds it with the rest of the tracked state, exactly as before.
-DB20=/tmp/test_reset20_$$.db; rm -f "$DB20"
+DB20="$DLTEST_TMPDIR/test_reset20.db"; rm -f "$DB20"
 echo "CREATE TABLE tracked_jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT);
 INSERT INTO tracked_jobs(kind) VALUES('committed');
 SELECT dolt_commit('-A','-m','init');
@@ -741,7 +741,7 @@ run_test "hard_reset_rewinds_tracked_sequence" \
 1" "$DB20"
 
 # No AUTOINCREMENT anywhere: the reset must not invent sqlite_sequence.
-DB21=/tmp/test_reset21_$$.db; rm -f "$DB21"
+DB21="$DLTEST_TMPDIR/test_reset21.db"; rm -f "$DB21"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS dolt_ignore(pattern TEXT NOT NULL, ignored TINYINT NOT NULL, PRIMARY KEY(pattern));
 INSERT INTO dolt_ignore VALUES('runtime_%',1),('sqlite_sequence',1);
@@ -754,7 +754,7 @@ run_test "hard_reset_invents_no_sequence_table" \
   "0
 1" "$DB21"
 
-DB22=/tmp/test_reset22_$$.db; rm -f "$DB22"
+DB22="$DLTEST_TMPDIR/test_reset22.db"; rm -f "$DB22"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','init');
 INSERT INTO t VALUES(1,'staged');
@@ -768,7 +768,7 @@ run_test "hard_reset_empty_ref_is_head" \
 
 rm -f "$DB19" "$DB20" "$DB21" "$DB22"
 
-DB23=/tmp/test_reset23_$$.db; rm -f "$DB23"
+DB23="$DLTEST_TMPDIR/test_reset23.db"; rm -f "$DB23"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','init');
@@ -793,7 +793,7 @@ SELECT dolt_cherry_pick('--continue');" \
 Error near line 6: Cherry-pick has 1 conflict(s). Resolve and then commit with dolt_commit.
 Error near line 8: no cherry-pick in progress" "$DB23"
 
-DB24=/tmp/test_reset24_$$.db; rm -f "$DB24"
+DB24="$DLTEST_TMPDIR/test_reset24.db"; rm -f "$DB24"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','init');
@@ -820,7 +820,7 @@ SELECT dolt_cherry_pick('--continue');" \
 Error near line 7: cannot cherry-pick with uncommitted changes
 Error near line 9: no cherry-pick in progress" "$DB24"
 
-DB25=/tmp/test_reset25_$$.db; rm -f "$DB25"
+DB25="$DLTEST_TMPDIR/test_reset25.db"; rm -f "$DB25"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','init');
@@ -847,7 +847,7 @@ SELECT dolt_cherry_pick('--continue');" \
 Error near line 7: cannot cherry-pick with uncommitted changes
 Error near line 9: no cherry-pick in progress" "$DB25"
 
-DB26=/tmp/test_reset26_$$.db; rm -f "$DB26"
+DB26="$DLTEST_TMPDIR/test_reset26.db"; rm -f "$DB26"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-Am','c1');
@@ -871,8 +871,8 @@ Error near line 8: no revert in progress" "$DB26"
 
 rm -f "$DB23" "$DB24" "$DB25" "$DB26"
 
-DB27=/tmp/test_reset_shadow_status_$$.db
-AUX27=/tmp/test_reset_shadow_aux_$$.db
+DB27="$DLTEST_TMPDIR/test_reset_shadow_status.db"
+AUX27="$DLTEST_TMPDIR/test_reset_shadow_aux.db"
 rm -f "$DB27" "$AUX27"
 python3 -c "import sqlite3
 c = sqlite3.connect('$AUX27')

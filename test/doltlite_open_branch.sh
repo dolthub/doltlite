@@ -8,7 +8,7 @@ DOLTLITE_SYSTEM_NULL="${DOLTLITE_SYSTEM_NULL:-/dev/null}"
 echo "=== Doltlite Open Branch Tests ==="
 echo ""
 
-DB=/tmp/test_open_branch_$$.db
+DB="$DLTEST_TMPDIR/test_open_branch.db"
 rm -f "$DB"
 cat <<'SQL' | "$DOLTLITE" "$DB" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -119,16 +119,16 @@ dltest_assert_equal "detached_reader_stays_on_pinned_commit" "$res" $'1\nNULL\n1
 
 run_test "peer_advance_and_tag_delete_are_durable" "SELECT count(*) FROM t; SELECT count(*) FROM dolt_tags WHERE tag_name='v1';" $'4\n0' "$DB"
 
-PLAIN=/tmp/test_open_branch_plain_$$
+PLAIN="$DLTEST_TMPDIR/test_open_branch_plain"
 rm -f "$PLAIN"
 cp "$DB" "$PLAIN"
 run_test "slash_branch_opens_store_without_db_extension" "SELECT active_branch(); SELECT v FROM t WHERE id=1;" $'renamed\nside' "$PLAIN/renamed"
 run_test "slash_nested_branch_opens_store_without_db_extension" "SELECT active_branch();" "feature/x" "$PLAIN/feature/x"
 run_test "at_branch_opens_store_without_db_extension" "SELECT active_branch();" "renamed" "$PLAIN@renamed"
 run_test_error_match "missing_revision_without_db_extension" "SELECT 1;" 'branch or revision "nope" not found' "$PLAIN/nope"
-rm -f "$PLAIN" "/tmp/.test_open_branch_plain_$$-lock"
+rm -f "$PLAIN" "$DLTEST_TMPDIR/.test_open_branch_plain-lock"
 
-ATDIR=/tmp/test_open_branch_at_$$
+ATDIR="$DLTEST_TMPDIR/test_open_branch_at"
 rm -rf "$ATDIR"; mkdir -p "$ATDIR"
 run_test "at_in_new_file_name_opens_that_file" "CREATE TABLE t(a); INSERT INTO t VALUES(7); SELECT a FROM t;" "7" "$ATDIR/x@y.db"
 res=$(ls -A "$ATDIR" | tr '\n' ' ')

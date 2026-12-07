@@ -4,7 +4,7 @@
 echo "=== Doltlite Edge Case Tests ==="
 echo ""
 
-DB=/tmp/test_edge_null_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_null.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c REAL);
 INSERT INTO t VALUES(1, NULL, NULL, NULL);
 INSERT INTO t VALUES(2, 'hello', 42, 3.14);
@@ -39,7 +39,7 @@ run_test "null_merge_unchanged" "SELECT a FROM t WHERE id=1;" "was_null" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_boundary_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_boundary.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1, '');
 INSERT INTO t VALUES(2, 'x');
@@ -59,7 +59,7 @@ run_test "boundary_persist_min" "SELECT val FROM t WHERE id=-9223372036854775808
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_chars_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_chars.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1, 'it''s a test');
 INSERT INTO t VALUES(2, 'line1
@@ -91,7 +91,7 @@ run_test "special_merge_both" "SELECT val FROM t WHERE id=6;" "sp_val" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_multitable_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_multitable.db"; rm -f "$DB"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, x TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, y TEXT);
 CREATE TABLE c(id INTEGER PRIMARY KEY, z TEXT);
@@ -125,7 +125,7 @@ run_test "multi_merge_log_count" "SELECT count(*) FROM dolt_log;" "5" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_newtable_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_newtable.db"; rm -f "$DB"
 echo "CREATE TABLE base(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO base VALUES(1,'x');
 SELECT dolt_commit('-A','-m','base');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -151,7 +151,7 @@ run_test "newtable_persist" "SELECT count(*) FROM feat_table;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_ff_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_ff.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'original');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -176,7 +176,7 @@ run_test "ff_self" "SELECT dolt_merge('main');" "Already up to date" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_errors_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_errors.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'x');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -211,7 +211,7 @@ run_test "err_diff_notable" "SELECT count(*) FROM dolt_diff WHERE table_name='no
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_staging_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_staging.db"; rm -f "$DB"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO a VALUES(1,'a1');
@@ -242,7 +242,7 @@ run_test "stg_all_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_schema_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_schema.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);
 INSERT INTO t VALUES(1,'Alice');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -278,7 +278,7 @@ run_test "schema_merge_dave" "SELECT email FROM t WHERE id=4;" "dave@test.com" "
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_diffhash_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_diffhash.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'first');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -321,7 +321,7 @@ run_test "diff_tag_count" "SELECT count(*) FROM dolt_tags;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_tagops_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_tagops.db"; rm -f "$DB"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','c1');
 INSERT INTO t VALUES(2); SELECT dolt_commit('-A','-m','c2');
@@ -343,7 +343,7 @@ run_test "tag_persist2" "SELECT tag_name FROM dolt_tags WHERE tag_name='latest';
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_branch_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_branch.db"; rm -f "$DB"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -380,7 +380,7 @@ run_test "branch_b1_has_more" "SELECT dolt_checkout('b1'); SELECT count(*) FROM 
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_multiconflict_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_multiconflict.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE orders(id INTEGER PRIMARY KEY, item TEXT);
 INSERT INTO users VALUES(1,'Alice');
@@ -424,7 +424,7 @@ SELECT dolt_conflicts_resolve('--ours','users'); SELECT dolt_conflicts_resolve('
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_conflictours_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_conflictours.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 INSERT INTO t VALUES(2,'keep');
@@ -464,7 +464,7 @@ SELECT dolt_conflicts_resolve('--ours','t'); SELECT 'OB|' || active_branch();" \
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_bulk_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_bulk.db"; rm -f "$DB"
 
 SQL="CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT);"
 for i in $(seq 1 500); do
@@ -482,7 +482,7 @@ run_test "bulk_persist_count" "SELECT count(*) FROM big;" "500" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_seqmerge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_seqmerge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -510,7 +510,7 @@ run_test "seqmerge_3_count" "SELECT count(*) FROM t;" "4" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_mergedel_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_mergedel.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -535,7 +535,7 @@ run_test "mergedel_no_2" "SELECT count(*) FROM t WHERE id=2;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_difftypes_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_difftypes.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'keep');
 INSERT INTO t VALUES(2,'modify');
@@ -566,7 +566,7 @@ run_test "difftype_data_ok" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_author_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_author.db"; rm -f "$DB"
 echo "CREATE TABLE t(x INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','by author','--author','TestUser <test@user.com>');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -582,7 +582,7 @@ run_test "author_other_email" "SELECT email FROM dolt_log LIMIT 1;" "other@test.
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_persist.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'round1');
@@ -611,7 +611,7 @@ run_test "persist_main_data" "SELECT dolt_checkout('main'); SELECT count(*) FROM
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_types_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_types.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, r REAL, t TEXT, b BLOB);
 INSERT INTO t VALUES(1, 42, 3.14159, 'hello world', X'DEADBEEF');
 INSERT INTO t VALUES(2, -100, -0.001, 'unicode: café', X'00FF00FF');
@@ -627,7 +627,7 @@ run_test "types_persist" "SELECT count(*) FROM t;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_ancestor_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_ancestor.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -649,7 +649,7 @@ run_test_match "ancestor_log" "SELECT message FROM dolt_log LIMIT 1;" "Merge" "$
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_status_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_status.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -670,7 +670,7 @@ run_test "status_post_commit" "SELECT count(*) FROM dolt_status;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_history_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_history.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -687,7 +687,7 @@ run_test "history_persist" "SELECT count(*) FROM dolt_log;" "22" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_convergent_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_convergent.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 INSERT INTO t VALUES(2,'orig');
@@ -712,7 +712,7 @@ run_test "convergent_count" "SELECT count(*) FROM t;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_tagstate_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_tagstate.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','version 1');
@@ -734,7 +734,7 @@ run_test_match "tagstate_diff" \
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_rapid_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_rapid.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-A','-m','c1');
 INSERT INTO t VALUES(2,'b'); SELECT dolt_commit('-A','-m','c2');
@@ -749,7 +749,7 @@ run_test "rapid_persist" "SELECT count(*) FROM t;" "5" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_edge_branchfrom_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_branchfrom.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -778,7 +778,7 @@ rm -f "$DB"
 echo ""
 echo "--- Virtual table errors for missing tables ---"
 
-DB=/tmp/test_edge_vtab_err_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_edge_vtab_err.db"; rm -f "$DB"
 echo "CREATE TABLE real_table(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO real_table VALUES(1,'x');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -804,7 +804,5 @@ run_test_match "history_real_works" \
 run_test_match "at_real_works" \
   "SELECT count(*) FROM dolt_at_real_table('HEAD');" \
   "^[0-9]" "$DB"
-
-rm -f "$DB"
 
 dltest_finish

@@ -14,7 +14,7 @@ echo ""
 
 
 echo "--- Test 1: PRAGMA optimize skips small unchanged table ---"
-DB=/tmp/rce_small_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_small.db"; rm -f "$DB"
 ANALYZED=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<100)
@@ -28,7 +28,7 @@ dltest_assert_equal "small_table_no_reanalysis" "$ANALYZED" "100 1"
 rm -f "$DB"
 
 echo "--- Test 2: PRAGMA optimize triggers when table grows 10x+ ---"
-DB=/tmp/rce_grow_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_grow.db"; rm -f "$DB"
 GREW=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<100)
@@ -43,7 +43,7 @@ dltest_assert_equal "large_growth_triggers_reanalysis" "$GREW" "3100 1"
 rm -f "$DB"
 
 echo "--- Test 3: Empty table reports zero rows ---"
-DB=/tmp/rce_empty_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_empty.db"; rm -f "$DB"
 EMPTY=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 ANALYZE;
@@ -52,7 +52,7 @@ dltest_assert_equal "empty_table" "$EMPTY" "0"
 rm -f "$DB"
 
 echo "--- Test 4: Single-row table estimate close to 1 ---"
-DB=/tmp/rce_single_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_single.db"; rm -f "$DB"
 SINGLE=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 INSERT INTO t VALUES(1,'one');
@@ -65,7 +65,7 @@ dltest_assert_equal "single_to_two_no_reanalysis" "$SINGLE" "1 1"
 rm -f "$DB"
 
 echo "--- Test 5: Large multi-level table tracks growth correctly ---"
-DB=/tmp/rce_large_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_large.db"; rm -f "$DB"
 LARGE=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<20000)
@@ -80,7 +80,7 @@ dltest_assert_equal "large_table_growth_below_10x_no_reanalysis" "$LARGE" "20000
 rm -f "$DB"
 
 echo "--- Test 6: After 10x growth from large baseline, reanalysis triggered ---"
-DB=/tmp/rce_10x_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_10x.db"; rm -f "$DB"
 TENX=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<1000)
@@ -95,7 +95,7 @@ dltest_assert_equal "10x_growth_triggers_reanalysis" "$TENX" "16000 1"
 rm -f "$DB"
 
 echo "--- Test 7: Join uses small table as outer loop after ANALYZE ---"
-DB=/tmp/rce_join_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_join.db"; rm -f "$DB"
 EQP=$(echo "CREATE TABLE small(id INTEGER PRIMARY KEY, x TEXT);
 CREATE TABLE big(id INTEGER PRIMARY KEY, y TEXT);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<10)
@@ -108,7 +108,7 @@ dltest_assert_equal "join_picks_small_as_outer" "$EQP" "|--SCAN small"
 rm -f "$DB"
 
 echo "--- Test 8: Same-size tables don't flap reanalysis ---"
-DB=/tmp/rce_flap_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_flap.db"; rm -f "$DB"
 FLAP=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<500)
@@ -123,7 +123,7 @@ dltest_assert_equal "small_perturbation_no_reanalysis" "$FLAP" "500 1"
 rm -f "$DB"
 
 echo "--- Test 9: Pending writes contribute to estimate ---"
-DB=/tmp/rce_pending_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_pending.db"; rm -f "$DB"
 PENDING=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<100)
@@ -140,7 +140,7 @@ dltest_assert_equal "pending_writes_trigger_reanalysis" "$PENDING" "5100 1"
 rm -f "$DB"
 
 echo "--- Test 10: Multi-level tree estimate roughly tracks row count ---"
-DB=/tmp/rce_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/rce_multi.db"; rm -f "$DB"
 MULTI=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);
 CREATE INDEX i ON t(x);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<50000)

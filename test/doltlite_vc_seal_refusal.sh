@@ -8,7 +8,7 @@ echo "=== VC commands refused at the seal leave refs and rows unchanged ==="
 echo ""
 
 ROOT=$(mktemp -d ./.doltlite-vc-seal.XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+dltest_on_exit 'rm -rf "$ROOT"'
 
 STATE="SELECT group_concat(CASE WHEN message LIKE 'Initialize data repository%' THEN 'Initialize data repository' ELSE message END, '|') FROM dolt_log;
 SELECT group_concat(name, ',') FROM (SELECT name FROM dolt_branches ORDER BY name);

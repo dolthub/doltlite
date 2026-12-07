@@ -4,8 +4,7 @@ set -o pipefail
 DLTEST_STRIP_CR=1
 . "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
+TMPROOT="$DLTEST_TMPDIR"
 
 run_db_match() {
   local n="$1" s="$2" p="$3" db="$TMPROOT/$1.db" out rc=0

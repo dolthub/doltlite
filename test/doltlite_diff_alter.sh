@@ -4,7 +4,7 @@
 echo "=== Doltlite Diff Across ALTER TABLE Tests ==="
 echo ""
 
-DB1=/tmp/test_diff_alter1_$$.db; rm -f "$DB1"
+DB1="$DLTEST_TMPDIR/test_diff_alter1.db"; rm -f "$DB1"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);
 INSERT INTO t VALUES(1,'alice'),(2,'bob'),(3,'carol');
@@ -36,7 +36,7 @@ run_test "alter_cross_commit_type" \
   "SELECT rows_modified FROM dolt_diff_stat((SELECT commit_hash FROM dolt_log LIMIT 1 OFFSET 1), (SELECT commit_hash FROM dolt_log LIMIT 1), 't');" \
   "1" "$DB1"
 
-DB2=/tmp/test_diff_alter2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_diff_alter2.db"; rm -f "$DB2"
 
 echo "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);
 INSERT INTO items VALUES(1,'hat'),(2,'coat');
@@ -65,7 +65,7 @@ run_test "diff_table_across_alter_count" \
   "SELECT count(*) FROM dolt_diff_items WHERE diff_type='modified';" \
   "1" "$DB2"
 
-DB3=/tmp/test_diff_alter3_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_diff_alter3.db"; rm -f "$DB3"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'x');
@@ -82,7 +82,7 @@ run_test "insert_after_alter_type" \
   "SELECT diff_type || '|' || coalesce(to_id, from_id) FROM dolt_diff_t WHERE to_commit='WORKING';" \
   "added|2" "$DB3"
 
-DB4=/tmp/test_diff_alter4_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_diff_alter4.db"; rm -f "$DB4"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');
@@ -99,7 +99,7 @@ run_test "delete_after_alter_type" \
   "SELECT diff_type || '|' || coalesce(to_id, from_id) FROM dolt_diff_t WHERE to_commit='WORKING';" \
   "removed|1" "$DB4"
 
-DB5=/tmp/test_diff_alter5_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_diff_alter5.db"; rm -f "$DB5"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);
 INSERT INTO t VALUES(1,'alice'),(2,'bob');
@@ -127,7 +127,7 @@ run_test_match "diff_after_merge_works" \
   "SELECT coalesce(sum(rows_added + rows_deleted + rows_modified), 0) FROM dolt_diff_stat((SELECT commit_hash FROM dolt_log LIMIT 1 OFFSET 1), (SELECT commit_hash FROM dolt_log LIMIT 1), 't');" \
   "^[0-9]+$" "$DB5"
 
-DB12=/tmp/test_diff_alter12_$$.db; rm -f "$DB12"
+DB12="$DLTEST_TMPDIR/test_diff_alter12.db"; rm -f "$DB12"
 
 # The first read caches the diff table. A later ALTER on that connection
 # must still expose the new column and the edited value.
@@ -144,7 +144,7 @@ SELECT to_id || '|' || to_v || '|' || to_extra || '|' || diff_type
   FROM dolt_diff_t WHERE to_commit='WORKING';
 " "1|a|q|modified" "$DB12"
 
-DB13=/tmp/test_diff_alter13_$$.db; rm -f "$DB13"
+DB13="$DLTEST_TMPDIR/test_diff_alter13.db"; rm -f "$DB13"
 
 run_test_lastline "diff_columns_follow_drop_column" "
 CREATE TABLE t(id INT PRIMARY KEY, v TEXT, extra TEXT);
@@ -156,7 +156,7 @@ UPDATE t SET v='b' WHERE id=1;
 SELECT group_concat(name, ',') FROM pragma_table_info('dolt_diff_t');
 " "to_id,to_v,to_commit,to_commit_date,from_id,from_v,from_commit,from_commit_date,diff_type" "$DB13"
 
-DB6=/tmp/test_diff_alter6_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_diff_alter6.db"; rm -f "$DB6"
 
 echo "CREATE TABLE t(a TEXT, b INT, PRIMARY KEY(a,b));
 INSERT INTO t VALUES('x',1),('y',2);
@@ -195,7 +195,7 @@ m|9|NULL
 x|1|z
 y|2|NULL" "$DB6"
 
-DB7=/tmp/test_diff_alter7_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_diff_alter7.db"; rm -f "$DB7"
 
 echo "CREATE TABLE t(a TEXT PRIMARY KEY) WITHOUT ROWID;
 INSERT INTO t VALUES('x'),('y');
@@ -214,7 +214,7 @@ m|7
 x|7
 y|7" "$DB7"
 
-DB8=/tmp/test_diff_alter8_$$.db; rm -f "$DB8"
+DB8="$DLTEST_TMPDIR/test_diff_alter8.db"; rm -f "$DB8"
 
 echo "CREATE TABLE rowid_t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE text_pk_t(id TEXT PRIMARY KEY, v TEXT);
@@ -275,7 +275,7 @@ run_test_error_match "added_null_cannot_commit" \
   "SELECT dolt_commit('-A','-m','content-free');" \
   "nothing to commit" "$DB8"
 
-DB9=/tmp/test_diff_alter9_$$.db; rm -f "$DB9"
+DB9="$DLTEST_TMPDIR/test_diff_alter9.db"; rm -f "$DB9"
 
 # DROP COLUMN shortens the stored record. Keeping the longer legacy bytes for a
 # "semantically unchanged" row leaves the dropped value in storage, and the next
@@ -297,7 +297,7 @@ run_test "dropcol_then_addcol_default_survives_commit" \
   "SELECT group_concat(k || '=' || coalesce(y,'NULL'), ' ') FROM t;" \
   "n1=7 n2=7" "$DB9"
 
-DB10=/tmp/test_diff_alter10_$$.db; rm -f "$DB10"
+DB10="$DLTEST_TMPDIR/test_diff_alter10.db"; rm -f "$DB10"
 
 echo "CREATE TABLE t(k TEXT PRIMARY KEY, a INT, x TEXT);
 INSERT INTO t(k,a) VALUES('n1',1);
@@ -310,7 +310,7 @@ run_test "dropcol_then_addcol_not_null_default_accepted" \
   "SELECT y FROM t;" \
   "0" "$DB10"
 
-DB11=/tmp/test_diff_alter11_$$.db; rm -f "$DB11"
+DB11="$DLTEST_TMPDIR/test_diff_alter11.db"; rm -f "$DB11"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, x TEXT);
 INSERT INTO t(id,a) VALUES(1,1);
@@ -322,7 +322,7 @@ run_test "dropcol_then_addcol_default_rowid_table" \
   "SELECT quote(y) FROM t;" \
   "'dflt'" "$DB11"
 
-DB14=/tmp/test_diff_alter14_$$.db; rm -f "$DB14"
+DB14="$DLTEST_TMPDIR/test_diff_alter14.db"; rm -f "$DB14"
 
 echo "CREATE TABLE t(id INT NOT NULL, v INT NOT NULL, PRIMARY KEY(id));
 INSERT INTO t VALUES (1, 1);
@@ -348,7 +348,7 @@ run_test_error_match "pk_widen_diff_summary_names_table" \
 # Rewriting an unchanged row after ADD COLUMN by REPLACE, or by DELETE and
 # INSERT in one transaction, must keep the stored short record the same way an
 # UPDATE does.
-DB15=/tmp/test_diff_alter15_$$.db; rm -f "$DB15"
+DB15="$DLTEST_TMPDIR/test_diff_alter15.db"; rm -f "$DB15"
 echo "CREATE TABLE rowid_t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE text_pk_t(id TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE clustered_t(a TEXT, b INT, v TEXT, PRIMARY KEY(a,b)) WITHOUT ROWID;
@@ -402,7 +402,7 @@ run_test_error_match "replace_unchanged_nothing_to_commit" \
 # Across statements the stored short record is gone. Writing the added column
 # back as NULL must still hash as the pre-write row: an absent field reads
 # as NULL, so the value is stored by leaving it out.
-DB16=/tmp/test_diff_alter16_$$.db; rm -f "$DB16"
+DB16="$DLTEST_TMPDIR/test_diff_alter16.db"; rm -f "$DB16"
 echo "CREATE TABLE rowid_t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE text_pk_t(id TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE clustered_t(a TEXT, b INT, v TEXT, PRIMARY KEY(a,b)) WITHOUT ROWID;
@@ -462,7 +462,7 @@ run_test "added_column_real_value_is_modified" \
   "7
 1" "$DB16"
 
-DB17=/tmp/test_diff_alter17_$$.db; rm -f "$DB17"
+DB17="$DLTEST_TMPDIR/test_diff_alter17.db"; rm -f "$DB17"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');
 SELECT dolt_commit('-A','-m','base');
@@ -480,7 +480,7 @@ run_test "materialized_default_survives_roundtrip" \
 
 # DEFAULT NULL is stored as a span around TK_NULL. Setting that column and
 # clearing it must hash as the short row from after the alter.
-DB18=/tmp/test_diff_alter18_$$.db; rm -f "$DB18"
+DB18="$DLTEST_TMPDIR/test_diff_alter18.db"; rm -f "$DB18"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');
 SELECT dolt_commit('-A','-m','base');
@@ -501,7 +501,7 @@ run_test "null_default_set_and_clear_hash_stable" \
 # Dropping a trailing NULL column leaving an all-PK WITHOUT ROWID table is
 # schema-only for rows whose dropped cell was NULL, while rows with a non-NULL
 # dropped value still report modified.
-DB19=/tmp/test_diff_alter19_$$.db; rm -f "$DB19"
+DB19="$DLTEST_TMPDIR/test_diff_alter19.db"; rm -f "$DB19"
 echo "CREATE TABLE t(a INT, b INT, c INT, PRIMARY KEY(a, b)) WITHOUT ROWID;
 INSERT INTO t VALUES (1, 2, NULL), (3, 4, 99);
 SELECT dolt_commit('-Am', 'init');
@@ -520,7 +520,7 @@ run_test "all_pk_drop_null_col_diff_stat_matches" \
   "SELECT rows_unmodified || '|' || rows_modified FROM dolt_diff_stat('HEAD~1','HEAD','t');" \
   "1|1" "$DB19"
 
-DB20=/tmp/test_diff_alter20_$$.db; rm -f "$DB20"
+DB20="$DLTEST_TMPDIR/test_diff_alter20.db"; rm -f "$DB20"
 echo "CREATE TABLE t(a INT, b INT, c INT, PRIMARY KEY(a, b)) WITHOUT ROWID;
 INSERT INTO t VALUES (1, 2, NULL);
 SELECT dolt_commit('-Am', 'init');
@@ -538,7 +538,7 @@ run_test "all_pk_drop_only_null_col_diff_history_no_modified" \
 # Adding a nullable column to an all-PK WITHOUT ROWID table is schema-only for
 # rows left NULL (even when rewritten with NULL) and reports modified only for
 # rows given a non-NULL value.
-DB21=/tmp/test_diff_alter21_$$.db; rm -f "$DB21"
+DB21="$DLTEST_TMPDIR/test_diff_alter21.db"; rm -f "$DB21"
 echo "CREATE TABLE t(a INT, b INT, PRIMARY KEY(a, b)) WITHOUT ROWID;
 INSERT INTO t VALUES (1, 2), (3, 4);
 SELECT dolt_commit('-Am', 'init');
@@ -563,7 +563,7 @@ run_test "all_pk_add_null_col_genuine_change" \
 
 # Issue #6248: case-only column rename alongside a row rewrite must not be
 # treated as a new column by changeIsSchemaOnly or dsBuildColMap.
-DB22=/tmp/test_diff_alter22_$$.db; rm -f "$DB22"
+DB22="$DLTEST_TMPDIR/test_diff_alter22.db"; rm -f "$DB22"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
 INSERT INTO t VALUES (1, 10, NULL);
 SELECT dolt_commit('-Am', 'c1');
@@ -585,7 +585,7 @@ run_test "case_only_col_rename_drop_null_summary_no_data_change" \
 
 # Part of #6269: filtered dolt_diff_summary must agree with unfiltered on
 # case-only table renames.
-DB23=/tmp/test_diff_alter23_$$.db; rm -f "$DB23"
+DB23="$DLTEST_TMPDIR/test_diff_alter23.db"; rm -f "$DB23"
 echo "CREATE TABLE foo(id INT PRIMARY KEY, v TEXT);
 INSERT INTO foo VALUES (1, 'a');
 SELECT dolt_commit('-Am', 'c1');
@@ -600,7 +600,5 @@ run_test "case_only_table_rename_summary_unfiltered" \
 run_test "case_only_table_rename_summary_filtered" \
   "SELECT from_table_name || '|' || to_table_name || '|' || diff_type || '|' || data_change || '|' || schema_change FROM dolt_diff_summary('HEAD~1','HEAD','Foo');" \
   "foo|Foo|renamed|0|1" "$DB23"
-
-rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DB12" "$DB13" "$DB14" "$DB15" "$DB16" "$DB17" "$DB18" "$DB19" "$DB20" "$DB21" "$DB22" "$DB23"
 
 dltest_finish

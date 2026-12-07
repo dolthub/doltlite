@@ -7,8 +7,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== Integral REAL values keep one encoding ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_real_enc_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 
 # Same rows, index created before vs after the insert; the table hashes match.
 same_hash() {  # same_hash <name> <pk type>

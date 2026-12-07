@@ -10,7 +10,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Tier 2 comparison fixes (E2/E3/E4/E6/E7) ==="
 echo ""
 
-DB=/tmp/test_cmp_e4_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cmp_e4.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
 INSERT INTO t VALUES(1, 0);
 SELECT dolt_commit('-A','-m','c1');
@@ -25,7 +25,7 @@ run_test "e4_value_intact" \
   "SELECT v FROM t WHERE id=1;" "0" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_cmp_e6_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cmp_e6.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -38,7 +38,7 @@ run_test "e6_reverse_with_filter" \
   "c,b,a" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_cmp_e2_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cmp_e2.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
 INSERT INTO t VALUES(1, 5);
 SELECT dolt_commit('-A','-m','base');
@@ -59,7 +59,7 @@ run_test "e2_no_conflict_rows" \
   "SELECT count(*) FROM dolt_status WHERE status LIKE '%conflict%';" "0" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_cmp_e7_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cmp_e7.db"; db_rm "$DB"
 {
   echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
   printf "INSERT INTO t VALUES "
@@ -79,7 +79,7 @@ run_test "e7_no_phantom_rows" \
   "SELECT rows_added FROM dolt_diff_stat('HEAD^','HEAD','t');" "0" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_cmp_e3_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cmp_e3.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');
 SELECT dolt_commit('-A','-m','c1');
@@ -94,6 +94,5 @@ run_test "e3_added_rows" \
   "SELECT rows_added FROM dolt_diff_stat('HEAD^','HEAD','t');" "1" "$DB"
 run_test "e3_deleted_rows" \
   "SELECT rows_deleted FROM dolt_diff_stat('HEAD^','HEAD','t');" "1" "$DB"
-db_rm "$DB"
 
 dltest_finish

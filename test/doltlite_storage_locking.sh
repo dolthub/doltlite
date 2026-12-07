@@ -12,7 +12,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Storage locking + WAL replay verify (S6 + S10) ==="
 echo ""
 
-DB=/tmp/test_lock_nested_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_lock_nested.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -20,7 +20,7 @@ run_test "s10_commit_with_nested_lock" \
   "SELECT count(*) FROM t;" "3" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_lock_seq_gc_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_lock_seq_gc.db"; db_rm "$DB"
 {
   echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
   for i in $(seq 1 10); do
@@ -36,7 +36,7 @@ run_test "s10_data_after_three_gcs" "SELECT count(*) FROM t;" "10" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_s6_wal_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_s6_wal.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 dltest_expect_integrity "$DB" 'skip:deliberately flipped byte in stored chunk'
@@ -64,7 +64,7 @@ else
 fi
 db_rm "$DB"
 
-DB=/tmp/test_s6_healthy_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_s6_healthy.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -74,7 +74,7 @@ run_test "s6_healthy_reopen_value" "SELECT v FROM t WHERE id=2;" "b" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_torn_creation_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_torn_creation.db"; db_rm "$DB"
 $DOLTLITE "$DB" "SELECT 1;" > /dev/null 2>&1
 FULL=$(wc -c < "$DB" | tr -d ' ')
 # The closed file ends with a clean-close root (193 bytes) written after the
@@ -102,7 +102,7 @@ db_rm "$DB"; rm -f "$(dirname "$DB")/.$(basename "$DB")-lock"
 byte_size() { wc -c < "$1" | tr -d ' '; }
 lock_rm() { rm -f "$1" "$(dirname "$1")/.$(basename "$1")-lock" "${1}-wal"; }
 
-DB=/tmp/test_open_empty_$$.db
+DB="$DLTEST_TMPDIR/test_open_empty.db"
 FRESH="$DB.fresh"
 $DOLTLITE "$FRESH" "SELECT 1;" > /dev/null 2>&1
 FULL=$(byte_size "$FRESH")

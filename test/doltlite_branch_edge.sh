@@ -10,7 +10,7 @@ echo ""
 
 echo "--- Category 1: Branch lifecycle edge cases ---"
 
-DB=/tmp/test_bedge_lifecycle_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_lifecycle.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -30,27 +30,27 @@ run_test "lifecycle_recreate_count" "SELECT count(*) FROM t;" "1" "$DB"
 run_test "lifecycle_recreate_no_old_data" "SELECT count(*) FROM t WHERE id=2;" "0" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_delnone_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_delnone.db"; db_rm "$DB"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test_error_match "delete_nonexistent_branch" "SELECT dolt_branch('-d','nope');" "not found" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_dup_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_dup.db"; db_rm "$DB"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 echo "SELECT dolt_branch('feature');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test_error_match "create_duplicate_branch" "SELECT dolt_branch('feature');" "already exists" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_delcur_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_delcur.db"; db_rm "$DB"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 echo "SELECT dolt_branch('feat'); SELECT dolt_checkout('feat');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test_error_match "delete_current_branch" "SELECT dolt_branch('-d','feat');" "cannot delete" "$DB/feat"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_tag_branch_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_tag_branch.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','c1');
@@ -65,7 +65,7 @@ echo ""
 
 echo "--- Category 2: Cross-session persistence ---"
 
-DB=/tmp/test_bedge_xsess1_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_xsess1.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'hello');
 INSERT INTO t VALUES(2,'world');
@@ -75,7 +75,7 @@ run_test "xsess_data_visible" "SELECT count(*) FROM t;" "2" "$DB"
 run_test "xsess_data_val" "SELECT v FROM t WHERE id=1;" "hello" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_xsess2_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_xsess2.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -90,7 +90,7 @@ run_test "xsess_branch_count" "SELECT count(*) FROM t;" "2" "$DB/dev"
 run_test "xsess_branch_val" "SELECT v FROM t WHERE id=2;" "dev_data" "$DB/dev"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_xsess3_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_xsess3.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -105,7 +105,7 @@ run_test "xsess_merge_count" "SELECT count(*) FROM t;" "2" "$DB"
 run_test "xsess_merge_val" "SELECT v FROM t WHERE id=2;" "feat_row" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_xsess4_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_xsess4.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'keep');
 SELECT dolt_commit('-A','-m','c1');
@@ -124,7 +124,7 @@ echo ""
 
 echo "--- Category 3: Multi-branch diff/history ---"
 
-DB=/tmp/test_bedge_mbdiff_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_mbdiff.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -147,7 +147,7 @@ run_test_match "diff_cross_branch" \
 
 db_rm "$DB"
 
-DB=/tmp/test_bedge_ffhist_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_ffhist.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -167,7 +167,7 @@ run_test_match "ff_history_count" \
 run_test "ff_log_no_merge" "SELECT message FROM dolt_log LIMIT 1;" "feat commit 2" "$DB"
 run_test "ff_log_count" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
-DB2=/tmp/test_bedge_at_branch_$$.db; db_rm "$DB2"
+DB2="$DLTEST_TMPDIR/test_bedge_at_branch.db"; db_rm "$DB2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'shared');
 SELECT dolt_commit('-A','-m','init');
@@ -192,7 +192,7 @@ echo ""
 
 echo "--- Category 4: Reset edge cases ---"
 
-DB=/tmp/test_bedge_reset1_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_reset1.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'committed');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -207,7 +207,7 @@ run_test "reset_hard_discard" "SELECT count(*) FROM t;" "1" "$DB"
 run_test "reset_hard_clean" "SELECT count(*) FROM dolt_status;" "0" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_reset2_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_reset2.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -228,7 +228,7 @@ run_test "reset_hash_val" "SELECT v FROM t WHERE id=1;" "v1" "$DB"
 run_test "reset_hash_log" "SELECT count(*) FROM dolt_log;" "2" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_reset3_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_reset3.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -245,7 +245,7 @@ run_test "reset_unstaged" \
 run_test "reset_data_kept" "SELECT count(*) FROM t;" "2" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_reset4_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_reset4.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -265,7 +265,7 @@ echo ""
 
 echo "--- Category 5: Schema changes across branches ---"
 
-DB=/tmp/test_bedge_schema1_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_schema1.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -287,7 +287,7 @@ run_test "schema_feat_has_extra" \
 run_test "schema_feat_extra_val" "SELECT extra FROM t WHERE id=1;" "new" "$DB/feat"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_schema2_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_schema2.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -308,7 +308,7 @@ run_test "schema_merge_post_table" "SELECT count(*) FROM new_table;" "1" "$DB"
 run_test "schema_merge_post_val" "SELECT w FROM new_table WHERE id=1;" "from_feat" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_schema3_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_schema3.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE drop_me(id INTEGER PRIMARY KEY, w TEXT);
 INSERT INTO t VALUES(1,'keep');
@@ -334,7 +334,7 @@ echo ""
 
 echo "--- Category 6: Merge edge cases ---"
 
-DB=/tmp/test_bedge_merge1_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_merge1.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -343,7 +343,7 @@ SELECT dolt_branch('feat');" | $DOLTLITE "$DB" > /dev/null 2>&1
 run_test "merge_up_to_date" "SELECT dolt_merge('feat');" "Already up to date" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_merge2_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_merge2.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -363,7 +363,7 @@ run_test "merge_after_cp_count" "SELECT count(*) FROM t;" "2" "$DB"
 run_test "merge_after_cp_val" "SELECT v FROM t WHERE id=2;" "cherry" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_merge3_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_merge3.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -380,7 +380,7 @@ run_test "ff_merge_no_merge_commit" "SELECT message FROM dolt_log LIMIT 1;" "fea
 run_test "ff_merge_log_count" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_merge4_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_merge4.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -404,7 +404,7 @@ echo ""
 
 echo "--- Category 7: GC edge cases ---"
 
-DB=/tmp/test_bedge_gc1_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_gc1.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -415,7 +415,7 @@ run_test_match "gc_noop" "SELECT dolt_gc();" "0 chunks removed" "$DB"
 run_test "gc_noop_data" "SELECT count(*) FROM t;" "1" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_gc2_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_gc2.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v0');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -434,7 +434,7 @@ run_test_match "gc_many_history" \
   "^16$" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_bedge_gc3_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_gc3.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','empty');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -446,7 +446,7 @@ db_rm "$DB"
 echo ""
 echo "--- Category 7: Force-update of currently-checked-out branch ---"
 
-DB=/tmp/test_bedge_force_curr_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_force_curr.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'c1');
 SELECT dolt_commit('-A','-m','c1');
@@ -479,7 +479,7 @@ run_test "force_other_branch_allowed" \
 
 db_rm "$DB"
 
-DB=/tmp/test_bedge_force_nonexist_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_bedge_force_nonexist.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -498,7 +498,5 @@ run_test_error_match "reserved_staged_branch_rejected" \
 run_test_error_match "hash_branch_rejected" \
   "SELECT dolt_branch('0123456789012345678901234567890123456789');" \
   "invalid branch name" "$DB"
-
-db_rm "$DB"
 
 dltest_finish

@@ -3,7 +3,7 @@
 
 echo "=== Doltlite engine counter Tests ==="
 
-DB=/tmp/test_engine_stats_$$.db
+DB="$DLTEST_TMPDIR/test_engine_stats.db"
 rm -f "$DB"
 
 run_test "counters_move" \
@@ -52,5 +52,4 @@ SELECT v FROM t WHERE id=4;
 .stats" \
   "Page cache misses: +[1-9]" "$DB"
 
-rm -f "$DB"
 dltest_finish

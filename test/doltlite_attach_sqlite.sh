@@ -18,9 +18,9 @@ if ! require_stock_sqlite3 "$SQLITE3"; then
   exit 1
 fi
 
-SQLDB1=/tmp/test_attach1_$$.db
-SQLDB2=/tmp/test_attach2_$$.db
-DLDB=/tmp/test_attach_dl_$$.db
+SQLDB1="$DLTEST_TMPDIR/test_attach1.db"
+SQLDB2="$DLTEST_TMPDIR/test_attach2.db"
+DLDB="$DLTEST_TMPDIR/test_attach_dl.db"
 rm -f "$SQLDB1" "$SQLDB2" "$DLDB"
 
 $SQLITE3 "$SQLDB1" "
@@ -118,7 +118,7 @@ SELECT count(*) FROM ops.events;" \
 99
 3" "$DLDB"
 
-SQLDB_W=/tmp/test_attach_write_$$.db
+SQLDB_W="$DLTEST_TMPDIR/test_attach_write.db"
 $SQLITE3 "$SQLDB_W" "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
 
 run_test "attach_write" \
@@ -137,7 +137,7 @@ else
   ERRORS="$ERRORS\nFAIL: attach_write_persisted\n  expected: 2\n  got:      $WRITE_CHECK"
 fi
 
-SQLDB_IC=/tmp/test_attach_ic_$$.db
+SQLDB_IC="$DLTEST_TMPDIR/test_attach_ic.db"
 $SQLITE3 "$SQLDB_IC" "
 CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, val REAL);
 CREATE INDEX idx_name ON items(name);
@@ -150,7 +150,7 @@ run_test "attach_integrity_check" \
 PRAGMA side.integrity_check;" \
   "ok" ":memory:"
 
-DLDB_IC=/tmp/test_attach_dl_ic_$$.db
+DLDB_IC="$DLTEST_TMPDIR/test_attach_dl_ic.db"
 rm -f "$DLDB_IC"
 run_test "doltlite_main_attach_integrity" \
   "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(1);
@@ -160,7 +160,7 @@ PRAGMA side.integrity_check;" \
   "1
 ok" "$DLDB_IC"
 
-SQLDB_CR=/tmp/test_attach_countrange_$$.db
+SQLDB_CR="$DLTEST_TMPDIR/test_attach_countrange.db"
 $SQLITE3 "$SQLDB_CR" "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3),(5),(8),(10);"
 run_test "attach_count_between_last" \
   "ATTACH DATABASE '$SQLDB_CR' AS s;
@@ -171,7 +171,7 @@ run_test "attach_count_between_gap" \
 SELECT count(*) FROM s.t WHERE id BETWEEN 6 AND 7;" \
   "0" ":memory:"
 
-DLDB_CR=/tmp/test_attach_dl_countrange_$$.db
+DLDB_CR="$DLTEST_TMPDIR/test_attach_dl_countrange.db"
 rm -f "$DLDB_CR"
 run_test "doltlite_main_attach_count_between_last" \
   "CREATE TABLE m(x INTEGER); INSERT INTO m VALUES(1);
@@ -180,7 +180,5 @@ ATTACH DATABASE '$SQLDB_CR' AS s;
 SELECT count(*) FROM s.t WHERE id BETWEEN 8 AND 10;" \
   "1
 2" "$DLDB_CR"
-
-rm -f "$SQLDB1" "$SQLDB2" "$DLDB" "$SQLDB_W" "$SQLDB_IC" "$DLDB_IC" "$SQLDB_CR" "$DLDB_CR"
 
 dltest_finish

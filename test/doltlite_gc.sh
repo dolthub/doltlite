@@ -7,7 +7,7 @@ db_rm() { rm -f "$1" "${1}-wal" "${1}-lock"; }
 echo "=== Doltlite Garbage Collection Tests ==="
 echo ""
 
-DB=/tmp/test_gc_clean_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_clean.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -24,7 +24,7 @@ else FAIL=$((FAIL+1)); ERRORS="$ERRORS\nFAIL: gc_single_file\n  expected: 1 file
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_multi_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_multi.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -50,7 +50,7 @@ run_test "gc_multi_reopen_log" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_102_byte_commit_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_102_byte_commit.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init','--author','beads <beads@local>');
@@ -63,7 +63,7 @@ run_test "gc_102_byte_commit_log" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_branch_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_branch.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -93,7 +93,7 @@ run_test "gc_branch_no_feat" "SELECT count(*) FROM t WHERE id=100;" "0" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_preserve_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_preserve.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'main_data');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -123,7 +123,7 @@ run_test "gc_preserve_reopen_tags" "SELECT count(*) FROM dolt_tags;" "1" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_updates_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_updates.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v0');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -152,8 +152,8 @@ db_rm "$DB"
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) ;;
   *)
-    REMOTE=/tmp/test_gc_tracking_remote_$$.db
-    LOCAL=/tmp/test_gc_tracking_local_$$.db
+    REMOTE="$DLTEST_TMPDIR/test_gc_tracking_remote.db"
+    LOCAL="$DLTEST_TMPDIR/test_gc_tracking_local.db"
     db_rm "$REMOTE"; db_rm "$LOCAL"
     echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
@@ -176,7 +176,7 @@ esac
 run_test_match "gc_memory" \
   "SELECT dolt_gc();" "in-memory" ":memory:"
 
-DB=/tmp/test_gc_diff_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_diff.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -195,7 +195,7 @@ run_test "gc_diff_working" "SELECT count(*) FROM dolt_diff_t WHERE to_commit='WO
 echo "SELECT dolt_reset('--hard');" | $DOLTLITE "$DB" > /dev/null 2>&1
 db_rm "$DB"
 
-DB=/tmp/test_gc_merge_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_merge.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -219,7 +219,7 @@ run_test "gc_merge_reopen" "SELECT count(*) FROM t;" "3" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_cprv_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_cprv.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -242,7 +242,7 @@ run_test "gc_cprv_reopen" "SELECT count(*) FROM t;" "1" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_tables_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_tables.db"; db_rm "$DB"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE c(id INTEGER PRIMARY KEY, v TEXT);
@@ -267,7 +267,7 @@ run_test "gc_tables_reopen_b" "SELECT count(*) FROM b;" "2" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_schema_rootpages_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_schema_rootpages.db"; db_rm "$DB"
 echo "PRAGMA foreign_keys=ON;
 CREATE TABLE a(
   id TEXT PRIMARY KEY,
@@ -296,7 +296,7 @@ run_test_match "gc_schema_rootpage_second_gc" \
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_idem_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_idem.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -309,7 +309,7 @@ run_test "gc_idem_data" "SELECT count(*) FROM t;" "2" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_taghist_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_taghist.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','release v1');
@@ -332,7 +332,7 @@ run_test_match "gc_taghist_diff" \
 db_rm "$DB"
 
 # Mark failure must name the chunk (hash, source, rc). Flip the first WAL tag to make later chunks unreachable.
-DB=/tmp/test_gc_mark_diag_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_mark_diag.db"; db_rm "$DB"
 dltest_expect_integrity "$DB" 'skip:deliberately damaged WAL tag'
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -350,7 +350,7 @@ db_rm "$DB"
 # unlink an open inode; Windows cannot reliably replace a file another
 # handle still holds. Either way the committed rows stay readable, and
 # after the peer closes, GC can replace.
-DB=/tmp/test_gc_rename_open_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_rename_open.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -363,8 +363,8 @@ SELECT dolt_commit('-A','-m','feat');
 SELECT dolt_checkout('main');
 SELECT dolt_branch('-d','feat');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
-READER_OUT=/tmp/test_gc_rename_open_reader_$$.out
-GC_OUT=/tmp/test_gc_rename_open_gc_$$.out
+READER_OUT="$DLTEST_TMPDIR/test_gc_rename_open_reader.out"
+GC_OUT="$DLTEST_TMPDIR/test_gc_rename_open_gc.out"
 (
   echo "BEGIN;"
   echo "SELECT count(*) FROM t;"
@@ -409,7 +409,7 @@ db_rm "$DB"
 # (a use-after-free under ASAN otherwise).
 # MSYS translates argv paths, but not the VACUUM INTO path inside SQL.
 VACUUM_TMP=$(mktemp -d ./.doltlite-gc-vacuum.XXXXXX) || exit 1
-trap 'rm -rf "$VACUUM_TMP"' EXIT
+dltest_on_exit 'rm -rf "$VACUUM_TMP"'
 DB="$VACUUM_TMP/source.db"; COPY="$VACUUM_TMP/copy.db"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');
@@ -486,7 +486,7 @@ SQL
 done
 db_rm "$DB"
 
-DB=/tmp/test_gc_layout_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_layout.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<20000)
 INSERT INTO t SELECT x, randomblob(200) FROM c;
@@ -513,6 +513,5 @@ case "$preReads$postReads" in
          "  scan fetched $postReads chunks one by one after gc, $preReads before"
      fi ;;
 esac
-db_rm "$DB"
 
 dltest_finish

@@ -13,7 +13,7 @@ echo ""
 # An 18-byte neighbour sharing the first 9 bytes used to clear eqSeen.
 # lo=-9007199254740995 eq=-9007199254740994 (9-byte) ext=-9007199254740993 (18-byte prefix of eq)
 
-DB=/tmp/test_seek_prefix_contract_$$.db
+DB="$DLTEST_TMPDIR/test_seek_prefix_contract.db"
 db_rm "$DB"
 
 PROBE="

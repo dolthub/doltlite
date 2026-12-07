@@ -5,8 +5,8 @@ DLTEST_STRIP_CR=1
 . "$(dirname "$0")/lib/doltlite_test_common.sh"
 echo "=== Doltlite credential tests ==="
 echo ""
-export DOLTLITE_CREDS_DIR=/tmp/test_creds_dir_$$; rm -rf "$DOLTLITE_CREDS_DIR"
-DB=/tmp/test_creds_$$.db; rm -f "$DB" "$DB-lock"
+export DOLTLITE_CREDS_DIR="$DLTEST_TMPDIR/test_creds_dir"; rm -rf "$DOLTLITE_CREDS_DIR"
+DB="$DLTEST_TMPDIR/test_creds.db"; rm -f "$DB" "$DB-lock"
 
 run_test_match "creds_none_yet" "SELECT dolt_creds();" "no credentials; run SELECT dolt_creds_new" "$DB"
 run_test_match "creds_new" "SELECT dolt_creds_new();" "Created credential [a-z0-9]+" "$DB"
@@ -60,7 +60,7 @@ run_test_error_match "creds_use_missing" "SELECT dolt_creds_use('missing');" "no
 run_test_error_match "creds_use_null" "SELECT dolt_creds_use(NULL);" "usage:" "$DB"
 run_test_error_match "creds_new_args" "SELECT dolt_creds_new('extra');" "takes no arguments" "$DB"
 run_test_error_match "creds_import_public_only" "SELECT dolt_creds_import('$DOLTLITE_CREDS_DIR/authorized/$KID.jwk');" "valid private JWK" "$DB"
-SRC=$(mktemp)
+SRC=$(mktemp "$DLTEST_TMPDIR/src.XXXXXX")
 cp "$DOLTLITE_CREDS_DIR/$KID.jwk" "$SRC"
 run_test "creds_reimport_private" "SELECT dolt_creds_import('$SRC');" "0" "$DB"
 cp "$DOLTLITE_CREDS_DIR/$KID.jwk" "$SRC.kept"
@@ -146,5 +146,4 @@ run_test_match "creds_rm" "SELECT dolt_creds('rm', '$KID');" "Removed credential
 run_test_error_match "creds_rm_unknown" "SELECT dolt_creds('rm', '$KID');" "no such credential" "$DB"
 
 run_test "creds_no_active_after_removal" "SELECT count(*) FROM dolt_creds_ls() WHERE active=true;" "0" "$DB"
-rm -rf "$DOLTLITE_CREDS_DIR" "$DB" "$DB-lock"
 dltest_finish

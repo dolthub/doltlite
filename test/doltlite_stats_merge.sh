@@ -3,8 +3,7 @@
 set -u
 . "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
+TMPROOT="$DLTEST_TMPDIR"
 
 DB="$TMPROOT/both.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1

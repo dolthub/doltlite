@@ -10,7 +10,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Schema-cookie prepared-statement invalidation ==="
 echo ""
 
-DB=/tmp/test_cookie_alter_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cookie_alter.db"; db_rm "$DB"
 run_test "alter_add_column" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -19,7 +19,7 @@ SELECT id||':'||v||':'||w FROM t;" \
   "1:a:d" "$DB"
 db_rm "$DB"
 
-DB=/tmp/test_cookie_drop_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cookie_drop.db"; db_rm "$DB"
 out=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 DROP TABLE t;
@@ -32,7 +32,7 @@ else
 fi
 db_rm "$DB"
 
-DB=/tmp/test_cookie_determ_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cookie_determ.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 c1=$($DOLTLITE "$DB" "PRAGMA schema_version;" 2>/dev/null)
@@ -45,8 +45,8 @@ else
 fi
 db_rm "$DB"
 
-DB1=/tmp/test_cookie_diff1_$$.db; db_rm "$DB1"
-DB2=/tmp/test_cookie_diff2_$$.db; db_rm "$DB2"
+DB1="$DLTEST_TMPDIR/test_cookie_diff1.db"; db_rm "$DB1"
+DB2="$DLTEST_TMPDIR/test_cookie_diff2.db"; db_rm "$DB2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);"           | $DOLTLITE "$DB1" > /dev/null 2>&1
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"   | $DOLTLITE "$DB2" > /dev/null 2>&1
 
@@ -60,7 +60,7 @@ else
 fi
 db_rm "$DB1"; db_rm "$DB2"
 
-DB=/tmp/test_cookie_bump_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_cookie_bump.db"; db_rm "$DB"
 out=$(echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 SELECT 'A:' || (SELECT schema_version FROM pragma_schema_version);
 ALTER TABLE t ADD COLUMN v TEXT;

@@ -12,7 +12,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== PRAGMA wal_checkpoint (doltlite-format) ==="
 echo ""
 
-DB=/tmp/test_wc_dl_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_wc_dl.db"; db_rm "$DB"
 dltest_query "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY);" > /dev/null 2>&1
 
 dltest_assert_equal "wc_dl_default" \
@@ -32,8 +32,8 @@ echo ""
 echo "--- checkpoint compacts the named database only ---"
 
 # Checkpoint is GC; the named store must shrink, the other must not.
-MAIN=/tmp/test_wc_main_$$.db; db_rm "$MAIN"
-AUX=/tmp/test_wc_aux_$$.db;  db_rm "$AUX"
+MAIN="$DLTEST_TMPDIR/test_wc_main.db"; db_rm "$MAIN"
+AUX="$DLTEST_TMPDIR/test_wc_aux.db";  db_rm "$AUX"
 for D in "$MAIN" "$AUX"; do
   dltest_query "$D" "CREATE TABLE big(a INTEGER PRIMARY KEY, b TEXT);
 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<4000)
@@ -58,7 +58,7 @@ dltest_assert_equal "wc_aux_rows_intact" \
 db_rm "$MAIN"; db_rm "$AUX"
 
 # Named-main form still compacts main.
-DB=/tmp/test_wc_selfmain_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_wc_selfmain.db"; db_rm "$DB"
 dltest_query "$DB" "CREATE TABLE big(a INTEGER PRIMARY KEY, b TEXT);
 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<4000)
   INSERT INTO big SELECT i, 'padding-data-'||i FROM c;
@@ -83,7 +83,7 @@ if [ -x "$SQLITE3" ]; then
   echo ""
   echo "--- stock-SQLite file via orig route ---"
 
-  DB=/tmp/test_wc_stock_$$.db; db_rm "$DB"
+  DB="$DLTEST_TMPDIR/test_wc_stock.db"; db_rm "$DB"
   $SQLITE3 "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY);" > /dev/null 2>&1
 
   out=$(dltest_query "$DB" "PRAGMA wal_checkpoint(FULL);" 2>&1)

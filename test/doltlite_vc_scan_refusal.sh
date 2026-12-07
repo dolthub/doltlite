@@ -8,7 +8,7 @@ echo "=== VC commands called from a table scan ==="
 echo ""
 
 ROOT=$(mktemp -d ./.doltlite-vc-scan.XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+dltest_on_exit 'rm -rf "$ROOT"'
 
 STATE="SELECT group_concat(CASE WHEN message LIKE 'Initialize data repository%' THEN 'Initialize data repository' ELSE message END, '|') FROM dolt_log;
 SELECT active_branch() || ':' || (SELECT count(*) FROM t) || ':' || (SELECT count(*) FROM dolt_status);"

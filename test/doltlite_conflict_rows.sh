@@ -70,7 +70,7 @@ UPDATE t SET v='main_b' WHERE a=2 AND b=2;
 SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB" > /dev/null 2>&1
 }
 
-DB=/tmp/test_cfrow_view_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_view.db"
 setup_row_conflict_repo "$DB"
 run_test_error_output_match "view_count" "BEGIN; SELECT dolt_merge('hf');
 SELECT 'VC|' || count(*) FROM dolt_conflicts_t; ROLLBACK;" "^VC\\|1$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
@@ -86,7 +86,7 @@ run_test_error_output_match "view_their_val" "BEGIN; SELECT dolt_merge('hf');
 SELECT 'VTT|' || typeof(their_v) FROM dolt_conflicts_t; ROLLBACK;" "^VTT\\|text$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_del_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_del.db"
 setup_row_conflict_repo "$DB"
 run_test_error_output_match "del_summary_cleared" "BEGIN; SELECT dolt_merge('hf');
 DELETE FROM dolt_conflicts_t WHERE base_id=1; SELECT 'DC|' || count(*) FROM dolt_conflicts; ROLLBACK;" "^DC\\|0$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
@@ -98,7 +98,7 @@ run_test_error_output_match "del_clean" "BEGIN; SELECT dolt_merge('hf');
 DELETE FROM dolt_conflicts_t WHERE base_id=1; SELECT 'DS|' || count(*) FROM dolt_status; ROLLBACK;" "^DS\\|0$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_ours_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_ours.db"
 setup_row_conflict_repo "$DB"
 run_test_error_output_match "ours_cleared" "BEGIN; SELECT dolt_merge('hf');
 SELECT dolt_conflicts_resolve('--ours','t'); SELECT 'OC|' || count(*) FROM dolt_conflicts; ROLLBACK;" "^OC\\|0$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
@@ -106,7 +106,7 @@ run_test_error_output_match "ours_val" "BEGIN; SELECT dolt_merge('hf');
 SELECT dolt_conflicts_resolve('--ours','t'); SELECT 'OV|' || v FROM t WHERE id=1; ROLLBACK;" "^OV\\|main_val$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_noconf_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cfrow_noconf.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -114,14 +114,14 @@ run_test "noconf_table" "SELECT count(*) FROM dolt_conflicts_t;" "0" "$DB"
 run_test "noconf_summary" "SELECT count(*) FROM dolt_conflicts;" "0" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_persist_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_persist.db"
 setup_row_conflict_repo "$DB"
 echo "SELECT dolt_merge('hf');" | $DOLTLITE "$DB" > /dev/null 2>&1
 run_test "persist_summary" "SELECT count(*) FROM dolt_conflicts;" "0" "$DB"
 run_test "persist_rows" "SELECT count(*) FROM dolt_conflicts_t;" "0" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_noop_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_noop.db"
 setup_row_conflict_repo "$DB"
 run_test_error_output_match "noop_still_there" "BEGIN; SELECT dolt_merge('hf');
 DELETE FROM dolt_conflicts_t WHERE base_id=999; SELECT 'NC|' || count(*) FROM dolt_conflicts_t; ROLLBACK;" "^NC\\|1$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
@@ -129,7 +129,7 @@ run_test_error_output_match "noop_rowid" "BEGIN; SELECT dolt_merge('hf');
 DELETE FROM dolt_conflicts_t WHERE base_id=999; SELECT 'NR|' || base_id FROM dolt_conflicts_t; ROLLBACK;" "^NR\\|1$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_delete_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_delete.db"
 setup_delete_conflict_repo "$DB"
 run_test_error_output_match "theirs_delete_clears" "BEGIN; SELECT dolt_merge('hf');
 SELECT dolt_conflicts_resolve('--theirs','t'); SELECT 'TC|' || count(*) FROM dolt_conflicts; ROLLBACK;" "^TC\\|0$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
@@ -139,7 +139,7 @@ run_test_error_output_match "theirs_delete_trigger_skipped" "BEGIN; SELECT dolt_
 CREATE TRIGGER audit_delete BEFORE DELETE ON t BEGIN INSERT INTO trig_log VALUES('fired'); END; SELECT dolt_conflicts_resolve('--theirs','t'); SELECT 'TT|' || count(*) FROM trig_log; ROLLBACK;" "^TT\\|0$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_textpk_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_textpk.db"
 setup_text_pk_conflict_repo "$DB"
 run_test_error_output_match "textpk_conflict_count" "BEGIN; SELECT dolt_merge('hf');
 SELECT 'TC|' || count(*) FROM dolt_conflicts_t; ROLLBACK;" "^TC\\|2$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
@@ -151,7 +151,7 @@ run_test_error_output_match "textpk_full_delete_clears" "BEGIN; SELECT dolt_merg
 DELETE FROM dolt_conflicts_t; SELECT 'TF|' || count(*) FROM dolt_conflicts; ROLLBACK;" "^TF\\|0$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_compositepk_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_compositepk.db"
 setup_composite_pk_conflict_repo "$DB"
 run_test_error_output_match "compositepk_conflict_count" "BEGIN; SELECT dolt_merge('hf');
 SELECT 'CC|' || count(*) FROM dolt_conflicts_t; ROLLBACK;" "^CC\\|2$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
@@ -163,7 +163,7 @@ run_test_error_output_match "compositepk_full_delete_clears" "BEGIN; SELECT dolt
 DELETE FROM dolt_conflicts_t; SELECT 'CF|' || count(*) FROM dolt_conflicts; ROLLBACK;" "^CF\\|0$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_decl_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_decl.db"
 rm -f "$DB"
 echo "CREATE TABLE t(k TEXT COLLATE NOCASE PRIMARY KEY, r REAL);
 INSERT INTO t VALUES('a',1);
@@ -178,7 +178,7 @@ run_test_error_output_match "decl_nocase_key" "BEGIN; SELECT dolt_merge('b');
 SELECT 'CN|' || count(*) FROM dolt_conflicts_t WHERE our_k='A'; ROLLBACK;" "^CN\\|1$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)'
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_bulk_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_bulk.db"
 rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v);
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000) INSERT INTO t SELECT i,0 FROM n;
@@ -201,7 +201,7 @@ SELECT 'BA|' || (SELECT count(*) FROM dolt_conflicts) || '|' || count(*) || '|' 
 dltest_assert_equal "bulk_delete_file_stays_small" "$(( $(wc -c < "$DB") < 10000000 ))" "1"
 rm -f "$DB"
 
-DB=/tmp/test_cfrow_cv_wor_pk_$$.db
+DB="$DLTEST_TMPDIR/test_cfrow_cv_wor_pk.db"
 rm -f "$DB"
 echo "CREATE TABLE p(k INT PRIMARY KEY);
 CREATE TABLE c(k INT PRIMARY KEY, FOREIGN KEY(k) REFERENCES p(k)) WITHOUT ROWID;
@@ -220,6 +220,5 @@ DELETE FROM dolt_constraint_violations_c WHERE k = 1;
 SELECT count(*) FROM dolt_constraint_violations_c;
 COMMIT;" "1
 0" "$DB"
-rm -f "$DB"
 
 dltest_finish

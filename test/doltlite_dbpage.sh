@@ -14,7 +14,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== sqlite_dbpage divergence contract ==="
 echo ""
 
-DB=/tmp/test_dbpage_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_dbpage.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -62,7 +62,7 @@ run_test "unknown_schema_precedes_page_check" \
 
 # Issue #6107: user_version (bytes 60-63) and application_id (bytes 68-71) in
 # synthesized page 1 on main and attached DoltLite databases, plus exact pgno.
-AUX=/tmp/test_dbpage_aux_$$.db; db_rm "$AUX"
+AUX="$DLTEST_TMPDIR/test_dbpage_aux.db"; db_rm "$AUX"
 echo "PRAGMA user_version=305419896;
 PRAGMA application_id=19088743;" | $DOLTLITE "$DB" > /dev/null 2>&1
 echo "CREATE TABLE a1(id INTEGER PRIMARY KEY);
@@ -105,13 +105,9 @@ run_test "pgno_numeric_string_matches" \
   "SELECT count(*) FROM sqlite_dbpage WHERE pgno='1';" "1" "$DB"
 
 # Issue #6342: empty/uncommitted DBs still synthesize page 1 cleanly.
-EMPTY_DB=/tmp/test_dbpage_empty_$$.db; db_rm "$EMPTY_DB"
+EMPTY_DB="$DLTEST_TMPDIR/test_dbpage_empty.db"; db_rm "$EMPTY_DB"
 run_test "empty_db_page1_succeeds" \
   "SELECT length(data), substr(cast(data AS TEXT), 1, 15) FROM sqlite_dbpage WHERE pgno=1;" \
   "4096|SQLite format 3" "$EMPTY_DB"
-db_rm "$EMPTY_DB"
-
-db_rm "$AUX"
-db_rm "$DB"
 
 dltest_finish

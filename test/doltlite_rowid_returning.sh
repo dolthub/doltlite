@@ -4,9 +4,8 @@
 echo "=== DoltLite clustered-PK RETURNING and NEW.rowid ==="
 echo ""
 
-DB=/tmp/test_doltlite_rowid_returning_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_rowid_returning.db"
 rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
 
 run_test "insert_returning_matches_select" "
 CREATE TABLE t(k TEXT PRIMARY KEY, v INT);

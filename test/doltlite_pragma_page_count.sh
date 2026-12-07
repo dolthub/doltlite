@@ -13,13 +13,13 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== PRAGMA page_count (chunk count) ==="
 echo ""
 
-DB=/tmp/test_pc_empty_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_pc_empty.db"; db_rm "$DB"
 dltest_query "$DB" "SELECT 1;" > /dev/null 2>&1
 empty_pc=$(dltest_query "$DB" "PRAGMA page_count;" 2>&1 | tr -d '\n')
 dltest_assert_int_in "pc_empty_db_small_positive" "$empty_pc" 1 100
 db_rm "$DB"
 
-DB=/tmp/test_pc_small_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_pc_small.db"; db_rm "$DB"
 dltest_query "$DB" "SELECT 1;" > /dev/null 2>&1
 pre=$(dltest_query "$DB" "PRAGMA page_count;" 2>&1 | tr -d '\n')
 dltest_query "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -29,7 +29,7 @@ post=$(dltest_query "$DB" "PRAGMA page_count;" 2>&1 | tr -d '\n')
 dltest_assert_grows "pc_grows_with_data" "$pre" "$post"
 db_rm "$DB"
 
-DB=/tmp/test_pc_large_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_pc_large.db"; db_rm "$DB"
 dltest_query "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','seed');" > /dev/null 2>&1
@@ -50,7 +50,7 @@ dltest_assert_grows "pc_grows_with_bulk_insert" "$small" "$big"
 dltest_assert_int_in "pc_not_fabricated_value" "$big" 1 200
 db_rm "$DB"
 
-DB=/tmp/test_pc_gc_rootpages_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_pc_gc_rootpages.db"; db_rm "$DB"
 dltest_query "$DB" "PRAGMA foreign_keys=ON;
 CREATE TABLE a(
   id TEXT PRIMARY KEY,

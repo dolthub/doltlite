@@ -4,9 +4,8 @@
 echo "=== DoltLite UPDATE REPLACE trigger tests ==="
 echo ""
 
-DB=/tmp/test_doltlite_update_replace_trigger_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_update_replace_trigger.db"
 rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
 
 setup_sql="
 CREATE TABLE t1(a UNIQUE ON CONFLICT REPLACE, b);
@@ -49,11 +48,10 @@ SELECT rowid,a,b FROM t1 ORDER BY rowid;
 " "1|4|12
 2|9|13" "$DB"
 
-DB2=/tmp/test_doltlite_update_replace_trigger_ipk_$$.db
-DB3=/tmp/test_doltlite_update_replace_trigger_wr_$$.db
-DB4=/tmp/test_doltlite_update_replace_trigger_ignore_$$.db
+DB2="$DLTEST_TMPDIR/test_doltlite_update_replace_trigger_ipk.db"
+DB3="$DLTEST_TMPDIR/test_doltlite_update_replace_trigger_wr.db"
+DB4="$DLTEST_TMPDIR/test_doltlite_update_replace_trigger_ignore.db"
 rm -f "$DB2" "$DB3" "$DB4"
-trap 'rm -f "$DB" "$DB2" "$DB3" "$DB4"' EXIT
 
 dltest_run_sql "
 CREATE TABLE t2(a INTEGER PRIMARY KEY, c UNIQUE, d);
@@ -114,10 +112,9 @@ PRAGMA integrity_check;
 6|e|4
 ok" "$DB4"
 
-DB5=/tmp/test_doltlite_update_replace_trigger_pending_$$.db
-DB6=/tmp/test_doltlite_update_replace_trigger_collide_$$.db
+DB5="$DLTEST_TMPDIR/test_doltlite_update_replace_trigger_pending.db"
+DB6="$DLTEST_TMPDIR/test_doltlite_update_replace_trigger_collide.db"
 rm -f "$DB5" "$DB6"
-trap 'rm -f "$DB" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6"' EXIT
 
 dltest_run_sql "
 CREATE TABLE t(id INT PRIMARY KEY, k TEXT UNIQUE);

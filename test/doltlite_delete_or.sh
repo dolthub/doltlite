@@ -4,9 +4,7 @@
 echo "=== DoltLite indexed OR DELETE tests ==="
 echo ""
 
-DB=/tmp/test_doltlite_delete_or_$$.db
-rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
+DB="$DLTEST_TMPDIR/test_doltlite_delete_or.db"
 
 setup_sql="
 CREATE TABLE tab1(

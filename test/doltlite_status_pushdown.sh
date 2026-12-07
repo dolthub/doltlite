@@ -3,7 +3,7 @@
 
 echo "=== Doltlite dolt_status Pushdown Tests ==="
 
-DB1=/tmp/test_status_pd_rename_$$.db
+DB1="$DLTEST_TMPDIR/test_status_pd_rename.db"
 rm -f "$DB1"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT);
@@ -45,7 +45,7 @@ a -> z|1|renamed
 0
 0" "$DB1"
 
-DB2=/tmp/test_status_pd_ignore_$$.db
+DB2="$DLTEST_TMPDIR/test_status_pd_ignore.db"
 rm -f "$DB2"
 echo "INSERT INTO dolt_ignore VALUES('ign_seq', 1), ('ign_fts', 1);
 SELECT dolt_commit('-Am','ignore');
@@ -76,7 +76,7 @@ run_test "ignore_eq_fts5_shadow_matches_unpushed" \
         = (SELECT count(*) FROM dolt_status WHERE table_name || '' = 'ign_fts_data');" \
   "1" "$DB2"
 
-DB3=/tmp/test_status_pd_staged_cv_$$.db
+DB3="$DLTEST_TMPDIR/test_status_pd_staged_cv.db"
 rm -f "$DB3"
 echo "CREATE TABLE p(id INTEGER PRIMARY KEY);
 CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id));
@@ -107,7 +107,7 @@ run_test "staged_cv_matches_staged_plus_0" \
         IS (SELECT group_concat(table_name || '|' || staged || '|' || status, ',') FROM dolt_status WHERE staged + 0 = 1);" \
   "1" "$DB3"
 
-DB4=/tmp/test_status_pd_noncanon_rename_$$.db
+DB4="$DLTEST_TMPDIR/test_status_pd_noncanon_rename.db"
 rm -f "$DB4"
 echo "CREATE TABLE users (
   id INT PRIMARY KEY,
@@ -175,7 +175,7 @@ empty_ml -> empty_ml2|1|renamed
 sp_tbl -> sp_tbl2|1|renamed
 users -> accounts|1|renamed" "$DB4"
 
-DB5=/tmp/test_status_pd_2to1_rename_$$.db
+DB5="$DLTEST_TMPDIR/test_status_pd_2to1_rename.db"
 rm -f "$DB5"
 echo "CREATE TABLE t1(id INT PRIMARY KEY, v TEXT);
 CREATE TABLE t2(id INT PRIMARY KEY, v TEXT);
@@ -209,7 +209,7 @@ t3|0|new table
 t1|0|deleted
 t2|0|deleted" "$DB5"
 
-DB6=/tmp/test_status_pd_2to1_empty_$$.db
+DB6="$DLTEST_TMPDIR/test_status_pd_2to1_empty.db"
 rm -f "$DB6"
 echo "CREATE TABLE e1(id INT PRIMARY KEY, v TEXT);
 CREATE TABLE e2(id INT PRIMARY KEY, v TEXT);

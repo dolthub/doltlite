@@ -27,7 +27,7 @@ for case_name in added_view dropped_view modified_trigger dropped_trigger unchan
     dropped_trigger)  MUT="DROP TRIGGER tr;" ;;
     unchanged)        MUT="" ;;
   esac
-  DBC=/tmp/test_schemas_co_${case_name}_$$.db
+  DBC="$DLTEST_TMPDIR/test_schemas_co_${case_name}.db"
   seed "$DBC" "$MUT"
   echo "SELECT dolt_checkout('dolt_schemas');" | $DOLTLITE "$DBC" > /dev/null 2>&1
   run_test "checkout_restores_${case_name}" \
@@ -39,7 +39,7 @@ for case_name in added_view dropped_view modified_trigger dropped_trigger unchan
   rm -f "$DBC"
 done
 
-DB2=/tmp/test_schemas_add_$$.db
+DB2="$DLTEST_TMPDIR/test_schemas_add.db"
 seed "$DB2" "DROP TRIGGER tr;
 CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.id*100); END;
 INSERT INTO t VALUES(1);"
@@ -60,7 +60,7 @@ run_test "commit_left_row_change_pending" \
   "1" "$DB2"
 rm -f "$DB2"
 
-DB3=/tmp/test_schemas_reset_$$.db
+DB3="$DLTEST_TMPDIR/test_schemas_reset.db"
 seed "$DB3" "DROP TRIGGER tr;
 CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.id*100); END;"
 echo "SELECT dolt_add('dolt_schemas');" | $DOLTLITE "$DB3" > /dev/null 2>&1
@@ -78,7 +78,7 @@ rm -f "$DB3"
 
 # A real table by that name cannot exist: the dolt_ prefix is reserved, so
 # the name is unambiguous.
-DB4=/tmp/test_schemas_reserved_$$.db
+DB4="$DLTEST_TMPDIR/test_schemas_reserved.db"
 rm -f "$DB4"
 run_test "dolt_schemas_name_is_reserved_for_tables" \
   "CREATE TABLE dolt_schemas(a INT);" \
@@ -88,7 +88,7 @@ rm -f "$DB4"
 # A checkout that fails must leave the live schema exactly as it was: the
 # schema pass rewrites objects name by name, so an unknown name has to be
 # rejected before any of it runs.
-DB5=/tmp/test_schemas_atomic_$$.db
+DB5="$DLTEST_TMPDIR/test_schemas_atomic.db"
 seed "$DB5" "CREATE VIEW v2 AS SELECT 2;"
 run_test "failed_checkout_names_the_missing_one" \
   "SELECT dolt_checkout('dolt_schemas','nosuchtable');" \
@@ -103,7 +103,7 @@ rm -f "$DB5"
 
 # Same guarantee for an ordinary table, whose schema pass drops and recreates
 # it the same way.
-DB6=/tmp/test_schemas_atomic_table_$$.db
+DB6="$DLTEST_TMPDIR/test_schemas_atomic_table.db"
 rm -f "$DB6"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
 SELECT dolt_commit('-Am','base');
@@ -119,7 +119,7 @@ rm -f "$DB6"
 # kind of object to another, staging or unstaging only one side would commit
 # two objects with that name, a schema that cannot be loaded.
 collide() { # $1=case  $2=setup  $3=one-sided command  $4=refusal
-  local db=/tmp/test_schemas_collide_$1_$$.db
+  local db="$DLTEST_TMPDIR/test_schemas_collide_$1.db"
   rm -f "$db"
   printf '%s\n' "$2" | $DOLTLITE "$db" > /dev/null 2>&1
   run_test "name_collision_${1}_refused" "$3" "Error near line 1: $4" "$db"
@@ -171,7 +171,7 @@ DROP VIEW vv; CREATE TABLE vv(q); SELECT dolt_add('.');" \
   "SELECT dolt_reset('dolt_schemas');" \
   "cannot stage view 'vv': name conflicts with table 'vv' in staged schema; stage both changes together"
 
-DB7=/tmp/test_schemas_add_non_table_$$.db
+DB7="$DLTEST_TMPDIR/test_schemas_add_non_table.db"
 rm -f "$DB7"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT);
 CREATE INDEX idx1 ON t(x);

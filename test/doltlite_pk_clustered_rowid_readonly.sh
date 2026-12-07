@@ -4,10 +4,9 @@
 echo "=== DoltLite clustered PK rowid is read-only ==="
 echo ""
 
-DB=/tmp/test_doltlite_pk_clustered_rowid_readonly_$$.db
-DB2=/tmp/test_doltlite_pk_clustered_rowid_readonly2_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_pk_clustered_rowid_readonly.db"
+DB2="$DLTEST_TMPDIR/test_doltlite_pk_clustered_rowid_readonly2.db"
 rm -f "$DB" "$DB2"
-trap 'rm -f "$DB" "$DB2"' EXIT
 
 run_test "text_pk_select_rowid" "
 CREATE TABLE t(k TEXT PRIMARY KEY, v INT);

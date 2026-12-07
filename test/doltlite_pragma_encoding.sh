@@ -9,7 +9,7 @@ db_rm() {
 echo "=== PRAGMA encoding (doltlite-format) ==="
 echo ""
 
-DB=/tmp/test_encoding_dl_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_encoding_dl.db"; db_rm "$DB"
 
 run_test "encoding_default_utf8" \
   "PRAGMA encoding;" \
