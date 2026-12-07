@@ -164,24 +164,23 @@ ok" "$DB"
   done
 fi
 
-# Adaptive zero-tail growth: consecutive refills grow 1 MiB -> 2 MiB -> 4 MiB.
-# Verify peer read-only open, crash recovery, and clean close reclaim a 4 MiB tail.
+# Consecutive refills stay bounded to CS_ZERO_TAIL_BYTES (1 MiB) so medium
+# autocommit bursts do not pay for a 4 MiB zero-fill + fsync on close.
 seed
 big_inserts() {
   local i
   for i in $(seq "$1" "$2"); do echo "INSERT INTO t VALUES($i, hex(randomblob(24000)));"; done
 }
-out=$( { big_inserts 1 110
+out=$( { big_inserts 1 115
          echo ".shell sh $ROOT/size.sh"
          echo ".shell sh $ROOT/peer.sh 'SELECT count(*) FROM t'"
-         big_inserts 111 115
        } | "$DOLTLITE" "$DB" 2>&1 )
 during=$(printf '%s\n' "$out" | sed -n 1p)
 peer_cnt=$(printf '%s\n' "$out" | sed -n 2p)
 closed=$(size)
-dltest_assert_equal "adaptive_tail_peer_reads" "$peer_cnt" "111"
-dltest_assert_int_ge "adaptive_tail_grew_past_2mib" "$((during - closed))" 2100000
-run_test "adaptive_tail_after_close" "SELECT count(*) FROM t; PRAGMA integrity_check;" "116
+dltest_assert_equal "multi_refill_tail_peer_reads" "$peer_cnt" "116"
+dltest_assert_int_in "multi_refill_tail_bounded_1mib" "$((during - closed))" 1 1048576
+run_test "multi_refill_tail_after_close" "SELECT count(*) FROM t; PRAGMA integrity_check;" "116
 ok" "$DB"
 
 # Foreign 4 MiB zero tail (matching CS_ZERO_TAIL_MAX_BYTES) is still recognized and reclaimed.
