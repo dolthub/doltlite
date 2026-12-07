@@ -2938,9 +2938,11 @@ crash_recovery_test_sqlite_test$(T.exe): $(T.tcl.env.sh) has_tclsh85 $(TOP)/test
 		-L/usr/local/lib -L/opt/homebrew/lib \
 		-lz -lpthread -lm
 
-# These C probes link directly against libdoltlite.a.
+# These C probes link directly against libdoltlite.a (or $(LIBOBJS0) for
+# prolly-internal tests that reference unreferenced archive symbols).
 DOLTLITE_C_TEST_HDRS = \
 	$(TOP)/test/lib/test_tmpdir.h \
+	$(TOP)/test/lib/temp_db_dir.h \
 	$(TOP)/test/lib/c_test_common.h \
 	$(TOP)/test/lib/c_test_sql.h \
 	$(TOP)/test/lib/c_test_retry.h
@@ -3011,291 +3013,56 @@ DOLTLITE_C_TESTS = \
 
 $(DOLTLITE_C_TESTS) doltlite_regression_test_c$(T.exe): $(DOLTLITE_C_TEST_HDRS)
 
-vc_model_stress_test$(T.exe): $(TOP)/test/vc_model_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_model_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+# Tests that include internal SQLite/DoltLite headers (sqliteInt.h, prolly_*.h,
+# doltlite_commit.h) need -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H.
+# Most link the static archive libdoltlite$(T.lib) for exported entry points;
+# the LIBOBJS0 subset links the object list directly because it references
+# internal prolly_* symbols that a static-archive link may otherwise drop.
+DOLTLITE_C_TEST_PROLLY_CFLAGS = -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H
 
-serialize_pending_test$(T.exe): $(TOP)/test/serialize_pending_test.c $(TOP)/test/lib/temp_db_dir.h libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/serialize_pending_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+DOLTLITE_C_TESTS_INTERNAL_ARCHIVE = \
+	commit_deserialize_test$(T.exe) \
+	prolly_cache_budget_test$(T.exe) \
+	prolly_hashset_test$(T.exe) \
+	prolly_chunker_boundary_test$(T.exe) \
+	prolly_node_search_test$(T.exe) \
+	prolly_mutmap_order_test$(T.exe) \
+	prolly_btree_saveposition_test$(T.exe) \
+	scoped_refs_push_test$(T.exe) \
+	remote_chunk_integrity_test$(T.exe) \
+	dump_test$(T.exe) \
+	chunk_source_test$(T.exe)
 
-ancestor_test$(T.exe): $(TOP)/test/ancestor_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/ancestor_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+DOLTLITE_C_TESTS_INTERNAL_OBJS = \
+	three_way_diff_test$(T.exe) \
+	three_way_merge_fast_test$(T.exe)
 
-authorizer_internal_sql_test$(T.exe): $(TOP)/test/authorizer_internal_sql_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/authorizer_internal_sql_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+# remote_partial_push_test also includes helper headers relative to $(TOP)/test.
+DOLTLITE_C_TESTS_CUSTOM = \
+	remote_partial_push_test$(T.exe)
 
-vc_result_code_test$(T.exe): $(TOP)/test/vc_result_code_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_result_code_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+DOLTLITE_C_TESTS_STD = $(filter-out \
+	$(DOLTLITE_C_TESTS_INTERNAL_ARCHIVE) \
+	$(DOLTLITE_C_TESTS_INTERNAL_OBJS) \
+	$(DOLTLITE_C_TESTS_CUSTOM), \
+	$(DOLTLITE_C_TESTS))
 
-vc_commit_hook_test$(T.exe): $(TOP)/test/vc_commit_hook_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_commit_hook_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+# $(call DOLTLITE_C_TEST_RULE,<stem>,<extra-cflags>,<link-deps>)
+define DOLTLITE_C_TEST_RULE
+$(1)$$(T.exe): $$(TOP)/test/$(1).c $(3)
+	$$(T.link) -I. -I$$(TOP)/src$(if $(2), $(2)) -o $$@ $$(TOP)/test/$(1).c \
+		$(3) -lz -lpthread -lm
+endef
 
-integrity_check_counts_test$(T.exe): $(TOP)/test/integrity_check_counts_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/integrity_check_counts_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-count_range_override_test$(T.exe): $(TOP)/test/count_range_override_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/count_range_override_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-vc_cas_swallow_test$(T.exe): $(TOP)/test/vc_cas_swallow_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_cas_swallow_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remote_push_lock_busy_test$(T.exe): $(TOP)/test/remote_push_lock_busy_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/remote_push_lock_busy_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-fetch_tracking_order_test$(T.exe): $(TOP)/test/fetch_tracking_order_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/fetch_tracking_order_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-creds_connection_test$(T.exe): $(TOP)/test/creds_connection_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/creds_connection_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-http_transfer_test$(T.exe): $(TOP)/test/http_transfer_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/http_transfer_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-http_conn_lost_test$(T.exe): $(TOP)/test/http_conn_lost_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/http_conn_lost_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-file_remote_read_lock_test$(T.exe): $(TOP)/test/file_remote_read_lock_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/file_remote_read_lock_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-fetch_download_lock_test$(T.exe): $(TOP)/test/fetch_download_lock_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/fetch_download_lock_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-push_tracking_precondition_test$(T.exe): $(TOP)/test/push_tracking_precondition_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/push_tracking_precondition_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-record_info_stack_test$(T.exe): $(TOP)/test/record_info_stack_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/record_info_stack_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-sortkey_test$(T.exe): $(TOP)/test/sortkey_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/sortkey_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-readonly_reader_writer_test$(T.exe): $(TOP)/test/readonly_reader_writer_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/readonly_reader_writer_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-clone_error_code_test$(T.exe): $(TOP)/test/clone_error_code_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/clone_error_code_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-sql_transaction_test$(T.exe): $(TOP)/test/sql_transaction_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/sql_transaction_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-cross_branch_test$(T.exe): $(TOP)/test/cross_branch_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/cross_branch_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_write_test$(T.exe): $(TOP)/test/concurrent_write_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_write_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_commit_test$(T.exe): $(TOP)/test/concurrent_commit_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_commit_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_stress_test$(T.exe): $(TOP)/test/concurrent_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_txn_stress_test$(T.exe): $(TOP)/test/prolly_txn_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/prolly_txn_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-vc_concurrency_test$(T.exe): $(TOP)/test/vc_concurrency_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_concurrency_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-vc_ref_mutation_stress_test$(T.exe): $(TOP)/test/vc_ref_mutation_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_ref_mutation_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_test$(T.exe): $(TOP)/test/multi_process_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_gc_test$(T.exe): $(TOP)/test/multi_process_gc_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_gc_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_merge_rebase_test$(T.exe): $(TOP)/test/multi_process_merge_rebase_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_merge_rebase_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_peer_write_test$(T.exe): $(TOP)/test/multi_process_peer_write_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_peer_write_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-sequence_reload_test$(T.exe): $(TOP)/test/sequence_reload_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/sequence_reload_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_store_fork_lock_test$(T.exe): $(TOP)/test/chunk_store_fork_lock_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/chunk_store_fork_lock_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_store_put_bounds_test$(T.exe): $(TOP)/test/chunk_store_put_bounds_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/chunk_store_put_bounds_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_store_read_batch_test$(T.exe): $(TOP)/test/chunk_store_read_batch_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/chunk_store_read_batch_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remotesrv_init_failure_test$(T.exe): $(TOP)/test/remotesrv_init_failure_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/remotesrv_init_failure_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# commit_deserialize_test includes doltlite_commit.h (which pulls sqliteInt.h),
-# so it needs the DoltLite defines; the deserializer is an exported entry point,
-# so it links the static archive.
-commit_deserialize_test$(T.exe): $(TOP)/test/commit_deserialize_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/commit_deserialize_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-invariant_test$(T.exe): $(TOP)/test/invariant_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/invariant_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-corruption_test$(T.exe): $(TOP)/test/corruption_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/corruption_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-gc_tip_survival_test$(T.exe): $(TOP)/test/gc_tip_survival_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/gc_tip_survival_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-detached_head_test$(T.exe): $(TOP)/test/detached_head_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/detached_head_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prepared_stmt_reuse_test$(T.exe): $(TOP)/test/prepared_stmt_reuse_test.c $(TOP)/test/lib/temp_db_dir.h libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/prepared_stmt_reuse_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-catalog_serialize_determinism_test$(T.exe): $(TOP)/test/catalog_serialize_determinism_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/catalog_serialize_determinism_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# three_way_diff_test pokes prolly internals directly; needs sqliteInt.h
-# (-I. brings in sqlite_cfg.h, -I$(TOP)/src brings in sqliteInt.h and the
-# prolly_*.h headers) and the LIBOBJS0 objects (not the static archive, since
-# the test references prolly_* symbols that the linker may otherwise drop).
-three_way_diff_test$(T.exe): $(TOP)/test/three_way_diff_test.c $(LIBOBJS0)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/three_way_diff_test.c $(LIBOBJS0) \
-		-lz -lpthread -lm
-
-three_way_merge_fast_test$(T.exe): $(TOP)/test/three_way_merge_fast_test.c $(LIBOBJS0)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/three_way_merge_fast_test.c $(LIBOBJS0) \
-		-lz -lpthread -lm
-
-# prolly_hashset_test includes prolly_hashset.h (which pulls sqliteInt.h via
-# prolly_hash.h), so it needs the same defines as three_way_diff_test; the
-# hashset entry points are exported, so it links the static archive.
-prolly_hashset_test$(T.exe): $(TOP)/test/prolly_hashset_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_hashset_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_cache_budget_test$(T.exe): $(TOP)/test/prolly_cache_budget_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_cache_budget_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_chunker_boundary_test$(T.exe): $(TOP)/test/prolly_chunker_boundary_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_chunker_boundary_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_node_search_test$(T.exe): $(TOP)/test/prolly_node_search_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_node_search_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_mutmap_order_test$(T.exe): $(TOP)/test/prolly_mutmap_order_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_mutmap_order_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_btree_saveposition_test$(T.exe): $(TOP)/test/prolly_btree_saveposition_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_btree_saveposition_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# scoped_refs_push_test drives the push-scope validator directly; like the
-# other prolly-internal tests it needs the DoltLite defines and links the
-# static archive for the exported doltliteValidateScopedRefsUpdate entry point.
-scoped_refs_push_test$(T.exe): $(TOP)/test/scoped_refs_push_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/scoped_refs_push_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remote_chunk_integrity_test$(T.exe): $(TOP)/test/remote_chunk_integrity_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/remote_chunk_integrity_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remote_partial_push_test$(T.exe): $(TOP)/test/remote_partial_push_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -I$(TOP)/test -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/remote_partial_push_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-dump_test$(T.exe): $(TOP)/test/dump_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/dump_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_source_test$(T.exe): $(TOP)/test/chunk_source_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/chunk_source_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# oom_dolt_fault_test installs a wrapper allocator that fails the Nth
-# malloc, then sweeps N across a series of dolt_* operations. Forks
-# per-iteration so crashes in dolt_* OOM paths show up as child signals
-# rather than killing the whole run.
-oom_dolt_fault_test$(T.exe): $(TOP)/test/oom_dolt_fault_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/oom_dolt_fault_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-crash_recovery_test$(T.exe): $(TOP)/test/crash_recovery_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/crash_recovery_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_branch_test$(T.exe): $(TOP)/test/concurrent_branch_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_branch_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_refs_merge_test$(T.exe): $(TOP)/test/concurrent_refs_merge_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_refs_merge_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+$(foreach t,$(DOLTLITE_C_TESTS_STD) doltlite_regression_test_c$(T.exe),\
+	$(eval $(call DOLTLITE_C_TEST_RULE,$(patsubst %$(T.exe),%,$(t)),,libdoltlite$$(T.lib))))
+$(foreach t,$(DOLTLITE_C_TESTS_INTERNAL_ARCHIVE),\
+	$(eval $(call DOLTLITE_C_TEST_RULE,$(patsubst %$(T.exe),%,$(t)),$$(DOLTLITE_C_TEST_PROLLY_CFLAGS),libdoltlite$$(T.lib))))
+$(foreach t,$(DOLTLITE_C_TESTS_INTERNAL_OBJS),\
+	$(eval $(call DOLTLITE_C_TEST_RULE,$(patsubst %$(T.exe),%,$(t)),$$(DOLTLITE_C_TEST_PROLLY_CFLAGS),$$(LIBOBJS0))))
+$(eval $(call DOLTLITE_C_TEST_RULE,remote_partial_push_test,-I$$(TOP)/test $$(DOLTLITE_C_TEST_PROLLY_CFLAGS),libdoltlite$$(T.lib)))
 
 doltlite-c-tests-build: $(DOLTLITE_C_TESTS)
-
-doltlite_regression_test_c$(T.exe): $(TOP)/test/doltlite_regression_test_c.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ \
-		$(TOP)/test/doltlite_regression_test_c.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
 
 doltlite-regression-test-c-build: doltlite_regression_test_c$(T.exe)
 
