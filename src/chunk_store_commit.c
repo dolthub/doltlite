@@ -567,7 +567,12 @@ static int csCommitPrepareTail(
     if( sectorSize==1 && !crashWriteActive && !cs->isBuffer
      && fileSize==cs->file.iFileSize ){
       if( cs->bTailTrusted ){
-        rc = csTailHasRecord(cs, physFileSize, &bRecord);
+        if( cs->lockDepth>0 && cs->bTailVerifiedUnderLock
+         && physFileSize==cs->iTailVerifiedSize ){
+          bRecord = 0;
+        }else{
+          rc = csTailHasRecord(cs, physFileSize, &bRecord);
+        }
       }else{
         int bZero = 0;
         rc = csTailIsZero(cs, fileSize, physFileSize, &bZero);
@@ -596,26 +601,108 @@ static int csCommitPrepareTail(
     }else if( physFileSize<pendingStart+nNeed ){
       if( cs->nTailStreak==0 ){
         cs->nTailStreak = 1;
-      }else if( !csZeroFillWithinLimit(pendingStart + CS_ZERO_TAIL_BYTES) ){
-        cs->bTailFull = 1;
       }else{
-        static const u8 aZeroTail[65536];
-        i64 iZero = physFileSize>pendingStart ? physFileSize : pendingStart;
-        i64 iZeroEnd = pendingStart + CS_ZERO_TAIL_BYTES;
-        while( iZero<iZeroEnd && rc==SQLITE_OK ){
-          int n = (int)MIN(iZeroEnd-iZero, (i64)sizeof(aZeroTail));
-          rc = sqlite3OsWrite(cs->file.pFile, aZeroTail, n, iZero);
-          iZero += n;
+        i64 nTailBytes = (i64)CS_ZERO_TAIL_BYTES << (cs->nTailStreak - 1);
+        if( nTailBytes>CS_ZERO_TAIL_MAX_BYTES ){
+          nTailBytes = CS_ZERO_TAIL_MAX_BYTES;
         }
-        if( csZeroFillHitLimit(cs, rc) ){
-          /* The commit itself may still fit. */
+        if( pendingStart>LARGEST_INT64-nTailBytes
+         || !csZeroFillWithinLimit(pendingStart + nTailBytes) ){
           cs->bTailFull = 1;
-          rc = sqlite3OsTruncate(cs->file.pFile, physFileSize);
+        }else{
+          static const u8 aZeroTail[65536];
+          i64 iZero = physFileSize>pendingStart ? physFileSize : pendingStart;
+          i64 iZeroEnd = pendingStart + nTailBytes;
+          while( iZero<iZeroEnd && rc==SQLITE_OK ){
+            int n = (int)MIN(iZeroEnd-iZero, (i64)sizeof(aZeroTail));
+            rc = sqlite3OsWrite(cs->file.pFile, aZeroTail, n, iZero);
+            iZero += n;
+          }
+          if( csZeroFillHitLimit(cs, rc) ){
+            /* The commit itself may still fit. */
+            cs->bTailFull = 1;
+            rc = sqlite3OsTruncate(cs->file.pFile, physFileSize);
+          }else if( rc==SQLITE_OK && cs->nTailStreak<3 ){
+            cs->nTailStreak++;
+          }
+          if( rc!=SQLITE_OK ) return rc;
         }
-        if( rc!=SQLITE_OK ) return rc;
       }
     }
   }
+  return SQLITE_OK;
+}
+
+/* Coalesce dense pending chunks and the trailing root record into pWriteBuf
+** so a small commit reaches disk in a single pwrite instead of two. */
+static int csCommitWriteCoalesced(
+  ChunkStore *cs,
+  i64 pendingStart,
+  i64 durableTo,
+  i64 batchStart,
+  int sectorSize,
+  i64 *pWriteOff,
+  i64 *pRootOff,
+  i64 *pContentEnd,
+  int *pbWrote
+){
+  const int nRoot = 1 + CHUNK_MANIFEST_SIZE;
+  i64 totalBytes = 0;
+  i64 rootOff;
+  i64 rootEnd;
+  i64 nextOff;
+  i64 remaining;
+  i64 writeOff;
+  const u8 *pSrc;
+  int i;
+  int rc = SQLITE_OK;
+
+  *pbWrote = 0;
+  for(i=0; i<cs->staging.nPending; i++){
+    ChunkIndexEntry *pe = &cs->staging.aPending[i];
+    i64 recBytes = (i64)CS_WAL_CHUNK_HDR_SIZE + (i64)pe->size;
+    if( totalBytes > LARGEST_INT64 - recBytes ) return SQLITE_TOOBIG;
+    if( cs->staging.aPendingZeroTail[i]!=0
+     || pe->offset != totalBytes + CS_WAL_CHUNK_LEN_OFF ){
+      return SQLITE_OK;
+    }
+    totalBytes += recBytes;
+  }
+  if( totalBytes!=cs->staging.nWriteBuf ) return SQLITE_OK;
+  if( totalBytes > LARGEST_INT64 - nRoot
+   || pendingStart > LARGEST_INT64 - (totalBytes + nRoot) ){
+    return SQLITE_TOOBIG;
+  }
+  if( cs->staging.nWriteBufAlloc - cs->staging.nWriteBuf < nRoot ){
+    int growRc;
+    sqlite3BeginBenignMalloc();
+    growRc = csGrowWriteBuf(cs, nRoot);
+    sqlite3EndBenignMalloc();
+    if( growRc!=SQLITE_OK ) return SQLITE_OK;
+  }
+
+  rootOff = pendingStart + totalBytes;
+  rootEnd = rootOff + nRoot;
+  nextOff = csAlignUpSector(rootEnd, sectorSize);
+  csWalFormatRootRecord(cs, cs->staging.pWriteBuf + totalBytes,
+                        rootOff, durableTo, batchStart, nextOff);
+
+  remaining = totalBytes + nRoot;
+  pSrc = cs->staging.pWriteBuf;
+  writeOff = pendingStart;
+  while( remaining > 0 ){
+    int toWrite = remaining > 65536 ? 65536 : (int)remaining;
+    if( writeOff + toWrite > rootOff ) *pRootOff = rootOff;
+    rc = sqlite3OsWrite(cs->file.pFile, pSrc, toWrite, writeOff);
+    writeOff += toWrite;
+    *pWriteOff = writeOff;
+    if( rc!=SQLITE_OK ) return rc;
+    pSrc += toWrite;
+    remaining -= toWrite;
+  }
+  *pContentEnd = rootEnd;
+  *pWriteOff = nextOff;
+  *pbWrote = 1;
   return SQLITE_OK;
 }
 
@@ -680,38 +767,53 @@ static int csCommitWritePayload(
 
   *pWriteOff = pendingStart;
 
-  /* Chunks before the root; recovery ignores them until a later valid root. */
-  if( cs->staging.nPending > 0 ){
-#ifdef SQLITE_TEST
-    rc = csWritePendingChunkData(cs, cs->file.pFile, pWriteOff,
-                                 crashWriteActive, csCrashCheckWrite, 0, 0);
-#else
-    rc = csWritePendingChunkData(cs, cs->file.pFile, pWriteOff,
-                                 crashWriteActive, 0, 0, 0);
-#endif
-    if( rc != SQLITE_OK ) goto write_done;
-  }
-
-  /* Drains append without a sync; the root below claims them durable, so
-  ** they must hit disk first (damage below durableTo poisons the store). */
-  if( cs->staging.nRecentUncommitted > 0 && !cs->staging.pSpillFile ){
-    CRASH_CHECK_WRITE();
-    rc = csSyncFile(cs);
-    if( rc != SQLITE_OK ) goto write_done;
-  }
-
+  /* When there are no drained chunks requiring a pre-root sync and crash
+  ** write injection is off, coalesce dense pending chunks with the root
+  ** record into a single write. */
   {
-    u8 rootRec[1 + CHUNK_MANIFEST_SIZE];
-    i64 rootEnd = *pWriteOff + (i64)sizeof(rootRec);
-    i64 nextOff = csAlignUpSector(rootEnd, sectorSize);
-    csWalFormatRootRecord(cs, rootRec, *pWriteOff,
-                          durableTo, batchStart, nextOff);
-    CRASH_CHECK_WRITE();
-    *pRootOff = *pWriteOff;
-    rc = sqlite3OsWrite(cs->file.pFile, rootRec, sizeof(rootRec), *pWriteOff);
-    *pContentEnd = rootEnd;
-    *pWriteOff = nextOff;
-    if( rc != SQLITE_OK ) goto write_done;
+    int bCoalesced = 0;
+    if( !crashWriteActive && cs->staging.nPending > 0
+     && !(cs->staging.nRecentUncommitted > 0 && !cs->staging.pSpillFile) ){
+      rc = csCommitWriteCoalesced(cs, pendingStart, durableTo, batchStart,
+                                  sectorSize, pWriteOff, pRootOff,
+                                  pContentEnd, &bCoalesced);
+      if( rc != SQLITE_OK ) goto write_done;
+    }
+    if( !bCoalesced ){
+      /* Chunks before the root; recovery ignores them until a later valid root. */
+      if( cs->staging.nPending > 0 ){
+#ifdef SQLITE_TEST
+        rc = csWritePendingChunkData(cs, cs->file.pFile, pWriteOff,
+                                     crashWriteActive, csCrashCheckWrite, 0, 0);
+#else
+        rc = csWritePendingChunkData(cs, cs->file.pFile, pWriteOff,
+                                     crashWriteActive, 0, 0, 0);
+#endif
+        if( rc != SQLITE_OK ) goto write_done;
+      }
+
+      /* Drains append without a sync; the root below claims them durable, so
+      ** they must hit disk first (damage below durableTo poisons the store). */
+      if( cs->staging.nRecentUncommitted > 0 && !cs->staging.pSpillFile ){
+        CRASH_CHECK_WRITE();
+        rc = csSyncFile(cs);
+        if( rc != SQLITE_OK ) goto write_done;
+      }
+
+      {
+        u8 rootRec[1 + CHUNK_MANIFEST_SIZE];
+        i64 rootEnd = *pWriteOff + (i64)sizeof(rootRec);
+        i64 nextOff = csAlignUpSector(rootEnd, sectorSize);
+        csWalFormatRootRecord(cs, rootRec, *pWriteOff,
+                              durableTo, batchStart, nextOff);
+        CRASH_CHECK_WRITE();
+        *pRootOff = *pWriteOff;
+        rc = sqlite3OsWrite(cs->file.pFile, rootRec, sizeof(rootRec), *pWriteOff);
+        *pContentEnd = rootEnd;
+        *pWriteOff = nextOff;
+        if( rc != SQLITE_OK ) goto write_done;
+      }
+    }
   }
 
   CRASH_CHECK_WRITE();
@@ -796,6 +898,7 @@ static int csCommitToFile(
   cs->file.iFileSize = writeOff;
   cs->wal.nWalData = contentEnd - cs->wal.iWalOffset;
   cs->wal.cleanCloseMarker = 0;
+  cs->bTailVerifiedUnderLock = 0;
 
   csCommitPublishStaging(cs, useRecent,
                          cs->staging.pSpillFile ? batchStart : 0,
@@ -824,6 +927,7 @@ static int csCommitToFile(
   return SQLITE_OK;
 
 commit_done:
+  cs->bTailVerifiedUnderLock = 0;
   /* Still under the commit lock, so no peer has appended past the failed
   ** root. Zero it first so it is never adopted if the truncate fails;
   ** until it is zeroed, retry before the tail is read again. */
@@ -980,6 +1084,7 @@ int chunkStoreCommit(ChunkStore *cs){
 }
 
 void chunkStoreRollback(ChunkStore *cs){
+  cs->bTailVerifiedUnderLock = 0;
   csDropTxnSequences(cs);
   chunkStoreClearStoredHits(cs);
   cs->staging.nPending = 0;

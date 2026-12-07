@@ -1606,20 +1606,23 @@ static int duraWrite(sqlite3_file *pFile, const void *zBuf, int iAmt,
   }
   rc = p->pReal->pMethods->xWrite(p->pReal, zBuf, iAmt, iOfst);
   if( rc!=SQLITE_OK || !p->isMain ) return rc;
-  if( iAmt==1+CHUNK_MANIFEST_SIZE
-   && ((const unsigned char*)zBuf)[0]==CS_WAL_TAG_ROOT
-   && CS_READ_U32((const unsigned char*)zBuf+1)==CHUNK_STORE_MAGIC ){
-    sqlite3_int64 durableTo =
-      CS_READ_I64((const unsigned char*)zBuf+1+CS_MANIFEST_DURABLE_TO_OFF);
-    int i;
-    gDuraRootsSeen++;
-    /* The manifest header below CHUNK_MANIFEST_SIZE is outside the WAL
-    ** region durableTo protects; only WAL bytes count. */
-    for(i=0; i<p->nUnsynced; i++){
-      if( p->aUnsynced[i].off < durableTo
-       && p->aUnsynced[i].off + p->aUnsynced[i].len > CHUNK_MANIFEST_SIZE ){
-        gDuraViolations++;
-        break;
+  if( iAmt>=1+CHUNK_MANIFEST_SIZE ){
+    const unsigned char *pRoot =
+      (const unsigned char*)zBuf + (iAmt - (1 + CHUNK_MANIFEST_SIZE));
+    if( pRoot[0]==CS_WAL_TAG_ROOT
+     && CS_READ_U32(pRoot+1)==CHUNK_STORE_MAGIC ){
+      sqlite3_int64 durableTo =
+        CS_READ_I64(pRoot+1+CS_MANIFEST_DURABLE_TO_OFF);
+      int i;
+      gDuraRootsSeen++;
+      /* The manifest header below CHUNK_MANIFEST_SIZE is outside the WAL
+      ** region durableTo protects; only WAL bytes count. */
+      for(i=0; i<p->nUnsynced; i++){
+        if( p->aUnsynced[i].off < durableTo
+         && p->aUnsynced[i].off + p->aUnsynced[i].len > CHUNK_MANIFEST_SIZE ){
+          gDuraViolations++;
+          break;
+        }
       }
     }
   }

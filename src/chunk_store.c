@@ -489,7 +489,7 @@ int csTailIsZero(ChunkStore *cs, i64 iFrom, i64 iEnd, int *pZero){
   u8 *a;
   int rc = SQLITE_OK;
   *pZero = 0;
-  if( iEnd-iFrom > 4*(i64)CS_ZERO_TAIL_BYTES ) return SQLITE_OK;
+  if( iEnd-iFrom > 4*(i64)CS_ZERO_TAIL_MAX_BYTES ) return SQLITE_OK;
   a = sqlite3_malloc(CS_SCAN_WINDOW);
   if( !a ) return SQLITE_NOMEM;
   while( iFrom<iEnd ){
@@ -757,7 +757,7 @@ static int csReadOpenBoundary(ChunkStore *cs, i64 *pEnd, ProllyHash *pRefs){
     return SQLITE_OK;
   }
 
-  limit = MAX(cs->wal.iWalOffset, size-CS_ZERO_TAIL_BYTES-65536);
+  limit = MAX(cs->wal.iWalOffset, size-CS_ZERO_TAIL_MAX_BYTES-65536);
   for(end=size; end>limit; ){
     int n = (int)MIN(end-limit, (i64)sizeof(aBuf));
     i64 start = end-n;

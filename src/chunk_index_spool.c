@@ -16,6 +16,9 @@ struct ChunkIndexSpool {
   int nBuffer;
   int nEntry;
   int ready;
+#ifdef SQLITE_TEST
+  int nSpoolLimit;
+#endif
   ProllyHash *aFence;
   int nFence;
   int nFenceStep;
@@ -49,16 +52,20 @@ void csIndexSpoolFree(ChunkIndexSpool *p){
 
 int csIndexSpoolInit(sqlite3_vfs *pVfs, ChunkIndexSpool **pp){
   ChunkIndexSpool *p = sqlite3_malloc64(sizeof(*p));
-  int rc;
   *pp = 0;
   if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
   p->pVfs = pVfs;
-  rc = csSpoolOpen(pVfs, &p->pFile);
-  if( rc!=SQLITE_OK ){
-    csIndexSpoolFree(p);
-    return rc;
+#ifdef SQLITE_TEST
+  p->nSpoolLimit = CS_SPOOL_BUFFER;
+  {
+    const char *zLimit = getenv("DOLTLITE_INDEX_SPOOL_LIMIT");
+    int nEnv;
+    if( zLimit && sqlite3GetInt32(zLimit, &nEnv) && nEnv>=0 ){
+      p->nSpoolLimit = MIN(nEnv, CS_SPOOL_BUFFER);
+    }
   }
+#endif
   *pp = p;
   return SQLITE_OK;
 }
@@ -82,21 +89,33 @@ static int csSpoolHeader(sqlite3_file *pFile, i64 iOff, int n){
   return csSpoolWrite(pFile, a, sizeof(a), iOff);
 }
 
-static int csSpoolFlush(ChunkIndexSpool *p){
+static int csSpoolSortDedup(ChunkIndexSpool *p){
   int i, n = 0, sorted = 1;
-  int rc;
-  if( p->nBuffer==0 ) return SQLITE_OK;
   for(i=1; i<p->nBuffer; i++){
     if( csIndexEntryCmp(&p->aBuffer[i-1], &p->aBuffer[i])>0 ){
       sorted = 0;
       break;
     }
   }
-  if( !sorted ) qsort(p->aBuffer, p->nBuffer, sizeof(p->aBuffer[0]), csIndexEntryCmp);
+  if( !sorted ){
+    qsort(p->aBuffer, p->nBuffer, sizeof(p->aBuffer[0]), csIndexEntryCmp);
+  }
   for(i=0; i<p->nBuffer; i++){
     if( n>0 && csIndexEntryCmp(&p->aBuffer[n-1], &p->aBuffer[i])==0 ) n--;
     p->aBuffer[n++] = p->aBuffer[i];
   }
+  return n;
+}
+
+static int csSpoolFlush(ChunkIndexSpool *p){
+  int n;
+  int rc;
+  if( p->nBuffer==0 ) return SQLITE_OK;
+  if( !p->pFile ){
+    rc = csSpoolOpen(p->pVfs, &p->pFile);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  n = csSpoolSortDedup(p);
   if( p->nRun==0 || prollyHashCompare(&p->last, &p->aBuffer[0].hash)>=0 ){
     p->iRun = p->iWrite;
     p->iWrite += 8;
@@ -115,11 +134,19 @@ static int csSpoolFlush(ChunkIndexSpool *p){
 
 int csIndexSpoolAdd(void *pCtx, const ChunkIndexEntry *e){
   ChunkIndexSpool *p = pCtx;
+  int nLim = CS_SPOOL_BUFFER;
   assert( !p->ready );
   if( p->nEntry==INT_MAX ) return SQLITE_TOOBIG;
+#ifdef SQLITE_TEST
+  if( p->nSpoolLimit>0 ) nLim = p->nSpoolLimit;
+#endif
+  if( p->nBuffer==nLim ){
+    int rc = csSpoolFlush(p);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   p->nEntry++;
   p->aBuffer[p->nBuffer++] = *e;
-  return p->nBuffer==CS_SPOOL_BUFFER ? csSpoolFlush(p) : SQLITE_OK;
+  return SQLITE_OK;
 }
 
 static int csSpoolReaderInit(CsSpoolReader *p, sqlite3_file *pFile, i64 *piOff){
@@ -157,6 +184,16 @@ static int csSpoolPeek(CsSpoolReader *p, ChunkIndexEntry **pp){
 int csIndexSpoolFinish(ChunkIndexSpool *p){
   int rc, i;
   if( p->ready ) return SQLITE_OK;
+  if( p->nRun==0
+#ifdef SQLITE_TEST
+   && p->nSpoolLimit>0
+#endif
+  ){
+    p->nEntry = csSpoolSortDedup(p);
+    p->nBuffer = p->nEntry;
+    p->ready = 1;
+    return SQLITE_OK;
+  }
   rc = csSpoolFlush(p);
   if( rc!=SQLITE_OK ) return rc;
   while( p->nRun>1 ){
@@ -246,12 +283,19 @@ int csIndexSpoolCount(const ChunkIndexSpool *p){
 }
 
 int csIndexSpoolGet(ChunkIndexSpool *p, int i, ChunkIndexEntry *e){
-  int block = i/CS_SPOOL_BLOCK;
-  int slot = block%CS_SPOOL_CACHE;
-  int first = block*CS_SPOOL_BLOCK;
+  int block;
+  int slot;
+  int first;
   ChunkIndexEntry *a;
   assert( p->ready );
   if( i<0 || i>=p->nEntry ) return SQLITE_CORRUPT;
+  if( !p->pFile ){
+    *e = p->aBuffer[i];
+    return SQLITE_OK;
+  }
+  block = i/CS_SPOOL_BLOCK;
+  slot = block%CS_SPOOL_CACHE;
+  first = block*CS_SPOOL_BLOCK;
   a = &p->aBuffer[slot*CS_SPOOL_BLOCK];
   if( p->aCache[slot]!=block ){
     int n = MIN(p->nEntry-first, CS_SPOOL_BLOCK);
@@ -267,7 +311,22 @@ int csIndexSpoolGet(ChunkIndexSpool *p, int i, ChunkIndexEntry *e){
 
 int csIndexSpoolFind(ChunkIndexSpool *p, const ProllyHash *h, int *pi){
   int lo = 0, hi;
+  assert( p->ready );
   *pi = -1;
+  if( !p->pFile ){
+    hi = p->nEntry - 1;
+    while( lo<=hi ){
+      int mid = lo + (hi - lo)/2;
+      int cmp = prollyHashCompare(&p->aBuffer[mid].hash, h);
+      if( cmp==0 ){
+        *pi = mid;
+        break;
+      }
+      if( cmp<0 ) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return SQLITE_OK;
+  }
   if( !p->aFence ){
     int rc = csSpoolInitFences(p);
     if( rc!=SQLITE_OK ) return rc;
