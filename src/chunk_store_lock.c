@@ -84,18 +84,26 @@ static void csGuardUnlock(sqlite3_file *pFile){
   }
 }
 
-static int csGuardRelock(sqlite3_file *pFile){
+static int csGuardRelockMoved(sqlite3_file *pFile, int *pbMoved){
   int bLock = 1;
   int bMoved = 0;
   int rc = sqlite3OsFileControl(pFile, SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK, &bLock);
+  if( pbMoved ) *pbMoved = 0;
   if( rc==SQLITE_NOTFOUND ) return SQLITE_OK;
   if( rc==SQLITE_OK ){
     rc = sqlite3OsFileControl(pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
     if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
-    if( rc==SQLITE_OK && bMoved ) rc = SQLITE_BUSY;
+    if( rc==SQLITE_OK && bMoved ){
+      if( pbMoved ) *pbMoved = 1;
+      rc = SQLITE_BUSY;
+    }
   }
   if( rc!=SQLITE_OK ) csGuardUnlock(pFile);
   return rc;
+}
+
+static int csGuardRelock(sqlite3_file *pFile){
+  return csGuardRelockMoved(pFile, 0);
 }
 
 static int csGuardOpen(
@@ -145,20 +153,20 @@ static int csFileRelock(CsFileLock pLock, int bCreate){
   if( rc==SQLITE_OK ) rc = csFileLockPromote(pLock->pFile);
 #if SQLITE_OS_UNIX
   if( rc==SQLITE_OK && !pLock->readOnly ){
-    int bMoved = 1;
     if( pLock->pGuard ){
-      rc = sqlite3OsFileControl(pLock->pGuard, SQLITE_FCNTL_HAS_MOVED, &bMoved);
-      if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
-    }
-    if( rc==SQLITE_OK && bMoved ){
-      if( pLock->pGuard ) sqlite3OsCloseFree(pLock->pGuard);
-      pLock->pGuard = 0;
-      sqlite3_free(pLock->zGuard);
-      pLock->zGuard = 0;
+      int bMoved = 0;
+      rc = csGuardRelockMoved(pLock->pGuard, &bMoved);
+      if( bMoved ){
+        sqlite3OsCloseFree(pLock->pGuard);
+        pLock->pGuard = 0;
+        sqlite3_free(pLock->zGuard);
+        pLock->zGuard = 0;
+        rc = csGuardOpen(pLock->pVfs, pLock->zPath, bCreate,
+                         &pLock->pGuard, &pLock->zGuard);
+      }
+    }else{
       rc = csGuardOpen(pLock->pVfs, pLock->zPath, bCreate,
                        &pLock->pGuard, &pLock->zGuard);
-    }else if( rc==SQLITE_OK ){
-      rc = csGuardRelock(pLock->pGuard);
     }
   }
 #else
@@ -722,6 +730,11 @@ static int csNoteMovedUnderLock(ChunkStore *cs){
   return SQLITE_OK;
 }
 
+static int csRefreshChecksMoved(const ChunkStore *cs){
+  return !cs->snapshotPinned && !cs->adoptReplacement
+      && !cs->openPending && !cs->bReloadAfterRefsConflict;
+}
+
 int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
   int changed = 0;
   int rc;
@@ -737,7 +750,7 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
   if( cs->lockDepth > 0 ){
     cs->lockDepth++;
     if( cs->nOuterLockHold && cs->lockDepth==1+cs->nOuterLockHold ){
-      rc = csNoteMovedUnderLock(cs);
+      rc = csRefreshChecksMoved(cs) ? SQLITE_OK : csNoteMovedUnderLock(cs);
       if( rc==SQLITE_OK ) rc = chunkStoreRefreshIfChanged(cs, &changed);
       if( rc!=SQLITE_OK ){
         cs->lockDepth--;
@@ -774,10 +787,11 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
     if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
     return SQLITE_OK;
   }
-  rc = csNoteMovedUnderLock(cs);
+  rc = csRefreshChecksMoved(cs) ? SQLITE_OK : csNoteMovedUnderLock(cs);
   if( rc==SQLITE_OK ) rc = chunkStoreRefreshIfChanged(cs, &changed);
   if( rc!=SQLITE_OK ){
     cs->lockDepth = 0;
+    cs->bTailVerifiedUnderLock = 0;
     csFileUnlockKeepOpen(CS_GRAPH_LOCK(cs));
     if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
     return rc;
@@ -795,8 +809,11 @@ void chunkStoreUnlock(ChunkStore *cs){
   if( cs->pLockMutex ) sqlite3_mutex_enter(cs->pLockMutex);
   if( cs->lockDepth > 0 ){
     cs->lockDepth--;
-    if( cs->lockDepth == 0 && csFileLockHeld(CS_GRAPH_LOCK(cs)) ){
-      csFileUnlockKeepOpen(CS_GRAPH_LOCK(cs));
+    if( cs->lockDepth == 0 ){
+      cs->bTailVerifiedUnderLock = 0;
+      if( csFileLockHeld(CS_GRAPH_LOCK(cs)) ){
+        csFileUnlockKeepOpen(CS_GRAPH_LOCK(cs));
+      }
     }
   }
   if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
@@ -1037,6 +1054,13 @@ static int csDetectExternalChanges(
     }
 #endif
     if( !*pChanged && csDamageFingerDiffers(cs) ) *pChanged = 1;
+    if( cs->lockDepth>0 && !*pChanged && fileSize>=cs->file.iFileSize
+     && fileSize!=cs->iFailedTailEnd ){
+      cs->bTailVerifiedUnderLock = 1;
+      cs->iTailVerifiedSize = fileSize;
+    }else{
+      cs->bTailVerifiedUnderLock = 0;
+    }
   }
   return SQLITE_OK;
 }
@@ -1142,6 +1166,7 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
   }
   csMarkRefsCommitted(cs);
   cs->bTailTrusted = 0;
+  cs->bTailVerifiedUnderLock = 0;
   cs->nTailStreak = 0;
   if( cs->corruptMidStream ) return SQLITE_OK;
 
@@ -1362,6 +1387,7 @@ static int csReloadFromDisk(ChunkStore *cs){
   cs->reloadGen++;
   cs->openPending = 0;
   cs->bTailTrusted = 0;
+  cs->bTailVerifiedUnderLock = 0;
   cs->nTailStreak = 0;
 
   if( !cs->readOnly && !cs->corruptMidStream
