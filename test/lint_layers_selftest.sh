@@ -129,6 +129,7 @@ doltlite_conflicts_resolve.c:1500
 doltlite_remote_ops.c:2000
 doltlite_remote_sync_sql.c:1750
 doltlite_creds_sql.c:600
+doltlite_http_wire.c:750
 doltlite_vtab_util.c:1500
 doltlite_backup.c:900
 "
@@ -161,7 +162,7 @@ chunk_wal.c:1650
 chunk_staging.c:550
 doltlite_merge_cmd.c:1400
 doltlite_cmd.c:1850
-doltlite_http_remote.c:1950
+doltlite_http_remote.c:1300
 doltlite_diff_stat.c:1750
 doltlite_rebase.c:1850
 doltlite_conflicts.c:1400

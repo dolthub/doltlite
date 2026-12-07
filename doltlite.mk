@@ -55,7 +55,7 @@ ifeq ($(DOLTLITE_ENABLE_REMOTES),1)
   DOLTLITE_REMOTE_OBJS = $(DOLTLITE_AUTH_OBJS) doltlite_remote.o \
                          doltlite_remote_ops.o \
                          doltlite_remote_sql.o doltlite_remote_sync_sql.o \
-                         doltlite_creds_sql.o doltlite_http_remote.o \
+                         doltlite_creds_sql.o doltlite_http_wire.o doltlite_http_remote.o \
                          doltlite_remotesrv.o doltlite_remotesrv_http.o
 else
   ifeq ($(DOLTLITE_ENABLE_REMOTES),0)

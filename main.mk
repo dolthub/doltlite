@@ -1823,7 +1823,13 @@ doltlite_remote_sync_sql.o:	$(TOP)/src/doltlite_remote_sync_sql.c $(TOP)/src/dol
 doltlite_creds_sql.o:	$(TOP)/src/doltlite_creds_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_creds_sql.c
 
+doltlite_http_wire.o:	$(TOP)/src/doltlite_http_wire.c \
+		$(TOP)/src/doltlite_http_wire.h \
+		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_http_wire.c
+
 doltlite_http_remote.o:	$(TOP)/src/doltlite_http_remote.c \
+		$(TOP)/src/doltlite_http_wire.h \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_http_remote.c
 
