@@ -3,6 +3,7 @@
 
 #include "doltlite_internal.h"
 #include "doltlite_merge_int.h"
+#include "doltlite_framed.h"
 
 typedef DoltliteConflictTable ConflictTableInfo;
 
@@ -21,6 +22,16 @@ struct ConflictSchemaSides {
 };
 
 /* Defined in doltlite_conflicts.c */
+sqlite3_int64 doltliteConflictRowid(const DoltliteConflictRow *cr);
+const DlFramedCodec *doltliteConflictCodec(void);
+void doltliteConflictsFreeTablesVoid(void *aTables, int nTables);
+int doltliteConflictsStoreBytes(
+  sqlite3 *db,
+  ChunkStore *cs,
+  const u8 *pData,
+  int nData,
+  int nTables
+);
 int doltliteConflictsLoadAll(
   sqlite3 *db,
   ChunkStore *cs,

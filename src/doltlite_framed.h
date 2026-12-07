@@ -189,6 +189,16 @@ typedef int (*DlFramedStoreBytes)(
 );
 typedef int (*DlCatalogGetHash)(sqlite3 *db, ProllyHash *pHash);
 typedef int (*DlCatalogSetHash)(sqlite3 *db, const ProllyHash *pHash);
+typedef void (*DlRowDeletesAfterTable)(
+  sqlite3 *db,
+  const char *zTableName,
+  const ProllyHash *pBeforeHash,
+  const ProllyHash *pAfterHash,
+  const i64 *aRowid,
+  int nRowid,
+  int nDeleted,
+  int bSuccess
+);
 
 int dlFramedSerialize(
   ChunkStore *cs,
@@ -241,7 +251,8 @@ void dlRowDeletesFinishStatement(
   const DlFramedCodec *pCodec,
   DlCatalogGetHash xGetCatalog,
   DlCatalogSetHash xSetCatalog,
-  DlFramedStoreBytes xStoreBytes
+  DlFramedStoreBytes xStoreBytes,
+  DlRowDeletesAfterTable xAfterTable
 );
 int dlRowDeletesVtabUpdate(
   sqlite3_vtab *pVtab,

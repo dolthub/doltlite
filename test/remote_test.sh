@@ -3175,6 +3175,51 @@ if ln -s "$SP/self.db" "$SP/self_link.db" 2>/dev/null && [ -L "$SP/self_link.db"
   fi
 fi
 
+echo "=== Lazy clone reports actionable diagnostic after origin force-push + GC (#3673) ==="
+LGC="$TMPDIR/lazy_gc_hazard_3673"
+mkdir -p "$LGC"
+"$DB" "$LGC/src.db" <<ENDSQL >/dev/null
+CREATE TABLE base(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO base VALUES(1,'keep');
+SELECT dolt_commit('-Am','c1 base');
+CREATE TABLE big(id INTEGER PRIMARY KEY, payload BLOB);
+INSERT INTO big VALUES(1, zeroblob(4096)),(2, zeroblob(4096));
+SELECT dolt_commit('-Am','c2 add big');
+SELECT dolt_remote('add','origin','file://$LGC/origin.db');
+SELECT dolt_push('origin','main');
+ENDSQL
+"$DB" "file:$LGC/lazy_cold.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','file://$LGC/origin.db');" >/dev/null
+"$DB" "file:$LGC/lazy_warm.db?lazy_origin=1" \
+  "SELECT dolt_clone('--lazy','file://$LGC/origin.db'); SELECT count(*) FROM base;" >/dev/null
+"$DB" "$LGC/src.db" <<'ENDSQL' >/dev/null
+SELECT dolt_reset('--hard','HEAD~1');
+SELECT dolt_push('origin','--force','main');
+ENDSQL
+"$DB" "$LGC/origin.db" "SELECT dolt_gc();" >/dev/null
+
+result=$("$DB" "file:$LGC/lazy_cold.db?lazy_origin=1" "SELECT count(*) FROM big;" 2>&1)
+rc=$?
+check "cold lazy clone fails cleanly after origin force-push + GC" "1" "$rc"
+check_match "cold lazy clone names missing chunk" "chunk source did not contain [0-9a-f]{40}" "$result"
+check_match "cold lazy clone mentions --lazy and dolt_gc()" "if this is a --lazy clone.*dolt_gc\(\)" "$result"
+
+result=$("$DB" "file:$LGC/lazy_warm.db?lazy_origin=1" "SELECT count(*) FROM big;" 2>&1)
+rc=$?
+check "warm lazy clone SELECT fails cleanly after origin force-push + GC" "1" "$rc"
+check_match "warm lazy clone SELECT names missing chunk" "chunk source did not contain [0-9a-f]{40}" "$result"
+check_match "warm lazy clone SELECT mentions --lazy and dolt_gc()" "if this is a --lazy clone.*dolt_gc\(\)" "$result"
+
+result=$("$DB" "file:$LGC/lazy_warm.db?lazy_origin=1" "PRAGMA integrity_check;" 2>&1)
+rc=$?
+check "warm lazy clone integrity_check fails cleanly after origin force-push + GC" "1" "$rc"
+check_match "warm lazy clone integrity_check includes failure prefix" "integrity check failed" "$result"
+check_match "warm lazy clone integrity_check names missing chunk" "chunk source did not contain [0-9a-f]{40}" "$result"
+check_match "warm lazy clone integrity_check mentions --lazy and dolt_gc()" "if this is a --lazy clone.*dolt_gc\(\)" "$result"
+
+result=$("$DB" "file:$LGC/lazy_warm.db?lazy_origin=1" "SELECT count(*) FROM base;" 2>&1)
+check "cached local table remains readable after origin GC" "1" "$result"
+
 echo ""
 echo "======================================="
 echo "Results: $pass passed, $fail failed"

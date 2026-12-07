@@ -328,6 +328,7 @@ struct IntegrityCheckCtx {
   Table *pTab;
   int nExpect;
   char *zWidthMsg;
+  char *zSourceMsg;
   ProllyHash *aPending;
   int nPending;
   int nAlloc;
@@ -419,7 +420,11 @@ static int integrityCheckChunkGraph(
     rc = chunkStoreGet(pCtx->pBt->pStore, &hash, &pData, &nData);
     if( rc==SQLITE_NOTFOUND || rc==SQLITE_CORRUPT ){
       char *zSourceErr = chunkStoreSourceTakeError(pCtx->pBt->pStore, 0);
-      sqlite3_free(zSourceErr);
+      if( zSourceErr && !pCtx->zSourceMsg ){
+        pCtx->zSourceMsg = zSourceErr;
+      }else{
+        sqlite3_free(zSourceErr);
+      }
       (*pCtx->pnErr)++;
       rc = SQLITE_OK;
       continue;
@@ -582,7 +587,15 @@ int sqlite3BtreeIntegrityCheck(
       if( (rc&0xff)==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
         goto integrity_done;
       }
-      if( rc!=SQLITE_OK ) nRow = 0;
+      if( rc!=SQLITE_OK ){
+        char *zSourceErr = chunkStoreSourceTakeError(pBt->pStore, 0);
+        if( zSourceErr && !ctx.zSourceMsg ){
+          ctx.zSourceMsg = zSourceErr;
+        }else{
+          sqlite3_free(zSourceErr);
+        }
+        nRow = 0;
+      }
       rc = SQLITE_OK;
       sqlite3VdbeMemSetInt64(&aCnt[i], nRow);
     }
@@ -617,6 +630,7 @@ integrity_done:
   if( rc!=SQLITE_OK ){
     /* OP_IntegrityCk always reads *pnErr and frees *pzOut; count this fail. */
     sqlite3_free(ctx.zWidthMsg);
+    sqlite3_free(ctx.zSourceMsg);
     if( pnErr ) *pnErr = nErr+1;
     if( pzOut ) *pzOut = 0;
     return rc;
@@ -625,15 +639,24 @@ integrity_done:
   if( pnErr ) *pnErr = nErr;
   if( pzOut ){
     if( nErr>0 ){
-      *pzOut = ctx.zWidthMsg ? ctx.zWidthMsg
-                            : sqlite3_mprintf("integrity check failed");
-      ctx.zWidthMsg = 0;
-      if( !*pzOut ) return SQLITE_NOMEM;
+      if( ctx.zWidthMsg ){
+        *pzOut = ctx.zWidthMsg;
+        ctx.zWidthMsg = 0;
+      }else if( ctx.zSourceMsg ){
+        *pzOut = sqlite3_mprintf("integrity check failed: %s", ctx.zSourceMsg);
+      }else{
+        *pzOut = sqlite3_mprintf("integrity check failed");
+      }
+      if( !*pzOut ){
+        sqlite3_free(ctx.zSourceMsg);
+        return SQLITE_NOMEM;
+      }
     }else{
       *pzOut = 0;
     }
   }
   sqlite3_free(ctx.zWidthMsg);
+  sqlite3_free(ctx.zSourceMsg);
 
   return SQLITE_OK;
 }

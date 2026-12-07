@@ -62,6 +62,36 @@ The optional `--revision` value resolves a branch, tag, commit hash, or
 ancestor expression once during the lazy clone. A branch selects its working
 set; every other revision opens a read-only detached snapshot at that commit.
 
+### Lazy Clones and Origin Garbage Collection
+
+> **Warning:** Like Git partial clones, a `--lazy` clone depends on `origin`
+> retaining the chunks referenced by the clone's commits until those chunks are
+> cached locally.
+
+`dolt_gc()` (and `VACUUM`) on `origin` only marks chunks reachable from
+`origin`'s own branches, tags, tracking refs, and working sets — `origin` does
+not track external lazy clones. If `origin` rewrites or drops history (for
+example via `dolt_reset('--hard', ...)`, `dolt_push(..., '--force', ...)`, or
+deleting a branch) and then runs [`dolt_gc()`](dolt_gc.md), any uncached chunks
+still referenced by a lazy clone are permanently reclaimed from `origin`.
+
+When that happens, reading affected tables or history — or running
+`PRAGMA integrity_check` — fails with:
+
+```text
+chunk source did not contain <hash> (if this is a --lazy clone, the origin may have rewritten history and run dolt_gc(); re-clone or fetch from an origin that retains the commit)
+```
+
+To avoid or recover from this hazard:
+
+- Use a full `dolt_clone(url)` (without `--lazy`) when a clone needs history
+  independent of `origin` garbage collection, or materialize a standalone copy
+  with `VACUUM INTO` while `origin` still holds the commits.
+- Avoid rewriting history and running `dolt_gc()` on a shared `origin` that
+  serves active `--lazy` clones.
+- If a lazy clone already hits a missing chunk, re-clone from `origin` or point
+  `origin` at a database that still retains the commit.
+
 `dolt_push('--all', remote)` pushes every local branch. It does not push
 tags, and the remote name is required. `dolt_fetch('--prune', remote)` drops
 tracking refs for branches the remote has deleted, and is refused when a

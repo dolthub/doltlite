@@ -2381,6 +2381,9 @@ static void testIntegrityErrorConsumed(
   check("integrity check requests a source chunk", pCtx->nGet>0);
   check("integrity check reports source-missing graph as a result",
         zIntegrity && strstr(zIntegrity, "integrity check failed")!=0);
+  check("integrity check surfaces missing-chunk origin GC diagnostic",
+        zIntegrity && strstr(zIntegrity, "chunk source did not contain")!=0
+        && strstr(zIntegrity, "dolt_gc()")!=0);
   rc = runToError(db, "SELECT abs(-9223372036854775808)", &zErr);
   check("handled integrity miss does not poison a later VDBE error",
         rc==SQLITE_ERROR && zErr && strstr(zErr, "integer overflow")!=0);
@@ -4278,6 +4281,129 @@ done_6160:
   dlTestRemoveDb(zQoLazy);
 }
 
+/* Regression test for #3673: when a lazy clone's origin rewrites history
+** (reset + force-push or reset) and runs dolt_gc(), cold reopen, SELECT on
+** uncached tables, and PRAGMA integrity_check(1) must all fail cleanly with
+** the actionable chunk-source diagnostic while cached local tables survive. */
+static void testLazyOriginForcePushGcDiagnostic(const char *zPrefix){
+  char zOrig[256], zCold[256], zWarm[256], zUri[320];
+  sqlite3 *orig = 0;
+  sqlite3 *lazy = 0;
+  char *zSql = 0;
+  char *zErr = 0;
+  char *zIntegrity = 0;
+  sqlite3_int64 cnt = 0;
+  int rc;
+
+  snprintf(zOrig, sizeof(zOrig), "%s_3673_orig.db", zPrefix);
+  snprintf(zCold, sizeof(zCold), "%s_3673_cold.db", zPrefix);
+  snprintf(zWarm, sizeof(zWarm), "%s_3673_warm.db", zPrefix);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zCold);
+  dlTestRemoveDb(zWarm);
+
+  rc = openDb(zOrig, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &orig);
+  if( rc==SQLITE_OK ){
+    rc = dlExecSql(orig,
+        "CREATE TABLE base(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO base VALUES(1,'keep');"
+        "SELECT dolt_commit('-Am','c1 base');"
+        "CREATE TABLE big(id INTEGER PRIMARY KEY, payload BLOB);"
+        "INSERT INTO big VALUES(1, zeroblob(4096)),(2, zeroblob(4096));"
+        "SELECT dolt_commit('-Am','c2 add big');");
+  }
+  check("3673 build origin with base and big tables", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_3673;
+  sqlite3_close(orig);
+  orig = 0;
+
+  zSql = sqlite3_mprintf("SELECT dolt_clone('--lazy','file://%s');", zOrig);
+  check("3673 build clone SQL", zSql!=0);
+  if( !zSql ) goto done_3673;
+
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zCold);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+              &lazy);
+  if( rc==SQLITE_OK ) rc = dlExecSql(lazy, zSql);
+  check("3673 create cold lazy clone", rc==SQLITE_OK);
+  if( lazy ){ sqlite3_close(lazy); lazy = 0; }
+  if( rc!=SQLITE_OK ) goto done_3673;
+
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zWarm);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+              &lazy);
+  if( rc==SQLITE_OK ) rc = dlExecSql(lazy, zSql);
+  if( rc==SQLITE_OK ) rc = queryInt64(lazy, "SELECT count(*) FROM base", &cnt);
+  check("3673 create warm lazy clone caching base", rc==SQLITE_OK && cnt==1);
+  if( lazy ){ sqlite3_close(lazy); lazy = 0; }
+  if( rc!=SQLITE_OK ) goto done_3673;
+
+  /* Origin rewrites history to drop commit 2 and garbage-collects. */
+  rc = openDb(zOrig, SQLITE_OPEN_READWRITE, &orig);
+  if( rc==SQLITE_OK ){
+    rc = dlExecSql(orig,
+        "SELECT dolt_reset('--hard','HEAD~1');"
+        "SELECT dolt_gc();");
+  }
+  check("3673 origin reset --hard HEAD~1 + dolt_gc()", rc==SQLITE_OK);
+  if( orig ){ sqlite3_close(orig); orig = 0; }
+  if( rc!=SQLITE_OK ) goto done_3673;
+
+  /* 1) Cold lazy clone fails at open with the actionable diagnostic. */
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zCold);
+  rc = sqlite3_open_v2(zUri, &lazy, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, 0);
+  {
+    const char *zOpenErr = lazy ? sqlite3_errmsg(lazy) : 0;
+    check("3673 cold reopen fails cleanly with SQLITE_CORRUPT",
+          (rc & 0xff)==SQLITE_CORRUPT);
+    check("3673 cold reopen surfaces chunk source + dolt_gc() diagnostic",
+          zOpenErr && strstr(zOpenErr, "chunk source did not contain")!=0
+          && strstr(zOpenErr, "--lazy")!=0
+          && strstr(zOpenErr, "dolt_gc()")!=0);
+  }
+  if( lazy ){ sqlite3_close(lazy); lazy = 0; }
+
+  /* 2) Warm lazy clone opens, SELECT on big fails with actionable diagnostic,
+  ** PRAGMA integrity_check(1) reports it, and cached base still reads cleanly. */
+  snprintf(zUri, sizeof(zUri), "file:%s?lazy_origin=1", zWarm);
+  rc = openDb(zUri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, &lazy);
+  check("3673 warm lazy clone reopens after origin GC", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done_3673;
+
+  rc = runToError(lazy, "SELECT count(*) FROM big", &zErr);
+  check("3673 warm SELECT on uncached big fails with NOTFOUND",
+        (rc & 0xff)==SQLITE_NOTFOUND);
+  check("3673 warm SELECT surfaces chunk source + dolt_gc() diagnostic",
+        zErr && strstr(zErr, "chunk source did not contain")!=0
+        && strstr(zErr, "--lazy")!=0
+        && strstr(zErr, "dolt_gc()")!=0);
+  sqlite3_free(zErr);
+  zErr = 0;
+
+  rc = queryText(lazy, "PRAGMA integrity_check(1)", &zIntegrity);
+  check("3673 warm PRAGMA integrity_check(1) returns diagnostic row",
+        rc==SQLITE_OK && zIntegrity
+        && strstr(zIntegrity, "integrity check failed")!=0
+        && strstr(zIntegrity, "chunk source did not contain")!=0
+        && strstr(zIntegrity, "dolt_gc()")!=0);
+  sqlite3_free(zIntegrity);
+  zIntegrity = 0;
+
+  rc = queryInt64(lazy, "SELECT count(*) FROM base", &cnt);
+  check("3673 cached base table remains readable without corruption",
+        rc==SQLITE_OK && cnt==1);
+
+done_3673:
+  sqlite3_free(zSql);
+  sqlite3_free(zErr);
+  sqlite3_free(zIntegrity);
+  if( lazy ) sqlite3_close(lazy);
+  if( orig ) sqlite3_close(orig);
+  dlTestRemoveDb(zOrig);
+  dlTestRemoveDb(zCold);
+  dlTestRemoveDb(zWarm);
+}
+
 int main(void){
   sqlite3 *sourceDb = 0;
   SourceCtx source;
@@ -4414,6 +4540,7 @@ int main(void){
   testLazyExportMaterialization(zPrefix);
   testLazyConcurrentGcPeerNotWedged(zPrefix);
   testLazyReadOnlyDirAndQueryOnly(zPrefix);
+  testLazyOriginForcePushGcDiagnostic(zPrefix);
 
 test_done:
   sourceClose(&source);

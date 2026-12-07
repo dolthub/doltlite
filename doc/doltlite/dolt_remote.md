@@ -94,6 +94,7 @@ when it cannot fast-forward, conflicts included.
 | `database is not empty — clone into a fresh database` | `dolt_clone` into a database with tables or commits |
 | `clone failed (graph changed during install; retry)` | a peer collected the synced chunks before the clone installed its refs. Retry the clone |
 | `clone failed` | source unreachable or not a DoltLite database |
+| `chunk source did not contain <hash> (if this is a --lazy clone, the origin may have rewritten history and run dolt_gc(); re-clone or fetch from an origin that retains the commit)` | a `--lazy` clone requested an uncached chunk that `origin` no longer holds, such as after a history rewrite and [`dolt_gc`](dolt_gc.md) on `origin` |
 | `DoltLite remotes are disabled in this build` | built with `DOLTLITE_ENABLE_REMOTES=0` |
 
 ## Push options
@@ -179,6 +180,15 @@ and rejects replacement or deletion of an existing tag.
   behaviour in a new process; `--revision` picks the branch to check out, or a
   read-only snapshot for a tag or commit. A divergent pull on a lazy clone is
   refused until the store is fully materialized.
+- Like Git partial clones, a `--lazy` clone relies on `origin` keeping the
+  chunks reachable from the clone's refs until they are cached locally. If
+  `origin` rewrites or drops history (`dolt_reset`, `dolt_push --force`) and
+  runs [`dolt_gc`](dolt_gc.md), uncached chunks become unreadable and queries
+  or `PRAGMA integrity_check` fail with `chunk source did not contain <hash>`.
+  Use a full clone (or materialize via `VACUUM INTO`) when you need history
+  independent of `origin` GC, and avoid force-push plus GC on shared lazy
+  origins. See
+  [Lazy Clones and Origin Garbage Collection](remotes.md#lazy-clones-and-origin-garbage-collection).
 - Fetch and pull install remote tags whose commits were fetched, replacing a
   same-named local tag when the remote value differs.
 - `dolt_push('--all', remote)` pushes every local branch to that remote.

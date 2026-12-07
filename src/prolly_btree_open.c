@@ -1042,7 +1042,14 @@ int sqlite3BtreeOpen(
   int vfsFlags
 ){
   int rc = prollyBtreeOpenImpl(pVfs, zFilename, db, ppBtree, flags, vfsFlags);
-  return rc==SQLITE_NOTFOUND ? SQLITE_CORRUPT : rc;
+  if( rc==SQLITE_NOTFOUND ){
+    if( db && db->errCode==SQLITE_NOTFOUND && db->pErr
+     && sqlite3_value_type(db->pErr)==SQLITE_TEXT ){
+      db->errCode = SQLITE_CORRUPT;
+    }
+    return SQLITE_CORRUPT;
+  }
+  return rc;
 }
 
 static void doltiteEngineFunc(
