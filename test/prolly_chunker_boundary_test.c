@@ -2372,6 +2372,67 @@ static void test_delete_insert_pair_fused(void){
   runPairFuzzSuite("uncached_blobkey", PROLLY_NODE_BLOBKEY,  800,  60, 1, 0, 0, 0x66666666ULL);
 }
 
+static u64 b3FuzzNext(u64 *pState){
+  u64 x = *pState;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *pState = x;
+  return x;
+}
+
+static void test_blake3_hash_many_differential(void){
+  static const int aEdgeLens[] = {
+    0, 1, 63, 64, 65, 127, 128, 129, 511, 1023, 1024, 1025,
+    1087, 1088, 1089, 1500, 2047, 2048, 2049, 3712, 4095, 4096,
+    4097, 8192, 8193, 16384, 16385
+  };
+  const int nEdge = (int)(sizeof(aEdgeLens)/sizeof(aEdgeLens[0]));
+  u64 rng = 0x517cc1b727220a95ULL;
+  u8 *pPool = (u8*)malloc(32 * 17000);
+  int mismatches = 0;
+  int batch;
+
+  check("blake3_many_diff_alloc", pPool != 0);
+  if( !pPool ) return;
+
+  for(batch = 0; batch < 1200; batch++){
+    const u8 *apData[32];
+    int anData[32];
+    ProllyHash aMany[32];
+    int nBatch = (batch < 32) ? (batch + 1) : (1 + (int)(b3FuzzNext(&rng) % 24));
+    int i;
+
+    for(i = 0; i < nBatch; i++){
+      int len;
+      u8 *dst = pPool + (size_t)i * 17000;
+      int j;
+      if( batch < 100 || (b3FuzzNext(&rng) & 1) ){
+        len = aEdgeLens[b3FuzzNext(&rng) % (u64)nEdge];
+      }else{
+        len = 1025 + (int)(b3FuzzNext(&rng) % 15360);
+      }
+      for(j = 0; j < len; j++){
+        dst[j] = (u8)((j * 131 + i * 17 + batch * 7) ^ (int)(b3FuzzNext(&rng) & 0xff));
+      }
+      apData[i] = dst;
+      anData[i] = len;
+    }
+
+    prollyHashComputeMany(apData, anData, nBatch, aMany);
+    for(i = 0; i < nBatch; i++){
+      ProllyHash scalar;
+      prollyHashCompute(apData[i], anData[i], &scalar);
+      if( memcmp(aMany[i].data, scalar.data, PROLLY_HASH_SIZE) != 0 ){
+        mismatches++;
+      }
+    }
+  }
+
+  check("blake3_many_diff_1200_batches", mismatches == 0);
+  free(pPool);
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -2391,6 +2452,7 @@ int main(void){
   test_append_history();
   test_mutate_corrupt_validation();
   test_delete_insert_pair_fused();
+  test_blake3_hash_many_differential();
 
   return dlTestSummary();
 }

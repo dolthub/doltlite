@@ -56,6 +56,28 @@ int prollyHashIsEmpty(const ProllyHash *h){
 #define PROLLY_WEIBULL_L  4096.0
 #define PROLLY_MAX_U32    4294967295.0
 
+#if defined(__GNUC__) || defined(__clang__)
+static SQLITE_NOINLINE void prollyWeibullInit(
+  double *aWeibull,
+  int *pInitState
+){
+  int expected = 0;
+  if( __atomic_compare_exchange_n(pInitState, &expected, 1, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ){
+    u32 i;
+    for(i=0; i<=PROLLY_CHUNK_MAX; i++){
+      double pow = (double)i / PROLLY_WEIBULL_L;
+      aWeibull[i] = -expm1(-(pow * pow * pow * pow));
+    }
+    __atomic_store_n(pInitState, 2, __ATOMIC_RELEASE);
+  }else{
+    while( __atomic_load_n(pInitState, __ATOMIC_ACQUIRE)!=2 ){
+      /* Another thread is initializing the table. */
+    }
+  }
+}
+#endif
+
 int prollyWeibullCheck(i64 size, i64 thisSize, u32 hash){
 #if defined(__GNUC__) || defined(__clang__)
   static double aWeibull[PROLLY_CHUNK_MAX + 1];
@@ -73,21 +95,8 @@ int prollyWeibullCheck(i64 size, i64 thisSize, u32 hash){
   if( size <= 0 || thisSize <= 0 ) return 0;
   if( thisSize > size ) thisSize = size;
 #if defined(__GNUC__) || defined(__clang__)
-  if( __atomic_load_n(&initState, __ATOMIC_ACQUIRE)!=2 ){
-    int expected = 0;
-    if( __atomic_compare_exchange_n(&initState, &expected, 1, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ){
-      u32 i;
-      for(i=0; i<=PROLLY_CHUNK_MAX; i++){
-        double pow = (double)i / PROLLY_WEIBULL_L;
-        aWeibull[i] = -expm1(-(pow * pow * pow * pow));
-      }
-      __atomic_store_n(&initState, 2, __ATOMIC_RELEASE);
-    }else{
-      while( __atomic_load_n(&initState, __ATOMIC_ACQUIRE)!=2 ){
-        /* Another thread is initializing the table. */
-      }
-    }
+  if( __builtin_expect(__atomic_load_n(&initState, __ATOMIC_ACQUIRE)!=2, 0) ){
+    prollyWeibullInit(aWeibull, &initState);
   }
 
   assert( size <= PROLLY_CHUNK_MAX );
@@ -102,10 +111,10 @@ int prollyWeibullCheck(i64 size, i64 thisSize, u32 hash){
   end = -expm1(-(pow * pow * pow * pow));
 #endif
 
-  p = (double)hash / PROLLY_MAX_U32;
   d = 1.0 - start;
   if( d <= 0.0 ) return 1;
 
+  p = (double)hash / PROLLY_MAX_U32;
   target = (end - start) / d;
   return p < target;
 }

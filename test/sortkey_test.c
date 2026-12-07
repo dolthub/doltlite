@@ -669,6 +669,456 @@ static void testVarint32Overflow(void){
   sqlite3_free(pDesc);
 }
 
+static u64 skFuzzRng(u64 *pState){
+  u64 x = *pState;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *pState = x;
+  return x;
+}
+
+static int skPutVarint(u8 *p, u64 v){
+  u8 tmp[9];
+  int n = 0;
+  int i;
+  if( v <= 0x7f ){
+    p[0] = (u8)v;
+    return 1;
+  }
+  do {
+    tmp[n++] = (u8)(v & 0x7f);
+    v >>= 7;
+  } while( v > 0 );
+  for(i = 0; i < n; i++){
+    p[i] = tmp[n - 1 - i] | (i + 1 < n ? 0x80 : 0);
+  }
+  return n;
+}
+
+/* Reference ASC/BINARY sortkey encoder for a single field, independent of the
+** single-pass implementation in sortkey.c. */
+static int refEncodeFieldAsc(
+  u32 st, const u8 *pData, u32 nData, u8 *pOut
+){
+  if( st == 0 || st == 10 || st == 11 ){
+    pOut[0] = SORTKEY_NULL;
+    return 1;
+  }
+  if( st == 7 ){
+    u8 buf[8];
+    int i;
+    pOut[0] = SORTKEY_NUM;
+    memcpy(buf, pData, 8);
+    if( buf[0]==0x80 && buf[1]==0 && buf[2]==0 && buf[3]==0
+     && buf[4]==0 && buf[5]==0 && buf[6]==0 && buf[7]==0 ){
+      buf[0] = 0;
+    }
+    if( buf[0] & 0x80 ){
+      for(i = 0; i < 8; i++) buf[i] = (u8)~buf[i];
+    }else{
+      buf[0] ^= 0x80;
+    }
+    memcpy(pOut + 1, buf, 8);
+    return 9;
+  }
+  if( st <= 6 || st == 8 || st == 9 ){
+    i64 v;
+    double d;
+    int exact;
+    int above = 0;
+    u64 x;
+    u8 buf[8];
+    int i;
+    if( st == 8 ) v = 0;
+    else if( st == 9 ) v = 1;
+    else {
+      u64 uv = (pData[0] & 0x80) ? ~(u64)0 : 0;
+      u32 j;
+      for(j = 0; j < nData; j++) uv = (uv << 8) | pData[j];
+      v = (i64)uv;
+    }
+    d = (double)v;
+    exact = d >= -9223372036854775808.0 && d < 9223372036854775808.0
+         && ((i64)d) == v;
+    if( !exact ){
+      if( d >= 9223372036854775808.0 ) above = 1;
+      else if( d >= -9223372036854775808.0 ) above = ((i64)d) > v;
+    }
+    memcpy(&x, &d, 8);
+    if( above ){
+      if( x & ((u64)1 << 63) ) x++; else x--;
+    }
+    for(i = 0; i < 8; i++) buf[i] = (u8)(x >> (56 - i * 8));
+    if( buf[0] & 0x80 ){
+      for(i = 0; i < 8; i++) buf[i] = (u8)~buf[i];
+    }else{
+      buf[0] ^= 0x80;
+    }
+    pOut[0] = SORTKEY_NUM;
+    memcpy(pOut + 1, buf, 8);
+    if( !exact ){
+      u64 u = ((u64)v) ^ ((u64)1 << 63);
+      pOut[9] = 0x80;
+      for(i = 0; i < 8; i++) pOut[10 + i] = (u8)(u >> (56 - i * 8));
+      return 18;
+    }
+    return 9;
+  }
+  {
+    int pos = 0;
+    u32 j;
+    pOut[pos++] = (st & 1) ? SORTKEY_TEXT : SORTKEY_BLOB;
+    for(j = 0; j < nData; j++){
+      if( pData[j] == 0x00 ){
+        pOut[pos++] = 0x00;
+        pOut[pos++] = 0x01;
+      }else{
+        pOut[pos++] = pData[j];
+      }
+    }
+    pOut[pos++] = 0x00;
+    pOut[pos++] = 0x00;
+    return pos;
+  }
+}
+
+static void testSinglePassDifferentialFuzz(void){
+  static const i64 aEdgeInts[] = {
+    0, 1, -1, 127, -128, 128, -129, 32767, -32768, 8388607, -8388608,
+    2147483647LL, -2147483648LL, 140737488355327LL, -140737488355328LL,
+    9007199254740991LL, 9007199254740992LL, 9007199254740993LL,
+    -9007199254740991LL, -9007199254740992LL, -9007199254740993LL,
+    (1LL << 54), -(1LL << 54), (1LL << 54) + 1,
+    9223372036854775807LL, (-9223372036854775807LL - 1)
+  };
+  static const u64 aEdgeRealBits[] = {
+    0x0000000000000000ULL, /* +0.0 */
+    0x8000000000000000ULL, /* -0.0 */
+    0x3ff0000000000000ULL, /* +1.0 */
+    0xbff0000000000000ULL, /* -1.0 */
+    0x3ff8000000000000ULL, /* +1.5 */
+    0x0000000000000001ULL, /* +min subnormal */
+    0x8000000000000001ULL, /* -min subnormal */
+    0x7ff0000000000000ULL, /* +Inf */
+    0xfff0000000000000ULL, /* -Inf */
+    0x7ff8000000000000ULL, /* +qNaN */
+    0xfff8000000000001ULL  /* -qNaN */
+  };
+  u64 rng = 0x9e3779b97f4a7c15ULL;
+  u8 *pRec = (u8*)sqlite3_malloc(8192);
+  u8 *pRef = (u8*)sqlite3_malloc(16384);
+  u8 *pBuf = 0;
+  u8 *pLocalHeap = 0;
+  u8 *pMemBuf = 0;
+  int nBufAlloc = 0, nLocalHeapAlloc = 0, nMemAlloc = 0;
+  int mismatches = 0;
+  int iter;
+
+  check("fuzz_alloc", pRec!=0 && pRef!=0);
+  if( !pRec || !pRef ){
+    sqlite3_free(pRec);
+    sqlite3_free(pRef);
+    return;
+  }
+
+  for(iter = 0; iter < 600; iter++){
+    int nFields = 1 + (int)(skFuzzRng(&rng) % 6);
+    u32 aSt[6];
+    u32 aLen[6];
+    u8 aBody[6][400];
+    Mem aMem[6];
+    u8 hdrBuf[64];
+    int hdrBodyLen = 0;
+    int hdrLenSize;
+    int recPos;
+    int f;
+    int nPrefix;
+
+    memset(aMem, 0, sizeof(aMem));
+    for(f = 0; f < nFields; f++){
+      int kind = (iter < 50 && f == 0) ? (iter % 7) : (int)(skFuzzRng(&rng) % 7);
+      if( kind == 0 ){
+        /* NULL */
+        aSt[f] = 0;
+        aLen[f] = 0;
+        aMem[f].flags = MEM_Null;
+      }else if( kind == 1 || kind == 2 ){
+        /* INTEGER (edge values + random) */
+        i64 v = (kind == 1)
+          ? aEdgeInts[skFuzzRng(&rng) % (sizeof(aEdgeInts)/sizeof(aEdgeInts[0]))]
+          : (i64)skFuzzRng(&rng);
+        int i;
+        if( v == 0 ){ aSt[f] = 8; aLen[f] = 0; }
+        else if( v == 1 ){ aSt[f] = 9; aLen[f] = 0; }
+        else if( v >= -128 && v <= 127 ){ aSt[f] = 1; aLen[f] = 1; }
+        else if( v >= -32768 && v <= 32767 ){ aSt[f] = 2; aLen[f] = 2; }
+        else if( v >= -8388608 && v <= 8388607 ){ aSt[f] = 3; aLen[f] = 3; }
+        else if( v >= -2147483648LL && v <= 2147483647LL ){ aSt[f] = 4; aLen[f] = 4; }
+        else if( v >= -140737488355328LL && v <= 140737488355327LL ){ aSt[f] = 5; aLen[f] = 6; }
+        else { aSt[f] = 6; aLen[f] = 8; }
+        {
+          u64 uv = (u64)v;
+          for(i = (int)aLen[f] - 1; i >= 0; i--){
+            aBody[f][i] = (u8)(uv & 0xff);
+            uv >>= 8;
+          }
+        }
+        aMem[f].flags = (skFuzzRng(&rng) & 7) == 0 ? MEM_IntReal : MEM_Int;
+        aMem[f].u.i = v;
+      }else if( kind == 3 ){
+        /* REAL */
+        u64 bits = aEdgeRealBits[skFuzzRng(&rng) % (sizeof(aEdgeRealBits)/sizeof(aEdgeRealBits[0]))];
+        int i;
+        aSt[f] = 7;
+        aLen[f] = 8;
+        for(i = 0; i < 8; i++) aBody[f][i] = (u8)(bits >> (56 - i * 8));
+        aMem[f].flags = MEM_Real;
+        memcpy(&aMem[f].u.r, &bits, 8);
+      }else{
+        /* TEXT (kind 4, 5) or BLOB (kind 6), including empty, NUL-free, NUL-heavy, >256B */
+        int isText = (kind != 6);
+        int mode = (int)(skFuzzRng(&rng) % 5);
+        u32 len;
+        u32 j;
+        if( mode == 0 ) len = 0;
+        else if( mode == 1 ) len = 1 + (u32)(skFuzzRng(&rng) % 48);
+        else if( mode == 2 ) len = 1 + (u32)(skFuzzRng(&rng) % 48);
+        else if( mode == 3 ) len = 260 + (u32)(skFuzzRng(&rng) % 120);
+        else len = 1 + (u32)(skFuzzRng(&rng) % 16);
+        for(j = 0; j < len; j++){
+          if( mode == 1 ){
+            aBody[f][j] = (u8)('a' + (skFuzzRng(&rng) % 26));
+          }else if( mode == 4 ){
+            aBody[f][j] = 0x00;
+          }else{
+            u8 b = (u8)(skFuzzRng(&rng) & 0xff);
+            if( (skFuzzRng(&rng) % 5) == 0 ) b = 0x00;
+            aBody[f][j] = b;
+          }
+        }
+        aLen[f] = len;
+        aSt[f] = len * 2u + (isText ? 13u : 12u);
+        aMem[f].flags = isText ? MEM_Str : MEM_Blob;
+        aMem[f].z = (char*)aBody[f];
+        aMem[f].n = (int)len;
+      }
+      hdrBodyLen += skPutVarint(hdrBuf + hdrBodyLen, aSt[f]);
+    }
+
+    hdrLenSize = 1;
+    if( hdrBodyLen + 1 >= 128 ) hdrLenSize = 2;
+    recPos = skPutVarint(pRec, (u64)(hdrBodyLen + hdrLenSize));
+    memcpy(pRec + recPos, hdrBuf, (size_t)hdrBodyLen);
+    recPos += hdrBodyLen;
+    for(f = 0; f < nFields; f++){
+      if( aLen[f] > 0 ){
+        memcpy(pRec + recPos, aBody[f], aLen[f]);
+        recPos += (int)aLen[f];
+      }
+    }
+
+    for(nPrefix = 0; nPrefix <= nFields; nPrefix++){
+      int nUse = (nPrefix == 0) ? nFields : nPrefix;
+      int refLen = 0;
+      int nOutBuf = 0, nOutLoc = 0, nOutSmall = 0, nOutMem = 0;
+      const u8 *pOutLoc = 0;
+      const u8 *pOutSmall = 0;
+      u8 aLocal128[128];
+      u8 aLocal8[8];
+      int hasRealRef = 0, hasRealLoc = -1, hasRealSmall = -1;
+      int rc1, rc2, rc3, rc4;
+
+      for(f = 0; f < nUse; f++){
+        if( aSt[f] == 7 ) hasRealRef = 1;
+        refLen += refEncodeFieldAsc(aSt[f], aBody[f], aLen[f], pRef + refLen);
+      }
+
+      rc1 = sortKeyFromRecordPrefixCollBuffer(
+          pRec, recPos, nPrefix, 0, &pBuf, &nBufAlloc, &nOutBuf);
+      rc2 = sortKeyFromRecordPrefixCollLocal(
+          pRec, recPos, nPrefix, 0, aLocal128, (int)sizeof(aLocal128),
+          &pLocalHeap, &nLocalHeapAlloc, &pOutLoc, &nOutLoc, &hasRealLoc);
+      rc3 = sortKeyFromRecordPrefixCollLocal(
+          pRec, recPos, nPrefix, 0, aLocal8, (int)sizeof(aLocal8),
+          &pLocalHeap, &nLocalHeapAlloc, &pOutSmall, &nOutSmall, &hasRealSmall);
+      rc4 = sortKeyFromMemPrefixCollBuffer(
+          aMem, nFields, nPrefix, 0, &pMemBuf, &nMemAlloc, &nOutMem);
+
+      if( rc1!=SQLITE_OK || rc2!=SQLITE_OK || rc3!=SQLITE_OK || rc4!=SQLITE_OK
+       || nOutBuf!=refLen || nOutLoc!=refLen || nOutSmall!=refLen || nOutMem!=refLen
+       || memcmp(pBuf, pRef, (size_t)refLen)!=0
+       || memcmp(pOutLoc, pRef, (size_t)refLen)!=0
+       || memcmp(pOutSmall, pRef, (size_t)refLen)!=0
+       || memcmp(pMemBuf, pRef, (size_t)refLen)!=0
+       || hasRealLoc!=hasRealRef || hasRealSmall!=hasRealRef ){
+        mismatches++;
+      }
+    }
+  }
+
+  check("singlepass_diff_fuzz_600_records", mismatches == 0);
+  sqlite3_free(pRec);
+  sqlite3_free(pRef);
+  sqlite3_free(pBuf);
+  sqlite3_free(pLocalHeap);
+  sqlite3_free(pMemBuf);
+}
+
+typedef struct HookLog HookLog;
+struct HookLog {
+  int count;
+  i64 lastRowid;
+};
+
+static void testUpdateHookCb(
+  void *pArg, int op, const char *zDb, const char *zTab, sqlite3_int64 rowid
+){
+  HookLog *p = (HookLog*)pArg;
+  (void)op; (void)zDb; (void)zTab;
+  p->count++;
+  p->lastRowid = rowid;
+}
+
+static i64 queryInt64(sqlite3 *db, const char *zSql){
+  sqlite3_stmt *pStmt = 0;
+  i64 v = -999999999LL;
+  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0) == SQLITE_OK ){
+    if( sqlite3_step(pStmt) == SQLITE_ROW ){
+      v = sqlite3_column_int64(pStmt, 0);
+    }
+  }
+  sqlite3_finalize(pStmt);
+  return v;
+}
+
+static void testLastInsertRowidReuse(void){
+  sqlite3 *db = 0;
+  HookLog hook;
+  int rc;
+
+  memset(&hook, 0, sizeof(hook));
+  rc = sqlite3_open(":memory:", &db);
+  check("rowid_reuse_open", rc == SQLITE_OK && db != 0);
+  if( rc != SQLITE_OK ) return;
+  sqlite3_update_hook(db, testUpdateHookCb, &hook);
+
+  /* 1. TEXT PK with payload + secondary index */
+  check("rowid_reuse_ddl_textpk",
+        sqlite3_exec(db,
+          "CREATE TABLE t_text(id TEXT PRIMARY KEY, k INT, pad TEXT);"
+          "CREATE INDEX k_idx ON t_text(k);", 0, 0, 0) == SQLITE_OK);
+  hook.count = 0;
+  check("rowid_reuse_ins_textpk",
+        sqlite3_exec(db, "INSERT INTO t_text VALUES('uuid-0001', 42, 'hello');",
+                     0, 0, 0) == SQLITE_OK);
+  {
+    i64 apiRowid = sqlite3_last_insert_rowid(db);
+    i64 sqlRowid = queryInt64(db, "SELECT rowid FROM t_text WHERE id='uuid-0001'");
+    check("rowid_reuse_textpk_match",
+          apiRowid > 0 && apiRowid == sqlRowid && hook.count == 1
+          && hook.lastRowid == apiRowid);
+  }
+
+  /* 2. Single-column TEXT PK (splitKey == 0) */
+  check("rowid_reuse_ddl_text1",
+        sqlite3_exec(db, "CREATE TABLE t_text1(id TEXT PRIMARY KEY);", 0, 0, 0) == SQLITE_OK);
+  hook.count = 0;
+  check("rowid_reuse_ins_text1",
+        sqlite3_exec(db, "INSERT INTO t_text1 VALUES('only-col');", 0, 0, 0) == SQLITE_OK);
+  {
+    i64 apiRowid = sqlite3_last_insert_rowid(db);
+    i64 sqlRowid = queryInt64(db, "SELECT rowid FROM t_text1 WHERE id='only-col'");
+    check("rowid_reuse_text1_match",
+          apiRowid > 0 && apiRowid == sqlRowid && hook.count == 1
+          && hook.lastRowid == apiRowid);
+  }
+
+  /* 3. BLOB PK with embedded NULs + secondary index */
+  check("rowid_reuse_ddl_blobpk",
+        sqlite3_exec(db,
+          "CREATE TABLE t_blob(id BLOB PRIMARY KEY, k INT);"
+          "CREATE INDEX kb_idx ON t_blob(k);", 0, 0, 0) == SQLITE_OK);
+  hook.count = 0;
+  check("rowid_reuse_ins_blobpk",
+        sqlite3_exec(db, "INSERT INTO t_blob VALUES(X'0000000000010203', 99);",
+                     0, 0, 0) == SQLITE_OK);
+  {
+    i64 apiRowid = sqlite3_last_insert_rowid(db);
+    i64 sqlRowid = queryInt64(db, "SELECT rowid FROM t_blob WHERE k=99");
+    check("rowid_reuse_blobpk_match",
+          apiRowid > 0 && apiRowid == sqlRowid && hook.count == 1
+          && hook.lastRowid == apiRowid);
+  }
+
+  /* 4. TEXT PK with NOCASE and DESC */
+  check("rowid_reuse_ddl_nocase_desc",
+        sqlite3_exec(db,
+          "CREATE TABLE t_nc(id TEXT COLLATE NOCASE, v INT, PRIMARY KEY(id DESC));",
+          0, 0, 0) == SQLITE_OK);
+  hook.count = 0;
+  check("rowid_reuse_ins_nocase_desc",
+        sqlite3_exec(db, "INSERT INTO t_nc VALUES('AbCdEf', 7);", 0, 0, 0) == SQLITE_OK);
+  {
+    i64 apiRowid = sqlite3_last_insert_rowid(db);
+    i64 sqlRowid = queryInt64(db, "SELECT rowid FROM t_nc WHERE v=7");
+    check("rowid_reuse_nocase_desc_match",
+          apiRowid > 0 && apiRowid == sqlRowid && hook.count == 1
+          && hook.lastRowid == apiRowid);
+  }
+
+  /* 5. Composite PK (INT, TEXT) with rowid + secondary index */
+  check("rowid_reuse_ddl_comp",
+        sqlite3_exec(db,
+          "CREATE TABLE t_comp(a INT, b TEXT, c INT, PRIMARY KEY(a, b));"
+          "CREATE INDEX kc_idx ON t_comp(c);", 0, 0, 0) == SQLITE_OK);
+  hook.count = 0;
+  check("rowid_reuse_ins_comp",
+        sqlite3_exec(db, "INSERT INTO t_comp VALUES(10, 'key-b', 55);", 0, 0, 0) == SQLITE_OK);
+  {
+    i64 apiRowid = sqlite3_last_insert_rowid(db);
+    i64 sqlRowid = queryInt64(db, "SELECT rowid FROM t_comp WHERE a=10 AND b='key-b'");
+    check("rowid_reuse_comp_match",
+          apiRowid > 0 && apiRowid == sqlRowid && hook.count == 1
+          && hook.lastRowid == apiRowid);
+  }
+
+  /* 6. INTEGER PRIMARY KEY & REAL PRIMARY KEY */
+  check("rowid_reuse_ddl_int_real",
+        sqlite3_exec(db,
+          "CREATE TABLE t_int(id INTEGER PRIMARY KEY, v TEXT);"
+          "CREATE TABLE t_real(id REAL PRIMARY KEY, v TEXT);", 0, 0, 0) == SQLITE_OK);
+  check("rowid_reuse_ins_int",
+        sqlite3_exec(db, "INSERT INTO t_int VALUES(12345, 'x');", 0, 0, 0) == SQLITE_OK);
+  check("rowid_reuse_int_match", sqlite3_last_insert_rowid(db) == 12345);
+  check("rowid_reuse_ins_real_int",
+        sqlite3_exec(db, "INSERT INTO t_real VALUES(77.0, 'y');", 0, 0, 0) == SQLITE_OK);
+  check("rowid_reuse_real_int_match",
+        sqlite3_last_insert_rowid(db) == 77
+        && queryInt64(db, "SELECT rowid FROM t_real WHERE v='y'") == 77);
+  check("rowid_reuse_ins_real_frac",
+        sqlite3_exec(db, "INSERT INTO t_real VALUES(3.5, 'z');", 0, 0, 0) == SQLITE_OK);
+  {
+    i64 apiRowid = sqlite3_last_insert_rowid(db);
+    i64 sqlRowid = queryInt64(db, "SELECT rowid FROM t_real WHERE v='z'");
+    check("rowid_reuse_real_frac_match", apiRowid > 0 && apiRowid == sqlRowid);
+  }
+
+  /* 7. WITHOUT ROWID must NOT change last_insert_rowid() */
+  {
+    i64 before = sqlite3_last_insert_rowid(db);
+    check("rowid_reuse_ddl_wor",
+          sqlite3_exec(db,
+            "CREATE TABLE t_wor(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;",
+            0, 0, 0) == SQLITE_OK);
+    check("rowid_reuse_ins_wor",
+          sqlite3_exec(db, "INSERT INTO t_wor VALUES('wor-1', 1);", 0, 0, 0) == SQLITE_OK);
+    check("rowid_reuse_wor_unchanged", sqlite3_last_insert_rowid(db) == before);
+  }
+
+  sqlite3_close(db);
+}
+
 int main(void){
   check("install_oom_getmalloc",
         sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK);
@@ -682,5 +1132,7 @@ int main(void){
   testMemSerialTypeOverflow();
   testMemZeroOom();
   testVarint32Overflow();
+  testSinglePassDifferentialFuzz();
+  testLastInsertRowidReuse();
   return dlTestSummary();
 }
