@@ -90,6 +90,12 @@ K="$TMPROOT/k.db"
 "$DOLTLITE" "$K" "CREATE TABLE t(id INTEGER PRIMARY KEY); SELECT dolt_config('user.signingkey','CONFIGKEY'); SELECT dolt_commit('-Am','flag key','-S','FLAGKEY'); INSERT INTO t VALUES(1); SELECT dolt_commit('-S','-am','config key');" >/dev/null 2>&1
 out=$("$DOLTLITE" "$K" "SELECT dolt_signature('HEAD~1') LIKE 'FAKESIG key=FLAGKEY bytes=%', dolt_signature('HEAD') LIKE 'FAKESIG key=CONFIGKEY bytes=%';")
 check "key_on_the_flag_wins_for_that_commit_only" "1|1" "$out"
+out=$("$DOLTLITE" "$K" "SELECT message, signature=coalesce(dolt_signature(commit_hash),'') , length(signature)>0 FROM dolt_log WHERE message LIKE '%key' ORDER BY message; SELECT count(*) FROM dolt_log('HEAD') WHERE signature LIKE 'FAKESIG key=CONFIGKEY%';")
+check "dolt_log_signature_column" "config key|1|1
+flag key|1|1
+1" "$out"
+out=$("$DOLTLITE" "$DB" "SELECT signature FROM dolt_log WHERE message='unsigned';")
+check "dolt_log_signature_empty_when_unsigned" "" "$out"
 
 echo
 echo "doltlite_commit_sign: $pass passed, $fail failed"

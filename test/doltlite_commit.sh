@@ -215,7 +215,7 @@ run_test "multi_table_data_b" \
 
 run_test "log_column_count" \
   "SELECT count(*) FROM pragma_table_info('dolt_log');" \
-  "5" ":memory:"
+  "6" ":memory:"
 
 run_test_match "log_select_columns" \
   "SELECT commit_hash, committer, email, date, message FROM dolt_log LIMIT 1;" \

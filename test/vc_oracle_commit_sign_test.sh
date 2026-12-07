@@ -31,7 +31,7 @@ printf '%s\n' '#!/bin/sh' \
   'echo "-----END PGP SIGNATURE-----"' > "$TMPROOT/bin/gpg"
 chmod +x "$TMPROOT/bin/gpg"
 
-DL_QUERY="SELECT 'R|'||message||'|'||(dolt_signature(commit_hash) IS NOT NULL) FROM dolt_log;
+DL_QUERY="SELECT 'R|'||message||'|'||(length(signature)>0) FROM dolt_log;
 SELECT 'R|rows|'||count(*) FROM t;"
 DT_QUERY="SELECT CONCAT('R|',message,'|',length(coalesce(signature,''))>0) FROM dolt_log;
 SELECT CONCAT('R|rows|',count(*)) FROM t;"
