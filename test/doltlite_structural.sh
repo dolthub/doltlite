@@ -2,6 +2,12 @@
 DOLTLITE="${1:-./doltlite}"
 PASS=0; FAIL=0; ERRORS=""
 
+_tmpbase="${TMPDIR:-/tmp}"
+_tmpbase="${_tmpbase%/}"
+TMP=$(mktemp -d "${_tmpbase}/dl_structural.XXXXXX") || exit 1
+unset _tmpbase
+trap 'rm -rf "$TMP" 2>/dev/null || { chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"; }' EXIT
+
 echo "=== Structural Sharing & GC Tests ==="
 echo ""
 
@@ -43,7 +49,7 @@ assert_greater() {
 
 echo "--- Structural sharing: 1-row change on 1K table ---"
 
-DB=/tmp/test_ss_1k_$$.db; db_rm "$DB"
+DB="$TMP/test_ss_1k.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;$(for i in $(seq 0 999); do echo "INSERT INTO t VALUES($i,'row_$i');"; done)
 COMMIT;
@@ -69,7 +75,7 @@ db_rm "$DB"
 echo ""
 echo "--- Structural sharing: 1-row change on 10K table ---"
 
-DB=/tmp/test_ss_10k_$$.db; db_rm "$DB"
+DB="$TMP/test_ss_10k.db"; db_rm "$DB"
 python3 -c "
 print('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);')
 print('BEGIN;')
@@ -98,7 +104,7 @@ db_rm "$DB"
 echo ""
 echo "--- Structural sharing: branch with 1 new row ---"
 
-DB=/tmp/test_ss_branch_$$.db; db_rm "$DB"
+DB="$TMP/test_ss_branch.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;$(for i in $(seq 0 999); do echo "INSERT INTO t VALUES($i,'row_$i');"; done)
 COMMIT;
@@ -124,7 +130,7 @@ db_rm "$DB"
 echo ""
 echo "--- GC: clean up deleted branch ---"
 
-DB=/tmp/test_gc_orphan_$$.db; db_rm "$DB"
+DB="$TMP/test_gc_orphan.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;$(for i in $(seq 0 999); do echo "INSERT INTO t VALUES($i,'row_$i');"; done)
 COMMIT;
@@ -167,7 +173,7 @@ db_rm "$DB"
 echo ""
 echo "--- GC: preserve shared chunks ---"
 
-DB=/tmp/test_gc_shared_$$.db; db_rm "$DB"
+DB="$TMP/test_gc_shared.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;$(for i in $(seq 0 999); do echo "INSERT INTO t VALUES($i,'row_$i');"; done)
 COMMIT;
@@ -208,7 +214,7 @@ db_rm "$DB"
 echo ""
 echo "--- Sub-linear growth: 10 small commits ---"
 
-DB=/tmp/test_ss_commits_$$.db; db_rm "$DB"
+DB="$TMP/test_ss_commits.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;$(for i in $(seq 0 999); do echo "INSERT INTO t VALUES($i,'row_$i');"; done)
 COMMIT;
@@ -246,7 +252,7 @@ db_rm "$DB"
 echo ""
 echo "--- GC after many commits ---"
 
-DB=/tmp/test_gc_commits_$$.db; db_rm "$DB"
+DB="$TMP/test_gc_commits.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;$(for i in $(seq 0 999); do echo "INSERT INTO t VALUES($i,'row_$i');"; done)
 COMMIT;
@@ -285,7 +291,7 @@ db_rm "$DB"
 echo ""
 echo "--- GC idempotent ---"
 
-DB=/tmp/test_gc_idem_$$.db; db_rm "$DB"
+DB="$TMP/test_gc_idem.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;$(for i in $(seq 0 499); do echo "INSERT INTO t VALUES($i,'row_$i');"; done)
 COMMIT;

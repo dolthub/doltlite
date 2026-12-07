@@ -14,8 +14,12 @@ case "$(uname -s)" in
   *) echo "SKIP: nofollow test is unix-only"; exit 0 ;;
 esac
 
-TMP=$(mktemp -d /tmp/dl_nofollow_XXXXXX)
-trap 'rm -rf "$TMP"' EXIT
+_tmpbase="${TMPDIR:-/tmp}"
+_tmpbase="${_tmpbase%/}"
+TMP=$(mktemp -d "${_tmpbase}/dl_nofollow.XXXXXX") || exit 1
+unset _tmpbase
+trap 'rm -rf "$TMP" 2>/dev/null || { chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"; }' EXIT
+TMP=$(cd "$TMP" && pwd -P)
 
 cat > "$TMP/nofollow.c" <<'EOF'
 #include <stdio.h>
