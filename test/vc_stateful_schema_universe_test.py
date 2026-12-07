@@ -65,7 +65,8 @@ def check(name, cond, errors):
 
 
 def main():
-    src = FUZZER.read_text()
+    fuzzer_sources = [FUZZER] + sorted((ROOT / "lib" / "vc_stateful_fuzzer").glob("*.py"))
+    src = "\n".join(p.read_text() for p in fuzzer_sources)
     errors = []
     passed = failed = 0
     for needle in NEEDLES:
