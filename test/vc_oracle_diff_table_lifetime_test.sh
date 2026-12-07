@@ -2,13 +2,8 @@
 
 set -u
 set -o pipefail
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 
 query="SELECT concat('R|',coalesce(d.to_id,''),'|',coalesce(d.to_v,''),'|',
   coalesce(d.from_id,''),'|',coalesce(d.from_v,''),'|',d.diff_type,'|',

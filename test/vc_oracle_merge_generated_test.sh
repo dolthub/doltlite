@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DOLTLITE="${1:?usage: $0 doltlite dolt}"
-DOLT="${2:-dolt}"
-DOLTLITE="$(cd "$(dirname "$DOLTLITE")" && pwd)/$(basename "$DOLTLITE")"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0
-fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup --resolve-bins "$@" || exit 1
 
 for indexed in 0 1; do
   for right in 2 3; do

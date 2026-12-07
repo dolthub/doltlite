@@ -3,14 +3,9 @@
 set -u
 set -o pipefail
 
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$SCRIPT_DIR/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 DOLT_TEMPLATE="$TMPROOT/dolt-template"
 mkdir "$DOLT_TEMPLATE"
 (

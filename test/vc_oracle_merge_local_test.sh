@@ -2,15 +2,9 @@
 set -u
 set -o pipefail
 
-DOLTLITE="${1:-build/doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
-DOLTLITE=$(vc_oracle_resolve_binary "$DOLTLITE") || exit 1
-DOLT=$(vc_oracle_resolve_binary "$DOLT") || exit 1
+DOLTLITE="${DOLTLITE:-build/doltlite}"
+vc_oracle_setup --resolve-bins "$@" || exit 1
 
 for kind in ff noff threeway nocommit squash abort; do
   for change in insert update delete add_column new_table add_index; do

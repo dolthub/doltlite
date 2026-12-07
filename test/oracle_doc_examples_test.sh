@@ -7,16 +7,18 @@
 # Usage: oracle_doc_examples_test.sh [doltlite] [ignored] [page.md]
 # DOC_EXAMPLES_KEEP=1 keeps the temp dir (run.sql, out.txt) for debugging.
 
-DOLTLITE="${1:-./doltlite}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCS="$SCRIPT_DIR/../doc/doltlite"
-TMPDIR=$(mktemp -d)
-[ -n "${DOC_EXAMPLES_KEEP:-}" ] && echo "keeping $TMPDIR" || trap 'rm -rf "$TMPDIR"' EXIT
-TMPROOT="$TMPDIR"
-source "$SCRIPT_DIR/lib/vc_oracle_common.sh"
+source "$SCRIPT_DIR/lib/vc_oracle_common.sh" || exit 1
+if [ -n "${DOC_EXAMPLES_KEEP:-}" ]; then
+  vc_oracle_setup --no-dolt --keep-tmproot "$@" || exit 1
+  echo "keeping $TMPROOT"
+else
+  vc_oracle_setup --no-dolt "$@" || exit 1
+fi
+TMPDIR="$TMPROOT"
 ONLY="${3:-}"
 export DOLTLITE_CREDS_DIR="$TMPDIR/creds"
-pass=0; fail=0
 
 case "$DOLTLITE" in /*) ;; *) DOLTLITE="$PWD/$DOLTLITE" ;; esac
 if [ ! -x "$DOLTLITE" ] || [ "$(vc_oracle_run_doltlite :memory: "SELECT doltlite_engine();" 2>/dev/null)" != prolly ]; then
