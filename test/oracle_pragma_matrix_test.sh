@@ -6,21 +6,15 @@
 #
 # Usage: oracle_pragma_matrix_test.sh [doltlite] [stock]
 
-DOLTLITE="${1:-./doltlite}"
-SQLITE3="${2:-./sqlite3-stock}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/stock_oracle_common.sh"
+SQLITE3="${2:-${SQLITE3:-./sqlite3-stock}}"
+stock_oracle_setup "$@" || exit 1
 DOC="$SCRIPT_DIR/../doc/doltlite/pragmas.md"
 PRAGTAB="$SCRIPT_DIR/../tool/mkpragmatab.tcl"
-TMPDIR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR"' EXIT
-pass=0; fail=0
-
-if ! bash "$SCRIPT_DIR/assert_stock_reference.sh" "$SQLITE3" "$DOLTLITE"; then
-  exit 1
-fi
 
 ok()   { pass=$((pass+1)); echo "PASS: $1"; }
-bad()  { fail=$((fail+1)); echo "FAIL: $1"; [ -n "$2" ] && echo "  $2"; }
+bad()  { fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES $1"; echo "FAIL: $1"; [ -n "${2:-}" ] && echo "  $2"; }
 
 section() {  # section <heading> -> lines of that section
   awk -v h="## $1" '$0==h{f=1;next} /^## /{f=0} f' "$DOC"
@@ -157,11 +151,13 @@ run_on() {  # run_on <binary> <dbfile> <sql> <outfile>; returns the engine statu
 # probe may error on purpose (a violated constraint) as long as both do.
 for prag in $same_list; do
   sql=$(stmts_for "$prag") || { bad "same_$prag" "no probe statements for $prag; add a case to stmts_for"; continue; }
-  run_on "$DOLTLITE" "$TMPDIR/dl.db" "$sql" "$TMPDIR/dl.out"; st_dl=$?
-  run_on "$SQLITE3" "$TMPDIR/sq.db" "$sql" "$TMPDIR/sq.out"; st_sq=$?
-  dl=$(tr '\n' '|' <"$TMPDIR/dl.out"); sq=$(tr '\n' '|' <"$TMPDIR/sq.out")
+  run_on "$DOLTLITE" "$TMPROOT/dl.db" "$sql" "$TMPROOT/dl.out"; st_dl=$?
+  run_on "$SQLITE3" "$TMPROOT/sq.db" "$sql" "$TMPROOT/sq.out"; st_sq=$?
+  dl=$(tr '\n' '|' <"$TMPROOT/dl.out"); sq=$(tr '\n' '|' <"$TMPROOT/sq.out")
   if [ "$st_dl" = 99 ] || [ "$st_sq" = 99 ]; then bad "same_$prag" "doltlite: $dl  stock: $sq"
-  elif [ "$dl" = "$sq" ] && [ "$st_dl" = "$st_sq" ]; then ok "same_$prag"
+  elif [ "$dl" = "$sq" ] && [ "$st_dl" = "$st_sq" ]; then
+    ok "same_$prag"
+    [ -n "$sq" ] && nonempty=$((nonempty+1))
   else bad "same_$prag" "doltlite(rc=$st_dl): $dl  stock(rc=$st_sq): $sq"; fi
 done
 
@@ -170,8 +166,8 @@ adapted_asserted=""
 expect_adapted() {  # expect_adapted <name> <sql> <expected-output-joined-by-|>
   local got st
   adapted_asserted="$adapted_asserted $1"
-  run_on "$DOLTLITE" "$TMPDIR/dl.db" "$2" "$TMPDIR/dl.out"; st=$?
-  got=$(tr '\n' '|' <"$TMPDIR/dl.out")
+  run_on "$DOLTLITE" "$TMPROOT/dl.db" "$2" "$TMPROOT/dl.out"; st=$?
+  got=$(tr '\n' '|' <"$TMPROOT/dl.out")
   if [ "$st" = 0 ] && [ "$got" = "$3" ]; then ok "adapted_$1"
   else bad "adapted_$1" "got $got (rc=$st) expected $3 (rc=0)"; fi
 }
@@ -199,8 +195,8 @@ asserted=""
 expect_dl() {  # expect_dl <name> <sql> <expected-output-joined-by-|>
   local got st
   asserted="$asserted $1"
-  run_on "$DOLTLITE" "$TMPDIR/dl.db" "$2" "$TMPDIR/dl.out"; st=$?
-  got=$(tr '\n' '|' <"$TMPDIR/dl.out")
+  run_on "$DOLTLITE" "$TMPROOT/dl.db" "$2" "$TMPROOT/dl.out"; st=$?
+  got=$(tr '\n' '|' <"$TMPROOT/dl.out")
   if [ "$st" = 0 ] && [ "$got" = "$3" ]; then ok "inert_$1"
   else bad "inert_$1" "got $got (rc=$st) expected $3 (rc=0)"; fi
 }
@@ -234,13 +230,14 @@ UPDATE t SET b=b||'x' WHERE a=1;"
   done
   sql="$sql
 SELECT a, length(b) FROM t ORDER BY a;"
-  run_on "$DOLTLITE" "$TMPDIR/limit-dl-$limit.db" "$sql" "$TMPDIR/limit-dl.out"; dl_rc=$?
-  run_on "$SQLITE3" "$TMPDIR/limit-sq-$limit.db" "$sql" "$TMPDIR/limit-sq.out"; sq_rc=$?
-  dl_rows=$(tail -2 "$TMPDIR/limit-dl.out")
-  sq_rows=$(tail -2 "$TMPDIR/limit-sq.out")
+  run_on "$DOLTLITE" "$TMPROOT/limit-dl-$limit.db" "$sql" "$TMPROOT/limit-dl.out"; dl_rc=$?
+  run_on "$SQLITE3" "$TMPROOT/limit-sq-$limit.db" "$sql" "$TMPROOT/limit-sq.out"; sq_rc=$?
+  dl_rows=$(tail -2 "$TMPROOT/limit-dl.out")
+  sq_rows=$(tail -2 "$TMPROOT/limit-sq.out")
   if [ "$dl_rc" = 0 ] && [ "$sq_rc" = 0 ] && [ "$dl_rows" = "$sq_rows" ] \
     && [ "$sq_rows" = $'1|101\n2|1' ]; then
     ok "max_page_count_${limit}_small_writes"
+    nonempty=$((nonempty+1))
   else
     bad "max_page_count_${limit}_small_writes" "doltlite=$dl_rc stock=$sq_rc; doltlite rows: $dl_rows; stock rows: $sq_rows"
   fi
@@ -250,9 +247,4 @@ unasserted=$(comm -23 <(echo "$inert_list") <(echo "$asserted" | tr ' ' '\n' | s
 if [ -z "$unasserted" ]; then ok "every inert pragma in pragmas.md has an assertion"
 else bad "inert pragmas documented without an assertion" "$(echo "$unasserted" | tr '\n' ' ')"; fi
 
-echo ""
-echo "================================"
-echo "Results: $pass passed, $fail failed"
-echo "================================"
-echo "__SUITE_COMPLETE__"
-[ "$fail" -eq 0 ]
+stock_oracle_finish
