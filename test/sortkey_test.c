@@ -830,7 +830,6 @@ static void testSinglePassDifferentialFuzz(void){
     Mem aMem[6];
     u8 hdrBuf[64];
     int hdrBodyLen = 0;
-    int hdrLenSize;
     int recPos;
     int f;
     int nPrefix;
@@ -906,9 +905,11 @@ static void testSinglePassDifferentialFuzz(void){
       hdrBodyLen += skPutVarint(hdrBuf + hdrBodyLen, aSt[f]);
     }
 
-    hdrLenSize = 1;
-    if( hdrBodyLen + 1 >= 128 ) hdrLenSize = 2;
-    recPos = skPutVarint(pRec, (u64)(hdrBodyLen + hdrLenSize));
+    if( hdrBodyLen <= 0 || hdrBodyLen > (int)sizeof(hdrBuf) ){
+      nFail++;
+      continue;
+    }
+    recPos = skPutVarint(pRec, (u64)(hdrBodyLen + 1));
     memcpy(pRec + recPos, hdrBuf, (size_t)hdrBodyLen);
     recPos += hdrBodyLen;
     for(f = 0; f < nFields; f++){
