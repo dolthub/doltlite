@@ -772,6 +772,7 @@ SRC += \
   $(TOP)/src/prolly_addrmap.c \
   $(TOP)/src/prolly_addrmap.h \
   $(TOP)/src/prolly_mutate.c \
+  $(TOP)/src/prolly_mutate_flush.c \
   $(TOP)/src/prolly_mutate.h \
   $(TOP)/src/prolly_diff.c \
   $(TOP)/src/prolly_diff.h \
@@ -1506,6 +1507,9 @@ prolly_chunker.o:	$(TOP)/src/prolly_chunker.c $(DEPS_OBJ_COMMON)
 
 prolly_mutate.o:	$(TOP)/src/prolly_mutate.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_mutate.c
+
+prolly_mutate_flush.o:	$(TOP)/src/prolly_mutate_flush.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_mutate_flush.c
 
 prolly_check.o:	$(TOP)/src/prolly_check.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_check.c

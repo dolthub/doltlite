@@ -1889,6 +1889,491 @@ static void test_mutate_corrupt_validation(void){
   dlTestRemoveDb(path);
 }
 
+typedef struct PairFuzzItem PairFuzzItem;
+struct PairFuzzItem {
+  u8 aKey[40];
+  int nKey;
+  u8 aVal[128];
+  int nVal;
+};
+
+static u64 pairFuzzRng(u64 *pState){
+  u64 x = *pState;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *pState = x;
+  return x;
+}
+
+static int pairFuzzCmp(const void *pA, const void *pB){
+  const PairFuzzItem *a = (const PairFuzzItem*)pA;
+  const PairFuzzItem *b = (const PairFuzzItem*)pB;
+  return prollyKeyCmp(a->aKey, a->nKey, b->aKey, b->nKey);
+}
+
+static void pairFuzzMakeKey(u8 flags, i64 k, u8 *pOut, int *pnOut){
+  if( flags & PROLLY_NODE_INTKEY ){
+    encodeIntKey(k, pOut);
+    *pnOut = 8;
+  }else{
+    int n = (int)(12 + (k & 7));
+    int i;
+    encodeIntKey(k, pOut);
+    for(i=8; i<n; i++){
+      pOut[i] = (u8)('a' + ((k + i * 7) % 26));
+    }
+    *pnOut = n;
+  }
+}
+
+static void pairFuzzMakeVal(u64 *pRng, int bZeroVal, u8 *pOut, int *pnOut){
+  int n;
+  int i;
+  if( bZeroVal ){
+    *pnOut = 0;
+    return;
+  }
+  n = (int)(pairFuzzRng(pRng) % 96);
+  for(i=0; i<n; i++){
+    pOut[i] = (u8)(pairFuzzRng(pRng) & 0xff);
+  }
+  /* A stored value that starts with 0 is a reference to a longer one. */
+  if( n>0 && pOut[0]==0 ) pOut[0] = 1;
+  *pnOut = n;
+}
+
+static int markReachablePending(
+  ChunkStore *pStore,
+  const ProllyHash *pHash,
+  const ChunkIndexEntry *aPend,
+  int nPend,
+  u8 *aSeen
+){
+  int i;
+  int found = -1;
+  u8 *pData = 0;
+  int nData = 0;
+  ProllyNode node;
+  int rc;
+
+  for(i=0; i<nPend; i++){
+    if( prollyHashCompare(pHash, &aPend[i].hash)==0 ){
+      found = i;
+      break;
+    }
+  }
+  if( found<0 ) return SQLITE_OK;
+  if( aSeen[found] ) return SQLITE_OK;
+  aSeen[found] = 1;
+
+  rc = chunkStoreGet(pStore, pHash, &pData, &nData);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = prollyNodeParse(&node, pData, nData);
+  if( rc==SQLITE_OK && node.level>0 ){
+    for(i=0; i<(int)node.nItems && rc==SQLITE_OK; i++){
+      ProllyHash child;
+      prollyNodeChildHash(&node, i, &child);
+      rc = markReachablePending(pStore, &child, aPend, nPend, aSeen);
+    }
+  }
+  sqlite3_free(pData);
+  return rc;
+}
+
+static int verifyNoLeakedStagedChunks(ChunkStore *pStore, const ProllyHash *pRoot){
+  int nPend = 0;
+  const ChunkIndexEntry *aPend = 0;
+  u8 *aSeen;
+  int i;
+  int nLeaked = 0;
+  int rc;
+
+  chunkStagingGetPending(&pStore->staging, &nPend, &aPend);
+  if( nPend==0 ) return 0;
+  aSeen = (u8*)calloc((size_t)nPend, 1);
+  if( !aSeen ) return -1;
+  rc = markReachablePending(pStore, pRoot, aPend, nPend, aSeen);
+  if( rc!=SQLITE_OK ){
+    free(aSeen);
+    return -1;
+  }
+  for(i=0; i<nPend; i++){
+    if( !aSeen[i] ) nLeaked++;
+  }
+  free(aSeen);
+  return nLeaked;
+}
+
+static int buildCanonicalFromItems(
+  ChunkStore *pStore,
+  u8 flags,
+  const PairFuzzItem *aItems,
+  int nItems,
+  ProllyHash *pRoot
+){
+  ProllyChunker ch;
+  int i;
+  int rc;
+
+  rc = prollyChunkerInit(&ch, pStore, flags);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i<nItems && rc==SQLITE_OK; i++){
+    rc = prollyChunkerAddStored(&ch, aItems[i].aKey, aItems[i].nKey,
+                                aItems[i].aVal, aItems[i].nVal, 0);
+  }
+  if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+  if( rc==SQLITE_OK ) prollyChunkerGetRoot(&ch, pRoot);
+  prollyChunkerFree(&ch);
+  return rc;
+}
+
+static int stripSubtreeCountsRec(
+  ChunkStore *pStore,
+  const ProllyHash *pHash,
+  u8 flags,
+  ProllyHash *pOut
+){
+  u8 *pData = 0;
+  int nData = 0;
+  ProllyNode node;
+  ProllyNodeBuilder b;
+  u8 *pNewData = 0;
+  int nNewData = 0;
+  int i;
+  int rc;
+
+  rc = chunkStoreGet(pStore, pHash, &pData, &nData);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = prollyNodeParse(&node, pData, nData);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(pData);
+    return rc;
+  }
+  if( node.level==0 ){
+    *pOut = *pHash;
+    sqlite3_free(pData);
+    return SQLITE_OK;
+  }
+  prollyNodeBuilderInit(&b, node.level, flags);
+  for(i=0; i<(int)node.nItems && rc==SQLITE_OK; i++){
+    const u8 *pK;
+    int nK;
+    ProllyHash childHash;
+    ProllyHash legacyChild;
+    prollyNodeKey(&node, i, &pK, &nK);
+    prollyNodeChildHash(&node, i, &childHash);
+    rc = stripSubtreeCountsRec(pStore, &childHash, flags, &legacyChild);
+    if( rc==SQLITE_OK ){
+      rc = prollyNodeBuilderAdd(&b, pK, nK, legacyChild.data, PROLLY_HASH_SIZE);
+    }
+  }
+  if( rc==SQLITE_OK ){
+    rc = prollyNodeBuilderFinish(&b, &pNewData, &nNewData);
+  }
+  if( rc==SQLITE_OK ){
+    rc = chunkStorePut(pStore, pNewData, nNewData, pOut);
+  }
+  sqlite3_free(pNewData);
+  prollyNodeBuilderFree(&b);
+  sqlite3_free(pData);
+  return rc;
+}
+
+static int runPairCaseCheck(
+  ChunkStore *pStore,
+  ProllyCache *pCache,
+  const ProllyHash *pBaseRoot,
+  u8 flags,
+  const PairFuzzItem *aBase,
+  int nBase,
+  const PairFuzzItem *pDelItem,
+  const PairFuzzItem *pInsItem,
+  int *pHashMismatch,
+  int *pStreamMismatch,
+  int *pLeakedTotal
+){
+  ProllyMutMap pairMap;
+  ProllyMutMap streamMap;
+  ProllyMutator mut;
+  ProllyHash pairRoot;
+  ProllyHash streamRoot;
+  ProllyHash refRoot;
+  PairFuzzItem *aExpect;
+  int nExpect = 0;
+  int i;
+  int nLeaked;
+  int rc;
+  u8 isInt = (flags & PROLLY_NODE_INTKEY) ? 1 : 0;
+  u8 dummyKey[8];
+
+  rc = prollyMutMapInit(&pairMap, isInt);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = prollyMutMapDelete(&pairMap, pDelItem->aKey, pDelItem->nKey,
+                          isInt ? prollyDecodeIntKey(pDelItem->aKey) : 0);
+  if( rc==SQLITE_OK ){
+    rc = prollyMutMapInsert(&pairMap, pInsItem->aKey, pInsItem->nKey,
+                            isInt ? prollyDecodeIntKey(pInsItem->aKey) : 0,
+                            pInsItem->aVal, pInsItem->nVal);
+  }
+  if( rc!=SQLITE_OK ){
+    prollyMutMapFree(&pairMap);
+    return rc;
+  }
+
+  /* Flush pair on a clean staging buffer so every leaked/orphan chunk shows up. */
+  memset(&mut, 0, sizeof(mut));
+  mut.pStore = pStore;
+  mut.pCache = pCache;
+  mut.oldRoot = *pBaseRoot;
+  mut.pEdits = &pairMap;
+  mut.flags = flags;
+  rc = prollyMutateFlush(&mut);
+  pairRoot = mut.newRoot;
+  prollyMutMapFree(&pairMap);
+  if( rc!=SQLITE_OK ) return rc;
+
+  nLeaked = verifyNoLeakedStagedChunks(pStore, &pairRoot);
+  if( nLeaked!=0 ) *pLeakedTotal += (nLeaked < 0 ? 1 : nLeaked);
+  chunkStoreRollback(pStore);
+
+  /* Force streamingMerge via a 3rd no-op delete of a sentinel key. */
+  rc = prollyMutMapInit(&streamMap, isInt);
+  if( rc!=SQLITE_OK ) return rc;
+  encodeIntKey((i64)0x7ffffffffffffff0LL, dummyKey);
+  rc = prollyMutMapDelete(&streamMap, pDelItem->aKey, pDelItem->nKey,
+                          isInt ? prollyDecodeIntKey(pDelItem->aKey) : 0);
+  if( rc==SQLITE_OK ){
+    rc = prollyMutMapInsert(&streamMap, pInsItem->aKey, pInsItem->nKey,
+                            isInt ? prollyDecodeIntKey(pInsItem->aKey) : 0,
+                            pInsItem->aVal, pInsItem->nVal);
+  }
+  if( rc==SQLITE_OK ){
+    rc = prollyMutMapDelete(&streamMap, dummyKey, 8,
+                            (i64)0x7ffffffffffffff0LL);
+  }
+  if( rc==SQLITE_OK ){
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = pStore;
+    mut.pCache = pCache;
+    mut.oldRoot = *pBaseRoot;
+    mut.pEdits = &streamMap;
+    mut.flags = flags;
+    rc = prollyMutateFlush(&mut);
+    streamRoot = mut.newRoot;
+  }
+  prollyMutMapFree(&streamMap);
+  chunkStoreRollback(pStore);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( prollyHashCompare(&pairRoot, &streamRoot)!=0 ){
+    (*pStreamMismatch)++;
+  }
+
+  /* Also compare against fresh canonical ProllyChunker rebuild. */
+  aExpect = (PairFuzzItem*)malloc((size_t)(nBase + 1) * sizeof(PairFuzzItem));
+  if( !aExpect ) return SQLITE_NOMEM;
+  for(i=0; i<nBase; i++){
+    if( prollyKeyCmp(aBase[i].aKey, aBase[i].nKey,
+                     pDelItem->aKey, pDelItem->nKey)==0 ){
+      continue;
+    }
+    if( prollyKeyCmp(aBase[i].aKey, aBase[i].nKey,
+                     pInsItem->aKey, pInsItem->nKey)==0 ){
+      continue;
+    }
+    aExpect[nExpect++] = aBase[i];
+  }
+  aExpect[nExpect++] = *pInsItem;
+  qsort(aExpect, (size_t)nExpect, sizeof(PairFuzzItem), pairFuzzCmp);
+  rc = buildCanonicalFromItems(pStore, flags, aExpect, nExpect, &refRoot);
+  free(aExpect);
+  chunkStoreRollback(pStore);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( prollyHashCompare(&pairRoot, &refRoot)!=0 ){
+    (*pHashMismatch)++;
+  }
+  return SQLITE_OK;
+}
+
+static void runPairFuzzSuite(
+  const char *zLabel,
+  u8 flags,
+  int nBase,
+  int nTrials,
+  int bZeroVal,
+  int bStripCounts,
+  int bUseCache,
+  u64 seed
+){
+  ChunkStore cs;
+  ProllyCache cache;
+  PairFuzzItem *aBase;
+  ProllyHash baseRoot;
+  u64 rng = seed;
+  int i;
+  int rc;
+  int nHashMismatch = 0;
+  int nStreamMismatch = 0;
+  int nLeaked = 0;
+  int nErrors = 0;
+  char zMsg[128];
+
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:",
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("pair_fused: open store", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = prollyCacheInit(&cache, bUseCache ? (4 * 1024 * 1024) : 0);
+  check("pair_fused: init cache", rc==SQLITE_OK);
+
+  aBase = (PairFuzzItem*)calloc((size_t)nBase, sizeof(PairFuzzItem));
+  check("pair_fused: alloc base items", aBase!=0);
+  if( !aBase ){
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+    return;
+  }
+
+  for(i=0; i<nBase; i++){
+    i64 keyVal = (i64)(i + 1) * 10;
+    pairFuzzMakeKey(flags, keyVal, aBase[i].aKey, &aBase[i].nKey);
+    pairFuzzMakeVal(&rng, bZeroVal, aBase[i].aVal, &aBase[i].nVal);
+  }
+  qsort(aBase, (size_t)nBase, sizeof(PairFuzzItem), pairFuzzCmp);
+
+  rc = buildCanonicalFromItems(&cs, flags, aBase, nBase, &baseRoot);
+  check("pair_fused: build base tree", rc==SQLITE_OK);
+  if( rc==SQLITE_OK && bStripCounts ){
+    ProllyHash legacyRoot;
+    rc = stripSubtreeCountsRec(&cs, &baseRoot, flags, &legacyRoot);
+    check("pair_fused: strip subtree counts", rc==SQLITE_OK);
+    baseRoot = legacyRoot;
+  }
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreCommit(&cs);
+    check("pair_fused: commit base tree", rc==SQLITE_OK);
+  }
+
+  for(i=0; i<nTrials && rc==SQLITE_OK; i++){
+    PairFuzzItem delItem;
+    PairFuzzItem insItem;
+    int delPick;
+    int mode = i % 10;
+
+    memset(&delItem, 0, sizeof(delItem));
+    memset(&insItem, 0, sizeof(insItem));
+
+    if( mode==0 ){
+      /* Delete first item, insert near same leaf. */
+      delPick = 0;
+      delItem = aBase[delPick];
+      pairFuzzMakeKey(flags, (i64)(delPick + 1) * 10 + 5,
+                      insItem.aKey, &insItem.nKey);
+    }else if( mode==1 ){
+      /* Delete last item of tree (fallback path: 0 leaked chunks!). */
+      delPick = nBase - 1;
+      delItem = aBase[delPick];
+      pairFuzzMakeKey(flags, (i64)(pairFuzzRng(&rng) % (u64)nBase + 1) * 10 + 3,
+                      insItem.aKey, &insItem.nKey);
+    }else if( mode==2 ){
+      /* Insert greater than max key (fallback path: 0 leaked chunks!). */
+      delPick = (int)(pairFuzzRng(&rng) % (u64)(nBase - 1));
+      delItem = aBase[delPick];
+      pairFuzzMakeKey(flags, (i64)(nBase + 10) * 10 + (i64)i,
+                      insItem.aKey, &insItem.nKey);
+    }else if( mode==3 ){
+      /* Same-leaf nearby insert just BEFORE deleted key (insIdx == delIdx). */
+      delPick = 1 + (int)(pairFuzzRng(&rng) % (u64)(nBase - 2));
+      delItem = aBase[delPick];
+      pairFuzzMakeKey(flags, (i64)(delPick + 1) * 10 - 3,
+                      insItem.aKey, &insItem.nKey);
+    }else if( mode==4 ){
+      /* Same-leaf nearby insert just AFTER deleted key (insIdx == delIdx+1). */
+      delPick = (int)(pairFuzzRng(&rng) % (u64)(nBase - 1));
+      delItem = aBase[delPick];
+      pairFuzzMakeKey(flags, (i64)(delPick + 1) * 10 + 3,
+                      insItem.aKey, &insItem.nKey);
+    }else if( mode==5 ){
+      /* Replace an existing key (insRes == 0) with same-size value. */
+      int insPick;
+      delPick = (int)(pairFuzzRng(&rng) % (u64)nBase);
+      insPick = (delPick + 1 + (int)(pairFuzzRng(&rng) % (u64)(nBase - 1))) % nBase;
+      delItem = aBase[delPick];
+      insItem = aBase[insPick];
+      if( insItem.nVal>0 ) insItem.aVal[0] ^= 0x5a;
+    }else if( mode==6 ){
+      /* Replace an existing key (insRes == 0) with different-size value. */
+      int insPick;
+      delPick = (int)(pairFuzzRng(&rng) % (u64)nBase);
+      insPick = (delPick + 1 + (int)(pairFuzzRng(&rng) % (u64)(nBase - 1))) % nBase;
+      delItem = aBase[delPick];
+      insItem = aBase[insPick];
+      pairFuzzMakeVal(&rng, 0, insItem.aVal, &insItem.nVal);
+    }else if( mode==7 ){
+      /* Delete non-existent key (fallback path: 0 leaked chunks!). */
+      pairFuzzMakeKey(flags, (i64)(pairFuzzRng(&rng) % (u64)nBase + 1) * 10 + 7,
+                      delItem.aKey, &delItem.nKey);
+      pairFuzzMakeKey(flags, (i64)(pairFuzzRng(&rng) % (u64)nBase + 1) * 10 + 2,
+                      insItem.aKey, &insItem.nKey);
+    }else if( mode==8 ){
+      /* Insert before minimum key of tree. */
+      delPick = (int)(pairFuzzRng(&rng) % (u64)nBase);
+      delItem = aBase[delPick];
+      pairFuzzMakeKey(flags, 1, insItem.aKey, &insItem.nKey);
+    }else{
+      /* General random pair across leaves / subtrees (hits LCA=0, LCA=1, same leaf). */
+      delPick = (int)(pairFuzzRng(&rng) % (u64)nBase);
+      delItem = aBase[delPick];
+      pairFuzzMakeKey(flags, (i64)(pairFuzzRng(&rng) % (u64)nBase + 1) * 10 + 4,
+                      insItem.aKey, &insItem.nKey);
+    }
+
+    if( mode!=5 && mode!=6 ){
+      pairFuzzMakeVal(&rng, bZeroVal, insItem.aVal, &insItem.nVal);
+    }
+    if( prollyKeyCmp(delItem.aKey, delItem.nKey,
+                     insItem.aKey, insItem.nKey)==0 ){
+      continue;
+    }
+
+    rc = runPairCaseCheck(&cs, &cache, &baseRoot, flags,
+                          aBase, nBase, &delItem, &insItem,
+                          &nHashMismatch, &nStreamMismatch, &nLeaked);
+    if( rc!=SQLITE_OK ) nErrors++;
+  }
+
+  sqlite3_snprintf((int)sizeof(zMsg), zMsg, "pair_fused[%s]: no errors", zLabel);
+  check(zMsg, nErrors==0);
+  sqlite3_snprintf((int)sizeof(zMsg), zMsg, "pair_fused[%s]: canonical hash match", zLabel);
+  check(zMsg, nHashMismatch==0);
+  sqlite3_snprintf((int)sizeof(zMsg), zMsg, "pair_fused[%s]: streamingMerge hash match", zLabel);
+  check(zMsg, nStreamMismatch==0);
+  sqlite3_snprintf((int)sizeof(zMsg), zMsg, "pair_fused[%s]: zero leaked/orphan chunks", zLabel);
+  check(zMsg, nLeaked==0);
+
+  free(aBase);
+  prollyCacheFree(&cache);
+  chunkStoreClose(&cs);
+}
+
+static void test_delete_insert_pair_fused(void){
+  /* 650+ randomized + targeted edge-case (DELETE, INSERT) pairs across:
+  ** - multi-level blobkey secondary index (0-byte values)
+  ** - multi-level blobkey with variable-length values
+  ** - multi-level intkey with variable-length values
+  ** - single-leaf root tree (level 0)
+  ** - legacy internal nodes without PROLLY_NODE_SUBTREE_COUNTS
+  ** - uncached (pCache == NULL) mode */
+  runPairFuzzSuite("blobkey_idx_3lvl", PROLLY_NODE_BLOBKEY, 2500, 200, 1, 0, 1, 0x11111111ULL);
+  runPairFuzzSuite("blobkey_val_3lvl", PROLLY_NODE_BLOBKEY, 1200, 150, 0, 0, 1, 0x22222222ULL);
+  runPairFuzzSuite("intkey_val_3lvl",  PROLLY_NODE_INTKEY,  1200, 150, 0, 0, 1, 0x33333333ULL);
+  runPairFuzzSuite("single_leaf",      PROLLY_NODE_BLOBKEY,   24,  60, 0, 0, 1, 0x44444444ULL);
+  runPairFuzzSuite("legacy_no_counts", PROLLY_NODE_INTKEY,   600,  60, 0, 1, 1, 0x55555555ULL);
+  runPairFuzzSuite("uncached_blobkey", PROLLY_NODE_BLOBKEY,  800,  60, 1, 0, 0, 0x66666666ULL);
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -1907,6 +2392,7 @@ int main(void){
   test_sparse_canonical_root();
   test_append_history();
   test_mutate_corrupt_validation();
+  test_delete_insert_pair_fused();
 
   return dlTestSummary();
 }

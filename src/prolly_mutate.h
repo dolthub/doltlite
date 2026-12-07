@@ -23,6 +23,8 @@ struct ProllyMutator {
 };
 
 int prollyMutateFlush(ProllyMutator *pMut);
+/* The flush itself, once every value that needs one is a reference. */
+int prollyMutateFlushEdits(ProllyMutator *pMut);
 
 int prollyMutateInsert(ChunkStore *pStore, ProllyCache *pCache,
                        const ProllyHash *pRoot, u8 flags,

@@ -5830,6 +5830,7 @@ static int exprIsKnownNotNullForTable(Expr *pExpr, Table *pTab, int iCur){
   if( !pExpr ) return 0;
   if( !sqlite3ExprCanBeNull(pExpr) ) return 1;
   if( (pExpr->op==TK_COLUMN || pExpr->op==TK_AGG_COLUMN)
+   && !ExprHasProperty(pExpr, EP_CanBeNull)
    && ExprUseYTab(pExpr)
    && pExpr->y.pTab==pTab
    && pExpr->iTable==iCur
@@ -5843,6 +5844,13 @@ static int exprIsKnownNotNullForTable(Expr *pExpr, Table *pTab, int iCur){
     }
   }
   return 0;
+}
+
+static int funcIsBuiltinCount(const FuncDef *pFunc){
+  if( (pFunc->funcFlags & SQLITE_FUNC_COUNT)!=0 ) return 1;
+  return (pFunc->funcFlags & SQLITE_FUNC_BUILTIN)!=0
+      && pFunc->nArg==1
+      && sqlite3StrICmp(pFunc->zName, "count")==0;
 }
 
 static int exprColumnOfTable(Expr *pExpr, Table *pTab, int iCur){
@@ -5957,7 +5965,7 @@ static Table *isSimpleRowidRangeCount(
   assert( pExpr!=0 );
   if( pExpr->op!=TK_AGG_FUNCTION ) return 0;
   if( pExpr->pAggInfo!=pAggInfo ) return 0;
-  if( (pAggInfo->aFunc[0].pFunc->funcFlags&SQLITE_FUNC_COUNT)==0 ) return 0;
+  if( !funcIsBuiltinCount(pAggInfo->aFunc[0].pFunc) ) return 0;
   assert( pAggInfo->aFunc[0].pFExpr==pExpr );
   if( ExprHasProperty(pExpr, EP_Distinct|EP_WinFunc) ) return 0;
   pArgs = ExprUseXList(pExpr) ? pExpr->x.pList : 0;
@@ -6066,7 +6074,7 @@ static Index *isSimpleIndexRangeCount(
   assert( pExpr!=0 );
   if( pExpr->op!=TK_AGG_FUNCTION ) return 0;
   if( pExpr->pAggInfo!=pAggInfo ) return 0;
-  if( (pAggInfo->aFunc[0].pFunc->funcFlags&SQLITE_FUNC_COUNT)==0 ) return 0;
+  if( !funcIsBuiltinCount(pAggInfo->aFunc[0].pFunc) ) return 0;
   assert( pAggInfo->aFunc[0].pFExpr==pExpr );
   if( ExprHasProperty(pExpr, EP_Distinct|EP_WinFunc) ) return 0;
   pArgs = ExprUseXList(pExpr) ? pExpr->x.pList : 0;

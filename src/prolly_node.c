@@ -11,6 +11,28 @@
 #define PROLLY_COUNT_OFF      5
 #define PROLLY_FLAGS_OFF      7
 
+static u16 computeCommonPrefix(const u8 *pA, const u8 *pB, u32 maxLen){
+  u32 n = 0;
+  if( maxLen > 0xffffU ) maxLen = 0xffffU;
+  while( n + 8 <= maxLen ){
+    u64 a = PROLLY_GET_U64(pA + n);
+    u64 b = PROLLY_GET_U64(pB + n);
+    if( a != b ){
+#if PROLLY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
+      n += (u32)(__builtin_ctzll(a ^ b) >> 3);
+#else
+      while( pA[n] == pB[n] ) n++;
+#endif
+      return (u16)n;
+    }
+    n += 8;
+  }
+  while( n < maxLen && pA[n] == pB[n] ){
+    n++;
+  }
+  return (u16)n;
+}
+
 int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
                           int nDataPhys){
   u32 magic;
@@ -24,6 +46,11 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
   int i;
   u8 keyFlag;
   int hasCounts;
+  u32 fixedLen = 0;
+  u32 minKeyLen = 0xffffffffU;
+  int bFixedKey = 1;
+  u32 prevKeyOff = 0;
+  u32 prevValOff = 0;
 
   memset(pNode, 0, sizeof(*pNode));
 
@@ -124,22 +151,42 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
     }
     /* Offset arrays must start at 0: readers also stride pKeyData (i*8 for
     ** int keys); a nonzero first offset disagrees with that. */
-    if( i==0 && (keyOff!=0 || valOff!=0) ){
-      return SQLITE_CORRUPT;
-    }
-    if( i>0 ){
-      u32 prevKeyOff = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i-1]);
-      u32 prevValOff = PROLLY_GET_U32((const u8*)&pNode->aValOff[i-1]);
+    if( i==0 ){
+      if( keyOff!=0 || valOff!=0 ){
+        return SQLITE_CORRUPT;
+      }
+    }else{
+      u32 keyLen;
       if( keyOff < prevKeyOff || valOff < prevValOff ){
         return SQLITE_CORRUPT;
       }
-      if( (pNode->flags & PROLLY_NODE_INTKEY) && keyOff - prevKeyOff != 8 ){
+      keyLen = keyOff - prevKeyOff;
+      if( (pNode->flags & PROLLY_NODE_INTKEY) && keyLen != 8 ){
         return SQLITE_CORRUPT;
       }
       if( pNode->level>0 && valOff - prevValOff != PROLLY_HASH_SIZE ){
         return SQLITE_CORRUPT;
       }
+      if( i==1 ){
+        fixedLen = keyLen;
+      }else if( keyLen != fixedLen ){
+        bFixedKey = 0;
+      }
+      if( keyLen < minKeyLen ){
+        minKeyLen = keyLen;
+      }
     }
+    prevKeyOff = keyOff;
+    prevValOff = valOff;
+  }
+
+  if( bFixedKey && fixedLen > 0 && fixedLen <= 0xffffU ){
+    pNode->fixedKeyLen = (u16)fixedLen;
+  }
+  if( (pNode->flags & PROLLY_NODE_BLOBKEY) && count >= 2 && minKeyLen > 0 ){
+    u32 lastOff = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[count - 1]);
+    pNode->commonPrefixLen = computeCommonPrefix(
+        pNode->pKeyData, pNode->pKeyData + lastOff, minKeyLen);
   }
 
   return SQLITE_OK;
@@ -150,13 +197,18 @@ int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData){
 }
 
 void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey){
-  u32 off0;
-  u32 off1;
   assert( i >= 0 && i < (int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
-  *ppKey = pNode->pKeyData + off0;
-  *pnKey = (int)(off1 - off0);
+  if( pNode->fixedKeyLen ){
+    *ppKey = pNode->pKeyData + (size_t)i * (size_t)pNode->fixedKeyLen;
+    *pnKey = pNode->fixedKeyLen;
+    return;
+  }
+  {
+    u32 off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
+    u32 off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
+    *ppKey = pNode->pKeyData + off0;
+    *pnKey = (int)(off1 - off0);
+  }
 }
 
 void prollyNodeValue(const ProllyNode *pNode, int i, const u8 **ppVal, int *pnVal){
@@ -183,10 +235,7 @@ void prollyEncodeIntKey(i64 v, u8 buf[8]){
 }
 
 static SQLITE_INLINE u64 prollyReadEncodedIntKey(const u8 *p){
-  return ((u64)p[0]<<56) | ((u64)p[1]<<48)
-       | ((u64)p[2]<<40) | ((u64)p[3]<<32)
-       | ((u64)p[4]<<24) | ((u64)p[5]<<16)
-       | ((u64)p[6]<<8) | (u64)p[7];
+  return PROLLY_GET_BE64(p);
 }
 
 i64 prollyDecodeIntKey(const u8 *p){
@@ -214,20 +263,23 @@ int prollyNodeHasSubtreeCounts(const ProllyNode *pNode){
 }
 
 u64 prollyNodeChildSubtreeCount(const ProllyNode *pNode, int i){
-  const u8 *p;
-  u64 v;
   assert( i >= 0 && i < (int)pNode->nItems );
   assert( pNode->pSubtreeCounts != 0 );
-  p = pNode->pSubtreeCounts + (i * 8);
-  v = ((u64)p[0])
-    | ((u64)p[1] << 8)
-    | ((u64)p[2] << 16)
-    | ((u64)p[3] << 24)
-    | ((u64)p[4] << 32)
-    | ((u64)p[5] << 40)
-    | ((u64)p[6] << 48)
-    | ((u64)p[7] << 56);
-  return v;
+  return PROLLY_GET_U64(pNode->pSubtreeCounts + ((size_t)i * 8));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+# define PROLLY_NOINLINE __attribute__((noinline))
+#else
+# define PROLLY_NOINLINE
+#endif
+
+static PROLLY_NOINLINE int prollyKeyCompareLong(
+  const u8 *pLeft,
+  const u8 *pRight,
+  int n
+){
+  return memcmp(pLeft, pRight, (size_t)n);
 }
 
 static SQLITE_INLINE int prollyKeyComparePrefix(
@@ -235,40 +287,189 @@ static SQLITE_INLINE int prollyKeyComparePrefix(
   const u8 *pRight,
   int n
 ){
-  while( n>=8 ){
-    u64 left = ((u64)pLeft[0]<<56) | ((u64)pLeft[1]<<48)
-             | ((u64)pLeft[2]<<40) | ((u64)pLeft[3]<<32)
-             | ((u64)pLeft[4]<<24) | ((u64)pLeft[5]<<16)
-             | ((u64)pLeft[6]<<8) | (u64)pLeft[7];
-    u64 right = ((u64)pRight[0]<<56) | ((u64)pRight[1]<<48)
-              | ((u64)pRight[2]<<40) | ((u64)pRight[3]<<32)
-              | ((u64)pRight[4]<<24) | ((u64)pRight[5]<<16)
-              | ((u64)pRight[6]<<8) | (u64)pRight[7];
-    if( left<right ) return -1;
-    if( left>right ) return 1;
+  if( n>=8 ){
+    u64 left = PROLLY_GET_BE64(pLeft);
+    u64 right = PROLLY_GET_BE64(pRight);
+    if( left!=right ) return left<right ? -1 : 1;
     pLeft += 8;
     pRight += 8;
     n -= 8;
-    if( n>64 ) return memcmp(pLeft, pRight, n);
-    if( n==0 ) return 0;
+    if( n>64 ) return prollyKeyCompareLong(pLeft, pRight, n);
+    while( n>=8 ){
+      left = PROLLY_GET_BE64(pLeft);
+      right = PROLLY_GET_BE64(pRight);
+      if( left!=right ) return left<right ? -1 : 1;
+      pLeft += 8;
+      pRight += 8;
+      n -= 8;
+    }
   }
   if( n>=4 ){
-    u32 left = ((u32)pLeft[0]<<24) | ((u32)pLeft[1]<<16)
-             | ((u32)pLeft[2]<<8) | pLeft[3];
-    u32 right = ((u32)pRight[0]<<24) | ((u32)pRight[1]<<16)
-              | ((u32)pRight[2]<<8) | pRight[3];
-    if( left<right ) return -1;
-    if( left>right ) return 1;
+    u32 left = PROLLY_GET_BE32(pLeft);
+    u32 right = PROLLY_GET_BE32(pRight);
+    if( left!=right ) return left<right ? -1 : 1;
     pLeft += 4;
     pRight += 4;
     n -= 4;
   }
-  while( n-- ){
-    if( *pLeft!=*pRight ) return (int)*pLeft-(int)*pRight;
-    pLeft++;
-    pRight++;
+  if( n>=2 ){
+    u16 left = PROLLY_GET_BE16(pLeft);
+    u16 right = PROLLY_GET_BE16(pRight);
+    if( left!=right ) return left<right ? -1 : 1;
+    pLeft += 2;
+    pRight += 2;
+    n -= 2;
+  }
+  if( n>0 ){
+    if( *pLeft!=*pRight ) return (int)*pLeft - (int)*pRight;
   }
   return 0;
+}
+
+static int searchBlobFixed(
+  const ProllyNode *pNode,
+  const u8 *pKey,
+  int nKey,
+  int prefix,
+  int *pRes,
+  ProllyStats *pStats
+){
+  int nItems = pNode->nItems;
+  int stride = pNode->fixedKeyLen;
+  int lo = 0;
+  int hi = nItems;
+  int nMin = nKey < stride ? nKey : stride;
+  int nCmp = nMin - prefix;
+  int ltThresh = stride < nKey ? 1 : 0;
+  u64 nIter = 0;
+  const u8 *pKeyData = pNode->pKeyData;
+
+  /* When the entire differing suffix fits inside the last 8 bytes of the
+  ** comparable span, every binary search step is a single big-endian u64
+  ** comparison with zero tail branches or key reloads. */
+  if( nMin >= 8 && nCmp <= 8 ){
+    int off = nMin - 8;
+    u64 keyWord = PROLLY_GET_BE64(pKey + off);
+    const u8 *pBase = pKeyData + off;
+    if( ltThresh ){
+      while( lo < hi ){
+        int mid = lo + ((hi - lo) >> 1);
+        u64 midWord = PROLLY_GET_BE64(pBase + (size_t)mid * (size_t)stride);
+        nIter++;
+        lo = midWord <= keyWord ? (mid + 1) : lo;
+        hi = midWord <= keyWord ? hi : mid;
+      }
+    }else{
+      while( lo < hi ){
+        int mid = lo + ((hi - lo) >> 1);
+        u64 midWord = PROLLY_GET_BE64(pBase + (size_t)mid * (size_t)stride);
+        nIter++;
+        lo = midWord < keyWord ? (mid + 1) : lo;
+        hi = midWord < keyWord ? hi : mid;
+      }
+    }
+    prollyStatAdd(pStats, nCompare, nIter);
+    if( lo >= nItems ){
+      *pRes = 1;
+      return nItems - 1;
+    }
+    if( nKey != stride ){
+      *pRes = -1;
+      return lo;
+    }
+    *pRes = PROLLY_GET_BE64(pBase + (size_t)lo * (size_t)stride) == keyWord ? 0 : -1;
+    return lo;
+  }
+
+  {
+    const u8 *pKeyTail = prefix ? pKey + prefix : pKey;
+    const u8 *pBase = pKeyData + prefix;
+    if( nCmp > 8 ){
+      u64 keyWord0 = PROLLY_GET_BE64(pKeyTail);
+      while( lo < hi ){
+        int mid = lo + ((hi - lo) >> 1);
+        const u8 *pMidTail = pBase + (size_t)mid * (size_t)stride;
+        u64 midWord0 = PROLLY_GET_BE64(pMidTail);
+        int bLess;
+        nIter++;
+        if( midWord0 != keyWord0 ){
+          bLess = midWord0 < keyWord0;
+        }else{
+          int c = prollyKeyComparePrefix(pMidTail + 8, pKeyTail + 8, nCmp - 8);
+          bLess = c < ltThresh;
+        }
+        lo = bLess ? (mid + 1) : lo;
+        hi = bLess ? hi : mid;
+      }
+    }else{
+      while( lo < hi ){
+        int mid = lo + ((hi - lo) >> 1);
+        const u8 *pMidTail = pBase + (size_t)mid * (size_t)stride;
+        int c = prollyKeyComparePrefix(pMidTail, pKeyTail, nCmp);
+        int bLess = c < ltThresh;
+        nIter++;
+        lo = bLess ? (mid + 1) : lo;
+        hi = bLess ? hi : mid;
+      }
+    }
+    prollyStatAdd(pStats, nCompare, nIter);
+    if( lo >= nItems ){
+      *pRes = 1;
+      return nItems - 1;
+    }
+    if( nKey != stride ){
+      *pRes = -1;
+      return lo;
+    }
+    *pRes = prollyKeyComparePrefix(pBase + (size_t)lo * (size_t)stride,
+                                   pKeyTail, stride - prefix)==0 ? 0 : -1;
+    return lo;
+  }
+}
+
+static int searchBlobVar(
+  const ProllyNode *pNode,
+  const u8 *pKey,
+  int nKey,
+  int prefix,
+  int *pRes,
+  ProllyStats *pStats
+){
+  int nItems = pNode->nItems;
+  int lo = 0;
+  int hi = nItems;
+  u64 nIter = 0;
+  const u32 *aKeyOff = pNode->aKeyOff;
+  const u8 *pBase = pNode->pKeyData + prefix;
+  const u8 *pKeyTail = prefix ? pKey + prefix : pKey;
+  int nKeyTail = nKey - prefix;
+
+  while( lo < hi ){
+    int mid = lo + ((hi - lo) >> 1);
+    u32 off0 = PROLLY_GET_U32(&aKeyOff[mid]);
+    u32 off1 = PROLLY_GET_U32(&aKeyOff[mid + 1]);
+    int nMidTail = (int)(off1 - off0) - prefix;
+    int nCmp = nMidTail < nKeyTail ? nMidTail : nKeyTail;
+    int c = prollyKeyComparePrefix(pBase + off0, pKeyTail, nCmp);
+    if( c == 0 ) c = nMidTail - nKeyTail;
+    nIter++;
+    lo = c < 0 ? (mid + 1) : lo;
+    hi = c < 0 ? hi : mid;
+  }
+  prollyStatAdd(pStats, nCompare, nIter);
+  if( lo >= nItems ){
+    *pRes = 1;
+    return nItems - 1;
+  }
+  {
+    u32 off0 = PROLLY_GET_U32(&aKeyOff[lo]);
+    u32 off1 = PROLLY_GET_U32(&aKeyOff[lo + 1]);
+    int nLoTail = (int)(off1 - off0) - prefix;
+    *pRes = (nLoTail == nKeyTail
+             && prollyKeyComparePrefix(pBase + off0, pKeyTail, nKeyTail)==0)
+            ? 0 : -1;
+  }
+  return lo;
 }
 
 int prollyNodeSearchBlob(
@@ -278,45 +479,38 @@ int prollyNodeSearchBlob(
   int *pRes,
   ProllyStats *pStats
 ){
-  int lo = 0;
-  int hi = pNode->nItems - 1;
-  int mid;
-  int c;
-  const u8 *pMidKey;
-  int nMidKey;
-  int nCmp;
+  int nItems = pNode->nItems;
+  int prefix = pNode->commonPrefixLen;
 
-  if( pNode->nItems==0 ){
+  if( nItems==0 ){
     *pRes = -1;
     return 0;
   }
 
-  while( lo<=hi ){
-    mid = lo + (hi - lo) / 2;
-    prollyStatAdd(pStats, nCompare, 1);
-    prollyNodeKey(pNode, mid, &pMidKey, &nMidKey);
-
-    nCmp = nMidKey < nKey ? nMidKey : nKey;
-    c = prollyKeyComparePrefix(pKey, pMidKey, nCmp);
-    if( c==0 ) c = nKey - nMidKey;
-
-    if( c==0 ){
-      *pRes = 0;
-      return mid;
-    }else if( c<0 ){
-      hi = mid - 1;
-    }else{
-      lo = mid + 1;
+  if( prefix > 0 ){
+    int nPre = nKey < prefix ? nKey : prefix;
+    int c = prollyKeyComparePrefix(pKey, pNode->pKeyData, nPre);
+    if( c != 0 ){
+      prollyStatAdd(pStats, nCompare, 1);
+      if( c < 0 ){
+        *pRes = -1;
+        return 0;
+      }else{
+        *pRes = 1;
+        return nItems - 1;
+      }
+    }
+    if( nKey < prefix ){
+      prollyStatAdd(pStats, nCompare, 1);
+      *pRes = -1;
+      return 0;
     }
   }
 
-  if( lo>=pNode->nItems ){
-    *pRes = 1;
-    return pNode->nItems - 1;
-  }else{
-    *pRes = -1;
-    return lo;
+  if( pNode->fixedKeyLen > 0 ){
+    return searchBlobFixed(pNode, pKey, nKey, prefix, pRes, pStats);
   }
+  return searchBlobVar(pNode, pKey, nKey, prefix, pRes, pStats);
 }
 
 int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
@@ -326,6 +520,7 @@ int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
   int mid;
   u64 key = ((u64)intKey) ^ ((u64)1 << 63);
   u64 midKey;
+  u64 nIter = 0;
 
   if( pNode->nItems==0 ){
     *pRes = -1;
@@ -334,9 +529,9 @@ int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
 
   while( lo<hi ){
     const u8 *p;
-    mid = lo + (hi - lo) / 2;
-    prollyStatAdd(pStats, nCompare, 1);
-    p = pNode->pKeyData + mid*8;
+    mid = lo + ((hi - lo) >> 1);
+    nIter++;
+    p = pNode->pKeyData + (size_t)mid*8;
     midKey = prollyReadEncodedIntKey(p);
 
     if( midKey<key ){
@@ -345,13 +540,14 @@ int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
       hi = mid;
     }
   }
+  prollyStatAdd(pStats, nCompare, nIter);
 
   if( lo>=pNode->nItems ){
     *pRes = 1;
     return pNode->nItems - 1;
   }
   {
-    const u8 *p = pNode->pKeyData + lo*8;
+    const u8 *p = pNode->pKeyData + (size_t)lo*8;
     midKey = prollyReadEncodedIntKey(p);
   }
   *pRes = key==midKey ? 0 : -1;
