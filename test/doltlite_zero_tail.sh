@@ -11,7 +11,7 @@ echo "=== Zero-filled tail ==="
 echo ""
 
 ROOT="$(pwd)/$(mktemp -d ./.doltlite-zero-tail.XXXXXX)"
-trap 'rm -rf "$ROOT"' EXIT
+dltest_on_exit 'rm -rf "$ROOT"'
 DB="$ROOT/t.db"
 REAL="${DLTEST_REAL_DOLTLITE:-$DOLTLITE}"
 TAIL=524288

@@ -7,8 +7,7 @@
 echo "=== Missing chunks report corruption ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_missing_chunk_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 dltest_expect_integrity "$ROOT/ws.db" 'skip:fixture deliberately missing a chunk'
 dltest_expect_integrity "$ROOT/open.db" 'skip:fixture deliberately missing a chunk'
 DIR=$(cd "$(dirname "$0")" && pwd)

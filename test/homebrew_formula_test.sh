@@ -55,8 +55,7 @@ else
   dltest_fail "release_yml_has_homebrew_bump" "  missing release-homebrew job or helper"
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-homebrew.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$DLTEST_TMPDIR"
 cp "$FORMULA" "$TMP/doltlite.rb"
 if bash "$BUMP" --file "$TMP/doltlite.rb" 9.9.9 \
      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \

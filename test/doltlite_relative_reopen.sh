@@ -7,7 +7,7 @@ echo ""
 
 DB="dl_rel_reopen_$$.db"
 rm -f "$DB"
-trap 'rm -f "$DB" ".$DB-lock"' EXIT
+dltest_on_exit 'rm -f "$DB" ".$DB-lock"'
 
 run_test "relative_create" \
   "CREATE TABLE q(id INTEGER PRIMARY KEY);" "" "$DB"

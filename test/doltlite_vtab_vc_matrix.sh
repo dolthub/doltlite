@@ -79,8 +79,7 @@ verify_commit() {
   rm -f "$db.headcopy"
 }
 
-TDIR=$(mktemp -d /tmp/vtabvc.XXXXXX)
-trap 'rm -rf "$TDIR"' EXIT
+TDIR="$DLTEST_TMPDIR"
 N=0
 newdb() { N=$((N+1)); DB="$TDIR/v$N.db"; }
 
@@ -475,7 +474,7 @@ dltest_run_sql "SELECT dolt_branch('old','HEAD~3');" "$DB" > /dev/null
 verify "gc_history_reachable" "$DB/old" "$BASE_STATE"
 
 # Concurrent vtab writes rewrite shadows wholesale; merge rebuilds or refuses.
-DBM=/tmp/test_vtab_merge_shadow_$$.db; rm -f "$DBM"
+DBM="$DLTEST_TMPDIR/test_vtab_merge_shadow.db"; rm -f "$DBM"
 dltest_run_sql "CREATE VIRTUAL TABLE ft USING fts5(body);
 INSERT INTO ft(rowid,body) VALUES(1,'alpha common'),(2,'beta common');
 SELECT dolt_commit('-A','-m','init');
@@ -495,7 +494,7 @@ dltest_assert_equal "fts5_merge_integrity" "$(dltest_run_sql "INSERT INTO ft(ft)
 rm -f "$DBM"
 
 # Contentless fts5 has no copy of the text; fts5 refuses 'rebuild'.
-DBC=/tmp/test_vtab_merge_contentless_$$.db; rm -f "$DBC"
+DBC="$DLTEST_TMPDIR/test_vtab_merge_contentless.db"; rm -f "$DBC"
 dltest_run_sql "CREATE VIRTUAL TABLE ftc USING fts5(body, content='');
 INSERT INTO ftc(rowid,body) VALUES(1,'seed');
 SELECT dolt_commit('-A','-m','init');
@@ -511,7 +510,7 @@ dltest_assert_match "contentless_fts5_merge_refused" "$result" "cannot be rebuil
 rm -f "$DBC"
 
 # r-tree coords live in node blobs with no rebuild; colliding nodes cannot be regenerated.
-DBR=/tmp/test_vtab_merge_rtree_$$.db; rm -f "$DBR"
+DBR="$DLTEST_TMPDIR/test_vtab_merge_rtree.db"; rm -f "$DBR"
 dltest_run_sql "CREATE VIRTUAL TABLE rt2 USING rtree(id,x0,x1,y0,y1);
 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<300)
   INSERT INTO rt2 SELECT i, i%50, i%50+1, i/50, i/50+1 FROM c;
@@ -532,7 +531,7 @@ rm -f "$DBR"
 
 # A checkout restoring dropped vtabs via "." (which expands shadows internally)
 # or by naming the virtual tables directly; explicit shadow args are refused.
-DBC=$(mktemp -u)
+DBC="$DLTEST_TMPDIR/test_vtab_checkout_dropped.db"
 CO_BASE="CREATE TABLE base(id INTEGER PRIMARY KEY);
 INSERT INTO base VALUES(1);
 CREATE VIRTUAL TABLE ft USING fts5(body);

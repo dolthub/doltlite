@@ -12,7 +12,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Merge / push corner cases (F3 / F7) ==="
 echo ""
 
-DB=/tmp/test_t4_nn_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_t4_nn.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT NOT NULL, v INTEGER);
 INSERT INTO t VALUES(1, 'a', 10);
 INSERT INTO t VALUES(2, 'b', 20);

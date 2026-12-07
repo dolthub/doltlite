@@ -5,7 +5,7 @@
 echo "=== Doltlite Merge NOCASE Index Reindex Property ==="
 echo ""
 
-DB=/tmp/test_merge_nocase_$$.db
+DB="$DLTEST_TMPDIR/test_merge_nocase.db"
 rm -f "$DB"
 
 NOCASE_SETUP="
@@ -83,7 +83,7 @@ if dltest_require "nocase_setup" "$DB" "$NOCASE_SETUP"; then
 fi
 rm -f "$DB"
 
-DB2=/tmp/test_merge_nocase_desc_$$.db
+DB2="$DLTEST_TMPDIR/test_merge_nocase_desc.db"
 rm -f "$DB2"
 DESC_SETUP="
 CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, v INT);

@@ -4,7 +4,7 @@
 echo "=== Doltlite Staging Workflow Tests ==="
 echo ""
 
-DB=/tmp/test_staging_$$.db
+DB="$DLTEST_TMPDIR/test_staging.db"
 rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES(1,'Alice'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -52,7 +52,7 @@ run_test "log_three_commits" \
   "SELECT count(*) FROM dolt_log;" \
   "4" "$DB"
 
-DB2=/tmp/test_staging2_$$.db
+DB2="$DLTEST_TMPDIR/test_staging2.db"
 rm -f "$DB2"
 echo "CREATE TABLE t1(x); INSERT INTO t1 VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB2" > /dev/null 2>&1
 echo "INSERT INTO t1 VALUES(2); CREATE TABLE t2(y); INSERT INTO t2 VALUES(10);" | $DOLTLITE "$DB2" > /dev/null 2>&1
@@ -74,7 +74,7 @@ run_test "clean_after_add_all_commit" \
   "SELECT count(*) FROM dolt_status;" \
   "0" "$DB2"
 
-DB3=/tmp/test_staging3_$$.db
+DB3="$DLTEST_TMPDIR/test_staging3.db"
 rm -f "$DB3"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB3" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2);" | $DOLTLITE "$DB3" > /dev/null 2>&1
@@ -91,7 +91,7 @@ run_test "log_after_dash_a" \
   "SELECT count(*) FROM dolt_log;" \
   "3" "$DB3"
 
-DB4=/tmp/test_staging4_$$.db
+DB4="$DLTEST_TMPDIR/test_staging4.db"
 rm -f "$DB4"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2);" | $DOLTLITE "$DB4" > /dev/null 2>&1
@@ -104,7 +104,7 @@ run_test "data_survives_failed_commit" \
   "SELECT count(*) FROM t;" \
   "2" "$DB4"
 
-DB5=/tmp/test_staging5_$$.db
+DB5="$DLTEST_TMPDIR/test_staging5.db"
 rm -f "$DB5"
 echo "CREATE TABLE a(x); CREATE TABLE b(y); INSERT INTO a VALUES(1); INSERT INTO b VALUES(2); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 echo "INSERT INTO a VALUES(10); INSERT INTO b VALUES(20);" | $DOLTLITE "$DB5" > /dev/null 2>&1
@@ -131,7 +131,7 @@ run_test "b_still_unstaged_after_commit" \
   "SELECT table_name, staged, status FROM dolt_status;" \
   "b|0|modified" "$DB5"
 
-DB6=/tmp/test_staging6_$$.db
+DB6="$DLTEST_TMPDIR/test_staging6.db"
 rm -f "$DB6"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2); SELECT dolt_add('t');" | $DOLTLITE "$DB6" > /dev/null 2>&1
@@ -140,7 +140,7 @@ run_test "staged_persists" \
   "SELECT count(*) FROM dolt_status WHERE staged=1;" \
   "1" "$DB6"
 
-DB6B=/tmp/test_staging6b_$$.db
+DB6B="$DLTEST_TMPDIR/test_staging6b.db"
 rm -f "$DB6B"
 echo "CREATE TABLE keep_t(x); CREATE TABLE drop_t(y); INSERT INTO keep_t VALUES(1); INSERT INTO drop_t VALUES(2); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6B" > /dev/null 2>&1
 echo "DROP TABLE drop_t;" | $DOLTLITE "$DB6B" > /dev/null 2>&1
@@ -162,7 +162,7 @@ run_test "dropped_table_gone_after_commit" \
   "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='drop_t';" \
   "0" "$DB6B"
 
-DB7=/tmp/test_staging7_$$.db
+DB7="$DLTEST_TMPDIR/test_staging7.db"
 rm -f "$DB7"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2);" | $DOLTLITE "$DB7" > /dev/null 2>&1
@@ -172,7 +172,7 @@ run_test "add_dot_stages_all" \
   "SELECT count(*) FROM dolt_status WHERE staged=1;" \
   "1" "$DB7"
 
-DB9=/tmp/test_staging_9_$$.db
+DB9="$DLTEST_TMPDIR/test_staging_9.db"
 rm -f "$DB9"
 echo "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE membership(team_id INTEGER, employee_id INTEGER, PRIMARY KEY(team_id, employee_id));
@@ -182,7 +182,7 @@ run_test "status_clean_composite_pk_schema" \
   "SELECT count(*) FROM dolt_status;" \
   "0" "$DB9"
 
-DB10=/tmp/test_staging10_$$.db
+DB10="$DLTEST_TMPDIR/test_staging10.db"
 rm -f "$DB10"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY); CREATE TABLE u(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); INSERT INTO u VALUES(1);" | $DOLTLITE "$DB10" > /dev/null 2>&1
 
@@ -198,7 +198,7 @@ run_test "add_dot_twice" \
   "SELECT dolt_add('.', '.');" \
   "Error near line 1: error: the table(s) ., . do not exist" "$DB10"
 
-DB11=/tmp/test_staging11_$$.db
+DB11="$DLTEST_TMPDIR/test_staging11.db"
 rm -f "$DB11"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1);" | $DOLTLITE "$DB11" > /dev/null 2>&1
 echo "SELECT dolt_add('-A', '.');" | $DOLTLITE "$DB11" > /dev/null 2>&1
@@ -208,7 +208,7 @@ run_test "add_all_flag_with_dot_stages" \
 
 # An AUTOINCREMENT table cannot take an insert without sqlite_sequence.
 # Staging the first one by name takes sqlite_sequence with it.
-DBA=/tmp/test_staging_autoinc_$$.db
+DBA="$DLTEST_TMPDIR/test_staging_autoinc.db"
 rm -f "$DBA"
 run_test "autoinc_named_add_stages_sqlite_sequence" \
   "CREATE TABLE plain(id INTEGER PRIMARY KEY, v);

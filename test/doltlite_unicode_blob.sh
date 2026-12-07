@@ -5,7 +5,7 @@ DLTEST_TIMEOUT=30
 echo "=== Doltlite Unicode, Special Characters & Large BLOB Tests ==="
 echo ""
 
-DB=/tmp/test_unicode1_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_unicode1.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'Hello 🌍🎉🚀');
 SELECT dolt_commit('-A','-m','add emoji');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -27,7 +27,7 @@ echo "SELECT dolt_commit('-A','-m','update emoji');" | $DOLTLITE "$DB" > /dev/nu
 
 rm -f "$DB"
 
-DB=/tmp/test_unicode2_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_unicode2.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'中文测试');
 INSERT INTO t VALUES(2,'اختبار عربي');
@@ -70,7 +70,7 @@ run_test "cyrillic_after_merge" \
 
 rm -f "$DB"
 
-DB=/tmp/test_unicode3_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_unicode3.db"; rm -f "$DB"
 echo "CREATE TABLE t(x);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','Fixed bug 🐛');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -88,7 +88,7 @@ run_test_match "japanese_commit_msg" \
 
 rm -f "$DB"
 
-DB=/tmp/test_unicode4_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_unicode4.db"; rm -f "$DB"
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
@@ -113,7 +113,7 @@ fi
 
 rm -f "$DB"
 
-DB=/tmp/test_unicode5_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_unicode5.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1, 'line1' || char(10) || 'line2');
@@ -138,7 +138,7 @@ echo "SELECT dolt_commit('-A','-m','normalize');" | $DOLTLITE "$DB" > /dev/null 
 
 rm -f "$DB"
 
-DB=/tmp/test_blob6_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_blob6.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1, replace(hex(zeroblob(50000)), '0', 'A'));
@@ -157,7 +157,7 @@ echo "SELECT dolt_commit('-A','-m','shorten');" | $DOLTLITE "$DB" > /dev/null 2>
 
 rm -f "$DB"
 
-DB=/tmp/test_blob7_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_blob7.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB);
 INSERT INTO t VALUES(1, randomblob(1048576));
@@ -189,7 +189,7 @@ run_test "1mb_blob_after_merge" \
 
 rm -f "$DB"
 
-DB=/tmp/test_blob8_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_blob8.db"; rm -f "$DB"
 
 cols=""
 vals=""
@@ -220,7 +220,7 @@ run_test_match "wide_table_history" \
 
 rm -f "$DB"
 
-DB=/tmp/test_blob9_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_blob9.db"; rm -f "$DB"
 LONG_NAME="t_$(printf '%0.sa' $(seq 1 59))"
 
 echo "CREATE TABLE ${LONG_NAME}(id INTEGER PRIMARY KEY, val TEXT);
@@ -237,7 +237,7 @@ run_test_match "long_name_at" \
 
 rm -f "$DB"
 
-DB=/tmp/test_blob10_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_blob10.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(x); INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m', replace(hex(zeroblob(5000)), '0', 'M'));" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -252,7 +252,7 @@ run_test_match "long_msg_log" \
 
 rm -f "$DB"
 
-DB=/tmp/test_boundary11_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_boundary11.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1, '');
 INSERT INTO t VALUES(2, NULL);
@@ -285,7 +285,7 @@ run_test "swapped_empty" \
 
 rm -f "$DB"
 
-DB=/tmp/test_boundary12_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_boundary12.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val INTEGER);
 INSERT INTO t VALUES(1, 0);
 INSERT INTO t VALUES(2, -1);
@@ -318,7 +318,7 @@ echo "SELECT dolt_commit('-A','-m','update zero');" | $DOLTLITE "$DB" > /dev/nul
 
 rm -f "$DB"
 
-DB=/tmp/test_boundary13_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_boundary13.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val REAL);
 INSERT INTO t VALUES(1, 0.0);
 INSERT INTO t VALUES(2, -0.0);

@@ -6,7 +6,7 @@
 echo "=== Doltlite merge VIRTUAL generated index ==="
 echo ""
 
-DB=/tmp/test_merge_virtual_gen_idx_$$.db
+DB="$DLTEST_TMPDIR/test_merge_virtual_gen_idx.db"
 rm -f "$DB"
 
 SETUP="
@@ -37,7 +37,7 @@ if dltest_require "virtual_gen_setup" "$DB" "$SETUP"; then
   run_test_lastline "virtual_gen_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 fi
 
-DB2=/tmp/test_merge_virtual_gen_notnull_$$.db
+DB2="$DLTEST_TMPDIR/test_merge_virtual_gen_notnull.db"
 rm -f "$DB2"
 SETUP2="
 CREATE TABLE t(
@@ -67,7 +67,7 @@ if dltest_require "virtual_notnull_setup" "$DB2" "$SETUP2"; then
 fi
 rm -f "$DB2"
 
-DB3=/tmp/test_merge_virtual_gen_check_$$.db
+DB3="$DLTEST_TMPDIR/test_merge_virtual_gen_check.db"
 rm -f "$DB3"
 SETUP3="
 CREATE TABLE t(
@@ -95,7 +95,7 @@ if dltest_require "virtual_check_setup" "$DB3" "$SETUP3"; then
 fi
 rm -f "$DB3"
 
-DB4=/tmp/test_merge_stored_gen_notnull_$$.db
+DB4="$DLTEST_TMPDIR/test_merge_stored_gen_notnull.db"
 rm -f "$DB4"
 SETUP4="
 CREATE TABLE t(
@@ -123,7 +123,7 @@ if dltest_require "stored_notnull_setup" "$DB4" "$SETUP4"; then
 fi
 rm -f "$DB4"
 
-DB5=/tmp/test_merge_virtual_gen_equiv_$$.db
+DB5="$DLTEST_TMPDIR/test_merge_virtual_gen_equiv.db"
 rm -f "$DB5"
 SETUP5="
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
@@ -149,7 +149,7 @@ if dltest_require "virtual_equiv_setup" "$DB5" "$SETUP5"; then
 fi
 rm -f "$DB5"
 
-DB6=/tmp/test_merge_virtual_without_rowid_unique_$$.db
+DB6="$DLTEST_TMPDIR/test_merge_virtual_without_rowid_unique.db"
 rm -f "$DB6"
 SETUP6="
 CREATE TABLE t2(
@@ -207,7 +207,7 @@ ROLLBACK;" | $DOLTLITE "$DB6" 2>&1 | grep '^TX|')
 fi
 rm -f "$DB6"
 
-DB7=/tmp/test_merge_unique_expr_sort_$$.db
+DB7="$DLTEST_TMPDIR/test_merge_unique_expr_sort.db"
 rm -f "$DB7"
 SETUP7="
 CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);
@@ -239,7 +239,7 @@ ROLLBACK;" | $DOLTLITE "$DB7" 2>&1 | grep '^TX|')
 fi
 rm -f "$DB7"
 
-DB8=/tmp/test_merge_strict_virtual_gen_$$.db
+DB8="$DLTEST_TMPDIR/test_merge_strict_virtual_gen.db"
 rm -f "$DB8"
 SETUP8="
 CREATE TABLE t(id INTEGER PRIMARY KEY, a ANY, g INT GENERATED ALWAYS AS (a) VIRTUAL);
@@ -281,7 +281,7 @@ ROLLBACK;" | $DOLTLITE "$DB8" 2>&1 | grep '^TX|')
 fi
 rm -f "$DB8"
 
-DB9=/tmp/test_merge_strict_stored_gen_$$.db
+DB9="$DLTEST_TMPDIR/test_merge_strict_stored_gen.db"
 rm -f "$DB9"
 SETUP9="
 CREATE TABLE t(id INTEGER PRIMARY KEY, a ANY, g INT GENERATED ALWAYS AS (a) STORED);

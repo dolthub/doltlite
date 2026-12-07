@@ -4,9 +4,8 @@ set -euo pipefail
 
 source "$(dirname "$0")/lib/doltlite_test_common.sh"
 
-DB=/tmp/doltlite_workspace_$$.db
+DB="$DLTEST_TMPDIR/doltlite_workspace.db"
 rm -rf "$DB"
-trap 'rm -rf "$DB"' EXIT
 
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, confidence INT);
@@ -40,9 +39,8 @@ else
   dltest_fail "diff_missing_table_no_such_table" "  got: $diff_missing"
 fi
 
-IDX_DB=/tmp/doltlite_workspace_index_$$.db
+IDX_DB="$DLTEST_TMPDIR/doltlite_workspace_index.db"
 rm -rf "$IDX_DB"
-trap 'rm -rf "$DB"; rm -rf "$IDX_DB"' EXIT
 
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -53,10 +51,10 @@ UPDATE t SET v=2;
 " "$IDX_DB" >/dev/null
 
 if "$DOLTLITE" "$IDX_DB" "UPDATE dolt_workspace_t SET staged=TRUE WHERE to_id=1;" \
-     >/tmp/doltlite_ws_idx.out 2>/tmp/doltlite_ws_idx.err; then
+     >"$DLTEST_TMPDIR/doltlite_ws_idx.out" 2>"$DLTEST_TMPDIR/doltlite_ws_idx.err"; then
   dltest_pass
 else
-  dltest_fail "workspace_indexed_table_staged" "$(cat /tmp/doltlite_ws_idx.err)"
+  dltest_fail "workspace_indexed_table_staged" "$(cat "$DLTEST_TMPDIR/doltlite_ws_idx.err")"
 fi
 
 "$DOLTLITE" "$IDX_DB" "SELECT dolt_commit('-m','stage indexed row');" >/dev/null 2>&1
@@ -79,9 +77,8 @@ else
     "idx_new=[$idx_new] scan_new=[$scan_new] idx_old=[$idx_old] scan_old=[$scan_old]"
 fi
 
-NC_DB=/tmp/doltlite_workspace_nocase_$$.db
+NC_DB="$DLTEST_TMPDIR/doltlite_workspace_nocase.db"
 rm -rf "$NC_DB"
-trap 'rm -rf "$DB"; rm -rf "$IDX_DB"; rm -rf "$NC_DB"' EXIT
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT COLLATE NOCASE);
 CREATE INDEX idx_t_v ON t(v);
@@ -104,9 +101,8 @@ else
   dltest_fail "workspace_indexed_nocase_query" "ci=[$nc_ci]"
 fi
 
-DEL_DB=/tmp/doltlite_workspace_delete_$$.db
+DEL_DB="$DLTEST_TMPDIR/doltlite_workspace_delete.db"
 rm -rf "$DEL_DB"
-trap 'rm -rf "$DB"; rm -rf "$IDX_DB"; rm -rf "$NC_DB"; rm -rf "$DEL_DB"' EXIT
 
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, val INT);
@@ -153,13 +149,13 @@ INSERT INTO t VALUES(42,42);
 SELECT dolt_add('t');
 " "$DEL_DB" >/dev/null
 if "$DOLTLITE" "$DEL_DB" "DELETE FROM dolt_workspace_t WHERE id=1;" \
-     >/tmp/doltlite_ws_del.out 2>/tmp/doltlite_ws_del.err; then
+     >"$DLTEST_TMPDIR/doltlite_ws_del.out" 2>"$DLTEST_TMPDIR/doltlite_ws_del.err"; then
   dltest_fail "workspace_delete_staged_rejected" "expected error, got success"
 else
-  if grep -qi 'cannot delete staged' /tmp/doltlite_ws_del.err; then
+  if grep -qi 'cannot delete staged' "$DLTEST_TMPDIR/doltlite_ws_del.err"; then
     dltest_pass
   else
-    dltest_fail "workspace_delete_staged_rejected" "$(cat /tmp/doltlite_ws_del.err)"
+    dltest_fail "workspace_delete_staged_rejected" "$(cat "$DLTEST_TMPDIR/doltlite_ws_del.err")"
   fi
 fi
 
@@ -194,7 +190,7 @@ run_test "workspace_delete_index_query_new" \
   "SELECT id FROM t WHERE v=2;" "" "$DEL_DB"
 
 # Two open cursors: second xFilter used to free the array the first was still indexing.
-MC_DB=/tmp/doltlite_workspace_multicursor_$$.db
+MC_DB="$DLTEST_TMPDIR/doltlite_workspace_multicursor.db"
 rm -rf "$MC_DB"
 dltest_run_sql "
 CREATE TABLE t(pk INTEGER PRIMARY KEY, v TEXT);
@@ -278,7 +274,7 @@ run_test "workspace_stage_via_filtered_self_subquery" \
 rm -rf "$MC_DB"
 
 # Uncommitted key-shape recreate: from_pk used to decode the text sort key as a sign-flipped integer.
-WS_DB=/tmp/test_ws_shape_$$.db; rm -f "$WS_DB"
+WS_DB="$DLTEST_TMPDIR/test_ws_shape.db"; rm -f "$WS_DB"
 echo "CREATE TABLE t(pk TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;
 INSERT INTO t VALUES('alpha', 1);
 SELECT dolt_commit('-Am','c1');
@@ -296,7 +292,7 @@ rm -f "$WS_DB"
 
 
 # From renders by name against head's schema; to against working.
-DBW=/tmp/test_ws_namemap_$$.db; rm -f "$DBW"
+DBW="$DLTEST_TMPDIR/test_ws_namemap.db"; rm -f "$DBW"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'BEE','CEE');
 SELECT dolt_commit('-Am','base');
@@ -312,7 +308,7 @@ run_test "ws_namemap_to" \
 
 rm -f "$DBW"
 
-NEW_DB=/tmp/doltlite_workspace_new_$$.db
+NEW_DB="$DLTEST_TMPDIR/doltlite_workspace_new.db"
 rm -f "$NEW_DB"
 dltest_run_sql "
 SELECT dolt_config('user.name','t');
@@ -352,7 +348,7 @@ run_test "workspace_new_table_committed_row" \
   "1|1" "$NEW_DB"
 rm -f "$NEW_DB"
 
-SCH_DB=/tmp/doltlite_workspace_schema_$$.db
+SCH_DB="$DLTEST_TMPDIR/doltlite_workspace_schema.db"
 rm -f "$SCH_DB"
 dltest_run_sql "
 SELECT dolt_config('user.name','t');
@@ -383,7 +379,7 @@ run_test "workspace_schema_change_add_still_works" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, extra INT DEFAULT 0)" "$SCH_DB"
 rm -f "$SCH_DB"
 
-HID_DB=/tmp/doltlite_workspace_hidden_$$.db
+HID_DB="$DLTEST_TMPDIR/doltlite_workspace_hidden.db"
 rm -f "$HID_DB"
 dltest_run_sql "
 SELECT dolt_config('user.name','t');
@@ -420,7 +416,7 @@ rm -f "$HID_DB"
 
 # All-primary-key tables store an empty value. Staging must not report that
 # row again as a modified row whose from and to sides are the same key.
-PK_DB=/tmp/doltlite_workspace_pkonly_$$.db
+PK_DB="$DLTEST_TMPDIR/doltlite_workspace_pkonly.db"
 rm -f "$PK_DB"
 dltest_run_sql "
 CREATE TABLE pkonly(pk INT PRIMARY KEY);
@@ -480,7 +476,7 @@ run_test "workspace_pkonly_stage_commits_head" \
 rm -f "$PK_DB"
 
 # A secondary index has to gain the staged key. The table value stays empty.
-IX_DB=/tmp/doltlite_workspace_pkidx_$$.db
+IX_DB="$DLTEST_TMPDIR/doltlite_workspace_pkidx.db"
 rm -f "$IX_DB"
 dltest_run_sql "
 CREATE TABLE pkonly(pk INT PRIMARY KEY);
@@ -511,7 +507,7 @@ run_test "workspace_pkonly_index_undo_integrity" \
   "PRAGMA integrity_check;" "ok" "$IX_DB"
 rm -f "$IX_DB"
 
-STALE_DB=/tmp/test_workspace_stale_cols_$$.db; rm -f "$STALE_DB"
+STALE_DB="$DLTEST_TMPDIR/test_workspace_stale_cols.db"; rm -f "$STALE_DB"
 echo "CREATE TABLE t(id INT PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_commit('-Am','c');" | $DOLTLITE "$STALE_DB" > /dev/null 2>&1
 run_test "workspace_columns_follow_add_column" \
   "SELECT count(*) FROM dolt_workspace_t; ALTER TABLE t ADD COLUMN w INT DEFAULT 5; UPDATE t SET w=9; SELECT to_w FROM dolt_workspace_t;" \
@@ -528,7 +524,7 @@ rm -f "$STALE_DB"
 # Recreating an index shifts its rootpage (including colliding with another
 # table's rootpage in stagedCat); workspace staging must still update the
 # staged index by name rather than by live working rootpage.
-RP_DB=/tmp/doltlite_workspace_rootpage_$$.db
+RP_DB="$DLTEST_TMPDIR/doltlite_workspace_rootpage.db"
 rm -f "$RP_DB"
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -551,7 +547,7 @@ run_test "workspace_recreated_index_rootpage_shift_lookup" \
   $'1|100\n2|20' "$RP_DB"
 rm -f "$RP_DB"
 
-COL_DB=/tmp/doltlite_workspace_rootpage_collide_$$.db
+COL_DB="$DLTEST_TMPDIR/doltlite_workspace_rootpage_collide.db"
 rm -f "$COL_DB"
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -582,7 +578,7 @@ rm -f "$COL_DB"
 
 # Dropping an index in working must refuse row-level workspace staging as a
 # schema change rather than leaving the staged index stale.
-DROP_IDX_DB=/tmp/doltlite_workspace_drop_idx_$$.db
+DROP_IDX_DB="$DLTEST_TMPDIR/doltlite_workspace_drop_idx.db"
 rm -f "$DROP_IDX_DB"
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -607,7 +603,7 @@ rm -f "$DROP_IDX_DB"
 
 # Dropping an index that was added in STAGED (not HEAD) must also refuse
 # row-level staging.
-STAGED_IDX_DB=/tmp/doltlite_workspace_staged_idx_$$.db
+STAGED_IDX_DB="$DLTEST_TMPDIR/doltlite_workspace_staged_idx.db"
 rm -f "$STAGED_IDX_DB"
 dltest_run_sql "
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -628,7 +624,7 @@ rm -f "$STAGED_IDX_DB"
 
 # VIRTUAL generated columns must be evaluated in dolt_workspace_<table> for both
 # from_* and to_* across added/modified/deleted rows and UPDATE validation.
-VIRT_DB=/tmp/doltlite_workspace_virtual_$$.db
+VIRT_DB="$DLTEST_TMPDIR/doltlite_workspace_virtual.db"
 rm -f "$VIRT_DB"
 dltest_run_sql "
 CREATE TABLE t(
@@ -671,7 +667,7 @@ rm -f "$VIRT_DB"
 # WHERE staged = 1 must skip phase 1 (staged vs uninitialized workingRoot)
 # instead of scanning every row of stagedRoot, and WHERE staged = 0 must match
 # unfiltered id numbering.
-STAGED1_DB=/tmp/doltlite_workspace_staged1_scan_$$.db
+STAGED1_DB="$DLTEST_TMPDIR/doltlite_workspace_staged1_scan.db"
 rm -f "$STAGED1_DB"
 dltest_run_sql "
 CREATE TABLE big(id INTEGER PRIMARY KEY, b BLOB);

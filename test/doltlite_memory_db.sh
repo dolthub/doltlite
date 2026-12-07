@@ -26,20 +26,20 @@ else
   dltest_fail "memory_opens_are_independent" "  expected: 'no such table'\n  got:      $R"
 fi
 
-SCRATCH=/tmp/test_memory_no_disk_$$
-mkdir -p $SCRATCH
+SCRATCH="$DLTEST_TMPDIR/test_memory_no_disk"
+mkdir -p "$SCRATCH"
 ORIG=$PWD
-cd $SCRATCH
+cd "$SCRATCH"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-A','-m','init');" \
   | $ORIG/doltlite :memory: > /dev/null 2>&1
-ARTIFACTS=$(ls -A $SCRATCH 2>&1)
+ARTIFACTS=$(ls -A "$SCRATCH" 2>&1)
 cd $ORIG
 if [ -z "$ARTIFACTS" ]; then
   dltest_pass
 else
   dltest_fail "memory_creates_no_disk_artifacts" "  expected: empty scratch dir\n  got:      $ARTIFACTS"
 fi
-rm -rf $SCRATCH
+rm -rf "$SCRATCH"
 
 run_test_lastline "attached_memory_table_independent" \
   "ATTACH ':memory:' AS aux; CREATE TABLE aux.t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO aux.t VALUES(1,'a'); SELECT count(*) FROM aux.t;" \
@@ -73,7 +73,7 @@ BEGIN; UPDATE t SET v=v+1; DELETE FROM t WHERE id%3=0; SELECT sum(v) FROM t; ROL
 SELECT count(*),sum(v),sum(length(p)) FROM t;" \
   "20200|204030100|4020000" ":memory:"
 
-RESTORE_SRC=/tmp/test_memory_restore_src_$$.db
+RESTORE_SRC="$DLTEST_TMPDIR/test_memory_restore_src.db"
 rm -f "$RESTORE_SRC"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, p BLOB);
 WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<30000)

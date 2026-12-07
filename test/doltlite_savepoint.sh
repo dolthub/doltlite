@@ -14,7 +14,7 @@ run_sql() {
 echo "=== Doltlite Savepoint & Transaction Interaction Tests ==="
 echo ""
 
-DB1=/tmp/test_savepoint1_$$.db; rm -f "$DB1"
+DB1="$DLTEST_TMPDIR/test_savepoint1.db"; rm -f "$DB1"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB1" > /dev/null 2>&1
 
 echo "BEGIN; INSERT INTO t VALUES(2,'txn'); SELECT dolt_commit('-A','-m','in-txn commit'); ROLLBACK;" | $DOLTLITE "$DB1" > /dev/null 2>&1
@@ -27,7 +27,7 @@ run_test "txn_rollback_dolt_commit_survives" \
   "SELECT count(*) FROM dolt_log;" \
   "3" "$DB1"
 
-DB2=/tmp/test_savepoint2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_savepoint2.db"; rm -f "$DB2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB2" > /dev/null 2>&1
 
 echo "BEGIN; INSERT INTO t VALUES(2,'before-sp'); SAVEPOINT x; INSERT INTO t VALUES(3,'after-sp'); SELECT dolt_commit('-A','-m','mid-savepoint'); ROLLBACK TO x; COMMIT;" | $DOLTLITE "$DB2" > /dev/null 2>&1
@@ -48,7 +48,7 @@ run_test "savepoint_dolt_commit_in_log" \
   "SELECT count(*) FROM dolt_log;" \
   "3" "$DB2"
 
-DB3=/tmp/test_savepoint3_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_savepoint3.db"; rm -f "$DB3"
 
 run_test_match "basic_no_txn_commit" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'hello'); SELECT dolt_commit('-A','-m','basic');" \
@@ -62,7 +62,7 @@ run_test "basic_no_txn_log" \
   "SELECT message FROM dolt_log LIMIT 1;" \
   "basic" "$DB3"
 
-DB4=/tmp/test_savepoint4_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_savepoint4.db"; rm -f "$DB4"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 
 echo "BEGIN;
@@ -79,7 +79,7 @@ run_test "nested_sp_all_released_count" \
   "SELECT count(*) FROM t;" \
   "4" "$DB4"
 
-DB4b=/tmp/test_savepoint4b_$$.db; rm -f "$DB4b"
+DB4b="$DLTEST_TMPDIR/test_savepoint4b.db"; rm -f "$DB4b"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB4b" > /dev/null 2>&1
 
 echo "BEGIN;
@@ -100,7 +100,7 @@ run_test "nested_sp_rollback_kept_row" \
   "SELECT v FROM t WHERE id=2;" \
   "keep" "$DB4b"
 
-DB5=/tmp/test_savepoint5_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_savepoint5.db"; rm -f "$DB5"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 echo "INSERT INTO t VALUES(2,'staged');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 
@@ -114,13 +114,13 @@ run_test "hard_reset_in_txn_status_clean" \
   "SELECT count(*) FROM dolt_status;" \
   "0" "$DB5"
 
-DB5b=/tmp/test_savepoint5b_$$.db; rm -f "$DB5b"
+DB5b="$DLTEST_TMPDIR/test_savepoint5b.db"; rm -f "$DB5b"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB5b" > /dev/null 2>&1
 run_test_error_match "hard_reset_savepoint_invalidated" \
   "SAVEPOINT sp1; SELECT dolt_reset('--hard','HEAD'); ROLLBACK TO sp1;" \
   "no such savepoint: sp1" "$DB5b"
 
-DB5c=/tmp/test_savepoint5c_$$.db; rm -f "$DB5c"
+DB5c="$DLTEST_TMPDIR/test_savepoint5c.db"; rm -f "$DB5c"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init'); UPDATE t SET v='dirty';" | $DOLTLITE "$DB5c" > /dev/null 2>&1
 run_test_error_match "bad_reset_savepoint_invalidated" \
   "SAVEPOINT sp1; SELECT dolt_reset('--hard','bogus');
@@ -130,14 +130,14 @@ run_test "bad_reset_savepoint_row_persists" \
   "SELECT v FROM t WHERE id=1;" \
   "dirty" "$DB5c"
 
-DB5d=/tmp/test_savepoint5d_$$.db; rm -f "$DB5d"
+DB5d="$DLTEST_TMPDIR/test_savepoint5d.db"; rm -f "$DB5d"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB5d" > /dev/null 2>&1
 run_test_error_output_match "bad_reset_nested_savepoint_allows_rollback" \
   "BEGIN; SAVEPOINT sp1; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_reset('--hard','bogus');
 ROLLBACK TO sp1; COMMIT; SELECT count(*) FROM t;" \
   "^1$" "$DB5d" 'commit\ not\ found'
 
-DB5e=/tmp/test_savepoint5e_$$.db; rm -f "$DB5e"
+DB5e="$DLTEST_TMPDIR/test_savepoint5e.db"; rm -f "$DB5e"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_add('-A');
@@ -172,7 +172,7 @@ SAVEPOINT sp1; DELETE FROM dolt_conflicts_t WHERE our_id=1; ROLLBACK TO sp1; SEL
 C|1
 V|main" "$DB5e"
 
-DB6=/tmp/test_savepoint6_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_savepoint6.db"; rm -f "$DB6"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 echo "SELECT dolt_branch('other');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 
@@ -182,7 +182,7 @@ run_test_match "checkout_in_txn_branch" \
   "SELECT active_branch();" \
   "^(main|other)$" "$DB6"
 
-DB6b=/tmp/test_savepoint6b_$$.db; rm -f "$DB6b"
+DB6b="$DLTEST_TMPDIR/test_savepoint6b.db"; rm -f "$DB6b"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6b" > /dev/null 2>&1
 echo "SELECT dolt_branch('other');" | $DOLTLITE "$DB6b" > /dev/null 2>&1
 
@@ -190,7 +190,7 @@ run_test "checkout_dirty_in_txn" \
   "BEGIN; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_checkout('other'); COMMIT;" \
   "0" "$DB6b"
 
-DB6c=/tmp/test_savepoint6c_$$.db; rm -f "$DB6c"
+DB6c="$DLTEST_TMPDIR/test_savepoint6c.db"; rm -f "$DB6c"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6c" > /dev/null 2>&1
 echo "SELECT dolt_branch('other');" | $DOLTLITE "$DB6c" > /dev/null 2>&1
 echo "SELECT dolt_checkout('other'); UPDATE t SET v='other'; SELECT dolt_commit('-A','-m','other'); SELECT dolt_checkout('main');" | $DOLTLITE "$DB6c" > /dev/null 2>&1
@@ -203,19 +203,19 @@ run_test_match "checkout_dirty_rollback_data" \
   "BEGIN; UPDATE t SET v='dirty'; SELECT dolt_checkout('other'); ROLLBACK; SELECT v FROM t WHERE id=1;" \
   "^other$" "$DB6c"
 
-DB6d=/tmp/test_savepoint6d_$$.db; rm -f "$DB6d"
+DB6d="$DLTEST_TMPDIR/test_savepoint6d.db"; rm -f "$DB6d"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6d" > /dev/null 2>&1
 run_test_match "branch_dirty_rollback_branch" \
   "BEGIN; UPDATE t SET v='dirty'; SELECT dolt_branch('txb'); ROLLBACK; SELECT group_concat(name, ',') FROM dolt_branches;" \
   "^main,txb$|^txb,main$" "$DB6d"
 
-DB6e=/tmp/test_savepoint6e_$$.db; rm -f "$DB6e"
+DB6e="$DLTEST_TMPDIR/test_savepoint6e.db"; rm -f "$DB6e"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6e" > /dev/null 2>&1
 run_test_match "branch_dirty_rollback_data" \
   "BEGIN; UPDATE t SET v='dirty'; SELECT dolt_branch('txb'); ROLLBACK; SELECT v FROM t WHERE id=1;" \
   "^dirty$" "$DB6e"
 
-DB6f=/tmp/test_savepoint6f_$$.db; rm -f "$DB6f"
+DB6f="$DLTEST_TMPDIR/test_savepoint6f.db"; rm -f "$DB6f"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6f" > /dev/null 2>&1
 run_test_error_match "tag_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; UPDATE t SET v='dirty'; SELECT dolt_tag('v1'); ROLLBACK TO sp1;" \
@@ -227,7 +227,7 @@ run_test_match "tag_savepoint_tag_persists" \
   "SELECT group_concat(tag_name, ',') FROM dolt_tags;" \
   "^v1$" "$DB6f"
 
-DB6g=/tmp/test_savepoint6g_$$.db; rm -f "$DB6g"
+DB6g="$DLTEST_TMPDIR/test_savepoint6g.db"; rm -f "$DB6g"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g" > /dev/null 2>&1
 run_test_error_match "remote_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; UPDATE t SET v='dirty'; SELECT dolt_remote('add','origin','file:///tmp/savepoint-remote'); ROLLBACK TO sp1;" \
@@ -239,7 +239,7 @@ run_test_match "remote_savepoint_remote_persists" \
   "SELECT group_concat(name, ',') FROM dolt_remotes;" \
   "^origin$" "$DB6g"
 
-DB6g1=/tmp/test_savepoint6g1_$$.db; rm -f "$DB6g1"
+DB6g1="$DLTEST_TMPDIR/test_savepoint6g1.db"; rm -f "$DB6g1"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g1" > /dev/null 2>&1
 run_test_error_match "add_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_add('.'); ROLLBACK TO sp1;" \
@@ -248,7 +248,7 @@ run_test_match "add_savepoint_row_persists" \
   "SELECT count(*) FROM t;" \
   "^2$" "$DB6g1"
 
-DB6g1b=/tmp/test_savepoint6g1b_$$.db; rm -f "$DB6g1b"
+DB6g1b="$DLTEST_TMPDIR/test_savepoint6g1b.db"; rm -f "$DB6g1b"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g1b" > /dev/null 2>&1
 run_test_error_match "add_savepoint_bad_option_rollback_to_errors" \
   "SAVEPOINT sp1; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_add('--bogus');
@@ -258,7 +258,7 @@ run_test_match "add_savepoint_bad_option_row_persists" \
   "SELECT count(*) FROM t;" \
   "^2$" "$DB6g1b"
 
-DB6g1c=/tmp/test_savepoint6g1c_$$.db; rm -f "$DB6g1c"
+DB6g1c="$DLTEST_TMPDIR/test_savepoint6g1c.db"; rm -f "$DB6g1c"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g1c" > /dev/null 2>&1
 run_test_error_match "add_savepoint_missing_table_rollback_to_errors" \
   "SAVEPOINT sp1; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_add('nope');
@@ -268,14 +268,14 @@ run_test_match "add_savepoint_missing_table_row_persists" \
   "SELECT count(*) FROM t;" \
   "^2$" "$DB6g1c"
 
-DB6g1d=/tmp/test_savepoint6g1d_$$.db; rm -f "$DB6g1d"
+DB6g1d="$DLTEST_TMPDIR/test_savepoint6g1d.db"; rm -f "$DB6g1d"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g1d" > /dev/null 2>&1
 run_test_error_output_match "commit_nested_savepoint_bad_option_rollback_to_succeeds" \
   "BEGIN; SAVEPOINT sp1; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_commit('--bogus');
 ROLLBACK TO sp1; SELECT count(*) FROM t; ROLLBACK;" \
   "^1$" "$DB6g1d" 'unknown\ option\ `\-\-bogus`'
 
-DB6g1e=/tmp/test_savepoint6g1e_$$.db; rm -f "$DB6g1e"
+DB6g1e="$DLTEST_TMPDIR/test_savepoint6g1e.db"; rm -f "$DB6g1e"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g1e" > /dev/null 2>&1
 run_test_error_match "commit_begin_bad_option_reopen_row_rolled_back" \
   "BEGIN; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_commit('--bogus');" \
@@ -284,7 +284,7 @@ run_test_match "commit_begin_bad_option_count_after_reopen" \
   "SELECT count(*) FROM t;" \
   "^1$" "$DB6g1e"
 
-DB6g1r=/tmp/test_savepoint6g1r_$$.db; rm -f "$DB6g1r"
+DB6g1r="$DLTEST_TMPDIR/test_savepoint6g1r.db"; rm -f "$DB6g1r"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g1r" > /dev/null 2>&1
 run_test_error_match "rebase_missing_upstream_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_rebase('nope');
@@ -294,7 +294,7 @@ run_test_match "rebase_missing_upstream_savepoint_row_persists" \
   "SELECT count(*) FROM t;" \
   "^2$" "$DB6g1r"
 
-DB6g1s=/tmp/test_savepoint6g1s_$$.db; rm -f "$DB6g1s"
+DB6g1s="$DLTEST_TMPDIR/test_savepoint6g1s.db"; rm -f "$DB6g1s"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g1s" > /dev/null 2>&1
 run_test_error_match "rebase_bad_option_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; INSERT INTO t VALUES(2,'dirty'); SELECT dolt_rebase('--bogus');
@@ -304,7 +304,7 @@ run_test_match "rebase_bad_option_savepoint_row_persists" \
   "SELECT count(*) FROM t;" \
   "^2$" "$DB6g1s"
 
-DB6g1t=/tmp/test_savepoint6g1t_$$.db; rm -f "$DB6g1t"
+DB6g1t="$DLTEST_TMPDIR/test_savepoint6g1t.db"; rm -f "$DB6g1t"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_checkout('-b','feature'); UPDATE t SET v='feat' WHERE id=1; SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main'); UPDATE t SET v='main' WHERE id=1; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB6g1t" > /dev/null 2>&1
 echo "BEGIN; SELECT dolt_merge('feature');" | $DOLTLITE "$DB6g1t" > /dev/null 2>&1
 run_test "merge_conflict_reopen_restores_main" \
@@ -314,7 +314,7 @@ run_test "merge_conflict_reopen_no_conflicts" \
   "SELECT count(*) FROM dolt_conflicts;" \
   "0" "$DB6g1t"
 
-DB6g1u=/tmp/test_savepoint6g1u_$$.db; rm -f "$DB6g1u"
+DB6g1u="$DLTEST_TMPDIR/test_savepoint6g1u.db"; rm -f "$DB6g1u"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_checkout('-b','feat'); INSERT INTO t VALUES(2,'feat'); SELECT dolt_commit('-A','-m','f1'); SELECT dolt_checkout('main'); INSERT INTO t VALUES(10,'main'); SELECT dolt_commit('-A','-m','m1'); SELECT dolt_checkout('feat'); SELECT dolt_rebase('-i','main');
 BEGIN; SAVEPOINT sp1; SELECT dolt_rebase('--continue'); COMMIT;" | $DOLTLITE "$DB6g1u" > /dev/null 2>&1
 run_test_match "rebase_continue_nested_savepoint_reopens_main" \
@@ -330,7 +330,7 @@ run_test_match "rebase_continue_nested_savepoint_log_persists" \
   "SELECT count(*)-1 FROM dolt_log;" \
   "^2$" "$DB6g1u"
 
-DB6g1v=/tmp/test_savepoint6g1v_$$.db; rm -f "$DB6g1v"
+DB6g1v="$DLTEST_TMPDIR/test_savepoint6g1v.db"; rm -f "$DB6g1v"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_checkout('-b','feat'); INSERT INTO t VALUES(2,2); SELECT dolt_add('-A'); SELECT dolt_commit('-m','f1'); SELECT dolt_checkout('main'); INSERT INTO t VALUES(10,10); SELECT dolt_add('-A'); SELECT dolt_commit('-m','m1'); SELECT dolt_checkout('feat');" | $DOLTLITE "$DB6g1v" > /dev/null 2>&1
 run_test_error_match "rebase_start_preexisting_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_rebase('-i','main');
@@ -340,7 +340,7 @@ run_test_match "rebase_start_preexisting_savepoint_temp_branch_survives" \
   "SELECT count(*) FROM dolt_branches WHERE name='dolt_rebase_feat';" \
   "^1$" "$DB6g1v"
 
-DB6g1w=/tmp/test_savepoint6g1w_$$.db; rm -f "$DB6g1w"
+DB6g1w="$DLTEST_TMPDIR/test_savepoint6g1w.db"; rm -f "$DB6g1w"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_checkout('-b','feat'); INSERT INTO t VALUES(2,2); SELECT dolt_add('-A'); SELECT dolt_commit('-m','f1'); SELECT dolt_checkout('main'); INSERT INTO t VALUES(10,10); SELECT dolt_add('-A'); SELECT dolt_commit('-m','m1'); SELECT dolt_checkout('feat');" | $DOLTLITE "$DB6g1w" > /dev/null 2>&1
 run_test_error_match "rebase_continue_preexisting_savepoint_rollback_to_errors" \
   "BEGIN; SAVEPOINT sp1; SELECT dolt_rebase('-i','main');
@@ -356,7 +356,7 @@ run_test_match "rebase_continue_preexisting_savepoint_log_persists" \
   "SELECT count(*)-1 FROM dolt_log;" \
   "^2$" "$DB6g1w"
 
-DB6g1x=/tmp/test_savepoint6g1x_$$.db; rm -f "$DB6g1x"
+DB6g1x="$DLTEST_TMPDIR/test_savepoint6g1x.db"; rm -f "$DB6g1x"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_checkout('-b','feat'); UPDATE t SET v=2 WHERE id=1; SELECT dolt_add('-A'); SELECT dolt_commit('-m','f1'); SELECT dolt_checkout('main'); UPDATE t SET v=3 WHERE id=1; SELECT dolt_add('-A'); SELECT dolt_commit('-m','m1'); SELECT dolt_checkout('feat');" | $DOLTLITE "$DB6g1x" > /dev/null 2>&1
 run_test_error_match "rebase_resolve_theirs_top_savepoint_rollback_to_errors" \
   "SELECT dolt_rebase('-i','main');
@@ -372,7 +372,7 @@ run_test_match "rebase_resolve_theirs_top_savepoint_reopen_no_conflicts" \
   "SELECT count(*) FROM dolt_conflicts;" \
   "^0$" "$DB6g1x"
 
-DB6g2=/tmp/test_savepoint6g2_$$.db; rm -f "$DB6g2"
+DB6g2="$DLTEST_TMPDIR/test_savepoint6g2.db"; rm -f "$DB6g2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g2" > /dev/null 2>&1
 run_test_error_match "branch_delete_current_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_branch('-d','main');
@@ -382,7 +382,7 @@ run_test_match "branch_delete_current_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g2"
 
-DB6g3=/tmp/test_savepoint6g3_$$.db; rm -f "$DB6g3"
+DB6g3="$DLTEST_TMPDIR/test_savepoint6g3.db"; rm -f "$DB6g3"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g3" > /dev/null 2>&1
 run_test_error_match "branch_delete_missing_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_branch('-d','nope');
@@ -392,7 +392,7 @@ run_test_match "branch_delete_missing_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g3"
 
-DB6g4=/tmp/test_savepoint6g4_$$.db; rm -f "$DB6g4"
+DB6g4="$DLTEST_TMPDIR/test_savepoint6g4.db"; rm -f "$DB6g4"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g4" > /dev/null 2>&1
 run_test_error_match "tag_delete_missing_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_tag('-d','missing');
@@ -402,7 +402,7 @@ run_test_match "tag_delete_missing_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g4"
 
-DB6g5=/tmp/test_savepoint6g5_$$.db; rm -f "$DB6g5"
+DB6g5="$DLTEST_TMPDIR/test_savepoint6g5.db"; rm -f "$DB6g5"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g5" > /dev/null 2>&1
 run_test_error_match "remote_delete_missing_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_remote('remove','missing');
@@ -412,7 +412,7 @@ run_test_match "remote_delete_missing_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g5"
 
-DB6g6=/tmp/test_savepoint6g6_$$.db; rm -f "$DB6g6"
+DB6g6="$DLTEST_TMPDIR/test_savepoint6g6.db"; rm -f "$DB6g6"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g6" > /dev/null 2>&1
 run_test_error_match "checkout_missing_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_checkout('missing');
@@ -422,7 +422,7 @@ run_test_match "checkout_missing_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g6"
 
-DB6g7=/tmp/test_savepoint6g7_$$.db; rm -f "$DB6g7"
+DB6g7="$DLTEST_TMPDIR/test_savepoint6g7.db"; rm -f "$DB6g7"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g7" > /dev/null 2>&1
 run_test_error_match "push_missing_remote_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_push('missing','main');
@@ -432,7 +432,7 @@ run_test_match "push_missing_remote_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g7"
 
-DB6g8=/tmp/test_savepoint6g8_$$.db; rm -f "$DB6g8"
+DB6g8="$DLTEST_TMPDIR/test_savepoint6g8.db"; rm -f "$DB6g8"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g8" > /dev/null 2>&1
 run_test_error_match "fetch_missing_remote_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_fetch('missing');
@@ -442,7 +442,7 @@ run_test_match "fetch_missing_remote_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g8"
 
-DB6g9=/tmp/test_savepoint6g9_$$.db; rm -f "$DB6g9"
+DB6g9="$DLTEST_TMPDIR/test_savepoint6g9.db"; rm -f "$DB6g9"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6g9" > /dev/null 2>&1
 run_test_error_match "pull_missing_remote_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_pull('missing','main');
@@ -451,7 +451,7 @@ ROLLBACK TO sp1;" \
 run_test_match "pull_missing_remote_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g9"
-DB6g10=/tmp/test_savepoint6g10_$$.db; rm -f "$DB6g10"
+DB6g10="$DLTEST_TMPDIR/test_savepoint6g10.db"; rm -f "$DB6g10"
 run_test_error_match "clone_bad_url_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_clone('bogus://remote');
 ROLLBACK TO sp1;" \
@@ -460,7 +460,7 @@ run_test_match "clone_bad_url_savepoint_branch_stays_main" \
   "SELECT active_branch();" \
   "^main$" "$DB6g10"
 
-DB6g10s_DIR=/tmp/test_savepoint6g10s_$$; rm -rf "$DB6g10s_DIR"; mkdir -p "$DB6g10s_DIR"
+DB6g10s_DIR="$DLTEST_TMPDIR/test_savepoint6g10s"; rm -rf "$DB6g10s_DIR"; mkdir -p "$DB6g10s_DIR"
 DB6g10s_SEED="$DB6g10s_DIR/seed.db"
 DB6g10s_REMOTE="file://$DB6g10s_DIR/remote.db"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_remote('add','origin','$DB6g10s_REMOTE'); SELECT dolt_push('origin','main');" | $DOLTLITE "$DB6g10s_SEED" > /dev/null 2>&1
@@ -489,7 +489,7 @@ main
 1
 1" "$DB6g10s_NESTED"
 
-DB6g11_DIR=/tmp/test_savepoint6g11_$$; rm -rf "$DB6g11_DIR"; mkdir -p "$DB6g11_DIR"
+DB6g11_DIR="$DLTEST_TMPDIR/test_savepoint6g11"; rm -rf "$DB6g11_DIR"; mkdir -p "$DB6g11_DIR"
 DB6g11="$DB6g11_DIR/src.db"
 DB6g11_OTHER="$DB6g11_DIR/other.db"
 DB6g11_REMOTE="file://$DB6g11_DIR/remote.db"
@@ -505,7 +505,7 @@ run_test_match "pull_nested_savepoint_log_persists" \
   "SELECT count(*)-1 FROM dolt_log;" \
   "^2$" "$DB6g11"
 
-DB6h=/tmp/test_savepoint6h_$$.db; rm -f "$DB6h"
+DB6h="$DLTEST_TMPDIR/test_savepoint6h.db"; rm -f "$DB6h"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_branch('other'); SELECT dolt_checkout('other'); UPDATE t SET v='other'; SELECT dolt_commit('-A','-m','other'); SELECT dolt_checkout('main');" | $DOLTLITE "$DB6h" > /dev/null 2>&1
 run_test_error_match "checkout_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; UPDATE t SET v='dirty'; SELECT dolt_checkout('other'); ROLLBACK TO sp1;" \
@@ -517,7 +517,7 @@ run_test_match "checkout_savepoint_row_reopens_dirty" \
   "SELECT v FROM t WHERE id=1;" \
   "^dirty$" "$DB6h"
 
-DB6i=/tmp/test_savepoint6i_$$.db; rm -f "$DB6i"
+DB6i="$DLTEST_TMPDIR/test_savepoint6i.db"; rm -f "$DB6i"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6i" > /dev/null 2>&1
 run_test_error_match "checkout_b_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; UPDATE t SET v='dirty'; SELECT dolt_checkout('-b','side'); ROLLBACK TO sp1;" \
@@ -532,7 +532,7 @@ run_test_match "checkout_b_savepoint_branch_created" \
   "SELECT group_concat(name, ',') FROM dolt_branches;" \
   "^main,side$|^side,main$" "$DB6i"
 
-DB6j=/tmp/test_savepoint6j_$$.db; rm -f "$DB6j"
+DB6j="$DLTEST_TMPDIR/test_savepoint6j.db"; rm -f "$DB6j"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'main'); SELECT dolt_commit('-A','-m','init'); SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); INSERT INTO t VALUES(2,'feat'); SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main');" | $DOLTLITE "$DB6j" > /dev/null 2>&1
 run_test_error_match "cherry_pick_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_cherry_pick('feat'); ROLLBACK TO sp1;" \
@@ -544,7 +544,7 @@ run_test_match "cherry_pick_savepoint_log_persists" \
   "SELECT count(*) FROM dolt_log;" \
   "^3$" "$DB6j"
 
-DB6k=/tmp/test_savepoint6k_$$.db; rm -f "$DB6k"
+DB6k="$DLTEST_TMPDIR/test_savepoint6k.db"; rm -f "$DB6k"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','c1'); UPDATE t SET v='c2' WHERE id=1; SELECT dolt_commit('-A','-m','c2');" | $DOLTLITE "$DB6k" > /dev/null 2>&1
 run_test_error_match "revert_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_revert('HEAD'); ROLLBACK TO sp1;" \
@@ -556,7 +556,7 @@ run_test_match "revert_savepoint_log_persists" \
   "SELECT count(*) FROM dolt_log;" \
   "^4$" "$DB6k"
 
-DB7=/tmp/test_savepoint7_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_savepoint7.db"; rm -f "$DB7"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "SELECT dolt_branch('feature');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "SELECT dolt_checkout('feature');" | $DOLTLITE "$DB7" > /dev/null 2>&1
@@ -578,7 +578,7 @@ run_test "merge_in_txn_log" \
   "SELECT message FROM dolt_log LIMIT 1;" \
   "feature work" "$DB7"
 
-DB7b=/tmp/test_savepoint7b_$$.db; rm -f "$DB7b"
+DB7b="$DLTEST_TMPDIR/test_savepoint7b.db"; rm -f "$DB7b"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','base'); SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); INSERT INTO t VALUES(2,'feat'); SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main');" | $DOLTLITE "$DB7b" > /dev/null 2>&1
 run_test_error_match "merge_savepoint_success_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_merge('feat');
@@ -591,7 +591,7 @@ run_test "merge_savepoint_success_log_persists" \
   "SELECT count(*) FROM dolt_log;" \
   "3" "$DB7b"
 
-DB7c=/tmp/test_savepoint7c_$$.db; rm -f "$DB7c"
+DB7c="$DLTEST_TMPDIR/test_savepoint7c.db"; rm -f "$DB7c"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','base'); SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); UPDATE t SET v='feat' WHERE id=1; SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main'); UPDATE t SET v='main' WHERE id=1; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB7c" > /dev/null 2>&1
 run_test_error_match "merge_abort_savepoint_rollback_to_errors" \
   "BEGIN; SELECT dolt_merge('feat');
@@ -605,7 +605,7 @@ run_test "merge_abort_savepoint_restores_rows" \
   "SELECT v FROM t WHERE id=1;" \
   "main" "$DB7c"
 
-DB7d=/tmp/test_savepoint7d_$$.db; rm -f "$DB7d"
+DB7d="$DLTEST_TMPDIR/test_savepoint7d.db"; rm -f "$DB7d"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','base'); SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); UPDATE t SET v='feat' WHERE id=1; SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main'); UPDATE t SET v='main' WHERE id=1; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB7d" > /dev/null 2>&1
 run_test_error_output_match "merge_conflict_nested_savepoint_allows_rollback" \
   "BEGIN; SAVEPOINT sp1; SELECT dolt_merge('feat');
@@ -614,7 +614,7 @@ ROLLBACK TO sp1; SELECT count(*) FROM dolt_conflicts; SELECT v FROM t WHERE id=1
 main$" "$DB7d" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 
 for op in merge cherry_pick; do
-  DB7f=/tmp/test_savepoint7f_${op}_$$.db; rm -f "$DB7f"
+  DB7f="$DLTEST_TMPDIR/test_savepoint7f_${op}.db"; rm -f "$DB7f"
   echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','base'); SELECT dolt_branch('feat'); SELECT dolt_checkout('feat'); UPDATE t SET v='feat' WHERE id=1; INSERT INTO t VALUES(2,'feat'); SELECT dolt_commit('-A','-m','feat'); SELECT dolt_checkout('main'); UPDATE t SET v='main' WHERE id=1; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB7f" > /dev/null 2>&1
   run_test_error_output_match "${op}_conflict_nested_savepoint_keeps_conflicts" \
     "BEGIN; SAVEPOINT sp1; SELECT dolt_${op}('feat');
@@ -634,7 +634,7 @@ feat,feat$" "$DB7f" '[A-Za-z-]+ has 1 conflict\(s\)'
   rm -f "$DB7f"
 done
 
-DB7e=/tmp/test_savepoint7e_$$.db; rm -f "$DB7e"
+DB7e="$DLTEST_TMPDIR/test_savepoint7e.db"; rm -f "$DB7e"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_checkout('-b','feat'); INSERT INTO t VALUES(2,2); SELECT dolt_add('-A'); SELECT dolt_commit('-m','f1'); INSERT INTO t VALUES(3,3); SELECT dolt_add('-A'); SELECT dolt_commit('-m','f2'); INSERT INTO t VALUES(4,4); SELECT dolt_add('-A'); SELECT dolt_commit('-m','f3'); SELECT dolt_checkout('main'); INSERT INTO t VALUES(10,10); SELECT dolt_add('-A'); SELECT dolt_commit('-m','m'); SELECT dolt_checkout('feat');" | $DOLTLITE "$DB7e" > /dev/null 2>&1
 run_test_error_match "rebase_abort_savepoint_rollback_to_errors" \
   "SAVEPOINT sp1; SELECT dolt_rebase('-i','main');
@@ -654,7 +654,7 @@ run_test "rebase_abort_savepoint_reopen_no_plan_table" \
   "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='dolt_rebase';" \
   "0" "$DB7e"
 
-DB7e1=/tmp/test_savepoint7e1_$$.db; rm -f "$DB7e1"
+DB7e1="$DLTEST_TMPDIR/test_savepoint7e1.db"; rm -f "$DB7e1"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_checkout('-b','feat'); INSERT INTO t VALUES(2,2); SELECT dolt_add('-A'); SELECT dolt_commit('-m','f1'); SELECT dolt_checkout('main'); INSERT INTO t VALUES(10,10); SELECT dolt_add('-A'); SELECT dolt_commit('-m','m1'); SELECT dolt_checkout('feat'); SELECT dolt_rebase('-i','main');
 BEGIN; SELECT dolt_rebase('--abort');
 COMMIT;" | $DOLTLITE "$DB7e1" > /dev/null 2>&1
@@ -668,7 +668,7 @@ run_test "rebase_abort_explicit_txn_reopen_main_rows" \
   "SELECT count(*) FROM t;" \
   "2" "$DB7e1"
 
-DB7e2=/tmp/test_savepoint7e2_$$.db; rm -f "$DB7e2"
+DB7e2="$DLTEST_TMPDIR/test_savepoint7e2.db"; rm -f "$DB7e2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_checkout('-b','feat'); UPDATE t SET v=2 WHERE id=1; SELECT dolt_add('-A'); SELECT dolt_commit('-m','f1'); SELECT dolt_checkout('main'); UPDATE t SET v=3 WHERE id=1; SELECT dolt_add('-A'); SELECT dolt_commit('-m','m1'); SELECT dolt_checkout('feat'); SELECT dolt_rebase('-i','main');
 SELECT dolt_conflicts_resolve('--theirs','t'); BEGIN; SELECT dolt_rebase('--abort');
 COMMIT;" | $DOLTLITE "$DB7e2" > /dev/null 2>&1
@@ -685,7 +685,7 @@ run_test "rebase_abort_after_resolve_explicit_txn_reopen_main_value" \
   "SELECT v FROM t WHERE id=1;" \
   "3" "$DB7e2"
 
-DB7f=/tmp/test_savepoint7f_$$.db; rm -f "$DB7f"
+DB7f="$DLTEST_TMPDIR/test_savepoint7f.db"; rm -f "$DB7f"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1); SELECT dolt_add('-A'); SELECT dolt_commit('-m','init'); SELECT dolt_checkout('-b','feat'); INSERT INTO t VALUES(2,2); SELECT dolt_add('-A'); SELECT dolt_commit('-m','f1'); SELECT dolt_checkout('main'); INSERT INTO t VALUES(10,10); SELECT dolt_add('-A'); SELECT dolt_commit('-m','m1'); SELECT dolt_checkout('feat'); SAVEPOINT sp1; SELECT dolt_rebase('-i','main');
 SELECT dolt_rebase('--continue'); ROLLBACK TO sp1;" | $DOLTLITE "$DB7f" > /dev/null 2>&1
 run_test "rebase_continue_top_savepoint_reopen_main" \
@@ -701,7 +701,7 @@ run_test "rebase_continue_top_savepoint_log_rolled_back" \
   "SELECT count(*)-1 FROM dolt_log;" \
   "2" "$DB7f"
 
-DB8=/tmp/test_savepoint8_$$.db; rm -f "$DB8"
+DB8="$DLTEST_TMPDIR/test_savepoint8.db"; rm -f "$DB8"
 run_test "bulk_threshold_savepoint_rollback" \
   "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
    BEGIN;
@@ -718,7 +718,7 @@ run_test "bulk_threshold_savepoint_rollback" \
    SELECT count(*) FROM t;" \
   "0" "$DB8"
 
-DB9=/tmp/test_savepoint9_$$.db; rm -f "$DB9"
+DB9="$DLTEST_TMPDIR/test_savepoint9.db"; rm -f "$DB9"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB9" > /dev/null 2>&1
 
 echo "BEGIN; SELECT dolt_branch('ephemeral'); ROLLBACK;" | $DOLTLITE "$DB9" > /dev/null 2>&1
@@ -732,7 +732,7 @@ run_test_match "branch_name_after_rollback" \
   "main" "$DB9"
 
 # Branch switch seals the txn; an open enclosing BEGIN lets ROLLBACK split HEAD from the working set.
-DBSP1=/tmp/test_sp_begin_checkout_$$.db; rm -f "$DBSP1"
+DBSP1="$DLTEST_TMPDIR/test_sp_begin_checkout.db"; rm -f "$DBSP1"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b INT);
 INSERT INTO t VALUES(1,10),(2,20);
 SELECT dolt_commit('-A','-m','init');
@@ -757,7 +757,7 @@ run_test "begin_savepoint_checkout_source_intact" \
   "SELECT group_concat(a) FROM t WHERE a IN (1,2,4);" "1,2,4" "$DBSP1"
 
 # The same seal carries the interactive rebase claim and plan.
-DBSP2=/tmp/test_sp_begin_rebase_$$.db; rm -f "$DBSP2"
+DBSP2="$DLTEST_TMPDIR/test_sp_begin_rebase.db"; rm -f "$DBSP2"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_commit('-A','-m','init');

@@ -8,8 +8,7 @@ DOLTLITE="${1:-./doltlite}"
 source "$SCRIPT_DIR/lib/doltlite_test_common.sh"
 
 CONTRACT="$SCRIPT_DIR/sqlite_compatibility_contract.tsv"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$DLTEST_TMPDIR"
 
 echo "=== SQLite compatibility contract ==="
 

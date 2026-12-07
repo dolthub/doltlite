@@ -8,7 +8,7 @@ echo "=== schema_version is derived from the schema ==="
 echo ""
 
 ROOT=$(mktemp -d ./.doltlite-schema-version.XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+dltest_on_exit 'rm -rf "$ROOT"'
 SV="SELECT schema_version FROM pragma_schema_version;"
 
 fresh() { "$DOLTLITE" "$1" "$SV" 2>&1; }

@@ -5,7 +5,7 @@ DOLTLITE=${DOLTLITE:-./doltlite}
 echo "=== Per-Branch WorkingSet Tests ==="
 echo ""
 
-DB=/tmp/test_ws_staged_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_ws_staged.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');
@@ -51,7 +51,7 @@ run_test "feature_data_count" \
 
 rm -f "$DB"
 
-DB=/tmp/test_ws_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_ws_merge.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'original');
@@ -83,7 +83,7 @@ SELECT 'VAL|' || val FROM t WHERE id=1; ROLLBACK;" "VAL\\|main_change" "$DB" 'Me
 
 rm -f "$DB"
 
-DB=/tmp/test_ws_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_ws_persist.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -100,7 +100,7 @@ run_test "ws_persist_staged_status" \
 
 rm -f "$DB"
 
-DB=/tmp/test_ws_gc_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_ws_gc.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -119,7 +119,7 @@ run_test "ws_gc_data_ok" \
 
 rm -f "$DB"
 
-DB=/tmp/test_ws_reset_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_ws_reset.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -141,7 +141,7 @@ run_test "post_reset_val" \
 
 rm -f "$DB"
 
-DB=/tmp/test_ws_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_ws_multi.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'base');
@@ -183,7 +183,7 @@ run_test "multi_b2_new_row" \
 
 
 # Uncommitted work belongs to the branch; checkout of a dirty branch neither refuses nor bleeds.
-DBS=/tmp/test_ws_nostash_$$.db; rm -f "$DBS"
+DBS="$DLTEST_TMPDIR/test_ws_nostash.db"; rm -f "$DBS"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','base');
@@ -210,7 +210,7 @@ run_test_match "nostash_checkout_dirty_is_not_refused" \
 
 rm -f "$DBS"
 
-DBS=/tmp/test_ws_checkout_stage_$$.db; rm -f "$DBS"
+DBS="$DLTEST_TMPDIR/test_ws_checkout_stage.db"; rm -f "$DBS"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','base');

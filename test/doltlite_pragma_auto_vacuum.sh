@@ -13,7 +13,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== PRAGMA auto_vacuum / incremental_vacuum (doltlite-format) ==="
 echo ""
 
-DB=/tmp/test_av_dl_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_av_dl.db"; db_rm "$DB"
 dltest_query "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3);" > /dev/null 2>&1
 
 dltest_assert_equal "av_dl_read" \
@@ -52,7 +52,7 @@ if [ -x "$SQLITE3" ]; then
   echo ""
   echo "--- stock-SQLite file via orig route ---"
 
-  DB=/tmp/test_av_stock_$$.db; db_rm "$DB"
+  DB="$DLTEST_TMPDIR/test_av_stock.db"; db_rm "$DB"
   $SQLITE3 "$DB" "PRAGMA auto_vacuum = 1; CREATE TABLE t(id INTEGER PRIMARY KEY);" > /dev/null 2>&1
 
   dltest_assert_equal "av_stock_read" \

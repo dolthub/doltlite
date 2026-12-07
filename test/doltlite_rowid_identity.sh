@@ -4,9 +4,8 @@
 echo "=== DoltLite clustered-PK rowid identity ==="
 echo ""
 
-DB=/tmp/test_doltlite_rowid_identity_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_rowid_identity.db"
 rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
 
 run_test "int_pk_rowid_is_the_pk" "
 CREATE TABLE t(id INT PRIMARY KEY, v TEXT);

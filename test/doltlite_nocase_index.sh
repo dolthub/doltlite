@@ -4,9 +4,8 @@
 echo "=== DoltLite NOCASE index tests ==="
 echo ""
 
-DB=/tmp/test_doltlite_nocase_index_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_nocase_index.db"
 rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
 
 setup_sql="
 PRAGMA case_sensitive_like=off;
@@ -60,9 +59,8 @@ PRAGMA integrity_check;
 # planner would otherwise trust, so the index stops being usable for ORDER BY.
 # The plan is the visible form of that answer; it has to stay right whether the
 # NUL is committed or still pending.
-NULDB=/tmp/test_doltlite_nocase_nul_$$.db
+NULDB="$DLTEST_TMPDIR/test_doltlite_nocase_nul.db"
 rm -f "$NULDB"
-trap 'rm -f "$DB" "$NULDB"' EXIT
 
 run_test "nocase_nul_absent_keeps_index_order" "
 CREATE TABLE n(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
@@ -219,9 +217,8 @@ QUERY PLAN
 
 # The key that made the index unordered can be deleted, and the index is then
 # ordered again. Latching the first positive answer left the plan stuck.
-DELDB=/tmp/test_doltlite_nocase_del_$$.db
+DELDB="$DLTEST_TMPDIR/test_doltlite_nocase_del.db"
 rm -f "$DELDB"
-trap 'rm -f "$DB" "$NULDB" "$DELDB"' EXIT
 
 run_test "nocase_nul_delete_restores_index_order" "
 CREATE TABLE d(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
@@ -255,10 +252,9 @@ EXPLAIN QUERY PLAN SELECT s FROM au ORDER BY s;
 # A NOCASE primary key compares equal when the bytes after a NUL differ.
 # The second key is a constraint failure, and the stored key answers the
 # other spelling.
-PKDB=/tmp/test_doltlite_nocase_pk_$$.db
-WOROWDB=/tmp/test_doltlite_nocase_pk_worow_$$.db
+PKDB="$DLTEST_TMPDIR/test_doltlite_nocase_pk.db"
+WOROWDB="$DLTEST_TMPDIR/test_doltlite_nocase_pk_worow.db"
 rm -f "$PKDB" "$WOROWDB"
-trap 'rm -f "$DB" "$NULDB" "$DELDB" "$PKDB" "$WOROWDB"' EXIT
 
 run_test "nocase_pk_nul_rejects_equal_key" "
 CREATE TABLE t(a TEXT PRIMARY KEY COLLATE NOCASE, b);

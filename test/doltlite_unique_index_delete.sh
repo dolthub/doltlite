@@ -9,7 +9,7 @@ db_rm() {
 echo "=== UNIQUE secondary index delete ==="
 echo ""
 
-DB=/tmp/test_unique_index_delete_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_unique_index_delete.db"; db_rm "$DB"
 
 run_test "blob_pk_unique_index_delete_index_scan" \
   "CREATE TABLE t(id BLOB PRIMARY KEY NOT NULL, a BLOB NOT NULL, b BLOB NOT NULL, c INTEGER NOT NULL) STRICT;

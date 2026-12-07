@@ -4,7 +4,7 @@
 echo "=== Doltlite ALTER TABLE Merge Tests ==="
 echo ""
 
-DB=/tmp/test_alter_merge1_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_merge1.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -31,7 +31,7 @@ run_test "alter_merge_count" "SELECT count(*) FROM t;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_merge1b_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_merge1b.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -49,7 +49,7 @@ run_test "alter_merge_quoted_val" 'SELECT "odd""name" FROM t WHERE id=1;' "quote
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_merge1c_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_merge1c.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -71,7 +71,7 @@ run_test "alter_merge_escaped_feat_val" 'SELECT "feat""col" FROM t WHERE id=1;' 
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_merge2_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_merge2.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -91,7 +91,7 @@ run_test_error_match "alter_same_col_merge" "SELECT dolt_merge('feat');" "confli
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_merge3_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_merge3.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -119,7 +119,7 @@ run_test_match "schema_diff_cols_has_col_feat" \
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_merge4_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_merge4.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE keep(id INTEGER PRIMARY KEY, w TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -141,7 +141,7 @@ run_test "drop_vs_modify_keep" "SELECT w FROM keep WHERE id=1;" "x" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_merge4b_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_merge4b.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE u(id INTEGER PRIMARY KEY, w TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -168,7 +168,7 @@ rm -f "$DB"
 # Rootpages stay in name order, so a new table can occupy the rootpage of a
 # table the other branch recreated. Pass 1 treats that alias as ours still
 # holding the dropped table. The merge must name the deletion.
-DB=/tmp/test_drop_recreate_alias_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_recreate_alias.db"; rm -f "$DB"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE keeper(a INTEGER PRIMARY KEY, w TEXT);
 INSERT INTO t VALUES(1,'base');
@@ -200,7 +200,7 @@ run_test "drop_recreate_alias_keeper" "SELECT w FROM keeper WHERE a=1;" "k" "$DB
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_cp_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_cp.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -223,7 +223,7 @@ run_test_match "cp_alter_msg" "SELECT message FROM dolt_log LIMIT 1;" "^alter ad
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_revert_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_revert.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -247,7 +247,7 @@ run_test_match "revert_alter_msg" "SELECT message FROM dolt_log LIMIT 1;" "Rever
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_cp_disjoint_table_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_cp_disjoint_table.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE base(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO base VALUES(1,1);
@@ -276,7 +276,7 @@ run_test "cp_disjoint_table_reopen" "SELECT count(*) FROM feat_tbl;" "1" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_cp_disjoint_idx_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_cp_disjoint_idx.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE a(id INTEGER PRIMARY KEY, v INT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, v INT);
@@ -304,7 +304,7 @@ run_test "cp_disjoint_idx_b" \
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_revert_disjoint_table_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_revert_disjoint_table.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE base(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO base VALUES(1,1);
@@ -329,7 +329,7 @@ run_test "revert_disjoint_table_base" "SELECT count(*) FROM base;" "1" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_revert_disjoint_idx_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_revert_disjoint_idx.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE a(id INTEGER PRIMARY KEY, v INT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, v INT);
@@ -354,7 +354,7 @@ run_test "revert_disjoint_idx_b" \
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_diff_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_diff.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -383,7 +383,7 @@ run_test "history_commits" \
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_at_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_at.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'old');
 SELECT dolt_commit('-A','-m','c1');
@@ -408,7 +408,7 @@ run_test_match "at_after_alter_extra" \
 
 rm -f "$DB"
 
-DB=/tmp/test_alter_sd_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_alter_sd.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -435,7 +435,7 @@ run_test_match "schema_diff_alter_from_stmt" \
 
 rm -f "$DB"
 
-DB=/tmp/test_schema_merge10_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge10.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -464,7 +464,7 @@ run_test "schema_merge_diff_cols_count" \
 rm -f "$DB"
 
 # Mixed-case shared columns: normalizeTheirsToMergedLayout matches names case-insensitively.
-DB=/tmp/test_schema_merge_dual_add_case_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge_dual_add_case.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, Name TEXT, Score INT);
 INSERT INTO t VALUES(1, 'alice', 10), (2, 'bob', 20);
@@ -497,7 +497,7 @@ run_test "schema_merge_dual_add_case_cols" \
   "2" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_merge11_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge11.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -517,7 +517,7 @@ run_test "schema_merge_same_col_exists" \
   "1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_merge12_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge12.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -538,7 +538,7 @@ run_test "schema_merge_autocommit_conflicts_empty" \
   "SELECT count(*) FROM dolt_conflicts;" "0" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_conflicts_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_conflicts.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
@@ -589,7 +589,7 @@ run_test "schema_conflicts_abort_clears" \
   "0|0|0" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_merge13_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge13.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -615,7 +615,7 @@ run_test "schema_merge_onesided_row_count" "SELECT count(*) FROM t;" "3" "$DB"
 run_test "schema_merge_onesided_data_main" "SELECT v FROM t WHERE id=1;" "a2" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_merge14_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge14.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, extra TEXT);
 INSERT INTO t VALUES(1,'a','e1');
 INSERT INTO t VALUES(2,'b','e2');
@@ -631,7 +631,7 @@ run_test_match "schema_merge_ff_hash" "SELECT dolt_merge('feat');" "^[0-9a-f]|Fa
 run_test "schema_merge_ff_count" "SELECT count(*) FROM t;" "3" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_merge15_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge15.db"; rm -f "$DB"
 echo "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE t2(id INTEGER PRIMARY KEY, w TEXT);
 INSERT INTO t1 VALUES(1,'a');
@@ -659,7 +659,7 @@ run_test "schema_merge_multi_t2_col" \
 run_test "schema_merge_multi_t1_data" "SELECT col_main FROM t1 WHERE id=1;" "m1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_merge16_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_merge16.db"; rm -f "$DB"
 
 INSERTS=""
 for i in $(seq 1 50); do
@@ -699,7 +699,7 @@ run_test "schema_merge_many_rows_score_col" \
 rm -f "$DB"
 
 # Dual ADD COLUMN: theirs' shared-column edit and deletion must survive, not only the added columns.
-DB=/tmp/test_dual_addcol_rows_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dual_addcol_rows.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
 INSERT INTO t VALUES(1,'one'),(5,'five'),(9,'nine');
@@ -724,7 +724,7 @@ run_test "dual_addcol_rows_theirs_newcol_val" "SELECT c FROM t WHERE id=1;" "cva
 run_test "dual_addcol_rows_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_schema_tokenizer_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_schema_tokenizer.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t_default(id INTEGER PRIMARY KEY, v TEXT DEFAULT ')');
 CREATE TABLE t_check(id INTEGER PRIMARY KEY, v TEXT CHECK(v <> ')' AND v <> ','));
@@ -783,7 +783,7 @@ run_test "schema_tokenizer_comment" \
 rm -f "$DB"
 
 # One-sided DROP: values right of the dropped column must not shift; untouched cells are not conflicts.
-DB=/tmp/test_drop_col_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_col_merge.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'a1','b1','c1'),(2,'a2','b2','c2');
@@ -807,7 +807,7 @@ run_test "drop_col_merge_cols" \
 run_test "drop_col_merge_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_drop_col_merge_rev_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_col_merge_rev.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'a1','b1','c1'),(2,'a2','b2','c2');
@@ -830,7 +830,7 @@ run_test "drop_col_merge_rev_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
 # Shared-row edit: ancestor must be read at merged positions or an untouched cell looks like a conflict.
-DB=/tmp/test_drop_col_merge_mod_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_col_merge_mod.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'a1','b1','c1'),(2,'a2','b2','c2');
@@ -853,7 +853,7 @@ run_test "drop_col_merge_mod_conflicts" \
   "SELECT count(*) FROM dolt_conflicts;" "0" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_drop_col_merge_dual_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_col_merge_dual.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'a1','b1','c1'),(2,'a2','b2','c2');
@@ -880,7 +880,7 @@ run_test "drop_col_merge_dual_conflicts" \
 rm -f "$DB"
 
 # Sides swapped: ours' rename was unseen and the merge used to stop as incompatible.
-DB=/tmp/test_rename_ours_drop_theirs_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rename_ours_drop_theirs.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, d INT);
 INSERT INTO t VALUES(1,'a1','b1','c1',101),(2,'a2','b2','c2',202);
@@ -909,7 +909,7 @@ run_test "rename_ours_drop_theirs_integrity" "PRAGMA integrity_check;" "ok" "$DB
 rm -f "$DB"
 
 # Dropping the trailing column: incoming value has nowhere to go.
-DB=/tmp/test_drop_last_col_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_last_col_merge.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'a1','b1','c1');
@@ -932,7 +932,7 @@ run_test "drop_last_col_merge_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
 # Rename adopts the other schema whole; must not resurrect the column this side dropped.
-DB=/tmp/test_drop_vs_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_vs_rename.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, d INT);
 INSERT INTO t VALUES(1,'a1','b1','c1',101);
@@ -960,7 +960,7 @@ run_test "drop_vs_rename_conflicts" "SELECT count(*) FROM dolt_conflicts;" \
 run_test "drop_vs_rename_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_drop_vs_rename_edit_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_vs_rename_edit.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, d INT);
 INSERT INTO t VALUES(1,'a1','b1','c1',101),(2,'a2','b2','c2',202);
@@ -985,7 +985,7 @@ run_test "drop_vs_rename_edit_conflicts" \
 rm -f "$DB"
 
 # Rename rewrites no rows, so an identical root still needs a layout move.
-DB=/tmp/test_drop_vs_rename_norows_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_drop_vs_rename_norows.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, d INT);
 INSERT INTO t VALUES(1,'a1','b1','c1',505);
@@ -1011,7 +1011,7 @@ run_test "drop_vs_rename_norows_types" \
 run_test "drop_vs_rename_norows_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rename_no_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rename_no_drop.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, d INT);
 INSERT INTO t VALUES(1,'a1','b1','c1',101);
@@ -1036,7 +1036,7 @@ run_test "rename_no_drop_rows" \
 rm -f "$DB"
 
 # Their schema must not resurrect a view/trigger this side deleted.
-DB=/tmp/test_merge_dropped_objects_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dropped_objects.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);
 CREATE VIEW v AS SELECT a,b FROM t;
@@ -1062,7 +1062,7 @@ run_test "merge_dropped_trigger_stays_silent" \
   "INSERT INTO t VALUES(3,'kept'); SELECT b FROM t WHERE a=3;" "kept" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_keeps_objects_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_keeps_objects.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);
 CREATE VIEW v AS SELECT a,b FROM t;
@@ -1086,7 +1086,7 @@ rm -f "$DB"
 
 # Index over a dropped column cannot load; drop the index with the column (Dolt does too).
 for dir in ours theirs; do
-  DB=/tmp/test_merge_idx_dropcol_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_idx_dropcol_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     OURS="ALTER TABLE t DROP COLUMN b;"; THEIRS="CREATE INDEX ix ON t(b);"
   else
@@ -1117,7 +1117,7 @@ EOF
 done
 
 # Composite and unique indexes also cannot outlive a dropped column.
-DB=/tmp/test_merge_idx_dropcol_composite_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_dropcol_composite.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -1140,7 +1140,7 @@ rm -f "$DB"
 
 # Expression indexes name columns inside function calls; drop those with the column too.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_idx_dropcol_expr_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_idx_dropcol_expr_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     OURS="ALTER TABLE t DROP COLUMN b;"; THEIRS="CREATE INDEX ix ON t(abs(length(b)));"
   else
@@ -1170,7 +1170,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_idx_expr_survives_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_expr_survives.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -1190,7 +1190,7 @@ run_test "merge_expr_index_surviving_column_kept" \
 rm -f "$DB"
 
 # COLLATE names a collation, not a column; dropping nocase must not drop (a COLLATE nocase).
-DB=/tmp/test_merge_idx_collate_survives_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_collate_survives.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, nocase TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','n1','b1');
@@ -1213,7 +1213,7 @@ rm -f "$DB"
 
 # Quoted identifier with an embedded quote still tracks the real column.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_idx_dropcol_quoted_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_idx_dropcol_quoted_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     OURS='ALTER TABLE t DROP COLUMN "odd""name";'
     THEIRS='CREATE INDEX ix ON t("odd""name");'
@@ -1245,7 +1245,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_idx_quoted_survives_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_quoted_survives.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, "odd""name" TEXT, b TEXT);
 INSERT INTO t VALUES(1,'o1','b1');
@@ -1266,7 +1266,7 @@ rm -f "$DB"
 
 # Partial-index WHERE names columns too; drop the index if that column is dropped.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_idx_dropcol_where_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_idx_dropcol_where_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     OURS="ALTER TABLE t DROP COLUMN b;"
     THEIRS="CREATE INDEX ix ON t(a) WHERE b = 'keep';"
@@ -1299,7 +1299,7 @@ EOF
 done
 
 # WHERE literals are not columns; keep a partial index whose predicate only names survivors.
-DB=/tmp/test_merge_idx_where_survives_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_where_survives.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'keep','b1');
@@ -1318,7 +1318,7 @@ run_test "merge_partial_index_surviving_predicate_kept" \
   "SELECT group_concat(name) FROM sqlite_master WHERE type='index';" "ix" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_idx_survives_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_survives.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -1338,7 +1338,7 @@ run_test "merge_both_indexes_survive" \
   "ix,ix2" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_idx_added_col_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_added_col.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT);
 INSERT INTO t VALUES(1,'a1');
@@ -1359,7 +1359,7 @@ run_test "merge_index_over_added_column_kept" \
 rm -f "$DB"
 
 # Dual DROP: sqlite_master used to conflict with no deletion action; assert types as well as values.
-DB=/tmp/test_merge_dual_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dual_drop.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1','b1',11),(2,'a2','b2',22);
@@ -1384,7 +1384,7 @@ run_test "merge_dual_drop_types" \
 run_test "merge_dual_drop_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_add_vs_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_add_vs_drop.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1',11);
@@ -1407,7 +1407,7 @@ run_test "merge_add_vs_drop_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
 # Dual rename: replay as rename, not add, or the new name is empty/NULL.
-DB=/tmp/test_merge_dual_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dual_rename.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1','b1',11),(2,'a2','b2',22);
@@ -1436,7 +1436,7 @@ run_test "merge_dual_rename_quoting_matches_plain_rename" \
   "CREATE TABLE t(k INTEGER PRIMARY KEY, a2 TEXT, b2 TEXT, n INTEGER)" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_ix_vs_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_ix_vs_drop.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
 CREATE INDEX ix ON t(b);
@@ -1465,7 +1465,7 @@ run_test "merge_rename_indexed_vs_drop_integrity" \
 rm -f "$DB"
 
 # Dual rename plus an index on one renamed column: Dolt retargets the index.
-DB=/tmp/test_merge_dual_rename_ix_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dual_rename_ix.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
 CREATE INDEX ix ON t(b);
@@ -1489,7 +1489,7 @@ run_test "merge_dual_rename_index_integrity" \
 rm -f "$DB"
 
 # Merged rename must still merge against a hand-made same rename.
-DB=/tmp/test_merge_rename_then_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_then_merge.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -1517,7 +1517,7 @@ run_test "merge_after_merged_rename_rows" \
 rm -f "$DB"
 
 # Renamed-to names that cannot be written bare still have to be quoted.
-DB=/tmp/test_merge_dual_rename_quoted_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dual_rename_quoted.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -1540,7 +1540,7 @@ rm -f "$DB"
 # Index added over a column the other side renamed: the dependent follows
 # its table, so the index is retargeted to the new name, as Dolt does.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_ix_over_rename_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_ix_over_rename_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     MAIN="CREATE INDEX ix ON t(b);"; FEAT="ALTER TABLE t RENAME COLUMN b TO b2;"
   else
@@ -1572,7 +1572,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_ux_over_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_ux_over_rename.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -1595,7 +1595,7 @@ run_test_error_match "merge_unique_index_over_renamed_column_enforces" \
 rm -f "$DB"
 
 # Index over an un-renamed column still merges; one over a dropped column drops with it.
-DB=/tmp/test_merge_ix_unaffected_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_ix_unaffected.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -1616,7 +1616,7 @@ rm -f "$DB"
 
 # Theirs' index over a dropped column must not displace ours' sqlite_master row.
 for extra in "CREATE INDEX ix0 ON t(a);" "CREATE INDEX ix0 ON t(n);"; do
-  DB=/tmp/test_merge_idx_row_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_idx_row.db"; rm -f "$DB"
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 $extra
@@ -1641,7 +1641,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_idx_row_survives_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_idx_row_survives.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 CREATE INDEX ix0 ON t(a);
@@ -1664,7 +1664,7 @@ rm -f "$DB"
 
 # An added trigger follows its table through a concurrent rename.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_trig_ren_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_trig_ren_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     MAIN="CREATE TRIGGER tg AFTER INSERT ON t BEGIN UPDATE t SET n=n; END;"
     FEAT="ALTER TABLE t RENAME TO t2;"
@@ -1696,7 +1696,7 @@ done
 
 # A table rename composes with the other side's row change: the rows land
 # in the renamed table and the ancestor trigger rides along.
-DB=/tmp/test_merge_trig_ancestor_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_trig_ancestor.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
 CREATE TRIGGER tg AFTER INSERT ON t BEGIN UPDATE t SET n=n; END;
@@ -1719,7 +1719,7 @@ run_test "merge_ancestor_trigger_rename_trigger" \
 rm -f "$DB"
 
 # View over a renamed table stays as text; catalog still loads.
-DB=/tmp/test_merge_view_ren_tbl_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_view_ren_tbl.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1',11);
@@ -1741,7 +1741,7 @@ rm -f "$DB"
 # Drop + unrelated CREATE looks like a rename by name; columns tell them
 # apart, so the trigger is dropped with its table rather than followed.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_trig_drop_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_trig_drop_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     MAIN="CREATE TRIGGER tg AFTER INSERT ON t BEGIN UPDATE t SET n=n; END;"
     FEAT="DROP TABLE t; CREATE TABLE u(x INTEGER PRIMARY KEY, y TEXT);"
@@ -1770,7 +1770,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_trig_drop_only_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_trig_drop_only.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1',11);
@@ -1792,7 +1792,7 @@ run_test "merge_trigger_over_dropped_table_no_replacement_integrity" \
 rm -f "$DB"
 # Drop vs edit of that same column: refuse (Dolt does too); other-column edits, inserts, deletes still merge.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_drop_vs_edit_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_drop_vs_edit_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     MAIN="ALTER TABLE t DROP COLUMN b;"; FEAT="UPDATE t SET b='edit' WHERE k=1;"
   else
@@ -1818,7 +1818,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_drop_vs_edit_added_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_drop_vs_edit_added_column.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT);
 INSERT INTO t VALUES(1,'a1');
@@ -1854,7 +1854,7 @@ for shape in drop_side_adds edit_side_adds; do
     WANT="column '$COL' of table 't' was dropped on one branch and its value changed"
     # Our edit of a column theirs dropped surfaces as row conflicts, as in Dolt.
     [ "$shape$dir" = edit_side_addstheirs ] && WANT="conflicts detected"
-    DB=/tmp/test_merge_drop_vs_edit_${shape}_${dir}_$$.db; rm -f "$DB"
+    DB="$DLTEST_TMPDIR/test_merge_drop_vs_edit_${shape}_${dir}.db"; rm -f "$DB"
     cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1','b1',11),(2,'a2','b2',22);
@@ -1879,7 +1879,7 @@ done
 # Their side edits the column we dropped and drops another column, so their
 # rows no longer line up with the ancestor's by position.
 for other in n a; do
-  DB=/tmp/test_merge_drop_vs_edit_edit_side_drops_${other}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_drop_vs_edit_edit_side_drops_${other}.db"; rm -f "$DB"
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1','b1',11),(2,'a2','b2',22);
@@ -1902,7 +1902,7 @@ EOF
 done
 
 # Dropping a column and editing one the other side kept is no conflict.
-DB=/tmp/test_merge_edit_side_drops_unrelated_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_edit_side_drops_unrelated.db"; rm -f "$DB"
 cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1','b1',11),(2,'a2','b2',22);
@@ -1925,7 +1925,7 @@ rm -f "$DB"
 
 for theirs in "UPDATE t SET n=99 WHERE k=1;" "UPDATE t SET a='edit' WHERE k=1;" \
               "INSERT INTO t VALUES(9,'a9','b9',99);" "DELETE FROM t WHERE k=1;"; do
-  DB=/tmp/test_merge_drop_vs_other_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_drop_vs_other.db"; rm -f "$DB"
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1','b1',11),(2,'a2','b2',22);
@@ -1944,7 +1944,7 @@ EOF
 done
 
 # Duplicate-column-set indexes: refuse, as Dolt does.
-DB=/tmp/test_merge_dup_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dup_index.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 CREATE INDEX ix0 ON t(a);
@@ -1963,8 +1963,8 @@ run_test_error_match "merge_duplicate_index_columns_refused" "SELECT dolt_merge(
 rm -f "$DB"
 
 # Same refusal through dolt_pull; merge half must roll back.
-DB=/tmp/test_pull_dup_index_$$.db
-REMOTE=/tmp/test_pull_dup_index_remote_$$.db
+DB="$DLTEST_TMPDIR/test_pull_dup_index.db"
+REMOTE="$DLTEST_TMPDIR/test_pull_dup_index_remote.db"
 rm -f "$DB" "$REMOTE"
 cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
@@ -1992,7 +1992,7 @@ rm -f "$DB" "$REMOTE"
 # Dual rename + index/trigger naming one renamed column: the dependent
 # follows its table through both renames, as Dolt does.
 for dep in idx trig; do
-  DB=/tmp/test_merge_dual_rename_${dep}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_dual_rename_${dep}.db"; rm -f "$DB"
   if [ "$dep" = idx ]; then
     DEP="CREATE INDEX ix0 ON t(a);"
     WANTQ="SELECT sql FROM sqlite_master WHERE type='index';"
@@ -2027,7 +2027,7 @@ done
 
 # The retarget still lands when SQLite quoted the indexed column.
 for q in dquote backtick bracket; do
-  DB=/tmp/test_merge_dual_rename_q_${q}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_dual_rename_q_${q}.db"; rm -f "$DB"
   case "$q" in
     dquote)   DEP='CREATE INDEX ix0 ON t("a");';;
     backtick) DEP='CREATE INDEX ix0 ON t(`a`);';;
@@ -2057,7 +2057,7 @@ EOF
 done
 
 # Mirror: object names the other branch's renamed column, so the rename retargets both.
-DB=/tmp/test_merge_dual_rename_other_side_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dual_rename_other_side.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 CREATE INDEX ix0 ON t(a);
@@ -2077,7 +2077,7 @@ run_test "merge_dual_rename_over_index_other_side_cols" \
   "SELECT group_concat(name) FROM pragma_table_info('t');" "k,a2,b2" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_single_rename_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_single_rename_index.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 CREATE INDEX ix0 ON t(a);
@@ -2099,7 +2099,7 @@ run_test "merge_single_rename_over_index_idx" \
 rm -f "$DB"
 
 # Duplicate-index and dropped-column refusals are merge judgements; revert must not fire them.
-DB=/tmp/test_revert_restores_dup_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_revert_restores_dup_index.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, c TEXT);
 CREATE INDEX iA ON t(c);
@@ -2116,7 +2116,7 @@ run_test "revert_restoring_same_key_index_objects" \
 rm -f "$DB"
 
 # Same side drops the old index and adds one over the same column: keep the new index, do not refuse.
-DB=/tmp/test_merge_replace_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_replace_index.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 CREATE INDEX ix0 ON t(a);
@@ -2137,7 +2137,7 @@ run_test "merge_index_replaced_not_duplicated_objects" \
   "SELECT group_concat(name) FROM sqlite_master WHERE type='index';" "ix_new" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_new_index_ok_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_new_index_ok.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT, n INTEGER);
 CREATE INDEX ix0 ON t(a);
@@ -2161,7 +2161,7 @@ rm -f "$DB"
 # Both add the same column and one side drops another: not a rename of the
 # dropped column onto the shared new name (that was SQL logic error).
 for dir in ours theirs; do
-  DB=/tmp/test_merge_both_add_and_drop_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_both_add_and_drop_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     MAIN="ALTER TABLE t ADD COLUMN c1699 TEXT;"
     FEAT="ALTER TABLE t DROP COLUMN c1899; ALTER TABLE t ADD COLUMN c1699 TEXT;"
@@ -2193,7 +2193,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_both_add_same_col_no_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_both_add_same_col_no_drop.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT, c1113 TEXT, c1899 TEXT);
 INSERT INTO t VALUES(1,'p','x','y');
@@ -2210,7 +2210,7 @@ run_test_match "merge_both_add_same_col_no_drop_merges" \
   "SELECT dolt_merge('feat');" "^[0-9a-f]{40}$" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_one_side_drop_and_add_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_one_side_drop_and_add.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT, c1113 TEXT, c1899 TEXT);
 INSERT INTO t VALUES(1,'p','x','y');
@@ -2230,7 +2230,7 @@ rm -f "$DB"
 # ones or where the added column landed: same count merges, differing count is
 # a schema conflict. Each expectation below was read off Dolt 2.2.2.
 both_add_drop_case() {
-  DB=/tmp/test_merge_bothadd_$1_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_bothadd_$1.db"; rm -f "$DB"
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT, c1113 TEXT, c1899 TEXT, c2000 TEXT);
 INSERT INTO t VALUES(1,'p','x','y','z');
@@ -2298,7 +2298,7 @@ both_add_drop_case "two_each_overlapping" \
 # A view over the renamed column follows its table through a dual rename.
 # The rename mechanically rewrote the view on its own branch; the merge
 # regenerates that rewrite instead of pairing it with the other side's table.
-DB=/tmp/test_merge_view_dual_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_view_dual_rename.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 CREATE VIEW v0 AS SELECT a FROM t;
@@ -2322,7 +2322,7 @@ rm -f "$DB"
 
 # Rename plus an index on the new name, against a rename of another column:
 # the new index pins the merge baseline to its own side.
-DB=/tmp/test_merge_rename_newname_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_newname_index.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 INSERT INTO t VALUES(1,'a1','b1');
@@ -2347,7 +2347,7 @@ rm -f "$DB"
 
 # The merged database must stay readable in a fresh connection, and the
 # retargeted index must serve lookups there.
-DB=/tmp/test_merge_retarget_reopen_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_retarget_reopen.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b TEXT);
 CREATE INDEX ix0 ON t(a);
@@ -2371,7 +2371,7 @@ rm -f "$DB"
 # DoltLite binds trigger lifetime to its table.
 
 for dir in ours theirs; do
-  DB=/tmp/test_merge_trig_follows_rename_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_trig_follows_rename_${dir}.db"; rm -f "$DB"
   TRIG="CREATE TRIGGER tg0 AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.k,'saw it'); END;"
   if [ "$dir" = ours ]; then MAIN="$TRIG"; FEAT="ALTER TABLE t RENAME TO t9;"
   else MAIN="ALTER TABLE t RENAME TO t9;"; FEAT="$TRIG"; fi
@@ -2400,7 +2400,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_trig_rename_rows_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_trig_rename_rows.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, n INTEGER);
 INSERT INTO t VALUES(1,10);
@@ -2426,7 +2426,7 @@ rm -f "$DB"
 # One side adds a trigger, the other drops the table: both go, and a new
 # table with the old name inherits nothing.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_trig_drop_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_trig_drop_${dir}.db"; rm -f "$DB"
   TRIG="CREATE TRIGGER tg0 BEFORE INSERT ON t BEGIN SELECT 1; END;"
   if [ "$dir" = ours ]; then MAIN="$TRIG"; FEAT="DROP TABLE t;"
   else MAIN="DROP TABLE t;"; FEAT="$TRIG"; fi
@@ -2456,7 +2456,7 @@ done
 # side's row and schema changes land in the renamed table. Dolt conflicts
 # here (it sees a drop), a deliberate divergence.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_ren_tbl_rows_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_ren_tbl_rows_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then MAIN="ALTER TABLE t RENAME TO t9;"; FEAT="UPDATE t SET n=11 WHERE k=1; INSERT INTO t VALUES(2,'b',20);"
   else MAIN="UPDATE t SET n=11 WHERE k=1; INSERT INTO t VALUES(2,'b',20);"; FEAT="ALTER TABLE t RENAME TO t9;"; fi
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -2481,7 +2481,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_ren_tbl_bothedit_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_ren_tbl_bothedit.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1',10);
@@ -2502,7 +2502,7 @@ run_test "merge_table_rename_and_edit_data" \
   "1:x1,3:c" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_ren_tbl_addcol_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_ren_tbl_addcol.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1',10);
@@ -2522,7 +2522,7 @@ run_test "merge_table_rename_addcol_schema" \
 rm -f "$DB"
 
 # Renames to two different names stay a drop plus two creates, as before.
-DB=/tmp/test_merge_dual_tbl_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_dual_tbl_rename.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
 INSERT INTO t VALUES(1,'a1',10);
@@ -2546,7 +2546,7 @@ rm -f "$DB"
 # an index we also hold while our side's numbering has shifted; the merged
 # row must carry our entry's number, not theirs' (which is another object
 # here). Used to assemble two rows on one rootpage: disk image is malformed.
-DB=/tmp/test_merge_renumbered_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_renumbered_index.db"; rm -f "$DB"
 cat <<'EOF2' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE ma(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE zz(id INTEGER PRIMARY KEY, v TEXT);
@@ -2580,7 +2580,7 @@ rm -f "$DB"
 # on a DIFFERENT table; pass 2 installs theirs' entry at its own number, so
 # the merged row must not be redirected to ours' number (which shifted with
 # the extra table and matches no merged entry). Used to fail the revert.
-DB=/tmp/test_revert_renamed_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_revert_renamed_index.db"; rm -f "$DB"
 cat <<'EOF2' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(a INTEGER PRIMARY KEY, v TEXT);
 CREATE INDEX ix ON t(v);
@@ -2601,7 +2601,7 @@ run_test "revert_renamed_index_intact" \
 ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_revert_renumbered_indexes_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_revert_renumbered_indexes.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE a(id INTEGER PRIMARY KEY, payload TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY);
@@ -2657,7 +2657,7 @@ for shape in rowid without_rowid; do
     schema="CREATE TABLE t(id INTEGER NOT NULL, v TEXT, PRIMARY KEY(id DESC)) WITHOUT ROWID;"
   fi
   for probe in default notnull; do
-    DB=/tmp/test_alter_revert_${shape}_${probe}_$$.db; rm -f "$DB"
+    DB="$DLTEST_TMPDIR/test_alter_revert_${shape}_${probe}.db"; rm -f "$DB"
     revert_layout_fixture "$DB" "$schema"
     run_test_match "revert_add_column_${shape}_${probe}_hash" \
       "SELECT dolt_revert('HEAD~1');" "^[0-9a-f]{40}$" "$DB"
@@ -2681,7 +2681,7 @@ done
 # misses an edit of a later dropped column, and treats an edit of the
 # next stored column as that drop.
 for dir in ours theirs; do
-  DB=/tmp/test_merge_virt_drop_edit_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_virt_drop_edit_${dir}.db"; rm -f "$DB"
   if [ "$dir" = ours ]; then
     MAIN="ALTER TABLE t DROP COLUMN a;"
     FEAT="UPDATE t SET a=20 WHERE id=1;"
@@ -2720,7 +2720,7 @@ EOF
   rm -f "$DB"
 done
 
-DB=/tmp/test_merge_virt_drop_other_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_virt_drop_other.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(
   id INTEGER PRIMARY KEY,
@@ -2749,7 +2749,7 @@ run_test "merge_virtual_drop_vs_later_column_rows" \
 1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_drop_virt_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_drop_virt.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(
   id INTEGER PRIMARY KEY,
@@ -2775,7 +2775,7 @@ run_test "merge_drop_virtual_vs_stored_edit_rows" \
 CREATE TABLE t( id INTEGER PRIMARY KEY, a INT)" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_virt_worowid_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_virt_worowid.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(
   id INTEGER PRIMARY KEY,
@@ -2799,7 +2799,7 @@ run_test "merge_virtual_drop_vs_edit_without_rowid_unmerged" \
   "SELECT message FROM dolt_log LIMIT 1;" "ours" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_two_virt_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_two_virt.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(
   id INTEGER PRIMARY KEY,
@@ -2822,7 +2822,7 @@ run_test_error_match "merge_two_virtual_drop_vs_edit_refused" \
   "column 'a' of table 't' was dropped on one branch and its value changed" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_stored_before_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_stored_before.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(
   id INTEGER PRIMARY KEY,
@@ -2853,7 +2853,7 @@ SELECT dolt_branch('f');
 EOF
 }
 
-DB=/tmp/test_merge_rename_swap_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_swap.db"; rm -f "$DB"
 rename_reuse_base "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 ALTER TABLE t RENAME COLUMN a TO tmp;
@@ -2876,7 +2876,7 @@ run_test_error_match "cherry_pick_rename_swap_refused" \
   "cannot apply: table 't' renames a column to 'b'" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_swap_theirs_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_swap_theirs.db"; rm -f "$DB"
 rename_reuse_base "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 UPDATE t SET a=10 WHERE id=1;
@@ -2892,7 +2892,7 @@ run_test_error_match "merge_rename_swap_theirs_refused" "SELECT dolt_merge('f');
   "renames a column to 'b', a name another of its columns had" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_chain_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_chain.db"; rm -f "$DB"
 rename_reuse_base "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 ALTER TABLE t RENAME COLUMN b TO c;
@@ -2907,7 +2907,7 @@ run_test_error_match "merge_rename_chain_refused" "SELECT dolt_merge('f');" \
   "renames a column to 'b', a name another of its columns had" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_onto_dropped_key_cell_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_onto_dropped_key_cell.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES(1,1,10,100),(2,2,20,200);
@@ -2933,7 +2933,7 @@ rm -f "$DB"
 # kept its own values, so this is a drop and an add, not a rename.
 for tag in varchar int; do
   ctype="VARCHAR(20)"; [ "$tag" = int ] && ctype=INT
-  DB=/tmp/test_merge_drop_add_not_rename_${tag}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_drop_add_not_rename_${tag}.db"; rm -f "$DB"
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(pk INT PRIMARY KEY, a INT, b $ctype, c INT);
 INSERT INTO t VALUES(1,1,100,10),(2,2,200,20);
@@ -2958,7 +2958,7 @@ done
 
 # Reverting a mid-table DROP COLUMN restores the column; the later edit of
 # another column is no evidence of a rename.
-DB=/tmp/test_revert_mid_drop_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_revert_mid_drop_column.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(pk INT PRIMARY KEY, a INT, b VARCHAR(20), c INT);
 INSERT INTO t VALUES(1,1,'x',10),(2,2,'y',20);
@@ -2976,7 +2976,7 @@ run_test "revert_mid_drop_column_restores" \
 1:1:x:10 2:2:q:20" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_swap_edited_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_swap_edited.db"; rm -f "$DB"
 rename_reuse_base "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 ALTER TABLE t RENAME COLUMN a TO tmp;
@@ -2993,7 +2993,7 @@ run_test_error_match "merge_rename_swap_with_edits_refused" "SELECT dolt_merge('
   "renames a column to 'b', a name another of its columns had" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_same_both_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_same_both.db"; rm -f "$DB"
 rename_reuse_base "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 ALTER TABLE t RENAME COLUMN a TO tmp;
@@ -3014,7 +3014,7 @@ run_test "merge_rename_same_on_both_row" \
   "SELECT id||':'||b||':'||a FROM t WHERE id=1;" "1:10:1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_drop_shift_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_drop_shift.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES(1,1,1,1),(2,2,2,2);
@@ -3036,7 +3036,7 @@ rm -f "$DB"
 # Drop b and rename a to b. The kept cells are still a's. The other side's
 # b must not land in the renamed column. Dolt accepts this direction and
 # refuses the reverse.
-DB=/tmp/test_merge_rename_onto_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_onto_drop.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3063,7 +3063,7 @@ run_test "merge_rename_onto_drop_conflicts" \
 run_test "merge_rename_onto_drop_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_rename_onto_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_rename_onto_drop.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3087,7 +3087,7 @@ run_test "cherry_pick_rename_onto_drop_integrity" \
   "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_onto_drop_rev_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_onto_drop_rev.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3114,7 +3114,7 @@ run_test "cherry_pick_rename_onto_drop_rev_row" \
   "SELECT id||'|'||a||'|'||b||'|'||c FROM t WHERE id=4;" "4|40|41|42" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_onto_drop_ff_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_onto_drop_ff.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3138,7 +3138,7 @@ rm -f "$DB"
 
 # A real drop of a shifts b onto a's old slot. Name pairing still holds:
 # the surviving b keeps b's cells, including a row inserted on the other side.
-DB=/tmp/test_merge_drop_a_distinct_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_drop_a_distinct.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3160,7 +3160,7 @@ run_test "merge_drop_a_distinct_new" \
 run_test "merge_drop_a_distinct_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_drop_a_distinct_rev_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_drop_a_distinct_rev.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3181,7 +3181,7 @@ run_test "merge_drop_a_distinct_rev_old" \
   "SELECT id||'|'||b||'|'||c FROM t WHERE id=1;" "1|11|12" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_onto_drop_edit_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_onto_drop_edit.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3203,7 +3203,7 @@ run_test "merge_rename_onto_drop_edit_row2" \
   "SELECT id||'|'||b||'|'||c FROM t WHERE id=2;" "2|20|22" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_rename_onto_drop_editb_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_rename_onto_drop_editb.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1,10,11,12),(2,20,21,22);
@@ -3223,7 +3223,7 @@ run_test "merge_rename_onto_drop_editb_row" \
   "SELECT id||'|'||b||'|'||c FROM t WHERE id=1;" "1|10|12" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_plain_rename_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_plain_rename.db"; rm -f "$DB"
 rename_reuse_base "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 ALTER TABLE t RENAME COLUMN a TO x;
@@ -3239,7 +3239,7 @@ run_test "merge_plain_rename_row" \
   "SELECT id||':'||x||':'||b FROM t WHERE id=1;" "1:10:1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_drop_readd_default_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_drop_readd_default.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES('a','1'),('b','2');
@@ -3261,7 +3261,7 @@ run_test "merge_drop_readd_default_rows" \
   "SELECT group_concat(k||':'||v||':'||x2||':'||x1) FROM t;" "a:z:0:0,b:2:0:0" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_drop_readd_null_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_drop_readd_null.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES('a','1'),('b','2');
@@ -3284,7 +3284,7 @@ run_test "merge_drop_readd_null_rows" \
   "a:z:NULL:NULL,b:2:NULL:NULL" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_disjoint_checks_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_disjoint_checks.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT, UNIQUE(v));
 INSERT INTO t VALUES(1,10,20);
@@ -3319,7 +3319,7 @@ run_test_error_match "disjoint_checks_reject_w" \
 run_test "disjoint_checks_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_disjoint_col_checks_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_disjoint_col_checks.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
 INSERT INTO t VALUES(1,10,20);
@@ -3346,7 +3346,7 @@ run_test "disjoint_col_checks_kept" \
      FROM sqlite_master WHERE name='t';" "2" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_keep_anc_checks_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_keep_anc_checks.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT, x INT,
                CONSTRAINT ck_v CHECK(v > 0));
@@ -3375,7 +3375,7 @@ run_test "ancestor_check_plus_disjoint_all" \
      FROM sqlite_master WHERE name='t';" "3" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_same_col_checks_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_same_col_checks.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT CHECK(v > 0));
 INSERT INTO t VALUES(1,10);
@@ -3396,7 +3396,7 @@ run_test_error_match "same_column_checks_conflict" \
   "SELECT dolt_merge('feat');" "conflict|Merge has" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_check_name_clash_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_check_name_clash.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
 INSERT INTO t VALUES(1,10,20);
@@ -3417,7 +3417,7 @@ run_test_error_match "check_name_clash_conflict" \
   "SELECT dolt_merge('feat');" "conflict|Merge has" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_check_overlap_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_check_overlap.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
 INSERT INTO t VALUES(1,10,20);
@@ -3440,7 +3440,7 @@ run_test_error_match "overlapping_check_columns_conflict" \
 rm -f "$DB"
 
 # The other side's CHECK, DEFAULT, and added column survive together.
-DB=/tmp/test_merge_check_default_add_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_check_default_add.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT DEFAULT 1, w INT DEFAULT 1);
 INSERT INTO t(id) VALUES (1);
@@ -3480,7 +3480,7 @@ run_test_error_match "check_default_add_rejects" \
 rm -f "$DB"
 
 # A default change and a new check, with no column add, both survive.
-DB=/tmp/test_merge_default_check_only_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_default_check_only.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT DEFAULT 1, w INT DEFAULT 1);
 INSERT INTO t(id) VALUES (1);
@@ -3509,7 +3509,7 @@ run_test_error_match "default_check_only_rejects" \
 rm -f "$DB"
 
 # Their foreign key stays when we add a different column.
-DB=/tmp/test_merge_fk_plus_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_fk_plus_column.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE p(id INTEGER PRIMARY KEY, u INT UNIQUE);
 INSERT INTO p VALUES (1, 10);
@@ -3543,7 +3543,7 @@ run_test "fk_plus_column_violation" \
 rm -f "$DB"
 
 # Their foreign key names a column they added in the same merge.
-DB=/tmp/test_merge_fk_on_added_col_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_fk_on_added_col.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE p(id INTEGER PRIMARY KEY, u INT UNIQUE);
 INSERT INTO p VALUES (1, 10);
@@ -3575,7 +3575,7 @@ run_test "fk_on_added_col_violation" \
 rm -f "$DB"
 
 # Their check names a column our rename removes.
-DB=/tmp/test_merge_check_renamed_away_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_check_renamed_away.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 10);
@@ -3600,7 +3600,7 @@ run_test "check_renamed_away_not_committed" \
 rm -f "$DB"
 
 # Dropping the checked column is the same conflict.
-DB=/tmp/test_merge_check_dropped_col_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_check_dropped_col.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
 INSERT INTO t VALUES (1, 10, 20);
@@ -3622,7 +3622,7 @@ run_test_error_lastline "check_dropped_col_description" \
 rm -f "$DB"
 
 # A check on a column the rename keeps is composed with the rename.
-DB=/tmp/test_merge_check_rename_other_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_check_rename_other.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
 INSERT INTO t VALUES (1, 10, 20);
@@ -3649,7 +3649,7 @@ run_test_error_match "check_rename_other_rejects" \
 rm -f "$DB"
 
 # Their rename, our check on a column that still exists.
-DB=/tmp/test_merge_their_rename_our_check_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_their_rename_our_check.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
 INSERT INTO t VALUES (1, 10, 20);
@@ -3673,7 +3673,7 @@ run_test "their_rename_our_check_kept" \
 rm -f "$DB"
 
 # Disjoint checks plus their added column.
-DB=/tmp/test_merge_disjoint_checks_add_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_disjoint_checks_add.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT);
 INSERT INTO t VALUES (1, 10, 20);
@@ -3703,7 +3703,7 @@ run_test "disjoint_checks_add_kept" \
 rm -f "$DB"
 
 # One side tightens a check; the other adds a column.
-DB=/tmp/test_merge_modify_check_add_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_modify_check_add.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, CONSTRAINT ck_v CHECK(v > 0));
 INSERT INTO t VALUES (1, 10);
@@ -3730,7 +3730,7 @@ rm -f "$DB"
 
 # The old clause's text also appears inside a string default; only the
 # real clause may be replaced.
-DB=/tmp/test_merge_check_in_literal_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_check_in_literal.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT DEFAULT 1,
   note TEXT DEFAULT 'keep CONSTRAINT ck CHECK(v > 0) please',
@@ -3761,7 +3761,7 @@ run_test_error_match "check_in_literal_new_check_enforced" \
   "INSERT INTO t(id) VALUES (5);" "CHECK constraint failed" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_merge_fk_in_literal_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_fk_in_literal.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE p(id INTEGER PRIMARY KEY);
 INSERT INTO p VALUES (1);
@@ -3793,7 +3793,7 @@ rm -f "$DB"
 
 # A check the other side adds is not already present just because its text
 # sits inside a string default.
-DB=/tmp/test_merge_added_check_in_literal_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_merge_added_check_in_literal.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT,
   note TEXT DEFAULT 'CONSTRAINT ck CHECK(v > 1)');
@@ -3821,7 +3821,7 @@ for shape in rowid without_rowid; do
   opts=""
   [ "$shape" = without_rowid ] && opts=" WITHOUT ROWID"
   for op in merge cherry_pick; do
-    DB=/tmp/test_drop_add_default_${shape}_${op}_$$.db; rm -f "$DB"
+    DB="$DLTEST_TMPDIR/test_drop_add_default_${shape}_${op}.db"; rm -f "$DB"
     cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT)$opts;
 INSERT INTO t VALUES (1,1,1,1),(2,2,2,2);
@@ -3847,7 +3847,7 @@ done
 # Both branches add the same column with a different DEFAULT and no row
 # edits: a schema conflict, as in Dolt, not a silent pick of ours.
 for pk in "INTEGER PRIMARY KEY" "INT PRIMARY KEY"; do
-  DB=/tmp/test_dual_add_default_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_dual_add_default.db"; rm -f "$DB"
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id $pk, a INT);
 INSERT INTO t VALUES (1,1),(2,2);
@@ -3878,7 +3878,7 @@ done
 for dir in ours theirs; do
   IDX="CREATE UNIQUE INDEX ix ON t(x);"; DROP="ALTER TABLE t DROP COLUMN x;"
   if [ "$dir" = ours ]; then MAIN="$IDX"; FEAT="$DROP"; else MAIN="$DROP"; FEAT="$IDX"; fi
-  DB=/tmp/test_merge_idx_on_dropped_col_${dir}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_merge_idx_on_dropped_col_${dir}.db"; rm -f "$DB"
   cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER NOT NULL, a TEXT, x INTEGER NOT NULL DEFAULT 0, y INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id DESC)) WITHOUT ROWID;
 CREATE TABLE p(id INTEGER PRIMARY KEY);
@@ -3907,7 +3907,7 @@ done
 # Theirs-only schema change with no theirs row writes must propagate schemaHash
 # and flags into the merged catalog entry.
 for kind in add_default add_virtual rename_col; do
-  DB=/tmp/test_theirs_schema_only_${kind}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_theirs_schema_only_${kind}.db"; rm -f "$DB"
   case "$kind" in
     add_default) ALTER_SQL="ALTER TABLE t ADD COLUMN b INT DEFAULT 99;" ;;
     add_virtual) ALTER_SQL="ALTER TABLE t ADD COLUMN b INT AS (a+1) VIRTUAL;" ;;
@@ -3941,7 +3941,7 @@ EOF
 done
 
 # Theirs-only schema change with ours row modification on the same table.
-DB=/tmp/test_theirs_schema_only_ours_row_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_theirs_schema_only_ours_row.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
 INSERT INTO t VALUES(1, 10);
@@ -3971,7 +3971,7 @@ rm -f "$DB"
 
 # Theirs-only CHECK constraint added with no theirs row writes must catch a
 # violating row inserted on ours.
-DB=/tmp/test_theirs_schema_only_check_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_theirs_schema_only_check.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
 INSERT INTO t VALUES(1, 10);
@@ -3994,7 +3994,7 @@ rm -f "$DB"
 
 # Issue #6290: Disjoint drops of the last remaining tables must zero
 # sqlite_master root when all schema rows are filtered out (nRows == 0).
-DB=/tmp/test_disjoint_drop_empty_master_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_disjoint_drop_empty_master.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t1(a INT PRIMARY KEY);
 CREATE TABLE t2(a INT PRIMARY KEY);

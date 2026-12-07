@@ -13,7 +13,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== PRAGMA journal_mode (doltlite-format) ==="
 echo ""
 
-DB=/tmp/test_jm_dl_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_jm_dl.db"; db_rm "$DB"
 dltest_query "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY);" > /dev/null 2>&1
 
 dltest_assert_equal "jm_dl_read" \
@@ -39,7 +39,7 @@ if [ -x "$SQLITE3" ]; then
   echo ""
   echo "--- stock-SQLite file via orig route ---"
 
-  DB=/tmp/test_jm_stock_$$.db; db_rm "$DB"
+  DB="$DLTEST_TMPDIR/test_jm_stock.db"; db_rm "$DB"
   $SQLITE3 "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY);" > /dev/null 2>&1
 
   dltest_assert_equal "jm_stock_read" \

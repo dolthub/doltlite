@@ -13,7 +13,7 @@ run_sql() {
 echo "=== Doltlite Rebase Tests ==="
 echo ""
 
-DB=/tmp/test_rebase_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rebase.db"; rm -f "$DB"
 cat <<'SQL' | "$DOLTLITE" "$DB" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 1);
@@ -58,7 +58,7 @@ run_test "invalid_plan_abort_restores_branch" \
   "main" \
   "$DB"
 
-DB2=/tmp/test_rebase2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_rebase2.db"; rm -f "$DB2"
 cat <<'SQL' | "$DOLTLITE" "$DB2" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 1);
@@ -96,7 +96,7 @@ INSERT INTO t VALUES(99,'row99');
 SQL
 }
 
-DB3=/tmp/test_rebase_dirty_$$.db
+DB3="$DLTEST_TMPDIR/test_rebase_dirty.db"
 seed_dirty_main "$DB3"
 run_test_error_match "amend_during_rebase_refused" \
   "SELECT dolt_checkout('feat');
@@ -254,7 +254,7 @@ SELECT dolt_add('-A'); SELECT dolt_commit('-m','feat');
 SQL
 }
 
-DB_OTHER_CONT=/tmp/test_rebase_other_continue_$$.db
+DB_OTHER_CONT="$DLTEST_TMPDIR/test_rebase_other_continue.db"
 seed_onto_other "$DB_OTHER_CONT"
 run_test_match "interactive_rebase_onto_other_starts" \
   "SELECT dolt_rebase('-i','other');" \
@@ -275,7 +275,7 @@ base,other,feat
 base" \
   "$DB_OTHER_CONT"
 
-DB_OTHER_ABORT=/tmp/test_rebase_other_abort_$$.db
+DB_OTHER_ABORT="$DLTEST_TMPDIR/test_rebase_other_abort.db"
 seed_onto_other "$DB_OTHER_ABORT"
 run_test_match "interactive_rebase_onto_other_starts_for_abort" \
   "SELECT dolt_rebase('-i','other');" \
@@ -296,7 +296,7 @@ base,feat
 base" \
   "$DB_OTHER_ABORT"
 
-DB4=/tmp/test_rebase_verb_$$.db
+DB4="$DLTEST_TMPDIR/test_rebase_verb.db"
 seed_verb_repo() {
   rm -f "$1"
   cat <<'SQL' | "$DOLTLITE" "$1" >/dev/null 2>&1
@@ -347,7 +347,7 @@ SELECT dolt_add('-A'); SELECT dolt_commit('-m','main');
 SQL
 }
 
-DB5=/tmp/test_rebase_name_continue_$$.db
+DB5="$DLTEST_TMPDIR/test_rebase_name_continue.db"
 seed_rebase_name_repo "$DB5" "$BRANCH63"
 run_test_match "rebase_63_byte_branch_starts" \
   "SELECT dolt_rebase('-i','main');" \
@@ -362,7 +362,7 @@ $BRANCH63
 1,2,3" \
   "$DB5/dolt_rebase_$BRANCH63"
 
-DB5_SHORT=/tmp/test_rebase_short_continue_$$.db
+DB5_SHORT="$DLTEST_TMPDIR/test_rebase_short_continue.db"
 seed_rebase_name_repo "$DB5_SHORT" "feat"
 run_test_match "rebase_short_branch_starts" \
   "SELECT dolt_rebase('-i','main');" \
@@ -380,7 +380,7 @@ feat
   "$DB5_SHORT/dolt_rebase_feat"
 
 # Reopen of the default DB used to see the mirrored plan then CAS-fail.
-DB5_DEFAULT=/tmp/test_rebase_default_continue_$$.db
+DB5_DEFAULT="$DLTEST_TMPDIR/test_rebase_default_continue.db"
 seed_rebase_name_repo "$DB5_DEFAULT" "feat"
 run_test_match "rebase_default_reopen_starts" \
   "SELECT dolt_rebase('-i','main');" \
@@ -397,7 +397,7 @@ feat
 0" \
   "$DB5_DEFAULT"
 
-DB5_ORIG=/tmp/test_rebase_orig_continue_$$.db
+DB5_ORIG="$DLTEST_TMPDIR/test_rebase_orig_continue.db"
 seed_rebase_name_repo "$DB5_ORIG" "feat"
 run_test_match "rebase_orig_reopen_starts" \
   "SELECT dolt_rebase('-i','main');" \
@@ -414,7 +414,7 @@ feat
 0" \
   "$DB5_ORIG/feat"
 
-DB5_DEFAULT_ABORT=/tmp/test_rebase_default_abort_$$.db
+DB5_DEFAULT_ABORT="$DLTEST_TMPDIR/test_rebase_default_abort.db"
 seed_rebase_name_repo "$DB5_DEFAULT_ABORT" "feat"
 run_test_match "rebase_default_reopen_starts_for_abort" \
   "SELECT dolt_rebase('-i','main');" \
@@ -431,7 +431,7 @@ feat
 0" \
   "$DB5_DEFAULT_ABORT"
 
-DB6=/tmp/test_rebase_name_abort_$$.db
+DB6="$DLTEST_TMPDIR/test_rebase_name_abort.db"
 seed_rebase_name_repo "$DB6" "$BRANCH63"
 run_test_match "rebase_63_byte_branch_starts_for_abort" \
   "SELECT dolt_rebase('-i','main');" \
@@ -446,7 +446,7 @@ $BRANCH63
 1,2" \
   "$DB6"
 
-DB7=/tmp/test_rebase_name_reject_$$.db
+DB7="$DLTEST_TMPDIR/test_rebase_name_reject.db"
 seed_rebase_name_repo "$DB7" "$BRANCH64"
 run_test_error_match "rebase_64_byte_branch_rejected" \
   "SELECT dolt_rebase('-i','main');" \
@@ -459,7 +459,7 @@ run_test "rebase_64_byte_branch_rejection_is_atomic" \
 0" \
   "$DB7"
 
-DB8=/tmp/test_rebase_return_name_$$.db
+DB8="$DLTEST_TMPDIR/test_rebase_return_name.db"
 seed_rebase_return_repo() {
   rm -f "$1"
   "$DOLTLITE" "$1" >/dev/null 2>&1 <<SQL
@@ -518,7 +518,7 @@ SELECT dolt_commit('-am','feat adds child');
 SQL
 }
 
-DB9=/tmp/test_rebase_fk_txn_$$.db
+DB9="$DLTEST_TMPDIR/test_rebase_fk_txn.db"
 seed_fk_conflict_repo "$DB9"
 run_test_error_match "continue_in_txn_detects_fk_violation" \
   "SELECT dolt_checkout('feat');
@@ -553,7 +553,7 @@ feat adds child" \
   "$DB9"
 
 # Linear rebase used the commit message to pick revert vs cherry-pick.
-DB10=/tmp/test_rebase_revert_msg_$$.db; rm -f "$DB10"
+DB10="$DLTEST_TMPDIR/test_rebase_revert_msg.db"; rm -f "$DB10"
 cat <<'SQL' | "$DOLTLITE" "$DB10" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE INDEX t_v ON t(v);
@@ -586,7 +586,7 @@ fi
 rm -f "$DB10"
 
 # Successful linear rebase seals the enclosing BEGIN when it advances the ref.
-DB11=/tmp/test_rebase_txn_seal_$$.db; rm -f "$DB11"
+DB11="$DLTEST_TMPDIR/test_rebase_txn_seal.db"; rm -f "$DB11"
 cat <<'SQL' | "$DOLTLITE" "$DB11" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 1);
@@ -637,7 +637,7 @@ SELECT dolt_checkout('feat');
 SQL
 }
 
-DB12=/tmp/test_rebase_fail_txn_$$.db
+DB12="$DLTEST_TMPDIR/test_rebase_fail_txn.db"
 seed_rebase_data_conflict "$DB12"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -665,7 +665,7 @@ else
 fi
 rm -f "$DB12"
 
-DB12A=/tmp/test_rebase_fail_ac_$$.db
+DB12A="$DLTEST_TMPDIR/test_rebase_fail_ac.db"
 seed_rebase_data_conflict "$DB12A"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('main');
@@ -685,7 +685,7 @@ else
 fi
 rm -f "$DB12A"
 
-DB12B=/tmp/test_rebase_fail_resolve_$$.db
+DB12B="$DLTEST_TMPDIR/test_rebase_fail_resolve.db"
 seed_rebase_data_conflict "$DB12B"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -716,7 +716,7 @@ else
 fi
 rm -f "$DB12B"
 
-DB12C=/tmp/test_rebase_fail_ours_$$.db
+DB12C="$DLTEST_TMPDIR/test_rebase_fail_ours.db"
 seed_rebase_data_conflict "$DB12C"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -748,7 +748,7 @@ else
 fi
 rm -f "$DB12C"
 
-DB12D=/tmp/test_rebase_fail_unstaged_$$.db
+DB12D="$DLTEST_TMPDIR/test_rebase_fail_unstaged.db"
 seed_rebase_data_conflict "$DB12D"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -771,7 +771,7 @@ else
 fi
 rm -f "$DB12D"
 
-DB12E=/tmp/test_rebase_fail_abort_$$.db
+DB12E="$DLTEST_TMPDIR/test_rebase_fail_abort.db"
 seed_rebase_data_conflict "$DB12E"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -793,7 +793,7 @@ else
 fi
 rm -f "$DB12E"
 
-DB12F=/tmp/test_rebase_fail_sp_$$.db
+DB12F="$DLTEST_TMPDIR/test_rebase_fail_sp.db"
 seed_rebase_data_conflict "$DB12F"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -817,7 +817,7 @@ rm -f "$DB12F"
 
 # ROLLBACK drops the conflicts and any edits made after the pause, and
 # keeps the plan. --continue then skips the conflicted commit.
-DB12G=/tmp/test_rebase_fail_rb_$$.db
+DB12G="$DLTEST_TMPDIR/test_rebase_fail_rb.db"
 seed_rebase_data_conflict "$DB12G"
 TX_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -869,7 +869,7 @@ rm -f "$DB12G"
 reopen_paused_rebase() {
   local name="$1"
   local first="$2"
-  local db="/tmp/test_rebase_reopen_${name}_$$.db"
+  local db="$DLTEST_TMPDIR/test_rebase_reopen_${name}.db"
   local tx ic plan fin log
   seed_rebase_data_conflict "$db"
   echo "$first" | "$DOLTLITE" "$db" >/dev/null 2>&1
@@ -934,7 +934,7 @@ SELECT dolt_rebase('--continue');"
 
 # A conflicted interactive --continue inside BEGIN pauses on the working
 # branch, and ROLLBACK leaves it there; both match Dolt with autocommit off.
-DB13=/tmp/test_rebase_iconflict_txn_$$.db; rm -f "$DB13"
+DB13="$DLTEST_TMPDIR/test_rebase_iconflict_txn.db"; rm -f "$DB13"
 cat <<'SQL' | "$DOLTLITE" "$DB13" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1, 1);
@@ -979,7 +979,7 @@ rm -f "$DB13"
 
 # Same rollback, then --continue: the plan is still there and the
 # conflicted pick is skipped.
-DB13B=/tmp/test_rebase_iconflict_rb_$$.db; rm -f "$DB13B"
+DB13B="$DLTEST_TMPDIR/test_rebase_iconflict_rb.db"; rm -f "$DB13B"
 cat <<'SQL' | "$DOLTLITE" "$DB13B" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1, 1);
@@ -1037,7 +1037,7 @@ else
 fi
 rm -f "$DB13B"
 
-DBE=/tmp/test_rebase_empty_pick_$$.db; rm -f "$DBE"
+DBE="$DLTEST_TMPDIR/test_rebase_empty_pick.db"; rm -f "$DBE"
 cat <<'SQL' | "$DOLTLITE" "$DBE" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
@@ -1071,7 +1071,7 @@ run_test "empty_pick_lands_on_onto" \
 1" \
   "$DBE"
 
-DBE2=/tmp/test_rebase_empty_then_real_$$.db; rm -f "$DBE2"
+DBE2="$DLTEST_TMPDIR/test_rebase_empty_then_real.db"; rm -f "$DBE2"
 cat <<'SQL' | "$DOLTLITE" "$DBE2" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
@@ -1101,7 +1101,7 @@ run_test "empty_then_real_rows" \
 1:base,2:same,3:feat_only" \
   "$DBE2"
 
-DBE3=/tmp/test_rebase_interactive_empty_$$.db; rm -f "$DBE3"
+DBE3="$DLTEST_TMPDIR/test_rebase_interactive_empty.db"; rm -f "$DBE3"
 cat <<'SQL' | "$DOLTLITE" "$DBE3" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
@@ -1126,7 +1126,7 @@ Successfully rebased and updated refs/heads/feat
 main_add_2,base" \
   "$DBE3"
 
-DB10=/tmp/test_rebase_detector_error_$$.db; rm -f "$DB10"
+DB10="$DLTEST_TMPDIR/test_rebase_detector_error.db"; rm -f "$DB10"
 cat <<'SQL' | "$DOLTLITE" "$DB10" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT CHECK(json_extract(v,'$.ok')));
 INSERT INTO t VALUES(0,'{"ok":1}');
@@ -1151,7 +1151,7 @@ run_test_error_match "interactive_rebase_reports_detector_error" \
 # reversed breadth-first walk replays B before A. B and C share a
 # generation; whichever is older replays first, and both orders keep A
 # before B and B before D.
-DB11=/tmp/test_rebase_merge_order_$$.db; rm -f "$DB11"
+DB11="$DLTEST_TMPDIR/test_rebase_merge_order.db"; rm -f "$DB11"
 cat <<'SQL' | "$DOLTLITE" "$DB11" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'root');
@@ -1188,7 +1188,7 @@ run_test_match "rebase_merge_parent_before_child_log" \
   "$DB11"
 
 # The plan name is reserved. A user CREATE must not become a committable table.
-DBU=/tmp/test_rebase_user_plan_name_$$.db
+DBU="$DLTEST_TMPDIR/test_rebase_user_plan_name.db"
 rm -f "$DBU"
 run_test_error_match "user_dolt_rebase_name_reserved" \
   "CREATE TABLE dolt_rebase(id INTEGER PRIMARY KEY);" \
@@ -1201,7 +1201,7 @@ run_test "user_dolt_rebase_not_in_status" \
 0" \
   "$DBU"
 
-DBP=/tmp/test_rebase_plan_leak_$$.db
+DBP="$DLTEST_TMPDIR/test_rebase_plan_leak.db"
 rm -f "$DBP"
 cat <<'SQL' | "$DOLTLITE" "$DBP" >/dev/null 2>&1
 CREATE TABLE t(pk INT PRIMARY KEY, v INT);
@@ -1299,7 +1299,7 @@ run_test "rebase_plan_feat_has_row_not_plan" \
 
 # --empty=keep records a replay whose tree matches its new parent.
 # The default, and --empty=drop, omit that commit.
-DBEK=/tmp/test_rebase_empty_keep_$$.db; rm -f "$DBEK"
+DBEK="$DLTEST_TMPDIR/test_rebase_empty_keep.db"; rm -f "$DBEK"
 cat <<'SQL' | "$DOLTLITE" "$DBEK" >/dev/null 2>&1
 CREATE TABLE t(pk INT PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 1);
@@ -1335,7 +1335,7 @@ run_test "rebase_empty_keep_same_tree" \
 1" \
   "$DBEK"
 
-DBED=/tmp/test_rebase_empty_drop_$$.db; rm -f "$DBED"
+DBED="$DLTEST_TMPDIR/test_rebase_empty_drop.db"; rm -f "$DBED"
 cat <<'SQL' | "$DOLTLITE" "$DBED" >/dev/null 2>&1
 CREATE TABLE t(pk INT PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 1);
@@ -1363,7 +1363,7 @@ run_test_error_match "rebase_empty_bad_value" \
   "invalid value for --empty" \
   "$DBED"
 
-DBEI=/tmp/test_rebase_empty_interactive_$$.db; rm -f "$DBEI"
+DBEI="$DLTEST_TMPDIR/test_rebase_empty_interactive.db"; rm -f "$DBEI"
 cat <<'SQL' | "$DOLTLITE" "$DBEI" >/dev/null 2>&1
 CREATE TABLE t(pk INT PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 1);
@@ -1389,7 +1389,7 @@ f2,f_dup_of_main2,main2,base" \
 # A pause on constraint violations holds no conflicts, so COMMIT makes it
 # durable: a later connection on the working branch resolves and continues,
 # and the paused squash still amends the commit before it.
-DBCV=/tmp/test_rebase_cv_pause_durable_$$.db; rm -f "$DBCV"
+DBCV="$DLTEST_TMPDIR/test_rebase_cv_pause_durable.db"; rm -f "$DBCV"
 cat <<'SQL' | "$DOLTLITE" "$DBCV" >/dev/null 2>&1
 PRAGMA foreign_keys=ON;
 CREATE TABLE p(id INT PRIMARY KEY);
@@ -1453,7 +1453,7 @@ SELECT dolt_commit('-am', 'f2');
 SQL
 }
 
-DBEDIT=/tmp/test_rebase_edit_$$.db
+DBEDIT="$DLTEST_TMPDIR/test_rebase_edit.db"
 seed_edit_repo "$DBEDIT"
 EDIT_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1509,7 +1509,7 @@ run_test "rebase_edit_survives_reopen" \
 111" \
   "$DBEDIT/feat"
 
-DBEDIT2=/tmp/test_rebase_edit_plain_$$.db
+DBEDIT2="$DLTEST_TMPDIR/test_rebase_edit_plain.db"
 seed_edit_repo "$DBEDIT2"
 EDIT2_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1528,7 +1528,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_edit_continue_without_amend\n  log: $EDIT2_LOG\n  row: $EDIT2_ROW\n  full: $EDIT2_OUT"
 fi
 
-DBEDIT3=/tmp/test_rebase_edit_abort_$$.db
+DBEDIT3="$DLTEST_TMPDIR/test_rebase_edit_abort.db"
 seed_edit_repo "$DBEDIT3"
 EDIT3_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1545,7 +1545,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_edit_abort\n  end: $EDIT3_END\n  full: $EDIT3_OUT"
 fi
 
-DBEDIT4=/tmp/test_rebase_edit_later_$$.db
+DBEDIT4="$DLTEST_TMPDIR/test_rebase_edit_later.db"
 seed_edit_repo "$DBEDIT4"
 EDIT4_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1567,7 +1567,7 @@ else
 fi
 
 # A later edit still pauses after an earlier step's conflict is resolved.
-DBEDIT6=/tmp/test_rebase_edit_after_conflict_$$.db
+DBEDIT6="$DLTEST_TMPDIR/test_rebase_edit_after_conflict.db"
 rm -f "$DBEDIT6"
 cat <<'SQL' | "$DOLTLITE" "$DBEDIT6" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -1607,7 +1607,7 @@ else
 fi
 
 # A replay that --empty drops does not move HEAD, so edit does not pause.
-DBEDIT5=/tmp/test_rebase_edit_empty_$$.db
+DBEDIT5="$DLTEST_TMPDIR/test_rebase_edit_empty.db"
 rm -f "$DBEDIT5"
 cat <<'SQL' | "$DOLTLITE" "$DBEDIT5" >/dev/null 2>&1
 CREATE TABLE t(pk INT PRIMARY KEY, v INT);
@@ -1697,29 +1697,29 @@ SELECT 'P|' || id || '|' || v FROM dolt_at_${t1}('feat~1');" | "$DOLTLITE" "$d" 
   fi
 }
 
-DBADD1=/tmp/test_rebase_named_add_t_$$.db
+DBADD1="$DLTEST_TMPDIR/test_rebase_named_add_t.db"
 seed_rebase_named_add "$DBADD1" t u
 check_rebase_named_add "rebase_named_add_conflict_t_u" "$DBADD1" t u
 
-DBADD2=/tmp/test_rebase_named_add_ab_$$.db
+DBADD2="$DLTEST_TMPDIR/test_rebase_named_add_ab.db"
 seed_rebase_named_add "$DBADD2" a b
 check_rebase_named_add "rebase_named_add_conflict_a_b" "$DBADD2" a b
 
-DBADD3=/tmp/test_rebase_named_add_ut_$$.db
+DBADD3="$DLTEST_TMPDIR/test_rebase_named_add_ut.db"
 seed_rebase_named_add "$DBADD3" u t
 check_rebase_named_add "rebase_named_add_conflict_u_t" "$DBADD3" u t
 
-DBADD4=/tmp/test_rebase_named_add_at_$$.db
+DBADD4="$DLTEST_TMPDIR/test_rebase_named_add_at.db"
 seed_rebase_named_add "$DBADD4" a t
 check_rebase_named_add "rebase_named_add_conflict_a_t" "$DBADD4" a t
 
-DBADD5=/tmp/test_rebase_named_add_ta_$$.db
+DBADD5="$DLTEST_TMPDIR/test_rebase_named_add_ta.db"
 seed_rebase_named_add "$DBADD5" t a
 check_rebase_named_add "rebase_named_add_conflict_t_a" "$DBADD5" t a
 
 # Edit pause: the named add must stage the edited rows, including a row
 # that came from the branch being rebased onto.
-DBADDE=/tmp/test_rebase_named_add_edit_$$.db
+DBADDE="$DLTEST_TMPDIR/test_rebase_named_add_edit.db"
 rm -f "$DBADDE"
 cat <<'SQL' | "$DOLTLITE" "$DBADDE" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -1776,7 +1776,7 @@ SELECT dolt_checkout('feat');
 SQL
 }
 
-DBEDITST=/tmp/test_rebase_edit_stage_$$.db
+DBEDITST="$DLTEST_TMPDIR/test_rebase_edit_stage.db"
 seed_edit_stage_repo "$DBEDITST"
 EDITST_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1800,7 +1800,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_edit_continue_staged\n  log: $EDITST_LOG\n  rows: $EDITST_ROWS\n  full: $EDITST_OUT"
 fi
 
-DBEDITUS=/tmp/test_rebase_edit_unstaged_$$.db
+DBEDITUS="$DLTEST_TMPDIR/test_rebase_edit_unstaged.db"
 seed_edit_stage_repo "$DBEDITUS"
 EDITUS_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1827,7 +1827,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_edit_continue_unstaged\n  mid: $EDITUS_MID\n  log: $EDITUS_LOG\n  rows: $EDITUS_ROWS\n  full: $EDITUS_OUT"
 fi
 
-DBEDITMAN=/tmp/test_rebase_edit_manual_$$.db
+DBEDITMAN="$DLTEST_TMPDIR/test_rebase_edit_manual.db"
 seed_edit_stage_repo "$DBEDITMAN"
 EDITMAN_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1853,7 +1853,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_edit_continue_after_manual_commit\n  log: $EDITMAN_LOG\n  rows: $EDITMAN_ROWS\n  full: $EDITMAN_OUT"
 fi
 
-DBEDITAM=/tmp/test_rebase_edit_amend_stage_$$.db
+DBEDITAM="$DLTEST_TMPDIR/test_rebase_edit_amend_stage.db"
 seed_edit_stage_repo "$DBEDITAM"
 EDITAM_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1879,7 +1879,7 @@ fi
 
 # A new connection has no saved step commit. HEAD is still that step, so
 # staged changes keep its message.
-DBEDITRO=/tmp/test_rebase_edit_reopen_$$.db
+DBEDITRO="$DLTEST_TMPDIR/test_rebase_edit_reopen.db"
 seed_edit_stage_repo "$DBEDITRO"
 echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i','main');
@@ -1904,7 +1904,7 @@ fi
 
 # A schema change on the conflicted table stays unstaged. Clean tables
 # from the same replayed commit stay staged.
-DBST=/tmp/test_rebase_conflict_schema_status_$$.db
+DBST="$DLTEST_TMPDIR/test_rebase_conflict_schema_status.db"
 rm -f "$DBST"
 cat <<'SQL' | "$DOLTLITE" "$DBST" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -1939,7 +1939,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_conflict_schema_unstaged\n  stats: $ST_ROWS\n  full: $ST_OUT"
 fi
 
-DBST3=/tmp/test_rebase_conflict_schema_mixed_$$.db
+DBST3="$DLTEST_TMPDIR/test_rebase_conflict_schema_mixed.db"
 rm -f "$DBST3"
 cat <<'SQL' | "$DOLTLITE" "$DBST3" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -1983,7 +1983,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_conflict_clean_tables_staged\n  stats: $ST3_ROWS\n  schema: $ST3_SCH\n  full: $ST3_OUT"
 fi
 
-DBSTD=/tmp/test_rebase_conflict_data_status_$$.db
+DBSTD="$DLTEST_TMPDIR/test_rebase_conflict_data_status.db"
 rm -f "$DBSTD"
 cat <<'SQL' | "$DOLTLITE" "$DBSTD" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -2014,7 +2014,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_conflict_data_only_status\n  stats: $STD_ROWS\n  full: $STD_OUT"
 fi
 
-DBSTC=/tmp/test_rebase_conflict_schema_continue_$$.db
+DBSTC="$DLTEST_TMPDIR/test_rebase_conflict_schema_continue.db"
 rm -f "$DBSTC"
 cat <<'SQL' | "$DOLTLITE" "$DBSTC" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -2052,7 +2052,7 @@ else
   ERRORS="$ERRORS\nFAIL: rebase_conflict_schema_continue\n  full: $STC_OUT"
 fi
 
-DBCP=/tmp/test_rebase_cherrypick_conflict_status_$$.db
+DBCP="$DLTEST_TMPDIR/test_rebase_cherrypick_conflict_status.db"
 rm -f "$DBCP"
 cat <<'SQL' | "$DOLTLITE" "$DBCP" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -2085,7 +2085,7 @@ else
   ERRORS="$ERRORS\nFAIL: cherry_pick_conflict_clean_table_staged\n  stats: $CP_ROWS\n  full: $CP_OUT"
 fi
 
-DBEDIT_FOLD=/tmp/test_rebase_edit_leading_fold_$$.db
+DBEDIT_FOLD="$DLTEST_TMPDIR/test_rebase_edit_leading_fold.db"
 for fold_act in squash fixup; do
   for edit_mode in clean amend; do
     rm -f "$DBEDIT_FOLD"
@@ -2143,7 +2143,7 @@ done
 
 rm -f "$DB" "$DB2" "$DB3" "$DB4" "$DB5" "$DB5_SHORT" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DBE" "$DBE2" "$DBE3" "$DBU" "$DBP" "$DBEK" "$DBED" "$DBEI" "$DBCV" "$DBEDIT" "$DBEDIT2" "$DBEDIT3" "$DBEDIT4" "$DBEDIT5" "$DBEDIT6" "$DBADD1" "$DBADD2" "$DBADD3" "$DBADD4" "$DBADD5" "$DBADDE" "$DBEDITST" "$DBEDITUS" "$DBEDITMAN" "$DBEDITAM" "$DBEDITRO" "$DBST" "$DBST3" "$DBSTD" "$DBSTC" "$DBCP" "$DBEDIT_FOLD"
 
-DBPAUSED_THEIRS=/tmp/test_rebase_paused_reopen_theirs_$$.db
+DBPAUSED_THEIRS="$DLTEST_TMPDIR/test_rebase_paused_reopen_theirs.db"
 seed_rebase_data_conflict "$DBPAUSED_THEIRS"
 echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -2166,7 +2166,7 @@ else
 fi
 rm -f "$DBPAUSED_THEIRS"
 
-DBPAUSED_OURS=/tmp/test_rebase_paused_reopen_ours_$$.db
+DBPAUSED_OURS="$DLTEST_TMPDIR/test_rebase_paused_reopen_ours.db"
 seed_rebase_data_conflict "$DBPAUSED_OURS"
 echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -2189,7 +2189,7 @@ else
 fi
 rm -f "$DBPAUSED_OURS"
 
-DBEDIT_REOPEN_MAIN=/tmp/test_rebase_edit_reopen_main_$$.db
+DBEDIT_REOPEN_MAIN="$DLTEST_TMPDIR/test_rebase_edit_reopen_main.db"
 seed_edit_stage_repo "$DBEDIT_REOPEN_MAIN"
 echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -2239,7 +2239,7 @@ SELECT dolt_commit('-am', 'main_both');
 SQL
 }
 
-DBRB_C2=/tmp/test_rebase_second_conflict_rollback_continue_$$.db
+DBRB_C2="$DLTEST_TMPDIR/test_rebase_second_conflict_rollback_continue.db"
 seed_two_conflict_repo "$DBRB_C2"
 RB_C2_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -2267,7 +2267,7 @@ else
 fi
 rm -f "$DBRB_C2"
 
-DBRB_C2A=/tmp/test_rebase_second_conflict_rollback_abort_$$.db
+DBRB_C2A="$DLTEST_TMPDIR/test_rebase_second_conflict_rollback_abort.db"
 seed_two_conflict_repo "$DBRB_C2A"
 RB_C2A_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -2293,7 +2293,7 @@ rm -f "$DBRB_C2A"
 
 # Edit pause inside BEGIN must also anchor the rollback baseline so ROLLBACK
 # discards uncommitted edits while keeping dolt_rebase intact.
-DBRB_EDIT=/tmp/test_rebase_edit_pause_rollback_$$.db
+DBRB_EDIT="$DLTEST_TMPDIR/test_rebase_edit_pause_rollback.db"
 seed_edit_stage_repo "$DBRB_EDIT"
 RB_EDIT_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -2322,7 +2322,7 @@ rm -f "$DBRB_EDIT"
 # Non-interactive rebase must reject when another rebase is already active,
 # both on the working branch and on the mirrored default branch, preserving
 # the active rebase state for --continue and --abort.
-DBRB_ACT=/tmp/test_rebase_active_linear_$$.db
+DBRB_ACT="$DLTEST_TMPDIR/test_rebase_active_linear.db"
 rm -f "$DBRB_ACT"
 "$DOLTLITE" "$DBRB_ACT" >/dev/null <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -2361,7 +2361,7 @@ run_test "linear_rebase_rejected_preserves_main_branch" \
   "$DBRB_ACT"
 rm -f "$DBRB_ACT"
 
-DBRB_ACT2=/tmp/test_rebase_active_same_session_$$.db
+DBRB_ACT2="$DLTEST_TMPDIR/test_rebase_active_same_session.db"
 seed_two_conflict_repo "$DBRB_ACT2"
 RB_ACT2_OUT=$(echo "SELECT dolt_checkout('feat');
 SELECT dolt_rebase('-i', 'main');
@@ -2380,7 +2380,7 @@ else
 fi
 rm -f "$DBRB_ACT2"
 
-DBRB_ACT3=/tmp/test_rebase_active_conflict_pause_$$.db
+DBRB_ACT3="$DLTEST_TMPDIR/test_rebase_active_conflict_pause.db"
 seed_two_conflict_repo "$DBRB_ACT3"
 RB_ACT3_OUT=$(echo "SELECT dolt_checkout('feat');
 BEGIN;
@@ -2398,7 +2398,7 @@ else
 fi
 rm -f "$DBRB_ACT3"
 
-DBRB_IGN1=/tmp/test_rebase_conflict_ignore_$$.db
+DBRB_IGN1="$DLTEST_TMPDIR/test_rebase_conflict_ignore.db"
 rm -f "$DBRB_IGN1"
 "$DOLTLITE" "$DBRB_IGN1" >/dev/null <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -2442,7 +2442,7 @@ else
 fi
 rm -f "$DBRB_IGN1"
 
-DBRB_IGN2=/tmp/test_rebase_edit_ignore_$$.db
+DBRB_IGN2="$DLTEST_TMPDIR/test_rebase_edit_ignore.db"
 rm -f "$DBRB_IGN2"
 "$DOLTLITE" "$DBRB_IGN2" >/dev/null <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -2488,7 +2488,7 @@ else
 fi
 rm -f "$DBRB_IGN2"
 
-DBRB_IGN3=/tmp/test_rebase_conflict_staged_plan_$$.db
+DBRB_IGN3="$DLTEST_TMPDIR/test_rebase_conflict_staged_plan.db"
 rm -f "$DBRB_IGN3"
 "$DOLTLITE" "$DBRB_IGN3" >/dev/null <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -2520,8 +2520,8 @@ else
 fi
 rm -f "$DBRB_IGN3"
 
-DBRB_SH=/tmp/test_rebase_shadow_conflicts_$$.db
-AUX_SH=/tmp/test_rebase_shadow_aux_$$.db
+DBRB_SH="$DLTEST_TMPDIR/test_rebase_shadow_conflicts.db"
+AUX_SH="$DLTEST_TMPDIR/test_rebase_shadow_aux.db"
 rm -f "$DBRB_SH" "$AUX_SH"
 python3 -c "import sqlite3
 c = sqlite3.connect('$AUX_SH')

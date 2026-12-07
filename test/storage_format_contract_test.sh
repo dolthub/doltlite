@@ -13,8 +13,7 @@ CORPUS_DB="$CORPUS_DIR/seed.db"
 CORPUS_MANIFEST="$CORPUS_DIR/MANIFEST"
 CORPUS_RECIPE="$CORPUS_DIR/generate.sh"
 CORPUS_SQL="$CORPUS_DIR/seed.sql"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$DLTEST_TMPDIR"
 
 echo "=== Storage format contract (version 12) ==="
 
