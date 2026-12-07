@@ -101,15 +101,31 @@ static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
   assert( (pCur)->pBtree->pBt==(pCur)->pBt ); \
 }while(0)
 
+#define CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur) do{ \
+  (pCur)->nSeekSortKey = 0; \
+  (pCur)->nSeekKeyField = 0; \
+}while(0)
+
 #define CLEAR_CACHED_SEEK_KEY(pCur) do{ \
   (pCur)->nSeekSortKey = 0; \
   (pCur)->nSeekKeyField = 0; \
+  (pCur)->nEqProbeSortKey = 0; \
+  (pCur)->nEqProbeKeyField = 0; \
 }while(0)
 
 #define CLEAR_CACHED_COMPARE_KEY(pCur) do{ \
   (pCur)->nCompareSortKey = 0; \
   (pCur)->nCompareKeyField = 0; \
+  (pCur)->compareKeyInBuf = 0; \
+  (pCur)->nEqProbeSortKey = 0; \
+  (pCur)->nEqProbeKeyField = 0; \
 }while(0)
+
+#define CUR_KI_ALL_BINARY_ASC       0x01
+#define CUR_KI_HAS_UNSUPPORTED_COLL 0x02
+#define CUR_KI_HAS_NOCASE           0x04
+#define CUR_KI_HAS_DESC             0x08
+#define CUR_KI_ASC_BEFORE_DESC      0x10
 
 #define PROLLY_DEFAULT_CACHE_BYTES (DOLTLITE_DEFAULT_CACHE_SIZE<0 \
   ? -(i64)DOLTLITE_DEFAULT_CACHE_SIZE*1024 \
@@ -484,10 +500,15 @@ struct BtCursor {
   int nSeekSortKeyAlloc;
   int nSeekSortKey;
   int nSeekKeyField;
+  int nEqProbeSortKey;
+  int nEqProbeKeyField;
   u8 *pCompareSortKey;
   int nCompareSortKeyAlloc;
   int nCompareSortKey;
   int nCompareKeyField;
+  u8 compareKeyInBuf;
+  u8 keyInfoFlags;
+  struct KeyInfo *pCachedKeyInfo;
   u8 *pMovetoRec;
   int nMovetoRecAlloc;
   i64 cachedIntKey;
@@ -504,6 +525,7 @@ struct BtCursor {
   i64 mmMissIntKey;
   u32 mmMissGeneration;
   u8 aSeekSortKey[40];
+  u8 aCompareSortKey[40];
   u8 mmActive;
   u8 mmPhysActive;
   /* Tripped because the catalog under the cursor was replaced or rolled
@@ -950,6 +972,101 @@ static SQLITE_INLINE u64 cursorCurrentTreeKeyPrefixInt(BtCursor *pCur){
 static SQLITE_INLINE i64 cursorCurrentTreeIntKey(BtCursor *pCur){
   u64 u = cursorCurrentTreeKeyPrefixInt(pCur);
   return (i64)(u ^ ((u64)1 << 63));
+}
+
+u8 prollyComputeKeyInfoFlags(const KeyInfo *pKeyInfo);
+
+static SQLITE_INLINE u8 cursorKeyInfoFlags(BtCursor *pCur){
+  struct KeyInfo *pKeyInfo = pCur->pKeyInfo;
+  if( pKeyInfo==0 ) return 0;
+  if( pCur->pCachedKeyInfo!=pKeyInfo ){
+    pCur->keyInfoFlags = prollyComputeKeyInfoFlags(pKeyInfo);
+    pCur->pCachedKeyInfo = pKeyInfo;
+  }
+  return pCur->keyInfoFlags;
+}
+
+static SQLITE_INLINE int cursorUnpackedRecordCanUseIntSortKey(
+  BtCursor *pCur,
+  UnpackedRecord *pRec,
+  int nField
+){
+  KeyInfo *pKeyInfo = pCur->pKeyInfo;
+  int i;
+  if( !pKeyInfo || !pRec || nField<=0 || pRec->nField<nField ) return 0;
+  if( nField > pKeyInfo->nAllField ) return 0;
+  if( (cursorKeyInfoFlags(pCur) & CUR_KI_ALL_BINARY_ASC)!=0 ){
+    for(i=0; i<nField; i++){
+      if( !(pRec->aMem[i].flags & MEM_Int) ) return 0;
+    }
+    return 1;
+  }
+  return unpackedRecordCanUseIntSortKey(pCur, pRec, nField);
+}
+
+static SQLITE_INLINE int prollyNodeHasZeroValues(const ProllyNode *pNode){
+  return pNode->aValOff!=0
+      && PROLLY_GET_U32((const u8*)&pNode->aValOff[pNode->nItems])==0;
+}
+
+static SQLITE_INLINE void prollyBtreeNodeKeyInline(
+  const ProllyNode *pNode,
+  int i,
+  const u8 **ppKey,
+  int *pnKey
+){
+  u32 off0;
+  u32 off1;
+  assert( i>=0 && i<(int)pNode->nItems );
+  off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
+  off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
+  *ppKey = pNode->pKeyData + off0;
+  *pnKey = (int)(off1 - off0);
+}
+
+static SQLITE_INLINE u64 prollyLoadBE64(const u8 *p){
+  u64 v;
+  memcpy(&v, p, 8);
+#if defined(__GNUC__) || defined(__clang__)
+# if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+  return __builtin_bswap64(v);
+# elif defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+  return v;
+# else
+  return ((u64)p[0]<<56) | ((u64)p[1]<<48) | ((u64)p[2]<<40) | ((u64)p[3]<<32)
+       | ((u64)p[4]<<24) | ((u64)p[5]<<16) | ((u64)p[6]<<8)  | (u64)p[7];
+# endif
+#else
+  return ((u64)p[0]<<56) | ((u64)p[1]<<48) | ((u64)p[2]<<40) | ((u64)p[3]<<32)
+       | ((u64)p[4]<<24) | ((u64)p[5]<<16) | ((u64)p[6]<<8)  | (u64)p[7];
+#endif
+}
+
+static SQLITE_INLINE int prollyBytesCmpFast(const u8 *pA, const u8 *pB, int n){
+  while( n>=8 ){
+    u64 a = prollyLoadBE64(pA);
+    u64 b = prollyLoadBE64(pB);
+    if( a!=b ) return a<b ? -1 : 1;
+    pA += 8;
+    pB += 8;
+    n -= 8;
+  }
+  while( n>0 ){
+    if( *pA!=*pB ) return *pA<*pB ? -1 : 1;
+    pA++;
+    pB++;
+    n--;
+  }
+  return 0;
+}
+
+static SQLITE_INLINE int prollyKeyCmpFast(
+  const u8 *pA, int nA, const u8 *pB, int nB
+){
+  int n = nA<nB ? nA : nB;
+  int c = prollyBytesCmpFast(pA, pB, n);
+  if( c!=0 ) return c;
+  return nA<nB ? -1 : (nA>nB ? 1 : 0);
 }
 
 #endif /* PROLLY_BTREE_INT_H */
