@@ -16,6 +16,9 @@ struct ChunkIndexSpool {
   int nBuffer;
   int nEntry;
   int ready;
+#ifdef SQLITE_TEST
+  int nSpoolLimit;
+#endif
   ProllyHash *aFence;
   int nFence;
   int nFenceStep;
@@ -53,6 +56,16 @@ int csIndexSpoolInit(sqlite3_vfs *pVfs, ChunkIndexSpool **pp){
   if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
   p->pVfs = pVfs;
+#ifdef SQLITE_TEST
+  p->nSpoolLimit = CS_SPOOL_BUFFER;
+  {
+    const char *zLimit = getenv("DOLTLITE_INDEX_SPOOL_LIMIT");
+    int nEnv;
+    if( zLimit && sqlite3GetInt32(zLimit, &nEnv) && nEnv>=0 ){
+      p->nSpoolLimit = MIN(nEnv, CS_SPOOL_BUFFER);
+    }
+  }
+#endif
   *pp = p;
   return SQLITE_OK;
 }
@@ -121,9 +134,13 @@ static int csSpoolFlush(ChunkIndexSpool *p){
 
 int csIndexSpoolAdd(void *pCtx, const ChunkIndexEntry *e){
   ChunkIndexSpool *p = pCtx;
+  int nLim = CS_SPOOL_BUFFER;
   assert( !p->ready );
   if( p->nEntry==INT_MAX ) return SQLITE_TOOBIG;
-  if( p->nBuffer==CS_SPOOL_BUFFER ){
+#ifdef SQLITE_TEST
+  if( p->nSpoolLimit>0 ) nLim = p->nSpoolLimit;
+#endif
+  if( p->nBuffer==nLim ){
     int rc = csSpoolFlush(p);
     if( rc!=SQLITE_OK ) return rc;
   }
@@ -167,7 +184,11 @@ static int csSpoolPeek(CsSpoolReader *p, ChunkIndexEntry **pp){
 int csIndexSpoolFinish(ChunkIndexSpool *p){
   int rc, i;
   if( p->ready ) return SQLITE_OK;
-  if( p->nRun==0 ){
+  if( p->nRun==0
+#ifdef SQLITE_TEST
+   && p->nSpoolLimit>0
+#endif
+  ){
     p->nEntry = csSpoolSortDedup(p);
     p->nBuffer = p->nEntry;
     p->ready = 1;

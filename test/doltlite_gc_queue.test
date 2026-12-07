@@ -220,6 +220,7 @@ foreach {method at code expected} {
   }
 }
 
+set env(DOLTLITE_INDEX_SPOOL_LIMIT) 0
 foreach {method at code expected} {
   xOpen 1 SQLITE_CANTOPEN SQLITE_CANTOPEN
   xWrite 1 SQLITE_FULL SQLITE_FULL
@@ -252,6 +253,7 @@ foreach {method at code expected} {
     } {{10000 4000} 1 1 ok}
   }
 }
+unset env(DOLTLITE_INDEX_SPOOL_LIMIT)
 
 gc_queue_open
 do_test session.staged {
