@@ -638,7 +638,7 @@ static int csAdoptMatchingCloseMarker(
   }
   rc = sqlite3OsRead(cs->file.pFile, aRoot, (int)sizeof(aRoot), iMarker);
   if( rc!=SQLITE_OK ) return rc;
-  if( !csWalRootRecordValid(cs, aRoot, iMarker, 0, 1)
+  if( !csWalRootRecordValid(cs, aRoot, iMarker, 1)
    || CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)!=iMarker
    || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)!=iMarker ){
     return SQLITE_OK;

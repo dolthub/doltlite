@@ -349,7 +349,7 @@ static void test_schema_loader_wide_record_no_leak(void){
       int nCatTables = 0;
       const u8 *pEntries = 0;
       int patched = 0;
-      if( catalogParseHeaderEx(pCatData, nCatData, 0, &nCatTables, &pEntries)
+      if( catalogParseHeader(pCatData, nCatData, &nCatTables, &pEntries)
        && nCatTables==1
        && (int)(pEntries - pCatData) + 5 + PROLLY_HASH_SIZE <= nCatData
        && pEntries[0]==1 && pEntries[1]==0 && pEntries[2]==0 && pEntries[3]==0

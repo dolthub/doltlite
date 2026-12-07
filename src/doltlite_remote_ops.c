@@ -224,7 +224,6 @@ static int scopedCatalogIsEmpty(
   u8 *pData = 0;
   const u8 *pEntries = 0;
   int nData = 0;
-  int version = 0;
   int nTables = 0;
   const u8 *pEnd;
   int rc;
@@ -234,7 +233,7 @@ static int scopedCatalogIsEmpty(
   if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
   rc = chunkStoreGetCatalog(pStore, pHash, &pData, &nData);
   if( rc!=SQLITE_OK ) return rc;
-  if( !catalogParseHeaderEx(pData, nData, &version, &nTables, &pEntries) ){
+  if( !catalogParseHeader(pData, nData, &nTables, &pEntries) ){
     sqlite3_free(pData);
     return SQLITE_CORRUPT;
   }
@@ -247,41 +246,18 @@ static int scopedCatalogIsEmpty(
     *pEmpty = 1;
   }else if( nTables==1 ){
     const u8 *q = pEntries;
+    CatalogRawEntry e;
     ProllyHash root;
-    int nSkip;
-    u32 iTable;
-    int nIdent = version==CATALOG_FORMAT_V6 ? CAT_ENTRY_IDENT_SIZE : 0;
-    int nFixed = nIdent + (version==CATALOG_FORMAT_V3 ?
-                 CAT_ENTRY_FIXED_SIZE_V3 : CAT_ENTRY_FIXED_SIZE_V4);
-    if( pEnd-q<nFixed ){
+    if( !catalogReadEntry(&q, pEnd, &e) ){
       sqlite3_free(pData);
       return SQLITE_CORRUPT;
     }
-    iTable = (u32)q[0] | ((u32)q[1]<<8) | ((u32)q[2]<<16)
-           | ((u32)q[3]<<24);
-    memcpy(root.data, q + CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE,
-           PROLLY_HASH_SIZE);
-    if( version==CATALOG_FORMAT_V3 ){
-      q += CAT_ENTRY_FIXED_SIZE_V3 - 2;
-      nSkip = q[0] | (q[1]<<8);
-      q += 2;
-    }else{
-      q += CAT_ENTRY_FIXED_SIZE_V4 - 6 + nIdent;
-      nSkip = (q[0] | (q[1]<<8))
-            + (q[2] | (q[3]<<8))
-            + (q[4] | (q[5]<<8));
-      q += 6;
-    }
-    if( nSkip>pEnd-q ){
-      sqlite3_free(pData);
-      return SQLITE_CORRUPT;
-    }
-    q += nSkip;
-    *pEmpty = iTable==1 && prollyHashIsEmpty(&root) && q==pEnd;
+    memcpy(root.data, e.pRoot, PROLLY_HASH_SIZE);
+    *pEmpty = e.iTable==1 && prollyHashIsEmpty(&root) && q==pEnd;
   }else{
     *pEmpty = 0;
   }
-  if( *pEmpty && version>=CATALOG_FORMAT_V5 ){
+  if( *pEmpty ){
     for(i=CAT_HEADER_SIZE_V3; i<CAT_HEADER_SIZE_V5; i++){
       if( pData[i]!=0 ){
         *pEmpty = 0;
@@ -304,7 +280,6 @@ static int scopedWorkingSetIsDirty(
   u8 *pCommit = 0;
   int nWs = 0;
   int nCommit = 0;
-  int version;
   int rc;
 
   *pDirty = 0;
@@ -313,22 +288,15 @@ static int scopedWorkingSetIsDirty(
   if( rc==SQLITE_OK ) rc = chunkStoreValidateWorkingSetBlob(pWs, nWs);
   if( rc!=SQLITE_OK ) goto done;
 
-  version = pWs[0];
   memcpy(workingCat.data, pWs + WS_WORKING_CAT_OFF, PROLLY_HASH_SIZE);
   memcpy(stagedCat.data, pWs + WS_STAGED_OFF, PROLLY_HASH_SIZE);
   memcpy(conflicts.data, pWs + WS_CONFLICTS_OFF, PROLLY_HASH_SIZE);
-  memset(&violations, 0, sizeof(violations));
-  if( version==WS_FORMAT_VERSION_V4 ){
-    memcpy(violations.data, pWs + WS_CONSTRAINT_VIOLATIONS_OFF_V4,
-           PROLLY_HASH_SIZE);
-  }else if( version==WS_FORMAT_VERSION_V5 ){
-    memcpy(violations.data, pWs + WS_CONSTRAINT_VIOLATIONS_OFF,
-           PROLLY_HASH_SIZE);
-  }
+  memcpy(violations.data, pWs + WS_CONSTRAINT_VIOLATIONS_OFF,
+         PROLLY_HASH_SIZE);
 
   if( pWs[WS_MERGING_OFF]!=0
    || !prollyHashIsEmpty(&conflicts)
-   || (version>=WS_FORMAT_VERSION_V3 && pWs[WS_REBASING_OFF]!=0)
+   || pWs[WS_REBASING_OFF]!=0
    || !prollyHashIsEmpty(&violations) ){
     *pDirty = 1;
     goto done;

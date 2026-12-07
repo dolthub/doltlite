@@ -67,7 +67,7 @@ int csDiskStateMatchesMemory(ChunkStore *cs){
                     contentEnd - (i64)sizeof(aRoot))!=SQLITE_OK ){
     return 0;
   }
-  return csWalRootRecordValid(cs, aRoot, contentEnd - (i64)sizeof(aRoot), 1, 1)
+  return csWalRootRecordValid(cs, aRoot, contentEnd - (i64)sizeof(aRoot), 1)
       && memcmp(aRoot + 1 + CS_MANIFEST_REFS_HASH_OFF,
                 cs->refs.refsHash.data, PROLLY_HASH_SIZE)==0;
 }
@@ -117,7 +117,7 @@ int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut){
     return 0;
   }
   /* Unsealed tail is unpublished; caller falls back to in-memory. */
-  if( !csWalRootRecordValid(cs, aRoot, physSize-(i64)sizeof(aRoot), 1, 1) ){
+  if( !csWalRootRecordValid(cs, aRoot, physSize-(i64)sizeof(aRoot), 1) ){
     return 0;
   }
   memcpy(pOut->data, aRoot + 1 + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);

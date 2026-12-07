@@ -396,18 +396,17 @@ static int csCatalogStore(
   ProllyHash *aHash = 0;
   u32 *aSize = 0;
   u8 *aBuf = 0;
-  int iFormat = 0, nTables = 0, n = 0, i, nIn = 0, nMaxSeg = 0, rc = SQLITE_OK;
+  int nTables = 0, n = 0, i, nIn = 0, nMaxSeg = 0, rc = SQLITE_OK;
 
   if( nBlob<=CS_SEG_INLINE_MAX
-   || !catalogParseHeaderEx(pBlob, nBlob, &iFormat, &nTables, &pEntries)
-   || iFormat!=CATALOG_FORMAT_V6 ){
+   || !catalogParseHeader(pBlob, nBlob, &nTables, &pEntries) ){
     return csSegPutChunk(cs, pBlob, nBlob, pOut);
   }
   q = pSeg = pEntries;
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     const u8 *pStart = q;
-    if( !catalogReadEntry(&q, pEnd, iFormat, &e) ) break;
+    if( !catalogReadEntry(&q, pEnd, &e) ) break;
     if( (int)(q-pStart)>nMaxSeg ) nMaxSeg = (int)(q-pStart);
   }
   if( i!=nTables || q!=pEnd ){
@@ -430,7 +429,7 @@ static int csCatalogStore(
     CatalogRawEntry e;
     u32 h = 2166136261u;
     int k;
-    catalogReadEntry(&q, pEnd, iFormat, &e);
+    catalogReadEntry(&q, pEnd, &e);
     for(k=0; k<e.nName; k++) h = (h ^ e.pName[k]) * 16777619u;
     nIn++;
     if( i==nTables-1 || nIn>=CS_CAT_SEG_MAX

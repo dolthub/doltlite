@@ -1577,7 +1577,6 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
   const u8 *pEnd;
   int nData = 0;
   int nTables = 0;
-  int iFormat = 0;
   int i, nPatched = 0;
   int rc;
 
@@ -1603,9 +1602,8 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
       return rc;
     }
   }
-  if( !buf || !catalogParseHeaderEx(buf, nData, &iFormat, &nTables, &pEntries)
-   || nTables!=pBtree->cat.n
-   || iFormat!=CATALOG_FORMAT_V6 ){
+  if( !buf || !catalogParseHeader(buf, nData, &nTables, &pEntries)
+   || nTables!=pBtree->cat.n ){
     sqlite3_free(buf);
     return SQLITE_NOTFOUND;
   }
@@ -1617,7 +1615,7 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     struct TableEntry *pTE;
-    if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
+    if( !catalogReadEntry(&q, pEnd, &e) ){
       sqlite3_free(buf);
       return SQLITE_NOTFOUND;
     }

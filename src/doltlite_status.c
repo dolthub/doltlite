@@ -336,15 +336,15 @@ static int statusCatalogMetadata(
 ){
   u8 *pData = 0;
   const u8 *pEntries = 0;
-  int nData = 0, nTables = 0, version = 0;
+  int nData = 0, nTables = 0;
   int rc;
   memset(aMeta, 0, CAT_HEADER_META_SIZE_V5);
   if( prollyHashIsEmpty(pCatalog) ) return SQLITE_OK;
   rc = chunkStoreGetCatalog(doltliteGetChunkStore(db), pCatalog, &pData, &nData);
   if( rc==SQLITE_OK ){
-    if( !catalogParseHeaderEx(pData, nData, &version, &nTables, &pEntries) ){
+    if( !catalogParseHeader(pData, nData, &nTables, &pEntries) ){
       rc = SQLITE_CORRUPT;
-    }else if( version>=CATALOG_FORMAT_V5 ){
+    }else{
       memcpy(aMeta, pData+CAT_HEADER_SIZE_V3, CAT_HEADER_META_SIZE_V5);
     }
   }

@@ -5666,35 +5666,42 @@ static void run_chunk_walk_corruption(void){
   }
 }
 
-static void init_v3_catalog_blob(u8 *aCat, int nCat, u16 nName){
+/* A header, then one entry: iTable(4) flags(1) root(20) schemaHash(20)
+** ident(8), the type, name and table-name lengths (2 each), and a name. */
+#define CAT_ONE_ENTRY_LENS (CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE - 6)
+#define CAT_ONE_ENTRY_NAME (CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE)
+static void init_catalog_blob(u8 *aCat, int nCat, u16 nName){
   memset(aCat, 0, nCat);
-  aCat[0] = CATALOG_FORMAT_V3;
+  aCat[0] = CATALOG_FORMAT_V6;
   aCat[1] = 1;
-  aCat[5] = 2;
-  aCat[9] = BTREE_INTKEY;
-  if( nCat>51 ){
-    aCat[50] = (u8)nName;
-    aCat[51] = (u8)(nName >> 8);
+  aCat[CAT_HEADER_SIZE_V5] = 2;
+  aCat[CAT_HEADER_SIZE_V5 + 4] = BTREE_INTKEY;
+  if( nCat>CAT_ONE_ENTRY_LENS+3 ){
+    aCat[CAT_ONE_ENTRY_LENS+2] = (u8)nName;
+    aCat[CAT_ONE_ENTRY_LENS+3] = (u8)(nName >> 8);
   }
-  if( nName>0 && nCat>52 ){
-    aCat[52] = 't';
+  if( nName>0 && nCat>CAT_ONE_ENTRY_NAME ){
+    aCat[CAT_ONE_ENTRY_NAME] = 't';
   }
 }
 
-/* V3 entry: iTable(4) flags(1) root(20) schemaHash(20) nameLen(2) name(1). */
-#define V3_TWO_ENTRY_CAT_SIZE 101
-static void init_v3_two_entry_catalog(u8 *aCat, u8 iSecond){
-  memset(aCat, 0, V3_TWO_ENTRY_CAT_SIZE);
-  aCat[0] = CATALOG_FORMAT_V3;
+/* Two entries of type "table", each with a one-letter name. */
+#define CAT_TABLE_ENTRY_SIZE (CAT_ENTRY_FIXED_SIZE + 5 + 1)
+#define TWO_ENTRY_CAT_SIZE (CAT_HEADER_SIZE_V5 + 2*CAT_TABLE_ENTRY_SIZE)
+static void init_two_entry_catalog(u8 *aCat, u8 iSecond){
+  int i;
+  memset(aCat, 0, TWO_ENTRY_CAT_SIZE);
+  aCat[0] = CATALOG_FORMAT_V6;
   aCat[1] = 2;
-  aCat[5] = 2;
-  aCat[9] = BTREE_INTKEY;
-  aCat[50] = 1;
-  aCat[52] = 't';
-  aCat[53] = iSecond;
-  aCat[57] = BTREE_INTKEY;
-  aCat[98] = 1;
-  aCat[100] = 'u';
+  for(i=0; i<2; i++){
+    u8 *p = aCat + CAT_HEADER_SIZE_V5 + i*CAT_TABLE_ENTRY_SIZE;
+    p[0] = i==0 ? 2 : iSecond;
+    p[4] = BTREE_INTKEY;
+    p[CAT_ENTRY_FIXED_SIZE-6] = 5;
+    p[CAT_ENTRY_FIXED_SIZE-4] = 1;
+    memcpy(p + CAT_ENTRY_FIXED_SIZE, "table", 5);
+    p[CAT_ENTRY_FIXED_SIZE+5] = i==0 ? 't' : 'u';
+  }
 }
 
 static void run_catalog_deserialize_corruption(void){
@@ -5704,11 +5711,11 @@ static void run_catalog_deserialize_corruption(void){
   struct TableEntry *aTables = 0;
   int nTables = 0;
   int rc;
-  u8 truncatedNameCat[52];
-  u8 trailingCat[54];
-  u8 missingNameLenCat[50];
-  u8 dupTableCat[V3_TWO_ENTRY_CAT_SIZE];
-  u8 distinctTableCat[V3_TWO_ENTRY_CAT_SIZE];
+  u8 truncatedNameCat[CAT_ONE_ENTRY_NAME];
+  u8 trailingCat[CAT_ONE_ENTRY_NAME+2];
+  u8 missingNameLenCat[CAT_ONE_ENTRY_LENS];
+  u8 dupTableCat[TWO_ENTRY_CAT_SIZE];
+  u8 distinctTableCat[TWO_ENTRY_CAT_SIZE];
 
   printf("=== Catalog Deserialize Corruption Test ===\n\n");
 
@@ -5716,7 +5723,7 @@ static void run_catalog_deserialize_corruption(void){
   cs = doltliteGetChunkStore(db);
   check("get_chunk_store_for_catalog_corruption", cs!=0);
 
-  init_v3_catalog_blob(truncatedNameCat, (int)sizeof(truncatedNameCat), 1);
+  init_catalog_blob(truncatedNameCat, (int)sizeof(truncatedNameCat), 1);
   check("put_truncated_name_catalog",
         chunkStorePut(cs, truncatedNameCat, (int)sizeof(truncatedNameCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5724,8 +5731,8 @@ static void run_catalog_deserialize_corruption(void){
   doltliteFreeCatalog(aTables, nTables);
   aTables = 0; nTables = 0;
 
-  init_v3_catalog_blob(trailingCat, (int)sizeof(trailingCat), 1);
-  trailingCat[53] = 0xAA;
+  init_catalog_blob(trailingCat, (int)sizeof(trailingCat), 1);
+  trailingCat[CAT_ONE_ENTRY_NAME+1] = 0xAA;
   check("put_trailing_catalog",
         chunkStorePut(cs, trailingCat, (int)sizeof(trailingCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5733,7 +5740,7 @@ static void run_catalog_deserialize_corruption(void){
   doltliteFreeCatalog(aTables, nTables);
   aTables = 0; nTables = 0;
 
-  init_v3_catalog_blob(missingNameLenCat, (int)sizeof(missingNameLenCat), 0);
+  init_catalog_blob(missingNameLenCat, (int)sizeof(missingNameLenCat), 0);
   check("put_missing_name_len_catalog",
         chunkStorePut(cs, missingNameLenCat, (int)sizeof(missingNameLenCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5742,7 +5749,7 @@ static void run_catalog_deserialize_corruption(void){
   aTables = 0; nTables = 0;
 
   /* Duplicate table number (views/triggers are 0): catAdd must not overwrite a live pointer. */
-  init_v3_two_entry_catalog(dupTableCat, 2);
+  init_two_entry_catalog(dupTableCat, 2);
   check("put_duplicate_itable_catalog",
         chunkStorePut(cs, dupTableCat, (int)sizeof(dupTableCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5765,7 +5772,7 @@ static void run_catalog_deserialize_corruption(void){
           sqlite3_memory_used()==beforeBytes);
   }
 
-  init_v3_two_entry_catalog(distinctTableCat, 3);
+  init_two_entry_catalog(distinctTableCat, 3);
   check("put_distinct_itable_catalog",
         chunkStorePut(cs, distinctTableCat, (int)sizeof(distinctTableCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5776,10 +5783,10 @@ static void run_catalog_deserialize_corruption(void){
   sqlite3_close(db);
 }
 
-static void fill_v5_one_entry_catalog(u8 *buf, int nBuf, Pgno iTable){
+static void fill_one_entry_catalog(u8 *buf, int nBuf, Pgno iTable){
   u8 *q = buf;
   memset(buf, 0, nBuf);
-  *q++ = CATALOG_FORMAT_V5;
+  *q++ = CATALOG_FORMAT_V6;
   q[0] = 1; q += 4;
   q += 8;
   q[0] = (u8)iTable; q[1] = (u8)(iTable>>8);
@@ -5798,8 +5805,8 @@ static void run_schema_loader_missing_master(void){
   int found = 0;
   int rc;
   u8 emptyBlob[CAT_HEADER_SIZE_V5];
-  u8 noMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE_V4];
-  u8 emptyMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE_V4];
+  u8 noMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE];
+  u8 emptyMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE];
 
   printf("=== Schema Loader Missing Master Test ===\n\n");
   check("open_memory_db_for_schema_loader", open_db(":memory:", &db)==SQLITE_OK);
@@ -5828,7 +5835,7 @@ static void run_schema_loader_missing_master(void){
   clearSchemaEntry(&one);
 
   memset(emptyBlob, 0, sizeof(emptyBlob));
-  emptyBlob[0] = CATALOG_FORMAT_V5;
+  emptyBlob[0] = CATALOG_FORMAT_V6;
   check("put_zero_entry_catalog",
         chunkStorePut(cs, emptyBlob, (int)sizeof(emptyBlob), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
@@ -5837,7 +5844,7 @@ static void run_schema_loader_missing_master(void){
   rc = loadSchemaEntryFromCatalog(db, cs, pCache, &catHash, "t", &one, &found);
   check("zero_entry_catalog_lookup_is_ok", rc==SQLITE_OK && found==0);
 
-  fill_v5_one_entry_catalog(noMaster, (int)sizeof(noMaster), 2);
+  fill_one_entry_catalog(noMaster, (int)sizeof(noMaster), 2);
   check("put_catalog_without_master",
         chunkStorePut(cs, noMaster, (int)sizeof(noMaster), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
@@ -5846,7 +5853,7 @@ static void run_schema_loader_missing_master(void){
   rc = loadSchemaEntryFromCatalog(db, cs, pCache, &catHash, "t", &one, &found);
   check("missing_master_entry_lookup_is_corrupt", rc==SQLITE_CORRUPT);
 
-  fill_v5_one_entry_catalog(emptyMaster, (int)sizeof(emptyMaster), 1);
+  fill_one_entry_catalog(emptyMaster, (int)sizeof(emptyMaster), 1);
   check("put_catalog_with_empty_master_root",
         chunkStorePut(cs, emptyMaster, (int)sizeof(emptyMaster), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
@@ -10230,7 +10237,7 @@ static void run_open_rejects_corrupt_working_set(void){
 
   printf("=== Open Rejects Corrupt Working Set Test ===\n\n");
   memset(badBlob, 0, sizeof(badBlob));
-  badBlob[0] = WS_FORMAT_VERSION_V5;
+  badBlob[0] = WS_FORMAT_VERSION;
   make_dbpath(dbpath, sizeof(dbpath), "test_open_rejects_corrupt_working_set");
   removeDbFiles(dbpath);
 
@@ -10288,10 +10295,7 @@ static void run_working_set_blob_size_validation(void){
     int version;
     int size;
   } aCase[] = {
-    { WS_FORMAT_VERSION_V2, WS_TOTAL_SIZE_V2 },
-    { WS_FORMAT_VERSION_V3, WS_TOTAL_SIZE_V3 },
-    { WS_FORMAT_VERSION_V4, WS_TOTAL_SIZE_V4 },
-    { WS_FORMAT_VERSION_V5, WS_TOTAL_SIZE }
+    { WS_FORMAT_VERSION, WS_TOTAL_SIZE }
   };
   u8 data[WS_TOTAL_SIZE+1];
   int i;
@@ -10313,6 +10317,10 @@ static void run_working_set_blob_size_validation(void){
     check(zName,
           loadWorkingSetBytes(data, aCase[i].size+1)==SQLITE_CORRUPT);
   }
+  memset(data, 0, sizeof(data));
+  data[0] = WS_FORMAT_VERSION-1;
+  check("working_set_older_version_rejected",
+        loadWorkingSetBytes(data, WS_TOTAL_SIZE)==SQLITE_CORRUPT);
 }
 
 /* A statement that deletes many violation rows rewrites the violations
@@ -20582,7 +20590,7 @@ static void run_storage_format_v13(void){
   rc = chunkStoreGetBranchWorkingSet(cs, "main", &wsHash);
   if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &wsHash, &pData, &nData);
   check("storage_v13_working_set_is_v5",
-        rc==SQLITE_OK && nData>0 && pData[0]==WS_FORMAT_VERSION_V5);
+        rc==SQLITE_OK && nData>0 && pData[0]==WS_FORMAT_VERSION);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;

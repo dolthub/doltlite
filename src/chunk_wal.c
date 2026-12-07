@@ -627,7 +627,7 @@ static int csWalResolveDamage(
         rc = sqlite3OsRead(cs->file.pFile, aRoot + 1, CHUNK_MANIFEST_SIZE,
                            cs->wal.iWalOffset + cand + 1);
         if( rc != SQLITE_OK ) goto damage_done;
-        if( csWalRootRecordValid(cs, aRoot, cs->wal.iWalOffset + cand, 0, 1) ){
+        if( csWalRootRecordValid(cs, aRoot, cs->wal.iWalOffset + cand, 1) ){
           const u8 *m = aRoot + 1;
           i64 durableTo = CS_READ_I64(m + CS_MANIFEST_DURABLE_TO_OFF);
           i64 batchStart = CS_READ_I64(m + CS_MANIFEST_BATCH_START_OFF);
@@ -793,9 +793,8 @@ static int csWalReplayRootRecord(
                      CHUNK_MANIFEST_SIZE - (CS_WAL_CHUNK_HDR_SIZE - 1),
                      cs->wal.iWalOffset + pCur->pos);
   if( rc != SQLITE_OK ) return rc;
-  /* Offsetless v12 seals are only safe at a sequential parse boundary.
-  ** LEGACY (all-zero self-hash) is a torn prefix, not a commit. */
-  if( !csWalRootRecordValid(cs, aRoot, cs->wal.iWalOffset + recPos, 1, 0) ){
+  /* An all-zero self-hash is a torn prefix, not a commit. */
+  if( !csWalRootRecordValid(cs, aRoot, cs->wal.iWalOffset + recPos, 0) ){
     sqlite3_log(SQLITE_NOTICE,
       "doltlite: damaged WAL root manifest at offset %lld; "
       "stopping replay at last commit boundary",
@@ -1109,11 +1108,7 @@ int csVerifyWalTailPrefixEx(
            pRefsHash->data, PROLLY_HASH_SIZE);
     csManifestSeal(expected, 0);
     if( memcmp(aRoot+1, expected, sizeof(expected))!=0 ){
-      if( bStrictHeader
-       || csManifestHashStateOffsetless(aRoot+1)!=CS_MANIFEST_HASH_OK
-       || memcmp(aRoot+1, expected, CS_MANIFEST_SELF_HASH_OFF)!=0 ){
-        return SQLITE_MISMATCH;
-      }
+      return SQLITE_MISMATCH;
     }
     return SQLITE_OK;
   }
@@ -1127,7 +1122,7 @@ int csVerifyWalTailPrefixEx(
   ** be absorbed by the reload retry. */
   if( rc==SQLITE_IOERR_SHORT_READ ) return SQLITE_MISMATCH;
   if( rc!=SQLITE_OK ) return rc;
-  if( !csWalRootRecordValid(cs, aRoot, rootOff, 1, bValidateRoot)
+  if( !csWalRootRecordValid(cs, aRoot, rootOff, bValidateRoot)
    || memcmp(aRoot + 1 + CS_MANIFEST_REFS_HASH_OFF,
              pRefsHash->data, PROLLY_HASH_SIZE)!=0 ){
     return SQLITE_MISMATCH;
@@ -1267,7 +1262,7 @@ static int csFindLastCheckpointRoot(
                          1+CHUNK_MANIFEST_SIZE, iRoot);
       if( rc!=SQLITE_OK ) goto root_scan_done;
       stamp = *pStamp;
-      if( csWalRootRecordValid(cs, aRoot, iRoot, 0, 1) ){
+      if( csWalRootRecordValid(cs, aRoot, iRoot, 1) ){
         if( csReadCheckpointStamp(aRoot+1, iRoot, &stamp) ){
           *pRootOffset = iRoot;
           *pStamp = stamp;
@@ -1502,7 +1497,7 @@ int csTryLoadWalCheckpoint(
   rc = sqlite3OsRead(cs->file.pFile, aRoot, sizeof(aRoot), iRoot);
   if( rc!=SQLITE_OK ) return rc;
   rootStamp = cs->wal;
-  if( !csWalRootRecordValid(cs, aRoot, iRoot, 0, 1)
+  if( !csWalRootRecordValid(cs, aRoot, iRoot, 1)
    || !csReadCheckpointStamp(aRoot+1, iRoot, &rootStamp)
    || rootStamp.iCheckpointOffset!=stamp.iCheckpointOffset
    || rootStamp.nCheckpointIndex!=stamp.nCheckpointIndex

@@ -88,8 +88,6 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
     }
   }
 
-  /* DLC/DCV framed blobs lead with 'D' == CATALOG_FORMAT_V3; match them
-  ** before catalog parse. Both are leaves (no child hashes). */
   if( nData >= 6
    && data[0]=='D' && data[1]=='L' && data[2]=='C' && data[3]==1 ){
     return CHUNK_CONFLICTS;
@@ -104,8 +102,8 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
   }
 
   {
-    int nTables; const u8 *pEntries; int iFormat;
-    if( catalogParseHeaderEx(data, nData, &iFormat, &nTables, &pEntries) ){
+    int nTables; const u8 *pEntries;
+    if( catalogParseHeader(data, nData, &nTables, &pEntries) ){
       return CHUNK_CATALOG;
     }
   }
@@ -202,52 +200,22 @@ static int enumerateCommitChildren(
 static int enumerateCatalogEntries(
   const u8 *p,
   const u8 *pEnd,
-  int iFormat,
   int nTables,
   DoltliteChildCb xChild,
   void *ctx
 ){
-  int minEntrySize;
   int i;
   int rc = SQLITE_OK;
 
-  minEntrySize = (iFormat!=CATALOG_FORMAT_V3)
-                 ? CAT_ENTRY_FIXED_SIZE_V4 : CAT_ENTRY_FIXED_SIZE_V3;
-  if( iFormat==CATALOG_FORMAT_V6 ) minEntrySize += CAT_ENTRY_IDENT_SIZE;
-  if( nTables > (int)((pEnd - p) / minEntrySize) ){
+  if( nTables > (int)((pEnd - p) / CAT_ENTRY_FIXED_SIZE) ){
     return SQLITE_CORRUPT;
   }
   for(i=0; (nTables<0 ? p<pEnd : i<nTables) && rc==SQLITE_OK; i++){
+    CatalogRawEntry e;
     ProllyHash tableRoot;
-
-    if( pEnd - p < minEntrySize ){
-      return SQLITE_CORRUPT;
-    }
-
-    memcpy(tableRoot.data,
-           p + CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE,
-           PROLLY_HASH_SIZE);
+    if( !catalogReadEntry(&p, pEnd, &e) ) return SQLITE_CORRUPT;
+    memcpy(tableRoot.data, e.pRoot, PROLLY_HASH_SIZE);
     rc = xChild(ctx, &tableRoot);
-    if( rc!=SQLITE_OK ) break;
-
-    p += CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE
-       + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE;
-    if( iFormat==CATALOG_FORMAT_V6 ) p += CAT_ENTRY_IDENT_SIZE;
-    if( iFormat!=CATALOG_FORMAT_V3 ){
-      int nType, nName, nTbl;
-      if( pEnd - p < 6 ) return SQLITE_CORRUPT;
-      nType = p[0] | (p[1]<<8); p += 2;
-      nName = p[0] | (p[1]<<8); p += 2;
-      nTbl = p[0] | (p[1]<<8); p += 2;
-      if( pEnd - p < nType + nName + nTbl ) return SQLITE_CORRUPT;
-      p += nType + nName + nTbl;
-    }else{
-      int nameLen;
-      if( pEnd - p < 2 ) return SQLITE_CORRUPT;
-      nameLen = p[0] | (p[1]<<8);
-      if( pEnd - p < 2 + nameLen ) return SQLITE_CORRUPT;
-      p += 2 + nameLen;
-    }
   }
   return rc;
 }
@@ -259,13 +227,11 @@ static int enumerateCatalogChildren(
   void *ctx
 ){
   int nTables;
-  int iFormat;
   const u8 *p;
 
-  if( !catalogParseHeaderEx(data, nData, &iFormat, &nTables, &p) ) return SQLITE_CORRUPT;
+  if( !catalogParseHeader(data, nData, &nTables, &p) ) return SQLITE_CORRUPT;
   if( nTables<0 ) return SQLITE_CORRUPT;
-  return enumerateCatalogEntries(p, data + nData, iFormat, nTables, xChild,
-                                 ctx);
+  return enumerateCatalogEntries(p, data + nData, nTables, xChild, ctx);
 }
 
 static int enumerateWorkingSetChildren(
@@ -276,10 +242,8 @@ static int enumerateWorkingSetChildren(
 ){
   ProllyHash h;
   int rc;
-  u8 version;
 
-  if( nData < 1 ) return SQLITE_CORRUPT;
-  version = data[0];
+  if( nData!=WS_TOTAL_SIZE ) return SQLITE_CORRUPT;
 
   memcpy(h.data, data + WS_WORKING_CAT_OFF, PROLLY_HASH_SIZE);
   rc = xChild(ctx, &h);
@@ -303,8 +267,7 @@ static int enumerateWorkingSetChildren(
     if( rc!=SQLITE_OK ) return rc;
   }
 
-  if( version >= WS_FORMAT_VERSION_V3 && nData >= WS_REBASE_ONTO_OFF + PROLLY_HASH_SIZE
-   && data[WS_REBASING_OFF] ){
+  if( data[WS_REBASING_OFF] ){
     memcpy(h.data, data + WS_PRE_REBASE_CAT_OFF, PROLLY_HASH_SIZE);
     rc = xChild(ctx, &h);
     if( rc!=SQLITE_OK ) return rc;
@@ -313,15 +276,8 @@ static int enumerateWorkingSetChildren(
     if( rc!=SQLITE_OK ) return rc;
   }
 
-  if( version == WS_FORMAT_VERSION_V4 && nData >= WS_TOTAL_SIZE_V4 ){
-    memcpy(h.data, data + WS_CONSTRAINT_VIOLATIONS_OFF_V4, PROLLY_HASH_SIZE);
-    rc = xChild(ctx, &h);
-  }else if( version >= WS_FORMAT_VERSION_V5 && nData >= WS_TOTAL_SIZE ){
-    memcpy(h.data, data + WS_CONSTRAINT_VIOLATIONS_OFF, PROLLY_HASH_SIZE);
-    rc = xChild(ctx, &h);
-  }
-
-  return rc;
+  memcpy(h.data, data + WS_CONSTRAINT_VIOLATIONS_OFF, PROLLY_HASH_SIZE);
+  return xChild(ctx, &h);
 }
 
 static int enumerateRefsChildren(
@@ -392,8 +348,7 @@ int doltliteEnumerateChunkChildrenEx(
     case CHUNK_SEGMENT_INDEX:
       return enumerateSegmentIndexChildren(data, nData, xChild, xLeaf, ctx);
     case CHUNK_CATALOG_SEGMENT:
-      return enumerateCatalogEntries(data+4, data+nData, CATALOG_FORMAT_V6,
-                                     -1, xChild, ctx);
+      return enumerateCatalogEntries(data+4, data+nData, -1, xChild, ctx);
     case CHUNK_CONFLICTS:
     case CHUNK_CONSTRAINT_VIOLATIONS:
     case CHUNK_OVERFLOW_DATA:

@@ -35,16 +35,10 @@ typedef char chunk_index_entry_size_check[
 #endif
 
 int chunkStoreValidateWorkingSetBlob(const u8 *data, int nData){
-  int nExpected;
-  if( !data || nData<1 ) return SQLITE_CORRUPT;
-  switch( data[0] ){
-    case WS_FORMAT_VERSION_V2: nExpected = WS_TOTAL_SIZE_V2; break;
-    case WS_FORMAT_VERSION_V3: nExpected = WS_TOTAL_SIZE_V3; break;
-    case WS_FORMAT_VERSION_V4: nExpected = WS_TOTAL_SIZE_V4; break;
-    case WS_FORMAT_VERSION_V5: nExpected = WS_TOTAL_SIZE; break;
-    default: return SQLITE_CORRUPT;
+  if( !data || nData!=WS_TOTAL_SIZE || data[0]!=WS_FORMAT_VERSION ){
+    return SQLITE_CORRUPT;
   }
-  return nData==nExpected ? SQLITE_OK : SQLITE_CORRUPT;
+  return SQLITE_OK;
 }
 
 
@@ -415,7 +409,7 @@ int csWalkWalTail(
       iNext = iPos + CS_WAL_CHUNK_HDR_SIZE
             + (i64)CS_READ_U32(aRec + CS_WAL_CHUNK_LEN_OFF);
     }else if( aRec[0]==CS_WAL_TAG_ROOT && n==(int)sizeof(aRec)
-           && csWalRootRecordValid(cs, aRec, iPos, 1, bValidateManifest) ){
+           && csWalRootRecordValid(cs, aRec, iPos, bValidateManifest) ){
       iNext = iPos + (i64)sizeof(aRec);
       if( pHasRoot ) *pHasRoot = 1;
       if( pLastRootEnd ) *pLastRootEnd = iNext;
@@ -553,11 +547,7 @@ void csManifestSeal(u8 *aBuf, i64 iOffset){
                          PROLLY_HASH_SIZE);
 }
 
-static int csManifestHashStateImpl(
-  const u8 *aBuf,
-  i64 iOffset,
-  int bindOffset
-){
+int csManifestHashState(const u8 *aBuf, i64 iOffset){
   blake3_hasher hasher;
   u8 aCopy[CHUNK_MANIFEST_SIZE];
   u8 aHash[PROLLY_HASH_SIZE];
@@ -570,18 +560,10 @@ static int csManifestHashStateImpl(
   memset(aCopy + CS_MANIFEST_SELF_HASH_OFF, 0, PROLLY_HASH_SIZE);
   blake3_hasher_init(&hasher);
   blake3_hasher_update(&hasher, aCopy, CHUNK_MANIFEST_SIZE);
-  if( bindOffset ) csManifestHashOffset(&hasher, iOffset);
+  csManifestHashOffset(&hasher, iOffset);
   blake3_hasher_finalize(&hasher, aHash, PROLLY_HASH_SIZE);
   return memcmp(aHash, aBuf + CS_MANIFEST_SELF_HASH_OFF, PROLLY_HASH_SIZE)==0
        ? CS_MANIFEST_HASH_OK : CS_MANIFEST_HASH_BAD;
-}
-
-int csManifestHashState(const u8 *aBuf, i64 iOffset){
-  return csManifestHashStateImpl(aBuf, iOffset, 1);
-}
-
-int csManifestHashStateOffsetless(const u8 *aBuf){
-  return csManifestHashStateImpl(aBuf, 0, 0);
 }
 
 static int csValidateManifestHeaderBounds(
@@ -650,20 +632,16 @@ int csWalRootRecordValid(
   const ChunkStore *cs,
   const u8 *aRoot,
   i64 iRootOff,
-  int bAllowOffsetless,
   int bValidateManifest
 ){
   const u8 *aManifest = aRoot + 1;
-  int hashState;
   if( aRoot[0]!=CS_WAL_TAG_ROOT ) return 0;
   if( CS_READ_U32(aManifest + CS_MANIFEST_MAGIC_OFF)!=CHUNK_STORE_MAGIC ){
     return 0;
   }
-  hashState = csManifestHashState(aManifest, iRootOff);
-  if( hashState==CS_MANIFEST_HASH_BAD && bAllowOffsetless ){
-    hashState = csManifestHashStateOffsetless(aManifest);
+  if( csManifestHashState(aManifest, iRootOff)!=CS_MANIFEST_HASH_OK ){
+    return 0;
   }
-  if( hashState!=CS_MANIFEST_HASH_OK ) return 0;
   if( bValidateManifest
    && csValidateWalRootManifest(cs, aManifest, iRootOff)!=SQLITE_OK ){
     return 0;
@@ -710,10 +688,8 @@ static int csReadManifest(ChunkStore *cs){
     return SQLITE_NOTADB;
   }
 
-  /* Every writer seals the header. Files sealed before seals were bound to
-  ** their offset verify offsetless; an all-zero seal is legacy. */
-  if( csManifestHashState(aBuf, 0)==CS_MANIFEST_HASH_BAD
-   && csManifestHashStateOffsetless(aBuf)!=CS_MANIFEST_HASH_OK ){
+  /* A header with no seal at all still opens. */
+  if( csManifestHashState(aBuf, 0)==CS_MANIFEST_HASH_BAD ){
     return SQLITE_CORRUPT;
   }
 
@@ -778,7 +754,7 @@ static int csReadOpenBoundary(ChunkStore *cs, i64 *pEnd, ProllyHash *pRefs){
       for(i=0; i+rootSize<=n && start+i<=last; i++){
         i64 offset = start+i;
         if( offset+rootSize<=last
-         || !csWalRootRecordValid(cs, aBuf+i, offset, 0, 1) ){
+         || !csWalRootRecordValid(cs, aBuf+i, offset, 1) ){
           continue;
         }
         *pEnd = offset+rootSize;
@@ -1270,7 +1246,7 @@ static int csLogicalEndIsOurs(ChunkStore *cs){
         !=SQLITE_OK ){
     return 0;
   }
-  return csWalRootRecordValid(cs, aRoot, iOff, 0, 1);
+  return csWalRootRecordValid(cs, aRoot, iOff, 1);
 }
 
 /* Give the zero tail back on close. A peer's append under the commit lock

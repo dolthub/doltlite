@@ -887,17 +887,16 @@ static int commitCatalogIsPristine(
   struct TableEntry *aTables = 0;
   const u8 *pEntries = 0;
   u8 *pData = 0;
-  int nData = 0, nTables = 0, iFormat = 0;
+  int nData = 0, nTables = 0;
   int rc;
 
   *pPristine = prollyHashIsEmpty(pCat);
   if( *pPristine || !cs ) return SQLITE_OK;
   rc = chunkStoreGetCatalog(cs, pCat, &pData, &nData);
   if( rc!=SQLITE_OK ) return rc;
-  if( catalogParseHeaderEx(pData, nData, &iFormat, &nTables, &pEntries)
+  if( catalogParseHeader(pData, nData, &nTables, &pEntries)
    && nTables==1
-   && (iFormat<CATALOG_FORMAT_V5
-       || memcmp(pData + CAT_HEADER_SIZE_V3, "\0\0\0\0\0\0\0\0", 8)==0) ){
+   && memcmp(pData + CAT_HEADER_SIZE_V3, "\0\0\0\0\0\0\0\0", 8)==0 ){
     rc = doltliteLoadCatalog(db, pCat, &aTables, &nTables, 0);
     if( rc==SQLITE_OK ){
       *pPristine = nTables==1 && aTables[0].iTable==1

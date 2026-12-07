@@ -855,17 +855,16 @@ int restoreFromCommitted(Btree *p){
                           &p->committedCatalogHash)==0 ){
       const u8 *q;
       int nTables = 0;
-      int iFormat = 0;
       int i;
-      if( catalogParseHeaderEx(p->pCatalogCache, p->nCatalogCache,
-                               &iFormat, &nTables, &q)
+      if( catalogParseHeader(p->pCatalogCache, p->nCatalogCache,
+                             &nTables, &q)
        && nTables==p->cat.n ){
         const u8 *pEnd = p->pCatalogCache + p->nCatalogCache;
         rc = SQLITE_OK;
         for(i=0; i<nTables; i++){
           CatalogRawEntry e;
           struct TableEntry *pTE;
-          if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
+          if( !catalogReadEntry(&q, pEnd, &e) ){
             rc = SQLITE_CORRUPT;
             break;
           }

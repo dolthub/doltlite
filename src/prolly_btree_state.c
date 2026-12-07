@@ -24,12 +24,10 @@ int btreeParseWorkingSetState(
   BtreeBranchState *pState
 ){
   int rc;
-  u8 version;
 
   memset(pState, 0, sizeof(*pState));
   rc = chunkStoreValidateWorkingSetBlob(data, nData);
   if( rc!=SQLITE_OK ) return rc;
-  version = data[0];
 
   memcpy(pState->catalog.data, data + WS_WORKING_CAT_OFF, PROLLY_HASH_SIZE);
   memcpy(pState->headCommit.data, data + WS_WORKING_COMMIT_OFF, PROLLY_HASH_SIZE);
@@ -38,36 +36,24 @@ int btreeParseWorkingSetState(
   memcpy(pState->mergeCommit.data, data + WS_MERGE_COMMIT_OFF, PROLLY_HASH_SIZE);
   memcpy(pState->conflictsCatalog.data, data + WS_CONFLICTS_OFF, PROLLY_HASH_SIZE);
 
-  if( (version == WS_FORMAT_VERSION_V3
-    || version == WS_FORMAT_VERSION_V4
-    || version == WS_FORMAT_VERSION_V5)
-   && nData >= WS_TOTAL_SIZE_V3 ){
-    pState->isRebasing = data[WS_REBASING_OFF];
-    memcpy(pState->preRebaseCatalog.data,
-           data + WS_PRE_REBASE_CAT_OFF, PROLLY_HASH_SIZE);
-    memcpy(pState->rebaseOnto.data,
-           data + WS_REBASE_ONTO_OFF, PROLLY_HASH_SIZE);
-    if( bAllocStrings ){
-      rc = wsExtractFixedStr(data + WS_REBASE_BRANCH_OFF,
-                             &pState->zRebaseOrigBranch);
-      if( rc!=SQLITE_OK ) return rc;
+  pState->isRebasing = data[WS_REBASING_OFF];
+  memcpy(pState->preRebaseCatalog.data,
+         data + WS_PRE_REBASE_CAT_OFF, PROLLY_HASH_SIZE);
+  memcpy(pState->rebaseOnto.data,
+         data + WS_REBASE_ONTO_OFF, PROLLY_HASH_SIZE);
+  if( bAllocStrings ){
+    rc = wsExtractFixedStr(data + WS_REBASE_BRANCH_OFF,
+                           &pState->zRebaseOrigBranch);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = wsExtractFixedStr(data + WS_REBASE_RETURN_BRANCH_OFF,
+                           &pState->zRebaseReturnBranch);
+    if( rc!=SQLITE_OK ){
+      btreeClearBranchState(pState);
+      return rc;
     }
   }
-  if( version == WS_FORMAT_VERSION_V4 && nData >= WS_TOTAL_SIZE_V4 ){
-    memcpy(pState->constraintViolations.data,
-           data + WS_CONSTRAINT_VIOLATIONS_OFF_V4, PROLLY_HASH_SIZE);
-  }else if( version == WS_FORMAT_VERSION_V5 && nData >= WS_TOTAL_SIZE ){
-    if( bAllocStrings ){
-      rc = wsExtractFixedStr(data + WS_REBASE_RETURN_BRANCH_OFF,
-                             &pState->zRebaseReturnBranch);
-      if( rc!=SQLITE_OK ){
-        btreeClearBranchState(pState);
-        return rc;
-      }
-    }
-    memcpy(pState->constraintViolations.data,
-           data + WS_CONSTRAINT_VIOLATIONS_OFF, PROLLY_HASH_SIZE);
-  }
+  memcpy(pState->constraintViolations.data,
+         data + WS_CONSTRAINT_VIOLATIONS_OFF, PROLLY_HASH_SIZE);
   return SQLITE_OK;
 }
 

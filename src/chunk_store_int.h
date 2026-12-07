@@ -90,11 +90,10 @@ int csWritePendingChunkData(ChunkStore *cs, sqlite3_file *pFile,
                             int *pbWrote);
 void csResetPendingWriteBuf(ChunkStore *cs);
 void csSerializeManifest(const ChunkStore *cs, u8 *aBuf);
-int csManifestHashStateOffsetless(const u8 *aBuf);
 int csValidateWalRootManifest(const ChunkStore *cs, const u8 *aBuf,
                               i64 iRootOffset);
 int csWalRootRecordValid(const ChunkStore *cs, const u8 *aRoot, i64 iRootOff,
-                         int bAllowOffsetless, int bValidateManifest);
+                         int bValidateManifest);
 void csWalFormatRootRecord(const ChunkStore *cs, u8 *aRoot, i64 iRootOff,
                            i64 iDurableTo, i64 iBatchStart, i64 iNextOff);
 int csVerifyWalTailPrefixEx(const ChunkStore *cs, const ProllyHash *pRefsHash,
