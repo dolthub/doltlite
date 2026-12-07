@@ -131,6 +131,7 @@ doltlite_remote_sync_sql.c:1750
 doltlite_creds_sql.c:600
 doltlite_vtab_util.c:1500
 doltlite_backup.c:900
+doltlite_vacuum_into.c:600
 "
 
 for entry in $GUARDED; do
@@ -165,6 +166,7 @@ doltlite_http_remote.c:1950
 doltlite_diff_stat.c:1750
 doltlite_rebase.c:1850
 doltlite_conflicts.c:1400
+doltlite_gc.c:1650
 doltlite_patch.c:1700
 doltlite_core.c:2000
 doltlite_status.c:2100

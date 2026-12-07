@@ -1689,8 +1689,11 @@ doltlite_framed.o:	$(TOP)/src/doltlite_framed.c $(DEPS_OBJ_COMMON)
 doltlite_vtab_util.o:	$(TOP)/src/doltlite_vtab_util.c $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_vtab_util.c
 
-doltlite_gc.o:	$(TOP)/src/doltlite_gc.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
+doltlite_gc.o:	$(TOP)/src/doltlite_gc.c $(TOP)/src/doltlite_gc_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_gc.c
+
+doltlite_vacuum_into.o:	$(TOP)/src/doltlite_vacuum_into.c $(TOP)/src/doltlite_gc_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_vacuum_into.c
 
 doltlite_chunk_walk.o:	$(TOP)/src/doltlite_chunk_walk.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_chunk_walk.c
