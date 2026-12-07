@@ -7,6 +7,8 @@
 
 #define CS_INIT_PENDING_ALLOC 16
 #define CS_INIT_WRITEBUF_SIZE 4096
+#define CS_FILE_WARM_WRITEBUF_SIZE (64*1024)
+#define CS_MEM_SEG_MAX (1024*1024)
 #define CS_PEND_HT_INIT_BITS 12
 #define CS_PEND_HT_MAX_LOAD  4
 #define CS_PEND_HT_MIN_COUNT 16
@@ -254,6 +256,89 @@ int csGrowRecent(ChunkStore *cs, int nAdd){
                          (i64)cs->staging.nRecent + nAdd);
 }
 
+static int csMemReserveSegSlot(ChunkStaging *st){
+  if( st->nMemSeg>=st->nMemSegAlloc ){
+    int nNew = st->nMemSegAlloc ? st->nMemSegAlloc*2 : 16;
+    ChunkMemSeg **aNew = sqlite3_realloc64(
+        st->aMemSeg, (sqlite3_uint64)nNew*sizeof(*aNew));
+    if( !aNew ) return SQLITE_NOMEM;
+    st->aMemSeg = aNew;
+    st->nMemSegAlloc = nNew;
+  }
+  return SQLITE_OK;
+}
+
+static i64 csMemNextSegSize(int nMemSeg, i64 nNeeded){
+  i64 nCap;
+  if( nMemSeg<=0 ){
+    nCap = CS_INIT_WRITEBUF_SIZE;
+  }else if( nMemSeg==1 ){
+    nCap = 16*1024;
+  }else if( nMemSeg==2 ){
+    nCap = 64*1024;
+  }else if( nMemSeg==3 ){
+    nCap = 256*1024;
+  }else if( nMemSeg==4 ){
+    nCap = 512*1024;
+  }else{
+    nCap = CS_MEM_SEG_MAX;
+  }
+  if( nNeeded > nCap ) nCap = nNeeded;
+  if( nCap > SQLITE_MAX_ALLOCATION_SIZE ) nCap = SQLITE_MAX_ALLOCATION_SIZE;
+  return nCap;
+}
+
+/* Seal the active in-memory write buffer into aMemSeg and allocate a fresh
+** fixed-size segment for incoming chunks, avoiding realloc/vm_copy thrashing. */
+static int csGrowMemWriteBuf(ChunkStore *cs, i64 nNeeded){
+  ChunkStaging *st = &cs->staging;
+  i64 nCap;
+  u8 *pNew;
+
+  if( nNeeded<0 || nNeeded > SQLITE_MAX_ALLOCATION_SIZE ){
+    return SQLITE_TOOBIG;
+  }
+  if( st->iMemBase > LARGEST_INT64 - st->nWriteBuf
+   || st->iMemBase + st->nWriteBuf > LARGEST_INT64 - nNeeded ){
+    return SQLITE_TOOBIG;
+  }
+  if( st->nWriteBuf <= st->nWriteBufAlloc - nNeeded ){
+    return SQLITE_OK;
+  }
+  if( st->nWriteBuf==0 ){
+    nCap = csMemNextSegSize(st->nMemSeg, nNeeded);
+    pNew = (u8 *)sqlite3_malloc64((sqlite3_uint64)nCap);
+    if( !pNew ) return SQLITE_NOMEM;
+    sqlite3_free(st->pWriteBuf);
+    st->pWriteBuf = pNew;
+    st->nWriteBufAlloc = nCap;
+    return SQLITE_OK;
+  }
+  {
+    ChunkMemSeg *pSeg;
+    if( csMemReserveSegSlot(st)!=SQLITE_OK ) return SQLITE_NOMEM;
+    nCap = csMemNextSegSize(st->nMemSeg + 1, nNeeded);
+    pSeg = (ChunkMemSeg *)sqlite3_malloc(sizeof(*pSeg));
+    if( !pSeg ) return SQLITE_NOMEM;
+    pNew = (u8 *)sqlite3_malloc64((sqlite3_uint64)nCap);
+    if( !pNew ){
+      sqlite3_free(pSeg);
+      return SQLITE_NOMEM;
+    }
+    pSeg->a = st->pWriteBuf;
+    pSeg->iBase = st->iMemBase;
+    pSeg->n = st->nWriteBuf;
+    pSeg->nRef = 1;
+    st->aMemSeg[st->nMemSeg++] = pSeg;
+    st->iMemBase += st->nWriteBuf;
+    st->pWriteBuf = pNew;
+    st->nWriteBuf = 0;
+    st->nWriteBufAlloc = nCap;
+    st->nCommittedWriteBuf = 0;
+    return SQLITE_OK;
+  }
+}
+
 int csGrowWriteBuf(ChunkStore *cs, i64 nNeeded){
   i64 nRequired;
   assert( cs!=0 );
@@ -261,16 +346,31 @@ int csGrowWriteBuf(ChunkStore *cs, i64 nNeeded){
        && cs->staging.nWriteBuf<=cs->staging.nWriteBufAlloc );
   assert( cs->staging.nCommittedWriteBuf>=0
        && cs->staging.nCommittedWriteBuf<=cs->staging.nWriteBuf );
+  if( cs->isMemory ){
+    return csGrowMemWriteBuf(cs, nNeeded);
+  }
   if( nNeeded<0 || nNeeded > SQLITE_MAX_ALLOCATION_SIZE - cs->staging.nWriteBuf ){
     return SQLITE_TOOBIG;
   }
   nRequired = cs->staging.nWriteBuf + nNeeded;
   if( nRequired > cs->staging.nWriteBufAlloc ){
-    i64 nNew = cs->staging.nWriteBufAlloc ? cs->staging.nWriteBufAlloc : CS_INIT_WRITEBUF_SIZE;
+    i64 nNew = cs->staging.nWriteBufAlloc;
     u8 *pNew;
+    if( nNew==0 ){
+      int nIdx = chunkIndexCount(&cs->index);
+      if( nIdx>=256 ){
+        nNew = 256*1024;
+      }else if( nIdx>=64 ){
+        nNew = CS_FILE_WARM_WRITEBUF_SIZE;
+      }else{
+        nNew = CS_INIT_WRITEBUF_SIZE;
+      }
+    }
 
     while( nNew < nRequired ){
-      if( nNew < 64*1024*1024 ){
+      if( nNew < 4*1024*1024 ){
+        nNew *= 4;
+      }else if( nNew < 64*1024*1024 ){
         nNew *= 2;
       }else{
         nNew += nNew / 2;
@@ -309,25 +409,31 @@ void csMemSegFreeAll(ChunkStore *cs){
 int csMemSeal(ChunkStore *cs){
   ChunkStaging *st = &cs->staging;
   ChunkMemSeg *pSeg;
-  u8 *a;
   assert( cs->isMemory );
   if( st->nWriteBuf==0 ) return SQLITE_OK;
-  if( st->nMemSeg>=st->nMemSegAlloc ){
-    int nNew = st->nMemSegAlloc ? st->nMemSegAlloc*2 : 16;
-    ChunkMemSeg **aNew = sqlite3_realloc64(st->aMemSeg,
-                                           (sqlite3_uint64)nNew*sizeof(*aNew));
-    if( !aNew ) return SQLITE_NOMEM;
-    st->aMemSeg = aNew;
-    st->nMemSegAlloc = nNew;
-  }
-  pSeg = sqlite3_malloc(sizeof(*pSeg));
+  if( csMemReserveSegSlot(st)!=SQLITE_OK ) return SQLITE_NOMEM;
+  pSeg = (ChunkMemSeg *)sqlite3_malloc(sizeof(*pSeg));
   if( !pSeg ) return SQLITE_NOMEM;
-  a = st->pWriteBuf;
-  if( st->nWriteBufAlloc - st->nWriteBuf > st->nWriteBuf/8 ){
-    u8 *aFit = sqlite3_realloc64(a, (sqlite3_uint64)st->nWriteBuf);
-    if( aFit ) a = aFit;
+  /* When a moderately sized segment is mostly unused, copy the committed
+  ** prefix into a tight segment and keep pWriteBuf warm for the next commit. */
+  if( st->nWriteBufAlloc <= CS_MEM_SEG_MAX
+   && st->nWriteBufAlloc - st->nWriteBuf > CS_INIT_WRITEBUF_SIZE
+   && st->nWriteBuf * 2 < st->nWriteBufAlloc ){
+    u8 *aFit = (u8 *)sqlite3_malloc64((sqlite3_uint64)st->nWriteBuf);
+    if( aFit ){
+      memcpy(aFit, st->pWriteBuf, (size_t)st->nWriteBuf);
+      pSeg->a = aFit;
+      pSeg->iBase = st->iMemBase;
+      pSeg->n = st->nWriteBuf;
+      pSeg->nRef = 1;
+      st->aMemSeg[st->nMemSeg++] = pSeg;
+      st->iMemBase += st->nWriteBuf;
+      st->nWriteBuf = 0;
+      st->nCommittedWriteBuf = 0;
+      return SQLITE_OK;
+    }
   }
-  pSeg->a = a;
+  pSeg->a = st->pWriteBuf;
   pSeg->iBase = st->iMemBase;
   pSeg->n = st->nWriteBuf;
   pSeg->nRef = 1;

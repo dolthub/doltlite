@@ -5,6 +5,7 @@
 #include "chunk_store_int.h"
 #include "chunk_index.h"
 #include "chunk_refs.h"
+#include "prolly_node.h"
 #include "doltlite_internal.h"
 #include "../ext/blake3/blake3.h"
 #include "lib/c_test_sql.h"
@@ -2252,6 +2253,256 @@ static void testIncrementalTailRefreshDetectsLargeZeroHole(void){
   dlTestRemoveDb(zPath);
 }
 
+static void testChunkIndexBloomNoFalseNegativesAndOom(void){
+  ChunkStore cs;
+  ProllyHash aPresent[1050];
+  ProllyHash hAbsent;
+  int nPresent = 0;
+  int i, has, rc;
+  sqlite3_int64 memBefore;
+
+  memBefore = sqlite3_memory_used();
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, ":memory:", SQLITE_OPEN_CREATE);
+  check("bloom_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  /* 1. Initial commit >= CS_INDEX_BLOOM_MIN triggers Bloom build on lookup. */
+  for(i=0; i<128; i++){
+    rc = putI(&cs, i, &aPresent[nPresent++]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("bloom_put_128", rc==SQLITE_OK && chunkStoreCommit(&cs)==SQLITE_OK);
+  has = 0;
+  rc = chunkStoreHas(&cs, &aPresent[0], &has);
+  check("bloom_built", rc==SQLITE_OK && has==1 && cs.index.aBloom!=0);
+
+  /* 2. Small incremental merge (<= 32 pending) updates Bloom in-place. */
+  for(i=128; i<138; i++){
+    rc = putI(&cs, i, &aPresent[nPresent++]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("bloom_inc_commit", rc==SQLITE_OK && chunkStoreCommit(&cs)==SQLITE_OK);
+  check("bloom_kept_after_inc",
+        cs.index.aBloom!=0 && cs.index.pBloomFor==cs.index.aIndex
+        && cs.index.nBloomFor==cs.index.nIndex);
+
+  /* 3. Large merge grows beyond load threshold -> invalidates and rebuilds. */
+  for(i=138; i<438; i++){
+    rc = putI(&cs, i, &aPresent[nPresent++]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("bloom_grow_commit", rc==SQLITE_OK && chunkStoreCommit(&cs)==SQLITE_OK);
+
+  for(i=0; i<nPresent; i++){
+    has = 0;
+    rc = chunkStoreHas(&cs, &aPresent[i], &has);
+    if( rc!=SQLITE_OK || has!=1 ) break;
+  }
+  check("bloom_all_438_present", i==nPresent);
+
+  for(i=0; i<128; i++){
+    u8 a[4];
+    a[0] = (u8)(i+50000); a[1] = (u8)((i+50000)>>8);
+    a[2] = (u8)((i+50000)>>16); a[3] = (u8)((i+50000)>>24);
+    prollyHashCompute(a, 4, &hAbsent);
+    has = 1;
+    rc = chunkStoreHas(&cs, &hAbsent, &has);
+    if( rc!=SQLITE_OK || has!=0 ) break;
+  }
+  check("bloom_absent_not_found", i==128);
+
+  /* 4. OOM during Bloom rebuild falls back cleanly with zero false negatives. */
+  for(i=438; i<1038; i++){
+    rc = putI(&cs, i, &aPresent[nPresent++]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("bloom_pre_oom_commit", rc==SQLITE_OK && chunkStoreCommit(&cs)==SQLITE_OK);
+  gFailMallocCountdown = 1;
+  has = 0;
+  rc = chunkStoreHas(&cs, &aPresent[1037], &has);
+  gFailMallocCountdown = 0;
+  check("bloom_oom_fallback_hit", rc==SQLITE_OK && has==1 && cs.index.aBloom==0);
+
+  for(i=0; i<nPresent; i++){
+    has = 0;
+    rc = chunkStoreHas(&cs, &aPresent[i], &has);
+    if( rc!=SQLITE_OK || has!=1 ) break;
+  }
+  check("bloom_oom_all_1038_present", i==nPresent);
+
+  /* 5. Next commit recovers Bloom allocation cleanly. */
+  rc = putI(&cs, 1038, &aPresent[nPresent++]);
+  check("bloom_recover_commit", rc==SQLITE_OK && chunkStoreCommit(&cs)==SQLITE_OK);
+  has = 0;
+  rc = chunkStoreHas(&cs, &aPresent[1038], &has);
+  check("bloom_recovered", rc==SQLITE_OK && has==1 && cs.index.aBloom!=0);
+
+  /* 6. Clearing index frees Bloom. */
+  chunkIndexReplaceEntries(&cs.index, 0, 0);
+  check("bloom_freed_on_clear", cs.index.aBloom==0);
+
+  chunkStoreClose(&cs);
+  check("bloom_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+static void testMemSegFixedSegmentSealRollbackAndOom(void){
+  ChunkStore cs;
+  ProllyHash aCommitted[210];
+  ProllyHash hRolledBack;
+  u8 buf[4096];
+  u8 *pGot = 0;
+  int nGot = 0;
+  int i, j, has, rc;
+  sqlite3_int64 memBefore;
+
+  memBefore = sqlite3_memory_used();
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, ":memory:", SQLITE_OPEN_CREATE);
+  check("mseg_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  /* Stage 200 x 4 KB chunks in one txn -> seals multiple segments mid-txn. */
+  for(i=0; i<200; i++){
+    memset(buf, (u8)(i & 0xff), sizeof(buf));
+    buf[0] = (u8)(i & 0xff);
+    buf[1] = (u8)((i >> 8) & 0xff);
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aCommitted[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("mseg_stage_200", rc==SQLITE_OK && cs.staging.nMemSeg>=4);
+
+  /* Pending chunks in earlier sealed segments must be readable before commit. */
+  rc = chunkStoreGet(&cs, &aCommitted[0], &pGot, &nGot);
+  check("mseg_pending_early_get",
+        rc==SQLITE_OK && nGot==4096 && pGot[0]==0 && pGot[4095]==0);
+  sqlite3_free(pGot);
+  pGot = 0;
+  rc = chunkStoreGet(&cs, &aCommitted[199], &pGot, &nGot);
+  check("mseg_pending_late_get",
+        rc==SQLITE_OK && nGot==4096 && pGot[0]==199 && pGot[4095]==199);
+  sqlite3_free(pGot);
+  pGot = 0;
+
+  rc = chunkStoreCommit(&cs);
+  check("mseg_commit_200", rc==SQLITE_OK);
+
+  /* Borrow committed chunks and verify CHUNK_STORE_BORROW_PAD trailing zeros. */
+  for(i=0; i<200; i+=99){
+    const u8 *pBorrow = 0;
+    void *pSeg = 0;
+    int nBorrow = 0;
+    int padOk = 1;
+    rc = chunkStoreBorrow(&cs, &aCommitted[i], &pBorrow, &nBorrow, &pSeg);
+    if( rc==SQLITE_OK ){
+      for(j=0; j<CHUNK_STORE_BORROW_PAD; j++){
+        if( pBorrow[nBorrow + j]!=0 ) padOk = 0;
+      }
+      chunkStoreBorrowRelease(pSeg);
+    }
+    check(i==0 ? "mseg_borrow_0" : "mseg_borrow_mid",
+          rc==SQLITE_OK && nBorrow==4096 && padOk);
+  }
+
+  /* Follow-up tiny commits exercise warm buffer retention in csMemSeal. */
+  for(i=0; i<5; i++){
+    u8 smallBuf[256];
+    memset(smallBuf, (u8)(0xa0 + i), sizeof(smallBuf));
+    rc = chunkStorePut(&cs, smallBuf, (int)sizeof(smallBuf), &aCommitted[200+i]);
+    if( rc==SQLITE_OK ) rc = chunkStoreCommit(&cs);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("mseg_small_followups", rc==SQLITE_OK);
+
+  /* Stage across segments then rollback; committed survive, rolled-back gone. */
+  for(i=0; i<160; i++){
+    memset(buf, (u8)((i + 50) & 0xff), sizeof(buf));
+    buf[0] = (u8)(i & 0xff);
+    buf[1] = 0x77;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), i==0 ? &hRolledBack : 0);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("mseg_stage_for_rb", rc==SQLITE_OK);
+  chunkStoreRollback(&cs);
+  has = 1;
+  rc = chunkStoreHas(&cs, &hRolledBack, &has);
+  check("mseg_rb_absent", rc==SQLITE_OK && has==0);
+  has = 0;
+  rc = chunkStoreHas(&cs, &aCommitted[204], &has);
+  check("mseg_committed_survives_rb", rc==SQLITE_OK && has==1);
+
+  /* OOM allocating a new segment leaves store intact and leak-free. */
+  {
+    int nBig = 1024*1024 + 64;
+    u8 *pBig = (u8*)malloc((size_t)nBig);
+    check("mseg_oom_alloc_big", pBig!=0);
+    if( pBig ){
+      memset(pBig, 0x5a, (size_t)nBig);
+      gFailMallocCountdown = 1;
+      rc = chunkStorePut(&cs, pBig, nBig, 0);
+      gFailMallocCountdown = 0;
+      check("mseg_oom_put", rc==SQLITE_NOMEM);
+      free(pBig);
+    }
+  }
+  rc = chunkStoreGet(&cs, &aCommitted[0], &pGot, &nGot);
+  check("mseg_intact_after_oom", rc==SQLITE_OK && nGot==4096 && pGot[0]==0);
+  sqlite3_free(pGot);
+
+  chunkStoreClose(&cs);
+  check("mseg_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+static void testNodeBuilderSlopAndFastPath(void){
+  ProllyNodeBuilder b;
+  ProllyNode node;
+  u8 *pOut = 0;
+  int nOut = 0;
+  int i, j, rc, slopOk;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+
+  /* Empty leaf slop check. */
+  prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+  rc = prollyNodeBuilderFinish(&b, &pOut, &nOut);
+  slopOk = 1;
+  if( rc==SQLITE_OK ){
+    for(j=0; j<PROLLY_NODE_BUFFER_SLOP; j++){
+      if( pOut[nOut + j]!=0 ) slopOk = 0;
+    }
+  }
+  check("nb_empty_slop", rc==SQLITE_OK && nOut==8 && slopOk
+        && sqlite3_msize(pOut)>=nOut + PROLLY_NODE_BUFFER_SLOP);
+  sqlite3_free(pOut);
+  pOut = 0;
+
+  /* 120-item leaf exercising prollyNodeBuilderAdd fast-path + slop check. */
+  prollyNodeBuilderReset(&b);
+  for(i=0; i<120; i++){
+    u8 k[8], v[32];
+    prollyEncodeIntKey(i + 1, k);
+    memset(v, (u8)i, sizeof(v));
+    rc = prollyNodeBuilderAdd(&b, k, 8, v, 32);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("nb_add_120", rc==SQLITE_OK);
+  rc = prollyNodeBuilderFinish(&b, &pOut, &nOut);
+  slopOk = 1;
+  if( rc==SQLITE_OK ){
+    for(j=0; j<PROLLY_NODE_BUFFER_SLOP; j++){
+      if( pOut[nOut + j]!=0 ) slopOk = 0;
+    }
+    rc = prollyNodeParse(&node, pOut, nOut);
+  }
+  check("nb_leaf_slop_and_parse",
+        rc==SQLITE_OK && slopOk && node.nItems==120
+        && sqlite3_msize(pOut)>=nOut + PROLLY_NODE_BUFFER_SLOP
+        && prollyNodeIntKey(&node, 0)==1
+        && prollyNodeIntKey(&node, 119)==120);
+  sqlite3_free(pOut);
+  prollyNodeBuilderFree(&b);
+  check("nb_no_leak", sqlite3_memory_used()==memBefore);
+}
+
 int main(void){
   int rc;
 
@@ -2300,6 +2551,9 @@ int main(void){
 #endif
   testLegacyManifestIntMaxAndIndexOffsetBounds();
   testIncrementalTailRefreshDetectsLargeZeroHole();
+  testChunkIndexBloomNoFalseNegativesAndOom();
+  testMemSegFixedSegmentSealRollbackAndOom();
+  testNodeBuilderSlopAndFastPath();
 
   sqlite3_shutdown();
   return dlTestSummary();
