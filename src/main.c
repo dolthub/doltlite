@@ -3740,7 +3740,9 @@ static int openDatabase(
     }
 #ifdef DOLTLITE_PROLLY
     if( rc!=SQLITE_IOERR_CHUNK_SOURCE
-     && !(rc==SQLITE_CANTOPEN && db->errCode==SQLITE_CANTOPEN) )
+     && !(rc==SQLITE_CANTOPEN && db->errCode==SQLITE_CANTOPEN)
+     && !(rc==SQLITE_CORRUPT && db->errCode==SQLITE_CORRUPT
+          && db->pErr && sqlite3_value_type(db->pErr)==SQLITE_TEXT) )
 #endif
     sqlite3Error(db, rc);
     goto opendb_out;

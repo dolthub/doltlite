@@ -108,13 +108,16 @@ static int csSourceSetHashError(
   DoltliteChunkSourceState *p,
   int rc,
   const char *zPrefix,
-  const ProllyHash *pHash
+  const ProllyHash *pHash,
+  const char *zSuffix
 ){
   char zHash[PROLLY_HASH_SIZE*2 + 1];
   csSourceClearError(p);
   p->errRc = rc;
   doltliteHashToHex(pHash, zHash);
-  p->zErr = sqlite3_mprintf("%s %s", zPrefix, zHash);
+  p->zErr = zSuffix
+      ? sqlite3_mprintf("%s %s %s", zPrefix, zHash, zSuffix)
+      : sqlite3_mprintf("%s %s", zPrefix, zHash);
   return p->zErr ? SQLITE_OK : SQLITE_NOMEM;
 }
 
@@ -128,7 +131,7 @@ static int csSourceSetModeError(
   ** on it reports the missing chunk as corruption. */
   csSourceSetHashError(cs->pChunkSource, SQLITE_CORRUPT,
       "chunk is missing (a lazy clone needs lazy_origin=1):",
-      pHash);
+      pHash, 0);
   return SQLITE_NOTFOUND;
 }
 
@@ -632,19 +635,22 @@ int chunkStoreSourceGet(
   if( sourceRc==DOLTLITE_SOURCE_NOTFOUND ){
     sqlite3_free(pData);
     csSourceSetHashError(
-        p, SQLITE_NOTFOUND, "chunk source did not contain", &hash);
+        p, SQLITE_NOTFOUND, "chunk source did not contain", &hash,
+        "(if this is a --lazy clone, the origin may have rewritten history "
+        "and run dolt_gc(); re-clone or fetch from an origin that retains "
+        "the commit)");
     return SQLITE_NOTFOUND;
   }
   if( sourceRc!=DOLTLITE_SOURCE_OK || !pData || nData<0 ){
     sqlite3_free(pData);
     csSourceSetHashError(
-        p, SQLITE_IOERR_CHUNK_SOURCE, "chunk source I/O error for", &hash);
+        p, SQLITE_IOERR_CHUNK_SOURCE, "chunk source I/O error for", &hash, 0);
     return SQLITE_IOERR_CHUNK_SOURCE;
   }
   rc = chunkStoreVerifyChunk(&hash, &pData, &nData, 0);
   if( rc!=SQLITE_OK ){
     csSourceSetHashError(
-        p, rc, "chunk source returned corrupt bytes for", &hash);
+        p, rc, "chunk source returned corrupt bytes for", &hash, 0);
     return rc;
   }
   apData[0] = pData;
@@ -721,7 +727,7 @@ int chunkStoreSourcePrefetchMany(
     }
     csSourceSetHashError(p, SQLITE_IOERR_CHUNK_SOURCE,
                          "chunk source batch I/O error for",
-                         &aMissing[iErr]);
+                         &aMissing[iErr], 0);
     rc = SQLITE_IOERR_CHUNK_SOURCE;
     goto prefetch_done;
   }
@@ -730,14 +736,14 @@ int chunkStoreSourcePrefetchMany(
     if( !apData[i] ) continue;
     if( anData[i]<0 ){
       csSourceSetHashError(p, SQLITE_IOERR_CHUNK_SOURCE,
-                           "chunk source I/O error for", &aMissing[i]);
+                           "chunk source I/O error for", &aMissing[i], 0);
       rc = SQLITE_IOERR_CHUNK_SOURCE;
       goto prefetch_done;
     }
     rc = chunkStoreVerifyChunk(&aMissing[i], &apData[i], &anData[i], 0);
     if( rc!=SQLITE_OK ){
       csSourceSetHashError(p, rc, "chunk source returned corrupt bytes for",
-                           &aMissing[i]);
+                           &aMissing[i], 0);
       goto prefetch_done;
     }
   }
@@ -1076,7 +1082,7 @@ static int csSourceSetDisabledError(ChunkStore *cs, const ProllyHash *pHash){
   if( rc!=SQLITE_OK ) return rc;
   rc = csSourceSetHashError(
       cs->pChunkSource, SQLITE_IOERR_CHUNK_SOURCE,
-      "DoltLite chunk source support is disabled for", pHash);
+      "DoltLite chunk source support is disabled for", pHash, 0);
   return rc==SQLITE_OK ? SQLITE_IOERR_CHUNK_SOURCE : rc;
 }
 

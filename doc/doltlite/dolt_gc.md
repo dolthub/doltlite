@@ -43,6 +43,13 @@ result is `0 chunks removed, 0 chunks kept (in-memory)`.
 An open reader in another process finishes safely while GC runs; readers
 never see a half-rewritten file.
 
+`dolt_gc()` only marks chunks reachable from this database's own refs and is
+unaware of external `--lazy` clones. If an origin rewrites or drops history
+(for example with `dolt_reset('--hard', ...)` or `dolt_push(..., '--force', ...)`)
+and then runs `dolt_gc()`, uncached chunks still referenced by existing lazy
+clones are reclaimed and become unreadable there. See
+[Lazy Clones and Origin Garbage Collection](remotes.md#lazy-clones-and-origin-garbage-collection).
+
 ## See also
 
 [concurrency.md](concurrency.md), [storage-format.md](storage-format.md),
