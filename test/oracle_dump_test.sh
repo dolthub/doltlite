@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
-DOLTLITE="${1:-./doltlite}"
-SQLITE3="${2:-./sqlite3-stock}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-bash "$SCRIPT_DIR/assert_stock_reference.sh" "$SQLITE3" "$DOLTLITE"
-TMP=$(mktemp -d)
+source "$(dirname "${BASH_SOURCE[0]}")/lib/stock_oracle_common.sh"
+SQLITE3="${2:-${SQLITE3:-./sqlite3-stock}}"
+stock_oracle_setup "$@" || exit 1
+TMP="$TMPROOT"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) TMP=$(cygpath -m "$TMP") ;; esac
-trap 'rm -rf "$TMP"' EXIT
-pass=0
-fail=0
 compare() {
   local name="$1" actual="$2" expected="$3"
   if [[ "$actual" == "$expected" ]]; then
     pass=$((pass+1))
+    if [ -n "$expected" ]; then nonempty=$((nonempty+1)); fi
   else
     fail=$((fail+1))
+    FAILED_NAMES="$FAILED_NAMES $name"
     echo "FAIL: $name"
     printf 'expected: %s\nactual: %s\n' "$expected" "$actual"
   fi
@@ -292,6 +290,4 @@ for format in sql sqlite; do
       SELECT x FROM bv; SELECT x FROM writable; PRAGMA integrity_check;")" $'3\n3\nok'
 done
 
-echo "Results: $pass passed, $fail failed"
-echo __SUITE_COMPLETE__
-[[ "$fail" == 0 ]]
+stock_oracle_finish
