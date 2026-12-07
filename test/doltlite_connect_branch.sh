@@ -21,7 +21,7 @@ SQL
 echo "=== Doltlite dolt_connect_branch Tests ==="
 echo ""
 
-DB=/tmp/test_connect_branch_$$.db
+DB="$DLTEST_TMPDIR/test_connect_branch.db"
 setup_db "$DB"
 
 run_test "basic_switch_active_and_data" \
@@ -156,7 +156,5 @@ dltest_assert_match "connect_attached_branch_leaves_main_and_recovers_after_deta
   "$res" "branch 'feat' is attached in this connection"
 dltest_assert_equal "connect_attached_branch_leaves_main_and_recovers_after_detach_out" \
   "$(printf '%s\n' "$res" | grep -v "branch 'feat' is attached in this connection")" $'main\nmain\n0\nfeat'
-
-rm -f "$DB"
 
 dltest_finish

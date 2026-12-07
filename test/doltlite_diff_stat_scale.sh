@@ -6,7 +6,7 @@ DOLTLITE="${1:-./doltlite}"
 PASS=0; FAIL=0; ERRORS=""
 
 
-DB=/tmp/test_diff_stat_scale_$$.db
+DB="$DLTEST_TMPDIR/test_diff_stat_scale.db"
 rm -f "$DB" "${DB}-wal"
 
 printf '%s\n' "
@@ -42,7 +42,5 @@ run_test "scale_incremental_rows_added" \
   "SELECT rows_added FROM dolt_diff_stat('HEAD^','HEAD','t');" "500" "$DB"
 run_test "scale_incremental_rows_unmodified" \
   "SELECT rows_unmodified FROM dolt_diff_stat('HEAD^','HEAD','t');" "2000" "$DB"
-
-rm -f "$DB" "${DB}-wal"
 
 dltest_finish

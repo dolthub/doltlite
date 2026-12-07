@@ -3,7 +3,7 @@
 
 echo "=== Doltlite dolt_docs Tests ==="
 
-DB=/tmp/test_docs_$$.db
+DB="$DLTEST_TMPDIR/test_docs.db"
 rm -f "$DB"
 
 run_test "fresh_select_shows_default_agent" \
@@ -80,7 +80,7 @@ run_test "drop_falls_back_to_module" \
   "AGENT.md" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs2_$$.db
+DB="$DLTEST_TMPDIR/test_docs2.db"
 rm -f "$DB"
 
 run_test "zero_row_write_stays_lazy" \
@@ -93,7 +93,7 @@ run_test "zero_row_write_stays_lazy" \
 AGENT.md" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs3_$$.db
+DB="$DLTEST_TMPDIR/test_docs3.db"
 rm -f "$DB"
 
 run_test "rollback_undoes_materialization" \
@@ -114,7 +114,7 @@ run_test "txn_commit_keeps_docs" \
 a" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs_fail_begin_$$.db
+DB="$DLTEST_TMPDIR/test_docs_fail_begin.db"
 rm -f "$DB"
 
 run_test "failed_insert_inside_begin_leaves_virtual" \
@@ -147,7 +147,7 @@ run_test "mid_statement_failure_left_no_rows" \
   "0" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs4_$$.db
+DB="$DLTEST_TMPDIR/test_docs4.db"
 rm -f "$DB"
 
 run_test_error_match "drop_without_table_rejected" \
@@ -192,7 +192,7 @@ base|main edit|b2 edit
 main edit" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs5_$$.db
+DB="$DLTEST_TMPDIR/test_docs5.db"
 rm -f "$DB"
 
 run_test_error_match "agent_insert_over_seed_first_write_rejected" \
@@ -213,7 +213,7 @@ run_test_error_match "agent_second_insert_rejected" \
   "UNIQUE constraint failed" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs6_$$.db
+DB="$DLTEST_TMPDIR/test_docs6.db"
 rm -f "$DB"
 
 run_test "agent_update_pre_materialization_sticks" \
@@ -222,7 +222,7 @@ run_test "agent_update_pre_materialization_sticks" \
   "AGENT.md|edited" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs7_$$.db
+DB="$DLTEST_TMPDIR/test_docs7.db"
 rm -f "$DB"
 
 run_test "agent_delete_sticks" \
@@ -235,7 +235,7 @@ run_test "agent_delete_sticks_after_reopen" \
   "0" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs8_$$.db
+DB="$DLTEST_TMPDIR/test_docs8.db"
 rm -f "$DB"
 
 run_test "agent_default_visible_after_commit" \
@@ -247,7 +247,7 @@ run_test "agent_default_visible_after_commit" \
 
 rm -f "$DB"
 
-DB=/tmp/test_docs9_$$.db
+DB="$DLTEST_TMPDIR/test_docs9.db"
 rm -f "$DB"
 
 echo "INSERT INTO dolt_docs VALUES('README.md','hi'); SELECT dolt_commit('-A','-m','docs');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -278,7 +278,7 @@ run_test "agent_table_checkout_restores_historical_row" \
 1" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_docs_upsert_$$.db
+DB="$DLTEST_TMPDIR/test_docs_upsert.db"
 rm -f "$DB"
 
 run_test_error_match "upsert_before_materialize_rejected" \
@@ -304,7 +304,5 @@ run_test "upsert_after_materialize" \
     WHERE doc_name IN ('README.md','NOTES.md') ORDER BY doc_name;" \
   "NOTES.md|n
 README.md|b" "$DB"
-
-rm -f "$DB"
 
 dltest_finish

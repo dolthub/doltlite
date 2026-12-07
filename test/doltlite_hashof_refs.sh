@@ -78,7 +78,7 @@ run_test_error_match "hashof_staged_still_errors" \
   "invalid ref spec" \
   "$DB"
 
-DBI=/tmp/test_hashof_index_$$.db; rm -f "$DBI"
+DBI="$DLTEST_TMPDIR/test_hashof_index.db"; rm -f "$DBI"
 $DOLTLITE "$DBI" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER, grp INTEGER NOT NULL, name TEXT NOT NULL);
 CREATE INDEX child_grp ON child(grp);
@@ -123,7 +123,7 @@ run_test "uncommitted_index_write_moves_table_hash" \
   "SELECT dolt_hashof_table('child') <> dolt_hashof_table('child','HEAD');" \
   "1" "$DBI"
 
-DBJ=/tmp/test_hashof_index2_$$.db; rm -f "$DBJ"
+DBJ="$DLTEST_TMPDIR/test_hashof_index2.db"; rm -f "$DBJ"
 $DOLTLITE "$DBJ" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');

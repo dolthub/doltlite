@@ -4,7 +4,7 @@
 echo "=== Doltlite Demo Test (Dolt Getting Started) ==="
 echo ""
 
-DB=/tmp/test_demo_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_demo.db"; rm -f "$DB"
 
 echo "CREATE TABLE employees(id INTEGER PRIMARY KEY, last_name TEXT, first_name TEXT);
 CREATE TABLE teams(id INTEGER PRIMARY KEY, team_name TEXT);
@@ -112,7 +112,5 @@ run_test "persist_emp" "SELECT count(*) FROM employees;" "5" "$DB"
 run_test "persist_log" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 run_test "persist_branch" "SELECT active_branch();" "main" "$DB"
 run_test "persist_tags" "SELECT count(*) FROM dolt_tags;" "1" "$DB"
-
-rm -f "$DB"
 
 dltest_finish

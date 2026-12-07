@@ -4,7 +4,7 @@
 echo "=== Doltlite diff revision range tests ==="
 echo ""
 
-DB=/tmp/test_dt_range_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dt_range.db"; rm -f "$DB"
 
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(0,'base');
@@ -101,7 +101,7 @@ run_test_error_match "log_three_dot_missing_right_rejected" \
   "SELECT count(*) FROM dolt_log('feature...');" \
   "invalid dolt_log revision" "$DB"
 
-HDB=/tmp/test_dt_history_$$.db; rm -f "$HDB"
+HDB="$DLTEST_TMPDIR/test_dt_history.db"; rm -f "$HDB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -140,5 +140,4 @@ run_test "endpoint_to_working" \
   "SELECT to_v || ':' || diff_type FROM dolt_diff_t('$C5','WORKING');" \
   "a4:modified" "$HDB"
 
-rm -f "$DB" "$HDB"
 dltest_finish

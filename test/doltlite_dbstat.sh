@@ -4,7 +4,7 @@
 echo "=== dbstat on DoltLite-format databases ==="
 echo ""
 
-DB=/tmp/test_dbstat_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_dbstat.db"; rm -f "$DB"
 echo "CREATE TABLE big(i INTEGER PRIMARY KEY, v TEXT);
 WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<200)
 INSERT INTO big SELECT x, printf('v%d',x) FROM c;
@@ -34,7 +34,7 @@ run_test_match "page_count_still_nonzero" \
   "^[1-9]" \
   "$DB"
 
-STOCK=/tmp/test_dbstat_stock_$$.db; rm -f "$STOCK"
+STOCK="$DLTEST_TMPDIR/test_dbstat_stock.db"; rm -f "$STOCK"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a'),(2,'b');" \
   | $DOLTLITE "file:$STOCK?doltlite_engine=sqlite" > /dev/null 2>&1
@@ -57,5 +57,4 @@ run_test_error_match "dbstat_memory_rejected" \
   "doltlite: dbstat is not supported" \
   ":memory:"
 
-rm -f "$DB" "$STOCK"
 dltest_finish

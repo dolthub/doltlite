@@ -5,7 +5,7 @@ DLTEST_TIMEOUT=60
 echo "=== Index Tests at Scale ==="
 echo ""
 
-DB1=/tmp/test_idx1_$$.db; rm -f "$DB1"
+DB1="$DLTEST_TMPDIR/test_idx1.db"; rm -f "$DB1"
 dltest_require_slow "2col_10k_setup" "$DB1" "$(cat <<'SQL'
 CREATE TABLE events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,7 +56,7 @@ run_test "2col_10k_orderby_desc" \
 198
 197" "$DB1"
 
-DB2=/tmp/test_idx2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_idx2.db"; rm -f "$DB2"
 dltest_require_slow "3col_10k_setup" "$DB2" "$(cat <<'SQL'
 CREATE TABLE events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,7 +114,7 @@ SELECT count(*) FROM lookups l
       AND e.stream_version=l.stream_version);" \
   "10000" "$DB2"
 
-DB3=/tmp/test_idx3_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_idx3.db"; rm -f "$DB3"
 dltest_require_slow "4col_10k_setup" "$DB3" "$(cat <<'SQL'
 CREATE TABLE log(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -157,7 +157,7 @@ run_test "4col_10k_3prefix" \
   "SELECT count(*) FROM log WHERE region='us-east-0' AND service='svc-0' AND ts=1023;" \
   "1" "$DB3"
 
-DB4=/tmp/test_idx4_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_idx4.db"; rm -f "$DB4"
 dltest_require_slow "secondary_10k_setup" "$DB4" "$(cat <<'SQL'
 CREATE TABLE orders(
   id INTEGER PRIMARY KEY,
@@ -199,7 +199,7 @@ run_test "secondary_10k_exact" \
   "SELECT count(*) FROM orders WHERE customer='cust-25' AND status='shipped';" \
   "67" "$DB4"
 
-DB5=/tmp/test_idx5_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_idx5.db"; rm -f "$DB5"
 dltest_require_slow "wor_10k_setup" "$DB5" "$(cat <<'SQL'
 CREATE TABLE kv(
   ns TEXT NOT NULL,
@@ -238,7 +238,7 @@ run_test "wor_10k_exact" \
   "SELECT val IS NOT NULL FROM kv WHERE ns='ns-10' AND key='key-00010';" \
   "1" "$DB5"
 
-DB6=/tmp/test_idx6_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_idx6.db"; rm -f "$DB6"
 dltest_require_slow "batched_10k_create" "$DB6" "$(cat <<'SQL'
 CREATE TABLE events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -286,7 +286,7 @@ SELECT count(*) FROM lookups l
   WHERE EXISTS(SELECT 1 FROM events e WHERE e.tid=l.tid AND e.seq=l.seq);" \
   "10000" "$DB6"
 
-DB7=/tmp/test_idx7_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_idx7.db"; rm -f "$DB7"
 dltest_require_slow "mixed_10k_setup" "$DB7" "$(cat <<'SQL'
 CREATE TABLE mixed(
   id INTEGER PRIMARY KEY,
@@ -323,7 +323,7 @@ run_test "mixed_10k_2prefix" \
   "SELECT count(*) FROM mixed WHERE tag='tag-5' AND seq=500;" \
   "1" "$DB7"
 
-DB8=/tmp/test_idx8_$$.db; rm -f "$DB8"
+DB8="$DLTEST_TMPDIR/test_idx8.db"; rm -f "$DB8"
 dltest_require_slow "txn_composite_setup" "$DB8" "$(cat <<'SQL'
 CREATE TABLE block_groups (
   id BLOB PRIMARY KEY NOT NULL,
@@ -372,7 +372,5 @@ SELECT sample_name FROM block_groups
 END;" \
   "1
 unknown" "$DB8"
-
-rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8"
 
 dltest_finish

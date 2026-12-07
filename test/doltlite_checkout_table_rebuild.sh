@@ -7,8 +7,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== Table checkout rebuilds only the table ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_checkout_rebuild_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 
 seed() {  # seed <db> <fk action>
   "$DOLTLITE" "$1" "

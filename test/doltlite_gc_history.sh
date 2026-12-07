@@ -3,8 +3,7 @@ DLTEST_TIMEOUT=60
 . "$(dirname "$0")/lib/doltlite_test_common.sh"
 
 echo "=== GC over shared commit history ==="
-TASK_TMP=$(mktemp -d)
-trap 'rm -rf "$TASK_TMP"' EXIT
+TASK_TMP="$DLTEST_TMPDIR"
 DB="$TASK_TMP/base.db"
 SQL="$TASK_TMP/create.sql"
 cat > "$SQL" <<'SQL'

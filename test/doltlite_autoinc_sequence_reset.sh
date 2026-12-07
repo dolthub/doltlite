@@ -6,8 +6,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== sqlite_sequence writes reset the AUTOINCREMENT counter ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_seq_reset_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 DB="$ROOT/seq.db"
 
 run_test "seq_delete_row_restarts_at_1" "

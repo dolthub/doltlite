@@ -4,7 +4,7 @@
 echo "=== Doltlite Conflicts Tests ==="
 echo ""
 
-DB=/tmp/test_cf_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cf.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'orig'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
 echo "SELECT dolt_branch('feature');" | $DOLTLITE "$DB" > /dev/null 2>&1
 echo "UPDATE t SET v='main'; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -34,7 +34,7 @@ run_test_error_output_match "ours_value_kept" \
 SELECT dolt_conflicts_resolve('--ours','t'); SELECT 'RV|' || v FROM t; ROLLBACK;" \
   "^RV\\|main$" "$DB" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 
-DB2=/tmp/test_cf2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_cf2.db"; rm -f "$DB2"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'orig'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB2" > /dev/null 2>&1
 echo "SELECT dolt_branch('feature');" | $DOLTLITE "$DB2" > /dev/null 2>&1
 echo "UPDATE t SET v='main2'; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB2" > /dev/null 2>&1
@@ -50,7 +50,7 @@ run_test_error_output_match "theirs_resolved" \
 SELECT dolt_conflicts_resolve('--theirs','t'); SELECT 'TR|' || count(*) FROM dolt_conflicts; ROLLBACK;" \
   "^TR\\|0$" "$DB2" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 
-DB3=/tmp/test_cf3_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_cf3.db"; rm -f "$DB3"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB3" > /dev/null 2>&1
 echo "SELECT dolt_branch('feature');" | $DOLTLITE "$DB3" > /dev/null 2>&1
 echo "UPDATE t SET v='MAIN' WHERE id=1; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB3" > /dev/null 2>&1
@@ -62,7 +62,7 @@ run_test "no_conflicts_table" "SELECT count(*) FROM dolt_conflicts;" "0" "$DB3"
 run_test "auto_merge_row1" "SELECT v FROM t WHERE id=1;" "MAIN" "$DB3"
 run_test "auto_merge_row2" "SELECT v FROM t WHERE id=2;" "FEAT" "$DB3"
 
-DB4=/tmp/test_cf4_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_cf4.db"; rm -f "$DB4"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 echo "SELECT dolt_branch('feature');" | $DOLTLITE "$DB4" > /dev/null 2>&1
 echo "UPDATE t SET v='main1' WHERE id=1; UPDATE t SET v='main3' WHERE id=3; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB4" > /dev/null 2>&1
@@ -83,7 +83,7 @@ run_test_error_output_match "mixed_auto_row4" \
 SELECT 'MR4|' || count(*) FROM t WHERE id=4; ROLLBACK;" \
   "^MR4\\|1$" "$DB4" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 
-DB5=/tmp/test_conflicts5_$$.db; rm -f "$DB5"
+DB5="$DLTEST_TMPDIR/test_conflicts5.db"; rm -f "$DB5"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, val INTEGER); INSERT INTO t VALUES(1,'alice',100); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 echo "SELECT dolt_branch('a'); SELECT dolt_checkout('a'); UPDATE t SET name='ALICE' WHERE id=1; SELECT dolt_commit('-A','-m','a');" | $DOLTLITE "$DB5" > /dev/null 2>&1
 echo "SELECT dolt_checkout('main'); SELECT dolt_branch('b'); SELECT dolt_checkout('b'); UPDATE t SET val=999 WHERE id=1; SELECT dolt_commit('-A','-m','b');" | $DOLTLITE "$DB5" > /dev/null 2>&1
@@ -94,7 +94,7 @@ run_test "cell_merge_name" "SELECT name FROM t WHERE id=1;" "ALICE" "$DB5"
 run_test "cell_merge_val" "SELECT val FROM t WHERE id=1;" "999" "$DB5"
 run_test "cell_merge_no_conflicts" "SELECT count(*) FROM dolt_conflicts;" "0" "$DB5"
 
-DB6=/tmp/test_conflicts6_$$.db; rm -f "$DB6"
+DB6="$DLTEST_TMPDIR/test_conflicts6.db"; rm -f "$DB6"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES(1,'alice'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 echo "SELECT dolt_branch('schema_br'); SELECT dolt_checkout('schema_br'); ALTER TABLE t ADD COLUMN extra TEXT; UPDATE t SET extra='x'; SELECT dolt_commit('-A','-m','schema');" | $DOLTLITE "$DB6" > /dev/null 2>&1
 echo "SELECT dolt_checkout('main'); SELECT dolt_branch('data_br'); SELECT dolt_checkout('data_br'); UPDATE t SET name='ALICE' WHERE id=1; SELECT dolt_commit('-A','-m','data');" | $DOLTLITE "$DB6" > /dev/null 2>&1
@@ -104,7 +104,7 @@ run_test_match "schema_data_merge" "SELECT dolt_merge('data_br');" "^[0-9a-f]" "
 run_test "schema_data_name" "SELECT name FROM t WHERE id=1;" "ALICE" "$DB6"
 run_test "schema_data_extra" "SELECT extra FROM t WHERE id=1;" "x" "$DB6"
 
-DB7=/tmp/test_conflicts7_$$.db; rm -f "$DB7"
+DB7="$DLTEST_TMPDIR/test_conflicts7.db"; rm -f "$DB7"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, val INTEGER); INSERT INTO t VALUES(1,'alice',100); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "SELECT dolt_branch('c'); SELECT dolt_checkout('c'); UPDATE t SET name='BOB' WHERE id=1; SELECT dolt_commit('-A','-m','c');" | $DOLTLITE "$DB7" > /dev/null 2>&1
 echo "SELECT dolt_checkout('main'); UPDATE t SET name='CHARLIE' WHERE id=1; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB7" > /dev/null 2>&1
@@ -141,7 +141,7 @@ run_test_error_output_match "conflict_temp_shadow_their_ignored" \
 CREATE TEMP TABLE t(fake TEXT PRIMARY KEY); SELECT 'TST|' || their_name FROM dolt_conflicts_t; ROLLBACK;" \
   "^TST\\|BOB$" "$DB7" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 
-DB8=/tmp/test_conflicts8_$$.db; rm -f "$DB8"
+DB8="$DLTEST_TMPDIR/test_conflicts8.db"; rm -f "$DB8"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c'); SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB8" > /dev/null 2>&1
 echo "SELECT dolt_branch('other'); SELECT dolt_checkout('other'); UPDATE t SET name='A' WHERE id=1; UPDATE t SET name='B' WHERE id=2; UPDATE t SET name='C' WHERE id=3; SELECT dolt_commit('-A','-m','other');" | $DOLTLITE "$DB8" > /dev/null 2>&1
 echo "SELECT dolt_checkout('main'); UPDATE t SET name='a2' WHERE id=1; UPDATE t SET name='b2' WHERE id=2; UPDATE t SET name='c2' WHERE id=3; SELECT dolt_commit('-A','-m','main');" | $DOLTLITE "$DB8" > /dev/null 2>&1
@@ -168,7 +168,7 @@ run_test_error_output_match "multi_row_has_row3" \
 SELECT 'MR3|' || their_name FROM dolt_conflicts_t WHERE base_id=3; ROLLBACK;" \
   "^MR3\\|C$" "$DB8" 'Merge has [1-9][0-9]* conflict\(s\)|Merge resulted in constraint violations'
 
-DB9=/tmp/test_conflicts9_$$.db; rm -f "$DB9"
+DB9="$DLTEST_TMPDIR/test_conflicts9.db"; rm -f "$DB9"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE trig_log(note TEXT);
 INSERT INTO t VALUES(1,'orig');
@@ -199,7 +199,7 @@ DROP TRIGGER IF EXISTS audit_delete; CREATE TRIGGER audit_delete BEFORE DELETE O
 
 
 # Refused conflict commit must leave the caller's transaction intact, not persist the working set.
-DB10=/tmp/test_conf10_$$.db; rm -f "$DB10"
+DB10="$DLTEST_TMPDIR/test_conf10.db"; rm -f "$DB10"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base'); INSERT INTO u VALUES(1,'base');
@@ -220,7 +220,7 @@ run_test "refused_commit_leaves_no_conflicts" \
 run_test "refused_commit_keeps_our_rows" \
   "SELECT v FROM t;" "ours" "$DB10"
 
-DB11=/tmp/test_conf11_$$.db; rm -f "$DB11"
+DB11="$DLTEST_TMPDIR/test_conf11.db"; rm -f "$DB11"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','base'); SELECT dolt_branch('br');" | $DOLTLITE "$DB11" > /dev/null 2>&1
 echo "UPDATE t SET v='theirs'; SELECT dolt_commit('-Am','br');" | $DOLTLITE "$DB11/br" > /dev/null 2>&1
@@ -233,7 +233,7 @@ run_test "refused_commit_no_prior_resolve_clean" \
 run_test "refused_commit_conflicts_readable" \
   "SELECT count(*) FROM dolt_conflicts_t;" "0" "$DB11"
 
-DB12=/tmp/test_conf12_$$.db; rm -f "$DB12"
+DB12="$DLTEST_TMPDIR/test_conf12.db"; rm -f "$DB12"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base'); INSERT INTO u VALUES(1,'base');
@@ -251,7 +251,7 @@ run_test "resolve_both_then_commit_not_merging" \
   "SELECT count(*) FROM dolt_merge_status WHERE is_merging=1;" "0" "$DB12"
 
 # dolt_branch/dolt_tag serialize refs; they must not commit an in-memory conflicted working set.
-DB13=/tmp/test_conf13_$$.db; rm -f "$DB13"
+DB13="$DLTEST_TMPDIR/test_conf13.db"; rm -f "$DB13"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','base'); SELECT dolt_branch('br');" | $DOLTLITE "$DB13" > /dev/null 2>&1
 echo "UPDATE t SET v='theirs'; SELECT dolt_commit('-Am','br');" | $DOLTLITE "$DB13/br" > /dev/null 2>&1
@@ -267,7 +267,7 @@ run_test "branch_during_conflicts_not_persisted" \
 run_test "branch_during_conflicts_no_conflicts" \
   "SELECT count(*) FROM dolt_conflicts;" "0" "$DB13"
 
-DB14=/tmp/test_conf14_$$.db; rm -f "$DB14"
+DB14="$DLTEST_TMPDIR/test_conf14.db"; rm -f "$DB14"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','base'); SELECT dolt_branch('br');" | $DOLTLITE "$DB14" > /dev/null 2>&1
 echo "UPDATE t SET v='theirs'; SELECT dolt_commit('-Am','br');" | $DOLTLITE "$DB14/br" > /dev/null 2>&1
@@ -293,7 +293,7 @@ SELECT dolt_checkout('main');" | $DOLTLITE "$1" > /dev/null 2>&1
 }
 VIEW_Q="SELECT coalesce((SELECT sql FROM sqlite_master WHERE name='vv'),'none');
 SELECT count(*) FROM dolt_conflicts;"
-DBV=/tmp/test_conf_view_$$.db
+DBV="$DLTEST_TMPDIR/test_conf_view.db"
 for kind in moddrop dropmod modmod; do
   case $kind in
     moddrop) base="CREATE VIEW vv AS SELECT id FROM t;"; ours="DROP VIEW vv;"
@@ -367,7 +367,7 @@ rm -f "$DBV"
 
 # Multi-table FK-linked conflicts resolved with --theirs must validate FK
 # constraints across the whole batch rather than per table.
-DBFK1=/tmp/test_conf_fk1_$$.db; rm -f "$DBFK1"
+DBFK1="$DLTEST_TMPDIR/test_conf_fk1.db"; rm -f "$DBFK1"
 echo "PRAGMA foreign_keys = ON;
 CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id), note TEXT);
@@ -415,7 +415,7 @@ SELECT 'FK3|' || (SELECT count(*) FROM dolt_conflicts) || '|' || (SELECT v FROM 
 ROLLBACK;" \
   "^FK3\\|3\\|main\\|1,main$" "$DBFK1" 'Merge has [1-9][0-9]* conflict\(s\)|resolving conflicts for table child created foreign key violations'
 
-DBFK2=/tmp/test_conf_fk2_$$.db; rm -f "$DBFK2"
+DBFK2="$DLTEST_TMPDIR/test_conf_fk2.db"; rm -f "$DBFK2"
 echo "PRAGMA foreign_keys = ON;
 CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id), note TEXT);
@@ -447,7 +447,7 @@ ROLLBACK;" \
 
 # Resolving a trigger conflict while a TEMP TABLE shadows
 # the target table must recreate the trigger in main, not temp.
-DBTR=/tmp/test_conf_trig_shadow_$$.db; rm -f "$DBTR"
+DBTR="$DLTEST_TMPDIR/test_conf_trig_shadow.db"; rm -f "$DBTR"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 CREATE TABLE lg(x INT);
 CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO lg VALUES(NEW.v); END;
@@ -483,7 +483,7 @@ ROLLBACK;" \
 # #6205: Renamed table with row conflicts must be inspectable and resolvable
 # under its post-rename name, and conflictsTheirColumnsDiffer must still catch
 # column mismatches when the table is absent under its new name in theirCat.
-DB6205=/tmp/test_conf_6205_$$.db
+DB6205="$DLTEST_TMPDIR/test_conf_6205.db"
 for dir in ours theirs; do
   for side in ours theirs; do
     rm -f "$DB6205"
@@ -563,7 +563,7 @@ AFTER|0|manual|40"
 
 # #6209: dolt_merge('--squash', ...) with a view/trigger conflict must keep
 # is_merging=0 and produce a 1-parent squash commit after resolution.
-DB6209=/tmp/test_conf_6209_$$.db
+DB6209="$DLTEST_TMPDIR/test_conf_6209.db"
 rm -f "$DB6209"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
@@ -608,7 +608,7 @@ LG|1"
 
 # #6210: Trigger conflict sharing a name with an unchanged view or a table
 # with a clean one-sided schema change must resolve as a trigger conflict.
-DB6210=/tmp/test_conf_6210_$$.db
+DB6210="$DLTEST_TMPDIR/test_conf_6210.db"
 rm -f "$DB6210"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT);
 CREATE TABLE lg(v TEXT);
@@ -652,7 +652,7 @@ RES|theirs|ok|0"
 # #6212: --theirs must reject newly introduced FK violations even when another
 # row's pre-existing FK violation is simultaneously removed (net count 1 -> 1),
 # for both rowid and WITHOUT ROWID tables.
-DB6212=/tmp/test_conf_6212_$$.db
+DB6212="$DLTEST_TMPDIR/test_conf_6212.db"
 rm -f "$DB6212"
 echo "PRAGMA foreign_keys = OFF;
 CREATE TABLE parent(id INTEGER PRIMARY KEY);
@@ -749,7 +749,4 @@ SELECT 'WP|' || (SELECT count(*) FROM dolt_conflicts) || '|' || (SELECT count(*)
 ROLLBACK;" \
   "^WP\\|1\\|1$" "$DB6212" 'Merge has [1-9][0-9]* conflict\(s\)|resolving conflicts for table parent created foreign key violations'
 
-rm -f "$DB6205" "$DB6209" "$DB6210" "$DB6212"
-rm -f "$DBFK1" "$DBFK2" "$DBTR"
-rm -f "$DB" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "$DB8" "$DB9" "$DB10" "$DB11" "$DB12" "$DB13" "$DB14"
 dltest_finish

@@ -14,8 +14,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-ckpt-env.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$DLTEST_TMPDIR"
 DB="$TMP/t.db"
 
 checkpoint_magic() {

@@ -6,7 +6,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Deep Feature Coverage Tests ==="
 echo ""
 
-DB=/tmp/test_deep_cp_newtbl_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_cp_newtbl.db"; db_rm "$DB"
 echo "CREATE TABLE base(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO base VALUES(1,'x');
 SELECT dolt_commit('-A','-m','init');
@@ -30,7 +30,7 @@ run_test "cp_newtbl_extra_val" "SELECT w FROM extra WHERE id=1;" "new" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_cp_twice_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_cp_twice.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -50,7 +50,7 @@ run_test "cp_twice_still2" "SELECT count(*) FROM t;" "2" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_rv_insert_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_rv_insert.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'keep');
 SELECT dolt_commit('-A','-m','c1');
@@ -66,7 +66,7 @@ run_test "rv_insert_kept" "SELECT v FROM t WHERE id=1;" "keep" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_rv_preserve_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_rv_preserve.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -85,7 +85,7 @@ run_test "rv_preserve_has1" "SELECT v FROM t WHERE id=1;" "a" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_gc_size_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_gc_size.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -110,7 +110,7 @@ run_test "gc_size_branch" "SELECT count(*) FROM dolt_branches;" "1" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_gc_log_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_gc_log.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -127,7 +127,7 @@ run_test "gc_log_last" "SELECT message FROM dolt_log LIMIT 1 OFFSET 2;" "c1" "$D
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_gc_diff_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_gc_diff.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -142,7 +142,7 @@ run_test_match "gc_diff_works" \
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_cfr_further_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_cfr_further.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 INSERT INTO t VALUES(2,'keep');
@@ -168,7 +168,7 @@ run_test "cfr_further_clean" "SELECT count(*) FROM dolt_conflicts;" "0" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_cfr_reopen_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_cfr_reopen.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 SELECT dolt_commit('-A','-m','init');
@@ -189,7 +189,7 @@ run_test "cfr_reopen_val" "SELECT v FROM t WHERE id=1;" "main" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_dt_delete_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_dt_delete.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -204,7 +204,7 @@ run_test "dt_delete_total" "SELECT count(*) FROM dolt_diff_t;" "4" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_dt_update_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_dt_update.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'original');
 SELECT dolt_commit('-A','-m','c1');
@@ -217,7 +217,7 @@ run_test_match "dt_update_mod" \
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_dt_multi_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_dt_multi.db"; db_rm "$DB"
 echo "CREATE TABLE a(id INTEGER PRIMARY KEY, x TEXT);
 CREATE TABLE b(id INTEGER PRIMARY KEY, y TEXT);
 INSERT INTO a VALUES(1,'a1');
@@ -231,7 +231,7 @@ run_test "dt_multi_b" "SELECT count(*) FROM dolt_diff_b;" "2" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_dt_commits_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_dt_commits.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -247,7 +247,7 @@ run_test_match "dt_commits_diff" \
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_dt_gc_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_dt_gc.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -261,7 +261,7 @@ run_test_match "dt_gc_has_added" "SELECT count(*) FROM dolt_diff_t WHERE diff_ty
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_ht_grow_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_ht_grow.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -280,7 +280,7 @@ run_test "ht_grow_3" "SELECT count(*) FROM dolt_history_t;" "6" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_ht_deleted_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_ht_deleted.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -294,7 +294,7 @@ run_test "ht_deleted_row1" "SELECT count(*) FROM dolt_history_t WHERE id=1;" "2"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_ht_versions_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_ht_versions.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'version_1');
 SELECT dolt_commit('-A','-m','c1');
@@ -311,7 +311,7 @@ run_test "ht_versions_blobs" \
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_ht_gc_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_ht_gc.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -325,7 +325,7 @@ run_test "ht_gc_commits" "SELECT count(DISTINCT commit_hash) FROM dolt_history_t
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_ht_merge_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_ht_merge.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -346,7 +346,7 @@ run_test "ht_merge_latest" \
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_mb_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_mb.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -368,7 +368,7 @@ run_test "mb_is_init" "SELECT dolt_merge_base('$MAIN_HEAD','$FEAT_HEAD');" "$INI
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_mb_self_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_mb_self.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -378,7 +378,7 @@ run_test "mb_self" "SELECT dolt_merge_base('$HEAD','$HEAD');" "$HEAD" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_mb_linear_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_mb_linear.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','c1');
@@ -394,7 +394,7 @@ run_test "mb_linear" "SELECT dolt_merge_base('$C1','$C3');" "$C1" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_cp_branch_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_cp_branch.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -418,7 +418,7 @@ run_test "cp_branch_has20" "SELECT v FROM t WHERE id=20;" "from_b" "$DB/b"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_gc_revert_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_gc_revert.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -437,7 +437,7 @@ run_test "gc_revert_log" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_deep_consistency_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_deep_consistency.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -451,7 +451,5 @@ run_test "consist_diff" "SELECT count(*) FROM dolt_diff_t;" "3" "$DB"
 
 run_test "consist_commits_hist" "SELECT count(DISTINCT commit_hash) FROM dolt_history_t;" "2" "$DB"
 run_test "consist_commits_diff" "SELECT count(DISTINCT to_commit) FROM dolt_diff_t;" "2" "$DB"
-
-db_rm "$DB"
 
 dltest_finish

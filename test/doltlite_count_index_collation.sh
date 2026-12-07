@@ -4,9 +4,7 @@
 echo "=== COUNT(*) BETWEEN honors collation and INDEXED BY ==="
 echo ""
 
-DB=/tmp/test_doltlite_count_index_collation_$$.db
-rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
+DB="$DLTEST_TMPDIR/test_doltlite_count_index_collation.db"
 
 run_test "nocase_index_binary_column" "
 CREATE TABLE t(k TEXT);

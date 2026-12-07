@@ -12,7 +12,7 @@ echo ""
 # CountIndexRange used a byte-successor upper bound; 18-byte ints beyond ±2^53 share a 9-byte IEEE prefix.
 # lo=-9007199254740995 eq=-9007199254740994 (9-byte) ext=-9007199254740993 (18-byte prefix of eq)
 
-DB=/tmp/test_count_numeric_range_$$.db
+DB="$DLTEST_TMPDIR/test_count_numeric_range.db"
 db_rm "$DB"
 
 run_test "numeric_pk_between_lo_eq" \
@@ -148,7 +148,5 @@ run_test "text_index_desc_neighbor_between" \
    SELECT count(*) FROM tx WHERE a BETWEEN 'a' AND 'c';" \
   "4" \
   "$DB"
-
-db_rm "$DB"
 
 dltest_finish

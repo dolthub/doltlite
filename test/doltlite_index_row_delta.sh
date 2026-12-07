@@ -5,7 +5,7 @@
 echo "=== Doltlite Index Row-Delta Unification ==="
 echo ""
 
-DB=/tmp/test_idx_delta_nocase_resolve_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_nocase_resolve.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, v INT);
@@ -45,7 +45,7 @@ else
 fi
 rm -f "$DB"
 
-DB=/tmp/test_idx_delta_rtrim_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_rtrim.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, tag TEXT COLLATE RTRIM, v INT);
@@ -71,7 +71,7 @@ run_test "rtrim_resolve_seek" \
 run_test_lastline "rtrim_resolve_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_idx_delta_desc_merge_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_desc_merge.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, v INT);
@@ -104,7 +104,7 @@ fi
 rm -f "$DB"
 
 # Expression-index keys must include the expression; theirs-added rows used a rowid-only key.
-DB=/tmp/test_idx_delta_expr_merge_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_expr_merge.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -138,7 +138,7 @@ else
 fi
 rm -f "$DB"
 
-DB=/tmp/test_idx_delta_ours_index_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_ours_index.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -163,7 +163,7 @@ run_test_lastline "ours_index_merge_integrity" "PRAGMA integrity_check;" "ok" "$
 rm -f "$DB"
 
 # Partial unique: v=-1 merges; v=9 on both is a unique violation.
-DB=/tmp/test_idx_delta_partial_unique_neg_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_partial_unique_neg.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -190,7 +190,7 @@ run_test "partial_unique_neg_no_cv" \
 run_test_lastline "partial_unique_neg_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_idx_delta_partial_unique_pos_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_partial_unique_pos.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" >/dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
@@ -214,7 +214,7 @@ else
 fi
 rm -f "$DB"
 
-DB=/tmp/test_idx_delta_partial_unique_wr_neg_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_partial_unique_wr_neg.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k TEXT PRIMARY KEY, v INT);
@@ -239,7 +239,7 @@ run_test "partial_unique_wr_neg_no_cv" \
 run_test_lastline "partial_unique_wr_neg_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_idx_delta_ws_nocase_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_ws_nocase.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT COLLATE NOCASE);
@@ -261,7 +261,7 @@ run_test "ws_nocase_seek_abc_gone" \
 run_test_lastline "ws_nocase_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_idx_delta_binary_$$.db
+DB="$DLTEST_TMPDIR/test_idx_delta_binary.db"
 rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, v INT);
@@ -283,6 +283,5 @@ EOF
 run_test "binary_resolve_seek" \
   "SELECT id FROM t INDEXED BY idx_name WHERE name = 'Gamma';" "1" "$DB"
 run_test_lastline "binary_resolve_integrity" "PRAGMA integrity_check;" "ok" "$DB"
-rm -f "$DB"
 
 dltest_finish

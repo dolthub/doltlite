@@ -5,7 +5,7 @@ DLTEST_TIMEOUT=60
 echo "=== GC Tests at Scale ==="
 echo ""
 
-DB1=/tmp/test_gc1_$$.db; rm -f "$DB1"
+DB1="$DLTEST_TMPDIR/test_gc1.db"; rm -f "$DB1"
 dltest_require_slow "gc_10k_setup" "$DB1" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t SELECT x, hex(randomblob(50))
@@ -37,7 +37,7 @@ run_test "gc_10k_data_intact" \
   "SELECT count(*) FROM t WHERE length(v) > 0;" \
   "10000" "$DB1"
 
-DB2=/tmp/test_gc2_$$.db; rm -f "$DB2"
+DB2="$DLTEST_TMPDIR/test_gc2.db"; rm -f "$DB2"
 dltest_require_slow "gc_branch_setup" "$DB2" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t SELECT x, hex(randomblob(50))
@@ -78,7 +78,7 @@ run_test "gc_branch_integrity" \
   "PRAGMA integrity_check;" \
   "ok" "$DB2"
 
-DB3=/tmp/test_gc3_$$.db; rm -f "$DB3"
+DB3="$DLTEST_TMPDIR/test_gc3.db"; rm -f "$DB3"
 dltest_require_slow "gc_index_setup" "$DB3" "$(cat <<'SQL'
 CREATE TABLE events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,7 +116,7 @@ run_test "gc_index_seek" \
   "SELECT count(*) FROM events WHERE tid='thread-25';" \
   "200" "$DB3"
 
-DB4=/tmp/test_gc4_$$.db; rm -f "$DB4"
+DB4="$DLTEST_TMPDIR/test_gc4.db"; rm -f "$DB4"
 dltest_require_slow "gc_multi_setup" "$DB4" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t SELECT x, hex(randomblob(50))
@@ -154,8 +154,8 @@ if [ -x "$SQLITE3" ]; then
   if ! require_stock_sqlite3 "$SQLITE3"; then
     exit 1
   fi
-  DB5=/tmp/test_gc5_$$.db; rm -f "$DB5"
-  SQLDB=/tmp/test_gc5_att_$$.db; rm -f "$SQLDB"
+  DB5="$DLTEST_TMPDIR/test_gc5.db"; rm -f "$DB5"
+  SQLDB="$DLTEST_TMPDIR/test_gc5_att.db"; rm -f "$SQLDB"
   $SQLITE3 "$SQLDB" "CREATE TABLE ext(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO ext VALUES(1,'hello');"
 
   dltest_require_slow "gc_attach_setup" "$DB5" "$(cat <<SQL
@@ -190,8 +190,8 @@ SQL
 fi
 
 # Issue #6117: Catalogs with >10,000 entries must survive GC, VACUUM, and VACUUM INTO.
-DB6=/tmp/test_gc6_large_cat_$$.db; rm -f "$DB6"
-DB6_OUT=/tmp/test_gc6_large_cat_out_$$.db; rm -f "$DB6_OUT"
+DB6="$DLTEST_TMPDIR/test_gc6_large_cat.db"; rm -f "$DB6"
+DB6_OUT="$DLTEST_TMPDIR/test_gc6_large_cat_out.db"; rm -f "$DB6_OUT"
 LARGE_CAT_SQL=$(awk -v q="'" 'BEGIN {
   print "BEGIN;"
   for (i = 0; i < 1005; i++) {
@@ -219,7 +219,5 @@ run_test "gc_large_catalog_vacuum_into_count" \
 run_test "gc_large_catalog_vacuum_into_log" \
   "SELECT count(*) FROM dolt_log;" \
   "2" "$DB6_OUT"
-
-rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB6" "$DB6_OUT"
 
 dltest_finish

@@ -9,7 +9,7 @@ db_rm() { rm -f "$1" "${1}-wal"; }
 echo "=== Doltlite GC over session state ==="
 echo ""
 
-DB=/tmp/test_gc_session_staged_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_session_staged.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -27,7 +27,7 @@ run_test "staged_reopen_count" "SELECT count(*) FROM t;" "3" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_session_merge_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_session_merge.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -49,7 +49,7 @@ run_test "merge_abort_status_empty" "SELECT count(*) FROM dolt_status;" "0" "$DB
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_session_checkpoint_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_session_checkpoint.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -66,7 +66,7 @@ run_test "ckpt_reopen_count" "SELECT count(*) FROM t;" "3" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_session_cv_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_session_cv.db"; db_rm "$DB"
 echo "CREATE TABLE p(id INTEGER PRIMARY KEY);
 CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER, FOREIGN KEY(pid) REFERENCES p(id));
 INSERT INTO p VALUES(1);
@@ -97,7 +97,7 @@ run_test "cv_table_c" "SELECT count(*) FROM c;" "1" "$DB"
 
 db_rm "$DB"
 
-DB=/tmp/test_gc_session_detached_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_session_detached.db"; db_rm "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -138,7 +138,7 @@ run_test "detached_head_branch_intact_after_gc" "SELECT count(*) FROM t;" "1" "$
 db_rm "$DB"
 
 TASK_TMP=$(mktemp -d ./.doltlite-reset-peer.XXXXXX)
-trap 'rm -rf "$TASK_TMP"' EXIT
+dltest_on_exit 'rm -rf "$TASK_TMP"'
 SHELL_DOLTLITE="${DOLTLITE_SYSTEM:-$DOLTLITE}"
 ALLOW_MAINTENANCE_REFUSAL=0
 case "$(uname -s)" in

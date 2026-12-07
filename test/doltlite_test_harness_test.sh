@@ -74,4 +74,45 @@ if (dltest_finish) > "$TMP/finish.log"; then
 fi
 grep -q 'engine rc=1' "$TMP/finish.log"
 checks=$((checks+4))
+
+# DLTEST_TMPDIR lives inside $TMPDIR and is cleaned up on both normal and early exits.
+CUSTOM_TMP="$TMP/custom_tmp"
+mkdir -p "$CUSTOM_TMP"
+pass_dir=$(TMPDIR="$CUSTOM_TMP/" bash -euo pipefail -c '
+  source "$1"
+  [ -d "$DLTEST_TMPDIR" ]
+  case "$DLTEST_TMPDIR" in "$2"/dltest.*) ;; *) exit 1 ;; esac
+  printf "%s\n" "hello" > "$DLTEST_TMPDIR/probe.db"
+  printf "%s\n" "$DLTEST_TMPDIR"
+' _ "$SCRIPT_DIR/lib/doltlite_test_common.sh" "$CUSTOM_TMP")
+[ -n "$pass_dir" ] && [ ! -e "$pass_dir" ]
+[ -z "$(ls -A "$CUSTOM_TMP")" ]
+checks=$((checks+2))
+
+fail_rc=0
+fail_dir=$(TMPDIR="$CUSTOM_TMP" bash -euo pipefail -c '
+  source "$1"
+  printf "%s\n" "boom" > "$DLTEST_TMPDIR/early.db"
+  chmod a-w "$DLTEST_TMPDIR/early.db"
+  printf "%s\n" "$DLTEST_TMPDIR"
+  exit 42
+' _ "$SCRIPT_DIR/lib/doltlite_test_common.sh") || fail_rc=$?
+[ "$fail_rc" -eq 42 ]
+[ -n "$fail_dir" ] && [ ! -e "$fail_dir" ]
+[ -z "$(ls -A "$CUSTOM_TMP")" ]
+checks=$((checks+2))
+
+# Pre-existing EXIT traps and dltest_on_exit hooks both run without clobbering DLTEST_TMPDIR cleanup.
+MARKER_PREV="$TMP/prev_ran"
+MARKER_EXTRA="$TMP/extra_ran"
+TMPDIR="$CUSTOM_TMP" bash -euo pipefail -c '
+  trap '\''touch "$2"'\'' EXIT
+  source "$1"
+  dltest_on_exit '\''touch "$3"'\''
+  printf "%s\n" "x" > "$DLTEST_TMPDIR/f"
+' _ "$SCRIPT_DIR/lib/doltlite_test_common.sh" "$MARKER_PREV" "$MARKER_EXTRA"
+[ -f "$MARKER_PREV" ] && [ -f "$MARKER_EXTRA" ]
+[ -z "$(ls -A "$CUSTOM_TMP")" ]
+checks=$((checks+2))
+
 printf 'DoltLite test harness: %s checks passed\n' "$checks"

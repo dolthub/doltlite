@@ -4,7 +4,7 @@
 echo "=== Doltlite Cherry-Pick & Revert Tests ==="
 echo ""
 
-DB=/tmp/test_cp_basic_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_basic.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -25,7 +25,7 @@ run_test "cp_basic_log" "SELECT count(*) FROM dolt_log;" "3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_middle_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_middle.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -51,7 +51,7 @@ run_test "cp_middle_no11" "SELECT count(*) FROM t WHERE id=11;" "0" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_conflict_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_conflict.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 SELECT dolt_commit('-A','-m','c1');
@@ -69,7 +69,7 @@ run_test_error_match "cp_conflict_msg" \
 run_test "cp_conflict_resolved" "SELECT count(*) FROM dolt_conflicts;" "0" "$DB"
 run_test "cp_conflict_ours" "SELECT v FROM t WHERE id=1;" "main_val" "$DB"
 
-DB=/tmp/test_cp_conflict_same_session_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_conflict_same_session.db"; rm -f "$DB"
 TX_OUT=$({
 cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
@@ -96,7 +96,7 @@ fi
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_noconflict_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_noconflict.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -119,7 +119,7 @@ run_test "cp_noc_row3" "SELECT v FROM t WHERE id=3;" "c" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_errors_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_errors.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -134,7 +134,7 @@ run_test_error_match "cp_err_initial" \
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,1);
 SELECT dolt_commit('-A','-m','b');
@@ -163,7 +163,7 @@ SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id);" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,1);
 SELECT dolt_commit('-A','-m','b');
@@ -186,7 +186,7 @@ run_test "rv_merge_commit_first_parent_rows" \
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_empty_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_empty.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,1);
 SELECT dolt_commit('-A','-m','c1');
@@ -207,7 +207,7 @@ run_test "cp_err_already_applied_rows_unchanged" \
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_persist.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -225,7 +225,7 @@ run_test_match "cp_persist_log" "SELECT message FROM dolt_log LIMIT 1;" "^feat a
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_basic_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_basic.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -246,7 +246,7 @@ run_test "rv_basic_log" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_update_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_update.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'original');
 INSERT INTO t VALUES(2,'keep');
@@ -266,7 +266,7 @@ run_test "rv_upd_count" "SELECT count(*) FROM t;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_middle_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_middle.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -285,7 +285,7 @@ run_test "rv_mid_count" "SELECT count(*) FROM t;" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_conflict_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_conflict.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'orig');
 SELECT dolt_commit('-A','-m','c1');
@@ -302,7 +302,7 @@ run_test "rv_conf_ours" "SELECT v FROM t WHERE id=1;" "v3" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_errors_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_errors.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -323,7 +323,7 @@ run_test_error_match "rv_author_empty_email" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_author_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_author.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_add('-A');
@@ -341,7 +341,7 @@ run_test "rv_author_count" "SELECT count(*) FROM t;" "1" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_author_first_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_author_first.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_add('-A');
@@ -357,7 +357,7 @@ run_test "rv_author_first_count" "SELECT count(*) FROM t;" "1" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_persist.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -372,7 +372,7 @@ run_test "rv_persist_log_count" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_rv_combo_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_rv_combo.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -393,7 +393,7 @@ run_test "combo_log" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_multi.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -424,7 +424,7 @@ run_test "cp_multi_log" "SELECT count(*) FROM dolt_log;" "4" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_double_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_double.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -443,7 +443,7 @@ run_test "rv_double_log" "SELECT count(*) FROM dolt_log;" "5" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_diverged_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_diverged.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -466,7 +466,7 @@ run_test "cp_div_has20" "SELECT v FROM t WHERE id=20;" "main_row" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_multirow_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_multirow.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -486,7 +486,7 @@ run_test "rv_multi_only_init" "SELECT v FROM t WHERE id=1;" "init" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_newtable_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_newtable.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -507,7 +507,7 @@ run_test "cp_newtbl_val" "SELECT w FROM t2 WHERE id=1;" "new_table" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_violation_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_violation.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v TEXT);
 INSERT INTO t VALUES(1,1,'base1'),(2,2,'base2');
 SELECT dolt_commit('-A','-m','init');
@@ -529,7 +529,7 @@ run_test "cp_violation_state" \
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_fk_tables_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_fk_tables.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 SELECT dolt_add('-A');
@@ -559,7 +559,7 @@ run_test "cp_fk_tables_fk" "SELECT count(*) FROM pragma_foreign_key_list('c');" 
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_recreate_fk_family_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_recreate_fk_family.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,10);
 CREATE TABLE p(id INTEGER PRIMARY KEY, u INT UNIQUE);
@@ -598,7 +598,7 @@ run_test "cp_recreate_fk_family_fk_check_clean" "SELECT count(*) FROM pragma_for
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_self_ref_fk_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_self_ref_fk.db"; rm -f "$DB"
 echo "PRAGMA foreign_keys=ON;
 CREATE TABLE t(id INTEGER PRIMARY KEY, parent_id INT, FOREIGN KEY(parent_id) REFERENCES t(id) ON DELETE CASCADE);
 INSERT INTO t VALUES(1,NULL),(2,1);
@@ -626,7 +626,7 @@ run_test "cp_self_ref_fk_reopen_state" \
 
 rm -f "$DB"
 
-DB=/tmp/test_cp_fk_chain_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_fk_chain.db"; rm -f "$DB"
 echo "PRAGMA foreign_keys=ON;
 CREATE TABLE gp(id INTEGER PRIMARY KEY);
 CREATE TABLE p(id INTEGER PRIMARY KEY, gp_id INT, FOREIGN KEY(gp_id) REFERENCES gp(id) ON DELETE CASCADE);
@@ -658,7 +658,7 @@ run_test "cp_fk_chain_reopen_state" \
 
 rm -f "$DB"
 
-DB=/tmp/test_rv_violation_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_violation.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v TEXT);
 INSERT INTO t VALUES(1,1,'base1'),(2,2,'base2');
 SELECT dolt_commit('-A','-m','init');
@@ -678,7 +678,7 @@ run_test "rv_violation_state" \
 rm -f "$DB"
 
 # Cherry-pick/rebase must not treat a message starting with "Revert" as dolt_revert.
-DB=/tmp/test_cp_revert_msg_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_revert_msg.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE INDEX t_v ON t(v);
 INSERT INTO t VALUES(1,'a');
@@ -700,7 +700,7 @@ run_test "cp_revert_msg_keeps_rows" \
   "SELECT count(*) FROM t;" "2" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_drop_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_drop_index.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 CREATE INDEX t_v ON t(v);
 INSERT INTO t VALUES(1,'a');
@@ -716,7 +716,7 @@ run_test "rv_drop_index_restored" \
 rm -f "$DB"
 
 # Conflicted cherry-pick is not a merge; checkout refuses because conflicts cannot persist.
-DB=/tmp/test_cp_conflict_not_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_conflict_not_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -748,7 +748,7 @@ run_test_error_match "cp_amend_during_conflict_refused" \
   "you are in the middle of a cherry-pick -- cannot amend" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_abort_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_abort.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -810,7 +810,7 @@ M" \
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_abort_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_abort_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -844,7 +844,7 @@ M" \
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_theirs_ours_added_col_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_theirs_ours_added_col.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INT PRIMARY KEY, a INT);
 INSERT INTO t VALUES(1,1);
 SELECT dolt_commit('-A','-m','init');
@@ -870,7 +870,7 @@ Error near line 3: the conflict schema's columns are not equal to the current sc
 rm -f "$DB"
 
 # --ours can leave the tree identical to HEAD; still create a single-parent commit.
-DB=/tmp/test_cp_conflict_ours_commit_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_conflict_ours_commit.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -897,7 +897,7 @@ picked" \
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_conflict_not_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_conflict_not_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','init');
@@ -918,7 +918,7 @@ Error near line 5: no merge in progress" \
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_drop_edited_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_drop_edited_column.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT);
 INSERT INTO t VALUES(1,'a1'),(2,'a2');
 SELECT dolt_commit('-Am','base');
@@ -938,7 +938,7 @@ run_test "rv_drop_edited_column_no_commit" \
 run_test "rv_drop_edited_column_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_drop_vs_edit_with_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_drop_vs_edit_with_drop.db"; rm -f "$DB"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT, b VARCHAR(20), c INT);
 INSERT INTO t VALUES(1,1,'x',10),(2,2,'y',20);
 SELECT dolt_commit('-Am','base');
@@ -957,7 +957,7 @@ run_test "cp_drop_vs_edit_with_drop_no_commit" \
   "SELECT message FROM dolt_log LIMIT 1;" "drop a" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_drop_vs_edit_with_drop_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_drop_vs_edit_with_drop.db"; rm -f "$DB"
 echo "CREATE TABLE t(pk INT PRIMARY KEY, a INT, b TEXT, c INT);
 INSERT INTO t VALUES(1,1,'x',10),(2,2,'y',20);
 SELECT dolt_commit('-Am','base');
@@ -973,7 +973,7 @@ run_test "rv_drop_vs_edit_with_drop_no_commit" \
   "SELECT message FROM dolt_log LIMIT 1;" "drop a" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_drop_edited_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_drop_edited_column.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, d TEXT);
 INSERT INTO t VALUES(1,'a1',NULL),(2,'a2',NULL);
 SELECT dolt_commit('-Am','base');
@@ -995,7 +995,7 @@ run_test "cp_drop_edited_column_no_commit" \
 run_test "cp_drop_edited_column_integrity" "PRAGMA integrity_check;" "ok" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_drop_unedited_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_drop_unedited_column.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT);
 INSERT INTO t VALUES(1,'a1');
 SELECT dolt_commit('-Am','base');
@@ -1011,7 +1011,7 @@ run_test "rv_drop_unedited_column_result" \
   "0|a1x" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_drop_null_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_drop_null_column.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT);
 INSERT INTO t VALUES(1,'a1');
 SELECT dolt_commit('-Am','base');
@@ -1027,7 +1027,7 @@ run_test "rv_drop_null_column_result" \
   "0|a1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_edit_of_already_dropped_column_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_edit_of_already_dropped_column.db"; rm -f "$DB"
 echo "CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, d TEXT);
 INSERT INTO t VALUES(1,'a1','before');
 SELECT dolt_commit('-Am','base');
@@ -1049,7 +1049,7 @@ run_test "rv_edit_of_already_dropped_column_integrity" \
 rm -f "$DB"
 
 # Clean cherry-pick/revert seals the enclosing BEGIN when it advances the ref.
-DB=/tmp/test_cp_txn_seal_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_txn_seal.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','base');
@@ -1074,7 +1074,7 @@ else
 fi
 rm -f "$DB"
 
-DB=/tmp/test_rv_txn_seal_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_rv_txn_seal.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -1099,7 +1099,7 @@ rm -f "$DB"
 
 # A branch with no tables has no sqlite_master entry; the three-way apply
 # must adopt the source's, not fail as corrupt.
-DB=/tmp/test_cp_empty_base_$$.db
+DB="$DLTEST_TMPDIR/test_cp_empty_base.db"
 for op in "SELECT dolt_cherry_pick('b1')" "SELECT dolt_merge('--no-ff','b1')" \
           "SELECT dolt_commit('--allow-empty','-m','x'); SELECT dolt_merge('b1')"; do
   rm -f "$DB"
@@ -1118,7 +1118,7 @@ done
 rm -f "$DB"
 
 # A conflicted table is staged at its base, and its index entries must be too.
-DB=/tmp/test_cp_conflict_index_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_conflict_index.db"; rm -f "$DB"
 $DOLTLITE "$DB" "CREATE TABLE w(id INTEGER PRIMARY KEY, v TEXT);
 CREATE INDEX j ON w(v); INSERT INTO w VALUES(1,'a');
 SELECT dolt_commit('-Am','base'); SELECT dolt_branch('b1');
@@ -1144,7 +1144,7 @@ ok" "$DB"
 rm -f "$DB"
 
 for op in pick revert rebase interactive; do
-  DB=/tmp/test_cp_fts_${op}_$$.db; rm -f "$DB"
+  DB="$DLTEST_TMPDIR/test_cp_fts_${op}.db"; rm -f "$DB"
   case "$op" in
     pick) APPLY="SELECT dolt_cherry_pick('side');"; ROWS=1,2,3 ;;
     revert) APPLY="SELECT dolt_cherry_pick('side'); SELECT dolt_revert('HEAD');"; ROWS=1,3 ;;
@@ -1179,7 +1179,7 @@ $ROWS
 done
 
 echo "--- source commit trailers ---"
-DB=/tmp/test_src_trailer_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_src_trailer.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -1200,7 +1200,7 @@ run_test "trailer_revert_identical_messages" \
   "1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_src_trailer_series_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_src_trailer_series.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','c1');
 INSERT INTO t VALUES(1,'a');
@@ -1215,7 +1215,7 @@ run_test "trailer_revert_series" \
   "1,1" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_src_trailer_cp_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_src_trailer_cp.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -1235,7 +1235,7 @@ run_test_error_match "trailer_cp_x_with_abort" "SELECT dolt_cherry_pick('-x', '-
   "does not take other arguments" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_src_trailer_cp_conflict_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_src_trailer_cp_conflict.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','c1');
@@ -1257,7 +1257,7 @@ run_test "trailer_cp_x_continue" \
 rm -f "$DB"
 
 echo "--- autocommit constraint-violation rollback clears replay state ---"
-DB=/tmp/test_cp_cv_autocommit_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_cv_autocommit.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE);
 INSERT INTO t VALUES (1,1), (2,2);
 SELECT dolt_commit('-Am', 'base');
@@ -1302,7 +1302,7 @@ run_test "cp_cv_autocommit_log_unchanged" \
   "3" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_revert_cv_autocommit_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_revert_cv_autocommit.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE);
 INSERT INTO t VALUES (1,1), (2,2);
 SELECT dolt_commit('-Am', 'base');
@@ -1346,7 +1346,7 @@ run_test "revert_cv_autocommit_log_unchanged" \
   "4" "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_replay_checkout_guard_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_replay_checkout_guard.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
 SELECT dolt_commit('-Am', 'base');
@@ -1385,7 +1385,7 @@ main
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_replay_checkout_guard_abort_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_replay_checkout_guard_abort.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
 SELECT dolt_commit('-Am', 'base');
@@ -1426,7 +1426,7 @@ main
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_resolved_checkout_guard_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_resolved_checkout_guard.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
 SELECT dolt_commit('-Am', 'base');
@@ -1461,7 +1461,7 @@ feat
 rm -f "$DB"
 
 echo "--- cherry-pick and revert guards during active merge ---"
-DB=/tmp/test_cp_revert_merge_guard_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_revert_merge_guard.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
 SELECT dolt_commit('-Am', 'base');
@@ -1514,7 +1514,7 @@ Error near line 13: cannot revert while a merge is in progress
 rm -f "$DB"
 
 echo "--- cherry-pick and revert guards during active rebase ---"
-DB=/tmp/test_cp_revert_rebase_guard_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_revert_rebase_guard.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
 SELECT dolt_commit('-Am', 'base');
@@ -1558,7 +1558,7 @@ feat
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_cp_revert_rebase_edit_guard_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_cp_revert_rebase_edit_guard.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'base');
 SELECT dolt_commit('-Am', 'base');
@@ -1595,8 +1595,8 @@ feat
   "$DB"
 rm -f "$DB"
 
-DB=/tmp/test_rv_continue_shadow_status_$$.db
-AUX=/tmp/test_rv_continue_shadow_aux_$$.db
+DB="$DLTEST_TMPDIR/test_rv_continue_shadow_status.db"
+AUX="$DLTEST_TMPDIR/test_rv_continue_shadow_aux.db"
 rm -f "$DB" "$AUX"
 python3 -c "import sqlite3
 c = sqlite3.connect('$AUX')
@@ -1625,6 +1625,5 @@ run_test "revert_continue_ignores_attached_dolt_status" \
 0
 1" \
   "$DB"
-rm -f "$DB" "$AUX"
 
 dltest_finish

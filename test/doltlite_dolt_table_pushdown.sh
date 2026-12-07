@@ -6,7 +6,7 @@ DLTEST_TIMEOUT=30
 echo "=== Doltlite dolt_* vtab constraint pushdown ==="
 echo ""
 
-DB=/tmp/test_pushdown_$$.db
+DB="$DLTEST_TMPDIR/test_pushdown.db"
 rm -f "$DB"
 
 NROWS=2000
@@ -129,7 +129,7 @@ fi
 
 rm -f "$DB"
 
-DB2=/tmp/test_pushdown_nonint_$$.db
+DB2="$DLTEST_TMPDIR/test_pushdown_nonint.db"
 rm -f "$DB2"
 echo "CREATE TABLE k(name TEXT PRIMARY KEY, v INTEGER);
 INSERT INTO k VALUES('alice',1);
@@ -150,7 +150,7 @@ run_test "nonint_history_filter_correct" \
 
 rm -f "$DB2"
 
-DB_COLLATION=/tmp/test_pushdown_collation_$$.db
+DB_COLLATION="$DLTEST_TMPDIR/test_pushdown_collation.db"
 rm -f "$DB_COLLATION"
 echo "CREATE TABLE Foo(id INTEGER PRIMARY KEY, v TEXT);
 CREATE VIEW MyView AS SELECT * FROM Foo;
@@ -218,7 +218,7 @@ run_test "ancestors_nocase_uppercase_hash" \
 rm -f "$DB_COLLATION"
 
 # sqlite3_value_int64 reads NULL as 0; the pk=0 row is what would match by accident.
-DB3=/tmp/test_pushdown_null_$$.db
+DB3="$DLTEST_TMPDIR/test_pushdown_null.db"
 rm -f "$DB3"
 echo "CREATE TABLE t(pk INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE s(pk INTEGER PRIMARY KEY, v TEXT);
@@ -285,7 +285,7 @@ run_test "table_name_named_still_matches" \
 rm -f "$DB3"
 
 # INTEGER PK is a rowid alias only with a rowid; WITHOUT ROWID used to drop pushed pk constraints.
-DB4=/tmp/test_pushdown_worid_$$.db
+DB4="$DLTEST_TMPDIR/test_pushdown_worid.db"
 rm -f "$DB4"
 echo "CREATE TABLE t(pk INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID;
 INSERT INTO t VALUES(1,'one');
@@ -323,7 +323,7 @@ run_test "worid_blame_pk_eq" \
 
 rm -f "$DB4"
 
-DB4B=/tmp/test_pushdown_worid_comp_$$.db
+DB4B="$DLTEST_TMPDIR/test_pushdown_worid_comp.db"
 rm -f "$DB4B"
 echo "CREATE TABLE t(a INTEGER, b INTEGER, v TEXT, PRIMARY KEY(a,b)) WITHOUT ROWID;
 INSERT INTO t VALUES(1,1,'x');
@@ -343,7 +343,7 @@ run_test "worid_composite_blame_renders_key" \
 rm -f "$DB4B"
 
 # The rowid table beside it must keep its pushdown.
-DB5=/tmp/test_pushdown_rowid_$$.db
+DB5="$DLTEST_TMPDIR/test_pushdown_rowid.db"
 rm -f "$DB5"
 echo "CREATE TABLE t(pk INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'one');
@@ -365,7 +365,7 @@ run_test "rowid_blame_renders_pk" \
 
 rm -f "$DB5"
 
-DB6=/tmp/test_pushdown_affinity_$$.db
+DB6="$DLTEST_TMPDIR/test_pushdown_affinity.db"
 rm -f "$DB6"
 echo "CREATE TABLE t(pk INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(-5,'negative'),(0,'zero'),(5,'positive');
@@ -413,7 +413,5 @@ run_test "at_integral_real_equality_matches" \
 run_test "at_numeric_text_equality_matches" \
   "SELECT group_concat(pk, ',') FROM dolt_at_t WHERE commit_ref='HEAD' AND pk='5';" \
   "5" "$DB6"
-
-rm -f "$DB6"
 
 dltest_finish

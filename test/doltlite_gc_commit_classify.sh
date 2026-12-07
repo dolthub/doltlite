@@ -11,7 +11,7 @@ echo ""
 
 # COMMIT_V2 and WS_V2 both start with byte 2; a 102-byte one-parent commit used to classify as a working set.
 
-DB=/tmp/test_gc_commit_classify_$$.db; db_rm "$DB"
+DB="$DLTEST_TMPDIR/test_gc_commit_classify.db"; db_rm "$DB"
 
 # author 'beads <beads@local>' (5+11) + 30-char message = 46 string bytes.
 run_test_match "gc_ok_with_102_byte_commit" \
@@ -103,7 +103,5 @@ run_test_lastline "violation_survives_gc" \
   "SELECT count(*) FROM dolt_constraint_violations;" \
   "1" \
   "$DB"
-
-db_rm "$DB"
 
 dltest_finish

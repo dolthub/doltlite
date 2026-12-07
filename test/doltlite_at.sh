@@ -4,7 +4,7 @@
 echo "=== Doltlite dolt_at() Point-in-Time Query Tests ==="
 echo ""
 
-DB=/tmp/test_at_basic_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_basic.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -31,7 +31,7 @@ run_test "basic_commit_ref_hash" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_quoted_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_quoted.db"; rm -f "$DB"
 echo "CREATE TABLE \"odd\"\"name\"(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO \"odd\"\"name\" VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -46,7 +46,7 @@ run_test "quoted_name_value" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_rowid_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_rowid.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(10,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -63,7 +63,7 @@ run_test "rowid_c2_count" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_branch_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_branch.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -93,7 +93,7 @@ run_test "branch_main_no2" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_tag_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_tag.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','release 1');
@@ -109,7 +109,7 @@ run_test "tag_v2" "SELECT count(*) FROM dolt_at_t( 'v2.0');" "2" "$DB"
 
 rm -f "$DB"
 
-DB=/tmp/test_at_parents_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_parents.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -132,7 +132,7 @@ run_test "parent_second_hash" "SELECT count(*) FROM dolt_at_t( '$HASH');" "2" "$
 
 rm -f "$DB"
 
-DB=/tmp/test_at_branch_from_tag_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_branch_from_tag.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'v1');
 SELECT dolt_commit('-A','-m','c1');
@@ -146,7 +146,7 @@ run_test "branch_from_tag_reopen_at_main" "SELECT count(*) FROM dolt_at_t( 'main
 
 rm -f "$DB"
 
-DB=/tmp/test_at_update_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_update.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'original');
 SELECT dolt_commit('-A','-m','c1');
@@ -166,7 +166,7 @@ run_test_match "update_diff_vals" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_delete_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_delete.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
@@ -183,7 +183,7 @@ run_test "delete_c2" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_notable_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_notable.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -194,7 +194,7 @@ run_test_error_match "notable" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_noref_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_noref.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');" | $DOLTLITE "$DB" > /dev/null 2>&1
@@ -205,7 +205,7 @@ run_test_error_match "noref" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_multi_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_multi.db"; rm -f "$DB"
 echo "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE orders(id INTEGER PRIMARY KEY, item TEXT);
 INSERT INTO users VALUES(1,'Alice');
@@ -220,7 +220,7 @@ run_test "multi_orders" "SELECT count(*) FROM dolt_at_orders( '$HASH');" "2" "$D
 
 rm -f "$DB"
 
-DB=/tmp/test_at_persist_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_persist.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -236,7 +236,7 @@ run_test "persist_c2" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_late_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_late.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY);
 INSERT INTO t VALUES(1);
 SELECT dolt_commit('-A','-m','c1');
@@ -254,7 +254,7 @@ run_test "late_has_t2" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_merge_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_merge.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'init');
 SELECT dolt_commit('-A','-m','init');
@@ -278,7 +278,7 @@ run_test "merge_head" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_gc_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_gc.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -296,7 +296,7 @@ run_test "gc_c2" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_compare_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_compare.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'old');
 INSERT INTO t VALUES(2,'old');
@@ -313,7 +313,7 @@ run_test "compare_old" \
 
 rm -f "$DB"
 
-DB=/tmp/test_at_empty_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_empty.db"; rm -f "$DB"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SELECT dolt_commit('-A','-m','empty');
 INSERT INTO t VALUES(1,'a');
@@ -329,7 +329,7 @@ run_test "empty_at_c2" \
 rm -f "$DB"
 
 # Historical root with a different key shape must render values and still apply pushed-down PK filters.
-DB=/tmp/test_at_keyshape_$$.db; rm -f "$DB"
+DB="$DLTEST_TMPDIR/test_at_keyshape.db"; rm -f "$DB"
 echo "CREATE TABLE s(a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID;
 INSERT INTO s VALUES('x','one'),('y','two');
 SELECT dolt_commit('-Am','v1');
@@ -359,7 +359,7 @@ run_test "keyshape_upper_bound_scans_all" \
 rm -f "$DB"
 
 
-DBA=/tmp/test_at_namemap_$$.db; rm -f "$DBA"
+DBA="$DLTEST_TMPDIR/test_at_namemap.db"; rm -f "$DBA"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c TEXT);
 INSERT INTO t VALUES(1,'BEE','CEE');
 SELECT dolt_commit('-Am','base');
@@ -372,7 +372,7 @@ run_test "at_namemap_old_commit" \
 
 rm -f "$DBA"
 
-DBWS=/tmp/test_at_working_staged_$$.db; rm -f "$DBWS"
+DBWS="$DLTEST_TMPDIR/test_at_working_staged.db"; rm -f "$DBWS"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'h1'),(2,'h2'),(3,'h3');
 SELECT dolt_commit('-Am','base');
@@ -426,7 +426,7 @@ w1" "$DBWS"
 
 rm -f "$DBWS"
 
-DBWSS=/tmp/test_at_working_staged_schema_$$.db; rm -f "$DBWSS"
+DBWSS="$DLTEST_TMPDIR/test_at_working_staged_schema.db"; rm -f "$DBWSS"
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, keep TEXT, dropped TEXT);
 INSERT INTO t VALUES(1,'base','old');
 SELECT dolt_commit('-Am','base');
@@ -450,7 +450,7 @@ run_test "at_working_with_working_schema_change" \
 rm -f "$DBWSS"
 
 # Integers stored while the column was INT stay integers after it becomes REAL.
-DBRA=/tmp/test_at_real_affinity_$$.db; rm -f "$DBRA"
+DBRA="$DLTEST_TMPDIR/test_at_real_affinity.db"; rm -f "$DBRA"
 $DOLTLITE "$DBRA" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, n INT);
 INSERT INTO t VALUES(1, 9007199254740993),(2, -9007199254740993),(3, 2);
@@ -487,7 +487,7 @@ run_test "diff_from_keeps_exact_integer" \
 rm -f "$DBRA"
 
 # A column that was always REAL still comes back as a real.
-DBRR=/tmp/test_at_real_always_$$.db; rm -f "$DBRR"
+DBRR="$DLTEST_TMPDIR/test_at_real_always.db"; rm -f "$DBRR"
 $DOLTLITE "$DBRR" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, n REAL);
 INSERT INTO t VALUES(1, 2),(2, 1.5),(3, 9007199254740993);
@@ -506,7 +506,7 @@ run_test "history_always_real_stays_real" \
 rm -f "$DBRR"
 
 # A branch name is the tip. Dirty rows stay on WORKING.
-DBBR=/tmp/test_at_branch_tip_$$.db; rm -f "$DBBR"
+DBBR="$DLTEST_TMPDIR/test_at_branch_tip.db"; rm -f "$DBBR"
 $DOLTLITE "$DBBR" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES(1,1);
@@ -543,7 +543,7 @@ run_test "at_feature_connection_working_is_dirty" \
 rm -f "$DBBR"
 
 # The tip's columns, not the current branch's uncommitted schema.
-DBSC=/tmp/test_at_branch_schema_$$.db; rm -f "$DBSC"
+DBSC="$DLTEST_TMPDIR/test_at_branch_schema.db"; rm -f "$DBSC"
 $DOLTLITE "$DBSC" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
@@ -575,7 +575,7 @@ rm -f "$DBSC"
 
 # One connection, two refs whose column sets differ. The first reference
 # must not pin the eponymous schema for the second.
-DBPIN=/tmp/test_at_schema_pin_$$.db; rm -f "$DBPIN"
+DBPIN="$DLTEST_TMPDIR/test_at_schema_pin.db"; rm -f "$DBPIN"
 $DOLTLITE "$DBPIN" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
 INSERT INTO t VALUES (1, 10, 20, 30);
@@ -600,7 +600,7 @@ SELECT a FROM dolt_at_t('HEAD');" \
   "no such column: a" "$DBPIN"
 rm -f "$DBPIN"
 
-DBREN=/tmp/test_at_schema_rename_$$.db; rm -f "$DBREN"
+DBREN="$DLTEST_TMPDIR/test_at_schema_rename.db"; rm -f "$DBREN"
 $DOLTLITE "$DBREN" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
 INSERT INTO t VALUES (1, 10, 20), (2, 30, 40);
@@ -637,7 +637,7 @@ SELECT id || '|' || coalesce(z,'NULL') FROM dolt_at_t('WORKING') ORDER BY id;" \
 2|NULL" "$DBREN"
 rm -f "$DBREN"
 
-DBMISS=/tmp/test_at_schema_absent_$$.db; rm -f "$DBMISS"
+DBMISS="$DLTEST_TMPDIR/test_at_schema_absent.db"; rm -f "$DBMISS"
 $DOLTLITE "$DBMISS" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE u(a INTEGER PRIMARY KEY);
 SELECT dolt_commit('-Am','c0');
@@ -653,7 +653,7 @@ SELECT a FROM dolt_at_t('HEAD~2');" \
   "table not found: t at HEAD~2" "$DBMISS"
 rm -f "$DBMISS"
 
-DBPK=/tmp/test_at_schema_pk_change_$$.db; rm -f "$DBPK"
+DBPK="$DLTEST_TMPDIR/test_at_schema_pk_change.db"; rm -f "$DBPK"
 $DOLTLITE "$DBPK" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(id INT, v TEXT);
 INSERT INTO t VALUES (1, 'a'), (1, 'b'), (NULL, 'c');
@@ -689,7 +689,7 @@ ORDER BY h.id;" \
 NULL|2|y" "$DBPK"
 rm -f "$DBPK"
 
-DBCPK=/tmp/test_at_schema_pk_col_change_$$.db; rm -f "$DBCPK"
+DBCPK="$DLTEST_TMPDIR/test_at_schema_pk_col_change.db"; rm -f "$DBCPK"
 $DOLTLITE "$DBCPK" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE t(a INT, b INT, v TEXT, PRIMARY KEY(a)) WITHOUT ROWID;
 INSERT INTO t VALUES (1, 10, 'old1'), (2, 10, 'old2'), (3, NULL, 'old3');
@@ -714,7 +714,7 @@ NULL|2|10|old2
 NULL|3|NULL|old3" "$DBCPK"
 rm -f "$DBCPK"
 
-DBPKE=/tmp/test_at_pk_pushdown_ref_err_$$.db; rm -f "$DBPKE"
+DBPKE="$DLTEST_TMPDIR/test_at_pk_pushdown_ref_err.db"; rm -f "$DBPKE"
 $DOLTLITE "$DBPKE" > /dev/null 2>&1 <<'SQL'
 CREATE TABLE u(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-Am', 'c0');
@@ -775,7 +775,7 @@ run_test_error_match "at_wor_missing_table_null_pk" \
   "table not found: w at HEAD~1" "$DBPKE"
 rm -f "$DBPKE"
 
-DBJOIN=/tmp/test_at_join_order_$$.db; rm -f "$DBJOIN"
+DBJOIN="$DLTEST_TMPDIR/test_at_join_order.db"; rm -f "$DBJOIN"
 $DOLTLITE "$DBJOIN" <<'SQL' >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, 'one');
@@ -823,7 +823,7 @@ run_test "at_cross_join_usable_and_unusable_ref" \
 
 rm -f "$DBJOIN"
 
-DBADDFLT=/tmp/test_at_add_col_default_$$.db; rm -f "$DBADDFLT"
+DBADDFLT="$DLTEST_TMPDIR/test_at_add_col_default.db"; rm -f "$DBADDFLT"
 $DOLTLITE "$DBADDFLT" <<'SQL' >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, v INT GENERATED ALWAYS AS (a * 2) VIRTUAL);
 INSERT INTO t(id, a) VALUES (1, 5);
@@ -860,7 +860,7 @@ run_test "diff_add_not_null_default_from_side" \
   "1|5|10|1|6|10|modified
 |||2|7|20|added" "$DBADDFLT"
 
-DBADDFLT2=/tmp/test_at_add_col_default_types_$$.db; rm -f "$DBADDFLT2"
+DBADDFLT2="$DLTEST_TMPDIR/test_at_add_col_default_types.db"; rm -f "$DBADDFLT2"
 $DOLTLITE "$DBADDFLT2" <<'SQL' >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
 INSERT INTO t(id, a) VALUES (1, 5);
@@ -892,7 +892,7 @@ run_test "diff_added_default_types_from_side" \
      FROM dolt_diff_t('HEAD~1', 'HEAD');" \
   "5|10|hi|3.0|real|BEEF|8|10|hi" "$DBADDFLT2"
 
-DBADDFLT3=/tmp/test_at_add_col_default_wor_$$.db; rm -f "$DBADDFLT3"
+DBADDFLT3="$DLTEST_TMPDIR/test_at_add_col_default_wor.db"; rm -f "$DBADDFLT3"
 $DOLTLITE "$DBADDFLT3" <<'SQL' >/dev/null
 CREATE TABLE w(k TEXT PRIMARY KEY, a INT, v INT GENERATED ALWAYS AS (a * 3) VIRTUAL) WITHOUT ROWID;
 INSERT INTO w(k, a) VALUES ('x', 4);
@@ -904,7 +904,5 @@ SQL
 run_test "at_wor_virtual_add_not_null_default" \
   "SELECT k, a, v, b FROM dolt_at_w('HEAD');" \
   "x|4|12|9" "$DBADDFLT3"
-
-rm -f "$DBADDFLT" "$DBADDFLT2" "$DBADDFLT3"
 
 dltest_finish
