@@ -750,6 +750,30 @@ int prollyNodeBuilderAdd(
   const u8 *pKey, int nKey,
   const u8 *pVal, int nVal
 ){
+  if( b->nValZeroTail==0
+   && b->nItems < PROLLY_NODE_MAX_ITEMS
+   && b->nItems + 2 <= b->nAlloc
+   && nKey >= 0 && nVal >= 0
+   && nKey <= b->nKeyBufAlloc - b->nKeyBytes
+   && nVal <= b->nValBufAlloc - b->nValBytes ){
+    int n = b->nItems;
+    if( n==0 ){
+      b->aKeyOff[0] = 0;
+      b->aValOff[0] = 0;
+    }
+    if( nKey > 0 ){
+      memcpy(b->pKeyBuf + b->nKeyBytes, pKey, (size_t)nKey);
+      b->nKeyBytes += nKey;
+    }
+    b->aKeyOff[n + 1] = (u32)b->nKeyBytes;
+    if( nVal > 0 ){
+      memcpy(b->pValBuf + b->nValBytes, pVal, (size_t)nVal);
+      b->nValBytes += nVal;
+    }
+    b->aValOff[n + 1] = (u32)b->nValBytes;
+    b->nItems = n + 1;
+    return SQLITE_OK;
+  }
   return builderAddCore(b, pKey, nKey, pVal, nVal, 0, 0, 0);
 }
 
@@ -813,12 +837,13 @@ int prollyNodeBuilderFinishSparse(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut,
     u8 *pEmpty;
     if( b->level!=0 ) return SQLITE_ERROR;
     assert( b->nValZeroTail==0 );
-    pEmpty = (u8*)sqlite3_malloc(PROLLY_HDR_SIZE);
+    pEmpty = (u8*)sqlite3_malloc(PROLLY_HDR_SIZE + PROLLY_NODE_BUFFER_SLOP);
     if( !pEmpty ) return SQLITE_NOMEM;
     PROLLY_PUT_U32(pEmpty + PROLLY_MAGIC_OFF, PROLLY_NODE_MAGIC);
     pEmpty[PROLLY_LEVEL_OFF] = 0;
     PROLLY_PUT_U16(pEmpty + PROLLY_COUNT_OFF, 0);
     pEmpty[PROLLY_FLAGS_OFF] = (u8)(b->flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS);
+    memset(pEmpty + PROLLY_HDR_SIZE, 0, PROLLY_NODE_BUFFER_SLOP);
     *ppOut = pEmpty;
     *pnOut = PROLLY_HDR_SIZE;
     return SQLITE_OK;
@@ -841,11 +866,11 @@ int prollyNodeBuilderFinishSparse(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut,
   assert( b->nValZeroTail==0 || !writeCounts );
   nPhys = nTotal - b->nValZeroTail;
   if( nTotal < 0 || nTotal > (i64)0x7fffffff
-   || nPhys < 0 || nPhys > (i64)0x7fffffff ){
+   || nPhys < 0 || nPhys > (i64)0x7fffffff - PROLLY_NODE_BUFFER_SLOP ){
     return SQLITE_TOOBIG;
   }
 
-  pBuf = (u8*)sqlite3_malloc((int)nPhys);
+  pBuf = (u8*)sqlite3_malloc((int)nPhys + PROLLY_NODE_BUFFER_SLOP);
   if( !pBuf ) return SQLITE_NOMEM;
 
   PROLLY_PUT_U32(pBuf + PROLLY_MAGIC_OFF, PROLLY_NODE_MAGIC);
@@ -906,6 +931,7 @@ int prollyNodeBuilderFinishSparse(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut,
   }
 
   assert( pCur==pBuf+(int)nPhys );
+  memset(pCur, 0, PROLLY_NODE_BUFFER_SLOP);
 
   *ppOut = pBuf;
   *pnOut = (int)nTotal;

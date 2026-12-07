@@ -189,107 +189,155 @@ static void csSerializeCheckpointEntry(u8 *aBuf, const ChunkIndexEntry *pEntry){
   CS_WRITE_U32(aBuf + PROLLY_HASH_SIZE + 8, (u32)pEntry->size);
 }
 
-typedef struct CsCheckpointPageRef CsCheckpointPageRef;
-struct CsCheckpointPageRef {
+typedef struct CsCheckpointPageRef {
   ProllyHash maxHash;
   ProllyHash bodyHash;
   i64 offset;
   int size;
-};
+} CsCheckpointPageRef;
 
-static int csWriteCheckpointPage(
-  ChunkStore *cs,
-  const u8 *aBody,
-  int nBody,
-  const ProllyHash *pMaxHash,
-  i64 *pOffset,
+#define CS_CP_WRITE_BUF_SIZE 65536
+#define CS_CP_LEAF_BATCH 16
+
+typedef struct CsCheckpointWriter {
+  ChunkStore *cs;
+  i64 iBufOff, iWrite;
+  int nBuf;
+  u8 aBuf[CS_CP_WRITE_BUF_SIZE];
+} CsCheckpointWriter;
+
+static int csCheckpointWriterFlush(CsCheckpointWriter *w){
+  int rc = SQLITE_OK;
+  if( w->nBuf>0 ){
+    rc = sqlite3OsWrite(w->cs->file.pFile, w->aBuf, w->nBuf, w->iBufOff);
+    if( rc==SQLITE_OK ){ w->iBufOff += w->nBuf; w->nBuf = 0; }
+  }
+  return rc;
+}
+
+static int csCheckpointWriterAppend(
+  CsCheckpointWriter *w, const u8 *aBody, int nBody,
+  const ProllyHash *pBodyHash, const ProllyHash *pMaxHash,
   CsCheckpointPageRef *pRef
 ){
-  u8 aHeader[CS_WAL_CHUNK_HDR_SIZE];
-  int rc;
+  ProllyHash hash;
+  int nRec = CS_WAL_CHUNK_HDR_SIZE + nBody, rc;
   if( nBody<CS_INDEX_PAGE_HEADER_SIZE || nBody>CS_INDEX_PAGE_SIZE
-   || *pOffset>LARGEST_INT64-CS_WAL_CHUNK_HDR_SIZE-nBody ){
+   || w->iWrite>LARGEST_INT64-nRec ){
     return SQLITE_TOOBIG;
   }
-  prollyHashCompute(aBody, nBody, &pRef->bodyHash);
-  csFillChunkHdr(aHeader, &pRef->bodyHash, (u32)nBody);
-  rc = sqlite3OsWrite(cs->file.pFile, aHeader, sizeof(aHeader), *pOffset);
-  if( rc==SQLITE_OK ){
-    rc = sqlite3OsWrite(cs->file.pFile, aBody, nBody,
-                        *pOffset+CS_WAL_CHUNK_HDR_SIZE);
+  if( !pBodyHash ){ prollyHashCompute(aBody, nBody, &hash); pBodyHash = &hash; }
+  if( w->nBuf + nRec > CS_CP_WRITE_BUF_SIZE ){
+    rc = csCheckpointWriterFlush(w);
+    if( rc!=SQLITE_OK ) return rc;
   }
-  if( rc!=SQLITE_OK ) return rc;
+  csFillChunkHdr(w->aBuf + w->nBuf, pBodyHash, (u32)nBody);
+  memcpy(w->aBuf + w->nBuf + CS_WAL_CHUNK_HDR_SIZE, aBody, (size_t)nBody);
   pRef->maxHash = *pMaxHash;
-  pRef->offset = *pOffset;
+  pRef->bodyHash = *pBodyHash;
+  pRef->offset = w->iWrite;
   pRef->size = nBody;
-  *pOffset += CS_WAL_CHUNK_HDR_SIZE+nBody;
+  w->nBuf += nRec;
+  w->iWrite += nRec;
   return SQLITE_OK;
 }
 
-typedef struct CsCheckpointBuilder CsCheckpointBuilder;
-struct CsCheckpointBuilder {
-  ChunkStore *cs;
-  i64 iWrite;
-  struct {
-    int n;
-    ProllyHash maxHash;
-    u8 aBody[CS_INDEX_PAGE_SIZE];
-  } aLevel[32];
-};
+typedef struct CsCheckpointBuilder {
+  CsCheckpointWriter *pWriter;
+  int nLeaf;
+  struct { int n; ProllyHash maxHash; u8 aBody[CS_INDEX_PAGE_SIZE]; }
+    aLeaf[CS_CP_LEAF_BATCH], aLevel[32];
+} CsCheckpointBuilder;
 
-static int csCheckpointFlushLevel(CsCheckpointBuilder *p, int level){
-  CsCheckpointPageRef ref;
+static int csCheckpointFlushLevel(CsCheckpointBuilder *p, int level);
+
+static int csCheckpointPushChild(
+  CsCheckpointBuilder *p, int level, const CsCheckpointPageRef *pRef
+){
   int n;
-  int nSize = level==0 ? CHUNK_INDEX_ENTRY_SIZE : CS_INDEX_CHILD_SIZE;
-  int rc;
   u8 *a;
-  if( level>=31 ) return SQLITE_TOOBIG;
-  n = p->aLevel[level].n;
-  a = p->aLevel[level].aBody;
-  CS_WRITE_U32(a, level==0 ? CS_INDEX_PAGE_LEAF_MAGIC : CS_INDEX_PAGE_INTERNAL_MAGIC);
-  CS_WRITE_U32(a+4, n);
-  rc = csWriteCheckpointPage(p->cs, a, CS_INDEX_PAGE_HEADER_SIZE+n*nSize,
-                             &p->aLevel[level].maxHash, &p->iWrite, &ref);
-  if( rc!=SQLITE_OK ) return rc;
-  p->aLevel[level].n = 0;
-  level++;
+  if( level>=32 ) return SQLITE_TOOBIG;
   n = p->aLevel[level].n++;
-  a = p->aLevel[level].aBody+CS_INDEX_PAGE_HEADER_SIZE+n*CS_INDEX_CHILD_SIZE;
-  memcpy(a, ref.maxHash.data, PROLLY_HASH_SIZE);
-  CS_WRITE_I64(a+PROLLY_HASH_SIZE, ref.offset);
-  CS_WRITE_U32(a+PROLLY_HASH_SIZE+8, ref.size);
-  memcpy(a+PROLLY_HASH_SIZE+12, ref.bodyHash.data, PROLLY_HASH_SIZE);
-  p->aLevel[level].maxHash = ref.maxHash;
+  a = p->aLevel[level].aBody + CS_INDEX_PAGE_HEADER_SIZE + n*CS_INDEX_CHILD_SIZE;
+  memcpy(a, pRef->maxHash.data, PROLLY_HASH_SIZE);
+  CS_WRITE_I64(a+PROLLY_HASH_SIZE, pRef->offset);
+  CS_WRITE_U32(a+PROLLY_HASH_SIZE+8, pRef->size);
+  memcpy(a+PROLLY_HASH_SIZE+12, pRef->bodyHash.data, PROLLY_HASH_SIZE);
+  p->aLevel[level].maxHash = pRef->maxHash;
   if( p->aLevel[level].n==(CS_INDEX_PAGE_SIZE-CS_INDEX_PAGE_HEADER_SIZE)/CS_INDEX_CHILD_SIZE ){
     return csCheckpointFlushLevel(p, level);
   }
   return SQLITE_OK;
 }
 
+static int csCheckpointFlushLevel(CsCheckpointBuilder *p, int level){
+  CsCheckpointPageRef ref;
+  int n, rc;
+  u8 *a;
+  if( level>=31 ) return SQLITE_TOOBIG;
+  n = p->aLevel[level].n;
+  a = p->aLevel[level].aBody;
+  CS_WRITE_U32(a, CS_INDEX_PAGE_INTERNAL_MAGIC);
+  CS_WRITE_U32(a+4, n);
+  rc = csCheckpointWriterAppend(p->pWriter, a,
+      CS_INDEX_PAGE_HEADER_SIZE+n*CS_INDEX_CHILD_SIZE,
+      0, &p->aLevel[level].maxHash, &ref);
+  if( rc!=SQLITE_OK ) return rc;
+  p->aLevel[level].n = 0;
+  return csCheckpointPushChild(p, level+1, &ref);
+}
+
+static int csCheckpointFlushLeaves(CsCheckpointBuilder *p){
+  const u8 *apData[CS_CP_LEAF_BATCH];
+  int anData[CS_CP_LEAF_BATCH], i, rc;
+  ProllyHash aHash[CS_CP_LEAF_BATCH];
+  if( p->nLeaf==0 ) return SQLITE_OK;
+  for(i=0; i<p->nLeaf; i++){
+    u8 *a = p->aLeaf[i].aBody;
+    int n = p->aLeaf[i].n;
+    CS_WRITE_U32(a, CS_INDEX_PAGE_LEAF_MAGIC);
+    CS_WRITE_U32(a+4, n);
+    apData[i] = a;
+    anData[i] = CS_INDEX_PAGE_HEADER_SIZE + n*CHUNK_INDEX_ENTRY_SIZE;
+  }
+  prollyHashComputeMany(apData, anData, p->nLeaf, aHash);
+  for(i=0; i<p->nLeaf; i++){
+    CsCheckpointPageRef ref;
+    rc = csCheckpointWriterAppend(p->pWriter, apData[i], anData[i],
+                                  &aHash[i], &p->aLeaf[i].maxHash, &ref);
+    if( rc==SQLITE_OK ) rc = csCheckpointPushChild(p, 1, &ref);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  p->nLeaf = 0;
+  p->aLeaf[0].n = 0;
+  return SQLITE_OK;
+}
+
 static int csWriteCheckpointTree(
-  ChunkStore *cs, ChunkIndexSpool *pIndex, i64 *piWrite, CsCheckpointPageRef *pRoot
+  CsCheckpointWriter *pWriter, ChunkIndexSpool *pIndex, CsCheckpointPageRef *pRoot
 ){
+  const int maxLeaf = (CS_INDEX_PAGE_SIZE-CS_INDEX_PAGE_HEADER_SIZE)/CHUNK_INDEX_ENTRY_SIZE;
   CsCheckpointBuilder *p = sqlite3_malloc64(sizeof(*p));
-  int i;
-  int rc = SQLITE_OK;
+  int i, rc = SQLITE_OK;
   if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
-  p->cs = cs;
-  p->iWrite = *piWrite;
+  p->pWriter = pWriter;
   for(i=0; rc==SQLITE_OK && i<csIndexSpoolCount(pIndex); i++){
     ChunkIndexEntry e;
+    int cur = p->nLeaf;
     rc = csIndexSpoolGet(pIndex, i, &e);
     if( rc!=SQLITE_OK ) break;
     csSerializeCheckpointEntry(
-        p->aLevel[0].aBody+CS_INDEX_PAGE_HEADER_SIZE
-        +p->aLevel[0].n*CHUNK_INDEX_ENTRY_SIZE, &e);
-    p->aLevel[0].maxHash = e.hash;
-    p->aLevel[0].n++;
-    if( p->aLevel[0].n==(CS_INDEX_PAGE_SIZE-CS_INDEX_PAGE_HEADER_SIZE)/CHUNK_INDEX_ENTRY_SIZE ){
-      rc = csCheckpointFlushLevel(p, 0);
+        p->aLeaf[cur].aBody + CS_INDEX_PAGE_HEADER_SIZE
+        + p->aLeaf[cur].n*CHUNK_INDEX_ENTRY_SIZE, &e);
+    p->aLeaf[cur].maxHash = e.hash;
+    if( ++p->aLeaf[cur].n==maxLeaf ){
+      if( ++p->nLeaf==CS_CP_LEAF_BATCH ) rc = csCheckpointFlushLeaves(p);
+      else p->aLeaf[p->nLeaf].n = 0;
     }
   }
-  if( rc==SQLITE_OK && p->aLevel[0].n>0 ) rc = csCheckpointFlushLevel(p, 0);
+  if( rc==SQLITE_OK && p->aLeaf[p->nLeaf].n>0 ) p->nLeaf++;
+  if( rc==SQLITE_OK && p->nLeaf>0 ) rc = csCheckpointFlushLeaves(p);
   for(i=1; rc==SQLITE_OK && i<32; i++){
     int j, above = 0;
     const u8 *a;
@@ -307,17 +355,15 @@ static int csWriteCheckpointTree(
     break;
   }
   if( rc==SQLITE_OK && i==32 ) rc = SQLITE_CORRUPT;
-  *piWrite = p->iWrite;
   sqlite3_free(p);
   return rc;
 }
 
-typedef struct CsCheckpointNew CsCheckpointNew;
-struct CsCheckpointNew {
+typedef struct CsCheckpointNew {
   ChunkIndexSpool *pSpool;
   i64 iMinOffset;
   int n;
-};
+} CsCheckpointNew;
 
 static int csCheckpointCountNew(void *pCtx, const ChunkIndexEntry *e){
   CsCheckpointNew *p = pCtx;
@@ -347,27 +393,15 @@ static int csCheckpointSpoolFrom(ChunkStore *cs, i64 iFrom,
 
 int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
   ChunkIndexSpool *pIndex = 0;
-  CsCheckpointPageRef root;
-  CsCheckpointPageRef dir;
+  CsCheckpointWriter *pWriter = 0;
+  CsCheckpointPageRef root, dir;
   CsCheckpointNew count;
   ChunkIndexRun aRun[CS_INDEX_MAX_RUNS];
   u8 aDir[8+CS_INDEX_MAX_RUNS*CS_INDEX_DIR_RUN_SIZE];
-  int nDir;
-  int nRun;
-  int nKeep;
-  i64 nMerged;
-  i64 nTotal = 0;
-  int nIndex = 0;
-  int i;
-  i64 iFrom;
-  i64 iCheckpoint;
-  i64 iDataEnd;
-  i64 iWrite;
-  i64 iRoot;
-  i64 iRootEnd;
-  i64 iNext;
   u8 aRoot[1 + CHUNK_MANIFEST_SIZE];
-  int rc;
+  int nDir, nRun, nKeep, nIndex = 0, i, rc;
+  i64 nMerged, nTotal = 0, iFrom, iCheckpoint, iDataEnd, iWrite;
+  i64 iRoot, iRootEnd, iNext;
 
   *pWritten = 0;
   nRun = CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic)
@@ -400,9 +434,17 @@ int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
     rc = SQLITE_TOOBIG;
     goto checkpoint_done;
   }
+  pWriter = sqlite3_malloc64(sizeof(*pWriter));
+  if( !pWriter ){
+    rc = SQLITE_NOMEM;
+    goto checkpoint_done;
+  }
   iDataEnd = cs->file.iFileSize;
-  iWrite = iDataEnd;
-  rc = csWriteCheckpointTree(cs, pIndex, &iWrite, &root);
+  pWriter->cs = cs;
+  pWriter->iBufOff = iDataEnd;
+  pWriter->iWrite = iDataEnd;
+  pWriter->nBuf = 0;
+  rc = csWriteCheckpointTree(pWriter, pIndex, &root);
   if( rc!=SQLITE_OK ) goto checkpoint_rollback;
   aRun[nKeep].iRootOffset = root.offset;
   aRun[nKeep].nRootSize = root.size;
@@ -421,8 +463,10 @@ int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
     CS_WRITE_I64(p+16+PROLLY_HASH_SIZE, aRun[i].iDataEnd);
   }
   nDir = 8+nRun*CS_INDEX_DIR_RUN_SIZE;
-  rc = csWriteCheckpointPage(cs, aDir, nDir, &root.maxHash, &iWrite, &dir);
+  rc = csCheckpointWriterAppend(pWriter, aDir, nDir, 0, &root.maxHash, &dir);
+  if( rc==SQLITE_OK ) rc = csCheckpointWriterFlush(pWriter);
   if( rc!=SQLITE_OK ) goto checkpoint_rollback;
+  iWrite = pWriter->iWrite;
   rc = csSyncFile(cs);
   if( rc!=SQLITE_OK ) goto checkpoint_rollback;
 
@@ -452,15 +496,18 @@ int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
   cs->file.iFileSize = iNext;
   cs->wal.nWalData = iRootEnd - cs->wal.iWalOffset;
   cs->wal.cleanCloseMarker = 1;
+  cs->bTailVerifiedUnderLock = 0;
   *pWritten = 1;
   rc = SQLITE_OK;
   goto checkpoint_done;
 
 checkpoint_rollback:
+  cs->bTailVerifiedUnderLock = 0;
   (void)sqlite3OsTruncate(cs->file.pFile, iDataEnd);
   (void)csSyncFile(cs);
 
 checkpoint_done:
+  sqlite3_free(pWriter);
   csIndexSpoolFree(pIndex);
   return rc;
 }

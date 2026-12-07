@@ -439,6 +439,7 @@ static void indexTestHash(ProllyHash *h, int i){
 static sqlite3_vfs *pSpoolVfs;
 static sqlite3_io_methods spoolMethods;
 static int (*xSpoolRead)(sqlite3_file*, void*, int, sqlite3_int64);
+static int nSpoolOpen;
 static int nSpoolRead;
 static int failNextSpoolRead;
 
@@ -457,6 +458,7 @@ static int spoolOpen(
 ){
   int rc = pSpoolVfs->xOpen(pSpoolVfs, path, f, flags, out);
   (void)vfs;
+  nSpoolOpen++;
   if( rc==SQLITE_OK ){
     spoolMethods = *f->pMethods;
     xSpoolRead = spoolMethods.xRead;
@@ -557,6 +559,63 @@ static void test_index_spool_bounds(void){
     check("spool_edge_and_missing_hashes_with_512kib", rc==SQLITE_OK);
     csIndexSpoolFree(p);
     sqlite3_hard_heap_limit64(oldLimit);
+  }
+}
+
+static void test_index_spool_in_ram(void){
+  static const int sizes[] = {0, 1, 127, 8192};
+  sqlite3_vfs vfs;
+  int k;
+  pSpoolVfs = sqlite3_vfs_find(0);
+  vfs = *pSpoolVfs;
+  vfs.xOpen = spoolOpen;
+  for(k=0; k<(int)(sizeof(sizes)/sizeof(sizes[0])); k++){
+    ChunkIndexSpool *p = 0;
+    ChunkIndexEntry e;
+    int n = sizes[k], i, rc, opensBefore = nSpoolOpen, readsBefore = nSpoolRead;
+    rc = csIndexSpoolInit(&vfs, &p);
+    for(i=0; rc==SQLITE_OK && i<n; i++){
+      int key = (int)(((sqlite3_int64)i*7919) % (n>0 ? n : 1));
+      indexTestHash(&e.hash, key);
+      e.offset = key + CHUNK_MANIFEST_SIZE;
+      e.size = key;
+      rc = csIndexSpoolAdd(p, &e);
+    }
+    if( rc==SQLITE_OK ) rc = csIndexSpoolFinish(p);
+    check("spool_in_ram_no_disk_io",
+          rc==SQLITE_OK && nSpoolOpen==opensBefore && nSpoolRead==readsBefore
+          && csIndexSpoolCount(p)==n);
+    for(i=0; rc==SQLITE_OK && i<n; i++){
+      ProllyHash h;
+      int found = -1;
+      indexTestHash(&h, i);
+      rc = csIndexSpoolGet(p, i, &e);
+      if( rc==SQLITE_OK && (memcmp(&e.hash, &h, sizeof(h))!=0
+       || e.offset!=i+CHUNK_MANIFEST_SIZE || e.size!=i) ) rc = SQLITE_ERROR;
+      if( rc==SQLITE_OK && (i==0 || i==n-1 || (i%127)==0) ){
+        rc = csIndexSpoolFind(p, &h, &found);
+        if( rc==SQLITE_OK && found!=i ) rc = SQLITE_ERROR;
+      }
+    }
+    check("spool_in_ram_sorted_and_searchable",
+          rc==SQLITE_OK && nSpoolOpen==opensBefore && nSpoolRead==readsBefore);
+    csIndexSpoolFree(p);
+  }
+  {
+    ChunkIndexSpool *p = 0;
+    ChunkIndexEntry e;
+    int i, rc, opensBefore = nSpoolOpen;
+    rc = csIndexSpoolInit(&vfs, &p);
+    for(i=0; rc==SQLITE_OK && i<8193; i++){
+      indexTestHash(&e.hash, 8192 - i);
+      e.offset = i + CHUNK_MANIFEST_SIZE;
+      e.size = i;
+      rc = csIndexSpoolAdd(p, &e);
+    }
+    if( rc==SQLITE_OK ) rc = csIndexSpoolFinish(p);
+    check("spool_spills_at_8193",
+          rc==SQLITE_OK && nSpoolOpen>opensBefore && csIndexSpoolCount(p)==8193);
+    csIndexSpoolFree(p);
   }
 }
 
@@ -937,6 +996,7 @@ int main(void){
   test_gc_live_allocation_budget();
   test_index_spool();
   test_index_spool_bounds();
+  test_index_spool_in_ram();
   test_index_spool_read_error();
   test_index_over_2gib();
 

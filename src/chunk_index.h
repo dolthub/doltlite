@@ -74,6 +74,11 @@ struct ChunkIndex {
   i64 iIndexOffset;
   i64 nIndexSize;
   ChunkIndexLazy lazy;
+  u64 *aBloom;
+  u32 nBloomMask;
+  const ChunkIndexEntry *pBloomFor;
+  int nBloomFor;
+  u64 bloomTag;
 };
 
 void chunkIndexGetEntries(const ChunkIndex *idx, int *pn, const ChunkIndexEntry **par);

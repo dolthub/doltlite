@@ -227,6 +227,13 @@ jobs:
           exit 1
         fi
 
+    - name: Strip debug information from Linux binaries
+      if: runner.os == 'Linux'
+      run: |
+        strip --strip-debug \
+          build/doltlite build/doltlite-remotesrv \
+          build/libdoltlite.a build/libdoltlite.so
+
     - name: Package CLI tools (Unix)
       if: runner.os != 'Windows'
       shell: bash
@@ -272,12 +279,29 @@ jobs:
         cp src/doltlite_remotesrv.h "${DIR}/doltlite_remotesrv.h" 2>/dev/null || true
         cp build/libdoltlite${{ matrix.static_ext }} "${DIR}/" 2>/dev/null || true
         cp build/libdoltlite${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
-        cp -P build/libdoltlite.so.0 "${DIR}/" 2>/dev/null || true
-        if command -v zip >/dev/null 2>&1; then
+        if [ "$RUNNER_OS" = Linux ]; then
+          cp -P build/libdoltlite.so.0 "${DIR}/"
+          zip -yr "${DIR}.zip" "${DIR}"
+        elif command -v zip >/dev/null 2>&1; then
           zip -r "${DIR}.zip" "${DIR}"
         else
           7z a "${DIR}.zip" "${DIR}"
         fi
+
+    - name: Smoke test Linux library ZIP
+      if: runner.os == 'Linux'
+      run: |
+        VERSION=${GITHUB_REF_NAME#v}
+        DIR="doltlite-lib-${{ matrix.target }}-${VERSION}"
+        smoke_dir="$(mktemp -d)"
+        trap 'rm -rf "$smoke_dir"' EXIT
+        unzip -q "${DIR}.zip" -d "$smoke_dir"
+        bundle="$smoke_dir/$DIR"
+        test -f "$bundle/libdoltlite.a"
+        test -f "$bundle/libdoltlite.so"
+        test "$(readlink "$bundle/libdoltlite.so.0")" = libdoltlite.so
+        ln -s doltlite.h "$bundle/sqlite3.h"
+        DOLTLITE_CHECK_CLI=0 bash test/assert_doltlite_artifacts.sh "$bundle"
 
     # Debian packages — built only on Linux. nfpm reads the per-package
     # yaml configs in packaging/nfpm/, substitutes ${VERSION} and ${PKG_ARCH}

@@ -164,4 +164,33 @@ ok" "$DB"
   done
 fi
 
+# Adaptive zero-tail growth: consecutive refills grow 1 MiB -> 2 MiB -> 4 MiB.
+# Verify peer read-only open, crash recovery, and clean close reclaim a 4 MiB tail.
+seed
+big_inserts() {
+  local i
+  for i in $(seq "$1" "$2"); do echo "INSERT INTO t VALUES($i, hex(randomblob(24000)));"; done
+}
+out=$( { big_inserts 1 110
+         echo ".shell sh $ROOT/size.sh"
+         echo ".shell sh $ROOT/peer.sh 'SELECT count(*) FROM t'"
+         big_inserts 111 115
+       } | "$DOLTLITE" "$DB" 2>&1 )
+during=$(printf '%s\n' "$out" | sed -n 1p)
+peer_cnt=$(printf '%s\n' "$out" | sed -n 2p)
+closed=$(size)
+dltest_assert_equal "adaptive_tail_peer_reads" "$peer_cnt" "111"
+dltest_assert_int_ge "adaptive_tail_grew_past_2mib" "$((during - closed))" 2100000
+run_test "adaptive_tail_after_close" "SELECT count(*) FROM t; PRAGMA integrity_check;" "116
+ok" "$DB"
+
+# Foreign 4 MiB zero tail (matching CS_ZERO_TAIL_MAX_BYTES) is still recognized and reclaimed.
+seed
+base=$(size)
+dd if=/dev/zero bs=65536 count=64 2>/dev/null >>"$DB"
+run_test "foreign_4mib_zero_tail_reads" "SELECT count(*) FROM t; PRAGMA integrity_check;" "1
+ok" "$DB"
+run_test "foreign_4mib_zero_tail_writes" "INSERT INTO t VALUES(1,'one'); SELECT count(*) FROM t;" "2" "$DB"
+dltest_assert_int_in "foreign_4mib_zero_tail_reclaimed" "$(size)" "$base" $((base+TAIL))
+
 dltest_finish

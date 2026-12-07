@@ -292,14 +292,32 @@ static int descendToChild(ProllyCursor *cur, int childSlot,
   assert( childSlot>=0 && childSlot<(int)pParent->node.nItems );
   assert( PROLLY_GET_U32((const u8*)&pParent->node.aValOff[childSlot])
           == (u32)childSlot * PROLLY_HASH_SIZE );
-  memcpy(childHash.data,
-         pParent->node.pValData + (size_t)childSlot * PROLLY_HASH_SIZE,
-         PROLLY_HASH_SIZE);
 
   if( cur->iLevel+1>=PROLLY_CURSOR_MAX_DEPTH ){
     prollyCursorReleaseAll(cur);
     return SQLITE_CORRUPT;
   }
+
+  if( !cur->pStore->pChunkSource ){
+    pChild = prollyCacheGetChild(cur->pCache, pParent, childSlot,
+                                 cur->bLargeScan, cur->bAllowPrefix);
+    if( pChild ){
+      if( !cur->bLargeScan && pChild->node.level>0 && !pChild->bPointInternal ){
+        prollyCacheNotePointRead(cur->pCache, pChild);
+      }
+      if( cur->bAllowPrefix ) pChild->bAllowPrefix = 1;
+      if( cur->bWriteScan ) pChild->bScanOnly |= PROLLY_CACHE_SCAN_KEEP;
+      cur->iLevel++;
+      cur->aLevel[cur->iLevel].pEntry = pChild;
+      cur->aLevel[cur->iLevel].idx = childIdx;
+      if( ppChild ) *ppChild = pChild;
+      return SQLITE_OK;
+    }
+  }
+
+  memcpy(childHash.data,
+         pParent->node.pValData + (size_t)childSlot * PROLLY_HASH_SIZE,
+         PROLLY_HASH_SIZE);
   cur->iLevel++;
 
   rc = loadNode(cur, &childHash, &pChild);
@@ -311,6 +329,9 @@ static int descendToChild(ProllyCursor *cur, int childSlot,
     prollyCacheRelease(cur->pCache, pChild);
     prollyCursorReleaseAll(cur);
     return SQLITE_CORRUPT;
+  }
+  if( !cur->pStore->pChunkSource ){
+    prollyCacheSetChild(cur->pCache, pParent, childSlot, pChild);
   }
 
   cur->aLevel[cur->iLevel].pEntry = pChild;
@@ -631,11 +652,14 @@ static int cursorSeekDescend(
 
     if( cur->iLevel < oldLevel ){
       ProllyCacheEntry *pNext = cur->aLevel[cur->iLevel + 1].pEntry;
-      const u8 *pChildHash = pEntry->node.pValData + (size_t)idx * PROLLY_HASH_SIZE;
       assert( PROLLY_GET_U32((const u8*)&pEntry->node.aValOff[idx])
               == (u32)idx * PROLLY_HASH_SIZE );
       if( pNext
-       && memcmp(pNext->hash.data, pChildHash, PROLLY_HASH_SIZE)==0
+       && ((pEntry->childGen==cur->pCache->evictGen
+            && pEntry->apChild[idx]==pNext)
+           || memcmp(pNext->hash.data,
+                     pEntry->node.pValData + (size_t)idx * PROLLY_HASH_SIZE,
+                     PROLLY_HASH_SIZE)==0)
        && pNext->node.level==pEntry->node.level - 1
        && (!pNext->node.nValuePrefix || cur->bAllowPrefix)
        && (pNext->node.nDataPhys==pNext->node.nData || cur->bAllowSparse) ){

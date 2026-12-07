@@ -118,12 +118,13 @@
 # define CS_WAL_CHECKPOINT_BYTES  (8*1024*1024)
 #endif
 #ifndef CS_WAL_CHECKPOINT_CHUNKS
-# define CS_WAL_CHECKPOINT_CHUNKS 2048
+# define CS_WAL_CHECKPOINT_CHUNKS 4096
 #endif
 
-/* A run of small commits zero-fills this much past the logical end, so the
-** commits that follow overwrite written blocks instead of growing the file:
-** syncing a file that grew costs a filesystem journal commit as well.
+/* A run of small commits zero-fills past the logical end (growing adaptively
+** up to CS_ZERO_TAIL_MAX_BYTES on consecutive refills), so the commits that
+** follow overwrite written blocks instead of growing the file: syncing a file
+** that grew costs a filesystem journal commit as well.
 ** Larger batches gain nothing and append as before.
 ** The inherited suites that testfixture runs measure the file and count
 ** its writes, so that build appends as stock expects. */
@@ -133,7 +134,8 @@
 # define CS_ZERO_TAIL_ENABLED   1
 #endif
 #define CS_ZERO_TAIL_BYTES      (1024*1024)
-#define CS_ZERO_TAIL_MAX_COMMIT 65536
+#define CS_ZERO_TAIL_MAX_BYTES  (4*1024*1024)
+#define CS_ZERO_TAIL_MAX_COMMIT (128*1024)
 /* Minimum zero-tail probe; larger sectors scale up to CS_MAX_SECTOR_SIZE. */
 #define CS_ZERO_TAIL_PROBE      4096
 #define CS_MIN_SECTOR_SIZE      512
@@ -417,8 +419,11 @@ struct ChunkStore {
   u8 bTailTrusted;        /* Under the publish lock this handle saw nothing
                           ** past the logical end but zeros. Live writers
                           ** keep that true; a reload forgets it. */
-  u8 nTailStreak;         /* Consecutive small commits that grew the file */
+  u8 bTailVerifiedUnderLock; /* Under current graph lock, no record found in
+                             ** [iFileSize, iTailVerifiedSize). */
+  u8 nTailStreak;         /* Consecutive small commits / refills */
   u8 bTailFull;           /* Zero-fill hit a size limit: stop trying */
+  i64 iTailVerifiedSize;  /* Physical size verified under current graph lock */
   u8 corruptHeader;       /* Header failed its seal or bounds: nothing was
                           ** served, so a reload must not adopt it as empty */
   u8 notADatabase;        /* Wrong/missing magic. Open succeeds; first use

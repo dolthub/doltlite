@@ -129,7 +129,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
                  + sqlite3_msize(p->pPacked);
     }
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild);
   }
   for(p=pCache->rowHead.pLruNext; p!=&pCache->rowTail; p=p->pLruNext){
     if( p->pPacked ) nShared++;
@@ -139,7 +139,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
                  + sqlite3_msize(p->pPacked);
     }
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild);
   }
   for(p=pCache->wideHead.pLruNext; p!=&pCache->wideTail; p=p->pLruNext){
     sqlite3_int64 nEntry = sqlite3_msize(p)
@@ -149,7 +149,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
     if( p->bWideFull ) nWideFull += nEntry;
     else bWideOutside = 1;
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild);
   }
   for(p=pCache->prefixHead.pLruNext; p!=&pCache->prefixTail; p=p->pLruNext){
     if( p->pPacked ) nShared++;
@@ -159,7 +159,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
                  + sqlite3_msize(p->pPacked);
     }
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild);
   }
   for(p=pCache->internalHead.pLruNext; p!=&pCache->internalTail;
       p=p->pLruNext){
@@ -168,7 +168,8 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked);
     }
-    nInternal += sqlite3_msize(p) + sqlite3_msize(p->pData);
+    nInternal += sqlite3_msize(p) + sqlite3_msize(p->pData)
+               + sqlite3_msize(p->apChild);
   }
   n += nInternal;
   check("shared-prefix entry count", nShared==pCache->nSharedPrefix);
@@ -1825,6 +1826,158 @@ static void testOwnedBounds(void){
   prollyCacheFree(&cache);
 }
 
+static void testDirectChildPtrs(void){
+  ProllyCache cache;
+  ProllyStats stats;
+  ProllyCacheEntry *pParent, *pChild, *pHit, *pOther, *pTrans;
+  ProllyNodeBuilder b;
+  ProllyHash hChild, hTrans;
+  u8 key[8];
+  u8 *pData = 0, *pFullData = 0;
+  int nData = 0, rc = SQLITE_OK, i;
+  u64 genBefore;
+  sqlite3_int64 nBefore = sqlite3_memory_used();
+
+  memset(&stats, 0, sizeof(stats));
+  check("init child-ptr cache", prollyCacheInit(&cache, 512*1024)==SQLITE_OK);
+  cache.pStats = &stats;
+  check("initial evictGen is nonzero", cache.evictGen==1);
+
+  pParent = putPointInternalNode(&cache, 100);
+  pChild = putNode(&cache, 101, 256);
+  check("alloc parent and child", pParent!=0 && pChild!=0);
+  if( !pParent || !pChild ){
+    if( pParent ) prollyCacheRelease(&cache, pParent);
+    if( pChild ) prollyCacheRelease(&cache, pChild);
+    prollyCacheFree(&cache);
+    return;
+  }
+
+  /* Populate direct child slot and verify fast-path hit + byte accounting. */
+  check("miss before apChild set",
+      prollyCacheGetChild(&cache, pParent, 0, 0, 0)==0);
+  prollyCacheSetChild(&cache, pParent, 0, pChild);
+  check("apChild allocated and synced",
+      pParent->apChild!=0 && pParent->childGen==cache.evictGen);
+  check("apChild accounted in nByte and nInternal",
+      cache.nByte==cacheBytes(&cache));
+
+  pHit = prollyCacheGetChild(&cache, pParent, 0, 0, 0);
+  check("direct child hit returns exact entry and bumps nRef/stats",
+      pHit==pChild && pChild->nRef==2 && stats.nCacheHit==1);
+  prollyCacheRelease(&cache, pHit);
+
+  /* Transient child must never be stored in apChild. */
+  hTrans = nodeHash(102);
+  prollyEncodeIntKey(102, key);
+  prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+  check("build transient child",
+      prollyNodeBuilderAdd(&b, key, sizeof(key), key, sizeof(key))==SQLITE_OK
+      && prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+  prollyNodeBuilderFree(&b);
+  pTrans = prollyCachePutTransientOwned(&hTrans, pData, nData, nData, &rc);
+  check("create transient child", pTrans!=0 && rc==SQLITE_OK);
+  if( pTrans ){
+    prollyCacheSetChild(&cache, pParent, 1, pTrans);
+    check("transient child ignored by apChild",
+        prollyCacheGetChild(&cache, pParent, 1, 0, 0)==0);
+    prollyCacheRelease(&cache, pTrans);
+  }
+
+  /* Prefix-vs-full safety: prefix child served only when bPrefix=1. */
+  pChild->node.nValuePrefix = 16;
+  check("prefix child rejected when bPrefix=0",
+      prollyCacheGetChild(&cache, pParent, 0, 0, 0)==0);
+  pHit = prollyCacheGetChild(&cache, pParent, 0, 0, 1);
+  check("prefix child allowed when bPrefix=1", pHit==pChild);
+  if( pHit ) prollyCacheRelease(&cache, pHit);
+
+  /* Replacing prefix child with a full entry bumps evictGen and invalidates
+  ** stale apChild immediately. */
+  genBefore = cache.evictGen;
+  hChild = pChild->hash;
+  pFullData = (u8*)sqlite3_malloc64((u64)pChild->node.nData + PROLLY_NODE_BUFFER_SLOP);
+  check("alloc pre-padded replacement buf", pFullData!=0);
+  if( pFullData ){
+    memcpy(pFullData, pChild->pData, (size_t)pChild->node.nData);
+    memset(pFullData + pChild->node.nData, 0xaa, PROLLY_NODE_BUFFER_SLOP);
+    pOther = prollyCachePutOwned(&cache, &hChild, pFullData,
+                                 pChild->node.nData, &rc);
+    check("replace prefix with full entry", pOther!=0 && pOther!=pChild);
+    check("replacement bumps evictGen and invalidates apChild",
+        cache.evictGen!=genBefore
+        && prollyCacheGetChild(&cache, pParent, 0, 0, 1)==0);
+    if( pOther ){
+      int bSlopZero = 1;
+      for(i=0; i<PROLLY_NODE_BUFFER_SLOP; i++){
+        if( pOther->pData[pOther->node.nData + i]!=0 ) bSlopZero = 0;
+      }
+      check("pre-padded buffer slop bytes zeroed", bSlopZero);
+      prollyCacheRelease(&cache, pOther);
+    }
+  }
+  prollyCacheRelease(&cache, pChild);
+
+  /* Repopulate after eviction cooldown, then verify pressure eviction and
+  ** shrink both invalidate apChild cleanly. */
+  pChild = prollyCacheGet(&cache, &hChild);
+  check("reload replacement child", pChild!=0);
+  if( pChild ){
+    for(i=0; i<32; i++){
+      prollyCacheSetChild(&cache, pParent, 0, pChild);
+    }
+    check("apChild repopulates after cooldown",
+        pParent->childGen==cache.evictGen
+        && prollyCacheGetChild(&cache, pParent, 0, 0, 0)==pChild);
+    prollyCacheRelease(&cache, pChild);
+
+    /* Eviction via budget reduction bumps evictGen and invalidates apChild. */
+    prollyCacheRelease(&cache, pChild);
+    pOther = putNode(&cache, 104, 4000);
+    if( pOther ) prollyCacheRelease(&cache, pOther);
+    genBefore = cache.evictGen;
+    prollyCacheSetBudget(&cache, 4096);
+    check("budget eviction bumps evictGen and invalidates apChild",
+        cache.evictGen!=genBefore
+        && prollyCacheGetChild(&cache, pParent, 0, 0, 0)==0);
+
+    /* Restore budget, reload, repopulate, then test prollyCacheShrink. */
+    prollyCacheSetBudget(&cache, 512*1024);
+    pChild = putNode(&cache, 103, 256);
+    check("insert fresh child after budget restore", pChild!=0);
+    if( pChild ){
+      for(i=0; i<32; i++){
+        prollyCacheSetChild(&cache, pParent, 0, pChild);
+      }
+      check("apChild repopulates after budget restore",
+          pParent->childGen==cache.evictGen
+          && prollyCacheGetChild(&cache, pParent, 0, 0, 0)==pChild);
+      prollyCacheRelease(&cache, pChild);
+      prollyCacheRelease(&cache, pChild);
+      genBefore = cache.evictGen;
+      prollyCacheShrink(&cache);
+      check("shrink bumps evictGen and invalidates apChild",
+          cache.evictGen!=genBefore
+          && prollyCacheGetChild(&cache, pParent, 0, 0, 0)==0);
+    }
+  }
+  prollyCacheRelease(&cache, pParent);
+  check("direct child cache accounting", cache.nByte==cacheBytes(&cache));
+
+  /* Verify hash table grows at load factor 1.0 (17 entries -> >=32 buckets). */
+  prollyCacheShrink(&cache);
+  for(i=1; i<=17; i++){
+    pOther = putNode(&cache, 500+i, 64);
+    if( pOther ) prollyCacheRelease(&cache, pOther);
+  }
+  check("hash table grows at load factor 1.0", cache.nBucket>=32);
+  check("load factor accounting", cache.nByte==cacheBytes(&cache));
+
+  prollyCacheFree(&cache);
+  check("direct child ptrs release all allocations",
+      sqlite3_memory_used()==nBefore);
+}
+
 int main(void){
   char zPath[160];
   sqlite3 *db = 0;
@@ -1941,5 +2094,6 @@ int main(void){
   testPointReadLeavesNotCompacted();
   testWideReleaseScanAccounting();
   testOwnedBounds();
+  testDirectChildPtrs();
   return dlTestSummary();
 }
