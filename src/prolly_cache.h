@@ -13,16 +13,18 @@
 #define PROLLY_CACHE_SCAN_ONLY 0x01
 #define PROLLY_CACHE_SCAN_KEEP 0x02
 #define PROLLY_CACHE_SCAN_DROP 0x04
+#define PROLLY_CACHE_SCAN_HOLD 16384
 
 typedef struct ProllyCache ProllyCache;
 typedef struct ProllyCacheEntry ProllyCacheEntry;
 
 struct ProllyCacheEntry {
   ProllyHash hash;
-  u8 *pData;
-  u8 *pPacked;
-  ProllyNode node;
   int nRef;
+  ProllyCacheEntry *pHashNext;
+  ProllyCacheEntry **apChild;
+  u64 childGen;
+  u8 *pData;
   u8 bTransient;
   u8 bScanOnly;
   u8 bAllowPrefix;
@@ -30,25 +32,29 @@ struct ProllyCacheEntry {
   u8 bWideFull;
   u8 bWideRow;
   u8 bPointInternal;
+  ProllyNode node;
+  u8 *pPacked;
   void *pBorrow;
   u64 iTouch;
   ProllyCacheEntry *pLruNext;
   ProllyCacheEntry *pLruPrev;
-  ProllyCacheEntry *pHashNext;
 };
 
 struct ProllyCache {
   i64 nMaxByte;
   i64 nByte;
+  u64 evictGen;
+  u32 nEvictCooldown;
+  u32 nScanHold;
   int nUsed;
-  int nSharedPrefix;
   int nBucket;
+  ProllyCacheEntry **aBucket;
+  ProllyStats *pStats;
+  int nSharedPrefix;
+  u32 nReadAheadStarved;
   u64 iClock;
   i64 nWideFull;
   i64 nInternal;
-  u32 nReadAheadStarved;
-  u32 nScanHold;
-  ProllyCacheEntry **aBucket;
   ProllyCacheEntry lruHead;
   ProllyCacheEntry lruTail;
   ProllyCacheEntry prefixHead;
@@ -59,7 +65,6 @@ struct ProllyCache {
   ProllyCacheEntry rowTail;
   ProllyCacheEntry internalHead;
   ProllyCacheEntry internalTail;
-  ProllyStats *pStats;
 };
 
 int prollyCacheInit(ProllyCache *cache, i64 nMaxByte);
@@ -72,6 +77,52 @@ ProllyCacheEntry *prollyCacheGet(ProllyCache *cache, const ProllyHash *hash);
 ProllyCacheEntry *prollyCacheGetPrefix(ProllyCache*, const ProllyHash*, int);
 ProllyCacheEntry *prollyCacheGetForScan(ProllyCache *cache,
                                       const ProllyHash *hash);
+void prollyCacheTouchEntry(ProllyCache *cache, ProllyCacheEntry *entry);
+void prollyCacheSetChild(ProllyCache *cache, ProllyCacheEntry *pParent,
+                         int slot, ProllyCacheEntry *pChild);
+
+/* True when the cache has less than 1/8 of its budget or less than 64 KiB of
+** headroom remaining, so strict LRU order must be maintained on every hit. */
+static SQLITE_INLINE int prollyCacheUnderPressure(const ProllyCache *cache){
+  return cache->nByte > (cache->nMaxByte * 7) / 8
+      || cache->nMaxByte - cache->nByte < 65536;
+}
+
+/* Fast-path child resolution via pParent->apChild when no eviction or
+** compaction has invalidated childGen. Returns NULL on miss or incompatibility
+** so the caller falls back to the full hash-table / chunk-store path. */
+static SQLITE_INLINE ProllyCacheEntry *prollyCacheGetChild(
+  ProllyCache *cache,
+  ProllyCacheEntry *pParent,
+  int slot,
+  int bScan,
+  int bPrefix
+){
+  ProllyCacheEntry *pChild;
+  if( pParent->childGen!=cache->evictGen ) return 0;
+  pChild = pParent->apChild[slot];
+  if( !pChild || !pChild->pData ) return 0;
+  if( pChild->node.nValuePrefix && !bPrefix ) return 0;
+  assert( !pChild->bTransient );
+  if( bScan ){
+    cache->nScanHold = PROLLY_CACHE_SCAN_HOLD;
+  }else{
+    if( cache->nScanHold ) cache->nScanHold--;
+    if( pChild->bScanOnly & (PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP) ){
+      pChild->bScanOnly &= (u8)~(PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP);
+    }
+  }
+  pChild->nRef++;
+  if( pChild->bReadAheadUnused ){
+    if( cache->nReadAheadStarved ) cache->nReadAheadStarved--;
+    pChild->bReadAheadUnused = 0;
+  }
+  if( prollyCacheUnderPressure(cache) ){
+    prollyCacheTouchEntry(cache, pChild);
+  }
+  prollyStatAdd(cache->pStats, nCacheHit, 1);
+  return pChild;
+}
 
 ProllyCacheEntry *prollyCachePutOwned(ProllyCache *cache,
                                       const ProllyHash *hash,
