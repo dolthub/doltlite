@@ -3,6 +3,7 @@
 #include "doltlite_internal.h"
 #include "doltlite_framed.h"
 #include "vdbeInt.h"
+#include "prolly_addrmap.h"
 
 #include <string.h>
 
@@ -51,22 +52,6 @@ static int dlReadU16Name(DlByteReader *r, char **pz){
   return SQLITE_OK;
 }
 
-static int dlReadFramedHeader(DlByteReader *r, u8 m0, u8 m1,
-                              u8 m2, u8 ver, int *pnTables){
-  int a = dlReadU8(r), b = dlReadU8(r), c = dlReadU8(r), v = dlReadU8(r);
-  int n = dlReadU16(r);
-  if( r->err || a!=m0 || b!=m1 || c!=m2 || v!=ver ) return SQLITE_CORRUPT;
-  *pnTables = n;
-  return SQLITE_OK;
-}
-
-static void dlWriteBytes(DlByteWriter *w, const u8 *p, int n){
-  if( dlWriterReserve(w, n) ){
-    if( n>0 ) memcpy(w->p, p, n);
-    w->p += n;
-  }
-}
-
 static void dlFreeRowArray(
   void *aRows,
   int nRows,
@@ -88,51 +73,12 @@ static int framedReadTableHeader(DlByteReader *pR, char **pzName, int *pnRows){
   int rc = dlReadU16Name(pR, &zName);
   if( rc!=SQLITE_OK ) return rc;
   nr = dlReadU32(pR);
-  if( pR->err || nr<0
-   || (sqlite3_uint64)nr > (sqlite3_uint64)(pR->end - pR->p) ){
+  if( pR->err || nr<0 ){
     sqlite3_free(zName);
     return SQLITE_CORRUPT;
   }
   *pzName = zName;
   *pnRows = nr;
-  return SQLITE_OK;
-}
-
-static int framedReadRowArray(
-  DlByteReader *r,
-  int nr,
-  const DlFramedCodec *pCodec,
-  void **ppRows
-){
-  void *aRows = 0;
-  int j, rc;
-  *ppRows = 0;
-  if( nr>0 || pCodec->bAllocEmpty ){
-    aRows = sqlite3_malloc64(nr ? (sqlite3_uint64)nr * pCodec->szRow : 1);
-    if( !aRows ) return SQLITE_NOMEM;
-    memset(aRows, 0, nr ? (sqlite3_uint64)nr * pCodec->szRow : 1);
-  }
-  for(j=0; j<nr; j++){
-    rc = pCodec->xRead(r, (char*)aRows + (size_t)j * pCodec->szRow);
-    if( rc!=SQLITE_OK ){
-      dlFreeRowArray(aRows, j+1, pCodec->szRow, pCodec->xFree);
-      return rc;
-    }
-  }
-  *ppRows = aRows;
-  return SQLITE_OK;
-}
-
-static int framedSkipRows(
-  DlByteReader *pR,
-  const DlFramedCodec *pCodec,
-  int nRows
-){
-  int j;
-  for(j=0; j<nRows; j++){
-    int rc = pCodec->xSkip(pR, 0);
-    if( rc!=SQLITE_OK ) return rc;
-  }
   return SQLITE_OK;
 }
 
@@ -170,263 +116,9 @@ static const void *framedRowAt(const void *aRows, size_t szRow, int j){
   return (const char*)aRows + (size_t)j * szRow;
 }
 
-static int framedNameEq(
-  const DlFramedCodec *pCodec, const char *zHave, const char *zWant
-){
-  if( !zHave || !zWant ) return 0;
-  return pCodec->bNameNocase
-      ? sqlite3_stricmp(zHave, zWant)==0
-      : strcmp(zHave, zWant)==0;
-}
-
-int dlFramedSerialize(
-  ChunkStore *cs,
-  ProllyHash *pHash,
-  const DlFramedCodec *pCodec,
-  int nTables,
-  size_t szTable,
-  size_t offName,
-  size_t offNRows,
-  size_t offARows,
-  const void *aTables
-){
-  sqlite3_int64 sz = 4 + 2;
-  int i, j, rc;
-  u8 *buf;
-  DlByteWriter w;
-
-  if( nTables<0 || nTables>0xffff ) return SQLITE_TOOBIG;
-  if( nTables>0 && !aTables ) return SQLITE_CORRUPT;
-  for(i=0; i<nTables; i++){
-    const char *zName = framedNameAt(aTables, szTable, offName, i);
-    int nRows = framedNRowsAt(aTables, szTable, offNRows, i);
-    const void *aRows = framedARowsAt(aTables, szTable, offARows, i);
-    size_t nName = zName ? strlen(zName) : 0;
-    int nl;
-    if( nName>0xffff || nRows<0 ) return SQLITE_TOOBIG;
-    if( nRows>0 && !aRows ) return SQLITE_CORRUPT;
-    nl = (int)nName;
-    rc = dlAddSize(&sz, 2 + nl + 4);
-    if( rc!=SQLITE_OK ) return rc;
-    for(j=0; j<nRows; j++){
-      rc = pCodec->xMeasureRow(framedRowAt(aRows, pCodec->szRow, j), &sz);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-  }
-
-  buf = sqlite3_malloc64((sqlite3_uint64)sz);
-  if( !buf ) return SQLITE_NOMEM;
-  dlWriterInit(&w, buf, (int)sz);
-
-  dlWriteFramedHeader(&w, pCodec->m0, pCodec->m1, pCodec->m2, pCodec->ver, nTables);
-  for(i=0; i<nTables; i++){
-    const char *zName = framedNameAt(aTables, szTable, offName, i);
-    int nRows = framedNRowsAt(aTables, szTable, offNRows, i);
-    const void *aRows = framedARowsAt(aTables, szTable, offARows, i);
-    int nl = zName ? (int)strlen(zName) : 0;
-    dlWriteU16Name(&w, zName, nl);
-    dlWriteU32(&w, nRows);
-    for(j=0; j<nRows; j++){
-      pCodec->xWriteRow(&w, framedRowAt(aRows, pCodec->szRow, j));
-    }
-  }
-
-  if( w.err || w.p!=w.end ){
-    sqlite3_free(buf);
-    return SQLITE_CORRUPT;
-  }
-  rc = (pCodec->iPutFaultSim && sqlite3FaultSim(pCodec->iPutFaultSim))
-      ? SQLITE_IOERR
-      : chunkStorePut(cs, buf, (int)sz, pHash);
-  sqlite3_free(buf);
-  return rc;
-}
-
-int dlFramedDeserialize(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  size_t szTable,
-  size_t offName,
-  size_t offNRows,
-  size_t offARows,
-  void **ppTables, int *pnTables,
-  void (*xFreeTables)(void *aTables, int nTables)
-){
-  DlByteReader r;
-  int nTables, i, rc;
-  void *aTables;
-
-  *ppTables = 0;
-  *pnTables = 0;
-  if( !data || nData<(4+2) ) return SQLITE_CORRUPT;
-
-  dlReaderInit(&r, data, nData);
-  if( dlReadFramedHeader(&r, pCodec->m0, pCodec->m1, pCodec->m2, pCodec->ver,
-                         &nTables)!=SQLITE_OK ){
-    return SQLITE_CORRUPT;
-  }
-
-  aTables = sqlite3_malloc(nTables ? nTables * (int)szTable : 1);
-  if( !aTables ) return SQLITE_NOMEM;
-  memset(aTables, 0, nTables ? nTables * (int)szTable : 1);
-
-  for(i=0; i<nTables; i++){
-    void *pTab = (char*)aTables + (size_t)i * szTable;
-    char *zName = 0;
-    int nr = 0;
-    void *aRows = 0;
-    rc = framedReadTableHeader(&r, &zName, &nr);
-    if( rc==SQLITE_OK ){
-      rc = framedReadRowArray(&r, nr, pCodec, &aRows);
-    }
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zName);
-      xFreeTables(aTables, nTables);
-      return rc;
-    }
-    *framedNameSlot(pTab, offName) = zName;
-    *framedNRowsSlot(pTab, offNRows) = nr;
-    *framedARowsSlot(pTab, offARows) = aRows;
-  }
-
-  if( r.err || r.p != r.end ){
-    xFreeTables(aTables, nTables);
-    return SQLITE_CORRUPT;
-  }
-
-  *ppTables = aTables;
-  *pnTables = nTables;
-  return SQLITE_OK;
-}
-
-static int dlFramedLoadNamed(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  const char *zTableName,
-  char **pzName, int *pnRows, void **ppRows, int *pFound
-){
-  DlByteReader r;
-  int nTables, i, rc;
-
-  *pzName = 0;
-  *pnRows = 0;
-  *ppRows = 0;
-  *pFound = 0;
-  if( !data || nData<(4+2) ) return SQLITE_CORRUPT;
-
-  dlReaderInit(&r, data, nData);
-  if( dlReadFramedHeader(&r, pCodec->m0, pCodec->m1, pCodec->m2, pCodec->ver,
-                         &nTables)!=SQLITE_OK ){
-    return SQLITE_CORRUPT;
-  }
-
-  for(i=0; i<nTables; i++){
-    char *zName = 0;
-    int nr = 0;
-    rc = framedReadTableHeader(&r, &zName, &nr);
-    if( rc!=SQLITE_OK ) return rc;
-    if( *pFound==0 && zName && sqlite3_stricmp(zName, zTableName)==0 ){
-      void *aRows = 0;
-      rc = framedReadRowArray(&r, nr, pCodec, &aRows);
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(zName);
-        return rc;
-      }
-      *pzName = zName;
-      *pnRows = nr;
-      *ppRows = aRows;
-      *pFound = 1;
-    }else{
-      sqlite3_free(zName);
-      rc = framedSkipRows(&r, pCodec, nr);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-  }
-
-  if( r.err || r.p != r.end ) return SQLITE_CORRUPT;
-  return SQLITE_OK;
-}
-
-static int framedRewriteOpen(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  u8 **ppOut,
-  DlByteReader *pR,
-  DlByteWriter *pW,
-  int *pnTables
-){
-  if( !data || nData<(4+2) ) return SQLITE_CORRUPT;
-  *ppOut = sqlite3_malloc(nData);
-  if( !*ppOut ) return SQLITE_NOMEM;
-  dlReaderInit(pR, data, nData);
-  if( dlReadFramedHeader(pR, pCodec->m0, pCodec->m1, pCodec->m2, pCodec->ver,
-                         pnTables)!=SQLITE_OK ){
-    sqlite3_free(*ppOut);
-    *ppOut = 0;
-    return SQLITE_CORRUPT;
-  }
-  dlWriterInit(pW, *ppOut, nData);
-  dlWriteFramedHeader(pW, pCodec->m0, pCodec->m1, pCodec->m2, pCodec->ver, 0);
-  return SQLITE_OK;
-}
-
-static int framedRewriteFinish(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  DlByteReader *pR,
-  DlByteWriter *pW,
-  u8 *out,
-  int nOutTables,
-  int bChanged,
-  u8 **ppOut, int *pnOut, int *pnOutTables
-){
-  (void)data; (void)nData;
-  if( pR->err || pR->p != pR->end || pW->err ){
-    sqlite3_free(out);
-    return SQLITE_CORRUPT;
-  }
-  if( !bChanged ){
-    sqlite3_free(out);
-    *ppOut = 0;
-    *pnOut = 0;
-    *pnOutTables = 0;
-    return SQLITE_OK;
-  }
-  {
-    DlByteWriter hw;
-    dlWriterInit(&hw, out, 6);
-    dlWriteFramedHeader(&hw, pCodec->m0, pCodec->m1, pCodec->m2, pCodec->ver,
-                        nOutTables);
-    if( hw.err ){
-      sqlite3_free(out);
-      return SQLITE_CORRUPT;
-    }
-  }
-  *ppOut = out;
-  *pnOut = (int)(pW->p - out);
-  *pnOutTables = nOutTables;
-  return SQLITE_OK;
-}
-
 static int framedRowidCmp(const void *a, const void *b){
   i64 x = *(const i64*)a, y = *(const i64*)b;
   return x<y ? -1 : x>y;
-}
-
-/* aRowid is sorted. Each entry removes at most one row, so equal rowids
-** remove that many identical rows. */
-static int framedTakeRowid(const i64 *aRowid, u8 *aUsed, int nRowid, i64 iRowid){
-  int lo = 0, hi = nRowid;
-  while( lo<hi ){
-    int mid = lo + (hi-lo)/2;
-    if( aRowid[mid]<iRowid ) lo = mid+1; else hi = mid;
-  }
-  while( lo<nRowid && aRowid[lo]==iRowid && aUsed[lo] ) lo++;
-  if( lo<nRowid && aRowid[lo]==iRowid ){
-    aUsed[lo] = 1;
-    return 1;
-  }
-  return 0;
 }
 
 static int dlRowDeletesQueue(void **ppDeletes, const char *zTableName, i64 iRowid){
@@ -471,186 +163,374 @@ static void dlRowDeletesFree(DlRowDeletes *pDel){
   sqlite3_free(pDel);
 }
 
-static void framedCopyRawTable(
-  DlByteWriter *pW,
-  const u8 *pTableStart,
-  const u8 *pTableEnd,
-  int *pnOutTables
+/* Conflicts and constraint violations are each one address map:
+**
+**   'T' name 0                      -> u16 name, u32 row count
+**   'R' name 0 order rowid ordinal  -> the row
+**   'I' name 0 rowid ordinal        -> order
+**
+** `name` is folded when the codec's names are case-insensitive, and the
+** table entry keeps the spelling. `order` is the row's key in its own table,
+** so rows come back in that table's order. Rows that are byte for byte the
+** same share a rowid and differ in the ordinal. The 'I' entries let a row be
+** removed by rowid without reading its table. */
+#define FRAMED_KIND_TABLE 'T'
+#define FRAMED_KIND_ROW   'R'
+#define FRAMED_KIND_ROWID 'I'
+#define FRAMED_SUFFIX     12
+#define FRAMED_CACHE_BYTES (1024*1024)
+
+static int framedKeyAlloc(
+  const DlFramedCodec *pCodec,
+  u8 kind,
+  const char *zName,
+  int nExtra,
+  u8 **ppKey,
+  int *pnPrefix
 ){
-  dlWriteBytes(pW, pTableStart, (int)(pTableEnd - pTableStart));
-  (*pnOutTables)++;
+  size_t nName = zName ? strlen(zName) : 0;
+  u8 *p;
+  size_t i;
+  *ppKey = 0;
+  if( nName>0xffff ) return SQLITE_TOOBIG;
+  p = sqlite3_malloc64(nName + 2 + (sqlite3_uint64)nExtra);
+  if( !p ) return SQLITE_NOMEM;
+  p[0] = kind;
+  for(i=0; i<nName; i++){
+    p[1+i] = pCodec->bNameNocase ? sqlite3UpperToLower[(u8)zName[i]]
+                                 : (u8)zName[i];
+  }
+  p[1+nName] = 0;
+  *ppKey = p;
+  *pnPrefix = (int)nName + 2;
+  return SQLITE_OK;
 }
 
-static int dlFramedDeleteRows(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  const char *zTableName,
-  const i64 *aDeleteRowid, int nDeleteRowid,
-  u8 **ppOut, int *pnOut, int *pnOutTables, int *pnDeleted
+static void framedPutSuffix(u8 *p, i64 iRowid, u32 iOrd){
+  int i;
+  for(i=0; i<8; i++) p[i] = (u8)((u64)iRowid >> (56 - 8*i));
+  for(i=0; i<4; i++) p[8+i] = (u8)(iOrd >> (24 - 8*i));
+}
+
+static int framedInsert(
+  ProllyMutMap *pEdits,
+  const u8 *pKey, int nKey,
+  const u8 *pPayload, int nPayload
 ){
-  u8 *out = 0;
-  DlByteReader r;
-  DlByteWriter w;
-  int nTables, nOutTables = 0;
-  int i, j, rc;
-  int deleted = 0;
-  int matched = 0;
-  void *pRow = 0;
-  i64 *aRowid = 0;
-  u8 *aUsed = 0;
-
-  *ppOut = 0;
-  *pnOut = 0;
-  *pnOutTables = 0;
-  *pnDeleted = 0;
-  if( nDeleteRowid<=0 ) return SQLITE_OK;
-
-  aRowid = sqlite3_malloc64((sqlite3_uint64)nDeleteRowid * (sizeof(i64)+1));
-  if( !aRowid ) return SQLITE_NOMEM;
-  aUsed = (u8*)&aRowid[nDeleteRowid];
-  memcpy(aRowid, aDeleteRowid, (size_t)nDeleteRowid * sizeof(i64));
-  memset(aUsed, 0, (size_t)nDeleteRowid);
-  qsort(aRowid, (size_t)nDeleteRowid, sizeof(i64), framedRowidCmp);
-
-  rc = framedRewriteOpen(data, nData, pCodec, &out, &r, &w, &nTables);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(aRowid);
-    return rc;
+  u8 *pVal = 0;
+  int nVal = 0;
+  int rc = prollyAddrMapEncode(0, 0, pPayload, nPayload, &pVal, &nVal);
+  if( rc==SQLITE_OK ){
+    rc = prollyMutMapInsert(pEdits, pKey, nKey, 0, pVal, nVal);
   }
+  sqlite3_free(pVal);
+  return rc;
+}
 
-  pRow = sqlite3_malloc64(pCodec->szRow ? (sqlite3_uint64)pCodec->szRow : 1);
-  if( !pRow ){
-    sqlite3_free(out);
-    sqlite3_free(aRowid);
+static int framedInsertTable(
+  const DlFramedCodec *pCodec,
+  ProllyMutMap *pEdits,
+  const char *zName,
+  int nRows
+){
+  u8 *pKey = 0;
+  int nKey = 0;
+  int nl = zName ? (int)strlen(zName) : 0;
+  u8 *pBuf;
+  DlByteWriter w;
+  int rc = framedKeyAlloc(pCodec, FRAMED_KIND_TABLE, zName, 0, &pKey, &nKey);
+  if( rc!=SQLITE_OK ) return rc;
+  pBuf = sqlite3_malloc64((sqlite3_uint64)nl + 6);
+  if( !pBuf ){
+    sqlite3_free(pKey);
     return SQLITE_NOMEM;
   }
-
-  for(i=0; i<nTables; i++){
-    const u8 *pTableStart = r.p;
-    u8 *pOutTableStart = w.p;
-    char *zName = 0;
-    int nr;
-    int isMatch;
-
-    rc = framedReadTableHeader(&r, &zName, &nr);
-    if( rc!=SQLITE_OK ) goto delete_done;
-
-    isMatch = (!matched && framedNameEq(pCodec, zName, zTableName));
-    if( isMatch ){
-      u8 *pCountOut = 0;
-      int nKeep = 0;
-      int nl = (int)strlen(zName);
-
-      matched = 1;
-      dlWriteU16Name(&w, zName, nl);
-      pCountOut = w.p;
-      dlWriteU32(&w, 0);
-      for(j=0; j<nr; j++){
-        memset(pRow, 0, pCodec->szRow);
-        rc = pCodec->xRead(&r, pRow);
-        if( rc!=SQLITE_OK ){
-          pCodec->xFree(pRow);
-          sqlite3_free(zName);
-          goto delete_done;
-        }
-        if( deleted<nDeleteRowid
-         && framedTakeRowid(aRowid, aUsed, nDeleteRowid, pCodec->xRowid(pRow)) ){
-          deleted++;
-        }else{
-          pCodec->xWriteRow(&w, pRow);
-          nKeep++;
-        }
-        pCodec->xFree(pRow);
-      }
-      if( nKeep==0 ){
-        w.p = pOutTableStart;
-      }else{
-        DlByteWriter cw;
-        dlWriterInit(&cw, pCountOut, 4);
-        dlWriteU32(&cw, nKeep);
-        if( cw.err ){
-          sqlite3_free(zName);
-          rc = SQLITE_CORRUPT;
-          goto delete_done;
-        }
-        nOutTables++;
-      }
-    }else{
-      rc = framedSkipRows(&r, pCodec, nr);
-      if( rc!=SQLITE_OK ){
-        sqlite3_free(zName);
-        goto delete_done;
-      }
-      framedCopyRawTable(&w, pTableStart, r.p, &nOutTables);
-    }
-    sqlite3_free(zName);
-  }
-
-  sqlite3_free(pRow);
-  sqlite3_free(aRowid);
-  pRow = 0;
-  *pnDeleted = deleted;
-  return framedRewriteFinish(data, nData, pCodec, &r, &w, out, nOutTables,
-                             deleted>0, ppOut, pnOut, pnOutTables);
-
-delete_done:
-  sqlite3_free(pRow);
-  sqlite3_free(aRowid);
-  sqlite3_free(out);
+  dlWriterInit(&w, pBuf, nl + 6);
+  dlWriteU16Name(&w, zName, nl);
+  dlWriteU32(&w, nRows);
+  rc = w.err ? SQLITE_CORRUPT : framedInsert(pEdits, pKey, nKey, pBuf, nl+6);
+  sqlite3_free(pBuf);
+  sqlite3_free(pKey);
   return rc;
 }
 
-int dlFramedDropTable(
-  const u8 *data, int nData,
+static int framedRowBytes(
   const DlFramedCodec *pCodec,
-  const char *zTableName,
-  u8 **ppOut, int *pnOut, int *pnOutTables, int *pFound
+  const void *pRow,
+  u8 **ppOut, int *pnOut
 ){
-  u8 *out = 0;
-  DlByteReader r;
+  sqlite3_int64 sz = 0;
   DlByteWriter w;
-  int nTables, nOutTables = 0;
-  int i, rc;
-  int found = 0;
-
+  u8 *p;
+  int rc = pCodec->xMeasureRow(pRow, &sz);
   *ppOut = 0;
   *pnOut = 0;
-  *pnOutTables = 0;
-  *pFound = 0;
-
-  rc = framedRewriteOpen(data, nData, pCodec, &out, &r, &w, &nTables);
   if( rc!=SQLITE_OK ) return rc;
-
-  for(i=0; i<nTables; i++){
-    const u8 *pTableStart = r.p;
-    char *zName = 0;
-    int nr;
-    int isMatch;
-
-    rc = framedReadTableHeader(&r, &zName, &nr);
-    if( rc!=SQLITE_OK ) goto drop_done;
-
-    isMatch = (!found && framedNameEq(pCodec, zName, zTableName));
-    rc = framedSkipRows(&r, pCodec, nr);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zName);
-      goto drop_done;
-    }
-    if( isMatch ){
-      found = 1;
-    }else{
-      framedCopyRawTable(&w, pTableStart, r.p, &nOutTables);
-    }
-    sqlite3_free(zName);
+  p = sqlite3_malloc64(sz ? (sqlite3_uint64)sz : 1);
+  if( !p ) return SQLITE_NOMEM;
+  dlWriterInit(&w, p, (int)sz);
+  pCodec->xWriteRow(&w, pRow);
+  if( w.err || w.p!=w.end ){
+    sqlite3_free(p);
+    return SQLITE_CORRUPT;
   }
+  *ppOut = p;
+  *pnOut = (int)sz;
+  return SQLITE_OK;
+}
 
-  *pFound = found;
-  return framedRewriteFinish(data, nData, pCodec, &r, &w, out, nOutTables,
-                             found, ppOut, pnOut, pnOutTables);
+typedef struct FramedRowOrd FramedRowOrd;
+struct FramedRowOrd {
+  i64 iRowid;
+  int iRow;
+  u32 iOrd;
+};
 
-drop_done:
-  sqlite3_free(out);
+static int framedRowOrdCmp(const void *a, const void *b){
+  const FramedRowOrd *x = (const FramedRowOrd*)a;
+  const FramedRowOrd *y = (const FramedRowOrd*)b;
+  if( x->iRowid!=y->iRowid ) return x->iRowid<y->iRowid ? -1 : 1;
+  return x->iRow<y->iRow ? -1 : x->iRow>y->iRow;
+}
+
+static int framedRowIdxCmp(const void *a, const void *b){
+  const FramedRowOrd *x = (const FramedRowOrd*)a;
+  const FramedRowOrd *y = (const FramedRowOrd*)b;
+  return x->iRow<y->iRow ? -1 : x->iRow>y->iRow;
+}
+
+static int framedInsertRows(
+  const DlFramedCodec *pCodec,
+  ProllyMutMap *pEdits,
+  const char *zName,
+  const void *aRows,
+  int nRows
+){
+  FramedRowOrd *aOrd;
+  int j, rc = SQLITE_OK;
+  if( nRows<=0 ) return SQLITE_OK;
+  aOrd = sqlite3_malloc64((sqlite3_uint64)nRows * sizeof(FramedRowOrd));
+  if( !aOrd ) return SQLITE_NOMEM;
+  for(j=0; j<nRows; j++){
+    aOrd[j].iRowid = pCodec->xRowid(framedRowAt(aRows, pCodec->szRow, j));
+    aOrd[j].iRow = j;
+    aOrd[j].iOrd = 0;
+  }
+  qsort(aOrd, (size_t)nRows, sizeof(FramedRowOrd), framedRowOrdCmp);
+  for(j=1; j<nRows; j++){
+    if( aOrd[j].iRowid==aOrd[j-1].iRowid ) aOrd[j].iOrd = aOrd[j-1].iOrd + 1;
+  }
+  qsort(aOrd, (size_t)nRows, sizeof(FramedRowOrd), framedRowIdxCmp);
+  for(j=0; j<nRows && rc==SQLITE_OK; j++){
+    const void *pRow = framedRowAt(aRows, pCodec->szRow, j);
+    const u8 *pOrder = 0;
+    int nOrder = 0, nPrefix = 0, nBytes = 0;
+    u8 aBuf[8];
+    u8 *pKey = 0, *pBytes = 0;
+    pCodec->xOrderKey(pRow, &pOrder, &nOrder, aBuf);
+    rc = framedRowBytes(pCodec, pRow, &pBytes, &nBytes);
+    if( rc==SQLITE_OK ){
+      rc = framedKeyAlloc(pCodec, FRAMED_KIND_ROW, zName,
+                          nOrder + FRAMED_SUFFIX, &pKey, &nPrefix);
+    }
+    if( rc==SQLITE_OK ){
+      if( nOrder>0 ) memcpy(pKey+nPrefix, pOrder, (size_t)nOrder);
+      framedPutSuffix(pKey+nPrefix+nOrder, aOrd[j].iRowid, aOrd[j].iOrd);
+      rc = framedInsert(pEdits, pKey, nPrefix+nOrder+FRAMED_SUFFIX,
+                        pBytes, nBytes);
+    }
+    sqlite3_free(pKey);
+    pKey = 0;
+    if( rc==SQLITE_OK ){
+      rc = framedKeyAlloc(pCodec, FRAMED_KIND_ROWID, zName, FRAMED_SUFFIX,
+                          &pKey, &nPrefix);
+    }
+    if( rc==SQLITE_OK ){
+      framedPutSuffix(pKey+nPrefix, aOrd[j].iRowid, aOrd[j].iOrd);
+      rc = framedInsert(pEdits, pKey, nPrefix+FRAMED_SUFFIX, pOrder, nOrder);
+    }
+    sqlite3_free(pKey);
+    sqlite3_free(pBytes);
+  }
+  sqlite3_free(aOrd);
   return rc;
+}
+
+int dlFramedSerialize(
+  ChunkStore *cs,
+  ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  int nTables,
+  size_t szTable,
+  size_t offName,
+  size_t offNRows,
+  size_t offARows,
+  const void *aTables
+){
+  ProllyMutMap edits;
+  ProllyCache cache;
+  ProllyHash empty;
+  sqlite3_int64 sz = 0;
+  int i, j, rc;
+
+  memset(pHash, 0, sizeof(*pHash));
+  memset(&empty, 0, sizeof(empty));
+  if( nTables<0 || nTables>0xffff ) return SQLITE_TOOBIG;
+  if( nTables>0 && !aTables ) return SQLITE_CORRUPT;
+  for(i=0; i<nTables; i++){
+    const char *zName = framedNameAt(aTables, szTable, offName, i);
+    int nRows = framedNRowsAt(aTables, szTable, offNRows, i);
+    if( (zName && strlen(zName)>0xffff) || nRows<0 ) return SQLITE_TOOBIG;
+    if( nRows>0 && !framedARowsAt(aTables, szTable, offARows, i) ){
+      return SQLITE_CORRUPT;
+    }
+    for(j=0; j<nRows; j++){
+      rc = pCodec->xMeasureRow(
+          framedRowAt(framedARowsAt(aTables, szTable, offARows, i),
+                      pCodec->szRow, j), &sz);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+  if( pCodec->iPutFaultSim && sqlite3FaultSim(pCodec->iPutFaultSim) ){
+    return SQLITE_IOERR;
+  }
+  if( nTables==0 ) return SQLITE_OK;
+  rc = prollyMutMapInit(&edits, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
+  if( rc!=SQLITE_OK ){
+    prollyMutMapFree(&edits);
+    return rc;
+  }
+  for(i=0; i<nTables && rc==SQLITE_OK; i++){
+    const char *zName = framedNameAt(aTables, szTable, offName, i);
+    int nRows = framedNRowsAt(aTables, szTable, offNRows, i);
+    rc = framedInsertTable(pCodec, &edits, zName, nRows);
+    if( rc==SQLITE_OK ){
+      rc = framedInsertRows(pCodec, &edits, zName,
+                            framedARowsAt(aTables, szTable, offARows, i),
+                            nRows);
+    }
+  }
+  if( rc==SQLITE_OK ){
+    rc = prollyAddrMapApply(cs, &cache, &empty, &edits, pHash);
+  }
+  prollyCacheFree(&cache);
+  prollyMutMapFree(&edits);
+  return rc;
+}
+
+/* Leaves the cursor on the first entry at or after pKey; *pbValid is clear
+** when there is none. */
+static int framedSeekGe(
+  ProllyCursor *pCur,
+  const u8 *pKey, int nKey,
+  int *pbValid
+){
+  int res = 0;
+  int rc = prollyCursorSeekBlob(pCur, pKey, nKey, &res);
+  *pbValid = 0;
+  if( rc!=SQLITE_OK ) return rc;
+  if( !prollyCursorIsValid(pCur) ) return SQLITE_OK;
+  if( res<0 ){
+    rc = prollyCursorNext(pCur);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  *pbValid = prollyCursorIsValid(pCur);
+  return SQLITE_OK;
+}
+
+static int framedPayload(
+  ProllyCursor *pCur,
+  const u8 **ppPayload, int *pnPayload
+){
+  const u8 *pVal, *pAddr;
+  int nVal, nAddr;
+  int rc = prollyCursorValueFull(pCur, &pVal, &nVal);
+  if( rc!=SQLITE_OK ) return rc;
+  return prollyAddrMapDecode(pVal, nVal, &pAddr, &nAddr, ppPayload, pnPayload);
+}
+
+static int framedReadTableEntry(
+  ProllyCursor *pCur,
+  char **pzName, int *pnRows
+){
+  const u8 *pPayload;
+  int nPayload;
+  DlByteReader r;
+  int rc = framedPayload(pCur, &pPayload, &nPayload);
+  *pzName = 0;
+  *pnRows = 0;
+  if( rc!=SQLITE_OK ) return rc;
+  dlReaderInit(&r, pPayload, nPayload);
+  rc = framedReadTableHeader(&r, pzName, pnRows);
+  if( rc==SQLITE_OK && (r.err || r.p!=r.end) ){
+    sqlite3_free(*pzName);
+    *pzName = 0;
+    rc = SQLITE_CORRUPT;
+  }
+  return rc;
+}
+
+/* The rows of one table, in key order. nRows is the count its table entry
+** records; a map that disagrees with itself is corrupt. */
+static int framedLoadRows(
+  ChunkStore *cs,
+  ProllyCache *pCache,
+  const ProllyHash *pRoot,
+  const DlFramedCodec *pCodec,
+  const char *zName,
+  int nRows,
+  void **ppRows
+){
+  ProllyCursor cur;
+  u8 *pPrefix = 0;
+  int nPrefix = 0, bValid = 0, n = 0;
+  void *aRows = 0;
+  int rc;
+
+  *ppRows = 0;
+  if( nRows<0 ) return SQLITE_CORRUPT;
+  if( nRows==0 && !pCodec->bAllocEmpty ) return SQLITE_OK;
+  aRows = sqlite3_malloc64(nRows ? (sqlite3_uint64)nRows*pCodec->szRow : 1);
+  if( !aRows ) return SQLITE_NOMEM;
+  if( nRows ) memset(aRows, 0, (size_t)nRows*pCodec->szRow);
+  rc = framedKeyAlloc(pCodec, FRAMED_KIND_ROW, zName, 0, &pPrefix, &nPrefix);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(aRows);
+    return rc;
+  }
+  prollyCursorInit(&cur, cs, pCache, pRoot, PROLLY_ADDRMAP_FLAGS);
+  rc = framedSeekGe(&cur, pPrefix, nPrefix, &bValid);
+  while( rc==SQLITE_OK && bValid ){
+    const u8 *pKey, *pPayload;
+    int nKey, nPayload;
+    DlByteReader r;
+    prollyCursorKey(&cur, &pKey, &nKey);
+    if( nKey<nPrefix || memcmp(pKey, pPrefix, (size_t)nPrefix)!=0 ) break;
+    if( n>=nRows ){
+      rc = SQLITE_CORRUPT;
+      break;
+    }
+    rc = framedPayload(&cur, &pPayload, &nPayload);
+    if( rc!=SQLITE_OK ) break;
+    dlReaderInit(&r, pPayload, nPayload);
+    rc = pCodec->xRead(&r, (char*)aRows + (size_t)n*pCodec->szRow);
+    n++;
+    if( rc==SQLITE_OK && (r.err || r.p!=r.end) ) rc = SQLITE_CORRUPT;
+    if( rc!=SQLITE_OK ) break;
+    rc = prollyCursorNext(&cur);
+    bValid = prollyCursorIsValid(&cur);
+  }
+  prollyCursorClose(&cur);
+  sqlite3_free(pPrefix);
+  if( rc==SQLITE_OK && n!=nRows ) rc = SQLITE_CORRUPT;
+  if( rc!=SQLITE_OK ){
+    dlFreeRowArray(aRows, n, pCodec->szRow, pCodec->xFree);
+    return rc;
+  }
+  *ppRows = aRows;
+  return SQLITE_OK;
 }
 
 int dlFramedLoadAllHash(
@@ -664,20 +544,98 @@ int dlFramedLoadAllHash(
   void **ppTables, int *pnTables,
   void (*xFreeTables)(void *aTables, int nTables)
 ){
-  u8 *data = 0;
-  int nData = 0;
-  int rc;
+  static const u8 aFirst[1] = { FRAMED_KIND_TABLE };
+  ProllyCache cache;
+  ProllyCursor cur;
+  void *aTables = 0;
+  int nTables = 0, nAlloc = 0, bValid = 0;
+  int i, rc;
 
   *ppTables = 0;
   *pnTables = 0;
   if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  rc = chunkStoreGet(cs, pHash, &data, &nData);
-  if( rc==SQLITE_OK ){
-    rc = dlFramedDeserialize(data, nData, pCodec,
-                             szTable, offName, offNRows, offARows,
-                             ppTables, pnTables, xFreeTables);
+  rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
+  if( rc!=SQLITE_OK ) return rc;
+  prollyCursorInit(&cur, cs, &cache, pHash, PROLLY_ADDRMAP_FLAGS);
+  rc = framedSeekGe(&cur, aFirst, 1, &bValid);
+  while( rc==SQLITE_OK && bValid ){
+    const u8 *pKey;
+    int nKey;
+    void *pTab;
+    prollyCursorKey(&cur, &pKey, &nKey);
+    if( nKey<1 || pKey[0]!=FRAMED_KIND_TABLE ) break;
+    if( nTables==nAlloc ){
+      int nNew = nAlloc ? nAlloc*2 : 8;
+      void *aNew = sqlite3_realloc64(aTables, (sqlite3_uint64)nNew*szTable);
+      if( !aNew ){
+        rc = SQLITE_NOMEM;
+        break;
+      }
+      memset((char*)aNew + (size_t)nAlloc*szTable, 0,
+             (size_t)(nNew-nAlloc)*szTable);
+      aTables = aNew;
+      nAlloc = nNew;
+    }
+    pTab = (char*)aTables + (size_t)nTables*szTable;
+    nTables++;
+    rc = framedReadTableEntry(&cur, framedNameSlot(pTab, offName),
+                              framedNRowsSlot(pTab, offNRows));
+    if( rc!=SQLITE_OK ){
+      *framedNRowsSlot(pTab, offNRows) = 0;
+      break;
+    }
+    rc = prollyCursorNext(&cur);
+    bValid = prollyCursorIsValid(&cur);
   }
-  sqlite3_free(data);
+  prollyCursorClose(&cur);
+  for(i=0; i<nTables && rc==SQLITE_OK; i++){
+    void *pTab = (char*)aTables + (size_t)i*szTable;
+    int nRows = *framedNRowsSlot(pTab, offNRows);
+    *framedNRowsSlot(pTab, offNRows) = 0;
+    rc = framedLoadRows(cs, &cache, pHash, pCodec,
+                        *framedNameSlot(pTab, offName), nRows,
+                        framedARowsSlot(pTab, offARows));
+    if( rc==SQLITE_OK ) *framedNRowsSlot(pTab, offNRows) = nRows;
+  }
+  prollyCacheFree(&cache);
+  if( rc!=SQLITE_OK ){
+    if( aTables ) xFreeTables(aTables, nTables);
+    return rc;
+  }
+  if( !aTables ){
+    aTables = sqlite3_malloc(1);
+    if( !aTables ) return SQLITE_NOMEM;
+  }
+  *ppTables = aTables;
+  *pnTables = nTables;
+  return SQLITE_OK;
+}
+
+static int framedFindTable(
+  ChunkStore *cs,
+  ProllyCache *pCache,
+  const ProllyHash *pRoot,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  char **pzName, int *pnRows, int *pFound
+){
+  ProllyCursor cur;
+  u8 *pKey = 0;
+  int nKey = 0, res = 0;
+  int rc;
+  *pzName = 0;
+  *pnRows = 0;
+  *pFound = 0;
+  rc = framedKeyAlloc(pCodec, FRAMED_KIND_TABLE, zTableName, 0, &pKey, &nKey);
+  if( rc!=SQLITE_OK ) return rc;
+  prollyCursorInit(&cur, cs, pCache, pRoot, PROLLY_ADDRMAP_FLAGS);
+  rc = prollyCursorSeekBlob(&cur, pKey, nKey, &res);
+  if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
+    rc = framedReadTableEntry(&cur, pzName, pnRows);
+    if( rc==SQLITE_OK ) *pFound = 1;
+  }
+  prollyCursorClose(&cur);
+  sqlite3_free(pKey);
   return rc;
 }
 
@@ -688,8 +646,7 @@ int dlFramedLoadNamedHash(
   const char *zTableName,
   char **pzName, int *pnRows, void **ppRows, int *pFound
 ){
-  u8 *data = 0;
-  int nData = 0;
+  ProllyCache cache;
   int rc;
 
   *pzName = 0;
@@ -697,11 +654,229 @@ int dlFramedLoadNamedHash(
   *ppRows = 0;
   *pFound = 0;
   if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  rc = chunkStoreGet(cs, pHash, &data, &nData);
+  rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
   if( rc!=SQLITE_OK ) return rc;
-  rc = dlFramedLoadNamed(data, nData, pCodec, zTableName,
-                         pzName, pnRows, ppRows, pFound);
-  sqlite3_free(data);
+  rc = framedFindTable(cs, &cache, pHash, pCodec, zTableName, pzName, pnRows,
+                       pFound);
+  if( rc==SQLITE_OK && *pFound ){
+    rc = framedLoadRows(cs, &cache, pHash, pCodec, zTableName, *pnRows,
+                        ppRows);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(*pzName);
+      *pzName = 0;
+      *pnRows = 0;
+      *pFound = 0;
+    }
+  }
+  prollyCacheFree(&cache);
+  return rc;
+}
+
+/* An emptied map is the empty hash, which is how every caller spells "none". */
+static int framedApplyEdits(
+  ChunkStore *cs,
+  ProllyCache *pCache,
+  const ProllyHash *pRoot,
+  ProllyMutMap *pEdits,
+  ProllyHash *pNewRoot
+){
+  ProllyCursor cur;
+  int res = 0;
+  int rc = prollyAddrMapApply(cs, pCache, pRoot, pEdits, pNewRoot);
+  if( rc!=SQLITE_OK || prollyHashIsEmpty(pNewRoot) ) return rc;
+  prollyCursorInit(&cur, cs, pCache, pNewRoot, PROLLY_ADDRMAP_FLAGS);
+  rc = prollyCursorFirst(&cur, &res);
+  if( rc==SQLITE_OK && !prollyCursorIsValid(&cur) ){
+    memset(pNewRoot, 0, sizeof(*pNewRoot));
+  }
+  prollyCursorClose(&cur);
+  return rc;
+}
+
+/* Queue the removal of every entry whose key starts with pPrefix. */
+static int framedDeletePrefix(
+  ChunkStore *cs,
+  ProllyCache *pCache,
+  const ProllyHash *pRoot,
+  const u8 *pPrefix, int nPrefix,
+  ProllyMutMap *pEdits
+){
+  ProllyCursor cur;
+  int bValid = 0;
+  int rc;
+  prollyCursorInit(&cur, cs, pCache, pRoot, PROLLY_ADDRMAP_FLAGS);
+  rc = framedSeekGe(&cur, pPrefix, nPrefix, &bValid);
+  while( rc==SQLITE_OK && bValid ){
+    const u8 *pKey;
+    int nKey;
+    prollyCursorKey(&cur, &pKey, &nKey);
+    if( nKey<nPrefix || memcmp(pKey, pPrefix, (size_t)nPrefix)!=0 ) break;
+    rc = prollyMutMapDelete(pEdits, pKey, nKey, 0);
+    if( rc!=SQLITE_OK ) break;
+    rc = prollyCursorNext(&cur);
+    bValid = prollyCursorIsValid(&cur);
+  }
+  prollyCursorClose(&cur);
+  return rc;
+}
+
+int dlFramedDropTable(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  ProllyHash *pNewHash, int *pFound
+){
+  static const u8 aKind[3] = {
+    FRAMED_KIND_TABLE, FRAMED_KIND_ROW, FRAMED_KIND_ROWID
+  };
+  ProllyCache cache;
+  ProllyMutMap edits;
+  char *zName = 0;
+  int nRows = 0;
+  int i, rc;
+
+  *pFound = 0;
+  *pNewHash = *pHash;
+  if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = framedFindTable(cs, &cache, pHash, pCodec, zTableName, &zName, &nRows,
+                       pFound);
+  sqlite3_free(zName);
+  if( rc!=SQLITE_OK || !*pFound ){
+    prollyCacheFree(&cache);
+    return rc;
+  }
+  rc = prollyMutMapInit(&edits, 0);
+  for(i=0; i<3 && rc==SQLITE_OK; i++){
+    u8 *pPrefix = 0;
+    int nPrefix = 0;
+    rc = framedKeyAlloc(pCodec, aKind[i], zTableName, 0, &pPrefix, &nPrefix);
+    if( rc==SQLITE_OK ){
+      rc = framedDeletePrefix(cs, &cache, pHash, pPrefix, nPrefix, &edits);
+    }
+    sqlite3_free(pPrefix);
+  }
+  if( rc==SQLITE_OK ){
+    rc = framedApplyEdits(cs, &cache, pHash, &edits, pNewHash);
+  }
+  prollyMutMapFree(&edits);
+  prollyCacheFree(&cache);
+  return rc;
+}
+
+/* aRowid is sorted. Each entry removes at most one row, so equal rowids
+** remove that many identical rows. */
+static int dlFramedDeleteRows(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  const i64 *aDeleteRowid, int nDeleteRowid,
+  ProllyHash *pNewHash, int *pnDeleted
+){
+  ProllyCache cache;
+  ProllyMutMap edits;
+  ProllyCursor cur;
+  i64 *aRowid = 0;
+  char *zName = 0;
+  u8 *pIdx = 0, *pRowPrefix = 0;
+  int nIdx = 0, nRowPrefix = 0;
+  int nRows = 0, bFound = 0, deleted = 0;
+  int i, rc;
+
+  *pNewHash = *pHash;
+  *pnDeleted = 0;
+  if( nDeleteRowid<=0 || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = framedFindTable(cs, &cache, pHash, pCodec, zTableName, &zName, &nRows,
+                       &bFound);
+  if( rc!=SQLITE_OK || !bFound ){
+    sqlite3_free(zName);
+    prollyCacheFree(&cache);
+    return rc;
+  }
+  rc = prollyMutMapInit(&edits, 0);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(zName);
+    prollyCacheFree(&cache);
+    return rc;
+  }
+  aRowid = sqlite3_malloc64((sqlite3_uint64)nDeleteRowid * sizeof(i64));
+  if( !aRowid ) rc = SQLITE_NOMEM;
+  if( rc==SQLITE_OK ){
+    memcpy(aRowid, aDeleteRowid, (size_t)nDeleteRowid * sizeof(i64));
+    qsort(aRowid, (size_t)nDeleteRowid, sizeof(i64), framedRowidCmp);
+    rc = framedKeyAlloc(pCodec, FRAMED_KIND_ROWID, zTableName, FRAMED_SUFFIX,
+                        &pIdx, &nIdx);
+  }
+  if( rc==SQLITE_OK ){
+    rc = framedKeyAlloc(pCodec, FRAMED_KIND_ROW, zTableName, 0, &pRowPrefix,
+                        &nRowPrefix);
+  }
+  prollyCursorInit(&cur, cs, &cache, pHash, PROLLY_ADDRMAP_FLAGS);
+  i = 0;
+  while( rc==SQLITE_OK && i<nDeleteRowid ){
+    int nWant = 1, nTaken = 0, bValid = 0;
+    while( i+nWant<nDeleteRowid && aRowid[i+nWant]==aRowid[i] ) nWant++;
+    framedPutSuffix(pIdx+nIdx, aRowid[i], 0);
+    rc = framedSeekGe(&cur, pIdx, nIdx+8, &bValid);
+    while( rc==SQLITE_OK && bValid && nTaken<nWant ){
+      const u8 *pKey, *pOrder;
+      int nKey, nOrder;
+      u8 *pRowKey;
+      prollyCursorKey(&cur, &pKey, &nKey);
+      if( nKey!=nIdx+FRAMED_SUFFIX || memcmp(pKey, pIdx, (size_t)nIdx+8)!=0 ){
+        break;
+      }
+      rc = framedPayload(&cur, &pOrder, &nOrder);
+      if( rc!=SQLITE_OK ) break;
+      pRowKey = sqlite3_malloc64((sqlite3_uint64)nRowPrefix + nOrder
+                                 + FRAMED_SUFFIX);
+      if( !pRowKey ){
+        rc = SQLITE_NOMEM;
+        break;
+      }
+      memcpy(pRowKey, pRowPrefix, (size_t)nRowPrefix);
+      if( nOrder>0 ) memcpy(pRowKey+nRowPrefix, pOrder, (size_t)nOrder);
+      memcpy(pRowKey+nRowPrefix+nOrder, pKey+nIdx, FRAMED_SUFFIX);
+      rc = prollyMutMapDelete(&edits, pRowKey,
+                              nRowPrefix+nOrder+FRAMED_SUFFIX, 0);
+      sqlite3_free(pRowKey);
+      if( rc==SQLITE_OK ) rc = prollyMutMapDelete(&edits, pKey, nKey, 0);
+      if( rc!=SQLITE_OK ) break;
+      nTaken++;
+      rc = prollyCursorNext(&cur);
+      bValid = prollyCursorIsValid(&cur);
+    }
+    deleted += nTaken;
+    i += nWant;
+  }
+  prollyCursorClose(&cur);
+  if( rc==SQLITE_OK && deleted>0 ){
+    if( deleted>=nRows ){
+      u8 *pKey = 0;
+      int nKey = 0;
+      rc = framedKeyAlloc(pCodec, FRAMED_KIND_TABLE, zTableName, 0, &pKey,
+                          &nKey);
+      if( rc==SQLITE_OK ) rc = prollyMutMapDelete(&edits, pKey, nKey, 0);
+      sqlite3_free(pKey);
+    }else{
+      rc = framedInsertTable(pCodec, &edits, zName, nRows-deleted);
+    }
+    if( rc==SQLITE_OK ){
+      rc = framedApplyEdits(cs, &cache, pHash, &edits, pNewHash);
+    }
+  }
+  if( rc==SQLITE_OK ) *pnDeleted = deleted;
+  sqlite3_free(pRowPrefix);
+  sqlite3_free(pIdx);
+  sqlite3_free(aRowid);
+  sqlite3_free(zName);
+  prollyMutMapFree(&edits);
+  prollyCacheFree(&cache);
   return rc;
 }
 
@@ -712,26 +887,20 @@ static int dlFramedApplyRowDeletes(
   const DlFramedCodec *pCodec,
   const char *zTableName,
   const i64 *aRowid, int nRowid,
-  DlFramedStoreBytes xStoreBytes,
+  DlFramedStoreRoot xStoreRoot,
   int *pnDeleted
 ){
-  u8 *data = 0;
-  u8 *out = 0;
-  int nData = 0, nOut = 0, nOutTables = 0;
+  ProllyHash newRoot;
   int deleted = 0;
   int rc;
 
   if( pnDeleted ) *pnDeleted = 0;
   if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  rc = chunkStoreGet(cs, pHash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = dlFramedDeleteRows(data, nData, pCodec, zTableName,
-                          aRowid, nRowid, &out, &nOut, &nOutTables, &deleted);
-  sqlite3_free(data);
+  rc = dlFramedDeleteRows(cs, pHash, pCodec, zTableName, aRowid, nRowid,
+                          &newRoot, &deleted);
   if( rc==SQLITE_OK && deleted ){
-    rc = xStoreBytes(db, cs, out, nOut, nOutTables);
+    rc = xStoreRoot(db, &newRoot);
   }
-  sqlite3_free(out);
   if( rc==SQLITE_OK && pnDeleted ) *pnDeleted = deleted;
   return rc;
 }
@@ -742,7 +911,7 @@ void dlRowDeletesFinishStatement(
   const DlFramedCodec *pCodec,
   DlCatalogGetHash xGetCatalog,
   DlCatalogSetHash xSetCatalog,
-  DlFramedStoreBytes xStoreBytes,
+  DlFramedStoreRoot xStoreRoot,
   DlRowDeletesAfterTable xAfterTable
 ){
   DlRowDeletes *pDel = (DlRowDeletes*)*ppDeletes;
@@ -762,7 +931,7 @@ void dlRowDeletesFinishStatement(
       if( rc==SQLITE_OK ){
         rc = dlFramedApplyRowDeletes(db, cs, &cur, pCodec,
             pDel->a[i].zTableName, pDel->a[i].aRowid, pDel->a[i].nRowid,
-            xStoreBytes, &nDeleted);
+            xStoreRoot, &nDeleted);
       }
       if( rc==SQLITE_OK && nDeleted>0 && xAfterTable ){
         if( xGetCatalog(db, &after)==SQLITE_OK ){

@@ -68,11 +68,6 @@ static ConstraintViolationTable *findOrCreateViolationTable(
   return pT;
 }
 
-#define DCV_MAGIC0 'D'
-#define DCV_MAGIC1 'C'
-#define DCV_MAGIC2 'V'
-#define DCV_VERSION 1
-
 static int measureViolationRow(const void *pRow, sqlite3_int64 *pSz){
   const ConstraintViolationRow *r = (const ConstraintViolationRow*)pRow;
   size_t nInfo = r->zInfo ? strlen(r->zInfo) : 0;
@@ -101,6 +96,23 @@ static i64 violationRowidIO(const void *pRow){
   return cvrViolationRowid((const ConstraintViolationRow*)pRow);
 }
 
+/* An integer key with its sign bit flipped sorts as the integer does. */
+static void violationOrderKey(
+  const void *pRow, const u8 **ppKey, int *pnKey, u8 *aBuf
+){
+  const ConstraintViolationRow *r = (const ConstraintViolationRow*)pRow;
+  if( r->nKey>0 ){
+    *ppKey = r->pKey;
+    *pnKey = r->nKey;
+  }else{
+    u64 k = (u64)r->intKey ^ ((u64)1<<63);
+    int i;
+    for(i=0; i<8; i++) aBuf[i] = (u8)(k >> (56 - 8*i));
+    *ppKey = aBuf;
+    *pnKey = 8;
+  }
+}
+
 static int readViolationRow(DlByteReader *rd, ConstraintViolationRow *r){
   int rc;
   r->violationType = dlReadU8(rd);
@@ -114,26 +126,8 @@ static int readViolationRow(DlByteReader *rd, ConstraintViolationRow *r){
 
 
 
-static int skipViolationRow(DlByteReader *rd){
-  int rc;
-  (void)dlReadU8(rd);
-  if( rd->err ) return SQLITE_CORRUPT;
-  rc = dlSkipU32Blob(rd);
-  if( rc!=SQLITE_OK ) return rc;
-  (void)dlReadI64(rd);
-  if( rd->err ) return SQLITE_CORRUPT;
-  rc = dlSkipU32Blob(rd);
-  if( rc!=SQLITE_OK ) return rc;
-  return dlSkipU32Blob(rd);
-}
-
 static int readViolationRowIO(DlByteReader *r, void *pRow){
   return readViolationRow(r, (ConstraintViolationRow*)pRow);
-}
-
-static int skipViolationRowIO(DlByteReader *r, void *pRow){
-  (void)pRow;
-  return skipViolationRow(r);
 }
 
 static void freeViolationRowIO(void *pRow){
@@ -146,11 +140,11 @@ static void freeViolationTablesVoid(void *aTables, int nTables){
 
 static const DlFramedCodec *violationCodec(void){
   static const DlFramedCodec codec = {
-    DCV_MAGIC0, DCV_MAGIC1, DCV_MAGIC2, DCV_VERSION,
     sizeof(ConstraintViolationRow),
     1, 0, 0,
-    readViolationRowIO, skipViolationRowIO, freeViolationRowIO,
-    measureViolationRow, writeViolationRow, violationRowidIO
+    readViolationRowIO, freeViolationRowIO,
+    measureViolationRow, writeViolationRow, violationRowidIO,
+    violationOrderKey
   };
   return &codec;
 }
@@ -165,21 +159,17 @@ static int serializeViolations(
       aTables);
 }
 
-static int deserializeAllViolations(
-  const u8 *data,
-  int nData,
-  ConstraintViolationTable **ppTables, int *pnTables
-){
-  return dlFramedDeserialize(data, nData, violationCodec(),
-      DL_FRAMED_TABLE(ConstraintViolationTable, zName, nRows, aRows),
-      (void**)ppTables, pnTables, freeViolationTablesVoid);
-}
-
 int doltliteDeserializeConstraintViolationsForTest(const u8 *data, int nData){
-  ConstraintViolationTable *aTables = 0;
-  int nTables = 0;
-  int rc = deserializeAllViolations(data, nData, &aTables, &nTables);
-  freeViolationTables(aTables, nTables);
+  ConstraintViolationRow row;
+  DlByteReader r;
+  int rc;
+  memset(&row, 0, sizeof(row));
+  r.p = data;
+  r.end = data + nData;
+  r.err = 0;
+  rc = readViolationRow(&r, &row);
+  if( rc==SQLITE_OK && (r.err || r.p!=r.end) ) rc = SQLITE_CORRUPT;
+  freeViolationRow(&row);
   return rc;
 }
 
@@ -263,26 +253,10 @@ static int storeUpdatedViolations(
   return doltlitePersistOrSaveWorkingSetAs(db, mode);
 }
 
-static int storeViolationBytes(
-  sqlite3 *db,
-  ChunkStore *cs,
-  const u8 *pData,
-  int nData,
-  int nTables
-){
-  int rc;
-
-  rc = doltliteEnsureWriteTxnAndSavepoints(db);
+static int storeViolationRoot(sqlite3 *db, const ProllyHash *pRoot){
+  int rc = doltliteEnsureWriteTxnAndSavepoints(db);
   if( rc!=SQLITE_OK ) return rc;
-  if( nTables==0 ){
-    static const ProllyHash emptyHash = {{0}};
-    rc = doltliteSetSessionConstraintViolationsCatalog(db, &emptyHash);
-  }else{
-    ProllyHash newHash;
-    rc = chunkStorePut(cs, pData, nData, &newHash);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = doltliteSetSessionConstraintViolationsCatalog(db, &newHash);
-  }
+  rc = doltliteSetSessionConstraintViolationsCatalog(db, pRoot);
   if( rc!=SQLITE_OK ) return rc;
   /* Called from doltliteConstraintViolationsFinishStatement() before
   ** sqlite3VdbeHalt() runs FK checks and vdbeCommit()/xCommitCallback.
@@ -743,12 +717,11 @@ static int cvrRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-/* Each delete rewrites the whole violations catalog, so a statement's
-** deletes are applied together when it halts. */
+/* A statement's deletes are applied together when it halts. */
 void doltliteConstraintViolationsFinishStatement(Vdbe *pStmt){
   dlRowDeletesFinishStatement(pStmt, &pStmt->pViolationDeletes,
       violationCodec(), cvGetCatalog,
-      doltliteSetSessionConstraintViolationsCatalog, storeViolationBytes, 0);
+      doltliteSetSessionConstraintViolationsCatalog, storeViolationRoot, 0);
 }
 
 static int cvrUpdate(

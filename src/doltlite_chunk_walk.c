@@ -9,6 +9,7 @@
 #include "doltlite_commit.h"
 #include "prolly_chunk_walk.h"
 #include "prolly_overflow.h"
+#include "prolly_addrmap.h"
 
 #include <string.h>
 
@@ -88,15 +89,6 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
     }
   }
 
-  if( nData >= 6
-   && data[0]=='D' && data[1]=='L' && data[2]=='C' && data[3]==1 ){
-    return CHUNK_CONFLICTS;
-  }
-  if( nData >= 6
-   && data[0]=='D' && data[1]=='C' && data[2]=='V' && data[3]==1 ){
-    return CHUNK_CONSTRAINT_VIOLATIONS;
-  }
-
   if( chunkStoreValidateWorkingSetBlob(data, nData)==SQLITE_OK ){
     return CHUNK_WORKING_SET;
   }
@@ -134,6 +126,19 @@ static int enumerateProllyNodeChildren(
       int nVal;
       ProllyOverflowRef ref;
       prollyNodeValue(&node, i, &pVal, &nVal);
+      if( node.flags & PROLLY_NODE_ADDRS ){
+        const u8 *pAddr;
+        int nAddr, j;
+        rc = prollyAddrMapLeafAddrs(pVal, nVal, &pAddr, &nAddr);
+        if( rc!=SQLITE_OK ) return rc;
+        for(j=0; j<nAddr; j++){
+          ProllyHash h;
+          memcpy(h.data, pAddr + j*PROLLY_HASH_SIZE, PROLLY_HASH_SIZE);
+          if( prollyHashIsEmpty(&h) ) continue;
+          rc = xChild(ctx, &h);
+          if( rc!=SQLITE_OK ) return rc;
+        }
+      }
       if( !prollyValueIsOverflow(pVal, nVal) ) continue;
       rc = prollyOverflowParse(pVal, nVal, &ref);
       if( rc!=SQLITE_OK ) return rc;
@@ -349,8 +354,6 @@ int doltliteEnumerateChunkChildrenEx(
       return enumerateSegmentIndexChildren(data, nData, xChild, xLeaf, ctx);
     case CHUNK_CATALOG_SEGMENT:
       return enumerateCatalogEntries(data+4, data+nData, -1, xChild, ctx);
-    case CHUNK_CONFLICTS:
-    case CHUNK_CONSTRAINT_VIOLATIONS:
     case CHUNK_OVERFLOW_DATA:
     case CHUNK_REFS_SEGMENT:
     case CHUNK_CATALOG_HEADER:

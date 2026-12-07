@@ -903,12 +903,12 @@ static int cfrRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-/* Each delete rewrites the whole conflict catalog, so a statement's deletes
-** are applied together when it halts, like dolt_workspace changes. */
+/* A statement's deletes are applied together when it halts, like
+** dolt_workspace changes. */
 void doltliteConflictsFinishStatement(Vdbe *pStmt){
   dlRowDeletesFinishStatement(pStmt, &pStmt->pConflictDeletes,
       doltliteConflictCodec(), doltliteGetSessionConflictsCatalog,
-      doltliteSetSessionConflictsCatalog, doltliteConflictsStoreBytes,
+      doltliteSetSessionConflictsCatalog, doltliteConflictsStoreRoot,
       cfrCacheAfterDelete);
 }
 

@@ -1574,6 +1574,7 @@ int prollyMutateFlush(ProllyMutator *pMut){
       nAlloc = nNew;
     }
     rc = prollyOverflowEncode(pMut->pStore, e->pVal, e->nVal, e->nZeroTail,
+                              (pMut->flags & PROLLY_NODE_ADDRS)==0,
                               &pRef, &nRef);
     if( rc!=SQLITE_OK ) break;
     aSwap[nSwap].iEntry = i;

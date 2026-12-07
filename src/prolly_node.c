@@ -47,7 +47,8 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
   pNode->nItems = count;
   pNode->flags = pData[PROLLY_FLAGS_OFF];
   if( pNode->flags & (u8)~(PROLLY_NODE_INTKEY | PROLLY_NODE_BLOBKEY
-                           | PROLLY_NODE_SUBTREE_COUNTS) ){
+                           | PROLLY_NODE_SUBTREE_COUNTS
+                           | PROLLY_NODE_ADDRS) ){
     return SQLITE_CORRUPT;
   }
   keyFlag = pNode->flags & (PROLLY_NODE_INTKEY | PROLLY_NODE_BLOBKEY);

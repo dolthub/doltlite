@@ -56,9 +56,11 @@ static SQLITE_INLINE int prollyOverflowNeeded(
       || (nVal>0 ? pVal[0]==0 : nZeroTail>0);
 }
 
-/* *ppOut stays NULL when the value is stored as it is. */
+/* *ppOut stays NULL when the value is stored as it is. bRecord says the
+** value is a record, whose local part ends on a field boundary; any other
+** value keeps a fixed number of bytes in the leaf. */
 int prollyOverflowEncode(ChunkStore *cs, const u8 *pVal, int nVal,
-                         i64 nZeroTail, u8 **ppOut, int *pnOut);
+                         i64 nZeroTail, int bRecord, u8 **ppOut, int *pnOut);
 
 int prollyOverflowRead(ChunkStore *cs, const ProllyOverflowRef *pRef,
                        i64 offset, i64 amt, u8 *pBuf);

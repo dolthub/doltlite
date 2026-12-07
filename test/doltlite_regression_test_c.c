@@ -3772,16 +3772,14 @@ static void run_conflicts_blob_corruption(void){
   removeDbFiles(dbpath);
 }
 
+/* One stored row: what each entry of a conflict or violation map holds. */
 static int build_named_conflict_blob(u8 *buf, int nBuf){
   static const u8 payload[] = "conflict-blob-payload";
   DlByteWriter w;
   int i;
 
   dlWriterInit(&w, buf, nBuf);
-  dlWriteFramedHeader(&w, 'D', 'L', 'C', 1, 1);
-  dlWriteU16Name(&w, "t", 1);
-  dlWriteU32(&w, 2);
-  for(i=0; i<2; i++){
+  for(i=0; i<1; i++){
     dlWriteU32Blob(&w, payload, (int)sizeof(payload));
     dlWriteI64(&w, i+1);
     dlWriteU32Blob(&w, payload, (int)sizeof(payload));
@@ -3798,10 +3796,7 @@ static int build_named_violation_blob(u8 *buf, int nBuf){
   int i;
 
   dlWriterInit(&w, buf, nBuf);
-  dlWriteFramedHeader(&w, 'D', 'C', 'V', 1, 1);
-  dlWriteU16Name(&w, "t", 1);
-  dlWriteU32(&w, 2);
-  for(i=0; i<2; i++){
+  for(i=0; i<1; i++){
     dlWriteU8(&w, 2);
     dlWriteU32Blob(&w, payload, (int)sizeof(payload));
     dlWriteI64(&w, i+1);
@@ -8951,7 +8946,7 @@ static void run_prolly_node_corruption(void){
       PROLLY_NODE_BLOBKEY | PROLLY_NODE_PREFIX_ELIDE
     };
     static const u8 badExtraBits[] = {
-      PROLLY_NODE_PREFIX_ELIDE, 0x40, 0x20, 0x10, 0x08
+      PROLLY_NODE_PREFIX_ELIDE, 0x40, 0x20, 0x10
     };
     u8 buf[sizeof(validIntLeaf)];
     int i;
@@ -17524,7 +17519,7 @@ static int chunkerAddValue(
   if( !prollyOverflowNeeded(pVal, nVal, 0) ){
     return prollyChunkerAddStored(ch, pKey, nKey, pVal, nVal, 0);
   }
-  rc = prollyOverflowEncode(ch->pStore, pVal, nVal, 0, &pRef, &nRef);
+  rc = prollyOverflowEncode(ch->pStore, pVal, nVal, 0, 1, &pRef, &nRef);
   if( rc==SQLITE_OK ){
     rc = prollyChunkerAddStored(ch, pKey, nKey, pRef, nRef, 0);
   }

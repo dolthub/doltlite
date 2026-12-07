@@ -45,6 +45,7 @@ COVERAGE_TESTS=(
   prolly_cache_budget_test
   prolly_hashset_test
   prolly_chunker_boundary_test
+  prolly_addrmap_test
   prolly_node_search_test
   prolly_mutmap_order_test
   prolly_btree_saveposition_test

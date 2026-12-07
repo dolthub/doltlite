@@ -102,6 +102,7 @@ int prollyOverflowEncode(
   ChunkStore *cs,
   const u8 *pVal, int nVal,
   i64 nZeroTail,
+  int bRecord,
   u8 **ppOut, int *pnOut
 ){
   i64 nTotal = (i64)nVal + nZeroTail;
@@ -124,7 +125,7 @@ int prollyOverflowEncode(
   if( nTotal<=PROLLY_OVERFLOW_THRESHOLD ){
     nLocal = (int)nTotal;
   }else{
-    nLocal = overflowLocalSize(pVal, nVal);
+    nLocal = bRecord ? overflowLocalSize(pVal, nVal) : PROLLY_OVERFLOW_LOCAL;
   }
   nTail = nTotal - nLocal;
   nLeaf = (nTail + PROLLY_OVERFLOW_CHUNK - 1) / PROLLY_OVERFLOW_CHUNK;

@@ -769,6 +769,8 @@ SRC += \
   $(TOP)/src/prolly_chunker.h \
   $(TOP)/src/prolly_overflow.c \
   $(TOP)/src/prolly_overflow.h \
+  $(TOP)/src/prolly_addrmap.c \
+  $(TOP)/src/prolly_addrmap.h \
   $(TOP)/src/prolly_mutate.c \
   $(TOP)/src/prolly_mutate.h \
   $(TOP)/src/prolly_diff.c \
@@ -1047,6 +1049,7 @@ HDR += \
    $(TOP)/src/prolly_mutmap.h \
    $(TOP)/src/prolly_chunker.h \
    $(TOP)/src/prolly_overflow.h \
+   $(TOP)/src/prolly_addrmap.h \
    $(TOP)/src/prolly_mutate.h \
    $(TOP)/src/prolly_diff.h \
    $(TOP)/src/prolly_three_way_diff.h \
@@ -1509,6 +1512,9 @@ prolly_check.o:	$(TOP)/src/prolly_check.c $(DEPS_OBJ_COMMON)
 
 prolly_overflow.o:	$(TOP)/src/prolly_overflow.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_overflow.c
+
+prolly_addrmap.o:	$(TOP)/src/prolly_addrmap.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_addrmap.c
 
 prolly_diff.o:	$(TOP)/src/prolly_diff.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_diff.c
@@ -3000,6 +3006,7 @@ DOLTLITE_C_TESTS = \
 	prolly_cache_budget_test$(T.exe) \
 	prolly_hashset_test$(T.exe) \
 	prolly_chunker_boundary_test$(T.exe) \
+	prolly_addrmap_test$(T.exe) \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
@@ -3052,6 +3059,7 @@ DOLTLITE_C_TESTS_INTERNAL_ARCHIVE = \
 	prolly_cache_budget_test$(T.exe) \
 	prolly_hashset_test$(T.exe) \
 	prolly_chunker_boundary_test$(T.exe) \
+	prolly_addrmap_test$(T.exe) \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \

@@ -52,17 +52,6 @@ static SQLITE_INLINE int dlReadU32Blob(DlByteReader *r, u8 **pp, int *pn){
   return SQLITE_OK;
 }
 
-static SQLITE_INLINE int dlSkipU32Blob(DlByteReader *r){
-  int n = dlReadU32(r);
-  if( r->err ) return SQLITE_CORRUPT;
-  if( n<0 || (size_t)n > (size_t)(r->end - r->p) ){
-    r->err = 1;
-    return SQLITE_CORRUPT;
-  }
-  r->p += n;
-  return SQLITE_OK;
-}
-
 static SQLITE_INLINE int dlReadU32Str(DlByteReader *r, char **pz){
   int n = dlReadU32(r);
   *pz = 0;
@@ -154,39 +143,29 @@ static SQLITE_INLINE void dlWriteU16Name(DlByteWriter *w, const char *z, int n){
   }
 }
 
-static SQLITE_INLINE void dlWriteFramedHeader(DlByteWriter *w, u8 m0, u8 m1,
-                                              u8 m2, u8 ver, int nTables){
-  dlWriteU8(w, m0);
-  dlWriteU8(w, m1);
-  dlWriteU8(w, m2);
-  dlWriteU8(w, ver);
-  dlWriteU16(w, nTables);
-}
-
 typedef int (*DlRowIO)(DlByteReader *r, void *pRow);
 typedef void (*DlRowFree)(void *pRow);
 
 typedef struct DlFramedCodec DlFramedCodec;
 struct DlFramedCodec {
-  u8 m0, m1, m2, ver;
   size_t szRow;
   int bAllocEmpty;
   int bNameNocase;
   int iPutFaultSim;
   DlRowIO xRead;
-  DlRowIO xSkip;
   DlRowFree xFree;
   int (*xMeasureRow)(const void *pRow, sqlite3_int64 *pSz);
   void (*xWriteRow)(DlByteWriter *w, const void *pRow);
   i64 (*xRowid)(const void *pRow);
+  /* The row's key in its own table, as bytes that sort the way it does.
+  ** aBuf is scratch the result may point into. */
+  void (*xOrderKey)(const void *pRow, const u8 **ppKey, int *pnKey, u8 *aBuf);
 };
 
 #define DL_FRAMED_TABLE(type, nameF, nRowsF, aRowsF) \
   sizeof(type), offsetof(type, nameF), offsetof(type, nRowsF), offsetof(type, aRowsF)
 
-typedef int (*DlFramedStoreBytes)(
-  sqlite3 *db, ChunkStore *cs, const u8 *pData, int nData, int nTables
-);
+typedef int (*DlFramedStoreRoot)(sqlite3 *db, const ProllyHash *pRoot);
 typedef int (*DlCatalogGetHash)(sqlite3 *db, ProllyHash *pHash);
 typedef int (*DlCatalogSetHash)(sqlite3 *db, const ProllyHash *pHash);
 typedef void (*DlRowDeletesAfterTable)(
@@ -211,21 +190,12 @@ int dlFramedSerialize(
   size_t offARows,
   const void *aTables
 );
-int dlFramedDeserialize(
-  const u8 *data, int nData,
-  const DlFramedCodec *pCodec,
-  size_t szTable,
-  size_t offName,
-  size_t offNRows,
-  size_t offARows,
-  void **ppTables, int *pnTables,
-  void (*xFreeTables)(void *aTables, int nTables)
-);
 int dlFramedDropTable(
-  const u8 *data, int nData,
+  ChunkStore *cs,
+  const ProllyHash *pHash,
   const DlFramedCodec *pCodec,
   const char *zTableName,
-  u8 **ppOut, int *pnOut, int *pnOutTables, int *pFound
+  ProllyHash *pNewHash, int *pFound
 );
 int dlFramedLoadAllHash(
   ChunkStore *cs,
@@ -251,7 +221,7 @@ void dlRowDeletesFinishStatement(
   const DlFramedCodec *pCodec,
   DlCatalogGetHash xGetCatalog,
   DlCatalogSetHash xSetCatalog,
-  DlFramedStoreBytes xStoreBytes,
+  DlFramedStoreRoot xStoreRoot,
   DlRowDeletesAfterTable xAfterTable
 );
 int dlRowDeletesVtabUpdate(

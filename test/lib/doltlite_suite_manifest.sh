@@ -51,6 +51,7 @@ doltlite_table_identity.sh
 doltlite_lazy_default.sh
 doltlite_refs_segments.sh
 doltlite_catalog_segments.sh
+doltlite_conflict_store.sh
 doltlite_connect_branch.sh
 doltlite_tag.sh
 doltlite_merge.sh

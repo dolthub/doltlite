@@ -78,8 +78,6 @@ static const char *gcChunkTypeName(DoltliteChunkType type){
     case CHUNK_CATALOG: return "catalog";
     case CHUNK_WORKING_SET: return "working-set";
     case CHUNK_REFS: return "refs";
-    case CHUNK_CONFLICTS: return "conflicts";
-    case CHUNK_CONSTRAINT_VIOLATIONS: return "constraint-violations";
     case CHUNK_OVERFLOW_DATA: return "overflow-data";
     case CHUNK_OVERFLOW_INDEX: return "overflow-index";
     case CHUNK_REFS_SEGMENT: return "refs-segment";
