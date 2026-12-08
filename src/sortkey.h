@@ -170,6 +170,20 @@ static inline int sortKeySkipFastNumericOrNull(
   return -1;
 }
 
+/* Serial class (6=int, 7=real) for a 9B ASC or 10B DESC SORTKEY_NUM payload. */
+static inline u32 sortKeyFastNumSerial(const u8 *pPayload8, int desc){
+  u64 x = sortKeyLoadBE64(pPayload8);
+  double d;
+  if( desc ) x = ~x;
+  x = (x & ((u64)1 << 63)) ? (x ^ ((u64)1 << 63)) : ~x;
+  memcpy(&d, &x, 8);
+  if( d >= -9223372036854775808.0 && d < 9223372036854775808.0
+   && (double)(i64)d == d ){
+    return 6;
+  }
+  return 7;
+}
+
 static inline void sortKeyWriteExactInt64(i64 v, u8 *pOut){
   double d = (double)v;
   u64 x;

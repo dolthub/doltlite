@@ -86,6 +86,7 @@ static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
   (pCsr)->pCachedPayload = 0; \
   (pCsr)->nCachedPayload = 0; \
   (pCsr)->cachedPayloadOwned = 0; \
+  (pCsr)->eqSeekMatch = 0; \
 }while(0)
 
 #define PROLLY_ASSERT_WRITE_TXN(p) \
@@ -104,6 +105,7 @@ static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
 #define CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur) do{ \
   (pCur)->nSeekSortKey = 0; \
   (pCur)->nSeekKeyField = 0; \
+  (pCur)->eqSeekMatch = 0; \
 }while(0)
 
 #define CLEAR_CACHED_SEEK_KEY(pCur) do{ \
@@ -111,6 +113,7 @@ static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
   (pCur)->nSeekKeyField = 0; \
   (pCur)->nEqProbeSortKey = 0; \
   (pCur)->nEqProbeKeyField = 0; \
+  (pCur)->eqSeekMatch = 0; \
 }while(0)
 
 #define CLEAR_CACHED_COMPARE_KEY(pCur) do{ \
@@ -119,6 +122,7 @@ static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
   (pCur)->compareKeyInBuf = 0; \
   (pCur)->nEqProbeSortKey = 0; \
   (pCur)->nEqProbeKeyField = 0; \
+  (pCur)->eqSeekMatch = 0; \
 }while(0)
 
 #define CUR_KI_ALL_BINARY_ASC       0x01
@@ -510,6 +514,7 @@ struct BtCursor {
   int nSeekKeyField;
   int nEqProbeSortKey;
   int nEqProbeKeyField;
+  i8 eqSeekMatch;  /* BTREE_SEEK_EQ landing: 1=prefix eq, -1=strictly gt, 0=none */
   u8 *pCompareSortKey;
   int nCompareSortKeyAlloc;
   int nCompareSortKey;
