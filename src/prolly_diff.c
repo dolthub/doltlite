@@ -75,6 +75,36 @@ static int diffIterCopyKey(
   return SQLITE_OK;
 }
 
+static SQLITE_INLINE int diffValidateSmallHdr(
+  const u8 *pData, int nData, int nHdr, int *pnField
+){
+  const u8 *p = pData + 1;
+  const u8 *pHdrEnd = pData + nHdr;
+  int off = nHdr;
+  int nField = 0;
+
+  while( p < pHdrEnd ){
+    u64 st;
+    int nSerial;
+    if( *p < 0x80 ){
+      st = *p++;
+    }else{
+      int stBytes = dlReadVarint(p, pHdrEnd, &st);
+      if( stBytes<=0 ) return SQLITE_CORRUPT;
+      p += stBytes;
+    }
+    if( st==10 || st==11 || st>(u64)INT_MAX ) return SQLITE_CORRUPT;
+    if( nField >= DOLTLITE_MAX_RECORD_FIELDS ) return SQLITE_CORRUPT;
+    nSerial = dlSerialTypeLen(st);
+    if( nSerial<0 || nSerial>nData-off ) return SQLITE_CORRUPT;
+    off += nSerial;
+    nField++;
+  }
+  if( p != pHdrEnd || off != nData ) return SQLITE_CORRUPT;
+  if( pnField ) *pnField = nField;
+  return SQLITE_OK;
+}
+
 static int diffRecordsEqualFieldwise(
   const u8 *pA, int nA,
   const u8 *pB, int nB,
@@ -84,17 +114,30 @@ static int diffRecordsEqualFieldwise(
   int *pnFieldA,
   int *pnFieldB
 ){
-  DoltliteRecordInfo aInfo = {0};
-  DoltliteRecordInfo bInfo = {0};
+  DoltliteRecordInfo aInfo;
+  DoltliteRecordInfo bInfo;
   int nField;
   int i;
   int rc;
 
-  doltliteRecordInfoInit(&aInfo);
-  doltliteRecordInfoInit(&bInfo);
   *pEqual = 0;
   if( pnFieldA ) *pnFieldA = 0;
   if( pnFieldB ) *pnFieldB = 0;
+  if( nA>=1 && nA==nB && pA && pB
+   && pA[0]==pB[0] && pA[0]>=1 && pA[0]<0x80 && pA[0]<=nA ){
+    int nHdr = pA[0];
+    if( memcmp(pA, pB, (size_t)nHdr)==0 ){
+      int nHdrField = 0;
+      rc = diffValidateSmallHdr(pA, nA, nHdr, &nHdrField);
+      if( rc!=SQLITE_OK ) return rc;
+      if( pnFieldA ) *pnFieldA = nHdrField;
+      if( pnFieldB ) *pnFieldB = nHdrField;
+      *pEqual = memcmp(pA+nHdr, pB+nHdr, (size_t)(nA-nHdr))==0;
+      return SQLITE_OK;
+    }
+  }
+  doltliteRecordInfoInit(&aInfo);
+  doltliteRecordInfoInit(&bInfo);
   if( nA < 1 || nB < 1 ){
     DoltliteRecordInfo *pInfo;
     const u8 *pRec;

@@ -14,9 +14,10 @@ static void btreeClearCatalogCache(Btree *p){
 ** chunks, which a rolled-back statement throws away and a later drain or
 ** the commit rebuilds. The entry cap bounds sorting tiny-row maps. */
 #define PROLLY_MUTMAP_PENDING_FLUSH_BYTES (64*1024*1024)
+#define PROLLY_MUTMAP_MEM_FLUSH_BYTES (512*1024*1024)
 #define PROLLY_MUTMAP_PENDING_FLUSH_LIMIT (1<<20)
 
-static i64 mutMapDrainBytes(void){
+static i64 mutMapDrainBytes(BtCursor *pCur){
 #if defined(SQLITE_TEST) || defined(DOLTLITE_MECH_REPRO)
   const char *zEnv = getenv("DOLTLITE_MUTMAP_DRAIN_BYTES");
   if( zEnv && zEnv[0] ){
@@ -24,12 +25,15 @@ static i64 mutMapDrainBytes(void){
     if( n>0 ) return n;
   }
 #endif
+  if( pCur && pCur->pBt && pCur->pBt->pStore && !pCur->pBt->pStore->file.pFile ){
+    return PROLLY_MUTMAP_MEM_FLUSH_BYTES;
+  }
   return PROLLY_MUTMAP_PENDING_FLUSH_BYTES;
 }
 
 int mutMapShouldDrain(BtCursor *pCur){
   ProllyMutMap *pMap = pCur ? pCur->pMutMap : 0;
-  return pMap && (prollyMutMapBytes(pMap) >= mutMapDrainBytes()
+  return pMap && (prollyMutMapBytes(pMap) >= mutMapDrainBytes(pCur)
                   || prollyMutMapCount(pMap) >= PROLLY_MUTMAP_PENDING_FLUSH_LIMIT);
 }
 
@@ -136,6 +140,20 @@ int saveAllCursors(Btree *pBtree, BtShared *pBt, Pgno iRoot,
   assert( pBtree!=0 && pBt!=0 );
   assert( pBtree->pBt==pBt );
   sqlite3BtreeClearSqlRowidCache(pBtree, iRoot);
+  if( iRoot > 0 && iRoot < BTREE_OPEN_CUR_SLOTS ){
+    u32 nOpen = pBtree->aOpenCur[iRoot];
+    u32 nSelf = (pExcept && pExcept->pBtree==pBtree
+                 && pExcept->pgnoRoot==iRoot
+                 && pExcept->countedOpenCurRoot==iRoot) ? 1 : 0;
+    if( nOpen <= nSelf ){
+#ifndef NDEBUG
+      for(p=pBt->pCursor; p; p=p->pNext){
+        assert( !(p->pBtree==pBtree && p!=pExcept && p->pgnoRoot==iRoot) );
+      }
+#endif
+      return SQLITE_OK;
+    }
+  }
   for(p=pBt->pCursor; p; p=p->pNext){
     if( p->pBtree==pBtree
      && p!=pExcept
@@ -840,6 +858,7 @@ void sqlite3BtreeCursorZero(BtCursor *p){
   memset(p, 0, offsetof(BtCursor, pCur));
   memset(&p->pMutMap, 0,
          sizeof(BtCursor) - offsetof(BtCursor, pMutMap));
+  p->cachedCatIdx = -1;
   p->pCurOps = &prollyCursorOps;
 }
 
@@ -927,8 +946,13 @@ static int prollyBtreeCursor(
   pCur->nWriteStep = 0;
   pCur->nWriteFullLoad = 0;
 
+  pCur->cachedCatIdx = (int)(pTE - p->cat.a);
   pCur->pNext = pBt->pCursor;
   pBt->pCursor = pCur;
+  if( iTable > 0 && iTable < BTREE_OPEN_CUR_SLOTS ){
+    p->aOpenCur[iTable]++;
+    pCur->countedOpenCurRoot = iTable;
+  }
 
   return SQLITE_OK;
 }
@@ -957,7 +981,7 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
   }
 
   if( pCur->pMutMap && pCur->flushSeekEdits ){
-    struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+    struct TableEntry *pTE = cursorTableEntry(pCur);
     if( pTE ){
       pTE->pendingFlushSeekEdits |= pCur->flushSeekEdits;
     }
@@ -1006,6 +1030,16 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
     }
   }
 
+  if( pCur->countedOpenCurRoot ){
+    assert( pCur->pBtree && pCur->countedOpenCurRoot < BTREE_OPEN_CUR_SLOTS );
+    assert( pCur->pBtree->aOpenCur[pCur->countedOpenCurRoot] > 0 );
+    pCur->pBtree->aOpenCur[pCur->countedOpenCurRoot]--;
+    pCur->countedOpenCurRoot = 0;
+  }
+  pCur->cachedCatIdx = -1;
+  pCur->cachedTabValid = 0;
+  pCur->pCachedTab = 0;
+  pCur->pCachedSchema = 0;
   pCur->pBt = 0;
   pCur->pBtree = 0;
   pCur->eState = CURSOR_INVALID;
@@ -1024,7 +1058,7 @@ static int prollyBtCursorCursorHasMoved(BtCursor *pCur){
 int sqlite3BtreeIncrblobCursorReseek(BtCursor *pCur){
   if( pCur->pCurOps!=&prollyCursorOps ) return 0;
   if( pCur->eState==CURSOR_VALID ){
-    struct TableEntry *pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+    struct TableEntry *pTE = cursorTableEntry(pCur);
     if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
       return 1;
     }
