@@ -26070,6 +26070,155 @@ static void run_remote_sql_guards_readonly_detached_write_stmt(void){
   removeDbFiles(zEmpty);
 }
 
+static void run_storage_io_lock_fstat(void){
+  char zPath[512];
+  sqlite3 *db1 = 0, *db2 = 0, *db3 = 0;
+  int i, rc;
+
+  make_dbpath(zPath, sizeof(zPath), "storage_io_lock_fstat");
+  removeDbFiles(zPath);
+
+  /* 1) Multi-connection GC file replacement detected via fstat(fd) st_nlink==0. */
+  check("siolf_open1", open_db(zPath, &db1)==SQLITE_OK);
+  check("siolf_open2", open_db(zPath, &db2)==SQLITE_OK);
+  check("siolf_seed", execSql(db1,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO t VALUES(1,'one');"
+    "SELECT dolt_commit('-Am','c1');")==SQLITE_OK);
+  check("siolf_warm1", queryInt64(db1, "SELECT count(*) FROM t")==1);
+  check("siolf_warm2", queryInt64(db1, "SELECT max(id) FROM t")==1);
+
+  check("siolf_gc1_write", execSql(db2,
+    "INSERT INTO t VALUES(2,'two');"
+    "SELECT dolt_commit('-am','c2');"
+    "INSERT INTO t VALUES(99,'tmp'); DELETE FROM t WHERE id=99;"
+    "SELECT dolt_gc();")==SQLITE_OK);
+  check("siolf_conn1_sees_gc1_cnt", queryInt64(db1, "SELECT count(*) FROM t")==2);
+  check("siolf_conn1_sees_gc1_max", queryInt64(db1, "SELECT max(id) FROM t")==2);
+
+  check("siolf_gc2_write", execSql(db2,
+    "INSERT INTO t VALUES(3,'three');"
+    "SELECT dolt_commit('-am','c3');"
+    "SELECT dolt_gc();")==SQLITE_OK);
+  check("siolf_conn1_sees_gc2_cnt", queryInt64(db1, "SELECT count(*) FROM t")==3);
+  check("siolf_conn1_sees_gc2_max", queryInt64(db1, "SELECT max(id) FROM t")==3);
+
+  check("siolf_conn1_write_after_gc",
+    execSql(db1, "INSERT INTO t VALUES(4,'four');")==SQLITE_OK);
+  check("siolf_conn2_sees_conn1", queryInt64(db2, "SELECT count(*) FROM t")==4);
+
+  /* 2) Same-process contention:
+  **    (a) BEGIN IMMEDIATE contends on .db-lock FAST_LOCK cleanly.
+  **    (b) Two sibling SHARED handles verify FAST_LOCK returns SQLITE_BUSY and
+  **        posixUnlock with nShared==2 preserves the remaining SHARED lock. */
+  check("siolf_open3", open_db(zPath, &db3)==SQLITE_OK);
+  sqlite3_busy_timeout(db2, 0);
+  check("siolf_w1_begin_imm", execSql(db1, "BEGIN IMMEDIATE;")==SQLITE_OK);
+  check("siolf_w1_ins", execSql(db1, "INSERT INTO t VALUES(5,'w1');")==SQLITE_OK);
+  rc = execSqlSilent(db2, "INSERT INTO t VALUES(6,'blocked');");
+  check("siolf_w2_busy_graph_lock", rc==SQLITE_BUSY);
+  check("siolf_w1_commit", execSql(db1, "COMMIT;")==SQLITE_OK);
+  check("siolf_w2_succeeds_after_unlock",
+    execSql(db2, "INSERT INTO t VALUES(6,'after_release');")==SQLITE_OK);
+  check("siolf_r3_sees_w2", queryInt64(db3, "SELECT count(*) FROM t")==6);
+  sqlite3_close(db3); db3 = 0;
+
+#if SQLITE_OS_UNIX
+  {
+    sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
+    sqlite3_file *f1 = 0, *f2 = 0, *f3 = 0;
+    char *zN1 = 0, *zN2 = 0, *zN3 = 0;
+    int fl = SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB;
+    check("siolf_dup1", chunkStoreDupFilenameDoubleNul(zPath, &zN1)==SQLITE_OK);
+    check("siolf_dup2", chunkStoreDupFilenameDoubleNul(zPath, &zN2)==SQLITE_OK);
+    check("siolf_dup3", chunkStoreDupFilenameDoubleNul(zPath, &zN3)==SQLITE_OK);
+    check("siolf_f1_open", sqlite3OsOpenMalloc(pVfs, zN1, &f1, fl, 0)==SQLITE_OK);
+    check("siolf_f2_open", sqlite3OsOpenMalloc(pVfs, zN2, &f2, fl, 0)==SQLITE_OK);
+    check("siolf_f3_open", sqlite3OsOpenMalloc(pVfs, zN3, &f3, fl, 0)==SQLITE_OK);
+    check("siolf_f1_shared", sqlite3OsLock(f1, SQLITE_LOCK_SHARED)==SQLITE_OK);
+    check("siolf_f2_shared", sqlite3OsLock(f2, SQLITE_LOCK_SHARED)==SQLITE_OK);
+    check("siolf_f3_fast_busy_shared",
+      sqlite3OsFileControl(f3, SQLITE_FCNTL_DOLTLITE_FAST_LOCK, f3)==SQLITE_BUSY);
+    /* Promote f1 to RESERVED while f2 holds SHARED (nShared==2), then unlock
+    ** f1 to NO_LOCK: posixUnlock MUST keep f2's SHARED lock intact. */
+    check("siolf_f1_reserved", sqlite3OsLock(f1, SQLITE_LOCK_RESERVED)==SQLITE_OK);
+    check("siolf_f1_unlock_nshared2", sqlite3OsUnlock(f1, SQLITE_LOCK_NONE)==SQLITE_OK);
+    check("siolf_f3_fast_still_busy",
+      sqlite3OsFileControl(f3, SQLITE_FCNTL_DOLTLITE_FAST_LOCK, f3)==SQLITE_BUSY);
+    /* Fallback ladder on f3 must also see f2's SHARED lock on EXCLUSIVE. */
+    check("siolf_f3_ladder_shared", sqlite3OsLock(f3, SQLITE_LOCK_SHARED)==SQLITE_OK);
+    check("siolf_f3_ladder_reserved", sqlite3OsLock(f3, SQLITE_LOCK_RESERVED)==SQLITE_OK);
+    check("siolf_f3_ladder_excl_busy",
+      sqlite3OsLock(f3, SQLITE_LOCK_EXCLUSIVE)==SQLITE_BUSY);
+    check("siolf_f3_ladder_unlock", sqlite3OsUnlock(f3, SQLITE_LOCK_NONE)==SQLITE_OK);
+    /* Once f2 releases, FAST_LOCK succeeds in 1 fcntl and unlocks cleanly. */
+    check("siolf_f2_unlock", sqlite3OsUnlock(f2, SQLITE_LOCK_NONE)==SQLITE_OK);
+    check("siolf_f3_fast_ok",
+      sqlite3OsFileControl(f3, SQLITE_FCNTL_DOLTLITE_FAST_LOCK, f3)==SQLITE_OK);
+    check("siolf_f1_blocked_by_fast",
+      sqlite3OsLock(f1, SQLITE_LOCK_SHARED)==SQLITE_BUSY);
+    check("siolf_f3_fast_unlock", sqlite3OsUnlock(f3, SQLITE_LOCK_NONE)==SQLITE_OK);
+    check("siolf_f1_ok_after_fast_unlock",
+      sqlite3OsLock(f1, SQLITE_LOCK_SHARED)==SQLITE_OK);
+    check("siolf_f1_final_unlock", sqlite3OsUnlock(f1, SQLITE_LOCK_NONE)==SQLITE_OK);
+    sqlite3OsCloseFree(f3); sqlite3OsCloseFree(f2); sqlite3OsCloseFree(f1);
+    sqlite3_free(zN3); sqlite3_free(zN2); sqlite3_free(zN1);
+  }
+#endif
+
+  /* 3) Cached sidecar mode still propagates live chmod (#3840). */
+#if SQLITE_OS_UNIX
+  {
+    char zLock[512];
+    mode_t savedMask = umask(0022);
+    check("siolf_lock_path", modeLockPath(zPath, zLock, sizeof(zLock))==SQLITE_OK);
+    for(i=10; i<15; i++){
+      char zSql[64];
+      snprintf(zSql, sizeof(zSql), "INSERT INTO t VALUES(%d,'warm');", i);
+      check("siolf_mode_warm", execSql(db1, zSql)==SQLITE_OK);
+    }
+    check("siolf_chmod_0660", chmod(zPath, 0660)==0);
+    check("siolf_write_0660", execSql(db1, "INSERT INTO t VALUES(20,'m660');")==SQLITE_OK);
+    check("siolf_lock_0660", fileMode(zLock)==0660);
+    check("siolf_write_0660_cached", execSql(db1, "INSERT INTO t VALUES(21,'m660b');")==SQLITE_OK);
+    check("siolf_chmod_0600", chmod(zPath, 0600)==0);
+    check("siolf_write_0600", execSql(db1, "INSERT INTO t VALUES(22,'m600');")==SQLITE_OK);
+    check("siolf_lock_0600", fileMode(zLock)==0600);
+    umask(savedMask);
+  }
+#endif
+
+  /* 4) Large coalesced write (>2 MiB) + 1 MiB zero-tail refills + verify-on-read. */
+  check("siolf_blob_tbl", execSql(db1,
+    "CREATE TABLE blobs(id INTEGER PRIMARY KEY, b BLOB);")==SQLITE_OK);
+  check("siolf_large_tx", execSql(db1,
+    "BEGIN;"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<300)"
+    " INSERT INTO blobs SELECT i, randomblob(8192) FROM c;"
+    "COMMIT;")==SQLITE_OK);
+  for(i=301; i<=340; i++){
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql),
+      "INSERT INTO blobs VALUES(%d, randomblob(40960));", i);
+    check("siolf_zt_ac", execSql(db1, zSql)==SQLITE_OK);
+  }
+  sqlite3_close(db1); db1 = 0;
+  sqlite3_close(db2); db2 = 0;
+
+  check("siolf_reopen", open_db(zPath, &db1)==SQLITE_OK);
+  check("siolf_reopen_cnt", queryInt64(db1, "SELECT count(*) FROM blobs")==340);
+  check("siolf_reopen_sum",
+    queryInt64(db1, "SELECT sum(length(b)) FROM blobs")==(sqlite3_int64)(300*8192 + 40*40960));
+  {
+    char zIc[64];
+    check("siolf_reopen_ic",
+      dlQueryText(db1, "PRAGMA integrity_check;", zIc, sizeof(zIc))==SQLITE_OK
+      && strcmp(zIc, "ok")==0);
+  }
+  sqlite3_close(db1); db1 = 0;
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -26399,7 +26548,8 @@ static const RegressionCase aCases[] = {
   { "pull_precondition_guards", "Pull Precondition Guards Test", run_pull_precondition_guards },
   { "pull_atomic_begin_commit_checks", "Pull Atomic Begin Commit Checks Test", run_pull_atomic_begin_commit_checks },
   { "clone_push_fetch_txn_sealing", "Clone Push Fetch Txn Sealing Test", run_clone_push_fetch_txn_sealing },
-  { "remote_sql_guards_readonly_detached_write_stmt", "Remote SQL Guards Readonly Detached Write-Stmt Test", run_remote_sql_guards_readonly_detached_write_stmt }
+  { "remote_sql_guards_readonly_detached_write_stmt", "Remote SQL Guards Readonly Detached Write-Stmt Test", run_remote_sql_guards_readonly_detached_write_stmt },
+  { "storage_io_lock_fstat", "Storage IO Large Write, Fast Lock, and Fstat Snapshot Test", run_storage_io_lock_fstat }
 };
 
 static int run_case_by_name(const char *zName){

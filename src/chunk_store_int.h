@@ -18,6 +18,14 @@ struct CsFileLockState {
   char *zPath;
   sqlite3_vfs *pVfs;
   int readOnly;
+#if SQLITE_OS_UNIX
+  int bHaveCachedMode;
+  unsigned int cachedMode;
+  unsigned int cachedUid;
+  unsigned int cachedGid;
+  sqlite3_uint64 guardIno;
+  int bHaveGuardIno;
+#endif
 };
 typedef struct CsReadLock CsReadLock;
 struct CsReadLock {
@@ -30,6 +38,7 @@ struct CsReadLock {
 #define CS_RECENT_FAST_PATH_MAX 16384
 #define CS_WRITEBUF_RETAIN_MAX (64*1024)
 #define CS_PENDING_DRAIN_LIMIT (64*1024*1024)
+#define CS_DENSE_WRITE_MAX (64*1024*1024)
 
 
 int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,

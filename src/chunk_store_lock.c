@@ -12,6 +12,8 @@
 #endif
 
 static int csReloadFromDisk(ChunkStore *cs);
+static int csRefreshIfChangedLockedEx(ChunkStore *cs, int *pChanged,
+                                      const DoltliteFileState *pPreState);
 
 static int csFileLockHeld(CsFileLock pFile){
   return pFile!=0;
@@ -84,15 +86,32 @@ static void csGuardUnlock(sqlite3_file *pFile){
   }
 }
 
-static int csGuardRelockMoved(sqlite3_file *pFile, int *pbMoved){
-  int bLock = 1;
-  int bMoved = 0;
+static int csGuardRelockState(
+  sqlite3_file *pFile, sqlite3_file *pDbFile, int bHaveIno,
+  sqlite3_uint64 expectIno, int *pbMoved, DoltliteFileState *pSt, int *pbDbState
+){
+  int bLock = 1, bMoved = 0;
   int rc = sqlite3OsFileControl(pFile, SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK, &bLock);
   if( pbMoved ) *pbMoved = 0;
+  if( pSt ) memset(pSt, 0, sizeof(*pSt));
+  if( pbDbState ) *pbDbState = 0;
   if( rc==SQLITE_NOTFOUND ) return SQLITE_OK;
   if( rc==SQLITE_OK ){
-    rc = sqlite3OsFileControl(pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
-    if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
+    DoltliteFileState st;
+    memset(&st, 0, sizeof(st));
+    st.iFileSize = -1;
+    if( bHaveIno && pDbFile
+     && sqlite3OsDoltliteFileState(pDbFile, &st)==SQLITE_OK ){
+      bMoved = !st.bHaveMeta || st.iIno!=expectIno;
+      if( pSt ) *pSt = st;
+      if( pbDbState && !bMoved ) *pbDbState = 1;
+    }else if( sqlite3OsDoltliteFileState(pFile, &st)==SQLITE_OK ){
+      bMoved = st.bMoved;
+      if( pSt ) *pSt = st;
+    }else{
+      rc = sqlite3OsFileControl(pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
+      if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
+    }
     if( rc==SQLITE_OK && bMoved ){
       if( pbMoved ) *pbMoved = 1;
       rc = SQLITE_BUSY;
@@ -102,29 +121,22 @@ static int csGuardRelockMoved(sqlite3_file *pFile, int *pbMoved){
   return rc;
 }
 
-static int csGuardRelock(sqlite3_file *pFile){
-  return csGuardRelockMoved(pFile, 0);
-}
-
 static int csGuardOpen(
-  sqlite3_vfs *pVfs,
-  const char *zPath,
-  int bCreate,
-  sqlite3_file **ppFile,
-  char **pzName
+  sqlite3_vfs *pVfs, const char *zPath, int bCreate,
+  sqlite3_file **ppFile, char **pzName, DoltliteFileState *pSt
 ){
-  int rc;
-  int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB;
-  int outFlags = 0;
-  if( bCreate ) flags |= SQLITE_OPEN_CREATE;
+  int rc, outFlags = 0;
+  int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB
+            | (bCreate ? SQLITE_OPEN_CREATE : 0);
   *ppFile = 0;
   *pzName = 0;
+  if( pSt ) memset(pSt, 0, sizeof(*pSt));
   rc = chunkStoreDupFilenameDoubleNul(zPath, pzName);
   if( rc==SQLITE_OK ){
     rc = sqlite3OsOpenMalloc(pVfs, *pzName, ppFile, flags, &outFlags);
   }
   if( rc==SQLITE_OK && (outFlags & SQLITE_OPEN_READONLY) ) rc = SQLITE_READONLY;
-  if( rc==SQLITE_OK ) rc = csGuardRelock(*ppFile);
+  if( rc==SQLITE_OK ) rc = csGuardRelockState(*ppFile, 0, 0, 0, 0, pSt, 0);
   if( rc!=SQLITE_OK ){
     if( *ppFile ) sqlite3OsCloseFree(*ppFile);
     sqlite3_free(*pzName);
@@ -138,40 +150,78 @@ static int csGuardOpen(
 
 int csFileLockOutput(sqlite3_file *pFile){
 #if SQLITE_OS_UNIX
-  return csGuardRelock(pFile);
+  return csGuardRelockState(pFile, 0, 0, 0, 0, 0, 0);
 #else
   (void)pFile;
   return SQLITE_OK;
 #endif
 }
 
-static int csFileRelock(CsFileLock pLock, int bCreate){
-  int rc;
+static int csFileRelockEx(
+  CsFileLock pLock, int bCreate, sqlite3_file *pDbFile,
+  DoltliteFileState *pOutState, int *pHaveOutState
+){
+  int rc, bModeChecked = 0;
+  if( pHaveOutState ) *pHaveOutState = 0;
   if( !pLock ) return SQLITE_ERROR;
-  rc = sqlite3OsDoltliteModeOf(pLock->pFile, pLock->zPath, 1);
-  if( rc==SQLITE_OK ) rc = sqlite3OsLock(pLock->pFile, SQLITE_LOCK_SHARED);
-  if( rc==SQLITE_OK ) rc = csFileLockPromote(pLock->pFile);
+  rc = sqlite3OsFileControl(pLock->pFile,
+                            SQLITE_FCNTL_DOLTLITE_FAST_LOCK, pLock->pFile);
+  if( rc==SQLITE_NOTFOUND ){
+    rc = sqlite3OsLock(pLock->pFile, SQLITE_LOCK_SHARED);
+    if( rc==SQLITE_OK ) rc = csFileLockPromote(pLock->pFile);
+  }
 #if SQLITE_OS_UNIX
   if( rc==SQLITE_OK && !pLock->readOnly ){
+    DoltliteFileState st;
+    int bMoved = 0, bDbState = 0;
+    memset(&st, 0, sizeof(st));
     if( pLock->pGuard ){
-      int bMoved = 0;
-      rc = csGuardRelockMoved(pLock->pGuard, &bMoved);
+      rc = csGuardRelockState(pLock->pGuard, pDbFile,
+                              pLock->bHaveGuardIno, pLock->guardIno,
+                              &bMoved, &st, &bDbState);
       if( bMoved ){
         sqlite3OsCloseFree(pLock->pGuard);
         pLock->pGuard = 0;
+        pLock->bHaveGuardIno = 0;
+        pLock->bHaveCachedMode = 0;
         sqlite3_free(pLock->zGuard);
         pLock->zGuard = 0;
-        rc = csGuardOpen(pLock->pVfs, pLock->zPath, bCreate,
-                         &pLock->pGuard, &pLock->zGuard);
       }
-    }else{
+    }
+    if( !pLock->pGuard ){
       rc = csGuardOpen(pLock->pVfs, pLock->zPath, bCreate,
-                       &pLock->pGuard, &pLock->zGuard);
+                       &pLock->pGuard, &pLock->zGuard, &st);
+    }
+    if( rc==SQLITE_OK && st.bHaveMeta ){
+      pLock->guardIno = st.iIno;
+      pLock->bHaveGuardIno = 1;
+      if( !pLock->bHaveCachedMode || st.iMode!=pLock->cachedMode
+       || st.iUid!=pLock->cachedUid || st.iGid!=pLock->cachedGid ){
+        rc = sqlite3OsDoltliteModeOf(pLock->pFile, pLock->zPath, 1);
+        if( rc==SQLITE_OK ){
+          pLock->cachedMode = st.iMode;
+          pLock->cachedUid = st.iUid;
+          pLock->cachedGid = st.iGid;
+          pLock->bHaveCachedMode = 1;
+        }
+      }
+      bModeChecked = 1;
+      if( rc==SQLITE_OK && bDbState && pOutState && pHaveOutState ){
+        *pOutState = st;
+        *pHaveOutState = 1;
+      }
+      if( rc!=SQLITE_OK && pLock->pGuard ) csGuardUnlock(pLock->pGuard);
     }
   }
 #else
-  (void)bCreate;
+  (void)bCreate; (void)pDbFile; (void)pOutState;
 #endif
+  if( rc==SQLITE_OK && !bModeChecked ){
+    rc = sqlite3OsDoltliteModeOf(pLock->pFile, pLock->zPath, 1);
+#if SQLITE_OS_UNIX
+    if( rc!=SQLITE_OK && pLock->pGuard ) csGuardUnlock(pLock->pGuard);
+#endif
+  }
   if( rc!=SQLITE_OK ) sqlite3OsUnlock(pLock->pFile, SQLITE_LOCK_NONE);
   return rc;
 }
@@ -333,7 +383,7 @@ int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,
                CsFileLock *ppFile, char **pzName){
   int rc = csFileLockOpen(pVfs,path,openFlags,ppFile,pzName);
   if( rc==SQLITE_OK ){
-    rc = csFileRelock(*ppFile,(openFlags & SQLITE_OPEN_CREATE)!=0);
+    rc = csFileRelockEx(*ppFile,(openFlags & SQLITE_OPEN_CREATE)!=0,0,0,0);
     if( rc!=SQLITE_OK ){
       csFileUnlock(*ppFile,pzName);
       *ppFile = 0;
@@ -416,7 +466,7 @@ int chunkStoreReplaceLockedFile(
     CsFileLock pLock = CS_GRAPH_LOCK(cs);
     PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
     /* Both inodes stay locked across rename, even if the sidecar is unlinked. */
-    rc = csGuardOpen(cs->file.pVfs, zTmp, 0, &pGuard, &zGuard);
+    rc = csGuardOpen(cs->file.pVfs, zTmp, 0, &pGuard, &zGuard, 0);
     if( rc!=SQLITE_OK ) return rc;
 #endif
     rc = sqlite3OsReplaceFile(cs->file.pVfs, zTmp, cs->file.zFilename,
@@ -427,6 +477,8 @@ int chunkStoreReplaceLockedFile(
     if( replaced ){
       sqlite3OsCloseFree(pLock->pGuard);
       pLock->pGuard = pGuard;
+      pLock->bHaveGuardIno = 0;
+      pLock->bHaveCachedMode = 0;
       sqlite3_free(pLock->zGuard);
       pLock->zGuard = zGuard;
     }else{
@@ -492,9 +544,13 @@ int chunkStorePublishPathReplacementProof(
   return csWriteReplacementProof(cs, pFrom, pTo);
 }
 
-static int csAcquireGraphFileLock(ChunkStore *cs){
+static int csAcquireGraphFileLockEx(
+  ChunkStore *cs, DoltliteFileState *pOutState, int *pHaveOutState
+){
+  if( pHaveOutState ) *pHaveOutState = 0;
   if( csFileLockHeld(CS_GRAPH_LOCK(cs)) ){
-    return csFileRelock(CS_GRAPH_LOCK(cs), 0);
+    return csFileRelockEx(CS_GRAPH_LOCK(cs), 0, cs->file.pFile,
+                          pOutState, pHaveOutState);
   }
   return csFileLock(cs->file.pVfs, cs->file.zFilename,
                     (cs->file.pFile ? 0 : SQLITE_OPEN_CREATE)
@@ -509,7 +565,7 @@ static int csLockForReplacementProof(ChunkStore *cs, int *pAcquired){
   if( cs->pLockMutex && sqlite3_mutex_try(cs->pLockMutex)!=SQLITE_OK ){
     return SQLITE_BUSY;
   }
-  rc = csAcquireGraphFileLock(cs);
+  rc = csAcquireGraphFileLockEx(cs, 0, 0);
   if( rc==SQLITE_OK ){
     cs->lockDepth = 1;
     *pAcquired = 1;
@@ -710,13 +766,17 @@ void csAdoptPeerCloseMarker(ChunkStore *cs){
 ** ride on a reader statement having statted first: the pinned-snapshot
 ** early return in refresh skips detection under the lock. One fcntl.
 ** Real failures surface: absorbing them here hides injected faults. */
-static int csNoteMovedUnderLock(ChunkStore *cs){
+static int csNoteMovedUnderLockEx(ChunkStore *cs, const DoltliteFileState *pPreState){
   int bMoved = 0;
   int rc;
   if( cs->isMemory || cs->isBuffer || cs->file.pFile==0 ) return SQLITE_OK;
-  rc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
-  if( rc==SQLITE_NOTFOUND ) return SQLITE_OK;
-  if( rc!=SQLITE_OK ) return rc;
+  if( pPreState ){
+    bMoved = pPreState->bMoved;
+  }else{
+    rc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
+    if( rc==SQLITE_NOTFOUND ) return SQLITE_OK;
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( !bMoved ){
     cs->movedReadOnly = 0;
     return SQLITE_OK;
@@ -736,6 +796,8 @@ static int csRefreshChecksMoved(const ChunkStore *cs){
 }
 
 int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
+  DoltliteFileState lockState;
+  int haveLockState = 0;
   int changed = 0;
   int rc;
   if( pChanged ) *pChanged = 0;
@@ -750,7 +812,7 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
   if( cs->lockDepth > 0 ){
     cs->lockDepth++;
     if( cs->nOuterLockHold && cs->lockDepth==1+cs->nOuterLockHold ){
-      rc = csRefreshChecksMoved(cs) ? SQLITE_OK : csNoteMovedUnderLock(cs);
+      rc = csRefreshChecksMoved(cs) ? SQLITE_OK : csNoteMovedUnderLockEx(cs, 0);
       if( rc==SQLITE_OK ) rc = chunkStoreRefreshIfChanged(cs, &changed);
       if( rc!=SQLITE_OK ){
         cs->lockDepth--;
@@ -766,7 +828,7 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
     if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
     return SQLITE_ERROR;
   }
-  rc = csAcquireGraphFileLock(cs);
+  rc = csAcquireGraphFileLockEx(cs, &lockState, &haveLockState);
   if( (rc & 0xff)==SQLITE_CANTOPEN && cs->file.pFile ){
     int bMoved = 0;
     int rcMoved = sqlite3OsFileControl(cs->file.pFile,
@@ -787,8 +849,12 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
     if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
     return SQLITE_OK;
   }
-  rc = csRefreshChecksMoved(cs) ? SQLITE_OK : csNoteMovedUnderLock(cs);
-  if( rc==SQLITE_OK ) rc = chunkStoreRefreshIfChanged(cs, &changed);
+  rc = csRefreshChecksMoved(cs) ? SQLITE_OK
+       : csNoteMovedUnderLockEx(cs, haveLockState ? &lockState : 0);
+  if( rc==SQLITE_OK ){
+    rc = csRefreshIfChangedLockedEx(cs, &changed,
+                                    haveLockState ? &lockState : 0);
+  }
   if( rc!=SQLITE_OK ){
     cs->lockDepth = 0;
     cs->bTailVerifiedUnderLock = 0;
@@ -961,7 +1027,8 @@ int csDiskManifestMatches(ChunkStore *cs, int *pMatches){
 static int csDetectExternalChanges(
   ChunkStore *cs,
   int *pChanged,
-  int *pMovedAdopt
+  int *pMovedAdopt,
+  const DoltliteFileState *pPreState
 ){
   DoltliteFileState fileState;
   int bMoved = 0;
@@ -988,20 +1055,26 @@ static int csDetectExternalChanges(
     return SQLITE_OK;
   }
 
-  fileState.iFileSize = -1;
-  fileState.bMoved = 0;
-  rc = sqlite3OsDoltliteFileState(cs->file.pFile, &fileState);
-  if( rc==SQLITE_OK ){
+  if( pPreState ){
+    fileState = *pPreState;
     bMoved = fileState.bMoved;
     haveFileState = fileState.iFileSize>=0;
   }else{
-    rc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
-    /* A VFS may omit this opcode. That is "not moved", not a failed read. */
-    if( rc==SQLITE_NOTFOUND ){
-      bMoved = 0;
-      rc = SQLITE_OK;
+    memset(&fileState, 0, sizeof(fileState));
+    fileState.iFileSize = -1;
+    rc = sqlite3OsDoltliteFileState(cs->file.pFile, &fileState);
+    if( rc==SQLITE_OK ){
+      bMoved = fileState.bMoved;
+      haveFileState = fileState.iFileSize>=0;
+    }else{
+      rc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
+      /* A VFS may omit this opcode. That is "not moved", not a failed read. */
+      if( rc==SQLITE_NOTFOUND ){
+        bMoved = 0;
+        rc = SQLITE_OK;
+      }
+      if( rc!=SQLITE_OK ) return rc;
     }
-    if( rc!=SQLITE_OK ) return rc;
   }
   if( bMoved ){
     int bOurs = 0;
@@ -1070,8 +1143,9 @@ static int csFileSnapshotUnchanged(ChunkStore *cs){
   int rc;
   if( cs->openPending || cs->bReloadAfterRefsConflict
    || cs->adoptReplacement ) return 0;
+  memset(&state, 0, sizeof(state));
   state.iFileSize = -1;
-  state.bMoved = 0;
+  state.bFastFstat = !cs->movedReadOnly;
   rc = sqlite3OsDoltliteFileState(cs->file.pFile, &state);
   if( rc!=SQLITE_OK || state.bMoved || state.iFileSize<0 ) return 0;
   if( state.iFileSize < csMinExpectedFileSize(cs) ) return 0;
@@ -1092,6 +1166,14 @@ static int csFileSnapshotUnchanged(ChunkStore *cs){
   if( csDamageFingerDiffers(cs) ) return 0;
   cs->movedReadOnly = 0;
   return 1;
+}
+
+int chunkStoreSnapshotUnchangedFast(ChunkStore *cs){
+  if( cs->isMemory || cs->isBuffer ) return 1;
+  if( cs->file.pFile && !cs->noReadLock && cs->lockDepth==0 ){
+    return csFileSnapshotUnchanged(cs);
+  }
+  return 0;
 }
 
 static int csRunIfSnapshotChanged(
@@ -1127,7 +1209,7 @@ static int csHasExternalChangesLocked(ChunkStore *cs, int *pChanged){
     *pChanged = 1;
     return SQLITE_OK;
   }
-  return csDetectExternalChanges(cs, pChanged, 0);
+  return csDetectExternalChanges(cs, pChanged, 0, 0);
 }
 
 int chunkStoreHasExternalChanges(ChunkStore *cs, int *pChanged){
@@ -1204,7 +1286,8 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
   return SQLITE_OK;
 }
 
-static int csRefreshIfChanged(ChunkStore *cs, int *pChanged){
+static int csRefreshIfChanged(ChunkStore *cs, int *pChanged,
+                              const DoltliteFileState *pPreState){
   int rc;
   int bChanged = 0;
   int bMovedAdopt = 0;
@@ -1232,7 +1315,7 @@ static int csRefreshIfChanged(ChunkStore *cs, int *pChanged){
     *pChanged = 1;
     return SQLITE_OK;
   }
-  rc = csDetectExternalChanges(cs, &bChanged, &bMovedAdopt);
+  rc = csDetectExternalChanges(cs, &bChanged, &bMovedAdopt, pPreState);
   if( rc!=SQLITE_OK ) return rc;
   if( !bChanged ) return SQLITE_OK;
 
@@ -1254,7 +1337,8 @@ static int csRefreshIfChanged(ChunkStore *cs, int *pChanged){
   return SQLITE_OK;
 }
 
-static int csRefreshIfChangedLocked(ChunkStore *cs, int *pChanged){
+static int csRefreshIfChangedLockedEx(ChunkStore *cs, int *pChanged,
+                                      const DoltliteFileState *pPreState){
   int rc = SQLITE_OK;
   int nTry;
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
@@ -1265,14 +1349,18 @@ static int csRefreshIfChangedLocked(ChunkStore *cs, int *pChanged){
   }
   if( rc==SQLITE_OK )
 #endif
-  rc = csRefreshIfChanged(cs, pChanged);
+  rc = csRefreshIfChanged(cs, pChanged, pPreState);
   /* As at open: an unlocked reader raced a writer's tail trim. */
   for(nTry=1; rc==SQLITE_IOERR_SHORT_READ && cs->noReadLock
               && nTry<CS_NOLOCK_READ_RETRIES; nTry++){
-    rc = csRefreshIfChanged(cs, pChanged);
+    rc = csRefreshIfChanged(cs, pChanged, 0);
   }
   if( rc==SQLITE_OK && *pChanged ) cs->refreshGen++;
   return rc;
+}
+
+static int csRefreshIfChangedLocked(ChunkStore *cs, int *pChanged){
+  return csRefreshIfChangedLockedEx(cs, pChanged, 0);
 }
 
 int chunkStoreRefreshIfChanged(ChunkStore *cs, int *pChanged){
