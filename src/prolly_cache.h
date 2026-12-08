@@ -34,6 +34,7 @@ struct ProllyCacheEntry {
   u8 bWideFull : 1;
   u8 bWideRow : 1;
   u8 bPointInternal : 1;
+  u8 bInlineCV : 1;
   u32 iTouch;
   ProllyNode node;
   u8 *pPacked;
@@ -138,11 +139,22 @@ ProllyCacheEntry *prollyCachePutOwned(ProllyCache *cache,
                                       const ProllyHash *hash,
                                       u8 *pData, int nData,
                                       int *pRc);
+ProllyCacheEntry *prollyCachePutOwnedWithCVs(ProllyCache *cache,
+                                             const ProllyHash *hash,
+                                             u8 *pData, int nData,
+                                             const u8 *aCVs, int nCVs,
+                                             int *pRc);
 ProllyCacheEntry *prollyCachePutParsedOwned(ProllyCache *cache,
                                             const ProllyHash *hash,
                                             u8 *pData, int nData,
                                             const ProllyNode *pParsedNode,
                                             int *pRc);
+ProllyCacheEntry *prollyCachePutParsedOwnedWithCVs(ProllyCache *cache,
+                                                   const ProllyHash *hash,
+                                                   u8 *pData, int nData,
+                                                   const ProllyNode *pParsedNode,
+                                                   const u8 *aCVs, int nCVs,
+                                                   int *pRc);
 
 /* Caches a committed chunk the store lends in place (chunkStoreBorrow). The
 ** entry holds the loan and counts only its own bytes against the budget. */

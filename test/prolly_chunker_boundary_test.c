@@ -2605,6 +2605,88 @@ static void test_replace_batch_cross_parent_and_splice(void){
   chunkStoreClose(&cs);
 }
 
+static void test_multi_edit_leaf_splice_and_dirty_batch(void){
+  ChunkStore cs;
+  ProllyCache cache;
+  ProllyChunker ch;
+  ProllyHash baseRoot, mutRoot, refRoot;
+  u8 aVal[256];
+  int rc, i, round;
+  const int nRows = 1200;
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0);
+  check("multi_splice: open store", rc==SQLITE_OK);
+  rc = prollyCacheInit(&cache, 4*1024*1024);
+  check("multi_splice: init cache", rc==SQLITE_OK);
+
+  rc = prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY);
+  for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
+    u8 k[8];
+    prollyEncodeIntKey(i, k);
+    memset(aVal, (u8)(i & 0xff), 80);
+    rc = prollyChunkerAdd(&ch, k, 8, aVal, 80);
+  }
+  if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+  prollyChunkerGetRoot(&ch, &baseRoot);
+  prollyChunkerFree(&ch);
+  check("multi_splice: build base tree", rc==SQLITE_OK);
+
+  /* Test 4 multi-edit length-changing scenarios on streamingMerge:
+  ** round 0: all-shrink (-1..-4 bytes across multiple entries per leaf)
+  ** round 1: all-grow (+1..+3 bytes across multiple entries per leaf)
+  ** round 2: net-zero (+1/-1 alternating across leaves)
+  ** round 3: large growth forcing occasional boundary splits + fallback */
+  for(round = 0; round < 4; round++){
+    ProllyMutMap mm;
+    ProllyMutator mut;
+    int aLen[1201];
+    u8 k[8];
+    rc = prollyMutMapInit(&mm, 1);
+    for(i = 1; i <= nRows; i++) aLen[i] = 80;
+    for(i = 1; i <= nRows && rc == SQLITE_OK; i += 7){
+      int nl = 80;
+      if( round == 0 ) nl = 80 - (1 + (i % 4));
+      else if( round == 1 ) nl = 80 + (1 + (i % 3));
+      else if( round == 2 ) nl = ((i / 7) & 1) ? 79 : 81;
+      else nl = (i % 21 == 0) ? 200 : 81;
+      aLen[i] = nl;
+      prollyEncodeIntKey(i, k);
+      memset(aVal, (u8)((i + round * 19 + 3) & 0xff), (size_t)nl);
+      rc = prollyMutMapInsert(&mm, k, 8, i, aVal, nl);
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs;
+    mut.pCache = &cache;
+    mut.oldRoot = baseRoot;
+    mut.pEdits = &mm;
+    mut.flags = PROLLY_NODE_INTKEY;
+    if( rc == SQLITE_OK ) rc = prollyMutateFlush(&mut);
+    check("multi_splice: flush succeeds", rc==SQLITE_OK);
+    mutRoot = mut.newRoot;
+    prollyMutMapFree(&mm);
+
+    rc = prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY);
+    for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
+      prollyEncodeIntKey(i, k);
+      if( (i - 1) % 7 == 0 ){
+        memset(aVal, (u8)((i + round * 19 + 3) & 0xff), (size_t)aLen[i]);
+      }else{
+        memset(aVal, (u8)(i & 0xff), 80);
+      }
+      rc = prollyChunkerAdd(&ch, k, 8, aVal, aLen[i]);
+    }
+    if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+    prollyChunkerGetRoot(&ch, &refRoot);
+    prollyChunkerFree(&ch);
+    check("multi_splice: root matches canonical chunker",
+          rc==SQLITE_OK && prollyHashCompare(&mutRoot, &refRoot)==0);
+  }
+
+  prollyCacheFree(&cache);
+  chunkStoreClose(&cs);
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -2627,6 +2709,7 @@ int main(void){
   test_delete_insert_pair_fused();
   test_blake3_hash_many_differential();
   test_replace_batch_cross_parent_and_splice();
+  test_multi_edit_leaf_splice_and_dirty_batch();
 
   return dlTestSummary();
 }

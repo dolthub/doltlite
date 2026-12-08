@@ -122,59 +122,64 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
   sqlite3_int64 nWideFull = 0;
   sqlite3_int64 n = sqlite3_msize(pCache->aBucket);
   for(p=pCache->lruHead.pLruNext; p!=&pCache->lruTail; p=p->pLruNext){
+    sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
+                      ? sqlite3_msize(p->aChunkCV) : 0;
     if( p->pPacked ) nShared++;
     if( p->bWideFull ){
       bWideOutside = 1;
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + sqlite3_msize(p->aChunkCV);
+                 + sqlite3_msize(p->pPacked) + nCV;
     }
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild)
-       + sqlite3_msize(p->aChunkCV);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->rowHead.pLruNext; p!=&pCache->rowTail; p=p->pLruNext){
+    sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
+                      ? sqlite3_msize(p->aChunkCV) : 0;
     if( p->pPacked ) nShared++;
     if( p->bWideFull ){
       bWideOutside = 1;
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + sqlite3_msize(p->aChunkCV);
+                 + sqlite3_msize(p->pPacked) + nCV;
     }
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild)
-       + sqlite3_msize(p->aChunkCV);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->wideHead.pLruNext; p!=&pCache->wideTail; p=p->pLruNext){
+    sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
+                      ? sqlite3_msize(p->aChunkCV) : 0;
     sqlite3_int64 nEntry = sqlite3_msize(p)
                          + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                         + sqlite3_msize(p->pPacked)
-                         + sqlite3_msize(p->aChunkCV);
+                         + sqlite3_msize(p->pPacked) + nCV;
     if( p->pPacked ) nShared++;
     if( p->bWideFull ) nWideFull += nEntry;
     else bWideOutside = 1;
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild)
-       + sqlite3_msize(p->aChunkCV);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->prefixHead.pLruNext; p!=&pCache->prefixTail; p=p->pLruNext){
+    sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
+                      ? sqlite3_msize(p->aChunkCV) : 0;
     if( p->pPacked ) nShared++;
     if( p->bWideFull ){
       bWideOutside = 1;
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + sqlite3_msize(p->aChunkCV);
+                 + sqlite3_msize(p->pPacked) + nCV;
     }
     n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild)
-       + sqlite3_msize(p->aChunkCV);
+       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->internalHead.pLruNext; p!=&pCache->internalTail;
       p=p->pLruNext){
+    sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
+                      ? sqlite3_msize(p->aChunkCV) : 0;
     if( p->bWideFull ){
       bWideOutside = 1;
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + sqlite3_msize(p->aChunkCV);
+                 + sqlite3_msize(p->pPacked) + nCV;
     }
     nInternal += sqlite3_msize(p) + sqlite3_msize(p->pData)
-               + sqlite3_msize(p->apChild) + sqlite3_msize(p->aChunkCV);
+               + sqlite3_msize(p->apChild) + nCV;
   }
   n += nInternal;
   check("shared-prefix entry count", nShared==pCache->nSharedPrefix);
@@ -2224,7 +2229,35 @@ static void testChunkCVAndPutParsedOwned(void){
         eEmpty!=0 && rc==SQLITE_OK && eEmpty->node.nItems==0
         && eEmpty->node.aKeyOff==0 && eEmpty->node.aValOff==0);
 
-  /* 7. Budget rejection on SetChunkCVs when cache is full, then clean eviction. */
+  /* 7. Inline CV insertion via PutOwnedWithCVs & PutParsedOwnedWithCVs. */
+  {
+    u8 *pInl1 = sqlite3_malloc(nData);
+    u8 *pInl2 = sqlite3_malloc(nData);
+    ProllyHash hInl1 = h1, hInl2 = h1;
+    ProllyCacheEntry *eInl1, *eInl2;
+    int nLeafCVs = prollyHashComputeWithCVs(e1->pData, nData, &hInl1, aCVs, 16);
+    hInl1.data[0] ^= 0x41;
+    hInl2.data[0] ^= 0x42;
+    check("alloc inline CV copies", pInl1!=0 && pInl2!=0);
+    if( pInl1 ) memcpy(pInl1, e1->pData, nData);
+    if( pInl2 ) memcpy(pInl2, e1->pData, nData);
+    eInl1 = prollyCachePutOwnedWithCVs(&cache, &hInl1, pInl1, nData,
+                                       aCVs, nLeafCVs, &rc);
+    check("PutOwnedWithCVs stores inline CVs",
+          eInl1!=0 && rc==SQLITE_OK && eInl1->bInlineCV==1
+          && eInl1->aChunkCV==(u8*)(eInl1+1) && eInl1->nChunkCV==nLeafCVs
+          && memcmp(eInl1->aChunkCV, aCVs, (size_t)nLeafCVs*32)==0
+          && cache.nByte==cacheBytes(&cache));
+    eInl2 = prollyCachePutParsedOwnedWithCVs(&cache, &hInl2, pInl2, nData,
+                                             &e1->node, aCVs, nLeafCVs, &rc);
+    check("PutParsedOwnedWithCVs stores inline CVs",
+          eInl2!=0 && rc==SQLITE_OK && eInl2->bInlineCV==1
+          && eInl2->nChunkCV==nLeafCVs && cache.nByte==cacheBytes(&cache));
+    if( eInl1 ) prollyCacheRelease(&cache, eInl1);
+    if( eInl2 ) prollyCacheRelease(&cache, eInl2);
+  }
+
+  /* 8. Budget rejection on SetChunkCVs when cache is full, then clean eviction. */
   prollyCacheRelease(&cache, eEmpty);
   prollyCacheRelease(&cache, eInt);
   prollyCacheRelease(&cache, e1);

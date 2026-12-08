@@ -23,6 +23,34 @@ void prollyHashComputeMany(const u8 *const *apData, const int *anData, int n,
   }
 }
 
+void prollyHashComputeManyWithCVs(const u8 *const *apData, const int *anData,
+                                  int n, ProllyHash *aOut,
+                                  u8 *const *apCVs, int maxCVs, int *anCVs){
+  size_t aLen[64];
+  size_t aNCVs[64];
+  u8 aBuf[64*32];
+  int i, j;
+  if( !apCVs || maxCVs<2 ){
+    prollyHashComputeMany(apData, anData, n, aOut);
+    if( anCVs ){
+      for(i=0; i<n; i++) anCVs[i] = 0;
+    }
+    return;
+  }
+  for(i=0; i<n; i+=64){
+    int k = n-i < 64 ? n-i : 64;
+    for(j=0; j<k; j++) aLen[j] = (size_t)anData[i+j];
+    blake3_hash_oneshot_many_with_cvs((const void *const*)&apData[i], aLen,
+                                      (size_t)k, aBuf,
+                                      (uint8_t *const*)&apCVs[i],
+                                      (size_t)maxCVs, aNCVs);
+    for(j=0; j<k; j++){
+      memcpy(aOut[i+j].data, &aBuf[j*32], PROLLY_HASH_SIZE);
+      if( anCVs ) anCVs[i+j] = (int)aNCVs[j];
+    }
+  }
+}
+
 int prollyHashComputeWithCVs(const void *pData, int nData, ProllyHash *pOut,
                              u8 *aCVs, int maxCVs){
   u8 fullHash[32];
@@ -45,11 +73,21 @@ int prollyHashComputePatched(const void *pData, int nData,
                              const u8 *aOldCVs, int nOldCVs, u64 dirtyMask,
                              ProllyHash *pOut, u8 *aCVs, int maxCVs){
   int nChunks = (nData + 1023) >> 10;
-  if( aOldCVs && dirtyMask && nOldCVs==nChunks
-   && nChunks>=2 && nChunks<=maxCVs ){
-    memcpy(aCVs, aOldCVs, (size_t)nChunks * 32);
-    prollyHashRehashDirty(pData, nData, aCVs, dirtyMask, pOut);
-#ifdef SQLITE_DEBUG
+  if( aOldCVs && dirtyMask && nOldCVs>=2
+   && nChunks>=2 && nChunks<=PROLLY_HASH_MAX_CVS && nChunks<=maxCVs ){
+    u64 effMask = dirtyMask;
+    if( nOldCVs==nChunks ){
+      memcpy(aCVs, aOldCVs, (size_t)nChunks * 32);
+    }else{
+      int safe = (nOldCVs < nChunks ? nOldCVs : nChunks) - 1;
+      if( safe<=0 ){
+        return prollyHashComputeWithCVs(pData, nData, pOut, aCVs, maxCVs);
+      }
+      effMask |= (~(u64)0 << safe);
+      memcpy(aCVs, aOldCVs, (size_t)safe * 32);
+    }
+    prollyHashRehashDirty(pData, nData, aCVs, effMask, pOut);
+#if defined(SQLITE_DEBUG) || defined(DOLTLITE_PROLLY_CHECK)
     {
       ProllyHash dbgHash;
       prollyHashCompute(pData, nData, &dbgHash);
@@ -59,6 +97,46 @@ int prollyHashComputePatched(const void *pData, int nData,
     return nChunks;
   }
   return prollyHashComputeWithCVs(pData, nData, pOut, aCVs, maxCVs);
+}
+
+void prollyHashRehashDirtyMany(ProllyDirtyHashItem *aItems, int n){
+  blake3_dirty_item aBatch[64];
+  u8 aHashes[64 * 32];
+  int i, j;
+  for(i=0; i<n; i+=64){
+    int k = n - i < 64 ? n - i : 64;
+    for(j=0; j<k; j++){
+      ProllyDirtyHashItem *p = &aItems[i+j];
+      aBatch[j].input = p->pData;
+      aBatch[j].input_len = (size_t)p->nData;
+      if( p->aOldCVs && p->nOldCVs>=2 && p->dirtyMask ){
+        aBatch[j].old_cvs = p->aOldCVs;
+        aBatch[j].n_old_cvs = (size_t)p->nOldCVs;
+        aBatch[j].dirty_mask = p->dirtyMask;
+      }else{
+        aBatch[j].old_cvs = 0;
+        aBatch[j].n_old_cvs = 0;
+        aBatch[j].dirty_mask = 0;
+      }
+      aBatch[j].out_hash = &aHashes[j * 32];
+      aBatch[j].out_cvs = p->aOutCVs;
+      aBatch[j].max_cvs = p->maxOutCVs > 0 ? (size_t)p->maxOutCVs : 0;
+      aBatch[j].out_n_cvs = 0;
+    }
+    blake3_rehash_dirty_many(aBatch, (size_t)k);
+    for(j=0; j<k; j++){
+      ProllyDirtyHashItem *p = &aItems[i+j];
+      memcpy(p->pOutHash->data, &aHashes[j * 32], PROLLY_HASH_SIZE);
+      p->nOutCVs = (int)aBatch[j].out_n_cvs;
+#if defined(SQLITE_DEBUG) || defined(DOLTLITE_PROLLY_CHECK)
+      {
+        ProllyHash dbgHash;
+        prollyHashCompute(p->pData, p->nData, &dbgHash);
+        assert( prollyHashCompare(p->pOutHash, &dbgHash)==0 );
+      }
+#endif
+    }
+  }
 }
 
 /* Hash pData[0..nData) plus nZeroTail zeros without materializing them. */
