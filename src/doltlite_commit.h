@@ -18,6 +18,9 @@
 ** tags strictly ascending so the encoding is canonical. A reader skips an
 ** unknown tag only when it has DOLTLITE_COMMIT_EXT_IGNORABLE set. */
 #define DOLTLITE_COMMIT_EXT_IGNORABLE 0x80
+/* Height (8 bytes, little-endian) and the root of the commit's closure. */
+#define DOLTLITE_COMMIT_EXT_CLOSURE 0x80
+#define DOLTLITE_COMMIT_CLOSURE_SIZE (8 + PROLLY_HASH_SIZE)
 /* Detached signature over the record with this field left out. */
 #define DOLTLITE_COMMIT_EXT_SIGNATURE 0x81
 
@@ -38,6 +41,10 @@ struct DoltliteCommit {
   int nParents;
   u8 *aSignature;
   int nSignature;
+  /* See doltlite_closure.h. An empty closure is a commit with no parents. */
+  i64 height;
+  ProllyHash closure;
+  u8 bClosure;
 };
 
 int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut);

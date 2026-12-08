@@ -289,7 +289,7 @@ if {$doltlite} {
     prolly_diff.h prolly_encoding.h prolly_hash.h prolly_hashset.h prolly_mutate.h
     prolly_mutmap.h prolly_node.h prolly_record.h prolly_stats.h prolly_three_way_diff.h
     prolly_three_way_merge.h prolly_xxhash.h prolly_btree_bridge.h prolly_btree_int.h
-    doltlite_add_int.h doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_cmd.h doltlite_commit.h
+    doltlite_add_int.h doltlite_ancestor.h doltlite_closure.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_cmd.h doltlite_commit.h
     doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_diff_vtab.h doltlite_export_int.h doltlite_framed.h doltlite_gc_int.h doltlite_ignore.h doltlite_internal.h doltlite_register.h doltlite_test_hooks.h
     doltlite_branch_int.h doltlite_merge_api.h doltlite_merge_int.h doltlite_merge_ddl_int.h doltlite_merge_constraints_int.h
     doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h
@@ -1039,7 +1039,7 @@ proc emit_doltlite_engine_block {} {
     doltlite_commit.c doltlite_ref.c doltlite_log.c
     doltlite_commit_ancestors.c doltlite_status.c doltlite_merge_status.c doltlite_diff.c doltlite_diff_table.c
     doltlite_workspace.c
-    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_defaults.c doltlite_merge_schema.c doltlite_merge_ddl_parse.c doltlite_merge_ddl_compose.c
+    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_closure.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_defaults.c doltlite_merge_schema.c doltlite_merge_ddl_parse.c doltlite_merge_ddl_compose.c
     doltlite_framed.c doltlite_vtab_util.c doltlite_conflicts.c doltlite_conflicts_table.c doltlite_conflicts_resolve.c doltlite_gc.c doltlite_vacuum_into.c doltlite_chunk_walk.c
     doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch_schema.c doltlite_patch.c doltlite_dump.c
     doltlite_schemas.c doltlite_diff_stat.c doltlite_record.c doltlite_ignore.c

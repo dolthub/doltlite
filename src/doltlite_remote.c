@@ -324,6 +324,10 @@ static int remoteBuildTrustedSet(
         if( rc==SQLITE_OK ){
           rc = syncEnqueueIfNew(&queue, pTrusted, &commit.catalogHash);
         }
+        if( rc==SQLITE_OK && commit.bClosure
+         && !prollyHashIsEmpty(&commit.closure) ){
+          rc = syncEnqueueIfNew(&queue, pTrusted, &commit.closure);
+        }
         doltliteCommitClear(&commit);
         break;
       }

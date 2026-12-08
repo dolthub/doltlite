@@ -131,6 +131,59 @@ static void testSignatureAndPayload(void){
   sqlite3_free(payload);
 }
 
+/* The closure field round-trips, is part of what a signature covers, and is
+** refused when it disagrees with the parent list. */
+static void testClosure(void){
+  DoltliteCommit in, out;
+  u8 *buf = 0, *payload = 0;
+  int n = 0, nPayload = 0, rc;
+  memset(&in, 0, sizeof(in));
+  in.zName = "a"; in.zEmail = "b"; in.zMessage = "c";
+  in.nParents = 1;
+  memset(in.aParents[0].data, 0x11, PROLLY_HASH_SIZE);
+  in.parentHash = in.aParents[0];
+  in.bClosure = 1;
+  in.height = 7;
+  memset(in.closure.data, 0x22, PROLLY_HASH_SIZE);
+  rc = doltliteCommitSerialize(&in, &buf, &n);
+  if( rc==SQLITE_OK ) rc = doltliteCommitSignedPayload(&in, &payload, &nPayload);
+  if( rc==SQLITE_OK ) rc = doltliteCommitDeserialize(buf, n, &out);
+  if( rc!=SQLITE_OK || !out.bClosure || out.height!=7
+   || memcmp(out.closure.data, in.closure.data, PROLLY_HASH_SIZE)!=0
+   || nPayload!=n || memcmp(payload, buf, n)!=0 ){
+    fprintf(stderr, "FAIL closure round-trip: rc=%d\n", rc);
+    failures++;
+  }else{
+    int iHeight = n - DOLTLITE_COMMIT_CLOSURE_SIZE;
+    printf("ok closure round-trip\n");
+    doltliteCommitClear(&out);
+    buf[iHeight] = 1;
+    expectCorrupt("closure_height_of_a_root_on_a_child", buf, n);
+    buf[iHeight] = 0;
+    expectCorrupt("closure_height_zero", buf, n);
+    buf[iHeight] = 7;
+    memset(buf+iHeight+8, 0, PROLLY_HASH_SIZE);
+    expectCorrupt("closure_empty_on_a_child", buf, n);
+    buf[iHeight-4] = DOLTLITE_COMMIT_CLOSURE_SIZE-1;
+    expectCorrupt("closure_wrong_length", buf, n-1);
+  }
+  sqlite3_free(buf);
+  sqlite3_free(payload);
+  buf = 0;
+  in.nParents = 0;
+  memset(&in.parentHash, 0, sizeof(in.parentHash));
+  in.height = 2;
+  memset(&in.closure, 0, sizeof(in.closure));
+  rc = doltliteCommitSerialize(&in, &buf, &n);
+  if( rc!=SQLITE_OK ){
+    fprintf(stderr, "FAIL closure root: serialize rc=%d\n", rc);
+    failures++;
+  }else{
+    expectCorrupt("closure_height_of_a_child_on_a_root", buf, n);
+  }
+  sqlite3_free(buf);
+}
+
 static void testTrailingByte(void){
   DoltliteCommit in;
   u8 *buf = 0;
@@ -169,6 +222,7 @@ int main(void){
 
   testValidRoundTrip();
   testSignatureAndPayload();
+  testClosure();
   testTrailingByte();
 
   /* Truncated after a non-empty name: the email length prefix would be read

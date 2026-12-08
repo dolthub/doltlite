@@ -172,6 +172,9 @@ static int enumerateCommitChildren(
   if( rc==SQLITE_OK ){
     rc = xChild(ctx, &commit.catalogHash);
   }
+  if( rc==SQLITE_OK && commit.bClosure && !prollyHashIsEmpty(&commit.closure) ){
+    rc = xChild(ctx, &commit.closure);
+  }
   doltliteCommitClear(&commit);
   return rc;
 }

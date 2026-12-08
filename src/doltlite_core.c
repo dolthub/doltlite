@@ -9,6 +9,7 @@
 #include "prolly_cache.h"
 #include "prolly_diff.h"
 #include "doltlite_commit.h"
+#include "doltlite_closure.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
 #include "doltlite_cmd.h"
@@ -1145,6 +1146,9 @@ static int doltliteCreateAndStoreCommitOnStore(
                        ? nExtraParents : DOLTLITE_MAX_PARENTS-1);
   }
 
+  rc = doltliteClosureBuild(
+      cs, cs==doltliteGetChunkStore(db) ? doltliteGetCache(db) : 0, &c);
+  if( rc!=SQLITE_OK ) goto create_commit_done;
   for(;;){
     int exists = 0;
     rc = doltliteCommitSignIfAsked(db, &c);

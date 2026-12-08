@@ -1706,6 +1706,9 @@ doltlite_tag.o:	$(TOP)/src/doltlite_tag.c $(TOP)/src/doltlite_register.h $(TOP)/
 doltlite_ancestor.o:	$(TOP)/src/doltlite_ancestor.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ancestor.c
 
+doltlite_closure.o:	$(TOP)/src/doltlite_closure.c $(TOP)/src/doltlite_closure.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_closure.c
+
 doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts.c
 

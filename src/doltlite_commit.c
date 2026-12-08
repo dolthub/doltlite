@@ -47,6 +47,7 @@ static int commitSerialize(const DoltliteCommit *c, int bSign, u8 **ppOut, int *
          + 2 + nName + 2 + nEmail + 2 + nMsg;
   if( nSig<0 || nSig > 0x100000 ) return SQLITE_TOOBIG;
   if( nSig>0 ) sz += 5 + nSig;
+  if( c->bClosure ) sz += 5 + DOLTLITE_COMMIT_CLOSURE_SIZE;
   buf = sqlite3_malloc(sz);
   if( !buf ) return SQLITE_NOMEM;
   p = buf;
@@ -87,6 +88,13 @@ static int commitSerialize(const DoltliteCommit *c, int bSign, u8 **ppOut, int *
   DLC_PUT_U16(p, (u16)nMsg); p += 2;
   if( nMsg>0 ){ memcpy(p, c->zMessage, nMsg); p += nMsg; }
 
+  if( c->bClosure ){
+    *p++ = DOLTLITE_COMMIT_EXT_CLOSURE;
+    p[0] = DOLTLITE_COMMIT_CLOSURE_SIZE; p[1] = 0; p[2] = 0; p[3] = 0;
+    p += 4;
+    DLC_PUT_I64(p, c->height); p += 8;
+    memcpy(p, c->closure.data, PROLLY_HASH_SIZE); p += PROLLY_HASH_SIZE;
+  }
   if( nSig>0 ){
     *p++ = DOLTLITE_COMMIT_EXT_SIGNATURE;
     p[0] = (u8)nSig; p[1] = (u8)(nSig>>8); p[2] = (u8)(nSig>>16); p[3] = (u8)(nSig>>24);
@@ -183,6 +191,21 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
         return SQLITE_CORRUPT;
       }
       prevTag = tag;
+      if( tag==DOLTLITE_COMMIT_EXT_CLOSURE ){
+        if( nExt!=DOLTLITE_COMMIT_CLOSURE_SIZE ){
+          doltliteCommitClear(c);
+          return SQLITE_CORRUPT;
+        }
+        c->height = DLC_GET_I64(p);
+        memcpy(c->closure.data, p+8, PROLLY_HASH_SIZE);
+        if( c->height<1
+         || (c->nParents==0)!=(c->height==1)
+         || (c->nParents==0)!=prollyHashIsEmpty(&c->closure) ){
+          doltliteCommitClear(c);
+          return SQLITE_CORRUPT;
+        }
+        c->bClosure = 1;
+      }
       if( tag==DOLTLITE_COMMIT_EXT_SIGNATURE ){
         if( nExt==0 || nExt>0x100000 ){ doltliteCommitClear(c); return SQLITE_CORRUPT; }
         c->aSignature = sqlite3_malloc((int)nExt);
