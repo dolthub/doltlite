@@ -117,9 +117,17 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ('package-coverage-build.sh', 'package-ci-build.sh'):
         shutil.copy(repo / '.github/scripts' / name, scripts / name)
     (root / 'test').mkdir()
+    shutil.copy(repo / 'test/source_coverage.py', root / 'test/source_coverage.py')
     (root / 'test/assert_stock_reference.sh').write_text('exit 0\n')
     payload = root / 'build-coverage'
-    payload.mkdir()
+    (payload / 'tsrc').mkdir(parents=True)
+    (root / 'src').mkdir()
+    source = 'int fixture(void) { return 1; }\n'
+    (root / 'src/fixture.c').write_text(source)
+    (payload / 'tsrc/fixture.c').write_text(source)
+    prefix = '/* amalgamation */\n'
+    (payload / 'sqlite3.c').write_text(prefix + source)
+    (payload / 'sqlite3.c.offsets').write_text(f'{len(prefix)}\tfixture.c\t1\n')
     for name in ('doltlite', 'doltlite-remotesrv', 'doltlite_regression_test_c',
                  'testfixture', 'http_transfer_test', 'vec1.so', 'vec1testscalar.so',
                  'prolly_hash.o', 'blake3.o', 'sample_test', 'libdoltlite.a', 'sqlite3.h'):
@@ -145,10 +153,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for name in ('libdoltlite.a', 'sqlite3.h'):
             check(archive.extractfile(f'build-coverage/{name}').read() == name.encode(),
                   f'coverage artifact lost {name}')
+        line_map = archive.extractfile('build-coverage/sqlite3.c.lines')
+        check(line_map.read() == b'2\t2\tfixture.c\t1\n', 'coverage artifact lost source line mapping')
     for artifact in ('cli', 'fixture'):
         with tarfile.open(root / f'coverage-{artifact}.tar.gz') as archive:
             check('build-coverage/libdoltlite.a' not in archive.getnames(),
                   f'{artifact} runtime needlessly carries the library')
+            check('build-coverage/sqlite3.c.lines' not in archive.getnames(),
+                  f'{artifact} runtime needlessly carries the source line mapping')
     with tarfile.open(root / 'coverage-fixture.tar.gz') as archive:
         helper = archive.getmember('build-coverage/http_transfer_test')
         check(archive.extractfile(helper).read() == b'http_transfer_test',

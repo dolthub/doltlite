@@ -586,8 +586,9 @@ int csWritePendingChunkData(
   if( dense ){
     i64 remaining = totalBytes;
     const u8 *pSrc = cs->staging.pWriteBuf;
+    i64 maxWrite = xBeforeWrite ? 65536 : csMaxWriteSlice(pFile);
     while( remaining > 0 ){
-      int toWrite = remaining > 65536 ? 65536 : (int)remaining;
+      int toWrite = remaining > maxWrite ? (int)maxWrite : (int)remaining;
       if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
       if( pbWrote ) *pbWrote = 1;
       rc = sqlite3OsWrite(pFile, pSrc, toWrite, writeOff);

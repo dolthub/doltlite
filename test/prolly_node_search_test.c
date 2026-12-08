@@ -936,6 +936,180 @@ static void testCursorAncestorReuse(void){
   chunkStoreClose(&cs);
 }
 
+static void testSearchBlobVarWordHoist(void){
+  /* Variable-length keys all >= 16 bytes so minKeyLen >= 16, exercising both
+  ** the maskless (nKey >= 8 && nKeyTail <= 8), masked (nKeyTail <= 8 && minTail >= 8),
+  ** and word0-hoisted (nKeyTail > 8 && minTail >= 8) paths in searchBlobVar. */
+  int prefixes[] = {0, 1, 3, 5, 7, 10};
+  int pi;
+  for(pi = 0; pi < (int)(sizeof(prefixes)/sizeof(prefixes[0])); pi++){
+    int nPre = prefixes[pi];
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    u8 key[48];
+    int i, rc;
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(i = 0; i < 64; i++){
+      int klen = nPre + 10 + (i % 9);
+      memset(key, 0x20, (size_t)klen);
+      key[nPre] = (u8)(0x10 + (i * 3) / 4);
+      key[nPre + 1] = (u8)(i * 7);
+      key[nPre + 2] = (u8)(i * 13);
+      key[nPre + 8] = (u8)(i ^ 0x55);
+      rc = prollyNodeBuilderAdd(&b, key, klen, (const u8*)"", 0);
+      check("var_hoist_add", rc==SQLITE_OK);
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    check("var_hoist_finish", rc==SQLITE_OK);
+    rc = prollyNodeParse(&node, pData, nData);
+    check("var_hoist_parse", rc==SQLITE_OK && node.fixedKeyLen==0 && node.minKeyLen==(u16)(nPre + 10));
+    for(i = 0; i < node.nItems; i++){
+      const u8 *pK;
+      int nK, probeLen;
+      prollyNodeKey(&node, i, &pK, &nK);
+      memcpy(key, pK, (size_t)nK);
+      /* Exact match, short prefix probes (triggering nKeyTail 1..8), and long probes. */
+      for(probeLen = 0; probeLen <= nK; probeLen++){
+        search(&node, key, probeLen);
+      }
+      /* Neighbor probes: +/- 1 on first differing byte and byte 8. */
+      if( key[nPre] > 0 ){
+        key[nPre]--;
+        search(&node, key, nPre + 4);
+        search(&node, key, nK);
+        key[nPre]++;
+      }
+      if( key[nPre] < 0xff ){
+        key[nPre]++;
+        search(&node, key, nPre + 4);
+        search(&node, key, nK);
+        key[nPre]--;
+      }
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+}
+
+static void testFindRunEndAndBuilderAddRun(void){
+  int mode;
+  for(mode = 0; mode < 3; mode++){
+    ProllyNodeBuilder srcB;
+    ProllyNode src;
+    u8 *pSrc = 0;
+    int nSrc = 0;
+    u8 flags = (mode==0) ? PROLLY_NODE_INTKEY : PROLLY_NODE_BLOBKEY;
+    int nItems = 40;
+    int i, rc;
+
+    prollyNodeBuilderInit(&srcB, 0, flags);
+    for(i = 0; i < nItems; i++){
+      u8 kbuf[32], vbuf[32];
+      int klen, vlen;
+      if( mode==0 ){
+        prollyEncodeIntKey((i64)(i * 4 + 2), kbuf);
+        klen = 8;
+        vlen = 4 + (i % 7);
+      }else if( mode==1 ){
+        sqlite3_snprintf(sizeof(kbuf), (char*)kbuf, "fix_%08d", i * 4 + 2);
+        klen = 12;
+        vlen = 0; /* zero-value secondary index leaf */
+      }else{
+        klen = 8 + (i % 9);
+        memset(kbuf, 'a', (size_t)klen);
+        kbuf[0] = (u8)('A' + i / 4);
+        kbuf[1] = (u8)('0' + (i % 4) * 2);
+        vlen = 3 + (i % 11);
+      }
+      memset(vbuf, (u8)(i + 1), (size_t)vlen);
+      rc = prollyNodeBuilderAdd(&srcB, kbuf, klen, vbuf, vlen);
+      check("run_src_add", rc==SQLITE_OK);
+    }
+    rc = prollyNodeBuilderFinish(&srcB, &pSrc, &nSrc);
+    check("run_src_finish", rc==SQLITE_OK);
+    rc = prollyNodeParse(&src, pSrc, nSrc);
+    check("run_src_parse", rc==SQLITE_OK);
+
+    /* Verify prollyNodeFindRunEnd against linear scan across all start/key pairs. */
+    for(i = 0; i < nItems; i += 5){
+      int t;
+      for(t = 0; t < nItems; t++){
+        const u8 *pK;
+        int nK, exact = -1, got, exp = nItems, expExact = 0, s;
+        u8 modK[32];
+        prollyNodeKey(&src, t, &pK, &nK);
+        for(s = i; s < nItems; s++){
+          const u8 *pS; int nS; int c;
+          prollyNodeKey(&src, s, &pS, &nS);
+          c = prollyKeyCmp(pS, nS, pK, nK);
+          if( c >= 0 ){ exp = s; expExact = (c==0); break; }
+        }
+        got = prollyNodeFindRunEnd(&src, i, pK, nK, &exact);
+        check("find_run_end_exact", got==exp && exact==expExact);
+
+        memcpy(modK, pK, (size_t)nK);
+        if( modK[nK - 1] > 0 ){
+          modK[nK - 1]--;
+          exp = nItems; expExact = 0;
+          for(s = i; s < nItems; s++){
+            const u8 *pS; int nS; int c;
+            prollyNodeKey(&src, s, &pS, &nS);
+            c = prollyKeyCmp(pS, nS, modK, nK);
+            if( c >= 0 ){ exp = s; expExact = (c==0); break; }
+          }
+          got = prollyNodeFindRunEnd(&src, i, modK, nK, &exact);
+          check("find_run_end_minus1", got==exp && exact==expExact);
+        }
+      }
+      {
+        u8 hiK[16];
+        int exact = -1;
+        memset(hiK, 0xff, sizeof(hiK));
+        check("find_run_end_past_max",
+              prollyNodeFindRunEnd(&src, i, hiK, mode==0 ? 8 : 12, &exact)==nItems
+              && exact==0);
+      }
+    }
+
+    /* Verify prollyNodeBuilderAddRun produces byte-identical node vs per-item Add. */
+    {
+      ProllyNodeBuilder bRun, bRef;
+      u8 *pRun = 0, *pRef = 0;
+      int nRun = 0, nRef = 0;
+      int slices[][2] = {{0, 12}, {15, 29}, {30, 40}};
+      int si;
+      prollyNodeBuilderInit(&bRun, 0, flags);
+      prollyNodeBuilderInit(&bRef, 0, flags);
+      for(si = 0; si < 3; si++){
+        int a = slices[si][0], bEnd = slices[si][1];
+        rc = prollyNodeBuilderAddRun(&bRun, &src, a, bEnd);
+        check("add_run_slice", rc==SQLITE_OK);
+        for(i = a; i < bEnd; i++){
+          const u8 *pK, *pV; int nK, nV;
+          prollyNodeKey(&src, i, &pK, &nK);
+          prollyNodeValue(&src, i, &pV, &nV);
+          rc = prollyNodeBuilderAdd(&bRef, pK, nK, pV, nV);
+          check("add_ref_item", rc==SQLITE_OK);
+        }
+      }
+      check("add_run_finish", prollyNodeBuilderFinish(&bRun, &pRun, &nRun)==SQLITE_OK);
+      check("add_ref_finish", prollyNodeBuilderFinish(&bRef, &pRef, &nRef)==SQLITE_OK);
+      check("add_run_bit_identical",
+            nRun==nRef && memcmp(pRun, pRef, (size_t)nRef)==0);
+      sqlite3_free(pRun);
+      sqlite3_free(pRef);
+      prollyNodeBuilderFree(&bRun);
+      prollyNodeBuilderFree(&bRef);
+    }
+
+    sqlite3_free(pSrc);
+    prollyNodeBuilderFree(&srcB);
+  }
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -947,6 +1121,8 @@ int main(void){
   testKeys(255, 64);
   testKeys(1024, 64);
   testFixedKeyBlobSearch();
+  testSearchBlobVarWordHoist();
+  testFindRunEndAndBuilderAddRun();
   testFinishSparseOverflow();
   testCompareKeysNullZeroLen();
   testCursorPrevBofDoesNotWrap();

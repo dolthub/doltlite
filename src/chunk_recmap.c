@@ -325,6 +325,23 @@ static int recMapRead(
   return SQLITE_OK;
 }
 
+int csRecMapCachedAddress(
+  ChunkStore *cs, void **ppCache, const u8 *pBlob, int nBlob, ProllyHash *pOut
+){
+  RecMapCache *pCache = (RecMapCache*)*ppCache;
+  int i;
+  if( !pCache ) return 0;
+  for(i=0; i<RECMAP_SLOTS; i++){
+    RecMapSlot *p = &pCache->a[i];
+    if( p->pBlob && p->nBlob==nBlob
+     && memcmp(p->pBlob, pBlob, (size_t)nBlob)==0 && recMapSlotLive(cs, p) ){
+      *pOut = p->root;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int csRecMapPut(
   ChunkStore *cs, void **ppCache, const RecMapCodec *pCodec,
   const u8 *pBlob, int nBlob, ProllyHash *pOut

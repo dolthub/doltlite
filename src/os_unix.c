@@ -306,6 +306,9 @@ struct unixFile {
 #ifdef DOLTLITE_PROLLY
   sqlite3_int64 *aPresence;           /* Branch presence offsets held */
   int nPresence;
+  int dirFdPlusOne;                   /* Lazy parent dir fd + 1 for fstatat */
+  unsigned char bDirFdTried;          /* Non-zero once dirFd open attempted */
+  const char *zBaseName;              /* Basename slice into zPath */
 #endif
 #ifdef SQLITE_TEST
   /* In test mode, increase the size of this structure a bit so that
@@ -2252,6 +2255,65 @@ end_lock:
   return rc;
 }
 
+#ifdef DOLTLITE_PROLLY
+/*
+** Fast uncontended acquisition of EXCLUSIVE_LOCK in a single fcntl(F_SETLK)
+** over [PENDING_BYTE, SHARED_SIZE + 2). Only valid for POSIX locking
+** (xLock==unixLock) when no handle in this process holds any lock on the
+** inode. On contention (in-process or EAGAIN/EACCES), returns SQLITE_BUSY
+** without modifying lock state so the caller can fall back to the standard
+** SHARED->RESERVED->EXCLUSIVE ladder.
+*/
+static int unixFastExclLock(unixFile *pFile){
+  unixInodeInfo *pInode;
+  struct flock lock;
+  int rc = SQLITE_OK;
+  int tErrno = 0;
+
+  if( pFile->pMethod==0 || pFile->pMethod->xLock!=unixLock
+   || (pFile->ctrlFlags & UNIXFILE_RDONLY)!=0 ){
+    return SQLITE_NOTFOUND;
+  }
+  pInode = pFile->pInode;
+  if( pInode==0 ) return SQLITE_NOTFOUND;
+  if( pFile->eFileLock!=NO_LOCK ) return SQLITE_BUSY;
+
+  sqlite3_mutex_enter(pInode->pLockMutex);
+  if( pInode->eFileLock!=NO_LOCK || pInode->nShared!=0
+   || unixIsSharingShmNode(pFile) ){
+    rc = SQLITE_BUSY;
+    goto end_fast_lock;
+  }
+  assert( PENDING_BYTE+1==RESERVED_BYTE );
+  assert( RESERVED_BYTE+1==SHARED_FIRST );
+  lock.l_type = F_WRLCK;
+  lock.l_whence = SEEK_SET;
+  lock.l_start = PENDING_BYTE;
+  lock.l_len = SHARED_SIZE + 2;
+  if( unixFileLock(pFile, &lock) ){
+    tErrno = errno;
+    rc = sqliteErrorFromPosixError(tErrno, SQLITE_IOERR_LOCK);
+    if( rc!=SQLITE_BUSY ){
+      storeLastErrno(pFile, tErrno);
+    }
+    goto end_fast_lock;
+  }
+  pFile->eFileLock = EXCLUSIVE_LOCK;
+  pInode->eFileLock = EXCLUSIVE_LOCK;
+  pInode->nShared = 1;
+  pInode->nLock++;
+#ifdef SQLITE_DEBUG
+  pFile->transCntrChng = 0;
+  pFile->dbUpdate = 0;
+  pFile->inNormalWrite = 1;
+#endif
+
+end_fast_lock:
+  sqlite3_mutex_leave(pInode->pLockMutex);
+  return rc;
+}
+#endif
+
 /*
 ** Add the file descriptor used by file handle pFile to the corresponding
 ** pUnused list.
@@ -2383,16 +2445,21 @@ static int posixUnlock(sqlite3_file *id, int eFileLock, int handleNFSUnlock){
         }
       }
     }
-    lock.l_type = F_UNLCK;
-    lock.l_whence = SEEK_SET;
-    lock.l_start = PENDING_BYTE;
-    lock.l_len = 2L;  assert( PENDING_BYTE+1==RESERVED_BYTE );
-    if( unixFileLock(pFile, &lock)==0 ){
-      pInode->eFileLock = SHARED_LOCK;
-    }else{
-      rc = SQLITE_IOERR_UNLOCK;
-      storeLastErrno(pFile, errno);
-      goto end_unlock;
+#ifdef DOLTLITE_PROLLY
+    if( !(eFileLock==NO_LOCK && pInode->nShared==1) )
+#endif
+    {
+      lock.l_type = F_UNLCK;
+      lock.l_whence = SEEK_SET;
+      lock.l_start = PENDING_BYTE;
+      lock.l_len = 2L;  assert( PENDING_BYTE+1==RESERVED_BYTE );
+      if( unixFileLock(pFile, &lock)==0 ){
+        pInode->eFileLock = SHARED_LOCK;
+      }else{
+        rc = SQLITE_IOERR_UNLOCK;
+        storeLastErrno(pFile, errno);
+        goto end_unlock;
+      }
     }
   }
   if( eFileLock==NO_LOCK ){
@@ -2476,6 +2543,12 @@ static int closeUnixFile(sqlite3_file *id){
     robust_close(pFile, pFile->h, __LINE__);
     pFile->h = -1;
   }
+#ifdef DOLTLITE_PROLLY
+  if( pFile->dirFdPlusOne>0 ){
+    robust_close(pFile, pFile->dirFdPlusOne - 1, __LINE__);
+    pFile->dirFdPlusOne = 0;
+  }
+#endif
 #if OS_VXWORKS
   if( pFile->pId ){
     if( pFile->ctrlFlags & UNIXFILE_DELETE ){
@@ -3767,10 +3840,16 @@ static int seekAndWriteFd(
 ){
   int rc = 0;                     /* Value returned by system call */
 
+#ifdef DOLTLITE_PROLLY
+  assert( nBuf>0 && nBuf<=(64*1024*1024) );
+#else
   assert( nBuf==(nBuf&0x1ffff) );
+#endif
   assert( fd>2 );
   assert( piErrno!=0 );
+#ifndef DOLTLITE_PROLLY
   nBuf &= 0x1ffff;
+#endif
   TIMER_START;
 
 #if defined(USE_PREAD)
@@ -4356,6 +4435,20 @@ static int unixFileControl(sqlite3_file *id, int op, void *pArg){
     case SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK: {
       return unixGraphLock(pFile, *(int*)pArg);
     }
+    case SQLITE_FCNTL_DOLTLITE_FAST_LOCK: {
+      if( pArg!=(void*)id ) return SQLITE_NOTFOUND;
+      return unixFastExclLock(pFile);
+    }
+    case SQLITE_FCNTL_DOLTLITE_LARGE_WRITE: {
+#if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__) || defined(SQLITE_WASI)
+      return SQLITE_NOTFOUND;
+#else
+      DoltliteLargeWriteProbe *pProbe = (DoltliteLargeWriteProbe*)pArg;
+      if( pProbe==0 || pProbe->pFile!=id ) return SQLITE_NOTFOUND;
+      pProbe->bAllowed = 1;
+      return SQLITE_OK;
+#endif
+    }
     case SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE: {
       return unixBranchPresence(pFile, (DoltliteBranchPresence*)pArg);
     }
@@ -4540,6 +4633,64 @@ static int unixFileControl(sqlite3_file *id, int op, void *pArg){
 }
 
 #ifdef DOLTLITE_PROLLY
+#ifndef SQLITE_TEST
+static int unixDoltliteStatFast(unixFile *pFile, struct stat *pBuf){
+#if defined(O_DIRECTORY) && defined(AT_FDCWD) \
+ && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__) && !OS_VXWORKS
+  int tried;
+  if( pFile->pInode==0 || pFile->zPath==0 ) return osStat(pFile->zPath, pBuf);
+#if SQLITE_ATOMIC_INTRINSICS
+  tried = __atomic_load_n(&pFile->bDirFdTried, __ATOMIC_ACQUIRE);
+#else
+  sqlite3_mutex_enter(pFile->pInode->pLockMutex);
+  tried = pFile->bDirFdTried;
+  sqlite3_mutex_leave(pFile->pInode->pLockMutex);
+#endif
+  if( !tried ){
+    sqlite3_mutex_enter(pFile->pInode->pLockMutex);
+    if( !pFile->bDirFdTried ){
+      const char *zSlash = strrchr(pFile->zPath, '/');
+      const char *zBase = zSlash ? zSlash + 1 : pFile->zPath;
+      if( zBase[0]!='\0' ){
+        char zDir[MAX_PATHNAME+1];
+        const char *zDirPath = 0;
+        int fd = -1;
+        if( !zSlash ){
+          zDirPath = ".";
+        }else if( zSlash==pFile->zPath ){
+          zDirPath = "/";
+        }else{
+          size_t nDir = (size_t)(zSlash - pFile->zPath);
+          if( nDir < sizeof(zDir) ){
+            memcpy(zDir, pFile->zPath, nDir);
+            zDir[nDir] = '\0';
+            zDirPath = zDir;
+          }
+        }
+        if( zDirPath ){
+          fd = robust_open(zDirPath, O_RDONLY|O_DIRECTORY, 0);
+        }
+        if( fd>=0 ){
+          pFile->zBaseName = zBase;
+          pFile->dirFdPlusOne = fd + 1;
+        }
+      }
+#if SQLITE_ATOMIC_INTRINSICS
+      __atomic_store_n(&pFile->bDirFdTried, 1, __ATOMIC_RELEASE);
+#else
+      pFile->bDirFdTried = 1;
+#endif
+    }
+    sqlite3_mutex_leave(pFile->pInode->pLockMutex);
+  }
+  if( pFile->dirFdPlusOne>0 && pFile->zBaseName ){
+    return fstatat(pFile->dirFdPlusOne - 1, pFile->zBaseName, pBuf, 0);
+  }
+#endif
+  return osStat(pFile->zPath, pBuf);
+}
+#endif
+
 int sqlite3OsDoltliteFileState(
   sqlite3_file *id,
   DoltliteFileState *pState
@@ -4559,10 +4710,22 @@ int sqlite3OsDoltliteFileState(
     return SQLITE_NOTFOUND;
   }
   pFile = (unixFile*)id;
-  rc = osStat(pFile->zPath, &buf);
+  if( pFile->zPath==0 ) return SQLITE_NOTFOUND;
+  pState->bHaveMeta = 0;
+  rc = pState->bFastFstat ? unixDoltliteStatFast(pFile, &buf)
+                          : osStat(pFile->zPath, &buf);
   pState->bMoved = pFile->pInode!=0
                 && (rc!=0 || (u64)buf.st_ino!=pFile->pInode->fileId.ino);
-  pState->iFileSize = rc==0 ? (sqlite3_int64)buf.st_size : -1;
+  if( rc==0 ){
+    pState->iFileSize = (sqlite3_int64)buf.st_size;
+    pState->bHaveMeta = 1;
+    pState->iMode = (unsigned int)(buf.st_mode & 0777);
+    pState->iUid = (unsigned int)buf.st_uid;
+    pState->iGid = (unsigned int)buf.st_gid;
+    pState->iIno = (sqlite3_uint64)buf.st_ino;
+  }else{
+    pState->iFileSize = -1;
+  }
   return SQLITE_OK;
 #endif
 }

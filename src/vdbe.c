@@ -1068,9 +1068,12 @@ int sqlite3VdbeExec(
   }
 #endif
 #ifdef DOLTLITE_PROLLY
-  if( !doltliteVcInterruptDeferred(db, p) )
-#endif
+  if( AtomicLoad(&db->u1.isInterrupted) && !doltliteVcInterruptDeferred(db, p) ){
+    goto abort_due_to_interrupt;
+  }
+#else
   if( AtomicLoad(&db->u1.isInterrupted) ) goto abort_due_to_interrupt;
+#endif
   sqlite3VdbeIOTraceSql(p);
 #ifdef SQLITE_DEBUG
   sqlite3BeginBenignMalloc();
@@ -1261,9 +1264,12 @@ jump_to_p2_and_check_for_interrupt:
   ** faster according to "valgrind --tool=cachegrind" */
 check_for_interrupt:
 #ifdef DOLTLITE_PROLLY
-  if( !doltliteVcInterruptDeferred(db, p) )
-#endif
+  if( AtomicLoad(&db->u1.isInterrupted) && !doltliteVcInterruptDeferred(db, p) ){
+    goto abort_due_to_interrupt;
+  }
+#else
   if( AtomicLoad(&db->u1.isInterrupted) ) goto abort_due_to_interrupt;
+#endif
 #ifndef SQLITE_OMIT_PROGRESS_CALLBACK
   /* Call the progress callback if it is configured and the required number
   ** of VDBE ops have been executed (either since this invocation of
@@ -3289,7 +3295,8 @@ op_column_restart:
       assert( pCrsr );
       assert( sqlite3BtreeCursorIsValid(pCrsr) );
 #ifdef DOLTLITE_PROLLY
-      if( (pOp->p5 & OPFLAG_NO_SORTKEY)==0 ){
+      if( !pC->isTable && !pC->isEphemeral
+       && (pOp->p5 & OPFLAG_NO_SORTKEY)==0 ){
         /* An index entry whose record is its sortkey yields the column
         ** without reconstructing the record. pC->cacheStatus is set to the
         ** even sentinel (p->cacheCtr+1) -- never equal to the odd p->cacheCtr
@@ -5880,8 +5887,10 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
       /* A deferred merged-seek that failed reports EOF, so without this the
       ** seek would read the failure as an empty table and the statement would
       ** end cleanly with no rows. */
-      rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
-      if( rc ) goto abort_due_to_error;
+      if( res ){
+        rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
+        if( rc ) goto abort_due_to_error;
+      }
 #endif
     }
   }
@@ -7147,8 +7156,10 @@ case OP_Rowid: {                 /* out2, ncycle */
       break;
     }
     v = sqlite3BtreeSqlRowid(pC->uc.pCursor);
-    rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
-    if( rc ) goto abort_due_to_error;
+    if( v==0 ){
+      rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
+      if( rc ) goto abort_due_to_error;
+    }
 #endif
   }else if( pC->deferredMoveto ){
     v = pC->movetoTarget;
@@ -7172,9 +7183,15 @@ case OP_Rowid: {                 /* out2, ncycle */
       break;
     }
 #ifdef DOLTLITE_PROLLY
-    v = sqlite3BtreeSqlRowid(pC->uc.pCursor);
-    rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
-    if( rc ) goto abort_due_to_error;
+    if( pC->isTable ){
+      v = sqlite3BtreeIntegerKey(pC->uc.pCursor);
+    }else{
+      v = sqlite3BtreeSqlRowid(pC->uc.pCursor);
+    }
+    if( v==0 ){
+      rc = doltliteBtreeCursorFaultCode(pC->uc.pCursor);
+      if( rc ) goto abort_due_to_error;
+    }
 #else
     v = sqlite3BtreeIntegerKey(pC->uc.pCursor);
 #endif

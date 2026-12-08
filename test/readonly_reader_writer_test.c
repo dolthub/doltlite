@@ -310,7 +310,8 @@ static int statusSnapshotPeer(
   char ch = 'g';
   (void)extra;
   if( event!=p->event || p->fired || !zSql
-   || strstr(zSql, "SELECT name, rootpage, sql")==0 ) return 0;
+   || (strstr(zSql, "SELECT name, rootpage, sql")==0
+       && strstr(zSql, "PRAGMA main.table_info(\"dolt_ignore\")")==0) ) return 0;
   p->fired = 1;
   p->txnState = sqlite3_txn_state(sqlite3_db_handle(stmt), "main");
   if( write(p->toPeer[1], &ch, 1)!=1

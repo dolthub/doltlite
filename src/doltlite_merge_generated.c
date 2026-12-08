@@ -715,9 +715,9 @@ int canFastMerge(
 
   pTab = sqlite3FindTable(db, zName, "main");
   if( !pTab ) return 0;
+  if( !HasRowid(pTab) ) return 0;
   if( pTab->tabFlags & TF_HasStored ) return 0;
 
-  if( pTab->pIndex ) return 0;
   if( pTab->pCheck && pTab->pCheck->nExpr>0 ) return 0;
 
   for(i=0; i<pTab->nCol; i++){
@@ -734,6 +734,95 @@ int canFastMerge(
   }
 
   return 1;
+}
+
+static int mergePass1MatchIndexTriplet(
+  MergeCatalogCtx *c, const char *zTable, const MergeIndexInfo *mi,
+  struct TableEntry **ppAnc, struct TableEntry **ppOurs,
+  struct TableEntry **ppTheirs
+){
+  Index *pIdx = mi->pIdx;
+  struct TableEntry *pA, *pO, *pT;
+  if( !pIdx || !pIdx->zName ) return 0;
+  if( hasSchemaConflictObject(*c->ppConflictTables,
+                              *c->pnConflictTables, pIdx->zName) ) return 0;
+  if( schemaEntryChangedByType(c->aAncSchema, c->nAncSchema,
+          c->aOursSchema, c->nOursSchema, "index", pIdx->zName)
+   || schemaEntryChangedByType(c->aAncSchema, c->nAncSchema,
+          c->aTheirsSchema, c->nTheirsSchema, "index", pIdx->zName) ) return 0;
+  pA = findCatalogEntryBySchemaObject(c->aAnc, c->nAnc,
+           c->aAncSchema, c->nAncSchema, "index", pIdx->zName, zTable);
+  pO = findCatalogEntryBySchemaObject(c->aOurs, c->nOurs,
+           c->aOursSchema, c->nOursSchema, "index", pIdx->zName, zTable);
+  pT = findCatalogEntryBySchemaObject(c->aTheirs, c->nTheirs,
+           c->aTheirsSchema, c->nTheirsSchema, "index", pIdx->zName, zTable);
+  if( !pA || !pO || !pT || pO->iTable!=mi->iTable ) return 0;
+  if( prollyHashCompare(&pA->schemaHash, &pO->schemaHash)!=0
+   || prollyHashCompare(&pA->schemaHash, &pT->schemaHash)!=0 ) return 0;
+  if( pA->flags!=pO->flags || pT->flags!=pO->flags
+   || (pO->flags & PROLLY_NODE_INTKEY)!=0 ) return 0;
+  if( ppAnc ) *ppAnc = pA;
+  if( ppOurs ) *ppOurs = pO;
+  if( ppTheirs ) *ppTheirs = pT;
+  return 1;
+}
+
+/* Stream the primary table and matching secondary indexes through
+** prollyThreeWayMergeFast. Because every rowid-table secondary index key
+** carries rowid as its suffix, distinct rows occupy disjoint index keys;
+** when the primary table fast-merges cleanly with identical schema and
+** index definitions across anc/ours/theirs, each secondary index's merged
+** tree equals the direct 3-way merge of its anc/ours/theirs trees. */
+int mergePass1TryFastMerge(
+  MergeCatalogCtx *c, const char *zName,
+  struct TableEntry *pOurs, struct TableEntry *pAnc,
+  const ProllyHash *pTheirsRoot, struct TableEntry *pTheirsEntry,
+  int ourSchemaChanged, int theirSchemaChanged,
+  MergeIndexInfo *aIdxInfo, int nIdxInfo,
+  ProllyHash *pMergedTableRoot, int *pHandled
+){
+  ChunkStore *cs;
+  ProllyCache *cache;
+  Table *pTab;
+  Index *pIdx;
+  int nTabIdx = 0, primaryHandled = 0, ix, rc;
+
+  *pHandled = 0;
+  if( doltliteVirtualBaseMergeTouches(c->db, zName)
+   || !pAnc->zName || sqlite3_stricmp(pAnc->zName, zName)!=0
+   || !pTheirsEntry->zName || sqlite3_stricmp(pTheirsEntry->zName, zName)!=0
+   || pOurs->flags!=pAnc->flags || pTheirsEntry->flags!=pOurs->flags
+   || prollyHashCompare(&pOurs->schemaHash, &pAnc->schemaHash)!=0
+   || prollyHashCompare(&pTheirsEntry->schemaHash, &pAnc->schemaHash)!=0 ){
+    return SQLITE_OK;
+  }
+  pTab = sqlite3FindTable(c->db, zName, "main");
+  if( !pTab ) return SQLITE_OK;
+  for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext) nTabIdx++;
+  if( nTabIdx!=nIdxInfo ) return SQLITE_OK;
+  for(ix=0; ix<nIdxInfo; ix++){
+    if( !mergePass1MatchIndexTriplet(c, zName, &aIdxInfo[ix], 0, 0, 0) ){
+      return SQLITE_OK;
+    }
+  }
+
+  cs = doltliteGetChunkStore(c->db);
+  cache = doltliteGetCache(c->db);
+  rc = prollyThreeWayMergeFast(cs, cache, &pAnc->root, &pOurs->root,
+      pTheirsRoot, pOurs->flags, pMergedTableRoot, &primaryHandled);
+  if( rc!=SQLITE_OK || !primaryHandled ) return rc;
+
+  for(ix=0; ix<nIdxInfo; ix++){
+    struct TableEntry *pA = 0, *pO = 0, *pT = 0;
+    int idxHandled = 0;
+    mergePass1MatchIndexTriplet(c, zName, &aIdxInfo[ix], &pA, &pO, &pT);
+    rc = prollyThreeWayMergeFast(cs, cache, &pA->root, &pO->root, &pT->root,
+        pO->flags ? pO->flags : (u8)PROLLY_NODE_BLOBKEY,
+        &aIdxInfo[ix].mergedRoot, &idxHandled);
+    if( rc!=SQLITE_OK || !idxHandled ) return rc;
+  }
+  *pHandled = 1;
+  return SQLITE_OK;
 }
 
 /* Without column tags a column is matched by name, so a rename onto a name

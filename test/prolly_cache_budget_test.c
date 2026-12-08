@@ -1978,6 +1978,65 @@ static void testDirectChildPtrs(void){
       sqlite3_memory_used()==nBefore);
 }
 
+static void testPutOwnedFastPathsAndCorrupt(void){
+  ProllyCache cache;
+  ProllyNodeBuilder b;
+  ProllyHash h, hBad;
+  ProllyCacheEntry *e1, *e2, *eBad;
+  u8 *pData = 0, *pDup = 0, *pBad = 0;
+  int nData = 0, rc = SQLITE_OK;
+  u8 val[32];
+
+  memset(val, 0x33, sizeof(val));
+  memset(&hBad, 0x55, sizeof(hBad));
+  check("init fast-path cache", prollyCacheInit(&cache, 128*1024)==SQLITE_OK);
+  check("pressure limit matches 7/8 budget",
+        cache.nPressureByte == (cache.nMaxByte - 65536 < (cache.nMaxByte*7)/8
+                                ? cache.nMaxByte - 65536
+                                : (cache.nMaxByte*7)/8));
+
+  prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+  {
+    u8 k[8];
+    prollyEncodeIntKey(1, k);
+    check("build test leaf", prollyNodeBuilderAdd(&b, k, 8, val, sizeof(val))==SQLITE_OK);
+  }
+  check("finish test leaf", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+  prollyNodeBuilderFree(&b);
+  prollyHashCompute(pData, nData, &h);
+
+  pDup = sqlite3_malloc(nData);
+  check("alloc duplicate leaf", pDup!=0);
+  if( pDup ) memcpy(pDup, pData, nData);
+
+  e1 = prollyCachePutOwned(&cache, &h, pData, nData, &rc);
+  check("first PutOwned succeeds", e1!=0 && rc==SQLITE_OK && e1->nRef==1);
+  check("first PutOwned accounting exact", cache.nByte==cacheBytes(&cache));
+
+  e2 = prollyCachePutOwned(&cache, &h, pDup, nData, &rc);
+  check("duplicate PutOwned returns existing entry",
+        e2==e1 && rc==SQLITE_OK && e1->nRef==2);
+  check("duplicate PutOwned accounting unchanged",
+        cache.nByte==cacheBytes(&cache));
+  prollyCacheRelease(&cache, e2);
+  prollyCacheRelease(&cache, e1);
+
+  /* Corrupt chunk passed to PutOwned must still be rejected with SQLITE_CORRUPT. */
+  pBad = sqlite3_malloc(16);
+  check("alloc corrupt buffer", pBad!=0);
+  if( pBad ) memset(pBad, 0xff, 16);
+  rc = SQLITE_OK;
+  eBad = prollyCachePutOwned(&cache, &hBad, pBad, 16, &rc);
+  check("PutOwned rejects corrupt node", eBad==0 && rc==SQLITE_CORRUPT);
+  check("corrupt PutOwned leaves accounting intact",
+        cache.nByte==cacheBytes(&cache));
+
+  prollyCacheSetBudget(&cache, 4096);
+  check("tiny budget pressure limit always triggers pressure",
+        prollyCacheUnderPressure(&cache)!=0);
+  prollyCacheFree(&cache);
+}
+
 int main(void){
   char zPath[160];
   sqlite3 *db = 0;
@@ -2095,5 +2154,6 @@ int main(void){
   testWideReleaseScanAccounting();
   testOwnedBounds();
   testDirectChildPtrs();
+  testPutOwnedFastPathsAndCorrupt();
   return dlTestSummary();
 }

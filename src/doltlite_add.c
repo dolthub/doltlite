@@ -300,14 +300,15 @@ int doltliteIndexSchemaRowsDifferForTable(
   const char *zTable
 ){
   int i, j, nMatchA = 0, nBForTable = 0;
+  if( aA==aB && nA==nB ) return 0;
   for(i=0; i<nA; i++){
     int found = 0;
-    if( !aA[i].zType || strcmp(aA[i].zType, "index")!=0
+    if( !aA[i].zType || aA[i].zType[0]!='i' || strcmp(aA[i].zType, "index")!=0
      || !aA[i].zTblName || sqlite3_stricmp(aA[i].zTblName, zTable)!=0 ){
       continue;
     }
     for(j=0; j<nB; j++){
-      if( aB[j].zType && strcmp(aB[j].zType, "index")==0
+      if( aB[j].zType && aB[j].zType[0]=='i' && strcmp(aB[j].zType, "index")==0
        && aB[j].zTblName && sqlite3_stricmp(aB[j].zTblName, zTable)==0
        && aB[j].zName && aA[i].zName
        && sqlite3_stricmp(aB[j].zName, aA[i].zName)==0
@@ -321,7 +322,7 @@ int doltliteIndexSchemaRowsDifferForTable(
     nMatchA++;
   }
   for(j=0; j<nB; j++){
-    if( aB[j].zType && strcmp(aB[j].zType, "index")==0
+    if( aB[j].zType && aB[j].zType[0]=='i' && strcmp(aB[j].zType, "index")==0
      && aB[j].zTblName && sqlite3_stricmp(aB[j].zTblName, zTable)==0 ){
       nBForTable++;
     }
@@ -506,6 +507,7 @@ static int addClassifyStageAllMasks(
   sqlite3 *db, sqlite3_context *context, AddStageAllCtx *p
 ){
   int k, rc;
+  int nWorkVtab = 0, nStagedVtab = 0;
 
   if( !p->bForce
    && doltliteSchemaHasViewOrTrigger(p->aWorkSchema, p->nWorkSchema)
@@ -520,6 +522,7 @@ static int addClassifyStageAllMasks(
   for(k=0; k<p->nWorkSchema; k++){
     int ignored = 0;
     if( !doltliteSchemaEntryIsVtab(&p->aWorkSchema[k]) ) continue;
+    nWorkVtab++;
     if( !p->bForce ){
       rc = doltliteCheckIgnoreContextAt(db, context, p->aWorkSchema[k].zName,
                                         &ignored, p->pIgnoreCat, &p->pIgnore);
@@ -539,8 +542,9 @@ static int addClassifyStageAllMasks(
       continue;
     }
     if( p->aWorking[k].iTable>1 && zName && !p->bForce ){
-      int vtabIdx = addFindShadowVtabIdx(db, p->aWorkSchema,
-                                         p->nWorkSchema, zName);
+      int vtabIdx = nWorkVtab>0
+          ? addFindShadowVtabIdx(db, p->aWorkSchema, p->nWorkSchema, zName)
+          : -1;
       if( vtabIdx>=0 ){
         /* Shadow tables follow their parent virtual table's ignore status. */
         ignored = !p->aUseWorkVtab[vtabIdx];
@@ -558,6 +562,7 @@ static int addClassifyStageAllMasks(
     int ignored = 0;
     int w, foundWork = 0;
     if( !doltliteSchemaEntryIsVtab(&p->aStagedSchema[k]) ) continue;
+    nStagedVtab++;
     for(w=0; w<p->nWorkSchema; w++){
       if( doltliteSchemaEntryIsVtab(&p->aWorkSchema[w])
        && sqlite3_stricmp(p->aWorkSchema[w].zName,
@@ -582,8 +587,9 @@ static int addClassifyStageAllMasks(
     int vtabIdx;
     if( p->aStaged[k].iTable<=1 || !zName ) continue;
     if( p->onPlan && sqlite3_stricmp(zName, "dolt_rebase")==0 ) continue;
-    vtabIdx = addFindShadowVtabIdx(db, p->aStagedSchema,
-                                   p->nStagedSchema, zName);
+    vtabIdx = nStagedVtab>0
+        ? addFindShadowVtabIdx(db, p->aStagedSchema, p->nStagedSchema, zName)
+        : -1;
     if( vtabIdx>=0 ){
       /* Shadow tables follow their parent virtual table's ignore status. */
       ignored = p->aKeepStagedVtab[vtabIdx];
@@ -623,6 +629,8 @@ static int addStageAllTables(
   struct TableEntry *aNew = 0;
   int nNew = 0;
   int workingIdxInit = 0;
+  int bSharedHead = 0;
+  int bSharedSchema = 0;
   int rc;
   ProllyHash stagedHash;
   ProllyHash headHash;
@@ -652,15 +660,30 @@ static int addStageAllTables(
   }
   if( rc!=SQLITE_OK ) goto stage_all_done;
   if( !bForce && !prollyHashIsEmpty(&headHash) ){
-    rc = doltliteLoadCatalog(db, &headHash, &s.aHead, &s.nHead, 0);
-    if( rc!=SQLITE_OK ) goto stage_all_done;
+    if( s.aStaged && prollyHashCompare(&headHash, &stagedHash)==0 ){
+      /* s.aHead is read-only and only used before s.aStaged is mutated. */
+      s.aHead = s.aStaged;
+      s.nHead = s.nStaged;
+      bSharedHead = 1;
+    }else{
+      rc = doltliteLoadCatalog(db, &headHash, &s.aHead, &s.nHead, 0);
+      if( rc!=SQLITE_OK ) goto stage_all_done;
+    }
   }
   if( !bForce || s.onPlan ){
+    struct TableEntry *pWM = doltliteFindTableByNumber(s.aWorking, s.nWorking, 1);
+    struct TableEntry *pSM = doltliteFindTableByNumber(s.aStaged, s.nStaged, 1);
     rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pWorkingHash,
                                &s.aWorkSchema, &s.nWorkSchema);
     if( rc==SQLITE_OK && !prollyHashIsEmpty(&stagedHash) ){
-      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &stagedHash,
-                                 &s.aStagedSchema, &s.nStagedSchema);
+      if( pWM && pSM && prollyHashCompare(&pWM->root, &pSM->root)==0 ){
+        s.aStagedSchema = s.aWorkSchema;
+        s.nStagedSchema = s.nWorkSchema;
+        bSharedSchema = 1;
+      }else{
+        rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &stagedHash,
+                                   &s.aStagedSchema, &s.nStagedSchema);
+      }
     }
     if( rc!=SQLITE_OK ) goto stage_all_done;
   }
@@ -710,6 +733,15 @@ static int addStageAllTables(
     nNew = 0;
   }
 
+  if( bSharedSchema ){
+    /* Disjoin mutates staged rootpages, so materialize an unshared copy. */
+    s.aStagedSchema = 0;
+    s.nStagedSchema = 0;
+    bSharedSchema = 0;
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &stagedHash,
+                               &s.aStagedSchema, &s.nStagedSchema);
+    if( rc!=SQLITE_OK ) goto stage_all_done;
+  }
   rc = doltliteDisjoinCatalogWithSchema(db, s.aWorking, s.nWorking,
                                         s.aStaged, s.nStaged,
                                         s.aStagedSchema, s.nStagedSchema);
@@ -736,8 +768,8 @@ stage_all_done:
   sqlite3_free(s.aUseWorkVtab);
   sqlite3_free(s.aKeepStagedVtab);
   freeSchemaEntries(s.aWorkSchema, s.nWorkSchema);
-  freeSchemaEntries(s.aStagedSchema, s.nStagedSchema);
-  doltliteFreeCatalog(s.aHead, s.nHead);
+  if( !bSharedSchema ) freeSchemaEntries(s.aStagedSchema, s.nStagedSchema);
+  if( !bSharedHead ) doltliteFreeCatalog(s.aHead, s.nHead);
   doltliteFreeCatalog(s.aWorking, s.nWorking);
   doltliteFreeCatalog(s.aStaged, s.nStaged);
   doltliteFreeCatalog(aNew, nNew);

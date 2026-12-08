@@ -581,7 +581,7 @@ jobs:
 
     - name: Install coverage tools
       run: |
-        bash .github/scripts/install-apt-deps.sh llvm
+        bash .github/scripts/install-apt-deps.sh llvm lcov
 
     - name: Download instrumented build
       uses: actions/download-artifact@v4

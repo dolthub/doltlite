@@ -87,6 +87,9 @@ ifeq ($(DOLTLITE_PROLLY),1)
   OPT_FEATURE_FLAGS += -DMBEDTLS_THREADING_C -DMBEDTLS_THREADING_PTHREAD \
                        -DMBEDTLS_PSA_KEY_SLOT_COUNT=256
   AMALGAMATION_GEN_FLAGS += --doltlite
+  ifeq ($(DOLTLITE_COVERAGE_SOURCE_MAP),1)
+    AMALGAMATION_GEN_FLAGS += --source-offsets
+  endif
   # Source headers and the portable BLAKE3 sources that aren't in $(SRC) but the
   # amalgamation must inline; copied into tsrc by the .target_source rule.
   # Every doltlite/prolly/chunk source and header is inlined into the

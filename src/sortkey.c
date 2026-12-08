@@ -858,62 +858,37 @@ int sortKeyFromInt64(i64 v, u8 *pOut, int *pnOut){
 ** Returns 1 if REAL (written to *pReal and big-endian IEEE bytes to pBeBuf
 ** when non-NULL), or 0 if INTEGER (*pInt). */
 static SQLITE_INLINE int decodeNumericSortKeyRaw(
-  const u8 *pIn,
-  int nIn,
-  i64 *pInt,
-  double *pReal,
-  u8 *pBeBuf
+  const u8 *pIn, int nIn, i64 *pInt, double *pReal, u8 *pBeBuf
 ){
-  u8 buf[8];
   double d;
   u64 x;
-  int i;
-
   if( nIn>=17 && pIn[8]==SORTKEY_NUM_EXT ){
-    u64 u = ((u64)pIn[9] << 56) | ((u64)pIn[10] << 48)
-          | ((u64)pIn[11] << 40) | ((u64)pIn[12] << 32)
-          | ((u64)pIn[13] << 24) | ((u64)pIn[14] << 16)
-          | ((u64)pIn[15] << 8)  | (u64)pIn[16];
-    *pInt = (i64)(u ^ ((u64)1 << 63));
+    *pInt = (i64)(sortKeyLoadBE64(pIn + 9) ^ ((u64)1 << 63));
     return 0;
   }
-
-  memcpy(buf, pIn, 8);
-  if( buf[0] & 0x80 ){
-    buf[0] ^= 0x80;
-  }else{
-    for(i = 0; i < 8; i++) buf[i] = ~buf[i];
-  }
-
-  x = ((u64)buf[0] << 56) | ((u64)buf[1] << 48)
-    | ((u64)buf[2] << 40) | ((u64)buf[3] << 32)
-    | ((u64)buf[4] << 24) | ((u64)buf[5] << 16)
-    | ((u64)buf[6] << 8)  | (u64)buf[7];
+  x = sortKeyLoadBE64(pIn);
+  x = (pIn[0] & 0x80) ? (x ^ ((u64)1 << 63)) : ~x;
   memcpy(&d, &x, 8);
-
   if( d >= -9223372036854775808.0 && d < 9223372036854775808.0 ){
     i64 iv = (i64)d;
-    if( (double)iv == d ){
-      *pInt = iv;
-      return 0;
-    }
+    if( (double)iv == d ){ *pInt = iv; return 0; }
   }
   if( pReal ) *pReal = d;
-  if( pBeBuf ) memcpy(pBeBuf, buf, 8);
+  if( pBeBuf ){
+    pBeBuf[0] = (u8)(x >> 56); pBeBuf[1] = (u8)(x >> 48);
+    pBeBuf[2] = (u8)(x >> 40); pBeBuf[3] = (u8)(x >> 32);
+    pBeBuf[4] = (u8)(x >> 24); pBeBuf[5] = (u8)(x >> 16);
+    pBeBuf[6] = (u8)(x >> 8);  pBeBuf[7] = (u8)(x);
+  }
   return 1;
 }
 
 static SQLITE_INLINE void decodeNumericSortKeyToRecord(
-  const u8 *pIn,
-  int nIn,
-  u32 *pType,
-  u32 *pLen,
-  u8 *pOut
+  const u8 *pIn, int nIn, u32 *pType, u32 *pLen, u8 *pOut
 ){
   i64 iv = 0;
   if( decodeNumericSortKeyRaw(pIn, nIn, &iv, 0, pOut) ){
-    *pType = 7;
-    *pLen = 8;
+    *pType = 7; *pLen = 8;
   }else{
     dlIpkSerialType(iv, pType, pLen);
     dlIpkWriteBE(pOut, iv, (int)*pLen);
@@ -921,9 +896,7 @@ static SQLITE_INLINE void decodeNumericSortKeyToRecord(
 }
 
 static void decodeNumericSortKeyField(
-  const u8 *pIn,
-  int nIn,
-  SortKeyField *pField
+  const u8 *pIn, int nIn, SortKeyField *pField
 ){
   pField->eType = SORTKEY_NUM;
   pField->isReal = (u8)decodeNumericSortKeyRaw(
@@ -1020,23 +993,35 @@ int sortKeyFieldAt(
   int iField, SortKeyField *pField, u32 *aSerial, ProllyStats *pStats
 ){
   SortKeyField skipped;
-  int pos = 0;
-  int nField = 0;
-
+  const u8 *aSortFlags = pKeyInfo ? pKeyInfo->aSortFlags : 0;
+  int nAll = pKeyInfo ? (int)pKeyInfo->nAllField : 0;
+  int hintLast = (iField<0 && nAll>0) ? (nAll - 1) : -1;
+  int pos = 0, nField = 0;
   if( nSortKey<0 ) return SQLITE_CORRUPT;
   while( pos<nSortKey ){
     int start = pos;
-    int isTarget = nField==iField;
-    SortKeyField *pDst = isTarget ? pField : &skipped;
-    pos = sortKeyFieldParse(pSortKey, nSortKey, pos,
-                            descFromKeyInfo(pKeyInfo, nField),
-                            isTarget || aSerial!=0, pDst, pStats);
+    int desc = (aSortFlags && nField<nAll) ? ((aSortFlags[nField] & KEYINFO_ORDER_DESC)!=0) : 0;
+    int isTarget = (nField==iField);
+    int decodeNow = isTarget || nField==hintLast || aSerial!=0;
+    SortKeyField *pDst;
+    if( !decodeNow ){
+      int nextPos = sortKeySkipFastNumericOrNull(pSortKey, nSortKey, pos, desc);
+      if( nextPos>0 ){
+        if( iField<0 && nextPos>=nSortKey ){
+          pos = sortKeyFieldParse(pSortKey, nSortKey, start, desc, 1, pField, pStats);
+          return pos<0 ? SQLITE_CORRUPT : SQLITE_OK;
+        }
+        pos = nextPos; nField++; continue;
+      }
+    }
+    pDst = (isTarget || nField==hintLast) ? pField : &skipped;
+    pos = sortKeyFieldParse(pSortKey, nSortKey, pos, desc, decodeNow, pDst, pStats);
     if( pos<0 ) return SQLITE_CORRUPT;
     if( aSerial ) aSerial[nField] = sortKeyFieldSerialClass(pDst);
     if( isTarget ) return SQLITE_OK;
     if( iField<0 && pos>=nSortKey ){
-      sortKeyFieldParse(pSortKey, nSortKey, start,
-                        descFromKeyInfo(pKeyInfo, nField), 1, pField, pStats);
+      if( !decodeNow ) sortKeyFieldParse(pSortKey, nSortKey, start, desc, 1, pField, pStats);
+      else if( pDst!=pField ) *pField = *pDst;
       return SQLITE_OK;
     }
     nField++;
@@ -1048,13 +1033,18 @@ int sortKeyFieldOffset(
   const u8 *pSortKey, int nSortKey, const KeyInfo *pKeyInfo, int iField
 ){
   SortKeyField skipped;
-  int pos = 0;
-  int nField;
+  const u8 *aSortFlags = pKeyInfo ? pKeyInfo->aSortFlags : 0;
+  int nAll = pKeyInfo ? (int)pKeyInfo->nAllField : 0;
+  int pos = 0, nField;
 
   for(nField=0; nField<iField; nField++){
+    int desc, nextPos;
     if( pos>=nSortKey ) return -1;
-    pos = sortKeyFieldParse(pSortKey, nSortKey, pos,
-                            descFromKeyInfo(pKeyInfo, nField), 0, &skipped, 0);
+    desc = (aSortFlags && nField<nAll)
+         ? ((aSortFlags[nField] & KEYINFO_ORDER_DESC)!=0) : 0;
+    nextPos = sortKeySkipFastNumericOrNull(pSortKey, nSortKey, pos, desc);
+    pos = nextPos>0 ? nextPos
+                    : sortKeyFieldParse(pSortKey, nSortKey, pos, desc, 0, &skipped, 0);
     if( pos<0 ) return -1;
   }
   return pos<nSortKey ? pos : -1;

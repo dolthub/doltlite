@@ -1570,7 +1570,7 @@ int doltliteSerializeCatalogEntriesFromCatalog(
   return serializeCatalogEntriesDb(db, aTables, nTables, 0, 0, 1, pSource, ppOut, pnOut);
 }
 
-static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
+int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
   u8 *buf = 0;
   const u8 *pEntries;
   const u8 *q;
@@ -1582,6 +1582,8 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
 
   if( pBtree->bSchemaChangedTxn
    || pBtree->bMasterRootChangedTxn
+   || pBtree->bCatalogDropped
+   || pBtree->bForceCatalogReload
    || prollyHashIsEmpty(&pBtree->committedCatalogHash) ){
     return SQLITE_NOTFOUND;
   }
@@ -1620,11 +1622,16 @@ static int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
       return SQLITE_NOTFOUND;
     }
     pTE = findTable(pBtree, (Pgno)e.iTable);
-    if( !pTE ){
+    if( !pTE || e.flags!=pTE->flags ){
       sqlite3_free(buf);
       return SQLITE_NOTFOUND;
     }
-    if( e.iTable!=1 || pBtree->bMasterRootChangedTxn ){
+    if( e.iTable==1 ){
+      if( memcmp(e.pRoot, pTE->root.data, PROLLY_HASH_SIZE)!=0 ){
+        sqlite3_free(buf);
+        return SQLITE_NOTFOUND;
+      }
+    }else{
       memcpy(buf + (e.pRoot - (const u8*)buf), pTE->root.data, PROLLY_HASH_SIZE);
     }
     /* Schema hash, not table numbers, distinguishes a post-checkout baseline. */

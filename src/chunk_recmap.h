@@ -66,6 +66,9 @@ int csRecMapGet(ChunkStore *cs, void **ppCache, const RecMapCodec *pCodec,
 /* The address csRecMapPut() would give the record. */
 int csRecMapAddress(const RecMapCodec *pCodec, const u8 *pBlob, int nBlob,
                     ProllyHash *pOut);
+/* True, with the address, when the cache holds this record. */
+int csRecMapCachedAddress(ChunkStore *cs, void **ppCache, const u8 *pBlob,
+                          int nBlob, ProllyHash *pOut);
 void csRecMapCacheFree(void **ppCache);
 
 #endif

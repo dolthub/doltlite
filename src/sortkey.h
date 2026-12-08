@@ -80,6 +80,101 @@ static inline int sortKeyInt64FitsExact(i64 v){
   return v>=-9007199254740992LL && v<=9007199254740992LL;
 }
 
+static inline u64 sortKeyLoadBE64(const u8 *p){
+  u64 v;
+  memcpy(&v, p, 8);
+#if defined(__GNUC__) || defined(__clang__)
+# if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+  return __builtin_bswap64(v);
+# elif defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+  return v;
+# else
+  return ((u64)p[0]<<56) | ((u64)p[1]<<48) | ((u64)p[2]<<40) | ((u64)p[3]<<32)
+       | ((u64)p[4]<<24) | ((u64)p[5]<<16) | ((u64)p[6]<<8)  | (u64)p[7];
+# endif
+#else
+  return ((u64)p[0]<<56) | ((u64)p[1]<<48) | ((u64)p[2]<<40) | ((u64)p[3]<<32)
+       | ((u64)p[4]<<24) | ((u64)p[5]<<16) | ((u64)p[6]<<8)  | (u64)p[7];
+#endif
+}
+
+/* Decode the 8-byte IEEE payload of a 9-byte ASC SORTKEY_NUM field into *pOut
+** when it represents an exact int64. Returns 1 on success, 0 for REAL/NaN/Inf
+** or out-of-range values. */
+static inline int sortKeyDecodeExactInt9(const u8 *pPayload8, i64 *pOut){
+  u64 x = sortKeyLoadBE64(pPayload8);
+  double d;
+  if( pPayload8[0] & 0x80 ){
+    x ^= ((u64)1 << 63);
+  }else{
+    x = ~x;
+  }
+  memcpy(&d, &x, 8);
+  if( d >= -9223372036854775808.0 && d < 9223372036854775808.0 ){
+    i64 iv = (i64)d;
+    if( (double)iv == d ){
+      *pOut = iv;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Skip nSkip leading ASC 9-byte SORTKEY_NUM / 1-byte SORTKEY_NULL fields.
+** Returns 1 with *pPos set when all skipped fields are fast and *pPos < nKey,
+** -1 when the key ends before field nSkip, or 0 when a non-fast field is hit
+** and the caller should fall back to sortKeyFieldOffset(). */
+static inline int sortKeySkipAscPrefix(
+  const u8 *pKey, int nKey, int nSkip, int *pPos
+){
+  int pos = 0;
+  int i;
+  for(i=0; i<nSkip; i++){
+    if( pos>=nKey ) return -1;
+    if( pKey[pos]==SORTKEY_NUM && pos+9<=nKey ){
+      if( pos+9==nKey
+       || (pKey[pos+9]!=SORTKEY_NUM_EXT
+           && pKey[pos+9]!=SORTKEY_NUM_DESC_END) ){
+        pos += 9;
+        continue;
+      }
+    }else if( pKey[pos]==SORTKEY_NULL ){
+      pos += 1;
+      continue;
+    }
+    return 0;
+  }
+  *pPos = pos;
+  return pos<nKey ? 1 : -1;
+}
+
+/* Inline fast skip for 9B ASC / 10B DESC exact SORTKEY_NUM and 1B NULL.
+** Returns next byte offset, or -1 if the field needs full sortKeyFieldParse. */
+static inline int sortKeySkipFastNumericOrNull(
+  const u8 *pSortKey, int nSortKey, int pos, int desc
+){
+  u8 b = pSortKey[pos];
+  if( !desc ){
+    if( b==SORTKEY_NUM && pos+9<=nSortKey ){
+      if( pos+9==nSortKey
+       || (pSortKey[pos+9]!=SORTKEY_NUM_EXT
+           && pSortKey[pos+9]!=SORTKEY_NUM_DESC_END) ){
+        return pos + 9;
+      }
+    }else if( b==SORTKEY_NULL ){
+      return pos + 1;
+    }
+  }else{
+    if( b==(u8)~SORTKEY_NUM && pos+10<=nSortKey
+     && pSortKey[pos+9]==(u8)~SORTKEY_NUM_DESC_END ){
+      return pos + 10;
+    }else if( b==(u8)~SORTKEY_NULL ){
+      return pos + 1;
+    }
+  }
+  return -1;
+}
+
 static inline void sortKeyWriteExactInt64(i64 v, u8 *pOut){
   double d = (double)v;
   u64 x;

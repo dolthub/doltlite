@@ -921,6 +921,10 @@ int btreeRefreshFromDisk(Btree *p){
   assert( p!=0 && p->pBt!=0 );
   pBt = p->pBt;
   oldRefreshGen = pBt->pStore->refreshGen;
+  if( p->iLoadedRefreshGen==oldRefreshGen
+   && chunkStoreSnapshotUnchangedFast(pBt->pStore) ){
+    return SQLITE_OK;
+  }
   snapshotPinned = pBt->pStore->snapshotPinned;
   bAutocommitBoundary = p->inTrans==TRANS_NONE
     && p->db && p->db->autoCommit && !p->db->pSavepoint

@@ -206,6 +206,12 @@ int chunkStorePutCatalog(
   return csRecMapPut(cs, &cs->pCatalogMapCache, &cmCodec, pBlob, nBlob, pOut);
 }
 
+int chunkStoreCatalogCachedAddress(
+  ChunkStore *cs, const u8 *pBlob, int nBlob, ProllyHash *pOut
+){
+  return csRecMapCachedAddress(cs, &cs->pCatalogMapCache, pBlob, nBlob, pOut);
+}
+
 int chunkStoreGetCatalog(
   ChunkStore *cs, const ProllyHash *pHash, u8 **ppBlob, int *pnBlob
 ){

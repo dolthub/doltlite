@@ -575,6 +575,9 @@ int chunkStorePutCatalog(ChunkStore *cs, const u8 *pBlob, int nBlob,
                          ProllyHash *pOut);
 int chunkStoreGetCatalog(ChunkStore *cs, const ProllyHash *pHash,
                          u8 **ppBlob, int *pnBlob);
+/* True, with the address, when the catalog was read or written lately. */
+int chunkStoreCatalogCachedAddress(ChunkStore *cs, const u8 *pBlob, int nBlob,
+                                   ProllyHash *pOut);
 
 int chunkStoreSerializeRefsToBlob(ChunkStore *cs, u8 **ppOut, int *pnOut);
 
@@ -678,6 +681,7 @@ const char *chunkStoreFilename(ChunkStore *cs);
 
 int chunkStoreRefreshIfChanged(ChunkStore *cs, int *pChanged);
 int chunkStoreRefreshIfChangedOrBusy(ChunkStore *cs, int *pChanged);
+int chunkStoreSnapshotUnchangedFast(ChunkStore *cs);
 
 /* Reload refs for a VC write, bypassing the size/HAS_MOVED heuristic
 ** (WAL reuse can hide a peer commit). Outermost lock only. */
