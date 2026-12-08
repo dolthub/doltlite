@@ -18,18 +18,18 @@ struct ProllyMutMapEntry {
   u8 bValInline;
   u8 bValHeap;
   u8 bInTree;
-  u8 *pKey;
   int nKey;
+  u8 *pKey;
   u64 keyPrefix;
   u32 keyHash;
-  u8 aKeyInline[40];
+  int bornAt;
   u8 *pVal;
   int nVal;
   int nValAlloc;
   /* Logical value is pVal[0..nVal) plus nZeroTail zeros never stored in pVal.
   ** Only intkey inserts create tails. */
   i64 nZeroTail;
-  int bornAt;
+  u8 aKeyInline[40];
 };
 
 i64 prollyMutMapEntryIntKey(const ProllyMutMapEntry *e);
@@ -55,6 +55,8 @@ struct ProllyMutMap {
   u8 appendSorted;
   /* Set once any entry has been a delete; cleared only by a full clear. */
   u8 bHasDelete;
+  /* Set once any entry value moved to the heap; cleared by a full clear. */
+  u8 bHasValHeap;
   int nEntries;
   int nAlloc;
   int levelBase;
