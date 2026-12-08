@@ -17,13 +17,19 @@ case "$(uname -s)" in
   Linux*) libs+=(-ldl) ;;
 esac
 
-"$cc_bin" -w -O1 -c "$build_dir/sqlite3.c" -o "$tmp/amalgamation.o"
-
 case "$("$cc_bin" -dumpmachine)" in
   x86_64*|amd64*) kernels="sse2 sse41 avx2 avx512" ;;
-  aarch64*|arm64*) kernels="neon" ;;
+  aarch64*|arm64*)
+    kernels="neon"
+    "$cc_bin" -O1 -Werror -Wno-comment -fsyntax-only \
+      -DDOLTLITE_ENABLE_REMOTES=0 -DDOLTLITE_VEC1=0 -DSQLITE_THREADSAFE=1 \
+      -DHAVE_GETHOSTUUID=0 "$build_dir/sqlite3.c"
+    echo "  PASS  ARM64 amalgamation builds with remotes and Vec1 disabled"
+    ;;
   *) kernels= ;;
 esac
+
+"$cc_bin" -w -O1 -c "$build_dir/sqlite3.c" -o "$tmp/amalgamation.o"
 nm "$tmp/amalgamation.o" > "$tmp/symbols"
 for kernel in $kernels; do
   if ! grep -q "T _\{0,1\}doltlite_blake3_hash_many_$kernel\$" "$tmp/symbols"; then
