@@ -19,6 +19,11 @@ TEST_DIR = Path(__file__).resolve().parent
 HOTSPOT_CORPUS_DIR = TEST_DIR / "performance-hotspot-corpus"
 REGRESSION_CORPUS_DIR = TEST_DIR / "performance-regression-corpus"
 SUITES = ("hotspots", "regressions", "all")
+TRIAL_ORDERS = (
+    ("baseline", "candidate", "stock"),
+    ("candidate", "stock", "baseline"),
+    ("stock", "baseline", "candidate"),
+)
 PAYLOAD_BYTES = 1024
 TIMER = re.compile(r"Run Time: real ([0-9.]+) user [0-9.]+ sys [0-9.]+")
 ADD_COLUMN_DEFAULT = 7
@@ -274,6 +279,10 @@ def measure_add_column(binary, fixture, work, rows, cache_kib):
         if stale.exists():
             stale.unlink()
     shutil.copy(fixture, work)
+    # Flush the freshly copied fixture before timing ALTER so the timed
+    # autocommit fsync does not absorb dirty pages from shutil.copy.
+    with work.open("rb+") as copied:
+        os.fsync(copied.fileno())
     name = "add_column_default"
     expected = f"{rows}|{rows * ADD_COLUMN_DEFAULT}"
     statements = [".headers off", ".mode list", ".output /dev/null",
@@ -759,7 +768,7 @@ def main(argv=None):
                 bucket_fixture(binary, db, *fixture)
         retained = prepare_retained(binaries, root, corpus_for_suite(args.suite))
         for trial in range(args.runs):
-            order = ("baseline", "candidate", "stock") if trial % 2 == 0 else ("stock", "candidate", "baseline")
+            order = TRIAL_ORDERS[trial % len(TRIAL_ORDERS)]
             for arm in order:
                 print(f"{label} trial {trial+1}/{args.runs}: {arm}", file=sys.stderr, flush=True)
                 measured = {}
