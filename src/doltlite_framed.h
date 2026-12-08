@@ -215,6 +215,15 @@ int dlFramedLoadNamedHash(
   const char *zTableName,
   char **pzName, int *pnRows, void **ppRows, int *pFound
 );
+int dlFramedLoadMatching(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  const u8 *pOrder, int nOrder,
+  i64 iRowid,
+  void **ppRows, int *pnRows
+);
 void dlRowDeletesFinishStatement(
   Vdbe *pStmt,
   void **ppDeletes,

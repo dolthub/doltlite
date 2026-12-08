@@ -53,6 +53,7 @@ doltlite_refs_map.sh
 doltlite_catalog_map.sh
 doltlite_commit_closure.sh
 doltlite_conflict_store.sh
+doltlite_conflict_seek.sh
 doltlite_connect_branch.sh
 doltlite_tag.sh
 doltlite_merge.sh

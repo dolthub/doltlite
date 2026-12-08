@@ -701,6 +701,61 @@ static int cfrParseConflictId(sqlite3_value *pVal, i64 *pRowid){
   return 1;
 }
 
+#define CFR_SEEK_NONE  0
+#define CFR_SEEK_ROWID 1
+#define CFR_SEEK_INT   2
+#define CFR_SEEK_BLOB  3
+
+/* The conflicts one key names, read from the map by that key. The cursor
+** owns the result; the table's cache of every conflict is left alone. */
+static int cfrCacheLoadMatching(
+  sqlite3 *db,
+  const char *zTableName,
+  const ProllyHash *pHash,
+  int eSeek,
+  i64 iKey,
+  const u8 *pBlob, int nBlob,
+  CfRowCache **ppOut
+){
+  CfRowCache *p;
+  void *aRows = 0;
+  u8 aInt[8];
+  int i, rc;
+
+  *ppOut = 0;
+  p = sqlite3_malloc(sizeof(*p));
+  if( !p ) return SQLITE_NOMEM;
+  memset(p, 0, sizeof(*p));
+  p->nRef = 1;
+  p->catalogHash = *pHash;
+  if( eSeek==CFR_SEEK_INT ){
+    u64 k = (u64)iKey ^ ((u64)1<<63);
+    for(i=0; i<8; i++) aInt[i] = (u8)(k >> (56 - 8*i));
+    pBlob = aInt;
+    nBlob = 8;
+  }
+  rc = dlFramedLoadMatching(doltliteGetChunkStore(db), pHash,
+                            doltliteConflictCodec(), zTableName,
+                            eSeek==CFR_SEEK_ROWID ? 0 : pBlob, nBlob, iKey,
+                            &aRows, &p->table.nConflicts);
+  p->table.aRows = (DoltliteConflictRow*)aRows;
+  p->nLive = p->table.nConflicts;
+  p->hasTable = p->nLive>0;
+  if( rc==SQLITE_OK && p->nLive>0 ){
+    p->aRowid = sqlite3_malloc64((sqlite3_uint64)p->nLive * sizeof(i64));
+    if( !p->aRowid ) rc = SQLITE_NOMEM;
+    for(i=0; rc==SQLITE_OK && i<p->nLive; i++){
+      p->aRowid[i] = doltliteConflictRowid(&p->table.aRows[i]);
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    cfrCacheUnref(p);
+    return rc;
+  }
+  *ppOut = p;
+  return SQLITE_OK;
+}
+
 static int cfrFilter(
   sqlite3_vtab_cursor *cur,
   int idxNum,
@@ -711,6 +766,8 @@ static int cfrFilter(
   CfRowCur *c = (CfRowCur*)cur;
   CfRowVtab *vt = (CfRowVtab*)cur->pVtab;
   CfRowCache *pCache = 0;
+  ProllyHash curHash;
+  int eSeek = CFR_SEEK_NONE;
   int rc;
   (void)idxStr;
 
@@ -719,46 +776,17 @@ static int cfrFilter(
   c->nTargetBlob = 0;
   c->iMode = CFR_CUR_EMPTY;
   c->iSlot = -1;
-
-  rc = cfrEnsureCache(vt, &pCache);
-  if( rc!=SQLITE_OK ) return rc;
-  if( c->pCache!=pCache ){
-    cfrCacheUnref(c->pCache);
-    c->pCache = pCache;
-    if( pCache ) pCache->nRef++;
-  }
-  if( !pCache || !pCache->hasTable || pCache->nLive<=0 ) return SQLITE_OK;
+  cfrCacheUnref(c->pCache);
+  c->pCache = 0;
 
   if( idxNum==CFR_IDX_CONFLICT_ID && argc>=1 ){
     if( !cfrParseConflictId(argv[0], &c->targetKey) ) return SQLITE_OK;
-    c->iMode = CFR_CUR_ID_CHAIN;
-    c->iSlot = pCache->aIdHead[cfrHashI64(c->targetKey, pCache->nIdMask)];
-    cfrCurAdvance(c);
-    return SQLITE_OK;
-  }
-  if( idxNum==CFR_IDX_ROWID && argc>=1 ){
+    eSeek = CFR_SEEK_ROWID;
+  }else if( (idxNum==CFR_IDX_ROWID || idxNum==CFR_IDX_INT_PK) && argc>=1 ){
     int e = doltliteExactInt64Arg(argv[0], &c->targetKey);
     if( e<0 ) return SQLITE_OK;
-    if( e>0 ){
-      c->iMode = CFR_CUR_ID_CHAIN;
-      c->iSlot = pCache->aIdHead[cfrHashI64(c->targetKey, pCache->nIdMask)];
-      cfrCurAdvance(c);
-      return SQLITE_OK;
-    }
-  }
-  if( idxNum==CFR_IDX_INT_PK && argc>=1 ){
-    int e = doltliteExactInt64Arg(argv[0], &c->targetKey);
-    if( e<0 ) return SQLITE_OK;
-    if( e>0 ){
-      rc = cfrCacheBuildPkIndex(pCache, 1);
-      if( rc!=SQLITE_OK ) return rc;
-      c->iMode = CFR_CUR_PK_INT_CHAIN;
-      c->iSlot = pCache->aPkHead[cfrHashI64(c->targetKey, pCache->nPkMask)];
-      cfrCurAdvance(c);
-      return SQLITE_OK;
-    }
-  }
-  if( idxNum==CFR_IDX_CLUSTERED_PK && argc>0 ){
+    if( e>0 ) eSeek = idxNum==CFR_IDX_ROWID ? CFR_SEEK_ROWID : CFR_SEEK_INT;
+  }else if( idxNum==CFR_IDX_CLUSTERED_PK && argc>0 ){
     int k;
     for(k=0; k<argc; k++){
       if( sqlite3_value_type(argv[k])==SQLITE_NULL ) return SQLITE_OK;
@@ -767,17 +795,56 @@ static int cfrFilter(
                                      argc, argv,
                                      &c->pTargetBlob, &c->nTargetBlob);
     if( rc!=SQLITE_OK ) return rc;
-    if( c->pTargetBlob && c->nTargetBlob>0 ){
-      rc = cfrCacheBuildPkIndex(pCache, 0);
-      if( rc!=SQLITE_OK ) return rc;
-      if( !pCache->bPkBlobIncomplete ){
-        c->iMode = CFR_CUR_PK_BLOB_CHAIN;
-        c->iSlot = pCache->aPkHead[cfrHashBytes(c->pTargetBlob,
-                                                c->nTargetBlob,
-                                                pCache->nPkMask)];
-        cfrCurAdvance(c);
-        return SQLITE_OK;
-      }
+    if( c->pTargetBlob && c->nTargetBlob>0 ) eSeek = CFR_SEEK_BLOB;
+  }
+
+  memset(&curHash, 0, sizeof(curHash));
+  rc = doltliteGetSessionConflictsCatalog(vt->base.db, &curHash);
+  if( rc!=SQLITE_OK ) return rc;
+  if( eSeek!=CFR_SEEK_NONE
+   && !(vt->pCache
+        && prollyHashCompare(&vt->pCache->catalogHash, &curHash)==0) ){
+    rc = cfrCacheLoadMatching(vt->base.db, vt->base.zTableName, &curHash,
+                              eSeek, c->targetKey,
+                              c->pTargetBlob, c->nTargetBlob, &c->pCache);
+    if( rc!=SQLITE_OK ) return rc;
+    if( c->pCache->nLive>0 ){
+      c->iMode = CFR_CUR_SCAN;
+      c->iSlot = 0;
+    }
+    return SQLITE_OK;
+  }
+
+  rc = cfrEnsureCache(vt, &pCache);
+  if( rc!=SQLITE_OK ) return rc;
+  c->pCache = pCache;
+  if( pCache ) pCache->nRef++;
+  if( !pCache || !pCache->hasTable || pCache->nLive<=0 ) return SQLITE_OK;
+
+  if( eSeek==CFR_SEEK_ROWID ){
+    c->iMode = CFR_CUR_ID_CHAIN;
+    c->iSlot = pCache->aIdHead[cfrHashI64(c->targetKey, pCache->nIdMask)];
+    cfrCurAdvance(c);
+    return SQLITE_OK;
+  }
+  if( eSeek==CFR_SEEK_INT ){
+    rc = cfrCacheBuildPkIndex(pCache, 1);
+    if( rc!=SQLITE_OK ) return rc;
+    c->iMode = CFR_CUR_PK_INT_CHAIN;
+    c->iSlot = pCache->aPkHead[cfrHashI64(c->targetKey, pCache->nPkMask)];
+    cfrCurAdvance(c);
+    return SQLITE_OK;
+  }
+  if( eSeek==CFR_SEEK_BLOB ){
+    rc = cfrCacheBuildPkIndex(pCache, 0);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !pCache->bPkBlobIncomplete ){
+      c->iMode = CFR_CUR_PK_BLOB_CHAIN;
+      c->iSlot = pCache->aPkHead[cfrHashBytes(c->pTargetBlob,
+                                              c->nTargetBlob,
+                                              pCache->nPkMask)];
+      cfrCurAdvance(c);
+      return SQLITE_OK;
     }
   }
 

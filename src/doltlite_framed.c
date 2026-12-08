@@ -672,6 +672,119 @@ int dlFramedLoadNamedHash(
   return rc;
 }
 
+static int framedAppendRow(
+  ProllyCursor *pCur,
+  const DlFramedCodec *pCodec,
+  void **paRows, int *pnRows
+){
+  const u8 *pPayload;
+  int nPayload;
+  DlByteReader r;
+  void *aNew;
+  char *pRow;
+  int rc = framedPayload(pCur, &pPayload, &nPayload);
+  if( rc!=SQLITE_OK ) return rc;
+  aNew = sqlite3_realloc64(*paRows,
+                           ((sqlite3_uint64)*pnRows + 1) * pCodec->szRow);
+  if( !aNew ) return SQLITE_NOMEM;
+  *paRows = aNew;
+  pRow = (char*)aNew + (size_t)*pnRows * pCodec->szRow;
+  memset(pRow, 0, pCodec->szRow);
+  (*pnRows)++;
+  dlReaderInit(&r, pPayload, nPayload);
+  rc = pCodec->xRead(&r, pRow);
+  if( rc==SQLITE_OK && (r.err || r.p!=r.end) ) rc = SQLITE_CORRUPT;
+  return rc;
+}
+
+/* The rows of one table whose order key is pOrder or, when pOrder is NULL,
+** whose rowid is iRowid. Only the matching entries are read. */
+int dlFramedLoadMatching(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  const DlFramedCodec *pCodec,
+  const char *zTableName,
+  const u8 *pOrder, int nOrder,
+  i64 iRowid,
+  void **ppRows, int *pnRows
+){
+  ProllyCache cache;
+  ProllyCursor cur, row;
+  u8 *pSeek = 0, *pRowKey = 0;
+  u8 kind = pOrder ? FRAMED_KIND_ROW : FRAMED_KIND_ROWID;
+  int nName = 0, nSeek, nRowName = 0, bValid = 0, rc;
+
+  *ppRows = 0;
+  *pnRows = 0;
+  if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = framedKeyAlloc(pCodec, kind, zTableName, pOrder ? nOrder : 8,
+                      &pSeek, &nName);
+  if( rc!=SQLITE_OK ){
+    prollyCacheFree(&cache);
+    return rc;
+  }
+  if( pOrder ){
+    if( nOrder>0 ) memcpy(pSeek+nName, pOrder, (size_t)nOrder);
+    nSeek = nName + nOrder;
+  }else{
+    int i;
+    for(i=0; i<8; i++) pSeek[nName+i] = (u8)((u64)iRowid >> (56 - 8*i));
+    nSeek = nName + 8;
+  }
+  prollyCursorInit(&cur, cs, &cache, pHash, PROLLY_ADDRMAP_FLAGS);
+  prollyCursorInit(&row, cs, &cache, pHash, PROLLY_ADDRMAP_FLAGS);
+  rc = framedSeekGe(&cur, pSeek, nSeek, &bValid);
+  while( rc==SQLITE_OK && bValid ){
+    const u8 *pKey;
+    int nKey;
+    prollyCursorKey(&cur, &pKey, &nKey);
+    if( nKey<nSeek || memcmp(pKey, pSeek, (size_t)nSeek)!=0 ) break;
+    if( pOrder ){
+      if( nKey==nSeek+FRAMED_SUFFIX ){
+        rc = framedAppendRow(&cur, pCodec, ppRows, pnRows);
+      }
+    }else if( nKey==nName+FRAMED_SUFFIX ){
+      const u8 *pOrd;
+      int nOrd, res = 0;
+      u8 aSuffix[FRAMED_SUFFIX];
+      memcpy(aSuffix, pKey+nName, FRAMED_SUFFIX);
+      rc = framedPayload(&cur, &pOrd, &nOrd);
+      sqlite3_free(pRowKey);
+      pRowKey = 0;
+      if( rc==SQLITE_OK ){
+        rc = framedKeyAlloc(pCodec, FRAMED_KIND_ROW, zTableName,
+                            nOrd + FRAMED_SUFFIX, &pRowKey, &nRowName);
+      }
+      if( rc==SQLITE_OK ){
+        if( nOrd>0 ) memcpy(pRowKey+nRowName, pOrd, (size_t)nOrd);
+        memcpy(pRowKey+nRowName+nOrd, aSuffix, FRAMED_SUFFIX);
+        rc = prollyCursorSeekBlob(&row, pRowKey,
+                                  nRowName+nOrd+FRAMED_SUFFIX, &res);
+      }
+      if( rc==SQLITE_OK ){
+        rc = (res==0 && prollyCursorIsValid(&row))
+           ? framedAppendRow(&row, pCodec, ppRows, pnRows) : SQLITE_CORRUPT;
+      }
+    }
+    if( rc!=SQLITE_OK ) break;
+    rc = prollyCursorNext(&cur);
+    bValid = prollyCursorIsValid(&cur);
+  }
+  prollyCursorClose(&row);
+  prollyCursorClose(&cur);
+  prollyCacheFree(&cache);
+  sqlite3_free(pRowKey);
+  sqlite3_free(pSeek);
+  if( rc!=SQLITE_OK ){
+    dlFreeRowArray(*ppRows, *pnRows, pCodec->szRow, pCodec->xFree);
+    *ppRows = 0;
+    *pnRows = 0;
+  }
+  return rc;
+}
+
 /* An emptied map is the empty hash, which is how every caller spells "none". */
 static int framedApplyEdits(
   ChunkStore *cs,
