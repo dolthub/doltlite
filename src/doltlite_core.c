@@ -476,7 +476,6 @@ int doltliteSqlHasRow(sqlite3 *db, const char *zSql, int *pFound){
 
 int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
   ProllyHash headCatHash, stagedHash, workingCatHash;
-  u8 *wCatData = 0; int nWCat = 0;
   int rc;
 
   if( !db || !pDirty ) return SQLITE_MISUSE;
@@ -511,22 +510,12 @@ int doltliteHasUncommittedChanges(sqlite3 *db, int *pDirty){
     return SQLITE_OK;
   }
 
-  {
-    ChunkStore *cs = doltliteGetChunkStore(db);
-    if( !cs ) return SQLITE_ERROR;
-    rc = doltliteFlushAndSerializeCatalog(db, &wCatData, &nWCat);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(wCatData);
-      return rc;
-    }
-    rc = chunkStorePut(cs, wCatData, nWCat, &workingCatHash);
-    sqlite3_free(wCatData);
-    if( rc!=SQLITE_OK ) return rc;
-    if( prollyHashCompare(&headCatHash, &workingCatHash)!=0 ){
-      *pDirty = 1;
-    }
-    return SQLITE_OK;
+  rc = doltliteFlushCatalogToHash(db, &workingCatHash);
+  if( rc!=SQLITE_OK ) return rc;
+  if( prollyHashCompare(&headCatHash, &workingCatHash)!=0 ){
+    *pDirty = 1;
   }
+  return SQLITE_OK;
 }
 
 int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
@@ -567,8 +556,7 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
     const char *zCreate = (const char*)sqlite3_column_text(pStmt, 2);
     ProllyHash h;
     char *zCanon;
-    int j;
-    int found = 0;
+    struct TableEntry *pTE;
     if( !zName || !zCreate ){
       rc = db->mallocFailed ? SQLITE_NOMEM : SQLITE_CORRUPT;
       break;
@@ -588,20 +576,12 @@ int doltliteUpdateSchemaHashesForBtree(Btree *pBtree){
     }
     prollyHashCompute(zCanon, (int)strlen(zCanon), &h);
     sqlite3_free(zCanon);
-    for(j=0; j<pBtree->cat.n; j++){
-      if( pBtree->cat.a[j].iTable==(Pgno)iRoot ){
-        memcpy(&pBtree->cat.a[j].schemaHash, &h, sizeof(ProllyHash));
-        found = 1;
-        break;
-      }
-    }
-    rc = found ? SQLITE_OK : SQLITE_NOTFOUND;
-    if( rc==SQLITE_NOTFOUND ){
+    pTE = findTable(pBtree, (Pgno)iRoot);
+    if( !pTE ){
       rc = SQLITE_CORRUPT;
-    }
-    if( rc!=SQLITE_OK ){
       break;
     }
+    memcpy(&pTE->schemaHash, &h, sizeof(ProllyHash));
   }
   if( rc==SQLITE_DONE ) rc = SQLITE_OK;
   rc2 = sqlite3_finalize(pStmt);
@@ -1013,6 +993,10 @@ static int doltliteFlushBtreeCatalogToHash(Btree *pBtree, ProllyHash *pHash){
   int nCatData = 0;
   int rc;
   if( !cs ) return SQLITE_ERROR;
+  if( btreeCleanCommittedCatalogHash(pBtree, pHash) ){
+    if( pBtree->cat.n>1 && sqlite3FaultSim(954) ) return SQLITE_NOMEM;
+    return SQLITE_OK;
+  }
   rc = doltliteFlushAndSerializeBtreeCatalog(pBtree, &catData, &nCatData);
   if( rc!=SQLITE_OK ){
     sqlite3_free(catData);

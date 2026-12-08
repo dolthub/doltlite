@@ -175,13 +175,7 @@ static int checkoutCaptureOldCatalog(sqlite3 *db, ChunkStore *cs,
   rc = doltliteHasUncommittedChanges(db, &dirty);
   if( rc!=SQLITE_OK ) return rc;
   if( dirty ){
-    u8 *oldCatData = 0;
-    int nOldCat = 0;
-    rc = doltliteFlushAndSerializeCatalog(db, &oldCatData, &nOldCat);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = chunkStorePut(cs, oldCatData, nOldCat, pOldCatHash);
-    sqlite3_free(oldCatData);
-    return rc;
+    return doltliteFlushCatalogToHash(db, pOldCatHash);
   }else{
     /* Clean means the live catalog equals HEAD. The persisted working
     ** catalog can still be the dirty one from before this transaction. */
@@ -399,8 +393,16 @@ static int checkoutMutateRefs(sqlite3 *db, ChunkStore *cs, void *pArg){
     }
   }
 
-  rc = doltliteRefreshBranchScopedTables(db);
-  if( rc!=SQLITE_OK ) return rc;
+  if( !p->savedWasDetached && !p->oldBranchMissing
+   && !prollyHashIsEmpty(&p->targetCommit)
+   && prollyHashCompare(&p->savedSessionHead, &p->targetCommit)==0 ){
+    if( prollyHashCompare(&p->oldCatHash, &p->targetCatHash)!=0 ){
+      doltliteHistoricalModulesReset(db);
+    }
+  }else{
+    rc = doltliteRefreshBranchScopedTables(db);
+    if( rc!=SQLITE_OK ) return rc;
+  }
 
   if( !bSavepoint || p->bPersistUnderSavepoint ){
     rc = doltliteSaveWorkingSetWithHash(db, &p->targetCatHash);
@@ -533,7 +535,17 @@ void doltConnectBranchFunc(
     doltliteSetSessionHead(db, &targetCommit);
     rc = doltliteLoadWorkingSet(db, zBranch);
   }
-  if( rc==SQLITE_OK ) rc = doltliteRefreshBranchScopedTables(db);
+  if( rc==SQLITE_OK ){
+    if( !m.savedWasDetached && !m.oldBranchMissing
+     && !prollyHashIsEmpty(&targetCommit)
+     && prollyHashCompare(&m.savedSessionHead, &targetCommit)==0 ){
+      if( prollyHashCompare(&m.oldCatHash, &targetCatHash)!=0 ){
+        doltliteHistoricalModulesReset(db);
+      }
+    }else{
+      rc = doltliteRefreshBranchScopedTables(db);
+    }
+  }
   if( rc!=SQLITE_OK ){
     int restoreRc = checkoutRestoreSession(db, &m);
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;

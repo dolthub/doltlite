@@ -443,6 +443,11 @@ struct Btree {
   ProllyHash catalogCacheHash;
   u8 *pCatalogCache;
   int nCatalogCache;
+  ProllyHash loadedCatalogHash;
+  int loadedCatalogN;
+  u32 loadedUserVersion;
+  u32 loadedAppId;
+  u8 bLoadedCatalogV5;
 
   char *zBranch;
   char *zAuthorName;
@@ -814,6 +819,8 @@ int loadSchemaCatalogRows(
   u8 *pMasterFlags
 );
 int serializeCatalog(Btree*, u8**, int*);
+int serializeCatalogPatchRoots(Btree*, u8**, int*);
+int btreeCleanCommittedCatalogHash(Btree*, ProllyHash*);
 int doltliteFlushAndSerializeBtreeCatalog(Btree*, u8**, int*);
 int doltliteVcScanSwapCheck(sqlite3*, const ProllyHash*);
 int serializeCatalogForCommit(Btree*, u8**, int*);

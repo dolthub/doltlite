@@ -534,6 +534,7 @@ struct AddFlushPeer {
   int txnState;
   int waitForCommit;
   int nSkipScan;
+  int matchAddStmt;
 };
 
 static int fireAddFlushPeer(unsigned event, void *arg, void *stmt, void *elapsed){
@@ -546,7 +547,10 @@ static int fireAddFlushPeer(unsigned event, void *arg, void *stmt, void *elapsed
     p->waitForCommit = 0;
     return 0;
   }
-  if( p->waitForCommit || strstr(sql, "SELECT name, rootpage, sql")==0 ){
+  if( p->waitForCommit
+   || (strstr(sql, "SELECT name, rootpage, sql")==0
+       && sqlite3_stricmp(sql, "BEGIN IMMEDIATE")!=0
+       && (!p->matchAddStmt || strncmp(sql, "SELECT dolt_add(", 16)!=0)) ){
     return 0;
   }
   if( p->nSkipScan>0 ){
@@ -581,6 +585,7 @@ static void test_process_add_flush_lock(const char *zArg, int boundary){
   sqlite3_close(db);
   memset(&p, 0, sizeof(p));
   p.waitForCommit = boundary==2;
+  p.matchAddStmt = boundary==1 || boundary==3;
   if( pipe(p.toPeer) || pipe(p.fromPeer) ){ perror("pipe"); exit(1); }
   pid = fork();
   if( pid<0 ){ perror("fork"); exit(1); }
