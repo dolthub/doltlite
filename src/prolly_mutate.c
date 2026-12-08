@@ -1743,7 +1743,7 @@ int prollyMutateFlushEdits(ProllyMutator *pMut){
         abort();
       }
       if( crc!=SQLITE_OK ){
-        rc = crc;
+        rc = crc==SQLITE_IOERR_CORRUPTFS ? SQLITE_CORRUPT : crc;
       }
       sqlite3_free(zErr);
     }

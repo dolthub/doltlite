@@ -54,7 +54,9 @@ static int checkLoadAndParseNode(
         rc, pHash->data[0], pHash->data[1], pHash->data[2], pHash->data[3],
         pHash->data[4], pHash->data[5], pHash->data[6], pHash->data[7]);
     }
-    return rc;
+    /* A chunk the store cannot supply is the store's damage, not a tree
+    ** the caller built wrong; the caller tells the two apart by this. */
+    return rc==SQLITE_CORRUPT ? SQLITE_IOERR_CORRUPTFS : rc;
   }
 
   /* Get verifies disk reads only. */
