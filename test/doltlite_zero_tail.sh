@@ -171,17 +171,19 @@ big_inserts() {
   local i
   for i in $(seq "$1" "$2"); do echo "INSERT INTO t VALUES($i, hex(randomblob(24000)));"; done
 }
-out=$( { big_inserts 1 110
+# A long value is stored out of the row here, so a row costs fewer bytes than
+# its text and fewer rows leave the 4 MiB tail mostly unused.
+out=$( { big_inserts 1 85
          echo ".shell sh $ROOT/size.sh"
          echo ".shell sh $ROOT/peer.sh 'SELECT count(*) FROM t'"
-         big_inserts 111 115
+         big_inserts 86 95
        } | "$DOLTLITE" "$DB" 2>&1 )
 during=$(printf '%s\n' "$out" | sed -n 1p)
 peer_cnt=$(printf '%s\n' "$out" | sed -n 2p)
 closed=$(size)
-dltest_assert_equal "adaptive_tail_peer_reads" "$peer_cnt" "111"
+dltest_assert_equal "adaptive_tail_peer_reads" "$peer_cnt" "86"
 dltest_assert_int_ge "adaptive_tail_grew_past_2mib" "$((during - closed))" 2100000
-run_test "adaptive_tail_after_close" "SELECT count(*) FROM t; PRAGMA integrity_check;" "116
+run_test "adaptive_tail_after_close" "SELECT count(*) FROM t; PRAGMA integrity_check;" "96
 ok" "$DB"
 
 # Foreign 4 MiB zero tail (matching CS_ZERO_TAIL_MAX_BYTES) is still recognized and reclaimed.
