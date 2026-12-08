@@ -98,12 +98,16 @@ static int cacheReadAheadNode(
 }
 
 static void readAheadLeaves(ProllyCursor *cur){
-  ProllyNode *pParent = &cur->aLevel[cur->iLevel-1].pEntry->node;
-  int first = cur->aLevel[cur->iLevel-1].idx;
-  int nHash = MIN(CHUNK_READ_AHEAD_MAX, pParent->nItems-first);
+  ProllyNode *pParent;
+  int first;
+  int nHash;
   ProllyHash aHash[CHUNK_READ_AHEAD_MAX];
   int i;
 
+  if( !cur->pStore->file.pFile ) return;
+  pParent = &cur->aLevel[cur->iLevel-1].pEntry->node;
+  first = cur->aLevel[cur->iLevel-1].idx;
+  nHash = MIN(CHUNK_READ_AHEAD_MAX, pParent->nItems-first);
   if( nHash<2 || cur->pCache->nMaxByte<2*CHUNK_READ_BATCH_BYTES ) return;
   for(i=0; i<nHash; i++) prollyNodeChildHash(pParent, first+i, &aHash[i]);
   prollyStatAdd(cur->pCache->pStats, nReadAhead, nHash);
@@ -132,7 +136,7 @@ static int prollyLoadNodeMaybeSparse(
     return SQLITE_OK;
   }
 
-  if( cur->nAdvance>=2 && cur->iLevel>0
+  if( cur->pStore->file.pFile && cur->nAdvance>=2 && cur->iLevel>0
    && cur->aLevel[cur->iLevel-1].pEntry->node.level==1 ){
     readAheadLeaves(cur);
     pEntry = cursorCachedNode(cur, pHash);
@@ -276,6 +280,7 @@ static int initCursorAtRoot(ProllyCursor *cur, ProllyCacheEntry **ppRoot){
   cur->iLevel = 0;
   cur->aLevel[0].pEntry = pRoot;
   cur->aLevel[0].idx = 0;
+  cur->aLevel[1].pEntry = 0;
   if( ppRoot ) *ppRoot = pRoot;
   return SQLITE_OK;
 }
@@ -309,6 +314,9 @@ static int descendToChild(ProllyCursor *cur, int childSlot,
       cur->iLevel++;
       cur->aLevel[cur->iLevel].pEntry = pChild;
       cur->aLevel[cur->iLevel].idx = childIdx;
+      if( cur->iLevel+1 < PROLLY_CURSOR_MAX_DEPTH ){
+        cur->aLevel[cur->iLevel+1].pEntry = 0;
+      }
       if( ppChild ) *ppChild = pChild;
       return SQLITE_OK;
     }
@@ -318,6 +326,7 @@ static int descendToChild(ProllyCursor *cur, int childSlot,
          pParent->node.pValData + (size_t)childSlot * PROLLY_HASH_SIZE,
          PROLLY_HASH_SIZE);
   cur->iLevel++;
+  cur->aLevel[cur->iLevel].pEntry = 0;
 
   rc = loadNode(cur, &childHash, &pChild);
   if( rc!=SQLITE_OK ){
@@ -335,6 +344,9 @@ static int descendToChild(ProllyCursor *cur, int childSlot,
 
   cur->aLevel[cur->iLevel].pEntry = pChild;
   cur->aLevel[cur->iLevel].idx = childIdx;
+  if( cur->iLevel+1 < PROLLY_CURSOR_MAX_DEPTH ){
+    cur->aLevel[cur->iLevel+1].pEntry = 0;
+  }
   if( ppChild ) *ppChild = pChild;
   return SQLITE_OK;
 }
@@ -412,11 +424,21 @@ static int finalizeSeekOnLeaf(ProllyCursor *cur, ProllyCacheEntry *pLeaf,
 
 void prollyCursorInit(ProllyCursor *cur, ChunkStore *pStore,
                       ProllyCache *pCache, const ProllyHash *pRoot, u8 flags){
-  memset(cur, 0, sizeof(*cur));
   cur->pStore = pStore;
   cur->pCache = pCache;
   memcpy(&cur->root, pRoot, sizeof(ProllyHash));
   cur->flags = flags;
+  cur->bAllowSparse = 0;
+  cur->bAllowPrefix = 0;
+  cur->nAdvance = 0;
+  cur->bLargeScan = 0;
+  cur->bDropScan = 0;
+  cur->bScanFromStart = 0;
+  cur->bWriteScan = 0;
+  cur->nFarSeek = 0;
+  cur->iLevel = 0;
+  cur->aLevel[0].pEntry = 0;
+  cur->aLevel[0].idx = 0;
   cur->eState = PROLLY_CURSOR_INVALID;
 }
 

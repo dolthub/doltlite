@@ -376,11 +376,11 @@ static void testOverflowBounds(void){
   prollyMutMapInitMode(&mm, 1, 0);
   mm.nAlloc = (int)((i64)0x7fffffff / (i64)sizeof(ProllyMutMapEntry));
   mm.nEntries = mm.nAlloc;
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("ensureCapacity rejects entry-size overflow", rc==SQLITE_NOMEM);
   mm.nAlloc = 0x40000000;
   mm.nEntries = mm.nAlloc;
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("ensureCapacity rejects 32-bit doubling overflow", rc==SQLITE_NOMEM);
   mm.nEntries = 0;
   mm.nAlloc = 0;
@@ -391,10 +391,10 @@ static void testOverflowBounds(void){
   mm.appendSorted = 0;
   mm.nAlloc = 0x40000000;
   mm.nEntries = (int)((i64)0x7fffffff / (i64)sizeof(int) / 2);
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("rebuildHash rejects minHash overflow", rc==SQLITE_NOMEM);
   mm.nEntries = 1 << 27; /* minHash = 2^28 + 2 -> next pow2 is 2^29 > maxHash */
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("rebuildHash rejects power-of-2 doubling overflow", rc==SQLITE_NOMEM);
   mm.nEntries = 0;
   mm.nAlloc = 0;
@@ -464,7 +464,7 @@ static void testOverflowBounds(void){
       memcpy(&hdr, pOldHead, sizeof(hdr));
       check("arena_overflow_first_block_layout",
             hdr.pNext==0 && hdr.nUsed==(int)sizeof(firstVal)
-            && hdr.nSize==(int)sizeof(firstVal));
+            && hdr.nSize==8192);
 
       hdr.nUsed = aBigSizes[si];
       hdr.nSize = aBigSizes[si];
@@ -565,6 +565,172 @@ static void testLazyHashTransitionAndClear(void){
         sqlite3_memory_used()==nMemBefore);
 }
 
+static int countLiveInserts(ProllyMutMap *mm){
+  int i, n = 0;
+  for(i=0; i<mm->nEntries; i++){
+    if( mm->aEntries[i].op==PROLLY_EDIT_INSERT ) n++;
+  }
+  return n;
+}
+
+static void testArenaPoolingAndOversize(void){
+  typedef struct TestArenaHdr {
+    struct TestArenaHdr *pNext;
+    int nUsed;
+    int nSize;
+  } TestArenaHdr;
+  ProllyMutMap mm;
+  u8 row[1080];
+  u8 *huge;
+  int i, nBlocks = 0;
+  TestArenaHdr *b;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+
+  memset(row, 0x5a, sizeof(row));
+  huge = sqlite3_malloc(70000);
+  check("alloc huge payload", huge!=0);
+  if( !huge ) return;
+  memset(huge, 0x7c, 70000);
+
+  prollyMutMapInitMode(&mm, 1, 0);
+  /* First insert is oversized (> MUTMAP_ARENA_MAX/4): must not pin pArena. */
+  check("oversize first insert",
+        prollyMutMapInsert(&mm, 0, 0, 1, huge, 70000)==SQLITE_OK);
+  check("oversize goes to pBigArena", mm.pBigArena!=0 && mm.pArena==0);
+
+  /* Next 600 inserts of 1080B must pool into growing blocks up to 262144. */
+  for(i=2; i<=601; i++){
+    row[0] = (u8)(i & 0xff);
+    check("pooled 1080B insert",
+          prollyMutMapInsert(&mm, 0, 0, i, row, (int)sizeof(row))==SQLITE_OK);
+  }
+  check("pooled arena head present", mm.pArena!=0);
+  b = (TestArenaHdr*)mm.pArena;
+  check("pooled arena grew to max 262144", b->nSize==262144);
+  while( b ){
+    nBlocks++;
+    b = b->pNext;
+  }
+  check("600 x 1080B batched into <= 10 arena blocks", nBlocks<=10);
+
+  /* Another oversized insert must not disturb pooled head. */
+  {
+    void *pHeadBefore = mm.pArena;
+    check("second oversize insert",
+          prollyMutMapInsert(&mm, 0, 0, 602, huge, 70000)==SQLITE_OK);
+    check("second oversize leaves pArena head intact", mm.pArena==pHeadBefore);
+  }
+  prollyMutMapFree(&mm);
+  sqlite3_free(huge);
+  check("arena pooling frees all memory", sqlite3_memory_used()==nMemBefore);
+}
+
+static void testNInsertsAndLazyOrder(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  ProllyMutMapIter it;
+  u8 v1[4] = {1, 2, 3, 4};
+  u8 v2[4] = {5, 6, 7, 8};
+  int i;
+
+  /* 1. Lazy aOrder/aPos with append-sorted writes and identity iteration. */
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=1; i<=64; i++){
+    if( i%2==0 ){
+      check("lazy insert absent",
+            prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, i, v1, 4, &e)==SQLITE_OK
+            && e && e->op==PROLLY_EDIT_INSERT);
+    }else{
+      check("lazy delete absent",
+            prollyMutMapDeleteAbsentEntry(&mm, 0, 0, i, &e)==SQLITE_OK
+            && e && e->op==PROLLY_EDIT_DELETE);
+    }
+    check("nInserts exact during build", mm.nInserts==countLiveInserts(&mm));
+  }
+  check("aOrder/aPos deferred while appendSorted",
+        mm.aOrder==0 && mm.aPos==0 && mm.nOrderAlloc==0);
+  check("ensureOrder uses orderIdentity without allocating aOrder",
+        prollyMutMapEnsureOrder(&mm)==SQLITE_OK
+        && mm.orderIdentity==1 && mm.aOrder==0 && mm.aPos==0);
+  check("identity iter first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+  for(i=1; i<=64; i++){
+    check("identity iter valid", prollyMutMapIterValid(&it));
+    e = prollyMutMapIterEntry(&it);
+    check("identity iter key", prollyMutMapEntryIntKey(e)==i);
+    prollyMutMapIterNext(&it);
+  }
+  check("identity iter done", !prollyMutMapIterValid(&it));
+
+  /* Savepoint: replace-over-delete, delete-over-insert, append new, rollback. */
+  prollyMutMapPushSavepoint(&mm, 1);
+  check("replace over delete",
+        prollyMutMapInsert(&mm, 0, 0, 1, v2, 4)==SQLITE_OK);
+  check("nInserts after replace-over-delete", mm.nInserts==33);
+  check("delete over insert",
+        prollyMutMapDelete(&mm, 0, 0, 2)==SQLITE_OK);
+  check("nInserts after delete-over-insert", mm.nInserts==32);
+  check("delete over delete no-op",
+        prollyMutMapDelete(&mm, 0, 0, 3)==SQLITE_OK);
+  check("nInserts after delete-over-delete", mm.nInserts==32);
+  check("replace over insert no-op count",
+        prollyMutMapInsert(&mm, 0, 0, 4, v2, 4)==SQLITE_OK);
+  check("nInserts after replace-over-insert", mm.nInserts==32);
+  check("append new insert in sp1",
+        prollyMutMapInsert(&mm, 0, 0, 65, v1, 4)==SQLITE_OK);
+  check("append new delete in sp1",
+        prollyMutMapDelete(&mm, 0, 0, 66)==SQLITE_OK);
+  check("nInserts after sp1 appends", mm.nInserts==33);
+  check("still no aOrder/aPos allocated", mm.aOrder==0 && mm.aPos==0);
+
+  /* Nested sp2 rollback with aPos==NULL. */
+  prollyMutMapPushSavepoint(&mm, 2);
+  check("sp2 out-of-order insert",
+        prollyMutMapInsert(&mm, 0, 0, 0, v2, 4)==SQLITE_OK);
+  check("sp2 delete key 1",
+        prollyMutMapDelete(&mm, 0, 0, 1)==SQLITE_OK);
+  check("sp2 nInserts exact", mm.nInserts==countLiveInserts(&mm));
+  check("rollback sp2 with aPos==NULL",
+        prollyMutMapRollbackToSavepoint(&mm, 2)==SQLITE_OK);
+  check("post-sp2 nInserts exact",
+        mm.nInserts==33 && mm.nInserts==countLiveInserts(&mm));
+
+  /* Rollback sp1 -> restores original 32 inserts and 64 entries. */
+  check("rollback sp1 with aPos==NULL",
+        prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+  check("post-sp1 count and nInserts exact",
+        mm.nEntries==64 && mm.nInserts==32
+        && mm.nInserts==countLiveInserts(&mm));
+
+  /* Unsorted insert materializes aOrder/aPos lazily on ensureOrder. */
+  check("unsorted insert",
+        prollyMutMapInsert(&mm, 0, 0, -5, v1, 4)==SQLITE_OK);
+  check("ensureOrder materializes aOrder/aPos when unsorted",
+        prollyMutMapEnsureOrder(&mm)==SQLITE_OK
+        && mm.orderIdentity==0 && mm.aOrder!=0 && mm.aPos!=0);
+  check("unsorted nInserts exact", mm.nInserts==33);
+
+  /* Clear resets nInserts and returns to lazy orderDirty state. */
+  prollyMutMapClear(&mm);
+  check("clear resets nInserts and orderDirty",
+        mm.nEntries==0 && mm.nInserts==0 && mm.orderDirty==1
+        && mm.orderIdentity==0 && mm.appendSorted==1);
+
+  /* Reused map after clear uses orderIdentity again without writing aOrder. */
+  for(i=10; i<=20; i++){
+    check("post-clear ascending insert",
+          prollyMutMapInsert(&mm, 0, 0, i, v1, 4)==SQLITE_OK);
+  }
+  check("post-clear ensureOrder uses orderIdentity",
+        prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.orderIdentity==1);
+  check("post-clear iter first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+  for(i=10; i<=20; i++){
+    e = prollyMutMapIterEntry(&it);
+    check("post-clear iter key", prollyMutMapEntryIntKey(e)==i);
+    prollyMutMapIterNext(&it);
+  }
+  prollyMutMapFree(&mm);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -573,6 +739,8 @@ int main(void){
   testHashGrowthThresholds();
   testOverflowBounds();
   testLazyHashTransitionAndClear();
+  testArenaPoolingAndOversize();
+  testNInsertsAndLazyOrder();
   testWritePhases(0);
   testWritePhases(1);
   check("empty keys compare equal", prollyKeyCmp(0, 0, 0, 0)==0);

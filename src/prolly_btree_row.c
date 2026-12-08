@@ -398,9 +398,18 @@ int tableEntryIsTableRoot(Btree *pBtree, struct TableEntry *pTE, int *pRc){
 /* The table whose row record this cursor writes, or NULL for an index. */
 static Table *cursorRowTable(BtCursor *pCur){
   sqlite3 *db;
+  Schema *pBtreeSchema;
   int i;
 
   if( !pCur || !pCur->pBtree || pCur->pgnoRoot<=1 ) return 0;
+  pBtreeSchema = (Schema*)pCur->pBtree->pSchema;
+  if( pCur->cachedTabValid
+   && pBtreeSchema
+   && pCur->pCachedSchema==pBtreeSchema
+   && pCur->cachedSchemaCookie==pBtreeSchema->schema_cookie
+   && pCur->cachedSchemaGen==pBtreeSchema->iGeneration ){
+    return pCur->pCachedTab;
+  }
   db = pCur->pBtree->db;
   if( !db ) return 0;
   for(i=0; i<db->nDb; i++){
@@ -412,6 +421,13 @@ static Table *cursorRowTable(BtCursor *pCur){
     for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
       Table *pTab = (Table*)sqliteHashData(k);
       if( pTab && IsOrdinaryTable(pTab) && pTab->tnum==pCur->pgnoRoot ){
+        if( pSchema==pBtreeSchema && !db->init.busy ){
+          pCur->pCachedTab = pTab;
+          pCur->pCachedSchema = pSchema;
+          pCur->cachedSchemaCookie = pSchema->schema_cookie;
+          pCur->cachedSchemaGen = pSchema->iGeneration;
+          pCur->cachedTabValid = 1;
+        }
         return pTab;
       }
     }
@@ -499,6 +515,17 @@ static int rebuildTrimmedRecord(
   return SQLITE_OK;
 }
 
+/* Fast rejection for records whose final serial type cannot be 0 (NULL).
+** Any valid SQLite varint encoding 0 ends in byte 0x00, so a non-zero last
+** byte of a 1-byte-sized header guarantees no trailing NULL to trim. */
+static SQLITE_INLINE int recordMayEndInNull(const u8 *pIn, int nIn){
+  if( pIn && nIn>=2 && pIn[0]<0x80 && pIn[0]>=2 && pIn[0]<=nIn
+   && pIn[pIn[0]-1]!=0 ){
+    return 0;
+  }
+  return 1;
+}
+
 /* Drop trailing NULLs that an absent field would already read as NULL.
 ** *ppOut is a new buffer when the record shrinks, otherwise left alone.
 ** The caller frees it. A record that does not parse is returned unchanged. */
@@ -516,6 +543,7 @@ static int trimTrailingAbsentNulls(
 
   *pnOut = 0;
   if( !pTab || !pIn || nIn<=0 || !ppOut ) return SQLITE_OK;
+  if( !recordMayEndInNull(pIn, nIn) ) return SQLITE_OK;
   doltliteRecordInfoInit(&ri);
   if( doltliteParseRecordStrict(pIn, nIn, &ri)!=SQLITE_OK ){
     doltliteRecordInfoClear(&ri);
@@ -723,22 +751,31 @@ int btreeCanonicalizeIntKeyInsert(
   int rc = SQLITE_OK;
   int nSchemaField = 0;
   int nCanon = 0;
-  Table *pTab = cursorRowTable(pCur);
+  int bMayEndNull = (nZero>0) || recordMayEndInNull(*ppData, *pnData);
+  int bNeedPreserve = (nZero==0 && !(flags & BTREE_REWRITE)
+      && (sameKey
+          || (bMayEndNull && pCur->pMutMap && pCur->pMutMap->bHasDelete
+              && !prollyHashIsEmpty(&pCur->pCur.root))));
+  Table *pTab;
   ProllyAbsentNullCtx absentCtx = {0, 1};
 
+  if( !bMayEndNull && !bNeedPreserve ) return SQLITE_OK;
+  pTab = cursorRowTable(pCur);
   absentCtx.pTab = pTab;
   if( pTab ){
     nSchemaField = pTab->nNVCol;
-    rc = nZero>0
-       ? trimTrailingAbsentNullsZeroTail(pTab, *ppData, *pnData, ppCanon, &nCanon)
-       : trimTrailingAbsentNulls(pTab, 1, *ppData, *pnData, ppCanon, &nCanon);
+    if( nZero>0 ){
+      rc = trimTrailingAbsentNullsZeroTail(pTab, *ppData, *pnData, ppCanon, &nCanon);
+    }else if( bMayEndNull ){
+      rc = trimTrailingAbsentNulls(pTab, 1, *ppData, *pnData, ppCanon, &nCanon);
+    }
     if( rc!=SQLITE_OK ) return rc;
     if( *ppCanon ){
       *ppData = *ppCanon;
       *pnData = nCanon;
     }
   }
-  if( nZero==0 && !(flags & BTREE_REWRITE) ){
+  if( bNeedPreserve ){
     rc = preserveCanonicalRowBytes(
         pCur, 0, 0, iKey, sameKey, nSchemaField,
         pTab, &absentCtx, ppCanon && *ppCanon, 0, 0,
@@ -803,14 +840,19 @@ int btreeCanonicalizeBlobKeyInsert(
 
   if( *pStorePayload && !(flags & BTREE_REWRITE)
    && cursorCanonicalRowWrite(pCur) ){
-    /* A REPLACE over a clustered key overwrites without deleting; the
-    ** seek that found the conflict leaves seekResult 0. */
-    rc = preserveCanonicalRowBytes(
-        pCur, pSortKey, nSortKey, 0, sameKey, nSchemaField,
-        pTab, &absentCtx, ppCanon && *ppCanon,
-        *pbKeyOnly ? 2 : seekResult==0, pbKeyOnly,
-        ppStoredPayload, pnStoredPayload, ppKeep);
-    if( rc!=SQLITE_OK ) return rc;
+    int baseCheckMode = *pbKeyOnly ? 2 : (seekResult==0);
+    if( sameKey
+     || ((baseCheckMode || (pCur->pMutMap && pCur->pMutMap->bHasDelete))
+         && pCur->pMutMap && !prollyHashIsEmpty(&pCur->pCur.root)) ){
+      /* A REPLACE over a clustered key overwrites without deleting; the
+      ** seek that found the conflict leaves seekResult 0. */
+      rc = preserveCanonicalRowBytes(
+          pCur, pSortKey, nSortKey, 0, sameKey, nSchemaField,
+          pTab, &absentCtx, ppCanon && *ppCanon,
+          baseCheckMode, pbKeyOnly,
+          ppStoredPayload, pnStoredPayload, ppKeep);
+      if( rc!=SQLITE_OK ) return rc;
+    }
   }
 
   if( *pbKeyOnly ){

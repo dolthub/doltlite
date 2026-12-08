@@ -57,13 +57,17 @@ struct ProllyMutMap {
   u8 bHasDelete;
   /* Set once any entry value moved to the heap; cleared by a full clear. */
   u8 bHasValHeap;
+  /* Set when logical order equals physical 0..nEntries-1 (no aOrder needed). */
+  u8 orderIdentity;
   int nEntries;
+  int nInserts;
   int nAlloc;
+  int nOrderAlloc;
   int levelBase;
   ProllyMutMapEntry *aEntries;
   /* aEntries is append order; aOrder is key-sorted; aPos maps physical to aOrder. */
   int *aOrder;
-  /* aOrder has nAlloc-nEntries unused slots at iOrderGap; aPos stores ranks. */
+  /* aOrder has nOrderAlloc-nEntries unused slots at iOrderGap; aPos stores ranks. */
   int iOrderGap;
   int *aPos;
   int *aHash;
@@ -88,13 +92,16 @@ struct ProllyMutMap {
   ** a clear. A value regrown in place moves to the heap, so rewriting one
   ** row repeatedly cannot grow the arena. */
   ProllyMutMapBlock *pArena;
+  ProllyMutMapBlock *pBigArena;
   u64 nScanSkip;
   ProllyStats *pStats;
 };
 
 static SQLITE_INLINE int prollyMutMapOrderPhys(const ProllyMutMap *mm, int idx){
   assert( idx>=0 && idx<mm->nEntries );
-  return mm->aOrder[idx + (idx>=mm->iOrderGap ? mm->nAlloc-mm->nEntries : 0)];
+  if( mm->orderIdentity ) return idx;
+  assert( mm->aOrder!=0 );
+  return mm->aOrder[idx + (idx>=mm->iOrderGap ? mm->nOrderAlloc-mm->nEntries : 0)];
 }
 
 /* One row edit by tree key; a NULL pVal deletes. */
@@ -117,9 +124,10 @@ int prollyMutMapInsertGetEntry(ProllyMutMap *mm,
                                const u8 *pVal, int nVal,
                                ProllyMutMapEntry **ppEntry);
 
-int prollyMutMapInsertAbsent(ProllyMutMap *mm,
-                             const u8 *pKey, int nKey, i64 intKey,
-                             const u8 *pVal, int nVal);
+int prollyMutMapInsertAbsentGetEntry(ProllyMutMap *mm,
+                                     const u8 *pKey, int nKey, i64 intKey,
+                                     const u8 *pVal, int nVal,
+                                     ProllyMutMapEntry **ppEntry);
 
 int prollyMutMapInsertZeroTail(ProllyMutMap *mm, i64 intKey,
                                const u8 *pVal, int nValPrefix,
@@ -135,8 +143,9 @@ int prollyMutMapReplaceEntry(
 int prollyMutMapDelete(ProllyMutMap *mm,
                        const u8 *pKey, int nKey, i64 intKey);
 
-int prollyMutMapDeleteAbsent(ProllyMutMap *mm,
-                             const u8 *pKey, int nKey, i64 intKey);
+int prollyMutMapDeleteAbsentEntry(ProllyMutMap *mm,
+                                  const u8 *pKey, int nKey, i64 intKey,
+                                  ProllyMutMapEntry **ppEntry);
 
 int prollyMutMapDeleteEntry(
   ProllyMutMap *mm,
