@@ -26557,6 +26557,168 @@ static void run_update_pk_noconflict_skip_and_stack_unpacked(void){
   removeDbFiles(zPath);
 }
 
+static void run_merged_scan_cursor_insert_and_cached_hashslot(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  ProllyMutMapIter it;
+  u32 keyHash = 0, hashGen = 0, staleGen = 0;
+  int hashSlot = -1, staleSlot = -1, outIdx = -1, i;
+  const u8 val1[4] = {1, 2, 3, 4};
+  const u8 val2[4] = {5, 6, 7, 8};
+  char zPath[256];
+  sqlite3 *db = 0;
+
+  printf("=== Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test ===\n\n");
+
+  /* 1) Cached miss hash-slot hint + stale hashGen/occupied/oob fallback */
+  check("msci_mm_init", prollyMutMapInitMode(&mm, 1, 0)==SQLITE_OK);
+  for(i=0; i<32; i++){
+    check("msci_mm_seed",
+          prollyMutMapInsert(&mm, 0, 0, (i64)(i*4), val1, 4)==SQLITE_OK);
+  }
+  /* Probe absent key 101 -> triggers hash build and returns valid hint */
+  check("msci_hint_find_miss",
+        prollyMutMapFindHintRc(&mm, 0, 0, 101, &e, &keyHash, &hashSlot, &hashGen)==SQLITE_OK
+        && e==0 && hashSlot>=0 && mm.nHashAlloc>0 && hashGen==mm.hashGen);
+  check("msci_hint_del_absent",
+        prollyMutMapDeleteAbsentEntryHint(&mm, 0, 0, 101, keyHash, hashSlot, hashGen, &e)==SQLITE_OK
+        && e!=0 && e->op==PROLLY_EDIT_DELETE);
+  check("msci_hint_del_verify",
+        prollyMutMapFindRc(&mm, 0, 0, 101, &e)==SQLITE_OK && e!=0 && e->op==PROLLY_EDIT_DELETE);
+
+  /* Probe absent key 103, then force rehash so hashGen goes stale */
+  check("msci_hint_find_103",
+        prollyMutMapFindHintRc(&mm, 0, 0, 103, &e, &keyHash, &staleSlot, &staleGen)==SQLITE_OK
+        && e==0 && staleSlot>=0);
+  for(i=0; i<64; i++){
+    check("msci_mm_grow",
+          prollyMutMapInsert(&mm, 0, 0, (i64)(1000 + i), val1, 4)==SQLITE_OK);
+  }
+  check("msci_hashgen_bumped", mm.hashGen != staleGen);
+  check("msci_hint_stale_gen_insert",
+        prollyMutMapInsertAbsentGetEntryHint(&mm, 0, 0, 103, val2, 4,
+                                             keyHash, staleSlot, staleGen, &e)==SQLITE_OK
+        && e!=0 && e->op==PROLLY_EDIT_INSERT);
+  check("msci_hint_stale_gen_verify",
+        prollyMutMapFindRc(&mm, 0, 0, 103, &e)==SQLITE_OK && e!=0 && e->nVal==4 && e->pVal[0]==5);
+
+  /* Stale out-of-range slot and stale hint after prollyMutMapClear */
+  check("msci_hint_oob_slot",
+        prollyMutMapInsertAbsentGetEntryHint(&mm, 0, 0, 105, val2, 4,
+                                             keyHash, mm.nHashAlloc + 5, mm.hashGen, &e)==SQLITE_OK
+        && e!=0);
+  staleGen = mm.hashGen;
+  prollyMutMapClear(&mm);
+  check("msci_clear_bumps_hashgen", mm.hashGen != staleGen);
+  check("msci_hint_after_clear",
+        prollyMutMapDeleteAbsentEntryHint(&mm, 0, 0, 107, keyHash, 0, staleGen, &e)==SQLITE_OK
+        && e!=0 && e->op==PROLLY_EDIT_DELETE);
+  prollyMutMapFree(&mm);
+
+  /* 2) prollyMutMapInsertAtOrderIdx fast path + mismatched-hint fallback */
+  check("msci_ord_init", prollyMutMapInitMode(&mm, 1, 0)==SQLITE_OK);
+  for(i=0; i<20; i++){
+    check("msci_ord_seed_del",
+          prollyMutMapDelete(&mm, 0, 0, (i64)(i*2))==SQLITE_OK);
+  }
+  check("msci_ord_ensure", prollyMutMapEnsureOrder(&mm)==SQLITE_OK && !mm.orderDirty);
+  for(i=0; i<20; i++){
+    int wantIdx = i * 2 + 1;
+    outIdx = -1;
+    check("msci_ord_insert_at_idx",
+          prollyMutMapInsertAtOrderIdx(&mm, wantIdx, 0, 0, (i64)(i*2 + 1),
+                                       val1, 4, &e, &outIdx)==SQLITE_OK
+          && e!=0 && outIdx==wantIdx);
+  }
+  /* Mismatched hint (wrong position & duplicate key) must fall back safely */
+  outIdx = 99;
+  check("msci_ord_bad_hint_fallback",
+        prollyMutMapInsertAtOrderIdx(&mm, 0, 0, 0, 999, val2, 4, &e, &outIdx)==SQLITE_OK
+        && e!=0 && outIdx==-1);
+  outIdx = 99;
+  check("msci_ord_dup_hint_fallback",
+        prollyMutMapInsertAtOrderIdx(&mm, 1, 0, 0, 1, val2, 4, &e, &outIdx)==SQLITE_OK
+        && e!=0 && e->pVal[0]==5 && outIdx==-1);
+  /* Verify full sorted order 0..39 plus 999 */
+  check("msci_ord_iter_first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+  {
+    i64 prev = -1;
+    int cnt = 0;
+    while( prollyMutMapIterValid(&it) ){
+      ProllyMutMapEntry *ce = prollyMutMapIterEntry(&it);
+      i64 k = prollyMutMapEntryIntKey(ce);
+      check("msci_ord_strict_asc", k > prev);
+      prev = k;
+      cnt++;
+      prollyMutMapIterNext(&it);
+    }
+    check("msci_ord_count", cnt==41 && prev==999);
+  }
+  prollyMutMapFree(&mm);
+
+  /* 3) End-to-end SQL: #4841 merged-scan update after delete, reverse scan,
+  ** savepoint rollback, 45B+ composite index keys, aMem fast-path edge cases
+  ** (BLOBs with embedded 0x00, UNIQUE NOT NULL idx, REAL/NULL/zeroblob/>128B). */
+  snprintf(zPath, sizeof(zPath), "%s/msci_test.db", DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+  check("msci_sql_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("msci_sql_4841_setup", execSql(db,
+    "CREATE TABLE t4841(id TEXT PRIMARY KEY, seq INT NOT NULL, v INT NOT NULL);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) "
+    "INSERT INTO t4841 SELECT printf('%016x',i), i, i*10 FROM c;")==SQLITE_OK);
+  check("msci_sql_4841_txn", execSql(db,
+    "BEGIN;"
+    "DELETE FROM t4841 WHERE seq%2=0;"
+    "SAVEPOINT sp1;"
+    "UPDATE t4841 SET v=v+1 WHERE seq%4=1;"
+    "UPDATE t4841 SET v=v+2 WHERE seq%4=3;"
+    "ROLLBACK TO sp1;"
+    "UPDATE t4841 SET v=v+5;"
+    "COMMIT;")==SQLITE_OK);
+  check("msci_sql_4841_cnt", queryInt64(db, "SELECT count(*) FROM t4841")==100);
+  check("msci_sql_4841_sum",
+        queryInt64(db, "SELECT sum(v) FROM t4841")==100500);
+
+  /* Composite PK + wide secondary index (45B+ sortkey) + UNIQUE NOT NULL index */
+  check("msci_sql_comp_setup", execSql(db,
+    "CREATE TABLE tc(id TEXT NOT NULL, seq INT NOT NULL, grp INT NOT NULL, "
+    "v INT NOT NULL, u TEXT NOT NULL, PRIMARY KEY(id, seq)) WITHOUT ROWID;"
+    "CREATE INDEX tc_gv ON tc(grp, v);"
+    "CREATE UNIQUE INDEX tc_u ON tc(u);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<80) "
+    "INSERT INTO tc SELECT printf('%016x',i), i, i%8, i*7, printf('u%04d',i) FROM c;"
+    "UPDATE tc SET id=printf('%016x', seq+1000) WHERE grp<4;")==SQLITE_OK);
+  check("msci_sql_comp_cnt", queryInt64(db, "SELECT count(*) FROM tc")==80);
+  check("msci_sql_comp_u",
+        queryInt64(db, "SELECT count(*) FROM tc WHERE u='u0001' AND id='00000000000003e9'")==1);
+
+  /* aMem sortkey edge cases: embedded 0x00 blobs, all-zero blobs, REAL, NULL, >128B */
+  check("msci_sql_edge_setup", execSql(db,
+    "CREATE TABLE tb(k BLOB PRIMARY KEY, v INT);"
+    "CREATE INDEX tb_v ON tb(v);"
+    "INSERT INTO tb VALUES"
+    " (X'00000000000000000000000000000001', 1),"
+    " (X'00000000000000000000000000000000', 2),"
+    " (X'01000200030004000500060007000800', 3),"
+    " (zeroblob(16), 4) ON CONFLICT(k) DO UPDATE SET v=excluded.v;"
+    "INSERT INTO tb VALUES (zeroblob(150), 5), (X'ff00ff', 6);"
+    "CREATE TABLE tr(k REAL PRIMARY KEY, a REAL, b TEXT, c INT) WITHOUT ROWID;"
+    "CREATE INDEX tr_a ON tr(a DESC);"
+    "CREATE INDEX tr_b ON tr(b COLLATE NOCASE);"
+    "INSERT INTO tr VALUES(1.0, 1.0, 'Abc', NULL), (2.5, 2.5, 'abc', 10), (3, NULL, NULL, NULL);"
+    "UPDATE tr SET c=99 WHERE b='ABC' COLLATE NOCASE;")==SQLITE_OK);
+  check("msci_sql_tb_cnt", queryInt64(db, "SELECT count(*) FROM tb")==5);
+  check("msci_sql_tb_zero", queryInt64(db, "SELECT v FROM tb WHERE k=zeroblob(16)")==4);
+  check("msci_sql_tb_long", queryInt64(db, "SELECT v FROM tb WHERE k=zeroblob(150)")==5);
+  check("msci_sql_tr_type",
+        strcmp(queryScalarText(db, "SELECT typeof(k) FROM tr WHERE k=1.0"), "real")==0);
+  check("msci_sql_integrity",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -26889,7 +27051,8 @@ static const RegressionCase aCases[] = {
   { "remote_sql_guards_readonly_detached_write_stmt", "Remote SQL Guards Readonly Detached Write-Stmt Test", run_remote_sql_guards_readonly_detached_write_stmt },
   { "storage_io_lock_fstat", "Storage IO Large Write, Fast Lock, and Fstat Snapshot Test", run_storage_io_lock_fstat },
   { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask },
-  { "update_pk_noconflict_skip_and_stack_unpacked", "Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test", run_update_pk_noconflict_skip_and_stack_unpacked }
+  { "update_pk_noconflict_skip_and_stack_unpacked", "Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test", run_update_pk_noconflict_skip_and_stack_unpacked },
+  { "merged_scan_cursor_insert_and_cached_hashslot", "Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test", run_merged_scan_cursor_insert_and_cached_hashslot }
 };
 
 static int run_case_by_name(const char *zName){

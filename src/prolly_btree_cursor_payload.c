@@ -921,6 +921,11 @@ static int recordEndsInNull(const u8 *p, int n){
   u64 nHdr, st = 1;
   int i, off;
   if( n<=0 ) return 0;
+  if( p[0] < 0x80 ){
+    int h = p[0];
+    if( h<=1 || h>n || p[h-1]!=0 ) return 0;
+    if( h==2 || (p[h-2]<0x80 && h<11) ) return 1;
+  }
   off = sqlite3GetVarint(p, &nHdr);
   if( nHdr>(u64)n ) return 0;
   for(i=off; i<(int)nHdr; ){
@@ -1011,6 +1016,13 @@ static SQLITE_INLINE int cachedSortKeyCompare(
     if( off < n ){
       u64 a = prollyLoadBE64(pKey + n - 8);
       u64 b = prollyLoadBE64(pProbe + n - 8);
+      if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
+    }
+  }else if( n>=4 ){
+    u32 a = prollyLoadBE32(pKey), b = prollyLoadBE32(pProbe);
+    if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
+    if( n>4 ){
+      a = prollyLoadBE32(pKey + n - 4); b = prollyLoadBE32(pProbe + n - 4);
       if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
     }
   }else{

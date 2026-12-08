@@ -85,6 +85,7 @@ struct ProllyMutMap {
   /* Cursors detect map replacement/rollback without comparing recycled pointers. */
   u32 generation;
   u32 orderGeneration;
+  u32 hashGen;
   /* Every entry with bInTree set deletes a key present in the tree whose
   ** root is inTreeRoot. */
   u8 bInTreeRoot;
@@ -132,10 +133,24 @@ int prollyMutMapInsertGetEntry(ProllyMutMap *mm,
                                const u8 *pVal, int nVal,
                                ProllyMutMapEntry **ppEntry);
 
-int prollyMutMapInsertAbsentGetEntry(ProllyMutMap *mm,
-                                     const u8 *pKey, int nKey, i64 intKey,
-                                     const u8 *pVal, int nVal,
-                                     ProllyMutMapEntry **ppEntry);
+int prollyMutMapInsertAbsentGetEntryHint(ProllyMutMap *mm,
+                                         const u8 *pKey, int nKey, i64 intKey,
+                                         const u8 *pVal, int nVal,
+                                         u32 keyHash, int hashSlot, u32 hashGen,
+                                         ProllyMutMapEntry **ppEntry);
+
+static SQLITE_INLINE int prollyMutMapInsertAbsentGetEntry(
+  ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey,
+  const u8 *pVal, int nVal, ProllyMutMapEntry **ppEntry
+){
+  return prollyMutMapInsertAbsentGetEntryHint(mm, pKey, nKey, intKey,
+                                              pVal, nVal, 0, -1, 0, ppEntry);
+}
+
+int prollyMutMapInsertAtOrderIdx(ProllyMutMap *mm, int hintIdx,
+                                 const u8 *pKey, int nKey, i64 intKey,
+                                 const u8 *pVal, int nVal,
+                                 ProllyMutMapEntry **ppEntry, int *pOutIdx);
 
 int prollyMutMapInsertZeroTail(ProllyMutMap *mm, i64 intKey,
                                const u8 *pVal, int nValPrefix,
@@ -151,9 +166,18 @@ int prollyMutMapReplaceEntry(
 int prollyMutMapDelete(ProllyMutMap *mm,
                        const u8 *pKey, int nKey, i64 intKey);
 
-int prollyMutMapDeleteAbsentEntry(ProllyMutMap *mm,
-                                  const u8 *pKey, int nKey, i64 intKey,
-                                  ProllyMutMapEntry **ppEntry);
+int prollyMutMapDeleteAbsentEntryHint(ProllyMutMap *mm,
+                                      const u8 *pKey, int nKey, i64 intKey,
+                                      u32 keyHash, int hashSlot, u32 hashGen,
+                                      ProllyMutMapEntry **ppEntry);
+
+static SQLITE_INLINE int prollyMutMapDeleteAbsentEntry(
+  ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey,
+  ProllyMutMapEntry **ppEntry
+){
+  return prollyMutMapDeleteAbsentEntryHint(mm, pKey, nKey, intKey,
+                                           0, -1, 0, ppEntry);
+}
 
 int prollyMutMapDeleteEntry(
   ProllyMutMap *mm,
@@ -178,6 +202,13 @@ int prollyMutMapFindRc(
   ProllyMutMap *mm,
   const u8 *pKey, int nKey, i64 intKey,
   ProllyMutMapEntry **ppEntry
+);
+
+int prollyMutMapFindHintRc(
+  ProllyMutMap *mm,
+  const u8 *pKey, int nKey, i64 intKey,
+  ProllyMutMapEntry **ppEntry,
+  u32 *pKeyHash, int *pHashSlot, u32 *pHashGen
 );
 
 int prollyMutMapFindScanRc(

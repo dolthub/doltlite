@@ -147,9 +147,12 @@ int prollyBtCursorTableMoveto(
       pCur->mmExactMiss = 1;
       pCur->mmMissGeneration = pCur->pMutMap->generation;
       pCur->mmMissIntKey = intKey;
+      pCur->mmMissHashSlot = -1;
       goto table_moveto_deferred_miss;
     }
-    rc = prollyMutMapFindRc(pCur->pMutMap, 0, 0, intKey, &pEntry);
+    rc = prollyMutMapFindHintRc(pCur->pMutMap, 0, 0, intKey, &pEntry,
+                                &pCur->mmMissKeyHash, &pCur->mmMissHashSlot,
+                                &pCur->mmMissHashGen);
     if( rc!=SQLITE_OK ) return rc;
     if( !pEntry ){
       pCur->mmExactMiss = 1;
@@ -585,12 +588,15 @@ static int indexMovetoBuildSeekKey(
 static int indexMovetoExactOneMap(
   BtCursor *pCur, ProllyMutMap *pMap,
   const u8 *pSortKey, int nSortKey, int defaultRc,
-  u8 *pEqSeen, int *pRes, int *pDone, int *pDeleted, int *pMiss
+  u8 *pEqSeen, int *pRes, int *pDone, int *pDeleted, int *pMiss,
+  u32 *pHash, int *pSlot, u32 *pGen
 ){
   ProllyMutMapEntry *pEntry = 0;
   int rc;
   if( !pMap || prollyMutMapIsEmpty(pMap) ) return SQLITE_OK;
-  rc = prollyMutMapFindRc(pMap, pSortKey, nSortKey, 0, &pEntry);
+  rc = pSlot
+     ? prollyMutMapFindHintRc(pMap, pSortKey, nSortKey, 0, &pEntry, pHash, pSlot, pGen)
+     : prollyMutMapFindRc(pMap, pSortKey, nSortKey, 0, &pEntry);
   if( rc!=SQLITE_OK ) return rc;
   if( pMiss ) *pMiss = (pEntry==0);
   *pDeleted = (pEntry && pEntry->op==PROLLY_EDIT_DELETE);
@@ -611,29 +617,30 @@ static int indexMovetoExactMutMap(
   int *pRes, int *pDone, int *pDeleted
 ){
   ProllyMutMap *pPending;
-  int cursorMapMiss = 0;
-  int rc;
+  int cursorMapMiss = 0, missSlot = -1, rc;
+  u32 missHash = 0, missGen = 0;
 
   *pDone = 0;
   *pDeleted = 0;
-  if( !cursorIsExactFullKey(pCur, nIdxField, exactMutMapKey) ){
-    return SQLITE_OK;
-  }
+  if( !cursorIsExactFullKey(pCur, nIdxField, exactMutMapKey) ) return SQLITE_OK;
   pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
   rc = indexMovetoExactOneMap(pCur, pCur->pMutMap, pSortKey, nSortKey,
                               defaultRc, pEqSeen, pRes, pDone, pDeleted,
-                              &cursorMapMiss);
+                              &cursorMapMiss, &missHash, &missSlot, &missGen);
   if( rc!=SQLITE_OK || *pDone ) return rc;
   if( pPending && pPending!=pCur->pMutMap ){
     rc = indexMovetoExactOneMap(pCur, pPending, pSortKey, nSortKey,
-                                defaultRc, pEqSeen, pRes, pDone, pDeleted, 0);
+                                defaultRc, pEqSeen, pRes, pDone, pDeleted,
+                                0, 0, 0, 0);
     if( rc!=SQLITE_OK || *pDone ) return rc;
   }
-  if( cursorMapMiss
-   && (!pPending || pPending==pCur->pMutMap)
+  if( cursorMapMiss && (!pPending || pPending==pCur->pMutMap)
    && nSortKey<=(int)sizeof(pCur->aSeekSortKey) ){
     pCur->mmExactMiss = 1;
     pCur->mmMissGeneration = pCur->pMutMap->generation;
+    pCur->mmMissKeyHash = missHash;
+    pCur->mmMissHashSlot = missSlot;
+    pCur->mmMissHashGen = missGen;
     pCur->nMmMissKey = nSortKey;
     if( pSortKey!=pCur->aSeekSortKey ){
       memcpy(pCur->aSeekSortKey, pSortKey, nSortKey);
@@ -1213,8 +1220,8 @@ static int indexMovetoTryExactTree(
 ){
   int rc;
   *pDone = 0;
-  if( exactOnly && bCheckAboveRoot
-   && keyAboveLoadedRoot(pCur, pSortKey, nSortKey) ){
+  if( exactOnly && (isDeleted
+      || (bCheckAboveRoot && keyAboveLoadedRoot(pCur, pSortKey, nSortKey))) ){
     pCur->eState = CURSOR_INVALID;
     *pRes = -1;
     *pDone = 1;
@@ -1425,9 +1432,12 @@ static int prollyIndexMoveto(
         pCur, pIdxKey, &nSeekKeyField, &nSortKey, &pSortKey, &exactMutMapKey);
     if( rc!=SQLITE_OK ) return rc;
 
-    rc = indexMovetoCustomCollation(
-        pCur, pTE, pIdxKey, nSeekKeyField, exactMutMapKey, pRes, &done);
-    if( rc!=SQLITE_OK || done ) return rc;
+    if( pCur->pKeyInfo && (cursorKeyInfoFlags(pCur)
+        & (CUR_KI_HAS_UNSUPPORTED_COLL|CUR_KI_HAS_NOCASE|CUR_KI_ASC_BEFORE_DESC))!=0 ){
+      rc = indexMovetoCustomCollation(
+          pCur, pTE, pIdxKey, nSeekKeyField, exactMutMapKey, pRes, &done);
+      if( rc!=SQLITE_OK || done ) return rc;
+    }
 
     if( nSeekKeyField>0 && nSeekKeyField==(int)pIdxKey->nField
      && pIdxKey->default_rc<0 ){
@@ -1438,7 +1448,9 @@ static int prollyIndexMoveto(
     exactOnly = exactOnly && pIdxKey->default_rc==0
         && cursorIsExactFullKey(pCur, (int)pIdxKey->nField, exactMutMapKey);
 
-    if( !pCur->pMutMap && (!pTE || !pTE->pPending) ){
+    if( (!pCur->pMutMap || prollyMutMapIsEmpty(pCur->pMutMap))
+     && (!pTE || !pTE->pPending
+         || prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending)) ){
       if( !exactOnly
        && nSeekKeyField>0 && nSeekKeyField==(int)pIdxKey->nField
        && pIdxKey->default_rc>=0 ){
@@ -1598,7 +1610,9 @@ int prollyIndexMovetoExactSortKey(
     pSeekKey = pCur->pSeekSortKey;
   }
 
-  if( pCur->pMutMap || (pTE && pTE->pPending) ){
+  if( (pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
+   || (pTE && pTE->pPending
+       && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending)) ){
     rc = indexMovetoExactMutMap(pCur, pTE, nAll, 0, &eqSeen, pSeekKey, nKey,
                                 1, pRes, &done, &isDeleted);
     if( rc!=SQLITE_OK || done ) return rc;
