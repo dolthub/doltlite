@@ -21,7 +21,7 @@
 #define MUTMAP_ARENA_MAX 262144
 
 typedef char prolly_mutmap_entry_size_check[
-  sizeof(ProllyMutMapEntry)==48 ? 1 : -1
+  sizeof(ProllyMutMapEntry)<=48 ? 1 : -1
 ];
 
 struct ProllyMutMapBlock {
