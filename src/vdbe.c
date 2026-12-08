@@ -7712,6 +7712,9 @@ case OP_IdxInsert: {        /* in2 */
   x.nKey = pIn2->n;
   x.pKey = pIn2->z;
 #ifdef DOLTLITE_PROLLY
+  x.pData = 0;
+  x.nData = 0;
+  x.nZero = 0;
   if( pOp->p4type==P4_TABLE ){
     if( pOp->p3>0 && pC->pKeyInfo!=0 ){
       x.aMem = aMem + pOp->p3;

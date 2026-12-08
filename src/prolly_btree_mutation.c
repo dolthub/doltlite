@@ -876,6 +876,9 @@ static int btCursorInsertImpl(
   if( rc!=SQLITE_OK ) return rc;
 
   if( pCur->curIntKey ){
+    if( pPayload->pKey!=0 || pCur->pKeyInfo!=0 ){
+      return SQLITE_CORRUPT_PGNO(pCur->pgnoRoot);
+    }
     rc = btCursorInsertIntKey(pCur, pPayload, flags, ppKeep, ppCanon,
                               &pInsertedPayload, &nInsertedPayload,
                               &pInsertedEntry);
@@ -892,6 +895,9 @@ static int btCursorInsertImpl(
       }
     }
   } else {
+    if( pPayload->pKey==0 && pCur->pKeyInfo==0 ){
+      return SQLITE_CORRUPT_PGNO(pCur->pgnoRoot);
+    }
     rc = btCursorInsertBlobKey(pCur, pPayload, flags, seekResult,
                                aLocalSortKey, (int)sizeof(aLocalSortKey),
                                ppKeep, ppCanon, &pSortKey, &nSortKey,
