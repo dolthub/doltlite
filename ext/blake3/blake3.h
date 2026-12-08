@@ -80,6 +80,20 @@ BLAKE3_API void blake3_hash_oneshot(const void *input, size_t input_len,
 BLAKE3_API void blake3_hash_oneshot_many(const void *const *inputs,
                                          const size_t *input_lens, size_t n,
                                          uint8_t *out);
+/* DOLTLITE addition; see blake3.c. Computes the 32-byte root hash into
+** out_hash and, when input_len > BLAKE3_CHUNK_LEN and the 1 KiB chunk count
+** fits in max_cvs, writes each chunk's 32-byte chaining value into out_cvs
+** and returns the number of CVs written (otherwise returns 0). */
+BLAKE3_API size_t blake3_hash_with_cvs(const uint8_t *input, size_t input_len,
+                                       uint8_t out_hash[BLAKE3_OUT_LEN],
+                                       uint8_t *out_cvs, size_t max_cvs);
+/* DOLTLITE addition; see blake3.c. Re-hashes only the 1 KiB chunks whose bit
+** is set in dirty_mask, updates cvs[] in place, and folds all chunk CVs into
+** the 32-byte root hash out_hash. */
+BLAKE3_API void blake3_rehash_dirty_chunks(const uint8_t *input,
+                                           size_t input_len, uint8_t *cvs,
+                                           uint64_t dirty_mask,
+                                           uint8_t out_hash[BLAKE3_OUT_LEN]);
 
 #ifdef __cplusplus
 }

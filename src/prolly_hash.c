@@ -11,16 +11,54 @@ void prollyHashCompute(const void *pData, int nData, ProllyHash *pOut){
 
 void prollyHashComputeMany(const u8 *const *apData, const int *anData, int n,
                            ProllyHash *aOut){
-  size_t aLen[16];
-  u8 aBuf[16*32];
+  size_t aLen[64];
+  u8 aBuf[64*32];
   int i, j;
-  for(i=0; i<n; i+=16){
-    int k = n-i < 16 ? n-i : 16;
+  for(i=0; i<n; i+=64){
+    int k = n-i < 64 ? n-i : 64;
     for(j=0; j<k; j++) aLen[j] = (size_t)anData[i+j];
     blake3_hash_oneshot_many((const void *const*)&apData[i], aLen, (size_t)k,
                              aBuf);
     for(j=0; j<k; j++) memcpy(aOut[i+j].data, &aBuf[j*32], PROLLY_HASH_SIZE);
   }
+}
+
+int prollyHashComputeWithCVs(const void *pData, int nData, ProllyHash *pOut,
+                             u8 *aCVs, int maxCVs){
+  u8 fullHash[32];
+  size_t nCVs;
+  nCVs = blake3_hash_with_cvs((const uint8_t *)pData, (size_t)nData,
+                              fullHash, aCVs, maxCVs>0 ? (size_t)maxCVs : 0);
+  memcpy(pOut->data, fullHash, PROLLY_HASH_SIZE);
+  return (int)nCVs;
+}
+
+void prollyHashRehashDirty(const void *pData, int nData, u8 *aCVs,
+                           u64 dirtyMask, ProllyHash *pOut){
+  u8 fullHash[32];
+  blake3_rehash_dirty_chunks((const uint8_t *)pData, (size_t)nData,
+                             aCVs, dirtyMask, fullHash);
+  memcpy(pOut->data, fullHash, PROLLY_HASH_SIZE);
+}
+
+int prollyHashComputePatched(const void *pData, int nData,
+                             const u8 *aOldCVs, int nOldCVs, u64 dirtyMask,
+                             ProllyHash *pOut, u8 *aCVs, int maxCVs){
+  int nChunks = (nData + 1023) >> 10;
+  if( aOldCVs && dirtyMask && nOldCVs==nChunks
+   && nChunks>=2 && nChunks<=maxCVs ){
+    memcpy(aCVs, aOldCVs, (size_t)nChunks * 32);
+    prollyHashRehashDirty(pData, nData, aCVs, dirtyMask, pOut);
+#ifdef SQLITE_DEBUG
+    {
+      ProllyHash dbgHash;
+      prollyHashCompute(pData, nData, &dbgHash);
+      assert( prollyHashCompare(pOut, &dbgHash)==0 );
+    }
+#endif
+    return nChunks;
+  }
+  return prollyHashComputeWithCVs(pData, nData, pOut, aCVs, maxCVs);
 }
 
 /* Hash pData[0..nData) plus nZeroTail zeros without materializing them. */
@@ -43,73 +81,61 @@ int prollyHashCompare(const ProllyHash *a, const ProllyHash *b){
   return memcmp(a->data, b->data, PROLLY_HASH_SIZE);
 }
 
-int prollyHashIsEmpty(const ProllyHash *h){
-  int i;
-  for(i = 0; i < PROLLY_HASH_SIZE; i++){
-    if( h->data[i] != 0 ) return 0;
-  }
-  return 1;
-}
-
 #include <math.h>
 
 #define PROLLY_WEIBULL_L  4096.0
 #define PROLLY_MAX_U32    4294967295.0
 
+#if PROLLY_WEIBULL_MAX != PROLLY_CHUNK_MAX
+# error "PROLLY_WEIBULL_MAX must match PROLLY_CHUNK_MAX"
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
-static SQLITE_NOINLINE void prollyWeibullInit(
-  double *aWeibull,
-  int *pInitState
-){
+double prollyWeibullTable[PROLLY_WEIBULL_MAX + 1];
+int prollyWeibullInitState = 0;
+
+SQLITE_NOINLINE void prollyWeibullEnsureInit(void){
   int expected = 0;
-  if( __atomic_compare_exchange_n(pInitState, &expected, 1, 0,
+  if( __atomic_compare_exchange_n(&prollyWeibullInitState, &expected, 1, 0,
                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ){
     u32 i;
-    for(i=0; i<=PROLLY_CHUNK_MAX; i++){
+    for(i=0; i<=PROLLY_WEIBULL_MAX; i++){
       double pow = (double)i / PROLLY_WEIBULL_L;
-      aWeibull[i] = -expm1(-(pow * pow * pow * pow));
+      prollyWeibullTable[i] = -expm1(-(pow * pow * pow * pow));
     }
-    __atomic_store_n(pInitState, 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&prollyWeibullInitState, 2, __ATOMIC_RELEASE);
   }else{
-    while( __atomic_load_n(pInitState, __ATOMIC_ACQUIRE)!=2 ){
+    while( __atomic_load_n(&prollyWeibullInitState, __ATOMIC_ACQUIRE)!=2 ){
       /* Another thread is initializing the table. */
     }
   }
 }
-#endif
 
-int prollyWeibullCheck(i64 size, i64 thisSize, u32 hash){
-#if defined(__GNUC__) || defined(__clang__)
-  static double aWeibull[PROLLY_CHUNK_MAX + 1];
-  static int initState = 0;
-#else
-  double pow;
+SQLITE_NOINLINE int prollyWeibullCheckExact(double diff, double d, u32 hash){
+  double p = (double)hash / PROLLY_MAX_U32;
+  double target = diff / d;
+  return p < target;
+}
+
+#if !defined(__wasm__)
+static void __attribute__((constructor)) prollyWeibullCtor(void){
+  prollyWeibullEnsureInit();
+}
 #endif
+#else
+int prollyWeibullCheckSlow(i64 size, i64 thisSize, u32 hash){
+  double pow;
   double start;
   double end;
-  double p;
   double d;
+  double p;
   double target;
 
-  if( size > PROLLY_CHUNK_MAX ) return 1;
-  if( size <= 0 || thisSize <= 0 ) return 0;
-  if( thisSize > size ) thisSize = size;
-#if defined(__GNUC__) || defined(__clang__)
-  if( __builtin_expect(__atomic_load_n(&initState, __ATOMIC_ACQUIRE)!=2, 0) ){
-    prollyWeibullInit(aWeibull, &initState);
-  }
-
-  assert( size <= PROLLY_CHUNK_MAX );
-  assert( thisSize <= size );
-  start = aWeibull[size - thisSize];
-  end = aWeibull[size];
-#else
   pow = (double)(size - thisSize) / PROLLY_WEIBULL_L;
   start = -expm1(-(pow * pow * pow * pow));
 
   pow = (double)size / PROLLY_WEIBULL_L;
   end = -expm1(-(pow * pow * pow * pow));
-#endif
 
   d = 1.0 - start;
   if( d <= 0.0 ) return 1;
@@ -118,5 +144,6 @@ int prollyWeibullCheck(i64 size, i64 thisSize, u32 hash){
   target = (end - start) / d;
   return p < target;
 }
+#endif
 
 #endif
