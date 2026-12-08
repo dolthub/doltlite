@@ -234,5 +234,114 @@ e3|0|new table
 0
 e3|0|new table" "$DB6"
 
-rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6"
+# Clean catalog hash cache invalidation across DML, rollback, savepoint,
+# PRAGMA meta, DDL/index changes, checkout (same & different catalog),
+# reset --hard, and add -A (with and without dolt_ignore).
+DB7="$DLTEST_TMPDIR/test_status_cat_cache_inv.db"
+rm -f "$DB7" "${DB7}-wal"
+echo "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT);
+CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO a VALUES (1, 'one');
+INSERT INTO b VALUES (1, 'x');
+SELECT dolt_commit('-Am', 'base');
+SELECT dolt_branch('same_cat_branch');
+SELECT dolt_branch('diff_cat_branch');
+SELECT dolt_checkout('diff_cat_branch');
+INSERT INTO b VALUES (2, 'y');
+SELECT dolt_commit('-Am', 'diff_b');
+SELECT dolt_checkout('main');" | $DOLTLITE "$DB7" >/dev/null
+
+run_test "cat_cache_fresh_open_clean" \
+  "SELECT count(*) FROM dolt_status;
+   SELECT count(*) FROM dolt_diff_stat('HEAD','WORKING');
+   SELECT count(*) FROM dolt_diff_summary('HEAD','WORKING');" \
+  "0
+0
+0" "$DB7"
+
+run_test "cat_cache_dml_rollback_savepoint" \
+  "SELECT count(*) FROM dolt_status;
+   INSERT INTO a VALUES (2, 'two');
+   SELECT table_name, status FROM dolt_status;
+   BEGIN;
+   INSERT INTO b VALUES (9, 'tmp');
+   ROLLBACK;
+   SELECT table_name, status FROM dolt_status;
+   SAVEPOINT sp1;
+   INSERT INTO b VALUES (10, 'sp');
+   SELECT count(*) FROM dolt_status;
+   ROLLBACK TO sp1;
+   RELEASE sp1;
+   SELECT table_name, status FROM dolt_status;
+   SELECT dolt_reset('--hard');
+   SELECT count(*) FROM dolt_status;" \
+  "0
+a|modified
+a|modified
+2
+a|modified
+0
+0" "$DB7"
+
+run_test "cat_cache_pragma_user_version_invalidates" \
+  "SELECT count(*) FROM dolt_status;
+   PRAGMA user_version = 42;
+   SELECT length(dolt_commit('-Am', 'uv42'));
+   PRAGMA user_version;
+   PRAGMA application_id = 77;
+   SELECT length(dolt_commit('-Am', 'appid77'));
+   PRAGMA application_id;
+   SELECT dolt_reset('--hard', 'HEAD~2');
+   PRAGMA user_version;
+   PRAGMA application_id;" \
+  "0
+40
+42
+40
+77
+0
+0
+0" "$DB7"
+
+run_test "cat_cache_same_and_diff_branch_checkout" \
+  "SELECT dolt_checkout('same_cat_branch');
+   SELECT count(*) FROM dolt_status;
+   SELECT count(*) FROM b;
+   SELECT dolt_checkout('diff_cat_branch');
+   SELECT count(*) FROM dolt_status;
+   SELECT count(*) FROM b;
+   SELECT dolt_checkout('main');
+   SELECT count(*) FROM dolt_status;
+   SELECT count(*) FROM b;" \
+  "0
+0
+1
+0
+0
+2
+0
+0
+1" "$DB7"
+
+run_test "cat_cache_add_all_and_ignore_disjoin" \
+  "INSERT INTO a VALUES (3, 'three');
+   SELECT dolt_add('-A');
+   SELECT table_name, staged, status FROM dolt_status;
+   SELECT dolt_reset('--hard');
+   INSERT INTO dolt_ignore VALUES ('ign_*', 1);
+   SELECT length(dolt_commit('-Am', 'add_ignore'));
+   CREATE TABLE ign_tmp(id INTEGER PRIMARY KEY);
+   INSERT INTO a VALUES (4, 'four');
+   SELECT dolt_add('-A');
+   SELECT table_name, staged, status FROM dolt_status;
+   SELECT dolt_reset('--hard', 'HEAD~1');" \
+  "0
+a|1|modified
+0
+40
+0
+a|1|modified
+0" "$DB7"
+
+rm -f "$DB1" "$DB2" "$DB3" "$DB4" "$DB5" "$DB6" "$DB7" "${DB7}-wal"
 dltest_finish

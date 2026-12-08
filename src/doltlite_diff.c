@@ -18,6 +18,7 @@
 #include "doltlite_ignore.h"
 #include "prolly_record.h"
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -450,6 +451,81 @@ static const SchemaEntry *diffFindVtabExact(
   return 0;
 }
 
+typedef struct DiffIndexRows DiffIndexRows;
+struct DiffIndexRows {
+  SchemaEntry *a;
+  int n;
+};
+
+static int diffIndexRowCmp(const void *pA, const void *pB){
+  const SchemaEntry *a = (const SchemaEntry*)pA;
+  const SchemaEntry *b = (const SchemaEntry*)pB;
+  return sqlite3_stricmp(a->zTblName, b->zTblName);
+}
+
+static int diffIndexRowsInit(
+  DiffIndexRows *p,
+  const SchemaEntry *aSchema,
+  int nSchema
+){
+  int i, n = 0;
+  p->a = 0;
+  p->n = 0;
+  for(i=0; i<nSchema; i++){
+    if( aSchema[i].zType && aSchema[i].zType[0]=='i'
+     && strcmp(aSchema[i].zType, "index")==0 && aSchema[i].zTblName ){
+      n++;
+    }
+  }
+  if( n==0 ) return SQLITE_OK;
+  p->a = sqlite3_malloc64((sqlite3_uint64)n * sizeof(SchemaEntry));
+  if( !p->a ) return SQLITE_NOMEM;
+  n = 0;
+  for(i=0; i<nSchema; i++){
+    if( aSchema[i].zType && aSchema[i].zType[0]=='i'
+     && strcmp(aSchema[i].zType, "index")==0 && aSchema[i].zTblName ){
+      p->a[n++] = aSchema[i];
+    }
+  }
+  if( n>1 ) qsort(p->a, (size_t)n, sizeof(SchemaEntry), diffIndexRowCmp);
+  p->n = n;
+  return SQLITE_OK;
+}
+
+static int diffIndexRowsSlice(
+  const DiffIndexRows *p,
+  const char *zTbl,
+  SchemaEntry **pa
+){
+  int lo = 0, hi = p->n, n = 0;
+  while( lo<hi ){
+    int mid = lo + (hi - lo)/2;
+    if( sqlite3_stricmp(p->a[mid].zTblName, zTbl)<0 ){
+      lo = mid + 1;
+    }else{
+      hi = mid;
+    }
+  }
+  while( lo+n<p->n && sqlite3_stricmp(p->a[lo+n].zTblName, zTbl)==0 ) n++;
+  *pa = p->a ? &p->a[lo] : 0;
+  return n;
+}
+
+static int diffIndexRowsDifferForTable(
+  const DiffIndexRows *pA,
+  const DiffIndexRows *pB,
+  const char *zTable
+){
+  SchemaEntry *aA = 0, *aB = 0;
+  int nA, nB;
+  if( pA->n==0 && pB->n==0 ) return 0;
+  nA = diffIndexRowsSlice(pA, zTable, &aA);
+  nB = diffIndexRowsSlice(pB, zTable, &aB);
+  if( nA==0 && nB==0 ) return 0;
+  if( nA!=nB ) return 1;
+  return doltliteIndexSchemaRowsDifferForTable(aA, nA, aB, nB, zTable);
+}
+
 static int diffClassifyTablePair(
   DoltliteDiffCursor *pCur, sqlite3 *db,
   const char *zName,
@@ -457,6 +533,9 @@ static int diffClassifyTablePair(
   const ProllyHash *pParentRoot, const ProllyHash *pParentSchema,
   const DoltliteCatalogView *pChildView,
   const DoltliteCatalogView *pParentView,
+  const DiffIndexRows *pChildIdx,
+  const DiffIndexRows *pParentIdx,
+  int bSameMaster,
   const struct TableEntry *pChild,
   const struct TableEntry *pParent,
   const char *zHex, const DoltliteCommit *pCommit
@@ -467,11 +546,13 @@ static int diffClassifyTablePair(
   if( pChildRoot && pParentRoot ){
     dataChange = prollyHashCompare(pChildRoot, pParentRoot)!=0;
     schemaChange = prollyHashCompare(pChildSchema, pParentSchema)!=0;
-    if( !schemaChange
-     && doltliteIndexSchemaRowsDifferForTable(
-            pChildView->aSchema, pChildView->nSchema,
-            pParentView->aSchema, pParentView->nSchema, zName) ){
-      schemaChange = 1;
+    if( !schemaChange && !bSameMaster ){
+      int bIdxDiff = (pChildIdx && pParentIdx)
+          ? diffIndexRowsDifferForTable(pChildIdx, pParentIdx, zName)
+          : doltliteIndexSchemaRowsDifferForTable(
+                pChildView->aSchema, pChildView->nSchema,
+                pParentView->aSchema, pParentView->nSchema, zName);
+      if( bIdxDiff ) schemaChange = 1;
     }
     if( !dataChange && !schemaChange ) return SQLITE_OK;
     return batchAppend(pCur, zHex, zName, pCommit, dataChange, schemaChange);
@@ -586,6 +667,7 @@ static int diffFilteredTableRoots(
                                &childRoot, &childSchema,
                                &parentRoot, &parentSchema,
                                &childView, &parentView,
+                               0, 0, 0,
                                0, 0, zHex, pCommit);
   }else{
     struct TableEntry *e, *p;
@@ -602,6 +684,7 @@ static int diffFilteredTableRoots(
     rc = diffClassifyTablePair(pCur, db, pCur->zFilterTable,
                                0, 0, 0, 0,
                                &childView, &parentView,
+                               0, 0, 0,
                                e, p, zHex, pCommit);
   }
 
@@ -635,10 +718,33 @@ static int diffCompareDoltSchemas(
   return batchAppend(pCur, zHex, "dolt_schemas", pCommit, 1, oldHas ? 0 : 1);
 }
 
+static int diffLoadViewSchema(
+  sqlite3 *db,
+  const ProllyHash *pCatHash,
+  DoltliteCatalogView *pView
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *pCache = doltliteGetCache(db);
+  int rc = SQLITE_OK;
+  if( !pCatHash || prollyHashIsEmpty(pCatHash) || !cs || !pCache ){
+    return SQLITE_OK;
+  }
+  rc = loadSchemaFromCatalog(db, cs, pCache, pCatHash,
+                             &pView->aSchema, &pView->nSchema);
+  if( rc==SQLITE_OK ){
+    rc = doltliteSchemaVtabView(pView->aSchema, pView->nSchema,
+                                &pView->aVtab, &pView->nVtab);
+  }
+  return rc;
+}
+
 static int diffCatalogPair(
   DoltliteDiffCursor *pCur, sqlite3 *db,
   const DoltliteCatalogView *pChildView,
   const DoltliteCatalogView *pParentView,
+  const DiffIndexRows *pChildIdx,
+  const DiffIndexRows *pParentIdx,
+  int bSameMaster,
   const char *zHex, const DoltliteCommit *pCommit
 ){
   int rc = SQLITE_OK, i;
@@ -657,7 +763,7 @@ static int diffCatalogPair(
     struct TableEntry *p;
     if( !e->zName ){
       /* Only the master entry carries schema rows; indexes attribute via row comparison. */
-      if( e->iTable!=1 ) continue;
+      if( e->iTable!=1 || bSameMaster ) continue;
       rc = diffCompareDoltSchemas(pCur, db, e,
                                   pParentView->aCat, pParentView->nCat,
                                   zHex, pCommit);
@@ -676,7 +782,9 @@ static int diffCatalogPair(
     rc = diffClassifyTablePair(pCur, db, e->zName,
                                p ? &e->root : 0, p ? &e->schemaHash : 0,
                                p ? &p->root : 0, p ? &p->schemaHash : 0,
-                               pChildView, pParentView, e, p, zHex, pCommit);
+                               pChildView, pParentView,
+                               pChildIdx, pParentIdx, bSameMaster,
+                               e, p, zHex, pCommit);
     if( rc!=SQLITE_OK ) return rc;
   }
   for(i=0; i<pParentView->nCat; i++){
@@ -693,7 +801,9 @@ static int diffCatalogPair(
       continue;
     }
     rc = diffClassifyTablePair(pCur, db, p->zName, 0, 0, 0, 0,
-                               pChildView, pParentView, 0, p, zHex, pCommit);
+                               pChildView, pParentView,
+                               pChildIdx, pParentIdx, bSameMaster,
+                               0, p, zHex, pCommit);
     if( rc!=SQLITE_OK ) return rc;
   }
   return diffCompareVtabs(pCur, db,
@@ -710,11 +820,14 @@ static int computeCatalogPairBatch(
   int hasParent, int bSkipEqual,
   const char *zLabel, const DoltliteCommit *pCommit
 ){
-  DoltliteCatalogView childView, parentView;
+  DoltliteCatalogView childView, parentView, parentShared;
+  const DoltliteCatalogView *pParentArg = &parentView;
+  DiffIndexRows childIdx = {0, 0}, parentIdx = {0, 0};
   ProllyHash emptyCat;
   const ProllyHash *pParent;
   char zHexBuf[PROLLY_HASH_SIZE*2+1];
   int viewFlags;
+  int bSameMaster = 0;
   int rc;
 
   memset(&emptyCat, 0, sizeof(emptyCat));
@@ -731,13 +844,46 @@ static int computeCatalogPairBatch(
 
   viewFlags = pCur->zFilterTable
       ? DOLTLITE_CATVIEW_TABLES
-      : (DOLTLITE_CATVIEW_TABLES | DOLTLITE_CATVIEW_SCHEMA
-         | DOLTLITE_CATVIEW_VTAB | DOLTLITE_CATVIEW_INDEX);
+      : (DOLTLITE_CATVIEW_TABLES | DOLTLITE_CATVIEW_INDEX);
   rc = doltliteCatalogViewLoadPair(db, pChildCat, hasParent ? pParent : 0,
                                    viewFlags, &childView, &parentView);
-  if( rc==SQLITE_OK ){
-    rc = diffCatalogPair(pCur, db, &childView, &parentView, zHexBuf, pCommit);
+  if( rc==SQLITE_OK && !pCur->zFilterTable ){
+    const ProllyHash *pChildMaster = 0, *pParentMaster = 0;
+    doltliteCatalogMasterRoots(childView.aCat, childView.nCat,
+                               parentView.aCat, parentView.nCat,
+                               &pChildMaster, 0, &pParentMaster, 0);
+    bSameMaster = (pChildMaster && pParentMaster
+                   && prollyHashCompare(pChildMaster, pParentMaster)==0)
+               || ((!pChildMaster || prollyHashIsEmpty(pChildMaster))
+                   && (!pParentMaster || prollyHashIsEmpty(pParentMaster)));
+    rc = diffLoadViewSchema(db, pChildCat, &childView);
+    if( rc==SQLITE_OK ){
+      if( bSameMaster ){
+        parentShared = parentView;
+        parentShared.aSchema = childView.aSchema;
+        parentShared.nSchema = childView.nSchema;
+        parentShared.aVtab = childView.aVtab;
+        parentShared.nVtab = childView.nVtab;
+        pParentArg = &parentShared;
+      }else{
+        if( hasParent ) rc = diffLoadViewSchema(db, pParent, &parentView);
+        if( rc==SQLITE_OK ){
+          rc = diffIndexRowsInit(&childIdx, childView.aSchema, childView.nSchema);
+        }
+        if( rc==SQLITE_OK ){
+          rc = diffIndexRowsInit(&parentIdx, parentView.aSchema, parentView.nSchema);
+        }
+      }
+    }
   }
+  if( rc==SQLITE_OK ){
+    rc = diffCatalogPair(pCur, db, &childView, pParentArg,
+                         bSameMaster ? 0 : &childIdx,
+                         bSameMaster ? 0 : &parentIdx,
+                         bSameMaster, zHexBuf, pCommit);
+  }
+  sqlite3_free(parentIdx.a);
+  sqlite3_free(childIdx.a);
   doltliteCatalogViewClear(&parentView);
   doltliteCatalogViewClear(&childView);
   return rc;

@@ -730,16 +730,25 @@ static int statusCompareIndexSchemaObjects(
   int nTo = pToView->nSchema;
   int i;
   int rc;
+  int bSameSchema = (aFrom==aTo && nFrom==nTo);
+  int nLoop = bSameSchema ? nFrom : nFrom + nTo;
   StatusIndexRows fromRows, toRows;
+  const StatusIndexRows *pToRows;
 
   memset(&toRows, 0, sizeof(toRows));
   rc = statusIndexRowsInit(&fromRows, aFrom, nFrom);
   if( rc!=SQLITE_OK ) return rc;
-  rc = statusIndexRowsInit(&toRows, aTo, nTo);
-  if( rc!=SQLITE_OK ) goto index_schema_done;
+  if( bSameSchema ){
+    pToRows = &fromRows;
+  }else{
+    rc = statusIndexRowsInit(&toRows, aTo, nTo);
+    if( rc!=SQLITE_OK ) goto index_schema_done;
+    pToRows = &toRows;
+  }
+  if( fromRows.n==0 && pToRows->n==0 ) goto index_schema_done;
 
   /* One comparison per parent table; rename pairs attribute changes to the new name. */
-  for(i=0; i<nFrom+nTo; i++){
+  for(i=0; i<nLoop; i++){
     const SchemaEntry *pRow = i<nFrom ? &aFrom[i] : &aTo[i-nFrom];
     SchemaEntry *aF, *aT, *aMate;
     int *aFPos, *aTPos;
@@ -747,7 +756,7 @@ static int statusCompareIndexSchemaObjects(
     struct TableEntry *pFromEnt;
     struct TableEntry *pToEnt;
     struct TableEntry *pMate = 0;
-    if( !pRow->zType || strcmp(pRow->zType, "index")!=0
+    if( !pRow->zType || pRow->zType[0]!='i' || strcmp(pRow->zType, "index")!=0
      || !pRow->zTblName ){
       continue;
     }
@@ -761,7 +770,7 @@ static int statusCompareIndexSchemaObjects(
       continue;
     }
     nF = statusIndexRowsFor(&fromRows, pRow->zTblName, &aF, &aFPos);
-    nT = statusIndexRowsFor(&toRows, pRow->zTblName, &aT, &aTPos);
+    nT = statusIndexRowsFor(pToRows, pRow->zTblName, &aT, &aTPos);
     if( statusIndexTableSeenBefore(aF, aFPos, nF, pRow->zTblName,
                                    i<nFrom ? i : nFrom)
      || (i>=nFrom && statusIndexTableSeenBefore(aT, aTPos, nT,
@@ -779,7 +788,7 @@ static int statusCompareIndexSchemaObjects(
                                      bFrom ? pFromEnt : pToEnt, bFrom, &pMate);
       if( rc!=SQLITE_OK ) goto index_schema_done;
       if( pMate ){
-        nMate = statusIndexRowsFor(bFrom ? &toRows : &fromRows,
+        nMate = statusIndexRowsFor(bFrom ? pToRows : &fromRows,
                                    pMate->zName, &aMate, 0);
         if( !(bFrom
               ? statusIndexNameSetsMatch(aF, nF, pRow->zTblName,
@@ -1465,6 +1474,8 @@ static int compareCatalogs(
   StatusCatalogIndex fromIdx;
   StatusCatalogIndex toIdx;
   DoltliteCatalogView fromView, toView;
+  const DoltliteCatalogView *pToView = &toView;
+  int bSameMaster = 0;
   unsigned char fromHandled[DOLT_STATUS_RENAME_CAP] = {0};
   unsigned char toHandled[DOLT_STATUS_RENAME_CAP] = {0};
   int useRename = (nFrom <= DOLT_STATUS_RENAME_CAP && nTo <= DOLT_STATUS_RENAME_CAP);
@@ -1473,9 +1484,25 @@ static int compareCatalogs(
   memset(&toIdx, 0, sizeof(toIdx));
   memset(&fromView, 0, sizeof(fromView));
   memset(&toView, 0, sizeof(toView));
-  rc = doltliteCatalogViewLoadPair(db, pFromCat, pToCat,
-                                   DOLTLITE_CATVIEW_SCHEMA | DOLTLITE_CATVIEW_VTAB,
-                                   &fromView, &toView);
+  {
+    const ProllyHash *pFromMaster = 0, *pToMaster = 0;
+    doltliteCatalogMasterRoots(aFrom, nFrom, aTo, nTo,
+                               &pFromMaster, 0, &pToMaster, 0);
+    bSameMaster = (pFromMaster && pToMaster
+                   && prollyHashCompare(pFromMaster, pToMaster)==0)
+               || ((!pFromMaster || prollyHashIsEmpty(pFromMaster))
+                   && (!pToMaster || prollyHashIsEmpty(pToMaster)));
+  }
+  if( bSameMaster ){
+    rc = doltliteCatalogViewLoad(db, pFromCat,
+                                 DOLTLITE_CATVIEW_SCHEMA | DOLTLITE_CATVIEW_VTAB,
+                                 &fromView);
+    pToView = &fromView;
+  }else{
+    rc = doltliteCatalogViewLoadPair(db, pFromCat, pToCat,
+                                     DOLTLITE_CATVIEW_SCHEMA | DOLTLITE_CATVIEW_VTAB,
+                                     &fromView, &toView);
+  }
   if( rc!=SQLITE_OK ) goto compare_done;
 
   rc = statusCatalogIndexInit(&fromIdx, aFrom, nFrom);
@@ -1485,14 +1512,16 @@ static int compareCatalogs(
 
   if( useRename ){
     rc = statusEmitRenames(pCur, db, aFrom, nFrom, aTo, nTo,
-                           &fromIdx, &toIdx, &fromView, &toView,
+                           &fromIdx, &toIdx, &fromView, pToView,
                            staged, fromHandled, toHandled);
     if( rc!=SQLITE_OK ) goto compare_done;
   }
 
-  rc = statusCompareDoltSchemas(pCur, db, aFrom, nFrom, aTo, nTo,
-                                staged, 0);
-  if( rc!=SQLITE_OK ) goto compare_done;
+  if( !bSameMaster ){
+    rc = statusCompareDoltSchemas(pCur, db, aFrom, nFrom, aTo, nTo,
+                                  staged, 0);
+    if( rc!=SQLITE_OK ) goto compare_done;
+  }
 
   for(i=0; i<nTo; i++){
     struct TableEntry *pFrom;
@@ -1503,7 +1532,7 @@ static int compareCatalogs(
     rc = statusTableName(db, &aTo[i], &zName);
     if( rc==SQLITE_NOTFOUND ) continue;
     if( rc!=SQLITE_OK ) goto compare_done;
-    if( doltliteFindShadowOwner(db, toView.aVtab, toView.nVtab, zName) ){
+    if( doltliteFindShadowOwner(db, pToView->aVtab, pToView->nVtab, zName) ){
       sqlite3_free(zName);
       continue;
     }
@@ -1526,7 +1555,7 @@ static int compareCatalogs(
     if(aFrom[i].iTable<=1) continue;
     if( useRename && fromHandled[i] ) continue;
     pTo = statusCatalogFindEntry(&toIdx, &aFrom[i]);
-    if( pTo && doltliteFindShadowOwner(db, toView.aVtab, toView.nVtab, pTo->zName) ){
+    if( pTo && doltliteFindShadowOwner(db, pToView->aVtab, pToView->nVtab, pTo->zName) ){
       pTo = 0;
     }
     if( !pTo ){
@@ -1547,9 +1576,9 @@ static int compareCatalogs(
     }
   }
   rc = statusCompareVtabs(pCur, db, aFrom, nFrom, aTo, nTo,
-                          &fromView, &toView, staged, 0);
+                          &fromView, pToView, staged, 0);
   if( rc!=SQLITE_OK ) goto compare_done;
-  rc = statusCompareIndexSchemaObjects(pCur, db, &fromView, &toView,
+  rc = statusCompareIndexSchemaObjects(pCur, db, &fromView, pToView,
                                        aFrom, nFrom, aTo, nTo, staged, 0);
 
 compare_done:

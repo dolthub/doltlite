@@ -163,12 +163,14 @@ int doltliteVcScanSwapCheck(sqlite3 *db, const ProllyHash *catHash){
     }
   }
   if( i>=pVdbe->nCursor ) return SQLITE_OK;
-  rc = doltliteFlushAndSerializeBtreeCatalog(pBtree, &catData, &nCatData);
-  if( rc==SQLITE_OK ){
-    rc = chunkStorePut(pBtree->pBt->pStore, catData, nCatData, &live);
+  if( !btreeCleanCommittedCatalogHash(pBtree, &live) ){
+    rc = doltliteFlushAndSerializeBtreeCatalog(pBtree, &catData, &nCatData);
+    if( rc==SQLITE_OK ){
+      rc = chunkStorePut(pBtree->pBt->pStore, catData, nCatData, &live);
+    }
+    sqlite3_free(catData);
+    if( rc!=SQLITE_OK ) return rc;
   }
-  sqlite3_free(catData);
-  if( rc!=SQLITE_OK ) return rc;
   if( prollyHashCompare(&live, catHash)==0 ) return SQLITE_DONE;
   pBtree->bVcScanRefused = 1;
   return SQLITE_LOCKED;
@@ -337,10 +339,16 @@ whole_blob:
   return SQLITE_OK;
 }
 
-int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
+static int deserializeCatalogEx(
+  Btree *pBtree,
+  const u8 *data,
+  int nData,
+  int bRecordHash
+){
   const u8 *q = data;
   int nTables, i;
   int iFormat = 0;
+  int bCanonicalV5 = 0;
   Catalog catNew;
   u32 aMetaNew[16];
 
@@ -376,6 +384,7 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
     aMetaNew[BTREE_SCHEMA_VERSION] = cookie;
   }
 
+  bCanonicalV5 = (iFormat==CATALOG_FORMAT_V5 && nTables>=1);
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     struct TableEntry *pTE;
@@ -383,6 +392,19 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
      || (Pgno)e.iTable==(Pgno)0xffffffff ){
       catFree(&catNew);
       return SQLITE_CORRUPT;
+    }
+    if( bCanonicalV5 ){
+      if( i==0 ){
+        if( e.iTable!=1
+         || e.nType!=7 || memcmp(e.pType, "catalog", 7)!=0
+         || e.nName!=13 || memcmp(e.pName, "sqlite_master", 13)!=0
+         || e.nTbl!=0 ){
+          bCanonicalV5 = 0;
+        }
+      }else if( e.iTable<=1
+             || (e.nType==7 && memcmp(e.pType, "unknown", 7)==0) ){
+        bCanonicalV5 = 0;
+      }
     }
     pTE = catAdd(&catNew, (Pgno)e.iTable, e.flags);
     if( !pTE ){
@@ -421,6 +443,7 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
     catFree(&catNew);
     return SQLITE_CORRUPT;
   }
+  if( catNew.n!=nTables ) bCanonicalV5 = 0;
 
   {
     Pgno maxCatalogTable = 0;
@@ -456,7 +479,95 @@ int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
   btreeFreeCatalogTables(pBtree);
   pBtree->cat = catNew;
   memcpy(pBtree->aMeta, aMetaNew, sizeof(aMetaNew));
+  pBtree->bLoadedCatalogV5 = 0;
+  pBtree->loadedCatalogN = 0;
+  pBtree->loadedUserVersion = 0;
+  pBtree->loadedAppId = 0;
+  memset(&pBtree->loadedCatalogHash, 0, sizeof(pBtree->loadedCatalogHash));
+  if( bRecordHash ){
+    if( bCanonicalV5 ){
+      prollyHashCompute(data, nData, &pBtree->loadedCatalogHash);
+      pBtree->loadedCatalogN = catNew.n;
+      pBtree->loadedUserVersion = aMetaNew[BTREE_USER_VERSION];
+      pBtree->loadedAppId = aMetaNew[BTREE_APPLICATION_ID];
+      pBtree->bLoadedCatalogV5 = 1;
+    }
+    if( pBtree->pCatalogCache
+     && (!bCanonicalV5
+         || prollyHashCompare(&pBtree->loadedCatalogHash,
+                              &pBtree->catalogCacheHash)!=0) ){
+      sqlite3_free(pBtree->pCatalogCache);
+      pBtree->pCatalogCache = 0;
+      pBtree->nCatalogCache = 0;
+      memset(&pBtree->catalogCacheHash, 0, sizeof(pBtree->catalogCacheHash));
+    }
+  }
   return SQLITE_OK;
+}
+
+int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
+  return deserializeCatalogEx(pBtree, data, nData, 1);
+}
+
+static int btreeCatalogCacheMatchesCommitted(const Btree *pBtree){
+  return pBtree->pCatalogCache
+      && pBtree->nCatalogCache>=CAT_HEADER_SIZE_V5
+      && pBtree->pCatalogCache[0]==CATALOG_FORMAT_V5
+      && prollyHashCompare(&pBtree->catalogCacheHash,
+                           &pBtree->committedCatalogHash)==0;
+}
+
+static int btreeCommittedCatalogIsCanonicalV5(const Btree *pBtree){
+  if( !pBtree || prollyHashIsEmpty(&pBtree->committedCatalogHash) ) return 0;
+  return btreeCatalogCacheMatchesCommitted(pBtree)
+      || (pBtree->bLoadedCatalogV5
+          && prollyHashCompare(&pBtree->loadedCatalogHash,
+                               &pBtree->committedCatalogHash)==0);
+}
+
+int btreeCleanCommittedCatalogHash(Btree *pBtree, ProllyHash *pOut){
+  const ProllyHash *pClean = 0;
+  if( !pBtree || !sqlite3BtreeIsDoltliteFormat(pBtree) || !pBtree->pBt ) return 0;
+  if( pBtree->db && pBtree->db->xAuth ) return 0;
+  if( pBtree->bCatalogDropped || pBtree->bForceCatalogReload
+   || pBtree->bSchemaChangedTxn || pBtree->bMasterRootChangedTxn
+   || pBtree->bTxnWrote ){
+    return 0;
+  }
+  if( prollyHashIsEmpty(&pBtree->committedCatalogHash) ){
+    if( !pBtree->bLoadedCatalogV5
+     || pBtree->loadedCatalogN!=pBtree->cat.n
+     || pBtree->aMeta[BTREE_USER_VERSION]!=pBtree->loadedUserVersion
+     || pBtree->aMeta[BTREE_APPLICATION_ID]!=pBtree->loadedAppId ){
+      return 0;
+    }
+    pClean = &pBtree->loadedCatalogHash;
+  }else{
+    if( pBtree->aMeta[BTREE_USER_VERSION]!=pBtree->committedAMeta[BTREE_USER_VERSION]
+     || pBtree->aMeta[BTREE_APPLICATION_ID]!=pBtree->committedAMeta[BTREE_APPLICATION_ID] ){
+      return 0;
+    }
+    if( btreeCatalogCacheMatchesCommitted(pBtree) ){
+      if( (int)prollyBtreeGetU32LE(pBtree->pCatalogCache + 1)!=pBtree->cat.n ) return 0;
+      pClean = &pBtree->committedCatalogHash;
+    }else if( pBtree->bLoadedCatalogV5
+     && prollyHashCompare(&pBtree->loadedCatalogHash,
+                          &pBtree->committedCatalogHash)==0 ){
+      if( pBtree->loadedCatalogN!=pBtree->cat.n ) return 0;
+      pClean = &pBtree->committedCatalogHash;
+    }else{
+      return 0;
+    }
+  }
+  if( pBtree->inTrans==TRANS_WRITE ){
+    int i;
+    for(i=0; i<pBtree->cat.n; i++){
+      ProllyMutMap *pMap = (ProllyMutMap*)pBtree->cat.a[i].pPending;
+      if( pMap && !prollyMutMapIsEmpty(pMap) ) return 0;
+    }
+  }
+  if( pOut ) *pOut = *pClean;
+  return 1;
 }
 
 
@@ -488,13 +599,34 @@ static int catalogCursorPinsPending(Btree *pBtree){
 ** restoring them first. The pending edits go onto scratch roots that only
 ** the serialized catalog sees. A command goes on to write from the flushed
 ** catalog, so it keeps the real flush. */
+static int serializeCatalogPatchIfCleanSchema(
+  Btree *pBtree,
+  u8 **ppOut,
+  int *pnOut
+){
+  if( (pBtree->db && pBtree->db->xAuth)
+   || pBtree->bSchemaChangedTxn
+   || pBtree->bMasterRootChangedTxn
+   || !btreeCommittedCatalogIsCanonicalV5(pBtree) ){
+    return SQLITE_NOTFOUND;
+  }
+  if( pBtree->cat.n>1 && sqlite3FaultSim(954) ) return SQLITE_NOMEM;
+  return serializeCatalogPatchRoots(pBtree, ppOut, pnOut);
+}
+
 static int serializeCatalogOverPending(Btree *pBtree, u8 **ppOut, int *pnOut){
   BtShared *pBt = pBtree->pBt;
   ProllyHash *aLive;
   int i;
+  int bPatchOnly;
   int rc = SQLITE_OK;
-  /* The schema-hash scan runs SQL, so it goes before any root is swapped. */
-  if( pBtree->cat.n>1 ){
+
+  bPatchOnly = !(pBtree->db && pBtree->db->xAuth)
+      && !pBtree->bSchemaChangedTxn
+      && !pBtree->bMasterRootChangedTxn
+      && btreeCommittedCatalogIsCanonicalV5(pBtree);
+  if( !bPatchOnly && pBtree->cat.n>1 ){
+    /* The schema-hash scan runs SQL, so it goes before any root is swapped. */
     rc = doltliteUpdateSchemaHashesForBtree(pBtree);
     if( rc!=SQLITE_OK ) return rc;
   }
@@ -508,8 +640,23 @@ static int serializeCatalogOverPending(Btree *pBtree, u8 **ppOut, int *pnOut){
     }
     rc = flushPendingToScratchRoot(pBt, pTE, &pTE->root);
   }
-  if( rc==SQLITE_OK ) rc = serializeCatalog(pBtree, ppOut, pnOut);
+  if( rc==SQLITE_OK ){
+    rc = bPatchOnly ? serializeCatalogPatchIfCleanSchema(pBtree, ppOut, pnOut)
+                    : serializeCatalog(pBtree, ppOut, pnOut);
+  }
   for(i=0; i<pBtree->cat.n; i++) pBtree->cat.a[i].root = aLive[i];
+  if( bPatchOnly && rc==SQLITE_NOTFOUND ){
+    rc = pBtree->cat.n>1 ? doltliteUpdateSchemaHashesForBtree(pBtree) : SQLITE_OK;
+    for(i=0; rc==SQLITE_OK && i<pBtree->cat.n; i++){
+      struct TableEntry *pTE = &pBtree->cat.a[i];
+      if( !pTE->pPending || prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending) ){
+        continue;
+      }
+      rc = flushPendingToScratchRoot(pBt, pTE, &pTE->root);
+    }
+    if( rc==SQLITE_OK ) rc = serializeCatalog(pBtree, ppOut, pnOut);
+    for(i=0; i<pBtree->cat.n; i++) pBtree->cat.a[i].root = aLive[i];
+  }
   sqlite3_free(aLive);
   return rc;
 }
@@ -535,6 +682,9 @@ int doltliteFlushAndSerializeBtreeCatalog(Btree *pBtree, u8 **ppOut, int *pnOut)
     if( rc!=SQLITE_OK ) return rc;
   }
 
+  rc = serializeCatalogPatchIfCleanSchema(pBtree, ppOut, pnOut);
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+
   /* Fresh connections have only runtime sqlite_master; skip hash refresh. */
   if( pBtree->cat.n>1 ){
     rc = doltliteUpdateSchemaHashesForBtree(pBtree);
@@ -549,8 +699,11 @@ int doltliteFlushAndSerializeCatalog(sqlite3 *db, u8 **ppOut, int *pnOut){
 }
 
 int doltliteDeserializeCatalogForTest(sqlite3 *db, const u8 *data, int nData){
+  int rc;
   if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
-  return deserializeCatalog(db->aDb[0].pBt, data, nData);
+  rc = deserializeCatalog(db->aDb[0].pBt, data, nData);
+  if( rc==SQLITE_OK ) db->aDb[0].pBt->bLoadedCatalogV5 = 0;
+  return rc;
 }
 
 int doltliteLoadCatalogFromStore(ChunkStore *cs, const ProllyHash *catHash,
@@ -573,7 +726,7 @@ int doltliteLoadCatalogFromStore(ChunkStore *cs, const ProllyHash *catHash,
   if( rc!=SQLITE_OK ) return rc;
 
   memset(&temp, 0, sizeof(temp));
-  rc = deserializeCatalog(&temp, data, nData);
+  rc = deserializeCatalogEx(&temp, data, nData, 0);
   sqlite3_free(data);
   if( rc!=SQLITE_OK ) return rc;
 
@@ -816,6 +969,16 @@ int doltliteSwitchCatalog(sqlite3 *db, const ProllyHash *catHash){
   if( rc==SQLITE_DONE ) return SQLITE_OK;
   if( rc!=SQLITE_OK ) return rc;
 
+  {
+    ProllyHash cleanHash;
+    if( btreeCleanCommittedCatalogHash(pBtree, &cleanHash)
+     && prollyHashCompare(&cleanHash, catHash)==0 ){
+      invalidateCursorsFinished(db, pBt);
+      btreeBumpLocalDataVersion(pBtree);
+      return SQLITE_OK;
+    }
+  }
+
   rc = chunkStoreGet(cs, catHash, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
 
@@ -894,13 +1057,13 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
   }else if( rc!=SQLITE_OK ){
     return rc;
   }
-
-  rc = serializeCatalog(pBtree, &oldCatData, &nOldCatData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = chunkStoreGet(cs, catHash, &data, &nData);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(oldCatData);
-    return rc;
+  if( !bKeepCatalog ){
+    ProllyHash cleanHash;
+    if( btreeCleanCommittedCatalogHash(pBtree, &cleanHash)
+     && prollyHashCompare(&cleanHash, catHash)==0 ){
+      invalidateCursorsFinished(db, pBt);
+      bKeepCatalog = 1;
+    }
   }
 
   oldVc.stagedCatalog = pBtree->vc.stagedCatalog;
@@ -909,9 +1072,18 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
   oldVc.conflictsCatalogHash = pBtree->vc.conflictsCatalogHash;
 
   if( bKeepCatalog ){
-    sqlite3_free(data);
     rc = SQLITE_OK;
   }else{
+    rc = serializeCatalogPatchRoots(pBtree, &oldCatData, &nOldCatData);
+    if( rc==SQLITE_NOTFOUND ){
+      rc = serializeCatalog(pBtree, &oldCatData, &nOldCatData);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+    rc = chunkStoreGet(cs, catHash, &data, &nData);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(oldCatData);
+      return rc;
+    }
     invalidateCursorsFinished(db, pBt);
     rc = deserializeCatalog(pBtree, data, nData);
     sqlite3_free(data);
