@@ -271,4 +271,29 @@ foreach {case tbl_name extra} {
   } {40 0 1 ok}
 }
 
+reset_db
+execsql {
+  CREATE TABLE Kept(id INTEGER PRIMARY KEY);
+  SELECT dolt_commit('-Am','base');
+}
+sqlite3 peer test.db
+peer eval {SELECT id FROM Kept}
+db eval {
+  INSERT INTO dolt_ignore VALUES('scratch_*',1);
+  SELECT dolt_commit('-Am','ignore rules');
+  INSERT INTO Kept VALUES(44),(45),(46),(47);
+}
+do_test ignore-named-add-after-peer-schema-change {
+  peer eval {SELECT dolt_add('kept');}
+} {0}
+do_test ignore-named-add-commit-after-peer-schema-change {
+  peer eval {
+    SELECT dolt_commit('-m','stage peer rows') IS NOT NULL;
+    SELECT dolt_reset('--hard');
+    SELECT id FROM Kept ORDER BY id;
+    SELECT pattern, ignored FROM dolt_ignore;
+  }
+} {1 0 44 45 46 47 scratch_* 1}
+peer close
+
 finish_test

@@ -1289,16 +1289,19 @@ static int addStageNamedTables(
       continue;
     }
 
-    pLive = sqlite3FindTable(db, zTable, "main");
-    if( pLive ) zTable = pLive->zName;
-
     if( !bForce ){
+      const SchemaEntry *pEntry = findSchemaEntry(s.aWorkSchema, s.nWorkSchema,
+                                                  zTable);
       int ignored = 0;
-      rc = addCheckIgnore(db, context, zTable, &ignored);
+      /* The ignore query can reload SQLite's schema. */
+      rc = addCheckIgnore(db, context, pEntry ? pEntry->zName : zTable,
+                          &ignored);
       if( rc!=SQLITE_OK ) goto done;
       if( ignored ) continue;
     }
 
+    pLive = sqlite3FindTable(db, zTable, "main");
+    if( pLive ) zTable = pLive->zName;
     if( pLive && IsVirtual(pLive) ){
       rc = addStageOneVtab(db, context, &s, pLive, zTable);
       if( rc!=SQLITE_OK ) goto done;
