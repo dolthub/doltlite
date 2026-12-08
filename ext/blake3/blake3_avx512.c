@@ -1391,3 +1391,866 @@ void blake3_xof_many_avx512(const uint32_t cv[8],
     out += BLAKE3_BLOCK_LEN;
   }
 }
+
+/* DOLTLITE: transpose 4/8/16 independent 64-byte blocks into AVX-512 msg vecs. */
+INLINE void transpose_blk_vecs4(const uint8_t *const blk[4], __m128i out[16]) {
+  for (size_t w = 0; w < 4; w++) {
+    out[4 * w + 0] = loadu_128(blk[0] + w * sizeof(__m128i));
+    out[4 * w + 1] = loadu_128(blk[1] + w * sizeof(__m128i));
+    out[4 * w + 2] = loadu_128(blk[2] + w * sizeof(__m128i));
+    out[4 * w + 3] = loadu_128(blk[3] + w * sizeof(__m128i));
+    transpose_vecs_128(&out[4 * w]);
+  }
+}
+
+INLINE void transpose_blk_vecs8(const uint8_t *const blk[8], __m256i out[16]) {
+  out[0] = loadu_256(blk[0]);
+  out[1] = loadu_256(blk[1]);
+  out[2] = loadu_256(blk[2]);
+  out[3] = loadu_256(blk[3]);
+  out[4] = loadu_256(blk[4]);
+  out[5] = loadu_256(blk[5]);
+  out[6] = loadu_256(blk[6]);
+  out[7] = loadu_256(blk[7]);
+  out[8] = loadu_256(blk[0] + sizeof(__m256i));
+  out[9] = loadu_256(blk[1] + sizeof(__m256i));
+  out[10] = loadu_256(blk[2] + sizeof(__m256i));
+  out[11] = loadu_256(blk[3] + sizeof(__m256i));
+  out[12] = loadu_256(blk[4] + sizeof(__m256i));
+  out[13] = loadu_256(blk[5] + sizeof(__m256i));
+  out[14] = loadu_256(blk[6] + sizeof(__m256i));
+  out[15] = loadu_256(blk[7] + sizeof(__m256i));
+  transpose_vecs_256(&out[0]);
+  transpose_vecs_256(&out[8]);
+}
+
+INLINE void transpose_blk_vecs16(const uint8_t *const blk[16],
+                                 __m512i out[16]) {
+  for (size_t i = 0; i < 16; i++) {
+    out[i] = loadu_512(blk[i]);
+  }
+  transpose_vecs_512(out);
+}
+
+static void hash_chunks_tail4_avx512(const uint8_t *const *full_chunks,
+                                     size_t num_full, const uint8_t *tail,
+                                     size_t tail_len, const uint32_t key[8],
+                                     uint64_t counter, uint8_t flags,
+                                     uint8_t *out) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t tail_last_buf[BLAKE3_BLOCK_LEN];
+  const size_t tail_blocks =
+      (tail_len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN;
+  const size_t last_len = tail_len - (tail_blocks - 1) * BLAKE3_BLOCK_LEN;
+  const uint8_t *tail_last_ptr;
+  if (last_len < BLAKE3_BLOCK_LEN) {
+    memcpy(tail_last_buf, tail + (tail_blocks - 1) * BLAKE3_BLOCK_LEN,
+           last_len);
+    memset(tail_last_buf + last_len, 0, BLAKE3_BLOCK_LEN - last_len);
+    tail_last_ptr = tail_last_buf;
+  } else {
+    tail_last_ptr = tail + (tail_blocks - 1) * BLAKE3_BLOCK_LEN;
+  }
+
+  __m128i h_vecs[8] = {
+      set1_128(key[0]), set1_128(key[1]), set1_128(key[2]), set1_128(key[3]),
+      set1_128(key[4]), set1_128(key[5]), set1_128(key[6]), set1_128(key[7]),
+  };
+  __m128i saved_tail[8] = {
+      h_vecs[0], h_vecs[1], h_vecs[2], h_vecs[3],
+      h_vecs[4], h_vecs[5], h_vecs[6], h_vecs[7],
+  };
+  __m128i counter_low_vec, counter_high_vec;
+  load_counters4(counter, true, &counter_low_vec, &counter_high_vec);
+
+  for (size_t b = 0; b < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN; b++) {
+    const uint8_t *blk[4];
+    for (size_t l = 0; l < num_full; l++) {
+      blk[l] = full_chunks[l] + b * BLAKE3_BLOCK_LEN;
+    }
+    if (b + 1 < tail_blocks) {
+      blk[num_full] = tail + b * BLAKE3_BLOCK_LEN;
+    } else if (b + 1 == tail_blocks) {
+      blk[num_full] = tail_last_ptr;
+    } else {
+      blk[num_full] = zeros;
+    }
+    for (size_t l = num_full + 1; l < 4; l++) {
+      blk[l] = zeros;
+    }
+
+    uint8_t base_flags =
+        flags | (b == 0 ? CHUNK_START : 0) |
+        (b + 1 == BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN ? CHUNK_END : 0);
+    __m128i block_len_vec;
+    __m128i block_flags_vec;
+    if (b + 1 == tail_blocks) {
+      uint32_t bl[4], fl[4];
+      for (size_t l = 0; l < 4; l++) {
+        bl[l] = BLAKE3_BLOCK_LEN;
+        fl[l] = base_flags;
+      }
+      bl[num_full] = (uint32_t)last_len;
+      fl[num_full] = (uint32_t)(base_flags | CHUNK_END);
+      block_len_vec = loadu_128((const uint8_t *)bl);
+      block_flags_vec = loadu_128((const uint8_t *)fl);
+    } else {
+      block_len_vec = set1_128(BLAKE3_BLOCK_LEN);
+      block_flags_vec = set1_128(base_flags);
+    }
+
+    __m128i msg_vecs[16];
+    transpose_blk_vecs4(blk, msg_vecs);
+
+    __m128i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_128(IV[0]), set1_128(IV[1]),  set1_128(IV[2]), set1_128(IV[3]),
+        counter_low_vec, counter_high_vec, block_len_vec,   block_flags_vec,
+    };
+    round_fn4(v, msg_vecs, 0);
+    round_fn4(v, msg_vecs, 1);
+    round_fn4(v, msg_vecs, 2);
+    round_fn4(v, msg_vecs, 3);
+    round_fn4(v, msg_vecs, 4);
+    round_fn4(v, msg_vecs, 5);
+    round_fn4(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = xor_128(v[w], v[w + 8]);
+    }
+    if (b + 1 == tail_blocks &&
+        tail_blocks < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+      for (size_t w = 0; w < 8; w++) {
+        saved_tail[w] = h_vecs[w];
+      }
+    }
+  }
+
+  if (tail_blocks < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+    __mmask8 tmask = (__mmask8)(1u << num_full);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = _mm_mask_mov_epi32(h_vecs[w], tmask, saved_tail[w]);
+    }
+  }
+
+  transpose_vecs_128(&h_vecs[0]);
+  transpose_vecs_128(&h_vecs[4]);
+  for (size_t l = 0; l <= num_full; l++) {
+    storeu_128(h_vecs[l], &out[l * BLAKE3_OUT_LEN]);
+    storeu_128(h_vecs[4 + l], &out[l * BLAKE3_OUT_LEN + sizeof(__m128i)]);
+  }
+}
+
+static void hash_chunks_tail8_avx512(const uint8_t *const *full_chunks,
+                                     size_t num_full, const uint8_t *tail,
+                                     size_t tail_len, const uint32_t key[8],
+                                     uint64_t counter, uint8_t flags,
+                                     uint8_t *out) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t tail_last_buf[BLAKE3_BLOCK_LEN];
+  const size_t tail_blocks =
+      (tail_len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN;
+  const size_t last_len = tail_len - (tail_blocks - 1) * BLAKE3_BLOCK_LEN;
+  const uint8_t *tail_last_ptr;
+  if (last_len < BLAKE3_BLOCK_LEN) {
+    memcpy(tail_last_buf, tail + (tail_blocks - 1) * BLAKE3_BLOCK_LEN,
+           last_len);
+    memset(tail_last_buf + last_len, 0, BLAKE3_BLOCK_LEN - last_len);
+    tail_last_ptr = tail_last_buf;
+  } else {
+    tail_last_ptr = tail + (tail_blocks - 1) * BLAKE3_BLOCK_LEN;
+  }
+
+  __m256i h_vecs[8] = {
+      set1_256(key[0]), set1_256(key[1]), set1_256(key[2]), set1_256(key[3]),
+      set1_256(key[4]), set1_256(key[5]), set1_256(key[6]), set1_256(key[7]),
+  };
+  __m256i saved_tail[8] = {
+      h_vecs[0], h_vecs[1], h_vecs[2], h_vecs[3],
+      h_vecs[4], h_vecs[5], h_vecs[6], h_vecs[7],
+  };
+  __m256i counter_low_vec, counter_high_vec;
+  load_counters8(counter, true, &counter_low_vec, &counter_high_vec);
+
+  for (size_t b = 0; b < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN; b++) {
+    const uint8_t *blk[8];
+    for (size_t l = 0; l < num_full; l++) {
+      blk[l] = full_chunks[l] + b * BLAKE3_BLOCK_LEN;
+    }
+    if (b + 1 < tail_blocks) {
+      blk[num_full] = tail + b * BLAKE3_BLOCK_LEN;
+    } else if (b + 1 == tail_blocks) {
+      blk[num_full] = tail_last_ptr;
+    } else {
+      blk[num_full] = zeros;
+    }
+    for (size_t l = num_full + 1; l < 8; l++) {
+      blk[l] = zeros;
+    }
+
+    uint8_t base_flags =
+        flags | (b == 0 ? CHUNK_START : 0) |
+        (b + 1 == BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN ? CHUNK_END : 0);
+    __m256i block_len_vec;
+    __m256i block_flags_vec;
+    if (b + 1 == tail_blocks) {
+      uint32_t bl[8], fl[8];
+      for (size_t l = 0; l < 8; l++) {
+        bl[l] = BLAKE3_BLOCK_LEN;
+        fl[l] = base_flags;
+      }
+      bl[num_full] = (uint32_t)last_len;
+      fl[num_full] = (uint32_t)(base_flags | CHUNK_END);
+      block_len_vec = loadu_256((const uint8_t *)bl);
+      block_flags_vec = loadu_256((const uint8_t *)fl);
+    } else {
+      block_len_vec = set1_256(BLAKE3_BLOCK_LEN);
+      block_flags_vec = set1_256(base_flags);
+    }
+
+    __m256i msg_vecs[16];
+    transpose_blk_vecs8(blk, msg_vecs);
+
+    __m256i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_256(IV[0]), set1_256(IV[1]),  set1_256(IV[2]), set1_256(IV[3]),
+        counter_low_vec, counter_high_vec, block_len_vec,   block_flags_vec,
+    };
+    round_fn8(v, msg_vecs, 0);
+    round_fn8(v, msg_vecs, 1);
+    round_fn8(v, msg_vecs, 2);
+    round_fn8(v, msg_vecs, 3);
+    round_fn8(v, msg_vecs, 4);
+    round_fn8(v, msg_vecs, 5);
+    round_fn8(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = xor_256(v[w], v[w + 8]);
+    }
+    if (b + 1 == tail_blocks &&
+        tail_blocks < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+      for (size_t w = 0; w < 8; w++) {
+        saved_tail[w] = h_vecs[w];
+      }
+    }
+  }
+
+  if (tail_blocks < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+    __mmask8 tmask = (__mmask8)(1u << num_full);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = _mm256_mask_mov_epi32(h_vecs[w], tmask, saved_tail[w]);
+    }
+  }
+
+  transpose_vecs_256(h_vecs);
+  for (size_t l = 0; l <= num_full; l++) {
+    storeu_256(h_vecs[l], &out[l * BLAKE3_OUT_LEN]);
+  }
+}
+
+static void hash_chunks_tail16_avx512(const uint8_t *const *full_chunks,
+                                      size_t num_full, const uint8_t *tail,
+                                      size_t tail_len, const uint32_t key[8],
+                                      uint64_t counter, uint8_t flags,
+                                      uint8_t *out) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t tail_last_buf[BLAKE3_BLOCK_LEN];
+  const size_t tail_blocks =
+      (tail_len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN;
+  const size_t last_len = tail_len - (tail_blocks - 1) * BLAKE3_BLOCK_LEN;
+  const uint8_t *tail_last_ptr;
+  if (last_len < BLAKE3_BLOCK_LEN) {
+    memcpy(tail_last_buf, tail + (tail_blocks - 1) * BLAKE3_BLOCK_LEN,
+           last_len);
+    memset(tail_last_buf + last_len, 0, BLAKE3_BLOCK_LEN - last_len);
+    tail_last_ptr = tail_last_buf;
+  } else {
+    tail_last_ptr = tail + (tail_blocks - 1) * BLAKE3_BLOCK_LEN;
+  }
+
+  __m512i h_vecs[8] = {
+      set1_512(key[0]), set1_512(key[1]), set1_512(key[2]), set1_512(key[3]),
+      set1_512(key[4]), set1_512(key[5]), set1_512(key[6]), set1_512(key[7]),
+  };
+  __m512i saved_tail[8] = {
+      h_vecs[0], h_vecs[1], h_vecs[2], h_vecs[3],
+      h_vecs[4], h_vecs[5], h_vecs[6], h_vecs[7],
+  };
+  __m512i counter_low_vec, counter_high_vec;
+  load_counters16(counter, true, &counter_low_vec, &counter_high_vec);
+
+  for (size_t b = 0; b < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN; b++) {
+    const uint8_t *blk[16];
+    for (size_t l = 0; l < num_full; l++) {
+      blk[l] = full_chunks[l] + b * BLAKE3_BLOCK_LEN;
+    }
+    if (b + 1 < tail_blocks) {
+      blk[num_full] = tail + b * BLAKE3_BLOCK_LEN;
+    } else if (b + 1 == tail_blocks) {
+      blk[num_full] = tail_last_ptr;
+    } else {
+      blk[num_full] = zeros;
+    }
+    for (size_t l = num_full + 1; l < 16; l++) {
+      blk[l] = zeros;
+    }
+
+    uint8_t base_flags =
+        flags | (b == 0 ? CHUNK_START : 0) |
+        (b + 1 == BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN ? CHUNK_END : 0);
+    __m512i block_len_vec;
+    __m512i block_flags_vec;
+    if (b + 1 == tail_blocks) {
+      uint32_t bl[16], fl[16];
+      for (size_t l = 0; l < 16; l++) {
+        bl[l] = BLAKE3_BLOCK_LEN;
+        fl[l] = base_flags;
+      }
+      bl[num_full] = (uint32_t)last_len;
+      fl[num_full] = (uint32_t)(base_flags | CHUNK_END);
+      block_len_vec = loadu_512((const uint8_t *)bl);
+      block_flags_vec = loadu_512((const uint8_t *)fl);
+    } else {
+      block_len_vec = set1_512(BLAKE3_BLOCK_LEN);
+      block_flags_vec = set1_512(base_flags);
+    }
+
+    __m512i msg_vecs[16];
+    transpose_blk_vecs16(blk, msg_vecs);
+
+    __m512i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_512(IV[0]), set1_512(IV[1]),  set1_512(IV[2]), set1_512(IV[3]),
+        counter_low_vec, counter_high_vec, block_len_vec,   block_flags_vec,
+    };
+    round_fn16(v, msg_vecs, 0);
+    round_fn16(v, msg_vecs, 1);
+    round_fn16(v, msg_vecs, 2);
+    round_fn16(v, msg_vecs, 3);
+    round_fn16(v, msg_vecs, 4);
+    round_fn16(v, msg_vecs, 5);
+    round_fn16(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = xor_512(v[w], v[w + 8]);
+    }
+    if (b + 1 == tail_blocks &&
+        tail_blocks < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+      for (size_t w = 0; w < 8; w++) {
+        saved_tail[w] = h_vecs[w];
+      }
+    }
+  }
+
+  if (tail_blocks < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+    __mmask16 tmask = (__mmask16)(1u << num_full);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = _mm512_mask_mov_epi32(h_vecs[w], tmask, saved_tail[w]);
+    }
+  }
+
+  __m512i padded[16] = {
+      h_vecs[0],   h_vecs[1],   h_vecs[2],   h_vecs[3],
+      h_vecs[4],   h_vecs[5],   h_vecs[6],   h_vecs[7],
+      set1_512(0), set1_512(0), set1_512(0), set1_512(0),
+      set1_512(0), set1_512(0), set1_512(0), set1_512(0),
+  };
+  transpose_vecs_512(padded);
+  for (size_t l = 0; l <= num_full; l++) {
+    storeu_256(_mm512_castsi512_si256(padded[l]), &out[l * BLAKE3_OUT_LEN]);
+  }
+}
+
+void blake3_hash_chunks_tail_avx512(const uint8_t *const *full_chunks,
+                                    size_t num_full, const uint8_t *tail,
+                                    size_t tail_len, const uint32_t key[8],
+                                    uint64_t counter, uint8_t flags,
+                                    uint8_t *out) {
+  if (num_full <= 3) {
+    hash_chunks_tail4_avx512(full_chunks, num_full, tail, tail_len, key,
+                             counter, flags, out);
+  } else if (num_full <= 7) {
+    hash_chunks_tail8_avx512(full_chunks, num_full, tail, tail_len, key,
+                             counter, flags, out);
+  } else {
+    hash_chunks_tail16_avx512(full_chunks, num_full, tail, tail_len, key,
+                              counter, flags, out);
+  }
+}
+
+static void hash_tails4_avx512(const blake3_tail *a, size_t n) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t pad[4][BLAKE3_BLOCK_LEN];
+  const uint8_t *last_blk[4];
+  uint32_t last_len[4];
+  size_t blocks[4];
+  uint32_t ctr_lo[4] = {0};
+  uint32_t ctr_hi[4] = {0};
+
+  for (size_t l = 0; l < 4; l++) {
+    if (l < n) {
+      size_t blks =
+          a[l].len ? (a[l].len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN : 1;
+      size_t rem = a[l].len - (blks - 1) * BLAKE3_BLOCK_LEN;
+      blocks[l] = blks;
+      last_len[l] = (uint32_t)rem;
+      if (rem < BLAKE3_BLOCK_LEN) {
+        if (rem > 0) {
+          memcpy(pad[l], a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN, rem);
+        }
+        memset(pad[l] + rem, 0, BLAKE3_BLOCK_LEN - rem);
+        last_blk[l] = pad[l];
+      } else {
+        last_blk[l] = a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN;
+      }
+      ctr_lo[l] = counter_low(a[l].counter);
+      ctr_hi[l] = counter_high(a[l].counter);
+    } else {
+      blocks[l] = 0;
+      last_len[l] = 0;
+      last_blk[l] = zeros;
+    }
+  }
+
+  __m128i h_vecs[8] = {
+      set1_128(IV[0]), set1_128(IV[1]), set1_128(IV[2]), set1_128(IV[3]),
+      set1_128(IV[4]), set1_128(IV[5]), set1_128(IV[6]), set1_128(IV[7]),
+  };
+  __m128i counter_low_vec = loadu_128((const uint8_t *)ctr_lo);
+  __m128i counter_high_vec = loadu_128((const uint8_t *)ctr_hi);
+
+  for (size_t b = 0; b < blocks[0]; b++) {
+    const uint8_t *blk[4];
+    uint32_t bl[4], fl[4];
+    __mmask8 keep = 0;
+    for (size_t l = 0; l < 4; l++) {
+      if (b + 1 < blocks[l]) {
+        blk[l] = a[l].p + b * BLAKE3_BLOCK_LEN;
+        bl[l] = BLAKE3_BLOCK_LEN;
+        fl[l] = (b == 0 ? CHUNK_START : 0);
+        keep |= (__mmask8)(1u << l);
+      } else if (b + 1 == blocks[l]) {
+        blk[l] = last_blk[l];
+        bl[l] = last_len[l];
+        fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+        keep |= (__mmask8)(1u << l);
+      } else {
+        blk[l] = zeros;
+        bl[l] = 0;
+        fl[l] = 0;
+      }
+    }
+
+    __m128i msg_vecs[16];
+    transpose_blk_vecs4(blk, msg_vecs);
+
+    __m128i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_128(IV[0]), set1_128(IV[1]),  set1_128(IV[2]), set1_128(IV[3]),
+        counter_low_vec, counter_high_vec,
+        loadu_128((const uint8_t *)bl), loadu_128((const uint8_t *)fl),
+    };
+    round_fn4(v, msg_vecs, 0);
+    round_fn4(v, msg_vecs, 1);
+    round_fn4(v, msg_vecs, 2);
+    round_fn4(v, msg_vecs, 3);
+    round_fn4(v, msg_vecs, 4);
+    round_fn4(v, msg_vecs, 5);
+    round_fn4(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = _mm_mask_xor_epi32(h_vecs[w], keep, v[w], v[w + 8]);
+    }
+  }
+
+  transpose_vecs_128(&h_vecs[0]);
+  transpose_vecs_128(&h_vecs[4]);
+  for (size_t l = 0; l < n; l++) {
+    storeu_128(h_vecs[l], a[l].out);
+    storeu_128(h_vecs[4 + l], a[l].out + sizeof(__m128i));
+  }
+}
+
+static void hash_tails8_avx512(const blake3_tail *a, size_t n) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t pad[8][BLAKE3_BLOCK_LEN];
+  const uint8_t *last_blk[8];
+  uint32_t last_len[8];
+  size_t blocks[8];
+  uint32_t ctr_lo[8] = {0};
+  uint32_t ctr_hi[8] = {0};
+
+  for (size_t l = 0; l < 8; l++) {
+    if (l < n) {
+      size_t blks =
+          a[l].len ? (a[l].len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN : 1;
+      size_t rem = a[l].len - (blks - 1) * BLAKE3_BLOCK_LEN;
+      blocks[l] = blks;
+      last_len[l] = (uint32_t)rem;
+      if (rem < BLAKE3_BLOCK_LEN) {
+        if (rem > 0) {
+          memcpy(pad[l], a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN, rem);
+        }
+        memset(pad[l] + rem, 0, BLAKE3_BLOCK_LEN - rem);
+        last_blk[l] = pad[l];
+      } else {
+        last_blk[l] = a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN;
+      }
+      ctr_lo[l] = counter_low(a[l].counter);
+      ctr_hi[l] = counter_high(a[l].counter);
+    } else {
+      blocks[l] = 0;
+      last_len[l] = 0;
+      last_blk[l] = zeros;
+    }
+  }
+
+  __m256i h_vecs[8] = {
+      set1_256(IV[0]), set1_256(IV[1]), set1_256(IV[2]), set1_256(IV[3]),
+      set1_256(IV[4]), set1_256(IV[5]), set1_256(IV[6]), set1_256(IV[7]),
+  };
+  __m256i counter_low_vec = loadu_256((const uint8_t *)ctr_lo);
+  __m256i counter_high_vec = loadu_256((const uint8_t *)ctr_hi);
+
+  for (size_t b = 0; b < blocks[0]; b++) {
+    const uint8_t *blk[8];
+    uint32_t bl[8], fl[8];
+    __mmask8 keep = 0;
+    for (size_t l = 0; l < 8; l++) {
+      if (b + 1 < blocks[l]) {
+        blk[l] = a[l].p + b * BLAKE3_BLOCK_LEN;
+        bl[l] = BLAKE3_BLOCK_LEN;
+        fl[l] = (b == 0 ? CHUNK_START : 0);
+        keep |= (__mmask8)(1u << l);
+      } else if (b + 1 == blocks[l]) {
+        blk[l] = last_blk[l];
+        bl[l] = last_len[l];
+        fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+        keep |= (__mmask8)(1u << l);
+      } else {
+        blk[l] = zeros;
+        bl[l] = 0;
+        fl[l] = 0;
+      }
+    }
+
+    __m256i msg_vecs[16];
+    transpose_blk_vecs8(blk, msg_vecs);
+
+    __m256i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_256(IV[0]), set1_256(IV[1]),  set1_256(IV[2]), set1_256(IV[3]),
+        counter_low_vec, counter_high_vec,
+        loadu_256((const uint8_t *)bl), loadu_256((const uint8_t *)fl),
+    };
+    round_fn8(v, msg_vecs, 0);
+    round_fn8(v, msg_vecs, 1);
+    round_fn8(v, msg_vecs, 2);
+    round_fn8(v, msg_vecs, 3);
+    round_fn8(v, msg_vecs, 4);
+    round_fn8(v, msg_vecs, 5);
+    round_fn8(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = _mm256_mask_xor_epi32(h_vecs[w], keep, v[w], v[w + 8]);
+    }
+  }
+
+  transpose_vecs_256(h_vecs);
+  for (size_t l = 0; l < n; l++) {
+    storeu_256(h_vecs[l], a[l].out);
+  }
+}
+
+static void hash_tails16_avx512(const blake3_tail *a, size_t n) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t pad[16][BLAKE3_BLOCK_LEN];
+  const uint8_t *last_blk[16];
+  uint32_t last_len[16];
+  size_t blocks[16];
+  uint32_t ctr_lo[16] = {0};
+  uint32_t ctr_hi[16] = {0};
+
+  for (size_t l = 0; l < 16; l++) {
+    if (l < n) {
+      size_t blks =
+          a[l].len ? (a[l].len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN : 1;
+      size_t rem = a[l].len - (blks - 1) * BLAKE3_BLOCK_LEN;
+      blocks[l] = blks;
+      last_len[l] = (uint32_t)rem;
+      if (rem < BLAKE3_BLOCK_LEN) {
+        if (rem > 0) {
+          memcpy(pad[l], a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN, rem);
+        }
+        memset(pad[l] + rem, 0, BLAKE3_BLOCK_LEN - rem);
+        last_blk[l] = pad[l];
+      } else {
+        last_blk[l] = a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN;
+      }
+      ctr_lo[l] = counter_low(a[l].counter);
+      ctr_hi[l] = counter_high(a[l].counter);
+    } else {
+      blocks[l] = 0;
+      last_len[l] = 0;
+      last_blk[l] = zeros;
+    }
+  }
+
+  __m512i h_vecs[8] = {
+      set1_512(IV[0]), set1_512(IV[1]), set1_512(IV[2]), set1_512(IV[3]),
+      set1_512(IV[4]), set1_512(IV[5]), set1_512(IV[6]), set1_512(IV[7]),
+  };
+  __m512i counter_low_vec = loadu_512((const uint8_t *)ctr_lo);
+  __m512i counter_high_vec = loadu_512((const uint8_t *)ctr_hi);
+
+  for (size_t b = 0; b < blocks[0]; b++) {
+    const uint8_t *blk[16];
+    uint32_t bl[16], fl[16];
+    __mmask16 keep = 0;
+    for (size_t l = 0; l < 16; l++) {
+      if (b + 1 < blocks[l]) {
+        blk[l] = a[l].p + b * BLAKE3_BLOCK_LEN;
+        bl[l] = BLAKE3_BLOCK_LEN;
+        fl[l] = (b == 0 ? CHUNK_START : 0);
+        keep |= (__mmask16)(1u << l);
+      } else if (b + 1 == blocks[l]) {
+        blk[l] = last_blk[l];
+        bl[l] = last_len[l];
+        fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+        keep |= (__mmask16)(1u << l);
+      } else {
+        blk[l] = zeros;
+        bl[l] = 0;
+        fl[l] = 0;
+      }
+    }
+
+    __m512i msg_vecs[16];
+    transpose_blk_vecs16(blk, msg_vecs);
+
+    __m512i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_512(IV[0]), set1_512(IV[1]),  set1_512(IV[2]), set1_512(IV[3]),
+        counter_low_vec, counter_high_vec,
+        loadu_512((const uint8_t *)bl), loadu_512((const uint8_t *)fl),
+    };
+    round_fn16(v, msg_vecs, 0);
+    round_fn16(v, msg_vecs, 1);
+    round_fn16(v, msg_vecs, 2);
+    round_fn16(v, msg_vecs, 3);
+    round_fn16(v, msg_vecs, 4);
+    round_fn16(v, msg_vecs, 5);
+    round_fn16(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = _mm512_mask_xor_epi32(h_vecs[w], keep, v[w], v[w + 8]);
+    }
+  }
+
+  __m512i padded[16] = {
+      h_vecs[0],   h_vecs[1],   h_vecs[2],   h_vecs[3],
+      h_vecs[4],   h_vecs[5],   h_vecs[6],   h_vecs[7],
+      set1_512(0), set1_512(0), set1_512(0), set1_512(0),
+      set1_512(0), set1_512(0), set1_512(0), set1_512(0),
+  };
+  transpose_vecs_512(padded);
+  for (size_t l = 0; l < n; l++) {
+    storeu_256(_mm512_castsi512_si256(padded[l]), a[l].out);
+  }
+}
+
+size_t blake3_hash_tails_avx512(const blake3_tail *a, size_t n) {
+  size_t i = 0;
+  while (n - i >= 9) {
+    size_t batch = (n - i < 16) ? (n - i) : 16;
+    hash_tails16_avx512(&a[i], batch);
+    i += batch;
+  }
+  while (n - i >= 5) {
+    size_t batch = (n - i < 8) ? (n - i) : 8;
+    hash_tails8_avx512(&a[i], batch);
+    i += batch;
+  }
+  while (n - i >= 2) {
+    size_t batch = (n - i < 4) ? (n - i) : 4;
+    hash_tails4_avx512(&a[i], batch);
+    i += batch;
+  }
+  return i;
+}
+
+static void hash_full_chunks4_avx512(const uint8_t *const *inputs,
+                                     const uint32_t *counters, size_t n,
+                                     uint8_t *const *outs) {
+  const uint8_t *in[4];
+  uint32_t ctr[4];
+  for (size_t l = 0; l < 4; l++) {
+    in[l] = l < n ? inputs[l] : inputs[0];
+    ctr[l] = l < n ? counters[l] : 0;
+  }
+
+  __m128i h_vecs[8] = {
+      set1_128(IV[0]), set1_128(IV[1]), set1_128(IV[2]), set1_128(IV[3]),
+      set1_128(IV[4]), set1_128(IV[5]), set1_128(IV[6]), set1_128(IV[7]),
+  };
+  __m128i counter_low_vec = loadu_128((const uint8_t *)ctr);
+  __m128i counter_high_vec = set1_128(0);
+  uint8_t block_flags = CHUNK_START;
+
+  for (size_t block = 0; block < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN; block++) {
+    if (block + 1 == BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+      block_flags |= CHUNK_END;
+    }
+    __m128i block_len_vec = set1_128(BLAKE3_BLOCK_LEN);
+    __m128i block_flags_vec = set1_128(block_flags);
+    __m128i msg_vecs[16];
+    transpose_msg_vecs4(in, block * BLAKE3_BLOCK_LEN, msg_vecs);
+
+    __m128i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_128(IV[0]), set1_128(IV[1]),  set1_128(IV[2]), set1_128(IV[3]),
+        counter_low_vec, counter_high_vec, block_len_vec,   block_flags_vec,
+    };
+    round_fn4(v, msg_vecs, 0);
+    round_fn4(v, msg_vecs, 1);
+    round_fn4(v, msg_vecs, 2);
+    round_fn4(v, msg_vecs, 3);
+    round_fn4(v, msg_vecs, 4);
+    round_fn4(v, msg_vecs, 5);
+    round_fn4(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = xor_128(v[w], v[w + 8]);
+    }
+    block_flags = 0;
+  }
+
+  transpose_vecs_128(&h_vecs[0]);
+  transpose_vecs_128(&h_vecs[4]);
+  for (size_t l = 0; l < n; l++) {
+    storeu_128(h_vecs[l], outs[l]);
+    storeu_128(h_vecs[4 + l], outs[l] + sizeof(__m128i));
+  }
+}
+
+static void hash_full_chunks8_avx512(const uint8_t *const *inputs,
+                                     const uint32_t *counters, size_t n,
+                                     uint8_t *const *outs) {
+  const uint8_t *in[8];
+  uint32_t ctr[8];
+  for (size_t l = 0; l < 8; l++) {
+    in[l] = l < n ? inputs[l] : inputs[0];
+    ctr[l] = l < n ? counters[l] : 0;
+  }
+
+  __m256i h_vecs[8] = {
+      set1_256(IV[0]), set1_256(IV[1]), set1_256(IV[2]), set1_256(IV[3]),
+      set1_256(IV[4]), set1_256(IV[5]), set1_256(IV[6]), set1_256(IV[7]),
+  };
+  __m256i counter_low_vec = loadu_256((const uint8_t *)ctr);
+  __m256i counter_high_vec = set1_256(0);
+  uint8_t block_flags = CHUNK_START;
+
+  for (size_t block = 0; block < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN; block++) {
+    if (block + 1 == BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+      block_flags |= CHUNK_END;
+    }
+    __m256i block_len_vec = set1_256(BLAKE3_BLOCK_LEN);
+    __m256i block_flags_vec = set1_256(block_flags);
+    __m256i msg_vecs[16];
+    transpose_msg_vecs8(in, block * BLAKE3_BLOCK_LEN, msg_vecs);
+
+    __m256i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_256(IV[0]), set1_256(IV[1]),  set1_256(IV[2]), set1_256(IV[3]),
+        counter_low_vec, counter_high_vec, block_len_vec,   block_flags_vec,
+    };
+    round_fn8(v, msg_vecs, 0);
+    round_fn8(v, msg_vecs, 1);
+    round_fn8(v, msg_vecs, 2);
+    round_fn8(v, msg_vecs, 3);
+    round_fn8(v, msg_vecs, 4);
+    round_fn8(v, msg_vecs, 5);
+    round_fn8(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = xor_256(v[w], v[w + 8]);
+    }
+    block_flags = 0;
+  }
+
+  transpose_vecs_256(h_vecs);
+  for (size_t l = 0; l < n; l++) {
+    storeu_256(h_vecs[l], outs[l]);
+  }
+}
+
+static void hash_full_chunks16_avx512(const uint8_t *const *inputs,
+                                      const uint32_t *counters, size_t n,
+                                      uint8_t *const *outs) {
+  const uint8_t *in[16];
+  uint32_t ctr[16];
+  for (size_t l = 0; l < 16; l++) {
+    in[l] = l < n ? inputs[l] : inputs[0];
+    ctr[l] = l < n ? counters[l] : 0;
+  }
+
+  __m512i h_vecs[8] = {
+      set1_512(IV[0]), set1_512(IV[1]), set1_512(IV[2]), set1_512(IV[3]),
+      set1_512(IV[4]), set1_512(IV[5]), set1_512(IV[6]), set1_512(IV[7]),
+  };
+  __m512i counter_low_vec = loadu_512((const uint8_t *)ctr);
+  __m512i counter_high_vec = set1_512(0);
+  uint8_t block_flags = CHUNK_START;
+
+  for (size_t block = 0; block < BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN; block++) {
+    if (block + 1 == BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN) {
+      block_flags |= CHUNK_END;
+    }
+    __m512i block_len_vec = set1_512(BLAKE3_BLOCK_LEN);
+    __m512i block_flags_vec = set1_512(block_flags);
+    __m512i msg_vecs[16];
+    transpose_msg_vecs16(in, block * BLAKE3_BLOCK_LEN, msg_vecs);
+
+    __m512i v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_512(IV[0]), set1_512(IV[1]),  set1_512(IV[2]), set1_512(IV[3]),
+        counter_low_vec, counter_high_vec, block_len_vec,   block_flags_vec,
+    };
+    round_fn16(v, msg_vecs, 0);
+    round_fn16(v, msg_vecs, 1);
+    round_fn16(v, msg_vecs, 2);
+    round_fn16(v, msg_vecs, 3);
+    round_fn16(v, msg_vecs, 4);
+    round_fn16(v, msg_vecs, 5);
+    round_fn16(v, msg_vecs, 6);
+    for (size_t w = 0; w < 8; w++) {
+      h_vecs[w] = xor_512(v[w], v[w + 8]);
+    }
+    block_flags = 0;
+  }
+
+  __m512i padded[16] = {
+      h_vecs[0],   h_vecs[1],   h_vecs[2],   h_vecs[3],
+      h_vecs[4],   h_vecs[5],   h_vecs[6],   h_vecs[7],
+      set1_512(0), set1_512(0), set1_512(0), set1_512(0),
+      set1_512(0), set1_512(0), set1_512(0), set1_512(0),
+  };
+  transpose_vecs_512(padded);
+  for (size_t l = 0; l < n; l++) {
+    storeu_256(_mm512_castsi512_si256(padded[l]), outs[l]);
+  }
+}
+
+void blake3_hash_full_chunks_avx512(const uint8_t *const *inputs,
+                                    const uint32_t *counters, size_t n,
+                                    uint8_t *const *outs) {
+  if (n <= 4) {
+    hash_full_chunks4_avx512(inputs, counters, n, outs);
+  } else if (n <= 8) {
+    hash_full_chunks8_avx512(inputs, counters, n, outs);
+  } else {
+    hash_full_chunks16_avx512(inputs, counters, n, outs);
+  }
+}
