@@ -376,11 +376,11 @@ static void testOverflowBounds(void){
   prollyMutMapInitMode(&mm, 1, 0);
   mm.nAlloc = (int)((i64)0x7fffffff / (i64)sizeof(ProllyMutMapEntry));
   mm.nEntries = mm.nAlloc;
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("ensureCapacity rejects entry-size overflow", rc==SQLITE_NOMEM);
   mm.nAlloc = 0x40000000;
   mm.nEntries = mm.nAlloc;
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("ensureCapacity rejects 32-bit doubling overflow", rc==SQLITE_NOMEM);
   mm.nEntries = 0;
   mm.nAlloc = 0;
@@ -391,10 +391,10 @@ static void testOverflowBounds(void){
   mm.appendSorted = 0;
   mm.nAlloc = 0x40000000;
   mm.nEntries = (int)((i64)0x7fffffff / (i64)sizeof(int) / 2);
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("rebuildHash rejects minHash overflow", rc==SQLITE_NOMEM);
   mm.nEntries = 1 << 27; /* minHash = 2^28 + 2 -> next pow2 is 2^29 > maxHash */
-  rc = prollyMutMapInsertAbsent(&mm, 0, 0, 1, val, sizeof(val));
+  rc = prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 1, val, sizeof(val), 0);
   check("rebuildHash rejects power-of-2 doubling overflow", rc==SQLITE_NOMEM);
   mm.nEntries = 0;
   mm.nAlloc = 0;

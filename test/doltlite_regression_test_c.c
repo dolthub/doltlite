@@ -17079,8 +17079,8 @@ static void run_mutmap_sorted_lookup_transition(void){
           ==SQLITE_OK && e && e->op==PROLLY_EDIT_DELETE);
     val = 101;
     check("sorted_lookup_out_of_order",
-          prollyMutMapInsertAbsent(&mm, (const u8*)"common-prefix-0101", 18,
-                                  0, &val, 1)==SQLITE_OK);
+          prollyMutMapInsertAbsentGetEntry(&mm, (const u8*)"common-prefix-0101", 18,
+                                          0, &val, 1, 0)==SQLITE_OK);
     check("sorted_lookup_hash_value",
           prollyMutMapFindRc(&mm, (const u8*)"common-prefix-0101", 18, 0, &e)
           ==SQLITE_OK && e && e->pVal[0]==101);
@@ -17409,14 +17409,14 @@ static void run_mutmap_differential_randomized(void){
       check("mutmap_diff_model_insert_rc", rc==SQLITE_OK);
       check("mutmap_diff_sorted_insert_rc",
             (useAbsent
-              ? prollyMutMapInsertAbsent(&sorted, 0, 0, key,
-                                         (const u8*)&val, sizeof(val))
+              ? prollyMutMapInsertAbsentGetEntry(&sorted, 0, 0, key,
+                                                 (const u8*)&val, sizeof(val), 0)
               : prollyMutMapInsert(&sorted, 0, 0, key,
                                    (const u8*)&val, sizeof(val)))==SQLITE_OK);
       check("mutmap_diff_lazy_insert_rc",
             (useAbsent
-              ? prollyMutMapInsertAbsent(&lazy, 0, 0, key,
-                                         (const u8*)&val, sizeof(val))
+              ? prollyMutMapInsertAbsentGetEntry(&lazy, 0, 0, key,
+                                                 (const u8*)&val, sizeof(val), 0)
               : prollyMutMapInsert(&lazy, 0, 0, key,
                                    (const u8*)&val, sizeof(val)))==SQLITE_OK);
     }else if( op < 7 ){
@@ -17424,11 +17424,11 @@ static void run_mutmap_differential_randomized(void){
       check("mutmap_diff_model_delete_rc", rc==SQLITE_OK);
       check("mutmap_diff_sorted_delete_rc",
             (useAbsent
-              ? prollyMutMapDeleteAbsent(&sorted, 0, 0, key)
+              ? prollyMutMapDeleteAbsentEntry(&sorted, 0, 0, key, 0)
               : prollyMutMapDelete(&sorted, 0, 0, key))==SQLITE_OK);
       check("mutmap_diff_lazy_delete_rc",
             (useAbsent
-              ? prollyMutMapDeleteAbsent(&lazy, 0, 0, key)
+              ? prollyMutMapDeleteAbsentEntry(&lazy, 0, 0, key, 0)
               : prollyMutMapDelete(&lazy, 0, 0, key))==SQLITE_OK);
     }else if( op == 7 ){
       level++;

@@ -1070,15 +1070,6 @@ int prollyMutMapInsertAbsentGetEntry(
   return rc;
 }
 
-int prollyMutMapInsertAbsent(
-  ProllyMutMap *mm,
-  const u8 *pKey, int nKey, i64 intKey,
-  const u8 *pVal, int nVal
-){
-  return prollyMutMapInsertAbsentGetEntry(mm, pKey, nKey, intKey,
-                                          pVal, nVal, 0);
-}
-
 /* Store pVal[0..nValPrefix) plus nZeroTail zeros. Intkey maps only. */
 int prollyMutMapInsertZeroTail(
   ProllyMutMap *mm, i64 intKey,
@@ -1164,13 +1155,6 @@ int prollyMutMapDeleteAbsentEntry(
                    PROLLY_EDIT_DELETE, 0);
   if( rc==SQLITE_OK && ppEntry ) *ppEntry = &mm->aEntries[mm->nEntries-1];
   return rc;
-}
-
-int prollyMutMapDeleteAbsent(
-  ProllyMutMap *mm,
-  const u8 *pKey, int nKey, i64 intKey
-){
-  return prollyMutMapDeleteAbsentEntry(mm, pKey, nKey, intKey, 0);
 }
 
 int prollyMutMapDeleteEntry(

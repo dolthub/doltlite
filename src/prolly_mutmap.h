@@ -124,10 +124,6 @@ int prollyMutMapInsertGetEntry(ProllyMutMap *mm,
                                const u8 *pVal, int nVal,
                                ProllyMutMapEntry **ppEntry);
 
-int prollyMutMapInsertAbsent(ProllyMutMap *mm,
-                             const u8 *pKey, int nKey, i64 intKey,
-                             const u8 *pVal, int nVal);
-
 int prollyMutMapInsertAbsentGetEntry(ProllyMutMap *mm,
                                      const u8 *pKey, int nKey, i64 intKey,
                                      const u8 *pVal, int nVal,
@@ -146,9 +142,6 @@ int prollyMutMapReplaceEntry(
 
 int prollyMutMapDelete(ProllyMutMap *mm,
                        const u8 *pKey, int nKey, i64 intKey);
-
-int prollyMutMapDeleteAbsent(ProllyMutMap *mm,
-                             const u8 *pKey, int nKey, i64 intKey);
 
 int prollyMutMapDeleteAbsentEntry(ProllyMutMap *mm,
                                   const u8 *pKey, int nKey, i64 intKey,
