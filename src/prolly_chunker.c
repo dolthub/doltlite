@@ -103,9 +103,23 @@ static int deferLeaf(ProllyChunker *ch, u8 *pData, int nData, u8 bCache){
   return SQLITE_OK;
 }
 
-static int resolveLeaves(ProllyChunker *ch){
+#define CHUNKER_WIRE_CAP 320
+
+static int resolveLeaves(
+  ProllyChunker *ch,
+  int *aWireSlot,
+  ProllyCacheEntry **apWireChild,
+  int nWireCap,
+  int *pnWired,
+  u64 *pStartGen
+){
   ProllyNodeBuilder *b = &ch->aLevel[1].builder;
   int rc = SQLITE_OK;
+  int nWired = 0;
+  int bWire = (aWireSlot && apWireChild && ch->pCache
+               && ch->pCache->nEvictCooldown==0
+               && !prollyCacheUnderPressure(ch->pCache));
+  u64 startGen = bWire ? ch->pCache->evictGen : 0;
   int i, j;
   for(i=0; i<ch->nLeaf && rc==SQLITE_OK; i+=16){
     const u8 *apData[16];
@@ -129,7 +143,15 @@ static int resolveLeaves(ProllyChunker *ch){
         pEntry = prollyCachePutOwned(ch->pCache, &aHash[j], p->pData,
                                      p->nData, &rc);
         p->pData = 0;
-        if( pEntry ) prollyCacheRelease(ch->pCache, pEntry);
+        if( pEntry ){
+          if( bWire && ch->pCache->evictGen==startGen
+           && !pEntry->bTransient && nWired<nWireCap ){
+            aWireSlot[nWired] = p->iItem;
+            apWireChild[nWired] = pEntry;
+            nWired++;
+          }
+          prollyCacheRelease(ch->pCache, pEntry);
+        }
       }else{
         sqlite3_free(p->pData);
         p->pData = 0;
@@ -142,6 +164,8 @@ static int resolveLeaves(ProllyChunker *ch){
     }
   }
   ch->nLeaf = 0;
+  if( pnWired ) *pnWired = (bWire && ch->pCache->evictGen==startGen) ? nWired : 0;
+  if( pStartGen ) *pStartGen = startGen;
   return rc;
 }
 
@@ -151,12 +175,17 @@ static int finishFlushLevel(ProllyChunker *ch, int level, int bDefer,
   u8 *pData = 0;
   int nData = 0;
   i64 nZeroTail = 0;
+  int aWireSlot[CHUNKER_WIRE_CAP];
+  ProllyCacheEntry *apWireChild[CHUNKER_WIRE_CAP];
+  int nWired = 0;
+  u64 startGen = 0;
   int rc;
 
   assert( pLevel->builder.nItems > 0 );
 
   if( level==1 && ch->nLeaf ){
-    rc = resolveLeaves(ch);
+    rc = resolveLeaves(ch, aWireSlot, apWireChild, CHUNKER_WIRE_CAP,
+                       &nWired, &startGen);
     if( rc!=SQLITE_OK ) return rc;
   }
 
@@ -183,7 +212,17 @@ static int finishFlushLevel(ProllyChunker *ch, int level, int bDefer,
     ProllyCacheEntry *pEntry;
     pEntry = prollyCachePutOwned(ch->pCache, pHash, pData, nData, &rc);
     pData = 0;  /* consumed on every PutOwned path, including failure */
-    if( pEntry ) prollyCacheRelease(ch->pCache, pEntry);
+    if( pEntry ){
+      if( nWired>0 && ch->pCache->evictGen==startGen
+       && ch->pCache->nEvictCooldown==0 ){
+        int k;
+        for(k=0; k<nWired; k++){
+          prollyCacheSetChild(ch->pCache, pEntry, aWireSlot[k], apWireChild[k]);
+          if( pEntry->childGen!=ch->pCache->evictGen ) break;
+        }
+      }
+      prollyCacheRelease(ch->pCache, pEntry);
+    }
   }
   sqlite3_free(pData);
   if( rc!=SQLITE_OK ) return rc;
@@ -225,7 +264,7 @@ static int canonicalRootFromSingleChild(ProllyChunker *ch,
   int depth;
   assert( b->level>0 && b->nItems==1 );
   if( b->level==1 && ch->nLeaf ){
-    int rc = resolveLeaves(ch);
+    int rc = resolveLeaves(ch, 0, 0, 0, 0, 0);
     if( rc!=SQLITE_OK ) return rc;
   }
   if( (int)(b->aValOff[1] - b->aValOff[0])!=PROLLY_HASH_SIZE ){
@@ -308,7 +347,7 @@ static int addToLevel(ProllyChunker *ch, int level,
     if( pLevel->nBytes >= PROLLY_CHUNK_MAX ){
       atBoundary = 1;
     } else {
-      u32 h = prollyXXH32(pKey, nKey, (u32)level);
+      u32 h = prollyXXH32Inline(pKey, nKey, (u32)level);
       atBoundary = prollyWeibullCheck(pLevel->nBytes, thisSize, h);
     }
     if( atBoundary ){

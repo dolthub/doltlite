@@ -2433,6 +2433,24 @@ static void test_blake3_hash_many_differential(void){
   free(pPool);
 }
 
+static void test_xxh32_inline_exact(void){
+  static const u32 aSeeds[] = {0U, 1U, 2U, 0x12345678U, 0xffffffffU};
+  u8 buf[256];
+  int i, s, len;
+  int mismatches = 0;
+  for(i = 0; i < (int)sizeof(buf); i++){
+    buf[i] = (u8)((i * 131 + 17) ^ (i >> 2));
+  }
+  for(s = 0; s < (int)(sizeof(aSeeds)/sizeof(aSeeds[0])); s++){
+    for(len = 0; len <= (int)sizeof(buf); len++){
+      u32 ref = prollyXXH32(buf, len, aSeeds[s]);
+      u32 inl = prollyXXH32Inline(buf, len, aSeeds[s]);
+      if( ref != inl ) mismatches++;
+    }
+  }
+  check("xxh32_inline_exact_0_to_256", mismatches == 0);
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -2442,6 +2460,7 @@ int main(void){
   test_weibull_concurrent_init();
 #endif
   test_xxh32_golden();
+  test_xxh32_inline_exact();
   test_weibull_golden();
   test_weibull_large_sizes();
   test_chunker_root_golden();
