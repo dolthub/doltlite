@@ -1091,10 +1091,4 @@ int dlRowDeletesVtabUpdate(
       zTableName, sqlite3_value_int64(apArg[0]));
 }
 
-int dlRowVtabBestIndexCost10(sqlite3_vtab *v, sqlite3_index_info *p){
-  (void)v;
-  p->estimatedCost = 10;
-  return SQLITE_OK;
-}
-
 #endif

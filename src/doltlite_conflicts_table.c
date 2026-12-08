@@ -438,106 +438,35 @@ static int cfrDisconnect(sqlite3_vtab *pVtab){
   return doltliteVtabCommonDisconnect(pVtab);
 }
 
-static int cfrClusteredPkMatchesLive(
-  const DoltliteColInfo *ci,
-  const Index *pPk,
-  int *aDecl
-){
-  int i;
-  if( ci->bHasRowid || ci->nPk<=0 || !ci->aColToRec ) return 0;
-  if( !pPk || HasRowid(pPk->pTable) || pPk->nKeyCol!=ci->nPk ) return 0;
-  if( !ci->azName || !ci->aPkSortFlags || !ci->azPkColl || !ci->aAffinity ){
-    return 0;
-  }
-  for(i=0; i<ci->nPk; i++) aDecl[i] = -1;
-  for(i=0; i<ci->nCol; i++){
-    int slot = ci->aColToRec[i];
-    if( slot>=0 && slot<ci->nPk ) aDecl[slot] = i;
-  }
-  for(i=0; i<ci->nPk; i++){
-    int iDecl = aDecl[i];
-    int iKey = pPk->aiColumn[i];
-    if( iDecl<0 || iKey<0 ) return 0;
-    if( sqlite3_stricmp(ci->azName[iDecl],
-                        pPk->pTable->aCol[iKey].zCnName)!=0 ){
-      return 0;
-    }
-    if( pPk->aSortOrder[i]!=ci->aPkSortFlags[i]
-     || sqlite3_stricmp(pPk->azColl[i], ci->azPkColl[i])!=0
-     || pPk->pTable->aCol[iKey].affinity!=ci->aAffinity[iDecl] ){
-      return 0;
-    }
-  }
-  return 1;
-}
-
 static int cfrTryBestIndexClusteredPk(
   CfRowVtab *vt,
   sqlite3_index_info *pInfo
 ){
   const DoltliteColInfo *ci = &vt->base.cols;
-  Table *pTab;
-  Index *pPk;
-  int nPk = ci->nPk;
   int aSide[3];
-  int *aDecl = 0;
-  int *aEq = 0;
-  int s, i, j;
-
-  if( ci->bHasRowid || nPk<=0 || !ci->aColToRec ) return SQLITE_OK;
-  pTab = sqlite3FindTable(vt->base.db, vt->base.zTableName, "main");
-  pPk = (pTab && !HasRowid(pTab)) ? sqlite3PrimaryKeyIndex(pTab) : 0;
-  if( !pPk || pPk->nKeyCol!=nPk ) return SQLITE_OK;
-
-  aDecl = sqlite3_malloc64((sqlite3_uint64)nPk * sizeof(int));
-  aEq = sqlite3_malloc64((sqlite3_uint64)nPk * sizeof(int));
-  if( !aDecl || !aEq ){
-    sqlite3_free(aDecl);
-    sqlite3_free(aEq);
-    return SQLITE_NOMEM;
-  }
-  if( !cfrClusteredPkMatchesLive(ci, pPk, aDecl) ) goto done;
+  int s, i;
 
   aSide[0] = 1;
   aSide[1] = 1 + ci->nCol;
   aSide[2] = 2 + 2*ci->nCol;
-
   for(s=0; s<3; s++){
-    int ok = 1;
-    for(i=0; i<nPk; i++){
-      int wantCol = aSide[s] + aDecl[i];
-      aEq[i] = -1;
-      for(j=0; j<pInfo->nConstraint; j++){
-        const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[j];
-        const char *zColl;
-        if( !pC->usable || pC->op!=SQLITE_INDEX_CONSTRAINT_EQ ) continue;
-        if( pC->iColumn!=wantCol ) continue;
-        zColl = sqlite3_vtab_collation(pInfo, j);
-        if( zColl && pPk->azColl[i]
-         && sqlite3_stricmp(zColl, pPk->azColl[i])==0 ){
-          aEq[i] = j;
-          break;
-        }
-      }
-      if( aEq[i]<0 ){ ok = 0; break; }
+    int *aEq = 0;
+    int rc = doltliteVtabClusteredPkEq(vt->base.db, vt->base.zTableName, ci,
+                                       pInfo, aSide[s], &aEq);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !aEq ) continue;
+    for(i=0; i<ci->nPk; i++){
+      pInfo->aConstraintUsage[aEq[i]].argvIndex = i + 1;
+      pInfo->aConstraintUsage[aEq[i]].omit = 0;
     }
-    if( ok ){
-      for(i=0; i<nPk; i++){
-        pInfo->aConstraintUsage[aEq[i]].argvIndex = i + 1;
-        pInfo->aConstraintUsage[aEq[i]].omit = 0;
-      }
-      pInfo->idxNum = CFR_IDX_CLUSTERED_PK;
-      pInfo->idxStr = "pk";
-      pInfo->needToFreeIdxStr = 0;
-      pInfo->estimatedCost = 2.0;
-      pInfo->estimatedRows = 1;
-      break;
-    }
+    sqlite3_free(aEq);
+    pInfo->idxNum = CFR_IDX_CLUSTERED_PK;
+    pInfo->idxStr = "pk";
+    pInfo->needToFreeIdxStr = 0;
+    pInfo->estimatedCost = 2.0;
+    pInfo->estimatedRows = 1;
+    break;
   }
-
-done:
-  sqlite3_free(aDecl);
-  sqlite3_free(aEq);
   return SQLITE_OK;
 }
 

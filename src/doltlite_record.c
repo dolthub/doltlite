@@ -1937,4 +1937,97 @@ sortkey_done:
   return rc;
 }
 
+static int vtabClusteredPkMatchesLive(
+  const DoltliteColInfo *ci,
+  const Index *pPk,
+  int *aDecl
+){
+  int i;
+  if( ci->bHasRowid || ci->nPk<=0 || !ci->aColToRec ) return 0;
+  if( !pPk || HasRowid(pPk->pTable) || pPk->nKeyCol!=ci->nPk ) return 0;
+  if( !ci->azName || !ci->aPkSortFlags || !ci->azPkColl || !ci->aAffinity ){
+    return 0;
+  }
+  for(i=0; i<ci->nPk; i++) aDecl[i] = -1;
+  for(i=0; i<ci->nCol; i++){
+    int slot = ci->aColToRec[i];
+    if( slot>=0 && slot<ci->nPk ) aDecl[slot] = i;
+  }
+  for(i=0; i<ci->nPk; i++){
+    int iDecl = aDecl[i];
+    int iKey = pPk->aiColumn[i];
+    if( iDecl<0 || iKey<0 ) return 0;
+    if( sqlite3_stricmp(ci->azName[iDecl],
+                        pPk->pTable->aCol[iKey].zCnName)!=0 ){
+      return 0;
+    }
+    if( pPk->aSortOrder[i]!=ci->aPkSortFlags[i]
+     || sqlite3_stricmp(pPk->azColl[i], ci->azPkColl[i])!=0
+     || pPk->pTable->aCol[iKey].affinity!=ci->aAffinity[iDecl] ){
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* A usable equality on every column of zTable's clustered primary key, under
+** each column's own collation, where user column i is vtab column
+** iFirstCol+i. *paEq, which the caller frees, holds the constraint for each
+** key column in key order; it is NULL when the key is not covered or the
+** live table's key is no longer the one ci describes. */
+int doltliteVtabClusteredPkEq(
+  sqlite3 *db,
+  const char *zTable,
+  const DoltliteColInfo *ci,
+  sqlite3_index_info *pInfo,
+  int iFirstCol,
+  int **paEq
+){
+  Table *pTab;
+  Index *pPk;
+  int nPk = ci->nPk;
+  int *aDecl, *aEq;
+  int i, j;
+
+  *paEq = 0;
+  if( ci->bHasRowid || nPk<=0 || !ci->aColToRec ) return SQLITE_OK;
+  pTab = sqlite3FindTable(db, zTable, "main");
+  pPk = (pTab && !HasRowid(pTab)) ? sqlite3PrimaryKeyIndex(pTab) : 0;
+  if( !pPk || pPk->nKeyCol!=nPk ) return SQLITE_OK;
+  aDecl = sqlite3_malloc64((sqlite3_uint64)nPk * sizeof(int));
+  aEq = sqlite3_malloc64((sqlite3_uint64)nPk * sizeof(int));
+  if( !aDecl || !aEq ){
+    sqlite3_free(aDecl);
+    sqlite3_free(aEq);
+    return SQLITE_NOMEM;
+  }
+  if( !vtabClusteredPkMatchesLive(ci, pPk, aDecl) ){
+    sqlite3_free(aEq);
+    aEq = 0;
+  }
+  for(i=0; aEq && i<nPk; i++){
+    int wantCol = iFirstCol + aDecl[i];
+    aEq[i] = -1;
+    for(j=0; j<pInfo->nConstraint; j++){
+      const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[j];
+      const char *zColl;
+      if( !pC->usable || pC->op!=SQLITE_INDEX_CONSTRAINT_EQ ) continue;
+      if( pC->iColumn!=wantCol ) continue;
+      zColl = sqlite3_vtab_collation(pInfo, j);
+      if( zColl && pPk->azColl[i]
+       && sqlite3_stricmp(zColl, pPk->azColl[i])==0 ){
+        aEq[i] = j;
+        break;
+      }
+    }
+    if( aEq[i]<0 ){
+      sqlite3_free(aEq);
+      aEq = 0;
+    }
+  }
+  sqlite3_free(aDecl);
+  *paEq = aEq;
+  return SQLITE_OK;
+}
+
 #endif

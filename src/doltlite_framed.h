@@ -242,6 +242,5 @@ int dlRowDeletesVtabUpdate(
   int nArg,
   sqlite3_value **apArg
 );
-int dlRowVtabBestIndexCost10(sqlite3_vtab *v, sqlite3_index_info *p);
 
 #endif
