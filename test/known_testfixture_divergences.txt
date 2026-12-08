@@ -39,6 +39,7 @@ corrupt corrupt-3.3 @linux unstable class=harness issue=1963  # outcome varies r
 corrupt corrupt-3.4 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.5 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.6 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
+corrupt corrupt-4.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-6.1 class=intentional  # the eight-byte table identity moved this offset from a row onto a log record; the file opens at the root before it
 corrupt corrupt-8.1 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-8.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
@@ -882,7 +883,6 @@ cffault cffault-2.1-oom-persistent.*{1} class=intentional  # cacheflush fault du
 cffault cffault-2.1-oom-transient.*{1} class=intentional  # cacheflush fault during unordered scan; the final fault-free iteration, its number moves with the allocation count
 # The metadata trees cache their nodes with allocations that may fail
 # harmlessly, so a sweep can succeed with a fault spent and run once more.
-fts3cov fts3cov-5.6.persistent.*{1} class=intentional  # the final fault-free iteration finds the optimize already done; its number moves with the allocation count
 cffault cffault-2.1-shmerr-persistent.1 class=intentional  # cacheflush fault during unordered scan
 cffault cffault-2.1-shmerr-transient.1 class=intentional  # cacheflush fault during unordered scan
 # vacuum5 — VACUUM file-size / page-count metrics; doltlite has no SQLite page
