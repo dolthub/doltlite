@@ -227,6 +227,7 @@ storage_format_contract_test.sh
 doltlite_parity.sh
 doltlite_commit.sh
 doltlite_commit_date.sh
+doltlite_commit_sign.sh
 doltlite_hashof_refs.sh
 doltlite_staging.sh
 doltlite_clean.sh

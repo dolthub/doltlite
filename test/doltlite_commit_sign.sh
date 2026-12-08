@@ -13,7 +13,7 @@ fail=0
 FAILED_NAMES=""
 
 check() {
-  local name="$1" expected="$2" actual="$3"
+  local name="$1" expected="$2" actual="${3//$'\r'/}"
   if [ "$expected" = "$actual" ]; then
     pass=$((pass+1))
   else
@@ -44,6 +44,17 @@ chmod +x "$SIGNER"
 BROKEN="$TMPROOT/broken.sh"
 printf '%s\n' '#!/bin/sh' 'cat >/dev/null' 'exit 3' > "$BROKEN"
 chmod +x "$BROKEN"
+WINDOWS=0
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    WINDOWS=1
+    "${CC:-gcc}" -O1 -o "$TMPROOT/signer.exe" "$(dirname "$0")/commit_sign_standin.c" \
+      || { echo "cannot build the stand-in signer"; exit 1; }
+    cp "$TMPROOT/signer.exe" "$TMPROOT/broken.exe"
+    SIGNER=$(cygpath -w "$TMPROOT/signer.exe")
+    BROKEN=$(cygpath -w "$TMPROOT/broken.exe")
+    ;;
+esac
 
 DB="$TMPROOT/a.db"
 export DOLTLITE_GPG_PROGRAM="$SIGNER"
@@ -104,6 +115,12 @@ check "unread_signature_column_runs_no_verifier" "3
 3" "$out"
 out=$("$DOLTLITE" "$DB" "SELECT signature FROM dolt_log WHERE message='unsigned';")
 check "dolt_log_signature_empty_when_unsigned" "" "$out"
+
+if [ "$WINDOWS" = 1 ]; then
+  printf '@echo FAKESIG\r\n' > "$TMPROOT/signer.cmd"
+  out=$(DOLTLITE_GPG_PROGRAM="$(cygpath -w "$TMPROOT/signer.cmd")" "$DOLTLITE" "$K" "INSERT INTO t VALUES(9); SELECT dolt_commit('-S','-am','nope');" 2>&1)
+  check_match "batch_file_signer_is_refused" "cannot run" "$out"
+fi
 
 echo
 echo "doltlite_commit_sign: $pass passed, $fail failed"
