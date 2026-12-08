@@ -1,5 +1,6 @@
 #include <limits.h>
 #include "sortkey.h"
+#include "prolly_stats.h"
 #include "vdbeInt.h"
 #include "lib/c_test_common.h"
 
@@ -1120,6 +1121,227 @@ static void testLastInsertRowidReuse(void){
   sqlite3_close(db);
 }
 
+static void testDecodeExactInt9Edges(void){
+  static const i64 aExact[] = {
+    0, 1, -1, 42, -42, 65536, -65536,
+    9007199254740992LL, -9007199254740992LL,
+    9007199254740994LL, -9007199254740994LL,
+    (-9223372036854775807LL - 1LL)
+  };
+  static const u64 aNonIntBits[] = {
+    0x3ff8000000000000ULL, /* +1.5 */
+    0xbfd0000000000000ULL, /* -0.25 */
+    0x7ff0000000000000ULL, /* +Inf */
+    0xfff0000000000000ULL, /* -Inf */
+    0x7ff8000000000000ULL, /* NaN */
+    0x43e0000000000000ULL, /* +2^63 (INT64_MAX + 1) */
+    0xc415af1d78b58c40ULL  /* -1e20 */
+  };
+  int i;
+
+  for(i=0; i<(int)(sizeof(aExact)/sizeof(aExact[0])); i++){
+    u8 aKey[18];
+    int nKey = 0;
+    i64 decoded = 0;
+    check("decode9_encode_ok", sortKeyFromInt64(aExact[i], aKey, &nKey)==SQLITE_OK);
+    check("decode9_len9", nKey==9 && aKey[0]==SORTKEY_NUM);
+    check("decode9_exact_match",
+          sortKeyDecodeExactInt9(aKey + 1, &decoded) && decoded==aExact[i]);
+  }
+  /* Wide int64s (INT64_MAX, 2^53+1, -2^53-1) must encode to 18 bytes. */
+  {
+    static const i64 aWide[] = {
+      9223372036854775807LL, 9007199254740993LL, -9007199254740993LL
+    };
+    for(i=0; i<(int)(sizeof(aWide)/sizeof(aWide[0])); i++){
+      u8 aKey[18];
+      int nKey = 0;
+      SortKeyField f;
+      check("decode9_wide_enc", sortKeyFromInt64(aWide[i], aKey, &nKey)==SQLITE_OK);
+      check("decode9_wide_len18", nKey==18);
+      check("decode9_wide_fieldat",
+            sortKeyFieldAt(aKey, nKey, 0, -1, &f, 0, 0)==SQLITE_OK
+            && f.eType==SORTKEY_NUM && !f.isReal && f.iVal==aWide[i]);
+    }
+  }
+  /* Fractional floats, Inf, NaN, and out-of-range doubles must return 0. */
+  for(i=0; i<(int)(sizeof(aNonIntBits)/sizeof(aNonIntBits[0])); i++){
+    u64 x = aNonIntBits[i];
+    u8 aEnc[8];
+    i64 out = 123;
+    if( x & ((u64)1 << 63) ) x = ~x;
+    else x ^= ((u64)1 << 63);
+    aEnc[0] = (u8)(x >> 56); aEnc[1] = (u8)(x >> 48);
+    aEnc[2] = (u8)(x >> 40); aEnc[3] = (u8)(x >> 32);
+    aEnc[4] = (u8)(x >> 24); aEnc[5] = (u8)(x >> 16);
+    aEnc[6] = (u8)(x >> 8);  aEnc[7] = (u8)(x);
+    check("decode9_reject_nonint", sortKeyDecodeExactInt9(aEnc, &out)==0);
+  }
+}
+
+static void testFieldAtAndOffsetFastPaths(void){
+  /* 1. All-ASC 9B numeric + trailing wide INT64_MAX: single parse, no double-parse. */
+  {
+    u8 aKey[36];
+    int n0 = 0, n1 = 0, n2 = 0, pos = 0;
+    SortKeyField f;
+    ProllyStats stats;
+    KeyInfo *pKi = allocKeyInfo(3, 0);
+    memset(&stats, 0, sizeof(stats));
+    sortKeyFromInt64(7, aKey, &n0);
+    sortKeyFromInt64(-99, aKey + n0, &n1);
+    sortKeyFromInt64(9223372036854775807LL, aKey + n0 + n1, &n2);
+    check("fast_skip_asc_prefix",
+          sortKeySkipAscPrefix(aKey, n0 + n1 + n2, 2, &pos)==1 && pos==n0 + n1);
+    check("fast_offset_asc",
+          sortKeyFieldOffset(aKey, n0 + n1 + n2, pKi, 2)==n0 + n1);
+    check("fast_fieldat_last_wide",
+          sortKeyFieldAt(aKey, n0 + n1 + n2, pKi, -1, &f, 0, &stats)==SQLITE_OK
+          && f.eType==SORTKEY_NUM && !f.isReal
+          && f.iVal==9223372036854775807LL);
+    check("fast_fieldat_no_double_parse", stats.nSortKeyParse==1);
+    /* Corrupt/extra trailing field when pKi->nAllField < actual fields:
+    ** sortKeyFieldAt(-1) must still return the true final field. */
+    {
+      KeyInfo *pSmall = allocKeyInfo(2, 0);
+      memset(&f, 0, sizeof(f));
+      check("fast_fieldat_extra_trailing",
+            sortKeyFieldAt(aKey, n0 + n1 + n2, pSmall, -1, &f, 0, 0)==SQLITE_OK
+            && f.eType==SORTKEY_NUM && !f.isReal
+            && f.iVal==9223372036854775807LL);
+      sqlite3_free(pSmall);
+    }
+    /* aSerial populated alongside iField==-1 without double-parse. */
+    {
+      u32 aSer[3] = {0, 0, 0};
+      memset(&stats, 0, sizeof(stats));
+      check("fast_fieldat_aserial",
+            sortKeyFieldAt(aKey, n0 + n1 + n2, pKi, -1, &f, aSer, &stats)==SQLITE_OK
+            && aSer[0]==6 && aSer[1]==6 && aSer[2]==6
+            && f.iVal==9223372036854775807LL
+            && stats.nSortKeyParse==3);
+    }
+    sqlite3_free(pKi);
+  }
+
+  /* 2. Mixed DESC numeric (10B exact & 18B wide), NULL, TEXT(with NUL), BLOB. */
+  {
+    u8 aFlags[3] = { KEYINFO_ORDER_DESC, KEYINFO_ORDER_DESC, 0 };
+    KeyInfo *pKi = allocKeyInfo(3, aFlags);
+    /* Build 3-col record: (-5, 9223372036854775807, 12345) */
+    static const u8 aRecDesc[] = {
+      4, 1, 6, 2,
+      0xfb,
+      0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x30, 0x39
+    };
+    u8 *pKey = 0;
+    int nKey = 0;
+    SortKeyField f;
+    ProllyStats stats;
+    memset(&stats, 0, sizeof(stats));
+    check("desc_encode_ok",
+          sortKeyFromRecordPrefixColl(aRecDesc, sizeof(aRecDesc), 0, pKi,
+                                      &pKey, &nKey)==SQLITE_OK);
+    check("desc_offset_col1", sortKeyFieldOffset(pKey, nKey, pKi, 1)==10);
+    check("desc_offset_col2", sortKeyFieldOffset(pKey, nKey, pKi, 2)==28);
+    check("desc_fieldat_last",
+          sortKeyFieldAt(pKey, nKey, pKi, -1, &f, 0, &stats)==SQLITE_OK
+          && f.eType==SORTKEY_NUM && !f.isReal && f.iVal==12345);
+    /* Col 0 skipped inline (10B DESC), col 1 parsed (18B DESC), col 2 parsed once. */
+    check("desc_fieldat_no_double_parse", stats.nSortKeyParse==2);
+    sqlite3_free(pKey);
+    sqlite3_free(pKi);
+  }
+}
+
+static void testRowidAndSeekSqlEdgeCases(void){
+  sqlite3 *db = 0;
+  check("sql_edge_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+
+  /* 1. Rowid table with boundary rowids (INT64_MIN, INT64_MAX, 2^53+1, 0, -1, 1)
+  **    and ASC, DESC, NULL, TEXT, BLOB, REAL secondary indexes. */
+  check("sql_edge_ddl1", sqlite3_exec(db,
+    "CREATE TABLE t1(id INTEGER PRIMARY KEY, a, b, payload TEXT);"
+    "CREATE INDEX t1_asc ON t1(a, b);"
+    "CREATE INDEX t1_desc ON t1(a DESC, b ASC);"
+    "INSERT INTO t1 VALUES(-9223372036854775808, 1, 10, 'min');"
+    "INSERT INTO t1 VALUES(-9007199254740993, 1, 20, 'neg_wide');"
+    "INSERT INTO t1 VALUES(-1, 1, 30, 'neg1');"
+    "INSERT INTO t1 VALUES(0, 1, 40, 'zero');"
+    "INSERT INTO t1 VALUES(1, 1, 50, 'one');"
+    "INSERT INTO t1 VALUES(9007199254740992, 1, 60, 'exact53');"
+    "INSERT INTO t1 VALUES(9007199254740993, 1, 70, 'pos_wide');"
+    "INSERT INTO t1 VALUES(9223372036854775807, 1, 80, 'max');"
+    "INSERT INTO t1 VALUES(100, NULL, 'txt', 'null_a');"
+    "INSERT INTO t1 VALUES(101, 1.5, X'00010200', 'float_blob');"
+    "INSERT INTO t1 VALUES(102, 'abc', 9223372036854775807, 'text_wide');",
+    0, 0, 0)==SQLITE_OK);
+  check("sql_edge_asc_range",
+        queryInt64(db,
+          "SELECT count(*) FROM t1 INDEXED BY t1_asc WHERE a=1 AND b BETWEEN 10 AND 80")==8);
+  check("sql_edge_asc_sum_id",
+        queryInt64(db,
+          "SELECT count(*) FROM t1 INDEXED BY t1_asc "
+          "WHERE a=1 AND id IN (-9223372036854775808, -9007199254740993, -1, 0, 1, "
+          "9007199254740992, 9007199254740993, 9223372036854775807)")==8);
+  check("sql_edge_desc_range",
+        queryInt64(db,
+          "SELECT count(*) FROM t1 INDEXED BY t1_desc WHERE a=1 AND b BETWEEN 10 AND 80")==8);
+  check("sql_edge_null_text_blob",
+        queryInt64(db,
+          "SELECT id FROM t1 INDEXED BY t1_asc WHERE a IS NULL AND b='txt'")==100
+        && queryInt64(db,
+          "SELECT id FROM t1 INDEXED BY t1_asc WHERE a=1.5 AND b=X'00010200'")==101
+        && queryInt64(db,
+          "SELECT id FROM t1 INDEXED BY t1_desc WHERE a='abc'")==102);
+
+  /* 2. WITHOUT ROWID tables (TEXT PK, composite ASC/DESC PK, BLOB PK)
+  **    exercising sqlite3BtreeProllyMovetoIndexPk + clean-tree SeekGE. */
+  check("sql_edge_ddl2", sqlite3_exec(db,
+    "CREATE TABLE wor_txt(id TEXT PRIMARY KEY, grp INT, v INT, p TEXT) WITHOUT ROWID;"
+    "CREATE INDEX wor_txt_idx ON wor_txt(grp, v);"
+    "INSERT INTO wor_txt VALUES('k01', 1, 10, 'p1'), ('k02', 1, 20, 'p2'), "
+    "  ('k03', 1, 30, 'p3'), ('k04', 2, 10, 'p4');"
+    "CREATE TABLE wor_comp(k1 INT, k2 TEXT, g INT, v INT, "
+    "  PRIMARY KEY(k1 DESC, k2 ASC)) WITHOUT ROWID;"
+    "CREATE INDEX wor_comp_idx ON wor_comp(g, v);"
+    "INSERT INTO wor_comp VALUES(10, 'a', 1, 5), (20, 'b', 1, 15), (30, 'c', 2, 25);"
+    "CREATE TABLE wor_blob(id BLOB PRIMARY KEY, g INT, v INT) WITHOUT ROWID;"
+    "CREATE INDEX wor_blob_idx ON wor_blob(g, v);"
+    "INSERT INTO wor_blob VALUES(X'0001', 1, 10), (X'000002', 1, 20), (X'ff', 2, 30);",
+    0, 0, 0)==SQLITE_OK);
+  check("sql_edge_wor_txt_seek",
+        queryInt64(db,
+          "SELECT sum(length(p)) FROM wor_txt INDEXED BY wor_txt_idx "
+          "WHERE grp=1 AND v BETWEEN 10 AND 30")==6);
+  check("sql_edge_wor_txt_miss",
+        queryInt64(db,
+          "SELECT count(*) FROM wor_txt INDEXED BY wor_txt_idx WHERE grp=99")==0);
+  check("sql_edge_wor_comp_seek",
+        queryInt64(db,
+          "SELECT sum(k1) FROM wor_comp INDEXED BY wor_comp_idx "
+          "WHERE g=1 AND v BETWEEN 5 AND 15")==30);
+  check("sql_edge_wor_blob_seek",
+        queryInt64(db,
+          "SELECT count(*) FROM wor_blob INDEXED BY wor_blob_idx "
+          "WHERE g=1 AND v BETWEEN 10 AND 20")==2);
+
+  /* 3. PRAGMA integrity_check across all tables/indexes. */
+  {
+    sqlite3_stmt *pStmt = 0;
+    check("sql_edge_ic_prep",
+          sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &pStmt, 0)==SQLITE_OK);
+    check("sql_edge_ic_ok",
+          sqlite3_step(pStmt)==SQLITE_ROW
+          && sqlite3_column_text(pStmt, 0)!=0
+          && strcmp((const char*)sqlite3_column_text(pStmt, 0), "ok")==0);
+    sqlite3_finalize(pStmt);
+  }
+
+  sqlite3_close(db);
+}
+
 int main(void){
   check("install_oom_getmalloc",
         sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK);
@@ -1135,5 +1357,8 @@ int main(void){
   testVarint32Overflow();
   testSinglePassDifferentialFuzz();
   testLastInsertRowidReuse();
+  testDecodeExactInt9Edges();
+  testFieldAtAndOffsetFastPaths();
+  testRowidAndSeekSqlEdgeCases();
   return dlTestSummary();
 }
