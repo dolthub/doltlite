@@ -497,8 +497,16 @@ static int nonlocalSync(sqlite3 *db){
   /* A statement stepped while another compiles (a virtual table connecting)
   ** must not sync: the compile has already resolved names by the old rules
   ** and would not be redone. The sync after the compile sees the change. */
-  if( db->init.busy || db->nVdbeExec>0 || db->pParse || db->nDb<1
-   || !doltliteNonlocalSlot(db) ) return 0;
+  if( db->init.busy || db->nVdbeExec>0 || db->pParse || db->nDb<1 ) return 0;
+  if( !doltliteNonlocalSlot(db) ){
+    if( DbHasProperty(db, 0, DB_SchemaLoaded) && db->aDb[0].pSchema ){
+      db->nonlocalNoRules.pSchema = db->aDb[0].pSchema;
+      db->nonlocalNoRules.iCookie = db->aDb[0].pSchema->schema_cookie;
+      db->nonlocalNoRules.iGen = db->aDb[0].pSchema->iGeneration;
+    }
+    db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
+    return 0;
+  }
   /* A checkout unloads the schema. Compiling would load it again, but with
   ** names still redirected by the rules of the branch just left. */
   if( !DbHasProperty(db, 0, DB_SchemaLoaded) ){
@@ -514,6 +522,7 @@ static int nonlocalSync(sqlite3 *db){
   if( pNo->pSchema==db->aDb[0].pSchema
    && pNo->iCookie==pNo->pSchema->schema_cookie
    && pNo->iGen==pNo->pSchema->iGeneration ){
+    db->nonlocalNoRules = *pNo;
     return 0;
   }
   p = nonlocalState(db, 0);
@@ -528,14 +537,20 @@ static int nonlocalSync(sqlite3 *db){
       nDetached = nonlocalDetachUnused(db, p);
       if( bHadRules || nDetached>0 ) nonlocalResetViews(db);
       p->bSyncing = 0;
+      if( p->nRule==0 && p->nAttach==0 ){
+        db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
+      }
       return bHadRules || nDetached>0;
     }
     pNo->pSchema = db->aDb[0].pSchema;
     pNo->iCookie = pNo->pSchema->schema_cookie;
     pNo->iGen = pNo->pSchema->iGeneration;
+    db->nonlocalNoRules = *pNo;
+    db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
     return 0;
   }
   pNo->pSchema = 0;
+  db->nonlocalNoRules.pSchema = 0;
   /* Compiling against a loaded schema opens no transaction, so a peer's
   ** change to the rules would otherwise reach this connection only when the
   ** statement runs, after its names were redirected by the old rules. */
@@ -588,6 +603,11 @@ static int nonlocalSync(sqlite3 *db){
   }
   nonlocalResetViews(db);
   p->bSyncing = 0;
+  if( p->nRule>0 || p->nAttach>0 ){
+    db->mDoltlitePending |= DOLTLITE_PEND_NONLOCAL;
+  }else{
+    db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
+  }
   return (bReload && bRuleChanged && !bPending)
       || db->nDb!=nAttach || nDetached>0 || nMissing!=0 || p->nMissing!=0
       || !DbHasProperty(db, 0, DB_SchemaLoaded);
