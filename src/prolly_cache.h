@@ -28,7 +28,6 @@ struct ProllyCacheEntry {
   u8 *aChunkCV;
   u8 nChunkCV;
   u8 bScanOnly;
-  u8 nPointHits;
   u8 bTransient : 1;
   u8 bAllowPrefix : 1;
   u8 bReadAheadUnused : 1;
@@ -36,13 +35,10 @@ struct ProllyCacheEntry {
   u8 bWideRow : 1;
   u8 bPointInternal : 1;
   u8 bInlineCV : 1;
-  u8 bBorrowed : 1;
   u32 iTouch;
   ProllyNode node;
-  union {
-    u8 *pPacked;
-    void *pBorrow;
-  } u;
+  u8 *pPacked;
+  void *pBorrow;
   ProllyCacheEntry *pLruNext;
   ProllyCacheEntry *pLruPrev;
 };
@@ -90,7 +86,6 @@ void prollyCacheSetChild(ProllyCache *cache, ProllyCacheEntry *pParent,
                          int slot, ProllyCacheEntry *pChild);
 void prollyCacheSetChunkCVs(ProllyCache *cache, ProllyCacheEntry *pEntry,
                             const u8 *aCVs, int nCVs);
-void prollyCacheBuildKeyWords(ProllyCache *cache, ProllyCacheEntry *pEntry);
 
 static SQLITE_INLINE i64 prollyCachePressureLimit(i64 nMaxByte){
   i64 a = nMaxByte - ((nMaxByte + 7) >> 3);
@@ -126,11 +121,6 @@ static SQLITE_INLINE ProllyCacheEntry *prollyCacheGetChild(
     if( cache->nScanHold ) cache->nScanHold--;
     if( pChild->bScanOnly & (PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP) ){
       pChild->bScanOnly &= (u8)~(PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP);
-    }
-    if( pChild->nPointHits<2 ){
-      if( ++pChild->nPointHits==2 ){
-        prollyCacheBuildKeyWords(cache, pChild);
-      }
     }
   }
   pChild->nRef++;

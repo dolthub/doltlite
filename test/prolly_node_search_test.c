@@ -1351,93 +1351,6 @@ static void testFindRunEndFixedLongTies(void){
   }
 }
 
-static void testSearchBlobVarWords(void){
-  ProllyCache cache;
-  int mode;
-  check("varwords_cache_init", prollyCacheInit(&cache, 4*1024*1024)==SQLITE_OK);
-  for(mode = 0; mode < 3; mode++){
-    ProllyNodeBuilder b;
-    u8 *pData = 0;
-    int nData = 0, rc = SQLITE_OK, i;
-    ProllyHash h;
-    ProllyCacheEntry *pEntry;
-    ProllyNode rawNode;
-
-    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
-    for(i = 0; i < 48; i++){
-      u8 key[40];
-      int nKey;
-      memset(key, 0, sizeof(key));
-      if( mode == 0 ){
-        /* minTail >= 8, variable lengths 10..26, embedded NULs & 8B prefix ties */
-        key[0] = 0x22; key[1] = 0x33;
-        key[2] = (u8)(i / 6);
-        key[3] = (u8)((i / 3) & 1);
-        key[10] = (u8)(i & 0xff);
-        nKey = 12 + (i % 15);
-      }else if( mode == 1 ){
-        /* minTail < 8 including empty key, short keys, and long ties */
-        if( i == 0 ){
-          nKey = 0;
-        }else if( i < 8 ){
-          key[0] = (u8)i;
-          nKey = i;
-        }else{
-          key[0] = 0x10;
-          key[1] = (u8)(i / 4);
-          key[8] = (u8)(i % 4);
-          nKey = 9 + (i % 7);
-        }
-      }else{
-        /* commonPrefixLen > 0 with mixed short (<8) and long (>=8) tails */
-        key[0] = 0xaa; key[1] = 0xbb; key[2] = 0xcc;
-        key[3] = (u8)(i / 3);
-        key[4] = (u8)(i % 3);
-        nKey = (i % 2 == 0) ? 5 : 15;
-      }
-      rc = prollyNodeBuilderAdd(&b, key, nKey, (const u8*)"v", 1);
-      check("varwords_add", rc==SQLITE_OK);
-    }
-    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
-    check("varwords_fin", rc==SQLITE_OK);
-    check("varwords_parse_raw", prollyNodeParse(&rawNode, pData, nData)==SQLITE_OK);
-    check("varwords_is_varlen", rawNode.fixedKeyLen == 0);
-    prollyHashCompute(pData, nData, &h);
-    {
-      u8 *pCopy = (u8*)sqlite3_malloc(nData + PROLLY_NODE_BUFFER_SLOP);
-      check("varwords_copy", pCopy!=0);
-      memcpy(pCopy, pData, (size_t)nData);
-      memset(pCopy + nData, 0, PROLLY_NODE_BUFFER_SLOP);
-      pEntry = prollyCachePutOwned(&cache, &h, pCopy, nData, &rc);
-      check("varwords_put", pEntry!=0 && rc==SQLITE_OK && pEntry->node.aKeyWord==0);
-      prollyCacheBuildKeyWords(&cache, pEntry);
-      check("varwords_built", pEntry->node.aKeyWord!=0);
-      for(i = 0; i < (int)rawNode.nItems; i++){
-        const u8 *pK;
-        int nK, t;
-        u8 q[44];
-        prollyNodeKey(&rawNode, i, &pK, &nK);
-        for(t = 0; t <= nK + 1; t++){
-          int rRaw = 0, rWord = 0, iRaw, iWord;
-          ProllyStats sRaw, sWord;
-          memset(&sRaw, 0, sizeof(sRaw));
-          memset(&sWord, 0, sizeof(sWord));
-          if( t > 0 && nK > 0 ) memcpy(q, pK, (size_t)(t < nK ? t : nK));
-          if( t > nK ) q[nK] = 0x00;
-          iRaw = prollyNodeSearchBlob(&rawNode, q, t, &rRaw, &sRaw);
-          iWord = prollyNodeSearchBlob(&pEntry->node, q, t, &rWord, &sWord);
-          check("varwords_search_exact",
-                iRaw == iWord && rRaw == rWord && sWord.nCompare <= sRaw.nCompare);
-        }
-      }
-      prollyCacheRelease(&cache, pEntry);
-    }
-    sqlite3_free(pData);
-    prollyNodeBuilderFree(&b);
-  }
-  prollyCacheFree(&cache);
-}
-
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1450,7 +1363,6 @@ int main(void){
   testKeys(1024, 64);
   testFixedKeyBlobSearch();
   testSearchBlobVarWordHoist();
-  testSearchBlobVarWords();
   testFindRunEndAndBuilderAddRun();
   testFindRunEndPrefixAndWordPaths();
   testFindRunEndFixedLongTies();
