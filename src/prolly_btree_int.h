@@ -872,7 +872,6 @@ int keyInfoHasUnsupportedCollation(const KeyInfo*, int);
 int unpackedRecordHasNocaseNul(const KeyInfo*, const UnpackedRecord*);
 int sortKeyFromUnpackedRecordBuffer(BtCursor*, UnpackedRecord*, int,
                                     u8**, int*, int*, u8**, int*);
-int sortKeyFromUnpackedForCount(BtCursor*, UnpackedRecord*, u8**, int*, int*);
 int cursorEnsureMaterialized(BtCursor *pCur, int bFaultOnErr);
 int tableEntryIsTableRoot(Btree*, struct TableEntry*, int*);
 int mergeLast(BtCursor *pCur, int *pRes);
