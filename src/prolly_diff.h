@@ -59,10 +59,8 @@ typedef struct DiffIterFrame DiffIterFrame;
 struct DiffIterFrame {
   ProllyHash oldHash;
   ProllyHash newHash;
-  ProllyNode oldNode;
-  ProllyNode newNode;
-  u8 *pOldData;
-  u8 *pNewData;
+  ProllyCacheEntry *pOldEntry;
+  ProllyCacheEntry *pNewEntry;
   int i;
   int j;
   int iPrefetched;
@@ -87,6 +85,13 @@ struct ProllyDiffIter {
   /* Cursors cover a bounded differing range; frames hold suspended
   ** internal-node walks above it. */
   u8 cursorsActive;
+  /* Direct pinned leaf pair walk: avoids freeing/re-fetching leaves and
+  ** allocating cursors for aligned differing level-0 pairs. */
+  u8 leavesActive;
+  ProllyCacheEntry *pLeafOld;
+  ProllyCacheEntry *pLeafNew;
+  int iLeafOld;
+  int iLeafNew;
   /* Only the row at pointKey is compared. */
   u8 pointOnly;
   i64 pointKey;
@@ -101,11 +106,14 @@ struct ProllyDiffIter {
 
   u8 *pKeyCopy;
   int nKeyCopy;
+  int nKeyCap;
 
   u8 *pOldValCopy;
   int nOldValCopy;
+  int nOldValCap;
   u8 *pNewValCopy;
   int nNewValCopy;
+  int nNewValCap;
 
   /* Heap prefetch workspace. Local diffs skip this entirely. */
   void *pPrefetchPairs;
@@ -127,9 +135,5 @@ int prollyDiffIterOpenIntKey(ProllyDiffIter *pIter, ChunkStore *pStore,
                        ProllyDiffCompare xEqual, void *pCompare, i64 intKey);
 int prollyDiffIterStep(ProllyDiffIter *pIter, ProllyDiffChange **ppChange);
 void prollyDiffIterClose(ProllyDiffIter *pIter);
-
-/* On SQLITE_OK *ppData owns the buffer (sqlite3_free); on error nothing is allocated. */
-int prollyFetchNode(ChunkStore *pStore, const ProllyHash *pHash,
-                    ProllyNode *pNode, u8 **ppData);
 
 #endif

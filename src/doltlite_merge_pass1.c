@@ -111,6 +111,14 @@ static int mergePass1CollectIndexes(
   return rc;
 }
 
+static int mergePass1HasIndexPatch(const MergeCatalogCtx *c, Pgno iTable){
+  int ip;
+  for(ip=0; ip<c->nPatches; ip++){
+    if( c->aPatches[ip].iTable==iTable ) return 1;
+  }
+  return 0;
+}
+
 static int mergePass1RecordIndexPatches(
   MergeCatalogCtx *c,
   MergeIndexInfo *aIdxInfo,
@@ -128,6 +136,15 @@ static int mergePass1RecordIndexPatches(
   }
   return SQLITE_OK;
 }
+
+int mergePass1TryFastMerge(
+  MergeCatalogCtx *c, const char *zName,
+  struct TableEntry *pOurs, struct TableEntry *pAnc,
+  const ProllyHash *pTheirsRoot, struct TableEntry *pTheirsEntry,
+  int ourSchemaChanged, int theirSchemaChanged,
+  MergeIndexInfo *aIdxInfo, int nIdxInfo,
+  ProllyHash *pMergedTableRoot, int *pHandled
+);
 
 static int mergePass1MergeTableData(
   MergeCatalogCtx *c,
@@ -157,13 +174,11 @@ static int mergePass1MergeTableData(
   rc = mergePass1CollectIndexes(c, zName, &aIdxInfo, &nIdxInfo);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( nIdxInfo==0
-   && !doltliteVirtualBaseMergeTouches(c->db, zName)
-   && canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
-    rc = prollyThreeWayMergeFast(
-      doltliteGetChunkStore(c->db), doltliteGetCache(c->db),
-      &pAnc->root, &pOurs->root, pTheirsRoot,
-      pOurs->flags, &mergedTableRoot, &handled);
+  if( canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
+    rc = mergePass1TryFastMerge(
+        c, zName, pOurs, pAnc, pTheirsRoot, pTheirsEntry,
+        ourSchemaChanged, theirSchemaChanged,
+        aIdxInfo, nIdxInfo, &mergedTableRoot, &handled);
     if( rc!=SQLITE_OK ){
       mergePass1FreeIdxInfo(aIdxInfo, nIdxInfo);
       return rc;
@@ -1182,6 +1197,19 @@ static int mergePass1FinishBothSides(
    || (zName && (s->oursChanged || s->theirsChanged
                  || s->ourSchemaChanged || s->theirSchemaChanged)
        && doltliteVirtualBaseMergeChecks(c->db, zName)) ){
+    /* When the owning table already computed and queued this index's
+    ** final merged root in c->aPatches, skip running a throw-away merge
+    ** on the index tree itself; mergePass1ApplyIndexPatches installs it. */
+    if( !zName && mergePass1HasIndexPatch(c, c->aOurs[iOurs].iTable) ){
+      struct TableEntry merged = *s->pMergeOurs;
+      if( s->schemaChoice==SCHEMA_MERGE_THEIRS
+       || (s->theirSchemaChanged && !s->ourSchemaChanged) ){
+        merged.schemaHash = theirsEntry->schemaHash;
+        merged.flags = theirsEntry->flags;
+      }
+      c->aMerged[(*c->pnMerged)++] = merged;
+      return SQLITE_OK;
+    }
     return mergePass1MergeTableData(
         c, zName, zLogicalName, s->pMergeOurs, s->pMergeAnc,
         s->pMergeTheirsRoot, s->ourSchemaChanged, s->theirSchemaChanged,

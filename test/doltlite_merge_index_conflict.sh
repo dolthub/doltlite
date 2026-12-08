@@ -911,4 +911,76 @@ MR|2|42
 V|1
 VA|t|2"
 
+# Fast-path secondary index merge across multiple index shapes (regular,
+# UNIQUE, partial, expression, NOCASE, DESC) matches REINDEX bit-for-bit.
+DB="$TMPROOT/fast_merge_multi_index.db"
+"$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1
+CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, u INT UNIQUE, s TEXT COLLATE NOCASE);
+CREATE INDEX ik_desc ON t(k DESC);
+CREATE INDEX ipart ON t(k) WHERE k % 3 = 0;
+CREATE INDEX iexpr ON t(k + 10);
+CREATE INDEX is_nc ON t(s);
+INSERT INTO t(id,k,u,s)
+  WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<400)
+  SELECT i, (i * 17) % 1000, i * 10, 'Val_' || i FROM c;
+SELECT dolt_commit('-Am','base');
+SELECT dolt_branch('feat');
+SELECT dolt_checkout('feat');
+UPDATE t SET k = k + 3, u = u + 1, s = 'Feat_' || id WHERE id % 2 = 0;
+DELETE FROM t WHERE id IN (4, 8, 12);
+INSERT INTO t VALUES (501, 333, 5010, 'FeatNew');
+SELECT dolt_commit('-Am','feat');
+SELECT dolt_checkout('main');
+UPDATE t SET k = k + 5, u = u + 2, s = 'Main_' || id WHERE id % 2 = 1;
+DELETE FROM t WHERE id IN (3, 7, 11);
+INSERT INTO t VALUES (502, 666, 5020, 'MainNew');
+SELECT dolt_commit('-Am','main');
+SELECT dolt_merge('feat');
+EOF
+out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM t;
+SELECT count(*) FROM t INDEXED BY ik_desc WHERE k >= 0;
+SELECT count(*) FROM t NOT INDEXED WHERE k % 3 = 0;
+SELECT count(*) FROM t INDEXED BY ipart WHERE k % 3 = 0;
+SELECT count(*) FROM t INDEXED BY iexpr WHERE (k + 10) >= 0;
+SELECT count(*) FROM t INDEXED BY is_nc WHERE s >= '';
+PRAGMA integrity_check;")
+dltest_assert_equal "fast_merge_multi_index_counts_and_integrity" "$out" "396
+396
+132
+132
+396
+396
+ok"
+"$DOLTLITE" "$DB" "REINDEX t;" >/dev/null 2>&1
+out=$("$DOLTLITE" "$DB" "SELECT count(*) FROM dolt_status;")
+dltest_assert_equal "fast_merge_multi_index_bit_identical_to_reindex" "$out" "0"
+
+# Fast-path UNIQUE secondary index merge still surfaces cross-branch collisions.
+DB="$TMPROOT/fast_merge_unique_violation.db"
+out=$("$DOLTLITE" "$DB" <<'EOF' 2>/dev/null
+CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, k INT);
+CREATE INDEX ik ON t(k);
+INSERT INTO t(id,u,k)
+  WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<200)
+  SELECT i, i, i * 3 FROM c;
+SELECT dolt_commit('-Am','base');
+SELECT dolt_branch('feat');
+SELECT dolt_checkout('feat');
+INSERT INTO t VALUES (301, 9999, 11);
+SELECT dolt_commit('-Am','feat');
+SELECT dolt_checkout('main');
+INSERT INTO t VALUES (302, 9999, 22);
+SELECT dolt_commit('-Am','main');
+BEGIN;
+SELECT dolt_merge('feat');
+SELECT 'CV|' || "table" || '|' || num_violations FROM dolt_constraint_violations;
+SELECT 'ROW|' || id || '|' || u FROM dolt_constraint_violations_t ORDER BY id;
+ROLLBACK;
+EOF
+)
+out=$(printf '%s\n' "$out" | grep -E '^(CV|ROW)\|')
+dltest_assert_equal "fast_merge_unique_violation_detected" "$out" "CV|t|2
+ROW|301|9999
+ROW|302|9999"
+
 dltest_finish
