@@ -1438,8 +1438,8 @@ int chunkStoreClose(ChunkStore *cs){
   chunkStagingCloseSpill(&cs->staging);
   csPendHTClear(cs);
   csRecentHTClear(cs);
-  sqlite3_free(cs->staging.pWriteBuf);
   csMemSegFreeAll(cs);
+  sqlite3_free(cs->staging.pWriteBuf);
   csFreeRefsState(cs);
   csDropTxnSequences(cs);
   chunkStoreFreeWsBranches(cs);

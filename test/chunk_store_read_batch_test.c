@@ -327,6 +327,115 @@ static void testDeferredOpenGet(void){
   dlTestRemoveDb(zPath);
 }
 
+static void testStagingHTAndMemSlab(void){
+  ChunkStore cs;
+  ProllyHash aCommit[120];
+  ProllyHash aPend[96];
+  ProllyHash hMissing;
+  u8 buf[128];
+  const u8 *pBorrow = 0;
+  void *pSeg = 0;
+  int nBorrow = 0;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  int i, j, has, rc, nSegAfterSeed;
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", SQLITE_OPEN_CREATE);
+  check("slab_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  /* Seed an initial index so small commits stay on the recent fast path. */
+  for(i=0; i<40; i++){
+    memset(buf, (u8)(i + 1), sizeof(buf));
+    buf[0] = (u8)i;
+    buf[1] = 0x11;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aCommit[0]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("slab_seed_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("slab_seed_commit", rc==SQLITE_OK && cs.index.nIndex==40);
+  nSegAfterSeed = cs.staging.nMemSeg;
+
+  /* 80 small commits pack into the active slab and keep recentHT synced. */
+  for(i=0; i<80; i++){
+    memset(buf, (u8)(i + 5), sizeof(buf));
+    buf[0] = (u8)i;
+    buf[1] = 0x22;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aCommit[i]);
+    if( rc==SQLITE_OK ) rc = chunkStoreCommit(&cs);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("slab_small_commits", rc==SQLITE_OK && cs.staging.nRecent==80);
+  check("slab_reused_without_per_commit_seg",
+        cs.staging.nMemSeg <= nSegAfterSeed + 2);
+  check("slab_recent_ht_synced",
+        cs.staging.recentHT.aBucket!=0
+        && cs.staging.recentHT.nBuilt==cs.staging.nRecent
+        && cs.staging.recentHT.aBloom!=0);
+
+  /* Borrow directly from active slab and verify trailing zero pad. */
+  rc = chunkStoreBorrow(&cs, &aCommit[79], &pBorrow, &nBorrow, &pSeg);
+  {
+    int padOk = 1;
+    if( rc==SQLITE_OK ){
+      for(j=0; j<CHUNK_STORE_BORROW_PAD; j++){
+        if( pBorrow[nBorrow + j]!=0 ) padOk = 0;
+      }
+    }
+    check("slab_active_borrow",
+          rc==SQLITE_OK && pBorrow!=0 && pSeg!=0
+          && nBorrow==(int)sizeof(buf) && pBorrow[0]==79 && padOk);
+  }
+
+  /* Verify recentHT + Bloom hits and misses. */
+  prollyHashCompute((const u8*)"absent-chunk-key", 16, &hMissing);
+  has = 1;
+  check("slab_recent_absent",
+        chunkStoreHas(&cs, &hMissing, &has)==SQLITE_OK && has==0);
+  has = 0;
+  check("slab_recent_present",
+        chunkStoreHas(&cs, &aCommit[79], &has)==SQLITE_OK && has==1);
+
+  /* Stage 96 pending chunks to exercise inline pendingHT + Bloom updates. */
+  for(i=0; i<96; i++){
+    memset(buf, (u8)(i + 9), sizeof(buf));
+    buf[0] = (u8)i;
+    buf[1] = 0x33;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aPend[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("slab_pending_stage",
+        rc==SQLITE_OK && cs.staging.nPending==96
+        && cs.staging.pendingHT.aBucket!=0
+        && cs.staging.pendingHT.nBuilt==96
+        && cs.staging.pendingHT.aBloom!=0);
+  has = 0;
+  check("slab_pending_present",
+        chunkStoreHas(&cs, &aPend[95], &has)==SQLITE_OK && has==1);
+  has = 1;
+  check("slab_pending_absent",
+        chunkStoreHas(&cs, &hMissing, &has)==SQLITE_OK && has==0);
+
+  /* Rollback discards uncommitted tail while preserving committed active slab. */
+  chunkStoreRollback(&cs);
+  has = 1;
+  check("slab_rb_clears_pending",
+        cs.staging.nPending==0
+        && cs.staging.pendingHT.nBuilt==0
+        && cs.staging.nWriteBuf==cs.staging.nCommittedWriteBuf
+        && chunkStoreHas(&cs, &aPend[95], &has)==SQLITE_OK && has==0);
+  has = 0;
+  check("slab_rb_keeps_committed",
+        chunkStoreHas(&cs, &aCommit[79], &has)==SQLITE_OK && has==1);
+
+  /* Borrowed active segment survives store close until released. */
+  chunkStoreClose(&cs);
+  check("slab_borrow_survives_close", pBorrow!=0 && pBorrow[0]==79);
+  chunkStoreBorrowRelease(pSeg);
+  check("slab_no_leak", sqlite3_memory_used()==memBefore);
+}
+
 int main(void){
   sqlite3_mem_methods methods;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &allocator)!=SQLITE_OK ) return 1;
@@ -338,6 +447,7 @@ int main(void){
   testFile();
   testMemory();
   testDeferredOpenGet();
+  testStagingHTAndMemSlab();
   sqlite3_shutdown();
   return dlTestSummary();
 }
