@@ -15,9 +15,25 @@ struct ProllyHash {
   u8 data[PROLLY_HASH_SIZE];
 };
 
+typedef struct ProllyDirtyHashItem ProllyDirtyHashItem;
+struct ProllyDirtyHashItem {
+  const u8 *pData;
+  int nData;
+  const u8 *aOldCVs;
+  int nOldCVs;
+  u64 dirtyMask;
+  ProllyHash *pOutHash;
+  u8 *aOutCVs;
+  int maxOutCVs;
+  int nOutCVs;
+};
+
 void prollyHashCompute(const void *pData, int nData, ProllyHash *pOut);
 void prollyHashComputeMany(const u8 *const *apData, const int *anData, int n,
                            ProllyHash *aOut);
+void prollyHashComputeManyWithCVs(const u8 *const *apData, const int *anData,
+                                  int n, ProllyHash *aOut,
+                                  u8 *const *apCVs, int maxCVs, int *anCVs);
 void prollyHashComputeZeroTail(const void *pData, int nData, sqlite3_int64 nZeroTail,
                                ProllyHash *pOut);
 int prollyHashComputeWithCVs(const void *pData, int nData, ProllyHash *pOut,
@@ -27,6 +43,7 @@ void prollyHashRehashDirty(const void *pData, int nData, u8 *aCVs,
 int prollyHashComputePatched(const void *pData, int nData,
                              const u8 *aOldCVs, int nOldCVs, u64 dirtyMask,
                              ProllyHash *pOut, u8 *aCVs, int maxCVs);
+void prollyHashRehashDirtyMany(ProllyDirtyHashItem *aItems, int n);
 
 int prollyHashCompare(const ProllyHash *a, const ProllyHash *b);
 

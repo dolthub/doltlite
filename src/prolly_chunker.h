@@ -29,6 +29,8 @@ struct ProllyChunkerLeaf {
   int nData;
   int iItem;
   u8 bCache;
+  ProllyCacheEntry *pOldEntry;
+  u64 dirtyMask;
 };
 
 /* Leaves whose hashes are still zero in the level-1 builder. They are hashed
@@ -71,7 +73,22 @@ int prollyChunkerAddAtLevelWithCount(ProllyChunker *ch, int level,
 
 int prollyChunkerAddLeafNode(ProllyChunker *ch,
                              const u8 *pKey, int nKey,
-                             u8 *pData, int nData, u64 nItems);
+                             u8 *pData, int nData, u64 nItems,
+                             ProllyCacheEntry *pOldEntry,
+                             u64 dirtyMask);
+int prollyChunkerAddLeafRun(ProllyChunker *pCh, const ProllyNode *pLeaf,
+                            int j, int runEnd);
+int prollyChunkerWriteNodeEx(ChunkStore *pStore, ProllyCache *pCache,
+                             ProllyCacheEntry *pOld, u64 dirtyMask,
+                             const ProllyNode *pParsed, u8 *pData, int nData,
+                             ProllyHash *pHash);
+int prollyChunkerWriteNodePair(
+  ChunkStore *pStore, ProllyCache *pCache,
+  ProllyCacheEntry *pOld0, u64 dirty0, const ProllyNode *pParsed0,
+  u8 *pData0, int nData0, ProllyHash *pHash0,
+  ProllyCacheEntry *pOld1, u64 dirty1, const ProllyNode *pParsed1,
+  u8 *pData1, int nData1, ProllyHash *pHash1
+);
 
 int prollyChunkerLevelsBelowEmpty(const ProllyChunker *ch, int level);
 
@@ -83,6 +100,15 @@ int prollyNodeHasSameChunkShape(const ProllyNode *pNode,
 int prollyLeafEditKeepsChunkShape(
   const ProllyNode *pLeaf, int delIdx, int insIdx, int insRes,
   const u8 *pInsKey, int nInsKey, int nInsVal, int requireFinalBoundary
+);
+int prollyLeafMultiReplaceKeepsChunkShape(
+  const ProllyNode *pLeaf, const int *aIdx, const int *aNewValLen,
+  int nEdits, int requireFinalBoundary
+);
+int prollyLeafSpliceMultiReplace(
+  const ProllyNode *pLeaf, u8 flags,
+  const int *aIdx, const u8 *const *apVal, const int *anVal, int nEdits,
+  u8 **ppData, int *pnData, u64 *pDirty
 );
 
 #endif
