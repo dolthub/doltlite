@@ -736,55 +736,205 @@ int prollyCursorSeekInt(ProllyCursor *cur, i64 intKey, int *pRes){
   return cursorSeekDescend(cur, pEntry, 1, intKey, 0, 0, pRes);
 }
 
+static SQLITE_INLINE void cursorNodeKeyInline(
+  const ProllyNode *pNode,
+  int i,
+  const u8 **ppKey,
+  int *pnKey
+){
+  assert( i>=0 && i<(int)pNode->nItems );
+  if( pNode->fixedKeyLen > 0 ){
+    *ppKey = pNode->pKeyData + (size_t)i * (size_t)pNode->fixedKeyLen;
+    *pnKey = (int)pNode->fixedKeyLen;
+  }else{
+    u32 off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
+    u32 off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
+    *ppKey = pNode->pKeyData + off0;
+    *pnKey = (int)(off1 - off0);
+  }
+}
+
+static SQLITE_INLINE int cursorKeyCmpInline(
+  const u8 *pA, int nA, const u8 *pB, int nB
+){
+  int n = nA < nB ? nA : nB;
+  if( n >= 8 ){
+    if( n <= 64 ){
+      int off = 0;
+      do{
+        u64 a = PROLLY_GET_BE64(pA + off);
+        u64 b = PROLLY_GET_BE64(pB + off);
+        if( a != b ) return a < b ? -1 : 1;
+        off += 8;
+      }while( off + 8 <= n );
+      if( off < n ){
+        u64 a = PROLLY_GET_BE64(pA + n - 8);
+        u64 b = PROLLY_GET_BE64(pB + n - 8);
+        if( a != b ) return a < b ? -1 : 1;
+      }
+      return nA - nB;
+    }
+    {
+      int c = memcmp(pA, pB, (size_t)n);
+      if( c ) return c;
+      return nA - nB;
+    }
+  }
+  if( n >= 4 ){
+    u32 a = PROLLY_GET_BE32(pA);
+    u32 b = PROLLY_GET_BE32(pB);
+    if( a != b ) return a < b ? -1 : 1;
+    if( n > 4 ){
+      a = PROLLY_GET_BE32(pA + n - 4);
+      b = PROLLY_GET_BE32(pB + n - 4);
+      if( a != b ) return a < b ? -1 : 1;
+    }
+    return nA - nB;
+  }
+  while( n > 0 ){
+    if( *pA != *pB ) return (int)*pA - (int)*pB;
+    pA++;
+    pB++;
+    n--;
+  }
+  return nA - nB;
+}
+
+static SQLITE_INLINE int cursorLeafCmp(
+  const ProllyNode *pNode,
+  int idx,
+  const u8 *pKey,
+  int nKey,
+  ProllyStats *pStats
+){
+  const u8 *pBound;
+  int nBound;
+  cursorNodeKeyInline(pNode, idx, &pBound, &nBound);
+  prollyStatAdd(pStats, nCompare, 1);
+  return cursorKeyCmpInline(pKey, nKey, pBound, nBound);
+}
+
+static int cursorSeekInCurrentLeaf(
+  ProllyCursor *cur,
+  ProllyCacheEntry *pEntry,
+  const u8 *pKey,
+  int nKey,
+  ProllyStats *pStats,
+  int *pRes,
+  int *pHit
+){
+  const ProllyNode *pNode = &pEntry->node;
+  int nItems = (int)pNode->nItems;
+  int leafIdx = cur->aLevel[cur->iLevel].idx;
+  int c;
+
+  *pHit = 0;
+  c = cursorLeafCmp(pNode, leafIdx, pKey, nKey, pStats);
+  if( c==0 ){
+    cur->nFarSeek = 0;
+    *pRes = 0;
+    *pHit = 1;
+    return SQLITE_OK;
+  }
+  if( c>0 ){
+    int lo;
+    int hi = -1;
+    int step;
+    if( leafIdx>=nItems-1 ) return SQLITE_OK;
+    c = cursorLeafCmp(pNode, leafIdx+1, pKey, nKey, pStats);
+    if( c<=0 ){
+      cur->nFarSeek = 0;
+      *pHit = 1;
+      return finalizeSeekOnLeaf(cur, pEntry, leafIdx+1, c, pRes);
+    }
+    lo = leafIdx + 1;
+    if( lo>=nItems-1 ) return SQLITE_OK;
+    /* Confirm target lies within this leaf before galloping so scattered
+    ** out-of-leaf seeks exit in at most 3 comparisons. */
+    c = cursorLeafCmp(pNode, nItems-1, pKey, nKey, pStats);
+    if( c>0 ) return SQLITE_OK;
+    if( c==0 ){
+      cur->nFarSeek = 0;
+      *pHit = 1;
+      return finalizeSeekOnLeaf(cur, pEntry, nItems-1, 0, pRes);
+    }
+    for(step=1; step<=8; step<<=1){
+      int probe = lo + step;
+      if( probe>=nItems-1 ){
+        hi = nItems - 1;
+        break;
+      }
+      c = cursorLeafCmp(pNode, probe, pKey, nKey, pStats);
+      if( c==0 ){
+        cur->nFarSeek = 0;
+        *pHit = 1;
+        return finalizeSeekOnLeaf(cur, pEntry, probe, 0, pRes);
+      }
+      if( c<0 ){
+        hi = probe;
+        break;
+      }
+      lo = probe;
+    }
+    if( hi>=0 ){
+      int bLo = lo + 1;
+      int bHi = hi;
+      while( bLo<bHi ){
+        int mid = bLo + ((bHi - bLo) >> 1);
+        c = cursorLeafCmp(pNode, mid, pKey, nKey, pStats);
+        if( c==0 ){
+          cur->nFarSeek = 0;
+          *pHit = 1;
+          return finalizeSeekOnLeaf(cur, pEntry, mid, 0, pRes);
+        }
+        if( c>0 ){
+          bLo = mid + 1;
+        }else{
+          bHi = mid;
+        }
+      }
+      cur->nFarSeek = 0;
+      *pHit = 1;
+      return finalizeSeekOnLeaf(cur, pEntry, bLo, -1, pRes);
+    }
+  }else{
+    if( leafIdx==0 ) return SQLITE_OK;
+    c = cursorLeafCmp(pNode, 0, pKey, nKey, pStats);
+    if( c<0 ) return SQLITE_OK;
+    if( c==0 ){
+      cur->nFarSeek = 0;
+      *pHit = 1;
+      return finalizeSeekOnLeaf(cur, pEntry, 0, 0, pRes);
+    }
+  }
+  {
+    int leafRes = 0;
+    leafIdx = prollyNodeSearchBlob(pNode, pKey, nKey, &leafRes, pStats);
+    cur->nFarSeek = 0;
+    *pHit = 1;
+    return finalizeSeekOnLeaf(cur, pEntry, leafIdx, leafRes, pRes);
+  }
+}
+
 int prollyCursorSeekBlob(ProllyCursor *cur,
                          const u8 *pKey, int nKey, int *pRes){
   ProllyCacheEntry *pEntry;
-  int leafRes;
-  int leafIdx;
   ProllyStats *pStats;
-  ProllyCacheEntry *pPrevLeaf;
 
   pStats = cur->pCache ? cur->pCache->pStats : 0;
   pEntry = cursorCurrentLeaf(cur);
-  pPrevLeaf = pEntry;
-  /* Probing the current leaf costs a scattered seek up to four wasted
+  /* Probing the current leaf costs a scattered seek up to three wasted
   ** comparisons, so it is skipped while recent seeks keep changing leaf.
   ** A tree of a few leaves is exempt: there even a random key often falls
   ** in the current one. */
   if( pEntry && pEntry->node.nItems>0
    && (cur->iLevel<2 || cur->nFarSeek<PROLLY_CURSOR_FAR_SEEKS) ){
-    const u8 *pBound;
-    int nBound;
-    leafIdx = cur->aLevel[cur->iLevel].idx;
-    prollyNodeKey(&pEntry->node, leafIdx, &pBound, &nBound);
-    prollyStatAdd(pStats, nCompare, 1);
-    leafRes = prollyKeyCmp(pKey, nKey, pBound, nBound);
-    if( leafRes==0 ){
-      *pRes = 0;
-      return SQLITE_OK;
-    }
-    if( leafRes>0 && leafIdx<pEntry->node.nItems-1 ){
-      prollyNodeKey(&pEntry->node, leafIdx+1, &pBound, &nBound);
-      prollyStatAdd(pStats, nCompare, 1);
-      leafRes = prollyKeyCmp(pKey, nKey, pBound, nBound);
-      if( leafRes<=0 ){
-        return finalizeSeekOnLeaf(cur, pEntry, leafIdx+1, leafRes, pRes);
-      }
-    }
-    prollyNodeKey(&pEntry->node, 0, &pBound, &nBound);
-    prollyStatAdd(pStats, nCompare, 1);
-    if( prollyKeyCmp(pKey, nKey, pBound, nBound)>=0 ){
-      prollyNodeKey(&pEntry->node, pEntry->node.nItems-1, &pBound, &nBound);
-      prollyStatAdd(pStats, nCompare, 1);
-      if( prollyKeyCmp(pKey, nKey, pBound, nBound)<=0 ){
-        leafIdx = prollyNodeSearchBlob(&pEntry->node, pKey, nKey, &leafRes,
-                                       pStats);
-        return finalizeSeekOnLeaf(cur, pEntry, leafIdx, leafRes, pRes);
-      }
-    }
+    int hit = 0;
+    int rc = cursorSeekInCurrentLeaf(cur, pEntry, pKey, nKey, pStats, pRes, &hit);
+    if( rc!=SQLITE_OK || hit ) return rc;
   }
 
-  return cursorSeekDescend(cur, pPrevLeaf, 0, 0, pKey, nKey, pRes);
+  return cursorSeekDescend(cur, pEntry, 0, 0, pKey, nKey, pRes);
 }
 
 int prollyCursorIsValid(ProllyCursor *cur){

@@ -1213,8 +1213,8 @@ static int indexMovetoTryExactTree(
 ){
   int rc;
   *pDone = 0;
-  if( exactOnly && bCheckAboveRoot
-   && keyAboveLoadedRoot(pCur, pSortKey, nSortKey) ){
+  if( exactOnly && (isDeleted || (bCheckAboveRoot
+      && keyAboveLoadedRoot(pCur, pSortKey, nSortKey))) ){
     pCur->eState = CURSOR_INVALID;
     *pRes = -1;
     *pDone = 1;
@@ -1425,9 +1425,14 @@ static int prollyIndexMoveto(
         pCur, pIdxKey, &nSeekKeyField, &nSortKey, &pSortKey, &exactMutMapKey);
     if( rc!=SQLITE_OK ) return rc;
 
-    rc = indexMovetoCustomCollation(
-        pCur, pTE, pIdxKey, nSeekKeyField, exactMutMapKey, pRes, &done);
-    if( rc!=SQLITE_OK || done ) return rc;
+    if( pCur->pKeyInfo
+     && (cursorKeyInfoFlags(pCur) & (CUR_KI_HAS_UNSUPPORTED_COLL
+                                    |CUR_KI_HAS_NOCASE
+                                    |CUR_KI_ASC_BEFORE_DESC))!=0 ){
+      rc = indexMovetoCustomCollation(
+          pCur, pTE, pIdxKey, nSeekKeyField, exactMutMapKey, pRes, &done);
+      if( rc!=SQLITE_OK || done ) return rc;
+    }
 
     if( nSeekKeyField>0 && nSeekKeyField==(int)pIdxKey->nField
      && pIdxKey->default_rc<0 ){
@@ -1438,7 +1443,8 @@ static int prollyIndexMoveto(
     exactOnly = exactOnly && pIdxKey->default_rc==0
         && cursorIsExactFullKey(pCur, (int)pIdxKey->nField, exactMutMapKey);
 
-    if( !pCur->pMutMap && (!pTE || !pTE->pPending) ){
+    if( (!pCur->pMutMap || prollyMutMapIsEmpty(pCur->pMutMap))
+     && (!pTE || !pTE->pPending || pTE->pPending==pCur->pMutMap) ){
       if( !exactOnly
        && nSeekKeyField>0 && nSeekKeyField==(int)pIdxKey->nField
        && pIdxKey->default_rc>=0 ){

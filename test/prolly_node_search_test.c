@@ -1285,6 +1285,178 @@ static void testSpliceLeafReplaceExact(void){
   prollyNodeBuilderFree(&b);
 }
 
+static void testCursorBlobForwardGallop(void){
+  ChunkStore cs;
+  ProllyCache cache;
+  ProllyCursor cur;
+  ProllyHash aLeaf[6], aMid[2], root, singleLeaf;
+  ProllyNodeBuilder b;
+  u8 *pData = 0;
+  int nData = 0;
+  u8 v[1] = { 'v' };
+  char key[40];
+  int li, i, stride, rc, res;
+  const int perLeaf = 64;
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0);
+  check("gallop_open_store", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+  rc = prollyCacheInit(&cache, 64*4096);
+  check("gallop_init_cache", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ chunkStoreClose(&cs); return; }
+
+  for(li=0; li<6; li++){
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(i=0; i<perLeaf; i++){
+      int id = (li*perLeaf + i)*2 + 2;
+      sqlite3_snprintf(sizeof(key), key, "k%031x", id);
+      check("gallop_add_leaf",
+            prollyNodeBuilderAdd(&b, (const u8*)key, 32, v, 1)==SQLITE_OK);
+    }
+    check("gallop_fin_leaf", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    check("gallop_put_leaf", chunkStorePut(&cs, pData, nData, &aLeaf[li])==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+  }
+  for(i=0; i<2; i++){
+    int j;
+    prollyNodeBuilderInit(&b, 1, PROLLY_NODE_BLOBKEY);
+    for(j=0; j<3; j++){
+      int idx = i*3 + j;
+      int maxId = (idx*perLeaf + perLeaf - 1)*2 + 2;
+      sqlite3_snprintf(sizeof(key), key, "k%031x", maxId);
+      check("gallop_add_mid",
+            prollyNodeBuilderAdd(&b, (const u8*)key, 32,
+                                 aLeaf[idx].data, PROLLY_HASH_SIZE)==SQLITE_OK);
+    }
+    check("gallop_fin_mid", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    check("gallop_put_mid", chunkStorePut(&cs, pData, nData, &aMid[i])==SQLITE_OK);
+    sqlite3_free(pData); pData = 0;
+  }
+  prollyNodeBuilderInit(&b, 2, PROLLY_NODE_BLOBKEY);
+  sqlite3_snprintf(sizeof(key), key, "k%031x", (3*perLeaf - 1)*2 + 2);
+  check("gallop_add_root0",
+        prollyNodeBuilderAdd(&b, (const u8*)key, 32, aMid[0].data, PROLLY_HASH_SIZE)==SQLITE_OK);
+  sqlite3_snprintf(sizeof(key), key, "k%031x", (6*perLeaf - 1)*2 + 2);
+  check("gallop_add_root1",
+        prollyNodeBuilderAdd(&b, (const u8*)key, 32, aMid[1].data, PROLLY_HASH_SIZE)==SQLITE_OK);
+  check("gallop_fin_root", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+  prollyNodeBuilderFree(&b);
+  check("gallop_put_root", chunkStorePut(&cs, pData, nData, &root)==SQLITE_OK);
+  sqlite3_free(pData); pData = 0;
+
+  /* Test strides 1, 2, 3, 4, 5, 7, 8, 12, 16, 25 across all 6 leaves (exact + miss). */
+  {
+    static const int aStride[] = { 1, 2, 3, 4, 5, 7, 8, 12, 16, 25 };
+    int si;
+    prollyCursorInit(&cur, &cs, &cache, &root, PROLLY_NODE_BLOBKEY);
+    for(si=0; si<(int)(sizeof(aStride)/sizeof(aStride[0])); si++){
+      int pos;
+      stride = aStride[si];
+      sqlite3_snprintf(sizeof(key), key, "k%031x", 2);
+      rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+      check("gallop_start_exact", rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur));
+      for(pos=stride; pos<6*perLeaf; pos+=stride){
+        const u8 *pK;
+        int nK;
+        int id = pos*2 + 2;
+        char expKey[40];
+        sqlite3_snprintf(sizeof(expKey), expKey, "k%031x", id);
+        /* In-between miss (id - 1) must land on id with res == 1 */
+        sqlite3_snprintf(sizeof(key), key, "k%031x", id - 1);
+        rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+        prollyCursorKey(&cur, &pK, &nK);
+        check("gallop_miss_land",
+              rc==SQLITE_OK && res==1 && nK==32 && memcmp(pK, expKey, 32)==0);
+        /* Exact match on id (same position, c == 0) */
+        rc = prollyCursorSeekBlob(&cur, (const u8*)expKey, 32, &res);
+        prollyCursorKey(&cur, &pK, &nK);
+        check("gallop_exact_same",
+              rc==SQLITE_OK && res==0 && nK==32 && memcmp(pK, expKey, 32)==0);
+      }
+      /* Verify nFarSeek stayed reset after crossing >3 leaves sequentially */
+      check("gallop_farseek_reset", cur.nFarSeek==0);
+      /* Backward seeks: to index 0 of current leaf, before leaf, and middle */
+      sqlite3_snprintf(sizeof(key), key, "k%031x", (5*perLeaf)*2 + 2);
+      rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+      check("gallop_back_leaf0", rc==SQLITE_OK && res==0);
+      sqlite3_snprintf(sizeof(key), key, "k%031x", 1);
+      rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+      check("gallop_before_all", rc==SQLITE_OK && res==1);
+      sqlite3_snprintf(sizeof(key), key, "k%031x", (6*perLeaf)*2 + 99);
+      rc = prollyCursorSeekBlob(&cur, (const u8*)key, 32, &res);
+      check("gallop_after_all", rc==SQLITE_OK && res==-1);
+    }
+    prollyCursorClose(&cur);
+  }
+
+  /* Single-item leaf edge case (nItems == 1) */
+  prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+  check("gallop_1_add", prollyNodeBuilderAdd(&b, (const u8*)"mid", 3, v, 1)==SQLITE_OK);
+  check("gallop_1_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+  prollyNodeBuilderFree(&b);
+  check("gallop_1_put", chunkStorePut(&cs, pData, nData, &singleLeaf)==SQLITE_OK);
+  sqlite3_free(pData); pData = 0;
+
+  prollyCursorInit(&cur, &cs, &cache, &singleLeaf, PROLLY_NODE_BLOBKEY);
+  check("gallop_1_eq", prollyCursorSeekBlob(&cur, (const u8*)"mid", 3, &res)==SQLITE_OK && res==0);
+  check("gallop_1_lt", prollyCursorSeekBlob(&cur, (const u8*)"aaa", 3, &res)==SQLITE_OK && res==1);
+  check("gallop_1_gt", prollyCursorSeekBlob(&cur, (const u8*)"zzz", 3, &res)==SQLITE_OK && res==-1);
+  prollyCursorClose(&cur);
+
+  prollyCacheFree(&cache);
+  chunkStoreClose(&cs);
+}
+
+static void testFindRunEndFixedLongTies(void){
+  static const int aLen[] = { 34, 38, 46, 48, 52, 64 };
+  int li;
+  for(li=0; li<(int)(sizeof(aLen)/sizeof(aLen[0])); li++){
+    int keyLen = aLen[li];
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    u8 key[80];
+    int i, s;
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(i=0; i<64; i++){
+      memset(key, '0', (size_t)keyLen);
+      /* First 2 bytes common prefix; bytes 2..15 tie in groups of 8; last byte varies */
+      key[0] = 0x17;
+      key[1] = 0x01;
+      key[2] = (u8)(i / 8);
+      key[keyLen - 3] = (u8)('0' + ((i % 8) / 2));
+      key[keyLen - 1] = (u8)('0' + (i % 2) * 4 + 2);
+      check("run_long_add", prollyNodeBuilderAdd(&b, key, keyLen, (const u8*)"", 0)==SQLITE_OK);
+    }
+    check("run_long_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("run_long_parse", prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+    for(s=0; s<64; s+=9){
+      for(i=0; i<64; i+=5){
+        const u8 *pK;
+        int nK;
+        prollyNodeKey(&node, i, &pK, &nK);
+        checkRunEndLinear(&node, s, pK, nK);
+        memcpy(key, pK, (size_t)nK);
+        key[nK - 1]--;
+        checkRunEndLinear(&node, s, key, nK);
+        key[nK - 1] += 2;
+        checkRunEndLinear(&node, s, key, nK);
+        checkRunEndLinear(&node, s, pK, nK - 1);
+        key[nK - 1] = pK[nK - 1];
+        key[nK] = 0x01;
+        checkRunEndLinear(&node, s, key, nK + 1);
+      }
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1299,11 +1471,13 @@ int main(void){
   testSearchBlobVarWordHoist();
   testFindRunEndAndBuilderAddRun();
   testFindRunEndPrefixAndWordPaths();
+  testFindRunEndFixedLongTies();
   testSpliceLeafReplaceExact();
   testFinishSparseOverflow();
   testCompareKeysNullZeroLen();
   testCursorPrevBofDoesNotWrap();
   testCursorAncestorReuse();
+  testCursorBlobForwardGallop();
 #ifdef DOLTLITE_PROLLY_CHECK
   testProllyCheckSparseAndNullErr();
   testProllyCheckCrossSubtreeAndCountsAndDepth();
