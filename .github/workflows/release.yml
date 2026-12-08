@@ -179,7 +179,14 @@ jobs:
       run: |
         mkdir -p build && cd build
         ../configure
-        make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu) DOLTLITE_SINGLE_FILE=1 doltlite doltlite-remotesrv doltlite-lib
+        cli_flags=
+        if [ "$RUNNER_OS" = macOS ]; then
+          cli_flags="-Os -Wl,-dead_strip"
+        elif [ "$RUNNER_OS" = Linux ]; then
+          cli_flags="-Wl,--gc-sections"
+        fi
+        make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" DOLTLITE_SINGLE_FILE=1 \
+          DOLTLITE_CLI_FLAGS="$cli_flags" doltlite doltlite-remotesrv doltlite-lib
 
     - name: Build (Windows / MSYS2)
       if: runner.os == 'Windows'

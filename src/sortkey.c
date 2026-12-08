@@ -402,113 +402,225 @@ int sortKeyPrefixSuccessor(const u8 *pKey, int nKey, u8 **ppOut, int *pnOut){
   return SQLITE_OK;
 }
 
-static SQLITE_INLINE int sortKeyEmitSingleBinaryFast(
-  u8 tag,
-  const u8 *pData,
-  u32 nData,
-  u8 **ppBuf,
-  int *pnAlloc,
-  int *pnOut
+static SQLITE_INLINE int skKeyInfoAllBinaryAsc(
+  const KeyInfo *pKeyInfo, int nMaxFields
 ){
-  int hasZero;
-  int nSize;
-  int rc;
-  u8 *pOut;
-
-  hasZero = nData>0 && memchr(pData, 0, nData)!=0;
-  if( hasZero ){
-    if( nData>64 ) return SQLITE_NOTFOUND;
-    if( nData > (u32)((INT_MAX - 3) / 2) ) return SQLITE_TOOBIG;
-    nSize = (int)nData * 2 + 3;
-  }else{
-    if( nData > (u32)INT_MAX - 3 ) return SQLITE_TOOBIG;
-    nSize = (int)nData + 3;
+  int nCheck, i;
+  if( !pKeyInfo ) return 1;
+  nCheck = pKeyInfo->nAllField;
+  if( nMaxFields > 0 && nMaxFields < nCheck ) nCheck = nMaxFields;
+  if( pKeyInfo->aSortFlags ){
+    for(i = 0; i < nCheck; i++){
+      if( pKeyInfo->aSortFlags[i] & KEYINFO_ORDER_DESC ) return 0;
+    }
   }
-  rc = skEnsureBuf(ppBuf, pnAlloc, nSize, 64);
-  if( rc!=SQLITE_OK ) return rc;
-
-  pOut = *ppBuf;
-  if( hasZero ){
-    *pnOut = encodeVarLen(pOut, tag, pData, nData);
-  }else{
-    pOut[0] = tag;
-    if( nData>0 ) memcpy(pOut + 1, pData, nData);
-    pOut[1 + nData] = 0x00;
-    pOut[2 + nData] = 0x00;
-    *pnOut = nSize;
+  for(i = 0; i < nCheck; i++){
+    const CollSeq *pColl = pKeyInfo->aColl[i];
+    if( pColl && pColl->zName ){
+      u8 c = (u8)(pColl->zName[0] | 0x20);
+      if( (c=='n' && sqlite3StrICmp(pColl->zName, "NOCASE")==0)
+       || (c=='r' && sqlite3StrICmp(pColl->zName, "RTRIM")==0) ){
+        return 0;
+      }
+    }
   }
+  return 1;
+}
+
+typedef struct SortKeyWriter SortKeyWriter;
+struct SortKeyWriter {
+  u8 *pCur, *pLocal, **ppHeap;
+  int nCap, nPos, *pnHeapAlloc;
+};
+
+static int skWriterGrow(SortKeyWriter *pW, int nAdd){
+  int nNeed, nAlloc, rc;
+  if( nAdd > INT_MAX - pW->nPos ) return SQLITE_TOOBIG;
+  nNeed = pW->nPos + nAdd;
+  if( nNeed <= pW->nCap ) return SQLITE_OK;
+  if( pW->nPos == 0 ){
+    nAlloc = nNeed;
+  }else{
+    nAlloc = *pW->pnHeapAlloc < 64 ? 64 : *pW->pnHeapAlloc;
+    while( nAlloc < nNeed ) nAlloc = (nAlloc > INT_MAX / 2) ? nNeed : nAlloc * 2;
+  }
+  rc = skEnsureBuf(pW->ppHeap, pW->pnHeapAlloc, nAlloc, 64);
+  if( rc != SQLITE_OK ) return rc;
+  if( pW->pCur == pW->pLocal && pW->nPos > 0 ){
+    memcpy(*pW->ppHeap, pW->pLocal, (size_t)pW->nPos);
+  }
+  pW->pCur = *pW->ppHeap;
+  pW->nCap = *pW->pnHeapAlloc;
   return SQLITE_OK;
 }
 
-static int sortKeyFromSingleBinaryFieldFast(
-  const u8 *pRec, int nRec, int nKeyField, const KeyInfo *pKeyInfo,
-  u8 **ppBuf, int *pnAlloc, int *pnOut
-){
-  u32 hdrSize;
-  u32 hdrOff;
-  u32 serialType;
-  u32 fieldLen;
-  u32 dataOff;
-  u8 tag;
+static SQLITE_INLINE int skWriterReserve(SortKeyWriter *pW, int nAdd){
+  return nAdd <= pW->nCap - pW->nPos ? SQLITE_OK : skWriterGrow(pW, nAdd);
+}
 
-  if( !pRec || nKeyField>1 || nRec<=0 ) return SQLITE_NOTFOUND;
-  if( descFromKeyInfo(pKeyInfo, 0) ) return SQLITE_NOTFOUND;
+static SQLITE_INLINE int skEmitInt64Asc(SortKeyWriter *pW, i64 v){
+  int rc;
+  if( sortKeyInt64FitsExact(v) ){
+    if( (rc = skWriterReserve(pW, 9))!=SQLITE_OK ) return rc;
+    sortKeyWriteExactInt64(v, pW->pCur + pW->nPos);
+    pW->nPos += 9;
+    return SQLITE_OK;
+  }
+  {
+    int nW = 0;
+    if( (rc = skWriterReserve(pW, 18))!=SQLITE_OK ) return rc;
+    sortKeyFromInt64(v, pW->pCur + pW->nPos, &nW);
+    pW->nPos += nW;
+    return SQLITE_OK;
+  }
+}
+
+static SQLITE_INLINE int skEmitVarlenAsc(
+  SortKeyWriter *pW, u8 tag, const u8 *pData, u32 nData
+){
+  int rc;
+  if( nData == 0 ){
+    if( (rc = skWriterReserve(pW, 3))!=SQLITE_OK ) return rc;
+    pW->pCur[pW->nPos++] = tag;
+    pW->pCur[pW->nPos++] = 0x00;
+    pW->pCur[pW->nPos++] = 0x00;
+    return SQLITE_OK;
+  }
+  if( memchr(pData, 0, nData) == 0 ){
+    if( nData > (u32)INT_MAX - 3 ) return SQLITE_TOOBIG;
+    if( (rc = skWriterReserve(pW, (int)nData + 3))!=SQLITE_OK ) return rc;
+    pW->pCur[pW->nPos] = tag;
+    memcpy(pW->pCur + pW->nPos + 1, pData, nData);
+    pW->pCur[pW->nPos + 1 + nData] = 0x00;
+    pW->pCur[pW->nPos + 2 + nData] = 0x00;
+    pW->nPos += (int)nData + 3;
+    return SQLITE_OK;
+  }
+  {
+    sqlite3_int64 nNeed64;
+    if( nData <= 64 && pW->nPos <= INT_MAX - 131 ){
+      nNeed64 = (sqlite3_int64)nData * 2 + 3;
+    }else{
+      sqlite3_int64 extra = 0;
+      u32 j;
+      for(j = 0; j < nData; j++){ if( pData[j] == 0x00 ) extra++; }
+      nNeed64 = (sqlite3_int64)nData + extra + 3;
+    }
+    if( nNeed64 > INT_MAX - pW->nPos ) return SQLITE_TOOBIG;
+    if( (rc = skWriterReserve(pW, (int)nNeed64))!=SQLITE_OK ) return rc;
+    pW->nPos += encodeVarLen(pW->pCur + pW->nPos, tag, pData, nData);
+    return SQLITE_OK;
+  }
+}
+
+static const u8 aSortKeyZero[9] = { SORTKEY_NUM, 0x80, 0, 0, 0, 0, 0, 0, 0 };
+static const u8 aSortKeyOne[9]  = { SORTKEY_NUM, 0xbf, 0xf0, 0, 0, 0, 0, 0, 0 };
+
+static int sortKeyFromRecordBinaryAsc(
+  const u8 *pRec, int nRec, int nKeyField,
+  u8 *pLocal, int nLocalCap, u8 **ppBuf, int *pnAlloc,
+  const u8 **ppOut, int *pnOut, int *pbHasReal
+){
+  SortKeyWriter w;
+  u32 hdrSize, hdrOff, dataOff;
+  int nField = 0, hasReal = 0, rc;
+
+  if( !pRec || nRec <= 0 ) return SQLITE_CORRUPT;
   {
     int n = skGetVarint32(pRec, pRec + nRec, &hdrSize);
-    if( n == 0 || hdrSize < (u32)n || hdrSize > (u32)nRec ){
-      return SQLITE_CORRUPT;
-    }
+    if( n == 0 || hdrSize < (u32)n || hdrSize > (u32)nRec ) return SQLITE_CORRUPT;
     hdrOff = (u32)n;
   }
-  if( hdrOff>=hdrSize ) return SQLITE_NOTFOUND;
-  {
-    int n = skGetVarint32(pRec + hdrOff, pRec + hdrSize, &serialType);
+  dataOff = hdrSize;
+  w.pLocal = pLocal; w.ppHeap = ppBuf; w.pnHeapAlloc = pnAlloc; w.nPos = 0;
+  w.pCur = (pLocal && nLocalCap > 0) ? pLocal : *ppBuf;
+  w.nCap = (pLocal && nLocalCap > 0) ? nLocalCap : *pnAlloc;
+
+  while( hdrOff < hdrSize ){
+    u32 serialType, fieldLen;
+    const u8 *pField;
+    int n;
+
+    if( nKeyField > 0 && nField >= nKeyField ) break;
+    n = skGetVarint32(pRec + hdrOff, pRec + hdrSize, &serialType);
     if( n == 0 ) return SQLITE_CORRUPT;
     hdrOff += (u32)n;
-  }
-  if( nKeyField<=0 && hdrOff<hdrSize ) return SQLITE_NOTFOUND;
+    fieldLen = (u32)dlSerialTypeLen(serialType);
+    if( fieldLen > (u32)nRec - dataOff ) return SQLITE_CORRUPT;
+    pField = pRec + dataOff;
 
-  fieldLen = (u32)dlSerialTypeLen(serialType);
-  dataOff = hdrSize;
-  if( fieldLen > (u32)nRec - dataOff ) return SQLITE_CORRUPT;
-
-  tag = serialTypeTag(serialType);
-  if( tag==SORTKEY_TEXT ){
-    if( collFromKeyInfo(pKeyInfo, 0)!=SORTKEY_COLL_BINARY ){
-      return SQLITE_NOTFOUND;
+    if( serialType >= 12 ){
+      rc = skEmitVarlenAsc(&w, (serialType & 1) ? SORTKEY_TEXT : SORTKEY_BLOB,
+                           pField, fieldLen);
+      if( rc != SQLITE_OK ) return rc;
+    }else if( serialType == 8 || serialType == 9 ){
+      if( (rc = skWriterReserve(&w, 9))!=SQLITE_OK ) return rc;
+      memcpy(w.pCur + w.nPos, serialType == 8 ? aSortKeyZero : aSortKeyOne, 9);
+      w.nPos += 9;
+    }else if( serialType >= 1 && serialType <= 6 ){
+      rc = skEmitInt64Asc(&w, dlReadIntBytes(pField, (int)fieldLen));
+      if( rc != SQLITE_OK ) return rc;
+    }else if( serialType == 7 ){
+      hasReal = 1;
+      if( (rc = skWriterReserve(&w, 9))!=SQLITE_OK ) return rc;
+      w.nPos += encodeNumeric(w.pCur + w.nPos, 7, pField, 8, 0);
+    }else{
+      if( (rc = skWriterReserve(&w, 1))!=SQLITE_OK ) return rc;
+      w.pCur[w.nPos++] = SORTKEY_NULL;
     }
-  }else if( tag!=SORTKEY_BLOB ){
-    return SQLITE_NOTFOUND;
+    dataOff += fieldLen;
+    nField++;
   }
-  return sortKeyEmitSingleBinaryFast(
-      tag, pRec + dataOff, fieldLen, ppBuf, pnAlloc, pnOut);
+  if( !w.pCur ){
+    if( (rc = skEnsureBuf(ppBuf, pnAlloc, 0, 64))!=SQLITE_OK ) return rc;
+    w.pCur = *ppBuf;
+  }
+  *ppOut = w.pCur;
+  *pnOut = w.nPos;
+  if( pbHasReal ) *pbHasReal = hasReal;
+  return SQLITE_OK;
+}
+
+int sortKeyFromRecordPrefixCollLocal(
+  const u8 *pRec, int nRec, int nKeyField, const KeyInfo *pKeyInfo,
+  u8 *pLocal, int nLocalCap, u8 **ppBuf, int *pnAlloc,
+  const u8 **ppOut, int *pnOut, int *pbHasReal
+){
+  int nSize, rc;
+  u8 *pDst;
+  *ppOut = 0;
+  *pnOut = 0;
+  if( pbHasReal ) *pbHasReal = 0;
+  if( skKeyInfoAllBinaryAsc(pKeyInfo, nKeyField) ){
+    return sortKeyFromRecordBinaryAsc(
+        pRec, nRec, nKeyField, pLocal, nLocalCap, ppBuf, pnAlloc,
+        ppOut, pnOut, pbHasReal);
+  }
+  nSize = sortKeyEncode(pRec, nRec, 0, nKeyField, pKeyInfo);
+  if( nSize == -2 ) return SQLITE_TOOBIG;
+  if( nSize < 0 ) return SQLITE_CORRUPT;
+  if( pLocal && nSize <= nLocalCap ){
+    pDst = pLocal;
+  }else{
+    if( (rc = skEnsureBuf(ppBuf, pnAlloc, nSize, 64))!=SQLITE_OK ) return rc;
+    pDst = *ppBuf;
+  }
+  if( nSize != sortKeyEncode(pRec, nRec, pDst, nKeyField, pKeyInfo) ){
+    return SQLITE_CORRUPT;
+  }
+  *ppOut = pDst;
+  *pnOut = nSize;
+  if( pbHasReal ) *pbHasReal = sortKeyRecordNeedsPayload(pRec, nRec, nKeyField);
+  return SQLITE_OK;
 }
 
 int sortKeyFromRecordPrefixCollBuffer(
   const u8 *pRec, int nRec, int nKeyField, const KeyInfo *pKeyInfo,
   u8 **ppBuf, int *pnAlloc, int *pnOut
 ){
-  int nSize;
-  int rc;
-
-  *pnOut = 0;
-
-  rc = sortKeyFromSingleBinaryFieldFast(
-      pRec, nRec, nKeyField, pKeyInfo, ppBuf, pnAlloc, pnOut);
-  if( rc!=SQLITE_NOTFOUND ) return rc;
-
-  nSize = sortKeyEncode(pRec, nRec, 0, nKeyField, pKeyInfo);
-  if( nSize == -2 ) return SQLITE_TOOBIG;
-  if( nSize < 0 ) return SQLITE_CORRUPT;
-
-  rc = skEnsureBuf(ppBuf, pnAlloc, nSize, 64);
-  if( rc!=SQLITE_OK ) return rc;
-
-  if( nSize != sortKeyEncode(pRec, nRec, *ppBuf, nKeyField, pKeyInfo) ){
-    return SQLITE_CORRUPT;
-  }
-  *pnOut = nSize;
-  return SQLITE_OK;
+  const u8 *pOut = 0;
+  return sortKeyFromRecordPrefixCollLocal(
+      pRec, nRec, nKeyField, pKeyInfo, 0, 0, ppBuf, pnAlloc, &pOut, pnOut, 0);
 }
 
 static int sortKeyMemSerialType(Mem *pMem, u32 *pSerialType, u32 *pLen){
@@ -606,45 +718,48 @@ static int sortKeyEncodeMemArray(
   return pOut ? outPos : (int)outSize;
 }
 
-static int sortKeyFromSingleBinaryMemFast(
-  Mem *aMem,
-  int nMem,
-  int nKeyField,
-  const KeyInfo *pKeyInfo,
-  u8 **ppBuf,
-  int *pnAlloc,
-  int *pnOut
+static int sortKeyFromMemBinaryAsc(
+  Mem *aMem, int nField, u8 **ppBuf, int *pnAlloc, int *pnOut
 ){
-  Mem *pMem;
-  int flags;
-  u8 tag;
-
-  if( !aMem || nMem<1 || nKeyField>1 ) return SQLITE_NOTFOUND;
-  if( nKeyField<=0 && nMem!=1 ) return SQLITE_NOTFOUND;
-  if( descFromKeyInfo(pKeyInfo, 0) ) return SQLITE_NOTFOUND;
-
-  pMem = &aMem[0];
-  flags = pMem->flags;
-  if( flags & (MEM_Null|MEM_Int|MEM_IntReal|MEM_Real) ){
-    return SQLITE_NOTFOUND;
-  }
-  if( flags & MEM_Zero ) return SQLITE_NOTFOUND;
-  if( pMem->n < 0 || (pMem->n > 0 && pMem->z==0) ) return SQLITE_CORRUPT;
-
-  if( flags & MEM_Str ){
-    if( collFromKeyInfo(pKeyInfo, 0)!=SORTKEY_COLL_BINARY ){
+  SortKeyWriter w;
+  int i, rc;
+  w.pLocal = 0; w.ppHeap = ppBuf; w.pnHeapAlloc = pnAlloc;
+  w.pCur = *ppBuf; w.nCap = *pnAlloc; w.nPos = 0;
+  for(i = 0; i < nField; i++){
+    Mem *pMem = &aMem[i];
+    int flags = pMem->flags;
+    if( flags & MEM_Null ){
+      if( (rc = skWriterReserve(&w, 1))!=SQLITE_OK ) return rc;
+      w.pCur[w.nPos++] = SORTKEY_NULL;
+    }else if( flags & (MEM_Int|MEM_IntReal) ){
+      if( (rc = skEmitInt64Asc(&w, pMem->u.i))!=SQLITE_OK ) return rc;
+    }else if( flags & MEM_Real ){
+      u8 aNum[8];
+      u64 v;
+      if( (rc = skWriterReserve(&w, 9))!=SQLITE_OK ) return rc;
+      memcpy(&v, &pMem->u.r, 8);
+      aNum[0] = (u8)(v >> 56); aNum[1] = (u8)(v >> 48);
+      aNum[2] = (u8)(v >> 40); aNum[3] = (u8)(v >> 32);
+      aNum[4] = (u8)(v >> 24); aNum[5] = (u8)(v >> 16);
+      aNum[6] = (u8)(v >> 8);  aNum[7] = (u8)v;
+      w.nPos += encodeNumeric(w.pCur + w.nPos, 7, aNum, 8, 0);
+    }else if( flags & (MEM_Str|MEM_Blob) ){
+      if( flags & MEM_Zero ) return SQLITE_NOTFOUND;
+      if( pMem->n < 0 || (pMem->n > 0 && pMem->z == 0) ) return SQLITE_CORRUPT;
+      if( (u32)pMem->n > SORTKEY_MAX_VARLEN ) return SQLITE_TOOBIG;
+      rc = skEmitVarlenAsc(&w, (flags & MEM_Str) ? SORTKEY_TEXT : SORTKEY_BLOB,
+                           (const u8*)pMem->z, (u32)pMem->n);
+      if( rc != SQLITE_OK ) return rc;
+    }else{
       return SQLITE_NOTFOUND;
     }
-    tag = SORTKEY_TEXT;
-  }else if( flags & MEM_Blob ){
-    tag = SORTKEY_BLOB;
-  }else{
-    return SQLITE_NOTFOUND;
   }
-  if( (u32)pMem->n > SORTKEY_MAX_VARLEN ) return SQLITE_TOOBIG;
-
-  return sortKeyEmitSingleBinaryFast(
-      tag, (const u8*)pMem->z, (u32)pMem->n, ppBuf, pnAlloc, pnOut);
+  if( !w.pCur ){
+    rc = skEnsureBuf(ppBuf, pnAlloc, 0, 64);
+    if( rc != SQLITE_OK ) return rc;
+  }
+  *pnOut = w.nPos;
+  return SQLITE_OK;
 }
 
 int sortKeyFromMemPrefixCollBuffer(
@@ -658,9 +773,11 @@ int sortKeyFromMemPrefixCollBuffer(
   *pnOut = 0;
   if( !aMem || nMem<=0 ) return SQLITE_NOTFOUND;
 
-  rc = sortKeyFromSingleBinaryMemFast(
-      aMem, nMem, nKeyField, pKeyInfo, ppBuf, pnAlloc, pnOut);
-  if( rc!=SQLITE_NOTFOUND ) return rc;
+  if( skKeyInfoAllBinaryAsc(pKeyInfo, nKeyField) ){
+    int nField = nKeyField > 0 && nKeyField < nMem ? nKeyField : nMem;
+    rc = sortKeyFromMemBinaryAsc(aMem, nField, ppBuf, pnAlloc, pnOut);
+    if( rc!=SQLITE_NOTFOUND ) return rc;
+  }
 
   nSize = sortKeyEncodeMemArray(aMem, nMem, nKeyField, pKeyInfo, 0);
   if( nSize == -4 ) return SQLITE_NOMEM;

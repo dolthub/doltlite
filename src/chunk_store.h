@@ -121,10 +121,12 @@
 # define CS_WAL_CHECKPOINT_CHUNKS 4096
 #endif
 
-/* A run of small commits zero-fills past the logical end (growing adaptively
-** up to CS_ZERO_TAIL_MAX_BYTES on consecutive refills), so the commits that
-** follow overwrite written blocks instead of growing the file: syncing a file
-** that grew costs a filesystem journal commit as well.
+/* A run of small commits zero-fills CS_ZERO_TAIL_BYTES past the logical end,
+** so the commits that follow overwrite written blocks instead of growing the
+** file: syncing a file that grew costs a filesystem journal commit as well.
+** Refills stay capped at 1 MiB so medium autocommit bursts do not pay for a
+** 4 MiB zero-fill + fsync whose tail is mostly truncated on close; open and
+** recovery still recognize up to CS_ZERO_TAIL_MAX_BYTES (4 MiB) of zeros.
 ** Larger batches gain nothing and append as before.
 ** The inherited suites that testfixture runs measure the file and count
 ** its writes, so that build appends as stock expects. */

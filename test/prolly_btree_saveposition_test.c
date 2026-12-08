@@ -24,12 +24,22 @@ static void *oomRealloc(void *p, int n){
 
 static int makeTextIntRecord(u8 *aBuf, const char *zKey, int val){
   int nKey = (int)strlen(zKey);
-  aBuf[0] = 0x03;
-  aBuf[1] = (u8)(13 + 2 * nKey);
-  aBuf[2] = 0x01;
-  memcpy(aBuf + 3, zKey, (size_t)nKey);
-  aBuf[3 + nKey] = (u8)(val & 0xff);
-  return 4 + nKey;
+  int st = 13 + 2 * nKey;
+  if( st < 128 ){
+    aBuf[0] = 0x03;
+    aBuf[1] = (u8)st;
+    aBuf[2] = 0x01;
+    memcpy(aBuf + 3, zKey, (size_t)nKey);
+    aBuf[3 + nKey] = (u8)(val & 0xff);
+    return 4 + nKey;
+  }
+  aBuf[0] = 0x04;
+  aBuf[1] = (u8)(0x80 | ((st >> 7) & 0x7f));
+  aBuf[2] = (u8)(st & 0x7f);
+  aBuf[3] = 0x01;
+  memcpy(aBuf + 4, zKey, (size_t)nKey);
+  aBuf[4 + nKey] = (u8)(val & 0xff);
+  return 5 + nKey;
 }
 
 static int readCursorKey(BtCursor *pCur, char *zOut, int nOut){
@@ -297,7 +307,7 @@ static void runCachedSeekKeyTests(void){
   UnpackedRecord seekKey;
   Mem aMem[2];
   BtreePayload payload;
-  u8 aRec[128];
+  u8 aRec[256];
   int nRec;
   int rc;
   int res = 0;
@@ -408,7 +418,15 @@ static void runCachedSeekKeyTests(void){
   check("seekkey: aSeekSortKey active before insert OOM",
         pCur->pSeekSortKey==pCur->aSeekSortKey && pCur->nSeekSortKey>0);
 
-  nRec = makeTextIntRecord(aRec, "oom_insert", 11);
+  /* Use a key >128B so sortKeyFromRecordPrefixCollLocal spills to heap and
+  ** exercises the OOM path on pCur->pSeekSortKey after aSeekSortKey was active. */
+  {
+    char zLongKey[160];
+    memset(zLongKey, 'o', sizeof(zLongKey) - 1);
+    memcpy(zLongKey, "oom_insert_", 11);
+    zLongKey[sizeof(zLongKey) - 1] = '\0';
+    nRec = makeTextIntRecord(aRec, zLongKey, 11);
+  }
   memset(&payload, 0, sizeof(payload));
   payload.pKey = aRec;
   payload.nKey = nRec;

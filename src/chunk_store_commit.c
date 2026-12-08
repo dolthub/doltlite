@@ -602,10 +602,7 @@ static int csCommitPrepareTail(
       if( cs->nTailStreak==0 ){
         cs->nTailStreak = 1;
       }else{
-        i64 nTailBytes = (i64)CS_ZERO_TAIL_BYTES << (cs->nTailStreak - 1);
-        if( nTailBytes>CS_ZERO_TAIL_MAX_BYTES ){
-          nTailBytes = CS_ZERO_TAIL_MAX_BYTES;
-        }
+        i64 nTailBytes = (i64)CS_ZERO_TAIL_BYTES;
         if( pendingStart>LARGEST_INT64-nTailBytes
          || !csZeroFillWithinLimit(pendingStart + nTailBytes) ){
           cs->bTailFull = 1;
@@ -622,8 +619,6 @@ static int csCommitPrepareTail(
             /* The commit itself may still fit. */
             cs->bTailFull = 1;
             rc = sqlite3OsTruncate(cs->file.pFile, physFileSize);
-          }else if( rc==SQLITE_OK && cs->nTailStreak<3 ){
-            cs->nTailStreak++;
           }
           if( rc!=SQLITE_OK ) return rc;
         }

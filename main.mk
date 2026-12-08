@@ -280,6 +280,7 @@ OPT_FEATURE_FLAGS ?=
 # CFLAGS specific to the sqlite3 CLI shell app and its close cousins.
 #
 SHELL_OPT ?=
+DOLTLITE_CLI_FLAGS ?=
 #
 # TCL_CONFIG_SH must, for some of the build targets, refer to a valid
 # tclConfig.sh. That script will be used to populate most of the other
@@ -2954,7 +2955,7 @@ shell_renamed.c: shell.c
 doltlite$(T.exe):	shell_renamed.c $(TOP)/src/shell_wrapper.c $(LIBOBJS0)
 	$(T.link) -o $@ \
 		shell_renamed.c $(TOP)/src/shell_wrapper.c $(LIBOBJS0) \
-		$(CFLAGS.readline) $(SHELL_OPT) \
+		$(CFLAGS.readline) $(SHELL_OPT) $(DOLTLITE_CLI_FLAGS) \
 		$(LDFLAGS.libsqlite3) $(LDFLAGS.readline)
 
 # Doltlite crash-test shell: same CLI surface as doltlite, but linked

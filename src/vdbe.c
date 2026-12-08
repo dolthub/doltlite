@@ -26,6 +26,8 @@
 const void *sqlite3BtreePayloadFetchWithSize(BtCursor*, u32*, u32*);
 int sqlite3BtreeProllySortKeyField(BtCursor*, int, SortKeyField*, u32*);
 int doltliteSyntheticRowidFromRecord(const u8*, int, const KeyInfo*, i64*);
+int doltliteBtreeInsertWithRowid(BtCursor*, const BtreePayload*, int, int,
+                                 int, i64*, int*);
 #endif
 #ifdef DOLTLITE_PROLLY
 #include "chunk_store.h"
@@ -7637,46 +7639,56 @@ case OP_IdxInsert: {        /* in2 */
   x.nMem = (u16)pOp->p4.i;
 #endif
 #ifdef DOLTLITE_PROLLY
-  rc = sqlite3BtreeInsert(pC->uc.pCursor, &x,
-       (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT))
-       | ((pOp->p5 & OPFLAG_ISUPDATE) ? BTREE_ISUPDATE : 0)
-       | ((pOp->p5 & OPFLAG_REWRITE) ? BTREE_REWRITE : 0),
-      ((pOp->p5 & OPFLAG_USESEEKRESULT) ? pC->seekResult : 0));
+  {
+    int bWantRowid = (pIn2->flags & MEM_Blob)!=0
+      && ( (pOp->p5 & OPFLAG_LASTROWID)!=0
+        || (pOp->p4type==P4_TABLE && db->xUpdateCallback!=0
+            && (db->mDbFlags & DBFLAG_InternalDml)==0) );
+    i64 iRowid = 0;
+    int bRowid = 0;
+    rc = doltliteBtreeInsertWithRowid(pC->uc.pCursor, &x,
+         (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT))
+         | ((pOp->p5 & OPFLAG_ISUPDATE) ? BTREE_ISUPDATE : 0)
+         | ((pOp->p5 & OPFLAG_REWRITE) ? BTREE_REWRITE : 0),
+        ((pOp->p5 & OPFLAG_USESEEKRESULT) ? pC->seekResult : 0),
+        bWantRowid, &iRowid, &bRowid);
+    assert( pC->deferredMoveto==0 );
+    pC->cacheStatus = CACHE_STALE;
+    if( rc ) goto abort_due_to_error;
+    if( (pIn2->flags & MEM_Blob)!=0 ){
+      if( (pOp->p5 & OPFLAG_LASTROWID)!=0 ){
+        if( !bRowid ){
+          rc = doltliteSyntheticRowidFromRecord(
+              (const u8*)pIn2->z, pIn2->n, pC->pKeyInfo, &iRowid);
+          if( rc ) goto abort_due_to_error;
+          bRowid = 1;
+        }
+        db->lastRowid = iRowid;
+      }
+      if( pOp->p4type==P4_TABLE && db->xUpdateCallback!=0
+       && (db->mDbFlags & DBFLAG_InternalDml)==0 ){
+        Table *pTab = pOp->p4.pTab;
+        if( pTab && pTab->aCol && VisibleRowid(pTab) && pC->iDb>=0 ){
+          if( !bRowid ){
+            rc = doltliteSyntheticRowidFromRecord(
+                (const u8*)pIn2->z, pIn2->n, pC->pKeyInfo, &iRowid);
+            if( rc ) goto abort_due_to_error;
+          }
+          db->xUpdateCallback(db->pUpdateArg,
+              (pOp->p5 & OPFLAG_ISUPDATE) ? SQLITE_UPDATE : SQLITE_INSERT,
+              db->aDb[pC->iDb].zDbSName, pTab->zName, iRowid);
+        }
+      }
+    }
+  }
 #else
   rc = sqlite3BtreeInsert(pC->uc.pCursor, &x,
        (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT)),
       ((pOp->p5 & OPFLAG_USESEEKRESULT) ? pC->seekResult : 0)
       );
-#endif
   assert( pC->deferredMoveto==0 );
   pC->cacheStatus = CACHE_STALE;
   if( rc) goto abort_due_to_error;
-#ifdef DOLTLITE_PROLLY
-  if( (pIn2->flags & MEM_Blob)!=0 ){
-    i64 iRowid = 0;
-    int bRowid = 0;
-    if( (pOp->p5 & OPFLAG_LASTROWID)!=0 ){
-      rc = doltliteSyntheticRowidFromRecord(
-          (const u8*)pIn2->z, pIn2->n, pC->pKeyInfo, &iRowid);
-      if( rc ) goto abort_due_to_error;
-      db->lastRowid = iRowid;
-      bRowid = 1;
-    }
-    if( pOp->p4type==P4_TABLE && db->xUpdateCallback!=0
-     && (db->mDbFlags & DBFLAG_InternalDml)==0 ){
-      Table *pTab = pOp->p4.pTab;
-      if( pTab && pTab->aCol && VisibleRowid(pTab) && pC->iDb>=0 ){
-        if( !bRowid ){
-          rc = doltliteSyntheticRowidFromRecord(
-              (const u8*)pIn2->z, pIn2->n, pC->pKeyInfo, &iRowid);
-          if( rc ) goto abort_due_to_error;
-        }
-        db->xUpdateCallback(db->pUpdateArg,
-            (pOp->p5 & OPFLAG_ISUPDATE) ? SQLITE_UPDATE : SQLITE_INSERT,
-            db->aDb[pC->iDb].zDbSName, pTab->zName, iRowid);
-      }
-    }
-  }
 #endif
   break;
 }

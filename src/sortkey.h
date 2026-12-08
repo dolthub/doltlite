@@ -62,6 +62,11 @@ static inline int sortKeyFromRecord(const u8 *pRec, int nRec, u8 **ppOut, int *p
 int sortKeyFromRecordPrefixCollBuffer(const u8 *pRec, int nRec, int nKeyField,
                                  const KeyInfo *pKeyInfo,
                                  u8 **ppBuf, int *pnAlloc, int *pnOut);
+int sortKeyFromRecordPrefixCollLocal(
+  const u8 *pRec, int nRec, int nKeyField, const KeyInfo *pKeyInfo,
+  u8 *pLocal, int nLocalCap, u8 **ppBuf, int *pnAlloc,
+  const u8 **ppOut, int *pnOut, int *pbHasReal
+);
 int sortKeyFromMemPrefixCollBuffer(
   Mem *aMem, int nMem, int nKeyField, const KeyInfo *pKeyInfo,
   u8 **ppBuf, int *pnAlloc, int *pnOut
