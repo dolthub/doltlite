@@ -39,7 +39,7 @@ corrupt corrupt-3.3 @linux unstable class=harness issue=1963  # outcome varies r
 corrupt corrupt-3.4 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.5 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-3.6 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
-corrupt corrupt-4.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
+corrupt corrupt-4.2 unstable class=harness issue=1963  # the test reads its poke offset out of the file; those bytes follow the per-file store id, so the poke lands somewhere else each run (1 of 6 local runs passed)
 corrupt corrupt-6.1 class=intentional  # the eight-byte table identity moved this offset from a row onto a log record; the file opens at the root before it
 corrupt corrupt-8.1 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-8.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)

@@ -7,7 +7,7 @@
 # Lowering a number is the point. Raising one is a deliberate act that belongs
 # in a PR description.
 gates 5090
-intentional 3989
+intentional 3988
 unsupported 1090
-harness 11
+harness 12
 engine-gap 0
