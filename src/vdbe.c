@@ -6324,18 +6324,36 @@ case OP_Found: {        /* jump, in3, ncycle */
     rc = ExpandBlob(r.aMem);
     assert( rc==SQLITE_OK || rc==SQLITE_NOMEM );
     if( rc ) goto no_mem;
+#ifdef DOLTLITE_PROLLY
+    {
+      Mem aStackMem[16];
+      UnpackedRecord sIdxKey;
+      if( pC->pKeyInfo->nKeyField + 1 <= (int)ArraySize(aStackMem) ){
+        pIdxKey = &sIdxKey;
+        pIdxKey->aMem = aStackMem;
+        pIdxKey->pKeyInfo = pC->pKeyInfo;
+        pIdxKey->nField = pC->pKeyInfo->nKeyField + 1;
+        pIdxKey->errCode = 0;
+        pIdxKey->eqSeen = 0;
+      }else{
+        pIdxKey = sqlite3VdbeAllocUnpackedRecord(pC->pKeyInfo);
+        if( pIdxKey==0 ) goto no_mem;
+      }
+      sqlite3VdbeRecordUnpack(r.aMem->n, r.aMem->z, pIdxKey);
+      pIdxKey->default_rc = 0;
+      rc = pOp->opcode==OP_Found
+         ? sqlite3BtreeIndexMoveto(pC->uc.pCursor, pIdxKey, &pC->seekResult)
+         : sqlite3BtreeProllyIndexMovetoExact(pC->uc.pCursor, pIdxKey, &pC->seekResult);
+      if( pIdxKey!=&sIdxKey ) sqlite3DbFreeNN(db, pIdxKey);
+    }
+#else
     pIdxKey = sqlite3VdbeAllocUnpackedRecord(pC->pKeyInfo);
     if( pIdxKey==0 ) goto no_mem;
     sqlite3VdbeRecordUnpack(r.aMem->n, r.aMem->z, pIdxKey);
     pIdxKey->default_rc = 0;
-#ifdef DOLTLITE_PROLLY
-    rc = pOp->opcode==OP_Found
-       ? sqlite3BtreeIndexMoveto(pC->uc.pCursor, pIdxKey, &pC->seekResult)
-       : sqlite3BtreeProllyIndexMovetoExact(pC->uc.pCursor, pIdxKey, &pC->seekResult);
-#else
     rc = sqlite3BtreeIndexMoveto(pC->uc.pCursor, pIdxKey, &pC->seekResult);
-#endif
     sqlite3DbFreeNN(db, pIdxKey);
+#endif
   }
   if( rc!=SQLITE_OK ){
     goto abort_due_to_error;
@@ -6346,6 +6364,10 @@ case OP_Found: {        /* jump, in3, ncycle */
   pC->cacheStatus = CACHE_STALE;
 #ifdef DOLTLITE_PROLLY
   pC->idxRowidCacheValid = 0;
+  if( pOp->opcode==OP_NoConflict && pOp->p5 && alreadyExists ){
+    sqlite3BtreeClearCursor(pC->uc.pCursor);
+    pC->nullRow = 1;
+  }
 #endif
   if( pOp->opcode==OP_Found ){
     VdbeBranchTaken(alreadyExists!=0,2);
@@ -7822,12 +7844,25 @@ case OP_IdxDelete: {
   r.nField = pOp->p5;
   r.default_rc = 0;
   r.aMem = &aMem[pOp->p2];
+#ifdef DOLTLITE_PROLLY
+  rc = sqlite3BtreeProllyIndexMovetoExact(pCrsr, &r, &res);
+  if( rc ) goto abort_due_to_error;
+  if( res!=0 ){
+    if( p->expired==1 ) goto abort_due_to_expired;
+    rc = sqlite3BtreeIndexMoveto(pCrsr, &r, &res);
+    if( rc ) goto abort_due_to_error;
+    if( res!=0 ){
+      rc = sqlite3VdbeFindIndexKey(pCrsr, pOp->p4.pIdx, &r, &res, 0);
+      if( rc!=SQLITE_OK ) goto abort_due_to_error;
+    }
+#else
   rc = sqlite3BtreeIndexMoveto(pCrsr, &r, &res);
   if( rc ) goto abort_due_to_error;
   if( res!=0 ){
     if( p->expired==1 ) goto abort_due_to_expired;
     rc = sqlite3VdbeFindIndexKey(pCrsr, pOp->p4.pIdx, &r, &res, 0);
     if( rc!=SQLITE_OK ) goto abort_due_to_error;
+#endif
     if( res!=0 ){
       if( !sqlite3WritableSchema(db) ){
         rc = sqlite3ReportError(
