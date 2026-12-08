@@ -26107,6 +26107,37 @@ static void run_storage_io_lock_fstat(void){
     execSql(db1, "INSERT INTO t VALUES(4,'four');")==SQLITE_OK);
   check("siolf_conn2_sees_conn1", queryInt64(db2, "SELECT count(*) FROM t")==4);
 
+  /* 1b) Move-away (st_nlink stays 1!) + damaged replacement MUST be detected
+  **     immediately on a read-only SELECT (fstatat catches the new inode). */
+#if SQLITE_OS_UNIX
+  {
+    char zMoved[512];
+    FILE *fDmg;
+    make_dbpath(zMoved, sizeof(zMoved), "storage_io_lock_fstat_moved");
+    removeDbFiles(zMoved);
+    check("siolf_mv_warm", queryInt64(db1, "SELECT count(*) FROM t")==4);
+    check("siolf_mv_away", rename(zPath, zMoved)==0);
+    fDmg = fopen(zPath, "wb");
+    check("siolf_dmg_create", fDmg!=0);
+    if( fDmg ){
+      fwrite("damaged", 1, 7, fDmg);
+      fclose(fDmg);
+    }
+    /* Read on db1 refreshes and latches movedReadOnly; writes are refused. */
+    check("siolf_mv_read_old", queryInt64(db1, "SELECT count(*) FROM t")==4);
+    check("siolf_mv_write_ro",
+      execSqlSilent(db1, "INSERT INTO t VALUES(400,'blocked');")==SQLITE_READONLY);
+    /* Restore original file and verify db1 recovers cleanly. */
+    check("siolf_mv_restore", rename(zMoved, zPath)==0);
+    check("siolf_mv_read_restored", queryInt64(db1, "SELECT count(*) FROM t")==4);
+    check("siolf_mv_write_restored",
+      execSql(db1, "INSERT INTO t VALUES(401,'restored');")==SQLITE_OK);
+    check("siolf_mv_cleanup_row",
+      execSql(db1, "DELETE FROM t WHERE id=401;")==SQLITE_OK);
+    removeDbFiles(zMoved);
+  }
+#endif
+
   /* 2) Same-process contention:
   **    (a) BEGIN IMMEDIATE contends on .db-lock FAST_LOCK cleanly.
   **    (b) Two sibling SHARED handles verify FAST_LOCK returns SQLITE_BUSY and
