@@ -504,6 +504,67 @@ static void testOverflowBounds(void){
   }
 }
 
+static void testLazyHashTransitionAndClear(void){
+  static const int aLens[] = {0, 1, 3, 7, 8, 9, 15, 16, 39, 40, 41, 128, 129, 256};
+  ProllyMutMap mm;
+  sqlite3_int64 nMemBefore;
+  u8 aKey[256];
+  u8 aVal[64];
+  int i;
+
+  /* Ascending blob keys stay appendSorted with nHashAlloc == 0, then an
+  ** out-of-order lookup materializes the hash table lazily for all lengths. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=0; i<(int)(sizeof(aLens)/sizeof(aLens[0])); i++){
+    int nKey = aLens[i];
+    memset(aKey, 0x10 + i, (size_t)nKey);
+    if( nKey>0 ) aKey[0] = (u8)(0x10 + i);
+    memset(aVal, 0x80 + i, sizeof(aVal));
+    check("lazy-hash ascending blob insert",
+          prollyMutMapInsert(&mm, aKey, nKey, 0, aVal, 16)==SQLITE_OK);
+  }
+  check("ascending blob inserts defer hash table", mm.nHashAlloc==0);
+  for(i=0; i<(int)(sizeof(aLens)/sizeof(aLens[0])); i++){
+    ProllyMutMapEntry *e = 0;
+    int nKey = aLens[i];
+    memset(aKey, 0x10 + i, (size_t)nKey);
+    if( nKey>0 ) aKey[0] = (u8)(0x10 + i);
+    check("lazy-hash lookup finds pre-hash key",
+          prollyMutMapFindRc(&mm, aKey, nKey, 0, &e)==SQLITE_OK
+          && e && e->nKey==nKey && e->nVal==16
+          && e->pVal[0]==(u8)(0x80 + i));
+  }
+  check("lazy-hash materialized table", mm.nHashAlloc>=32);
+  prollyMutMapFree(&mm);
+
+  /* Verify prollyMutMapClear releases heap-promoted values and handles
+  ** arena-only clear without leaks. */
+  nMemBefore = sqlite3_memory_used();
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=1; i<=64; i++){
+    memset(aVal, i, 16);
+    check("arena-only clear insert",
+          prollyMutMapInsert(&mm, 0, 0, i, aVal, 16)==SQLITE_OK);
+  }
+  check("arena-only map has bHasValHeap==0", mm.bHasValHeap==0);
+  prollyMutMapClear(&mm);
+  check("arena-only clear resets count", prollyMutMapCount(&mm)==0);
+  for(i=1; i<=32; i++){
+    memset(aVal, i, 16);
+    check("heap-promote setup insert",
+          prollyMutMapInsert(&mm, 0, 0, i, aVal, 16)==SQLITE_OK);
+    memset(aVal, i+1, sizeof(aVal));
+    check("heap-promote replace",
+          prollyMutMapInsert(&mm, 0, 0, i, aVal, (int)sizeof(aVal))==SQLITE_OK);
+  }
+  check("heap-promoted map sets bHasValHeap", mm.bHasValHeap==1);
+  prollyMutMapClear(&mm);
+  check("heap-promoted clear resets bHasValHeap", mm.bHasValHeap==0);
+  prollyMutMapFree(&mm);
+  check("lazy-hash and clear release all memory",
+        sqlite3_memory_used()==nMemBefore);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -511,6 +572,7 @@ int main(void){
   sqlite3_initialize();
   testHashGrowthThresholds();
   testOverflowBounds();
+  testLazyHashTransitionAndClear();
   testWritePhases(0);
   testWritePhases(1);
   check("empty keys compare equal", prollyKeyCmp(0, 0, 0, 0)==0);

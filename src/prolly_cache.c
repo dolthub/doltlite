@@ -16,7 +16,7 @@
 #define PROLLY_CACHE_WIDE_VALUE 2048
 #define PROLLY_CACHE_WIDE_WINDOW_DIV 16
 
-static void cacheTrim(ProllyCache*, i64);
+static SQLITE_NOINLINE void cacheTrim(ProllyCache*, i64);
 
 /* Internal nodes a point read descended through outlive leaves and leaf
 ** prefixes while they hold less than this share of the budget: a point
@@ -35,10 +35,14 @@ static void cacheBumpEvictGen(ProllyCache *cache){
   cache->nEvictCooldown = PROLLY_CACHE_EVICT_COOLDOWN;
 }
 
-static int cacheHashBucket(const ProllyCache *cache, const ProllyHash *hash){
+static SQLITE_INLINE u32 cacheHash32(const ProllyHash *hash){
   u32 h;
   memcpy(&h, hash->data, sizeof(u32));
-  return (int)(h & (u32)(cache->nBucket - 1));
+  return h;
+}
+
+static SQLITE_INLINE int cacheHashBucket(const ProllyCache *cache, const ProllyHash *hash){
+  return (int)(cacheHash32(hash) & (u32)(cache->nBucket - 1));
 }
 
 static void lruRemove(ProllyCacheEntry *pEntry){
@@ -65,9 +69,12 @@ static void lruInsertHead(ProllyCache *cache, ProllyCacheEntry *pEntry){
   pHead->pLruNext = pEntry;
 }
 
-static i64 cacheEntryBytes(const ProllyCacheEntry *p){
-  return sqlite3_msize((void*)p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild);
+static SQLITE_INLINE i64 cacheEntryBytes(const ProllyCacheEntry *p){
+  i64 n = (i64)sqlite3_msize((void*)p);
+  if( !p->pBorrow && p->pData ) n += (i64)sqlite3_msize(p->pData);
+  if( p->pPacked ) n += (i64)sqlite3_msize(p->pPacked);
+  if( p->apChild ) n += (i64)sqlite3_msize(p->apChild);
+  return n;
 }
 
 static void cacheEntryFreeData(ProllyCacheEntry *p){
@@ -100,8 +107,10 @@ static void cacheWideForget(ProllyCache *cache, ProllyCacheEntry *p){
   }
 }
 
-static void hashRemove(ProllyCache *cache, ProllyCacheEntry *pEntry){
-  int iBucket = cacheHashBucket(cache, &pEntry->hash);
+static void hashRemoveWithHash(
+  ProllyCache *cache, ProllyCacheEntry *pEntry, u32 h32
+){
+  int iBucket = (int)(h32 & (u32)(cache->nBucket - 1));
   ProllyCacheEntry **pp = &cache->aBucket[iBucket];
   while( *pp ){
     if( *pp==pEntry ){
@@ -113,7 +122,11 @@ static void hashRemove(ProllyCache *cache, ProllyCacheEntry *pEntry){
   }
 }
 
-static void cacheEntryFree(ProllyCacheEntry *pEntry){
+static void hashRemove(ProllyCache *cache, ProllyCacheEntry *pEntry){
+  hashRemoveWithHash(cache, pEntry, cacheHash32(&pEntry->hash));
+}
+
+static SQLITE_NOINLINE void cacheEntryFree(ProllyCacheEntry *pEntry){
   if( pEntry ){
     cacheEntryFreeData(pEntry);
     sqlite3_free(pEntry);
@@ -132,19 +145,42 @@ static void cacheGetLruLists(
   aHead[4] = &c->prefixHead;   aTail[4] = &c->prefixTail;
 }
 
-static u8 *cachePadOwnedData(
+static SQLITE_INLINE void cacheEntryInitHeader(
+  ProllyCacheEntry *pEntry,
+  const ProllyHash *hash,
+  u8 *pData,
+  void *pBorrow,
+  u8 bTransient
+){
+  memcpy(pEntry->hash.data, hash->data, PROLLY_HASH_SIZE);
+  pEntry->nRef = 1;
+  pEntry->pHashNext = 0;
+  pEntry->apChild = 0;
+  pEntry->childGen = 0;
+  pEntry->pData = pData;
+  pEntry->bTransient = bTransient;
+  pEntry->bScanOnly = 0;
+  pEntry->bAllowPrefix = 0;
+  pEntry->bReadAheadUnused = 0;
+  pEntry->bWideFull = 0;
+  pEntry->bWideRow = 0;
+  pEntry->bPointInternal = 0;
+  pEntry->pPacked = 0;
+  pEntry->pBorrow = pBorrow;
+  pEntry->iTouch = 0;
+  pEntry->pLruNext = 0;
+  pEntry->pLruPrev = 0;
+}
+
+static SQLITE_NOINLINE u8 *cachePadOwnedRealloc(
   u8 *pData,
   int nDataPhys,
+  u64 nNeed,
   ProllyCacheEntry *pEntry,
+  i64 *pnAlloc,
   int *pRc
 ){
-  u64 nNeed = (u64)nDataPhys + PROLLY_NODE_BUFFER_SLOP;
-  u8 *pPadded;
-  if( pData && sqlite3_msize(pData)>=nNeed ){
-    memset(pData + nDataPhys, 0, PROLLY_NODE_BUFFER_SLOP);
-    return pData;
-  }
-  pPadded = (u8*)sqlite3_realloc64(pData, nNeed);
+  u8 *pPadded = (u8*)sqlite3_realloc64(pData, nNeed);
   if( pPadded==0 ){
     sqlite3_free(pData);
     sqlite3_free(pEntry);
@@ -152,7 +188,27 @@ static u8 *cachePadOwnedData(
     return 0;
   }
   memset(pPadded + nDataPhys, 0, PROLLY_NODE_BUFFER_SLOP);
+  if( pnAlloc ) *pnAlloc = (i64)sqlite3_msize(pPadded);
   return pPadded;
+}
+
+static SQLITE_INLINE u8 *cachePadOwnedData(
+  u8 *pData,
+  int nDataPhys,
+  ProllyCacheEntry *pEntry,
+  i64 *pnAlloc,
+  int *pRc
+){
+  u64 nNeed = (u64)nDataPhys + PROLLY_NODE_BUFFER_SLOP;
+  if( pData ){
+    u64 nAlloc = sqlite3_msize(pData);
+    if( nAlloc>=nNeed ){
+      memset(pData + nDataPhys, 0, PROLLY_NODE_BUFFER_SLOP);
+      if( pnAlloc ) *pnAlloc = (i64)nAlloc;
+      return pData;
+    }
+  }
+  return cachePadOwnedRealloc(pData, nDataPhys, nNeed, pEntry, pnAlloc, pRc);
 }
 
 static ProllyCacheEntry *cacheEntryNewOwned(
@@ -184,15 +240,11 @@ static ProllyCacheEntry *cacheEntryNewOwned(
     if( pRc ) *pRc = SQLITE_NOMEM;
     return 0;
   }
-  memset(pEntry, 0, sizeof(*pEntry));
 
-  pData = cachePadOwnedData(pData, nDataPhys, pEntry, pRc);
+  pData = cachePadOwnedData(pData, nDataPhys, pEntry, 0, pRc);
   if( pData==0 ) return 0;
 
-  memcpy(pEntry->hash.data, hash->data, PROLLY_HASH_SIZE);
-  pEntry->pData = pData;
-  pEntry->nRef = 1;
-  pEntry->bTransient = bTransient ? 1 : 0;
+  cacheEntryInitHeader(pEntry, hash, pData, 0, bTransient ? 1 : 0);
 
   rc = prollyNodeParseSparse(&pEntry->node, pData, nData, nDataPhys);
   if( rc!=SQLITE_OK ){
@@ -211,6 +263,7 @@ int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
 
   memset(cache, 0, sizeof(*cache));
   cache->nMaxByte = MAX(nMaxByte, 4096);
+  cache->nPressureByte = prollyCachePressureLimit(cache->nMaxByte);
   cache->evictGen = 1;
   cache->nUsed = 0;
 
@@ -236,10 +289,12 @@ int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
   return SQLITE_OK;
 }
 
-static ProllyCacheEntry *cacheFind(ProllyCache *cache, const ProllyHash *hash){
+static SQLITE_INLINE ProllyCacheEntry *cacheFindWithHash(
+  ProllyCache *cache, const ProllyHash *hash, u32 h32
+){
   ProllyCacheEntry *pEntry;
   if( !cache->aBucket ) return 0;
-  pEntry = cache->aBucket[cacheHashBucket(cache, hash)];
+  pEntry = cache->aBucket[h32 & (u32)(cache->nBucket - 1)];
   while( pEntry && memcmp(pEntry->hash.data, hash->data, PROLLY_HASH_SIZE)!=0 ){
     pEntry = pEntry->pHashNext;
   }
@@ -304,54 +359,91 @@ void prollyCacheSetChild(
   pParent->apChild[slot] = pChild;
 }
 
-static ProllyCacheEntry *cacheGet(
+static SQLITE_NOINLINE int cacheDecodePacked(
+  ProllyCache *cache,
+  ProllyCacheEntry *pEntry
+){
+  ProllyNode node;
+  int nPrefix = pEntry->node.nValuePrefix;
+  int n = pEntry->node.nDataPhys;
+  int nHead = n - pEntry->node.nItems
+              * (PROLLY_CACHE_SHARED_PREFIX + PROLLY_NODE_BUFFER_SLOP);
+  int nVar = 0, i, j;
+  u8 aPos[PROLLY_CACHE_SHARED_PREFIX];
+  const u8 *p = pEntry->pPacked + nHead;
+  u32 mask = PROLLY_GET_U32(p);
+  u8 *pData;
+  sqlite3BeginBenignMalloc();
+  pData = sqlite3_malloc(n + PROLLY_NODE_BUFFER_SLOP);
+  sqlite3EndBenignMalloc();
+  if( !pData ) return 0;
+  memcpy(pData, pEntry->pPacked, nHead);
+  for(i=0; i<PROLLY_CACHE_SHARED_PREFIX; i++){
+    if( mask & ((u32)1<<i) ) aPos[nVar++] = i;
+  }
+  p += 4 + PROLLY_CACHE_SHARED_PREFIX;
+  for(i=0; i<pEntry->node.nItems; i++){
+    u8 *pRow = pData + nHead
+             + i * (PROLLY_CACHE_SHARED_PREFIX + PROLLY_NODE_BUFFER_SLOP);
+    memcpy(pRow, pEntry->pPacked + nHead + 4, PROLLY_CACHE_SHARED_PREFIX);
+    for(j=0; j<nVar; j++) pRow[aPos[j]] = *p++;
+    memset(pRow + PROLLY_CACHE_SHARED_PREFIX, 0, PROLLY_NODE_BUFFER_SLOP);
+  }
+  assert( p <= pEntry->pPacked + sqlite3_msize(pEntry->pPacked) );
+  memset(pData + n, 0, PROLLY_NODE_BUFFER_SLOP);
+  if( prollyNodeParseSparse(&node, pData, pEntry->node.nData, n)!=SQLITE_OK ){
+    sqlite3_free(pData);
+    return 0;
+  }
+  node.nValuePrefix = nPrefix;
+  pEntry->node = node;
+  pEntry->pData = pData;
+  cache->nByte += sqlite3_msize(pData);
+  return 1;
+}
+
+static SQLITE_NOINLINE ProllyCacheEntry *cacheTouchAndReturn(
+  ProllyCache *cache, ProllyCacheEntry *pEntry
+){
+  prollyCacheTouchEntry(cache, pEntry);
+  return pEntry;
+}
+
+static SQLITE_NOINLINE ProllyCacheEntry *cacheGetDecodedCounted(
+  ProllyCache *cache, ProllyCacheEntry *pEntry, int bScan
+){
+  if( !cacheDecodePacked(cache, pEntry) ){
+    prollyStatAdd(cache->pStats, nCacheMiss, 1);
+    return 0;
+  }
+  if( !bScan
+   && (pEntry->bScanOnly & (PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP)) ){
+    pEntry->bScanOnly &= (u8)~(PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP);
+  }
+  pEntry->nRef++;
+  if( pEntry->bReadAheadUnused ){
+    if( cache->nReadAheadStarved ) cache->nReadAheadStarved--;
+    pEntry->bReadAheadUnused = 0;
+  }
+  prollyStatAdd(cache->pStats, nCacheHit, 1);
+  prollyCacheTouchEntry(cache, pEntry);
+  return pEntry;
+}
+
+static SQLITE_INLINE ProllyCacheEntry *cacheGetCounted(
   ProllyCache *cache, const ProllyHash *hash, int bScan, int bPrefix
 ){
-  ProllyCacheEntry *pEntry = cacheFind(cache, hash);
-  int bDecoded = 0;
+  ProllyCacheEntry *pEntry = cacheFindWithHash(cache, hash, cacheHash32(hash));
   if( bScan ) cache->nScanHold = PROLLY_CACHE_SCAN_HOLD;
   else if( cache->nScanHold ) cache->nScanHold--;
-  if( !pEntry ) return 0;
-  if( pEntry->node.nValuePrefix && !bPrefix ) return 0;
-  if( !pEntry->pData && pEntry->pPacked ){
-    ProllyNode node;
-    int nPrefix = pEntry->node.nValuePrefix;
-    int n = pEntry->node.nDataPhys;
-    int nHead = n-pEntry->node.nItems
-                *(PROLLY_CACHE_SHARED_PREFIX+PROLLY_NODE_BUFFER_SLOP);
-    int nVar = 0, i, j;
-    u8 aPos[PROLLY_CACHE_SHARED_PREFIX];
-    const u8 *p = pEntry->pPacked+nHead;
-    u32 mask = PROLLY_GET_U32(p);
-    u8 *pData;
-    sqlite3BeginBenignMalloc();
-    pData = sqlite3_malloc(n + PROLLY_NODE_BUFFER_SLOP);
-    sqlite3EndBenignMalloc();
-    if( !pData ) return 0;
-    memcpy(pData, pEntry->pPacked, nHead);
-    for(i=0; i<PROLLY_CACHE_SHARED_PREFIX; i++){
-      if( mask & ((u32)1<<i) ) aPos[nVar++] = i;
+  if( !pEntry || (!bPrefix && pEntry->node.nValuePrefix) ){
+    prollyStatAdd(cache->pStats, nCacheMiss, 1);
+    return 0;
+  }
+  if( !pEntry->pData ){
+    if( pEntry->pPacked ){
+      return cacheGetDecodedCounted(cache, pEntry, bScan);
     }
-    p += 4+PROLLY_CACHE_SHARED_PREFIX;
-    for(i=0; i<pEntry->node.nItems; i++){
-      u8 *pRow = pData+nHead
-               + i*(PROLLY_CACHE_SHARED_PREFIX+PROLLY_NODE_BUFFER_SLOP);
-      memcpy(pRow, pEntry->pPacked+nHead+4, PROLLY_CACHE_SHARED_PREFIX);
-      for(j=0; j<nVar; j++) pRow[aPos[j]] = *p++;
-      memset(pRow+PROLLY_CACHE_SHARED_PREFIX, 0, PROLLY_NODE_BUFFER_SLOP);
-    }
-    assert( p<=pEntry->pPacked+sqlite3_msize(pEntry->pPacked) );
-    memset(pData+n, 0, PROLLY_NODE_BUFFER_SLOP);
-    if( prollyNodeParseSparse(&node, pData, pEntry->node.nData, n)
-        !=SQLITE_OK ){
-      sqlite3_free(pData);
-      return 0;
-    }
-    node.nValuePrefix = nPrefix;
-    pEntry->node = node;
-    pEntry->pData = pData;
-    cache->nByte += sqlite3_msize(pData);
-    bDecoded = 1;
   }
   /* A point read is not a large scan. A write scan's mark stays, so its
   ** leaf can still drop a text key when it is evicted. */
@@ -364,18 +456,10 @@ static ProllyCacheEntry *cacheGet(
     if( cache->nReadAheadStarved ) cache->nReadAheadStarved--;
     pEntry->bReadAheadUnused = 0;
   }
-  if( bDecoded || prollyCacheUnderPressure(cache) ){
-    prollyCacheTouchEntry(cache, pEntry);
+  prollyStatAdd(cache->pStats, nCacheHit, 1);
+  if( prollyCacheUnderPressure(cache) ){
+    return cacheTouchAndReturn(cache, pEntry);
   }
-  return pEntry;
-}
-
-static ProllyCacheEntry *cacheGetCounted(
-  ProllyCache *cache, const ProllyHash *hash, int bScan, int bPrefix
-){
-  ProllyCacheEntry *pEntry = cacheGet(cache, hash, bScan, bPrefix);
-  if( pEntry ) prollyStatAdd(cache->pStats, nCacheHit, 1);
-  else prollyStatAdd(cache->pStats, nCacheMiss, 1);
   return pEntry;
 }
 
@@ -806,7 +890,7 @@ static void cacheEvictUnlinkData(ProllyCache *cache, ProllyCacheEntry *pEntry){
   cacheBumpEvictGen(cache);
 }
 
-static ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
+static SQLITE_NOINLINE ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
   ProllyCacheEntry *pEntry = 0;
   if( !cache->nScanHold
    && cache->nInternal>cache->nMaxByte/PROLLY_CACHE_INTERNAL_DIV ){
@@ -830,7 +914,6 @@ static ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
   if( pEntry && cacheKeepPrefixes(cache, pEntry) ) return 0;
   if( pEntry ){
     cacheEvictUnlinkData(cache, pEntry);
-    memset(pEntry, 0, sizeof(*pEntry));
   }
   return pEntry;
 }
@@ -840,7 +923,9 @@ static void cacheEvictEntry(ProllyCache *cache, ProllyCacheEntry *pEntry){
   sqlite3_free(pEntry);
 }
 
-static void cacheDrainWide(ProllyCache *cache, i64 nCap, i64 nMaxByte){
+static SQLITE_NOINLINE void cacheDrainWide(
+  ProllyCache *cache, i64 nCap, i64 nMaxByte
+){
   ProllyCacheEntry *pEntry = cache->wideTail.pLruPrev;
   while( pEntry!=&cache->wideHead
       && (cache->nWideFull>nCap || cache->nByte>nMaxByte) ){
@@ -869,7 +954,7 @@ static void cacheTrimList(ProllyCache *cache, ProllyCacheEntry *pHead,
   }
 }
 
-static void cacheTrim(ProllyCache *cache, i64 nMaxByte){
+static SQLITE_NOINLINE void cacheTrim(ProllyCache *cache, i64 nMaxByte){
   int pass;
   if( cache->nByte>nMaxByte && cache->nWideFull>0 ){
     cacheDrainWide(cache, 0, nMaxByte);
@@ -925,7 +1010,7 @@ static void cacheTrim(ProllyCache *cache, i64 nMaxByte){
   }
 }
 
-static void cacheRehash(ProllyCache *cache, int nBucket){
+static SQLITE_NOINLINE void cacheRehash(ProllyCache *cache, int nBucket){
   ProllyCacheEntry *aHead[5], *aTail[5];
   ProllyCacheEntry **aBucket;
   ProllyCacheEntry *pEntry;
@@ -960,6 +1045,7 @@ void prollyCacheShrink(ProllyCache *cache){
 void prollyCacheSetBudget(ProllyCache *cache, i64 nMaxByte){
   int nBucket = cache->nBucket;
   cache->nMaxByte = MAX(nMaxByte, 4096);
+  cache->nPressureByte = prollyCachePressureLimit(cache->nMaxByte);
   while( nBucket>16
       && (i64)nBucket*(i64)sizeof(*cache->aBucket)>cache->nMaxByte/16 ){
     nBucket /= 2;
@@ -972,6 +1058,30 @@ void prollyCacheSetBudget(ProllyCache *cache, i64 nMaxByte){
   cacheTrim(cache, cache->nMaxByte);
 }
 
+static SQLITE_NOINLINE void cacheReleasePrefixOld(
+  ProllyCache *cache,
+  const ProllyHash *hash,
+  u32 h32,
+  ProllyCacheEntry *pOld,
+  int bEvicted
+){
+  if( bEvicted ){
+    pOld = cacheFindWithHash(cache, hash, h32);
+    if( !pOld ) return;
+  }
+  assert( pOld->node.nValuePrefix );
+  pOld->nRef++;
+  lruRemove(pOld);
+  hashRemoveWithHash(cache, pOld, h32);
+  cache->nByte -= cacheEntryBytes(pOld);
+  cache->nUsed--;
+  if( pOld->pPacked ) cache->nSharedPrefix--;
+  cacheBumpEvictGen(cache);
+  /* Other cursors may still borrow the prefix buffer. */
+  pOld->bTransient = 1;
+  prollyCacheRelease(cache, pOld);
+}
+
 /* Owns pData, or holds the loan pBorrow of a chunk the store lends in place,
 ** either way releasing it on failure. */
 static ProllyCacheEntry *cacheInsert(
@@ -982,8 +1092,12 @@ static ProllyCacheEntry *cacheInsert(
   void *pBorrow,
   int *pRc
 ){
+  u32 h32;
   int iBucket;
+  ProllyCacheEntry *pFound;
   ProllyCacheEntry *pEntry;
+  i64 nDataAlloc = 0;
+  int bEvicted = 0;
   int rc;
 
   if( pRc ) *pRc = SQLITE_OK;
@@ -997,17 +1111,32 @@ static ProllyCacheEntry *cacheInsert(
 
   /* Existence check for a chunk the caller already looked up or just built.
   ** Counting it as a miss doubles every cold load. */
-  pEntry = cacheGet(cache, hash, 0, 0);
-  if( pEntry ){
+  if( cache->nScanHold ) cache->nScanHold--;
+  h32 = cacheHash32(hash);
+  pFound = cacheFindWithHash(cache, hash, h32);
+  if( pFound && !pFound->node.nValuePrefix ){
+    assert( pFound->pData!=0 && pFound->pPacked==0 );
+    if( pFound->bScanOnly & (PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP) ){
+      pFound->bScanOnly &= (u8)~(PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP);
+    }
+    pFound->nRef++;
+    if( pFound->bReadAheadUnused ){
+      if( cache->nReadAheadStarved ) cache->nReadAheadStarved--;
+      pFound->bReadAheadUnused = 0;
+    }
+    if( prollyCacheUnderPressure(cache) ){
+      prollyCacheTouchEntry(cache, pFound);
+    }
     if( pBorrow ) chunkStoreBorrowRelease(pBorrow);
     else sqlite3_free(pData);
-    return pEntry;
+    return pFound;
   }
 
   pEntry = 0;
   if( cache->nByte + (pBorrow ? 0 : (i64)nData + PROLLY_NODE_BUFFER_SLOP)
       + (i64)sizeof(ProllyCacheEntry)>cache->nMaxByte ){
     pEntry = cacheEvictOne(cache);
+    bEvicted = 1;
   }
 
   if( pEntry==0 ){
@@ -1018,19 +1147,14 @@ static ProllyCacheEntry *cacheInsert(
       if( pRc ) *pRc = SQLITE_NOMEM;
       return 0;
     }
-    memset(pEntry, 0, sizeof(*pEntry));
   }
 
   if( !pBorrow ){
-    pData = cachePadOwnedData(pData, nData, pEntry, pRc);
+    pData = cachePadOwnedData(pData, nData, pEntry, &nDataAlloc, pRc);
     if( pData==0 ) return 0;
   }
 
-  memcpy(pEntry->hash.data, hash->data, PROLLY_HASH_SIZE);
-  pEntry->pData = pData;
-  pEntry->pBorrow = pBorrow;
-  pEntry->nRef = 1;
-  pEntry->bTransient = 0;
+  cacheEntryInitHeader(pEntry, hash, pData, pBorrow, 0);
 
   rc = prollyNodeParse(&pEntry->node, pData, nData);
   if( rc!=SQLITE_OK ){
@@ -1039,21 +1163,8 @@ static ProllyCacheEntry *cacheInsert(
     return 0;
   }
 
-  {
-    ProllyCacheEntry *pOld = cacheFind(cache, hash);
-    if( pOld ){
-      assert( pOld->node.nValuePrefix );
-      pOld->nRef++;
-      lruRemove(pOld);
-      hashRemove(cache, pOld);
-      cache->nByte -= cacheEntryBytes(pOld);
-      cache->nUsed--;
-      if( pOld->pPacked ) cache->nSharedPrefix--;
-      cacheBumpEvictGen(cache);
-      /* Other cursors may still borrow the prefix buffer. */
-      pOld->bTransient = 1;
-      prollyCacheRelease(cache, pOld);
-    }
+  if( pFound ){
+    cacheReleasePrefixOld(cache, hash, h32, pFound, bEvicted);
   }
 
   if( ((!prollyCacheUnderPressure(cache) && cache->nUsed>=cache->nBucket)
@@ -1062,16 +1173,24 @@ static ProllyCacheEntry *cacheInsert(
       && (i64)cache->nBucket*2*(i64)sizeof(*cache->aBucket)<=cache->nMaxByte/16 ){
     cacheRehash(cache, cache->nBucket*2);
   }
-  iBucket = cacheHashBucket(cache, hash);
+  iBucket = (int)(h32 & (u32)(cache->nBucket - 1));
   pEntry->pHashNext = cache->aBucket[iBucket];
   cache->aBucket[iBucket] = pEntry;
 
   pEntry->iTouch = ++cache->iClock;
-  lruInsertHead(cache, pEntry);
+  {
+    ProllyCacheEntry *pHead = &cache->lruHead;
+    pEntry->pLruNext = pHead->pLruNext;
+    pEntry->pLruPrev = pHead;
+    pHead->pLruNext->pLruPrev = pEntry;
+    pHead->pLruNext = pEntry;
+  }
 
   cache->nUsed++;
-  cache->nByte += cacheEntryBytes(pEntry);
-  cacheTrim(cache, cache->nMaxByte);
+  cache->nByte += (i64)sqlite3_msize(pEntry) + nDataAlloc;
+  if( cache->nByte>cache->nMaxByte ){
+    cacheTrim(cache, cache->nMaxByte);
+  }
   return pEntry;
 }
 

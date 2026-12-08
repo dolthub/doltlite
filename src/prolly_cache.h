@@ -43,6 +43,7 @@ struct ProllyCacheEntry {
 struct ProllyCache {
   i64 nMaxByte;
   i64 nByte;
+  i64 nPressureByte;
   u64 evictGen;
   u32 nEvictCooldown;
   u32 nScanHold;
@@ -81,11 +82,16 @@ void prollyCacheTouchEntry(ProllyCache *cache, ProllyCacheEntry *entry);
 void prollyCacheSetChild(ProllyCache *cache, ProllyCacheEntry *pParent,
                          int slot, ProllyCacheEntry *pChild);
 
+static SQLITE_INLINE i64 prollyCachePressureLimit(i64 nMaxByte){
+  i64 a = nMaxByte - ((nMaxByte + 7) >> 3);
+  i64 b = nMaxByte - 65536;
+  return a < b ? a : b;
+}
+
 /* True when the cache has less than 1/8 of its budget or less than 64 KiB of
 ** headroom remaining, so strict LRU order must be maintained on every hit. */
 static SQLITE_INLINE int prollyCacheUnderPressure(const ProllyCache *cache){
-  return cache->nByte > (cache->nMaxByte * 7) / 8
-      || cache->nMaxByte - cache->nByte < 65536;
+  return cache->nByte > cache->nPressureByte;
 }
 
 /* Fast-path child resolution via pParent->apChild when no eviction or
