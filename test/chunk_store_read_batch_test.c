@@ -126,7 +126,7 @@ static void testFile(void){
         && memcmp(apData[i], data, 4096)==0);
   }
   check("fewer data reads", nScalar==40 && nReadCall<nScalar/2);
-  check("bounded reads", nMaxRead<=CHUNK_READ_BATCH_BYTES);
+  check("bounded reads", nMaxRead<=CHUNK_READ_BATCH_LARGE_BYTES);
   printf("data reads: scalar=%d batch=%d max_bytes=%d\n",
          nScalar, nReadCall, nMaxRead);
   freeResults(apData, 40);
@@ -134,7 +134,14 @@ static void testFile(void){
   aRequest[1] = aHash[2];
   nReadCall = nMaxRead = 0;
   rc = readAll(&cs, aRequest, 2, apData, anData);
-  check("skip unrequested chunk gap", rc==SQLITE_OK && nReadCall==2
+  check("coalesce small unrequested chunk gap", rc==SQLITE_OK && nReadCall==1
+        && nMaxRead<=CHUNK_READ_BATCH_BYTES);
+  freeResults(apData, 2);
+  aRequest[0] = aHash[0];
+  aRequest[1] = aHash[4];
+  nReadCall = nMaxRead = 0;
+  rc = readAll(&cs, aRequest, 2, apData, anData);
+  check("skip large unrequested chunk gap", rc==SQLITE_OK && nReadCall==2
         && nMaxRead==4100);
   freeResults(apData, 2);
 

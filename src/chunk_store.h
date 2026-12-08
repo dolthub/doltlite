@@ -452,6 +452,8 @@ struct ChunkStore {
   char *pGraphLockName;        /* owned name for pGraphLockFile (xOpen) */
   sqlite3_mutex *pLockMutex;
   int lockDepth;
+  u8 bCoalesceUnlock;          /* Defer publish unlock to coalesce with guard */
+  sqlite3_file *pDeferredPubUnlock;
 
   /* Block checkpoint reentry via VFS write hooks. */
   int checkpointActive;
@@ -481,6 +483,9 @@ int chunkStoreLockAndRefresh(ChunkStore *cs);
 int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged);
 void chunkStoreUnlock(ChunkStore *cs);
 int chunkStoreOwnFileHandles(const ChunkStore *cs);
+#if SQLITE_OS_UNIX
+int sqlite3OsDoltliteUnlockWithGuard(sqlite3_file *pPub, sqlite3_file *pGuard);
+#endif
 
 /* Memory/buffer stores have no peer; lock calls are no-ops (lockDepth 0). */
 #define PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs) do{ \
@@ -618,6 +623,8 @@ int chunkStoreBorrow(ChunkStore *cs, const ProllyHash *hash,
 void chunkStoreBorrowRelease(void *pSeg);
 #define CHUNK_READ_BATCH_MAX 256
 #define CHUNK_READ_BATCH_BYTES (64*1024)
+#define CHUNK_READ_BATCH_LARGE_BYTES (256*1024)
+#define CHUNK_READ_BATCH_MAX_GAP (8*1024)
 #define CHUNK_READ_AHEAD_MAX 16
 int chunkStoreReadAhead(ChunkStore *cs, const ProllyHash *aHash, int nHash,
     int (*xCached)(void*, const ProllyHash*),

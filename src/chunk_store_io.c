@@ -29,30 +29,82 @@ int chunkStoreHasMany(ChunkStore *cs, const ProllyHash *aHash, int nHash, u8 *aR
   return SQLITE_OK;
 }
 
+static SQLITE_INLINE int csHashEqFast(const ProllyHash *a, const ProllyHash *b){
+  u64 x, y;
+  memcpy(&x, a->data, 8);
+  memcpy(&y, b->data, 8);
+  return x==y && memcmp(a->data + 8, b->data + 8, PROLLY_HASH_SIZE - 8)==0;
+}
+
+static SQLITE_INLINE int csProbeEntriesFast(
+  const ChunkStagingHT *pHT,
+  const ChunkIndexEntry *aEntry,
+  int nEntry,
+  int nMinHT,
+  const ProllyHash *pHash,
+  int *pFound
+){
+  int i;
+  if( nEntry==0 ){
+    *pFound = 0;
+    return 1;
+  }
+  if( nEntry < nMinHT ){
+    for(i=0; i<nEntry; i++){
+      if( csHashEqFast(&aEntry[i].hash, pHash) ){
+        *pFound = 1;
+        return 1;
+      }
+    }
+    *pFound = 0;
+    return 1;
+  }
+  if( pHT->aBucket && pHT->nBuilt==nEntry ){
+    u32 b = CS_READ_U32(pHash->data) & (u32)(pHT->nSize - 1);
+    for(i=pHT->aBucket[b]; i>=0; i=pHT->aNext[i]){
+      if( csHashEqFast(&aEntry[i].hash, pHash) ){
+        *pFound = 1;
+        return 1;
+      }
+    }
+    *pFound = 0;
+    return 1;
+  }
+  return 0;
+}
+
 int chunkStoreHas(ChunkStore *cs, const ProllyHash *hash, int *pHas){
   int idx = -1;
   int rc;
+  int found = 0;
   ChunkIndexEntry entry;
   *pHas = 0;
   if( cs->notADatabase ) return SQLITE_NOTADB;
-  rc = csIndexLookup(cs, hash, &entry, pHas);
-  if( rc!=SQLITE_OK ) return rc;
-  if( *pHas ){
-    return SQLITE_OK;
+  if( cs->index.nIndex>0 || cs->index.lazy.active ){
+    rc = csIndexLookup(cs, hash, &entry, pHas);
+    if( rc!=SQLITE_OK ) return rc;
+    if( *pHas ) return SQLITE_OK;
   }
-  rc = csSearchRecent(cs, hash, &idx);
-  if( rc!=SQLITE_OK ) return rc;
-  if( idx >= 0 ){
-    *pHas = 1;
-    return SQLITE_OK;
+  if( csProbeEntriesFast(&cs->staging.recentHT, cs->staging.aRecent,
+                         cs->staging.nRecent, 64, hash, &found) ){
+    if( found ){ *pHas = 1; return SQLITE_OK; }
+  }else{
+    rc = csSearchRecent(cs, hash, &idx);
+    if( rc!=SQLITE_OK ) return rc;
+    if( idx >= 0 ){ *pHas = 1; return SQLITE_OK; }
   }
-  rc = csSearchPending(cs, hash, &idx);
-  if( rc!=SQLITE_OK ) return rc;
-  if( idx >= 0 ){
-    *pHas = 1;
-    return SQLITE_OK;
+  if( csProbeEntriesFast(&cs->staging.pendingHT, cs->staging.aPending,
+                         cs->staging.nPending, 16, hash, &found) ){
+    if( found ){ *pHas = 1; return SQLITE_OK; }
+  }else{
+    rc = csSearchPending(cs, hash, &idx);
+    if( rc!=SQLITE_OK ) return rc;
+    if( idx >= 0 ){ *pHas = 1; return SQLITE_OK; }
   }
-  return chunkStoreSourceHas(cs, hash, pHas);
+  if( cs->pChunkSource ){
+    return chunkStoreSourceHas(cs, hash, pHas);
+  }
+  return SQLITE_OK;
 }
 
 static int csVerifyChunkBytes(
@@ -245,9 +297,32 @@ static int csBatchReadCmp(const void *a, const void *b){
   return p->iOut - q->iOut;
 }
 
+static int csReadBatchFitsGap(
+  i64 iStart,
+  i64 iEnd,
+  const ChunkIndexEntry *e,
+  int maxBytes,
+  int maxGap
+){
+  return e->offset>=iEnd && e->offset-iEnd<=maxGap
+      && e->offset-iStart<=maxBytes-e->size-4;
+}
+
 static int csReadBatchFits(i64 iStart, i64 iEnd, const ChunkIndexEntry *e){
-  return e->offset>=iEnd && e->offset-iEnd<=CS_WAL_CHUNK_HDR_SIZE
-      && e->offset-iStart<=CHUNK_READ_BATCH_BYTES-e->size-4;
+  return csReadBatchFitsGap(iStart, iEnd, e, CHUNK_READ_BATCH_BYTES,
+                            CS_WAL_CHUNK_HDR_SIZE);
+}
+
+static int csReadBatchEntryBoundsMax(
+  const ChunkStore *cs,
+  const ChunkIndexEntry *e,
+  int minSize,
+  int maxBytes
+){
+  return e->size>=minSize
+      && e->size<=maxBytes-4
+      && e->offset>=CHUNK_MANIFEST_SIZE
+      && e->offset<=cs->file.iFileSize - e->size - 4;
 }
 
 static int csReadBatchEntryBounds(
@@ -255,10 +330,51 @@ static int csReadBatchEntryBounds(
   const ChunkIndexEntry *e,
   int minSize
 ){
-  return e->size>=minSize
-      && e->size<=CHUNK_READ_BATCH_BYTES-4
-      && e->offset>=CHUNK_MANIFEST_SIZE
-      && e->offset<=cs->file.iFileSize - e->size - 4;
+  return csReadBatchEntryBoundsMax(cs, e, minSize, CHUNK_READ_BATCH_BYTES);
+}
+
+static int csReadBatchUnpackRun(
+  ChunkStore *cs,
+  const ProllyHash *aHash,
+  const CsBatchRead *aRead,
+  int iFirst,
+  int iLast,
+  i64 iStart,
+  const u8 *pBuf,
+  u8 **apData,
+  int *anData
+){
+  int k;
+  for(k=iFirst; k<iLast; ){
+    const u8 *apSrc[16];
+    int anSrc[16];
+    ProllyHash aActual[16];
+    int nGrp = MIN(iLast - k, 16);
+    int m;
+    for(m=0; m<nGrp; m++){
+      const ChunkIndexEntry *e = &aRead[k+m].entry;
+      const u8 *p = pBuf + (e->offset - iStart);
+      if( CS_READ_U32(p)!=(u32)e->size ) return SQLITE_CORRUPT;
+      apSrc[m] = p + 4;
+      anSrc[m] = e->size;
+    }
+    prollyHashComputeMany(apSrc, anSrc, nGrp, aActual);
+    for(m=0; m<nGrp; m++){
+      int out = aRead[k+m].iOut;
+      int sz = anSrc[m];
+      if( memcmp(&aActual[m], &aHash[out], sizeof(ProllyHash))!=0 ){
+        return SQLITE_CORRUPT;
+      }
+      apData[out] = sqlite3_malloc(sz + 4);
+      if( !apData[out] ) return SQLITE_NOMEM;
+      if( sz > 0 ) memcpy(apData[out], apSrc[m], (size_t)sz);
+      anData[out] = sz;
+      prollyStatAdd(cs->pStats, nChunkRead, 1);
+      prollyStatAdd(cs->pStats, nVerifyBytes, (u64)sz);
+    }
+    k += nGrp;
+  }
+  return SQLITE_OK;
 }
 
 int chunkStoreReadBatch(
@@ -271,6 +387,8 @@ int chunkStoreReadBatch(
 ){
   CsBatchRead aRead[CHUNK_READ_BATCH_MAX];
   u8 *pBuf = 0;
+  int nBufAlloc = 0;
+  int batchBytes = CHUNK_READ_BATCH_BYTES;
   int nRead = 0;
   int nMax = MIN(nHash, CHUNK_READ_BATCH_MAX);
   int rc = SQLITE_OK;
@@ -283,6 +401,10 @@ int chunkStoreReadBatch(
   memset(anData, 0, nMax*sizeof(*anData));
   rc = csCheckReadable(cs);
   if( rc!=SQLITE_OK ) return rc;
+  if( cs->file.pFile && !cs->staging.pSpillFile
+   && csMaxWriteSlice(cs->file.pFile) > CHUNK_READ_BATCH_BYTES ){
+    batchBytes = CHUNK_READ_BATCH_LARGE_BYTES;
+  }
   for(i=0; cs->file.pFile && !cs->staging.pSpillFile && i<nMax; i++){
     ChunkIndexEntry e;
     int idx;
@@ -299,7 +421,7 @@ int chunkStoreReadBatch(
       if( rc!=SQLITE_OK ) return rc;
       if( !found ) break;
     }
-    if( !csReadBatchEntryBounds(cs, &e, 0) ) break;
+    if( !csReadBatchEntryBoundsMax(cs, &e, 0, batchBytes) ) break;
     aRead[nRead].entry = e;
     aRead[nRead++].iOut = i;
   }
@@ -314,8 +436,10 @@ int chunkStoreReadBatch(
     i64 iStart = aRead[i].entry.offset;
     i64 iEnd = iStart+aRead[i].entry.size+4;
     int j = i+1;
-    int k;
-    while( j<nRead && csReadBatchFits(iStart, iEnd, &aRead[j].entry) ){
+    int nSpan;
+    while( j<nRead
+        && csReadBatchFitsGap(iStart, iEnd, &aRead[j].entry,
+                              batchBytes, CHUNK_READ_BATCH_MAX_GAP) ){
       iEnd = aRead[j].entry.offset+aRead[j].entry.size+4;
       j++;
     }
@@ -326,31 +450,22 @@ int chunkStoreReadBatch(
       i = j;
       continue;
     }
-    if( !pBuf ){
-      pBuf = sqlite3_malloc(CHUNK_READ_BATCH_BYTES);
-      if( !pBuf ){
+    nSpan = (int)(iEnd - iStart);
+    if( nSpan > nBufAlloc ){
+      int nNeed = nSpan > CHUNK_READ_BATCH_BYTES ? batchBytes
+                : CHUNK_READ_BATCH_BYTES;
+      u8 *pNew = sqlite3_realloc(pBuf, nNeed);
+      if( !pNew ){
         rc = SQLITE_NOMEM;
         break;
       }
+      pBuf = pNew;
+      nBufAlloc = nNeed;
     }
     rc = csReadSliced(cs, pBuf, iEnd-iStart, iStart);
-    for(k=i; k<j && rc==SQLITE_OK; k++){
-      ChunkIndexEntry *e = &aRead[k].entry;
-      const u8 *p = pBuf+(e->offset-iStart);
-      int out = aRead[k].iOut;
-      if( CS_READ_U32(p)!=(u32)e->size ){
-        rc = SQLITE_CORRUPT;
-        break;
-      }
-      apData[out] = sqlite3_malloc(e->size+4);
-      if( !apData[out] ){
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      if( e->size > 0 ) memcpy(apData[out], p+4, e->size);
-      anData[out] = e->size;
-      rc = chunkStoreVerifyChunk(&aHash[out], &apData[out], &anData[out],
-                                 cs->pStats);
+    if( rc==SQLITE_OK ){
+      rc = csReadBatchUnpackRun(cs, aHash, aRead, i, j, iStart, pBuf,
+                                apData, anData);
     }
     i = j;
   }
@@ -377,6 +492,7 @@ int chunkStoreBorrow(
   ChunkIndexEntry e;
   ChunkMemSeg *pSeg = 0;
   const u8 *pChunk;
+  int idx = -1;
   int found = 0;
   int rc;
 
@@ -386,8 +502,15 @@ int chunkStoreBorrow(
   if( !cs->isMemory || cs->notADatabase || cs->corruptMidStream ){
     return SQLITE_NOTFOUND;
   }
-  rc = csIndexLookup(cs, hash, &e, &found);
+  rc = csSearchRecent(cs, hash, &idx);
   if( rc!=SQLITE_OK ) return rc;
+  if( idx>=0 ){
+    e = cs->staging.aRecent[idx];
+    found = 1;
+  }else{
+    rc = csIndexLookup(cs, hash, &e, &found);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( !found || e.offset>=cs->staging.iMemBase ) return SQLITE_NOTFOUND;
   pChunk = csMemChunk(cs, e.offset, e.size, &pSeg);
   if( !pChunk || !pSeg ) return SQLITE_CORRUPT;
@@ -423,9 +546,17 @@ int chunkStoreReadAhead(
   if( !cs->file.pFile ) return SQLITE_OK;
   for(i=0; i<nHash && i<CHUNK_READ_AHEAD_MAX; i++){
     ChunkIndexEntry e;
+    int idx = -1;
     int found = 0;
-    rc = csIndexLookup(cs, &aHash[i], &e, &found);
+    rc = csSearchRecent(cs, &aHash[i], &idx);
     if( rc!=SQLITE_OK ) return rc;
+    if( idx>=0 ){
+      e = cs->staging.aRecent[idx];
+      found = 1;
+    }else{
+      rc = csIndexLookup(cs, &aHash[i], &e, &found);
+      if( rc!=SQLITE_OK ) return rc;
+    }
     if( !found || !csReadBatchEntryBounds(cs, &e, 1) ) break;
     if( nEntry && !csReadBatchFits(iStart, iEnd, &e) ) break;
     if( nEntry==0 ) iStart = e.offset;
