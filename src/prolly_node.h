@@ -49,6 +49,7 @@ struct ProllyNode {
   u16 nItems;
   u16 fixedKeyLen;        /* >0 when all keys have equal length <= 0xffff */
   u16 commonPrefixLen;    /* LCP length of first and last keys (<= minKeyLen) */
+  u16 minKeyLen;          /* Shortest key length in node (clamped to 0xffff) */
   const u32 *aKeyOff;
   const u32 *aValOff;
   const u8 *pKeyData;
@@ -117,6 +118,9 @@ int prollyNodeSearchBlob(const ProllyNode *pNode,
 int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
                         ProllyStats *pStats);
 
+int prollyNodeFindRunEnd(const ProllyNode *pNode, int iStart,
+                         const u8 *pKey, int nKey, int *pExact);
+
 void prollyEncodeIntKey(i64 v, u8 buf[8]);
 
 i64 prollyDecodeIntKey(const u8 *p);
@@ -145,6 +149,10 @@ void prollyNodeBuilderInit(ProllyNodeBuilder *b, u8 level, u8 flags);
 int prollyNodeBuilderAdd(ProllyNodeBuilder *b,
                          const u8 *pKey, int nKey,
                          const u8 *pVal, int nVal);
+
+int prollyNodeBuilderAddRun(ProllyNodeBuilder *b,
+                            const ProllyNode *pSrc,
+                            int iStart, int iEnd);
 
 int prollyNodeBuilderAddWithCount(ProllyNodeBuilder *b,
                                   const u8 *pKey, int nKey,
