@@ -15,20 +15,23 @@ struct DiffPrefetchPair {
   ProllyHash newHash;
 };
 
-int prollyFetchNode(ChunkStore *pStore, const ProllyHash *pHash,
-                    ProllyNode *pNode, u8 **ppData){
-  u8 *pData = 0;
-  int nData = 0;
-  int rc;
-
-  rc = chunkStoreGet(pStore, pHash, &pData, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = prollyNodeParse(pNode, pData, nData);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(pData);
-    return rc;
+static int diffEnsureBuf(u8 **ppBuf, int *pnCap, int nNeed){
+  if( nNeed <= *pnCap ) return SQLITE_OK;
+  {
+    int nNew = *pnCap ? *pnCap : 64;
+    u8 *pNew;
+    while( nNew < nNeed ){
+      if( nNew > INT_MAX / 2 ){
+        nNew = nNeed;
+        break;
+      }
+      nNew *= 2;
+    }
+    pNew = sqlite3_realloc(*ppBuf, nNew);
+    if( !pNew ) return SQLITE_NOMEM;
+    *ppBuf = pNew;
+    *pnCap = nNew;
   }
-  *ppData = pData;
   return SQLITE_OK;
 }
 
@@ -56,13 +59,17 @@ static int diffIterCopyKey(
   int nKey;
   prollyCursorKey(pCur, &pKey, &nKey);
   if( nKey>0 ){
-    pIter->pKeyCopy = sqlite3_malloc(nKey);
-    if( !pIter->pKeyCopy ) return SQLITE_NOMEM;
+    int rc = diffEnsureBuf(&pIter->pKeyCopy, &pIter->nKeyCap, nKey);
+    if( rc!=SQLITE_OK ) return rc;
     memcpy(pIter->pKeyCopy, pKey, nKey);
     pIter->nKeyCopy = nKey;
+    pChange->pKey = pIter->pKeyCopy;
+    pChange->nKey = nKey;
+  }else{
+    pIter->nKeyCopy = 0;
+    pChange->pKey = 0;
+    pChange->nKey = 0;
   }
-  pChange->pKey = pIter->pKeyCopy;
-  pChange->nKey = pIter->nKeyCopy;
   pChange->keyIsIntKey = (flags & PROLLY_NODE_INTKEY)!=0;
   pChange->intKey = pChange->keyIsIntKey ? prollyCursorIntKey(pCur) : 0;
   return SQLITE_OK;
@@ -216,6 +223,43 @@ int prollyValuesInterchangeable(
   return SQLITE_OK;
 }
 
+static int diffValidateRecordStrict(const u8 *pData, int nData){
+  const u8 *p;
+  const u8 *pEnd;
+  const u8 *pHdrEnd;
+  u64 hdrSize;
+  int hdrBytes;
+  int off;
+  int nField = 0;
+
+  if( !pData || nData < 1 ) return SQLITE_CORRUPT;
+  p = pData;
+  pEnd = pData + nData;
+
+  hdrBytes = dlReadVarint(p, pEnd, &hdrSize);
+  if( hdrBytes<=0 ) return SQLITE_CORRUPT;
+  if( hdrSize < (u64)hdrBytes || hdrSize > (u64)nData ) return SQLITE_CORRUPT;
+  p += hdrBytes;
+  pHdrEnd = pData + (int)hdrSize;
+  off = (int)hdrSize;
+
+  while( p < pHdrEnd ){
+    u64 st;
+    int stBytes = dlReadVarint(p, pHdrEnd, &st);
+    int nSerial;
+    if( stBytes<=0 ) return SQLITE_CORRUPT;
+    if( st==10 || st==11 || st>(u64)INT_MAX ) return SQLITE_CORRUPT;
+    if( nField >= DOLTLITE_MAX_RECORD_FIELDS ) return SQLITE_CORRUPT;
+    p += stBytes;
+    nSerial = dlSerialTypeLen(st);
+    if( nSerial<0 || nSerial>nData-off ) return SQLITE_CORRUPT;
+    off += nSerial;
+    nField++;
+  }
+  if( p != pHdrEnd || off != nData ) return SQLITE_CORRUPT;
+  return SQLITE_OK;
+}
+
 int prollyValuesEqual(
   const u8 *pA, int nA,
   const u8 *pB, int nB,
@@ -228,10 +272,13 @@ int prollyValuesEqual(
       return SQLITE_OK;
     }
     if( memcmp(pA, pB, nA)==0 ){
-      rc = diffRecordsEqualFieldwise(pA, nA, pB, nB, 0, 0, pEqual, 0, 0);
-      if( rc!=SQLITE_OK ) return rc;
-      if( *pEqual ) return SQLITE_OK;
-      return SQLITE_CORRUPT;
+      rc = diffValidateRecordStrict(pA, nA);
+      if( rc!=SQLITE_OK ){
+        *pEqual = 0;
+        return rc;
+      }
+      *pEqual = 1;
+      return SQLITE_OK;
     }
   }
   return diffRecordsEqualFieldwise(pA, nA, pB, nB, 0, 0, pEqual, 0, 0);
@@ -262,33 +309,46 @@ static int diffNodeKeyCmp(
   return prollyKeyCmp(pKA, nKA, pKB, nKB);
 }
 
+static void diffIterResetCopies(ProllyDiffIter *pIter){
+  pIter->nKeyCopy = 0;
+  pIter->nOldValCopy = 0;
+  pIter->nNewValCopy = 0;
+}
+
 static void diffIterFreeCopies(ProllyDiffIter *pIter){
   sqlite3_free(pIter->pKeyCopy);
   pIter->pKeyCopy = 0;
   pIter->nKeyCopy = 0;
+  pIter->nKeyCap = 0;
   sqlite3_free(pIter->pOldValCopy);
   pIter->pOldValCopy = 0;
   pIter->nOldValCopy = 0;
+  pIter->nOldValCap = 0;
   sqlite3_free(pIter->pNewValCopy);
   pIter->pNewValCopy = 0;
   pIter->nNewValCopy = 0;
+  pIter->nNewValCap = 0;
 }
 
-/* Copy into the iterator-owned buffer; nSrc==0 is null. */
+/* Copy into the iterator-owned scratch buffer; nSrc==0 is null. */
 static int diffSetChangeVal(
   ProllyDiffIter *pIter,
-  u8 **ppCopy, int *pnCopy,
+  u8 **ppCopy, int *pnCopy, int *pnCap,
   const u8 **ppOut, int *pnOut,
   const u8 *pSrc, int nSrc
 ){
   if( nSrc > 0 ){
-    *ppCopy = sqlite3_malloc(nSrc);
-    if( !*ppCopy ){ pIter->rc = SQLITE_NOMEM; return SQLITE_NOMEM; }
+    int rc = diffEnsureBuf(ppCopy, pnCap, nSrc);
+    if( rc!=SQLITE_OK ){ pIter->rc = rc; return rc; }
     memcpy(*ppCopy, pSrc, nSrc);
     *pnCopy = nSrc;
+    *ppOut = *ppCopy;
+    *pnOut = nSrc;
+  }else{
+    *pnCopy = 0;
+    *ppOut = 0;
+    *pnOut = 0;
   }
-  *ppOut = *ppCopy;
-  *pnOut = *pnCopy;
   return SQLITE_OK;
 }
 
@@ -390,12 +450,26 @@ static void diffIterCloseCursors(ProllyDiffIter *pIter){
   pIter->cursorsActive = 0;
 }
 
+static void diffIterCloseLeaves(ProllyDiffIter *pIter){
+  if( pIter->pLeafOld ){
+    prollyCacheRelease(pIter->pCache, pIter->pLeafOld);
+    pIter->pLeafOld = 0;
+  }
+  if( pIter->pLeafNew ){
+    prollyCacheRelease(pIter->pCache, pIter->pLeafNew);
+    pIter->pLeafNew = 0;
+  }
+  pIter->iLeafOld = 0;
+  pIter->iLeafNew = 0;
+  pIter->leavesActive = 0;
+}
+
 static void diffIterPopFrame(ProllyDiffIter *pIter){
   DiffIterFrame *pF;
   if( pIter->nFrames<=0 ) return;
   pF = &pIter->aFrames[--pIter->nFrames];
-  sqlite3_free(pF->pOldData);
-  sqlite3_free(pF->pNewData);
+  if( pF->pOldEntry ) prollyCacheRelease(pIter->pCache, pF->pOldEntry);
+  if( pF->pNewEntry ) prollyCacheRelease(pIter->pCache, pF->pNewEntry);
   memset(pF, 0, sizeof(*pF));
 }
 
@@ -415,38 +489,40 @@ static int diffNodeFlagsMatch(const ProllyNode *pNode, u8 expectedFlags){
       == (expectedFlags & (PROLLY_NODE_INTKEY|PROLLY_NODE_BLOBKEY));
 }
 
-static int diffIterFetchNodePair(
+static int diffIterLoadNodePair(
   ProllyDiffIter *pIter,
   const ProllyHash *pOldHash,
   const ProllyHash *pNewHash,
   int expectedLevel,
-  ProllyNode *pOldNode, u8 **ppOldData,
-  ProllyNode *pNewNode, u8 **ppNewData
+  ProllyCacheEntry **ppOldEntry,
+  ProllyCacheEntry **ppNewEntry
 ){
+  ProllyCacheEntry *pOld = 0;
+  ProllyCacheEntry *pNew = 0;
   int rc;
-  *ppOldData = 0;
-  *ppNewData = 0;
-  rc = prollyFetchNode(pIter->pStore, pOldHash, pOldNode, ppOldData);
+
+  *ppOldEntry = 0;
+  *ppNewEntry = 0;
+  rc = prollyLoadNode(pIter->pStore, pIter->pCache, pOldHash, &pOld);
   if( rc!=SQLITE_OK ) return rc;
-  rc = prollyFetchNode(pIter->pStore, pNewHash, pNewNode, ppNewData);
+  rc = prollyLoadNode(pIter->pStore, pIter->pCache, pNewHash, &pNew);
   if( rc!=SQLITE_OK ){
-    sqlite3_free(*ppOldData);
-    *ppOldData = 0;
+    prollyCacheRelease(pIter->pCache, pOld);
     return rc;
   }
-  if( (int)pOldNode->level>=PROLLY_CURSOR_MAX_DEPTH
-   || (int)pNewNode->level>=PROLLY_CURSOR_MAX_DEPTH
-   || !diffNodeFlagsMatch(pOldNode, pIter->oldFlags)
-   || !diffNodeFlagsMatch(pNewNode, pIter->newFlags)
+  if( (int)pOld->node.level>=PROLLY_CURSOR_MAX_DEPTH
+   || (int)pNew->node.level>=PROLLY_CURSOR_MAX_DEPTH
+   || !diffNodeFlagsMatch(&pOld->node, pIter->oldFlags)
+   || !diffNodeFlagsMatch(&pNew->node, pIter->newFlags)
    || (expectedLevel>=0
-    && ((int)pOldNode->level!=expectedLevel
-     || (int)pNewNode->level!=expectedLevel)) ){
-    sqlite3_free(*ppOldData);
-    sqlite3_free(*ppNewData);
-    *ppOldData = 0;
-    *ppNewData = 0;
+    && ((int)pOld->node.level!=expectedLevel
+     || (int)pNew->node.level!=expectedLevel)) ){
+    prollyCacheRelease(pIter->pCache, pOld);
+    prollyCacheRelease(pIter->pCache, pNew);
     return SQLITE_CORRUPT;
   }
+  *ppOldEntry = pOld;
+  *ppNewEntry = pNew;
   return SQLITE_OK;
 }
 
@@ -534,24 +610,22 @@ static int diffIterPrefetchPairs(
 
     if( pIter->shapeMismatch ) break;
     for(k=iLevel; k<iLevelEnd && nPair<DIFF_PREFETCH_MAX_PAIRS; k++){
-      ProllyNode oldNode, newNode;
-      u8 *pOldData = 0;
-      u8 *pNewData = 0;
+      ProllyCacheEntry *pOldEntry = 0;
+      ProllyCacheEntry *pNewEntry = 0;
       int i = 0;
       int j = 0;
 
-      rc = diffIterFetchNodePair(pIter, &aPair[k].oldHash, &aPair[k].newHash,
-                                 expectedLevel,
-                                 &oldNode, &pOldData, &newNode, &pNewData);
+      rc = diffIterLoadNodePair(pIter, &aPair[k].oldHash, &aPair[k].newHash,
+                                expectedLevel, &pOldEntry, &pNewEntry);
       if( rc!=SQLITE_OK ) return rc;
-      if( oldNode.level>0 && newNode.level>0
-       && oldNode.level==newNode.level ){
-        nextExpectedLevel = (int)oldNode.level - 1;
-        diffIterCollectAlignedPairs(pIter, &oldNode, &newNode,
+      if( pOldEntry->node.level>0 && pNewEntry->node.level>0
+       && pOldEntry->node.level==pNewEntry->node.level ){
+        nextExpectedLevel = (int)pOldEntry->node.level - 1;
+        diffIterCollectAlignedPairs(pIter, &pOldEntry->node, &pNewEntry->node,
                                     &i, &j, aPair, &nPair);
       }
-      sqlite3_free(pOldData);
-      sqlite3_free(pNewData);
+      prollyCacheRelease(pIter->pCache, pOldEntry);
+      prollyCacheRelease(pIter->pCache, pNewEntry);
     }
     expectedLevel = nextExpectedLevel;
     depth++;
@@ -577,25 +651,26 @@ static int diffIterPrefetchFrame(
   if( rc!=SQLITE_OK ) return rc;
   aPair = (DiffPrefetchPair*)pIter->pPrefetchPairs;
 
-  diffIterCollectAlignedPairs(pIter, &pF->oldNode, &pF->newNode,
+  diffIterCollectAlignedPairs(pIter, &pF->pOldEntry->node, &pF->pNewEntry->node,
                               &i, &j, aPair, &nPair);
 
   pF->iPrefetched = i;
   pF->jPrefetched = j;
-  return diffIterPrefetchPairs(pIter, aPair, nPair, (int)pF->oldNode.level - 1);
+  return diffIterPrefetchPairs(pIter, aPair, nPair,
+                               (int)pF->pOldEntry->node.level - 1);
 }
 
 /* Expand one differing subtree pair: identical hashes vanish, same-level
-** internal pairs suspend as a frame, everything else (leaves, mixed
-** levels, one empty side) becomes a cursor range. */
+** internal pairs suspend as a frame, same-level leaf pairs walk directly
+** from pinned cache entries, everything else becomes a cursor range. */
 static int diffIterDescendPair(
   ProllyDiffIter *pIter,
   const ProllyHash *pOldHash,
   const ProllyHash *pNewHash,
   int expectedLevel
 ){
-  ProllyNode oldNode, newNode;
-  u8 *pOldData = 0, *pNewData = 0;
+  ProllyCacheEntry *pOldEntry = 0;
+  ProllyCacheEntry *pNewEntry = 0;
   int rc;
 
   if( prollyHashCompare(pOldHash, pNewHash)==0 ) return SQLITE_OK;
@@ -606,15 +681,16 @@ static int diffIterDescendPair(
     return diffIterActivateRange(pIter, pOldHash, pNewHash, 0, 0, expectedLevel);
   }
 
-  rc = diffIterFetchNodePair(pIter, pOldHash, pNewHash, expectedLevel,
-                             &oldNode, &pOldData, &newNode, &pNewData);
+  rc = diffIterLoadNodePair(pIter, pOldHash, pNewHash, expectedLevel,
+                            &pOldEntry, &pNewEntry);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( oldNode.level>0 && newNode.level>0 && oldNode.level==newNode.level ){
+  if( pOldEntry->node.level>0 && pNewEntry->node.level>0
+   && pOldEntry->node.level==pNewEntry->node.level ){
     DiffIterFrame *pF;
     if( pIter->nFrames>=PROLLY_CURSOR_MAX_DEPTH ){
-      sqlite3_free(pOldData);
-      sqlite3_free(pNewData);
+      prollyCacheRelease(pIter->pCache, pOldEntry);
+      prollyCacheRelease(pIter->pCache, pNewEntry);
       return SQLITE_CORRUPT;
     }
     if( pIter->nFrames+1 > pIter->nFramesAlloc ){
@@ -622,8 +698,8 @@ static int diffIterDescendPair(
       DiffIterFrame *aNew = sqlite3_realloc(pIter->aFrames,
           nNew * (int)sizeof(DiffIterFrame));
       if( !aNew ){
-        sqlite3_free(pOldData);
-        sqlite3_free(pNewData);
+        prollyCacheRelease(pIter->pCache, pOldEntry);
+        prollyCacheRelease(pIter->pCache, pNewEntry);
         return SQLITE_NOMEM;
       }
       pIter->aFrames = aNew;
@@ -633,30 +709,40 @@ static int diffIterDescendPair(
     memset(pF, 0, sizeof(*pF));
     pF->oldHash = *pOldHash;
     pF->newHash = *pNewHash;
-    pF->oldNode = oldNode;
-    pF->newNode = newNode;
-    pF->pOldData = pOldData;
-    pF->pNewData = pNewData;
+    pF->pOldEntry = pOldEntry;
+    pF->pNewEntry = pNewEntry;
     return SQLITE_OK;
   }
 
-  sqlite3_free(pOldData);
-  sqlite3_free(pNewData);
+  if( pOldEntry->node.level==0 && pNewEntry->node.level==0
+   && !pIter->shapeMismatch ){
+    pIter->pLeafOld = pOldEntry;
+    pIter->pLeafNew = pNewEntry;
+    pIter->iLeafOld = 0;
+    pIter->iLeafNew = 0;
+    pIter->leavesActive = 1;
+    return SQLITE_OK;
+  }
+
+  prollyCacheRelease(pIter->pCache, pOldEntry);
+  prollyCacheRelease(pIter->pCache, pNewEntry);
   return diffIterActivateRange(pIter, pOldHash, pNewHash, 0, 0, expectedLevel);
 }
 
-/* Resume the top frame's child walk until it activates a cursor range,
-** pushes a deeper frame, or exhausts (pop). */
+/* Resume the top frame's child walk until it activates a leaf pair or
+** cursor range, pushes a deeper frame, or exhausts (pop). */
 static int diffIterAdvanceFrame(ProllyDiffIter *pIter){
   DiffIterFrame *pF = &pIter->aFrames[pIter->nFrames-1];
+  const ProllyNode *pOldNode = &pF->pOldEntry->node;
+  const ProllyNode *pNewNode = &pF->pNewEntry->node;
   int rc = SQLITE_OK;
 
-  while( pF->i < (int)pF->oldNode.nItems
-      && pF->j < (int)pF->newNode.nItems ){
+  while( pF->i < (int)pOldNode->nItems
+      && pF->j < (int)pNewNode->nItems ){
     ProllyHash oldChild, newChild;
     int cmp;
-    prollyNodeChildHash(&pF->oldNode, pF->i, &oldChild);
-    prollyNodeChildHash(&pF->newNode, pF->j, &newChild);
+    prollyNodeChildHash(pOldNode, pF->i, &oldChild);
+    prollyNodeChildHash(pNewNode, pF->j, &newChild);
 
     if( prollyHashCompare(&oldChild, &newChild)==0 ){
       pF->i++;
@@ -664,10 +750,9 @@ static int diffIterAdvanceFrame(ProllyDiffIter *pIter){
       continue;
     }
 
-    cmp = diffNodeKeyCmp(&pF->oldNode, pF->i, &pF->newNode, pF->j,
-                         pIter->flags);
+    cmp = diffNodeKeyCmp(pOldNode, pF->i, pNewNode, pF->j, pIter->flags);
     if( cmp==0 ){
-      int childLevel = (int)pF->oldNode.level - 1;
+      int childLevel = (int)pOldNode->level - 1;
       rc = diffIterPrefetchFrame(pIter, pF);
       if( rc!=SQLITE_OK ) return rc;
       pF->i++;
@@ -679,32 +764,32 @@ static int diffIterAdvanceFrame(ProllyDiffIter *pIter){
     ** range starting past the last shared boundary. */
     {
       int iSeek = pF->i - 1;
-      const ProllyNode *pSeekNode = iSeek>=0 ? &pF->oldNode : 0;
+      const ProllyNode *pSeekNode = iSeek>=0 ? pOldNode : 0;
       ProllyHash oldHash = pF->oldHash;
       ProllyHash newHash = pF->newHash;
-      pF->i = (int)pF->oldNode.nItems;
-      pF->j = (int)pF->newNode.nItems;
+      pF->i = (int)pOldNode->nItems;
+      pF->j = (int)pNewNode->nItems;
       rc = diffIterActivateRange(pIter, &oldHash, &newHash,
                                  pSeekNode, iSeek, -1);
       return rc;
     }
   }
 
-  if( pF->i < (int)pF->oldNode.nItems ){
+  if( pF->i < (int)pOldNode->nItems ){
     ProllyHash ch;
     ProllyHash empty;
-    int childLevel = (int)pF->oldNode.level - 1;
+    int childLevel = (int)pOldNode->level - 1;
     memset(&empty, 0, sizeof(empty));
-    prollyNodeChildHash(&pF->oldNode, pF->i, &ch);
+    prollyNodeChildHash(pOldNode, pF->i, &ch);
     pF->i++;
     return diffIterActivateRange(pIter, &ch, &empty, 0, 0, childLevel);
   }
-  if( pF->j < (int)pF->newNode.nItems ){
+  if( pF->j < (int)pNewNode->nItems ){
     ProllyHash ch;
     ProllyHash empty;
-    int childLevel = (int)pF->newNode.level - 1;
+    int childLevel = (int)pOldNode->level - 1;
     memset(&empty, 0, sizeof(empty));
-    prollyNodeChildHash(&pF->newNode, pF->j, &ch);
+    prollyNodeChildHash(pNewNode, pF->j, &ch);
     pF->j++;
     return diffIterActivateRange(pIter, &empty, &ch, 0, 0, childLevel);
   }
@@ -767,7 +852,13 @@ int prollyDiffIterOpenCompare(
     return rc;
   }
 
-  if( !pIter->cursorsActive && pIter->nFrames==0 ){
+  if( !pIter->cursorsActive && !pIter->leavesActive && pIter->nFrames==0 ){
+    pIter->eof = 1;
+  }else if( pIter->leavesActive
+         && pIter->iLeafOld >= (int)pIter->pLeafOld->node.nItems
+         && pIter->iLeafNew >= (int)pIter->pLeafNew->node.nItems
+         && pIter->nFrames==0 ){
+    diffIterCloseLeaves(pIter);
     pIter->eof = 1;
   }else if( pIter->cursorsActive
          && !prollyCursorIsValid(pIter->pCurOld)
@@ -855,6 +946,7 @@ static int diffIterEmitSingleSide(
   u8 flags = isAdd ? pIter->newFlags : pIter->oldFlags;
   u8 **ppCopy = isAdd ? &pIter->pNewValCopy : &pIter->pOldValCopy;
   int *pnCopy = isAdd ? &pIter->nNewValCopy : &pIter->nOldValCopy;
+  int *pnCap = isAdd ? &pIter->nNewValCap : &pIter->nOldValCap;
   const u8 **ppValOut = isAdd ? &pCh->pNewVal : &pCh->pOldVal;
   int *pnValOut = isAdd ? &pCh->nNewVal : &pCh->nOldVal;
   const u8 *pVal;
@@ -864,12 +956,123 @@ static int diffIterEmitSingleSide(
   pIter->rc = diffIterCopyKey(pIter, pCh, pCur, flags);
   if( pIter->rc!=SQLITE_OK ) return pIter->rc;
   prollyCursorValue(pCur, &pVal, &nVal);
-  if( diffSetChangeVal(pIter, ppCopy, pnCopy, ppValOut, pnValOut,
+  if( diffSetChangeVal(pIter, ppCopy, pnCopy, pnCap, ppValOut, pnValOut,
                        pVal, nVal) ){
     return SQLITE_NOMEM;
   }
   pIter->rc = prollyCursorNext(pCur);
   return pIter->rc;
+}
+
+static int diffIterEmitLeafSide(
+  ProllyDiffChange *pCh,
+  const ProllyNode *pNode,
+  int *piIdx,
+  u8 flags,
+  int isAdd
+){
+  const u8 *pKey; int nKey;
+  const u8 *pVal; int nVal;
+  int idx = *piIdx;
+
+  pCh->type = isAdd ? PROLLY_DIFF_ADD : PROLLY_DIFF_DELETE;
+  prollyNodeKey(pNode, idx, &pKey, &nKey);
+  pCh->pKey = nKey > 0 ? pKey : 0;
+  pCh->nKey = nKey;
+  pCh->keyIsIntKey = (flags & PROLLY_NODE_INTKEY) != 0;
+  pCh->intKey = pCh->keyIsIntKey ? prollyNodeIntKey(pNode, idx) : 0;
+
+  prollyNodeValue(pNode, idx, &pVal, &nVal);
+  if( isAdd ){
+    pCh->pNewVal = nVal > 0 ? pVal : 0;
+    pCh->nNewVal = nVal;
+  }else{
+    pCh->pOldVal = nVal > 0 ? pVal : 0;
+    pCh->nOldVal = nVal;
+  }
+  *piIdx = idx + 1;
+  return SQLITE_ROW;
+}
+
+/* Walk an aligned pair of pinned level-0 leaves directly without cursor
+** overhead or per-row copies; pointers remain valid until the next step. */
+static int diffIterStepLeaves(ProllyDiffIter *pIter, ProllyDiffChange *pCh){
+  const ProllyNode *pOld = &pIter->pLeafOld->node;
+  const ProllyNode *pNew = &pIter->pLeafNew->node;
+  int isInt = (pIter->flags & PROLLY_NODE_INTKEY) != 0;
+
+  for(;;){
+    int validOld = pIter->iLeafOld < (int)pOld->nItems;
+    int validNew = pIter->iLeafNew < (int)pNew->nItems;
+
+    if( !validOld && !validNew ){
+      diffIterCloseLeaves(pIter);
+      return SQLITE_OK;
+    }
+
+    memset(pCh, 0, sizeof(*pCh));
+
+    if( validOld && validNew ){
+      int cmp;
+      if( isInt ){
+        i64 kOld = prollyNodeIntKey(pOld, pIter->iLeafOld);
+        i64 kNew = prollyNodeIntKey(pNew, pIter->iLeafNew);
+        cmp = (kOld < kNew) ? -1 : (kOld > kNew) ? 1 : 0;
+      }else{
+        cmp = diffNodeKeyCmp(pOld, pIter->iLeafOld, pNew, pIter->iLeafNew,
+                             pIter->flags);
+      }
+
+      if( cmp < 0 ){
+        return diffIterEmitLeafSide(pCh, pOld, &pIter->iLeafOld,
+                                    pIter->oldFlags, 0);
+      }else if( cmp > 0 ){
+        return diffIterEmitLeafSide(pCh, pNew, &pIter->iLeafNew,
+                                    pIter->newFlags, 1);
+      }else{
+        const u8 *pOV; int nOV;
+        const u8 *pNV; int nNV;
+        int equal = 0;
+        int rc;
+        prollyNodeValue(pOld, pIter->iLeafOld, &pOV, &nOV);
+        prollyNodeValue(pNew, pIter->iLeafNew, &pNV, &nNV);
+        rc = pIter->xEqual
+           ? pIter->xEqual(pIter->pCompare, pOV, nOV, pNV, nNV, &equal)
+           : prollyValuesEqual(pOV, nOV, pNV, nNV, &equal);
+        if( rc != SQLITE_OK ){
+          pIter->rc = rc;
+          return rc;
+        }
+        if( equal ){
+          pIter->iLeafOld++;
+          pIter->iLeafNew++;
+          continue;
+        }else{
+          const u8 *pKey; int nKey;
+          pCh->type = PROLLY_DIFF_MODIFY;
+          prollyNodeKey(pNew, pIter->iLeafNew, &pKey, &nKey);
+          pCh->pKey = nKey > 0 ? pKey : 0;
+          pCh->nKey = nKey;
+          pCh->keyIsIntKey = (pIter->newFlags & PROLLY_NODE_INTKEY) != 0;
+          pCh->intKey = pCh->keyIsIntKey
+                      ? prollyNodeIntKey(pNew, pIter->iLeafNew) : 0;
+          pCh->pOldVal = nOV > 0 ? pOV : 0;
+          pCh->nOldVal = nOV;
+          pCh->pNewVal = nNV > 0 ? pNV : 0;
+          pCh->nNewVal = nNV;
+          pIter->iLeafOld++;
+          pIter->iLeafNew++;
+          return SQLITE_ROW;
+        }
+      }
+    }else if( validOld ){
+      return diffIterEmitLeafSide(pCh, pOld, &pIter->iLeafOld,
+                                  pIter->oldFlags, 0);
+    }else{
+      return diffIterEmitLeafSide(pCh, pNew, &pIter->iLeafNew,
+                                  pIter->newFlags, 1);
+    }
+  }
 }
 
 int prollyDiffIterStep(ProllyDiffIter *pIter, ProllyDiffChange **ppChange){
@@ -883,11 +1086,17 @@ int prollyDiffIterStep(ProllyDiffIter *pIter, ProllyDiffChange **ppChange){
   if( pIter->eof ) return SQLITE_DONE;
   if( pIter->rc!=SQLITE_OK ) return pIter->rc;
 
-  diffIterFreeCopies(pIter);
+  diffIterResetCopies(pIter);
 
   pCh = &pIter->current;
 
   for(;;){
+    if( pIter->leavesActive ){
+      int lrc = diffIterStepLeaves(pIter, pCh);
+      if( lrc==SQLITE_ROW ) break;
+      if( lrc==SQLITE_OK ) continue;
+      return lrc;
+    }
     if( !pIter->cursorsActive ){
       if( pIter->nFrames==0 ){
         pIter->eof = 1;
@@ -942,8 +1151,10 @@ int prollyDiffIterStep(ProllyDiffIter *pIter, ProllyDiffChange **ppChange){
           prollyCursorValue(pOld, &pOV, &nOV);
           prollyCursorValue(pNew, &pNV, &nNV);
           if( diffSetChangeVal(pIter, &pIter->pOldValCopy, &pIter->nOldValCopy,
+                               &pIter->nOldValCap,
                                &pCh->pOldVal, &pCh->nOldVal, pOV, nOV) ) return SQLITE_NOMEM;
           if( diffSetChangeVal(pIter, &pIter->pNewValCopy, &pIter->nNewValCopy,
+                               &pIter->nNewValCap,
                                &pCh->pNewVal, &pCh->nNewVal, pNV, nNV) ) return SQLITE_NOMEM;
           pIter->rc = prollyCursorNext(pOld);
           if( pIter->rc==SQLITE_OK ) pIter->rc = prollyCursorNext(pNew);
@@ -968,6 +1179,7 @@ int prollyDiffIterStep(ProllyDiffIter *pIter, ProllyDiffChange **ppChange){
 }
 
 void prollyDiffIterClose(ProllyDiffIter *pIter){
+  diffIterCloseLeaves(pIter);
   diffIterCloseCursors(pIter);
   while( pIter->nFrames>0 ){
     diffIterPopFrame(pIter);

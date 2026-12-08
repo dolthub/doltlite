@@ -554,7 +554,10 @@ static void test_diff_open_error_frees_prefetch_buf(void){
   check("diff_prefetch_leak: source attached", cs.pChunkSource!=0);
 
   /* Error during diffIterPrefetchPairs after pPrefetchPairs is allocated. */
+  prollyCacheFree(&cache);
   memBefore = sqlite3_memory_used();
+  rc = prollyCacheInit(&cache, 64*4096);
+  check("diff_prefetch_leak: init cache", rc==SQLITE_OK);
   rc = prollyDiffIterOpen(&iter, &cs, &cache, &deepOld, &deepNew,
                           PROLLY_NODE_INTKEY, PROLLY_NODE_INTKEY);
   check("diff_prefetch_leak: prefetch error rc", rc==SQLITE_CORRUPT);
@@ -564,6 +567,7 @@ static void test_diff_open_error_frees_prefetch_buf(void){
         iter.pPrefetchPairs==0);
   check("diff_prefetch_leak: prefetch error pPrefetchHashes NULL",
         iter.pPrefetchHashes==0);
+  prollyCacheFree(&cache);
   check("diff_prefetch_leak: prefetch error no leak without close",
         sqlite3_memory_used()==memBefore);
   prollyDiffIterClose(&iter);
@@ -571,7 +575,6 @@ static void test_diff_open_error_frees_prefetch_buf(void){
         sqlite3_memory_used()==memBefore);
 
   /* Error during diffIterActivateRange after diffIterPrefetchPairs succeeds. */
-  prollyCacheFree(&cache);
   memBefore = sqlite3_memory_used();
   rc = prollyCacheInit(&cache, 64*4096);
   check("diff_prefetch_leak: reinit cache", rc==SQLITE_OK);
@@ -978,6 +981,114 @@ static void test_cursor_recover_corrupt_boundary(void){
   closeStore(&cs, &cache, path);
 }
 
+static void test_diff_direct_leaf_walk(void){
+  ChunkStore cs;
+  ProllyCache cache;
+  ProllyHash empty, oldRoot, newRoot, bOld, bNew, badOld, badNew;
+  ProllyDiffIter iter;
+  ProllyDiffChange *pCh = 0;
+  u8 recA[] = {2, 15, 'a'};
+  u8 recB[] = {2, 15, 'b'};
+  u8 recBad[] = {5, 1};
+  u8 k1[] = {'k', '1'};
+  u8 k2[] = {'k', '2'};
+  u8 k3[] = {'k', '3'};
+  int rc, nAdd = 0, nDel = 0, nMod = 0;
+  sqlite3_int64 memBefore;
+  const char *path = DOLTLITE_TEST_TMPDIR "/test_3wm_diff_direct_leaf";
+
+  rc = openStore(&cs, &cache, path);
+  check("direct_leaf: open", rc==SQLITE_OK);
+  memset(&empty, 0, sizeof(empty));
+
+  /* INTKEY aligned leaf pair: 1=del, 2=unchanged, 3=mod, 4=add. */
+  rc = insertInt(&cs, &cache, &empty, 1, recA, sizeof(recA), &oldRoot);
+  if( rc==SQLITE_OK ) rc = insertInt(&cs, &cache, &oldRoot, 2, recA, sizeof(recA), &oldRoot);
+  if( rc==SQLITE_OK ) rc = insertInt(&cs, &cache, &oldRoot, 3, recA, sizeof(recA), &oldRoot);
+  check("direct_leaf: build oldRoot", rc==SQLITE_OK);
+
+  rc = insertInt(&cs, &cache, &empty, 2, recA, sizeof(recA), &newRoot);
+  if( rc==SQLITE_OK ) rc = insertInt(&cs, &cache, &newRoot, 3, recB, sizeof(recB), &newRoot);
+  if( rc==SQLITE_OK ) rc = insertInt(&cs, &cache, &newRoot, 4, recB, sizeof(recB), &newRoot);
+  check("direct_leaf: build newRoot", rc==SQLITE_OK);
+
+  rc = prollyDiffIterOpen(&iter, &cs, &cache, &oldRoot, &newRoot,
+                          PROLLY_NODE_INTKEY, PROLLY_NODE_INTKEY);
+  check("direct_leaf: open intkey", rc==SQLITE_OK);
+  check("direct_leaf: leavesActive intkey", iter.leavesActive==1);
+  while( (rc = prollyDiffIterStep(&iter, &pCh))==SQLITE_ROW ){
+    if( pCh->type==PROLLY_DIFF_DELETE ){
+      check("direct_leaf: del key 1", pCh->intKey==1 && pCh->pNewVal==0);
+      nDel++;
+    }else if( pCh->type==PROLLY_DIFF_MODIFY ){
+      check("direct_leaf: mod key 3",
+            pCh->intKey==3 && pCh->nOldVal==(int)sizeof(recA)
+            && pCh->nNewVal==(int)sizeof(recB));
+      nMod++;
+    }else if( pCh->type==PROLLY_DIFF_ADD ){
+      check("direct_leaf: add key 4", pCh->intKey==4 && pCh->pOldVal==0);
+      nAdd++;
+    }
+  }
+  check("direct_leaf: intkey done", rc==SQLITE_DONE);
+  check("direct_leaf: intkey counts", nDel==1 && nMod==1 && nAdd==1);
+  prollyDiffIterClose(&iter);
+
+  /* Mid-iteration early close releases pinned leaves with zero leak. */
+  prollyCacheFree(&cache);
+  memBefore = sqlite3_memory_used();
+  rc = prollyCacheInit(&cache, 64*4096);
+  check("direct_leaf: reinit cache", rc==SQLITE_OK);
+  rc = prollyDiffIterOpen(&iter, &cs, &cache, &oldRoot, &newRoot,
+                          PROLLY_NODE_INTKEY, PROLLY_NODE_INTKEY);
+  check("direct_leaf: early close open", rc==SQLITE_OK && iter.leavesActive==1);
+  rc = prollyDiffIterStep(&iter, &pCh);
+  check("direct_leaf: early close first row", rc==SQLITE_ROW);
+  prollyDiffIterClose(&iter);
+  prollyCacheFree(&cache);
+  check("direct_leaf: early close no leak", sqlite3_memory_used()==memBefore);
+  rc = prollyCacheInit(&cache, 64*4096);
+  check("direct_leaf: reinit cache 2", rc==SQLITE_OK);
+
+  /* BLOBKEY aligned leaf pair with empty values (secondary-index shape). */
+  rc = insertBlob(&cs, &cache, &empty, k1, 2, 0, 0, &bOld);
+  if( rc==SQLITE_OK ) rc = insertBlob(&cs, &cache, &bOld, k2, 2, 0, 0, &bOld);
+  if( rc==SQLITE_OK ) rc = insertBlob(&cs, &cache, &empty, k2, 2, 0, 0, &bNew);
+  if( rc==SQLITE_OK ) rc = insertBlob(&cs, &cache, &bNew, k3, 2, 0, 0, &bNew);
+  check("direct_leaf: build blob leaves", rc==SQLITE_OK);
+
+  rc = prollyDiffIterOpen(&iter, &cs, &cache, &bOld, &bNew,
+                          PROLLY_NODE_BLOBKEY, PROLLY_NODE_BLOBKEY);
+  check("direct_leaf: open blob", rc==SQLITE_OK && iter.leavesActive==1);
+  nAdd = nDel = nMod = 0;
+  while( (rc = prollyDiffIterStep(&iter, &pCh))==SQLITE_ROW ){
+    check("direct_leaf: empty val pointers NULL",
+          pCh->pOldVal==0 && pCh->nOldVal==0
+          && pCh->pNewVal==0 && pCh->nNewVal==0);
+    if( pCh->type==PROLLY_DIFF_DELETE ) nDel++;
+    else if( pCh->type==PROLLY_DIFF_ADD ) nAdd++;
+    else nMod++;
+  }
+  check("direct_leaf: blob done", rc==SQLITE_DONE);
+  check("direct_leaf: blob counts", nDel==1 && nAdd==1 && nMod==0);
+  prollyDiffIterClose(&iter);
+
+  /* Corrupt record inside direct leaf walk surfaces SQLITE_CORRUPT. */
+  rc = insertInt(&cs, &cache, &empty, 1, recBad, sizeof(recBad), &badOld);
+  if( rc==SQLITE_OK ) rc = insertInt(&cs, &cache, &badOld, 2, recA, sizeof(recA), &badOld);
+  if( rc==SQLITE_OK ) rc = insertInt(&cs, &cache, &empty, 1, recBad, sizeof(recBad), &badNew);
+  if( rc==SQLITE_OK ) rc = insertInt(&cs, &cache, &badNew, 2, recB, sizeof(recB), &badNew);
+  check("direct_leaf: build corrupt leaves", rc==SQLITE_OK);
+  rc = prollyDiffIterOpen(&iter, &cs, &cache, &badOld, &badNew,
+                          PROLLY_NODE_INTKEY, PROLLY_NODE_INTKEY);
+  check("direct_leaf: open corrupt", rc==SQLITE_OK && iter.leavesActive==1);
+  rc = prollyDiffIterStep(&iter, &pCh);
+  check("direct_leaf: corrupt record returns SQLITE_CORRUPT", rc==SQLITE_CORRUPT);
+  prollyDiffIterClose(&iter);
+
+  closeStore(&cs, &cache, path);
+}
+
 int main(void){
   sqlite3_initialize();
   test_same_shape_still_handles();
@@ -991,5 +1102,6 @@ int main(void){
   test_diff_corrupt_child_flags();
   test_corrupt_spliced_child();
   test_cursor_recover_corrupt_boundary();
+  test_diff_direct_leaf_walk();
   return dlTestSummary();
 }
