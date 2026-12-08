@@ -231,9 +231,14 @@ static int streamingMergeNode(
                                          childIsLast, &childHash, &changed,
                                          &pLeafData, &nLeafData, &leafDirty);
           if( rc==SQLITE_OK && pLeafData ){
+            const ProllyNode *pLeaf = &pChildEntry->node;
+            int bKeep = (pLeaf->nDataPhys==pLeaf->nData
+                      && pLeaf->nValuePrefix==0
+                      && pLeaf->flags==(u8)(pMut->flags
+                                            & (u8)~PROLLY_NODE_SUBTREE_COUNTS));
             rc = prollyChunkerAddLeafNode(pChunker, pBoundKey, nBoundKey,
-                      pLeafData, nLeafData, pChildEntry->node.nItems,
-                      pChildEntry, leafDirty);
+                      pLeafData, nLeafData, pLeaf->nItems,
+                      pChildEntry, leafDirty, bKeep);
           }else if( rc==SQLITE_OK ){
             rc = prollyChunkerAddAtLevelWithCount(pChunker, 1,
                       pBoundKey, nBoundKey, childHash.data, PROLLY_HASH_SIZE,
@@ -1070,7 +1075,7 @@ static int tryReplaceBatchLeafDirect(
       if( !pData ){
         int k;
         sqlite3BeginBenignMalloc();
-        pData = sqlite3_malloc(pLeaf->nData);
+        pData = sqlite3_malloc(pLeaf->nData + PROLLY_NODE_BUFFER_SLOP);
         sqlite3EndBenignMalloc();
         if( !pData ) return SQLITE_NOTFOUND;
         for(k=0; k<LEAF_SPLICE_MAX; k++){
@@ -1122,7 +1127,6 @@ static int tryReplaceBatchLeafDirect(
     *ppData = pData;
     if( pnData ) *pnData = nOutData;
     if( pDirty ) *pDirty = dirty;
-    prollyStatAdd(pStats, nPendingMerge, nChanged);
     *pIter = iter;
     *pChanged = 1;
     return SQLITE_OK;
@@ -1131,7 +1135,7 @@ static int tryReplaceBatchLeafDirect(
     if( !pData ){
       int k;
       sqlite3BeginBenignMalloc();
-      pData = sqlite3_malloc(pLeaf->nData);
+      pData = sqlite3_malloc(pLeaf->nData + PROLLY_NODE_BUFFER_SLOP);
       sqlite3EndBenignMalloc();
       if( !pData ) return SQLITE_NOTFOUND;
       for(k=0; k<nChanged; k++){
@@ -1147,6 +1151,7 @@ static int tryReplaceBatchLeafDirect(
     if( nCopied<pLeaf->nData ){
       memcpy(pData+nCopied, pLeaf->pData+nCopied, pLeaf->nData-nCopied);
     }
+    memset(pData + pLeaf->nData, 0, PROLLY_NODE_BUFFER_SLOP);
     if( ppData ){
       *ppData = pData;
       if( pnData ) *pnData = pLeaf->nData;

@@ -29,6 +29,7 @@ struct ProllyChunkerLeaf {
   int nData;
   int iItem;
   u8 bCache;
+  u8 bKeepParsed;
   ProllyCacheEntry *pOldEntry;
   u64 dirtyMask;
 };
@@ -75,7 +76,7 @@ int prollyChunkerAddLeafNode(ProllyChunker *ch,
                              const u8 *pKey, int nKey,
                              u8 *pData, int nData, u64 nItems,
                              ProllyCacheEntry *pOldEntry,
-                             u64 dirtyMask);
+                             u64 dirtyMask, int bKeepParsed);
 int prollyChunkerAddLeafRun(ProllyChunker *pCh, const ProllyNode *pLeaf,
                             int j, int runEnd);
 int prollyChunkerWriteNodeEx(ChunkStore *pStore, ProllyCache *pCache,

@@ -85,7 +85,7 @@ static int flushLevel(ProllyChunker *ch, int level){
 
 static int deferLeaf(
   ProllyChunker *ch, u8 *pData, int nData, u8 bCache,
-  ProllyCacheEntry *pOldEntry, u64 dirtyMask
+  ProllyCacheEntry *pOldEntry, u64 dirtyMask, int bKeepParsed
 ){
   ProllyChunkerLeaf *p;
   if( ch->nLeaf==ch->nLeafAlloc ){
@@ -103,13 +103,20 @@ static int deferLeaf(
   p->nData = nData;
   p->iItem = ch->nLevels>1 ? ch->aLevel[1].builder.nItems : 0;
   p->bCache = bCache;
+  p->bKeepParsed = 0;
   p->pOldEntry = 0;
   p->dirtyMask = 0;
-  if( ch->pCache && pOldEntry && pOldEntry->aChunkCV && pOldEntry->nChunkCV>=2
-   && dirtyMask!=0 && nData>1024 && nData<=PROLLY_HASH_MAX_CVS*1024 ){
-    pOldEntry->nRef++;
-    p->pOldEntry = pOldEntry;
-    p->dirtyMask = dirtyMask;
+  if( ch->pCache && pOldEntry ){
+    int bUseDirty = (pOldEntry->aChunkCV && pOldEntry->nChunkCV>=2
+                     && dirtyMask!=0 && nData>1024
+                     && nData<=PROLLY_HASH_MAX_CVS*1024);
+    int bUseParsed = (bCache && bKeepParsed && pOldEntry->node.pData!=0);
+    if( bUseDirty || bUseParsed ){
+      pOldEntry->nRef++;
+      p->pOldEntry = pOldEntry;
+      if( bUseDirty ) p->dirtyMask = dirtyMask;
+      if( bUseParsed ) p->bKeepParsed = 1;
+    }
   }
   return SQLITE_OK;
 }
@@ -199,25 +206,31 @@ static SQLITE_NOINLINE int resolveLeaves(
         apCV[n] = 0;
       }
       anCV[n] = 0;
-      if( p->pOldEntry ) bHasDirty = 1;
+      if( p->pOldEntry && p->dirtyMask ) bHasDirty = 1;
       n++;
     }
     hashLeafBatch(ch, i, n, bHasDirty, aHash, apCV, anCV);
     for(j=0; j<n && rc==SQLITE_OK; j++){
       ProllyChunkerLeaf *p = &ch->aLeaf[i+j];
       assert( p->iItem<b->nItems );
-      if( p->pOldEntry ){
-        prollyCacheRelease(ch->pCache, p->pOldEntry);
-        p->pOldEntry = 0;
-      }
       rc = chunkStorePutHashed(ch->pStore, p->pData, p->nData, &aHash[j]);
-      if( rc!=SQLITE_OK ) break;
+      if( rc!=SQLITE_OK ){
+        if( p->pOldEntry ){
+          prollyCacheRelease(ch->pCache, p->pOldEntry);
+          p->pOldEntry = 0;
+        }
+        break;
+      }
       memcpy(b->pValBuf + b->aValOff[p->iItem], aHash[j].data,
              PROLLY_HASH_SIZE);
       if( p->bCache && ch->pCache ){
         ProllyCacheEntry *pEntry;
-        pEntry = prollyCachePutOwnedWithCVs(ch->pCache, &aHash[j], p->pData,
-                                            p->nData, apCV[j], anCV[j], &rc);
+        pEntry = (p->bKeepParsed && p->pOldEntry)
+          ? prollyCachePutParsedOwnedWithCVs(ch->pCache, &aHash[j], p->pData,
+                                             p->nData, &p->pOldEntry->node,
+                                             apCV[j], anCV[j], &rc)
+          : prollyCachePutOwnedWithCVs(ch->pCache, &aHash[j], p->pData,
+                                       p->nData, apCV[j], anCV[j], &rc);
         p->pData = 0;
         if( pEntry ){
           if( bWire && ch->pCache->evictGen==startGen
@@ -231,6 +244,10 @@ static SQLITE_NOINLINE int resolveLeaves(
       }else{
         sqlite3_free(p->pData);
         p->pData = 0;
+      }
+      if( p->pOldEntry ){
+        prollyCacheRelease(ch->pCache, p->pOldEntry);
+        p->pOldEntry = 0;
       }
     }
     i += n;
@@ -288,7 +305,7 @@ static int finishFlushLevel(ProllyChunker *ch, int level, int bDefer,
   }
 
   if( level==0 && bDefer
-   && deferLeaf(ch, pData, nData, 1, 0, 0)==SQLITE_OK ){
+   && deferLeaf(ch, pData, nData, 1, 0, 0, 0)==SQLITE_OK ){
     memset(pHash, 0, sizeof(ProllyHash));
     return SQLITE_OK;
   }
@@ -561,10 +578,11 @@ int prollyChunkerAddLeafNode(ProllyChunker *ch,
                              const u8 *pKey, int nKey,
                              u8 *pData, int nData, u64 nItems,
                              ProllyCacheEntry *pOldEntry,
-                             u64 dirtyMask){
+                             u64 dirtyMask, int bKeepParsed){
   ProllyHash hash;
   memset(&hash, 0, sizeof(hash));
-  if( deferLeaf(ch, pData, nData, 0, pOldEntry, dirtyMask)!=SQLITE_OK ){
+  if( deferLeaf(ch, pData, nData, ch->pCache ? 1 : 0, pOldEntry, dirtyMask,
+                bKeepParsed)!=SQLITE_OK ){
     int rc = chunkStorePut(ch->pStore, pData, nData, &hash);
     sqlite3_free(pData);
     if( rc!=SQLITE_OK ) return rc;

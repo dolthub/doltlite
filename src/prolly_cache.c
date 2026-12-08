@@ -1232,8 +1232,10 @@ static ProllyCacheEntry *cacheInsert(
   }
 
   nCVsUse = (aCVs && nCVs>=2 && nCVs<=PROLLY_HASH_MAX_CVS
-             && (i64)nData + (i64)sizeof(ProllyCacheEntry) + (i64)nCVs*32
-                <= cache->nMaxByte)
+             && cache->nByte
+                + (pBorrow ? 0 : (i64)nData + PROLLY_NODE_BUFFER_SLOP)
+                + (i64)sizeof(ProllyCacheEntry) + (i64)nCVs*32
+                <= cache->nPressureByte)
           ? nCVs : 0;
   nEntryNeed = sizeof(ProllyCacheEntry) + (size_t)nCVsUse * 32;
 
