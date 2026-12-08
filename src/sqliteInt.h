@@ -222,6 +222,12 @@ typedef struct DoltliteFileState DoltliteFileState;
 struct DoltliteFileState {
   sqlite3_int64 iFileSize;
   int bMoved;
+  int bFastFstat;
+  int bHaveMeta;
+  unsigned int iMode;
+  unsigned int iUid;
+  unsigned int iGid;
+  sqlite3_uint64 iIno;
 };
 int sqlite3OsDoltliteFileState(sqlite3_file*, DoltliteFileState*);
 int sqlite3OsDoltliteHasMultipleLinks(sqlite3_file*);
