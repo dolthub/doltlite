@@ -3613,6 +3613,18 @@ static void run_refs_blob_corruption(void){
           &cs, "origin", "main", &commitHash)==SQLITE_OK);
   check("add_sequence_ref",
         chunkStoreBumpSequence(&cs, "items", 99)==SQLITE_OK);
+  check("rename_onto_a_counted_name",
+        chunkStoreBumpSequence(&cs, "old_items", 7)==SQLITE_OK
+        && chunkStoreRenameSequence(&cs, "old_items", "items")==SQLITE_OK);
+  check("rename_keeps_one_counter_at_the_higher_value",
+        cs.refs.nSequences==1
+        && refsTableGetSequence(&cs.refs, "items")==99);
+  check("rename_raises_the_kept_counter",
+        chunkStoreBumpSequence(&cs, "older_items", 200)==SQLITE_OK
+        && chunkStoreRenameSequence(&cs, "older_items", "items")==SQLITE_OK
+        && cs.refs.nSequences==1
+        && refsTableGetSequence(&cs.refs, "items")==200
+        && chunkStoreSetSequence(&cs, "items", 99)==SQLITE_OK);
 
   check("serialize_refs_blob",
         chunkStoreSerializeRefsToBlob(&cs, &pBlob, &nBlob)==SQLITE_OK);
