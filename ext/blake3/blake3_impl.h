@@ -357,6 +357,15 @@ void blake3_hash_many_avx512(const uint8_t *const *inputs, size_t num_inputs,
                              uint64_t counter, bool increment_counter,
                              uint8_t flags, uint8_t flags_start,
                              uint8_t flags_end, uint8_t *out);
+void blake3_hash_chunks_tail_avx512(const uint8_t *const *full_chunks,
+                                    size_t num_full, const uint8_t *tail,
+                                    size_t tail_len, const uint32_t key[8],
+                                    uint64_t counter, uint8_t flags,
+                                    uint8_t *out);
+size_t blake3_hash_tails_avx512(const blake3_tail *a, size_t n);
+void blake3_hash_full_chunks_avx512(const uint8_t *const *inputs,
+                                    const uint32_t *counters, size_t n,
+                                    uint8_t *const *outs);
 
 #if !defined(_WIN32) && !defined(__CYGWIN__)
 void blake3_xof_many_avx512(const uint32_t cv[8],

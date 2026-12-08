@@ -363,6 +363,14 @@ bool blake3_hash_chunks_with_tail(const uint8_t *const *full_chunks,
 #if defined(IS_X86)
   const enum cpu_feature features = get_cpu_features();
   MAYBE_UNUSED(features);
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL) &&
+      num_full >= 2 && num_full <= 15) {
+    blake3_hash_chunks_tail_avx512(full_chunks, num_full, tail, tail_len, key,
+                                   counter, flags, out);
+    return true;
+  }
+#endif
 #if !defined(BLAKE3_NO_SSE41)
   if ((features & SSE41) && num_full >= 2 && num_full <= 3) {
     blake3_hash_chunks_tail_sse41(full_chunks, num_full, tail, tail_len, key,
@@ -395,6 +403,11 @@ size_t blake3_hash_tails_simd(const blake3_tail *a, size_t n) {
   const enum cpu_feature features = get_cpu_features();
   MAYBE_UNUSED(features);
   size_t i = 0;
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    return blake3_hash_tails_avx512(a, n);
+  }
+#endif
 #if !defined(BLAKE3_NO_AVX2)
   if (features & AVX2) {
 #if !defined(BLAKE3_NO_SSE41)
@@ -428,6 +441,11 @@ size_t blake3_hash_full_chunks_width(void) {
 #if defined(IS_X86)
   const enum cpu_feature features = get_cpu_features();
   MAYBE_UNUSED(features);
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    return 16;
+  }
+#endif
 #if !defined(BLAKE3_NO_AVX2)
   if (features & AVX2) {
     return 8;
@@ -456,6 +474,12 @@ void blake3_hash_full_chunks_simd(const uint8_t *const *inputs,
 #if defined(IS_X86)
   const enum cpu_feature features = get_cpu_features();
   MAYBE_UNUSED(features);
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    blake3_hash_full_chunks_avx512(inputs, counters, n, outs);
+    return;
+  }
+#endif
 #if !defined(BLAKE3_NO_SSE41)
   if ((features & SSE41) && n <= 4) {
     blake3_hash_full_chunks_sse41(inputs, counters, n, outs);

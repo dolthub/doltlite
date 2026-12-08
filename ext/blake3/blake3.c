@@ -901,7 +901,7 @@ static void doltlite_hash_group(const uint8_t *const *inputs,
                                 const size_t *lens, size_t n, uint8_t *out) {
   uint8_t cv[DOLTLITE_MANY_GROUP][DOLTLITE_MANY_MAX_CHUNKS * BLAKE3_OUT_LEN];
   size_t count[DOLTLITE_MANY_GROUP];
-  blake3_tail tails[DOLTLITE_MANY_GROUP + 8];
+  blake3_tail tails[DOLTLITE_MANY_GROUP + MAX_SIMD_DEGREE];
   const uint8_t *batch[DOLTLITE_MANY_GROUP];
   uint8_t *dest[DOLTLITE_MANY_GROUP];
   size_t width = blake3_hash_full_chunks_width();
@@ -915,9 +915,9 @@ static void doltlite_hash_group(const uint8_t *const *inputs,
     if (lens[i] > max_len) max_len = lens[i];
   }
   if (width > 0) {
-    const uint8_t *full_in[8];
-    uint32_t full_ctr[8];
-    uint8_t *full_out[8];
+    const uint8_t *full_in[MAX_SIMD_DEGREE];
+    uint32_t full_ctr[MAX_SIMD_DEGREE];
+    uint8_t *full_out[MAX_SIMD_DEGREE];
     size_t full_k = 0;
     for (i = 0; i < n; i++) {
       size_t off = 0;
