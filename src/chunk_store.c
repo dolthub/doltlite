@@ -9,12 +9,15 @@
 #include "os_win.h"
 #endif
 
-/* unix VFS asserts a 128KiB read cap; writers already slice. */
+/* Custom/WASM VFSes cap xRead at 64 KiB; native Unix handles larger slices. */
 #define CS_IO_SLICE 65536
+#define CS_READ_SLICE_LARGE (256*1024)
 int csReadSlicedFile(sqlite3_file *pFile, void *pBuf, i64 nByte, i64 iOff){
   u8 *p = (u8*)pBuf;
+  int maxSlice = (nByte > CS_IO_SLICE && csMaxWriteSlice(pFile) > CS_IO_SLICE)
+               ? CS_READ_SLICE_LARGE : CS_IO_SLICE;
   while( nByte > 0 ){
-    int n = nByte > CS_IO_SLICE ? CS_IO_SLICE : (int)nByte;
+    int n = nByte > maxSlice ? maxSlice : (int)nByte;
     int rc = sqlite3OsRead(pFile, p, n, iOff);
     if( rc != SQLITE_OK ) return rc;
     p += n;
@@ -355,6 +358,19 @@ static int csZeroTailProbeSize(sqlite3_file *pFile){
   return sz < CS_ZERO_TAIL_PROBE ? CS_ZERO_TAIL_PROBE : sz;
 }
 
+static int csBufHasNonZero(const u8 *p, int n){
+  int i = 0;
+  for( ; i+8<=n; i+=8 ){
+    u64 w;
+    memcpy(&w, p + i, 8);
+    if( w!=0 ) return 1;
+  }
+  for( ; i<n; i++ ){
+    if( p[i]!=0 ) return 1;
+  }
+  return 0;
+}
+
 /* Every record starts with a nonzero tag at the logical end, or at the next
 ** sector boundary for a writer that pads its batches. Zeros through that
 ** boundary mean nothing was appended and the rest is an unused tail. */
@@ -370,18 +386,16 @@ int csTailHasRecordAt(ChunkStore *cs, i64 iOff, i64 physSize, int *pHas){
   while( iCur<iEnd ){
     int n = (int)MIN(iEnd - iCur, (i64)sizeof(a));
     int shortRead = 0;
-    int i, rc;
+    int rc;
     rc = sqlite3OsRead(cs->file.pFile, a, n, iCur);
     if( rc==SQLITE_IOERR_SHORT_READ ){
       shortRead = 1;
       rc = SQLITE_OK;
     }
     if( rc!=SQLITE_OK ) return rc;
-    for(i=0; i<n; i++){
-      if( a[i] ){
-        *pHas = 1;
-        return SQLITE_OK;
-      }
+    if( csBufHasNonZero(a, n) ){
+      *pHas = 1;
+      return SQLITE_OK;
     }
     if( shortRead ) break;
     iCur += n;
@@ -494,11 +508,9 @@ int csTailIsZero(ChunkStore *cs, i64 iFrom, i64 iEnd, int *pZero){
   if( !a ) return SQLITE_NOMEM;
   while( iFrom<iEnd ){
     int n = (int)MIN(iEnd-iFrom, (i64)CS_SCAN_WINDOW);
-    int i;
     rc = sqlite3OsRead(cs->file.pFile, a, n, iFrom);
     if( rc!=SQLITE_OK ) break;
-    for(i=0; i<n && a[i]==0; i++){}
-    if( i<n ) break;
+    if( csBufHasNonZero(a, n) ) break;
     iFrom += n;
   }
   sqlite3_free(a);
@@ -1389,6 +1401,10 @@ done:
 }
 
 int chunkStoreClose(ChunkStore *cs){
+  if( cs->pDeferredPubUnlock ){
+    sqlite3OsUnlock(cs->pDeferredPubUnlock, SQLITE_LOCK_NONE);
+    cs->pDeferredPubUnlock = 0;
+  }
   chunkStoreSourceClose(cs);
   /* Clean-close marker is optional; failures are silent, so malloc is benign. */
   sqlite3BeginBenignMalloc();

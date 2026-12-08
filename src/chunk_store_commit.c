@@ -32,6 +32,7 @@ static int csFileStateNoFault(ChunkStore *cs, i64 *pPhysSize){
   if( cs->file.pFile==0 ) return 0;
   memset(&st, 0, sizeof(st));
   st.iFileSize = -1;
+  st.bFastFstat = !cs->movedReadOnly;
   if( sqlite3OsDoltliteFileState(cs->file.pFile, &st)==SQLITE_OK ){
     if( !st.bMoved && st.iFileSize>=0 ) *pPhysSize = st.iFileSize;
     return st.bMoved;
@@ -212,11 +213,54 @@ static int csRestoreCommittedRefsState(ChunkStore *cs){
 
 static int csCommitToMemory(ChunkStore *cs){
   if( cs->staging.nPending > 0 ){
-    ChunkIndexEntry *aMem = 0;
-    int nMem = 0;
-    int rc = csMergeIndex(cs, &aMem, &nMem);
-    if( rc!=SQLITE_OK ) return rc;
-    chunkIndexReplaceEntries(&cs->index, aMem, nMem);
+    int useRecent = cs->index.nIndex > 0
+                 && cs->staging.nPending <= 32
+                 && (i64)cs->staging.nRecent + (i64)cs->staging.nPending
+                      <= CS_RECENT_FAST_PATH_MAX;
+    int rc;
+    if( useRecent ){
+      rc = csGrowRecent(cs, cs->staging.nPending);
+      if( rc!=SQLITE_OK ) return rc;
+      memcpy(cs->staging.aRecent + cs->staging.nRecent, cs->staging.aPending,
+             (size_t)cs->staging.nPending * sizeof(ChunkIndexEntry));
+      memset(cs->staging.aRecentZeroTail + cs->staging.nRecent, 0,
+             (size_t)cs->staging.nPending * sizeof(i64));
+      cs->staging.nRecent += cs->staging.nPending;
+      if( !cs->index.aBloom && cs->index.pBloomFor ){
+        cs->index.pBloomFor = 0;
+        cs->index.nBloomFor = 0;
+      }
+    }else{
+      ChunkIndexEntry *aMem = 0;
+      int nMem = 0;
+      if( cs->staging.nRecent > 0 ){
+        i64 nMerge = (i64)cs->staging.nRecent + (i64)cs->staging.nPending;
+        ChunkIndexEntry *aMerge;
+        ChunkStore mergeView;
+        if( nMerge > (i64)(0x7fffffff / sizeof(ChunkIndexEntry)) ){
+          return SQLITE_TOOBIG;
+        }
+        aMerge = (ChunkIndexEntry*)sqlite3_malloc64(
+          (sqlite3_uint64)nMerge * sizeof(ChunkIndexEntry)
+        );
+        if( !aMerge ) return SQLITE_NOMEM;
+        memcpy(aMerge, cs->staging.aRecent,
+               (size_t)cs->staging.nRecent * sizeof(ChunkIndexEntry));
+        memcpy(aMerge + cs->staging.nRecent, cs->staging.aPending,
+               (size_t)cs->staging.nPending * sizeof(ChunkIndexEntry));
+        mergeView = *cs;
+        mergeView.staging.aPending = aMerge;
+        mergeView.staging.nPending = (int)nMerge;
+        rc = csMergeIndex(&mergeView, &aMem, &nMem);
+        sqlite3_free(aMerge);
+      }else{
+        rc = csMergeIndex(cs, &aMem, &nMem);
+      }
+      if( rc!=SQLITE_OK ) return rc;
+      chunkIndexReplaceEntries(&cs->index, aMem, nMem);
+      cs->staging.nRecent = 0;
+      csRecentHTClear(cs);
+    }
     cs->staging.nPending = 0;
     csPendHTReset(cs);
     cs->staging.nCommittedWriteBuf = cs->staging.nWriteBuf;
@@ -414,7 +458,9 @@ static int csCommitPlanPendingIndex(
   }
 
   *pUseRecent = !crashWriteActive
-             && cs->staging.nPending <= 32
+             && (cs->staging.nPending <= 32
+                 || (cs->index.lazy.active
+                     && cs->index.lazy.nEntries > CS_RECENT_FAST_PATH_MAX))
              && (i64)cs->staging.nRecent + (i64)cs->staging.nPending
                   <= CS_RECENT_FAST_PATH_MAX;
   if( *pUseRecent ){
@@ -858,7 +904,8 @@ static int csCommitToFile(
   int (*xBusy)(void*),
   void *pBusyArg,
   int retryBusy,
-  i64 knownPhysSize
+  i64 knownPhysSize,
+  int bCoalesceUnlock
 ){
   int rc;
   i64 fileSize = 0;
@@ -956,7 +1003,14 @@ static int csCommitToFile(
         checkpointRc);
     }
   }
-  if( publicationLocked ) sqlite3OsUnlock(pPublicationFile, SQLITE_LOCK_NONE);
+  if( publicationLocked ){
+    if( bCoalesceUnlock && !cs->bDeferPublish && cs->lockDepth==1
+     && cs->pGraphLockFile && cs->pGraphLockFile->pGuard ){
+      cs->pDeferredPubUnlock = pPublicationFile;
+    }else{
+      sqlite3OsUnlock(pPublicationFile, SQLITE_LOCK_NONE);
+    }
+  }
   csFileUnlock(lockFd, &lockName);
   return SQLITE_OK;
 
@@ -1015,12 +1069,14 @@ static int csCommitWithBusyHandler(
   int retryBusy
 ){
   int rc;
+  int bCoalesce = cs->bCoalesceUnlock;
   int acquiredLock = 0;
   int preserveRefs = 0;
   i64 knownPhysSize = -1;
   ProllyHash savedRefsHash;
   SavedRefsState savedRefs;
 
+  cs->bCoalesceUnlock = 0;
   memset(&savedRefs, 0, sizeof(savedRefs));
   if( cs->notADatabase ) return SQLITE_NOTADB;
   if( cs->iFailedRootOff ){
@@ -1081,7 +1137,8 @@ static int csCommitWithBusyHandler(
     cs->bPublishDeferred = 0;
     rc = SQLITE_OK;
   }else{
-    rc = csCommitToFile(cs, xBusy, pBusyArg, retryBusy, knownPhysSize);
+    rc = csCommitToFile(cs, xBusy, pBusyArg, retryBusy, knownPhysSize,
+                        bCoalesce || acquiredLock);
   }
   if( acquiredLock ) chunkStoreUnlock(cs);
   return rc;

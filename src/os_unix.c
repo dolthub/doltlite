@@ -3713,7 +3713,11 @@ static int seekAndRead(unixFile *id, sqlite3_int64 offset, void *pBuf, int cnt){
   i64 newOffset;
 #endif
   TIMER_START;
+#ifdef DOLTLITE_PROLLY
+  assert( cnt>0 && cnt<=(64*1024*1024) );
+#else
   assert( cnt==(cnt&0x1ffff) );
+#endif
   assert( id->h>2 );
   do{
 #if defined(USE_PREAD)
@@ -4754,6 +4758,75 @@ void sqlite3OsDoltliteRequestDirSync(sqlite3_file *id){
     return;
   }
   ((unixFile*)id)->ctrlFlags |= UNIXFILE_DIRSYNC;
+}
+
+/*
+** Release the DB publish lock (PENDING_BYTE..SHARED_END) and the adjacent
+** graph-guard lock (PENDING_BYTE-1) on the same inode in a single fcntl()
+** call. Returns SQLITE_NOTFOUND whenever any precondition is unmet so the
+** caller falls back to the standard separate unlock paths.
+*/
+int sqlite3OsDoltliteUnlockWithGuard(
+  sqlite3_file *idPub,
+  sqlite3_file *idGuard
+){
+  unixFile *pPub;
+  unixFile *pGuard;
+  unixInodeInfo *pInode;
+  struct flock lock;
+  int pid;
+
+  if( idPub==0 || idGuard==0
+   || idPub->pMethods==0 || idGuard->pMethods==0
+   || idPub->pMethods->xUnlock!=unixUnlock
+   || idGuard->pMethods->xFileControl!=unixFileControl
+  ){
+    return SQLITE_NOTFOUND;
+  }
+  pPub = (unixFile*)idPub;
+  pGuard = (unixFile*)idGuard;
+#if SQLITE_MAX_MMAP_SIZE>0
+  if( pPub->nFetchOut!=0 ) return SQLITE_NOTFOUND;
+#endif
+  pInode = pPub->pInode;
+  if( pInode==0 || pInode!=pGuard->pInode ) return SQLITE_NOTFOUND;
+  pid = osGetpid(0);
+
+  sqlite3_mutex_enter(pInode->pLockMutex);
+  if( pPub->eFileLock<=SHARED_LOCK
+   || pInode->eFileLock!=pPub->eFileLock
+   || pInode->nShared!=1
+   || pInode->pGraphLock!=pGuard
+   || pInode->graphLockPid!=pid
+  ){
+    sqlite3_mutex_leave(pInode->pLockMutex);
+    return SQLITE_NOTFOUND;
+  }
+  lock.l_type = F_UNLCK;
+  lock.l_whence = SEEK_SET;
+  if( pInode->nPresence>0 ){
+    lock.l_start = PENDING_BYTE - 1;
+    lock.l_len = SHARED_SIZE + 3;
+  }else{
+    lock.l_start = 0L;
+    lock.l_len = 0L;
+  }
+  if( unixFileLock(pPub, &lock)!=0 ){
+    sqlite3_mutex_leave(pInode->pLockMutex);
+    return SQLITE_NOTFOUND;
+  }
+#ifdef SQLITE_DEBUG
+  pPub->inNormalWrite = 0;
+#endif
+  pPub->eFileLock = NO_LOCK;
+  pInode->eFileLock = NO_LOCK;
+  pInode->nShared = 0;
+  pInode->pGraphLock = 0;
+  pInode->nLock -= 2;
+  assert( pInode->nLock>=0 );
+  if( pInode->nLock==0 ) closePendingFds(pPub);
+  sqlite3_mutex_leave(pInode->pLockMutex);
+  return SQLITE_OK;
 }
 #endif
 
