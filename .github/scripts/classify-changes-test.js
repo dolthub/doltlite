@@ -38,6 +38,7 @@ expect(['test/lib/harness.h'], ['suites', 'platforms', 'compile']);
 
 expect(['test/sysbench_compare.sh', 'test/lib/sysbench_report.py'], ['benchmarks']);
 expect(['test/performance_hotspots.py', 'test/vc_perf_ceiling.sh', 'test/remote_perf.py'], ['benchmarks']);
+expect(['test/performance-hotspot-corpus/issue_1.json', 'test/performance-regression-corpus/issue_4955.json'], ['benchmarks']);
 expect(['.github/workflows/benchmark.yml'], ['benchmarks']);
 expect(['test/sysbench_timer.c'], ['suites', 'platforms', 'benchmarks', 'compile']);
 

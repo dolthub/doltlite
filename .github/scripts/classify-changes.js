@@ -35,6 +35,7 @@ const BENCHMARK_HARNESS = [
   /^test\/lib\/sysbench/,
   /^test\/benchmark/,
   /^test\/performance_/,
+  /^test\/performance-(?:hotspot|regression)-corpus\//,
   /^test\/vc_perf/,
   /^test\/lib\/vc_perf/,
   /^test\/release_performance/,
