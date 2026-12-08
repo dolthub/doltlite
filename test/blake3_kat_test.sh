@@ -104,6 +104,10 @@ check "prollyHashCompute(5120 B = 5 chunks)" \
   "$($BIN prolly-size 5120)" \
   "755ae1e177565c02059c4eb273c1e1765f4aebfd"
 
+check "prollyHashCompute matches incremental BLAKE3 (0..16384)" \
+  "$($BIN prolly-oneshot-ref)" \
+  "ok"
+
 check "prollyHashComputeMany matches prollyHashCompute" \
   "$($BIN prolly-many)" \
   "ok"

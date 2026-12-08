@@ -101,6 +101,36 @@ int main(int argc, char **argv){
     return 0;
   }
 
+  /* Every length 0..8200 and chunk boundaries up to 16384 must match pure
+  ** incremental streaming BLAKE3 (fed in 53-byte steps so the wide SIMD
+  ** chunk/tail folding paths are never taken by the reference). */
+  if( !strcmp(test, "prolly-oneshot-ref") ){
+    static uint8_t buf[16400];
+    int L, i;
+    for(i=0; i<(int)sizeof(buf); i++) buf[i] = (uint8_t)((i*131 + 7) ^ (i>>5));
+    for(L=0; L<=16384; L++){
+      blake3_hasher h;
+      uint8_t ref[32];
+      ProllyHash got;
+      int off = 0;
+      if( L>8200 && (L%1024)>2 && (L%1024)<1022 && (L%257)!=0 ) continue;
+      blake3_hasher_init(&h);
+      while( off<L ){
+        int step = L - off < 53 ? L - off : 53;
+        blake3_hasher_update(&h, buf + off, (size_t)step);
+        off += step;
+      }
+      blake3_hasher_finalize(&h, ref, 32);
+      prollyHashCompute(buf, L, &got);
+      if( memcmp(got.data, ref, 20) ){
+        printf("mismatch at length %d\n", L);
+        return 1;
+      }
+    }
+    printf("ok\n");
+    return 0;
+  }
+
   /* Batched hashing must match one-at-a-time hashing for every length,
   ** including chunk boundaries and buffers sharing a batch with others. */
   if( !strcmp(test, "prolly-many") ){

@@ -229,6 +229,28 @@ void blake3_hash_many(const uint8_t *const *inputs, size_t num_inputs,
 
 size_t blake3_simd_degree(void);
 
+/* DOLTLITE: partial or full chunk descriptor for SIMD tail batching. */
+typedef struct {
+  const uint8_t *p;
+  size_t len;
+  uint64_t counter;
+  uint8_t *out;
+} blake3_tail;
+
+bool blake3_hash_chunks_with_tail(const uint8_t *const *full_chunks,
+                                  size_t num_full, const uint8_t *tail,
+                                  size_t tail_len, const uint32_t key[8],
+                                  uint64_t counter, uint8_t flags,
+                                  uint8_t *out);
+
+size_t blake3_hash_tails_simd(const blake3_tail *a, size_t n);
+
+size_t blake3_hash_full_chunks_width(void);
+
+void blake3_hash_full_chunks_simd(const uint8_t *const *inputs,
+                                  const uint32_t *counters, size_t n,
+                                  uint8_t *const *outs);
+
 BLAKE3_PRIVATE size_t blake3_compress_subtree_wide(const uint8_t *input, size_t input_len,
                                                    const uint32_t key[8],
                                                    uint64_t chunk_counter, uint8_t flags,
@@ -293,6 +315,15 @@ void blake3_hash_many_sse41(const uint8_t *const *inputs, size_t num_inputs,
                             uint64_t counter, bool increment_counter,
                             uint8_t flags, uint8_t flags_start,
                             uint8_t flags_end, uint8_t *out);
+void blake3_hash_chunks_tail_sse41(const uint8_t *const *full_chunks,
+                                   size_t num_full, const uint8_t *tail,
+                                   size_t tail_len, const uint32_t key[8],
+                                   uint64_t counter, uint8_t flags,
+                                   uint8_t *out);
+void blake3_hash_tails4_sse41(const blake3_tail *a, size_t n);
+void blake3_hash_full_chunks_sse41(const uint8_t *const *inputs,
+                                   const uint32_t *counters, size_t n,
+                                   uint8_t *const *outs);
 #endif
 #if !defined(BLAKE3_NO_AVX2)
 void blake3_hash_many_avx2(const uint8_t *const *inputs, size_t num_inputs,
@@ -300,6 +331,15 @@ void blake3_hash_many_avx2(const uint8_t *const *inputs, size_t num_inputs,
                            uint64_t counter, bool increment_counter,
                            uint8_t flags, uint8_t flags_start,
                            uint8_t flags_end, uint8_t *out);
+void blake3_hash_chunks_tail_avx2(const uint8_t *const *full_chunks,
+                                  size_t num_full, const uint8_t *tail,
+                                  size_t tail_len, const uint32_t key[8],
+                                  uint64_t counter, uint8_t flags,
+                                  uint8_t *out);
+void blake3_hash_tails8_avx2(const blake3_tail *a, size_t n);
+void blake3_hash_full_chunks_avx2(const uint8_t *const *inputs,
+                                  const uint32_t *counters, size_t n,
+                                  uint8_t *const *outs);
 #endif
 #if !defined(BLAKE3_NO_AVX512)
 void blake3_compress_in_place_avx512(uint32_t cv[8],
@@ -333,6 +373,14 @@ void blake3_hash_many_neon(const uint8_t *const *inputs, size_t num_inputs,
                            uint64_t counter, bool increment_counter,
                            uint8_t flags, uint8_t flags_start,
                            uint8_t flags_end, uint8_t *out);
+void blake3_hash_chunks_tail_neon(const uint8_t *const *full_chunks,
+                                  size_t num_full, const uint8_t *tail,
+                                  size_t tail_len, const uint32_t key[8],
+                                  uint64_t counter, uint8_t flags,
+                                  uint8_t *out);
+void blake3_hash_full_chunks_neon(const uint8_t *const *inputs,
+                                  const uint32_t *counters, size_t n,
+                                  uint8_t *const *outs);
 #endif
 
 #ifdef __cplusplus
