@@ -1285,6 +1285,159 @@ static void testSpliceLeafReplaceExact(void){
   prollyNodeBuilderFree(&b);
 }
 
+static void testFindRunEndFixedLongTies(void){
+  static const int aKeyLen[] = { 9, 10, 15, 16, 17, 24, 31, 32, 34, 40, 48, 49, 64 };
+  int li;
+  for(li = 0; li < (int)(sizeof(aKeyLen)/sizeof(aKeyLen[0])); li++){
+    int kLen = aKeyLen[li];
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    int i, pfx;
+    u8 key[80];
+
+    for(pfx = 0; pfx <= 3; pfx += 3){
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+      for(i = 0; i < 40; i++){
+        memset(key, 0x41, (size_t)kLen);
+        /* Group keys into 4-entry buckets sharing the first 8..24 bytes so
+        ** cmpRunFixedLong exercises both word-loop and overlapping tail ties. */
+        if( pfx < kLen ) key[pfx] = 0x50;
+        if( pfx + 1 < kLen ) key[pfx + 1] = (u8)('A' + (i / 10));
+        if( pfx + 9 < kLen ) key[pfx + 9] = (u8)('0' + ((i / 4) % 10));
+        key[kLen - 1] = (u8)(0x20 + i);
+        check("fixed_long_ties_add",
+              prollyNodeBuilderAdd(&b, key, kLen, (const u8*)"", 0)==SQLITE_OK);
+      }
+      check("fixed_long_ties_fin",
+            prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      check("fixed_long_ties_parse",
+            prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+      check("fixed_long_ties_is_fixed", node.fixedKeyLen == (u16)kLen);
+
+      for(i = 0; i < (int)node.nItems; i++){
+        const u8 *pK;
+        int nK, d;
+        prollyNodeKey(&node, i, &pK, &nK);
+        for(d = -1; d <= 1; d++){
+          int qLen = kLen + d;
+          int jStart;
+          if( qLen < 1 || qLen >= (int)sizeof(key) ) continue;
+          memcpy(key, pK, (size_t)(qLen < kLen ? qLen : kLen));
+          if( d > 0 ) key[kLen] = 0x10;
+          for(jStart = 0; jStart <= i; jStart += 7){
+            int gotExact = 0, gotIdx, expExact = 0, expIdx = (int)node.nItems, j;
+            for(j = jStart; j < (int)node.nItems; j++){
+              const u8 *pStored;
+              int nStored, c;
+              prollyNodeKey(&node, j, &pStored, &nStored);
+              c = prollyKeyCmp(pStored, nStored, key, qLen);
+              if( c >= 0 ){
+                expIdx = j;
+                expExact = (c == 0);
+                break;
+              }
+            }
+            gotIdx = prollyNodeFindRunEnd(&node, jStart, key, qLen, &gotExact);
+            check("fixed_long_ties_match",
+                  gotIdx == expIdx && gotExact == expExact);
+          }
+        }
+      }
+      sqlite3_free(pData);
+      prollyNodeBuilderFree(&b);
+    }
+  }
+}
+
+static void testSearchBlobVarWords(void){
+  ProllyCache cache;
+  int mode;
+  check("varwords_cache_init", prollyCacheInit(&cache, 4*1024*1024)==SQLITE_OK);
+  for(mode = 0; mode < 3; mode++){
+    ProllyNodeBuilder b;
+    u8 *pData = 0;
+    int nData = 0, rc = SQLITE_OK, i;
+    ProllyHash h;
+    ProllyCacheEntry *pEntry;
+    ProllyNode rawNode;
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(i = 0; i < 48; i++){
+      u8 key[40];
+      int nKey;
+      memset(key, 0, sizeof(key));
+      if( mode == 0 ){
+        /* minTail >= 8, variable lengths 10..26, embedded NULs & 8B prefix ties */
+        key[0] = 0x22; key[1] = 0x33;
+        key[2] = (u8)(i / 6);
+        key[3] = (u8)((i / 3) & 1);
+        key[10] = (u8)(i & 0xff);
+        nKey = 12 + (i % 15);
+      }else if( mode == 1 ){
+        /* minTail < 8 including empty key, short keys, and long ties */
+        if( i == 0 ){
+          nKey = 0;
+        }else if( i < 8 ){
+          key[0] = (u8)i;
+          nKey = i;
+        }else{
+          key[0] = 0x10;
+          key[1] = (u8)(i / 4);
+          key[8] = (u8)(i % 4);
+          nKey = 9 + (i % 7);
+        }
+      }else{
+        /* commonPrefixLen > 0 with mixed short (<8) and long (>=8) tails */
+        key[0] = 0xaa; key[1] = 0xbb; key[2] = 0xcc;
+        key[3] = (u8)(i / 3);
+        key[4] = (u8)(i % 3);
+        nKey = (i % 2 == 0) ? 5 : 15;
+      }
+      rc = prollyNodeBuilderAdd(&b, key, nKey, (const u8*)"v", 1);
+      check("varwords_add", rc==SQLITE_OK);
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    check("varwords_fin", rc==SQLITE_OK);
+    check("varwords_parse_raw", prollyNodeParse(&rawNode, pData, nData)==SQLITE_OK);
+    check("varwords_is_varlen", rawNode.fixedKeyLen == 0);
+    prollyHashCompute(pData, nData, &h);
+    {
+      u8 *pCopy = (u8*)sqlite3_malloc(nData + PROLLY_NODE_BUFFER_SLOP);
+      check("varwords_copy", pCopy!=0);
+      memcpy(pCopy, pData, (size_t)nData);
+      memset(pCopy + nData, 0, PROLLY_NODE_BUFFER_SLOP);
+      pEntry = prollyCachePutOwned(&cache, &h, pCopy, nData, &rc);
+      check("varwords_put", pEntry!=0 && rc==SQLITE_OK && pEntry->node.aKeyWord==0);
+      prollyCacheBuildKeyWords(&cache, pEntry);
+      check("varwords_built", pEntry->node.aKeyWord!=0);
+      for(i = 0; i < (int)rawNode.nItems; i++){
+        const u8 *pK;
+        int nK, t;
+        u8 q[44];
+        prollyNodeKey(&rawNode, i, &pK, &nK);
+        for(t = 0; t <= nK + 1; t++){
+          int rRaw = 0, rWord = 0, iRaw, iWord;
+          ProllyStats sRaw, sWord;
+          memset(&sRaw, 0, sizeof(sRaw));
+          memset(&sWord, 0, sizeof(sWord));
+          if( t > 0 && nK > 0 ) memcpy(q, pK, (size_t)(t < nK ? t : nK));
+          if( t > nK ) q[nK] = 0x00;
+          iRaw = prollyNodeSearchBlob(&rawNode, q, t, &rRaw, &sRaw);
+          iWord = prollyNodeSearchBlob(&pEntry->node, q, t, &rWord, &sWord);
+          check("varwords_search_exact",
+                iRaw == iWord && rRaw == rWord && sWord.nCompare <= sRaw.nCompare);
+        }
+      }
+      prollyCacheRelease(&cache, pEntry);
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+  prollyCacheFree(&cache);
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1297,8 +1450,10 @@ int main(void){
   testKeys(1024, 64);
   testFixedKeyBlobSearch();
   testSearchBlobVarWordHoist();
+  testSearchBlobVarWords();
   testFindRunEndAndBuilderAddRun();
   testFindRunEndPrefixAndWordPaths();
+  testFindRunEndFixedLongTies();
   testSpliceLeafReplaceExact();
   testFinishSparseOverflow();
   testCompareKeysNullZeroLen();

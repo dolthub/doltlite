@@ -55,6 +55,7 @@ struct ProllyNode {
   const u8 *pKeyData;
   const u8 *pValData;
   const u8 *pSubtreeCounts;
+  const u64 *aKeyWord;    /* Optional BE64 key prefixes after commonPrefixLen */
 };
 
 int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData);

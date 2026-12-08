@@ -124,62 +124,77 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
   for(p=pCache->lruHead.pLruNext; p!=&pCache->lruTail; p=p->pLruNext){
     sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
                       ? sqlite3_msize(p->aChunkCV) : 0;
-    if( p->pPacked ) nShared++;
+    sqlite3_int64 nKW = p->node.aKeyWord
+                      ? sqlite3_msize((void*)p->node.aKeyWord) : 0;
+    u8 *pPacked = p->bBorrowed ? 0 : p->u.pPacked;
+    if( pPacked ) nShared++;
     if( p->bWideFull ){
       bWideOutside = 1;
-      nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + nCV;
+      nWideFull += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+                 + sqlite3_msize(pPacked) + nCV + nKW;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
+    n += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+       + sqlite3_msize(pPacked) + sqlite3_msize(p->apChild) + nCV + nKW;
   }
   for(p=pCache->rowHead.pLruNext; p!=&pCache->rowTail; p=p->pLruNext){
     sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
                       ? sqlite3_msize(p->aChunkCV) : 0;
-    if( p->pPacked ) nShared++;
+    sqlite3_int64 nKW = p->node.aKeyWord
+                      ? sqlite3_msize((void*)p->node.aKeyWord) : 0;
+    u8 *pPacked = p->bBorrowed ? 0 : p->u.pPacked;
+    if( pPacked ) nShared++;
     if( p->bWideFull ){
       bWideOutside = 1;
-      nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + nCV;
+      nWideFull += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+                 + sqlite3_msize(pPacked) + nCV + nKW;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
+    n += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+       + sqlite3_msize(pPacked) + sqlite3_msize(p->apChild) + nCV + nKW;
   }
   for(p=pCache->wideHead.pLruNext; p!=&pCache->wideTail; p=p->pLruNext){
     sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
                       ? sqlite3_msize(p->aChunkCV) : 0;
+    sqlite3_int64 nKW = p->node.aKeyWord
+                      ? sqlite3_msize((void*)p->node.aKeyWord) : 0;
+    u8 *pPacked = p->bBorrowed ? 0 : p->u.pPacked;
     sqlite3_int64 nEntry = sqlite3_msize(p)
-                         + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                         + sqlite3_msize(p->pPacked) + nCV;
-    if( p->pPacked ) nShared++;
+                         + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+                         + sqlite3_msize(pPacked) + nCV + nKW;
+    if( pPacked ) nShared++;
     if( p->bWideFull ) nWideFull += nEntry;
     else bWideOutside = 1;
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
+    n += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+       + sqlite3_msize(pPacked) + sqlite3_msize(p->apChild) + nCV + nKW;
   }
   for(p=pCache->prefixHead.pLruNext; p!=&pCache->prefixTail; p=p->pLruNext){
     sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
                       ? sqlite3_msize(p->aChunkCV) : 0;
-    if( p->pPacked ) nShared++;
+    sqlite3_int64 nKW = p->node.aKeyWord
+                      ? sqlite3_msize((void*)p->node.aKeyWord) : 0;
+    u8 *pPacked = p->bBorrowed ? 0 : p->u.pPacked;
+    if( pPacked ) nShared++;
     if( p->bWideFull ){
       bWideOutside = 1;
-      nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + nCV;
+      nWideFull += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+                 + sqlite3_msize(pPacked) + nCV + nKW;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
-       + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
+    n += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+       + sqlite3_msize(pPacked) + sqlite3_msize(p->apChild) + nCV + nKW;
   }
   for(p=pCache->internalHead.pLruNext; p!=&pCache->internalTail;
       p=p->pLruNext){
     sqlite3_int64 nCV = (p->aChunkCV && !p->bInlineCV)
                       ? sqlite3_msize(p->aChunkCV) : 0;
+    sqlite3_int64 nKW = p->node.aKeyWord
+                      ? sqlite3_msize((void*)p->node.aKeyWord) : 0;
+    u8 *pPacked = p->bBorrowed ? 0 : p->u.pPacked;
     if( p->bWideFull ){
       bWideOutside = 1;
-      nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
-                 + sqlite3_msize(p->pPacked) + nCV;
+      nWideFull += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+                 + sqlite3_msize(pPacked) + nCV + nKW;
     }
-    nInternal += sqlite3_msize(p) + sqlite3_msize(p->pData)
-               + sqlite3_msize(p->apChild) + nCV;
+    nInternal += sqlite3_msize(p) + (p->bBorrowed ? 0 : sqlite3_msize(p->pData))
+               + sqlite3_msize(p->apChild) + nCV + nKW;
   }
   n += nInternal;
   check("shared-prefix entry count", nShared==pCache->nSharedPrefix);
@@ -2381,6 +2396,65 @@ int main(void){
   testReload(db);
   scan(db);
   check("reloaded cache respects tiny budget", budgetMatches(db, 4096));
+
+  /* Lazy BE64 key-prefix table (aKeyWord) lifecycle, budget & OOM safety */
+  {
+    ProllyCache kwCache;
+    ProllyNodeBuilder b;
+    ProllyHash hVar, hFix;
+    u8 *pVar = 0, *pFix = 0;
+    int nVar = 0, nFix = 0, rc = SQLITE_OK, j;
+    ProllyCacheEntry *eVar, *eFix, *eHit;
+
+    check("kw: init cache", prollyCacheInit(&kwCache, 256*1024)==SQLITE_OK);
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(j=0; j<32; j++){
+      u8 k[24];
+      snprintf((char*)k, sizeof(k), "var_%02d_%.*s", j, (j % 7) + 1, "abcdefg");
+      check("kw: add var", prollyNodeBuilderAdd(&b, k, (int)strlen((char*)k), (const u8*)"v", 1)==SQLITE_OK);
+    }
+    check("kw: fin var", prollyNodeBuilderFinish(&b, &pVar, &nVar)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    prollyHashCompute(pVar, nVar, &hVar);
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(j=0; j<32; j++){
+      u8 k[16];
+      snprintf((char*)k, sizeof(k), "fixed_%09d", j);
+      check("kw: add fix", prollyNodeBuilderAdd(&b, k, 15, (const u8*)"v", 1)==SQLITE_OK);
+    }
+    check("kw: fin fix", prollyNodeBuilderFinish(&b, &pFix, &nFix)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    prollyHashCompute(pFix, nFix, &hFix);
+
+    eVar = prollyCachePutOwned(&kwCache, &hVar, pVar, nVar, &rc);
+    eFix = prollyCachePutOwned(&kwCache, &hFix, pFix, nFix, &rc);
+    check("kw: inserted without aKeyWord", eVar!=0 && eFix!=0
+          && eVar->node.aKeyWord==0 && eFix->node.aKeyWord==0);
+    /* Scan hits must NOT build aKeyWord. */
+    for(j=0; j<4; j++){
+      eHit = prollyCacheGetForScan(&kwCache, &hVar);
+      check("kw: scan hit keeps aKeyWord null", eHit==eVar && eVar->node.aKeyWord==0);
+      prollyCacheRelease(&kwCache, eHit);
+    }
+    /* 1st point hit does not build for leaf; 2nd point hit builds aKeyWord. */
+    eHit = prollyCacheGet(&kwCache, &hVar);
+    check("kw: 1st point hit defers build", eHit==eVar && eVar->node.aKeyWord==0);
+    prollyCacheRelease(&kwCache, eHit);
+    eHit = prollyCacheGet(&kwCache, &hVar);
+    check("kw: 2nd point hit builds aKeyWord", eHit==eVar && eVar->node.aKeyWord!=0);
+    prollyCacheRelease(&kwCache, eHit);
+    check("kw: byte accounting exact", cacheBytes(&kwCache)==kwCache.nByte);
+    /* Fixed-key blob node never builds aKeyWord. */
+    for(j=0; j<4; j++){
+      eHit = prollyCacheGet(&kwCache, &hFix);
+      check("kw: fixed-key never builds aKeyWord", eHit==eFix && eFix->node.aKeyWord==0);
+      prollyCacheRelease(&kwCache, eHit);
+    }
+    prollyCacheRelease(&kwCache, eVar);
+    prollyCacheRelease(&kwCache, eFix);
+    prollyCacheFree(&kwCache);
+  }
 
   check("close", sqlite3_close(db)==SQLITE_OK);
   dlTestRemoveDb(zPath);

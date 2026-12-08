@@ -582,6 +582,119 @@ static int searchBlobVar(
   return lo;
 }
 
+static SQLITE_INLINE u64 loadKeyWordBE64(const u8 *p, int n){
+  if( n >= 8 ) return PROLLY_GET_BE64(p);
+  if( n <= 0 ) return 0;
+  {
+    u64 w = 0;
+    int b;
+    for(b = 0; b < n; b++){
+      w = (w << 8) | (u64)p[b];
+    }
+    return w << ((8 - n) * 8);
+  }
+}
+
+static int searchBlobVarWords(
+  const ProllyNode *pNode,
+  const u8 *pKey,
+  int nKey,
+  int prefix,
+  int *pRes,
+  ProllyStats *pStats
+){
+  int nItems = pNode->nItems;
+  int lo = 0;
+  int hi = nItems;
+  u64 nIter = 0;
+  const u64 *aKeyWord = pNode->aKeyWord;
+  const u32 *aKeyOff = pNode->aKeyOff;
+  const u8 *pBase = pNode->pKeyData + prefix;
+  const u8 *pKeyTail = prefix ? pKey + prefix : pKey;
+  int nKeyTail = nKey - prefix;
+  int minTail = (int)pNode->minKeyLen - prefix;
+  u64 keyWord = loadKeyWordBE64(pKeyTail, nKeyTail);
+
+  if( nKeyTail <= 8 && minTail >= 8 ){
+    while( lo < hi ){
+      int mid = lo + ((hi - lo) >> 1);
+      u64 midWord = aKeyWord[mid];
+      nIter++;
+      lo = midWord < keyWord ? (mid + 1) : lo;
+      hi = midWord < keyWord ? hi : mid;
+    }
+    prollyStatAdd(pStats, nCompare, nIter);
+    if( lo >= nItems ){
+      *pRes = 1;
+      return nItems - 1;
+    }
+    if( nKeyTail == 8 && aKeyWord[lo] == keyWord ){
+      u32 off0 = PROLLY_GET_U32(&aKeyOff[lo]);
+      u32 off1 = PROLLY_GET_U32(&aKeyOff[lo + 1]);
+      *pRes = ((int)(off1 - off0) - prefix == 8) ? 0 : -1;
+    }else{
+      *pRes = -1;
+    }
+    return lo;
+  }
+
+  if( nKeyTail > 8 && minTail >= 8 ){
+    while( lo < hi ){
+      int mid = lo + ((hi - lo) >> 1);
+      u64 midWord0 = aKeyWord[mid];
+      int bLess;
+      nIter++;
+      if( midWord0 != keyWord ){
+        bLess = midWord0 < keyWord;
+      }else{
+        u32 off0 = PROLLY_GET_U32(&aKeyOff[mid]);
+        u32 off1 = PROLLY_GET_U32(&aKeyOff[mid + 1]);
+        int nMidTail = (int)(off1 - off0) - prefix;
+        int nCmp = (nMidTail < nKeyTail ? nMidTail : nKeyTail) - 8;
+        int c = nCmp > 0
+              ? prollyKeyComparePrefix(pBase + off0 + 8, pKeyTail + 8, nCmp) : 0;
+        if( c == 0 ) c = nMidTail - nKeyTail;
+        bLess = c < 0;
+      }
+      lo = bLess ? (mid + 1) : lo;
+      hi = bLess ? hi : mid;
+    }
+  }else{
+    while( lo < hi ){
+      int mid = lo + ((hi - lo) >> 1);
+      u64 midWord = aKeyWord[mid];
+      int bLess;
+      nIter++;
+      if( midWord != keyWord ){
+        bLess = midWord < keyWord;
+      }else{
+        u32 off0 = PROLLY_GET_U32(&aKeyOff[mid]);
+        u32 off1 = PROLLY_GET_U32(&aKeyOff[mid + 1]);
+        int nMidTail = (int)(off1 - off0) - prefix;
+        int nCmp = nMidTail < nKeyTail ? nMidTail : nKeyTail;
+        int c = prollyKeyComparePrefix(pBase + off0, pKeyTail, nCmp);
+        if( c == 0 ) c = nMidTail - nKeyTail;
+        bLess = c < 0;
+      }
+      lo = bLess ? (mid + 1) : lo;
+      hi = bLess ? hi : mid;
+    }
+  }
+  prollyStatAdd(pStats, nCompare, nIter);
+  if( lo >= nItems ){ *pRes = 1; return nItems - 1; }
+  if( aKeyWord[lo] != keyWord ){ *pRes = -1; return lo; }
+  {
+    u32 off0 = PROLLY_GET_U32(&aKeyOff[lo]);
+    u32 off1 = PROLLY_GET_U32(&aKeyOff[lo + 1]);
+    int nLoTail = (int)(off1 - off0) - prefix;
+    int skip = (nKeyTail > 8 && minTail >= 8) ? 8 : 0;
+    *pRes = (nLoTail == nKeyTail
+             && prollyKeyComparePrefix(pBase + off0 + skip, pKeyTail + skip,
+                                       nKeyTail - skip)==0) ? 0 : -1;
+  }
+  return lo;
+}
+
 int prollyNodeSearchBlob(
   const ProllyNode *pNode,
   const u8 *pKey,
@@ -619,6 +732,9 @@ int prollyNodeSearchBlob(
 
   if( pNode->fixedKeyLen > 0 ){
     return searchBlobFixed(pNode, pKey, nKey, prefix, pRes, pStats);
+  }
+  if( pNode->aKeyWord ){
+    return searchBlobVarWords(pNode, pKey, nKey, prefix, pRes, pStats);
   }
   return searchBlobVar(pNode, pKey, nKey, prefix, pRes, pStats);
 }
@@ -751,6 +867,22 @@ static SQLITE_INLINE int cmpRunFixedLong(
   const u8 *pMid = pBase + (size_t)idx * (size_t)stride;
   u64 w0 = PROLLY_GET_BE64(pMid);
   if( w0 != keyWord0 ) return w0 < keyWord0 ? -1 : 1;
+  if( nCmp <= 48 ){
+    int off = 8;
+    while( off + 8 <= nCmp ){
+      u64 a = PROLLY_GET_BE64(pMid + off);
+      u64 b = PROLLY_GET_BE64(pKeyTail + off);
+      if( a != b ) return a < b ? -1 : 1;
+      off += 8;
+    }
+    if( off < nCmp ){
+      int tailOff = nCmp - 8;
+      u64 a = PROLLY_GET_BE64(pMid + tailOff);
+      u64 b = PROLLY_GET_BE64(pKeyTail + tailOff);
+      if( a != b ) return a < b ? -1 : 1;
+    }
+    return lenDiff;
+  }
   return cmpRunFixedLongTie(pMid, pKeyTail, nCmp, lenDiff);
 }
 
