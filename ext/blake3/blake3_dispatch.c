@@ -364,15 +364,21 @@ bool blake3_hash_chunks_with_tail(const uint8_t *const *full_chunks,
   const enum cpu_feature features = get_cpu_features();
   MAYBE_UNUSED(features);
 #if !defined(BLAKE3_NO_AVX512)
-  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL) &&
-      num_full >= 2 && num_full <= 15) {
-    blake3_hash_chunks_tail_avx512(full_chunks, num_full, tail, tail_len, key,
-                                   counter, flags, out);
-    return true;
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    if (num_full <= 15 &&
+        (num_full >= 2 ||
+         (num_full == 1 && tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN))) {
+      blake3_hash_chunks_tail_avx512(full_chunks, num_full, tail, tail_len, key,
+                                     counter, flags, out);
+      return true;
+    }
+    return false;
   }
 #endif
 #if !defined(BLAKE3_NO_SSE41)
-  if ((features & SSE41) && num_full >= 2 && num_full <= 3) {
+  if ((features & SSE41) && num_full <= 3 &&
+      (num_full >= 2 ||
+       (num_full == 1 && tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN))) {
     blake3_hash_chunks_tail_sse41(full_chunks, num_full, tail, tail_len, key,
                                   counter, flags, out);
     return true;
@@ -387,7 +393,9 @@ bool blake3_hash_chunks_with_tail(const uint8_t *const *full_chunks,
 #endif
 #endif
 #if BLAKE3_USE_NEON == 1
-  if (num_full >= 2 && num_full <= 3) {
+  if (num_full <= 3 &&
+      (num_full >= 2 ||
+       (num_full == 1 && tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN))) {
     blake3_hash_chunks_tail_neon(full_chunks, num_full, tail, tail_len, key,
                                  counter, flags, out);
     return true;
@@ -431,6 +439,14 @@ size_t blake3_hash_tails_simd(const blake3_tail *a, size_t n) {
     }
   }
 #endif
+  return i;
+#elif BLAKE3_USE_NEON == 1
+  size_t i = 0;
+  while (n - i >= 2) {
+    size_t batch = (n - i < 4) ? (n - i) : 4;
+    blake3_hash_tails4_neon(&a[i], batch);
+    i += batch;
+  }
   return i;
 #else
   return 0;

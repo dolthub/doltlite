@@ -476,27 +476,45 @@ static int appendNodeEntryToBuilder(
                                        subtreeCount);
 }
 
-static int writeOwnedNode(ChunkStore *pStore, ProllyCache *pCache,
-                          u8 *pData, int nData, ProllyHash *pHash){
-  int rc;
-  rc = chunkStorePut(pStore, pData, nData, pHash);
+static int writeOwnedNodeEx(
+  ChunkStore *pStore, ProllyCache *pCache,
+  ProllyCacheEntry *pOld, u64 dirtyMask, const ProllyNode *pParsed,
+  u8 *pData, int nData, ProllyHash *pHash
+){
+  u8 aCVs[PROLLY_HASH_MAX_CVS * 32];
+  int nCVs = 0, rc;
+  if( pCache && nData>1024 && nData<=PROLLY_HASH_MAX_CVS*1024 ){
+    nCVs = prollyHashComputePatched(pData, nData,
+        pOld ? pOld->aChunkCV : 0, pOld ? (int)pOld->nChunkCV : 0,
+        dirtyMask, pHash, aCVs, PROLLY_HASH_MAX_CVS);
+    rc = chunkStorePutHashed(pStore, pData, nData, pHash);
+  }else{
+    rc = chunkStorePut(pStore, pData, nData, pHash);
+  }
   if( rc==SQLITE_OK && pCache ){
-    ProllyCacheEntry *pEntry;
-    pEntry = prollyCachePutOwned(pCache, pHash, pData, nData, &rc);
+    ProllyCacheEntry *pEntry = pParsed
+      ? prollyCachePutParsedOwned(pCache, pHash, pData, nData, pParsed, &rc)
+      : prollyCachePutOwned(pCache, pHash, pData, nData, &rc);
     pData = 0;
-    if( pEntry ) prollyCacheRelease(pCache, pEntry);
+    if( pEntry ){
+      if( nCVs>=2 ) prollyCacheSetChunkCVs(pCache, pEntry, aCVs, nCVs);
+      prollyCacheRelease(pCache, pEntry);
+    }
   }
   sqlite3_free(pData);
   return rc;
 }
 
+static int writeOwnedNode(ChunkStore *pStore, ProllyCache *pCache,
+                          u8 *pData, int nData, ProllyHash *pHash){
+  return writeOwnedNodeEx(pStore, pCache, 0, 0, 0, pData, nData, pHash);
+}
+
 static int writeBuilderNode(ChunkStore *pStore, ProllyCache *pCache,
                             ProllyNodeBuilder *pBuilder, ProllyHash *pHash){
   u8 *pData = 0;
-  int nData = 0;
-  int rc = prollyNodeBuilderFinish(pBuilder, &pData, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  return writeOwnedNode(pStore, pCache, pData, nData, pHash);
+  int nData = 0, rc = prollyNodeBuilderFinish(pBuilder, &pData, &nData);
+  return rc==SQLITE_OK ? writeOwnedNode(pStore, pCache, pData, nData, pHash) : rc;
 }
 
 static u8 *copyNodeData(const ProllyNode *pNode){
@@ -515,52 +533,44 @@ static u8 *copyNodeData(const ProllyNode *pNode){
 
 static int finishAndWriteBuilderNode(ChunkStore *pStore, ProllyCache *pCache,
                                      ProllyNodeBuilder *pBuilder,
-                                     int requireBoundary,
-                                     ProllyHash *pHash){
+                                     int requireBoundary, ProllyHash *pHash){
   u8 *pData = 0;
-  int nData = 0;
-  int rc = prollyNodeBuilderFinish(pBuilder, &pData, &nData);
+  int nData = 0, rc = prollyNodeBuilderFinish(pBuilder, &pData, &nData);
   ProllyNode node;
-
   if( rc!=SQLITE_OK ) return rc;
   rc = prollyNodeParse(&node, pData, nData);
-  if( rc==SQLITE_OK && !nodeHasSameChunkShape(&node, requireBoundary) ){
-    rc = SQLITE_NOTFOUND;
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(pData);
-    return rc;
-  }
-  return writeOwnedNode(pStore, pCache, pData, nData, pHash);
+  if( rc==SQLITE_OK && !nodeHasSameChunkShape(&node, requireBoundary) ) rc = SQLITE_NOTFOUND;
+  if( rc!=SQLITE_OK ){ sqlite3_free(pData); return rc; }
+  return writeOwnedNodeEx(pStore, pCache, 0, 0, &node, pData, nData, pHash);
 }
 
 static int cursorLeafIsRightmost(ProllyCursor *pCur){
   int i;
   for(i=0; i<pCur->iLevel; i++){
-    ProllyNode *pNode = &pCur->aLevel[i].pEntry->node;
-    if( pCur->aLevel[i].idx != (int)pNode->nItems - 1 ) return 0;
+    if( pCur->aLevel[i].idx != (int)pCur->aLevel[i].pEntry->node.nItems - 1 ) return 0;
   }
   return 1;
 }
 
-static int patchInternalSlotInPlace(
-  const ProllyNode *pNode, u8 *pData,
-  int idx, const ProllyHash *pHash, int countDelta
+static int patchInternalSlotInPlace(const ProllyNode *pNode, u8 *pData,
+  int idx, const ProllyHash *pHash, int countDelta, u64 *pDirty
 ){
   const u8 *pVal;
   u8 *pCnt;
-  int nVal;
+  int nVal, valOff, cntOff;
   u64 cnt;
-
   prollyNodeValue(pNode, idx, &pVal, &nVal);
   if( nVal!=PROLLY_HASH_SIZE ) return SQLITE_CORRUPT;
   cnt = prollyNodeChildSubtreeCount(pNode, idx);
   if( countDelta<0 && cnt<(u64)(-countDelta) ) return SQLITE_CORRUPT;
   cnt = countDelta<0 ? cnt - (u64)(-countDelta) : cnt + (u64)countDelta;
-  memcpy(pData + (pVal - pNode->pData), pHash->data, PROLLY_HASH_SIZE);
-  pCnt = pData + (pNode->pSubtreeCounts - pNode->pData) + idx*8;
+  valOff = (int)(pVal - pNode->pData);
+  cntOff = (int)(pNode->pSubtreeCounts - pNode->pData) + idx*8;
+  memcpy(pData + valOff, pHash->data, PROLLY_HASH_SIZE);
+  pCnt = pData + cntOff;
   PROLLY_PUT_U32(pCnt, (u32)cnt);
   PROLLY_PUT_U32(pCnt + 4, (u32)(cnt >> 32));
+  *pDirty |= prollyHashDirtyRange(valOff, PROLLY_HASH_SIZE) | prollyHashDirtyRange(cntOff, 8);
   return SQLITE_OK;
 }
 
@@ -569,13 +579,11 @@ static int buildPatchedInternalNode(
   int idx1, const ProllyHash *pHash1, int delta1,
   int idx2, const ProllyHash *pHash2, int delta2,
   const u8 *pReplaceKey, int nReplaceKey,
-  u8 **ppData, int *pnData
+  u8 **ppData, int *pnData, u64 *pDirty
 ){
   ProllyNodeBuilder b;
   int rc = SQLITE_OK, i;
-
-  *ppData = 0;
-  *pnData = 0;
+  *ppData = 0; *pnData = 0; *pDirty = 0;
   if( prollyNodeHasSubtreeCounts(pNode) ){
     const u8 *pOldKey = 0;
     int nOldKey = 0;
@@ -583,17 +591,18 @@ static int buildPatchedInternalNode(
     if( !pReplaceKey || nReplaceKey==nOldKey ){
       u8 *pData = copyNodeData(pNode);
       if( pData ){
+        u64 dirty = 0;
         if( pReplaceKey && nReplaceKey>0 ){
-          memcpy(pData + (pOldKey - pNode->pData), pReplaceKey,
-                 (size_t)nReplaceKey);
+          int keyOff = (int)(pOldKey - pNode->pData);
+          memcpy(pData + keyOff, pReplaceKey, (size_t)nReplaceKey);
+          dirty |= prollyHashDirtyRange(keyOff, nReplaceKey);
         }
-        rc = patchInternalSlotInPlace(pNode, pData, idx1, pHash1, delta1);
+        rc = patchInternalSlotInPlace(pNode, pData, idx1, pHash1, delta1, &dirty);
         if( rc==SQLITE_OK && idx2>=0 ){
-          rc = patchInternalSlotInPlace(pNode, pData, idx2, pHash2, delta2);
+          rc = patchInternalSlotInPlace(pNode, pData, idx2, pHash2, delta2, &dirty);
         }
         if( rc!=SQLITE_OK ){ sqlite3_free(pData); return rc; }
-        *ppData = pData;
-        *pnData = pNode->nData;
+        *ppData = pData; *pnData = pNode->nData; *pDirty = dirty;
         return SQLITE_OK;
       }
     }
@@ -605,17 +614,14 @@ static int buildPatchedInternalNode(
     if( rc!=SQLITE_OK ) break;
     if( i==idx1 || i==idx2 ){
       const ProllyHash *pH = (i==idx1) ? pHash1 : pHash2;
-      int delta = (i==idx1) ? delta1 : delta2;
+      int delta = (i==idx1) ? delta1 : delta2, nKey;
       const u8 *pKey;
-      int nKey;
-      if( delta<0 && cnt<(u64)(-delta) ){
-        rc = SQLITE_CORRUPT;
-      }else{
+      if( delta<0 && cnt<(u64)(-delta) ){ rc = SQLITE_CORRUPT; }
+      else{
         u64 newCnt = delta<0 ? cnt - (u64)(-delta) : cnt + (u64)delta;
         if( i==idx1 && pReplaceKey ){ pKey = pReplaceKey; nKey = nReplaceKey; }
         else prollyNodeKey(pNode, i, &pKey, &nKey);
-        rc = prollyNodeBuilderAddWithCount(&b, pKey, nKey, pH->data,
-                                           PROLLY_HASH_SIZE, newCnt);
+        rc = prollyNodeBuilderAddWithCount(&b, pKey, nKey, pH->data, PROLLY_HASH_SIZE, newCnt);
       }
     }else{
       rc = appendNodeEntryToBuilder(&b, pNode, i, cnt);
@@ -627,72 +633,64 @@ static int buildPatchedInternalNode(
 }
 
 static int patchAndWriteInternal(
-  ProllyMutator *pMut, const ProllyNode *pNode,
+  ProllyMutator *pMut, ProllyCacheEntry *pEntry,
   int idx1, const ProllyHash *pHash1, int delta1,
   int idx2, const ProllyHash *pHash2, int delta2,
   const u8 *pReplaceKey, int nReplaceKey, ProllyHash *pOut
 ){
   u8 *pData = 0;
   int nData = 0;
+  u64 dirty = 0;
+  const ProllyNode *pNode = &pEntry->node;
+  const ProllyNode *pParsed;
   int rc = buildPatchedInternalNode(pMut, pNode, idx1, pHash1, delta1,
-                                    idx2, pHash2, delta2,
-                                    pReplaceKey, nReplaceKey, &pData, &nData);
+      idx2, pHash2, delta2, pReplaceKey, nReplaceKey, &pData, &nData, &dirty);
   if( rc!=SQLITE_OK ) return rc;
-  return writeOwnedNode(pMut->pStore, pMut->pCache, pData, nData, pOut);
+  pParsed = (dirty && (!pReplaceKey || (pNode->flags & PROLLY_NODE_INTKEY))) ? pNode : 0;
+  return writeOwnedNodeEx(pMut->pStore, pMut->pCache, pEntry, dirty, pParsed, pData, nData, pOut);
 }
 
 static int rewriteAncestorSpine(
   ProllyMutator *pMut, ProllyCursor *pCur, int level,
-  ProllyHash *pChildHash, int countDelta,
-  const u8 *pReplaceKey, int nReplaceKey
+  ProllyHash *pChildHash, int countDelta, const u8 *pReplaceKey, int nReplaceKey
 ){
   while( level>0 ){
     ProllyHash parentHash;
     int rc;
     level--;
-    rc = patchAndWriteInternal(pMut, &pCur->aLevel[level].pEntry->node,
-                               pCur->aLevel[level].idx, pChildHash, countDelta,
-                               -1, 0, 0, pReplaceKey, nReplaceKey, &parentHash);
+    rc = patchAndWriteInternal(pMut, pCur->aLevel[level].pEntry,
+        pCur->aLevel[level].idx, pChildHash, countDelta,
+        -1, 0, 0, pReplaceKey, nReplaceKey, &parentHash);
     if( rc!=SQLITE_OK ) return rc;
     *pChildHash = parentHash;
   }
   return SQLITE_OK;
 }
 
-static int seekEditCursor(
-  ProllyMutator *pMut, const ProllyMutMapEntry *pEdit,
-  ProllyCursor *pCur, int *pRes
-){
+static int seekEditCursor(ProllyMutator *pMut, const ProllyMutMapEntry *pEdit,
+                          ProllyCursor *pCur, int *pRes){
   int rc, res = 0;
-  prollyCursorInit(pCur, pMut->pStore, pMut->pCache, &pMut->oldRoot,
-                   pMut->flags);
-  if( pMut->flags & PROLLY_NODE_INTKEY ){
-    rc = prollyCursorSeekInt(pCur, prollyMutMapEntryIntKey(pEdit), &res);
-  }else{
-    rc = prollyCursorSeekBlob(pCur, pEdit->pKey, pEdit->nKey, &res);
-  }
+  prollyCursorInit(pCur, pMut->pStore, pMut->pCache, &pMut->oldRoot, pMut->flags);
+  rc = (pMut->flags & PROLLY_NODE_INTKEY)
+     ? prollyCursorSeekInt(pCur, prollyMutMapEntryIntKey(pEdit), &res)
+     : prollyCursorSeekBlob(pCur, pEdit->pKey, pEdit->nKey, &res);
   if( rc!=SQLITE_OK ) return rc;
   if( pCur->eState!=PROLLY_CURSOR_VALID ) return SQLITE_NOTFOUND;
   *pRes = res;
   return SQLITE_OK;
 }
 
-static int prepareSingleEditCursor(
-  ProllyMutator *pMut, u8 expectedOp,
+static int prepareSingleEditCursor(ProllyMutator *pMut, u8 expectedOp,
   ProllyMutMapEntry **ppEdit, ProllyCursor *pCur, int *pRes
 ){
   ProllyMutMapEntry *pEdit;
   int rc, res = 0;
-
   if( !pMut->pCache || prollyHashIsEmpty(&pMut->oldRoot)
    || prollyMutMapCount(pMut->pEdits)!=1 ) return SQLITE_NOTFOUND;
   pEdit = &pMut->pEdits->aEntries[0];
   /* No-rechunk builders copy pVal verbatim; a symbolic zero tail needs the chunker. */
-  if( pEdit->op!=expectedOp
-   || (expectedOp==PROLLY_EDIT_INSERT && pEdit->nZeroTail)
-   || ((pMut->flags & PROLLY_NODE_INTKEY) && pEdit->nKey!=8) ){
-    return SQLITE_NOTFOUND;
-  }
+  if( pEdit->op!=expectedOp || (expectedOp==PROLLY_EDIT_INSERT && pEdit->nZeroTail)
+   || ((pMut->flags & PROLLY_NODE_INTKEY) && pEdit->nKey!=8) ) return SQLITE_NOTFOUND;
   rc = seekEditCursor(pMut, pEdit, pCur, &res);
   if( rc!=SQLITE_OK ){ prollyCursorClose(pCur); return rc; }
   *ppEdit = pEdit;
@@ -700,13 +698,14 @@ static int prepareSingleEditCursor(
   return SQLITE_OK;
 }
 
-static int compareEditToCursorKey(
-  const ProllyMutator *pMut, const ProllyMutMapEntry *pEdit, ProllyCursor *pCur
+static int compareEditToCursorKey(const ProllyMutator *pMut,
+  const ProllyMutMapEntry *pEdit, ProllyCursor *pCur
 ){
   if( pMut->flags & PROLLY_NODE_INTKEY ){
     i64 a = prollyMutMapEntryIntKey(pEdit), b = prollyCursorIntKey(pCur);
     return a<b ? -1 : (a>b ? 1 : 0);
-  }else{
+  }
+  {
     const u8 *pCurKey;
     int nCurKey;
     prollyCursorKey(pCur, &pCurKey, &nCurKey);
@@ -714,9 +713,8 @@ static int compareEditToCursorKey(
   }
 }
 
-static int writeAndFreeBuilderNode(
-  ProllyMutator *pMut, ProllyNodeBuilder *pB, int rc, ProllyHash *pOut
-){
+static int writeAndFreeBuilderNode(ProllyMutator *pMut, ProllyNodeBuilder *pB,
+                                   int rc, ProllyHash *pOut){
   if( rc==SQLITE_OK ) rc = writeBuilderNode(pMut->pStore, pMut->pCache, pB, pOut);
   prollyNodeBuilderFree(pB);
   return rc;
@@ -852,16 +850,14 @@ static int spliceLeafSingle(
 
 static int buildEditedLeaf(
   const ProllyNode *pLeaf, u8 flags, int delIdx, int insIdx, int insRes,
-  const ProllyMutMapEntry *pIns, u8 **ppData, int *pnData
+  const ProllyMutMapEntry *pIns, u8 **ppData, int *pnData, u64 *pDirty
 ){
   ProllyNodeBuilder b;
   int rc = SQLITE_OK, i;
   int bFlat = (pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
             && pLeaf->nValuePrefix==0
             && (const u8*)pLeaf->aKeyOff==pLeaf->pData + 8);
-
-  *ppData = 0;
-  *pnData = 0;
+  *ppData = 0; *pnData = 0; *pDirty = 0;
   if( bFlat && delIdx>=0 && insIdx<0 && pLeaf->nItems>=2 ){
     return spliceLeafSingle(pLeaf, flags, delIdx, 0, ppData, pnData);
   }
@@ -876,10 +872,11 @@ static int buildEditedLeaf(
       u8 *pData = copyNodeData(pLeaf);
       if( pData ){
         if( pIns->nVal>0 ){
-          memcpy(pData + (pOldVal - pLeaf->pData), pIns->pVal, pIns->nVal);
+          int valOff = (int)(pOldVal - pLeaf->pData);
+          memcpy(pData + valOff, pIns->pVal, pIns->nVal);
+          *pDirty = prollyHashDirtyRange(valOff, pIns->nVal);
         }
-        *ppData = pData;
-        *pnData = pLeaf->nData;
+        *ppData = pData; *pnData = pLeaf->nData;
         return SQLITE_OK;
       }
     }
@@ -909,20 +906,21 @@ static int applySingleLeafEdit(
   int bValidateShape, int countDelta
 ){
   int level = pCur->iLevel, nLeafData = 0, rc;
-  const ProllyNode *pLeaf = &pCur->aLevel[level].pEntry->node;
+  ProllyCacheEntry *pEntry = pCur->aLevel[level].pEntry;
+  const ProllyNode *pLeaf = &pEntry->node;
   u8 *pLeafData = 0;
+  u64 dirty = 0;
   ProllyHash childHash;
-
   if( bValidateShape
    && !leafEditKeepsChunkShape(pLeaf, delIdx, insIdx, insRes, pIns,
                                !cursorLeafIsRightmost(pCur)) ){
     return SQLITE_NOTFOUND;
   }
   rc = buildEditedLeaf(pLeaf, pMut->flags, delIdx, insIdx, insRes, pIns,
-                       &pLeafData, &nLeafData);
+                       &pLeafData, &nLeafData, &dirty);
   if( rc!=SQLITE_OK ) return rc;
-  rc = writeOwnedNode(pMut->pStore, pMut->pCache, pLeafData, nLeafData,
-                      &childHash);
+  rc = writeOwnedNodeEx(pMut->pStore, pMut->pCache, pEntry, dirty,
+                        dirty ? pLeaf : 0, pLeafData, nLeafData, &childHash);
   if( rc==SQLITE_OK ){
     rc = rewriteAncestorSpine(pMut, pCur, level, &childHash, countDelta, 0, 0);
   }
@@ -1095,35 +1093,38 @@ static int applyPairDistinctLeaves(
     return SQLITE_NOTFOUND;
   }
 
-  /* Hash each ~4 KiB node via writeOwnedNode (blake3_hash_oneshot fills
-  ** 4-way SIMD across its own 1 KiB chunks; n=2 hash_many pads to 4 lanes
-  ** per chunk counter and does 2x-4x more compressions). */
-  rc = buildEditedLeaf(pDelLeaf, pMut->flags, delIdx, -1, 0, 0, &pData, &nData);
-  if( rc==SQLITE_OK ){
-    rc = writeOwnedNode(pMut->pStore, pMut->pCache, pData, nData, &delHash);
-  }
-  if( rc==SQLITE_OK ){
-    rc = buildEditedLeaf(pInsLeaf, pMut->flags, -1, insIdx, insRes, pIns,
-                         &pData, &nData);
+  {
+    u64 dirty = 0;
+    ProllyCacheEntry *pInsEntry = pInsCur->aLevel[leafDepth].pEntry;
+    rc = buildEditedLeaf(pDelLeaf, pMut->flags, delIdx, -1, 0, 0,
+                         &pData, &nData, &dirty);
     if( rc==SQLITE_OK ){
-      rc = writeOwnedNode(pMut->pStore, pMut->pCache, pData, nData, &insHash);
+      rc = writeOwnedNode(pMut->pStore, pMut->pCache, pData, nData, &delHash);
+    }
+    if( rc==SQLITE_OK ){
+      rc = buildEditedLeaf(pInsLeaf, pMut->flags, -1, insIdx, insRes, pIns,
+                           &pData, &nData, &dirty);
+      if( rc==SQLITE_OK ){
+        rc = writeOwnedNodeEx(pMut->pStore, pMut->pCache, pInsEntry, dirty,
+                              dirty ? pInsLeaf : 0, pData, nData, &insHash);
+      }
     }
   }
   if( rc!=SQLITE_OK ) return rc;
 
   for(lvl=leafDepth - 1; lvl>lca; lvl--){
-    rc = patchAndWriteInternal(pMut, &pDelCur->aLevel[lvl].pEntry->node,
+    rc = patchAndWriteInternal(pMut, pDelCur->aLevel[lvl].pEntry,
                                pDelCur->aLevel[lvl].idx, &delHash, -1,
                                -1, 0, 0, 0, 0, &delHash);
     if( rc==SQLITE_OK ){
-      rc = patchAndWriteInternal(pMut, &pInsCur->aLevel[lvl].pEntry->node,
+      rc = patchAndWriteInternal(pMut, pInsCur->aLevel[lvl].pEntry,
                                  pInsCur->aLevel[lvl].idx, &insHash, insDelta,
                                  -1, 0, 0, 0, 0, &insHash);
     }
     if( rc!=SQLITE_OK ) return rc;
   }
 
-  rc = patchAndWriteInternal(pMut, &pDelCur->aLevel[lca].pEntry->node,
+  rc = patchAndWriteInternal(pMut, pDelCur->aLevel[lca].pEntry,
                              pDelCur->aLevel[lca].idx, &delHash, -1,
                              pInsCur->aLevel[lca].idx, &insHash, insDelta,
                              0, 0, &lcaHash);

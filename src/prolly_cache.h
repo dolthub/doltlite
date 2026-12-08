@@ -25,17 +25,19 @@ struct ProllyCacheEntry {
   ProllyCacheEntry **apChild;
   u64 childGen;
   u8 *pData;
-  u8 bTransient;
+  u8 *aChunkCV;
+  u8 nChunkCV;
   u8 bScanOnly;
-  u8 bAllowPrefix;
-  u8 bReadAheadUnused;
-  u8 bWideFull;
-  u8 bWideRow;
-  u8 bPointInternal;
+  u8 bTransient : 1;
+  u8 bAllowPrefix : 1;
+  u8 bReadAheadUnused : 1;
+  u8 bWideFull : 1;
+  u8 bWideRow : 1;
+  u8 bPointInternal : 1;
+  u32 iTouch;
   ProllyNode node;
   u8 *pPacked;
   void *pBorrow;
-  u64 iTouch;
   ProllyCacheEntry *pLruNext;
   ProllyCacheEntry *pLruPrev;
 };
@@ -53,7 +55,7 @@ struct ProllyCache {
   ProllyStats *pStats;
   int nSharedPrefix;
   u32 nReadAheadStarved;
-  u64 iClock;
+  u32 iClock;
   i64 nWideFull;
   i64 nInternal;
   ProllyCacheEntry lruHead;
@@ -81,6 +83,8 @@ ProllyCacheEntry *prollyCacheGetForScan(ProllyCache *cache,
 void prollyCacheTouchEntry(ProllyCache *cache, ProllyCacheEntry *entry);
 void prollyCacheSetChild(ProllyCache *cache, ProllyCacheEntry *pParent,
                          int slot, ProllyCacheEntry *pChild);
+void prollyCacheSetChunkCVs(ProllyCache *cache, ProllyCacheEntry *pEntry,
+                            const u8 *aCVs, int nCVs);
 
 static SQLITE_INLINE i64 prollyCachePressureLimit(i64 nMaxByte){
   i64 a = nMaxByte - ((nMaxByte + 7) >> 3);
@@ -134,6 +138,11 @@ ProllyCacheEntry *prollyCachePutOwned(ProllyCache *cache,
                                       const ProllyHash *hash,
                                       u8 *pData, int nData,
                                       int *pRc);
+ProllyCacheEntry *prollyCachePutParsedOwned(ProllyCache *cache,
+                                            const ProllyHash *hash,
+                                            u8 *pData, int nData,
+                                            const ProllyNode *pParsedNode,
+                                            int *pRc);
 
 /* Caches a committed chunk the store lends in place (chunkStoreBorrow). The
 ** entry holds the loan and counts only its own bytes against the budget. */

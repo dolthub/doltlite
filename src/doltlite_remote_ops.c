@@ -14,6 +14,59 @@
 #include "prolly_chunk_walk.h"
 #include <string.h>
 
+static int remoteCollectRootsFromRefsBlob(
+  const u8 *pData, int nData, ProllyHash **paRoots, int *pnRoots
+){
+  ChunkStore refsView;
+  ProllyHash *aRoots = 0;
+  int nRoots = 0;
+  int nAlloc = 0;
+  int rc;
+  int i;
+
+  *paRoots = 0;
+  *pnRoots = 0;
+  rc = remoteLoadRefsView(pData, nData, &refsView);
+  if( rc!=SQLITE_OK ) return rc;
+
+  {
+    int nBr, nTg;
+    i64 nAlloc64;
+    const BranchRef *aBr;
+    const TagRef *aTg;
+    refsTableGetBranches(&refsView.refs, &nBr, &aBr);
+    refsTableGetTags(&refsView.refs, &nTg, &aTg);
+    nAlloc64 = (i64)nBr + (i64)nTg + 1;
+    if( nAlloc64 > (i64)0x7fffffff/(i64)sizeof(ProllyHash) ){
+      chunkStoreClose(&refsView);
+      return SQLITE_CORRUPT;
+    }
+    nAlloc = (int)nAlloc64;
+    if( nAlloc>0 ){
+      aRoots = sqlite3_malloc64((sqlite3_uint64)nAlloc * sizeof(ProllyHash));
+      if( !aRoots ){
+        chunkStoreClose(&refsView);
+        return SQLITE_NOMEM;
+      }
+    }
+    for(i=0; i<nBr; i++){
+      if( !prollyHashIsEmpty(&aBr[i].commitHash) ){
+        aRoots[nRoots++] = aBr[i].commitHash;
+      }
+    }
+    for(i=0; i<nTg; i++){
+      if( !prollyHashIsEmpty(&aTg[i].commitHash) ){
+        aRoots[nRoots++] = aTg[i].commitHash;
+      }
+    }
+  }
+
+  chunkStoreClose(&refsView);
+  *paRoots = aRoots;
+  *pnRoots = nRoots;
+  return SQLITE_OK;
+}
+
 static int scopedSameText(const char *zA, const char *zB){
   return strcmp(zA ? zA : "", zB ? zB : "")==0;
 }
@@ -919,10 +972,13 @@ int doltlitePushAs(
     ChunkStore refs;
     ProllyHash remoteCommit = {{0}};
     ProllyHash expectedRefsHash = {{0}};
+    ProllyHashSet leaves;
     u8 *refsData = 0;
     int nRefsData = 0;
+    int bHaveLeaves = 0;
     int exists;
     int noOp;
+    memset(&leaves, 0, sizeof(leaves));
     remotePushRetryDelay(attempt);
     rc = remoteLoadRefsWithHash(pRemote, &refs, &expectedRefsHash,
                                 &refsData, &nRefsData);
@@ -978,7 +1034,11 @@ int doltlitePushAs(
         rc = SQLITE_NOMEM;
         goto push_done;
       }
-      rc = syncChunks(pLocalSrc, pRemote, &localCommit, 1, &refs, 0);
+      rc = prollyHashSetInit(&leaves, 1024);
+      if( rc==SQLITE_OK ){
+        bHaveLeaves = 1;
+        rc = syncChunks(pLocalSrc, pRemote, &localCommit, 1, &refs, &leaves);
+      }
       pLocalSrc->xClose(pLocalSrc);
       if( rc!=SQLITE_OK ) goto push_done;
       {
@@ -1006,8 +1066,10 @@ int doltlitePushAs(
       rc = chunkStoreSerializeRefsToBlob(&refs, &refsData, &nRefsData);
     }
     if( rc==SQLITE_OK ){
+      pRemote->pSyncedLeaves = bHaveLeaves ? &leaves : 0;
       rc = pRemote->xSetRefsIf(pRemote, &expectedRefsHash, zRef, bForce,
                                 refsData, nRefsData);
+      pRemote->pSyncedLeaves = 0;
     }
     if( rc==SQLITE_OK ){
       doltliteTestCrashFinalize("push");
@@ -1015,6 +1077,7 @@ int doltlitePushAs(
     }
 
 push_done:
+    prollyHashSetFree(&leaves);
     sqlite3_free(refsData);
     chunkStoreClose(&refs);
     if( rc!=SQLITE_BUSY_SNAPSHOT ) return rc;
@@ -1115,10 +1178,13 @@ static int remoteUpdateTag(
     ChunkStore nextRefs;
     const TagRef *pCurrentTag;
     ProllyHash expectedRefsHash;
+    ProllyHashSet leaves;
+    int bHaveLeaves = 0;
     int targetChanged = 0;
 
     remotePushRetryDelay(attempt);
     memset(&nextRefs, 0, sizeof(nextRefs));
+    memset(&leaves, 0, sizeof(leaves));
     rc = SQLITE_OK;
     if( !bDelete ){
       DoltliteRemote *pLocalSrc = doltliteLocalAsRemote(pLocal, pRemote);
@@ -1126,8 +1192,12 @@ static int remoteUpdateTag(
         rc = SQLITE_NOMEM;
         break;
       }
-      rc = syncChunks(pLocalSrc, pRemote, &localTag.commitHash, 1,
-                      &originalRefs, 0);
+      rc = prollyHashSetInit(&leaves, 1024);
+      if( rc==SQLITE_OK ){
+        bHaveLeaves = 1;
+        rc = syncChunks(pLocalSrc, pRemote, &localTag.commitHash, 1,
+                        &originalRefs, &leaves);
+      }
       pLocalSrc->xClose(pLocalSrc);
     }
     if( rc==SQLITE_OK ){
@@ -1151,11 +1221,14 @@ static int remoteUpdateTag(
               localTag.timestamp, localTag.zMessage);
         }
         if( rc==SQLITE_OK ){
+          pRemote->pSyncedLeaves = bHaveLeaves ? &leaves : 0;
           rc = remoteTagPublishRefs(pRemote, &nextRefs, &expectedRefsHash,
                                     zTagName, bDelete);
+          pRemote->pSyncedLeaves = 0;
         }
       }
     }
+    prollyHashSetFree(&leaves);
     chunkStoreClose(&nextRefs);
     if( rc!=SQLITE_BUSY_SNAPSHOT || targetChanged ) break;
   }
@@ -1198,6 +1271,7 @@ static int installFetchedRefs(
   const char *zBranch,
   const ProllyHash *pRemoteCommit,
   int bSkipGraphValidation,
+  ProllyHashSet *pLeaves,
   int bHasSeen,
   const ProllyHash *pSeenCommit,
   int *pSettled
@@ -1241,12 +1315,22 @@ static int installFetchedRefs(
    && !chunkStoreOriginSourceEnabled(pLocal) ){
     bSkipGraphValidation = 0;
   }
-  if( rc==SQLITE_OK && !bSkipGraphValidation ){
+  if( rc==SQLITE_OK && !bSkipGraphValidation
+   && !(pRemote->pValidatedStore==pLocal
+        && pRemote->validatedReloadGen==pLocal->reloadGen
+        && prollyHashCompare(&pRemote->validatedCommit, pRemoteCommit)==0) ){
     /* Nothing roots synced chunks until this tracking ref lands. A gc in that
     ** window collects the fetch; installing then wedges later connections. */
-    rc = remoteValidateFetchedGraph(
-        pLocal, pRemoteCommit, zRemoteName, zBranch);
-    if( rc==SQLITE_NOTFOUND || rc==SQLITE_CORRUPT ){
+    rc = pLeaves
+       ? doltliteValidateFetchedGraphWithLeaves(
+             pLocal, pRemoteCommit, zRemoteName, zBranch, pLeaves)
+       : remoteValidateFetchedGraph(
+             pLocal, pRemoteCommit, zRemoteName, zBranch);
+    if( rc==SQLITE_OK ){
+      pRemote->pValidatedStore = pLocal;
+      pRemote->validatedCommit = *pRemoteCommit;
+      pRemote->validatedReloadGen = pLocal->reloadGen;
+    }else if( rc==SQLITE_NOTFOUND || rc==SQLITE_CORRUPT ){
       /* The miss also recorded a missing-chunk error on the origin source,
       ** which would report a healthy store as corrupt. */
       remoteClearStoreMissingErrors(pLocal);
@@ -1399,14 +1483,17 @@ int doltliteFetchInto(
     int nRefsData = 0;
     ProllyHash remoteCommit;
     ProllyHash trackingCommit;
+    ProllyHashSet leaves;
     DoltliteRemote *pLocalDst = 0;
     ChunkStore remoteRefs;
+    int bHaveLeaves = 0;
     int bLazyOrigin;
     int bHasSeen;
     int settled;
 
     memset(&remoteCommit, 0, sizeof(remoteCommit));
     memset(&trackingCommit, 0, sizeof(trackingCommit));
+    memset(&leaves, 0, sizeof(leaves));
     memset(&remoteRefs, 0, sizeof(remoteRefs));
     bLazyOrigin = chunkStoreOriginSourceEnabled(pLocal)
                && strcmp(zRemoteName, "origin")==0;
@@ -1466,7 +1553,13 @@ int doltliteFetchInto(
         return SQLITE_NOMEM;
       }
 
-      rc = doltliteSyncChunks(pRemote, pLocalDst, &remoteCommit, 1);
+      rc = prollyHashSetInit(&leaves, 1024);
+      if( rc==SQLITE_OK ){
+        bHaveLeaves = 1;
+        pLocalDst->pSyncedLeaves = &leaves;
+        rc = doltliteSyncChunks(pRemote, pLocalDst, &remoteCommit, 1);
+        pLocalDst->pSyncedLeaves = 0;
+      }
 
       if( rc==SQLITE_OK ) rc = pLocalDst->xCommit(pLocalDst);
       pLocalDst->xClose(pLocalDst);
@@ -1477,10 +1570,11 @@ int doltliteFetchInto(
       doltliteTestRunBeforeRefInstallHook();
       rc = installFetchedRefs(
           pLocal, pRemote, &remoteRefs, zRemoteName, zTrack,
-          &remoteCommit, bLazyOrigin,
+          &remoteCommit, bLazyOrigin, bHaveLeaves ? &leaves : 0,
           bHasSeen, bHasSeen ? &trackingCommit : 0, &settled);
     }
 
+    prollyHashSetFree(&leaves);
     chunkStoreClose(&remoteRefs);
     if( rc!=SQLITE_OK || settled ) return rc;
   }
@@ -1859,6 +1953,33 @@ int doltliteCloneLazy(
 ){
   return remoteCloneImpl(pLocal, pRemote, zUrl, zKeepBranch, zRemoteName,
                          bSingleBranch, 1, 0, pbOccupied);
+}
+
+int doltliteStoreGraphIncomplete(ChunkStore *pStore, int *pbMissing){
+  const BranchRef *aBranch;
+  const TagRef *aTag;
+  const TrackingBranch *aTracking;
+  ProllyHash *aRoots;
+  int nBranch, nTag, nTracking, nRoots = 0, rc, i;
+
+  *pbMissing = 0;
+  refsTableGetBranches(&pStore->refs, &nBranch, &aBranch);
+  refsTableGetTags(&pStore->refs, &nTag, &aTag);
+  refsTableGetTracking(&pStore->refs, &nTracking, &aTracking);
+  aRoots = sqlite3_malloc64(
+      ((sqlite3_uint64)nBranch*2 + (sqlite3_uint64)nTag
+       + (sqlite3_uint64)nTracking + 1)*sizeof(*aRoots));
+  if( !aRoots ) return SQLITE_NOMEM;
+  for(i=0; i<nBranch; i++){
+    aRoots[nRoots++] = aBranch[i].commitHash;
+    aRoots[nRoots++] = aBranch[i].workingSetHash;
+  }
+  for(i=0; i<nTag; i++) aRoots[nRoots++] = aTag[i].commitHash;
+  for(i=0; i<nTracking; i++) aRoots[nRoots++] = aTracking[i].commitHash;
+  rc = remoteValidateGraphEx(pStore, aRoots, nRoots, 0, 0, pbMissing);
+  sqlite3_free(aRoots);
+  remoteClearStoreMissingErrors(pStore);
+  return *pbMissing ? SQLITE_OK : rc;
 }
 
 int doltliteClone(

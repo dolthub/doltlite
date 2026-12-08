@@ -327,6 +327,9 @@ struct Btree {
 
   Catalog cat;
 
+#define BTREE_OPEN_CUR_SLOTS 64
+  u32 aOpenCur[BTREE_OPEN_CUR_SLOTS];
+
   u32 aMeta[16];
 
   void *pSchema;
@@ -566,6 +569,14 @@ struct BtCursor {
   u8 mergeSrc;
   i8 mergeStepDir;  /* last merge step: +1/-1, or 0 after a seek */
 
+  Pgno countedOpenCurRoot;
+  int cachedCatIdx;
+  Table *pCachedTab;
+  Schema *pCachedSchema;
+  int cachedSchemaCookie;
+  int cachedSchemaGen;
+  u8 cachedTabValid;
+
   i64 nKey;
   void *pKey;
   u64 nSeek;
@@ -580,6 +591,18 @@ void catFree(Catalog *cat);
 
 static inline struct TableEntry *findTable(Btree *p, Pgno iTable){
   return catFind(&p->cat, iTable);
+}
+static SQLITE_INLINE struct TableEntry *cursorTableEntry(BtCursor *pCur){
+  Catalog *cat = &pCur->pBtree->cat;
+  int idx = pCur->cachedCatIdx;
+  if( idx>=0 && idx<cat->n && cat->a[idx].iTable==pCur->pgnoRoot ){
+    return &cat->a[idx];
+  }
+  {
+    struct TableEntry *pTE = catFind(cat, pCur->pgnoRoot);
+    pCur->cachedCatIdx = pTE ? (int)(pTE - cat->a) : -1;
+    return pTE;
+  }
 }
 static inline struct TableEntry *addTable(Btree *p, Pgno iTable, u8 flags){
   return catAdd(&p->cat, iTable, flags);
@@ -600,6 +623,10 @@ static SQLITE_INLINE void tableEntryFreePending(struct TableEntry *pTE){
 
 static inline void resetCursorTransientState(BtCursor *pC){
   pC->pMutMap = 0;
+  pC->cachedCatIdx = -1;
+  pC->cachedTabValid = 0;
+  pC->pCachedTab = 0;
+  pC->pCachedSchema = 0;
   CLEAR_CACHED_PAYLOAD(pC);
   clearMergeCursorState(pC);
 }
@@ -609,9 +636,16 @@ static inline void resetCursorTransientState(BtCursor *pC){
 static inline void btreeDetachCatalogCursors(Btree *p){
   BtCursor *pC;
   sqlite3BtreeClearSqlRowidCache(p, 0);
+  memset(p->aOpenCur, 0, sizeof(p->aOpenCur));
   for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
     if( pC->pBtree!=p ) continue;
     resetCursorTransientState(pC);
+    if( pC->pgnoRoot > 0 && pC->pgnoRoot < BTREE_OPEN_CUR_SLOTS ){
+      p->aOpenCur[pC->pgnoRoot]++;
+      pC->countedOpenCurRoot = pC->pgnoRoot;
+    }else{
+      pC->countedOpenCurRoot = 0;
+    }
   }
 }
 

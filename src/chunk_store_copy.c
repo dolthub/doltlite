@@ -357,4 +357,11 @@ int chunkStoreCopyIntoEmpty(ChunkStore *pSrc, ChunkStore *pDest){
   return chunkStoreCommit(pDest);
 }
 
+int chunkStoreOwnFileHandles(const ChunkStore *cs){
+  int n = 0;
+  if( cs->file.pFile ) n++;
+  if( cs->pGraphLockFile && cs->pGraphLockFile->pGuard ) n++;
+  return n;
+}
+
 #endif

@@ -749,6 +749,10 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
     return SQLITE_OK;
   }
 
+  if( pBt->bOwnsGraphLock && !bReloadSchema && pBt->pStore->lockDepth==1
+   && !pBt->pStore->isMemory && !pBt->pStore->isBuffer ){
+    pBt->pStore->bCoalesceUnlock = 1;
+  }
   rc = commitChunkStore(pBt, 1);
   if( rc!=SQLITE_OK ){
     return commitPhaseTwoFailRestore(

@@ -4551,10 +4551,11 @@ static void run_push_validation_reads_new_chunks(void){
   removeDbFiles(dbpath);
 }
 
-static long long fetchAllChunkReads(const char *zLocal, const char *zRemote){
+static long long fetchAllChunkReads(const char *zLocal, const char *zRemote,
+                                    long long *pnWrites){
   sqlite3 *db = 0;
   char sql[1024];
-  long long before, after;
+  long long before, after, wBefore, wAfter;
   removeDbFiles(zLocal);
   check("fsb_open_local", open_db(zLocal, &db)==SQLITE_OK);
   snprintf(sql, sizeof(sql),
@@ -4564,11 +4565,16 @@ static long long fetchAllChunkReads(const char *zLocal, const char *zRemote){
   check("fsb_setup_local", execSql(db, sql)==SQLITE_OK);
   before = atoll(queryScalarText(db,
       "SELECT value FROM dolt_engine_stats WHERE name='chunk_read'"));
+  wBefore = atoll(queryScalarText(db,
+      "SELECT value FROM dolt_engine_stats WHERE name='chunk_write'"));
   check("fsb_fetch", execSql(db, "SELECT dolt_fetch('origin')")==SQLITE_OK);
   after = atoll(queryScalarText(db,
       "SELECT value FROM dolt_engine_stats WHERE name='chunk_read'"));
+  wAfter = atoll(queryScalarText(db,
+      "SELECT value FROM dolt_engine_stats WHERE name='chunk_write'"));
   sqlite3_close(db);
   removeDbFiles(zLocal);
+  if( pnWrites ) *pnWrites = wAfter - wBefore;
   return after-before;
 }
 
@@ -4577,7 +4583,7 @@ static void run_fetch_shared_commit_validates_once(void){
   sqlite3 *db = 0;
   char remotePath[512];
   char localPath[512];
-  long long nOne, nFour;
+  long long nOne, nFour, nWrites = 0;
 
   printf("=== Fetch Shared Commit Validates Once Test ===\n\n");
   make_dbpath(remotePath, sizeof(remotePath), "test_fetch_shared_remote");
@@ -4589,16 +4595,19 @@ static void run_fetch_shared_commit_validates_once(void){
     "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<20000)"
     " INSERT INTO t SELECT x, printf('%0100d', x) FROM c;"
     "SELECT dolt_commit('-Am','big');")==SQLITE_OK);
-  nOne = fetchAllChunkReads(localPath, remotePath);
+  nOne = fetchAllChunkReads(localPath, remotePath, &nWrites);
   check("fsb_add_branches", execSql(db,
     "SELECT dolt_branch('b1');"
     "SELECT dolt_branch('b2');"
     "SELECT dolt_branch('b3');")==SQLITE_OK);
   sqlite3_close(db);
-  nFour = fetchAllChunkReads(localPath, remotePath);
-  printf("  fetch chunk reads: one branch %lld, four branches %lld\n",
-         nOne, nFour);
-  check("fsb_one_branch_reads", nOne>100);
+  nFour = fetchAllChunkReads(localPath, remotePath, 0);
+  printf("  fetch chunk reads: one branch %lld, four branches %lld (writes %lld)\n",
+         nOne, nFour, nWrites);
+  /* Synced leaves are verified during syncChunks and validated by presence
+  ** under the lock, so only internal/catalog/commit chunks are re-read. */
+  check("fsb_one_branch_writes", nWrites>100);
+  check("fsb_one_branch_reads", nOne>0 && nOne<nWrites/4);
   check("fsb_reads_do_not_grow_with_branches", nFour<nOne+nOne/2);
   removeDbFiles(remotePath);
 }
@@ -17113,8 +17122,8 @@ static void run_mutmap_sorted_lookup_transition(void){
           ==SQLITE_OK && e && e->op==PROLLY_EDIT_DELETE);
     val = 101;
     check("sorted_lookup_out_of_order",
-          prollyMutMapInsertAbsent(&mm, (const u8*)"common-prefix-0101", 18,
-                                  0, &val, 1)==SQLITE_OK);
+          prollyMutMapInsertAbsentGetEntry(&mm, (const u8*)"common-prefix-0101", 18,
+                                          0, &val, 1, 0)==SQLITE_OK);
     check("sorted_lookup_hash_value",
           prollyMutMapFindRc(&mm, (const u8*)"common-prefix-0101", 18, 0, &e)
           ==SQLITE_OK && e && e->pVal[0]==101);
@@ -17443,14 +17452,14 @@ static void run_mutmap_differential_randomized(void){
       check("mutmap_diff_model_insert_rc", rc==SQLITE_OK);
       check("mutmap_diff_sorted_insert_rc",
             (useAbsent
-              ? prollyMutMapInsertAbsent(&sorted, 0, 0, key,
-                                         (const u8*)&val, sizeof(val))
+              ? prollyMutMapInsertAbsentGetEntry(&sorted, 0, 0, key,
+                                                 (const u8*)&val, sizeof(val), 0)
               : prollyMutMapInsert(&sorted, 0, 0, key,
                                    (const u8*)&val, sizeof(val)))==SQLITE_OK);
       check("mutmap_diff_lazy_insert_rc",
             (useAbsent
-              ? prollyMutMapInsertAbsent(&lazy, 0, 0, key,
-                                         (const u8*)&val, sizeof(val))
+              ? prollyMutMapInsertAbsentGetEntry(&lazy, 0, 0, key,
+                                                 (const u8*)&val, sizeof(val), 0)
               : prollyMutMapInsert(&lazy, 0, 0, key,
                                    (const u8*)&val, sizeof(val)))==SQLITE_OK);
     }else if( op < 7 ){
@@ -17458,11 +17467,11 @@ static void run_mutmap_differential_randomized(void){
       check("mutmap_diff_model_delete_rc", rc==SQLITE_OK);
       check("mutmap_diff_sorted_delete_rc",
             (useAbsent
-              ? prollyMutMapDeleteAbsent(&sorted, 0, 0, key)
+              ? prollyMutMapDeleteAbsentEntry(&sorted, 0, 0, key, 0)
               : prollyMutMapDelete(&sorted, 0, 0, key))==SQLITE_OK);
       check("mutmap_diff_lazy_delete_rc",
             (useAbsent
-              ? prollyMutMapDeleteAbsent(&lazy, 0, 0, key)
+              ? prollyMutMapDeleteAbsentEntry(&lazy, 0, 0, key, 0)
               : prollyMutMapDelete(&lazy, 0, 0, key))==SQLITE_OK);
     }else if( op == 7 ){
       level++;

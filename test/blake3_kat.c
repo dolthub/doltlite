@@ -8,6 +8,11 @@ typedef struct ProllyHash { uint8_t data[20]; } ProllyHash;
 extern void prollyHashCompute(const void *pData, int nData, ProllyHash *pOut);
 extern void prollyHashComputeMany(const uint8_t *const *apData,
                                   const int *anData, int n, ProllyHash *aOut);
+extern int prollyHashComputeWithCVs(const void *pData, int nData,
+                                    ProllyHash *pOut, uint8_t *aCVs,
+                                    int maxCVs);
+extern void prollyHashRehashDirty(const void *pData, int nData, uint8_t *aCVs,
+                                  uint64_t dirtyMask, ProllyHash *pOut);
 
 static void print_hex(const uint8_t *p, int n){
   int i;
@@ -26,6 +31,154 @@ static void ref_blake3_inc(const uint8_t *buf, int len, uint8_t out[32]){
     off += step;
   }
   blake3_hasher_finalize(&h, out, 32);
+}
+
+static int verify_rehash_mask(const uint8_t *orig, int len,
+                              const uint8_t *orig_cvs, int n_cvs,
+                              uint64_t mask, uint8_t salt){
+  static uint8_t work[66000];
+  uint8_t cvs[64 * 32];
+  ProllyHash got, want;
+  int c;
+  memcpy(work, orig, (size_t)len);
+  if( n_cvs>0 ) memcpy(cvs, orig_cvs, (size_t)n_cvs * 32);
+  for(c=0; c<n_cvs; c++){
+    if( mask & ((uint64_t)1 << c) ){
+      int off = c * 1024;
+      int clen = len - off < 1024 ? len - off : 1024;
+      work[off] ^= (uint8_t)(salt + c * 17 + 1);
+      work[off + clen - 1] ^= (uint8_t)(salt + c * 31 + 3);
+      if( clen > 70 ) work[off + 65] ^= (uint8_t)(salt + 0x5a);
+    }
+  }
+  prollyHashRehashDirty(work, len, cvs, mask, &got);
+  prollyHashCompute(work, len, &want);
+  if( memcmp(got.data, want.data, 20) ){
+    printf("rehash mismatch len=%d mask=0x%llx\n", len, (unsigned long long)mask);
+    return 1;
+  }
+  return 0;
+}
+
+static int run_cv_rehash_test(const uint8_t *buf){
+  static const int sizes[] = {
+    0, 1, 64, 512, 1023, 1024, 1025, 1500, 1856, 1857, 2047, 2048,
+    2049, 2900, 3071, 3072, 3073, 3712, 4095, 4096, 4097, 4800,
+    5120, 5952, 5953, 6143, 6144, 6500, 7168, 7900, 8192, 8193,
+    9216, 10240, 11264, 12288, 13312, 14336, 15360, 16000, 16384,
+    17408, 20000, 32768, 49152, 65535, 65536
+  };
+  static uint8_t work[70000];
+  uint8_t cvs[70 * 32];
+  int L, i, c;
+
+  /* 1. Every length 0..16384: compute with CVs matches oneshot + nCVs exact. */
+  for(L=0; L<=16384; L++){
+    ProllyHash got, want;
+    int n_cvs = prollyHashComputeWithCVs(buf, L, &got, cvs, 64);
+    int exp_cvs = L > 1024 ? (L + 1023) / 1024 : 0;
+    prollyHashCompute(buf, L, &want);
+    if( n_cvs != exp_cvs || memcmp(got.data, want.data, 20) ){
+      printf("with_cvs mismatch at L=%d n_cvs=%d exp=%d\n", L, n_cvs, exp_cvs);
+      return 1;
+    }
+    if( L > 1024 && (L <= 2100 || (L % 1024) <= 2 || (L % 1024) >= 1022) ){
+      int n0 = prollyHashComputeWithCVs(buf, L, &got, cvs, exp_cvs - 1);
+      if( n0 != 0 || memcmp(got.data, want.data, 20) ){
+        printf("with_cvs cap fallback mismatch at L=%d\n", L);
+        return 1;
+      }
+      n0 = prollyHashComputeWithCVs(buf, L, &got, NULL, 64);
+      if( n0 != 0 || memcmp(got.data, want.data, 20) ){
+        printf("with_cvs null fallback mismatch at L=%d\n", L);
+        return 1;
+      }
+    }
+  }
+
+  /* 2. Large (>64 chunk) folding via doltlite_fold_cvs_large. */
+  for(i=0; i<70000; i++) work[i] = (uint8_t)((i * 73 + 19) ^ (i >> 7));
+  {
+    ProllyHash got, want;
+    int n_cvs = prollyHashComputeWithCVs(work, 70000, &got, cvs, 70);
+    prollyHashCompute(work, 70000, &want);
+    if( n_cvs != 69 || memcmp(got.data, want.data, 20) ){
+      printf("with_cvs >64 chunks mismatch n_cvs=%d\n", n_cvs);
+      return 1;
+    }
+  }
+
+  /* 3. Dirty-mask rehash tests across all chunk counts 1..64. */
+  for(i=0; i<(int)(sizeof(sizes)/sizeof(sizes[0])); i++){
+    int len = sizes[i];
+    ProllyHash base;
+    int n_cvs = prollyHashComputeWithCVs(buf, len, &base, cvs, 64);
+
+    if( verify_rehash_mask(buf, len, cvs, n_cvs, 0, 1) ) return 1;
+    for(c=0; c<n_cvs; c++){
+      if( verify_rehash_mask(buf, len, cvs, n_cvs, (uint64_t)1 << c, 2) ){
+        return 1;
+      }
+    }
+    if( n_cvs >= 2 && n_cvs <= 8 &&
+        (len==2048 || len==2900 || len==3712 || len==4096 ||
+         len==4800 || len==5953 || len==6500 || len==7900 || len==8192) ){
+      uint64_t max_m = ((uint64_t)1 << n_cvs) - 1;
+      uint64_t m;
+      for(m=1; m<=max_m; m++){
+        if( verify_rehash_mask(buf, len, cvs, n_cvs, m, (uint8_t)m) ) return 1;
+      }
+    } else if( n_cvs >= 2 ){
+      uint64_t all = n_cvs == 64 ? ~0ULL : (((uint64_t)1 << n_cvs) - 1);
+      uint64_t masks[8];
+      int mi;
+      masks[0] = all;
+      masks[1] = ~0ULL; /* includes stray bits above n_cvs */
+      masks[2] = 1ULL | ((uint64_t)1 << (n_cvs - 1));
+      masks[3] = 0x5555555555555555ULL & all;
+      masks[4] = 0xaaaaaaaaaaaaaaaaULL & all;
+      masks[5] = (n_cvs >= 5 ? 0x1fULL : all);
+      masks[6] = (n_cvs >= 9 ? 0x1ffULL : all);
+      masks[7] = (n_cvs >= 17 ? 0x1ffffULL : all);
+      for(mi=0; mi<8; mi++){
+        if( verify_rehash_mask(buf, len, cvs, n_cvs, masks[mi], (uint8_t)(mi+5)) ){
+          return 1;
+        }
+      }
+    }
+  }
+
+  /* 4. Chained in-place mutations updating cvs[] across 20 steps. */
+  {
+    int len = 5960;
+    ProllyHash h, want;
+    uint32_t r = 0x12345678u;
+    int step;
+    memcpy(work, buf, (size_t)len);
+    if( prollyHashComputeWithCVs(work, len, &h, cvs, 64) != 6 ) return 1;
+    for(step=0; step<20; step++){
+      uint64_t mask = 0;
+      int k;
+      for(k=0; k<1 + (step % 3); k++){
+        int chunk;
+        int off, clen;
+        r = r * 1103515245u + 12345u;
+        chunk = (int)((r >> 16) % 6);
+        mask |= (uint64_t)1 << chunk;
+        off = chunk * 1024;
+        clen = len - off < 1024 ? len - off : 1024;
+        work[off + ((int)(r >> 8) % clen)] ^= (uint8_t)(step * 37 + k + 1);
+      }
+      prollyHashRehashDirty(work, len, cvs, mask, &h);
+      prollyHashCompute(work, len, &want);
+      if( memcmp(h.data, want.data, 20) ){
+        printf("chained rehash mismatch at step=%d mask=0x%llx\n",
+               step, (unsigned long long)mask);
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 static int run_oneshot_ref_test(void){
@@ -66,23 +219,26 @@ static int run_oneshot_ref_test(void){
       return 1;
     }
   }
-  return 0;
+  return run_cv_rehash_test(buf);
 }
 
-/* Exercise linear chunk packing edge cases: exact chunk multiples, small
-** batches (n=1..20), and every partial tail length 1..1023 in pairs. */
+/* Exercise linear chunk packing edge cases: exact chunk multiples, batches up
+** to 70 (crossing DOLTLITE_MANY_GROUP=64), and every partial tail 1..1023. */
 static int run_many_edge_cases(const uint8_t *buf){
-  const uint8_t *ap[20];
-  int an[20];
-  ProllyHash aMany[20], one;
+  const uint8_t *ap[72];
+  int an[72];
+  ProllyHash aMany[72], one;
   uint32_t r = 0x9e3779b9u;
   int n, k, t;
-  for(n=1; n<=20; n++){
+  for(n=1; n<=70; n++){
+    if( n>20 && n!=31 && n!=32 && n!=33 && n!=63 && n!=64 && n!=65 && n!=70 ){
+      continue;
+    }
     for(t=0; t<3; t++){
       for(k=0; k<n; k++){
         r = r*1103515245u + 12345u;
         if( t==0 ) an[k] = (2 + (int)((r>>16)%7)) * 1024;
-        else if( t==1 ) an[k] = 2048 + 371;
+        else if( t==1 ) an[k] = 2048 + ((k * 73) % 1023) + 1;
         else an[k] = (1 + (k%15)) * 1024 + (k%65);
         ap[k] = buf + ((r>>12) % 4096);
       }

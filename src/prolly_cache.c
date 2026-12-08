@@ -74,6 +74,7 @@ static SQLITE_INLINE i64 cacheEntryBytes(const ProllyCacheEntry *p){
   if( !p->pBorrow && p->pData ) n += (i64)sqlite3_msize(p->pData);
   if( p->pPacked ) n += (i64)sqlite3_msize(p->pPacked);
   if( p->apChild ) n += (i64)sqlite3_msize(p->apChild);
+  if( p->aChunkCV ) n += (i64)sqlite3_msize(p->aChunkCV);
   return n;
 }
 
@@ -90,6 +91,9 @@ static void cacheEntryFreeData(ProllyCacheEntry *p){
   sqlite3_free(p->apChild);
   p->apChild = 0;
   p->childGen = 0;
+  sqlite3_free(p->aChunkCV);
+  p->aChunkCV = 0;
+  p->nChunkCV = 0;
 }
 
 /* Evicting a chunk read ahead before its cursor reached it means the main
@@ -158,6 +162,8 @@ static SQLITE_INLINE void cacheEntryInitHeader(
   pEntry->apChild = 0;
   pEntry->childGen = 0;
   pEntry->pData = pData;
+  pEntry->aChunkCV = 0;
+  pEntry->nChunkCV = 0;
   pEntry->bTransient = bTransient;
   pEntry->bScanOnly = 0;
   pEntry->bAllowPrefix = 0;
@@ -357,6 +363,48 @@ void prollyCacheSetChild(
     pParent->childGen = cache->evictGen;
   }
   pParent->apChild[slot] = pChild;
+}
+
+void prollyCacheSetChunkCVs(
+  ProllyCache *cache,
+  ProllyCacheEntry *pEntry,
+  const u8 *aCVs,
+  int nCVs
+){
+  i64 nNeed, nActual;
+  u8 *pCopy;
+  if( !cache || !pEntry || !aCVs || nCVs<2 || nCVs>PROLLY_HASH_MAX_CVS ){
+    return;
+  }
+  if( pEntry->aChunkCV || pEntry->bTransient || pEntry->node.nValuePrefix
+   || !pEntry->pData ){
+    return;
+  }
+  nNeed = (i64)nCVs * 32;
+  if( cache->nByte + nNeed > cache->nMaxByte ) return;
+  if( pEntry->bPointInternal
+   && cache->nInternal + nNeed
+      > cache->nMaxByte / PROLLY_CACHE_INTERNAL_DIV ){
+    return;
+  }
+  sqlite3BeginBenignMalloc();
+  pCopy = (u8 *)sqlite3_malloc64((u64)nNeed);
+  sqlite3EndBenignMalloc();
+  if( !pCopy ) return;
+  nActual = (i64)sqlite3_msize(pCopy);
+  if( cache->nByte + nActual > cache->nMaxByte
+   || (pEntry->bPointInternal
+       && cache->nInternal + nActual
+          > cache->nMaxByte / PROLLY_CACHE_INTERNAL_DIV) ){
+    sqlite3_free(pCopy);
+    return;
+  }
+  memcpy(pCopy, aCVs, (size_t)nNeed);
+  pEntry->aChunkCV = pCopy;
+  pEntry->nChunkCV = (u8)nCVs;
+  cache->nByte += nActual;
+  if( pEntry->bPointInternal ) cache->nInternal += nActual;
+  if( pEntry->bWideFull ) cache->nWideFull += nActual;
 }
 
 static SQLITE_NOINLINE int cacheDecodePacked(
@@ -779,6 +827,12 @@ static int cacheKeepPrefixes(ProllyCache *cache, ProllyCacheEntry *pEntry){
     memset(pData+nCompact, 0, PROLLY_NODE_BUFFER_SLOP);
   }
   cacheWideForget(cache, pEntry);
+  if( pEntry->aChunkCV ){
+    cache->nByte -= (i64)sqlite3_msize(pEntry->aChunkCV);
+    sqlite3_free(pEntry->aChunkCV);
+    pEntry->aChunkCV = 0;
+    pEntry->nChunkCV = 0;
+  }
   pNode->aKeyOff = (const u32*)(pData + ((const u8*)pNode->aKeyOff-pNode->pData));
   pNode->aValOff = (const u32*)(pData + ((const u8*)pNode->aValOff-pNode->pData));
   pNode->pKeyData = pData + (pNode->pKeyData-pNode->pData);
@@ -900,7 +954,7 @@ static SQLITE_NOINLINE ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
     ProllyCacheEntry *pRow = cacheRowCandidate(cache);
     pEntry = cacheOldestUnpinned(&cache->lruHead, &cache->lruTail);
     if( !pEntry && cache->nScanHold ) pEntry = cacheInternalCandidate(cache);
-    if( pRow && (!pEntry || pRow->iTouch<pEntry->iTouch) ){
+    if( pRow && (!pEntry || (u32)(pRow->iTouch - pEntry->iTouch)>=0x80000000u) ){
       pEntry = pRow;
     }else if( !pEntry ){
       pEntry = cacheOldestUnpinned(&cache->prefixHead, &cache->prefixTail);
@@ -994,7 +1048,7 @@ static SQLITE_NOINLINE void cacheTrim(ProllyCache *cache, i64 nMaxByte){
       }
       if( pass==0 && pEntry->nRef==0 ){
         ProllyCacheEntry *pOld = cacheRowCandidate(cache);
-        if( pOld && pOld->iTouch<pEntry->iTouch ){
+        if( pOld && (u32)(pOld->iTouch - pEntry->iTouch)>=0x80000000u ){
           if( nMaxByte==0 || !cacheKeepPrefixes(cache, pOld) ){
             cacheEvictEntry(cache, pOld);
           }
@@ -1082,6 +1136,53 @@ static SQLITE_NOINLINE void cacheReleasePrefixOld(
   prollyCacheRelease(cache, pOld);
 }
 
+/* Copy a caller-supplied parsed ProllyNode onto pData, rebasing all interior
+** pointers relative to pParsedNode->pData. */
+static SQLITE_INLINE void cacheApplyParsedNode(
+  ProllyNode *pDst,
+  const ProllyNode *pSrc,
+  const u8 *pData,
+  int nData
+){
+  const u8 *pBase = pSrc->pData;
+  *pDst = *pSrc;
+  pDst->pData = pData;
+  pDst->nData = nData;
+  pDst->nDataPhys = nData;
+  pDst->nValuePrefix = 0;
+  pDst->aKeyOff = pSrc->aKeyOff
+    ? (const u32 *)(pData + ((const u8 *)pSrc->aKeyOff - pBase)) : 0;
+  pDst->aValOff = pSrc->aValOff
+    ? (const u32 *)(pData + ((const u8 *)pSrc->aValOff - pBase)) : 0;
+  pDst->pKeyData = pSrc->pKeyData
+    ? (pData + (pSrc->pKeyData - pBase)) : 0;
+  pDst->pValData = pSrc->pValData
+    ? (pData + (pSrc->pValData - pBase)) : 0;
+  pDst->pSubtreeCounts = pSrc->pSubtreeCounts
+    ? (pData + (pSrc->pSubtreeCounts - pBase)) : 0;
+#ifdef SQLITE_DEBUG
+  {
+    ProllyNode dbg;
+    int dbgRc = prollyNodeParseSparse(&dbg, pData, nData, nData);
+    assert( dbgRc==SQLITE_OK );
+    assert( dbg.nData==pDst->nData );
+    assert( dbg.nDataPhys==pDst->nDataPhys );
+    assert( dbg.nValuePrefix==pDst->nValuePrefix );
+    assert( dbg.level==pDst->level );
+    assert( dbg.flags==pDst->flags );
+    assert( dbg.nItems==pDst->nItems );
+    assert( dbg.fixedKeyLen==pDst->fixedKeyLen );
+    assert( dbg.commonPrefixLen==pDst->commonPrefixLen );
+    assert( dbg.minKeyLen==pDst->minKeyLen );
+    assert( dbg.aKeyOff==pDst->aKeyOff );
+    assert( dbg.aValOff==pDst->aValOff );
+    assert( dbg.pKeyData==pDst->pKeyData );
+    assert( dbg.pValData==pDst->pValData );
+    assert( dbg.pSubtreeCounts==pDst->pSubtreeCounts );
+  }
+#endif
+}
+
 /* Owns pData, or holds the loan pBorrow of a chunk the store lends in place,
 ** either way releasing it on failure. */
 static ProllyCacheEntry *cacheInsert(
@@ -1090,6 +1191,7 @@ static ProllyCacheEntry *cacheInsert(
   u8 *pData,
   int nData,
   void *pBorrow,
+  const ProllyNode *pParsedNode,
   int *pRc
 ){
   u32 h32;
@@ -1156,11 +1258,15 @@ static ProllyCacheEntry *cacheInsert(
 
   cacheEntryInitHeader(pEntry, hash, pData, pBorrow, 0);
 
-  rc = prollyNodeParse(&pEntry->node, pData, nData);
-  if( rc!=SQLITE_OK ){
-    if( pRc ) *pRc = rc;
-    cacheEntryFree(pEntry);
-    return 0;
+  if( pParsedNode && pParsedNode->pData ){
+    cacheApplyParsedNode(&pEntry->node, pParsedNode, pData, nData);
+  }else{
+    rc = prollyNodeParse(&pEntry->node, pData, nData);
+    if( rc!=SQLITE_OK ){
+      if( pRc ) *pRc = rc;
+      cacheEntryFree(pEntry);
+      return 0;
+    }
   }
 
   if( pFound ){
@@ -1211,7 +1317,18 @@ ProllyCacheEntry *prollyCachePutOwned(
   int nData,
   int *pRc
 ){
-  return cacheInsert(cache, hash, pData, nData, 0, pRc);
+  return cacheInsert(cache, hash, pData, nData, 0, 0, pRc);
+}
+
+ProllyCacheEntry *prollyCachePutParsedOwned(
+  ProllyCache *cache,
+  const ProllyHash *hash,
+  u8 *pData,
+  int nData,
+  const ProllyNode *pParsedNode,
+  int *pRc
+){
+  return cacheInsert(cache, hash, pData, nData, 0, pParsedNode, pRc);
 }
 
 ProllyCacheEntry *prollyCachePutBorrowed(
@@ -1223,7 +1340,7 @@ ProllyCacheEntry *prollyCachePutBorrowed(
   int *pRc
 ){
   assert( pBorrow!=0 );
-  return cacheInsert(cache, hash, (u8*)pData, nData, pBorrow, pRc);
+  return cacheInsert(cache, hash, (u8*)pData, nData, pBorrow, 0, pRc);
 }
 
 ProllyCacheEntry *prollyCachePutTransientOwned(
