@@ -138,7 +138,7 @@ jobs:
         cd build-coverage
         set -o pipefail
         {
-          make -j2 DOLTLITE_PROLLY_CHECK=1 \
+          make -j2 DOLTLITE_PROLLY_CHECK=1 DOLTLITE_COVERAGE_SOURCE_MAP=1 \
             doltlite doltlite-remotesrv doltlite-lib testfixture vec1.so vec1testscalar.so \
             doltlite-c-tests-build doltlite-regression-test-c-build
           blake_objects=(blake3.o blake3_portable.o blake3_dispatch.o)
@@ -181,6 +181,9 @@ jobs:
           [ "$(basename "$artifact")" = sqlite3.h ] || strip_artifacts+=("$artifact")
         done
         llvm-strip --strip-debug "${strip_artifacts[@]}"
+        python3 test/source_coverage.py line-map build-coverage/sqlite3.c \
+          build-coverage/sqlite3.c.offsets src build-coverage/tsrc \
+          coverage-artifact/build-coverage/sqlite3.c.lines
         # The consumers compare against this copy, so assert the copy: it is
         # what ships, and stripping it is the last thing that touches it.
         bash test/assert_stock_reference.sh \
