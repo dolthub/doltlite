@@ -1069,9 +1069,7 @@ int prollyLeafSpliceMultiReplace(
    || nTotal>(i64)0x7fffffff - PROLLY_NODE_BUFFER_SLOP ){
     return SQLITE_TOOBIG;
   }
-  sqlite3BeginBenignMalloc();
   pBuf = (u8*)sqlite3_malloc((int)nTotal + PROLLY_NODE_BUFFER_SLOP);
-  sqlite3EndBenignMalloc();
   if( !pBuf ) return SQLITE_NOMEM;
 
   valOffBase = 8 + (int)nOff;

@@ -1112,9 +1112,11 @@ static int tryReplaceBatchLeafDirect(
                                                !isLast) ){
       return SQLITE_NOTFOUND;
     }
+    sqlite3BeginBenignMalloc();
     rc = prollyLeafSpliceMultiReplace(pLeaf, pMut->flags, aIdx, apVal, anVal,
                                       nChanged, &pData, &nOutData, &dirty);
-    if( rc==SQLITE_TOOBIG ) return SQLITE_NOTFOUND;
+    sqlite3EndBenignMalloc();
+    if( rc==SQLITE_TOOBIG || rc==SQLITE_NOMEM ) return SQLITE_NOTFOUND;
     if( rc!=SQLITE_OK ) return rc;
 #ifdef SQLITE_DEBUG
     {
