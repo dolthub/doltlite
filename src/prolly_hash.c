@@ -41,6 +41,26 @@ void prollyHashRehashDirty(const void *pData, int nData, u8 *aCVs,
   memcpy(pOut->data, fullHash, PROLLY_HASH_SIZE);
 }
 
+int prollyHashComputePatched(const void *pData, int nData,
+                             const u8 *aOldCVs, int nOldCVs, u64 dirtyMask,
+                             ProllyHash *pOut, u8 *aCVs, int maxCVs){
+  int nChunks = (nData + 1023) >> 10;
+  if( aOldCVs && dirtyMask && nOldCVs==nChunks
+   && nChunks>=2 && nChunks<=maxCVs ){
+    memcpy(aCVs, aOldCVs, (size_t)nChunks * 32);
+    prollyHashRehashDirty(pData, nData, aCVs, dirtyMask, pOut);
+#ifdef SQLITE_DEBUG
+    {
+      ProllyHash dbgHash;
+      prollyHashCompute(pData, nData, &dbgHash);
+      assert( prollyHashCompare(pOut, &dbgHash)==0 );
+    }
+#endif
+    return nChunks;
+  }
+  return prollyHashComputeWithCVs(pData, nData, pOut, aCVs, maxCVs);
+}
+
 /* Hash pData[0..nData) plus nZeroTail zeros without materializing them. */
 void prollyHashComputeZeroTail(const void *pData, int nData, sqlite3_int64 nZeroTail,
                                ProllyHash *pOut){

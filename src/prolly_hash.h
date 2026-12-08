@@ -24,6 +24,9 @@ int prollyHashComputeWithCVs(const void *pData, int nData, ProllyHash *pOut,
                              u8 *aCVs, int maxCVs);
 void prollyHashRehashDirty(const void *pData, int nData, u8 *aCVs,
                            u64 dirtyMask, ProllyHash *pOut);
+int prollyHashComputePatched(const void *pData, int nData,
+                             const u8 *aOldCVs, int nOldCVs, u64 dirtyMask,
+                             ProllyHash *pOut, u8 *aCVs, int maxCVs);
 
 int prollyHashCompare(const ProllyHash *a, const ProllyHash *b);
 
@@ -35,6 +38,17 @@ static SQLITE_INLINE int prollyHashIsEmpty(const ProllyHash *h){
   memcpy(&w1, h->data + 8, 8);
   memcpy(&w2, h->data + 16, 4);
   return (w0 | w1 | (u64)w2)==0;
+}
+
+static SQLITE_INLINE u64 prollyHashDirtyRange(int off, int len){
+  int c0, c1;
+  if( len<=0 ) return 0;
+  c0 = off >> 10;
+  c1 = (off + len - 1) >> 10;
+  if( c0>=PROLLY_HASH_MAX_CVS ) return 0;
+  if( c1>=PROLLY_HASH_MAX_CVS ) c1 = PROLLY_HASH_MAX_CVS - 1;
+  return (c1 - c0 >= 63) ? ~(u64)0
+       : ((((u64)1 << (c1 - c0 + 1)) - 1) << c0);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
