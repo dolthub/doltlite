@@ -412,6 +412,8 @@ static int mergeSequenceThreeWay(
   const ProllyHash *pOurs,
   const ProllyHash *pTheirs,
   u8 flags,
+  const SchemaMergeAction *aAct,
+  int nAct,
   ProllyHash *pRoot
 );
 
@@ -443,7 +445,9 @@ static int mergePass1OursAdded(
       ProllyHash noAnc;
       memset(&noAnc, 0, sizeof(noAnc));
       rc = mergeSequenceThreeWay(c->db, &noAnc, &c->aOurs[iOurs].root,
-                                 &theirsEntry->root, seq.flags, &seq.root);
+          &theirsEntry->root, seq.flags,
+          c->ppSchemaActions ? *c->ppSchemaActions : 0,
+          c->pnSchemaActions ? *c->pnSchemaActions : 0, &seq.root);
       if( rc!=SQLITE_OK ) return rc;
       c->aMerged[(*c->pnMerged)++] = seq;
       return SQLITE_OK;
@@ -883,12 +887,32 @@ static int mergeSeqLoad(
   return SQLITE_OK;
 }
 
+/* One side may still call a table by the name the other side renamed it
+** from; the rename is replayed after the merge. */
+static int mergeSeqSameTable(
+  const SchemaMergeAction *aAct, int nAct, const char *zA, const char *zB
+){
+  int i;
+  if( sqlite3_stricmp(zA, zB)==0 ) return 1;
+  for(i=0; i<nAct; i++){
+    const char *zOld = aAct[i].zTableName;
+    const char *zNew = aAct[i].zRenameTable;
+    if( !zOld || !zNew ) continue;
+    if( (sqlite3_stricmp(zA, zOld)==0 && sqlite3_stricmp(zB, zNew)==0)
+     || (sqlite3_stricmp(zA, zNew)==0 && sqlite3_stricmp(zB, zOld)==0) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static const MergeSeqRow *mergeSeqFind(
-  const MergeSeqRow *a, int n, const char *zName
+  const MergeSeqRow *a, int n, const char *zName,
+  const SchemaMergeAction *aAct, int nAct
 ){
   int i;
   for(i=0; i<n; i++){
-    if( sqlite3_stricmp(a[i].zName, zName)==0 ) return &a[i];
+    if( mergeSeqSameTable(aAct, nAct, a[i].zName, zName) ) return &a[i];
   }
   return 0;
 }
@@ -909,6 +933,8 @@ static int mergeSequenceThreeWay(
   const ProllyHash *pOurs,
   const ProllyHash *pTheirs,
   u8 flags,
+  const SchemaMergeAction *aAct,
+  int nAct,
   ProllyHash *pRoot
 ){
   MergeSeqRow *aAnc = 0, *aOurs = 0, *aTheirs = 0;
@@ -927,8 +953,10 @@ static int mergeSequenceThreeWay(
     if( !aKeep ) rc = SQLITE_NOMEM;
   }
   for(i=0; rc==SQLITE_OK && i<nOurs; i++){
-    const MergeSeqRow *pT = mergeSeqFind(aTheirs, nTheirs, aOurs[i].zName);
-    const MergeSeqRow *pA = mergeSeqFind(aAnc, nAnc, aOurs[i].zName);
+    const MergeSeqRow *pT = mergeSeqFind(aTheirs, nTheirs, aOurs[i].zName,
+                                         aAct, nAct);
+    const MergeSeqRow *pA = mergeSeqFind(aAnc, nAnc, aOurs[i].zName,
+                                         aAct, nAct);
     if( pT ){
       aKeep[nKeep++] = pT->seq>aOurs[i].seq ? pT : &aOurs[i];
     }else if( !pA || pA->seq!=aOurs[i].seq ){
@@ -937,8 +965,8 @@ static int mergeSequenceThreeWay(
   }
   for(i=0; rc==SQLITE_OK && i<nTheirs; i++){
     const MergeSeqRow *pA;
-    if( mergeSeqFind(aOurs, nOurs, aTheirs[i].zName) ) continue;
-    pA = mergeSeqFind(aAnc, nAnc, aTheirs[i].zName);
+    if( mergeSeqFind(aOurs, nOurs, aTheirs[i].zName, aAct, nAct) ) continue;
+    pA = mergeSeqFind(aAnc, nAnc, aTheirs[i].zName, aAct, nAct);
     if( !pA || pA->seq!=aTheirs[i].seq ) aKeep[nKeep++] = &aTheirs[i];
   }
   if( rc==SQLITE_OK && nKeep>0 ){
@@ -1267,7 +1295,9 @@ static int mergePass1BothSides(
    && st.oursChanged && st.theirsChanged ){
     struct TableEntry seq = c->aOurs[iOurs];
     rc = mergeSequenceThreeWay(c->db, &ancEntry->root, &c->aOurs[iOurs].root,
-                               &theirsEntry->root, seq.flags, &seq.root);
+        &theirsEntry->root, seq.flags,
+        c->ppSchemaActions ? *c->ppSchemaActions : 0,
+        c->pnSchemaActions ? *c->pnSchemaActions : 0, &seq.root);
     if( rc!=SQLITE_OK ) goto done;
     c->aMerged[(*c->pnMerged)++] = seq;
     st.skipRowMerge = 1;

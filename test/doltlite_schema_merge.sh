@@ -2481,6 +2481,36 @@ EOF
   rm -f "$DB"
 done
 
+# The renamed table's AUTOINCREMENT counter is one row, the higher of the two
+# sides', whichever side renamed.
+for dir in ours theirs; do
+  DB="$DLTEST_TMPDIR/test_merge_ren_tbl_seq_${dir}.db"; rm -f "$DB"
+  ROWS="INSERT INTO t(a) VALUES('two'),('three'),('four'); DELETE FROM t WHERE k>=3;"
+  if [ "$dir" = ours ]; then MAIN="ALTER TABLE t RENAME TO t9;"; FEAT="$ROWS"
+  else MAIN="$ROWS"; FEAT="ALTER TABLE t RENAME TO t9;"; fi
+  cat <<EOF | $DOLTLITE "$DB" > /dev/null 2>&1
+CREATE TABLE t(k INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT);
+INSERT INTO t(a) VALUES('one');
+SELECT dolt_commit('-Am','base');
+SELECT dolt_branch('feat');
+SELECT dolt_checkout('feat');
+$FEAT
+SELECT dolt_commit('-Am','feat side');
+SELECT dolt_checkout('main');
+$MAIN
+SELECT dolt_commit('-Am','main side');
+EOF
+  run_test_match "merge_table_rename_sequence_${dir}_merges" \
+    "SELECT dolt_merge('feat');" "^[0-9a-f]{40}$" "$DB"
+  run_test "merge_table_rename_sequence_${dir}_one_row" \
+    "SELECT group_concat(name||'='||seq) FROM sqlite_sequence;" "t9=4" "$DB"
+  run_test "merge_table_rename_sequence_${dir}_next_id" \
+    "INSERT INTO t9(a) VALUES('after'); SELECT max(k) FROM t9;
+     SELECT group_concat(name||'='||seq) FROM sqlite_sequence;" "5
+t9=5" "$DB"
+  rm -f "$DB"
+done
+
 DB="$DLTEST_TMPDIR/test_merge_ren_tbl_bothedit.db"; rm -f "$DB"
 cat <<'EOF' | $DOLTLITE "$DB" > /dev/null 2>&1
 CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, n INTEGER);
