@@ -4443,7 +4443,9 @@ static int unixFileControl(sqlite3_file *id, int op, void *pArg){
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__) || defined(SQLITE_WASI)
       return SQLITE_NOTFOUND;
 #else
-      if( pArg!=(void*)id ) return SQLITE_NOTFOUND;
+      DoltliteLargeWriteProbe *pProbe = (DoltliteLargeWriteProbe*)pArg;
+      if( pProbe==0 || pProbe->pFile!=id ) return SQLITE_NOTFOUND;
+      pProbe->bAllowed = 1;
       return SQLITE_OK;
 #endif
     }

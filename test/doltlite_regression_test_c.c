@@ -26077,11 +26077,12 @@ static void run_storage_io_lock_fstat(void){
   char zPath[512];
   sqlite3 *db1 = 0, *db2 = 0, *db3 = 0;
   int i, rc;
+  sqlite3_int64 baseRows = 1;
 
   make_dbpath(zPath, sizeof(zPath), "storage_io_lock_fstat");
   removeDbFiles(zPath);
 
-  /* 1) Multi-connection GC file replacement detected via fstat(fd) st_nlink==0. */
+  /* 1) Multi-connection GC file replacement detected via fstatat. */
   check("siolf_open1", open_db(zPath, &db1)==SQLITE_OK);
   check("siolf_open2", open_db(zPath, &db2)==SQLITE_OK);
   check("siolf_seed", execSql(db1,
@@ -26091,6 +26092,8 @@ static void run_storage_io_lock_fstat(void){
   check("siolf_warm1", queryInt64(db1, "SELECT count(*) FROM t")==1);
   check("siolf_warm2", queryInt64(db1, "SELECT max(id) FROM t")==1);
 
+#ifndef _WIN32
+  /* Windows forbids rename-replacing a DB file while db1 holds an open handle. */
   check("siolf_gc1_write", execSql(db2,
     "INSERT INTO t VALUES(2,'two');"
     "SELECT dolt_commit('-am','c2');"
@@ -26109,10 +26112,12 @@ static void run_storage_io_lock_fstat(void){
   check("siolf_conn1_write_after_gc",
     execSql(db1, "INSERT INTO t VALUES(4,'four');")==SQLITE_OK);
   check("siolf_conn2_sees_conn1", queryInt64(db2, "SELECT count(*) FROM t")==4);
+  baseRows = 4;
+#endif
 
   /* 1b) Move-away (st_nlink stays 1!) + damaged replacement MUST be detected
   **     immediately on a read-only SELECT (fstatat catches the new inode). */
-#if SQLITE_OS_UNIX
+#if SQLITE_OS_UNIX && !defined(_WIN32)
   {
     char zMoved[512];
     FILE *fDmg;
@@ -26154,7 +26159,7 @@ static void run_storage_io_lock_fstat(void){
   check("siolf_w1_commit", execSql(db1, "COMMIT;")==SQLITE_OK);
   check("siolf_w2_succeeds_after_unlock",
     execSql(db2, "INSERT INTO t VALUES(6,'after_release');")==SQLITE_OK);
-  check("siolf_r3_sees_w2", queryInt64(db3, "SELECT count(*) FROM t")==6);
+  check("siolf_r3_sees_w2", queryInt64(db3, "SELECT count(*) FROM t")==baseRows+2);
   sqlite3_close(db3); db3 = 0;
 
 #if SQLITE_OS_UNIX

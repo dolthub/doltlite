@@ -41,15 +41,20 @@ struct CsReadLock {
 #define CS_DENSE_WRITE_MAX (64*1024*1024)
 
 /* Custom/WASM OPFS VFSes cap xWrite at 64 KiB (max SQLite page size / sabIO).
-** Only use >64 KiB writes when the underlying native Unix handle opts in. */
+** Only use >64 KiB writes when the underlying native Unix handle opts in.
+** Use FileControlHint so SQLITE_TEST DO_OS_MALLOC_TEST does not inject a
+** swallowed OOM into this non-allocating capability query. */
 static SQLITE_INLINE int csMaxWriteSlice(sqlite3_file *pFile){
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__) || defined(SQLITE_WASI)
   (void)pFile;
   return 65536;
 #else
-  if( pFile && sqlite3OsFileControl(pFile, SQLITE_FCNTL_DOLTLITE_LARGE_WRITE,
-                                    pFile)==SQLITE_OK ){
-    return CS_DENSE_WRITE_MAX;
+  if( pFile ){
+    DoltliteLargeWriteProbe probe;
+    probe.pFile = pFile;
+    probe.bAllowed = 0;
+    sqlite3OsFileControlHint(pFile, SQLITE_FCNTL_DOLTLITE_LARGE_WRITE, &probe);
+    if( probe.bAllowed ) return CS_DENSE_WRITE_MAX;
   }
   return 65536;
 #endif
