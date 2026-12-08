@@ -489,6 +489,10 @@ int doltliteLoadCommit(sqlite3 *db, const ProllyHash *pHash,
   if( rc!=SQLITE_OK ) return rc;
   rc = doltliteCommitDeserialize(data, nData, pCommit);
   sqlite3_free(data);
+  if( rc==SQLITE_OK && pCommit->bClosure ){
+    rc = chunkStoreSourceHydrateKeyTree(cs, &pCommit->closure);
+    if( rc!=SQLITE_OK ) doltliteCommitClear(pCommit);
+  }
   return rc;
 }
 

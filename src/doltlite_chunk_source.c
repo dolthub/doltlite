@@ -8,6 +8,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_btree_int.h"
+#include "prolly_hashset.h"
+#include "prolly_node.h"
 #if DOLTLITE_ENABLE_REMOTES
 #include "doltlite_remote.h"
 #endif
@@ -81,6 +83,9 @@ struct DoltliteChunkSourceState {
   ChunkStore writer;
   u8 writerOpen;
   u8 memoryOnly;
+  /* Key-tree nodes whose children were asked for on this connection. */
+  ProllyHashSet settled;
+  u8 bSettled;
 #if DOLTLITE_ENABLE_REMOTES
   DoltliteRemote *pOriginRemote;
   char *zOriginUrl;
@@ -778,8 +783,67 @@ void chunkStoreSourceClose(ChunkStore *cs){
 #endif
   if( p->writerOpen ) chunkStoreClose(&p->writer);
   while( p->pLruTail ) csSourceCacheRemove(p, p->pLruTail);
+  if( p->bSettled ) prollyHashSetFree(&p->settled);
   csSourceClearError(p);
   sqlite3_free(p);
+}
+
+static int csSourceHydrateNode(
+  ChunkStore *cs, DoltliteChunkSourceState *p, const ProllyHash *pHash,
+  int depth
+){
+  ProllyNode node;
+  u8 *pData = 0;
+  int nData = 0;
+  int rc, i;
+
+  if( prollyHashSetContains(&p->settled, pHash) ) return SQLITE_OK;
+  if( depth>=PROLLY_CURSOR_MAX_DEPTH ) return SQLITE_CORRUPT;
+  rc = chunkStoreGet(cs, pHash, &pData, &nData);
+  if( rc==SQLITE_OK ) rc = prollyNodeParse(&node, pData, nData);
+  if( rc==SQLITE_OK && node.level==1 ){
+    ProllyHash *aChild = sqlite3_malloc64(
+        (sqlite3_uint64)node.nItems * sizeof(ProllyHash));
+    if( !aChild ){
+      rc = SQLITE_NOMEM;
+    }else{
+      for(i=0; i<(int)node.nItems; i++){
+        prollyNodeChildHash(&node, i, &aChild[i]);
+      }
+      rc = chunkStoreSourcePrefetchMany(cs, aChild, (int)node.nItems);
+      sqlite3_free(aChild);
+    }
+  }else if( rc==SQLITE_OK && node.level>1 ){
+    for(i=0; i<(int)node.nItems && rc==SQLITE_OK; i++){
+      ProllyHash child;
+      prollyNodeChildHash(&node, i, &child);
+      rc = csSourceHydrateNode(cs, p, &child, depth+1);
+    }
+  }
+  sqlite3_free(pData);
+  if( rc==SQLITE_OK ) rc = prollyHashSetAdd(&p->settled, pHash);
+  return rc;
+}
+
+/* A lazy clone fetches what it reads, and nothing reads all of a commit's
+** closure, so a commit that is read brings its closure with it. Only a
+** failure to allocate is an error: a chunk that could not be fetched is
+** fetched when it is needed, or reported when the origin is removed. */
+int chunkStoreSourceHydrateKeyTree(ChunkStore *cs, const ProllyHash *pRoot){
+  DoltliteChunkSourceState *p = cs->pChunkSource;
+  int rc;
+  if( !p || !csSourceActive(p) || prollyHashIsEmpty(pRoot) ) return SQLITE_OK;
+  if( !p->bSettled ){
+    rc = prollyHashSetInit(&p->settled, 256);
+    if( rc!=SQLITE_OK ) return rc;
+    p->bSettled = 1;
+  }
+  rc = csSourceHydrateNode(cs, p, pRoot, 0);
+  if( rc!=SQLITE_OK && rc!=SQLITE_NOMEM ){
+    csSourceClearError(p);
+    rc = SQLITE_OK;
+  }
+  return rc;
 }
 
 void chunkStoreSourceCloseWriter(ChunkStore *cs){
@@ -1102,6 +1166,12 @@ int chunkStoreSourceGet(ChunkStore *cs, const ProllyHash *pHash,
     return csSourceSetDisabledError(cs, pHash);
   }
   return csSourceSetModeError(cs, pHash);
+}
+
+int chunkStoreSourceHydrateKeyTree(ChunkStore *cs, const ProllyHash *pRoot){
+  UNUSED_PARAMETER(cs);
+  UNUSED_PARAMETER(pRoot);
+  return SQLITE_OK;
 }
 
 int chunkStoreSourcePrefetchMany(ChunkStore *cs, const ProllyHash *aHash,
