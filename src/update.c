@@ -359,6 +359,11 @@ void sqlite3Update(
   int regOld = 0;        /* Content of OLD.* table in triggers */
   int regRowSet = 0;     /* Rowset of rows to be updated */
   int regKey = 0;        /* composite PRIMARY KEY value */
+#ifdef DOLTLITE_PROLLY
+  int iProbeCur = -1;    /* Separate read cursor for non-clobbering NoConflict */
+  int addrCnstStart = 0; /* First opcode of sqlite3GenerateConstraintChecks() */
+  int bSkipReseek = 0;   /* True if iDataCur stayed on the old row */
+#endif
 
   memset(&sContext, 0, sizeof(sContext));
   db = pParse->db;
@@ -839,6 +844,23 @@ void sqlite3Update(
       }
       sqlite3OpenTableAndIndices(pParse, pTab, OP_OpenWrite, 0, iBaseCur,
                                  aToOpen, &iNotUsed1, &iNotUsed2);
+#ifdef DOLTLITE_PROLLY
+      if( pPk!=0 && chngKey && !bReplace ){
+        int bMayRep = 0;
+        if( onError==OE_Default ){
+          Index *pI;
+          for(pI=pTab->pIndex; pI; pI=pI->pNext){
+            if( pI->onError==OE_Replace ){ bMayRep = 1; break; }
+          }
+        }
+        if( !bMayRep ){
+          iProbeCur = pParse->nTab++;
+          sqlite3VdbeAddOp3(v, OP_OpenRead, iProbeCur, pPk->tnum, iDb);
+          sqlite3VdbeSetP4KeyInfo(pParse, pPk);
+          VdbeComment((v, "%s (no-conflict probe)", pPk->zName));
+        }
+      }
+#endif
       if( addrOnce ){
         sqlite3VdbeJumpHereOrPopInst(v, addrOnce);
       }
@@ -1068,14 +1090,64 @@ void sqlite3Update(
   if( !isView ){
     /* Do constraint checks. */
     assert( regOldRowid>0 );
+#ifdef DOLTLITE_PROLLY
+    if( iProbeCur>=0 ){
+      int addrPrime = sqlite3VdbeAddOp0(v, OP_Once);
+      int addrRew = sqlite3VdbeAddOp2(v, OP_Rewind, iProbeCur, 0);
+      sqlite3VdbeJumpHere(v, addrRew);
+      sqlite3VdbeJumpHere(v, addrPrime);
+    }
+    addrCnstStart = sqlite3VdbeCurrentAddr(v);
+#endif
     sqlite3GenerateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur,
         regNewRowid, regOldRowid, chngKey, onError, labelContinue, &bReplace,
         aXRef, 0);
+#ifdef DOLTLITE_PROLLY
+    bSkipReseek = 0;
+    if( iProbeCur>=0 && !bReplace && pPk && chngKey && !db->mallocFailed ){
+      int addrEnd = sqlite3VdbeCurrentAddr(v);
+      int addr;
+      int bSafe = 1;
+      for(addr=addrCnstStart; addr<addrEnd; addr++){
+        VdbeOp *pOp = sqlite3VdbeGetOp(v, addr);
+        if( pOp->p1==iDataCur && pOp->opcode!=OP_NoConflict
+         && (pOp->opcode==OP_NotExists || pOp->opcode==OP_NotFound
+          || pOp->opcode==OP_Found || pOp->opcode==OP_SeekGE
+          || pOp->opcode==OP_SeekGT || pOp->opcode==OP_SeekLE
+          || pOp->opcode==OP_SeekLT || pOp->opcode==OP_SeekRowid
+          || pOp->opcode==OP_Delete || pOp->opcode==OP_IdxDelete
+          || pOp->opcode==OP_Insert || pOp->opcode==OP_IdxInsert
+          || pOp->opcode==OP_Column || pOp->opcode==OP_IdxRowid
+          || pOp->opcode==OP_RowData || pOp->opcode==OP_Rowid
+          || pOp->opcode==OP_Rewind || pOp->opcode==OP_Last
+          || pOp->opcode==OP_Next || pOp->opcode==OP_Prev
+          || pOp->opcode==OP_Close || pOp->opcode==OP_CursorLock
+          || pOp->opcode==OP_CursorUnlock || pOp->opcode==OP_FinishSeek) ){
+          bSafe = 0;
+          break;
+        }
+      }
+      if( bSafe ){
+        for(addr=addrCnstStart; addr<addrEnd; addr++){
+          VdbeOp *pOp = sqlite3VdbeGetOp(v, addr);
+          if( pOp->opcode==OP_NoConflict && pOp->p1==iDataCur ){
+            pOp->p1 = iProbeCur;
+            pOp->p5 = 1;
+          }
+        }
+        bSkipReseek = 1;
+      }
+    }
+#endif
 
     /* If REPLACE conflict handling may have been used, or if the PK of the
     ** row is changing, then the GenerateConstraintChecks() above may have
     ** moved cursor iDataCur. Reseek it. */
+#ifdef DOLTLITE_PROLLY
+    if( (bReplace || chngKey) && !bSkipReseek ){
+#else
     if( bReplace || chngKey ){
+#endif
       if( pPk ){
         sqlite3VdbeAddOp4Int(v, OP_NotFound,iDataCur,labelContinue,regKey,nKey);
       }else{

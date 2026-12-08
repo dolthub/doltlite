@@ -26418,6 +26418,145 @@ static void run_lazy_shared_rowid_seq_and_pending_bitmask(void){
   removeDbFiles(zPath);
 }
 
+static void run_update_pk_noconflict_skip_and_stack_unpacked(void){
+  sqlite3 *db = 0;
+  char zPath[256];
+
+  printf("=== Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "test_update_pk_noconflict_skip");
+  removeDbFiles(zPath);
+
+  check("upk_open", open_db(zPath, &db)==SQLITE_OK);
+
+  /* 1) Disjoint-range PK update on TEXT PK, BLOB PK, composite PK & WITHOUT ROWID */
+  check("upk_schema", execSql(db,
+    "CREATE TABLE t_txt(id TEXT PRIMARY KEY, seq INT, grp INT, v INT);"
+    "CREATE INDEX t_txt_g ON t_txt(grp);"
+    "CREATE INDEX t_txt_gv ON t_txt(grp, v);"
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<50) "
+    "INSERT INTO t_txt SELECT printf('%016x', x), x, x%5, x*10 FROM c;"
+    "CREATE TABLE t_comp(k1 TEXT, k2 INT, v INT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;"
+    "CREATE INDEX t_comp_v ON t_comp(v);"
+    "INSERT INTO t_comp VALUES('a',1,10),('b',2,20),('c',3,30);"
+    "CREATE TABLE t_blob(id BLOB PRIMARY KEY, v INT);"
+    "CREATE INDEX t_blob_v ON t_blob(v);"
+    "INSERT INTO t_blob VALUES(X'00000001',1),(X'00000002',2),(X'00000003',3);")==SQLITE_OK);
+
+  check("upk_disjoint_txt", execSql(db,
+    "UPDATE t_txt SET id = printf('%016x', seq+1000) WHERE grp < 3;")==SQLITE_OK);
+  check("upk_disjoint_txt_cnt",
+        queryInt64(db, "SELECT count(*) FROM t_txt WHERE id >= '00000000000003e9'")==30);
+  check("upk_disjoint_comp", execSql(db,
+    "UPDATE t_comp SET k1 = k1 || '_new', k2 = k2 + 10;")==SQLITE_OK);
+  check("upk_disjoint_comp_sum",
+        queryInt64(db, "SELECT sum(k2) FROM t_comp")==36);
+  check("upk_disjoint_blob", execSql(db,
+    "UPDATE t_blob SET id = unhex('00000000' || hex(id));")==SQLITE_OK);
+  check("upk_disjoint_blob_cnt",
+        queryInt64(db, "SELECT count(*) FROM t_blob WHERE length(id)=8")==3);
+
+  /* 2) All conflict modes: ABORT, FAIL, IGNORE, REPLACE, ROLLBACK */
+  check("upk_conf_tbl", execSql(db,
+    "CREATE TABLE t_conf(id TEXT PRIMARY KEY, u INT UNIQUE, v INT);"
+    "INSERT INTO t_conf VALUES('k1',10,1),('k2',20,2),('k3',30,3);")==SQLITE_OK);
+
+  /* Self-referential PK collision with ABORT (rolls back statement) */
+  check("upk_abort_err",
+        execSql(db, "UPDATE OR ABORT t_conf SET id = 'k' || (v+1);")!=SQLITE_OK);
+  check("upk_abort_unchanged",
+        strcmp(queryScalarText(db, "SELECT group_concat(id,',') FROM (SELECT id FROM t_conf ORDER BY id)"),
+               "k1,k2,k3")==0);
+
+  /* Self-referential PK collision with IGNORE (only k3->k4 succeeds) */
+  check("upk_ignore_ok",
+        execSql(db, "UPDATE OR IGNORE t_conf SET id = 'k' || (v+1);")==SQLITE_OK);
+  check("upk_ignore_res",
+        strcmp(queryScalarText(db, "SELECT group_concat(id,',') FROM (SELECT id FROM t_conf ORDER BY id)"),
+               "k1,k2,k4")==0);
+
+  /* Self-referential PK collision with REPLACE (falls back cleanly to reseek) */
+  check("upk_replace_ok",
+        execSql(db, "UPDATE OR REPLACE t_conf SET id = 'k2' WHERE id = 'k1';")==SQLITE_OK);
+  check("upk_replace_cnt",
+        queryInt64(db, "SELECT count(*) FROM t_conf")==2);
+  check("upk_replace_v",
+        queryInt64(db, "SELECT v FROM t_conf WHERE id='k2'")==1);
+
+  /* ROLLBACK conflict inside explicit transaction rolls back whole txn */
+  check("upk_rollback_txn", execSql(db,
+    "BEGIN; INSERT INTO t_conf VALUES('k9',90,9);")==SQLITE_OK);
+  check("upk_rollback_err",
+        execSql(db, "UPDATE OR ROLLBACK t_conf SET id = 'k4' WHERE id = 'k2';")!=SQLITE_OK);
+  check("upk_rollback_undone",
+        queryInt64(db, "SELECT count(*) FROM t_conf WHERE id='k9'")==0);
+
+  /* FAIL conflict keeps rows updated before the failure */
+  check("upk_fail_setup", execSql(db,
+    "CREATE TABLE t_fail(id TEXT PRIMARY KEY, n INT);"
+    "INSERT INTO t_fail VALUES('a',1),('c',2),('d',3);")==SQLITE_OK);
+  check("upk_fail_err",
+        execSql(db, "UPDATE OR FAIL t_fail SET id = CASE id WHEN 'a' THEN 'b' WHEN 'c' THEN 'd' ELSE 'e' END;")!=SQLITE_OK);
+  check("upk_fail_partial",
+        queryInt64(db, "SELECT count(*) FROM t_fail WHERE id='b'")==1);
+
+  /* 3) Self-update (same PK) and NOCASE case-changing PK update */
+  check("upk_nocase_setup", execSql(db,
+    "CREATE TABLE t_nc(id TEXT PRIMARY KEY COLLATE NOCASE, v INT);"
+    "CREATE INDEX t_nc_v ON t_nc(v);"
+    "INSERT INTO t_nc VALUES('abc',1),('def',2);")==SQLITE_OK);
+  check("upk_nocase_upd", execSql(db,
+    "UPDATE t_nc SET id = upper(id), v = v + 100;")==SQLITE_OK);
+  check("upk_nocase_res",
+        strcmp(queryScalarText(db, "SELECT group_concat(id||':'||v,',') FROM (SELECT id,v FROM t_nc ORDER BY v)"),
+               "ABC:101,DEF:102")==0);
+
+  /* 4) BEFORE/AFTER UPDATE triggers (including trigger deleting/modifying row) */
+  check("upk_trig_setup", execSql(db,
+    "CREATE TABLE t_tr(id TEXT PRIMARY KEY, v INT);"
+    "CREATE TABLE t_log(op TEXT, oid TEXT, nid TEXT, nv INT);"
+    "INSERT INTO t_tr VALUES('r1',1),('r2',2),('r3',3);"
+    "CREATE TRIGGER tr_bu BEFORE UPDATE ON t_tr BEGIN "
+    "  DELETE FROM t_tr WHERE id='r2' AND OLD.id='r2'; "
+    "  UPDATE t_tr SET v=99 WHERE id='r3' AND OLD.id='r3'; "
+    "END;"
+    "CREATE TRIGGER tr_au AFTER UPDATE ON t_tr BEGIN "
+    "  INSERT INTO t_log VALUES('au', OLD.id, NEW.id, NEW.v); "
+    "END;")==SQLITE_OK);
+  check("upk_trig_upd", execSql(db,
+    "UPDATE t_tr SET id = id || '_x';")==SQLITE_OK);
+  check("upk_trig_rows",
+        strcmp(queryScalarText(db, "SELECT group_concat(id||':'||v,',') FROM (SELECT id,v FROM t_tr ORDER BY id)"),
+               "r1_x:1,r3_x:99")==0);
+  check("upk_trig_log",
+        queryInt64(db, "SELECT count(*) FROM t_log")==3);
+
+  /* 5) RETURNING, UPSERT, UPDATE..FROM, ONEPASS_SINGLE, and >16-col composite PK */
+  check("upk_ret_ok",
+        strcmp(queryScalarText(db,
+          "UPDATE t_tr SET id='r1_y' WHERE id='r1_x' RETURNING id"), "r1_y")==0);
+  check("upk_upsert_ok", execSql(db,
+    "INSERT INTO t_tr VALUES('r1_y',50) ON CONFLICT(id) DO UPDATE SET id='r1_z', v=excluded.v;")==SQLITE_OK);
+  check("upk_upsert_val",
+        queryInt64(db, "SELECT v FROM t_tr WHERE id='r1_z'")==50);
+  check("upk_wide_pk_setup", execSql(db,
+    "CREATE TABLE t_wide("
+    "c1 TEXT,c2 INT,c3 INT,c4 INT,c5 INT,c6 INT,c7 INT,c8 INT,c9 INT,"
+    "c10 INT,c11 INT,c12 INT,c13 INT,c14 INT,c15 INT,c16 INT,c17 INT,v INT,"
+    "PRIMARY KEY(c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17)) WITHOUT ROWID;"
+    "INSERT INTO t_wide VALUES('k',1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,42);")==SQLITE_OK);
+  check("upk_wide_pk_upd", execSql(db,
+    "UPDATE t_wide SET c1='k2', v=99 WHERE c1='k';")==SQLITE_OK);
+  check("upk_wide_pk_val",
+        queryInt64(db, "SELECT v FROM t_wide WHERE c1='k2'")==99);
+
+  /* 6) Integrity check across all tables and indexes */
+  check("upk_integrity_ok",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -26749,7 +26888,8 @@ static const RegressionCase aCases[] = {
   { "clone_push_fetch_txn_sealing", "Clone Push Fetch Txn Sealing Test", run_clone_push_fetch_txn_sealing },
   { "remote_sql_guards_readonly_detached_write_stmt", "Remote SQL Guards Readonly Detached Write-Stmt Test", run_remote_sql_guards_readonly_detached_write_stmt },
   { "storage_io_lock_fstat", "Storage IO Large Write, Fast Lock, and Fstat Snapshot Test", run_storage_io_lock_fstat },
-  { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask }
+  { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask },
+  { "update_pk_noconflict_skip_and_stack_unpacked", "Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test", run_update_pk_noconflict_skip_and_stack_unpacked }
 };
 
 static int run_case_by_name(const char *zName){
