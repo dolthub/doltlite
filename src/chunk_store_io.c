@@ -60,7 +60,13 @@ static SQLITE_INLINE int csProbeEntriesFast(
     return 1;
   }
   if( pHT->aBucket && pHT->nBuilt==nEntry ){
-    u32 b = CS_READ_U32(pHash->data) & (u32)(pHT->nSize - 1);
+    u32 b;
+    if( pHT->aBloom
+     && !csStagingBloomMayContain(pHT->aBloom, pHT->nBloomMask, pHash) ){
+      *pFound = 0;
+      return 1;
+    }
+    b = CS_READ_U32(pHash->data) & (u32)(pHT->nSize - 1);
     for(i=pHT->aBucket[b]; i>=0; i=pHT->aNext[i]){
       if( csHashEqFast(&aEntry[i].hash, pHash) ){
         *pFound = 1;
@@ -73,6 +79,17 @@ static SQLITE_INLINE int csProbeEntriesFast(
   return 0;
 }
 
+static SQLITE_INLINE int csIndexBloomRejectFast(
+  const ChunkIndex *idx,
+  const ProllyHash *pHash
+){
+  if( idx->lazy.active || !idx->aBloom
+   || idx->pBloomFor!=idx->aIndex || idx->nBloomFor!=idx->nIndex ){
+    return 0;
+  }
+  return !csStagingBloomMayContain(idx->aBloom, idx->nBloomMask, pHash);
+}
+
 int chunkStoreHas(ChunkStore *cs, const ProllyHash *hash, int *pHas){
   int idx = -1;
   int rc;
@@ -80,7 +97,8 @@ int chunkStoreHas(ChunkStore *cs, const ProllyHash *hash, int *pHas){
   ChunkIndexEntry entry;
   *pHas = 0;
   if( cs->notADatabase ) return SQLITE_NOTADB;
-  if( cs->index.nIndex>0 || cs->index.lazy.active ){
+  if( (cs->index.nIndex>0 || cs->index.lazy.active)
+   && !csIndexBloomRejectFast(&cs->index, hash) ){
     rc = csIndexLookup(cs, hash, &entry, pHas);
     if( rc!=SQLITE_OK ) return rc;
     if( *pHas ) return SQLITE_OK;
@@ -201,8 +219,11 @@ int chunkStoreGet(
   rc = csCheckReadable(cs);
   if( rc!=SQLITE_OK ) return rc;
 
-  rc = csSearchPending(cs, hash, &idx);
-  if( rc!=SQLITE_OK ) return rc;
+  idx = -1;
+  if( cs->staging.nPending > 0 ){
+    rc = csSearchPending(cs, hash, &idx);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( idx >= 0 ){
     ChunkIndexEntry *e = &cs->staging.aPending[idx];
     i64 off = e->offset;
@@ -246,8 +267,11 @@ int chunkStoreGet(
     ChunkIndexEntry *e;
     ChunkIndexEntry indexEntry;
     int found = 0;
-    rc = csSearchRecent(cs, hash, &idx);
-    if( rc!=SQLITE_OK ) return rc;
+    idx = -1;
+    if( cs->staging.nRecent > 0 ){
+      rc = csSearchRecent(cs, hash, &idx);
+      if( rc!=SQLITE_OK ) return rc;
+    }
     if( idx >= 0 ){
       e = &cs->staging.aRecent[idx];
       if( cs->staging.pSpillFile ){
@@ -502,8 +526,10 @@ int chunkStoreBorrow(
   if( !cs->isMemory || cs->notADatabase || cs->corruptMidStream ){
     return SQLITE_NOTFOUND;
   }
-  rc = csSearchRecent(cs, hash, &idx);
-  if( rc!=SQLITE_OK ) return rc;
+  if( cs->staging.nRecent > 0 ){
+    rc = csSearchRecent(cs, hash, &idx);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( idx>=0 ){
     e = cs->staging.aRecent[idx];
     found = 1;
@@ -511,7 +537,10 @@ int chunkStoreBorrow(
     rc = csIndexLookup(cs, hash, &e, &found);
     if( rc!=SQLITE_OK ) return rc;
   }
-  if( !found || e.offset>=cs->staging.iMemBase ) return SQLITE_NOTFOUND;
+  if( !found
+   || e.offset >= cs->staging.iMemBase + cs->staging.nCommittedWriteBuf ){
+    return SQLITE_NOTFOUND;
+  }
   pChunk = csMemChunk(cs, e.offset, e.size, &pSeg);
   if( !pChunk || !pSeg ) return SQLITE_CORRUPT;
   pSeg->nRef++;
@@ -623,8 +652,11 @@ int chunkStoreGetSparse(
 
   if( cs->corruptMidStream ) return SQLITE_CORRUPT;
 
-  rc = csSearchPending(cs, hash, &idx);
-  if( rc!=SQLITE_OK ) return rc;
+  idx = -1;
+  if( cs->staging.nPending > 0 ){
+    rc = csSearchPending(cs, hash, &idx);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( idx>=0 && cs->staging.aPendingZeroTail
    && cs->staging.aPendingZeroTail[idx]>0 ){
     ChunkIndexEntry *e = &cs->staging.aPending[idx];
@@ -644,8 +676,11 @@ int chunkStoreGetSparse(
                                   ppData, pnData, pnDataPhys);
   }
 
-  rc = csSearchRecent(cs, hash, &idx);
-  if( rc!=SQLITE_OK ) return rc;
+  idx = -1;
+  if( cs->staging.nRecent > 0 ){
+    rc = csSearchRecent(cs, hash, &idx);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( idx>=0 && cs->staging.aRecentZeroTail
    && cs->staging.aRecentZeroTail[idx]>0 ){
     ChunkIndexEntry *e = &cs->staging.aRecent[idx];
@@ -1082,24 +1117,41 @@ static int csStageChunk(
     return SQLITE_OK;
   }
 
-  rc = csGrowPending(cs);
-  if( rc!=SQLITE_OK ) return rc;
-
-  if( cs->isMemory ){
-    rc = csGrowWriteBuf(cs, (i64)4 + nPrefix + CHUNK_STORE_BORROW_PAD);
-  }else{
-    rc = csGrowWriteBuf(cs, (i64)CS_WAL_CHUNK_HDR_SIZE + nPrefix);
+  if( cs->staging.nPending >= cs->staging.nPendingAlloc ){
+    rc = csGrowPending(cs);
+    if( rc!=SQLITE_OK ) return rc;
   }
-  if( rc!=SQLITE_OK ) return rc;
 
   {
-    ChunkIndexEntry *e = &cs->staging.aPending[cs->staging.nPending];
+    i64 nNeed = cs->isMemory
+              ? ((i64)4 + nPrefix + CHUNK_STORE_BORROW_PAD)
+              : ((i64)CS_WAL_CHUNK_HDR_SIZE + nPrefix);
+    if( nNeed > cs->staging.nWriteBufAlloc - cs->staging.nWriteBuf ){
+      rc = csGrowWriteBuf(cs, nNeed);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+
+  {
+    int idx = cs->staging.nPending;
+    ChunkIndexEntry *e = &cs->staging.aPending[idx];
+    ChunkStagingHT *pHT = &cs->staging.pendingHT;
     e->hash = *pHash;
     e->offset = cs->staging.iMemBase + cs->staging.nWriteBuf;
     if( !cs->isMemory ) e->offset += CS_WAL_CHUNK_LEN_OFF;
     e->size = nData;
-    cs->staging.aPendingZeroTail[cs->staging.nPending] = nZeroTail;
-    cs->staging.nPending++;
+    cs->staging.aPendingZeroTail[idx] = nZeroTail;
+    cs->staging.nPending = idx + 1;
+    if( pHT->aBucket && pHT->nBuilt>0 && pHT->nBuilt==idx
+     && idx<pHT->nNextAlloc && cs->staging.nPending <= pHT->nSize * 4 ){
+      u32 b = CS_READ_U32(pHash->data) & (u32)(pHT->nSize - 1);
+      pHT->aNext[idx] = pHT->aBucket[b];
+      pHT->aBucket[b] = idx;
+      if( pHT->aBloom ){
+        csStagingBloomAdd(pHT->aBloom, pHT->nBloomMask, pHash);
+      }
+      pHT->nBuilt = idx + 1;
+    }
   }
 
   if( cs->isMemory ){
@@ -1118,9 +1170,7 @@ static int csStageChunk(
     memset(cs->staging.pWriteBuf + cs->staging.nWriteBuf, 0,
            CHUNK_STORE_BORROW_PAD);
     cs->staging.nWriteBuf += CHUNK_STORE_BORROW_PAD;
-  }
-
-  if( cs->staging.nWriteBuf >= csPendingDrainLimit() ){
+  }else if( cs->staging.nWriteBuf >= csPendingDrainLimit() ){
     rc = csDrainPendingToWal(cs);
     if( rc!=SQLITE_OK ) return rc;
   }
