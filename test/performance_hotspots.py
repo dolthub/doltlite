@@ -16,6 +16,9 @@ import tempfile
 
 
 TEST_DIR = Path(__file__).resolve().parent
+HOTSPOT_CORPUS_DIR = TEST_DIR / "performance-hotspot-corpus"
+REGRESSION_CORPUS_DIR = TEST_DIR / "performance-regression-corpus"
+SUITES = ("hotspots", "regressions", "all")
 PAYLOAD_BYTES = 1024
 TIMER = re.compile(r"Run Time: real ([0-9.]+) user [0-9.]+ sys [0-9.]+")
 ADD_COLUMN_DEFAULT = 7
@@ -39,13 +42,11 @@ WIDE_CASES = (("scan_small", 4096, WIDE_CACHE_KIB),
 # of a single run. Workloads near 50 ms or more, and the uncached reads that
 # measure first touch, run once.
 MIN_BATCH_US = 50000
-BATCH = {"wide_p4096_scan_small": 200, "wide_p16384_index_fetch_small": 160,
-         "wide_p4096_point_small": 50, "key_fetch_integer": 20,
-         "pending_index_probes_deleted": 16, "key_fetch_text": 15,
-         "pending_index_probes_live": 14, "wide_thrash_p16384_index_fetch_small": 10,
+BATCH = {"wide_p4096_scan_small": 200, "wide_p16384_index_fetch_small": 400,
+         "wide_p4096_point_small": 50, "pending_index_probes_deleted": 24,
+         "wide_thrash_p16384_index_fetch_small": 10,
          "wide_p16384_update_small": 8, "wide_p4096_point_blob": 5,
-         "pending_update_memory": 4, "pending_update_file": 4,
-         "pending_update_payload_memory": 3, "wide_p16384_scan_blob": 3,
+         "pending_update_memory": 5, "wide_p16384_scan_blob": 3,
          "wide_p16384_point_blob": 3}
 WIDE_PAYLOADS = tuple(sorted({payload for _op, payload, _cache in WIDE_CASES}))
 WIDE_LOOKUPS = 4096
@@ -60,7 +61,6 @@ BUCKET_PAYLOAD = 256
 BUCKET_CACHE_KIB = 65536
 BUCKET_PROBES = 8192
 PK_REWRITE_ISSUE = 3419
-TEXT_KEY_FETCH_ISSUE = 3492
 PENDING_EDITS_ISSUE = 3418
 RETAINED_SECTIONS = (("pending_edits", "Pending Edit Map"),
                      ("narrow_rows", "Narrow Rows"),
@@ -78,7 +78,6 @@ SECTIONS = (("queries", "Large Table Scans"),
             ("wide_tradeoffs", "Wide Row Trade-offs"),
             ("uncached_reads", "Uncached Reads"),
             ("pk_rewrites", "Primary Key Index Rewrites"),
-            ("text_key_fetches", "Text Key Index Fetches"),
             *RETAINED_SECTIONS,
             ("retained", "Retained Findings"))
 
@@ -98,7 +97,7 @@ def section_of(name):
         return "wide_tradeoffs"
     if name.startswith("uncached_"):
         return "uncached_reads"
-    for prefix, section in (("pk_rewrite_", "pk_rewrites"), ("key_fetch_", "text_key_fetches"),
+    for prefix, section in (("pk_rewrite_", "pk_rewrites"),
                             ("pending_", "pending_edits")):
         if name.startswith(prefix):
             return section
@@ -469,25 +468,31 @@ BUCKET_NOTES = {
                     "Secondary index entries carry the primary key, so changing a non-integer "
                     "key rewrites every index entry of the row, while SQLite's indexes point at "
                     "an unchanged rowid; the no-index and integer-key cases are the controls"),
-    "text_key_fetches": (TEXT_KEY_FETCH_ISSUE,
-                         "Rows are clustered by their primary key and there is no rowid, so "
-                         "a non-covering index fetch searches the table by the key the index "
-                         "entry carries; a text key costs a byte-wise search where SQLite "
-                         "seeks an integer rowid. The integer-key case is the control"),
     "pending_edits": (PENDING_EDITS_ISSUE,
                       "Uncommitted edits live in a sorted pending map: writes pay to fill it, and "
-                      "reads in the transaction merge it with the tree and skip its deletes. The "
-                      "file-backed update and live-row probes are the controls"),
+                      "reads in the transaction merge it with the tree and skip its deletes"),
 }
 
 
 def bucket_setup(key, indexes, rows=BUCKET_ROWS, payload=BUCKET_PAYLOAD):
-    kind, value = (("TEXT", "printf('%016x',i)") if key == "text" else ("INTEGER", "i"))
+    if key == "composite":
+        table = ("CREATE TABLE t(id TEXT NOT NULL, grp INTEGER NOT NULL, v INTEGER NOT NULL,\n"
+                 "  k INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(id, grp));")
+        value = "printf('%016x',i)"
+    elif key == "text":
+        table = ("CREATE TABLE t(id TEXT PRIMARY KEY, grp INTEGER NOT NULL, v INTEGER NOT NULL,\n"
+                 "  k INTEGER NOT NULL, payload BLOB NOT NULL);")
+        value = "printf('%016x',i)"
+    elif key == "integer":
+        table = ("CREATE TABLE t(id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, v INTEGER NOT NULL,\n"
+                 "  k INTEGER NOT NULL, payload BLOB NOT NULL);")
+        value = "i"
+    else:
+        raise ValueError(f"unknown bucket key: {key}")
     create = {"none": "",
               "three": "CREATE INDEX t_g ON t(grp); CREATE INDEX t_gv ON t(grp,v); "
                        "CREATE INDEX t_k ON t(k);"}[indexes]
-    return f"""CREATE TABLE t(id {kind} PRIMARY KEY, grp INTEGER NOT NULL, v INTEGER NOT NULL,
-  k INTEGER NOT NULL, payload BLOB NOT NULL);
+    return f"""{table}
 BEGIN;
 WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<{rows})
 INSERT INTO t SELECT {value},i%256,(i*7919)%100000,i*3,
@@ -498,47 +503,40 @@ ANALYZE;
 """
 
 
-def bucket_workloads(rows=BUCKET_ROWS, probes=BUCKET_PROBES):
-    """Each case isolates one cause against stock, next to a control that
-    lacks it: a primary-key change with and without secondary indexes, the
-    same write in memory and on disk, and the same index probes over live and
-    pending-deleted rows. Every case is
+def bucket_workloads(rows=BUCKET_ROWS, probes=BUCKET_PROBES, suite="all"):
+    """Each case isolates one cause against stock: primary-key index rewrites
+    (hotspots) and pending-edit-map regression guards (regressions). Every case is
     (name, storage, key, indexes, cache KiB, untimed prepare, query, expected)."""
-    v = {i: (i * 7919) % 100000 for i in range(1, rows + 1)}
+    if suite not in SUITES:
+        raise ValueError(f"unknown suite: {suite}")
     probe = (f"WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<{probes}) "
              f"SELECT count(*),coalesce(sum((SELECT v FROM t WHERE k=24*c.i)),0) FROM c;")
     text_key = f"UPDATE t SET id=printf('%016x',k/3+{rows});"
-    payload = f"UPDATE t SET payload=CAST(printf('%0{BUCKET_PAYLOAD}d',k) AS BLOB);"
-    live = sum(v[8 * i] for i in range(1, probes + 1) if 8 * i <= rows)
-    fetch = "SELECT count(*),sum(k) FROM t INDEXED BY t_gv WHERE grp<64;"
-    fetched = [i for i in range(1, rows + 1) if i % 256 < 64]
-    fetch_expected = f"{len(fetched)}|{3 * sum(fetched)}"
-    return [
+    hotspot_cases = [
         ("pk_rewrite_text_no_indexes", "file", "text", "none", BUCKET_CACHE_KIB, "",
          text_key, str(rows)),
         ("pk_rewrite_text_three_indexes", "file", "text", "three", BUCKET_CACHE_KIB, "",
          text_key, str(rows)),
         ("pk_rewrite_integer_three_indexes", "file", "integer", "three", BUCKET_CACHE_KIB, "",
          f"UPDATE t SET id=id+{rows};", str(rows)),
-        ("key_fetch_text", "file", "text", "three", BUCKET_CACHE_KIB, "",
-         fetch, fetch_expected),
-        ("key_fetch_integer", "file", "integer", "three", BUCKET_CACHE_KIB, "",
-         fetch, fetch_expected),
+        ("pk_rewrite_composite_three_indexes", "file", "composite", "three", BUCKET_CACHE_KIB, "",
+         text_key, str(rows)),
+    ]
+    regression_cases = [
         ("pending_update_memory", "memory", "integer", "none", BUCKET_CACHE_KIB, "",
          "UPDATE t SET v=v+1;", str(rows)),
-        ("pending_update_payload_memory", "memory", "integer", "none", BUCKET_CACHE_KIB, "",
-         payload, str(rows)),
-        ("pending_update_file", "file", "integer", "none", BUCKET_CACHE_KIB, "",
-         "UPDATE t SET v=v+1;", str(rows)),
-        ("pending_index_probes_live", "file", "integer", "three", BUCKET_CACHE_KIB, "",
-         probe, f"{probes}|{live}"),
         ("pending_index_probes_deleted", "file", "integer", "three", BUCKET_CACHE_KIB,
          "DELETE FROM t WHERE id%8=0;", probe, f"{probes}|0"),
     ]
+    if suite == "hotspots":
+        return hotspot_cases
+    if suite == "regressions":
+        return regression_cases
+    return hotspot_cases + regression_cases
 
 
-def bucket_fixture_names():
-    return sorted({(key, indexes) for _n, storage, key, indexes, *_rest in bucket_workloads()
+def bucket_fixture_names(suite="all"):
+    return sorted({(key, indexes) for _n, storage, key, indexes, *_rest in bucket_workloads(suite=suite)
                    if storage == "file"})
 
 
@@ -549,13 +547,13 @@ def bucket_fixture(binary, db, key, indexes):
         raise ValueError(f"invalid bucket fixture: {check}")
 
 
-def measure_bucket(binary, databases):
+def measure_bucket(binary, databases, suite="all"):
     """A fresh connection per case. An in-memory case loads its table in the
     same session, under the case's cache size. An untimed run of the prepare
     and the query warms the cache; the timed run repeats both inside a
     transaction that rolls back, and only the query is timed."""
     measured = {}
-    for name, storage, key, indexes, cache_kib, prepare, query, expected in bucket_workloads():
+    for name, storage, key, indexes, cache_kib, prepare, query, expected in bucket_workloads(suite=suite):
         write = query.lstrip().upper().startswith("UPDATE")
         memory = storage == "memory"
         batch = BATCH.get(name, 1)
@@ -574,12 +572,21 @@ def measure_bucket(binary, databases):
 
 
 def prepare_retained(binaries, root, corpus=None):
+    if corpus is None:
+        directories = (HOTSPOT_CORPUS_DIR,)
+    elif isinstance(corpus, (str, Path)):
+        directories = (Path(corpus),)
+    else:
+        directories = tuple(Path(directory) for directory in corpus)
+    paths = [path for directory in directories if directory.is_dir()
+             for path in sorted(directory.glob('*.json'))]
+    if not paths:
+        return []
     from performance_hotspot_fuzzer import Profile, prologue
-    directory = corpus if corpus is not None else TEST_DIR / 'performance-hotspot-corpus'
     retained = []
     names = set()
     fixtures = {}
-    for path in sorted(directory.glob('*.json')):
+    for path in paths:
         bundle = json.loads(path.read_text())
         if (type(bundle['issue']) is not int or bundle['issue'] <= 0
                 or not re.fullmatch(r'[0-9a-f]{24}', bundle['fingerprint'])
@@ -624,7 +631,7 @@ def measure_retained(binary, arm, retained):
     return measured
 
 
-def write_results(samples, result_path, sample_path):
+def write_results(samples, result_path, sample_path, suite="hotspots"):
     names = list(samples["candidate"][0])
     medians = {arm: {name: statistics.median(sample[name] for sample in runs)
                      for name in runs[0]} for arm, runs in samples.items()}
@@ -640,10 +647,16 @@ def write_results(samples, result_path, sample_path):
                 stock = samples["stock"][i][name]
                 raw.write(f"{section}\t{name}\t{i+1}\t"
                           f"{samples['baseline'][i][name]}\t{candidate[name]}\t{stock}\n")
-    print("## Performance hotspots")
-    print("\nPR-base gates: 1.25× per workload and 1.15× per section/suite, "
-          "with a 10 ms minimum regression and confirmation across three attempts. "
-          "Stock ratios expose standing gaps and are reported separately.")
+    if suite == "regressions":
+        print("## Performance regressions")
+        print("\nPR-base gates: 1.25× per workload and 1.15× per section/suite, "
+              "with a 10 ms minimum regression and confirmation across three attempts. "
+              "Non-Sysbench regression guards; stock ratios are reported for reference.")
+    else:
+        print("## Performance hotspots")
+        print("\nPR-base gates: 1.25× per workload and 1.15× per section/suite, "
+              "with a 10 ms minimum regression and confirmation across three attempts. "
+              "Stock ratios expose standing gaps and are reported separately.")
     if any(name.startswith("retained_") for name in names):
         print("\nRetained workloads report fixed batches; xN in a workload name is the number of repetitions.")
     if any(BATCH.get(name, 1) > 1 for name in names):
@@ -701,10 +714,21 @@ def write_results(samples, result_path, sample_path):
                   f"{candidate/base:.2f}× | {stock/1000:.3f} | {candidate/stock:.2f}× |")
 
 
+def corpus_for_suite(suite):
+    if suite == "hotspots":
+        return HOTSPOT_CORPUS_DIR
+    if suite == "regressions":
+        return REGRESSION_CORPUS_DIR
+    if suite == "all":
+        return (HOTSPOT_CORPUS_DIR, REGRESSION_CORPUS_DIR)
+    raise ValueError(f"unknown suite: {suite}")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Measure engine hotspots separately from sysbench")
+    parser = argparse.ArgumentParser(description="Measure engine hotspots and regressions separately from sysbench")
     for arm in ("baseline", "candidate", "stock"):
         parser.add_argument(f"--{arm}", required=True, type=Path)
+    parser.add_argument("--suite", choices=SUITES, default="hotspots")
     parser.add_argument("--rows", type=int, default=262144)
     parser.add_argument("--cache-kib", type=int, default=65536)
     parser.add_argument("--runs", type=int, default=5)
@@ -714,37 +738,44 @@ def main(argv=None):
     binaries = {arm: getattr(args, arm).resolve() for arm in ("baseline", "candidate", "stock")}
     run(["bash", str(TEST_DIR / "assert_stock_reference.sh"),
          str(binaries["stock"]), str(binaries["candidate"])])
+    include_hotspots = args.suite in ("hotspots", "all")
+    label = "Regressions" if args.suite == "regressions" else "Hotspots"
+    stem = "regressions" if args.suite == "regressions" else "hotspots"
     samples = {arm: [] for arm in binaries}
-    with tempfile.TemporaryDirectory(prefix="doltlite-hotspots-") as directory:
+    with tempfile.TemporaryDirectory(prefix=f"doltlite-{stem}-") as directory:
         root = Path(directory)
         add_column_databases = {arm: root / f"{arm}-add-column.db" for arm in binaries}
         wide_databases = {arm: root / f"{arm}-wide.db" for arm in binaries}
         uncached_databases = {arm: root / f"{arm}-uncached.db" for arm in binaries}
         bucket_databases = {arm: {fixture: root / f"{arm}-bucket-{'-'.join(fixture)}.db"
-                                  for fixture in bucket_fixture_names()} for arm in binaries}
+                                  for fixture in bucket_fixture_names(args.suite)} for arm in binaries}
         for arm, binary in binaries.items():
-            print(f"Preparing {arm} hotspot fixture", file=sys.stderr, flush=True)
-            add_column_fixture(binary, add_column_databases[arm], args.rows)
-            wide_fixture(binary, wide_databases[arm])
-            uncached_fixture(binary, uncached_databases[arm])
+            print(f"Preparing {arm} {stem} fixture", file=sys.stderr, flush=True)
+            if include_hotspots:
+                add_column_fixture(binary, add_column_databases[arm], args.rows)
+                wide_fixture(binary, wide_databases[arm])
+                uncached_fixture(binary, uncached_databases[arm])
             for fixture, db in bucket_databases[arm].items():
                 bucket_fixture(binary, db, *fixture)
-        retained = prepare_retained(binaries, root)
+        retained = prepare_retained(binaries, root, corpus_for_suite(args.suite))
         for trial in range(args.runs):
             order = ("baseline", "candidate", "stock") if trial % 2 == 0 else ("stock", "candidate", "baseline")
             for arm in order:
-                print(f"Hotspots trial {trial+1}/{args.runs}: {arm}", file=sys.stderr, flush=True)
-                measured = measure_add_column(binaries[arm], add_column_databases[arm],
-                                              root / f"{arm}-add-column-run.db",
-                                              args.rows, args.cache_kib)
-                measured.update(measure_wide(binaries[arm], wide_databases[arm]))
-                measured.update(measure_uncached(binaries[arm], uncached_databases[arm]))
-                measured.update(measure_bucket(binaries[arm], bucket_databases[arm]))
+                print(f"{label} trial {trial+1}/{args.runs}: {arm}", file=sys.stderr, flush=True)
+                measured = {}
+                if include_hotspots:
+                    measured.update(measure_add_column(binaries[arm], add_column_databases[arm],
+                                                       root / f"{arm}-add-column-run.db",
+                                                       args.rows, args.cache_kib))
+                    measured.update(measure_wide(binaries[arm], wide_databases[arm]))
+                    measured.update(measure_uncached(binaries[arm], uncached_databases[arm]))
+                measured.update(measure_bucket(binaries[arm], bucket_databases[arm], suite=args.suite))
                 measured.update(measure_retained(binaries[arm], arm, retained))
                 samples[arm].append(measured)
         write_results(samples,
-                      Path(os.environ.get("BENCH_RESULTS_OUTPUT", "hotspots.tsv")),
-                      Path(os.environ.get("BENCH_SAMPLES_OUTPUT", "hotspots-samples.tsv")))
+                      Path(os.environ.get("BENCH_RESULTS_OUTPUT", f"{stem}.tsv")),
+                      Path(os.environ.get("BENCH_SAMPLES_OUTPUT", f"{stem}-samples.tsv")),
+                      suite=args.suite)
 
 
 if __name__ == "__main__":

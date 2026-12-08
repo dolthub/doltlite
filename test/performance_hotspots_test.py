@@ -114,8 +114,10 @@ class HotspotTests(unittest.TestCase):
             hotspots.run(["sh", "-c", "echo 'error' >&2"])
 
     def test_main_measures_only_remaining_workloads_for_all_arms(self):
-        paths = list((hotspots.TEST_DIR/'performance-hotspot-corpus').glob('*.json'))
-        self.assertEqual(sorted(path.name for path in paths), ['issue_4955.json', 'issue_5010.json'])
+        hotspot_paths = list(hotspots.HOTSPOT_CORPUS_DIR.glob('*.json'))
+        self.assertEqual(hotspot_paths, [])
+        regression_paths = list(hotspots.REGRESSION_CORPUS_DIR.glob('*.json'))
+        self.assertEqual(sorted(path.name for path in regression_paths), ['issue_4955.json', 'issue_5010.json'])
 
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "results.tsv"
@@ -143,23 +145,27 @@ class HotspotTests(unittest.TestCase):
                               side_effect=lambda binary, arm, fixtures: {name: 100000 for name, _, _ in fixtures}) as measure_retained, \
                  patch.dict(os.environ, BENCH_RESULTS_OUTPUT=str(result), BENCH_SAMPLES_OUTPUT=str(raw)), \
                  contextlib.redirect_stdout(report), contextlib.redirect_stderr(io.StringIO()):
-                bucket["measure_bucket"].side_effect = lambda binary, dbs: {
-                    name: 100000 for name, *_ in hotspots.bucket_workloads()}
-                hotspots.main(["--baseline", "base", "--candidate", "candidate",
+                bucket["measure_bucket"].side_effect = lambda binary, dbs, suite="all": {
+                    name: 100000 for name, *_ in hotspots.bucket_workloads(suite=suite)}
+                hotspots.main(["--suite", "hotspots", "--baseline", "base", "--candidate", "candidate",
                                "--stock", "stock", "--runs", "2"])
             prepare_retained.assert_called_once()
-            self.assertEqual(sql.call_count, 3)
-            self.assertEqual([call.args[0].name for call in sql.call_args_list],
-                             ['base', 'candidate', 'stock'])
+            self.assertEqual(prepare_retained.call_args.args[2], hotspots.HOTSPOT_CORPUS_DIR)
+            sql.assert_not_called()
             bucket_fixture, measure_bucket = bucket["bucket_fixture"], bucket["measure_bucket"]
-            fixtures = hotspots.bucket_fixture_names()
+            fixtures = hotspots.bucket_fixture_names("hotspots")
+            self.assertEqual(fixtures, [("composite", "three"), ("integer", "three"),
+                                        ("text", "none"), ("text", "three")])
             self.assertEqual(bucket_fixture.call_count, 3 * len(fixtures))
             self.assertEqual([call.args[0].name for call in measure_bucket.call_args_list],
                              ["base", "candidate", "stock", "stock", "candidate", "base"])
             for call in measure_bucket.call_args_list:
                 self.assertEqual(sorted(call.args[1]), fixtures)
+                self.assertEqual(call.kwargs["suite"], "hotspots")
             self.assertEqual([call.args[1] for call in measure_retained.call_args_list],
                              ["baseline", "candidate", "stock", "stock", "candidate", "baseline"])
+            for call in measure_retained.call_args_list:
+                self.assertEqual(call.args[2], [])
             run.assert_called_once_with(["bash", str(hotspots.TEST_DIR / "assert_stock_reference.sh"),
                                          str(Path("stock").resolve()), str(Path("candidate").resolve())])
             self.assertEqual(add_column_fixture.call_count, 3)
@@ -181,25 +187,60 @@ class HotspotTests(unittest.TestCase):
                 self.assertTrue(call.args[2].name.endswith("-add-column-run.db"), call.args[2])
             for mock in retired.values():
                 mock.assert_not_called()
+            text = report.getvalue()
+            self.assertIn("## Performance hotspots\n", text)
             for title in ("Large Table Scans", "Large Index Edits", "Wide Rows",
-                          "Narrow Rows", "Zero Row Updates",
-                          "Bulk Deletes", "Planner Choices"):
-                self.assertNotIn(title, report.getvalue())
-            self.assertIn("Add Column With Default", report.getvalue())
-            self.assertIn("### Wide Row Trade-offs", report.getvalue())
-            self.assertNotIn("### Wide Row Fetches", report.getvalue())
-            self.assertEqual(report.getvalue().count("### "), 7)
-            self.assertIn("### Uncached Reads\n", report.getvalue())
-            self.assertIn("https://github.com/dolthub/doltlite/issues/3408", report.getvalue())
-            self.assertIn("### In Transaction with Mutations", report.getvalue())
-            self.assertNotIn("### Small Cache", report.getvalue())
-            self.assertNotIn("### Index Row Fetches", report.getvalue())
-            self.assertNotIn("### Bulk Writes", report.getvalue())
-            self.assertNotIn("### Integer Keys", report.getvalue())
-            self.assertNotIn("### After Deletes", report.getvalue())
-            for title in ("Primary Key Index Rewrites", "Text Key Index Fetches",
-                          "Pending Edit Map"):
-                self.assertIn(f"### {title}\n", report.getvalue())
+                          "Narrow Rows", "Zero Row Updates", "Bulk Deletes",
+                          "Planner Choices", "Text Key Index Fetches",
+                          "Pending Edit Map", "In Transaction with Mutations"):
+                self.assertNotIn(title, text)
+            self.assertEqual(text.count("### "), 4)
+            for title in ("Add Column With Default", "Wide Row Trade-offs",
+                          "Uncached Reads", "Primary Key Index Rewrites"):
+                self.assertIn(f"### {title}\n", text)
+            self.assertIn("https://github.com/dolthub/doltlite/issues/3408", text)
+            self.assertIn("| pk_rewrite_composite_three_indexes |", text)
+            self.assertNotIn("key_fetch_", result.read_text())
+            self.assertNotIn("pending_", result.read_text())
+            self.assertEqual(len(result.read_text().splitlines()), 18)
+            self.assertIn('add_column\tadd_column_default\t100000\t100000\n', result.read_text())
+            self.assertIn('pk_rewrites\tpk_rewrite_composite_three_indexes\t100000\t100000\n', result.read_text())
+            self.assertEqual(len(raw.read_text().splitlines()), 37)
+
+    def test_main_regressions_suite_measures_pending_and_regression_corpus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "regressions.tsv"
+            raw = Path(directory) / "regressions-samples.tsv"
+            report = io.StringIO()
+            with patch.object(hotspots, "run", return_value="validated") as run, \
+                 patch.object(hotspots, "sql") as sql, \
+                 patch.multiple(hotspots, add_column_fixture=DEFAULT, measure_add_column=DEFAULT,
+                                wide_fixture=DEFAULT, measure_wide=DEFAULT,
+                                uncached_fixture=DEFAULT, measure_uncached=DEFAULT) as hotspot_only, \
+                 patch.multiple(hotspots, bucket_fixture=DEFAULT, measure_bucket=DEFAULT) as bucket, \
+                 patch.object(hotspots, "prepare_retained", wraps=hotspots.prepare_retained) as prepare_retained, \
+                 patch.object(hotspots, "measure_retained",
+                              side_effect=lambda binary, arm, fixtures: {name: 100000 for name, _, _ in fixtures}) as measure_retained, \
+                 patch.dict(os.environ, BENCH_RESULTS_OUTPUT=str(result), BENCH_SAMPLES_OUTPUT=str(raw)), \
+                 contextlib.redirect_stdout(report), contextlib.redirect_stderr(io.StringIO()):
+                bucket["measure_bucket"].side_effect = lambda binary, dbs, suite="all": {
+                    name: 100000 for name, *_ in hotspots.bucket_workloads(suite=suite)}
+                hotspots.main(["--suite", "regressions", "--baseline", "base", "--candidate", "candidate",
+                               "--stock", "stock", "--runs", "2"])
+            run.assert_called_once()
+            for mock in hotspot_only.values():
+                mock.assert_not_called()
+            prepare_retained.assert_called_once()
+            self.assertEqual(prepare_retained.call_args.args[2], hotspots.REGRESSION_CORPUS_DIR)
+            self.assertEqual(sql.call_count, 3)
+            self.assertEqual([call.args[0].name for call in sql.call_args_list],
+                             ['base', 'candidate', 'stock'])
+            bucket_fixture, measure_bucket = bucket["bucket_fixture"], bucket["measure_bucket"]
+            self.assertEqual(hotspots.bucket_fixture_names("regressions"), [("integer", "three")])
+            self.assertEqual(bucket_fixture.call_count, 3)
+            for call in measure_bucket.call_args_list:
+                self.assertEqual(sorted(call.args[1]), [("integer", "three")])
+                self.assertEqual(call.kwargs["suite"], "regressions")
             for call in measure_retained.call_args_list:
                 self.assertEqual(len(call.args[2]), 2)
                 retained = {bundle['issue']: (name, bundle, databases)
@@ -207,30 +248,40 @@ class HotspotTests(unittest.TestCase):
                 self.assertEqual(set(retained), {4955, 5010})
                 name, bundle, databases = retained[4955]
                 self.assertEqual(name, 'retained_4955_pending_edits_wide_text_update_memory_x1')
-                self.assertEqual(bundle['issue'], 4955)
                 self.assertEqual(bundle['category'], 'pending_edits')
                 self.assertTrue(bundle['profile']['memory'])
-                self.assertGreater(bundle['profile']['rows'] * bundle['profile']['payload'], 64 << 20)
                 self.assertEqual(set(databases.values()), {':memory:'})
                 name, bundle, databases = retained[5010]
                 self.assertEqual(name, 'retained_5010_in_transaction_mutations_text_pk_range_after_update_x4')
                 self.assertEqual(bundle['category'], 'in_transaction_mutations')
                 self.assertFalse(bundle['profile']['memory'])
-                self.assertEqual(bundle['profile']['rows'], 60000)
-                self.assertEqual(bundle['repeats'], 4)
-                self.assertEqual(bundle['case']['prepare'], 'UPDATE t SET v=v+1 WHERE seq%8=0;')
                 self.assertEqual(len(set(databases.values())), 3)
                 self.assertTrue(all(isinstance(path, Path) for path in databases.values()))
-            self.assertNotIn('https://github.com/dolthub/doltlite/issues/3427', report.getvalue())
-            self.assertIn('[wide_text_update_memory_x1](https://github.com/dolthub/doltlite/issues/4955)',
-                          report.getvalue())
-            self.assertIn('[text_pk_range_after_update_x4](https://github.com/dolthub/doltlite/issues/5010)',
-                          report.getvalue())
-            self.assertEqual(report.getvalue().count('### Pending Edit Map\n'), 1)
-            self.assertNotIn('retained_3427_', result.read_text())
-            self.assertEqual(len(result.read_text().splitlines()), 26)
-            self.assertIn('add_column\tadd_column_default\t100000\t100000\n', result.read_text())
-            self.assertEqual(len(raw.read_text().splitlines()), 53)
+            text = report.getvalue()
+            self.assertIn("## Performance regressions\n", text)
+            self.assertNotIn("## Performance hotspots\n", text)
+            self.assertEqual(text.count("### "), 2)
+            self.assertIn("### Pending Edit Map\n", text)
+            self.assertIn("### In Transaction with Mutations\n", text)
+            self.assertIn('[wide_text_update_memory_x1](https://github.com/dolthub/doltlite/issues/4955)', text)
+            self.assertIn('[text_pk_range_after_update_x4](https://github.com/dolthub/doltlite/issues/5010)', text)
+            self.assertEqual(len(result.read_text().splitlines()), 4)
+            self.assertEqual(len(raw.read_text().splitlines()), 9)
+
+    def test_prepare_retained_handles_empty_missing_and_multiple_corpora(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(hotspots, "sql") as sql:
+            root = Path(directory)
+            empty = root / "empty"
+            empty.mkdir()
+            (empty / ".gitkeep").write_text("")
+            self.assertEqual(hotspots.prepare_retained({"candidate": "new"}, root, empty), [])
+            self.assertEqual(hotspots.prepare_retained({"candidate": "new"}, root, root / "missing"), [])
+            sql.assert_not_called()
+            combined = hotspots.prepare_retained(
+                {"baseline": "base", "candidate": "new", "stock": "stock"},
+                root, hotspots.corpus_for_suite("all"))
+            self.assertEqual([bundle["issue"] for _, bundle, _ in combined], [4955, 5010])
+            self.assertEqual(sql.call_count, 3)
 
     def test_medians_raw_samples_and_stock_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -313,7 +364,7 @@ class HotspotTests(unittest.TestCase):
             parsed, _metadata = benchmark_compare.parse_input_artifact(f"hotspots={result}")
             analysis = benchmark_compare.analyze(parsed, 1.5, 1.25, 10000)
             self.assertIn(("hotspots", "add_column", "add_column_default"), analysis["individual_failures"])
-            self.assertEqual(len(hotspots.SECTIONS), 18)
+            self.assertEqual(len(hotspots.SECTIONS), 17)
 
     def test_wide_workloads_results_and_rollback(self):
         payloads = (256, 2048)
@@ -379,6 +430,11 @@ class HotspotTests(unittest.TestCase):
         self.assertTrue(all(type(k) is int and k > 1 for k in hotspots.BATCH.values()))
         uncached = {name for name, *_ in hotspots.uncached_workloads(64, 8)}
         self.assertFalse(uncached & set(hotspots.BATCH))
+        self.assertGreaterEqual(hotspots.BATCH["wide_p16384_index_fetch_small"], 360)
+        self.assertGreaterEqual(hotspots.BATCH["pending_index_probes_deleted"], 24)
+        self.assertGreaterEqual(hotspots.BATCH["pending_update_memory"], 5)
+        self.assertNotIn("key_fetch_text", hotspots.BATCH)
+        self.assertNotIn("key_fetch_integer", hotspots.BATCH)
 
     def test_report_flags_batches_under_the_minimum(self):
         names = ["wide_p4096_scan_small", "uncached_scan_small", "pk_rewrite_text_no_indexes"]
@@ -542,10 +598,18 @@ class HotspotTests(unittest.TestCase):
     def test_bucket_workloads_results_and_rollback(self):
         workloads = hotspots.bucket_workloads(rows=512, probes=64)
         self.assertEqual([hotspots.section_of(name) for name, *_ in workloads],
-                         ["pk_rewrites"]*3 + ["text_key_fetches"]*2 + ["pending_edits"]*5)
+                         ["pk_rewrites"]*4 + ["pending_edits"]*2)
+        self.assertEqual([name for name, *_ in hotspots.bucket_workloads(suite="hotspots")],
+                         ["pk_rewrite_text_no_indexes", "pk_rewrite_text_three_indexes",
+                          "pk_rewrite_integer_three_indexes", "pk_rewrite_composite_three_indexes"])
+        self.assertEqual([name for name, *_ in hotspots.bucket_workloads(suite="regressions")],
+                         ["pending_update_memory", "pending_index_probes_deleted"])
         for name, storage, key, indexes, cache_kib, prepare, query, expected in workloads:
             with self.subTest(name=name), contextlib.closing(sqlite3.connect(":memory:")) as db:
                 db.executescript(hotspots.bucket_setup(key, indexes, rows=512, payload=16))
+                if key == "composite":
+                    ddl = db.execute("SELECT sql FROM sqlite_schema WHERE name='t'").fetchone()[0]
+                    self.assertIn("PRIMARY KEY(id, grp)", ddl)
                 original = list(db.iterdump())
                 db.execute("BEGIN")
                 if prepare:
@@ -607,18 +671,20 @@ class HotspotTests(unittest.TestCase):
             text = report.getvalue()
             parsed, _ = benchmark_compare.parse_input_artifact(f"hotspots={result}")
             analysis = benchmark_compare.analyze(parsed, 1.25, 1.15, 10000)
-        for section, issue, count in (("pk_rewrites", 3419, 3), ("text_key_fetches", 3492, 2),
-                                      ("pending_edits", 3418, 5)):
+        for section, issue, count in (("pk_rewrites", 3419, 4),
+                                      ("pending_edits", 3418, 2)):
             body = text.split(f"### {dict(hotspots.SECTIONS)[section]}\n", 1)[1].split("### ", 1)[0]
             self.assertIn(f"https://github.com/dolthub/doltlite/issues/{issue}", body)
             self.assertEqual(sum(1 for name in names
                                  if f"| {name} |" in body or f"| {name} ×" in body), count)
             self.assertIn(("hotspots", section), analysis["section_failures"])
+        self.assertNotIn("Text Key Index Fetches", text)
 
     def test_transaction_mutations_preserve_storage_mode_and_timing(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(hotspots, 'sql') as sql:
             fixtures = hotspots.prepare_retained(
-                {'baseline': 'base', 'candidate': 'new', 'stock': 'stock'}, Path(directory))
+                {'baseline': 'base', 'candidate': 'new', 'stock': 'stock'},
+                Path(directory), hotspots.REGRESSION_CORPUS_DIR)
             retained_active = [fixture for fixture in fixtures
                                if fixture[1]['category'] in ('in_transaction_mutations', 'after_deletes')]
             self.assertEqual([fixture[1]['issue'] for fixture in retained_active], [5010])
@@ -800,23 +866,26 @@ class HotspotTests(unittest.TestCase):
             for arm, value in (("baseline", "base"), ("candidate", "candidate")):
                 (root / f"benchmark-{arm}-sha").write_text(value)
             statuses = ("success", "failure", "skipped", "cancelled")
-            for status, measurements in itertools.product(statuses, repeat=2):
-                with self.subTest(status=status, measurements=measurements):
+            for hotspot_status, reg_status, measurements in itertools.product(statuses, repeat=3):
+                with self.subTest(hotspots=hotspot_status, regressions=reg_status, measurements=measurements):
                     env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}",
                                RUNNER_TEMP=str(root), GITHUB_STEP_SUMMARY=str(root / "summary"),
                                GITHUB_OUTPUT=str(root / "output"))
-                    script = report.replace("${{ needs.hotspots.result }}", status)
+                    script = report.replace("${{ needs.hotspots.result }}", hotspot_status)
+                    script = script.replace("${{ needs.regressions.result }}", reg_status)
                     script = script.replace("${{ steps.measurements.outcome }}", measurements)
                     subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script],
                                    cwd=root, env=env, check=True, capture_output=True)
-                    passed = status == measurements == "success"
+                    passed = hotspot_status == reg_status == measurements == "success"
                     self.assertEqual((root / "output").read_text().splitlines()[-1],
                                      f"report_rc={0 if passed else 1}")
                     summary = (root / "benchmark-results/summary.md").read_text()
                     self.assertEqual("unable to download the latest benchmark measurements" in summary,
                                      measurements != "success")
                     self.assertEqual("FAILED:** performance hotspots" in summary,
-                                     status != "success")
+                                     hotspot_status != "success")
+                    self.assertEqual("FAILED:** performance regressions" in summary,
+                                     reg_status != "success")
 
     def test_hotspot_comment_summary(self):
         workflow = (hotspots.TEST_DIR.parent / ".github/workflows/benchmark.yml").read_text()
@@ -860,7 +929,7 @@ class HotspotTests(unittest.TestCase):
 
     def test_counter_regressions_report_then_fail_the_job(self):
         workflow = (hotspots.TEST_DIR.parent / ".github/workflows/benchmark.yml").read_text()
-        job = workflow.split("  hotspots:\n", 1)[1].split("\n  relative-report:", 1)[0]
+        job = workflow.split("  hotspots:\n", 1)[1].split("\n  regressions:", 1)[0]
         steps = re.findall(r"^    - name: (.+)$", job, re.MULTILINE)
         counters = job.split("    - name: Gate deterministic engine counters\n", 1)[1].split("\n    - name:", 1)[0]
         self.assertIn("id: counters", counters)
@@ -873,6 +942,85 @@ class HotspotTests(unittest.TestCase):
         last = job.split("    - name: Fail on engine counter regressions\n", 1)[1]
         self.assertIn("if: ${{ steps.counters.outcome == 'failure' }}", last)
         self.assertIn("exit 1", last)
+
+    def test_regression_comment_summary(self):
+        workflow = (hotspots.TEST_DIR.parent / ".github/workflows/benchmark.yml").read_text()
+        step = workflow.split("    - name: Publish regression measurements\n", 1)[1]
+        script = textwrap.dedent(step.split("      run: |\n", 1)[1].split("\n    - name:", 1)[0])
+        for key, value in (("github.server_url", "https://github.com"),
+                           ("github.repository", "dolthub/doltlite"),
+                           ("github.run_id", "123")):
+            script = script.replace("${{ " + key + " }}", value)
+        for status, measured in (("success", True), ("failure", True), ("failure", False)):
+            with self.subTest(status=status, measured=measured), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                results = root / "regression-results"
+                if measured:
+                    results.mkdir()
+                    (results / "regressions.md").write_text("## Performance regressions\n\nMeasured table\n")
+                env = dict(os.environ, RUNNER_TEMP=str(root), GITHUB_STEP_SUMMARY=str(root / "summary"))
+                subprocess.run(["bash", "-e", "-o", "pipefail", "-c",
+                                script.replace("${{ steps.regressions.outcome }}", status)],
+                               env=env, check=True, capture_output=True)
+                body = (results / "summary.md").read_text()
+                self.assertEqual(body, (root / "summary").read_text())
+                self.assertIn("<!-- benchmark:regressions -->", body)
+                self.assertIn(f"**Gate:** {status}", body)
+                self.assertIn("https://github.com/dolthub/doltlite/actions/runs/123", body)
+                self.assertIn("Measured table" if measured else "No complete regression measurements", body)
+
+    def test_regression_comment_creates_then_updates(self):
+        workflow = (hotspots.TEST_DIR.parent / ".github/workflows/benchmark.yml").read_text()
+        step = workflow.split("    - name: Comment PR with performance regressions\n", 1)[1]
+        script = textwrap.dedent(step.split("        script: |\n", 1)[1].split("\n    - name:", 1)[0])
+        harness = r"""
+const assert = require('node:assert/strict');
+const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+const publish = new AsyncFunction('github', 'context', 'require', 'process', process.argv[1]);
+let body = '<!-- benchmark:regressions -->\nfirst results';
+let exists = true;
+const calls = [];
+const comments = [
+  {id: 1, body: '<!-- benchmark:relative -->\nstandard results'},
+  {id: 2, body: '<!-- benchmark:hotspots -->\nhotspot results'},
+];
+const issues = {
+  listComments: 'list',
+  createComment: async args => { calls.push(['create', args]); comments.push({id: 3, body: args.body}); },
+  updateComment: async args => { calls.push(['update', args]); },
+};
+const github = {rest: {issues}, paginate: async (method, args) => {
+  assert.equal(method, 'list');
+  assert.equal(args.issue_number, 10);
+  return comments;
+}};
+const context = {repo: {owner: 'dolthub', repo: 'doltlite'}, issue: {number: 10}};
+const fakeRequire = name => {
+  assert.equal(name, 'fs');
+  return {existsSync: () => exists, readFileSync: () => body};
+};
+async function main() {
+  const invoke = () => publish(github, context, fakeRequire, {env: {RUNNER_TEMP: '/tmp'}});
+  await invoke();
+  body = '<!-- benchmark:regressions -->\nupdated results';
+  await invoke();
+  assert.deepEqual(calls.map(call => call[0]), ['create', 'update']);
+  assert.equal(calls[0][1].issue_number, 10);
+  assert.equal(calls[1][1].comment_id, 3);
+  assert.equal(calls[1][1].body, body);
+  assert.equal(comments[0].body, '<!-- benchmark:relative -->\nstandard results');
+  assert.equal(comments[1].body, '<!-- benchmark:hotspots -->\nhotspot results');
+  context.issue.number = undefined;
+  await invoke();
+  context.issue.number = 10;
+  exists = false;
+  await invoke();
+  assert.equal(calls.length, 2);
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-e", harness, script], check=True, capture_output=True)
 
     def test_hotspot_comment_creates_then_updates(self):
         workflow = (hotspots.TEST_DIR.parent / ".github/workflows/benchmark.yml").read_text()

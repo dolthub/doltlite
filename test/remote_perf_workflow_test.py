@@ -267,6 +267,7 @@ raise SystemExit(0 if result["status"] == "passed" else 1)
         code = code.replace("git rev-parse HEAD", "printf candidate")
         code = code.replace("${{ steps.measurements.outcome }}", "success")
         code = code.replace("${{ needs.hotspots.result }}", "success")
+        code = code.replace("${{ needs.regressions.result }}", "success")
         for mode in ("success", "failure", "missing", "unverified", "job_failure"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)

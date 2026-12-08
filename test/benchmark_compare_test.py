@@ -134,6 +134,7 @@ class BenchmarkCompareTest(unittest.TestCase):
         for job, individual, floor in (("sysbench-relative", 1.25, 10000),
                                        ("vc-relative", 1.25, 10000),
                                        ("hotspots", 1.25, 10000),
+                                       ("regressions", 1.25, 10000),
                                        ("relative-report", 1.25, 10000)):
             with self.subTest(job=job):
                 step = next(step for step in re.split(r"^    - ", jobs[job], flags=re.MULTILINE)
@@ -161,9 +162,11 @@ class BenchmarkCompareTest(unittest.TestCase):
         self.assertIn("BENCH_GATE_MODE: none", jobs["sysbench-relative"])
         self.assertIn('VC_PERF_BASELINE="$GITHUB_WORKSPACE/benchmark-baseline/doltlite"',
                       jobs["vc-relative"])
-        self.assertIn('--baseline "$GITHUB_WORKSPACE/benchmark-baseline/doltlite"', jobs["hotspots"])
-        self.assertIn('--stock "$GITHUB_WORKSPACE/build-hotspots-stock/sqlite3"', jobs["hotspots"])
-        self.assertIn('--fail-confirmed', jobs["hotspots"])
+        for job in ("hotspots", "regressions"):
+            self.assertIn('--baseline "$GITHUB_WORKSPACE/benchmark-baseline/doltlite"', jobs[job])
+            self.assertIn('--stock "$GITHUB_WORKSPACE/build-hotspots-stock/sqlite3"', jobs[job])
+            self.assertIn('--fail-confirmed', jobs[job])
+            self.assertIn(f'--suite {job}', jobs[job])
 
     def test_passes_small_absolute_regression(self):
         analysis = self.analyze([result("tiny", 1000, 1400)])
