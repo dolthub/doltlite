@@ -326,7 +326,7 @@ struct ChunkStore {
   void *pOverflowCache;
   /* The last refs record stored in segments: see chunk_refs.c. */
   void *pRefsMapCache;
-  void *pCatalogSegCache;
+  void *pCatalogMapCache;
   u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
   ** the savepoint that opened a transaction reaches no btree savepoint, so
@@ -570,18 +570,11 @@ int chunkStoreGetRefsBlob(ChunkStore *cs, const ProllyHash *pHash,
                           u8 **ppBlob, int *pnBlob);
 int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
 void chunkStoreRefsMapCacheFree(ChunkStore *cs);
-void chunkStoreCatalogSegCacheFree(ChunkStore *cs);
+void chunkStoreCatalogMapCacheFree(ChunkStore *cs);
 int chunkStorePutCatalog(ChunkStore *cs, const u8 *pBlob, int nBlob,
                          ProllyHash *pOut);
 int chunkStoreGetCatalog(ChunkStore *cs, const ProllyHash *pHash,
                          u8 **ppBlob, int *pnBlob);
-int chunkStoreCatalogAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
-#define CS_SEG_CATALOG     'C'
-#define CS_SEG_PART_DATA   'S'
-#define CS_SEG_PART_HEADER 'H'
-int chunkStoreSegmentPart(const u8 *p, int n, u8 *pKind);
-int chunkStoreSegmentIndex(const u8 *p, int n, u8 *pKind, int *pLevel,
-                           int *pnChild, const u8 **ppHashes);
 
 int chunkStoreSerializeRefsToBlob(ChunkStore *cs, u8 **ppOut, int *pnOut);
 
@@ -669,8 +662,10 @@ int chunkStoreStoredHitSwept(ChunkStore *cs, int *pSwept);
 
 int chunkStoreCopyIntoEmpty(ChunkStore *pSrc, ChunkStore *pDest);
 int chunkStoreCopyIntoEmptyNoCommit(ChunkStore *pSrc, ChunkStore *pDest);
-int chunkStoreMaterializeChunkIntoDest(ChunkStore *pSrc, ChunkStore *pDest,
-                                       const u8 *pChunk, int nChunk);
+/* Copies into pDest whatever pRoot, which pDest holds, reaches and pDest
+** lacks. */
+int chunkStoreMaterializeIntoDest(ChunkStore *pSrc, ChunkStore *pDest,
+                                  const ProllyHash *pRoot);
 
 void chunkStoreRollback(ChunkStore *cs);
 int chunkStoreEnsureRefsFresh(ChunkStore *cs);

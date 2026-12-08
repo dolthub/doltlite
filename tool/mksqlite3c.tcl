@@ -274,7 +274,7 @@ set available_hdr(sqlite3session.h) 0
 if {$doltlite} {
   foreach hdr {
     blake3.h blake3_impl.h btree_orig_api.h btree_orig_prefix.h pager_shim.h record_codec.h sortkey.h
-    chunk_file.h chunk_index.h chunk_refs.h chunk_staging.h chunk_store.h chunk_store_int.h chunk_wal.h
+    chunk_file.h chunk_index.h chunk_recmap.h chunk_refs.h chunk_staging.h chunk_store.h chunk_store_int.h chunk_wal.h
     prolly_cache.h prolly_check.h prolly_chunk_walk.h prolly_chunker.h prolly_overflow.h prolly_cursor.h prolly_addrmap.h
     prolly_diff.h prolly_encoding.h prolly_hash.h prolly_hashset.h prolly_mutate.h
     prolly_mutmap.h prolly_node.h prolly_record.h prolly_stats.h prolly_three_way_diff.h
@@ -1000,7 +1000,7 @@ proc emit_doltlite_engine_block {} {
   set doltlite_emitted {
     prolly_hash.c prolly_xxhash.c blake3.c blake3_portable.c blake3_dispatch.c
     prolly_hashset.c prolly_node.c prolly_cache.c
-    chunk_store.c chunk_store_io.c chunk_store_copy.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_segments.c chunk_refs_map.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
+    chunk_store.c chunk_store_io.c chunk_store_copy.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_recmap.c chunk_refs_map.c chunk_catalog_map.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
     prolly_cursor.c prolly_mutmap.c prolly_overflow.c prolly_chunker.c prolly_mutate.c prolly_mutate_flush.c prolly_addrmap.c prolly_check.c
     prolly_diff.c prolly_three_way_diff.c prolly_three_way_merge.c
     prolly_btree.c prolly_btree_open.c prolly_btree_check.c

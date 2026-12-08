@@ -948,7 +948,9 @@ static int stageRolledBackSessionState(
     rc = serializeCatalog(p, &catData, &nCatData);
     pBt->inCatalogSerialize = 0;
     if( rc!=SQLITE_OK ) return rc;
-    rc = chunkStoreCatalogAddress(catData, nCatData, &catHash);
+    /* Stored here to learn its address. An unchanged catalog is chunks the
+    ** store already has, so the early return below leaves nothing behind. */
+    rc = chunkStorePutCatalog(pBt->pStore, catData, nCatData, &catHash);
     if( rc!=SQLITE_OK ){
       sqlite3_free(catData);
       return rc;

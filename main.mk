@@ -1482,11 +1482,14 @@ chunk_wal.o:	$(TOP)/src/chunk_wal.c $(DEPS_OBJ_COMMON)
 chunk_refs.o:	$(TOP)/src/chunk_refs.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_refs.c
 
-chunk_segments.o:	$(TOP)/src/chunk_segments.c $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/chunk_segments.c
+chunk_recmap.o:	$(TOP)/src/chunk_recmap.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_recmap.c
 
-chunk_refs_map.o:	$(TOP)/src/chunk_refs_map.c $(DEPS_OBJ_COMMON)
+chunk_refs_map.o:	$(TOP)/src/chunk_refs_map.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_refs_map.c
+
+chunk_catalog_map.o:	$(TOP)/src/chunk_catalog_map.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_catalog_map.c
 
 chunk_index_spool.o:	$(TOP)/src/chunk_index_spool.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_index_spool.c

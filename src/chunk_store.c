@@ -1411,7 +1411,7 @@ int chunkStoreClose(ChunkStore *cs){
   sqlite3_mutex_free(cs->pLockMutex);
   prollyOverflowCacheFree(cs);
   chunkStoreRefsMapCacheFree(cs);
-  chunkStoreCatalogSegCacheFree(cs);
+  chunkStoreCatalogMapCacheFree(cs);
   memset(cs, 0, sizeof(*cs));
   return SQLITE_OK;
 }

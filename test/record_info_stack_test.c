@@ -358,7 +358,7 @@ static void test_schema_loader_wide_record_no_leak(void){
                corruptMasterRoot.data, PROLLY_HASH_SIZE);
         patched = 1;
       }
-      rc = patched ? chunkStorePut(cs, pCatData, nCatData, &catHash)
+      rc = patched ? chunkStorePutCatalog(cs, pCatData, nCatData, &catHash)
                    : SQLITE_ERROR;
     }
     sqlite3_free(pCatData);

@@ -75,28 +75,8 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
   ** below may get a chance to read meaning into them. */
   if( prollyOverflowIsDataChunk(data, nData) ) return CHUNK_OVERFLOW_DATA;
   if( prollyOverflowIsIndexChunk(data, nData) ) return CHUNK_OVERFLOW_INDEX;
-  {
-    const u8 *aChild; int nChild, level; u8 kind;
-    int part = chunkStoreSegmentPart(data, nData, &kind);
-    if( part ){
-      return part==CS_SEG_PART_HEADER ? CHUNK_CATALOG_HEADER
-                                      : CHUNK_CATALOG_SEGMENT;
-    }
-    if( chunkStoreSegmentIndex(data, nData, &kind, &level, &nChild,
-                               &aChild) ){
-      return CHUNK_SEGMENT_INDEX;
-    }
-  }
-
   if( chunkStoreValidateWorkingSetBlob(data, nData)==SQLITE_OK ){
     return CHUNK_WORKING_SET;
-  }
-
-  {
-    int nTables; const u8 *pEntries;
-    if( catalogParseHeader(data, nData, &nTables, &pEntries) ){
-      return CHUNK_CATALOG;
-    }
   }
 
   return CHUNK_UNKNOWN;
@@ -197,43 +177,6 @@ static int enumerateCommitChildren(
 }
 
 /* nTables<0 for a segment of entries, which runs to pEnd. */
-static int enumerateCatalogEntries(
-  const u8 *p,
-  const u8 *pEnd,
-  int nTables,
-  DoltliteChildCb xChild,
-  void *ctx
-){
-  int i;
-  int rc = SQLITE_OK;
-
-  if( nTables > (int)((pEnd - p) / CAT_ENTRY_FIXED_SIZE) ){
-    return SQLITE_CORRUPT;
-  }
-  for(i=0; (nTables<0 ? p<pEnd : i<nTables) && rc==SQLITE_OK; i++){
-    CatalogRawEntry e;
-    ProllyHash tableRoot;
-    if( !catalogReadEntry(&p, pEnd, &e) ) return SQLITE_CORRUPT;
-    memcpy(tableRoot.data, e.pRoot, PROLLY_HASH_SIZE);
-    rc = xChild(ctx, &tableRoot);
-  }
-  return rc;
-}
-
-static int enumerateCatalogChildren(
-  const u8 *data,
-  int nData,
-  DoltliteChildCb xChild,
-  void *ctx
-){
-  int nTables;
-  const u8 *p;
-
-  if( !catalogParseHeader(data, nData, &nTables, &p) ) return SQLITE_CORRUPT;
-  if( nTables<0 ) return SQLITE_CORRUPT;
-  return enumerateCatalogEntries(p, data + nData, nTables, xChild, ctx);
-}
-
 static int enumerateWorkingSetChildren(
   const u8 *data,
   int nData,
@@ -280,28 +223,6 @@ static int enumerateWorkingSetChildren(
   return xChild(ctx, &h);
 }
 
-static int enumerateSegmentIndexChildren(
-  const u8 *data,
-  int nData,
-  DoltliteChildCb xChild,
-  DoltliteChildCb xLeaf,
-  void *ctx
-){
-  const u8 *aChild;
-  u8 kind;
-  int nChild, level, i, rc = SQLITE_OK;
-  if( !chunkStoreSegmentIndex(data, nData, &kind, &level, &nChild,
-                              &aChild) ){
-    return SQLITE_CORRUPT;
-  }
-  for(i=0; rc==SQLITE_OK && i<nChild; i++){
-    ProllyHash h;
-    memcpy(h.data, aChild + i*PROLLY_HASH_SIZE, PROLLY_HASH_SIZE);
-    rc = (level>0 || kind==CS_SEG_CATALOG) ? xChild(ctx, &h) : xLeaf(ctx, &h);
-  }
-  return rc;
-}
-
 int doltliteEnumerateChunkChildren(
   const u8 *data,
   int nData,
@@ -325,18 +246,11 @@ int doltliteEnumerateChunkChildrenEx(
       return enumerateProllyNodeChildren(data, nData, xChild, xLeaf, ctx);
     case CHUNK_COMMIT:
       return enumerateCommitChildren(data, nData, xChild, ctx);
-    case CHUNK_CATALOG:
-      return enumerateCatalogChildren(data, nData, xChild, ctx);
     case CHUNK_WORKING_SET:
       return enumerateWorkingSetChildren(data, nData, xChild, ctx);
     case CHUNK_OVERFLOW_INDEX:
       return enumerateOverflowIndexChildren(data, nData, xChild, xLeaf, ctx);
-    case CHUNK_SEGMENT_INDEX:
-      return enumerateSegmentIndexChildren(data, nData, xChild, xLeaf, ctx);
-    case CHUNK_CATALOG_SEGMENT:
-      return enumerateCatalogEntries(data+4, data+nData, -1, xChild, ctx);
     case CHUNK_OVERFLOW_DATA:
-    case CHUNK_CATALOG_HEADER:
       return SQLITE_OK;
     case CHUNK_UNKNOWN:
     default:

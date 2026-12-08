@@ -166,7 +166,7 @@ run_test "corpus_v13_annotated_tags" \
            ORDER BY tag_name);" \
   "v13-base:Format Tagger:tagger@example.com:annotated format baseline|v13-merge:Merge Tagger:merge@example.com:annotated merge result" \
   "$OPEN_DB/main"
-run_test "corpus_v13_segmented_catalog" \
+run_test "corpus_v13_wide_catalog_map" \
   "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'wide_catalog_*';
    SELECT v FROM wide_catalog_37;" \
   "60

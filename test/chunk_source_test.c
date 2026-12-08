@@ -739,6 +739,7 @@ static int resetTreeCache(sqlite3 *db){
   sqlite3BtreeEnter(pBtree);
   prollyCacheFree(&pBtree->pBt->cache);
   rc = prollyCacheInit(&pBtree->pBt->cache, PROLLY_DEFAULT_CACHE_BYTES);
+  chunkStoreCatalogMapCacheFree(pBtree->pBt->pStore);
   sqlite3BtreeLeave(pBtree);
   sqlite3_mutex_leave(db->mutex);
   return rc;

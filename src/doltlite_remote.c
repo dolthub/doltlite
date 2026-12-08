@@ -289,6 +289,11 @@ static int remoteBuildTrustedSet(
         ProllyNode node;
         int j;
         rc = prollyNodeParse(&node, pData, nData);
+        /* A map's leaves name what the map keeps, so they are read. */
+        if( rc==SQLITE_OK && (node.flags & PROLLY_NODE_ADDRS) ){
+          rc = syncEnqueueChildren(pData, nData, &queue, pTrusted, 0);
+          break;
+        }
         for(j=0; rc==SQLITE_OK && node.level>0 && j<(int)node.nItems; j++){
           ProllyHash child;
           prollyNodeChildHash(&node, j, &child);

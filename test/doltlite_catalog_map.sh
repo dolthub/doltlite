@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# A catalog too large for one chunk is stored in segments cut between table
-# entries, so a write to one table stores that table's segment and not every
-# table's entry again.
+# A catalog is stored in a tree with an entry per table, so a write to one
+# table stores the nodes on the path to its entry and not every table's entry
+# again.
 
 set -u
 
@@ -74,7 +74,7 @@ DB2="$TMPROOT/b.db"
 "$DOLTLITE" "$DB2" "CREATE TABLE extra(id INTEGER PRIMARY KEY); DROP TABLE extra;" >/dev/null
 DB3="$TMPROOT/c.db"
 { echo "BEGIN;"; tables 600; echo "COMMIT;"; } | "$DOLTLITE" "$DB3" >/dev/null
-check "a_segmented_catalog_does_not_depend_on_history" \
+check "a_catalog_map_does_not_depend_on_history" \
   "$("$DOLTLITE" "$DB3" "SELECT dolt_hashof_db('WORKING');")" \
   "$("$DOLTLITE" "$DB2" "SELECT dolt_hashof_db('WORKING');")"
 
@@ -96,7 +96,7 @@ SELECT 'feat', v FROM tab_599 WHERE id=9002;
 SELECT 'cols', count(*) FROM pragma_table_info('tab_300');
 SELECT 'conflicts', count(*) FROM dolt_conflicts;
 PRAGMA integrity_check;")
-check "merge_across_segmented_catalogs" "1
+check "merge_across_large_catalogs" "1
 1
 1
 tables|600
@@ -113,7 +113,7 @@ SELECT dolt_push('origin','main');
 INSERT INTO tab_123 VALUES(7,'pushed');
 SELECT dolt_commit('-Am','more')>'';
 SELECT dolt_push('origin','main');")
-check "push_a_segmented_catalog" "1" "$out"
+check "push_a_large_catalog" "1" "$out"
 
 C="$TMPROOT/clone.db"
 out=$(run "$C" "
@@ -136,7 +136,7 @@ check "pull_sees_the_push" "row|from clone
 log|8" "$out"
 
 echo
-echo "doltlite_catalog_segments: $pass passed, $fail failed"
+echo "doltlite_catalog_map: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
   echo "FAILED:$FAILED_NAMES"
   exit 1

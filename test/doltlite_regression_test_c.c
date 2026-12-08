@@ -5763,7 +5763,7 @@ static void run_catalog_deserialize_corruption(void){
   /* Duplicate table number (views/triggers are 0): catAdd must not overwrite a live pointer. */
   init_two_entry_catalog(dupTableCat, 2);
   check("put_duplicate_itable_catalog",
-        chunkStorePut(cs, dupTableCat, (int)sizeof(dupTableCat), &h)==SQLITE_OK);
+        chunkStorePutCatalog(cs, dupTableCat, (int)sizeof(dupTableCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
   check("duplicate_itable_catalog_loads", rc==SQLITE_OK);
   check("duplicate_itable_collapses_to_one_entry", nTables==1);
@@ -5786,7 +5786,7 @@ static void run_catalog_deserialize_corruption(void){
 
   init_two_entry_catalog(distinctTableCat, 3);
   check("put_distinct_itable_catalog",
-        chunkStorePut(cs, distinctTableCat, (int)sizeof(distinctTableCat), &h)==SQLITE_OK);
+        chunkStorePutCatalog(cs, distinctTableCat, (int)sizeof(distinctTableCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
   check("distinct_itable_catalog_accepted", rc==SQLITE_OK);
   check("distinct_itable_catalog_has_both", nTables==2);
@@ -5849,7 +5849,7 @@ static void run_schema_loader_missing_master(void){
   memset(emptyBlob, 0, sizeof(emptyBlob));
   emptyBlob[0] = CATALOG_FORMAT_V6;
   check("put_zero_entry_catalog",
-        chunkStorePut(cs, emptyBlob, (int)sizeof(emptyBlob), &catHash)==SQLITE_OK);
+        chunkStorePutCatalog(cs, emptyBlob, (int)sizeof(emptyBlob), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
   check("zero_entry_catalog_is_empty_schema",
         rc==SQLITE_OK && aSchema==0 && nSchema==0);
@@ -5858,7 +5858,7 @@ static void run_schema_loader_missing_master(void){
 
   fill_one_entry_catalog(noMaster, (int)sizeof(noMaster), 2);
   check("put_catalog_without_master",
-        chunkStorePut(cs, noMaster, (int)sizeof(noMaster), &catHash)==SQLITE_OK);
+        chunkStorePutCatalog(cs, noMaster, (int)sizeof(noMaster), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
   check("missing_master_entry_is_corrupt", rc==SQLITE_CORRUPT);
   check("missing_master_leaves_no_entries", aSchema==0 && nSchema==0);
@@ -5867,7 +5867,7 @@ static void run_schema_loader_missing_master(void){
 
   fill_one_entry_catalog(emptyMaster, (int)sizeof(emptyMaster), 1);
   check("put_catalog_with_empty_master_root",
-        chunkStorePut(cs, emptyMaster, (int)sizeof(emptyMaster), &catHash)==SQLITE_OK);
+        chunkStorePutCatalog(cs, emptyMaster, (int)sizeof(emptyMaster), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
   check("empty_master_root_is_empty_schema",
         rc==SQLITE_OK && aSchema==0 && nSchema==0);
@@ -10661,7 +10661,7 @@ static void run_diff_stat_surfaces_corrupt_root(void){
     check("serialize_corrupt_catalog_for_diff_stat_corrupt_root",
           doltliteSerializeCatalogEntries(db, aTables, nTables, &pCatData, &nCatData)==SQLITE_OK);
     check("store_corrupt_catalog_for_diff_stat_corrupt_root",
-          chunkStorePut(cs, pCatData, nCatData, &badCatHash)==SQLITE_OK);
+          chunkStorePutCatalog(cs, pCatData, nCatData, &badCatHash)==SQLITE_OK);
 
     badCommit.parentHash = fromCommit.parentHash;
     badCommit.catalogHash = badCatHash;
@@ -20609,7 +20609,7 @@ static void run_storage_format_v13(void){
 
   doltliteGetSessionHead(db, &headHash);
   rc = doltliteLoadCommit(db, &headHash, &commit);
-  if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &commit.catalogHash, &pData, &nData);
+  if( rc==SQLITE_OK ) rc = chunkStoreGetCatalog(cs, &commit.catalogHash, &pData, &nData);
   check("storage_v13_catalog_is_v6",
         rc==SQLITE_OK && nData>0 && pData[0]==CATALOG_FORMAT_V6);
   sqlite3_free(pData);
@@ -25329,7 +25329,7 @@ static int dump_null_type_replace_master_root(
   int i, replaced = 0, rc;
   DoltliteCommit commit;
 
-  rc = chunkStoreGet(cs, pBaseCat, &pCatData, &nCatData);
+  rc = chunkStoreGetCatalog(cs, pBaseCat, &pCatData, &nCatData);
   if( rc!=SQLITE_OK ) return rc;
   for(i=0; i+PROLLY_HASH_SIZE<=nCatData; i++){
     if( memcmp(pCatData + i, pOldMaster->data, PROLLY_HASH_SIZE)==0 ){
@@ -25342,7 +25342,7 @@ static int dump_null_type_replace_master_root(
     sqlite3_free(pCatData);
     return SQLITE_NOTFOUND;
   }
-  rc = chunkStorePut(cs, pCatData, nCatData, pOutCat);
+  rc = chunkStorePutCatalog(cs, pCatData, nCatData, pOutCat);
   sqlite3_free(pCatData);
   if( rc!=SQLITE_OK ) return rc;
 

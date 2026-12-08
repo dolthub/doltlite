@@ -302,17 +302,15 @@ static int csCopyReachableIntoDest(ChunkStore *pSrc, ChunkStore *pDest){
   return rc;
 }
 
-int chunkStoreMaterializeChunkIntoDest(
+int chunkStoreMaterializeIntoDest(
   ChunkStore *pSrc,
   ChunkStore *pDest,
-  const u8 *pChunk,
-  int nChunk
+  const ProllyHash *pRoot
 ){
   CsHashQueue walk;
   int rc;
-  if( !pChunk || nChunk<=0 ) return SQLITE_OK;
   memset(&walk, 0, sizeof(walk));
-  rc = doltliteEnumerateChunkChildren(pChunk, nChunk, csCopyWalkChildCb, &walk);
+  rc = csHashQueueAdd(&walk, pRoot, 0);
   if( rc==SQLITE_OK ){
     rc = csCopyDrainWalk(pSrc, pDest, &walk);
   }
