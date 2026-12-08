@@ -586,7 +586,7 @@ int csWritePendingChunkData(
   if( dense ){
     i64 remaining = totalBytes;
     const u8 *pSrc = cs->staging.pWriteBuf;
-    i64 maxWrite = xBeforeWrite ? 65536 : CS_DENSE_WRITE_MAX;
+    i64 maxWrite = xBeforeWrite ? 65536 : csMaxWriteSlice(pFile);
     while( remaining > 0 ){
       int toWrite = remaining > maxWrite ? (int)maxWrite : (int)remaining;
       if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);

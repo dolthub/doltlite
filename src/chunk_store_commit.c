@@ -636,10 +636,13 @@ static int csCommitPrepareTail(
 #else
           static u8 aZeroTail[64];
 #endif
+          int maxSlice = csMaxWriteSlice(cs->file.pFile);
+          i64 maxZero = (i64)sizeof(aZeroTail) < (i64)maxSlice
+                      ? (i64)sizeof(aZeroTail) : (i64)maxSlice;
           i64 iZero = physFileSize>pendingStart ? physFileSize : pendingStart;
           i64 iZeroEnd = pendingStart + nTailBytes;
           while( iZero<iZeroEnd && rc==SQLITE_OK ){
-            int n = (int)MIN(iZeroEnd-iZero, (i64)sizeof(aZeroTail));
+            int n = (int)MIN(iZeroEnd-iZero, maxZero);
             rc = sqlite3OsWrite(cs->file.pFile, aZeroTail, n, iZero);
             iZero += n;
           }
@@ -713,16 +716,18 @@ static int csCommitWriteCoalesced(
   remaining = totalBytes + nRoot;
   pSrc = cs->staging.pWriteBuf;
   writeOff = pendingStart;
-  while( remaining > 0 ){
-    int toWrite = remaining > CS_DENSE_WRITE_MAX
-                ? CS_DENSE_WRITE_MAX : (int)remaining;
-    if( writeOff + toWrite > rootOff ) *pRootOff = rootOff;
-    rc = sqlite3OsWrite(cs->file.pFile, pSrc, toWrite, writeOff);
-    writeOff += toWrite;
-    *pWriteOff = writeOff;
-    if( rc!=SQLITE_OK ) return rc;
-    pSrc += toWrite;
-    remaining -= toWrite;
+  {
+    int maxWrite = csMaxWriteSlice(cs->file.pFile);
+    while( remaining > 0 ){
+      int toWrite = remaining > maxWrite ? maxWrite : (int)remaining;
+      if( writeOff + toWrite > rootOff ) *pRootOff = rootOff;
+      rc = sqlite3OsWrite(cs->file.pFile, pSrc, toWrite, writeOff);
+      writeOff += toWrite;
+      *pWriteOff = writeOff;
+      if( rc!=SQLITE_OK ) return rc;
+      pSrc += toWrite;
+      remaining -= toWrite;
+    }
   }
   *pContentEnd = rootEnd;
   *pWriteOff = nextOff;

@@ -4439,6 +4439,14 @@ static int unixFileControl(sqlite3_file *id, int op, void *pArg){
       if( pArg!=(void*)id ) return SQLITE_NOTFOUND;
       return unixFastExclLock(pFile);
     }
+    case SQLITE_FCNTL_DOLTLITE_LARGE_WRITE: {
+#if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__) || defined(SQLITE_WASI)
+      return SQLITE_NOTFOUND;
+#else
+      if( pArg!=(void*)id ) return SQLITE_NOTFOUND;
+      return SQLITE_OK;
+#endif
+    }
     case SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE: {
       return unixBranchPresence(pFile, (DoltliteBranchPresence*)pArg);
     }

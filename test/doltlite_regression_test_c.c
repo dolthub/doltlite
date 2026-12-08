@@ -2019,6 +2019,9 @@ static int failRead(sqlite3_file *pFile, void *zBuf, int iAmt, sqlite3_int64 iOf
 
 static int failWrite(sqlite3_file *pFile, const void *zBuf, int iAmt, sqlite3_int64 iOfst){
   FailFile *p = (FailFile*)pFile;
+  if( gOpfsLikeIo && iAmt>65536 ){
+    return SQLITE_IOERR_WRITE;
+  }
   if( p->isMainDb && gFailWriteSticky<0 ){
     gFailHits++;
     if( p->isLockSidecar && iOfst>=4+2*PROLLY_HASH_SIZE ) gFailPresenceHits++;
