@@ -26381,6 +26381,14 @@ static void run_lazy_shared_rowid_seq_and_pending_bitmask(void){
   check("lsrs_same_txn_drop_id_1",
         queryInt64(db, "SELECT id FROM t_ren WHERE v='fresh1'")==1);
 
+  /* 6b) UPDATE shifting rowid up and back down must NOT bump shared sequence. */
+  check("lsrs_update_rowid_no_bump", execSql(db,
+    "UPDATE t_ren SET id=id+10000;"
+    "UPDATE t_ren SET id=id-10000;"
+    "INSERT INTO t_ren(v) VALUES('after_upd2');")==SQLITE_OK);
+  check("lsrs_update_rowid_next_is_2",
+        queryInt64(db, "SELECT id FROM t_ren WHERE v='after_upd2'")==2);
+
   /* 7) AUTOINCREMENT sqlite_sequence reset in same txn stays untouched. */
   check("lsrs_autoinc_reset_same_txn", execSql(db,
     "BEGIN;"

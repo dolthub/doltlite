@@ -6804,6 +6804,7 @@ case OP_Insert: {
 #ifdef DOLTLITE_PROLLY
   rc = sqlite3BtreeInsert(pC->uc.pCursor, &x,
       (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT))
+      | ((pOp->p5 & OPFLAG_ISUPDATE) ? BTREE_ISUPDATE : 0)
       | ((pOp->p5 & OPFLAG_REWRITE) ? BTREE_REWRITE : 0),
       seekResult
   );

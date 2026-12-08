@@ -3091,6 +3091,9 @@ void sqlite3CompleteInsertion(
   if( !HasRowid(pTab) ) return;
   if( pParse->nested ){
     pik_flags = 0;
+#ifdef DOLTLITE_PROLLY
+    pik_flags |= (update_flags & OPFLAG_ISUPDATE);
+#endif
   }else{
     pik_flags = OPFLAG_NCHANGE;
     pik_flags |= (update_flags?update_flags:OPFLAG_LASTROWID);

@@ -879,7 +879,8 @@ static int btCursorInsertImpl(
     rc = btCursorInsertIntKey(pCur, pPayload, flags, ppKeep, ppCanon,
                               &pInsertedPayload, &nInsertedPayload,
                               &pInsertedEntry);
-    if( rc==SQLITE_OK && pCur->pgnoRoot > 1 && pPayload->nKey > 0 ){
+    if( rc==SQLITE_OK && !(flags & BTREE_ISUPDATE)
+     && pCur->pgnoRoot > 1 && pPayload->nKey > 0 ){
       sqlite3 *db = pCur->pBtree->db;
       if( !db || (db->mDbFlags & DBFLAG_Vacuum)==0 ){
         struct TableEntry *pTE = cursorTableEntry(pCur);
@@ -1560,7 +1561,8 @@ int prollyBtCursorPutData(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
     payload.nKey = nVal;
   }
 
-  rc = sqlite3BtreeInsert(pCur, &payload, 0, 0);
+  rc = sqlite3BtreeInsert(pCur, &payload,
+                          pCur->curIntKey ? BTREE_ISUPDATE : 0, 0);
   sqlite3_free(pNew);
   if( rc==SQLITE_OK && hasSavedIntKey ){
     ProllyMutMapEntry *pEntry = 0;
