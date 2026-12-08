@@ -320,6 +320,32 @@ static void testReinsertDeleteOom(void){
         && memcmp(e->pVal, bigVal, sizeof(bigVal))==0);
 
   prollyMutMapFree(&mm);
+
+  /* OOM during identity-order materialization (aOrder and aPos) must propagate
+  ** SQLITE_NOMEM cleanly and leave the map intact for retry. */
+  {
+    int failStep;
+    for(failStep = 1; failStep <= 2; failStep++){
+      prollyMutMapInitMode(&mm, 1, 0);
+      check("id-oom seed 10", prollyMutMapDelete(&mm, 0, 0, 10)==SQLITE_OK);
+      check("id-oom seed 20", prollyMutMapDelete(&mm, 0, 0, 20)==SQLITE_OK);
+      check("id-oom ensureOrder identity",
+            prollyMutMapEnsureOrder(&mm)==SQLITE_OK
+            && mm.orderIdentity==1 && mm.orderDirty==0 && mm.aOrder==0);
+      oomFailCountdown = failStep;
+      rc = prollyMutMapInsert(&mm, 0, 0, 5, smallVal, sizeof(smallVal));
+      oomFailCountdown = 0;
+      check("id-oom propagates NOMEM", rc==SQLITE_NOMEM);
+      check("id-oom preserves entry count and identity",
+            mm.nEntries==2 && mm.orderIdentity==1 && mm.orderDirty==0);
+      check("id-oom retry succeeds",
+            prollyMutMapInsert(&mm, 0, 0, 5, smallVal, sizeof(smallVal))==SQLITE_OK);
+      check("id-oom post-retry ordered",
+            mm.nEntries==3 && mm.orderIdentity==0 && mm.orderDirty==0);
+      prollyMutMapFree(&mm);
+    }
+  }
+
   check("oom test releases all allocations", sqlite3_memory_used()==nBefore);
   check("shutdown oom allocator", sqlite3_shutdown()==SQLITE_OK);
   check("restore oom allocator",

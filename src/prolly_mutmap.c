@@ -834,15 +834,13 @@ static void insertOrderEntry(ProllyMutMap *mm, int idx, int phys){
   }
 }
 
-static int materializeIdentityOrderWithInsert(
+static void materializeIdentityOrderWithInsert(
   ProllyMutMap *mm, int idx, int phys
 ){
   int n = mm->nEntries;
-  int rc = ensureOrderArrays(mm);
   int gap;
   int i;
-  if( rc!=SQLITE_OK ) return rc;
-  assert( mm->nOrderAlloc > n );
+  assert( mm->aOrder!=0 && mm->aPos!=0 && mm->nOrderAlloc > n );
   gap = mm->nOrderAlloc - n;
   for(i = 0; i < idx; i++){
     mm->aOrder[i] = i;
@@ -854,7 +852,6 @@ static int materializeIdentityOrderWithInsert(
   mm->iOrderGap = idx + 1;
   mm->orderIdentity = 0;
   mm->posDirty = 1;
-  return SQLITE_OK;
 }
 
 int prollyMutMapInit(ProllyMutMap *mm, u8 isIntKey){
@@ -900,11 +897,23 @@ static int appendEntry(
   ProllyMutMapEntry *e;
   int phys;
   int rc;
+  int bDropPreferSorted = mm->preferSorted
+      && mm->generation - mm->orderGeneration >= MUTMAP_SORTED_WRITE_WINDOW
+      && (idx - mm->iOrderGap > MUTMAP_POS_UPDATE_LIMIT
+          || mm->iOrderGap - idx > MUTMAP_POS_UPDATE_LIMIT);
+  int bNeedMaterialize = !mm->keepSorted && !mm->orderDirty
+      && mm->preferSorted && !bDropPreferSorted
+      && mm->orderIdentity && mm->nEntries > 0
+      && (!mm->appendSorted || idx < mm->nEntries);
 
   rc = ensureCapacity(mm);
   if( rc!=SQLITE_OK ) return rc;
   rc = ensureHashForInsert(mm, pKey, nKey, keyPrefix, &hashSlot);
   if( rc!=SQLITE_OK ) return rc;
+  if( bNeedMaterialize ){
+    rc = ensureOrderArrays(mm);
+    if( rc!=SQLITE_OK ) return rc;
+  }
 
   phys = mm->nEntries;
   e = &mm->aEntries[phys];
@@ -916,10 +925,7 @@ static int appendEntry(
   if( rc!=SQLITE_OK ) return rc;
   mm->nBytes += (i64)nKey + nVal + (i64)sizeof(*e);
   updateAppendSorted(mm, phys);
-  if( mm->preferSorted
-   && mm->generation-mm->orderGeneration>=MUTMAP_SORTED_WRITE_WINDOW
-   && (idx-mm->iOrderGap>MUTMAP_POS_UPDATE_LIMIT
-       || mm->iOrderGap-idx>MUTMAP_POS_UPDATE_LIMIT) ){
+  if( bDropPreferSorted ){
     mm->preferSorted = 0;
   }
   if( mm->keepSorted ){
@@ -928,10 +934,8 @@ static int appendEntry(
     if( mm->orderIdentity ){
       if( mm->appendSorted ){
         mm->iOrderGap = mm->nEntries + 1;
-      }else if( materializeIdentityOrderWithInsert(mm, idx, phys)!=SQLITE_OK ){
-        mm->iOrderGap = mm->nEntries + 1;
-        mm->orderIdentity = 0;
-        mm->orderDirty = 1;
+      }else{
+        materializeIdentityOrderWithInsert(mm, idx, phys);
       }
     }else{
       insertOrderEntry(mm, idx, phys);
