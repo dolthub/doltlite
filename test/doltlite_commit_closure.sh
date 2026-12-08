@@ -114,4 +114,8 @@ check "crossed_histories_are_symmetric" "$want" \
   "$("$DOLTLITE" "$X" "SELECT dolt_merge_base('b','a');")"
 
 echo "doltlite_commit_closure: $pass passed, $fail failed"
-[ "$fail" -eq 0 ] || { echo "Failed:$FAILED_NAMES"; exit 1; }
+if [ "$fail" -gt 0 ]; then
+  echo "FAILED:$FAILED_NAMES"
+  exit 1
+fi
+echo "__SUITE_COMPLETE__"
