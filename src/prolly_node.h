@@ -123,6 +123,18 @@ int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
 int prollyNodeFindRunEnd(const ProllyNode *pNode, int iStart,
                          const u8 *pKey, int nKey, int *pExact);
 
+int prollyNodeSpliceLeaf(
+  const ProllyNode *pLeaf, u8 flags, int idx, int isIns,
+  const u8 *pKey, int nKey, const u8 *pVal, int nVal,
+  u8 **ppData, int *pnData
+);
+
+int prollyNodeSpliceLeafReplace(
+  const ProllyNode *pLeaf, u8 flags, int idx,
+  const u8 *pVal, int nVal,
+  u8 **ppData, int *pnData, u64 *pDirty
+);
+
 void prollyEncodeIntKey(i64 v, u8 buf[8]);
 
 i64 prollyDecodeIntKey(const u8 *p);

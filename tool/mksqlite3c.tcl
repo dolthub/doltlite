@@ -456,6 +456,9 @@ proc copy_file {filename} {
           # begin/end markers with the harmless substring "**".
           puts $out "/* [string map [list /* ** */ **] $line] */"
         }
+      } elseif {$hdr eq "arm_neon.h"} {
+        # SIMD consumers use independent feature guards.
+        puts $out $line
       } elseif {![info exists seen_hdr($hdr)]} {
         if {![regexp {/\*\s+amalgamator:\s+dontcache\s+\*/} $line]} {
           set seen_hdr($hdr) 1
@@ -915,7 +918,6 @@ proc emit_doltlite_engine_block {} {
   puts $out "#pragma GCC diagnostic push"
   puts $out "#pragma GCC diagnostic ignored \"-Wdeclaration-after-statement\""
   puts $out "#endif"
-  unset -nocomplain seen_hdr(arm_neon.h)
   foreach f [lsort [glob -nocomplain $srcdir/ed25519/*.c]] {
     set renames {}
     if {[file tail $f] eq "ge.c"} {

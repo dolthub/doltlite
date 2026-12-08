@@ -104,8 +104,9 @@ static int deferLeaf(ProllyChunker *ch, u8 *pData, int nData, u8 bCache){
 }
 
 #define CHUNKER_WIRE_CAP 320
+#define CHUNKER_LEAF_BATCH 64
 
-static int resolveLeaves(
+static SQLITE_NOINLINE int resolveLeaves(
   ProllyChunker *ch,
   int *aWireSlot,
   ProllyCacheEntry **apWireChild,
@@ -121,11 +122,12 @@ static int resolveLeaves(
                && !prollyCacheUnderPressure(ch->pCache));
   u64 startGen = bWire ? ch->pCache->evictGen : 0;
   int i, j;
-  for(i=0; i<ch->nLeaf && rc==SQLITE_OK; i+=16){
-    const u8 *apData[16];
-    int anData[16];
-    ProllyHash aHash[16];
-    int n = ch->nLeaf-i < 16 ? ch->nLeaf-i : 16;
+  for(i=0; i<ch->nLeaf && rc==SQLITE_OK; i+=CHUNKER_LEAF_BATCH){
+    const u8 *apData[CHUNKER_LEAF_BATCH];
+    int anData[CHUNKER_LEAF_BATCH];
+    ProllyHash aHash[CHUNKER_LEAF_BATCH];
+    int n = ch->nLeaf-i < CHUNKER_LEAF_BATCH
+          ? ch->nLeaf-i : CHUNKER_LEAF_BATCH;
     for(j=0; j<n; j++){
       apData[j] = ch->aLeaf[i+j].pData;
       anData[j] = ch->aLeaf[i+j].nData;
@@ -484,6 +486,197 @@ int prollyChunkerLevelsBelowEmpty(const ProllyChunker *ch, int level){
     if( ch->aLevel[i].builder.nItems > 0 ) return 0;
   }
   return 1;
+}
+
+static SQLITE_INLINE int chunkBoundary(
+  int nItems, i64 nBytes, i64 thisSize,
+  const u8 *pKey, int nKey, u8 level
+){
+  if( nItems<=1 ) return 0;
+  if( nBytes >= PROLLY_CHUNK_MAX ) return 1;
+  if( nBytes >= PROLLY_CHUNK_MIN ){
+    u32 h = prollyXXH32Inline(pKey, nKey, (u32)level);
+    return prollyWeibullCheck(nBytes, thisSize, h);
+  }
+  return 0;
+}
+
+static i64 nodeTotalBytes(const ProllyNode *pNode){
+  int n = (int)pNode->nItems;
+  if( n==0 ) return 0;
+  return (i64)PROLLY_GET_U32((const u8*)&pNode->aKeyOff[n])
+       + (i64)PROLLY_GET_U32((const u8*)&pNode->aValOff[n])
+       + (i64)n * (pNode->level>0 ? 16 : 8);
+}
+
+int prollyNodeAppendWouldSplit(const ProllyNode *pNode,
+                               const u8 *pKey, int nKey, int nVal){
+  i64 thisSize = PROLLY_NODE_ENTRY_BYTES(pNode->level, nKey, nVal);
+  return chunkBoundary((int)pNode->nItems + 1, nodeTotalBytes(pNode) + thisSize,
+                       thisSize, pKey, nKey, pNode->level);
+}
+
+int prollyNodeEndsAtBoundary(const ProllyNode *pNode){
+  const u8 *pKey, *pVal;
+  int nKey, nVal;
+  if( pNode->nItems==0 ) return 0;
+  prollyNodeKey(pNode, (int)pNode->nItems - 1, &pKey, &nKey);
+  prollyNodeValue(pNode, (int)pNode->nItems - 1, &pVal, &nVal);
+  return chunkBoundary((int)pNode->nItems, nodeTotalBytes(pNode),
+                       PROLLY_NODE_ENTRY_BYTES(pNode->level, nKey, nVal),
+                       pKey, nKey, pNode->level);
+}
+
+int prollyNodeHasSameChunkShape(const ProllyNode *pNode,
+                                int requireFinalBoundary){
+  const u8 *pKey, *pVal;
+  int nKey, nVal;
+  i64 nBytes = 0;
+  int i;
+
+  if( pNode->nItems==0 ) return 0;
+  for(i=0; i<(int)pNode->nItems; i++){
+    int isBoundary;
+    i64 thisSize;
+
+    prollyNodeKey(pNode, i, &pKey, &nKey);
+    prollyNodeValue(pNode, i, &pVal, &nVal);
+    (void)pVal;
+    thisSize = PROLLY_NODE_ENTRY_BYTES(pNode->level, nKey, nVal);
+    nBytes += thisSize;
+    isBoundary = chunkBoundary(i + 1, nBytes, thisSize, pKey, nKey,
+                               pNode->level);
+
+    if( i<(int)pNode->nItems - 1 && isBoundary ){
+      return 0;
+    }
+    if( i==(int)pNode->nItems - 1 && requireFinalBoundary && !isBoundary ){
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int checkLeafEditItem(
+  int *pOutIdx, int totalOut, i64 *pBytes,
+  const u8 *pKey, int nKey, int nVal, int requireFinalBoundary
+){
+  i64 thisSize = PROLLY_NODE_ENTRY_BYTES(0, nKey, nVal);
+  int outIdx = (*pOutIdx)++, isBoundary;
+  *pBytes += thisSize;
+  isBoundary = chunkBoundary(outIdx + 1, *pBytes, thisSize, pKey, nKey, 0);
+  if( outIdx<totalOut - 1 && isBoundary ) return 0;
+  if( outIdx==totalOut - 1 && requireFinalBoundary && !isBoundary ) return 0;
+  return 1;
+}
+
+static int leafEditKeepsChunkShapeScan(
+  const ProllyNode *pLeaf, int delIdx, int insIdx, int insRes,
+  const u8 *pInsKey, int nInsKey, int nInsVal, int requireFinalBoundary
+){
+  int totalOut = (int)pLeaf->nItems - (delIdx>=0 ? 1 : 0)
+               + (insIdx>=0 && insRes!=0 ? 1 : 0);
+  int firstEdit = 0, outIdx = 0, i;
+  i64 nBytes = 0;
+
+  if( totalOut<=0 ) return 0;
+  if( pLeaf->nDataPhys==pLeaf->nData && pLeaf->nValuePrefix==0 ){
+    if( delIdx>=0 && insIdx>=0 ) firstEdit = delIdx<insIdx ? delIdx : insIdx;
+    else if( delIdx>=0 ) firstEdit = delIdx;
+    else if( insIdx>=0 ) firstEdit = insIdx;
+    if( firstEdit>0 ){
+      outIdx = firstEdit;
+      nBytes = (i64)PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[firstEdit])
+             + (i64)PROLLY_GET_U32((const u8*)&pLeaf->aValOff[firstEdit])
+             + (i64)firstEdit * 8;
+    }
+  }
+  for(i=firstEdit; i<(int)pLeaf->nItems; i++){
+    if( insIdx>=0 && insRes!=0 && i==insIdx
+     && !checkLeafEditItem(&outIdx, totalOut, &nBytes, pInsKey,
+                           nInsKey, nInsVal, requireFinalBoundary) ) return 0;
+    if( i==delIdx ) continue;
+    if( insIdx>=0 && insRes==0 && i==insIdx ){
+      if( !checkLeafEditItem(&outIdx, totalOut, &nBytes, pInsKey,
+                             nInsKey, nInsVal, requireFinalBoundary) ) return 0;
+    }else{
+      const u8 *pK, *pV;
+      int nK, nV;
+      prollyNodeKey(pLeaf, i, &pK, &nK);
+      prollyNodeValue(pLeaf, i, &pV, &nV);
+      (void)pV;
+      if( !checkLeafEditItem(&outIdx, totalOut, &nBytes, pK, nK, nV,
+                             requireFinalBoundary) ) return 0;
+    }
+  }
+  assert( outIdx==totalOut );
+  return 1;
+}
+
+/* Weibull hazard is strictly non-decreasing for s <= 8192, so a pure delete
+** or size-shrinking replace cannot create a new interior boundary. */
+int prollyLeafEditKeepsChunkShape(
+  const ProllyNode *pLeaf, int delIdx, int insIdx, int insRes,
+  const u8 *pInsKey, int nInsKey, int nInsVal, int requireFinalBoundary
+){
+  int nItems = (int)pLeaf->nItems;
+  int totalOut = nItems - (delIdx>=0 ? 1 : 0)
+               + (insIdx>=0 && insRes!=0 ? 1 : 0);
+  if( totalOut<=0 ) return 0;
+  if( pLeaf->nDataPhys==pLeaf->nData && pLeaf->nValuePrefix==0 ){
+    i64 oldTotal = nodeTotalBytes(pLeaf);
+    if( oldTotal <= 8192 ){
+      int bShrink = 0, lastIdx = nItems - 1;
+      i64 newTotal = oldTotal;
+      if( delIdx>=0 && insIdx<0 ){
+        const u8 *pK, *pV;
+        int nK, nV;
+        prollyNodeKey(pLeaf, delIdx, &pK, &nK);
+        prollyNodeValue(pLeaf, delIdx, &pV, &nV);
+        (void)pK; (void)pV;
+        newTotal = oldTotal - PROLLY_NODE_ENTRY_BYTES(0, nK, nV);
+        if( delIdx==lastIdx ) lastIdx = nItems - 2;
+        bShrink = 1;
+      }else if( delIdx<0 && insIdx>=0 && insRes==0 ){
+        const u8 *pV;
+        int nOldV;
+        prollyNodeValue(pLeaf, insIdx, &pV, &nOldV);
+        (void)pV;
+        if( nInsVal < nOldV ){
+          newTotal = oldTotal - (i64)(nOldV - nInsVal);
+          bShrink = 1;
+        }
+      }
+      if( bShrink ){
+        int res = 1;
+        if( requireFinalBoundary ){
+          const u8 *pK, *pV;
+          int nK, nV;
+          if( delIdx<0 && insIdx==lastIdx ){
+            pK = pInsKey; nK = nInsKey; nV = nInsVal;
+          }else{
+            prollyNodeKey(pLeaf, lastIdx, &pK, &nK);
+            prollyNodeValue(pLeaf, lastIdx, &pV, &nV);
+            (void)pV;
+          }
+          res = chunkBoundary(totalOut, newTotal,
+                              PROLLY_NODE_ENTRY_BYTES(0, nK, nV),
+                              pK, nK, 0) != 0;
+        }
+#ifdef SQLITE_DEBUG
+        assert( !prollyNodeHasSameChunkShape(pLeaf, 0)
+             || res == leafEditKeepsChunkShapeScan(pLeaf, delIdx, insIdx,
+                                                   insRes, pInsKey, nInsKey,
+                                                   nInsVal,
+                                                   requireFinalBoundary) );
+#endif
+        return res;
+      }
+    }
+  }
+  return leafEditKeepsChunkShapeScan(pLeaf, delIdx, insIdx, insRes,
+                                     pInsKey, nInsKey, nInsVal,
+                                     requireFinalBoundary);
 }
 
 #endif

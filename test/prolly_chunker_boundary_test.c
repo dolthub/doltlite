@@ -2453,6 +2453,167 @@ static void test_xxh32_inline_exact(void){
   check("xxh32_inline_exact_0_to_256", mismatches == 0);
 }
 
+/* A stored value that starts with 0x00 is an out-of-line reference, so the
+** fill never puts one there. */
+static void crossParentFill(u8 *aVal, u8 c, size_t n){
+  memset(aVal, c, n);
+  if( n>0 && c==0 ) aVal[0] = 1;
+}
+
+static void test_replace_batch_cross_parent_and_splice(void){
+  ChunkStore cs;
+  ProllyCache cache;
+  ProllyChunker ch;
+  ProllyHash baseRoot, mutRoot, refRoot;
+  int nRows = 5000;
+  int i, rc;
+  u8 aVal[128];
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0);
+  check("cross_parent: open store", rc==SQLITE_OK);
+  rc = prollyCacheInit(&cache, 16 * 1024 * 1024);
+  check("cross_parent: init cache", rc==SQLITE_OK);
+
+  /* Build a 3-level INTKEY tree (~110 leaves across multiple level-1 parents). */
+  rc = prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY);
+  for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
+    u8 k[8];
+    prollyEncodeIntKey(i, k);
+    crossParentFill(aVal, (u8)(i & 0xff), 80);
+    rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
+  }
+  if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+  check("cross_parent: build base tree", rc==SQLITE_OK);
+  prollyChunkerGetRoot(&ch, &baseRoot);
+  prollyChunkerFree(&ch);
+  check("cross_parent: commit base", chunkStoreCommit(&cs)==SQLITE_OK);
+
+  /* 1. Cross-parent same-size batch replace (>70 leaves, exercises cap 64 + L1 batch). */
+  {
+    ProllyMutMap mm;
+    ProllyMutator mut;
+    rc = prollyMutMapInit(&mm, 1);
+    for(i = 1; i <= nRows && rc == SQLITE_OK; i += 17){
+      u8 k[8];
+      prollyEncodeIntKey(i, k);
+      crossParentFill(aVal, (u8)((i ^ 0x5a) & 0xff), 80);
+      rc = prollyMutMapInsert(&mm, k, 8, i, aVal, 80);
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs;
+    mut.pCache = &cache;
+    mut.oldRoot = baseRoot;
+    mut.pEdits = &mm;
+    mut.flags = PROLLY_NODE_INTKEY;
+    if( rc == SQLITE_OK ) rc = prollyMutateFlush(&mut);
+    check("cross_parent: batch replace flush", rc==SQLITE_OK);
+    mutRoot = mut.newRoot;
+    prollyMutMapFree(&mm);
+
+    rc = prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY);
+    for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
+      u8 k[8];
+      prollyEncodeIntKey(i, k);
+      crossParentFill(aVal, (u8)(((i % 17 == 1) ? (i ^ 0x5a) : i) & 0xff), 80);
+      rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
+    }
+    if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+    prollyChunkerGetRoot(&ch, &refRoot);
+    prollyChunkerFree(&ch);
+    check("cross_parent: batch replace hash matches canonical",
+          rc==SQLITE_OK && prollyHashCompare(&mutRoot, &refRoot)==0);
+  }
+
+  /* 2. Single shrinking & growing replacements (exercises spliceLeafReplace + O(1) shrink). */
+  {
+    int aNewLens[] = {24, 120, 40};
+    int t;
+    for(t = 0; t < 3; t++){
+      int target = 1234 + t * 500;
+      int newLen = aNewLens[t];
+      ProllyMutMap mm;
+      ProllyMutator mut;
+      u8 k[8];
+      rc = prollyMutMapInit(&mm, 1);
+      prollyEncodeIntKey(target, k);
+      crossParentFill(aVal, (u8)(0x33 + t), (size_t)newLen);
+      if( rc == SQLITE_OK ) rc = prollyMutMapInsert(&mm, k, 8, target, aVal, newLen);
+      memset(&mut, 0, sizeof(mut));
+      mut.pStore = &cs;
+      mut.pCache = &cache;
+      mut.oldRoot = baseRoot;
+      mut.pEdits = &mm;
+      mut.flags = PROLLY_NODE_INTKEY;
+      if( rc == SQLITE_OK ) rc = prollyMutateFlush(&mut);
+      check("cross_parent: single splice replace flush", rc==SQLITE_OK);
+      mutRoot = mut.newRoot;
+      prollyMutMapFree(&mm);
+
+      rc = prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY);
+      for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
+        prollyEncodeIntKey(i, k);
+        if( i == target ){
+          crossParentFill(aVal, (u8)(0x33 + t), (size_t)newLen);
+          rc = prollyChunkerAddStored(&ch, k, 8, aVal, newLen, 0);
+        }else{
+          crossParentFill(aVal, (u8)(i & 0xff), 80);
+          rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
+        }
+      }
+      if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+      prollyChunkerGetRoot(&ch, &refRoot);
+      prollyChunkerFree(&ch);
+      check("cross_parent: single splice replace hash matches canonical",
+            rc==SQLITE_OK && prollyHashCompare(&mutRoot, &refRoot)==0);
+    }
+  }
+
+  /* 3. Mid-batch fallback to streamingMerge (late insert forces fallback after holding). */
+  {
+    ProllyMutMap mm;
+    ProllyMutator mut;
+    u8 k[8];
+    rc = prollyMutMapInit(&mm, 1);
+    for(i = 1; i <= nRows && rc == SQLITE_OK; i += 25){
+      prollyEncodeIntKey(i, k);
+      crossParentFill(aVal, (u8)((i ^ 0xaa) & 0xff), 80);
+      rc = prollyMutMapInsert(&mm, k, 8, i, aVal, 80);
+    }
+    prollyEncodeIntKey(nRows + 1, k);
+    crossParentFill(aVal, 0x77, 80);
+    if( rc == SQLITE_OK ) rc = prollyMutMapInsert(&mm, k, 8, nRows + 1, aVal, 80);
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs;
+    mut.pCache = &cache;
+    mut.oldRoot = baseRoot;
+    mut.pEdits = &mm;
+    mut.flags = PROLLY_NODE_INTKEY;
+    if( rc == SQLITE_OK ) rc = prollyMutateFlush(&mut);
+    check("cross_parent: mid-batch fallback flush", rc==SQLITE_OK);
+    mutRoot = mut.newRoot;
+    prollyMutMapFree(&mm);
+
+    rc = prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY);
+    for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
+      prollyEncodeIntKey(i, k);
+      crossParentFill(aVal, (u8)(((i % 25 == 1) ? (i ^ 0xaa) : i) & 0xff), 80);
+      rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
+    }
+    prollyEncodeIntKey(nRows + 1, k);
+    crossParentFill(aVal, 0x77, 80);
+    if( rc == SQLITE_OK ) rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
+    if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+    prollyChunkerGetRoot(&ch, &refRoot);
+    prollyChunkerFree(&ch);
+    check("cross_parent: mid-batch fallback hash matches canonical",
+          rc==SQLITE_OK && prollyHashCompare(&mutRoot, &refRoot)==0);
+  }
+
+  prollyCacheFree(&cache);
+  chunkStoreClose(&cs);
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -2474,6 +2635,7 @@ int main(void){
   test_mutate_corrupt_validation();
   test_delete_insert_pair_fused();
   test_blake3_hash_many_differential();
+  test_replace_batch_cross_parent_and_splice();
 
   return dlTestSummary();
 }

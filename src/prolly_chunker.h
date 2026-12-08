@@ -73,4 +73,14 @@ int prollyChunkerAddLeafNode(ProllyChunker *ch,
 
 int prollyChunkerLevelsBelowEmpty(const ProllyChunker *ch, int level);
 
+int prollyNodeAppendWouldSplit(const ProllyNode *pNode,
+                               const u8 *pKey, int nKey, int nVal);
+int prollyNodeEndsAtBoundary(const ProllyNode *pNode);
+int prollyNodeHasSameChunkShape(const ProllyNode *pNode,
+                                int requireFinalBoundary);
+int prollyLeafEditKeepsChunkShape(
+  const ProllyNode *pLeaf, int delIdx, int insIdx, int insRes,
+  const u8 *pInsKey, int nInsKey, int nInsVal, int requireFinalBoundary
+);
+
 #endif
