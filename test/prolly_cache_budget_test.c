@@ -2409,7 +2409,7 @@ int main(void){
     check("kw: init cache", prollyCacheInit(&kwCache, 256*1024)==SQLITE_OK);
     prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
     for(j=0; j<32; j++){
-      u8 k[24];
+      u8 k[32];
       snprintf((char*)k, sizeof(k), "var_%02d_%.*s", j, (j % 7) + 1, "abcdefg");
       check("kw: add var", prollyNodeBuilderAdd(&b, k, (int)strlen((char*)k), (const u8*)"v", 1)==SQLITE_OK);
     }
@@ -2419,7 +2419,7 @@ int main(void){
 
     prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
     for(j=0; j<32; j++){
-      u8 k[16];
+      u8 k[32];
       snprintf((char*)k, sizeof(k), "fixed_%09d", j);
       check("kw: add fix", prollyNodeBuilderAdd(&b, k, 15, (const u8*)"v", 1)==SQLITE_OK);
     }
