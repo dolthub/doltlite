@@ -55,6 +55,32 @@ static ChunkStore *vdbeDoltliteSeqStore(sqlite3 *db, int iDb){
   if( iDb<0 || iDb>=db->nDb || iDb==1 ) return 0;
   return doltliteBtreeChunkStore(db->aDb[iDb].pBt);
 }
+static int vdbeDoltliteFlushPendingSeqs(sqlite3 *db, int iDb, ChunkStore *pCs){
+  int i, rc;
+  if( iDb<0 || iDb>=db->nDb ) return SQLITE_OK;
+  rc = doltliteBtreeFlushPendingSequences(db->aDb[iDb].pBt);
+  if( rc!=SQLITE_OK || db->nDb<=2 ) return rc;
+  for(i=0; i<db->nDb; i++){
+    if( i!=iDb && doltliteBtreeChunkStore(db->aDb[i].pBt)==pCs ){
+      rc = doltliteBtreeFlushPendingSequences(db->aDb[i].pBt);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+  return SQLITE_OK;
+}
+static void vdbeDoltliteClearPendingSeq(
+  sqlite3 *db, int iDb, ChunkStore *pCs, const char *zName
+){
+  int i;
+  if( iDb<0 || iDb>=db->nDb ) return;
+  doltliteBtreeClearPendingSequence(db->aDb[iDb].pBt, zName);
+  if( db->nDb<=2 ) return;
+  for(i=0; i<db->nDb; i++){
+    if( i!=iDb && doltliteBtreeChunkStore(db->aDb[i].pBt)==pCs ){
+      doltliteBtreeClearPendingSequence(db->aDb[i].pBt, zName);
+    }
+  }
+}
 /* Every prolly rowid table reads the shared counter, but sqlite_sequence is
 ** the reset surface for AUTOINCREMENT tables only: a row naming any other
 ** table must not move that table's ids. */
@@ -4326,6 +4352,12 @@ case OP_DoltliteSeqMax: {
     goto abort_due_to_error;
   }
   if( zName ){
+    rc = vdbeDoltliteFlushPendingSeqs(db, pOp->p3, pCs);
+    if( rc ){
+      sqlite3VdbeMemRelease(&tmpName);
+      if( rc==SQLITE_NOMEM ) goto no_mem;
+      goto abort_due_to_error;
+    }
     globalSeq = chunkStoreGetSequenceValue(pCs, zName);
     if( (pCtr->flags & MEM_Int)==0 || globalSeq > pCtr->u.i ){
       memAboutToChange(p, pCtr);
@@ -4394,6 +4426,7 @@ case OP_DoltliteSeqSet: {
     goto abort_due_to_error;
   }
   if( zName && vdbeDoltliteSeqNameIsAutoinc(db, pOp->p3, zName) ){
+    vdbeDoltliteClearPendingSeq(db, pOp->p3, pCs, zName);
     if( (pCtr->flags & MEM_Int)==0 ){
       chunkStoreDropSequence(pCs, zName);
     }else{
@@ -4430,6 +4463,7 @@ case OP_DoltliteSeqDrop: {
     goto abort_due_to_error;
   }
   if( zName && (!pOp->p2 || vdbeDoltliteSeqNameIsAutoinc(db, pOp->p3, zName)) ){
+    vdbeDoltliteClearPendingSeq(db, pOp->p3, pCs, zName);
     chunkStoreDropSequence(pCs, zName);
   }
   sqlite3VdbeMemRelease(&tmpName);
@@ -4469,7 +4503,10 @@ case OP_DoltliteSeqRename: {
     goto abort_due_to_error;
   }
   if( zOld && zNew ){
-    rc = chunkStoreRenameSequence(pCs, zOld, zNew);
+    rc = vdbeDoltliteFlushPendingSeqs(db, pOp->p3, pCs);
+    if( rc==SQLITE_OK ){
+      rc = chunkStoreRenameSequence(pCs, zOld, zNew);
+    }
   }
   sqlite3VdbeMemRelease(&tmpNew);
   sqlite3VdbeMemRelease(&tmpOld);
@@ -6611,6 +6648,19 @@ case OP_NewRowid: {           /* out2 */
 #endif
     }
 #endif
+#ifdef DOLTLITE_PROLLY
+    if( pOp->p3==0 && pOp->p5 ){
+      i64 sharedSeq = doltliteBtreeSharedSeqMax(pC->uc.pCursor);
+      if( sharedSeq>=MAX_ROWID || pC->useRandomRowid ){
+        pC->useRandomRowid = 1;
+      }else{
+        if( v < sharedSeq + 1 ){
+          v = sharedSeq + 1;
+        }
+        doltliteBtreeNoteSharedSeq(pC->uc.pCursor, v);
+      }
+    }
+#endif
     if( pC->useRandomRowid ){
       /* IMPLEMENTATION-OF: R-07677-41881 If the largest ROWID is equal to the
       ** largest possible integer (9223372036854775807) then the database
@@ -6754,6 +6804,7 @@ case OP_Insert: {
 #ifdef DOLTLITE_PROLLY
   rc = sqlite3BtreeInsert(pC->uc.pCursor, &x,
       (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT))
+      | ((pOp->p5 & OPFLAG_ISUPDATE) ? BTREE_ISUPDATE : 0)
       | ((pOp->p5 & OPFLAG_REWRITE) ? BTREE_REWRITE : 0),
       seekResult
   );
@@ -10636,8 +10687,8 @@ abort_due_to_error:
 #ifdef DOLTLITE_PROLLY
   if( db->pParse==0 ){
     int chunkSourceRc = SQLITE_OK;
-    char *zChunkSourceErr = doltliteTakeChunkSourceError(
-        db, &chunkSourceRc);
+    char *zChunkSourceErr = (db->mDoltlitePending & DOLTLITE_PEND_CHUNK_SRC_ERR)
+        ? doltliteTakeChunkSourceError(db, &chunkSourceRc) : 0;
     const char *zMissing = 0;
     const char *zMissingRead = 0;
     int detachedRead = 0;
@@ -10710,7 +10761,8 @@ abort_due_to_error:
       rc = SQLITE_CORRUPT_BKPT;
     }
   }
-  if( db->pParse==0 ){
+  if( db->pParse==0
+   && (db->mDoltlitePending & DOLTLITE_PEND_MISSING_CHUNK_ERR) ){
     char *zMiss = doltliteTakeMissingChunkError(
         db, p->zErrMsg==0 ? rc : SQLITE_OK);
     if( zMiss ){

@@ -26279,6 +26279,145 @@ static void run_storage_io_lock_fstat(void){
   removeDbFiles(zPath);
 }
 
+static void run_lazy_shared_rowid_seq_and_pending_bitmask(void){
+  sqlite3 *db = 0;
+  char zPath[256];
+
+  printf("=== Lazy Shared Rowid Sequence And Pending Bitmask Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "test_lazy_shared_rowid_seq");
+  removeDbFiles(zPath);
+
+  check("lsrs_open", open_db(zPath, &db)==SQLITE_OK);
+  check("lsrs_schema", execSql(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+    "CREATE TABLE ta(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);"
+    "INSERT INTO t(v) VALUES('base');"
+    "SELECT dolt_commit('-Am','base');"
+    "SELECT dolt_branch('other');")==SQLITE_OK);
+
+  /* 1) Explicit PK insert -> auto-rowid insert in same txn, then across branch. */
+  check("lsrs_same_txn_explicit_then_auto", execSql(db,
+    "BEGIN;"
+    "INSERT INTO t VALUES(25, 'exp25');"
+    "INSERT INTO t(v) VALUES('auto26');"
+    "COMMIT;")==SQLITE_OK);
+  check("lsrs_same_txn_auto_is_26",
+        queryInt64(db, "SELECT id FROM t WHERE v='auto26'")==26);
+  check("lsrs_other_branch_sees_26", execSql(db,
+    "SELECT dolt_checkout('other');"
+    "INSERT INTO t(v) VALUES('other27');")==SQLITE_OK);
+  check("lsrs_other_branch_id_27",
+        queryInt64(db, "SELECT id FROM t WHERE v='other27'")==27);
+  check("lsrs_back_to_main",
+        execSql(db, "SELECT dolt_checkout('main');")==SQLITE_OK);
+
+  /* 2) Explicit PK insert -> delete -> auto-rowid insert (same txn & after commit). */
+  check("lsrs_ins_del_same_txn", execSql(db,
+    "BEGIN;"
+    "INSERT INTO t VALUES(60, 'tmp60');"
+    "DELETE FROM t WHERE id=60;"
+    "INSERT INTO t(v) VALUES('after_del61');"
+    "COMMIT;")==SQLITE_OK);
+  check("lsrs_ins_del_same_txn_id_61",
+        queryInt64(db, "SELECT id FROM t WHERE v='after_del61'")==61);
+  check("lsrs_ins_del_commit_then_branch", execSql(db,
+    "BEGIN;"
+    "INSERT INTO t VALUES(80, 'tmp80');"
+    "DELETE FROM t WHERE id=80;"
+    "COMMIT;"
+    "SELECT dolt_checkout('other');"
+    "INSERT INTO t(v) VALUES('after_commit_del81');"
+    "SELECT dolt_checkout('main');")==SQLITE_OK);
+  check("lsrs_after_commit_del_id_81", execSql(db,
+    "SELECT dolt_checkout('other');")==SQLITE_OK
+    && queryInt64(db, "SELECT id FROM t WHERE v='after_commit_del81'")==81
+    && execSql(db, "SELECT dolt_checkout('main');")==SQLITE_OK);
+
+  /* 3) Savepoint rollback of explicit PK insert must not leak sequence. */
+  check("lsrs_savepoint_explicit_rollback", execSql(db,
+    "BEGIN;"
+    "INSERT INTO t VALUES(90, 'pre_sp');"
+    "SAVEPOINT s1;"
+    "INSERT INTO t VALUES(500, 'rolled_sp1');"
+    "SAVEPOINT s2;"
+    "INSERT INTO t VALUES(900, 'rolled_sp2');"
+    "ROLLBACK TO s2;"
+    "INSERT INTO t(v) VALUES('after_s2');"
+    "ROLLBACK TO s1;"
+    "RELEASE s1;"
+    "INSERT INTO t(v) VALUES('after_s1');"
+    "COMMIT;")==SQLITE_OK);
+  check("lsrs_savepoint_after_s1_is_91",
+        queryInt64(db, "SELECT id FROM t WHERE v='after_s1'")==91);
+
+  /* 4) Full ROLLBACK of explicit PK insert must not leak sequence. */
+  check("lsrs_full_rollback_explicit", execSql(db,
+    "BEGIN;"
+    "INSERT INTO t VALUES(777, 'rolled_txn');"
+    "ROLLBACK;"
+    "INSERT INTO t(v) VALUES('after_rb');")==SQLITE_OK);
+  check("lsrs_full_rollback_id_92",
+        queryInt64(db, "SELECT id FROM t WHERE v='after_rb'")==92);
+
+  /* 5) Same-txn explicit PK insert -> ALTER TABLE RENAME -> auto-rowid insert. */
+  check("lsrs_same_txn_rename", execSql(db,
+    "BEGIN;"
+    "INSERT INTO t VALUES(120, 'pre_rename');"
+    "DELETE FROM t WHERE id=120;"
+    "ALTER TABLE t RENAME TO t_ren;"
+    "INSERT INTO t_ren(v) VALUES('post_rename');"
+    "COMMIT;")==SQLITE_OK);
+  check("lsrs_same_txn_rename_id_121",
+        queryInt64(db, "SELECT id FROM t_ren WHERE v='post_rename'")==121);
+
+  /* 6) Same-txn explicit PK insert -> DROP + recreate -> starts from 1. */
+  check("lsrs_same_txn_drop_recreate", execSql(db,
+    "BEGIN;"
+    "INSERT INTO t_ren VALUES(200, 'pre_drop');"
+    "DROP TABLE t_ren;"
+    "CREATE TABLE t_ren(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO t_ren(v) VALUES('fresh1');"
+    "COMMIT;")==SQLITE_OK);
+  check("lsrs_same_txn_drop_id_1",
+        queryInt64(db, "SELECT id FROM t_ren WHERE v='fresh1'")==1);
+
+  /* 6b) UPDATE shifting rowid up and back down must NOT bump shared sequence. */
+  check("lsrs_update_rowid_no_bump", execSql(db,
+    "UPDATE t_ren SET id=id+10000;"
+    "UPDATE t_ren SET id=id-10000;"
+    "INSERT INTO t_ren(v) VALUES('after_upd2');")==SQLITE_OK);
+  check("lsrs_update_rowid_next_is_2",
+        queryInt64(db, "SELECT id FROM t_ren WHERE v='after_upd2'")==2);
+
+  /* 7) AUTOINCREMENT sqlite_sequence reset in same txn stays untouched. */
+  check("lsrs_autoinc_reset_same_txn", execSql(db,
+    "BEGIN;"
+    "INSERT INTO ta VALUES(50, 'ai50');"
+    "DELETE FROM ta;"
+    "UPDATE sqlite_sequence SET seq=10 WHERE name='ta';"
+    "COMMIT;"
+    "INSERT INTO ta(v) VALUES('ai11');")==SQLITE_OK);
+  check("lsrs_autoinc_reset_id_11",
+        queryInt64(db, "SELECT id FROM ta WHERE v='ai11'")==11);
+
+  /* 8) Nonlocal bitmask activates redirect after normal queries cached no-rules. */
+  check("lsrs_nonlocal_activate", execSql(db,
+    "SELECT count(*) FROM t_ren;"
+    "SELECT dolt_checkout('other');"
+    "CREATE TABLE shared_cfg(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO shared_cfg VALUES(1, 'from_other');"
+    "SELECT dolt_commit('-Am','add shared_cfg');"
+    "SELECT dolt_checkout('main');"
+    "SELECT count(*) FROM t_ren;"
+    "INSERT INTO dolt_nonlocal_tables VALUES('shared_cfg','other','shared_cfg','immediate');")==SQLITE_OK);
+  check("lsrs_nonlocal_redirect_works",
+        strcmp(queryScalarText(db, "SELECT v FROM shared_cfg WHERE id=1"),
+               "from_other")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -26609,7 +26748,8 @@ static const RegressionCase aCases[] = {
   { "pull_atomic_begin_commit_checks", "Pull Atomic Begin Commit Checks Test", run_pull_atomic_begin_commit_checks },
   { "clone_push_fetch_txn_sealing", "Clone Push Fetch Txn Sealing Test", run_clone_push_fetch_txn_sealing },
   { "remote_sql_guards_readonly_detached_write_stmt", "Remote SQL Guards Readonly Detached Write-Stmt Test", run_remote_sql_guards_readonly_detached_write_stmt },
-  { "storage_io_lock_fstat", "Storage IO Large Write, Fast Lock, and Fstat Snapshot Test", run_storage_io_lock_fstat }
+  { "storage_io_lock_fstat", "Storage IO Large Write, Fast Lock, and Fstat Snapshot Test", run_storage_io_lock_fstat },
+  { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask }
 };
 
 static int run_case_by_name(const char *zName){

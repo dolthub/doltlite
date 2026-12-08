@@ -925,14 +925,24 @@ static int sqlite3LockAndPrepare(
   sqlite3BtreeEnterAll(db);
 #ifdef DOLTLITE_PROLLY
   bTopLevel = db->pParse==0;
-  if( bTopLevel ){
-    char *zOldSourceErr = doltliteTakeChunkSourceError(db, 0);
-    sqlite3_free(zOldSourceErr);
-    sqlite3_free(doltliteTakeMissingChunkError(db, SQLITE_OK));
+  if( DOLTLITE_UNLIKELY(db->mDoltlitePending) ){
+    if( bTopLevel ){
+      if( db->mDoltlitePending & DOLTLITE_PEND_CHUNK_SRC_ERR ){
+        char *zOldSourceErr = doltliteTakeChunkSourceError(db, 0);
+        sqlite3_free(zOldSourceErr);
+      }
+      if( db->mDoltlitePending & DOLTLITE_PEND_MISSING_CHUNK_ERR ){
+        sqlite3_free(doltliteTakeMissingChunkError(db, SQLITE_OK));
+      }
+    }
+    if( db->mDoltlitePending & DOLTLITE_PEND_DEFERRED_WORK ){
+      rc = doltliteBtreeRunDeferredWork(db);
+      if( rc!=SQLITE_OK ) goto lock_and_prepare_out;
+    }
   }
-  rc = doltliteBtreeRunDeferredWork(db);
-  if( rc!=SQLITE_OK ) goto lock_and_prepare_out;
-  if( bTopLevel ) (void)doltliteNonlocalSync(db);
+  if( bTopLevel && DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db)) ){
+    (void)doltliteNonlocalSync(db);
+  }
 retry_after_nonlocal_sync:
 #endif
   do{
@@ -959,7 +969,8 @@ retry_after_nonlocal_sync:
   /* Compiling loaded a rules table the first sync could not see, or a
   ** statement in the batch changed it: compile once more with the
   ** redirects it implies. */
-  if( bTopLevel && !bNonlocalRetried && !db->mallocFailed ){
+  if( bTopLevel && !bNonlocalRetried && !db->mallocFailed
+   && DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db)) ){
     /* The sync runs SQL of its own, which clears the connection's error.
     ** A compile that failed keeps its message unless it is compiled again. */
     char *zErr = rc!=SQLITE_OK ? sqlite3DbStrDup(db, sqlite3_errmsg(db)) : 0;
@@ -980,9 +991,11 @@ retry_after_nonlocal_sync:
     sqlite3DbFree(db, zErr);
   }
 lock_and_prepare_out:
-  if( bTopLevel ){
+  if( bTopLevel && DOLTLITE_UNLIKELY(db->mDoltlitePending
+      & (DOLTLITE_PEND_CHUNK_SRC_ERR | DOLTLITE_PEND_MISSING_CHUNK_ERR)) ){
     int sourceRc = SQLITE_OK;
-    char *zSourceErr = doltliteTakeChunkSourceError(db, &sourceRc);
+    char *zSourceErr = (db->mDoltlitePending & DOLTLITE_PEND_CHUNK_SRC_ERR)
+        ? doltliteTakeChunkSourceError(db, &sourceRc) : 0;
     if( sourceRc!=SQLITE_OK ){
       if( rc==SQLITE_OK && *ppStmt ){
         sqlite3VdbeFinalize((Vdbe*)*ppStmt);
@@ -995,7 +1008,8 @@ lock_and_prepare_out:
                          "%s", zSourceErr);
     }else if( sourceRc!=SQLITE_OK && !db->mallocFailed ){
       sqlite3Error(db, sourceRc);
-    }else if( rc!=SQLITE_OK && !db->mallocFailed ){
+    }else if( rc!=SQLITE_OK && !db->mallocFailed
+           && (db->mDoltlitePending & DOLTLITE_PEND_MISSING_CHUNK_ERR) ){
       char *zMiss = doltliteTakeMissingChunkError(db, rc);
       if( zMiss ){
         sqlite3ErrorWithMsg(db, rc, "%s", zMiss);
