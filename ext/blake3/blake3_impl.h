@@ -229,6 +229,10 @@ void blake3_hash_many(const uint8_t *const *inputs, size_t num_inputs,
 
 size_t blake3_simd_degree(void);
 
+/* DOLTLITE: empirically measured break-even tail length for hashing 1 full
+** chunk + 1 partial tail in 4-wide SIMD vs sequential scalar. */
+#define BLAKE3_SINGLE_FULL_TAIL_MIN 833
+
 /* DOLTLITE: partial or full chunk descriptor for SIMD tail batching. */
 typedef struct {
   const uint8_t *p;
@@ -387,6 +391,7 @@ void blake3_hash_chunks_tail_neon(const uint8_t *const *full_chunks,
                                   size_t tail_len, const uint32_t key[8],
                                   uint64_t counter, uint8_t flags,
                                   uint8_t *out);
+void blake3_hash_tails4_neon(const blake3_tail *a, size_t n);
 void blake3_hash_full_chunks_neon(const uint8_t *const *inputs,
                                   const uint32_t *counters, size_t n,
                                   uint8_t *const *outs);

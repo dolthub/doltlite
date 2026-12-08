@@ -511,7 +511,7 @@ void blake3_hash_oneshot(const void *input, size_t input_len, uint8_t *out,
 ** hash_many() call. Pairing adjacent chaining values and carrying an odd one
 ** up a level builds the same left-full tree the incremental hasher does, so
 ** output matches blake3_hash_oneshot(). */
-#define DOLTLITE_MANY_GROUP 16
+#define DOLTLITE_MANY_GROUP 64
 #define DOLTLITE_MANY_MAX_CHUNKS 16
 
 static void doltlite_tail_scalar(const blake3_tail *t) {
@@ -524,221 +524,7 @@ static void doltlite_tail_scalar(const blake3_tail *t) {
   output_chaining_value(&output, t->out);
 }
 
-#if BLAKE3_USE_NEON == 1
-#include <arm_neon.h>
-
-INLINE uint32x4_t dl_neon_loadu(const uint8_t src[16]) {
-  return vreinterpretq_u32_u8(vld1q_u8(src));
-}
-
-INLINE void dl_neon_storeu(uint32x4_t src, uint8_t dest[16]) {
-  vst1q_u8(dest, vreinterpretq_u8_u32(src));
-}
-
-INLINE uint32x4_t dl_neon_rot16(uint32x4_t x) {
-  return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
-}
-
-INLINE uint32x4_t dl_neon_rot12(uint32x4_t x) {
-  return vsriq_n_u32(vshlq_n_u32(x, 20), x, 12);
-}
-
-INLINE uint32x4_t dl_neon_rot8(uint32x4_t x) {
-  static const uint8_t idx[16] = {1, 2, 3, 0, 5, 6, 7, 4,
-                                  9, 10, 11, 8, 13, 14, 15, 12};
-  return vreinterpretq_u32_u8(
-      vqtbl1q_u8(vreinterpretq_u8_u32(x), vld1q_u8(idx)));
-}
-
-INLINE uint32x4_t dl_neon_rot7(uint32x4_t x) {
-  return vsriq_n_u32(vshlq_n_u32(x, 25), x, 7);
-}
-
-INLINE void dl_neon_transpose4(uint32x4_t vecs[4]) {
-  uint32x4x2_t rows01 = vtrnq_u32(vecs[0], vecs[1]);
-  uint32x4x2_t rows23 = vtrnq_u32(vecs[2], vecs[3]);
-  vecs[0] = vcombine_u32(vget_low_u32(rows01.val[0]), vget_low_u32(rows23.val[0]));
-  vecs[1] = vcombine_u32(vget_low_u32(rows01.val[1]), vget_low_u32(rows23.val[1]));
-  vecs[2] = vcombine_u32(vget_high_u32(rows01.val[0]), vget_high_u32(rows23.val[0]));
-  vecs[3] = vcombine_u32(vget_high_u32(rows01.val[1]), vget_high_u32(rows23.val[1]));
-}
-
-INLINE void dl_neon_round(uint32x4_t v[16], const uint32x4_t m[16],
-                          size_t r) {
-  const uint8_t *z = MSG_SCHEDULE[r];
-  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[0]]), v[4]);
-  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[2]]), v[5]);
-  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[4]]), v[6]);
-  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[6]]), v[7]);
-  v[12] = dl_neon_rot16(veorq_u32(v[12], v[0]));
-  v[13] = dl_neon_rot16(veorq_u32(v[13], v[1]));
-  v[14] = dl_neon_rot16(veorq_u32(v[14], v[2]));
-  v[15] = dl_neon_rot16(veorq_u32(v[15], v[3]));
-  v[8] = vaddq_u32(v[8], v[12]);
-  v[9] = vaddq_u32(v[9], v[13]);
-  v[10] = vaddq_u32(v[10], v[14]);
-  v[11] = vaddq_u32(v[11], v[15]);
-  v[4] = dl_neon_rot12(veorq_u32(v[4], v[8]));
-  v[5] = dl_neon_rot12(veorq_u32(v[5], v[9]));
-  v[6] = dl_neon_rot12(veorq_u32(v[6], v[10]));
-  v[7] = dl_neon_rot12(veorq_u32(v[7], v[11]));
-  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[1]]), v[4]);
-  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[3]]), v[5]);
-  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[5]]), v[6]);
-  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[7]]), v[7]);
-  v[12] = dl_neon_rot8(veorq_u32(v[12], v[0]));
-  v[13] = dl_neon_rot8(veorq_u32(v[13], v[1]));
-  v[14] = dl_neon_rot8(veorq_u32(v[14], v[2]));
-  v[15] = dl_neon_rot8(veorq_u32(v[15], v[3]));
-  v[8] = vaddq_u32(v[8], v[12]);
-  v[9] = vaddq_u32(v[9], v[13]);
-  v[10] = vaddq_u32(v[10], v[14]);
-  v[11] = vaddq_u32(v[11], v[15]);
-  v[4] = dl_neon_rot7(veorq_u32(v[4], v[8]));
-  v[5] = dl_neon_rot7(veorq_u32(v[5], v[9]));
-  v[6] = dl_neon_rot7(veorq_u32(v[6], v[10]));
-  v[7] = dl_neon_rot7(veorq_u32(v[7], v[11]));
-
-  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[8]]), v[5]);
-  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[10]]), v[6]);
-  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[12]]), v[7]);
-  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[14]]), v[4]);
-  v[15] = dl_neon_rot16(veorq_u32(v[15], v[0]));
-  v[12] = dl_neon_rot16(veorq_u32(v[12], v[1]));
-  v[13] = dl_neon_rot16(veorq_u32(v[13], v[2]));
-  v[14] = dl_neon_rot16(veorq_u32(v[14], v[3]));
-  v[10] = vaddq_u32(v[10], v[15]);
-  v[11] = vaddq_u32(v[11], v[12]);
-  v[8] = vaddq_u32(v[8], v[13]);
-  v[9] = vaddq_u32(v[9], v[14]);
-  v[5] = dl_neon_rot12(veorq_u32(v[5], v[10]));
-  v[6] = dl_neon_rot12(veorq_u32(v[6], v[11]));
-  v[7] = dl_neon_rot12(veorq_u32(v[7], v[8]));
-  v[4] = dl_neon_rot12(veorq_u32(v[4], v[9]));
-  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[9]]), v[5]);
-  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[11]]), v[6]);
-  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[13]]), v[7]);
-  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[15]]), v[4]);
-  v[15] = dl_neon_rot8(veorq_u32(v[15], v[0]));
-  v[12] = dl_neon_rot8(veorq_u32(v[12], v[1]));
-  v[13] = dl_neon_rot8(veorq_u32(v[13], v[2]));
-  v[14] = dl_neon_rot8(veorq_u32(v[14], v[3]));
-  v[10] = vaddq_u32(v[10], v[15]);
-  v[11] = vaddq_u32(v[11], v[12]);
-  v[8] = vaddq_u32(v[8], v[13]);
-  v[9] = vaddq_u32(v[9], v[14]);
-  v[5] = dl_neon_rot7(veorq_u32(v[5], v[10]));
-  v[6] = dl_neon_rot7(veorq_u32(v[6], v[11]));
-  v[7] = dl_neon_rot7(veorq_u32(v[7], v[8]));
-  v[4] = dl_neon_rot7(veorq_u32(v[4], v[9]));
-}
-
-static void doltlite_compress4(uint32x4_t cv[8], const uint8_t *const blk[4],
-                               const uint32_t block_len[4],
-                               uint32x4_t counter_lo, uint32x4_t counter_hi,
-                               const uint32_t flags[4],
-                               const uint32_t mask[4]) {
-  uint32x4_t m[16];
-  uint32x4_t s[16];
-  uint32x4_t keep = vld1q_u32(mask);
-  size_t w;
-  for (w = 0; w < 4; w++) {
-    m[4 * w + 0] = dl_neon_loadu(blk[0] + 16 * w);
-    m[4 * w + 1] = dl_neon_loadu(blk[1] + 16 * w);
-    m[4 * w + 2] = dl_neon_loadu(blk[2] + 16 * w);
-    m[4 * w + 3] = dl_neon_loadu(blk[3] + 16 * w);
-    dl_neon_transpose4(&m[4 * w]);
-  }
-  for (w = 0; w < 8; w++) s[w] = cv[w];
-  for (w = 0; w < 4; w++) s[8 + w] = vdupq_n_u32(IV[w]);
-  s[12] = counter_lo;
-  s[13] = counter_hi;
-  s[14] = vld1q_u32(block_len);
-  s[15] = vld1q_u32(flags);
-  dl_neon_round(s, m, 0);
-  dl_neon_round(s, m, 1);
-  dl_neon_round(s, m, 2);
-  dl_neon_round(s, m, 3);
-  dl_neon_round(s, m, 4);
-  dl_neon_round(s, m, 5);
-  dl_neon_round(s, m, 6);
-  for (w = 0; w < 8; w++) {
-    cv[w] = vbslq_u32(keep, veorq_u32(s[w], s[w + 8]), cv[w]);
-  }
-}
-
-/* a[] is ordered longest first, so a lane only ever idles after its own
-** chunk has ended. An idle lane compresses zeros and keeps its value. */
-static void doltlite_tails4(const blake3_tail *a, size_t n) {
-  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
-  uint8_t pad[4][BLAKE3_BLOCK_LEN];
-  const uint8_t *last_blk[4];
-  uint32_t last_len[4];
-  uint32_t ctr_lo[4] = {0};
-  uint32_t ctr_hi[4] = {0};
-  uint32x4_t cv[8];
-  size_t blocks[4];
-  size_t b, l, w;
-  for (w = 0; w < 8; w++) cv[w] = vdupq_n_u32(IV[w]);
-  for (l = 0; l < 4; l++) {
-    if (l < n) {
-      size_t blks =
-          a[l].len ? (a[l].len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN : 1;
-      size_t rem = a[l].len - (blks - 1) * BLAKE3_BLOCK_LEN;
-      blocks[l] = blks;
-      last_len[l] = (uint32_t)rem;
-      if (rem < BLAKE3_BLOCK_LEN) {
-        if (rem > 0) {
-          memcpy(pad[l], a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN, rem);
-        }
-        memset(pad[l] + rem, 0, BLAKE3_BLOCK_LEN - rem);
-        last_blk[l] = pad[l];
-      } else {
-        last_blk[l] = a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN;
-      }
-      ctr_lo[l] = counter_low(a[l].counter);
-      ctr_hi[l] = counter_high(a[l].counter);
-    } else {
-      blocks[l] = 0;
-      last_len[l] = 0;
-      last_blk[l] = zeros;
-    }
-  }
-  uint32x4_t counter_lo_vec = vld1q_u32(ctr_lo);
-  uint32x4_t counter_hi_vec = vld1q_u32(ctr_hi);
-  for (b = 0; b < blocks[0]; b++) {
-    const uint8_t *blk[4];
-    uint32_t block_len[4], flags[4], mask[4];
-    for (l = 0; l < 4; l++) {
-      if (b + 1 < blocks[l]) {
-        blk[l] = a[l].p + b * BLAKE3_BLOCK_LEN;
-        block_len[l] = BLAKE3_BLOCK_LEN;
-        flags[l] = (b == 0 ? CHUNK_START : 0);
-        mask[l] = 0xffffffffu;
-      } else if (b + 1 == blocks[l]) {
-        blk[l] = last_blk[l];
-        block_len[l] = last_len[l];
-        flags[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
-        mask[l] = 0xffffffffu;
-      } else {
-        blk[l] = zeros;
-        block_len[l] = 0;
-        flags[l] = 0;
-        mask[l] = 0;
-      }
-    }
-    doltlite_compress4(cv, blk, block_len, counter_lo_vec, counter_hi_vec,
-                       flags, mask);
-  }
-  dl_neon_transpose4(&cv[0]);
-  dl_neon_transpose4(&cv[4]);
-  for (l = 0; l < n; l++) {
-    dl_neon_storeu(cv[l], a[l].out);
-    dl_neon_storeu(cv[4 + l], a[l].out + 16);
-  }
-}
-#define DOLTLITE_HAVE_TAILS4 1
-#elif defined(__GNUC__)
+#if BLAKE3_USE_NEON != 1 && defined(__GNUC__)
 /* hash_many() starts every lane from one key and runs every lane for the
 ** same number of whole blocks, which a set of partial chunks does not offer.
 ** This compresses one block in each of four independent chunk states. */
@@ -1062,6 +848,309 @@ void blake3_hash_oneshot_many(const void *const *inputs,
              BLAKE3_OUT_LEN);
     }
   }
+}
+
+/* DOLTLITE: fold 2..64 chunk chaining values into the exact 32-byte BLAKE3
+** root hash without modifying cvs[]. */
+static void doltlite_fold_cvs_small(const uint8_t *cvs, size_t n_chunks,
+                                    uint8_t out_hash[BLAKE3_OUT_LEN]) {
+  uint8_t buf_a[32 * BLAKE3_OUT_LEN];
+  uint8_t buf_b[32 * BLAKE3_OUT_LEN];
+  const uint8_t *src = cvs;
+  size_t count = n_chunks;
+  int flip = 0;
+
+  while (count > 2) {
+    uint8_t *dst = flip ? buf_b : buf_a;
+    size_t pairs = count / 2;
+    if (pairs == 1) {
+      uint32_t cv_words[8];
+      memcpy(cv_words, IV, BLAKE3_KEY_LEN);
+      blake3_compress_in_place(cv_words, src, BLAKE3_BLOCK_LEN, 0, PARENT);
+      store_cv_words(dst, cv_words);
+    } else {
+      const uint8_t *parents[32];
+      size_t batch_len = blake3_dl_padded_batch(pairs);
+      size_t i;
+      for (i = 0; i < pairs; i++) {
+        parents[i] = &src[2 * i * BLAKE3_OUT_LEN];
+      }
+      for (i = pairs; i < batch_len; i++) {
+        parents[i] = parents[0];
+      }
+      blake3_hash_many(parents, batch_len, 1, IV, 0, false, PARENT, 0, 0, dst);
+    }
+    if (count & 1) {
+      memcpy(&dst[pairs * BLAKE3_OUT_LEN],
+             &src[(count - 1) * BLAKE3_OUT_LEN], BLAKE3_OUT_LEN);
+    }
+    count = pairs + (count & 1);
+    src = dst;
+    flip ^= 1;
+  }
+
+  {
+    uint32_t cv_words[8];
+    memcpy(cv_words, IV, BLAKE3_KEY_LEN);
+    blake3_compress_in_place(cv_words, src, BLAKE3_BLOCK_LEN, 0,
+                             PARENT | ROOT);
+    store_cv_words(out_hash, cv_words);
+  }
+}
+
+/* DOLTLITE: stack-based fallback for folding > 64 chunk chaining values. */
+static void doltlite_fold_cvs_large(const uint8_t *cvs, size_t n_chunks,
+                                    uint8_t out_hash[BLAKE3_OUT_LEN]) {
+  uint8_t cv_stack[(BLAKE3_MAX_DEPTH + 1) * BLAKE3_OUT_LEN];
+  size_t stack_len = 0;
+  size_t i;
+  for (i = 0; i < n_chunks; i++) {
+    size_t post_len = (size_t)popcnt((uint64_t)i);
+    while (stack_len > post_len) {
+      uint8_t *p = &cv_stack[(stack_len - 2) * BLAKE3_OUT_LEN];
+      uint32_t cv_words[8];
+      memcpy(cv_words, IV, BLAKE3_KEY_LEN);
+      blake3_compress_in_place(cv_words, p, BLAKE3_BLOCK_LEN, 0, PARENT);
+      store_cv_words(p, cv_words);
+      stack_len--;
+    }
+    memcpy(&cv_stack[stack_len * BLAKE3_OUT_LEN], &cvs[i * BLAKE3_OUT_LEN],
+           BLAKE3_OUT_LEN);
+    stack_len++;
+  }
+  while (stack_len > 2) {
+    uint8_t *p = &cv_stack[(stack_len - 2) * BLAKE3_OUT_LEN];
+    uint32_t cv_words[8];
+    memcpy(cv_words, IV, BLAKE3_KEY_LEN);
+    blake3_compress_in_place(cv_words, p, BLAKE3_BLOCK_LEN, 0, PARENT);
+    store_cv_words(p, cv_words);
+    stack_len--;
+  }
+  {
+    uint32_t cv_words[8];
+    memcpy(cv_words, IV, BLAKE3_KEY_LEN);
+    blake3_compress_in_place(cv_words, cv_stack, BLAKE3_BLOCK_LEN, 0,
+                             PARENT | ROOT);
+    store_cv_words(out_hash, cv_words);
+  }
+}
+
+static void doltlite_fold_cvs(const uint8_t *cvs, size_t n_chunks,
+                              uint8_t out_hash[BLAKE3_OUT_LEN]) {
+  if (n_chunks <= 64) {
+    doltlite_fold_cvs_small(cvs, n_chunks, out_hash);
+  } else {
+    doltlite_fold_cvs_large(cvs, n_chunks, out_hash);
+  }
+}
+
+size_t blake3_hash_with_cvs(const uint8_t *input, size_t input_len,
+                            uint8_t out_hash[BLAKE3_OUT_LEN],
+                            uint8_t *out_cvs, size_t max_cvs) {
+  size_t n_chunks;
+  size_t n_full;
+  size_t tail_len;
+  size_t degree;
+  size_t ctr = 0;
+  const uint8_t *chunks[MAX_SIMD_DEGREE];
+
+  if (input_len <= BLAKE3_CHUNK_LEN) {
+    blake3_hash_oneshot(input, input_len, out_hash, BLAKE3_OUT_LEN);
+    return 0;
+  }
+  n_chunks = (input_len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN;
+  if (out_cvs == NULL || n_chunks > max_cvs) {
+    blake3_hash_oneshot(input, input_len, out_hash, BLAKE3_OUT_LEN);
+    return 0;
+  }
+
+  n_full = input_len / BLAKE3_CHUNK_LEN;
+  tail_len = input_len - n_full * BLAKE3_CHUNK_LEN;
+  degree = blake3_simd_degree();
+
+  while (n_full - ctr >= degree) {
+    size_t i;
+    for (i = 0; i < degree; i++) {
+      chunks[i] = input + (ctr + i) * BLAKE3_CHUNK_LEN;
+    }
+    blake3_hash_many(chunks, degree, BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN, IV,
+                     (uint64_t)ctr, true, 0, CHUNK_START, CHUNK_END,
+                     &out_cvs[ctr * BLAKE3_OUT_LEN]);
+    ctr += degree;
+  }
+
+  {
+    size_t rem_full = n_full - ctr;
+    size_t i;
+    for (i = 0; i < rem_full; i++) {
+      chunks[i] = input + (ctr + i) * BLAKE3_CHUNK_LEN;
+    }
+    if (tail_len > 0 &&
+        blake3_hash_chunks_with_tail(chunks, rem_full,
+                                     input + n_full * BLAKE3_CHUNK_LEN,
+                                     tail_len, IV, (uint64_t)ctr, 0,
+                                     &out_cvs[ctr * BLAKE3_OUT_LEN])) {
+      tail_len = 0;
+    } else {
+      if (rem_full > 0) {
+        size_t batch_len = blake3_dl_padded_batch(rem_full);
+        if (batch_len > rem_full) {
+          uint8_t tmp[MAX_SIMD_DEGREE * BLAKE3_OUT_LEN];
+          for (i = rem_full; i < batch_len; i++) {
+            chunks[i] = blake3_dl_pad_chunk;
+          }
+          blake3_hash_many(chunks, batch_len,
+                           BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN, IV,
+                           (uint64_t)ctr, true, 0, CHUNK_START, CHUNK_END, tmp);
+          memcpy(&out_cvs[ctr * BLAKE3_OUT_LEN], tmp,
+                 rem_full * BLAKE3_OUT_LEN);
+        } else {
+          blake3_hash_many(chunks, rem_full,
+                           BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN, IV,
+                           (uint64_t)ctr, true, 0, CHUNK_START, CHUNK_END,
+                           &out_cvs[ctr * BLAKE3_OUT_LEN]);
+        }
+      }
+      if (tail_len > 0) {
+        blake3_tail t;
+        t.p = input + n_full * BLAKE3_CHUNK_LEN;
+        t.len = tail_len;
+        t.counter = (uint64_t)n_full;
+        t.out = &out_cvs[n_full * BLAKE3_OUT_LEN];
+        doltlite_tail_scalar(&t);
+      }
+    }
+  }
+
+  doltlite_fold_cvs(out_cvs, n_chunks, out_hash);
+  return n_chunks;
+}
+
+static void doltlite_rehash_dirty_multi(const uint8_t *input, size_t input_len,
+                                        uint8_t *cvs, uint64_t dirty_mask) {
+  const uint8_t *full_in[64];
+  uint32_t full_ctr[64];
+  uint8_t *full_out[64];
+  size_t n_full = input_len / BLAKE3_CHUNK_LEN;
+  size_t tail_len = input_len - n_full * BLAKE3_CHUNK_LEN;
+  size_t n_dirty_full = 0;
+  bool has_dirty_tail = false;
+  blake3_tail tail_item;
+  size_t width = blake3_hash_full_chunks_width();
+
+  tail_item.p = NULL;
+  tail_item.len = 0;
+  tail_item.counter = 0;
+  tail_item.out = NULL;
+
+  while (dirty_mask != 0) {
+    uint64_t lsb = dirty_mask & (~dirty_mask + 1);
+    size_t idx = (size_t)highest_one(lsb);
+    dirty_mask ^= lsb;
+    if (idx < n_full) {
+      full_in[n_dirty_full] = input + idx * BLAKE3_CHUNK_LEN;
+      full_ctr[n_dirty_full] = (uint32_t)idx;
+      full_out[n_dirty_full] = &cvs[idx * BLAKE3_OUT_LEN];
+      n_dirty_full++;
+    } else {
+      tail_item.p = input + n_full * BLAKE3_CHUNK_LEN;
+      tail_item.len = tail_len;
+      tail_item.counter = (uint64_t)n_full;
+      tail_item.out = &cvs[n_full * BLAKE3_OUT_LEN];
+      has_dirty_tail = true;
+    }
+  }
+
+  if (width > 0) {
+    size_t off = 0;
+    while (n_dirty_full - off >= width) {
+      blake3_hash_full_chunks_simd(&full_in[off], &full_ctr[off], width,
+                                   &full_out[off]);
+      off += width;
+    }
+    size_t rem_full = n_dirty_full - off;
+    if (has_dirty_tail) {
+      if (rem_full == 0) {
+        doltlite_tail_scalar(&tail_item);
+      } else if (rem_full == 1 && tail_len < BLAKE3_SINGLE_FULL_TAIL_MIN) {
+        blake3_tail f;
+        f.p = full_in[off];
+        f.len = BLAKE3_CHUNK_LEN;
+        f.counter = full_ctr[off];
+        f.out = full_out[off];
+        doltlite_tail_scalar(&f);
+        doltlite_tail_scalar(&tail_item);
+      } else {
+        blake3_tail tails[MAX_SIMD_DEGREE + 1];
+        size_t i;
+        for (i = 0; i < rem_full; i++) {
+          tails[i].p = full_in[off + i];
+          tails[i].len = BLAKE3_CHUNK_LEN;
+          tails[i].counter = full_ctr[off + i];
+          tails[i].out = full_out[off + i];
+        }
+        tails[rem_full] = tail_item;
+        doltlite_hash_tails(tails, rem_full + 1);
+      }
+    } else if (rem_full == 1) {
+      blake3_tail f;
+      f.p = full_in[off];
+      f.len = BLAKE3_CHUNK_LEN;
+      f.counter = full_ctr[off];
+      f.out = full_out[off];
+      doltlite_tail_scalar(&f);
+    } else if (rem_full >= 2) {
+      blake3_hash_full_chunks_simd(&full_in[off], &full_ctr[off], rem_full,
+                                   &full_out[off]);
+    }
+  } else {
+    size_t i;
+    for (i = 0; i < n_dirty_full; i++) {
+      blake3_tail f;
+      f.p = full_in[i];
+      f.len = BLAKE3_CHUNK_LEN;
+      f.counter = full_ctr[i];
+      f.out = full_out[i];
+      doltlite_tail_scalar(&f);
+    }
+    if (has_dirty_tail) {
+      doltlite_tail_scalar(&tail_item);
+    }
+  }
+}
+
+void blake3_rehash_dirty_chunks(const uint8_t *input, size_t input_len,
+                                uint8_t *cvs, uint64_t dirty_mask,
+                                uint8_t out_hash[BLAKE3_OUT_LEN]) {
+  size_t n_chunks;
+  if (input_len <= BLAKE3_CHUNK_LEN) {
+    blake3_hash_oneshot(input, input_len, out_hash, BLAKE3_OUT_LEN);
+    return;
+  }
+  n_chunks = (input_len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN;
+  if (n_chunks > 64) {
+    blake3_hash_oneshot(input, input_len, out_hash, BLAKE3_OUT_LEN);
+    return;
+  }
+  if (n_chunks < 64) {
+    dirty_mask &= (((uint64_t)1 << n_chunks) - 1);
+  }
+  if (dirty_mask != 0) {
+    if ((dirty_mask & (dirty_mask - 1)) == 0) {
+      size_t idx = (size_t)highest_one(dirty_mask);
+      size_t n_full = input_len / BLAKE3_CHUNK_LEN;
+      blake3_tail t;
+      t.p = input + idx * BLAKE3_CHUNK_LEN;
+      t.len = (idx < n_full) ? BLAKE3_CHUNK_LEN
+                             : (input_len - n_full * BLAKE3_CHUNK_LEN);
+      t.counter = (uint64_t)idx;
+      t.out = &cvs[idx * BLAKE3_OUT_LEN];
+      doltlite_tail_scalar(&t);
+    } else {
+      doltlite_rehash_dirty_multi(input, input_len, cvs, dirty_mask);
+    }
+  }
+  doltlite_fold_cvs_small(cvs, n_chunks, out_hash);
 }
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop

@@ -550,3 +550,120 @@ void blake3_hash_full_chunks_neon(const uint8_t *const *inputs,
     storeu_128(h_vecs[4 + l], outs[l] + sizeof(uint32x4_t));
   }
 }
+
+/* DOLTLITE: hash 1..4 variable-length chunk tails (sorted longest-first) in
+** 4-wide NEON. Idle lanes compress zeros and preserve their chaining value. */
+void blake3_hash_tails4_neon(const blake3_tail *a, size_t n) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t pad[4][BLAKE3_BLOCK_LEN];
+  const uint8_t *last_blk[4];
+  uint32_t last_len[4];
+  size_t blocks[4];
+  uint32_t ctr_lo[4] = {0};
+  uint32_t ctr_hi[4] = {0};
+
+  for (size_t l = 0; l < 4; l++) {
+    if (l < n) {
+      size_t blks =
+          a[l].len ? (a[l].len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN : 1;
+      size_t rem = a[l].len - (blks - 1) * BLAKE3_BLOCK_LEN;
+      blocks[l] = blks;
+      last_len[l] = (uint32_t)rem;
+      if (rem < BLAKE3_BLOCK_LEN) {
+        if (rem > 0) {
+          memcpy(pad[l], a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN, rem);
+        }
+        memset(pad[l] + rem, 0, BLAKE3_BLOCK_LEN - rem);
+        last_blk[l] = pad[l];
+      } else {
+        last_blk[l] = a[l].p + (blks - 1) * BLAKE3_BLOCK_LEN;
+      }
+      ctr_lo[l] = counter_low(a[l].counter);
+      ctr_hi[l] = counter_high(a[l].counter);
+    } else {
+      blocks[l] = 0;
+      last_len[l] = 0;
+      last_blk[l] = zeros;
+    }
+  }
+
+  uint32x4_t h_vecs[8] = {
+      set1_128(IV[0]), set1_128(IV[1]), set1_128(IV[2]), set1_128(IV[3]),
+      set1_128(IV[4]), set1_128(IV[5]), set1_128(IV[6]), set1_128(IV[7]),
+  };
+  uint32x4_t counter_low_vec = vld1q_u32(ctr_lo);
+  uint32x4_t counter_high_vec = vld1q_u32(ctr_hi);
+
+  for (size_t b = 0; b < blocks[0]; b++) {
+    const uint8_t *blk[4];
+    uint32x4_t block_len_vec;
+    uint32x4_t block_flags_vec;
+    uint32x4_t msg_vecs[16];
+    const bool all_active = (n == 4 && b + 1 < blocks[3]);
+    uint32_t mask[4];
+
+    if (all_active) {
+      for (size_t l = 0; l < 4; l++) {
+        blk[l] = a[l].p + b * BLAKE3_BLOCK_LEN;
+      }
+      block_len_vec = set1_128(BLAKE3_BLOCK_LEN);
+      block_flags_vec = set1_128(b == 0 ? CHUNK_START : 0);
+    } else {
+      uint32_t bl[4], fl[4];
+      for (size_t l = 0; l < 4; l++) {
+        if (b + 1 < blocks[l]) {
+          blk[l] = a[l].p + b * BLAKE3_BLOCK_LEN;
+          bl[l] = BLAKE3_BLOCK_LEN;
+          fl[l] = (b == 0 ? CHUNK_START : 0);
+          mask[l] = 0xffffffffu;
+        } else if (b + 1 == blocks[l]) {
+          blk[l] = last_blk[l];
+          bl[l] = last_len[l];
+          fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+          mask[l] = 0xffffffffu;
+        } else {
+          blk[l] = zeros;
+          bl[l] = 0;
+          fl[l] = 0;
+          mask[l] = 0;
+        }
+      }
+      block_len_vec = vld1q_u32(bl);
+      block_flags_vec = vld1q_u32(fl);
+    }
+
+    transpose_blk_vecs4(blk, msg_vecs);
+
+    uint32x4_t v[16] = {
+        h_vecs[0],       h_vecs[1],        h_vecs[2],       h_vecs[3],
+        h_vecs[4],       h_vecs[5],        h_vecs[6],       h_vecs[7],
+        set1_128(IV[0]), set1_128(IV[1]),  set1_128(IV[2]), set1_128(IV[3]),
+        counter_low_vec, counter_high_vec, block_len_vec,   block_flags_vec,
+    };
+    round_fn4(v, msg_vecs, 0);
+    round_fn4(v, msg_vecs, 1);
+    round_fn4(v, msg_vecs, 2);
+    round_fn4(v, msg_vecs, 3);
+    round_fn4(v, msg_vecs, 4);
+    round_fn4(v, msg_vecs, 5);
+    round_fn4(v, msg_vecs, 6);
+
+    if (all_active) {
+      for (size_t w = 0; w < 8; w++) {
+        h_vecs[w] = xor_128(v[w], v[w + 8]);
+      }
+    } else {
+      uint32x4_t keep = vld1q_u32(mask);
+      for (size_t w = 0; w < 8; w++) {
+        h_vecs[w] = vbslq_u32(keep, xor_128(v[w], v[w + 8]), h_vecs[w]);
+      }
+    }
+  }
+
+  transpose_vecs_128(&h_vecs[0]);
+  transpose_vecs_128(&h_vecs[4]);
+  for (size_t l = 0; l < n; l++) {
+    storeu_128(h_vecs[l], a[l].out);
+    storeu_128(h_vecs[4 + l], a[l].out + sizeof(uint32x4_t));
+  }
+}
