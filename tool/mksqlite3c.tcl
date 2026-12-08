@@ -27,6 +27,7 @@ set help {Usage: tclsh mksqlite3c.tcl <options>
    --nostatic     => Do not generate with compile-time modifiable linkage.
    --linemacros=?  => Emit #line directives into output or not. (? = 1 or 0)
    --useapicall   => Prepend functions with SQLITE_APICALL or SQLITE_CDECL.
+   --source-offsets => Write source line origins for coverage reports.
    --srcdir $SRC  => Specify the directory containing constituent sources.
    --help         => See this.
  The value setting options default to --linemacros=1 and '--srcdir tsrc' .
@@ -39,6 +40,7 @@ set help {Usage: tclsh mksqlite3c.tcl <options>
 
 set addstatic 1
 set linemacros 0
+set source_offsets 0
 set useapicall 0
 set enable_recover 0
 set doltlite 0
@@ -72,6 +74,8 @@ for {set i 0} {$i<[llength $argv]} {incr i} {
   } elseif {[regexp {^-?-linemacros(?:=([01]))?$} $x ma ulm]} {
     if {$ulm == ""} {set ulm 1}
     set linemacros $ulm
+  } elseif {[regexp {^-?-source-offsets$} $x]} {
+    set source_offsets 1
   } elseif {[regexp {^-?-useapicall$} $x]} {
     set useapicall 1
   } elseif {[regexp {^-?-srcdir$} $x]} {
@@ -113,7 +117,13 @@ set tmpfname "$fname.tmp-[pid]-[clock clicks]"
 set out [open $tmpfname {WRONLY CREAT EXCL}]
 # Force the output to use unix line endings, even on Windows.
 fconfigure $out -translation binary
+set offset_out {}
 try {
+if {$source_offsets} {
+  # Jim Tcl reports only flushed bytes in tell.
+  fconfigure $out -buffering none
+  set offset_out [open "$tmpfname.offsets" {WRONLY CREAT EXCL}]
+}
 set today [clock format [clock seconds] -format "%Y-%m-%d %H:%M:%S UTC" -gmt 1]
 puts $out [subst \
 {/******************************************************************************
@@ -352,7 +362,9 @@ proc section_comment {text} {
 proc copy_file {filename} {
   global seen_hdr available_hdr available_hdr_path varonly_hdr cdecllist out
   global addstatic linemacros useapicall srcdir skipstructs skipfns
-  global doltlite_external_remotes doltlite_extern_names
+  global doltlite_external_remotes doltlite_extern_names offset_out
+  set map_lines [expr {$offset_out ne "" && [file dirname $filename] eq $srcdir
+                       && [file extension $filename] eq ".c"}]
   set ln 0
   set tail [file tail $filename]
   section_comment "Begin file $tail"
@@ -367,6 +379,7 @@ proc copy_file {filename} {
   while {![eof $in]} {
     set line [string trimright [gets $in]]
     incr ln
+    if {$map_lines} {set offset [tell $out]}
     # doltlite: when re-inlining a header for the orig-prefixed storage block,
     # skip top-level aggregate definitions (struct/union/enum {...};) — they are
     # already defined by the earlier unprefixed inline and would redefine here.
@@ -375,6 +388,7 @@ proc copy_file {filename} {
       set depth [expr {[regexp -all {\{} $line] - [regexp -all {\}} $line]}]
       while {$depth>0 && ![eof $in]} {
         set sl [string trimright [gets $in]]
+        incr ln
         incr depth [expr {[regexp -all {\{} $sl] - [regexp -all {\}} $sl]}]
       }
       continue
@@ -390,6 +404,7 @@ proc copy_file {filename} {
       if {$hit} {
         while {![string match {*;*} $line] && ![eof $in]} {
           set line [string trimright [gets $in]]
+          incr ln
         }
         continue
       }
@@ -415,6 +430,7 @@ proc copy_file {filename} {
       }
       if {[info exists available_hdr($hdr)]} {
         if {$available_hdr($hdr)} {
+          set offset -1
           set available_hdr($hdr) 0
           section_comment "Include $hdr in the middle of $tail"
           if {[info exists available_hdr_path($hdr)]} {
@@ -526,6 +542,9 @@ proc copy_file {filename} {
       }
     } else {
       puts $out $line
+    }
+    if {$map_lines && $offset >= 0 && [tell $out] > $offset} {
+      puts $offset_out "$offset\t$tail\t$ln"
     }
   }
   close $in
@@ -1250,9 +1269,15 @@ puts $out \
 
 close $out
 set out {}
+if {$offset_out ne ""} {
+  close $offset_out
+  set offset_out {}
+  file rename -force "$tmpfname.offsets" "$fname.offsets"
+}
 file rename -force $tmpfname $fname
 } on error {msg opts} {
   if {$out ne ""} { catch {close $out} }
-  catch {file delete -force $tmpfname}
+  if {$offset_out ne ""} { catch {close $offset_out} }
+  catch {file delete -force $tmpfname "$tmpfname.offsets"}
   return -options $opts $msg
 }
