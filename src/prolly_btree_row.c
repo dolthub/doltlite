@@ -719,7 +719,8 @@ static int preserveCanonicalRowBytes(
       bReusedCurrent = 1;
     }
   }
-  if( !bReusedCurrent ){
+  if( !bReusedCurrent
+   && !(bSameKey && (!pCur->mmActive || pCur->mergeSrc==MERGE_SRC_TREE)) ){
     int nKeep = 0;
     rc = prollyBaseBytesOverPendingDelete(
         pCur, pKey, nKey, iKey,
@@ -824,12 +825,24 @@ int btreeCanonicalizeBlobKeyInsert(
       ** row written before the table gained a column and one written
       ** after it would differ in bytes while equal in value. */
       if( *pbKeyOnly ){
-        DoltliteRecordInfo ri;
-        doltliteRecordInfoInit(&ri);
-        *pbKeyOnly = doltliteParseRecordStrict(
-                         *ppStoredPayload, *pnStoredPayload, &ri)==SQLITE_OK
-                  && ri.nField<=nKeyField;
-        doltliteRecordInfoClear(&ri);
+        const u8 *pRec = *ppStoredPayload;
+        int nRec = *pnStoredPayload;
+        if( pRec && nRec>=2 && pRec[0]>=2 && pRec[0]<0x80 && pRec[0]<=nRec ){
+          int i, nHdr = pRec[0], nFld = 0;
+          for(i=1; i<nHdr; i++){
+            if( (pRec[i] & 0x80)==0 && ++nFld>nKeyField ){
+              *pbKeyOnly = 0;
+              break;
+            }
+          }
+        }
+        if( *pbKeyOnly ){
+          DoltliteRecordInfo ri;
+          doltliteRecordInfoInit(&ri);
+          *pbKeyOnly = doltliteParseRecordStrict(pRec, nRec, &ri)==SQLITE_OK
+                    && ri.nField<=nKeyField;
+          doltliteRecordInfoClear(&ri);
+        }
       }
     }else{
       *pbKeyOnly = 0;

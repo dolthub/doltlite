@@ -13,26 +13,29 @@ typedef struct ProllyMutMapEntry ProllyMutMapEntry;
 typedef struct ProllyMutMapIter ProllyMutMapIter;
 typedef struct ProllyMutMapBlock ProllyMutMapBlock;
 
+#define MUTMAP_INLINE_ENTRIES 4
+#define MUTMAP_INLINE_ARENA 384
+
 struct ProllyMutMapEntry {
-  u8 op;
-  u8 bValInline;
-  u8 bValHeap;
-  u8 bInTree;
-  int nKey;
   u8 *pKey;
-  u64 keyPrefix;
-  u32 keyHash;
-  int bornAt;
   u8 *pVal;
+  u64 keyPrefix;
+  int nKey;
   int nVal;
   int nValAlloc;
   /* Logical value is pVal[0..nVal) plus nZeroTail zeros never stored in pVal.
   ** Only intkey inserts create tails. */
-  i64 nZeroTail;
-  u8 aKeyInline[40];
+  int nZeroTail;
+  int bornAt;
+  u8 op;
+  u8 bValHeap;
+  u8 bInTree;
 };
 
-i64 prollyMutMapEntryIntKey(const ProllyMutMapEntry *e);
+static SQLITE_INLINE i64 prollyMutMapEntryIntKey(const ProllyMutMapEntry *e){
+  if( e->nKey != 8 || e->pKey == 0 ) return 0;
+  return (i64)(e->keyPrefix ^ ((u64)1 << 63));
+}
 
 typedef struct ProllyMutMapUndoRec ProllyMutMapUndoRec;
 struct ProllyMutMapUndoRec {
@@ -70,7 +73,8 @@ struct ProllyMutMap {
   /* aOrder has nOrderAlloc-nEntries unused slots at iOrderGap; aPos stores ranks. */
   int iOrderGap;
   int *aPos;
-  int *aHash;
+  u32 *aHash;
+  u32 *aKeyHash;
   int nHashAlloc;
   void *aSortScratch;
   int nSortScratchBytes;
@@ -95,6 +99,10 @@ struct ProllyMutMap {
   ProllyMutMapBlock *pBigArena;
   u64 nScanSkip;
   ProllyStats *pStats;
+  int nInlineArenaUsed;
+  /* Inline small-map backing storage (kept at end so init zeroes only header). */
+  ProllyMutMapEntry aInlineEntries[MUTMAP_INLINE_ENTRIES];
+  u8 aInlineArena[MUTMAP_INLINE_ARENA];
 };
 
 static SQLITE_INLINE int prollyMutMapOrderPhys(const ProllyMutMap *mm, int idx){
