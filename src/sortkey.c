@@ -852,8 +852,6 @@ int sortKeyFromInt64(i64 v, u8 *pOut, int *pnOut){
   return SQLITE_OK;
 }
 
-
-
 /* Decode a numeric sortkey payload (without leading SORTKEY_NUM tag).
 ** Returns 1 if REAL (written to *pReal and big-endian IEEE bytes to pBeBuf
 ** when non-NULL), or 0 if INTEGER (*pInt). */
@@ -948,16 +946,23 @@ static int sortKeyFieldParse(
     int nData = 0;
     for(;;){
       const u8 *pZero;
+      while( pos+1<nSortKey && pSortKey[pos]==zero && pSortKey[pos+1]==esc ){
+        nData++; pos += 2;
+      }
       if( pos>=nSortKey ) return -1;
-      pZero = (const u8*)memchr(pSortKey + pos, zero, (size_t)(nSortKey - pos));
-      if( pZero==0 ) return -1;
+      if( nSortKey - pos < 24 ){
+        const u8 *p = pSortKey + pos, *pEnd = pSortKey + nSortKey;
+        while( p<pEnd && *p!=zero ) p++;
+        if( p>=pEnd ) return -1;
+        pZero = p;
+      }else{
+        pZero = (const u8*)memchr(pSortKey + pos, zero, (size_t)(nSortKey - pos));
+        if( pZero==0 ) return -1;
+      }
       nData += (int)(pZero - (pSortKey + pos));
       pos = (int)(pZero - pSortKey);
       if( pos+1>=nSortKey ) return -1;
-      if( pSortKey[pos+1]==zero ){
-        pos += 2;
-        break;
-      }
+      if( pSortKey[pos+1]==zero ){ pos += 2; break; }
       if( pSortKey[pos+1]!=esc ) return -1;
       nData++;
       pos += 2;
@@ -1069,12 +1074,18 @@ int sortKeyFieldAt(
     int isTarget = (nField==iField);
     int decodeNow = isTarget || nField==hintLast || aSerial!=0;
     SortKeyField *pDst;
-    if( !decodeNow ){
+    if( !isTarget && nField!=hintLast ){
       int nextPos = sortKeySkipFastNumericOrNull(pSortKey, nSortKey, pos, desc);
       if( nextPos>0 ){
         if( iField<0 && nextPos>=nSortKey ){
           pos = sortKeyFieldParse(pSortKey, nSortKey, start, desc, 1, pField, pStats);
-          return pos<0 ? SQLITE_CORRUPT : SQLITE_OK;
+          if( pos<0 ) return SQLITE_CORRUPT;
+          if( aSerial ) aSerial[nField] = sortKeyFieldSerialClass(pField);
+          return SQLITE_OK;
+        }
+        if( aSerial ){
+          aSerial[nField] = (nextPos - start == 1)
+              ? 0 : sortKeyFastNumSerial(pSortKey + start + 1, desc);
         }
         pos = nextPos; nField++; continue;
       }
