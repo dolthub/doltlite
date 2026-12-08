@@ -25,16 +25,12 @@
 #define CS_SEG_GROUP_MAX  256
 #define CS_SEG_MAX_LEVEL  6
 
-#define CS_REFS_SEG_MIN   512
-#define CS_REFS_SEG_MAX   4096
-#define CS_REFS_SEG_CUT   (((u64)0x3FF)<<54)
-
 #define CS_CAT_SEG_MIN    4
 #define CS_CAT_SEG_MAX    128
 #define CS_CAT_SEG_CUT    0x1F
 
 static int csSegKindOk(u8 c){
-  return c==CS_SEG_REFS || c==CS_SEG_CATALOG;
+  return c==CS_SEG_CATALOG;
 }
 
 /* 0, or the segment's part: CS_SEG_PART_DATA or CS_SEG_PART_HEADER. */
@@ -217,172 +213,6 @@ static int csSegGet(
   *ppBlob = pOut;
   *pnBlob = (int)nTotal;
   return SQLITE_OK;
-}
-
-static int csRefsSegmentLen(const u8 *p, int n){
-  u64 h = 0;
-  int i;
-  if( n<=CS_REFS_SEG_MIN ) return n;
-  if( n>CS_REFS_SEG_MAX ) n = CS_REFS_SEG_MAX;
-  for(i=0; i<n; i++){
-    u64 x = ((u64)p[i] + 1) * 0x9E3779B97F4A7C15ull;
-    x ^= x>>32;
-    x *= 0xBF58476D1CE4E5B9ull;
-    h = (h<<1) + (x ^ (x>>29));
-    if( i>=CS_REFS_SEG_MIN && (h & CS_REFS_SEG_CUT)==0 ) return i+1;
-  }
-  return n;
-}
-
-/* The refs record this store last cut into segments, with where it was
-** cut. A segment's cut depends only on the segment's own bytes, so the
-** segments of an unchanged prefix, and those of an unchanged suffix once a
-** cut lands where an old one did, are the old ones: no need to find their
-** ends or hash them again. Each is still looked up, since a rolled-back
-** write leaves the cache naming chunks the store dropped. */
-typedef struct CsRefsSegCache CsRefsSegCache;
-struct CsRefsSegCache {
-  u8 *pBlob;
-  int nBlob;
-  int nSeg;
-  u32 *aSize;
-  ProllyHash *aHash;
-};
-
-void chunkStoreRefsSegCacheFree(ChunkStore *cs){
-  CsRefsSegCache *p = (CsRefsSegCache*)cs->pRefsSegCache;
-  if( p ){
-    sqlite3_free(p->pBlob);
-    sqlite3_free(p->aSize);
-    sqlite3_free(p->aHash);
-    sqlite3_free(p);
-    cs->pRefsSegCache = 0;
-  }
-}
-
-static void csRefsSegCacheSet(
-  ChunkStore *cs, const u8 *pBlob, int nBlob,
-  const u32 *aSize, const ProllyHash *aHash, int nSeg
-){
-  CsRefsSegCache *p = sqlite3_malloc(sizeof(*p));
-  chunkStoreRefsSegCacheFree(cs);
-  if( !p ) return;
-  p->pBlob = sqlite3_malloc(nBlob);
-  p->aSize = sqlite3_malloc64((sqlite3_uint64)nSeg*sizeof(*aSize));
-  p->aHash = sqlite3_malloc64((sqlite3_uint64)nSeg*sizeof(*aHash));
-  if( !p->pBlob || !p->aSize || !p->aHash ){
-    sqlite3_free(p->pBlob);
-    sqlite3_free(p->aSize);
-    sqlite3_free(p->aHash);
-    sqlite3_free(p);
-    return;
-  }
-  memcpy(p->pBlob, pBlob, nBlob);
-  memcpy(p->aSize, aSize, (size_t)nSeg*sizeof(*aSize));
-  memcpy(p->aHash, aHash, (size_t)nSeg*sizeof(*aHash));
-  p->nBlob = nBlob;
-  p->nSeg = nSeg;
-  cs->pRefsSegCache = p;
-}
-
-static int csRefsReuse(
-  ChunkStore *cs, const CsRefsSegCache *pOld, int iOld,
-  ProllyHash *aHash, u32 *aSize, int *pn, int *pOff
-){
-  int has = 0;
-  if( chunkStoreHas(cs, &pOld->aHash[iOld], &has)!=SQLITE_OK || !has ){
-    return 0;
-  }
-  aHash[*pn] = pOld->aHash[iOld];
-  aSize[*pn] = pOld->aSize[iOld];
-  (*pn)++;
-  *pOff += (int)pOld->aSize[iOld];
-  return 1;
-}
-
-static int csRefsStore(
-  ChunkStore *cs, const u8 *pBlob, int nBlob, ProllyHash *pOut
-){
-  const CsRefsSegCache *pOld = cs ? (CsRefsSegCache*)cs->pRefsSegCache : 0;
-  ProllyHash *aHash = 0;
-  u32 *aSize = 0;
-  u8 *aSeg = 0;
-  int n = 0, nAlloc, off = 0, rc = SQLITE_OK;
-  int nPre = 0, nSuf = 0, iOld = 0, oldOff = 0;
-
-  if( nBlob<=CS_SEG_INLINE_MAX ){
-    return csSegPutChunk(cs, pBlob, nBlob, pOut);
-  }
-  nAlloc = nBlob/CS_REFS_SEG_MIN + 1;
-  aHash = sqlite3_malloc64((sqlite3_uint64)nAlloc*sizeof(*aHash));
-  aSize = sqlite3_malloc64((sqlite3_uint64)nAlloc*sizeof(*aSize));
-  aSeg = sqlite3_malloc(CS_SEG_HDR + CS_REFS_SEG_MAX);
-  if( !aHash || !aSize || !aSeg ) rc = SQLITE_NOMEM;
-  if( rc==SQLITE_OK && pOld ){
-    int nMin = nBlob<pOld->nBlob ? nBlob : pOld->nBlob;
-    while( nPre<nMin && pBlob[nPre]==pOld->pBlob[nPre] ) nPre++;
-    while( nSuf<nMin-nPre
-        && pBlob[nBlob-1-nSuf]==pOld->pBlob[pOld->nBlob-1-nSuf] ) nSuf++;
-    while( iOld<pOld->nSeg && oldOff+(int)pOld->aSize[iOld]<=nPre
-        && csRefsReuse(cs, pOld, iOld, aHash, aSize, &n, &off) ){
-      oldOff += (int)pOld->aSize[iOld++];
-    }
-  }
-  while( rc==SQLITE_OK && off<nBlob ){
-    int nSeg;
-    if( pOld && nBlob-off<=nSuf ){
-      /* Past the changed bytes: once an old cut falls here, the old
-      ** segments from it on are the rest of the record. */
-      while( iOld<pOld->nSeg && pOld->nBlob-oldOff>nBlob-off ){
-        oldOff += (int)pOld->aSize[iOld++];
-      }
-      if( iOld<pOld->nSeg && pOld->nBlob-oldOff==nBlob-off
-       && csRefsReuse(cs, pOld, iOld, aHash, aSize, &n, &off) ){
-        oldOff += (int)pOld->aSize[iOld++];
-        continue;
-      }
-    }
-    nSeg = csRefsSegmentLen(pBlob+off, nBlob-off);
-    rc = csSegPutLeaf(cs, CS_SEG_REFS, CS_SEG_PART_DATA, aSeg, pBlob+off,
-                      nSeg, &aHash[n]);
-    aSize[n++] = (u32)nSeg;
-    off += nSeg;
-  }
-  if( rc==SQLITE_OK && cs ){
-    csRefsSegCacheSet(cs, pBlob, nBlob, aSize, aHash, n);
-  }
-  if( rc==SQLITE_OK ){
-    rc = csSegPutTree(cs, CS_SEG_REFS, aHash, aSize, n, pOut);
-  }
-  sqlite3_free(aHash);
-  sqlite3_free(aSize);
-  sqlite3_free(aSeg);
-  return rc;
-}
-
-int chunkStorePutRefsBlob(
-  ChunkStore *cs, const u8 *pBlob, int nBlob, ProllyHash *pOut
-){
-  int rc = csRefsStore(cs, pBlob, nBlob, pOut);
-#ifdef SQLITE_DEBUG
-  if( rc==SQLITE_OK ){
-    ProllyHash fresh;
-    assert( csRefsStore(0, pBlob, nBlob, &fresh)==SQLITE_OK
-         && prollyHashCompare(&fresh, pOut)==0 );
-  }
-#endif
-  return rc;
-}
-
-/* The address chunkStorePutRefsBlob() would give the record. */
-int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut){
-  return csRefsStore(0, pBlob, nBlob, pOut);
-}
-
-int chunkStoreGetRefsBlob(
-  ChunkStore *cs, const ProllyHash *pHash, u8 **ppBlob, int *pnBlob
-){
-  return csSegGet(cs, CS_SEG_REFS, pHash, ppBlob, pnBlob);
 }
 
 /* A catalog is cut between table entries, after an entry whose name says

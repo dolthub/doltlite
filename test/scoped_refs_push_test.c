@@ -95,7 +95,7 @@ static void test_file_pushed_sequences(void){
   memset(&next, 0, sizeof(next));
   if( pRemote ){
     check("file sequences: read refs", pRemote->xGetRefs(pRemote, &pBlob, &nBlob)==SQLITE_OK);
-    prollyHashCompute(pBlob, nBlob, &expected);
+    chunkStoreRefsAddress(pBlob, nBlob, &expected);
     check("file sequences: load refs", chunkStoreLoadRefsFromBlob(&next, pBlob, nBlob)==SQLITE_OK);
     sqlite3_free(pBlob);
     pBlob = 0;

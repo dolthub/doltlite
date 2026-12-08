@@ -3627,10 +3627,27 @@ static void run_refs_blob_corruption(void){
         && cs2.refs.nSequences==1);
   check("complete_refs_blob_preserves_sequence",
         refsTableGetSequence(&cs2.refs, "items")==99);
-  rc = doltliteEnumerateChunkChildren(
-      pBlob, nBlob, countChunkChild, &nChildren);
-  check("refs_walker_uses_complete_decoder",
-        rc==SQLITE_OK && nChildren==4);
+  {
+    ProllyHash root;
+    u8 *pNode = 0, *pBack = 0;
+    int nNode = 0, nBack = 0;
+    rc = chunkStorePutRefsBlob(&cs, pBlob, nBlob, &root);
+    check("refs_record_stores_as_a_map", rc==SQLITE_OK);
+    rc = chunkStoreGet(&cs, &root, &pNode, &nNode);
+    if( rc==SQLITE_OK ){
+      rc = doltliteEnumerateChunkChildren(pNode, nNode, countChunkChild,
+                                          &nChildren);
+    }
+    /* Every commit and working set a ref names, and nothing else. */
+    check("refs_walker_follows_the_map", rc==SQLITE_OK
+          && nChildren==2 + !prollyHashIsEmpty(&cs.refs.aBranches[0].commitHash)
+                          + !prollyHashIsEmpty(&cs.refs.aBranches[0].workingSetHash));
+    rc = chunkStoreGetRefsBlob(&cs, &root, &pBack, &nBack);
+    check("refs_map_reads_back_the_record",
+          rc==SQLITE_OK && nBack==nBlob && memcmp(pBack, pBlob, nBlob)==0);
+    sqlite3_free(pNode);
+    sqlite3_free(pBack);
+  }
 
   check("set_missing_default_branch",
         chunkStoreSetDefaultBranch(&cs, "missing")==SQLITE_OK);
@@ -5657,7 +5674,7 @@ static void run_chunk_walk_corruption(void){
     check("legacy_refs_v7_is_corrupt_to_chunk_walk", rc==SQLITE_CORRUPT);
     rc = doltliteEnumerateChunkChildren(currentRefsV8,
                                         (int)sizeof(currentRefsV8), 0, 0);
-    check("current_refs_v8_is_accepted_by_chunk_walk", rc==SQLITE_OK);
+    check("flat_refs_record_is_not_a_chunk", rc==SQLITE_CORRUPT);
   }
 }
 

@@ -49,7 +49,7 @@ doltlite_store_identity.sh
 doltlite_overflow.sh
 doltlite_table_identity.sh
 doltlite_lazy_default.sh
-doltlite_refs_segments.sh
+doltlite_refs_map.sh
 doltlite_catalog_segments.sh
 doltlite_conflict_store.sh
 doltlite_connect_branch.sh

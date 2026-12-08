@@ -171,7 +171,7 @@ run_test "corpus_v13_segmented_catalog" \
    SELECT v FROM wide_catalog_37;" \
   "60
 in a segment" "$OPEN_DB/main"
-run_test "corpus_v13_segmented_refs" \
+run_test "corpus_v13_long_tag_in_refs_map" \
   "SELECT length(message), message=printf('%06000d', 5), tagger
      FROM dolt_tags WHERE tag_name='v13-long';" \
   "6000|1|Long Tagger" "$OPEN_DB/main"

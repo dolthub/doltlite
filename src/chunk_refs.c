@@ -296,7 +296,15 @@ int chunkStoreRenameSequence(ChunkStore *cs, const char *zOld,
   if( csCaptureTxnSequences(cs) ) return SQLITE_NOMEM;
   i = csFindNamedRef(cs->refs.aSequences, cs->refs.nSequences,
                      (int)sizeof(SequenceRef), zOld);
-  if( i<0 ) return SQLITE_OK;
+  if( i<0 || strcmp(zOld, zNew)==0 ) return SQLITE_OK;
+  /* A merge replays a rename onto a store that may already count the new
+  ** name. Two counters for one table would let the lower one be read. */
+  if( csFindNamedRef(cs->refs.aSequences, cs->refs.nSequences,
+                     (int)sizeof(SequenceRef), zNew)>=0 ){
+    i64 iSeq = cs->refs.aSequences[i].iSeq;
+    chunkStoreDropSequence(cs, zOld);
+    return chunkStoreBumpSequence(cs, zNew, iSeq);
+  }
   zCopy = sqlite3_mprintf("%s", zNew);
   if( !zCopy ) return SQLITE_NOMEM;
   sqlite3_free(cs->refs.aSequences[i].zTableName);
@@ -442,7 +450,7 @@ static int refsAllocArray(void **ppArray, int n, sqlite3_uint64 nElem){
   return SQLITE_OK;
 }
 
-int csDecodeRefsV8(
+static int csDecodeRefsV8(
   const u8 *data,
   int nData,
   RefsTable *pRefs,

@@ -79,7 +79,6 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
     const u8 *aChild; int nChild, level; u8 kind;
     int part = chunkStoreSegmentPart(data, nData, &kind);
     if( part ){
-      if( kind==CS_SEG_REFS ) return CHUNK_REFS_SEGMENT;
       return part==CS_SEG_PART_HEADER ? CHUNK_CATALOG_HEADER
                                       : CHUNK_CATALOG_SEGMENT;
     }
@@ -98,10 +97,6 @@ DoltliteChunkType doltliteClassifyChunk(const u8 *data, int nData){
     if( catalogParseHeader(data, nData, &nTables, &pEntries) ){
       return CHUNK_CATALOG;
     }
-  }
-
-  if( nData >= 5 && data[0] == CS_REFS_FORMAT ){
-    return CHUNK_REFS;
   }
 
   return CHUNK_UNKNOWN;
@@ -285,18 +280,6 @@ static int enumerateWorkingSetChildren(
   return xChild(ctx, &h);
 }
 
-static int enumerateRefsChildren(
-  const u8 *data,
-  int nData,
-  DoltliteChildCb xChild,
-  void *ctx
-){
-  int rc = csDecodeRefsV8(data, nData, 0, 0, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  return csDecodeRefsV8(data, nData, 0, xChild, ctx);
-}
-
-/* A refs segment names nothing a walk can follow; a catalog segment does. */
 static int enumerateSegmentIndexChildren(
   const u8 *data,
   int nData,
@@ -346,8 +329,6 @@ int doltliteEnumerateChunkChildrenEx(
       return enumerateCatalogChildren(data, nData, xChild, ctx);
     case CHUNK_WORKING_SET:
       return enumerateWorkingSetChildren(data, nData, xChild, ctx);
-    case CHUNK_REFS:
-      return enumerateRefsChildren(data, nData, xChild, ctx);
     case CHUNK_OVERFLOW_INDEX:
       return enumerateOverflowIndexChildren(data, nData, xChild, xLeaf, ctx);
     case CHUNK_SEGMENT_INDEX:
@@ -355,7 +336,6 @@ int doltliteEnumerateChunkChildrenEx(
     case CHUNK_CATALOG_SEGMENT:
       return enumerateCatalogEntries(data+4, data+nData, -1, xChild, ctx);
     case CHUNK_OVERFLOW_DATA:
-    case CHUNK_REFS_SEGMENT:
     case CHUNK_CATALOG_HEADER:
       return SQLITE_OK;
     case CHUNK_UNKNOWN:

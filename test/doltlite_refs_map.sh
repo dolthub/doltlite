@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# A refs record too large for one chunk is stored in segments, so a write
-# stores the segment it changed and not every branch and tag again.
+# Refs are stored in a tree with an entry per ref, so a write stores the
+# nodes on the path to what it changed and not every branch and tag again.
 
 set -u
 
@@ -76,7 +76,7 @@ SELECT dolt_checkout('main');
 SELECT 'branches', count(*) FROM dolt_branches;
 SELECT 'tags', count(*) FROM dolt_tags;
 SELECT 'rows', count(*) FROM t;")
-check "ref_updates_land_in_a_segmented_record" "rows|1
+check "ref_updates_land_in_a_large_refs_map" "rows|1
 branches|400
 tags|0
 rows|100" "$out"
@@ -90,7 +90,7 @@ INSERT INTO t VALUES(2000);
 SELECT dolt_commit('-Am','more');
 SELECT dolt_push('origin','main');
 SELECT count(*) FROM dolt_remote_branches;")
-check "push_from_a_segmented_record" "2" "$out"
+check "push_from_a_large_refs_map" "2" "$out"
 
 C="$TMPROOT/c.db"
 many 300 "SELECT dolt_branch('remote-side-@');" | "$DOLTLITE" "$R" >/dev/null
@@ -101,7 +101,7 @@ SELECT count(*) FROM t;
 INSERT INTO t VALUES(3000);
 SELECT dolt_commit('-Am','from the clone');
 SELECT dolt_push('origin','main');")
-check "clone_and_push_against_a_segmented_remote" "302
+check "clone_and_push_against_a_large_refs_map" "302
 101" "$out"
 out=$(run "$DB" "
 SELECT dolt_pull('origin','main');
@@ -112,7 +112,7 @@ check "pull_sees_the_push" "102
 302" "$out"
 
 echo
-echo "doltlite_refs_segments: $pass passed, $fail failed"
+echo "doltlite_refs_map: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
   echo "FAILED:$FAILED_NAMES"
   exit 1

@@ -45,18 +45,34 @@ def chunk(data, digest):
     return names, body
 
 
+def first_working_set(data, refs):
+    """The working set of the first branch in the refs map's root leaf.
+
+    A branch's value is 3 (two addresses follow), its commit, its working
+    set, its position and a pad flag. The first such value whose working set
+    is a chunk in the file is the one.
+    """
+    at = refs.find(b"\x03")
+    while at >= 0:
+        tail = refs[at + 1 + 2 * HASH:at + 1 + 2 * HASH + 5]
+        if tail[:4] == b"\x00\x00\x00\x00" and tail[4:5] in (b"\x00", b"\x01"):
+            digest = bytes(refs[at + 1 + HASH:at + 1 + 2 * HASH])
+            try:
+                chunk(data, digest)
+                return digest
+            except SystemExit:
+                pass
+        at = refs.find(b"\x03", at + 1)
+    raise SystemExit("no branch working set in the refs map")
+
+
 def main():
     path, which = sys.argv[1], sys.argv[2]
     data = bytearray(open(path, "rb").read())
     root = data.rfind(b"\x02" + data[:8])
     manifest = data[root + 1:root + 1 + MANIFEST] if root >= 0 else data[:MANIFEST]
     _, refs = chunk(data, bytes(manifest[REFS_HASH_OFF:REFS_HASH_OFF + HASH]))
-    # version, default branch, branch count, then the first branch.
-    at = 1
-    at += 4 + struct.unpack_from("<I", refs, at)[0]
-    at += 4
-    at += 4 + struct.unpack_from("<I", refs, at)[0]
-    working_set = bytes(refs[at + HASH:at + 2 * HASH])
+    working_set = first_working_set(data, refs)
     names, body = chunk(data, working_set)
     if which == "staged-catalog":
         names, _ = chunk(data, bytes(body[WS_STAGED_OFF:WS_STAGED_OFF + HASH]))

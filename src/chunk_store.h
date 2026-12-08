@@ -323,7 +323,7 @@ struct ChunkStore {
   /* Recently read overflow data chunks; owned by prolly_overflow.c. */
   void *pOverflowCache;
   /* The last refs record stored in segments: see chunk_refs.c. */
-  void *pRefsSegCache;
+  void *pRefsMapCache;
   void *pCatalogSegCache;
   u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
@@ -567,14 +567,13 @@ int chunkStorePutRefsBlob(ChunkStore *cs, const u8 *pBlob, int nBlob,
 int chunkStoreGetRefsBlob(ChunkStore *cs, const ProllyHash *pHash,
                           u8 **ppBlob, int *pnBlob);
 int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
-void chunkStoreRefsSegCacheFree(ChunkStore *cs);
+void chunkStoreRefsMapCacheFree(ChunkStore *cs);
 void chunkStoreCatalogSegCacheFree(ChunkStore *cs);
 int chunkStorePutCatalog(ChunkStore *cs, const u8 *pBlob, int nBlob,
                          ProllyHash *pOut);
 int chunkStoreGetCatalog(ChunkStore *cs, const ProllyHash *pHash,
                          u8 **ppBlob, int *pnBlob);
 int chunkStoreCatalogAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
-#define CS_SEG_REFS        'R'
 #define CS_SEG_CATALOG     'C'
 #define CS_SEG_PART_DATA   'S'
 #define CS_SEG_PART_HEADER 'H'
