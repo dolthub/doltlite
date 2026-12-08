@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_btree_int.h"
+#include "prolly_xxhash.h"
 
 static int keyInfoHasLossyCollation(const KeyInfo *pKeyInfo){
   int i;
@@ -587,7 +588,9 @@ static int btCursorInsertBlobKey(
   u8 **ppCanon,
   const u8 **ppSortKey,
   int *pnSortKey,
-  ProllyMutMapEntry **ppInsertedEntry
+  ProllyMutMapEntry **ppInsertedEntry,
+  i64 *pRowid,
+  int *pbHasRowid
 ){
   int nKeyField = 0;
   int splitKey = 0;
@@ -611,39 +614,42 @@ static int btCursorInsertBlobKey(
    && pCur->pKeyInfo->nKeyField < pCur->pKeyInfo->nAllField ){
     nKeyField = (int)pCur->pKeyInfo->nKeyField;
     splitKey = 1;
-    /* The sort key alone rebuilds the key columns unless one of them
-    ** needs its record bytes. */
-    bKeyOnly = !isIndex && !storePayload
-            && !sortKeyRecordNeedsPayload(
-                  (const u8*)pPayload->pKey, (int)pPayload->nKey, nKeyField);
-    storePayload = 1;
-  }
-  /* Sort keys collapse INTEGER/integral REAL; keep the record if REAL type
-  ** must survive reconstruction. */
-  if( !storePayload
-   && sortKeyRecordNeedsPayload(
-        (const u8*)pPayload->pKey, (int)pPayload->nKey,
-        isIndex ? 0 : (splitKey ? nKeyField : 0)) ){
-    storePayload = 1;
   }
   CLEAR_CACHED_SEEK_KEY(pCur);
-  rc = sortKeyFromIntRecordLocal(
-      pCur, (const u8*)pPayload->pKey, (int)pPayload->nKey,
-      isIndex ? 0 : (splitKey ? nKeyField : 0),
-      aLocalSortKey, nLocalCap, &nSortKey);
-  if( rc==SQLITE_OK ){
-    pSortKey = aLocalSortKey;
-  }else if( rc==SQLITE_NOTFOUND ){
-    if( pCur->pSeekSortKey==pCur->aSeekSortKey ){
-      pCur->pSeekSortKey = 0;
-      pCur->nSeekSortKeyAlloc = 0;
+  {
+    const u8 *pRec = (const u8*)pPayload->pKey;
+    int nRec = (int)pPayload->nKey;
+    int nEncField = isIndex ? 0 : (splitKey ? nKeyField : 0);
+    int bHasReal = 0;
+    if( pRec && nRec>=2 && pRec[0]==2
+     && pRec[1]>=1 && pRec[1]<=9 && pRec[1]!=7 ){
+      rc = sortKeyFromIntRecordLocal(
+          pCur, pRec, nRec, nEncField, aLocalSortKey, nLocalCap, &nSortKey);
+      if( rc==SQLITE_OK ) pSortKey = aLocalSortKey;
+    }else{
+      rc = SQLITE_NOTFOUND;
     }
-    rc = sortKeyFromRecordPrefixCollBuffer(
-        (const u8*)pPayload->pKey, (int)pPayload->nKey,
-        isIndex ? 0 : (splitKey ? nKeyField : 0),
-        pCur->pKeyInfo,
-        &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc, &nSortKey);
-    pSortKey = pCur->pSeekSortKey;
+    if( rc==SQLITE_NOTFOUND ){
+      if( pCur->pSeekSortKey==pCur->aSeekSortKey ){
+        pCur->pSeekSortKey = 0;
+        pCur->nSeekSortKeyAlloc = 0;
+      }
+      rc = sortKeyFromRecordPrefixCollLocal(
+          pRec, nRec, nEncField, pCur->pKeyInfo,
+          aLocalSortKey, nLocalCap,
+          &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc,
+          &pSortKey, &nSortKey, &bHasReal);
+    }
+    if( splitKey ){
+      /* The sort key alone rebuilds the key columns unless one of them
+      ** needs its record bytes. */
+      bKeyOnly = !isIndex && !storePayload && !bHasReal;
+      storePayload = 1;
+    }else if( !storePayload && bHasReal ){
+      /* Sort keys collapse INTEGER/integral REAL; keep the record if REAL
+      ** type must survive reconstruction. */
+      storePayload = 1;
+    }
   }
   if( rc==SQLITE_OK ){
     const u8 *pCurrentKey = 0;
@@ -712,6 +718,16 @@ static int btCursorInsertBlobKey(
     if( rc==SQLITE_OK ){
       rc = doltliteBtreeNumericDescInsert(pCur, pSortKey, nSortKey);
     }
+  }
+  if( rc==SQLITE_OK && pRowid && pbHasRowid && !isIndex && pCur->pKeyInfo
+   && nSortKey>0
+   && (pCur->pKeyInfo->nKeyField!=1
+       || (pSortKey[0]!=SORTKEY_NUM && pSortKey[0]!=(u8)~SORTKEY_NUM)) ){
+    u64 h = ((u64)prollyXXH32(pSortKey, nSortKey, 0)<<32)
+          | (u64)prollyXXH32(pSortKey, nSortKey, 0x9e3779b9U);
+    h &= ((u64)1<<63)-1;
+    *pRowid = h ? (i64)h : 1;
+    *pbHasRowid = 1;
   }
   *ppSortKey = pSortKey;
   *pnSortKey = nSortKey;
@@ -800,7 +816,9 @@ static int btCursorInsertImpl(
   int flags,
   int seekResult,
   u8 **ppKeep,
-  u8 **ppCanon
+  u8 **ppCanon,
+  i64 *pRowid,
+  int *pbHasRowid
 ){
   int rc;
   const u8 *pInsertedPayload = 0;
@@ -833,7 +851,7 @@ static int btCursorInsertImpl(
     rc = btCursorInsertBlobKey(pCur, pPayload, flags, seekResult,
                                aLocalSortKey, (int)sizeof(aLocalSortKey),
                                ppKeep, ppCanon, &pSortKey, &nSortKey,
-                               &pInsertedEntry);
+                               &pInsertedEntry, pRowid, pbHasRowid);
   }
   if( rc!=SQLITE_OK ){
     return rc;
@@ -1022,11 +1040,13 @@ static int mutMapDeleteCursorKey(
                                     ppDelEntry);
 }
 
-int prollyBtCursorInsert(
+static int prollyBtCursorInsertWithRowid(
   BtCursor *pCur,
   const BtreePayload *pPayload,
   int flags,
-  int seekResult
+  int seekResult,
+  i64 *pRowid,
+  int *pbHasRowid
 ){
   u8 *pKeep = 0;
   u8 *pCanon = 0;
@@ -1036,10 +1056,41 @@ int prollyBtCursorInsert(
   }
   pCur->pBtree->bTxnWrote = 1;
   rc = btCursorInsertImpl(pCur, pPayload, flags, seekResult,
-                          &pKeep, &pCanon);
+                          &pKeep, &pCanon, pRowid, pbHasRowid);
   sqlite3_free(pKeep);
   sqlite3_free(pCanon);
   return rc;
+}
+
+int prollyBtCursorInsert(
+  BtCursor *pCur,
+  const BtreePayload *pPayload,
+  int flags,
+  int seekResult
+){
+  return prollyBtCursorInsertWithRowid(pCur, pPayload, flags, seekResult, 0, 0);
+}
+
+int doltliteBtreeInsertWithRowid(
+  BtCursor *pCur,
+  const BtreePayload *pPayload,
+  int flags,
+  int seekResult,
+  int bWantRowid,
+  i64 *pRowid,
+  int *pbHasRowid
+){
+  if( pbHasRowid ) *pbHasRowid = 0;
+  if( !pCur ) return SQLITE_OK;
+  if( pCur->pCurOps!=&prollyCursorOps ){
+    flags &= ~(BTREE_ISUPDATE|BTREE_REWRITE);
+    return btreeReadResult(pCur->pBtree,
+        pCur->pCurOps->xInsert(pCur, pPayload, flags, seekResult));
+  }
+  return btreeReadResult(pCur->pBtree,
+      prollyBtCursorInsertWithRowid(pCur, pPayload, flags, seekResult,
+                                    bWantRowid ? pRowid : 0,
+                                    bWantRowid ? pbHasRowid : 0));
 }
 
 int sqlite3BtreeInsert(
@@ -1048,12 +1099,7 @@ int sqlite3BtreeInsert(
   int flags,
   int seekResult
 ){
-  if( !pCur ) return SQLITE_OK;
-  if( pCur->pCurOps!=&prollyCursorOps ){
-    flags &= ~(BTREE_ISUPDATE|BTREE_REWRITE);
-  }
-  return btreeReadResult(pCur->pBtree,
-      pCur->pCurOps->xInsert(pCur, pPayload, flags, seekResult));
+  return doltliteBtreeInsertWithRowid(pCur, pPayload, flags, seekResult, 0, 0, 0);
 }
 
 static int captureDeleteCursorKey(

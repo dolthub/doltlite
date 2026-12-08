@@ -523,7 +523,199 @@ static void doltlite_tail_scalar(const doltlite_tail *t) {
   output_chaining_value(&output, t->out);
 }
 
-#if defined(__GNUC__)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+#include <arm_neon.h>
+
+INLINE uint32x4_t dl_neon_loadu(const uint8_t src[16]) {
+  return vreinterpretq_u32_u8(vld1q_u8(src));
+}
+
+INLINE void dl_neon_storeu(uint32x4_t src, uint8_t dest[16]) {
+  vst1q_u8(dest, vreinterpretq_u8_u32(src));
+}
+
+INLINE uint32x4_t dl_neon_rot16(uint32x4_t x) {
+  return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
+}
+
+INLINE uint32x4_t dl_neon_rot12(uint32x4_t x) {
+  return vsriq_n_u32(vshlq_n_u32(x, 20), x, 12);
+}
+
+INLINE uint32x4_t dl_neon_rot8(uint32x4_t x) {
+  static const uint8_t idx[16] = {1, 2, 3, 0, 5, 6, 7, 4,
+                                  9, 10, 11, 8, 13, 14, 15, 12};
+  return vreinterpretq_u32_u8(
+      vqtbl1q_u8(vreinterpretq_u8_u32(x), vld1q_u8(idx)));
+}
+
+INLINE uint32x4_t dl_neon_rot7(uint32x4_t x) {
+  return vsriq_n_u32(vshlq_n_u32(x, 25), x, 7);
+}
+
+INLINE void dl_neon_transpose4(uint32x4_t vecs[4]) {
+  uint32x4x2_t rows01 = vtrnq_u32(vecs[0], vecs[1]);
+  uint32x4x2_t rows23 = vtrnq_u32(vecs[2], vecs[3]);
+  vecs[0] = vcombine_u32(vget_low_u32(rows01.val[0]), vget_low_u32(rows23.val[0]));
+  vecs[1] = vcombine_u32(vget_low_u32(rows01.val[1]), vget_low_u32(rows23.val[1]));
+  vecs[2] = vcombine_u32(vget_high_u32(rows01.val[0]), vget_high_u32(rows23.val[0]));
+  vecs[3] = vcombine_u32(vget_high_u32(rows01.val[1]), vget_high_u32(rows23.val[1]));
+}
+
+INLINE void dl_neon_round(uint32x4_t v[16], const uint32x4_t m[16],
+                          size_t r) {
+  const uint8_t *z = MSG_SCHEDULE[r];
+  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[0]]), v[4]);
+  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[2]]), v[5]);
+  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[4]]), v[6]);
+  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[6]]), v[7]);
+  v[12] = dl_neon_rot16(veorq_u32(v[12], v[0]));
+  v[13] = dl_neon_rot16(veorq_u32(v[13], v[1]));
+  v[14] = dl_neon_rot16(veorq_u32(v[14], v[2]));
+  v[15] = dl_neon_rot16(veorq_u32(v[15], v[3]));
+  v[8] = vaddq_u32(v[8], v[12]);
+  v[9] = vaddq_u32(v[9], v[13]);
+  v[10] = vaddq_u32(v[10], v[14]);
+  v[11] = vaddq_u32(v[11], v[15]);
+  v[4] = dl_neon_rot12(veorq_u32(v[4], v[8]));
+  v[5] = dl_neon_rot12(veorq_u32(v[5], v[9]));
+  v[6] = dl_neon_rot12(veorq_u32(v[6], v[10]));
+  v[7] = dl_neon_rot12(veorq_u32(v[7], v[11]));
+  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[1]]), v[4]);
+  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[3]]), v[5]);
+  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[5]]), v[6]);
+  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[7]]), v[7]);
+  v[12] = dl_neon_rot8(veorq_u32(v[12], v[0]));
+  v[13] = dl_neon_rot8(veorq_u32(v[13], v[1]));
+  v[14] = dl_neon_rot8(veorq_u32(v[14], v[2]));
+  v[15] = dl_neon_rot8(veorq_u32(v[15], v[3]));
+  v[8] = vaddq_u32(v[8], v[12]);
+  v[9] = vaddq_u32(v[9], v[13]);
+  v[10] = vaddq_u32(v[10], v[14]);
+  v[11] = vaddq_u32(v[11], v[15]);
+  v[4] = dl_neon_rot7(veorq_u32(v[4], v[8]));
+  v[5] = dl_neon_rot7(veorq_u32(v[5], v[9]));
+  v[6] = dl_neon_rot7(veorq_u32(v[6], v[10]));
+  v[7] = dl_neon_rot7(veorq_u32(v[7], v[11]));
+
+  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[8]]), v[5]);
+  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[10]]), v[6]);
+  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[12]]), v[7]);
+  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[14]]), v[4]);
+  v[15] = dl_neon_rot16(veorq_u32(v[15], v[0]));
+  v[12] = dl_neon_rot16(veorq_u32(v[12], v[1]));
+  v[13] = dl_neon_rot16(veorq_u32(v[13], v[2]));
+  v[14] = dl_neon_rot16(veorq_u32(v[14], v[3]));
+  v[10] = vaddq_u32(v[10], v[15]);
+  v[11] = vaddq_u32(v[11], v[12]);
+  v[8] = vaddq_u32(v[8], v[13]);
+  v[9] = vaddq_u32(v[9], v[14]);
+  v[5] = dl_neon_rot12(veorq_u32(v[5], v[10]));
+  v[6] = dl_neon_rot12(veorq_u32(v[6], v[11]));
+  v[7] = dl_neon_rot12(veorq_u32(v[7], v[8]));
+  v[4] = dl_neon_rot12(veorq_u32(v[4], v[9]));
+  v[0] = vaddq_u32(vaddq_u32(v[0], m[z[9]]), v[5]);
+  v[1] = vaddq_u32(vaddq_u32(v[1], m[z[11]]), v[6]);
+  v[2] = vaddq_u32(vaddq_u32(v[2], m[z[13]]), v[7]);
+  v[3] = vaddq_u32(vaddq_u32(v[3], m[z[15]]), v[4]);
+  v[15] = dl_neon_rot8(veorq_u32(v[15], v[0]));
+  v[12] = dl_neon_rot8(veorq_u32(v[12], v[1]));
+  v[13] = dl_neon_rot8(veorq_u32(v[13], v[2]));
+  v[14] = dl_neon_rot8(veorq_u32(v[14], v[3]));
+  v[10] = vaddq_u32(v[10], v[15]);
+  v[11] = vaddq_u32(v[11], v[12]);
+  v[8] = vaddq_u32(v[8], v[13]);
+  v[9] = vaddq_u32(v[9], v[14]);
+  v[5] = dl_neon_rot7(veorq_u32(v[5], v[10]));
+  v[6] = dl_neon_rot7(veorq_u32(v[6], v[11]));
+  v[7] = dl_neon_rot7(veorq_u32(v[7], v[8]));
+  v[4] = dl_neon_rot7(veorq_u32(v[4], v[9]));
+}
+
+static void doltlite_compress4(uint32x4_t cv[8], const uint8_t *const blk[4],
+                               const uint32_t block_len[4],
+                               const uint32_t counter[4],
+                               const uint32_t flags[4],
+                               const uint32_t mask[4]) {
+  uint32x4_t m[16];
+  uint32x4_t s[16];
+  uint32x4_t keep = vld1q_u32(mask);
+  size_t w;
+  for (w = 0; w < 4; w++) {
+    m[4 * w + 0] = dl_neon_loadu(blk[0] + 16 * w);
+    m[4 * w + 1] = dl_neon_loadu(blk[1] + 16 * w);
+    m[4 * w + 2] = dl_neon_loadu(blk[2] + 16 * w);
+    m[4 * w + 3] = dl_neon_loadu(blk[3] + 16 * w);
+    dl_neon_transpose4(&m[4 * w]);
+  }
+  for (w = 0; w < 8; w++) s[w] = cv[w];
+  for (w = 0; w < 4; w++) s[8 + w] = vdupq_n_u32(IV[w]);
+  s[12] = vld1q_u32(counter);
+  s[13] = vdupq_n_u32(0);
+  s[14] = vld1q_u32(block_len);
+  s[15] = vld1q_u32(flags);
+  dl_neon_round(s, m, 0);
+  dl_neon_round(s, m, 1);
+  dl_neon_round(s, m, 2);
+  dl_neon_round(s, m, 3);
+  dl_neon_round(s, m, 4);
+  dl_neon_round(s, m, 5);
+  dl_neon_round(s, m, 6);
+  for (w = 0; w < 8; w++) {
+    cv[w] = vbslq_u32(keep, veorq_u32(s[w], s[w + 8]), cv[w]);
+  }
+}
+
+/* a[] is ordered longest first, so a lane only ever idles after its own
+** chunk has ended. An idle lane compresses zeros and keeps its value. */
+static void doltlite_tails4(const doltlite_tail *a, size_t n) {
+  static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
+  uint8_t pad[4][BLAKE3_BLOCK_LEN];
+  uint32x4_t cv[8];
+  size_t blocks[4];
+  size_t b, l, w;
+  for (w = 0; w < 8; w++) cv[w] = vdupq_n_u32(IV[w]);
+  for (l = 0; l < 4; l++) {
+    blocks[l] = l < n ? (a[l].len + BLAKE3_BLOCK_LEN - 1) / BLAKE3_BLOCK_LEN : 0;
+  }
+  for (b = 0; b < blocks[0]; b++) {
+    const uint8_t *blk[4];
+    uint32_t block_len[4], counter[4], flags[4], mask[4];
+    for (l = 0; l < 4; l++) {
+      size_t rem;
+      if (b >= blocks[l]) {
+        blk[l] = zeros;
+        block_len[l] = 0;
+        counter[l] = 0;
+        flags[l] = 0;
+        mask[l] = 0;
+        continue;
+      }
+      rem = a[l].len - b * BLAKE3_BLOCK_LEN;
+      if (rem >= BLAKE3_BLOCK_LEN) {
+        blk[l] = a[l].p + b * BLAKE3_BLOCK_LEN;
+        block_len[l] = BLAKE3_BLOCK_LEN;
+      } else {
+        memcpy(pad[l], a[l].p + b * BLAKE3_BLOCK_LEN, rem);
+        memset(pad[l] + rem, 0, BLAKE3_BLOCK_LEN - rem);
+        blk[l] = pad[l];
+        block_len[l] = (uint32_t)rem;
+      }
+      counter[l] = (uint32_t)a[l].counter;
+      flags[l] = (b == 0 ? CHUNK_START : 0) | (b + 1 == blocks[l] ? CHUNK_END : 0);
+      mask[l] = 0xffffffffu;
+    }
+    doltlite_compress4(cv, blk, block_len, counter, flags, mask);
+  }
+  dl_neon_transpose4(&cv[0]);
+  dl_neon_transpose4(&cv[4]);
+  for (l = 0; l < n; l++) {
+    dl_neon_storeu(cv[l], a[l].out);
+    dl_neon_storeu(cv[4 + l], a[l].out + 16);
+  }
+}
+#define DOLTLITE_HAVE_TAILS4 1
+#elif defined(__GNUC__)
 /* hash_many() starts every lane from one key and runs every lane for the
 ** same number of whole blocks, which a set of partial chunks does not offer.
 ** This compresses one block in each of four independent chunk states. */
@@ -622,11 +814,12 @@ static void doltlite_tails4(const doltlite_tail *a, size_t n) {
     for (w = 0; w < 8; w++) store32(a[l].out + 4 * w, cv[w][l]);
   }
 }
+#define DOLTLITE_HAVE_TAILS4 1
 #endif
 
 static void doltlite_hash_tails(doltlite_tail *a, size_t n) {
   size_t i = 0;
-#if defined(__GNUC__)
+#ifdef DOLTLITE_HAVE_TAILS4
   size_t j;
   for (i = 1; i < n; i++) {
     doltlite_tail t = a[i];
