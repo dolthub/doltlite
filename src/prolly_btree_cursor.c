@@ -222,15 +222,24 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
   ProllyCursorLevel *pLevel;
   ProllyNode *pNode;
   ProllyMutMap *pMap = pCur->pMutMap;
+  int isBothTail;
   int rc;
   if( pCur->eState!=CURSOR_VALID
    || pCur->pCur.eState!=PROLLY_CURSOR_VALID
    || !pCur->mmActive || !pMap
-   || pCur->mergeSrc!=MERGE_SRC_TREE || pCur->mergeStepDir<=0
-   || pCur->mmPhysActive || pCur->mmIdx<0 || pMap->orderDirty
+   || pCur->mmPhysActive || pCur->mmIdx<0
    || pCur->deferredTreeSeek || pCur->deferredMergedSeek
    || pCur->cachedPayloadOwned || pCur->pCachedFrom
    || pCur->pgnoRoot==1 || (pCur->curFlags & BTCF_AtLast) ){
+    return SQLITE_NOTFOUND;
+  }
+  isBothTail = (pCur->mergeSrc==MERGE_SRC_BOTH
+                && pCur->mmIdx==pMap->nEntries-1
+                && (!pMap->orderDirty || pMap->appendSorted));
+  if( !isBothTail
+   && (pCur->mergeSrc!=MERGE_SRC_TREE || pCur->mergeStepDir<=0
+       || (pMap->orderDirty
+           && !(pMap->appendSorted && pCur->mmIdx==pMap->nEntries))) ){
     return SQLITE_NOTFOUND;
   }
   pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel];
@@ -239,7 +248,11 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
   rc = prollyCursorCheckInterrupt(pCur);
   if( rc!=SQLITE_OK ) return rc;
   pLevel->idx++;
-  if( pCur->mmIdx<pMap->nEntries
+  if( isBothTail ){
+    pCur->mmIdx = pMap->nEntries;
+    pCur->mergeSrc = MERGE_SRC_TREE;
+    pCur->mergeStepDir = 1;
+  }else if( pCur->mmIdx<pMap->nEntries
    && mergeCompare(pCur, &pMap->aEntries[prollyMutMapOrderPhys(pMap, pCur->mmIdx)])>=0 ){
     pLevel->idx--;
     return SQLITE_NOTFOUND;
@@ -1078,6 +1091,7 @@ void sqlite3BtreeCursorUnpin(BtCursor *pCur){
 
 void prollyBtCursorCursorHintFlags(BtCursor *pCur, unsigned x){
   pCur->hints = (u8)(x & 0xFF);
+  pCur->eqSeekMatch = 0;
 }
 void sqlite3BtreeCursorHintFlags(BtCursor *pCur, unsigned x){
   pCur->pCurOps->xCursorHintFlags(pCur, x);

@@ -123,7 +123,7 @@ int prollyBtCursorTableMoveto(
   CLEAR_CACHED_COMPARE_KEY(pCur);
   pCur->curFlags &= ~BTCF_DeleteKey;
 
-  pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+  pTE = cursorTableEntry(pCur);
   if( pTE && pTE->pPending && pCur->pMutMap!=(ProllyMutMap*)pTE->pPending ){
     pCur->pMutMap = (ProllyMutMap*)pTE->pPending;
   }
@@ -136,24 +136,17 @@ int prollyBtCursorTableMoveto(
       && pCur->pBtree->db
       && !pCur->pBtree->db->autoCommit
       && pCur->pBtree->db->pSavepoint==0;
-    if( rootIsEmpty
-     && pCur->pMutMap->isIntKey
+    if( pCur->pMutMap->isIntKey
      && pCur->pMutMap->appendSorted
      && intKey > prollyMutMapEntryIntKey(
                   &pCur->pMutMap->aEntries[pCur->pMutMap->nEntries-1])
-    ){
-      goto table_moveto_deferred_miss;
-    }
-    if( canUseAppendSeekFloor
-     && pTE
-     && pTE->appendSeekFloorValid
-     && prollyHashCompare(&pTE->root, &pTE->appendSeekRoot)==0
-     && pCur->pMutMap->isIntKey
-     && pCur->pMutMap->appendSorted
-     && intKey >= pTE->appendSeekFloor
-     && intKey > prollyMutMapEntryIntKey(
-                  &pCur->pMutMap->aEntries[pCur->pMutMap->nEntries-1])
-    ){
+     && (rootIsEmpty
+         || (canUseAppendSeekFloor && pTE && pTE->appendSeekFloorValid
+             && prollyHashCompare(&pTE->root, &pTE->appendSeekRoot)==0
+             && intKey >= pTE->appendSeekFloor)) ){
+      pCur->mmExactMiss = 1;
+      pCur->mmMissGeneration = pCur->pMutMap->generation;
+      pCur->mmMissIntKey = intKey;
       goto table_moveto_deferred_miss;
     }
     rc = prollyMutMapFindRc(pCur->pMutMap, 0, 0, intKey, &pEntry);
@@ -337,7 +330,7 @@ static int findMatchingMutMapEntry(
   *ppMatch = 0;
   *pCmp = 0;
   *pEqSeen = 0;
-  if( !pMap || prollyMutMapIsEmpty(pMap) ){
+  if( !pMap || pMap->nInserts==0 ){
     return SQLITE_OK;
   }
 
@@ -428,7 +421,7 @@ static int scanMutMapForCustomCollation(
 
   *ppMatch = 0;
   *pCmp = 0;
-  if( !pMap || prollyMutMapIsEmpty(pMap) || pMap->isIntKey ){
+  if( !pMap || pMap->nInserts==0 || pMap->isIntKey ){
     return SQLITE_OK;
   }
 
@@ -1178,7 +1171,7 @@ static int keyAboveLoadedRoot(BtCursor *pCur, const u8 *pKey, int nKey){
 static struct TableEntry *syncCursorRootAndMutMap(BtCursor *pCur){
   struct TableEntry *pTE;
   PROLLY_ASSERT_CURSOR_OWNED(pCur);
-  pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
+  pTE = cursorTableEntry(pCur);
   if( pTE ){
     pCur->pCur.root = pTE->root;
     pCur->pMutMap = (ProllyMutMap*)pTE->pPending;
@@ -1280,6 +1273,7 @@ static int indexMovetoCleanPrefixTree(
     *pRes = pIdxKey->default_rc;
     pCur->eState = CURSOR_VALID;
     cacheCurrentTreePayloadInline(pCur);
+    if( cursorHasHintInline(pCur, BTREE_SEEK_EQ) ) pCur->eqSeekMatch = 1;
     *pDone = 1;
     return SQLITE_OK;
   }
@@ -1294,6 +1288,7 @@ static int indexMovetoCleanPrefixTree(
         *pRes = pIdxKey->default_rc;
         pCur->eState = CURSOR_VALID;
         cacheCurrentTreePayloadInline(pCur);
+        if( cursorHasHintInline(pCur, BTREE_SEEK_EQ) ) pCur->eqSeekMatch = 1;
         *pDone = 1;
       }
       return SQLITE_OK;
@@ -1302,6 +1297,7 @@ static int indexMovetoCleanPrefixTree(
     *pRes = 1;
     pCur->eState = CURSOR_VALID;
     cacheCurrentTreePayloadInline(pCur);
+    if( cursorHasHintInline(pCur, BTREE_SEEK_EQ) ) pCur->eqSeekMatch = -1;
     *pDone = 1;
     return SQLITE_OK;
   }
@@ -1332,9 +1328,9 @@ static int indexMovetoFindMutCandidate(
   int mutFromCursorMap = 0;
   int rc;
 
-  if( !((pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
+  if( !((pCur->pMutMap && pCur->pMutMap->nInserts>0)
       || (pPending && pPending!=pCur->pMutMap
-          && !prollyMutMapIsEmpty(pPending)))
+          && pPending->nInserts>0))
    || (treeFound && treeCmp==0)
    || (pIdxKey->default_rc==0
        && cursorIsExactFullKey(pCur, (int)pIdxKey->nField, exactMutMapKey)) ){
@@ -1537,8 +1533,13 @@ static int prollyIndexMoveto(
       *pRes = treeCmp;
       if( treeEqSeen ) pIdxKey->eqSeen = 1;
       assert( pIdxKey->default_rc>=0 || treeCmp!=-1 || pIdxKey->eqSeen );
+      if( !treeEqSeen && !pIdxKey->eqSeen
+       && cursorHasHintInline(pCur, BTREE_SEEK_EQ) ){
+        pCur->eState = CURSOR_INVALID;
+        return SQLITE_OK;
+      }
       /* Prefix seek may land on a tree row overwritten this txn. */
-      if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
+      if( pCur->pMutMap && pCur->pMutMap->nInserts>0 ){
         const u8 *pTreeKey = 0;
         int nTreeKey = 0;
         ProllyMutMapEntry *mmE = 0;

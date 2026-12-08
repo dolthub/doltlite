@@ -692,6 +692,11 @@ int pushSavepoint(Btree *pBtree, int bStatement){
   pState->zBranch = sqlite3_mprintf("%s",
       pBtree->zBranch ? pBtree->zBranch : "main");
   if( !pState->zBranch ) return SQLITE_NOMEM;
+  rc = doltliteBtreeFlushPendingSequences(pBtree);
+  if( rc!=SQLITE_OK ){
+    freeSavepointTables(pState);
+    return rc;
+  }
   rc = captureSavepointSessionState(pBtree, pState);
   if( rc!=SQLITE_OK ){
     freeSavepointTables(pState);
@@ -778,6 +783,7 @@ void btreeDiscardAllSavepoints(Btree *p){
     freeSavepointTables(&p->aSavepointTables[j]);
   }
   p->nSavepoint = 0;
+  doltliteBtreeClearPendingSequence(p, 0);
 }
 
 static int rollbackAllSavepoints(Btree *p, BtShared *pBt){
@@ -917,6 +923,7 @@ static int rollbackNamedSavepoint(Btree *p, BtShared *pBt, int iSavepoint){
     }
   }
   restoreSavepointSessionState(p, pState);
+  doltliteBtreeClearPendingSequence(p, 0);
   p->bSchemaChangedTxn = pState->bSchemaChangedTxn;
   p->bMasterRootChangedTxn = pState->bMasterRootChangedTxn;
   p->bTxnWrote = pState->bTxnWrote;

@@ -854,6 +854,7 @@ static int btreeOpenLoadInitialState(
     btreeApplyBranchStateToSession(p, pState, 0);
   }
   p->bDeferredOpen = bDeferredOpen;
+  if( bDeferredOpen && db ) db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
   p->bDeferredDefaultBranch = pBt->pStore->openPending && !zBranchFromPath;
   p->bDeferredRevision = (pBt->pStore->openPending || bDeferredRevision)
                       && zBranchFromPath;
@@ -986,6 +987,7 @@ static int prollyBtreeOpenImpl(
   }
   if( rc!=SQLITE_OK && chunkStoreOriginSourceEnabled(pBt->pStore) ){
     p->bDeferredRegister = 1;
+    if( db ) db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
   }
 
   p->iLoadedRefreshGen = pBt->pStore->refreshGen;
@@ -1002,6 +1004,7 @@ static int prollyBtreeOpenImpl(
     }
     p->pendingEngineFlags = flags;
     p->pendingEngineVfsFlags = target.vfsFlags;
+    if( db ) db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
   }
   releaseOpenStoreFilename(target.zStoreFilename, target.bStoreUri);
   sqlite3_free(target.zSharedFilename);
@@ -1152,6 +1155,26 @@ int doltliteBtreeRunDeferredWork(sqlite3 *db){
   if( rc==SQLITE_OK && pMain && sqlite3BtreeIsDoltliteFormat(pMain)
    && pMain->bDeferredRegister ){
     rc = doltliteRegister(db);
+  }
+  if( rc==SQLITE_OK ){
+    int bStillPending = 0;
+    for(i=0; i<db->nDb; i++){
+      Btree *p = db->aDb[i].pBt;
+      if( !p ) continue;
+      if( sqlite3BtreeIsDeferred(p)
+       || (p->zPendingEngineFilename && !p->pOrigBtree
+           && !p->pBt->pStore->file.pFile) ){
+        bStillPending = 1;
+        break;
+      }
+    }
+    if( !bStillPending && pMain && sqlite3BtreeIsDoltliteFormat(pMain)
+     && pMain->bDeferredRegister ){
+      bStillPending = 1;
+    }
+    if( !bStillPending ){
+      db->mDoltlitePending &= (u8)~DOLTLITE_PEND_DEFERRED_WORK;
+    }
   }
   if( rc!=SQLITE_OK ){
     char *zErr = doltliteTakeChunkSourceError(db, 0);

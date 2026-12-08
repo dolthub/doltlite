@@ -554,6 +554,7 @@ static int remoteSqlSelectLazyRevision(
     pBtree->headCommit = commitHash;
     pBtree->isDetached = 0;
     pBtree->bDeferredOpen = 1;
+    if( db ) db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
     return SQLITE_OK;
   }
 
@@ -866,6 +867,7 @@ static void cloneFinalizeLazy(
   savedDeferredOpen = pBtree->bDeferredOpen;
   bSavedDeferred = 1;
   pBtree->bDeferredOpen = 1;
+  if( db ) db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
   if( pOpts->zRevision ){
     rc = remoteSqlSelectLazyRevision(db, pBtree, cs, pOpts->zRevision);
   }else{
@@ -916,7 +918,12 @@ static void cloneFinalizeLazy(
   return;
 
 lazy_fail:
-  if( bSavedDeferred ) pBtree->bDeferredOpen = savedDeferredOpen;
+  if( bSavedDeferred ){
+    pBtree->bDeferredOpen = savedDeferredOpen;
+    if( savedDeferredOpen && db ){
+      db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
+    }
+  }
   if( bEnabledOrigin ) doltliteOriginSourceDisable(cs);
   remoteSqlFailAfterCloneCommit(ctx, db, cs, pSavedState, rc,
                                 "failed to initialize lazy clone");

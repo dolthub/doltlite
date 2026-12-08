@@ -701,6 +701,15 @@ int sqlite3BtreeProllyCachedIndexKeyCompare(
     if( (pCur->hints & BTREE_SEEK_EQ)!=0
      && pCur->nEqProbeSortKey>0
      && pCur->nEqProbeKeyField==(int)pIdxKey->nField ){
+      if( pCur->eqSeekMatch!=0 ){
+        if( pCur->eqSeekMatch>0 ){
+          pIdxKey->eqSeen = 1;
+          *pRes = pIdxKey->default_rc;
+        }else{
+          *pRes = 1;
+        }
+        return SQLITE_OK;
+      }
       pProbe = pCur->pSeekSortKey;
       nProbe = pCur->nEqProbeSortKey;
     }else if( pCur->nCompareSortKey>0

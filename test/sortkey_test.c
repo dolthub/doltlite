@@ -1211,7 +1211,7 @@ static void testFieldAtAndOffsetFastPaths(void){
             && f.iVal==9223372036854775807LL);
       sqlite3_free(pSmall);
     }
-    /* aSerial populated alongside iField==-1 without double-parse. */
+    /* aSerial populated alongside iField==-1: fast numeric prefix skipped inline. */
     {
       u32 aSer[3] = {0, 0, 0};
       memset(&stats, 0, sizeof(stats));
@@ -1219,9 +1219,128 @@ static void testFieldAtAndOffsetFastPaths(void){
             sortKeyFieldAt(aKey, n0 + n1 + n2, pKi, -1, &f, aSer, &stats)==SQLITE_OK
             && aSer[0]==6 && aSer[1]==6 && aSer[2]==6
             && f.iVal==9223372036854775807LL
-            && stats.nSortKeyParse==3);
+            && stats.nSortKeyParse==1);
     }
     sqlite3_free(pKi);
+  }
+
+  /* 1b. aSerial with NULL, REAL (float/Inf), INT, wide INT, DESC, and BLOB/TEXT. */
+  {
+    u8 aFlags[6] = { 0, KEYINFO_ORDER_DESC, 0, KEYINFO_ORDER_DESC, 0, 0 };
+    KeyInfo *pKi = allocKeyInfo(6, aFlags);
+    /* Build 6-col record: (NULL, 3.5, 42, -2.25, 9223372036854775807, X'00000000000000000000000000001234') */
+    u8 aRec[64];
+    int nRec = 0;
+    double d1 = 3.5, d3 = -2.25;
+    u64 u1, u3;
+    u8 *pKey = 0;
+    int nKey = 0;
+    u32 aSer[6] = {99, 99, 99, 99, 99, 99};
+    SortKeyField f;
+    ProllyStats stats;
+    u8 aDecoded[16];
+    memcpy(&u1, &d1, 8);
+    memcpy(&u3, &d3, 8);
+    aRec[nRec++] = 7; /* hdr len */
+    aRec[nRec++] = 0; /* NULL */
+    aRec[nRec++] = 7; /* REAL 3.5 */
+    aRec[nRec++] = 1; /* INT 42 */
+    aRec[nRec++] = 7; /* REAL -2.25 */
+    aRec[nRec++] = 6; /* INT64_MAX (18B wide) */
+    aRec[nRec++] = 12 + 2*16; /* 16-byte BLOB */
+    for(int b=7; b>=0; b--) aRec[nRec++] = (u8)(u1 >> (b*8));
+    aRec[nRec++] = 42;
+    for(int b=7; b>=0; b--) aRec[nRec++] = (u8)(u3 >> (b*8));
+    aRec[nRec++] = 0x7f;
+    for(int b=0; b<7; b++) aRec[nRec++] = 0xff;
+    for(int b=0; b<14; b++) aRec[nRec++] = 0x00;
+    aRec[nRec++] = 0x12; aRec[nRec++] = 0x34;
+    check("aserial_mixed_encode",
+          sortKeyFromRecordPrefixColl(aRec, nRec, 0, pKi, &pKey, &nKey)==SQLITE_OK);
+    memset(&stats, 0, sizeof(stats));
+    check("aserial_mixed_fieldat",
+          sortKeyFieldAt(pKey, nKey, pKi, 5, &f, aSer, &stats)==SQLITE_OK
+          && aSer[0]==0 && aSer[1]==7 && aSer[2]==6
+          && aSer[3]==7 && aSer[4]==6 && aSer[5]==12
+          && f.eType==SORTKEY_BLOB && f.nData==16
+          && stats.nSortKeyParse==2); /* only col 4 (18B wide) + col 5 (target) */
+    sortKeyFieldCopy(&f, aDecoded);
+    check("aserial_mixed_blob_bytes",
+          memcmp(aDecoded, aRec + nRec - 16, 16)==0);
+    /* Also test iField==-1 with pKeyInfo==NULL and aSerial!=NULL on 2-col ASC key. */
+    {
+      u8 aTwo[18];
+      int na = 0, nb = 0;
+      u32 aS2[2] = {99, 99};
+      sortKeyFromInt64(11, aTwo, &na);
+      sortKeyFromInt64(22, aTwo + na, &nb);
+      memset(&stats, 0, sizeof(stats));
+      check("aserial_last_nokeyinfo",
+            sortKeyFieldAt(aTwo, na + nb, 0, -1, &f, aS2, &stats)==SQLITE_OK
+            && aS2[0]==6 && aS2[1]==6 && f.iVal==22 && stats.nSortKeyParse==1);
+    }
+    sqlite3_free(pKey);
+    sqlite3_free(pKi);
+  }
+
+  /* 1c. Escaped-zero fast path in sortKeyFieldParse: ASC & DESC, short & long,
+  **     all-zeros, empty, embedded runs, invalid escapes, and truncated inputs. */
+  {
+    int desc;
+    for(desc=0; desc<=1; desc++){
+      u8 aFlag[1] = { desc ? KEYINFO_ORDER_DESC : 0 };
+      KeyInfo *pKi = allocKeyInfo(1, aFlag);
+      const u8 zero = desc ? 0xFF : 0x00;
+      const u8 esc  = desc ? 0xFE : 0x01;
+      const u8 tag  = desc ? (u8)~SORTKEY_BLOB : SORTKEY_BLOB;
+      SortKeyField f;
+      /* Empty, 16B all-zeros, 16B big-endian with embedded zero, 40B long tail. */
+      static const u8 b0[1] = {0};
+      u8 b16z[16];
+      u8 b16m[16];
+      u8 b40[40];
+      const u8 *aPay[4];
+      const int aLen[4] = { 0, 16, 16, 40 };
+      int i, k;
+      memset(b16z, 0, sizeof(b16z));
+      memset(b16m, 0, sizeof(b16m));
+      b16m[12] = 0x01; b16m[13] = 0x00; b16m[14] = 0xAB; b16m[15] = 0xCD;
+      for(i=0; i<40; i++) b40[i] = (u8)((i<6 || (i>=20 && i<24)) ? 0 : ('a' + (i%26)));
+      aPay[0] = b0; aPay[1] = b16z; aPay[2] = b16m; aPay[3] = b40;
+      for(k=0; k<4; k++){
+        u8 aRec[64];
+        u8 *pKey = 0;
+        int nKey = 0;
+        u8 aOut[40];
+        aRec[0] = 2;
+        aRec[1] = (u8)(12 + 2*aLen[k]);
+        if( aLen[k]>0 ) memcpy(aRec + 2, aPay[k], aLen[k]);
+        check("esc_zero_enc",
+              sortKeyFromRecordPrefixColl(aRec, 2 + aLen[k], 0, pKi, &pKey, &nKey)==SQLITE_OK);
+        check("esc_zero_parse",
+              sortKeyFieldAt(pKey, nKey, pKi, 0, &f, 0, 0)==SQLITE_OK
+              && f.eType==SORTKEY_BLOB && f.nData==aLen[k]);
+        if( aLen[k]>0 ){
+          sortKeyFieldCopy(&f, aOut);
+          check("esc_zero_bytes", memcmp(aOut, aPay[k], aLen[k])==0);
+        }
+        sqlite3_free(pKey);
+      }
+      /* Malformed: invalid escape, dangling zero, missing terminator (short & long). */
+      {
+        u8 badEsc[5] = { tag, zero, esc, zero, (u8)(desc ? 0xFD : 0x02) };
+        u8 badDang[4] = { tag, zero, esc, zero };
+        u8 badShort[4] = { tag, (u8)(desc ? 0xBE : 0x41), (u8)(desc ? 0xBD : 0x42), (u8)(desc ? 0xBC : 0x43) };
+        u8 badLong[32];
+        badLong[0] = tag;
+        memset(badLong + 1, desc ? 0xBE : 0x41, 31);
+        check("esc_zero_bad_esc", sortKeyFieldAt(badEsc, 5, pKi, 0, &f, 0, 0)==SQLITE_CORRUPT);
+        check("esc_zero_bad_dang", sortKeyFieldAt(badDang, 4, pKi, 0, &f, 0, 0)==SQLITE_CORRUPT);
+        check("esc_zero_bad_short", sortKeyFieldAt(badShort, 4, pKi, 0, &f, 0, 0)==SQLITE_CORRUPT);
+        check("esc_zero_bad_long", sortKeyFieldAt(badLong, 32, pKi, 0, &f, 0, 0)==SQLITE_CORRUPT);
+      }
+      sqlite3_free(pKi);
+    }
   }
 
   /* 2. Mixed DESC numeric (10B exact & 18B wide), NULL, TEXT(with NUL), BLOB. */
@@ -1326,6 +1445,42 @@ static void testRowidAndSeekSqlEdgeCases(void){
         queryInt64(db,
           "SELECT count(*) FROM wor_blob INDEXED BY wor_blob_idx "
           "WHERE g=1 AND v BETWEEN 10 AND 20")==2);
+
+  /* 2b. eqSeekMatch, delete-only pending index probes, and merged-leaf BOTH next. */
+  check("sql_edge_ddl3", sqlite3_exec(db,
+    "CREATE TABLE eq_t(id INTEGER PRIMARY KEY, k INT, v INT, pad TEXT);"
+    "CREATE INDEX eq_t_k ON eq_t(k);"
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<600) "
+    "INSERT INTO eq_t SELECT x, x/3, x*10, printf('%064d', x) FROM c;",
+    0, 0, 0)==SQLITE_OK);
+  /* Repeated SeekGE->IdxGT hits, misses, and SeekScan IN() probes. */
+  check("sql_edge_eq_join",
+        queryInt64(db,
+          "SELECT count(*) FROM eq_t a JOIN eq_t b ON a.k=b.k WHERE a.id<=60")==178);
+  check("sql_edge_eq_in_scan",
+        queryInt64(db,
+          "SELECT sum(v) FROM eq_t INDEXED BY eq_t_k WHERE k IN (-1, 0, 50, 199, 999)")==22500);
+  /* Delete-only pending map (nInserts==0) index probes for deleted & live keys. */
+  check("sql_edge_del_probes_begin", sqlite3_exec(db,
+    "BEGIN; DELETE FROM eq_t WHERE id%3=0;", 0, 0, 0)==SQLITE_OK);
+  check("sql_edge_del_probes_cnt",
+        queryInt64(db,
+          "SELECT count(*) FROM eq_t a WHERE EXISTS("
+          "SELECT 1 FROM eq_t b INDEXED BY eq_t_k WHERE b.k=a.k)")==400);
+  check("sql_edge_del_probes_miss",
+        queryInt64(db,
+          "SELECT count(*) FROM eq_t INDEXED BY eq_t_k WHERE k=200")==0);
+  /* Sequential UPDATE across multiple leaves (MERGE_SRC_BOTH fast merged-leaf next). */
+  check("sql_edge_upd_both_full", sqlite3_exec(db,
+    "ROLLBACK; BEGIN; UPDATE eq_t SET v=v+1;", 0, 0, 0)==SQLITE_OK);
+  check("sql_edge_upd_both_sum",
+        queryInt64(db, "SELECT sum(v) FROM eq_t")==1803600);
+  /* Partial WHERE UPDATE (mix of MERGE_SRC_BOTH and MERGE_SRC_TREE tail steps). */
+  check("sql_edge_upd_both_partial", sqlite3_exec(db,
+    "ROLLBACK; BEGIN; UPDATE eq_t SET v=v+5 WHERE id%2=0;", 0, 0, 0)==SQLITE_OK);
+  check("sql_edge_upd_both_partial_sum",
+        queryInt64(db, "SELECT sum(v) FROM eq_t")==1804500);
+  check("sql_edge_upd_both_commit", sqlite3_exec(db, "COMMIT;", 0, 0, 0)==SQLITE_OK);
 
   /* 3. PRAGMA integrity_check across all tables/indexes. */
   {

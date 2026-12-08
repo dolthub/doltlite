@@ -1019,7 +1019,8 @@ int sqlite3_step(sqlite3_stmt *pStmt){
 #ifdef DOLTLITE_PROLLY
   /* A statement held across a change to the nonlocal rules was compiled
   ** against the old redirects; the sync expires it to recompile. */
-  if( v->eVdbeState==VDBE_READY_STATE && db->nVdbeExec==0 ){
+  if( v->eVdbeState==VDBE_READY_STATE && db->nVdbeExec==0
+   && DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db)) ){
     (void)doltliteNonlocalSync(db);
   }
 #endif
