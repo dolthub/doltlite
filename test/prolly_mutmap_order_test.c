@@ -320,6 +320,32 @@ static void testReinsertDeleteOom(void){
         && memcmp(e->pVal, bigVal, sizeof(bigVal))==0);
 
   prollyMutMapFree(&mm);
+
+  /* OOM during identity-order materialization (aOrder and aPos) must propagate
+  ** SQLITE_NOMEM cleanly and leave the map intact for retry. */
+  {
+    int failStep;
+    for(failStep = 1; failStep <= 2; failStep++){
+      prollyMutMapInitMode(&mm, 1, 0);
+      check("id-oom seed 10", prollyMutMapDelete(&mm, 0, 0, 10)==SQLITE_OK);
+      check("id-oom seed 20", prollyMutMapDelete(&mm, 0, 0, 20)==SQLITE_OK);
+      check("id-oom ensureOrder identity",
+            prollyMutMapEnsureOrder(&mm)==SQLITE_OK
+            && mm.orderIdentity==1 && mm.orderDirty==0 && mm.aOrder==0);
+      oomFailCountdown = failStep;
+      rc = prollyMutMapInsert(&mm, 0, 0, 5, smallVal, sizeof(smallVal));
+      oomFailCountdown = 0;
+      check("id-oom propagates NOMEM", rc==SQLITE_NOMEM);
+      check("id-oom preserves entry count and identity",
+            mm.nEntries==2 && mm.orderIdentity==1 && mm.orderDirty==0);
+      check("id-oom retry succeeds",
+            prollyMutMapInsert(&mm, 0, 0, 5, smallVal, sizeof(smallVal))==SQLITE_OK);
+      check("id-oom post-retry ordered",
+            mm.nEntries==3 && mm.orderIdentity==0 && mm.orderDirty==0);
+      prollyMutMapFree(&mm);
+    }
+  }
+
   check("oom test releases all allocations", sqlite3_memory_used()==nBefore);
   check("shutdown oom allocator", sqlite3_shutdown()==SQLITE_OK);
   check("restore oom allocator",
@@ -337,7 +363,9 @@ static void testHashGrowthThresholds(void){
     int v = i;
     check("hash growth insert succeeds",
           prollyMutMapInsert(&mm, 0, 0, k, (const u8*)&v, sizeof(v))==SQLITE_OK);
-    if( mm.nEntries==2 ){
+    if( mm.nEntries==8 ){
+      check("hash table deferred up to 8 entries", mm.nHashAlloc==0);
+    }else if( mm.nEntries==9 ){
       check("hash table initialized at 32", mm.nHashAlloc==32);
     }else if( mm.nEntries==16 ){
       check("hash table stays 32 at 16 entries", mm.nHashAlloc==32);
@@ -463,8 +491,8 @@ static void testOverflowBounds(void){
       pOldHead = mm.pArena;
       memcpy(&hdr, pOldHead, sizeof(hdr));
       check("arena_overflow_first_block_layout",
-            hdr.pNext==0 && hdr.nUsed==(int)sizeof(firstVal)
-            && hdr.nSize==8192);
+            hdr.pNext==0 && hdr.nUsed==(int)(8 + sizeof(firstVal))
+            && hdr.nSize==16384);
 
       hdr.nUsed = aBigSizes[si];
       hdr.nSize = aBigSizes[si];
@@ -478,7 +506,7 @@ static void testOverflowBounds(void){
         memcpy(&hdr, pNewHead, sizeof(hdr));
         check("arena_overflow_clamps_to_max_arena",
               hdr.pNext==pOldHead && hdr.nSize==262144
-              && hdr.nUsed==(int)sizeof(smallVal));
+              && hdr.nUsed==(int)(8 + sizeof(smallVal)));
       }
 
       rc = prollyMutMapInsert(&mm, 0, 0, 3, smallVal2, (int)sizeof(smallVal2));
@@ -487,7 +515,7 @@ static void testOverflowBounds(void){
       if( mm.pArena ){
         memcpy(&hdr, mm.pArena, sizeof(hdr));
         check("arena_overflow_pool_used_advances",
-              hdr.nUsed==(int)(sizeof(smallVal) + sizeof(smallVal2)));
+              hdr.nUsed==(int)(16 + sizeof(smallVal) + sizeof(smallVal2)));
       }
 
       check("arena_overflow_find_key2",
@@ -731,6 +759,68 @@ static void testNInsertsAndLazyOrder(void){
   prollyMutMapFree(&mm);
 }
 
+static void testIdentityOrderGapAndInlineStorage(void){
+  ProllyMutMap mm;
+  ProllyMutMapIter it;
+  ProllyMutMapEntry *e = 0;
+  sqlite3_int64 nMemBefore;
+  u8 val[32];
+  int i;
+
+  /* 1. Small autocommit-sized map (<=4 entries, <=384B) uses zero heap memory
+  ** while sorted or unordered without ensureOrder. */
+  memset(val, 0x33, sizeof(val));
+  nMemBefore = sqlite3_memory_used();
+  prollyMutMapInitMode(&mm, 1, 0);
+  check("inline small insert 1", prollyMutMapInsert(&mm, 0, 0, 10, val, 32)==SQLITE_OK);
+  check("inline small insert 2", prollyMutMapInsert(&mm, 0, 0, 20, val, 32)==SQLITE_OK);
+  check("inline small find hit",
+        prollyMutMapFindRc(&mm, 0, 0, 10, &e)==SQLITE_OK && e && e->nVal==32);
+  check("inline small find miss",
+        prollyMutMapFindRc(&mm, 0, 0, 15, &e)==SQLITE_OK && e==0);
+  check("inline small ensureOrder", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  check("inline small uses zero heap allocations",
+        sqlite3_memory_used()==nMemBefore);
+  /* Crossing inline capacity promotes cleanly to heap and releases cleanly. */
+  for(i=3; i<=12; i++){
+    check("inline promote insert",
+          prollyMutMapInsert(&mm, 0, 0, i*7, val, 32)==SQLITE_OK);
+  }
+  check("promoted map lookup works",
+        prollyMutMapFindRc(&mm, 0, 0, 20, &e)==SQLITE_OK && e && e->nVal==32);
+  prollyMutMapFree(&mm);
+  check("promoted map releases all memory", sqlite3_memory_used()==nMemBefore);
+
+  /* 2. Sorted tombstones + interleaved scan updates materialize order in O(N)
+  ** without marking orderDirty or allocating aHash. */
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=2; i<=2048; i+=2){
+    check("sorted tombstone delete", prollyMutMapDelete(&mm, 0, 0, i)==SQLITE_OK);
+  }
+  check("tombstones stay orderIdentity",
+        prollyMutMapEnsureOrder(&mm)==SQLITE_OK
+        && mm.orderIdentity==1 && mm.orderDirty==0 && mm.nHashAlloc==0);
+  for(i=1; i<=2047; i+=2){
+    val[0] = (u8)(i & 0xff);
+    check("interleaved scan insert",
+          prollyMutMapInsert(&mm, 0, 0, i, val, 16)==SQLITE_OK);
+  }
+  check("interleaved inserts stay ordered without hash",
+        mm.orderIdentity==0 && mm.orderDirty==0 && mm.nHashAlloc==0);
+  check("interleaved iter first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+  for(i=1; i<=2048; i++){
+    check("interleaved iter valid", prollyMutMapIterValid(&it));
+    e = prollyMutMapIterEntry(&it);
+    check("interleaved iter key", prollyMutMapEntryIntKey(e)==i);
+    check("interleaved iter op",
+          e->op == ((i&1) ? PROLLY_EDIT_INSERT : PROLLY_EDIT_DELETE));
+    prollyMutMapIterNext(&it);
+  }
+  check("interleaved iter done", !prollyMutMapIterValid(&it));
+  prollyMutMapFree(&mm);
+  check("interleaved map releases all memory", sqlite3_memory_used()==nMemBefore);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -741,6 +831,7 @@ int main(void){
   testLazyHashTransitionAndClear();
   testArenaPoolingAndOversize();
   testNInsertsAndLazyOrder();
+  testIdentityOrderGapAndInlineStorage();
   testWritePhases(0);
   testWritePhases(1);
   check("empty keys compare equal", prollyKeyCmp(0, 0, 0, 0)==0);
