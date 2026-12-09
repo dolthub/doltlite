@@ -1059,7 +1059,6 @@ int prollyNodeSpliceLeafReplace(
   u64 dirty;
 
   if( nVal<0 || nNewV<0 || nNewV>(i64)0xffffffffU
-   || (nOldV==0)!=(nNewV==0)
    || nTotal>(i64)0x7fffffff - PROLLY_NODE_BUFFER_SLOP ){
     return SQLITE_TOOBIG;
   }
