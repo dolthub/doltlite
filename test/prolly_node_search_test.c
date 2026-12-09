@@ -1456,14 +1456,25 @@ static void testFirstKeyByteAndAuxFlags(void){
     }
 
     /* Transitioning between all-zero values and non-zero values via spliceReplace
-    ** must return SQLITE_TOOBIG so caller rebuilds metadata cleanly. */
+    ** succeeds and reparsing the new buffer flips auxFlags cleanly. */
     if( bZeroVal ){
       u8 *pOut = 0;
       int nOut = 0;
       u64 dirty = 0;
+      ProllyNode nSplicedP, nSplicedT;
       int rc = prollyNodeSpliceLeafReplace(&nParsed, PROLLY_NODE_BLOBKEY, 0,
                                            (const u8*)"abc", 3, &pOut, &nOut, &dirty);
-      check("fkb_splice_zero_to_nonzero_toobig", rc==SQLITE_TOOBIG && pOut==0);
+      check("fkb_splice_zero_to_nonzero_ok", rc==SQLITE_OK && pOut!=0);
+      if( rc==SQLITE_OK && pOut!=0 ){
+        check("fkb_splice_reparse_ok", prollyNodeParse(&nSplicedP, pOut, nOut)==SQLITE_OK);
+        prollyNodeInitFromTrusted(&nSplicedT, pOut, nOut);
+        check("fkb_splice_nonzero_aux_parsed",
+              (nSplicedP.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)==0
+           && (nSplicedP.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+        check("fkb_splice_nonzero_aux_trusted",
+              (nSplicedT.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)==0
+           && (nSplicedT.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+      }
       sqlite3_free(pOut);
     }
 
