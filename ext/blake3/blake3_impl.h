@@ -37,8 +37,11 @@ enum blake3_flags {
 #endif
 #if defined(_MSC_VER)
 #define INLINE static __forceinline
-#else
+#elif defined(__OPTIMIZE__)
 #define INLINE static inline __attribute__((always_inline))
+#else
+/* Forced SIMD inlining at -O0 can exhaust small thread stacks. */
+#define INLINE static inline
 #endif
 
 #ifdef __cplusplus
