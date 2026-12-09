@@ -82,6 +82,20 @@ jobs:
           bash test/concurrency_contract_test.sh build/doltlite
           bash test/storage_format_contract_test.sh build/doltlite
 
+  release_cli_size:
+    name: Release CLI size
+    needs: classify
+    if: needs.classify.outputs.light != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/release-cli
+
   build_ubuntu:
     name: build-ubuntu
     needs: classify
@@ -142,7 +156,7 @@ jobs:
   # must have succeeded. Skipping is only ever accepted by this rule.
   gate:
     name: CI Gate
-    needs: [classify, doc_links, build_ubuntu, test_ubuntu, compile_checks, test_embeddings, build_windows, test_windows, windows_suites]
+    needs: [classify, doc_links, build_ubuntu, test_ubuntu, compile_checks, test_embeddings, build_windows, test_windows, windows_suites, release_cli_size]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -158,6 +172,7 @@ jobs:
           COMPILE: ${{ needs.classify.outputs.compile }}
           WASM_WANTED: ${{ needs.classify.outputs.wasm }}
           DOC_LINKS: ${{ needs.doc_links.result }}
+          RELEASE_CLI_SIZE: ${{ needs.release_cli_size.result }}
           BUILD_UBUNTU: ${{ needs.build_ubuntu.result }}
           TEST_UBUNTU: ${{ needs.test_ubuntu.result }}
           COMPILE_CHECKS: ${{ needs.compile_checks.result }}
