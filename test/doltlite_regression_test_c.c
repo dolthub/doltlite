@@ -27086,6 +27086,186 @@ static void run_synced_index_unhashed_append_and_mutmap_reserve(void){
   removeDbFiles(zPath);
 }
 
+static void run_w6_read_micro_swar_zero_and_radix(void){
+  static const int aLeadZeros[] = { 0, 1, 4, 7, 8, 9, 12, 13, 15, 16, 20, 24, 31, 32 };
+  int zi, rc;
+  char zPath[256];
+  sqlite3 *db = 0;
+
+  printf("=== Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test ===\n\n");
+
+  /* (1) SWAR zero-word sortkey round-trip across 0..32 leading zeros,
+  **     embedded 8-byte zero runs, all-zeros, and tight stack buffer fallback. */
+  for(zi = 0; zi < (int)(sizeof(aLeadZeros)/sizeof(aLeadZeros[0])); zi++){
+    int nZero = aLeadZeros[zi];
+    int mode;
+    for(mode = 0; mode < 3; mode++){
+      u8 aRaw[64];
+      int nRaw;
+      Mem aMem[1];
+      u8 aFast[256], aTight[256];
+      int nFast = 0, nTight = 0;
+      u8 *pRef = 0;
+      int nRef = 0;
+      u8 aRec[128];
+      int nRec, hdrLen;
+      u32 st;
+      SortKeyField fld;
+      u8 aDec[64];
+
+      memset(aRaw, 0, sizeof(aRaw));
+      if( mode==0 ){
+        /* nZero leading zeros + 3 non-zero tail bytes */
+        nRaw = nZero + 3;
+        aRaw[nZero] = 0x12; aRaw[nZero+1] = 0x34; aRaw[nZero+2] = 0x56;
+      }else if( mode==1 ){
+        /* Exact nZero all-zero bytes */
+        nRaw = nZero;
+      }else{
+        /* 8 non-zero + nZero embedded zeros + 5 non-zero */
+        nRaw = 8 + nZero + 5;
+        memset(aRaw, 0x41, 8);
+        memset(aRaw + 8 + nZero, 0x7a, 5);
+      }
+
+      /* Build minimal SQLite 1-field BLOB record: [hdrLen, serialType(12+2*nRaw), payload] */
+      st = (u32)(12 + 2 * nRaw);
+      if( st < 128 ){
+        aRec[0] = 2; aRec[1] = (u8)st; hdrLen = 2;
+      }else{
+        aRec[0] = 3;
+        aRec[1] = (u8)(0x80 | (st >> 7));
+        aRec[2] = (u8)(st & 0x7f);
+        hdrLen = 3;
+      }
+      if( nRaw > 0 ) memcpy(aRec + hdrLen, aRaw, (size_t)nRaw);
+      nRec = hdrLen + nRaw;
+
+      rc = sortKeyFromRecordPrefixColl(aRec, nRec, 1, 0, &pRef, &nRef);
+      check("swar_ref_enc_ok", rc==SQLITE_OK && pRef!=0 && nRef>0);
+
+      memset(aMem, 0, sizeof(aMem));
+      aMem[0].flags = MEM_Blob;
+      aMem[0].z = (char*)aRaw;
+      aMem[0].n = nRaw;
+
+      rc = sortKeyFromMemBinaryAscOffs(aMem, 1, SQLITE_UTF8, aFast, sizeof(aFast), &nFast, 0);
+      check("swar_mem_fast_match",
+            rc==SQLITE_OK && nFast==nRef && memcmp(aFast, pRef, (size_t)nRef)==0);
+
+      /* Tight buffer forcing the else branch (nCap < 2*nRaw + 3) when nRaw > 0. */
+      if( nRaw > 0 ){
+        int capOk = nRef;
+        rc = sortKeyFromMemBinaryAscOffs(aMem, 1, SQLITE_UTF8, aTight, capOk, &nTight, 0);
+        check("swar_mem_tight_exact_match",
+              rc==SQLITE_OK && nTight==nRef && memcmp(aTight, pRef, (size_t)nRef)==0);
+        rc = sortKeyFromMemBinaryAscOffs(aMem, 1, SQLITE_UTF8, aTight, capOk - 1, &nTight, 0);
+        check("swar_mem_tight_short_notfound", rc==SQLITE_NOTFOUND);
+      }
+
+      /* Round-trip decode via sortKeyFieldAt + sortKeyFieldCopy */
+      memset(&fld, 0, sizeof(fld));
+      check("swar_parse_ok", sortKeyFieldAt(pRef, nRef, 0, 0, &fld, 0, 0)==SQLITE_OK);
+      check("swar_parse_len", fld.nData==nRaw);
+      memset(aDec, 0xcc, sizeof(aDec));
+      sortKeyFieldCopy(&fld, aDec);
+      check("swar_copy_roundtrip", nRaw==0 || memcmp(aDec, aRaw, (size_t)nRaw)==0);
+      sqlite3_free(pRef);
+    }
+  }
+
+  /* (2) Common-prefix skip radix sort in ProllyMutMap (including outlier key
+  **     in middle differing earlier than first/last, and >32B common prefix). */
+  {
+    int pattern;
+    for(pattern = 0; pattern < 4; pattern++){
+      ProllyMutMap mm;
+      ProllyMutMapIter it;
+      int i, nRows = 320;
+      u8 prevKey[64];
+      int nPrev = -1, nSeen = 0;
+
+      check("radix_mm_init", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+      for(i = 0; i < nRows; i++){
+        u8 k[48];
+        int kLen = 36;
+        int v = (i * 197 + 31) % nRows;
+        memset(k, 0x25, sizeof(k));
+        if( pattern==0 ){
+          /* 24-byte shared prefix (blobpk/textpk pattern) */
+          prollyEncodeIntKey((i64)v, k + 24);
+          kLen = 32;
+        }else if( pattern==1 ){
+          /* First & last share 24B, middle outlier differs at byte 8 */
+          prollyEncodeIntKey((i64)v, k + 24);
+          if( i==nRows/2 ) k[9] = 0x10;
+          if( i==nRows/3 ) k[17] = 0x99;
+          kLen = 32;
+        }else if( pattern==2 ){
+          /* 36-byte identical prefix (> MUTMAP_RADIX_PREFIX_LIMIT) */
+          prollyEncodeIntKey((i64)v, k + 36);
+          kLen = 44;
+        }else{
+          /* Mix of short (<8B) and long (>32B) keys sharing prefix */
+          if( i % 7 == 0 ){
+            kLen = 3 + (i % 5);
+            k[1] = (u8)(v >> 8);
+            k[2] = (u8)(v & 0xff);
+          }else{
+            prollyEncodeIntKey((i64)v, k + 24);
+            kLen = 32 + (i % 9);
+          }
+        }
+        check("radix_mm_ins",
+              prollyMutMapInsert(&mm, k, kLen, 0, (const u8*)"v", 1)==SQLITE_OK);
+      }
+      check("radix_mm_iter_first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+      while( prollyMutMapIterValid(&it) ){
+        ProllyMutMapEntry *e = prollyMutMapIterEntry(&it);
+        const u8 *pK = e ? e->pKey : 0;
+        int nK = e ? e->nKey : 0;
+        if( nPrev >= 0 ){
+          check("radix_mm_strict_order",
+                prollyKeyCmp(prevKey, nPrev, pK, nK) < 0);
+        }
+        memcpy(prevKey, pK, (size_t)nK);
+        nPrev = nK;
+        nSeen++;
+        prollyMutMapIterNext(&it);
+      }
+      check("radix_mm_count", nSeen==nRows);
+      prollyMutMapFree(&mm);
+    }
+  }
+
+  /* (3) End-to-end SQL check on 16-byte BLOB PK (leading zeros) with secondary
+  **     index EQ hits/misses, range scan, and multi-row updates. */
+  snprintf(zPath, sizeof(zPath), "%s/w6_blobpk_e2e.db", DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+  check("w6_e2e_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("w6_e2e_setup", execSql(db,
+    "CREATE TABLE b(id BLOB PRIMARY KEY, k INTEGER NOT NULL, c TEXT);"
+    "CREATE INDEX b_k ON b(k);"
+    "BEGIN;"
+    "WITH RECURSIVE cnt(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM cnt WHERE i<500) "
+    "INSERT INTO b SELECT unhex(printf('%032x', i)), (i*37)%250, printf('row_%d', i) FROM cnt;"
+    "COMMIT;")==SQLITE_OK);
+  check("w6_e2e_eq_hit", queryInt64(db, "SELECT count(*) FROM b INDEXED BY b_k WHERE k=42")==2);
+  check("w6_e2e_eq_miss", queryInt64(db, "SELECT count(*) FROM b INDEXED BY b_k WHERE k=999")==0);
+  check("w6_e2e_range", queryInt64(db,
+    "SELECT count(*) FROM b WHERE id BETWEEN unhex(printf('%032x', 50)) AND unhex(printf('%032x', 149))")==100);
+  check("w6_e2e_upd", execSql(db,
+    "BEGIN;"
+    "UPDATE b SET k = (k + 13) % 300 WHERE k % 3 = 0;"
+    "DELETE FROM b WHERE id = unhex(printf('%032x', 77));"
+    "INSERT INTO b VALUES(unhex(printf('%032x', 77)), 1234, 'replaced');"
+    "COMMIT;")==SQLITE_OK);
+  check("w6_e2e_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("w6_e2e_cnt", queryInt64(db, "SELECT count(*) FROM b INDEXED BY b_k WHERE k>=0")==500);
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 typedef struct Fts5SnapHook {
   sqlite3 *peer;
   int step;
@@ -27564,7 +27744,8 @@ static const RegressionCase aCases[] = {
   { "merged_scan_cursor_insert_and_cached_hashslot", "Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test", run_merged_scan_cursor_insert_and_cached_hashslot },
   { "fused_idxdelete_deferred_verify", "Fused IdxDelete, Deferred Verify & Elided MakeRecord Test", run_fused_idxdelete_deferred_verify },
   { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve },
-  { "fts5_nested_read_keeps_snapshot", "FTS5 Nested Read Keeps Snapshot Test", run_fts5_nested_read_keeps_snapshot }
+  { "fts5_nested_read_keeps_snapshot", "FTS5 Nested Read Keeps Snapshot Test", run_fts5_nested_read_keeps_snapshot },
+  { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix }
 };
 
 static int run_case_by_name(const char *zName){

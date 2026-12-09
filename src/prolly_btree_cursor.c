@@ -129,10 +129,7 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   ProllyCursor *pProllyCur = &pCur->pCur;
   ProllyCursorLevel *pLevel;
   ProllyNode *pNode;
-  const u8 *pVal;
-  int nVal;
-  int nAvail;
-  int rc;
+  int idx;
   if( pCur->eState!=CURSOR_VALID
    || pProllyCur->eState!=PROLLY_CURSOR_VALID
    || !pCur->curIntKey
@@ -146,16 +143,24 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   pLevel = &pProllyCur->aLevel[pProllyCur->iLevel];
   pNode = &pLevel->pEntry->node;
   if( pLevel->idx>=pNode->nItems-1 ) return SQLITE_NOTFOUND;
-  rc = prollyCursorCheckInterrupt(pCur);
-  if( rc!=SQLITE_OK ) return rc;
-  pLevel->idx++;
-  prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-  if( nVal>0 && nAvail==nVal ){
-    pCur->pCachedPayload = (u8*)pVal;
+  idx = ++pLevel->idx;
+  if( pNode->nValuePrefix==0 && pNode->nDataPhys==pNode->nData ){
+    u32 off0 = prollyNodeOffset(pNode->pValOff, idx);
+    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1);
+    int nVal = (int)(off1 - off0);
+    pCur->pCachedPayload = nVal>0 ? (u8*)(pNode->pValData + off0) : 0;
     pCur->nCachedPayload = nVal;
   }else{
-    pCur->pCachedPayload = 0;
-    pCur->nCachedPayload = 0;
+    const u8 *pVal;
+    int nVal, nAvail;
+    prollyNodeValueSpanInline(pNode, idx, &pVal, &nVal, &nAvail);
+    if( nVal>0 && nAvail==nVal ){
+      pCur->pCachedPayload = (u8*)pVal;
+      pCur->nCachedPayload = nVal;
+    }else{
+      pCur->pCachedPayload = 0;
+      pCur->nCachedPayload = 0;
+    }
   }
   pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
   return SQLITE_OK;
@@ -165,7 +170,7 @@ static SQLITE_INLINE int prollyBtCursorNextFastBlobLeaf(BtCursor *pCur){
   ProllyCursor *pProllyCur = &pCur->pCur;
   ProllyCursorLevel *pLevel;
   ProllyNode *pNode;
-  int rc;
+  int idx;
   if( pCur->eState!=CURSOR_VALID
    || pProllyCur->eState!=PROLLY_CURSOR_VALID
    || pCur->curIntKey
@@ -178,18 +183,22 @@ static SQLITE_INLINE int prollyBtCursorNextFastBlobLeaf(BtCursor *pCur){
   pLevel = &pProllyCur->aLevel[pProllyCur->iLevel];
   pNode = &pLevel->pEntry->node;
   if( pLevel->idx>=pNode->nItems-1 ) return SQLITE_NOTFOUND;
-  rc = prollyCursorCheckInterrupt(pCur);
-  if( rc!=SQLITE_OK ) return rc;
-  pLevel->idx++;
+  idx = ++pLevel->idx;
   CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
   if( prollyNodeHasZeroValues(pNode) ){
     pCur->pCachedPayload = 0;
     pCur->nCachedPayload = 0;
+  }else if( pNode->nValuePrefix==0 && pNode->nDataPhys==pNode->nData
+         && (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)==0 ){
+    u32 off0 = prollyNodeOffset(pNode->pValOff, idx);
+    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1);
+    int nVal = (int)(off1 - off0);
+    pCur->pCachedPayload = nVal>0 ? (u8*)(pNode->pValData + off0) : 0;
+    pCur->nCachedPayload = nVal;
   }else if( (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)==0 ){
     const u8 *pVal;
-    int nVal;
-    int nAvail;
-    prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
+    int nVal, nAvail;
+    prollyNodeValueSpanInline(pNode, idx, &pVal, &nVal, &nAvail);
     if( nVal>0 && nAvail==nVal ){
       pCur->pCachedPayload = (u8*)pVal;
       pCur->nCachedPayload = nVal;

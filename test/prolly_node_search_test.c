@@ -1391,6 +1391,98 @@ static void testFindRunEndGallopEdges(void){
   }
 }
 
+static void testFirstKeyByteAndAuxFlags(void){
+  int bZeroVal;
+  if( sizeof(void*)==8 ){
+    check("prolly_node_zero_growth", sizeof(ProllyNode)==72);
+  }
+  for(bZeroVal = 0; bZeroVal <= 1; bZeroVal++){
+    ProllyNodeBuilder b;
+    ProllyNode nParsed, nTrusted, nFallback;
+    u8 *pData = 0;
+    int nData = 0, i;
+    static const u8 aProbeFirst[4] = { 0x00, 0x14, 0x15, 0x16 };
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(i = 0; i < 40; i++){
+      u8 k[9];
+      u8 v[3] = { 1, 2, 3 };
+      k[0] = 0x15;
+      memset(k + 1, 0, 8);
+      k[1] = (u8)(0x10 + i * 3);
+      k[8] = (u8)(i * 5 + 1);
+      check("fkb_add", prollyNodeBuilderAdd(&b, k, 9, v, bZeroVal ? 0 : 3)==SQLITE_OK);
+    }
+    check("fkb_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("fkb_parse", prollyNodeParse(&nParsed, pData, nData)==SQLITE_OK);
+    prollyNodeInitFromTrusted(&nTrusted, pData, nData);
+
+    check("fkb_prefix_len", nParsed.commonPrefixLen==1 && nTrusted.commonPrefixLen==1);
+    check("fkb_first_byte",
+          (nParsed.auxFlags & PROLLY_NODE_AUX_FIRST_BYTE)!=0
+          && nParsed.firstKeyByte==0x15
+          && (nTrusted.auxFlags & PROLLY_NODE_AUX_FIRST_BYTE)!=0
+          && nTrusted.firstKeyByte==0x15);
+    if( bZeroVal ){
+      check("fkb_zero_val_flag",
+            (nParsed.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)!=0
+            && (nTrusted.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)!=0);
+    }else{
+      check("fkb_nonzero_val_flag",
+            (nParsed.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0
+            && (nTrusted.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+    }
+
+    /* Simulate a spliced node where auxFlags==0: search & runEnd must still match. */
+    nFallback = nParsed;
+    nFallback.auxFlags = 0;
+    nFallback.firstKeyByte = 0x99; /* must be ignored when AUX_FIRST_BYTE is clear */
+
+    search(&nParsed, (const u8*)"", 0);
+    search(&nTrusted, (const u8*)"", 0);
+    search(&nFallback, (const u8*)"", 0);
+    for(i = 0; i < 4; i++){
+      u8 probe[9];
+      int eP = 0, eT = 0, eF = 0, rP, rT, rF;
+      probe[0] = aProbeFirst[i];
+      prollyEncodeIntKey(40, probe + 1);
+      search(&nParsed, probe, 9);
+      search(&nTrusted, probe, 9);
+      search(&nFallback, probe, 9);
+      rP = prollyNodeFindRunEnd(&nParsed, 0, probe, 9, &eP);
+      rT = prollyNodeFindRunEnd(&nTrusted, 0, probe, 9, &eT);
+      rF = prollyNodeFindRunEnd(&nFallback, 0, probe, 9, &eF);
+      check("fkb_run_end_match", rP==rT && rP==rF && eP==eT && eP==eF);
+    }
+
+    /* Transitioning between all-zero values and non-zero values via spliceReplace
+    ** succeeds and reparsing the new buffer flips auxFlags cleanly. */
+    if( bZeroVal ){
+      u8 *pOut = 0;
+      int nOut = 0;
+      u64 dirty = 0;
+      ProllyNode nSplicedP, nSplicedT;
+      int rc = prollyNodeSpliceLeafReplace(&nParsed, PROLLY_NODE_BLOBKEY, 0,
+                                           (const u8*)"abc", 3, &pOut, &nOut, &dirty);
+      check("fkb_splice_zero_to_nonzero_ok", rc==SQLITE_OK && pOut!=0);
+      if( rc==SQLITE_OK && pOut!=0 ){
+        check("fkb_splice_reparse_ok", prollyNodeParse(&nSplicedP, pOut, nOut)==SQLITE_OK);
+        prollyNodeInitFromTrusted(&nSplicedT, pOut, nOut);
+        check("fkb_splice_nonzero_aux_parsed",
+              (nSplicedP.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)==0
+           && (nSplicedP.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+        check("fkb_splice_nonzero_aux_trusted",
+              (nSplicedT.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)==0
+           && (nSplicedT.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+      }
+      sqlite3_free(pOut);
+    }
+
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1403,6 +1495,7 @@ int main(void){
   testKeys(1024, 64);
   testFixedKeyBlobSearch();
   testSearchBlobVarWordHoist();
+  testFirstKeyByteAndAuxFlags();
   testFindRunEndAndBuilderAddRun();
   testFindRunEndPrefixAndWordPaths();
   testFindRunEndFixedLongTies();
