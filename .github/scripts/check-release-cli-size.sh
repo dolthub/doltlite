@@ -2,7 +2,7 @@
 set -euo pipefail
 
 binary="${1:?Usage: check-release-cli-size.sh <binary>}"
-limit=5000000
+limit=4000000
 size=$(wc -c < "$binary")
 printf '%s is %d bytes (must be below %d bytes)\n' "$binary" "$size" "$limit"
 if (( size <= 0 || size >= limit )); then
