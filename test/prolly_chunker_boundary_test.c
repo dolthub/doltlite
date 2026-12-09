@@ -3066,6 +3066,158 @@ static void test_direct_bulk_trusted_init_and_flush_many(void){
   }
 }
 
+static void test_simd_xxh32_and_weibull_window4(void){
+  u8 aBuf[4][140];
+  static const u32 aSeeds[] = {0u, 1u, 0x12345678u, 0xdeadbeefu};
+  int nBadSame = 0, nBadMixed = 0, nBadWin = 0, nBadFast = 0;
+  int i, len, si, align;
+  for(i=0; i<4; i++){
+    int j;
+    for(j=0; j<140; j++) aBuf[i][j] = (u8)((i * 53 + j * 37 + 19) & 0xff);
+  }
+  for(si=0; si<4; si++){
+    for(align=0; align<4; align++){
+      for(len=1; len<=128; len++){
+        u32 aGot[4];
+        prollyXXH32x4SameLen(aBuf[0]+align, aBuf[1]+align, aBuf[2]+align,
+                             aBuf[3]+align, len, aSeeds[si], aGot);
+        for(i=0; i<4; i++){
+          u32 want = prollyXXH32(aBuf[i]+align, len, aSeeds[si]);
+          if( aGot[i]!=want ) nBadSame++;
+        }
+      }
+    }
+  }
+  check("prollyXXH32x4SameLen matches scalar across len 1..128, 4 seeds, 4 alignments",
+        nBadSame==0);
+
+  for(si=0; si<4; si++){
+    int base;
+    for(base=16; base<=80; base+=16){
+      int d0, d1, d2, d3;
+      for(d0=0; d0<16; d0+=3){
+        for(d1=0; d1<16; d1+=5){
+          d2 = (d0 + d1 + 1) & 15;
+          d3 = (d0 * 3 + 7) & 15;
+          {
+            u32 aGot[4];
+            int n0 = base + d0, n1 = base + d1, n2 = base + d2, n3 = base + d3;
+            prollyXXH32x4Mixed16(aBuf[0]+1, n0, aBuf[1]+2, n1,
+                                 aBuf[2]+3, n2, aBuf[3]+0, n3, aSeeds[si], aGot);
+            if( aGot[0]!=prollyXXH32(aBuf[0]+1, n0, aSeeds[si])
+             || aGot[1]!=prollyXXH32(aBuf[1]+2, n1, aSeeds[si])
+             || aGot[2]!=prollyXXH32(aBuf[2]+3, n2, aSeeds[si])
+             || aGot[3]!=prollyXXH32(aBuf[3]+0, n3, aSeeds[si]) ){
+              nBadMixed++;
+            }
+          }
+        }
+      }
+    }
+  }
+  check("prollyXXH32x4Mixed16 matches scalar across all stripe buckets", nBadMixed==0);
+
+#if defined(__GNUC__) || defined(__clang__)
+  /* Verify conservative 4-key Weibull window never skips any true boundary. */
+  prollyChunkerEnsureWeibull();
+  {
+    i64 s0;
+    for(s0=512; s0<=PROLLY_CHUNK_MAX - 256; s0+=73){
+      int sz = 24 + (int)(s0 % 40);
+      double w0 = prollyWeibullTable[s0];
+      double w4 = prollyWeibullTable[s0 + (i64)sz * 4];
+      double dMin = 1.0 - w4;
+      u32 aTest[6];
+      int t;
+      aTest[0] = 0u; aTest[1] = 1u; aTest[2] = 0x10000000u;
+      aTest[3] = 0x7fffffffu; aTest[4] = 0xffffffffu;
+      aTest[5] = (dMin > 0.0 && ((w4 - w0) / dMin) < 1.0)
+                 ? (u32)(((w4 - w0) / dMin) * 4294967295.0) : 0u;
+      for(t=0; t<6; t++){
+        if( prollyChunkerWeibullSkip4(w0, w4, aTest[t]) ){
+          int m;
+          for(m=0; m<4; m++){
+            if( prollyWeibullCheck(s0 + (i64)(m + 1) * sz, sz, aTest[t]) ){
+              nBadWin++;
+            }
+          }
+        }
+      }
+    }
+  }
+  check("prollyChunkerWeibullSkip4 never skips a true boundary", nBadWin==0);
+#endif
+
+  /* Verify prollyLeafInsertKeepsShapeFast matches prollyNodeHasSameChunkShape
+  ** on valid fixed-key, mixed-key (blobpk), non-zero-val, and 1-item oversize leaves. */
+  {
+    int mode;
+    for(mode=0; mode<4; mode++){
+      ProllyNodeBuilder b;
+      ProllyNode leaf;
+      u8 *pLeafData = 0; int nLeafData = 0;
+      int nMax = (mode==3) ? 1 : 90, nCnt = 0;
+      i64 nCum = 0;
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+      for(i=0; i<nMax; i++){
+        u8 kb[64], vb[64];
+        int nK = (mode==0) ? 18 : (mode==1 ? (41 + (i % 3)) : 24);
+        int nV = (mode==2) ? 40 : (mode==3 ? 40 : 0);
+        i64 sz = (i64)nK + (i64)nV + 8;
+        memset(kb, 'a' + (i % 26), (size_t)nK);
+        kb[0] = (u8)(i >> 8); kb[1] = (u8)(i & 0xff);
+        memset(vb, 'v', (size_t)nV);
+        nCum += sz;
+        check("fastshape: add", prollyNodeBuilderAdd(&b, kb, nK, vb, nV)==SQLITE_OK);
+        nCnt++;
+        if( nCnt>1 && (nCum>=PROLLY_CHUNK_MAX
+            || (nCum>=PROLLY_CHUNK_MIN
+                && prollyWeibullCheck(nCum, sz, prollyXXH32(kb, nK, 0)))) ){
+          break;
+        }
+      }
+      check("fastshape: fin", prollyNodeBuilderFinish(&b, &pLeafData, &nLeafData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      check("fastshape: parse", prollyNodeParse(&leaf, pLeafData, nLeafData)==SQLITE_OK);
+      check("fastshape: base valid", prollyNodeHasSameChunkShape(&leaf, 0)==1);
+      for(i=0; i<nCnt; i += (nCnt>10 ? 3 : 1)){
+        u8 insK[64];
+        int nInsK = (mode==0) ? 18 : (mode==1 ? 42 : 24);
+        int nInsV = (mode==3) ? PROLLY_CHUNK_MAX : (mode==2 ? 40 : 0);
+        int req;
+        memset(insK, 'z', (size_t)nInsK);
+        insK[0] = (u8)(i >> 8); insK[1] = (u8)(i & 0xff); insK[2] = 0x7f;
+        for(req=0; req<=1; req++){
+          ProllyNodeBuilder b2;
+          ProllyNode edited;
+          u8 *pEd = 0; int nEd = 0, j;
+          int got = prollyLeafInsertKeepsShapeFast(&leaf, i, insK, nInsK, nInsV, req);
+          prollyNodeBuilderInit(&b2, 0, PROLLY_NODE_BLOBKEY);
+          for(j=0; j<nCnt; j++){
+            const u8 *pk, *pv; int nk, nv;
+            if( j==i ){
+              u8 *pBigV = nInsV>0 ? (u8*)sqlite3_malloc(nInsV) : 0;
+              if( pBigV ) memset(pBigV, 'x', (size_t)nInsV);
+              check("fastshape: add ins", prollyNodeBuilderAdd(&b2, insK, nInsK, pBigV, nInsV)==SQLITE_OK);
+              sqlite3_free(pBigV);
+            }
+            prollyNodeKey(&leaf, j, &pk, &nk);
+            prollyNodeValue(&leaf, j, &pv, &nv);
+            check("fastshape: add orig", prollyNodeBuilderAdd(&b2, pk, nk, pv, nv)==SQLITE_OK);
+          }
+          check("fastshape: fin ed", prollyNodeBuilderFinish(&b2, &pEd, &nEd)==SQLITE_OK);
+          prollyNodeBuilderFree(&b2);
+          check("fastshape: parse ed", prollyNodeParse(&edited, pEd, nEd)==SQLITE_OK);
+          if( got != prollyNodeHasSameChunkShape(&edited, req) ) nBadFast++;
+          sqlite3_free(pEd);
+        }
+      }
+      sqlite3_free(pLeafData);
+    }
+  }
+  check("prollyLeafInsertKeepsShapeFast matches prollyNodeHasSameChunkShape", nBadFast==0);
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -3162,5 +3314,6 @@ int main(void){
     chunkStoreClose(&cs);
   }
 
+  test_simd_xxh32_and_weibull_window4();
   return dlTestSummary();
 }

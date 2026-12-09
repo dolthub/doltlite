@@ -23,7 +23,8 @@ struct ProllyCacheEntry {
   int nRef;
   ProllyCacheEntry *pHashNext;
   ProllyCacheEntry **apChild;
-  u64 childGen;
+  u32 childGen;
+  u32 nEntryBytes;
   u8 *pData;
   u8 *aChunkCV;
   u8 nChunkCV;
@@ -47,9 +48,10 @@ struct ProllyCache {
   i64 nMaxByte;
   i64 nByte;
   i64 nPressureByte;
-  u64 evictGen;
+  u32 evictGen;
   u32 nEvictCooldown;
   u32 nScanHold;
+  u8 bAnyChildWired;
   int nUsed;
   int nBucket;
   ProllyCacheEntry **aBucket;
@@ -194,6 +196,25 @@ void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry);
 void prollyCacheReleaseScan(ProllyCache *cache, ProllyCacheEntry *entry);
 i64 prollyCacheCompactBytes(const ProllyNode *pNode);
 
+static SQLITE_INLINE int prollyCacheCanSteal(
+  const ProllyCache *cache, const ProllyCacheEntry *pOld
+){
+  return cache!=0 && pOld!=0 && pOld->nRef==1
+      && !pOld->bTransient && !pOld->pBorrow && !pOld->pPacked
+      && !pOld->bWideFull && pOld->pData!=0
+      && pOld->node.nValuePrefix==0
+      && pOld->node.nDataPhys==pOld->node.nData;
+}
+void prollyCacheStealBegin(ProllyCache *cache, ProllyCacheEntry *pOld);
+void prollyCacheStealFinish(ProllyCache *cache, ProllyCacheEntry *pOld,
+                            const ProllyHash *pNewHash,
+                            const u8 *aCVs, int nCVs);
+int prollyCacheRebindBorrowed(ProllyCache *cache, ProllyCacheEntry *pOld,
+                              const ProllyHash *pNewHash,
+                              const u8 *pData, int nData, void *pBorrowSeg,
+                              const ProllyNode *pParsed,
+                              const u8 *aCVs, int nCVs);
+
 void prollyCacheFree(ProllyCache *cache);
 
 /* Rebuild the record prefix for an elided cache entry into pOut.
@@ -210,6 +231,9 @@ struct ProllyWriteNodeItem {
   u8 *pData;
   int nData;
   ProllyHash *pOutHash;
+  i64 iSlotOff;
+  u8 bStolen;
+  u8 bDirect;
 };
 
 #endif
