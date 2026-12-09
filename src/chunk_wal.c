@@ -586,12 +586,11 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   pDst->nDamageFingerBytes = pSrc->nDamageFingerBytes;
   memcpy(pDst->aDamageFinger, pSrc->aDamageFinger, sizeof(pDst->aDamageFinger));
   pDst->notADatabase = pSrc->notADatabase;
-  REFS_OWNED_COPY(pDst->refs, pSrc->refs);
+  csAdoptRefsState(pDst, pSrc);
 
   pSrc->file.pFile = 0;
   memset(&pSrc->index, 0, sizeof(pSrc->index));
   memset(&pSrc->wal, 0, sizeof(pSrc->wal));
-  REFS_OWNED_CLEAR(pSrc->refs);
 }
 
 void csFreeReloadState(ChunkStoreReloadState *pSaved){
@@ -664,7 +663,7 @@ static int csWalResolveDamage(
         rc = sqlite3OsRead(cs->file.pFile, aRoot + 1, CHUNK_MANIFEST_SIZE,
                            cs->wal.iWalOffset + cand + 1);
         if( rc != SQLITE_OK ) goto damage_done;
-        if( csWalRootRecordValid(cs, aRoot, cs->wal.iWalOffset + cand, 0, 1) ){
+        if( csWalRootRecordValid(cs, aRoot, cs->wal.iWalOffset + cand, 1) ){
           const u8 *m = aRoot + 1;
           i64 durableTo = CS_READ_I64(m + CS_MANIFEST_DURABLE_TO_OFF);
           i64 batchStart = CS_READ_I64(m + CS_MANIFEST_BATCH_START_OFF);
@@ -853,9 +852,8 @@ static int csWalReplayRootRecord(
   rc = csWalBufSpan(pR, recPos, 1 + CHUNK_MANIFEST_SIZE, iLimit, &pRoot);
   if( rc != SQLITE_OK ) return rc;
   m = pRoot + 1;
-  /* Offsetless v12 seals are only safe at a sequential parse boundary.
-  ** LEGACY (all-zero self-hash) is a torn prefix, not a commit. */
-  if( !csWalRootRecordValid(cs, pRoot, cs->wal.iWalOffset + recPos, 1, 0) ){
+  /* An all-zero self-hash is a torn prefix, not a commit. */
+  if( !csWalRootRecordValid(cs, pRoot, cs->wal.iWalOffset + recPos, 0) ){
     sqlite3_log(SQLITE_NOTICE,
       "doltlite: damaged WAL root manifest at offset %lld; "
       "stopping replay at last commit boundary",
@@ -874,6 +872,7 @@ static int csWalReplayRootRecord(
 
   cs->index.nChunks = (int)CS_READ_U32(m + CS_MANIFEST_CHUNK_COUNT_OFF);
   memcpy(cs->refs.refsHash.data, m + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+  memcpy(cs->aStoreId, m + CS_MANIFEST_STORE_ID_OFF, CS_STORE_ID_SIZE);
   pCur->pos = recPos + 1 + CHUNK_MANIFEST_SIZE;
   pCur->lastRootEnd = pCur->pos;
   recAbs = cs->wal.iWalOffset + recPos;
@@ -930,7 +929,8 @@ static int csWalReplayFinalizeRefs(
   if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
     u8 *refsData = 0;
     int nRefsData = 0;
-    int rc2 = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+    int rc2 = chunkStoreGetRefsBlob(cs, &cs->refs.refsHash, &refsData,
+                                    &nRefsData);
     if( rc2==SQLITE_OK && refsData ){
       rc2 = csReplaceRefsStateFromBlob(&tmpRefs, refsData, nRefsData, 0);
       sqlite3_free(refsData);
@@ -1160,11 +1160,7 @@ int csVerifyWalTailPrefixEx(
            pRefsHash->data, PROLLY_HASH_SIZE);
     csManifestSeal(expected, 0);
     if( memcmp(aRoot+1, expected, sizeof(expected))!=0 ){
-      if( bStrictHeader
-       || csManifestHashStateOffsetless(aRoot+1)!=CS_MANIFEST_HASH_OK
-       || memcmp(aRoot+1, expected, CS_MANIFEST_SELF_HASH_OFF)!=0 ){
-        return SQLITE_MISMATCH;
-      }
+      return SQLITE_MISMATCH;
     }
     return SQLITE_OK;
   }
@@ -1178,7 +1174,7 @@ int csVerifyWalTailPrefixEx(
   ** be absorbed by the reload retry. */
   if( rc==SQLITE_IOERR_SHORT_READ ) return SQLITE_MISMATCH;
   if( rc!=SQLITE_OK ) return rc;
-  if( !csWalRootRecordValid(cs, aRoot, rootOff, 1, bValidateRoot)
+  if( !csWalRootRecordValid(cs, aRoot, rootOff, bValidateRoot)
    || memcmp(aRoot + 1 + CS_MANIFEST_REFS_HASH_OFF,
              pRefsHash->data, PROLLY_HASH_SIZE)!=0 ){
     return SQLITE_MISMATCH;
@@ -1318,7 +1314,7 @@ static int csFindLastCheckpointRoot(
                          1+CHUNK_MANIFEST_SIZE, iRoot);
       if( rc!=SQLITE_OK ) goto root_scan_done;
       stamp = *pStamp;
-      if( csWalRootRecordValid(cs, aRoot, iRoot, 0, 1) ){
+      if( csWalRootRecordValid(cs, aRoot, iRoot, 1) ){
         if( csReadCheckpointStamp(aRoot+1, iRoot, &stamp) ){
           *pRootOffset = iRoot;
           *pStamp = stamp;
@@ -1539,7 +1535,7 @@ int csTryLoadWalCheckpoint(
   rc = sqlite3OsRead(cs->file.pFile, aRoot, sizeof(aRoot), iRoot);
   if( rc!=SQLITE_OK ) return rc;
   rootStamp = cs->wal;
-  if( !csWalRootRecordValid(cs, aRoot, iRoot, 0, 1)
+  if( !csWalRootRecordValid(cs, aRoot, iRoot, 1)
    || !csReadCheckpointStamp(aRoot+1, iRoot, &rootStamp)
    || rootStamp.iCheckpointOffset!=stamp.iCheckpointOffset
    || rootStamp.nCheckpointIndex!=stamp.nCheckpointIndex

@@ -516,7 +516,7 @@ int commitPhaseTwoStageCatalog(
   rc = serializeCatalogForCommit(p, ppCatData, pnCatData);
   pBt->inCatalogSerialize = 0;
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
+    rc = chunkStorePutCatalog(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
   }
   if( rc!=SQLITE_OK ) return rc;
 
@@ -861,17 +861,16 @@ int restoreFromCommitted(Btree *p){
                           &p->committedCatalogHash)==0 ){
       const u8 *q;
       int nTables = 0;
-      int iFormat = 0;
       int i;
-      if( catalogParseHeaderEx(p->pCatalogCache, p->nCatalogCache,
-                               &iFormat, &nTables, &q)
+      if( catalogParseHeader(p->pCatalogCache, p->nCatalogCache,
+                             &nTables, &q)
        && nTables==p->cat.n ){
         const u8 *pEnd = p->pCatalogCache + p->nCatalogCache;
         rc = SQLITE_OK;
         for(i=0; i<nTables; i++){
           CatalogRawEntry e;
           struct TableEntry *pTE;
-          if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
+          if( !catalogReadEntry(&q, pEnd, &e) ){
             rc = SQLITE_CORRUPT;
             break;
           }
@@ -892,7 +891,7 @@ int restoreFromCommitted(Btree *p){
       }
     }
     if( rc==SQLITE_NOTFOUND ){
-      rc = chunkStoreGet(p->pBt->pStore, &p->committedCatalogHash,
+      rc = chunkStoreGetCatalog(p->pBt->pStore, &p->committedCatalogHash,
                          &catData, &nCatData);
       if( rc!=SQLITE_OK ) return rc;
       rc = deserializeCatalog(p, catData, nCatData);
@@ -955,7 +954,13 @@ static int stageRolledBackSessionState(
     rc = serializeCatalog(p, &catData, &nCatData);
     pBt->inCatalogSerialize = 0;
     if( rc!=SQLITE_OK ) return rc;
-    prollyHashCompute(catData, nCatData, &catHash);
+    /* Stored here to learn its address. An unchanged catalog is chunks the
+    ** store already has, so the early return below leaves nothing behind. */
+    rc = chunkStorePutCatalog(pBt->pStore, catData, nCatData, &catHash);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(catData);
+      return rc;
+    }
   }
   btreeSessionWorkingSetState(p, &catHash, &p->headCommit, &ws);
   rc = btreeFillWorkingSetState(wsBuf, &ws);
@@ -971,7 +976,7 @@ static int stageRolledBackSessionState(
     return SQLITE_OK;
   }
   if( catData ){
-    rc = chunkStorePut(pBt->pStore, catData, nCatData, &catHash);
+    rc = chunkStorePutCatalog(pBt->pStore, catData, nCatData, &catHash);
     ws.catalog = catHash;
   }
   sqlite3_free(catData);

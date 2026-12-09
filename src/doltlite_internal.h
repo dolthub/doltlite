@@ -622,6 +622,13 @@ int doltliteMutateRefsExpected(
   void *pArg
 );
 int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg);
+int doltliteSetBranchUpstream(sqlite3 *db, const char *zBranch,
+                              const char *zRemote, const char *zRemoteBranch);
+int doltliteCopyBranchUpstream(sqlite3 *db, const char *zBranch,
+                               char **pzRemote, char **pzRemoteBranch);
+int doltliteCommitSignIfAsked(sqlite3 *db, DoltliteCommit *c);
+void doltliteResultCommitSignature(sqlite3_context *ctx, sqlite3 *db,
+                                   const DoltliteCommit *c);
 
 int loadSchemaFromCatalog(sqlite3 *db, ChunkStore *cs, ProllyCache *pCache,
                           const ProllyHash *pCatHash,
@@ -638,6 +645,8 @@ int loadSchemaEntryFromMaster(ChunkStore *cs, ProllyCache *pCache,
                               const char *zName, SchemaEntry *pEntry,
                               int *pFound);
 SchemaEntry *findSchemaEntry(SchemaEntry *a, int n, const char *zName);
+int doltliteSchemaDefaultsAlterRows(const char *zTable, const char *zFromSql,
+                                    const char *zToSql, int *pbAlter);
 SchemaEntry *findSchemaEntryByType(SchemaEntry *a, int n, const char *zType,
                                    const char *zName);
 SchemaEntry *findSchemaEntryInNamespace(SchemaEntry *a, int n, const char *zType,

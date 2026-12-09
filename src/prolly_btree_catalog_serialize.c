@@ -32,6 +32,7 @@ struct CatalogEntryMeta {
 typedef struct CatalogSerializeEntry CatalogSerializeEntry;
 struct CatalogSerializeEntry {
   Pgno iTable;
+  u64 iIdent;
   ProllyHash root;
   ProllyHash schemaHash;
   u8 flags;
@@ -281,6 +282,27 @@ done:
   *ppMeta = aMeta;
   *pnMeta = nMeta;
   return SQLITE_OK;
+}
+
+/* A table's identity is a hash of the name it was created with, so the same
+** CREATE TABLE gives the same catalog on every branch and clone, as it did
+** before tables had identities. A second table created under a name another
+** table still carries the identity of takes the next value in the sequence. */
+static u64 catalogMintIdent(
+  const struct TableEntry *aTables, int nTables, const char *zName
+){
+  u32 salt;
+  for(salt=0; ; salt++){
+    u64 h = 0xcbf29ce484222325ULL ^ salt;
+    const unsigned char *z;
+    int i;
+    for(z=(const unsigned char*)zName; *z; z++){
+      h = (h ^ sqlite3UpperToLower[*z]) * 0x100000001b3ULL;
+    }
+    if( h==0 ) continue;
+    for(i=0; i<nTables && aTables[i].iIdent!=h; i++){}
+    if( i==nTables ) return h;
+  }
 }
 
 static int catalogSerializeEntryCmp(const void *a, const void *b){
@@ -620,7 +642,8 @@ int loadSchemaCatalogRows(
     const u8 *pVal;
     int nVal;
     DoltliteRecordInfo ri = {0};
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( pVal && nVal>0 ){
       char *zType = 0, *zName = 0, *zTblName = 0, *zSql = 0;
       i64 iRootpage = 0;
@@ -1269,6 +1292,17 @@ static int buildSortedCatalogSerializeEntries(
    && pBtree->bSchemaChangedTxn ){
     for(i=0; i<nTables; i++) aTables[i].iCommitTable = aSorted[i].iTable;
   }
+  for(i=0; i<nTables; i++){
+    if( aTables[i].iTable<=1 || !aSorted[i].zType || !aSorted[i].zName
+     || strcmp(aSorted[i].zType, "table")!=0 ){
+      continue;
+    }
+    if( aTables[i].iIdent==0 ){
+      aTables[i].iIdent = catalogMintIdent(aTables, nTables,
+                                           aSorted[i].zName);
+    }
+    aSorted[i].iIdent = aTables[i].iIdent;
+  }
   qsort(aSorted, nTables, sizeof(CatalogSerializeEntry), catalogSerializeEntryCmp);
 
 #ifdef DOLTLITE_PROLLY_CHECK
@@ -1318,7 +1352,7 @@ static int encodeCatalogV5Buffer(
 ){
   int sz = CAT_HEADER_SIZE_V5;
   u8 *buf, *q;
-  int i;
+  int i, j;
 
   for(i=0; i<nTables; i++){
     size_t nType = aSorted[i].zType ? strlen(aSorted[i].zType) : 0;
@@ -1326,18 +1360,19 @@ static int encodeCatalogV5Buffer(
     size_t nTbl = aSorted[i].zTblName ? strlen(aSorted[i].zTblName) : 0;
     if( nType>0xffff || nName>0xffff || nTbl>0xffff
      || sz > 0x7FFFFFFF - (4 + 1 + PROLLY_HASH_SIZE*2 + 6
+                           + CAT_ENTRY_IDENT_SIZE
                            + (int)nType + (int)nName + (int)nTbl) ){
       return SQLITE_TOOBIG;
     }
-    sz += 4 + 1 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 6
-        + (int)nType + (int)nName + (int)nTbl;
+    sz += 4 + 1 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + CAT_ENTRY_IDENT_SIZE
+        + 6 + (int)nType + (int)nName + (int)nTbl;
   }
 
   buf = sqlite3_malloc(sz);
   if( !buf ) return SQLITE_NOMEM;
   q = buf;
 
-  *q++ = CATALOG_FORMAT_V5;
+  *q++ = CATALOG_FORMAT_V6;
   putU32LE(q, (u32)nTables);
   q += 4;
   putU32LE(q, userVersion);
@@ -1358,6 +1393,7 @@ static int encodeCatalogV5Buffer(
     q += PROLLY_HASH_SIZE;
     memcpy(q, e->schemaHash.data, PROLLY_HASH_SIZE);
     q += PROLLY_HASH_SIZE;
+    for(j=0; j<CAT_ENTRY_IDENT_SIZE; j++) *q++ = (u8)(e->iIdent>>(8*j));
     q[0]=(u8)nType; q[1]=(u8)(nType>>8); q+=2;
     q[0]=(u8)nName; q[1]=(u8)(nName>>8); q+=2;
     q[0]=(u8)nTbl; q[1]=(u8)(nTbl>>8); q+=2;
@@ -1541,7 +1577,6 @@ int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
   const u8 *pEnd;
   int nData = 0;
   int nTables = 0;
-  int iFormat = 0;
   int i, nPatched = 0;
   int rc;
 
@@ -1562,16 +1597,15 @@ int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
     memcpy(buf, pBtree->pCatalogCache, pBtree->nCatalogCache);
     nData = pBtree->nCatalogCache;
   }else{
-    rc = chunkStoreGet(pBtree->pBt->pStore, &pBtree->committedCatalogHash,
+    rc = chunkStoreGetCatalog(pBtree->pBt->pStore, &pBtree->committedCatalogHash,
                        &buf, &nData);
     if( rc!=SQLITE_OK ){
       sqlite3_free(buf);
       return rc;
     }
   }
-  if( !buf || !catalogParseHeaderEx(buf, nData, &iFormat, &nTables, &pEntries)
-   || nTables!=pBtree->cat.n
-   || iFormat!=CATALOG_FORMAT_V5 ){
+  if( !buf || !catalogParseHeader(buf, nData, &nTables, &pEntries)
+   || nTables!=pBtree->cat.n ){
     sqlite3_free(buf);
     return SQLITE_NOTFOUND;
   }
@@ -1583,7 +1617,7 @@ int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     struct TableEntry *pTE;
-    if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
+    if( !catalogReadEntry(&q, pEnd, &e) ){
       sqlite3_free(buf);
       return SQLITE_NOTFOUND;
     }

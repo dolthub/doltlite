@@ -34,7 +34,7 @@ static u8 *spliceDuplicateBranch(const u8 *pBlob, int nBlob, const char *zName,
   u8 *out;
 
   *pnOut = 0;
-  if( nBlob < 5 || pBlob[0]!=7 ) return 0;
+  if( nBlob < 5 || pBlob[0]!=CS_REFS_FORMAT ) return 0;
   defLen = (int)CS_READ_U32(pBlob + 1);
   off = 1 + 4 + defLen;
   if( off + 4 > nBlob ) return 0;
@@ -95,7 +95,7 @@ static void test_file_pushed_sequences(void){
   memset(&next, 0, sizeof(next));
   if( pRemote ){
     check("file sequences: read refs", pRemote->xGetRefs(pRemote, &pBlob, &nBlob)==SQLITE_OK);
-    prollyHashCompute(pBlob, nBlob, &expected);
+    chunkStoreRefsAddress(pBlob, nBlob, &expected);
     check("file sequences: load refs", chunkStoreLoadRefsFromBlob(&next, pBlob, nBlob)==SQLITE_OK);
     sqlite3_free(pBlob);
     pBlob = 0;
@@ -206,6 +206,22 @@ int main(void){
       chunkStoreClose(&victim);
       dlTestRemoveDb(DOLTLITE_TEST_TMPDIR "/scoped_refs_victim.db");
     }
+    sqlite3_free(blob);
+  }
+
+  /* Attack: a push that plants an upstream on the receiver. */
+  {
+    ChunkStore tmp;
+    u8 *blob = 0; int n = 0;
+    memset(&tmp, 0, sizeof(tmp));
+    chunkStoreLoadRefsFromBlob(&tmp, curBlob, nCur);
+    chunkStoreSetUpstream(&tmp, "foo", "evil", "main");
+    chunkStoreSerializeRefsToBlob(&tmp, &blob, &n);
+    chunkStoreClose(&tmp);
+    rc = doltliteValidateScopedRefsUpdate(&cs, blob, n, "foo", 0, 0);
+    check("reject a pushed upstream", rc==SQLITE_CONSTRAINT);
+    rc = doltliteValidateScopedRefsUpdate(&cs, blob, n, "foo", 1, 0);
+    check("force does not authorize a pushed upstream", rc==SQLITE_CONSTRAINT);
     sqlite3_free(blob);
   }
 

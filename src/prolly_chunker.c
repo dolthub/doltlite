@@ -472,14 +472,9 @@ int prollyChunkerInitWithCache(ProllyChunker *ch, ChunkStore *pStore,
   return SQLITE_OK;
 }
 
-int prollyChunkerAdd(ProllyChunker *ch, const u8 *pKey, int nKey,
-                     const u8 *pVal, int nVal){
-  return addToLevel(ch, 0, pKey, nKey, pVal, nVal, 0, 0);
-}
-
-int prollyChunkerAddZeroTail(ProllyChunker *ch, const u8 *pKey, int nKey,
-                             const u8 *pVal, int nValPrefix, i64 nZeroTail){
-  return addToLevel(ch, 0, pKey, nKey, pVal, nValPrefix, nZeroTail, 0);
+int prollyChunkerAddStored(ProllyChunker *ch, const u8 *pKey, int nKey,
+                           const u8 *pVal, int nVal, i64 nZeroTail){
+  return addToLevel(ch, 0, pKey, nKey, pVal, nVal, nZeroTail, 0);
 }
 
 int prollyChunkerFinish(ProllyChunker *ch){
@@ -857,8 +852,8 @@ int prollyChunkerAddLeafRun(
     u32 k1 = PROLLY_GET_U32((const u8*)&aKeyOff[j + 1]);
     u32 v0 = PROLLY_GET_U32((const u8*)&aValOff[j]);
     u32 v1 = PROLLY_GET_U32((const u8*)&aValOff[j + 1]);
-    rc = prollyChunkerAdd(pCh, pKeyData + k0, (int)(k1 - k0),
-                          pValData + v0, (int)(v1 - v0));
+    rc = prollyChunkerAddStored(pCh, pKeyData + k0, (int)(k1 - k0),
+                                pValData + v0, (int)(v1 - v0), 0);
     if( rc!=SQLITE_OK ) return rc;
     j++;
   }
@@ -1738,8 +1733,8 @@ int prollyChunkerBuildFromEditsDirect(
         const ProllyMutMapEntry *e = &aE[i0];
         prollyStatAdd(pEdits->pStats, nPendingMerge, 1);
         if( e->op==PROLLY_EDIT_INSERT ){
-          rc = prollyChunkerAddZeroTail(&ch, e->pKey, e->nKey,
-                                        e->pVal, e->nVal, e->nZeroTail);
+          rc = prollyChunkerAddStored(&ch, e->pKey, e->nKey,
+                                      e->pVal, e->nVal, e->nZeroTail);
         }
       }
       break;

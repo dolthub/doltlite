@@ -53,7 +53,7 @@ static int serializeMergedCatalog(
       db, aMerged, nMerged, aFallbackSchema, nFallbackSchema, 0, &buf, &nBuf);
   if( rc!=SQLITE_OK ) return rc;
 
-  rc = chunkStorePut(cs, buf, nBuf, pOutHash);
+  rc = chunkStorePutCatalog(cs, buf, nBuf, pOutHash);
   sqlite3_free(buf);
   return rc;
 }

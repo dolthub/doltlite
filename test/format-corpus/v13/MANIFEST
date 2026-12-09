@@ -1,0 +1,20 @@
+# DoltLite chunk-store version 13 (draft)
+chunk_store_magic=0x444C5443
+chunk_store_version=13
+working_set_format=v5
+catalog_format=v6
+catalog_format_byte=0x47
+refs_format=v8
+commit_format=v3
+value_overflow=v1
+row_defaults=absent
+refs_storage=address-map
+catalog_storage=address-map
+conflict_storage=address-map
+violation_storage=address-map
+commit_closure=height-keyed-tree
+writer_commit=unreleased (v13 draft branch)
+sha256=72f5597bcf101418ee26059a906867da6e3ebddec8c07f5bb8aedbdebea32a9a
+recipe=generate.sh
+sql=seed.sql
+file=seed.db

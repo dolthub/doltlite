@@ -218,7 +218,7 @@ static int encodeNumeric(u8 *pOut, u32 serialType, const u8 *pData, u32 nData,
   memcpy(pOut + 1, buf, 8);
   if( isInt && !exactInt ){
     u64 u = ((u64)intVal) ^ ((u64)1 << 63);
-    pOut[9] = 0x80;
+    pOut[9] = SORTKEY_NUM_EXT;
     sortKeyStoreBE64(pOut + 10, u);
     return 18;
   }
@@ -231,7 +231,7 @@ static int encodeNumeric(u8 *pOut, u32 serialType, const u8 *pData, u32 nData,
 
 static int numericSortKeyLen(const u8 *pSortKey, int nAvail){
   if( nAvail<9 || pSortKey[0]!=SORTKEY_NUM ) return 0;
-  if( nAvail>=18 && (pSortKey[9]==0x01 || pSortKey[9]==0x80) ){
+  if( nAvail>=18 && pSortKey[9]==SORTKEY_NUM_EXT ){
     return 18;
   }
   if( nAvail>=10 && pSortKey[9]==SORTKEY_NUM_DESC_END ) return 10;
@@ -854,7 +854,7 @@ static SQLITE_INLINE int decodeNumericSortKeyRaw(
 ){
   double d;
   u64 x;
-  if( nIn>=17 && (pIn[8]==0x01 || pIn[8]==0x80) ){
+  if( nIn>=17 && pIn[8]==SORTKEY_NUM_EXT ){
     *pInt = (i64)(sortKeyLoadBE64(pIn + 9) ^ ((u64)1 << 63));
     return 0;
   }
@@ -961,71 +961,6 @@ static int sortKeyFieldParse(
     return pos;
   }
   return -1;
-}
-
-/* V12 short ASC numerics sort after their extended neighbours when the
-** next tag is DESC. Keep the bytes and decline SQL ordering shortcuts. */
-int sortKeyHasWideNumericDesc(const u8 *pKey, int nKey, int *pHas){
-  int pos = 0;
-  *pHas = 0;
-  while( pos<nKey ){
-    SortKeyField field;
-    int desc = pKey[pos]>0x80;
-    int end = sortKeyFieldParse(pKey, nKey, pos, desc, 1, &field, 0);
-    if( end<0 ) return SQLITE_CORRUPT;
-    if( !desc && field.eType==SORTKEY_NUM && end<nKey
-     && pKey[end]>0x80
-     && (field.isReal
-          ? field.rVal>=9007199254740992.0 || field.rVal<=-9007199254740992.0
-          : field.iVal>=9007199254740992LL || field.iVal<=-9007199254740992LL)
-    ){
-      *pHas = 1;
-      return SQLITE_OK;
-    }
-    pos = end;
-  }
-  return SQLITE_OK;
-}
-
-int sortKeyInfoHasAscBeforeDesc(const KeyInfo *pKeyInfo, int nField){
-  int i;
-  if( !pKeyInfo || !pKeyInfo->aSortFlags ) return 0;
-  if( nField > pKeyInfo->nAllField ) nField = pKeyInfo->nAllField;
-  for(i=0; i<nField && i+1<pKeyInfo->nAllField; i++){
-    if( !(pKeyInfo->aSortFlags[i] & KEYINFO_ORDER_DESC)
-     && (pKeyInfo->aSortFlags[i+1] & KEYINFO_ORDER_DESC) ){
-      return 1;
-    }
-  }
-  return 0;
-}
-
-int sortKeyUnpackedHasWideNumericDesc(
-  const KeyInfo *pKeyInfo,
-  const UnpackedRecord *pIdxKey
-){
-  int i;
-  int nField;
-  if( !pKeyInfo || !pKeyInfo->aSortFlags || !pIdxKey ) return 0;
-  nField = pIdxKey->nField < pKeyInfo->nAllField
-    ? pIdxKey->nField : pKeyInfo->nAllField;
-  for(i=0; i<nField && i+1<pKeyInfo->nAllField; i++){
-    const Mem *pMem;
-    if( (pKeyInfo->aSortFlags[i] & KEYINFO_ORDER_DESC)
-     || !(pKeyInfo->aSortFlags[i+1] & KEYINFO_ORDER_DESC) ){
-      continue;
-    }
-    pMem = &pIdxKey->aMem[i];
-    if( pMem->flags & (MEM_Int|MEM_IntReal) ){
-      if( pMem->u.i>=9007199254740992LL || pMem->u.i<=-9007199254740992LL ){
-        return 1;
-      }
-    }else if( (pMem->flags & MEM_Real)
-           && (pMem->u.r>=9007199254740992.0 || pMem->u.r<=-9007199254740992.0) ){
-      return 1;
-    }
-  }
-  return 0;
 }
 
 /* A record serial type of the field's class: enough for OP_IsType, which

@@ -12,10 +12,22 @@ dltest_expect_integrity "$ROOT/ws.db" 'skip:fixture deliberately missing a chunk
 dltest_expect_integrity "$ROOT/open.db" 'skip:fixture deliberately missing a chunk'
 DIR=$(cd "$(dirname "$0")" && pwd)
 
-# Working set whose staged catalog chunk is missing.
+# drop_chunk.py renames a chunk where the store names it, so a lookup of the
+# hash the refs still hold finds nothing.
+SEED="CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+INSERT INTO t VALUES(1,'a');
+SELECT dolt_commit('-Am','c1');
+INSERT INTO t VALUES(2,'b');
+SELECT dolt_add('-A');
+INSERT INTO t VALUES(3,'c');"
+
+# Working set whose staged catalog chunk is missing. Collected first, so the
+# chunk is named by the index and the file still opens.
+$DOLTLITE "$ROOT/ws_seed.db" "$SEED SELECT dolt_gc();" >/dev/null 2>&1
+python3 "$DIR/lib/drop_chunk.py" "$ROOT/ws_seed.db" staged-catalog
 fresh_ws() {
   rm -f "$ROOT/ws.db" "$ROOT/.ws.db-lock"
-  cp "$DIR/missing_chunk_working_set_fixture.db" "$ROOT/ws.db"
+  cp "$ROOT/ws_seed.db" "$ROOT/ws.db"
 }
 
 expect_corrupt() {
@@ -52,7 +64,8 @@ esac
 
 # A refs root whose working set chunk is missing at open.
 rm -f "$ROOT/open.db" "$ROOT/.open.db-lock"
-cp "$DIR/missing_chunk_open_fixture.db" "$ROOT/open.db"
+$DOLTLITE "$ROOT/open.db" "$SEED" >/dev/null 2>&1
+python3 "$DIR/lib/drop_chunk.py" "$ROOT/open.db" working-set
 out=$($DOLTLITE "$ROOT/open.db" "SELECT count(*) FROM t;" 2>&1)
 case "$out" in
   *"unknown operation"*) dltest_fail "open_reports_corruption" "  got: $out" ;;

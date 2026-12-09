@@ -364,11 +364,13 @@ def report(result):
     for arm, info in result["binaries"].items():
         lines += [f"{arm}: {info['version']}."]
     if len(result["binaries"]) > 1:
-        lines += ["Baseline/candidate order alternates each repetition; both use the same fixtures."]
+        lines += ["Baseline/candidate order alternates each repetition; "
+                  "each binary builds its own fixtures from the same seed."]
     lines.append("")
-    if "fixture" in result:
-        lines += [f"Fixture file bytes: base {result['fixture']['base_file_bytes']:,}; "
-                  f"delta {result['fixture']['delta_file_bytes']:,}.", ""]
+    for key, label in (("baseline_fixture", "Baseline fixture"), ("fixture", "Fixture")):
+        if key in result:
+            lines += [f"{label} file bytes: base {result[key]['base_file_bytes']:,}; "
+                      f"delta {result[key]['delta_file_bytes']:,}.", ""]
     lines += ["| Operation | Binary | Median ms | Min–max ms | CPU ms | Payload MB/s | Destination growth bytes |",
               "|---|---|---:|---:|---:|---:|---:|"]
     for name in CASES:
@@ -510,10 +512,11 @@ def main(argv=None):
         result["binaries"] = {arm: binary_info(binary) for arm, binary in binaries.items()}
         with tempfile.TemporaryDirectory(prefix="doltlite-remote-perf-", dir=args.work_dir) as work:
             root = Path(work)
-            fixtures = root / "fixtures"
-            fixtures.mkdir()
             started = time.monotonic()
-            result["fixture"] = prepare_fixtures(args.candidate.resolve(), fixtures, rows, delta_rows, args.seed)
+            for arm, binary in binaries.items():
+                (root / "fixtures" / arm).mkdir(parents=True)
+                result["fixture" if arm == "candidate" else "baseline_fixture"] = prepare_fixtures(
+                    binary, root / "fixtures" / arm, rows, delta_rows, args.seed)
             result["fixture_seconds"] = time.monotonic() - started
             for name in CASES:
                 for trial in range(1, args.runs + 1):
@@ -522,7 +525,9 @@ def main(argv=None):
                         sample = {"case": name, "arm": arm, "trial": trial, "verified": False}
                         result["samples"].append(sample)
                         with tempfile.TemporaryDirectory(prefix=f"{name}-{arm}-", dir=root) as sample_dir:
-                            measure(binaries[arm], fixtures, result["fixture"], Path(sample_dir),
+                            measure(binaries[arm], root / "fixtures" / arm,
+                                    result["fixture" if arm == "candidate" else "baseline_fixture"],
+                                    Path(sample_dir),
                                     name, rows, delta_rows, args.cache_kib, sample,
                                     metrics_extension=args.metrics_extension)
                         print(f"{name} {arm} {trial}/{args.runs}: {sample['wall_us'] / 1000:.3f} ms (verified)",

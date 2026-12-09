@@ -14,6 +14,59 @@
 #include "prolly_chunk_walk.h"
 #include <string.h>
 
+static int remoteCollectRootsFromRefsBlob(
+  const u8 *pData, int nData, ProllyHash **paRoots, int *pnRoots
+){
+  ChunkStore refsView;
+  ProllyHash *aRoots = 0;
+  int nRoots = 0;
+  int nAlloc = 0;
+  int rc;
+  int i;
+
+  *paRoots = 0;
+  *pnRoots = 0;
+  rc = remoteLoadRefsView(pData, nData, &refsView);
+  if( rc!=SQLITE_OK ) return rc;
+
+  {
+    int nBr, nTg;
+    i64 nAlloc64;
+    const BranchRef *aBr;
+    const TagRef *aTg;
+    refsTableGetBranches(&refsView.refs, &nBr, &aBr);
+    refsTableGetTags(&refsView.refs, &nTg, &aTg);
+    nAlloc64 = (i64)nBr + (i64)nTg + 1;
+    if( nAlloc64 > (i64)0x7fffffff/(i64)sizeof(ProllyHash) ){
+      chunkStoreClose(&refsView);
+      return SQLITE_CORRUPT;
+    }
+    nAlloc = (int)nAlloc64;
+    if( nAlloc>0 ){
+      aRoots = sqlite3_malloc64((sqlite3_uint64)nAlloc * sizeof(ProllyHash));
+      if( !aRoots ){
+        chunkStoreClose(&refsView);
+        return SQLITE_NOMEM;
+      }
+    }
+    for(i=0; i<nBr; i++){
+      if( !prollyHashIsEmpty(&aBr[i].commitHash) ){
+        aRoots[nRoots++] = aBr[i].commitHash;
+      }
+    }
+    for(i=0; i<nTg; i++){
+      if( !prollyHashIsEmpty(&aTg[i].commitHash) ){
+        aRoots[nRoots++] = aTg[i].commitHash;
+      }
+    }
+  }
+
+  chunkStoreClose(&refsView);
+  *paRoots = aRoots;
+  *pnRoots = nRoots;
+  return SQLITE_OK;
+}
+
 static int scopedSameText(const char *zA, const char *zB){
   return strcmp(zA ? zA : "", zB ? zB : "")==0;
 }
@@ -165,6 +218,24 @@ static int scopedNamedSetsMatch(
   return 1;
 }
 
+/* Upstreams are the receiver's own configuration; no push changes them. */
+static int scopedUpstreamsMatch(const RefsTable *pCur, const RefsTable *pInc){
+  int i, j;
+  if( pCur->nUpstreams!=pInc->nUpstreams ) return 0;
+  for(i=0; i<pCur->nUpstreams; i++){
+    const UpstreamRef *a = &pCur->aUpstreams[i];
+    for(j=0; j<pInc->nUpstreams; j++){
+      if( scopedSameText(pInc->aUpstreams[j].zName, a->zName) ) break;
+    }
+    if( j>=pInc->nUpstreams
+     || !scopedSameText(pInc->aUpstreams[j].zRemote, a->zRemote)
+     || !scopedSameText(pInc->aUpstreams[j].zBranch, a->zBranch) ){
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int scopedTrackingMatch(const TrackingBranch *aCur, int nCur,
                                const TrackingBranch *aInc, int nInc){
   int i, j;
@@ -207,7 +278,6 @@ static int scopedCatalogIsEmpty(
   u8 *pData = 0;
   const u8 *pEntries = 0;
   int nData = 0;
-  int version = 0;
   int nTables = 0;
   const u8 *pEnd;
   int rc;
@@ -215,9 +285,9 @@ static int scopedCatalogIsEmpty(
 
   *pEmpty = 1;
   if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  rc = chunkStoreGet(pStore, pHash, &pData, &nData);
+  rc = chunkStoreGetCatalog(pStore, pHash, &pData, &nData);
   if( rc!=SQLITE_OK ) return rc;
-  if( !catalogParseHeaderEx(pData, nData, &version, &nTables, &pEntries) ){
+  if( !catalogParseHeader(pData, nData, &nTables, &pEntries) ){
     sqlite3_free(pData);
     return SQLITE_CORRUPT;
   }
@@ -230,40 +300,18 @@ static int scopedCatalogIsEmpty(
     *pEmpty = 1;
   }else if( nTables==1 ){
     const u8 *q = pEntries;
+    CatalogRawEntry e;
     ProllyHash root;
-    int nSkip;
-    u32 iTable;
-    int nFixed = version==CATALOG_FORMAT_V3 ?
-                 CAT_ENTRY_FIXED_SIZE_V3 : CAT_ENTRY_FIXED_SIZE_V4;
-    if( pEnd-q<nFixed ){
+    if( !catalogReadEntry(&q, pEnd, &e) ){
       sqlite3_free(pData);
       return SQLITE_CORRUPT;
     }
-    iTable = (u32)q[0] | ((u32)q[1]<<8) | ((u32)q[2]<<16)
-           | ((u32)q[3]<<24);
-    memcpy(root.data, q + CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE,
-           PROLLY_HASH_SIZE);
-    if( version==CATALOG_FORMAT_V3 ){
-      q += CAT_ENTRY_FIXED_SIZE_V3 - 2;
-      nSkip = q[0] | (q[1]<<8);
-      q += 2;
-    }else{
-      q += CAT_ENTRY_FIXED_SIZE_V4 - 6;
-      nSkip = (q[0] | (q[1]<<8))
-            + (q[2] | (q[3]<<8))
-            + (q[4] | (q[5]<<8));
-      q += 6;
-    }
-    if( nSkip>pEnd-q ){
-      sqlite3_free(pData);
-      return SQLITE_CORRUPT;
-    }
-    q += nSkip;
-    *pEmpty = iTable==1 && prollyHashIsEmpty(&root) && q==pEnd;
+    memcpy(root.data, e.pRoot, PROLLY_HASH_SIZE);
+    *pEmpty = e.iTable==1 && prollyHashIsEmpty(&root) && q==pEnd;
   }else{
     *pEmpty = 0;
   }
-  if( *pEmpty && version==CATALOG_FORMAT_V5 ){
+  if( *pEmpty ){
     for(i=CAT_HEADER_SIZE_V3; i<CAT_HEADER_SIZE_V5; i++){
       if( pData[i]!=0 ){
         *pEmpty = 0;
@@ -286,7 +334,6 @@ static int scopedWorkingSetIsDirty(
   u8 *pCommit = 0;
   int nWs = 0;
   int nCommit = 0;
-  int version;
   int rc;
 
   *pDirty = 0;
@@ -295,22 +342,15 @@ static int scopedWorkingSetIsDirty(
   if( rc==SQLITE_OK ) rc = chunkStoreValidateWorkingSetBlob(pWs, nWs);
   if( rc!=SQLITE_OK ) goto done;
 
-  version = pWs[0];
   memcpy(workingCat.data, pWs + WS_WORKING_CAT_OFF, PROLLY_HASH_SIZE);
   memcpy(stagedCat.data, pWs + WS_STAGED_OFF, PROLLY_HASH_SIZE);
   memcpy(conflicts.data, pWs + WS_CONFLICTS_OFF, PROLLY_HASH_SIZE);
-  memset(&violations, 0, sizeof(violations));
-  if( version==WS_FORMAT_VERSION_V4 ){
-    memcpy(violations.data, pWs + WS_CONSTRAINT_VIOLATIONS_OFF_V4,
-           PROLLY_HASH_SIZE);
-  }else if( version==WS_FORMAT_VERSION_V5 ){
-    memcpy(violations.data, pWs + WS_CONSTRAINT_VIOLATIONS_OFF,
-           PROLLY_HASH_SIZE);
-  }
+  memcpy(violations.data, pWs + WS_CONSTRAINT_VIOLATIONS_OFF,
+         PROLLY_HASH_SIZE);
 
   if( pWs[WS_MERGING_OFF]!=0
    || !prollyHashIsEmpty(&conflicts)
-   || (version>=WS_FORMAT_VERSION_V3 && pWs[WS_REBASING_OFF]!=0)
+   || pWs[WS_REBASING_OFF]!=0
    || !prollyHashIsEmpty(&violations) ){
     *pDirty = 1;
     goto done;
@@ -415,7 +455,8 @@ static int remoteValidateScopedRefsUpdate(
    || !scopedNamesAreUnique(aIncTag, nIncTag, (int)sizeof(TagRef))
    || !scopedNamesAreUnique(aIncRem, nIncRem, (int)sizeof(RemoteRef))
    || !scopedNamesAreUnique(aIncSeq, nIncSeq, (int)sizeof(SequenceRef))
-   || !scopedTrackingIsUnique(aIncTrk, nIncTrk) ){
+   || !scopedTrackingIsUnique(aIncTrk, nIncTrk)
+   || !scopedUpstreamsMatch(pBasis, &inc.refs) ){
     rc = SQLITE_CONSTRAINT;
     goto done;
   }
@@ -553,8 +594,10 @@ static int remoteCatalogSequences(
         DoltliteSerialValue name, seq;
         const u8 *pValue;
         int nValue;
-        prollyCursorValue(&cursor, &pValue, &nValue);
-        rc = doltliteParseRecordStrict(pValue, nValue, &info);
+        rc = prollyCursorValueFull(&cursor, &pValue, &nValue);
+        if( rc==SQLITE_OK ){
+          rc = doltliteParseRecordStrict(pValue, nValue, &info);
+        }
         if( rc==SQLITE_OK && info.nField!=2 ) rc = SQLITE_CORRUPT;
         if( rc==SQLITE_OK ){
           rc = doltliteSerialValueFromPayload(pValue, nValue,
@@ -715,7 +758,8 @@ int doltliteMergeScopedRefsUpdate(
   memset(&incoming, 0, sizeof(incoming));
   memset(&merged, 0, sizeof(merged));
   if( !prollyHashIsEmpty(pExpectedRefsHash) ){
-    rc = chunkStoreGet(pStore, pExpectedRefsHash, &pBaseBlob, &nBaseBlob);
+    rc = chunkStoreGetRefsBlob(pStore, pExpectedRefsHash, &pBaseBlob,
+                               &nBaseBlob);
     if( rc==SQLITE_NOTFOUND ){
       remoteClearStoreMissingErrors(pStore);
       rc = SQLITE_BUSY_SNAPSHOT;
@@ -870,9 +914,11 @@ static int remoteLoadRefsWithHash(
     rc = SQLITE_OK;
   }else if( rc==SQLITE_OK && refsData && nRefsData>0 ){
     if( pExpectedRefsHash ){
-      prollyHashCompute(refsData, nRefsData, pExpectedRefsHash);
+      rc = chunkStoreRefsAddress(refsData, nRefsData, pExpectedRefsHash);
     }
-    rc = chunkStoreLoadRefsFromBlob(pRefs, refsData, nRefsData);
+    if( rc==SQLITE_OK ){
+      rc = chunkStoreLoadRefsFromBlob(pRefs, refsData, nRefsData);
+    }
   }
   if( rc==SQLITE_OK && ppRefsData && pnRefsData ){
     *ppRefsData = refsData;
@@ -1595,6 +1641,7 @@ static int remotePrepareCloneRefs(
     }
   }
   csFreeRemotes(pStore);
+  csFreeUpstreams(pStore);
   csFreeTracking(pStore);
   rc = chunkStoreAddRemote(pStore, zRemoteName, zUrl);
   bKeepIsBranch = zKeep && zKeep[0]
@@ -1641,6 +1688,11 @@ static int remotePrepareCloneRefs(
       }
       if( zCheckout ) rc = chunkStoreSetDefaultBranch(pStore, zCheckout);
     }
+  }
+  refsTableGetBranches(&pStore->refs, &nBranch, &aBranch);
+  for(i=0; i<nBranch && rc==SQLITE_OK; i++){
+    rc = chunkStoreSetUpstream(pStore, aBranch[i].zName, zRemoteName,
+                               aBranch[i].zName);
   }
   sqlite3_free(zKeepOwned);
   return rc;

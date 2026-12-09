@@ -8,3 +8,4 @@ vc_oracle_push_delete_test.sh
 vc_oracle_remote_branches_test.sh
 vc_oracle_remote_tags_test.sh
 vc_oracle_remotes_test.sh
+vc_oracle_upstream_test.sh

@@ -2,6 +2,7 @@
 
 #include "prolly_btree_int.h"
 #include "prolly_diff.h"
+#include "prolly_overflow.h"
 
 static SQLITE_INLINE int cursorPayloadReadResult(Btree *p, int rc){
   return rc==SQLITE_NOTFOUND ? btreeReadResult(p, rc) : rc;
@@ -133,6 +134,55 @@ int prollyBtreeCursorCurrentTreeValueCopy(
     prollyBtreeCursorCurrentTreeValueSpan(pCur, &pData, &nData, &nAvail);
   }
   return copyPrefixZeroTail(pData, (u32)nAvail, (i64)nData, offset, amt, pBuf);
+}
+
+/* True when the tree row under the cursor is stored as a reference. A leaf
+** cached as value prefixes is reloaded whole first: a prefix can cut the
+** reference short. */
+int prollyBtreeCursorTreeOverflow(
+  BtCursor *pCur,
+  ProllyOverflowRef *pRef,
+  int *pRc
+){
+  const u8 *pVal;
+  int nVal;
+  int nAvail;
+  *pRc = SQLITE_OK;
+  if( pCur->pCur.eState!=PROLLY_CURSOR_VALID
+   || (pCur->mmActive && (pCur->mergeSrc==MERGE_SRC_MUT
+                         || pCur->mergeSrc==MERGE_SRC_BOTH)) ){
+    return 0;
+  }
+  prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
+  if( nVal<=0 ) return 0;
+  if( nAvail<nVal && (nAvail==0 || pVal[0]==0) && cursorHasTreePrefix(pCur) ){
+    *pRc = cursorLoadFullLeaf(pCur, ~(u32)0);
+    if( *pRc!=SQLITE_OK ) return 0;
+    prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
+  }
+  if( nAvail<1 || pVal[0]!=0 ) return 0;
+  *pRc = prollyOverflowParse(pVal, nAvail, pRef);
+  return *pRc==SQLITE_OK;
+}
+
+static int cacheCursorPayloadOverflow(
+  BtCursor *pCur,
+  const ProllyOverflowRef *pRef
+){
+  u8 *pCopy = sqlite3_malloc64((u64)pRef->nTotal + PROLLY_OVERFLOW_PAD);
+  int rc;
+  if( !pCopy ) return SQLITE_NOMEM;
+  rc = prollyOverflowRead(pCur->pCur.pStore, pRef, 0, pRef->nTotal, pCopy);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(pCopy);
+    return rc;
+  }
+  memset(pCopy+pRef->nTotal, 0, PROLLY_OVERFLOW_PAD);
+  CLEAR_CACHED_PAYLOAD(pCur);
+  pCur->pCachedPayload = pCopy;
+  pCur->nCachedPayload = (int)pRef->nTotal;
+  pCur->cachedPayloadOwned = BTCACHE_HEAP;
+  return SQLITE_OK;
 }
 
 /* No error channel: fault the cursor and stash rc in skipNext, else OOM
@@ -593,6 +643,20 @@ int getCursorPayload(BtCursor *pCur, const u8 **ppData, int *pnData){
     if( rc!=SQLITE_OK ) return cursorPayloadFault(pCur, rc, ppData, pnData);
   }
 
+  {
+    ProllyOverflowRef ref;
+    int rc;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      rc = cacheCursorPayloadOverflow(pCur, &ref);
+      if( rc==SQLITE_OK ){
+        *ppData = pCur->pCachedPayload;
+        *pnData = pCur->nCachedPayload;
+        return SQLITE_OK;
+      }
+    }
+    if( rc!=SQLITE_OK ) return cursorPayloadFault(pCur, rc, ppData, pnData);
+  }
+
   if( pCur->curIntKey ){
     int nAvail;
     prollyBtreeCursorCurrentTreeValueSpan(pCur, ppData, pnData, &nAvail);
@@ -653,6 +717,18 @@ static SQLITE_NOINLINE u32 prollyBtCursorPayloadSizeSlow(BtCursor *pCur){
     }
     /* BOTH landings still have a valid tree cursor; its value is stale. */
     return (u32)((i64)e->nVal + e->nZeroTail);
+  }
+  {
+    ProllyOverflowRef ref;
+    int rc;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      return (u32)ref.nTotal;
+    }
+    if( rc!=SQLITE_OK ){
+      pCur->eState = CURSOR_FAULT;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
+      return 0;
+    }
   }
   if( (pCur->curIntKey || cursorHasTreePrefix(pCur))
    && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
@@ -730,6 +806,15 @@ int prollyBtCursorPayload(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
       return SQLITE_OK;
     }
   }
+  {
+    ProllyOverflowRef ref;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      if( (i64)offset + (i64)amt > ref.nTotal ) return SQLITE_CORRUPT_BKPT;
+      return prollyOverflowRead(pCur->pCur.pStore, &ref, offset, amt,
+                                (u8*)pBuf);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( (pCur->curIntKey || cursorHasTreePrefix(pCur))
    && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
     const u8 *pVal;
@@ -796,6 +881,20 @@ static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchSlow(
     /* Never fall through to pCur->pCur: BOTH landings hold a stale tree row. */
     if( pAmt ) *pAmt = 0;
     return e ? (const void*)"" : 0;
+  }
+  {
+    ProllyOverflowRef ref;
+    int rc;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      if( pAmt ) *pAmt = (u32)ref.nLocal;
+      return (const void*)ref.pLocal;
+    }
+    if( rc!=SQLITE_OK ){
+      pCur->eState = CURSOR_FAULT;
+      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
+      if( pAmt ) *pAmt = 0;
+      return 0;
+    }
   }
   if( (pCur->curIntKey || cursorHasTreePrefix(pCur))
    && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
@@ -980,10 +1079,12 @@ int prollyBaseBytesOverPendingDelete(
   rc = pKey ? prollyCursorSeekBlob(&base, pKey, nKey, &res)
             : prollyCursorSeekInt(&base, intKey, &res);
   if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&base) ){
-    prollyCursorValue(&base, &pOld, &nOld);
-    rc = prollyValuesInterchangeable(pOld, nOld, pNew, nNew,
-                                    nSchemaField, xAbsentIsNull, pAbsentCtx,
-                                    &equal);
+    rc = prollyCursorValueFull(&base, &pOld, &nOld);
+    if( rc==SQLITE_OK ){
+      rc = prollyValuesInterchangeable(pOld, nOld, pNew, nNew,
+                                      nSchemaField, xAbsentIsNull, pAbsentCtx,
+                                      &equal);
+    }
     if( rc==SQLITE_OK && equal && nOld>0 ){
       *ppKeep = sqlite3_malloc(nOld);
       if( *ppKeep ){
@@ -996,198 +1097,6 @@ int prollyBaseBytesOverPendingDelete(
   }
   prollyCursorClose(&base);
   return rc;
-}
-
-static SQLITE_INLINE int cachedSortKeyCompare(
-  const u8 *pKey, int nKey,
-  const u8 *pProbe, int nProbe,
-  UnpackedRecord *pIdxKey,
-  int *pRes
-){
-  int n = nKey<nProbe ? nKey : nProbe;
-  if( n>=8 ){
-    int off = 0;
-    do{
-      u64 a = prollyLoadBE64(pKey + off);
-      u64 b = prollyLoadBE64(pProbe + off);
-      if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
-      off += 8;
-    }while( off + 8 <= n );
-    if( off < n ){
-      u64 a = prollyLoadBE64(pKey + n - 8);
-      u64 b = prollyLoadBE64(pProbe + n - 8);
-      if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
-    }
-  }else if( n>=4 ){
-    u32 a = prollyLoadBE32(pKey), b = prollyLoadBE32(pProbe);
-    if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
-    if( n>4 ){
-      a = prollyLoadBE32(pKey + n - 4); b = prollyLoadBE32(pProbe + n - 4);
-      if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
-    }
-  }else{
-    int cmp = prollyBytesCmpFast(pKey, pProbe, n);
-    if( cmp!=0 ){ *pRes = cmp<0 ? -1 : 1; return SQLITE_OK; }
-  }
-  if( nKey<nProbe ){
-    *pRes = -1;
-  }else if( nKey>nProbe && !sortKeyByteStartsField(pKey[nProbe]) ){
-    return SQLITE_NOTFOUND;  /* probe ended mid-field */
-  }else{
-    pIdxKey->eqSeen = 1;
-    *pRes = pIdxKey->default_rc;
-  }
-  return SQLITE_OK;
-}
-
-int sqlite3BtreeProllyCachedIndexKeyCompare(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  int bStorageOrder,
-  int *pRes
-){
-  const u8 *pKey = 0;
-  int nKey = 0;
-  int bAscBeforeDesc = 0;
-  u8 kiFlags;
-  int rc;
-
-  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey ){
-    return SQLITE_NOTFOUND;
-  }
-  if( pCur->eState!=CURSOR_VALID || !pIdxKey || !pCur->pKeyInfo ){
-    return SQLITE_NOTFOUND;
-  }
-  /* Fast path: clean-tree ALL_BINARY_ASC cursor with a cached probe key. */
-  if( !pCur->mmActive
-   && pCur->pCachedKeyInfo==pCur->pKeyInfo
-   && (pCur->keyInfoFlags & CUR_KI_ALL_BINARY_ASC)!=0
-   && (!pCur->isTableRoot
-       || (int)pIdxKey->nField<=(int)pCur->pKeyInfo->nKeyField)
-   && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
-    const u8 *pProbe = 0;
-    int nProbe = 0;
-    if( (pCur->hints & BTREE_SEEK_EQ)!=0
-     && pCur->nEqProbeSortKey>0
-     && pCur->nEqProbeKeyField==(int)pIdxKey->nField ){
-      if( pCur->eqSeekMatch!=0 ){
-        if( pCur->eqSeekMatch>0 ){
-          pIdxKey->eqSeen = 1;
-          *pRes = pIdxKey->default_rc;
-        }else{
-          *pRes = 1;
-        }
-        return SQLITE_OK;
-      }
-      pProbe = pCur->pSeekSortKey;
-      nProbe = pCur->nEqProbeSortKey;
-    }else if( pCur->nCompareSortKey>0
-           && pCur->nCompareKeyField==(int)pIdxKey->nField ){
-      pProbe = pCur->compareKeyInBuf ? pCur->aCompareSortKey
-                                     : pCur->pCompareSortKey;
-      nProbe = pCur->nCompareSortKey;
-    }
-    if( pProbe ){
-      ProllyCursorLevel *pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel];
-      prollyBtreeNodeKeyInline(&pLevel->pEntry->node, pLevel->idx, &pKey, &nKey);
-      return cachedSortKeyCompare(pKey, nKey, pProbe, nProbe, pIdxKey, pRes);
-    }
-  }
-  kiFlags = cursorKeyInfoFlags(pCur);
-  /* Sort keys disagree with SQL order on custom collations, NOCASE NULs,
-  ** and ASC wide numerics preceding a DESC column. */
-  if( !bStorageOrder
-   && (kiFlags & (CUR_KI_HAS_UNSUPPORTED_COLL
-                 |CUR_KI_HAS_NOCASE
-                 |CUR_KI_ASC_BEFORE_DESC))!=0 ){
-    if( ((kiFlags & CUR_KI_HAS_UNSUPPORTED_COLL)!=0
-         && keyInfoHasUnsupportedCollation(pCur->pKeyInfo, (int)pIdxKey->nField))
-     || ((kiFlags & CUR_KI_HAS_NOCASE)!=0
-         && unpackedRecordHasNocaseNul(pCur->pKeyInfo, pIdxKey)) ){
-      return SQLITE_NOTFOUND;
-    }
-    if( (kiFlags & CUR_KI_ASC_BEFORE_DESC)!=0 ){
-      bAscBeforeDesc = sortKeyInfoHasAscBeforeDesc(pCur->pKeyInfo,
-                                                   (int)pIdxKey->nField);
-      if( bAscBeforeDesc
-       && sortKeyUnpackedHasWideNumericDesc(pCur->pKeyInfo, pIdxKey) ){
-        return SQLITE_NOTFOUND;
-      }
-    }
-  }
-  /* A table root's key holds only the primary key. A probe that also bounds
-  ** a non-key column compares past it, against the record. */
-  if( pCur->isTableRoot
-   && (int)pIdxKey->nField>(int)pCur->pKeyInfo->nKeyField ){
-    return SQLITE_NOTFOUND;
-  }
-
-  if( !pCur->mmActive ){
-    ProllyCursor *pProllyCur = &pCur->pCur;
-    ProllyCursorLevel *pLevel;
-    if( pProllyCur->eState!=PROLLY_CURSOR_VALID ) return SQLITE_NOTFOUND;
-    pLevel = &pProllyCur->aLevel[pProllyCur->iLevel];
-    prollyBtreeNodeKeyInline(&pLevel->pEntry->node, pLevel->idx, &pKey, &nKey);
-  }else{
-    rc = currentMergedKey(pCur, &pKey, &nKey);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-
-  if( bAscBeforeDesc ){
-    int hasWideDesc = 0;
-    rc = sortKeyHasWideNumericDesc(pKey, nKey, &hasWideDesc);
-    if( rc!=SQLITE_OK ) return rc;
-    if( hasWideDesc ) return SQLITE_NOTFOUND;
-  }
-
-  if( (pCur->hints & BTREE_SEEK_EQ)!=0
-   && pCur->nEqProbeSortKey>0
-   && pCur->nEqProbeKeyField==(int)pIdxKey->nField ){
-    return cachedSortKeyCompare(pKey, nKey, pCur->pSeekSortKey,
-                                pCur->nEqProbeSortKey, pIdxKey, pRes);
-  }
-
-  {
-    const u8 *pProbe;
-    if( pCur->nCompareSortKey<=0
-     || pCur->nCompareKeyField!=(int)pIdxKey->nField ){
-      int nIntField = (int)pIdxKey->nField;
-      if( cursorUnpackedRecordCanUseIntSortKey(pCur, pIdxKey, nIntField) ){
-        if( nIntField <= (int)sizeof(pCur->aCompareSortKey)/18 ){
-          u8 *pTmp = pCur->aCompareSortKey;
-          int nTmp = sizeof(pCur->aCompareSortKey);
-          rc = sortKeyFromUnpackedIntRecordBuffer(
-              pIdxKey, nIntField, &pTmp, &nTmp, &pCur->nCompareSortKey);
-          pCur->compareKeyInBuf = 1;
-        }else{
-          pCur->compareKeyInBuf = 0;
-          rc = sortKeyFromUnpackedIntRecordBuffer(
-              pIdxKey, nIntField, &pCur->pCompareSortKey,
-              &pCur->nCompareSortKeyAlloc, &pCur->nCompareSortKey);
-        }
-      }else{
-        pCur->compareKeyInBuf = 0;
-        rc = sortKeyFromUnpackedForCount(
-            pCur, pIdxKey, &pCur->pCompareSortKey,
-            &pCur->nCompareSortKeyAlloc, &pCur->nCompareSortKey);
-      }
-      if( rc!=SQLITE_OK ){
-        CLEAR_CACHED_COMPARE_KEY(pCur);
-        return rc;
-      }
-      pCur->nCompareKeyField = (int)pIdxKey->nField;
-    }
-    pProbe = pCur->compareKeyInBuf ? pCur->aCompareSortKey
-                                   : pCur->pCompareSortKey;
-    return cachedSortKeyCompare(pKey, nKey, pProbe,
-                                pCur->nCompareSortKey, pIdxKey, pRes);
-  }
-}
-
-void sqlite3BtreeProllyClearCompareKey(BtCursor *pCur){
-  if( pCur ){
-    CLEAR_CACHED_COMPARE_KEY(pCur);
-  }
 }
 
 #endif

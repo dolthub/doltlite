@@ -137,11 +137,21 @@ int mutateBranchRef(sqlite3 *db, ChunkStore *cs, void *pArg){
   }
 
   if( !doltliteUserRefNameIsValid(p->zName) ) return SQLITE_CONSTRAINT;
-  if( p->force && chunkStoreFindBranch(cs, p->zName, 0)==SQLITE_OK ){
-    return resetBranchRef(db, cs, p->zName, &p->head, p->dryRun);
+  {
+    int rc;
+    if( p->force && chunkStoreFindBranch(cs, p->zName, 0)==SQLITE_OK ){
+      rc = resetBranchRef(db, cs, p->zName, &p->head, p->dryRun);
+    }else if( branchNameTakenIgnoringCase(cs, p->zName, 0) ){
+      return SQLITE_ERROR;
+    }else{
+      rc = chunkStoreAddBranch(cs, p->zName, &p->head);
+    }
+    if( rc==SQLITE_OK && p->zTrackRemote && !p->dryRun ){
+      rc = chunkStoreSetUpstream(cs, p->zName, p->zTrackRemote,
+                                 p->zTrackBranch);
+    }
+    return rc;
   }
-  if( branchNameTakenIgnoringCase(cs, p->zName, 0) ) return SQLITE_ERROR;
-  return chunkStoreAddBranch(cs, p->zName, &p->head);
 }
 
 typedef struct BranchCreateCtx BranchCreateCtx;
@@ -261,6 +271,14 @@ static int mutateBranchMove(sqlite3 *db, ChunkStore *cs, void *pArg){
       return rc;
     }
   }
+  {
+    const char *zRemote = 0;
+    const char *zBranch = 0;
+    if( chunkStoreFindUpstream(cs, p->zSrc, &zRemote, &zBranch)==SQLITE_OK ){
+      rc = chunkStoreSetUpstream(cs, p->zDest, zRemote, zBranch);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
   rc = chunkStoreDeleteBranch(cs, p->zSrc);
   return rc;
 }
@@ -349,6 +367,8 @@ struct BranchCmdState {
   int force;
   int nPositional;
   const char **aPositional;
+  const char *zTrackRemote;
+  const char *zTrackBranch;
   int hadExplicitTxn;
   int hadSavepoint;
   int bHookApproved;
@@ -584,6 +604,8 @@ static int branchExecCreate(BranchCmdState *p){
   m.zStart = zStart;
   m.ref.zName = zName;
   m.ref.force = p->force;
+  m.ref.zTrackRemote = p->zTrackRemote;
+  m.ref.zTrackBranch = p->zTrackBranch;
   if( p->force
    && strcmp(zName, doltliteGetSessionBranch(p->db))==0
    && chunkStoreFindBranch(p->cs, zName, 0)==SQLITE_OK ){
@@ -625,7 +647,9 @@ static void doltBranchParsedFunc(
   enum DoltliteBranchMode mode,
   int force,
   int nPositional,
-  const char **aPositional
+  const char **aPositional,
+  const char *zTrackRemote,
+  const char *zTrackBranch
 ){
   BranchCmdState st;
   int rc = SQLITE_OK;
@@ -637,6 +661,8 @@ static void doltBranchParsedFunc(
   st.force = force;
   st.nPositional = nPositional;
   st.aPositional = aPositional;
+  st.zTrackRemote = zTrackRemote;
+  st.zTrackBranch = zTrackBranch;
   st.hadExplicitTxn = !st.db->autoCommit;
   st.hadSavepoint = st.db->pSavepoint!=0;
 
@@ -660,13 +686,51 @@ static void doltBranchParsedFunc(
   sqlite3_result_int(ctx, 0);
 }
 
+typedef struct UpstreamMutation UpstreamMutation;
+struct UpstreamMutation {
+  const char *zBranch;
+  const char *zRemote;
+  const char *zRemoteBranch;
+};
+
+static int mutateUpstream(sqlite3 *db, ChunkStore *cs, void *pArg){
+  UpstreamMutation *p = (UpstreamMutation*)pArg;
+  (void)db;
+  if( chunkStoreFindBranch(cs, p->zBranch, 0)!=SQLITE_OK ) return SQLITE_NOTFOUND;
+  if( !p->zRemote ){
+    int rc = chunkStoreDeleteUpstream(cs, p->zBranch);
+    return rc==SQLITE_NOTFOUND ? SQLITE_OK : rc;
+  }
+  return chunkStoreSetUpstream(cs, p->zBranch, p->zRemote, p->zRemoteBranch);
+}
+
+/* A null zRemote clears the upstream. */
+int doltliteSetBranchUpstream(
+  sqlite3 *db,
+  const char *zBranch,
+  const char *zRemote,
+  const char *zRemoteBranch
+){
+  UpstreamMutation m;
+  m.zBranch = zBranch;
+  m.zRemote = zRemote;
+  m.zRemoteBranch = zRemoteBranch;
+  return doltliteMutateRefs(db, mutateUpstream, &m);
+}
+
 static void doltBranchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   DoltliteCmdArgs args;
   enum DoltliteBranchMode mode = MODE_CREATE;
   int isDelete = 0, isForceDelete = 0, isCopy = 0, isMove = 0, force = 0;
+  int track = 0, setUpstream = 0, unsetUpstream = 0;
+  const char *zTrack = 0;
+  const char *zSetUpstream = 0;
   int hadSavepoint = db->pSavepoint!=0;
   DoltliteCmdOption aOption[] = {
+    { "track", 't', DOLTLITE_CMD_OPTION_VALUE, &track, &zTrack },
+    { "set-upstream-to", 'u', DOLTLITE_CMD_OPTION_VALUE, &setUpstream, &zSetUpstream },
+    { "unset-upstream", 0, DOLTLITE_CMD_OPTION_FLAG, &unsetUpstream, 0 },
     { "delete", 'd', DOLTLITE_CMD_OPTION_FLAG, &isDelete, 0 },
     { 0, 'D', DOLTLITE_CMD_OPTION_FLAG, &isForceDelete, 0 },
     { "copy", 'c', DOLTLITE_CMD_OPTION_FLAG, &isCopy, 0 },
@@ -688,6 +752,89 @@ static void doltBranchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
     (void)doltliteVcSealSavepointError(db);
     return;
   }
+  if( track + setUpstream + unsetUpstream > 1
+   || ((track || setUpstream || unsetUpstream)
+       && (isDelete || isForceDelete || isCopy || isMove)) ){
+    doltliteCmdArgsClear(&args);
+    branchError(ctx, hadSavepoint, "conflicting flags");
+    return;
+  }
+  if( setUpstream || unsetUpstream ){
+    /* The branch defaults to the current one. */
+    const char *zName = args.nPositional>0 ? args.azPositional[0]
+                                           : doltliteGetSessionBranch(db);
+    const char *zSlash = zSetUpstream ? strchr(zSetUpstream, '/') : 0;
+    ChunkStore *cs = doltliteGetChunkStore(db);
+    char *zRemote = zSlash
+        ? sqlite3_mprintf("%.*s", (int)(zSlash-zSetUpstream), zSetUpstream) : 0;
+    char *zErr = 0;
+    if( args.nPositional>1 || !zName || !cs ){
+      zErr = sqlite3_mprintf("too many arguments");
+    }else if( setUpstream && (!zSlash || !zRemote || zSlash[1]==0
+           || chunkStoreFindTracking(cs, zRemote, zSlash+1, 0)!=SQLITE_OK) ){
+      zErr = sqlite3_mprintf("branch not found: %s", zSetUpstream);
+    }else{
+      rc = doltliteSetBranchUpstream(db, zName, zRemote,
+                                     zSlash ? zSlash+1 : 0);
+      if( rc==SQLITE_NOTFOUND ){
+        zErr = sqlite3_mprintf("branch not found: %s", zName);
+      }else if( rc!=SQLITE_OK ){
+        zErr = sqlite3_mprintf("%s", sqlite3ErrStr(rc));
+      }
+    }
+    sqlite3_free(zRemote);
+    doltliteCmdArgsClear(&args);
+    if( zErr ){
+      branchError(ctx, hadSavepoint, zErr);
+      sqlite3_free(zErr);
+      return;
+    }
+    rc = doltliteVcSealAutocommitSavepoint(db);
+    if( rc!=SQLITE_OK ){
+      doltliteVcResultSealError(ctx, db, rc);
+      return;
+    }
+    sqlite3_result_int(ctx, 0);
+    return;
+  }
+  if( track ){
+    /* --track name remote/branch, or --track direct name remote/branch. */
+    int bDirect = zTrack && strcmp(zTrack, "direct")==0;
+    const char *azCreate[2];
+    const char *zSlash;
+    ChunkStore *cs = doltliteGetChunkStore(db);
+    char *zRemote = 0;
+    char *zErr = 0;
+    azCreate[0] = bDirect && args.nPositional>0 ? args.azPositional[0] : zTrack;
+    azCreate[1] = args.nPositional>(bDirect ? 1 : 0)
+                ? args.azPositional[bDirect ? 1 : 0] : 0;
+    zSlash = azCreate[1] ? strchr(azCreate[1], '/') : 0;
+    if( zTrack && strcmp(zTrack, "inherit")==0 ){
+      zErr = sqlite3_mprintf("--track='inherit' is not supported yet");
+    }else if( args.nPositional!=(bDirect ? 2 : 1) ){
+      zErr = sqlite3_mprintf("invalid arguments");
+    }else if( !zSlash || zSlash==azCreate[1] || zSlash[1]==0 || !cs ){
+      zErr = sqlite3_mprintf("branch not found: %s", azCreate[1] ? azCreate[1] : "");
+    }else{
+      zRemote = sqlite3_mprintf("%.*s", (int)(zSlash-azCreate[1]), azCreate[1]);
+      if( zRemote
+       && chunkStoreFindTracking(cs, zRemote, zSlash+1, 0)!=SQLITE_OK ){
+        zErr = sqlite3_mprintf("branch not found: %s", azCreate[1]);
+      }
+    }
+    if( zErr ){
+      branchError(ctx, hadSavepoint, zErr);
+    }else if( !zRemote ){
+      sqlite3_result_error_nomem(ctx);
+    }else{
+      doltBranchParsedFunc(ctx, MODE_CREATE, force, 2, azCreate,
+                           zRemote, zSlash+1);
+    }
+    sqlite3_free(zErr);
+    sqlite3_free(zRemote);
+    doltliteCmdArgsClear(&args);
+    return;
+  }
   if( isDelete + isForceDelete + isCopy + isMove > 1 ){
     doltliteCmdArgsClear(&args);
     branchError(ctx, hadSavepoint, "conflicting flags");
@@ -698,7 +845,7 @@ static void doltBranchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
   else if( isMove ) mode = MODE_MOVE;
   if( isForceDelete ) force = 1;
   doltBranchParsedFunc(ctx, mode, force, args.nPositional,
-                       args.azPositional);
+                       args.azPositional, 0, 0);
   doltliteCmdArgsClear(&args);
 }
 
@@ -714,6 +861,78 @@ int doltliteBranchRegister(sqlite3 *db){
                                  doltConnectBranchFunc);
   if(rc==SQLITE_OK) rc = doltliteBranchesRegister(db);
   return rc;
+}
+
+/* Copies, because a fetch or push may reallocate the refs arrays. */
+int doltliteCopyBranchUpstream(
+  sqlite3 *db,
+  const char *zBranch,
+  char **pzRemote,
+  char **pzRemoteBranch
+){
+  const char *zRemote = 0;
+  const char *zRemoteBranch = 0;
+  *pzRemote = 0;
+  *pzRemoteBranch = 0;
+  /* A stock SQLite file has no chunk store. */
+  if( !zBranch || !doltliteGetChunkStore(db)
+   || chunkStoreFindUpstream(doltliteGetChunkStore(db), zBranch,
+                             &zRemote, &zRemoteBranch)!=SQLITE_OK ){
+    return SQLITE_NOTFOUND;
+  }
+  *pzRemote = sqlite3_mprintf("%s", zRemote);
+  *pzRemoteBranch = sqlite3_mprintf("%s", zRemoteBranch);
+  if( !*pzRemote || !*pzRemoteBranch ){
+    sqlite3_free(*pzRemote);
+    sqlite3_free(*pzRemoteBranch);
+    *pzRemote = 0;
+    *pzRemoteBranch = 0;
+    return SQLITE_NOMEM;
+  }
+  return SQLITE_OK;
+}
+
+/* With no branch named, push the current branch to its upstream. A remote
+** named alone must be the upstream's remote. Returns nonzero once it has
+** reported an error. */
+int doltlitePushResolveUpstream(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  const DoltliteCmdArgs *pArgs,
+  char **pzUpRemote,
+  char **pzUpSpec
+){
+  const char *zCur = doltliteGetSessionBranch(db);
+  char *zUpBranch = 0;
+  int rc = doltliteCopyBranchUpstream(db, zCur, pzUpRemote, &zUpBranch);
+  if( rc==SQLITE_OK && pArgs->nPositional==1
+   && strcmp(*pzUpRemote, pArgs->azPositional[0])!=0 ){
+    rc = SQLITE_NOTFOUND;
+  }
+  if( rc==SQLITE_OK ){
+    *pzUpSpec = sqlite3_mprintf("%s:%s", zCur, zUpBranch);
+    if( !*pzUpSpec ) rc = SQLITE_NOMEM;
+  }
+  sqlite3_free(zUpBranch);
+  if( rc==SQLITE_OK ) return 0;
+  sqlite3_free(*pzUpRemote);
+  *pzUpRemote = 0;
+  if( rc==SQLITE_NOMEM ){
+    sqlite3_result_error_nomem(ctx);
+    return 1;
+  }
+  if( pArgs->nPositional==0 ){
+    char *zErr = sqlite3_mprintf(
+        "fatal: The current branch %s has no upstream branch.\n"
+        "To push the current branch and set the remote as upstream, use\n\n"
+        "    dolt_push('--set-upstream', 'origin', '%s')",
+        zCur ? zCur : "", zCur ? zCur : "");
+    if( zErr ) doltliteVcResultError(ctx, db, zErr);
+    else sqlite3_result_error_nomem(ctx);
+    sqlite3_free(zErr);
+    return 1;
+  }
+  return 0;
 }
 
 #endif

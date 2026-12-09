@@ -438,106 +438,35 @@ static int cfrDisconnect(sqlite3_vtab *pVtab){
   return doltliteVtabCommonDisconnect(pVtab);
 }
 
-static int cfrClusteredPkMatchesLive(
-  const DoltliteColInfo *ci,
-  const Index *pPk,
-  int *aDecl
-){
-  int i;
-  if( ci->bHasRowid || ci->nPk<=0 || !ci->aColToRec ) return 0;
-  if( !pPk || HasRowid(pPk->pTable) || pPk->nKeyCol!=ci->nPk ) return 0;
-  if( !ci->azName || !ci->aPkSortFlags || !ci->azPkColl || !ci->aAffinity ){
-    return 0;
-  }
-  for(i=0; i<ci->nPk; i++) aDecl[i] = -1;
-  for(i=0; i<ci->nCol; i++){
-    int slot = ci->aColToRec[i];
-    if( slot>=0 && slot<ci->nPk ) aDecl[slot] = i;
-  }
-  for(i=0; i<ci->nPk; i++){
-    int iDecl = aDecl[i];
-    int iKey = pPk->aiColumn[i];
-    if( iDecl<0 || iKey<0 ) return 0;
-    if( sqlite3_stricmp(ci->azName[iDecl],
-                        pPk->pTable->aCol[iKey].zCnName)!=0 ){
-      return 0;
-    }
-    if( pPk->aSortOrder[i]!=ci->aPkSortFlags[i]
-     || sqlite3_stricmp(pPk->azColl[i], ci->azPkColl[i])!=0
-     || pPk->pTable->aCol[iKey].affinity!=ci->aAffinity[iDecl] ){
-      return 0;
-    }
-  }
-  return 1;
-}
-
 static int cfrTryBestIndexClusteredPk(
   CfRowVtab *vt,
   sqlite3_index_info *pInfo
 ){
   const DoltliteColInfo *ci = &vt->base.cols;
-  Table *pTab;
-  Index *pPk;
-  int nPk = ci->nPk;
   int aSide[3];
-  int *aDecl = 0;
-  int *aEq = 0;
-  int s, i, j;
-
-  if( ci->bHasRowid || nPk<=0 || !ci->aColToRec ) return SQLITE_OK;
-  pTab = sqlite3FindTable(vt->base.db, vt->base.zTableName, "main");
-  pPk = (pTab && !HasRowid(pTab)) ? sqlite3PrimaryKeyIndex(pTab) : 0;
-  if( !pPk || pPk->nKeyCol!=nPk ) return SQLITE_OK;
-
-  aDecl = sqlite3_malloc64((sqlite3_uint64)nPk * sizeof(int));
-  aEq = sqlite3_malloc64((sqlite3_uint64)nPk * sizeof(int));
-  if( !aDecl || !aEq ){
-    sqlite3_free(aDecl);
-    sqlite3_free(aEq);
-    return SQLITE_NOMEM;
-  }
-  if( !cfrClusteredPkMatchesLive(ci, pPk, aDecl) ) goto done;
+  int s, i;
 
   aSide[0] = 1;
   aSide[1] = 1 + ci->nCol;
   aSide[2] = 2 + 2*ci->nCol;
-
   for(s=0; s<3; s++){
-    int ok = 1;
-    for(i=0; i<nPk; i++){
-      int wantCol = aSide[s] + aDecl[i];
-      aEq[i] = -1;
-      for(j=0; j<pInfo->nConstraint; j++){
-        const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[j];
-        const char *zColl;
-        if( !pC->usable || pC->op!=SQLITE_INDEX_CONSTRAINT_EQ ) continue;
-        if( pC->iColumn!=wantCol ) continue;
-        zColl = sqlite3_vtab_collation(pInfo, j);
-        if( zColl && pPk->azColl[i]
-         && sqlite3_stricmp(zColl, pPk->azColl[i])==0 ){
-          aEq[i] = j;
-          break;
-        }
-      }
-      if( aEq[i]<0 ){ ok = 0; break; }
+    int *aEq = 0;
+    int rc = doltliteVtabClusteredPkEq(vt->base.db, vt->base.zTableName, ci,
+                                       pInfo, aSide[s], &aEq);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !aEq ) continue;
+    for(i=0; i<ci->nPk; i++){
+      pInfo->aConstraintUsage[aEq[i]].argvIndex = i + 1;
+      pInfo->aConstraintUsage[aEq[i]].omit = 0;
     }
-    if( ok ){
-      for(i=0; i<nPk; i++){
-        pInfo->aConstraintUsage[aEq[i]].argvIndex = i + 1;
-        pInfo->aConstraintUsage[aEq[i]].omit = 0;
-      }
-      pInfo->idxNum = CFR_IDX_CLUSTERED_PK;
-      pInfo->idxStr = "pk";
-      pInfo->needToFreeIdxStr = 0;
-      pInfo->estimatedCost = 2.0;
-      pInfo->estimatedRows = 1;
-      break;
-    }
+    sqlite3_free(aEq);
+    pInfo->idxNum = CFR_IDX_CLUSTERED_PK;
+    pInfo->idxStr = "pk";
+    pInfo->needToFreeIdxStr = 0;
+    pInfo->estimatedCost = 2.0;
+    pInfo->estimatedRows = 1;
+    break;
   }
-
-done:
-  sqlite3_free(aDecl);
-  sqlite3_free(aEq);
   return SQLITE_OK;
 }
 
@@ -701,6 +630,61 @@ static int cfrParseConflictId(sqlite3_value *pVal, i64 *pRowid){
   return 1;
 }
 
+#define CFR_SEEK_NONE  0
+#define CFR_SEEK_ROWID 1
+#define CFR_SEEK_INT   2
+#define CFR_SEEK_BLOB  3
+
+/* The conflicts one key names, read from the map by that key. The cursor
+** owns the result; the table's cache of every conflict is left alone. */
+static int cfrCacheLoadMatching(
+  sqlite3 *db,
+  const char *zTableName,
+  const ProllyHash *pHash,
+  int eSeek,
+  i64 iKey,
+  const u8 *pBlob, int nBlob,
+  CfRowCache **ppOut
+){
+  CfRowCache *p;
+  void *aRows = 0;
+  u8 aInt[8];
+  int i, rc;
+
+  *ppOut = 0;
+  p = sqlite3_malloc(sizeof(*p));
+  if( !p ) return SQLITE_NOMEM;
+  memset(p, 0, sizeof(*p));
+  p->nRef = 1;
+  p->catalogHash = *pHash;
+  if( eSeek==CFR_SEEK_INT ){
+    u64 k = (u64)iKey ^ ((u64)1<<63);
+    for(i=0; i<8; i++) aInt[i] = (u8)(k >> (56 - 8*i));
+    pBlob = aInt;
+    nBlob = 8;
+  }
+  rc = dlFramedLoadMatching(doltliteGetChunkStore(db), pHash,
+                            doltliteConflictCodec(), zTableName,
+                            eSeek==CFR_SEEK_ROWID ? 0 : pBlob, nBlob, iKey,
+                            &aRows, &p->table.nConflicts);
+  p->table.aRows = (DoltliteConflictRow*)aRows;
+  p->nLive = p->table.nConflicts;
+  p->hasTable = p->nLive>0;
+  if( rc==SQLITE_OK && p->nLive>0 ){
+    p->aRowid = sqlite3_malloc64((sqlite3_uint64)p->nLive * sizeof(i64));
+    if( !p->aRowid ) rc = SQLITE_NOMEM;
+    for(i=0; rc==SQLITE_OK && i<p->nLive; i++){
+      p->aRowid[i] = doltliteConflictRowid(&p->table.aRows[i]);
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    cfrCacheUnref(p);
+    return rc;
+  }
+  *ppOut = p;
+  return SQLITE_OK;
+}
+
 static int cfrFilter(
   sqlite3_vtab_cursor *cur,
   int idxNum,
@@ -711,6 +695,8 @@ static int cfrFilter(
   CfRowCur *c = (CfRowCur*)cur;
   CfRowVtab *vt = (CfRowVtab*)cur->pVtab;
   CfRowCache *pCache = 0;
+  ProllyHash curHash;
+  int eSeek = CFR_SEEK_NONE;
   int rc;
   (void)idxStr;
 
@@ -719,46 +705,17 @@ static int cfrFilter(
   c->nTargetBlob = 0;
   c->iMode = CFR_CUR_EMPTY;
   c->iSlot = -1;
-
-  rc = cfrEnsureCache(vt, &pCache);
-  if( rc!=SQLITE_OK ) return rc;
-  if( c->pCache!=pCache ){
-    cfrCacheUnref(c->pCache);
-    c->pCache = pCache;
-    if( pCache ) pCache->nRef++;
-  }
-  if( !pCache || !pCache->hasTable || pCache->nLive<=0 ) return SQLITE_OK;
+  cfrCacheUnref(c->pCache);
+  c->pCache = 0;
 
   if( idxNum==CFR_IDX_CONFLICT_ID && argc>=1 ){
     if( !cfrParseConflictId(argv[0], &c->targetKey) ) return SQLITE_OK;
-    c->iMode = CFR_CUR_ID_CHAIN;
-    c->iSlot = pCache->aIdHead[cfrHashI64(c->targetKey, pCache->nIdMask)];
-    cfrCurAdvance(c);
-    return SQLITE_OK;
-  }
-  if( idxNum==CFR_IDX_ROWID && argc>=1 ){
+    eSeek = CFR_SEEK_ROWID;
+  }else if( (idxNum==CFR_IDX_ROWID || idxNum==CFR_IDX_INT_PK) && argc>=1 ){
     int e = doltliteExactInt64Arg(argv[0], &c->targetKey);
     if( e<0 ) return SQLITE_OK;
-    if( e>0 ){
-      c->iMode = CFR_CUR_ID_CHAIN;
-      c->iSlot = pCache->aIdHead[cfrHashI64(c->targetKey, pCache->nIdMask)];
-      cfrCurAdvance(c);
-      return SQLITE_OK;
-    }
-  }
-  if( idxNum==CFR_IDX_INT_PK && argc>=1 ){
-    int e = doltliteExactInt64Arg(argv[0], &c->targetKey);
-    if( e<0 ) return SQLITE_OK;
-    if( e>0 ){
-      rc = cfrCacheBuildPkIndex(pCache, 1);
-      if( rc!=SQLITE_OK ) return rc;
-      c->iMode = CFR_CUR_PK_INT_CHAIN;
-      c->iSlot = pCache->aPkHead[cfrHashI64(c->targetKey, pCache->nPkMask)];
-      cfrCurAdvance(c);
-      return SQLITE_OK;
-    }
-  }
-  if( idxNum==CFR_IDX_CLUSTERED_PK && argc>0 ){
+    if( e>0 ) eSeek = idxNum==CFR_IDX_ROWID ? CFR_SEEK_ROWID : CFR_SEEK_INT;
+  }else if( idxNum==CFR_IDX_CLUSTERED_PK && argc>0 ){
     int k;
     for(k=0; k<argc; k++){
       if( sqlite3_value_type(argv[k])==SQLITE_NULL ) return SQLITE_OK;
@@ -767,17 +724,56 @@ static int cfrFilter(
                                      argc, argv,
                                      &c->pTargetBlob, &c->nTargetBlob);
     if( rc!=SQLITE_OK ) return rc;
-    if( c->pTargetBlob && c->nTargetBlob>0 ){
-      rc = cfrCacheBuildPkIndex(pCache, 0);
-      if( rc!=SQLITE_OK ) return rc;
-      if( !pCache->bPkBlobIncomplete ){
-        c->iMode = CFR_CUR_PK_BLOB_CHAIN;
-        c->iSlot = pCache->aPkHead[cfrHashBytes(c->pTargetBlob,
-                                                c->nTargetBlob,
-                                                pCache->nPkMask)];
-        cfrCurAdvance(c);
-        return SQLITE_OK;
-      }
+    if( c->pTargetBlob && c->nTargetBlob>0 ) eSeek = CFR_SEEK_BLOB;
+  }
+
+  memset(&curHash, 0, sizeof(curHash));
+  rc = doltliteGetSessionConflictsCatalog(vt->base.db, &curHash);
+  if( rc!=SQLITE_OK ) return rc;
+  if( eSeek!=CFR_SEEK_NONE
+   && !(vt->pCache
+        && prollyHashCompare(&vt->pCache->catalogHash, &curHash)==0) ){
+    rc = cfrCacheLoadMatching(vt->base.db, vt->base.zTableName, &curHash,
+                              eSeek, c->targetKey,
+                              c->pTargetBlob, c->nTargetBlob, &c->pCache);
+    if( rc!=SQLITE_OK ) return rc;
+    if( c->pCache->nLive>0 ){
+      c->iMode = CFR_CUR_SCAN;
+      c->iSlot = 0;
+    }
+    return SQLITE_OK;
+  }
+
+  rc = cfrEnsureCache(vt, &pCache);
+  if( rc!=SQLITE_OK ) return rc;
+  c->pCache = pCache;
+  if( pCache ) pCache->nRef++;
+  if( !pCache || !pCache->hasTable || pCache->nLive<=0 ) return SQLITE_OK;
+
+  if( eSeek==CFR_SEEK_ROWID ){
+    c->iMode = CFR_CUR_ID_CHAIN;
+    c->iSlot = pCache->aIdHead[cfrHashI64(c->targetKey, pCache->nIdMask)];
+    cfrCurAdvance(c);
+    return SQLITE_OK;
+  }
+  if( eSeek==CFR_SEEK_INT ){
+    rc = cfrCacheBuildPkIndex(pCache, 1);
+    if( rc!=SQLITE_OK ) return rc;
+    c->iMode = CFR_CUR_PK_INT_CHAIN;
+    c->iSlot = pCache->aPkHead[cfrHashI64(c->targetKey, pCache->nPkMask)];
+    cfrCurAdvance(c);
+    return SQLITE_OK;
+  }
+  if( eSeek==CFR_SEEK_BLOB ){
+    rc = cfrCacheBuildPkIndex(pCache, 0);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !pCache->bPkBlobIncomplete ){
+      c->iMode = CFR_CUR_PK_BLOB_CHAIN;
+      c->iSlot = pCache->aPkHead[cfrHashBytes(c->pTargetBlob,
+                                              c->nTargetBlob,
+                                              pCache->nPkMask)];
+      cfrCurAdvance(c);
+      return SQLITE_OK;
     }
   }
 
@@ -903,12 +899,12 @@ static int cfrRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-/* Each delete rewrites the whole conflict catalog, so a statement's deletes
-** are applied together when it halts, like dolt_workspace changes. */
+/* A statement's deletes are applied together when it halts, like
+** dolt_workspace changes. */
 void doltliteConflictsFinishStatement(Vdbe *pStmt){
   dlRowDeletesFinishStatement(pStmt, &pStmt->pConflictDeletes,
       doltliteConflictCodec(), doltliteGetSessionConflictsCatalog,
-      doltliteSetSessionConflictsCatalog, doltliteConflictsStoreBytes,
+      doltliteSetSessionConflictsCatalog, doltliteConflictsStoreRoot,
       cfrCacheAfterDelete);
 }
 

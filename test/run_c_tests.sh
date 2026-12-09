@@ -25,6 +25,7 @@ COVERAGE_TESTS=(
   three_way_diff_test
   three_way_merge_fast_test
   clone_error_code_test
+  refs_scale_test
   readonly_reader_writer_test
   authorizer_internal_sql_test
   vc_result_code_test
@@ -45,6 +46,7 @@ COVERAGE_TESTS=(
   prolly_cache_budget_test
   prolly_hashset_test
   prolly_chunker_boundary_test
+  prolly_addrmap_test
   prolly_node_search_test
   prolly_mutmap_order_test
   prolly_btree_saveposition_test

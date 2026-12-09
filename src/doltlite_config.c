@@ -51,8 +51,10 @@ static void doltliteConfigFunc(sqlite3_context *context, int argc, sqlite3_value
       sqlite3_result_text(context, doltliteGetAuthorName(db), -1, SQLITE_TRANSIENT);
     }else if( strcmp(zKey, "user.email")==0 ){
       sqlite3_result_text(context, doltliteGetAuthorEmail(db), -1, SQLITE_TRANSIENT);
+    }else if( strcmp(zKey, "user.signingkey")==0 ){
+      sqlite3_result_text(context, doltliteGetSigningKey(db), -1, SQLITE_TRANSIENT);
     }else{
-      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email)", -1);
+      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email, user.signingkey)", -1);
     }
   }else{
 
@@ -67,8 +69,10 @@ static void doltliteConfigFunc(sqlite3_context *context, int argc, sqlite3_value
       rc = doltliteSetAuthorName(db, zVal);
     }else if( strcmp(zKey, "user.email")==0 ){
       rc = doltliteSetAuthorEmail(db, zVal);
+    }else if( strcmp(zKey, "user.signingkey")==0 ){
+      rc = doltliteSetSigningKey(db, zVal);
     }else{
-      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email)", -1);
+      sqlite3_result_error(context, "unknown config key (valid: user.name, user.email, user.signingkey)", -1);
       return;
     }
     if( rc==SQLITE_OK ) sqlite3_result_int(context, 0);
@@ -93,8 +97,10 @@ static int mutateDefaultBranch(sqlite3 *db, ChunkStore *cs, void *pArg){
   (void)db;
   rc = chunkStoreFindBranch(cs, zName, &unused);
   if( rc!=SQLITE_OK ) return rc;
-  rc = chunkStoreSetDefaultBranch(cs, zName);
-  if( rc==SQLITE_OK ) cs->refs.bDefaultExplicit = 1;
+  {
+    char *zCopy = sqlite3_mprintf("%s", zName);
+    rc = zCopy ? csRefsSetDefault(cs, zCopy, 1) : SQLITE_NOMEM;
+  }
   return rc;
 }
 
@@ -182,90 +188,6 @@ static void doltliteDefaultBranchFunc(
     "dolt_default_branch() takes 0 or 1 arguments", -1);
 }
 
-static void doltliteInternalMaterializeDefaultColumnFunc(
-  sqlite3_context *ctx,
-  int argc,
-  sqlite3_value **argv
-){
-  sqlite3 *db = sqlite3_context_db_handle(ctx);
-  const char *zDb;
-  const char *zTable;
-  const char *zColumn;
-  char *zSql;
-  int rc;
-
-  if( argc!=3 ){
-    sqlite3_result_error(ctx,
-        "doltlite_internal_materialize_default_column() takes 3 arguments", -1);
-    return;
-  }
-  if( db->mDbFlags & DBFLAG_MergeSchemaAdd ){
-    sqlite3_result_int(ctx, 0);
-    return;
-  }
-  rc = doltliteValueText(argv[0], &zDb);
-  if( rc==SQLITE_OK ) rc = doltliteValueText(argv[1], &zTable);
-  if( rc==SQLITE_OK ) rc = doltliteValueText(argv[2], &zColumn);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(ctx, rc);
-    return;
-  }
-  if( !zDb || !zTable || !zColumn ){
-    sqlite3_result_null(ctx);
-    return;
-  }
-  {
-    /* An ordinary SQLite file reads a missing trailing field as the
-    ** column's DEFAULT, so its rows stay as they are, as in stock. */
-    int iDb = sqlite3FindDbName(db, zDb);
-    if( iDb>=0 && sqlite3BtreeUsesOrig(db->aDb[iDb].pBt) ){
-      sqlite3_result_int(ctx, 0);
-      return;
-    }
-  }
-
-  rc = doltliteMaterializeDefaultColumn(db, zDb, zTable, zColumn);
-  if( rc!=SQLITE_NOTFOUND ){
-    if( rc==SQLITE_OK ) sqlite3_result_int(ctx, 0);
-    else sqlite3_result_error_code(ctx, rc);
-    return;
-  }
-
-  zSql = sqlite3_mprintf("UPDATE \"%w\".\"%w\" SET \"%w\"=\"%w\"",
-                         zDb, zTable, zColumn, zColumn);
-  if( !zSql ){
-    sqlite3_result_error_nomem(ctx);
-    return;
-  }
-
-  /* Stock ALTER exposes no row DML to triggers, counters, authorizers,
-  ** or update/preupdate hooks. */
-  {
-    u32 mask = DBFLAG_InternalDml | DBFLAG_MaterializeDefault;
-    u32 savedFlags = db->mDbFlags & mask;
-    i64 nChange = db->nChange;
-    i64 nTotalChange = db->nTotalChange;
-    DoltliteAuthShield shield;
-    db->mDbFlags |= mask;
-    doltliteAuthShieldEnter(db, &shield);
-    rc = sqlite3_exec(db, zSql, 0, 0, 0);
-    doltliteAuthShieldLeave(&shield);
-    /* Restoring the word would undo flags set by prepare. */
-    db->mDbFlags = (db->mDbFlags & ~mask) | savedFlags;
-    db->nChange = nChange;
-    db->nTotalChange = nTotalChange;
-  }
-  sqlite3_free(zSql);
-  if( rc!=SQLITE_OK ){
-    /* The code alone reaches ALTER as a bare "constraint failed"; name what
-    ** the backfill hit. result_error first, or the code overwrites it. */
-    sqlite3_result_error(ctx, sqlite3_errmsg(db), -1);
-    sqlite3_result_error_code(ctx, sqlite3_extended_errcode(db));
-    return;
-  }
-  sqlite3_result_int(ctx, 0);
-}
-
 int doltliteMaybeSeedRepo(sqlite3 *db){
   ChunkStore *cs = doltliteGetChunkStore(db);
   const char *zBranch;
@@ -316,19 +238,6 @@ int doltliteConfigRegister(sqlite3 *db){
                                                    doltliteVersionFunc, 0, 0);
   if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_default_branch", -1,
                                  doltliteDefaultBranchFunc);
-  if( rc==SQLITE_OK ) rc = sqlite3_create_function(db,
-      "doltlite_internal_materialize_default_column",
-      3, DOLTLITE_COMMAND_FUNC_FLAGS, 0,
-      doltliteInternalMaterializeDefaultColumnFunc, 0, 0);
-  if( rc==SQLITE_OK ){
-    /* ALTER's codegen resolves this FuncDef directly; user SQL must not.
-    ** SQLITE_FUNC_INTERNAL is stock's mechanism for exactly that split:
-    ** name resolution reports no such function and PRAGMA function_list
-    ** hides it, same as stock's own internal helpers. */
-    FuncDef *pDef = sqlite3FindFunction(db,
-        "doltlite_internal_materialize_default_column", 3, SQLITE_UTF8, 0);
-    if( pDef ) pDef->funcFlags |= SQLITE_FUNC_INTERNAL;
-  }
   return rc;
 }
 

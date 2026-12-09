@@ -12,6 +12,8 @@
 #define PROLLY_NODE_INTKEY        0x01
 #define PROLLY_NODE_BLOBKEY       0x02
 #define PROLLY_NODE_SUBTREE_COUNTS 0x04
+/* Leaf values begin with the addresses of the chunks they refer to. */
+#define PROLLY_NODE_ADDRS         0x08
 /* In-memory only: a cached prefix omitted field 0. Not written to the node. */
 #define PROLLY_NODE_PREFIX_ELIDE  0x80
 

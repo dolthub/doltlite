@@ -223,23 +223,24 @@ do_test doltlite_default_materialization-8.3 {
 
 reset_db
 
+# The row is not rewritten, so a row near the length limit takes the column
+# as it does in stock SQLite.
 do_test doltlite_default_materialization-8.4 {
   execsql {
     CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
     INSERT INTO t VALUES(1,zeroblob(990));
     BEGIN;
   }
-  set before [db one {SELECT dolt_hashof_table('t')}]
   set limit [sqlite3_limit db SQLITE_LIMIT_LENGTH 1000]
   set result [catchsql {
     ALTER TABLE t ADD COLUMN x INTEGER DEFAULT 9223372036854775807;
   }]
   sqlite3_limit db SQLITE_LIMIT_LENGTH $limit
-  set after [db one {SELECT dolt_hashof_table('t')}]
   set columns [db one {SELECT count(*) FROM pragma_table_info('t')}]
   execsql COMMIT
-  list $result [expr {$before eq $after}] $columns
-} {{1 {string or blob too big}} 1 2}
+  list $result $columns [execsql {SELECT length(b), x FROM t}] \
+       [db one {PRAGMA integrity_check}]
+} {{0 {}} 3 {990 9223372036854775807} ok}
 
 reset_db
 

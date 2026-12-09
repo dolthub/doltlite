@@ -312,6 +312,7 @@ static const DoltliteSimpleVtabSpec doltliteLogSpec = {
   "  email TEXT,"
   "  date TEXT,"
   "  message TEXT,"
+  "  signature TEXT,"
   "  revision TEXT HIDDEN"
   ")",
   sizeof(DoltliteLogCursor)
@@ -569,6 +570,9 @@ static int doltliteLogColumn(
       sqlite3_result_text(ctx, c->zMessage ? c->zMessage : "",
                           -1, SQLITE_TRANSIENT);
       break;
+    case 5:
+      doltliteResultCommitSignature(ctx, sqlite3_context_db_handle(ctx), c);
+      break;
   }
   return SQLITE_OK;
 }
@@ -587,7 +591,7 @@ static int doltliteLogBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
 
   for(i=0; i<pInfo->nConstraint; i++){
     const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[i];
-    if( pC->iColumn == 5 && pC->op == SQLITE_INDEX_CONSTRAINT_EQ
+    if( pC->iColumn == 6 && pC->op == SQLITE_INDEX_CONSTRAINT_EQ
      && !pC->usable ){
       return SQLITE_CONSTRAINT;
     }
@@ -596,7 +600,7 @@ static int doltliteLogBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
     if( pC->iColumn == 0 && iHashEq < 0
      && doltliteVtabConstraintIsBinary(pInfo, i) ){
       iHashEq = i;
-    }else if( pC->iColumn == 5 && iRevisionEq < 0 ){
+    }else if( pC->iColumn == 6 && iRevisionEq < 0 ){
       iRevisionEq = i;
     }
   }

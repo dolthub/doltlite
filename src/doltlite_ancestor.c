@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_ancestor.h"
+#include "doltlite_closure.h"
 #include "doltlite_commit.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
@@ -333,6 +334,24 @@ int doltliteFindAncestors(
     return SQLITE_OK;
   }
 
+  {
+    ProllyHash one;
+    int eAnswer = DOLTLITE_CLOSURE_UNKNOWN;
+    /* An error here is the full walk's to report. */
+    if( doltliteClosureAncestor(db, commitHash1, commitHash2, &one,
+                                &eAnswer)==SQLITE_OK ){
+      if( eAnswer==DOLTLITE_CLOSURE_NO ) return SQLITE_NOTFOUND;
+      if( eAnswer==DOLTLITE_CLOSURE_YES ){
+        aAncestor = sqlite3_malloc(sizeof(*aAncestor));
+        if( !aAncestor ) return SQLITE_NOMEM;
+        aAncestor[0] = one;
+        *paAncestors = aAncestor;
+        *pnAncestors = 1;
+        return SQLITE_OK;
+      }
+    }
+  }
+
   rc = ancestorGraphInit(&graph);
   if( rc!=SQLITE_OK ) return rc;
   rc = ancestorGraphBuild(db, &graph, commitHash1, commitHash2,
@@ -425,6 +444,15 @@ int doltliteCommitIsReachable(
   if( prollyHashCompare(pHead, pTarget)==0 ){
     *pReachable = 1;
     return SQLITE_OK;
+  }
+
+  {
+    int eAnswer = DOLTLITE_CLOSURE_UNKNOWN;
+    if( doltliteClosureReachable(db, pHead, pTarget, &eAnswer)==SQLITE_OK
+     && eAnswer!=DOLTLITE_CLOSURE_UNKNOWN ){
+      *pReachable = eAnswer==DOLTLITE_CLOSURE_YES;
+      return SQLITE_OK;
+    }
   }
 
   memset(&queue, 0, sizeof(queue));

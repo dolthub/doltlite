@@ -174,7 +174,8 @@ static int mergePass1MergeTableData(
   rc = mergePass1CollectIndexes(c, zName, &aIdxInfo, &nIdxInfo);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
+  if( !c->bDefaultsExpanded
+   && canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
     rc = mergePass1TryFastMerge(
         c, zName, pOurs, pAnc, pTheirsRoot, pTheirsEntry,
         ourSchemaChanged, theirSchemaChanged,
@@ -219,7 +220,7 @@ static int mergePass1MergeTableData(
                         pAnc->flags, pTheirsEntry->flags,
                         &mergedTableRoot, &nConflicts, &aConflictRows,
                         aIdxInfo, nIdxInfo, pRowPolicy);
-    if( rc==SQLITE_OK && pRowPolicy ){
+    if( rc==SQLITE_OK && (pRowPolicy || c->bDefaultsExpanded) ){
       rc = mergeCanonicalRows(c->db, pTab, pOurs->flags, &mergedTableRoot);
     }
     if( rc==SQLITE_OK ) rc = mergePass1RecordIndexPatches(c, aIdxInfo, nIdxInfo);
@@ -870,8 +871,8 @@ static int mergeSeqLoad(
     const u8 *pVal = 0;
     int nVal = 0;
     DoltliteRecordInfo info = {0};
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = doltliteParseRecordStrict(pVal, nVal, &info);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &info);
     if( rc==SQLITE_OK && info.nField<2 ) rc = SQLITE_CORRUPT;
     if( rc==SQLITE_OK ){
       rc = DOLTLITE_GROW_ARRAY(&a, &nAlloc, n + 1, 16);
@@ -1413,8 +1414,16 @@ static int mergePass1MergeOursEntry(MergeCatalogCtx *c, int iOurs){
     return mergePass1OursModifyTheirsDelete(c, iOurs, zName,
         zSchemaMergeName, zSchemaConflictTable, ancEntry);
   }
-  return mergePass1BothSides(c, iOurs, zName, zLogicalName,
-      zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
+  {
+    MergeDefaultsExpand expand;
+    rc = mergeDefaultsExpandSides(c, iOurs, zName, ancEntry, theirsEntry,
+                                  &expand);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = mergePass1BothSides(c, iOurs, zName, zLogicalName,
+        zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
+    mergeDefaultsRestoreSides(c, iOurs, ancEntry, theirsEntry, &expand);
+    return rc;
+  }
 }
 
 static int mergePass1TheirsModifyDelete(MergeCatalogCtx *c){

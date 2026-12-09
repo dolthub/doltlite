@@ -823,7 +823,7 @@ static int btreeOpenLoadInitialState(
   if( !bDeferredOpen && !prollyHashIsEmpty(&pState->catalog) ){
     u8 *catData = 0;
     int nCatData = 0;
-    rc = chunkStoreGet(pBt->pStore, &pState->catalog, &catData, &nCatData);
+    rc = chunkStoreGetCatalog(pBt->pStore, &pState->catalog, &catData, &nCatData);
     if( rc==SQLITE_OK && catData ){
       rc = deserializeCatalog(p, catData, nCatData);
       sqlite3_free(catData);

@@ -6,6 +6,7 @@
 #include "chunk_store.h"
 #include "chunk_store_int.h"
 #include "prolly_cache.h"
+#include "prolly_overflow.h"
 #include "prolly_btree_bridge.h"
 
 int sqlite3_pager_writej_count = 0;
@@ -210,7 +211,10 @@ static u32 shimPagerDataVersion(Pager *p){
 }
 static void shimPagerShrink(Pager *p){
   PagerShim *s = SHIM(p);
-  if( s->pStore ) csIndexCacheFree(s->pStore);
+  if( s->pStore ){
+    csIndexCacheFree(s->pStore);
+    prollyOverflowCacheFree(s->pStore);
+  }
   if( s->pCache ) prollyCacheShrink(s->pCache);
 }
 static int shimPagerFlush(Pager *p){
@@ -277,6 +281,7 @@ static int shimPagerMemUsed(Pager *p){
   PagerShim *s = SHIM(p);
   if( s->pCache ){
     i64 nByte = s->pCache->nByte;
+    if( s->pStore ) nByte += prollyOverflowCacheBytes(s->pStore);
     if( nByte<=0 ) return 0;
     return nByte > INT_MAX ? INT_MAX : (int)nByte;
   }

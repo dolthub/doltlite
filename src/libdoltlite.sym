@@ -3,6 +3,8 @@
 # why the filter exists. Names carry the Mach-O leading underscore.
 _sqlite3_*
 _doltliteServe*
+_doltlite_commit_signer
+_doltlite_commit_verifier
 _doltlite_dump_sql
 _doltlite_export_sqlite
 _doltlite_init_lazy

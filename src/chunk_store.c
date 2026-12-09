@@ -3,6 +3,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "chunk_store_int.h"
+#include "prolly_overflow.h"
 #include "../ext/blake3/blake3.h"
 #include <sys/stat.h>
 #if SQLITE_OS_WIN
@@ -37,16 +38,10 @@ typedef char chunk_index_entry_size_check[
 #endif
 
 int chunkStoreValidateWorkingSetBlob(const u8 *data, int nData){
-  int nExpected;
-  if( !data || nData<1 ) return SQLITE_CORRUPT;
-  switch( data[0] ){
-    case WS_FORMAT_VERSION_V2: nExpected = WS_TOTAL_SIZE_V2; break;
-    case WS_FORMAT_VERSION_V3: nExpected = WS_TOTAL_SIZE_V3; break;
-    case WS_FORMAT_VERSION_V4: nExpected = WS_TOTAL_SIZE_V4; break;
-    case WS_FORMAT_VERSION_V5: nExpected = WS_TOTAL_SIZE; break;
-    default: return SQLITE_CORRUPT;
+  if( !data || nData!=WS_TOTAL_SIZE || data[0]!=WS_FORMAT_VERSION ){
+    return SQLITE_CORRUPT;
   }
-  return nData==nExpected ? SQLITE_OK : SQLITE_CORRUPT;
+  return SQLITE_OK;
 }
 
 
@@ -428,7 +423,7 @@ int csWalkWalTail(
       iNext = iPos + CS_WAL_CHUNK_HDR_SIZE
             + (i64)CS_READ_U32(aRec + CS_WAL_CHUNK_LEN_OFF);
     }else if( aRec[0]==CS_WAL_TAG_ROOT && n==(int)sizeof(aRec)
-           && csWalRootRecordValid(cs, aRec, iPos, 1, bValidateManifest) ){
+           && csWalRootRecordValid(cs, aRec, iPos, bValidateManifest) ){
       iNext = iPos + (i64)sizeof(aRec);
       if( pHasRoot ) *pHasRoot = 1;
       if( pLastRootEnd ) *pLastRootEnd = iNext;
@@ -545,6 +540,7 @@ void csSerializeManifest(const ChunkStore *cs, u8 *aBuf){
 
   CS_WRITE_I64(aBuf + CS_MANIFEST_WAL_OFFSET_OFF, cs->wal.iWalOffset);
   memcpy(aBuf + CS_MANIFEST_REFS_HASH_OFF, cs->refs.refsHash.data, PROLLY_HASH_SIZE);
+  memcpy(aBuf + CS_MANIFEST_STORE_ID_OFF, cs->aStoreId, CS_STORE_ID_SIZE);
 }
 
 static void csManifestHashOffset(blake3_hasher *pHasher, i64 iOffset){
@@ -563,11 +559,7 @@ void csManifestSeal(u8 *aBuf, i64 iOffset){
                          PROLLY_HASH_SIZE);
 }
 
-static int csManifestHashStateImpl(
-  const u8 *aBuf,
-  i64 iOffset,
-  int bindOffset
-){
+int csManifestHashState(const u8 *aBuf, i64 iOffset){
   blake3_hasher hasher;
   u8 aCopy[CHUNK_MANIFEST_SIZE];
   u8 aHash[PROLLY_HASH_SIZE];
@@ -580,18 +572,10 @@ static int csManifestHashStateImpl(
   memset(aCopy + CS_MANIFEST_SELF_HASH_OFF, 0, PROLLY_HASH_SIZE);
   blake3_hasher_init(&hasher);
   blake3_hasher_update(&hasher, aCopy, CHUNK_MANIFEST_SIZE);
-  if( bindOffset ) csManifestHashOffset(&hasher, iOffset);
+  csManifestHashOffset(&hasher, iOffset);
   blake3_hasher_finalize(&hasher, aHash, PROLLY_HASH_SIZE);
   return memcmp(aHash, aBuf + CS_MANIFEST_SELF_HASH_OFF, PROLLY_HASH_SIZE)==0
        ? CS_MANIFEST_HASH_OK : CS_MANIFEST_HASH_BAD;
-}
-
-int csManifestHashState(const u8 *aBuf, i64 iOffset){
-  return csManifestHashStateImpl(aBuf, iOffset, 1);
-}
-
-int csManifestHashStateOffsetless(const u8 *aBuf){
-  return csManifestHashStateImpl(aBuf, 0, 0);
 }
 
 static int csValidateManifestHeaderBounds(
@@ -660,20 +644,16 @@ int csWalRootRecordValid(
   const ChunkStore *cs,
   const u8 *aRoot,
   i64 iRootOff,
-  int bAllowOffsetless,
   int bValidateManifest
 ){
   const u8 *aManifest = aRoot + 1;
-  int hashState;
   if( aRoot[0]!=CS_WAL_TAG_ROOT ) return 0;
   if( CS_READ_U32(aManifest + CS_MANIFEST_MAGIC_OFF)!=CHUNK_STORE_MAGIC ){
     return 0;
   }
-  hashState = csManifestHashState(aManifest, iRootOff);
-  if( hashState==CS_MANIFEST_HASH_BAD && bAllowOffsetless ){
-    hashState = csManifestHashStateOffsetless(aManifest);
+  if( csManifestHashState(aManifest, iRootOff)!=CS_MANIFEST_HASH_OK ){
+    return 0;
   }
-  if( hashState!=CS_MANIFEST_HASH_OK ) return 0;
   if( bValidateManifest
    && csValidateWalRootManifest(cs, aManifest, iRootOff)!=SQLITE_OK ){
     return 0;
@@ -720,10 +700,8 @@ static int csReadManifest(ChunkStore *cs){
     return SQLITE_NOTADB;
   }
 
-  /* Every writer seals the header. Files sealed before seals were bound to
-  ** their offset verify offsetless; an all-zero seal is legacy. */
-  if( csManifestHashState(aBuf, 0)==CS_MANIFEST_HASH_BAD
-   && csManifestHashStateOffsetless(aBuf)!=CS_MANIFEST_HASH_OK ){
+  /* A header with no seal at all still opens. */
+  if( csManifestHashState(aBuf, 0)==CS_MANIFEST_HASH_BAD ){
     return SQLITE_CORRUPT;
   }
 
@@ -744,6 +722,7 @@ static int csReadManifest(ChunkStore *cs){
     cs->wal.iWalOffset = iWalOffset;
   }
   memcpy(cs->refs.refsHash.data, aBuf + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+  memcpy(cs->aStoreId, aBuf + CS_MANIFEST_STORE_ID_OFF, CS_STORE_ID_SIZE);
 
   return SQLITE_OK;
 }
@@ -787,7 +766,7 @@ static int csReadOpenBoundary(ChunkStore *cs, i64 *pEnd, ProllyHash *pRefs){
       for(i=0; i+rootSize<=n && start+i<=last; i++){
         i64 offset = start+i;
         if( offset+rootSize<=last
-         || !csWalRootRecordValid(cs, aBuf+i, offset, 0, 1) ){
+         || !csWalRootRecordValid(cs, aBuf+i, offset, 1) ){
           continue;
         }
         *pEnd = offset+rootSize;
@@ -963,7 +942,7 @@ static int csOpenLoadExistingStore(
   if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
     u8 *refsData = 0;
     int nRefsData = 0;
-    rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+    rc = chunkStoreGetRefsBlob(cs, &cs->refs.refsHash, &refsData, &nRefsData);
     if( rc==SQLITE_OK ){
       rc = csDeserializeRefs(cs, refsData, nRefsData);
       sqlite3_free(refsData);
@@ -1057,6 +1036,8 @@ static int csOpen(
   int emptyFile = 0;
 
   memset(cs, 0, sizeof(*cs));
+  /* Kept only if this handle creates the file; an existing manifest's wins. */
+  sqlite3_randomness(CS_STORE_ID_SIZE, cs->aStoreId);
   csIndexCacheSetBudget(cs, 200*1024);
   if( !pVfs ){
     pVfs = sqlite3_vfs_find(0);
@@ -1277,7 +1258,7 @@ static int csLogicalEndIsOurs(ChunkStore *cs){
         !=SQLITE_OK ){
     return 0;
   }
-  return csWalRootRecordValid(cs, aRoot, iOff, 0, 1);
+  return csWalRootRecordValid(cs, aRoot, iOff, 1);
 }
 
 /* Give the zero tail back on close. A peer's append under the commit lock
@@ -1444,6 +1425,10 @@ int chunkStoreClose(ChunkStore *cs){
   csDropTxnSequences(cs);
   chunkStoreFreeWsBranches(cs);
   sqlite3_mutex_free(cs->pLockMutex);
+  prollyOverflowCacheFree(cs);
+  chunkStoreRefsMapCacheFree(cs);
+  csRefsTrackFree(cs);
+  chunkStoreCatalogMapCacheFree(cs);
   memset(cs, 0, sizeof(*cs));
   return SQLITE_OK;
 }
@@ -1469,7 +1454,7 @@ int chunkStoreReloadRefs(ChunkStore *cs){
 
   if( prollyHashIsEmpty(&cs->refs.refsHash) ) return SQLITE_OK;
 
-  rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+  rc = chunkStoreGetRefsBlob(cs, &cs->refs.refsHash, &refsData, &nRefsData);
   if( rc==SQLITE_OK ){
     rc = csReplaceRefsStateFromBlob(cs, refsData, nRefsData, 0);
   }

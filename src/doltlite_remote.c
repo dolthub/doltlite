@@ -65,7 +65,7 @@ void remoteClearStoreMissingErrors(ChunkStore *pStore){
   sqlite3_free(chunkStoreTakeMissingChunkError(pStore));
 }
 
-static int remoteLoadRefsView(const u8 *pData, int nData, ChunkStore *pRefs){
+int remoteLoadRefsView(const u8 *pData, int nData, ChunkStore *pRefs){
   memset(pRefs, 0, sizeof(*pRefs));
   if( !pData || nData<=0 ) return SQLITE_NOTFOUND;
   return chunkStoreLoadRefsFromBlob(pRefs, pData, nData);
@@ -75,59 +75,6 @@ const char *remoteScopedTagName(const char *zRef){
   int nPrefix = (int)sizeof(REMOTE_TAG_SCOPE_PREFIX) - 1;
   if( !zRef || strncmp(zRef, REMOTE_TAG_SCOPE_PREFIX, nPrefix)!=0 ) return 0;
   return zRef[nPrefix] ? zRef + nPrefix : 0;
-}
-
-int remoteCollectRootsFromRefsBlob(
-  const u8 *pData, int nData, ProllyHash **paRoots, int *pnRoots
-){
-  ChunkStore refsView;
-  ProllyHash *aRoots = 0;
-  int nRoots = 0;
-  int nAlloc = 0;
-  int rc;
-  int i;
-
-  *paRoots = 0;
-  *pnRoots = 0;
-  rc = remoteLoadRefsView(pData, nData, &refsView);
-  if( rc!=SQLITE_OK ) return rc;
-
-  {
-    int nBr, nTg;
-    i64 nAlloc64;
-    const BranchRef *aBr;
-    const TagRef *aTg;
-    refsTableGetBranches(&refsView.refs, &nBr, &aBr);
-    refsTableGetTags(&refsView.refs, &nTg, &aTg);
-    nAlloc64 = (i64)nBr + (i64)nTg + 1;
-    if( nAlloc64 > (i64)0x7fffffff/(i64)sizeof(ProllyHash) ){
-      chunkStoreClose(&refsView);
-      return SQLITE_CORRUPT;
-    }
-    nAlloc = (int)nAlloc64;
-    if( nAlloc>0 ){
-      aRoots = sqlite3_malloc64((sqlite3_uint64)nAlloc * sizeof(ProllyHash));
-      if( !aRoots ){
-        chunkStoreClose(&refsView);
-        return SQLITE_NOMEM;
-      }
-    }
-    for(i=0; i<nBr; i++){
-      if( !prollyHashIsEmpty(&aBr[i].commitHash) ){
-        aRoots[nRoots++] = aBr[i].commitHash;
-      }
-    }
-    for(i=0; i<nTg; i++){
-      if( !prollyHashIsEmpty(&aTg[i].commitHash) ){
-        aRoots[nRoots++] = aTg[i].commitHash;
-      }
-    }
-  }
-
-  chunkStoreClose(&refsView);
-  *paRoots = aRoots;
-  *pnRoots = nRoots;
-  return SQLITE_OK;
 }
 
 static int syncEnqueueIfNew(
@@ -148,6 +95,7 @@ typedef struct SyncEnqCtx SyncEnqCtx;
 struct SyncEnqCtx {
   SyncQueue *q;
   ProllyHashSet *seen;
+  ProllyHashSet *pChildless;
   int nChild;
 };
 
@@ -158,6 +106,37 @@ static int syncChildCb(void *pCtx, const ProllyHash *pHash){
   return syncEnqueueIfNew(ctx->q, ctx->seen, pHash);
 }
 
+static int syncChildlessCb(void *pCtx, const ProllyHash *pHash){
+  SyncEnqCtx *ctx = (SyncEnqCtx*)pCtx;
+  int rc = SQLITE_OK;
+  if( ctx->pChildless && !prollyHashIsEmpty(pHash) ){
+    rc = prollyHashSetAdd(ctx->pChildless, pHash);
+  }
+  return rc==SQLITE_OK ? syncChildCb(pCtx, pHash) : rc;
+}
+
+/* pChildless, when set, collects the children that need no walk of their
+** own. */
+static int syncEnqueueChildrenEx(
+  const u8 *data,
+  int nData,
+  SyncQueue *q,
+  ProllyHashSet *seen,
+  ProllyHashSet *pChildless,
+  int *pnChild
+){
+  SyncEnqCtx ctx;
+  int rc;
+  ctx.q = q;
+  ctx.seen = seen;
+  ctx.pChildless = pChildless;
+  ctx.nChild = 0;
+  rc = doltliteEnumerateChunkChildrenEx(data, nData, syncChildCb,
+                                        syncChildlessCb, &ctx);
+  if( pnChild ) *pnChild = ctx.nChild;
+  return rc;
+}
+
 static int syncEnqueueChildren(
   const u8 *data,
   int nData,
@@ -165,14 +144,7 @@ static int syncEnqueueChildren(
   ProllyHashSet *seen,
   int *pnChild
 ){
-  SyncEnqCtx ctx;
-  int rc;
-  ctx.q = q;
-  ctx.seen = seen;
-  ctx.nChild = 0;
-  rc = doltliteEnumerateChunkChildren(data, nData, syncChildCb, &ctx);
-  if( pnChild ) *pnChild = ctx.nChild;
-  return rc;
+  return syncEnqueueChildrenEx(data, nData, q, seen, 0, pnChild);
 }
 
 typedef int (*RemoteBatchChunkCb)(
@@ -205,6 +177,7 @@ typedef struct RootBatchCtx RootBatchCtx;
 struct RootBatchCtx {
   SyncQueue *pQueue;
   ProllyHashSet *pSeen;
+  ProllyHashSet *pChildless;
   int *pbMissing;
 };
 
@@ -216,7 +189,8 @@ static int rootBatchChunkCb(void *pCtx, const ProllyHash *pHash,
     if( ctx->pbMissing ) *ctx->pbMissing = 1;
     return SQLITE_CORRUPT;
   }
-  return syncEnqueueChildren(pData, nData, ctx->pQueue, ctx->pSeen, 0);
+  return syncEnqueueChildrenEx(pData, nData, ctx->pQueue, ctx->pSeen,
+                               ctx->pChildless, 0);
 }
 
 static int remoteCheckLeafPresent(ChunkStore *pStore, const ProllyHash *pHash,
@@ -236,6 +210,7 @@ int remoteValidateGraphEx(
 ){
   SyncQueue queue;
   ProllyHashSet seen;
+  ProllyHashSet childless;
   ProllyHash aBatch[CHUNK_READ_BATCH_MAX];
   RootBatchCtx ctx;
   ProllyHash hash;
@@ -248,8 +223,15 @@ int remoteValidateGraphEx(
     syncQueueFree(&queue);
     return rc;
   }
+  rc = prollyHashSetInit(&childless, 256);
+  if( rc!=SQLITE_OK ){
+    prollyHashSetFree(&seen);
+    syncQueueFree(&queue);
+    return rc;
+  }
   ctx.pQueue = &queue;
   ctx.pSeen = &seen;
+  ctx.pChildless = &childless;
   ctx.pbMissing = pbMissing;
   for(i=0; i<nRoots && rc==SQLITE_OK; i++){
     rc = syncEnqueueIfNew(&queue, &seen, &aRoots[i]);
@@ -259,7 +241,8 @@ int remoteValidateGraphEx(
     while( nBatch<CHUNK_READ_BATCH_MAX && rc==SQLITE_OK
         && syncQueuePop(&queue, &hash) ){
       if( pTrusted && prollyHashSetContains(pTrusted, &hash) ) continue;
-      if( pLeaves && prollyHashSetContains(pLeaves, &hash) ){
+      if( (pLeaves && prollyHashSetContains(pLeaves, &hash))
+       || prollyHashSetContains(&childless, &hash) ){
         rc = remoteCheckLeafPresent(pStore, &hash, pbMissing);
         continue;
       }
@@ -269,6 +252,7 @@ int remoteValidateGraphEx(
       rc = remoteReadBatchCb(pStore, aBatch, nBatch, rootBatchChunkCb, &ctx);
     }
   }
+  prollyHashSetFree(&childless);
   prollyHashSetFree(&seen);
   syncQueueFree(&queue);
   return rc;
@@ -304,6 +288,11 @@ static int anchorBatchChunkCb(void *pCtx, const ProllyHash *pHash,
       ProllyNode node;
       int j;
       rc = prollyNodeParse(&node, pData, nData);
+      /* A map's leaves name what the map keeps, so they are read. */
+      if( rc==SQLITE_OK && (node.flags & PROLLY_NODE_ADDRS) ){
+        rc = doltliteEnumerateChunkChildren(pData, nData, anchorChildCb, ctx);
+        break;
+      }
       for(j=0; rc==SQLITE_OK && node.level>0 && j<(int)node.nItems; j++){
         ProllyHash child;
         prollyNodeChildHash(&node, j, &child);
@@ -341,6 +330,9 @@ static int anchorBatchChunkCb(void *pCtx, const ProllyHash *pHash,
         rc = chunkStoreHas(ctx->pStore, &commit.catalogHash, &has);
         if( rc==SQLITE_OK && !has ) rc = SQLITE_NOTFOUND;
         if( rc==SQLITE_OK ) rc = anchorChildCb(ctx, &commit.catalogHash);
+      }
+      if( rc==SQLITE_OK && commit.bClosure ){
+        rc = anchorChildCb(ctx, &commit.closure);
       }
       doltliteCommitClear(&commit);
       break;
@@ -382,7 +374,7 @@ static int remoteValidateGraphDiff(
 ){
   struct {
     SyncQueue rootQ, anchorQ, waveWork;
-    ProllyHashSet rootSeen, anchorSeen, trusted, pruned;
+    ProllyHashSet rootSeen, anchorSeen, trusted, pruned, childless;
   } s;
   ProllyHash aBatch[CHUNK_READ_BATCH_MAX];
   AnchorBatchCtx aCtx;
@@ -398,6 +390,7 @@ static int remoteValidateGraphDiff(
   if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.anchorSeen, 256);
   if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.trusted, 256);
   if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.pruned, 256);
+  if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.childless, 256);
   for(i=0; i<nRoots && rc==SQLITE_OK; i++){
     rc = syncEnqueueIfNew(&s.rootQ, &s.rootSeen, &aRoots[i]);
   }
@@ -411,6 +404,7 @@ static int remoteValidateGraphDiff(
   aCtx.bVerifyLeaves = 0;
   rCtx.pQueue = &s.rootQ;
   rCtx.pSeen = &s.rootSeen;
+  rCtx.pChildless = &s.childless;
   rCtx.pbMissing = pbMissing;
   if( rc==SQLITE_OK && syncQueuePending(&s.anchorQ)>0 ){
     rc = remoteExpandAnchorWave(&aCtx, s.anchorQ.nItems, 0);
@@ -429,7 +423,8 @@ static int remoteValidateGraphDiff(
       syncQueuePop(&s.rootQ, &hash);
       if( prollyHashSetContains(&s.trusted, &hash) ){
         rc = prollyHashSetAdd(&s.pruned, &hash);
-      }else if( pLeaves && prollyHashSetContains(pLeaves, &hash) ){
+      }else if( (pLeaves && prollyHashSetContains(pLeaves, &hash))
+             || prollyHashSetContains(&s.childless, &hash) ){
         rc = remoteCheckLeafPresent(pStore, &hash, pbMissing);
       }else{
         rc = syncQueuePush(&s.waveWork, &hash);
@@ -464,6 +459,7 @@ static int remoteValidateGraphDiff(
     }
   }
 diff_done:
+  prollyHashSetFree(&s.childless);
   prollyHashSetFree(&s.pruned);
   prollyHashSetFree(&s.trusted);
   prollyHashSetFree(&s.anchorSeen);
@@ -967,7 +963,8 @@ static int remoteGetRefs(DoltliteRemote *pRemote, u8 **ppData, int *pnData){
   if( prollyHashIsEmpty(refsTableGetHash(&pStore->refs)) ){
     return SQLITE_NOTFOUND;
   }
-  return chunkStoreGet(pStore, refsTableGetHash(&pStore->refs), ppData, pnData);
+  return chunkStoreGetRefsBlob(pStore, refsTableGetHash(&pStore->refs),
+                               ppData, pnData);
 }
 
 void doltliteRemoteSetBusyHandler(

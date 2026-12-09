@@ -898,7 +898,8 @@ static int indexCheckUniqueInsert(
     prollyCursorKey(&cur, &pKey, &nKey);
     if( !scan && (nKey<nPrefix || memcmp(pKey,pPrefix,nPrefix)!=0) ) break;
     if( nKey!=pEntry->nKey || memcmp(pKey,pEntry->pKey,nKey)!=0 ){
-      prollyCursorValue(&cur, &pVal, &nVal);
+      rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+      if( rc!=SQLITE_OK ) break;
       if( nVal==0 ){
         rc = recordFromSortKeyBufferColl(pKey, nKey, pKeyInfo,
                                          &pRow, &nRowAlloc, &nVal);

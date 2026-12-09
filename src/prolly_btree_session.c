@@ -59,6 +59,13 @@ void doltliteSetSessionDetached(sqlite3 *db, int isDetached){
   if( p ) p->isDetached = isDetached!=0;
 }
 
+void doltliteFreeSessionIdentity(Btree *p){
+  sqlite3_free(p->zAuthorName);
+  sqlite3_free(p->zAuthorEmail);
+  sqlite3_free(p->zSigningKey);
+  sqlite3_free(p->zSignErr);
+}
+
 static int replaceSessionString(char **pzDest, const char *zValue){
   char *zNew = 0;
   if( zValue ){
@@ -921,7 +928,7 @@ int doltliteTxnCheckoutSplitsCommit(sqlite3 *db){
     int nData = 0;
     int rc = doltliteFlushAndSerializeBtreeCatalog(p, &data, &nData);
     if( rc==SQLITE_OK ){
-      rc = chunkStorePut(p->pBt->pStore, data, nData, &live);
+      rc = chunkStorePutCatalog(p->pBt->pStore, data, nData, &live);
     }
     sqlite3_free(data);
     if( rc!=SQLITE_OK ) return 0;

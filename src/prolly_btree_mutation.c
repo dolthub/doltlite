@@ -28,7 +28,6 @@ int applyMutMapToTableRoot(
   if( rc!=SQLITE_OK ) return rc;
 
   doltliteBtreeCarryNocaseNulMemo(pTE, pMap, &newRoot);
-  doltliteBtreeCarryNumericDescMemo(pTE, pMap, &newRoot);
   pTE->root = newRoot;
   return SQLITE_OK;
 }
@@ -760,14 +759,9 @@ static int btCursorInsertBlobKey(
       }
     }
   }
-  if( rc==SQLITE_OK && (kiFlags & CUR_KI_ALL_BINARY_ASC)==0 ){
-    if( kiFlags & CUR_KI_HAS_NOCASE ){
-      rc = doltliteBtreeNocaseNulInsert(
-          pCur, (const u8*)pPayload->pKey, (int)pPayload->nKey);
-    }
-    if( rc==SQLITE_OK && (kiFlags & CUR_KI_HAS_DESC) ){
-      rc = doltliteBtreeNumericDescInsert(pCur, pSortKey, nSortKey);
-    }
+  if( rc==SQLITE_OK && (kiFlags & CUR_KI_HAS_NOCASE) ){
+    rc = doltliteBtreeNocaseNulInsert(
+        pCur, (const u8*)pPayload->pKey, (int)pPayload->nKey);
   }
   if( rc==SQLITE_OK && pRowid && pbHasRowid && !isIndex && pCur->pKeyInfo
    && nSortKey>0
@@ -1527,6 +1521,15 @@ int prollyBtCursorPayloadChecked(BtCursor *pCur, u32 offset, u32 amt, void *pBuf
     }
   }
 
+  {
+    ProllyOverflowRef ref;
+    if( prollyBtreeCursorTreeOverflow(pCur, &ref, &rc) ){
+      if( (i64)offset + (i64)amt > ref.nTotal ) return SQLITE_CORRUPT_BKPT;
+      return prollyOverflowRead(pCur->pCur.pStore, &ref, offset, amt,
+                                (u8*)pBuf);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
   if( pCur->curIntKey && pCur->pCur.eState==PROLLY_CURSOR_VALID ){
     const u8 *pTreeVal;
     int nTreeVal;

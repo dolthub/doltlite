@@ -405,8 +405,11 @@ int mergeWalkSharedRows(
     if( rc!=SQLITE_OK ) break;
     if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
       const DoltliteRecordInfo *pAInfo = 0, *pSInfo = 0;
-      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
+      rc = prollyCursorValueFull(&ancCur, &pAncVal, &nAncVal);
+      if( rc==SQLITE_OK ){
+        rc = prollyCursorValueFull(&sideCur, &pSideVal, &nSideVal);
+      }
+      if( rc!=SQLITE_OK ) break;
       if( parseMode!=MERGE_WALK_RAW ){
         doltliteRecordInfoClear(&ancInfo);
         doltliteRecordInfoClear(&sideInfo);
@@ -559,7 +562,7 @@ int mergeRefVirtualBase(
     rc = doltliteLoadCommit(db, &aBase[i], &commit);
     if( rc!=SQLITE_OK ) goto done;
     candidate.hash = aBase[i];
-    candidate.timestamp = commit.timestamp;
+    candidate.timestamp = commit.timestamp*1000 + commit.iMillis;
     doltliteCommitClear(&commit);
     for(j=i; j>0; j--){
       if( aCandidate[j-1].timestamp<candidate.timestamp

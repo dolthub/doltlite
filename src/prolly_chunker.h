@@ -56,14 +56,12 @@ int prollyChunkerInit(ProllyChunker *ch, ChunkStore *pStore, u8 flags);
 int prollyChunkerInitWithCache(ProllyChunker *ch, ChunkStore *pStore,
                                ProllyCache *pCache, u8 flags);
 
-int prollyChunkerAdd(ProllyChunker *ch,
-                     const u8 *pKey, int nKey,
-                     const u8 *pVal, int nVal);
-
-int prollyChunkerAddZeroTail(ProllyChunker *ch,
-                             const u8 *pKey, int nKey,
-                             const u8 *pVal, int nValPrefix,
-                             i64 nZeroTail);
+/* pVal is what a leaf holds: a value that needs a reference is already
+** one. */
+int prollyChunkerAddStored(ProllyChunker *ch,
+                           const u8 *pKey, int nKey,
+                           const u8 *pVal, int nVal,
+                           i64 nZeroTail);
 
 int prollyChunkerFinish(ProllyChunker *ch);
 

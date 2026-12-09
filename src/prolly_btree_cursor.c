@@ -17,9 +17,6 @@ u8 prollyComputeKeyInfoFlags(const KeyInfo *pKeyInfo){
     if( isDesc ){
       flags |= CUR_KI_HAS_DESC;
       flags &= (u8)~CUR_KI_ALL_BINARY_ASC;
-    }else if( i+1<nAll && pKeyInfo->aSortFlags
-           && (pKeyInfo->aSortFlags[i+1] & KEYINFO_ORDER_DESC)!=0 ){
-      flags |= CUR_KI_ASC_BEFORE_DESC;
     }
     if( pColl && !sqlite3IsBinary(pColl) ){
       flags &= (u8)~CUR_KI_ALL_BINARY_ASC;
@@ -48,7 +45,7 @@ void cacheCurrentTreeStoredPayloadNonIntKey(BtCursor *pCur){
   }else{
     prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
   }
-  if( nVal > 0 && nAvail==nVal ){
+  if( nVal > 0 && nAvail==nVal && pVal[0]!=0 ){
     pCur->pCachedPayload = (u8*)pVal;
     pCur->nCachedPayload = nVal;
     pCur->cachedPayloadOwned = 0;
@@ -150,7 +147,7 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   if( rc!=SQLITE_OK ) return rc;
   pLevel->idx++;
   prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-  if( nVal>0 && nAvail==nVal ){
+  if( nVal>0 && nAvail==nVal && pVal[0]!=0 ){
     pCur->pCachedPayload = (u8*)pVal;
     pCur->nCachedPayload = nVal;
   }else{
@@ -190,7 +187,7 @@ static SQLITE_INLINE int prollyBtCursorNextFastBlobLeaf(BtCursor *pCur){
     int nVal;
     int nAvail;
     prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-    if( nVal>0 && nAvail==nVal ){
+    if( nVal>0 && nAvail==nVal && pVal[0]!=0 ){
       pCur->pCachedPayload = (u8*)pVal;
       pCur->nCachedPayload = nVal;
     }else{
@@ -268,7 +265,10 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
     const u8 *pVal;
     int nVal, nAvail;
     prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-    if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0 ) nVal = 0;
+    if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0
+     || (nVal>0 && pVal[0]==0) ){
+      nVal = 0;
+    }
     pCur->pCachedPayload = nVal>0 ? (u8*)pVal : 0;
     pCur->nCachedPayload = nVal>0 ? nVal : 0;
   }

@@ -4,7 +4,8 @@
 #include "prolly_chunk_walk.h"
 #include "prolly_hashset.h"
 
-#define CS_COMMIT_V2 2
+#define CS_COMMIT_V3 3
+#define CS_COMMIT_HDR_SIZE 4
 #define CS_COMMIT_MAX_PARENTS 8
 #define CS_ANCESTOR_WALK_MAX 65536
 
@@ -18,8 +19,9 @@ static int csDecodeCommitParents(
   const u8 *pEnd = data + nData;
   int nPar, i;
   *pnParents = 0;
-  if( nData < 2 + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
-  if( *p++ != CS_COMMIT_V2 ) return 0;
+  if( nData < CS_COMMIT_HDR_SIZE + 1 + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
+  if( p[0]!='D' || p[1]!='C' || p[2]!='M' || p[3]!=CS_COMMIT_V3 ) return 0;
+  p += CS_COMMIT_HDR_SIZE;
   nPar = *p++;
   if( nPar > CS_COMMIT_MAX_PARENTS ) return 0;
   if( pEnd - p < nPar*PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 8 + 6 ) return 0;
@@ -36,7 +38,14 @@ static int csDecodeCommitParents(
     if( pEnd - p < len ) return 0;
     p += len;
   }
-  if( p != pEnd ) return 0;
+  while( p != pEnd ){
+    u32 nExt;
+    if( pEnd - p < 5 ) return 0;
+    nExt = (u32)p[1] | ((u32)p[2]<<8) | ((u32)p[3]<<16) | ((u32)p[4]<<24);
+    p += 5;
+    if( nExt > (u32)(pEnd - p) ) return 0;
+    p += nExt;
+  }
   *pnParents = nPar;
   return 1;
 }
@@ -241,16 +250,13 @@ static int csCopyDrainWalk(
     int has = 0;
     u8 *pData = 0;
     int nData = 0;
-    int nPhys = 0;
     rc = chunkStoreHas(pDest, &cur, &has);
     if( rc!=SQLITE_OK ) break;
     if( has ){
-      rc = chunkStoreGetSparse(pDest, &cur, &pData, &nData, &nPhys);
+      rc = chunkStoreGet(pDest, &cur, &pData, &nData);
       if( rc!=SQLITE_OK ) break;
-      if( nPhys==nData ){
-        rc = doltliteEnumerateChunkChildren(pData, nData,
-                                            csCopyWalkChildCb, pWalk);
-      }
+      rc = doltliteEnumerateChunkChildren(pData, nData,
+                                          csCopyWalkChildCb, pWalk);
       sqlite3_free(pData);
     }else{
       rc = chunkStoreGet(pSrc, &cur, &pData, &nData);
@@ -296,17 +302,15 @@ static int csCopyReachableIntoDest(ChunkStore *pSrc, ChunkStore *pDest){
   return rc;
 }
 
-int chunkStoreMaterializeChunkIntoDest(
+int chunkStoreMaterializeIntoDest(
   ChunkStore *pSrc,
   ChunkStore *pDest,
-  const u8 *pChunk,
-  int nChunk
+  const ProllyHash *pRoot
 ){
   CsHashQueue walk;
   int rc;
-  if( !pChunk || nChunk<=0 ) return SQLITE_OK;
   memset(&walk, 0, sizeof(walk));
-  rc = doltliteEnumerateChunkChildren(pChunk, nChunk, csCopyWalkChildCb, &walk);
+  rc = csHashQueueAdd(&walk, pRoot, 0);
   if( rc==SQLITE_OK ){
     rc = csCopyDrainWalk(pSrc, pDest, &walk);
   }
@@ -351,6 +355,13 @@ int chunkStoreCopyIntoEmpty(ChunkStore *pSrc, ChunkStore *pDest){
   int rc = chunkStoreCopyIntoEmptyNoCommit(pSrc, pDest);
   if( rc!=SQLITE_OK ) return rc;
   return chunkStoreCommit(pDest);
+}
+
+int chunkStoreOwnFileHandles(const ChunkStore *cs){
+  int n = 0;
+  if( cs->file.pFile ) n++;
+  if( cs->pGraphLockFile && cs->pGraphLockFile->pGuard ) n++;
+  return n;
 }
 
 #endif

@@ -649,16 +649,20 @@ static void testWidePrefixes(sqlite3 *db){
   check("finish full wide values", sqlite3_finalize(p)==SQLITE_OK);
   wideScalarScan(db);
   wideScalarScan(db);
+  /* The long value is out of band and its chunks are cached once read. */
+  execSql(db, "PRAGMA shrink_memory");
   eReadFault = 1;
   check("prepare failing full value", sqlite3_prepare_v2(db,
       "SELECT hex(b) FROM wide WHERE id='00000128'", -1, &p, 0)==SQLITE_OK);
-  check("prefix fallback propagates read errors", sqlite3_step(p)==SQLITE_IOERR);
+  check("long value read propagates read errors",
+        sqlite3_step(p)==SQLITE_IOERR);
   sqlite3_finalize(p);
   eReadFault = 0;
+  execSql(db, "PRAGMA shrink_memory");
   eReadFault = 3;
   check("prepare corrupt full value", sqlite3_prepare_v2(db,
       "SELECT hex(b) FROM wide WHERE id='00000128'", -1, &p, 0)==SQLITE_OK);
-  check("prefix fallback verifies the entire chunk",
+  check("long value read verifies its chunks",
         sqlite3_step(p)==SQLITE_CORRUPT);
   sqlite3_finalize(p);
   eReadFault = 0;
@@ -1081,7 +1085,7 @@ static void testBulkDeleteReadsOnce(sqlite3 *db){
   pStore->file.pFile->pMethods = &methods;
   clearNodes(pCache);
   nReadBytes = 0;
-  execSql(db, "SELECT sum(length(v)) FROM bulk_delete");
+  execSql(db, "SELECT sum(length(hex(v))) FROM bulk_delete");
   nScanBytes = nReadBytes;
   clearNodes(pCache);
   nReadBytes = 0;
@@ -1121,7 +1125,7 @@ static void testBulkUpdateReadsOnce(sqlite3 *db){
   pStore->file.pFile->pMethods = &methods;
   clearNodes(pCache);
   nReadBytes = 0;
-  execSql(db, "SELECT sum(length(v)) FROM bulk_update");
+  execSql(db, "SELECT sum(length(hex(v))) FROM bulk_update");
   nScanBytes = nReadBytes;
   clearNodes(pCache);
   nReadBytes = 0;

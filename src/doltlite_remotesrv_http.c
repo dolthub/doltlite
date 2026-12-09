@@ -894,7 +894,22 @@ static void handleGetRefs(DoltliteServer *pSrv, ChunkStore *pStore,
     sendSqliteError(fd, SQLITE_NOTFOUND);
     return;
   }
-  sendStoredChunk(pSrv, pStore, fd, refsTableGetHash(&pStore->refs));
+  {
+    u8 *pData = 0;
+    int nData = 0;
+    int rc = chunkStoreGetRefsBlob(pStore, refsTableGetHash(&pStore->refs),
+                                   &pData, &nData);
+    if( rc==SQLITE_OK && (i64)nData>MAX_RESPONSE_BYTES ) rc = SQLITE_TOOBIG;
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(pData);
+      sendSqliteError(fd, rc);
+    }else if( nData>0 && remoteSrvRespReserve(pSrv, nData)!=SQLITE_OK ){
+      sqlite3_free(pData);
+      sendResponseBudgetExceeded(fd);
+    }else{
+      sendOkOwned(fd, pData, nData, nData);
+    }
+  }
 }
 
 /* One ref update put to the pre-receive hook. zMessage carries the first
@@ -1223,8 +1238,9 @@ static int remoteSrvApplyRefsLocked(ChunkStore *pStore, const char *zBranch,
   rc = doltliteValidateScopedRefsUpdate(pStore, pBody, nBody, zBranch,
                                         bForce, pbMissing);
   if( rc==SQLITE_OK ){
-    prollyHashCompute(pBody, nBody, &refsHash);
-    if( prollyHashCompare(refsTableGetHash(&pStore->refs), &refsHash)==0 ){
+    rc = chunkStoreRefsAddress(pBody, nBody, &refsHash);
+    if( rc==SQLITE_OK
+     && prollyHashCompare(refsTableGetHash(&pStore->refs), &refsHash)==0 ){
       return SQLITE_OK;
     }
   }

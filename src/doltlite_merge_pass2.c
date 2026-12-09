@@ -663,8 +663,8 @@ static int mergeVec1IsEligibleInCatalog(
       const u8 *pVal = 0;
       int nVal = 0;
       u32 st = 0;
-      prollyCursorValue(&cur, &pVal, &nVal);
-      if( mergeVec1Field1SerialType(pVal, nVal, &st)
+      rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+      if( rc==SQLITE_OK && mergeVec1Field1SerialType(pVal, nVal, &st)
        && st>=14 && (st & 1)==0 ){
         bEligible = 1;
       }
@@ -682,7 +682,8 @@ static int mergeVec1IsEligibleInCatalog(
       const u8 *pVal = 0;
       int nVal = 0;
       u32 st = 0;
-      prollyCursorValue(&cur, &pVal, &nVal);
+      rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+      if( rc!=SQLITE_OK ) break;
       if( !mergeVec1Field1SerialType(pVal, nVal, &st)
        || st<12 || (st & 1)!=0 ){
         bEligible = 0;

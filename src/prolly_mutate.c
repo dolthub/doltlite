@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_mutate.h"
+#include "prolly_overflow.h"
 #include "prolly_cursor.h"
 #include "prolly_check.h"
 #include "prolly_xxhash.h"
@@ -50,7 +51,7 @@ static int parentChildSubtreeCount(
 
 static int addEditToChunker(ProllyChunker *pCh, const ProllyMutMapEntry *pEd){
   if( pEd->op!=PROLLY_EDIT_INSERT ) return SQLITE_OK;
-  return prollyChunkerAddZeroTail(pCh, pEd->pKey, pEd->nKey,
+  return prollyChunkerAddStored(pCh, pEd->pKey, pEd->nKey,
                                   pEd->pVal, pEd->nVal, pEd->nZeroTail);
 }
 
@@ -131,7 +132,7 @@ static int mergeLeaf(
         const u8 *pVal;
         int nVal, nAvail;
         prollyNodeValueSpanInline(pLeaf, j, &pVal, &nVal, &nAvail);
-        rc = prollyChunkerAdd(pCh, pCurKey, nCurKey, pVal, nVal);
+        rc = prollyChunkerAddStored(pCh, pCurKey, nCurKey, pVal, nVal, 0);
         if( rc!=SQLITE_OK ) return rc;
         j++;
         continue;
@@ -1114,12 +1115,25 @@ static SQLITE_NOINLINE int trySingleOrPairNoRechunk(ProllyMutator *pMut){
   return runSyncWaves(&s, 1);
 }
 
+/* These edits come straight from the map and hold values, so one that
+** needs a reference is left for prollyMutateFlush. */
+static int editsNeedReference(ProllyMutMap *pMap){
+  int i;
+  for(i=0; i<pMap->nEntries; i++){
+    ProllyMutMapEntry *e = &pMap->aEntries[i];
+    if( e->op==PROLLY_EDIT_INSERT
+     && prollyOverflowNeeded(e->pVal, e->nVal, e->nZeroTail) ) return 1;
+  }
+  return 0;
+}
+
 int prollyMutateFlushMany(ProllyMutator *aMut, int nMut, u8 *aDone){
   SyncMutState aS[SYNC_MAX_MUT];
   int nReady = 0, i, rc = SQLITE_OK;
   if( nMut>SYNC_MAX_MUT ) nMut = SYNC_MAX_MUT;
   for(i=0; i<nMut; i++) aDone[i] = 0;
   for(i=0; i<nMut; i++){
+    if( editsNeedReference(aMut[i].pEdits) ) continue;
     rc = prepareSyncSingleOrPair(&aMut[i], &aS[nReady], 0);
     if( rc==SQLITE_OK ){
       aS[nReady++].iOrig = i;
@@ -1721,7 +1735,7 @@ static int tryReplaceBatchNoRechunk(ProllyMutator *pMut){
   return rc;
 }
 
-int prollyMutateFlush(ProllyMutator *pMut){
+int prollyMutateFlushEdits(ProllyMutator *pMut){
   int rc;
   assert( pMut!=0 && pMut->pEdits!=0 && pMut->pStore!=0 );
   if( prollyMutMapIsEmpty(pMut->pEdits) ){
@@ -1762,33 +1776,11 @@ int prollyMutateFlush(ProllyMutator *pMut){
         fprintf(stderr, "doltlite: prolly tree invariant violated: %s\n", zErr ? zErr : "");
         sqlite3_free(zErr); abort();
       }
-      if( crc!=SQLITE_OK ) rc = crc;
+      if( crc!=SQLITE_OK ) rc = crc==SQLITE_IOERR_CORRUPTFS ? SQLITE_CORRUPT : crc;
       sqlite3_free(zErr);
     }
   }
 #endif
-  return rc;
-}
-
-int prollyMutateInsert(
-  ChunkStore *pStore, ProllyCache *pCache, const ProllyHash *pRoot, u8 flags,
-  const u8 *pKey, int nKey, i64 intKey, const u8 *pVal, int nVal,
-  ProllyHash *pNewRoot
-){
-  ProllyMutMap mm;
-  ProllyMutator mut;
-  int rc = prollyMutMapInit(&mm, (flags & PROLLY_NODE_INTKEY) ? 1 : 0);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = prollyMutMapInsert(&mm, pKey, nKey, intKey, pVal, nVal);
-  if( rc==SQLITE_OK ){
-    memset(&mut, 0, sizeof(mut));
-    mut.pStore = pStore; mut.pCache = pCache;
-    memcpy(&mut.oldRoot, pRoot, sizeof(ProllyHash));
-    mut.pEdits = &mm; mut.flags = flags;
-    rc = prollyMutateFlush(&mut);
-    if( rc==SQLITE_OK ) memcpy(pNewRoot, &mut.newRoot, sizeof(ProllyHash));
-  }
-  prollyMutMapFree(&mm);
   return rc;
 }
 

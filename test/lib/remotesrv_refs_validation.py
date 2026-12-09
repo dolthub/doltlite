@@ -35,7 +35,7 @@ def main():
             conn.close()
 
     def positions(blob):
-        assert blob[0] == 7
+        assert blob[0] == 8
         offset = 1
 
         def number():
@@ -78,6 +78,10 @@ def main():
         for _ in range(number()):
             string()
             offset += 8
+        for _ in range(number()):
+            string()
+            string()
+            string()
         assert offset == len(blob)
         return branches, branches_end, tags, tags_end, sequences
 
@@ -102,9 +106,9 @@ def main():
         if endpoint == 'refs-if':
             with open(server_db, 'rb') as database:
                 data = database.read()
-            assert struct.unpack_from('<I', data, 4)[0] == 12
+            assert struct.unpack_from('<I', data, 4)[0] == 13
             root = data.rfind(b'\x02' + data[:8])
-            manifest = data[root + 1:root + 169] if root >= 0 else data[:168]
+            manifest = data[root + 1:root + 193] if root >= 0 else data[:192]
             prefix += manifest[104:124]
         return request('PUT', endpoint, prefix + candidate)
 
@@ -135,7 +139,8 @@ def main():
         payload = struct.pack('<I', 3)
         for table in (b't', b'u', b'ghost'):
             payload += encoded(table) + struct.pack('<q', 2**63 - 1)
-        candidate = candidate[:sequences] + payload
+        # The upstreams section follows the sequences and is empty on a remote.
+        candidate = candidate[:sequences] + payload + struct.pack('<I', 0)
         status, response = push(blob, candidate, name, endpoint, force)
         check('push ignores unproven sequence advances', status == 200)
         if status != 200:

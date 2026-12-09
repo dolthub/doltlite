@@ -29,7 +29,7 @@ stamp() {
   python3 -c '
 import struct, sys
 d = open(sys.argv[1], "rb").read()
-r = d[-169:]
+r = d[-193:]
 magic = struct.unpack_from("<I", r, 1 + 8)[0]
 off = struct.unpack_from("<q", r, 1 + 12)[0]
 runs = struct.unpack_from("<I", d, off + 25 + 4)[0] if magic == 0x33504b43 else 0

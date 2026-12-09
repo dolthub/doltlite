@@ -23,6 +23,8 @@ struct ProllyMutator {
 };
 
 int prollyMutateFlush(ProllyMutator *pMut);
+/* The flush itself, once every value that needs one is a reference. */
+int prollyMutateFlushEdits(ProllyMutator *pMut);
 
 /* Level-synchronous batched flush across multiple 1- or 2-edit mutators so
 ** BLAKE3 SIMD lanes fill across tables at each tree level. Sets aDone[i]=1

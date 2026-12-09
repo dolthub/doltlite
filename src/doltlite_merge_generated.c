@@ -528,7 +528,7 @@ int mergeFinishRecord(
   int rc = mergeGeneratedRecord(db, pGenerated, ppStmt, intKey,
                                 ppRecord, pnRecord);
   if( rc==SQLITE_OK ){
-    rc = doltliteCanonicalRowValue(pTab, bIntKey, ppRecord, pnRecord);
+    rc = doltliteCanonicalRowValue(db, pTab, bIntKey, ppRecord, pnRecord);
   }
   return rc;
 }
@@ -554,12 +554,12 @@ int mergeCanonicalRows(sqlite3 *db, Table *pTab, u8 flags, ProllyHash *pRoot){
     i64 intKey = 0;
     u8 *pRec = 0;
 
-    prollyCursorValue(&cur, &pVal, &nVal);
-    if( nVal>0 ){
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK && nVal>0 ){
       nRec = nVal;
       rc = doltliteDupBytes(pVal, nVal, &pRec);
       if( rc==SQLITE_OK ){
-        rc = doltliteCanonicalRowValue(pTab, bIntKey, &pRec, &nRec);
+        rc = doltliteCanonicalRowValue(db, pTab, bIntKey, &pRec, &nRec);
       }
       if( rc==SQLITE_OK && nRec!=nVal ){
         if( bIntKey ){

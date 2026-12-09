@@ -515,7 +515,7 @@ int doltliteBtreeBranchSnapshot(
     rc = serializeCatalogForCommit(q, &data, &nData);
     q->pBt->inCatalogSerialize = 0;
   }
-  if( rc==SQLITE_OK ) rc = chunkStorePut(q->pBt->pStore, data, nData, pWorking);
+  if( rc==SQLITE_OK ) rc = chunkStorePutCatalog(q->pBt->pStore, data, nData, pWorking);
   sqlite3_free(data);
   *pHead = q->headCommit;
   *pStaged = q->vc.stagedCatalog;
@@ -722,7 +722,7 @@ int doltliteBtreePrepareJoinedCatalog(
   s = sqlite3_malloc64(sizeof(*s));
   if( !s ) return SQLITE_NOMEM;
   memset(s, 0, sizeof(*s));
-  rc = chunkStoreGet(p->pBt->pStore, pCatalog, &data, &nData);
+  rc = chunkStoreGetCatalog(p->pBt->pStore, pCatalog, &data, &nData);
   if( rc==SQLITE_OK ){
     rc = commitPhaseTwoPrepSchemaReload(
         p, p->pBt, data, nData, &s->reload);
@@ -968,7 +968,6 @@ int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
     pTE = aCand[i];
     pMap = (ProllyMutMap*)pTE->pPending;
     doltliteBtreeCarryNocaseNulMemo(pTE, pMap, &aMut[i].newRoot);
-    doltliteBtreeCarryNumericDescMemo(pTE, pMap, &aMut[i].newRoot);
     pTE->root = aMut[i].newRoot;
     if( pMap->aEntries==pMap->aInlineEntries
      && !pMap->aHash && !pMap->aOrder && !pMap->aPos && !pMap->pArena

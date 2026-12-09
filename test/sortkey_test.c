@@ -760,7 +760,7 @@ static int refEncodeFieldAsc(
     memcpy(pOut + 1, buf, 8);
     if( !exact ){
       u64 u = ((u64)v) ^ ((u64)1 << 63);
-      pOut[9] = 0x80;
+      pOut[9] = SORTKEY_NUM_EXT;
       for(i = 0; i < 8; i++) pOut[10 + i] = (u8)(u >> (56 - i * 8));
       return 18;
     }

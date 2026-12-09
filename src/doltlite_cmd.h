@@ -43,6 +43,7 @@ int doltliteCreateShieldedFunc(
 
 #define DOLTLITE_CMD_OPTION_FLAG 0
 #define DOLTLITE_CMD_OPTION_VALUE 1
+#define DOLTLITE_CMD_OPTION_OPTIONAL_VALUE 2
 #define DOLTLITE_CMD_PARSE_SHORT_GROUPS 0x01
 #define DOLTLITE_CMD_PARSE_IGNORE_NULLS 0x02
 
@@ -135,5 +136,8 @@ void doltliteVcResultSealError(sqlite3_context *ctx, sqlite3 *db, int rc);
 void doltliteVcResultErrorCode(sqlite3_context *ctx, sqlite3 *db,
                                const char *zMsg, int rc);
 int doltliteVcSealBranchStyleTxn(sqlite3 *db);
+int doltlitePushResolveUpstream(sqlite3_context *ctx, sqlite3 *db,
+                                const DoltliteCmdArgs *pArgs,
+                                char **pzUpRemote, char **pzUpSpec);
 
 #endif /* DOLTLITE_CMD_H */

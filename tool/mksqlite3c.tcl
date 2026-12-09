@@ -284,12 +284,12 @@ set available_hdr(sqlite3session.h) 0
 if {$doltlite} {
   foreach hdr {
     blake3.h blake3_impl.h btree_orig_api.h btree_orig_prefix.h pager_shim.h record_codec.h sortkey.h
-    chunk_file.h chunk_index.h chunk_refs.h chunk_staging.h chunk_store.h chunk_store_int.h chunk_wal.h
-    prolly_cache.h prolly_check.h prolly_chunk_walk.h prolly_chunker.h prolly_cursor.h
+    chunk_file.h chunk_index.h chunk_recmap.h chunk_refs.h chunk_staging.h chunk_store.h chunk_store_int.h chunk_wal.h
+    prolly_cache.h prolly_check.h prolly_chunk_walk.h prolly_chunker.h prolly_overflow.h prolly_cursor.h prolly_addrmap.h
     prolly_diff.h prolly_encoding.h prolly_hash.h prolly_hashset.h prolly_mutate.h
     prolly_mutmap.h prolly_node.h prolly_record.h prolly_stats.h prolly_three_way_diff.h
     prolly_three_way_merge.h prolly_xxhash.h prolly_btree_bridge.h prolly_btree_int.h
-    doltlite_add_int.h doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_cmd.h doltlite_commit.h
+    doltlite_add_int.h doltlite_ancestor.h doltlite_closure.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_cmd.h doltlite_commit.h
     doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_diff_vtab.h doltlite_export_int.h doltlite_framed.h doltlite_gc_int.h doltlite_ignore.h doltlite_internal.h doltlite_register.h doltlite_test_hooks.h
     doltlite_branch_int.h doltlite_merge_api.h doltlite_merge_int.h doltlite_merge_ddl_int.h doltlite_merge_constraints_int.h
     doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h
@@ -1021,8 +1021,8 @@ proc emit_doltlite_engine_block {} {
   set doltlite_emitted {
     prolly_hash.c prolly_xxhash.c blake3.c blake3_portable.c blake3_dispatch.c
     prolly_hashset.c prolly_node.c prolly_cache.c
-    chunk_store.c chunk_store_io.c chunk_store_copy.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
-    prolly_cursor.c prolly_mutmap.c prolly_chunker.c prolly_mutate.c prolly_check.c
+    chunk_store.c chunk_store_io.c chunk_store_copy.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_refs_track.c chunk_recmap.c chunk_refs_map.c chunk_catalog_map.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
+    prolly_cursor.c prolly_mutmap.c prolly_overflow.c prolly_chunker.c prolly_mutate.c prolly_mutate_flush.c prolly_addrmap.c prolly_check.c
     prolly_diff.c prolly_three_way_diff.c prolly_three_way_merge.c
     prolly_btree.c prolly_btree_open.c prolly_btree_check.c
     prolly_btree_catalog.c prolly_btree_catalog_serialize.c
@@ -1035,13 +1035,13 @@ proc emit_doltlite_engine_block {} {
     prolly_btree_txn.c prolly_btree_savepoint.c prolly_btree_txn_coord.c
     pager_shim.c doltlite_backup.c sortkey.c doltlite_chunk_source.c
     doltlite_creds.c doltlite_tls.c
-    doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
+    doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c doltlite_sign.c
     doltlite_reset.c doltlite_merge_cmd.c doltlite_merge_working.c doltlite_cherry_pick.c
     doltlite_revert.c doltlite_rebase_plan.c doltlite_rebase_replay.c doltlite_rebase.c doltlite_config.c
     doltlite_commit.c doltlite_ref.c doltlite_log.c
     doltlite_commit_ancestors.c doltlite_status.c doltlite_merge_status.c doltlite_diff.c doltlite_diff_table.c
     doltlite_workspace.c
-    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_schema.c doltlite_merge_ddl_parse.c doltlite_merge_ddl_compose.c
+    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_closure.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_defaults.c doltlite_merge_schema.c doltlite_merge_ddl_parse.c doltlite_merge_ddl_compose.c
     doltlite_framed.c doltlite_vtab_util.c doltlite_conflicts.c doltlite_conflicts_table.c doltlite_conflicts_resolve.c doltlite_gc.c doltlite_vacuum_into.c doltlite_chunk_walk.c
     doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch_schema.c doltlite_patch.c doltlite_dump.c
     doltlite_schemas.c doltlite_diff_stat.c doltlite_record.c doltlite_ignore.c

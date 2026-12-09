@@ -25,6 +25,7 @@
 #include "prolly_cursor.h"
 #include "prolly_diff.h"
 #include "prolly_chunker.h"
+#include "prolly_overflow.h"
 #include "prolly_mutate.h"
 #include "prolly_node.h"
 #include "prolly_mutmap.h"
@@ -747,7 +748,7 @@ static void run_serialize_deserialize(void){
           "SELECT dolt_branch('feature');"
           "INSERT INTO t VALUES(3,'working');")==SQLITE_OK);
   pData = sqlite3_serialize(db, "main", &nData, 0);
-  check("serialize_native_image", pData!=0 && nData>168
+  check("serialize_native_image", pData!=0 && nData>CHUNK_MANIFEST_SIZE
         && memcmp(pData, "CTLD", 4)==0);
   f = fopen(imagePath, "wb");
   check("serialize_image_file_open", f!=0);
@@ -909,7 +910,7 @@ static void run_serialize_deserialize(void){
   check("serialize_empty_dest_open", open_db(":memory:", &emptyDest)==SQLITE_OK);
   if( emptySrc && emptyDest ){
     pEmpty = sqlite3_serialize(emptySrc, 0, &nEmpty, 0);
-    check("serialize_empty_image", pEmpty!=0 && nEmpty>168);
+    check("serialize_empty_image", pEmpty!=0 && nEmpty>CHUNK_MANIFEST_SIZE);
     if( pEmpty ){
       rc = sqlite3_deserialize(emptyDest, 0, pEmpty, nEmpty, nEmpty,
           SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);
@@ -3641,10 +3642,27 @@ static void run_refs_blob_corruption(void){
         && cs2.refs.nSequences==1);
   check("complete_refs_blob_preserves_sequence",
         refsTableGetSequence(&cs2.refs, "items")==99);
-  rc = doltliteEnumerateChunkChildren(
-      pBlob, nBlob, countChunkChild, &nChildren);
-  check("refs_walker_uses_complete_decoder",
-        rc==SQLITE_OK && nChildren==4);
+  {
+    ProllyHash root;
+    u8 *pNode = 0, *pBack = 0;
+    int nNode = 0, nBack = 0;
+    rc = chunkStorePutRefsBlob(&cs, pBlob, nBlob, &root);
+    check("refs_record_stores_as_a_map", rc==SQLITE_OK);
+    rc = chunkStoreGet(&cs, &root, &pNode, &nNode);
+    if( rc==SQLITE_OK ){
+      rc = doltliteEnumerateChunkChildren(pNode, nNode, countChunkChild,
+                                          &nChildren);
+    }
+    /* Every commit and working set a ref names, and nothing else. */
+    check("refs_walker_follows_the_map", rc==SQLITE_OK
+          && nChildren==2 + !prollyHashIsEmpty(&cs.refs.aBranches[0].commitHash)
+                          + !prollyHashIsEmpty(&cs.refs.aBranches[0].workingSetHash));
+    rc = chunkStoreGetRefsBlob(&cs, &root, &pBack, &nBack);
+    check("refs_map_reads_back_the_record",
+          rc==SQLITE_OK && nBack==nBlob && memcmp(pBack, pBlob, nBlob)==0);
+    sqlite3_free(pNode);
+    sqlite3_free(pBack);
+  }
 
   check("set_missing_default_branch",
         chunkStoreSetDefaultBranch(&cs, "missing")==SQLITE_OK);
@@ -3786,16 +3804,14 @@ static void run_conflicts_blob_corruption(void){
   removeDbFiles(dbpath);
 }
 
+/* One stored row: what each entry of a conflict or violation map holds. */
 static int build_named_conflict_blob(u8 *buf, int nBuf){
   static const u8 payload[] = "conflict-blob-payload";
   DlByteWriter w;
   int i;
 
   dlWriterInit(&w, buf, nBuf);
-  dlWriteFramedHeader(&w, 'D', 'L', 'C', 1, 1);
-  dlWriteU16Name(&w, "t", 1);
-  dlWriteU32(&w, 2);
-  for(i=0; i<2; i++){
+  for(i=0; i<1; i++){
     dlWriteU32Blob(&w, payload, (int)sizeof(payload));
     dlWriteI64(&w, i+1);
     dlWriteU32Blob(&w, payload, (int)sizeof(payload));
@@ -3812,10 +3828,7 @@ static int build_named_violation_blob(u8 *buf, int nBuf){
   int i;
 
   dlWriterInit(&w, buf, nBuf);
-  dlWriteFramedHeader(&w, 'D', 'C', 'V', 1, 1);
-  dlWriteU16Name(&w, "t", 1);
-  dlWriteU32(&w, 2);
-  for(i=0; i<2; i++){
+  for(i=0; i<1; i++){
     dlWriteU8(&w, 2);
     dlWriteU32Blob(&w, payload, (int)sizeof(payload));
     dlWriteI64(&w, i+1);
@@ -5655,8 +5668,18 @@ static void run_chunk_walk_corruption(void){
       0, 0, 0, 0,
       0, 0, 0, 0
     };
-    static const u8 currentRefsV7[] = {
+    static const u8 legacyRefsV7[] = {
       7,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0
+    };
+    static const u8 currentRefsV8[] = {
+      CS_REFS_FORMAT,
+      0, 0, 0, 0,
       0, 0, 0, 0,
       0, 0, 0, 0,
       0, 0, 0, 0,
@@ -5670,41 +5693,51 @@ static void run_chunk_walk_corruption(void){
     rc = doltliteEnumerateChunkChildren(legacyRefsV6,
                                         (int)sizeof(legacyRefsV6), 0, 0);
     check("legacy_refs_v6_is_corrupt_to_chunk_walk", rc==SQLITE_CORRUPT);
-    rc = doltliteEnumerateChunkChildren(currentRefsV7,
-                                        (int)sizeof(currentRefsV7), 0, 0);
-    check("current_refs_v7_is_accepted_by_chunk_walk", rc==SQLITE_OK);
+    rc = doltliteEnumerateChunkChildren(legacyRefsV7,
+                                        (int)sizeof(legacyRefsV7), 0, 0);
+    check("legacy_refs_v7_is_corrupt_to_chunk_walk", rc==SQLITE_CORRUPT);
+    rc = doltliteEnumerateChunkChildren(currentRefsV8,
+                                        (int)sizeof(currentRefsV8), 0, 0);
+    check("flat_refs_record_is_not_a_chunk", rc==SQLITE_CORRUPT);
   }
 }
 
-static void init_v3_catalog_blob(u8 *aCat, int nCat, u16 nName){
+/* A header, then one entry: iTable(4) flags(1) root(20) schemaHash(20)
+** ident(8), the type, name and table-name lengths (2 each), and a name. */
+#define CAT_ONE_ENTRY_LENS (CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE - 6)
+#define CAT_ONE_ENTRY_NAME (CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE)
+static void init_catalog_blob(u8 *aCat, int nCat, u16 nName){
   memset(aCat, 0, nCat);
-  aCat[0] = CATALOG_FORMAT_V3;
+  aCat[0] = CATALOG_FORMAT_V6;
   aCat[1] = 1;
-  aCat[5] = 2;
-  aCat[9] = BTREE_INTKEY;
-  if( nCat>51 ){
-    aCat[50] = (u8)nName;
-    aCat[51] = (u8)(nName >> 8);
+  aCat[CAT_HEADER_SIZE_V5] = 2;
+  aCat[CAT_HEADER_SIZE_V5 + 4] = BTREE_INTKEY;
+  if( nCat>CAT_ONE_ENTRY_LENS+3 ){
+    aCat[CAT_ONE_ENTRY_LENS+2] = (u8)nName;
+    aCat[CAT_ONE_ENTRY_LENS+3] = (u8)(nName >> 8);
   }
-  if( nName>0 && nCat>52 ){
-    aCat[52] = 't';
+  if( nName>0 && nCat>CAT_ONE_ENTRY_NAME ){
+    aCat[CAT_ONE_ENTRY_NAME] = 't';
   }
 }
 
-/* V3 entry: iTable(4) flags(1) root(20) schemaHash(20) nameLen(2) name(1). */
-#define V3_TWO_ENTRY_CAT_SIZE 101
-static void init_v3_two_entry_catalog(u8 *aCat, u8 iSecond){
-  memset(aCat, 0, V3_TWO_ENTRY_CAT_SIZE);
-  aCat[0] = CATALOG_FORMAT_V3;
+/* Two entries of type "table", each with a one-letter name. */
+#define CAT_TABLE_ENTRY_SIZE (CAT_ENTRY_FIXED_SIZE + 5 + 1)
+#define TWO_ENTRY_CAT_SIZE (CAT_HEADER_SIZE_V5 + 2*CAT_TABLE_ENTRY_SIZE)
+static void init_two_entry_catalog(u8 *aCat, u8 iSecond){
+  int i;
+  memset(aCat, 0, TWO_ENTRY_CAT_SIZE);
+  aCat[0] = CATALOG_FORMAT_V6;
   aCat[1] = 2;
-  aCat[5] = 2;
-  aCat[9] = BTREE_INTKEY;
-  aCat[50] = 1;
-  aCat[52] = 't';
-  aCat[53] = iSecond;
-  aCat[57] = BTREE_INTKEY;
-  aCat[98] = 1;
-  aCat[100] = 'u';
+  for(i=0; i<2; i++){
+    u8 *p = aCat + CAT_HEADER_SIZE_V5 + i*CAT_TABLE_ENTRY_SIZE;
+    p[0] = i==0 ? 2 : iSecond;
+    p[4] = BTREE_INTKEY;
+    p[CAT_ENTRY_FIXED_SIZE-6] = 5;
+    p[CAT_ENTRY_FIXED_SIZE-4] = 1;
+    memcpy(p + CAT_ENTRY_FIXED_SIZE, "table", 5);
+    p[CAT_ENTRY_FIXED_SIZE+5] = i==0 ? 't' : 'u';
+  }
 }
 
 static void run_catalog_deserialize_corruption(void){
@@ -5714,11 +5747,11 @@ static void run_catalog_deserialize_corruption(void){
   struct TableEntry *aTables = 0;
   int nTables = 0;
   int rc;
-  u8 truncatedNameCat[52];
-  u8 trailingCat[54];
-  u8 missingNameLenCat[50];
-  u8 dupTableCat[V3_TWO_ENTRY_CAT_SIZE];
-  u8 distinctTableCat[V3_TWO_ENTRY_CAT_SIZE];
+  u8 truncatedNameCat[CAT_ONE_ENTRY_NAME];
+  u8 trailingCat[CAT_ONE_ENTRY_NAME+2];
+  u8 missingNameLenCat[CAT_ONE_ENTRY_LENS];
+  u8 dupTableCat[TWO_ENTRY_CAT_SIZE];
+  u8 distinctTableCat[TWO_ENTRY_CAT_SIZE];
 
   printf("=== Catalog Deserialize Corruption Test ===\n\n");
 
@@ -5726,7 +5759,7 @@ static void run_catalog_deserialize_corruption(void){
   cs = doltliteGetChunkStore(db);
   check("get_chunk_store_for_catalog_corruption", cs!=0);
 
-  init_v3_catalog_blob(truncatedNameCat, (int)sizeof(truncatedNameCat), 1);
+  init_catalog_blob(truncatedNameCat, (int)sizeof(truncatedNameCat), 1);
   check("put_truncated_name_catalog",
         chunkStorePut(cs, truncatedNameCat, (int)sizeof(truncatedNameCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5734,8 +5767,8 @@ static void run_catalog_deserialize_corruption(void){
   doltliteFreeCatalog(aTables, nTables);
   aTables = 0; nTables = 0;
 
-  init_v3_catalog_blob(trailingCat, (int)sizeof(trailingCat), 1);
-  trailingCat[53] = 0xAA;
+  init_catalog_blob(trailingCat, (int)sizeof(trailingCat), 1);
+  trailingCat[CAT_ONE_ENTRY_NAME+1] = 0xAA;
   check("put_trailing_catalog",
         chunkStorePut(cs, trailingCat, (int)sizeof(trailingCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5743,7 +5776,7 @@ static void run_catalog_deserialize_corruption(void){
   doltliteFreeCatalog(aTables, nTables);
   aTables = 0; nTables = 0;
 
-  init_v3_catalog_blob(missingNameLenCat, (int)sizeof(missingNameLenCat), 0);
+  init_catalog_blob(missingNameLenCat, (int)sizeof(missingNameLenCat), 0);
   check("put_missing_name_len_catalog",
         chunkStorePut(cs, missingNameLenCat, (int)sizeof(missingNameLenCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
@@ -5752,9 +5785,9 @@ static void run_catalog_deserialize_corruption(void){
   aTables = 0; nTables = 0;
 
   /* Duplicate table number (views/triggers are 0): catAdd must not overwrite a live pointer. */
-  init_v3_two_entry_catalog(dupTableCat, 2);
+  init_two_entry_catalog(dupTableCat, 2);
   check("put_duplicate_itable_catalog",
-        chunkStorePut(cs, dupTableCat, (int)sizeof(dupTableCat), &h)==SQLITE_OK);
+        chunkStorePutCatalog(cs, dupTableCat, (int)sizeof(dupTableCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
   check("duplicate_itable_catalog_loads", rc==SQLITE_OK);
   check("duplicate_itable_collapses_to_one_entry", nTables==1);
@@ -5775,9 +5808,9 @@ static void run_catalog_deserialize_corruption(void){
           sqlite3_memory_used()==beforeBytes);
   }
 
-  init_v3_two_entry_catalog(distinctTableCat, 3);
+  init_two_entry_catalog(distinctTableCat, 3);
   check("put_distinct_itable_catalog",
-        chunkStorePut(cs, distinctTableCat, (int)sizeof(distinctTableCat), &h)==SQLITE_OK);
+        chunkStorePutCatalog(cs, distinctTableCat, (int)sizeof(distinctTableCat), &h)==SQLITE_OK);
   rc = doltliteLoadCatalog(db, &h, &aTables, &nTables, 0);
   check("distinct_itable_catalog_accepted", rc==SQLITE_OK);
   check("distinct_itable_catalog_has_both", nTables==2);
@@ -5786,10 +5819,10 @@ static void run_catalog_deserialize_corruption(void){
   sqlite3_close(db);
 }
 
-static void fill_v5_one_entry_catalog(u8 *buf, int nBuf, Pgno iTable){
+static void fill_one_entry_catalog(u8 *buf, int nBuf, Pgno iTable){
   u8 *q = buf;
   memset(buf, 0, nBuf);
-  *q++ = CATALOG_FORMAT_V5;
+  *q++ = CATALOG_FORMAT_V6;
   q[0] = 1; q += 4;
   q += 8;
   q[0] = (u8)iTable; q[1] = (u8)(iTable>>8);
@@ -5808,8 +5841,8 @@ static void run_schema_loader_missing_master(void){
   int found = 0;
   int rc;
   u8 emptyBlob[CAT_HEADER_SIZE_V5];
-  u8 noMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE_V4];
-  u8 emptyMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE_V4];
+  u8 noMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE];
+  u8 emptyMaster[CAT_HEADER_SIZE_V5 + CAT_ENTRY_FIXED_SIZE];
 
   printf("=== Schema Loader Missing Master Test ===\n\n");
   check("open_memory_db_for_schema_loader", open_db(":memory:", &db)==SQLITE_OK);
@@ -5838,27 +5871,27 @@ static void run_schema_loader_missing_master(void){
   clearSchemaEntry(&one);
 
   memset(emptyBlob, 0, sizeof(emptyBlob));
-  emptyBlob[0] = CATALOG_FORMAT_V5;
+  emptyBlob[0] = CATALOG_FORMAT_V6;
   check("put_zero_entry_catalog",
-        chunkStorePut(cs, emptyBlob, (int)sizeof(emptyBlob), &catHash)==SQLITE_OK);
+        chunkStorePutCatalog(cs, emptyBlob, (int)sizeof(emptyBlob), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
   check("zero_entry_catalog_is_empty_schema",
         rc==SQLITE_OK && aSchema==0 && nSchema==0);
   rc = loadSchemaEntryFromCatalog(db, cs, pCache, &catHash, "t", &one, &found);
   check("zero_entry_catalog_lookup_is_ok", rc==SQLITE_OK && found==0);
 
-  fill_v5_one_entry_catalog(noMaster, (int)sizeof(noMaster), 2);
+  fill_one_entry_catalog(noMaster, (int)sizeof(noMaster), 2);
   check("put_catalog_without_master",
-        chunkStorePut(cs, noMaster, (int)sizeof(noMaster), &catHash)==SQLITE_OK);
+        chunkStorePutCatalog(cs, noMaster, (int)sizeof(noMaster), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
   check("missing_master_entry_is_corrupt", rc==SQLITE_CORRUPT);
   check("missing_master_leaves_no_entries", aSchema==0 && nSchema==0);
   rc = loadSchemaEntryFromCatalog(db, cs, pCache, &catHash, "t", &one, &found);
   check("missing_master_entry_lookup_is_corrupt", rc==SQLITE_CORRUPT);
 
-  fill_v5_one_entry_catalog(emptyMaster, (int)sizeof(emptyMaster), 1);
+  fill_one_entry_catalog(emptyMaster, (int)sizeof(emptyMaster), 1);
   check("put_catalog_with_empty_master_root",
-        chunkStorePut(cs, emptyMaster, (int)sizeof(emptyMaster), &catHash)==SQLITE_OK);
+        chunkStorePutCatalog(cs, emptyMaster, (int)sizeof(emptyMaster), &catHash)==SQLITE_OK);
   rc = loadSchemaFromCatalog(db, cs, pCache, &catHash, &aSchema, &nSchema);
   check("empty_master_root_is_empty_schema",
         rc==SQLITE_OK && aSchema==0 && nSchema==0);
@@ -8954,7 +8987,7 @@ static void run_prolly_node_corruption(void){
       PROLLY_NODE_BLOBKEY | PROLLY_NODE_PREFIX_ELIDE
     };
     static const u8 badExtraBits[] = {
-      PROLLY_NODE_PREFIX_ELIDE, 0x40, 0x20, 0x10, 0x08
+      PROLLY_NODE_PREFIX_ELIDE, 0x40, 0x20, 0x10
     };
     u8 buf[sizeof(validIntLeaf)];
     int i;
@@ -10240,7 +10273,7 @@ static void run_open_rejects_corrupt_working_set(void){
 
   printf("=== Open Rejects Corrupt Working Set Test ===\n\n");
   memset(badBlob, 0, sizeof(badBlob));
-  badBlob[0] = WS_FORMAT_VERSION_V5;
+  badBlob[0] = WS_FORMAT_VERSION;
   make_dbpath(dbpath, sizeof(dbpath), "test_open_rejects_corrupt_working_set");
   removeDbFiles(dbpath);
 
@@ -10298,10 +10331,7 @@ static void run_working_set_blob_size_validation(void){
     int version;
     int size;
   } aCase[] = {
-    { WS_FORMAT_VERSION_V2, WS_TOTAL_SIZE_V2 },
-    { WS_FORMAT_VERSION_V3, WS_TOTAL_SIZE_V3 },
-    { WS_FORMAT_VERSION_V4, WS_TOTAL_SIZE_V4 },
-    { WS_FORMAT_VERSION_V5, WS_TOTAL_SIZE }
+    { WS_FORMAT_VERSION, WS_TOTAL_SIZE }
   };
   u8 data[WS_TOTAL_SIZE+1];
   int i;
@@ -10323,6 +10353,10 @@ static void run_working_set_blob_size_validation(void){
     check(zName,
           loadWorkingSetBytes(data, aCase[i].size+1)==SQLITE_CORRUPT);
   }
+  memset(data, 0, sizeof(data));
+  data[0] = WS_FORMAT_VERSION-1;
+  check("working_set_older_version_rejected",
+        loadWorkingSetBytes(data, WS_TOTAL_SIZE)==SQLITE_CORRUPT);
 }
 
 /* A statement that deletes many violation rows rewrites the violations
@@ -10651,7 +10685,7 @@ static void run_diff_stat_surfaces_corrupt_root(void){
     check("serialize_corrupt_catalog_for_diff_stat_corrupt_root",
           doltliteSerializeCatalogEntries(db, aTables, nTables, &pCatData, &nCatData)==SQLITE_OK);
     check("store_corrupt_catalog_for_diff_stat_corrupt_root",
-          chunkStorePut(cs, pCatData, nCatData, &badCatHash)==SQLITE_OK);
+          chunkStorePutCatalog(cs, pCatData, nCatData, &badCatHash)==SQLITE_OK);
 
     badCommit.parentHash = fromCommit.parentHash;
     badCommit.catalogHash = badCatHash;
@@ -17514,6 +17548,25 @@ static int testMutateDelete(
   return rc;
 }
 
+
+/* The chunker takes what a leaf holds, so a value that needs a reference
+** is given one first, as the write path does. */
+static int chunkerAddValue(
+  ProllyChunker *ch, const u8 *pKey, int nKey, const u8 *pVal, int nVal
+){
+  u8 *pRef = 0;
+  int nRef = 0;
+  int rc;
+  if( !prollyOverflowNeeded(pVal, nVal, 0) ){
+    return prollyChunkerAddStored(ch, pKey, nKey, pVal, nVal, 0);
+  }
+  rc = prollyOverflowEncode(ch->pStore, pVal, nVal, 0, 1, &pRef, &nRef);
+  if( rc==SQLITE_OK ){
+    rc = prollyChunkerAddStored(ch, pKey, nKey, pRef, nRef, 0);
+  }
+  sqlite3_free(pRef);
+  return rc;
+}
 static void run_prolly_mutate_preserves_order_across_skipped_subtrees(void){
   ChunkStore cs;
   ProllyCache cache;
@@ -17548,7 +17601,7 @@ static void run_prolly_mutate_preserves_order_across_skipped_subtrees(void){
   for( i = 0; i < nItem; i++ ){
     make_prolly_blob_key(i, aKey, sizeof(aKey));
     check("add_key_to_chunker_for_prolly_mutate_skip",
-          prollyChunkerAdd(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
+          chunkerAddValue(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
   }
   check("finish_chunker_for_prolly_mutate_skip", prollyChunkerFinish(&chunker)==SQLITE_OK);
   prollyChunkerGetRoot(&chunker, &rootHash);
@@ -17631,7 +17684,7 @@ static void run_prolly_mutate_appends_blob_key_to_right_edge(void){
   for( i = 0; i < nItem; i++ ){
     make_prolly_blob_key(i, aKey, sizeof(aKey));
     check("add_key_to_chunker_for_prolly_blob_append",
-          prollyChunkerAdd(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
+          chunkerAddValue(&chunker, aKey, 32, aVal, sizeof(aVal))==SQLITE_OK);
   }
   check("finish_chunker_for_prolly_blob_append",
         prollyChunkerFinish(&chunker)==SQLITE_OK);
@@ -17700,7 +17753,7 @@ static void run_prolly_mutate_batches_existing_int_replacements(void){
     prollyEncodeIntKey(i, aKey);
     sqlite3_snprintf(sizeof(aVal), (char*)aVal, "row-%d", i);
     check("add_key_to_chunker_for_prolly_batch_replace",
-          prollyChunkerAdd(&chunker, aKey, sizeof(aKey),
+          chunkerAddValue(&chunker, aKey, sizeof(aKey),
                            aVal, (int)strlen((char*)aVal))==SQLITE_OK);
   }
   check("finish_chunker_for_prolly_batch_replace",
@@ -17851,7 +17904,7 @@ static void run_prolly_mutate_mixed_leaf_replacements(void){
           nKey = 32;
         }
         memset(aVal, aFill[i], aSize[i]);
-        rc = prollyChunkerAdd(&chunker, aKey, nKey, aVal, aSize[i]);
+        rc = chunkerAddValue(&chunker, aKey, nKey, aVal, aSize[i]);
       }
       check("mixed_leaf_canonical_rows", rc==SQLITE_OK);
       check("mixed_leaf_canonical_finish", prollyChunkerFinish(&chunker)==SQLITE_OK);
@@ -20265,7 +20318,7 @@ static void run_refs_deserialize_overflow_guard(void){
     u8 *p = buf;
     ChunkStore cs;
     int n, rc;
-    *p++ = 7;                                 /* version */
+    *p++ = CS_REFS_FORMAT;                    /* version */
     CS_WRITE_U32(p, 4); p += 4;               /* default branch name length */
     memcpy(p, "main", 4); p += 4;
     CS_WRITE_U32(p, 1); p += 4;               /* nBranches */
@@ -20277,6 +20330,7 @@ static void run_refs_deserialize_overflow_guard(void){
     CS_WRITE_U32(p, 0); p += 4;               /* nRemotes */
     CS_WRITE_U32(p, 0); p += 4;               /* nTracking */
     CS_WRITE_U32(p, 0); p += 4;               /* nSequences */
+    CS_WRITE_U32(p, 0); p += 4;               /* nUpstreams */
     n = (int)(p - buf);
 
     memset(&cs, 0, sizeof(cs));
@@ -20353,30 +20407,14 @@ static void run_directonly_dolt_functions(void){
     sqlite3_free(zSql);
   }
 
-  /* The ALTER materialize helper is internal-only: hidden from the
-  ** function list and unresolvable from user SQL, like stock's own
-  ** internal helpers. ALTER's codegen resolves the FuncDef directly. */
-  zResult = queryScalarText(db,
-    "SELECT count(*) FROM pragma_function_list "
-    "WHERE name='doltlite_internal_materialize_default_column'");
-  check("materialize_helper_not_listed", strcmp(zResult, "0")==0);
-  {
-    sqlite3_stmt *pStmt = 0;
-    rc = sqlite3_prepare_v2(db,
-      "SELECT doltlite_internal_materialize_default_column('main','t','c')",
-      -1, &pStmt, 0);
-    check("materialize_helper_unresolvable", rc==SQLITE_ERROR
-          && strstr(sqlite3_errmsg(db), "no such function")!=0);
-    sqlite3_finalize(pStmt);
-  }
   {
     const char *zB;
-    check("materialize_alter_setup", execSql(db,
+    check("alter_default_setup", execSql(db,
       "CREATE TABLE mat_t(a INTEGER PRIMARY KEY);"
       "INSERT INTO mat_t VALUES(1);"
       "ALTER TABLE mat_t ADD COLUMN b TEXT DEFAULT 'z';")==SQLITE_OK);
     zB = queryScalarText(db, "SELECT b FROM mat_t WHERE a=1");
-    check("materialize_alter_still_fills_default", strcmp(zB, "z")==0);
+    check("alter_default_reads_default", strcmp(zB, "z")==0);
   }
 
   zSql = sqlite3_mprintf(
@@ -20558,7 +20596,7 @@ static void storageFormatCheckNotadb(
   sqlite3_close(db);
 }
 
-static void run_storage_format_v12(void){
+static void run_storage_format_v13(void){
   sqlite3 *db = 0;
   ChunkStore *cs;
   ProllyHash wsHash;
@@ -20572,69 +20610,69 @@ static void run_storage_format_v12(void){
   char dbpath[256];
 
   printf("=== Storage Format Version 12 Test ===\n\n");
-  make_dbpath(dbpath, sizeof(dbpath), "test_storage_format_v12");
+  make_dbpath(dbpath, sizeof(dbpath), "test_storage_format_v13");
   removeDbFiles(dbpath);
   memset(&commit, 0, sizeof(commit));
 
-  check("storage_v12_open", open_db(dbpath, &db)==SQLITE_OK);
-  check("storage_v12_setup", execSql(db,
+  check("storage_v13_open", open_db(dbpath, &db)==SQLITE_OK);
+  check("storage_v13_setup", execSql(db,
     "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
     "CREATE INDEX idx_v ON t(v);"
     "INSERT INTO t VALUES(1,'a');"
-    "SELECT dolt_commit('-A', '-m', 'v12');")==SQLITE_OK);
+    "SELECT dolt_commit('-A', '-m', 'v13');")==SQLITE_OK);
   cs = doltliteGetChunkStore(db);
-  check("storage_v12_chunk_store", cs!=0);
+  check("storage_v13_chunk_store", cs!=0);
 
   rc = chunkStoreGetBranchWorkingSet(cs, "main", &wsHash);
   if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &wsHash, &pData, &nData);
-  check("storage_v12_working_set_is_v5",
-        rc==SQLITE_OK && nData>0 && pData[0]==WS_FORMAT_VERSION_V5);
+  check("storage_v13_working_set_is_v5",
+        rc==SQLITE_OK && nData>0 && pData[0]==WS_FORMAT_VERSION);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;
 
   doltliteGetSessionHead(db, &headHash);
   rc = doltliteLoadCommit(db, &headHash, &commit);
-  if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &commit.catalogHash, &pData, &nData);
-  check("storage_v12_catalog_is_v5",
-        rc==SQLITE_OK && nData>0 && pData[0]==CATALOG_FORMAT_V5);
+  if( rc==SQLITE_OK ) rc = chunkStoreGetCatalog(cs, &commit.catalogHash, &pData, &nData);
+  check("storage_v13_catalog_is_v6",
+        rc==SQLITE_OK && nData>0 && pData[0]==CATALOG_FORMAT_V6);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;
 
   rc = chunkStoreGet(cs, &headHash, &pData, &nData);
-  check("storage_v12_commit_is_v2",
-        rc==SQLITE_OK && nData>0 && pData[0]==DOLTLITE_COMMIT_V2);
+  check("storage_v13_commit_is_v3",
+        rc==SQLITE_OK && nData>3 && pData[0]==DOLTLITE_COMMIT_MAGIC0 && pData[3]==DOLTLITE_COMMIT_V3);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;
 
   rc = chunkStoreSerializeRefsToBlob(cs, &pData, &nData);
-  check("storage_v12_refs_are_v7",
-        rc==SQLITE_OK && nData>0 && pData[0]==7);
+  check("storage_v13_refs_are_v8",
+        rc==SQLITE_OK && nData>0 && pData[0]==CS_REFS_FORMAT);
   sqlite3_free(pData);
   doltliteCommitClear(&commit);
 
   sqlite3_close(db);
   db = 0;
-  check("storage_v12_header_read",
+  check("storage_v13_header_read",
         storageFormatReadHeader(dbpath, &magic, &version));
-  check("storage_v12_header_magic", magic==CHUNK_STORE_MAGIC);
-  check("storage_v12_header_version", version==CHUNK_STORE_VERSION);
+  check("storage_v13_header_magic", magic==CHUNK_STORE_MAGIC);
+  check("storage_v13_header_version", version==CHUNK_STORE_VERSION);
 
-  check("storage_v12_patch_v13", storageFormatWriteU32(dbpath, 4, 13));
-  storageFormatCheckNotadb(dbpath, "storage_v12_v13_open",
-                          "storage_v12_v13_returns_exact_notadb");
+  check("storage_v13_patch_v14", storageFormatWriteU32(dbpath, 4, 14));
+  storageFormatCheckNotadb(dbpath, "storage_v13_v14_open",
+                          "storage_v13_v14_returns_exact_notadb");
 
-  check("storage_v12_patch_v11", storageFormatWriteU32(dbpath, 4, 11));
-  storageFormatCheckNotadb(dbpath, "storage_v12_v11_open",
-                          "storage_v12_v11_returns_exact_notadb");
+  check("storage_v13_patch_v12", storageFormatWriteU32(dbpath, 4, 12));
+  storageFormatCheckNotadb(dbpath, "storage_v13_v12_open",
+                          "storage_v13_v12_returns_exact_notadb");
 
-  check("storage_v12_restore_version", storageFormatWriteU32(dbpath, 4, 12));
-  check("storage_v12_patch_magic",
+  check("storage_v13_restore_version", storageFormatWriteU32(dbpath, 4, 13));
+  check("storage_v13_patch_magic",
         storageFormatWriteU32(dbpath, 0, 0x01234567));
-  storageFormatCheckNotadb(dbpath, "storage_v12_bad_magic_open",
-                          "storage_v12_bad_magic_returns_exact_notadb");
+  storageFormatCheckNotadb(dbpath, "storage_v13_bad_magic_open",
+                          "storage_v13_bad_magic_returns_exact_notadb");
 
   removeDbFiles(dbpath);
 }
@@ -25315,7 +25353,7 @@ static int dump_null_type_replace_master_root(
   int i, replaced = 0, rc;
   DoltliteCommit commit;
 
-  rc = chunkStoreGet(cs, pBaseCat, &pCatData, &nCatData);
+  rc = chunkStoreGetCatalog(cs, pBaseCat, &pCatData, &nCatData);
   if( rc!=SQLITE_OK ) return rc;
   for(i=0; i+PROLLY_HASH_SIZE<=nCatData; i++){
     if( memcmp(pCatData + i, pOldMaster->data, PROLLY_HASH_SIZE)==0 ){
@@ -25328,7 +25366,7 @@ static int dump_null_type_replace_master_root(
     sqlite3_free(pCatData);
     return SQLITE_NOTFOUND;
   }
-  rc = chunkStorePut(cs, pCatData, nCatData, pOutCat);
+  rc = chunkStorePutCatalog(cs, pCatData, nCatData, pOutCat);
   sqlite3_free(pCatData);
   if( rc!=SQLITE_OK ) return rc;
 
@@ -27088,7 +27126,7 @@ static void run_synced_index_unhashed_append_and_mutmap_reserve(void){
 
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
-  { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
+  { "storage_format_v13", "Storage Format Version 13 Test", run_storage_format_v13 },
   { "directonly_dolt_functions", "Direct-Only Dolt Functions Test", run_directonly_dolt_functions },
   { "refs_deserialize_overflow_guard", "Refs Deserialize Overflow Guard Test", run_refs_deserialize_overflow_guard },
   { "alter_default_authorizer", "ALTER Default Authorizer Test", run_alter_default_authorizer },

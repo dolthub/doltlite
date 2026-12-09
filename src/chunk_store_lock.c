@@ -440,13 +440,6 @@ void csFileUnlock(CsFileLock pLock, char **pzName){
   if( pzName ){ sqlite3_free(*pzName); *pzName = 0; }
 }
 
-int chunkStoreOwnFileHandles(const ChunkStore *cs){
-  int n = 0;
-  if( cs->file.pFile ) n++;
-  if( cs->pGraphLockFile && cs->pGraphLockFile->pGuard ) n++;
-  return n;
-}
-
 int chunkStoreReplaceLockedFile(
   ChunkStore *cs,
   const char *zTmp,
@@ -707,7 +700,7 @@ static int csAdoptMatchingCloseMarker(
   }
   rc = sqlite3OsRead(cs->file.pFile, aRoot, (int)sizeof(aRoot), iMarker);
   if( rc!=SQLITE_OK ) return rc;
-  if( !csWalRootRecordValid(cs, aRoot, iMarker, 0, 1)
+  if( !csWalRootRecordValid(cs, aRoot, iMarker, 1)
    || CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)!=iMarker
    || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)!=iMarker ){
     return SQLITE_OK;
@@ -935,8 +928,12 @@ static int csMovedFileMatchesRefs(
                            cs->noReadLock);
   }
   if( rc==SQLITE_OK ){
-    rc = csStoreHasAnyBranchTipOrAncestor(pSrc, pCommittedRefsHash, &cand,
-                                          aBranches, nBranches, pIsOurs);
+    /* Two stores can hold the same commits: seed commits made in the same
+    ** second are byte-identical. Only the store id tells them apart. */
+    if( memcmp(cand.aStoreId, cs->aStoreId, CS_STORE_ID_SIZE)==0 ){
+      rc = csStoreHasAnyBranchTipOrAncestor(pSrc, pCommittedRefsHash, &cand,
+                                            aBranches, nBranches, pIsOurs);
+    }
     if( rc==SQLITE_OK && !*pIsOurs && lockBusy ){
       rc = SQLITE_BUSY;
     }else if( rc==SQLITE_OK && !*pIsOurs && !lockUnavailable ){

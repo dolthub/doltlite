@@ -13,8 +13,9 @@
 #include "prolly_stats.h"
 
 #define CHUNK_STORE_MAGIC 0x444C5443
-#define CHUNK_STORE_VERSION 12
-#define CHUNK_MANIFEST_SIZE 168
+#define CHUNK_STORE_VERSION 13
+#define CS_REFS_FORMAT 8
+#define CHUNK_MANIFEST_SIZE 192
 #define CHUNK_INDEX_ENTRY_SIZE 32
 
 #define CS_READ_U32(p) (             \
@@ -82,6 +83,10 @@
 #define CS_MANIFEST_SELF_HASH_OFF    124
 #define CS_MANIFEST_CHECKPOINT_HASH_OFF 144
 #define CS_MANIFEST_CHECKPOINT_COUNT_OFF 164
+/* Minted when the file is created and carried by every later manifest,
+** including the one gc writes. Tells this file from another at its path. */
+#define CS_MANIFEST_STORE_ID_OFF 168
+#define CS_STORE_ID_SIZE 16
 
 #define CS_MANIFEST_HASH_LEGACY 0
 #define CS_MANIFEST_HASH_OK     1
@@ -150,11 +155,7 @@
 #define CS_INDEX_PAGE_HEADER_SIZE 8
 #define CS_INDEX_CHILD_SIZE (PROLLY_HASH_SIZE + 8 + 4 + PROLLY_HASH_SIZE)
 
-#define WS_FORMAT_VERSION_V2 2
-#define WS_FORMAT_VERSION_V3 3
-#define WS_FORMAT_VERSION_V4 4
-#define WS_FORMAT_VERSION_V5 5
-#define WS_FORMAT_VERSION    WS_FORMAT_VERSION_V5
+#define WS_FORMAT_VERSION    5
 #define WS_VERSION_SIZE     1
 #define WS_WORKING_CAT_OFF  WS_VERSION_SIZE
 #define WS_WORKING_COMMIT_OFF (WS_WORKING_CAT_OFF + PROLLY_HASH_SIZE)
@@ -162,8 +163,7 @@
 #define WS_MERGING_OFF      (WS_STAGED_OFF + PROLLY_HASH_SIZE)
 #define WS_MERGE_COMMIT_OFF (WS_MERGING_OFF + 1)
 #define WS_CONFLICTS_OFF    (WS_MERGE_COMMIT_OFF + PROLLY_HASH_SIZE)
-#define WS_TOTAL_SIZE_V2    (WS_CONFLICTS_OFF + PROLLY_HASH_SIZE)
-#define WS_REBASING_OFF     WS_TOTAL_SIZE_V2
+#define WS_REBASING_OFF     (WS_CONFLICTS_OFF + PROLLY_HASH_SIZE)
 /* Bit 0: rebase in progress. Bit 1: return-branch is a metadata overlay
 ** (must not replace a dirty catalog). Bit 2: the current plan step is
 ** already in the working set (a data conflict inside BEGIN). Bit 3:
@@ -180,45 +180,36 @@
 #define WS_REBASE_ONTO_OFF  (WS_PRE_REBASE_CAT_OFF + PROLLY_HASH_SIZE)
 #define WS_REBASE_BRANCH_OFF (WS_REBASE_ONTO_OFF + PROLLY_HASH_SIZE)
 #define WS_REBASE_BRANCH_LEN 64
-#define WS_TOTAL_SIZE_V3    (WS_REBASE_BRANCH_OFF + WS_REBASE_BRANCH_LEN)
-#define WS_CONSTRAINT_VIOLATIONS_OFF_V4 WS_TOTAL_SIZE_V3
-#define WS_TOTAL_SIZE_V4    (WS_CONSTRAINT_VIOLATIONS_OFF_V4 + PROLLY_HASH_SIZE)
-#define WS_REBASE_RETURN_BRANCH_OFF WS_TOTAL_SIZE_V4
+/* PROLLY_HASH_SIZE unused bytes follow the branch name. */
+#define WS_REBASE_RETURN_BRANCH_OFF \
+    (WS_REBASE_BRANCH_OFF + WS_REBASE_BRANCH_LEN + PROLLY_HASH_SIZE)
 #define WS_CONSTRAINT_VIOLATIONS_OFF (WS_REBASE_RETURN_BRANCH_OFF + WS_REBASE_BRANCH_LEN)
 #define WS_TOTAL_SIZE       (WS_CONSTRAINT_VIOLATIONS_OFF + PROLLY_HASH_SIZE)
 
 int chunkStoreValidateWorkingSetBlob(const u8 *data, int nData);
 
-#define CATALOG_FORMAT_V3       0x44
-#define CATALOG_FORMAT_V4       0x45
-#define CATALOG_FORMAT_V5       0x46
+/* Each entry carries, after the schema hash, the table's identity: a number
+** given when the table is created and kept when it is renamed. */
+#define CATALOG_FORMAT_V6       0x47
+#define CAT_ENTRY_IDENT_SIZE    8
 #define CAT_HEADER_SIZE_V3      5
 #define CAT_HEADER_META_SIZE_V5 8
 #define CAT_HEADER_SIZE_V5      (CAT_HEADER_SIZE_V3 + CAT_HEADER_META_SIZE_V5)
 #define CAT_ENTRY_ITABLE_SIZE   4
 #define CAT_ENTRY_FLAGS_SIZE    1
-#define CAT_ENTRY_FIXED_SIZE_V3 (CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 2)
-#define CAT_ENTRY_FIXED_SIZE_V4 (CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + 6)
+#define CAT_ENTRY_FIXED_SIZE    (CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + CAT_ENTRY_IDENT_SIZE + 6)
 
-static SQLITE_INLINE int catalogParseHeaderEx(
-  const u8 *data, int nData, int *pVersion, int *pnTables, const u8 **ppEntries
+static SQLITE_INLINE int catalogParseHeader(
+  const u8 *data, int nData, int *pnTables, const u8 **ppEntries
 ){
   const u8 *q;
   u32 nTablesU;
-  if( nData < CAT_HEADER_SIZE_V3 ) return 0;
-  if( data[0] != CATALOG_FORMAT_V3
-   && data[0] != CATALOG_FORMAT_V4
-   && data[0] != CATALOG_FORMAT_V5 ){
-    return 0;
-  }
-  if( data[0]==CATALOG_FORMAT_V5 && nData < CAT_HEADER_SIZE_V5 ) return 0;
+  if( nData < CAT_HEADER_SIZE_V5 || data[0]!=CATALOG_FORMAT_V6 ) return 0;
   q = data + CAT_HEADER_SIZE_V3 - 4;
   nTablesU = (u32)q[0] | ((u32)q[1]<<8) | ((u32)q[2]<<16) | ((u32)q[3]<<24);
   if( nTablesU > (u32)0x7fffffff ) return 0;
-  if( pVersion ) *pVersion = data[0];
   *pnTables = (int)nTablesU;
-  *ppEntries = data + (data[0]==CATALOG_FORMAT_V5 ?
-                       CAT_HEADER_SIZE_V5 : CAT_HEADER_SIZE_V3);
+  *ppEntries = data + CAT_HEADER_SIZE_V5;
   return 1;
 }
 
@@ -226,6 +217,7 @@ typedef struct CatalogRawEntry CatalogRawEntry;
 struct CatalogRawEntry {
   u32 iTable;
   u8 flags;
+  u64 iIdent;
   const u8 *pRoot;
   const u8 *pSchemaHash;
   const u8 *pType;
@@ -241,14 +233,11 @@ struct CatalogRawEntry {
 static SQLITE_INLINE int catalogReadEntry(
   const u8 **pp,
   const u8 *pEnd,
-  int iFormat,
   CatalogRawEntry *pOut
 ){
   const u8 *q = *pp;
-  if( pEnd - q < CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE
-                 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE ){
-    return 0;
-  }
+  int nType, nName, nTbl, i;
+  if( pEnd - q < CAT_ENTRY_FIXED_SIZE ) return 0;
   pOut->iTable = CS_READ_U32(q);
   q += CAT_ENTRY_ITABLE_SIZE;
   pOut->flags = *q++;
@@ -256,40 +245,27 @@ static SQLITE_INLINE int catalogReadEntry(
   q += PROLLY_HASH_SIZE;
   pOut->pSchemaHash = q;
   q += PROLLY_HASH_SIZE;
-  pOut->pStrSection = q;
-  if( iFormat!=CATALOG_FORMAT_V3 ){
-    int nType, nName, nTbl;
-    if( pEnd - q < 6 ) return 0;
-    nType = (int)q[0] | ((int)q[1]<<8);
-    nName = (int)q[2] | ((int)q[3]<<8);
-    nTbl  = (int)q[4] | ((int)q[5]<<8);
-    q += 6;
-    if( pEnd - q < nType + nName + nTbl ) return 0;
-    pOut->pType = q;
-    pOut->nType = nType;
-    q += nType;
-    pOut->pName = q;
-    pOut->nName = nName;
-    q += nName;
-    pOut->pTbl = q;
-    pOut->nTbl = nTbl;
-    q += nTbl;
-    pOut->nStrSection = 6 + nType + nName + nTbl;
-  }else{
-    int nName;
-    if( pEnd - q < 2 ) return 0;
-    nName = (int)q[0] | ((int)q[1]<<8);
-    q += 2;
-    if( pEnd - q < nName ) return 0;
-    pOut->pType = 0;
-    pOut->nType = 0;
-    pOut->pName = q;
-    pOut->nName = nName;
-    pOut->pTbl = 0;
-    pOut->nTbl = 0;
-    q += nName;
-    pOut->nStrSection = 2 + nName;
+  pOut->iIdent = 0;
+  for(i=CAT_ENTRY_IDENT_SIZE-1; i>=0; i--){
+    pOut->iIdent = (pOut->iIdent<<8) | q[i];
   }
+  q += CAT_ENTRY_IDENT_SIZE;
+  pOut->pStrSection = q;
+  nType = (int)q[0] | ((int)q[1]<<8);
+  nName = (int)q[2] | ((int)q[3]<<8);
+  nTbl  = (int)q[4] | ((int)q[5]<<8);
+  q += 6;
+  if( pEnd - q < nType + nName + nTbl ) return 0;
+  pOut->pType = q;
+  pOut->nType = nType;
+  q += nType;
+  pOut->pName = q;
+  pOut->nName = nName;
+  q += nName;
+  pOut->pTbl = q;
+  pOut->nTbl = nTbl;
+  q += nTbl;
+  pOut->nStrSection = 6 + nType + nName + nTbl;
   *pp = q;
   return 1;
 }
@@ -346,6 +322,13 @@ struct CsWsSession {
 struct ChunkStore {
   ChunkFile file;
   RefsTable refs;
+  /* Recently read overflow data chunks; owned by prolly_overflow.c. */
+  void *pOverflowCache;
+  /* The last refs record stored in segments: see chunk_refs.c. */
+  void *pRefsMapCache;
+  void *pRefsTrack;
+  void *pCatalogMapCache;
+  u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
   ** the savepoint that opened a transaction reaches no btree savepoint, so
   ** this is the only copy of what that rollback has to put back. */
@@ -570,6 +553,11 @@ int chunkStoreFindTag(ChunkStore *cs, const char *zName, ProllyHash *pCommit);
 
 int chunkStoreAddRemote(ChunkStore *cs, const char *zName, const char *zUrl);
 int chunkStoreDeleteRemote(ChunkStore *cs, const char *zName);
+int chunkStoreFindUpstream(ChunkStore *cs, const char *zName,
+                           const char **pzRemote, const char **pzBranch);
+int chunkStoreSetUpstream(ChunkStore *cs, const char *zName,
+                          const char *zRemote, const char *zBranch);
+int chunkStoreDeleteUpstream(ChunkStore *cs, const char *zName);
 int chunkStoreFindRemote(ChunkStore *cs, const char *zName, const char **pzUrl);
 
 int chunkStoreDeleteTracking(ChunkStore *cs, const char *zRemote,
@@ -582,6 +570,27 @@ int chunkStoreFindTracking(ChunkStore *cs, const char *zRemote,
 int chunkStoreLoadRefsFromBlob(ChunkStore *cs, const u8 *data, int nData);
 
 int chunkStoreInstallRefsBlob(ChunkStore *cs, const u8 *data, int nData);
+int chunkStorePutRefsBlob(ChunkStore *cs, const u8 *pBlob, int nBlob,
+                          ProllyHash *pOut);
+int chunkStoreGetRefsBlob(ChunkStore *cs, const ProllyHash *pHash,
+                          u8 **ppBlob, int *pnBlob);
+int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
+int chunkStoreEditRefsMap(ChunkStore *cs, const ProllyHash *pBase,
+                          const u8 *const *apItem, const int *anItem,
+                          const u8 *aGroup, const u32 *aIdx,
+                          const u8 *aDelete, int nItem, ProllyHash *pOut);
+int chunkStoreRefsMapBranchWorkingSet(ChunkStore *cs, const ProllyHash *pRoot,
+                                      const char *zName,
+                                      ProllyHash *pWorkingSet, int *pFound);
+void chunkStoreRefsMapCacheFree(ChunkStore *cs);
+void chunkStoreCatalogMapCacheFree(ChunkStore *cs);
+int chunkStorePutCatalog(ChunkStore *cs, const u8 *pBlob, int nBlob,
+                         ProllyHash *pOut);
+int chunkStoreGetCatalog(ChunkStore *cs, const ProllyHash *pHash,
+                         u8 **ppBlob, int *pnBlob);
+/* True, with the address, when the catalog was read or written lately. */
+int chunkStoreCatalogCachedAddress(ChunkStore *cs, const u8 *pBlob, int nBlob,
+                                   ProllyHash *pOut);
 
 int chunkStoreSerializeRefsToBlob(ChunkStore *cs, u8 **ppOut, int *pnOut);
 
@@ -592,6 +601,18 @@ struct ChunkStoreRefsSnapshot {
   ProllyHash committedRefsHash;
 };
 int chunkStoreSnapshotRefs(ChunkStore *cs, ChunkStoreRefsSnapshot *pSnapshot);
+
+/* A point the refs can be put back to. Unlike a snapshot it costs nothing
+** until the refs change, and then only what changed. */
+typedef struct ChunkStoreRefsUndo ChunkStoreRefsUndo;
+struct ChunkStoreRefsUndo {
+  int iMark;
+  ProllyHash refsHash;
+  ProllyHash committedRefsHash;
+};
+int chunkStoreRefsUndoBegin(ChunkStore *cs, ChunkStoreRefsUndo *pUndo);
+void chunkStoreRefsUndoEnd(ChunkStore *cs, ChunkStoreRefsUndo *pUndo,
+                           int bRollback);
 void chunkStoreRestoreRefsSnapshot(
   ChunkStore *cs,
   ChunkStoreRefsSnapshot *pSnapshot
@@ -638,6 +659,7 @@ int chunkStoreSourceGet(ChunkStore *cs, const ProllyHash *pHash,
                         u8 **ppData, int *pnData);
 int chunkStoreSourcePrefetchMany(ChunkStore *cs, const ProllyHash *aHash,
                                  int nHash);
+int chunkStoreSourceHydrateKeyTree(ChunkStore *cs, const ProllyHash *pRoot);
 int chunkStoreSourceSet(ChunkStore *cs, sqlite3 *db,
                         doltlite_chunk_source *pSource, int *pChanged);
 void chunkStoreSourceCloseWriter(ChunkStore *cs);
@@ -717,8 +739,10 @@ int chunkStoreStoredHitSwept(ChunkStore *cs, int *pSwept);
 
 int chunkStoreCopyIntoEmpty(ChunkStore *pSrc, ChunkStore *pDest);
 int chunkStoreCopyIntoEmptyNoCommit(ChunkStore *pSrc, ChunkStore *pDest);
-int chunkStoreMaterializeChunkIntoDest(ChunkStore *pSrc, ChunkStore *pDest,
-                                       const u8 *pChunk, int nChunk);
+/* Copies into pDest whatever pRoot, which pDest holds, reaches and pDest
+** lacks. */
+int chunkStoreMaterializeIntoDest(ChunkStore *pSrc, ChunkStore *pDest,
+                                  const ProllyHash *pRoot);
 
 void chunkStoreRollback(ChunkStore *cs);
 int chunkStoreEnsureRefsFresh(ChunkStore *cs);

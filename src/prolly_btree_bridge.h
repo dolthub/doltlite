@@ -27,6 +27,7 @@ void doltliteInvalidateBtreeWorkingState(Btree *p);
 int doltliteBtreePrepareBackupBranch(Btree *p, ChunkStore *cs,
                                      char **pzPrepared, ProllyHash *pTip);
 void doltliteBtreeInstallBackupBranch(Btree *p, char *zPrepared);
+void doltliteFreeSessionIdentity(Btree *p);
 
 /* Command transaction & sibling coordination (prolly_btree_txn_coord.c,
 ** prolly_btree_savepoint.c) */
@@ -145,9 +146,7 @@ int doltliteBtreeVerifyIdxDeletes(Btree *p);
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3 *db);
 int doltliteBtreeVerifyCursorIdxDeletes(BtCursor *pCur);
 int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db);
-int doltliteMaterializeDefaultColumn(sqlite3*, const char*, const char*,
-                                     const char*);
-int doltliteCanonicalRowValue(Table *pTab, int bIntKey,
+int doltliteCanonicalRowValue(sqlite3 *db, Table *pTab, int bIntKey,
                               u8 **ppRec, int *pnRec);
 int doltliteApplyRawRowMutations(sqlite3 *db, const char *zTable,
                                  const struct DoltliteRawRow *aRow, int nRow,
@@ -298,6 +297,10 @@ int doltliteBranchWorkingSetIsRebasing(sqlite3 *db, const char *zBranch,
 int doltliteGetPersistedWorkingCatalogHash(sqlite3 *db, ProllyHash *pCatHash);
 const char *doltliteGetAuthorName(sqlite3 *db);
 int doltliteSetAuthorName(sqlite3 *db, const char *zName);
+const char *doltliteGetSigningKey(sqlite3 *db);
+int doltliteSetSigningKey(sqlite3 *db, const char *zKey);
+void doltliteSetSignNext(sqlite3 *db, int bSign, const char *zKey);
+char *doltliteTakeSignError(sqlite3 *db);
 const char *doltliteGetAuthorEmail(sqlite3 *db);
 int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail);
 

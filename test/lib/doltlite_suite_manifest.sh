@@ -43,6 +43,18 @@ doltlite_vc_seal_refusal.sh
 doltlite_zero_tail.sh
 doltlite_branch.sh
 doltlite_default_branch.sh
+doltlite_upstream.sh
+doltlite_commit_sign.sh
+doltlite_store_identity.sh
+doltlite_overflow.sh
+doltlite_table_identity.sh
+doltlite_lazy_default.sh
+doltlite_refs_map.sh
+doltlite_catalog_map.sh
+doltlite_commit_closure.sh
+doltlite_conflict_store.sh
+doltlite_conflict_seek.sh
+doltlite_violation_seek.sh
 doltlite_connect_branch.sh
 doltlite_tag.sh
 doltlite_merge.sh
@@ -217,6 +229,7 @@ storage_format_contract_test.sh
 doltlite_parity.sh
 doltlite_commit.sh
 doltlite_commit_date.sh
+doltlite_commit_sign.sh
 doltlite_hashof_refs.sh
 doltlite_staging.sh
 doltlite_clean.sh

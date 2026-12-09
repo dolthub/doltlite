@@ -1610,20 +1610,20 @@ static void testPsowZeroTailSealedRootAndSkipZeroTail(void){
     CS_WRITE_I64(aRoot + 1 + CS_MANIFEST_BATCH_START_OFF, rootOff);
     CS_WRITE_I64(aRoot + 1 + CS_MANIFEST_NEXT_OFF_OFF, rootOff + (i64)sizeof(aRoot));
     memset(aRoot + 1 + CS_MANIFEST_SELF_HASH_OFF, 0, PROLLY_HASH_SIZE);
-    /* Seal WITHOUT binding offset (offsetless v12 seal). */
+    /* A seal not bound to its offset is what version 12 wrote. It is not
+    ** a seal here, so the record is not a root. */
     blake3_hasher_init(&hasher);
     blake3_hasher_update(&hasher, aRoot + 1, CHUNK_MANIFEST_SIZE);
     blake3_hasher_finalize(&hasher, aRoot + 1 + CS_MANIFEST_SELF_HASH_OFF,
                            PROLLY_HASH_SIZE);
-    check("c6110_offsetless_verifies",
-          csManifestHashState(aRoot + 1, rootOff)==CS_MANIFEST_HASH_BAD
-          && csManifestHashStateOffsetless(aRoot + 1)==CS_MANIFEST_HASH_OK);
+    check("c6110_offsetless_is_bad",
+          csManifestHashState(aRoot + 1, rootOff)==CS_MANIFEST_HASH_BAD);
     rc = sqlite3OsWrite(csRaw.file.pFile, aRoot, (int)sizeof(aRoot), rootOff);
     check("c6110_write_offsetless", rc==SQLITE_OK);
-    bSealed = 0;
+    bSealed = 1;
     rc = csTailHasSealedRoot(&csRaw, rootOff, rootOff + (i64)sizeof(aRoot),
                              4096, &bSealed);
-    check("c6110_tail_detects_offsetless_root", rc==SQLITE_OK && bSealed==1);
+    check("c6110_tail_ignores_offsetless_root", rc==SQLITE_OK && bSealed==0);
     chunkStoreClose(&csRaw);
   }
 

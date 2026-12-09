@@ -12,6 +12,7 @@
 #include "prolly_hashset.h"
 #include "prolly_mutmap.h"
 #include "prolly_mutate.h"
+#include "prolly_overflow.h"
 #include "prolly_chunk_walk.h"
 #include "pager_shim.h"
 #include "doltlite_commit.h"
@@ -129,7 +130,6 @@ static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
 #define CUR_KI_HAS_UNSUPPORTED_COLL 0x02
 #define CUR_KI_HAS_NOCASE           0x04
 #define CUR_KI_HAS_DESC             0x08
-#define CUR_KI_ASC_BEFORE_DESC      0x10
 
 #define PROLLY_DEFAULT_CACHE_BYTES (DOLTLITE_DEFAULT_CACHE_SIZE<0 \
   ? -(i64)DOLTLITE_DEFAULT_CACHE_SIZE*1024 \
@@ -460,6 +460,16 @@ struct Btree {
   char *zBranch;
   char *zAuthorName;
   char *zAuthorEmail;
+  int (*xCommitSign)(void*, const char*, const unsigned char*, int,
+                     unsigned char**, int*, char**);
+  void *pCommitSignArg;
+  int (*xCommitVerify)(void*, const unsigned char*, int,
+                       const unsigned char*, int, char**);
+  void *pCommitVerifyArg;
+  char *zSigningKey;
+  char *zSignErr;
+  const char *zSignKeyNext;
+  u8 bSignNext;
   u8 isDetached;
   ProllyHash headCommit;
   DoltVcState vc;
@@ -507,6 +517,16 @@ struct BtCursor {
   ProllyCacheEntry *pCachedFrom;
   u8 *pReconPayload;
   int nReconPayloadAlloc;
+  /* The last column default this cursor encoded, kept while the table's
+  ** schema cookie stands. */
+  struct ProllyAbsentCache {
+    Table *pTab;
+    int iCol;
+    int cookie;
+    int eAbsent;
+    u8 *pEnc;
+    int nEnc;
+  } absent;
   u8 *pSeekRecord;
   int nSeekRecordAlloc;
   u8 *pSeekSortKey;
@@ -687,6 +707,8 @@ int serializeUnpackedRecordBuffer(
   UnpackedRecord *pRec, u8 **ppBuf, int *pnAlloc, int *pnOut
 );
 int mutMapShouldDrain(BtCursor *pCur);
+int prollyBtreeCursorTreeOverflow(BtCursor *pCur, ProllyOverflowRef *pRef,
+                                  int *pRc);
 int cacheCursorPayloadZeroTail(BtCursor *pCur, const u8 *pData,
                                int nData, i64 nZeroTail);
 int currentMutMapEntry(BtCursor *pCur, ProllyMutMapEntry **ppEntry);
@@ -895,10 +917,7 @@ void refreshCursorRoot(BtCursor*);
 int applyMutMapToTableRoot(BtShared*, struct TableEntry*, ProllyMutMap*);
 void doltliteBtreeCarryNocaseNulMemo(struct TableEntry*, ProllyMutMap*,
                                      const ProllyHash*);
-void doltliteBtreeCarryNumericDescMemo(struct TableEntry*, ProllyMutMap*,
-                                       const ProllyHash*);
 int doltliteBtreeNocaseNulInsert(BtCursor*, const u8*, int);
-int doltliteBtreeNumericDescInsert(BtCursor*, const u8*, int);
 void doltliteBtreeDropOrderMemos(Btree*);
 int flushAllPending(Btree*, BtShared*, Pgno);
 int prollyPrepareCursorWrite(BtCursor *pCur);
@@ -920,7 +939,6 @@ int keyInfoHasUnsupportedCollation(const KeyInfo*, int);
 int unpackedRecordHasNocaseNul(const KeyInfo*, const UnpackedRecord*);
 int sortKeyFromUnpackedRecordBuffer(BtCursor*, UnpackedRecord*, int,
                                     u8**, int*, int*, u8**, int*);
-int sortKeyFromUnpackedForCount(BtCursor*, UnpackedRecord*, u8**, int*, int*);
 int cursorEnsureMaterialized(BtCursor *pCur, int bFaultOnErr);
 int tableEntryIsTableRoot(Btree*, struct TableEntry*, int*);
 int mergeLast(BtCursor *pCur, int *pRes);

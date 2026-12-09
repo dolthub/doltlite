@@ -344,7 +344,7 @@ static int applyStageCleanTables(
   rc = doltliteSerializeCatalogEntries(db, mergedCs.aCat, mergedCs.nCat,
                                        &buf, &nBuf);
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(cs, buf, nBuf, &stagedHash);
+    rc = chunkStorePutCatalog(cs, buf, nBuf, &stagedHash);
   }
   if( rc==SQLITE_OK ){
     rc = doltliteSetSessionStaged(db, &stagedHash);

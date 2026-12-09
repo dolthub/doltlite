@@ -875,7 +875,7 @@ static int resetMergeUntrackedIntoTarget(
     }
     rc = doltliteSerializeCatalogEntriesKeepVirtual(
         db, aTarget, nTarget, aWorkSchema, nWorkSchema, &buf, &nBuf);
-    if( rc==SQLITE_OK ) rc = chunkStorePut(cs, buf, nBuf, &mergedHash);
+    if( rc==SQLITE_OK ) rc = chunkStorePutCatalog(cs, buf, nBuf, &mergedHash);
     sqlite3_free(buf);
     if( rc==SQLITE_OK ) *pTargetCatHash = mergedHash;
   }

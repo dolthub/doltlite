@@ -881,7 +881,7 @@ perl -e '
   my ($path, $version) = @ARGV;
   my $MAGIC = 0x444C5443;
   my $VERSION = $version;
-  my $MANIFEST_SIZE = 168;
+  my $MANIFEST_SIZE = 192;
   my $WAL_OFF = $MANIFEST_SIZE;
   my $CHUNK_LEN = 2147483400; # just under INT_MAX, pushes file > 2^31
   my $ROOT_OFF = $WAL_OFF + 25 + $CHUNK_LEN;

@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_cursor.h"
+#include "prolly_overflow.h"
 #include <string.h>
 #include <assert.h>
 #include <limits.h>
@@ -439,6 +440,7 @@ void prollyCursorInit(ProllyCursor *cur, ChunkStore *pStore,
   cur->iLevel = 0;
   cur->aLevel[0].pEntry = 0;
   cur->aLevel[0].idx = 0;
+  cur->pFullVal = 0;
   cur->eState = PROLLY_CURSOR_INVALID;
 }
 
@@ -818,6 +820,20 @@ void prollyCursorValue(ProllyCursor *cur, const u8 **ppVal, int *pnVal){
   prollyNodeValue(&pLeaf->node, idx, ppVal, pnVal);
 }
 
+int prollyCursorValueFull(ProllyCursor *cur, const u8 **ppVal, int *pnVal){
+  const u8 *pVal;
+  int nVal;
+  u8 *pFree = 0;
+  int rc;
+  prollyCursorValue(cur, &pVal, &nVal);
+  rc = prollyOverflowResolve(cur->pStore, pVal, nVal, ppVal, pnVal, &pFree);
+  if( pFree ){
+    sqlite3_free(cur->pFullVal);
+    cur->pFullVal = pFree;
+  }
+  return rc;
+}
+
 void prollyCursorReleaseAll(ProllyCursor *cur){
   int i;
   for(i=0; i<PROLLY_CURSOR_MAX_DEPTH && cur->aLevel[i].pEntry; i++){
@@ -836,6 +852,8 @@ void prollyCursorReleaseAll(ProllyCursor *cur){
 
 void prollyCursorClose(ProllyCursor *cur){
   prollyCursorReleaseAll(cur);
+  sqlite3_free(cur->pFullVal);
+  cur->pFullVal = 0;
 }
 
 #endif

@@ -231,7 +231,7 @@ static int buildSource(const char *zPath, sqlite3 **ppDb){
       "INSERT INTO meta VALUES('fixture','base');"
       "CREATE TABLE oversize_payload("
       " id INTEGER PRIMARY KEY, payload BLOB NOT NULL);"
-      "INSERT INTO oversize_payload VALUES(1,zeroblob(17825792));"
+      "INSERT INTO oversize_payload VALUES(1,randomblob(17825792));"
       "BEGIN");
   if( rc==SQLITE_OK ) rc = insertRows(db, 1, BASE_ROWS);
   if( rc==SQLITE_OK ) rc = dlExecSql(db, "COMMIT");
@@ -739,6 +739,7 @@ static int resetTreeCache(sqlite3 *db){
   sqlite3BtreeEnter(pBtree);
   prollyCacheFree(&pBtree->pBt->cache);
   rc = prollyCacheInit(&pBtree->pBt->cache, PROLLY_DEFAULT_CACHE_BYTES);
+  chunkStoreCatalogMapCacheFree(pBtree->pBt->pStore);
   sqlite3BtreeLeave(pBtree);
   sqlite3_mutex_leave(db->mutex);
   return rc;
@@ -2541,7 +2542,8 @@ static void testCatalogMissSurface(
   check("register catalog-miss source", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto catalog_surface_done;
   rc = queryInt64(db,
-      "SELECT length(payload) FROM oversize_payload", &nPayload);
+      "SELECT length(payload) FROM oversize_payload"
+      " WHERE instr(payload, x'0102030405060708')>=0", &nPayload);
   check("evict warmed catalog from bounded source cache",
         rc==SQLITE_OK && nPayload==OVERSIZE_BYTES);
   if( rc!=SQLITE_OK ) goto catalog_surface_done;
@@ -2609,7 +2611,8 @@ static void testResetCatalogMiss(
   check("register reset catalog-miss source", rc==SQLITE_OK);
   if( rc!=SQLITE_OK ) goto reset_miss_done;
   rc = queryInt64(db,
-      "SELECT length(payload) FROM oversize_payload", &nPayload);
+      "SELECT length(payload) FROM oversize_payload"
+      " WHERE instr(payload, x'0102030405060708')>=0", &nPayload);
   check("evict warmed reset catalog from bounded source cache",
         rc==SQLITE_OK && nPayload==OVERSIZE_BYTES);
   if( rc!=SQLITE_OK ) goto reset_miss_done;

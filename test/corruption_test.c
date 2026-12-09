@@ -8,7 +8,7 @@
 #include "chunk_store.h"
 #include "lib/c_test_sql.h"
 
-#define MANIFEST_SIZE 168
+#define MANIFEST_SIZE 192
 
 static i64 indexCacheBytes(const ChunkStore *cs){
   return cs->pIndexCache ? cs->pIndexCache->nByte : 0;
@@ -579,7 +579,7 @@ static void test_manifest_only(void){
 static void test_truncated_store_preserved(void){
   const char *base = DOLTLITE_TEST_TMPDIR "/test_corr_truncated_base.db";
   const char *path = DOLTLITE_TEST_TMPDIR "/test_corr_truncated_open.db";
-  const int cuts[] = {100, 167, 168, 169, 200, 400, 500, 600, 900, 1000};
+  const int cuts[] = {100, 191, 192, 193, 200, 400, 500, 600, 900, 1000};
   const int flags[] = {
     SQLITE_OPEN_READONLY,
     SQLITE_OPEN_READWRITE,
