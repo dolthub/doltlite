@@ -514,6 +514,7 @@ struct Vdbe {
   bft vcInstalled:1;
   bft hasVUpdate:1;       /* True if program invokes virtual-table xUpdate */
   bft isBeginTxn:1;       /* True if program executes BEGIN (OP_AutoCommit 0) */
+  bft hasDeferredIdxDel:1;/* True if statement has deferred OP_IdxDelete verify */
   int nBindTooBig;        /* Parameters rejected by SQLITE_LIMIT_LENGTH */
 #endif
   bft readOnly:1;         /* True for statements that do not write */

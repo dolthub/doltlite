@@ -714,6 +714,7 @@ static int indexMovetoCustomCollation(
   if( pPending && pCur->pMutMap!=pPending ){
     pCur->pMutMap = pPending;
   }
+  if( pPending && pPending->nNeedVerify>0 && (rc = doltliteBtreeVerifyCursorIdxDeletes(pCur))!=SQLITE_OK ) return rc;
   dir = pIdxKey->default_rc<0 ? -1 : 1;
 
   rc = scanMutMapForCustomCollation(
@@ -1465,6 +1466,7 @@ static int prollyIndexMoveto(
         if( rc!=SQLITE_OK || done ) return rc;
       }
     }else{
+      if( !exactOnly && pCur->pBtree->bHasDeferredVerify && (rc = doltliteBtreeVerifyCursorIdxDeletes(pCur))!=SQLITE_OK ) return rc;
       rc = indexMovetoExactMutMap(
           pCur, pTE, (int)pIdxKey->nField, pIdxKey->default_rc,
           &pIdxKey->eqSeen, pSortKey, nSortKey,

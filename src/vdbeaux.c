@@ -3645,6 +3645,7 @@ int sqlite3VdbeHalt(Vdbe *p){
                       || mrc==SQLITE_TOOBIG;
       }
     }
+    p->hasDeferredIdxDel = 0;
 #endif
     if( isSpecialError ){
       /* If the query was read-only and the error code is SQLITE_INTERRUPT

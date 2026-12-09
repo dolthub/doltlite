@@ -540,6 +540,10 @@ int prollyBtCursorCountIndexRange(
 
 int sqlite3BtreeCount(sqlite3 *db, BtCursor *pCur, i64 *pnEntry){
   if( !pCur ) return SQLITE_OK;
+  if( pCur->pBtree->bHasDeferredVerify ){
+    int vrc = doltliteBtreeVerifyCursorIdxDeletes(pCur);
+    if( vrc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, vrc);
+  }
   return btreeReadResult(pCur->pBtree,
       pCur->pCurOps->xCount(db, pCur, pnEntry));
 }
@@ -552,6 +556,10 @@ int sqlite3BtreeCountRange(
   i64 *pnEntry
 ){
   if( !pCur ) return SQLITE_OK;
+  if( pCur->pBtree->bHasDeferredVerify ){
+    int vrc = doltliteBtreeVerifyCursorIdxDeletes(pCur);
+    if( vrc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, vrc);
+  }
   return btreeReadResult(pCur->pBtree,
       pCur->pCurOps->xCountRange(db, pCur, iLower, iUpper, pnEntry));
 }
@@ -564,6 +572,10 @@ int sqlite3BtreeCountIndexRange(
   i64 *pnEntry
 ){
   if( !pCur ) return SQLITE_OK;
+  if( pCur->pBtree->bHasDeferredVerify ){
+    int vrc = doltliteBtreeVerifyCursorIdxDeletes(pCur);
+    if( vrc!=SQLITE_OK ) return vrc;
+  }
   return pCur->pCurOps->xCountIndexRange(db, pCur, pLower, pUpper, pnEntry);
 }
 

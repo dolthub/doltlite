@@ -661,6 +661,11 @@ static int prollyBtCursorExtreme(BtCursor *pCur, int dir, int *pRes){
   if( pTE ){
     pCur->pCur.root = pTE->root;
     pCur->pMutMap = (ProllyMutMap*)pTE->pPending;
+    if( pCur->pMutMap && pCur->pMutMap->nNeedVerify>0 ){
+      rc = prollyVerifyMutMapDeletes(
+          pCur->pBt, &pTE->root, pTE->flags, pCur->pMutMap);
+      if( rc!=SQLITE_OK ) return rc;
+    }
   }else{
     pCur->pMutMap = 0;
   }
