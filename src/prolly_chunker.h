@@ -30,6 +30,8 @@ struct ProllyChunkerLeaf {
   int iItem;
   u8 bCache;
   u8 bKeepParsed;
+  u8 bDirect;
+  ChunkWriteSlot slot;
   ProllyCacheEntry *pOldEntry;
   u64 dirtyMask;
 };
@@ -46,6 +48,8 @@ struct ProllyChunker {
   ProllyChunkerLeaf *aLeaf;
   int nLeaf;
   int nLeafAlloc;
+  int nLeafCVs;
+  ChunkWriteBatch leafBatch;
 };
 
 int prollyChunkerInit(ProllyChunker *ch, ChunkStore *pStore, u8 flags);
@@ -77,10 +81,25 @@ int prollyChunkerAddLeafNode(ProllyChunker *ch,
                              u8 *pData, int nData, u64 nItems,
                              ProllyCacheEntry *pOldEntry,
                              u64 dirtyMask, int bKeepParsed);
+int prollyChunkerReserveLeafSlot(ProllyChunker *ch, int nData, u8 *pDirectL1,
+                                 ChunkWriteSlot *pSlot);
+int prollyChunkerAddDirectLeaf(ProllyChunker *ch,
+                               const u8 *pKey, int nKey,
+                               const ChunkWriteSlot *pSlot, u64 nItems,
+                               ProllyCacheEntry *pOldEntry,
+                               u64 dirtyMask, int bKeepParsed);
 int prollyChunkerDeferPatchedLeaf(ProllyChunker *ch, u8 *pL1Data, int slotOff,
                                   u8 *pData, int nData,
                                   ProllyCacheEntry *pOldEntry,
                                   u64 dirtyMask, int bKeepParsed);
+int prollyChunkerDeferPatchedDirectLeaf(ProllyChunker *ch, int slotOff,
+                                        const ChunkWriteSlot *pSlot,
+                                        ProllyCacheEntry *pOldEntry,
+                                        u64 dirtyMask, int bKeepParsed);
+struct ProllyMutMap;
+int prollyChunkerBuildFromEditsDirect(ChunkStore *pStore, ProllyCache *pCache,
+                                      u8 flags, struct ProllyMutMap *pEdits,
+                                      ProllyHash *pOutRoot);
 int prollyChunkerCommitPatchedL1(ProllyChunker *ch, ProllyCacheEntry *pL1Entry,
                                  u8 *pL1Data, u64 l1Dirty);
 int prollyChunkerAbortPatchedL1(ProllyChunker *ch, const ProllyNode *pL1,
@@ -103,6 +122,10 @@ int prollyChunkerWriteNodePair(
   ProllyCacheEntry *pOld1, u64 dirty1, const ProllyNode *pParsed1,
   u8 *pData1, int nData1, ProllyHash *pHash1
 );
+int prollyChunkerWriteNodeBatch(
+  ChunkStore *pStore, ProllyCache *pCache,
+  ProllyWriteNodeItem *aItems, int nItems
+);
 
 int prollyChunkerLevelsBelowEmpty(const ProllyChunker *ch, int level);
 
@@ -124,6 +147,15 @@ int prollyLeafSpliceMultiReplace(
   const int *aIdx, const u8 *const *apVal, const int *anVal, int nEdits,
   u8 **ppData, int *pnData, u64 *pDirty
 );
+int prollyLeafSpliceMultiReplaceSize(
+  const ProllyNode *pLeaf, const int *aIdx, const int *anVal,
+  int nEdits, int *pnOut
+);
+void prollyLeafSpliceMultiReplaceInto(
+  const ProllyNode *pLeaf, u8 flags,
+  const int *aIdx, const u8 *const *apVal, const int *anVal, int nEdits,
+  u8 *pBuf, int nTotal, u64 *pDirty
+);
 u8 *prollyNodeCopyData(const ProllyNode *pNode);
 int prollyNodePatchInternalSlot(
   const ProllyNode *pNode, u8 *pData,
@@ -133,6 +165,11 @@ u8 *prollyNodeApplySameLenEdits(
   const ProllyNode *pLeaf, int valBase,
   const int *aIdx, const u8 *const *apVal, const int *anVal, int n,
   int *pCopied, u64 *pDirty
+);
+void prollyNodeApplySameLenEditsInto(
+  const ProllyNode *pLeaf, int valBase,
+  const int *aIdx, const u8 *const *apVal, const int *anVal, int n,
+  u8 *pData, int *pCopied, u64 *pDirty
 );
 
 #define PROLLY_LOCAL_WIN_MAX 4

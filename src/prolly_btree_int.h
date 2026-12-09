@@ -907,6 +907,7 @@ int prollyVerifyMutMapDeletes(BtShared *pBt, const ProllyHash *pRoot,
                               u8 flags, ProllyMutMap *pMap);
 void doltliteBtreeReleasePresence(Btree *p);
 int flushDeferredEdits(Btree*, BtShared*);
+int flushDeferredEditsBatch(Btree*, BtShared*);
 int saveAllCursors(Btree*, BtShared*, Pgno, BtCursor*);
 int saveCursorPosition(BtCursor*);
 int restoreCursorPosition(BtCursor*, int*);

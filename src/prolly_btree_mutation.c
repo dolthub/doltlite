@@ -1082,6 +1082,8 @@ int flushDeferredEdits(Btree *pBtree, BtShared *pBt){
   int rc = SQLITE_OK;
   if( pBtree ){
     int i;
+    rc = flushDeferredEditsBatch(pBtree, pBt);
+    if( rc!=SQLITE_OK ) return rc;
     for(i=0; i<pBtree->cat.n; i++){
       struct TableEntry *pTE = &pBtree->cat.a[i];
       rc = flushPendingForTable(pBtree, pBt, pTE, 0);

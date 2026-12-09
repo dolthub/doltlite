@@ -24,11 +24,15 @@ struct ProllyMutator {
 
 int prollyMutateFlush(ProllyMutator *pMut);
 
+/* Level-synchronous batched flush across multiple 1- or 2-edit mutators so
+** BLAKE3 SIMD lanes fill across tables at each tree level. Sets aDone[i]=1
+** for each mutator flushed into aMut[i].newRoot; leaves ineligible ones 0. */
+int prollyMutateFlushMany(ProllyMutator *aMut, int nMut, u8 *aDone);
+
 int prollyMutateInsert(ChunkStore *pStore, ProllyCache *pCache,
                        const ProllyHash *pRoot, u8 flags,
                        const u8 *pKey, int nKey, i64 intKey,
                        const u8 *pVal, int nVal,
                        ProllyHash *pNewRoot);
-
 
 #endif

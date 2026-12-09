@@ -285,6 +285,13 @@ int csGrowPending(ChunkStore *cs){
                          (i64)cs->staging.nPending + 1);
 }
 
+int csGrowPendingN(ChunkStore *cs, int nAdd){
+  assert( cs!=0 && nAdd>=0 );
+  return csGrowEntryPair(&cs->staging.aPending, &cs->staging.aPendingZeroTail,
+                         &cs->staging.nPendingAlloc,
+                         (i64)cs->staging.nPending + nAdd);
+}
+
 int csGrowRecent(ChunkStore *cs, int nAdd){
   assert( cs!=0 );
   assert( nAdd>=0 );
