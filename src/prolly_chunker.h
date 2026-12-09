@@ -112,4 +112,54 @@ int prollyLeafSpliceMultiReplace(
   u8 **ppData, int *pnData, u64 *pDirty
 );
 
+#define PROLLY_LOCAL_WIN_MAX 4
+#define PROLLY_LOCAL_OUT_MAX 6
+
+typedef struct ProllyLocalLeafEdit ProllyLocalLeafEdit;
+struct ProllyLocalLeafEdit {
+  int delIdx;
+  int insIdx;
+  int insRes;
+  const u8 *pInsKey;
+  int nInsKey;
+  const u8 *pInsVal;
+  int nInsVal;
+};
+
+typedef struct ProllyLocalLeafOut ProllyLocalLeafOut;
+struct ProllyLocalLeafOut {
+  u8 *pData;
+  int nData;
+  u64 nItems;
+  const u8 *pLastKey;
+  int nLastKey;
+  ProllyHash hash;
+};
+
+typedef struct ProllyLocalRechunk ProllyLocalRechunk;
+struct ProllyLocalRechunk {
+  int s0;
+  int s1;
+  int nOut;
+  ProllyLocalLeafOut aOut[PROLLY_LOCAL_OUT_MAX];
+};
+
+void prollyLocalRechunkFree(ProllyLocalRechunk *pPlan);
+int prollyLocalRechunkCopyChangedLastKey(
+  const ProllyNode *pParent, const ProllyLocalRechunk *pPlan,
+  int bCopy, u8 **ppKeyCopy, int *pnKeyCopy
+);
+int prollyChunkerPlanLocalLeafWindow(
+  ChunkStore *pStore, ProllyCache *pCache, u8 flags,
+  const ProllyNode *pParent, int slot, const ProllyNode *pLeaf0,
+  const ProllyLocalLeafEdit *pEdit, int isRightmostParent,
+  ProllyLocalRechunk *pOut
+);
+int prollyChunkerCommitLocalRechunk(
+  ChunkStore *pStore, ProllyCache *pCache, u8 flags,
+  const ProllyNode *pParent, ProllyLocalRechunk *pPlan,
+  int extraSlot, const ProllyHash *pExtraHash, int extraCountDelta,
+  ProllyHash *pOutParentHash
+);
+
 #endif

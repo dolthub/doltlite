@@ -751,6 +751,22 @@ static SQLITE_INLINE int cmpRunFixedLong(
   const u8 *pMid = pBase + (size_t)idx * (size_t)stride;
   u64 w0 = PROLLY_GET_BE64(pMid);
   if( w0 != keyWord0 ) return w0 < keyWord0 ? -1 : 1;
+  if( nCmp <= 48 ){
+    int off = 8;
+    while( off + 8 <= nCmp ){
+      u64 a = PROLLY_GET_BE64(pMid + off);
+      u64 b = PROLLY_GET_BE64(pKeyTail + off);
+      if( a != b ) return a < b ? -1 : 1;
+      off += 8;
+    }
+    if( off < nCmp ){
+      int tailOff = nCmp - 8;
+      u64 a = PROLLY_GET_BE64(pMid + tailOff);
+      u64 b = PROLLY_GET_BE64(pKeyTail + tailOff);
+      if( a != b ) return a < b ? -1 : 1;
+    }
+    return lenDiff;
+  }
   return cmpRunFixedLongTie(pMid, pKeyTail, nCmp, lenDiff);
 }
 
