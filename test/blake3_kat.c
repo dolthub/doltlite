@@ -365,6 +365,109 @@ static int run_cv_rehash_test(const uint8_t *buf){
         }
       }
     }
+    /* Mixed-size packing: <=1KB tiny roots packed with multi-chunk dirty
+    ** nodes (covering 1+1 scalar/SIMD break-even, 4-wide/8-wide batches,
+    ** old_cvs==NULL + tiny_roots, and crossing DOLTLITE_TINY_GROUP=32). */
+    {
+      static const int tiny_lens[] = {
+        0, 1, 63, 64, 65, 128, 512, 832, 833, 1023, 1024
+      };
+      int t;
+      for(t=0; t<(int)(sizeof(tiny_lens)/sizeof(tiny_lens[0])); t++){
+        uint8_t nbuf[4096];
+        uint8_t cv_old[4 * 32], cv_out[4 * 32];
+        size_t n_old;
+        ProllyDirtyHashItem di[2];
+        ProllyHash h[2], r0, r1;
+        int mode;
+        memcpy(nbuf, buf + t * 37, 3500);
+        n_old = prollyHashComputeWithCVs(nbuf, 3500, &r0, cv_old, 4);
+        for(mode=0; mode<4; mode++){
+          if( mode==0 ) nbuf[10] ^= 0x5a;
+          else if( mode==1 ) nbuf[3200] ^= 0x3c;
+          else if( mode==2 ) nbuf[1050] ^= 0xa5;
+          di[0].pData = buf + 100 + t * 19;
+          di[0].nData = tiny_lens[t];
+          di[0].aOldCVs = 0;
+          di[0].nOldCVs = 0;
+          di[0].dirtyMask = ~0ULL;
+          di[0].pOutHash = &h[0];
+          di[0].aOutCVs = 0;
+          di[0].maxOutCVs = 0;
+          di[0].nOutCVs = 0;
+
+          di[1].pData = nbuf;
+          di[1].nData = 3500;
+          di[1].aOldCVs = (mode==3) ? 0 : cv_old;
+          di[1].nOldCVs = (mode==3) ? 0 : n_old;
+          di[1].dirtyMask = (mode==0) ? 1ULL : (mode==1 ? (1ULL<<3) : (1ULL<<1));
+          di[1].pOutHash = &h[1];
+          di[1].aOutCVs = cv_out;
+          di[1].maxOutCVs = 4;
+          di[1].nOutCVs = 0;
+
+          prollyHashRehashDirtyMany(di, 2);
+          prollyHashCompute(di[0].pData, di[0].nData, &r0);
+          prollyHashCompute(di[1].pData, di[1].nData, &r1);
+          if( memcmp(h[0].data, r0.data, 20) || di[0].nOutCVs != 0
+           || memcmp(h[1].data, r1.data, 20) || di[1].nOutCVs != n_old ){
+            printf("mixed_tiny_dirty mismatch len=%d mode=%d\n",
+                   tiny_lens[t], mode);
+            return 1;
+          }
+          memcpy(cv_old, cv_out, n_old * 32);
+        }
+      }
+    }
+    {
+      /* Batch of 40 items mixing 35 tiny roots (crossing 32) and 5 dirty nodes. */
+      ProllyDirtyHashItem di[40];
+      ProllyHash h[40], ref_h;
+      uint8_t big_nodes[5][5000];
+      uint8_t big_cvs[5][8 * 32];
+      size_t big_ncvs[5];
+      int idx = 0, b;
+      for(b=0; b<5; b++){
+        int blen = 2048 + b * 600 + 137;
+        memcpy(big_nodes[b], buf + b * 511, (size_t)blen);
+        big_ncvs[b] = prollyHashComputeWithCVs(big_nodes[b], blen, &ref_h,
+                                               big_cvs[b], 8);
+        big_nodes[b][blen - 17] ^= 0x42;
+      }
+      for(b=0; b<40; b++){
+        if( (b % 8) == 3 && idx < 5 ){
+          int blen = 2048 + idx * 600 + 137;
+          di[b].pData = big_nodes[idx];
+          di[b].nData = blen;
+          di[b].aOldCVs = big_cvs[idx];
+          di[b].nOldCVs = big_ncvs[idx];
+          di[b].dirtyMask = (1ULL << (big_ncvs[idx] - 1));
+          di[b].pOutHash = &h[b];
+          di[b].aOutCVs = big_cvs[idx];
+          di[b].maxOutCVs = 8;
+          di[b].nOutCVs = 0;
+          idx++;
+        } else {
+          di[b].pData = buf + b * 97;
+          di[b].nData = (b == 0) ? 0 : ((b * 137) % 1025);
+          di[b].aOldCVs = 0;
+          di[b].nOldCVs = 0;
+          di[b].dirtyMask = ~0ULL;
+          di[b].pOutHash = &h[b];
+          di[b].aOutCVs = 0;
+          di[b].maxOutCVs = 0;
+          di[b].nOutCVs = 0;
+        }
+      }
+      prollyHashRehashDirtyMany(di, 40);
+      for(b=0; b<40; b++){
+        prollyHashCompute(di[b].pData, di[b].nData, &ref_h);
+        if( memcmp(h[b].data, ref_h.data, 20) ){
+          printf("mixed_40 mismatch b=%d len=%d\n", b, di[b].nData);
+          return 1;
+        }
+      }
+    }
   }
   return 0;
 }
