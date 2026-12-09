@@ -27086,6 +27086,145 @@ static void run_synced_index_unhashed_append_and_mutmap_reserve(void){
   removeDbFiles(zPath);
 }
 
+typedef struct Fts5SnapHook {
+  sqlite3 *peer;
+  int step;
+  int triggerAt;
+  int mode;
+  int triggered;
+  int peerRc;
+} Fts5SnapHook;
+
+static int fts5SnapTraceCb(unsigned mask, void *pCtx, void *pP, void *pX){
+  Fts5SnapHook *pH = (Fts5SnapHook*)pCtx;
+  (void)mask;
+  (void)pP;
+  (void)pX;
+  pH->step++;
+  if( pH->step==pH->triggerAt ){
+    pH->triggered = 1;
+    if( pH->mode==0 ){
+      /* Peer adds an alphabetically earlier table (dolt_nonlocal_tables),
+      ** shifting model_fts_data's canonical rootpage, commits, and compacts. */
+      pH->peerRc = execSql(pH->peer,
+        "INSERT INTO w VALUES(999,'peer');"
+        "INSERT OR REPLACE INTO dolt_nonlocal_tables "
+        "VALUES('model_link','nl1','model_shared','immediate');"
+        "SELECT dolt_commit('-Am','peer_nonlocal');"
+        "SELECT dolt_gc();");
+    }else{
+      /* Peer updates FTS5 and merges segments, replacing segment 1. */
+      pH->peerRc = execSql(pH->peer,
+        "INSERT OR REPLACE INTO model_fts(rowid, body) "
+        "VALUES(1,'tok0 tok3'),(3,'tok2 tok4');"
+        "INSERT INTO model_fts(model_fts) VALUES('optimize');");
+    }
+  }
+  return 0;
+}
+
+static void run_fts5_nested_read_keeps_snapshot(void){
+  char zPath[256];
+  int mode;
+  int trig;
+
+  printf("=== FTS5 Nested Read Keeps Snapshot Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "test_fts5_nested_read_keeps_snapshot");
+
+  for(mode=0; mode<2; mode++){
+    for(trig=1; trig<=8; trig++){
+      sqlite3 *peer = 0;
+      sqlite3 *c0 = 0;
+      Fts5SnapHook hook;
+      char zLabel[96];
+      char zErr[256];
+      const char *zGot;
+      int rc;
+
+      removeDbFiles(zPath);
+      sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_open_peer",
+                       mode, trig);
+      check(zLabel, open_db(zPath, &peer)==SQLITE_OK);
+      sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_init",
+                       mode, trig);
+      check(zLabel, execSql(peer,
+        "CREATE TABLE w(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO w VALUES(1,'a'),(2,'b'),(3,'c');"
+        "CREATE VIRTUAL TABLE model_fts USING fts5(body);"
+        "INSERT INTO model_fts(rowid, body) "
+        "VALUES(1,'tok0 tok1'),(2,'tok1 tok2');"
+        "SELECT dolt_commit('-Am','init');"
+        "SELECT dolt_checkout('-b','nl1');"
+        "CREATE TABLE model_shared(id INT PRIMARY KEY, v TEXT);"
+        "SELECT dolt_commit('-Am','nl');"
+        "SELECT dolt_checkout('main');")==SQLITE_OK);
+
+      sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_open_c0",
+                       mode, trig);
+      check(zLabel, open_db(zPath, &c0)==SQLITE_OK);
+      sqlite3_busy_timeout(c0, 2000);
+      sqlite3_busy_timeout(peer, 2000);
+
+      /* Warm c0 on main before peer mutates the store. */
+      sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_warm",
+                       mode, trig);
+      check(zLabel,
+            strcmp(queryScalarText(c0, "SELECT count(*) FROM w"), "3")==0);
+
+      memset(&hook, 0, sizeof(hook));
+      hook.peer = peer;
+      hook.triggerAt = trig;
+      hook.mode = mode;
+      sqlite3_trace_v2(c0, SQLITE_TRACE_STMT, fts5SnapTraceCb, &hook);
+
+      zErr[0] = 0;
+      rc = execErr(c0,
+        "SELECT count(*) FROM model_fts WHERE model_fts MATCH 'tok2'",
+        zErr, sizeof(zErr));
+      sqlite3_trace_v2(c0, 0, 0, 0);
+
+      sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_match_ok",
+                       mode, trig);
+      check(zLabel, rc==SQLITE_OK);
+      if( rc!=SQLITE_OK ){
+        fprintf(stderr, "  mode=%d trig=%d rc=%d err=%s\n",
+                mode, trig, rc, zErr);
+      }
+      if( hook.triggered ){
+        sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_peer_ok",
+                         mode, trig);
+        check(zLabel, hook.peerRc==SQLITE_OK);
+      }
+      sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_txn_idle",
+                       mode, trig);
+      check(zLabel, sqlite3_txn_state(c0, "main")==SQLITE_TXN_NONE);
+
+      /* Next query must see peer's committed state cleanly. */
+      if( hook.triggered && mode==0 ){
+        zGot = queryScalarText(c0, "SELECT count(*) FROM w WHERE id=999");
+        sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_sees_peer",
+                         mode, trig);
+        check(zLabel, strcmp(zGot, "1")==0);
+        zGot = queryScalarText(c0,
+          "SELECT count(*) FROM model_fts WHERE model_fts MATCH 'tok2'");
+        sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_match_after",
+                         mode, trig);
+        check(zLabel, strcmp(zGot, "1")==0);
+      }else if( hook.triggered && mode==1 ){
+        zGot = queryScalarText(c0,
+          "SELECT count(*) FROM model_fts WHERE model_fts MATCH 'tok2'");
+        sqlite3_snprintf(sizeof(zLabel), zLabel, "fts5_snap_m%d_t%d_match_after",
+                         mode, trig);
+        check(zLabel, strcmp(zGot, "2")==0);
+      }
+
+      sqlite3_close(c0);
+      sqlite3_close(peer);
+    }
+  }
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -27421,7 +27560,8 @@ static const RegressionCase aCases[] = {
   { "update_pk_noconflict_skip_and_stack_unpacked", "Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test", run_update_pk_noconflict_skip_and_stack_unpacked },
   { "merged_scan_cursor_insert_and_cached_hashslot", "Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test", run_merged_scan_cursor_insert_and_cached_hashslot },
   { "fused_idxdelete_deferred_verify", "Fused IdxDelete, Deferred Verify & Elided MakeRecord Test", run_fused_idxdelete_deferred_verify },
-  { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve }
+  { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve },
+  { "fts5_nested_read_keeps_snapshot", "FTS5 Nested Read Keeps Snapshot Test", run_fts5_nested_read_keeps_snapshot }
 };
 
 static int run_case_by_name(const char *zName){
