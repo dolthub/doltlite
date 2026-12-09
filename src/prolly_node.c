@@ -1569,7 +1569,8 @@ int prollyNodeBuilderAddRun(
 
 #if PROLLY_LITTLE_ENDIAN
   if( kDelta == 0 ){
-    memcpy(b->aKeyOff + dst + 1, pSrc->aKeyOff + iStart + 1,
+    memcpy(b->aKeyOff + dst + 1,
+           (const u8*)pSrc->aKeyOff + (size_t)(iStart + 1) * sizeof(u32),
            (size_t)nRun * sizeof(u32));
   }else
 #endif
@@ -1592,7 +1593,8 @@ int prollyNodeBuilderAddRun(
   }
 #if PROLLY_LITTLE_ENDIAN
   else if( vDelta == 0 ){
-    memcpy(b->aValOff + dst + 1, pSrc->aValOff + iStart + 1,
+    memcpy(b->aValOff + dst + 1,
+           (const u8*)pSrc->aValOff + (size_t)(iStart + 1) * sizeof(u32),
            (size_t)nRun * sizeof(u32));
   }
 #endif
