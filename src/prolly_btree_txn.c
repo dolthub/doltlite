@@ -495,6 +495,7 @@ static void clearWriteTxnMeta(Btree *p){
   btreeDiscardAllSavepoints(p);
   p->bSchemaChangedTxn = 0;
   p->bMasterRootChangedTxn = 0;
+  p->bHasDeferredVerify = 0;
   p->bTxnCheckout = 0;
   sqlite3_free(p->zTxnLeftDirty);
   p->zTxnLeftDirty = 0;
@@ -818,6 +819,7 @@ int sqlite3BtreeCommit(Btree *p){
 
 int restoreFromCommitted(Btree *p){
   assert( p!=0 && p->pBt!=0 );
+  p->bHasDeferredVerify = 0;
   if( p->bTxnCheckout ){
     ProllyHash catalog;
     int rc;
@@ -1083,6 +1085,162 @@ int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
 int sqlite3BtreeRollback(Btree *p, int tripCode, int writeOnly){
   if( !p ) return SQLITE_OK;
   return btreeReadResult(p, p->pOps->xRollback(p, tripCode, writeOnly));
+}
+
+int doltliteBtreeIdxDeleteExact(
+  BtCursor *pCur, Mem *aKeyMem, int nField, int bCanDefer, int *pRes
+){
+  u8 aKey[128];
+  int nKey = 0, rc, hashSlot = -1;
+  u32 keyHash = 0, hashGen = 0;
+  struct TableEntry *pTE;
+  ProllyMutMap *pMap;
+  ProllyMutMapEntry *pFound = 0, *pDelEntry = 0;
+
+  *pRes = 0;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps
+   || pCur->curIntKey || !pCur->pKeyInfo
+   || nField!=(int)pCur->pKeyInfo->nAllField
+   || (cursorKeyInfoFlags(pCur) & CUR_KI_ALL_BINARY_ASC)==0
+   || pCur->eState==CURSOR_FAULT ){
+    return SQLITE_NOTFOUND;
+  }
+  rc = sortKeyFromMemBinaryAscLocal(aKeyMem, nField, pCur->pKeyInfo->enc,
+                                    aKey, (int)sizeof(aKey), &nKey);
+  if( rc!=SQLITE_OK ) return SQLITE_NOTFOUND;
+  pTE = cursorTableEntry(pCur);
+  if( !pTE ) return SQLITE_NOTFOUND;
+
+  pMap = (ProllyMutMap*)pTE->pPending;
+  if( pMap && !prollyMutMapIsEmpty(pMap) ){
+    rc = prollyMutMapFindHintRc(pMap, aKey, nKey, 0, &pFound,
+                                &keyHash, &hashSlot, &hashGen);
+    if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+    if( pFound ){
+      if( pFound->op==PROLLY_EDIT_DELETE ){
+        *pRes = 1;
+        return SQLITE_OK;
+      }
+      pCur->pBtree->bTxnWrote = 1;
+      rc = prollyPrepareCursorWrite(pCur);
+      if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+      if( pCur->pBt->nIncrblobCur ){
+        prollyInvalidateIncrblobCursorsByKey(pCur->pBt, pCur->pgnoRoot, aKey, nKey);
+      }
+      rc = prollyMutMapDeleteEntry(pCur->pMutMap, pFound);
+      if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+      goto finish_delete;
+    }
+  }
+
+  if( prollyHashIsEmpty(&pTE->root) ){
+    *pRes = 1;
+    return SQLITE_OK;
+  }
+
+  if( bCanDefer && !pCur->isTableRoot && pCur->pgnoRoot>1
+   && pMap && pMap->nEntries>0 ){
+    pCur->pBtree->bTxnWrote = 1;
+    rc = prollyPrepareCursorWrite(pCur);
+    if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+    if( pCur->pBt->nIncrblobCur ){
+      prollyInvalidateIncrblobCursorsByKey(pCur->pBt, pCur->pgnoRoot, aKey, nKey);
+    }
+    pMap = pCur->pMutMap;
+    rc = prollyMutMapDeleteAbsentEntryHint(
+        pMap, aKey, nKey, 0, keyHash, hashSlot, hashGen, &pDelEntry);
+    if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+    if( pDelEntry && !pDelEntry->bNeedVerify ){
+      pDelEntry->bNeedVerify = 1;
+      pMap->nNeedVerify++;
+      pCur->pBtree->bHasDeferredVerify = 1;
+    }
+  }else{
+    int treeRes = 0;
+    if( prollyHashCompare(&pCur->pCur.root, &pTE->root)!=0 ){
+      prollyCursorClose(&pCur->pCur);
+      prollyCursorInit(&pCur->pCur, pCur->pBt->pStore, &pCur->pBt->cache,
+                       &pTE->root, pTE->flags);
+      prollyCursorAllowSparse(&pCur->pCur, 1);
+      pCur->pCur.bAllowPrefix = 1;
+    }
+    rc = prollyCursorSeekBlob(&pCur->pCur, aKey, nKey, &treeRes);
+    if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+    if( treeRes!=0 ){
+      *pRes = 1;
+      return SQLITE_OK;
+    }
+    pCur->pBtree->bTxnWrote = 1;
+    rc = prollyPrepareCursorWrite(pCur);
+    if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+    if( pCur->pBt->nIncrblobCur ){
+      prollyInvalidateIncrblobCursorsByKey(pCur->pBt, pCur->pgnoRoot, aKey, nKey);
+    }
+    pMap = pCur->pMutMap;
+    rc = prollyMutMapDeleteAbsentEntryHint(
+        pMap, aKey, nKey, 0, keyHash, hashSlot, hashGen, &pDelEntry);
+    if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+    if( pDelEntry && pMap==pTE->pPending ){
+      prollyMutMapNoteInTree(pMap, pDelEntry, &pTE->root);
+    }
+  }
+
+finish_delete:
+  pCur->deferredMergedSeek = 0;
+  CLEAR_CACHED_PAYLOAD(pCur);
+  CLEAR_CACHED_SEEK_KEY(pCur);
+  pCur->curFlags &= ~(BTCF_ValidNKey|BTCF_AtLast);
+  pCur->mmActive = 0;
+  pCur->eState = CURSOR_INVALID;
+  if( pCur->pgnoRoot<=1 || mutMapShouldDrain(pCur) ){
+    rc = prollyFlushAndRebindAfterDelete(pCur);
+    if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+  }
+  *pRes = 0;
+  return SQLITE_OK;
+}
+
+int doltliteBtreeVerifyIdxDeletes(Btree *p){
+  int i, rc;
+  if( !btreeIsProlly(p) || !p->bHasDeferredVerify ) return SQLITE_OK;
+  for(i=0; i<p->cat.n; i++){
+    struct TableEntry *pTE = &p->cat.a[i];
+    ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
+    if( pMap && pMap->nNeedVerify>0 ){
+      rc = prollyVerifyMutMapDeletes(p->pBt, &pTE->root, pTE->flags, pMap);
+      if( rc!=SQLITE_OK ) return btreeReadResult(p, rc);
+    }
+  }
+  p->bHasDeferredVerify = 0;
+  return SQLITE_OK;
+}
+
+int doltliteBtreeVerifyAllIdxDeletes(sqlite3 *db){
+  int i, rc;
+  if( !db ) return SQLITE_OK;
+  for(i=0; i<db->nDb; i++){
+    Btree *pBt = db->aDb[i].pBt;
+    if( pBt && btreeIsProlly(pBt) && pBt->bHasDeferredVerify ){
+      rc = doltliteBtreeVerifyIdxDeletes(pBt);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+  return SQLITE_OK;
+}
+
+int doltliteBtreeVerifyCursorIdxDeletes(BtCursor *pCur){
+  struct TableEntry *pTE;
+  ProllyMutMap *pMap;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps
+   || !pCur->pBtree || !pCur->pBtree->bHasDeferredVerify
+   || pCur->curIntKey || pCur->isTableRoot ){
+    return SQLITE_OK;
+  }
+  pTE = cursorTableEntry(pCur);
+  pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+  if( !pMap || pMap->nNeedVerify<=0 ) return SQLITE_OK;
+  return btreeReadResult(pCur->pBtree,
+      prollyVerifyMutMapDeletes(pCur->pBt, &pTE->root, pTE->flags, pMap));
 }
 
 #endif /* DOLTLITE_PROLLY */

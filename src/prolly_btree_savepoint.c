@@ -939,6 +939,14 @@ static int rollbackNamedSavepoint(Btree *p, BtShared *pBt, int iSavepoint){
     freeSavepointTables(&p->aSavepointTables[j]);
   }
   p->nSavepoint = iSavepoint;
+  if( p->bHasDeferredVerify ){
+    int k, bAny = 0;
+    for(k=0; k<p->cat.n; k++){
+      ProllyMutMap *pM = (ProllyMutMap*)p->cat.a[k].pPending;
+      if( pM && pM->nNeedVerify>0 ){ bAny = 1; break; }
+    }
+    p->bHasDeferredVerify = (u8)bAny;
+  }
   for(pC=pBt->pCursor; pC; pC=pC->pNext){
     struct TableEntry *pTE;
     if( pC->pBtree!=p ) continue;
@@ -985,6 +993,14 @@ static int releaseSavepointsFrom(Btree *p, int iSavepoint){
     freeSavepointTables(&p->aSavepointTables[j]);
   }
   p->nSavepoint = iSavepoint;
+  if( p->bHasDeferredVerify ){
+    int k, bAny = 0;
+    for(k=0; k<p->cat.n; k++){
+      ProllyMutMap *pM = (ProllyMutMap*)p->cat.a[k].pPending;
+      if( pM && pM->nNeedVerify>0 ){ bAny = 1; break; }
+    }
+    p->bHasDeferredVerify = (u8)bAny;
+  }
   return SQLITE_OK;
 }
 

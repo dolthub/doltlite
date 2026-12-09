@@ -634,6 +634,14 @@ int sqlite3BtreeIntegrityCheck(
     if( pzOut ) *pzOut = 0;
     return SQLITE_OK;
   }
+  if( p->bHasDeferredVerify ){
+    rc = doltliteBtreeVerifyIdxDeletes(p);
+    if( rc!=SQLITE_OK ){
+      if( pnErr ) *pnErr = 1;
+      if( pzOut ) *pzOut = 0;
+      return rc;
+    }
+  }
   pBt = p->pBt;
 
   memset(&ctx, 0, sizeof(ctx));
@@ -731,5 +739,153 @@ integrity_done:
   sqlite3_free(ctx.zSourceMsg);
 
   return SQLITE_OK;
+}
+
+static SQLITE_INLINE void verifyNodeKey(
+  const ProllyNode *pNode, int i, const u8 **ppK, int *pnK
+){
+  if( pNode->fixedKeyLen ){
+    *ppK = pNode->pKeyData + (size_t)i * (size_t)pNode->fixedKeyLen;
+    *pnK = (int)pNode->fixedKeyLen;
+  }else{
+    prollyBtreeNodeKeyInline(pNode, i, ppK, pnK);
+  }
+}
+
+static int verifyLeafBsearch(
+  const ProllyNode *pNode, int lo, int hi, const u8 *pKey, int nKey, int *pIdx
+){
+  const u8 *pTk;
+  int nTk;
+  while( lo < hi ){
+    int mid = lo + ((hi - lo) >> 1);
+    verifyNodeKey(pNode, mid, &pTk, &nTk);
+    if( prollyKeyCmpFast(pTk, nTk, pKey, nKey) < 0 ) lo = mid + 1;
+    else hi = mid;
+  }
+  verifyNodeKey(pNode, lo, &pTk, &nTk);
+  if( prollyKeyCmpFast(pTk, nTk, pKey, nKey)!=0 ) return SQLITE_CORRUPT_INDEX;
+  *pIdx = lo;
+  return SQLITE_OK;
+}
+
+static int verifySortedLeafWalk(
+  ProllyCursor *pCur, ProllyMutMap *pMap, const int *aPhys, int nV
+){
+  int k, rc, res = 0;
+  ProllyMutMapEntry *e = &pMap->aEntries[aPhys[0]];
+  rc = prollyCursorSeekBlob(pCur, e->pKey, e->nKey, &res);
+  if( rc!=SQLITE_OK ) return rc;
+  if( res!=0 ) return SQLITE_CORRUPT_INDEX;
+
+  for(k=1; k<nV; k++){
+    ProllyCursorLevel *pLev = &pCur->aLevel[pCur->iLevel];
+    const ProllyNode *pNode = &pLev->pEntry->node;
+    int idx = pLev->idx, nItems = (int)pNode->nItems, nTk, cmp;
+    const u8 *pTk;
+    e = &pMap->aEntries[aPhys[k]];
+
+    if( idx + 1 < nItems ){
+      verifyNodeKey(pNode, idx + 1, &pTk, &nTk);
+      cmp = prollyKeyCmpFast(pTk, nTk, e->pKey, e->nKey);
+      if( cmp==0 ){ pLev->idx = idx + 1; continue; }
+      if( cmp>0 ) return SQLITE_CORRUPT_INDEX;
+      verifyNodeKey(pNode, nItems - 1, &pTk, &nTk);
+      if( prollyKeyCmpFast(e->pKey, e->nKey, pTk, nTk)<=0 ){
+        rc = verifyLeafBsearch(pNode, idx + 2, nItems - 1,
+                               e->pKey, e->nKey, &pLev->idx);
+        if( rc!=SQLITE_OK ) return rc;
+        continue;
+      }
+    }
+
+    pLev->idx = nItems - 1;
+    rc = prollyCursorNext(pCur);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !prollyCursorIsValid(pCur) ) return SQLITE_CORRUPT_INDEX;
+    pLev = &pCur->aLevel[pCur->iLevel];
+    pNode = &pLev->pEntry->node;
+    nItems = (int)pNode->nItems;
+    verifyNodeKey(pNode, 0, &pTk, &nTk);
+    cmp = prollyKeyCmpFast(pTk, nTk, e->pKey, e->nKey);
+    if( cmp==0 ) continue;
+    if( cmp>0 ) return SQLITE_CORRUPT_INDEX;
+    verifyNodeKey(pNode, nItems - 1, &pTk, &nTk);
+    if( prollyKeyCmpFast(e->pKey, e->nKey, pTk, nTk)<=0 ){
+      rc = verifyLeafBsearch(pNode, 1, nItems - 1,
+                             e->pKey, e->nKey, &pLev->idx);
+      if( rc!=SQLITE_OK ) return rc;
+      continue;
+    }
+
+    rc = prollyCursorSeekBlob(pCur, e->pKey, e->nKey, &res);
+    if( rc!=SQLITE_OK ) return rc;
+    if( res!=0 ) return SQLITE_CORRUPT_INDEX;
+  }
+  return SQLITE_OK;
+}
+
+int prollyVerifyMutMapDeletes(
+  BtShared *pBt, const ProllyHash *pRoot, u8 flags, ProllyMutMap *pMap
+){
+  ProllyCursor cur;
+  int rc = SQLITE_OK, i, nV = 0, bSorted = 1;
+  int *aPhys = 0;
+  if( !pMap || pMap->nNeedVerify<=0 ) return SQLITE_OK;
+  if( prollyHashIsEmpty(pRoot) ) return SQLITE_CORRUPT_INDEX;
+
+  prollyCursorInit(&cur, pBt->pStore, &pBt->cache, pRoot, flags);
+  prollyCursorAllowSparse(&cur, 1);
+  cur.bAllowPrefix = 1;
+
+  if( pMap->nNeedVerify<=16 ){
+    for(i=0; i<pMap->nEntries && pMap->nNeedVerify>0; i++){
+      ProllyMutMapEntry *e = &pMap->aEntries[i];
+      int res = 0;
+      if( !e->bNeedVerify ) continue;
+      rc = prollyCursorSeekBlob(&cur, e->pKey, e->nKey, &res);
+      if( rc!=SQLITE_OK ) break;
+      if( res!=0 ){ rc = SQLITE_CORRUPT_INDEX; break; }
+      e->bNeedVerify = 0;
+      pMap->nNeedVerify--;
+      if( e->op==PROLLY_EDIT_DELETE ) prollyMutMapNoteInTree(pMap, e, pRoot);
+    }
+    prollyCursorClose(&cur);
+    return rc;
+  }
+
+  aPhys = sqlite3_malloc64((u64)pMap->nNeedVerify * sizeof(int));
+  if( !aPhys ){ prollyCursorClose(&cur); return SQLITE_NOMEM; }
+  for(i=0; i<pMap->nEntries && nV<pMap->nNeedVerify; i++){
+    ProllyMutMapEntry *e = &pMap->aEntries[i];
+    if( !e->bNeedVerify ) continue;
+    if( bSorted && nV>0 ){
+      ProllyMutMapEntry *pPrev = &pMap->aEntries[aPhys[nV-1]];
+      if( pPrev->keyPrefix>e->keyPrefix
+       || (pPrev->keyPrefix==e->keyPrefix
+           && prollyKeyCmpFast(pPrev->pKey, pPrev->nKey,
+                               e->pKey, e->nKey)>0) ){
+        bSorted = 0;
+      }
+    }
+    aPhys[nV++] = i;
+  }
+  if( nV>0 ){
+    if( !bSorted ) rc = prollyMutMapSortSubset(pMap, aPhys, nV);
+    if( rc==SQLITE_OK ) rc = verifySortedLeafWalk(&cur, pMap, aPhys, nV);
+    if( rc==SQLITE_OK ){
+      for(i=0; i<nV; i++){
+        ProllyMutMapEntry *e = &pMap->aEntries[aPhys[i]];
+        e->bNeedVerify = 0;
+        if( e->op==PROLLY_EDIT_DELETE ) prollyMutMapNoteInTree(pMap, e, pRoot);
+      }
+      pMap->nNeedVerify = 0;
+    }
+  }else{
+    pMap->nNeedVerify = 0;
+  }
+  sqlite3_free(aPhys);
+  prollyCursorClose(&cur);
+  return rc;
 }
 #endif

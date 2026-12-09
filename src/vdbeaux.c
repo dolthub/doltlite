@@ -14,6 +14,9 @@
 */
 #include "sqliteInt.h"
 #include "vdbeInt.h"
+#ifdef DOLTLITE_PROLLY
+int doltliteBtreeVerifyAllIdxDeletes(sqlite3*);
+#endif
 
 /* Forward references */
 static void freeEphemeralFunction(sqlite3 *db, FuncDef *pDef);
@@ -3616,6 +3619,33 @@ int sqlite3VdbeHalt(Vdbe *p){
     }else{
       mrc = isSpecialError = 0;
     }
+#ifdef DOLTLITE_PROLLY
+    if( !p->readOnly
+     && (p->rc==SQLITE_OK
+         || (!isSpecialError
+             && (p->errorAction==OE_Fail
+                 || (p->rc&0xff)==SQLITE_CONSTRAINT))) ){
+      int vrc = doltliteBtreeVerifyAllIdxDeletes(db);
+      if( vrc!=SQLITE_OK ){
+        if( vrc==SQLITE_CORRUPT_INDEX ){
+          vrc = sqlite3ReportError(
+              SQLITE_CORRUPT_INDEX, __LINE__, "index corruption");
+        }
+        p->rc = vrc;
+        p->errorAction = OE_Abort;
+        sqlite3SystemError(db, vrc);
+        if( vrc!=SQLITE_IOERR_NOMEM ){
+          sqlite3VdbeError(p, "%s", sqlite3ErrStr(vrc));
+        }
+        mrc = p->rc & 0xff;
+        isSpecialError = mrc==SQLITE_NOMEM
+                      || mrc==SQLITE_IOERR
+                      || mrc==SQLITE_INTERRUPT
+                      || mrc==SQLITE_FULL
+                      || mrc==SQLITE_TOOBIG;
+      }
+    }
+#endif
     if( isSpecialError ){
       /* If the query was read-only and the error code is SQLITE_INTERRUPT
       ** or SQLITE_TOOBIG, no rollback is necessary. Otherwise, at least a
