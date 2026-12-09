@@ -1910,6 +1910,39 @@ static int valueFromExpr(
       if( op==TK_INTEGER && 0==sqlite3DecOrHexToI64(pExpr->u.zToken, &iVal) ){
         sqlite3VdbeMemSetInt64(pVal, iVal*negInt);
       }else{
+#ifdef DOLTLITE_PROLLY
+        if( op==TK_STRING ){
+          const char *zTok = pExpr->u.zToken;
+          assert( zNeg[0]=='\0' );
+          if( zTok[0]=='\0' ){
+            if( pVal->szMalloc ) sqlite3VdbeMemRelease(pVal);
+            pVal->z = "";
+            pVal->n = 0;
+            pVal->flags = MEM_Str|MEM_Term|MEM_Static;
+            pVal->enc = SQLITE_UTF8;
+            if( enc!=SQLITE_UTF8 ){
+              rc = sqlite3VdbeChangeEncoding(pVal, enc);
+            }
+            *ppVal = pVal;
+            return rc;
+          }
+          zVal = sqlite3DbStrDup(db, zTok);
+          if( zVal==0 ) goto no_mem;
+          sqlite3ValueSetStr(pVal, -1, zVal, SQLITE_UTF8, SQLITE_DYNAMIC);
+        }else if( op==TK_FLOAT && zNeg[0]=='\0' ){
+          sqlite3AtoF(pExpr->u.zToken, &pVal->u.r);
+          pVal->flags = MEM_Real;
+        }else{
+          zVal = sqlite3MPrintf(db, "%s%s", zNeg, pExpr->u.zToken);
+          if( zVal==0 ) goto no_mem;
+          sqlite3ValueSetStr(pVal, -1, zVal, SQLITE_UTF8, SQLITE_DYNAMIC);
+          if( op==TK_FLOAT ){
+            assert( pVal && pVal->z && pVal->flags==(MEM_Str|MEM_Term) );
+            sqlite3AtoF(pVal->z, &pVal->u.r);
+            pVal->flags = MEM_Real;
+          }
+        }
+#else
         zVal = sqlite3MPrintf(db, "%s%s", zNeg, pExpr->u.zToken);
         if( zVal==0 ) goto no_mem;
         sqlite3ValueSetStr(pVal, -1, zVal, SQLITE_UTF8, SQLITE_DYNAMIC);
@@ -1918,6 +1951,7 @@ static int valueFromExpr(
           sqlite3AtoF(pVal->z, &pVal->u.r);
           pVal->flags = MEM_Real;
         }
+#endif
       }
     }
     if( affinity==SQLITE_AFF_BLOB ){
