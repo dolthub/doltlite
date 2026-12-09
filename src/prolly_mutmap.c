@@ -358,6 +358,26 @@ static int mutmapSortOrder(ProllyMutMap *mm){
   return SQLITE_OK;
 }
 
+int prollyMutMapSortSubset(ProllyMutMap *mm, int *aPhys, int n){
+  OrderPair *scratch;
+  i64 need;
+  int i;
+  if( n<=1 ) return SQLITE_OK;
+  need = (n>=MUTMAP_RADIX_SORT_MIN ? (i64)n*2 : (i64)n) * (i64)sizeof(OrderPair);
+  if( need > 0x7fffffff ) return SQLITE_NOMEM;
+  if( (i64)mm->nSortScratchBytes < need ){
+    void *p = sqlite3_realloc64(mm->aSortScratch, (u64)need);
+    if( !p ) return SQLITE_NOMEM;
+    mm->aSortScratch = p; mm->nSortScratchBytes = (int)need;
+  }
+  scratch = (OrderPair*)mm->aSortScratch;
+  for(i=0; i<n; i++){ scratch[i].prefix = mm->aEntries[aPhys[i]].keyPrefix; scratch[i].phys = aPhys[i]; scratch[i].pad = 0; }
+  if( n>=MUTMAP_RADIX_SORT_MIN ) mutmapSortPrefixes(mm, scratch, scratch+n, n, 8);
+  else mutmapQuickSort(mm, scratch, 0, n-1);
+  for(i=0; i<n; i++) aPhys[i] = scratch[i].phys;
+  return SQLITE_OK;
+}
+
 static int encodeLevel(ProllyMutMap *mm, int level){
   if( level<=0 ) return 0;
   return level + mm->levelBase;
@@ -391,7 +411,7 @@ static int copyEntryData(
   int valLen = (pVal && nVal>0) ? nVal : 0;
 
   e->bValHeap = 0;
-  e->bInTree = 0;
+  e->bInTree = 0; e->bNeedVerify = 0;
   e->keyPrefix = keyPrefix;
   e->pKey = 0;
   e->nKey = 0;
@@ -1392,9 +1412,8 @@ int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
     }
     for(i=0; i<oldN; i++){
       if( decodeLevel(mm, mm->aEntries[i].bornAt) >= level ){
-        if( mm->aEntries[i].op==PROLLY_EDIT_INSERT ){
-          mm->nInserts--;
-        }
+        if( mm->aEntries[i].op==PROLLY_EDIT_INSERT ) mm->nInserts--;
+        if( mm->aEntries[i].bNeedVerify ) mm->nNeedVerify--;
         freeEntryData(&mm->aEntries[i]);
         if( bUsePos ) mm->aPos[i] = -1;
       }else{
@@ -1719,7 +1738,7 @@ void prollyMutMapClear(ProllyMutMap *mm){
     mm->bHasValHeap = 0;
   }
   mm->nEntries = 0;
-  mm->nInserts = 0;
+  mm->nInserts = 0; mm->nNeedVerify = 0;
   mm->bHasDelete = 0;
   mm->iOrderGap = 0;
   mm->orderIdentity = 0;

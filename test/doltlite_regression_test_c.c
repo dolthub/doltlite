@@ -26719,6 +26719,210 @@ static void run_merged_scan_cursor_insert_and_cached_hashslot(void){
   removeDbFiles(zPath);
 }
 
+static int corruptIndexDropNthKey(sqlite3 *db, const char *zIdxName, int nSkip){
+  char zSql[256];
+  Pgno iRoot;
+  Btree *pBt = db->aDb[0].pBt;
+  struct TableEntry *pTE;
+  ProllyCursor cur;
+  ProllyMutMap mm;
+  const u8 *pKey = 0;
+  int nKey = 0, res = 0, rc, i;
+
+  sqlite3_snprintf(sizeof(zSql), zSql,
+      "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='%s'",
+      zIdxName);
+  iRoot = (Pgno)queryInt64(db, zSql);
+  if( iRoot<=1 ) return SQLITE_ERROR;
+  rc = sqlite3BtreeBeginTrans(pBt, 1, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  pTE = findTable(pBt, iRoot);
+  if( !pTE ){
+    sqlite3BtreeRollback(pBt, SQLITE_ABORT, 0);
+    return SQLITE_ERROR;
+  }
+  prollyCursorInit(&cur, pBt->pBt->pStore, &pBt->pBt->cache,
+                   &pTE->root, pTE->flags);
+  rc = prollyCursorFirst(&cur, &res);
+  for(i=0; rc==SQLITE_OK && res==0 && i<nSkip; i++){
+    rc = prollyCursorNext(&cur);
+    if( rc==SQLITE_OK && !prollyCursorIsValid(&cur) ) res = 1;
+  }
+  if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
+    u8 *pCopy;
+    prollyCursorKey(&cur, &pKey, &nKey);
+    pCopy = sqlite3_malloc(nKey);
+    if( !pCopy ){
+      rc = SQLITE_NOMEM;
+    }else{
+      memcpy(pCopy, pKey, nKey);
+      prollyCursorClose(&cur);
+      prollyMutMapInitMode(&mm, 0, 0);
+      rc = prollyMutMapDelete(&mm, pCopy, nKey, 0);
+      if( rc==SQLITE_OK ){
+        rc = applyMutMapToTableRoot(pBt->pBt, pTE, &mm);
+      }
+      prollyMutMapFree(&mm);
+      sqlite3_free(pCopy);
+      if( rc==SQLITE_OK ){
+        pBt->bTxnWrote = 1;
+        rc = sqlite3BtreeCommit(pBt);
+      }else{
+        sqlite3BtreeRollback(pBt, rc, 0);
+      }
+      return rc;
+    }
+  }
+  prollyCursorClose(&cur);
+  sqlite3BtreeRollback(pBt, SQLITE_ABORT, 0);
+  return rc!=SQLITE_OK ? rc : SQLITE_NOTFOUND;
+}
+
+static void run_fused_idxdelete_deferred_verify(void){
+  char zPath[256];
+  sqlite3 *db = 0;
+  int rc, i;
+
+  printf("=== Fused IdxDelete, Deferred Verify & Elided MakeRecord Test ===\n\n");
+  snprintf(zPath, sizeof(zPath), "%s/fused_idxdel.db", DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+
+  /* (a) Valid multi-index UPDATE PK (clustered text PK, composite WITHOUT ROWID,
+  **     INTEGER PK, >16 batch-sorted & <=16 small-K, NULLs, >128B, REAL, zeroblob) */
+  check("fidv_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("fidv_setup", execSql(db,
+    "CREATE TABLE t(id TEXT PRIMARY KEY, k INT, grp INT, v TEXT);"
+    "CREATE INDEX t_k ON t(k);"
+    "CREATE INDEX t_g ON t(grp);"
+    "CREATE INDEX t_gv ON t(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<80) "
+    "INSERT INTO t SELECT printf('r%04d', i), i, (i*17)%13, "
+    "  CASE WHEN i%10=0 THEN NULL WHEN i%11=0 THEN printf('%0140d', i) "
+    "       ELSE printf('v%04d', (i*31)%97) END FROM c;"
+    "CREATE TABLE tc(k1 TEXT, k2 INT, grp INT, v TEXT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;"
+    "CREATE INDEX tc_g ON tc(grp);"
+    "CREATE INDEX tc_gv ON tc(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<60) "
+    "INSERT INTO tc SELECT printf('c%04d', i), i, (i*7)%11, printf('w%04d', i) FROM c;"
+    "CREATE TABLE ti(id INTEGER PRIMARY KEY, k INT, v TEXT);"
+    "CREATE INDEX ti_k ON ti(k);"
+    "CREATE INDEX ti_v ON ti(v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<50) "
+    "INSERT INTO ti SELECT i, (i*13)%19, printf('iv%04d', i) FROM c;"
+    "CREATE TABLE other(id INTEGER PRIMARY KEY, note TEXT);")==SQLITE_OK);
+
+  /* Multi-index PK rewrite (both autocommit and explicit txn) */
+  check("fidv_upd_t_ac", execSql(db,
+    "UPDATE t SET id = printf('r%04d', k + 1000);")==SQLITE_OK);
+  check("fidv_upd_t_cnt", queryInt64(db, "SELECT count(*) FROM t")==80);
+  check("fidv_upd_t_idx_g",
+        queryInt64(db, "SELECT count(*) FROM t INDEXED BY t_g WHERE grp=0")==
+        queryInt64(db, "SELECT count(*) FROM t NOT INDEXED WHERE grp=0"));
+  check("fidv_upd_t_idx_null",
+        queryInt64(db, "SELECT count(*) FROM t INDEXED BY t_gv WHERE v IS NULL")==8);
+  check("fidv_upd_t_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  check("fidv_upd_tc_txn", execSql(db,
+    "BEGIN;"
+    "UPDATE tc SET k1 = printf('n%04d', k2 + 500);"
+    "COMMIT;")==SQLITE_OK);
+  check("fidv_upd_tc_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (d) Savepoint rollback of deferred deletes */
+  check("fidv_sp_rb", execSql(db,
+    "BEGIN;"
+    "SAVEPOINT s1;"
+    "UPDATE t SET id = id || '_sp';"
+    "ROLLBACK TO s1;"
+    "RELEASE s1;"
+    "COMMIT;")==SQLITE_OK);
+  check("fidv_sp_rb_unchanged",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_sp'")==0);
+  check("fidv_sp_rb_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (e) Delete-then-reinsert of same key in same statement */
+  check("fidv_cyclic_valid", execSql(db,
+    "UPDATE t SET grp = grp, v = v;")==SQLITE_OK);
+  check("fidv_cyclic_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (c) Same-statement read barrier (valid DB: subquery reads secondary index) */
+  check("fidv_read_barrier_valid", execSql(db,
+    "UPDATE ti SET k = k + 100, v = 'c' || (SELECT count(*) FROM ti t2 INDEXED BY ti_k WHERE t2.k >= 0);")==SQLITE_OK);
+  check("fidv_read_barrier_valid_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (f) Inline ProllyMutMap reuse across 20 autocommits */
+  for(i=1; i<=20; i++){
+    char zU[128];
+    sqlite3_snprintf(sizeof(zU), zU,
+        "UPDATE ti SET k = k + 1 WHERE id = %d;", i);
+    check("fidv_ac_reuse", execSql(db, zU)==SQLITE_OK);
+  }
+  check("fidv_ac_reuse_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (b) Corrupt secondary index MUST return SQLITE_CORRUPT_INDEX and roll back! */
+  /* Corrupt middle entry (30th key of t_gv -> batch-sorted path > 16) */
+  check("fidv_corrupt_mid", corruptIndexDropNthKey(db, "t_gv", 30)==SQLITE_OK);
+
+  /* b1: autocommit UPDATE rolls back all rows and returns SQLITE_CORRUPT_INDEX */
+  rc = sqlite3_exec(db, "UPDATE t SET id = id || '_bad';", 0, 0, 0);
+  check("fidv_corrupt_ac_rc", rc==SQLITE_CORRUPT_INDEX || (rc&0xff)==SQLITE_CORRUPT);
+  check("fidv_corrupt_ac_extrc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_ac_rb",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_bad'")==0);
+
+  /* b2: explicit BEGIN txn: prior statement preserved, corrupt UPDATE rolled back! */
+  check("fidv_corrupt_txn_begin", execSql(db,
+    "BEGIN; INSERT INTO other VALUES(1, 'keep');")==SQLITE_OK);
+  rc = sqlite3_exec(db, "UPDATE t SET id = id || '_bad2';", 0, 0, 0);
+  check("fidv_corrupt_txn_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_txn_rb_t",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_bad2'")==0);
+  check("fidv_corrupt_txn_keep_other",
+        queryInt64(db, "SELECT count(*) FROM other WHERE note='keep'")==1);
+  check("fidv_corrupt_txn_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* b3: UPDATE OR FAIL on corrupt index must still return SQLITE_CORRUPT_INDEX and roll back */
+  rc = sqlite3_exec(db, "UPDATE OR FAIL t SET id = id || '_fail';", 0, 0, 0);
+  check("fidv_corrupt_or_fail_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_or_fail_rb",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_fail'")==0);
+
+  /* b4: Delete-then-reinsert of same missing key MUST STILL return SQLITE_CORRUPT_INDEX! */
+  rc = sqlite3_exec(db, "UPDATE t SET grp = grp, v = v;", 0, 0, 0);
+  check("fidv_corrupt_reinsert_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+
+  /* b5: Same-statement read barrier on corrupt index MUST return SQLITE_CORRUPT_INDEX! */
+  rc = sqlite3_exec(db,
+    "UPDATE t SET id = id || '_rb', k = (SELECT count(*) FROM t t2 INDEXED BY t_gv WHERE t2.grp >= 0);",
+    0, 0, 0);
+  check("fidv_corrupt_read_barrier_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_read_barrier_rb",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_rb'")==0);
+
+  /* b6: Small-K (<= 16) corrupt index (drop 3rd key of tc_g, update 6 rows) */
+  check("fidv_corrupt_smallk", corruptIndexDropNthKey(db, "tc_g", 2)==SQLITE_OK);
+  rc = sqlite3_exec(db, "UPDATE tc SET grp = grp + 100 WHERE grp = 0;", 0, 0, 0);
+  check("fidv_corrupt_smallk_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_smallk_rb",
+        queryInt64(db, "SELECT count(*) FROM tc WHERE grp >= 100")==0);
+
+  /* b7: Corrupt LAST key of ti_k (edge case at end of leaf walk!) */
+  check("fidv_corrupt_last", corruptIndexDropNthKey(db, "ti_k", 49)==SQLITE_OK);
+  rc = sqlite3_exec(db, "UPDATE ti SET k = k + 1000;", 0, 0, 0);
+  check("fidv_corrupt_last_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_last_rb",
+        queryInt64(db, "SELECT count(*) FROM ti WHERE k >= 1000")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -27052,7 +27256,8 @@ static const RegressionCase aCases[] = {
   { "storage_io_lock_fstat", "Storage IO Large Write, Fast Lock, and Fstat Snapshot Test", run_storage_io_lock_fstat },
   { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask },
   { "update_pk_noconflict_skip_and_stack_unpacked", "Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test", run_update_pk_noconflict_skip_and_stack_unpacked },
-  { "merged_scan_cursor_insert_and_cached_hashslot", "Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test", run_merged_scan_cursor_insert_and_cached_hashslot }
+  { "merged_scan_cursor_insert_and_cached_hashslot", "Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test", run_merged_scan_cursor_insert_and_cached_hashslot },
+  { "fused_idxdelete_deferred_verify", "Fused IdxDelete, Deferred Verify & Elided MakeRecord Test", run_fused_idxdelete_deferred_verify }
 };
 
 static int run_case_by_name(const char *zName){

@@ -343,6 +343,7 @@ struct Btree {
   u8 bSchemaChangedTxn;
   u8 bMasterRootChangedTxn;
   u8 bTxnWrote;
+  u8 bHasDeferredVerify;
   u8 bTxnCheckout;
   /* Branches an in-transaction checkout left with uncommitted writes, and
   ** the catalog the session arrived on. Each entry is the name, a tab, the
@@ -881,6 +882,10 @@ int doltliteBtreeNocaseNulInsert(BtCursor*, const u8*, int);
 int doltliteBtreeNumericDescInsert(BtCursor*, const u8*, int);
 void doltliteBtreeDropOrderMemos(Btree*);
 int flushAllPending(Btree*, BtShared*, Pgno);
+int prollyPrepareCursorWrite(BtCursor *pCur);
+int prollyFlushAndRebindAfterDelete(BtCursor *pCur);
+int prollyVerifyMutMapDeletes(BtShared *pBt, const ProllyHash *pRoot,
+                              u8 flags, ProllyMutMap *pMap);
 void doltliteBtreeReleasePresence(Btree *p);
 int flushDeferredEdits(Btree*, BtShared*);
 int saveAllCursors(Btree*, BtShared*, Pgno, BtCursor*);
@@ -959,6 +964,10 @@ static SQLITE_INLINE int prollyMutateTableRoot(
 ){
   ProllyMutator mut;
   int rc;
+  if( pEdits && pEdits->nNeedVerify>0 ){
+    rc = prollyVerifyMutMapDeletes(pBt, pOldRoot, flags, pEdits);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   memset(&mut, 0, sizeof(mut));
   mut.pStore = pBt->pStore;
   mut.pCache = &pBt->cache;
@@ -1117,7 +1126,12 @@ static SQLITE_INLINE int sortKeyFromMemBinaryAscLocal(
   for(i = 0; i < nField; i++){
     const Mem *pM = &aMem[i];
     u16 flags = pM->flags;
-    if( (flags & (MEM_Null|MEM_Real|MEM_IntReal|MEM_Zero))!=0 ){
+    if( flags & MEM_Null ){
+      if( pOutEnd - d < 1 ) return SQLITE_NOTFOUND;
+      *d++ = SORTKEY_NULL;
+      continue;
+    }
+    if( (flags & (MEM_Real|MEM_IntReal|MEM_Zero))!=0 ){
       return SQLITE_NOTFOUND;
     }
     if( flags & MEM_Int ){

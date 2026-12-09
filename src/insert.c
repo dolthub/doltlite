@@ -1981,6 +1981,31 @@ static int doltliteIndexKeyIsBinary(Index *pIdx){
   }
   return 1;
 }
+static int doltliteCanElideIndexMakeRecord(
+  sqlite3 *db, Table *pTab, Index *pIdx
+){
+  int i;
+  if( doltliteTableUsesOrig(db, pTab) ) return 0;
+  if( IsPrimaryKeyIndex(pIdx) ) return 0;
+  if( pIdx->onError!=OE_None ) return 0;
+  if( pIdx->pPartIdxWhere || pIdx->bHasExpr || pIdx->aColExpr ) return 0;
+  if( pIdx->uniqNotNull ) return 0;
+  for(i=0; i<pIdx->nColumn; i++){
+    int iCol;
+    if( pIdx->aSortOrder[i]!=SQLITE_SO_ASC ) return 0;
+    if( pIdx->azColl[i]!=0
+     && sqlite3StrICmp(pIdx->azColl[i], sqlite3StrBINARY)!=0 ){
+      return 0;
+    }
+    iCol = pIdx->aiColumn[i];
+    if( (pTab->tabFlags & TF_Strict)==0
+     && iCol>=0 && iCol<pTab->nCol
+     && pTab->aCol[iCol].affinity==SQLITE_AFF_REAL ){
+      return 0;
+    }
+  }
+  return 1;
+}
 #endif
 /*
 ** Generate code to do constraint checks prior to an INSERT or an UPDATE
@@ -2660,20 +2685,30 @@ void sqlite3GenerateConstraintChecks(
         VdbeComment((v, "%s", pTab->aCol[iField].zCnName));
       }
     }
+#ifdef DOLTLITE_PROLLY
+    if( !doltliteCanElideIndexMakeRecord(db, pTab, pIdx) ){
+      sqlite3VdbeAddOp3(v, OP_MakeRecord, regIdx, pIdx->nColumn, aRegIdx[ix]);
+      VdbeComment((v, "for %s", pIdx->zName));
+      /* Store an integral REAL as CREATE INDEX does (an integer), not as the
+      ** float OP_Affinity left in the register. */
+      if( (pTab->tabFlags & TF_Strict)==0 && !doltliteTableUsesOrig(db, pTab) ){
+        doltliteRealAffinityOnly(v, sqlite3IndexAffinityStr(db, pIdx),
+                                 pTab, pIdx);
+      }
+#ifdef SQLITE_ENABLE_NULL_TRIM
+      if( pIdx->idxType==SQLITE_IDXTYPE_PRIMARYKEY ){
+        sqlite3SetMakeRecordP5(v, pIdx->pTable);
+      }
+#endif
+    }
+#else
     sqlite3VdbeAddOp3(v, OP_MakeRecord, regIdx, pIdx->nColumn, aRegIdx[ix]);
     VdbeComment((v, "for %s", pIdx->zName));
-#ifdef DOLTLITE_PROLLY
-    /* Store an integral REAL as CREATE INDEX does (an integer), not as the
-    ** float OP_Affinity left in the register. */
-    if( (pTab->tabFlags & TF_Strict)==0 && !doltliteTableUsesOrig(db, pTab) ){
-      doltliteRealAffinityOnly(v, sqlite3IndexAffinityStr(db, pIdx),
-                               pTab, pIdx);
-    }
-#endif
 #ifdef SQLITE_ENABLE_NULL_TRIM
     if( pIdx->idxType==SQLITE_IDXTYPE_PRIMARYKEY ){
       sqlite3SetMakeRecordP5(v, pIdx->pTable);
     }
+#endif
 #endif
     sqlite3VdbeReleaseRegisters(pParse, regIdx, pIdx->nColumn, 0, 0);
 

@@ -30,6 +30,7 @@ struct ProllyMutMapEntry {
   u8 op;
   u8 bValHeap;
   u8 bInTree;
+  u8 bNeedVerify;
 };
 
 static SQLITE_INLINE i64 prollyMutMapEntryIntKey(const ProllyMutMapEntry *e){
@@ -64,6 +65,7 @@ struct ProllyMutMap {
   u8 orderIdentity;
   int nEntries;
   int nInserts;
+  int nNeedVerify;
   int nAlloc;
   int nOrderAlloc;
   int levelBase;
@@ -238,6 +240,7 @@ struct ProllyMutMapIter {
 };
 
 int prollyMutMapEnsureOrder(ProllyMutMap *mm);
+int prollyMutMapSortSubset(ProllyMutMap *mm, int *aPhys, int n);
 
 /* Iterator init materializes sort order; on OOM the iterator is past-end. */
 int prollyMutMapIterFirst(ProllyMutMapIter *it, ProllyMutMap *mm);
