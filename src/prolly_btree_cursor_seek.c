@@ -526,12 +526,7 @@ static int indexMovetoBuildSeekKey(
   u8 **ppSortKey,
   int *pExactMutMapKey
 ){
-  int nSeekKeyField = 0;
-  int nSortKey = 0;
-  int nIntField;
-  int canUseInt;
-  int useInline;
-  int rc;
+  int nSeekKeyField = 0, nSortKey = 0, nIntField, rc = SQLITE_NOTFOUND;
 
   *pExactMutMapKey = 0;
   if( pCur->pKeyInfo && pIdxKey->nField < pCur->pKeyInfo->nAllField ){
@@ -544,24 +539,34 @@ static int indexMovetoBuildSeekKey(
     nSeekKeyField = pCur->pKeyInfo->nKeyField;
   }
   nIntField = nSeekKeyField>0 ? nSeekKeyField : (int)pIdxKey->nField;
-  canUseInt = cursorUnpackedRecordCanUseIntSortKey(pCur, pIdxKey, nIntField);
-  useInline = canUseInt && nIntField <= (int)sizeof(pCur->aSeekSortKey)/18;
-  if( useInline && pCur->pSeekSortKey==0 ){
-    pCur->pSeekSortKey = pCur->aSeekSortKey;
-    pCur->nSeekSortKeyAlloc = sizeof(pCur->aSeekSortKey);
-  }else if( !useInline && pCur->pSeekSortKey==pCur->aSeekSortKey ){
-    pCur->pSeekSortKey = 0;
-    pCur->nSeekSortKeyAlloc = 0;
+  if( pCur->pKeyInfo && nIntField>0 && nIntField<=pCur->pKeyInfo->nAllField
+   && nIntField<=(int)pIdxKey->nField
+   && (cursorKeyInfoFlags(pCur) & CUR_KI_ALL_BINARY_ASC)!=0 ){
+    u8 *pLocal = pCur->pSeekSortKey ? pCur->pSeekSortKey : pCur->aSeekSortKey;
+    int nLocal = pCur->pSeekSortKey ? pCur->nSeekSortKeyAlloc : (int)sizeof(pCur->aSeekSortKey);
+    rc = sortKeyFromMemBinaryAscLocal(
+        pIdxKey->aMem, nIntField, pCur->pKeyInfo->enc, pLocal, nLocal, &nSortKey);
+    if( rc==SQLITE_OK ){
+      pCur->pSeekSortKey = pLocal;
+      pCur->nSeekSortKeyAlloc = nLocal;
+    }
   }
-  if( canUseInt ){
-    rc = sortKeyFromUnpackedIntRecordBuffer(
-        pIdxKey, nIntField,
-        &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc, &nSortKey);
-  }else{
-    rc = sortKeyFromUnpackedRecordBuffer(
-        pCur, pIdxKey, nSeekKeyField,
-        &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc, &nSortKey,
-        &pCur->pSeekRecord, &pCur->nSeekRecordAlloc);
+  if( rc==SQLITE_NOTFOUND ){
+    int canUseInt = cursorUnpackedRecordCanUseIntSortKey(pCur, pIdxKey, nIntField);
+    int useInline = canUseInt && nIntField <= (int)sizeof(pCur->aSeekSortKey)/18;
+    if( useInline && pCur->pSeekSortKey==0 ){
+      pCur->pSeekSortKey = pCur->aSeekSortKey;
+      pCur->nSeekSortKeyAlloc = sizeof(pCur->aSeekSortKey);
+    }else if( !useInline && pCur->pSeekSortKey==pCur->aSeekSortKey ){
+      pCur->pSeekSortKey = 0;
+      pCur->nSeekSortKeyAlloc = 0;
+    }
+    rc = canUseInt
+       ? sortKeyFromUnpackedIntRecordBuffer(
+             pIdxKey, nIntField, &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc, &nSortKey)
+       : sortKeyFromUnpackedRecordBuffer(
+             pCur, pIdxKey, nSeekKeyField, &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc,
+             &nSortKey, &pCur->pSeekRecord, &pCur->nSeekRecordAlloc);
   }
   if( rc!=SQLITE_OK ) return rc;
   *ppSortKey = pCur->pSeekSortKey;
@@ -1585,7 +1590,8 @@ int prollyIndexMovetoExactSortKey(
   if( !pCur->isTableRoot
    || (pCur->curFlags & BTCF_WriteFlag)!=0
    || cursorHasHintInline(pCur, BTREE_SEEK_EQ) ){
-    if( pCur->pSeekSortKey==0 && nKey<=(int)sizeof(pCur->aSeekSortKey) ){
+    if( (pCur->pSeekSortKey==0 || pCur->pSeekSortKey==pCur->aSeekSortKey)
+     && nKey<=(int)sizeof(pCur->aSeekSortKey) ){
       pCur->pSeekSortKey = pCur->aSeekSortKey;
       pCur->nSeekSortKeyAlloc = sizeof(pCur->aSeekSortKey);
     }else{

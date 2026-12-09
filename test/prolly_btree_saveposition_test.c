@@ -1486,6 +1486,205 @@ static void runRangeRankAscDescTests(void){
   dlTestRemoveDb(zDb);
 }
 
+static void runInlineSeekSortKeyTests(void){
+  sqlite3 *db = 0;
+  Btree *pBt = 0;
+  Index *pPk = 0;
+  BtCursor cur;
+  KeyInfo *pKI = 0;
+  UnpackedRecord *pRec = 0;
+  Mem aMem[2];
+  int rc, res = 0;
+  char zLong[96];
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_inline_seek.db";
+
+  dlTestRemoveDb(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("inlineseek: open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
+
+  memset(zLong, 'x', sizeof(zLong)-1);
+  zLong[sizeof(zLong)-1] = '\0';
+
+  rc = dlExecSql(db,
+      "CREATE TABLE t(k BLOB PRIMARY KEY, v INT) WITHOUT ROWID;"
+      "INSERT INTO t VALUES"
+      "  ('short_key_0001', 1),"
+      "  (X'000100020003', 2),"
+      "  (printf('%080d', 7), 3);");
+  check("inlineseek: seed", rc==SQLITE_OK);
+
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pPk = sqlite3PrimaryKeyIndex(sqlite3FindTable(db, "t", "main"));
+  check("inlineseek: pk resolved", pBt!=0 && pPk!=0);
+  if( pBt && pPk ){
+    rc = sqlite3BtreeBeginTrans(pBt, 0, 0);
+    check("inlineseek: begin read", rc==SQLITE_OK);
+    pKI = sqlite3DbMallocZero(db, sizeof(KeyInfo) + 2*sizeof(CollSeq*));
+    pRec = sqlite3DbMallocZero(db, sizeof(UnpackedRecord) + 2*sizeof(Mem));
+    check("inlineseek: alloc ki/rec", pKI!=0 && pRec!=0);
+    if( pKI && pRec ){
+      pKI->db = db;
+      pKI->enc = ENC(db);
+      pKI->nKeyField = 1;
+      pKI->nAllField = 2;
+      pKI->aSortFlags = (u8*)"\0\0";
+      memset(&cur, 0, sizeof(cur));
+      rc = sqlite3BtreeCursor(pBt, pPk->tnum, 0, pKI, &cur);
+      check("inlineseek: open cursor", rc==SQLITE_OK);
+      if( rc==SQLITE_OK ){
+        memset(aMem, 0, sizeof(aMem));
+        pRec->pKeyInfo = pKI;
+        pRec->aMem = aMem;
+        pRec->nField = 1;
+        pRec->default_rc = 0;
+
+        /* Short text key fits in aSeekSortKey[64] with zero heap alloc. */
+        aMem[0].flags = MEM_Str | MEM_Term | MEM_Static;
+        aMem[0].enc = ENC(db);
+        aMem[0].z = "short_key_0001";
+        aMem[0].n = 14;
+        rc = sqlite3BtreeIndexMoveto(&cur, pRec, &res);
+        check("inlineseek: short text hit", rc==SQLITE_OK && res==0);
+        check("inlineseek: uses inline aSeekSortKey",
+              cur.pSeekSortKey==cur.aSeekSortKey);
+
+        /* Embedded-NUL blob key fits in aSeekSortKey[64]. */
+        {
+          static const u8 aBlob[6] = {0,1,0,2,0,3};
+          aMem[0].flags = MEM_Blob | MEM_Static;
+          aMem[0].z = (char*)aBlob;
+          aMem[0].n = 6;
+          rc = sqlite3BtreeIndexMoveto(&cur, pRec, &res);
+          check("inlineseek: blob with NUL hit", rc==SQLITE_OK && res==0);
+          check("inlineseek: blob stays inline",
+                cur.pSeekSortKey==cur.aSeekSortKey);
+        }
+
+        /* OOM on >64B heap fallback fails cleanly without crashing. */
+        aMem[0].flags = MEM_Str | MEM_Term | MEM_Static;
+        aMem[0].enc = ENC(db);
+        aMem[0].z = zLong;
+        aMem[0].n = 80;
+        gFailNextAlloc = 1;
+        rc = sqlite3BtreeIndexMoveto(&cur, pRec, &res);
+        gFailNextAlloc = 0;
+        check("inlineseek: >64B OOM returns NOMEM", rc==SQLITE_NOMEM);
+
+        /* >64B key succeeds via heap fallback, then short key reuses heap. */
+        rc = sqlite3BtreeIndexMoveto(&cur, pRec, &res);
+        check("inlineseek: >64B heap fallback",
+              rc==SQLITE_OK && cur.pSeekSortKey!=0
+              && cur.pSeekSortKey!=cur.aSeekSortKey);
+        {
+          u8 *pHeap = cur.pSeekSortKey;
+          aMem[0].z = "short_key_0001";
+          aMem[0].n = 14;
+          rc = sqlite3BtreeIndexMoveto(&cur, pRec, &res);
+          check("inlineseek: short seek after heap reuses buffer",
+                rc==SQLITE_OK && res==0 && cur.pSeekSortKey==pHeap);
+        }
+        sqlite3BtreeCloseCursor(&cur);
+      }
+    }
+    sqlite3DbFree(db, pRec);
+    sqlite3DbFree(db, pKI);
+    sqlite3BtreeCommit(pBt);
+  }
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+static void runUpdateCodegenReuseAndCloseTests(void){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_update_codegen.db";
+
+  dlTestRemoveDb(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("updcodegen: open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_close(db); return; }
+
+  rc = dlExecSql(db,
+      "CREATE TABLE t(id TEXT PRIMARY KEY, k INT, grp INT, v INT, r REAL,"
+      "  vg INT GENERATED ALWAYS AS (k+1) VIRTUAL,"
+      "  sg INT GENERATED ALWAYS AS (grp*2) STORED,"
+      "  pad TEXT);"
+      "CREATE INDEX t_k ON t(k);"
+      "CREATE INDEX t_gv ON t(grp, v);"
+      "CREATE INDEX t_g ON t(grp);"
+      "CREATE INDEX t_r ON t(r);"
+      "CREATE INDEX t_part ON t(k) WHERE v > 1;"
+      "CREATE INDEX t_expr ON t(lower(pad));"
+      "INSERT INTO t(id,k,grp,v,r,pad) VALUES"
+      "  ('a', 10, 1, 1, 5, 'Alpha'),"
+      "  ('b', 20, 2, 2, 5.5, 'Beta'),"
+      "  ('c', 30, 1, 3, 7, 'Gamma');"
+      "ALTER TABLE t ADD COLUMN d INT DEFAULT '007';"
+      "CREATE INDEX t_d ON t(d);");
+  check("updcodegen: setup", rc==SQLITE_OK);
+
+  /* Verify Pass 1 Close + IdxDelete SCopy reuse on PK rewrite. */
+  rc = dlExecSql(db, "UPDATE t SET id = 'new_' || id;");
+  check("updcodegen: pk rewrite", rc==SQLITE_OK);
+  dlCheckStrEq("updcodegen: integrity after pk rewrite",
+               dlQueryScalarText(db, "PRAGMA integrity_check;"), "ok");
+  dlCheckStrEq("updcodegen: count after pk rewrite",
+               dlQueryScalarText(db, "SELECT count(*) FROM t WHERE d=7 AND r>=5;"), "3");
+
+  /* Non-PK indexed update (regOld==0 reuse path). */
+  rc = dlExecSql(db, "UPDATE t SET k = k + 100 WHERE grp = 1;");
+  check("updcodegen: non-pk idx update", rc==SQLITE_OK);
+  dlCheckStrEq("updcodegen: integrity after non-pk update",
+               dlQueryScalarText(db, "PRAGMA integrity_check;"), "ok");
+
+  /* Prepared statement with IN (SELECT ...) run twice (OP_Once safety). */
+  rc = sqlite3_prepare_v2(db,
+      "UPDATE t SET id = 'p_' || id WHERE k IN (SELECT k FROM t WHERE v >= 2);",
+      -1, &pStmt, 0);
+  check("updcodegen: prepare IN subquery", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    check("updcodegen: IN step 1", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_reset(pStmt);
+    check("updcodegen: IN step 2", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_finalize(pStmt);
+  }
+  dlCheckStrEq("updcodegen: integrity after IN x2",
+               dlQueryScalarText(db, "PRAGMA integrity_check;"), "ok");
+
+  /* BEFORE trigger modifying the row must not use stale cached registers. */
+  rc = dlExecSql(db,
+      "CREATE TABLE log(old_id TEXT, new_id TEXT, old_k INT, new_k INT);"
+      "CREATE TRIGGER tr_bu BEFORE UPDATE ON t WHEN NEW.k < 500 BEGIN"
+      "  UPDATE t SET k = k + 1000 WHERE id = OLD.id;"
+      "END;"
+      "CREATE TRIGGER tr_au AFTER UPDATE ON t BEGIN"
+      "  INSERT INTO log VALUES(OLD.id, NEW.id, OLD.k, NEW.k);"
+      "END;"
+      "UPDATE t SET id = 'tr_' || id WHERE grp = 2;");
+  check("updcodegen: triggers update", rc==SQLITE_OK);
+  dlCheckStrEq("updcodegen: integrity after triggers",
+               dlQueryScalarText(db, "PRAGMA integrity_check;"), "ok");
+  dlCheckStrEq("updcodegen: before-trigger mutation preserved",
+               dlQueryScalarText(db, "SELECT k FROM t WHERE grp = 2;"), "1020");
+
+  /* UPDATE OR REPLACE conflict handling (bReplace==1 fallback). */
+  rc = dlExecSql(db,
+      "DROP TRIGGER tr_bu; DROP TRIGGER tr_au;"
+      "UPDATE OR REPLACE t SET id = 'tr_p_p_new_b' WHERE grp = 1;");
+  check("updcodegen: update or replace", rc==SQLITE_OK);
+  dlCheckStrEq("updcodegen: integrity after replace",
+               dlQueryScalarText(db, "PRAGMA integrity_check;"), "ok");
+  dlCheckStrEq("updcodegen: 1 row remains after replace",
+               dlQueryScalarText(db, "SELECT count(*) FROM t;"), "1");
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -1518,6 +1717,8 @@ int main(void){
   runDeferredMergedSeekReversalTests();
   runFaultedSavepointIndexReseekTests();
   runRangeRankAscDescTests();
+  runInlineSeekSortKeyTests();
+  runUpdateCodegenReuseAndCloseTests();
 
   return dlTestSummary();
 }
