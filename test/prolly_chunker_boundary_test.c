@@ -2633,7 +2633,7 @@ static void test_multi_edit_leaf_splice_and_dirty_batch(void){
   for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
     u8 k[8];
     prollyEncodeIntKey(i, k);
-    memset(aVal, (u8)(i & 0xff), 80);
+    memset(aVal, (u8)((i & 0xff) | 1), 80);
     rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
   }
   if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
@@ -2681,7 +2681,7 @@ static void test_multi_edit_leaf_splice_and_dirty_batch(void){
       if( (i - 1) % 7 == 0 ){
         memset(aVal, (u8)(((i + round * 19 + 3) & 0xff) | 1), (size_t)aLen[i]);
       }else{
-        memset(aVal, (u8)(i & 0xff), 80);
+        memset(aVal, (u8)((i & 0xff) | 1), 80);
       }
       rc = prollyChunkerAddStored(&ch, k, 8, aVal, aLen[i], 0);
     }
@@ -2744,7 +2744,7 @@ static void test_local_leaf_window_rechunk_equivalence(void){
         }
         aPresent[i] = 1;
         aValLen[i] = nVal;
-        aValByte[i] = (u8)((i * 17 + 3) & 0xff);
+        aValByte[i] = (u8)(((i * 17 + 3) & 0xff) | 1);
         if( nVal > 0 ) memset(val, aValByte[i], (size_t)nVal);
         rc = prollyChunkerAddStored(&ch, key, nKey, val, nVal, 0);
       }
