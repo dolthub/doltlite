@@ -1443,7 +1443,7 @@ static DOLTLITE_NOINLINE void doltlite_rehash_dirty_group(
 
 void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n) {
   size_t at[DOLTLITE_MANY_GROUP];
-  blake3_tail small[DOLTLITE_MANY_GROUP];
+  blake3_tail small_roots[DOLTLITE_MANY_GROUP];
   size_t k = 0;
   size_t n_small = 0;
   size_t pool_used = 0;
@@ -1455,13 +1455,13 @@ void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n) {
     size_t n_chunks;
     if (len <= BLAKE3_CHUNK_LEN) {
       if (n_small == DOLTLITE_MANY_GROUP) {
-        doltlite_hash_small_roots(small, n_small);
+        doltlite_hash_small_roots(small_roots, n_small);
         n_small = 0;
       }
-      small[n_small].p = it->input;
-      small[n_small].len = len;
-      small[n_small].counter = 0;
-      small[n_small].out = it->out_hash;
+      small_roots[n_small].p = it->input;
+      small_roots[n_small].len = len;
+      small_roots[n_small].counter = 0;
+      small_roots[n_small].out = it->out_hash;
       n_small++;
       it->out_n_cvs = 0;
       continue;
@@ -1490,7 +1490,7 @@ void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n) {
     pool_used += n_chunks;
   }
   if (n_small > 0) {
-    doltlite_hash_small_roots(small, n_small);
+    doltlite_hash_small_roots(small_roots, n_small);
   }
   if (k == 1
    && (items[at[0]].old_cvs == NULL || items[at[0]].n_old_cvs < 2)) {
