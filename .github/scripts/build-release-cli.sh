@@ -9,8 +9,11 @@ platform=$(uname -s)
 binary=doltlite
 cflags='-Os -ffunction-sections -fdata-sections'
 cli_flags='-Wl,--gc-sections'
-case "$platform" in
-  Darwin)
+case "$platform-$(uname -m)" in
+  Linux-x86_64)
+    cflags='-Oz -flto=auto'
+    ;;
+  Darwin-*)
     cflags=-Os
     cli_flags='-Wl,-dead_strip'
     ;;
