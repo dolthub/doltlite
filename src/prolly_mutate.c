@@ -1299,7 +1299,9 @@ static int tryReplaceBatchLeafDirect(
       assert( !prollyNodeHasSameChunkShape(pLeaf, 0) || prollyNodeHasSameChunkShape(&dbg, !isLast) );
     }
 #endif
-    *ppData = pData; if( pnData ) *pnData = nOutData; if( pDirty ) *pDirty = dirty;
+    *ppData = pData;
+    if( pnData ){ *pnData = nOutData; }
+    if( pDirty ){ *pDirty = dirty; }
     *pIter = iter; *pChanged = 1;
     return SQLITE_OK;
   }
@@ -1312,7 +1314,9 @@ static int tryReplaceBatchLeafDirect(
       if( nCopied<pLeaf->nData ){
         memcpy(pOutSlot->pPayload + nCopied, pLeaf->pData + nCopied, pLeaf->nData - nCopied);
       }
-      if( ppData ) *ppData = 0; if( pnData ) *pnData = pLeaf->nData; if( pDirty ) *pDirty = dirty;
+      if( ppData ){ *ppData = 0; }
+      if( pnData ){ *pnData = pLeaf->nData; }
+      if( pDirty ){ *pDirty = dirty; }
     }else{
       if( !pData ){
         pData = prollyNodeApplySameLenEdits(pLeaf, valBase, aIdx, apVal, anVal,
@@ -1321,7 +1325,7 @@ static int tryReplaceBatchLeafDirect(
       }
       if( nCopied<pLeaf->nData ) memcpy(pData+nCopied, pLeaf->pData+nCopied, pLeaf->nData-nCopied);
       memset(pData + pLeaf->nData, 0, PROLLY_NODE_BUFFER_SLOP);
-      if( ppData ){ *ppData = pData; if( pnData ) *pnData = pLeaf->nData; if( pDirty ) *pDirty = dirty; }
+      if( ppData ){ *ppData = pData; if( pnData ){ *pnData = pLeaf->nData; } if( pDirty ){ *pDirty = dirty; } }
       else{ rc = writeOwnedNode(pMut->pStore, 0, pData, pLeaf->nData, pHash); if( rc!=SQLITE_OK ) return rc; }
       pData = 0;
     }
