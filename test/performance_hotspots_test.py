@@ -115,9 +115,10 @@ class HotspotTests(unittest.TestCase):
 
     def test_main_measures_only_remaining_workloads_for_all_arms(self):
         hotspot_paths = list(hotspots.HOTSPOT_CORPUS_DIR.glob('*.json'))
-        self.assertEqual(sorted(path.name for path in hotspot_paths), ['issue_5010.json'])
+        self.assertEqual(sorted(path.name for path in hotspot_paths), [])
         regression_paths = list(hotspots.REGRESSION_CORPUS_DIR.glob('*.json'))
-        self.assertEqual(sorted(path.name for path in regression_paths), ['issue_4955.json'])
+        self.assertEqual(sorted(path.name for path in regression_paths),
+                         ['issue_4955.json', 'issue_5010.json'])
 
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "results.tsv"
@@ -151,14 +152,11 @@ class HotspotTests(unittest.TestCase):
                                "--stock", "stock", "--runs", "3"])
             prepare_retained.assert_called_once()
             self.assertEqual(prepare_retained.call_args.args[2], hotspots.HOTSPOT_CORPUS_DIR)
-            self.assertEqual(sql.call_count, 3)
-            self.assertEqual([call.args[0].name for call in sql.call_args_list],
-                             ['base', 'candidate', 'stock'])
+            sql.assert_not_called()
             bucket_fixture, measure_bucket = bucket["bucket_fixture"], bucket["measure_bucket"]
             fixtures = hotspots.bucket_fixture_names("hotspots")
-            self.assertEqual(fixtures, [("composite", "three"), ("integer", "three"),
-                                        ("text", "none"), ("text", "three")])
-            self.assertEqual(bucket_fixture.call_count, 3 * len(fixtures))
+            self.assertEqual(fixtures, [])
+            self.assertEqual(bucket_fixture.call_count, 0)
             expected_binaries = ["base", "candidate", "stock",
                                  "candidate", "stock", "base",
                                  "stock", "base", "candidate"]
@@ -173,14 +171,7 @@ class HotspotTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in measure_retained.call_args_list],
                              expected_arms)
             for call in measure_retained.call_args_list:
-                self.assertEqual(len(call.args[2]), 1)
-                name, bundle, databases = call.args[2][0]
-                self.assertEqual(name, 'retained_5010_in_transaction_mutations_text_pk_range_after_update_x4')
-                self.assertEqual(bundle['issue'], 5010)
-                self.assertEqual(bundle['category'], 'in_transaction_mutations')
-                self.assertFalse(bundle['profile']['memory'])
-                self.assertEqual(len(set(databases.values())), 3)
-                self.assertTrue(all(isinstance(path, Path) for path in databases.values()))
+                self.assertEqual(call.args[2], [])
             run.assert_called_once_with(["bash", str(hotspots.TEST_DIR / "assert_stock_reference.sh"),
                                          str(Path("stock").resolve()), str(Path("candidate").resolve())])
             self.assertEqual(add_column_fixture.call_count, 3)
@@ -205,23 +196,22 @@ class HotspotTests(unittest.TestCase):
             for title in ("Large Table Scans", "Large Index Edits", "Wide Rows",
                           "Narrow Rows", "Zero Row Updates", "Bulk Deletes",
                           "Planner Choices", "Text Key Index Fetches",
+                          "Primary Key Index Rewrites", "In Transaction with Mutations",
                           "Pending Edit Map"):
                 self.assertNotIn(title, text)
-            self.assertEqual(text.count("### "), 5)
+            self.assertEqual(text.count("### "), 3)
             for title in ("Add Column With Default", "Wide Row Trade-offs",
-                          "Uncached Reads", "Primary Key Index Rewrites",
-                          "In Transaction with Mutations"):
+                          "Uncached Reads"):
                 self.assertIn(f"### {title}\n", text)
             self.assertIn("https://github.com/dolthub/doltlite/issues/3408", text)
-            self.assertIn('[text_pk_range_after_update_x4](https://github.com/dolthub/doltlite/issues/5010)', text)
+            self.assertNotIn('https://github.com/dolthub/doltlite/issues/5010', text)
             self.assertNotIn('https://github.com/dolthub/doltlite/issues/4955', text)
-            self.assertIn("| pk_rewrite_composite_three_indexes |", text)
             self.assertNotIn("key_fetch_", result.read_text())
+            self.assertNotIn("pk_rewrite_", result.read_text())
             self.assertNotIn("pending_", result.read_text())
-            self.assertEqual(len(result.read_text().splitlines()), 19)
+            self.assertEqual(len(result.read_text().splitlines()), 14)
             self.assertIn('add_column\tadd_column_default\t100000\t100000\n', result.read_text())
-            self.assertIn('pk_rewrites\tpk_rewrite_composite_three_indexes\t100000\t100000\n', result.read_text())
-            self.assertEqual(len(raw.read_text().splitlines()), 58)
+            self.assertEqual(len(raw.read_text().splitlines()), 43)
 
     def test_main_regressions_suite_measures_pending_and_regression_corpus(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -248,33 +238,47 @@ class HotspotTests(unittest.TestCase):
                 mock.assert_not_called()
             prepare_retained.assert_called_once()
             self.assertEqual(prepare_retained.call_args.args[2], hotspots.REGRESSION_CORPUS_DIR)
-            sql.assert_not_called()
+            self.assertEqual(sql.call_count, 3)
+            self.assertEqual([call.args[0].name for call in sql.call_args_list],
+                             ['base', 'candidate', 'stock'])
             bucket_fixture, measure_bucket = bucket["bucket_fixture"], bucket["measure_bucket"]
-            self.assertEqual(hotspots.bucket_fixture_names("regressions"), [("integer", "three")])
-            self.assertEqual(bucket_fixture.call_count, 3)
+            fixtures = hotspots.bucket_fixture_names("regressions")
+            self.assertEqual(fixtures, [("composite", "three"), ("integer", "three"),
+                                        ("text", "none"), ("text", "three")])
+            self.assertEqual(bucket_fixture.call_count, 3 * len(fixtures))
             self.assertEqual([call.args[0].name for call in measure_bucket.call_args_list],
                              ["base", "candidate", "stock", "candidate", "stock", "base"])
             for call in measure_bucket.call_args_list:
-                self.assertEqual(sorted(call.args[1]), [("integer", "three")])
+                self.assertEqual(sorted(call.args[1]), fixtures)
                 self.assertEqual(call.kwargs["suite"], "regressions")
             for call in measure_retained.call_args_list:
-                self.assertEqual(len(call.args[2]), 1)
-                name, bundle, databases = call.args[2][0]
-                self.assertEqual(name, 'retained_4955_pending_edits_wide_text_update_memory_x1')
-                self.assertEqual(bundle['issue'], 4955)
-                self.assertEqual(bundle['category'], 'pending_edits')
-                self.assertTrue(bundle['profile']['memory'])
-                self.assertEqual(set(databases.values()), {':memory:'})
+                self.assertEqual(len(call.args[2]), 2)
+                name0, bundle0, dbs0 = call.args[2][0]
+                self.assertEqual(name0, 'retained_4955_pending_edits_wide_text_update_memory_x1')
+                self.assertEqual(bundle0['issue'], 4955)
+                self.assertEqual(bundle0['category'], 'pending_edits')
+                self.assertTrue(bundle0['profile']['memory'])
+                self.assertEqual(set(dbs0.values()), {':memory:'})
+                name1, bundle1, dbs1 = call.args[2][1]
+                self.assertEqual(name1, 'retained_5010_in_transaction_mutations_text_pk_range_after_update_x4')
+                self.assertEqual(bundle1['issue'], 5010)
+                self.assertEqual(bundle1['category'], 'in_transaction_mutations')
+                self.assertFalse(bundle1['profile']['memory'])
+                self.assertEqual(len(set(dbs1.values())), 3)
+                self.assertTrue(all(isinstance(path, Path) for path in dbs1.values()))
             text = report.getvalue()
             self.assertIn("## Performance regressions\n", text)
             self.assertNotIn("## Performance hotspots\n", text)
-            self.assertEqual(text.count("### "), 1)
-            self.assertIn("### Pending Edit Map\n", text)
-            self.assertNotIn("### In Transaction with Mutations\n", text)
+            self.assertEqual(text.count("### "), 3)
+            for title in ("Primary Key Index Rewrites", "Pending Edit Map",
+                          "In Transaction with Mutations"):
+                self.assertIn(f"### {title}\n", text)
+            self.assertIn("| pk_rewrite_composite_three_indexes |", text)
             self.assertIn('[wide_text_update_memory_x1](https://github.com/dolthub/doltlite/issues/4955)', text)
-            self.assertNotIn('https://github.com/dolthub/doltlite/issues/5010', text)
-            self.assertEqual(len(result.read_text().splitlines()), 3)
-            self.assertEqual(len(raw.read_text().splitlines()), 7)
+            self.assertIn('[text_pk_range_after_update_x4](https://github.com/dolthub/doltlite/issues/5010)', text)
+            self.assertIn('pk_rewrites\tpk_rewrite_composite_three_indexes\t100000\t100000\n', result.read_text())
+            self.assertEqual(len(result.read_text().splitlines()), 8)
+            self.assertEqual(len(raw.read_text().splitlines()), 17)
 
     def test_prepare_retained_handles_empty_missing_and_multiple_corpora(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(hotspots, "sql") as sql:
@@ -288,7 +292,7 @@ class HotspotTests(unittest.TestCase):
             combined = hotspots.prepare_retained(
                 {"baseline": "base", "candidate": "new", "stock": "stock"},
                 root, hotspots.corpus_for_suite("all"))
-            self.assertEqual([bundle["issue"] for _, bundle, _ in combined], [5010, 4955])
+            self.assertEqual([bundle["issue"] for _, bundle, _ in combined], [4955, 5010])
             self.assertEqual(sql.call_count, 3)
 
     def test_medians_raw_samples_and_stock_report(self):
@@ -607,11 +611,11 @@ class HotspotTests(unittest.TestCase):
         workloads = hotspots.bucket_workloads(rows=512, probes=64)
         self.assertEqual([hotspots.section_of(name) for name, *_ in workloads],
                          ["pk_rewrites"]*4 + ["pending_edits"]*2)
-        self.assertEqual([name for name, *_ in hotspots.bucket_workloads(suite="hotspots")],
-                         ["pk_rewrite_text_no_indexes", "pk_rewrite_text_three_indexes",
-                          "pk_rewrite_integer_three_indexes", "pk_rewrite_composite_three_indexes"])
+        self.assertEqual([name for name, *_ in hotspots.bucket_workloads(suite="hotspots")], [])
         self.assertEqual([name for name, *_ in hotspots.bucket_workloads(suite="regressions")],
-                         ["pending_update_memory", "pending_index_probes_deleted"])
+                         ["pk_rewrite_text_no_indexes", "pk_rewrite_text_three_indexes",
+                          "pk_rewrite_integer_three_indexes", "pk_rewrite_composite_three_indexes",
+                          "pending_update_memory", "pending_index_probes_deleted"])
         for name, storage, key, indexes, cache_kib, prepare, query, expected in workloads:
             with self.subTest(name=name), contextlib.closing(sqlite3.connect(":memory:")) as db:
                 db.executescript(hotspots.bucket_setup(key, indexes, rows=512, payload=16))
@@ -691,7 +695,8 @@ class HotspotTests(unittest.TestCase):
     def test_transaction_mutations_preserve_storage_mode_and_timing(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(hotspots, 'sql') as sql:
             fixtures = hotspots.prepare_retained(
-                {'baseline': 'base', 'candidate': 'new', 'stock': 'stock'}, Path(directory))
+                {'baseline': 'base', 'candidate': 'new', 'stock': 'stock'},
+                Path(directory), hotspots.corpus_for_suite("all"))
             retained_active = [fixture for fixture in fixtures
                                if fixture[1]['category'] in ('in_transaction_mutations', 'after_deletes')]
             self.assertEqual([fixture[1]['issue'] for fixture in retained_active], [5010])
