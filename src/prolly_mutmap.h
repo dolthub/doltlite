@@ -88,6 +88,29 @@ struct ProllyMutMap {
   u32 generation;
   u32 orderGeneration;
   u32 hashGen;
+  u32 clearEpoch;
+  Pgno syncTableRoot;
+  u32 syncTableEpoch;
+  u32 syncTabClearEpoch;
+  u32 lastSyncDelToken;
+  u32 lastSyncInsToken;
+  u32 seekTokenSeq;
+  u8 seekMissKind;     /* 0=none, 1=blob, 2=int */
+  u8 nSeekMissKey;
+  u8 probeMissKind;    /* 0=none, 1=blob, 2=int */
+  u8 nProbeMissKey;
+  u32 seekMissGen;
+  u32 seekMissToken;
+  i64 seekMissIntKey;
+  u32 probeMissGen;
+  u32 probeMissToken;
+  u32 probeMissKeyHash;
+  int probeMissHashSlot;
+  u32 probeMissHashGen;
+  u64 probeMissPrefix;
+  i64 probeMissIntKey;
+  u8 aSeekMissKey[64];
+  u8 aProbeMissKey[64];
   /* Every entry with bInTree set deletes a key present in the tree whose
   ** root is inTreeRoot. */
   u8 bInTreeRoot;
@@ -172,6 +195,13 @@ int prollyMutMapDeleteAbsentEntryHint(ProllyMutMap *mm,
                                       const u8 *pKey, int nKey, i64 intKey,
                                       u32 keyHash, int hashSlot, u32 hashGen,
                                       ProllyMutMapEntry **ppEntry);
+
+int prollyMutMapAppendAbsentUnhashed(ProllyMutMap *mm,
+                                     const u8 *pKey, int nKey, i64 intKey,
+                                     const u8 *pVal, int nVal, u8 op,
+                                     ProllyMutMapEntry **ppEntry);
+
+int prollyMutMapReserve(ProllyMutMap *mm, int nTarget, int bReserveHash);
 
 static SQLITE_INLINE int prollyMutMapDeleteAbsentEntry(
   ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey,
