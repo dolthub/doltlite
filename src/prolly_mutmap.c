@@ -208,28 +208,22 @@ static int orderPairCmp(ProllyMutMap *mm, const OrderPair *a, const OrderPair *b
 
 static void mutmapInsertionSort(ProllyMutMap *mm, OrderPair *a, int lo, int hi){
   int i, j;
-  OrderPair x;
   for(i = lo + 1; i <= hi; i++){
-    x = a[i];
-    for(j = i; j > lo && orderPairCmp(mm, &a[j-1], &x) > 0; j--){
-      a[j] = a[j-1];
-    }
+    OrderPair x = a[i];
+    for(j = i; j > lo && orderPairCmp(mm, &a[j-1], &x) > 0; j--) a[j] = a[j-1];
     a[j] = x;
   }
 }
 
 static void mutmapQuickSort(ProllyMutMap *mm, OrderPair *a, int lo, int hi){
   while( hi - lo > 16 ){
-    int mid = lo + ((hi - lo) >> 1);
-    int i, j;
+    int mid = lo + ((hi - lo) >> 1), i = lo, j = hi - 1;
     OrderPair pivot, t;
     if( orderPairCmp(mm, &a[lo], &a[mid]) > 0 ){ t=a[lo]; a[lo]=a[mid]; a[mid]=t; }
     if( orderPairCmp(mm, &a[lo], &a[hi]) > 0 ){ t=a[lo]; a[lo]=a[hi]; a[hi]=t; }
     if( orderPairCmp(mm, &a[mid], &a[hi]) > 0 ){ t=a[mid]; a[mid]=a[hi]; a[hi]=t; }
     t = a[mid]; a[mid] = a[hi-1]; a[hi-1] = t;
     pivot = a[hi-1];
-    i = lo;
-    j = hi - 1;
     for(;;){
       while( orderPairCmp(mm, &a[++i], &pivot) < 0 );
       while( orderPairCmp(mm, &a[--j], &pivot) > 0 );
@@ -237,53 +231,78 @@ static void mutmapQuickSort(ProllyMutMap *mm, OrderPair *a, int lo, int hi){
       t = a[i]; a[i] = a[j]; a[j] = t;
     }
     t = a[i]; a[i] = a[hi-1]; a[hi-1] = t;
-    if( i - lo < hi - i ){
-      mutmapQuickSort(mm, a, lo, i - 1);
-      lo = i + 1;
-    } else {
-      mutmapQuickSort(mm, a, i + 1, hi);
-      hi = i - 1;
-    }
+    if( i - lo < hi - i ){ mutmapQuickSort(mm, a, lo, i - 1); lo = i + 1; }
+    else{ mutmapQuickSort(mm, a, i + 1, hi); hi = i - 1; }
   }
   mutmapInsertionSort(mm, a, lo, hi);
+}
+
+static SQLITE_INLINE int mutmapEqWords(const u8 *pA, const u8 *pB, int nBytes){
+  int o;
+  for(o=0; o<nBytes; o+=8){
+    if( PROLLY_GET_U64(pA + o) != PROLLY_GET_U64(pB + o) ) return 0;
+  }
+  return 1;
 }
 
 static void mutmapSortPrefixes(
   ProllyMutMap *mm, OrderPair *a, OrderPair *aux, int n, int offset
 ){
   OrderPair *out = a;
-  u64 different = 0;
+  u64 different, p0;
   int pass, i;
-  for(i=1; i<n; i++) different |= a[i].prefix ^ a[0].prefix;
+  for(;;){
+    p0 = a[0].prefix;
+    different = 0;
+    for(i=1; i<n; i++) different |= a[i].prefix ^ p0;
+    if( different!=0 ) break;
+    {
+      const ProllyMutMapEntry *e0, *eL;
+      int off = offset, k;
+      if( mm->isIntKey || offset>=MUTMAP_RADIX_PREFIX_LIMIT ){
+        if( n > 1 ) mutmapQuickSort(mm, a, 0, n - 1);
+        if( a!=out ) memcpy(out, a, n*sizeof(*a));
+        return;
+      }
+      e0 = &mm->aEntries[a[0].phys]; eL = &mm->aEntries[a[n-1].phys];
+      while( off+8<=MUTMAP_RADIX_PREFIX_LIMIT && e0->nKey>=off+8
+          && eL->nKey>=off+8
+          && PROLLY_GET_U64(e0->pKey+off)==PROLLY_GET_U64(eL->pKey+off) ){
+        off += 8;
+      }
+      for(k=0; k<n; k++){
+        const ProllyMutMapEntry *e = &mm->aEntries[a[k].phys];
+        if( off>offset && (e->nKey<off
+            || !mutmapEqWords(e->pKey+offset, e0->pKey+offset, off-offset)) ){
+          int m = k;
+          do{
+            const ProllyMutMapEntry *em = &mm->aEntries[a[m].phys];
+            while( off>offset && (em->nKey<off
+                || !mutmapEqWords(em->pKey+offset, e0->pKey+offset, off-offset)) ) off -= 8;
+          }while( ++m<n && off>offset );
+          for(m=0; m<n; m++){ e = &mm->aEntries[a[m].phys]; a[m].prefix = e->nKey>off ? keyPrefix64(e->pKey+off, e->nKey-off) : 0; }
+          break;
+        }
+        a[k].prefix = e->nKey>off ? keyPrefix64(e->pKey+off, e->nKey-off) : 0;
+      }
+      offset = off + 8;
+    }
+  }
   for(pass=0; pass<8; pass++){
-    int count[256] = {0};
-    int pos[256];
-    int shift = pass * 8;
+    int c[256] = {0};
+    int shift = pass * 8, sum = 0;
     OrderPair *tmp;
     if( ((different >> shift) & 0xff)==0 ) continue;
-    for(i=0; i<n; i++) count[(a[i].prefix >> shift) & 0xff]++;
-    pos[0] = 0;
-    for(i=1; i<256; i++) pos[i] = pos[i-1] + count[i-1];
-    for(i=0; i<n; i++){
-      int b = (a[i].prefix >> shift) & 0xff;
-      aux[pos[b]++] = a[i];
-    }
-    tmp = a;
-    a = aux;
-    aux = tmp;
+    for(i=0; i<n; i++) c[(a[i].prefix >> shift) & 0xff]++;
+    for(i=0; i<256; i++){ int v = c[i]; c[i] = sum; sum += v; }
+    for(i=0; i<n; i++) aux[c[(a[i].prefix >> shift) & 0xff]++] = a[i];
+    tmp = a; a = aux; aux = tmp;
   }
   for(i=0; i<n; ){
     int j = i + 1;
     while( j<n && a[j].prefix==a[i].prefix ) j++;
-    if( j-i >= MUTMAP_RADIX_SORT_MIN && !mm->isIntKey
-     && offset<MUTMAP_RADIX_PREFIX_LIMIT ){
-      int k;
-      for(k=i; k<j; k++){
-        ProllyMutMapEntry *e = &mm->aEntries[a[k].phys];
-        a[k].prefix = e->nKey>offset
-            ? keyPrefix64(e->pKey+offset, e->nKey-offset) : 0;
-      }
-      mutmapSortPrefixes(mm, a+i, aux+i, j-i, offset+8);
+    if( j-i>=MUTMAP_RADIX_SORT_MIN && !mm->isIntKey && offset<MUTMAP_RADIX_PREFIX_LIMIT ){
+      mutmapSortPrefixes(mm, a+i, aux+i, j-i, offset);
     }else if( j-i > 1 ){
       mutmapQuickSort(mm, a, i, j-1);
     }
@@ -293,14 +312,9 @@ static void mutmapSortPrefixes(
 }
 
 static int ensureOrderArrays(ProllyMutMap *mm){
-  int need = mm->nAlloc;
-  int *aOrderNew;
-  int *aPosNew;
-  if( need <= 0 ) return SQLITE_OK;
-  if( mm->nOrderAlloc >= need && mm->aOrder && mm->aPos ) return SQLITE_OK;
-  if( (i64)need > (i64)0x7fffffff / (i64)sizeof(int) ){
-    return SQLITE_NOMEM;
-  }
+  int need = mm->nAlloc, *aOrderNew, *aPosNew;
+  if( need <= 0 || (mm->nOrderAlloc >= need && mm->aOrder && mm->aPos) ) return SQLITE_OK;
+  if( (i64)need > (i64)0x7fffffff / (i64)sizeof(int) ) return SQLITE_NOMEM;
   aOrderNew = sqlite3_realloc64(mm->aOrder, (u64)need * sizeof(int));
   if( !aOrderNew ) return SQLITE_NOMEM;
   mm->aOrder = aOrderNew;
@@ -312,13 +326,9 @@ static int ensureOrderArrays(ProllyMutMap *mm){
 }
 
 static int mutmapSortOrder(ProllyMutMap *mm){
-  int n = mm->nEntries;
-  OrderPair *scratch;
-  OrderPair *aux = 0;
-  i64 nSlots;
-  i64 needBytes;
-  int i;
-  int rc;
+  int n = mm->nEntries, i, rc;
+  OrderPair *scratch, *aux = 0;
+  i64 nSlots, needBytes;
   if( n <= 1 ){
     rc = ensureOrderArrays(mm);
     if( rc!=SQLITE_OK ) return rc;
@@ -327,9 +337,7 @@ static int mutmapSortOrder(ProllyMutMap *mm){
     return SQLITE_OK;
   }
   nSlots = n >= MUTMAP_RADIX_SORT_MIN ? (i64)mm->nAlloc * 2 : (i64)mm->nAlloc;
-  if( nSlots > (i64)0x7fffffff / (i64)sizeof(OrderPair) ){
-    return SQLITE_NOMEM;
-  }
+  if( nSlots > (i64)0x7fffffff / (i64)sizeof(OrderPair) ) return SQLITE_NOMEM;
   needBytes = nSlots * (i64)sizeof(OrderPair);
   if( (i64)mm->nSortScratchBytes < needBytes ){
     void *p = sqlite3_realloc64(mm->aSortScratch, (u64)needBytes);
@@ -341,8 +349,7 @@ static int mutmapSortOrder(ProllyMutMap *mm){
   if( rc!=SQLITE_OK ) return rc;
   scratch = (OrderPair*)mm->aSortScratch;
   for(i=0; i<n; i++){
-    ProllyMutMapEntry *e = &mm->aEntries[i];
-    scratch[i].prefix = e->keyPrefix;
+    scratch[i].prefix = mm->aEntries[i].keyPrefix;
     scratch[i].phys = i;
     scratch[i].pad = 0;
   }
@@ -352,9 +359,7 @@ static int mutmapSortOrder(ProllyMutMap *mm){
   }else{
     mutmapQuickSort(mm, scratch, 0, n - 1);
   }
-  for(i=0; i<n; i++){
-    mm->aOrder[i] = scratch[i].phys;
-  }
+  for(i=0; i<n; i++) mm->aOrder[i] = scratch[i].phys;
   return SQLITE_OK;
 }
 

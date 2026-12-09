@@ -1083,8 +1083,23 @@ static SQLITE_INLINE int cursorUnpackedRecordCanUseIntSortKey(
 }
 
 static SQLITE_INLINE int prollyNodeHasZeroValues(const ProllyNode *pNode){
+  u8 aux = pNode->auxFlags;
+  if( aux & PROLLY_NODE_AUX_ZERO_VALUES ) return 1;
+  if( aux & PROLLY_NODE_AUX_NONZERO_VALS ) return 0;
   return pNode->aValOff!=0
       && PROLLY_GET_U32((const u8*)&pNode->aValOff[pNode->nItems])==0;
+}
+
+static SQLITE_INLINE int prollyBytesEqFast(const u8 *pA, const u8 *pB, int n){
+  if( n>=8 && n<=16 ){
+    u64 a0, b0, a1, b1;
+    memcpy(&a0, pA, 8);
+    memcpy(&b0, pB, 8);
+    memcpy(&a1, pA + n - 8, 8);
+    memcpy(&b1, pB + n - 8, 8);
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+  }
+  return n==0 || memcmp(pA, pB, (size_t)n)==0;
 }
 
 static SQLITE_INLINE void prollyBtreeNodeKeyInline(
@@ -1093,13 +1108,18 @@ static SQLITE_INLINE void prollyBtreeNodeKeyInline(
   const u8 **ppKey,
   int *pnKey
 ){
-  u32 off0;
-  u32 off1;
   assert( i>=0 && i<(int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
-  *ppKey = pNode->pKeyData + off0;
-  *pnKey = (int)(off1 - off0);
+  if( pNode->fixedKeyLen ){
+    *ppKey = pNode->pKeyData + (size_t)i * (size_t)pNode->fixedKeyLen;
+    *pnKey = pNode->fixedKeyLen;
+    return;
+  }
+  {
+    u32 off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
+    u32 off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
+    *ppKey = pNode->pKeyData + off0;
+    *pnKey = (int)(off1 - off0);
+  }
 }
 
 static SQLITE_INLINE u64 prollyLoadBE64(const u8 *p){
@@ -1332,6 +1352,9 @@ static SQLITE_INLINE int sortKeyFromMemBinaryAscOffs(
       sortKeyWriteExactInt64(pM->u.i, d);
       d += 9;
     }else if( flags & (MEM_Str|MEM_Blob) ){
+      static const u8 aZeroEsc16[16] = {
+        0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1
+      };
       const u8 *s, *sEnd;
       int n = pM->n;
       if( (flags & MEM_Str)!=0 && pM->enc!=enc ) return SQLITE_NOTFOUND;
@@ -1341,21 +1364,65 @@ static SQLITE_INLINE int sortKeyFromMemBinaryAscOffs(
       *d++ = (flags & MEM_Str) ? SORTKEY_TEXT : SORTKEY_BLOB;
       s = (const u8*)pM->z;
       sEnd = s + n;
-      while( s + 8 <= sEnd ){
-        u64 w;
-        memcpy(&w, s, 8);
-        if( (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL ) break;
-        memcpy(d, &w, 8);
-        s += 8; d += 8;
-      }
-      while( s < sEnd ){
-        u8 b = *s++;
-        if( b == 0x00 ){
-          if( pOutEnd - d < 4 ) return SQLITE_NOTFOUND;
-          d[0] = 0x00; d[1] = 0x01; d += 2;
-        }else{
-          if( pOutEnd - d < 3 ) return SQLITE_NOTFOUND;
+      if( ((pOutEnd - d - 2) >> 1) >= n ){
+        while( s + 8 <= sEnd ){
+          u64 w;
+          memcpy(&w, s, 8);
+          if( w == 0 ){
+            memcpy(d, aZeroEsc16, 16);
+            s += 8; d += 16;
+            continue;
+          }
+          if( (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL ) break;
+          memcpy(d, &w, 8);
+          s += 8; d += 8;
+        }
+        if( s + 4 <= sEnd ){
+          u32 w4;
+          memcpy(&w4, s, 4);
+          if( w4 == 0 ){
+            memcpy(d, aZeroEsc16, 8);
+            s += 4; d += 8;
+          }
+        }
+        while( s < sEnd ){
+          u8 b = *s++;
           *d++ = b;
+          if( b == 0x00 ) *d++ = 0x01;
+        }
+      }else{
+        while( s + 8 <= sEnd ){
+          u64 w;
+          memcpy(&w, s, 8);
+          if( w == 0 ){
+            if( pOutEnd - d < 18 ) return SQLITE_NOTFOUND;
+            memcpy(d, aZeroEsc16, 16);
+            s += 8; d += 16;
+            continue;
+          }
+          if( (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL ) break;
+          if( pOutEnd - d < 10 ) return SQLITE_NOTFOUND;
+          memcpy(d, &w, 8);
+          s += 8; d += 8;
+        }
+        if( s + 4 <= sEnd ){
+          u32 w4;
+          memcpy(&w4, s, 4);
+          if( w4 == 0 ){
+            if( pOutEnd - d < 10 ) return SQLITE_NOTFOUND;
+            memcpy(d, aZeroEsc16, 8);
+            s += 4; d += 8;
+          }
+        }
+        while( s < sEnd ){
+          u8 b = *s++;
+          if( b == 0x00 ){
+            if( pOutEnd - d < 4 ) return SQLITE_NOTFOUND;
+            d[0] = 0x00; d[1] = 0x01; d += 2;
+          }else{
+            if( pOutEnd - d < 3 ) return SQLITE_NOTFOUND;
+            *d++ = b;
+          }
         }
       }
       d[0] = 0x00; d[1] = 0x00; d += 2;
