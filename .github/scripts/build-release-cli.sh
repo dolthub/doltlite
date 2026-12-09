@@ -16,7 +16,7 @@ case "$platform" in
     ;;
   MINGW*|MSYS*|CYGWIN*)
     binary=doltlite.exe
-    cflags="$cflags -flto=auto"
+    cflags='-Oz -flto=auto'
     cli_flags='-static -Wl,--gc-sections'
     ;;
 esac
