@@ -93,11 +93,25 @@ void refsTableSetHash(RefsTable *rt, const ProllyHash *h){
   memcpy(&rt->refsHash, h, sizeof(ProllyHash));
 }
 
-void csFreeTagEntry(TagRef *t){
-  sqlite3_free(t->zName);
-  sqlite3_free(t->zTagger);
-  sqlite3_free(t->zEmail);
-  sqlite3_free(t->zMessage);
+void csRefStrFree(const RefsTable *rt, char *z){
+  if( rt->zArena && (uptr)z>=(uptr)rt->zArena && (uptr)z<(uptr)rt->zArenaEnd ){
+    return;
+  }
+  sqlite3_free(z);
+}
+
+void csFreeRefsArena(ChunkStore *cs){
+  assert( cs->refs.nBranches==0 && cs->refs.nTags==0 );
+  sqlite3_free(cs->refs.zArena);
+  cs->refs.zArena = 0;
+  cs->refs.zArenaEnd = 0;
+}
+
+void csFreeTagEntry(const RefsTable *rt, TagRef *t){
+  csRefStrFree(rt, t->zName);
+  csRefStrFree(rt, t->zTagger);
+  csRefStrFree(rt, t->zEmail);
+  csRefStrFree(rt, t->zMessage);
 }
 
 void csFreeRemoteEntry(RemoteRef *r){
@@ -112,7 +126,9 @@ void csFreeTrackingEntry(TrackingBranch *t){
 
 void csFreeBranches(ChunkStore *cs){
   int k;
-  for(k=0; k<cs->refs.nBranches; k++) sqlite3_free(cs->refs.aBranches[k].zName);
+  for(k=0; k<cs->refs.nBranches; k++){
+    csRefStrFree(&cs->refs, cs->refs.aBranches[k].zName);
+  }
   sqlite3_free(cs->refs.aBranches);
   cs->refs.aBranches = 0;
   cs->refs.nBranches = 0;
@@ -121,7 +137,7 @@ void csFreeBranches(ChunkStore *cs){
 void csFreeTags(ChunkStore *cs){
   int k;
   for(k=0; k<cs->refs.nTags; k++){
-    csFreeTagEntry(&cs->refs.aTags[k]);
+    csFreeTagEntry(&cs->refs, &cs->refs.aTags[k]);
   }
   sqlite3_free(cs->refs.aTags);
   cs->refs.aTags = 0;
@@ -361,6 +377,7 @@ typedef struct CsRefsReader CsRefsReader;
 struct CsRefsReader {
   const u8 *p;
   int n;
+  char *zArena;
 };
 
 static int refsTake(CsRefsReader *pReader, int n, const u8 **ppData){
@@ -405,8 +422,13 @@ static int refsReadStringView(
   if( ppView ) *ppView = p;
   if( pnView ) *pnView = n;
   if( !pzOut ) return SQLITE_OK;
-  z = sqlite3_malloc64((sqlite3_uint64)n + 1);
-  if( !z ) return SQLITE_NOMEM;
+  if( pReader->zArena ){
+    z = pReader->zArena;
+    pReader->zArena += n + 1;
+  }else{
+    z = sqlite3_malloc64((sqlite3_uint64)n + 1);
+    if( !z ) return SQLITE_NOMEM;
+  }
   memcpy(z, p, n);
   z[n] = 0;
   *pzOut = z;
@@ -454,6 +476,7 @@ static int csDecodeRefsV8(
   const u8 *data,
   int nData,
   RefsTable *pRefs,
+  int bBranchesOnly,
   CsRefsHashCb xHash,
   void *pCtx
 ){
@@ -474,6 +497,7 @@ static int csDecodeRefsV8(
   if( !data || nData<0 ) return SQLITE_CORRUPT;
   reader.p = data;
   reader.n = nData;
+  reader.zArena = 0;
   rc = refsTake(&reader, 1, &pVersion);
   if( rc!=SQLITE_OK || pVersion[0]!=CS_REFS_FORMAT ) return SQLITE_CORRUPT;
   rc = refsReadStringView(&reader,
@@ -494,6 +518,13 @@ static int csDecodeRefsV8(
                         sizeof(BranchRef));
     if( rc!=SQLITE_OK ) return rc;
     pRefs->nBranches = nBranches;
+    /* Every string costs the blob a 4-byte length and the arena one
+    ** terminator, so the blob's size bounds what the arena needs. */
+    assert( pRefs->zArena==0 );
+    pRefs->zArena = sqlite3_malloc64((sqlite3_uint64)nData + 1);
+    if( !pRefs->zArena ) return SQLITE_NOMEM;
+    pRefs->zArenaEnd = pRefs->zArena + nData + 1;
+    reader.zArena = pRefs->zArena;
   }
   for(i=0; i<nBranches; i++){
     BranchRef *pBranch = pRefs ? &pRefs->aBranches[i] : 0;
@@ -517,6 +548,7 @@ static int csDecodeRefsV8(
     if( rc!=SQLITE_OK ) return rc;
   }
   if( nBranches>0 && !hasDefaultBranch ) return SQLITE_CORRUPT;
+  if( bBranchesOnly ) return SQLITE_OK;
 
   rc = refsReadCount(&reader, 24 + PROLLY_HASH_SIZE, &nTags);
   if( rc!=SQLITE_OK ) return rc;
@@ -547,6 +579,7 @@ static int csDecodeRefsV8(
     if( rc!=SQLITE_OK ) return rc;
   }
 
+  reader.zArena = 0;
   rc = refsReadCount(&reader, 8, &nRemotes);
   if( rc!=SQLITE_OK ) return rc;
   if( pRefs ){
@@ -625,7 +658,7 @@ int csDeserializeRefs(ChunkStore *cs, const u8 *data, int nData){
   ChunkStore tmp;
   int rc;
   memset(&tmp, 0, sizeof(tmp));
-  rc = csDecodeRefsV8(data, nData, &tmp.refs, 0, 0);
+  rc = csDecodeRefsV8(data, nData, &tmp.refs, 0, 0, 0);
   if( rc!=SQLITE_OK ){
     csFreeRefsState(&tmp);
     return rc;
@@ -638,8 +671,26 @@ int csDeserializeRefs(ChunkStore *cs, const u8 *data, int nData){
 int csDeserializeRefsIntoTemp(ChunkStore *pTmp, const u8 *data, int nData){
   int rc;
   memset(pTmp, 0, sizeof(*pTmp));
-  rc = csDecodeRefsV8(data, nData, &pTmp->refs, 0, 0);
+  rc = csDecodeRefsV8(data, nData, &pTmp->refs, 0, 0, 0);
   if( rc!=SQLITE_OK ) csFreeRefsState(pTmp);
+  return rc;
+}
+
+/* The view holds the default branch and the branches, nothing else. */
+int csLoadBranchesViewByHash(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  ChunkStore *pView
+){
+  u8 *data = 0;
+  int nData = 0;
+  int rc;
+  memset(pView, 0, sizeof(*pView));
+  rc = chunkStoreGetRefsBlob(cs, pHash, &data, &nData);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = csDecodeRefsV8(data, nData, &pView->refs, 1, 0, 0);
+  if( rc!=SQLITE_OK ) csFreeRefsState(pView);
+  sqlite3_free(data);
   return rc;
 }
 
@@ -748,7 +799,8 @@ struct RefsMergeCat {
   int stride;
   int (*xEqual)(const void*, const void*);
   int (*xCopyInto)(void *pDst, const void *pSrc);
-  void (*xFreeEntry)(void*);
+  void (*xFreeEntry)(const RefsTable*, void*);
+  const RefsTable *pDisk;
   int (*xFind)(const void *aBase, int n, const void *pEntry);
 };
 
@@ -774,7 +826,7 @@ static int refsMergeCategory(RefsMergeCat *p, int checkOnly){
         return SQLITE_BUSY_SNAPSHOT;
       }
       if( !checkOnly ){
-        p->xFreeEntry(pD);
+        p->xFreeEntry(p->pDisk, pD);
         if( p->xCopyInto(pD, pL) ) return SQLITE_NOMEM;
       }
     }else{
@@ -786,7 +838,7 @@ static int refsMergeCategory(RefsMergeCat *p, int checkOnly){
         if( rc!=SQLITE_OK ) return rc;
         pD = (void*)((u8*)(*p->paDisk) + (size_t)(*p->pnDisk)*p->stride);
         if( p->xCopyInto(pD, pL) ){
-          p->xFreeEntry(pD);
+          p->xFreeEntry(p->pDisk, pD);
           return SQLITE_NOMEM;
         }
         (*p->pnDisk)++;
@@ -805,7 +857,7 @@ static int refsMergeCategory(RefsMergeCat *p, int checkOnly){
         return SQLITE_BUSY_SNAPSHOT;
       }
       if( !checkOnly ){
-        p->xFreeEntry(pD);
+        p->xFreeEntry(p->pDisk, pD);
         memmove(pD, (u8*)pD + p->stride,
                 (size_t)(*p->pnDisk - iD - 1)*p->stride);
         (*p->pnDisk)--;
@@ -843,8 +895,8 @@ static int refsMergeBranchCopy(void *pDst, const void *pSrc){
   return d->zName==0;
 }
 
-static void refsMergeBranchFree(void *pEntry){
-  sqlite3_free(((BranchRef*)pEntry)->zName);
+static void refsMergeBranchFree(const RefsTable *rt, void *pEntry){
+  csRefStrFree(rt, ((BranchRef*)pEntry)->zName);
 }
 
 static int refsMergeTagCopy(void *pDst, const void *pSrc){
@@ -863,8 +915,8 @@ static int refsMergeTagCopy(void *pDst, const void *pSrc){
       || (s->zMessage && !d->zMessage);
 }
 
-static void refsMergeTagFree(void *pEntry){
-  csFreeTagEntry((TagRef*)pEntry);
+static void refsMergeTagFree(const RefsTable *rt, void *pEntry){
+  csFreeTagEntry(rt, (TagRef*)pEntry);
 }
 
 static int refsMergeRemoteCopy(void *pDst, const void *pSrc){
@@ -876,7 +928,8 @@ static int refsMergeRemoteCopy(void *pDst, const void *pSrc){
   return d->zName==0 || (s->zUrl && !d->zUrl);
 }
 
-static void refsMergeRemoteFree(void *pEntry){
+static void refsMergeRemoteFree(const RefsTable *rt, void *pEntry){
+  (void)rt;
   csFreeRemoteEntry((RemoteRef*)pEntry);
 }
 
@@ -894,8 +947,9 @@ static int refsMergeUpstreamCopy(void *pDst, const void *pSrc){
   return d->zName==0 || d->zRemote==0 || d->zBranch==0;
 }
 
-static void refsMergeUpstreamFree(void *pEntry){
+static void refsMergeUpstreamFree(const RefsTable *rt, void *pEntry){
   UpstreamRef *r = (UpstreamRef*)pEntry;
+  (void)rt;
   sqlite3_free(r->zName);
   sqlite3_free(r->zRemote);
   sqlite3_free(r->zBranch);
@@ -911,7 +965,8 @@ static int refsMergeTrackingCopy(void *pDst, const void *pSrc){
   return d->zRemote==0 || d->zBranch==0;
 }
 
-static void refsMergeTrackingFree(void *pEntry){
+static void refsMergeTrackingFree(const RefsTable *rt, void *pEntry){
+  (void)rt;
   csFreeTrackingEntry((TrackingBranch*)pEntry);
 }
 
@@ -991,6 +1046,7 @@ int csMergeSavedRefsOntoDisk(
 
   for(pass=0; pass<2; pass++){
     for(i=0; i<5; i++){
+      aCat[i].pDisk = &cs->refs;
       rc = refsMergeCategory(&aCat[i], pass==0);
       if( rc!=SQLITE_OK ) return rc;
     }

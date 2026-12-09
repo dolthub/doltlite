@@ -129,7 +129,9 @@ int csVerifyWalTailPrefixEx(const ChunkStore *cs, const ProllyHash *pRefsHash,
                             int bStrictHeader, int bValidateRoot);
 int csLoadRefsViewByHash(ChunkStore *cs, const ProllyHash *pHash,
                          ChunkStore *pView);
-void csFreeTagEntry(TagRef *t);
+int csLoadBranchesViewByHash(ChunkStore *cs, const ProllyHash *pHash,
+                             ChunkStore *pView);
+void csFreeTagEntry(const RefsTable *rt, TagRef *t);
 void csFreeRemoteEntry(RemoteRef *r);
 void csFreeTrackingEntry(TrackingBranch *t);
 static SQLITE_INLINE void csFreeRefArrays(ChunkStore *cs){
@@ -139,6 +141,7 @@ static SQLITE_INLINE void csFreeRefArrays(ChunkStore *cs){
   csFreeTracking(cs);
   csFreeSequences(cs);
   csFreeUpstreams(cs);
+  csFreeRefsArena(cs);
 }
 int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut);
 void csCaptureDamageFinger(ChunkStore *cs);

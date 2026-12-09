@@ -132,7 +132,7 @@ static int csReadDeferredBranch(
   int *pFound
 ){
   ChunkStore view;
-  int rc = csLoadRefsViewByHash(cs, &cs->deferredRefsHash, &view);
+  int rc = csLoadBranchesViewByHash(cs, &cs->deferredRefsHash, &view);
   if( rc==SQLITE_OK ){
     if( pTip && chunkStoreFindBranch(&view, zName, pTip)==SQLITE_OK ){
       *pFound = 1;
@@ -187,7 +187,7 @@ int chunkStoreMaskDeferredWorkingSets(
   int i, rc;
   *pnMasked = 0;
   if( n<=0 || prollyHashIsEmpty(&cs->refs.committedRefsHash) ) return SQLITE_OK;
-  rc = csLoadRefsViewByHash(cs, &cs->refs.committedRefsHash, &view);
+  rc = csLoadBranchesViewByHash(cs, &cs->refs.committedRefsHash, &view);
   for(i=0; rc==SQLITE_OK && i<n; i++){
     ProllyHash committed;
     int j = findBranchIdx(cs, a[i].zBranch);
@@ -217,7 +217,7 @@ int chunkStoreWorkingSetsToLand(ChunkStore *cs, u8 **paLands){
   memset(a, 1, cs->refs.nBranches);
   *paLands = a;
   if( prollyHashIsEmpty(&cs->refs.committedRefsHash) ) return SQLITE_OK;
-  rc = csLoadRefsViewByHash(cs, &cs->refs.committedRefsHash, &view);
+  rc = csLoadBranchesViewByHash(cs, &cs->refs.committedRefsHash, &view);
   for(i=0; rc==SQLITE_OK && i<cs->refs.nBranches; i++){
     const BranchRef *p = &cs->refs.aBranches[i];
     int j = i;
@@ -498,7 +498,7 @@ int chunkStoreReadPublishedBranchWorkingSet(
   if( !bHas ){
     return csOpenDiskBranchField(cs, zName, 1, pWorkingSet, pFound);
   }
-  rc = csLoadRefsViewByHash(cs, &refsHash, &view);
+  rc = csLoadBranchesViewByHash(cs, &refsHash, &view);
   if( rc==SQLITE_OK
    && chunkStoreGetBranchWorkingSet(&view, zName, pWorkingSet)==SQLITE_OK ){
     *pFound = 1;
@@ -588,7 +588,7 @@ int chunkStoreDeleteBranch(ChunkStore *cs, const char *zName){
   int i = findBranchIdx(cs, zName);
   if( i<0 ) return SQLITE_NOTFOUND;
   chunkStoreDeleteUpstream(cs, zName);
-  sqlite3_free(cs->refs.aBranches[i].zName);
+  csRefStrFree(&cs->refs, cs->refs.aBranches[i].zName);
   cs->refs.aBranches[i] = cs->refs.aBranches[cs->refs.nBranches-1];
   cs->refs.nBranches--;
   return SQLITE_OK;
@@ -763,7 +763,7 @@ int chunkStoreAddTagFull(
   t->zEmail   = sqlite3_mprintf("%s", zEmail   ? zEmail   : "");
   t->zMessage = sqlite3_mprintf("%s", zMessage ? zMessage : "");
   if( !t->zTagger || !t->zEmail || !t->zMessage ){
-    csFreeTagEntry(t);
+    csFreeTagEntry(&cs->refs, t);
     memset(t, 0, sizeof(struct TagRef));
     return SQLITE_NOMEM;
   }
@@ -775,7 +775,7 @@ int chunkStoreAddTagFull(
 int chunkStoreDeleteTag(ChunkStore *cs, const char *zName){
   int i = findTagIdx(cs, zName);
   if( i<0 ) return SQLITE_NOTFOUND;
-  csFreeTagEntry(&cs->refs.aTags[i]);
+  csFreeTagEntry(&cs->refs, &cs->refs.aTags[i]);
   cs->refs.aTags[i] = cs->refs.aTags[cs->refs.nTags-1];
   cs->refs.nTags--;
   return SQLITE_OK;

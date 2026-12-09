@@ -56,6 +56,10 @@ struct SequenceRef {
 struct RefsTable {
   ProllyHash refsHash;
   ProllyHash committedRefsHash;
+  /* One block holding the branch and tag strings a decode produced. A string
+  ** inside it is not a separate allocation; csRefStrFree() tells them apart. */
+  char *zArena;
+  char *zArenaEnd;
   BranchRef *aBranches;
   int nBranches;
   char *zDefaultBranch;
@@ -93,6 +97,8 @@ void refsTableSetHash(RefsTable *rt, const ProllyHash *h);
 
 typedef struct SavedRefsState SavedRefsState;
 struct SavedRefsState {
+  char *zArena;
+  char *zArenaEnd;
   char *zDefaultBranch;
   int bDefaultExplicit;
   BranchRef *aBranches;
@@ -110,6 +116,8 @@ struct SavedRefsState {
 };
 
 #define REFS_OWNED_COPY(D, S) do {             \
+  (D).zArena           = (S).zArena;           \
+  (D).zArenaEnd        = (S).zArenaEnd;        \
   (D).zDefaultBranch   = (S).zDefaultBranch;   \
   (D).bDefaultExplicit = (S).bDefaultExplicit; \
   (D).aBranches        = (S).aBranches;        \
@@ -127,6 +135,8 @@ struct SavedRefsState {
 } while(0)
 
 #define REFS_OWNED_CLEAR(D) do {             \
+  (D).zArena         = 0;                    \
+  (D).zArenaEnd      = 0;                    \
   (D).zDefaultBranch = 0;                    \
   (D).bDefaultExplicit = 0;                  \
   (D).aBranches      = 0;                    \
@@ -156,6 +166,8 @@ int csMergeSavedRefsOntoDisk(struct ChunkStore *cs,
                              const RefsTable *pBase);
 int csEnsureDefaultBranch(struct ChunkStore *cs);
 
+void csRefStrFree(const RefsTable *rt, char *z);
+void csFreeRefsArena(struct ChunkStore *cs);
 void csFreeBranches(struct ChunkStore *cs);
 void csFreeTags(struct ChunkStore *cs);
 void csFreeRemotes(struct ChunkStore *cs);
