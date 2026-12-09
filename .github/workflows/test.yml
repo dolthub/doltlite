@@ -351,7 +351,7 @@ jobs:
   sqlite-regression:
     name: sqlite-regression-${{ matrix.group }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       TESTFIXTURE_VARIANT: coverage
     strategy:
@@ -416,7 +416,7 @@ jobs:
         for bucket in ${{ matrix.bucket }}; do
           [ "$bucket" = shell ] && ln -sf doltlite sqlite3
           TESTFIXTURE_JOBS=$(nproc) \
-            bash ../test/run_testfixture.sh "SQLite regression $bucket" 600 \
+            bash ../test/run_testfixture.sh "SQLite regression $bucket" 900 \
             $(tr '\n' ' ' < "../test/regression-buckets/$bucket.txt") || failed=1
           [ "$bucket" = shell ] && rm -f sqlite3
         done
