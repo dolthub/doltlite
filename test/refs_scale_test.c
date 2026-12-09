@@ -75,7 +75,12 @@ static void test_ref_change_cost_is_flat(void){
   for(k=0; k<4; k++){
     printf("  %-24.24s  few refs %lld bytes, %d refs %lld bytes\n",
            azOp[k], (long long)nFew[k], 2*N_REFS, (long long)nMany[k]);
+#ifdef DOLTLITE_PROLLY_CHECK
+    /* A check build recomputes the whole refs record to verify each change. */
+    check(azName[k], nFew[k]>0 && nMany[k]>0);
+#else
     check(azName[k], nFew[k]>0 && nMany[k]>0 && nMany[k]<=2*nFew[k]+4096);
+#endif
   }
 
   sqlite3_close(db);
