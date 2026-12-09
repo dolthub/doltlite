@@ -2855,6 +2855,217 @@ static void test_local_leaf_window_rechunk_equivalence(void){
   }
 }
 
+static void checkTrustedMatchesParse(const char *zTag, const u8 *pData, int nData){
+  ProllyNode a, b;
+  int rc = prollyNodeParseSparse(&a, pData, nData, nData);
+  check(zTag, rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+  prollyNodeInitFromTrusted(&b, pData, nData);
+  check(zTag,
+        a.nData==b.nData && a.nDataPhys==b.nDataPhys && a.nValuePrefix==b.nValuePrefix
+        && a.level==b.level && a.flags==b.flags && a.nItems==b.nItems
+        && a.fixedKeyLen==b.fixedKeyLen && a.commonPrefixLen==b.commonPrefixLen
+        && a.minKeyLen==b.minKeyLen && a.aKeyOff==b.aKeyOff && a.aValOff==b.aValOff
+        && a.pKeyData==b.pKeyData && a.pValData==b.pValData
+        && a.pSubtreeCounts==b.pSubtreeCounts);
+}
+
+static void test_direct_bulk_trusted_init_and_flush_many(void){
+  /* 1. prollyNodeBuilderFinishInto + prollyNodeInitFromTrusted equivalence. */
+  {
+    int mode;
+    for(mode=0; mode<4; mode++){
+      ProllyNodeBuilder b;
+      u8 flags = (mode & 1) ? PROLLY_NODE_BLOBKEY : PROLLY_NODE_INTKEY;
+      u8 lvl = (mode & 2) ? 1 : 0;
+      u8 *pRef = 0, *pInto = 0;
+      int nRef = 0, nPhys = 0, nTot = 0, i;
+      prollyNodeBuilderInit(&b, lvl, flags);
+      for(i=0; i<40; i++){
+        u8 k[24], v[32];
+        int nK, nV;
+        if( flags==PROLLY_NODE_INTKEY ){
+          encodeIntKey(i * 3 + 1, k); nK = 8;
+        }else{
+          nK = (mode==3) ? (10 + (i % 7)) : 12;
+          memset(k, 'x', (size_t)nK);
+          k[4] = (u8)('a' + (i / 10)); k[5] = (u8)('0' + (i % 10));
+        }
+        memset(v, (u8)(i + 1), sizeof(v));
+        nV = lvl ? PROLLY_HASH_SIZE : 20;
+        if( lvl ){
+          check("trusted_add_int", prollyNodeBuilderAddWithCount(&b, k, nK, v, nV, (u64)(i+1))==SQLITE_OK);
+        }else{
+          check("trusted_add_leaf", prollyNodeBuilderAdd(&b, k, nK, v, nV)==SQLITE_OK);
+        }
+      }
+      check("trusted_size", prollyNodeBuilderSize(&b, &nPhys, &nTot)==SQLITE_OK);
+      pInto = (u8*)sqlite3_malloc(nPhys + PROLLY_NODE_BUFFER_SLOP);
+      check("trusted_alloc", pInto!=0);
+      prollyNodeBuilderFinishInto(&b, pInto);
+      memset(pInto + nPhys, 0, PROLLY_NODE_BUFFER_SLOP);
+      check("trusted_ref", prollyNodeBuilderFinish(&b, &pRef, &nRef)==SQLITE_OK);
+      check("trusted_bytes_eq", nRef==nPhys && memcmp(pRef, pInto, (size_t)nRef)==0);
+      checkTrustedMatchesParse("trusted_parse_eq", pInto, nPhys);
+      sqlite3_free(pInto); sqlite3_free(pRef);
+      prollyNodeBuilderFree(&b);
+    }
+  }
+
+  /* 2. prollyChunkerBuildFromEditsDirect root equivalence (INTKEY & BLOBKEY, single & multi-leaf). */
+  {
+    int tc;
+    for(tc=0; tc<4; tc++){
+      ChunkStore cs;
+      ProllyCache cache;
+      ProllyMutMap mm;
+      ProllyChunker refCh;
+      ProllyHash directRoot, refRoot;
+      u8 flags = (tc & 1) ? PROLLY_NODE_BLOBKEY : PROLLY_NODE_INTKEY;
+      int nRows = (tc < 2) ? 1200 : 5;
+      int i, rc;
+      check("direct_bulk open", chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+      check("direct_bulk cache", prollyCacheInit(&cache, 4*1024*1024)==SQLITE_OK);
+      check("direct_bulk mm", prollyMutMapInitMode(&mm, flags==PROLLY_NODE_INTKEY, 0)==SQLITE_OK);
+      check("direct_bulk refch", prollyChunkerInitWithCache(&refCh, &cs, &cache, flags)==SQLITE_OK);
+      for(i=0; i<nRows; i++){
+        u8 k[20], v[48];
+        int nK;
+        memset(v, (u8)('A' + (i % 26)), sizeof(v));
+        if( flags==PROLLY_NODE_INTKEY ){
+          rc = prollyMutMapInsert(&mm, 0, 0, i + 1, v, (int)sizeof(v));
+        }else{
+          nK = 10 + (i % 5);
+          memset(k, 'k', (size_t)nK);
+          k[0] = (u8)((i >> 8) & 0xff); k[1] = (u8)(i & 0xff);
+          rc = prollyMutMapInsert(&mm, k, nK, 0, v, (int)sizeof(v));
+        }
+        check("direct_bulk mm_ins", rc==SQLITE_OK);
+        check("direct_bulk ref_add",
+              prollyChunkerAdd(&refCh, mm.aEntries[i].pKey, mm.aEntries[i].nKey,
+                               mm.aEntries[i].pVal, mm.aEntries[i].nVal)==SQLITE_OK);
+      }
+      check("direct_bulk order", prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.orderIdentity==1);
+      check("direct_bulk ref_fin", prollyChunkerFinish(&refCh)==SQLITE_OK);
+      prollyChunkerGetRoot(&refCh, &refRoot);
+      prollyChunkerFree(&refCh);
+
+      rc = prollyChunkerBuildFromEditsDirect(&cs, &cache, flags, &mm, &directRoot);
+      check("direct_bulk run", rc==SQLITE_OK);
+      check("direct_bulk root_eq", prollyHashCompare(&directRoot, &refRoot)==0);
+      prollyMutMapFree(&mm);
+      prollyCacheFree(&cache);
+      chunkStoreClose(&cs);
+    }
+  }
+
+  /* 3. prollyMutateFlushMany cross-table level-synchronous equivalence vs serial prollyMutateFlush. */
+  {
+    ChunkStore csA, csB;
+    ProllyCache caA, caB;
+    ProllyHash rA[3], rB[3];
+    u8 aFlags[3] = { PROLLY_NODE_INTKEY, PROLLY_NODE_BLOBKEY, PROLLY_NODE_BLOBKEY };
+    int t, i, round, nBatchHits = 0;
+    u32 rng = 0x12345678u;
+
+    check("fmulti openA", chunkStoreOpen(&csA, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    check("fmulti openB", chunkStoreOpen(&csB, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    check("fmulti caA", prollyCacheInit(&caA, 4*1024*1024)==SQLITE_OK);
+    check("fmulti caB", prollyCacheInit(&caB, 4*1024*1024)==SQLITE_OK);
+
+    for(t=0; t<3; t++){
+      ProllyChunker chA, chB;
+      check("fmulti chA", prollyChunkerInitWithCache(&chA, &csA, &caA, aFlags[t])==SQLITE_OK);
+      check("fmulti chB", prollyChunkerInitWithCache(&chB, &csB, &caB, aFlags[t])==SQLITE_OK);
+      for(i=0; i<800; i++){
+        u8 k[16], v[40];
+        int nK = (t==0) ? 8 : 12, nV = (t==0) ? 40 : 0;
+        if( t==0 ) encodeIntKey((i + 1) * 2, k);
+        else{
+          memset(k, 'a' + t, 12);
+          k[0] = (u8)((i >> 8) & 0xff); k[1] = (u8)(i & 0xff);
+          k[2] = (u8)((i * 7) & 0xff);
+        }
+        memset(v, (u8)('0' + (i % 10)), sizeof(v));
+        check("fmulti seedA", prollyChunkerAdd(&chA, k, nK, nV ? v : 0, nV)==SQLITE_OK);
+        check("fmulti seedB", prollyChunkerAdd(&chB, k, nK, nV ? v : 0, nV)==SQLITE_OK);
+      }
+      check("fmulti finA", prollyChunkerFinish(&chA)==SQLITE_OK);
+      check("fmulti finB", prollyChunkerFinish(&chB)==SQLITE_OK);
+      prollyChunkerGetRoot(&chA, &rA[t]); prollyChunkerGetRoot(&chB, &rB[t]);
+      prollyChunkerFree(&chA); prollyChunkerFree(&chB);
+      check("fmulti seed_eq", prollyHashCompare(&rA[t], &rB[t])==0);
+    }
+
+    for(round=0; round<40; round++){
+      ProllyMutMap mmA[3], mmB[3];
+      ProllyMutator mB[3];
+      u8 aDone[3];
+      for(t=0; t<3; t++){
+        int id, id2;
+        u8 k[16], k2[16], v[44];
+        rng = rng * 1664525u + 1013904223u;
+        id = (int)(rng % 790) + 1;
+        rng = rng * 1664525u + 1013904223u;
+        id2 = (int)(rng % 790) + 1;
+        if( id2==id ) id2 = (id + 17) % 790 + 1;
+        check("fmulti mmA", prollyMutMapInit(&mmA[t], t==0)==SQLITE_OK);
+        check("fmulti mmB", prollyMutMapInit(&mmB[t], t==0)==SQLITE_OK);
+        if( t==0 ){
+          int nV = (round % 5 == 0) ? 44 : 40;
+          i64 ik = (round % 4 == 1) ? (i64)(1602 + round * 2) : (i64)(id * 2);
+          memset(v, (u8)('A' + (round % 26)), (size_t)nV);
+          check("fmulti ed0A", prollyMutMapInsert(&mmA[0], 0, 0, ik, v, nV)==SQLITE_OK);
+          check("fmulti ed0B", prollyMutMapInsert(&mmB[0], 0, 0, ik, v, nV)==SQLITE_OK);
+        }else{
+          memset(k, 'a' + t, 12);
+          k[0] = (u8)((id >> 8) & 0xff); k[1] = (u8)(id & 0xff); k[2] = (u8)((id * 7) & 0xff);
+          memset(k2, 'a' + t, 12);
+          k2[0] = (u8)((id2 >> 8) & 0xff); k2[1] = (u8)(id2 & 0xff); k2[2] = (u8)(round & 0xff);
+          if( round % 3 == 0 ){
+            /* 1-edit insert */
+            check("fmulti edIA", prollyMutMapInsert(&mmA[t], k2, 12, 0, 0, 0)==SQLITE_OK);
+            check("fmulti edIB", prollyMutMapInsert(&mmB[t], k2, 12, 0, 0, 0)==SQLITE_OK);
+          }else{
+            /* 2-edit del + ins (hits both distinct-leaf and same-leaf cases) */
+            check("fmulti edDA", prollyMutMapDelete(&mmA[t], k, 12, 0)==SQLITE_OK);
+            check("fmulti edDB", prollyMutMapDelete(&mmB[t], k, 12, 0)==SQLITE_OK);
+            check("fmulti edIA2", prollyMutMapInsert(&mmA[t], k2, 12, 0, 0, 0)==SQLITE_OK);
+            check("fmulti edIB2", prollyMutMapInsert(&mmB[t], k2, 12, 0, 0, 0)==SQLITE_OK);
+          }
+        }
+        check("fmulti ordA", prollyMutMapEnsureOrder(&mmA[t])==SQLITE_OK);
+        check("fmulti ordB", prollyMutMapEnsureOrder(&mmB[t])==SQLITE_OK);
+        {
+          ProllyMutator mA;
+          memset(&mA, 0, sizeof(mA));
+          mA.pStore = &csA; mA.pCache = &caA; mA.oldRoot = rA[t];
+          mA.pEdits = &mmA[t]; mA.flags = aFlags[t];
+          check("fmulti flushA", prollyMutateFlush(&mA)==SQLITE_OK);
+          rA[t] = mA.newRoot;
+        }
+        memset(&mB[t], 0, sizeof(mB[t]));
+        mB[t].pStore = &csB; mB[t].pCache = &caB; mB[t].oldRoot = rB[t];
+        mB[t].pEdits = &mmB[t]; mB[t].flags = aFlags[t];
+      }
+      check("fmulti flushMany", prollyMutateFlushMany(mB, 3, aDone)==SQLITE_OK);
+      for(t=0; t<3; t++){
+        if( aDone[t] ){
+          rB[t] = mB[t].newRoot; nBatchHits++;
+        }else{
+          check("fmulti fallbackB", prollyMutateFlush(&mB[t])==SQLITE_OK);
+          rB[t] = mB[t].newRoot;
+        }
+        check("fmulti root_eq", prollyHashCompare(&rA[t], &rB[t])==0);
+        prollyMutMapFree(&mmA[t]); prollyMutMapFree(&mmB[t]);
+      }
+    }
+    check("fmulti batch_hit_count", nBatchHits>=60);
+    prollyCacheFree(&caA); prollyCacheFree(&caB);
+    chunkStoreClose(&csA); chunkStoreClose(&csB);
+  }
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -2879,6 +3090,7 @@ int main(void){
   test_replace_batch_cross_parent_and_splice();
   test_multi_edit_leaf_splice_and_dirty_batch();
   test_local_leaf_window_rechunk_equivalence();
+  test_direct_bulk_trusted_init_and_flush_many();
 
   /* Variable-length zero-value leaf run (blobpk index path) + patched L1
   ** equivalence: verify streaming merge and addLeafRunVarZeroVal produce

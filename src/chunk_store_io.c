@@ -832,7 +832,7 @@ void csResetPendingWriteBuf(ChunkStore *cs){
   csPendHTReset(cs);
 }
 
-static int csDrainPendingToWal(ChunkStore *cs){
+int csDrainPendingToWal(ChunkStore *cs){
   int rc;
   int i;
   i64 origFileSize;
@@ -975,7 +975,7 @@ drain_error:
   return rc;
 }
 
-static void csNoteStoredHit(ChunkStore *cs, const ProllyHash *h){
+void csNoteStoredHit(ChunkStore *cs, const ProllyHash *h){
   int idx = -1;
   if( cs->isMemory || cs->isBuffer ) return;
   if( csSearchPending(cs, h, &idx)==SQLITE_OK && idx>=0 ) return;

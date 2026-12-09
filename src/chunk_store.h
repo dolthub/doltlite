@@ -658,6 +658,52 @@ int chunkStoreStagingExceedsDrain(ChunkStore *cs);
 int chunkStorePutSparse(ChunkStore *cs, const u8 *pPrefix, int nPrefix,
                         i64 nZeroTail, ProllyHash *pHash);
 
+/* Direct-to-writeBuf batch reservation: callers write payloads directly into
+** the staging buffer, hash them in-place, and commit all slots atomically. */
+typedef struct ChunkWriteBatch ChunkWriteBatch;
+struct ChunkWriteBatch {
+  ChunkStore *pStore;
+  i64 iStartWriteBuf;
+  i64 iBase;
+  u8 *pBase;
+  ChunkMemSeg *pMemSeg;
+  int nSlot;
+  u8 bActive;
+};
+
+typedef struct ChunkWriteSlot ChunkWriteSlot;
+struct ChunkWriteSlot {
+  u8 *pPayload;
+  i64 iSlotOff;
+  int nData;
+};
+
+static SQLITE_INLINE void chunkStoreBorrowRef(void *pSeg){
+  if( pSeg ) ((ChunkMemSeg*)pSeg)->nRef++;
+}
+static SQLITE_INLINE void chunkStoreWriteBatchInit(
+  ChunkStore *cs, ChunkWriteBatch *pBatch
+){
+  memset(pBatch, 0, sizeof(*pBatch));
+  pBatch->pStore = cs;
+}
+static SQLITE_INLINE void chunkStoreAbortReservedBatch(ChunkWriteBatch *pBatch){
+  if( pBatch && pBatch->bActive ){
+    ChunkStore *cs = pBatch->pStore;
+    assert( cs->staging.pWriteBuf==pBatch->pBase
+         && cs->staging.iMemBase==pBatch->iBase );
+    cs->staging.nWriteBuf = pBatch->iStartWriteBuf;
+    pBatch->bActive = 0;
+    pBatch->nSlot = 0;
+  }
+}
+int chunkStoreReserveBatchSlot(ChunkWriteBatch *pBatch, int nData,
+                               ChunkWriteSlot *pSlot);
+int chunkStoreCommitReservedBatch(ChunkWriteBatch *pBatch,
+                                  const ChunkWriteSlot *aSlot,
+                                  const ProllyHash *aHash, int nSlot,
+                                  void **ppBorrowSeg);
+
 int chunkStoreCommit(ChunkStore *cs);
 int chunkStoreCommitWithBusyHandler(ChunkStore *cs, int (*xBusy)(void*),
                                     void *pBusyArg);
@@ -714,6 +760,9 @@ int chunkStoreReadFileHeader(sqlite3_vfs *pVfs, const char *zFilename,
 
 /* File-backed segmented write-buffer helpers (chunk_staging.c). */
 int csGrowWriteBufSeg(ChunkStore *cs, i64 nNeeded);
+int csGrowPendingN(ChunkStore *cs, int nAdd);
+int csDrainPendingToWal(ChunkStore *cs);
+void csNoteStoredHit(ChunkStore *cs, const ProllyHash *h);
 void csFileSegReset(ChunkStaging *st, i64 nRetainMax);
 
 static SQLITE_INLINE const u8 *csFileStagingPtr(const ChunkStaging *st, i64 iOff){

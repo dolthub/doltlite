@@ -156,16 +156,6 @@ ProllyCacheEntry *prollyCachePutOwned(ProllyCache *cache,
                                       const ProllyHash *hash,
                                       u8 *pData, int nData,
                                       int *pRc);
-ProllyCacheEntry *prollyCachePutOwnedWithCVs(ProllyCache *cache,
-                                             const ProllyHash *hash,
-                                             u8 *pData, int nData,
-                                             const u8 *aCVs, int nCVs,
-                                             int *pRc);
-ProllyCacheEntry *prollyCachePutParsedOwned(ProllyCache *cache,
-                                            const ProllyHash *hash,
-                                            u8 *pData, int nData,
-                                            const ProllyNode *pParsedNode,
-                                            int *pRc);
 ProllyCacheEntry *prollyCachePutParsedOwnedWithCVs(ProllyCache *cache,
                                                    const ProllyHash *hash,
                                                    u8 *pData, int nData,
@@ -179,6 +169,22 @@ ProllyCacheEntry *prollyCachePutBorrowed(ProllyCache *cache,
                                          const ProllyHash *hash,
                                          const u8 *pData, int nData,
                                          void *pBorrow, int *pRc);
+ProllyCacheEntry *prollyCachePutParsedBorrowedWithCVs(
+                                                ProllyCache *cache,
+                                                const ProllyHash *hash,
+                                                const u8 *pData, int nData,
+                                                void *pBorrow,
+                                                const ProllyNode *pParsedNode,
+                                                const u8 *aCVs, int nCVs,
+                                                int *pRc);
+ProllyCacheEntry *prollyCacheInsertDirectWithCVs(
+                                                ProllyCache *cache,
+                                                const ProllyHash *hash,
+                                                const u8 *pData, int nData,
+                                                void *pBorrowSeg,
+                                                const ProllyNode *pParsed,
+                                                const u8 *aCVs, int nCVs,
+                                                int *pRc);
 ProllyCacheEntry *prollyCachePutTransientOwned(
                                       const ProllyHash *hash,
                                       u8 *pData, int nData, int nDataPhys,
@@ -195,5 +201,15 @@ void prollyCacheFree(ProllyCache *cache);
 int prollyCacheExpandElidedPrefix(
   const ProllyNode *pNode, int iItem,
   u8 *pOut, int nOutCap, int *pnAvail, ProllyStats *pStats);
+
+typedef struct ProllyWriteNodeItem ProllyWriteNodeItem;
+struct ProllyWriteNodeItem {
+  ProllyCacheEntry *pOld;
+  u64 dirtyMask;
+  const ProllyNode *pParsed;
+  u8 *pData;
+  int nData;
+  ProllyHash *pOutHash;
+};
 
 #endif

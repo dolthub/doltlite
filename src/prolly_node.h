@@ -60,6 +60,7 @@ struct ProllyNode {
 int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData);
 int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
                           int nDataPhys);
+void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData);
 
 void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey);
 
@@ -180,6 +181,8 @@ int prollyNodeBuilderFinish(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut);
 
 int prollyNodeBuilderFinishSparse(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut,
                                   i64 *pnZeroTail);
+int prollyNodeBuilderSize(const ProllyNodeBuilder *b, int *pnPhys, int *pnTotal);
+void prollyNodeBuilderFinishInto(const ProllyNodeBuilder *b, u8 *pBuf);
 
 void prollyNodeBuilderReset(ProllyNodeBuilder *b);
 

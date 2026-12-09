@@ -2830,6 +2830,159 @@ static void testFileSegWriteBufCommitRollbackAndOom(void){
   check("fseg_no_leak", sqlite3_memory_used()==memBefore);
 }
 
+static void testDirectWriteBufBatchCommitDedupOomAndBorrow(void){
+  ChunkStore cs;
+  ChunkWriteBatch wb;
+  ChunkWriteSlot aSlot[4];
+  ProllyHash aHash[4], hPre;
+  void *pBorrowSeg = 0;
+  u8 preBuf[512], *pGot = 0;
+  int nGot = 0, has = 0, rc, i;
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_dwbatch_file.db";
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+
+  /* 1. :memory: batch commit, intra-batch & existing dedup, borrow survival across rollback. */
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, ":memory:", SQLITE_OPEN_CREATE);
+  check("dwbatch_mem_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  memset(preBuf, 0x41, sizeof(preBuf));
+  rc = chunkStorePut(&cs, preBuf, sizeof(preBuf), &hPre);
+  check("dwbatch_mem_preput", rc==SQLITE_OK);
+
+  chunkStoreWriteBatchInit(&cs, &wb);
+  for(i=0; i<4; i++){
+    int sz = (i==1) ? (int)sizeof(preBuf) : 600;
+    rc = chunkStoreReserveBatchSlot(&wb, sz, &aSlot[i]);
+    check("dwbatch_mem_res", rc==SQLITE_OK && aSlot[i].pPayload!=0);
+    if( rc==SQLITE_OK ){
+      if( i==1 ) memcpy(aSlot[i].pPayload, preBuf, (size_t)sz);
+      else if( i==3 ) memset(aSlot[i].pPayload, 0x72, (size_t)sz); /* dup of slot 0 */
+      else memset(aSlot[i].pPayload, i==0 ? 0x72 : 0x73, (size_t)sz);
+      prollyHashCompute(aSlot[i].pPayload, sz, &aHash[i]);
+    }
+  }
+  rc = chunkStoreCommitReservedBatch(&wb, aSlot, aHash, 4, &pBorrowSeg);
+  check("dwbatch_mem_commit", rc==SQLITE_OK && pBorrowSeg!=0);
+  check("dwbatch_mem_dedup_count", cs.staging.nPending==3);
+  for(i=0; i<3; i++){
+    pGot = 0; nGot = 0;
+    rc = chunkStoreGet(&cs, &aHash[i], &pGot, &nGot);
+    check("dwbatch_mem_get", rc==SQLITE_OK && nGot==aSlot[i].nData
+          && memcmp(pGot, aSlot[i].pPayload, (size_t)nGot)==0);
+    sqlite3_free(pGot);
+  }
+  /* Rollback must clear pending hits but NEVER overwrite borrowed bytes! */
+  chunkStoreRollback(&cs);
+  rc = chunkStoreHas(&cs, &aHash[0], &has);
+  check("dwbatch_mem_rb_absent", rc==SQLITE_OK && !has);
+  for(i=0; i<4; i++){
+    u8 tmp[2048];
+    memset(tmp, 0xee, sizeof(tmp));
+    rc = chunkStorePut(&cs, tmp, sizeof(tmp), 0);
+    check("dwbatch_mem_post_rb_put", rc==SQLITE_OK);
+  }
+  {
+    ProllyHash hChk;
+    prollyHashCompute(aSlot[0].pPayload, aSlot[0].nData, &hChk);
+    check("dwbatch_mem_borrow_intact", prollyHashCompare(&hChk, &aHash[0])==0);
+  }
+  chunkStoreBorrowRelease(pBorrowSeg);
+
+  /* Abort unwinds nWriteBuf cleanly; SQLITE_FULL triggers cleanly near 4 MiB seg boundary. */
+  chunkStoreWriteBatchInit(&cs, &wb);
+  {
+    int savedW = cs.staging.nWriteBuf;
+    rc = chunkStoreReserveBatchSlot(&wb, 4096, &aSlot[0]);
+    check("dwbatch_mem_abort_res", rc==SQLITE_OK);
+    chunkStoreAbortReservedBatch(&wb);
+    check("dwbatch_mem_abort_unwind", cs.staging.nWriteBuf==savedW && !wb.bActive);
+  }
+  chunkStoreWriteBatchInit(&cs, &wb);
+  {
+    ChunkWriteSlot sBig;
+    int gotFull = 0, nFilled = 0;
+    rc = chunkStoreReserveBatchSlot(&wb, 1024*1024, &sBig);
+    while( rc==SQLITE_OK && nFilled<8 ){
+      nFilled++;
+      rc = chunkStoreReserveBatchSlot(&wb, 1024*1024, &sBig);
+    }
+    if( rc==SQLITE_FULL ) gotFull = 1;
+    chunkStoreAbortReservedBatch(&wb);
+    check("dwbatch_mem_seg_full", gotFull==1 && nFilled>=1);
+  }
+  chunkStoreClose(&cs);
+
+  /* 2. File-backed batch commit, dedup compaction (dense), OOM rollback, and reopen. */
+  dlTestRemoveDb(zPath);
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_CREATE|SQLITE_OPEN_READWRITE);
+  check("dwbatch_file_open", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    rc = chunkStorePut(&cs, preBuf, sizeof(preBuf), &hPre);
+    check("dwbatch_file_preput", rc==SQLITE_OK);
+    chunkStoreWriteBatchInit(&cs, &wb);
+    for(i=0; i<4; i++){
+      int sz = (i==1) ? (int)sizeof(preBuf) : 600;
+      rc = chunkStoreReserveBatchSlot(&wb, sz, &aSlot[i]);
+      check("dwbatch_file_res", rc==SQLITE_OK);
+      if( rc==SQLITE_OK ){
+        if( i==1 ) memcpy(aSlot[i].pPayload, preBuf, (size_t)sz);
+        else if( i==3 ) memset(aSlot[i].pPayload, 0x81, (size_t)sz); /* dup of slot 0 */
+        else memset(aSlot[i].pPayload, i==0 ? 0x81 : 0x82, (size_t)sz);
+        prollyHashCompute(aSlot[i].pPayload, sz, &aHash[i]);
+      }
+    }
+    rc = chunkStoreCommitReservedBatch(&wb, aSlot, aHash, 4, 0);
+    check("dwbatch_file_commit_batch", rc==SQLITE_OK && cs.staging.nPending==3
+          && cs.staging.nWriteBuf==(i64)(3*CS_WAL_CHUNK_HDR_SIZE + (int)sizeof(preBuf) + 1200));
+
+    /* OOM during aPending growth must roll back cleanly. */
+    while( cs.staging.nPending < cs.staging.nPendingAlloc ){
+      rc = putI(&cs, 9000 + cs.staging.nPending, 0);
+      if( rc!=SQLITE_OK ) break;
+    }
+    {
+      int nPendBefore = cs.staging.nPending;
+      chunkStoreWriteBatchInit(&cs, &wb);
+      rc = chunkStoreReserveBatchSlot(&wb, 200, &aSlot[0]);
+      check("dwbatch_file_oom_res", rc==SQLITE_OK);
+      if( rc==SQLITE_OK ){
+        memset(aSlot[0].pPayload, 0x9a, 200);
+        prollyHashCompute(aSlot[0].pPayload, 200, &aHash[3]);
+        gFailReallocAtLeast = 1;
+        rc = chunkStoreCommitReservedBatch(&wb, aSlot, &aHash[3], 1, 0);
+        gFailReallocAtLeast = 0;
+        check("dwbatch_file_oom_rc", rc==SQLITE_NOMEM
+              && cs.staging.nPending==nPendBefore && !wb.bActive);
+      }
+    }
+
+    rc = chunkStoreCommit(&cs);
+    check("dwbatch_file_commit_disk", rc==SQLITE_OK);
+    chunkStoreClose(&cs);
+
+    memset(&cs, 0, sizeof(cs));
+    rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READONLY);
+    check("dwbatch_file_reopen", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      for(i=0; i<3; i++){
+        int wantSz = (i==1) ? (int)sizeof(preBuf) : 600;
+        u8 wantByte = (i==1) ? 0x41 : (i==0 ? 0x81 : 0x82);
+        pGot = 0; nGot = 0;
+        rc = chunkStoreGet(&cs, &aHash[i], &pGot, &nGot);
+        check("dwbatch_file_verify", rc==SQLITE_OK && nGot==wantSz
+              && pGot[0]==wantByte && pGot[wantSz-1]==wantByte);
+        sqlite3_free(pGot);
+      }
+      chunkStoreClose(&cs);
+    }
+  }
+  dlTestRemoveDb(zPath);
+  check("dwbatch_no_leak", sqlite3_memory_used()==memBefore);
+}
+
 int main(void){
   int rc;
 
@@ -2883,6 +3036,7 @@ int main(void){
   testNodeBuilderSlopAndFastPath();
   testMergeIndexRadixSortAndEdgeCases();
   testFileSegWriteBufCommitRollbackAndOom();
+  testDirectWriteBufBatchCommitDedupOomAndBorrow();
 
   sqlite3_shutdown();
   return dlTestSummary();

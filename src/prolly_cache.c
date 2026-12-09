@@ -1494,29 +1494,6 @@ ProllyCacheEntry *prollyCachePutOwned(
   return cacheInsert(cache, hash, pData, nData, 0, 0, 0, 0, pRc);
 }
 
-ProllyCacheEntry *prollyCachePutOwnedWithCVs(
-  ProllyCache *cache,
-  const ProllyHash *hash,
-  u8 *pData,
-  int nData,
-  const u8 *aCVs,
-  int nCVs,
-  int *pRc
-){
-  return cacheInsert(cache, hash, pData, nData, 0, 0, aCVs, nCVs, pRc);
-}
-
-ProllyCacheEntry *prollyCachePutParsedOwned(
-  ProllyCache *cache,
-  const ProllyHash *hash,
-  u8 *pData,
-  int nData,
-  const ProllyNode *pParsedNode,
-  int *pRc
-){
-  return cacheInsert(cache, hash, pData, nData, 0, pParsedNode, 0, 0, pRc);
-}
-
 ProllyCacheEntry *prollyCachePutParsedOwnedWithCVs(
   ProllyCache *cache,
   const ProllyHash *hash,
@@ -1540,6 +1517,17 @@ ProllyCacheEntry *prollyCachePutBorrowed(
 ){
   assert( pBorrow!=0 );
   return cacheInsert(cache, hash, (u8*)pData, nData, pBorrow, 0, 0, 0, pRc);
+}
+
+ProllyCacheEntry *prollyCachePutParsedBorrowedWithCVs(
+  ProllyCache *cache, const ProllyHash *hash,
+  const u8 *pData, int nData, void *pBorrow,
+  const ProllyNode *pParsedNode,
+  const u8 *aCVs, int nCVs, int *pRc
+){
+  assert( pBorrow!=0 );
+  return cacheInsert(cache, hash, (u8*)pData, nData, pBorrow,
+                     pParsedNode, aCVs, nCVs, pRc);
 }
 
 ProllyCacheEntry *prollyCachePutTransientOwned(
@@ -1603,6 +1591,27 @@ void prollyCacheFree(ProllyCache *cache){
   memset(cache, 0, sizeof(*cache));
 }
 
+ProllyCacheEntry *prollyCacheInsertDirectWithCVs(
+  ProllyCache *pCache, const ProllyHash *pHash,
+  const u8 *pData, int nData, void *pBorrowSeg,
+  const ProllyNode *pParsed, const u8 *aCVs, int nCVs, int *pRc
+){
+  ProllyNode tmpNode;
+  if( !pParsed ){
+    prollyNodeInitFromTrusted(&tmpNode, pData, nData);
+    pParsed = &tmpNode;
+  }
+  if( pBorrowSeg ){
+    chunkStoreBorrowRef(pBorrowSeg);
+    return prollyCachePutParsedBorrowedWithCVs(pCache, pHash, pData, nData,
+                                               pBorrowSeg, pParsed,
+                                               nCVs>=2 ? aCVs : 0, nCVs, pRc);
+  }
+  return prollyCachePutParsedOwnedWithCVs(pCache, pHash, (u8*)pData, nData,
+                                          pParsed, nCVs>=2 ? aCVs : 0, nCVs,
+                                          pRc);
+}
+
 int prollyChunkerStageAndCacheNodeWithCVs(
   ChunkStore *pStore, ProllyCache *pCache,
   const ProllyHash *pHash, const ProllyNode *pParsed,
@@ -1610,11 +1619,8 @@ int prollyChunkerStageAndCacheNodeWithCVs(
 ){
   int rc = chunkStorePutHashed(pStore, pData, nData, pHash);
   if( rc==SQLITE_OK && pCache ){
-    ProllyCacheEntry *pEntry = pParsed
-      ? prollyCachePutParsedOwnedWithCVs(pCache, pHash, pData, nData, pParsed,
-                                         nCVs>=2 ? aCVs : 0, nCVs, &rc)
-      : prollyCachePutOwnedWithCVs(pCache, pHash, pData, nData,
-                                   nCVs>=2 ? aCVs : 0, nCVs, &rc);
+    ProllyCacheEntry *pEntry = prollyCacheInsertDirectWithCVs(
+        pCache, pHash, pData, nData, 0, pParsed, aCVs, nCVs, &rc);
     pData = 0;
     if( pEntry ) prollyCacheRelease(pCache, pEntry);
   }
@@ -1649,14 +1655,71 @@ int prollyChunkerWriteNodeEx(
   }
   rc = chunkStorePut(pStore, pData, nData, pHash);
   if( rc==SQLITE_OK && pCache ){
-    ProllyCacheEntry *pEntry = pParsed
-      ? prollyCachePutParsedOwned(pCache, pHash, pData, nData, pParsed, &rc)
-      : prollyCachePutOwned(pCache, pHash, pData, nData, &rc);
+    ProllyCacheEntry *pEntry = prollyCacheInsertDirectWithCVs(
+        pCache, pHash, pData, nData, 0, pParsed, 0, 0, &rc);
     pData = 0;
     if( pEntry ) prollyCacheRelease(pCache, pEntry);
     if( rc==SQLITE_OK ) prollyCacheDemoteIfChanged(pCache, pOld, pHash);
   }
   sqlite3_free(pData);
+  return rc;
+}
+
+#define PROLLY_WRITE_BATCH_MAX 12
+#define PROLLY_WRITE_BATCH_CV_POOL 256
+
+SQLITE_NOINLINE int prollyChunkerWriteNodeBatch(
+  ChunkStore *pStore, ProllyCache *pCache,
+  ProllyWriteNodeItem *aNodes, int nNodes
+){
+  u8 aCVPool[PROLLY_WRITE_BATCH_CV_POOL * 32];
+  ProllyDirtyHashItem aDirty[PROLLY_WRITE_BATCH_MAX];
+  int i = 0, rc = SQLITE_OK;
+  if( nNodes==1 ){
+    u8 *pData = aNodes[0].pData;
+    aNodes[0].pData = 0;
+    return prollyChunkerWriteNodeEx(pStore, pCache, aNodes[0].pOld,
+               aNodes[0].dirtyMask, aNodes[0].pParsed, pData,
+               aNodes[0].nData, aNodes[0].pOutHash);
+  }
+  while( i<nNodes && rc==SQLITE_OK ){
+    int n = nNodes - i, poolUsed = 0, k;
+    if( n > PROLLY_WRITE_BATCH_MAX ) n = PROLLY_WRITE_BATCH_MAX;
+    for(k=0; k<n; k++){
+      ProllyWriteNodeItem *p = &aNodes[i + k];
+      int nChunks = (p->nData + 1023) >> 10;
+      aDirty[k].pData = p->pData;
+      aDirty[k].nData = p->nData;
+      aDirty[k].aOldCVs = p->pOld ? p->pOld->aChunkCV : 0;
+      aDirty[k].nOldCVs = p->pOld ? (int)p->pOld->nChunkCV : 0;
+      aDirty[k].dirtyMask = p->dirtyMask;
+      aDirty[k].pOutHash = p->pOutHash;
+      if( pCache && nChunks>=2 && nChunks<=PROLLY_HASH_MAX_CVS
+       && poolUsed + nChunks <= PROLLY_WRITE_BATCH_CV_POOL ){
+        aDirty[k].aOutCVs = &aCVPool[poolUsed * 32];
+        aDirty[k].maxOutCVs = nChunks;
+        poolUsed += nChunks;
+      }else{
+        aDirty[k].aOutCVs = 0;
+        aDirty[k].maxOutCVs = 0;
+      }
+      aDirty[k].nOutCVs = 0;
+    }
+    prollyHashRehashDirtyMany(aDirty, n);
+    for(k=0; k<n && rc==SQLITE_OK; k++){
+      ProllyWriteNodeItem *p = &aNodes[i + k];
+      rc = prollyChunkerStageAndCacheNodeWithCVs(pStore, pCache, p->pOutHash,
+               p->pParsed, aDirty[k].aOutCVs, aDirty[k].nOutCVs,
+               p->pData, p->nData);
+      p->pData = 0;
+      if( rc==SQLITE_OK ) prollyCacheDemoteIfChanged(pCache, p->pOld, p->pOutHash);
+    }
+    i += n;
+  }
+  if( rc!=SQLITE_OK ){
+    int k;
+    for(k=0; k<nNodes; k++){ sqlite3_free(aNodes[k].pData); aNodes[k].pData = 0; }
+  }
   return rc;
 }
 
@@ -1667,39 +1730,12 @@ SQLITE_NOINLINE int prollyChunkerWriteNodePair(
   ProllyCacheEntry *pOld1, u64 dirty1, const ProllyNode *pParsed1,
   u8 *pData1, int nData1, ProllyHash *pHash1
 ){
-  u8 aCVs[2][PROLLY_HASH_MAX_CVS * 32];
-  ProllyDirtyHashItem aItems[2];
-  int rc;
-  aItems[0].pData = pData0;
-  aItems[0].nData = nData0;
-  aItems[0].aOldCVs = pOld0 ? pOld0->aChunkCV : 0;
-  aItems[0].nOldCVs = pOld0 ? (int)pOld0->nChunkCV : 0;
-  aItems[0].dirtyMask = dirty0;
-  aItems[0].pOutHash = pHash0;
-  aItems[0].aOutCVs = pCache ? aCVs[0] : 0;
-  aItems[0].maxOutCVs = pCache ? PROLLY_HASH_MAX_CVS : 0;
-  aItems[0].nOutCVs = 0;
-  aItems[1].pData = pData1;
-  aItems[1].nData = nData1;
-  aItems[1].aOldCVs = pOld1 ? pOld1->aChunkCV : 0;
-  aItems[1].nOldCVs = pOld1 ? (int)pOld1->nChunkCV : 0;
-  aItems[1].dirtyMask = dirty1;
-  aItems[1].pOutHash = pHash1;
-  aItems[1].aOutCVs = pCache ? aCVs[1] : 0;
-  aItems[1].maxOutCVs = pCache ? PROLLY_HASH_MAX_CVS : 0;
-  aItems[1].nOutCVs = 0;
-  prollyHashRehashDirtyMany(aItems, 2);
-  rc = prollyChunkerStageAndCacheNodeWithCVs(pStore, pCache, pHash0, pParsed0,
-                                aCVs[0], aItems[0].nOutCVs, pData0, nData0);
-  if( rc==SQLITE_OK ){
-    prollyCacheDemoteIfChanged(pCache, pOld0, pHash0);
-    rc = prollyChunkerStageAndCacheNodeWithCVs(pStore, pCache, pHash1, pParsed1,
-                                  aCVs[1], aItems[1].nOutCVs, pData1, nData1);
-    if( rc==SQLITE_OK ) prollyCacheDemoteIfChanged(pCache, pOld1, pHash1);
-  }else{
-    sqlite3_free(pData1);
-  }
-  return rc;
+  ProllyWriteNodeItem aNodes[2];
+  aNodes[0].pOld = pOld0; aNodes[0].dirtyMask = dirty0; aNodes[0].pParsed = pParsed0;
+  aNodes[0].pData = pData0; aNodes[0].nData = nData0; aNodes[0].pOutHash = pHash0;
+  aNodes[1].pOld = pOld1; aNodes[1].dirtyMask = dirty1; aNodes[1].pParsed = pParsed1;
+  aNodes[1].pData = pData1; aNodes[1].nData = nData1; aNodes[1].pOutHash = pHash1;
+  return prollyChunkerWriteNodeBatch(pStore, pCache, aNodes, 2);
 }
 
 #endif

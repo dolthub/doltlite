@@ -920,4 +920,72 @@ int btreeCommandRollback(Btree *p, BtShared *pBt, int tripCode){
   return rc;
 }
 
+#define SYNC_MAX_TBL 6
+
+int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
+  struct TableEntry *aCand[SYNC_MAX_TBL];
+  ProllyMutator aMut[SYNC_MAX_TBL];
+  u8 aDone[SYNC_MAX_TBL];
+  BtCursor *pCur;
+  int nCand = 0, i, rc = SQLITE_OK;
+
+  if( !pBtree || pBtree->nSavepoint>0 || !pBt->pStore ) return SQLITE_OK;
+  for(i=0; i<pBtree->cat.n && nCand<SYNC_MAX_TBL; i++){
+    struct TableEntry *pTE = &pBtree->cat.a[i];
+    ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
+    if( pMap && !prollyMutMapIsEmpty(pMap) && !prollyHashIsEmpty(&pTE->root) ){
+      int nEd = prollyMutMapCount(pMap);
+      if( nEd==1 || nEd==2 ) aCand[nCand++] = pTE;
+    }
+  }
+  if( nCand<2 ) return SQLITE_OK;
+  for(pCur=pBt->pCursor; pCur; pCur=pCur->pNext){
+    if( pCur->pBtree==pBtree && pCur->isPinned ) return SQLITE_OK;
+  }
+  for(i=0; i<nCand; i++){
+    struct TableEntry *pTE = aCand[i];
+    ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
+    if( pMap->nNeedVerify>0 ){
+      rc = prollyVerifyMutMapDeletes(pBt, &pTE->root, pTE->flags, pMap);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    rc = prollyMutMapEnsureOrder(pMap);
+    if( rc!=SQLITE_OK ) return rc;
+    memset(&aMut[i], 0, sizeof(aMut[i]));
+    aMut[i].pStore = pBt->pStore;
+    aMut[i].pCache = &pBt->cache;
+    aMut[i].oldRoot = pTE->root;
+    aMut[i].pEdits = pMap;
+    aMut[i].flags = pTE->flags;
+    aDone[i] = 0;
+  }
+  rc = prollyMutateFlushMany(aMut, nCand, aDone);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i<nCand; i++){
+    struct TableEntry *pTE;
+    ProllyMutMap *pMap;
+    if( !aDone[i] ) continue;
+    pTE = aCand[i];
+    pMap = (ProllyMutMap*)pTE->pPending;
+    doltliteBtreeCarryNocaseNulMemo(pTE, pMap, &aMut[i].newRoot);
+    doltliteBtreeCarryNumericDescMemo(pTE, pMap, &aMut[i].newRoot);
+    pTE->root = aMut[i].newRoot;
+    if( pMap->aEntries==pMap->aInlineEntries
+     && !pMap->aHash && !pMap->aOrder && !pMap->aPos && !pMap->pArena
+     && !pMap->pBigArena && !pMap->aUndo && !pMap->aSortScratch ){
+      int nRet = 0, k;
+      for(k=0; k<pBtree->cat.n && nRet<8; k++){
+        ProllyMutMap *pO = (ProllyMutMap*)pBtree->cat.a[k].pPending;
+        if( pO && pO!=pMap && prollyMutMapIsEmpty(pO) ) nRet++;
+      }
+      if( nRet<8 ) prollyMutMapClear(pMap); else tableEntryFreePending(pTE);
+    }else{
+      tableEntryFreePending(pTE);
+    }
+    refreshCursorMutMapAliases(pBtree, pBt, pTE->iTable, (ProllyMutMap*)pTE->pPending);
+    pTE->pendingFlushSeekEdits = 0;
+  }
+  return SQLITE_OK;
+}
+
 #endif /* DOLTLITE_PROLLY */
