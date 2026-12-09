@@ -1398,6 +1398,10 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
   u32 userVersion, applicationId;
 
   if( !pBtree ) return SQLITE_MISUSE;
+  pBtree->pCatalogPatchPrev = 0;
+  pBtree->pCatalogPatchNext = 0;
+  pBtree->nCatalogPatchBuf = 0;
+  pBtree->nCatalogPatch = 0;
   db = pBtree->db;
   userVersion = pBtree->aMeta[BTREE_USER_VERSION];
   applicationId = pBtree->aMeta[BTREE_APPLICATION_ID];
@@ -1561,6 +1565,53 @@ int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
     if( !buf ) return SQLITE_NOMEM;
     memcpy(buf, pBtree->pCatalogCache, pBtree->nCatalogCache);
     nData = pBtree->nCatalogCache;
+    if( (pBtree->pCatalogCache==pBtree->pCatalogPatchNext
+         || pBtree->pCatalogCache==pBtree->pCatalogPatchPrev)
+     && nData==pBtree->nCatalogPatchBuf
+     && pBtree->nCatalogPatch>0
+     && pBtree->nCatalogPatch==pBtree->cat.n
+     && nData>=CAT_HEADER_SIZE_V5
+     && buf[0]==CATALOG_FORMAT_V5
+     && (int)prollyBtreeGetU32LE(buf + 1)==pBtree->nCatalogPatch ){
+      int bFastOk = 1;
+      nTables = pBtree->nCatalogPatch;
+      putU32LE(buf + CAT_HEADER_SIZE_V3, pBtree->aMeta[BTREE_USER_VERSION]);
+      putU32LE(buf + CAT_HEADER_SIZE_V3 + 4,
+               pBtree->aMeta[BTREE_APPLICATION_ID]);
+      for(i=0; i<nTables; i++){
+        const struct BtreeCatalogPatchEntry *pe = &pBtree->aCatalogPatch[i];
+        const struct TableEntry *pTE = &pBtree->cat.a[i];
+        if( pTE->iTable!=pe->iTable || pTE->flags!=pe->flags ){
+          bFastOk = 0;
+          break;
+        }
+        if( pe->iTable==1 ){
+          if( memcmp(buf + pe->rootOff, pTE->root.data, PROLLY_HASH_SIZE)!=0 ){
+            bFastOk = 0;
+            break;
+          }
+        }else{
+          if( memcmp(buf + pe->schemaHashOff, pTE->schemaHash.data,
+                     PROLLY_HASH_SIZE)!=0 ){
+            bFastOk = 0;
+            break;
+          }
+          memcpy(buf + pe->rootOff, pTE->root.data, PROLLY_HASH_SIZE);
+        }
+      }
+      if( bFastOk ){
+        pBtree->pCatalogPatchPrev = pBtree->pCatalogCache;
+        pBtree->pCatalogPatchNext = buf;
+        *ppOut = buf;
+        *pnOut = nData;
+        return SQLITE_OK;
+      }
+      pBtree->pCatalogPatchPrev = 0;
+      pBtree->pCatalogPatchNext = 0;
+      pBtree->nCatalogPatchBuf = 0;
+      pBtree->nCatalogPatch = 0;
+      memcpy(buf, pBtree->pCatalogCache, nData);
+    }
   }else{
     rc = chunkStoreGet(pBtree->pBt->pStore, &pBtree->committedCatalogHash,
                        &buf, &nData);
@@ -1580,37 +1631,59 @@ int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
 
   q = pEntries;
   pEnd = buf + nData;
-  for(i=0; i<nTables; i++){
-    CatalogRawEntry e;
-    struct TableEntry *pTE;
-    if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
-      sqlite3_free(buf);
-      return SQLITE_NOTFOUND;
-    }
-    pTE = findTable(pBtree, (Pgno)e.iTable);
-    if( !pTE || e.flags!=pTE->flags ){
-      sqlite3_free(buf);
-      return SQLITE_NOTFOUND;
-    }
-    if( e.iTable==1 ){
-      if( memcmp(e.pRoot, pTE->root.data, PROLLY_HASH_SIZE)!=0 ){
+  {
+    int bCanCache = (nTables>0 && nTables<=BTREE_CATALOG_PATCH_MAX);
+    for(i=0; i<nTables; i++){
+      CatalogRawEntry e;
+      struct TableEntry *pTE;
+      if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
         sqlite3_free(buf);
         return SQLITE_NOTFOUND;
       }
-    }else{
-      memcpy(buf + (e.pRoot - (const u8*)buf), pTE->root.data, PROLLY_HASH_SIZE);
+      pTE = findTable(pBtree, (Pgno)e.iTable);
+      if( !pTE || e.flags!=pTE->flags ){
+        sqlite3_free(buf);
+        return SQLITE_NOTFOUND;
+      }
+      if( e.iTable==1 ){
+        if( memcmp(e.pRoot, pTE->root.data, PROLLY_HASH_SIZE)!=0 ){
+          sqlite3_free(buf);
+          return SQLITE_NOTFOUND;
+        }
+      }else{
+        memcpy(buf + (e.pRoot - (const u8*)buf), pTE->root.data,
+               PROLLY_HASH_SIZE);
+      }
+      /* Schema hash, not table numbers, distinguishes a post-checkout baseline. */
+      if( e.iTable!=1
+       && memcmp(e.pSchemaHash, pTE->schemaHash.data, PROLLY_HASH_SIZE)!=0 ){
+        sqlite3_free(buf);
+        return SQLITE_NOTFOUND;
+      }
+      if( bCanCache ){
+        if( pTE==&pBtree->cat.a[i] ){
+          pBtree->aCatalogPatch[i].iTable = (Pgno)e.iTable;
+          pBtree->aCatalogPatch[i].flags = e.flags;
+          pBtree->aCatalogPatch[i].rootOff = (u32)(e.pRoot - (const u8*)buf);
+          pBtree->aCatalogPatch[i].schemaHashOff =
+              (u32)(e.pSchemaHash - (const u8*)buf);
+        }else{
+          bCanCache = 0;
+        }
+      }
+      nPatched++;
     }
-    /* Schema hash, not table numbers, distinguishes a post-checkout baseline. */
-    if( e.iTable!=1 && memcmp(e.pSchemaHash, pTE->schemaHash.data, PROLLY_HASH_SIZE)!=0 ){
+
+    if( q!=pEnd || nPatched!=pBtree->cat.n ){
       sqlite3_free(buf);
       return SQLITE_NOTFOUND;
     }
-    nPatched++;
-  }
-
-  if( q!=pEnd || nPatched!=pBtree->cat.n ){
-    sqlite3_free(buf);
-    return SQLITE_NOTFOUND;
+    if( bCanCache ){
+      pBtree->pCatalogPatchPrev = pBtree->pCatalogCache;
+      pBtree->pCatalogPatchNext = buf;
+      pBtree->nCatalogPatchBuf = nData;
+      pBtree->nCatalogPatch = nTables;
+    }
   }
 
   *ppOut = buf;

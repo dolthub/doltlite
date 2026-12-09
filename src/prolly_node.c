@@ -95,8 +95,8 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
       return SQLITE_CORRUPT;
     }
 
-    pNode->aKeyOff = 0;
-    pNode->aValOff = 0;
+    pNode->pKeyOff = 0;
+    pNode->pValOff = 0;
     pNode->pKeyData = pData + PROLLY_HDR_SIZE;
     pNode->pValData = pData + PROLLY_HDR_SIZE;
     return SQLITE_OK;
@@ -109,15 +109,15 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
   }
 
   pCur = pData + PROLLY_HDR_SIZE;
-  pNode->aKeyOff = (const u32*)pCur;
+  pNode->pKeyOff = pCur;
   pCur += (count + 1) * 4;
-  pNode->aValOff = (const u32*)pCur;
+  pNode->pValOff = pCur;
   pCur += (count + 1) * 4;
 
   pNode->pKeyData = pCur;
 
-  totalKeyBytes = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[count]);
-  totalValBytes = PROLLY_GET_U32((const u8*)&pNode->aValOff[count]);
+  totalKeyBytes = prollyNodeOffset(pNode->pKeyOff, count);
+  totalValBytes = prollyNodeOffset(pNode->pValOff, count);
   if( totalKeyBytes > (u32)nData || totalValBytes > (u32)nData ){
     return SQLITE_CORRUPT;
   }
@@ -147,8 +147,8 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
   }
 
   for(i=0; i<=count; i++){
-    u32 keyOff = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
-    u32 valOff = PROLLY_GET_U32((const u8*)&pNode->aValOff[i]);
+    u32 keyOff = prollyNodeOffset(pNode->pKeyOff, i);
+    u32 valOff = prollyNodeOffset(pNode->pValOff, i);
     if( keyOff > totalKeyBytes || valOff > totalValBytes ){
       return SQLITE_CORRUPT;
     }
@@ -190,7 +190,7 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
   pNode->auxFlags = (totalValBytes == 0)
       ? PROLLY_NODE_AUX_ZERO_VALUES : PROLLY_NODE_AUX_NONZERO_VALS;
   if( (pNode->flags & PROLLY_NODE_BLOBKEY) && count >= 2 && minKeyLen > 0 ){
-    u32 lastOff = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[count - 1]);
+    u32 lastOff = prollyNodeOffset(pNode->pKeyOff, count - 1);
     pNode->commonPrefixLen = computeCommonPrefix(
         pNode->pKeyData, pNode->pKeyData + lastOff, minKeyLen);
     if( pNode->commonPrefixLen > 0 ){
@@ -224,17 +224,17 @@ void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData){
   pNode->auxFlags = 0;
   pNode->pSubtreeCounts = 0;
   if( count==0 ){
-    pNode->aKeyOff = 0; pNode->aValOff = 0;
+    pNode->pKeyOff = 0; pNode->pValOff = 0;
     pNode->pKeyData = pData + PROLLY_HDR_SIZE;
     pNode->pValData = pData + PROLLY_HDR_SIZE;
     return;
   }
   pCur = pData + PROLLY_HDR_SIZE;
-  pNode->aKeyOff = (const u32 *)pCur; pCur += (count + 1) * 4;
-  pNode->aValOff = (const u32 *)pCur; pCur += (count + 1) * 4;
+  pNode->pKeyOff = pCur; pCur += (count + 1) * 4;
+  pNode->pValOff = pCur; pCur += (count + 1) * 4;
   pNode->pKeyData = pCur;
-  totalKeyBytes = PROLLY_GET_U32((const u8 *)&pNode->aKeyOff[count]);
-  totalValBytes = PROLLY_GET_U32((const u8 *)&pNode->aValOff[count]);
+  totalKeyBytes = prollyNodeOffset(pNode->pKeyOff, count);
+  totalValBytes = prollyNodeOffset(pNode->pValOff, count);
   pNode->pValData = pCur + totalKeyBytes;
   pNode->auxFlags = (totalValBytes == 0)
       ? PROLLY_NODE_AUX_ZERO_VALUES : PROLLY_NODE_AUX_NONZERO_VALS;
@@ -245,11 +245,11 @@ void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData){
     pNode->fixedKeyLen = 8;
     pNode->minKeyLen = 8;
   }else{
-    u32 prev = PROLLY_GET_U32((const u8 *)&pNode->aKeyOff[1]);
+    u32 prev = prollyNodeOffset(pNode->pKeyOff, 1);
     u32 fixedLen = prev, minLen = prev;
     int bFixed = 1, i;
     for(i=2; i<=count; i++){
-      u32 cur = PROLLY_GET_U32((const u8 *)&pNode->aKeyOff[i]);
+      u32 cur = prollyNodeOffset(pNode->pKeyOff, i);
       u32 klen = cur - prev;
       prev = cur;
       if( klen!=fixedLen ) bFixed = 0;
@@ -260,7 +260,7 @@ void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData){
       pNode->fixedKeyLen = (u16)fixedLen;
     }
     if( count>=2 && minLen>0 ){
-      u32 lastOff = PROLLY_GET_U32((const u8 *)&pNode->aKeyOff[count - 1]);
+      u32 lastOff = prollyNodeOffset(pNode->pKeyOff, count - 1);
       pNode->commonPrefixLen = computeCommonPrefix(
           pNode->pKeyData, pNode->pKeyData + lastOff, minLen);
       if( pNode->commonPrefixLen > 0 ){
@@ -279,8 +279,8 @@ void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey)
     return;
   }
   {
-    u32 off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
-    u32 off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
+    u32 off0 = prollyNodeOffset(pNode->pKeyOff, i);
+    u32 off1 = prollyNodeOffset(pNode->pKeyOff, i+1);
     *ppKey = pNode->pKeyData + off0;
     *pnKey = (int)(off1 - off0);
   }
@@ -329,7 +329,7 @@ i64 prollyNodeIntKey(const ProllyNode *pNode, int i){
 void prollyNodeChildHash(const ProllyNode *pNode, int i, ProllyHash *pHash){
   u32 off;
   assert( i >= 0 && i < (int)pNode->nItems );
-  off = PROLLY_GET_U32((const u8*)&pNode->aValOff[i]);
+  off = prollyNodeOffset(pNode->pValOff, i);
   memcpy(pHash->data, pNode->pValData + off, PROLLY_HASH_SIZE);
 }
 
@@ -406,8 +406,8 @@ static SQLITE_INLINE int prollyKeyComparePrefix(
     __builtin_prefetch((p) + (size_t)lMid * (size_t)stride, 0, 3); \
     __builtin_prefetch((p) + (size_t)rMid * (size_t)stride, 0, 3);
 # define PROLLY_PF_VAR(p) \
-    __builtin_prefetch((p) + PROLLY_GET_U32(&aKeyOff[lMid]), 0, 3); \
-    __builtin_prefetch((p) + PROLLY_GET_U32(&aKeyOff[rMid]), 0, 3);
+    __builtin_prefetch((p) + prollyNodeOffset(pKeyOff, lMid), 0, 3); \
+    __builtin_prefetch((p) + prollyNodeOffset(pKeyOff, rMid), 0, 3);
 # define PROLLY_BSEARCH_2PHASE(PREFETCH_STMT, STEP_STMT) do { \
     while( hi - lo >= 8 ){                                    \
       int mid = lo + ((hi - lo) >> 1);                        \
@@ -525,7 +525,7 @@ static int searchBlobVar(
   int nItems = pNode->nItems;
   int lo = 0, hi = nItems;
   u64 nIter = 0;
-  const u32 *aKeyOff = pNode->aKeyOff;
+  const u8 *pKeyOff = pNode->pKeyOff;
   const u8 *pBase = pNode->pKeyData + prefix;
   const u8 *pKeyTail = prefix ? pKey + prefix : pKey;
   int nKeyTail = nKey - prefix;
@@ -536,7 +536,7 @@ static int searchBlobVar(
     u64 keyWord = PROLLY_GET_BE64(pKey + off);
     const u8 *pOffBase = pNode->pKeyData + off;
     PROLLY_BSEARCH_2PHASE(PROLLY_PF_VAR(pOffBase), {
-      u32 off0 = PROLLY_GET_U32(&aKeyOff[mid]);
+      u32 off0 = prollyNodeOffset(pKeyOff, mid);
       u64 midWord = PROLLY_GET_BE64(pOffBase + off0);
       nIter++;
       lo = midWord < keyWord ? (mid + 1) : lo;
@@ -545,8 +545,8 @@ static int searchBlobVar(
     prollyStatAdd(pStats, nCompare, nIter);
     if( lo >= nItems ){ *pRes = 1; return nItems - 1; }
     {
-      u32 off0 = PROLLY_GET_U32(&aKeyOff[lo]);
-      u32 off1 = PROLLY_GET_U32(&aKeyOff[lo + 1]);
+      u32 off0 = prollyNodeOffset(pKeyOff, lo);
+      u32 off1 = prollyNodeOffset(pKeyOff, lo + 1);
       *pRes = ((int)(off1 - off0) == nKey
                && PROLLY_GET_BE64(pOffBase + off0) == keyWord) ? 0 : -1;
     }
@@ -560,7 +560,7 @@ static int searchBlobVar(
     for(b = 0; b < nKeyTail; b++) keyWord = (keyWord << 8) | pKeyTail[b];
     keyWord <<= (8 - nKeyTail) * 8;
     PROLLY_BSEARCH_2PHASE(PROLLY_PF_VAR(pBase), {
-      u32 off0 = PROLLY_GET_U32(&aKeyOff[mid]);
+      u32 off0 = prollyNodeOffset(pKeyOff, mid);
       u64 midWord = PROLLY_GET_BE64(pBase + off0) & mask;
       nIter++;
       lo = midWord < keyWord ? (mid + 1) : lo;
@@ -569,8 +569,8 @@ static int searchBlobVar(
     prollyStatAdd(pStats, nCompare, nIter);
     if( lo >= nItems ){ *pRes = 1; return nItems - 1; }
     {
-      u32 off0 = PROLLY_GET_U32(&aKeyOff[lo]);
-      u32 off1 = PROLLY_GET_U32(&aKeyOff[lo + 1]);
+      u32 off0 = prollyNodeOffset(pKeyOff, lo);
+      u32 off1 = prollyNodeOffset(pKeyOff, lo + 1);
       int nLoTail = (int)(off1 - off0) - prefix;
       *pRes = (nLoTail == nKeyTail
                && (PROLLY_GET_BE64(pBase + off0) & mask) == keyWord) ? 0 : -1;
@@ -581,14 +581,14 @@ static int searchBlobVar(
   if( nKeyTail > 8 && minTail >= 8 ){
     u64 keyWord0 = PROLLY_GET_BE64(pKeyTail);
     PROLLY_BSEARCH_2PHASE(PROLLY_PF_VAR(pBase), {
-      u32 off0 = PROLLY_GET_U32(&aKeyOff[mid]);
+      u32 off0 = prollyNodeOffset(pKeyOff, mid);
       u64 midWord0 = PROLLY_GET_BE64(pBase + off0);
       int bLess;
       nIter++;
       if( midWord0 != keyWord0 ){
         bLess = midWord0 < keyWord0;
       }else{
-        u32 off1 = PROLLY_GET_U32(&aKeyOff[mid + 1]);
+        u32 off1 = prollyNodeOffset(pKeyOff, mid + 1);
         int nMidTail = (int)(off1 - off0) - prefix;
         int nCmp = (nMidTail < nKeyTail ? nMidTail : nKeyTail) - 8;
         int c = prollyKeyComparePrefix(pBase + off0 + 8, pKeyTail + 8, nCmp);
@@ -601,8 +601,8 @@ static int searchBlobVar(
   }else{
     while( lo < hi ){
       int mid = lo + ((hi - lo) >> 1);
-      u32 off0 = PROLLY_GET_U32(&aKeyOff[mid]);
-      u32 off1 = PROLLY_GET_U32(&aKeyOff[mid + 1]);
+      u32 off0 = prollyNodeOffset(pKeyOff, mid);
+      u32 off1 = prollyNodeOffset(pKeyOff, mid + 1);
       int nMidTail = (int)(off1 - off0) - prefix;
       int nCmp = nMidTail < nKeyTail ? nMidTail : nKeyTail;
       int c = prollyKeyComparePrefix(pBase + off0, pKeyTail, nCmp);
@@ -615,8 +615,8 @@ static int searchBlobVar(
   prollyStatAdd(pStats, nCompare, nIter);
   if( lo >= nItems ){ *pRes = 1; return nItems - 1; }
   {
-    u32 off0 = PROLLY_GET_U32(&aKeyOff[lo]);
-    u32 off1 = PROLLY_GET_U32(&aKeyOff[lo + 1]);
+    u32 off0 = prollyNodeOffset(pKeyOff, lo);
+    u32 off1 = prollyNodeOffset(pKeyOff, lo + 1);
     int nLoTail = (int)(off1 - off0) - prefix;
     *pRes = (nLoTail == nKeyTail
              && prollyKeyComparePrefix(pBase + off0, pKeyTail, nKeyTail)==0)
@@ -774,10 +774,10 @@ static PROLLY_NOINLINE int cmpRunFixedLongTie(
 }
 
 static PROLLY_NOINLINE int cmpRunVarLongTie(
-  const u32 *aKeyOff, const u8 *pBase, int prefix, int idx, u32 o0,
+  const u8 *pKeyOff, const u8 *pBase, int prefix, int idx, u32 o0,
   const u8 *pKeyTail, int nKeyTail
 ){
-  u32 o1 = PROLLY_GET_U32((const u8*)&aKeyOff[idx + 1]);
+  u32 o1 = prollyNodeOffset(pKeyOff, idx + 1);
   int nMidTail = (int)(o1 - o0) - prefix;
   int nCmp = (nMidTail < nKeyTail ? nMidTail : nKeyTail) - 8;
   int c = prollyKeyComparePrefix(pBase + o0 + 8, pKeyTail + 8, nCmp);
@@ -832,30 +832,30 @@ static SQLITE_INLINE int cmpRunFixedShort(
 }
 
 static SQLITE_INLINE int cmpRunVarWord(
-  const u32 *aKeyOff, const u8 *pOffBase, int idx, u64 keyWord, int nKey
+  const u8 *pKeyOff, const u8 *pOffBase, int idx, u64 keyWord, int nKey
 ){
-  u32 o0 = PROLLY_GET_U32((const u8*)&aKeyOff[idx]);
+  u32 o0 = prollyNodeOffset(pKeyOff, idx);
   u64 w = PROLLY_GET_BE64(pOffBase + o0);
   if( w != keyWord ) return w < keyWord ? -1 : 1;
-  return (int)(PROLLY_GET_U32((const u8*)&aKeyOff[idx + 1]) - o0) - nKey;
+  return (int)(prollyNodeOffset(pKeyOff, idx + 1) - o0) - nKey;
 }
 
 static SQLITE_INLINE int cmpRunVarLong(
-  const u32 *aKeyOff, const u8 *pBase, int prefix, int idx,
+  const u8 *pKeyOff, const u8 *pBase, int prefix, int idx,
   u64 keyWord0, const u8 *pKeyTail, int nKeyTail
 ){
-  u32 o0 = PROLLY_GET_U32((const u8*)&aKeyOff[idx]);
+  u32 o0 = prollyNodeOffset(pKeyOff, idx);
   u64 w0 = PROLLY_GET_BE64(pBase + o0);
   if( w0 != keyWord0 ) return w0 < keyWord0 ? -1 : 1;
-  return cmpRunVarLongTie(aKeyOff, pBase, prefix, idx, o0, pKeyTail, nKeyTail);
+  return cmpRunVarLongTie(pKeyOff, pBase, prefix, idx, o0, pKeyTail, nKeyTail);
 }
 
 static SQLITE_INLINE int cmpRunVarGen(
-  const u32 *aKeyOff, const u8 *pBase, int prefix, int idx,
+  const u8 *pKeyOff, const u8 *pBase, int prefix, int idx,
   const u8 *pKeyTail, int nKeyTail
 ){
-  u32 o0 = PROLLY_GET_U32((const u8*)&aKeyOff[idx]);
-  u32 o1 = PROLLY_GET_U32((const u8*)&aKeyOff[idx + 1]);
+  u32 o0 = prollyNodeOffset(pKeyOff, idx);
+  u32 o1 = prollyNodeOffset(pKeyOff, idx + 1);
   int nMidTail = (int)(o1 - o0) - prefix;
   int nCmp = nMidTail < nKeyTail ? nMidTail : nKeyTail;
   int c = prollyKeyComparePrefix(pBase + o0, pKeyTail, nCmp);
@@ -904,7 +904,7 @@ static PROLLY_NOINLINE int findRunEndBlobVar(
   const u8 *pKey, int nKey, int prefix, int *pExact
 ){
   int nItems = (int)pNode->nItems;
-  const u32 *aKeyOff = pNode->aKeyOff;
+  const u8 *pKeyOff = pNode->pKeyOff;
   const u8 *pBase = pNode->pKeyData + prefix;
   const u8 *pKeyTail = prefix ? pKey + prefix : pKey;
   int nKeyTail = nKey - prefix;
@@ -915,14 +915,14 @@ static PROLLY_NOINLINE int findRunEndBlobVar(
     int off = nKey - 8;
     u64 keyWord = PROLLY_GET_BE64(pKey + off);
     const u8 *pOffBase = pNode->pKeyData + off;
-    PROLLY_GALLOP_BISECT(idx, cmpRunVarWord(aKeyOff, pOffBase, idx, keyWord, nKey));
+    PROLLY_GALLOP_BISECT(idx, cmpRunVarWord(pKeyOff, pOffBase, idx, keyWord, nKey));
   }
   if( nKeyTail >= 8 && minTail >= 8 ){
     u64 keyWord0 = PROLLY_GET_BE64(pKeyTail);
-    PROLLY_GALLOP_BISECT(idx, cmpRunVarLong(aKeyOff, pBase, prefix, idx,
+    PROLLY_GALLOP_BISECT(idx, cmpRunVarLong(pKeyOff, pBase, prefix, idx,
                                             keyWord0, pKeyTail, nKeyTail));
   }
-  PROLLY_GALLOP_BISECT(idx, cmpRunVarGen(aKeyOff, pBase, prefix, idx,
+  PROLLY_GALLOP_BISECT(idx, cmpRunVarGen(pKeyOff, pBase, prefix, idx,
                                          pKeyTail, nKeyTail));
 }
 
@@ -963,19 +963,19 @@ int prollyNodeFindRunEnd(
 }
 
 static void writeSplicedOffsets(
-  u8 *pOut, const u32 *aOff, int nOld, int idx, int isInsert, u32 delta
+  u8 *pOut, const u8 *pOff, int nOld, int idx, int isInsert, u32 delta
 ){
   int i;
-  memcpy(pOut, aOff, (size_t)(idx + 1) * 4);
+  memcpy(pOut, pOff, (size_t)(idx + 1) * 4);
   if( isInsert ){
     for(i=idx; i<=nOld; i++){
       PROLLY_PUT_U32(pOut + (i + 1) * 4,
-                     PROLLY_GET_U32((const u8*)&aOff[i]) + delta);
+                     prollyNodeOffset(pOff, i) + delta);
     }
   }else{
     for(i=idx + 1; i<nOld; i++){
       PROLLY_PUT_U32(pOut + i * 4,
-                     PROLLY_GET_U32((const u8*)&aOff[i + 1]) - delta);
+                     prollyNodeOffset(pOff, i + 1) - delta);
     }
   }
 }
@@ -1000,12 +1000,12 @@ int prollyNodeSpliceLeaf(
 ){
   int nOld = (int)pLeaf->nItems;
   int nNew = isIns ? nOld + 1 : nOld - 1;
-  u32 nOldK = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[nOld]);
-  u32 nOldV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[nOld]);
-  u32 k0 = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[idx]);
-  u32 v0 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]);
-  u32 k1 = isIns ? k0 : PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[idx + 1]);
-  u32 v1 = isIns ? v0 : PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1]);
+  u32 nOldK = prollyNodeOffset(pLeaf->pKeyOff, nOld);
+  u32 nOldV = prollyNodeOffset(pLeaf->pValOff, nOld);
+  u32 k0 = prollyNodeOffset(pLeaf->pKeyOff, idx);
+  u32 v0 = prollyNodeOffset(pLeaf->pValOff, idx);
+  u32 k1 = isIns ? k0 : prollyNodeOffset(pLeaf->pKeyOff, idx + 1);
+  u32 v1 = isIns ? v0 : prollyNodeOffset(pLeaf->pValOff, idx + 1);
   u32 dk = isIns ? (u32)nKey : (k1 - k0);
   u32 dv = isIns ? (u32)nVal : (v1 - v0);
   i64 nNewK = isIns ? ((i64)nOldK + dk) : ((i64)nOldK - dk);
@@ -1023,10 +1023,10 @@ int prollyNodeSpliceLeaf(
   PROLLY_PUT_U16(pBuf + 5, (u16)nNew);
   pBuf[7] = (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS);
   pCur = pBuf + 8;
-  writeSplicedOffsets(pCur, pLeaf->aKeyOff, nOld, idx, isIns, dk);
+  writeSplicedOffsets(pCur, pLeaf->pKeyOff, nOld, idx, isIns, dk);
   pCur += nOff;
   if( nNewV==0 ) memset(pCur, 0, (size_t)nOff);
-  else writeSplicedOffsets(pCur, pLeaf->aValOff, nOld, idx, isIns, dv);
+  else writeSplicedOffsets(pCur, pLeaf->pValOff, nOld, idx, isIns, dv);
   pCur += nOff;
   pCur = copySplicedBytes(pCur, pLeaf->pKeyData, k0, k1, nOldK,
                           isIns ? pKey : 0, isIns ? dk : 0);
@@ -1046,10 +1046,10 @@ int prollyNodeSpliceLeafReplace(
   u8 **ppData, int *pnData, u64 *pDirty
 ){
   int nItems = (int)pLeaf->nItems;
-  u32 nKeyBytes = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[nItems]);
-  u32 nOldV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[nItems]);
-  u32 v0 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]);
-  u32 v1 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1]);
+  u32 nKeyBytes = prollyNodeOffset(pLeaf->pKeyOff, nItems);
+  u32 nOldV = prollyNodeOffset(pLeaf->pValOff, nItems);
+  u32 v0 = prollyNodeOffset(pLeaf->pValOff, idx);
+  u32 v1 = prollyNodeOffset(pLeaf->pValOff, idx + 1);
   i64 delta = (i64)nVal - (i64)(v1 - v0);
   i64 nNewV = (i64)nOldV + delta;
   i64 nOff = (i64)(nItems + 1) * 4;
@@ -1071,7 +1071,7 @@ int prollyNodeSpliceLeafReplace(
   pCur = pBuf + valOffStart;
   for(i=idx + 1; i<=nItems; i++){
     PROLLY_PUT_U32(pCur,
-                   PROLLY_GET_U32((const u8*)&pLeaf->aValOff[i]) + (u32)delta);
+                   prollyNodeOffset(pLeaf->pValOff, i) + (u32)delta);
     pCur += 4;
   }
   if( nKeyBytes>0 ){
@@ -1140,7 +1140,7 @@ void prollyNodeApplySameLenEditsInto(
 ){
   int k, nCopied = 0;
   for(k=0; k<n; k++){
-    int iVal = valBase + (int)PROLLY_GET_U32((const u8*)&pLeaf->aValOff[aIdx[k]]);
+    int iVal = valBase + (int)prollyNodeOffset(pLeaf->pValOff, aIdx[k]);
     if( iVal>nCopied ) memcpy(pData+nCopied, pLeaf->pData+nCopied, iVal-nCopied);
     if( anVal[k]>0 ){
       memcpy(pData+iVal, apVal[k], anVal[k]);
@@ -1172,13 +1172,13 @@ int prollyLeafSpliceMultiReplaceSize(
   int nEdits, int *pnOut
 ){
   int nItems = (int)pLeaf->nItems, k;
-  u32 nKeyBytes = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[nItems]);
-  u32 nOldV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[nItems]);
+  u32 nKeyBytes = prollyNodeOffset(pLeaf->pKeyOff, nItems);
+  u32 nOldV = prollyNodeOffset(pLeaf->pValOff, nItems);
   i64 totalDelta = 0, nNewV, nTotal;
   for(k=0; k<nEdits; k++){
     int idx = aIdx[k];
-    u32 v0 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]);
-    u32 v1 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1]);
+    u32 v0 = prollyNodeOffset(pLeaf->pValOff, idx);
+    u32 v1 = prollyNodeOffset(pLeaf->pValOff, idx + 1);
     if( anVal[k]<0 ) return SQLITE_TOOBIG;
     totalDelta += (i64)anVal[k] - (i64)(v1 - v0);
   }
@@ -1198,8 +1198,8 @@ void prollyLeafSpliceMultiReplaceInto(
   u8 *pBuf, int nTotal, u64 *pDirty
 ){
   int nItems = (int)pLeaf->nItems;
-  u32 nKeyBytes = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[nItems]);
-  u32 nOldV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[nItems]);
+  u32 nKeyBytes = prollyNodeOffset(pLeaf->pKeyOff, nItems);
+  u32 nOldV = prollyNodeOffset(pLeaf->pValOff, nItems);
   int nOff = (nItems + 1) * 4, valOffBase = 8 + nOff, firstOff = aIdx[0] + 1;
   i64 cumDelta = 0;
   u8 *pCur;
@@ -1213,9 +1213,9 @@ void prollyLeafSpliceMultiReplaceInto(
   pCur = pBuf + valOffBase + firstOff * 4;
   e = 0;
   for(i=firstOff; i<=nItems; i++){
-    u32 oldOff = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[i]);
+    u32 oldOff = prollyNodeOffset(pLeaf->pValOff, i);
     if( e<nEdits && aIdx[e]==i - 1 ){
-      u32 prevOff = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[i - 1]);
+      u32 prevOff = prollyNodeOffset(pLeaf->pValOff, i - 1);
       cumDelta += (i64)anVal[e] - (i64)(oldOff - prevOff);
       e++;
     }
@@ -1227,8 +1227,8 @@ void prollyLeafSpliceMultiReplaceInto(
   valBase = (int)(pCur - pBuf);
   for(k=0; k<nEdits; k++){
     int idx = aIdx[k];
-    u32 v0 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]);
-    u32 v1 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1]);
+    u32 v0 = prollyNodeOffset(pLeaf->pValOff, idx);
+    u32 v1 = prollyNodeOffset(pLeaf->pValOff, idx + 1);
     u32 gap = v0 - oldPos, nv = (u32)anVal[k];
     if( gap>0 ){
       memcpy(pCur, pLeaf->pValData + oldPos, gap);
@@ -1522,10 +1522,10 @@ int prollyNodeBuilderAddRun(
   rc = builderMaterializeZeroTail(b);
   if( rc ) return rc;
 
-  srcK0 = PROLLY_GET_U32((const u8*)&pSrc->aKeyOff[iStart]);
-  srcK1 = PROLLY_GET_U32((const u8*)&pSrc->aKeyOff[iEnd]);
-  srcV0 = PROLLY_GET_U32((const u8*)&pSrc->aValOff[iStart]);
-  srcV1 = PROLLY_GET_U32((const u8*)&pSrc->aValOff[iEnd]);
+  srcK0 = prollyNodeOffset(pSrc->pKeyOff, iStart);
+  srcK1 = prollyNodeOffset(pSrc->pKeyOff, iEnd);
+  srcV0 = prollyNodeOffset(pSrc->pValOff, iStart);
+  srcV1 = prollyNodeOffset(pSrc->pValOff, iEnd);
   nKeyAdd = (int)(srcK1 - srcK0);
   nValAdd = (int)(srcV1 - srcV0);
 
@@ -1562,14 +1562,15 @@ int prollyNodeBuilderAddRun(
 
 #if PROLLY_LITTLE_ENDIAN
   if( kDelta == 0 ){
-    memcpy(b->aKeyOff + dst + 1, pSrc->aKeyOff + iStart + 1,
+    memcpy(b->aKeyOff + dst + 1,
+           pSrc->pKeyOff + (iStart + 1)*4,
            (size_t)nRun * sizeof(u32));
   }else
 #endif
   {
     for(k = 0; k < nRun; k++){
       b->aKeyOff[dst + 1 + k] =
-          PROLLY_GET_U32((const u8*)&pSrc->aKeyOff[iStart + 1 + k]) + kDelta;
+          prollyNodeOffset(pSrc->pKeyOff, iStart + 1 + k) + kDelta;
     }
   }
 
@@ -1585,14 +1586,15 @@ int prollyNodeBuilderAddRun(
   }
 #if PROLLY_LITTLE_ENDIAN
   else if( vDelta == 0 ){
-    memcpy(b->aValOff + dst + 1, pSrc->aValOff + iStart + 1,
+    memcpy(b->aValOff + dst + 1,
+           pSrc->pValOff + (iStart + 1)*4,
            (size_t)nRun * sizeof(u32));
   }
 #endif
   else{
     for(k = 0; k < nRun; k++){
       b->aValOff[dst + 1 + k] =
-          PROLLY_GET_U32((const u8*)&pSrc->aValOff[iStart + 1 + k]) + vDelta;
+          prollyNodeOffset(pSrc->pValOff, iStart + 1 + k) + vDelta;
     }
   }
 
