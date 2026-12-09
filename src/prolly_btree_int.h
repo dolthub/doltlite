@@ -1048,8 +1048,8 @@ static SQLITE_INLINE void cursorCurrentTreeValue(
   pNode = &pLeaf->node;
   i = pProllyCur->aLevel[pProllyCur->iLevel].idx;
   assert( i>=0 && i<(int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i+1]);
+  off0 = prollyNodeOffset(pNode->pValOff, i);
+  off1 = prollyNodeOffset(pNode->pValOff, i+1);
   *ppData = pNode->pValData + (pNode->nValuePrefix
       ? i*prollyNodePrefixStride(pNode) : off0);
   *pnData = (int)(off1 - off0);
@@ -1111,8 +1111,8 @@ static SQLITE_INLINE int cursorUnpackedRecordCanUseIntSortKey(
 }
 
 static SQLITE_INLINE int prollyNodeHasZeroValues(const ProllyNode *pNode){
-  return pNode->aValOff!=0
-      && PROLLY_GET_U32((const u8*)&pNode->aValOff[pNode->nItems])==0;
+  return pNode->pValOff!=0
+      && prollyNodeOffset(pNode->pValOff, pNode->nItems)==0;
 }
 
 static SQLITE_INLINE void prollyBtreeNodeKeyInline(
@@ -1124,8 +1124,8 @@ static SQLITE_INLINE void prollyBtreeNodeKeyInline(
   u32 off0;
   u32 off1;
   assert( i>=0 && i<(int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
+  off0 = prollyNodeOffset(pNode->pKeyOff, i);
+  off1 = prollyNodeOffset(pNode->pKeyOff, i+1);
   *ppKey = pNode->pKeyData + off0;
   *pnKey = (int)(off1 - off0);
 }
