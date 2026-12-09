@@ -534,7 +534,7 @@ static void doltlite_tail_scalar(const blake3_tail *t) {
   output_chaining_value(&output, t->out);
 }
 
-#if BLAKE3_USE_NEON != 1 && defined(__GNUC__)
+#if defined(__GNUC__) && !defined(__wasm__)
 /* hash_many() starts every lane from one key and runs every lane for the
 ** same number of whole blocks, which a set of partial chunks does not offer.
 ** This compresses one block in each of four independent chunk states. */
@@ -591,7 +591,8 @@ static void doltlite_compress4(doltlite_v4 cv[8], const uint8_t *const blk[4],
 
 /* a[] is ordered longest first, so a lane only ever idles after its own
 ** chunk has ended. An idle lane compresses zeros and keeps its value. */
-static void doltlite_tails4(const blake3_tail *a, size_t n) {
+static void doltlite_tails4(const blake3_tail *a, size_t n,
+                            uint32_t end_flags) {
   static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
   uint8_t pad[4][BLAKE3_BLOCK_LEN];
   doltlite_v4 cv[8];
@@ -634,7 +635,7 @@ static void doltlite_tails4(const blake3_tail *a, size_t n) {
         blk[l] = pad[l];
         block_len[l] = (uint32_t)rem;
       }
-      flags[l] = (b == 0 ? CHUNK_START : 0) | (b + 1 == blocks[l] ? CHUNK_END : 0);
+      flags[l] = (b == 0 ? CHUNK_START : 0) | (b + 1 == blocks[l] ? end_flags : 0);
       mask[l] = 0xffffffffu;
     }
     doltlite_compress4(cv, blk, block_len, ctr_lo, ctr_hi, flags, mask);
@@ -661,10 +662,35 @@ static void doltlite_hash_tails(blake3_tail *a, size_t n) {
   i = blake3_hash_tails_simd(a, n);
 #ifdef DOLTLITE_HAVE_TAILS4
   for (; i + 1 < n; i += 4) {
-    doltlite_tails4(&a[i], n - i < 4 ? n - i : 4);
+    doltlite_tails4(&a[i], n - i < 4 ? n - i : 4, CHUNK_END);
   }
 #endif
   for (; i < n; i++) doltlite_tail_scalar(&a[i]);
+}
+
+static void doltlite_hash_small_roots(blake3_tail *a, size_t n) {
+  size_t i = 0;
+  if (n == 0) return;
+  if (n == 1) {
+    blake3_hash_oneshot(a[0].p, a[0].len, a[0].out, BLAKE3_OUT_LEN);
+    return;
+  }
+#ifdef DOLTLITE_HAVE_TAILS4
+  {
+    size_t j;
+    for (i = 1; i < n; i++) {
+      blake3_tail t = a[i];
+      for (j = i; j > 0 && a[j - 1].len < t.len; j--) a[j] = a[j - 1];
+      a[j] = t;
+    }
+    for (i = 0; i + 1 < n; i += 4) {
+      doltlite_tails4(&a[i], n - i < 4 ? n - i : 4, CHUNK_END | ROOT);
+    }
+  }
+#endif
+  for (; i < n; i++) {
+    blake3_hash_oneshot(a[i].p, a[i].len, a[i].out, BLAKE3_OUT_LEN);
+  }
 }
 
 /* hash_many() vectorizes whole groups of four or more and compresses the
@@ -1417,7 +1443,9 @@ static DOLTLITE_NOINLINE void doltlite_rehash_dirty_group(
 
 void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n) {
   size_t at[DOLTLITE_MANY_GROUP];
+  blake3_tail small[DOLTLITE_MANY_GROUP];
   size_t k = 0;
+  size_t n_small = 0;
   size_t pool_used = 0;
   size_t i;
 
@@ -1426,7 +1454,15 @@ void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n) {
     size_t len = it->input_len;
     size_t n_chunks;
     if (len <= BLAKE3_CHUNK_LEN) {
-      blake3_hash_oneshot(it->input, len, it->out_hash, BLAKE3_OUT_LEN);
+      if (n_small == DOLTLITE_MANY_GROUP) {
+        doltlite_hash_small_roots(small, n_small);
+        n_small = 0;
+      }
+      small[n_small].p = it->input;
+      small[n_small].len = len;
+      small[n_small].counter = 0;
+      small[n_small].out = it->out_hash;
+      n_small++;
       it->out_n_cvs = 0;
       continue;
     }
@@ -1452,6 +1488,9 @@ void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n) {
     }
     at[k++] = i;
     pool_used += n_chunks;
+  }
+  if (n_small > 0) {
+    doltlite_hash_small_roots(small, n_small);
   }
   if (k == 1
    && (items[at[0]].old_cvs == NULL || items[at[0]].n_old_cvs < 2)) {

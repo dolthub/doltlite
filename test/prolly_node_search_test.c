@@ -1351,6 +1351,46 @@ static void testFindRunEndFixedLongTies(void){
   }
 }
 
+static void testFindRunEndGallopEdges(void){
+  static const int aN[] = { 1, 2, 3, 17, 65 };
+  int ni;
+  for(ni = 0; ni < (int)(sizeof(aN)/sizeof(aN[0])); ni++){
+    int n = aN[ni], i, jStart;
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    for(i = 0; i < n; i++){
+      u8 k[8];
+      prollyEncodeIntKey((i64)(i * 2 + 2), k);
+      check("gallop_edge_add", prollyNodeBuilderAdd(&b, k, 8, (const u8*)"x", 1)==SQLITE_OK);
+    }
+    check("gallop_edge_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("gallop_edge_parse", prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+    for(jStart = 0; jStart < n; jStart++){
+      int q;
+      for(q = 0; q <= n * 2 + 2; q++){
+        u8 kq[8];
+        int gotExact = 0, gotIdx, expExact = 0, expIdx = n, j;
+        prollyEncodeIntKey((i64)q, kq);
+        for(j = jStart; j < n; j++){
+          i64 v = (i64)(j * 2 + 2);
+          if( v >= q ){
+            expIdx = j;
+            expExact = (v == q);
+            break;
+          }
+        }
+        gotIdx = prollyNodeFindRunEnd(&node, jStart, kq, 8, &gotExact);
+        check("gallop_edge_int_match", gotIdx == expIdx && gotExact == expExact);
+      }
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1366,6 +1406,7 @@ int main(void){
   testFindRunEndAndBuilderAddRun();
   testFindRunEndPrefixAndWordPaths();
   testFindRunEndFixedLongTies();
+  testFindRunEndGallopEdges();
   testSpliceLeafReplaceExact();
   testFinishSparseOverflow();
   testCompareKeysNullZeroLen();

@@ -672,17 +672,10 @@ int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
     return iStart;                                  \
   }                                                 \
   if( iStart + 1 >= nItems ) return nItems;         \
-  idxVar = nItems - 1;                              \
-  c_ = (CMP_EXPR);                                  \
-  if( c_ < 0 ) return nItems;                       \
-  if( c_ == 0 ){                                    \
-    *pExact = 1;                                    \
-    return nItems - 1;                              \
-  }                                                 \
   {                                                 \
     int lo_ = iStart, step_ = 1;                    \
-    int hi_ = iStart + step_;                       \
-    while( hi_ < nItems - 1 ){                      \
+    int hi_ = iStart + 1;                           \
+    while( hi_ < nItems ){                          \
       idxVar = hi_;                                 \
       c_ = (CMP_EXPR);                              \
       if( c_ >= 0 ){                                \
@@ -696,7 +689,17 @@ int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
       step_ <<= 1;                                  \
       hi_ = lo_ + step_;                            \
     }                                               \
-    if( hi_ >= nItems - 1 ) hi_ = nItems - 1;       \
+    if( hi_ >= nItems ){                            \
+      if( lo_ == nItems - 1 ) return nItems;        \
+      idxVar = nItems - 1;                          \
+      c_ = (CMP_EXPR);                              \
+      if( c_ < 0 ) return nItems;                   \
+      if( c_ == 0 ){                                \
+        *pExact = 1;                                \
+        return nItems - 1;                          \
+      }                                             \
+      hi_ = nItems - 1;                             \
+    }                                               \
     lo_++;                                          \
     while( lo_ < hi_ ){                             \
       idxVar = lo_ + ((hi_ - lo_) >> 1);            \
@@ -1033,6 +1036,168 @@ int prollyNodeSpliceLeafReplace(
         | prollyHashDirtyRange(valDataStart, (int)nTotal - valDataStart);
   if( pBuf[7] != pLeaf->pData[7] ) dirty |= 1;
   if( valDataStart == (int)nTotal && nTotal > 0 ){
+    dirty |= prollyHashDirtyRange((int)nTotal - 1, 1);
+  }
+  if( pDirty ) *pDirty = dirty;
+  *ppData = pBuf;
+  *pnData = (int)nTotal;
+  return SQLITE_OK;
+}
+
+u8 *prollyNodeCopyData(const ProllyNode *pNode){
+  u8 *pData;
+  if( pNode->nDataPhys!=pNode->nData
+   || pNode->nData>0x7fffffff - PROLLY_NODE_BUFFER_SLOP ) return 0;
+  sqlite3BeginBenignMalloc();
+  pData = sqlite3_malloc(pNode->nData + PROLLY_NODE_BUFFER_SLOP);
+  sqlite3EndBenignMalloc();
+  if( pData ){
+    memcpy(pData, pNode->pData, pNode->nData);
+    memset(pData + pNode->nData, 0, PROLLY_NODE_BUFFER_SLOP);
+  }
+  return pData;
+}
+
+int prollyNodePatchInternalSlot(
+  const ProllyNode *pNode, u8 *pData,
+  int idx, const ProllyHash *pHash, int countDelta, u64 *pDirty
+){
+  const u8 *pVal;
+  int nVal, valOff;
+  prollyNodeValue(pNode, idx, &pVal, &nVal);
+  if( nVal!=PROLLY_HASH_SIZE ) return SQLITE_CORRUPT;
+  valOff = (int)(pVal - pNode->pData);
+  memcpy(pData + valOff, pHash->data, PROLLY_HASH_SIZE);
+  *pDirty |= prollyHashDirtyRange(valOff, PROLLY_HASH_SIZE);
+  if( countDelta!=0 ){
+    int cntOff = (int)(pNode->pSubtreeCounts - pNode->pData) + idx*8;
+    u64 cnt = prollyNodeChildSubtreeCount(pNode, idx);
+    u8 *pCnt = pData + cntOff;
+    if( countDelta<0 && cnt<(u64)(-countDelta) ) return SQLITE_CORRUPT;
+    cnt = countDelta<0 ? cnt - (u64)(-countDelta) : cnt + (u64)countDelta;
+    PROLLY_PUT_U32(pCnt, (u32)cnt);
+    PROLLY_PUT_U32(pCnt + 4, (u32)(cnt >> 32));
+    *pDirty |= prollyHashDirtyRange(cntOff, 8);
+  }
+  return SQLITE_OK;
+}
+
+u8 *prollyNodeApplySameLenEdits(
+  const ProllyNode *pLeaf, int valBase,
+  const int *aIdx, const u8 *const *apVal, const int *anVal, int n,
+  int *pCopied, u64 *pDirty
+){
+  u8 *pData;
+  int k, nCopied = 0;
+  sqlite3BeginBenignMalloc();
+  pData = sqlite3_malloc(pLeaf->nData + PROLLY_NODE_BUFFER_SLOP);
+  sqlite3EndBenignMalloc();
+  if( !pData ) return 0;
+  for(k=0; k<n; k++){
+    int iVal = valBase + (int)PROLLY_GET_U32((const u8*)&pLeaf->aValOff[aIdx[k]]);
+    if( iVal>nCopied ) memcpy(pData+nCopied, pLeaf->pData+nCopied, iVal-nCopied);
+    if( anVal[k]>0 ){
+      memcpy(pData+iVal, apVal[k], anVal[k]);
+      *pDirty |= prollyHashDirtyRange(iVal, anVal[k]);
+    }
+    nCopied = iVal + anVal[k];
+  }
+  *pCopied = nCopied;
+  return pData;
+}
+
+int prollyLeafSpliceMultiReplace(
+  const ProllyNode *pLeaf, u8 flags,
+  const int *aIdx, const u8 *const *apVal, const int *anVal, int nEdits,
+  u8 **ppData, int *pnData, u64 *pDirty
+){
+  int nItems = (int)pLeaf->nItems;
+  u32 nKeyBytes = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[nItems]);
+  u32 nOldV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[nItems]);
+  i64 totalDelta = 0, nNewV, nOff, nTotal, cumDelta = 0;
+  u8 *pBuf, *pCur;
+  int k, i, e, valOffBase, valBase, firstOff;
+  u32 oldPos = 0, newPos = 0;
+  u64 dirty = 0;
+
+  for(k=0; k<nEdits; k++){
+    int idx = aIdx[k];
+    u32 v0 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]);
+    u32 v1 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1]);
+    if( anVal[k]<0 ) return SQLITE_TOOBIG;
+    totalDelta += (i64)anVal[k] - (i64)(v1 - v0);
+  }
+  nNewV = (i64)nOldV + totalDelta;
+  nOff = (i64)(nItems + 1) * 4;
+  nTotal = 8 + nOff * 2 + (i64)nKeyBytes + nNewV;
+  if( nNewV<0 || nNewV>(i64)0xffffffffU
+   || nTotal>(i64)0x7fffffff - PROLLY_NODE_BUFFER_SLOP ){
+    return SQLITE_TOOBIG;
+  }
+  pBuf = (u8*)sqlite3_malloc((int)nTotal + PROLLY_NODE_BUFFER_SLOP);
+  if( !pBuf ) return SQLITE_NOMEM;
+
+  valOffBase = 8 + (int)nOff;
+  firstOff = aIdx[0] + 1;
+  memcpy(pBuf, pLeaf->pData, (size_t)(valOffBase + firstOff * 4));
+  pBuf[7] = (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS);
+  if( pBuf[7] != pLeaf->pData[7] ) dirty |= 1;
+
+  pCur = pBuf + valOffBase + firstOff * 4;
+  e = 0;
+  for(i=firstOff; i<=nItems; i++){
+    u32 oldOff = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[i]);
+    if( e<nEdits && aIdx[e]==i - 1 ){
+      u32 prevOff = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[i - 1]);
+      cumDelta += (i64)anVal[e] - (i64)(oldOff - prevOff);
+      e++;
+    }
+    PROLLY_PUT_U32(pCur, oldOff + (u32)cumDelta);
+    if( cumDelta!=0 ){
+      dirty |= prollyHashDirtyRange(valOffBase + i * 4, 4);
+    }
+    pCur += 4;
+  }
+  if( nKeyBytes>0 ){
+    memcpy(pCur, pLeaf->pKeyData, nKeyBytes);
+    pCur += nKeyBytes;
+  }
+  valBase = (int)(pCur - pBuf);
+  for(k=0; k<nEdits; k++){
+    int idx = aIdx[k];
+    u32 v0 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]);
+    u32 v1 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1]);
+    u32 gap = v0 - oldPos;
+    u32 nv = (u32)anVal[k];
+    if( gap>0 ){
+      memcpy(pCur, pLeaf->pValData + oldPos, gap);
+      if( newPos!=oldPos ){
+        dirty |= prollyHashDirtyRange(valBase + (int)newPos, (int)gap);
+      }
+      pCur += gap;
+      newPos += gap;
+      oldPos = v0;
+    }
+    if( nv>0 ){
+      memcpy(pCur, apVal[k], nv);
+      dirty |= prollyHashDirtyRange(valBase + (int)newPos, (int)nv);
+      pCur += nv;
+      newPos += nv;
+    }
+    oldPos = v1;
+  }
+  if( oldPos<nOldV ){
+    u32 tail = nOldV - oldPos;
+    memcpy(pCur, pLeaf->pValData + oldPos, tail);
+    if( newPos!=oldPos ){
+      dirty |= prollyHashDirtyRange(valBase + (int)newPos, (int)tail);
+    }
+    pCur += tail;
+    newPos += tail;
+  }
+  assert( (int)(pCur - pBuf) == (int)nTotal );
+  memset(pCur, 0, PROLLY_NODE_BUFFER_SLOP);
+  if( (int)nTotal != pLeaf->nData && nTotal>0 ){
     dirty |= prollyHashDirtyRange((int)nTotal - 1, 1);
   }
   if( pDirty ) *pDirty = dirty;
