@@ -1273,7 +1273,9 @@ int sqlite3VdbeExec(
         assert( pOp->p2<=(p->nMem+1 - p->nCursor) );
 #ifdef DOLTLITE_PROLLY
         if( pOp->opcode!=OP_IdxInsert
-         || (aMem[pOp->p2].flags & MEM_Undefined)==0 ){
+         || pOp->p3<=0 || pOp->p4type!=P4_INT32
+         || (pOp->p5 & OPFLAG_PREFORMAT)!=0
+         || aMem[pOp->p2].flags!=MEM_Undefined ){
           assert( memIsValid(&aMem[pOp->p2]) );
           assert( sqlite3VdbeCheckMemInvariants(&aMem[pOp->p2]) );
         }
