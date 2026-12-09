@@ -242,8 +242,9 @@ int chunkStoreGet(
         }
         memcpy(pCopy, pChunk, (size_t)sz);
       }else{
-        memcpy(pCopy, cs->staging.pWriteBuf + (off - cs->staging.iMemBase) + 4,
-               (size_t)(sz - nZ));
+        const u8 *pChunk = csFileStagingPtr(&cs->staging, off);
+        if( !pChunk ){ sqlite3_free(pCopy); return SQLITE_CORRUPT; }
+        memcpy(pCopy, pChunk + 4, (size_t)(sz - nZ));
       }
     }
     if( nZ>0 ) memset(pCopy + (sz - nZ), 0, (size_t)nZ);
@@ -669,8 +670,9 @@ int chunkStoreGetSparse(
     pBuf = (u8*)sqlite3_malloc(nPhys>0 ? nPhys : 1);
     if( !pBuf ) return SQLITE_NOMEM;
     if( nPhys>0 ){
-      memcpy(pBuf, cs->staging.pWriteBuf + (e->offset - cs->staging.iMemBase) + 4,
-             nPhys);
+      const u8 *pChunk = csFileStagingPtr(&cs->staging, e->offset);
+      if( !pChunk ){ sqlite3_free(pBuf); return SQLITE_CORRUPT; }
+      memcpy(pBuf, pChunk + 4, nPhys);
     }
     return csVerifySparseZeroTail(hash, pBuf, e->size, nPhys, zeroTail,
                                   ppData, pnData, pnDataPhys);
@@ -719,83 +721,100 @@ void csFillChunkHdr(u8 *p, const ProllyHash *pHash, u32 size){
   CS_WRITE_U32(p + CS_WAL_CHUNK_LEN_OFF, size);
 }
 
+static int csWriteBufSlice(
+  sqlite3_file *pFile, const u8 *pSrc, i64 remaining, i64 *pWriteOff,
+  i64 maxWrite, void (*xBeforeWrite)(void*), void *pBeforeCtx, int *pbWrote
+){
+  int rc = SQLITE_OK;
+  i64 writeOff = *pWriteOff;
+  while( remaining > 0 ){
+    int toWrite = remaining > maxWrite ? (int)maxWrite : (int)remaining;
+    if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
+    if( pbWrote ) *pbWrote = 1;
+    rc = sqlite3OsWrite(pFile, pSrc, toWrite, writeOff);
+    pSrc += toWrite; writeOff += toWrite; remaining -= toWrite;
+    if( rc!=SQLITE_OK ) break;
+  }
+  *pWriteOff = writeOff;
+  return rc;
+}
+
 int csWritePendingChunkData(
-  ChunkStore *cs,
-  sqlite3_file *pFile,
-  i64 *pWriteOff,
-  int bForcePerChunk,
-  void (*xBeforeWrite)(void*),
-  void *pBeforeCtx,
-  int *pbWrote
+  ChunkStore *cs, sqlite3_file *pFile, i64 *pWriteOff, int bForcePerChunk,
+  void (*xBeforeWrite)(void*), void *pBeforeCtx, int *pbWrote
 ){
   static const u8 aZeroWin[65536];
+  ChunkStaging *st = &cs->staging;
   i64 writeOff = *pWriteOff;
-  i64 totalBytes = 0;
-  int dense = !bForcePerChunk;
-  int i;
-  int rc = SQLITE_OK;
+  i64 totalBytes = 0, segOff = 0;
+  int dense = !bForcePerChunk, segIdx = 0, i, rc = SQLITE_OK;
 
-  if( cs->staging.nPending<=0 ) return SQLITE_OK;
-  for(i=0; i<cs->staging.nPending; i++){
-    ChunkIndexEntry *pe = &cs->staging.aPending[i];
+  if( st->nPending<=0 ) return SQLITE_OK;
+  for(i=0; i<st->nPending; i++){
+    ChunkIndexEntry *pe = &st->aPending[i];
     i64 recBytes = (i64)CS_WAL_CHUNK_HDR_SIZE + (i64)pe->size;
     if( totalBytes > LARGEST_INT64 - recBytes ) return SQLITE_TOOBIG;
-    if( cs->staging.aPendingZeroTail[i]!=0
-     || pe->offset != totalBytes + CS_WAL_CHUNK_LEN_OFF ){
-      dense = 0;
+    if( dense ){
+      if( st->aPendingZeroTail[i]!=0 ){
+        dense = 0;
+      }else{
+        i64 base;
+        while( segIdx < st->nMemSeg && segOff == st->aMemSeg[segIdx]->n ){
+          segIdx++; segOff = 0;
+        }
+        base = segIdx < st->nMemSeg ? st->aMemSeg[segIdx]->iBase : st->iMemBase;
+        if( pe->offset != base + segOff + CS_WAL_CHUNK_LEN_OFF ) dense = 0;
+        segOff += recBytes;
+      }
     }
     totalBytes += recBytes;
   }
   if( writeOff > LARGEST_INT64 - totalBytes ) return SQLITE_TOOBIG;
-  if( dense && totalBytes!=cs->staging.nWriteBuf ) dense = 0;
+  if( dense ){
+    while( segIdx < st->nMemSeg && segOff == st->aMemSeg[segIdx]->n ){
+      segIdx++; segOff = 0;
+    }
+    if( segIdx!=st->nMemSeg || segOff!=st->nWriteBuf - st->iMemBase ) dense = 0;
+  }
 
   if( dense ){
-    i64 remaining = totalBytes;
-    const u8 *pSrc = cs->staging.pWriteBuf;
     i64 maxWrite = xBeforeWrite ? 65536 : csMaxWriteSlice(pFile);
-    while( remaining > 0 ){
-      int toWrite = remaining > maxWrite ? (int)maxWrite : (int)remaining;
-      if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
-      if( pbWrote ) *pbWrote = 1;
-      rc = sqlite3OsWrite(pFile, pSrc, toWrite, writeOff);
-      pSrc += toWrite;
-      writeOff += toWrite;
-      remaining -= toWrite;
-      if( rc!=SQLITE_OK ) break;
+    int s;
+    for(s=0; s<st->nMemSeg && rc==SQLITE_OK; s++){
+      rc = csWriteBufSlice(pFile, st->aMemSeg[s]->a, st->aMemSeg[s]->n,
+                           &writeOff, maxWrite, xBeforeWrite, pBeforeCtx, pbWrote);
+    }
+    if( rc==SQLITE_OK && st->nWriteBuf > st->iMemBase ){
+      rc = csWriteBufSlice(pFile, st->pWriteBuf, st->nWriteBuf - st->iMemBase,
+                           &writeOff, maxWrite, xBeforeWrite, pBeforeCtx, pbWrote);
     }
     *pWriteOff = writeOff;
     return rc;
   }
 
-  for(i=0; i<cs->staging.nPending; i++){
-    ChunkIndexEntry *pe = &cs->staging.aPending[i];
+  for(i=0; i<st->nPending; i++){
+    ChunkIndexEntry *pe = &st->aPending[i];
     u8 recHdr[CS_WAL_CHUNK_HDR_SIZE];
-    const u8 *pSrc = cs->staging.pWriteBuf + pe->offset + 4;
-    i64 zeroTail = cs->staging.aPendingZeroTail[i];
+    const u8 *pSrc = csFileStagingPtr(st, pe->offset);
+    i64 zeroTail = st->aPendingZeroTail[i];
     int remaining = (int)(pe->size - zeroTail);
 
+    if( !pSrc ){ rc = SQLITE_CORRUPT; break; }
     csFillChunkHdr(recHdr, &pe->hash, (u32)pe->size);
     if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
     if( pbWrote ) *pbWrote = 1;
     rc = sqlite3OsWrite(pFile, recHdr, CS_WAL_CHUNK_HDR_SIZE, writeOff);
     writeOff += CS_WAL_CHUNK_HDR_SIZE;
-    if( rc!=SQLITE_OK ) break;
-
-    while( remaining > 0 && rc==SQLITE_OK ){
-      int toWrite = remaining > 65536 ? 65536 : remaining;
-      if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
-      rc = sqlite3OsWrite(pFile, pSrc, toWrite, writeOff);
-      pSrc += toWrite;
-      writeOff += toWrite;
-      remaining -= toWrite;
+    if( rc==SQLITE_OK && remaining > 0 ){
+      rc = csWriteBufSlice(pFile, pSrc + 4, remaining, &writeOff, 65536,
+                           xBeforeWrite, pBeforeCtx, 0);
     }
     while( zeroTail > 0 && rc==SQLITE_OK ){
       int toWrite = zeroTail > (i64)sizeof(aZeroWin)
                   ? (int)sizeof(aZeroWin) : (int)zeroTail;
       if( xBeforeWrite ) xBeforeWrite(pBeforeCtx);
       rc = sqlite3OsWrite(pFile, aZeroWin, toWrite, writeOff);
-      writeOff += toWrite;
-      zeroTail -= toWrite;
+      writeOff += toWrite; zeroTail -= toWrite;
     }
     if( rc!=SQLITE_OK ) break;
   }
@@ -804,11 +823,10 @@ int csWritePendingChunkData(
 }
 
 void csResetPendingWriteBuf(ChunkStore *cs){
-  cs->staging.nWriteBuf = 0;
-  if( cs->staging.nWriteBufAlloc > (i64)CS_WRITEBUF_RETAIN_MAX * 32 ){
-    sqlite3_free(cs->staging.pWriteBuf);
-    cs->staging.pWriteBuf = 0;
-    cs->staging.nWriteBufAlloc = 0;
+  if( !cs->isMemory ){
+    csFileSegReset(&cs->staging, (i64)CS_WRITEBUF_RETAIN_MAX * 32);
+  }else{
+    cs->staging.nWriteBuf = 0;
   }
   cs->staging.nPending = 0;
   csPendHTReset(cs);
@@ -984,14 +1002,18 @@ static void csNoteStoredHit(ChunkStore *cs, const ProllyHash *h){
 /* Every chunk format stores child hashes raw, so a pending chunk that
 ** references h carries its bytes. */
 static int csPendingMentions(ChunkStore *cs, const ProllyHash *h){
-  const u8 *p = cs->staging.pWriteBuf;
-  i64 n = cs->staging.nWriteBuf;
-  i64 i;
-  for(i=0; i+PROLLY_HASH_SIZE<=n; i++){
-    const u8 *q = memchr(p+i, h->data[0], (size_t)(n-PROLLY_HASH_SIZE+1-i));
-    if( !q ) return 0;
-    i = q - p;
-    if( memcmp(q, h->data, PROLLY_HASH_SIZE)==0 ) return 1;
+  const ChunkStaging *st = &cs->staging;
+  int s;
+  for(s=0; s<=st->nMemSeg; s++){
+    const u8 *p = s<st->nMemSeg ? st->aMemSeg[s]->a : st->pWriteBuf;
+    i64 n = s<st->nMemSeg ? st->aMemSeg[s]->n : (st->nWriteBuf - st->iMemBase);
+    i64 i;
+    for(i=0; i+PROLLY_HASH_SIZE<=n; i++){
+      const u8 *q = memchr(p+i, h->data[0], (size_t)(n-PROLLY_HASH_SIZE+1-i));
+      if( !q ) break;
+      i = q - p;
+      if( memcmp(q, h->data, PROLLY_HASH_SIZE)==0 ) return 1;
+    }
   }
   return 0;
 }
@@ -1117,6 +1139,9 @@ static int csStageChunk(
     return SQLITE_OK;
   }
 
+  if( !cs->isMemory && cs->staging.nPending==0 && cs->staging.nMemSeg>0 ){
+    csFileSegReset(&cs->staging, (i64)CS_WRITEBUF_RETAIN_MAX * 32);
+  }
   if( cs->staging.nPending >= cs->staging.nPendingAlloc ){
     rc = csGrowPending(cs);
     if( rc!=SQLITE_OK ) return rc;
@@ -1127,7 +1152,7 @@ static int csStageChunk(
               ? ((i64)4 + nPrefix + CHUNK_STORE_BORROW_PAD)
               : ((i64)CS_WAL_CHUNK_HDR_SIZE + nPrefix);
     if( nNeed > cs->staging.nWriteBufAlloc - cs->staging.nWriteBuf ){
-      rc = csGrowWriteBuf(cs, nNeed);
+      rc = csGrowWriteBufSeg(cs, nNeed);
       if( rc!=SQLITE_OK ) return rc;
     }
   }
@@ -1137,8 +1162,9 @@ static int csStageChunk(
     ChunkIndexEntry *e = &cs->staging.aPending[idx];
     ChunkStagingHT *pHT = &cs->staging.pendingHT;
     e->hash = *pHash;
-    e->offset = cs->staging.iMemBase + cs->staging.nWriteBuf;
-    if( !cs->isMemory ) e->offset += CS_WAL_CHUNK_LEN_OFF;
+    e->offset = cs->isMemory
+              ? (cs->staging.iMemBase + cs->staging.nWriteBuf)
+              : (cs->staging.nWriteBuf + CS_WAL_CHUNK_LEN_OFF);
     e->size = nData;
     cs->staging.aPendingZeroTail[idx] = nZeroTail;
     cs->staging.nPending = idx + 1;
@@ -1154,25 +1180,25 @@ static int csStageChunk(
     }
   }
 
-  if( cs->isMemory ){
-    CS_WRITE_U32(cs->staging.pWriteBuf + cs->staging.nWriteBuf, (u32)nData);
-    cs->staging.nWriteBuf += 4;
-  }else{
-    csFillChunkHdr(cs->staging.pWriteBuf + cs->staging.nWriteBuf,
-                   pHash, (u32)nData);
-    cs->staging.nWriteBuf += CS_WAL_CHUNK_HDR_SIZE;
-  }
-  if( nPrefix > 0 ){
-    memcpy(cs->staging.pWriteBuf + cs->staging.nWriteBuf, pPrefix, nPrefix);
-    cs->staging.nWriteBuf += nPrefix;
-  }
-  if( cs->isMemory ){
-    memset(cs->staging.pWriteBuf + cs->staging.nWriteBuf, 0,
-           CHUNK_STORE_BORROW_PAD);
-    cs->staging.nWriteBuf += CHUNK_STORE_BORROW_PAD;
-  }else if( cs->staging.nWriteBuf >= csPendingDrainLimit() ){
-    rc = csDrainPendingToWal(cs);
-    if( rc!=SQLITE_OK ) return rc;
+  {
+    u8 *pDst = cs->staging.pWriteBuf
+             + (cs->isMemory ? cs->staging.nWriteBuf
+                             : (cs->staging.nWriteBuf - cs->staging.iMemBase));
+    if( cs->isMemory ){
+      CS_WRITE_U32(pDst, (u32)nData);
+      pDst += 4;
+      if( nPrefix > 0 ){ memcpy(pDst, pPrefix, nPrefix); pDst += nPrefix; }
+      memset(pDst, 0, CHUNK_STORE_BORROW_PAD);
+      cs->staging.nWriteBuf += (i64)4 + nPrefix + CHUNK_STORE_BORROW_PAD;
+    }else{
+      csFillChunkHdr(pDst, pHash, (u32)nData);
+      if( nPrefix > 0 ) memcpy(pDst + CS_WAL_CHUNK_HDR_SIZE, pPrefix, nPrefix);
+      cs->staging.nWriteBuf += (i64)CS_WAL_CHUNK_HDR_SIZE + nPrefix;
+      if( cs->staging.nWriteBuf >= csPendingDrainLimit() ){
+        rc = csDrainPendingToWal(cs);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+    }
   }
 
   prollyStatAdd(cs->pStats, nChunkWrite, 1);

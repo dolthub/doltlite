@@ -2503,6 +2503,333 @@ static void testNodeBuilderSlopAndFastPath(void){
   check("nb_no_leak", sqlite3_memory_used()==memBefore);
 }
 
+static ProllyHash makePseudoHash(u32 seed){
+  u8 buf[8];
+  ProllyHash h;
+  buf[0] = (u8)(seed);
+  buf[1] = (u8)(seed >> 8);
+  buf[2] = (u8)(seed >> 16);
+  buf[3] = (u8)(seed >> 24);
+  buf[4] = (u8)(seed * 17U);
+  buf[5] = (u8)(seed * 31U);
+  buf[6] = (u8)(seed * 131U);
+  buf[7] = (u8)(seed ^ 0xa5U);
+  prollyHashCompute(buf, (int)sizeof(buf), &h);
+  return h;
+}
+
+static int verifyMergeStrictlySorted(
+  const ChunkIndexEntry *a,
+  int n
+){
+  int i;
+  for(i=1; i<n; i++){
+    if( prollyHashCompare(&a[i-1].hash, &a[i].hash)>=0 ) return 0;
+  }
+  return 1;
+}
+
+static void testMergeIndexRadixSortAndEdgeCases(void){
+  ChunkStore cs;
+  ChunkIndexEntry *aIdx = 0;
+  ChunkIndexEntry *aPend = 0;
+  ChunkIndexEntry *aMerged = 0;
+  int nMerged = 0;
+  int i, rc;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+
+  /* 1. Empty merge. */
+  memset(&cs, 0, sizeof(cs));
+  rc = csMergeIndex(&cs, &aMerged, &nMerged);
+  check("radix_empty", rc==SQLITE_OK && aMerged==0 && nMerged==0);
+
+  /* 2. Large radix merge with nIndex == 0 (in-place aMerged path) + dups. */
+  aPend = (ChunkIndexEntry*)sqlite3_malloc(2100 * (int)sizeof(ChunkIndexEntry));
+  check("radix_alloc_pend", aPend!=0);
+  if( !aPend ) return;
+  for(i=0; i<2000; i++){
+    aPend[i].hash = makePseudoHash((u32)(i + 1));
+    aPend[i].offset = 1000 + i;
+    aPend[i].size = 4096;
+  }
+  for(i=0; i<100; i++){
+    aPend[2000 + i].hash = aPend[i * 17].hash;
+    aPend[2000 + i].offset = 900000 + i;
+    aPend[2000 + i].size = 4096;
+  }
+  cs.staging.aPending = aPend;
+  cs.staging.nPending = 2100;
+  rc = csMergeIndex(&cs, &aMerged, &nMerged);
+  check("radix_empty_idx_rc",
+        rc==SQLITE_OK && nMerged==2000 && verifyMergeStrictlySorted(aMerged, nMerged));
+  if( rc==SQLITE_OK && nMerged==2000 ){
+    int dupOk = 1;
+    for(i=0; i<100; i++){
+      int pos = csSearchIndex(aMerged, nMerged, &aPend[i * 17].hash);
+      if( pos<0 || aMerged[pos].offset!=900000 + i ) dupOk = 0;
+    }
+    check("radix_empty_idx_dedup_max_off", dupOk);
+  }
+  sqlite3_free(aMerged);
+  aMerged = 0;
+
+  /* 3. Large radix merge into non-empty sorted aIndex (with overlap + tail). */
+  aIdx = (ChunkIndexEntry*)sqlite3_malloc(600 * (int)sizeof(ChunkIndexEntry));
+  check("radix_alloc_idx", aIdx!=0);
+  if( !aIdx ){ sqlite3_free(aPend); return; }
+  for(i=0; i<600; i++){
+    aIdx[i].hash = makePseudoHash((u32)(1800 + i));
+    aIdx[i].offset = 50 + i;
+    aIdx[i].size = 2048;
+  }
+  qsort(aIdx, 600, sizeof(ChunkIndexEntry), csIndexEntryCmp);
+  cs.index.aIndex = aIdx;
+  cs.index.nIndex = 600;
+  cs.staging.aPending = aPend;
+  cs.staging.nPending = 2100;
+  rc = csMergeIndex(&cs, &aMerged, &nMerged);
+  /* 1..2000 in pend, 1800..2399 in idx -> 201 overlap -> 2399 unique. */
+  check("radix_nonempty_idx_rc",
+        rc==SQLITE_OK && nMerged==2399 && verifyMergeStrictlySorted(aMerged, nMerged));
+  if( rc==SQLITE_OK && nMerged==2399 ){
+    ProllyHash hOv = makePseudoHash(1900);
+    int pos = csSearchIndex(aMerged, nMerged, &hOv);
+    check("radix_pending_shadows_idx", pos>=0 && aMerged[pos].offset>=1000);
+  }
+  sqlite3_free(aMerged);
+  aMerged = 0;
+
+  /* 4. Adversarial: 300 entries all sharing byte 0 (qsort bucket fallback)
+  **    plus entries sharing bytes 0..7 and 0..15 (tests csHashCmpTail). */
+  for(i=0; i<300; i++){
+    memset(&aPend[i].hash, 0, sizeof(ProllyHash));
+    aPend[i].hash.data[0] = 0xab;
+    aPend[i].hash.data[1] = (u8)((i < 50) ? 0x11 : (i & 0xff));
+    aPend[i].hash.data[8] = (u8)((i < 25) ? 0x22 : ((299 - i) & 0xff));
+    aPend[i].hash.data[19] = (u8)((299 - i) & 0xff);
+    aPend[i].offset = 500 + i;
+    aPend[i].size = 128;
+  }
+  cs.index.aIndex = aIdx;
+  cs.index.nIndex = 600;
+  cs.staging.aPending = aPend;
+  cs.staging.nPending = 300;
+  rc = csMergeIndex(&cs, &aMerged, &nMerged);
+  check("radix_adversarial_same_msb",
+        rc==SQLITE_OK && nMerged==900 && verifyMergeStrictlySorted(aMerged, nMerged));
+  sqlite3_free(aMerged);
+  aMerged = 0;
+
+  /* 5. >= 64 pending that dedup down to <= 32 unique (radix -> lowerBound path). */
+  for(i=0; i<120; i++){
+    aPend[i].hash = makePseudoHash((u32)(5000 + (i % 10)));
+    aPend[i].offset = 100 + i;
+    aPend[i].size = 64;
+  }
+  cs.staging.nPending = 120;
+  rc = csMergeIndex(&cs, &aMerged, &nMerged);
+  check("radix_dedup_to_small_path",
+        rc==SQLITE_OK && nMerged==610 && verifyMergeStrictlySorted(aMerged, nMerged));
+  sqlite3_free(aMerged);
+  aMerged = 0;
+
+  /* 6. OOM during csMergeIndex propagates SQLITE_NOMEM with zero leaks. */
+  gFailMallocCountdown = 1;
+  rc = csMergeIndex(&cs, &aMerged, &nMerged);
+  gFailMallocCountdown = 0;
+  check("radix_oom_nomem", rc==SQLITE_NOMEM && aMerged==0 && nMerged==0);
+
+  sqlite3_free(aIdx);
+  sqlite3_free(aPend);
+  check("radix_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+static void testFileSegWriteBufCommitRollbackAndOom(void){
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_file_seg_wb.db";
+  ChunkStore cs;
+  ProllyHash *aHash = 0;
+  ProllyHash hSparse, hRb, hEdge, hSmall;
+  u8 buf[4096];
+  u8 *pGot = 0;
+  int nGot = 0, nPhys = 0;
+  int i, rc, has;
+  sqlite3_int64 memBefore;
+
+  dlTestRemoveDb(zPath);
+  memBefore = sqlite3_memory_used();
+  aHash = (ProllyHash*)sqlite3_malloc(800 * (int)sizeof(ProllyHash));
+  check("fseg_alloc_hashes", aHash!=0);
+  if( !aHash ) return;
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("fseg_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_free(aHash); return; }
+
+  /* 1. Stage 800 x 4 KiB (~3.2 MiB) -> seals >= 3 segments on file-backed store. */
+  for(i=0; i<800; i++){
+    memset(buf, (u8)(i & 0xff), sizeof(buf));
+    buf[0] = (u8)(i & 0xff);
+    buf[1] = (u8)((i >> 8) & 0xff);
+    buf[2] = 0x3c;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aHash[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("fseg_stage_800", rc==SQLITE_OK && cs.staging.nMemSeg>=3);
+
+  /* Read back pending chunks across early, middle, and active segments before commit. */
+  for(i=0; i<800; i+=399){
+    pGot = 0; nGot = 0;
+    rc = chunkStoreGet(&cs, &aHash[i], &pGot, &nGot);
+    check(i==0 ? "fseg_get_seg0" : (i<500 ? "fseg_get_mid" : "fseg_get_active"),
+          rc==SQLITE_OK && nGot==4096
+          && pGot[0]==(u8)(i & 0xff) && pGot[1]==(u8)((i >> 8) & 0xff));
+    sqlite3_free(pGot);
+  }
+
+  /* Commit, verify segments reset, reopen from disk and verify all 800 chunks. */
+  rc = chunkStoreCommit(&cs);
+  check("fseg_commit_800", rc==SQLITE_OK && cs.staging.nMemSeg==0
+        && cs.staging.iMemBase==0 && cs.staging.nWriteBuf==0);
+  chunkStoreClose(&cs);
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE);
+  check("fseg_reopen", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    int allOk = 1;
+    for(i=0; i<800; i++){
+      pGot = 0; nGot = 0;
+      rc = chunkStoreGet(&cs, &aHash[i], &pGot, &nGot);
+      if( rc!=SQLITE_OK || nGot!=4096
+       || pGot[0]!=(u8)(i & 0xff) || pGot[1]!=(u8)((i >> 8) & 0xff) ){
+        allOk = 0;
+        sqlite3_free(pGot);
+        break;
+      }
+      sqlite3_free(pGot);
+    }
+    check("fseg_reopen_verify_800", allOk);
+  }
+
+  /* 2. Multi-segment commit mixing normal + sparse zero-tail chunks. */
+  for(i=0; i<300; i++){
+    memset(buf, (u8)((i + 11) & 0xff), sizeof(buf));
+    buf[0] = (u8)(i & 0xff); buf[1] = (u8)((i >> 8) & 0xff); buf[2] = 0x55;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), 0);
+    if( rc!=SQLITE_OK ) break;
+  }
+  if( rc==SQLITE_OK ){
+    u8 prefix[64];
+    memset(prefix, 0x7e, sizeof(prefix));
+    rc = chunkStorePutSparse(&cs, prefix, (int)sizeof(prefix), 65536, &hSparse);
+  }
+  for(i=300; rc==SQLITE_OK && i<600; i++){
+    memset(buf, (u8)((i + 11) & 0xff), sizeof(buf));
+    buf[0] = (u8)(i & 0xff); buf[1] = (u8)((i >> 8) & 0xff); buf[2] = 0x55;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), 0);
+  }
+  check("fseg_sparse_staged", rc==SQLITE_OK && cs.staging.nMemSeg>=2);
+  pGot = 0; nGot = 0; nPhys = 0;
+  rc = chunkStoreGetSparse(&cs, &hSparse, &pGot, &nGot, &nPhys);
+  check("fseg_sparse_pending_get",
+        rc==SQLITE_OK && nGot==65600 && nPhys==64 && pGot[0]==0x7e);
+  sqlite3_free(pGot);
+  rc = chunkStoreCommit(&cs);
+  check("fseg_sparse_commit", rc==SQLITE_OK);
+  pGot = 0; nGot = 0;
+  rc = chunkStoreGet(&cs, &hSparse, &pGot, &nGot);
+  check("fseg_sparse_post_commit_get",
+        rc==SQLITE_OK && nGot==65600 && pGot[0]==0x7e && pGot[65599]==0);
+  sqlite3_free(pGot);
+
+  /* 3. Multi-segment rollback followed by clean small commit. */
+  for(i=0; i<600; i++){
+    memset(buf, (u8)((i + 33) & 0xff), sizeof(buf));
+    buf[0] = (u8)(i & 0xff); buf[1] = (u8)((i >> 8) & 0xff); buf[2] = 0x99;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), i==0 ? &hRb : 0);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("fseg_rb_staged", rc==SQLITE_OK && cs.staging.nMemSeg>=2);
+  chunkStoreRollback(&cs);
+  has = 1;
+  rc = chunkStoreHas(&cs, &hRb, &has);
+  check("fseg_rb_absent", rc==SQLITE_OK && has==0);
+  memset(buf, 0xc3, 256);
+  rc = chunkStorePut(&cs, buf, 256, &hSmall);
+  check("fseg_post_rb_put", rc==SQLITE_OK && cs.staging.nMemSeg==0);
+  rc = chunkStoreCommit(&cs);
+  check("fseg_post_rb_commit", rc==SQLITE_OK);
+
+  /* 4. Boundary coalesced commit right near 1 MiB (forces csGrowWriteBuf(nRoot)). */
+  {
+    int nEdge = 1024*1024 - CS_WAL_CHUNK_HDR_SIZE - 80;
+    u8 *pEdge = (u8*)sqlite3_malloc(nEdge);
+    check("fseg_edge_alloc", pEdge!=0);
+    if( pEdge ){
+      memset(pEdge, 0x42, (size_t)nEdge);
+      rc = chunkStorePut(&cs, pEdge, nEdge, &hEdge);
+      sqlite3_free(pEdge);
+      check("fseg_edge_put", rc==SQLITE_OK && cs.staging.nMemSeg==0);
+      rc = chunkStoreCommit(&cs);
+      check("fseg_edge_commit", rc==SQLITE_OK);
+    }
+  }
+
+  /* 5. OOM on segment rollover preserves staged state and leaks zero bytes. */
+  for(i=0; i<260; i++){
+    memset(buf, (u8)((i + 77) & 0xff), sizeof(buf));
+    buf[0] = (u8)(i & 0xff); buf[1] = (u8)((i >> 8) & 0xff); buf[2] = 0xee;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), i==0 ? &hRb : 0);
+    if( rc!=SQLITE_OK ) break;
+  }
+  {
+    int nBig = 1024*1024 + 64;
+    u8 *pBig = (u8*)malloc((size_t)nBig);
+    check("fseg_oom_alloc_big", pBig!=0);
+    if( pBig ){
+      memset(pBig, 0x5b, (size_t)nBig);
+      gFailMallocCountdown = 1;
+      rc = chunkStorePut(&cs, pBig, nBig, 0);
+      gFailMallocCountdown = 0;
+      check("fseg_oom_rollover_nomem", rc==SQLITE_NOMEM);
+      gFailMallocCountdown = 2;
+      rc = chunkStorePut(&cs, pBig, nBig, 0);
+      gFailMallocCountdown = 0;
+      check("fseg_oom_rollover_buf_nomem", rc==SQLITE_NOMEM);
+      free(pBig);
+    }
+  }
+  pGot = 0; nGot = 0;
+  rc = chunkStoreGet(&cs, &hRb, &pGot, &nGot);
+  check("fseg_intact_after_oom", rc==SQLITE_OK && nGot==4096 && pGot[2]==0xee);
+  sqlite3_free(pGot);
+  rc = chunkStoreCommit(&cs);
+  check("fseg_commit_after_oom", rc==SQLITE_OK);
+
+  chunkStoreClose(&cs);
+
+  /* Final reopen verify for hSmall and hEdge. */
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READONLY);
+  check("fseg_final_reopen", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    pGot = 0; nGot = 0;
+    rc = chunkStoreGet(&cs, &hEdge, &pGot, &nGot);
+    check("fseg_final_edge_ok", rc==SQLITE_OK && nGot==1024*1024 - CS_WAL_CHUNK_HDR_SIZE - 80);
+    sqlite3_free(pGot);
+    pGot = 0; nGot = 0;
+    rc = chunkStoreGet(&cs, &hSmall, &pGot, &nGot);
+    check("fseg_final_small_ok", rc==SQLITE_OK && nGot==256 && pGot[0]==0xc3);
+    sqlite3_free(pGot);
+    chunkStoreClose(&cs);
+  }
+
+  sqlite3_free(aHash);
+  dlTestRemoveDb(zPath);
+  check("fseg_no_leak", sqlite3_memory_used()==memBefore);
+}
+
 int main(void){
   int rc;
 
@@ -2554,6 +2881,8 @@ int main(void){
   testChunkIndexBloomNoFalseNegativesAndOom();
   testMemSegFixedSegmentSealRollbackAndOom();
   testNodeBuilderSlopAndFastPath();
+  testMergeIndexRadixSortAndEdgeCases();
+  testFileSegWriteBufCommitRollbackAndOom();
 
   sqlite3_shutdown();
   return dlTestSummary();
