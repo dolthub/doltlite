@@ -120,7 +120,7 @@ int prollyScanFixedZeroValBoundary(
 }
 
 int prollyScanVarZeroValBoundary(
-  const u32 *aKeyOff, const u8 *pKeyData, int k, int runEnd,
+  const u8 *pKeyOff, const u8 *pKeyData, int k, int runEnd,
   i64 nCurBytes, u32 *pPrevK, int *pOutK
 ){
   u32 prevK = *pPrevK;
@@ -129,10 +129,10 @@ int prollyScanVarZeroValBoundary(
                ? prollyWeibullTable[nCurBytes] : 1.0;
 #if PROLLY_HAS_SIMD_XXH32
   while( k + 4 <= runEnd ){
-    u32 o1 = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
-    u32 o2 = PROLLY_GET_U32((const u8*)&aKeyOff[k + 2]);
-    u32 o3 = PROLLY_GET_U32((const u8*)&aKeyOff[k + 3]);
-    u32 o4 = PROLLY_GET_U32((const u8*)&aKeyOff[k + 4]);
+    u32 o1 = prollyNodeOffset(pKeyOff, k + 1);
+    u32 o2 = prollyNodeOffset(pKeyOff, k + 2);
+    u32 o3 = prollyNodeOffset(pKeyOff, k + 3);
+    u32 o4 = prollyNodeOffset(pKeyOff, k + 4);
     int n0 = (int)(o1 - prevK), n1 = (int)(o2 - o1);
     int n2 = (int)(o3 - o2), n3 = (int)(o4 - o3);
     i64 step4 = (i64)(o4 - prevK) + 32;
@@ -176,7 +176,7 @@ int prollyScanVarZeroValBoundary(
   }
 #endif
   for(; k < runEnd; k++){
-    u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
+    u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
     int nK = (int)(nextK - prevK);
     double endW;
     u32 h;
@@ -196,7 +196,7 @@ int prollyScanVarZeroValBoundary(
   }
 #else
   for(; k < runEnd; k++){
-    u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
+    u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
     int nK = (int)(nextK - prevK);
     i64 thisSize = (i64)nK + 8;
     nCurBytes += thisSize;
@@ -349,23 +349,23 @@ int prollyLeafInsertKeepsShapeFast(
   const u8 *pInsKey, int nInsKey, int nInsVal,
   int requireFinalBoundary
 ){
-  const u32 *aKeyOff = pLeaf->aKeyOff;
-  const u32 *aValOff = pLeaf->aValOff;
+  const u8 *pKeyOff = pLeaf->pKeyOff;
+  const u8 *pValOff = pLeaf->pValOff;
   const u8 *pKeyData = pLeaf->pKeyData;
   int nItems = (int)pLeaf->nItems;
   int lastEnd = nItems - 1;
-  u32 totalK = PROLLY_GET_U32((const u8*)&aKeyOff[nItems]);
-  u32 totalV = PROLLY_GET_U32((const u8*)&aValOff[nItems]);
-  u32 lastK0 = PROLLY_GET_U32((const u8*)&aKeyOff[lastEnd]);
-  u32 lastV0 = PROLLY_GET_U32((const u8*)&aValOff[lastEnd]);
+  u32 totalK = prollyNodeOffset(pKeyOff, nItems);
+  u32 totalV = prollyNodeOffset(pValOff, nItems);
+  u32 lastK0 = prollyNodeOffset(pKeyOff, lastEnd);
+  u32 lastV0 = prollyNodeOffset(pValOff, lastEnd);
   int lastK = (int)(totalK - lastK0);
   int lastV = (int)(totalV - lastV0);
   i64 lastSize = (i64)lastK + (i64)lastV + 8;
   i64 addSize = (i64)nInsKey + (i64)nInsVal + 8;
   i64 newTotal = (i64)totalK + (i64)totalV + (i64)nItems * 8 + addSize;
   int i = insIdx;
-  u32 prevK = PROLLY_GET_U32((const u8*)&aKeyOff[insIdx]);
-  u32 prevV = PROLLY_GET_U32((const u8*)&aValOff[insIdx]);
+  u32 prevK = prollyNodeOffset(pKeyOff, insIdx);
+  u32 prevV = prollyNodeOffset(pValOff, insIdx);
   i64 nBytes = (i64)prevK + (i64)prevV + (i64)insIdx * 8;
   int bZeroVal = (totalV == 0);
 
@@ -435,14 +435,14 @@ int prollyLeafInsertKeepsShapeFast(
       return 1;
     }
     while( i < lastEnd ){
-      u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[i + 1]);
+      u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
       i64 thisSize = (i64)(nextK - prevK) + 8;
       if( nBytes + thisSize >= PROLLY_CHUNK_MIN ) break;
       nBytes += thisSize; prevK = nextK; i++;
     }
     if( i < lastEnd ){
       int outK = i;
-      if( prollyScanVarZeroValBoundary(aKeyOff, pKeyData, i, lastEnd,
+      if( prollyScanVarZeroValBoundary(pKeyOff, pKeyData, i, lastEnd,
                                        nBytes, &prevK, &outK) ){
         return 0;
       }
@@ -452,8 +452,8 @@ int prollyLeafInsertKeepsShapeFast(
 
   /* General flat leaf with non-zero values. */
   while( i < lastEnd ){
-    u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[i + 1]);
-    u32 nextV = PROLLY_GET_U32((const u8*)&aValOff[i + 1]);
+    u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
+    u32 nextV = prollyNodeOffset(pValOff, i + 1);
     i64 thisSize = (i64)(nextK - prevK) + (i64)(nextV - prevV) + 8;
     if( nBytes + thisSize >= PROLLY_CHUNK_MIN ) break;
     nBytes += thisSize; prevK = nextK; prevV = nextV; i++;
@@ -462,8 +462,8 @@ int prollyLeafInsertKeepsShapeFast(
   if( i < lastEnd ){
     double prevW = prollyWeibullTable[nBytes];
     for(; i < lastEnd; i++){
-      u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[i + 1]);
-      u32 nextV = PROLLY_GET_U32((const u8*)&aValOff[i + 1]);
+      u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
+      u32 nextV = prollyNodeOffset(pValOff, i + 1);
       int nK = (int)(nextK - prevK);
       double endW;
       nBytes += (i64)nK + (i64)(nextV - prevV) + 8;
@@ -477,8 +477,8 @@ int prollyLeafInsertKeepsShapeFast(
   }
 #else
   for(; i < lastEnd; i++){
-    u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[i + 1]);
-    u32 nextV = PROLLY_GET_U32((const u8*)&aValOff[i + 1]);
+    u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
+    u32 nextV = prollyNodeOffset(pValOff, i + 1);
     int nK = (int)(nextK - prevK);
     i64 thisSize = (i64)nK + (i64)(nextV - prevV) + 8;
     nBytes += thisSize;
@@ -810,7 +810,7 @@ int prollyMutateBuildEditedLeaf(
   int rc = SQLITE_OK, i;
   int bFlat = (pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
             && pLeaf->nValuePrefix==0
-            && (const u8*)pLeaf->aKeyOff==pLeaf->pData + 8);
+            && pLeaf->pKeyOff==pLeaf->pData + 8);
   *ppData = 0; *pnData = 0; *pDirty = 0;
   if( ppParsed ) *ppParsed = 0;
   if( pSlotOff ) *pSlotOff = 0;

@@ -268,7 +268,7 @@ int prollyScanFixedZeroValBoundary(
   int *pOutK
 );
 int prollyScanVarZeroValBoundary(
-  const u32 *aKeyOff, const u8 *pKeyData, int k, int runEnd,
+  const u8 *pKeyOff, const u8 *pKeyData, int k, int runEnd,
   i64 nCurBytes, u32 *pPrevK, int *pOutK
 );
 int prollyScanEditsDirectChunk(

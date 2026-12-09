@@ -79,19 +79,19 @@ int prollyMutateBuildEditedLeaf(
 );
 
 static SQLITE_INLINE void prollyMutateWriteSplicedOffs(
-  u8 *pOut, const u32 *aOff, int nOld, int idx, int isIns, u32 delta
+  u8 *pOut, const u8 *pOff, int nOld, int idx, int isIns, u32 delta
 ){
   int i;
-  memcpy(pOut, aOff, (size_t)(idx + 1) * 4);
+  memcpy(pOut, pOff, (size_t)(idx + 1) * 4);
   if( isIns ){
     for(i=idx; i<=nOld; i++){
       PROLLY_PUT_U32(pOut + (i + 1) * 4,
-                     PROLLY_GET_U32((const u8*)&aOff[i]) + delta);
+                     prollyNodeOffset(pOff, i) + delta);
     }
   }else{
     for(i=idx + 1; i<nOld; i++){
       PROLLY_PUT_U32(pOut + i * 4,
-                     PROLLY_GET_U32((const u8*)&aOff[i + 1]) - delta);
+                     prollyNodeOffset(pOff, i + 1) - delta);
     }
   }
 }
@@ -119,12 +119,12 @@ static SQLITE_INLINE int prollyMutateSpliceLeafDirect(
 ){
   int nOld = (int)pLeaf->nItems;
   int nNew = isIns ? nOld + 1 : nOld - 1;
-  u32 nOldK = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[nOld]);
-  u32 nOldV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[nOld]);
-  u32 k0 = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[idx]);
-  u32 v0 = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]);
-  u32 k1 = isIns ? k0 : PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[idx + 1]);
-  u32 v1 = isIns ? v0 : PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1]);
+  u32 nOldK = prollyNodeOffset(pLeaf->pKeyOff, nOld);
+  u32 nOldV = prollyNodeOffset(pLeaf->pValOff, nOld);
+  u32 k0 = prollyNodeOffset(pLeaf->pKeyOff, idx);
+  u32 v0 = prollyNodeOffset(pLeaf->pValOff, idx);
+  u32 k1 = isIns ? k0 : prollyNodeOffset(pLeaf->pKeyOff, idx + 1);
+  u32 v1 = isIns ? v0 : prollyNodeOffset(pLeaf->pValOff, idx + 1);
   u32 dk = isIns ? (u32)nKey : (k1 - k0);
   u32 dv = isIns ? (u32)nVal : (v1 - v0);
   i64 nNewK = isIns ? ((i64)nOldK + dk) : ((i64)nOldK - dk);
@@ -144,10 +144,10 @@ static SQLITE_INLINE int prollyMutateSpliceLeafDirect(
   PROLLY_PUT_U16(pBuf + 5, (u16)nNew);
   pBuf[7] = (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS);
   pCur = pBuf + 8;
-  prollyMutateWriteSplicedOffs(pCur, pLeaf->aKeyOff, nOld, idx, isIns, dk);
+  prollyMutateWriteSplicedOffs(pCur, pLeaf->pKeyOff, nOld, idx, isIns, dk);
   pCur += nOff;
   if( nNewV==0 ) memset(pCur, 0, (size_t)nOff);
-  else prollyMutateWriteSplicedOffs(pCur, pLeaf->aValOff, nOld, idx, isIns, dv);
+  else prollyMutateWriteSplicedOffs(pCur, pLeaf->pValOff, nOld, idx, isIns, dv);
   pCur += nOff;
   pCur = prollyMutateCopySpliced(pCur, pLeaf->pKeyData, k0, k1, nOldK,
                                  isIns ? pKey : 0, isIns ? dk : 0);

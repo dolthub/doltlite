@@ -294,7 +294,7 @@ static int descendToChild(ProllyCursor *cur, int childSlot,
 
   assert( pParent->node.level>0 );
   assert( childSlot>=0 && childSlot<(int)pParent->node.nItems );
-  assert( PROLLY_GET_U32((const u8*)&pParent->node.aValOff[childSlot])
+  assert( prollyNodeOffset(pParent->node.pValOff, childSlot)
           == (u32)childSlot * PROLLY_HASH_SIZE );
 
   if( cur->iLevel+1>=PROLLY_CURSOR_MAX_DEPTH ){
@@ -673,7 +673,7 @@ static int cursorSeekDescend(
 
     if( cur->iLevel < oldLevel ){
       ProllyCacheEntry *pNext = cur->aLevel[cur->iLevel + 1].pEntry;
-      assert( PROLLY_GET_U32((const u8*)&pEntry->node.aValOff[idx])
+      assert( prollyNodeOffset(pEntry->node.pValOff, idx)
               == (u32)idx * PROLLY_HASH_SIZE );
       if( pNext
        && ((pEntry->childGen==cur->pCache->evictGen

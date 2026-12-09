@@ -514,10 +514,10 @@ int prollyCacheInitSplicedLeafNode(
   pOut->nItems = (u16)nNew;
   pOut->fixedKeyLen = fixedKeyLen;
   pOut->minKeyLen = minKeyLen;
-  pOut->aKeyOff = (const u32 *)(pData + 8);
-  pOut->aValOff = (const u32 *)(pData + 8 + nOff);
+  pOut->pKeyOff = pData + 8;
+  pOut->pValOff = pData + 8 + nOff;
   pOut->pKeyData = pData + 8 + nOff * 2;
-  totalKeyBytes = PROLLY_GET_U32((const u8 *)&pOut->aKeyOff[nNew]);
+  totalKeyBytes = prollyNodeOffset(pOut->pKeyOff, nNew);
   pOut->pValData = pOut->pKeyData + totalKeyBytes;
   if( (nodeFlags & PROLLY_NODE_BLOBKEY) && nNew>=2 && minKeyLen>0 ){
     int bEndsUnchanged = (!isIns && idx>0 && idx<nOld - 1)
@@ -525,7 +525,7 @@ int prollyCacheInitSplicedLeafNode(
     if( bEndsUnchanged && minKeyLen>=pOld->commonPrefixLen ){
       pOut->commonPrefixLen = pOld->commonPrefixLen;
     }else{
-      u32 lastOff = PROLLY_GET_U32((const u8 *)&pOut->aKeyOff[nNew - 1]);
+      u32 lastOff = prollyNodeOffset(pOut->pKeyOff, nNew - 1);
       pOut->commonPrefixLen = cacheComputeCommonPrefix(
           pOut->pKeyData, pOut->pKeyData + lastOff, minKeyLen);
     }
@@ -542,7 +542,7 @@ const ProllyNode *prollyCacheInitPatchedInternalNode(
   *pTmp = *pOld;
   if( pOld->nItems>=2 && pOld->minKeyLen>0
    && (idx1==0 || idx1==(int)pOld->nItems - 1) ){
-    u32 lastOff = PROLLY_GET_U32((const u8 *)&pOld->aKeyOff[pOld->nItems - 1]);
+    u32 lastOff = prollyNodeOffset(pOld->pKeyOff, pOld->nItems - 1);
     const u8 *pK0 = (idx1==0) ? pReplaceKey : pOld->pKeyData;
     const u8 *pKL = (idx1==(int)pOld->nItems - 1)
                   ? pReplaceKey : (pOld->pKeyData + lastOff);
@@ -993,8 +993,8 @@ static int cacheKeepPrefixes(ProllyCache *cache, ProllyCacheEntry *pEntry){
   }
   cacheWideForget(cache, pEntry);
   cacheClearChunkCVs(cache, pEntry);
-  pNode->aKeyOff = (const u32*)(pData + ((const u8*)pNode->aKeyOff-pNode->pData));
-  pNode->aValOff = (const u32*)(pData + ((const u8*)pNode->aValOff-pNode->pData));
+  pNode->pKeyOff = pData + (pNode->pKeyOff-pNode->pData);
+  pNode->pValOff = pData + (pNode->pValOff-pNode->pData);
   pNode->pKeyData = pData + (pNode->pKeyData-pNode->pData);
   pNode->pValData = pData + nHead;
   pNode->pData = pData;
@@ -1316,10 +1316,10 @@ static SQLITE_INLINE void cacheApplyParsedNode(
   pDst->nData = nData;
   pDst->nDataPhys = nData;
   pDst->nValuePrefix = 0;
-  pDst->aKeyOff = pSrc->aKeyOff
-    ? (const u32 *)(pData + ((const u8 *)pSrc->aKeyOff - pBase)) : 0;
-  pDst->aValOff = pSrc->aValOff
-    ? (const u32 *)(pData + ((const u8 *)pSrc->aValOff - pBase)) : 0;
+  pDst->pKeyOff = pSrc->pKeyOff
+    ? pData + (pSrc->pKeyOff - pBase) : 0;
+  pDst->pValOff = pSrc->pValOff
+    ? pData + (pSrc->pValOff - pBase) : 0;
   pDst->pKeyData = pSrc->pKeyData
     ? (pData + (pSrc->pKeyData - pBase)) : 0;
   pDst->pValData = pSrc->pValData
@@ -1340,8 +1340,8 @@ static SQLITE_INLINE void cacheApplyParsedNode(
     assert( dbg.fixedKeyLen==pDst->fixedKeyLen );
     assert( dbg.commonPrefixLen==pDst->commonPrefixLen );
     assert( dbg.minKeyLen==pDst->minKeyLen );
-    assert( dbg.aKeyOff==pDst->aKeyOff );
-    assert( dbg.aValOff==pDst->aValOff );
+    assert( dbg.pKeyOff==pDst->pKeyOff );
+    assert( dbg.pValOff==pDst->pValOff );
     assert( dbg.pKeyData==pDst->pKeyData );
     assert( dbg.pValData==pDst->pValData );
     assert( dbg.pSubtreeCounts==pDst->pSubtreeCounts );

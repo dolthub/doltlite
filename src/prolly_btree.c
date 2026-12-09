@@ -6,6 +6,10 @@ static void btreeClearCatalogCache(Btree *p){
   sqlite3_free(p->pCatalogCache);
   p->pCatalogCache = 0;
   p->nCatalogCache = 0;
+  p->pCatalogPatchPrev = 0;
+  p->pCatalogPatchNext = 0;
+  p->nCatalogPatchBuf = 0;
+  p->nCatalogPatch = 0;
   memset(&p->catalogCacheHash, 0, sizeof(p->catalogCacheHash));
 }
 
@@ -77,6 +81,14 @@ struct TableEntry *catFind(Catalog *cat, Pgno iTable){
     }
   }
   return 0;
+}
+
+struct TableEntry *btreeFindTableSlow(Btree *p, Pgno iTable){
+  struct TableEntry *pTE = catFind(&p->cat, iTable);
+  if( iTable < BTREE_FAST_CAT_SLOTS ){
+    p->aFastCatIdx[iTable] = pTE ? (i8)(pTE - p->cat.a) : (i8)-1;
+  }
+  return pTE;
 }
 
 struct TableEntry *catAdd(Catalog *cat, Pgno iTable, u8 flags){
@@ -438,44 +450,47 @@ static int prollyVcStateEqual(const DoltVcState *a, const DoltVcState *b){
                            &b->constraintViolationsHash)==0;
 }
 
+/* Purely in-memory 160-bit fingerprint of (cat.n, (iTable, root)...) used
+** exclusively by btreeCatalogShapeChanged(); never written to storage. */
 static void prollyHashCatalogShape(Btree *p, ProllyHash *pOut){
-  u8 stack[4 + 64*(4+PROLLY_HASH_SIZE)];
-  u8 *heap = 0;
-  u8 *buf;
-  int n;
-  int need;
+  u64 h0 = 0x9e3779b185ebca87ULL;
+  u64 h1 = 0xc2b2ae3d27d4eb4fULL;
+  u64 h2 = 0x165667b19e3779f9ULL;
+  int n = (p && p->cat.n>0) ? p->cat.n : 0;
   int i;
-  int off;
+  u32 tail;
 
-  n = p && p->cat.n>0 ? p->cat.n : 0;
-  need = 4 + n*(4+PROLLY_HASH_SIZE);
-  if( need<=(int)sizeof(stack) ){
-    buf = stack;
-  }else{
-    heap = sqlite3_malloc(need);
-    buf = heap;
-    if( !buf ){
-      memset(pOut, 0xff, sizeof(*pOut));
-      return;
-    }
-  }
-  buf[0] = (u8)n;
-  buf[1] = (u8)(n>>8);
-  buf[2] = (u8)(n>>16);
-  buf[3] = (u8)(n>>24);
-  off = 4;
+  assert( PROLLY_HASH_SIZE==20 );
+  h0 ^= (u64)(u32)n;
+  h0 *= 0xc2b2ae3d27d4eb4fULL;
+  h1 ^= (u64)(u32)n * 0x9e3779b185ebca87ULL;
   for(i=0; i<n; i++){
-    Pgno t = p->cat.a[i].iTable;
-    buf[off] = (u8)t;
-    buf[off+1] = (u8)(t>>8);
-    buf[off+2] = (u8)(t>>16);
-    buf[off+3] = (u8)(t>>24);
-    off += 4;
-    memcpy(buf+off, p->cat.a[i].root.data, PROLLY_HASH_SIZE);
-    off += PROLLY_HASH_SIZE;
+    u64 t = (u64)p->cat.a[i].iTable;
+    u64 w0, w1;
+    u32 w2;
+    memcpy(&w0, p->cat.a[i].root.data + 0, 8);
+    memcpy(&w1, p->cat.a[i].root.data + 8, 8);
+    memcpy(&w2, p->cat.a[i].root.data + 16, 4);
+    h0 = (h0 ^ (w0 + t)) * 0x9e3779b185ebca87ULL;
+    h0 = (h0 << 27) | (h0 >> 37);
+    h1 = (h1 ^ (w1 + (t << 1))) * 0xc2b2ae3d27d4eb4fULL;
+    h1 = (h1 << 31) | (h1 >> 33);
+    h2 = (h2 ^ ((u64)w2 + h0 + (h1 >> 17))) * 0x165667b19e3779f9ULL;
+    h2 = (h2 << 29) | (h2 >> 35);
   }
-  prollyHashCompute(buf, off, pOut);
-  sqlite3_free(heap);
+  h0 ^= h2 >> 33;
+  h0 *= 0xff51afd7ed558ccdULL;
+  h0 ^= h0 >> 33;
+  h1 ^= h0 >> 33;
+  h1 *= 0xc4ceb9fe1a85ec53ULL;
+  h1 ^= h1 >> 33;
+  h2 ^= h1 >> 29;
+  h2 *= 0xff51afd7ed558ccdULL;
+  h2 ^= h2 >> 33;
+  tail = (u32)(h2 ^ (h2 >> 32));
+  memcpy(pOut->data + 0, &h0, 8);
+  memcpy(pOut->data + 8, &h1, 8);
+  memcpy(pOut->data + 16, &tail, 4);
 }
 
 void btreeCaptureCommittedCatalogShape(Btree *p){
@@ -857,7 +872,7 @@ int sqlite3BtreeCursorSize(void){
 void sqlite3BtreeCursorZero(BtCursor *p){
   memset(p, 0, offsetof(BtCursor, pCur));
   memset(&p->pMutMap, 0,
-         sizeof(BtCursor) - offsetof(BtCursor, pMutMap));
+         offsetof(BtCursor, cachedCatIdx) - offsetof(BtCursor, pMutMap));
   p->cachedCatIdx = -1;
   p->pCurOps = &prollyCursorOps;
 }
@@ -1519,6 +1534,7 @@ static void btreeResetCatalogInPlace(Btree *p){
     p->cat.n = 0;
   }
   p->cat.iNextTable = 2;
+  memset(p->aFastCatIdx, -1, sizeof(p->aFastCatIdx));
   p->aMeta[BTREE_SCHEMA_VERSION] = 0;
   p->aMeta[BTREE_USER_VERSION] = 0;
   p->aMeta[BTREE_APPLICATION_ID] = 0;

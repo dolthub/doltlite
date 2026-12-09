@@ -361,19 +361,7 @@ static int csCheckpointCountNew(void *pCtx, const ChunkIndexEntry *e){
 ** folds in and the chunks written since are exactly that offset range. */
 static int csCheckpointSpoolFrom(ChunkStore *cs, i64 iFrom,
                                  ChunkIndexSpool **pp){
-  ChunkIndexSpool *p = 0;
-  int rc, i;
-  *pp = 0;
-  rc = csIndexSpoolInit(cs->file.pVfs, &p);
-  if( rc==SQLITE_OK ) rc = csVisitIndexFrom(cs, iFrom, csIndexSpoolAdd, p);
-  for(i=0; rc==SQLITE_OK && i<cs->staging.nRecent; i++){
-    if( cs->staging.aRecent[i].offset<iFrom ) continue;
-    rc = csIndexSpoolAdd(p, &cs->staging.aRecent[i]);
-  }
-  if( rc==SQLITE_OK ) rc = csIndexSpoolFinish(p);
-  if( rc!=SQLITE_OK ) csIndexSpoolFree(p);
-  else *pp = p;
-  return rc;
+  return csIndexSpoolFromSortedAndRecent(cs, iFrom, pp);
 }
 
 int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){

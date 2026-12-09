@@ -2223,7 +2223,7 @@ static void testChunkCVAndPutParsedOwned(void){
   check("SetChunkCVs updates internal byte accounting",
         eInt->aChunkCV!=0 && cache.nByte==cacheBytes(&cache));
 
-  /* 6. Empty leaf via PutParsedOwned (aKeyOff==0, aValOff==0). */
+  /* 6. Empty leaf via PutParsedOwned (pKeyOff==0, pValOff==0). */
   prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
   check("finish empty leaf", prollyNodeBuilderFinish(&b, &pEmptyData, &nEmptyData)==SQLITE_OK);
   prollyNodeBuilderFree(&b);
@@ -2234,7 +2234,7 @@ static void testChunkCVAndPutParsedOwned(void){
                                             &parsed, 0, 0, &rc);
   check("PutParsedOwned empty leaf succeeds",
         eEmpty!=0 && rc==SQLITE_OK && eEmpty->node.nItems==0
-        && eEmpty->node.aKeyOff==0 && eEmpty->node.aValOff==0);
+        && eEmpty->node.pKeyOff==0 && eEmpty->node.pValOff==0);
 
   /* 7. Inline CV insertion via PutParsedOwnedWithCVs (pParsed==0 and pParsed!=0). */
   {

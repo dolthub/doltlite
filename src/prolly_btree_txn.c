@@ -631,9 +631,11 @@ void commitPhaseTwoAdoptReloadedCatalog(
 }
 
 void commitPhaseTwoEndWriteTxn(Btree *p){
-  /* Nested VC SQL must release its snapshot for later steps to refresh. */
+  /* Nested VC SQL must release its snapshot for later steps to refresh,
+  ** whereas nested virtual-table / trigger SQL (e.g. FTS5 shadow-table reads)
+  ** must keep the outer reader's snapshot pinned across internal queries. */
   if( p->inTrans>TRANS_NONE && p->db && p->db->nVdbeRead>1
-   && p->db->nVdbeExec<=1 ){
+   && (p->db->nVdbeExec<=1 || !p->db->pVcCommand) ){
     p->inTrans = TRANS_READ;
   }else{
     p->inTrans = TRANS_NONE;
