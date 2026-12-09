@@ -211,12 +211,22 @@ static int csRestoreCommittedRefsState(ChunkStore *cs){
   return rc;
 }
 
+#define CS_RECENT_FAST_PATH_CAP 131072
+
+static int csRecentFastPathMax(const ChunkStore *cs){
+  int nBase = cs->index.lazy.active ? cs->index.lazy.nEntries : cs->index.nIndex;
+  int nLim = nBase / 2;
+  if( nLim < CS_RECENT_FAST_PATH_MAX ) nLim = CS_RECENT_FAST_PATH_MAX;
+  if( nLim > CS_RECENT_FAST_PATH_CAP ) nLim = CS_RECENT_FAST_PATH_CAP;
+  return nLim;
+}
+
 static int csCommitToMemory(ChunkStore *cs){
   if( cs->staging.nPending > 0 ){
     int useRecent = cs->index.nIndex > 0
                  && cs->staging.nPending <= 32
                  && (i64)cs->staging.nRecent + (i64)cs->staging.nPending
-                      <= CS_RECENT_FAST_PATH_MAX;
+                      <= csRecentFastPathMax(cs);
     int rc;
     if( useRecent ){
       rc = csGrowRecent(cs, cs->staging.nPending);
@@ -463,7 +473,7 @@ static int csCommitPlanPendingIndex(
                  || (cs->index.lazy.active
                      && cs->index.lazy.nEntries > CS_RECENT_FAST_PATH_MAX))
              && (i64)cs->staging.nRecent + (i64)cs->staging.nPending
-                  <= CS_RECENT_FAST_PATH_MAX;
+                  <= csRecentFastPathMax(cs);
   if( *pUseRecent ){
     return csGrowRecent(cs, cs->staging.nPending);
   }

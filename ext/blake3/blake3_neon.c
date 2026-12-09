@@ -619,7 +619,7 @@ void blake3_hash_tails4_neon(const blake3_tail *a, size_t n) {
         } else if (b + 1 == blocks[l]) {
           blk[l] = last_blk[l];
           bl[l] = last_len[l];
-          fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+          fl[l] = (b == 0 ? CHUNK_START : 0) | a[l].end_flags;
           mask[l] = 0xffffffffu;
         } else {
           blk[l] = zeros;

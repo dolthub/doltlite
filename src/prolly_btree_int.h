@@ -331,6 +331,9 @@ struct Btree {
 
   Catalog cat;
 
+#define BTREE_FAST_CAT_SLOTS 64
+  i8 aFastCatIdx[BTREE_FAST_CAT_SLOTS];
+
 #define BTREE_OPEN_CUR_SLOTS 64
   u32 aOpenCur[BTREE_OPEN_CUR_SLOTS];
 
@@ -451,6 +454,17 @@ struct Btree {
   ProllyHash catalogCacheHash;
   u8 *pCatalogCache;
   int nCatalogCache;
+#define BTREE_CATALOG_PATCH_MAX 16
+  u8 *pCatalogPatchPrev;
+  u8 *pCatalogPatchNext;
+  int nCatalogPatchBuf;
+  int nCatalogPatch;
+  struct BtreeCatalogPatchEntry {
+    Pgno iTable;
+    u32 rootOff;
+    u32 schemaHashOff;
+    u8 flags;
+  } aCatalogPatch[BTREE_CATALOG_PATCH_MAX];
   ProllyHash loadedCatalogHash;
   int loadedCatalogN;
   u32 loadedUserVersion;
@@ -496,6 +510,9 @@ struct Btree {
 };
 
 struct BtCursor {
+  /* Zeroed by sqlite3BtreeCursorZero(): [0 .. pCur) and [pMutMap .. cachedCatIdx).
+  ** Keep hot cursor/payload fields co-located right around pCur, and place
+  ** uninitialized scratch arrays and guarded cache fields after cachedCatIdx. */
   u8 eState;
   u8 curFlags;
   u8 curPagerFlags;
@@ -550,19 +567,6 @@ struct BtCursor {
   u8 isTableRoot;
   u8 isPinned;
   u8 flushSeekEdits;
-  u32 nWriteStep;
-  u32 nWriteFullLoad;
-
-  int mmIdx;
-  int mmPhysIdx;
-  int nMmMissKey;
-  i64 mmMissIntKey;
-  u32 mmMissGeneration;
-  u32 mmMissKeyHash;
-  int mmMissHashSlot;
-  u32 mmMissHashGen;
-  u8 aSeekSortKey[64];
-  u8 aCompareSortKey[40];
   u8 mmActive;
   u8 mmPhysActive;
   /* Tripped because the catalog under the cursor was replaced or rolled
@@ -577,36 +581,60 @@ struct BtCursor {
 #define MERGE_SRC_BOTH  2
   u8 mergeSrc;
   i8 mergeStepDir;  /* last merge step: +1/-1, or 0 after a seek */
-
-  Pgno countedOpenCurRoot;
-  int cachedCatIdx;
-  Pgno syncParentRoot;
-  int syncParentCatIdx;
   u8 syncParentChecked;
-  u8 syncParentIsInt;
-  u8 syncParentPkCol;
   u8 bNextInsertLockstep;
-  u8 aSyncPkColIdx[4];
-  Table *pCachedTab;
-  Schema *pCachedSchema;
-  int cachedSchemaCookie;
-  int cachedSchemaGen;
   u8 cachedTabValid;
 
+  int mmIdx;
+  int mmPhysIdx;
+  u32 mmMissKeyHash;
+  int mmMissHashSlot;
+  u32 mmMissHashGen;
+  Pgno countedOpenCurRoot;
+  Pgno syncParentRoot;
+  int syncParentCatIdx;
   i64 nKey;
   void *pKey;
   u64 nSeek;
   void *pOrigCursor;
+
+  /* === First field NOT zeroed by sqlite3BtreeCursorZero() ===
+  ** cachedCatIdx and pCurOps are initialized explicitly right after memset.
+  ** All following fields are initialized on cursor open or guarded by flags
+  ** above (e.g. pSeekSortKey, nCompareSortKey, mmExactMiss, cachedTabValid). */
+  int cachedCatIdx;
   const struct BtCursorOps *pCurOps;
+  u8 aSeekSortKey[64];
+  u8 aCompareSortKey[40];
+  i64 mmMissIntKey;
+  int nMmMissKey;
+  u32 mmMissGeneration;
+  u32 nWriteStep;
+  u32 nWriteFullLoad;
+  Table *pCachedTab;
+  Schema *pCachedSchema;
+  int cachedSchemaCookie;
+  int cachedSchemaGen;
+  u8 syncParentIsInt;
+  u8 syncParentPkCol;
+  u8 aSyncPkColIdx[4];
 };
 
 struct TableEntry *catFind(Catalog *cat, Pgno iTable);
 struct TableEntry *catAdd(Catalog *cat, Pgno iTable, u8 flags);
 void catRemove(Catalog *cat, Pgno iTable);
 void catFree(Catalog *cat);
+struct TableEntry *btreeFindTableSlow(Btree *p, Pgno iTable);
 
 static inline struct TableEntry *findTable(Btree *p, Pgno iTable){
-  return catFind(&p->cat, iTable);
+  if( iTable < BTREE_FAST_CAT_SLOTS ){
+    int idx = (int)p->aFastCatIdx[iTable];
+    if( (unsigned)idx < (unsigned)p->cat.n
+     && p->cat.a[idx].iTable == iTable ){
+      return &p->cat.a[idx];
+    }
+  }
+  return btreeFindTableSlow(p, iTable);
 }
 static SQLITE_INLINE struct TableEntry *cursorTableEntry(BtCursor *pCur){
   Catalog *cat = &pCur->pBtree->cat;
@@ -1038,8 +1066,8 @@ static SQLITE_INLINE void cursorCurrentTreeValue(
   pNode = &pLeaf->node;
   i = pProllyCur->aLevel[pProllyCur->iLevel].idx;
   assert( i>=0 && i<(int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i+1]);
+  off0 = prollyNodeOffset(pNode->pValOff, i);
+  off1 = prollyNodeOffset(pNode->pValOff, i+1);
   *ppData = pNode->pValData + (pNode->nValuePrefix
       ? i*prollyNodePrefixStride(pNode) : off0);
   *pnData = (int)(off1 - off0);
@@ -1101,8 +1129,8 @@ static SQLITE_INLINE int cursorUnpackedRecordCanUseIntSortKey(
 }
 
 static SQLITE_INLINE int prollyNodeHasZeroValues(const ProllyNode *pNode){
-  return pNode->aValOff!=0
-      && PROLLY_GET_U32((const u8*)&pNode->aValOff[pNode->nItems])==0;
+  return pNode->pValOff!=0
+      && prollyNodeOffset(pNode->pValOff, pNode->nItems)==0;
 }
 
 static SQLITE_INLINE void prollyBtreeNodeKeyInline(
@@ -1114,8 +1142,8 @@ static SQLITE_INLINE void prollyBtreeNodeKeyInline(
   u32 off0;
   u32 off1;
   assert( i>=0 && i<(int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aKeyOff[i+1]);
+  off0 = prollyNodeOffset(pNode->pKeyOff, i);
+  off1 = prollyNodeOffset(pNode->pKeyOff, i+1);
   *ppKey = pNode->pKeyData + off0;
   *pnKey = (int)(off1 - off0);
 }

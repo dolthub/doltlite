@@ -745,7 +745,7 @@ static int addLeafRunFixedZeroVal(
 static int addLeafRunVarZeroVal(
   ProllyChunker *pCh, const ProllyNode *pLeaf, int j, int runEnd
 ){
-  const u32 *aKeyOff = pLeaf->aKeyOff;
+  const u8 *pKeyOff = pLeaf->pKeyOff;
   const u8 *pKeyData = pLeaf->pKeyData;
   int rc;
 
@@ -757,18 +757,18 @@ static int addLeafRunVarZeroVal(
     ProllyChunkerLevel *pLevel = &pCh->aLevel[0];
     int nCurItems = pLevel->nItems;
     i64 nCurBytes = pLevel->nBytes;
-    u32 srcK0 = PROLLY_GET_U32((const u8*)&aKeyOff[j]), prevK = srcK0;
+    u32 srcK0 = prollyNodeOffset(pKeyOff, j), prevK = srcK0;
     int k = j, hitBoundary = 0;
 
     if( nCurItems == 0 ){
-      u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
+      u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
       nCurItems = 1;
       nCurBytes += (i64)(nextK - prevK) + 8;
       prevK = nextK;
       k++;
     }
     while( k < runEnd ){
-      u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
+      u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
       i64 thisSize = (i64)(nextK - prevK) + 8;
       if( nCurBytes + thisSize >= PROLLY_CHUNK_MIN ) break;
       nCurItems++;
@@ -781,7 +781,7 @@ static int addLeafRunVarZeroVal(
       double prevW = (nCurBytes <= PROLLY_WEIBULL_MAX)
                    ? prollyWeibullTable[nCurBytes] : 1.0;
       for(; k < runEnd; k++){
-        u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
+        u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
         int nK = (int)(nextK - prevK);
         nCurItems++;
         nCurBytes += (i64)nK + 8;
@@ -803,7 +803,7 @@ static int addLeafRunVarZeroVal(
       }
 #else
       for(; k < runEnd; k++){
-        u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
+        u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
         int nK = (int)(nextK - prevK);
         i64 thisSize = (i64)nK + 8;
         nCurItems++;
@@ -842,16 +842,16 @@ static int addLeafRunVarZeroVal(
 int prollyChunkerAddLeafRun(
   ProllyChunker *pCh, const ProllyNode *pLeaf, int j, int runEnd
 ){
-  const u32 *aKeyOff = pLeaf->aKeyOff, *aValOff = pLeaf->aValOff;
+  const u8 *pKeyOff = pLeaf->pKeyOff, *pValOff = pLeaf->pValOff;
   const u8 *pKeyData = pLeaf->pKeyData, *pValData = pLeaf->pValData;
   int bAligned = (j==0 && (pCh->nLevels==0 || pCh->aLevel[0].nItems==0));
   int rc;
 
   if( pCh->nLevels==0 ){
-    u32 k0 = PROLLY_GET_U32((const u8*)&aKeyOff[j]);
-    u32 k1 = PROLLY_GET_U32((const u8*)&aKeyOff[j + 1]);
-    u32 v0 = PROLLY_GET_U32((const u8*)&aValOff[j]);
-    u32 v1 = PROLLY_GET_U32((const u8*)&aValOff[j + 1]);
+    u32 k0 = prollyNodeOffset(pKeyOff, j);
+    u32 k1 = prollyNodeOffset(pKeyOff, j + 1);
+    u32 v0 = prollyNodeOffset(pValOff, j);
+    u32 v1 = prollyNodeOffset(pValOff, j + 1);
     rc = prollyChunkerAddStored(pCh, pKeyData + k0, (int)(k1 - k0),
                                 pValData + v0, (int)(v1 - v0), 0);
     if( rc!=SQLITE_OK ) return rc;
@@ -860,8 +860,8 @@ int prollyChunkerAddLeafRun(
   if( bAligned && j<runEnd ){
     int prefixEnd = runEnd<(int)pLeaf->nItems ? runEnd : (int)pLeaf->nItems - 1;
     if( prefixEnd>j ){
-      i64 nPre = (i64)PROLLY_GET_U32((const u8*)&aKeyOff[prefixEnd])
-               + (i64)PROLLY_GET_U32((const u8*)&aValOff[prefixEnd])
+      i64 nPre = (i64)prollyNodeOffset(pKeyOff, prefixEnd)
+               + (i64)prollyNodeOffset(pValOff, prefixEnd)
                + (i64)prefixEnd * 8;
       if( prefixEnd==1 || nPre<PROLLY_CHUNK_MAX ){
         ProllyChunkerLevel *pLevel = &pCh->aLevel[0];
@@ -875,7 +875,7 @@ int prollyChunkerAddLeafRun(
     }
   }
   if( j>=runEnd ) return SQLITE_OK;
-  if( PROLLY_GET_U32((const u8*)&aValOff[pLeaf->nItems])==0 ){
+  if( prollyNodeOffset(pValOff, pLeaf->nItems)==0 ){
     return pLeaf->fixedKeyLen>0
          ? addLeafRunFixedZeroVal(pCh, pLeaf, j, runEnd)
          : addLeafRunVarZeroVal(pCh, pLeaf, j, runEnd);
@@ -887,15 +887,15 @@ int prollyChunkerAddLeafRun(
     ProllyChunkerLevel *pLevel = &pCh->aLevel[0];
     int nCurItems = pLevel->nItems, k, hitBoundary = 0;
     i64 nCurBytes = pLevel->nBytes;
-    u32 srcK0 = PROLLY_GET_U32((const u8*)&aKeyOff[j]), prevK = srcK0;
-    u32 srcV0 = PROLLY_GET_U32((const u8*)&aValOff[j]), prevV = srcV0;
+    u32 srcK0 = prollyNodeOffset(pKeyOff, j), prevK = srcK0;
+    u32 srcV0 = prollyNodeOffset(pValOff, j), prevV = srcV0;
 #if defined(__GNUC__) || defined(__clang__)
     int hasPrevW = 0;
     double prevW = 0.0;
 #endif
     for(k=j; k<runEnd; k++){
-      u32 nextK = PROLLY_GET_U32((const u8*)&aKeyOff[k + 1]);
-      u32 nextV = PROLLY_GET_U32((const u8*)&aValOff[k + 1]);
+      u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
+      u32 nextV = prollyNodeOffset(pValOff, k + 1);
       int nK = (int)(nextK - prevK), nV = (int)(nextV - prevV);
       i64 thisSize = (i64)nK + (i64)nV + 8;
       nCurItems++;
@@ -994,8 +994,8 @@ static SQLITE_INLINE int chunkBoundary(
 static i64 nodeTotalBytes(const ProllyNode *pNode){
   int n = (int)pNode->nItems;
   if( n==0 ) return 0;
-  return (i64)PROLLY_GET_U32((const u8*)&pNode->aKeyOff[n])
-       + (i64)PROLLY_GET_U32((const u8*)&pNode->aValOff[n])
+  return (i64)prollyNodeOffset(pNode->pKeyOff, n)
+       + (i64)prollyNodeOffset(pNode->pValOff, n)
        + (i64)n * (pNode->level>0 ? 16 : 8);
 }
 
@@ -1076,8 +1076,8 @@ static int leafEditKeepsChunkShapeScan(
     else if( insIdx>=0 ) firstEdit = insIdx;
     if( firstEdit>0 ){
       outIdx = firstEdit;
-      nBytes = (i64)PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[firstEdit])
-             + (i64)PROLLY_GET_U32((const u8*)&pLeaf->aValOff[firstEdit])
+      nBytes = (i64)prollyNodeOffset(pLeaf->pKeyOff, firstEdit)
+             + (i64)prollyNodeOffset(pLeaf->pValOff, firstEdit)
              + (i64)firstEdit * 8;
     }
   }
@@ -1180,8 +1180,8 @@ int prollyLeafMultiReplaceKeepsChunkShape(
   if( nItems<=0 || nEdits<=0 ) return 0;
   for(k=0; k<nEdits; k++){
     int idx = aIdx[k];
-    int oldV = (int)(PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx + 1])
-                   - PROLLY_GET_U32((const u8*)&pLeaf->aValOff[idx]));
+    int oldV = (int)(prollyNodeOffset(pLeaf->pValOff, idx + 1)
+                   - prollyNodeOffset(pLeaf->pValOff, idx));
     int d = aNewValLen[k] - oldV;
     if( d!=0 ){
       if( firstDiff<0 ) firstDiff = idx;
@@ -1202,8 +1202,8 @@ int prollyLeafMultiReplaceKeepsChunkShape(
       if( aIdx[nEdits - 1]==lastIdx ){
         nV = aNewValLen[nEdits - 1];
       }else{
-        nV = (int)(PROLLY_GET_U32((const u8*)&pLeaf->aValOff[lastIdx + 1])
-                 - PROLLY_GET_U32((const u8*)&pLeaf->aValOff[lastIdx]));
+        nV = (int)(prollyNodeOffset(pLeaf->pValOff, lastIdx + 1)
+                 - prollyNodeOffset(pLeaf->pValOff, lastIdx));
       }
       return chunkBoundary(nItems, oldTotal + totalDelta,
                            PROLLY_NODE_ENTRY_BYTES(0, nK, nV),
@@ -1214,8 +1214,8 @@ int prollyLeafMultiReplaceKeepsChunkShape(
   {
     int fixedK = (int)pLeaf->fixedKeyLen;
     u32 prevK = fixedK ? (u32)firstDiff * (u32)fixedK
-                       : PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[firstDiff]);
-    u32 prevV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[firstDiff]);
+                       : prollyNodeOffset(pLeaf->pKeyOff, firstDiff);
+    u32 prevV = prollyNodeOffset(pLeaf->pValOff, firstDiff);
 #if defined(__GNUC__) || defined(__clang__)
     int hasPrevW = 0;
     double prevW = 0.0;
@@ -1226,8 +1226,8 @@ int prollyLeafMultiReplaceKeepsChunkShape(
     while( e<nEdits && aIdx[e]<firstDiff ) e++;
     for(i=firstDiff; i<nItems; i++){
       u32 nextK = fixedK ? (prevK + (u32)fixedK)
-                         : PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[i + 1]);
-      u32 nextV = PROLLY_GET_U32((const u8*)&pLeaf->aValOff[i + 1]);
+                         : prollyNodeOffset(pLeaf->pKeyOff, i + 1);
+      u32 nextV = prollyNodeOffset(pLeaf->pValOff, i + 1);
       int nK = fixedK ? fixedK : (int)(nextK - prevK);
       int oldV = (int)(nextV - prevV);
       int nV = (e<nEdits && aIdx[e]==i) ? aNewValLen[e++] : oldV;
@@ -1331,17 +1331,17 @@ static int localStreamFlush(LocalLeafStream *pSt){
   u8 *pData = 0;
   int nData = 0, nItems = pSt->nItems, rc;
   ProllyLocalLeafOut *pSlot;
-  const u32 *aKeyOff;
+  const u8 *pKeyOff;
   const u8 *pKeyData;
   u32 k0, k1;
   if( nItems <= 0 ) return SQLITE_OK;
   if( pSt->pOut->nOut >= PROLLY_LOCAL_OUT_MAX ) return SQLITE_NOTFOUND;
   rc = prollyNodeBuilderFinish(&pSt->b, &pData, &nData);
   if( rc != SQLITE_OK ) return rc;
-  aKeyOff = (const u32 *)(pData + 8);
+  pKeyOff = pData + 8;
   pKeyData = pData + 8 + (nItems + 1) * 8;
-  k0 = PROLLY_GET_U32((const u8 *)&aKeyOff[nItems - 1]);
-  k1 = PROLLY_GET_U32((const u8 *)&aKeyOff[nItems]);
+  k0 = prollyNodeOffset(pKeyOff, nItems - 1);
+  k1 = prollyNodeOffset(pKeyOff, nItems);
   pSlot = &pSt->pOut->aOut[pSt->pOut->nOut++];
   pSlot->pData = pData; pSlot->nData = nData; pSlot->nItems = (u64)nItems;
   pSlot->pLastKey = pKeyData + k0; pSlot->nLastKey = (int)(k1 - k0);
@@ -1365,7 +1365,7 @@ static int localStreamAddItem(
 }
 
 static int localStreamAddLeaf(LocalLeafStream *pSt, const ProllyNode *pLeaf){
-  const u32 *aKeyOff = pLeaf->aKeyOff, *aValOff = pLeaf->aValOff;
+  const u8 *pKeyOff = pLeaf->pKeyOff, *pValOff = pLeaf->pValOff;
   const u8 *pKeyData = pLeaf->pKeyData, *pValData = pLeaf->pValData;
   int nItems = (int)pLeaf->nItems, j = 0, rc;
 #if defined(__GNUC__) || defined(__clang__)
@@ -1374,14 +1374,14 @@ static int localStreamAddLeaf(LocalLeafStream *pSt, const ProllyNode *pLeaf){
   while( j < nItems ){
     int nCurItems = pSt->nItems, k, hitBoundary = 0;
     i64 nCurBytes = pSt->nBytes;
-    u32 srcK0 = PROLLY_GET_U32((const u8 *)&aKeyOff[j]), prevK = srcK0;
-    u32 srcV0 = PROLLY_GET_U32((const u8 *)&aValOff[j]), prevV = srcV0;
+    u32 srcK0 = prollyNodeOffset(pKeyOff, j), prevK = srcK0;
+    u32 srcV0 = prollyNodeOffset(pValOff, j), prevV = srcV0;
 #if defined(__GNUC__) || defined(__clang__)
     int hasPrevW = 0; double prevW = 0.0;
 #endif
     for(k = j; k < nItems; k++){
-      u32 nextK = PROLLY_GET_U32((const u8 *)&aKeyOff[k + 1]);
-      u32 nextV = PROLLY_GET_U32((const u8 *)&aValOff[k + 1]);
+      u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
+      u32 nextV = prollyNodeOffset(pValOff, k + 1);
       int nK = (int)(nextK - prevK), nV = (int)(nextV - prevV);
       i64 thisSize = (i64)nK + (i64)nV + 8;
       nCurItems++; nCurBytes += thisSize;
@@ -1411,8 +1411,8 @@ static int localStreamAddLeaf(LocalLeafStream *pSt, const ProllyNode *pLeaf){
       pSt->nBytes += (i64)(prevK - srcK0) + (i64)(prevV - srcV0) + (i64)(k - j) * 8;
     }
     if( hitBoundary ){
-      u32 nextK = PROLLY_GET_U32((const u8 *)&aKeyOff[k + 1]);
-      u32 nextV = PROLLY_GET_U32((const u8 *)&aValOff[k + 1]);
+      u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
+      u32 nextV = prollyNodeOffset(pValOff, k + 1);
       rc = localStreamAddItem(pSt, pKeyData + prevK, (int)(nextK - prevK),
                               pValData + prevV, (int)(nextV - prevV));
       if( rc != SQLITE_OK ) return rc;
@@ -1452,8 +1452,8 @@ static int checkSplicedParentShape(
     return isRightmostParent ? 1 : 0;
   }
 
-  nBytes = (i64)PROLLY_GET_U32((const u8 *)&pParent->aKeyOff[pPlan->s0])
-         + (i64)PROLLY_GET_U32((const u8 *)&pParent->aValOff[pPlan->s0])
+  nBytes = (i64)prollyNodeOffset(pParent->pKeyOff, pPlan->s0)
+         + (i64)prollyNodeOffset(pParent->pValOff, pPlan->s0)
          + (i64)pPlan->s0 * 16;
 
   for(k = 0; k < pPlan->nOut; k++){
@@ -1509,8 +1509,8 @@ int prollyChunkerPlanLocalLeafWindow(
   if( pEdit->insIdx >= 0 && pEdit->insIdx < firstEdit ) firstEdit = pEdit->insIdx;
   if( firstEdit >= nItems0 && nItems0 > 0 ) firstEdit = nItems0 - 1;
   if( firstEdit > 0 ){
-    i64 nPre = (i64)PROLLY_GET_U32((const u8 *)&pLeaf0->aKeyOff[firstEdit])
-             + (i64)PROLLY_GET_U32((const u8 *)&pLeaf0->aValOff[firstEdit])
+    i64 nPre = (i64)prollyNodeOffset(pLeaf0->pKeyOff, firstEdit)
+             + (i64)prollyNodeOffset(pLeaf0->pValOff, firstEdit)
              + (i64)firstEdit * 8;
     if( firstEdit == 1 || nPre < PROLLY_CHUNK_MAX ){
       rc = prollyNodeBuilderAddRun(&st.b, pLeaf0, 0, firstEdit);

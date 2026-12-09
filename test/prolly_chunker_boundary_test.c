@@ -2874,7 +2874,7 @@ static void checkTrustedMatchesParse(const char *zTag, const u8 *pData, int nDat
         a.nData==b.nData && a.nDataPhys==b.nDataPhys && a.nValuePrefix==b.nValuePrefix
         && a.level==b.level && a.flags==b.flags && a.nItems==b.nItems
         && a.fixedKeyLen==b.fixedKeyLen && a.commonPrefixLen==b.commonPrefixLen
-        && a.minKeyLen==b.minKeyLen && a.aKeyOff==b.aKeyOff && a.aValOff==b.aValOff
+        && a.minKeyLen==b.minKeyLen && a.pKeyOff==b.pKeyOff && a.pValOff==b.pValOff
         && a.pKeyData==b.pKeyData && a.pValData==b.pValData
         && a.pSubtreeCounts==b.pSubtreeCounts);
 }

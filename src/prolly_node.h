@@ -39,8 +39,7 @@ static inline int prollyKeyCmp(const u8 *pA, int nA, const u8 *pB, int nB){
 }
 
 typedef struct ProllyNode ProllyNode;
-/* Offsets are little-endian; accessors decode them. aSubtreeCount is set
-** only with PROLLY_NODE_SUBTREE_COUNTS. */
+/* Serialized offsets are little-endian and may be unaligned. */
 struct ProllyNode {
   const u8 *pData;
   int nData;
@@ -52,12 +51,16 @@ struct ProllyNode {
   u16 fixedKeyLen;        /* >0 when all keys have equal length <= 0xffff */
   u16 commonPrefixLen;    /* LCP length of first and last keys (<= minKeyLen) */
   u16 minKeyLen;          /* Shortest key length in node (clamped to 0xffff) */
-  const u32 *aKeyOff;
-  const u32 *aValOff;
+  const u8 *pKeyOff;
+  const u8 *pValOff;
   const u8 *pKeyData;
   const u8 *pValData;
-  const u8 *pSubtreeCounts;
+  const u8 *pSubtreeCounts; /* Set with PROLLY_NODE_SUBTREE_COUNTS. */
 };
+
+static SQLITE_INLINE u32 prollyNodeOffset(const u8 *pOff, int i){
+  return PROLLY_GET_U32(pOff + i*4);
+}
 
 int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData);
 int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
@@ -84,8 +87,8 @@ static SQLITE_INLINE void prollyNodeValueSpanInline(
   u32 off1;
   int nValPhys;
   assert( i >= 0 && i < (int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i+1]);
+  off0 = prollyNodeOffset(pNode->pValOff, i);
+  off1 = prollyNodeOffset(pNode->pValOff, i+1);
   *pnVal = (int)(off1 - off0);
   if( pNode->nValuePrefix ){
     *ppVal = pNode->pValData + i*prollyNodePrefixStride(pNode);
