@@ -27111,7 +27111,10 @@ static int fts5SnapTraceCb(unsigned mask, void *pCtx, void *pP, void *pX){
         "INSERT OR REPLACE INTO dolt_nonlocal_tables "
         "VALUES('model_link','nl1','model_shared','immediate');"
         "SELECT dolt_commit('-Am','peer_nonlocal');"
-        "SELECT dolt_gc();");
+#ifndef _WIN32
+        "SELECT dolt_gc();"
+#endif
+      );
     }else{
       /* Peer updates FTS5 and merges segments, replacing segment 1. */
       pH->peerRc = execSql(pH->peer,
