@@ -537,7 +537,10 @@ struct BtCursor {
   int nMmMissKey;
   i64 mmMissIntKey;
   u32 mmMissGeneration;
-  u8 aSeekSortKey[40];
+  u32 mmMissKeyHash;
+  int mmMissHashSlot;
+  u32 mmMissHashGen;
+  u8 aSeekSortKey[64];
   u8 aCompareSortKey[40];
   u8 mmActive;
   u8 mmPhysActive;
@@ -1086,6 +1089,77 @@ static SQLITE_INLINE u64 prollyLoadBE64(const u8 *p){
   return ((u64)p[0]<<56) | ((u64)p[1]<<48) | ((u64)p[2]<<40) | ((u64)p[3]<<32)
        | ((u64)p[4]<<24) | ((u64)p[5]<<16) | ((u64)p[6]<<8)  | (u64)p[7];
 #endif
+}
+
+static SQLITE_INLINE u32 prollyLoadBE32(const u8 *p){
+  u32 v;
+  memcpy(&v, p, 4);
+#if defined(__GNUC__) || defined(__clang__)
+# if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+  return __builtin_bswap32(v);
+# elif defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+  return v;
+# else
+  return ((u32)p[0]<<24) | ((u32)p[1]<<16) | ((u32)p[2]<<8) | (u32)p[3];
+# endif
+#else
+  return ((u32)p[0]<<24) | ((u32)p[1]<<16) | ((u32)p[2]<<8) | (u32)p[3];
+#endif
+}
+
+static SQLITE_INLINE int sortKeyFromMemBinaryAscLocal(
+  const Mem *aMem, int nField, u8 enc,
+  u8 *pOut, int nCap, int *pnOut
+){
+  u8 *d = pOut;
+  u8 *pOutEnd = pOut + nCap;
+  int i;
+  for(i = 0; i < nField; i++){
+    const Mem *pM = &aMem[i];
+    u16 flags = pM->flags;
+    if( (flags & (MEM_Null|MEM_Real|MEM_IntReal|MEM_Zero))!=0 ){
+      return SQLITE_NOTFOUND;
+    }
+    if( flags & MEM_Int ){
+      if( !sortKeyInt64FitsExact(pM->u.i) || pOutEnd - d < 9 ){
+        return SQLITE_NOTFOUND;
+      }
+      sortKeyWriteExactInt64(pM->u.i, d);
+      d += 9;
+    }else if( flags & (MEM_Str|MEM_Blob) ){
+      const u8 *s, *sEnd;
+      int n = pM->n;
+      if( (flags & MEM_Str)!=0 && pM->enc!=enc ) return SQLITE_NOTFOUND;
+      if( n < 0 || (n > 0 && pM->z == 0) || pOutEnd - d < n + 3 ){
+        return SQLITE_NOTFOUND;
+      }
+      *d++ = (flags & MEM_Str) ? SORTKEY_TEXT : SORTKEY_BLOB;
+      s = (const u8*)pM->z;
+      sEnd = s + n;
+      while( s + 8 <= sEnd ){
+        u64 w;
+        memcpy(&w, s, 8);
+        if( (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL ) break;
+        memcpy(d, &w, 8);
+        s += 8; d += 8;
+      }
+      while( s < sEnd ){
+        u8 b = *s++;
+        if( b == 0x00 ){
+          if( pOutEnd - d < 4 ) return SQLITE_NOTFOUND;
+          d[0] = 0x00; d[1] = 0x01; d += 2;
+        }else{
+          if( pOutEnd - d < 3 ) return SQLITE_NOTFOUND;
+          *d++ = b;
+        }
+      }
+      d[0] = 0x00; d[1] = 0x00; d += 2;
+    }else{
+      return SQLITE_NOTFOUND;
+    }
+  }
+  *pnOut = (int)(d - pOut);
+  return SQLITE_OK;
 }
 
 static SQLITE_INLINE int prollyBytesCmpFast(const u8 *pA, const u8 *pB, int n){
