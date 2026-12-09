@@ -3,6 +3,7 @@
 #include "chunk_store_int.h"
 
 #define CS_SPOOL_BUFFER 8192
+#define CS_SPOOL_MEM_MAX 262144
 #define CS_SPOOL_BLOCK 128
 #define CS_SPOOL_CACHE (CS_SPOOL_BUFFER/CS_SPOOL_BLOCK)
 
@@ -14,6 +15,8 @@ struct ChunkIndexSpool {
   int nRun;
   int nRunEntry;
   int nBuffer;
+  int nBufferAlloc;
+  int nMemCap;
   int nEntry;
   int ready;
 #ifdef SQLITE_TEST
@@ -24,7 +27,7 @@ struct ChunkIndexSpool {
   int nFenceStep;
   ProllyHash last;
   int aCache[CS_SPOOL_CACHE];
-  ChunkIndexEntry aBuffer[CS_SPOOL_BUFFER];
+  ChunkIndexEntry *aBuffer;
 };
 
 typedef struct CsSpoolReader CsSpoolReader;
@@ -47,22 +50,39 @@ void csIndexSpoolFree(ChunkIndexSpool *p){
   if( !p ) return;
   if( p->pFile ) sqlite3OsCloseFree(p->pFile);
   sqlite3_free(p->aFence);
+  sqlite3_free(p->aBuffer);
   sqlite3_free(p);
 }
 
-int csIndexSpoolInit(sqlite3_vfs *pVfs, ChunkIndexSpool **pp){
+static int csIndexSpoolInitCap(
+  sqlite3_vfs *pVfs,
+  int nInitAlloc,
+  int nMemCap,
+  ChunkIndexSpool **pp
+){
   ChunkIndexSpool *p = sqlite3_malloc64(sizeof(*p));
   *pp = 0;
   if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
   p->pVfs = pVfs;
+  p->nMemCap = nMemCap;
+  if( nInitAlloc>0 ){
+    p->aBuffer = sqlite3_malloc64(
+        (sqlite3_uint64)nInitAlloc * sizeof(ChunkIndexEntry));
+    if( !p->aBuffer ){
+      sqlite3_free(p);
+      return SQLITE_NOMEM;
+    }
+    p->nBufferAlloc = nInitAlloc;
+  }
 #ifdef SQLITE_TEST
-  p->nSpoolLimit = CS_SPOOL_BUFFER;
+  p->nSpoolLimit = nMemCap;
   {
     const char *zLimit = getenv("DOLTLITE_INDEX_SPOOL_LIMIT");
     int nEnv;
     if( zLimit && sqlite3GetInt32(zLimit, &nEnv) && nEnv>=0 ){
       p->nSpoolLimit = MIN(nEnv, CS_SPOOL_BUFFER);
+      p->nMemCap = p->nSpoolLimit>0 ? p->nSpoolLimit : CS_SPOOL_BUFFER;
     }
   }
 #endif
@@ -70,10 +90,14 @@ int csIndexSpoolInit(sqlite3_vfs *pVfs, ChunkIndexSpool **pp){
   return SQLITE_OK;
 }
 
-static int csSpoolWrite(sqlite3_file *pFile, const void *data, int n, i64 offset){
+int csIndexSpoolInit(sqlite3_vfs *pVfs, ChunkIndexSpool **pp){
+  return csIndexSpoolInitCap(pVfs, CS_SPOOL_BUFFER, CS_SPOOL_BUFFER, pp);
+}
+
+static int csSpoolWrite(sqlite3_file *pFile, const void *data, i64 n, i64 offset){
   const u8 *a = data;
   while( n>0 ){
-    int size = MIN(n, 65536);
+    int size = (int)MIN(n, (i64)65536);
     int rc = sqlite3OsWrite(pFile, a, size, offset);
     if( rc!=SQLITE_OK ) return rc;
     a += size;
@@ -89,22 +113,136 @@ static int csSpoolHeader(sqlite3_file *pFile, i64 iOff, int n){
   return csSpoolWrite(pFile, a, sizeof(a), iOff);
 }
 
+static SQLITE_INLINE int csSpoolHashCmpFast(
+  const ProllyHash *a,
+  const ProllyHash *b
+){
+  u64 wa = PROLLY_GET_BE64(a->data);
+  u64 wb = PROLLY_GET_BE64(b->data);
+  if( wa<wb ) return -1;
+  if( wa>wb ) return 1;
+  return memcmp(a->data + 8, b->data + 8, PROLLY_HASH_SIZE - 8);
+}
+
+static int csSpoolRecentCmp(const void *a, const void *b){
+  const ChunkIndexEntry *ea = (const ChunkIndexEntry *)a;
+  const ChunkIndexEntry *eb = (const ChunkIndexEntry *)b;
+  int cmp = csSpoolHashCmpFast(&ea->hash, &eb->hash);
+  if( cmp!=0 ) return cmp;
+  if( ea->offset<eb->offset ) return -1;
+  if( ea->offset>eb->offset ) return 1;
+  return 0;
+}
+
+static int csSpoolSortDedupRecent(ChunkIndexEntry *a, int n){
+  int i, out = 0;
+  if( n<=1 ) return n;
+  if( n<=32 ){
+    for(i=1; i<n; i++){
+      ChunkIndexEntry key = a[i];
+      int j = i - 1;
+      while( j>=0 && csSpoolRecentCmp(&a[j], &key)>0 ){
+        a[j+1] = a[j];
+        j--;
+      }
+      a[j+1] = key;
+    }
+  }else{
+    qsort(a, (size_t)n, sizeof(a[0]), csSpoolRecentCmp);
+  }
+  for(i=0; i<n; i++){
+    if( out>0 && csSpoolHashCmpFast(&a[out-1].hash, &a[i].hash)==0 ){
+      out--;
+    }
+    a[out++] = a[i];
+  }
+  return out;
+}
+
 static int csSpoolSortDedup(ChunkIndexSpool *p){
-  int i, n = 0, sorted = 1;
-  for(i=1; i<p->nBuffer; i++){
-    if( csIndexEntryCmp(&p->aBuffer[i-1], &p->aBuffer[i])>0 ){
-      sorted = 0;
-      break;
+  int i, n = p->nBuffer, nPrefix = 1, out = 0;
+  if( n<=1 ) return n;
+  while( nPrefix<n
+      && csSpoolHashCmpFast(&p->aBuffer[nPrefix-1].hash,
+                            &p->aBuffer[nPrefix].hash)<=0 ){
+    nPrefix++;
+  }
+  if( nPrefix==n ){
+    for(i=0; i<n; i++){
+      if( out>0
+       && csSpoolHashCmpFast(&p->aBuffer[out-1].hash,
+                             &p->aBuffer[i].hash)==0 ){
+        out--;
+      }
+      p->aBuffer[out++] = p->aBuffer[i];
+    }
+    return out;
+  }
+  /* Long sorted prefix (e.g. lazy checkpoint run) + small unsorted suffix
+  ** (aRecent): sort only the suffix and 2-way merge backward in-place. */
+  if( nPrefix>=1024 && (n - nPrefix)<=nPrefix ){
+    int nTail = n - nPrefix;
+    ChunkIndexEntry *aTail;
+    sqlite3BeginBenignMalloc();
+    aTail = sqlite3_malloc64((sqlite3_uint64)nTail * sizeof(ChunkIndexEntry));
+    sqlite3EndBenignMalloc();
+    if( aTail ){
+      int nA = 0, nT, ia, it, dst;
+      memcpy(aTail, &p->aBuffer[nPrefix],
+             (size_t)nTail * sizeof(ChunkIndexEntry));
+      nT = csSpoolSortDedupRecent(aTail, nTail);
+      for(i=0; i<nPrefix; i++){
+        if( nA>0
+         && csSpoolHashCmpFast(&p->aBuffer[nA-1].hash,
+                               &p->aBuffer[i].hash)==0 ){
+          nA--;
+        }
+        p->aBuffer[nA++] = p->aBuffer[i];
+      }
+      ia = nA - 1;
+      it = nT - 1;
+      dst = nA + nT - 1;
+      while( ia>=0 && it>=0 ){
+        int cmp = csSpoolHashCmpFast(&p->aBuffer[ia].hash, &aTail[it].hash);
+        if( cmp>0 ){
+          p->aBuffer[dst--] = p->aBuffer[ia--];
+        }else if( cmp<0 ){
+          p->aBuffer[dst--] = aTail[it--];
+        }else{
+          p->aBuffer[dst--] = aTail[it--];
+          ia--;
+        }
+      }
+      while( it>=0 ){
+        p->aBuffer[dst--] = aTail[it--];
+      }
+      sqlite3_free(aTail);
+      if( ia>=0 ){
+        int nRight = (nA + nT) - (dst + 1);
+        if( dst!=ia && nRight>0 ){
+          memmove(&p->aBuffer[ia + 1], &p->aBuffer[dst + 1],
+                  (size_t)nRight * sizeof(ChunkIndexEntry));
+        }
+        out = (ia + 1) + nRight;
+      }else{
+        out = (nA + nT) - (dst + 1);
+        if( dst + 1>0 && out>0 ){
+          memmove(&p->aBuffer[0], &p->aBuffer[dst + 1],
+                  (size_t)out * sizeof(ChunkIndexEntry));
+        }
+      }
+      return out;
     }
   }
-  if( !sorted ){
-    qsort(p->aBuffer, p->nBuffer, sizeof(p->aBuffer[0]), csIndexEntryCmp);
+  qsort(p->aBuffer, (size_t)n, sizeof(p->aBuffer[0]), csSpoolRecentCmp);
+  for(i=0; i<n; i++){
+    if( out>0
+     && csSpoolHashCmpFast(&p->aBuffer[out-1].hash, &p->aBuffer[i].hash)==0 ){
+      out--;
+    }
+    p->aBuffer[out++] = p->aBuffer[i];
   }
-  for(i=0; i<p->nBuffer; i++){
-    if( n>0 && csIndexEntryCmp(&p->aBuffer[n-1], &p->aBuffer[i])==0 ) n--;
-    p->aBuffer[n++] = p->aBuffer[i];
-  }
-  return n;
+  return out;
 }
 
 static int csSpoolFlush(ChunkIndexSpool *p){
@@ -122,7 +260,8 @@ static int csSpoolFlush(ChunkIndexSpool *p){
     p->nRunEntry = 0;
     p->nRun++;
   }
-  rc = csSpoolWrite(p->pFile, p->aBuffer, n*sizeof(p->aBuffer[0]), p->iWrite);
+  rc = csSpoolWrite(p->pFile, p->aBuffer,
+                    (i64)n*(i64)sizeof(p->aBuffer[0]), p->iWrite);
   if( rc!=SQLITE_OK ) return rc;
   p->iWrite += (i64)n*sizeof(p->aBuffer[0]);
   p->nRunEntry += n;
@@ -134,15 +273,41 @@ static int csSpoolFlush(ChunkIndexSpool *p){
 
 int csIndexSpoolAdd(void *pCtx, const ChunkIndexEntry *e){
   ChunkIndexSpool *p = pCtx;
-  int nLim = CS_SPOOL_BUFFER;
+  int nLim = p->nBufferAlloc;
   assert( !p->ready );
   if( p->nEntry==INT_MAX ) return SQLITE_TOOBIG;
 #ifdef SQLITE_TEST
-  if( p->nSpoolLimit>0 ) nLim = p->nSpoolLimit;
+  if( p->nSpoolLimit>0 && p->nSpoolLimit<nLim ) nLim = p->nSpoolLimit;
 #endif
   if( p->nBuffer==nLim ){
-    int rc = csSpoolFlush(p);
-    if( rc!=SQLITE_OK ) return rc;
+    int bGrew = 0;
+    if( p->nRun==0 && p->nBufferAlloc<p->nMemCap
+#ifdef SQLITE_TEST
+     && p->nSpoolLimit>p->nBufferAlloc
+#endif
+    ){
+      int nCap = p->nMemCap;
+      int nNew;
+      ChunkIndexEntry *aNew;
+#ifdef SQLITE_TEST
+      if( p->nSpoolLimit>0 && p->nSpoolLimit<nCap ) nCap = p->nSpoolLimit;
+#endif
+      nNew = p->nBufferAlloc ? p->nBufferAlloc*2 : CS_SPOOL_BUFFER;
+      if( nNew>nCap ) nNew = nCap;
+      sqlite3BeginBenignMalloc();
+      aNew = sqlite3_realloc64(p->aBuffer,
+          (sqlite3_uint64)nNew * sizeof(ChunkIndexEntry));
+      sqlite3EndBenignMalloc();
+      if( aNew ){
+        p->aBuffer = aNew;
+        p->nBufferAlloc = nNew;
+        bGrew = 1;
+      }
+    }
+    if( !bGrew ){
+      int rc = csSpoolFlush(p);
+      if( rc!=SQLITE_OK ) return rc;
+    }
   }
   p->nEntry++;
   p->aBuffer[p->nBuffer++] = *e;
@@ -355,6 +520,131 @@ int csIndexSpoolFind(ChunkIndexSpool *p, const ProllyHash *h, int *pi){
     else hi = mid-1;
   }
   return SQLITE_OK;
+}
+
+static int csIndexSpoolVisitFrom(
+  ChunkStore *cs,
+  i64 iFrom,
+  int nMemCap,
+  ChunkIndexSpool **pp
+){
+  ChunkIndexSpool *p = 0;
+  int rc, i;
+  *pp = 0;
+  rc = csIndexSpoolInitCap(cs->file.pVfs, CS_SPOOL_BUFFER, nMemCap, &p);
+  if( rc==SQLITE_OK ) rc = csVisitIndexFrom(cs, iFrom, csIndexSpoolAdd, p);
+  for(i=0; rc==SQLITE_OK && i<cs->staging.nRecent; i++){
+    if( cs->staging.aRecent[i].offset<iFrom ) continue;
+    rc = csIndexSpoolAdd(p, &cs->staging.aRecent[i]);
+  }
+  if( rc==SQLITE_OK ) rc = csIndexSpoolFinish(p);
+  if( rc!=SQLITE_OK ) csIndexSpoolFree(p);
+  else *pp = p;
+  return rc;
+}
+
+/* Merge already-sorted cs->index.aIndex with filtered aRecent directly in RAM
+** when !lazy.active and the result fits within CS_SPOOL_MEM_MAX. Falls back to
+** the dynamic/disk spool on large indexes, lazy indexes, OOM, or test limits. */
+int csIndexSpoolFromSortedAndRecent(
+  ChunkStore *cs,
+  i64 iFrom,
+  ChunkIndexSpool **pp
+){
+  *pp = 0;
+#ifdef SQLITE_TEST
+  {
+    const char *zLimit = getenv("DOLTLITE_INDEX_SPOOL_LIMIT");
+    int nEnv;
+    if( zLimit && sqlite3GetInt32(zLimit, &nEnv) && nEnv>=0 ){
+      return csIndexSpoolVisitFrom(cs, iFrom, CS_SPOOL_BUFFER, pp);
+    }
+  }
+#endif
+  if( !cs->index.lazy.active ){
+    const ChunkIndexEntry *aIdx = cs->index.aIndex;
+    int nIdx = cs->index.nIndex;
+    const ChunkIndexEntry *aSrcRec = cs->staging.aRecent;
+    int nSrcRec = cs->staging.nRecent;
+    int nIdxKeep = 0;
+    int nRecKeep = 0;
+    int i;
+    i64 nTotalEst;
+
+    for(i=0; i<nIdx; i++){
+      if( aIdx[i].offset>=iFrom ) nIdxKeep++;
+    }
+    for(i=0; i<nSrcRec; i++){
+      if( aSrcRec[i].offset>=iFrom ) nRecKeep++;
+    }
+    nTotalEst = (i64)nIdxKeep + (i64)nRecKeep;
+    if( nTotalEst==0 ){
+      ChunkIndexSpool *pEmpty = 0;
+      int rc = csIndexSpoolInitCap(cs->file.pVfs, 0, CS_SPOOL_MEM_MAX, &pEmpty);
+      if( rc!=SQLITE_OK ) return rc;
+      pEmpty->ready = 1;
+      *pp = pEmpty;
+      return SQLITE_OK;
+    }
+    if( nTotalEst<=CS_SPOOL_MEM_MAX ){
+      ChunkIndexSpool *p = 0;
+      ChunkIndexEntry *aRec = 0;
+      int ok = 1;
+      sqlite3BeginBenignMalloc();
+      if( csIndexSpoolInitCap(cs->file.pVfs, (int)nTotalEst,
+                              CS_SPOOL_MEM_MAX, &p)!=SQLITE_OK ){
+        ok = 0;
+      }
+      if( ok && nRecKeep>0 ){
+        aRec = sqlite3_malloc64(
+            (sqlite3_uint64)nRecKeep * sizeof(ChunkIndexEntry));
+        if( !aRec ) ok = 0;
+      }
+      sqlite3EndBenignMalloc();
+      if( ok ){
+        int nRec = 0;
+        int ia = 0, ir = 0, nOut = 0;
+        if( nRecKeep>0 ){
+          for(i=0; i<nSrcRec; i++){
+            if( aSrcRec[i].offset>=iFrom ) aRec[nRec++] = aSrcRec[i];
+          }
+          nRec = csSpoolSortDedupRecent(aRec, nRec);
+        }
+        while( ia<nIdx && aIdx[ia].offset<iFrom ) ia++;
+        while( ia<nIdx && ir<nRec ){
+          int cmp = csSpoolHashCmpFast(&aIdx[ia].hash, &aRec[ir].hash);
+          if( cmp<0 ){
+            p->aBuffer[nOut++] = aIdx[ia++];
+            while( ia<nIdx && aIdx[ia].offset<iFrom ) ia++;
+          }else if( cmp>0 ){
+            p->aBuffer[nOut++] = aRec[ir++];
+          }else{
+            /* aRecent is newer than aIndex: prefer aRecent on equal hash. */
+            p->aBuffer[nOut++] = aRec[ir++];
+            ia++;
+            while( ia<nIdx && aIdx[ia].offset<iFrom ) ia++;
+          }
+        }
+        while( ia<nIdx ){
+          p->aBuffer[nOut++] = aIdx[ia++];
+          while( ia<nIdx && aIdx[ia].offset<iFrom ) ia++;
+        }
+        while( ir<nRec ){
+          p->aBuffer[nOut++] = aRec[ir++];
+        }
+        sqlite3_free(aRec);
+        p->nEntry = nOut;
+        p->nBuffer = nOut;
+        p->ready = 1;
+        *pp = p;
+        return SQLITE_OK;
+      }
+      sqlite3_free(aRec);
+      csIndexSpoolFree(p);
+      return csIndexSpoolVisitFrom(cs, iFrom, CS_SPOOL_BUFFER, pp);
+    }
+  }
+  return csIndexSpoolVisitFrom(cs, iFrom, CS_SPOOL_MEM_MAX, pp);
 }
 
 int csIndexSnapshot(ChunkStore *cs, int pending, ChunkIndexSpool **pp){

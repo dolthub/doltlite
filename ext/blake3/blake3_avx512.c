@@ -1832,7 +1832,7 @@ static void hash_tails4_avx512(const blake3_tail *a, size_t n) {
       } else if (b + 1 == blocks[l]) {
         blk[l] = last_blk[l];
         bl[l] = last_len[l];
-        fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+        fl[l] = (b == 0 ? CHUNK_START : 0) | a[l].end_flags;
         keep |= (__mmask8)(1u << l);
       } else {
         blk[l] = zeros;
@@ -1925,7 +1925,7 @@ static void hash_tails8_avx512(const blake3_tail *a, size_t n) {
       } else if (b + 1 == blocks[l]) {
         blk[l] = last_blk[l];
         bl[l] = last_len[l];
-        fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+        fl[l] = (b == 0 ? CHUNK_START : 0) | a[l].end_flags;
         keep |= (__mmask8)(1u << l);
       } else {
         blk[l] = zeros;
@@ -2016,7 +2016,7 @@ static void hash_tails16_avx512(const blake3_tail *a, size_t n) {
       } else if (b + 1 == blocks[l]) {
         blk[l] = last_blk[l];
         bl[l] = last_len[l];
-        fl[l] = (b == 0 ? CHUNK_START : 0) | CHUNK_END;
+        fl[l] = (b == 0 ? CHUNK_START : 0) | a[l].end_flags;
         keep |= (__mmask16)(1u << l);
       } else {
         blk[l] = zeros;

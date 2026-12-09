@@ -2983,6 +2983,305 @@ static void testDirectWriteBufBatchCommitDedupOomAndBorrow(void){
   check("dwbatch_no_leak", sqlite3_memory_used()==memBefore);
 }
 
+static sqlite3_vfs *gSpoolBaseVfs;
+static int gSpoolTempOpens;
+
+static int countSpoolOpen(
+  sqlite3_vfs *pVfs,
+  sqlite3_filename zName,
+  sqlite3_file *pFile,
+  int flags,
+  int *pOutFlags
+){
+  (void)pVfs;
+  if( zName==0 ) gSpoolTempOpens++;
+  return gSpoolBaseVfs->xOpen(gSpoolBaseVfs, zName, pFile, flags, pOutFlags);
+}
+
+static void makeSpoolOrderedHash(ProllyHash *pOut, int id){
+  memset(pOut->data, 0, sizeof(pOut->data));
+  pOut->data[0] = (u8)((id >> 24) & 0xff);
+  pOut->data[1] = (u8)((id >> 16) & 0xff);
+  pOut->data[2] = (u8)((id >> 8) & 0xff);
+  pOut->data[3] = (u8)(id & 0xff);
+  pOut->data[19] = (u8)((id * 131 + 17) & 0xff);
+}
+
+static void testInRamCheckpointSpoolMerge(void){
+  ChunkStore cs;
+  sqlite3_vfs vfs;
+  ChunkIndexSpool *pSpool = 0;
+  ChunkIndexEntry *aIdx = 0;
+  ChunkIndexEntry *aRec = 0;
+  ChunkIndexEntry e;
+  int rc, i, nIdx = 10000, nRec = 400;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+
+  gSpoolBaseVfs = sqlite3_vfs_find(0);
+  vfs = *gSpoolBaseVfs;
+  vfs.xOpen = countSpoolOpen;
+  gSpoolTempOpens = 0;
+
+  /* 1. Empty store returns ready 0-entry spool with zero temp opens. */
+  memset(&cs, 0, sizeof(cs));
+  cs.file.pVfs = &vfs;
+  rc = csIndexSpoolFromSortedAndRecent(&cs, 0, &pSpool);
+  check("inram_spool_empty", rc==SQLITE_OK && pSpool!=0
+        && csIndexSpoolCount(pSpool)==0 && gSpoolTempOpens==0);
+  csIndexSpoolFree(pSpool);
+  pSpool = 0;
+
+  /* 2. 10,000 sorted aIndex (>8192!) + 400 unsorted aRecent with overlaps,
+  ** duplicate recent hashes, and entries below iFrom=5000. */
+  aIdx = (ChunkIndexEntry*)sqlite3_malloc64(
+      (sqlite3_uint64)nIdx * sizeof(ChunkIndexEntry));
+  aRec = (ChunkIndexEntry*)sqlite3_malloc64(
+      (sqlite3_uint64)nRec * sizeof(ChunkIndexEntry));
+  check("inram_spool_alloc", aIdx!=0 && aRec!=0);
+  if( aIdx && aRec ){
+    int nExpected = 0;
+    for(i=0; i<nIdx; i++){
+      makeSpoolOrderedHash(&aIdx[i].hash, i * 2);
+      aIdx[i].offset = (i64)i * 10;
+      aIdx[i].size = 100 + (i % 50);
+      if( aIdx[i].offset>=5000 ) nExpected++;
+    }
+    /* First 100 recent entries: below iFrom (filtered out).
+    ** Next 100 recent entries: overlap aIndex ids 1000..1099 (even ids,
+    **   aRecent must win with larger offset/size).
+    ** Next 100 recent entries: brand new odd ids 1, 3, ..., 199 (above iFrom).
+    ** Last 100 recent entries: duplicate of odd ids 1..199 with higher offset
+    **   (higher offset must win). */
+    for(i=0; i<100; i++){
+      makeSpoolOrderedHash(&aRec[i].hash, 900000 + i);
+      aRec[i].offset = 100 + i;
+      aRec[i].size = 7;
+    }
+    for(i=0; i<100; i++){
+      int idx = 100 + (99 - i);
+      makeSpoolOrderedHash(&aRec[idx].hash, (600 + i) * 2);
+      aRec[idx].offset = 200000 + i;
+      aRec[idx].size = 777;
+    }
+    for(i=0; i<100; i++){
+      int idx = 200 + (99 - i);
+      makeSpoolOrderedHash(&aRec[idx].hash, i * 2 + 1);
+      aRec[idx].offset = 300000 + i;
+      aRec[idx].size = 333;
+      nExpected++;
+    }
+    for(i=0; i<100; i++){
+      int idx = 300 + i;
+      makeSpoolOrderedHash(&aRec[idx].hash, i * 2 + 1);
+      aRec[idx].offset = 400000 + i;
+      aRec[idx].size = 444;
+    }
+
+    cs.index.aIndex = aIdx;
+    cs.index.nIndex = nIdx;
+    cs.staging.aRecent = aRec;
+    cs.staging.nRecent = nRec;
+
+    gSpoolTempOpens = 0;
+    rc = csIndexSpoolFromSortedAndRecent(&cs, 5000, &pSpool);
+    check("inram_spool_merge_ok", rc==SQLITE_OK && pSpool!=0
+          && gSpoolTempOpens==0 && csIndexSpoolCount(pSpool)==nExpected);
+    if( rc==SQLITE_OK && pSpool ){
+      int sortedOk = 1, overlapOk = 1, dupOk = 1, foundIdx = -1;
+      ProllyHash prev, hCheck;
+      memset(&prev, 0, sizeof(prev));
+      for(i=0; i<csIndexSpoolCount(pSpool); i++){
+        rc = csIndexSpoolGet(pSpool, i, &e);
+        if( rc!=SQLITE_OK || e.offset<5000 ){ sortedOk = 0; break; }
+        if( i>0 && prollyHashCompare(&prev, &e.hash)>=0 ){ sortedOk = 0; break; }
+        prev = e.hash;
+      }
+      /* Verify overlap won by aRecent (id 650*2 => offset 200050, size 777). */
+      makeSpoolOrderedHash(&hCheck, 650 * 2);
+      rc = csIndexSpoolFind(pSpool, &hCheck, &foundIdx);
+      if( rc!=SQLITE_OK || foundIdx<0
+       || csIndexSpoolGet(pSpool, foundIdx, &e)!=SQLITE_OK
+       || e.offset!=200050 || e.size!=777 ){
+        overlapOk = 0;
+      }
+      /* Verify duplicate recent entry won by newer offset (id 17*2+1 => 400017). */
+      makeSpoolOrderedHash(&hCheck, 17 * 2 + 1);
+      rc = csIndexSpoolFind(pSpool, &hCheck, &foundIdx);
+      if( rc!=SQLITE_OK || foundIdx<0
+       || csIndexSpoolGet(pSpool, foundIdx, &e)!=SQLITE_OK
+       || e.offset!=400017 || e.size!=444 ){
+        dupOk = 0;
+      }
+      check("inram_spool_order_overlap_dup", sortedOk && overlapOk && dupOk);
+    }
+    csIndexSpoolFree(pSpool);
+    pSpool = 0;
+
+    /* 3. Benign OOM on fast-path buffer falls back cleanly to disk spool. */
+    gSpoolTempOpens = 0;
+    gFailMallocCountdown = 2; /* fails fast-path aBuffer alloc; fallback runs */
+    rc = csIndexSpoolFromSortedAndRecent(&cs, 5000, &pSpool);
+    gFailMallocCountdown = 0;
+    check("inram_spool_oom_fallback", rc==SQLITE_OK && pSpool!=0
+          && gSpoolTempOpens>0 && csIndexSpoolCount(pSpool)==nExpected);
+    csIndexSpoolFree(pSpool);
+    pSpool = 0;
+
+    /* 4. Sorted-prefix + unsorted-suffix backward merge inside csSpoolSortDedup
+    ** (hits lazy-checkpoint in-RAM finish path with both overlaps and non-overlaps). */
+    gSpoolTempOpens = 0;
+    rc = csIndexSpoolInit(&vfs, &pSpool);
+    for(i=0; rc==SQLITE_OK && i<2000; i++){
+      e.hash = aIdx[i].hash;
+      e.offset = 5000 + i * 10;
+      e.size = 100;
+      rc = csIndexSpoolAdd(pSpool, &e);
+    }
+    for(i=0; rc==SQLITE_OK && i<300; i++){
+      int id = (i < 100) ? ((500 + (99 - i)) * 2) : (i * 2 + 1);
+      makeSpoolOrderedHash(&e.hash, id);
+      e.offset = 900000 + i;
+      e.size = (i < 100) ? 888 : 555;
+      rc = csIndexSpoolAdd(pSpool, &e);
+    }
+    if( rc==SQLITE_OK ) rc = csIndexSpoolFinish(pSpool);
+    check("inram_spool_prefix_merge_ok", rc==SQLITE_OK && gSpoolTempOpens==0
+          && csIndexSpoolCount(pSpool)==2200);
+    if( rc==SQLITE_OK ){
+      int ok = 1, foundIdx = -1;
+      ProllyHash prev, hCheck;
+      memset(&prev, 0, sizeof(prev));
+      for(i=0; i<csIndexSpoolCount(pSpool); i++){
+        if( csIndexSpoolGet(pSpool, i, &e)!=SQLITE_OK
+         || (i>0 && prollyHashCompare(&prev, &e.hash)>=0) ){
+          ok = 0;
+          break;
+        }
+        prev = e.hash;
+      }
+      makeSpoolOrderedHash(&hCheck, 550 * 2);
+      if( csIndexSpoolFind(pSpool, &hCheck, &foundIdx)!=SQLITE_OK
+       || foundIdx<0 || csIndexSpoolGet(pSpool, foundIdx, &e)!=SQLITE_OK
+       || e.size!=888 ){
+        ok = 0;
+      }
+      check("inram_spool_prefix_merge_order", ok);
+    }
+    csIndexSpoolFree(pSpool);
+    pSpool = 0;
+  }
+  sqlite3_free(aIdx);
+  sqlite3_free(aRec);
+  check("inram_spool_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+static void testFastCatIdxAndCatalogPatchCache(void){
+  sqlite3 *db = 0;
+  char zSql[256];
+  int rc, i, sumVal = 0;
+  sqlite3_stmt *pStmt = 0;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+
+  rc = sqlite3_open(":memory:", &db);
+  check("fastcat_open", rc==SQLITE_OK && db!=0);
+  if( rc!=SQLITE_OK ) return;
+
+  /* Create 70 tables spanning pgno < 64 and >= 64, exercise DML + DROP +
+  ** SAVEPOINT ROLLBACK TO + repeated autocommit catalog root patches. */
+  for(i=0; i<70; i++){
+    sqlite3_snprintf(sizeof(zSql), zSql,
+        "CREATE TABLE t%d(id INTEGER PRIMARY KEY, v INT);"
+        "INSERT INTO t%d VALUES(1, %d);", i, i, i * 10);
+    rc = sqlite3_exec(db, zSql, 0, 0, 0);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("fastcat_create_70", rc==SQLITE_OK);
+
+  rc = sqlite3_exec(db,
+      "BEGIN; SAVEPOINT sp1; DROP TABLE t2; DROP TABLE t5; DROP TABLE t10;"
+      "CREATE TABLE t_tmp(x INT); INSERT INTO t_tmp VALUES(99);"
+      "ROLLBACK TO sp1; RELEASE sp1; COMMIT;", 0, 0, 0);
+  check("fastcat_savepoint_rollback", rc==SQLITE_OK);
+
+  rc = sqlite3_exec(db,
+      "DROP TABLE t3; DROP TABLE t12; DROP TABLE t66;"
+      "CREATE TABLE t_new(id INTEGER PRIMARY KEY, v INT);"
+      "INSERT INTO t_new VALUES(1, 777);", 0, 0, 0);
+  check("fastcat_drop_recreate", rc==SQLITE_OK);
+
+  /* Run repeated autocommit updates across small & large pgno tables so
+  ** serializeCatalogPatchRoots hits both slow build and cached-offset fast path. */
+  for(i=0; i<10; i++){
+    sqlite3_snprintf(sizeof(zSql), zSql,
+        "UPDATE t2 SET v = v + 1 WHERE id = 1;"
+        "UPDATE t65 SET v = v + 2 WHERE id = 1;"
+        "UPDATE t_new SET v = v + 3 WHERE id = 1;");
+    rc = sqlite3_exec(db, zSql, 0, 0, 0);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("fastcat_autocommit_updates", rc==SQLITE_OK);
+
+  rc = sqlite3_prepare_v2(db,
+      "SELECT (SELECT v FROM t2)+(SELECT v FROM t5)+(SELECT v FROM t10)"
+      "+(SELECT v FROM t65)+(SELECT v FROM t_new);", -1, &pStmt, 0);
+  if( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ){
+    sumVal = sqlite3_column_int(pStmt, 0);
+  }
+  sqlite3_finalize(pStmt);
+  /* t2: 20+10=30, t5: 50, t10: 100, t65: 650+20=670, t_new: 777+30=807 => 1657 */
+  check("fastcat_values_exact", sumVal==1657);
+
+  rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &pStmt, 0);
+  check("fastcat_integrity", rc==SQLITE_OK
+        && sqlite3_step(pStmt)==SQLITE_ROW
+        && strcmp((const char*)sqlite3_column_text(pStmt, 0), "ok")==0);
+  sqlite3_finalize(pStmt);
+
+  sqlite3_close(db);
+
+  /* Also test <= 16 tables to exercise the cached root-offset fast path in
+  ** serializeCatalogPatchRoots across repeated autocommits + schema change. */
+  rc = sqlite3_open(":memory:", &db);
+  check("fastcat_small_open", rc==SQLITE_OK && db!=0);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_exec(db,
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, k INT, c TEXT);"
+        "CREATE INDEX a_k ON a(k);"
+        "CREATE TABLE b(id INTEGER PRIMARY KEY, v INT);"
+        "INSERT INTO a VALUES(1, 10, 'x'); INSERT INTO b VALUES(1, 100);",
+        0, 0, 0);
+    for(i=0; rc==SQLITE_OK && i<8; i++){
+      rc = sqlite3_exec(db,
+          "UPDATE a SET k = k + 1 WHERE id = 1;"
+          "UPDATE b SET v = v + 5 WHERE id = 1;", 0, 0, 0);
+    }
+    if( rc==SQLITE_OK ){
+      rc = sqlite3_exec(db,
+          "CREATE TABLE c(id INTEGER PRIMARY KEY, w INT);"
+          "INSERT INTO c VALUES(1, 7);"
+          "UPDATE a SET k = k + 1 WHERE id = 1;", 0, 0, 0);
+    }
+    check("fastcat_small_patch_ok", rc==SQLITE_OK);
+    sumVal = 0;
+    rc = sqlite3_prepare_v2(db,
+        "SELECT (SELECT k FROM a)+(SELECT v FROM b)+(SELECT w FROM c);",
+        -1, &pStmt, 0);
+    if( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ){
+      sumVal = sqlite3_column_int(pStmt, 0);
+    }
+    sqlite3_finalize(pStmt);
+    /* a.k: 10+8+1=19, b.v: 100+40=140, c.w: 7 => 166 */
+    check("fastcat_small_values_exact", sumVal==166);
+    rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &pStmt, 0);
+    check("fastcat_small_integrity", rc==SQLITE_OK
+          && sqlite3_step(pStmt)==SQLITE_ROW
+          && strcmp((const char*)sqlite3_column_text(pStmt, 0), "ok")==0);
+    sqlite3_finalize(pStmt);
+    sqlite3_close(db);
+  }
+  check("fastcat_no_leak", sqlite3_memory_used()==memBefore);
+}
+
 int main(void){
   int rc;
 
@@ -3037,6 +3336,8 @@ int main(void){
   testMergeIndexRadixSortAndEdgeCases();
   testFileSegWriteBufCommitRollbackAndOom();
   testDirectWriteBufBatchCommitDedupOomAndBorrow();
+  testInRamCheckpointSpoolMerge();
+  testFastCatIdxAndCatalogPatchCache();
 
   sqlite3_shutdown();
   return dlTestSummary();

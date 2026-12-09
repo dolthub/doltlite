@@ -239,6 +239,7 @@ typedef struct {
   size_t len;
   uint64_t counter;
   uint8_t *out;
+  uint8_t end_flags;
 } blake3_tail;
 
 bool blake3_hash_chunks_with_tail(const uint8_t *const *full_chunks,

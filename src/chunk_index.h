@@ -99,6 +99,7 @@ int csIndexSpoolFinish(ChunkIndexSpool*);
 int csIndexSpoolCount(const ChunkIndexSpool*);
 int csIndexSpoolGet(ChunkIndexSpool*, int, ChunkIndexEntry*);
 int csIndexSpoolFind(ChunkIndexSpool*, const ProllyHash*, int*);
+int csIndexSpoolFromSortedAndRecent(struct ChunkStore*, i64, ChunkIndexSpool**);
 int csIndexSnapshot(struct ChunkStore*, int, ChunkIndexSpool**);
 void csIndexInstallFlat(ChunkIndex*);
 int csReadIndex(struct ChunkStore *cs);
