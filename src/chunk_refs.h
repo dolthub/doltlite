@@ -167,6 +167,42 @@ int csMergeSavedRefsOntoDisk(struct ChunkStore *cs,
 int csEnsureDefaultBranch(struct ChunkStore *cs);
 
 void csRefStrFree(const RefsTable *rt, char *z);
+
+/* The kinds of ref, in the order the refs record holds them. */
+#define CS_REFS_DEFAULT  0
+#define CS_REFS_BRANCH   1
+#define CS_REFS_TAG      2
+#define CS_REFS_REMOTE   3
+#define CS_REFS_TRACKING 4
+#define CS_REFS_SEQUENCE 5
+#define CS_REFS_UPSTREAM 6
+#define CS_REFS_NGROUP   7
+
+/* A ref by name; z2 is a tracking branch's branch name. */
+typedef struct CsRefsKey CsRefsKey;
+struct CsRefsKey {
+  u8 group;
+  char *z;
+  char *z2;
+};
+
+void csRefsNoteAll(struct ChunkStore *cs);
+int csRefsFind(struct ChunkStore *cs, int g, const char *zName);
+int csRefsChanged(struct ChunkStore *cs, const ProllyHash **ppAnchor,
+                  const CsRefsKey **paKey, int *pnKey);
+void csRefsSetAnchor(struct ChunkStore *cs, const ProllyHash *pRoot);
+int csRefsEdit(struct ChunkStore *cs, int g, int idx);
+void csRefsEditNoFail(struct ChunkStore *cs, int g, int idx);
+int csRefsReserve(struct ChunkStore *cs, int n);
+int csRefsSetStr(struct ChunkStore *cs, int g, int idx, int iField,
+                 char *zNew);
+int csRefsAppend(struct ChunkStore *cs, int g, const void *pEntry);
+void csRefsRemove(struct ChunkStore *cs, int g, int idx, int bKeepOrder);
+int csRefsSetDefault(struct ChunkStore *cs, char *zNew, int bExplicit);
+void csRefsCheckpoint(struct ChunkStore *cs);
+void csRefsTrackFree(struct ChunkStore *cs);
+int csRefsGroupDrop(struct ChunkStore *cs, int g);
+int csRefsArenaDrop(struct ChunkStore *cs);
 void csFreeRefsArena(struct ChunkStore *cs);
 void csFreeBranches(struct ChunkStore *cs);
 void csFreeTags(struct ChunkStore *cs);

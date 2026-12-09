@@ -1488,6 +1488,9 @@ chunk_recmap.o:	$(TOP)/src/chunk_recmap.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_C
 chunk_refs_map.o:	$(TOP)/src/chunk_refs_map.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_refs_map.c
 
+chunk_refs_track.o:	$(TOP)/src/chunk_refs_track.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_refs_track.c
+
 chunk_catalog_map.o:	$(TOP)/src/chunk_catalog_map.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_catalog_map.c
 
@@ -3015,6 +3018,7 @@ DOLTLITE_C_TESTS = \
 	prepared_stmt_reuse_test$(T.exe) \
 	catalog_serialize_determinism_test$(T.exe) \
 	clone_error_code_test$(T.exe) \
+	refs_scale_test$(T.exe) \
 	three_way_diff_test$(T.exe) \
 	three_way_merge_fast_test$(T.exe) \
 	prolly_cache_budget_test$(T.exe) \

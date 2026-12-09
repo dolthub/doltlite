@@ -586,12 +586,11 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   pDst->nDamageFingerBytes = pSrc->nDamageFingerBytes;
   memcpy(pDst->aDamageFinger, pSrc->aDamageFinger, sizeof(pDst->aDamageFinger));
   pDst->notADatabase = pSrc->notADatabase;
-  REFS_OWNED_COPY(pDst->refs, pSrc->refs);
+  csAdoptRefsState(pDst, pSrc);
 
   pSrc->file.pFile = 0;
   memset(&pSrc->index, 0, sizeof(pSrc->index));
   memset(&pSrc->wal, 0, sizeof(pSrc->wal));
-  REFS_OWNED_CLEAR(pSrc->refs);
 }
 
 void csFreeReloadState(ChunkStoreReloadState *pSaved){

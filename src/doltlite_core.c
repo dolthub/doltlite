@@ -738,7 +738,7 @@ static int mutateRefsLockAndRun(
   DoltliteRefsMutation xMutate,
   void *pArg,
   int bMask,
-  ChunkStoreRefsSnapshot *pSnapshot,
+  ChunkStoreRefsUndo *pSnapshot,
   int *pHaveSnapshot,
   CsWorkingSetMask **paMask,
   int *pnMask
@@ -776,7 +776,7 @@ static int mutateRefsLockAndRun(
     }
   }
 
-  rc = chunkStoreSnapshotRefs(cs, pSnapshot);
+  rc = chunkStoreRefsUndoBegin(cs, pSnapshot);
   if( rc==SQLITE_OK ) *pHaveSnapshot = 1;
   for(i=0; rc==SQLITE_OK && i<nExpected; i++){
     ProllyHash tip;
@@ -808,7 +808,7 @@ static int mutateRefsLockAndRun(
       *pnMask = 0;
     }
     if( *pHaveSnapshot ){
-      chunkStoreRestoreRefsSnapshot(cs, pSnapshot);
+      chunkStoreRefsUndoEnd(cs, pSnapshot, 1);
       *pHaveSnapshot = 0;
     }
     chunkStoreUnlock(cs);
@@ -824,7 +824,7 @@ int doltliteMutateRefsExpected(
   void *pArg
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ChunkStoreRefsSnapshot snapshot;
+  ChunkStoreRefsUndo snapshot;
   CsWorkingSetMask *aMask = 0;
   int nMask = 0;
   int nMasked = 0;
@@ -856,13 +856,7 @@ int doltliteMutateRefsExpected(
     rc = chunkStoreSerializeRefs(cs);
   }
   chunkStoreFreeWorkingSetMask(aMask, nMask);
-  if( haveSnapshot ){
-    if( rc==SQLITE_OK ){
-      chunkStoreDiscardRefsSnapshot(&snapshot);
-    }else{
-      chunkStoreRestoreRefsSnapshot(cs, &snapshot);
-    }
-  }
+  if( haveSnapshot ) chunkStoreRefsUndoEnd(cs, &snapshot, rc!=SQLITE_OK);
 
   chunkStoreUnlock(cs);
   return rc;
@@ -924,7 +918,7 @@ static int doltlitePrecheckRefMutation(
 ){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ChunkStoreRefsSnapshot snapshot;
+  ChunkStoreRefsUndo snapshot;
   int haveSnapshot = 0;
   int rc;
   if( pbHookApproved ) *pbHookApproved = 0;
@@ -933,7 +927,7 @@ static int doltlitePrecheckRefMutation(
   rc = mutateRefsLockAndRun(db, cs, 0, 0, xValidate, pArg,
                             0, &snapshot, &haveSnapshot, 0, 0);
   if( rc==SQLITE_OK ){
-    if( haveSnapshot ) chunkStoreRestoreRefsSnapshot(cs, &snapshot);
+    if( haveSnapshot ) chunkStoreRefsUndoEnd(cs, &snapshot, 1);
     chunkStoreUnlock(cs);
   }
   if( rc!=SQLITE_OK ) return rc;

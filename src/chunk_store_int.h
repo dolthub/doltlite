@@ -131,9 +131,6 @@ int csLoadRefsViewByHash(ChunkStore *cs, const ProllyHash *pHash,
                          ChunkStore *pView);
 int csLoadBranchesViewByHash(ChunkStore *cs, const ProllyHash *pHash,
                              ChunkStore *pView);
-void csFreeTagEntry(const RefsTable *rt, TagRef *t);
-void csFreeRemoteEntry(RemoteRef *r);
-void csFreeTrackingEntry(TrackingBranch *t);
 static SQLITE_INLINE void csFreeRefArrays(ChunkStore *cs){
   csFreeBranches(cs);
   csFreeTags(cs);

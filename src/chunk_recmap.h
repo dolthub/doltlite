@@ -63,6 +63,23 @@ int csRecMapPut(ChunkStore *cs, void **ppCache, const RecMapCodec *pCodec,
                 const u8 *pBlob, int nBlob, ProllyHash *pOut);
 int csRecMapGet(ChunkStore *cs, void **ppCache, const RecMapCodec *pCodec,
                 const ProllyHash *pHash, u8 **ppBlob, int *pnBlob);
+/* One item to store in, or remove from, a record's map. p holds the item
+** at ent.off..ent.end; ent.idx is its position in its group. */
+typedef struct RecMapEdit RecMapEdit;
+struct RecMapEdit {
+  const u8 *p;
+  RecMapEnt ent;
+  int bDelete;
+};
+/* The map pBase with the edits applied. It is the map csRecMapPut() gives
+** the record those edits turn pBase's record into. */
+int csRecMapEdit(ChunkStore *cs, void **ppCache, const RecMapCodec *pCodec,
+                 const ProllyHash *pBase, const RecMapEdit *aEdit, int nEdit,
+                 ProllyHash *pOut);
+/* The value a map holds for a key, from sqlite3_malloc(); *ppVal is NULL
+** when the map has no such key. */
+int csRecMapFind(ChunkStore *cs, void **ppCache, const ProllyHash *pRoot,
+                 const u8 *pKey, int nKey, u8 **ppVal, int *pnVal);
 /* The address csRecMapPut() would give the record. */
 int csRecMapAddress(const RecMapCodec *pCodec, const u8 *pBlob, int nBlob,
                     ProllyHash *pOut);

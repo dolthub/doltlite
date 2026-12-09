@@ -342,6 +342,72 @@ int csRecMapCachedAddress(
   return 0;
 }
 
+int csRecMapEdit(
+  ChunkStore *cs, void **ppCache, const RecMapCodec *pCodec,
+  const ProllyHash *pBase, const RecMapEdit *aEdit, int nEdit,
+  ProllyHash *pOut
+){
+  RecMapCache *pCache = 0;
+  ProllyMutMap edits;
+  int pass, i, rc;
+
+  rc = recMapCache(ppCache, &pCache);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = prollyMutMapInit(&edits, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  /* Removals first, as in recMapBuild(): a key that is both removed and
+  ** stored has to end up stored. */
+  for(pass=0; pass<2 && rc==SQLITE_OK; pass++){
+    for(i=0; i<nEdit && rc==SQLITE_OK; i++){
+      if( (pass==0)!=(aEdit[i].bDelete!=0) ) continue;
+      rc = recMapQueue(pCodec, &edits, aEdit[i].p, &aEdit[i].ent,
+                       aEdit[i].bDelete);
+    }
+  }
+  if( rc==SQLITE_OK ){
+    if( prollyMutMapIsEmpty(&edits) ){
+      *pOut = *pBase;
+    }else{
+      rc = prollyAddrMapApply(cs, &pCache->nodes, pBase, &edits, pOut);
+    }
+  }
+  prollyMutMapFree(&edits);
+  return rc;
+}
+
+int csRecMapFind(
+  ChunkStore *cs, void **ppCache, const ProllyHash *pRoot,
+  const u8 *pKey, int nKey, u8 **ppVal, int *pnVal
+){
+  RecMapCache *pCache = 0;
+  ProllyCursor cur;
+  int res = 0, rc;
+
+  *ppVal = 0;
+  *pnVal = 0;
+  rc = recMapCache(ppCache, &pCache);
+  if( rc!=SQLITE_OK ) return rc;
+  prollyCursorInit(&cur, cs, &pCache->nodes, pRoot, PROLLY_ADDRMAP_FLAGS);
+  rc = prollyCursorSeekBlob(&cur, pKey, nKey, &res);
+  if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
+    const u8 *pVal;
+    int nVal;
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ){
+      u8 *pCopy = sqlite3_malloc64((sqlite3_uint64)nVal+1);
+      if( !pCopy ){
+        rc = SQLITE_NOMEM;
+      }else{
+        memcpy(pCopy, pVal, (size_t)nVal);
+        *ppVal = pCopy;
+        *pnVal = nVal;
+      }
+    }
+  }
+  prollyCursorClose(&cur);
+  return rc;
+}
+
 int csRecMapPut(
   ChunkStore *cs, void **ppCache, const RecMapCodec *pCodec,
   const u8 *pBlob, int nBlob, ProllyHash *pOut

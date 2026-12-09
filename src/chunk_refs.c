@@ -27,7 +27,17 @@ int csRefArrayGrow(void **paBase, int n, int stride){
   /* (n+1)*stride as int wraps; realloc then gets a small size. */
   nByte = ((i64)n + 1) * (i64)stride;
   if( nByte > (i64)INT_MAX ) return SQLITE_TOOBIG;
-  aNew = sqlite3_realloc(*paBase, (int)nByte);
+  if( *paBase && (i64)sqlite3MallocSize(*paBase)>=nByte ){
+    memset((char*)*paBase + (size_t)n*stride, 0, stride);
+    return SQLITE_OK;
+  }
+  /* Half again as much as asked for, so appends do not each copy. */
+  if( n>=16 && nByte+nByte/2<=(i64)INT_MAX ){
+    aNew = sqlite3_realloc(*paBase, (int)(nByte+nByte/2));
+  }else{
+    aNew = 0;
+  }
+  if( !aNew ) aNew = sqlite3_realloc(*paBase, (int)nByte);
   if( !aNew ) return SQLITE_NOMEM;
   *paBase = aNew;
   memset((char*)aNew + (size_t)n*stride, 0, stride);
@@ -102,30 +112,32 @@ void csRefStrFree(const RefsTable *rt, char *z){
 
 void csFreeRefsArena(ChunkStore *cs){
   assert( cs->refs.nBranches==0 && cs->refs.nTags==0 );
+  if( csRefsArenaDrop(cs) ) return;
   sqlite3_free(cs->refs.zArena);
   cs->refs.zArena = 0;
   cs->refs.zArenaEnd = 0;
 }
 
-void csFreeTagEntry(const RefsTable *rt, TagRef *t){
+static void csFreeTagEntry(const RefsTable *rt, TagRef *t){
   csRefStrFree(rt, t->zName);
   csRefStrFree(rt, t->zTagger);
   csRefStrFree(rt, t->zEmail);
   csRefStrFree(rt, t->zMessage);
 }
 
-void csFreeRemoteEntry(RemoteRef *r){
+static void csFreeRemoteEntry(RemoteRef *r){
   sqlite3_free(r->zName);
   sqlite3_free(r->zUrl);
 }
 
-void csFreeTrackingEntry(TrackingBranch *t){
+static void csFreeTrackingEntry(TrackingBranch *t){
   sqlite3_free(t->zRemote);
   sqlite3_free(t->zBranch);
 }
 
 void csFreeBranches(ChunkStore *cs){
   int k;
+  if( csRefsGroupDrop(cs, CS_REFS_BRANCH) ) return;
   for(k=0; k<cs->refs.nBranches; k++){
     csRefStrFree(&cs->refs, cs->refs.aBranches[k].zName);
   }
@@ -136,6 +148,7 @@ void csFreeBranches(ChunkStore *cs){
 
 void csFreeTags(ChunkStore *cs){
   int k;
+  if( csRefsGroupDrop(cs, CS_REFS_TAG) ) return;
   for(k=0; k<cs->refs.nTags; k++){
     csFreeTagEntry(&cs->refs, &cs->refs.aTags[k]);
   }
@@ -146,6 +159,7 @@ void csFreeTags(ChunkStore *cs){
 
 void csFreeRemotes(ChunkStore *cs){
   int k;
+  if( csRefsGroupDrop(cs, CS_REFS_REMOTE) ) return;
   for(k=0; k<cs->refs.nRemotes; k++){
     csFreeRemoteEntry(&cs->refs.aRemotes[k]);
   }
@@ -156,6 +170,7 @@ void csFreeRemotes(ChunkStore *cs){
 
 void csFreeUpstreams(ChunkStore *cs){
   int k;
+  if( csRefsGroupDrop(cs, CS_REFS_UPSTREAM) ) return;
   for(k=0; k<cs->refs.nUpstreams; k++){
     sqlite3_free(cs->refs.aUpstreams[k].zName);
     sqlite3_free(cs->refs.aUpstreams[k].zRemote);
@@ -168,6 +183,7 @@ void csFreeUpstreams(ChunkStore *cs){
 
 void csFreeTracking(ChunkStore *cs){
   int k;
+  if( csRefsGroupDrop(cs, CS_REFS_TRACKING) ) return;
   for(k=0; k<cs->refs.nTracking; k++){
     csFreeTrackingEntry(&cs->refs.aTracking[k]);
   }
@@ -178,6 +194,7 @@ void csFreeTracking(ChunkStore *cs){
 
 void csFreeSequences(ChunkStore *cs){
   int k;
+  if( csRefsGroupDrop(cs, CS_REFS_SEQUENCE) ) return;
   for(k=0; k<cs->refs.nSequences; k++){
     sqlite3_free(cs->refs.aSequences[k].zTableName);
   }
@@ -261,6 +278,7 @@ int chunkStoreBumpSequence(ChunkStore *cs, const char *zTableName,
                      (int)sizeof(SequenceRef), zTableName);
   if( i>=0 ){
     if( newSeq > cs->refs.aSequences[i].iSeq ){
+      if( csRefsEdit(cs, CS_REFS_SEQUENCE, i) ) return SQLITE_NOMEM;
       cs->refs.aSequences[i].iSeq = newSeq;
     }
     return SQLITE_OK;
@@ -269,23 +287,24 @@ int chunkStoreBumpSequence(ChunkStore *cs, const char *zTableName,
 }
 
 int chunkStoreSetSequence(ChunkStore *cs, const char *zTableName, i64 seq){
-  int i, n;
-  char *zCopy;
+  int i;
+  SequenceRef ref;
   if( !cs || !zTableName ) return SQLITE_MISUSE;
   if( csCaptureTxnSequences(cs) ) return SQLITE_NOMEM;
   i = csFindNamedRef(cs->refs.aSequences, cs->refs.nSequences,
                      (int)sizeof(SequenceRef), zTableName);
   if( i>=0 ){
+    if( csRefsEdit(cs, CS_REFS_SEQUENCE, i) ) return SQLITE_NOMEM;
     cs->refs.aSequences[i].iSeq = seq;
     return SQLITE_OK;
   }
-  n = cs->refs.nSequences;
-  if( csRefArrayGrow((void**)&cs->refs.aSequences, n, (int)sizeof(SequenceRef)) ) return SQLITE_NOMEM;
-  zCopy = sqlite3_mprintf("%s", zTableName);
-  if( !zCopy ) return SQLITE_NOMEM;
-  cs->refs.aSequences[n].zTableName = zCopy;
-  cs->refs.aSequences[n].iSeq = seq;
-  cs->refs.nSequences++;
+  ref.zTableName = sqlite3_mprintf("%s", zTableName);
+  if( !ref.zTableName ) return SQLITE_NOMEM;
+  ref.iSeq = seq;
+  if( csRefsAppend(cs, CS_REFS_SEQUENCE, &ref) ){
+    sqlite3_free(ref.zTableName);
+    return SQLITE_NOMEM;
+  }
   return SQLITE_OK;
 }
 
@@ -296,12 +315,7 @@ void chunkStoreDropSequence(ChunkStore *cs, const char *zTableName){
   i = csFindNamedRef(cs->refs.aSequences, cs->refs.nSequences,
                      (int)sizeof(SequenceRef), zTableName);
   if( i<0 ) return;
-  sqlite3_free(cs->refs.aSequences[i].zTableName);
-  if( i < cs->refs.nSequences-1 ){
-    memmove(&cs->refs.aSequences[i], &cs->refs.aSequences[i+1],
-            (cs->refs.nSequences-i-1)*sizeof(SequenceRef));
-  }
-  cs->refs.nSequences--;
+  csRefsRemove(cs, CS_REFS_SEQUENCE, i, 1);
 }
 
 int chunkStoreRenameSequence(ChunkStore *cs, const char *zOld,
@@ -323,9 +337,8 @@ int chunkStoreRenameSequence(ChunkStore *cs, const char *zOld,
   }
   zCopy = sqlite3_mprintf("%s", zNew);
   if( !zCopy ) return SQLITE_NOMEM;
-  sqlite3_free(cs->refs.aSequences[i].zTableName);
-  cs->refs.aSequences[i].zTableName = zCopy;
-  return SQLITE_OK;
+  return csRefsSetStr(cs, CS_REFS_SEQUENCE, i,
+                      (int)offsetof(SequenceRef, zTableName), zCopy);
 }
 
 void csMarkRefsCommitted(ChunkStore *cs){
@@ -342,11 +355,13 @@ void csCaptureSavedRefsState(ChunkStore *cs, SavedRefsState *pSaved){
 }
 
 void csDetachSavedRefsState(ChunkStore *cs, SavedRefsState *pSaved){
+  csRefsCheckpoint(cs);
   csCaptureSavedRefsState(cs, pSaved);
   REFS_OWNED_CLEAR(cs->refs);
 }
 
 void csRestoreSavedRefsState(ChunkStore *cs, const SavedRefsState *pSaved){
+  csRefsNoteAll(cs);
   REFS_OWNED_COPY(cs->refs, *pSaved);
 }
 
@@ -360,9 +375,7 @@ void csFreeSavedRefsState(SavedRefsState *pSaved){
 
 void csFreeRefsState(ChunkStore *cs){
   csFreeRefArrays(cs);
-  sqlite3_free(cs->refs.zDefaultBranch);
-  cs->refs.zDefaultBranch = 0;
-  cs->refs.bDefaultExplicit = 0;
+  (void)csRefsSetDefault(cs, 0, 0);
 }
 
 int csEnsureDefaultBranch(ChunkStore *cs){
@@ -695,6 +708,7 @@ int csLoadBranchesViewByHash(
 }
 
 void csAdoptRefsState(ChunkStore *pDst, ChunkStore *pSrc){
+  csRefsNoteAll(pDst);
   REFS_OWNED_COPY(pDst->refs, pSrc->refs);
   REFS_OWNED_CLEAR(pSrc->refs);
 }
@@ -978,6 +992,7 @@ int csMergeSavedRefsOntoDisk(
   RefsMergeCat aCat[5];
   int pass, i, rc;
 
+  csRefsCheckpoint(cs);
   memset(aCat, 0, sizeof(aCat));
   aCat[0].aLocal = pLocal->aBranches; aCat[0].nLocal = pLocal->nBranches;
   aCat[0].aBase = pBase->aBranches;   aCat[0].nBase = pBase->nBranches;

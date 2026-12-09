@@ -326,6 +326,7 @@ struct ChunkStore {
   void *pOverflowCache;
   /* The last refs record stored in segments: see chunk_refs.c. */
   void *pRefsMapCache;
+  void *pRefsTrack;
   void *pCatalogMapCache;
   u8 aStoreId[CS_STORE_ID_SIZE];
   /* Counters as of the first mutation since the last commit. ROLLBACK TO
@@ -574,6 +575,13 @@ int chunkStorePutRefsBlob(ChunkStore *cs, const u8 *pBlob, int nBlob,
 int chunkStoreGetRefsBlob(ChunkStore *cs, const ProllyHash *pHash,
                           u8 **ppBlob, int *pnBlob);
 int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
+int chunkStoreEditRefsMap(ChunkStore *cs, const ProllyHash *pBase,
+                          const u8 *const *apItem, const int *anItem,
+                          const u8 *aGroup, const u32 *aIdx,
+                          const u8 *aDelete, int nItem, ProllyHash *pOut);
+int chunkStoreRefsMapBranchWorkingSet(ChunkStore *cs, const ProllyHash *pRoot,
+                                      const char *zName,
+                                      ProllyHash *pWorkingSet, int *pFound);
 void chunkStoreRefsMapCacheFree(ChunkStore *cs);
 void chunkStoreCatalogMapCacheFree(ChunkStore *cs);
 int chunkStorePutCatalog(ChunkStore *cs, const u8 *pBlob, int nBlob,
@@ -593,6 +601,18 @@ struct ChunkStoreRefsSnapshot {
   ProllyHash committedRefsHash;
 };
 int chunkStoreSnapshotRefs(ChunkStore *cs, ChunkStoreRefsSnapshot *pSnapshot);
+
+/* A point the refs can be put back to. Unlike a snapshot it costs nothing
+** until the refs change, and then only what changed. */
+typedef struct ChunkStoreRefsUndo ChunkStoreRefsUndo;
+struct ChunkStoreRefsUndo {
+  int iMark;
+  ProllyHash refsHash;
+  ProllyHash committedRefsHash;
+};
+int chunkStoreRefsUndoBegin(ChunkStore *cs, ChunkStoreRefsUndo *pUndo);
+void chunkStoreRefsUndoEnd(ChunkStore *cs, ChunkStoreRefsUndo *pUndo,
+                           int bRollback);
 void chunkStoreRestoreRefsSnapshot(
   ChunkStore *cs,
   ChunkStoreRefsSnapshot *pSnapshot

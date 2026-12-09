@@ -369,6 +369,67 @@ int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut){
   return csRecMapAddress(&rmCodec, pBlob, nBlob, pOut);
 }
 
+/* The refs map pBase after nItem items change. An item is the bytes the
+** refs record holds for one entry of aGroup[i], which is at position
+** aIdx[i] of its kind; a deleted item needs only its names. */
+int chunkStoreEditRefsMap(
+  ChunkStore *cs, const ProllyHash *pBase,
+  const u8 *const *apItem, const int *anItem,
+  const u8 *aGroup, const u32 *aIdx, const u8 *aDelete, int nItem,
+  ProllyHash *pOut
+){
+  RecMapEdit *a;
+  int i, rc;
+  if( nItem==0 ){
+    *pOut = *pBase;
+    return SQLITE_OK;
+  }
+  a = sqlite3_malloc64((sqlite3_uint64)nItem*sizeof(RecMapEdit));
+  if( !a ) return SQLITE_NOMEM;
+  for(i=0; i<nItem; i++){
+    a[i].p = apItem[i];
+    a[i].ent.group = aGroup[i];
+    a[i].ent.idx = aIdx[i];
+    a[i].ent.nth = 0;
+    a[i].ent.off = 0;
+    a[i].ent.end = anItem[i];
+    a[i].bDelete = aDelete[i];
+  }
+  rc = csRecMapEdit(cs, &cs->pRefsMapCache, &rmCodec, pBase, a, nItem, pOut);
+  sqlite3_free(a);
+  return rc;
+}
+
+/* The working set the refs map pRoot records for a branch. */
+int chunkStoreRefsMapBranchWorkingSet(
+  ChunkStore *cs, const ProllyHash *pRoot, const char *zName,
+  ProllyHash *pWorkingSet, int *pFound
+){
+  int nName = (int)strlen(zName);
+  u8 *pKey, *pVal = 0;
+  int nVal = 0, rc;
+  *pFound = 0;
+  pKey = sqlite3_malloc64((sqlite3_uint64)nName+1);
+  if( !pKey ) return SQLITE_NOMEM;
+  pKey[0] = RM_BRANCH;
+  memcpy(pKey+1, zName, (size_t)nName);
+  rc = csRecMapFind(cs, &cs->pRefsMapCache, pRoot, pKey, nName+1, &pVal,
+                    &nVal);
+  sqlite3_free(pKey);
+  if( rc==SQLITE_OK && pVal ){
+    const u8 *pAddr, *pPay;
+    int nAddr, nPay;
+    rc = prollyAddrMapDecode(pVal, nVal, &pAddr, &nAddr, &pPay, &nPay);
+    if( rc==SQLITE_OK && nAddr!=2 ) rc = SQLITE_CORRUPT;
+    if( rc==SQLITE_OK ){
+      memcpy(pWorkingSet->data, pAddr+PROLLY_HASH_SIZE, PROLLY_HASH_SIZE);
+      *pFound = 1;
+    }
+  }
+  sqlite3_free(pVal);
+  return rc;
+}
+
 int chunkStoreGetRefsBlob(
   ChunkStore *cs, const ProllyHash *pHash, u8 **ppBlob, int *pnBlob
 ){

@@ -97,8 +97,10 @@ static int mutateDefaultBranch(sqlite3 *db, ChunkStore *cs, void *pArg){
   (void)db;
   rc = chunkStoreFindBranch(cs, zName, &unused);
   if( rc!=SQLITE_OK ) return rc;
-  rc = chunkStoreSetDefaultBranch(cs, zName);
-  if( rc==SQLITE_OK ) cs->refs.bDefaultExplicit = 1;
+  {
+    char *zCopy = sqlite3_mprintf("%s", zName);
+    rc = zCopy ? csRefsSetDefault(cs, zCopy, 1) : SQLITE_NOMEM;
+  }
   return rc;
 }
 
