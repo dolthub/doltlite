@@ -436,5 +436,85 @@ SELECT v FROM t WHERE a = 2 AND b = 25;
 SELECT count(*) FROM t WHERE a = 1;
 "
 
+echo "--- VDBE OP_Column 2-byte/3-byte varints, inline count/sum/total, OP_Copy ---"
+
+oracle "vdbe_varint_column_boundaries" "
+CREATE TABLE t_r(id INTEGER PRIMARY KEY, s TEXT, b BLOB);
+CREATE TABLE t_w(id INTEGER PRIMARY KEY, s TEXT, b BLOB) WITHOUT ROWID;
+INSERT INTO t_r VALUES
+  (1, '', x''),
+  (2, printf('%.*c', 56, 'a'), zeroblob(56)),
+  (3, printf('%.*c', 57, 'b'), zeroblob(57)),
+  (4, printf('%.*c', 58, 'c'), zeroblob(58)),
+  (5, printf('%.*c', 59, 'd'), zeroblob(59)),
+  (6, printf('%.*c', 60, 'e'), zeroblob(60)),
+  (7, printf('%.*c', 120, 'f'), zeroblob(120)),
+  (8, printf('%.*c', 8185, 'g'), zeroblob(8185)),
+  (9, printf('%.*c', 8186, 'h'), zeroblob(8186)),
+  (10, printf('%.*c', 10000, 'i'), zeroblob(10000));
+INSERT INTO t_w SELECT * FROM t_r;
+SELECT id, length(s), substr(s, 1, 2), length(b), typeof(s), typeof(b) FROM t_r ORDER BY id;
+SELECT id, length(s), substr(s, 1, 2), length(b), typeof(s), typeof(b) FROM t_w ORDER BY id;
+SELECT DISTINCT length(s) FROM t_r ORDER BY length(s);
+SELECT length(s), count(*) FROM t_r GROUP BY s ORDER BY length(s);
+"
+
+oracle "vdbe_inline_agg_count_sum_total" "
+CREATE TABLE empty_t(g INT, v);
+SELECT count(*), count(v), typeof(sum(v)), sum(v), typeof(total(v)), total(v) FROM empty_t;
+CREATE TABLE nulls_t(g INT, v);
+INSERT INTO nulls_t VALUES (1, NULL), (1, NULL), (2, NULL);
+SELECT count(*), count(v), typeof(sum(v)), sum(v), typeof(total(v)), total(v) FROM nulls_t;
+SELECT g, count(*), count(v), typeof(sum(v)), sum(v), typeof(total(v)), total(v) FROM nulls_t GROUP BY g ORDER BY g;
+CREATE TABLE mix_t(g INT, v);
+INSERT INTO mix_t VALUES
+  (1, 5), (1, -5), (1, NULL),
+  (2, 10), (2, 20), (2, 1.5),
+  (3, 10), (3, '2.5'),
+  (4, 10), (4, 'abc'),
+  (5, 1.0), (5, 2),
+  (6, 1), (6, 2), (6, 9223372036854775807);
+SELECT g, count(*), count(v), typeof(sum(v)), sum(v), typeof(total(v)), total(v)
+  FROM mix_t WHERE g <= 5 GROUP BY g ORDER BY g;
+SELECT g, count(*), count(v), typeof(total(v)), total(v)
+  FROM mix_t GROUP BY g ORDER BY g;
+SELECT count(DISTINCT g), sum(DISTINCT v) FROM mix_t WHERE g IN (1, 2);
+SELECT count(*) FILTER (WHERE v IS NOT NULL), sum(v) FILTER (WHERE g = 1) FROM mix_t;
+CREATE TABLE win_t(id INT PRIMARY KEY, v INT);
+INSERT INTO win_t VALUES
+  (1, 9223372036854775807),
+  (2, 10),
+  (3, -10),
+  (4, NULL),
+  (5, 7);
+SELECT id,
+  count(*) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+  count(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+  total(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+  FROM win_t ORDER BY id;
+SELECT id,
+  sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+  FROM win_t WHERE id >= 2 ORDER BY id;
+"
+
+oracle_error "vdbe_inline_sum_int64_overflow" "integer overflow" "
+CREATE TABLE ov_t(id INT PRIMARY KEY, v INT);
+INSERT INTO ov_t VALUES (1, 10), (2, 20), (3, 9223372036854775807);
+SELECT sum(v) FROM ov_t;
+"
+
+oracle "vdbe_op_copy_edge_cases" "
+CREATE TABLE cp_t(id INT PRIMARY KEY, g, v);
+INSERT INTO cp_t VALUES
+  (1, 1, 100), (2, 1, 100),
+  (3, 2, 3.14), (4, 2, 3.14),
+  (5, 3, NULL), (6, 3, NULL),
+  (7, 4, ''), (8, 4, ''),
+  (9, 5, printf('%.*c', 120, 'x')), (10, 5, printf('%.*c', 120, 'x')),
+  (11, 6, zeroblob(100)), (12, 6, zeroblob(100));
+SELECT DISTINCT typeof(v), length(v), v FROM cp_t ORDER BY id;
+SELECT g, typeof(v), length(v), count(*) FROM cp_t GROUP BY g, v ORDER BY g;
+"
+
 
 stock_oracle_finish

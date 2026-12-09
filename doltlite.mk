@@ -73,6 +73,19 @@ LIBOBJS0 := $(filter-out vec1.o,$(LIBOBJS0))
 ifeq ($(DOLTLITE_PROLLY),1)
   # A stock build compiles upstream's sources as they are.
   T.cc.sqlite.extras += -Wdeclaration-after-statement
+  # Stabilize hot VDBE/scan loop code alignment on optimized non-size builds.
+  # Skip -Os/-Oz (release CLI size gate), -O0, and wasm/emscripten, and probe
+  # compiler support so older compilers never fail or warn under -Werror.
+  DOLTLITE_ALIGN_FLAGS :=
+  ifeq (,$(filter -Os -Oz -O0,$(CFLAGS)))
+    ifeq (,$(findstring wasm,$(BLAKE3_TARGET_TRIPLE))$(findstring emscripten,$(BLAKE3_TARGET_TRIPLE)))
+      ifeq ($(shell printf 'void f(void){}\n' | $(CC) -x c -O2 -falign-functions=32 -falign-loops=32 -Werror -S - -o - >/dev/null 2>&1 && echo yes),yes)
+        DOLTLITE_ALIGN_FLAGS := -falign-functions=32 -falign-loops=32
+      else ifeq ($(shell printf 'void f(void){}\n' | $(CC) -x c -O2 -falign-functions=32 -Werror -S - -o - >/dev/null 2>&1 && echo yes),yes)
+        DOLTLITE_ALIGN_FLAGS := -falign-functions=32
+      endif
+    endif
+  endif
   LIBOBJS0 := $(filter-out btree.o pager.o wal.o btmutex.o backup.o,$(LIBOBJS0))
   LIBOBJS0 += $(PROLLY_OBJS)
   ifeq ($(DOLTLITE_VEC1),1)
