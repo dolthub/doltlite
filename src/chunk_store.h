@@ -712,4 +712,21 @@ int chunkStoreGetLockFile(ChunkStore *cs, sqlite3_file **ppFile);
 int chunkStoreReadFileHeader(sqlite3_vfs *pVfs, const char *zFilename,
                              u8 *aBuf, int nBuf, int *pRead);
 
+/* File-backed segmented write-buffer helpers (chunk_staging.c). */
+int csGrowWriteBufSeg(ChunkStore *cs, i64 nNeeded);
+void csFileSegReset(ChunkStaging *st, i64 nRetainMax);
+
+static SQLITE_INLINE const u8 *csFileStagingPtr(const ChunkStaging *st, i64 iOff){
+  int lo = 0, hi = st->nMemSeg - 1;
+  if( iOff >= st->iMemBase ) return st->pWriteBuf + (iOff - st->iMemBase);
+  while( lo<=hi ){
+    int mid = lo + (hi - lo)/2;
+    ChunkMemSeg *p = st->aMemSeg[mid];
+    if( iOff < p->iBase ) hi = mid - 1;
+    else if( iOff >= p->iBase + p->n ) lo = mid + 1;
+    else return p->a + (iOff - p->iBase);
+  }
+  return 0;
+}
+
 #endif

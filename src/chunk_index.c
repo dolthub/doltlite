@@ -4,6 +4,7 @@
 #include "chunk_store.h"
 #include "chunk_index.h"
 #include "prolly_hash.h"
+#include "prolly_encoding.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1187,10 +1188,104 @@ int csReadIndex(ChunkStore *cs){
   return SQLITE_OK;
 }
 
+#define CS_INDEX_RADIX_MIN 64
+#define CS_INDEX_INSERTION_MAX 48
+
+static SQLITE_INLINE int csHashCmpTail(const ProllyHash *a, const ProllyHash *b){
+  u64 wa = PROLLY_GET_BE64(a->data + 8);
+  u64 wb = PROLLY_GET_BE64(b->data + 8);
+  if( wa != wb ) return wa < wb ? -1 : 1;
+  {
+    u32 ta = PROLLY_GET_BE32(a->data + 16);
+    u32 tb = PROLLY_GET_BE32(b->data + 16);
+    if( ta != tb ) return ta < tb ? -1 : 1;
+    return 0;
+  }
+}
+
+static SQLITE_INLINE int csHashCmpFast(const ProllyHash *a, const ProllyHash *b){
+  u64 wa = PROLLY_GET_BE64(a->data);
+  u64 wb = PROLLY_GET_BE64(b->data);
+  if( wa != wb ) return wa < wb ? -1 : 1;
+  return csHashCmpTail(a, b);
+}
+
 int csIndexEntryCmp(const void *a, const void *b){
   const ChunkIndexEntry *ea = (const ChunkIndexEntry *)a;
   const ChunkIndexEntry *eb = (const ChunkIndexEntry *)b;
-  return prollyHashCompare(&ea->hash, &eb->hash);
+  return csHashCmpFast(&ea->hash, &eb->hash);
+}
+
+static void csSortEntriesInsertion(ChunkIndexEntry *a, int n){
+  int i;
+  for( i = 1; i < n; i++ ){
+    ChunkIndexEntry key = a[i];
+    u64 k0 = PROLLY_GET_BE64(key.hash.data);
+    int j = i - 1;
+    while( j >= 0 ){
+      u64 j0 = PROLLY_GET_BE64(a[j].hash.data);
+      if( j0 < k0 ) break;
+      if( j0 == k0 && csHashCmpTail(&a[j].hash, &key.hash) <= 0 ) break;
+      a[j + 1] = a[j];
+      j--;
+    }
+    a[j + 1] = key;
+  }
+}
+
+/* 1-pass 256-bucket MSB radix sort on hash.data[0]. Cryptographic BLAKE3
+** hashes distribute uniformly across all 256 buckets, leaving tiny buckets
+** finished by register-hoisted insertion sort; oversized/adversarial buckets
+** fall back to qsort for guaranteed O(N log N). */
+static void csSortPendingRadix(
+  const ChunkIndexEntry *aSrc,
+  ChunkIndexEntry *aDst,
+  int n
+){
+  int aCount[256];
+  int aPos[256];
+  int i, b, sum = 0;
+
+  memset(aCount, 0, sizeof(aCount));
+  for( i = 0; i < n; i++ ){
+    aCount[aSrc[i].hash.data[0]]++;
+  }
+  for( b = 0; b < 256; b++ ){
+    aPos[b] = sum;
+    sum += aCount[b];
+  }
+  for( i = 0; i < n; i++ ){
+    aDst[aPos[aSrc[i].hash.data[0]]++] = aSrc[i];
+  }
+  sum = 0;
+  for( b = 0; b < 256; b++ ){
+    int cnt = aCount[b];
+    if( cnt > 1 ){
+      if( cnt <= CS_INDEX_INSERTION_MAX ){
+        csSortEntriesInsertion(aDst + sum, cnt);
+      }else{
+        qsort(aDst + sum, (size_t)cnt, sizeof(ChunkIndexEntry), csIndexEntryCmp);
+      }
+    }
+    sum += cnt;
+  }
+}
+
+static int csDedupSortedEntries(ChunkIndexEntry *a, int n){
+  int i, nUnique = 1;
+  for( i = 1; i < n; i++ ){
+    if( csHashCmpFast(&a[i].hash, &a[nUnique - 1].hash) == 0 ){
+      if( a[i].offset > a[nUnique - 1].offset ){
+        a[nUnique - 1] = a[i];
+      }
+    }else{
+      if( nUnique != i ){
+        a[nUnique] = a[i];
+      }
+      nUnique++;
+    }
+  }
+  return nUnique;
 }
 
 static int csIndexLowerBound(
@@ -1202,7 +1297,7 @@ static int csIndexLowerBound(
   int hi = nIndex;
   while( lo < hi ){
     int mid = lo + ((hi - lo) >> 1);
-    if( prollyHashCompare(&aIndex[mid].hash, pHash) < 0 ){
+    if( csHashCmpFast(&aIndex[mid].hash, pHash) < 0 ){
       lo = mid + 1;
     }else{
       hi = mid;
@@ -1218,8 +1313,12 @@ int csMergeIndex(
 ){
   i64 nTotal64 = (i64)cs->index.nIndex + (i64)cs->staging.nPending;
   int nTotal;
-  int nPending = cs->staging.nPending;
+  int nOrigPending = cs->staging.nPending;
+  int nPending = nOrigPending;
   ChunkIndexEntry *aMerged;
+  ChunkIndexEntry *aPendingSorted;
+  const ChunkIndexEntry *aBloomSrc;
+  int nBloomSrc;
   int idxPos, pendPos, outPos;
 
   *ppMerged = 0;
@@ -1233,31 +1332,38 @@ int csMergeIndex(
   );
   if( aMerged == 0 ) return SQLITE_NOMEM;
 
-  if( nPending > 1 ){
-    int i, nUnique = 1;
-    qsort(cs->staging.aPending, nPending, sizeof(ChunkIndexEntry),
-          csIndexEntryCmp);
-    for( i = 1; i < nPending; i++ ){
-      if( prollyHashCompare(&cs->staging.aPending[i].hash,
-                            &cs->staging.aPending[nUnique - 1].hash) == 0 ){
-        if( cs->staging.aPending[i].offset > cs->staging.aPending[nUnique - 1].offset ){
-          cs->staging.aPending[nUnique - 1] = cs->staging.aPending[i];
-        }
-      }else{
-        if( nUnique != i ){
-          cs->staging.aPending[nUnique] = cs->staging.aPending[i];
-        }
-        nUnique++;
-      }
+  if( nPending >= CS_INDEX_RADIX_MIN ){
+    aPendingSorted = aMerged + cs->index.nIndex;
+    csSortPendingRadix(cs->staging.aPending, aPendingSorted, nPending);
+    nPending = csDedupSortedEntries(aPendingSorted, nPending);
+    if( cs->index.nIndex == 0 ){
+      csIndexBloomOnMerge(&cs->index, aMerged, nPending, aMerged, nPending);
+      *ppMerged = aMerged;
+      *pnMerged = nPending;
+      return SQLITE_OK;
     }
-    nPending = nUnique;
+    aBloomSrc = cs->staging.aPending;
+    nBloomSrc = nOrigPending;
+  }else{
+    aPendingSorted = cs->staging.aPending;
+    if( nPending > 1 ){
+      if( nPending <= CS_INDEX_INSERTION_MAX ){
+        csSortEntriesInsertion(aPendingSorted, nPending);
+      }else{
+        qsort(aPendingSorted, (size_t)nPending, sizeof(ChunkIndexEntry),
+              csIndexEntryCmp);
+      }
+      nPending = csDedupSortedEntries(aPendingSorted, nPending);
+    }
+    aBloomSrc = aPendingSorted;
+    nBloomSrc = nPending;
   }
 
   if( nPending > 0 && nPending <= 32 ){
     idxPos = 0;
     outPos = 0;
     for( pendPos = 0; pendPos < nPending; pendPos++ ){
-      ChunkIndexEntry *pPending = &cs->staging.aPending[pendPos];
+      const ChunkIndexEntry *pPending = &aPendingSorted[pendPos];
       int found;
       int nCopy;
       int pos = csIndexLowerBound(cs->index.aIndex, cs->index.nIndex, idxPos,
@@ -1265,22 +1371,21 @@ int csMergeIndex(
       nCopy = pos - idxPos;
       if( nCopy > 0 ){
         memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos],
-               nCopy * sizeof(ChunkIndexEntry));
+               (size_t)nCopy * sizeof(ChunkIndexEntry));
         outPos += nCopy;
       }
       found = pos < cs->index.nIndex
-           && prollyHashCompare(&cs->index.aIndex[pos].hash, &pPending->hash)==0;
+           && csHashCmpFast(&cs->index.aIndex[pos].hash, &pPending->hash)==0;
       aMerged[outPos++] = *pPending;
       idxPos = found ? pos + 1 : pos;
     }
     if( idxPos < cs->index.nIndex ){
       int nCopy = cs->index.nIndex - idxPos;
       memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos],
-             nCopy * sizeof(ChunkIndexEntry));
+             (size_t)nCopy * sizeof(ChunkIndexEntry));
       outPos += nCopy;
     }
-    csIndexBloomOnMerge(&cs->index, cs->staging.aPending, nPending,
-                        aMerged, outPos);
+    csIndexBloomOnMerge(&cs->index, aBloomSrc, nBloomSrc, aMerged, outPos);
     *ppMerged = aMerged;
     *pnMerged = outPos;
     return SQLITE_OK;
@@ -1290,22 +1395,33 @@ int csMergeIndex(
   pendPos = 0;
   outPos = 0;
   while( idxPos < cs->index.nIndex && pendPos < nPending ){
-    int cmp = prollyHashCompare(&cs->index.aIndex[idxPos].hash, &cs->staging.aPending[pendPos].hash);
+    int cmp = csHashCmpFast(&cs->index.aIndex[idxPos].hash,
+                            &aPendingSorted[pendPos].hash);
     if( cmp < 0 ){
       aMerged[outPos++] = cs->index.aIndex[idxPos++];
     }else if( cmp > 0 ){
-      aMerged[outPos++] = cs->staging.aPending[pendPos++];
+      aMerged[outPos++] = aPendingSorted[pendPos++];
     }else{
-
-      aMerged[outPos++] = cs->staging.aPending[pendPos++];
+      aMerged[outPos++] = aPendingSorted[pendPos++];
       idxPos++;
     }
   }
-  while( idxPos < cs->index.nIndex ) aMerged[outPos++] = cs->index.aIndex[idxPos++];
-  while( pendPos < nPending ) aMerged[outPos++] = cs->staging.aPending[pendPos++];
+  if( idxPos < cs->index.nIndex ){
+    int nCopy = cs->index.nIndex - idxPos;
+    memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos],
+           (size_t)nCopy * sizeof(ChunkIndexEntry));
+    outPos += nCopy;
+  }
+  if( pendPos < nPending ){
+    int nCopy = nPending - pendPos;
+    if( &aMerged[outPos] != &aPendingSorted[pendPos] ){
+      memmove(&aMerged[outPos], &aPendingSorted[pendPos],
+              (size_t)nCopy * sizeof(ChunkIndexEntry));
+    }
+    outPos += nCopy;
+  }
 
-  csIndexBloomOnMerge(&cs->index, cs->staging.aPending, nPending,
-                      aMerged, outPos);
+  csIndexBloomOnMerge(&cs->index, aBloomSrc, nBloomSrc, aMerged, outPos);
   *ppMerged = aMerged;
   *pnMerged = outPos;
   return SQLITE_OK;
