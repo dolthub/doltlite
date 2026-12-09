@@ -1,0 +1,33 @@
+name: Build release CLI
+description: Build and check the executable shipped in the native packages.
+runs:
+  using: composite
+  steps:
+  - name: Install Linux dependencies
+    if: runner.os == 'Linux'
+    shell: bash
+    run: bash .github/scripts/install-apt-deps.sh build-essential zlib1g-dev
+
+  - name: Install macOS dependencies
+    if: runner.os == 'macOS'
+    shell: bash
+    run: brew install zlib || true
+
+  - name: Install Windows dependencies
+    if: runner.os == 'Windows'
+    uses: msys2/setup-msys2@v2
+    with:
+      msystem: MINGW64
+      install: mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib make tcl
+
+  - name: Build and check release CLI (Unix)
+    if: runner.os != 'Windows'
+    shell: bash
+    run: bash .github/scripts/build-release-cli.sh
+
+  - name: Build and check release CLI (Windows)
+    if: runner.os == 'Windows'
+    shell: msys2 {0}
+    run: |
+      bash .github/scripts/build-release-cli.sh
+      bash test/windows_runtime_dependencies.sh build/release-cli/doltlite.exe

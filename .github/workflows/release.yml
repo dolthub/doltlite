@@ -166,43 +166,29 @@ jobs:
       shell: bash
       run: printf 'v%s\n' "${GITHUB_REF_NAME#v}" > .dolt_release_version
 
-    - name: Install dependencies (Linux)
-      if: runner.os == 'Linux'
-      run: bash .github/scripts/install-apt-deps.sh build-essential zlib1g-dev
+    - uses: ./.github/actions/release-cli
 
-    - name: Install dependencies (macOS)
-      if: runner.os == 'macOS'
-      run: brew install zlib || true
-
-    - name: Configure and build (Unix)
+    - name: Configure and build libraries and remote server (Unix)
       if: runner.os != 'Windows'
       run: |
-        mkdir -p build && cd build
+        cd build
         ../configure
-        cli_flags=
-        if [ "$RUNNER_OS" = macOS ]; then
-          cli_flags="-Os -Wl,-dead_strip"
-        elif [ "$RUNNER_OS" = Linux ]; then
-          cli_flags="-Wl,--gc-sections"
-        fi
         make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" DOLTLITE_SINGLE_FILE=1 \
-          DOLTLITE_CLI_FLAGS="$cli_flags" doltlite doltlite-remotesrv doltlite-lib
+          doltlite-remotesrv doltlite-lib
 
-    - name: Build (Windows / MSYS2)
-      if: runner.os == 'Windows'
-      uses: msys2/setup-msys2@v2
-      with:
-        msystem: MINGW64
-        install: mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib make tcl
-
-    - name: Configure and build (Windows)
+    - name: Configure and build libraries (Windows)
       if: runner.os == 'Windows'
       shell: msys2 {0}
       run: |
-        mkdir -p build && cd build
+        cd build
         ../configure
-        make -j$(nproc) 'T.link=$(T.cc.sqlite) -static' doltlite.exe
         make -j$(nproc) doltlite-lib
+
+    - name: Stage checked CLI
+      shell: bash
+      env:
+        CLI: doltlite${{ matrix.ext }}
+      run: cp "build/release-cli/$CLI" "build/$CLI"
 
     - name: Verify Windows runtime dependencies and column metadata exports
       if: runner.os == 'Windows'
@@ -238,7 +224,7 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         strip --strip-debug \
-          build/doltlite build/doltlite-remotesrv \
+          build/doltlite-remotesrv \
           build/libdoltlite.a build/libdoltlite.so
 
     - name: Package CLI tools (Unix)
@@ -250,7 +236,6 @@ jobs:
         mkdir -p "${DIR}"
         cp build/doltlite${{ matrix.ext }} "${DIR}/"
         cp build/doltlite-remotesrv${{ matrix.ext }} "${DIR}/" 2>/dev/null || true
-        strip "${DIR}/doltlite${{ matrix.ext }}" 2>/dev/null || true
         strip "${DIR}/doltlite-remotesrv${{ matrix.ext }}" 2>/dev/null || true
         zip -r "${DIR}.zip" "${DIR}"
 
@@ -262,7 +247,6 @@ jobs:
         DIR="doltlite-tools-${{ matrix.target }}-${VERSION}"
         mkdir -p "${DIR}"
         cp build/doltlite${{ matrix.ext }} "${DIR}/"
-        strip "${DIR}/doltlite${{ matrix.ext }}" 2>/dev/null || true
         7z a "${DIR}.zip" "${DIR}"
 
     - name: Ad-hoc codesign (macOS)
@@ -270,7 +254,6 @@ jobs:
       run: |
         VERSION=${GITHUB_REF_NAME#v}
         DIR="doltlite-tools-${{ matrix.target }}-${VERSION}"
-        codesign -s - --force "${DIR}/doltlite"
         codesign -s - --force "${DIR}/doltlite-remotesrv"
         # Re-zip with signed binaries
         rm -f "${DIR}.zip"
