@@ -2880,5 +2880,75 @@ int main(void){
   test_multi_edit_leaf_splice_and_dirty_batch();
   test_local_leaf_window_rechunk_equivalence();
 
+  /* Variable-length zero-value leaf run (blobpk index path) + patched L1
+  ** equivalence: verify streaming merge and addLeafRunVarZeroVal produce
+  ** bit-exact canonical roots against item-by-item prollyChunkerAdd. */
+  {
+    ChunkStore cs;
+    ProllyCache cache;
+    ProllyChunker ch;
+    ProllyHash root0, root1, refRoot;
+    ProllyMutMap mm;
+    ProllyMutator mut;
+    u8 key[64];
+    int i, rc;
+    check("var_zero_val: open cs", chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    check("var_zero_val: init cache", prollyCacheInit(&cache, 4*1024*1024)==SQLITE_OK);
+    check("var_zero_val: init ch", prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_BLOBKEY)==SQLITE_OK);
+    for(i=0; i<600; i++){
+      int nK = 12 + (i % 9);
+      memset(key, 'a' + (i % 20), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[nK - 1] = (u8)(i & 0x7f);
+      check("var_zero_val: add0", prollyChunkerAdd(&ch, key, nK, 0, 0)==SQLITE_OK);
+    }
+    check("var_zero_val: fin0", prollyChunkerFinish(&ch)==SQLITE_OK);
+    prollyChunkerGetRoot(&ch, &root0);
+    prollyChunkerFree(&ch);
+
+    check("var_zero_val: mm init", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+    for(i=5; i<600; i+=13){
+      int nK = 12 + (i % 9);
+      memset(key, 'a' + (i % 20), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[nK - 1] = (u8)(i & 0x7f);
+      check("var_zero_val: del", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
+      key[2] ^= 0x40;
+      check("var_zero_val: ins", prollyMutMapInsert(&mm, key, nK, 0, 0, 0)==SQLITE_OK);
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root0;
+    mut.pEdits = &mm; mut.flags = PROLLY_NODE_BLOBKEY;
+    rc = prollyMutateFlush(&mut);
+    check("var_zero_val: flush", rc==SQLITE_OK);
+    root1 = mut.newRoot;
+    prollyMutMapFree(&mm);
+
+    /* Rebuild canonically via cursor scan of root1 into fresh chunker. */
+    {
+      ProllyCursor cur;
+      int res = 0;
+      prollyCursorInit(&cur, &cs, &cache, &root1, PROLLY_NODE_BLOBKEY);
+      check("var_zero_val: init ref", prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_BLOBKEY)==SQLITE_OK);
+      rc = prollyCursorFirst(&cur, &res);
+      while( rc==SQLITE_OK && prollyCursorIsValid(&cur) ){
+        const u8 *pK; int nK;
+        prollyCursorKey(&cur, &pK, &nK);
+        rc = prollyChunkerAdd(&ch, pK, nK, 0, 0);
+        if( rc==SQLITE_OK ) rc = prollyCursorNext(&cur);
+      }
+      prollyCursorClose(&cur);
+      if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+      prollyChunkerGetRoot(&ch, &refRoot);
+      prollyChunkerFree(&ch);
+      check("var_zero_val: canonical root exact",
+            rc==SQLITE_OK && prollyHashCompare(&root1, &refRoot)==0);
+    }
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+  }
+
   return dlTestSummary();
 }

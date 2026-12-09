@@ -59,6 +59,7 @@ struct ProllyCache {
   u32 iClock;
   i64 nWideFull;
   i64 nInternal;
+  i64 nCVByte;
   ProllyCacheEntry lruHead;
   ProllyCacheEntry lruTail;
   ProllyCacheEntry prefixHead;
@@ -86,6 +87,22 @@ void prollyCacheSetChild(ProllyCache *cache, ProllyCacheEntry *pParent,
                          int slot, ProllyCacheEntry *pChild);
 void prollyCacheSetChunkCVs(ProllyCache *cache, ProllyCacheEntry *pEntry,
                             const u8 *aCVs, int nCVs);
+void prollyCacheDemote(ProllyCache *cache, ProllyCacheEntry *entry);
+static SQLITE_INLINE void prollyCacheDemoteIfChanged(
+  ProllyCache *cache, ProllyCacheEntry *pOld, const ProllyHash *pHash
+){
+  if( cache && pOld
+   && memcmp(pOld->hash.data, pHash->data, PROLLY_HASH_SIZE)!=0 ){
+    prollyCacheDemote(cache, pOld);
+  }
+}
+int prollyCacheInitSplicedLeafNode(
+  ProllyNode *pOut, const ProllyNode *pOld, u8 flags,
+  const u8 *pData, int nData, int idx, int isIns, int nInsKey
+);
+const ProllyNode *prollyCacheInitPatchedInternalNode(
+  ProllyNode *pTmp, const ProllyNode *pOld, int idx1, const u8 *pReplaceKey
+);
 
 static SQLITE_INLINE i64 prollyCachePressureLimit(i64 nMaxByte){
   i64 a = nMaxByte - ((nMaxByte + 7) >> 3);
