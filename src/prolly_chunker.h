@@ -122,8 +122,8 @@ int prollyChunkerWriteNodePair(
   ProllyCacheEntry *pOld1, u64 dirty1, const ProllyNode *pParsed1,
   u8 *pData1, int nData1, ProllyHash *pHash1
 );
-int prollyChunkerWriteNodeBatch(
-  ChunkStore *pStore, ProllyCache *pCache,
+int prollyChunkerWriteNodeBatchDirect(
+  ChunkStore *pStore, ProllyCache *pCache, ChunkWriteBatch *pWBatch,
   ProllyWriteNodeItem *aItems, int nItems
 );
 
@@ -220,6 +220,65 @@ int prollyChunkerCommitLocalRechunk(
   const ProllyNode *pParent, ProllyLocalRechunk *pPlan,
   int extraSlot, const ProllyHash *pExtraHash, int extraCountDelta,
   ProllyHash *pOutParentHash
+);
+
+#if defined(__GNUC__) || defined(__clang__)
+static SQLITE_INLINE void prollyChunkerEnsureWeibull(void){
+#if !defined(__wasm__)
+  if( __builtin_expect(
+        __atomic_load_n(&prollyWeibullInitState, __ATOMIC_RELAXED)!=2, 0) ){
+    prollyWeibullEnsureInit();
+  }
+#else
+  if( __builtin_expect(
+        __atomic_load_n(&prollyWeibullInitState, __ATOMIC_ACQUIRE)!=2, 0) ){
+    prollyWeibullEnsureInit();
+  }
+#endif
+}
+
+static SQLITE_INLINE int prollyChunkerWeibullStep(
+  double startW, double endW, u32 hash
+){
+  double d = 1.0 - startW;
+  double diff, lhs;
+  if( d <= 0.0 ) return 1;
+  diff = endW - startW;
+  lhs = (double)hash * d;
+  if( __builtin_expect(lhs > diff * PROLLY_WEIBULL_HI, 1) ) return 0;
+  if( __builtin_expect(lhs < diff * PROLLY_WEIBULL_LO, 0) ) return 1;
+  return prollyWeibullCheckExact(diff, d, hash);
+}
+
+/* Conservative 4-key Weibull window test. When this returns 1, none of the 4
+** keys spanning [startW..endW] can trigger a boundary (100% bit-identical to
+** 4 individual prollyChunkerWeibullStep calls under IEEE-754 monotonicity). */
+static SQLITE_INLINE int prollyChunkerWeibullSkip4(
+  double startW, double endW, u32 hMin
+){
+  double dMin = 1.0 - endW;
+  return dMin > 0.0
+      && (double)hMin * dMin > (endW - startW) * PROLLY_WEIBULL_HI;
+}
+#endif
+
+/* 4-way SIMD XXH32 + conservative 4-key Weibull scan helpers (prolly_xxhash.c). */
+int prollyScanFixedZeroValBoundary(
+  const u8 *pKeyData, int nK, int k, int runEnd, i64 nCurBytes,
+  int *pOutK
+);
+int prollyScanVarZeroValBoundary(
+  const u8 *pKeyOff, const u8 *pKeyData, int k, int runEnd,
+  i64 nCurBytes, u32 *pPrevK, int *pOutK
+);
+int prollyScanEditsDirectChunk(
+  const struct ProllyMutMap *pEdits, int i0, int *pOutEnd,
+  int *pOutItems, i64 *pOutKeyBytes, i64 *pOutValBytes
+);
+int prollyLeafInsertKeepsShapeFast(
+  const ProllyNode *pLeaf, int insIdx,
+  const u8 *pInsKey, int nInsKey, int nInsVal,
+  int requireFinalBoundary
 );
 
 #endif
