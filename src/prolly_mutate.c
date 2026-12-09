@@ -30,8 +30,8 @@ static int prollyNodeKeyFlagsMatch(const ProllyNode *pNode, u8 flags){
 }
 
 static SQLITE_INLINE int nodeHasZeroValues(const ProllyNode *pNode){
-  return pNode->aValOff!=0
-      && PROLLY_GET_U32((const u8*)&pNode->aValOff[pNode->nItems])==0;
+  return pNode->pValOff!=0
+      && prollyNodeOffset(pNode->pValOff, pNode->nItems)==0;
 }
 
 static int parentChildSubtreeCount(
@@ -123,9 +123,9 @@ static int mergeLeaf(
       }
       if( !pEd || j>=(int)pLeaf->nItems ) break;
     }else{
-      u32 off = PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[j]);
+      u32 off = prollyNodeOffset(pLeaf->pKeyOff, j);
       const u8 *pCurKey = pLeaf->pKeyData + off;
-      int nCurKey = (int)(PROLLY_GET_U32((const u8*)&pLeaf->aKeyOff[j+1]) - off);
+      int nCurKey = (int)(prollyNodeOffset(pLeaf->pKeyOff, j+1) - off);
       int cmp = pEd ? prollyKeyCmp(pCurKey, nCurKey, pEd->pKey, pEd->nKey) : -1;
       if( cmp<0 ){
         const u8 *pVal;
@@ -547,7 +547,7 @@ static int buildEditedLeaf(
   int rc = SQLITE_OK, i;
   int bFlat = (pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
             && pLeaf->nValuePrefix==0
-            && (const u8*)pLeaf->aKeyOff==pLeaf->pData + 8);
+            && pLeaf->pKeyOff==pLeaf->pData + 8);
   *ppData = 0; *pnData = 0; *pDirty = 0;
   if( ppParsed ) *ppParsed = 0;
   if( bFlat && ((delIdx>=0 && insIdx<0 && pLeaf->nItems>=2)
@@ -878,7 +878,7 @@ static int prepareSyncSingleOrPair(ProllyMutator *pMut, SyncMutState *pS, int bF
       int cmp = compareEditToCursorKey(pMut, pEd, &pS->cur[0]);
       if( cmp>0 && bRight && idx==(int)pLeaf->nItems - 1 ){
         if( pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
-         && pLeaf->nValuePrefix==0 && (const u8*)pLeaf->aKeyOff==pLeaf->pData + 8
+         && pLeaf->nValuePrefix==0 && pLeaf->pKeyOff==pLeaf->pData + 8
          && !prollyNodeEndsAtBoundary(pLeaf)
          && !prollyNodeAppendWouldSplit(pLeaf, pEd->pKey, pEd->nKey, pEd->nVal) ){
           rc = prollyNodeSpliceLeaf(pLeaf, pMut->flags, (int)pLeaf->nItems, 1,
@@ -1199,7 +1199,7 @@ static int tryReplaceBatchLeafDirect(
   int nChanged = 0, nCopied = 0, i = 0, bLenChanged = 0, rc;
   int bFlat = (pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
             && pLeaf->nValuePrefix==0
-            && (const u8*)pLeaf->aKeyOff==pLeaf->pData + 8);
+            && pLeaf->pKeyOff==pLeaf->pData + 8);
   int bInt = (pLeaf->flags & PROLLY_NODE_INTKEY)!=0;
   u64 lastIntWord = 0, dirty = 0;
   int valBase;
@@ -1260,7 +1260,7 @@ static int tryReplaceBatchLeafDirect(
                                             LEAF_SPLICE_MAX, &nCopied, &dirty);
         if( !pData ) return SQLITE_NOTFOUND;
       }
-      iVal = valBase + (int)PROLLY_GET_U32((const u8*)&pLeaf->aValOff[i]);
+      iVal = valBase + (int)prollyNodeOffset(pLeaf->pValOff, i);
       if( iVal>nCopied ) memcpy(pData+nCopied, pLeaf->pData+nCopied, iVal-nCopied);
       if( nVal>0 ){ memcpy(pData+iVal, pEd->pVal, nVal); dirty |= prollyHashDirtyRange(iVal, nVal); }
       nCopied = iVal + nVal;
