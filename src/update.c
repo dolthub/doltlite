@@ -283,6 +283,183 @@ static void updateFromSelect(
   sqlite3Select(pParse, pSelect, &dest);
   sqlite3SelectDelete(db, pSelect);
 }
+#ifdef DOLTLITE_PROLLY
+/*
+** Close Pass 1 OP_OpenRead cursors on pTab and its indexes once the Pass 1
+** WHERE scan ends in two-pass UPDATE, so they do not keep aOpenCur[root]>1
+** during Pass 2 writes.
+*/
+static void updateCloseWhereReadCursors(
+  Vdbe *v,
+  Table *pTab,
+  int iDb,
+  int iWhereCurStart,
+  int addrWhereStart,
+  int addrWhereEnd
+){
+  int addr;
+  int addrOnceEnd = 0;
+  for(addr=addrWhereStart; addr<addrWhereEnd; addr++){
+    VdbeOp *pOp = sqlite3VdbeGetOp(v, addr);
+    if( pOp->opcode==OP_InitCoroutine || pOp->opcode==OP_Gosub ){
+      break;
+    }
+    if( pOp->opcode==OP_Once ){
+      if( pOp->p2<0 ) break;
+      if( pOp->p2>addrOnceEnd ) addrOnceEnd = pOp->p2;
+      continue;
+    }
+    if( addr<addrOnceEnd ) continue;
+    if( pOp->opcode==OP_OpenRead
+     && pOp->p1>=iWhereCurStart
+     && pOp->p3==iDb
+     && (pOp->p5 & OPFLAG_P2ISREG)==0
+     && pOp->p2>0
+    ){
+      int iCur = pOp->p1;
+      int iRoot = pOp->p2;
+      int bMatch = (iRoot==(int)pTab->tnum);
+      if( !bMatch ){
+        Index *pIdx;
+        for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+          if( (int)pIdx->tnum==iRoot ){
+            bMatch = 1;
+            break;
+          }
+        }
+      }
+      if( bMatch ){
+        int a2, bDup = 0;
+        for(a2=addrWhereStart; a2<addr; a2++){
+          VdbeOp *pPrev = sqlite3VdbeGetOp(v, a2);
+          if( pPrev->opcode==OP_OpenRead && pPrev->p1==iCur ){
+            bDup = 1;
+            break;
+          }
+        }
+        if( !bDup ){
+          sqlite3VdbeAddOp1(v, OP_Close, iCur);
+        }
+      }
+    }
+  }
+}
+
+/*
+** Plan pre-affinity register reuse for secondary-index deletion in UPDATE.
+** Returns 1 if at least one column register is cached in aOldReg[0..63].
+*/
+static int updatePlanOldIdxColReuse(
+  Parse *pParse,
+  Table *pTab,
+  Index *pPk,
+  const int *aRegIdx,
+  const int *aXRef,
+  int regOld,
+  int aOldReg[64]
+){
+  Index *pIdx;
+  int i, bHasReuse = 0;
+  memset(aOldReg, 0, sizeof(int)*64);
+  for(i=0, pIdx=pTab->pIndex; pIdx; i++, pIdx=pIdx->pNext){
+    int j, nCol;
+    if( aRegIdx[i]==0 || pIdx==pPk ) continue;
+    nCol = pIdx->uniqNotNull && sqlite3IndexIsUniqueForQuery(pParse->db, pIdx)
+         ? pIdx->nKeyCol : pIdx->nColumn;
+    for(j=0; j<nCol; j++){
+      int iTabCol = pIdx->aiColumn[j];
+      Column *pCol;
+      if( iTabCol<0 || iTabCol>=64 || iTabCol==pTab->iPKey ) continue;
+      if( aOldReg[iTabCol]>0 ) continue;
+      pCol = &pTab->aCol[iTabCol];
+      if( (pCol->colFlags & COLFLAG_GENERATED)!=0 ) continue;
+      if( pCol->affinity==SQLITE_AFF_REAL ) continue;
+      if( regOld>0 && (pCol->colFlags & COLFLAG_PRIMKEY)!=0 ){
+        aOldReg[iTabCol] = regOld + sqlite3TableColumnToStorage(pTab, iTabCol);
+        bHasReuse = 1;
+      }else if( aXRef[iTabCol]<0 ){
+        aOldReg[iTabCol] = regOld>0
+            ? regOld + sqlite3TableColumnToStorage(pTab, iTabCol)
+            : ++pParse->nMem;
+        bHasReuse = 1;
+      }
+    }
+  }
+  return bHasReuse;
+}
+
+/*
+** Variant of sqlite3GenerateRowIndexDelete() that reuses already-loaded
+** pre-affinity old column registers from aOldReg[] via OP_SCopy instead of
+** re-decoding the same columns from iDataCur with OP_Column.
+*/
+static void updateGenerateRowIndexDelete(
+  Parse *pParse,
+  Table *pTab,
+  int iDataCur,
+  int iIdxCur,
+  int *aRegIdx,
+  const int aOldReg[64]
+){
+  int i;
+  int r1 = -1;
+  int nPriorCol = 0;
+  Index *pIdx;
+  Index *pPrior = 0;
+  Vdbe *v = pParse->pVdbe;
+  Index *pPk = HasRowid(pTab) ? 0 : sqlite3PrimaryKeyIndex(pTab);
+  for(i=0, pIdx=pTab->pIndex; pIdx; i++, pIdx=pIdx->pNext){
+    int p3 = 0;
+    int iPartIdxLabel = 0;
+    int j, nCol, regBase;
+    assert( iIdxCur+i!=iDataCur || pPk==pIdx );
+    if( aRegIdx!=0 && aRegIdx[i]==0 ) continue;
+    if( pIdx==pPk ) continue;
+    VdbeModuleComment((v, "GenRowIdxDel for %s", pIdx->zName));
+    if( pIdx->pPartIdxWhere ){
+      iPartIdxLabel = sqlite3VdbeMakeLabel(pParse);
+      pParse->iSelfTab = iDataCur + 1;
+      sqlite3ExprIfFalseDup(pParse, pIdx->pPartIdxWhere, iPartIdxLabel,
+                            SQLITE_JUMPIFNULL);
+      pParse->iSelfTab = 0;
+      pPrior = 0;
+    }
+    nCol = pIdx->uniqNotNull && sqlite3IndexIsUniqueForQuery(pParse->db, pIdx)
+         ? pIdx->nKeyCol : pIdx->nColumn;
+    regBase = sqlite3GetTempRange(pParse, nCol);
+    if( pPrior && (regBase!=r1 || pPrior->pPartIdxWhere) ) pPrior = 0;
+    for(j=0; j<nCol; j++){
+      int iTabCol = pIdx->aiColumn[j];
+      if( pPrior && j<nPriorCol
+       && pPrior->aiColumn[j]==iTabCol && iTabCol!=XN_EXPR
+      ){
+        continue;
+      }
+      if( iTabCol>=0 && iTabCol<64 && aOldReg[iTabCol]>0 ){
+        sqlite3VdbeAddOp2(v, OP_SCopy, aOldReg[iTabCol], regBase+j);
+      }else{
+        sqlite3ExprCodeLoadIndexColumn(pParse, pIdx, iDataCur, j, regBase+j);
+        if( iTabCol>=0
+         && (pIdx->pTable->aCol[iTabCol].colFlags & COLFLAG_VIRTUAL)==0
+        ){
+          sqlite3VdbeDeletePriorOpcode(v, OP_RealAffinity);
+        }
+      }
+    }
+    sqlite3ReleaseTempRange(pParse, regBase, nCol);
+    r1 = regBase;
+    nPriorCol = nCol;
+    if( pIdx->bHasExpr && aRegIdx ){
+      p3 = aRegIdx[i];
+    }
+    sqlite3VdbeAddOp3(v, OP_IdxDelete, iIdxCur+i, r1, p3);
+    sqlite3VdbeChangeP4(v, -1, (const char*)pIdx, P4_INDEX);
+    sqlite3VdbeChangeP5(v, nCol);
+    sqlite3ResolvePartIdxLabel(pParse, iPartIdxLabel);
+    pPrior = pIdx;
+  }
+}
+#endif
 
 /*
 ** Process an UPDATE statement.
@@ -363,6 +540,10 @@ void sqlite3Update(
   int iProbeCur = -1;    /* Separate read cursor for non-clobbering NoConflict */
   int addrCnstStart = 0; /* First opcode of sqlite3GenerateConstraintChecks() */
   int bSkipReseek = 0;   /* True if iDataCur stayed on the old row */
+  int iWhereCurStart = 0;/* First cursor opened by Pass 1 sqlite3WhereBegin() */
+  int addrWhereStart = 0;/* First opcode of Pass 1 sqlite3WhereBegin() */
+  int bHasOldReuse = 0;  /* True if aOldReg[] caches columns for IdxDelete */
+  int aOldReg[64];       /* Pre-affinity old-value register per table column */
 #endif
 
   memset(&sContext, 0, sizeof(sContext));
@@ -639,6 +820,12 @@ void sqlite3Update(
     }
     regNew = pParse->nMem + 1;
     pParse->nMem += pTab->nCol;
+#ifdef DOLTLITE_PROLLY
+    if( !isView && (tmask & TRIGGER_BEFORE)==0 && !bReplace ){
+      bHasOldReuse = updatePlanOldIdxColReuse(
+          pParse, pTab, pPk, aRegIdx, aXRef, regOld, aOldReg);
+    }
+#endif
   }
 
   /* Start the view context. */
@@ -762,6 +949,10 @@ void sqlite3Update(
       ){
         flags |= WHERE_ONEPASS_MULTIROW;
       }
+#ifdef DOLTLITE_PROLLY
+      iWhereCurStart = pParse->nTab;
+      addrWhereStart = sqlite3VdbeCurrentAddr(v);
+#endif
       pWInfo = sqlite3WhereBegin(pParse, pTabList, pWhere,0,0,0,flags,iIdxCur);
       if( pWInfo==0 ) goto update_cleanup;
 
@@ -826,6 +1017,12 @@ void sqlite3Update(
   if( pUpsert==0 ){
     if( nChangeFrom==0 && eOnePass!=ONEPASS_MULTI ){
       sqlite3WhereEnd(pWInfo);
+#ifdef DOLTLITE_PROLLY
+      if( eOnePass==ONEPASS_OFF && !isView && !db->mallocFailed ){
+        updateCloseWhereReadCursors(v, pTab, iDb, iWhereCurStart,
+                                    addrWhereStart, sqlite3VdbeCurrentAddr(v));
+      }
+#endif
     }
 
     if( !isView ){
@@ -946,6 +1143,19 @@ void sqlite3Update(
     for(i=0; i<pTab->nCol; i++){
       u32 colFlags = pTab->aCol[i].colFlags;
       k = sqlite3TableColumnToStorage(pTab, i) + regOld;
+#ifdef DOLTLITE_PROLLY
+      if( oldmask==0xffffffff
+       || (i<32 && (oldmask & MASKBIT32(i))!=0)
+       || (colFlags & COLFLAG_PRIMKEY)!=0
+       || (bHasOldReuse && i<64 && aOldReg[i]==k)
+      ){
+        testcase(  oldmask!=0xffffffff && i==31 );
+        sqlite3ExprCodeGetColumnOfTable(v, pTab, iDataCur, i, k);
+        if( bHasOldReuse && i<64 && aOldReg[i]==k ) bFinishSeek = 0;
+      }else{
+        sqlite3VdbeAddOp2(v, OP_Null, 0, k);
+      }
+#else
       if( oldmask==0xffffffff
        || (i<32 && (oldmask & MASKBIT32(i))!=0)
        || (colFlags & COLFLAG_PRIMKEY)!=0
@@ -955,6 +1165,7 @@ void sqlite3Update(
       }else{
         sqlite3VdbeAddOp2(v, OP_Null, 0, k);
       }
+#endif
     }
     if( chngRowid==0 && pPk==0 ){
 #ifdef SQLITE_ALLOW_ROWID_IN_VIEW
@@ -1023,8 +1234,21 @@ void sqlite3Update(
         */
         testcase( i==31 );
         testcase( i==32 );
+#ifdef DOLTLITE_PROLLY
+        if( bHasOldReuse && i<64 && aOldReg[i]>0 ){
+          if( regOld==0 ){
+            sqlite3ExprCodeGetColumnOfTable(v, pTab, iDataCur, i, aOldReg[i]);
+            bFinishSeek = 0;
+          }
+          sqlite3VdbeAddOp2(v, OP_SCopy, aOldReg[i], k);
+        }else{
+          sqlite3ExprCodeGetColumnOfTable(v, pTab, iDataCur, i, k);
+          bFinishSeek = 0;
+        }
+#else
         sqlite3ExprCodeGetColumnOfTable(v, pTab, iDataCur, i, k);
         bFinishSeek = 0;
+#endif
       }else{
         sqlite3VdbeAddOp2(v, OP_Null, 0, k);
       }
@@ -1162,7 +1386,16 @@ void sqlite3Update(
     }
 
     /* Delete the index entries associated with the current record.  */
+#ifdef DOLTLITE_PROLLY
+    if( !bReplace && bHasOldReuse ){
+      updateGenerateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur,
+                                   aRegIdx, aOldReg);
+    }else{
+      sqlite3GenerateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur, aRegIdx, -1);
+    }
+#else
     sqlite3GenerateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur, aRegIdx, -1);
+#endif
 
     /* We must run the OP_FinishSeek opcode to resolve a prior
     ** OP_DeferredSeek if there is any possibility that there have been
