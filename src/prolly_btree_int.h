@@ -343,6 +343,7 @@ struct Btree {
   u8 bSchemaChangedTxn;
   u8 bMasterRootChangedTxn;
   u8 bTxnWrote;
+  u8 bHasDeferredVerify;
   u8 bTxnCheckout;
   /* Branches an in-transaction checkout left with uncommitted writes, and
   ** the catalog the session arrived on. Each entry is the name, a tab, the
@@ -557,7 +558,10 @@ struct BtCursor {
   int nMmMissKey;
   i64 mmMissIntKey;
   u32 mmMissGeneration;
-  u8 aSeekSortKey[40];
+  u32 mmMissKeyHash;
+  int mmMissHashSlot;
+  u32 mmMissHashGen;
+  u8 aSeekSortKey[64];
   u8 aCompareSortKey[40];
   u8 mmActive;
   u8 mmPhysActive;
@@ -576,6 +580,13 @@ struct BtCursor {
 
   Pgno countedOpenCurRoot;
   int cachedCatIdx;
+  Pgno syncParentRoot;
+  int syncParentCatIdx;
+  u8 syncParentChecked;
+  u8 syncParentIsInt;
+  u8 syncParentPkCol;
+  u8 bNextInsertLockstep;
+  u8 aSyncPkColIdx[4];
   Table *pCachedTab;
   Schema *pCachedSchema;
   int cachedSchemaCookie;
@@ -617,18 +628,30 @@ static inline void removeTable(Btree *p, Pgno iTable){
 }
 void clearMergeCursorState(BtCursor *pCur);
 
+static SQLITE_INLINE void tableEntryBumpFlushEpoch(struct TableEntry *pTE){
+  if( pTE ){
+    pTE->flushEpoch++;
+    if( pTE->flushEpoch==0 ) pTE->flushEpoch = 1;
+  }
+}
+
 static SQLITE_INLINE void tableEntryFreePending(struct TableEntry *pTE){
   if( pTE && pTE->pPending ){
     ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
     prollyMutMapFree(pMap);
     sqlite3_free(pMap);
     pTE->pPending = 0;
+    tableEntryBumpFlushEpoch(pTE);
   }
 }
 
 static inline void resetCursorTransientState(BtCursor *pC){
   pC->pMutMap = 0;
   pC->cachedCatIdx = -1;
+  pC->syncParentRoot = 0;
+  pC->syncParentCatIdx = -1;
+  pC->syncParentChecked = 0;
+  pC->bNextInsertLockstep = 0;
   pC->cachedTabValid = 0;
   pC->pCachedTab = 0;
   pC->pCachedSchema = 0;
@@ -897,8 +920,13 @@ void doltliteBtreeCarryNocaseNulMemo(struct TableEntry*, ProllyMutMap*,
 int doltliteBtreeNocaseNulInsert(BtCursor*, const u8*, int);
 void doltliteBtreeDropOrderMemos(Btree*);
 int flushAllPending(Btree*, BtShared*, Pgno);
+int prollyPrepareCursorWrite(BtCursor *pCur);
+int prollyFlushAndRebindAfterDelete(BtCursor *pCur);
+int prollyVerifyMutMapDeletes(BtShared *pBt, const ProllyHash *pRoot,
+                              u8 flags, ProllyMutMap *pMap);
 void doltliteBtreeReleasePresence(Btree *p);
 int flushDeferredEdits(Btree*, BtShared*);
+int flushDeferredEditsBatch(Btree*, BtShared*);
 int saveAllCursors(Btree*, BtShared*, Pgno, BtCursor*);
 int saveCursorPosition(BtCursor*);
 int restoreCursorPosition(BtCursor*, int*);
@@ -974,6 +1002,10 @@ static SQLITE_INLINE int prollyMutateTableRoot(
 ){
   ProllyMutator mut;
   int rc;
+  if( pEdits && pEdits->nNeedVerify>0 ){
+    rc = prollyVerifyMutMapDeletes(pBt, pOldRoot, flags, pEdits);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   memset(&mut, 0, sizeof(mut));
   mut.pStore = pBt->pStore;
   mut.pCache = &pBt->cache;
@@ -1104,6 +1136,261 @@ static SQLITE_INLINE u64 prollyLoadBE64(const u8 *p){
   return ((u64)p[0]<<56) | ((u64)p[1]<<48) | ((u64)p[2]<<40) | ((u64)p[3]<<32)
        | ((u64)p[4]<<24) | ((u64)p[5]<<16) | ((u64)p[6]<<8)  | (u64)p[7];
 #endif
+}
+
+static SQLITE_INLINE u32 prollyLoadBE32(const u8 *p){
+  u32 v;
+  memcpy(&v, p, 4);
+#if defined(__GNUC__) || defined(__clang__)
+# if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+  return __builtin_bswap32(v);
+# elif defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+  return v;
+# else
+  return ((u32)p[0]<<24) | ((u32)p[1]<<16) | ((u32)p[2]<<8) | (u32)p[3];
+# endif
+#else
+  return ((u32)p[0]<<24) | ((u32)p[1]<<16) | ((u32)p[2]<<8) | (u32)p[3];
+#endif
+}
+
+static SQLITE_INLINE void prollyRecordTableSeekMissBlob(
+  BtCursor *pCur, struct TableEntry *pTE, const u8 *pKey, int nKey
+){
+  ProllyMutMap *pMap;
+  if( !pCur->isTableRoot || !pTE || nKey<=0 || nKey>64 ) return;
+  pMap = (ProllyMutMap*)pTE->pPending;
+  if( !pMap || (pCur->mmExactMiss && pCur->mmMissGeneration!=pMap->generation) ) return;
+  if( !pCur->mmExactMiss && pMap->nEntries>0 ) return;
+  pMap->seekMissKind = 1;
+  pMap->nSeekMissKey = (u8)nKey;
+  pMap->seekMissGen = pMap->generation;
+  pMap->seekMissToken = ++pMap->seekTokenSeq;
+  memcpy(pMap->aSeekMissKey, pKey, (size_t)nKey);
+}
+
+static SQLITE_INLINE void prollyRecordTableProbeMissBlob(
+  BtCursor *pCur, struct TableEntry *pTE, const u8 *pKey, int nKey
+){
+  ProllyMutMap *pMap;
+  if( !pCur->isTableRoot || !pTE || nKey<=0 || nKey>64 ) return;
+  pMap = (ProllyMutMap*)pTE->pPending;
+  if( !pMap || (pCur->mmExactMiss && pCur->mmMissGeneration!=pMap->generation) ) return;
+  if( !pCur->mmExactMiss && pMap->nEntries>0 ) return;
+  pMap->probeMissKind = 1;
+  pMap->nProbeMissKey = (u8)nKey;
+  pMap->probeMissGen = pMap->generation;
+  pMap->probeMissToken = ++pMap->seekTokenSeq;
+  pMap->probeMissKeyHash = pCur->mmExactMiss ? pCur->mmMissKeyHash : 0;
+  pMap->probeMissHashSlot = pCur->mmExactMiss ? pCur->mmMissHashSlot : -1;
+  pMap->probeMissHashGen = pCur->mmExactMiss ? pCur->mmMissHashGen : 0;
+  memcpy(pMap->aProbeMissKey, pKey, (size_t)nKey);
+  if( nKey>=8 ){
+    pMap->probeMissPrefix = prollyLoadBE64(pKey);
+  }else{
+    u64 r = 0;
+    int i;
+    for(i=0; i<nKey; i++) r |= (u64)pKey[i] << (56 - i*8);
+    pMap->probeMissPrefix = r;
+  }
+}
+
+static SQLITE_INLINE void prollyRecordTableSeekMissInt(
+  struct TableEntry *pTE, i64 intKey
+){
+  ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+  if( !pMap ) return;
+  pMap->seekMissKind = 2;
+  pMap->seekMissGen = pMap->generation;
+  pMap->seekMissToken = ++pMap->seekTokenSeq;
+  pMap->seekMissIntKey = intKey;
+}
+
+static SQLITE_INLINE void prollyRecordTableProbeMissInt(
+  struct TableEntry *pTE, i64 intKey, u32 keyHash, int hashSlot, u32 hashGen
+){
+  ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+  if( !pMap ) return;
+  pMap->probeMissKind = 2;
+  pMap->probeMissGen = pMap->generation;
+  pMap->probeMissToken = ++pMap->seekTokenSeq;
+  pMap->probeMissIntKey = intKey;
+  pMap->probeMissPrefix = ((u64)intKey) ^ ((u64)1 << 63);
+  pMap->probeMissKeyHash = keyHash;
+  pMap->probeMissHashSlot = hashSlot;
+  pMap->probeMissHashGen = hashGen;
+}
+
+static SQLITE_INLINE struct TableEntry *syncParentTableEntry(BtCursor *pCur){
+  Catalog *cat = &pCur->pBtree->cat;
+  int idx = pCur->syncParentCatIdx;
+  if( idx>=0 && idx<cat->n && cat->a[idx].iTable==pCur->syncParentRoot ){
+    return &cat->a[idx];
+  }
+  {
+    struct TableEntry *pTE = catFind(cat, pCur->syncParentRoot);
+    pCur->syncParentCatIdx = pTE ? (int)(pTE - cat->a) : -1;
+    return pTE;
+  }
+}
+
+static SQLITE_INLINE int syncPkMatchesKey(
+  const BtCursor *pCur, const Mem *aMem, int nField,
+  const u8 *aKey, const u16 *aOff,
+  const u8 *pMissKey, int nMissKey, i64 missIntKey
+){
+  if( pCur->syncParentIsInt ){
+    int m = (int)pCur->aSyncPkColIdx[0];
+    return aMem && m<nField && (aMem[m].flags & MEM_Int)!=0
+        && aMem[m].u.i==missIntKey;
+  }
+  if( !aOff || nMissKey<=0 ) return 0;
+  {
+    int j, pos = 0, nPk = (int)pCur->syncParentPkCol;
+    for(j=0; j<nPk; j++){
+      int m = (int)pCur->aSyncPkColIdx[j];
+      int len;
+      if( m>=nField ) return 0;
+      len = (int)(aOff[m+1] - aOff[m]);
+      if( pos+len>nMissKey || memcmp(pMissKey+pos, aKey+aOff[m], (size_t)len)!=0 ){
+        return 0;
+      }
+      pos += len;
+    }
+    return pos==nMissKey;
+  }
+}
+
+static SQLITE_INLINE int prollyTryProbeMissInsertBlob(
+  BtCursor *pCur, const u8 *pSortKey, int nSortKey,
+  const u8 *pVal, int nVal, int flags,
+  ProllyMutMapEntry **ppEntry, int *pbDone
+){
+  ProllyMutMap *pMap = pCur->pMutMap;
+  *pbDone = 0;
+  if( !pMap || pMap->probeMissKind!=1 || pMap->probeMissGen!=pMap->generation
+   || (int)pMap->nProbeMissKey!=nSortKey
+   || memcmp(pMap->aProbeMissKey, pSortKey, (size_t)nSortKey)!=0 ){
+    return SQLITE_OK;
+  }
+  if( flags & BTREE_SAVEPOSITION ) pMap->preferSorted = 0;
+  *pbDone = 1;
+  return prollyMutMapInsertAbsentGetEntryHint(
+      pMap, pSortKey, nSortKey, 0, pVal, nVal,
+      pMap->probeMissKeyHash, pMap->probeMissHashSlot, pMap->probeMissHashGen,
+      ppEntry);
+}
+
+static SQLITE_INLINE int prollyTryProbeMissInsertInt(
+  BtCursor *pCur, i64 intKey, const u8 *pVal, int nVal,
+  ProllyMutMapEntry **ppEntry, int *pbDone
+){
+  ProllyMutMap *pMap = pCur->pMutMap;
+  *pbDone = 0;
+  if( !pMap || pMap->probeMissKind!=2 || pMap->probeMissGen!=pMap->generation
+   || pMap->probeMissIntKey!=intKey ){
+    return SQLITE_OK;
+  }
+  *pbDone = 1;
+  return prollyMutMapInsertAbsentGetEntryHint(
+      pMap, NULL, 0, intKey, pVal, nVal,
+      pMap->probeMissKeyHash, pMap->probeMissHashSlot, pMap->probeMissHashGen,
+      ppEntry);
+}
+
+static SQLITE_INLINE void prollyBindSyncedIndexMap(BtCursor *pCur, ProllyMutMap *pMap){
+  struct TableEntry *pTabTE;
+  ProllyMutMap *pTabMap;
+  if( !pMap || !pCur->syncParentRoot ) return;
+  pTabTE = syncParentTableEntry(pCur);
+  if( !pTabTE ) return;
+  if( pTabTE->flushEpoch==0 ) pTabTE->flushEpoch = 1;
+  pTabMap = (ProllyMutMap*)pTabTE->pPending;
+  pMap->syncTableRoot = pTabTE->iTable;
+  pMap->syncTableEpoch = pTabTE->flushEpoch;
+  pMap->syncTabClearEpoch = pTabMap ? pTabMap->clearEpoch : 0;
+}
+
+int prollyTrySyncedIndexDelete(
+  BtCursor *pCur, struct TableEntry *pTE,
+  const Mem *aKeyMem, int nField,
+  const u8 *aKey, int nKey, const u16 *aOff,
+  int bCanDefer, int *pbDone, int *pRes
+);
+int prollyTrySyncedIndexInsert(
+  BtCursor *pCur, const BtreePayload *pPayload,
+  const u8 *pSortKey, int nSortKey, const u16 *aOff, int nOffField,
+  const u8 *pVal, int nVal,
+  ProllyMutMapEntry **ppEntry, int *pbDone
+);
+
+static SQLITE_INLINE int sortKeyFromMemBinaryAscOffs(
+  const Mem *aMem, int nField, u8 enc,
+  u8 *pOut, int nCap, int *pnOut, u16 *aOff
+){
+  u8 *d = pOut;
+  u8 *pOutEnd = pOut + nCap;
+  int i;
+  for(i = 0; i < nField; i++){
+    const Mem *pM = &aMem[i];
+    u16 flags = pM->flags;
+    if( aOff ) aOff[i] = (u16)(d - pOut);
+    if( flags & MEM_Null ){
+      if( pOutEnd - d < 1 ) return SQLITE_NOTFOUND;
+      *d++ = SORTKEY_NULL;
+      continue;
+    }
+    if( (flags & (MEM_Real|MEM_IntReal|MEM_Zero))!=0 ){
+      return SQLITE_NOTFOUND;
+    }
+    if( flags & MEM_Int ){
+      if( !sortKeyInt64FitsExact(pM->u.i) || pOutEnd - d < 9 ){
+        return SQLITE_NOTFOUND;
+      }
+      sortKeyWriteExactInt64(pM->u.i, d);
+      d += 9;
+    }else if( flags & (MEM_Str|MEM_Blob) ){
+      const u8 *s, *sEnd;
+      int n = pM->n;
+      if( (flags & MEM_Str)!=0 && pM->enc!=enc ) return SQLITE_NOTFOUND;
+      if( n < 0 || (n > 0 && pM->z == 0) || pOutEnd - d < n + 3 ){
+        return SQLITE_NOTFOUND;
+      }
+      *d++ = (flags & MEM_Str) ? SORTKEY_TEXT : SORTKEY_BLOB;
+      s = (const u8*)pM->z;
+      sEnd = s + n;
+      while( s + 8 <= sEnd ){
+        u64 w;
+        memcpy(&w, s, 8);
+        if( (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL ) break;
+        memcpy(d, &w, 8);
+        s += 8; d += 8;
+      }
+      while( s < sEnd ){
+        u8 b = *s++;
+        if( b == 0x00 ){
+          if( pOutEnd - d < 4 ) return SQLITE_NOTFOUND;
+          d[0] = 0x00; d[1] = 0x01; d += 2;
+        }else{
+          if( pOutEnd - d < 3 ) return SQLITE_NOTFOUND;
+          *d++ = b;
+        }
+      }
+      d[0] = 0x00; d[1] = 0x00; d += 2;
+    }else{
+      return SQLITE_NOTFOUND;
+    }
+  }
+  if( aOff ) aOff[nField] = (u16)(d - pOut);
+  *pnOut = (int)(d - pOut);
+  return SQLITE_OK;
+}
+
+static SQLITE_INLINE int sortKeyFromMemBinaryAscLocal(
+  const Mem *aMem, int nField, u8 enc,
+  u8 *pOut, int nCap, int *pnOut
+){
+  return sortKeyFromMemBinaryAscOffs(aMem, nField, enc, pOut, nCap, pnOut, 0);
 }
 
 static SQLITE_INLINE int prollyBytesCmpFast(const u8 *pA, const u8 *pB, int n){

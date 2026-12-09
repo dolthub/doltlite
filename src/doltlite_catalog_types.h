@@ -63,6 +63,7 @@ struct TableEntry {
   u8 orderedPlanMask;
   u8 bHasMaxInsertedRowid;
   i64 iMaxInsertedRowid;
+  u32 flushEpoch;
   char *zName;
   struct ProllyMutMap *pPending;
 };

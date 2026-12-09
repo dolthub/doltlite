@@ -26456,6 +26456,674 @@ static void run_lazy_shared_rowid_seq_and_pending_bitmask(void){
   removeDbFiles(zPath);
 }
 
+static void run_update_pk_noconflict_skip_and_stack_unpacked(void){
+  sqlite3 *db = 0;
+  char zPath[256];
+
+  printf("=== Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "test_update_pk_noconflict_skip");
+  removeDbFiles(zPath);
+
+  check("upk_open", open_db(zPath, &db)==SQLITE_OK);
+
+  /* 1) Disjoint-range PK update on TEXT PK, BLOB PK, composite PK & WITHOUT ROWID */
+  check("upk_schema", execSql(db,
+    "CREATE TABLE t_txt(id TEXT PRIMARY KEY, seq INT, grp INT, v INT);"
+    "CREATE INDEX t_txt_g ON t_txt(grp);"
+    "CREATE INDEX t_txt_gv ON t_txt(grp, v);"
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<50) "
+    "INSERT INTO t_txt SELECT printf('%016x', x), x, x%5, x*10 FROM c;"
+    "CREATE TABLE t_comp(k1 TEXT, k2 INT, v INT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;"
+    "CREATE INDEX t_comp_v ON t_comp(v);"
+    "INSERT INTO t_comp VALUES('a',1,10),('b',2,20),('c',3,30);"
+    "CREATE TABLE t_blob(id BLOB PRIMARY KEY, v INT);"
+    "CREATE INDEX t_blob_v ON t_blob(v);"
+    "INSERT INTO t_blob VALUES(X'00000001',1),(X'00000002',2),(X'00000003',3);")==SQLITE_OK);
+
+  check("upk_disjoint_txt", execSql(db,
+    "UPDATE t_txt SET id = printf('%016x', seq+1000) WHERE grp < 3;")==SQLITE_OK);
+  check("upk_disjoint_txt_cnt",
+        queryInt64(db, "SELECT count(*) FROM t_txt WHERE id >= '00000000000003e9'")==30);
+  check("upk_disjoint_comp", execSql(db,
+    "UPDATE t_comp SET k1 = k1 || '_new', k2 = k2 + 10;")==SQLITE_OK);
+  check("upk_disjoint_comp_sum",
+        queryInt64(db, "SELECT sum(k2) FROM t_comp")==36);
+  check("upk_disjoint_blob", execSql(db,
+    "UPDATE t_blob SET id = unhex('00000000' || hex(id));")==SQLITE_OK);
+  check("upk_disjoint_blob_cnt",
+        queryInt64(db, "SELECT count(*) FROM t_blob WHERE length(id)=8")==3);
+
+  /* 2) All conflict modes: ABORT, FAIL, IGNORE, REPLACE, ROLLBACK */
+  check("upk_conf_tbl", execSql(db,
+    "CREATE TABLE t_conf(id TEXT PRIMARY KEY, u INT UNIQUE, v INT);"
+    "INSERT INTO t_conf VALUES('k1',10,1),('k2',20,2),('k3',30,3);")==SQLITE_OK);
+
+  /* Self-referential PK collision with ABORT (rolls back statement) */
+  check("upk_abort_err",
+        execSql(db, "UPDATE OR ABORT t_conf SET id = 'k' || (v+1);")!=SQLITE_OK);
+  check("upk_abort_unchanged",
+        strcmp(queryScalarText(db, "SELECT group_concat(id,',') FROM (SELECT id FROM t_conf ORDER BY id)"),
+               "k1,k2,k3")==0);
+
+  /* Self-referential PK collision with IGNORE (only k3->k4 succeeds) */
+  check("upk_ignore_ok",
+        execSql(db, "UPDATE OR IGNORE t_conf SET id = 'k' || (v+1);")==SQLITE_OK);
+  check("upk_ignore_res",
+        strcmp(queryScalarText(db, "SELECT group_concat(id,',') FROM (SELECT id FROM t_conf ORDER BY id)"),
+               "k1,k2,k4")==0);
+
+  /* Self-referential PK collision with REPLACE (falls back cleanly to reseek) */
+  check("upk_replace_ok",
+        execSql(db, "UPDATE OR REPLACE t_conf SET id = 'k2' WHERE id = 'k1';")==SQLITE_OK);
+  check("upk_replace_cnt",
+        queryInt64(db, "SELECT count(*) FROM t_conf")==2);
+  check("upk_replace_v",
+        queryInt64(db, "SELECT v FROM t_conf WHERE id='k2'")==1);
+
+  /* ROLLBACK conflict inside explicit transaction rolls back whole txn */
+  check("upk_rollback_txn", execSql(db,
+    "BEGIN; INSERT INTO t_conf VALUES('k9',90,9);")==SQLITE_OK);
+  check("upk_rollback_err",
+        execSql(db, "UPDATE OR ROLLBACK t_conf SET id = 'k4' WHERE id = 'k2';")!=SQLITE_OK);
+  check("upk_rollback_undone",
+        queryInt64(db, "SELECT count(*) FROM t_conf WHERE id='k9'")==0);
+
+  /* FAIL conflict keeps rows updated before the failure */
+  check("upk_fail_setup", execSql(db,
+    "CREATE TABLE t_fail(id TEXT PRIMARY KEY, n INT);"
+    "INSERT INTO t_fail VALUES('a',1),('c',2),('d',3);")==SQLITE_OK);
+  check("upk_fail_err",
+        execSql(db, "UPDATE OR FAIL t_fail SET id = CASE id WHEN 'a' THEN 'b' WHEN 'c' THEN 'd' ELSE 'e' END;")!=SQLITE_OK);
+  check("upk_fail_partial",
+        queryInt64(db, "SELECT count(*) FROM t_fail WHERE id='b'")==1);
+
+  /* 3) Self-update (same PK) and NOCASE case-changing PK update */
+  check("upk_nocase_setup", execSql(db,
+    "CREATE TABLE t_nc(id TEXT PRIMARY KEY COLLATE NOCASE, v INT);"
+    "CREATE INDEX t_nc_v ON t_nc(v);"
+    "INSERT INTO t_nc VALUES('abc',1),('def',2);")==SQLITE_OK);
+  check("upk_nocase_upd", execSql(db,
+    "UPDATE t_nc SET id = upper(id), v = v + 100;")==SQLITE_OK);
+  check("upk_nocase_res",
+        strcmp(queryScalarText(db, "SELECT group_concat(id||':'||v,',') FROM (SELECT id,v FROM t_nc ORDER BY v)"),
+               "ABC:101,DEF:102")==0);
+
+  /* 4) BEFORE/AFTER UPDATE triggers (including trigger deleting/modifying row) */
+  check("upk_trig_setup", execSql(db,
+    "CREATE TABLE t_tr(id TEXT PRIMARY KEY, v INT);"
+    "CREATE TABLE t_log(op TEXT, oid TEXT, nid TEXT, nv INT);"
+    "INSERT INTO t_tr VALUES('r1',1),('r2',2),('r3',3);"
+    "CREATE TRIGGER tr_bu BEFORE UPDATE ON t_tr BEGIN "
+    "  DELETE FROM t_tr WHERE id='r2' AND OLD.id='r2'; "
+    "  UPDATE t_tr SET v=99 WHERE id='r3' AND OLD.id='r3'; "
+    "END;"
+    "CREATE TRIGGER tr_au AFTER UPDATE ON t_tr BEGIN "
+    "  INSERT INTO t_log VALUES('au', OLD.id, NEW.id, NEW.v); "
+    "END;")==SQLITE_OK);
+  check("upk_trig_upd", execSql(db,
+    "UPDATE t_tr SET id = id || '_x';")==SQLITE_OK);
+  check("upk_trig_rows",
+        strcmp(queryScalarText(db, "SELECT group_concat(id||':'||v,',') FROM (SELECT id,v FROM t_tr ORDER BY id)"),
+               "r1_x:1,r3_x:99")==0);
+  check("upk_trig_log",
+        queryInt64(db, "SELECT count(*) FROM t_log")==3);
+
+  /* 5) RETURNING, UPSERT, UPDATE..FROM, ONEPASS_SINGLE, and >16-col composite PK */
+  check("upk_ret_ok",
+        strcmp(queryScalarText(db,
+          "UPDATE t_tr SET id='r1_y' WHERE id='r1_x' RETURNING id"), "r1_y")==0);
+  check("upk_upsert_ok", execSql(db,
+    "INSERT INTO t_tr VALUES('r1_y',50) ON CONFLICT(id) DO UPDATE SET id='r1_z', v=excluded.v;")==SQLITE_OK);
+  check("upk_upsert_val",
+        queryInt64(db, "SELECT v FROM t_tr WHERE id='r1_z'")==50);
+  check("upk_wide_pk_setup", execSql(db,
+    "CREATE TABLE t_wide("
+    "c1 TEXT,c2 INT,c3 INT,c4 INT,c5 INT,c6 INT,c7 INT,c8 INT,c9 INT,"
+    "c10 INT,c11 INT,c12 INT,c13 INT,c14 INT,c15 INT,c16 INT,c17 INT,v INT,"
+    "PRIMARY KEY(c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17)) WITHOUT ROWID;"
+    "INSERT INTO t_wide VALUES('k',1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,42);")==SQLITE_OK);
+  check("upk_wide_pk_upd", execSql(db,
+    "UPDATE t_wide SET c1='k2', v=99 WHERE c1='k';")==SQLITE_OK);
+  check("upk_wide_pk_val",
+        queryInt64(db, "SELECT v FROM t_wide WHERE c1='k2'")==99);
+
+  /* 6) Integrity check across all tables and indexes */
+  check("upk_integrity_ok",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+static void run_merged_scan_cursor_insert_and_cached_hashslot(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  ProllyMutMapIter it;
+  u32 keyHash = 0, hashGen = 0, staleGen = 0;
+  int hashSlot = -1, staleSlot = -1, outIdx = -1, i;
+  const u8 val1[4] = {1, 2, 3, 4};
+  const u8 val2[4] = {5, 6, 7, 8};
+  char zPath[256];
+  sqlite3 *db = 0;
+
+  printf("=== Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test ===\n\n");
+
+  /* 1) Cached miss hash-slot hint + stale hashGen/occupied/oob fallback */
+  check("msci_mm_init", prollyMutMapInitMode(&mm, 1, 0)==SQLITE_OK);
+  for(i=0; i<32; i++){
+    check("msci_mm_seed",
+          prollyMutMapInsert(&mm, 0, 0, (i64)(i*4), val1, 4)==SQLITE_OK);
+  }
+  /* Probe absent key 101 -> triggers hash build and returns valid hint */
+  check("msci_hint_find_miss",
+        prollyMutMapFindHintRc(&mm, 0, 0, 101, &e, &keyHash, &hashSlot, &hashGen)==SQLITE_OK
+        && e==0 && hashSlot>=0 && mm.nHashAlloc>0 && hashGen==mm.hashGen);
+  check("msci_hint_del_absent",
+        prollyMutMapDeleteAbsentEntryHint(&mm, 0, 0, 101, keyHash, hashSlot, hashGen, &e)==SQLITE_OK
+        && e!=0 && e->op==PROLLY_EDIT_DELETE);
+  check("msci_hint_del_verify",
+        prollyMutMapFindRc(&mm, 0, 0, 101, &e)==SQLITE_OK && e!=0 && e->op==PROLLY_EDIT_DELETE);
+
+  /* Probe absent key 103, then force rehash so hashGen goes stale */
+  check("msci_hint_find_103",
+        prollyMutMapFindHintRc(&mm, 0, 0, 103, &e, &keyHash, &staleSlot, &staleGen)==SQLITE_OK
+        && e==0 && staleSlot>=0);
+  for(i=0; i<64; i++){
+    check("msci_mm_grow",
+          prollyMutMapInsert(&mm, 0, 0, (i64)(1000 + i), val1, 4)==SQLITE_OK);
+  }
+  check("msci_hashgen_bumped", mm.hashGen != staleGen);
+  check("msci_hint_stale_gen_insert",
+        prollyMutMapInsertAbsentGetEntryHint(&mm, 0, 0, 103, val2, 4,
+                                             keyHash, staleSlot, staleGen, &e)==SQLITE_OK
+        && e!=0 && e->op==PROLLY_EDIT_INSERT);
+  check("msci_hint_stale_gen_verify",
+        prollyMutMapFindRc(&mm, 0, 0, 103, &e)==SQLITE_OK && e!=0 && e->nVal==4 && e->pVal[0]==5);
+
+  /* Stale out-of-range slot and stale hint after prollyMutMapClear */
+  check("msci_hint_oob_slot",
+        prollyMutMapInsertAbsentGetEntryHint(&mm, 0, 0, 105, val2, 4,
+                                             keyHash, mm.nHashAlloc + 5, mm.hashGen, &e)==SQLITE_OK
+        && e!=0);
+  staleGen = mm.hashGen;
+  prollyMutMapClear(&mm);
+  check("msci_clear_bumps_hashgen", mm.hashGen != staleGen);
+  check("msci_hint_after_clear",
+        prollyMutMapDeleteAbsentEntryHint(&mm, 0, 0, 107, keyHash, 0, staleGen, &e)==SQLITE_OK
+        && e!=0 && e->op==PROLLY_EDIT_DELETE);
+  prollyMutMapFree(&mm);
+
+  /* 2) prollyMutMapInsertAtOrderIdx fast path + mismatched-hint fallback */
+  check("msci_ord_init", prollyMutMapInitMode(&mm, 1, 0)==SQLITE_OK);
+  for(i=0; i<20; i++){
+    check("msci_ord_seed_del",
+          prollyMutMapDelete(&mm, 0, 0, (i64)(i*2))==SQLITE_OK);
+  }
+  check("msci_ord_ensure", prollyMutMapEnsureOrder(&mm)==SQLITE_OK && !mm.orderDirty);
+  for(i=0; i<20; i++){
+    int wantIdx = i * 2 + 1;
+    outIdx = -1;
+    check("msci_ord_insert_at_idx",
+          prollyMutMapInsertAtOrderIdx(&mm, wantIdx, 0, 0, (i64)(i*2 + 1),
+                                       val1, 4, &e, &outIdx)==SQLITE_OK
+          && e!=0 && outIdx==wantIdx);
+  }
+  /* Mismatched hint (wrong position & duplicate key) must fall back safely */
+  outIdx = 99;
+  check("msci_ord_bad_hint_fallback",
+        prollyMutMapInsertAtOrderIdx(&mm, 0, 0, 0, 999, val2, 4, &e, &outIdx)==SQLITE_OK
+        && e!=0 && outIdx==-1);
+  outIdx = 99;
+  check("msci_ord_dup_hint_fallback",
+        prollyMutMapInsertAtOrderIdx(&mm, 1, 0, 0, 1, val2, 4, &e, &outIdx)==SQLITE_OK
+        && e!=0 && e->pVal[0]==5 && outIdx==-1);
+  /* Verify full sorted order 0..39 plus 999 */
+  check("msci_ord_iter_first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+  {
+    i64 prev = -1;
+    int cnt = 0;
+    while( prollyMutMapIterValid(&it) ){
+      ProllyMutMapEntry *ce = prollyMutMapIterEntry(&it);
+      i64 k = prollyMutMapEntryIntKey(ce);
+      check("msci_ord_strict_asc", k > prev);
+      prev = k;
+      cnt++;
+      prollyMutMapIterNext(&it);
+    }
+    check("msci_ord_count", cnt==41 && prev==999);
+  }
+  prollyMutMapFree(&mm);
+
+  /* 3) End-to-end SQL: #4841 merged-scan update after delete, reverse scan,
+  ** savepoint rollback, 45B+ composite index keys, aMem fast-path edge cases
+  ** (BLOBs with embedded 0x00, UNIQUE NOT NULL idx, REAL/NULL/zeroblob/>128B). */
+  snprintf(zPath, sizeof(zPath), "%s/msci_test.db", DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+  check("msci_sql_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("msci_sql_4841_setup", execSql(db,
+    "CREATE TABLE t4841(id TEXT PRIMARY KEY, seq INT NOT NULL, v INT NOT NULL);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) "
+    "INSERT INTO t4841 SELECT printf('%016x',i), i, i*10 FROM c;")==SQLITE_OK);
+  check("msci_sql_4841_txn", execSql(db,
+    "BEGIN;"
+    "DELETE FROM t4841 WHERE seq%2=0;"
+    "SAVEPOINT sp1;"
+    "UPDATE t4841 SET v=v+1 WHERE seq%4=1;"
+    "UPDATE t4841 SET v=v+2 WHERE seq%4=3;"
+    "ROLLBACK TO sp1;"
+    "UPDATE t4841 SET v=v+5;"
+    "COMMIT;")==SQLITE_OK);
+  check("msci_sql_4841_cnt", queryInt64(db, "SELECT count(*) FROM t4841")==100);
+  check("msci_sql_4841_sum",
+        queryInt64(db, "SELECT sum(v) FROM t4841")==100500);
+
+  /* Composite PK + wide secondary index (45B+ sortkey) + UNIQUE NOT NULL index */
+  check("msci_sql_comp_setup", execSql(db,
+    "CREATE TABLE tc(id TEXT NOT NULL, seq INT NOT NULL, grp INT NOT NULL, "
+    "v INT NOT NULL, u TEXT NOT NULL, PRIMARY KEY(id, seq)) WITHOUT ROWID;"
+    "CREATE INDEX tc_gv ON tc(grp, v);"
+    "CREATE UNIQUE INDEX tc_u ON tc(u);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<80) "
+    "INSERT INTO tc SELECT printf('%016x',i), i, i%8, i*7, printf('u%04d',i) FROM c;"
+    "UPDATE tc SET id=printf('%016x', seq+1000) WHERE grp<4;")==SQLITE_OK);
+  check("msci_sql_comp_cnt", queryInt64(db, "SELECT count(*) FROM tc")==80);
+  check("msci_sql_comp_u",
+        queryInt64(db, "SELECT count(*) FROM tc WHERE u='u0001' AND id='00000000000003e9'")==1);
+
+  /* aMem sortkey edge cases: embedded 0x00 blobs, all-zero blobs, REAL, NULL, >128B */
+  check("msci_sql_edge_setup", execSql(db,
+    "CREATE TABLE tb(k BLOB PRIMARY KEY, v INT);"
+    "CREATE INDEX tb_v ON tb(v);"
+    "INSERT INTO tb VALUES"
+    " (X'00000000000000000000000000000001', 1),"
+    " (X'00000000000000000000000000000000', 2),"
+    " (X'01000200030004000500060007000800', 3),"
+    " (zeroblob(16), 4) ON CONFLICT(k) DO UPDATE SET v=excluded.v;"
+    "INSERT INTO tb VALUES (zeroblob(150), 5), (X'ff00ff', 6);"
+    "CREATE TABLE tr(k REAL PRIMARY KEY, a REAL, b TEXT, c INT) WITHOUT ROWID;"
+    "CREATE INDEX tr_a ON tr(a DESC);"
+    "CREATE INDEX tr_b ON tr(b COLLATE NOCASE);"
+    "INSERT INTO tr VALUES(1.0, 1.0, 'Abc', NULL), (2.5, 2.5, 'abc', 10), (3, NULL, NULL, NULL);"
+    "UPDATE tr SET c=99 WHERE b='ABC' COLLATE NOCASE;")==SQLITE_OK);
+  check("msci_sql_tb_cnt", queryInt64(db, "SELECT count(*) FROM tb")==5);
+  check("msci_sql_tb_zero", queryInt64(db, "SELECT v FROM tb WHERE k=zeroblob(16)")==4);
+  check("msci_sql_tb_long", queryInt64(db, "SELECT v FROM tb WHERE k=zeroblob(150)")==5);
+  check("msci_sql_tr_type",
+        strcmp(queryScalarText(db, "SELECT typeof(k) FROM tr WHERE k=1.0"), "real")==0);
+  check("msci_sql_integrity",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+static int corruptIndexDropNthKey(sqlite3 *db, const char *zIdxName, int nSkip){
+  char zSql[256];
+  Pgno iRoot;
+  Btree *pBt = db->aDb[0].pBt;
+  struct TableEntry *pTE;
+  ProllyCursor cur;
+  ProllyMutMap mm;
+  const u8 *pKey = 0;
+  int nKey = 0, res = 0, rc, i;
+
+  sqlite3_snprintf(sizeof(zSql), zSql,
+      "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='%s'",
+      zIdxName);
+  iRoot = (Pgno)queryInt64(db, zSql);
+  if( iRoot<=1 ) return SQLITE_ERROR;
+  rc = sqlite3BtreeBeginTrans(pBt, 1, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  pTE = findTable(pBt, iRoot);
+  if( !pTE ){
+    sqlite3BtreeRollback(pBt, SQLITE_ABORT, 0);
+    return SQLITE_ERROR;
+  }
+  prollyCursorInit(&cur, pBt->pBt->pStore, &pBt->pBt->cache,
+                   &pTE->root, pTE->flags);
+  rc = prollyCursorFirst(&cur, &res);
+  for(i=0; rc==SQLITE_OK && res==0 && i<nSkip; i++){
+    rc = prollyCursorNext(&cur);
+    if( rc==SQLITE_OK && !prollyCursorIsValid(&cur) ) res = 1;
+  }
+  if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
+    u8 *pCopy;
+    prollyCursorKey(&cur, &pKey, &nKey);
+    pCopy = sqlite3_malloc(nKey);
+    if( !pCopy ){
+      rc = SQLITE_NOMEM;
+    }else{
+      memcpy(pCopy, pKey, nKey);
+      prollyCursorClose(&cur);
+      prollyMutMapInitMode(&mm, 0, 0);
+      rc = prollyMutMapDelete(&mm, pCopy, nKey, 0);
+      if( rc==SQLITE_OK ){
+        rc = applyMutMapToTableRoot(pBt->pBt, pTE, &mm);
+      }
+      prollyMutMapFree(&mm);
+      sqlite3_free(pCopy);
+      if( rc==SQLITE_OK ){
+        pBt->bTxnWrote = 1;
+        rc = sqlite3BtreeCommit(pBt);
+      }else{
+        sqlite3BtreeRollback(pBt, rc, 0);
+      }
+      return rc;
+    }
+  }
+  prollyCursorClose(&cur);
+  sqlite3BtreeRollback(pBt, SQLITE_ABORT, 0);
+  return rc!=SQLITE_OK ? rc : SQLITE_NOTFOUND;
+}
+
+static void run_fused_idxdelete_deferred_verify(void){
+  char zPath[256];
+  sqlite3 *db = 0;
+  int rc, i;
+
+  printf("=== Fused IdxDelete, Deferred Verify & Elided MakeRecord Test ===\n\n");
+  snprintf(zPath, sizeof(zPath), "%s/fused_idxdel.db", DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+
+  /* (a) Valid multi-index UPDATE PK (clustered text PK, composite WITHOUT ROWID,
+  **     INTEGER PK, >16 batch-sorted & <=16 small-K, NULLs, >128B, REAL, zeroblob) */
+  check("fidv_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("fidv_setup", execSql(db,
+    "CREATE TABLE t(id TEXT PRIMARY KEY, k INT, grp INT, v TEXT);"
+    "CREATE INDEX t_k ON t(k);"
+    "CREATE INDEX t_g ON t(grp);"
+    "CREATE INDEX t_gv ON t(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<80) "
+    "INSERT INTO t SELECT printf('r%04d', i), i, (i*17)%13, "
+    "  CASE WHEN i%10=0 THEN NULL WHEN i%11=0 THEN printf('%0140d', i) "
+    "       ELSE printf('v%04d', (i*31)%97) END FROM c;"
+    "CREATE TABLE tc(k1 TEXT, k2 INT, grp INT, v TEXT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;"
+    "CREATE INDEX tc_g ON tc(grp);"
+    "CREATE INDEX tc_gv ON tc(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<60) "
+    "INSERT INTO tc SELECT printf('c%04d', i), i, (i*7)%11, printf('w%04d', i) FROM c;"
+    "CREATE TABLE ti(id INTEGER PRIMARY KEY, k INT, v TEXT);"
+    "CREATE INDEX ti_k ON ti(k);"
+    "CREATE INDEX ti_v ON ti(v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<50) "
+    "INSERT INTO ti SELECT i, (i*13)%19, printf('iv%04d', i) FROM c;"
+    "CREATE TABLE other(id INTEGER PRIMARY KEY, note TEXT);")==SQLITE_OK);
+
+  /* Multi-index PK rewrite (both autocommit and explicit txn) */
+  check("fidv_upd_t_ac", execSql(db,
+    "UPDATE t SET id = printf('r%04d', k + 1000);")==SQLITE_OK);
+  check("fidv_upd_t_cnt", queryInt64(db, "SELECT count(*) FROM t")==80);
+  check("fidv_upd_t_idx_g",
+        queryInt64(db, "SELECT count(*) FROM t INDEXED BY t_g WHERE grp=0")==
+        queryInt64(db, "SELECT count(*) FROM t NOT INDEXED WHERE grp=0"));
+  check("fidv_upd_t_idx_null",
+        queryInt64(db, "SELECT count(*) FROM t INDEXED BY t_gv WHERE v IS NULL")==8);
+  check("fidv_upd_t_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  check("fidv_upd_tc_txn", execSql(db,
+    "BEGIN;"
+    "UPDATE tc SET k1 = printf('n%04d', k2 + 500);"
+    "COMMIT;")==SQLITE_OK);
+  check("fidv_upd_tc_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (d) Savepoint rollback of deferred deletes */
+  check("fidv_sp_rb", execSql(db,
+    "BEGIN;"
+    "SAVEPOINT s1;"
+    "UPDATE t SET id = id || '_sp';"
+    "ROLLBACK TO s1;"
+    "RELEASE s1;"
+    "COMMIT;")==SQLITE_OK);
+  check("fidv_sp_rb_unchanged",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_sp'")==0);
+  check("fidv_sp_rb_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (e) Delete-then-reinsert of same key in same statement */
+  check("fidv_cyclic_valid", execSql(db,
+    "UPDATE t SET grp = grp, v = v;")==SQLITE_OK);
+  check("fidv_cyclic_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (c) Same-statement read barrier (valid DB: subquery reads secondary index) */
+  check("fidv_read_barrier_valid", execSql(db,
+    "UPDATE ti SET k = k + 100, v = 'c' || (SELECT count(*) FROM ti t2 INDEXED BY ti_k WHERE t2.k >= 0);")==SQLITE_OK);
+  check("fidv_read_barrier_valid_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (f) Inline ProllyMutMap reuse across 20 autocommits */
+  for(i=1; i<=20; i++){
+    char zU[128];
+    sqlite3_snprintf(sizeof(zU), zU,
+        "UPDATE ti SET k = k + 1 WHERE id = %d;", i);
+    check("fidv_ac_reuse", execSql(db, zU)==SQLITE_OK);
+  }
+  check("fidv_ac_reuse_ic",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (b) Corrupt secondary index MUST return SQLITE_CORRUPT_INDEX and roll back! */
+  /* Corrupt middle entry (30th key of t_gv -> batch-sorted path > 16) */
+  check("fidv_corrupt_mid", corruptIndexDropNthKey(db, "t_gv", 30)==SQLITE_OK);
+
+  /* b1: autocommit UPDATE rolls back all rows and returns SQLITE_CORRUPT_INDEX */
+  rc = sqlite3_exec(db, "UPDATE t SET id = id || '_bad';", 0, 0, 0);
+  check("fidv_corrupt_ac_rc", rc==SQLITE_CORRUPT_INDEX || (rc&0xff)==SQLITE_CORRUPT);
+  check("fidv_corrupt_ac_extrc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_ac_rb",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_bad'")==0);
+
+  /* b2: explicit BEGIN txn: prior statement preserved, corrupt UPDATE rolled back! */
+  check("fidv_corrupt_txn_begin", execSql(db,
+    "BEGIN; INSERT INTO other VALUES(1, 'keep');")==SQLITE_OK);
+  rc = sqlite3_exec(db, "UPDATE t SET id = id || '_bad2';", 0, 0, 0);
+  check("fidv_corrupt_txn_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_txn_rb_t",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_bad2'")==0);
+  check("fidv_corrupt_txn_keep_other",
+        queryInt64(db, "SELECT count(*) FROM other WHERE note='keep'")==1);
+  check("fidv_corrupt_txn_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* b3: UPDATE OR FAIL on corrupt index must still return SQLITE_CORRUPT_INDEX and roll back */
+  rc = sqlite3_exec(db, "UPDATE OR FAIL t SET id = id || '_fail';", 0, 0, 0);
+  check("fidv_corrupt_or_fail_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_or_fail_rb",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_fail'")==0);
+
+  /* b4: Delete-then-reinsert of same missing key MUST STILL return SQLITE_CORRUPT_INDEX! */
+  rc = sqlite3_exec(db, "UPDATE t SET grp = grp, v = v;", 0, 0, 0);
+  check("fidv_corrupt_reinsert_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+
+  /* b5: Same-statement read barrier on corrupt index MUST return SQLITE_CORRUPT_INDEX! */
+  rc = sqlite3_exec(db,
+    "UPDATE t SET id = id || '_rb', k = (SELECT count(*) FROM t t2 INDEXED BY t_gv WHERE t2.grp >= 0);",
+    0, 0, 0);
+  check("fidv_corrupt_read_barrier_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_read_barrier_rb",
+        queryInt64(db, "SELECT count(*) FROM t WHERE id LIKE '%_rb'")==0);
+
+  /* b6: Small-K (<= 16) corrupt index (drop 3rd key of tc_g, update 6 rows) */
+  check("fidv_corrupt_smallk", corruptIndexDropNthKey(db, "tc_g", 2)==SQLITE_OK);
+  rc = sqlite3_exec(db, "UPDATE tc SET grp = grp + 100 WHERE grp = 0;", 0, 0, 0);
+  check("fidv_corrupt_smallk_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_smallk_rb",
+        queryInt64(db, "SELECT count(*) FROM tc WHERE grp >= 100")==0);
+
+  /* b7: Corrupt LAST key of ti_k (edge case at end of leaf walk!) */
+  check("fidv_corrupt_last", corruptIndexDropNthKey(db, "ti_k", 49)==SQLITE_OK);
+  rc = sqlite3_exec(db, "UPDATE ti SET k = k + 1000;", 0, 0, 0);
+  check("fidv_corrupt_last_rc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("fidv_corrupt_last_rb",
+        queryInt64(db, "SELECT count(*) FROM ti WHERE k >= 1000")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+static void run_synced_index_unhashed_append_and_mutmap_reserve(void){
+  char zPath[256];
+  sqlite3 *db = 0;
+  int rc;
+
+  printf("=== Synced Secondary-Index Unhashed Append & MutMap Reserve Test ===\n\n");
+  snprintf(zPath, sizeof(zPath), "%s/synced_idx_reserve.db", DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+
+  check("siam_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("siam_setup", execSql(db,
+    "CREATE TABLE t(id TEXT PRIMARY KEY, k INT, grp INT, v INT);"
+    "CREATE INDEX t_k ON t(k);"
+    "CREATE INDEX t_g ON t(grp);"
+    "CREATE INDEX t_gv ON t(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) "
+    "INSERT INTO t SELECT printf('%016x', i), i, i%17, (i*31)%97 FROM c;"
+    "CREATE TABLE tc(id TEXT NOT NULL, grp INT NOT NULL, k INT, v INT, PRIMARY KEY(id, grp));"
+    "CREATE INDEX tc_g ON tc(grp);"
+    "CREATE INDEX tc_gv ON tc(grp, v);"
+    "CREATE INDEX tc_k ON tc(k);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<120) "
+    "INSERT INTO tc SELECT printf('%016x', i), i%13, i, (i*19)%53 FROM c;"
+    "CREATE TABLE ti(id INTEGER PRIMARY KEY, k INT, grp INT, v INT);"
+    "CREATE INDEX ti_k ON ti(k);"
+    "CREATE INDEX ti_g ON ti(grp);"
+    "CREATE INDEX ti_gv ON ti(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<120) "
+    "INSERT INTO ti SELECT i, i*3, i%11, (i*23)%71 FROM c;")==SQLITE_OK);
+
+  /* (1) Clean multi-row PK rewrite: verify secondary indexes stay unhashed
+  **     (aHash == NULL) and mutmap reserve pre-sized aEntries (nAlloc >= 400). */
+  check("siam_clean_begin", execSql(db,
+    "BEGIN; UPDATE t SET id = printf('%016x', k + 1000);")==SQLITE_OK);
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    int i, nUnhashedIdx = 0, nReserved = 0;
+    for(i=0; i<pBt->cat.n; i++){
+      ProllyMutMap *pM = (ProllyMutMap*)pBt->cat.a[i].pPending;
+      if( !pM || pM->nEntries<300 ) continue;
+      if( pM->nAlloc>=400 ) nReserved++;
+      if( pM->aHash==0 && pM->syncTableRoot!=0 ) nUnhashedIdx++;
+    }
+    check("siam_clean_reserved", nReserved==4);
+    check("siam_clean_unhashed", nUnhashedIdx==3);
+  }
+  check("siam_clean_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+  check("siam_clean_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_clean_cnt", queryInt64(db, "SELECT count(*) FROM t INDEXED BY t_gv WHERE grp>=0")==200);
+
+  /* Composite PK (non-contiguous PK columns in tc_g/tc_gv) & Integer PK */
+  check("siam_comp_upd", execSql(db,
+    "BEGIN; UPDATE tc SET id = printf('%016x', k + 2000); COMMIT;")==SQLITE_OK);
+  check("siam_comp_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_int_upd", execSql(db,
+    "BEGIN; UPDATE ti SET id = id + 2000; COMMIT;")==SQLITE_OK);
+  check("siam_int_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (2) Partially-dirty table (#5010 pattern): 12.5% pre-mutated in T and t_gv */
+  check("siam_partial_5010", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET v = v + 1 WHERE k % 8 = 0;"
+    "UPDATE t SET id = printf('%016x', k + 3000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_partial_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_partial_sum",
+        queryInt64(db, "SELECT sum(v) FROM t INDEXED BY t_gv")==
+        queryInt64(db, "SELECT sum(v) FROM t NOT INDEXED"));
+
+  /* (3) Self-update (id=id and partial self-update) */
+  check("siam_self_all", execSql(db, "BEGIN; UPDATE t SET id = id; COMMIT;")==SQLITE_OK);
+  check("siam_self_partial", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET id = CASE WHEN k%3=0 THEN id ELSE printf('%016x', k + 5000) END;"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_self_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (4) Duplicate target PK / ON CONFLICT (ABORT, IGNORE, REPLACE) */
+  rc = sqlite3_exec(db, "UPDATE t SET id = printf('%016x', 5001) WHERE k<=5;", 0, 0, 0);
+  check("siam_dup_abort", (rc&0xff)==SQLITE_CONSTRAINT);
+  check("siam_dup_abort_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_dup_ignore", execSql(db,
+    "UPDATE OR IGNORE t SET id = printf('%016x', 5001) WHERE k<=5;")==SQLITE_OK);
+  check("siam_dup_ignore_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_dup_replace", execSql(db,
+    "UPDATE OR REPLACE t SET id = printf('%016x', 6000 + (k%2)) WHERE k<=6;")==SQLITE_OK);
+  check("siam_dup_replace_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (5) Savepoint rollback invalidating sync epoch */
+  check("siam_sp_rb", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET v = v + 10 WHERE k % 5 = 0;"
+    "SAVEPOINT s1;"
+    "UPDATE t SET id = id || '_sp';"
+    "ROLLBACK TO s1;"
+    "RELEASE s1;"
+    "UPDATE t SET id = printf('%016x', k + 8000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_sp_rb_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (6) Independent flush of parent table T while secondary indexes stay pending */
+  check("siam_indep_begin", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET v = v + 1 WHERE k % 4 = 0;")==SQLITE_OK);
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    int i, flushed = 0;
+    for(i=0; i<pBt->cat.n; i++){
+      if( pBt->cat.a[i].zName && strcmp(pBt->cat.a[i].zName, "t")==0 ){
+        check("siam_indep_flush",
+              flushPendingForTable(pBt, pBt->pBt, &pBt->cat.a[i], 1)==SQLITE_OK);
+        flushed = 1;
+        break;
+      }
+    }
+    check("siam_indep_found", flushed==1);
+  }
+  check("siam_indep_upd", execSql(db,
+    "UPDATE t SET id = printf('%016x', k + 9000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_indep_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (7) writable_schema=ON invalidates sync epoch safely */
+  check("siam_ws_on", execSql(db,
+    "BEGIN;"
+    "PRAGMA writable_schema=ON;"
+    "UPDATE t SET v = v + 1 WHERE k <= 50;"
+    "PRAGMA writable_schema=OFF;"
+    "UPDATE t SET id = printf('%016x', k + 11000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_ws_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (8) Embedded 0x18 (SORTKEY_TEXT) and NUL bytes in text PK */
+  check("siam_special_pk", execSql(db,
+    "CREATE TABLE ts(id TEXT PRIMARY KEY, grp INT, v INT);"
+    "CREATE INDEX ts_g ON ts(grp);"
+    "INSERT INTO ts VALUES (char(24)||'abc', 1, 10), ('abc', 1, 20), "
+    "  ('x'||char(0)||'y', 2, 30), ('z'||char(24)||'0001', 2, 40);"
+    "BEGIN;"
+    "UPDATE ts SET v = v + 1 WHERE grp = 1;"
+    "UPDATE ts SET id = 'new_' || id;"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_special_pk_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (9) Small update (<32 rows) does NOT over-reserve */
+  check("siam_small_upd", execSql(db,
+    "BEGIN; UPDATE ti SET id = id + 5000 WHERE id <= 2005;")==SQLITE_OK);
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    int i, maxAlloc = 0;
+    for(i=0; i<pBt->cat.n; i++){
+      ProllyMutMap *pM = (ProllyMutMap*)pBt->cat.a[i].pPending;
+      if( pM && pM->nAlloc > maxAlloc ) maxAlloc = pM->nAlloc;
+    }
+    check("siam_small_no_overreserve", maxAlloc<=32);
+  }
+  check("siam_small_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+  check("siam_small_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v13", "Storage Format Version 13 Test", run_storage_format_v13 },
@@ -26787,7 +27455,11 @@ static const RegressionCase aCases[] = {
   { "clone_push_fetch_txn_sealing", "Clone Push Fetch Txn Sealing Test", run_clone_push_fetch_txn_sealing },
   { "remote_sql_guards_readonly_detached_write_stmt", "Remote SQL Guards Readonly Detached Write-Stmt Test", run_remote_sql_guards_readonly_detached_write_stmt },
   { "storage_io_lock_fstat", "Storage IO Large Write, Fast Lock, and Fstat Snapshot Test", run_storage_io_lock_fstat },
-  { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask }
+  { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask },
+  { "update_pk_noconflict_skip_and_stack_unpacked", "Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test", run_update_pk_noconflict_skip_and_stack_unpacked },
+  { "merged_scan_cursor_insert_and_cached_hashslot", "Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test", run_merged_scan_cursor_insert_and_cached_hashslot },
+  { "fused_idxdelete_deferred_verify", "Fused IdxDelete, Deferred Verify & Elided MakeRecord Test", run_fused_idxdelete_deferred_verify },
+  { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve }
 };
 
 static int run_case_by_name(const char *zName){

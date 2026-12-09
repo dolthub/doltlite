@@ -80,6 +80,15 @@ BLAKE3_API void blake3_hash_oneshot(const void *input, size_t input_len,
 BLAKE3_API void blake3_hash_oneshot_many(const void *const *inputs,
                                          const size_t *input_lens, size_t n,
                                          uint8_t *out);
+/* DOLTLITE addition; see blake3.c. Same as blake3_hash_oneshot_many, plus
+** writes each buffer's 1 KiB chunk CVs into out_cvs[i] when non-NULL and
+** chunk count <= max_cvs, storing the CV count in out_n_cvs[i] (0 otherwise). */
+BLAKE3_API void blake3_hash_oneshot_many_with_cvs(const void *const *inputs,
+                                                  const size_t *input_lens,
+                                                  size_t n, uint8_t *out,
+                                                  uint8_t *const *out_cvs,
+                                                  size_t max_cvs,
+                                                  size_t *out_n_cvs);
 /* DOLTLITE addition; see blake3.c. Computes the 32-byte root hash into
 ** out_hash and, when input_len > BLAKE3_CHUNK_LEN and the 1 KiB chunk count
 ** fits in max_cvs, writes each chunk's 32-byte chaining value into out_cvs
@@ -94,6 +103,21 @@ BLAKE3_API void blake3_rehash_dirty_chunks(const uint8_t *input,
                                            size_t input_len, uint8_t *cvs,
                                            uint64_t dirty_mask,
                                            uint8_t out_hash[BLAKE3_OUT_LEN]);
+/* DOLTLITE addition; see blake3.c. Cross-node batched incremental BLAKE3
+** rehashing (supports mixing incremental dirty-CV items with full-hash items). */
+typedef struct {
+  const uint8_t *input;
+  size_t input_len;
+  const uint8_t *old_cvs;
+  size_t n_old_cvs;
+  uint64_t dirty_mask;
+  uint8_t *out_hash;
+  uint8_t *out_cvs;
+  size_t max_cvs;
+  size_t out_n_cvs;
+} blake3_dirty_item;
+
+BLAKE3_API void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n);
 
 #ifdef __cplusplus
 }

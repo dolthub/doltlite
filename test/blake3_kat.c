@@ -5,14 +5,31 @@
 #include "blake3.h"
 
 typedef struct ProllyHash { uint8_t data[20]; } ProllyHash;
+typedef struct ProllyDirtyHashItem {
+  const uint8_t *pData;
+  int nData;
+  const uint8_t *aOldCVs;
+  int nOldCVs;
+  uint64_t dirtyMask;
+  ProllyHash *pOutHash;
+  uint8_t *aOutCVs;
+  int maxOutCVs;
+  int nOutCVs;
+} ProllyDirtyHashItem;
 extern void prollyHashCompute(const void *pData, int nData, ProllyHash *pOut);
 extern void prollyHashComputeMany(const uint8_t *const *apData,
                                   const int *anData, int n, ProllyHash *aOut);
+extern void prollyHashComputeManyWithCVs(const uint8_t *const *apData,
+                                         const int *anData, int n,
+                                         ProllyHash *aOut,
+                                         uint8_t *const *apCVs, int maxCVs,
+                                         int *anCVs);
 extern int prollyHashComputeWithCVs(const void *pData, int nData,
                                     ProllyHash *pOut, uint8_t *aCVs,
                                     int maxCVs);
 extern void prollyHashRehashDirty(const void *pData, int nData, uint8_t *aCVs,
                                   uint64_t dirtyMask, ProllyHash *pOut);
+extern void prollyHashRehashDirtyMany(ProllyDirtyHashItem *aItems, int n);
 
 static void print_hex(const uint8_t *p, int n){
   int i;
@@ -175,6 +192,177 @@ static int run_cv_rehash_test(const uint8_t *buf){
         printf("chained rehash mismatch at step=%d mask=0x%llx\n",
                step, (unsigned long long)mask);
         return 1;
+      }
+    }
+  }
+
+  /* 5. Batched blake3_hash_oneshot_many_with_cvs & blake3_rehash_dirty_many
+  ** across 1..64 nodes, lengths 0B..16384B, random dirty masks, mixed full &
+  ** incremental items, and length-changing (n_old_cvs != n_chunks) items. */
+  {
+    static uint8_t nodes[64][16384];
+    static uint8_t old_cvs[64][16 * 32];
+    static uint8_t out_cvs[64][16 * 32];
+    static uint8_t ref_cvs[16 * 32];
+    const uint8_t *ap[64];
+    int an[64], n_old[64];
+    uint8_t *ap_cv[64];
+    ProllyHash aHash[64], refHash;
+    ProllyDirtyHashItem aDirty[64];
+    uint32_t r = 0x517cc1b7u;
+    static const int counts[] = {
+      1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 48, 63, 64
+    };
+    int ci, k;
+
+    for(ci=0; ci<(int)(sizeof(counts)/sizeof(counts[0])); ci++){
+      int n = counts[ci];
+      /* 5a. prollyHashComputeManyWithCVs bit-exact hashes + CVs. */
+      for(k=0; k<n; k++){
+        r = r * 1103515245u + 12345u;
+        if( k==0 && n>1 ) an[k] = (int)((r >> 16) % 1025);
+        else if( k % 7 == 0 ) an[k] = (2 + (int)((r >> 16) % 15)) * 1024;
+        else an[k] = 1 + (int)((r >> 8) % 16384);
+        memcpy(nodes[k], buf + ((r >> 12) % 4096), (size_t)an[k]);
+        ap[k] = nodes[k];
+        ap_cv[k] = old_cvs[k];
+      }
+      prollyHashComputeManyWithCVs(ap, an, n, aHash, ap_cv, 16, n_old);
+      for(k=0; k<n; k++){
+        int ref_n = prollyHashComputeWithCVs(nodes[k], an[k], &refHash,
+                                             ref_cvs, 16);
+        if( n_old[k] != ref_n || memcmp(aHash[k].data, refHash.data, 20)
+         || (ref_n > 0 && memcmp(old_cvs[k], ref_cvs, (size_t)ref_n * 32)) ){
+          printf("many_with_cvs mismatch n=%d k=%d len=%d\n", n, k, an[k]);
+          return 1;
+        }
+      }
+
+      /* 5b. prollyHashRehashDirtyMany with random dirty masks, mixed full/inc,
+      ** and length-changing nodes (growing/shrinking tail chunks). */
+      for(k=0; k<n; k++){
+        int nc = an[k] > 1024 ? (an[k] + 1023) / 1024 : 0;
+        uint64_t mask = 0;
+        r = r * 1103515245u + 12345u;
+        if( k % 5 == 0 ){
+          aDirty[k].aOldCVs = NULL;
+          aDirty[k].nOldCVs = 0;
+          aDirty[k].dirtyMask = 0;
+        }else if( nc >= 3 && (k % 6 == 1) ){
+          int mod_chunk = 1 + (int)((r >> 16) % (uint32_t)(nc - 1));
+          int new_len = an[k] + ((k & 1) ? 700 : -700);
+          if( new_len < mod_chunk * 1024 + 1 ) new_len = mod_chunk * 1024 + 1;
+          if( new_len > 16384 ) new_len = 16384;
+          for(i = mod_chunk * 1024; i < new_len; i++){
+            nodes[k][i] = (uint8_t)((i * 29 + k + ci) ^ 0x55);
+          }
+          an[k] = new_len;
+          mask = (~0ULL << mod_chunk);
+          aDirty[k].aOldCVs = old_cvs[k];
+          aDirty[k].nOldCVs = n_old[k];
+          aDirty[k].dirtyMask = mask;
+        }else if( nc >= 2 ){
+          int c0, nflip = 1 + (int)((r >> 20) % 4);
+          for(c0 = 0; c0 < nflip; c0++){
+            int ch, off, clen;
+            r = r * 1103515245u + 12345u;
+            ch = (int)((r >> 16) % (uint32_t)nc);
+            mask |= (uint64_t)1 << ch;
+            off = ch * 1024;
+            clen = an[k] - off < 1024 ? an[k] - off : 1024;
+            nodes[k][off + ((int)(r >> 8) % clen)] ^= (uint8_t)(k + ci + 1);
+          }
+          aDirty[k].aOldCVs = old_cvs[k];
+          aDirty[k].nOldCVs = n_old[k];
+          aDirty[k].dirtyMask = mask;
+        }else{
+          aDirty[k].aOldCVs = NULL;
+          aDirty[k].nOldCVs = 0;
+          aDirty[k].dirtyMask = 0;
+        }
+        aDirty[k].pData = nodes[k];
+        aDirty[k].nData = an[k];
+        aDirty[k].pOutHash = &aHash[k];
+        aDirty[k].aOutCVs = (k % 4 == 3) ? NULL : out_cvs[k];
+        aDirty[k].maxOutCVs = 16;
+        aDirty[k].nOutCVs = 0;
+      }
+      prollyHashRehashDirtyMany(aDirty, n);
+      for(k=0; k<n; k++){
+        int ref_n = prollyHashComputeWithCVs(nodes[k], an[k], &refHash,
+                                             ref_cvs, 16);
+        int exp_out = (aDirty[k].aOutCVs != NULL) ? ref_n : 0;
+        if( memcmp(aHash[k].data, refHash.data, 20)
+         || aDirty[k].nOutCVs != exp_out
+         || (exp_out > 0 && memcmp(out_cvs[k], ref_cvs, (size_t)exp_out * 32)) ){
+          printf("rehash_dirty_many mismatch n=%d k=%d len=%d nOut=%d exp=%d\n",
+                 n, k, an[k], aDirty[k].nOutCVs, exp_out);
+          return 1;
+        }
+      }
+    }
+    /* 5c. Small-root SIMD batching (len <= 1024) in prollyHashRehashDirtyMany:
+    ** pure small-root batches and mixed small-root + multi-chunk batches. */
+    {
+      static const int small_lens[] = {
+        0, 1, 2, 63, 64, 65, 127, 128, 255, 256, 511, 512, 700, 1023, 1024
+      };
+      static const int batch_sizes[] = { 1, 2, 3, 4, 5, 7, 8, 15, 16, 64 };
+      int bi;
+      for(bi=0; bi<(int)(sizeof(batch_sizes)/sizeof(batch_sizes[0])); bi++){
+        int nb = batch_sizes[bi];
+        for(k=0; k<nb; k++){
+          int L = small_lens[(k + bi * 3) % (int)(sizeof(small_lens)/sizeof(small_lens[0]))];
+          an[k] = L;
+          if( L > 0 ) memcpy(nodes[k], buf + ((k * 53 + bi * 17) % 4096), (size_t)L);
+          aDirty[k].pData = nodes[k];
+          aDirty[k].nData = L;
+          aDirty[k].aOldCVs = NULL;
+          aDirty[k].nOldCVs = 0;
+          aDirty[k].dirtyMask = 0;
+          aDirty[k].pOutHash = &aHash[k];
+          aDirty[k].aOutCVs = out_cvs[k];
+          aDirty[k].maxOutCVs = 16;
+          aDirty[k].nOutCVs = 99;
+        }
+        prollyHashRehashDirtyMany(aDirty, nb);
+        for(k=0; k<nb; k++){
+          prollyHashCompute(nodes[k], an[k], &refHash);
+          if( memcmp(aHash[k].data, refHash.data, 20) || aDirty[k].nOutCVs != 0 ){
+            printf("small_root_many mismatch nb=%d k=%d len=%d nOut=%d\n",
+                   nb, k, an[k], aDirty[k].nOutCVs);
+            return 1;
+          }
+        }
+      }
+    }
+    /* 5d. In-place out_cvs == old_cvs aliasing + zero-mask fallback. */
+    {
+      ProllyDirtyHashItem di[3];
+      ProllyHash h3[3], ref3;
+      for(k=0; k<3; k++){
+        an[k] = 3500 + k * 1024;
+        memcpy(nodes[k], buf + k * 97, (size_t)an[k]);
+        n_old[k] = prollyHashComputeWithCVs(nodes[k], an[k], &ref3,
+                                            old_cvs[k], 16);
+        di[k].pData = nodes[k];
+        di[k].nData = an[k];
+        di[k].aOldCVs = old_cvs[k];
+        di[k].nOldCVs = n_old[k];
+        di[k].dirtyMask = (k == 0) ? 0ULL : (1ULL << k);
+        if( k > 0 ) nodes[k][k * 1024 + 5] ^= 0x77;
+        di[k].pOutHash = &h3[k];
+        di[k].aOutCVs = old_cvs[k];
+        di[k].maxOutCVs = 16;
+        di[k].nOutCVs = 0;
+      }
+      prollyHashRehashDirtyMany(di, 3);
+      for(k=0; k<3; k++){
+        prollyHashCompute(nodes[k], an[k], &ref3);
+        if( memcmp(h3[k].data, ref3.data, 20) || di[k].nOutCVs != n_old[k] ){
+          printf("dirty_many zero/alias mismatch k=%d\n", k);
+          return 1;
+        }
       }
     }
   }

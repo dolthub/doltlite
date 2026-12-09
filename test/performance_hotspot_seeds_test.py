@@ -112,8 +112,8 @@ class SeedTests(unittest.TestCase):
                        and case == fuzzer.Case(**bundle['case'])
                        and sql == bundle['setup_sql']]
             self.assertEqual(len(matches), 1, name)
-        active = hotspots.TEST_DIR/'performance-hotspot-corpus'
-        self.assertTrue(all(not (active/(name+'.json')).exists() for name in names))
+        for active in (hotspots.HOTSPOT_CORPUS_DIR, hotspots.REGRESSION_CORPUS_DIR):
+            self.assertTrue(all(not (active/(name+'.json')).exists() for name in names))
         with patch.object(seeds, 'specs', return_value=iter(specs)):
             generated = search.Search(123).specs(123, nightly_seeds=True,
                                                operators=['update_blob'])

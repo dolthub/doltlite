@@ -534,7 +534,7 @@ static void doltlite_tail_scalar(const blake3_tail *t) {
   output_chaining_value(&output, t->out);
 }
 
-#if BLAKE3_USE_NEON != 1 && defined(__GNUC__)
+#if defined(__GNUC__) && !defined(__wasm__)
 /* hash_many() starts every lane from one key and runs every lane for the
 ** same number of whole blocks, which a set of partial chunks does not offer.
 ** This compresses one block in each of four independent chunk states. */
@@ -591,7 +591,8 @@ static void doltlite_compress4(doltlite_v4 cv[8], const uint8_t *const blk[4],
 
 /* a[] is ordered longest first, so a lane only ever idles after its own
 ** chunk has ended. An idle lane compresses zeros and keeps its value. */
-static void doltlite_tails4(const blake3_tail *a, size_t n) {
+static void doltlite_tails4(const blake3_tail *a, size_t n,
+                            uint32_t end_flags) {
   static const uint8_t zeros[BLAKE3_BLOCK_LEN] = {0};
   uint8_t pad[4][BLAKE3_BLOCK_LEN];
   doltlite_v4 cv[8];
@@ -634,7 +635,7 @@ static void doltlite_tails4(const blake3_tail *a, size_t n) {
         blk[l] = pad[l];
         block_len[l] = (uint32_t)rem;
       }
-      flags[l] = (b == 0 ? CHUNK_START : 0) | (b + 1 == blocks[l] ? CHUNK_END : 0);
+      flags[l] = (b == 0 ? CHUNK_START : 0) | (b + 1 == blocks[l] ? end_flags : 0);
       mask[l] = 0xffffffffu;
     }
     doltlite_compress4(cv, blk, block_len, ctr_lo, ctr_hi, flags, mask);
@@ -661,10 +662,35 @@ static void doltlite_hash_tails(blake3_tail *a, size_t n) {
   i = blake3_hash_tails_simd(a, n);
 #ifdef DOLTLITE_HAVE_TAILS4
   for (; i + 1 < n; i += 4) {
-    doltlite_tails4(&a[i], n - i < 4 ? n - i : 4);
+    doltlite_tails4(&a[i], n - i < 4 ? n - i : 4, CHUNK_END);
   }
 #endif
   for (; i < n; i++) doltlite_tail_scalar(&a[i]);
+}
+
+static void doltlite_hash_small_roots(blake3_tail *a, size_t n) {
+  size_t i = 0;
+  if (n == 0) return;
+  if (n == 1) {
+    blake3_hash_oneshot(a[0].p, a[0].len, a[0].out, BLAKE3_OUT_LEN);
+    return;
+  }
+#ifdef DOLTLITE_HAVE_TAILS4
+  {
+    size_t j;
+    for (i = 1; i < n; i++) {
+      blake3_tail t = a[i];
+      for (j = i; j > 0 && a[j - 1].len < t.len; j--) a[j] = a[j - 1];
+      a[j] = t;
+    }
+    for (i = 0; i + 1 < n; i += 4) {
+      doltlite_tails4(&a[i], n - i < 4 ? n - i : 4, CHUNK_END | ROOT);
+    }
+  }
+#endif
+  for (; i < n; i++) {
+    blake3_hash_oneshot(a[i].p, a[i].len, a[i].out, BLAKE3_OUT_LEN);
+  }
 }
 
 /* hash_many() vectorizes whole groups of four or more and compresses the
@@ -701,7 +727,8 @@ static void doltlite_hash_batch(const uint8_t **batch, uint8_t **dest,
 }
 
 static DOLTLITE_NOINLINE void doltlite_hash_group(
-    const uint8_t *const *inputs, const size_t *lens, size_t n, uint8_t *out) {
+    const uint8_t *const *inputs, const size_t *lens, size_t n, uint8_t *out,
+    uint8_t *const *out_cvs, size_t max_cvs, size_t *out_n_cvs) {
   uint8_t cv_pool[DOLTLITE_MANY_CV_POOL * BLAKE3_OUT_LEN];
   uint16_t cv_off[DOLTLITE_MANY_GROUP];
   uint8_t count[DOLTLITE_MANY_GROUP];
@@ -795,6 +822,18 @@ static DOLTLITE_NOINLINE void doltlite_hash_group(
     doltlite_hash_tails(tails, n_tails);
   }
 
+  if (out_cvs != NULL) {
+    for (i = 0; i < n; i++) {
+      if (out_cvs[i] != NULL && (size_t)count[i] <= max_cvs) {
+        memcpy(out_cvs[i], &cv_pool[(size_t)cv_off[i] * BLAKE3_OUT_LEN],
+               (size_t)count[i] * BLAKE3_OUT_LEN);
+        out_n_cvs[i] = (size_t)count[i];
+      } else {
+        out_n_cvs[i] = 0;
+      }
+    }
+  }
+
   /* A parent's value lands in a slot at or below the pair it was read from,
   ** and a batch is read whole before any of it is written back. An odd
   ** value moves up only once its level is done, since the slot it moves to
@@ -834,13 +873,16 @@ static DOLTLITE_NOINLINE void doltlite_hash_group(
   doltlite_hash_batch(batch, dest, n, 1, 0, PARENT | ROOT, 0, 0);
 }
 
-void blake3_hash_oneshot_many(const void *const *inputs,
-                              const size_t *input_lens, size_t n,
-                              uint8_t *out) {
+void blake3_hash_oneshot_many_with_cvs(const void *const *inputs,
+                                       const size_t *input_lens, size_t n,
+                                       uint8_t *out, uint8_t *const *out_cvs,
+                                       size_t max_cvs, size_t *out_n_cvs) {
   const uint8_t *group[DOLTLITE_MANY_GROUP];
   size_t lens[DOLTLITE_MANY_GROUP];
   size_t at[DOLTLITE_MANY_GROUP];
   uint8_t hashes[DOLTLITE_MANY_GROUP * BLAKE3_OUT_LEN];
+  uint8_t *g_cvs[DOLTLITE_MANY_GROUP];
+  size_t g_ncvs[DOLTLITE_MANY_GROUP];
   size_t k = 0;
   size_t pool_used = 0;
   size_t i, q;
@@ -850,21 +892,35 @@ void blake3_hash_oneshot_many(const void *const *inputs,
     size_t n_chunks;
     if (len <= BLAKE3_CHUNK_LEN
      || len > DOLTLITE_MANY_MAX_CHUNKS * BLAKE3_CHUNK_LEN) {
-      blake3_hash_oneshot(inputs[i], len, out + i * BLAKE3_OUT_LEN,
-                          BLAKE3_OUT_LEN);
+      if (out_cvs != NULL) {
+        out_n_cvs[i] = blake3_hash_with_cvs((const uint8_t *)inputs[i], len,
+                                            out + i * BLAKE3_OUT_LEN,
+                                            out_cvs[i], max_cvs);
+      } else {
+        blake3_hash_oneshot(inputs[i], len, out + i * BLAKE3_OUT_LEN,
+                            BLAKE3_OUT_LEN);
+      }
       continue;
     }
     n_chunks = (len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN;
     if (k == DOLTLITE_MANY_GROUP
      || pool_used + n_chunks > DOLTLITE_MANY_CV_POOL) {
       if (k == 1) {
-        blake3_hash_oneshot(group[0], lens[0], out + at[0] * BLAKE3_OUT_LEN,
-                            BLAKE3_OUT_LEN);
+        if (out_cvs != NULL) {
+          out_n_cvs[at[0]] = blake3_hash_with_cvs(group[0], lens[0],
+                                                  out + at[0] * BLAKE3_OUT_LEN,
+                                                  g_cvs[0], max_cvs);
+        } else {
+          blake3_hash_oneshot(group[0], lens[0], out + at[0] * BLAKE3_OUT_LEN,
+                              BLAKE3_OUT_LEN);
+        }
       } else if (k > 1) {
-        doltlite_hash_group(group, lens, k, hashes);
+        doltlite_hash_group(group, lens, k, hashes,
+                            out_cvs != NULL ? g_cvs : NULL, max_cvs, g_ncvs);
         for (q = 0; q < k; q++) {
           memcpy(out + at[q] * BLAKE3_OUT_LEN, &hashes[q * BLAKE3_OUT_LEN],
                  BLAKE3_OUT_LEN);
+          if (out_cvs != NULL) out_n_cvs[at[q]] = g_ncvs[q];
         }
       }
       k = 0;
@@ -872,19 +928,34 @@ void blake3_hash_oneshot_many(const void *const *inputs,
     }
     group[k] = (const uint8_t *)inputs[i];
     lens[k] = len;
+    if (out_cvs != NULL) g_cvs[k] = out_cvs[i];
     at[k++] = i;
     pool_used += n_chunks;
   }
   if (k == 1) {
-    blake3_hash_oneshot(group[0], lens[0], out + at[0] * BLAKE3_OUT_LEN,
-                        BLAKE3_OUT_LEN);
+    if (out_cvs != NULL) {
+      out_n_cvs[at[0]] = blake3_hash_with_cvs(group[0], lens[0],
+                                              out + at[0] * BLAKE3_OUT_LEN,
+                                              g_cvs[0], max_cvs);
+    } else {
+      blake3_hash_oneshot(group[0], lens[0], out + at[0] * BLAKE3_OUT_LEN,
+                          BLAKE3_OUT_LEN);
+    }
   } else if (k > 1) {
-    doltlite_hash_group(group, lens, k, hashes);
+    doltlite_hash_group(group, lens, k, hashes,
+                        out_cvs != NULL ? g_cvs : NULL, max_cvs, g_ncvs);
     for (q = 0; q < k; q++) {
       memcpy(out + at[q] * BLAKE3_OUT_LEN, &hashes[q * BLAKE3_OUT_LEN],
              BLAKE3_OUT_LEN);
+      if (out_cvs != NULL) out_n_cvs[at[q]] = g_ncvs[q];
     }
   }
+}
+
+void blake3_hash_oneshot_many(const void *const *inputs,
+                              const size_t *input_lens, size_t n,
+                              uint8_t *out) {
+  blake3_hash_oneshot_many_with_cvs(inputs, input_lens, n, out, NULL, 0, NULL);
 }
 
 /* DOLTLITE: fold 2..64 chunk chaining values into the exact 32-byte BLAKE3
@@ -1188,6 +1259,247 @@ void blake3_rehash_dirty_chunks(const uint8_t *input, size_t input_len,
     }
   }
   doltlite_fold_cvs_small(cvs, n_chunks, out_hash);
+}
+
+static DOLTLITE_NOINLINE void doltlite_rehash_dirty_group(
+    blake3_dirty_item *items, const size_t *at, size_t n) {
+  uint8_t cv_pool[DOLTLITE_MANY_CV_POOL * BLAKE3_OUT_LEN];
+  uint16_t cv_off[DOLTLITE_MANY_GROUP];
+  uint8_t count[DOLTLITE_MANY_GROUP];
+  uint64_t masks[DOLTLITE_MANY_GROUP];
+  blake3_tail tails[DOLTLITE_MANY_GROUP + MAX_SIMD_DEGREE];
+  const uint8_t *batch[DOLTLITE_MANY_GROUP];
+  uint8_t *dest[DOLTLITE_MANY_GROUP];
+  size_t width = blake3_hash_full_chunks_width();
+  size_t n_tails = 0;
+  size_t pool_pos = 0;
+  size_t more = 1;
+  size_t i, j, k;
+
+  for (i = 0; i < n; i++) {
+    blake3_dirty_item *it = &items[at[i]];
+    size_t cnt = (it->input_len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN;
+    uint64_t all = (cnt == 64) ? ~(uint64_t)0 : (((uint64_t)1 << cnt) - 1);
+    uint8_t *cv_i = &cv_pool[pool_pos * BLAKE3_OUT_LEN];
+    uint64_t m = all;
+    cv_off[i] = (uint16_t)pool_pos;
+    count[i] = (uint8_t)cnt;
+    pool_pos += cnt;
+    if (it->old_cvs != NULL && it->n_old_cvs >= 2) {
+      if (it->n_old_cvs == cnt) {
+        m = it->dirty_mask & all;
+        if (m != all) {
+          memcpy(cv_i, it->old_cvs, cnt * BLAKE3_OUT_LEN);
+        }
+      } else {
+        size_t safe = (it->n_old_cvs < cnt ? it->n_old_cvs : cnt) - 1;
+        if (safe > 0) {
+          uint64_t force = ~(uint64_t)0 << safe;
+          m = (it->dirty_mask | force) & all;
+          if (m != all) {
+            memcpy(cv_i, it->old_cvs, safe * BLAKE3_OUT_LEN);
+          }
+        }
+      }
+    }
+    masks[i] = m;
+  }
+
+  if (width > 0) {
+    const uint8_t *full_in[MAX_SIMD_DEGREE];
+    uint32_t full_ctr[MAX_SIMD_DEGREE];
+    uint8_t *full_out[MAX_SIMD_DEGREE];
+    size_t full_k = 0;
+    for (i = 0; i < n; i++) {
+      const blake3_dirty_item *it = &items[at[i]];
+      uint8_t *cv_i = &cv_pool[(size_t)cv_off[i] * BLAKE3_OUT_LEN];
+      size_t n_full = it->input_len / BLAKE3_CHUNK_LEN;
+      size_t tail_len = it->input_len - n_full * BLAKE3_CHUNK_LEN;
+      uint64_t m = masks[i];
+      while (m != 0) {
+        uint64_t lsb = m & (~m + 1);
+        size_t idx = (size_t)highest_one(lsb);
+        m ^= lsb;
+        if (idx < n_full) {
+          full_in[full_k] = it->input + idx * BLAKE3_CHUNK_LEN;
+          full_ctr[full_k] = (uint32_t)idx;
+          full_out[full_k] = &cv_i[idx * BLAKE3_OUT_LEN];
+          full_k++;
+          if (full_k == width) {
+            blake3_hash_full_chunks_simd(full_in, full_ctr, width, full_out);
+            full_k = 0;
+          }
+        } else {
+          tails[n_tails].p = it->input + n_full * BLAKE3_CHUNK_LEN;
+          tails[n_tails].len = tail_len;
+          tails[n_tails].counter = (uint64_t)n_full;
+          tails[n_tails].out = &cv_i[n_full * BLAKE3_OUT_LEN];
+          n_tails++;
+        }
+      }
+    }
+    if (full_k == 0) {
+      doltlite_hash_tails(tails, n_tails);
+    } else if (n_tails == 0) {
+      if (full_k == 1) {
+        blake3_tail t;
+        t.p = full_in[0];
+        t.len = BLAKE3_CHUNK_LEN;
+        t.counter = full_ctr[0];
+        t.out = full_out[0];
+        doltlite_tail_scalar(&t);
+      } else {
+        blake3_hash_full_chunks_simd(full_in, full_ctr, full_k, full_out);
+      }
+    } else if (full_k == 1 && n_tails == 1
+            && tails[0].len < BLAKE3_SINGLE_FULL_TAIL_MIN) {
+      blake3_tail f;
+      f.p = full_in[0];
+      f.len = BLAKE3_CHUNK_LEN;
+      f.counter = full_ctr[0];
+      f.out = full_out[0];
+      doltlite_tail_scalar(&f);
+      doltlite_tail_scalar(&tails[0]);
+    } else {
+      for (i = 0; i < full_k; i++) {
+        tails[n_tails].p = full_in[i];
+        tails[n_tails].len = BLAKE3_CHUNK_LEN;
+        tails[n_tails].counter = full_ctr[i];
+        tails[n_tails].out = full_out[i];
+        n_tails++;
+      }
+      doltlite_hash_tails(tails, n_tails);
+    }
+  } else {
+    for (i = 0; i < n; i++) {
+      const blake3_dirty_item *it = &items[at[i]];
+      uint8_t *cv_i = &cv_pool[(size_t)cv_off[i] * BLAKE3_OUT_LEN];
+      size_t n_full = it->input_len / BLAKE3_CHUNK_LEN;
+      size_t tail_len = it->input_len - n_full * BLAKE3_CHUNK_LEN;
+      uint64_t m = masks[i];
+      while (m != 0) {
+        uint64_t lsb = m & (~m + 1);
+        size_t idx = (size_t)highest_one(lsb);
+        m ^= lsb;
+        tails[n_tails].p = it->input + idx * BLAKE3_CHUNK_LEN;
+        tails[n_tails].len = (idx < n_full) ? BLAKE3_CHUNK_LEN : tail_len;
+        tails[n_tails].counter = (uint64_t)idx;
+        tails[n_tails].out = &cv_i[idx * BLAKE3_OUT_LEN];
+        n_tails++;
+        if (n_tails == DOLTLITE_MANY_GROUP) {
+          doltlite_hash_tails(tails, n_tails);
+          n_tails = 0;
+        }
+      }
+    }
+    doltlite_hash_tails(tails, n_tails);
+  }
+
+  for (i = 0; i < n; i++) {
+    blake3_dirty_item *it = &items[at[i]];
+    if (it->out_cvs != NULL && (size_t)count[i] <= it->max_cvs) {
+      memcpy(it->out_cvs, &cv_pool[(size_t)cv_off[i] * BLAKE3_OUT_LEN],
+             (size_t)count[i] * BLAKE3_OUT_LEN);
+      it->out_n_cvs = (size_t)count[i];
+    } else {
+      it->out_n_cvs = 0;
+    }
+  }
+
+  while (more) {
+    more = 0;
+    k = 0;
+    for (i = 0; i < n; i++) {
+      uint8_t *cv_i = &cv_pool[(size_t)cv_off[i] * BLAKE3_OUT_LEN];
+      size_t pairs = count[i] > 2 ? (size_t)count[i] / 2 : 0;
+      for (j = 0; j < pairs; j++) {
+        batch[k] = &cv_i[2 * j * BLAKE3_OUT_LEN];
+        dest[k++] = &cv_i[j * BLAKE3_OUT_LEN];
+        if (k == DOLTLITE_MANY_GROUP) {
+          doltlite_hash_batch(batch, dest, k, 1, 0, PARENT, 0, 0);
+          k = 0;
+        }
+      }
+    }
+    if (k > 0) doltlite_hash_batch(batch, dest, k, 1, 0, PARENT, 0, 0);
+    for (i = 0; i < n; i++) {
+      uint8_t *cv_i = &cv_pool[(size_t)cv_off[i] * BLAKE3_OUT_LEN];
+      size_t pairs = (size_t)count[i] / 2;
+      if (count[i] <= 2) continue;
+      if (count[i] & 1) {
+        memcpy(&cv_i[pairs * BLAKE3_OUT_LEN],
+               &cv_i[((size_t)count[i] - 1) * BLAKE3_OUT_LEN], BLAKE3_OUT_LEN);
+      }
+      count[i] = (uint8_t)(pairs + (count[i] & 1));
+      if (count[i] > 2) more = 1;
+    }
+  }
+  for (i = 0; i < n; i++) {
+    batch[i] = &cv_pool[(size_t)cv_off[i] * BLAKE3_OUT_LEN];
+    dest[i] = items[at[i]].out_hash;
+  }
+  doltlite_hash_batch(batch, dest, n, 1, 0, PARENT | ROOT, 0, 0);
+}
+
+void blake3_rehash_dirty_many(blake3_dirty_item *items, size_t n) {
+  size_t at[DOLTLITE_MANY_GROUP];
+  blake3_tail small_roots[DOLTLITE_MANY_GROUP];
+  size_t k = 0;
+  size_t n_small = 0;
+  size_t pool_used = 0;
+  size_t i;
+
+  for (i = 0; i < n; i++) {
+    blake3_dirty_item *it = &items[i];
+    size_t len = it->input_len;
+    size_t n_chunks;
+    if (len <= BLAKE3_CHUNK_LEN) {
+      if (n_small == DOLTLITE_MANY_GROUP) {
+        doltlite_hash_small_roots(small_roots, n_small);
+        n_small = 0;
+      }
+      small_roots[n_small].p = it->input;
+      small_roots[n_small].len = len;
+      small_roots[n_small].counter = 0;
+      small_roots[n_small].out = it->out_hash;
+      n_small++;
+      it->out_n_cvs = 0;
+      continue;
+    }
+    n_chunks = (len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN;
+    if (n_chunks > 64) {
+      it->out_n_cvs = blake3_hash_with_cvs(it->input, len, it->out_hash,
+                                           it->out_cvs, it->max_cvs);
+      continue;
+    }
+    if (k == DOLTLITE_MANY_GROUP
+     || pool_used + n_chunks > DOLTLITE_MANY_CV_POOL) {
+      if (k == 1
+       && (items[at[0]].old_cvs == NULL || items[at[0]].n_old_cvs < 2)) {
+        blake3_dirty_item *s = &items[at[0]];
+        s->out_n_cvs = blake3_hash_with_cvs(s->input, s->input_len,
+                                            s->out_hash, s->out_cvs,
+                                            s->max_cvs);
+      } else if (k > 0) {
+        doltlite_rehash_dirty_group(items, at, k);
+      }
+      k = 0;
+      pool_used = 0;
+    }
+    at[k++] = i;
+    pool_used += n_chunks;
+  }
+  if (n_small > 0) {
+    doltlite_hash_small_roots(small_roots, n_small);
+  }
+  if (k == 1
+   && (items[at[0]].old_cvs == NULL || items[at[0]].n_old_cvs < 2)) {
+    blake3_dirty_item *s = &items[at[0]];
+    s->out_n_cvs = blake3_hash_with_cvs(s->input, s->input_len,
+                                        s->out_hash, s->out_cvs, s->max_cvs);
+  } else if (k > 0) {
+    doltlite_rehash_dirty_group(items, at, k);
+  }
 }
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop

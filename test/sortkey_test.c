@@ -1497,6 +1497,133 @@ static void testRowidAndSeekSqlEdgeCases(void){
   sqlite3_close(db);
 }
 
+static void testSwarVarlenAndFindZeroEdges(void){
+  static const int aLens[] = {
+    0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 63, 64, 65, 96, 128, 300
+  };
+  u8 aData[304];
+  u8 aRec[340];
+  u8 aCopy[304];
+  u8 aLocal24[24];
+  u8 *pHeap = 0;
+  int nHeapAlloc = 0;
+  u8 flagsDesc[1] = { KEYINFO_ORDER_DESC };
+  KeyInfo *pKiDesc = allocKeyInfo(1, flagsDesc);
+  int li, zp, isText, isDesc;
+
+  check("swar_ki_desc", pKiDesc!=0);
+  for(li=0; li<(int)(sizeof(aLens)/sizeof(aLens[0])); li++){
+    int len = aLens[li];
+    int nZeroPos[6];
+    int nCases = 0;
+    nZeroPos[nCases++] = -1;       /* no zeros */
+    if( len > 0 ) nZeroPos[nCases++] = 0;
+    if( len > 1 ) nZeroPos[nCases++] = len - 1;
+    if( len > 7 ) nZeroPos[nCases++] = 7;
+    if( len > 8 ) nZeroPos[nCases++] = 8;
+    if( len > 20 ) nZeroPos[nCases++] = 19;
+
+    for(zp=0; zp<nCases; zp++){
+      int pos = nZeroPos[zp];
+      int i;
+      for(i=0; i<len; i++){
+        /* Include 0x01, 0x80, 0xFE, 0xFF to stress SWAR borrow & high-bit masks */
+        u8 b = (u8)((i % 4 == 0) ? 0x01 :
+                    (i % 4 == 1) ? 0x80 :
+                    (i % 4 == 2) ? 0xFE : 0xFF);
+        aData[i] = b;
+      }
+      if( pos >= 0 ){
+        aData[pos] = 0x00;
+        if( pos + 1 < len ) aData[pos + 1] = 0x01;
+        if( pos + 3 < len ) aData[pos + 3] = 0x00;
+      }
+      for(isText=0; isText<=1; isText++){
+        u32 st = (u32)len * 2u + (isText ? 13u : 12u);
+        int nStLen = sqlite3VarintLen(st);
+        int nHdr = 1 + nStLen;
+        int nRec = nHdr + len;
+        u8 *p = aRec;
+        *p++ = (u8)nHdr;
+        p += sqlite3PutVarint(p, st);
+        if( len > 0 ) memcpy(p, aData, (size_t)len);
+
+        for(isDesc=0; isDesc<=1; isDesc++){
+          const KeyInfo *pKi = isDesc ? pKiDesc : 0;
+          const u8 *pSk = 0;
+          int nSk = 0;
+          u8 *pOut = 0;
+          int nOutAlloc = 0, nOut = 0;
+          SortKeyField f;
+          int rc;
+
+          /* Small 24B local buffer stresses pLocal->heap growth mid-SWAR */
+          rc = sortKeyFromRecordPrefixCollLocal(
+              aRec, nRec, 0, pKi, aLocal24, (int)sizeof(aLocal24),
+              &pHeap, &nHeapAlloc, &pSk, &nSk, 0);
+          check("swar_local_enc", rc==SQLITE_OK && pSk!=0 && nSk>=3);
+
+          /* Verify round-trip via recordFromSortKeyBufferColl */
+          rc = recordFromSortKeyBufferColl(
+              pSk, nSk, pKi, &pOut, &nOutAlloc, &nOut);
+          check("swar_roundtrip",
+                rc==SQLITE_OK && nOut==nRec && memcmp(pOut, aRec, (size_t)nRec)==0);
+
+          /* Verify sortKeyFieldAt + sortKeyFieldCopy */
+          memset(&f, 0, sizeof(f));
+          rc = sortKeyFieldAt(pSk, nSk, pKi, 0, &f, 0, 0);
+          check("swar_field_at", rc==SQLITE_OK && f.nData==len);
+          if( len > 0 ){
+            sortKeyFieldCopy(&f, aCopy);
+            check("swar_field_copy", memcmp(aCopy, aData, (size_t)len)==0);
+          }
+
+          /* Verify Mem-array encoder matches record encoder byte-for-byte */
+          {
+            Mem m;
+            u8 *pMemBuf = 0;
+            int nMemAlloc = 0, nMemSk = 0;
+            memset(&m, 0, sizeof(m));
+            m.flags = isText ? MEM_Str : MEM_Blob;
+            m.z = (char*)aData;
+            m.n = len;
+            rc = sortKeyFromMemPrefixCollBuffer(
+                &m, 1, 0, pKi, &pMemBuf, &nMemAlloc, &nMemSk);
+            check("swar_mem_match",
+                  rc==SQLITE_OK && nMemSk==nSk && memcmp(pMemBuf, pSk, (size_t)nSk)==0);
+            sqlite3_free(pMemBuf);
+          }
+          sqlite3_free(pOut);
+        }
+      }
+    }
+  }
+  /* All-zero blob of 80 bytes (crosses rem>64 exact zero counting path) */
+  memset(aData, 0, 80);
+  {
+    u32 st = 80u * 2u + 12u;
+    int nHdr = 1 + sqlite3VarintLen(st);
+    int nRec = nHdr + 80;
+    const u8 *pSk = 0;
+    int nSk = 0;
+    u8 *pOut = 0;
+    int nOutAlloc = 0, nOut = 0;
+    aRec[0] = (u8)nHdr;
+    sqlite3PutVarint(aRec + 1, st);
+    memcpy(aRec + nHdr, aData, 80);
+    check("swar_allzero80_enc",
+          sortKeyFromRecordPrefixCollLocal(aRec, nRec, 0, 0, aLocal24, 24,
+              &pHeap, &nHeapAlloc, &pSk, &nSk, 0)==SQLITE_OK
+          && nSk == 1 + 160 + 2);
+    check("swar_allzero80_rt",
+          recordFromSortKeyBuffer(pSk, nSk, &pOut, &nOutAlloc, &nOut)==SQLITE_OK
+          && nOut==nRec && memcmp(pOut, aRec, (size_t)nRec)==0);
+    sqlite3_free(pOut);
+  }
+  sqlite3_free(pHeap);
+  sqlite3_free(pKiDesc);
+}
+
 int main(void){
   check("install_oom_getmalloc",
         sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK);
@@ -1515,5 +1642,6 @@ int main(void){
   testDecodeExactInt9Edges();
   testFieldAtAndOffsetFastPaths();
   testRowidAndSeekSqlEdgeCases();
+  testSwarVarlenAndFindZeroEdges();
   return dlTestSummary();
 }

@@ -1020,6 +1020,11 @@ static int recordEndsInNull(const u8 *p, int n){
   u64 nHdr, st = 1;
   int i, off;
   if( n<=0 ) return 0;
+  if( p[0] < 0x80 ){
+    int h = p[0];
+    if( h<=1 || h>n || p[h-1]!=0 ) return 0;
+    if( h==2 || (p[h-2]<0x80 && h<11) ) return 1;
+  }
   off = sqlite3GetVarint(p, &nHdr);
   if( nHdr>(u64)n ) return 0;
   for(i=off; i<(int)nHdr; ){

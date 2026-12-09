@@ -98,6 +98,58 @@ static inline u64 sortKeyLoadBE64(const u8 *p){
 #endif
 }
 
+static inline void sortKeyStoreBE64(u8 *p, u64 v){
+#if (defined(__GNUC__) || defined(__clang__)) \
+ && defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+  u64 be = __builtin_bswap64(v);
+  memcpy(p, &be, 8);
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+  memcpy(p, &v, 8);
+#else
+  p[0] = (u8)(v >> 56); p[1] = (u8)(v >> 48);
+  p[2] = (u8)(v >> 40); p[3] = (u8)(v >> 32);
+  p[4] = (u8)(v >> 24); p[5] = (u8)(v >> 16);
+  p[6] = (u8)(v >> 8);  p[7] = (u8)(v);
+#endif
+}
+
+/* SWAR 8-byte search for 0x00 (desc==0) or 0xFF (desc!=0) in [p, pEnd). */
+static inline const u8 *sortKeyFindZeroOrFF(
+  const u8 *p, const u8 *pEnd, int desc
+){
+  const u8 target = desc ? 0xFF : 0x00;
+  while( p + 8 <= pEnd ){
+    u64 w, m;
+    memcpy(&w, p, 8);
+    if( desc ) w = ~w;
+    m = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+    if( m ){
+#if (defined(__GNUC__) || defined(__clang__)) \
+ && defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+      return p + ((unsigned)__builtin_ctzll(m) >> 3);
+#else
+      while( *p != target ) p++;
+      return p;
+#endif
+    }
+    p += 8;
+  }
+  while( p < pEnd ){
+    if( *p == target ) return p;
+    p++;
+  }
+  return 0;
+}
+
+static inline sqlite3_int64 sortKeyCountZerosSWAR(const u8 *p, const u8 *pEnd){
+  sqlite3_int64 extra = 0;
+  while( (p = sortKeyFindZeroOrFF(p, pEnd, 0))!=0 ){
+    extra++;
+    p++;
+  }
+  return extra;
+}
+
 /* Decode the 8-byte IEEE payload of a 9-byte ASC SORTKEY_NUM field into *pOut
 ** when it represents an exact int64. Returns 1 on success, 0 for REAL/NaN/Inf
 ** or out-of-range values. */
@@ -192,7 +244,6 @@ static inline u32 sortKeyFastNumSerial(const u8 *pPayload8, int desc){
 static inline void sortKeyWriteExactInt64(i64 v, u8 *pOut){
   double d = (double)v;
   u64 x;
-  int i;
   pOut[0] = SORTKEY_NUM;
   memcpy(&x, &d, 8);
   if( x & ((u64)1 << 63) ){
@@ -200,9 +251,7 @@ static inline void sortKeyWriteExactInt64(i64 v, u8 *pOut){
   }else{
     x ^= ((u64)1 << 63);
   }
-  for(i=0; i<8; i++){
-    pOut[1+i] = (u8)(x >> (56 - i*8));
-  }
+  sortKeyStoreBE64(pOut + 1, x);
 }
 
 int recordFromSortKeyBuffer(

@@ -128,13 +128,18 @@ static int diffRecordsEqualFieldwise(
    && pA[0]==pB[0] && pA[0]>=1 && pA[0]<0x80 && pA[0]<=nA ){
     int nHdr = pA[0];
     if( memcmp(pA, pB, (size_t)nHdr)==0 ){
-      int nHdrField = 0;
-      rc = diffValidateSmallHdr(pA, nA, nHdr, &nHdrField);
-      if( rc!=SQLITE_OK ) return rc;
-      if( pnFieldA ) *pnFieldA = nHdrField;
-      if( pnFieldB ) *pnFieldB = nHdrField;
-      *pEqual = memcmp(pA+nHdr, pB+nHdr, (size_t)(nA-nHdr))==0;
-      return SQLITE_OK;
+      if( memcmp(pA+nHdr, pB+nHdr, (size_t)(nA-nHdr))!=0 ){
+        return SQLITE_OK;
+      }
+      {
+        int nHdrField = 0;
+        rc = diffValidateSmallHdr(pA, nA, nHdr, &nHdrField);
+        if( rc!=SQLITE_OK ) return rc;
+        if( pnFieldA ) *pnFieldA = nHdrField;
+        if( pnFieldB ) *pnFieldB = nHdrField;
+        *pEqual = 1;
+        return SQLITE_OK;
+      }
     }
   }
   doltliteRecordInfoInit(&aInfo);

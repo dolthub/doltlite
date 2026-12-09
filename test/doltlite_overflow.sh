@@ -180,6 +180,30 @@ out=$("$DOLTLITE" "$M" "SELECT count(*), group_concat(extra,''), sum(length(body
 check "add_column_over_long_rows" "3|ddd|120005
 ok" "$out"
 
+# One transaction that changes a row or two in each of several tables is
+# flushed in one pass; a long value written that way is the same tree as one
+# written alone.
+for n in 2100 3000; do
+  for mode in together apart; do
+    D="$TMPROOT/flush_${mode}_$n.db"
+    "$DOLTLITE" "$D" "
+CREATE TABLE a(id INTEGER PRIMARY KEY, v);
+CREATE TABLE b(id INTEGER PRIMARY KEY, v);
+INSERT INTO a VALUES(10,'x'),(20,'y'),(30,'z');
+INSERT INTO b VALUES(10,'x'),(20,'y'),(30,'z');" >/dev/null 2>&1
+    ins="INSERT INTO a VALUES(15, printf('%.*c', $n, 'q')); INSERT INTO b VALUES(15, printf('%.*c', $n, 'q'));"
+    if [ "$mode" = together ]; then
+      "$DOLTLITE" "$D" "BEGIN; $ins COMMIT;" >/dev/null 2>&1
+    else
+      "$DOLTLITE" "$D" "$ins" >/dev/null 2>&1
+    fi
+  done
+  q="SELECT dolt_hashof_table('a'), dolt_hashof_table('b'), (SELECT length(v) FROM a WHERE id=15); PRAGMA integrity_check;"
+  check "long_value_in_multi_table_flush_$n" \
+    "$("$DOLTLITE" "$TMPROOT/flush_apart_$n.db" "$q")" \
+    "$("$DOLTLITE" "$TMPROOT/flush_together_$n.db" "$q")"
+done
+
 echo
 echo "doltlite_overflow: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

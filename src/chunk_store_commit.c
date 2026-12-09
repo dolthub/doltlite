@@ -226,6 +226,7 @@ static int csCommitToMemory(ChunkStore *cs){
       memset(cs->staging.aRecentZeroTail + cs->staging.nRecent, 0,
              (size_t)cs->staging.nPending * sizeof(i64));
       cs->staging.nRecent += cs->staging.nPending;
+      csRecentHTSync(cs);
       if( !cs->index.aBloom && cs->index.pBloomFor ){
         cs->index.pBloomFor = 0;
         cs->index.nBloomFor = 0;
@@ -521,12 +522,12 @@ static void csCommitPublishStaging(
   if( cs->staging.nPending > 0 ){
     if( useRecent ){
       memcpy(cs->staging.aRecent + cs->staging.nRecent, aCommittedPending,
-             cs->staging.nPending * sizeof(ChunkIndexEntry));
-      for( i=0; i<cs->staging.nPending; i++ ){
-        cs->staging.aRecentZeroTail[cs->staging.nRecent+i] =
-          cs->staging.aPendingZeroTail[i];
-      }
+             (size_t)cs->staging.nPending * sizeof(ChunkIndexEntry));
+      memcpy(cs->staging.aRecentZeroTail + cs->staging.nRecent,
+             cs->staging.aPendingZeroTail,
+             (size_t)cs->staging.nPending * sizeof(i64));
       cs->staging.nRecent += cs->staging.nPending;
+      csRecentHTSync(cs);
       sqlite3_free(aMerged);
     }else{
       chunkIndexReplaceEntries(&cs->index, aMerged, nMerged);
