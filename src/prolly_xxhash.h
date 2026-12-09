@@ -81,6 +81,7 @@ static SQLITE_INLINE u32 prollyXXH32Inline(const u8 *p, int n, u32 seed){
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) \
  && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && PROLLY_LITTLE_ENDIAN
+#define PROLLY_HAS_SIMD_XXH32 1
 #include <arm_neon.h>
 
 #define PROLLY_XXH_ROTL_NEON(x, r) \
@@ -267,6 +268,7 @@ static SQLITE_INLINE void prollyXXH32x4Mixed16(
 #undef PROLLY_XXH_ROUND_NEON
 
 #elif defined(__SSE4_1__) && PROLLY_LITTLE_ENDIAN
+#define PROLLY_HAS_SIMD_XXH32 1
 #include <emmintrin.h>
 #include <smmintrin.h>
 
@@ -441,6 +443,7 @@ static SQLITE_INLINE void prollyXXH32x4Mixed16(
 #undef PROLLY_XXH_ROUND_SSE2
 
 #else
+#define PROLLY_HAS_SIMD_XXH32 0
 
 static SQLITE_INLINE void prollyXXH32x4SameLen(
   const u8 *p0, const u8 *p1, const u8 *p2, const u8 *p3,
@@ -465,10 +468,12 @@ static SQLITE_INLINE void prollyXXH32x4Mixed16(
 
 #endif
 
+#if PROLLY_HAS_SIMD_XXH32
 static SQLITE_INLINE u32 prollyXXH32Min4(const u32 a[4]){
   u32 m0 = a[0] < a[1] ? a[0] : a[1];
   u32 m1 = a[2] < a[3] ? a[2] : a[3];
   return m0 < m1 ? m0 : m1;
 }
+#endif
 
 #endif

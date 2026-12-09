@@ -1357,38 +1357,21 @@ static void freeHeldBatch(ProllyCache *pCache, ReplaceHeldBatch *pBatch){
   freeHeldItems(pCache, pBatch->aInt, &pBatch->nInt);
 }
 
-#define HELD_CV_POOL 160
-
 static SQLITE_NOINLINE int flushHeldItems(
   ChunkStore *pStore, ProllyCache *pCache, ChunkWriteBatch *pWBatch,
   ReplaceHeldItem *a, int *pn
 ){
   ProllyHash aHash[REPLACE_BATCH_HELD];
-  u8 aCVPool[HELD_CV_POOL * 32];
-  u8 *apCV[REPLACE_BATCH_HELD];
-  int anCV[REPLACE_BATCH_HELD];
-  void *pBorrowSeg = 0;
-  int rc = SQLITE_OK, bHasDirty = 0, i, n = *pn, poolUsed = 0;
-  int bDirect = (pWBatch && pWBatch->bActive);
-  int bCacheDirect = (bDirect && pCache && pStore->isMemory);
+  int rc = SQLITE_OK, bHasDirty = 0, i, n = *pn, bDirect = (pWBatch && pWBatch->bActive);
   if( n<=0 ) return SQLITE_OK;
   for(i=0; i<n; i++){
-    int nChunks = (a[i].nData + 1023) >> 10;
-    if( a[i].pOldEntry && a[i].pOldEntry->aChunkCV && a[i].dirtyMask ) bHasDirty = 1;
-    if( bCacheDirect && nChunks>=2 && nChunks<=PROLLY_HASH_MAX_CVS
-     && poolUsed + nChunks <= HELD_CV_POOL ){
-      apCV[i] = &aCVPool[poolUsed * 32]; poolUsed += nChunks;
-    }else{
-      apCV[i] = 0;
-    }
-    anCV[i] = 0;
+    if( a[i].pOldEntry && a[i].pOldEntry->aChunkCV && a[i].dirtyMask ){ bHasDirty = 1; break; }
   }
   if( bHasDirty ){
     ProllyDirtyHashItem aItems[REPLACE_BATCH_HELD];
     memset(aItems, 0, (size_t)n * sizeof(aItems[0]));
     for(i=0; i<n; i++){
       aItems[i].pData = a[i].pData; aItems[i].nData = a[i].nData; aItems[i].pOutHash = &aHash[i];
-      aItems[i].aOutCVs = apCV[i]; aItems[i].maxOutCVs = apCV[i] ? PROLLY_HASH_MAX_CVS : 0;
       if( a[i].pOldEntry && a[i].pOldEntry->aChunkCV && a[i].dirtyMask ){
         aItems[i].aOldCVs = a[i].pOldEntry->aChunkCV;
         aItems[i].nOldCVs = (int)a[i].pOldEntry->nChunkCV;
@@ -1396,45 +1379,24 @@ static SQLITE_NOINLINE int flushHeldItems(
       }
     }
     prollyHashRehashDirtyMany(aItems, n);
-    for(i=0; i<n; i++) anCV[i] = aItems[i].nOutCVs;
   }else{
     const u8 *apData[REPLACE_BATCH_HELD];
     int anData[REPLACE_BATCH_HELD];
     for(i=0; i<n; i++){ apData[i] = a[i].pData; anData[i] = a[i].nData; }
-    prollyHashComputeManyWithCVs(apData, anData, n, aHash,
-                                 bCacheDirect ? apCV : 0, PROLLY_HASH_MAX_CVS, anCV);
+    prollyHashComputeMany(apData, anData, n, aHash);
   }
   if( bDirect ){
     ChunkWriteSlot aSlot[REPLACE_BATCH_HELD];
     for(i=0; i<n; i++){ assert( a[i].bDirect ); aSlot[i] = a[i].slot; }
-    rc = chunkStoreCommitReservedBatch(pWBatch, aSlot, aHash, n,
-                                       bCacheDirect ? &pBorrowSeg : 0);
+    rc = chunkStoreCommitReservedBatch(pWBatch, aSlot, aHash, n, 0);
   }
   for(i=0; i<n && rc==SQLITE_OK; i++){
     if( !bDirect ) rc = chunkStorePutHashed(pStore, a[i].pData, a[i].nData, &aHash[i]);
     if( rc==SQLITE_OK ){
       memcpy(a[i].pParentData + a[i].iHash, aHash[i].data, PROLLY_HASH_SIZE);
-      if( bCacheDirect && pBorrowSeg ){
-        const ProllyNode *pParsed = (a[i].pOldEntry
-            && a[i].pOldEntry->node.nData==a[i].nData
-            && a[i].pOldEntry->node.nDataPhys==a[i].nData
-            && a[i].pOldEntry->node.nValuePrefix==0)
-            ? &a[i].pOldEntry->node : 0;
-        if( !prollyCacheRebindBorrowed(pCache, a[i].pOldEntry, &aHash[i],
-                a[i].pData, a[i].nData, pBorrowSeg, pParsed,
-                apCV[i], anCV[i]) ){
-          ProllyCacheEntry *pEnt = prollyCacheInsertDirectWithCVs(
-              pCache, &aHash[i], a[i].pData, a[i].nData, pBorrowSeg,
-              pParsed, apCV[i], anCV[i], &rc);
-          if( pEnt ) prollyCacheRelease(pCache, pEnt);
-          if( rc==SQLITE_OK ) prollyCacheDemoteIfChanged(pCache, a[i].pOldEntry, &aHash[i]);
-        }
-      }else if( rc==SQLITE_OK ){
-        prollyCacheDemoteIfChanged(pCache, a[i].pOldEntry, &aHash[i]);
-      }
+      prollyCacheDemoteIfChanged(pCache, a[i].pOldEntry, &aHash[i]);
     }
   }
-  if( pBorrowSeg ) chunkStoreBorrowRelease(pBorrowSeg);
   freeHeldItems(pCache, a, pn);
   return rc;
 }
@@ -1554,8 +1516,7 @@ static int replaceBatchNodeNoRechunk(
                      &pLeafData, &nLeafData, &leafDirty,
                      reserveFromHeldBatch, &hCtx, &leafSlot);
             if( rc==SQLITE_OK && (pLeafData || leafSlot.pPayload)
-             && ((pChildEntry->aChunkCV && leafDirty)
-                 || (leafSlot.pPayload && pChildEntry->pBorrow)) ){
+             && pChildEntry->aChunkCV && leafDirty ){
               pChildEntry->nRef++; pLeafOld = pChildEntry;
             }
           }else{
