@@ -18,10 +18,24 @@ static int tryReplaceBatchLeafDirect(
 );
 
 typedef struct ChunkerReserveCtx ChunkerReserveCtx;
-struct ChunkerReserveCtx { ProllyChunker *pCh; u8 *pL1; };
+struct ChunkerReserveCtx {
+  ProllyChunker *pCh;
+  const ProllyNode *pL1Node;
+  u8 **ppL1;
+  int *pbPatchL1;
+  int iItem;
+};
 static int reserveFromChunker(void *pCtx, int nData, ChunkWriteSlot *pSlot){
   ChunkerReserveCtx *c = (ChunkerReserveCtx*)pCtx;
-  return prollyChunkerReserveLeafSlot(c->pCh, nData, c->pL1, pSlot);
+  if( c->pbPatchL1 && *c->pbPatchL1 && !*c->ppL1 ){
+    *c->ppL1 = prollyNodeCopyData(c->pL1Node);
+    if( !*c->ppL1 ){
+      int rc = prollyChunkerAbortPatchedL1(c->pCh, c->pL1Node, 0, c->iItem);
+      *c->pbPatchL1 = 0;
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+  return prollyChunkerReserveLeafSlot(c->pCh, nData, pSlot);
 }
 
 static int prollyNodeKeyFlagsMatch(const ProllyNode *pNode, u8 flags){
@@ -222,8 +236,9 @@ static int streamingMergeNode(
           ChunkerReserveCtx rCtx;
           DirectReserveFn xRes = 0;
           memset(&leafSlot, 0, sizeof(leafSlot));
-          if( pMut->pStore->isMemory || !pCache ){
-            rCtx.pCh = pChunker; rCtx.pL1 = bPatchL1 ? pL1Data : 0;
+          if( pMut->pStore->isMemory || !pCache || pChunker->bNoLeafCache ){
+            rCtx.pCh = pChunker; rCtx.pL1Node = pNode;
+            rCtx.ppL1 = &pL1Data; rCtx.pbPatchL1 = &bPatchL1; rCtx.iItem = i;
             xRes = reserveFromChunker;
           }
           rc = tryReplaceBatchLeafDirect(pMut, &pChildEntry->node, pIter,
@@ -234,19 +249,10 @@ static int streamingMergeNode(
             int bKeep = (pLeaf->nDataPhys==pLeaf->nData && pLeaf->nValuePrefix==0
                       && pLeaf->flags==(u8)(pMut->flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS));
             if( bPatchL1 && !pL1Data ){
+              assert( !leafSlot.pPayload );
               pL1Data = prollyNodeCopyData(pNode);
               if( !pL1Data ){
-                if( leafSlot.pPayload ){
-                  pLeafData = (u8*)sqlite3_malloc(nLeafData + PROLLY_NODE_BUFFER_SLOP);
-                  if( pLeafData ){
-                    memcpy(pLeafData, leafSlot.pPayload, nLeafData);
-                    memset(pLeafData + nLeafData, 0, PROLLY_NODE_BUFFER_SLOP);
-                  }
-                  chunkStoreAbortReservedBatch(&pChunker->leafBatch);
-                  leafSlot.pPayload = 0;
-                  rc = pLeafData ? SQLITE_OK : SQLITE_NOMEM;
-                }
-                if( rc==SQLITE_OK ) rc = prollyChunkerAbortPatchedL1(pChunker, pNode, 0, i);
+                rc = prollyChunkerAbortPatchedL1(pChunker, pNode, 0, i);
                 bPatchL1 = 0;
                 if( rc!=SQLITE_OK ){ sqlite3_free(pLeafData); pLeafData = 0; }
               }
@@ -256,7 +262,7 @@ static int streamingMergeNode(
               l1Dirty |= prollyHashDirtyRange(slotOff, PROLLY_HASH_SIZE);
               bL1Changed = 1;
               rc = leafSlot.pPayload
-                ? prollyChunkerDeferPatchedDirectLeaf(pChunker, slotOff,
+                ? prollyChunkerDeferPatchedDirectLeaf(pChunker, pL1Data, slotOff,
                       &leafSlot, pChildEntry, leafDirty, bKeep)
                 : prollyChunkerDeferPatchedLeaf(pChunker, pL1Data, slotOff,
                       pLeafData, nLeafData, pChildEntry, leafDirty, bKeep);
@@ -334,6 +340,9 @@ static int streamingMerge(ProllyMutator *pMut){
   rc = prollyMutMapIterFirst(&iter, pMut->pEdits);
   if( rc==SQLITE_OK ){
     rc = prollyChunkerInitWithCache(&chunker, pMut->pStore, pMut->pCache, pMut->flags);
+    if( rc==SQLITE_OK && pRootNode->level>=2 && pMut->pEdits->nEntries>=1024 ){
+      chunker.bNoLeafCache = 1;
+    }
   }
   if( rc!=SQLITE_OK ){
     if( pRootEntry ) prollyCacheRelease(pMut->pCache, pRootEntry);
@@ -1500,6 +1509,10 @@ static int replaceBatchNodeNoRechunk(
                  childIsLast, &newChildHash, &childChanged,
                  bHold ? &pLeafData : 0, &nLeafData, &leafDirty,
                  bHold ? reserveFromHeldBatch : 0, &hCtx, &leafSlot);
+        if( rc==SQLITE_OK && (pLeafData || leafSlot.pPayload)
+         && pChildEntry->aChunkCV && leafDirty ){
+          pChildEntry->nRef++; pLeafOld = pChildEntry;
+        }
         prollyCacheRelease(pMut->pCache, pChildEntry);
         pChildEntry = 0;
       }
