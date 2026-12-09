@@ -7,7 +7,6 @@ cd "$root/build/release-cli"
 
 platform=$(uname -s)
 binary=doltlite
-single_file=1
 cflags='-Os -ffunction-sections -fdata-sections'
 cli_flags='-Wl,--gc-sections'
 case "$platform" in
@@ -17,13 +16,13 @@ case "$platform" in
     ;;
   MINGW*|MSYS*|CYGWIN*)
     binary=doltlite.exe
-    single_file=0
+    cflags="$cflags -flto=auto"
     cli_flags='-static -Wl,--gc-sections'
     ;;
 esac
 
 "$root/configure"
-make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" DOLTLITE_SINGLE_FILE="$single_file" \
+make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" DOLTLITE_SINGLE_FILE=1 \
   OPTS=-DSQLITE_ENABLE_COLUMN_METADATA CFLAGS="$cflags" \
   DOLTLITE_CLI_FLAGS="$cli_flags" "$binary"
 
