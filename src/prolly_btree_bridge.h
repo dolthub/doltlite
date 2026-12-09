@@ -136,6 +136,11 @@ int doltliteConfirmBranchWorkingCatalog(sqlite3 *db, const char *zBranch,
 /* Row & index mutation helpers (prolly_btree_row.c) */
 int doltliteBtreeIdxDeleteExact(BtCursor *pCur, Mem *aKeyMem, int nField,
                                 int bCanDefer, int *pRes);
+void doltliteBtreeBindSyncParent(BtCursor *pCur, Index *pIdx);
+void doltliteBtreeBindSyncParentFromSchema(BtCursor *pCur, sqlite3 *db, int iDb);
+void doltliteBtreeClearIdxSync(BtCursor *pCur);
+void doltliteBtreeMarkNextInsertLockstep(BtCursor *pCur);
+void doltliteBtreeReserveMutMap(BtCursor *pCur, int nAddEntries, int bWantHash);
 int doltliteBtreeVerifyIdxDeletes(Btree *p);
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3 *db);
 int doltliteBtreeVerifyCursorIdxDeletes(BtCursor *pCur);

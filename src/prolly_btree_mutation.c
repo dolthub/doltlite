@@ -583,6 +583,11 @@ static int btCursorInsertIntKey(
         pCur->mmMissKeyHash, pCur->mmMissHashSlot, pCur->mmMissHashGen,
         ppInsertedEntry);
   }
+  {
+    int bDone = 0;
+    rc = prollyTryProbeMissInsertInt(pCur, pPayload->nKey, pData, nData, ppInsertedEntry, &bDone);
+    if( bDone || rc!=SQLITE_OK ) return rc;
+  }
   if( pCur->mmActive
    && pCur->pMutMap
    && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH)
@@ -616,7 +621,8 @@ static int btCursorInsertBlobKey(
   ProllyMutMapEntry **ppInsertedEntry, int *pInsertedOrderIdx,
   i64 *pRowid, int *pbHasRowid
 ){
-  int nKeyField = 0, splitKey = 0, storePayload = 0, isIndex = 0, bKeyOnly = 0;
+  int nKeyField = 0, splitKey = 0, storePayload = 0, isIndex = 0, bKeyOnly = 0, nOffField = 0;
+  u16 aOff[9];
   u8 kiFlags = 0;
   const u8 *pStoredPayload = (const u8*)pPayload->pKey;
   int nStoredPayload = (int)pPayload->nKey;
@@ -645,10 +651,11 @@ static int btCursorInsertBlobKey(
     int bHasReal = 0;
     if( pPayload->aMem && nWantField>0 && (int)pPayload->nMem>=nWantField
      && pCur->pKeyInfo && (kiFlags & CUR_KI_ALL_BINARY_ASC)!=0 ){
-      rc = sortKeyFromMemBinaryAscLocal(
+      rc = sortKeyFromMemBinaryAscOffs(
           pPayload->aMem, nWantField, pCur->pKeyInfo->enc,
-          aLocalSortKey, nLocalCap, &nSortKey);
-      if( rc==SQLITE_OK ) pSortKey = aLocalSortKey;
+          aLocalSortKey, nLocalCap, &nSortKey,
+          (isIndex && pCur->syncParentRoot && nWantField<=8) ? aOff : 0);
+      if( rc==SQLITE_OK ){ pSortKey = aLocalSortKey; if( isIndex && pCur->syncParentRoot && nWantField<=8 ) nOffField = nWantField; }
     }else if( pRec && nRec>=2 && pRec[0]==2
      && pRec[1]>=1 && pRec[1]<=9 && pRec[1]!=7 ){
       rc = sortKeyFromIntRecordLocal(
@@ -724,30 +731,33 @@ static int btCursorInsertBlobKey(
     }
   }
   if( rc==SQLITE_OK ){
+    int bDone = 0, bLockstep = pCur->bNextInsertLockstep;
+    const u8 *pVal = storePayload ? pStoredPayload : NULL;
+    int nVal = storePayload ? nStoredPayload : 0;
+    pCur->bNextInsertLockstep = 0;
     if( pCur->pBt->nIncrblobCur && !(pCur->curFlags & BTCF_Incrblob) ){
-      prollyInvalidateIncrblobCursorsByKey(
-          pCur->pBt, pCur->pgnoRoot, pSortKey, nSortKey);
+      prollyInvalidateIncrblobCursorsByKey(pCur->pBt, pCur->pgnoRoot, pSortKey, nSortKey);
     }
-    if( cursorMatchesExactMiss(pCur, pSortKey, nSortKey, 0) ){
-      if( flags & BTREE_SAVEPOSITION ) pCur->pMutMap->preferSorted = 0;
-      rc = prollyMutMapInsertAbsentGetEntryHint(
-          pCur->pMutMap, pSortKey, nSortKey, 0,
-          storePayload ? pStoredPayload : NULL,
-          storePayload ? nStoredPayload : 0,
-          pCur->mmMissKeyHash, pCur->mmMissHashSlot, pCur->mmMissHashGen,
-          ppInsertedEntry);
-    }else if( pCur->mmActive && !pCur->mmPhysActive
-           && pCur->mergeSrc==MERGE_SRC_TREE && !pCur->pMutMap->orderDirty ){
-      int hintIdx = pCur->mergeStepDir < 0 ? pCur->mmIdx + 1 : pCur->mmIdx;
-      rc = prollyMutMapInsertAtOrderIdx(
-          pCur->pMutMap, hintIdx, pSortKey, nSortKey, 0,
-          storePayload ? pStoredPayload : NULL,
-          storePayload ? nStoredPayload : 0, ppInsertedEntry, pInsertedOrderIdx);
+    if( isIndex ){
+      if( !bLockstep ) pCur->pMutMap->syncTableRoot = 0;
+      else rc = prollyTrySyncedIndexInsert(pCur, pPayload, pSortKey, nSortKey,
+          nOffField>0 ? aOff : 0, nOffField, pVal, nVal, ppInsertedEntry, &bDone);
     }else{
-      rc = prollyMutMapInsertGetEntry(
-          pCur->pMutMap, pSortKey, nSortKey, 0,
-          storePayload ? pStoredPayload : NULL,
-          storePayload ? nStoredPayload : 0, ppInsertedEntry);
+      rc = prollyTryProbeMissInsertBlob(pCur, pSortKey, nSortKey, pVal, nVal, flags, ppInsertedEntry, &bDone);
+    }
+    if( rc==SQLITE_OK && !bDone ){
+      if( cursorMatchesExactMiss(pCur, pSortKey, nSortKey, 0) ){
+        if( flags & BTREE_SAVEPOSITION ) pCur->pMutMap->preferSorted = 0;
+        rc = prollyMutMapInsertAbsentGetEntryHint(pCur->pMutMap, pSortKey, nSortKey, 0,
+            pVal, nVal, pCur->mmMissKeyHash, pCur->mmMissHashSlot, pCur->mmMissHashGen, ppInsertedEntry);
+      }else if( pCur->mmActive && !pCur->mmPhysActive
+             && pCur->mergeSrc==MERGE_SRC_TREE && !pCur->pMutMap->orderDirty ){
+        int hintIdx = pCur->mergeStepDir < 0 ? pCur->mmIdx + 1 : pCur->mmIdx;
+        rc = prollyMutMapInsertAtOrderIdx(pCur->pMutMap, hintIdx, pSortKey, nSortKey, 0,
+            pVal, nVal, ppInsertedEntry, pInsertedOrderIdx);
+      }else{
+        rc = prollyMutMapInsertGetEntry(pCur->pMutMap, pSortKey, nSortKey, 0, pVal, nVal, ppInsertedEntry);
+      }
     }
   }
   if( rc==SQLITE_OK && (kiFlags & CUR_KI_ALL_BINARY_ASC)==0 ){

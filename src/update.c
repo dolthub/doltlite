@@ -1057,6 +1057,11 @@ void sqlite3Update(
           VdbeComment((v, "%s (no-conflict probe)", pPk->zName));
         }
       }
+      if( eOnePass==ONEPASS_OFF && iDb!=1 && !db->mallocFailed ){
+        sqlite3VdbeAddOp4Int(v, OP_DoltliteMutMapReserve, iEph, iBaseCur,
+                             nIdx+1, iDataCur);
+        sqlite3VdbeChangeP5(v, chngKey ? 2 : 1);
+      }
 #endif
       if( addrOnce ){
         sqlite3VdbeJumpHereOrPopInst(v, addrOnce);

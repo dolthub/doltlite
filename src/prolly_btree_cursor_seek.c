@@ -160,7 +160,7 @@ int prollyBtCursorTableMoveto(
       pCur->mmMissIntKey = intKey;
     }
     if( pEntry && pEntry->op==PROLLY_EDIT_INSERT ){
-      *pRes = 0;
+      *pRes = 0; pCur->pMutMap->seekMissKind = 0;
       setCursorToMutMapEntryPhys(pCur, (int)(pEntry - pCur->pMutMap->aEntries));
       pCur->deferredTreeSeek = 1;
       return SQLITE_OK;
@@ -174,60 +174,49 @@ int prollyBtCursorTableMoveto(
         rc = prollyCursorSeekInt(&pCur->pCur, intKey, &res);
         if( rc!=SQLITE_OK ) return rc;
         if( res==0 ){
-          *pRes = 0;
-          pCur->eState = CURSOR_VALID;
-          pCur->curFlags |= BTCF_ValidNKey;
-          pCur->cachedIntKey = intKey;
-          CLEAR_CACHED_PAYLOAD(pCur);
-          cacheCurrentTreePayloadIfIntKey(pCur);
+          *pRes = 0; pCur->eState = CURSOR_VALID;
+          pCur->curFlags |= BTCF_ValidNKey; pCur->cachedIntKey = intKey;
+          CLEAR_CACHED_PAYLOAD(pCur); cacheCurrentTreePayloadIfIntKey(pCur);
+          prollyRecordTableSeekMissInt(pTE, intKey);
           return SQLITE_OK;
         }
-        if( res<0 && canUseAppendSeekFloor ){
-          recordAppendSeekFloor(pTE, intKey);
-        }
+        if( res<0 && canUseAppendSeekFloor ) recordAppendSeekFloor(pTE, intKey);
       }
     }
 
     /* Defer merged repositioning. res must be -1: VDBE reads res>0 with no
     ** Eof check, which a deferred miss cannot honor. */
 table_moveto_deferred_miss:
-    pCur->deferredMergedSeek = 1;
-    pCur->mmActive = 1;
-    pCur->cachedIntKey = intKey;
-    pCur->curFlags &= ~BTCF_ValidNKey;
-    pCur->eState = CURSOR_VALID;
-    *pRes = -1;
+    if( pCur->mmExactMiss ) prollyRecordTableProbeMissInt(pTE, intKey, pCur->mmMissKeyHash, pCur->mmMissHashSlot, pCur->mmMissHashGen);
+    pCur->deferredMergedSeek = 1; pCur->mmActive = 1; pCur->cachedIntKey = intKey;
+    pCur->curFlags &= ~BTCF_ValidNKey; pCur->eState = CURSOR_VALID; *pRes = -1;
     return SQLITE_OK;
   }
 
   if( pTE ) pCur->pCur.root = pTE->root;
+  if( rootIsEmpty ) rootIsEmpty = prollyHashIsEmpty(&pCur->pCur.root);
   if( rootIsEmpty ){
-    rootIsEmpty = prollyHashIsEmpty(&pCur->pCur.root);
-  }
-  if( rootIsEmpty ){
-    *pRes = -1;  /* stock empty-table contract */
-    pCur->eState = CURSOR_INVALID;
+    prollyRecordTableProbeMissInt(pTE, intKey, 0, -1, 0);
+    *pRes = -1; pCur->eState = CURSOR_INVALID;
     return SQLITE_OK;
   }
 
   rc = prollyCursorSeekInt(&pCur->pCur, intKey, pRes);
   if( rc==SQLITE_OK ){
     if( *pRes==0 ){
-      pCur->eState = CURSOR_VALID;
-      pCur->curFlags |= BTCF_ValidNKey;
-      pCur->cachedIntKey = intKey;
-      cacheCurrentTreePayloadInline(pCur);
+      pCur->eState = CURSOR_VALID; pCur->curFlags |= BTCF_ValidNKey;
+      pCur->cachedIntKey = intKey; cacheCurrentTreePayloadInline(pCur);
+      prollyRecordTableSeekMissInt(pTE, intKey);
     } else if( pCur->pCur.eState==PROLLY_CURSOR_VALID ){
-      if( *pRes<0
-       && pCur->pBtree && pCur->pBtree->db
-       && !pCur->pBtree->db->autoCommit
-       && pCur->pBtree->db->pSavepoint==0 ){
+      if( *pRes<0 && pCur->pBtree && pCur->pBtree->db
+       && !pCur->pBtree->db->autoCommit && pCur->pBtree->db->pSavepoint==0 ){
         recordAppendSeekFloor(pTE, intKey);
       }
-      pCur->eState = CURSOR_VALID;
-      pCur->curFlags &= ~BTCF_ValidNKey;
+      prollyRecordTableProbeMissInt(pTE, intKey, 0, -1, 0);
+      pCur->eState = CURSOR_VALID; pCur->curFlags &= ~BTCF_ValidNKey;
       cacheCurrentTreePayloadInline(pCur);
     } else {
+      prollyRecordTableProbeMissInt(pTE, intKey, 0, -1, 0);
       pCur->eState = CURSOR_INVALID;
     }
   }
@@ -606,12 +595,10 @@ static int indexMovetoExactOneMap(
   if( pMiss ) *pMiss = (pEntry==0);
   *pDeleted = (pEntry && pEntry->op==PROLLY_EDIT_DELETE);
   if( pEntry && pEntry->op==PROLLY_EDIT_INSERT ){
+    pMap->seekMissKind = 0;
     pCur->pMutMap = pMap;
     setCursorToMutMapEntryPhys(pCur, (int)(pEntry - pMap->aEntries));
-    pCur->deferredTreeSeek = 1;
-    *pRes = defaultRc;
-    *pEqSeen = 1;
-    *pDone = 1;
+    pCur->deferredTreeSeek = 1; *pRes = defaultRc; *pEqSeen = 1; *pDone = 1;
   }
   return SQLITE_OK;
 }
@@ -1228,19 +1215,22 @@ static int indexMovetoTryExactTree(
   *pDone = 0;
   if( exactOnly && (isDeleted
       || (bCheckAboveRoot && keyAboveLoadedRoot(pCur, pSortKey, nSortKey))) ){
-    pCur->eState = CURSOR_INVALID;
-    *pRes = -1;
-    *pDone = 1;
+    if( !isDeleted ) prollyRecordTableProbeMissBlob(pCur, pTE, pSortKey, nSortKey);
+    pCur->eState = CURSOR_INVALID; *pRes = -1; *pDone = 1;
     return SQLITE_OK;
   }
   rc = indexMovetoExactTreeHit(
       pCur, pTE, nIdxField, defaultRc, pEqSeen, pSortKey, nSortKey,
       exactMutMapKey, isDeleted, pRes, pDone);
-  if( rc!=SQLITE_OK || *pDone ) return rc;
+  if( rc!=SQLITE_OK || *pDone ){
+    if( rc==SQLITE_OK && *pDone && *pRes==0 && !isDeleted && exactOnly ){
+      prollyRecordTableSeekMissBlob(pCur, pTE, pSortKey, nSortKey);
+    }
+    return rc;
+  }
   if( exactOnly ){
-    pCur->eState = CURSOR_INVALID;
-    *pRes = -1;
-    *pDone = 1;
+    if( !isDeleted ) prollyRecordTableProbeMissBlob(pCur, pTE, pSortKey, nSortKey);
+    pCur->eState = CURSOR_INVALID; *pRes = -1; *pDone = 1;
   }
   return SQLITE_OK;
 }

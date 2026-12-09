@@ -478,12 +478,14 @@ int snapshotPendingForFlush(Btree *pBtree, Pgno iTable,
       ProllyMutMap *pNewPending = 0;
       rc = allocEmptyPendingLike(pPending, &pNewPending);
       if( rc!=SQLITE_OK ) return rc;
+      pNewPending->clearEpoch = pPending->clearEpoch + 1;
       rc = appendPendingSnapshot(pState, iTable, pPending);
       if( rc!=SQLITE_OK ){
         freePendingMap(&pNewPending);
         return rc;
       }
       *ppPending = pNewPending;
+      tableEntryBumpFlushEpoch(findTable(pBtree, iTable));
       if( pCaptured ) *pCaptured = 1;
     }
     return SQLITE_OK;
@@ -939,13 +941,19 @@ static int rollbackNamedSavepoint(Btree *p, BtShared *pBt, int iSavepoint){
     freeSavepointTables(&p->aSavepointTables[j]);
   }
   p->nSavepoint = iSavepoint;
-  if( p->bHasDeferredVerify ){
+  {
     int k, bAny = 0;
     for(k=0; k<p->cat.n; k++){
       ProllyMutMap *pM = (ProllyMutMap*)p->cat.a[k].pPending;
-      if( pM && pM->nNeedVerify>0 ){ bAny = 1; break; }
+      tableEntryBumpFlushEpoch(&p->cat.a[k]);
+      if( pM ){
+        pM->syncTableRoot = 0;
+        pM->seekMissKind = 0;
+        pM->probeMissKind = 0;
+        if( pM->nNeedVerify>0 ) bAny = 1;
+      }
     }
-    p->bHasDeferredVerify = (u8)bAny;
+    if( p->bHasDeferredVerify ) p->bHasDeferredVerify = (u8)bAny;
   }
   for(pC=pBt->pCursor; pC; pC=pC->pNext){
     struct TableEntry *pTE;
@@ -1041,6 +1049,145 @@ int prollyBtreeSavepoint(Btree *p, int op, int iSavepoint){
 int sqlite3BtreeSavepoint(Btree *p, int op, int iSavepoint){
   if( !p ) return SQLITE_OK;
   return btreeReadResult(p, p->pOps->xSavepoint(p, op, iSavepoint));
+}
+
+void doltliteBtreeBindSyncParent(BtCursor *pCur, Index *pIdx){
+  Table *pTab;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->syncParentChecked ) return;
+  pCur->syncParentChecked = 1; pCur->syncParentRoot = 0;
+  if( !pIdx || !pIdx->pTable || IsPrimaryKeyIndex(pIdx)
+   || pIdx->bHasExpr || pIdx->pPartIdxWhere || pIdx->uniqNotNull ) return;
+  pTab = pIdx->pTable;
+  if( HasRowid(pTab) ){
+    if( pIdx->nColumn<1 || pIdx->aiColumn[pIdx->nColumn-1]!=XN_ROWID ) return;
+    pCur->syncParentRoot = pTab->tnum; pCur->syncParentIsInt = 1;
+    pCur->syncParentPkCol = 1; pCur->aSyncPkColIdx[0] = (u8)(pIdx->nColumn - 1);
+  }else{
+    Index *pPk = sqlite3PrimaryKeyIndex(pTab);
+    int j, nPk;
+    if( !pPk || pPk->nKeyCol<=0 || pPk->nKeyCol>4 || pIdx->nColumn>8 ) return;
+    nPk = pPk->nKeyCol;
+    for(j=0; j<nPk; j++){
+      int m, found = -1;
+      if( pPk->aSortOrder[j]!=SQLITE_SO_ASC
+       || (pPk->azColl[j] && sqlite3StrICmp(pPk->azColl[j], sqlite3StrBINARY)!=0) ) return;
+      for(m=0; m<pIdx->nColumn; m++){
+        if( pIdx->aiColumn[m]==pPk->aiColumn[j] ){
+          if( pIdx->aSortOrder[m]!=SQLITE_SO_ASC
+           || (pIdx->azColl[m] && sqlite3StrICmp(pIdx->azColl[m], sqlite3StrBINARY)!=0) ) return;
+          found = m; break;
+        }
+      }
+      if( found<0 ) return;
+      pCur->aSyncPkColIdx[j] = (u8)found;
+    }
+    pCur->syncParentRoot = pPk->tnum; pCur->syncParentIsInt = 0;
+    pCur->syncParentPkCol = (u8)nPk;
+  }
+}
+
+void doltliteBtreeBindSyncParentFromSchema(BtCursor *pCur, sqlite3 *db, int iDb){
+  HashElem *pElem;
+  Schema *pSchema;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->syncParentChecked ) return;
+  if( !db || iDb<0 || iDb>=db->nDb || !db->aDb[iDb].pSchema ){ pCur->syncParentChecked = 1; return; }
+  pSchema = db->aDb[iDb].pSchema;
+  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
+    Index *pIdx = (Index*)sqliteHashData(pElem);
+    if( pIdx && pIdx->tnum==pCur->pgnoRoot ){ doltliteBtreeBindSyncParent(pCur, pIdx); return; }
+  }
+  pCur->syncParentChecked = 1;
+}
+void doltliteBtreeClearIdxSync(BtCursor *pCur){
+  struct TableEntry *pTE;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps ) return;
+  pCur->bNextInsertLockstep = 0; pCur->syncParentRoot = 0;
+  pTE = cursorTableEntry(pCur);
+  if( pTE && pTE->pPending ) ((ProllyMutMap*)pTE->pPending)->syncTableRoot = 0;
+}
+void doltliteBtreeMarkNextInsertLockstep(BtCursor *pCur){
+  if( pCur && pCur->pCurOps==&prollyCursorOps ) pCur->bNextInsertLockstep = 1;
+}
+int prollyTrySyncedIndexDelete(
+  BtCursor *pCur, struct TableEntry *pTE, const Mem *aKeyMem, int nField,
+  const u8 *aKey, int nKey, const u16 *aOff, int bCanDefer, int *pbDone, int *pRes
+){
+  struct TableEntry *pTabTE;
+  ProllyMutMap *pTabMap, *pMap;
+  ProllyMutMapEntry *pDelEntry = 0;
+  int rc;
+  *pbDone = 0;
+  if( !pCur->syncParentRoot || !pTE || !bCanDefer || pCur->isTableRoot || pCur->pgnoRoot<=1 ) return SQLITE_OK;
+  pTabTE = syncParentTableEntry(pCur);
+  if( !pTabTE ) return SQLITE_OK;
+  if( pTabTE->flushEpoch==0 ) pTabTE->flushEpoch = 1;
+  pTabMap = (ProllyMutMap*)pTabTE->pPending;
+  pMap = (ProllyMutMap*)pTE->pPending;
+  if( !pMap || pMap->nEntries==0 || !pTabMap
+   || pMap->syncTableRoot!=pTabTE->iTable || pMap->syncTableEpoch!=pTabTE->flushEpoch
+   || pMap->syncTabClearEpoch!=pTabMap->clearEpoch
+   || pTabMap->seekMissKind==0 || pTabMap->seekMissGen!=pTabMap->generation
+   || pMap->lastSyncDelToken==pTabMap->seekMissToken
+   || !syncPkMatchesKey(pCur, aKeyMem, nField, aKey, aOff,
+                        pTabMap->aSeekMissKey, (int)pTabMap->nSeekMissKey,
+                        pTabMap->seekMissIntKey) ) return SQLITE_OK;
+  if( prollyHashIsEmpty(&pTE->root) ){ *pRes = 1; *pbDone = 1; return SQLITE_OK; }
+  pCur->pBtree->bTxnWrote = 1;
+  rc = prollyPrepareCursorWrite(pCur);
+  if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+  if( pCur->pBt->nIncrblobCur ){
+    prollyInvalidateIncrblobCursorsByKey(pCur->pBt, pCur->pgnoRoot, aKey, nKey);
+  }
+  pMap = pCur->pMutMap;
+  rc = prollyMutMapAppendAbsentUnhashed(pMap, aKey, nKey, 0, 0, 0, PROLLY_EDIT_DELETE, &pDelEntry);
+  if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
+  if( pDelEntry && !pDelEntry->bNeedVerify ){
+    pDelEntry->bNeedVerify = 1; pMap->nNeedVerify++; pCur->pBtree->bHasDeferredVerify = 1;
+  }
+  pMap->lastSyncDelToken = pTabMap->seekMissToken;
+  *pbDone = 1; *pRes = 0;
+  return SQLITE_OK;
+}
+int prollyTrySyncedIndexInsert(
+  BtCursor *pCur, const BtreePayload *pPayload, const u8 *pSortKey, int nSortKey,
+  const u16 *aOff, int nOffField, const u8 *pVal, int nVal,
+  ProllyMutMapEntry **ppEntry, int *pbDone
+){
+  struct TableEntry *pTabTE;
+  ProllyMutMap *pTabMap, *pMap = pCur->pMutMap;
+  int rc;
+  *pbDone = 0;
+  if( !pMap || !pCur->syncParentRoot ) return SQLITE_OK;
+  pTabTE = syncParentTableEntry(pCur);
+  if( !pTabTE ) return SQLITE_OK;
+  if( pTabTE->flushEpoch==0 ) pTabTE->flushEpoch = 1;
+  pTabMap = (ProllyMutMap*)pTabTE->pPending;
+  if( pMap->nEntries==0 ){
+    prollyBindSyncedIndexMap(pCur, pMap);
+    rc = prollyMutMapAppendAbsentUnhashed(pMap, pSortKey, nSortKey, 0, pVal, nVal, PROLLY_EDIT_INSERT, ppEntry);
+    if( rc==SQLITE_OK && pTabMap && pTabMap->probeMissKind ) pMap->lastSyncInsToken = pTabMap->probeMissToken;
+    *pbDone = 1; return rc;
+  }
+  if( !pTabMap || pMap->syncTableRoot!=pTabTE->iTable || pMap->syncTableEpoch!=pTabTE->flushEpoch
+   || pMap->syncTabClearEpoch!=pTabMap->clearEpoch
+   || pTabMap->probeMissKind==0 || pTabMap->probeMissGen!=pTabMap->generation
+   || pMap->lastSyncInsToken==pTabMap->probeMissToken
+   || !syncPkMatchesKey(pCur, pPayload->aMem, nOffField, pSortKey, aOff,
+                        pTabMap->aProbeMissKey, (int)pTabMap->nProbeMissKey,
+                        pTabMap->probeMissIntKey) ) return SQLITE_OK;
+  rc = prollyMutMapAppendAbsentUnhashed(pMap, pSortKey, nSortKey, 0, pVal, nVal, PROLLY_EDIT_INSERT, ppEntry);
+  if( rc==SQLITE_OK ) pMap->lastSyncInsToken = pTabMap->probeMissToken;
+  *pbDone = 1;
+  return rc;
+}
+void doltliteBtreeReserveMutMap(BtCursor *pCur, int nAddEntries, int bWantHash){
+  ProllyMutMap *pMap;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || !pCur->pBtree
+   || pCur->pBtree->inTrans!=TRANS_WRITE || !(pCur->curFlags & BTCF_WriteFlag)
+   || pCur->pgnoRoot<=1 || nAddEntries<32 ) return;
+  if( prollyPrepareCursorWrite(pCur)!=SQLITE_OK ) return;
+  pMap = pCur->pMutMap;
+  if( pMap ) (void)prollyMutMapReserve(pMap, pMap->nEntries + nAddEntries, bWantHash);
 }
 
 #endif /* DOLTLITE_PROLLY */

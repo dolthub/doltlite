@@ -29,6 +29,11 @@ int doltliteSyntheticRowidFromRecord(const u8*, int, const KeyInfo*, i64*);
 int doltliteBtreeInsertWithRowid(BtCursor*, const BtreePayload*, int, int,
                                  int, i64*, int*);
 int doltliteBtreeIdxDeleteExact(BtCursor*, Mem*, int, int, int*);
+void doltliteBtreeBindSyncParent(BtCursor*, Index*);
+void doltliteBtreeBindSyncParentFromSchema(BtCursor*, sqlite3*, int);
+void doltliteBtreeClearIdxSync(BtCursor*);
+void doltliteBtreeMarkNextInsertLockstep(BtCursor*);
+void doltliteBtreeReserveMutMap(BtCursor*, int, int);
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3*);
 static SQLITE_NOINLINE int doltliteMakeRecordFromMems(
   Vdbe *p, Mem *pData0, int nField, Mem *pOut
@@ -131,6 +136,12 @@ static SQLITE_NOINLINE int doltliteVdbeIdxInsertElided(
   if( db->aLimit[SQLITE_LIMIT_LENGTH]<256 ){
     rc = SQLITE_NOTFOUND;
   }else{
+    if( !sqlite3WritableSchema(db) ){
+      doltliteBtreeBindSyncParentFromSchema(pC->uc.pCursor, db, pC->iDb);
+      doltliteBtreeMarkNextInsertLockstep(pC->uc.pCursor);
+    }else{
+      doltliteBtreeClearIdxSync(pC->uc.pCursor);
+    }
     rc = doltliteBtreeInsertWithRowid(pC->uc.pCursor, &x, insFlags, seekRes,
                                       0, 0, 0);
   }
@@ -343,6 +354,7 @@ static SQLITE_NOINLINE int doltliteVdbeIdxDeleteFast(
   Vdbe *p, Op *pOp, BtCursor *pCrsr, Mem *aMem, int *pRes
 ){
   sqlite3 *db = p->db;
+  int rc;
   int bCanDefer = pOp->p4type==P4_INDEX && pOp->p4.pIdx!=0
     && !pOp->p4.pIdx->bHasExpr
     && (pOp->p4.pIdx->pTable->tabFlags & TF_HasVirtual)==0
@@ -353,12 +365,38 @@ static SQLITE_NOINLINE int doltliteVdbeIdxDeleteFast(
     && p->nFrame==0
     && db->nVdbeActive==1
     && (db->autoCommit || (p->usesStmtJournal && db->nStatement>0));
-  int rc = doltliteBtreeIdxDeleteExact(pCrsr, &aMem[pOp->p2],
-                                       (int)pOp->p5, bCanDefer, pRes);
+  if( !sqlite3WritableSchema(db) && pOp->p4type==P4_INDEX && pOp->p4.pIdx!=0 ){
+    doltliteBtreeBindSyncParent(pCrsr, pOp->p4.pIdx);
+  }else{
+    doltliteBtreeClearIdxSync(pCrsr);
+  }
+  rc = doltliteBtreeIdxDeleteExact(pCrsr, &aMem[pOp->p2],
+                                   (int)pOp->p5, bCanDefer, pRes);
   if( rc==SQLITE_OK && *pRes==0 && bCanDefer ){
     p->hasDeferredIdxDel = 1;
   }
   return rc;
+}
+static SQLITE_NOINLINE void doltliteVdbeMutMapReserve(Vdbe *p, Op *pOp){
+  VdbeCursor *pEph;
+  i64 nRow = 0;
+  int i, iBase = pOp->p2, nCur = pOp->p3, iDataCur = pOp->p4.i;
+  int tabMult = pOp->p5 ? (int)pOp->p5 : 1;
+  if( pOp->p1<0 || pOp->p1>=p->nCursor ) return;
+  pEph = p->apCsr[pOp->p1];
+  if( !pEph || pEph->eCurType!=CURTYPE_BTREE || !pEph->uc.pCursor ) return;
+  if( sqlite3BtreeCount(p->db, pEph->uc.pCursor, &nRow)!=SQLITE_OK || nRow<32 ){
+    return;
+  }
+  if( nRow > 131072 ) nRow = 131072;
+  for(i=0; i<nCur && iBase+i<p->nCursor; i++){
+    VdbeCursor *pC = p->apCsr[iBase+i];
+    int isTable = (iBase+i == iDataCur);
+    int nAdd;
+    if( !pC || pC->eCurType!=CURTYPE_BTREE || !pC->uc.pCursor ) continue;
+    nAdd = (int)(nRow * (isTable ? tabMult : 2));
+    doltliteBtreeReserveMutMap(pC->uc.pCursor, nAdd, isTable);
+  }
 }
 #else
 #ifdef SQLITE_ENABLE_PREUPDATE_HOOK
@@ -4662,6 +4700,16 @@ case OP_DoltliteSeqRename: {
   sqlite3VdbeMemRelease(&tmpNew);
   sqlite3VdbeMemRelease(&tmpOld);
   if( rc ) goto abort_due_to_error;
+  break;
+}
+
+/* Opcode: DoltliteMutMapReserve P1 P2 P3 P4 P5
+**
+** Doltlite-only. Pre-size pending mutation maps for write cursors
+** P2..P2+P3-1 based on the row count of Pass-1 ephemeral cursor P1.
+*/
+case OP_DoltliteMutMapReserve: {
+  doltliteVdbeMutMapReserve(p, pOp);
   break;
 }
 

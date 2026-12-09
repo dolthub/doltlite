@@ -26923,6 +26923,169 @@ static void run_fused_idxdelete_deferred_verify(void){
   removeDbFiles(zPath);
 }
 
+static void run_synced_index_unhashed_append_and_mutmap_reserve(void){
+  char zPath[256];
+  sqlite3 *db = 0;
+  int rc;
+
+  printf("=== Synced Secondary-Index Unhashed Append & MutMap Reserve Test ===\n\n");
+  snprintf(zPath, sizeof(zPath), "%s/synced_idx_reserve.db", DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+
+  check("siam_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("siam_setup", execSql(db,
+    "CREATE TABLE t(id TEXT PRIMARY KEY, k INT, grp INT, v INT);"
+    "CREATE INDEX t_k ON t(k);"
+    "CREATE INDEX t_g ON t(grp);"
+    "CREATE INDEX t_gv ON t(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) "
+    "INSERT INTO t SELECT printf('%016x', i), i, i%17, (i*31)%97 FROM c;"
+    "CREATE TABLE tc(id TEXT NOT NULL, grp INT NOT NULL, k INT, v INT, PRIMARY KEY(id, grp));"
+    "CREATE INDEX tc_g ON tc(grp);"
+    "CREATE INDEX tc_gv ON tc(grp, v);"
+    "CREATE INDEX tc_k ON tc(k);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<120) "
+    "INSERT INTO tc SELECT printf('%016x', i), i%13, i, (i*19)%53 FROM c;"
+    "CREATE TABLE ti(id INTEGER PRIMARY KEY, k INT, grp INT, v INT);"
+    "CREATE INDEX ti_k ON ti(k);"
+    "CREATE INDEX ti_g ON ti(grp);"
+    "CREATE INDEX ti_gv ON ti(grp, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<120) "
+    "INSERT INTO ti SELECT i, i*3, i%11, (i*23)%71 FROM c;")==SQLITE_OK);
+
+  /* (1) Clean multi-row PK rewrite: verify secondary indexes stay unhashed
+  **     (aHash == NULL) and mutmap reserve pre-sized aEntries (nAlloc >= 400). */
+  check("siam_clean_begin", execSql(db,
+    "BEGIN; UPDATE t SET id = printf('%016x', k + 1000);")==SQLITE_OK);
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    int i, nUnhashedIdx = 0, nReserved = 0;
+    for(i=0; i<pBt->cat.n; i++){
+      ProllyMutMap *pM = (ProllyMutMap*)pBt->cat.a[i].pPending;
+      if( !pM || pM->nEntries<300 ) continue;
+      if( pM->nAlloc>=400 ) nReserved++;
+      if( pM->aHash==0 && pM->syncTableRoot!=0 ) nUnhashedIdx++;
+    }
+    check("siam_clean_reserved", nReserved==4);
+    check("siam_clean_unhashed", nUnhashedIdx==3);
+  }
+  check("siam_clean_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+  check("siam_clean_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_clean_cnt", queryInt64(db, "SELECT count(*) FROM t INDEXED BY t_gv WHERE grp>=0")==200);
+
+  /* Composite PK (non-contiguous PK columns in tc_g/tc_gv) & Integer PK */
+  check("siam_comp_upd", execSql(db,
+    "BEGIN; UPDATE tc SET id = printf('%016x', k + 2000); COMMIT;")==SQLITE_OK);
+  check("siam_comp_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_int_upd", execSql(db,
+    "BEGIN; UPDATE ti SET id = id + 2000; COMMIT;")==SQLITE_OK);
+  check("siam_int_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (2) Partially-dirty table (#5010 pattern): 12.5% pre-mutated in T and t_gv */
+  check("siam_partial_5010", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET v = v + 1 WHERE k % 8 = 0;"
+    "UPDATE t SET id = printf('%016x', k + 3000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_partial_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_partial_sum",
+        queryInt64(db, "SELECT sum(v) FROM t INDEXED BY t_gv")==
+        queryInt64(db, "SELECT sum(v) FROM t NOT INDEXED"));
+
+  /* (3) Self-update (id=id and partial self-update) */
+  check("siam_self_all", execSql(db, "BEGIN; UPDATE t SET id = id; COMMIT;")==SQLITE_OK);
+  check("siam_self_partial", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET id = CASE WHEN k%3=0 THEN id ELSE printf('%016x', k + 5000) END;"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_self_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (4) Duplicate target PK / ON CONFLICT (ABORT, IGNORE, REPLACE) */
+  rc = sqlite3_exec(db, "UPDATE t SET id = printf('%016x', 5001) WHERE k<=5;", 0, 0, 0);
+  check("siam_dup_abort", (rc&0xff)==SQLITE_CONSTRAINT);
+  check("siam_dup_abort_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_dup_ignore", execSql(db,
+    "UPDATE OR IGNORE t SET id = printf('%016x', 5001) WHERE k<=5;")==SQLITE_OK);
+  check("siam_dup_ignore_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("siam_dup_replace", execSql(db,
+    "UPDATE OR REPLACE t SET id = printf('%016x', 6000 + (k%2)) WHERE k<=6;")==SQLITE_OK);
+  check("siam_dup_replace_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (5) Savepoint rollback invalidating sync epoch */
+  check("siam_sp_rb", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET v = v + 10 WHERE k % 5 = 0;"
+    "SAVEPOINT s1;"
+    "UPDATE t SET id = id || '_sp';"
+    "ROLLBACK TO s1;"
+    "RELEASE s1;"
+    "UPDATE t SET id = printf('%016x', k + 8000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_sp_rb_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (6) Independent flush of parent table T while secondary indexes stay pending */
+  check("siam_indep_begin", execSql(db,
+    "BEGIN;"
+    "UPDATE t SET v = v + 1 WHERE k % 4 = 0;")==SQLITE_OK);
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    int i, flushed = 0;
+    for(i=0; i<pBt->cat.n; i++){
+      if( pBt->cat.a[i].zName && strcmp(pBt->cat.a[i].zName, "t")==0 ){
+        check("siam_indep_flush",
+              flushPendingForTable(pBt, pBt->pBt, &pBt->cat.a[i], 1)==SQLITE_OK);
+        flushed = 1;
+        break;
+      }
+    }
+    check("siam_indep_found", flushed==1);
+  }
+  check("siam_indep_upd", execSql(db,
+    "UPDATE t SET id = printf('%016x', k + 9000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_indep_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (7) writable_schema=ON invalidates sync epoch safely */
+  check("siam_ws_on", execSql(db,
+    "BEGIN;"
+    "PRAGMA writable_schema=ON;"
+    "UPDATE t SET v = v + 1 WHERE k <= 50;"
+    "PRAGMA writable_schema=OFF;"
+    "UPDATE t SET id = printf('%016x', k + 11000);"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_ws_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (8) Embedded 0x18 (SORTKEY_TEXT) and NUL bytes in text PK */
+  check("siam_special_pk", execSql(db,
+    "CREATE TABLE ts(id TEXT PRIMARY KEY, grp INT, v INT);"
+    "CREATE INDEX ts_g ON ts(grp);"
+    "INSERT INTO ts VALUES (char(24)||'abc', 1, 10), ('abc', 1, 20), "
+    "  ('x'||char(0)||'y', 2, 30), ('z'||char(24)||'0001', 2, 40);"
+    "BEGIN;"
+    "UPDATE ts SET v = v + 1 WHERE grp = 1;"
+    "UPDATE ts SET id = 'new_' || id;"
+    "COMMIT;")==SQLITE_OK);
+  check("siam_special_pk_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* (9) Small update (<32 rows) does NOT over-reserve */
+  check("siam_small_upd", execSql(db,
+    "BEGIN; UPDATE ti SET id = id + 5000 WHERE id <= 2005;")==SQLITE_OK);
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    int i, maxAlloc = 0;
+    for(i=0; i<pBt->cat.n; i++){
+      ProllyMutMap *pM = (ProllyMutMap*)pBt->cat.a[i].pPending;
+      if( pM && pM->nAlloc > maxAlloc ) maxAlloc = pM->nAlloc;
+    }
+    check("siam_small_no_overreserve", maxAlloc<=32);
+  }
+  check("siam_small_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+  check("siam_small_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -27257,7 +27420,8 @@ static const RegressionCase aCases[] = {
   { "lazy_shared_rowid_seq_and_pending_bitmask", "Lazy Shared Rowid Sequence And Pending Bitmask Test", run_lazy_shared_rowid_seq_and_pending_bitmask },
   { "update_pk_noconflict_skip_and_stack_unpacked", "Update PK NoConflict Skip, Stack UnpackedRecord & Exact IdxDelete Test", run_update_pk_noconflict_skip_and_stack_unpacked },
   { "merged_scan_cursor_insert_and_cached_hashslot", "Merged-Scan Cursor Insert, Cached HashSlot & aMem SortKey Test", run_merged_scan_cursor_insert_and_cached_hashslot },
-  { "fused_idxdelete_deferred_verify", "Fused IdxDelete, Deferred Verify & Elided MakeRecord Test", run_fused_idxdelete_deferred_verify }
+  { "fused_idxdelete_deferred_verify", "Fused IdxDelete, Deferred Verify & Elided MakeRecord Test", run_fused_idxdelete_deferred_verify },
+  { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve }
 };
 
 static int run_case_by_name(const char *zName){
