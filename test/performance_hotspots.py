@@ -514,14 +514,15 @@ ANALYZE;
 
 def bucket_workloads(rows=BUCKET_ROWS, probes=BUCKET_PROBES, suite="all"):
     """Each case isolates one cause against stock: primary-key index rewrites
-    (hotspots) and pending-edit-map regression guards (regressions). Every case is
+    and pending-edit-map regression guards (regressions). Every case is
     (name, storage, key, indexes, cache KiB, untimed prepare, query, expected)."""
     if suite not in SUITES:
         raise ValueError(f"unknown suite: {suite}")
     probe = (f"WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<{probes}) "
              f"SELECT count(*),coalesce(sum((SELECT v FROM t WHERE k=24*c.i)),0) FROM c;")
     text_key = f"UPDATE t SET id=printf('%016x',k/3+{rows});"
-    hotspot_cases = [
+    hotspot_cases = []
+    regression_cases = [
         ("pk_rewrite_text_no_indexes", "file", "text", "none", BUCKET_CACHE_KIB, "",
          text_key, str(rows)),
         ("pk_rewrite_text_three_indexes", "file", "text", "three", BUCKET_CACHE_KIB, "",
@@ -530,8 +531,6 @@ def bucket_workloads(rows=BUCKET_ROWS, probes=BUCKET_PROBES, suite="all"):
          f"UPDATE t SET id=id+{rows};", str(rows)),
         ("pk_rewrite_composite_three_indexes", "file", "composite", "three", BUCKET_CACHE_KIB, "",
          text_key, str(rows)),
-    ]
-    regression_cases = [
         ("pending_update_memory", "memory", "integer", "none", BUCKET_CACHE_KIB, "",
          "UPDATE t SET v=v+1;", str(rows)),
         ("pending_index_probes_deleted", "file", "integer", "three", BUCKET_CACHE_KIB,
