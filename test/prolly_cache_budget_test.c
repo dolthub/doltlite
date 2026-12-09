@@ -132,7 +132,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->rowHead.pLruNext; p!=&pCache->rowTail; p=p->pLruNext){
@@ -145,7 +145,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->wideHead.pLruNext; p!=&pCache->wideTail; p=p->pLruNext){
@@ -158,7 +158,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
     if( p->pPacked ) nShared++;
     if( p->bWideFull ) nWideFull += nEntry;
     else bWideOutside = 1;
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->prefixHead.pLruNext; p!=&pCache->prefixTail; p=p->pLruNext){
@@ -171,7 +171,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->internalHead.pLruNext; p!=&pCache->internalTail;
@@ -184,7 +184,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    nInternal += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    nInternal += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                + sqlite3_msize(p->apChild) + nCV;
   }
   n += nInternal;

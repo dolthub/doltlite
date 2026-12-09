@@ -266,22 +266,12 @@ static SQLITE_INLINE void prollyXXH32x4Mixed16(
 #undef PROLLY_XXH_ROTL_NEON
 #undef PROLLY_XXH_ROUND_NEON
 
-#elif defined(__SSE2__) && PROLLY_LITTLE_ENDIAN
+#elif defined(__SSE4_1__) && PROLLY_LITTLE_ENDIAN
 #include <emmintrin.h>
-#if defined(__SSE4_1__)
 #include <smmintrin.h>
-#endif
 
 static SQLITE_INLINE __m128i prollyXxhSse2Mul32(__m128i a, __m128i b){
-#if defined(__SSE4_1__)
   return _mm_mullo_epi32(a, b);
-#else
-  __m128i t1 = _mm_mul_epu32(a, b);
-  __m128i t2 = _mm_mul_epu32(_mm_srli_si128(a, 4), _mm_srli_si128(b, 4));
-  return _mm_unpacklo_epi32(
-      _mm_shuffle_epi32(t1, _MM_SHUFFLE(0, 0, 2, 0)),
-      _mm_shuffle_epi32(t2, _MM_SHUFFLE(0, 0, 2, 0)));
-#endif
 }
 
 #define PROLLY_XXH_ROTL_SSE2(x, r) \
