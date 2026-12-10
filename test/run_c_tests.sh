@@ -20,6 +20,7 @@ cd "$BUILD_DIR" || { echo "Build dir $BUILD_DIR not found"; exit 2; }
 
 COVERAGE_TESTS=(
   ancestor_test
+  sqlite_embed_api_test
   sql_transaction_test
   invariant_test
   three_way_diff_test
@@ -48,6 +49,7 @@ COVERAGE_TESTS=(
   prolly_node_search_test
   prolly_mutmap_order_test
   prolly_btree_saveposition_test
+  prolly_btree_scan_test
   scoped_refs_push_test
   remote_chunk_integrity_test
   remote_partial_push_test
