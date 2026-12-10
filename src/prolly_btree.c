@@ -928,9 +928,13 @@ static int prollyBtreeCursor(
 
   pCur->curIntKey = (pTE->flags & BTREE_INTKEY) ? 1 : 0;
   if( !pCur->curIntKey ){
-    int rcRoot = SQLITE_OK;
-    pCur->isTableRoot = tableEntryIsTableRoot(p, pTE, &rcRoot) ? 1 : 0;
-    if( rcRoot!=SQLITE_OK ) return rcRoot;
+    if( pTE->tableRootKnown ){
+      pCur->isTableRoot = pTE->isTableRoot ? 1 : 0;
+    }else{
+      int rcRoot = SQLITE_OK;
+      pCur->isTableRoot = tableEntryIsTableRoot(p, pTE, &rcRoot) ? 1 : 0;
+      if( rcRoot!=SQLITE_OK ) return rcRoot;
+    }
   }
 
   pCur->pBtree = p;
@@ -938,6 +942,8 @@ static int prollyBtreeCursor(
 
   if( wrFlag & BTREE_WRCSR ){
     pCur->curFlags = BTCF_WriteFlag;
+    pCur->nWriteStep = 0;
+    pCur->nWriteFullLoad = 0;
   }
 
   if( pTE->pPending ){
@@ -958,8 +964,6 @@ static int prollyBtreeCursor(
                     &pTE->root, pTE->flags);
   prollyCursorAllowSparse(&pCur->pCur, 1);
   pCur->pCur.bAllowPrefix = 1;
-  pCur->nWriteStep = 0;
-  pCur->nWriteFullLoad = 0;
 
   pCur->cachedCatIdx = (int)(pTE - p->cat.a);
   pCur->pNext = pBt->pCursor;
@@ -1003,7 +1007,9 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
   }
   pCur->pMutMap = 0;
 
-  prollyCursorClose(&pCur->pCur);
+  if( pCur->pCur.aLevel[0].pEntry ){
+    prollyCursorClose(&pCur->pCur);
+  }
 
   CLEAR_CACHED_PAYLOAD(pCur);
   if( pCur->pReconPayload ){
@@ -1038,10 +1044,14 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
     pCur->pKey = 0;
   }
 
-  for(pp=&pBt->pCursor; *pp; pp=&(*pp)->pNext){
-    if( *pp==pCur ){
-      *pp = pCur->pNext;
-      break;
+  if( pBt->pCursor==pCur ){
+    pBt->pCursor = pCur->pNext;
+  }else{
+    for(pp=&pBt->pCursor; *pp; pp=&(*pp)->pNext){
+      if( *pp==pCur ){
+        *pp = pCur->pNext;
+        break;
+      }
     }
   }
 
@@ -1052,9 +1062,11 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
     pCur->countedOpenCurRoot = 0;
   }
   pCur->cachedCatIdx = -1;
-  pCur->cachedTabValid = 0;
-  pCur->pCachedTab = 0;
-  pCur->pCachedSchema = 0;
+  if( pCur->cachedTabValid ){
+    pCur->cachedTabValid = 0;
+    pCur->pCachedTab = 0;
+    pCur->pCachedSchema = 0;
+  }
   pCur->pBt = 0;
   pCur->pBtree = 0;
   pCur->eState = CURSOR_INVALID;
