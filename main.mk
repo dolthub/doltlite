@@ -2995,6 +2995,7 @@ DOLTLITE_C_TESTS = \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
+	prolly_btree_scan_test$(T.exe) \
 	scoped_refs_push_test$(T.exe) \
 	remote_chunk_integrity_test$(T.exe) \
 	remote_partial_push_test$(T.exe) \
@@ -3047,6 +3048,7 @@ DOLTLITE_C_TESTS_INTERNAL_ARCHIVE = \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
+	prolly_btree_scan_test$(T.exe) \
 	scoped_refs_push_test$(T.exe) \
 	remote_chunk_integrity_test$(T.exe) \
 	dump_test$(T.exe) \

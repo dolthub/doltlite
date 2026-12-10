@@ -1,0 +1,1273 @@
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include "sqliteInt.h"
+#include "vdbeInt.h"
+#include "prolly_btree_int.h"
+#include "lib/c_test_sql.h"
+
+static sqlite3_mem_methods gRealMem;
+static int gFailNextAlloc = 0;
+
+static void *oomMalloc(int n){
+  if( gFailNextAlloc>0 ){
+    gFailNextAlloc--;
+    if( gFailNextAlloc==0 ) return 0;
+  }
+  return gRealMem.xMalloc(n);
+}
+
+static void *oomRealloc(void *p, int n){
+  if( gFailNextAlloc>0 ){
+    gFailNextAlloc--;
+    if( gFailNextAlloc==0 ) return 0;
+  }
+  return gRealMem.xRealloc(p, n);
+}
+
+static void checkI64(const char *zName, i64 got, i64 want){
+  if( got==want ){
+    nPass++;
+  }else{
+    nFail++;
+    fprintf(stderr, "FAIL: %s: got %lld, want %lld\n",
+            zName, (long long)got, (long long)want);
+  }
+}
+
+static int explainHasOpcode(sqlite3 *db, const char *zSql, const char *zOp){
+  sqlite3_stmt *p = 0;
+  char *zExplain = sqlite3_mprintf("EXPLAIN %s", zSql);
+  int found = 0;
+  if( !zExplain ) return -1;
+  if( sqlite3_prepare_v2(db, zExplain, -1, &p, 0)!=SQLITE_OK ){
+    sqlite3_free(zExplain);
+    return -1;
+  }
+  sqlite3_free(zExplain);
+  while( sqlite3_step(p)==SQLITE_ROW ){
+    const unsigned char *z = sqlite3_column_text(p, 1);
+    if( z && strcmp((const char*)z, zOp)==0 ) found = 1;
+  }
+  sqlite3_finalize(p);
+  return found;
+}
+
+static int queryIsNull(sqlite3 *db, const char *zSql){
+  sqlite3_stmt *p = 0;
+  int isNull = -1;
+  if( sqlite3_prepare_v2(db, zSql, -1, &p, 0)!=SQLITE_OK ) return -1;
+  if( sqlite3_step(p)==SQLITE_ROW ){
+    isNull = (sqlite3_column_type(p, 0)==SQLITE_NULL) ? 1 : 0;
+  }
+  sqlite3_finalize(p);
+  return isNull;
+}
+
+static int queryDouble(sqlite3 *db, const char *zSql, double *pOut){
+  sqlite3_stmt *p = 0;
+  int rc = sqlite3_prepare_v2(db, zSql, -1, &p, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = sqlite3_step(p);
+  if( rc==SQLITE_ROW ){
+    *pOut = sqlite3_column_double(p, 0);
+    rc = SQLITE_OK;
+  }
+  sqlite3_finalize(p);
+  return rc;
+}
+
+static int stepErrorCode(sqlite3 *db, const char *zSql){
+  sqlite3_stmt *p = 0;
+  int rc = sqlite3_prepare_v2(db, zSql, -1, &p, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  while( (rc = sqlite3_step(p))==SQLITE_ROW ){}
+  sqlite3_finalize(p);
+  return rc;
+}
+
+/* -------------------------------------------------------------------------
+** 1. OP_SumRange on intkey tables: wide headers (>127 bytes), 2-byte and
+**    3-byte varint prior columns, NULLs, all integer widths including 6-byte
+**    signed positive/negative integers, empty table, pending edits, REAL/TEXT
+**    and int64-overflow fallback.
+** ------------------------------------------------------------------------- */
+static void testSumIntRangeEdges(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  char zColSql[4096];
+  char zInsSql[4096];
+  int pos, i;
+  double d = 0.0;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_sum_int_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("sum_int: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  /* 1a. Wide record header (>= 128 bytes): 135 integer columns. */
+  pos = snprintf(zColSql, sizeof(zColSql), "CREATE TABLE tw(id INTEGER PRIMARY KEY");
+  for(i=1; i<=135; i++){
+    pos += snprintf(zColSql + pos, sizeof(zColSql) - (size_t)pos, ", c%d INT", i);
+  }
+  snprintf(zColSql + pos, sizeof(zColSql) - (size_t)pos, ");");
+  check("sum_int: create wide", dlExecSql(db, zColSql)==SQLITE_OK);
+
+  pos = snprintf(zInsSql, sizeof(zInsSql), "INSERT INTO tw VALUES(1");
+  for(i=1; i<=134; i++){
+    pos += snprintf(zInsSql + pos, sizeof(zInsSql) - (size_t)pos, ", 0");
+  }
+  snprintf(zInsSql + pos, sizeof(zInsSql) - (size_t)pos, ", 77);");
+  check("sum_int: insert wide 1", dlExecSql(db, zInsSql)==SQLITE_OK);
+
+  pos = snprintf(zInsSql, sizeof(zInsSql), "INSERT INTO tw VALUES(2");
+  for(i=1; i<=134; i++){
+    pos += snprintf(zInsSql + pos, sizeof(zInsSql) - (size_t)pos, ", 1");
+  }
+  snprintf(zInsSql + pos, sizeof(zInsSql) - (size_t)pos, ", 23);");
+  check("sum_int: insert wide 2", dlExecSql(db, zInsSql)==SQLITE_OK);
+
+  check("sum_int: wide uses SumRange",
+        explainHasOpcode(db, "SELECT sum(c135) FROM tw WHERE id BETWEEN 1 AND 2",
+                         "SumRange")==1);
+  checkI64("sum_int: wide sum",
+           dlQueryInt64(db, "SELECT sum(c135) FROM tw WHERE id BETWEEN 1 AND 2", -1),
+           100);
+
+  /* 1b. Prior 2-byte varint (100B text) & 3-byte varint (9000B text) fields,
+  **     NULLs, 0, 1, 1B, 2B, 3B, 4B, 6B (+ and -), 8B integers.
+  **     Include a non-NULL trailing column so SQLite emits serial type 0 for
+  **     NULL v instead of truncating the record header. */
+  check("sum_int: create tvar",
+        dlExecSql(db,
+          "CREATE TABLE tvar(id INTEGER PRIMARY KEY, s1 TEXT, s2 TEXT, v INTEGER, tail INTEGER);"
+          "CREATE TABLE tempty(id INTEGER PRIMARY KEY, v INTEGER);")==SQLITE_OK);
+  {
+    sqlite3_stmt *pIns = 0;
+    char aMed[101];
+    char aBig[9001];
+    static const struct { int isNull; i64 val; } aRows[] = {
+      { 1, 0 },
+      { 0, 0 },
+      { 0, 1 },
+      { 0, -42 },
+      { 0, 1000 },
+      { 0, 100000 },
+      { 0, 1000000000LL },
+      { 0, 5000000000LL },        /* 6-byte positive (st==5) */
+      { 0, -4000000000LL },       /* 6-byte negative (st==5) */
+      { 0, 100000000000000LL },   /* 8-byte (st==6) */
+    };
+    i64 wantSum = 0;
+    int nRows = (int)(sizeof(aRows)/sizeof(aRows[0]));
+    memset(aMed, 'm', 100); aMed[100] = '\0';
+    memset(aBig, 'b', 9000); aBig[9000] = '\0';
+
+    check("sum_int: prepare tvar insert",
+          sqlite3_prepare_v2(db, "INSERT INTO tvar VALUES(?, ?, ?, ?, 1)",
+                             -1, &pIns, 0)==SQLITE_OK);
+    for(i=0; i<nRows; i++){
+      sqlite3_reset(pIns);
+      sqlite3_bind_int(pIns, 1, i + 1);
+      sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
+      sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+      if( aRows[i].isNull ){
+        sqlite3_bind_null(pIns, 4);
+      }else{
+        sqlite3_bind_int64(pIns, 4, aRows[i].val);
+        wantSum += aRows[i].val;
+      }
+      check("sum_int: insert tvar row", sqlite3_step(pIns)==SQLITE_DONE);
+    }
+    sqlite3_finalize(pIns);
+
+    check("sum_int: tvar uses SumRange",
+          explainHasOpcode(db, "SELECT sum(v) FROM tvar WHERE id BETWEEN 1 AND 10",
+                           "SumRange")==1);
+    checkI64("sum_int: tvar sum",
+             dlQueryInt64(db, "SELECT sum(v) FROM tvar WHERE id BETWEEN 1 AND 10", -1),
+             wantSum);
+    checkI64("sum_int: rowid sum",
+             dlQueryInt64(db, "SELECT sum(id) FROM tvar WHERE id BETWEEN 1 AND 10", -1),
+             55);
+    check("sum_int: all-NULL range returns NULL",
+          queryIsNull(db, "SELECT sum(v) FROM tvar WHERE id BETWEEN 1 AND 1")==1);
+    check("sum_int: total on all-NULL range returns 0.0",
+          queryDouble(db, "SELECT total(v) FROM tvar WHERE id BETWEEN 1 AND 1", &d)==SQLITE_OK
+          && d==0.0);
+    check("sum_int: empty table returns NULL",
+          queryIsNull(db, "SELECT sum(v) FROM tempty WHERE id BETWEEN 1 AND 10")==1);
+    check("sum_int: inverted bounds returns NULL",
+          queryIsNull(db, "SELECT sum(v) FROM tvar WHERE id BETWEEN 10 AND 5")==1);
+
+    /* Pending uncommitted edit triggers SQLITE_NOTFOUND fallback to VDBE. */
+    check("sum_int: pending begin", dlExecSql(db, "BEGIN; INSERT INTO tvar VALUES(11, 'x', 'y', 50, 1);")==SQLITE_OK);
+    checkI64("sum_int: pending sum",
+             dlQueryInt64(db, "SELECT sum(v) FROM tvar WHERE id BETWEEN 1 AND 11", -1),
+             wantSum + 50);
+    check("sum_int: pending rollback", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+
+    /* REAL and int64-overflow fallback paths. */
+    check("sum_int: create tmix",
+          dlExecSql(db,
+            "CREATE TABLE tmix(id INTEGER PRIMARY KEY, v);"
+            "INSERT INTO tmix VALUES(1, 1.5), (2, '2.5'), (3, 9223372036854775807), (4, 10);")==SQLITE_OK);
+    check("sum_int: real+text fallback",
+          queryDouble(db, "SELECT sum(v) FROM tmix WHERE id BETWEEN 1 AND 2", &d)==SQLITE_OK
+          && d==4.0);
+    check("sum_int: int64 overflow fallback",
+          stepErrorCode(db, "SELECT sum(v) FROM tmix WHERE id BETWEEN 3 AND 4")==SQLITE_ERROR);
+    check("sum_int: total overflow to float",
+          queryDouble(db, "SELECT total(v) FROM tmix WHERE id BETWEEN 3 AND 4", &d)==SQLITE_OK
+          && d > 9.0e18);
+  }
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 2. OP_SumRange on non-intkey (covering index) ranges: multi-leaf, exclusive
+**    bounds, empty/inverted blob range, seek past end (res<0), unsupported
+**    collation (RTRIM), and NOCASE with embedded NUL bound.
+** ------------------------------------------------------------------------- */
+static void testSumBlobRangeEdges(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  int i;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_sum_blob_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("sum_blob: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("sum_blob: schema",
+        dlExecSql(db,
+          "CREATE TABLE tb(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);"
+          "CREATE INDEX idx_tb_kv ON tb(k, v);"
+          "CREATE TABLE tr(id INTEGER PRIMARY KEY, k TEXT COLLATE RTRIM, v INTEGER);"
+          "CREATE INDEX idx_tr_kv ON tr(k, v);"
+          "CREATE TABLE tn(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, v INTEGER);"
+          "CREATE INDEX idx_tn_kv ON tn(k, v);")==SQLITE_OK);
+
+  check("sum_blob: begin seed", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  {
+    sqlite3_stmt *pIns = 0;
+    check("sum_blob: prepare",
+          sqlite3_prepare_v2(db, "INSERT INTO tb VALUES(?, ?, ?)", -1, &pIns, 0)==SQLITE_OK);
+    for(i=1; i<=300; i++){
+      sqlite3_reset(pIns);
+      sqlite3_bind_int(pIns, 1, i);
+      sqlite3_bind_int(pIns, 2, i * 2); /* even keys 2..600 */
+      if( i==5 ) sqlite3_bind_null(pIns, 3);
+      else if( i==10 ) sqlite3_bind_int64(pIns, 3, 5000000000LL);
+      else sqlite3_bind_int(pIns, 3, i);
+      check("sum_blob: insert", sqlite3_step(pIns)==SQLITE_DONE);
+    }
+    sqlite3_finalize(pIns);
+  }
+  check("sum_blob: seed rtrim+nocase",
+        dlExecSql(db,
+          "INSERT INTO tr VALUES(1,'a ',10),(2,'b',20),(3,'c',30);"
+          "INSERT INTO tn VALUES(1,'Alpha',10),(2,'beta',20),(3,'gamma',30);"
+          "COMMIT;")==SQLITE_OK);
+
+  check("sum_blob: uses SumRange",
+        explainHasOpcode(db, "SELECT sum(v) FROM tb WHERE k BETWEEN 2 AND 20",
+                         "SumRange")==1);
+  /* Keys 2,4,6,8,10(NULL),12,14,16,18,20 -> values 1+2+3+4+6+7+8+9+5000000000 */
+  checkI64("sum_blob: inclusive range",
+           dlQueryInt64(db, "SELECT sum(v) FROM tb WHERE k BETWEEN 2 AND 20", -1),
+           5000000040LL);
+  checkI64("sum_blob: exclusive bounds",
+           dlQueryInt64(db, "SELECT sum(v) FROM tb WHERE k > 2 AND k < 10", -1),
+           9); /* k=4,6,8 -> v=2+3+4 */
+  /* Empty blob range where pStartKey >= pStopKey. */
+  check("sum_blob: inverted bounds",
+        queryIsNull(db, "SELECT sum(v) FROM tb WHERE k > 100 AND k < 100")==1);
+  check("sum_blob: reversed BETWEEN",
+        queryIsNull(db, "SELECT sum(v) FROM tb WHERE k BETWEEN 200 AND 100")==1);
+  /* Seek past last key in tree (triggers res<0 -> prollyCursorNext in sumTreeBlobRange). */
+  check("sum_blob: seek past end",
+        queryIsNull(db, "SELECT sum(v) FROM tb WHERE k >= 1000 AND k <= 2000")==1);
+  /* Seek between even keys (k >= 3 AND k <= 9 -> keys 4, 6, 8). */
+  checkI64("sum_blob: seek between keys",
+           dlQueryInt64(db, "SELECT sum(v) FROM tb WHERE k >= 3 AND k <= 9", -1),
+           9);
+  /* Unsupported collation RTRIM -> fallback returns exact sum. */
+  checkI64("sum_blob: RTRIM fallback",
+           dlQueryInt64(db, "SELECT sum(v) FROM tr WHERE k BETWEEN 'a' AND 'c'", -1),
+           60);
+  /* NOCASE with embedded NUL in bound -> fallback returns exact sum. */
+  checkI64("sum_blob: NOCASE NUL lower",
+           dlQueryInt64(db, "SELECT sum(v) FROM tn WHERE k BETWEEN ('a' || char(0)) AND 'z'", -1),
+           60);
+  checkI64("sum_blob: NOCASE NUL upper",
+           dlQueryInt64(db, "SELECT sum(v) FROM tn WHERE k BETWEEN 'a' AND ('z' || char(0))", -1),
+           60);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 3. OP_CountLike: empty table, wide record header (>=128B), prior 2-byte and
+**    3-byte varint fields, NULLs, 3-byte varint target text (9000B), non-text
+**    value in target column (fallback), case-sensitive/insensitive, 1-char &
+**    empty literal, short & long strings.
+** ------------------------------------------------------------------------- */
+static void testCountLikeEdges(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  char zColSql[4096];
+  char zInsSql[4096];
+  int pos, i;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_count_like_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("like: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  /* 3a. Empty table. */
+  check("like: create empty",
+        dlExecSql(db, "CREATE TABLE te(id INTEGER PRIMARY KEY, s TEXT);")==SQLITE_OK);
+  check("like: empty uses CountLike",
+        explainHasOpcode(db, "SELECT count(*) FROM te WHERE s LIKE '%abc%'",
+                         "CountLike")==1);
+  checkI64("like: empty count",
+           dlQueryInt64(db, "SELECT count(*) FROM te WHERE s LIKE '%abc%'", -1), 0);
+
+  /* 3b. Wide record header (>= 128 bytes): 135 columns. */
+  pos = snprintf(zColSql, sizeof(zColSql), "CREATE TABLE tw(id INTEGER PRIMARY KEY");
+  for(i=1; i<=134; i++){
+    pos += snprintf(zColSql + pos, sizeof(zColSql) - (size_t)pos, ", c%d INT", i);
+  }
+  snprintf(zColSql + pos, sizeof(zColSql) - (size_t)pos, ", s TEXT);");
+  check("like: create wide", dlExecSql(db, zColSql)==SQLITE_OK);
+
+  pos = snprintf(zInsSql, sizeof(zInsSql), "INSERT INTO tw VALUES(1");
+  for(i=1; i<=134; i++){
+    pos += snprintf(zInsSql + pos, sizeof(zInsSql) - (size_t)pos, ", 0");
+  }
+  snprintf(zInsSql + pos, sizeof(zInsSql) - (size_t)pos, ", 'wide_needle_row');");
+  check("like: insert wide", dlExecSql(db, zInsSql)==SQLITE_OK);
+  check("like: wide uses CountLike",
+        explainHasOpcode(db, "SELECT count(*) FROM tw WHERE s LIKE '%needle%'",
+                         "CountLike")==1);
+  checkI64("like: wide count",
+           dlQueryInt64(db, "SELECT count(*) FROM tw WHERE s LIKE '%needle%'", -1), 1);
+
+  /* 3c. Prior 2-byte varint & 3-byte varint fields, NULL target, 9000-byte
+  **     (3-byte varint) target text, case-sensitive, 1-char, empty literal,
+  **     and non-text target value (fallback).
+  **     Trailing non-NULL column ensures NULL s writes serial type 0. */
+  check("like: create tl",
+        dlExecSql(db, "CREATE TABLE tl(id INTEGER PRIMARY KEY, p1 TEXT, p2 TEXT, s, tail INTEGER);")==SQLITE_OK);
+  {
+    sqlite3_stmt *pIns = 0;
+    char aMed[101];
+    char aBig[9001];
+    char aLongTarget[9010];
+    memset(aMed, 'm', 100); aMed[100] = '\0';
+    memset(aBig, 'p', 9000); aBig[9000] = '\0';
+    memset(aLongTarget, 'x', 9000);
+    memcpy(aLongTarget + 8990, "NEEDLE_END", 10);
+    aLongTarget[9000] = '\0';
+
+    check("like: prepare tl",
+          sqlite3_prepare_v2(db, "INSERT INTO tl VALUES(?, ?, ?, ?, 1)", -1, &pIns, 0)==SQLITE_OK);
+
+    /* Row 1: NULL target */
+    sqlite3_bind_int(pIns, 1, 1);
+    sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+    sqlite3_bind_null(pIns, 4);
+    check("like: ins 1", sqlite3_step(pIns)==SQLITE_DONE);
+
+    /* Row 2: 9000-byte target text (3-byte varint serial type) */
+    sqlite3_reset(pIns);
+    sqlite3_bind_int(pIns, 1, 2);
+    sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 4, aLongTarget, 9000, SQLITE_STATIC);
+    check("like: ins 2", sqlite3_step(pIns)==SQLITE_DONE);
+
+    /* Row 3: short matching lowercase */
+    sqlite3_reset(pIns);
+    sqlite3_bind_int(pIns, 1, 3);
+    sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 4, "hello needle world", -1, SQLITE_STATIC);
+    check("like: ins 3", sqlite3_step(pIns)==SQLITE_DONE);
+
+    /* Row 4: non-matching string with embedded NUL */
+    sqlite3_reset(pIns);
+    sqlite3_bind_int(pIns, 1, 4);
+    sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 4, "before\0needle", 13, SQLITE_STATIC);
+    check("like: ins 4", sqlite3_step(pIns)==SQLITE_DONE);
+
+    sqlite3_finalize(pIns);
+
+    check("like: tl uses CountLike",
+          explainHasOpcode(db, "SELECT count(*) FROM tl WHERE s LIKE '%needle%'",
+                           "CountLike")==1);
+    checkI64("like: nocase count",
+             dlQueryInt64(db, "SELECT count(*) FROM tl WHERE s LIKE '%needle%'", -1), 2);
+    checkI64("like: 1-char literal",
+             dlQueryInt64(db, "SELECT count(*) FROM tl WHERE s LIKE '%w%'", -1), 1);
+    checkI64("like: empty literal %%",
+             dlQueryInt64(db, "SELECT count(*) FROM tl WHERE s LIKE '%%'", -1), 3);
+
+    check("like: case_sensitive ON",
+          dlExecSql(db, "PRAGMA case_sensitive_like = ON;")==SQLITE_OK);
+    checkI64("like: case sensitive count",
+             dlQueryInt64(db, "SELECT count(*) FROM tl WHERE s LIKE '%NEEDLE%'", -1), 1);
+    check("like: case_sensitive OFF",
+          dlExecSql(db, "PRAGMA case_sensitive_like = OFF;")==SQLITE_OK);
+
+    /* Row 5: integer value in s column -> scanDecodeTextField returns SQLITE_NOTFOUND
+    ** and VDBE falls back cleanly to standard LIKE evaluation. */
+    check("like: ins non-text",
+          dlExecSql(db, "INSERT INTO tl VALUES(5, 'a', 'b', 987654, 1);")==SQLITE_OK);
+    checkI64("like: non-text fallback count",
+             dlQueryInt64(db, "SELECT count(*) FROM tl WHERE s LIKE '%876%'", -1), 1);
+  }
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 4. Interrupt and progress-handler checks inside scanCheckInterrupt()
+**    during multi-leaf OP_SumRange and OP_CountLike scans.
+** ------------------------------------------------------------------------- */
+typedef struct ProgCtx ProgCtx;
+struct ProgCtx {
+  sqlite3 *db;
+  int nCalls;
+  int mode; /* 0 = return 1 immediately; 1 = call sqlite3_interrupt and return 0 */
+};
+
+static int scanProgressCb(void *pArg){
+  ProgCtx *p = (ProgCtx*)pArg;
+  p->nCalls++;
+  if( p->mode==0 ){
+    return 1;
+  }
+  sqlite3_interrupt(p->db);
+  return 0;
+}
+
+static void testScanInterruptAndProgress(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  ProgCtx ctx;
+  int i;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_interrupt_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("intr: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("intr: schema",
+        dlExecSql(db,
+          "CREATE TABLE ti(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, s TEXT);"
+          "CREATE INDEX idx_ti_kv ON ti(k, v);")==SQLITE_OK);
+  check("intr: begin", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  {
+    sqlite3_stmt *pIns = 0;
+    char aPad[256];
+    memset(aPad, 'z', 220);
+    aPad[220] = '\0';
+    check("intr: prepare",
+          sqlite3_prepare_v2(db, "INSERT INTO ti VALUES(?, ?, ?, ?)", -1, &pIns, 0)==SQLITE_OK);
+    for(i=1; i<=600; i++){
+      sqlite3_reset(pIns);
+      sqlite3_bind_int(pIns, 1, i);
+      sqlite3_bind_int(pIns, 2, i);
+      sqlite3_bind_int(pIns, 3, i);
+      sqlite3_bind_text(pIns, 4, aPad, 220, SQLITE_STATIC);
+      check("intr: insert", sqlite3_step(pIns)==SQLITE_DONE);
+    }
+    sqlite3_finalize(pIns);
+  }
+  check("intr: commit", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* Mode 0: progress handler returns non-zero -> SQLITE_INTERRUPT. */
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.db = db;
+  ctx.mode = 0;
+  sqlite3_progress_handler(db, 1000000, scanProgressCb, &ctx);
+  check("intr: progress aborts int SumRange",
+        stepErrorCode(db, "SELECT sum(v) FROM ti WHERE id BETWEEN 1 AND 600")==SQLITE_INTERRUPT);
+  check("intr: progress aborts blob SumRange",
+        stepErrorCode(db, "SELECT sum(v) FROM ti WHERE k BETWEEN 1 AND 600")==SQLITE_INTERRUPT);
+  check("intr: progress aborts CountLike",
+        stepErrorCode(db, "SELECT count(*) FROM ti WHERE s LIKE '%needle%'")==SQLITE_INTERRUPT);
+  check("intr: progress callback invoked", ctx.nCalls>=3);
+
+  /* Mode 1: progress handler calls sqlite3_interrupt(db) and returns 0,
+  ** so the NEXT leaf's scanCheckInterrupt sees isInterrupted!=0. */
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.db = db;
+  ctx.mode = 1;
+  sqlite3_progress_handler(db, 1000000, scanProgressCb, &ctx);
+  check("intr: isInterrupted aborts int SumRange",
+        stepErrorCode(db, "SELECT sum(v) FROM ti WHERE id BETWEEN 1 AND 600")==SQLITE_INTERRUPT);
+  check("intr: isInterrupted aborts blob SumRange",
+        stepErrorCode(db, "SELECT sum(v) FROM ti WHERE k BETWEEN 1 AND 600")==SQLITE_INTERRUPT);
+  check("intr: isInterrupted aborts CountLike",
+        stepErrorCode(db, "SELECT count(*) FROM ti WHERE s LIKE '%needle%'")==SQLITE_INTERRUPT);
+
+  sqlite3_progress_handler(db, 0, 0, 0);
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 5. Zero-tail (sparse) leaves: verify OP_SumRange and OP_CountLike produce
+**    exact results on tables containing large zeroblob columns.
+** ------------------------------------------------------------------------- */
+static void testScanSparseLeafFallback(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_sparse_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("sparse: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("sparse: create+seed",
+        dlExecSql(db,
+          "CREATE TABLE ts(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, s TEXT, pad BLOB);"
+          "CREATE INDEX idx_ts_kv ON ts(k, v);"
+          "INSERT INTO ts VALUES(1, 10, 100, 'alpha needle', zeroblob(32768));"
+          "INSERT INTO ts VALUES(2, 20, 200, 'beta other', zeroblob(32768));"
+          "INSERT INTO ts VALUES(3, 30, 300, 'gamma needle', zeroblob(32768));")==SQLITE_OK);
+
+  checkI64("sparse: prime int leaf",
+           dlQueryInt64(db, "SELECT id FROM ts WHERE id = 1", -1), 1);
+
+  check("sparse: int SumRange uses opcode",
+        explainHasOpcode(db, "SELECT sum(v) FROM ts WHERE id BETWEEN 1 AND 3",
+                         "SumRange")==1);
+  checkI64("sparse: int SumRange result",
+           dlQueryInt64(db, "SELECT sum(v) FROM ts WHERE id BETWEEN 1 AND 3", -1), 600);
+
+  check("sparse: blob SumRange uses opcode",
+        explainHasOpcode(db, "SELECT sum(v) FROM ts WHERE k BETWEEN 10 AND 30",
+                         "SumRange")==1);
+  checkI64("sparse: blob SumRange result",
+           dlQueryInt64(db, "SELECT sum(v) FROM ts WHERE k BETWEEN 10 AND 30", -1), 600);
+
+  check("sparse: CountLike uses opcode",
+        explainHasOpcode(db, "SELECT count(*) FROM ts WHERE s LIKE '%needle%'",
+                         "CountLike")==1);
+  checkI64("sparse: CountLike result",
+           dlQueryInt64(db, "SELECT count(*) FROM ts WHERE s LIKE '%needle%'", -1), 2);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 6. CountRange SMALLEST_INT64, RangeRank on empty index, RowCountEst edges
+**    (empty+pending, cached level-0 root, cold-cache miss), and
+**    sortKeyFromUnpackedRecordBuffer SQLITE_NOTFOUND serialization fallback.
+** ------------------------------------------------------------------------- */
+static void testCountRangeRankAndRowCountEst(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  Btree *pBt;
+  Table *pTab;
+  Index *pIdx;
+  KeyInfo *pKeyInfo = 0;
+  Parse sParse;
+  BtCursor *pCur = 0;
+  i64 less = -1, lessEq = -1, total = -1, pending = -1;
+  i64 est = -1;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_count_est_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("est: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("est: schema",
+        dlExecSql(db,
+          "CREATE TABLE t1(id INTEGER PRIMARY KEY, k INTEGER);"
+          "CREATE INDEX idx_t1_k ON t1(k);"
+          "INSERT INTO t1 VALUES(-100, 1), (1, 2), (5, 3), (10, 4), (20, 5);"
+          "CREATE TABLE tempty(id INTEGER PRIMARY KEY, k INTEGER);"
+          "CREATE INDEX idx_te_k ON tempty(k);")==SQLITE_OK);
+
+  /* SQL two-sided CountRange and <= 10 count. */
+  checkI64("est: <= 10 count",
+           dlQueryInt64(db, "SELECT count(*) FROM t1 WHERE id <= 10", -1),
+           4);
+  check("est: BETWEEN uses CountRange",
+        explainHasOpcode(db, "SELECT count(*) FROM t1 WHERE id BETWEEN -100 AND 10",
+                         "CountRange")==1);
+  checkI64("est: BETWEEN count",
+           dlQueryInt64(db, "SELECT count(*) FROM t1 WHERE id BETWEEN -100 AND 10", -1),
+           4);
+
+  /* Reopen with cold cache to test RowCountEst cache-miss (10000), cached
+  ** level-0 root, empty+pending, RangeRank on empty index, and
+  ** sortKeyFromUnpackedRecordBuffer fallback. */
+  sqlite3_close(db);
+  check("est: reopen", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  /* Force schema load without touching t1 data. */
+  checkI64("est: load schema",
+           dlQueryInt64(db, "SELECT count(*) FROM sqlite_master", -1) >= 2, 1);
+
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+  check("est: alloc cursor", pCur!=0);
+  if( pCur ){
+    /* 6a. Empty index sqlite3BtreeProllyRangeRank. */
+    pIdx = sqlite3FindIndex(db, "idx_te_k", "main");
+    check("est: find idx_te_k", pIdx!=0);
+    if( pIdx ){
+      check("est: begin read", sqlite3BtreeBeginTrans(pBt, 0, 0)==SQLITE_OK);
+      check("est: RangeRank empty index",
+            sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 5,
+                                        &less, &lessEq, &total, &pending)==SQLITE_OK);
+      checkI64("est: empty less", less, 0);
+      checkI64("est: empty lessEq", lessEq, 0);
+      checkI64("est: empty total", total, 0);
+      checkI64("est: empty pending", pending, 0);
+      sqlite3BtreeCommit(pBt);
+    }
+
+    /* 6b. RowCountEst on cold-cache unpositioned cursor (returns 10000). */
+    pTab = sqlite3FindTable(db, "t1", "main");
+    check("est: find t1", pTab!=0);
+    if( pTab ){
+      memset(pCur, 0, (size_t)sqlite3BtreeCursorSize());
+      check("est: begin read 2", sqlite3BtreeBeginTrans(pBt, 0, 0)==SQLITE_OK);
+      check("est: open t1 cursor",
+            sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pCur)==SQLITE_OK);
+      est = sqlite3BtreeRowCountEst(pCur);
+      checkI64("est: uncached root returns 10000", est, 10000);
+      /* Now load t1 root into cache via Count, leaving cursor unpositioned. */
+      {
+        i64 cnt = 0;
+        check("est: count loads root", sqlite3BtreeCount(db, pCur, &cnt)==SQLITE_OK);
+        checkI64("est: t1 count", cnt, 5);
+        /* Direct SMALLEST_INT64 lower bound in countTreeIntRange. */
+        check("est: CountRange SMALLEST_INT64",
+              sqlite3BtreeCountRange(db, pCur, SMALLEST_INT64, 10, &cnt)==SQLITE_OK);
+        checkI64("est: CountRange SMALLEST_INT64 value", cnt, 4);
+      }
+      /* Root is now cached and level==0 -> RowCountEst returns rootItems (5). */
+      est = sqlite3BtreeRowCountEst(pCur);
+      checkI64("est: cached level-0 root returns 5", est, 5);
+      sqlite3BtreeCloseCursor(pCur);
+      sqlite3BtreeCommit(pBt);
+    }
+
+    /* 6c. sortKeyFromUnpackedRecordBuffer fallback when Mem has flags==0. */
+    pIdx = sqlite3FindIndex(db, "idx_t1_k", "main");
+    if( pIdx ){
+      u8 *pSkBuf = 0;
+      int nSkAlloc = 0, nSkOut = 0;
+      UnpackedRecord rec;
+      Mem aMem[2];
+      memset(&sParse, 0, sizeof(sParse));
+      sParse.db = db;
+      pKeyInfo = sqlite3KeyInfoOfIndex(&sParse, pIdx);
+      check("est: keyInfo", pKeyInfo!=0);
+      if( pKeyInfo ){
+        memset(pCur, 0, (size_t)sqlite3BtreeCursorSize());
+        check("est: begin read 3", sqlite3BtreeBeginTrans(pBt, 0, 0)==SQLITE_OK);
+        check("est: open idx cursor",
+              sqlite3BtreeCursor(pBt, pIdx->tnum, 0, pKeyInfo, pCur)==SQLITE_OK);
+        memset(&rec, 0, sizeof(rec));
+        memset(aMem, 0, sizeof(aMem));
+        aMem[0].flags = 0; /* triggers sortKeyMemSerialType -> SQLITE_NOTFOUND */
+        aMem[0].db = db;
+        rec.pKeyInfo = pKeyInfo;
+        rec.aMem = aMem;
+        rec.nField = 1;
+        check("est: sortKeyFromUnpackedRecordBuffer fallback ok",
+              sortKeyFromUnpackedRecordBuffer(pCur, &rec, 1, &pSkBuf,
+                                              &nSkAlloc, &nSkOut, 0, 0)==SQLITE_OK);
+        check("est: fallback produced non-empty key", nSkOut>0);
+        sqlite3_free(pSkBuf);
+        sqlite3BtreeCloseCursor(pCur);
+        sqlite3BtreeCommit(pBt);
+        sqlite3KeyInfoUnref(pKeyInfo);
+      }
+    }
+    sqlite3_free(pCur);
+  }
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+
+  /* 6d. RowCountEst on empty root + uncommitted pending inserts. */
+  check("est: empty pending begin",
+        dlExecSql(db, "BEGIN; INSERT INTO tempty VALUES(1,10),(2,20),(3,30);")==SQLITE_OK);
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  pTab = sqlite3FindTable(db, "tempty", "main");
+  pCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+  if( pTab && pCur ){
+    memset(pCur, 0, (size_t)sqlite3BtreeCursorSize());
+    check("est: open tempty cursor",
+          sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pCur)==SQLITE_OK);
+    est = sqlite3BtreeRowCountEst(pCur);
+    checkI64("est: empty root + 3 pending returns 3", est, 3);
+    sqlite3BtreeCloseCursor(pCur);
+  }
+  sqlite3_free(pCur);
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+  check("est: empty pending rollback", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 7. CURSOR_FAULT && bCatalogGone, bHasDeferredVerify, missing TableEntry,
+**    and direct inverted-bounds calls across both prolly_btree_scan.c and
+**    prolly_btree_cursor_count.c.
+** ------------------------------------------------------------------------- */
+static void testFaultDeferredVerifyAndMissingTable(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  Btree *pBt;
+  Table *pTab;
+  Index *pIdx;
+  KeyInfo *pKeyInfo = 0;
+  Parse sParse;
+  BtCursor *pIntCur = 0;
+  BtCursor *pIdxCur = 0;
+  i64 cnt = 0, sum = 0, nNonNull = 0, nMatch = 0, nTested = 0;
+  UnpackedRecord rLo, rHi;
+  Mem mLo, mHi;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_fault_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("fault: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("fault: schema+seed",
+        dlExecSql(db,
+          "CREATE TABLE tf(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, s TEXT);"
+          "CREATE INDEX idx_tf_kv ON tf(k, v);"
+          "INSERT INTO tf VALUES(1, 10, 100, 'alpha needle');"
+          "INSERT INTO tf VALUES(2, 20, 200, 'beta needle');"
+          "INSERT INTO tf VALUES(3, 30, 300, 'gamma other');")==SQLITE_OK);
+
+  /* 7a. Trigger bHasDeferredVerify via uncommitted DELETE on indexed table. */
+  check("fault: begin+delete",
+        dlExecSql(db, "BEGIN; DELETE FROM tf WHERE id = 1;")==SQLITE_OK);
+
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pTab = sqlite3FindTable(db, "tf", "main");
+  pIdx = sqlite3FindIndex(db, "idx_tf_kv", "main");
+  memset(&sParse, 0, sizeof(sParse));
+  sParse.db = db;
+  pKeyInfo = pIdx ? sqlite3KeyInfoOfIndex(&sParse, pIdx) : 0;
+  pIntCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+  pIdxCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+  check("fault: setup", pBt!=0 && pTab!=0 && pIdx!=0 && pKeyInfo!=0 && pIntCur!=0 && pIdxCur!=0);
+
+  if( pBt && pTab && pIdx && pKeyInfo && pIntCur && pIdxCur ){
+    memset(pIntCur, 0, (size_t)sqlite3BtreeCursorSize());
+    memset(pIdxCur, 0, (size_t)sqlite3BtreeCursorSize());
+    check("fault: open int cur", sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pIntCur)==SQLITE_OK);
+    check("fault: open idx cur", sqlite3BtreeCursor(pBt, pIdx->tnum, 0, pKeyInfo, pIdxCur)==SQLITE_OK);
+
+    memset(&rLo, 0, sizeof(rLo));
+    memset(&rHi, 0, sizeof(rHi));
+    memset(&mLo, 0, sizeof(mLo));
+    memset(&mHi, 0, sizeof(mHi));
+    mLo.flags = MEM_Int; mLo.u.i = 10; mLo.db = db;
+    mHi.flags = MEM_Int; mHi.u.i = 30; mHi.db = db;
+    rLo.pKeyInfo = pKeyInfo; rLo.aMem = &mLo; rLo.nField = 1;
+    rHi.pKeyInfo = pKeyInfo; rHi.aMem = &mHi; rHi.nField = 1;
+
+    /* Ensure bHasDeferredVerify is set (DELETE from indexed table sets it;
+    ** test SumRange/CountLike before Count flushes the pending map). */
+    pBt->bHasDeferredVerify = 1;
+    check("fault: bHasDeferredVerify SumRange (pending -> NOTFOUND)",
+          doltliteBtreeSumRange(db, pIntCur, 1, 1, 3, 0, 0, 0, 0, 2,
+                                &sum, &nNonNull)==SQLITE_NOTFOUND);
+    pBt->bHasDeferredVerify = 1;
+    check("fault: bHasDeferredVerify CountLike (pending -> NOTFOUND)",
+          doltliteBtreeCountLike(db, pIntCur, 3, (const u8*)"needle", 6, 1,
+                                 &nMatch, &nTested)==SQLITE_NOTFOUND);
+    pBt->bHasDeferredVerify = 1;
+    check("fault: bHasDeferredVerify Count",
+          sqlite3BtreeCount(db, pIntCur, &cnt)==SQLITE_OK && cnt==2);
+    pBt->bHasDeferredVerify = 1;
+    check("fault: bHasDeferredVerify CountRange",
+          sqlite3BtreeCountRange(db, pIntCur, 1, 3, &cnt)==SQLITE_OK && cnt==2);
+    pBt->bHasDeferredVerify = 1;
+    check("fault: bHasDeferredVerify CountIndexRange",
+          sqlite3BtreeCountIndexRange(db, pIdxCur, &rLo, &rHi, &cnt)==SQLITE_OK && cnt==2);
+    pBt->bHasDeferredVerify = 0;
+
+    /* 7b. CURSOR_FAULT && bCatalogGone across all scan & count entry points. */
+    pIntCur->eState = CURSOR_FAULT;
+    pIntCur->skipNext = SQLITE_ABORT;
+    pIntCur->bCatalogGone = 1;
+    pIdxCur->eState = CURSOR_FAULT;
+    pIdxCur->skipNext = SQLITE_ABORT;
+    pIdxCur->bCatalogGone = 1;
+
+    check("fault: bCatalogGone Count",
+          sqlite3BtreeCount(db, pIntCur, &cnt)==SQLITE_ABORT);
+    check("fault: bCatalogGone CountRange",
+          sqlite3BtreeCountRange(db, pIntCur, 1, 3, &cnt)==SQLITE_ABORT);
+    check("fault: bCatalogGone CountIndexRange",
+          sqlite3BtreeCountIndexRange(db, pIdxCur, &rLo, &rHi, &cnt)==SQLITE_ABORT);
+    check("fault: bCatalogGone RowCountEst",
+          sqlite3BtreeRowCountEst(pIntCur)==0);
+    check("fault: bCatalogGone SumRange",
+          doltliteBtreeSumRange(db, pIntCur, 1, 1, 3, 0, 0, 0, 0, 2,
+                                &sum, &nNonNull)==SQLITE_ABORT);
+    check("fault: bCatalogGone CountLike",
+          doltliteBtreeCountLike(db, pIntCur, 3, (const u8*)"needle", 6, 1,
+                                 &nMatch, &nTested)==SQLITE_ABORT);
+
+    /* Restore cursor state and test !pTE (missing TableEntry) in SumRange. */
+    pIntCur->eState = CURSOR_INVALID;
+    pIntCur->skipNext = 0;
+    pIntCur->bCatalogGone = 0;
+    {
+      Pgno savedRoot = pIntCur->pgnoRoot;
+      pIntCur->pgnoRoot = 999999;
+      sum = 42; nNonNull = 42;
+      check("fault: missing pTE SumRange",
+            doltliteBtreeSumRange(db, pIntCur, 1, 1, 3, 0, 0, 0, 0, 2,
+                                  &sum, &nNonNull)==SQLITE_OK);
+      checkI64("fault: missing pTE sum", sum, 0);
+      checkI64("fault: missing pTE nNonNull", nNonNull, 0);
+      pIntCur->pgnoRoot = savedRoot;
+    }
+
+    sqlite3BtreeCloseCursor(pIdxCur);
+    sqlite3BtreeCloseCursor(pIntCur);
+  }
+  sqlite3_free(pIntCur);
+  sqlite3_free(pIdxCur);
+  sqlite3KeyInfoUnref(pKeyInfo);
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+
+  check("fault: rollback", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+
+  /* Direct inverted-bounds call to doltliteBtreeSumRange on committed table. */
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pTab = sqlite3FindTable(db, "tf", "main");
+  pIntCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+  if( pBt && pTab && pIntCur ){
+    memset(pIntCur, 0, (size_t)sqlite3BtreeCursorSize());
+    check("fault: begin read", sqlite3BtreeBeginTrans(pBt, 0, 0)==SQLITE_OK);
+    check("fault: open int cur 2", sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pIntCur)==SQLITE_OK);
+    check("fault: direct inverted int SumRange",
+          doltliteBtreeSumRange(db, pIntCur, 1, 10, 5, 0, 0, 0, 0, 2,
+                                &sum, &nNonNull)==SQLITE_OK
+          && sum==0 && nNonNull==0);
+    sqlite3BtreeCloseCursor(pIntCur);
+    sqlite3BtreeCommit(pBt);
+  }
+  sqlite3_free(pIntCur);
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 8. Legacy v1 interior nodes (without PROLLY_NODE_SUBTREE_COUNTS) and
+**    corrupt subtree count detection in countCursorLeftSiblings and
+**    estimateBlobRank.
+** ------------------------------------------------------------------------- */
+static int buildAndPutLeafInt(
+  ChunkStore *pStore,
+  const i64 *aKeys,
+  int nKeys,
+  ProllyHash *pHashOut
+){
+  ProllyNodeBuilder b;
+  u8 *pData = 0;
+  int nData = 0;
+  int i, rc;
+  static const u8 aDummyVal[3] = { 0x02, 0x08, 0x00 }; /* 1-col record: int 0 */
+  prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+  for(i=0; i<nKeys; i++){
+    u8 aKey[8];
+    prollyEncodeIntKey(aKeys[i], aKey);
+    rc = prollyNodeBuilderAdd(&b, aKey, 8, aDummyVal, (int)sizeof(aDummyVal));
+    if( rc!=SQLITE_OK ){ prollyNodeBuilderFree(&b); return rc; }
+  }
+  rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+  prollyNodeBuilderFree(&b);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = chunkStorePut(pStore, pData, nData, pHashOut);
+  sqlite3_free(pData);
+  return rc;
+}
+
+static int buildAndPutLeafBlob(
+  ChunkStore *pStore,
+  const i64 *aVals,
+  int nVals,
+  ProllyHash *pHashOut
+){
+  ProllyNodeBuilder b;
+  u8 *pData = 0;
+  int nData = 0;
+  int i, rc;
+  prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+  for(i=0; i<nVals; i++){
+    u8 aKey[18];
+    int nKey = 0;
+    rc = sortKeyFromInt64(aVals[i], aKey, &nKey);
+    if( rc!=SQLITE_OK ){ prollyNodeBuilderFree(&b); return rc; }
+    rc = prollyNodeBuilderAdd(&b, aKey, nKey, 0, 0);
+    if( rc!=SQLITE_OK ){ prollyNodeBuilderFree(&b); return rc; }
+  }
+  rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+  prollyNodeBuilderFree(&b);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = chunkStorePut(pStore, pData, nData, pHashOut);
+  sqlite3_free(pData);
+  return rc;
+}
+
+static void testLegacyV1AndCorruptSubtreeCounts(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  Btree *pBt;
+  Table *pTab;
+  Index *pIdx;
+  BtCursor *pIntCur = 0;
+  struct TableEntry *pTEInt, *pTEIdx;
+  ProllyHash savedIntRoot, savedIdxRoot;
+  ChunkStore *pStore;
+  ProllyHash leaf0, leaf1, v1IntRoot;
+  ProllyHash bLeaf0, bLeaf1, v1BlobL1, v1BlobL2;
+  ProllyHash badOverflowRoot, badRankExceedRoot, badLeafExceedRoot;
+  ProllyNodeBuilder b;
+  u8 *pData = 0;
+  int nData = 0;
+  u8 k0[18], k1[18];
+  int nk0 = 0, nk1 = 0;
+  i64 cnt = 0, less = 0, lessEq = 0, total = 0, pending = 0;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_v1_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("v1: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("v1: schema+seed",
+        dlExecSql(db,
+          "CREATE TABLE tv(id INTEGER PRIMARY KEY, k INTEGER);"
+          "CREATE INDEX idx_tv_k ON tv(k);"
+          "INSERT INTO tv VALUES(1, 10),(2, 20);")==SQLITE_OK);
+
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  pBt = db->aDb[0].pBt;
+  pStore = pBt->pBt->pStore;
+  pTab = sqlite3FindTable(db, "tv", "main");
+  pIdx = sqlite3FindIndex(db, "idx_tv_k", "main");
+  pIntCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+  check("v1: setup", pBt!=0 && pStore!=0 && pTab!=0 && pIdx!=0 && pIntCur!=0);
+
+  if( pBt && pStore && pTab && pIdx && pIntCur ){
+    check("v1: begin read", sqlite3BtreeBeginTrans(pBt, 0, 0)==SQLITE_OK);
+    pTEInt = findTable(pBt, pTab->tnum);
+    pTEIdx = findTable(pBt, pIdx->tnum);
+    check("v1: found table entries", pTEInt!=0 && pTEIdx!=0);
+    if( pTEInt && pTEIdx ){
+      static const i64 aInt0[3] = { 1, 2, 3 };
+      static const i64 aInt1[3] = { 4, 5, 6 };
+      static const i64 aBlob0[3] = { 10, 20, 30 };
+      static const i64 aBlob1[3] = { 40, 50, 60 };
+      u8 ek0[8], ek1[8];
+
+      savedIntRoot = pTEInt->root;
+      savedIdxRoot = pTEIdx->root;
+
+      /* 8a. Legacy v1 2-level intkey tree WITHOUT PROLLY_NODE_SUBTREE_COUNTS.
+      **     Seeking into child 1 exercises countCursorLeftSiblings fallback! */
+      check("v1: build int leaf0", buildAndPutLeafInt(pStore, aInt0, 3, &leaf0)==SQLITE_OK);
+      check("v1: build int leaf1", buildAndPutLeafInt(pStore, aInt1, 3, &leaf1)==SQLITE_OK);
+      prollyEncodeIntKey(3, ek0);
+      prollyEncodeIntKey(6, ek1);
+      prollyNodeBuilderInit(&b, 1, PROLLY_NODE_INTKEY);
+      check("v1: add int child0", prollyNodeBuilderAdd(&b, ek0, 8, leaf0.data, PROLLY_HASH_SIZE)==SQLITE_OK);
+      check("v1: add int child1", prollyNodeBuilderAdd(&b, ek1, 8, leaf1.data, PROLLY_HASH_SIZE)==SQLITE_OK);
+      check("v1: finish v1 int root", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      check("v1: put v1 int root", chunkStorePut(pStore, pData, nData, &v1IntRoot)==SQLITE_OK);
+      sqlite3_free(pData); pData = 0;
+
+      pTEInt->root = v1IntRoot;
+      memset(pIntCur, 0, (size_t)sqlite3BtreeCursorSize());
+      check("v1: open int cur", sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pIntCur)==SQLITE_OK);
+      check("v1: CountRange on v1 int tree",
+            sqlite3BtreeCountRange(db, pIntCur, 2, 5, &cnt)==SQLITE_OK);
+      checkI64("v1: CountRange result", cnt, 4);
+      sqlite3BtreeCloseCursor(pIntCur);
+      pTEInt->root = savedIntRoot;
+
+      /* 8b. Blobkey leaves for estimateBlobRank tests. */
+      check("v1: build blob leaf0", buildAndPutLeafBlob(pStore, aBlob0, 3, &bLeaf0)==SQLITE_OK);
+      check("v1: build blob leaf1", buildAndPutLeafBlob(pStore, aBlob1, 3, &bLeaf1)==SQLITE_OK);
+      check("v1: sortkey 30", sortKeyFromInt64(30, k0, &nk0)==SQLITE_OK);
+      check("v1: sortkey 60", sortKeyFromInt64(60, k1, &nk1)==SQLITE_OK);
+
+      /* 8b-i. 2-level blobkey tree WITHOUT subtree counts on root -> SQLITE_NOTFOUND. */
+      prollyNodeBuilderInit(&b, 1, PROLLY_NODE_BLOBKEY);
+      check("v1: add blob child0", prollyNodeBuilderAdd(&b, k0, nk0, bLeaf0.data, PROLLY_HASH_SIZE)==SQLITE_OK);
+      check("v1: add blob child1", prollyNodeBuilderAdd(&b, k1, nk1, bLeaf1.data, PROLLY_HASH_SIZE)==SQLITE_OK);
+      check("v1: finish v1 blob L1", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      check("v1: put v1 blob L1", chunkStorePut(pStore, pData, nData, &v1BlobL1)==SQLITE_OK);
+      sqlite3_free(pData); pData = 0;
+
+      pTEIdx->root = v1BlobL1;
+      check("v1: RangeRank rejects v1 root without counts",
+            sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 40,
+                                        &less, &lessEq, &total, &pending)==SQLITE_NOTFOUND);
+
+      /* 8b-ii. 3-level blobkey tree: L2 root HAS counts, L1 child does NOT -> SQLITE_NOTFOUND. */
+      prollyNodeBuilderInit(&b, 2, PROLLY_NODE_BLOBKEY | PROLLY_NODE_SUBTREE_COUNTS);
+      check("v1: add L2 child", prollyNodeBuilderAddWithCount(&b, k1, nk1, v1BlobL1.data, PROLLY_HASH_SIZE, 6)==SQLITE_OK);
+      check("v1: finish v1 blob L2", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      check("v1: put v1 blob L2", chunkStorePut(pStore, pData, nData, &v1BlobL2)==SQLITE_OK);
+      sqlite3_free(pData); pData = 0;
+
+      pTEIdx->root = v1BlobL2;
+      check("v1: RangeRank rejects missing counts at inner level",
+            sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 40,
+                                        &less, &lessEq, &total, &pending)==SQLITE_NOTFOUND);
+
+      /* 8b-iii. Corrupt subtree counts: root total overflows LARGEST_INT64 -> SQLITE_CORRUPT. */
+      prollyNodeBuilderInit(&b, 1, PROLLY_NODE_BLOBKEY | PROLLY_NODE_SUBTREE_COUNTS);
+      check("v1: add ovf child0",
+            prollyNodeBuilderAddWithCount(&b, k0, nk0, bLeaf0.data, PROLLY_HASH_SIZE, (u64)LARGEST_INT64)==SQLITE_OK);
+      check("v1: add ovf child1",
+            prollyNodeBuilderAddWithCount(&b, k1, nk1, bLeaf1.data, PROLLY_HASH_SIZE, (u64)LARGEST_INT64)==SQLITE_OK);
+      check("v1: finish ovf root", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      check("v1: put ovf root", chunkStorePut(pStore, pData, nData, &badOverflowRoot)==SQLITE_OK);
+      sqlite3_free(pData); pData = 0;
+
+      pTEIdx->root = badOverflowRoot;
+      check("v1: RangeRank detects total overflow",
+            sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 40,
+                                        &less, &lessEq, &total, &pending)==SQLITE_CORRUPT);
+
+      /* 8b-iv. Corrupt subtree counts: inner child count exceeds total -> SQLITE_CORRUPT. */
+      {
+        ProllyHash badL1;
+        prollyNodeBuilderInit(&b, 1, PROLLY_NODE_BLOBKEY | PROLLY_NODE_SUBTREE_COUNTS);
+        check("v1: add badL1 c0",
+              prollyNodeBuilderAddWithCount(&b, k0, nk0, bLeaf0.data, PROLLY_HASH_SIZE, 100)==SQLITE_OK);
+        check("v1: add badL1 c1",
+              prollyNodeBuilderAddWithCount(&b, k1, nk1, bLeaf1.data, PROLLY_HASH_SIZE, 3)==SQLITE_OK);
+        check("v1: finish badL1", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+        prollyNodeBuilderFree(&b);
+        check("v1: put badL1", chunkStorePut(pStore, pData, nData, &badL1)==SQLITE_OK);
+        sqlite3_free(pData); pData = 0;
+
+        prollyNodeBuilderInit(&b, 2, PROLLY_NODE_BLOBKEY | PROLLY_NODE_SUBTREE_COUNTS);
+        check("v1: add badL2 c0",
+              prollyNodeBuilderAddWithCount(&b, k1, nk1, badL1.data, PROLLY_HASH_SIZE, 5)==SQLITE_OK);
+        check("v1: finish badL2", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+        prollyNodeBuilderFree(&b);
+        check("v1: put badL2", chunkStorePut(pStore, pData, nData, &badRankExceedRoot)==SQLITE_OK);
+        sqlite3_free(pData); pData = 0;
+
+        pTEIdx->root = badRankExceedRoot;
+        check("v1: RangeRank detects inner rank > total",
+              sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 50,
+                                          &less, &lessEq, &total, &pending)==SQLITE_CORRUPT);
+      }
+
+      /* 8b-v. Corrupt subtree counts: leaf idx pushes rank > total -> SQLITE_CORRUPT. */
+      prollyNodeBuilderInit(&b, 1, PROLLY_NODE_BLOBKEY | PROLLY_NODE_SUBTREE_COUNTS);
+      check("v1: add leafOvf c0",
+            prollyNodeBuilderAddWithCount(&b, k0, nk0, bLeaf0.data, PROLLY_HASH_SIZE, 0)==SQLITE_OK);
+      check("v1: add leafOvf c1",
+            prollyNodeBuilderAddWithCount(&b, k1, nk1, bLeaf1.data, PROLLY_HASH_SIZE, 1)==SQLITE_OK);
+      check("v1: finish leafOvf", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      check("v1: put leafOvf", chunkStorePut(pStore, pData, nData, &badLeafExceedRoot)==SQLITE_OK);
+      sqlite3_free(pData); pData = 0;
+
+      pTEIdx->root = badLeafExceedRoot;
+      check("v1: RangeRank detects leaf rank > total",
+            sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 60,
+                                        &less, &lessEq, &total, &pending)==SQLITE_CORRUPT);
+
+      /* 8b-vi. Valid 0-item leaf nodes: seeking returns PROLLY_CURSOR_EOF,
+      **        covering !PROLLY_CURSOR_VALID guards in countKeysBeforeOrUpTo
+      **        and estimateBlobRank. */
+      {
+        ProllyHash emptyIntLeaf, emptyBlobLeaf;
+        prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+        check("v1: finish empty int leaf", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+        prollyNodeBuilderFree(&b);
+        check("v1: put empty int leaf", chunkStorePut(pStore, pData, nData, &emptyIntLeaf)==SQLITE_OK);
+        sqlite3_free(pData); pData = 0;
+
+        pTEInt->root = emptyIntLeaf;
+        memset(pIntCur, 0, (size_t)sqlite3BtreeCursorSize());
+        check("v1: open empty int cur", sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pIntCur)==SQLITE_OK);
+        check("v1: CountRange on 0-item leaf",
+              sqlite3BtreeCountRange(db, pIntCur, 1, 10, &cnt)==SQLITE_OK && cnt==0);
+        sqlite3BtreeCloseCursor(pIntCur);
+        pTEInt->root = savedIntRoot;
+
+        prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+        check("v1: finish empty blob leaf", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+        prollyNodeBuilderFree(&b);
+        check("v1: put empty blob leaf", chunkStorePut(pStore, pData, nData, &emptyBlobLeaf)==SQLITE_OK);
+        sqlite3_free(pData); pData = 0;
+
+        pTEIdx->root = emptyBlobLeaf;
+        check("v1: RangeRank on 0-item blob leaf",
+              sqlite3BtreeProllyRangeRank(pBt, pIdx->tnum, 10,
+                                          &less, &lessEq, &total, &pending)==SQLITE_OK
+              && less==0 && lessEq==0 && total==0);
+      }
+
+      pTEIdx->root = savedIdxRoot;
+    }
+    sqlite3BtreeCommit(pBt);
+  }
+  sqlite3_free(pIntCur);
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+/* -------------------------------------------------------------------------
+** 9. OOM during flushPendingForCount with active savepoint exercises
+**    undoSnapshotPendingForFlush() recovery without losing pending edits.
+** ------------------------------------------------------------------------- */
+static void testFlushPendingForCountOom(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  Btree *pBt;
+  Table *pTab;
+  BtCursor *pCur = 0;
+  int failAt;
+  int hitOom = 0;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_oom_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("oom: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("oom: schema+seed",
+        dlExecSql(db,
+          "CREATE TABLE toom(id INTEGER PRIMARY KEY, v TEXT);"
+          "INSERT INTO toom VALUES(1, 'a'), (2, 'b');")==SQLITE_OK);
+
+  /* Inside BEGIN + SAVEPOINT, insert a row so snapshotPendingForFlush sets
+  ** captured=1; sweep failAt so both snapshotPendingForFlush OOM and
+  ** applyMutMapToTableRoot OOM (which calls undoSnapshotPendingForFlush) run. */
+  for(failAt=1; failAt<=40; failAt++){
+    i64 cnt = 0;
+    int rc;
+    check("oom: begin+sp+insert",
+          dlExecSql(db,
+            "BEGIN;"
+            "SAVEPOINT sp1;"
+            "INSERT INTO toom VALUES(3, 'pending_row_data');")==SQLITE_OK);
+
+    sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+    pBt = db->aDb[0].pBt;
+    pTab = sqlite3FindTable(db, "toom", "main");
+    pCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+    if( pBt && pTab && pCur ){
+      memset(pCur, 0, (size_t)sqlite3BtreeCursorSize());
+      if( sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pCur)==SQLITE_OK ){
+        gFailNextAlloc = failAt;
+        rc = sqlite3BtreeCount(db, pCur, &cnt);
+        gFailNextAlloc = 0;
+        if( rc==SQLITE_NOMEM ){
+          hitOom++;
+          /* Verify undo restored pending edits cleanly: retrying count succeeds! */
+          rc = sqlite3BtreeCount(db, pCur, &cnt);
+          check("oom: retry count after undo ok", rc==SQLITE_OK);
+          checkI64("oom: retry count sees 3 rows", cnt, 3);
+        }else{
+          check("oom: succeeded count sees 3 rows", rc==SQLITE_OK && cnt==3);
+          sqlite3BtreeCloseCursor(pCur);
+          sqlite3_free(pCur);
+          sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+          check("oom: rollback", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+          break;
+        }
+        sqlite3BtreeCloseCursor(pCur);
+      }
+    }
+    sqlite3_free(pCur);
+    sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+
+    check("oom: rollback", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+  }
+  check("oom: exercised OOM recovery path", hitOom>=2);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+int main(void){
+  sqlite3_mem_methods wrapMem;
+  if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
+    wrapMem = gRealMem;
+    wrapMem.xMalloc = oomMalloc;
+    wrapMem.xRealloc = oomRealloc;
+    sqlite3_config(SQLITE_CONFIG_MALLOC, &wrapMem);
+  }
+
+  testSumIntRangeEdges();
+  testSumBlobRangeEdges();
+  testCountLikeEdges();
+  testScanInterruptAndProgress();
+  testScanSparseLeafFallback();
+  testCountRangeRankAndRowCountEst();
+  testFaultDeferredVerifyAndMissingTable();
+  testLegacyV1AndCorruptSubtreeCounts();
+  testFlushPendingForCountOom();
+
+  return dlTestSummary();
+}
