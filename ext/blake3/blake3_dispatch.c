@@ -342,7 +342,7 @@ size_t blake3_simd_degree(void) {
 #endif
 #endif
 #if BLAKE3_USE_NEON == 1
-  return 4;
+  return 8;
 #endif
   return 1;
 }
@@ -400,6 +400,12 @@ bool blake3_hash_chunks_with_tail(const uint8_t *const *full_chunks,
                                  counter, flags, out);
     return true;
   }
+  if (num_full >= 4 && num_full <= 7 &&
+      (num_full >= 5 || tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN)) {
+    blake3_hash_chunks_tail8_neon(full_chunks, num_full, tail, tail_len, key,
+                                  counter, flags, out);
+    return true;
+  }
 #endif
   return false;
 }
@@ -442,6 +448,11 @@ size_t blake3_hash_tails_simd(const blake3_tail *a, size_t n) {
   return i;
 #elif BLAKE3_USE_NEON == 1
   size_t i = 0;
+  while (n - i >= 5) {
+    size_t batch = (n - i < 8) ? (n - i) : 8;
+    blake3_hash_tails8_neon(&a[i], batch);
+    i += batch;
+  }
   while (n - i >= 2) {
     size_t batch = (n - i < 4) ? (n - i) : 4;
     blake3_hash_tails4_neon(&a[i], batch);
@@ -474,7 +485,7 @@ size_t blake3_hash_full_chunks_width(void) {
 #endif
 #endif
 #if BLAKE3_USE_NEON == 1
-  return 4;
+  return 8;
 #else
   return 0;
 #endif
