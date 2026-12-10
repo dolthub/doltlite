@@ -27,7 +27,16 @@ if [ "${WARN_COMMAND:-}" = "$name" ]; then echo 'warning: injected warning' >&2;
 case "$name" in
   configure) ;;
   make) printf '#!/bin/sh\necho candidate\n' > doltlite; chmod +x doltlite ;;
-  cc) printf '#!/bin/sh\necho timer\n' > bench_timer_doltlite; chmod +x bench_timer_doltlite ;;
+  cc)
+    out=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-o" ]; then out="$arg"; fi
+      prev="$arg"
+    done
+    printf '#!/bin/sh\necho "%s"\n' "$out" > "$out"
+    chmod +x "$out"
+    ;;
 esac
 '''
 
@@ -54,9 +63,16 @@ def main():
                                     env=dict(env, FAIL_COMMAND=fail, WARN_COMMAND=warning), capture_output=True, text=True)
             assert result.returncode == (42 if fail else 1 if warning else 0), result
             commands = log.read_text().splitlines()
-            expected = ["configure ", "make -j2 DOLTLITE_SINGLE_FILE=1 doltlite doltlite-lib", "cc -O2 -Werror -I. -I../src -o bench_timer_doltlite ../test/sysbench_timer.c libdoltlite.a -lpthread -lz -lm"]
+            expected = [
+                "configure ",
+                "make -j2 DOLTLITE_SINGLE_FILE=1 doltlite doltlite-lib",
+                "cc -O2 -Werror -I. -I../src -o bench_timer_doltlite ../test/sysbench_timer.c libdoltlite.a -lpthread -lz -lm",
+                "cc -O2 -I. -I../src -o speedtest1_doltlite ../test/speedtest1.c libdoltlite.a -lpthread -lz -lm",
+            ]
             if fail:
                 expected = expected[:["configure", "make", "cc"].index(fail) + 1]
+            elif warning:
+                expected = expected[:3]
             assert commands == expected, commands
             if warning:
                 assert "warning: injected warning" in (root / "source/build/build.log").read_text()
@@ -86,8 +102,8 @@ def main():
         (root / "bin/git").write_text("#!/bin/sh\nprintf '%040d\\n' 1\n")
         (root / "bin/git").chmod(0o755)
         (root / "build/unused.o").write_bytes(b"unused" * 1000)
-        candidate = {"build/doltlite", "build/bench_timer_doltlite", "benchmark-candidate-sha"}
-        baseline = {"benchmark-baseline/doltlite", "benchmark-baseline/bench_timer_doltlite", "benchmark-baseline-sha"}
+        candidate = {"build/doltlite", "build/bench_timer_doltlite", "build/speedtest1_doltlite", "benchmark-candidate-sha"}
+        baseline = {"benchmark-baseline/doltlite", "benchmark-baseline/bench_timer_doltlite", "benchmark-baseline/speedtest1_doltlite", "benchmark-baseline-sha"}
         for include_baseline in ("true", "false"):
             if include_baseline == "false":
                 shutil.rmtree(base)

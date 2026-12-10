@@ -40,6 +40,7 @@ const BENCHMARK_HARNESS = [
   /^test\/lib\/vc_perf/,
   /^test\/release_performance/,
   /^test\/remote_perf/,
+  /^test\/speedtest1/,
 ];
 
 const ALSO_RUN_BY = [

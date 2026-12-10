@@ -21,3 +21,8 @@ if grep -E 'warning:' build.log; then
   echo '::error::compiler warnings in optimized build'
   exit 1
 fi
+# Upstream SQLite's speedtest1.c triggers warnings under -Werror on newer GCC
+# (e.g. -Wunused-result on fwrite), so compile it without -Werror outside build.log.
+cc -O2 -I. -I../src \
+  -o speedtest1_doltlite ../test/speedtest1.c \
+  libdoltlite.a -lpthread -lz -lm
