@@ -1276,14 +1276,16 @@ static int indexMovetoCleanPrefixTree(
     int nSK;
     int bMatch;
     int bSeekEq;
+    int drc;
     prollyBtreeNodeKeyInline(pNode, pLevel->idx, &pSK, &nSK);
     bMatch = (nSK>=nSortKey) && prollyBytesEqFast(pSK, pSortKey, nSortKey);
     if( nSK>nSortKey && !sortKeyByteStartsField(pSK[nSortKey]) && bMatch ){
       return SQLITE_OK;
     }
     bSeekEq = cursorHasHintInline(pCur, BTREE_SEEK_EQ);
+    drc = pIdxKey->default_rc;
     pIdxKey->eqSeen = (u8)bMatch;
-    *pRes = bMatch ? pIdxKey->default_rc : 1;
+    *pRes = bMatch ? drc : 1;
     pCur->eState = CURSOR_VALID;
     if( bSeekEq ){
       pCur->eqSeekMatch = (i8)(bMatch ? 1 : -1);

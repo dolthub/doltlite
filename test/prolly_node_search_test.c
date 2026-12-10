@@ -957,7 +957,7 @@ static void testSearchBlobVarWordHoist(void){
       int klen = nPre + 10 + (i % 9);
       memset(key, 0x20, (size_t)klen);
       key[nPre] = (u8)(0x10 + (i * 3) / 4);
-      key[nPre + 1] = (u8)(i * 7);
+      key[nPre + 1] = (u8)(i * 3 + 1);
       key[nPre + 2] = (u8)(i * 13);
       key[nPre + 8] = (u8)(i ^ 0x55);
       rc = prollyNodeBuilderAdd(&b, key, klen, (const u8*)"", 0);
@@ -1616,6 +1616,243 @@ static void testXXH32Straddle16Exact(void){
 #endif
 }
 
+static void testSearchBlobVarMinKeyLenLtNKey(void){
+  /* Exercise searchBlobVar when minKeyLen < nKey (e.g. blobpk nKey=33,
+  ** minKeyLen=32, prefix=27..28), including BE64 tie-breaks on the trailing
+  ** bytes past minKeyLen, past-end landings, minTail==0 fallback, and
+  ** power-of-2 / non-power-of-2 node counts. */
+  static const int aSizes[] = { 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65 };
+  int si;
+  for(si = 0; si < (int)(sizeof(aSizes)/sizeof(aSizes[0])); si++){
+    int n = aSizes[si];
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    u8 key[40];
+    int i, rc;
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(i = 0; i < n; i++){
+      /* Groups of 3 keys share the exact same first 32 bytes so BE64 ties
+      ** happen inside the KM loop AND at the final landing slot! */
+      int grp = i / 3;
+      int sub = i % 3;
+      int klen = 32 + sub; /* 32, 33, 34 */
+      memset(key, 0x00, sizeof(key));
+      memset(key, 0x15, 28);
+      key[28] = (u8)(0x10 + (grp >> 8));
+      key[29] = (u8)(grp & 0xff);
+      key[30] = 0x42;
+      key[31] = (u8)(0x20 + grp * 2);
+      key[32] = (u8)(0x30 + sub * 0x10);
+      key[33] = 0x77;
+      rc = prollyNodeBuilderAdd(&b, key, klen, (const u8*)"v", 1);
+      check("blobpk_minlt_add", rc==SQLITE_OK);
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    check("blobpk_minlt_finish", rc==SQLITE_OK);
+    rc = prollyNodeParse(&node, pData, nData);
+    check("blobpk_minlt_parse", rc==SQLITE_OK && node.minKeyLen==32);
+    if( rc==SQLITE_OK ){
+      ProllyStats stats;
+      int res = 0;
+      memset(&stats, 0, sizeof(stats));
+      /* Probe every stored key and neighbors with lengths 31..35 */
+      for(i = 0; i < node.nItems; i++){
+        const u8 *pK;
+        int nK;
+        prollyNodeKey(&node, i, &pK, &nK);
+        memcpy(key, pK, (size_t)nK);
+        search(&node, key, nK);
+        search(&node, key, 31);
+        search(&node, key, 32);
+        key[32] = 0x00; search(&node, key, 33);
+        key[32] = 0x35; search(&node, key, 33);
+        key[32] = 0x40; search(&node, key, 33);
+        key[32] = 0x50; search(&node, key, 33);
+        key[32] = 0xff; search(&node, key, 33);
+        key[32] = 0x50; key[33] = 0x76; search(&node, key, 34);
+        key[32] = 0x50; key[33] = 0x77; search(&node, key, 34);
+        key[32] = 0x50; key[33] = 0x78; search(&node, key, 34);
+        key[32] = 0x50; key[33] = 0x77; key[34] = 0x00; search(&node, key, 35);
+      }
+      /* Probe before first and strictly past last (both endWord < keyWord
+      ** and endWord == keyWord with longer target key!) */
+      memset(key, 0x15, 28);
+      key[28] = 0x00; key[29] = 0x00; key[30] = 0x00; key[31] = 0x00; key[32] = 0x01;
+      search(&node, key, 33);
+      key[28] = 0xff; key[29] = 0xff; key[30] = 0xff; key[31] = 0xff; key[32] = 0xff;
+      search(&node, key, 33);
+      prollyNodeSearchBlob(&node, key, 33, &res, &stats);
+      check("blobpk_minlt_stats", stats.nCompare > 0);
+      /* Past-end with exact same first 32 bytes as last key, longer tail */
+      {
+        const u8 *pLast;
+        int nLast;
+        prollyNodeKey(&node, node.nItems - 1, &pLast, &nLast);
+        memcpy(key, pLast, (size_t)nLast);
+        key[nLast] = 0xff;
+        search(&node, key, nLast + 1);
+      }
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+
+  /* Edge case: minTail == 0 (one key has length == commonPrefixLen >= 8).
+  ** Must bypass BE64 fast path and match linear scan accurately. */
+  {
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    u8 key[24];
+    int i, rc;
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    memset(key, 'A', 12);
+    check("mintail0_add0", prollyNodeBuilderAdd(&b, key, 12, (const u8*)"v", 1)==SQLITE_OK);
+    for(i = 1; i < 16; i++){
+      key[12] = (u8)(0x10 + i * 2);
+      key[13] = (u8)(i);
+      check("mintail0_add", prollyNodeBuilderAdd(&b, key, 13 + (i & 1), (const u8*)"v", 1)==SQLITE_OK);
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    check("mintail0_finish", rc==SQLITE_OK);
+    rc = prollyNodeParse(&node, pData, nData);
+    check("mintail0_parse", rc==SQLITE_OK && node.commonPrefixLen==12 && node.minKeyLen==12);
+    if( rc==SQLITE_OK ){
+      search(&node, key, 11);
+      search(&node, key, 12);
+      for(i = 0; i < 40; i++){
+        key[12] = (u8)(0x0e + i);
+        key[13] = 0x05;
+        search(&node, key, 13);
+        search(&node, key, 14);
+      }
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+}
+
+static void testSearchIntBranchlessEdges(void){
+  static const int aSizes[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65 };
+  int si;
+  for(si = 0; si < (int)(sizeof(aSizes)/sizeof(aSizes[0])); si++){
+    int n = aSizes[si];
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    u8 kbuf[8];
+    int i, rc;
+    ProllyStats stats;
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    for(i = 0; i < n; i++){
+      i64 kv = (i == 0 && n >= 5) ? (-9223372036854775807LL - 1LL)
+             : (i == n - 1 && n >= 5) ? 9223372036854775807LL
+             : ((i64)i * 4 - 40);
+      prollyEncodeIntKey(kv, kbuf);
+      rc = prollyNodeBuilderAdd(&b, kbuf, 8, (const u8*)"v", 1);
+      check("int_km_add", rc==SQLITE_OK);
+    }
+    rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    check("int_km_finish", rc==SQLITE_OK);
+    rc = prollyNodeParse(&node, pData, nData);
+    check("int_km_parse", rc==SQLITE_OK && node.nItems==n);
+    if( rc==SQLITE_OK ){
+      static const i64 aSpecial[] = {
+        (-9223372036854775807LL - 1LL), -9223372036854775807LL,
+        -100, -41, -40, -39, -1, 0, 1, 250, 260,
+        9223372036854775806LL, 9223372036854775807LL
+      };
+      int p;
+      memset(&stats, 0, sizeof(stats));
+      for(p = 0; p < (int)(sizeof(aSpecial)/sizeof(aSpecial[0])) + n * 3; p++){
+        i64 probe;
+        int expIdx = 0, expRes = -1, actIdx, actRes = 99;
+        if( p < (int)(sizeof(aSpecial)/sizeof(aSpecial[0])) ){
+          probe = aSpecial[p];
+        }else{
+          int idx = (p - (int)(sizeof(aSpecial)/sizeof(aSpecial[0]))) / 3;
+          int delta = (p - (int)(sizeof(aSpecial)/sizeof(aSpecial[0]))) % 3 - 1;
+          i64 baseK = prollyNodeIntKey(&node, idx);
+          if( (delta < 0 && baseK == (-9223372036854775807LL - 1LL))
+           || (delta > 0 && baseK == 9223372036854775807LL) ){
+            continue;
+          }
+          probe = baseK + delta;
+        }
+        for(i = 0; i < n; i++){
+          i64 stored = prollyNodeIntKey(&node, i);
+          expIdx = i;
+          expRes = probe < stored ? -1 : (probe > stored ? 1 : 0);
+          if( probe <= stored ) break;
+        }
+        actIdx = prollyNodeSearchInt(&node, probe, &actRes, &stats);
+        check("int_km_matches_linear", actIdx==expIdx && actRes==expRes);
+      }
+      if( n > 0 ){
+        check("int_km_stats_counted", stats.nCompare > 0);
+      }
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+}
+
+static void testCursorFastDescendAndReleaseFast(void){
+  ChunkStore cs;
+  ProllyCache cache;
+  ProllyHash root;
+  ProllyCursor c1, c2;
+  ProllyStats stats;
+  int rc, res = 0, i;
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0);
+  check("fast_desc_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+  rc = prollyCacheInit(&cache, 1024 * 1024);
+  check("fast_desc_cache", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ chunkStoreClose(&cs); return; }
+  memset(&stats, 0, sizeof(stats));
+  cache.pStats = &stats;
+
+  rc = build3LevelBlobTree(&cs, 'F', &root);
+  check("fast_desc_build_tree", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    char key[33];
+    /* Warm apChild links with bAllowPrefix=1 (matches BtCursor). */
+    prollyCursorInit(&c1, &cs, &cache, &root, PROLLY_NODE_BLOBKEY);
+    c1.bAllowPrefix = 1;
+    for(i = 0; i < 4; i++){
+      sqlite3_snprintf(sizeof(key), key, "F000000000000000000000000000%04x",
+                       i * 10 + 1);
+      rc = prollyCursorSeekBlob(&c1, (const u8*)key, 32, &res);
+      check("fast_desc_warm", rc==SQLITE_OK && res==0);
+    }
+    /* Second cursor triggers inline apChild fast descend + nRef > 1 releaseFast. */
+    prollyCursorInit(&c2, &cs, &cache, &root, PROLLY_NODE_BLOBKEY);
+    c2.bAllowPrefix = 1;
+    for(i = 3; i >= 0; i--){
+      sqlite3_snprintf(sizeof(key), key, "F000000000000000000000000000%04x",
+                       i * 10 + 3);
+      rc = prollyCursorSeekBlob(&c2, (const u8*)key, 32, &res);
+      check("fast_desc_hit_c2", rc==SQLITE_OK && res==0);
+    }
+    prollyCursorClose(&c2);
+    /* Force budget pressure so releaseFast falls back to prollyCacheRelease. */
+    prollyCacheSetBudget(&cache, 1);
+    prollyCursorClose(&c1);
+    check("fast_desc_cache_hits", stats.nCacheHit > 0);
+  }
+  prollyCacheFree(&cache);
+  chunkStoreClose(&cs);
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1628,6 +1865,8 @@ int main(void){
   testKeys(1024, 64);
   testFixedKeyBlobSearch();
   testSearchBlobVarWordHoist();
+  testSearchBlobVarMinKeyLenLtNKey();
+  testSearchIntBranchlessEdges();
   testFirstKeyByteAndAuxFlags();
   testParseBorrowedEquivalenceAndCorrupt();
   testXXH32Straddle16Exact();
@@ -1640,6 +1879,7 @@ int main(void){
   testCompareKeysNullZeroLen();
   testCursorPrevBofDoesNotWrap();
   testCursorAncestorReuse();
+  testCursorFastDescendAndReleaseFast();
 #ifdef DOLTLITE_PROLLY_CHECK
   testProllyCheckSparseAndNullErr();
   testProllyCheckCrossSubtreeAndCountsAndDepth();

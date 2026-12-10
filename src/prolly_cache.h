@@ -196,6 +196,29 @@ void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry);
 void prollyCacheReleaseScan(ProllyCache *cache, ProllyCacheEntry *entry);
 i64 prollyCacheCompactBytes(const ProllyNode *pNode);
 
+/* Inline unpin fast path matching prollyCacheRelease for the common case where
+** the entry is non-transient, cache is within budget, and wide-leaf draining
+** cannot trigger (threshold 2048 matches PROLLY_CACHE_WIDE_VALUE). */
+static SQLITE_INLINE void prollyCacheReleaseFast(
+  ProllyCache *cache, ProllyCacheEntry *entry
+){
+  assert( entry->nRef>0 );
+  if( entry->nRef>1 ){
+    entry->nRef--;
+    return;
+  }
+  if( !entry->bTransient
+   && cache->nByte<=cache->nMaxByte
+   && (entry->node.level>0
+       || !entry->bAllowPrefix
+       || entry->node.nValuePrefix
+       || entry->node.nData<(i64)entry->node.nItems*2048) ){
+    entry->nRef = 0;
+    return;
+  }
+  prollyCacheRelease(cache, entry);
+}
+
 static SQLITE_INLINE int prollyCacheCanSteal(
   const ProllyCache *cache, const ProllyCacheEntry *pOld
 ){
