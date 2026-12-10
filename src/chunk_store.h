@@ -110,10 +110,10 @@
 ** overridable at runtime: DOLTLITE_WAL_CHECKPOINT_THRESHOLD in bytes and
 ** DOLTLITE_WAL_CHECKPOINT_CHUNKS in records. */
 #ifndef CS_WAL_CHECKPOINT_BYTES
-# define CS_WAL_CHECKPOINT_BYTES  (8*1024*1024)
+# define CS_WAL_CHECKPOINT_BYTES  (2*1024*1024)
 #endif
 #ifndef CS_WAL_CHECKPOINT_CHUNKS
-# define CS_WAL_CHECKPOINT_CHUNKS 4096
+# define CS_WAL_CHECKPOINT_CHUNKS 2048
 #endif
 
 /* A run of small commits zero-fills CS_ZERO_TAIL_BYTES past the logical end,

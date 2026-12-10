@@ -2134,6 +2134,358 @@ static void test_zeroed_first_batch_with_later_commits(void){
   dlTestRemoveDb(path);
 }
 
+static off_t first_wal_chunk_after(const char *path, off_t startOff){
+  off_t sz = file_size(path);
+  off_t pos = startOff;
+  if( pos < MANIFEST_SIZE || pos >= sz ) return -1;
+  while( pos < sz ){
+    unsigned char tag = 0;
+    if( read_bytes(path, pos, &tag, 1)!=0 ) return -1;
+    if( tag==CS_WAL_TAG_CHUNK ) return pos;
+    if( tag==CS_WAL_TAG_ROOT ){
+      long long nextOff;
+      if( pos + 1 + MANIFEST_SIZE > sz ) return -1;
+      nextOff = read_i64_le_at(path, pos + 1 + CS_MANIFEST_NEXT_OFF_OFF);
+      pos = (nextOff > pos + 1 + MANIFEST_SIZE && nextOff <= sz)
+          ? (off_t)nextOff : (pos + 1 + MANIFEST_SIZE);
+    }else{
+      return -1;
+    }
+  }
+  return -1;
+}
+
+static sqlite3_vfs *g_zeroExistsBaseVfs = 0;
+
+static int zeroExistsAccess(
+  sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOut
+){
+  struct stat st;
+  (void)pVfs;
+  if( flags==SQLITE_ACCESS_EXISTS && stat(zName, &st)==0 ){
+    *pResOut = 1;
+    return SQLITE_OK;
+  }
+  return g_zeroExistsBaseVfs->xAccess(g_zeroExistsBaseVfs, zName, flags, pResOut);
+}
+
+static void test_wal_checkpoint_verified_root_replay(void){
+  const char *base = DOLTLITE_TEST_TMPDIR "/test_corr_cp_fast_base.db";
+  const char *work = DOLTLITE_TEST_TMPDIR "/test_corr_cp_fast_work.db";
+  const char *walpath = DOLTLITE_TEST_TMPDIR "/test_corr_cp_fast_work.db-wal";
+  sqlite3 *db = 0;
+  ChunkStore cs;
+  off_t cpTail, replayOff, postChunkOff, logicalEnd;
+  unsigned int postLen;
+  int wroteCp = 0, rc;
+
+  printf("--- Test 32: Post-checkpoint verified-root WAL replay & strict fallback ---\n");
+
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+  unlink(walpath);
+
+  /* Build DB, force a V3 checkpoint, then commit post-checkpoint chunks
+  ** including a >64KB blob so both small and large post-checkpoint chunks
+  ** exercise the verified-root fast path. */
+  rc = sqlite3_open(base, &db);
+  check("cp_fast_open_create", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    check("cp_fast_seed",
+      dlExecSqlQuiet(db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);"
+        "INSERT INTO t VALUES(1, randomblob(4096));"
+        "SELECT dolt_commit('-Am','seed');")==SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+  }
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), base,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_cs_open", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    rc = csWriteWalCheckpoint(&cs, 1, &wroteCp);
+    check("cp_fast_write_cp", rc==SQLITE_OK && wroteCp);
+    chunkStoreClose(&cs);
+  }
+  cpTail = file_size(base) - (1 + MANIFEST_SIZE);
+  replayOff = (off_t)read_i64_le_at(base, cpTail + 1 + CS_MANIFEST_CHECKPOINT_REPLAY_OFF);
+  check("cp_fast_replay_off", replayOff >= cpTail + 1 + MANIFEST_SIZE);
+
+  /* Reopen with iRoot == iTail (no post-checkpoint commits yet). */
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), base,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_reopen_at_cp", rc==SQLITE_OK && cs.index.lazy.active);
+  if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+
+  /* Append post-checkpoint commits with a 70KB payload. */
+  rc = sqlite3_open(base, &db);
+  check("cp_fast_open_post", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    check("cp_fast_post_commit1",
+      dlExecSqlQuiet(db,
+        "INSERT INTO t VALUES(2, randomblob(70000));"
+        "SELECT dolt_commit('-Am','post1');")==SQLITE_OK);
+    check("cp_fast_post_commit2",
+      dlExecSqlQuiet(db,
+        "INSERT INTO t VALUES(3, zeroblob(128));"
+        "SELECT dolt_commit('-Am','post2');")==SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+  }
+  logicalEnd = file_size(base);
+  postChunkOff = first_wal_chunk_after(base, replayOff);
+  check("cp_fast_find_post_chunk", postChunkOff >= replayOff);
+  postLen = read_u32_le_at(base, postChunkOff + CS_WAL_CHUNK_LEN_OFF);
+  check("cp_fast_post_chunk_len", postLen > 0 && postLen != 0xffffffffu);
+
+  /* Case 1: Clean fast replay with post-checkpoint chunks + 128KB zero tail. */
+  check("cp_fast_copy_zt", copy_file(base, work)==0);
+  {
+    int fd = open(work, O_WRONLY | O_APPEND);
+    unsigned char zeros[4096];
+    int k;
+    memset(zeros, 0, sizeof(zeros));
+    check("cp_fast_zt_open", fd >= 0);
+    if( fd >= 0 ){
+      for(k=0; k<32; k++){
+        if( write(fd, zeros, sizeof(zeros))!=(ssize_t)sizeof(zeros) ) break;
+      }
+      check("cp_fast_zt_write", k==32);
+      close(fd);
+    }
+  }
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_zt_reopen",
+        rc==SQLITE_OK && cs.index.lazy.active && !cs.corruptMidStream
+        && cs.file.iFileSize==(i64)logicalEnd);
+  if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+  rc = sqlite3_open(work, &db);
+  check("cp_fast_zt_sql",
+        rc==SQLITE_OK
+        && strcmp(dlQueryScalarText(db,
+             "SELECT count(*)||'|'||sum(length(v)) FROM t"), "3|74224")==0
+        && strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  if( db ){ sqlite3_close(db); db = 0; }
+
+  /* Case 2: Post-checkpoint chunk body bit-flip is caught on read (#3408). */
+  check("cp_fast_copy_bitflip", copy_file(base, work)==0);
+  {
+    unsigned char b = 0;
+    check("cp_fast_read_body_byte",
+          read_bytes(work, postChunkOff + CS_WAL_CHUNK_HDR_SIZE, &b, 1)==0);
+    b ^= 0xff;
+    check("cp_fast_flip_body_byte",
+          corrupt_bytes(work, postChunkOff + CS_WAL_CHUNK_HDR_SIZE, &b, 1)==0);
+  }
+  rc = sqlite3_open(work, &db);
+  check("cp_fast_bitflip_open", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    const char *ic = dlQueryScalarText(db, "PRAGMA integrity_check");
+    const char *q = dlQueryScalarText(db, "SELECT sum(length(v)) FROM t");
+    check("cp_fast_bitflip_caught_on_read",
+          strcmp(ic, "ok")!=0 || strncmp(q, "ERROR", 5)==0);
+    sqlite3_close(db);
+    db = 0;
+  }
+
+  /* Case 3: Post-checkpoint chunk length overshoot past iTrustedRootOff
+  ** (while still <= walSize) falls back to strict replay and poisons store. */
+  check("cp_fast_copy_overshoot", copy_file(base, work)==0);
+  {
+    unsigned char badLen[4];
+    CS_WRITE_U32(badLen, (u32)((logicalEnd - 10)
+                               - (postChunkOff + CS_WAL_CHUNK_HDR_SIZE)));
+    check("cp_fast_corrupt_len_overshoot",
+          corrupt_bytes(work, postChunkOff + CS_WAL_CHUNK_LEN_OFF,
+                        badLen, sizeof(badLen))==0);
+  }
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_overshoot_poisoned",
+        rc==SQLITE_CORRUPT || (rc==SQLITE_OK && cs.corruptMidStream));
+  if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+
+  /* Case 4: Post-checkpoint corrupt tag before iTrustedRootOff triggers
+  ** strict fallback and poisons the store. */
+  check("cp_fast_copy_badtag", copy_file(base, work)==0);
+  {
+    unsigned char badTag = 0xfe;
+    check("cp_fast_corrupt_tag",
+          corrupt_bytes(work, postChunkOff, &badTag, 1)==0);
+  }
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_badtag_poisoned",
+        rc==SQLITE_CORRUPT || (rc==SQLITE_OK && cs.corruptMidStream));
+  if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+
+  /* Case 5: Post-checkpoint chunk length jumps past iTrustedRootOff into
+  ** trailing zeros (loop exits with !bTrustedRootSeen -> strict fallback). */
+  check("cp_fast_copy_skiproot", copy_file(base, work)==0);
+  {
+    int fd = open(work, O_WRONLY | O_APPEND);
+    unsigned char zeros[4096];
+    unsigned char badLen[4];
+    off_t targetOff = logicalEnd + 512;
+    memset(zeros, 0, sizeof(zeros));
+    if( fd >= 0 ){
+      (void)write(fd, zeros, sizeof(zeros));
+      close(fd);
+    }
+    CS_WRITE_U32(badLen, (u32)(targetOff - (postChunkOff + CS_WAL_CHUNK_HDR_SIZE)));
+    check("cp_fast_corrupt_len_skiproot",
+          corrupt_bytes(work, postChunkOff + CS_WAL_CHUNK_LEN_OFF,
+                        badLen, sizeof(badLen))==0);
+  }
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_skiproot_poisoned",
+        rc==SQLITE_CORRUPT || (rc==SQLITE_OK && cs.corruptMidStream));
+  if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+
+  /* Case 6: Torn chunk with bad BLAKE3 appended AFTER iTail is still
+  ** strictly rejected as torn tail without poisoning the store. */
+  check("cp_fast_copy_torn_after", copy_file(base, work)==0);
+  {
+    unsigned char tornChunk[CS_WAL_CHUNK_HDR_SIZE + 16];
+    memset(tornChunk, 0x77, sizeof(tornChunk));
+    tornChunk[0] = CS_WAL_TAG_CHUNK;
+    CS_WRITE_U32(tornChunk + CS_WAL_CHUNK_LEN_OFF, 16);
+    check("cp_fast_append_torn_chunk",
+          corrupt_bytes(work, logicalEnd, tornChunk, sizeof(tornChunk))==0);
+  }
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_torn_after_clean",
+        rc==SQLITE_OK && cs.index.lazy.active && !cs.corruptMidStream
+        && cs.file.iFileSize==(i64)logicalEnd);
+  if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+
+  /* Case 7: Non-zero byte hidden inside trailing zeros hits wal_damage. */
+  check("cp_fast_create_unckpt", create_good_db(work)==0);
+  {
+    off_t end = file_size(work);
+    unsigned char mixed[64];
+    memset(mixed, 0, sizeof(mixed));
+    mixed[40] = 0x99;
+    check("cp_fast_append_mixed_zero",
+          corrupt_bytes(work, end, mixed, sizeof(mixed))==0);
+  }
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("cp_fast_mixed_zero_recovers_torn",
+        rc==SQLITE_OK && !cs.corruptMidStream);
+  if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+
+  /* Case 8: Single-open probe detects torn >=16B non-DLTC file with -wal
+  ** sidecar as SQLite ("orig"), and without sidecar refuses as NOTADB. */
+  dlTestRemoveDb(work);
+  unlink(walpath);
+  {
+    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    unsigned char junk[64];
+    char uri[512];
+    memset(junk, 0xAB, sizeof(junk));
+    check("cp_fast_junk_create", fd >= 0 && write(fd, junk, sizeof(junk))==64);
+    if( fd >= 0 ) close(fd);
+    rc = sqlite3_open(work, &db);
+    check("cp_fast_junk_no_sidecar_open", rc==SQLITE_OK);
+    if( db ){
+      check("cp_fast_junk_no_sidecar_notadb",
+            dlExecSqlQuiet(db, "SELECT count(*) FROM sqlite_master")==SQLITE_NOTADB);
+      sqlite3_close(db);
+      db = 0;
+    }
+    dlTestRemoveDb(work);
+    unlink(walpath);
+    snprintf(uri, sizeof(uri), "file:%s?doltlite_engine=sqlite", work);
+    rc = sqlite3_open_v2(uri, &db,
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0);
+    check("cp_fast_sq_wal_open", rc==SQLITE_OK);
+    if( db ){
+      sqlite3 *reader = 0;
+      check("cp_fast_sq_wal_setup",
+        dlExecSqlQuiet(db,
+          "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+          "CREATE TABLE sqt(x); INSERT INTO sqt VALUES(42);")==SQLITE_OK);
+      /* Hold a read txn so WAL stays uncheckpointed on writer close. */
+      rc = sqlite3_open_v2(work, &reader, SQLITE_OPEN_READONLY, 0);
+      check("cp_fast_sq_reader_open", rc==SQLITE_OK);
+      if( reader ){
+        check("cp_fast_sq_reader_hold",
+              dlExecSqlQuiet(reader, "BEGIN; SELECT count(*) FROM sqt;")==SQLITE_OK);
+      }
+      sqlite3_close(db);
+      db = 0;
+      /* Tear page 1 header bytes while -wal still holds valid page 1. */
+      check("cp_fast_tear_sq_header",
+            corrupt_bytes(work, 0, junk, 16)==0);
+      if( reader ) sqlite3_close(reader);
+      rc = sqlite3_open(work, &db);
+      check("cp_fast_torn_sidecar_open", rc==SQLITE_OK);
+      if( db ){
+        check("cp_fast_torn_sidecar_orig",
+              strcmp(dlQueryScalarText(db, "SELECT doltlite_engine()"), "orig")==0);
+        check("cp_fast_torn_sidecar_recovers_row",
+              strcmp(dlQueryScalarText(db, "SELECT x FROM sqt"), "42")==0);
+        sqlite3_close(db);
+        db = 0;
+      }
+    }
+  }
+
+  /* Case 9: Custom VFS where xAccess reports a 0-byte file as existing
+  ** exercises csOpenLoadExistingStore mainSize==0 empty-file handoff. */
+  dlTestRemoveDb(work);
+  {
+    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    sqlite3_vfs *pBase = sqlite3_vfs_find(0);
+    sqlite3_vfs wrapVfs;
+    check("cp_fast_zero_vfs_create", fd >= 0);
+    if( fd >= 0 ) close(fd);
+    if( pBase ){
+      g_zeroExistsBaseVfs = pBase;
+      wrapVfs = *pBase;
+      wrapVfs.zName = "cp_fast_zero_exists_vfs";
+      wrapVfs.xAccess = zeroExistsAccess;
+      rc = chunkStoreOpen(&cs, &wrapVfs, work,
+                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+                          | SQLITE_OPEN_MAIN_DB);
+      check("cp_fast_zero_vfs_open_empty",
+            rc==SQLITE_OK && cs.file.pFile==0 && chunkStoreIsEmpty(&cs));
+      if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+    }
+  }
+
+  /* Case 10: Pending empty-engine RO connection re-probing a >=16B non-SQLite,
+  ** non-DLTC file exercises doltliteProbeSqliteFile(..., bCheckTorn=0). */
+  dlTestRemoveDb(work);
+  {
+    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    unsigned char junk[64];
+    memset(junk, 0xCD, sizeof(junk));
+    check("cp_fast_pending_ro_create", fd >= 0);
+    if( fd >= 0 ) close(fd);
+    rc = sqlite3_open_v2(work, &db, SQLITE_OPEN_READONLY, 0);
+    check("cp_fast_pending_ro_open", rc==SQLITE_OK);
+    if( db ){
+      fd = open(work, O_WRONLY | O_TRUNC);
+      check("cp_fast_pending_ro_overwrite",
+            fd >= 0 && write(fd, junk, sizeof(junk))==64);
+      if( fd >= 0 ) close(fd);
+      check("cp_fast_pending_ro_stays_prolly",
+            dlExecSqlQuiet(db, "SELECT count(*) FROM sqlite_master")!=SQLITE_OK);
+      sqlite3_close(db);
+      db = 0;
+    }
+  }
+
+  unlink(walpath);
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+}
+
 int main(void){
   printf("=== DoltLite Corruption Detection Tests ===\n\n");
 
@@ -2175,6 +2527,7 @@ int main(void){
   test_compacted_torn_tail();
   test_unindexed_damaged_wal_start();
   test_zeroed_first_batch_with_later_commits();
+  test_wal_checkpoint_verified_root_replay();
 
   return dlTestSummary();
 }
