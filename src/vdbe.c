@@ -1225,9 +1225,16 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
   int rcSk = sqlite3BtreeProllySortKeyField(pC->uc.pCursor, (int)p2, &skf,
                                             pC->aType);
   if( rcSk==SQLITE_OK ){
+    u32 skCache = p->cacheCtr + 1;
     Mem *pDest = &aMem[pOp->p3];
-    pC->nHdrParsed = (u16)(p2+1);
-    pC->cacheStatus = p->cacheCtr + 1;
+    if( skCache!=CACHE_STALE && pC->cacheStatus==skCache ){
+      if( pC->nHdrParsed<=p2 ) pC->nHdrParsed = (u16)(p2+1);
+      pC->aOffset[0]++;
+    }else{
+      pC->nHdrParsed = (u16)(p2+1);
+      pC->aOffset[0] = 1;
+      pC->cacheStatus = skCache;
+    }
     memAboutToChange(p, pDest);
     if( VdbeMemDynamic(pDest) ){
       sqlite3VdbeMemSetNull(pDest);
@@ -4534,11 +4541,12 @@ op_column_restart:
 #ifdef DOLTLITE_PROLLY
       if( !pC->isTable && !pC->isEphemeral
        && (pOp->p5 & OPFLAG_NO_SORTKEY)==0
-       && (p->cacheCtr+1==CACHE_STALE || pC->cacheStatus!=p->cacheCtr+1) ){
+       && (p->cacheCtr+1==CACHE_STALE || pC->cacheStatus!=p->cacheCtr+1
+           || aOffset[0]<8) ){
         /* An index entry whose record is its sortkey yields the column
-        ** without reconstructing the record. On a 2nd access to the same
-        ** stationary row (cacheStatus==cacheCtr+1), fall through once so
-        ** subsequent accesses hit the standard record-header cache. */
+        ** without reconstructing the record. After repeated reads on the same
+        ** stationary row (e.g. outer loop in a join), fall through once so
+        ** subsequent reads hit the standard record-header cache. */
         int rcSk = doltliteVdbeColumnSortKey(p, pC, pOp, p2, encoding, aMem);
         if( rcSk==SQLITE_OK ){
           pDest = &aMem[pOp->p3];
