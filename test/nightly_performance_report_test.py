@@ -690,6 +690,108 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertFalse(result_output.exists())
 
+    def write_speedtest1_suite(self, directory, status=0):
+        (directory / "speedtest1.tsv").write_text(
+            "memdb\tmain\t2000000\t1900000\n"
+            "memdb\torm\t100000\t350000\n"
+            "wal\tmain\t2500000\t2400000\n"
+            "wal\torm\t120000\t120000\n",
+            encoding="utf-8",
+        )
+        (directory / "speedtest1-samples.tsv").write_text(
+            "section\ttest\trun\tbaseline_us\tcandidate_us\n"
+            "memdb\tmain\t1\t2000000\t1900000\n"
+            "memdb\tmain\t2\t2000000\t1900000\n"
+            "memdb\tmain\t3\t2000000\t1900000\n"
+            "memdb\torm\t1\t100000\t350000\n"
+            "memdb\torm\t2\t100000\t350000\n"
+            "memdb\torm\t3\t100000\t350000\n"
+            "wal\tmain\t1\t2500000\t2400000\n"
+            "wal\tmain\t2\t2500000\t2400000\n"
+            "wal\tmain\t3\t2500000\t2400000\n"
+            "wal\torm\t1\t120000\t120000\n"
+            "wal\torm\t2\t120000\t120000\n"
+            "wal\torm\t3\t120000\t120000\n",
+            encoding="utf-8",
+        )
+        (directory / "speedtest1.status").write_text(f"{status}\n", encoding="utf-8")
+        (directory / "speedtest1.duration").write_text("29\n", encoding="utf-8")
+
+    def test_renders_speedtest1_section_observationally(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            self.write_all_suites(directory)
+            self.write_speedtest1_suite(directory, status=0)
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--speedtest1-results-dir",
+                    str(directory),
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-10 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            report = output.read_text(encoding="utf-8")
+            result = result_output.read_text(encoding="utf-8")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result, "PASS\n")
+        self.assertIn("Nightly result: **PASS**", report)
+        self.assertIn("## SQLite speedtest1", report)
+        self.assertIn("Wall time: 29s. Samples per workload: 3. Timings are observational.", report)
+        self.assertIn(
+            "| `main` | 2,000 | 1,900 | 0.95× | 2,500 | 2,400 | 0.96× |",
+            report,
+        )
+        self.assertIn(
+            "| **TOTAL** | **2,100** | **2,250** | **1.07×** | **2,620** | **2,520** | **0.96×** |",
+            report,
+        )
+        self.assertFalse(
+            any(line.endswith((" ", "\t")) for line in report.splitlines())
+        )
+
+    def test_speedtest1_nonzero_status_marks_nightly_failed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            self.write_all_suites(directory)
+            self.write_speedtest1_suite(directory, status=1)
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--speedtest1-results-dir",
+                    str(directory),
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "now",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            report = output.read_text(encoding="utf-8")
+            result = result_output.read_text(encoding="utf-8")
+        self.assertEqual(rc, 0)
+        self.assertIn("Nightly result: **FAIL**", report)
+        self.assertEqual(result, "FAIL\n")
+
 
 if __name__ == "__main__":
     unittest.main()
