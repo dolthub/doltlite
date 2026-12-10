@@ -285,6 +285,7 @@ struct MergeRowPolicy {
   int nDeleteCompareFields;
   int *aiDeleteCompareFields;
   int bSchemaIsTheirs;
+  int bPreservesBaseFields;
   int nDropFields;
   int *aiDropFields;
   int nUnknownBaseFields;
@@ -392,6 +393,7 @@ int schemaInstallDeferredClauses(
   sqlite3 *db, const char *zTable, char **azClauses, int nClauses
 );
 
+int schemaPrimaryKeySame(Table *pA, Table *pB);
 int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB);
 int schemaUniqueSideChoice(
   const char *zAnc, const char *zOurs, const char *zTheirs, int *pChoice
@@ -724,7 +726,7 @@ int mergeVbCollect(
   int bWholeRow, const int *aiField, int nField
 );
 int mergeVbBind(
-  sqlite3 *db, const char *zTable, int bSchemaChanged,
+  sqlite3 *db, const char *zTable, int bPreservesBaseFields,
   VbTable **ppCheck, VirtualBaseCells **ppCollect
 );
 int mergeVbOneSided(const ThreeWayChange *p, MergeVbSides *pSides);

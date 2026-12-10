@@ -216,7 +216,9 @@ int doltliteBestIndexRefs(
 
   if( !doltliteVtabArgUsable(pInfo, iFromCol)
    || !doltliteVtabArgUsable(pInfo, iToCol)
-   || !doltliteVtabArgUsable(pInfo, iTableCol) ) return SQLITE_CONSTRAINT;
+   || (iTableCol>=0 && !doltliteVtabArgUsable(pInfo, iTableCol)) ){
+    return SQLITE_CONSTRAINT;
+  }
 
   for(i=0; i<pInfo->nConstraint; i++){
     if( !pInfo->aConstraint[i].usable ) continue;
@@ -225,7 +227,7 @@ int doltliteBestIndexRefs(
       iFrom = i;
     }else if( pInfo->aConstraint[i].iColumn==iToCol ){
       iTo = i;
-    }else if( pInfo->aConstraint[i].iColumn==iTableCol ){
+    }else if( iTableCol>=0 && pInfo->aConstraint[i].iColumn==iTableCol ){
       iTbl = i;
     }
   }
