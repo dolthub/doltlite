@@ -18,6 +18,7 @@
 #include "sqliteInt.h"
 #ifdef DOLTLITE_PROLLY
 #include "vdbeInt.h"
+#include "doltlite_stmt_cache.h"
 #endif
 
 /*
@@ -53,7 +54,11 @@ int sqlite3_exec(
     char **azVals = 0;
 
     pStmt = 0;
+#ifdef DOLTLITE_PROLLY
+    rc = sqlite3PrepareV2Locked(db, zSql, -1, &pStmt, &zLeftover);
+#else
     rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, &zLeftover);
+#endif
     assert( rc==SQLITE_OK || pStmt==0 );
     if( rc!=SQLITE_OK ){
       continue;

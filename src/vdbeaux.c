@@ -15,6 +15,7 @@
 #include "sqliteInt.h"
 #include "vdbeInt.h"
 #ifdef DOLTLITE_PROLLY
+#include "doltlite_stmt_cache.h"
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3*);
 #endif
 
@@ -4063,6 +4064,11 @@ int sqlite3VdbeFinalize(Vdbe *p){
     rc = sqlite3VdbeReset(p);
     assert( (rc & p->db->errMask)==rc );
   }
+#ifdef DOLTLITE_PROLLY
+  if( p->pStmtCacheSlot && doltliteStmtCacheRelease(p, rc) ){
+    return rc;
+  }
+#endif
   sqlite3VdbeDelete(p);
   return rc;
 }
@@ -4162,6 +4168,11 @@ void sqlite3VdbeDelete(Vdbe *p){
   db = p->db;
   assert( db!=0 );
   assert( sqlite3_mutex_held(db->mutex) );
+#ifdef DOLTLITE_PROLLY
+  if( db->pnBytesFreed==0 && p->pStmtCacheSlot ){
+    doltliteStmtCacheDetach(p);
+  }
+#endif
   sqlite3VdbeClearObject(db, p);
   if( db->pnBytesFreed==0 ){
     assert( p->ppVPrev!=0 );
@@ -5811,6 +5822,12 @@ void sqlite3ExpirePreparedStatements(sqlite3 *db, int iCode){
   for(p = db->pVdbe; p; p=p->pVNext){
     p->expired = iCode+1;
   }
+#ifdef DOLTLITE_PROLLY
+  db->iStmtCacheGen++;
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
 }
 
 /*
@@ -5828,6 +5845,12 @@ void sqlite3ExpireStmtsUsingSchema(
     if( !DbMaskTest(p->btreeMask, iDb) ) continue;
     p->expired = 1;
   }
+#ifdef DOLTLITE_PROLLY
+  db->iStmtCacheGen++;
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
 }
 
 /*

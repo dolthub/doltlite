@@ -800,6 +800,8 @@ SRC += \
   $(TOP)/src/pager_shim.c \
   $(TOP)/src/pager_shim.h \
   $(TOP)/src/doltlite_backup.c \
+  $(TOP)/src/doltlite_stmt_cache.c \
+  $(TOP)/src/doltlite_stmt_cache.h \
   $(TOP)/src/sortkey.c \
   $(TOP)/src/sortkey.h
 
@@ -1602,6 +1604,9 @@ sortkey.o:	$(TOP)/src/sortkey.c $(TOP)/src/sortkey.h $(DEPS_OBJ_COMMON)
 
 doltlite.o:	$(TOP)/src/doltlite.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite.c
+
+doltlite_stmt_cache.o:	$(TOP)/src/doltlite_stmt_cache.c $(TOP)/src/doltlite_stmt_cache.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_stmt_cache.c
 
 doltlite_core.o:	$(TOP)/src/doltlite_core.c $(TOP)/src/doltlite_test_hooks.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_core.c
@@ -3026,6 +3031,7 @@ DOLTLITE_C_TESTS = \
 	crash_recovery_test$(T.exe) \
 	concurrent_branch_test$(T.exe) \
 	concurrent_refs_merge_test$(T.exe) \
+	doltlite_stmt_cache_test$(T.exe) \
 	vc_model_stress_test$(T.exe)
 
 $(DOLTLITE_C_TESTS) doltlite_regression_test_c$(T.exe): $(DOLTLITE_C_TEST_HDRS)

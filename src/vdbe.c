@@ -1297,40 +1297,47 @@ static SQLITE_NOINLINE int doltliteVdbeFoundComposite(
   return rc;
 }
 
+static void doltliteVdbeRowidBound(
+  Mem *pMem, int bUpper, int *pbExcl, i64 *piKey, int *pbEmpty
+);
+
 static SQLITE_NOINLINE int doltliteVdbeCountRange(
   Vdbe *p, Op *pOp, Mem *aMem
 ){
   sqlite3 *db = p->db;
   i64 nEntry;
-  i64 iLower;
-  i64 iUpper;
+  i64 iLower = 0;
+  i64 iUpper = 0;
+  int loExcl = 0;
+  int hiExcl = 0;
+  int bEmpty = 0;
   BtCursor *pCrsr;
-  Mem *pLower;
-  Mem *pUpper;
   Mem *pOut;
   int rc;
 
   assert( p->apCsr[pOp->p1]->eCurType==CURTYPE_BTREE );
   pCrsr = p->apCsr[pOp->p1]->uc.pCursor;
   assert( pCrsr );
-  pLower = &aMem[pOp->p3];
-  pUpper = &aMem[pOp->p3+1];
-  /* applyNumericAffinity() requires the input to be MEM_Str (it asserts
-  ** so in debug builds and clobbers the union in release builds). Only
-  ** invoke it when the register is text-only, matching SQLite's own
-  ** guard used everywhere else. */
-  if( (pLower->flags & (MEM_Int|MEM_IntReal|MEM_Real|MEM_Str))==MEM_Str ){
-    applyNumericAffinity(pLower, 0);
+  doltliteVdbeRowidBound(&aMem[pOp->p3], 0, &loExcl, &iLower, &bEmpty);
+  if( !bEmpty ){
+    doltliteVdbeRowidBound(&aMem[pOp->p3+1], 1, &hiExcl, &iUpper, &bEmpty);
   }
-  if( (pUpper->flags & (MEM_Int|MEM_IntReal|MEM_Real|MEM_Str))==MEM_Str ){
-    applyNumericAffinity(pUpper, 0);
+  if( !bEmpty ){
+    if( loExcl ){
+      if( iLower==LARGEST_INT64 ) bEmpty = 1;
+      else iLower++;
+    }
+    if( hiExcl ){
+      if( iUpper==SMALLEST_INT64 ) bEmpty = 1;
+      else iUpper--;
+    }
+    if( iLower>iUpper ) bEmpty = 1;
   }
-  if( (pLower->flags & MEM_Int)==0 || (pUpper->flags & MEM_Int)==0 ){
-    sqlite3VdbeMemSetInt64(&aMem[pOp->p2], 0);
+  if( bEmpty ){
+    pOut = out2Prerelease(p, pOp);
+    pOut->u.i = 0;
     return SQLITE_OK;
   }
-  iLower = pLower->u.i;
-  iUpper = pUpper->u.i;
   nEntry = 0;
   rc = sqlite3BtreeCountRange(db, pCrsr, iLower, iUpper, &nEntry);
   if( rc ) return rc;

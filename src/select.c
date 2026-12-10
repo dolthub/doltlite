@@ -5932,8 +5932,10 @@ static Table *isSimpleRowidRangeCount(
   if( !exprIsRowidOfTable(p->pWhere->pLeft, pTab, pSrc->iCursor) ) return 0;
   *ppLow = p->pWhere->x.pList->a[0].pExpr;
   *ppHigh = p->pWhere->x.pList->a[1].pExpr;
-  lowOk = sqlite3ExprIsInteger(*ppLow, &dummy, 0, 0);
-  highOk = sqlite3ExprIsInteger(*ppHigh, &dummy, 0, 0);
+  lowOk = sqlite3ExprIsInteger(*ppLow, &dummy, 0, 0)
+       || (*ppLow)->op==TK_VARIABLE;
+  highOk = sqlite3ExprIsInteger(*ppHigh, &dummy, 0, 0)
+        || (*ppHigh)->op==TK_VARIABLE;
   if( !lowOk || !highOk ){
     return 0;
   }
