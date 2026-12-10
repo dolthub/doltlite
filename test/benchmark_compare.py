@@ -9,6 +9,7 @@ import sys
 from collections import defaultdict
 
 import remote_perf
+import speedtest1_compare
 
 @dataclasses.dataclass(frozen=True)
 class Result:
@@ -570,6 +571,24 @@ def render(
         lines.append(
             f"| {suite} | {len(group)} | "
             f"{format_ratio(ratio)} | {suite_status} |"
+        )
+
+    if "speedtest1" in suites:
+        rows_by_mode = defaultdict(dict)
+        for result in suites["speedtest1"]:
+            rows_by_mode[result.section][result.test] = (
+                result.baseline_us,
+                result.candidate_us,
+            )
+        lines.extend(["", "### SQLite speedtest1", ""])
+        lines.extend(
+            speedtest1_compare.render_summary_table(
+                rows_by_mode,
+                baseline_label="Base",
+                candidate_label="Cand",
+                ratio_suffix="x",
+                ratio_decimals=3,
+            )
         )
 
     for suite in sorted(suites):

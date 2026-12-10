@@ -77,6 +77,14 @@ jobs:
           echo "::error::compiler warnings in nightly benchmark build"
           exit 1
         fi
+        # Upstream SQLite's speedtest1.c triggers warnings under -Werror on newer GCC
+        # (e.g. -Wunused-result on fwrite), so compile it without -Werror outside build.log.
+        cc -O2 -I. -I../src \
+          -o speedtest1_doltlite ../test/speedtest1.c \
+          libdoltlite.a -lpthread -lz -lm
+        cc -O2 -I../build-stockref -I../src \
+          -o speedtest1_sqlite ../test/speedtest1.c \
+          ../build-stockref/sqlite3.o -lpthread -lz -lm
 
     - name: Build file-remote metrics extension
       run: |
@@ -255,6 +263,35 @@ jobs:
         if [ -s "$results/remote/report.md" ]; then cat "$results/remote/report.md" >> "$GITHUB_STEP_SUMMARY"; fi
         echo "bench_rc=$bench_rc" >> "$GITHUB_OUTPUT"
 
+    - name: Run SQLite speedtest1 benchmark
+      id: speedtest1
+      if: ${{ !cancelled() }}
+      run: |
+        results="$RUNNER_TEMP/nightly-results"
+        mkdir -p "$results"
+        echo 1 > "$results/speedtest1.status"
+        started_at=$(date +%s)
+        set +e
+        python3 test/speedtest1_compare.py \
+          --baseline "$GITHUB_WORKSPACE/build-nightly/speedtest1_sqlite" \
+          --candidate "$GITHUB_WORKSPACE/build-nightly/speedtest1_doltlite" \
+          --runs 3 \
+          --baseline-label SQLite \
+          --candidate-label DoltLite \
+          --output "$results/speedtest1.tsv" \
+          --samples-output "$results/speedtest1-samples.tsv" \
+          > "$results/speedtest1.md" \
+          2> "$results/speedtest1.stderr"
+        bench_rc=$?
+        set -e
+        finished_at=$(date +%s)
+        echo "$bench_rc" > "$results/speedtest1.status"
+        echo "$((finished_at - started_at))" > "$results/speedtest1.duration"
+        cat "$results/speedtest1.md"
+        cat "$results/speedtest1.stderr" >&2
+        if [ -s "$results/speedtest1.md" ]; then cat "$results/speedtest1.md" >> "$GITHUB_STEP_SUMMARY"; fi
+        echo "bench_rc=$bench_rc" >> "$GITHUB_OUTPUT"
+
     - name: Upload nightly measurements
       if: always()
       uses: actions/upload-artifact@v4
@@ -268,8 +305,10 @@ jobs:
       run: |
         rc="${{ steps.benchmark.outputs.bench_rc }}"
         remote_rc="${{ steps.remote.outputs.bench_rc }}"
+        speedtest1_rc="${{ steps.speedtest1.outputs.bench_rc }}"
         if [ -z "$rc" ]; then rc=1; fi
         if [ "$remote_rc" != 0 ]; then rc=1; fi
+        if [ "$speedtest1_rc" != 0 ]; then rc=1; fi
         exit "$rc"
 
   remote-scale:
@@ -362,6 +401,7 @@ jobs:
 
     - name: Test report generation and publication guards
       run: |
+        python3 test/speedtest1_compare_test.py
         python3 test/nightly_performance_report_test.py
         python3 test/publish_performance_report_test.py
 
@@ -425,6 +465,11 @@ jobs:
           remote_args+=(--remote-scale-results-dir nightly-results/remote-1gb)
           suites="$suites remote-1gb"
         fi
+        speedtest1_args=()
+        if [ -s nightly-results/speedtest1.tsv ] || [ -e nightly-results/speedtest1.status ]; then
+          speedtest1_args+=(--speedtest1-results-dir nightly-results)
+          suites="$suites speedtest1"
+        fi
 
         for suite in $suites; do
           status_file="nightly-results/$suite.status"
@@ -453,6 +498,7 @@ jobs:
         set +e
         python3 test/nightly_performance_report.py \
           "${remote_args[@]}" \
+          "${speedtest1_args[@]}" \
           --results-dir nightly-results \
           --commit "$report_commit" \
           --run-url "$run_url" \

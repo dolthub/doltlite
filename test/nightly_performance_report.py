@@ -8,6 +8,7 @@ import sys
 from dataclasses import dataclass
 
 import remote_perf
+import speedtest1_compare
 
 SYSBENCH_SUITES = ("int", "textpk", "blobpk", "compositepk")
 ALL_SUITES = SYSBENCH_SUITES + ("vc",)
@@ -333,9 +334,11 @@ def section_passes(suites, section):
     return True
 
 
-def report_passes(suites, remote=None, remote_scale=None):
+def report_passes(suites, remote=None, remote_scale=None, speedtest1=None):
     if any(result is not None and not remote_perf.gates_pass(result)
            for result in (remote, remote_scale)):
+        return False
+    if speedtest1 is not None and speedtest1.status != 0:
         return False
     if any(suite.status != 0 for suite in suites):
         return False
@@ -473,8 +476,51 @@ def render_vc(suite):
     return lines
 
 
-def render_report(suites, commit, run_url, generated_at, runner, remote=None, remote_scale=None):
-    overall = "PASS" if report_passes(suites, remote, remote_scale) else "FAIL"
+def render_speedtest1(suite):
+    rows_by_mode = {}
+    for result in suite.results:
+        rows_by_mode.setdefault(result.section, {})[result.test] = (
+            result.baseline_us,
+            result.candidate_us,
+        )
+    lines = [
+        "## SQLite speedtest1",
+        "",
+        "Compares optimized DoltLite against stock SQLite on SQLite's "
+        "`speedtest1` benchmark (`--size 100`, `--memdb` and `--journal wal`). "
+        f"Wall time: {format_duration(suite.duration_seconds)}. "
+        f"Samples per workload: {sample_count_text(suite)}. "
+        "Timings are observational.",
+        "",
+    ]
+    lines.extend(
+        speedtest1_compare.render_summary_table(
+            rows_by_mode,
+            baseline_label="SQLite",
+            candidate_label="DoltLite",
+            ratio_suffix="×",
+            ratio_decimals=2,
+        )
+    )
+    lines.append("")
+    return lines
+
+
+def render_report(
+    suites,
+    commit,
+    run_url,
+    generated_at,
+    runner,
+    remote=None,
+    remote_scale=None,
+    speedtest1=None,
+):
+    overall = (
+        "PASS"
+        if report_passes(suites, remote, remote_scale, speedtest1)
+        else "FAIL"
+    )
     by_name = {suite.name: suite for suite in suites}
     lines = [
         "# DoltLite Performance Report",
@@ -517,6 +563,8 @@ def render_report(suites, commit, run_url, generated_at, runner, remote=None, re
         ]
     )
     lines.extend(render_key_shape_breakdown(sysbench_suites))
+    if speedtest1 is not None:
+        lines.extend(render_speedtest1(speedtest1))
     lines.extend(render_vc(by_name["vc"]))
     if remote is not None:
         lines.extend(remote_perf.report(remote).replace(
@@ -536,7 +584,8 @@ def render_report(suites, commit, run_url, generated_at, runner, remote=None, re
             "## Reproducing",
             "",
             "The workload definitions live in `test/sysbench_compare*.sh`, "
-            "`test/vc_perf_ceiling.sh`, and `test/remote_perf.py`. The nightly workflow retains "
+            "`test/speedtest1_compare.py`, `test/vc_perf_ceiling.sh`, and "
+            "`test/remote_perf.py`. The nightly workflow retains "
             "the complete raw samples and generated reports as Actions "
             "artifacts for 30 days.",
             "",
@@ -551,6 +600,7 @@ def parse_args(argv):
     parser.add_argument("--remote-results-dir", type=pathlib.Path)
     parser.add_argument("--remote-gates", action="store_true")
     parser.add_argument("--remote-scale-results-dir", type=pathlib.Path)
+    parser.add_argument("--speedtest1-results-dir", type=pathlib.Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-url", required=True)
     parser.add_argument("--generated-at", required=True)
@@ -607,6 +657,9 @@ def main(argv=None):
             if status != 0:
                 remote_scale["status"] = "failed"
                 remote_scale["error"] = remote_scale.get("error", f"benchmark exited with status {status}")
+        speedtest1 = None
+        if args.speedtest1_results_dir is not None:
+            speedtest1 = load_suite(args.speedtest1_results_dir, "speedtest1")
         report = render_report(
             suites,
             args.commit,
@@ -615,10 +668,15 @@ def main(argv=None):
             args.runner,
             remote,
             remote_scale,
+            speedtest1=speedtest1,
         )
         args.output.write_text(report, encoding="utf-8")
         if args.result_output is not None:
-            result = "PASS" if report_passes(suites, remote, remote_scale) else "FAIL"
+            result = (
+                "PASS"
+                if report_passes(suites, remote, remote_scale, speedtest1)
+                else "FAIL"
+            )
             args.result_output.write_text(f"{result}\n", encoding="utf-8")
     except (OSError, ValueError) as exc:
         for path in outputs:
