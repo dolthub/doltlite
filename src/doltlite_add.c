@@ -503,6 +503,41 @@ static int addComposeStageAllMaster(
   return rc;
 }
 
+static int addWorkingTableUnchanged(
+  const AddStageAllCtx *p, const struct TableEntry *pWorking
+){
+  const char *zName = pWorking->zName;
+  const struct TableEntry *pStaged =
+      doltliteFindTableByName(p->aStaged, p->nStaged, zName);
+  return pStaged
+      && pStaged->flags==pWorking->flags
+      && prollyHashCompare(&pStaged->root, &pWorking->root)==0
+      && prollyHashCompare(&pStaged->schemaHash, &pWorking->schemaHash)==0
+      && !doltliteIndexSchemaRowsDifferForTable(p->aStagedSchema, p->nStagedSchema,
+                                               p->aWorkSchema, p->nWorkSchema,
+                                               zName);
+}
+
+static int addCheckWorkingIgnore(
+  sqlite3 *db, sqlite3_context *context, AddStageAllCtx *p, int i,
+  int *pIgnored
+){
+  char *zErr = 0;
+  int rc = doltliteCheckIgnoreAt(db, p->aWorking[i].zName, pIgnored,
+                                p->pIgnoreCat, &p->pIgnore, &zErr);
+  if( rc==SQLITE_CONSTRAINT ){
+    if( addWorkingTableUnchanged(p, &p->aWorking[i]) ){
+      rc = SQLITE_OK;
+    }else{
+      sqlite3_result_error(context, zErr ? zErr : "dolt_ignore conflict", -1);
+    }
+  }else if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+  }
+  sqlite3_free(zErr);
+  return rc;
+}
+
 static int addClassifyStageAllMasks(
   sqlite3 *db, sqlite3_context *context, AddStageAllCtx *p
 ){
@@ -549,8 +584,7 @@ static int addClassifyStageAllMasks(
         /* Shadow tables follow their parent virtual table's ignore status. */
         ignored = !p->aUseWorkVtab[vtabIdx];
       }else{
-        rc = doltliteCheckIgnoreContextAt(db, context, zName, &ignored,
-                                          p->pIgnoreCat, &p->pIgnore);
+        rc = addCheckWorkingIgnore(db, context, p, k, &ignored);
         if( rc!=SQLITE_OK ) return rc;
       }
     }
@@ -596,13 +630,15 @@ static int addClassifyStageAllMasks(
     }else{
       struct TableEntry *pWorking = addNameIndexFind(&p->workingIdx, zName);
       if( !pWorking ){
-        rc = doltliteCheckIgnoreContextAt(db, context, zName, &ignored,
-                                          p->pIgnoreCat, &p->pIgnore);
-        if( rc!=SQLITE_OK ) return rc;
         rc = doltliteCatalogRenameMate(db, p->aHead, p->nHead,
             p->aStaged, p->nStaged, p->aWorking, p->nWorking,
             &p->aStaged[k], 1, &pWorking);
         if( rc!=SQLITE_OK ) return rc;
+        if( !pWorking ){
+          rc = doltliteCheckIgnoreContextAt(db, context, zName, &ignored,
+                                            p->pIgnoreCat, &p->pIgnore);
+          if( rc!=SQLITE_OK ) return rc;
+        }
       }
       if( pWorking ){
         ignored = !p->aUseWorking[pWorking - p->aWorking];
