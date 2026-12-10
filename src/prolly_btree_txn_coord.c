@@ -922,6 +922,45 @@ int btreeCommandRollback(Btree *p, BtShared *pBt, int tripCode){
 
 #define SYNC_MAX_TBL 6
 
+/* Defer autocommit verify into flushDeferredEditsBatch when sqlite3VdbeHalt
+** will commit immediately, fusing the check into prepareSyncSingleOrPair. */
+int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p);
+int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p){
+  Vdbe *pV, *pRun = 0;
+  int i, nCand = 0;
+  if( !db || !p || !p->pBt || !p->pBt->pStore || !db->autoCommit || db->pSavepoint
+   || db->mallocFailed || db->nVdbeActive!=1 || db->nVdbeWrite!=1
+   || db->xCommitCallback || db->nDeferredCons || db->nDeferredImmCons
+   || (db->flags & SQLITE_CorruptRdOnly) || p->inTrans!=TRANS_WRITE
+   || p->bCommandTxn || p->bJoinedPublish || p->nSavepoint>0
+   || !prollyHashIsEmpty(&p->vc.conflictsCatalogHash)
+   || p->pBt->pStore->bRefsStale || p->pBt->pCursor
+   || p->pBt->inCatalogSerialize ) return 0;
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+  if( db->nVTrans!=0 ) return 0;
+#endif
+  for(i=1; i<db->nDb; i++){
+    Btree *q = db->aDb[i].pBt;
+    if( q && sqlite3BtreeTxnState(q)==SQLITE_TXN_WRITE ) return 0;
+  }
+  for(pV=db->pVdbe; pV; pV=pV->pVNext){
+    if( pV->eVdbeState==VDBE_RUN_STATE ){ if( pRun ) return 0; pRun = pV; }
+  }
+  if( !pRun || pRun->readOnly || !pRun->bIsReader || pRun->rc!=SQLITE_OK
+   || pRun->nFkConstraint || pRun->pProgram || pRun->nFrame || pRun->hasVUpdate ){
+    return 0;
+  }
+  for(i=0; i<p->cat.n; i++){
+    struct TableEntry *pTE = &p->cat.a[i];
+    ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
+    if( pMap && !prollyMutMapIsEmpty(pMap) && !prollyHashIsEmpty(&pTE->root) ){
+      int nEd = prollyMutMapCount(pMap);
+      if( (nEd==1 || nEd==2) && ++nCand>=2 ) return 1;
+    }
+  }
+  return 0;
+}
+
 int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
   struct TableEntry *aCand[SYNC_MAX_TBL];
   ProllyMutator aMut[SYNC_MAX_TBL];
@@ -946,8 +985,15 @@ int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
     struct TableEntry *pTE = aCand[i];
     ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
     if( pMap->nNeedVerify>0 ){
-      rc = prollyVerifyMutMapDeletes(pBt, &pTE->root, pTE->flags, pMap);
-      if( rc!=SQLITE_OK ) return rc;
+      int bFuse = 1, k;
+      for(k=0; k<pMap->nEntries; k++){
+        if( pMap->aEntries[k].bNeedVerify
+         && pMap->aEntries[k].op!=PROLLY_EDIT_DELETE ){ bFuse = 0; break; }
+      }
+      if( !bFuse ){
+        rc = prollyVerifyMutMapDeletes(pBt, &pTE->root, pTE->flags, pMap);
+        if( rc!=SQLITE_OK ) return rc;
+      }
     }
     rc = prollyMutMapEnsureOrder(pMap);
     if( rc!=SQLITE_OK ) return rc;
@@ -961,6 +1007,17 @@ int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
   }
   rc = prollyMutateFlushMany(aMut, nCand, aDone);
   if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i<nCand; i++){
+    struct TableEntry *pTE = aCand[i];
+    ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
+    if( !aDone[i] && pMap->nNeedVerify>0 ){
+      rc = prollyVerifyMutMapDeletes(pBt, &pTE->root, pTE->flags, pMap);
+      if( rc==SQLITE_CORRUPT_INDEX ){
+        rc = sqlite3ReportError(SQLITE_CORRUPT_INDEX, __LINE__, "index corruption");
+      }
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
   for(i=0; i<nCand; i++){
     struct TableEntry *pTE;
     ProllyMutMap *pMap;

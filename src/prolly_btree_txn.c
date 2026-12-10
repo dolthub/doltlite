@@ -1139,7 +1139,7 @@ int doltliteBtreeIdxDeleteExact(
     }
   }
   if( prollyHashIsEmpty(&pTE->root) ){ *pRes = 1; return SQLITE_OK; }
-  if( bCanDefer && !pCur->isTableRoot && pCur->pgnoRoot>1 && !bWasEmpty ){
+  if( bCanDefer && !pCur->isTableRoot && pCur->pgnoRoot>1 ){
     pCur->pBtree->bTxnWrote = 1;
     rc = prollyPrepareCursorWrite(pCur);
     if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
@@ -1154,6 +1154,7 @@ int doltliteBtreeIdxDeleteExact(
       pDelEntry->bNeedVerify = 1; pMap->nNeedVerify++;
       pCur->pBtree->bHasDeferredVerify = 1;
     }
+    if( bWasEmpty && pCur->syncParentRoot ) prollyBindSyncedIndexMap(pCur, pMap);
   }else{
     int treeRes = 0;
     if( prollyHashCompare(&pCur->pCur.root, &pTE->root)!=0 ){
@@ -1207,12 +1208,15 @@ int doltliteBtreeVerifyIdxDeletes(Btree *p){
   return SQLITE_OK;
 }
 
+int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p);
+
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3 *db){
   int i, rc;
   if( !db ) return SQLITE_OK;
   for(i=0; i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
     if( pBt && btreeIsProlly(pBt) && pBt->bHasDeferredVerify ){
+      if( i==0 && btreeCanDeferVerifyToCommit(db, pBt) ) continue;
       rc = doltliteBtreeVerifyIdxDeletes(pBt);
       if( rc!=SQLITE_OK ) return rc;
     }
