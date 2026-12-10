@@ -2330,7 +2330,8 @@ static void test_wal_checkpoint_verified_root_replay(void){
     off_t targetOff = logicalEnd + 512;
     memset(zeros, 0, sizeof(zeros));
     if( fd >= 0 ){
-      (void)write(fd, zeros, sizeof(zeros));
+      check("cp_fast_append_zeros",
+            write(fd, zeros, sizeof(zeros))==(ssize_t)sizeof(zeros));
       close(fd);
     }
     CS_WRITE_U32(badLen, (u32)(targetOff - (postChunkOff + CS_WAL_CHUNK_HDR_SIZE)));
