@@ -386,21 +386,63 @@ SELECT dolt_commit('-Am', 'rename');
 
 echo "--- ignored rename pairs ---"
 
-for stage in dot all commit; do
-  case "$stage" in
-    dot) sql="SELECT dolt_add('.');" ;;
-    all) sql="SELECT dolt_add('-A');" ;;
-    commit) sql="SELECT dolt_commit('-Am','rename');" ;;
-  esac
-  vc_oracle_error "rename_source_conflict_$stage" "
+rename_conflict_base="
 CREATE TABLE ab(id INT PRIMARY KEY);
 INSERT INTO ab VALUES(1);
 SELECT dolt_commit('-Am','base');
 INSERT INTO dolt_ignore VALUES('a*',1),('*b',0);
+"
+
+for stage in dot all commit; do
+  case "$stage" in
+    dot) sql="SELECT dolt_add('.'); SELECT dolt_commit('-m','rename');" ;;
+    all) sql="SELECT dolt_add('-A'); SELECT dolt_commit('-m','rename');" ;;
+    commit) sql="SELECT dolt_commit('-Am','rename');" ;;
+  esac
+  oracle_head_commit "rename_source_conflict_$stage" "
+$rename_conflict_base
 ALTER TABLE ab RENAME TO kept;
 $sql
-"
+" --success "SELECT CONCAT('H|',from_table_name,'|',to_table_name,'|',diff_type)
+FROM dolt_diff_summary('HEAD~1','HEAD') WHERE to_table_name='kept';"
 done
+
+oracle "rename_source_conflict_ignored_destination" "
+$rename_conflict_base
+INSERT INTO dolt_ignore VALUES('kept',1);
+ALTER TABLE ab RENAME TO kept;
+SELECT dolt_add('-A');
+"
+
+vc_oracle_error "rename_destination_conflict" "
+$rename_conflict_base
+ALTER TABLE ab RENAME TO azb;
+SELECT dolt_add('-A');
+"
+
+vc_oracle_error "drop_conflict" "
+$rename_conflict_base
+DROP TABLE ab;
+SELECT dolt_add('-A');
+"
+
+oracle "unchanged_table_with_conflicting_ignore_patterns" "
+$rename_conflict_base
+CREATE TABLE other(id INT PRIMARY KEY);
+SELECT dolt_add('-A');
+"
+
+vc_oracle_error "modified_table_with_conflicting_ignore_patterns" "
+$rename_conflict_base
+INSERT INTO ab VALUES(2);
+SELECT dolt_add('-A');
+"
+
+vc_oracle_error "index_change_with_conflicting_ignore_patterns" "
+$rename_conflict_base
+CREATE INDEX idx_ab ON ab(id);
+SELECT dolt_add('-A');
+"
 
 for stage in dot all force commit; do
   for pattern in working committed; do

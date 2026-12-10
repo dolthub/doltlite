@@ -14,6 +14,14 @@ int doltliteVtabSkipIgnored(sqlite3 *db, sqlite3_vtab *pVtab,
 
 typedef struct DoltliteIgnoreSet DoltliteIgnoreSet;
 void doltliteIgnoreSetFree(DoltliteIgnoreSet*);
+int doltliteCheckIgnoreAt(
+  sqlite3 *db,
+  const char *zName,
+  int *pIgnored,
+  const ProllyHash *pCatalog,
+  DoltliteIgnoreSet **ppSet,
+  char **pzErr
+);
 int doltliteCheckIgnoreContextAt(
   sqlite3 *db,
   sqlite3_context *context,
