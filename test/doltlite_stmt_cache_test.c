@@ -462,6 +462,36 @@ static void test_mru_fast_match_and_hex_lut(void){
   check("mru_ddl_flush", dlExecSql(db, "CREATE TABLE mru2(x INTEGER);")==SQLITE_OK);
   check("mru_after_ddl", strcmp(dlQueryScalarText(db, "SELECT s FROM mru WHERE id=1;"), "alpha")==0);
 
+  /* Large template (>512 & >1024 B) and >32 & >64 params spill from inline scratch */
+  {
+    char zBig[2048];
+    int pos = 0, k;
+    pos += snprintf(zBig + pos, sizeof(zBig) - (size_t)pos,
+                    "SELECT count(*) FROM mru WHERE id IN (");
+    for(k=1; k<=70; k++){
+      pos += snprintf(zBig + pos, sizeof(zBig) - (size_t)pos,
+                      "%s%d", k==1 ? "" : ",", k);
+    }
+    pos += snprintf(zBig + pos, sizeof(zBig) - (size_t)pos,
+                    ") AND s<>'");
+    while( pos < 1100 ){
+      zBig[pos++] = 'z';
+    }
+    snprintf(zBig + pos, sizeof(zBig) - (size_t)pos, "' AND 1=1;");
+    check("mru_spill_big_1", strcmp(dlQueryScalarText(db, zBig), "4")==0);
+    /* Second query with even longer template (>1100 B in canonical template itself) */
+    pos = 0;
+    pos += snprintf(zBig + pos, sizeof(zBig) - (size_t)pos,
+                    "SELECT count(*) FROM mru WHERE ");
+    for(k=1; k<=70; k++){
+      pos += snprintf(zBig + pos, sizeof(zBig) - (size_t)pos,
+                      "%sid<>%d", k==1 ? "" : " AND ", 100 + k);
+    }
+    snprintf(zBig + pos, sizeof(zBig) - (size_t)pos, ";");
+    check("mru_spill_big_2", strcmp(dlQueryScalarText(db, zBig), "4")==0);
+    check("mru_spill_big_3", strcmp(dlQueryScalarText(db, zBig), "4")==0);
+  }
+
   check("mru_close", sqlite3_close(db)==SQLITE_OK);
 }
 

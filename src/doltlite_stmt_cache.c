@@ -16,6 +16,8 @@
 #define DL_SC_MAX_OPS         2000
 #define DL_SC_FAST_MAX_PARAMS 24
 #define DL_SC_MRU_SIZE        4
+#define DL_SC_INLINE_TPL      512
+#define DL_SC_INLINE_PARAMS   32
 
 #define DL_PARAM_INT64   0
 #define DL_PARAM_REAL    1
@@ -99,6 +101,8 @@ struct DoltliteStmtCache {
   int capTmpParams;
   char *pTmpValBuf;
   int capTmpValBuf;
+  char zInlineTemplate[DL_SC_INLINE_TPL];
+  DoltliteStmtParam aInlineParams[DL_SC_INLINE_PARAMS];
 };
 
 typedef struct ScCanonState ScCanonState;
@@ -161,12 +165,20 @@ static int stmtCacheEnsureParams(DoltliteStmtCache *pCache, int nNeed){
   int newCap;
   DoltliteStmtParam *pNew;
   if( nNeed<=pCache->capTmpParams ) return 1;
-  newCap = pCache->capTmpParams ? (pCache->capTmpParams * 2) : 16;
+  newCap = pCache->capTmpParams * 2;
   while( newCap<nNeed ) newCap *= 2;
   if( newCap>DL_SC_MAX_PARAMS ) newCap = DL_SC_MAX_PARAMS;
-  pNew = (DoltliteStmtParam*)stmtCacheRealloc(
-      pCache->aTmpParams, newCap * (int)sizeof(DoltliteStmtParam));
-  if( !pNew ) return 0;
+  if( pCache->aTmpParams==pCache->aInlineParams ){
+    pNew = (DoltliteStmtParam*)stmtCacheMalloc(
+        newCap * (int)sizeof(DoltliteStmtParam));
+    if( !pNew ) return 0;
+    memcpy(pNew, pCache->aInlineParams,
+           DL_SC_INLINE_PARAMS * sizeof(DoltliteStmtParam));
+  }else{
+    pNew = (DoltliteStmtParam*)stmtCacheRealloc(
+        pCache->aTmpParams, newCap * (int)sizeof(DoltliteStmtParam));
+    if( !pNew ) return 0;
+  }
   pCache->aTmpParams = pNew;
   pCache->capTmpParams = newCap;
   return 1;
@@ -435,8 +447,20 @@ static int scAppendOut(ScCanonState *st, const char *zSrc, int nSrc){
   int need = st->nOut + nSrc;
   if( need >= DL_SC_MAX_SQL + 16 ) return 0;
   if( need + 1 > st->pCache->capTmpTemplate ){
-    if( !stmtCacheEnsureBuf(&st->pCache->pTmpTemplate,
-                            &st->pCache->capTmpTemplate, need + 16) ){
+    DoltliteStmtCache *pCache = st->pCache;
+    if( pCache->pTmpTemplate==pCache->zInlineTemplate ){
+      int newCap = DL_SC_INLINE_TPL * 2;
+      char *pNew;
+      while( newCap < need + 16 ) newCap *= 2;
+      pNew = (char*)stmtCacheMalloc(newCap);
+      if( !pNew ) return 0;
+      if( st->nOut>0 ){
+        memcpy(pNew, pCache->zInlineTemplate, (size_t)st->nOut);
+      }
+      pCache->pTmpTemplate = pNew;
+      pCache->capTmpTemplate = newCap;
+    }else if( !stmtCacheEnsureBuf(&pCache->pTmpTemplate,
+                                  &pCache->capTmpTemplate, need + 16) ){
       return 0;
     }
   }
@@ -1544,6 +1568,10 @@ int doltliteStmtCacheCheckout(
     pCache->specialCheckSchemaHash = schemaHash;
     pCache->hasSpecialIdxOrStat4 = hasSpecial;
     pCache->hasVtab = hasVtab;
+    pCache->pTmpTemplate = pCache->zInlineTemplate;
+    pCache->capTmpTemplate = DL_SC_INLINE_TPL;
+    pCache->aTmpParams = pCache->aInlineParams;
+    pCache->capTmpParams = DL_SC_INLINE_PARAMS;
     db->pStmtCache = pCache;
   }else if( stmtCacheSchemaBlocksParam(db, pCache, schemaHash) ){
     return -1;
@@ -1821,8 +1849,12 @@ void doltliteStmtCacheDestroy(sqlite3 *db){
     sqlite3_free(pSlot->zOrigSql);
     sqlite3_free(pSlot->valBuf);
   }
-  sqlite3_free(pCache->pTmpTemplate);
-  sqlite3_free(pCache->aTmpParams);
+  if( pCache->pTmpTemplate!=pCache->zInlineTemplate ){
+    sqlite3_free(pCache->pTmpTemplate);
+  }
+  if( pCache->aTmpParams!=pCache->aInlineParams ){
+    sqlite3_free(pCache->aTmpParams);
+  }
   sqlite3_free(pCache->pTmpValBuf);
   sqlite3_free(pCache);
   db->pStmtCache = 0;
