@@ -275,7 +275,7 @@ jobs:
         python3 test/speedtest1_compare.py \
           --baseline "$GITHUB_WORKSPACE/build-nightly/speedtest1_sqlite" \
           --candidate "$GITHUB_WORKSPACE/build-nightly/speedtest1_doltlite" \
-          --runs 3 \
+          --runs 11 \
           --baseline-label SQLite \
           --candidate-label DoltLite \
           --output "$results/speedtest1.tsv" \
