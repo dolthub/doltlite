@@ -12,9 +12,19 @@ typedef struct ProllyMutMap ProllyMutMap;
 typedef struct ProllyMutMapEntry ProllyMutMapEntry;
 typedef struct ProllyMutMapIter ProllyMutMapIter;
 typedef struct ProllyMutMapBlock ProllyMutMapBlock;
+typedef struct ProllyMutMapOrderBlock ProllyMutMapOrderBlock;
 
 #define MUTMAP_INLINE_ENTRIES 4
 #define MUTMAP_INLINE_ARENA 384
+#define MUTMAP_ORDER_BLOCK_CAP 256
+#define MUTMAP_VERIFY_TRACK_MAX 16
+
+struct ProllyMutMapOrderBlock {
+  u64 firstPrefix;
+  int iStart;
+  int nCount;
+  int *aPhys;
+};
 
 struct ProllyMutMapEntry {
   u8 *pKey;
@@ -55,29 +65,33 @@ struct ProllyMutMap {
   u8 orderDirty;
   /* Set after ordered access so mixed read/write maps keep their order. */
   u8 preferSorted;
-  u8 posDirty;
   u8 appendSorted;
   /* Set once any entry has been a delete; cleared only by a full clear. */
   u8 bHasDelete;
   /* Set once any entry value moved to the heap; cleared by a full clear. */
   u8 bHasValHeap;
-  /* Set when logical order equals physical 0..nEntries-1 (no aOrder needed). */
+  /* Set when logical order equals physical 0..nEntries-1 (no blocks needed). */
   u8 orderIdentity;
+  u8 nRecentDel;
+  u8 bRecentDelOverflow;
   int nEntries;
   int nInserts;
   int nNeedVerify;
+  int iFirstDel;
   int nAlloc;
-  int nOrderAlloc;
+  int nOrderBlocks;
+  int nOrderBlockAlloc;
+  int iLastOrderIdx;
   int levelBase;
   ProllyMutMapEntry *aEntries;
-  /* aEntries is append order; aOrder is key-sorted; aPos maps physical to aOrder. */
-  int *aOrder;
-  /* aOrder has nOrderAlloc-nEntries unused slots at iOrderGap; aPos stores ranks. */
-  int iOrderGap;
+  /* 2-level sorted order directory (blocks of up to 256 phys indices);
+  ** aPos holds an optional pre-allocated spare block for OOM-safe splits. */
+  ProllyMutMapOrderBlock *aOrder;
   int *aPos;
   u32 *aHash;
   u32 *aKeyHash;
   int nHashAlloc;
+  int aRecentDel[MUTMAP_VERIFY_TRACK_MAX];
   void *aSortScratch;
   int nSortScratchBytes;
   int currentSavepointLevel;
@@ -134,8 +148,25 @@ struct ProllyMutMap {
 static SQLITE_INLINE int prollyMutMapOrderPhys(const ProllyMutMap *mm, int idx){
   assert( idx>=0 && idx<mm->nEntries );
   if( mm->orderIdentity ) return idx;
-  assert( mm->aOrder!=0 );
-  return mm->aOrder[idx + (idx>=mm->iOrderGap ? mm->nOrderAlloc-mm->nEntries : 0)];
+  assert( mm->aOrder!=0 && mm->nOrderBlocks>0 );
+  if( mm->nOrderBlocks==1 ){
+    assert( idx<mm->aOrder[0].nCount );
+    return mm->aOrder[0].aPhys[idx];
+  }
+  {
+    const ProllyMutMapOrderBlock *aBlk = mm->aOrder;
+    int lo = 0, hi = mm->nOrderBlocks - 1;
+    while( lo < hi ){
+      int mid = lo + ((hi - lo + 1) >> 1);
+      if( aBlk[mid].iStart <= idx ){
+        lo = mid;
+      }else{
+        hi = mid - 1;
+      }
+    }
+    assert( idx>=aBlk[lo].iStart && idx<aBlk[lo].iStart+aBlk[lo].nCount );
+    return aBlk[lo].aPhys[idx - aBlk[lo].iStart];
+  }
 }
 
 /* One row edit by tree key; a NULL pVal deletes. */
@@ -267,6 +298,9 @@ int prollyMutMapIsEmpty(ProllyMutMap *mm);
 struct ProllyMutMapIter {
   ProllyMutMap *pMap;
   int idx;
+  int iBlk;
+  int iOff;
+  u32 iterGen;
 };
 
 int prollyMutMapEnsureOrder(ProllyMutMap *mm);
