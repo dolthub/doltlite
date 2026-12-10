@@ -110,6 +110,27 @@ jobs:
             -- bash test/vc_perf_ceiling.sh "$GITHUB_WORKSPACE/build/doltlite"
         cat "$results/vc.md"
 
+    - name: Measure SQLite speedtest1 against PR base
+      if: ${{ !cancelled() }}
+      run: |
+        results="$RUNNER_TEMP/benchmark-results"
+        python3 test/speedtest1_compare_test.py
+        python3 test/benchmark_retry.py \
+          --suite speedtest1 \
+          --results-dir "$results" \
+          --max-attempts 3 \
+          --individual-ratio 1.25 \
+          --aggregate-ratio 1.15 \
+          --min-delta-us 10000 \
+          --individual-min-delta-us 10000 \
+          -- python3 test/speedtest1_compare.py \
+            --baseline "$GITHUB_WORKSPACE/benchmark-baseline/speedtest1_doltlite" \
+            --candidate "$GITHUB_WORKSPACE/build/speedtest1_doltlite" \
+            --runs 3 \
+            --baseline-label Base \
+            --candidate-label Cand
+        cat "$results/speedtest1.md"
+
     - name: Measure 100 MB file remotes against PR base
       if: ${{ !cancelled() }}
       run: |
@@ -405,13 +426,14 @@ jobs:
         node .github/scripts/download-benchmark-results-test.js
         python3 test/benchmark_compare_test.py
         python3 test/benchmark_retry_test.py
+        python3 test/speedtest1_compare_test.py
         python3 test/release_performance_summary_test.py
 
     - name: Generate relative performance report
       id: report
       run: |
         report="$RUNNER_TEMP/benchmark-relative.md"
-        required="int textpk blobpk compositepk vc"
+        required="int textpk blobpk compositepk vc speedtest1"
         missing=""
         for suite in $required; do
           if [ ! -s "benchmark-results/$suite.tsv" ] ||
@@ -443,12 +465,14 @@ jobs:
             --input "blobpk=benchmark-results/blobpk.tsv" \
             --input "compositepk=benchmark-results/compositepk.tsv" \
             --input "vc=benchmark-results/vc.tsv" \
+            --input "speedtest1=benchmark-results/speedtest1.tsv" \
             --remote-results benchmark-results/remote/results.json --remote-gates \
             --attempt-history "int=benchmark-results/int-attempts.tsv" \
             --attempt-history "textpk=benchmark-results/textpk-attempts.tsv" \
             --attempt-history "blobpk=benchmark-results/blobpk-attempts.tsv" \
             --attempt-history "compositepk=benchmark-results/compositepk-attempts.tsv" \
             --attempt-history "vc=benchmark-results/vc-attempts.tsv" \
+            --attempt-history "speedtest1=benchmark-results/speedtest1-attempts.tsv" \
             --baseline-ref "$baseline" \
             --candidate-ref "$candidate" \
             --expected-baseline-ref "$expected_baseline" \

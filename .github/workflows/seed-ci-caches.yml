@@ -55,11 +55,13 @@ jobs:
         bash .github/scripts/build-optimized-benchmark.sh benchmark-base
         mkdir benchmark-baseline
         cp benchmark-base/build/doltlite benchmark-base/build/bench_timer_doltlite \
+          benchmark-base/build/speedtest1_doltlite \
           benchmark-base/build/build.log benchmark-baseline/
     - name: Validate base build
       run: |
         test -x benchmark-baseline/doltlite
         test -x benchmark-baseline/bench_timer_doltlite
+        test -x benchmark-baseline/speedtest1_doltlite
         test -s benchmark-baseline/build.log
         if grep -E "warning:" benchmark-baseline/build.log; then
           echo "::error::compiler warnings in optimized base build"

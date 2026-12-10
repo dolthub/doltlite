@@ -881,7 +881,7 @@ class HotspotTests(unittest.TestCase):
             stub.write_text('#!/bin/sh\nwhile [ "$1" != --output ]; do shift; done\n'
                             'printf "Standard benchmarks passed\\n" > "$2"\n')
             stub.chmod(0o755)
-            for suite in ("int", "textpk", "blobpk", "compositepk", "vc"):
+            for suite in ("int", "textpk", "blobpk", "compositepk", "vc", "speedtest1"):
                 for suffix in (".tsv", "-attempts.tsv"):
                     (root / f"benchmark-results/{suite}{suffix}").write_text("fixture\n")
             for arm, value in (("baseline", "base"), ("candidate", "candidate")):

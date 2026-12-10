@@ -270,6 +270,7 @@ jobs:
         bash .github/scripts/build-optimized-benchmark.sh benchmark-base
         mkdir benchmark-baseline
         cp benchmark-base/build/doltlite benchmark-base/build/bench_timer_doltlite \
+          benchmark-base/build/speedtest1_doltlite \
           benchmark-base/build/build.log benchmark-baseline/
 
     - name: Validate base build
@@ -277,6 +278,7 @@ jobs:
       run: |
         test -x benchmark-baseline/doltlite
         test -x benchmark-baseline/bench_timer_doltlite
+        test -x benchmark-baseline/speedtest1_doltlite
         test -s benchmark-baseline/build.log
         if grep -E "warning:" benchmark-baseline/build.log; then
           echo "::error::compiler warnings in optimized base build"
@@ -288,10 +290,10 @@ jobs:
         INCLUDE_BASELINE: ${{ inputs.benchmarks }}
       run: |
         git rev-parse HEAD > benchmark-candidate-sha
-        files=(build/doltlite build/bench_timer_doltlite benchmark-candidate-sha)
+        files=(build/doltlite build/bench_timer_doltlite build/speedtest1_doltlite benchmark-candidate-sha)
         if [ "$INCLUDE_BASELINE" = true ]; then
           git -C benchmark-base rev-parse HEAD > benchmark-baseline-sha
-          files+=(benchmark-baseline/doltlite benchmark-baseline/bench_timer_doltlite benchmark-baseline-sha)
+          files+=(benchmark-baseline/doltlite benchmark-baseline/bench_timer_doltlite benchmark-baseline/speedtest1_doltlite benchmark-baseline-sha)
         fi
         bash .github/scripts/package-ci-build.sh benchmark-build.tar.gz "${files[@]}"
 
