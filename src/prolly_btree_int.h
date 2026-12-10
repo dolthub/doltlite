@@ -511,9 +511,9 @@ struct BtCursor {
   u8 curPagerFlags;
   u8 hints;
   int skipNext;
+  Btree *pBtree;
   const struct BtCursorOps *pCurOps;
   void *pOrigCursor;
-  Btree *pBtree;
   BtShared *pBt;
   BtCursor *pNext;
   Pgno pgnoRoot;
