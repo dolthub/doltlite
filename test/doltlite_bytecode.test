@@ -1,0 +1,55 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix doltlite-bytecode
+
+do_execsql_test setup {
+  PRAGMA foreign_keys=ON;
+  CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+  CREATE INDEX parent_name ON parent(name);
+  CREATE TABLE child(
+    id INTEGER PRIMARY KEY,
+    parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE
+  );
+  CREATE TABLE audit(parent_id INTEGER);
+  CREATE TRIGGER parent_audit AFTER DELETE ON parent BEGIN
+    INSERT INTO audit VALUES(old.id);
+  END;
+}
+
+do_execsql_test operands {
+  SELECT opcode, p1, p4
+  FROM bytecode('SELECT 7, ''literal''')
+  WHERE opcode IN ('Integer', 'String8')
+  ORDER BY addr;
+} {Integer 7 {} String8 0 literal}
+
+do_execsql_test counter-types {
+  SELECT DISTINCT typeof(p2), typeof(p3), typeof(p5),
+                  typeof(nexec), typeof(ncycle)
+  FROM bytecode('SELECT name FROM parent');
+} {integer integer integer integer integer}
+
+do_execsql_test subprograms {
+  SELECT DISTINCT subprog
+  FROM bytecode('DELETE FROM parent WHERE id=1')
+  WHERE subprog IS NOT NULL
+  ORDER BY subprog;
+} {(FK) {TRIGGER parent_audit}}
+
+do_execsql_test index-read {
+  SELECT type, schema, name, wr
+  FROM tables_used('SELECT name FROM parent INDEXED BY parent_name');
+} {index main parent_name 0}
+
+do_execsql_test cascaded-writes {
+  SELECT DISTINCT type, schema, name, wr
+  FROM tables_used('DELETE FROM parent WHERE id=1')
+  WHERE type='table' AND wr
+  ORDER BY name;
+} {table main audit 1 table main child 1 table main parent 1}
+
+do_catchsql_test invalid-sql {
+  SELECT * FROM tables_used('SELECT FROM');
+} {1 {argument to tables_used() is not a valid SQL statement}}
+
+finish_test

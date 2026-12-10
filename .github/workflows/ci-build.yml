@@ -140,7 +140,7 @@ jobs:
         {
           make -j2 DOLTLITE_PROLLY_CHECK=1 DOLTLITE_COVERAGE_SOURCE_MAP=1 \
             doltlite doltlite-remotesrv doltlite-lib testfixture vec1.so vec1testscalar.so \
-            doltlite-c-tests-build doltlite-regression-test-c-build
+            doltlite-c-tests-build doltlite-regression-test-c-build fuzzcheck-doltlite
           blake_objects=(blake3.o blake3_portable.o blake3_dispatch.o)
           for object in blake3_sse2.o blake3_sse41.o blake3_avx2.o blake3_avx512.o blake3_neon.o; do
             [ ! -f "$object" ] || blake_objects+=("$object")
@@ -165,6 +165,7 @@ jobs:
         cp build-coverage/doltlite \
           build-coverage/doltlite-remotesrv \
           build-coverage/doltlite_regression_test_c \
+          build-coverage/fuzzcheck-doltlite \
           build-coverage/testfixture \
           build-coverage/vec1.so \
           build-coverage/vec1testscalar.so \

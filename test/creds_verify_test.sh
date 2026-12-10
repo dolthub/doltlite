@@ -4,6 +4,7 @@ set -o pipefail
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 CC="${CC:-cc}"
+read -r -a cflags <<< "${CFLAGS:--O2}"
 DOLTLITE_EXTRA_LIBS=""
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) DOLTLITE_EXTRA_LIBS="-lws2_32 -lbcrypt -lcrypt32";; esac
 TMP=$(mktemp -d)
@@ -15,7 +16,7 @@ mkdir -p "$TMP/authkeys" "$TMP/empty" "$TMP/outside" "$TMP/mismatch" \
 
 echo "=== doltlite credential-verify KAT ==="
 if [ -z "${DOLTLITE_CREDS_VERIFY_BIN:-}" ]; then
-  "$CC" -O2 -Wall \
+  "$CC" "${cflags[@]}" -Wall \
     -I "$HERE/src" -I "$HERE/ext/ed25519" \
     "$HERE/test/creds_verify_kat.c" \
     "$HERE/test/sqlite3_alloc_stub.c" \

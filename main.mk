@@ -1133,8 +1133,7 @@ FUZZCHECK_OPT += \
   -DSQLITE_STRICT_SUBTYPE=1 \
   -DSQLITE_STATIC_RANDOMJSON
 
-FUZZCHECK_SRC = sqlite3.c \
-   $(TOP)/test/fuzzcheck.c \
+FUZZCHECK_HARNESS = $(TOP)/test/fuzzcheck.c \
    $(TOP)/test/ossfuzz.c \
    $(TOP)/test/fuzzinvariants.c \
    $(TOP)/ext/recover/dbdata.c \
@@ -1153,6 +1152,8 @@ FUZZCHECK_SRC = sqlite3.c \
    $(TOP)/ext/misc/sha1.c \
    $(TOP)/ext/misc/stmtrand.c \
    $(TOP)/ext/misc/strdup.c
+
+FUZZCHECK_SRC = sqlite3.c $(FUZZCHECK_HARNESS)
 
 FUZZCHECK_DEP = sqlite3.h
 DBFUZZ_OPT =
@@ -2966,6 +2967,7 @@ DOLTLITE_C_TEST_HDRS = \
 
 DOLTLITE_C_TESTS = \
 	ancestor_test$(T.exe) \
+	sqlite_embed_api_test$(T.exe) \
 	sql_transaction_test$(T.exe) \
 	cross_branch_test$(T.exe) \
 	concurrent_write_test$(T.exe) \
@@ -3275,6 +3277,11 @@ fuzzcheck$(T.exe):	$(FUZZCHECK_SRC) $(FUZZCHECK_DEP) $(TEST_COMPILE_DEP)
 fuzzy: fuzzcheck$(T.exe)
 xbin: fuzzcheck$(T.exe)
 
+fuzzcheck-doltlite$(T.exe): $(FUZZCHECK_HARNESS) sqlite3.h libdoltlite$(T.lib)
+	$(T.link) -I. -I$(TOP)/src -I$(TOP)/test -I$(TOP)/ext/recover \
+	  -DSQLITE_CORE -DSQLITE_DECIMAL_MAX_DIGIT=1000 -DSQLITE_OSS_FUZZ \
+	  -o $@ $(FUZZCHECK_HARNESS) libdoltlite$(T.lib) $(LDFLAGS.libsqlite3)
+
 # -fsanitize=... flags for fuzzcheck-asan.
 CFLAGS.fuzzcheck-asan.fsanitize ?= -fsanitize=address
 
@@ -3509,7 +3516,7 @@ tidy:
 	rm -f *.exp *.vsix pkgIndex.tcl
 	rm -f sqlite3_analyzer$(T.exe) sqlite3_rsync$(T.exe) sqlite3_expert$(T.exe)
 	rm -f mptester$(T.exe) rbu$(T.exe)	srcck1$(T.exe)
-	rm -f fuzzershell$(T.exe) fuzzcheck$(T.exe) sqldiff$(T.exe) dbhash$(T.exe)
+	rm -f fuzzershell$(T.exe) fuzzcheck$(T.exe) fuzzcheck-doltlite$(T.exe) sqldiff$(T.exe) dbhash$(T.exe)
 	rm -f dbfuzz$(T.exe) dbfuzz2$(T.exe)
 	rm -fr dbfuzz2-dir
 	rm -f fuzzcheck-asan$(T.exe) fuzzcheck-ubsan$(T.exe) ossshell$(T.exe)
