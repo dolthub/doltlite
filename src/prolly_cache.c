@@ -1665,6 +1665,23 @@ void prollyCacheStealFinish(
   if( cache->nByte>cache->nMaxByte ) cacheTrim(cache, cache->nMaxByte);
 }
 
+void prollyCacheStealFinishResized(
+  ProllyCache *cache, ProllyCacheEntry *pOld, const ProllyHash *pNewHash,
+  int nData, const ProllyNode *pParsed, const u8 *aCVs, int nCVs
+){
+  assert( cache && pOld && pOld->bTransient && pOld->nRef>=1 && !pOld->pBorrow );
+  if( pParsed && pParsed->pData ) cacheApplyParsedNode(&pOld->node, pParsed, pOld->pData, nData);
+  else prollyNodeInitFromTrusted(&pOld->node, pOld->pData, nData);
+  if( pOld->aChunkCV && (aCVs!=pOld->aChunkCV || nCVs!=(int)pOld->nChunkCV) ){
+    if( !pOld->bInlineCV ){
+      pOld->nEntryBytes -= (u32)sqlite3_msize(pOld->aChunkCV);
+      sqlite3_free(pOld->aChunkCV);
+    }
+    pOld->aChunkCV = 0; pOld->nChunkCV = 0; pOld->bInlineCV = 0;
+  }
+  prollyCacheStealFinish(cache, pOld, pNewHash, aCVs, nCVs);
+}
+
 int prollyCacheRebindBorrowed(
   ProllyCache *cache, ProllyCacheEntry *pOld,
   const ProllyHash *pNewHash, const u8 *pData, int nData,

@@ -597,7 +597,12 @@ static int writeSingleStolenNode(
   }
   rc = chunkStorePutHashed(pStore, p->pData, p->nData, p->pOutHash);
   if( rc==SQLITE_OK ){
-    prollyCacheStealFinish(pCache, p->pOld, p->pOutHash, pCVs, nCVs);
+    if( p->bStolen==2 ){
+      prollyCacheStealFinishResized(pCache, p->pOld, p->pOutHash,
+                                    p->nData, p->pParsed, pCVs, nCVs);
+    }else{
+      prollyCacheStealFinish(pCache, p->pOld, p->pOutHash, pCVs, nCVs);
+    }
   }
   p->pData = 0;
   return rc;
@@ -689,8 +694,13 @@ SQLITE_NOINLINE int prollyChunkerWriteNodeBatchDirect(
       }else if( p->bStolen ){
         rc = chunkStorePutHashed(pStore, p->pData, p->nData, p->pOutHash);
         if( rc==SQLITE_OK ){
-          prollyCacheStealFinish(pCache, p->pOld, p->pOutHash,
-                                 aDirty[k].aOutCVs, aDirty[k].nOutCVs);
+          if( p->bStolen==2 ){
+            prollyCacheStealFinishResized(pCache, p->pOld, p->pOutHash,
+                p->nData, p->pParsed, aDirty[k].aOutCVs, aDirty[k].nOutCVs);
+          }else{
+            prollyCacheStealFinish(pCache, p->pOld, p->pOutHash,
+                                   aDirty[k].aOutCVs, aDirty[k].nOutCVs);
+          }
         }
         p->pData = 0;
       }else{
@@ -818,6 +828,116 @@ int prollyMutateBuildPatchedInternal(
   return rc;
 }
 
+int prollyMutateSpliceLeafInPlace(
+  ProllyCache *pCache, ProllyCacheEntry *pLeafEntry, u8 flags,
+  int idx, int isIns, const u8 *pKey, int nKey, const u8 *pVal, int nVal,
+  u8 **ppData, int *pnData, u8 *pbStolen
+){
+  const ProllyNode *pLeaf = &pLeafEntry->node;
+  int nOld = (int)pLeaf->nItems;
+  int nNew = isIns ? nOld + 1 : nOld - 1;
+  u32 nOldOff = (u32)(nOld + 1) * 4;
+  u32 nNewOff = (u32)(nNew + 1) * 4;
+  u32 nOldK = prollyNodeOffset(pLeaf->pKeyOff, nOld);
+  u32 nOldV = prollyNodeOffset(pLeaf->pValOff, nOld);
+  u32 k0 = prollyNodeOffset(pLeaf->pKeyOff, idx);
+  u32 v0 = prollyNodeOffset(pLeaf->pValOff, idx);
+  u32 k1 = isIns ? k0 : prollyNodeOffset(pLeaf->pKeyOff, idx + 1);
+  u32 v1 = isIns ? v0 : prollyNodeOffset(pLeaf->pValOff, idx + 1);
+  u32 dk = isIns ? (u32)nKey : (k1 - k0);
+  u32 dv = isIns ? (u32)nVal : (v1 - v0);
+  i64 nNewK = isIns ? ((i64)nOldK + dk) : ((i64)nOldK - dk);
+  i64 nNewV = isIns ? ((i64)nOldV + dv) : ((i64)nOldV - dv);
+  i64 nTotal = 8 + (i64)nNewOff * 2 + nNewK + nNewV;
+  u32 oldKeyBase = 8 + nOldOff * 2, newKeyBase = 8 + nNewOff * 2;
+  u32 oldValBase = oldKeyBase + nOldK, newValBase = newKeyBase + (u32)nNewK;
+  u64 nNeed, oldAlloc;
+  u8 *pBuf;
+  int i;
+
+  assert( prollyCacheCanSteal(pCache, pLeafEntry) );
+  assert( !pLeafEntry->pBorrow && pLeafEntry->pData!=0 );
+  if( nNew<=0 || nNew>PROLLY_NODE_MAX_ITEMS
+   || nNewK<0 || nNewK>(i64)0xffffffffU
+   || nNewV<0 || nNewV>(i64)0xffffffffU
+   || nTotal>(i64)0x7fffffff - PROLLY_NODE_BUFFER_SLOP ){
+    return SQLITE_TOOBIG;
+  }
+  nNeed = (u64)nTotal + PROLLY_NODE_BUFFER_SLOP;
+  oldAlloc = (u64)sqlite3_msize(pLeafEntry->pData);
+  prollyCacheStealBegin(pCache, pLeafEntry);
+  pBuf = pLeafEntry->pData;
+  if( nNeed > oldAlloc ){
+    u8 *pNew = (u8*)sqlite3_realloc64(pBuf, nNeed + 256);
+    if( !pNew ) return SQLITE_NOMEM;
+    pBuf = pNew;
+    pLeafEntry->pData = pNew;
+    pLeafEntry->nEntryBytes = pLeafEntry->nEntryBytes - (u32)oldAlloc
+                            + (u32)sqlite3_msize(pNew);
+  }
+  if( !isIns ){
+    u8 *pKOff = pBuf + 8;
+    u8 *pOldVOff = pBuf + 8 + nOldOff;
+    u8 *pNewVOff = pBuf + 8 + nNewOff;
+    for(i=idx + 1; i<nOld; i++){
+      PROLLY_PUT_U32(pKOff + i * 4, prollyNodeOffset(pKOff, i + 1) - dk);
+    }
+    if( nNewV==0 ){
+      if( nOldV==0 ) PROLLY_PUT_U32(pNewVOff, 0);
+      else memset(pNewVOff, 0, (size_t)nNewOff);
+    }else{
+      memmove(pNewVOff, pOldVOff, (size_t)(idx + 1) * 4);
+      for(i=idx + 1; i<nOld; i++){
+        PROLLY_PUT_U32(pNewVOff + i * 4, prollyNodeOffset(pOldVOff, i + 1) - dv);
+      }
+    }
+    if( k0>0 ) memmove(pBuf + newKeyBase, pBuf + oldKeyBase, k0);
+    if( nOldK>k1 ) memmove(pBuf + newKeyBase + k0, pBuf + oldKeyBase + k1, nOldK - k1);
+    if( nNewV>0 ){
+      if( v0>0 ) memmove(pBuf + newValBase, pBuf + oldValBase, v0);
+      if( nOldV>v1 ) memmove(pBuf + newValBase + v0, pBuf + oldValBase + v1, nOldV - v1);
+    }
+  }else{
+    u8 *pKOff = pBuf + 8;
+    u8 *pOldVOff = pBuf + 8 + nOldOff;
+    u8 *pNewVOff = pBuf + 8 + nNewOff;
+    if( nNewV>0 ){
+      if( nOldV>v0 ) memmove(pBuf + newValBase + v0 + dv, pBuf + oldValBase + v0, nOldV - v0);
+      if( dv>0 ) memcpy(pBuf + newValBase + v0, pVal, dv);
+      if( v0>0 ) memmove(pBuf + newValBase, pBuf + oldValBase, v0);
+    }
+    if( nOldK>k0 ) memmove(pBuf + newKeyBase + k0 + dk, pBuf + oldKeyBase + k0, nOldK - k0);
+    if( dk>0 ) memcpy(pBuf + newKeyBase + k0, pKey, dk);
+    if( k0>0 ) memmove(pBuf + newKeyBase, pBuf + oldKeyBase, k0);
+    if( nNewV==0 ){
+      if( nOldV==0 ) memset(pBuf + 8 + nOldOff * 2, 0, 8);
+      else memset(pNewVOff, 0, (size_t)nNewOff);
+    }else{
+      for(i=nOld; i>=idx; i--){
+        PROLLY_PUT_U32(pNewVOff + (i + 1) * 4, prollyNodeOffset(pOldVOff, i) + dv);
+      }
+      memmove(pNewVOff, pOldVOff, (size_t)(idx + 1) * 4);
+    }
+    for(i=nOld; i>=idx; i--){
+      PROLLY_PUT_U32(pKOff + (i + 1) * 4, prollyNodeOffset(pKOff, i) + dk);
+    }
+  }
+  PROLLY_PUT_U16(pBuf + 5, (u16)nNew);
+  pBuf[7] = (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS);
+  memset(pBuf + nTotal, 0, PROLLY_NODE_BUFFER_SLOP);
+#ifdef SQLITE_DEBUG
+  {
+    ProllyNode dbg;
+    assert( prollyNodeParse(&dbg, pBuf, (int)nTotal)==SQLITE_OK );
+    assert( dbg.nItems==(u16)nNew && dbg.level==0 );
+  }
+#endif
+  *ppData = pBuf;
+  *pnData = (int)nTotal;
+  *pbStolen = 2;
+  return SQLITE_OK;
+}
+
 int prollyMutateBuildEditedLeaf(
   ProllyCache *pCache, ProllyCacheEntry *pLeafEntry, u8 flags,
   int delIdx, int insIdx, int insRes, const ProllyMutMapEntry *pIns,
@@ -851,6 +971,11 @@ int prollyMutateBuildEditedLeaf(
       }else if( rc!=SQLITE_FULL ){
         return rc;
       }
+    }
+    if( !*ppData && pbStolen && prollyCacheCanSteal(pCache, pLeafEntry) ){
+      rc = prollyMutateSpliceLeafInPlace(pCache, pLeafEntry, flags, sIdx, isIns,
+                                         pK, nK, pV, nV, ppData, pnData, pbStolen);
+      if( rc!=SQLITE_OK ) return rc;
     }
     if( !*ppData ){
       rc = prollyNodeSpliceLeaf(pLeaf, flags, sIdx, isIns, pK, nK, pV, nV,

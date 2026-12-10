@@ -85,6 +85,15 @@ int prollyMutateBuildEditedLeaf(
   ProllyNode *pParsedOut, const ProllyNode **ppParsed,
   ChunkWriteBatch *pWBatch, i64 *pSlotOff, u8 *pbStolen, u8 *pbDirect
 );
+int prollyMutateSpliceLeafInPlace(
+  ProllyCache *pCache, ProllyCacheEntry *pLeafEntry, u8 flags,
+  int idx, int isIns, const u8 *pKey, int nKey, const u8 *pVal, int nVal,
+  u8 **ppData, int *pnData, u8 *pbStolen
+);
+void prollyCacheStealFinishResized(
+  ProllyCache *cache, ProllyCacheEntry *pOld, const ProllyHash *pNewHash,
+  int nData, const ProllyNode *pParsed, const u8 *aCVs, int nCVs
+);
 
 static SQLITE_INLINE void prollyMutateWriteSplicedOffs(
   u8 *pOut, const u8 *pOff, int nOld, int idx, int isIns, u32 delta

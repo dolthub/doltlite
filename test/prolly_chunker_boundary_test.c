@@ -3738,6 +3738,268 @@ static void test_zero_val_direct_splice_and_patch_l1(void){
   }
 }
 
+/* Verify file-backed in-place leaf-steal splice + fused prollyMutateFlushMany
+** deferred local rechunk (file-backed & :memory: with active ChunkWriteBatch)
+** + deferred-verify bNeedVerify / SQLITE_CORRUPT_INDEX contract. */
+static void test_file_leaf_steal_and_fused_flush_many(void){
+  int isMem;
+  for(isMem=0; isMem<2; isMem++){
+    ChunkStore cs;
+    ProllyCache cache;
+    ProllyMutMap mmBuild, mmTab, mmIdx;
+    ProllyMutator aMut[2];
+    u8 aDone[2];
+    ProllyHash tabRoot, idxRoot;
+    u8 val[120], key[32];
+    const char *zPath = DOLTLITE_TEST_TMPDIR "/test_w9_leaf_steal_flush_many";
+    int nRows = 1400, i, nPairRechunk = 0, nSingleRechunk = 0;
+    u64 tabRows = (u64)nRows, idxRows = (u64)nRows;
+
+    if( !isMem ) dlTestRemoveDb(zPath);
+    check("w9_flush_many: open cs",
+          chunkStoreOpen(&cs, sqlite3_vfs_find(0),
+                         isMem ? ":memory:" : zPath,
+                         isMem ? 0 : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE))==SQLITE_OK);
+    check("w9_flush_many: init cache", prollyCacheInit(&cache, 8*1024*1024)==SQLITE_OK);
+
+    /* Build primary INTKEY tree and secondary BLOBKEY zero-val tree (depth >= 1). */
+    check("w9_flush_many: mm tab build", prollyMutMapInit(&mmBuild, 1)==SQLITE_OK);
+    for(i=1; i<=nRows; i++){
+      memset(val, (u8)(0x20 + (i % 64)), sizeof(val));
+      check("w9_flush_many: tab ins", prollyMutMapInsert(&mmBuild, 0, 0, i, val, sizeof(val))==SQLITE_OK);
+    }
+    check("w9_flush_many: tab order", prollyMutMapEnsureOrder(&mmBuild)==SQLITE_OK);
+    check("w9_flush_many: tab direct",
+          prollyChunkerBuildFromEditsDirect(&cs, &cache, PROLLY_NODE_INTKEY, &mmBuild, &tabRoot)==SQLITE_OK);
+    prollyMutMapFree(&mmBuild);
+
+    check("w9_flush_many: mm idx build", prollyMutMapInit(&mmBuild, 0)==SQLITE_OK);
+    for(i=1; i<=nRows; i++){
+      memset(key, (u8)('a' + (i % 26)), 24);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[2] = 0x30;
+      check("w9_flush_many: idx ins", prollyMutMapInsert(&mmBuild, key, 24, 0, 0, 0)==SQLITE_OK);
+    }
+    check("w9_flush_many: idx order", prollyMutMapEnsureOrder(&mmBuild)==SQLITE_OK);
+    check("w9_flush_many: idx direct",
+          prollyChunkerBuildFromEditsDirect(&cs, &cache, PROLLY_NODE_BLOBKEY, &mmBuild, &idxRoot)==SQLITE_OK);
+    prollyMutMapFree(&mmBuild);
+    if( !isMem ){
+      check("w9_flush_many: commit initial", chunkStoreCommit(&cs)==SQLITE_OK);
+    }
+
+    /* 1. Exercise 30 paired table+index updates via prollyMutateFlushMany:
+    ** includes normal leaf-steal splices AND explicit leaf-last-key deletes
+    ** that force single-side local rechunk (rechunkKind==3) while aMut[0]
+    ** has an active ChunkWriteBatch on :memory: or stolen leaf on file-backed. */
+    for(i=0; i<30; i++){
+      ProllyCursor cur;
+      ProllyCacheEntry *pLeafE;
+      u8 delKey[32], insKey[32];
+      int nDelK = 0, res = 0, targetRow = 10 + i * 31;
+      int bForceBoundary = (i % 3 == 0);
+      prollyCursorInit(&cur, &cs, &cache, &idxRoot, PROLLY_NODE_BLOBKEY);
+      if( bForceBoundary ){
+        /* Seek to an interior key, then pick the LAST key of that leaf so
+        ** !bDelKeep forces applyPairLocalRechunk inside prollyMutateFlushMany. */
+        memset(delKey, (u8)('a' + (targetRow % 26)), 24);
+        delKey[0] = (u8)((targetRow >> 8) & 0xff);
+        delKey[1] = (u8)(targetRow & 0xff);
+        delKey[2] = 0x30;
+        check("w9_flush_many: seek boundary",
+              prollyCursorSeekBlob(&cur, delKey, 24, &res)==SQLITE_OK && prollyCursorIsValid(&cur));
+        pLeafE = cur.aLevel[cur.iLevel].pEntry;
+        if( pLeafE->node.nItems > 1 && cur.iLevel >= 1 ){
+          const u8 *pLastK; int nLastK;
+          prollyNodeKey(&pLeafE->node, (int)pLeafE->node.nItems - 1, &pLastK, &nLastK);
+          memcpy(delKey, pLastK, (size_t)nLastK);
+          nDelK = nLastK;
+        }
+      }
+      if( nDelK == 0 ){
+        memset(delKey, (u8)('a' + (targetRow % 26)), 24);
+        delKey[0] = (u8)((targetRow >> 8) & 0xff);
+        delKey[1] = (u8)(targetRow & 0xff);
+        delKey[2] = 0x30;
+        nDelK = 24;
+      }
+      prollyCursorClose(&cur);
+
+      /* Pick an insert key in a distant leaf (far from delKey). */
+      {
+        int insRow = ((targetRow + 500) % (nRows - 20)) + 10;
+        memset(insKey, (u8)('A' + (i % 26)), 24);
+        insKey[0] = (u8)((insRow >> 8) & 0xff);
+        insKey[1] = (u8)(insRow & 0xff);
+        insKey[2] = (u8)(0x31 + (i & 0x0f));
+      }
+
+      check("w9_flush_many: init mmTab", prollyMutMapInit(&mmTab, 1)==SQLITE_OK);
+      memset(val, (u8)(0x60 + i), sizeof(val));
+      check("w9_flush_many: mmTab upd", prollyMutMapInsert(&mmTab, 0, 0, targetRow, val, sizeof(val))==SQLITE_OK);
+      check("w9_flush_many: mmTab ord", prollyMutMapEnsureOrder(&mmTab)==SQLITE_OK);
+
+      check("w9_flush_many: init mmIdx", prollyMutMapInit(&mmIdx, 0)==SQLITE_OK);
+      check("w9_flush_many: mmIdx del", prollyMutMapDelete(&mmIdx, delKey, nDelK, 0)==SQLITE_OK);
+      mmIdx.aEntries[0].bNeedVerify = 1;
+      mmIdx.nNeedVerify = 1;
+      check("w9_flush_many: mmIdx ins", prollyMutMapInsert(&mmIdx, insKey, 24, 0, 0, 0)==SQLITE_OK);
+      check("w9_flush_many: mmIdx ord", prollyMutMapEnsureOrder(&mmIdx)==SQLITE_OK);
+
+      memset(aMut, 0, sizeof(aMut));
+      aMut[0].pStore = &cs; aMut[0].pCache = &cache; aMut[0].oldRoot = tabRoot;
+      aMut[0].pEdits = &mmTab; aMut[0].flags = PROLLY_NODE_INTKEY;
+      aMut[1].pStore = &cs; aMut[1].pCache = &cache; aMut[1].oldRoot = idxRoot;
+      aMut[1].pEdits = &mmIdx; aMut[1].flags = PROLLY_NODE_BLOBKEY;
+      check("w9_flush_many: flush pair", prollyMutateFlushMany(aMut, 2, aDone)==SQLITE_OK);
+      check("w9_flush_many: tab done", aDone[0]==1);
+      check("w9_flush_many: verified delete cleared",
+            mmIdx.aEntries[0].bNeedVerify==0 && mmIdx.nNeedVerify==0);
+      tabRoot = aMut[0].newRoot;
+      if( aDone[1] ){
+        if( bForceBoundary ) nPairRechunk++;
+        idxRoot = aMut[1].newRoot;
+      }else{
+        check("w9_flush_many: fallback flush idx", prollyMutateFlush(&aMut[1])==SQLITE_OK);
+        idxRoot = aMut[1].newRoot;
+      }
+      prollyMutMapFree(&mmTab);
+      prollyMutMapFree(&mmIdx);
+    }
+    check("w9_flush_many: fused pair local rechunk executed directly", nPairRechunk>=5);
+    verifyCanonicalAndCheck("w9_flush_many: tab canonical after pairs",
+                            &cs, &cache, &tabRoot, PROLLY_NODE_INTKEY, tabRows);
+    verifyCanonicalAndCheck("w9_flush_many: idx canonical after pairs",
+                            &cs, &cache, &idxRoot, PROLLY_NODE_BLOBKEY, idxRows);
+
+    /* 2. Single-edit local rechunk (delete last key of interior leaf, rechunkKind==1)
+    ** + rightmost append (rechunkKind==2) fused in prollyMutateFlushMany. */
+    for(i=0; i<6; i++){
+      ProllyCursor cur;
+      ProllyCacheEntry *pLeafE;
+      u8 delKey[32];
+      int nDelK = 0, res = 0, seekRow = 100 + i * 150;
+      memset(delKey, (u8)('a' + (seekRow % 26)), 24);
+      delKey[0] = (u8)((seekRow >> 8) & 0xff);
+      delKey[1] = (u8)(seekRow & 0xff);
+      delKey[2] = 0x30;
+      prollyCursorInit(&cur, &cs, &cache, &idxRoot, PROLLY_NODE_BLOBKEY);
+      check("w9_flush_many s1: seek",
+            prollyCursorSeekBlob(&cur, delKey, 24, &res)==SQLITE_OK && prollyCursorIsValid(&cur));
+      pLeafE = cur.aLevel[cur.iLevel].pEntry;
+      {
+        const u8 *pLastK; int nLastK;
+        prollyNodeKey(&pLeafE->node, (int)pLeafE->node.nItems - 1, &pLastK, &nLastK);
+        memcpy(delKey, pLastK, (size_t)nLastK);
+        nDelK = nLastK;
+      }
+      prollyCursorClose(&cur);
+
+      check("w9_flush_many s1: mmTab", prollyMutMapInit(&mmTab, 1)==SQLITE_OK);
+      memset(val, (u8)(0x90 + i), sizeof(val));
+      check("w9_flush_many s1: tab append",
+            prollyMutMapInsert(&mmTab, 0, 0, nRows + 1 + i, val, sizeof(val))==SQLITE_OK);
+      check("w9_flush_many s1: mmTab ord", prollyMutMapEnsureOrder(&mmTab)==SQLITE_OK);
+      tabRows++;
+
+      check("w9_flush_many s1: mmIdx", prollyMutMapInit(&mmIdx, 0)==SQLITE_OK);
+      check("w9_flush_many s1: idx del", prollyMutMapDelete(&mmIdx, delKey, nDelK, 0)==SQLITE_OK);
+      mmIdx.aEntries[0].bNeedVerify = 1;
+      mmIdx.nNeedVerify = 1;
+      check("w9_flush_many s1: mmIdx ord", prollyMutMapEnsureOrder(&mmIdx)==SQLITE_OK);
+      idxRows--;
+
+      memset(aMut, 0, sizeof(aMut));
+      aMut[0].pStore = &cs; aMut[0].pCache = &cache; aMut[0].oldRoot = tabRoot;
+      aMut[0].pEdits = &mmTab; aMut[0].flags = PROLLY_NODE_INTKEY;
+      aMut[1].pStore = &cs; aMut[1].pCache = &cache; aMut[1].oldRoot = idxRoot;
+      aMut[1].pEdits = &mmIdx; aMut[1].flags = PROLLY_NODE_BLOBKEY;
+      check("w9_flush_many s1: flush", prollyMutateFlushMany(aMut, 2, aDone)==SQLITE_OK);
+      check("w9_flush_many s1: verify cleared",
+            mmIdx.aEntries[0].bNeedVerify==0 && mmIdx.nNeedVerify==0);
+      if( aDone[0] ) tabRoot = aMut[0].newRoot;
+      else{ check("w9_flush_many s1: fb tab", prollyMutateFlush(&aMut[0])==SQLITE_OK); tabRoot = aMut[0].newRoot; }
+      if( aDone[1] ){ nSingleRechunk++; idxRoot = aMut[1].newRoot; }
+      else{ check("w9_flush_many s1: fb idx", prollyMutateFlush(&aMut[1])==SQLITE_OK); idxRoot = aMut[1].newRoot; }
+      prollyMutMapFree(&mmTab);
+      prollyMutMapFree(&mmIdx);
+    }
+    check("w9_flush_many: single-edit local rechunk fused", nSingleRechunk>=3);
+    verifyCanonicalAndCheck("w9_flush_many: tab canonical after single",
+                            &cs, &cache, &tabRoot, PROLLY_NODE_INTKEY, tabRows);
+    verifyCanonicalAndCheck("w9_flush_many: idx canonical after single",
+                            &cs, &cache, &idxRoot, PROLLY_NODE_BLOBKEY, idxRows);
+
+    /* 3. SQLITE_CORRUPT_INDEX contract: missing delete key MUST keep bNeedVerify==1!
+    ** Test both 1-edit DELETE and 2-edit DELETE+INSERT. */
+    {
+      u8 missingKey[24], validIns[24];
+      memset(missingKey, 0x7e, sizeof(missingKey));
+      memset(validIns, 0x35, sizeof(validIns));
+      /* 1-edit missing delete */
+      check("w9_verify: init 1", prollyMutMapInit(&mmIdx, 0)==SQLITE_OK);
+      check("w9_verify: del1", prollyMutMapDelete(&mmIdx, missingKey, 24, 0)==SQLITE_OK);
+      mmIdx.aEntries[0].bNeedVerify = 1; mmIdx.nNeedVerify = 1;
+      check("w9_verify: ord1", prollyMutMapEnsureOrder(&mmIdx)==SQLITE_OK);
+      memset(&aMut[0], 0, sizeof(aMut[0]));
+      aMut[0].pStore = &cs; aMut[0].pCache = &cache; aMut[0].oldRoot = idxRoot;
+      aMut[0].pEdits = &mmIdx; aMut[0].flags = PROLLY_NODE_BLOBKEY;
+      check("w9_verify: flush1", prollyMutateFlushMany(aMut, 1, aDone)==SQLITE_OK);
+      check("w9_verify: 1-edit missing keeps bNeedVerify",
+            aDone[0]==0 && mmIdx.aEntries[0].bNeedVerify==1 && mmIdx.nNeedVerify==1);
+      prollyMutMapFree(&mmIdx);
+
+      /* 2-edit missing delete + insert */
+      check("w9_verify: init 2", prollyMutMapInit(&mmIdx, 0)==SQLITE_OK);
+      check("w9_verify: del2", prollyMutMapDelete(&mmIdx, missingKey, 24, 0)==SQLITE_OK);
+      mmIdx.aEntries[0].bNeedVerify = 1; mmIdx.nNeedVerify = 1;
+      check("w9_verify: ins2", prollyMutMapInsert(&mmIdx, validIns, 24, 0, 0, 0)==SQLITE_OK);
+      check("w9_verify: ord2", prollyMutMapEnsureOrder(&mmIdx)==SQLITE_OK);
+      memset(&aMut[0], 0, sizeof(aMut[0]));
+      aMut[0].pStore = &cs; aMut[0].pCache = &cache; aMut[0].oldRoot = idxRoot;
+      aMut[0].pEdits = &mmIdx; aMut[0].flags = PROLLY_NODE_BLOBKEY;
+      check("w9_verify: flush2", prollyMutateFlushMany(aMut, 1, aDone)==SQLITE_OK);
+      check("w9_verify: 2-edit missing keeps bNeedVerify",
+            aDone[0]==0 && mmIdx.aEntries[0].bNeedVerify==1 && mmIdx.nNeedVerify==1);
+      prollyMutMapFree(&mmIdx);
+
+      /* 2-edit existing delete + insert past rightmost key (forces fallback aDone==0),
+      ** MUST STILL clear bNeedVerify because delRes==0 proved the key exists! */
+      {
+        ProllyCursor cur;
+        u8 existKey[32], maxKey[24];
+        int nExistK = 0, res = 0;
+        prollyCursorInit(&cur, &cs, &cache, &idxRoot, PROLLY_NODE_BLOBKEY);
+        check("w9_verify: first", prollyCursorFirst(&cur, &res)==SQLITE_OK && prollyCursorIsValid(&cur));
+        {
+          const u8 *pK;
+          prollyCursorKey(&cur, &pK, &nExistK);
+          memcpy(existKey, pK, (size_t)nExistK);
+        }
+        prollyCursorClose(&cur);
+        memset(maxKey, 0xff, sizeof(maxKey));
+        check("w9_verify: init 3", prollyMutMapInit(&mmIdx, 0)==SQLITE_OK);
+        check("w9_verify: del3", prollyMutMapDelete(&mmIdx, existKey, nExistK, 0)==SQLITE_OK);
+        mmIdx.aEntries[0].bNeedVerify = 1; mmIdx.nNeedVerify = 1;
+        check("w9_verify: ins3 max", prollyMutMapInsert(&mmIdx, maxKey, 24, 0, 0, 0)==SQLITE_OK);
+        check("w9_verify: ord3", prollyMutMapEnsureOrder(&mmIdx)==SQLITE_OK);
+        memset(&aMut[0], 0, sizeof(aMut[0]));
+        aMut[0].pStore = &cs; aMut[0].pCache = &cache; aMut[0].oldRoot = idxRoot;
+        aMut[0].pEdits = &mmIdx; aMut[0].flags = PROLLY_NODE_BLOBKEY;
+        check("w9_verify: flush3", prollyMutateFlushMany(aMut, 1, aDone)==SQLITE_OK);
+        check("w9_verify: fallback after delRes==0 still clears bNeedVerify",
+              aDone[0]==0 && mmIdx.aEntries[0].bNeedVerify==0 && mmIdx.nNeedVerify==0);
+        prollyMutMapFree(&mmIdx);
+      }
+    }
+
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+    if( !isMem ) dlTestRemoveDb(zPath);
+  }
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -3839,5 +4101,6 @@ int main(void){
   test_xxh32_straddle16_exhaustive();
   test_weibull_shrink_run_skip_equivalence();
   test_zero_val_direct_splice_and_patch_l1();
+  test_file_leaf_steal_and_fused_flush_many();
   return dlTestSummary();
 }

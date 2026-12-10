@@ -2885,5 +2885,301 @@ int main(void){
     chunkStoreClose(&cs);
     check("steal/rebind: zero memory leaks", sqlite3_memory_used()==nBefore);
   }
+  {
+    /* File-backed in-place leaf-steal splice: delete, in-msize insert,
+    ** realloc(+256) insert + follow-up zero-realloc insert, rightmost append,
+    ** var-len delete (pParsed==0 fallback), CV chunk-count transitions
+    ** (inline & heap), borrowed fallback, OOM safety, and file-backed SQL
+    ** autocommit with secondary index. */
+    ProllyCache cache;
+    ProllyNodeBuilder b;
+    ProllyHash hCur, hNext;
+    ProllyCacheEntry *e1, *eLookup;
+    u8 *pData = 0, *pRef = 0, *pSpliced = 0, *pOrigPtr = 0;
+    u8 aCVs[16 * 32];
+    int nData = 0, nRef = 0, nSpliced = 0, nCVs = 0, rc = SQLITE_OK, i;
+    u8 bStolen = 0;
+    ProllyNode parsed;
+    sqlite3_int64 nBefore = sqlite3_memory_used();
+
+    check("leaf_steal: init cache", prollyCacheInit(&cache, 512*1024)==SQLITE_OK);
+
+    /* 1. Non-zero-val INTKEY leaf (~2.5 KB, 3 chunks): delete -> insert in msize
+    ** -> insert triggering realloc(+256) -> second insert fitting without realloc
+    ** -> rightmost append. */
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    for(i=0; i<24; i++){
+      u8 k[8], v[96];
+      prollyEncodeIntKey((i + 1) * 10, k);
+      memset(v, (u8)(0x30 + i), sizeof(v));
+      check("leaf_steal: add int", prollyNodeBuilderAdd(&b, k, 8, v, sizeof(v))==SQLITE_OK);
+    }
+    check("leaf_steal: fin int", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    nCVs = prollyHashComputeWithCVs(pData, nData, &hCur, aCVs, 16);
+    check("leaf_steal: 3 chunks", nCVs==3);
+    e1 = prollyCachePutParsedOwnedWithCVs(&cache, &hCur, pData, nData, 0, aCVs, nCVs, &rc);
+    check("leaf_steal: put e1", e1!=0 && rc==SQLITE_OK && e1->bInlineCV==1);
+    pOrigPtr = e1->pData;
+
+    /* Delete middle item (idx=10): fits in-place with zero realloc. */
+    check("leaf_steal: ref del",
+          prollyNodeSpliceLeaf(&e1->node, PROLLY_NODE_INTKEY, 10, 0, 0, 0, 0, 0, &pRef, &nRef)==SQLITE_OK);
+    check("leaf_steal: inplace del",
+          prollyMutateSpliceLeafInPlace(&cache, e1, PROLLY_NODE_INTKEY, 10, 0, 0, 0, 0, 0,
+                                        &pSpliced, &nSpliced, &bStolen)==SQLITE_OK);
+    check("leaf_steal: del zero realloc & byte exact",
+          bStolen==2 && pSpliced==pOrigPtr && nSpliced==nRef && memcmp(pSpliced, pRef, nRef)==0);
+    check("leaf_steal: del parsed",
+          prollyCacheInitSplicedLeafNode(&parsed, &e1->node, PROLLY_NODE_INTKEY,
+                                         pSpliced, nSpliced, 10, 0, 0)==1);
+    nCVs = prollyHashComputeWithCVs(pSpliced, nSpliced, &hNext, aCVs, 16);
+    prollyCacheStealFinishResized(&cache, e1, &hNext, nSpliced, &parsed, aCVs, nCVs);
+    sqlite3_free(pRef); pRef = 0;
+    check("leaf_steal: del accounting",
+          e1->bTransient==0 && cache.nUsed==1 && cache.nByte==cacheBytes(&cache)
+          && e1->node.nItems==23 && e1->node.nData==nSpliced);
+
+    /* Insert at idx=10 right after delete: fits in existing msize with zero realloc. */
+    {
+      u8 kNew[8], vNew[96];
+      prollyEncodeIntKey(115, kNew);
+      memset(vNew, 0x77, sizeof(vNew));
+      check("leaf_steal: ref ins1",
+            prollyNodeSpliceLeaf(&e1->node, PROLLY_NODE_INTKEY, 10, 1, kNew, 8, vNew, 96, &pRef, &nRef)==SQLITE_OK);
+      check("leaf_steal: inplace ins1",
+            prollyMutateSpliceLeafInPlace(&cache, e1, PROLLY_NODE_INTKEY, 10, 1, kNew, 8, vNew, 96,
+                                          &pSpliced, &nSpliced, &bStolen)==SQLITE_OK);
+      check("leaf_steal: ins1 zero realloc & byte exact",
+            bStolen==2 && pSpliced==pOrigPtr && nSpliced==nRef && memcmp(pSpliced, pRef, nRef)==0);
+      check("leaf_steal: ins1 parsed",
+            prollyCacheInitSplicedLeafNode(&parsed, &e1->node, PROLLY_NODE_INTKEY,
+                                           pSpliced, nSpliced, 10, 1, 8)==1);
+      nCVs = prollyHashComputeWithCVs(pSpliced, nSpliced, &hNext, aCVs, 16);
+      prollyCacheStealFinishResized(&cache, e1, &hNext, nSpliced, &parsed, aCVs, nCVs);
+      sqlite3_free(pRef); pRef = 0;
+      check("leaf_steal: ins1 accounting", cache.nByte==cacheBytes(&cache) && e1->node.nItems==24);
+    }
+
+    /* Grow past original msize (triggers realloc +256 slack and CV count 3->4 -> heap CV),
+    ** then append one more item at idx==nItems (rightmost append) fitting without realloc! */
+    {
+      u8 *pAfterGrow = 0;
+      int grew = 0, step;
+      for(step=0; step<8; step++){
+        u8 kNew[8], vNew[96];
+        int insIdx = (step == 7) ? (int)e1->node.nItems : 0;
+        u64 prevAlloc = (u64)sqlite3_msize(e1->pData);
+        prollyEncodeIntKey(step==7 ? 9999 : (5 - step), kNew);
+        memset(vNew, (u8)(0x80 + step), sizeof(vNew));
+        check("leaf_steal: ref grow",
+              prollyNodeSpliceLeaf(&e1->node, PROLLY_NODE_INTKEY, insIdx, 1,
+                                   kNew, 8, vNew, 96, &pRef, &nRef)==SQLITE_OK);
+        check("leaf_steal: inplace grow",
+              prollyMutateSpliceLeafInPlace(&cache, e1, PROLLY_NODE_INTKEY, insIdx, 1,
+                                            kNew, 8, vNew, 96,
+                                            &pSpliced, &nSpliced, &bStolen)==SQLITE_OK);
+        check("leaf_steal: grow byte exact",
+              bStolen==2 && nSpliced==nRef && memcmp(pSpliced, pRef, nRef)==0);
+        if( (u64)nSpliced + PROLLY_NODE_BUFFER_SLOP > prevAlloc ){
+          grew++;
+          check("leaf_steal: realloc +256 slack",
+                (u64)sqlite3_msize(e1->pData) >= (u64)nSpliced + PROLLY_NODE_BUFFER_SLOP + 256);
+          pAfterGrow = e1->pData;
+        }else if( pAfterGrow ){
+          check("leaf_steal: follow-up insert reused slack without realloc",
+                e1->pData==pAfterGrow);
+          pAfterGrow = 0;
+        }
+        check("leaf_steal: grow parsed",
+              prollyCacheInitSplicedLeafNode(&parsed, &e1->node, PROLLY_NODE_INTKEY,
+                                             pSpliced, nSpliced, insIdx, 1, 8)==1);
+        nCVs = prollyHashComputeWithCVs(pSpliced, nSpliced, &hNext, aCVs, 16);
+        prollyCacheStealFinishResized(&cache, e1, &hNext, nSpliced, &parsed, aCVs, nCVs);
+        sqlite3_free(pRef); pRef = 0;
+        check("leaf_steal: grow accounting", cache.nByte==cacheBytes(&cache));
+      }
+      check("leaf_steal: triggered realloc growth and heap CV",
+            grew>=1 && e1->aChunkCV!=0 && e1->bInlineCV==0 && e1->nChunkCV>=4);
+      eLookup = prollyCacheGet(&cache, &hNext);
+      check("leaf_steal: lookup after grow returns stolen entry", eLookup==e1);
+      prollyCacheRelease(&cache, eLookup);
+    }
+    prollyCacheRelease(&cache, e1);
+
+    /* 2. Zero-val BLOBKEY var-len leaf crossing 1024-byte CV boundary (2 chunks -> 1 chunk)
+    ** with pParsed==0 fallback (var-len delete) -> clears aChunkCV cleanly! */
+    {
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+      for(i=0; i<36; i++){
+        u8 k[36];
+        int nK = 22 + (i % 7);
+        memset(k, (u8)('a' + (i % 20)), (size_t)nK);
+        k[0] = (u8)(i >> 8); k[1] = (u8)(i & 0xff);
+        check("leaf_steal zv: add", prollyNodeBuilderAdd(&b, k, nK, 0, 0)==SQLITE_OK);
+      }
+      check("leaf_steal zv: fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      nCVs = prollyHashComputeWithCVs(pData, nData, &hCur, aCVs, 16);
+      check("leaf_steal zv: starts >1024", nData>1024 && nCVs==2);
+      e1 = prollyCachePutParsedOwnedWithCVs(&cache, &hCur, pData, nData, 0, aCVs, nCVs, &rc);
+      check("leaf_steal zv: put", e1!=0 && rc==SQLITE_OK && e1->aChunkCV!=0);
+      while( e1->node.nData > 1024 && e1->node.nItems > 2 ){
+        int delIdx = (e1->node.nItems % 2==0) ? 0 : (int)e1->node.nItems - 1;
+        check("leaf_steal zv: ref del",
+              prollyNodeSpliceLeaf(&e1->node, PROLLY_NODE_BLOBKEY, delIdx, 0, 0, 0, 0, 0, &pRef, &nRef)==SQLITE_OK);
+        check("leaf_steal zv: inplace del",
+              prollyMutateSpliceLeafInPlace(&cache, e1, PROLLY_NODE_BLOBKEY, delIdx, 0, 0, 0, 0, 0,
+                                            &pSpliced, &nSpliced, &bStolen)==SQLITE_OK);
+        check("leaf_steal zv: byte exact", nSpliced==nRef && memcmp(pSpliced, pRef, nRef)==0);
+        if( nSpliced > 1024 ){
+          nCVs = prollyHashComputeWithCVs(pSpliced, nSpliced, &hNext, aCVs, 16);
+          prollyCacheStealFinishResized(&cache, e1, &hNext, nSpliced, 0, aCVs, nCVs);
+        }else{
+          prollyHashCompute(pSpliced, nSpliced, &hNext);
+          prollyCacheStealFinishResized(&cache, e1, &hNext, nSpliced, 0, 0, 0);
+        }
+        sqlite3_free(pRef); pRef = 0;
+        check("leaf_steal zv: accounting", cache.nByte==cacheBytes(&cache));
+      }
+      check("leaf_steal zv: CV cleared below 1024B",
+            e1->node.nData<=1024 && e1->aChunkCV==0 && e1->nChunkCV==0);
+      prollyCacheRelease(&cache, e1);
+    }
+
+    /* 3. Borrowed entry must NOT be stolen by prollyMutateBuildEditedLeaf. */
+    {
+      ChunkStore csB;
+      ChunkWriteBatch wb;
+      ChunkWriteSlot sl;
+      void *pSeg = 0;
+      u8 *pTmp = 0, *pOut = 0;
+      int nTmp = 0, nOut = 0;
+      u64 dirty = 0;
+      const ProllyNode *pParsedOut = 0;
+      u8 bOutStolen = 0, bOutDirect = 0;
+      check("leaf_steal bor: open cs", chunkStoreOpen(&csB, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+      for(i=0; i<10; i++){
+        u8 k[16];
+        memset(k, 'b', sizeof(k));
+        k[0] = (u8)i;
+        check("leaf_steal bor: add", prollyNodeBuilderAdd(&b, k, 16, 0, 0)==SQLITE_OK);
+      }
+      check("leaf_steal bor: fin", prollyNodeBuilderFinish(&b, &pTmp, &nTmp)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      chunkStoreWriteBatchInit(&csB, &wb);
+      check("leaf_steal bor: res", chunkStoreReserveBatchSlot(&wb, nTmp, &sl)==SQLITE_OK);
+      memcpy(sl.pPayload, pTmp, (size_t)nTmp);
+      prollyHashCompute(sl.pPayload, nTmp, &hCur);
+      check("leaf_steal bor: com", chunkStoreCommitReservedBatch(&wb, &sl, &hCur, 1, &pSeg)==SQLITE_OK);
+      sqlite3_free(pTmp);
+      e1 = prollyCacheInsertDirectWithCVs(&cache, &hCur, sl.pPayload, nTmp, pSeg, 0, 0, 0, &rc);
+      chunkStoreBorrowRelease(pSeg);
+      check("leaf_steal bor: inserted borrowed", e1!=0 && e1->pBorrow!=0 && !prollyCacheCanSteal(&cache, e1));
+      rc = prollyMutateBuildEditedLeaf(&cache, e1, PROLLY_NODE_BLOBKEY, 3, -1, 0, 0,
+                                       &pOut, &nOut, &dirty, &parsed, &pParsedOut,
+                                       0, 0, &bOutStolen, &bOutDirect);
+      check("leaf_steal bor: fell back to heap, did not steal borrowed",
+            rc==SQLITE_OK && pOut!=0 && bOutStolen==0 && bOutDirect==0 && e1->bTransient==0);
+      sqlite3_free(pOut);
+      prollyCacheRelease(&cache, e1);
+      chunkStoreClose(&csB);
+    }
+
+    prollyCacheFree(&cache);
+    check("leaf_steal: zero memory leaks", sqlite3_memory_used()==nBefore);
+
+    /* 4. OOM during sqlite3_realloc64 inside prollyMutateSpliceLeafInPlace:
+    ** returns SQLITE_NOMEM, release auto-frees transient entry with 0 leaks. */
+    {
+      sqlite3_mem_methods methods;
+      ProllyCache oomCache;
+      u8 kBig[8], vBig[512];
+      sqlite3_int64 nOomBefore;
+      check("leaf_steal oom: shutdown", sqlite3_shutdown()==SQLITE_OK);
+      check("leaf_steal oom: getmalloc", sqlite3_config(SQLITE_CONFIG_GETMALLOC, &payloadAllocator)==SQLITE_OK);
+      methods = payloadAllocator;
+      methods.xMalloc = payloadMalloc;
+      methods.xRealloc = payloadRealloc;
+      check("leaf_steal oom: setmalloc", sqlite3_config(SQLITE_CONFIG_MALLOC, &methods)==SQLITE_OK);
+      check("leaf_steal oom: init", sqlite3_initialize()==SQLITE_OK);
+      nOomBefore = sqlite3_memory_used();
+      check("leaf_steal oom: init cache", prollyCacheInit(&oomCache, 64*1024)==SQLITE_OK);
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+      for(i=0; i<4; i++){
+        u8 k[8], v[32];
+        prollyEncodeIntKey(i + 1, k);
+        memset(v, (u8)(0x10 + i), sizeof(v));
+        check("leaf_steal oom: add", prollyNodeBuilderAdd(&b, k, 8, v, sizeof(v))==SQLITE_OK);
+      }
+      check("leaf_steal oom: fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      prollyHashCompute(pData, nData, &hCur);
+      e1 = prollyCachePutOwned(&oomCache, &hCur, pData, nData, &rc);
+      check("leaf_steal oom: put", e1!=0 && rc==SQLITE_OK);
+      prollyEncodeIntKey(99, kBig);
+      memset(vBig, 0xee, sizeof(vBig));
+      failPayloadAlloc = 1;
+      rc = prollyMutateSpliceLeafInPlace(&oomCache, e1, PROLLY_NODE_INTKEY, 2, 1,
+                                         kBig, 8, vBig, sizeof(vBig),
+                                         &pSpliced, &nSpliced, &bStolen);
+      failPayloadAlloc = 0;
+      check("leaf_steal oom: returns SQLITE_NOMEM & transient",
+            rc==SQLITE_NOMEM && e1->bTransient==1);
+      prollyCacheRelease(&oomCache, e1);
+      check("leaf_steal oom: cache accounting clean", oomCache.nByte==cacheBytes(&oomCache));
+      prollyCacheFree(&oomCache);
+      check("leaf_steal oom: zero leaks", sqlite3_memory_used()==nOomBefore);
+      check("leaf_steal oom: shutdown2", sqlite3_shutdown()==SQLITE_OK);
+      check("leaf_steal oom: restore", sqlite3_config(SQLITE_CONFIG_MALLOC, &payloadAllocator)==SQLITE_OK);
+      check("leaf_steal oom: reinit", sqlite3_initialize()==SQLITE_OK);
+    }
+
+    /* 5. File-backed SQL autocommit workload with secondary index exercising
+    ** in-place leaf steal + fused prollyMutateFlushMany + exact cache accounting. */
+    {
+      sqlite3 *fDb = 0;
+      ProllyCache *pFC;
+      const char *zFPath = DOLTLITE_TEST_TMPDIR "/test_leaf_steal_sql.db";
+      int j;
+      dlTestRemoveDb(zFPath);
+      check("leaf_steal sql: open", sqlite3_open(zFPath, &fDb)==SQLITE_OK);
+      execSql(fDb, "PRAGMA synchronous=OFF");
+      execSql(fDb, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, c TEXT)");
+      execSql(fDb, "CREATE INDEX k_idx ON t(k)");
+      execSql(fDb, "BEGIN");
+      for(j=1; j<=1200; j++){
+        char zSql[256];
+        snprintf(zSql, sizeof(zSql),
+                 "INSERT INTO t VALUES(%d, %d, printf('%%0100d', %d))",
+                 j, (j * 73) % 1000, j);
+        execSql(fDb, zSql);
+      }
+      execSql(fDb, "COMMIT");
+      for(j=1; j<=200; j++){
+        char zSql[256];
+        snprintf(zSql, sizeof(zSql),
+                 "UPDATE t SET k = k + 1 WHERE id = %d", ((j * 37) % 1200) + 1);
+        execSql(fDb, zSql);
+      }
+      for(j=1201; j<=1240; j++){
+        char zSql[256];
+        snprintf(zSql, sizeof(zSql),
+                 "INSERT INTO t VALUES(%d, %d, printf('%%0100d', %d))",
+                 j, (j * 53) % 1000, j);
+        execSql(fDb, zSql);
+      }
+      pFC = doltliteGetCache(fDb);
+      check("leaf_steal sql: cache accounting exact",
+            pFC && pFC->nByte==cacheBytes(pFC) && pFC->nByte<=pFC->nMaxByte);
+      check("leaf_steal sql: integrity_check",
+            strcmp(dlQueryScalarText(fDb, "PRAGMA integrity_check"), "ok")==0);
+      check("leaf_steal sql: count",
+            strcmp(dlQueryScalarText(fDb, "SELECT count(*) FROM t"), "1240")==0);
+      check("leaf_steal sql: close", sqlite3_close(fDb)==SQLITE_OK);
+      dlTestRemoveDb(zFPath);
+    }
+  }
   return dlTestSummary();
 }

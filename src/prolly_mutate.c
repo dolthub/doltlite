@@ -628,7 +628,7 @@ static int applyPairLocalRechunk(
   ProllyLocalLeafEdit ed;
   ProllyLocalRechunk plan;
   ProllyHash goodHash, badL1Hash, goodL1Hash;
-  u8 *pGoodData = 0, *pKeyCopy = 0;
+  u8 *pGoodData = 0, *pKeyCopy = 0, bGoodStolen = 0;
   ProllyNode goodParsedNode;
   const ProllyNode *pGoodParsed = 0;
   u64 goodDirty = 0;
@@ -657,10 +657,19 @@ static int applyPairLocalRechunk(
            bBadIsDel ? pInsCur->aLevel[leafDepth].idx : -1,
            bBadIsDel ? insRes : 0, bBadIsDel ? pIns : 0,
            &pGoodData, &nGoodData, &goodDirty, &goodParsedNode, &pGoodParsed,
-           0, 0, 0, 0);
+           0, 0, &bGoodStolen, 0);
   if( rc==SQLITE_OK ){
-    rc = writeOwnedNodeEx(pMut->pStore, pMut->pCache, pGoodEntry, goodDirty,
-                          pGoodParsed, pGoodData, nGoodData, &goodHash);
+    if( bGoodStolen ){
+      ProllyWriteNodeItem item;
+      memset(&item, 0, sizeof(item));
+      item.pOld = pGoodEntry; item.dirtyMask = goodDirty; item.pParsed = pGoodParsed;
+      item.pData = pGoodData; item.nData = nGoodData; item.pOutHash = &goodHash;
+      item.bStolen = bGoodStolen;
+      rc = prollyChunkerWriteNodeBatchDirect(pMut->pStore, pMut->pCache, 0, &item, 1);
+    }else{
+      rc = writeOwnedNodeEx(pMut->pStore, pMut->pCache, pGoodEntry, goodDirty,
+                            pGoodParsed, pGoodData, nGoodData, &goodHash);
+    }
   }
   if( rc!=SQLITE_OK ){ prollyLocalRechunkFree(&plan); sqlite3_free(pKeyCopy); return rc; }
   if( lca == leafDepth - 1 ){
@@ -695,7 +704,10 @@ struct SyncMutState {
   u8 bCurOpen[2];
   u8 bLeafStolen[2];
   u8 bLeafDirect[2];
+  u8 rechunkKind;
   int iOrig, nLeaf, lca, delta[2], nRepKey, nLeafData[2];
+  int rDelIdx, rInsIdx, rInsRes;
+  const ProllyMutMapEntry *pRIns;
   const u8 *pRepKey;
   ProllyHash h[2];
   u8 *pLeafData[2];
@@ -715,11 +727,48 @@ static void freeSyncState(SyncMutState *pS){
   if( pS->bCurOpen[0] ){ prollyCursorClose(&pS->cur[0]); pS->bCurOpen[0] = 0; }
 }
 
+static void clearVerifiedDelete(ProllyMutator *pMut, ProllyMutMapEntry *pDel){
+  if( pDel->bNeedVerify ){
+    pDel->bNeedVerify = 0;
+    pMut->pEdits->nNeedVerify--;
+    prollyMutMapNoteInTree(pMut->pEdits, pDel, &pMut->oldRoot);
+  }
+}
+
+static int setDeferredRechunk(
+  SyncMutState *pS, u8 kind, int delIdx, int insIdx, int insRes,
+  const ProllyMutMapEntry *pIns, int delta, int lca
+){
+  pS->rechunkKind = kind;
+  pS->rDelIdx = delIdx; pS->rInsIdx = insIdx; pS->rInsRes = insRes;
+  pS->pRIns = pIns; pS->delta[0] = delta; pS->lca = lca;
+  return SQLITE_ROW;
+}
+
+static int runDeferredRechunk(SyncMutState *pS){
+  int rc = SQLITE_NOTFOUND;
+  if( pS->rechunkKind==1 ){
+    rc = applyLocalWindowSingle(pS->pMut, &pS->cur[0], pS->rDelIdx,
+             pS->rInsIdx, pS->rInsRes, pS->pRIns, pS->delta[0]);
+  }else if( pS->rechunkKind==2 ){
+    rc = applyAppendSingleNoSplit(pS->pMut, &pS->cur[0], pS->pRIns);
+    if( rc==SQLITE_NOTFOUND ){
+      rc = applyLocalWindowSingle(pS->pMut, &pS->cur[0], -1,
+               pS->rInsIdx, -1, pS->pRIns, 1);
+    }
+  }else if( pS->rechunkKind==3 ){
+    rc = applyPairLocalRechunk(pS->pMut, &pS->cur[0], &pS->cur[1],
+             pS->pRIns, pS->rInsRes, pS->lca, pS->rDelIdx);
+  }
+  freeSyncState(pS);
+  return rc;
+}
+
 static int prepareSyncSingleOrPair(
-  ProllyMutator *pMut, SyncMutState *pS, int bFb, ChunkWriteBatch *pWBatch
+  ProllyMutator *pMut, SyncMutState *pS, ChunkWriteBatch *pWBatch
 ){
   int nEd = prollyMutMapCount(pMut->pEdits), rc = SQLITE_NOTFOUND;
-  pS->pMut = pMut; pS->nLeaf = 0; pS->lca = -1;
+  pS->pMut = pMut; pS->nLeaf = 0; pS->lca = -1; pS->rechunkKind = 0;
   pS->bCurOpen[0] = pS->bCurOpen[1] = 0;
   pS->bLeafStolen[0] = pS->bLeafStolen[1] = 0;
   pS->bLeafDirect[0] = pS->bLeafDirect[1] = 0;
@@ -747,11 +796,13 @@ static int prepareSyncSingleOrPair(
     bRight = cursorLeafIsRightmost(&pS->cur[0]);
     if( pEd->op==PROLLY_EDIT_DELETE ){
       if( res!=0 ){ rc = SQLITE_NOTFOUND; goto prep_fail; }
+      clearVerifiedDelete(pMut, pEd);
       if( pLeaf->nItems<=1 || idx>=(int)pLeaf->nItems - 1
        || !prollyLeafEditKeepsChunkShape(pLeaf, idx, -1, 0, 0, 0, 0, !bRight) ){
-        rc = bFb ? applyLocalWindowSingle(pMut, &pS->cur[0], idx, -1, 0, 0, -1) : SQLITE_NOTFOUND;
-        if( rc==SQLITE_OK ) rc = SQLITE_DONE;
-        goto prep_fail;
+        if( pS->cur[0].iLevel>=1 ){
+          return setDeferredRechunk(pS, 1, idx, -1, 0, 0, -1, -1);
+        }
+        rc = SQLITE_NOTFOUND; goto prep_fail;
       }
       delIdx = idx; delta = -1;
     }else if( res==0 ){
@@ -759,9 +810,10 @@ static int prepareSyncSingleOrPair(
       prollyNodeValue(pLeaf, idx, &pOldV, &nOldV); (void)pOldV;
       if( nOldV!=pEd->nVal && !prollyLeafEditKeepsChunkShape(
             pLeaf, -1, idx, 0, pEd->pKey, pEd->nKey, pEd->nVal, !bRight) ){
-        rc = bFb ? applyLocalWindowSingle(pMut, &pS->cur[0], -1, idx, 0, pEd, 0) : SQLITE_NOTFOUND;
-        if( rc==SQLITE_OK ) rc = SQLITE_DONE;
-        goto prep_fail;
+        if( pS->cur[0].iLevel>=1 ){
+          return setDeferredRechunk(pS, 1, -1, idx, 0, pEd, 0, -1);
+        }
+        rc = SQLITE_NOTFOUND; goto prep_fail;
       }
       insIdx = idx;
     }else{
@@ -771,46 +823,23 @@ static int prepareSyncSingleOrPair(
          && pLeaf->nValuePrefix==0 && pLeaf->pKeyOff==pLeaf->pData + 8
          && !prollyNodeEndsAtBoundary(pLeaf)
          && !prollyNodeAppendWouldSplit(pLeaf, pEd->pKey, pEd->nKey, pEd->nVal) ){
-          if( pWBatch ){
-            ChunkWriteSlot slot;
-            rc = prollyMutateSpliceLeafDirect(pWBatch, pLeaf, pMut->flags,
-                     (int)pLeaf->nItems, 1, pEd->pKey, pEd->nKey,
-                     pEd->pVal, pEd->nVal, &slot);
-            if( rc==SQLITE_OK ){
-              pS->pLeafData[0] = slot.pPayload; pS->nLeafData[0] = slot.nData;
-              pS->iLeafSlotOff[0] = slot.iSlotOff; pS->bLeafDirect[0] = 1;
-            }else if( rc!=SQLITE_FULL ){
-              goto prep_fail;
-            }
-          }
-          if( !pS->pLeafData[0] ){
-            rc = prollyNodeSpliceLeaf(pLeaf, pMut->flags, (int)pLeaf->nItems, 1,
-                     pEd->pKey, pEd->nKey, pEd->pVal, pEd->nVal,
-                     &pS->pLeafData[0], &pS->nLeafData[0]);
-            if( rc!=SQLITE_OK ) goto prep_fail;
-          }
-          if( prollyCacheInitSplicedLeafNode(&pS->leafParsed[0], pLeaf, pMut->flags,
-                pS->pLeafData[0], pS->nLeafData[0], (int)pLeaf->nItems, 1, pEd->nKey) ){
-            pS->pLeafParsed[0] = &pS->leafParsed[0];
-          }
+          rc = buildEditedLeaf(pMut->pCache, pLeafEntry, pMut->flags, -1,
+                   (int)pLeaf->nItems, -1, pEd, &pS->pLeafData[0], &pS->nLeafData[0],
+                   &pS->leafDirty[0], &pS->leafParsed[0], &pS->pLeafParsed[0],
+                   pWBatch, &pS->iLeafSlotOff[0], &pS->bLeafStolen[0], &pS->bLeafDirect[0]);
+          if( rc!=SQLITE_OK ) goto prep_fail;
           pS->nLeaf = 1; pS->delta[0] = 1; pS->pRepKey = pEd->pKey; pS->nRepKey = pEd->nKey;
           return SQLITE_OK;
         }
-        if( bFb ){
-          rc = applyAppendSingleNoSplit(pMut, &pS->cur[0], pEd);
-          if( rc==SQLITE_NOTFOUND ){
-            rc = applyLocalWindowSingle(pMut, &pS->cur[0], -1, (int)pLeaf->nItems, -1, pEd, 1);
-          }
-          if( rc==SQLITE_OK ) rc = SQLITE_DONE;
-        }else rc = SQLITE_NOTFOUND;
-        goto prep_fail;
+        return setDeferredRechunk(pS, 2, -1, (int)pLeaf->nItems, -1, pEd, 1, -1);
       }
       if( cmp>=0 || idx<0 || idx>=(int)pLeaf->nItems ){ rc = SQLITE_NOTFOUND; goto prep_fail; }
       if( !prollyLeafEditKeepsChunkShape(pLeaf, -1, idx, res,
             pEd->pKey, pEd->nKey, pEd->nVal, !bRight) ){
-        rc = bFb ? applyLocalWindowSingle(pMut, &pS->cur[0], -1, idx, res, pEd, 1) : SQLITE_NOTFOUND;
-        if( rc==SQLITE_OK ) rc = SQLITE_DONE;
-        goto prep_fail;
+        if( pS->cur[0].iLevel>=1 ){
+          return setDeferredRechunk(pS, 1, -1, idx, res, pEd, 1, -1);
+        }
+        rc = SQLITE_NOTFOUND; goto prep_fail;
       }
       insIdx = idx; insRes = res; delta = 1;
     }
@@ -842,6 +871,7 @@ static int prepareSyncSingleOrPair(
     rc = seekEditCursor(pMut, pDel, &pS->cur[0], &delRes);
     if( rc!=SQLITE_OK ) goto prep_fail;
     if( delRes!=0 ){ rc = SQLITE_NOTFOUND; goto prep_fail; }
+    clearVerifiedDelete(pMut, pDel);
     pS->bCurOpen[1] = 1;
     rc = seekEditCursor(pMut, pIns, &pS->cur[1], &insRes);
     if( rc!=SQLITE_OK ) goto prep_fail;
@@ -863,9 +893,11 @@ static int prepareSyncSingleOrPair(
       if( pDelLeaf->nItems<=1 || delIdx>=(int)pDelLeaf->nItems - 1
        || !prollyLeafEditKeepsChunkShape(pDelLeaf, delIdx, insIdx, insRes,
             pIns->pKey, pIns->nKey, pIns->nVal, !cursorLeafIsRightmost(&pS->cur[0])) ){
-        rc = bFb ? applyLocalWindowSingle(pMut, &pS->cur[0], delIdx, insIdx, insRes, pIns, delta) : SQLITE_NOTFOUND;
-        if( rc==SQLITE_OK ) rc = SQLITE_DONE;
-        goto prep_fail;
+        if( leafDepth>=1 ){
+          prollyCursorClose(&pS->cur[1]); pS->bCurOpen[1] = 0;
+          return setDeferredRechunk(pS, 1, delIdx, insIdx, insRes, pIns, delta, -1);
+        }
+        rc = SQLITE_NOTFOUND; goto prep_fail;
       }
       prollyCursorClose(&pS->cur[1]); pS->bCurOpen[1] = 0;
       rc = buildEditedLeaf(pMut->pCache, pDelEntry, pMut->flags, delIdx, insIdx, insRes, pIns,
@@ -889,11 +921,10 @@ static int prepareSyncSingleOrPair(
       bInsKeep = (bInsSame || prollyLeafEditKeepsChunkShape(pInsLeaf, -1, insIdx, insRes,
                     pIns->pKey, pIns->nKey, pIns->nVal, !cursorLeafIsRightmost(&pS->cur[1])));
       if( !bDelKeep || !bInsKeep ){
-        if( bFb && bDelKeep!=bInsKeep && leafDepth>=1 ){
-          rc = applyPairLocalRechunk(pMut, &pS->cur[0], &pS->cur[1], pIns, insRes, lca, !bDelKeep);
-          if( rc==SQLITE_OK ) rc = SQLITE_DONE;
-        }else rc = SQLITE_NOTFOUND;
-        goto prep_fail;
+        if( bDelKeep!=bInsKeep && leafDepth>=1 ){
+          return setDeferredRechunk(pS, 3, !bDelKeep, -1, insRes, pIns, 0, lca);
+        }
+        rc = SQLITE_NOTFOUND; goto prep_fail;
       }
       rc = buildEditedLeaf(pMut->pCache, pDelEntry, pMut->flags, delIdx, -1, 0, 0,
                &pS->pLeafData[0], &pS->nLeafData[0], &pS->leafDirty[0],
@@ -1025,6 +1056,16 @@ static SQLITE_NOINLINE int runSyncWaves(
   return rc;
 }
 
+#ifdef DOLTLITE_PROLLY_CHECK
+static int checkMutatedRoot(const ProllyMutator *pMut){
+  char *zErr = 0;
+  int crc = prollyCheckTree(pMut->pStore, &pMut->newRoot, pMut->flags, &zErr);
+  if( crc==SQLITE_CORRUPT ){ sqlite3_free(zErr); abort(); }
+  sqlite3_free(zErr);
+  return crc;
+}
+#endif
+
 static SQLITE_NOINLINE int trySingleOrPairNoRechunk(ProllyMutator *pMut){
   SyncMutState s;
   ChunkWriteBatch wBatch;
@@ -1034,10 +1075,14 @@ static SQLITE_NOINLINE int trySingleOrPairNoRechunk(ProllyMutator *pMut){
     chunkStoreWriteBatchInit(pMut->pStore, &wBatch);
     pWB = &wBatch;
   }
-  rc = prepareSyncSingleOrPair(pMut, &s, 1, pWB);
+  rc = prepareSyncSingleOrPair(pMut, &s, pWB);
+  if( rc==SQLITE_ROW ){
+    chunkStoreAbortReservedBatch(pWB);
+    return runDeferredRechunk(&s);
+  }
   if( rc!=SQLITE_OK ){
     chunkStoreAbortReservedBatch(pWB);
-    return rc==SQLITE_DONE ? SQLITE_OK : rc;
+    return rc;
   }
   return runSyncWaves(&s, 1, pWB);
 }
@@ -1046,7 +1091,7 @@ int prollyMutateFlushMany(ProllyMutator *aMut, int nMut, u8 *aDone){
   SyncMutState aS[SYNC_MAX_MUT];
   ChunkWriteBatch wBatch;
   ChunkWriteBatch *pWB = 0;
-  int nReady = 0, i, rc = SQLITE_OK;
+  int nReady = 0, nRechunk = 0, i, rc = SQLITE_OK;
   if( nMut>SYNC_MAX_MUT ) nMut = SYNC_MAX_MUT;
   for(i=0; i<nMut; i++) aDone[i] = 0;
   if( nMut>0 && aMut[0].pStore->isMemory ){
@@ -1055,32 +1100,45 @@ int prollyMutateFlushMany(ProllyMutator *aMut, int nMut, u8 *aDone){
   }
   for(i=0; i<nMut; i++){
     ChunkWriteBatch *pUseWB = (pWB && aMut[i].pStore==aMut[0].pStore) ? pWB : 0;
-    rc = prepareSyncSingleOrPair(&aMut[i], &aS[nReady], 0, pUseWB);
+    rc = prepareSyncSingleOrPair(&aMut[i], &aS[nReady], pUseWB);
     if( rc==SQLITE_OK ){
       aS[nReady++].iOrig = i;
+    }else if( rc==SQLITE_ROW ){
+      int rSlot = SYNC_MAX_MUT - 1 - nRechunk++;
+      aS[nReady].iOrig = i;
+      if( rSlot!=nReady ) aS[rSlot] = aS[nReady];
     }else if( rc!=SQLITE_NOTFOUND ){
       int t;
       chunkStoreAbortReservedBatch(pWB);
       for(t=0; t<nReady; t++) freeSyncState(&aS[t]);
+      for(t=0; t<nRechunk; t++) freeSyncState(&aS[SYNC_MAX_MUT - 1 - t]);
       return rc;
     }
   }
-  if( nReady==0 ){ chunkStoreAbortReservedBatch(pWB); return SQLITE_OK; }
-  rc = runSyncWaves(aS, nReady, pWB);
-  if( rc==SQLITE_OK ){
-    for(i=0; i<nReady; i++){
-      int idx = aS[i].iOrig;
+  if( nReady>0 ) rc = runSyncWaves(aS, nReady, pWB);
+  else{ chunkStoreAbortReservedBatch(pWB); rc = SQLITE_OK; }
+  for(i=0; i<nReady && rc==SQLITE_OK; i++){
+    int idx = aS[i].iOrig;
+    aDone[idx] = 1;
+#ifdef DOLTLITE_PROLLY_CHECK
+    rc = checkMutatedRoot(&aMut[idx]);
+#endif
+  }
+  for(i=0; i<nRechunk; i++){
+    SyncMutState *pR = &aS[SYNC_MAX_MUT - 1 - i];
+    if( rc!=SQLITE_OK ){
+      freeSyncState(pR);
+      continue;
+    }
+    rc = runDeferredRechunk(pR);
+    if( rc==SQLITE_OK ){
+      int idx = pR->iOrig;
       aDone[idx] = 1;
 #ifdef DOLTLITE_PROLLY_CHECK
-      {
-        char *zErr = 0;
-        int crc = prollyCheckTree(aMut[idx].pStore, &aMut[idx].newRoot,
-                                  aMut[idx].flags, &zErr);
-        if( crc==SQLITE_CORRUPT ){ sqlite3_free(zErr); abort(); }
-        sqlite3_free(zErr);
-        if( crc!=SQLITE_OK ) return crc;
-      }
+      rc = checkMutatedRoot(&aMut[idx]);
 #endif
+    }else if( rc==SQLITE_NOTFOUND ){
+      rc = SQLITE_OK;
     }
   }
   return rc;
