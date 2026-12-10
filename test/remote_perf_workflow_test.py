@@ -198,11 +198,20 @@ raise SystemExit(0 if result["status"] == "passed" else 1)
     def test_nightly_enforces_remote_and_vc_failures(self):
         code = step(jobs("nightly-performance.yml")["version-control"],
                     "Enforce version-control results")
-        for vc, remote in (("0", "0"), ("1", "0"), ("0", "2"), ("", "0"), ("0", "")):
+        for vc, remote, speedtest1 in (
+            ("0", "0", "0"),
+            ("1", "0", "0"),
+            ("0", "2", "0"),
+            ("0", "0", "1"),
+            ("", "0", "0"),
+            ("0", "", "0"),
+            ("0", "0", ""),
+        ):
             script = code.replace("${{ steps.benchmark.outputs.bench_rc }}", vc)
             script = script.replace("${{ steps.remote.outputs.bench_rc }}", remote)
+            script = script.replace("${{ steps.speedtest1.outputs.bench_rc }}", speedtest1)
             result = subprocess.run(["bash", "-e", "-c", script], capture_output=True)
-            self.assertEqual(result.returncode == 0, vc == remote == "0")
+            self.assertEqual(result.returncode == 0, vc == remote == speedtest1 == "0")
         code = step(jobs("nightly-performance.yml")["remote-scale"], "Enforce 1 GB results")
         for scale in ("0", "1", "42", ""):
             script = code.replace("${{ steps.remote-scale.outputs.bench_rc }}", scale)
@@ -274,7 +283,7 @@ raise SystemExit(0 if result["status"] == "passed" else 1)
                 (root / "test").symlink_to(ROOT / "test", target_is_directory=True)
                 directory = root / "benchmark-results/remote"
                 directory.mkdir(parents=True)
-                for suite in ("int", "textpk", "blobpk", "compositepk", "vc"):
+                for suite in ("int", "textpk", "blobpk", "compositepk", "vc", "speedtest1"):
                     (directory.parent / f"{suite}.tsv").write_text(
                         f"# suite\t{suite}\n# producer_id\tworkflow\nreads\tpoint\t1000\t1000\n")
                     status = "command_error" if mode == "job_failure" and suite == "vc" else "pass"
