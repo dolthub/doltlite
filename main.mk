@@ -2005,7 +2005,7 @@ doltlite_engine.c:	sqlite3.c
 		--doltlite-external-remotes $(EXTRA_SRC)
 
 libdoltlite.single.o:	sqlite3.h doltlite_engine.c
-	$(T.cc.sqlite) -DDOLTLITE_BLAKE3_SIMD_OBJECTS -c doltlite_engine.c -o $@
+	$(T.cc.sqlite) $(DOLTLITE_ALIGN_FLAGS) -DDOLTLITE_BLAKE3_SIMD_OBJECTS -c doltlite_engine.c -o $@
 
 table.o:	$(TOP)/src/table.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/table.c
@@ -2038,7 +2038,7 @@ vacuum.o:	$(TOP)/src/vacuum.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/vacuum.c
 
 vdbe.o:	$(TOP)/src/vdbe.c $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/vdbe.c
+	$(T.cc.sqlite) $(DOLTLITE_ALIGN_FLAGS) -c $(TOP)/src/vdbe.c
 
 vdbeapi.o:	$(TOP)/src/vdbeapi.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/vdbeapi.c
