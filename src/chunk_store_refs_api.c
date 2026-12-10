@@ -332,9 +332,10 @@ static const char *csWsBranch(const CsWsBranch *p){
 }
 
 static int csSetWsBranch(CsWsBranch *p, const char *zBranch){
-  size_t n = strlen(zBranch);
+  size_t n;
   char *zLong = 0;
   if( !p->bOom && strcmp(csWsBranch(p), zBranch)==0 ) return 1;
+  n = strlen(zBranch);
   if( n>=sizeof(p->a) ){
     zLong = sqlite3_mprintf("%s", zBranch);
   }
@@ -420,6 +421,22 @@ void chunkStoreClearWorkingSetReplacing(ChunkStore *cs){
 
 void chunkStoreNoteSelfPublishedWorkingSet(ChunkStore *cs){
   CsWsSession *w;
+  if( !cs->wsMain.pNext && cs->refs.nBranches==1 ){
+    const char *zSelf;
+    w = &cs->wsMain;
+    if( !w->bWsSelfWritten ) return;
+    zSelf = csWsBranch(&w->wsSelfBranch);
+    if( prollyHashCompare(&cs->refs.aBranches[0].workingSetHash,
+                          &w->wsSelfWritten)==0
+     && strcmp(cs->refs.aBranches[0].zName, zSelf)==0 ){
+      if( !w->bWsSelfPublished || w->wsSelfPublishedBranch.bOom
+       || strcmp(csWsBranch(&w->wsSelfPublishedBranch), zSelf)!=0 ){
+        w->bWsSelfPublished = csSetWsBranch(&w->wsSelfPublishedBranch, zSelf);
+      }
+      memcpy(&w->wsSelfPublished, &w->wsSelfWritten, sizeof(ProllyHash));
+    }
+    return;
+  }
   for(w=&cs->wsMain; w; w=w->pNext){
     int i;
     if( !w->bWsSelfWritten ) continue;
@@ -573,10 +590,38 @@ void chunkStoreSetWorkingSetBasis(
 }
 
 int chunkStoreSetBranchWorkingSet(ChunkStore *cs, const char *zBranch, const ProllyHash *pHash){
-  CsWsSession *pActive = csWsFor(cs, zBranch);
+  CsWsSession *pActive;
   CsWsSession *w;
-  int i = findBranchIdx(cs, zBranch);
+  int i;
   int bChanged;
+  if( !cs->wsMain.pNext && (!cs->pWs || cs->pWs==&cs->wsMain)
+   && cs->refs.nBranches==1 ){
+    BranchRef *pBr = &cs->refs.aBranches[0];
+    w = &cs->wsMain;
+    if( !zBranch || strcmp(pBr->zName, zBranch)!=0 ) return SQLITE_NOTFOUND;
+    bChanged = prollyHashCompare(&pBr->workingSetHash, pHash)!=0;
+    if( w->bWsBasis && strcmp(csWsBranch(&w->wsBasisBranch), zBranch)==0 ){
+      if( bChanged && !w->bWsReplacing ){
+        w->bWsReplacing = 1;
+        w->wsReplaced = pBr->workingSetHash;
+        w->wsReplacedBasis = w->wsBasis;
+      }
+      memcpy(&pBr->workingSetHash, pHash, sizeof(ProllyHash));
+      memcpy(&w->wsBasis, pHash, sizeof(ProllyHash));
+    }else{
+      memcpy(&pBr->workingSetHash, pHash, sizeof(ProllyHash));
+      if( !w->bWsBasis ) csSetWsBasis(w, zBranch, pHash);
+    }
+    if( !bChanged ) return SQLITE_OK;
+    if( !w->bWsSelfWritten || w->wsSelfBranch.bOom
+     || strcmp(csWsBranch(&w->wsSelfBranch), zBranch)!=0 ){
+      w->bWsSelfWritten = csSetWsBranch(&w->wsSelfBranch, zBranch);
+    }
+    memcpy(&w->wsSelfWritten, pHash, sizeof(ProllyHash));
+    return SQLITE_OK;
+  }
+  pActive = csWsFor(cs, zBranch);
+  i = findBranchIdx(cs, zBranch);
   if( i<0 ) return SQLITE_NOTFOUND;
   bChanged = prollyHashCompare(&cs->refs.aBranches[i].workingSetHash, pHash)!=0;
   for(w=&cs->wsMain; bChanged && w; w=w->pNext){
@@ -927,30 +972,55 @@ int chunkStoreSerializeRefs(ChunkStore *cs){
    && cs->refs.nTags==0
    && cs->refs.nRemotes==0
    && cs->refs.nTracking==0
-   && cs->refs.nSequences==0
+   && cs->refs.nSequences>=0 && cs->refs.nSequences<=4
    && !cs->refs.bDefaultExplicit
    && (!cs->refs.zDefaultBranch || strcmp(cs->refs.zDefaultBranch, "main")==0)
    && strcmp(cs->refs.aBranches[0].zName, "main")==0 ){
-    u8 aBuf[77];
-    u8 *p = aBuf;
-    *p++ = 7;
-    CS_WRITE_U32(p,4); p+=4;
-    memcpy(p, "main", 4); p+=4;
-    CS_WRITE_U32(p,1); p+=4;
-    CS_WRITE_U32(p,4); p+=4;
-    memcpy(p, "main", 4); p+=4;
-    memcpy(p, cs->refs.aBranches[0].commitHash.data, PROLLY_HASH_SIZE);
-    p += PROLLY_HASH_SIZE;
-    memcpy(p, cs->refs.aBranches[0].workingSetHash.data, PROLLY_HASH_SIZE);
-    p += PROLLY_HASH_SIZE;
-    CS_WRITE_U32(p,0); p+=4;
-    CS_WRITE_U32(p,0); p+=4;
-    CS_WRITE_U32(p,0); p+=4;
-    CS_WRITE_U32(p,0); p+=4;
-    assert( p==aBuf+sizeof(aBuf) );
-    rc = chunkStorePut(cs, aBuf, (int)sizeof(aBuf), &refsHash);
-    if( rc==SQLITE_OK ) memcpy(&cs->refs.refsHash, &refsHash, sizeof(ProllyHash));
-    return rc;
+    u8 aBuf[256];
+    int aNameLen[4];
+    int nSeq = cs->refs.nSequences;
+    int nTotal = 77;
+    int i;
+    for(i=0; i<nSeq; i++){
+      const char *zTbl = cs->refs.aSequences[i].zTableName;
+      size_t nLen = zTbl ? strlen(zTbl) : 0;
+      if( nLen>sizeof(aBuf) || nTotal + 12 + (int)nLen>(int)sizeof(aBuf) ){
+        nTotal = (int)sizeof(aBuf) + 1;
+        break;
+      }
+      aNameLen[i] = (int)nLen;
+      nTotal += 12 + (int)nLen;
+    }
+    if( nTotal<=(int)sizeof(aBuf) ){
+      u8 *p = aBuf;
+      *p++ = 7;
+      CS_WRITE_U32(p,4); p+=4;
+      memcpy(p, "main", 4); p+=4;
+      CS_WRITE_U32(p,1); p+=4;
+      CS_WRITE_U32(p,4); p+=4;
+      memcpy(p, "main", 4); p+=4;
+      memcpy(p, cs->refs.aBranches[0].commitHash.data, PROLLY_HASH_SIZE);
+      p += PROLLY_HASH_SIZE;
+      memcpy(p, cs->refs.aBranches[0].workingSetHash.data, PROLLY_HASH_SIZE);
+      p += PROLLY_HASH_SIZE;
+      CS_WRITE_U32(p,0); p+=4;
+      CS_WRITE_U32(p,0); p+=4;
+      CS_WRITE_U32(p,0); p+=4;
+      CS_WRITE_U32(p,(u32)nSeq); p+=4;
+      for(i=0; i<nSeq; i++){
+        int nLen = aNameLen[i];
+        CS_WRITE_U32(p,(u32)nLen); p+=4;
+        if( nLen ){
+          memcpy(p, cs->refs.aSequences[i].zTableName, (size_t)nLen);
+          p += nLen;
+        }
+        CS_WRITE_I64(p, cs->refs.aSequences[i].iSeq); p+=8;
+      }
+      assert( p==aBuf+nTotal );
+      rc = chunkStorePut(cs, aBuf, nTotal, &refsHash);
+      if( rc==SQLITE_OK ) memcpy(&cs->refs.refsHash, &refsHash, sizeof(ProllyHash));
+      return rc;
+    }
   }
 
   rc = csSerializeRefsBlob(cs, &buf, &sz);
