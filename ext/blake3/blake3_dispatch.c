@@ -503,7 +503,14 @@ void blake3_hash_full_chunks_simd(const uint8_t *const *inputs,
   MAYBE_UNUSED(features);
 #if !defined(BLAKE3_NO_AVX512)
   if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
-    blake3_hash_full_chunks_avx512(inputs, counters, n, outs);
+    while (n > 0) {
+      size_t batch = (n < 16) ? n : 16;
+      blake3_hash_full_chunks_avx512(inputs, counters, batch, outs);
+      inputs += batch;
+      counters += batch;
+      outs += batch;
+      n -= batch;
+    }
     return;
   }
 #endif
