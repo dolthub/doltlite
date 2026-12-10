@@ -27408,6 +27408,309 @@ static void run_fts5_nested_read_keeps_snapshot(void){
   removeDbFiles(zPath);
 }
 
+static void check_vdbesort_for_db(sqlite3 *db, const char *zTag){
+  char zLbl[128];
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+  int nRow;
+  int i;
+  sqlite3_int64 prevI64;
+  const char *zGot;
+
+  check(zTag, execSql(db,
+    "CREATE TABLE s_int(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);"
+    "CREATE TABLE s_txt(id INTEGER PRIMARY KEY, s TEXT, v INTEGER);"
+    "CREATE TABLE s_blob(id INTEGER PRIMARY KEY, b BLOB, v INTEGER);"
+    "CREATE TABLE s_mix(id INTEGER PRIMARY KEY, x BLOB, v INTEGER);"
+    "CREATE TABLE s_big(id INTEGER PRIMARY KEY, k INTEGER, payload TEXT);"
+  )==SQLITE_OK);
+
+  /* Empty and 1-row sorts. */
+  zGot = queryScalarText(db, "SELECT count(*) FROM (SELECT k FROM s_int ORDER BY k)");
+  snprintf(zLbl, sizeof(zLbl), "%s_empty", zTag);
+  check(zLbl, strcmp(zGot, "0")==0);
+
+  check(zTag, execSql(db, "INSERT INTO s_int VALUES(1, 42, 7)")==SQLITE_OK);
+  zGot = queryScalarText(db, "SELECT k FROM s_int ORDER BY k");
+  snprintf(zLbl, sizeof(zLbl), "%s_one_row", zTag);
+  check(zLbl, strcmp(zGot, "42")==0);
+  check(zTag, execSql(db, "DELETE FROM s_int")==SQLITE_OK);
+
+  /* Boundary integers (all serial types 1..6, 8, 9) + NULLs + duplicates. */
+  check(zTag, execSql(db,
+    "INSERT INTO s_int VALUES"
+    " (1, NULL, 30), (2, -9223372036854775808, 1), (3, 9223372036854775807, 2),"
+    " (4, 0, 10), (5, 1, 20), (6, -1, 15), (7, NULL, 10), (8, 0, 5),"
+    " (9, 127, 1), (10, -128, 2), (11, 32767, 3), (12, -32768, 4),"
+    " (13, 8388607, 5), (14, -8388608, 6), (15, 2147483647, 7), (16, -2147483648, 8),"
+    " (17, 140737488355327, 9), (18, -140737488355328, 10), (19, NULL, 20)"
+  )==SQLITE_OK);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(coalesce(k,'N'), ',') FROM ("
+    " SELECT k FROM s_int ORDER BY k ASC, v DESC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_int_asc_nulls_first", zTag);
+  check(zLbl, strcmp(zGot,
+    "N,N,N,-9223372036854775808,-140737488355328,-2147483648,-8388608,-32768,-128,-1,0,0,1,127,32767,8388607,2147483647,140737488355327,9223372036854775807")==0);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(v, ',') FROM (SELECT v FROM s_int WHERE k IS NULL OR k=0 ORDER BY k ASC NULLS LAST, v DESC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_int_asc_nulls_last_tie", zTag);
+  check(zLbl, strcmp(zGot, "10,5,30,20,10")==0);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(v, ',') FROM (SELECT v FROM s_int WHERE k IS NULL OR k=0 ORDER BY k DESC NULLS FIRST, v ASC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_int_desc_nulls_first_tie", zTag);
+  check(zLbl, strcmp(zGot, "10,20,30,5,10")==0);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(coalesce(k,'N'), ',') FROM ("
+    " SELECT k FROM s_int WHERE k IS NULL OR k IN (-9223372036854775808, -1, 0, 1, 9223372036854775807) ORDER BY k DESC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_int_desc_nulls_last", zTag);
+  check(zLbl, strcmp(zGot, "9223372036854775807,1,0,0,-1,-9223372036854775808,N,N,N")==0);
+
+  /* Large integer sort (>128 rows for heap path & multi-slab growth + GROUP BY). */
+  check(zTag, execSql(db, "DELETE FROM s_int; BEGIN;")==SQLITE_OK);
+  rc = sqlite3_prepare_v2(db, "INSERT INTO s_int VALUES(?, ?, ?)", -1, &pStmt, 0);
+  check(zTag, rc==SQLITE_OK);
+  for(i=1; i<=1200; i++){
+    sqlite3_int64 kVal = ((sqlite3_int64)((i * 7919) % 251) - 125);
+    sqlite3_bind_int(pStmt, 1, i);
+    if( i % 100 == 0 ){
+      sqlite3_bind_null(pStmt, 2);
+    }else{
+      sqlite3_bind_int64(pStmt, 2, kVal);
+    }
+    sqlite3_bind_int(pStmt, 3, 2000 - i);
+    check(zTag, sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_reset(pStmt);
+  }
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+  check(zTag, execSql(db, "COMMIT;")==SQLITE_OK);
+
+  rc = sqlite3_prepare_v2(db,
+    "SELECT k, count(*) FROM s_int GROUP BY k ORDER BY k ASC", -1, &pStmt, 0);
+  check(zTag, rc==SQLITE_OK);
+  nRow = 0;
+  prevI64 = -9223372036854775807LL - 1;
+  while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+    if( nRow==0 ){
+      check(zTag, sqlite3_column_type(pStmt, 0)==SQLITE_NULL);
+      check(zTag, sqlite3_column_int(pStmt, 1)==12);
+    }else{
+      sqlite3_int64 cur = sqlite3_column_int64(pStmt, 0);
+      check(zTag, sqlite3_column_type(pStmt, 0)==SQLITE_INTEGER);
+      if( nRow > 1 ) check(zTag, cur > prevI64);
+      prevI64 = cur;
+    }
+    nRow++;
+  }
+  check(zTag, rc==SQLITE_DONE && nRow > 200);
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+
+  /* TEXT: empty, short, embedded NUL, shared 8-byte prefix, >128 rows, DESC, NOCASE, RTRIM. */
+  check(zTag, execSql(db,
+    "INSERT INTO s_txt VALUES"
+    " (1, '', 1), (2, char(0), 2), (3, 'a', 3), (4, 'a'||char(0), 4),"
+    " (5, 'a'||char(0)||'b', 5), (6, 'abcdefgh1', 6), (7, 'abcdefgh0', 7),"
+    " (8, 'abcdefgh', 8), (9, 'Abcdefgh', 9), (10, 'abcdefgh ', 10),"
+    " (11, NULL, 11), (12, 'abcdefgh0', 12), (13, 'abcdefgh  ', 13)"
+  )==SQLITE_OK);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id, ',') FROM (SELECT id FROM s_txt ORDER BY s ASC, id DESC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_txt_binary_asc", zTag);
+  check(zLbl, strcmp(zGot, "11,1,2,9,3,4,5,8,10,13,12,7,6")==0);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id, ',') FROM (SELECT id FROM s_txt ORDER BY s DESC NULLS FIRST, id ASC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_txt_binary_desc_nulls_first", zTag);
+  check(zLbl, strcmp(zGot, "11,6,7,12,13,10,8,5,4,3,9,2,1")==0);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id, ',') FROM (SELECT id FROM s_txt WHERE id IN (8,9) ORDER BY s COLLATE NOCASE ASC, id ASC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_txt_nocase", zTag);
+  check(zLbl, strcmp(zGot, "8,9")==0);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id, ',') FROM (SELECT id FROM s_txt WHERE id IN (8,10,13) ORDER BY s COLLATE RTRIM ASC, id DESC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_txt_rtrim", zTag);
+  check(zLbl, strcmp(zGot, "13,10,8")==0);
+
+  /* Large TEXT sort (350 rows) covering MSD radix + shared prefix ties + DISTINCT. */
+  check(zTag, execSql(db, "BEGIN;")==SQLITE_OK);
+  rc = sqlite3_prepare_v2(db, "INSERT INTO s_txt VALUES(?, ?, ?)", -1, &pStmt, 0);
+  check(zTag, rc==SQLITE_OK);
+  for(i=20; i<370; i++){
+    char zStr[64];
+    int grp = (i * 37) % 19;
+    if( i % 3 == 0 ){
+      snprintf(zStr, sizeof(zStr), "shared8p_%03d_%02d", grp, i % 5);
+    }else{
+      snprintf(zStr, sizeof(zStr), "%c%c_body_%04d",
+               'a' + ((i * 7) % 26), 'a' + ((i * 13) % 26), (i * 97) % 500);
+    }
+    sqlite3_bind_int(pStmt, 1, i);
+    sqlite3_bind_text(pStmt, 2, zStr, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(pStmt, 3, i);
+    check(zTag, sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_reset(pStmt);
+  }
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+  check(zTag, execSql(db, "COMMIT;")==SQLITE_OK);
+
+  {
+    char zPrev[128];
+    int hasPrev = 0;
+    rc = sqlite3_prepare_v2(db,
+      "SELECT DISTINCT s FROM s_txt WHERE s IS NOT NULL ORDER BY s ASC", -1, &pStmt, 0);
+    check(zTag, rc==SQLITE_OK);
+    nRow = 0;
+    while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
+      const unsigned char *zCur = sqlite3_column_text(pStmt, 0);
+      int nCur = sqlite3_column_bytes(pStmt, 0);
+      if( hasPrev ){
+        int nPrev = (int)strlen(zPrev);
+        int nMin = nPrev < nCur ? nPrev : nCur;
+        int cmp = memcmp(zPrev, zCur, (size_t)nMin);
+        if( cmp==0 ) cmp = nPrev - nCur;
+        check(zTag, cmp < 0);
+      }
+      if( nCur < (int)sizeof(zPrev) && memchr(zCur, 0, (size_t)nCur)==0 ){
+        memcpy(zPrev, zCur, (size_t)nCur);
+        zPrev[nCur] = 0;
+        hasPrev = 1;
+      }else{
+        hasPrev = 0;
+      }
+      nRow++;
+    }
+    check(zTag, rc==SQLITE_DONE && nRow > 100);
+    sqlite3_finalize(pStmt);
+    pStmt = 0;
+  }
+
+  /* BLOB sort including empty, NUL bytes, shared 8-byte prefixes, NULLs. */
+  check(zTag, execSql(db,
+    "INSERT INTO s_blob VALUES"
+    " (1, X'', 1), (2, X'00', 2), (3, X'0000', 3), (4, X'0001', 4),"
+    " (5, X'010203040506070809', 5), (6, X'010203040506070800', 6),"
+    " (7, X'0102030405060708', 7), (8, NULL, 8), (9, X'ff', 9)"
+  )==SQLITE_OK);
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id, ',') FROM (SELECT id FROM s_blob ORDER BY b ASC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_blob_asc", zTag);
+  check(zLbl, strcmp(zGot, "8,1,2,3,4,7,6,5,9")==0);
+
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id, ',') FROM (SELECT id FROM s_blob ORDER BY b DESC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_blob_desc", zTag);
+  check(zLbl, strcmp(zGot, "9,5,6,7,4,3,2,1,8")==0);
+
+  /* Mixed types: NULL < INT/REAL (1 == 1.0, -0.0 == 0, INT64_MAX precision) < TEXT < BLOB. */
+  check(zTag, execSql(db,
+    "INSERT INTO s_mix VALUES"
+    " (1, X'', 1), (2, '', 2), (3, 1.0, 3), (4, 1, 4), (5, NULL, 5),"
+    " (6, 9223372036854775807, 6), (7, 9223372036854775806, 7),"
+    " (8, 9.223372036854776e18, 8), (9, 0.5, 9), (10, -0.5, 10), (11, '1', 11)"
+  )==SQLITE_OK);
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id, ',') FROM (SELECT id FROM s_mix ORDER BY x ASC, v ASC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_mix_asc", zTag);
+  check(zLbl, strcmp(zGot, "5,10,9,3,4,7,6,8,2,11,1")==0);
+
+  /* Oversized single records (> 64 KB) mixed with small rows. */
+  check(zTag, execSql(db,
+    "INSERT INTO s_big VALUES"
+    " (1, 30, 'tiny1'),"
+    " (2, 10, zeroblob(80000)),"
+    " (3, 20, replace(hex(zeroblob(40000)), '00', 'ab')),"
+    " (4, 5, 'tiny2'),"
+    " (5, 25, replace(hex(zeroblob(35000)), '00', 'cd'))"
+  )==SQLITE_OK);
+  zGot = queryScalarText(db,
+    "SELECT group_concat(id || ':' || length(payload), ',') FROM ("
+    " SELECT id, payload FROM s_big ORDER BY k ASC)");
+  snprintf(zLbl, sizeof(zLbl), "%s_oversized", zTag);
+  check(zLbl, strcmp(zGot, "4:5,2:80000,3:80000,5:70000,1:5")==0);
+
+  /* CREATE INDEX stability + CREATE UNIQUE INDEX (OP_SorterCompare). */
+  check(zTag, execSql(db, "CREATE INDEX idx_s_int_k ON s_int(k)")==SQLITE_OK);
+  check(zTag, execSql(db, "CREATE INDEX idx_s_txt_s ON s_txt(s)")==SQLITE_OK);
+  zGot = queryScalarText(db, "PRAGMA integrity_check");
+  snprintf(zLbl, sizeof(zLbl), "%s_idx_integrity", zTag);
+  check(zLbl, strcmp(zGot, "ok")==0);
+
+  check(zTag, execSql(db,
+    "CREATE TABLE s_uniq(id INTEGER PRIMARY KEY, u INTEGER);"
+    "INSERT INTO s_uniq VALUES(1, NULL), (2, NULL), (3, 10), (4, 20), (5, 10);"
+  )==SQLITE_OK);
+  check(zTag, (execSqlSilent(db, "CREATE UNIQUE INDEX idx_s_uniq ON s_uniq(u)") & 0xff)==SQLITE_CONSTRAINT);
+  check(zTag, execSql(db, "DELETE FROM s_uniq WHERE id=5")==SQLITE_OK);
+  check(zTag, execSql(db, "CREATE UNIQUE INDEX idx_s_uniq ON s_uniq(u)")==SQLITE_OK);
+
+  /* Repeated prepared statement reuse across empty, small, and large sorts. */
+  rc = sqlite3_prepare_v2(db,
+    "SELECT count(*), min(k), max(k) FROM ("
+    " SELECT k FROM s_int WHERE id BETWEEN ? AND ? ORDER BY k DESC)", -1, &pStmt, 0);
+  check(zTag, rc==SQLITE_OK);
+  {
+    int loArr[4] = { 5000, 1, 1, 50 };
+    int hiArr[4] = { 5001, 1, 500, 20 };
+    int expCnt[4] = { 0, 1, 500, 0 };
+    for(i=0; i<4; i++){
+      sqlite3_bind_int(pStmt, 1, loArr[i]);
+      sqlite3_bind_int(pStmt, 2, hiArr[i]);
+      check(zTag, sqlite3_step(pStmt)==SQLITE_ROW);
+      check(zTag, sqlite3_column_int(pStmt, 0)==expCnt[i]);
+      check(zTag, sqlite3_step(pStmt)==SQLITE_DONE);
+      sqlite3_reset(pStmt);
+    }
+  }
+  sqlite3_finalize(pStmt);
+}
+
+static void run_vdbesort_arena_radix(void){
+  sqlite3 *db = 0;
+  char zPath[512];
+  const char *zGot;
+
+  printf("=== VdbeSorter Arena & Radix Sort Test ===\n\n");
+
+  /* :memory: mode (exercises slab bump arena + flat radix/MSD sort). */
+  check("vdbesort_mem_open", open_db(":memory:", &db)==SQLITE_OK);
+  check_vdbesort_for_db(db, "mem");
+  sqlite3_close(db);
+  db = 0;
+
+  /* File-backed mode (exercises aMemory + flat radix/MSD sort + PMA spill). */
+  make_dbpath(zPath, sizeof(zPath), "vdbesort_arena_radix");
+  removeDbFiles(zPath);
+  check("vdbesort_file_open", open_db(zPath, &db)==SQLITE_OK);
+  check_vdbesort_for_db(db, "file");
+
+  /* Force multi-PMA spill to disk with tiny cache_size. */
+  check("vdbesort_spill_pragma", execSql(db, "PRAGMA temp_store=FILE; PRAGMA cache_size=2;")==SQLITE_OK);
+  check("vdbesort_spill_tbl", execSql(db,
+    "CREATE TABLE s_spill(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT);"
+    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<2000)"
+    " INSERT INTO s_spill SELECT x, (x*1009)%997, printf('%0120d', x) FROM cnt;"
+  )==SQLITE_OK);
+  zGot = queryScalarText(db,
+    "SELECT count(*) FROM ("
+    " SELECT k, pad FROM s_spill ORDER BY k ASC, id DESC)");
+  check("vdbesort_spill_count", strcmp(zGot, "2000")==0);
+  zGot = queryScalarText(db,
+    "SELECT group_concat(k, ',') FROM ("
+    " SELECT k FROM s_spill ORDER BY k ASC LIMIT 5)");
+  check("vdbesort_spill_first5", strcmp(zGot, "0,0,1,1,2")==0);
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -27745,7 +28048,8 @@ static const RegressionCase aCases[] = {
   { "fused_idxdelete_deferred_verify", "Fused IdxDelete, Deferred Verify & Elided MakeRecord Test", run_fused_idxdelete_deferred_verify },
   { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve },
   { "fts5_nested_read_keeps_snapshot", "FTS5 Nested Read Keeps Snapshot Test", run_fts5_nested_read_keeps_snapshot },
-  { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix }
+  { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
+  { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix }
 };
 
 static int run_case_by_name(const char *zName){
