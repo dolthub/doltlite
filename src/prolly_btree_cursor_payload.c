@@ -174,18 +174,14 @@ i64 prollyBtCursorIntegerKey(BtCursor *pCur){
   return prollyBtCursorIntegerKeySlow(pCur);
 }
 i64 sqlite3BtreeIntegerKey(BtCursor *pCur){
-  if( pCur->pCurOps==&prollyCursorOps ){
-    return prollyBtCursorIntegerKey(pCur);
-  }
-  return pCur->pCurOps->xIntegerKey(pCur);
+  if( pCur->pOrigCursor ) return origBtreeIntegerKey(pCur->pOrigCursor);
+  return prollyBtCursorIntegerKey(pCur);
 }
 
 i64 sqlite3BtreeSqlRowid(BtCursor *pCur){
-  if( pCur->pCurOps==&prollyCursorOps ){
-    if( pCur->curIntKey ) return prollyBtCursorIntegerKey(pCur);
-    return prollyBtCursorSyntheticRowid(pCur);
-  }
-  return pCur->pCurOps->xIntegerKey(pCur);
+  if( pCur->pOrigCursor ) return origBtreeIntegerKey(pCur->pOrigCursor);
+  if( pCur->curIntKey ) return prollyBtCursorIntegerKey(pCur);
+  return prollyBtCursorSyntheticRowid(pCur);
 }
 
 static SQLITE_NOINLINE i64 prollyBtCursorSyntheticRowid(BtCursor *pCur){
@@ -279,7 +275,7 @@ static int rowidCacheAppend(
   if( nKey<=0 ) return SQLITE_CORRUPT_BKPT;
   if( p->nEntry>=nSlot/2 ) nSlot *= 2;
   while( (i64)p->nKey+nKey>nAlloc && nAlloc<p->nLimit ) nAlloc *= 2;
-  if( (i64)nSlot*sizeof(ProllyRowidEntry)+nAlloc>p->nLimit ){
+  if( (i64)nSlot*(i64)sizeof(ProllyRowidEntry)+nAlloc>p->nLimit ){
     p->full = 1;
     return SQLITE_OK;
   }
@@ -682,10 +678,8 @@ u32 prollyBtCursorPayloadSize(BtCursor *pCur){
   return prollyBtCursorPayloadSizeSlow(pCur);
 }
 u32 sqlite3BtreePayloadSize(BtCursor *pCur){
-  if( pCur->pCurOps==&prollyCursorOps ){
-    return prollyBtCursorPayloadSize(pCur);
-  }
-  return pCur->pCurOps->xPayloadSize(pCur);
+  if( pCur->pOrigCursor ) return origBtreePayloadSize(pCur->pOrigCursor);
+  return prollyBtCursorPayloadSize(pCur);
 }
 
 int copyZeroTailPayload(
@@ -754,12 +748,12 @@ int prollyBtCursorPayload(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
 }
 int sqlite3BtreePayload(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
   if( !pCur ) return SQLITE_OK;
-  if( pCur->pCurOps==&prollyCursorOps ){
+  if( pCur->pOrigCursor ){
     return cursorPayloadReadResult(pCur->pBtree,
-        prollyBtCursorPayload(pCur, offset, amt, pBuf));
+        origBtreePayload(pCur->pOrigCursor, offset, amt, pBuf));
   }
   return cursorPayloadReadResult(pCur->pBtree,
-      pCur->pCurOps->xPayload(pCur, offset, amt, pBuf));
+      prollyBtCursorPayload(pCur, offset, amt, pBuf));
 }
 
 static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchSlow(
@@ -878,25 +872,28 @@ const void *prollyBtCursorPayloadFetch(BtCursor *pCur, u32 *pAmt){
 }
 const void *sqlite3BtreePayloadFetch(BtCursor *pCur, u32 *pAmt){
   if( !pCur ) return 0;
-  if( pCur->pCurOps==&prollyCursorOps ){
-    return prollyBtCursorPayloadFetch(pCur, pAmt);
-  }
-  return pCur->pCurOps->xPayloadFetch(pCur, pAmt);
+  if( pCur->pOrigCursor ) return origBtreePayloadFetch(pCur->pOrigCursor, pAmt);
+  return prollyBtCursorPayloadFetch(pCur, pAmt);
+}
+static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchWithSizeSlow(
+  BtCursor *pCur, u32 *pAmt, u32 *pSize
+){
+  *pSize = prollyBtCursorPayloadSizeSlow(pCur);
+  return prollyBtCursorPayloadFetch(pCur, pAmt);
 }
 const void *sqlite3BtreePayloadFetchWithSize(
-  BtCursor *pCur,
-  u32 *pAmt,
-  u32 *pSize
+  BtCursor *pCur, u32 *pAmt, u32 *pSize
 ){
   if( !pCur ) return 0;
-  if( pCur->pCurOps==&prollyCursorOps
-   && !pCur->deferredMergedSeek
+  if( pCur->pOrigCursor ){
+    return origBtreePayloadFetchWithSize(pCur->pOrigCursor, pAmt, pSize);
+  }
+  if( !pCur->deferredMergedSeek
    && pCur->pCachedPayload && pCur->nCachedPayload>0 ){
     *pAmt = *pSize = (u32)pCur->nCachedPayload;
     return (const void*)pCur->pCachedPayload;
   }
-  *pSize = sqlite3BtreePayloadSize(pCur);
-  return sqlite3BtreePayloadFetch(pCur, pAmt);
+  return prollyBtCursorPayloadFetchWithSizeSlow(pCur, pAmt, pSize);
 }
 
 sqlite3_int64 prollyBtCursorMaxRecordSize(BtCursor *pCur){
