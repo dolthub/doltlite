@@ -24,6 +24,7 @@ require doc_links false "$DOC_LINKS"
 built=true
 [ "$LIGHT" = true ] && built=false
 require build_ubuntu "$built" "$BUILD_UBUNTU"
+require release_cli_size "$built" "$RELEASE_CLI_SIZE"
 require test_ubuntu "$(any_of "$SUITES" "$PLATFORMS" "$BENCHMARKS")" "$TEST_UBUNTU"
 require compile_checks "$COMPILE" "$COMPILE_CHECKS"
 require test_embeddings "$WASM_WANTED" "$TEST_EMBEDDINGS"

@@ -173,13 +173,13 @@ for (const [workflow, job] of Object.entries(SINGLE_JOB)) {
 
 const {spawnSync} = require('child_process');
 const JOB_RESULTS = ['BUILD_UBUNTU', 'TEST_UBUNTU', 'COMPILE_CHECKS', 'TEST_EMBEDDINGS',
-  'BUILD_WINDOWS', 'TEST_WINDOWS', 'WINDOWS_SUITES'];
+  'BUILD_WINDOWS', 'TEST_WINDOWS', 'WINDOWS_SUITES', 'RELEASE_CLI_SIZE'];
 function gate(paths, results) {
   const c = classify(paths);
   const env = {PATH: process.env.PATH, CLASSIFY: 'success', LIGHT: String(c.light),
     SUITES: String(c.suites), PLATFORMS: String(c.platforms), BENCHMARKS: String(c.benchmarks),
     COMPILE: String(c.compile), WASM_WANTED: String(c.wasm), DOC_LINKS: 'skipped'};
-  const wanted = {BUILD_UBUNTU: !c.light, TEST_UBUNTU: c.suites || c.platforms || c.benchmarks,
+  const wanted = {BUILD_UBUNTU: !c.light, RELEASE_CLI_SIZE: !c.light, TEST_UBUNTU: c.suites || c.platforms || c.benchmarks,
     COMPILE_CHECKS: c.compile, TEST_EMBEDDINGS: c.wasm};
   for (const job of JOB_RESULTS) {
     env[job] = (wanted[job] ?? c.platforms) ? 'success' : 'skipped';
@@ -193,6 +193,8 @@ assert.strictEqual(gate(['doc/doltlite/merge.md'], {DOC_LINKS: 'success'}), 0);
 assert.strictEqual(gate(['test/doltlite_merge.sh'], {}), 0);
 assert.strictEqual(gate(['README.md'], {BUILD_UBUNTU: 'skipped', DOC_LINKS: 'success'}), 0);
 assert.strictEqual(gate(['src/btree.c'], {WINDOWS_SUITES: 'skipped'}), 1);
+assert.strictEqual(gate(['src/btree.c'], {RELEASE_CLI_SIZE: 'skipped'}), 1);
+assert.strictEqual(gate(['.github/workflows/release.yml'], {RELEASE_CLI_SIZE: 'failure'}), 1);
 assert.strictEqual(gate(['test/doltlite_merge.sh'], {TEST_UBUNTU: 'failure'}), 1);
 assert.strictEqual(gate(['doc/doltlite/merge.md'], {DOC_LINKS: 'failure'}), 1);
 assert.strictEqual(gate(['doc/doltlite/merge.md'], {TEST_EMBEDDINGS: 'cancelled'}), 1);

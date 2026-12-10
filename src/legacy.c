@@ -16,6 +16,10 @@
 */
 
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "vdbeInt.h"
+#include "doltlite_stmt_cache.h"
+#endif
 
 /*
 ** Execute SQL code.  Return one of the SQLITE_ success/failure
@@ -50,7 +54,11 @@ int sqlite3_exec(
     char **azVals = 0;
 
     pStmt = 0;
+#ifdef DOLTLITE_PROLLY
+    rc = sqlite3PrepareV2Locked(db, zSql, -1, &pStmt, &zLeftover);
+#else
     rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, &zLeftover);
+#endif
     assert( rc==SQLITE_OK || pStmt==0 );
     if( rc!=SQLITE_OK ){
       continue;
@@ -64,7 +72,11 @@ int sqlite3_exec(
 
     while( 1 ){
       int i;
+#ifdef DOLTLITE_PROLLY
+      rc = sqlite3StepLocked(pStmt);
+#else
       rc = sqlite3_step(pStmt);
+#endif
 
       /* Invoke the callback function if required */
       if( xCallback && (SQLITE_ROW==rc || 
@@ -87,8 +99,13 @@ int sqlite3_exec(
         if( rc==SQLITE_ROW ){
           azVals = &azCols[nCol];
           for(i=0; i<nCol; i++){
+#ifdef DOLTLITE_PROLLY
+            azVals[i] = (char *)sqlite3ColumnTextLocked(pStmt, i);
+            if( !azVals[i] && sqlite3ColumnTypeLocked(pStmt, i)!=SQLITE_NULL ){
+#else
             azVals[i] = (char *)sqlite3_column_text(pStmt, i);
             if( !azVals[i] && sqlite3_column_type(pStmt, i)!=SQLITE_NULL ){
+#endif
               sqlite3OomFault(db);
               goto exec_out;
             }

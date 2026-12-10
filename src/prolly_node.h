@@ -16,6 +16,10 @@
 #define PROLLY_NODE_ADDRS         0x08
 /* In-memory only: a cached prefix omitted field 0. Not written to the node. */
 #define PROLLY_NODE_PREFIX_ELIDE  0x80
+/* In-memory only metadata flags stored in ProllyNode.auxFlags (not persisted). */
+#define PROLLY_NODE_AUX_FIRST_BYTE   0x01
+#define PROLLY_NODE_AUX_ZERO_VALUES  0x02
+#define PROLLY_NODE_AUX_NONZERO_VALS 0x04
 
 #define PROLLY_NODE_MAX_ITEMS 4096
 #define PROLLY_NODE_VALUE_PREFIX 128
@@ -51,6 +55,8 @@ struct ProllyNode {
   u16 fixedKeyLen;        /* >0 when all keys have equal length <= 0xffff */
   u16 commonPrefixLen;    /* LCP length of first and last keys (<= minKeyLen) */
   u16 minKeyLen;          /* Shortest key length in node (clamped to 0xffff) */
+  u8 firstKeyByte;        /* Cached pKeyData[0] when AUX_FIRST_BYTE set */
+  u8 auxFlags;            /* In-memory metadata flags (PROLLY_NODE_AUX_*) */
   const u8 *pKeyOff;
   const u8 *pValOff;
   const u8 *pKeyData;
@@ -65,6 +71,7 @@ static SQLITE_INLINE u32 prollyNodeOffset(const u8 *pOff, int i){
 int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData);
 int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
                           int nDataPhys);
+int prollyNodeParseBorrowed(ProllyNode *pNode, const u8 *pData, int nData);
 void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData);
 
 void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey);

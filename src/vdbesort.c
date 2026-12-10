@@ -183,10 +183,34 @@ struct SorterFile {
 ** are stored in the aMemory[] bulk memory, one right after the other, and
 ** are connected using SorterRecord.u.iNext.
 */
+#ifdef DOLTLITE_PROLLY
+typedef struct SorterSlab SorterSlab;
+struct SorterSlab {
+  SorterSlab *pNext;
+  int nUsed;
+  int nCap;
+};
+#define SORTER_SLAB_HDR      ROUND8(sizeof(SorterSlab))
+#define SORTER_SLAB_INIT_SZ  8192
+#define SORTER_SLAB_MAX_SZ   (2*1024*1024)
+#define SORTER_FAST_INT      0x01
+#define SORTER_FAST_TEXT     0x02
+#define SORTER_FAST_BLOB     0x04
+#define SORTER_STACK_MAX     128
+#define SORTER_INSERT_MAX    24
+#define SORTER_RADIX_MIN     48
+#endif
 struct SorterList {
   SorterRecord *pList;            /* Linked list of records */
   u8 *aMemory;                    /* If non-NULL, bulk memory to hold pList */
   i64 szPMA;                      /* Size of pList as PMA in bytes */
+#ifdef DOLTLITE_PROLLY
+  SorterSlab *pSlabs;
+  i64 nRec;
+  i64 nNull;
+  int nNextSlab;
+  u8 fastType;
+#endif
 };
 
 /*
@@ -333,6 +357,9 @@ struct VdbeSorter {
   u8 iPrev;                       /* Previous thread used to flush PMA */
   u8 nTask;                       /* Size of aTask[] array */
   u8 typeMask;
+#ifdef DOLTLITE_PROLLY
+  u8 fastTypeInit;
+#endif
   SortSubtask aTask[FLEXARRAY];   /* One or more subtasks */
 };
 
@@ -1242,12 +1269,69 @@ int sqlite3VdbeSorterInit(
     ){
       pSorter->typeMask = SORTER_TYPE_INTEGER|SORTER_TYPE_TEXT|SORTER_TYPE_REAL;
     }
+#ifdef DOLTLITE_PROLLY
+    pSorter->fastTypeInit = SORTER_FAST_INT | SORTER_FAST_BLOB;
+    if( pKeyInfo->aColl[0]==0 || pKeyInfo->aColl[0]==db->pDfltColl ){
+      pSorter->fastTypeInit |= SORTER_FAST_TEXT;
+    }
+    pSorter->list.fastType = pSorter->fastTypeInit;
+    pSorter->list.nNextSlab = SORTER_SLAB_INIT_SZ;
+#endif
   }
 
   return rc;
 }
 #undef nWorker   /* Defined at the top of this function */
 
+#ifdef DOLTLITE_PROLLY
+static void vdbeSorterSlabFree(SorterSlab *pSlab){
+  while( pSlab ){
+    SorterSlab *pNext = pSlab->pNext;
+    sqlite3_free(pSlab);
+    pSlab = pNext;
+  }
+}
+
+static SQLITE_NOINLINE SorterRecord *vdbeSorterSlabAlloc(
+  SorterList *pList,
+  i64 nAlloc
+){
+  SorterSlab *pHead = pList->pSlabs;
+  SorterSlab *pNewSlab;
+  int nNext = pList->nNextSlab;
+
+  if( nAlloc > (i64)0x7fffffff - (i64)SORTER_SLAB_HDR ){
+    return 0;
+  }
+  if( nNext < SORTER_SLAB_INIT_SZ ){
+    nNext = SORTER_SLAB_INIT_SZ;
+  }
+  if( nAlloc > (i64)nNext - (i64)SORTER_SLAB_HDR ){
+    pNewSlab = (SorterSlab*)sqlite3Malloc((i64)SORTER_SLAB_HDR + nAlloc);
+    if( pNewSlab==0 ) return 0;
+    pNewSlab->nUsed = (int)nAlloc;
+    pNewSlab->nCap = (int)nAlloc;
+    if( pHead ){
+      pNewSlab->pNext = pHead->pNext;
+      pHead->pNext = pNewSlab;
+    }else{
+      pNewSlab->pNext = 0;
+      pList->pSlabs = pNewSlab;
+    }
+    return (SorterRecord*)(((u8*)pNewSlab) + SORTER_SLAB_HDR);
+  }
+  pNewSlab = (SorterSlab*)sqlite3Malloc(nNext);
+  if( pNewSlab==0 ) return 0;
+  pNewSlab->nUsed = (int)nAlloc;
+  pNewSlab->nCap = nNext - (int)SORTER_SLAB_HDR;
+  pNewSlab->pNext = pHead;
+  pList->pSlabs = pNewSlab;
+  if( nNext < SORTER_SLAB_MAX_SZ ){
+    pList->nNextSlab = nNext * 2;
+  }
+  return (SorterRecord*)(((u8*)pNewSlab) + SORTER_SLAB_HDR);
+}
+#endif
 /*
 ** Free the list of sorted records starting at pRecord.
 */
@@ -1271,6 +1355,11 @@ static void vdbeSortSubtaskCleanup(sqlite3 *db, SortSubtask *pTask){
   ** from the main thread.  That only occurs SQLITE_MAX_WORKER_THREADS>0 */
   if( pTask->list.aMemory ){
     sqlite3_free(pTask->list.aMemory);
+  }else
+#endif
+#ifdef DOLTLITE_PROLLY
+  if( pTask->list.pSlabs ){
+    vdbeSorterSlabFree(pTask->list.pSlabs);
   }else
 #endif
   {
@@ -1466,11 +1555,23 @@ void sqlite3VdbeSorterReset(sqlite3 *db, VdbeSorter *pSorter){
     vdbeSortSubtaskCleanup(db, pTask);
     pTask->pSorter = pSorter;
   }
+#ifdef DOLTLITE_PROLLY
+  if( pSorter->list.pSlabs ){
+    vdbeSorterSlabFree(pSorter->list.pSlabs);
+    pSorter->list.pSlabs = 0;
+  }else
+#endif
   if( pSorter->list.aMemory==0 ){
     vdbeSorterRecordFree(0, pSorter->list.pList);
   }
   pSorter->list.pList = 0;
   pSorter->list.szPMA = 0;
+#ifdef DOLTLITE_PROLLY
+  pSorter->list.nRec = 0;
+  pSorter->list.nNull = 0;
+  pSorter->list.nNextSlab = SORTER_SLAB_INIT_SZ;
+  pSorter->list.fastType = pSorter->fastTypeInit;
+#endif
   pSorter->bUsePMA = 0;
   pSorter->iMemory = 0;
   pSorter->mxKeysize = 0;
@@ -1622,6 +1723,713 @@ static SorterCompare vdbeSorterGetCompare(VdbeSorter *p){
   return vdbeSorterCompare;
 }
 
+#ifdef DOLTLITE_PROLLY
+typedef struct SorterKeyEntry SorterKeyEntry;
+struct SorterKeyEntry {
+  u64 key;
+  SorterRecord *pRec;
+};
+
+static SQLITE_INLINE i64 vdbeSorterDecodeInt(const u8 *p){
+  const u8 *v = p + p[0];
+  switch( p[1] ){
+    case 8: return 0;
+    case 9: return 1;
+    case 1: return ONE_BYTE_INT(v);
+    case 2: return TWO_BYTE_INT(v);
+    case 3: return THREE_BYTE_INT(v);
+    case 4: return FOUR_BYTE_INT(v);
+    case 5: return SIX_BYTE_INT(v);
+    case 6: return (i64)sqlite3Get8byte(v);
+    default: return 0;
+  }
+}
+
+static SQLITE_INLINE u64 vdbeSorterExtractPrefix8(const u8 *p){
+  const u8 *v = p + p[0];
+  u32 t;
+  int nBytes;
+  if( p[1] < 0x80 ){
+    t = p[1];
+  }else if( (p[2] & 0x80) == 0 ){
+    t = (((u32)(p[1] & 0x7f)) << 7) | p[2];
+  }else{
+    getVarint32NR(&p[1], t);
+  }
+  nBytes = (int)((t - 12) >> 1);
+  if( nBytes >= 8 ){
+    return sqlite3Get8byte(v);
+  }else{
+    u64 k = 0;
+    int i;
+    for(i = 0; i < nBytes; i++){
+      k |= ((u64)v[i]) << (56 - i * 8);
+    }
+    return k;
+  }
+}
+
+static void vdbeSorterInsertSortKeys(SorterKeyEntry *a, int n){
+  int i;
+  for(i = 1; i < n; i++){
+    SorterKeyEntry cur = a[i];
+    int j = i;
+    while( j > 0 && a[j - 1].key > cur.key ){
+      a[j] = a[j - 1];
+      j--;
+    }
+    a[j] = cur;
+  }
+}
+
+static SorterKeyEntry *vdbeSorterMergeSortKeys(
+  SorterKeyEntry *a,
+  SorterKeyEntry *aux,
+  int n
+){
+  SorterKeyEntry *src = a;
+  SorterKeyEntry *dst = aux;
+  int width;
+  int lo;
+
+  for(lo = 0; lo < n; lo += 16){
+    int hi = lo + 16;
+    if( hi > n ) hi = n;
+    vdbeSorterInsertSortKeys(a + lo, hi - lo);
+  }
+  for(width = 16; width < n; width *= 2){
+    SorterKeyEntry *tmp;
+    for(lo = 0; lo < n; lo += 2 * width){
+      int mid = lo + width;
+      int hi = mid + width;
+      if( mid >= n ){
+        memcpy(dst + lo, src + lo, (size_t)(n - lo) * sizeof(SorterKeyEntry));
+        continue;
+      }
+      if( hi > n ) hi = n;
+      if( src[mid - 1].key <= src[mid].key ){
+        memcpy(dst + lo, src + lo, (size_t)(hi - lo) * sizeof(SorterKeyEntry));
+      }else{
+        int l = lo;
+        int r = mid;
+        int out = lo;
+        while( l < mid && r < hi ){
+          int takeL = (src[l].key <= src[r].key);
+          dst[out++] = takeL ? src[l] : src[r];
+          l += takeL;
+          r += (1 - takeL);
+        }
+        while( l < mid ) dst[out++] = src[l++];
+        while( r < hi ) dst[out++] = src[r++];
+      }
+    }
+    tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+  return src;
+}
+
+static SQLITE_NOINLINE SorterKeyEntry *vdbeSorterRadixSortIntKeys(
+  SorterKeyEntry *a,
+  SorterKeyEntry *aux,
+  int n,
+  u64 diff
+){
+  u32 cnt[8][256];
+  int aShift[8];
+  int nActive = 0;
+  int b;
+  int i;
+  int p;
+  SorterKeyEntry *src;
+  SorterKeyEntry *dst;
+
+  if( diff == 0 || n <= 1 ) return a;
+  if( n < SORTER_RADIX_MIN ){
+    if( n <= SORTER_INSERT_MAX ){
+      vdbeSorterInsertSortKeys(a, n);
+      return a;
+    }
+    return vdbeSorterMergeSortKeys(a, aux, n);
+  }
+  for(b = 0; b < 8; b++){
+    if( (diff >> (b * 8)) & 0xff ){
+      aShift[nActive++] = b * 8;
+    }
+  }
+  if( nActive == 0 ) return a;
+  if( n < 256 && nActive > 3 ){
+    return vdbeSorterMergeSortKeys(a, aux, n);
+  }
+
+  memset(cnt, 0, (size_t)nActive * 256 * sizeof(u32));
+  if( nActive == 1 ){
+    int s0 = aShift[0];
+    for(i = 0; i < n; i++){
+      cnt[0][(a[i].key >> s0) & 0xff]++;
+    }
+  }else if( nActive == 2 ){
+    int s0 = aShift[0];
+    int s1 = aShift[1];
+    for(i = 0; i < n; i++){
+      u64 k = a[i].key;
+      cnt[0][(k >> s0) & 0xff]++;
+      cnt[1][(k >> s1) & 0xff]++;
+    }
+  }else{
+    for(i = 0; i < n; i++){
+      u64 k = a[i].key;
+      for(p = 0; p < nActive; p++){
+        cnt[p][(k >> aShift[p]) & 0xff]++;
+      }
+    }
+  }
+
+  src = a;
+  dst = aux;
+  for(p = 0; p < nActive; p++){
+    int sh = aShift[p];
+    u32 *c = cnt[p];
+    u32 sum = 0;
+    SorterKeyEntry *tmp;
+    for(b = 0; b < 256; b++){
+      u32 v = c[b];
+      c[b] = sum;
+      sum += v;
+    }
+    for(i = 0; i < n; i++){
+      dst[c[(src[i].key >> sh) & 0xff]++] = src[i];
+    }
+    tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+  return src;
+}
+
+static SQLITE_NOINLINE void vdbeSorterMsdRadixKeys(
+  SorterKeyEntry *a,
+  SorterKeyEntry *aux,
+  int n,
+  int shift,
+  u64 diff
+){
+  u32 cnt[256];
+  u32 pos[256];
+  u32 sum;
+  int minB = 255;
+  int maxB = 0;
+  int i;
+  int b;
+
+  while( shift >= 0 && ((diff >> shift) & 0xff) == 0 ){
+    shift -= 8;
+  }
+  if( shift < 0 || n <= 1 ) return;
+  if( n <= SORTER_RADIX_MIN ){
+    if( n <= SORTER_INSERT_MAX ){
+      vdbeSorterInsertSortKeys(a, n);
+    }else{
+      SorterKeyEntry *res = vdbeSorterMergeSortKeys(a, aux, n);
+      if( res != a ){
+        memcpy(a, res, (size_t)n * sizeof(SorterKeyEntry));
+      }
+    }
+    return;
+  }
+
+  memset(cnt, 0, sizeof(cnt));
+  for(i = 0; i < n; i++){
+    int byteVal = (int)((a[i].key >> shift) & 0xff);
+    cnt[byteVal]++;
+    if( byteVal < minB ) minB = byteVal;
+    if( byteVal > maxB ) maxB = byteVal;
+  }
+  sum = 0;
+  for(b = minB; b <= maxB; b++){
+    pos[b] = sum;
+    sum += cnt[b];
+  }
+  for(i = 0; i < n; i++){
+    aux[pos[(a[i].key >> shift) & 0xff]++] = a[i];
+  }
+  for(b = minB; b <= maxB; b++){
+    int c = (int)cnt[b];
+    int start;
+    if( c == 0 ) continue;
+    start = (int)pos[b] - c;
+    if( c == 1 ){
+      a[start] = aux[start];
+    }else if( shift == 0 ){
+      memcpy(a + start, aux + start, (size_t)c * sizeof(SorterKeyEntry));
+    }else if( c <= SORTER_INSERT_MAX ){
+      memcpy(a + start, aux + start, (size_t)c * sizeof(SorterKeyEntry));
+      vdbeSorterInsertSortKeys(a + start, c);
+    }else if( c <= SORTER_RADIX_MIN ){
+      SorterKeyEntry *res = vdbeSorterMergeSortKeys(aux + start, a + start, c);
+      if( res != a + start ){
+        memcpy(a + start, res, (size_t)c * sizeof(SorterKeyEntry));
+      }
+    }else{
+      u64 firstKey = aux[start].key;
+      u64 bDiff = 0;
+      int j;
+      memcpy(a + start, aux + start, (size_t)c * sizeof(SorterKeyEntry));
+      for(j = 1; j < c; j++){
+        bDiff |= (a[start + j].key ^ firstKey);
+      }
+      if( bDiff ){
+        vdbeSorterMsdRadixKeys(a + start, aux + start, c, shift - 8, bDiff);
+      }
+    }
+  }
+}
+
+static void vdbeSorterInsertSortRunTail(
+  SortSubtask *pTask,
+  SorterKeyEntry *a,
+  int m
+){
+  int i;
+  for(i = 1; i < m; i++){
+    SorterKeyEntry cur = a[i];
+    int j = i;
+    int bCached = 0;
+    while( j > 0 ){
+      int cmp = vdbeSorterCompareTail(pTask, &bCached,
+          SRVAL(a[j - 1].pRec), a[j - 1].pRec->nVal,
+          SRVAL(cur.pRec), cur.pRec->nVal);
+      if( cmp <= 0 ) break;
+      a[j] = a[j - 1];
+      j--;
+    }
+    a[j] = cur;
+  }
+}
+
+static SQLITE_NOINLINE void vdbeSorterSortRunTail(
+  SortSubtask *pTask,
+  SorterKeyEntry *a,
+  SorterKeyEntry *aux,
+  int m
+){
+  SorterKeyEntry *src;
+  SorterKeyEntry *dst;
+  int width;
+  int lo;
+
+  if( m <= 16 ){
+    vdbeSorterInsertSortRunTail(pTask, a, m);
+    return;
+  }
+  for(lo = 0; lo < m; lo += 16){
+    int hi = lo + 16;
+    if( hi > m ) hi = m;
+    vdbeSorterInsertSortRunTail(pTask, a + lo, hi - lo);
+  }
+  src = a;
+  dst = aux;
+  for(width = 16; width < m; width *= 2){
+    SorterKeyEntry *tmp;
+    for(lo = 0; lo < m; lo += 2 * width){
+      int mid = lo + width;
+      int hi = mid + width;
+      int l, r, out, bCached;
+      if( mid >= m ){
+        memcpy(dst + lo, src + lo, (size_t)(m - lo) * sizeof(SorterKeyEntry));
+        continue;
+      }
+      if( hi > m ) hi = m;
+      l = lo;
+      r = mid;
+      out = lo;
+      bCached = 0;
+      while( l < mid && r < hi ){
+        int cmp = vdbeSorterCompareTail(pTask, &bCached,
+            SRVAL(src[l].pRec), src[l].pRec->nVal,
+            SRVAL(src[r].pRec), src[r].pRec->nVal);
+        if( cmp <= 0 ){
+          dst[out++] = src[l++];
+        }else{
+          dst[out++] = src[r++];
+          bCached = 0;
+        }
+      }
+      while( l < mid ) dst[out++] = src[l++];
+      while( r < hi ) dst[out++] = src[r++];
+    }
+    tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+  if( src != a ){
+    memcpy(a, src, (size_t)m * sizeof(SorterKeyEntry));
+  }
+}
+
+/* Both records already have identical 8-byte zero-padded big-endian prefixes. */
+static int vdbeSorterCompareBytesTie(
+  SortSubtask *pTask,
+  int *pbKey2Cached,
+  const SorterRecord *pRec1,
+  const SorterRecord *pRec2,
+  int bDesc,
+  int bMultiCol
+){
+  const u8 *p1 = (const u8*)SRVAL(pRec1);
+  const u8 *p2 = (const u8*)SRVAL(pRec2);
+  const u8 *v1 = p1 + p1[0];
+  const u8 *v2 = p2 + p2[0];
+  u32 t1, t2;
+  int n1, n2, res;
+
+  if( p1[1] < 0x80 ){
+    t1 = p1[1];
+  }else if( (p1[2] & 0x80) == 0 ){
+    t1 = (((u32)(p1[1] & 0x7f)) << 7) | p1[2];
+  }else{
+    getVarint32NR(&p1[1], t1);
+  }
+  if( p2[1] < 0x80 ){
+    t2 = p2[1];
+  }else if( (p2[2] & 0x80) == 0 ){
+    t2 = (((u32)(p2[1] & 0x7f)) << 7) | p2[2];
+  }else{
+    getVarint32NR(&p2[1], t2);
+  }
+  n1 = (int)((t1 - 12) >> 1);
+  n2 = (int)((t2 - 12) >> 1);
+
+  if( n1 >= 8 && n2 >= 8 ){
+    int nCmp = MIN(n1, n2) - 8;
+    res = nCmp > 0 ? memcmp(v1 + 8, v2 + 8, (size_t)nCmp) : 0;
+  }else{
+    res = 0;
+  }
+  if( res == 0 ){
+    res = n1 - n2;
+  }
+  if( res != 0 ){
+    if( bDesc ) res = -res;
+    return res;
+  }
+  if( bMultiCol ){
+    return vdbeSorterCompareTail(
+        pTask, pbKey2Cached, p1, pRec1->nVal, p2, pRec2->nVal
+    );
+  }
+  return 0;
+}
+
+static void vdbeSorterInsertSortRunBytes(
+  SortSubtask *pTask,
+  SorterKeyEntry *a,
+  int m,
+  int bDesc,
+  int bMultiCol
+){
+  int i;
+  for(i = 1; i < m; i++){
+    SorterKeyEntry cur = a[i];
+    int j = i;
+    int bCached = 0;
+    while( j > 0 ){
+      int cmp = vdbeSorterCompareBytesTie(pTask, &bCached,
+          a[j - 1].pRec, cur.pRec, bDesc, bMultiCol);
+      if( cmp <= 0 ) break;
+      a[j] = a[j - 1];
+      j--;
+    }
+    a[j] = cur;
+  }
+}
+
+static SQLITE_NOINLINE void vdbeSorterSortRunBytes(
+  SortSubtask *pTask,
+  SorterKeyEntry *a,
+  SorterKeyEntry *aux,
+  int m,
+  int bDesc,
+  int bMultiCol
+){
+  SorterKeyEntry *src;
+  SorterKeyEntry *dst;
+  int width;
+  int lo;
+
+  if( m <= 16 ){
+    vdbeSorterInsertSortRunBytes(pTask, a, m, bDesc, bMultiCol);
+    return;
+  }
+  for(lo = 0; lo < m; lo += 16){
+    int hi = lo + 16;
+    if( hi > m ) hi = m;
+    vdbeSorterInsertSortRunBytes(pTask, a + lo, hi - lo, bDesc, bMultiCol);
+  }
+  src = a;
+  dst = aux;
+  for(width = 16; width < m; width *= 2){
+    SorterKeyEntry *tmp;
+    for(lo = 0; lo < m; lo += 2 * width){
+      int mid = lo + width;
+      int hi = mid + width;
+      int l, r, out, bCached;
+      if( mid >= m ){
+        memcpy(dst + lo, src + lo, (size_t)(m - lo) * sizeof(SorterKeyEntry));
+        continue;
+      }
+      if( hi > m ) hi = m;
+      l = lo;
+      r = mid;
+      out = lo;
+      bCached = 0;
+      while( l < mid && r < hi ){
+        int cmp = vdbeSorterCompareBytesTie(pTask, &bCached,
+            src[l].pRec, src[r].pRec, bDesc, bMultiCol);
+        if( cmp <= 0 ){
+          dst[out++] = src[l++];
+        }else{
+          dst[out++] = src[r++];
+          bCached = 0;
+        }
+      }
+      while( l < mid ) dst[out++] = src[l++];
+      while( r < hi ) dst[out++] = src[r++];
+    }
+    tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+  if( src != a ){
+    memcpy(a, src, (size_t)m * sizeof(SorterKeyEntry));
+  }
+}
+
+static SQLITE_NOINLINE int vdbeSorterSortFast(
+  SortSubtask *pTask,
+  SorterList *pList,
+  int *pbDone
+){
+  SorterKeyEntry aStack[SORTER_STACK_MAX * 2];
+  SorterKeyEntry *aHeap = 0;
+  SorterKeyEntry *aBuf;
+  SorterKeyEntry *aAux;
+  SorterKeyEntry *pValSlice;
+  SorterKeyEntry *pAuxSlice;
+  SorterKeyEntry *pValSorted;
+  SorterKeyEntry *pOut;
+  VdbeSorter *pSorter = pTask->pSorter;
+  KeyInfo *pKeyInfo = pSorter->pKeyInfo;
+  u8 sortFlags0 = pKeyInfo->aSortFlags ? pKeyInfo->aSortFlags[0] : 0;
+  int bDesc = (sortFlags0 & KEYINFO_ORDER_DESC) != 0;
+  int bBigNull = (sortFlags0 & KEYINFO_ORDER_BIGNULL) != 0;
+  int bNullsLast = bDesc ^ bBigNull;
+  int bMultiCol = (pKeyInfo->nKeyField > 1);
+  int isInt = (pList->fastType & SORTER_FAST_INT) != 0;
+  int n = (int)pList->nRec;
+  int nNull = (int)pList->nNull;
+  int nNonNull = n - nNull;
+  int valStart, nullStart, iVal, iNull;
+  int bHaveFirst = 0;
+  u64 firstKey = 0;
+  u64 diff = 0;
+  SorterRecord *p;
+  int i;
+  int rc = SQLITE_OK;
+
+  if( pSorter->bUsePMA ){
+    pTask->xCompare = vdbeSorterGetCompare(pSorter);
+    rc = vdbeSortAllocUnpacked(pTask);
+    if( rc != SQLITE_OK ){
+      *pbDone = 1;
+      return rc;
+    }
+  }
+
+  if( n <= SORTER_STACK_MAX ){
+    aBuf = aStack;
+    aAux = aStack + n;
+  }else{
+    aHeap = (SorterKeyEntry*)sqlite3Malloc((i64)n * 2 * (i64)sizeof(SorterKeyEntry));
+    if( aHeap == 0 ){
+      *pbDone = 0;
+      return SQLITE_OK;
+    }
+    aBuf = aHeap;
+    aAux = aHeap + n;
+  }
+
+  if( bNullsLast ){
+    valStart = 0;
+    iVal = nNonNull;
+    nullStart = nNonNull;
+    iNull = n;
+  }else{
+    nullStart = 0;
+    iNull = nNull;
+    valStart = nNull;
+    iVal = n;
+  }
+
+  /* Populate in reverse because pList is LIFO, preserving insertion order. */
+  p = pList->pList;
+  if( nNull == 0 ){
+    u64 xorMask = bDesc ? ~(u64)0 : 0;
+    u64 intXor = ((u64)1 << 63) ^ xorMask;
+    u8 *aMem = pList->aMemory;
+    if( isInt ){
+      while( p ){
+        SorterRecord *pNext = aMem
+            ? ((u8*)p == aMem ? 0 : (SorterRecord*)&aMem[p->u.iNext])
+            : p->u.pNext;
+        u64 k = ((u64)vdbeSorterDecodeInt((const u8*)SRVAL(p))) ^ intXor;
+        iVal--;
+        aBuf[iVal].key = k;
+        aBuf[iVal].pRec = p;
+        p = pNext;
+      }
+    }else{
+      while( p ){
+        SorterRecord *pNext = aMem
+            ? ((u8*)p == aMem ? 0 : (SorterRecord*)&aMem[p->u.iNext])
+            : p->u.pNext;
+        u64 k = vdbeSorterExtractPrefix8((const u8*)SRVAL(p)) ^ xorMask;
+        iVal--;
+        aBuf[iVal].key = k;
+        aBuf[iVal].pRec = p;
+        p = pNext;
+      }
+    }
+    firstKey = aBuf[0].key;
+    for(i = 1; i < n; i++){
+      diff |= (aBuf[i].key ^ firstKey);
+    }
+  }else{
+    u64 xorMask = bDesc ? ~(u64)0 : 0;
+    u64 intXor = ((u64)1 << 63) ^ xorMask;
+    while( p ){
+      SorterRecord *pNext;
+      const u8 *pData = (const u8*)SRVAL(p);
+      if( pList->aMemory ){
+        if( (u8*)p == pList->aMemory ){
+          pNext = 0;
+        }else{
+          assert( p->u.iNext < sqlite3MallocSize(pList->aMemory) );
+          pNext = (SorterRecord*)&pList->aMemory[p->u.iNext];
+        }
+      }else{
+        pNext = p->u.pNext;
+      }
+      if( pData[1] == 0 ){
+        iNull--;
+        aBuf[iNull].key = 0;
+        aBuf[iNull].pRec = p;
+      }else{
+        u64 k = isInt
+            ? (((u64)vdbeSorterDecodeInt(pData)) ^ intXor)
+            : (vdbeSorterExtractPrefix8(pData) ^ xorMask);
+        iVal--;
+        aBuf[iVal].key = k;
+        aBuf[iVal].pRec = p;
+        if( !bHaveFirst ){
+          firstKey = k;
+          bHaveFirst = 1;
+        }else{
+          diff |= (k ^ firstKey);
+        }
+      }
+      p = pNext;
+    }
+  }
+  assert( iVal == valStart && iNull == nullStart );
+
+  pValSlice = aBuf + valStart;
+  pAuxSlice = aAux + valStart;
+  pValSorted = pValSlice;
+
+  if( nNonNull > 1 ){
+    if( isInt ){
+      pValSorted = vdbeSorterRadixSortIntKeys(pValSlice, pAuxSlice, nNonNull, diff);
+      if( bMultiCol ){
+        SorterKeyEntry *pAuxOther = (pValSorted == pValSlice) ? pAuxSlice : pValSlice;
+        i = 0;
+        while( i < nNonNull ){
+          int j = i + 1;
+          while( j < nNonNull && pValSorted[j].key == pValSorted[i].key ) j++;
+          if( j - i > 1 ){
+            if( pTask->pUnpacked == 0 ){
+              rc = vdbeSortAllocUnpacked(pTask);
+              if( rc != SQLITE_OK ) goto sort_fast_done;
+            }
+            vdbeSorterSortRunTail(pTask, pValSorted + i, pAuxOther + i, j - i);
+          }
+          i = j;
+        }
+      }
+    }else{
+      SorterKeyEntry *pAuxOther;
+      if( diff != 0 ){
+        if( nNonNull <= SORTER_INSERT_MAX ){
+          vdbeSorterInsertSortKeys(pValSlice, nNonNull);
+          pValSorted = pValSlice;
+        }else if( nNonNull <= SORTER_RADIX_MIN ){
+          pValSorted = vdbeSorterMergeSortKeys(pValSlice, pAuxSlice, nNonNull);
+        }else{
+          vdbeSorterMsdRadixKeys(pValSlice, pAuxSlice, nNonNull, 56, diff);
+          pValSorted = pValSlice;
+        }
+      }
+      pAuxOther = (pValSorted == pValSlice) ? pAuxSlice : pValSlice;
+      i = 0;
+      while( i < nNonNull ){
+        int j = i + 1;
+        while( j < nNonNull && pValSorted[j].key == pValSorted[i].key ) j++;
+        if( j - i > 1 ){
+          if( bMultiCol && pTask->pUnpacked == 0 ){
+            rc = vdbeSortAllocUnpacked(pTask);
+            if( rc != SQLITE_OK ) goto sort_fast_done;
+          }
+          vdbeSorterSortRunBytes(
+              pTask, pValSorted + i, pAuxOther + i, j - i, bDesc, bMultiCol
+          );
+        }
+        i = j;
+      }
+    }
+    if( nNull > 0 && pValSorted != pValSlice ){
+      memcpy(pValSlice, pValSorted, (size_t)nNonNull * sizeof(SorterKeyEntry));
+      pValSorted = pValSlice;
+    }
+  }
+
+  if( nNull > 1 && bMultiCol ){
+    if( pTask->pUnpacked == 0 ){
+      rc = vdbeSortAllocUnpacked(pTask);
+      if( rc != SQLITE_OK ) goto sort_fast_done;
+    }
+    vdbeSorterSortRunTail(pTask, aBuf + nullStart, aAux + nullStart, nNull);
+  }
+
+  pOut = (nNull == 0 && nNonNull > 1) ? pValSorted : aBuf;
+  for(i = 0; i < n - 1; i++){
+    pOut[i].pRec->u.pNext = pOut[i + 1].pRec;
+  }
+  pOut[n - 1].pRec->u.pNext = 0;
+  pList->pList = pOut[0].pRec;
+
+  if( pTask->pUnpacked ){
+    assert( pTask->pUnpacked->errCode == SQLITE_OK
+         || pTask->pUnpacked->errCode == SQLITE_NOMEM );
+    rc = pTask->pUnpacked->errCode;
+  }
+
+sort_fast_done:
+  sqlite3_free(aHeap);
+  *pbDone = 1;
+  return rc;
+}
+#endif
 /*
 ** Sort the linked list of records headed at pTask->pList. Return
 ** SQLITE_OK if successful, or an SQLite error code (i.e. SQLITE_NOMEM) if
@@ -1633,6 +2441,23 @@ static int vdbeSorterSort(SortSubtask *pTask, SorterList *pList){
   int rc;
   SorterRecord *aSlot[64];
 
+#ifdef DOLTLITE_PROLLY
+  if( pList->pList==0 ) return SQLITE_OK;
+  if( pList->nRec==1 ){
+    if( pList->aMemory ) pList->pList->u.pNext = 0;
+    if( pTask->pSorter->bUsePMA ){
+      pTask->xCompare = vdbeSorterGetCompare(pTask->pSorter);
+      rc = vdbeSortAllocUnpacked(pTask);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    return SQLITE_OK;
+  }
+  if( pList->fastType && pList->nRec>1 && pList->nRec<=0x3fffffff ){
+    int bDone = 0;
+    rc = vdbeSorterSortFast(pTask, pList, &bDone);
+    if( bDone ) return rc;
+  }
+#endif
   rc = vdbeSortAllocUnpacked(pTask);
   if( rc!=SQLITE_OK ) return rc;
 
@@ -1826,9 +2651,21 @@ static int vdbeSorterListToPMA(SortSubtask *pTask, SorterList *pList){
       pNext = p->u.pNext;
       vdbePmaWriteVarint(&writer, p->nVal);
       vdbePmaWriteBlob(&writer, SRVAL(p), p->nVal);
+#ifdef DOLTLITE_PROLLY
+      if( pList->aMemory==0 && pList->pSlabs==0 ) sqlite3_free(p);
+#else
       if( pList->aMemory==0 ) sqlite3_free(p);
+#endif
     }
     pList->pList = p;
+#ifdef DOLTLITE_PROLLY
+    if( pList->pSlabs ){
+      vdbeSorterSlabFree(pList->pSlabs);
+      pList->pSlabs = 0;
+    }
+    pList->nRec = 0;
+    pList->nNull = 0;
+#endif
     rc = vdbePmaWriterFinish(&writer, &pTask->file.iEof, &pTask->nSpill);
   }
 
@@ -1981,6 +2818,13 @@ static int vdbeSorterFlushPMA(VdbeSorter *pSorter){
       pTask->list = pSorter->list;
       pSorter->list.pList = 0;
       pSorter->list.szPMA = 0;
+#ifdef DOLTLITE_PROLLY
+      pSorter->list.pSlabs = 0;
+      pSorter->list.nRec = 0;
+      pSorter->list.nNull = 0;
+      pSorter->list.nNextSlab = SORTER_SLAB_INIT_SZ;
+      pSorter->list.fastType = pSorter->fastTypeInit;
+#endif
       if( aMem ){
         pSorter->list.aMemory = aMem;
         pSorter->nMemory = sqlite3MallocSize(aMem);
@@ -2060,6 +2904,13 @@ int sqlite3VdbeSorterWrite(
       rc = vdbeSorterFlushPMA(pSorter);
       pSorter->list.szPMA = 0;
       pSorter->iMemory = 0;
+#ifdef DOLTLITE_PROLLY
+      if( rc==SQLITE_OK ){
+        pSorter->list.nRec = 0;
+        pSorter->list.nNull = 0;
+        pSorter->list.fastType = pSorter->fastTypeInit;
+      }
+#endif
       assert( rc!=SQLITE_OK || pSorter->list.pList==0 );
     }
   }
@@ -2096,6 +2947,19 @@ int sqlite3VdbeSorterWrite(
     if( pSorter->list.pList ){
       pNew->u.iNext = (int)((u8*)(pSorter->list.pList) - pSorter->list.aMemory);
     }
+#ifdef DOLTLITE_PROLLY
+  }else if( pSorter->mxPmaSize==0 && sqlite3GlobalConfig.bSmallMalloc==0 ){
+    i64 nAlloc = ROUND8(nReq);
+    SorterSlab *pSlab = pSorter->list.pSlabs;
+    if( pSlab && (i64)(pSlab->nCap - pSlab->nUsed) >= nAlloc ){
+      pNew = (SorterRecord*)(((u8*)pSlab) + SORTER_SLAB_HDR + pSlab->nUsed);
+      pSlab->nUsed += (int)nAlloc;
+    }else{
+      pNew = vdbeSorterSlabAlloc(&pSorter->list, nAlloc);
+      if( pNew==0 ) return SQLITE_NOMEM_BKPT;
+    }
+    pNew->u.pNext = pSorter->list.pList;
+#endif
   }else{
     pNew = (SorterRecord *)sqlite3Malloc(nReq);
     if( pNew==0 ){
@@ -2107,6 +2971,32 @@ int sqlite3VdbeSorterWrite(
   memcpy(SRVAL(pNew), pVal->z, pVal->n);
   pNew->nVal = pVal->n;
   pSorter->list.pList = pNew;
+#ifdef DOLTLITE_PROLLY
+  pSorter->list.nRec++;
+  if( t==0 ){
+    pSorter->list.nNull++;
+  }
+  if( pSorter->list.fastType ){
+    if( (u8)pVal->z[0] >= 0x80 ){
+      pSorter->list.fastType = 0;
+    }else if( t==0 ){
+    }else if( t>0 && t<10 ){
+      if( t==7 ){
+        pSorter->list.fastType = 0;
+      }else{
+        pSorter->list.fastType &= SORTER_FAST_INT;
+      }
+    }else if( t>=12 ){
+      if( t & 1 ){
+        pSorter->list.fastType &= SORTER_FAST_TEXT;
+      }else{
+        pSorter->list.fastType &= SORTER_FAST_BLOB;
+      }
+    }else{
+      pSorter->list.fastType = 0;
+    }
+  }
+#endif
 
   return rc;
 }
@@ -2899,7 +3789,13 @@ int sqlite3VdbeSorterNext(sqlite3 *db, const VdbeCursor *pCsr){
     SorterRecord *pFree = pSorter->list.pList;
     pSorter->list.pList = pFree->u.pNext;
     pFree->u.pNext = 0;
+#ifdef DOLTLITE_PROLLY
+    if( pSorter->list.aMemory==0 && pSorter->list.pSlabs==0 ){
+      vdbeSorterRecordFree(db, pFree);
+    }
+#else
     if( pSorter->list.aMemory==0 ) vdbeSorterRecordFree(db, pFree);
+#endif
     rc = pSorter->list.pList ? SQLITE_OK : SQLITE_DONE;
   }
   return rc;

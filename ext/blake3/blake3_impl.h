@@ -37,8 +37,18 @@ enum blake3_flags {
 #endif
 #if defined(_MSC_VER)
 #define INLINE static __forceinline
-#else
+#define BLAKE3_NOINLINE __declspec(noinline)
+#elif defined(__OPTIMIZE__)
 #define INLINE static inline __attribute__((always_inline))
+#define BLAKE3_NOINLINE __attribute__((noinline))
+#else
+/* Forced SIMD inlining at -O0 can exhaust small thread stacks. */
+#define INLINE static inline
+#if defined(__GNUC__) || defined(__clang__)
+#define BLAKE3_NOINLINE __attribute__((noinline))
+#else
+#define BLAKE3_NOINLINE
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -83,7 +93,7 @@ enum blake3_flags {
 #if defined(IS_X86)
 #define MAX_SIMD_DEGREE 16
 #elif BLAKE3_USE_NEON == 1
-#define MAX_SIMD_DEGREE 4
+#define MAX_SIMD_DEGREE 8
 #else
 #define MAX_SIMD_DEGREE 1
 #endif
@@ -392,7 +402,13 @@ void blake3_hash_chunks_tail_neon(const uint8_t *const *full_chunks,
                                   size_t tail_len, const uint32_t key[8],
                                   uint64_t counter, uint8_t flags,
                                   uint8_t *out);
+void blake3_hash_chunks_tail8_neon(const uint8_t *const *full_chunks,
+                                   size_t num_full, const uint8_t *tail,
+                                   size_t tail_len, const uint32_t key[8],
+                                   uint64_t counter, uint8_t flags,
+                                   uint8_t *out);
 void blake3_hash_tails4_neon(const blake3_tail *a, size_t n);
+void blake3_hash_tails8_neon(const blake3_tail *a, size_t n);
 void blake3_hash_full_chunks_neon(const uint8_t *const *inputs,
                                   const uint32_t *counters, size_t n,
                                   uint8_t *const *outs);

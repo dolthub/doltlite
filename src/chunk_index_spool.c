@@ -113,15 +113,31 @@ static int csSpoolHeader(sqlite3_file *pFile, i64 iOff, int n){
   return csSpoolWrite(pFile, a, sizeof(a), iOff);
 }
 
+#define CS_SPOOL_INSERTION_MAX 48
+
+static SQLITE_INLINE int csSpoolHashCmpTail(
+  const ProllyHash *a,
+  const ProllyHash *b
+){
+  u64 wa = PROLLY_GET_BE64(a->data + 8);
+  u64 wb = PROLLY_GET_BE64(b->data + 8);
+  if( wa!=wb ) return wa<wb ? -1 : 1;
+  {
+    u32 ta = PROLLY_GET_BE32(a->data + 16);
+    u32 tb = PROLLY_GET_BE32(b->data + 16);
+    if( ta!=tb ) return ta<tb ? -1 : 1;
+    return 0;
+  }
+}
+
 static SQLITE_INLINE int csSpoolHashCmpFast(
   const ProllyHash *a,
   const ProllyHash *b
 ){
   u64 wa = PROLLY_GET_BE64(a->data);
   u64 wb = PROLLY_GET_BE64(b->data);
-  if( wa<wb ) return -1;
-  if( wa>wb ) return 1;
-  return memcmp(a->data + 8, b->data + 8, PROLLY_HASH_SIZE - 8);
+  if( wa!=wb ) return wa<wb ? -1 : 1;
+  return csSpoolHashCmpTail(a, b);
 }
 
 static int csSpoolRecentCmp(const void *a, const void *b){
@@ -134,20 +150,138 @@ static int csSpoolRecentCmp(const void *a, const void *b){
   return 0;
 }
 
-static int csSpoolSortDedupRecent(ChunkIndexEntry *a, int n){
+static void csSpoolSortInsertion(ChunkIndexEntry *a, int n){
+  int i;
+  for(i=1; i<n; i++){
+    ChunkIndexEntry key = a[i];
+    u64 k0 = PROLLY_GET_BE64(key.hash.data);
+    int j = i - 1;
+    while( j>=0 ){
+      u64 j0 = PROLLY_GET_BE64(a[j].hash.data);
+      if( j0<k0 ) break;
+      if( j0==k0 ){
+        int cmp = csSpoolHashCmpTail(&a[j].hash, &key.hash);
+        if( cmp<0 || (cmp==0 && a[j].offset<=key.offset) ) break;
+      }
+      a[j+1] = a[j];
+      j--;
+    }
+    a[j+1] = key;
+  }
+}
+
+/* Second-pass MSB radix on hash.data[1] for oversized byte-0 buckets. */
+static void csSpoolSortBucketByte1(
+  const ChunkIndexEntry *aSrc,
+  ChunkIndexEntry *aDst,
+  int n
+){
+  int aCount[256];
+  int aPos[256];
+  int i, b, sum = 0;
+
+  memset(aCount, 0, sizeof(aCount));
+  for(i=0; i<n; i++){
+    aCount[aSrc[i].hash.data[1]]++;
+  }
+  for(b=0; b<256; b++){
+    aPos[b] = sum;
+    sum += aCount[b];
+  }
+  for(i=0; i<n; i++){
+    aDst[aPos[aSrc[i].hash.data[1]]++] = aSrc[i];
+  }
+  sum = 0;
+  for(b=0; b<256; b++){
+    int cnt = aCount[b];
+    if( cnt>1 ){
+      if( cnt<=CS_SPOOL_INSERTION_MAX ){
+        csSpoolSortInsertion(aDst + sum, cnt);
+      }else{
+        qsort(aDst + sum, (size_t)cnt, sizeof(aDst[0]), csSpoolRecentCmp);
+      }
+    }
+    sum += cnt;
+  }
+}
+
+/* Adaptive 1-to-2-pass MSB radix sort + dedup keeping the highest offset on
+** duplicate hashes. aTmp must have capacity for at least n entries. */
+static int csSpoolRadixSortDedup(
+  ChunkIndexEntry *a,
+  ChunkIndexEntry *aTmp,
+  int n
+){
+  int aCount[256];
+  int aPos[256];
+  int i, b, sum = 0, out = 0;
+
+  memset(aCount, 0, sizeof(aCount));
+  for(i=0; i<n; i++){
+    aCount[a[i].hash.data[0]]++;
+  }
+  for(b=0; b<256; b++){
+    aPos[b] = sum;
+    sum += aCount[b];
+  }
+  for(i=0; i<n; i++){
+    aTmp[aPos[a[i].hash.data[0]]++] = a[i];
+  }
+  sum = 0;
+  for(b=0; b<256; b++){
+    int cnt = aCount[b];
+    if( cnt==0 ) continue;
+    if( cnt==1 ){
+      a[out++] = aTmp[sum];
+    }else if( cnt<=CS_SPOOL_INSERTION_MAX ){
+      ChunkIndexEntry *pB = aTmp + sum;
+      csSpoolSortInsertion(pB, cnt);
+      a[out++] = pB[0];
+      for(i=1; i<cnt; i++){
+        if( csSpoolHashCmpFast(&a[out-1].hash, &pB[i].hash)==0 ){
+          a[out-1] = pB[i];
+        }else{
+          a[out++] = pB[i];
+        }
+      }
+    }else{
+      ChunkIndexEntry *pDst = a + sum;
+      csSpoolSortBucketByte1(aTmp + sum, pDst, cnt);
+      a[out++] = pDst[0];
+      for(i=1; i<cnt; i++){
+        if( csSpoolHashCmpFast(&a[out-1].hash, &pDst[i].hash)==0 ){
+          a[out-1] = pDst[i];
+        }else{
+          a[out++] = pDst[i];
+        }
+      }
+    }
+    sum += cnt;
+  }
+  return out;
+}
+
+static int csSpoolSortDedupRecentWithScratch(
+  ChunkIndexEntry *a,
+  int n,
+  ChunkIndexEntry *aScratch
+){
   int i, out = 0;
   if( n<=1 ) return n;
-  if( n<=32 ){
-    for(i=1; i<n; i++){
-      ChunkIndexEntry key = a[i];
-      int j = i - 1;
-      while( j>=0 && csSpoolRecentCmp(&a[j], &key)>0 ){
-        a[j+1] = a[j];
-        j--;
-      }
-      a[j+1] = key;
-    }
+  if( n<=CS_SPOOL_INSERTION_MAX ){
+    csSpoolSortInsertion(a, n);
+  }else if( aScratch ){
+    return csSpoolRadixSortDedup(a, aScratch, n);
   }else{
+    ChunkIndexEntry *aTmp;
+    sqlite3BeginBenignMalloc();
+    aTmp = sqlite3_malloc64((sqlite3_uint64)n * sizeof(ChunkIndexEntry));
+    sqlite3EndBenignMalloc();
+    if( aTmp ){
+      out = csSpoolRadixSortDedup(a, aTmp, n);
+      sqlite3_free(aTmp);
+      return out;
+    }
     qsort(a, (size_t)n, sizeof(a[0]), csSpoolRecentCmp);
   }
   for(i=0; i<n; i++){
@@ -157,6 +291,10 @@ static int csSpoolSortDedupRecent(ChunkIndexEntry *a, int n){
     a[out++] = a[i];
   }
   return out;
+}
+
+static int csSpoolSortDedupRecent(ChunkIndexEntry *a, int n){
+  return csSpoolSortDedupRecentWithScratch(a, n, 0);
 }
 
 static int csSpoolSortDedup(ChunkIndexSpool *p){
@@ -190,7 +328,7 @@ static int csSpoolSortDedup(ChunkIndexSpool *p){
       int nA = 0, nT, ia, it, dst;
       memcpy(aTail, &p->aBuffer[nPrefix],
              (size_t)nTail * sizeof(ChunkIndexEntry));
-      nT = csSpoolSortDedupRecent(aTail, nTail);
+      nT = csSpoolSortDedupRecentWithScratch(aTail, nTail, &p->aBuffer[nPrefix]);
       for(i=0; i<nPrefix; i++){
         if( nA>0
          && csSpoolHashCmpFast(&p->aBuffer[nA-1].hash,
@@ -234,15 +372,7 @@ static int csSpoolSortDedup(ChunkIndexSpool *p){
       return out;
     }
   }
-  qsort(p->aBuffer, (size_t)n, sizeof(p->aBuffer[0]), csSpoolRecentCmp);
-  for(i=0; i<n; i++){
-    if( out>0
-     && csSpoolHashCmpFast(&p->aBuffer[out-1].hash, &p->aBuffer[i].hash)==0 ){
-      out--;
-    }
-    p->aBuffer[out++] = p->aBuffer[i];
-  }
-  return out;
+  return csSpoolSortDedupRecent(p->aBuffer, n);
 }
 
 static int csSpoolFlush(ChunkIndexSpool *p){
@@ -608,7 +738,7 @@ int csIndexSpoolFromSortedAndRecent(
           for(i=0; i<nSrcRec; i++){
             if( aSrcRec[i].offset>=iFrom ) aRec[nRec++] = aSrcRec[i];
           }
-          nRec = csSpoolSortDedupRecent(aRec, nRec);
+          nRec = csSpoolSortDedupRecentWithScratch(aRec, nRec, p->aBuffer);
         }
         while( ia<nIdx && aIdx[ia].offset<iFrom ) ia++;
         while( ia<nIdx && ir<nRec ){

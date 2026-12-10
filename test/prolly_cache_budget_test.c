@@ -132,7 +132,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->rowHead.pLruNext; p!=&pCache->rowTail; p=p->pLruNext){
@@ -145,7 +145,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->wideHead.pLruNext; p!=&pCache->wideTail; p=p->pLruNext){
@@ -158,7 +158,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
     if( p->pPacked ) nShared++;
     if( p->bWideFull ) nWideFull += nEntry;
     else bWideOutside = 1;
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->prefixHead.pLruNext; p!=&pCache->prefixTail; p=p->pLruNext){
@@ -171,7 +171,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    n += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    n += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
        + sqlite3_msize(p->pPacked) + sqlite3_msize(p->apChild) + nCV;
   }
   for(p=pCache->internalHead.pLruNext; p!=&pCache->internalTail;
@@ -184,7 +184,7 @@ static sqlite3_int64 cacheBytes(ProllyCache *pCache){
       nWideFull += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                  + sqlite3_msize(p->pPacked) + nCV;
     }
-    nInternal += sqlite3_msize(p) + sqlite3_msize(p->pData)
+    nInternal += sqlite3_msize(p) + (p->pBorrow ? 0 : sqlite3_msize(p->pData))
                + sqlite3_msize(p->apChild) + nCV;
   }
   n += nInternal;
@@ -2521,6 +2521,111 @@ static void testBorrowedCacheWithCVsAndLifetime(void){
   check("borrow_cv zero leaks", sqlite3_memory_used()==nBefore);
 }
 
+static void testInitialBucketScalingAndIndexPrefixDir(void){
+  ProllyCache cache;
+  ChunkStore cs;
+  ProllyHash aPresent[2048];
+  int i, rc;
+  sqlite3_int64 nBefore = sqlite3_memory_used();
+
+  /* 1. Initial ProllyCache bucket scaling respects budget & caps at 1024. */
+  check("bucket_scale_4k", prollyCacheInit(&cache, 4096)==SQLITE_OK
+        && cache.nBucket==16 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_16k", prollyCacheInit(&cache, 16*1024)==SQLITE_OK
+        && cache.nBucket==16 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_64k", prollyCacheInit(&cache, 64*1024)==SQLITE_OK
+        && cache.nBucket==64 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_2m", prollyCacheInit(&cache, 2*1024*1024)==SQLITE_OK
+        && cache.nBucket==1024 && cache.nByte==cacheBytes(&cache));
+  prollyCacheSetBudget(&cache, 4096);
+  check("bucket_scale_shrink_4k", cache.nBucket<=32 && cache.nByte<=4096
+        && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_64m", prollyCacheInit(&cache, 64*1024*1024)==SQLITE_OK
+        && cache.nBucket==1024 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+
+  /* 2. ChunkIndex 1024-entry prefix directory equivalence, merge rebuild & cleanup. */
+  memset(&cs, 0, sizeof(cs));
+  check("idx_dir_open", chunkStoreOpen(&cs, 0, ":memory:", SQLITE_OPEN_CREATE)==SQLITE_OK);
+  for(i=0; i<32; i++){
+    u8 buf[16];
+    memset(buf, (u8)i, sizeof(buf));
+    PROLLY_PUT_U32(buf, (u32)i);
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aPresent[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("idx_dir_commit_32", i==32 && chunkStoreCommit(&cs)==SQLITE_OK);
+  {
+    ChunkIndexEntry e;
+    int found = 0;
+    rc = csIndexLookupDirect(&cs, &aPresent[0], &e, &found);
+    check("idx_dir_small_no_dir", rc==SQLITE_OK && found==1 && cs.index.aDir==0);
+  }
+  for(i=32; i<2048; i++){
+    u8 buf[16];
+    memset(buf, (u8)(i ^ 0x5a), sizeof(buf));
+    PROLLY_PUT_U32(buf, (u32)i);
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aPresent[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("idx_dir_commit_2048", i==2048 && chunkStoreCommit(&cs)==SQLITE_OK);
+  for(i=0; i<2048; i++){
+    ChunkIndexEntry e1, e2;
+    int f1 = 0, f2 = 0;
+    int pos = csSearchIndex(cs.index.aIndex, cs.index.nIndex, &aPresent[i]);
+    rc = csIndexLookupDirect(&cs, &aPresent[i], &e1, &f1);
+    if( rc!=SQLITE_OK || !f1 || pos<0
+     || e1.offset!=cs.index.aIndex[pos].offset
+     || e1.size!=cs.index.aIndex[pos].size ){
+      break;
+    }
+    rc = csIndexLookup(&cs, &aPresent[i], &e2, &f2);
+    if( rc!=SQLITE_OK || !f2 || e2.offset!=e1.offset || e2.size!=e1.size ){
+      break;
+    }
+  }
+  check("idx_dir_all_2048_match", i==2048 && cs.index.aDir!=0
+        && cs.index.pDirFor==cs.index.aIndex && cs.index.nDirFor==cs.index.nIndex);
+
+  /* Absent hashes (including same 10-bit prefix as present hashes) must miss cleanly. */
+  for(i=0; i<256; i++){
+    ProllyHash hMiss = aPresent[i];
+    ChunkIndexEntry e;
+    int found = 1;
+    hMiss.data[PROLLY_HASH_SIZE - 1] ^= 0xff;
+    rc = csIndexLookupDirect(&cs, &hMiss, &e, &found);
+    if( rc!=SQLITE_OK || found!=0 ) break;
+  }
+  check("idx_dir_absent_same_prefix_miss", i==256);
+
+  /* Subsequent batch commit merges into cs.index, invalidating and rebuilding aDir. */
+  {
+    ProllyHash hExtra;
+    ChunkIndexEntry e;
+    int found = 0;
+    for(i=0; i<256; i++){
+      u8 extra[16];
+      memset(extra, (u8)(0xa0 + (i & 0x3f)), sizeof(extra));
+      PROLLY_PUT_U32(extra, (u32)(100000 + i));
+      rc = chunkStorePut(&cs, extra, (int)sizeof(extra), &hExtra);
+      if( rc!=SQLITE_OK ) break;
+    }
+    check("idx_dir_inc_put", i==256);
+    check("idx_dir_inc_commit", chunkStoreCommit(&cs)==SQLITE_OK);
+    check("idx_dir_inc_invalidated", cs.index.pDirFor==0 && cs.index.nIndex>=2048+256);
+    check("idx_dir_inc_lookup",
+          csIndexLookupDirect(&cs, &hExtra, &e, &found)==SQLITE_OK && found==1
+       && cs.index.pDirFor==cs.index.aIndex && cs.index.nDirFor==cs.index.nIndex);
+  }
+
+  chunkStoreClose(&cs);
+  check("idx_dir_zero_leaks", sqlite3_memory_used()==nBefore);
+}
+
 int main(void){
   char zPath[160];
   sqlite3 *db = 0;
@@ -2643,5 +2748,146 @@ int main(void){
   testChunkCVAndPutParsedOwned();
   testCVBudgetPressureAndDemote();
   testBorrowedCacheWithCVsAndLifetime();
+  testInitialBucketScalingAndIndexPrefixDir();
+  {
+    /* Steal-on-mutate (re-keying, refcount>1, error/OOM auto-free, dedup)
+    ** and borrowed rebind + zero-growth ProllyCacheEntry check. */
+    ProllyCache cache;
+    ChunkStore cs;
+    ProllyNodeBuilder b;
+    ProllyHash h1, h2, hDup, hBor1, hBor2;
+    ProllyCacheEntry *e1, *e2, *eDup, *eB;
+    u8 *pData = 0, *pData2 = 0, *pDataDup = 0;
+    u8 aCVs[16 * 32], aCVs2[16 * 32];
+    int nData = 0, nCVs = 0, nCVs2 = 0, rc = SQLITE_OK, i;
+    sqlite3_int64 nBefore = sqlite3_memory_used();
+
+    check("ProllyCacheEntry zero growth on 64-bit",
+          sizeof(void*)!=8 || sizeof(ProllyCacheEntry)==176);
+    check("steal: init cache", prollyCacheInit(&cache, 256*1024)==SQLITE_OK);
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    for(i=0; i<30; i++){
+      u8 k[8], v[96];
+      prollyEncodeIntKey(i + 1, k);
+      memset(v, (u8)(0x20 + i), sizeof(v));
+      check("steal: add item", prollyNodeBuilderAdd(&b, k, 8, v, sizeof(v))==SQLITE_OK);
+    }
+    check("steal: finish node", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    nCVs = prollyHashComputeWithCVs(pData, nData, &h1, aCVs, 16);
+    check("steal: multi-chunk leaf", nCVs>=2);
+
+    e1 = prollyCachePutParsedOwnedWithCVs(&cache, &h1, pData, nData, 0, aCVs, nCVs, &rc);
+    check("steal: insert e1", e1!=0 && rc==SQLITE_OK && e1->nRef==1);
+    check("steal: canSteal when nRef==1", prollyCacheCanSteal(&cache, e1)==1);
+
+    /* Refcount > 1 must reject steal. */
+    e2 = prollyCacheGet(&cache, &h1);
+    check("steal: nRef==2 rejects canSteal",
+          e2==e1 && e1->nRef==2 && prollyCacheCanSteal(&cache, e1)==0);
+    prollyCacheRelease(&cache, e2);
+    check("steal: nRef back to 1 allows canSteal", prollyCacheCanSteal(&cache, e1)==1);
+
+    /* Mutate in-place and re-key under h2. */
+    prollyCacheStealBegin(&cache, e1);
+    check("steal: detached before mutate",
+          e1->bTransient==1 && prollyCacheGet(&cache, &h1)==0 && cache.nUsed==0);
+    {
+      const u8 *pOldV; int nOldV;
+      prollyNodeValue(&e1->node, 0, &pOldV, &nOldV);
+      e1->pData[pOldV - e1->node.pData] ^= 0x55;
+      prollyHashRehashDirty(e1->pData, nData, e1->aChunkCV,
+                            prollyHashDirtyRange((int)(pOldV - e1->node.pData), 1), &h2);
+    }
+    prollyCacheStealFinish(&cache, e1, &h2, e1->aChunkCV, nCVs);
+    check("steal: re-keyed under h2 with same pointer",
+          e1->bTransient==0 && cache.nUsed==1 && cache.nByte==cacheBytes(&cache));
+    e2 = prollyCacheGet(&cache, &h2);
+    check("steal: lookup h2 returns stolen entry", e2==e1);
+    prollyCacheRelease(&cache, e2);
+
+    /* Simulate OOM/error after StealBegin: release auto-frees without leak or corruption. */
+    prollyCacheStealBegin(&cache, e1);
+    e1->pData[e1->node.pValData - e1->node.pData] ^= 0xaa;
+    prollyCacheRelease(&cache, e1);
+    check("steal: error abort leaves cache empty and consistent",
+          cache.nUsed==0 && prollyCacheGet(&cache, &h2)==0
+          && cache.nByte==cacheBytes(&cache));
+
+    /* Dedup hit on StealFinish leaves stolen entry transient for clean free. */
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    {
+      u8 k[8], v[64];
+      prollyEncodeIntKey(7, k);
+      memset(v, 0x11, sizeof(v));
+      check("steal dedup: add", prollyNodeBuilderAdd(&b, k, 8, v, sizeof(v))==SQLITE_OK);
+    }
+    check("steal dedup: fin", prollyNodeBuilderFinish(&b, &pData2, &nData)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    pDataDup = (u8*)sqlite3_malloc(nData);
+    check("steal dedup: alloc", pDataDup!=0);
+    memcpy(pDataDup, pData2, nData);
+    prollyHashCompute(pData2, nData, &hDup);
+    pData2[nData - 1] ^= 0x01;
+    prollyHashCompute(pData2, nData, &h1);
+    eDup = prollyCachePutOwned(&cache, &hDup, pDataDup, nData, &rc);
+    e1 = prollyCachePutOwned(&cache, &h1, pData2, nData, &rc);
+    check("steal dedup: both inserted", eDup!=0 && e1!=0 && cache.nUsed==2);
+    prollyCacheStealBegin(&cache, e1);
+    e1->pData[nData - 1] ^= 0x01;
+    prollyCacheStealFinish(&cache, e1, &hDup, 0, 0);
+    check("steal dedup: collided entry stays transient", e1->bTransient==1 && cache.nUsed==1);
+    prollyCacheRelease(&cache, e1);
+    prollyCacheRelease(&cache, eDup);
+    check("steal dedup: accounting exact", cache.nByte==cacheBytes(&cache));
+
+    /* Borrowed entry cannot be stolen in-place, but can be rebound in-place. */
+    check("rebind: open mem store",
+          chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    {
+      ChunkWriteBatch wb;
+      ChunkWriteSlot s1, s2;
+      void *pSeg1 = 0, *pSeg2 = 0;
+      u8 *pTmp = 0; int nTmp = 0;
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+      for(i=0; i<30; i++){
+        u8 k[8], v[96];
+        prollyEncodeIntKey(i + 100, k);
+        memset(v, (u8)(0x40 + i), sizeof(v));
+        check("rebind: add", prollyNodeBuilderAdd(&b, k, 8, v, sizeof(v))==SQLITE_OK);
+      }
+      check("rebind: fin", prollyNodeBuilderFinish(&b, &pTmp, &nTmp)==SQLITE_OK);
+      prollyNodeBuilderFree(&b);
+      chunkStoreWriteBatchInit(&cs, &wb);
+      check("rebind: res1", chunkStoreReserveBatchSlot(&wb, nTmp, &s1)==SQLITE_OK);
+      memcpy(s1.pPayload, pTmp, nTmp);
+      nCVs = prollyHashComputeWithCVs(s1.pPayload, nTmp, &hBor1, aCVs, 16);
+      check("rebind: com1", chunkStoreCommitReservedBatch(&wb, &s1, &hBor1, 1, &pSeg1)==SQLITE_OK);
+      eB = prollyCacheInsertDirectWithCVs(&cache, &hBor1, s1.pPayload, nTmp, pSeg1, 0, aCVs, nCVs, &rc);
+      chunkStoreBorrowRelease(pSeg1);
+      check("rebind: borrowed cannot steal", eB!=0 && prollyCacheCanSteal(&cache, eB)==0);
+
+      check("rebind: res2", chunkStoreReserveBatchSlot(&wb, nTmp, &s2)==SQLITE_OK);
+      pTmp[nTmp - 1] ^= 0x77;
+      memcpy(s2.pPayload, pTmp, nTmp);
+      nCVs2 = prollyHashComputeWithCVs(s2.pPayload, nTmp, &hBor2, aCVs2, 16);
+      check("rebind: com2", chunkStoreCommitReservedBatch(&wb, &s2, &hBor2, 1, &pSeg2)==SQLITE_OK);
+      check("rebind: rebind succeeds in place",
+            prollyCacheRebindBorrowed(&cache, eB, &hBor2, s2.pPayload, nTmp, pSeg2,
+                                      &eB->node, aCVs2, nCVs2)==1);
+      chunkStoreBorrowRelease(pSeg2);
+      sqlite3_free(pTmp);
+      check("rebind: old hash gone, new hash hits same entry",
+            prollyCacheGet(&cache, &hBor1)==0 && cache.nByte==cacheBytes(&cache));
+      e2 = prollyCacheGet(&cache, &hBor2);
+      check("rebind: hBor2 returns eB", e2==eB);
+      prollyCacheRelease(&cache, e2);
+      prollyCacheRelease(&cache, eB);
+    }
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+    check("steal/rebind: zero memory leaks", sqlite3_memory_used()==nBefore);
+  }
   return dlTestSummary();
 }

@@ -447,6 +447,8 @@ static SQLITE_INLINE int skEmitInt64Asc(SortKeyWriter *pW, i64 v){
   }
 }
 
+static const u8 aSortKeyZeroEsc16[16] = {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1};
+
 static SQLITE_INLINE int skEmitVarlenAsc(
   SortKeyWriter *pW, u8 tag, const u8 *pData, u32 nData
 ){
@@ -455,9 +457,7 @@ static SQLITE_INLINE int skEmitVarlenAsc(
   int rc;
   if( nData == 0 ){
     if( (rc = skWriterReserve(pW, 3))!=SQLITE_OK ) return rc;
-    pW->pCur[pW->nPos++] = tag;
-    pW->pCur[pW->nPos++] = 0x00;
-    pW->pCur[pW->nPos++] = 0x00;
+    d = pW->pCur + pW->nPos; d[0] = tag; d[1] = 0; d[2] = 0; pW->nPos += 3;
     return SQLITE_OK;
   }
   if( nData > (u32)INT_MAX - 3 ) return SQLITE_TOOBIG;
@@ -469,8 +469,7 @@ static SQLITE_INLINE int skEmitVarlenAsc(
     d = pW->pCur + pW->nPos;
     if( extra == 0 ){
       d[0] = tag; memcpy(d + 1, pData, nData);
-      d[1 + nData] = 0x00; d[2 + nData] = 0x00;
-      pW->nPos += (int)nData + 3;
+      d[1 + nData] = 0; d[2 + nData] = 0; pW->nPos += (int)nData + 3;
     }else{
       pW->nPos += encodeVarLen(d, tag, pData, nData, SORTKEY_COLL_BINARY);
     }
@@ -479,36 +478,38 @@ static SQLITE_INLINE int skEmitVarlenAsc(
   s = pData; sEnd = pData + nData; d = pW->pCur + pW->nPos;
   *d++ = tag;
   while( s + 8 <= sEnd ){
-    u64 w;
-    memcpy(&w, s, 8);
+    u64 w; memcpy(&w, s, 8);
     if( (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL ) goto has_zero;
-    memcpy(d, &w, 8);
-    s += 8; d += 8;
+    memcpy(d, &w, 8); s += 8; d += 8;
   }
   while( s < sEnd ){
     if( *s == 0x00 ) goto has_zero;
     *d++ = *s++;
   }
-  d[0] = 0x00; d[1] = 0x00;
-  pW->nPos = (int)(d + 2 - pW->pCur);
+  d[0] = 0; d[1] = 0; pW->nPos = (int)(d + 2 - pW->pCur);
   return SQLITE_OK;
 has_zero:
   {
     u32 rem = (u32)(sEnd - s);
-    sqlite3_int64 nRemNeed;
+    sqlite3_int64 nRemNeed = (rem <= 64) ? (sqlite3_int64)rem * 2 + 2
+        : (sqlite3_int64)rem + sortKeyCountZerosSWAR(s, sEnd) + 2;
     pW->nPos = (int)(d - pW->pCur);
-    nRemNeed = (rem <= 64) ? (sqlite3_int64)rem * 2 + 2
-                           : (sqlite3_int64)rem + sortKeyCountZerosSWAR(s, sEnd) + 2;
     if( nRemNeed > INT_MAX - pW->nPos ) return SQLITE_TOOBIG;
     if( (rc = skWriterReserve(pW, (int)nRemNeed))!=SQLITE_OK ) return rc;
     d = pW->pCur + pW->nPos;
-    while( s < sEnd ){
-      u8 b = *s++;
-      *d++ = b;
-      if( b == 0x00 ) *d++ = 0x01;
+    while( s + 8 <= sEnd ){
+      u64 w; memcpy(&w, s, 8);
+      if( w == 0 ){ memcpy(d, aSortKeyZeroEsc16, 16); s += 8; d += 16; }
+      else if( !((w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL) ){
+        memcpy(d, &w, 8); s += 8; d += 8;
+      }else{ break; }
     }
-    d[0] = 0x00; d[1] = 0x00;
-    pW->nPos = (int)(d + 2 - pW->pCur);
+    if( s + 4 <= sEnd ){
+      u32 w4; memcpy(&w4, s, 4);
+      if( w4 == 0 ){ memcpy(d, aSortKeyZeroEsc16, 8); s += 4; d += 8; }
+    }
+    while( s < sEnd ){ u8 b = *s++; *d++ = b; if( b == 0x00 ) *d++ = 0x01; }
+    d[0] = 0; d[1] = 0; pW->nPos = (int)(d + 2 - pW->pCur);
     return SQLITE_OK;
   }
 }
@@ -1049,18 +1050,22 @@ void sortKeyFieldCopy(const SortKeyField *pField, u8 *pOut){
   const u8 *p = pField->pEnc;
   const u8 *pEnd = p + pField->nEnc;
   const u8 zero = pField->desc ? 0xFF : 0x00;
-  if( !pField->desc && pField->nEnc==pField->nData ){
-    if( pField->nData>0 ) memcpy(pOut, p, (size_t)pField->nData);
-    return;
+  if( !pField->desc ){
+    if( pField->nEnc==pField->nData ){
+      if( pField->nData>0 ) memcpy(pOut, p, (size_t)pField->nData);
+      return;
+    }
+    while( p + 16 <= pEnd && memcmp(p, aSortKeyZeroEsc16, 16)==0 ){
+      memset(pOut, 0, 8); p += 16; pOut += 8;
+    }
+    if( p + 8 <= pEnd && memcmp(p, aSortKeyZeroEsc16, 8)==0 ){
+      memset(pOut, 0, 4); p += 8; pOut += 4;
+    }
   }
   while( p<pEnd ){
     u8 b = *p++;
-    if( b==zero ){
-      *pOut++ = 0x00;
-      p++;
-    }else{
-      *pOut++ = pField->desc ? (u8)~b : b;
-    }
+    if( b==zero ){ *pOut++ = 0x00; p++; }
+    else{ *pOut++ = pField->desc ? (u8)~b : b; }
   }
 }
 

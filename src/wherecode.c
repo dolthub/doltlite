@@ -1966,7 +1966,9 @@ Bitmask sqlite3WhereCodeOneLoopStart(
       useRowSet = 1;
       for(j=0; j<pList->nExpr; j++){
         int iVal;
-        if( !sqlite3ExprIsInteger(pList->a[j].pExpr, &iVal, pParse, 0) ){
+        Expr *pItem = pList->a[j].pExpr;
+        if( pItem->op!=TK_VARIABLE
+         && !sqlite3ExprIsInteger(pItem, &iVal, pParse, 0) ){
           useRowSet = 0;
           break;
         }
@@ -1981,9 +1983,19 @@ Bitmask sqlite3WhereCodeOneLoopStart(
       iRowidReg = ++pParse->nMem;
       sqlite3VdbeAddOp2(v, OP_Null, 0, regRowSet);
       for(j=0; j<pList->nExpr; j++){
-        sqlite3ExprIsInteger(pList->a[j].pExpr, &iVal, pParse, 0);
-        sqlite3VdbeAddOp2(v, OP_Integer, iVal, iRowidReg);
-        sqlite3VdbeAddOp2(v, OP_RowSetAdd, regRowSet, iRowidReg);
+        Expr *pItem = pList->a[j].pExpr;
+        if( pItem->op!=TK_VARIABLE
+         && sqlite3ExprIsInteger(pItem, &iVal, pParse, 0) ){
+          sqlite3VdbeAddOp2(v, OP_Integer, iVal, iRowidReg);
+          sqlite3VdbeAddOp2(v, OP_RowSetAdd, regRowSet, iRowidReg);
+        }else{
+          int addrSkip;
+          assert( pItem->op==TK_VARIABLE );
+          sqlite3ExprCode(pParse, pItem, iRowidReg);
+          addrSkip = sqlite3VdbeAddOp2(v, OP_MustBeInt, iRowidReg, 0);
+          sqlite3VdbeAddOp2(v, OP_RowSetAdd, regRowSet, iRowidReg);
+          sqlite3VdbeJumpHere(v, addrSkip);
+        }
       }
       addrNxt = sqlite3VdbeCurrentAddr(v);
       sqlite3VdbeAddOp3(v, OP_RowSetRead, regRowSet, pLevel->addrBrk,

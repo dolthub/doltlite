@@ -204,6 +204,22 @@ INSERT INTO b VALUES(10,'x'),(20,'y'),(30,'z');" >/dev/null 2>&1
     "$("$DOLTLITE" "$TMPROOT/flush_together_$n.db" "$q")"
 done
 
+D="$TMPROOT/scan.db"
+"$DOLTLITE" "$D" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, s TEXT);
+CREATE TABLE w(k TEXT PRIMARY KEY, v INT, s TEXT) WITHOUT ROWID;
+INSERT INTO t VALUES(1,10,'short needle'),(2,20,'x needle ' || hex(zeroblob(1500))),(3,30,'abc');
+INSERT INTO w VALUES('a',10,'short needle'),('b',20,'x needle ' || hex(zeroblob(1500))),('c',30,'abc');
+" >/dev/null 2>&1
+check "long_value_in_rowid_sum_range" "60" \
+  "$("$DOLTLITE" "$D" "SELECT sum(v) FROM t WHERE id BETWEEN 1 AND 3;" 2>&1)"
+check "long_value_in_key_sum_range" "60" \
+  "$("$DOLTLITE" "$D" "SELECT sum(v) FROM w WHERE k BETWEEN 'a' AND 'c';" 2>&1)"
+check "long_value_in_rowid_like_count" "2" \
+  "$("$DOLTLITE" "$D" "SELECT count(*) FROM t WHERE s LIKE '%needle%';" 2>&1)"
+check "long_value_in_key_like_count" "2" \
+  "$("$DOLTLITE" "$D" "SELECT count(*) FROM w WHERE s LIKE '%needle%';" 2>&1)"
+
 echo
 echo "doltlite_overflow: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

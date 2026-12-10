@@ -496,8 +496,7 @@ static int scanTreeForCustomCollation(
                                           &pRecBuf, &nRecBufAlloc, &cmp);
       }
       prollyCacheRelease(pCur->pCur.pCache, pFull);
-      sqlite3_free(pOverflow);
-      pOverflow = 0;
+      sqlite3_free(pOverflow); pOverflow = 0;
       if( rc!=SQLITE_OK ) break;
       if( cmp==0 || pIdxKey->eqSeen ){
         *pFound = 1;
@@ -1282,25 +1281,26 @@ static int indexMovetoCleanPrefixTree(
   }
   {
     ProllyCursorLevel *pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel];
+    const ProllyNode *pNode = &pLevel->pEntry->node;
     const u8 *pSK;
     int nSK;
-    prollyBtreeNodeKeyInline(&pLevel->pEntry->node, pLevel->idx, &pSK, &nSK);
-    if( nSK>=nSortKey && prollyBytesCmpFast(pSK, pSortKey, nSortKey)==0 ){
-      if( nSK==nSortKey || sortKeyByteStartsField(pSK[nSortKey]) ){
-        pIdxKey->eqSeen = 1;
-        *pRes = pIdxKey->default_rc;
-        pCur->eState = CURSOR_VALID;
-        cacheCurrentTreePayloadInline(pCur);
-        if( cursorHasHintInline(pCur, BTREE_SEEK_EQ) ) pCur->eqSeekMatch = 1;
-        *pDone = 1;
-      }
+    int bMatch;
+    int bSeekEq;
+    prollyBtreeNodeKeyInline(pNode, pLevel->idx, &pSK, &nSK);
+    bMatch = (nSK>=nSortKey) && prollyBytesEqFast(pSK, pSortKey, nSortKey);
+    if( nSK>nSortKey && !sortKeyByteStartsField(pSK[nSortKey]) && bMatch ){
       return SQLITE_OK;
     }
-    pIdxKey->eqSeen = 0;
-    *pRes = 1;
+    bSeekEq = cursorHasHintInline(pCur, BTREE_SEEK_EQ);
+    pIdxKey->eqSeen = (u8)bMatch;
+    *pRes = bMatch ? pIdxKey->default_rc : 1;
     pCur->eState = CURSOR_VALID;
-    cacheCurrentTreePayloadInline(pCur);
-    if( cursorHasHintInline(pCur, BTREE_SEEK_EQ) ) pCur->eqSeekMatch = -1;
+    if( bSeekEq ){
+      pCur->eqSeekMatch = (i8)(bMatch ? 1 : -1);
+    }
+    if( !prollyNodeHasZeroValues(pNode) && (bMatch || !bSeekEq) ){
+      cacheCurrentTreePayloadInline(pCur);
+    }
     *pDone = 1;
     return SQLITE_OK;
   }

@@ -20,6 +20,10 @@ BtShared *SQLITE_WSD sqlite3SharedCacheList = 0;
 #include <string.h>
 
 #define SHIM(p) ((PagerShim*)(p))
+typedef struct PagerShimEx {
+  PagerShim base;
+  u8 isMemdb;
+} PagerShimEx;
 
 extern u32 orig_sqlite3PagerDataVersion(Pager *pPager);
 extern sqlite3_file *orig_sqlite3PagerFile(Pager *pPager);
@@ -241,11 +245,7 @@ static void shimPagerCacheStat(Pager *p, int eStat, int reset, u64 *pStat){
   *pStat += n;
 }
 static int shimPagerIsMemdb(Pager *p){
-  const char *z = SHIM(p)->zFilename;
-  if( z==0 ) return 1;
-  if( z[0]=='\0' ) return 1;
-  if( strcmp(z, ":memory:")==0 ) return 1;
-  return 0;
+  return (int)((const PagerShimEx*)p)->isMemdb;
 }
 static int shimPagerLockingMode(Pager *p, int eMode){
   PagerShim *s = SHIM(p);
@@ -566,11 +566,13 @@ PagerShim *pagerShimCreate(
   const char *zFilename,
   sqlite3_file *pFd
 ){
+  PagerShimEx *pEx;
   PagerShim *pShim;
 
-  pShim = (PagerShim*)sqlite3_malloc(sizeof(PagerShim));
-  if( pShim==0 ) return 0;
-  memset(pShim, 0, sizeof(PagerShim));
+  pEx = (PagerShimEx*)sqlite3_malloc(sizeof(PagerShimEx));
+  if( pEx==0 ) return 0;
+  memset(pEx, 0, sizeof(PagerShimEx));
+  pShim = &pEx->base;
   pShim->magic = PAGER_SHIM_MAGIC;
   pShim->pOps = &shimPagerOps;
 
@@ -607,8 +609,10 @@ PagerShim *pagerShimCreate(
   if( pShim->zFilename[0]=='\0'
    || strcmp(pShim->zFilename, ":memory:")==0 ){
     pShim->journalMode = PAGER_JOURNALMODE_MEMORY;
+    pEx->isMemdb = 1;
   }else{
     pShim->journalMode = PAGER_JOURNALMODE_WAL;
+    pEx->isMemdb = 0;
   }
   pShim->eLock        = 0;
   pShim->iDataVersion = 1;
@@ -684,7 +688,10 @@ void sqlite3PagerCacheStat(Pager *pPager, int eStat, int reset, u64 *pStat){
 }
 
 int sqlite3PagerIsMemdb(Pager *pPager){
-  return getPagerOps(pPager)->xIsMemdb(pPager);
+  if( pagerShimIsShim(pPager) ){
+    return (int)((const PagerShimEx*)pPager)->isMemdb;
+  }
+  return orig_sqlite3PagerIsMemdb(pPager);
 }
 
 int sqlite3PagerLockingMode(Pager *pPager, int eMode){

@@ -79,6 +79,9 @@ struct ChunkIndex {
   const ChunkIndexEntry *pBloomFor;
   int nBloomFor;
   u64 bloomTag;
+  u32 *aDir;
+  const ChunkIndexEntry *pDirFor;
+  int nDirFor;
 };
 
 void chunkIndexGetEntries(const ChunkIndex *idx, int *pn, const ChunkIndexEntry **par);
@@ -105,6 +108,8 @@ void csIndexInstallFlat(ChunkIndex*);
 int csReadIndex(struct ChunkStore *cs);
 int csIndexLookup(struct ChunkStore *cs, const ProllyHash *pHash,
                   ChunkIndexEntry *pEntry, int *pFound);
+int csIndexLookupDirect(struct ChunkStore *cs, const ProllyHash *pHash,
+                        ChunkIndexEntry *pEntry, int *pFound);
 void csIndexCacheFree(struct ChunkStore *cs);
 i64 csIndexCacheSetBudget(struct ChunkStore *cs, i64 nByte);
 i64 csIndexCacheBudgetFor(struct ChunkStore *cs, i64 nByte);

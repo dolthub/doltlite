@@ -23,6 +23,9 @@
 **     ROLLBACK
 */
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_stmt_cache.h"
+#endif
 
 #ifndef SQLITE_OMIT_SHARED_CACHE
 /*
@@ -795,6 +798,14 @@ void sqlite3ResetAllSchemasOfConnection(sqlite3 *db){
   if( bExpire )
 #endif
   sqlite3ExpirePreparedStatements(db, 0);
+#ifdef DOLTLITE_PROLLY
+  else{
+    db->iStmtCacheGen++;
+    if( db->pStmtCache ){
+      doltliteStmtCacheFlushIdle(db);
+    }
+  }
+#endif
   db->mDbFlags &= ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk);
   sqlite3VtabUnlockList(db);
   sqlite3BtreeLeaveAll(db);

@@ -29,7 +29,7 @@ case "$("$cc_bin" -dumpmachine)" in
   *) kernels= ;;
 esac
 
-"$cc_bin" -w -O1 -c "$build_dir/sqlite3.c" -o "$tmp/amalgamation.o"
+"$cc_bin" -w -O0 -fstack-usage -c "$build_dir/sqlite3.c" -o "$tmp/amalgamation.o"
 nm "$tmp/amalgamation.o" > "$tmp/symbols"
 for kernel in $kernels; do
   if ! grep -q "T _\{0,1\}doltlite_blake3_hash_many_$kernel\$" "$tmp/symbols"; then
@@ -37,6 +37,15 @@ for kernel in $kernels; do
     exit 1
   fi
   echo "  PASS  amalgamation defines doltlite_blake3_hash_many_$kernel"
+  stack_bytes=$(awk -F '\t' -v kernel="$kernel" '
+    $1 ~ ("_" kernel "$") && $2 > max { max = $2 }
+    END { print max+0 }
+  ' "$tmp/amalgamation.su")
+  if [ "$stack_bytes" -eq 0 ] || [ "$stack_bytes" -gt 32768 ]; then
+    echo "FAIL: $kernel largest unoptimized stack frame is $stack_bytes bytes (expected 1 to 32768)" >&2
+    exit 1
+  fi
+  echo "  PASS  $kernel largest unoptimized stack frame is $stack_bytes bytes"
 done
 # Uppercase nm types are the global ones; a file-local symbol cannot collide.
 if grep " [A-Z] _\{0,1\}blake3_" "$tmp/symbols"; then

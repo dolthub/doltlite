@@ -3282,6 +3282,175 @@ static void testFastCatIdxAndCatalogPatchCache(void){
   check("fastcat_no_leak", sqlite3_memory_used()==memBefore);
 }
 
+static void makeSpoolPseudoHash(ProllyHash *p, u32 seed, int bSamePrefix){
+  u64 x = (u64)seed * 6364136223846793005ULL + 1442695040888963407ULL;
+  int j;
+  for(j=0; j<PROLLY_HASH_SIZE; j++){
+    x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+    p->data[j] = (u8)(x >> 56);
+  }
+  if( bSamePrefix ){
+    p->data[0] = 0xAA;
+    p->data[1] = 0xBB;
+  }
+}
+
+/* Exercises 1-pass & 2-pass adaptive MSB radix sort + insertion sort +
+** adversarial identical-2B-prefix qsort fallback + duplicate max-offset
+** tie-breaking + OOM fallback inside chunk_index_spool.c. */
+static void testSpoolRadixSortDedupAndEdgeCases(void){
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
+  static const int aSizes[] = { 1, 2, 17, 48, 49, 256, 4096, 20000 };
+  int si;
+
+  for(si=0; si<(int)(sizeof(aSizes)/sizeof(aSizes[0])); si++){
+    int n = aSizes[si];
+    ChunkStore cs;
+    ChunkIndexEntry *aRec;
+    ChunkIndexSpool *pSpool = 0;
+    int i, rc, nUniqueExpect = 0, sortedOk = 1, maxOffOk = 1;
+    ProllyHash prev;
+    ChunkIndexEntry e;
+
+    memset(&cs, 0, sizeof(cs));
+    cs.file.pVfs = pVfs;
+    aRec = (ChunkIndexEntry*)sqlite3_malloc64(
+        (sqlite3_uint64)n * sizeof(ChunkIndexEntry));
+    check("spool_radix_alloc", aRec!=0);
+    if( !aRec ) continue;
+
+    /* Inject duplicates with out-of-order offsets so max-offset dedup is tested
+    ** across all paths (insertion, 1-pass radix, 2-pass radix). */
+    for(i=0; i<n; i++){
+      int keyId = (i % 13 == 0 && i > 0) ? (i - 1) : i;
+      makeSpoolPseudoHash(&aRec[i].hash, (u32)(keyId + 1 + si * 100000), 0);
+      aRec[i].offset = (i % 13 == 0 && i > 0)
+                     ? ((i64)(i - 1) * 100 + 50)
+                     : ((i64)i * 100 + 10);
+      aRec[i].size = (i % 13 == 0 && i > 0) ? 999 : 100;
+      if( !(i % 13 == 0 && i > 0) ) nUniqueExpect++;
+    }
+    /* Also inject a lower-offset duplicate AFTER a higher-offset entry so
+    ** order-independence (keeping max offset, not last-seen) is verified. */
+    if( n>=20 ){
+      aRec[19].hash = aRec[5].hash;
+      aRec[19].offset = 1;
+      aRec[19].size = 111;
+      nUniqueExpect--;
+    }
+
+    cs.staging.aRecent = aRec;
+    cs.staging.nRecent = n;
+    rc = csIndexSpoolFromSortedAndRecent(&cs, 0, &pSpool);
+    check("spool_radix_merge_ok", rc==SQLITE_OK && pSpool!=0
+          && csIndexSpoolCount(pSpool)==nUniqueExpect);
+    if( rc==SQLITE_OK && pSpool ){
+      memset(&prev, 0, sizeof(prev));
+      for(i=0; i<csIndexSpoolCount(pSpool); i++){
+        if( csIndexSpoolGet(pSpool, i, &e)!=SQLITE_OK ){ sortedOk = 0; break; }
+        if( i>0 && prollyHashCompare(&prev, &e.hash)>=0 ){ sortedOk = 0; break; }
+        prev = e.hash;
+      }
+      if( n>=20 ){
+        int found = -1;
+        /* Key 12 had a duplicate at i=13 with higher offset 12*100+50, size 999. */
+        rc = csIndexSpoolFind(pSpool, &aRec[12].hash, &found);
+        if( rc!=SQLITE_OK || found<0
+         || csIndexSpoolGet(pSpool, found, &e)!=SQLITE_OK
+         || e.offset!=(i64)12*100+50 || e.size!=999 ){
+          maxOffOk = 0;
+        }
+        /* Key 5 had a duplicate at i=19 with LOWER offset 1: offset 510 must win. */
+        rc = csIndexSpoolFind(pSpool, &aRec[5].hash, &found);
+        if( rc!=SQLITE_OK || found<0
+         || csIndexSpoolGet(pSpool, found, &e)!=SQLITE_OK
+         || e.offset!=(i64)5*100+10 || e.size!=100 ){
+          maxOffOk = 0;
+        }
+      }
+      check("spool_radix_order_and_dedup", sortedOk && maxOffOk);
+    }
+    csIndexSpoolFree(pSpool);
+    sqlite3_free(aRec);
+  }
+
+  /* Adversarial identical 2-byte prefix (200 entries all starting with AA BB),
+  ** forcing byte-0 -> byte-1 -> qsort fallback inside csSpoolSortDedup. */
+  {
+    ChunkIndexSpool *pSpool = 0;
+    ChunkIndexEntry e;
+    ProllyHash prev, dupHash;
+    int i, rc, ok = 1, found = -1;
+
+    rc = csIndexSpoolInit(pVfs, &pSpool);
+    for(i=0; rc==SQLITE_OK && i<200; i++){
+      makeSpoolPseudoHash(&e.hash, (u32)(5000 - i), 1);
+      e.offset = (i64)i * 64 + 8;
+      e.size = 64;
+      if( i==100 ) dupHash = e.hash;
+      rc = csIndexSpoolAdd(pSpool, &e);
+    }
+    if( rc==SQLITE_OK ){
+      e.hash = dupHash;
+      e.offset = 999999;
+      e.size = 777;
+      rc = csIndexSpoolAdd(pSpool, &e);
+    }
+    if( rc==SQLITE_OK ) rc = csIndexSpoolFinish(pSpool);
+    check("spool_radix_adversarial_ok", rc==SQLITE_OK
+          && csIndexSpoolCount(pSpool)==200);
+    if( rc==SQLITE_OK ){
+      memset(&prev, 0, sizeof(prev));
+      for(i=0; i<csIndexSpoolCount(pSpool); i++){
+        if( csIndexSpoolGet(pSpool, i, &e)!=SQLITE_OK ){ ok = 0; break; }
+        if( i>0 && prollyHashCompare(&prev, &e.hash)>=0 ){ ok = 0; break; }
+        prev = e.hash;
+      }
+      if( csIndexSpoolFind(pSpool, &dupHash, &found)!=SQLITE_OK || found<0
+       || csIndexSpoolGet(pSpool, found, &e)!=SQLITE_OK
+       || e.offset!=999999 || e.size!=777 ){
+        ok = 0;
+      }
+      check("spool_radix_adversarial_order", ok);
+    }
+    csIndexSpoolFree(pSpool);
+  }
+
+  /* Benign OOM during csSpoolSortDedupRecent falls back to qsort cleanly. */
+  {
+    ChunkIndexSpool *pSpool = 0;
+    ChunkIndexEntry e;
+    ProllyHash prev;
+    int i, rc, ok = 1;
+
+    rc = csIndexSpoolInit(pVfs, &pSpool);
+    for(i=0; rc==SQLITE_OK && i<300; i++){
+      makeSpoolPseudoHash(&e.hash, (u32)(9000 - i), 0);
+      e.offset = (i64)i * 32 + 4;
+      e.size = 32;
+      rc = csIndexSpoolAdd(pSpool, &e);
+    }
+    gFailMallocCountdown = 1; /* fail aTmp inside csSpoolSortDedupRecent */
+    if( rc==SQLITE_OK ) rc = csIndexSpoolFinish(pSpool);
+    gFailMallocCountdown = 0;
+    check("spool_radix_oom_fallback_ok", rc==SQLITE_OK
+          && csIndexSpoolCount(pSpool)==300);
+    if( rc==SQLITE_OK ){
+      memset(&prev, 0, sizeof(prev));
+      for(i=0; i<csIndexSpoolCount(pSpool); i++){
+        if( csIndexSpoolGet(pSpool, i, &e)!=SQLITE_OK ){ ok = 0; break; }
+        if( i>0 && prollyHashCompare(&prev, &e.hash)>=0 ){ ok = 0; break; }
+        prev = e.hash;
+      }
+      check("spool_radix_oom_fallback_order", ok);
+    }
+    csIndexSpoolFree(pSpool);
+  }
+
+  check("spool_radix_no_leak", sqlite3_memory_used()==memBefore);
+}
+
 int main(void){
   int rc;
 
@@ -3338,6 +3507,7 @@ int main(void){
   testDirectWriteBufBatchCommitDedupOomAndBorrow();
   testInRamCheckpointSpoolMerge();
   testFastCatIdxAndCatalogPatchCache();
+  testSpoolRadixSortDedupAndEdgeCases();
 
   sqlite3_shutdown();
   return dlTestSummary();

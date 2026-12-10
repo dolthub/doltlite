@@ -336,6 +336,51 @@ SELECT dolt_revert('HEAD~1');" >/dev/null
 check_redefined_index "21_revert" "$DB"
 
 echo ""
+echo "--- 22: Autocommit fused IdxDelete verify, savepoints, read-after-delete ---"
+DB="$TMPROOT/22.db"
+vc_oracle_dl "$DB" <<'SQL' >/dev/null
+CREATE TABLE t_int(id INTEGER PRIMARY KEY, k INT, v TEXT);
+CREATE INDEX t_int_k ON t_int(k);
+CREATE INDEX t_int_v ON t_int(v);
+WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200)
+INSERT INTO t_int SELECT i, (i*17)%97, printf('v%03d', i%53) FROM c;
+-- Single-row autocommit UPDATE, no-op delete-then-reinsert, DELETE, INSERT OR REPLACE
+UPDATE t_int SET k = k + 1000 WHERE id = 10;
+UPDATE t_int SET k = k, v = v WHERE id = 11;
+DELETE FROM t_int WHERE id = 12;
+INSERT OR REPLACE INTO t_int VALUES(13, 7777, 'rep');
+-- Text PK table with 7 secondary indexes (> SYNC_MAX_TBL)
+CREATE TABLE t_txt(id TEXT PRIMARY KEY, k1 INT, k2 INT, k3 INT, k4 INT, k5 INT, k6 INT, k7 INT);
+CREATE INDEX tx1 ON t_txt(k1); CREATE INDEX tx2 ON t_txt(k2);
+CREATE INDEX tx3 ON t_txt(k3); CREATE INDEX tx4 ON t_txt(k4);
+CREATE INDEX tx5 ON t_txt(k5); CREATE INDEX tx6 ON t_txt(k6);
+CREATE INDEX tx7 ON t_txt(k7);
+WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<80)
+INSERT INTO t_txt SELECT printf('k%04d', i), i, i+1, i+2, i+3, i+4, i+5, i+6 FROM c;
+UPDATE t_txt SET k1=901, k2=902, k3=903, k4=904, k5=905, k6=906, k7=907 WHERE id='k0025';
+DELETE FROM t_txt WHERE id='k0026';
+-- Savepoint rollback after index UPDATE/DELETE
+BEGIN;
+SAVEPOINT sp1;
+UPDATE t_int SET k = -999 WHERE id = 20;
+DELETE FROM t_int WHERE id = 21;
+ROLLBACK TO sp1;
+RELEASE sp1;
+-- Read-after-delete inside same transaction
+DELETE FROM t_int WHERE id = 22;
+UPDATE t_int SET k = (SELECT count(*) FROM t_int INDEXED BY t_int_k WHERE k >= 0) WHERE id = 23;
+COMMIT;
+SQL
+[ "$(vc_oracle_dl "$DB" "SELECT k FROM t_int INDEXED BY t_int_k WHERE k>=1000 AND id=10;")" = "$(( (10*17)%97 + 1000 ))" ] && vc_oracle_pass "22_ac_update" || vc_oracle_fail "22_ac_update"
+[ "$(vc_oracle_dl "$DB" "SELECT count(*) FROM t_int WHERE id IN (12, 22);")" = "0" ] && vc_oracle_pass "22_ac_and_txn_delete" || vc_oracle_fail "22_ac_and_txn_delete"
+[ "$(vc_oracle_dl "$DB" "SELECT count(*) FROM t_int INDEXED BY t_int_k WHERE k=7777 AND id=13;")" = "1" ] && vc_oracle_pass "22_ac_replace" || vc_oracle_fail "22_ac_replace"
+[ "$(vc_oracle_dl "$DB" "SELECT count(*) FROM t_int INDEXED BY t_int_k WHERE k=-999;")" = "0" ] && vc_oracle_pass "22_sp_rollback_upd" || vc_oracle_fail "22_sp_rollback_upd"
+[ "$(vc_oracle_dl "$DB" "SELECT count(*) FROM t_int WHERE id=21;")" = "1" ] && vc_oracle_pass "22_sp_rollback_del" || vc_oracle_fail "22_sp_rollback_del"
+[ "$(vc_oracle_dl "$DB" "SELECT k1||','||k7 FROM t_txt INDEXED BY tx7 WHERE k7=907;")" = "901,907" ] && vc_oracle_pass "22_many_idx_ac" || vc_oracle_fail "22_many_idx_ac"
+[ "$(vc_oracle_dl "$DB" "SELECT count(*) FROM t_txt WHERE id='k0026';")" = "0" ] && vc_oracle_pass "22_many_idx_del" || vc_oracle_fail "22_many_idx_del"
+[ "$(vc_oracle_dl "$DB" "PRAGMA integrity_check;")" = "ok" ] && vc_oracle_pass "22_integrity" || vc_oracle_fail "22_integrity"
+
+echo ""
 echo "======================================="
 vc_oracle_check_execution
 echo "Results: $pass passed, $fail failed"

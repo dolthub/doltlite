@@ -791,6 +791,7 @@ SRC += \
   $(TOP)/src/prolly_btree_cursor_seek.c \
   $(TOP)/src/prolly_btree_cursor_payload.c \
   $(TOP)/src/prolly_btree_cursor_count.c \
+  $(TOP)/src/prolly_btree_scan.c \
   $(TOP)/src/prolly_btree_mutation.c \
   $(TOP)/src/prolly_btree_row.c \
   $(TOP)/src/prolly_btree_orig.c \
@@ -804,6 +805,8 @@ SRC += \
   $(TOP)/src/pager_shim.c \
   $(TOP)/src/pager_shim.h \
   $(TOP)/src/doltlite_backup.c \
+  $(TOP)/src/doltlite_stmt_cache.c \
+  $(TOP)/src/doltlite_stmt_cache.h \
   $(TOP)/src/sortkey.c \
   $(TOP)/src/sortkey.h
 
@@ -1139,8 +1142,7 @@ FUZZCHECK_OPT += \
   -DSQLITE_STRICT_SUBTYPE=1 \
   -DSQLITE_STATIC_RANDOMJSON
 
-FUZZCHECK_SRC = sqlite3.c \
-   $(TOP)/test/fuzzcheck.c \
+FUZZCHECK_HARNESS = $(TOP)/test/fuzzcheck.c \
    $(TOP)/test/ossfuzz.c \
    $(TOP)/test/fuzzinvariants.c \
    $(TOP)/ext/recover/dbdata.c \
@@ -1159,6 +1161,8 @@ FUZZCHECK_SRC = sqlite3.c \
    $(TOP)/ext/misc/sha1.c \
    $(TOP)/ext/misc/stmtrand.c \
    $(TOP)/ext/misc/strdup.c
+
+FUZZCHECK_SRC = sqlite3.c $(FUZZCHECK_HARNESS)
 
 FUZZCHECK_DEP = sqlite3.h
 DBFUZZ_OPT =
@@ -1566,6 +1570,9 @@ prolly_btree_cursor_seek.o:	$(TOP)/src/prolly_btree_cursor_seek.c $(TOP)/src/pro
 prolly_btree_cursor_count.o:$(TOP)/src/prolly_btree_cursor_count.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor_count.c
 
+prolly_btree_scan.o:	$(TOP)/src/prolly_btree_scan.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_scan.c
+
 prolly_btree_cursor_payload.o:	$(TOP)/src/prolly_btree_cursor_payload.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor_payload.c
 
@@ -1626,6 +1633,9 @@ sortkey.o:	$(TOP)/src/sortkey.c $(TOP)/src/sortkey.h $(DEPS_OBJ_COMMON)
 
 doltlite.o:	$(TOP)/src/doltlite.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite.c
+
+doltlite_stmt_cache.o:	$(TOP)/src/doltlite_stmt_cache.c $(TOP)/src/doltlite_stmt_cache.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_stmt_cache.c
 
 doltlite_core.o:	$(TOP)/src/doltlite_core.c $(TOP)/src/doltlite_test_hooks.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_core.c
@@ -2042,7 +2052,7 @@ doltlite_engine.c:	sqlite3.c
 		--doltlite-external-remotes $(EXTRA_SRC)
 
 libdoltlite.single.o:	sqlite3.h doltlite_engine.c
-	$(T.cc.sqlite) -DDOLTLITE_BLAKE3_SIMD_OBJECTS -c doltlite_engine.c -o $@
+	$(T.cc.sqlite) $(DOLTLITE_ALIGN_FLAGS) -DDOLTLITE_BLAKE3_SIMD_OBJECTS -c doltlite_engine.c -o $@
 
 table.o:	$(TOP)/src/table.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/table.c
@@ -2075,7 +2085,7 @@ vacuum.o:	$(TOP)/src/vacuum.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/vacuum.c
 
 vdbe.o:	$(TOP)/src/vdbe.c $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/vdbe.c
+	$(T.cc.sqlite) $(DOLTLITE_ALIGN_FLAGS) -c $(TOP)/src/vdbe.c
 
 vdbeapi.o:	$(TOP)/src/vdbeapi.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/vdbeapi.c
@@ -2999,6 +3009,7 @@ DOLTLITE_C_TEST_HDRS = \
 
 DOLTLITE_C_TESTS = \
 	ancestor_test$(T.exe) \
+	sqlite_embed_api_test$(T.exe) \
 	sql_transaction_test$(T.exe) \
 	cross_branch_test$(T.exe) \
 	concurrent_write_test$(T.exe) \
@@ -3028,6 +3039,7 @@ DOLTLITE_C_TESTS = \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
+	prolly_btree_scan_test$(T.exe) \
 	scoped_refs_push_test$(T.exe) \
 	remote_chunk_integrity_test$(T.exe) \
 	remote_partial_push_test$(T.exe) \
@@ -3061,6 +3073,7 @@ DOLTLITE_C_TESTS = \
 	crash_recovery_test$(T.exe) \
 	concurrent_branch_test$(T.exe) \
 	concurrent_refs_merge_test$(T.exe) \
+	doltlite_stmt_cache_test$(T.exe) \
 	vc_model_stress_test$(T.exe)
 
 $(DOLTLITE_C_TESTS) doltlite_regression_test_c$(T.exe): $(DOLTLITE_C_TEST_HDRS)
@@ -3081,6 +3094,7 @@ DOLTLITE_C_TESTS_INTERNAL_ARCHIVE = \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
+	prolly_btree_scan_test$(T.exe) \
 	scoped_refs_push_test$(T.exe) \
 	remote_chunk_integrity_test$(T.exe) \
 	dump_test$(T.exe) \
@@ -3310,6 +3324,11 @@ fuzzcheck$(T.exe):	$(FUZZCHECK_SRC) $(FUZZCHECK_DEP) $(TEST_COMPILE_DEP)
 	$(call T.testlink,$(FUZZCHECK_OPT),$(FUZZCHECK_SRC),$(LDFLAGS.libsqlite3))
 fuzzy: fuzzcheck$(T.exe)
 xbin: fuzzcheck$(T.exe)
+
+fuzzcheck-doltlite$(T.exe): $(FUZZCHECK_HARNESS) sqlite3.h libdoltlite$(T.lib)
+	$(T.link) -I. -I$(TOP)/src -I$(TOP)/test -I$(TOP)/ext/recover \
+	  -DSQLITE_CORE -DSQLITE_DECIMAL_MAX_DIGIT=1000 -DSQLITE_OSS_FUZZ \
+	  -o $@ $(FUZZCHECK_HARNESS) libdoltlite$(T.lib) $(LDFLAGS.libsqlite3)
 
 # -fsanitize=... flags for fuzzcheck-asan.
 CFLAGS.fuzzcheck-asan.fsanitize ?= -fsanitize=address
@@ -3545,7 +3564,7 @@ tidy:
 	rm -f *.exp *.vsix pkgIndex.tcl
 	rm -f sqlite3_analyzer$(T.exe) sqlite3_rsync$(T.exe) sqlite3_expert$(T.exe)
 	rm -f mptester$(T.exe) rbu$(T.exe)	srcck1$(T.exe)
-	rm -f fuzzershell$(T.exe) fuzzcheck$(T.exe) sqldiff$(T.exe) dbhash$(T.exe)
+	rm -f fuzzershell$(T.exe) fuzzcheck$(T.exe) fuzzcheck-doltlite$(T.exe) sqldiff$(T.exe) dbhash$(T.exe)
 	rm -f dbfuzz$(T.exe) dbfuzz2$(T.exe)
 	rm -fr dbfuzz2-dir
 	rm -f fuzzcheck-asan$(T.exe) fuzzcheck-ubsan$(T.exe) ossshell$(T.exe)

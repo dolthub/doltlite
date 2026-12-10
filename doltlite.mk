@@ -32,9 +32,9 @@ PROLLY_OBJS = \
               prolly_hash.o prolly_xxhash.o blake3.o blake3_portable.o blake3_dispatch.o $(BLAKE3_SIMD_OBJS) prolly_hashset.o prolly_node.o prolly_cache.o \
               chunk_store.o chunk_store_io.o chunk_store_copy.o chunk_store_lock.o chunk_store_replace.o chunk_store_refs_api.o chunk_store_commit.o chunk_wal.o chunk_refs.o chunk_refs_track.o chunk_recmap.o chunk_refs_map.o chunk_catalog_map.o chunk_index.o chunk_index_spool.o chunk_staging.o chunk_file.o prolly_cursor.o prolly_mutmap.o prolly_chunker.o \
               prolly_mutate.o prolly_mutate_flush.o prolly_overflow.o prolly_addrmap.o prolly_check.o prolly_diff.o prolly_three_way_diff.o prolly_three_way_merge.o \
-              prolly_btree.o prolly_btree_open.o prolly_btree_check.o prolly_btree_catalog.o prolly_btree_catalog_serialize.o prolly_btree_catalog_stage.o prolly_btree_cursor.o prolly_btree_cursor_seek.o prolly_btree_cursor_payload.o prolly_btree_cursor_count.o prolly_btree_mutation.o prolly_btree_row.o \
+              prolly_btree.o prolly_btree_open.o prolly_btree_check.o prolly_btree_catalog.o prolly_btree_catalog_serialize.o prolly_btree_catalog_stage.o prolly_btree_cursor.o prolly_btree_cursor_seek.o prolly_btree_cursor_payload.o prolly_btree_cursor_count.o prolly_btree_scan.o prolly_btree_mutation.o prolly_btree_row.o \
               prolly_btree_orig.o prolly_btree_state.o prolly_btree_session.o prolly_btree_txn.o prolly_btree_savepoint.o prolly_btree_txn_coord.o pager_shim.o doltlite_backup.o sortkey.o \
-              doltlite_chunk_source.o doltlite.o doltlite_core.o doltlite_cmd.o doltlite_add.o doltlite_clean.o doltlite_commit_cmd.o doltlite_sign.o doltlite_reset.o doltlite_merge_cmd.o doltlite_merge_working.o doltlite_cherry_pick.o doltlite_revert.o doltlite_rebase_plan.o doltlite_rebase_replay.o doltlite_rebase.o doltlite_config.o doltlite_commit.o doltlite_ref.o doltlite_log.o doltlite_commit_ancestors.o doltlite_status.o doltlite_merge_status.o \
+              doltlite_chunk_source.o doltlite_stmt_cache.o doltlite.o doltlite_core.o doltlite_cmd.o doltlite_add.o doltlite_clean.o doltlite_commit_cmd.o doltlite_sign.o doltlite_reset.o doltlite_merge_cmd.o doltlite_merge_working.o doltlite_cherry_pick.o doltlite_revert.o doltlite_rebase_plan.o doltlite_rebase_replay.o doltlite_rebase.o doltlite_config.o doltlite_commit.o doltlite_ref.o doltlite_log.o doltlite_commit_ancestors.o doltlite_status.o doltlite_merge_status.o \
               doltlite_diff.o doltlite_diff_table.o doltlite_workspace.o doltlite_branch.o doltlite_branches.o doltlite_checkout.o doltlite_checkout_dot.o doltlite_tag.o doltlite_ancestor.o doltlite_closure.o doltlite_merge.o doltlite_merge_pass1.o doltlite_merge_pass2.o doltlite_merge_predetect.o doltlite_merge_rebuild.o doltlite_merge_rows.o doltlite_merge_vbase.o doltlite_merge_index_key.o doltlite_merge_generated.o doltlite_merge_defaults.o doltlite_merge_schema.o doltlite_merge_ddl_parse.o doltlite_merge_ddl_compose.o doltlite_conflicts.o doltlite_conflicts_table.o doltlite_conflicts_resolve.o doltlite_framed.o doltlite_vtab_util.o \
               doltlite_gc.o doltlite_vacuum_into.o doltlite_chunk_walk.o doltlite_history.o doltlite_at.o doltlite_blame.o doltlite_schema_diff.o doltlite_patch_schema.o doltlite_patch.o doltlite_dump.o doltlite_schemas.o doltlite_diff_stat.o doltlite_record.o \
               doltlite_ignore.o doltlite_docs.o doltlite_nonlocal.o doltlite_engine_stats.o doltlite_tests.o doltlite_hashof.o \
@@ -73,6 +73,19 @@ LIBOBJS0 := $(filter-out vec1.o,$(LIBOBJS0))
 ifeq ($(DOLTLITE_PROLLY),1)
   # A stock build compiles upstream's sources as they are.
   T.cc.sqlite.extras += -Wdeclaration-after-statement
+  # Stabilize hot VDBE/scan loop code alignment on optimized non-size builds.
+  # Skip -Os/-Oz (release CLI size gate), -O0, and wasm/emscripten, and probe
+  # compiler support so older compilers never fail or warn under -Werror.
+  DOLTLITE_ALIGN_FLAGS :=
+  ifeq (,$(filter -Os -Oz -O0,$(CFLAGS)))
+    ifeq (,$(findstring wasm,$(BLAKE3_TARGET_TRIPLE))$(findstring emscripten,$(BLAKE3_TARGET_TRIPLE)))
+      ifeq ($(shell printf 'void f(void){}\n' | $(CC) -x c -O2 -falign-functions=32 -falign-loops=32 -Werror -S - -o - >/dev/null 2>&1 && echo yes),yes)
+        DOLTLITE_ALIGN_FLAGS := -falign-functions=32 -falign-loops=32
+      else ifeq ($(shell printf 'void f(void){}\n' | $(CC) -x c -O2 -falign-functions=32 -Werror -S - -o - >/dev/null 2>&1 && echo yes),yes)
+        DOLTLITE_ALIGN_FLAGS := -falign-functions=32
+      endif
+    endif
+  endif
   LIBOBJS0 := $(filter-out btree.o pager.o wal.o btmutex.o backup.o,$(LIBOBJS0))
   LIBOBJS0 += $(PROLLY_OBJS)
   ifeq ($(DOLTLITE_VEC1),1)

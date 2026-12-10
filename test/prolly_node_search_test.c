@@ -1,4 +1,5 @@
 #include "prolly_node.h"
+#include "prolly_xxhash.h"
 #include "prolly_check.h"
 #include "prolly_cursor.h"
 #include "prolly_cache.h"
@@ -1391,6 +1392,230 @@ static void testFindRunEndGallopEdges(void){
   }
 }
 
+static void testFirstKeyByteAndAuxFlags(void){
+  int bZeroVal;
+  if( sizeof(void*)==8 ){
+    check("prolly_node_zero_growth", sizeof(ProllyNode)==72);
+  }
+  for(bZeroVal = 0; bZeroVal <= 1; bZeroVal++){
+    ProllyNodeBuilder b;
+    ProllyNode nParsed, nTrusted, nFallback;
+    u8 *pData = 0;
+    int nData = 0, i;
+    static const u8 aProbeFirst[4] = { 0x00, 0x14, 0x15, 0x16 };
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(i = 0; i < 40; i++){
+      u8 k[9];
+      u8 v[3] = { 1, 2, 3 };
+      k[0] = 0x15;
+      memset(k + 1, 0, 8);
+      k[1] = (u8)(0x10 + i * 3);
+      k[8] = (u8)(i * 5 + 1);
+      check("fkb_add", prollyNodeBuilderAdd(&b, k, 9, v, bZeroVal ? 0 : 3)==SQLITE_OK);
+    }
+    check("fkb_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("fkb_parse", prollyNodeParse(&nParsed, pData, nData)==SQLITE_OK);
+    prollyNodeInitFromTrusted(&nTrusted, pData, nData);
+
+    check("fkb_prefix_len", nParsed.commonPrefixLen==1 && nTrusted.commonPrefixLen==1);
+    check("fkb_first_byte",
+          (nParsed.auxFlags & PROLLY_NODE_AUX_FIRST_BYTE)!=0
+          && nParsed.firstKeyByte==0x15
+          && (nTrusted.auxFlags & PROLLY_NODE_AUX_FIRST_BYTE)!=0
+          && nTrusted.firstKeyByte==0x15);
+    if( bZeroVal ){
+      check("fkb_zero_val_flag",
+            (nParsed.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)!=0
+            && (nTrusted.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)!=0);
+    }else{
+      check("fkb_nonzero_val_flag",
+            (nParsed.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0
+            && (nTrusted.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+    }
+
+    /* Simulate a spliced node where auxFlags==0: search & runEnd must still match. */
+    nFallback = nParsed;
+    nFallback.auxFlags = 0;
+    nFallback.firstKeyByte = 0x99; /* must be ignored when AUX_FIRST_BYTE is clear */
+
+    search(&nParsed, (const u8*)"", 0);
+    search(&nTrusted, (const u8*)"", 0);
+    search(&nFallback, (const u8*)"", 0);
+    for(i = 0; i < 4; i++){
+      u8 probe[9];
+      int eP = 0, eT = 0, eF = 0, rP, rT, rF;
+      probe[0] = aProbeFirst[i];
+      prollyEncodeIntKey(40, probe + 1);
+      search(&nParsed, probe, 9);
+      search(&nTrusted, probe, 9);
+      search(&nFallback, probe, 9);
+      rP = prollyNodeFindRunEnd(&nParsed, 0, probe, 9, &eP);
+      rT = prollyNodeFindRunEnd(&nTrusted, 0, probe, 9, &eT);
+      rF = prollyNodeFindRunEnd(&nFallback, 0, probe, 9, &eF);
+      check("fkb_run_end_match", rP==rT && rP==rF && eP==eT && eP==eF);
+    }
+
+    /* Transitioning between all-zero values and non-zero values via spliceReplace
+    ** succeeds and reparsing the new buffer flips auxFlags cleanly. */
+    if( bZeroVal ){
+      u8 *pOut = 0;
+      int nOut = 0;
+      u64 dirty = 0;
+      ProllyNode nSplicedP, nSplicedT;
+      int rc = prollyNodeSpliceLeafReplace(&nParsed, PROLLY_NODE_BLOBKEY, 0,
+                                           (const u8*)"abc", 3, &pOut, &nOut, &dirty);
+      check("fkb_splice_zero_to_nonzero_ok", rc==SQLITE_OK && pOut!=0);
+      if( rc==SQLITE_OK && pOut!=0 ){
+        check("fkb_splice_reparse_ok", prollyNodeParse(&nSplicedP, pOut, nOut)==SQLITE_OK);
+        prollyNodeInitFromTrusted(&nSplicedT, pOut, nOut);
+        check("fkb_splice_nonzero_aux_parsed",
+              (nSplicedP.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)==0
+           && (nSplicedP.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+        check("fkb_splice_nonzero_aux_trusted",
+              (nSplicedT.auxFlags & PROLLY_NODE_AUX_ZERO_VALUES)==0
+           && (nSplicedT.auxFlags & PROLLY_NODE_AUX_NONZERO_VALS)!=0);
+      }
+      sqlite3_free(pOut);
+    }
+
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+}
+
+static void checkNodesEqual(const char *zLabel, const ProllyNode *a, const ProllyNode *b){
+  check(zLabel,
+        a->pData==b->pData && a->nData==b->nData && a->nDataPhys==b->nDataPhys
+     && a->nValuePrefix==b->nValuePrefix && a->level==b->level
+     && a->flags==b->flags && a->nItems==b->nItems
+     && a->fixedKeyLen==b->fixedKeyLen
+     && a->commonPrefixLen==b->commonPrefixLen
+     && a->minKeyLen==b->minKeyLen
+     && a->firstKeyByte==b->firstKeyByte && a->auxFlags==b->auxFlags
+     && a->pKeyOff==b->pKeyOff && a->pValOff==b->pValOff
+     && a->pKeyData==b->pKeyData && a->pValData==b->pValData
+     && a->pSubtreeCounts==b->pSubtreeCounts);
+}
+
+static void testParseBorrowedEquivalenceAndCorrupt(void){
+  ProllyNodeBuilder b;
+  ProllyNode nParse, nBorrow;
+  u8 *pData = 0;
+  int nData = 0, i, rc;
+  u8 badShort[4] = { 'b', 'a', 'd', '!' };
+
+  /* Empty leaf: INTKEY and BLOBKEY */
+  for(i=0; i<2; i++){
+    u8 fl = i==0 ? PROLLY_NODE_INTKEY : PROLLY_NODE_BLOBKEY;
+    prollyNodeBuilderInit(&b, 0, fl);
+    check("pb_empty_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("pb_empty_parse", prollyNodeParse(&nParse, pData, nData)==SQLITE_OK);
+    check("pb_empty_borrow", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_OK);
+    checkNodesEqual("pb_empty_eq", &nParse, &nBorrow);
+    sqlite3_free(pData); pData = 0;
+    prollyNodeBuilderFree(&b);
+  }
+
+  /* INTKEY leaf + internal with subtree counts */
+  for(i=0; i<2; i++){
+    int j;
+    u8 lvl = (u8)i;
+    prollyNodeBuilderInit(&b, lvl, PROLLY_NODE_INTKEY);
+    for(j=0; j<64; j++){
+      u8 k[8], v[20];
+      prollyEncodeIntKey(j * 3 + 1, k);
+      memset(v, (u8)(j + 1), sizeof(v));
+      if( lvl>0 ){
+        check("pb_int_addc", prollyNodeBuilderAddWithCount(&b, k, 8, v, 20, (u64)(j+10))==SQLITE_OK);
+      }else{
+        check("pb_int_add", prollyNodeBuilderAdd(&b, k, 8, v, (j%3)==0 ? 0 : 12)==SQLITE_OK);
+      }
+    }
+    check("pb_int_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("pb_int_parse", prollyNodeParse(&nParse, pData, nData)==SQLITE_OK);
+    check("pb_int_borrow", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_OK);
+    checkNodesEqual("pb_int_eq", &nParse, &nBorrow);
+    /* Corrupt totalKeyBytes on INTKEY must be rejected */
+    pData[8 + 64 * 4] ^= 0x04;
+    check("pb_int_corrupt_keybytes", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);
+    sqlite3_free(pData); pData = 0;
+    prollyNodeBuilderFree(&b);
+  }
+
+  /* BLOBKEY variable-length keys (8..128B, zero-val and nonzero-val) */
+  for(i=0; i<2; i++){
+    int j;
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+    for(j=0; j<48; j++){
+      u8 k[128], v[16];
+      int nk = 8 + (j % 5) * 24 + (j & 3);
+      if( nk > 128 ) nk = 128;
+      memset(k, 0x42, (size_t)nk);
+      k[nk - 2] = (u8)(j >> 8);
+      k[nk - 1] = (u8)(j & 0xff);
+      memset(v, (u8)j, sizeof(v));
+      check("pb_blob_add", prollyNodeBuilderAdd(&b, k, nk, v, i==0 ? 0 : 16)==SQLITE_OK);
+    }
+    check("pb_blob_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("pb_blob_parse", prollyNodeParse(&nParse, pData, nData)==SQLITE_OK);
+    check("pb_blob_borrow", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_OK);
+    checkNodesEqual("pb_blob_eq", &nParse, &nBorrow);
+
+    /* Reject truncated, bad magic, bad nData, nonzero first offset, non-monotonic keyOff */
+    check("pb_corrupt_short", prollyNodeParseBorrowed(&nBorrow, badShort, 4)==SQLITE_CORRUPT);
+    check("pb_corrupt_ndata", prollyNodeParseBorrowed(&nBorrow, pData, nData - 1)==SQLITE_CORRUPT);
+    pData[0] ^= 0xff;
+    check("pb_corrupt_magic", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);
+    pData[0] ^= 0xff;
+    pData[8] = 1;
+    check("pb_corrupt_koff0", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);
+    pData[8] = 0;
+    /* Make keyOff[2] < keyOff[1] */
+    PROLLY_PUT_U32(pData + 8 + 2 * 4, 0);
+    rc = prollyNodeParseBorrowed(&nBorrow, pData, nData);
+    check("pb_corrupt_nonmono_koff", rc==SQLITE_CORRUPT);
+    sqlite3_free(pData); pData = 0;
+    prollyNodeBuilderFree(&b);
+  }
+}
+
+static void testXXH32Straddle16Exact(void){
+#if PROLLY_HAS_SIMD_XXH32
+  static const int aCases[][4] = {
+    { 16, 31, 32, 33 },
+    { 31, 32, 31, 32 },
+    { 32, 31, 33, 31 },
+    { 17, 32, 48, 65 },
+    { 16, 47, 48, 128 },
+    { 64, 16, 35, 99 },
+  };
+  u8 aBuf[4][128];
+  int c, j, k;
+  for(j=0; j<4; j++){
+    for(k=0; k<128; k++){
+      aBuf[j][k] = (u8)((j * 53 + k * 31 + 17) & 0xff);
+    }
+  }
+  for(c=0; c<(int)(sizeof(aCases)/sizeof(aCases[0])); c++){
+    u32 seed;
+    for(seed=0; seed<3; seed++){
+      u32 s = seed==0 ? 0U : (seed==1 ? 0x12345678U : 0xDEADBEEFU);
+      u32 aOut[4], aRef[4];
+      prollyXXH32x4Straddle16(
+          aBuf[0], aCases[c][0], aBuf[1], aCases[c][1],
+          aBuf[2], aCases[c][2], aBuf[3], aCases[c][3], s, aOut);
+      for(j=0; j<4; j++){
+        aRef[j] = prollyXXH32(aBuf[j], aCases[c][j], s);
+      }
+      check("xxh32_straddle16_exact",
+            aOut[0]==aRef[0] && aOut[1]==aRef[1]
+         && aOut[2]==aRef[2] && aOut[3]==aRef[3]);
+    }
+  }
+#endif
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1403,6 +1628,9 @@ int main(void){
   testKeys(1024, 64);
   testFixedKeyBlobSearch();
   testSearchBlobVarWordHoist();
+  testFirstKeyByteAndAuxFlags();
+  testParseBorrowedEquivalenceAndCorrupt();
+  testXXH32Straddle16Exact();
   testFindRunEndAndBuilderAddRun();
   testFindRunEndPrefixAndWordPaths();
   testFindRunEndFixedLongTies();
