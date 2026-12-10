@@ -2138,7 +2138,7 @@ static int runPairCaseCheck(
   /* Force streamingMerge via a 3rd no-op delete of a sentinel key. */
   rc = prollyMutMapInit(&streamMap, isInt);
   if( rc!=SQLITE_OK ) return rc;
-  encodeIntKey((i64)0x7ffffffffffffff0LL, dummyKey);
+  prollyEncodeIntKey((i64)0x7ffffffffffffff0LL, dummyKey);
   rc = prollyMutMapDelete(&streamMap, pDelItem->aKey, pDelItem->nKey,
                           isInt ? prollyDecodeIntKey(pDelItem->aKey) : 0);
   if( rc==SQLITE_OK ){
@@ -2148,7 +2148,7 @@ static int runPairCaseCheck(
   }
   if( rc==SQLITE_OK ){
     rc = prollyMutMapDelete(&streamMap, dummyKey, 8,
-                            (i64)0x7ffffffffffffff0LL);
+                            isInt ? (i64)0x7ffffffffffffff0LL : 0);
   }
   if( rc==SQLITE_OK ){
     memset(&mut, 0, sizeof(mut));
@@ -3218,6 +3218,212 @@ static void test_simd_xxh32_and_weibull_window4(void){
   check("prollyLeafInsertKeepsShapeFast matches prollyNodeHasSameChunkShape", nBadFast==0);
 }
 
+static void verifyCanonicalRoot(
+  const char *zTag, ChunkStore *pCs, ProllyCache *pCache,
+  const ProllyHash *pRoot, u8 flags
+){
+  ProllyCursor cur;
+  ProllyChunker ch;
+  ProllyHash refRoot;
+  int res = 0, rc;
+  prollyCursorInit(&cur, pCs, pCache, pRoot, flags);
+  check(zTag, prollyChunkerInitWithCache(&ch, pCs, pCache, flags)==SQLITE_OK);
+  rc = prollyCursorFirst(&cur, &res);
+  while( rc==SQLITE_OK && prollyCursorIsValid(&cur) ){
+    const u8 *pK, *pV;
+    int nK, nV;
+    prollyCursorKey(&cur, &pK, &nK);
+    prollyCursorValue(&cur, &pV, &nV);
+    rc = prollyChunkerAdd(&ch, pK, nK, pV, nV);
+    if( rc==SQLITE_OK ) rc = prollyCursorNext(&cur);
+  }
+  prollyCursorClose(&cur);
+  if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+  prollyChunkerGetRoot(&ch, &refRoot);
+  prollyChunkerFree(&ch);
+  check(zTag, rc==SQLITE_OK && prollyHashCompare(pRoot, &refRoot)==0);
+}
+
+/* Verify: (1) >256-CV leaf batches retain aChunkCV on every >1KB leaf,
+** (2) level-1 root deferred patched L1 resolves canonically,
+** (3) level>=2 bulk streamingMerge (nEntries>=1024, bNoLeafCache=1) with
+**     variable-length value edits + inserts/deletes + batched patched L1s
+**     produces 100% bit-identical Merkle roots and caches patched L1 CVs. */
+static void test_cv_pool_bulk_streaming_and_batched_l1(void){
+  /* 1. Large leaf batch (>256 CVs) retains aChunkCV on all >1KB leaves. */
+  {
+    ChunkStore cs;
+    ProllyCache cache;
+    ProllyMutMap mm;
+    ProllyHash root;
+    ProllyCacheEntry *pRootE = 0;
+    u8 key[8], val[200];
+    int i, nChecked = 0, nMissingCV = 0;
+
+    check("cv_pool: open cs", chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    check("cv_pool: init cache", prollyCacheInit(&cache, 32*1024*1024)==SQLITE_OK);
+    check("cv_pool: init mm", prollyMutMapInit(&mm, 1)==SQLITE_OK);
+    for(i=0; i<6000; i++){
+      prollyEncodeIntKey(i, key);
+      memset(val, (u8)(i & 0xff), sizeof(val));
+      check("cv_pool: ins", prollyMutMapInsert(&mm, key, 8, i, val, sizeof(val))==SQLITE_OK);
+    }
+    check("cv_pool: order", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+    check("cv_pool: buildDirect",
+          prollyChunkerBuildFromEditsDirect(&cs, &cache, PROLLY_NODE_INTKEY, &mm, &root)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+
+    pRootE = prollyCacheGet(&cache, &root);
+    check("cv_pool: root cached level>=2", pRootE!=0 && pRootE->node.level>=2);
+    if( pRootE ){
+      int k;
+      for(k=0; k<(int)pRootE->node.nItems; k++){
+        ProllyHash h1;
+        ProllyCacheEntry *pE1;
+        prollyNodeChildHash(&pRootE->node, k, &h1);
+        pE1 = prollyCacheGet(&cache, &h1);
+        if( !pE1 ) continue;
+        if( pE1->node.level==1 ){
+          int m;
+          for(m=0; m<(int)pE1->node.nItems; m++){
+            ProllyHash h0;
+            ProllyCacheEntry *pE0;
+            prollyNodeChildHash(&pE1->node, m, &h0);
+            pE0 = prollyCacheGet(&cache, &h0);
+            if( pE0 && pE0->node.nData>1024 ){
+              int expect = (pE0->node.nData + 1023) >> 10;
+              nChecked++;
+              if( !pE0->aChunkCV || (int)pE0->nChunkCV!=expect ) nMissingCV++;
+            }
+            if( pE0 ) prollyCacheRelease(&cache, pE0);
+          }
+        }
+        prollyCacheRelease(&cache, pE1);
+      }
+      prollyCacheRelease(&cache, pRootE);
+    }
+    check("cv_pool: checked >100 leaves and 0 dropped CVs", nChecked>100 && nMissingCV==0);
+
+    /* 2. Bulk variable-length replace via streamingMerge (nEntries>=1024, bNoLeafCache=1)
+    ** + batched patched L1s. */
+    {
+      ProllyMutMap mm2;
+      ProllyMutator mut;
+      u8 vVar[220];
+      check("bulk_l1: init mm2", prollyMutMapInit(&mm2, 1)==SQLITE_OK);
+      for(i=0; i<6000; i+=3){
+        int nV = (i % 2==0) ? 201 : 199;
+        prollyEncodeIntKey(i, key);
+        memset(vVar, (u8)((i + 7) & 0xff), (size_t)nV);
+        check("bulk_l1: ins2", prollyMutMapInsert(&mm2, key, 8, i, vVar, nV)==SQLITE_OK);
+      }
+      memset(&mut, 0, sizeof(mut));
+      mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root;
+      mut.pEdits = &mm2; mut.flags = PROLLY_NODE_INTKEY;
+      check("bulk_l1: flush var-len", prollyMutateFlush(&mut)==SQLITE_OK);
+      prollyMutMapFree(&mm2);
+      verifyCanonicalRoot("bulk_l1: canonical after var-len bulk merge",
+                          &cs, &cache, &mut.newRoot, PROLLY_NODE_INTKEY);
+      /* Verify patched L1 nodes cached with valid CVs. */
+      pRootE = prollyCacheGet(&cache, &mut.newRoot);
+      if( pRootE && pRootE->node.level==2 ){
+        int k, nL1CV = 0;
+        for(k=0; k<(int)pRootE->node.nItems; k++){
+          ProllyHash h1;
+          ProllyCacheEntry *pE1;
+          prollyNodeChildHash(&pRootE->node, k, &h1);
+          pE1 = prollyCacheGet(&cache, &h1);
+          if( pE1 ){
+            if( pE1->node.nData<=1024 || pE1->aChunkCV!=0 ) nL1CV++;
+            prollyCacheRelease(&cache, pE1);
+          }
+        }
+        check("bulk_l1: patched L1s cached with CVs", nL1CV==(int)pRootE->node.nItems);
+      }
+      if( pRootE ) prollyCacheRelease(&cache, pRootE);
+      root = mut.newRoot;
+    }
+
+    /* 3. Mixed bulk streamingMerge (var-len replace + deletes + inserts, nEntries > 1024)
+    ** exercising both patched-L1 batching AND abort-to-mergeLeaf transitions. */
+    {
+      ProllyMutMap mm3;
+      ProllyMutator mut;
+      u8 vVar[220];
+      check("bulk_mix: init mm3", prollyMutMapInit(&mm3, 1)==SQLITE_OK);
+      for(i=0; i<6000; i+=3){
+        prollyEncodeIntKey(i, key);
+        if( i % 99 == 0 ){
+          check("bulk_mix: del", prollyMutMapDelete(&mm3, key, 8, i)==SQLITE_OK);
+        }else{
+          int nV = (i % 5==0) ? 202 : 198;
+          memset(vVar, (u8)((i + 19) & 0xff), (size_t)nV);
+          check("bulk_mix: rep", prollyMutMapInsert(&mm3, key, 8, i, vVar, nV)==SQLITE_OK);
+        }
+      }
+      for(i=6000; i<6200; i++){
+        prollyEncodeIntKey(i, key);
+        memset(vVar, (u8)(i & 0xff), 200);
+        check("bulk_mix: newins", prollyMutMapInsert(&mm3, key, 8, i, vVar, 200)==SQLITE_OK);
+      }
+      memset(&mut, 0, sizeof(mut));
+      mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root;
+      mut.pEdits = &mm3; mut.flags = PROLLY_NODE_INTKEY;
+      check("bulk_mix: flush mixed", prollyMutateFlush(&mut)==SQLITE_OK);
+      prollyMutMapFree(&mm3);
+      verifyCanonicalRoot("bulk_mix: canonical after mixed bulk merge",
+                          &cs, &cache, &mut.newRoot, PROLLY_NODE_INTKEY);
+    }
+
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+  }
+
+  /* 4. Single-L1 root (level==1) patched L1 -> canonicalRootFromSingleChild resolution. */
+  {
+    ChunkStore cs;
+    ProllyCache cache;
+    ProllyChunker ch;
+    ProllyHash root0;
+    ProllyMutMap mm;
+    ProllyMutator mut;
+    ProllyCacheEntry *pRootE;
+    u8 key[8], val[120];
+    int i;
+
+    check("l1_root: open cs", chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    check("l1_root: init cache", prollyCacheInit(&cache, 4*1024*1024)==SQLITE_OK);
+    check("l1_root: init ch", prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY)==SQLITE_OK);
+    for(i=0; i<300; i++){
+      prollyEncodeIntKey(i, key);
+      memset(val, (u8)(i & 0xff), 100);
+      check("l1_root: add", prollyChunkerAdd(&ch, key, 8, val, 100)==SQLITE_OK);
+    }
+    check("l1_root: fin", prollyChunkerFinish(&ch)==SQLITE_OK);
+    prollyChunkerGetRoot(&ch, &root0);
+    prollyChunkerFree(&ch);
+    pRootE = prollyCacheGet(&cache, &root0);
+    check("l1_root: is level 1", pRootE!=0 && pRootE->node.level==1);
+    if( pRootE ) prollyCacheRelease(&cache, pRootE);
+
+    check("l1_root: init mm", prollyMutMapInit(&mm, 1)==SQLITE_OK);
+    for(i=10; i<300; i+=25){
+      prollyEncodeIntKey(i, key);
+      memset(val, (u8)((i + 3) & 0xff), 101);
+      check("l1_root: ins", prollyMutMapInsert(&mm, key, 8, i, val, 101)==SQLITE_OK);
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root0;
+    mut.pEdits = &mm; mut.flags = PROLLY_NODE_INTKEY;
+    check("l1_root: flush", prollyMutateFlush(&mut)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+    verifyCanonicalRoot("l1_root: canonical after level-1 patched root",
+                        &cs, &cache, &mut.newRoot, PROLLY_NODE_INTKEY);
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+  }
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -3315,5 +3521,6 @@ int main(void){
   }
 
   test_simd_xxh32_and_weibull_window4();
+  test_cv_pool_bulk_streaming_and_batched_l1();
   return dlTestSummary();
 }

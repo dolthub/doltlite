@@ -16,6 +16,7 @@
 typedef struct ProllyChunker ProllyChunker;
 typedef struct ProllyChunkerLevel ProllyChunkerLevel;
 typedef struct ProllyChunkerLeaf ProllyChunkerLeaf;
+typedef struct ProllyChunkerL1 ProllyChunkerL1;
 
 struct ProllyChunkerLevel {
   ProllyNodeBuilder builder;
@@ -26,6 +27,7 @@ struct ProllyChunkerLevel {
 
 struct ProllyChunkerLeaf {
   u8 *pData;
+  u8 *pHashDst;
   int nData;
   int iItem;
   u8 bCache;
@@ -36,12 +38,21 @@ struct ProllyChunkerLeaf {
   u64 dirtyMask;
 };
 
+struct ProllyChunkerL1 {
+  u8 *pData;
+  int nData;
+  int iItem;
+  ProllyCacheEntry *pOldEntry;
+  u64 dirtyMask;
+};
+
 /* Leaves whose hashes are still zero in the level-1 builder. They are hashed
 ** together, SIMD lanes filled across nodes, before that builder is read. */
 struct ProllyChunker {
   ChunkStore *pStore;
   ProllyCache *pCache;
   u8 flags;
+  u8 bNoLeafCache;
   int nLevels;
   ProllyChunkerLevel aLevel[PROLLY_CURSOR_MAX_DEPTH];
   ProllyHash root;
@@ -49,6 +60,10 @@ struct ProllyChunker {
   int nLeaf;
   int nLeafAlloc;
   int nLeafCVs;
+  u8 *pCVPool;
+  ProllyChunkerL1 *aL1;
+  int nL1;
+  int nL1Alloc;
   ChunkWriteBatch leafBatch;
 };
 
@@ -81,7 +96,7 @@ int prollyChunkerAddLeafNode(ProllyChunker *ch,
                              u8 *pData, int nData, u64 nItems,
                              ProllyCacheEntry *pOldEntry,
                              u64 dirtyMask, int bKeepParsed);
-int prollyChunkerReserveLeafSlot(ProllyChunker *ch, int nData, u8 *pDirectL1,
+int prollyChunkerReserveLeafSlot(ProllyChunker *ch, int nData,
                                  ChunkWriteSlot *pSlot);
 int prollyChunkerAddDirectLeaf(ProllyChunker *ch,
                                const u8 *pKey, int nKey,
@@ -92,7 +107,8 @@ int prollyChunkerDeferPatchedLeaf(ProllyChunker *ch, u8 *pL1Data, int slotOff,
                                   u8 *pData, int nData,
                                   ProllyCacheEntry *pOldEntry,
                                   u64 dirtyMask, int bKeepParsed);
-int prollyChunkerDeferPatchedDirectLeaf(ProllyChunker *ch, int slotOff,
+int prollyChunkerDeferPatchedDirectLeaf(ProllyChunker *ch,
+                                        u8 *pL1Data, int slotOff,
                                         const ChunkWriteSlot *pSlot,
                                         ProllyCacheEntry *pOldEntry,
                                         u64 dirtyMask, int bKeepParsed);
