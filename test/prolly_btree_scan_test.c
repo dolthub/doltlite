@@ -1250,6 +1250,293 @@ static void testFlushPendingForCountOom(void){
   dlTestRemoveDb(zDb);
 }
 
+static void testCountEqPrefixInLeaf(void){
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/test_scan_eqprefix.db";
+  sqlite3 *db = 0;
+  char sql[256];
+  int i;
+
+  dlTestRemoveDb(zDb);
+  check("eqp: open", dlOpenDb(zDb, &db, 5000)==SQLITE_OK);
+  check("eqp: schema", dlExecSql(db,
+    "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, s TEXT);"
+    "CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER, s TEXT);"
+    "CREATE INDEX b_k ON b(k);"
+    "CREATE INDEX b_k_desc ON b(k DESC);"
+    "CREATE INDEX b_s_nc ON b(s COLLATE NOCASE);"
+    "CREATE TABLE w(k INTEGER, id INTEGER, v TEXT, PRIMARY KEY(k, id)) WITHOUT ROWID;"
+  )==SQLITE_OK);
+
+  /* Empty table equi-join */
+  checkI64("eqp: empty join",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b ON a.k=b.k;", -1), 0);
+
+  check("eqp: begin seed", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  /* Multi-leaf run: 600 rows with k=42, plus singletons, NULLs, wide 9B/18B ints */
+  for(i=1; i<=600; i++){
+    sqlite3_snprintf(sizeof(sql), sql,
+      "INSERT INTO b VALUES(%d, 42, 'v%04d');", i, i);
+    check("eqp: ins b 42", dlExecSql(db, sql)==SQLITE_OK);
+  }
+  for(i=1; i<=20; i++){
+    sqlite3_snprintf(sizeof(sql), sql,
+      "INSERT INTO b VALUES(%d, %d, 's%d');", 1000+i, i, i);
+    check("eqp: ins b single", dlExecSql(db, sql)==SQLITE_OK);
+  }
+  check("eqp: ins b special", dlExecSql(db,
+    "INSERT INTO b VALUES"
+    " (2001, NULL, 'Alpha'), (2002, NULL, 'ALPHA'), (2003, NULL, 'alpha'),"
+    " (2004, 9007199254740992, 'w1'), (2005, 9007199254740992, 'w2'),"
+    " (2006, 9007199254740993, 'w3'),"
+    " (2007, -9007199254740992, 'w4'), (2008, -9007199254740992, 'w5'),"
+    " (2009, -9007199254740993, 'w6');"
+    "INSERT INTO a VALUES"
+    " (1, 1, 'alpha'), (2, 42, 'ALPHA'), (3, 999, 'missing'),"
+    " (4, NULL, 'alpha'), (5, 9007199254740992, 'w'),"
+    " (6, 9007199254740993, 'w'), (7, -9007199254740992, 'w'),"
+    " (8, -9007199254740993, 'w'), (9, 42, 'dup');"
+  )==SQLITE_OK);
+  for(i=1; i<=200; i++){
+    sqlite3_snprintf(sizeof(sql), sql,
+      "INSERT INTO w VALUES(%d, %d, 'w%d');", (i<=150 ? 42 : i), i, i);
+    check("eqp: ins w", dlExecSql(db, sql)==SQLITE_OK);
+  }
+  check("eqp: commit seed", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* Clean committed index: exercises multi-leaf + singleton + miss + wide int */
+  checkI64("eqp: join all",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k ON a.k=b.k;", -1),
+           1 + 600 + 0 + 0 + 2 + 1 + 2 + 1 + 600);
+  checkI64("eqp: join IS NULL",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k ON a.k IS b.k;", -1),
+           1 + 600 + 0 + 3 + 2 + 1 + 2 + 1 + 600);
+  checkI64("eqp: join wide 2^53",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k ON a.k=b.k WHERE a.id=5;", -1), 2);
+  checkI64("eqp: join wide 2^53+1",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k ON a.k=b.k WHERE a.id=6;", -1), 1);
+  checkI64("eqp: join wide -2^53",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k ON a.k=b.k WHERE a.id=7;", -1), 2);
+  checkI64("eqp: join wide -2^53-1",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k ON a.k=b.k WHERE a.id=8;", -1), 1);
+  checkI64("eqp: join DESC idx",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k_desc ON a.k=b.k;", -1),
+           1 + 600 + 2 + 1 + 2 + 1 + 600);
+  checkI64("eqp: join NOCASE idx",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_s_nc ON a.s=b.s COLLATE NOCASE WHERE a.id=1;", -1),
+           3);
+  checkI64("eqp: join WITHOUT ROWID prefix",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN w ON a.k=w.k WHERE a.id IN (2,9);", -1),
+           300);
+
+  /* Non-BTREE_SEEK_EQ SeekGE + IdxGT miss skip (range lower/upper) */
+  checkI64("eqp: range miss",
+           dlQueryInt64(db, "SELECT count(*) FROM b INDEXED BY b_k WHERE k>=500 AND k<=500;", -1), 0);
+
+  /* Uncommitted mutation on b forces SQLITE_NOTFOUND fallback and exact count */
+  check("eqp: begin mut", dlExecSql(db,
+    "BEGIN; INSERT INTO b VALUES(9999, 42, 'pending');")==SQLITE_OK);
+  checkI64("eqp: join with pending",
+           dlQueryInt64(db, "SELECT count(*) FROM a JOIN b INDEXED BY b_k ON a.k=b.k WHERE a.id=2;", -1),
+           601);
+  check("eqp: rollback mut", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+
+  /* Direct C API unit tests for sqlite3BtreeProllyCountEqPrefixInLeaf */
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    Table *pTabB = 0;
+    Index *pIdxK = 0;
+    BtCursor *pCur = 0;
+    i64 cnt = -1;
+    int bDone = -1;
+    int rc;
+
+    /* NULL cursor */
+    check("eqp: null cur", sqlite3BtreeProllyCountEqPrefixInLeaf(0, &cnt, &bDone)==SQLITE_NOTFOUND);
+
+    sqlite3_mutex_enter(db->mutex);
+    sqlite3BtreeEnterAll(db);
+    pTabB = sqlite3FindTable(db, "b", "main");
+    if( pTabB ){
+      for(pIdxK=pTabB->pIndex; pIdxK; pIdxK=pIdxK->pNext){
+        if( sqlite3StrICmp(pIdxK->zName, "b_k")==0 ) break;
+      }
+    }
+    pCur = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+    check("eqp: found b_k", pTabB!=0 && pIdxK!=0 && pCur!=0);
+    if( pTabB && pIdxK && pCur ){
+      /* IntKey cursor must return SQLITE_NOTFOUND */
+      memset(pCur, 0, (size_t)sqlite3BtreeCursorSize());
+      rc = sqlite3BtreeCursor(pBt, pTabB->tnum, 0, 0, pCur);
+      check("eqp: open int cur", rc==SQLITE_OK);
+      check("eqp: int cur notfound",
+            sqlite3BtreeProllyCountEqPrefixInLeaf(pCur, &cnt, &bDone)==SQLITE_NOTFOUND);
+      sqlite3BtreeCloseCursor(pCur);
+
+      /* Clean index cursor: without hint -> SQLITE_NOTFOUND; with hint -> full multi-leaf count */
+      {
+        KeyInfo *pKI = (KeyInfo*)sqlite3DbMallocZero(db, sizeof(KeyInfo) + 2*sizeof(CollSeq*));
+        UnpackedRecord *pRec = 0;
+        if( pKI ){
+          pKI->db = db;
+          pKI->enc = SQLITE_UTF8;
+          pKI->nKeyField = 1;
+          pKI->nAllField = 2;
+          pKI->aSortFlags = (u8*)sqlite3DbMallocZero(db, 2);
+          memset(pCur, 0, (size_t)sqlite3BtreeCursorSize());
+          rc = sqlite3BtreeCursor(pBt, pIdxK->tnum, 0, pKI, pCur);
+          check("eqp: open idx cur", rc==SQLITE_OK);
+          /* Unpositioned cursor -> SQLITE_NOTFOUND */
+          check("eqp: invalid cur notfound",
+                sqlite3BtreeProllyCountEqPrefixInLeaf(pCur, &cnt, &bDone)==SQLITE_NOTFOUND);
+          /* Seek with BTREE_SEEK_EQ on k=42 and walk all leaves */
+          sqlite3BtreeCursorHintFlags(pCur, BTREE_SEEK_EQ);
+          pRec = sqlite3VdbeAllocUnpackedRecord(pKI);
+          if( pRec ){
+            int res = 0;
+            i64 total = 0;
+            int nLeaves = 0;
+            pRec->nField = 1;
+            pRec->default_rc = 1;
+            pRec->aMem[0].flags = MEM_Int;
+            pRec->aMem[0].u.i = 42;
+            pRec->eqSeen = 0;
+            rc = sqlite3BtreeIndexMoveto(pCur, pRec, &res);
+            check("eqp: seek 42 ok", rc==SQLITE_OK && pRec->eqSeen==1);
+            for(;;){
+              i64 nLeaf = 0;
+              bDone = 0;
+              rc = sqlite3BtreeProllyCountEqPrefixInLeaf(pCur, &nLeaf, &bDone);
+              check("eqp: leaf count ok", rc==SQLITE_OK);
+              total += nLeaf;
+              nLeaves++;
+              if( bDone ) break;
+              rc = sqlite3BtreeNext(pCur, 0);
+              if( rc==SQLITE_DONE ) break;
+              check("eqp: next leaf ok", rc==SQLITE_OK);
+            }
+            checkI64("eqp: direct 600 count", total, 600);
+            check("eqp: spanned >1 leaf", nLeaves>=2);
+            /* Calling again on the now-positioned non-matching entry returns count=0, bDone=1 */
+            rc = sqlite3BtreeProllyCountEqPrefixInLeaf(pCur, &cnt, &bDone);
+            check("eqp: nonmatch ok", rc==SQLITE_OK && cnt==0 && bDone==1);
+            sqlite3DbFree(db, pRec);
+          }
+          sqlite3BtreeCloseCursor(pCur);
+          sqlite3DbFree(db, pKI->aSortFlags);
+          sqlite3DbFree(db, pKI);
+        }
+      }
+    }
+    sqlite3_free(pCur);
+    sqlite3BtreeLeaveAll(db);
+    sqlite3_mutex_leave(db->mutex);
+  }
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
+static void runSorterSuiteOnDb(sqlite3 *db, const char *zTag, int bForceSpill){
+  char sql[256];
+  char label[64];
+  int i;
+
+  if( bForceSpill ){
+    check("sort: small cache", dlExecSql(db,
+      "PRAGMA temp_store=FILE; PRAGMA cache_size=5;")==SQLITE_OK);
+  }
+  check("sort: schema", dlExecSql(db,
+    "CREATE TABLE st(id INTEGER PRIMARY KEY, k INTEGER, r REAL, s TEXT, b BLOB, m);"
+    "CREATE TABLE st_u(id INTEGER PRIMARY KEY, v TEXT);"
+  )==SQLITE_OK);
+
+  check("sort: begin", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  for(i=0; i<320; i++){
+    int kVal = (i % 17) - 5;
+    sqlite3_snprintf(sizeof(sql), sql,
+      "INSERT INTO st VALUES(%d, %d, %d.25, printf('row_%%04d_%%080c', %d, 'x'), zeroblob(%d), %s);",
+      i + 1, kVal, (i % 9) - 4, (i % 40), (i % 12),
+      (i % 7)==0 ? "NULL" : ((i % 7)==1 ? "0" : ((i % 7)==2 ? "1" :
+      ((i % 7)==3 ? "100000" : ((i % 7)==4 ? "5000000000" :
+      ((i % 7)==5 ? "3.14159" : "'mixtxt'"))))));
+    check("sort: ins st", dlExecSql(db, sql)==SQLITE_OK);
+    sqlite3_snprintf(sizeof(sql), sql,
+      "INSERT INTO st_u VALUES(%d, 'uniq_%04d');", i + 1, 500 - i);
+    check("sort: ins st_u", dlExecSql(db, sql)==SQLITE_OK);
+  }
+  /* Edge serial types: empty string, >200B text (2B varint), >17KB text (3B varint), large ints, NULL */
+  check("sort: ins edges", dlExecSql(db,
+    "INSERT INTO st VALUES"
+    " (901, NULL, NULL, NULL, NULL, NULL),"
+    " (902, 0, 0.0, '', X'', 0),"
+    " (903, 1, -1.5, replace(hex(zeroblob(150)),'0','a'), X'010203', 1),"
+    " (904, 127, 2.5, replace(hex(zeroblob(9000)),'0','z'), X'ff', -9223372036854775807),"
+    " (905, 32767, 3.5, 'short', X'', 9223372036854775807);"
+  )==SQLITE_OK);
+  check("sort: commit", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: order s", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT s FROM st ORDER BY s);", -1), 325);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: order k", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT k FROM st ORDER BY k);", -1), 325);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: order m mixed", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT m FROM st ORDER BY m);", -1), 325);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: order r real", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT r FROM st ORDER BY r);", -1), 325);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: distinct s", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT DISTINCT s FROM st ORDER BY s);", -1), 45);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: distinct b", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT DISTINCT b FROM st ORDER BY b);", -1), 15);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: groupby k", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT sum(c) FROM (SELECT k, count(*) AS c FROM st GROUP BY k ORDER BY k);", -1), 325);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: groupby s", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT sum(c) FROM (SELECT s, count(*) AS c FROM st GROUP BY s ORDER BY s);", -1), 325);
+  /* Correlated subquery with GROUP BY sorter reset */
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: corr subq", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT sum((SELECT count(*) FROM (SELECT DISTINCT s FROM st WHERE id BETWEEN a.id AND a.id+5 ORDER BY s)))"
+    " FROM st a WHERE a.id<=10;", -1), 60);
+
+  /* CREATE UNIQUE INDEX: tests OP_SorterCompare reading previous regRecord after SorterNext */
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: uniq idx ok", zTag);
+  check(label, dlExecSql(db, "CREATE UNIQUE INDEX st_u_v ON st_u(v);")==SQLITE_OK);
+  sqlite3_snprintf(sizeof(label), label, "sort[%s]: uniq idx dup", zTag);
+  check(label, dlExecSql(db, "CREATE UNIQUE INDEX st_s_dup ON st(s);")==SQLITE_CONSTRAINT);
+}
+
+static void testSorterDirectAndZeroCopy(void){
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/test_scan_sorter.db";
+  const char *zSpillDb = DOLTLITE_TEST_TMPDIR "/test_scan_sorter_spill.db";
+  sqlite3 *db = 0;
+
+  /* 1. :memory: (bump-slab pSlabs path) */
+  check("sort_mem: open", dlOpenDb(":memory:", &db, 0)==SQLITE_OK);
+  runSorterSuiteOnDb(db, "mem", 0);
+  sqlite3_close(db);
+
+  /* 2. On-disk file DB (aMemory arena path) */
+  dlTestRemoveDb(zDb);
+  check("sort_file: open", dlOpenDb(zDb, &db, 5000)==SQLITE_OK);
+  runSorterSuiteOnDb(db, "file", 0);
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+
+  /* 3. On-disk file DB with tiny cache_size forcing PMA spill (bUsePMA=1 fallback) */
+  dlTestRemoveDb(zSpillDb);
+  check("sort_spill: open", dlOpenDb(zSpillDb, &db, 5000)==SQLITE_OK);
+  runSorterSuiteOnDb(db, "spill", 1);
+  sqlite3_close(db);
+  dlTestRemoveDb(zSpillDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -1268,6 +1555,8 @@ int main(void){
   testFaultDeferredVerifyAndMissingTable();
   testLegacyV1AndCorruptSubtreeCounts();
   testFlushPendingForCountOom();
+  testCountEqPrefixInLeaf();
+  testSorterDirectAndZeroCopy();
 
   return dlTestSummary();
 }
