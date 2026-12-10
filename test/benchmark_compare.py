@@ -11,6 +11,22 @@ from collections import defaultdict
 import remote_perf
 import speedtest1_compare
 
+SUITE_DISPLAY_ORDER = (
+    "int",
+    "textpk",
+    "compositepk",
+    "blobpk",
+    "speedtest1",
+    "vc",
+)
+
+
+def suite_sort_key(suite):
+    try:
+        return (SUITE_DISPLAY_ORDER.index(suite), suite)
+    except ValueError:
+        return (len(SUITE_DISPLAY_ORDER), suite)
+
 @dataclasses.dataclass(frozen=True)
 class Result:
     suite: str
@@ -556,7 +572,7 @@ def render(
             "|---|---:|---:|---|",
         ]
     )
-    for suite in sorted(suites):
+    for suite in sorted(suites, key=suite_sort_key):
         group = suites[suite]
         ratio = analysis["suite_ratios"][suite]
         if suite in analysis["suite_failures"]:
@@ -591,7 +607,7 @@ def render(
             )
         )
 
-    for suite in sorted(suites):
+    for suite in sorted(suites, key=suite_sort_key):
         lines.extend(
             [
                 "",
