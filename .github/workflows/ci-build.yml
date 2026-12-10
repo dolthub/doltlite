@@ -111,7 +111,7 @@ jobs:
     timeout-minutes: 20
     env:
       CC: clang
-      CFLAGS: -O1 -g -Werror -Wno-comment -fprofile-instr-generate -fcoverage-mapping
+      CFLAGS: -O1 -g -Werror -Wno-comment -fprofile-instr-generate -fcoverage-mapping -fprofile-update=atomic -mllvm -runtime-counter-relocation
       LDFLAGS: -fprofile-instr-generate
 
     steps:
