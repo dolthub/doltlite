@@ -602,6 +602,92 @@ int sqlite3BtreeCountIndexRange(
   return pCur->pCurOps->xCountIndexRange(db, pCur, pLower, pUpper, pnEntry);
 }
 
+int sqlite3BtreeProllyCountEqPrefixInLeaf(
+  BtCursor *pCur,
+  i64 *pnCount,
+  int *pbDone
+){
+  struct TableEntry *pTE;
+  ProllyCursorLevel *pLevel;
+  const ProllyNode *pNode;
+  const u8 *pProbe;
+  int nProbe;
+  int startIdx;
+  int idx;
+  int nItems;
+
+  *pnCount = 0;
+  *pbDone = 0;
+
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey ){
+    return SQLITE_NOTFOUND;
+  }
+  if( pCur->eState!=CURSOR_VALID
+   || pCur->mmActive
+   || pCur->pBtree->bHasDeferredVerify
+   || (pCur->hints & BTREE_SEEK_EQ)==0
+   || pCur->nEqProbeSortKey<=0
+   || pCur->pSeekSortKey==0
+   || pCur->pKeyInfo==0
+   || pCur->pCachedKeyInfo!=pCur->pKeyInfo
+   || (pCur->keyInfoFlags & CUR_KI_ALL_BINARY_ASC)==0
+   || (pCur->isTableRoot
+       && pCur->nEqProbeKeyField>(int)pCur->pKeyInfo->nKeyField)
+   || pCur->pCur.eState!=PROLLY_CURSOR_VALID
+  ){
+    return SQLITE_NOTFOUND;
+  }
+  pTE = cursorTableEntry(pCur);
+  if( (pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
+   || (pTE && pTE->pPending
+       && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending))
+   || !(pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel])->pEntry
+   || pLevel->pEntry->node.level!=0
+   || pLevel->idx<0
+   || pLevel->idx>=pLevel->pEntry->node.nItems
+  ){
+    return SQLITE_NOTFOUND;
+  }
+  pNode = &pLevel->pEntry->node;
+  nItems = pNode->nItems;
+  startIdx = pLevel->idx;
+
+  pProbe = pCur->pSeekSortKey;
+  nProbe = pCur->nEqProbeSortKey;
+
+  idx = startIdx;
+  while( idx<nItems ){
+    const u8 *pSK;
+    int nSK;
+    prollyBtreeNodeKeyInline(pNode, idx, &pSK, &nSK);
+    if( nSK<nProbe || !prollyBytesEqFast(pSK, pProbe, nProbe) ){
+      break;
+    }
+    if( nSK>nProbe && !sortKeyByteStartsField(pSK[nProbe]) ){
+      break;
+    }
+    idx++;
+  }
+
+  *pnCount = (i64)(idx - startIdx);
+  if( idx<nItems ){
+    *pbDone = 1;
+    if( idx!=startIdx ){
+      pLevel->idx = idx;
+      CLEAR_CACHED_PAYLOAD(pCur);
+      CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
+    }
+  }else{
+    *pbDone = 0;
+    if( nItems - 1 != startIdx ){
+      pLevel->idx = nItems - 1;
+      CLEAR_CACHED_PAYLOAD(pCur);
+      CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
+    }
+  }
+  return SQLITE_OK;
+}
+
 i64 prollyBtCursorRowCountEst(BtCursor *pCur){
   struct TableEntry *pTE;
   ProllyCursor *pProllyCur = &pCur->pCur;

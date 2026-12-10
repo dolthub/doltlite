@@ -768,6 +768,35 @@ static int makeSorterRecord(
   return regOut;
 }
 
+#ifdef DOLTLITE_PROLLY
+#ifndef OPFLAG_SORTER_DIRECT
+#define OPFLAG_SORTER_DIRECT 0x04
+#endif
+/*
+** Tag an immediately preceding OP_Column when it feeds a 1-column
+** affinity-free OP_MakeRecord -> OP_SorterInsert and both intermediate
+** registers are dead after OP_SorterInsert.
+*/
+static void doltliteMarkSorterDirectColumn(
+  Parse *pParse,
+  Vdbe *v,
+  int regVal,
+  int regRecord
+){
+  int addrIns = sqlite3VdbeCurrentAddr(v) - 1;
+  if( addrIns>=2 && !pParse->db->mallocFailed ){
+    VdbeOp *pCol = sqlite3VdbeGetOp(v, addrIns - 2);
+    VdbeOp *pMk = sqlite3VdbeGetOp(v, addrIns - 1);
+    VdbeOp *pIns = sqlite3VdbeGetOp(v, addrIns);
+    if( pCol->opcode==OP_Column && pCol->p3==regVal && pCol->p5==0
+     && pMk->opcode==OP_MakeRecord && pMk->p1==regVal && pMk->p2==1
+     && pMk->p3==regRecord && pMk->p4.z==0 && pMk->p5==0
+     && pIns->opcode==OP_SorterInsert && pIns->p2==regRecord ){
+      pCol->p5 |= OPFLAG_SORTER_DIRECT;
+    }
+  }
+}
+#endif
 /*
 ** Generate code that will push the record in registers regData
 ** through regData+nData-1 onto the sorter.
@@ -909,6 +938,12 @@ static void pushOntoSorter(
   }
   sqlite3VdbeAddOp4Int(v, op, pSort->iECursor, regRecord,
                        regBase+nOBSat, nBase-nOBSat);
+#ifdef DOLTLITE_PROLLY
+  if( op==OP_SorterInsert && nOBSat==0 && iLimit==0
+   && nBase==1 && pSort->pDeferredRowLoad==0 ){
+    doltliteMarkSorterDirectColumn(pParse, v, regBase, regRecord);
+  }
+#endif
   if( iSkip ){
     sqlite3VdbeChangeP2(v, iSkip,
          pSort->labelOBLopt ? pSort->labelOBLopt : sqlite3VdbeCurrentAddr(v));
@@ -9994,6 +10029,11 @@ int sqlite3Select(
         sqlite3VdbeScanStatusCounters(v, addrExp, 0, sqlite3VdbeCurrentAddr(v));
         sqlite3VdbeAddOp3(v, OP_MakeRecord, regBase, nCol, regRecord);
         sqlite3VdbeAddOp2(v, OP_SorterInsert, pAggInfo->sortingIdx, regRecord);
+#ifdef DOLTLITE_PROLLY
+        if( nCol==1 ){
+          doltliteMarkSorterDirectColumn(pParse, v, regBase, regRecord);
+        }
+#endif
         sqlite3VdbeScanStatusRange(v, addrExp, sqlite3VdbeCurrentAddr(v)-2, -1);
         sqlite3ReleaseTempReg(pParse, regRecord);
         sqlite3ReleaseTempRange(pParse, regBase, nCol);

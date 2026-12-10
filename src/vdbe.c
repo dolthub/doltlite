@@ -4698,6 +4698,34 @@ op_column_restart:
   */
   assert( p2<pC->nHdrParsed );
   assert( rc==SQLITE_OK );
+#ifdef DOLTLITE_PROLLY
+  if( (pOp->p5 & OPFLAG_SORTER_DIRECT)!=0
+   && pC->szRow>=aOffset[p2+1]
+   && t!=7 && t!=10 && t!=11
+   && !(db->flags & SQLITE_StmtScanStatus)
+  ){
+    int nData = (int)(aOffset[p2+1] - aOffset[p2]);
+    if( nData <= db->aLimit[SQLITE_LIMIT_LENGTH] - 6 ){
+      VdbeCursor *pSortCsr = p->apCsr[pOp[2].p1];
+      assert( pOp[1].opcode==OP_MakeRecord && pOp[1].p1==pOp->p3
+           && pOp[1].p2==1 && pOp[1].p4.z==0 && pOp[1].p5==0 );
+      assert( pOp[2].opcode==OP_SorterInsert && pOp[2].p2==pOp[1].p3 );
+      assert( pSortCsr!=0 && isSorter(pSortCsr) );
+      rc = sqlite3VdbeSorterWriteSingleField(
+          pSortCsr, t, pC->aRow + aOffset[p2], nData);
+      if( rc==SQLITE_OK ){
+        sqlite3VdbeIncrWriteCounter(p, pSortCsr);
+        pOp += 2;
+        break;
+      }
+      if( rc!=SQLITE_NOTFOUND ){
+        if( rc==SQLITE_NOMEM ) goto no_mem;
+        goto abort_due_to_error;
+      }
+      rc = SQLITE_OK;
+    }
+  }
+#endif
   pDest = &aMem[pOp->p3];
   memAboutToChange(p, pDest);
   assert( sqlite3VdbeCheckMemInvariants(pDest) );
@@ -4785,6 +4813,16 @@ op_column_restart:
           if( p5 && (p5==OPFLAG_TYPEOFARG || (t&1)==0
                      || p5==OPFLAG_BYTELENARG) ){
             sqlite3VdbeSerialGet((u8*)sqlite3CtypeMap, t, pDest);
+            break;
+          }
+          if( pC->eCurType==CURTYPE_PSEUDO && pC->sorterPinned
+           && pOp[1].opcode==OP_Compare ){
+            static const u16 aEphemFlag[] = {
+              MEM_Blob|MEM_Ephem, MEM_Str|MEM_Ephem
+            };
+            if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) goto too_big;
+            pDest->z = (char*)zData;
+            pDest->flags = aEphemFlag[t&1];
             break;
           }
         }
@@ -6826,6 +6864,20 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
 #ifdef SQLITE_TEST
   sqlite3_search_count++;
 #endif
+#ifdef DOLTLITE_PROLLY
+  if( !pC->isTable && !eqOnly && oc==OP_SeekGE && res>0 && r.eqSeen==0
+   && pOp[1].opcode==OP_IdxGT
+   && pOp[1].p1==pOp->p1
+   && pOp[1].p3==pOp->p3
+   && pOp[1].p4.i==pOp->p4.i
+   && pOp[1].p5==0
+  ){
+    VdbeBranchTaken(0, 2);
+    pOp++;
+    VdbeBranchTaken(1, 2);
+    goto jump_to_p2;
+  }
+#endif
   if( oc>=OP_SeekGE ){  assert( oc==OP_SeekGE || oc==OP_SeekGT );
     if( res<0 || (res==0 && oc==OP_SeekGT) ){
       res = 0;
@@ -6877,6 +6929,86 @@ seek_not_found:
     goto jump_to_p2;
   }else if( eqOnly ){
     assert( pOp[1].opcode==OP_IdxLT || pOp[1].opcode==OP_IdxGT );
+#ifdef DOLTLITE_PROLLY
+    if( oc==OP_SeekGE
+     && pOp[1].opcode==OP_IdxGT
+     && pOp[1].p1==pOp->p1
+     && pOp[1].p2==pOp->p2
+     && pOp[1].p3==pOp->p3
+     && pOp[1].p4.i==pOp->p4.i
+     && pOp[1].p5==0
+     && pOp[2].opcode==OP_AggStep1
+     && pOp[2].p1==0
+     && pOp[2].p4type==P4_FUNCCTX
+     && *(const u8*)(pOp[2].p4.pCtx->pOut + 1)==1
+     && pOp[3].opcode==OP_Next
+     && pOp[3].p1==pOp->p1
+     && pOp[3].p2==(int)(&pOp[1] - aOp)
+     && pOp->p2==(int)(&pOp[4] - aOp)
+     && !(db->flags & SQLITE_StmtScanStatus)
+    ){
+      Mem *pAcc = &aMem[pOp[2].p3];
+      if( pAcc->flags==MEM_Int || pAcc->flags==MEM_Null ){
+        i64 nAdded = 0;
+        int bDone = 0;
+        int rcEq = SQLITE_OK;
+        for(;;){
+          i64 nLeaf = 0;
+          rcEq = sqlite3BtreeProllyCountEqPrefixInLeaf(
+              pC->uc.pCursor, &nLeaf, &bDone);
+          if( rcEq!=SQLITE_OK ) break;
+          nAdded += nLeaf;
+          if( bDone ) break;
+          if( AtomicLoad(&db->u1.isInterrupted) ){
+            rc = SQLITE_INTERRUPT;
+            goto abort_due_to_error;
+          }
+          rcEq = sqlite3BtreeNext(pC->uc.pCursor, 0);
+          if( rcEq==SQLITE_DONE ){
+            rcEq = SQLITE_OK;
+            bDone = 1;
+            break;
+          }
+          if( rcEq!=SQLITE_OK ) break;
+        }
+        if( rcEq==SQLITE_OK && bDone ){
+          if( nAdded>0 ){
+            if( pAcc->flags==MEM_Null ){
+              pAcc->flags = MEM_Int;
+              pAcc->u.i = nAdded;
+            }else{
+              pAcc->u.i += nAdded;
+            }
+#ifdef SQLITE_DEBUG
+            pAcc->uTemp = 0x1122e0e3;
+#endif
+          }
+          pC->cacheStatus = CACHE_STALE;
+          pC->idxRowidCacheValid = 0;
+          pOp += 3;
+          break;
+        }
+        if( rcEq!=SQLITE_NOTFOUND ){
+          rc = rcEq;
+          goto abort_due_to_error;
+        }
+        if( nAdded>0 ){
+          if( pAcc->flags==MEM_Null ){
+            pAcc->flags = MEM_Int;
+            pAcc->u.i = nAdded;
+          }else{
+            pAcc->u.i += nAdded;
+          }
+#ifdef SQLITE_DEBUG
+          pAcc->uTemp = 0x1122e0e3;
+#endif
+          pC->cacheStatus = CACHE_STALE;
+          pC->idxRowidCacheValid = 0;
+          break;
+        }
+      }
+    }
+#endif
     pOp++; /* Skip the OP_IdxLt or OP_IdxGT that follows */
   }
   break;
@@ -8029,6 +8161,11 @@ case OP_SorterData: {       /* ncycle */
   assert( pOp->p1>=0 && pOp->p1<p->nCursor );
   if( rc ) goto abort_due_to_error;
   p->apCsr[pOp->p3]->cacheStatus = CACHE_STALE;
+#ifdef DOLTLITE_PROLLY
+  if( p->apCsr[pOp->p3]->eCurType==CURTYPE_PSEUDO ){
+    p->apCsr[pOp->p3]->sorterPinned = (u8)((pOut->flags & MEM_Ephem)!=0);
+  }
+#endif
   break;
 }
 
@@ -8242,6 +8379,7 @@ case OP_NullRow: {
   pC->cacheStatus = CACHE_STALE;
 #ifdef DOLTLITE_PROLLY
   pC->idxRowidCacheValid = 0;
+  pC->sorterPinned = 0;
 #endif
   if( pC->eCurType==CURTYPE_BTREE ){
     assert( pC->uc.pCursor!=0 );

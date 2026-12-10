@@ -3001,6 +3001,148 @@ int sqlite3VdbeSorterWrite(
   return rc;
 }
 
+#ifdef DOLTLITE_PROLLY
+/*
+** Fast path for fused OP_Column -> OP_MakeRecord(1 col, no affinity) ->
+** OP_SorterInsert: encode a single-column SQLite record directly into the
+** sorter's in-memory arena (aMemory or bump-slab pSlabs) in a single copy.
+** Returns SQLITE_NOTFOUND when a PMA flush or per-record malloc is required,
+** letting the caller fall back to the standard opcode sequence.
+*/
+int sqlite3VdbeSorterWriteSingleField(
+  const VdbeCursor *pCsr,
+  u32 serialType,
+  const u8 *zData,
+  int nData
+){
+  VdbeSorter *pSorter;
+  SorterRecord *pNew;
+  u8 *pOut;
+  int nTypeLen;
+  int nHdr;
+  int nRec;
+  i64 nReq;
+  i64 nPMA;
+
+  assert( pCsr->eCurType==CURTYPE_SORTER );
+  pSorter = pCsr->uc.pSorter;
+  assert( pSorter );
+  if( nData<0 || nData>0x3fffffff ) return SQLITE_NOTFOUND;
+
+  if( serialType<0x80 ){
+    nTypeLen = 1;
+  }else if( serialType<0x4000 ){
+    nTypeLen = 2;
+  }else{
+    nTypeLen = sqlite3VarintLen(serialType);
+  }
+  nHdr = 1 + nTypeLen;
+  nRec = nHdr + nData;
+  nReq = (i64)nRec + (i64)sizeof(SorterRecord);
+  nPMA = (i64)nRec + (i64)sqlite3VarintLen(nRec);
+
+  if( pSorter->list.aMemory ){
+    i64 nMin = (i64)pSorter->iMemory + nReq;
+    if( pSorter->mxPmaSize && nMin > pSorter->mxPmaSize ){
+      return SQLITE_NOTFOUND;
+    }
+    if( nMin > pSorter->nMemory ){
+      u8 *aNew;
+      sqlite3_int64 nNew = 2 * (sqlite3_int64)pSorter->nMemory;
+      int iListOff = -1;
+      if( pSorter->list.pList ){
+        iListOff = (int)((u8*)pSorter->list.pList - pSorter->list.aMemory);
+      }
+      while( nNew < nMin ) nNew = nNew*2;
+      if( pSorter->mxPmaSize && nNew > pSorter->mxPmaSize ){
+        nNew = pSorter->mxPmaSize;
+      }
+      if( nNew < nMin ) nNew = nMin;
+      aNew = sqlite3Realloc(pSorter->list.aMemory, nNew);
+      if( !aNew ) return SQLITE_NOMEM_BKPT;
+      if( iListOff>=0 ){
+        pSorter->list.pList = (SorterRecord*)&aNew[iListOff];
+      }
+      pSorter->list.aMemory = aNew;
+      pSorter->nMemory = (int)nNew;
+    }
+    pNew = (SorterRecord*)&pSorter->list.aMemory[pSorter->iMemory];
+    pSorter->iMemory += (int)ROUND8(nReq);
+    if( pSorter->list.pList ){
+      pNew->u.iNext = (int)((u8*)(pSorter->list.pList) - pSorter->list.aMemory);
+    }
+  }else if( pSorter->mxPmaSize==0 && sqlite3GlobalConfig.bSmallMalloc==0 ){
+    i64 nAlloc = ROUND8(nReq);
+    SorterSlab *pSlab = pSorter->list.pSlabs;
+    if( pSlab && (i64)(pSlab->nCap - pSlab->nUsed) >= nAlloc ){
+      pNew = (SorterRecord*)(((u8*)pSlab) + SORTER_SLAB_HDR + pSlab->nUsed);
+      pSlab->nUsed += (int)nAlloc;
+    }else{
+      pNew = vdbeSorterSlabAlloc(&pSorter->list, nAlloc);
+      if( pNew==0 ) return SQLITE_NOMEM_BKPT;
+    }
+    pNew->u.pNext = pSorter->list.pList;
+  }else{
+    return SQLITE_NOTFOUND;
+  }
+
+  pSorter->list.szPMA += nPMA;
+  if( nPMA > pSorter->mxKeysize ){
+    pSorter->mxKeysize = (int)nPMA;
+  }
+  if( serialType>0 && serialType<10 ){
+    if( serialType==7 ){
+      pSorter->typeMask &= SORTER_TYPE_REAL;
+    }else{
+      pSorter->typeMask &= (SORTER_TYPE_INTEGER|SORTER_TYPE_REAL);
+    }
+  }else if( serialType>10 && (serialType & 0x01) ){
+    pSorter->typeMask &= SORTER_TYPE_TEXT;
+  }else{
+    pSorter->typeMask = 0;
+  }
+
+  pOut = (u8*)SRVAL(pNew);
+  pOut[0] = (u8)nHdr;
+  if( nTypeLen==1 ){
+    pOut[1] = (u8)serialType;
+  }else if( nTypeLen==2 ){
+    pOut[1] = (u8)((serialType >> 7) | 0x80);
+    pOut[2] = (u8)(serialType & 0x7f);
+  }else{
+    sqlite3PutVarint(&pOut[1], serialType);
+  }
+  if( nData>0 ){
+    memcpy(pOut + nHdr, zData, (size_t)nData);
+  }
+  pNew->nVal = nRec;
+  pSorter->list.pList = pNew;
+  pSorter->list.nRec++;
+  if( serialType==0 ){
+    pSorter->list.nNull++;
+  }
+  if( pSorter->list.fastType ){
+    if( serialType==0 ){
+    }else if( serialType>0 && serialType<10 ){
+      if( serialType==7 ){
+        pSorter->list.fastType = 0;
+      }else{
+        pSorter->list.fastType &= SORTER_FAST_INT;
+      }
+    }else if( serialType>=12 ){
+      if( serialType & 1 ){
+        pSorter->list.fastType &= SORTER_FAST_TEXT;
+      }else{
+        pSorter->list.fastType &= SORTER_FAST_BLOB;
+      }
+    }else{
+      pSorter->list.fastType = 0;
+    }
+  }
+  return SQLITE_OK;
+}
+#endif
+
 /*
 ** Read keys from pIncr->pMerger and populate pIncr->aFile[1]. The format
 ** of the data stored in aFile[1] is the same as that used by regular PMAs,
@@ -3839,6 +3981,19 @@ int sqlite3VdbeSorterRowkey(const VdbeCursor *pCsr, Mem *pOut){
   assert( pCsr->eCurType==CURTYPE_SORTER );
   pSorter = pCsr->uc.pSorter;
   pKey = vdbeSorterRowkey(pSorter, &nKey);
+#ifdef DOLTLITE_PROLLY
+  if( pSorter->bUsePMA==0
+   && (pSorter->list.aMemory!=0 || pSorter->list.pSlabs!=0)
+  ){
+    if( VdbeMemDynamic(pOut) ){
+      sqlite3VdbeMemRelease(pOut);
+    }
+    pOut->z = (char*)pKey;
+    pOut->n = nKey;
+    pOut->flags = MEM_Blob | MEM_Ephem;
+    return SQLITE_OK;
+  }
+#endif
   if( sqlite3VdbeMemClearAndResize(pOut, nKey) ){
     return SQLITE_NOMEM_BKPT;
   }
