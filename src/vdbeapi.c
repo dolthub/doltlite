@@ -1000,12 +1000,73 @@ end_of_step:
   return (rc&db->errMask);
 }
 
+#ifdef DOLTLITE_PROLLY
+/*
+** Like sqlite3_step(), except the caller already holds db->mutex.
+*/
+int sqlite3StepLocked(sqlite3_stmt *pStmt){
+  int rc = SQLITE_OK;      /* Result from sqlite3Step() */
+  Vdbe *v = (Vdbe*)pStmt;  /* the prepared statement */
+  int cnt = 0;             /* Counter to prevent infinite loop of reprepares */
+  sqlite3 *db;             /* The database connection */
+
+  if( vdbeSafetyNotNull(v) ){
+    return SQLITE_MISUSE_BKPT;
+  }
+  db = v->db;
+  assert( sqlite3_mutex_held(db->mutex) );
+  /* A statement held across a change to the nonlocal rules was compiled
+  ** against the old redirects; the sync expires it to recompile. */
+  if( v->eVdbeState==VDBE_READY_STATE && db->nVdbeExec==0
+   && DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db)) ){
+    (void)doltliteNonlocalSync(db);
+  }
+  while( (rc = sqlite3Step(v))==SQLITE_SCHEMA
+         && cnt++ < SQLITE_MAX_SCHEMA_RETRY ){
+    int savedPc = v->pc;
+    rc = sqlite3Reprepare(v);
+    if( rc!=SQLITE_OK ){
+      const char *zErr = (const char *)sqlite3_value_text(db->pErr);
+      sqlite3DbFree(db, v->zErrMsg);
+      if( !db->mallocFailed ){
+        v->zErrMsg = sqlite3DbStrDup(db, zErr);
+        v->rc = rc = sqlite3ApiExit(db, rc);
+      } else {
+        v->zErrMsg = 0;
+        v->rc = rc = SQLITE_NOMEM_BKPT;
+      }
+      break;
+    }
+    sqlite3_reset(pStmt);
+    if( savedPc>=0 ){
+      v->minWriteFileFormat = 254;
+    }
+    assert( v->expired==0 );
+  }
+  return rc;
+}
+
+#endif
 /*
 ** This is the top-level implementation of sqlite3_step().  Call
 ** sqlite3Step() to do most of the work.  If a schema error occurs,
 ** call sqlite3Reprepare() and try again.
 */
 int sqlite3_step(sqlite3_stmt *pStmt){
+#ifdef DOLTLITE_PROLLY
+  int rc;
+  Vdbe *v = (Vdbe*)pStmt;
+  sqlite3 *db;
+
+  if( vdbeSafetyNotNull(v) ){
+    return SQLITE_MISUSE_BKPT;
+  }
+  db = v->db;
+  sqlite3_mutex_enter(db->mutex);
+  rc = sqlite3StepLocked(pStmt);
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+#else
   int rc = SQLITE_OK;      /* Result from sqlite3Step() */
   Vdbe *v = (Vdbe*)pStmt;  /* the prepared statement */
   int cnt = 0;             /* Counter to prevent infinite loop of reprepares */
@@ -1016,14 +1077,6 @@ int sqlite3_step(sqlite3_stmt *pStmt){
   }
   db = v->db;
   sqlite3_mutex_enter(db->mutex);
-#ifdef DOLTLITE_PROLLY
-  /* A statement held across a change to the nonlocal rules was compiled
-  ** against the old redirects; the sync expires it to recompile. */
-  if( v->eVdbeState==VDBE_READY_STATE && db->nVdbeExec==0
-   && DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db)) ){
-    (void)doltliteNonlocalSync(db);
-  }
-#endif
   while( (rc = sqlite3Step(v))==SQLITE_SCHEMA
          && cnt++ < SQLITE_MAX_SCHEMA_RETRY ){
     int savedPc = v->pc;
@@ -1060,6 +1113,7 @@ int sqlite3_step(sqlite3_stmt *pStmt){
   }
   sqlite3_mutex_leave(db->mutex);
   return rc;
+#endif
 }
 
 
@@ -1542,6 +1596,34 @@ int sqlite3_column_type(sqlite3_stmt *pStmt, int i){
   columnMallocFailure(pStmt);
   return iType;
 }
+#ifdef DOLTLITE_PROLLY
+static Mem *columnMemLocked(Vdbe *pVm, int i){
+  if( pVm==0 ) return (Mem*)columnNullValue();
+  assert( pVm->db!=0 );
+  assert( sqlite3_mutex_held(pVm->db->mutex) );
+  if( pVm->pResultRow!=0 && i<pVm->nResColumn && i>=0 ){
+    return &pVm->pResultRow[i];
+  }
+  sqlite3Error(pVm->db, SQLITE_RANGE);
+  return (Mem*)columnNullValue();
+}
+const unsigned char *sqlite3ColumnTextLocked(sqlite3_stmt *pStmt, int i){
+  Vdbe *pVm = (Vdbe*)pStmt;
+  const unsigned char *val = sqlite3_value_text( columnMemLocked(pVm, i) );
+  if( pVm ){
+    pVm->rc = sqlite3ApiExit(pVm->db, pVm->rc);
+  }
+  return val;
+}
+int sqlite3ColumnTypeLocked(sqlite3_stmt *pStmt, int i){
+  Vdbe *pVm = (Vdbe*)pStmt;
+  int iType = sqlite3_value_type( columnMemLocked(pVm, i) );
+  if( pVm ){
+    pVm->rc = sqlite3ApiExit(pVm->db, pVm->rc);
+  }
+  return iType;
+}
+#endif
 
 /*
 ** Column names appropriate for EXPLAIN or EXPLAIN QUERY PLAN.

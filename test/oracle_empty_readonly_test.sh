@@ -73,6 +73,117 @@ for reader_name, executable in (("stock", stock), ("doltlite", candidate)):
                     if not reader.stdin.closed:
                         reader.stdin.close()
                     reader.stdout.close()
+
+# Oracle parity checks for literal DEFAULT values (UTF-8 & UTF-16, ALTER TABLE),
+# :memory: vs file-backed read-only commit paths, and multi-statement exec with
+# NULL/text columns and schema reprepare.
+default_and_exec_cases = [
+    (
+        "defaults_utf8_and_alter",
+        ":memory:",
+        """
+        CREATE TABLE t(
+          id INTEGER PRIMARY KEY,
+          s_empty TEXT DEFAULT '',
+          s_lit TEXT DEFAULT 'abc',
+          s_num_as_int INTEGER DEFAULT '42',
+          s_empty_as_int INTEGER DEFAULT '',
+          i_zero INTEGER DEFAULT 0,
+          i_neg INTEGER DEFAULT -1,
+          r_pos REAL DEFAULT 1.5,
+          r_neg REAL DEFAULT -2.5,
+          e_expr INTEGER DEFAULT (1+2)
+        );
+        INSERT INTO t(id) VALUES(1);
+        ALTER TABLE t ADD COLUMN a_empty TEXT DEFAULT '';
+        ALTER TABLE t ADD COLUMN a_lit TEXT DEFAULT 'xyz';
+        ALTER TABLE t ADD COLUMN a_float REAL DEFAULT 3.25;
+        ALTER TABLE t ADD COLUMN a_neg INTEGER DEFAULT -9223372036854775808;
+        INSERT INTO t(id) VALUES(2);
+        SELECT id, typeof(s_empty), s_empty, typeof(s_lit), s_lit,
+               typeof(s_num_as_int), s_num_as_int,
+               typeof(s_empty_as_int), s_empty_as_int,
+               typeof(i_zero), i_zero, typeof(i_neg), i_neg,
+               typeof(r_pos), r_pos, typeof(r_neg), r_neg,
+               typeof(e_expr), e_expr,
+               typeof(a_empty), a_empty, typeof(a_lit), a_lit,
+               typeof(a_float), a_float, typeof(a_neg), a_neg
+          FROM t ORDER BY id;
+        """,
+    ),
+    (
+        "defaults_utf16",
+        ":memory:",
+        """
+        PRAGMA encoding='UTF-16';
+        CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT DEFAULT '', b TEXT DEFAULT 'hello', c REAL DEFAULT 1.5);
+        INSERT INTO t(id) VALUES(1);
+        ALTER TABLE t ADD COLUMN d TEXT DEFAULT '';
+        ALTER TABLE t ADD COLUMN e TEXT DEFAULT 'world';
+        SELECT id, typeof(a), length(a), typeof(b), b, typeof(c), c, typeof(d), length(d), typeof(e), e FROM t;
+        """,
+    ),
+    (
+        "exec_nulls_and_memdb_uri",
+        "file::memory:?cache=shared",
+        """
+        -- leading comment
+        CREATE TABLE m(id INTEGER PRIMARY KEY, v TEXT DEFAULT '');
+        INSERT INTO m VALUES(1, NULL), (2, ''), (3, 'ok');
+        SELECT id, v, typeof(v) FROM m ORDER BY id;
+        BEGIN;
+        SELECT count(*) FROM m;
+        COMMIT;
+        """,
+    ),
+]
+
+for case_name, db_arg, sql in default_and_exec_cases:
+    try:
+        out_stock = subprocess.run(
+            [stock, "-batch", db_arg],
+            input=sql, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=20,
+        ).stdout
+        out_cand = subprocess.run(
+            [candidate, "-batch", db_arg],
+            input=sql, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=20,
+        ).stdout
+        if out_stock != out_cand:
+            raise AssertionError(f"mismatch:\nstock={out_stock!r}\ncand={out_cand!r}")
+        passed += 1
+    except Exception as error:
+        print(f"FAIL: {case_name}: {error}")
+        failed += 1
+
+with tempfile.TemporaryDirectory() as tmp:
+    try:
+        p_stock = pathlib.Path(tmp) / "stock_ro.db"
+        p_cand = pathlib.Path(tmp) / "cand_ro.db"
+        sql_file = """
+        CREATE TABLE f(id INTEGER PRIMARY KEY, c TEXT DEFAULT '', k INTEGER DEFAULT 0);
+        INSERT INTO f(id) VALUES(1), (2), (3);
+        SELECT id, typeof(c), length(c), k FROM f ORDER BY id;
+        SELECT c FROM f WHERE id=2;
+        """
+        o_stock = subprocess.run(
+            [stock, "-batch", str(p_stock)],
+            input=sql_file, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=20,
+        ).stdout
+        o_cand = subprocess.run(
+            [candidate, "-batch", str(p_cand)],
+            input=sql_file, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=20,
+        ).stdout
+        if o_stock != o_cand:
+            raise AssertionError(f"file mismatch:\nstock={o_stock!r}\ncand={o_cand!r}")
+        passed += 1
+    except Exception as error:
+        print(f"FAIL: file_defaults_and_readonly_halt: {error}")
+        failed += 1
+
 print(f"Results: {passed} passed, {failed} failed")
 print("__SUITE_COMPLETE__")
 sys.exit(bool(failed))

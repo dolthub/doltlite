@@ -2982,6 +2982,7 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
 #ifdef DOLTLITE_PROLLY
   int nFileWrite = 0;
   int hasDoltliteWrite = 0;
+  u64 readMask = 0;
 #endif
 
 #ifdef SQLITE_OMIT_VIRTUALTABLE
@@ -2997,7 +2998,13 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   ** required, as an xSync() callback may add an attached database
   ** to the transaction.
   */
+#if defined(DOLTLITE_PROLLY) && !defined(SQLITE_OMIT_VIRTUALTABLE)
+  if( db->nVTrans ){
+    rc = sqlite3VtabSync(db, p);
+  }
+#else
   rc = sqlite3VtabSync(db, p);
+#endif
 
   /* This loop determines (a) if the commit hook should be invoked and
   ** (b) how many database files have open write transactions, not
@@ -3007,7 +3014,18 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   */
   for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
+#ifdef DOLTLITE_PROLLY
+    int txn;
+    if( pBt==0 ) continue;
+    txn = sqlite3BtreeTxnState(pBt);
+    if( txn==SQLITE_TXN_READ ){
+      if( i<64 ) readMask |= ((u64)1 << i);
+      continue;
+    }
+    if( txn==SQLITE_TXN_WRITE ){
+#else
     if( sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ){
+#endif
       /* Whether or not a database might need a super-journal depends upon
       ** its journal mode (among other things).  This matrix determines which
       ** journal modes use a super-journal and which do not */
@@ -3061,6 +3079,24 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
     return rc;
   }
 #ifdef DOLTLITE_PROLLY
+  if( !needXcommit ){
+    if( readMask || db->nDb>64 ){
+      for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
+        Btree *pBt = db->aDb[i].pBt;
+        if( pBt && ((i<64) ? ((readMask & ((u64)1<<i))!=0)
+                           : (sqlite3BtreeTxnState(pBt)!=SQLITE_TXN_NONE)) ){
+          assert( sqlite3BtreeTxnState(pBt)==SQLITE_TXN_READ );
+          rc = sqlite3BtreeCommitPhaseTwo(pBt, 0);
+        }
+      }
+    }
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+    if( rc==SQLITE_OK && db->aVTrans ){
+      sqlite3VtabCommit(db);
+    }
+#endif
+    return rc;
+  }
   if( nFileWrite>1 && hasDoltliteWrite ){
     sqlite3VdbeError(p,
         "atomic commit across multiple file-backed databases is not supported");
@@ -3089,12 +3125,16 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   ** that case we do not support atomic multi-file commits, so use the
   ** simple case then too.
   */
+#ifdef DOLTLITE_PROLLY
+  if( nTrans<=1
+   || hasDoltliteWrite
+   || 0==sqlite3Strlen30(sqlite3BtreeGetFilename(db->aDb[0].pBt))
+  ){
+#else
   if( 0==sqlite3Strlen30(sqlite3BtreeGetFilename(db->aDb[0].pBt))
    || nTrans<=1
-#ifdef DOLTLITE_PROLLY
-   || hasDoltliteWrite
-#endif
   ){
+#endif
 #ifdef DOLTLITE_PROLLY
     if( needXcommit ) doltliteJoinStoreCommits(db);
     if( hasDoltliteWrite || nFileWrite==0 ){

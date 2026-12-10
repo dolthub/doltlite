@@ -654,6 +654,11 @@ char *sqlite3VdbeDisplayComment(sqlite3*,const Op*,const char*);
 int sqlite3VdbeList(Vdbe*);
 #endif
 int sqlite3VdbeHalt(Vdbe*);
+#ifdef DOLTLITE_PROLLY
+int sqlite3StepLocked(sqlite3_stmt *pStmt);
+const unsigned char *sqlite3ColumnTextLocked(sqlite3_stmt *pStmt, int i);
+int sqlite3ColumnTypeLocked(sqlite3_stmt *pStmt, int i);
+#endif
 int sqlite3VdbeChangeEncoding(Mem *, int);
 int sqlite3VdbeMemTooBig(Mem*);
 int sqlite3VdbeMemCopy(Mem*, const Mem*);
