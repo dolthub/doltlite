@@ -5880,29 +5880,6 @@ static int indexIsAllAscending(Index *pIdx){
   return 1;
 }
 
-static Index *findSingleColumnIndex(
-  SrcItem *pSrc,
-  Table *pTab,
-  int iColumn,
-  const char *zColl
-){
-  Index *pIdx;
-  if( pSrc->fg.notIndexed ) return 0;
-  pIdx = pSrc->fg.isIndexedBy ? pSrc->u2.pIBIndex : pTab->pIndex;
-  for(; pIdx; pIdx=pSrc->fg.isIndexedBy ? 0 : pIdx->pNext){
-    if( pIdx->pPartIdxWhere==0
-     && pIdx->bUnordered==0
-     && pIdx->nKeyCol>=1
-     && pIdx->aiColumn[0]==iColumn
-     && indexIsAllAscending(pIdx)
-     && sqlite3StrICmp(pIdx->azColl[0], zColl)==0
-    ){
-      return pIdx;
-    }
-  }
-  return 0;
-}
-
 static int rangeCountTableUsesOrig(Parse *pParse, Table *pTab){
   sqlite3 *db = pParse->db;
   int iDb = sqlite3SchemaToIndex(db, pTab->pSchema);
@@ -5985,11 +5962,148 @@ static int rangeCountBoundAffinityOk(Expr *pCol, Expr *pBound, char idxAff){
   return sqlite3IsNumericAffinity(idxAff);
 }
 
+static int indexHasNocaseNulForCols(
+  Parse *pParse,
+  Table *pTab,
+  Index *pIdx,
+  int nField
+){
+  int j;
+  int bCheck = 0;
+  for(j=0; j<nField; j++){
+    if( sqlite3StrICmp(pIdx->azColl[j], "NOCASE")==0 ){
+      bCheck = 1;
+      break;
+    }
+  }
+  if( !bCheck ) return 0;
+  if( pParse->pTriggerTab!=0
+   || sqlite3ParseToplevel(pParse)->pDlWriteTab==pTab ){
+    return 1;
+  }
+  {
+    int iDb = sqlite3SchemaToIndex(pParse->db, pTab->pSchema);
+    int nOrderCol = IsPrimaryKeyIndex(pIdx) ? pIdx->nKeyCol : pIdx->nColumn;
+    int hasNocaseNul = 0;
+    if( sqlite3BtreeProllyIndexHasNocaseNul(pParse->db->aDb[iDb].pBt,
+            pIdx->tnum, nOrderCol, pIdx->azColl, &hasNocaseNul)!=SQLITE_OK ){
+      return 1;
+    }
+    return hasNocaseNul;
+  }
+}
+
+#define DL_RANGE_MAX_VEC 16
+
+static Index *matchRangeIndex(
+  Parse *pParse,
+  SrcItem *pSrc,
+  Table *pTab,
+  Expr *pLhs,
+  Expr *pLow,
+  Expr *pHigh,
+  int iReqCol,
+  int *pnField,
+  int *piFirstCol
+){
+  Expr *apCol[DL_RANGE_MAX_VEC];
+  Expr *apLo[DL_RANGE_MAX_VEC];
+  Expr *apHi[DL_RANGE_MAX_VEC];
+  int aiCol[DL_RANGE_MAX_VEC];
+  const char *azColl[DL_RANGE_MAX_VEC];
+  Index *pIdx;
+  int nField;
+  int j;
+
+  if( !pLhs || !pLow || !pHigh ) return 0;
+  if( pSrc->fg.notIndexed ) return 0;
+  if( pLhs->op==TK_COLUMN || pLhs->op==TK_AGG_COLUMN ){
+    nField = 1;
+    apCol[0] = pLhs;
+    apLo[0] = pLow;
+    apHi[0] = pHigh;
+  }else if( pLhs->op==TK_VECTOR && ExprUseXList(pLhs) && pLhs->x.pList ){
+    nField = pLhs->x.pList->nExpr;
+    if( nField<2 || nField>DL_RANGE_MAX_VEC ) return 0;
+    if( pLow->op!=TK_VECTOR || !ExprUseXList(pLow) || !pLow->x.pList
+     || pLow->x.pList->nExpr!=nField ){
+      return 0;
+    }
+    if( pHigh->op!=TK_VECTOR || !ExprUseXList(pHigh) || !pHigh->x.pList
+     || pHigh->x.pList->nExpr!=nField ){
+      return 0;
+    }
+    for(j=0; j<nField; j++){
+      apCol[j] = pLhs->x.pList->a[j].pExpr;
+      apLo[j] = pLow->x.pList->a[j].pExpr;
+      apHi[j] = pHigh->x.pList->a[j].pExpr;
+      if( !apCol[j]
+       || (apCol[j]->op!=TK_COLUMN && apCol[j]->op!=TK_AGG_COLUMN) ){
+        return 0;
+      }
+    }
+  }else{
+    return 0;
+  }
+
+  for(j=0; j<nField; j++){
+    CollSeq *pCollLo;
+    CollSeq *pCollHi;
+    aiCol[j] = exprColumnOfTable(apCol[j], pTab, pSrc->iCursor);
+    if( aiCol[j]<0 ) return 0;
+    /* For row-value ranges, trailing columns must be NOT NULL; otherwise a
+    ** row like (2, NULL) lies in B-tree order between (1,1) and (2,2) yet
+    ** fails (2, NULL) <= (2, 2) under SQL three-valued logic. */
+    if( j>0 && pTab->aCol[aiCol[j]].notNull==0 ) return 0;
+    if( !sqlite3ExprIsConstant(pParse, apLo[j])
+     || !sqlite3ExprIsConstant(pParse, apHi[j]) ){
+      return 0;
+    }
+    pCollLo = sqlite3BinaryCompareCollSeq(pParse, apCol[j], apLo[j]);
+    pCollHi = sqlite3BinaryCompareCollSeq(pParse, apCol[j], apHi[j]);
+    if( pCollLo==0 ) pCollLo = pParse->db->pDfltColl;
+    if( pCollHi==0 ) pCollHi = pParse->db->pDfltColl;
+    if( sqlite3StrICmp(pCollLo->zName, pCollHi->zName) ) return 0;
+    azColl[j] = pCollLo->zName;
+  }
+
+  pIdx = pSrc->fg.isIndexedBy ? pSrc->u2.pIBIndex : pTab->pIndex;
+  for(; pIdx; pIdx=pSrc->fg.isIndexedBy ? 0 : pIdx->pNext){
+    int ok = 1;
+    if( pIdx->pPartIdxWhere!=0
+     || pIdx->bUnordered!=0
+     || pIdx->nKeyCol<nField
+     || !indexIsAllAscending(pIdx) ){
+      continue;
+    }
+    if( iReqCol>=-1 && sqlite3TableColumnToIndex(pIdx, iReqCol)<0 ){
+      continue;
+    }
+    for(j=0; j<nField; j++){
+      char idxAff = pTab->aCol[aiCol[j]].affinity;
+      if( pIdx->aiColumn[j]!=aiCol[j]
+       || sqlite3StrICmp(pIdx->azColl[j], azColl[j])!=0
+       || !rangeCountBoundAffinityOk(apCol[j], apLo[j], idxAff)
+       || !rangeCountBoundAffinityOk(apCol[j], apHi[j], idxAff) ){
+        ok = 0;
+        break;
+      }
+    }
+    if( !ok ) continue;
+    if( indexHasNocaseNulForCols(pParse, pTab, pIdx, nField) ) continue;
+    *pnField = nField;
+    if( piFirstCol ) *piFirstCol = aiCol[0];
+    return pIdx;
+  }
+  return 0;
+}
+
 static Index *isSimpleIndexRangeCount(
   Select *p,
   AggInfo *pAggInfo,
   Expr **ppLow,
   Expr **ppHigh,
+  int *pnField,
   Table **ppTab,
   Parse *pParse
 ){
@@ -5998,9 +6112,7 @@ static Index *isSimpleIndexRangeCount(
   ExprList *pArgs;
   SrcItem *pSrc;
   Index *pIdx;
-  CollSeq *pColl;
-  CollSeq *pCollHigh;
-  int iColumn;
+  int iFirstCol = -1;
   int iArgColumn;
 
   assert( !p->pGroupBy );
@@ -6023,52 +6135,11 @@ static Index *isSimpleIndexRangeCount(
   assert( !IsView(pTab) );
   if( !IsOrdinaryTable(pTab) ) return 0;
   if( rangeCountTableUsesOrig(pParse, pTab) ) return 0;
-  if( p->pWhere->pLeft==0
-   || (p->pWhere->pLeft->op!=TK_COLUMN && p->pWhere->pLeft->op!=TK_AGG_COLUMN)
-  ){
-    return 0;
-  }
-  iColumn = exprColumnOfTable(p->pWhere->pLeft, pTab, pSrc->iCursor);
-  if( iColumn<0 ) return 0;
   *ppLow = p->pWhere->x.pList->a[0].pExpr;
   *ppHigh = p->pWhere->x.pList->a[1].pExpr;
-  if( !sqlite3ExprIsConstant(pParse, *ppLow)
-   || !sqlite3ExprIsConstant(pParse, *ppHigh)
-  ){
-    return 0;
-  }
-  pColl = sqlite3BinaryCompareCollSeq(pParse, p->pWhere->pLeft, *ppLow);
-  pCollHigh = sqlite3BinaryCompareCollSeq(pParse, p->pWhere->pLeft, *ppHigh);
-  if( pColl==0 ) pColl = pParse->db->pDfltColl;
-  if( pCollHigh==0 ) pCollHigh = pParse->db->pDfltColl;
-  if( sqlite3StrICmp(pColl->zName, pCollHigh->zName) ) return 0;
-  pIdx = findSingleColumnIndex(pSrc, pTab, iColumn, pColl->zName);
+  pIdx = matchRangeIndex(pParse, pSrc, pTab, p->pWhere->pLeft,
+                         *ppLow, *ppHigh, -2, pnField, &iFirstCol);
   if( !pIdx ) return 0;
-  /* The index orders keys by its column's affinity; a comparison done in
-  ** another affinity counts a different range, so leave it to the planner. */
-  {
-    char idxAff = pTab->aCol[iColumn].affinity;
-    if( !rangeCountBoundAffinityOk(p->pWhere->pLeft, *ppLow, idxAff)
-     || !rangeCountBoundAffinityOk(p->pWhere->pLeft, *ppHigh, idxAff) ){
-      return 0;
-    }
-  }
-  /* A NOCASE key holding a NUL is out of order, as the planner finds. */
-  if( sqlite3StrICmp(pIdx->azColl[0], "NOCASE")==0 ){
-    int hasNocaseNul = pParse->pTriggerTab!=0
-                    || sqlite3ParseToplevel(pParse)->pDlWriteTab==pTab;
-    if( !hasNocaseNul ){
-      int iDb = sqlite3SchemaToIndex(pParse->db, pTab->pSchema);
-      /* The btree memoises the answer per index, so ask about the same
-      ** columns the planner does. */
-      int nOrderCol = IsPrimaryKeyIndex(pIdx) ? pIdx->nKeyCol : pIdx->nColumn;
-      if( sqlite3BtreeProllyIndexHasNocaseNul(pParse->db->aDb[iDb].pBt,
-              pIdx->tnum, nOrderCol, pIdx->azColl, &hasNocaseNul)!=SQLITE_OK ){
-        return 0;
-      }
-    }
-    if( hasNocaseNul ) return 0;
-  }
 
   pExpr = p->pEList->a[0].pExpr;
   assert( pExpr!=0 );
@@ -6081,7 +6152,7 @@ static Index *isSimpleIndexRangeCount(
   if( pArgs && pArgs->nExpr>0 ){
     iArgColumn = exprColumnOfTable(pArgs->a[0].pExpr, pTab,
                                    pSrc->iCursor);
-    if( iArgColumn!=iColumn
+    if( iArgColumn!=iFirstCol
      && !exprIsKnownNotNullForTable(pArgs->a[0].pExpr, pTab, pSrc->iCursor)
     ){
       return 0;
@@ -6090,6 +6161,461 @@ static Index *isSimpleIndexRangeCount(
 
   *ppTab = pTab;
   return pIdx;
+}
+
+typedef struct SimpleRangeSum SimpleRangeSum;
+struct SimpleRangeSum {
+  Table *pTab;
+  Index *pIdx;
+  Expr *pLow;
+  Expr *pHigh;
+  int nField;
+  int iSumCol;
+  int iSumField;
+  u8 bTotal;
+  u8 bLoExcl;
+  u8 bHiExcl;
+};
+
+static int exprIsColOrVectorOfTable(Expr *pExpr, Table *pTab, int iCur){
+  if( !pExpr ) return 0;
+  if( pExpr->op==TK_COLUMN || pExpr->op==TK_AGG_COLUMN ){
+    return exprColumnOfTable(pExpr, pTab, iCur)>=-1;
+  }
+  if( pExpr->op==TK_VECTOR && ExprUseXList(pExpr) && pExpr->x.pList ){
+    int j, n = pExpr->x.pList->nExpr;
+    if( n<2 || n>DL_RANGE_MAX_VEC ) return 0;
+    for(j=0; j<n; j++){
+      Expr *pItem = pExpr->x.pList->a[j].pExpr;
+      if( !pItem || (pItem->op!=TK_COLUMN && pItem->op!=TK_AGG_COLUMN)
+       || exprColumnOfTable(pItem, pTab, iCur)<0 ){
+        return 0;
+      }
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int exprSameColOrVector(Expr *pA, Expr *pB, Table *pTab, int iCur){
+  if( !pA || !pB ) return 0;
+  if( (pA->op==TK_COLUMN || pA->op==TK_AGG_COLUMN)
+   && (pB->op==TK_COLUMN || pB->op==TK_AGG_COLUMN) ){
+    int cA = exprColumnOfTable(pA, pTab, iCur);
+    int cB = exprColumnOfTable(pB, pTab, iCur);
+    if( cA==cB ) return 1;
+    if( (cA<0 || cA==pTab->iPKey) && (cB<0 || cB==pTab->iPKey) ) return 1;
+    return 0;
+  }
+  if( pA->op==TK_VECTOR && pB->op==TK_VECTOR
+   && ExprUseXList(pA) && ExprUseXList(pB)
+   && pA->x.pList && pB->x.pList
+   && pA->x.pList->nExpr==pB->x.pList->nExpr ){
+    int j, n = pA->x.pList->nExpr;
+    for(j=0; j<n; j++){
+      if( exprColumnOfTable(pA->x.pList->a[j].pExpr, pTab, iCur)
+       != exprColumnOfTable(pB->x.pList->a[j].pExpr, pTab, iCur) ){
+        return 0;
+      }
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int parseRangeCmpTerm(
+  Expr *pTerm,
+  Table *pTab,
+  int iCur,
+  Expr **ppLhs,
+  Expr **ppBound,
+  int *pbIsUpper,
+  int *pbExcl
+){
+  int op;
+  if( !pTerm || !pTerm->pLeft || !pTerm->pRight ) return 0;
+  op = pTerm->op;
+  if( op!=TK_GE && op!=TK_GT && op!=TK_LE && op!=TK_LT ) return 0;
+  if( exprIsColOrVectorOfTable(pTerm->pLeft, pTab, iCur) ){
+    *ppLhs = pTerm->pLeft;
+    *ppBound = pTerm->pRight;
+    *pbIsUpper = (op==TK_LE || op==TK_LT);
+    *pbExcl = (op==TK_GT || op==TK_LT);
+    return 1;
+  }
+  if( exprIsColOrVectorOfTable(pTerm->pRight, pTab, iCur) ){
+    *ppLhs = pTerm->pRight;
+    *ppBound = pTerm->pLeft;
+    *pbIsUpper = (op==TK_GE || op==TK_GT);
+    *pbExcl = (op==TK_GT || op==TK_LT);
+    return 1;
+  }
+  return 0;
+}
+
+static int extractRangePredicate(
+  Expr *pWhere,
+  Table *pTab,
+  int iCur,
+  Expr **ppLhs,
+  Expr **ppLow,
+  Expr **ppHigh,
+  u8 *pbLoExcl,
+  u8 *pbHiExcl
+){
+  if( !pWhere ) return 0;
+  if( pWhere->op==TK_BETWEEN
+   && ExprUseXList(pWhere)
+   && pWhere->x.pList!=0
+   && pWhere->x.pList->nExpr==2 ){
+    *ppLhs = pWhere->pLeft;
+    *ppLow = pWhere->x.pList->a[0].pExpr;
+    *ppHigh = pWhere->x.pList->a[1].pExpr;
+    *pbLoExcl = 0;
+    *pbHiExcl = 0;
+    return 1;
+  }
+  if( pWhere->op==TK_AND ){
+    Expr *pLhs1 = 0, *pB1 = 0;
+    Expr *pLhs2 = 0, *pB2 = 0;
+    int isUp1 = 0, ex1 = 0;
+    int isUp2 = 0, ex2 = 0;
+    if( !parseRangeCmpTerm(pWhere->pLeft, pTab, iCur, &pLhs1, &pB1,
+                           &isUp1, &ex1) ){
+      return 0;
+    }
+    if( !parseRangeCmpTerm(pWhere->pRight, pTab, iCur, &pLhs2, &pB2,
+                           &isUp2, &ex2) ){
+      return 0;
+    }
+    if( isUp1==isUp2 ) return 0;
+    if( !exprSameColOrVector(pLhs1, pLhs2, pTab, iCur) ) return 0;
+    *ppLhs = pLhs1;
+    if( !isUp1 ){
+      *ppLow = pB1;  *pbLoExcl = (u8)ex1;
+      *ppHigh = pB2; *pbHiExcl = (u8)ex2;
+    }else{
+      *ppLow = pB2;  *pbLoExcl = (u8)ex2;
+      *ppHigh = pB1; *pbHiExcl = (u8)ex1;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int isSimpleRangeSum(
+  Select *p,
+  AggInfo *pAggInfo,
+  SimpleRangeSum *pOut,
+  Parse *pParse
+){
+  Table *pTab;
+  SrcItem *pSrc;
+  Expr *pExpr;
+  FuncDef *pFunc;
+  ExprList *pArgs;
+  Expr *pSumArg;
+  Expr *pLhs = 0;
+  Expr *pLow = 0;
+  Expr *pHigh = 0;
+  u8 bLoExcl = 0;
+  u8 bHiExcl = 0;
+  int iSumCol;
+  u8 bTotal;
+
+  assert( !p->pGroupBy );
+  if( p->pWhere==0
+   || p->pEList->nExpr!=1
+   || p->pSrc->nSrc!=1
+   || p->pSrc->a[0].fg.isSubquery
+   || pAggInfo->nFunc!=1
+   || p->pHaving
+  ){
+    return 0;
+  }
+  pSrc = &p->pSrc->a[0];
+  pTab = pSrc->pSTab;
+  assert( pTab!=0 );
+  assert( !IsView(pTab) );
+  if( !IsOrdinaryTable(pTab) ) return 0;
+  if( rangeCountTableUsesOrig(pParse, pTab) ) return 0;
+
+  pExpr = p->pEList->a[0].pExpr;
+  if( !pExpr || pExpr->op!=TK_AGG_FUNCTION || pExpr->pAggInfo!=pAggInfo ){
+    return 0;
+  }
+  if( ExprHasProperty(pExpr, EP_Distinct|EP_WinFunc) ) return 0;
+  pFunc = pAggInfo->aFunc[0].pFunc;
+  if( !pFunc || (pFunc->funcFlags & SQLITE_FUNC_BUILTIN)==0 || pFunc->nArg!=1 ){
+    return 0;
+  }
+  if( sqlite3StrICmp(pFunc->zName, "sum")==0 ){
+    bTotal = 0;
+  }else if( sqlite3StrICmp(pFunc->zName, "total")==0 ){
+    bTotal = 1;
+  }else{
+    return 0;
+  }
+  pArgs = ExprUseXList(pExpr) ? pExpr->x.pList : 0;
+  if( !pArgs || pArgs->nExpr!=1 ) return 0;
+  pSumArg = pArgs->a[0].pExpr;
+  if( !pSumArg || (pSumArg->op!=TK_COLUMN && pSumArg->op!=TK_AGG_COLUMN) ){
+    return 0;
+  }
+  iSumCol = exprColumnOfTable(pSumArg, pTab, pSrc->iCursor);
+  if( iSumCol<-1 ) return 0;
+  if( iSumCol>=0 ){
+    if( pTab->aCol[iSumCol].colFlags & COLFLAG_VIRTUAL ) return 0;
+    if( pTab->aCol[iSumCol].affinity==SQLITE_AFF_REAL ) return 0;
+  }
+
+  if( !extractRangePredicate(p->pWhere, pTab, pSrc->iCursor,
+                             &pLhs, &pLow, &pHigh, &bLoExcl, &bHiExcl) ){
+    return 0;
+  }
+
+  memset(pOut, 0, sizeof(*pOut));
+  pOut->pTab = pTab;
+  pOut->pLow = pLow;
+  pOut->pHigh = pHigh;
+  pOut->iSumCol = iSumCol;
+  pOut->bTotal = bTotal;
+  pOut->bLoExcl = bLoExcl;
+  pOut->bHiExcl = bHiExcl;
+
+  if( HasRowid(pTab)
+   && !pSrc->fg.isIndexedBy
+   && pLhs
+   && (pLhs->op==TK_COLUMN || pLhs->op==TK_AGG_COLUMN)
+   && exprIsRowidOfTable(pLhs, pTab, pSrc->iCursor)
+   && sqlite3ExprIsConstant(pParse, pLow)
+   && sqlite3ExprIsConstant(pParse, pHigh)
+  ){
+    pOut->pIdx = 0;
+    pOut->nField = 1;
+    pOut->iSumField = (iSumCol<0 || iSumCol==pTab->iPKey)
+        ? -1 : (int)sqlite3TableColumnToStorage(pTab, (i16)iSumCol);
+    return 1;
+  }
+
+  if( iSumCol>=0 && (!HasRowid(pTab) || iSumCol!=pTab->iPKey) ){
+    int nField = 0;
+    Index *pIdx = matchRangeIndex(pParse, pSrc, pTab, pLhs, pLow, pHigh,
+                                  iSumCol, &nField, 0);
+    if( pIdx ){
+      int iSumField = sqlite3TableColumnToIndex(pIdx, iSumCol);
+      if( iSumField>=0 ){
+        pOut->pIdx = pIdx;
+        pOut->nField = nField;
+        pOut->iSumField = iSumField;
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+typedef struct SimpleLikeCount SimpleLikeCount;
+struct SimpleLikeCount {
+  Table *pTab;
+  Index *pIdx;
+  Expr *pPat;
+  int iCol;
+  int iField;
+  u8 bNoCase;
+};
+
+static int tableHasIndexOnLeadingCol(Table *pTab, int iCol){
+  Index *pIdx;
+  for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+    if( pIdx->nKeyCol>0 && pIdx->aiColumn[0]==iCol ) return 1;
+  }
+  return 0;
+}
+
+static int isSimpleLikeCount(
+  Select *p,
+  AggInfo *pAggInfo,
+  SimpleLikeCount *pOut,
+  Parse *pParse
+){
+  Table *pTab;
+  SrcItem *pSrc;
+  Expr *pExpr;
+  ExprList *pArgs;
+  Expr *pWhere;
+  Expr *pPat;
+  Expr *pColExpr;
+  int isNoCase = 0;
+  char aWc[4];
+  int iCol;
+
+  assert( !p->pGroupBy );
+  if( ENC(pParse->db)!=SQLITE_UTF8 ) return 0;
+  if( p->pWhere==0
+   || p->pEList->nExpr!=1
+   || p->pSrc->nSrc!=1
+   || p->pSrc->a[0].fg.isSubquery
+   || p->pSrc->a[0].fg.isIndexedBy
+   || pAggInfo->nFunc!=1
+   || p->pHaving
+  ){
+    return 0;
+  }
+  pSrc = &p->pSrc->a[0];
+  pTab = pSrc->pSTab;
+  assert( pTab!=0 );
+  assert( !IsView(pTab) );
+  if( !IsOrdinaryTable(pTab) ) return 0;
+  if( rangeCountTableUsesOrig(pParse, pTab) ) return 0;
+
+  pExpr = p->pEList->a[0].pExpr;
+  if( !pExpr || pExpr->op!=TK_AGG_FUNCTION || pExpr->pAggInfo!=pAggInfo ){
+    return 0;
+  }
+  if( !funcIsBuiltinCount(pAggInfo->aFunc[0].pFunc) ) return 0;
+  if( ExprHasProperty(pExpr, EP_Distinct|EP_WinFunc) ) return 0;
+
+  pWhere = p->pWhere;
+  if( pWhere->op!=TK_FUNCTION
+   || !ExprUseXList(pWhere)
+   || pWhere->x.pList==0
+   || pWhere->x.pList->nExpr!=2 ){
+    return 0;
+  }
+  if( !sqlite3IsLikeFunction(pParse->db, pWhere, &isNoCase, aWc) ) return 0;
+  if( aWc[0]!='%' || aWc[1]!='_' || aWc[2]!=0 || aWc[3]!=0 ) return 0;
+
+  pPat = pWhere->x.pList->a[0].pExpr;
+  pColExpr = pWhere->x.pList->a[1].pExpr;
+  if( !pPat || !pColExpr || !sqlite3ExprIsConstant(pParse, pPat) ) return 0;
+  if( pColExpr->op!=TK_COLUMN && pColExpr->op!=TK_AGG_COLUMN ) return 0;
+  iCol = exprColumnOfTable(pColExpr, pTab, pSrc->iCursor);
+  if( iCol<0 ) return 0;
+  if( HasRowid(pTab) && iCol==pTab->iPKey ) return 0;
+  if( pTab->aCol[iCol].colFlags & COLFLAG_VIRTUAL ) return 0;
+  if( pTab->aCol[iCol].affinity==SQLITE_AFF_REAL ) return 0;
+
+  if( pPat->op==TK_STRING && !ExprHasProperty(pPat, EP_IntValue) ){
+    const char *zTok = pPat->u.zToken;
+    int nTok = zTok ? sqlite3Strlen30(zTok) : 0;
+    if( nTok<2 || zTok[0]!='%' || zTok[nTok-1]!='%' ) return 0;
+  }else if( tableHasIndexOnLeadingCol(pTab, iCol) ){
+    return 0;
+  }
+
+  pArgs = ExprUseXList(pExpr) ? pExpr->x.pList : 0;
+  if( pArgs && pArgs->nExpr>0 ){
+    int iArgCol = exprColumnOfTable(pArgs->a[0].pExpr, pTab, pSrc->iCursor);
+    if( iArgCol!=iCol
+     && !exprIsKnownNotNullForTable(pArgs->a[0].pExpr, pTab, pSrc->iCursor) ){
+      return 0;
+    }
+  }
+
+  memset(pOut, 0, sizeof(*pOut));
+  pOut->pTab = pTab;
+  pOut->pPat = pPat;
+  pOut->iCol = iCol;
+  pOut->bNoCase = (u8)(isNoCase!=0);
+  if( HasRowid(pTab) ){
+    pOut->pIdx = 0;
+    pOut->iField = (int)sqlite3TableColumnToStorage(pTab, (i16)iCol);
+  }else{
+    Index *pPk = sqlite3PrimaryKeyIndex(pTab);
+    if( !pPk ) return 0;
+    pOut->pIdx = pPk;
+    pOut->iField = sqlite3TableColumnToIndex(pPk, iCol);
+    if( pOut->iField<0 ) return 0;
+  }
+  return 1;
+}
+
+static void codeColumnDefaultToReg(
+  Parse *pParse,
+  Table *pTab,
+  int iCol,
+  int reg
+){
+  Vdbe *v = pParse->pVdbe;
+  if( iCol>=0 && iCol<pTab->nCol && pTab->aCol[iCol].iDflt ){
+    Column *pCol = &pTab->aCol[iCol];
+    Expr *pDflt = sqlite3ColumnExprAuth(pTab, pCol, pParse);
+    if( pDflt ){
+      if( pDflt->op==TK_INTEGER && ExprHasProperty(pDflt, EP_IntValue)
+       && (pCol->affinity==SQLITE_AFF_INTEGER
+           || pCol->affinity==SQLITE_AFF_NUMERIC) ){
+        sqlite3VdbeAddOp2(v, OP_Integer, pDflt->u.iValue, reg);
+        return;
+      }
+      if( pDflt->op==TK_STRING && !ExprHasProperty(pDflt, EP_IntValue)
+       && pCol->affinity==SQLITE_AFF_TEXT ){
+        sqlite3VdbeAddOp4(v, OP_String8, 0, reg, 0, pDflt->u.zToken, 0);
+        return;
+      }
+      {
+        sqlite3_value *pVal = 0;
+        sqlite3ValueFromExpr(pParse->db, pDflt, ENC(pParse->db),
+                             pCol->affinity, &pVal);
+        if( pVal ){
+          int vtype = sqlite3_value_type(pVal);
+          if( vtype==SQLITE_INTEGER ){
+            i64 iv = sqlite3_value_int64(pVal);
+            if( iv>=-2147483647 && iv<=2147483647 ){
+              sqlite3VdbeAddOp2(v, OP_Integer, (int)iv, reg);
+            }else{
+              sqlite3VdbeAddInt64(v, reg, iv);
+            }
+          }else if( vtype==SQLITE_FLOAT ){
+            sqlite3VdbeAddDouble(v, reg, sqlite3_value_double(pVal));
+          }else if( vtype==SQLITE_TEXT ){
+            const char *z = (const char*)sqlite3_value_text(pVal);
+            int n = sqlite3_value_bytes(pVal);
+            sqlite3VdbeAddOp4(v, OP_String, n, reg, 0, z ? z : "", n);
+          }else if( vtype==SQLITE_BLOB ){
+            const char *z = (const char*)sqlite3_value_blob(pVal);
+            int n = sqlite3_value_bytes(pVal);
+            sqlite3VdbeAddOp4(v, OP_Blob, n, reg, 0, z ? z : "", n);
+          }else{
+            sqlite3VdbeAddOp2(v, OP_Null, 0, reg);
+          }
+          sqlite3ValueFree(pVal);
+          return;
+        }
+      }
+    }
+  }
+  sqlite3VdbeAddOp2(v, OP_Null, 0, reg);
+}
+
+static void codeRangeBoundsToRegs(
+  Parse *pParse,
+  Expr *pLow,
+  Expr *pHigh,
+  int nField,
+  int regRange,
+  Index *pIdx
+){
+  Vdbe *v = pParse->pVdbe;
+  if( nField==1 ){
+    sqlite3ExprCode(pParse, pLow, regRange);
+    sqlite3ExprCode(pParse, pHigh, regRange+1);
+  }else{
+    int j;
+    for(j=0; j<nField; j++){
+      sqlite3ExprCode(pParse, pLow->x.pList->a[j].pExpr, regRange+j);
+      sqlite3ExprCode(pParse, pHigh->x.pList->a[j].pExpr, regRange+nField+j);
+    }
+  }
+  if( pIdx ){
+    const char *zIdxAff = sqlite3IndexAffinityStr(pParse->db, pIdx);
+    if( zIdxAff ){
+      sqlite3VdbeAddOp4(v, OP_Affinity, regRange, nField, 0,
+                        zIdxAff, nField);
+      sqlite3VdbeAddOp4(v, OP_Affinity, regRange+nField, nField, 0,
+                        zIdxAff, nField);
+    }
+  }
 }
 #endif
 /*
@@ -9648,8 +10174,12 @@ int sqlite3Select(
       Expr *pRangeLow = 0;
       Expr *pRangeHigh = 0;
       Index *pRangeIdx = 0;
+      int nRangeField = 0;
+      SimpleRangeSum rangeSum;
+      SimpleLikeCount likeCount;
       if( (pRangeIdx = isSimpleIndexRangeCount(p, pAggInfo,
                                                &pRangeLow, &pRangeHigh,
+                                               &nRangeField,
                                                &pTab, pParse))!=0 ){
         const int iDb = sqlite3SchemaToIndex(pParse->db, pTab->pSchema);
         const int iCsr = pParse->nTab++;
@@ -9662,21 +10192,12 @@ int sqlite3Select(
                              (int)pRangeIdx->tnum, iDb, 1);
         sqlite3VdbeChangeP4(v, -1, (char *)pKeyInfo, P4_KEYINFO);
         assignAggregateRegisters(pParse, pAggInfo);
-        regRange = sqlite3GetTempRange(pParse, 2);
-        sqlite3ExprCode(pParse, pRangeLow, regRange);
-        sqlite3ExprCode(pParse, pRangeHigh, regRange+1);
-        {
-          const char *zIdxAff = sqlite3IndexAffinityStr(pParse->db, pRangeIdx);
-          char zAff[2];
-          if( zIdxAff ){
-            zAff[0] = zIdxAff[0];
-            zAff[1] = zIdxAff[0];
-            sqlite3VdbeAddOp4(v, OP_Affinity, regRange, 2, 0, zAff, 2);
-          }
-        }
+        regRange = sqlite3GetTempRange(pParse, nRangeField*2);
+        codeRangeBoundsToRegs(pParse, pRangeLow, pRangeHigh, nRangeField,
+                              regRange, pRangeIdx);
         sqlite3VdbeAddOp4Int(v, OP_CountIndexRange, iCsr,
-                             AggInfoFuncReg(pAggInfo,0), regRange, 1);
-        sqlite3ReleaseTempRange(pParse, regRange, 2);
+                             AggInfoFuncReg(pAggInfo,0), regRange, nRangeField);
+        sqlite3ReleaseTempRange(pParse, regRange, nRangeField*2);
         sqlite3VdbeAddOp1(v, OP_Close, iCsr);
         if( pParse->explain==2 ){
           sqlite3VdbeExplain(pParse, 0,
@@ -9707,6 +10228,83 @@ int sqlite3Select(
               "SEARCH %s USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)",
               pTab->zName
           );
+        }
+      }else if( isSimpleRangeSum(p, pAggInfo, &rangeSum, pParse) ){
+        const int iDb = sqlite3SchemaToIndex(pParse->db, rangeSum.pTab->pSchema);
+        const int iCsr = pParse->nTab++;
+        int regRange;
+        u8 p5Flags = (u8)((rangeSum.bTotal ? 0x01 : 0)
+                        | (rangeSum.bLoExcl ? 0x02 : 0)
+                        | (rangeSum.bHiExcl ? 0x04 : 0)
+                        | (rangeSum.pIdx ? 0x08 : 0));
+        int p4Val = ((rangeSum.iSumField + 1) << 8) | rangeSum.nField;
+
+        sqlite3CodeVerifySchema(pParse, iDb);
+        sqlite3TableLock(pParse, iDb, rangeSum.pTab->tnum, 0,
+                         rangeSum.pTab->zName);
+        if( rangeSum.pIdx ){
+          KeyInfo *pKeyInfo = sqlite3KeyInfoOfIndex(pParse, rangeSum.pIdx);
+          sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr,
+                               (int)rangeSum.pIdx->tnum, iDb, 1);
+          sqlite3VdbeChangeP4(v, -1, (char *)pKeyInfo, P4_KEYINFO);
+        }else{
+          sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr,
+                               (int)rangeSum.pTab->tnum, iDb, 1);
+        }
+        assignAggregateRegisters(pParse, pAggInfo);
+        regRange = sqlite3GetTempRange(pParse, rangeSum.nField*2 + 1);
+        codeRangeBoundsToRegs(pParse, rangeSum.pLow, rangeSum.pHigh,
+                              rangeSum.nField, regRange, rangeSum.pIdx);
+        codeColumnDefaultToReg(pParse, rangeSum.pTab, rangeSum.iSumCol,
+                               regRange + rangeSum.nField*2);
+        sqlite3VdbeAddOp4Int(v, OP_SumRange, iCsr,
+                             AggInfoFuncReg(pAggInfo,0), regRange, p4Val);
+        sqlite3VdbeChangeP5(v, p5Flags);
+        sqlite3ReleaseTempRange(pParse, regRange, rangeSum.nField*2 + 1);
+        sqlite3VdbeAddOp1(v, OP_Close, iCsr);
+        if( pParse->explain==2 ){
+          if( rangeSum.pIdx ){
+            sqlite3VdbeExplain(pParse, 0,
+                "SEARCH %s USING INDEX %s",
+                rangeSum.pTab->zName, rangeSum.pIdx->zName
+            );
+          }else{
+            sqlite3VdbeExplain(pParse, 0,
+                "SEARCH %s USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)",
+                rangeSum.pTab->zName
+            );
+          }
+        }
+      }else if( isSimpleLikeCount(p, pAggInfo, &likeCount, pParse) ){
+        const int iDb = sqlite3SchemaToIndex(pParse->db, likeCount.pTab->pSchema);
+        const int iCsr = pParse->nTab++;
+        int regLike;
+
+        sqlite3CodeVerifySchema(pParse, iDb);
+        sqlite3TableLock(pParse, iDb, likeCount.pTab->tnum, 0,
+                         likeCount.pTab->zName);
+        if( likeCount.pIdx ){
+          KeyInfo *pKeyInfo = sqlite3KeyInfoOfIndex(pParse, likeCount.pIdx);
+          sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr,
+                               (int)likeCount.pIdx->tnum, iDb, 1);
+          sqlite3VdbeChangeP4(v, -1, (char *)pKeyInfo, P4_KEYINFO);
+        }else{
+          sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr,
+                               (int)likeCount.pTab->tnum, iDb, 1);
+        }
+        assignAggregateRegisters(pParse, pAggInfo);
+        regLike = sqlite3GetTempRange(pParse, 2);
+        sqlite3ExprCode(pParse, likeCount.pPat, regLike);
+        codeColumnDefaultToReg(pParse, likeCount.pTab, likeCount.iCol,
+                               regLike+1);
+        sqlite3VdbeAddOp4Int(v, OP_CountLike, iCsr,
+                             AggInfoFuncReg(pAggInfo,0), regLike,
+                             likeCount.iField);
+        sqlite3VdbeChangeP5(v, likeCount.bNoCase ? 0x01 : 0x00);
+        sqlite3ReleaseTempRange(pParse, regLike, 2);
+        sqlite3VdbeAddOp1(v, OP_Close, iCsr);
+        if( pParse->explain==2 ){
+          sqlite3VdbeExplain(pParse, 0, "SCAN %s", likeCount.pTab->zName);
         }
       }else
 #endif

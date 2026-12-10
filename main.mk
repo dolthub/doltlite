@@ -786,6 +786,7 @@ SRC += \
   $(TOP)/src/prolly_btree_cursor_seek.c \
   $(TOP)/src/prolly_btree_cursor_payload.c \
   $(TOP)/src/prolly_btree_cursor_count.c \
+  $(TOP)/src/prolly_btree_scan.c \
   $(TOP)/src/prolly_btree_mutation.c \
   $(TOP)/src/prolly_btree_row.c \
   $(TOP)/src/prolly_btree_orig.c \
@@ -1537,6 +1538,9 @@ prolly_btree_cursor_seek.o:	$(TOP)/src/prolly_btree_cursor_seek.c $(TOP)/src/pro
 
 prolly_btree_cursor_count.o:$(TOP)/src/prolly_btree_cursor_count.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor_count.c
+
+prolly_btree_scan.o:	$(TOP)/src/prolly_btree_scan.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_scan.c
 
 prolly_btree_cursor_payload.o:	$(TOP)/src/prolly_btree_cursor_payload.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor_payload.c

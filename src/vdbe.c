@@ -35,6 +35,11 @@ void doltliteBtreeClearIdxSync(BtCursor*);
 void doltliteBtreeMarkNextInsertLockstep(BtCursor*);
 void doltliteBtreeReserveMutMap(BtCursor*, int, int);
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3*);
+int doltliteBtreeSumRange(sqlite3*, BtCursor*, int, i64, i64,
+                          UnpackedRecord*, UnpackedRecord*,
+                          int, int, int, i64*, i64*);
+int doltliteBtreeCountLike(sqlite3*, BtCursor*, int, const u8*, int, int,
+                           i64*, i64*);
 static SQLITE_NOINLINE int doltliteMakeRecordFromMems(
   Vdbe *p, Mem *pData0, int nField, Mem *pOut
 ){
@@ -1469,6 +1474,8 @@ static SQLITE_NOINLINE int doltliteVdbeCountIndexRange(
   UnpackedRecord rUpper;
   Mem *pOut;
   int nField = pOp->p4.i;
+  int iLoNull = nField;
+  int iHiNull = nField;
   int res = 0;
   int rc;
   int i;
@@ -1492,15 +1499,29 @@ static SQLITE_NOINLINE int doltliteVdbeCountIndexRange(
   rUpper.aMem = &aMem[pOp->p3+nField];
   rUpper.eqSeen = 0;
 
-  for(i=0; i<nField*2; i++){
-    if( aMem[pOp->p3+i].flags & MEM_Null ){
-      pOut = out2Prerelease(p, pOp);
-      pOut->u.i = 0;
-      return SQLITE_OK;
-    }
+  if( (rLower.aMem[0].flags & MEM_Null) || (rUpper.aMem[0].flags & MEM_Null) ){
+    pOut = out2Prerelease(p, pOp);
+    pOut->u.i = 0;
+    return SQLITE_OK;
+  }
+  for(i=1; i<nField; i++){
+    if( iLoNull==nField && (rLower.aMem[i].flags & MEM_Null) ) iLoNull = i;
+    if( iHiNull==nField && (rUpper.aMem[i].flags & MEM_Null) ) iHiNull = i;
   }
 
-  rc = sqlite3BtreeCountIndexRange(db, pCrsr, &rLower, &rUpper, &nEntry);
+  if( iLoNull<nField || iHiNull<nField ){
+    if( iLoNull<nField ){
+      rLower.nField = (u16)iLoNull;
+      rLower.default_rc = -1;
+    }
+    if( iHiNull<nField ){
+      rUpper.nField = (u16)iHiNull;
+      rUpper.default_rc = +1;
+    }
+    rc = SQLITE_NOTFOUND;
+  }else{
+    rc = sqlite3BtreeCountIndexRange(db, pCrsr, &rLower, &rUpper, &nEntry);
+  }
   if( rc==SQLITE_NOTFOUND ){
     rc = sqlite3BtreeIndexMoveto(pCrsr, &rLower, &res);
     if( rc ) return rc;
@@ -1514,7 +1535,6 @@ static SQLITE_NOINLINE int doltliteVdbeCountIndexRange(
     while( !sqlite3BtreeEof(pCrsr) ){
       rc = sqlite3VdbeIdxKeyCompare(db, pC, &rUpper, &res);
       if( rc ) return rc;
-      res++;
       if( res>0 ) break;
       nEntry++;
       rc = sqlite3BtreeNext(pCrsr, 0);
@@ -1533,6 +1553,455 @@ static SQLITE_NOINLINE int doltliteVdbeCountIndexRange(
   pOut = out2Prerelease(p, pOp);
   pOut->u.i = nEntry;
   return SQLITE_OK;
+}
+
+static int doltliteVdbeDecodeCol(
+  sqlite3 *db,
+  BtCursor *pCrsr,
+  int iField,
+  Mem *pDflt,
+  Mem *pDest,
+  u8 **ppBuf,
+  u32 *pnBufAlloc
+){
+  u32 nPayload;
+  u32 nAvail = 0;
+  const u8 *zData;
+  u32 nHdr;
+  u32 hdrPos;
+  u64 off = 0;
+  u32 st;
+  int i;
+
+  sqlite3VdbeMemSetNull(pDest);
+  pDest->enc = ENC(db);
+  if( iField<0 ){
+    sqlite3VdbeMemSetInt64(pDest, sqlite3BtreeIntegerKey(pCrsr));
+    return SQLITE_OK;
+  }
+  nPayload = sqlite3BtreePayloadSize(pCrsr);
+  zData = (const u8*)sqlite3BtreePayloadFetch(pCrsr, &nAvail);
+  if( nAvail<nPayload ){
+    int rc;
+    if( *pnBufAlloc<nPayload ){
+      u8 *pNew = (u8*)sqlite3_realloc64(*ppBuf, nPayload);
+      if( !pNew ) return SQLITE_NOMEM_BKPT;
+      *ppBuf = pNew;
+      *pnBufAlloc = nPayload;
+    }
+    rc = sqlite3BtreePayload(pCrsr, 0, nPayload, *ppBuf);
+    if( rc ) return rc;
+    zData = *ppBuf;
+  }
+  if( nPayload==0 || !zData ) return SQLITE_CORRUPT_BKPT;
+  hdrPos = (u32)getVarint32(zData, nHdr);
+  if( nHdr>nPayload || hdrPos>nHdr ) return SQLITE_CORRUPT_BKPT;
+  for(i=0; i<iField; i++){
+    if( hdrPos>=nHdr ){
+      return sqlite3VdbeMemCopy(pDest, pDflt);
+    }
+    hdrPos += (u32)getVarint32(zData + hdrPos, st);
+    off += (u64)sqlite3VdbeSerialTypeLen(st);
+  }
+  if( hdrPos>=nHdr ){
+    return sqlite3VdbeMemCopy(pDest, pDflt);
+  }
+  hdrPos += (u32)getVarint32(zData + hdrPos, st);
+  if( hdrPos>nHdr || (u64)nHdr + off + (u64)sqlite3VdbeSerialTypeLen(st) > (u64)nPayload ){
+    return SQLITE_CORRUPT_BKPT;
+  }
+  sqlite3VdbeSerialGet(zData + nHdr + off, st, pDest);
+  return SQLITE_OK;
+}
+
+static void doltliteVdbeRowidBound(
+  Mem *pMem,
+  int bUpper,
+  int *pbExcl,
+  i64 *piKey,
+  int *pbEmpty
+){
+  u16 flags = pMem->flags;
+  u16 newType;
+  i64 iKey;
+  if( (flags & (MEM_Int|MEM_Real|MEM_IntReal|MEM_Str))==MEM_Str ){
+    applyNumericAffinity(pMem, 0);
+  }
+  iKey = sqlite3VdbeIntValue(pMem);
+  newType = pMem->flags;
+  pMem->flags = flags;
+  if( newType & MEM_Null ){
+    *pbEmpty = 1;
+    return;
+  }
+  if( (newType & (MEM_Int|MEM_IntReal))==0 ){
+    int c;
+    if( (newType & MEM_Real)==0 ){
+      if( !bUpper ){
+        *pbEmpty = 1;
+      }else{
+        *piKey = LARGEST_INT64;
+        *pbExcl = 0;
+      }
+      return;
+    }
+    c = sqlite3IntFloatCompare(iKey, pMem->u.r);
+    if( !bUpper ){
+      if( c>0 ){
+        *pbExcl = 0;
+      }else if( c<0 ){
+        *pbExcl = 1;
+      }
+    }else{
+      if( c>0 ){
+        *pbExcl = 1;
+      }else if( c<0 ){
+        *pbExcl = 0;
+      }
+    }
+  }
+  *piKey = iKey;
+}
+
+static SQLITE_NOINLINE int doltliteVdbeSumRange(
+  Vdbe *p, Op *pOp, Mem *aMem
+){
+  sqlite3 *db = p->db;
+  VdbeCursor *pC;
+  BtCursor *pCrsr;
+  Mem *pOut;
+  Mem *pDflt;
+  int p4val = pOp->p4.i;
+  int nField = p4val & 0xff;
+  int iSumField = (p4val >> 8) - 1;
+  int bTotal = (pOp->p5 & 0x01)!=0;
+  int bLoExcl = (pOp->p5 & 0x02)!=0;
+  int bHiExcl = (pOp->p5 & 0x04)!=0;
+  int bIndex = (pOp->p5 & 0x08)!=0;
+  i64 iLower = 0;
+  i64 iUpper = 0;
+  i64 iSum = 0;
+  i64 nNonNull = 0;
+  UnpackedRecord rLower;
+  UnpackedRecord rUpper;
+  int bEmpty = 0;
+  int bHasMidNull = 0;
+  int rc;
+
+  assert( pOp->p4type==P4_INT32 );
+  assert( nField>0 );
+  assert( p->apCsr[pOp->p1]->eCurType==CURTYPE_BTREE );
+  pC = p->apCsr[pOp->p1];
+  pCrsr = pC->uc.pCursor;
+  assert( pCrsr );
+  pDflt = &aMem[pOp->p3 + nField*2];
+
+  if( !bIndex ){
+    int loExcl = bLoExcl;
+    int hiExcl = bHiExcl;
+    doltliteVdbeRowidBound(&aMem[pOp->p3], 0, &loExcl, &iLower, &bEmpty);
+    if( !bEmpty ){
+      doltliteVdbeRowidBound(&aMem[pOp->p3+1], 1, &hiExcl, &iUpper, &bEmpty);
+    }
+    if( !bEmpty ){
+      if( loExcl ){
+        if( iLower==LARGEST_INT64 ) bEmpty = 1;
+        else iLower++;
+      }
+      if( hiExcl ){
+        if( iUpper==SMALLEST_INT64 ) bEmpty = 1;
+        else iUpper--;
+      }
+      if( iLower>iUpper ) bEmpty = 1;
+    }
+    if( bEmpty ){
+      pOut = out2Prerelease(p, pOp);
+      if( bTotal ) sqlite3VdbeMemSetDouble(pOut, 0.0);
+      else sqlite3VdbeMemSetNull(pOut);
+      return SQLITE_OK;
+    }
+    rc = doltliteBtreeSumRange(db, pCrsr, 1, iLower, iUpper, 0, 0,
+                               0, 0, iSumField, &iSum, &nNonNull);
+  }else{
+    int i;
+    int iLoNull = nField;
+    int iHiNull = nField;
+    rLower.pKeyInfo = pC->pKeyInfo;
+    rLower.nField = (u16)nField;
+    rLower.default_rc = bLoExcl ? -1 : +1;
+    rLower.aMem = &aMem[pOp->p3];
+    rLower.eqSeen = 0;
+    rUpper.pKeyInfo = pC->pKeyInfo;
+    rUpper.nField = (u16)nField;
+    rUpper.default_rc = bHiExcl ? +1 : -1;
+    rUpper.aMem = &aMem[pOp->p3+nField];
+    rUpper.eqSeen = 0;
+
+    if( (rLower.aMem[0].flags & MEM_Null) || (rUpper.aMem[0].flags & MEM_Null) ){
+      pOut = out2Prerelease(p, pOp);
+      if( bTotal ) sqlite3VdbeMemSetDouble(pOut, 0.0);
+      else sqlite3VdbeMemSetNull(pOut);
+      return SQLITE_OK;
+    }
+    for(i=1; i<nField; i++){
+      if( iLoNull==nField && (rLower.aMem[i].flags & MEM_Null) ) iLoNull = i;
+      if( iHiNull==nField && (rUpper.aMem[i].flags & MEM_Null) ) iHiNull = i;
+    }
+    if( iLoNull<nField || iHiNull<nField ){
+      if( iLoNull<nField ){
+        rLower.nField = (u16)iLoNull;
+        rLower.default_rc = -1;
+      }
+      if( iHiNull<nField ){
+        rUpper.nField = (u16)iHiNull;
+        rUpper.default_rc = +1;
+      }
+      bHasMidNull = 1;
+      rc = SQLITE_NOTFOUND;
+    }else{
+      rc = doltliteBtreeSumRange(db, pCrsr, 0, 0, 0, &rLower, &rUpper,
+                                 bLoExcl, bHiExcl, iSumField, &iSum, &nNonNull);
+    }
+  }
+
+  if( rc==SQLITE_OK ){
+    pOut = out2Prerelease(p, pOp);
+    if( bTotal ){
+      sqlite3VdbeMemSetDouble(pOut, nNonNull>0 ? (double)iSum : 0.0);
+    }else if( nNonNull>0 ){
+      pOut->u.i = iSum;
+    }else{
+      sqlite3VdbeMemSetNull(pOut);
+    }
+    return SQLITE_OK;
+  }
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+
+  {
+    FuncDef *pSumFunc = sqlite3FindFunction(
+        db, bTotal ? "total" : "sum", 1, SQLITE_UTF8, 0);
+    sqlite3_context ctx;
+    Mem aggMem;
+    Mem valMem;
+    Mem stepOut;
+    sqlite3_value *pArg = &valMem;
+    u8 *pBuf = 0;
+    u32 nBufAlloc = 0;
+    int res = 0;
+    (void)bHasMidNull;
+    if( !pSumFunc ) return SQLITE_ERROR;
+    sqlite3VdbeMemInit(&aggMem, db, MEM_Null);
+    sqlite3VdbeMemInit(&valMem, db, MEM_Null);
+    sqlite3VdbeMemInit(&stepOut, db, MEM_Null);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.pFunc = pSumFunc;
+    ctx.pVdbe = p;
+    ctx.enc = ENC(db);
+    ctx.pMem = &aggMem;
+    ctx.pOut = &stepOut;
+    ctx.argc = 1;
+
+    if( !bIndex ){
+      rc = sqlite3BtreeTableMoveto(pCrsr, (u64)iLower, 0, &res);
+      if( rc==SQLITE_OK && res<0 ){
+        rc = sqlite3BtreeNext(pCrsr, 0);
+        if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+      }
+      while( rc==SQLITE_OK && !sqlite3BtreeEof(pCrsr) ){
+        if( AtomicLoad(&db->u1.isInterrupted) ){ rc = SQLITE_INTERRUPT; break; }
+        if( sqlite3BtreeIntegerKey(pCrsr)>iUpper ) break;
+        rc = doltliteVdbeDecodeCol(db, pCrsr, iSumField, pDflt, &valMem,
+                                   &pBuf, &nBufAlloc);
+        if( rc ) break;
+        pSumFunc->xSFunc(&ctx, 1, &pArg);
+        if( db->mallocFailed ){ rc = SQLITE_NOMEM_BKPT; break; }
+        rc = sqlite3BtreeNext(pCrsr, 0);
+        if( rc==SQLITE_DONE ){ rc = SQLITE_OK; break; }
+      }
+    }else{
+      rc = sqlite3BtreeIndexMoveto(pCrsr, &rLower, &res);
+      if( rc==SQLITE_OK && res<0 ){
+        rc = sqlite3BtreeNext(pCrsr, 0);
+        if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+      }
+      while( rc==SQLITE_OK && !sqlite3BtreeEof(pCrsr) ){
+        if( AtomicLoad(&db->u1.isInterrupted) ){ rc = SQLITE_INTERRUPT; break; }
+        rc = sqlite3VdbeIdxKeyCompare(db, pC, &rUpper, &res);
+        if( rc ) break;
+        if( res>0 ) break;
+        rc = doltliteVdbeDecodeCol(db, pCrsr, iSumField, pDflt, &valMem,
+                                   &pBuf, &nBufAlloc);
+        if( rc ) break;
+        pSumFunc->xSFunc(&ctx, 1, &pArg);
+        if( db->mallocFailed ){ rc = SQLITE_NOMEM_BKPT; break; }
+        rc = sqlite3BtreeNext(pCrsr, 0);
+        if( rc==SQLITE_DONE ){ rc = SQLITE_OK; break; }
+      }
+    }
+    sqlite3_free(pBuf);
+    sqlite3VdbeMemRelease(&valMem);
+    sqlite3VdbeMemRelease(&stepOut);
+    if( rc==SQLITE_OK ){
+      rc = doltliteBtreeCursorFaultCode(pCrsr);
+    }
+    if( rc!=SQLITE_OK ){
+      sqlite3VdbeMemRelease(&aggMem);
+      return rc;
+    }
+    rc = sqlite3VdbeMemFinalize(&aggMem, pSumFunc);
+    if( rc ){
+      if( (aggMem.flags & MEM_Str) && aggMem.z ){
+        sqlite3VdbeError(p, "%.*s", aggMem.n, aggMem.z);
+      }
+      sqlite3VdbeMemRelease(&aggMem);
+      return rc;
+    }
+    pOut = out2Prerelease(p, pOp);
+    sqlite3VdbeMemMove(pOut, &aggMem);
+    return SQLITE_OK;
+  }
+}
+
+static SQLITE_NOINLINE int doltliteVdbeCountLike(
+  Vdbe *p, Op *pOp, Mem *aMem
+){
+  sqlite3 *db = p->db;
+  VdbeCursor *pC;
+  BtCursor *pCrsr;
+  Mem *pPat;
+  Mem *pDflt;
+  Mem *pOut;
+  int iField = pOp->p4.i;
+  int bNoCase = (pOp->p5 & 0x01)!=0;
+  const u8 *zPat;
+  int nPat;
+  int bSimpleLit = 0;
+  i64 nMatch = 0;
+  i64 nTested = 0;
+  int rc = SQLITE_NOTFOUND;
+
+  assert( pOp->p4type==P4_INT32 );
+  assert( p->apCsr[pOp->p1]->eCurType==CURTYPE_BTREE );
+  pC = p->apCsr[pOp->p1];
+  pCrsr = pC->uc.pCursor;
+  assert( pCrsr );
+  pPat = &aMem[pOp->p3];
+  pDflt = &aMem[pOp->p3+1];
+
+  if( pPat->flags & MEM_Null ){
+    pOut = out2Prerelease(p, pOp);
+    pOut->u.i = 0;
+    return SQLITE_OK;
+  }
+#ifdef SQLITE_LIKE_DOESNT_MATCH_BLOBS
+  if( pPat->flags & MEM_Blob ){
+    pOut = out2Prerelease(p, pOp);
+    pOut->u.i = 0;
+    return SQLITE_OK;
+  }
+#endif
+  nPat = sqlite3_value_bytes(pPat);
+  if( nPat > db->aLimit[SQLITE_LIMIT_LIKE_PATTERN_LENGTH] ){
+    sqlite3VdbeError(p, "LIKE or GLOB pattern too complex");
+    return SQLITE_ERROR;
+  }
+  zPat = sqlite3_value_text(pPat);
+  if( !zPat ){
+    if( db->mallocFailed ) return SQLITE_NOMEM_BKPT;
+    pOut = out2Prerelease(p, pOp);
+    pOut->u.i = 0;
+    return SQLITE_OK;
+  }
+  nPat = sqlite3_value_bytes(pPat);
+
+  if( nPat>=2 && zPat[0]=='%' && zPat[nPat-1]=='%' ){
+    int nLit = nPat - 2;
+    const u8 *zLit = zPat + 1;
+    int j;
+    bSimpleLit = 1;
+    if( bNoCase && nLit>0 && zLit[0]>=0x80 ){
+      bSimpleLit = 0;
+    }else{
+      for(j=0; j<nLit; j++){
+        if( zLit[j]==0 || zLit[j]=='%' || zLit[j]=='_' ){
+          bSimpleLit = 0;
+          break;
+        }
+      }
+    }
+    if( bSimpleLit ){
+      rc = doltliteBtreeCountLike(db, pCrsr, iField, zLit, nLit, bNoCase,
+                                  &nMatch, &nTested);
+    }
+  }
+
+  if( rc==SQLITE_OK ){
+#ifdef SQLITE_TEST
+    extern int sqlite3_like_count;
+    sqlite3_like_count += (int)nTested;
+#endif
+    pOut = out2Prerelease(p, pOp);
+    pOut->u.i = nMatch;
+    return SQLITE_OK;
+  }
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+
+  {
+    FuncDef *pLikeFunc = sqlite3FindFunction(db, "like", 2, SQLITE_UTF8, 0);
+    sqlite3_context ctx;
+    Mem valMem;
+    Mem resMem;
+    sqlite3_value *apArg[2];
+    u8 *pBuf = 0;
+    u32 nBufAlloc = 0;
+    int eof = 0;
+    if( !pLikeFunc ) return SQLITE_ERROR;
+    sqlite3VdbeMemInit(&valMem, db, MEM_Null);
+    sqlite3VdbeMemInit(&resMem, db, MEM_Null);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.pFunc = pLikeFunc;
+    ctx.pVdbe = p;
+    ctx.enc = ENC(db);
+    ctx.pOut = &resMem;
+    ctx.argc = 2;
+    apArg[0] = pPat;
+    apArg[1] = &valMem;
+
+    nMatch = 0;
+    rc = sqlite3BtreeFirst(pCrsr, &eof);
+    while( rc==SQLITE_OK && !eof ){
+      if( AtomicLoad(&db->u1.isInterrupted) ){ rc = SQLITE_INTERRUPT; break; }
+      rc = doltliteVdbeDecodeCol(db, pCrsr, iField, pDflt, &valMem,
+                                 &pBuf, &nBufAlloc);
+      if( rc ) break;
+      sqlite3VdbeMemSetNull(&resMem);
+      ctx.isError = 0;
+      pLikeFunc->xSFunc(&ctx, 2, apArg);
+      if( ctx.isError ){
+        if( (resMem.flags & MEM_Str) && resMem.z ){
+          sqlite3VdbeError(p, "%.*s", resMem.n, resMem.z);
+        }
+        rc = ctx.isError;
+        break;
+      }
+      if( db->mallocFailed ){ rc = SQLITE_NOMEM_BKPT; break; }
+      if( (resMem.flags & MEM_Int) && resMem.u.i!=0 ){
+        nMatch++;
+      }
+      rc = sqlite3BtreeNext(pCrsr, 0);
+      if( rc==SQLITE_DONE ){ rc = SQLITE_OK; break; }
+    }
+    sqlite3_free(pBuf);
+    sqlite3VdbeMemRelease(&valMem);
+    sqlite3VdbeMemRelease(&resMem);
+    if( rc==SQLITE_OK ){
+      rc = doltliteBtreeCursorFaultCode(pCrsr);
+    }
+    if( rc ) return rc;
+    pOut = out2Prerelease(p, pOp);
+    pOut->u.i = nMatch;
+    return SQLITE_OK;
+  }
 }
 
 static SQLITE_NOINLINE int doltliteVdbeSeekPrefixTail(
@@ -5051,6 +5520,37 @@ case OP_DoltliteMutMapReserve: {
 case OP_CountIndexRange: {    /* out2 */
   rc = doltliteVdbeCountIndexRange(p, pOp, aMem);
   if( rc ) goto abort_due_to_error;
+  goto check_for_interrupt;
+}
+
+/* Opcode: SumRange P1 P2 P3 P4 P5
+** Synopsis: r[P2]=sum_range(cur=P1, bounds=r[P3..], col/nField=P4, flags=P5)
+**
+** Compute SUM or TOTAL of one column over a PK/index range directly in
+** Prolly leaves, falling back to SQLite's sumStep/Finalize on non-integer
+** values, overflow, defaults, or pending edits.
+*/
+case OP_SumRange: {    /* out2 */
+  rc = doltliteVdbeSumRange(p, pOp, aMem);
+  if( rc ){
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
+  }
+  goto check_for_interrupt;
+}
+
+/* Opcode: CountLike P1 P2 P3 P4 P5
+** Synopsis: r[P2]=count_like(cur=P1, pat=r[P3], col=P4, flags=P5)
+**
+** Count rows in cursor P1 whose column P4 matches LIKE pattern r[P3],
+** using leaf-level SIMD scan when possible and falling back to like().
+*/
+case OP_CountLike: {    /* out2 */
+  rc = doltliteVdbeCountLike(p, pOp, aMem);
+  if( rc ){
+    if( rc==SQLITE_NOMEM ) goto no_mem;
+    goto abort_due_to_error;
+  }
   goto check_for_interrupt;
 }
 #endif

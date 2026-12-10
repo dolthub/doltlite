@@ -20,6 +20,15 @@
 #include <math.h>
 #endif
 #include "vdbeInt.h"
+#ifdef DOLTLITE_PROLLY
+# if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)
+#  include <arm_neon.h>
+#  define DL_FUNC_LIKE_SIMD_NEON 1
+# elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP>=2)
+#  include <emmintrin.h> /* amalgamator: dontcache */
+#  define DL_FUNC_LIKE_SIMD_SSE2 1
+# endif
+#endif
 
 /*
 ** Return the collating function associated with a function.
@@ -781,28 +790,134 @@ static int likeContainsLiteralFast(
   if( pInfo->noCase ){
     /* The generic matcher stops at the first NUL of the string, so nothing
     ** at or after one can match, and the scan looks for a NUL as it goes.
-    ** A word is examined byte by byte only if it may hold a NUL or the
+    ** A vector/word is examined byte by byte only if it may hold a NUL or the
     ** first literal byte followed by the second; testing two bytes keeps
-    ** that rare enough that the branch predicts. The word tests can flag a
-    ** byte that does not qualify, never miss one that does. */
-    const u64 kOnes = ((u64)0x01010101)<<32 | 0x01010101;
-    const u64 kHigh = kOnes<<7;
+    ** that rare enough that the branch predicts. */
     u8 aFold[2] = {0, 0}, aByte[2] = {0, 0};
-    u64 aFoldMask[2] = {0, 0}, aByteMask[2] = {0, 0};
     int bTwo = nLit>1 && zLit[1]<0x80;
     int nLast = nStr - nLit;
     if( nLit==0 ) return 1;
     if( zLit[0]>=0x80 ) return -1;
+    if( nLit>nStr ) return 0;
     for(i=0; i<=bTwo; i++){
       aFold[i] = sqlite3Isalpha(zLit[i]) ? 0x20 : 0;
       aByte[i] = zLit[i] | aFold[i];
-      aFoldMask[i] = kOnes * aFold[i];
-      aByteMask[i] = kOnes * aByte[i];
     }
     i = 0;
-    while( i<=nLast ){
-      int iEnd = i+1;
-      if( i+8+bTwo<=nStr ){
+#if defined(DL_FUNC_LIKE_SIMD_NEON)
+    {
+      uint8x16_t vZero = vdupq_n_u8(0);
+      uint8x16_t vFold0 = vdupq_n_u8(aFold[0]);
+      uint8x16_t vByte0 = vdupq_n_u8(aByte[0]);
+      uint8x16_t vFold1 = vdupq_n_u8(aFold[1]);
+      uint8x16_t vByte1 = vdupq_n_u8(aByte[1]);
+      while( i+16+bTwo<=nStr ){
+        uint8x16_t v0 = vld1q_u8(zStr + i);
+        uint8x16_t eq0 = vceqq_u8(vorrq_u8(v0, vFold0), vByte0);
+        uint8x16_t isZ = vceqq_u8(v0, vZero);
+        uint8x16_t hit;
+        uint64x2_t h64;
+        if( bTwo ){
+          uint8x16_t v1 = vld1q_u8(zStr + i + 1);
+          uint8x16_t eq1 = vceqq_u8(vorrq_u8(v1, vFold1), vByte1);
+          hit = vorrq_u8(vandq_u8(eq0, eq1), isZ);
+        }else{
+          hit = vorrq_u8(eq0, isZ);
+        }
+        h64 = vreinterpretq_u64_u8(hit);
+        if( vget_lane_u64(vorr_u64(vget_low_u64(h64), vget_high_u64(h64)), 0) ){
+          int k, iEnd = i + 16;
+          if( iEnd>nLast+1 ) iEnd = nLast + 1;
+          for(k=i; k<iEnd; k++){
+            u8 c = zStr[k];
+            if( c==0 ) return 0;
+            if( (c | aFold[0])==aByte[0] && likeFoldedEqual(zStr+k, zLit, nLit) ){
+              return 1;
+            }
+          }
+        }
+        i += 16;
+      }
+      if( i<=nLast && nStr>=16+bTwo ){
+        int iTail = nStr - 16 - bTwo;
+        uint8x16_t v0 = vld1q_u8(zStr + iTail);
+        uint8x16_t eq0 = vceqq_u8(vorrq_u8(v0, vFold0), vByte0);
+        uint8x16_t isZ = vceqq_u8(v0, vZero);
+        uint8x16_t hit;
+        uint64x2_t h64;
+        if( bTwo ){
+          uint8x16_t v1 = vld1q_u8(zStr + iTail + 1);
+          uint8x16_t eq1 = vceqq_u8(vorrq_u8(v1, vFold1), vByte1);
+          hit = vorrq_u8(vandq_u8(eq0, eq1), isZ);
+        }else{
+          hit = vorrq_u8(eq0, isZ);
+        }
+        h64 = vreinterpretq_u64_u8(hit);
+        if( vget_lane_u64(vorr_u64(vget_low_u64(h64), vget_high_u64(h64)), 0)==0 ){
+          return 0;
+        }
+      }
+    }
+#elif defined(DL_FUNC_LIKE_SIMD_SSE2)
+    {
+      __m128i vZero = _mm_setzero_si128();
+      __m128i vFold0 = _mm_set1_epi8((char)aFold[0]);
+      __m128i vByte0 = _mm_set1_epi8((char)aByte[0]);
+      __m128i vFold1 = _mm_set1_epi8((char)aFold[1]);
+      __m128i vByte1 = _mm_set1_epi8((char)aByte[1]);
+      while( i+16+bTwo<=nStr ){
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(zStr + i));
+        __m128i eq0 = _mm_cmpeq_epi8(_mm_or_si128(v0, vFold0), vByte0);
+        __m128i isZ = _mm_cmpeq_epi8(v0, vZero);
+        __m128i hit;
+        if( bTwo ){
+          __m128i v1 = _mm_loadu_si128((const __m128i*)(zStr + i + 1));
+          __m128i eq1 = _mm_cmpeq_epi8(_mm_or_si128(v1, vFold1), vByte1);
+          hit = _mm_or_si128(_mm_and_si128(eq0, eq1), isZ);
+        }else{
+          hit = _mm_or_si128(eq0, isZ);
+        }
+        if( _mm_movemask_epi8(hit)!=0 ){
+          int k, iEnd = i + 16;
+          if( iEnd>nLast+1 ) iEnd = nLast + 1;
+          for(k=i; k<iEnd; k++){
+            u8 c = zStr[k];
+            if( c==0 ) return 0;
+            if( (c | aFold[0])==aByte[0] && likeFoldedEqual(zStr+k, zLit, nLit) ){
+              return 1;
+            }
+          }
+        }
+        i += 16;
+      }
+      if( i<=nLast && nStr>=16+bTwo ){
+        int iTail = nStr - 16 - bTwo;
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(zStr + iTail));
+        __m128i eq0 = _mm_cmpeq_epi8(_mm_or_si128(v0, vFold0), vByte0);
+        __m128i isZ = _mm_cmpeq_epi8(v0, vZero);
+        __m128i hit;
+        if( bTwo ){
+          __m128i v1 = _mm_loadu_si128((const __m128i*)(zStr + iTail + 1));
+          __m128i eq1 = _mm_cmpeq_epi8(_mm_or_si128(v1, vFold1), vByte1);
+          hit = _mm_or_si128(_mm_and_si128(eq0, eq1), isZ);
+        }else{
+          hit = _mm_or_si128(eq0, isZ);
+        }
+        if( _mm_movemask_epi8(hit)==0 ){
+          return 0;
+        }
+      }
+    }
+#else
+    {
+      const u64 kOnes = ((u64)0x01010101)<<32 | 0x01010101;
+      const u64 kHigh = kOnes<<7;
+      u64 aFoldMask[2], aByteMask[2];
+      aFoldMask[0] = kOnes * aFold[0];
+      aByteMask[0] = kOnes * aByte[0];
+      aFoldMask[1] = kOnes * aFold[1];
+      aByteMask[1] = kOnes * aByte[1];
+      while( i+8+bTwo<=nStr ){
         u64 w, x, t;
         memcpy(&w, zStr+i, 8);
         x = (w | aFoldMask[0]) ^ aByteMask[0];
@@ -812,18 +927,26 @@ static int likeContainsLiteralFast(
           x = (x | aFoldMask[1]) ^ aByteMask[1];
           t &= (x - kOnes) & ~x;
         }
-        iEnd = i+8;
-        if( ((t | ((w - kOnes) & ~w)) & kHigh)==0 ){
-          i = iEnd;
-          continue;
+        if( ((t | ((w - kOnes) & ~w)) & kHigh)!=0 ){
+          int k, iEnd = i + 8;
+          if( iEnd>nLast+1 ) iEnd = nLast + 1;
+          for(k=i; k<iEnd; k++){
+            u8 c = zStr[k];
+            if( c==0 ) return 0;
+            if( (c | aFold[0])==aByte[0] && likeFoldedEqual(zStr+k, zLit, nLit) ){
+              return 1;
+            }
+          }
         }
+        i += 8;
       }
-      for(; i<iEnd && i<=nLast; i++){
-        u8 c = zStr[i];
-        if( c==0 ) return 0;
-        if( (c | aFold[0])==aByte[0] && likeFoldedEqual(zStr+i, zLit, nLit) ){
-          return 1;
-        }
+    }
+#endif
+    for(; i<=nLast; i++){
+      u8 c = zStr[i];
+      if( c==0 ) return 0;
+      if( (c | aFold[0])==aByte[0] && likeFoldedEqual(zStr+i, zLit, nLit) ){
+        return 1;
       }
     }
     return 0;
