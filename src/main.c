@@ -15,6 +15,9 @@
 ** accessed by users of the library.
 */
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_stmt_cache.h"
+#endif
 
 #ifdef SQLITE_ENABLE_FTS3
 # include "fts3.h"
@@ -933,6 +936,11 @@ int sqlite3_db_release_memory(sqlite3 *db){
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
   sqlite3BtreeEnterAll(db);
   for(i=0; i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
@@ -1343,6 +1351,11 @@ static int sqlite3Close(sqlite3 *db, int forceZombie){
   ** some prepared statements internally.
   */
   sqlite3VtabRollback(db);
+#ifdef DOLTLITE_PROLLY
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
 
   /* Legacy behavior (sqlite3_close() behavior) is to return
   ** SQLITE_BUSY if the connection can not be closed immediately.
@@ -1439,6 +1452,11 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
     sqlite3_mutex_leave(db->mutex);
     return;
   }
+#ifdef DOLTLITE_PROLLY
+  if( db->pStmtCache ){
+    doltliteStmtCacheDestroy(db);
+  }
+#endif
 
   /* If we reach this point, it means that the database connection has
   ** closed all sqlite3_stmt and sqlite3_backup objects and has been

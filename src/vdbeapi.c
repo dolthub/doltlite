@@ -16,6 +16,9 @@
 #include "sqliteInt.h"
 #include "vdbeInt.h"
 #include "opcodes.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_stmt_cache.h"
+#endif
 
 #ifndef SQLITE_OMIT_DEPRECATED
 /*
@@ -119,6 +122,9 @@ int sqlite3_finalize(sqlite3_stmt *pStmt){
     checkProfileCallback(db, v);
     assert( v->eVdbeState>=VDBE_READY_STATE );
     rc = sqlite3VdbeReset(v);
+#ifdef DOLTLITE_PROLLY
+    if( !v->pStmtCacheSlot || !doltliteStmtCacheRelease(v, rc) )
+#endif
     sqlite3VdbeDelete(v);
     rc = sqlite3ApiExit(db, rc);
     sqlite3LeaveMutexAndCloseZombie(db);
@@ -173,6 +179,12 @@ int sqlite3_clear_bindings(sqlite3_stmt *pStmt){
 #endif
 
   sqlite3_mutex_enter(mutex);
+#ifdef DOLTLITE_PROLLY
+  if( p->bAutoParam ){
+    sqlite3_mutex_leave(mutex);
+    return SQLITE_OK;
+  }
+#endif
   for(i=0; i<p->nVar; i++){
     Mem *pVar = &p->aVar[i];
     if( (pVar->flags & MEM_Int)!=0 && pVar->u.i>=0 && pVar->u.i<=1 ){
@@ -1858,7 +1870,11 @@ static int vdbeUnbind(Vdbe *p, unsigned int i){
         "bind on a busy prepared statement: [%s]", p->zSql);
     return SQLITE_MISUSE_BKPT;
   }
+#ifdef DOLTLITE_PROLLY
+  if( p->bAutoParam || i>=(unsigned int)p->nVar ){
+#else
   if( i>=(unsigned int)p->nVar ){
+#endif
     sqlite3Error(p->db, SQLITE_RANGE);
     sqlite3_mutex_leave(p->db->mutex);
     return SQLITE_RANGE;
@@ -2021,7 +2037,11 @@ int sqlite3_bind_int64(sqlite3_stmt *pStmt, int i, sqlite_int64 iValue){
         "bind on a busy prepared statement: [%s]", p->zSql);
     return SQLITE_MISUSE_BKPT;
   }
+#ifdef DOLTLITE_PROLLY
+  if( p->bAutoParam || i<=0 || (--i)>=p->nVar ){
+#else
   if( i<=0 || (--i)>=p->nVar ){
+#endif
     sqlite3Error(p->db, SQLITE_RANGE);
     sqlite3_mutex_leave(p->db->mutex);
     return SQLITE_RANGE;
@@ -2193,7 +2213,11 @@ int sqlite3_bind_zeroblob64(sqlite3_stmt *pStmt, int i, sqlite3_uint64 n){
 */
 int sqlite3_bind_parameter_count(sqlite3_stmt *pStmt){
   Vdbe *p = (Vdbe*)pStmt;
+#ifdef DOLTLITE_PROLLY
+  return (p && !p->bAutoParam) ? p->nVar : 0;
+#else
   return p ? p->nVar : 0;
+#endif
 }
 
 /*
@@ -2204,7 +2228,11 @@ int sqlite3_bind_parameter_count(sqlite3_stmt *pStmt){
 */
 const char *sqlite3_bind_parameter_name(sqlite3_stmt *pStmt, int i){
   Vdbe *p = (Vdbe*)pStmt;
+#ifdef DOLTLITE_PROLLY
+  if( p==0 || p->bAutoParam ) return 0;
+#else
   if( p==0 ) return 0;
+#endif
   return sqlite3VListNumToName(p->pVList, i);
 }
 
@@ -2214,7 +2242,11 @@ const char *sqlite3_bind_parameter_name(sqlite3_stmt *pStmt, int i){
 ** return 0.
 */
 int sqlite3VdbeParameterIndex(Vdbe *p, const char *zName, int nName){
+#ifdef DOLTLITE_PROLLY
+  if( p==0 || zName==0 || p->bAutoParam ) return 0;
+#else
   if( p==0 || zName==0 ) return 0;
+#endif
   return sqlite3VListNameToNum(p->pVList, zName, nName);
 }
 int sqlite3_bind_parameter_index(sqlite3_stmt *pStmt, const char *zName){
@@ -2263,6 +2295,14 @@ int sqlite3TransferBindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
 int sqlite3_transfer_bindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
   Vdbe *pFrom = (Vdbe*)pFromStmt;
   Vdbe *pTo = (Vdbe*)pToStmt;
+#ifdef DOLTLITE_PROLLY
+  if( pFrom->bAutoParam || pTo->bAutoParam ){
+    int nFrom = pFrom->bAutoParam ? 0 : pFrom->nVar;
+    int nTo = pTo->bAutoParam ? 0 : pTo->nVar;
+    if( nFrom!=nTo ) return SQLITE_ERROR;
+    return SQLITE_OK;
+  }
+#endif
   if( pFrom->nVar!=pTo->nVar ){
     return SQLITE_ERROR;
   }
@@ -2322,7 +2362,11 @@ int sqlite3_stmt_explain(sqlite3_stmt *pStmt, int eMode){
     rc = SQLITE_ERROR;
   }else if( v->eVdbeState!=VDBE_READY_STATE ){
     rc = SQLITE_BUSY;
+#ifdef DOLTLITE_PROLLY
+  }else if( !v->bAutoParam && v->nMem>=10 && (eMode!=2 || v->haveEqpOps) ){
+#else
   }else if( v->nMem>=10 && (eMode!=2 || v->haveEqpOps) ){
+#endif
     /* No reprepare necessary */
     v->explain = eMode;
     rc = SQLITE_OK;

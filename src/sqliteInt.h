@@ -1905,6 +1905,8 @@ struct sqlite3 {
   Table *pInternalRowidTable;
   const char *zInternalRowid;
   DoltliteNoRules nonlocalNoRules;
+  struct DoltliteStmtCache *pStmtCache;
+  u32 iStmtCacheGen;
 #endif
 };
 

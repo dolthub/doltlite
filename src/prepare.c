@@ -14,6 +14,9 @@
 ** from disk.
 */
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_stmt_cache.h"
+#endif
 
 /*
 ** Fill the InitData structure with an error message that indicates
@@ -944,6 +947,47 @@ static int sqlite3LockAndPrepare(
     (void)doltliteNonlocalSync(db);
   }
 retry_after_nonlocal_sync:
+  if( bTopLevel && pOld==0 && db->init.busy==0 && !db->mallocFailed
+   && !db->bPendingSchemaReset && db->xAuth==0
+   && (prepFlags & SQLITE_PREPARE_SAVESQL)!=0
+   && (prepFlags & ~(SQLITE_PREPARE_SAVESQL|SQLITE_PREPARE_PERSISTENT))==0
+  ){
+    DoltliteStmtCanon sCanon;
+    int iCacheRc = doltliteStmtCacheCheckout(
+        db, zSql, nBytes, prepFlags, ppStmt, pzTail, &sCanon);
+    if( iCacheRc==1 ){
+      rc = SQLITE_OK;
+      goto lock_and_prepare_out;
+    }
+    if( iCacheRc==0 ){
+      sqlite3_stmt *pTplStmt = 0;
+      const char *zTplTail = 0;
+      int tplRc = sqlite3Prepare(db, sCanon.zTemplate, sCanon.nTemplate,
+          prepFlags | SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_DONT_LOG,
+          0, &pTplStmt, &zTplTail);
+      if( tplRc==SQLITE_OK && pTplStmt!=0
+       && !db->mallocFailed && !db->bPendingSchemaReset
+       && !DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db))
+       && !(db->mDoltlitePending
+            & (DOLTLITE_PEND_CHUNK_SRC_ERR|DOLTLITE_PEND_MISSING_CHUNK_ERR))
+      ){
+        if( doltliteStmtCacheStore(db, (Vdbe*)pTplStmt, &sCanon) ){
+          *ppStmt = pTplStmt;
+          if( pzTail ) *pzTail = sCanon.zOrigTail;
+          rc = SQLITE_OK;
+          goto lock_and_prepare_out;
+        }
+      }
+      if( pTplStmt ){
+        sqlite3VdbeFinalize((Vdbe*)pTplStmt);
+      }
+      if( db->mallocFailed || tplRc==SQLITE_NOMEM ){
+        rc = db->mallocFailed ? SQLITE_NOMEM_BKPT : tplRc;
+        goto lock_and_prepare_out;
+      }
+      sqlite3ErrorClear(db);
+    }
+  }
 #endif
   do{
     /* Make multiple attempts to compile the SQL, until it either succeeds
@@ -1044,6 +1088,9 @@ int sqlite3Reprepare(Vdbe *p){
   const char *zSql;
   sqlite3 *db;
   u8 prepFlags;
+#ifdef DOLTLITE_PROLLY
+  int bWasAutoParam;
+#endif
 
   assert( sqlite3_mutex_held(sqlite3VdbeDb(p)->mutex) );
   zSql = sqlite3_sql((sqlite3_stmt *)p);
@@ -1051,6 +1098,9 @@ int sqlite3Reprepare(Vdbe *p){
   db = sqlite3VdbeDb(p);
   assert( sqlite3_mutex_held(db->mutex) );
   prepFlags = sqlite3VdbePrepareFlags(p);
+#ifdef DOLTLITE_PROLLY
+  bWasAutoParam = doltliteStmtIsAutoParam(p);
+#endif
   rc = sqlite3LockAndPrepare(db, zSql, -1, prepFlags, p, &pNew, 0);
   if( rc ){
     if( rc==SQLITE_NOMEM ){
@@ -1061,7 +1111,17 @@ int sqlite3Reprepare(Vdbe *p){
   }else{
     assert( pNew!=0 );
   }
+#ifdef DOLTLITE_PROLLY
+  if( bWasAutoParam ){
+    doltliteStmtCacheDetach(p);
+  }
+#endif
   sqlite3VdbeSwap((Vdbe*)pNew, p);
+#ifdef DOLTLITE_PROLLY
+  if( bWasAutoParam ){
+    doltliteStmtCacheFinishReprepare((Vdbe*)pNew, p);
+  }else
+#endif
   sqlite3TransferBindings(pNew, (sqlite3_stmt*)p);
   sqlite3VdbeResetStepResult((Vdbe*)pNew);
   sqlite3VdbeFinalize((Vdbe*)pNew);
@@ -1107,6 +1167,32 @@ int sqlite3_prepare_v2(
   assert( rc==SQLITE_OK || ppStmt==0 || *ppStmt==0 );
   return rc;
 }
+#ifdef DOLTLITE_PROLLY
+int sqlite3PrepareV2Locked(
+  sqlite3 *db,
+  const char *zSql,
+  int nBytes,
+  sqlite3_stmt **ppStmt,
+  const char **pzTail
+){
+  assert( sqlite3_mutex_held(db->mutex) );
+  *ppStmt = 0;
+  if( db->pParse==0 && db->init.busy==0 && !db->mallocFailed
+   && !db->bPendingSchemaReset && db->xAuth==0
+   && !DOLTLITE_UNLIKELY(db->mDoltlitePending)
+   && !DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db))
+  ){
+    DoltliteStmtCanon sCanon;
+    if( doltliteStmtCacheCheckout(db, zSql, nBytes, SQLITE_PREPARE_SAVESQL,
+                                  ppStmt, pzTail, &sCanon)==1 ){
+      db->busyHandler.nBusy = 0;
+      return SQLITE_OK;
+    }
+  }
+  return sqlite3LockAndPrepare(db, zSql, nBytes, SQLITE_PREPARE_SAVESQL, 0,
+                               ppStmt, pzTail);
+}
+#endif
 int sqlite3_prepare_v3(
   sqlite3 *db,              /* Database handle. */
   const char *zSql,         /* UTF-8 encoded SQL statement. */

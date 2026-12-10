@@ -95,7 +95,11 @@ char *sqlite3VdbeExpandSql(
       assert( (zRawSql - zStart) > 0 );
       sqlite3_str_append(&out, zStart, (int)(zRawSql-zStart));
     }
+#ifdef DOLTLITE_PROLLY
+  }else if( p->nVar==0 || p->bAutoParam ){
+#else
   }else if( p->nVar==0 ){
+#endif
     sqlite3_str_append(&out, zRawSql, sqlite3Strlen30(zRawSql));
   }else{
     while( zRawSql[0] ){

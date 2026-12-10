@@ -292,7 +292,7 @@ if {$doltlite} {
     doltlite_add_int.h doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_cmd.h doltlite_commit.h
     doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_diff_vtab.h doltlite_export_int.h doltlite_framed.h doltlite_gc_int.h doltlite_ignore.h doltlite_internal.h doltlite_register.h doltlite_test_hooks.h
     doltlite_branch_int.h doltlite_merge_api.h doltlite_merge_int.h doltlite_merge_ddl_int.h doltlite_merge_constraints_int.h
-    doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h
+    doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h doltlite_stmt_cache.h
     doltlite_record.h doltlite_remote.h doltlite_remote_int.h doltlite_remote_sql_int.h doltlite_http_wire.h doltlite_vtab_util.h
     doltlite_creds.h doltlite_mbedtls_config.h doltlite_net.h doltlite_tls.h
   } {
@@ -1036,7 +1036,7 @@ proc emit_doltlite_engine_block {} {
     prolly_btree_txn.c prolly_btree_savepoint.c prolly_btree_txn_coord.c
     pager_shim.c doltlite_backup.c sortkey.c doltlite_chunk_source.c
     doltlite_creds.c doltlite_tls.c
-    doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
+    doltlite.c doltlite_stmt_cache.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
     doltlite_reset.c doltlite_merge_cmd.c doltlite_merge_working.c doltlite_cherry_pick.c
     doltlite_revert.c doltlite_rebase_plan.c doltlite_rebase_replay.c doltlite_rebase.c doltlite_config.c
     doltlite_commit.c doltlite_ref.c doltlite_log.c
