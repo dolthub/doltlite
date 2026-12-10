@@ -4,6 +4,7 @@ set -o pipefail
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 CC="${CC:-cc}"
+read -r -a cflags <<< "${CFLAGS:--O2}"
 DOLTLITE_EXTRA_LIBS=""
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) DOLTLITE_EXTRA_LIBS="-lws2_32 -lbcrypt -lcrypt32";; esac
 TMP=$(mktemp -d)
@@ -13,7 +14,7 @@ BIN="${DOLTLITE_CREDS_KAT_BIN:-$TMP/creds_kat}"
 
 echo "=== doltlite creds KAT ==="
 if [ -z "${DOLTLITE_CREDS_KAT_BIN:-}" ]; then
-  "$CC" -O2 -Wall \
+  "$CC" "${cflags[@]}" -Wall \
     -I "$HERE/src" -I "$HERE/ext/ed25519" \
     "$HERE/test/doltlite_creds_kat.c" \
     "$HERE/test/sqlite3_alloc_stub.c" \

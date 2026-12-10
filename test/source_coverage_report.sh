@@ -61,10 +61,15 @@ llvm-cov export "$BUILD_DIR/doltlite" -object "$BUILD_DIR/doltlite-remotesrv" \
   -instr-profile="$PROFILE_DATA" -format=lcov > "$scratch/native.lcov"
 llvm-cov export "$BUILD_DIR/testfixture" \
   -instr-profile="$PROFILE_DATA" -format=lcov > "$scratch/fixture.lcov"
+llvm-cov export "$BUILD_DIR/doltlite" -object "$BUILD_DIR/doltlite-remotesrv" \
+  -instr-profile="$PROFILE_DATA" -skip-expansions > "$scratch/native.json"
+llvm-cov export "$BUILD_DIR/testfixture" \
+  -instr-profile="$PROFILE_DATA" -skip-expansions > "$scratch/fixture.json"
 
 status=0
 python3 "$SCRIPT_DIR/source_coverage.py" report "$REPO_ROOT" "$REPORT_DIR" \
   "$scratch/native.lcov" "$scratch/fixture.lcov" "$BUILD_DIR/sqlite3.c" "$LINE_MAP" \
+  "$scratch/native.json" "$scratch/fixture.json" \
   "$(wc -l < "$PROFILE_LIST" | tr -d ' ')" || status=$?
 if [ "$status" -gt 1 ]; then
   exit "$status"

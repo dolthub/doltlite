@@ -61,4 +61,36 @@ do_catchsql_test jsonb01-3.1 {
   SELECT json(strdup(x'6B37616263162d'));
 } {1 {malformed JSON}}
 
+foreach {label value} {
+  literals {[null,true,false]}
+  integers {[-12,-0xF,42]}
+  floats {[.5,-.25,1e+3,-2e-2]}
+  escapes {["quoted \"text\"","\u2603","line\nfeed"]}
+  json5-escapes {['"','\x41','\v']}
+} {
+  do_execsql_test jsonb01-valid.$label {
+    SELECT json_valid(jsonb($value), 8), json_error_position(jsonb($value));
+  } {1 0}
+}
+
+foreach {label hex} {
+  integer-minus 132D
+  integer-nondigit 233177
+  hex-nondigit 3430785A
+  leading-dot 252E31
+  trailing-dot 25312E
+  invalid-exponent 3531652B
+  text-unescaped-quote 1822
+  text-control-character 180A
+  text-incomplete-escape 185C
+  text-unknown-escape 285C78
+  text-incomplete-unicode 385C7531
+  text-invalid-unicode 685C753031305A
+  text-invalid-json5-escape 395C7847
+} {
+  do_execsql_test jsonb01-strict.$label {
+    SELECT json_valid(unhex($hex), 8), json_error_position(unhex($hex)) > 0;
+  } {0 1}
+}
+
 finish_test
