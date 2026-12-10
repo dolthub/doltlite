@@ -278,6 +278,35 @@ static SQLITE_INLINE int prollyChunkerWeibullSkip4(
 }
 #endif
 
+/* Weibull monotonicity shrink-run skip: when pLevel->nBytes <= origBefore(j)
+** and origCum(stop) <= 8192 (or exact match with origCum(stop) < CHUNK_MAX),
+** no interior item in [j, stop) of a canonical leaf can trigger a boundary. */
+static SQLITE_INLINE int prollyChunkerSkipLeafShrinkRun(
+  ProllyChunkerLevel *pLevel, const ProllyNode *pLeaf,
+  int *pJ, int runEnd
+){
+  int j = *pJ;
+  int stop = runEnd < (int)pLeaf->nItems ? runEnd : (int)pLeaf->nItems - 1;
+  if( stop > j ){
+    i64 origBefore = (i64)prollyNodeOffset(pLeaf->pKeyOff, j)
+                   + (i64)prollyNodeOffset(pLeaf->pValOff, j) + (i64)j * 8;
+    i64 origStop = (i64)prollyNodeOffset(pLeaf->pKeyOff, stop)
+                 + (i64)prollyNodeOffset(pLeaf->pValOff, stop) + (i64)stop * 8;
+    if( (pLevel->nBytes == origBefore
+         && (stop == 1 || origStop < PROLLY_CHUNK_MAX))
+     || (pLevel->nBytes < origBefore && origStop <= 8192) ){
+      int nRun = stop - j;
+      int rc = prollyNodeBuilderAddRun(&pLevel->builder, pLeaf, j, stop);
+      if( rc != SQLITE_OK ) return rc;
+      pLevel->nItems += nRun;
+      pLevel->nBytes += origStop - origBefore;
+      pLevel->subtreeCount += (u64)nRun;
+      *pJ = stop;
+    }
+  }
+  return SQLITE_OK;
+}
+
 /* 4-way SIMD XXH32 + conservative 4-key Weibull scan helpers (prolly_xxhash.c). */
 int prollyScanFixedZeroValBoundary(
   const u8 *pKeyData, int nK, int k, int runEnd, i64 nCurBytes,

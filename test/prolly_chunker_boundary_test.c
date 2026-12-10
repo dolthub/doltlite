@@ -10,6 +10,7 @@
 #include "prolly_chunker.h"
 #include "prolly_cursor.h"
 #include "prolly_mutate.h"
+#include "prolly_check.h"
 #include "prolly_node.h"
 #include "chunk_store.h"
 #include "lib/c_test_common.h"
@@ -3424,6 +3425,319 @@ static void test_cv_pool_bulk_streaming_and_batched_l1(void){
   }
 }
 
+static void verifyCanonicalAndCheck(
+  const char *zTag, ChunkStore *pCs, ProllyCache *pCache,
+  const ProllyHash *pRoot, u8 flags, u64 expectedRows
+){
+  char *zErr = 0;
+  u64 gotRows = 0;
+  int crc = prollyCheckTree(pCs, pRoot, flags, &zErr);
+  check(zTag, crc==SQLITE_OK);
+  sqlite3_free(zErr);
+  check(zTag, prollySubtreeCount(pCs, pCache, pRoot, &gotRows)==SQLITE_OK
+              && gotRows==expectedRows);
+  verifyCanonicalRoot(zTag, pCs, pCache, pRoot, flags);
+}
+
+/* Exhaustive Straddle16 XXH32 equivalence across lengths 16..128 (and SameLen/
+** Inline across 0..128), plus exact-size heap allocations for ASAN OOB check. */
+static void test_xxh32_straddle16_exhaustive(void){
+  static const u32 aSeeds[] = { 0u, 1u, 0x12345678u, 0xdeadbeefu };
+  static const int aEdge[] = {
+    16, 17, 19, 20, 23, 24, 30, 31, 32, 33, 35, 36,
+    46, 47, 48, 49, 63, 64, 65, 79, 80, 95, 96, 127, 128
+  };
+  u8 aBuf[4][144];
+  int i, si, a, b, nBad = 0, nBadSame = 0, nBadExact = 0;
+
+  for(i=0; i<4; i++){
+    int j;
+    for(j=0; j<144; j++){
+      aBuf[i][j] = (u8)((j * 53 + i * 31 + 17) & 0xff);
+    }
+  }
+  for(si=0; si<(int)(sizeof(aSeeds)/sizeof(aSeeds[0])); si++){
+    u32 seed = aSeeds[si];
+    for(a=0; a<=128; a++){
+      u32 aGot[4];
+      prollyXXH32x4SameLen(aBuf[0]+1, aBuf[1]+2, aBuf[2]+3, aBuf[3]+0,
+                           a, seed, aGot);
+      if( aGot[0]!=prollyXXH32(aBuf[0]+1, a, seed)
+       || aGot[1]!=prollyXXH32(aBuf[1]+2, a, seed)
+       || aGot[2]!=prollyXXH32(aBuf[2]+3, a, seed)
+       || aGot[3]!=prollyXXH32(aBuf[3]+0, a, seed)
+       || prollyXXH32Inline(aBuf[0]+1, a, seed)!=aGot[0] ){
+        nBadSame++;
+      }
+    }
+    for(a=0; a<(int)(sizeof(aEdge)/sizeof(aEdge[0])); a++){
+      for(b=0; b<(int)(sizeof(aEdge)/sizeof(aEdge[0])); b++){
+        int n0 = aEdge[a], n1 = aEdge[b];
+        int n2 = aEdge[(a + b) % (int)(sizeof(aEdge)/sizeof(aEdge[0]))];
+        int n3 = aEdge[(a * 3 + b + 5) % (int)(sizeof(aEdge)/sizeof(aEdge[0]))];
+        u32 aGot[4];
+        prollyXXH32x4Straddle16(aBuf[0]+1, n0, aBuf[1]+2, n1,
+                                aBuf[2]+3, n2, aBuf[3]+0, n3, seed, aGot);
+        if( aGot[0]!=prollyXXH32(aBuf[0]+1, n0, seed)
+         || aGot[1]!=prollyXXH32(aBuf[1]+2, n1, seed)
+         || aGot[2]!=prollyXXH32(aBuf[2]+3, n2, seed)
+         || aGot[3]!=prollyXXH32(aBuf[3]+0, n3, seed) ){
+          nBad++;
+        }
+      }
+    }
+  }
+  /* Exact-sized heap buffers so ASAN catches any 1-byte over-read on inactive lanes. */
+  for(a=16; a<=64; a+=7){
+    int lens[4];
+    u8 *ap[4];
+    u32 aGot[4];
+    lens[0] = a; lens[1] = a + 15; lens[2] = a + 16; lens[3] = a + 33;
+    for(i=0; i<4; i++){
+      int j;
+      ap[i] = (u8*)malloc((size_t)lens[i]);
+      check("straddle16: malloc", ap[i]!=0);
+      for(j=0; j<lens[i]; j++) ap[i][j] = (u8)((j * 19 + i * 7 + a) & 0xff);
+    }
+    prollyXXH32x4Straddle16(ap[0], lens[0], ap[1], lens[1],
+                            ap[2], lens[2], ap[3], lens[3], 0, aGot);
+    for(i=0; i<4; i++){
+      if( aGot[i]!=prollyXXH32(ap[i], lens[i], 0) ) nBadExact++;
+      free(ap[i]);
+    }
+  }
+  check("xxh32 SameLen/Inline exact 0..128", nBadSame==0);
+  check("xxh32 Straddle16 exact across 16..128 stripe boundaries", nBad==0);
+  check("xxh32 Straddle16 ASAN exact-heap bounds safe", nBadExact==0);
+}
+
+/* Verify Weibull shrink-run skip canonical bit-identity across <=8192 and >8192
+** leaves, fixed & variable keys, zero-val & non-zero-val leaves, and post-split
+** tails inside prollyChunkerAddLeafRun. */
+static void test_weibull_shrink_run_skip_equivalence(void){
+  int mode;
+  for(mode=0; mode<4; mode++){
+    /* mode 0: fixed zero-val <=8192
+    ** mode 1: var zero-val <=8192
+    ** mode 2: non-zero-val with large values pushing leaves >8192
+    ** mode 3: var zero-val with large keys pushing leaves >8192 */
+    ChunkStore cs;
+    ProllyCache cache;
+    ProllyChunker ch;
+    ProllyHash root0;
+    ProllyMutMap mm;
+    ProllyMutator mut;
+    u8 key[256], val[512];
+    int nRows = (mode>=2) ? 260 : 800;
+    int i;
+    u64 expectedRows = (u64)nRows;
+
+    check("shrink_skip: open cs", chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    check("shrink_skip: init cache", prollyCacheInit(&cache, 8*1024*1024)==SQLITE_OK);
+    check("shrink_skip: init ch", prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_BLOBKEY)==SQLITE_OK);
+    for(i=0; i<nRows; i++){
+      int nK = (mode==0) ? 24 : (mode==1 ? (28 + (i % 9)) : (mode==2 ? 20 : (180 + (i % 40))));
+      int nV = (mode==2) ? (380 + (i % 60)) : 0;
+      memset(key, (u8)('a' + (i % 23)), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[nK - 1] = (u8)((i * 7) & 0x7f);
+      if( nV>0 ) memset(val, (u8)(i & 0xff), (size_t)nV);
+      check("shrink_skip: add", prollyChunkerAdd(&ch, key, nK, nV>0 ? val : 0, nV)==SQLITE_OK);
+    }
+    check("shrink_skip: fin", prollyChunkerFinish(&ch)==SQLITE_OK);
+    prollyChunkerGetRoot(&ch, &root0);
+    prollyChunkerFree(&ch);
+
+    /* Apply mixed deletes (shrink runs), balanced delete+insert (exact-offset runs),
+    ** and burst inserts (growth-then-split followed by shrink tail). */
+    check("shrink_skip: mm init", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+    for(i=0; i<nRows; i++){
+      int nK = (mode==0) ? 24 : (mode==1 ? (28 + (i % 9)) : (mode==2 ? 20 : (180 + (i % 40))));
+      int nV = (mode==2) ? (380 + (i % 60)) : 0;
+      memset(key, (u8)('a' + (i % 23)), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[nK - 1] = (u8)((i * 7) & 0x7f);
+      if( i % 11 == 2 ){
+        check("shrink_skip: del", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
+        expectedRows--;
+      }else if( i % 17 == 5 ){
+        check("shrink_skip: del bal", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
+        key[2] ^= 0x33;
+        if( nV>0 ) memset(val, (u8)((i + 5) & 0xff), (size_t)nV);
+        check("shrink_skip: ins bal", prollyMutMapInsert(&mm, key, nK, 0, nV>0 ? val : 0, nV)==SQLITE_OK);
+      }else if( i % 29 == 7 ){
+        int b;
+        for(b=1; b<=4; b++){
+          key[2] = (u8)(0x80 + b);
+          if( nV>0 ) memset(val, (u8)((i + b) & 0xff), (size_t)nV);
+          check("shrink_skip: ins burst", prollyMutMapInsert(&mm, key, nK, 0, nV>0 ? val : 0, nV)==SQLITE_OK);
+          expectedRows++;
+        }
+      }
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root0;
+    mut.pEdits = &mm; mut.flags = PROLLY_NODE_BLOBKEY;
+    check("shrink_skip: flush", prollyMutateFlush(&mut)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+    verifyCanonicalAndCheck("shrink_skip: canonical & tree check",
+                            &cs, &cache, &mut.newRoot, PROLLY_NODE_BLOBKEY,
+                            expectedRows);
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+  }
+}
+
+/* Verify direct zero-val k_idx leaf splice + bPatchL1 subtree count patch +
+** balanced-edit dirty-chunk BLAKE3 rehash + last-key-change/split fallbacks. */
+static void test_zero_val_direct_splice_and_patch_l1(void){
+  int varMode;
+  for(varMode=0; varMode<2; varMode++){
+    ChunkStore cs;
+    ProllyCache cache;
+    ProllyMutMap mm;
+    ProllyMutator mut;
+    ProllyHash root;
+    u8 key[64];
+    int nRows = 4500, i;
+    u64 expectedRows = (u64)nRows;
+
+    check("zv_splice: open cs", chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+    check("zv_splice: init cache", prollyCacheInit(&cache, 16*1024*1024)==SQLITE_OK);
+    check("zv_splice: init build mm", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+    for(i=0; i<nRows; i++){
+      int nK = varMode ? (24 + (i % 13)) : 28;
+      memset(key, (u8)('A' + (i % 26)), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[2] = 0x40;
+      key[nK - 1] = (u8)((i * 13) & 0x7f);
+      check("zv_splice: build ins", prollyMutMapInsert(&mm, key, nK, 0, 0, 0)==SQLITE_OK);
+    }
+    check("zv_splice: order", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+    check("zv_splice: buildDirect",
+          prollyChunkerBuildFromEditsDirect(&cs, &cache, PROLLY_NODE_BLOBKEY, &mm, &root)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+
+    /* Phase 1: Pure inserts across many interior leaves (delta > 0 on L1 counts). */
+    check("zv_splice: p1 mm", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+    for(i=20; i<nRows - 20; i+=37){
+      int nK = varMode ? (24 + (i % 13)) : 28;
+      memset(key, (u8)('A' + (i % 26)), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[2] = 0x55;
+      key[nK - 1] = (u8)((i * 13) & 0x7f);
+      check("zv_splice: p1 ins", prollyMutMapInsert(&mm, key, nK, 0, 0, 0)==SQLITE_OK);
+      expectedRows++;
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root;
+    mut.pEdits = &mm; mut.flags = PROLLY_NODE_BLOBKEY;
+    check("zv_splice: p1 flush", prollyMutateFlush(&mut)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+    root = mut.newRoot;
+    verifyCanonicalAndCheck("zv_splice: p1 pure inserts canonical+counts",
+                            &cs, &cache, &root, PROLLY_NODE_BLOBKEY, expectedRows);
+
+    /* Phase 2: Pure deletes across interior leaves (delta < 0 on L1 counts) + no-ops. */
+    check("zv_splice: p2 mm", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+    for(i=15; i<nRows - 15; i+=41){
+      int nK = varMode ? (24 + (i % 13)) : 28;
+      memset(key, (u8)('A' + (i % 26)), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[2] = 0x40;
+      key[nK - 1] = (u8)((i * 13) & 0x7f);
+      check("zv_splice: p2 del", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
+      expectedRows--;
+      /* Also delete an absent key (no-op). */
+      key[2] = 0x66;
+      check("zv_splice: p2 noop del", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root;
+    mut.pEdits = &mm; mut.flags = PROLLY_NODE_BLOBKEY;
+    check("zv_splice: p2 flush", prollyMutateFlush(&mut)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+    root = mut.newRoot;
+    verifyCanonicalAndCheck("zv_splice: p2 pure deletes canonical+counts",
+                            &cs, &cache, &root, PROLLY_NODE_BLOBKEY, expectedRows);
+
+    /* Phase 3: Balanced delete+insert pairs on the same leaves (nOut == nOld ->
+    ** exercises exact dirtyMask BLAKE3 incremental rehash!). Also include an
+    ** append past the rightmost key to test last-key-changed fallback! */
+    check("zv_splice: p3 mm", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+    for(i=10; i<nRows - 10; i+=19){
+      int nK, nInsK;
+      if( i % 41 == 15 ) continue; /* already deleted in phase 2 */
+      nK = varMode ? (24 + (i % 13)) : 28;
+      nInsK = varMode ? (24 + ((i + 3) % 13)) : 28;
+      memset(key, (u8)('A' + (i % 26)), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[2] = 0x40;
+      key[nK - 1] = (u8)((i * 13) & 0x7f);
+      check("zv_splice: p3 del", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
+      memset(key, (u8)('a' + (i % 26)), (size_t)nInsK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[2] = 0x42;
+      key[nInsK - 1] = (u8)((i * 17) & 0x7f);
+      check("zv_splice: p3 ins", prollyMutMapInsert(&mm, key, nInsK, 0, 0, 0)==SQLITE_OK);
+    }
+    /* Append past rightmost key (forces last-key-changed fallback after patched siblings). */
+    memset(key, 0xff, 28);
+    check("zv_splice: p3 append max", prollyMutMapInsert(&mm, key, 28, 0, 0, 0)==SQLITE_OK);
+    expectedRows++;
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root;
+    mut.pEdits = &mm; mut.flags = PROLLY_NODE_BLOBKEY;
+    check("zv_splice: p3 flush", prollyMutateFlush(&mut)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+    root = mut.newRoot;
+    verifyCanonicalAndCheck("zv_splice: p3 balanced dirty-rehash + max-append",
+                            &cs, &cache, &root, PROLLY_NODE_BLOBKEY, expectedRows);
+
+    /* Phase 4: Bulk (>1024 edits, bNoLeafCache=1) mixed deletes + inserts + boundary
+    ** splits exercising direct ChunkWriteSlot reserve + bPatchL1 abort with patched
+    ** earlier subtree counts! */
+    check("zv_splice: p4 mm", prollyMutMapInit(&mm, 0)==SQLITE_OK);
+    for(i=1; i<nRows - 1; i+=3){
+      int nK = varMode ? (24 + (i % 13)) : 28;
+      if( i % 41 != 15 && (i < 10 || i >= nRows - 10 || (i - 10) % 19 != 0) ){
+        memset(key, (u8)('A' + (i % 26)), (size_t)nK);
+        key[0] = (u8)((i >> 8) & 0xff);
+        key[1] = (u8)(i & 0xff);
+        key[2] = 0x40;
+        key[nK - 1] = (u8)((i * 13) & 0x7f);
+        check("zv_splice: p4 del", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
+        expectedRows--;
+      }
+      memset(key, (u8)('m' + (i % 13)), (size_t)nK);
+      key[0] = (u8)((i >> 8) & 0xff);
+      key[1] = (u8)(i & 0xff);
+      key[2] = 0x48;
+      key[nK - 1] = (u8)((i * 29) & 0x7f);
+      check("zv_splice: p4 ins", prollyMutMapInsert(&mm, key, nK, 0, 0, 0)==SQLITE_OK);
+      expectedRows++;
+    }
+    memset(&mut, 0, sizeof(mut));
+    mut.pStore = &cs; mut.pCache = &cache; mut.oldRoot = root;
+    mut.pEdits = &mm; mut.flags = PROLLY_NODE_BLOBKEY;
+    check("zv_splice: p4 flush", prollyMutateFlush(&mut)==SQLITE_OK);
+    prollyMutMapFree(&mm);
+    root = mut.newRoot;
+    verifyCanonicalAndCheck("zv_splice: p4 bulk >1024 direct-slot + abort counts",
+                            &cs, &cache, &root, PROLLY_NODE_BLOBKEY, expectedRows);
+
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+  }
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -3522,5 +3836,8 @@ int main(void){
 
   test_simd_xxh32_and_weibull_window4();
   test_cv_pool_bulk_streaming_and_batched_l1();
+  test_xxh32_straddle16_exhaustive();
+  test_weibull_shrink_run_skip_equivalence();
+  test_zero_val_direct_splice_and_patch_l1();
   return dlTestSummary();
 }

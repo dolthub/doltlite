@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef int (*DirectReserveFn)(void*, int, ChunkWriteSlot*);
+typedef ProllyDirectReserveFn DirectReserveFn;
 
 static int tryReplaceBatchLeafDirect(
   ProllyMutator*, const ProllyNode*, ProllyMutMapIter*, int,
@@ -227,9 +227,10 @@ static int streamingMergeNode(
       }
       if( pChildEntry->node.level == 0 ){
         rc = SQLITE_NOTFOUND;
-        if( (bPatchL1 || prollyChunkerLevelsBelowEmpty(pChunker, 1))
-         && !nodeHasZeroValues(&pChildEntry->node) ){
+        if( bPatchL1 || prollyChunkerLevelsBelowEmpty(pChunker, 1) ){
           int changed = 0, nLeafData = 0;
+          int nOutItems = (int)pChildEntry->node.nItems;
+          int bZeroVal = nodeHasZeroValues(&pChildEntry->node);
           u8 *pLeafData = 0;
           u64 leafDirty = 0;
           ChunkWriteSlot leafSlot;
@@ -241,12 +242,17 @@ static int streamingMergeNode(
             rCtx.ppL1 = &pL1Data; rCtx.pbPatchL1 = &bPatchL1; rCtx.iItem = i;
             xRes = reserveFromChunker;
           }
-          rc = tryReplaceBatchLeafDirect(pMut, &pChildEntry->node, pIter,
-                   childIsLast, &childHash, &changed, &pLeafData, &nLeafData,
-                   &leafDirty, xRes, &rCtx, &leafSlot);
+          rc = bZeroVal
+            ? prollyMutateTrySpliceZeroValLeafDirect(pMut, &pChildEntry->node,
+                  pIter, childIsLast, &nOutItems, &pLeafData, &nLeafData,
+                  &leafDirty, xRes, &rCtx, &leafSlot)
+            : tryReplaceBatchLeafDirect(pMut, &pChildEntry->node, pIter,
+                  childIsLast, &childHash, &changed, &pLeafData, &nLeafData,
+                  &leafDirty, xRes, &rCtx, &leafSlot);
           if( rc==SQLITE_OK && (pLeafData || leafSlot.pPayload) ){
             const ProllyNode *pLeaf = &pChildEntry->node;
-            int bKeep = (pLeaf->nDataPhys==pLeaf->nData && pLeaf->nValuePrefix==0
+            int bKeep = (!bZeroVal && pLeaf->nDataPhys==pLeaf->nData
+                      && pLeaf->nValuePrefix==0
                       && pLeaf->flags==(u8)(pMut->flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS));
             if( bPatchL1 && !pL1Data ){
               assert( !leafSlot.pPayload );
@@ -260,6 +266,13 @@ static int streamingMergeNode(
             if( rc==SQLITE_OK && bPatchL1 ){
               int slotOff = (int)(pChildVal - pNode->pData);
               l1Dirty |= prollyHashDirtyRange(slotOff, PROLLY_HASH_SIZE);
+              if( nOutItems!=(int)pLeaf->nItems ){
+                int cntOff = (int)(pNode->pSubtreeCounts - pNode->pData) + i * 8;
+                u64 cnt = (u64)nOutItems;
+                PROLLY_PUT_U32(pL1Data + cntOff, (u32)cnt);
+                PROLLY_PUT_U32(pL1Data + cntOff + 4, (u32)(cnt >> 32));
+                l1Dirty |= prollyHashDirtyRange(cntOff, 8);
+              }
               bL1Changed = 1;
               rc = leafSlot.pPayload
                 ? prollyChunkerDeferPatchedDirectLeaf(pChunker, pL1Data, slotOff,
@@ -269,9 +282,9 @@ static int streamingMergeNode(
             }else if( rc==SQLITE_OK ){
               rc = leafSlot.pPayload
                 ? prollyChunkerAddDirectLeaf(pChunker, pBoundKey, nBoundKey,
-                      &leafSlot, pLeaf->nItems, pChildEntry, leafDirty, bKeep)
+                      &leafSlot, (u64)nOutItems, pChildEntry, leafDirty, bKeep)
                 : prollyChunkerAddLeafNode(pChunker, pBoundKey, nBoundKey,
-                      pLeafData, nLeafData, pLeaf->nItems, pChildEntry, leafDirty, bKeep);
+                      pLeafData, nLeafData, (u64)nOutItems, pChildEntry, leafDirty, bKeep);
             }
           }else if( rc==SQLITE_OK && !bPatchL1 ){
             rc = prollyChunkerAddAtLevelWithCount(pChunker, 1, pBoundKey, nBoundKey,

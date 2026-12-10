@@ -265,12 +265,14 @@ static SQLITE_INLINE void prollyXXH32x4Mixed16(
 }
 
 /* 4-way NEON XXH32 for mixed lengths all >= 16 bytes that straddle 16-byte
-** stripe boundaries (e.g. 31 vs 32 bytes). Outlined to keep hot loops tight. */
+** stripe boundaries (e.g. 31 vs 32 bytes). Keeps all 16-byte stripes and
+** accumulator merge in SIMD using vbslq_u32 instead of spilling v1..v4. */
 static SQLITE_INLINE void prollyXXH32x4Straddle16(
   const u8 *p0, int n0, const u8 *p1, int n1,
   const u8 *p2, int n2, const u8 *p3, int n3,
   u32 seed, u32 aOut[4]
 ){
+  static const u8 aZero16[16] = {0};
   uint32x4_t vp1 = vdupq_n_u32(PROLLY_XXH_PRIME32_1);
   uint32x4_t vp2 = vdupq_n_u32(PROLLY_XXH_PRIME32_2);
   uint32x4_t vp3 = vdupq_n_u32(PROLLY_XXH_PRIME32_3);
@@ -278,58 +280,85 @@ static SQLITE_INLINE void prollyXXH32x4Straddle16(
   uint32x4_t v2 = vdupq_n_u32(seed + PROLLY_XXH_PRIME32_2);
   uint32x4_t v3 = vdupq_n_u32(seed);
   uint32x4_t v4 = vdupq_n_u32(seed - PROLLY_XXH_PRIME32_1);
-  uint32x4_t h32;
+  uint32x4_t vLen, h32;
   int minN = n0 < n1 ? n0 : n1;
   int minN2 = n2 < n3 ? n2 : n3;
-  int nStripes, off = 0, m;
-  u32 av1[4], av2[4], av3[4], av4[4], aH[4];
+  int maxN = n0 > n1 ? n0 : n1;
+  int maxN2 = n2 > n3 ? n2 : n3;
+  int nCommon, nMaxStripes, off = 0, m;
+  u32 aLen[4], aH[4];
   const u8 *ap[4];
   int an[4];
 
   if( minN2 < minN ) minN = minN2;
-  nStripes = minN & ~15;
-  while( off < nStripes ){
-    u32 t0[4], t1[4], t2[4], t3[4];
-    uint32x4_t r0, r1, r2, r3, a0, a1, a2, a3, w0, w1, w2, w3;
-    memcpy(t0, p0 + off, 16); memcpy(t1, p1 + off, 16);
-    memcpy(t2, p2 + off, 16); memcpy(t3, p3 + off, 16);
-    r0 = vld1q_u32(t0); r1 = vld1q_u32(t1);
-    r2 = vld1q_u32(t2); r3 = vld1q_u32(t3);
-    a0 = vtrn1q_u32(r0, r1); a1 = vtrn2q_u32(r0, r1);
-    a2 = vtrn1q_u32(r2, r3); a3 = vtrn2q_u32(r2, r3);
-    w0 = vreinterpretq_u32_u64(vtrn1q_u64(
-             vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
-    w2 = vreinterpretq_u32_u64(vtrn2q_u64(
-             vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
-    w1 = vreinterpretq_u32_u64(vtrn1q_u64(
-             vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
-    w3 = vreinterpretq_u32_u64(vtrn2q_u64(
-             vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
+  if( maxN2 > maxN ) maxN = maxN2;
+  nCommon = minN & ~15;
+  nMaxStripes = maxN & ~15;
+  aLen[0] = (u32)n0; aLen[1] = (u32)n1; aLen[2] = (u32)n2; aLen[3] = (u32)n3;
+  vLen = vld1q_u32(aLen);
+  while( off < nCommon ){
+    uint32x4_t r0 = vreinterpretq_u32_u8(vld1q_u8(p0 + off));
+    uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(p1 + off));
+    uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(p2 + off));
+    uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(p3 + off));
+    uint32x4_t a0 = vtrn1q_u32(r0, r1);
+    uint32x4_t a1 = vtrn2q_u32(r0, r1);
+    uint32x4_t a2 = vtrn1q_u32(r2, r3);
+    uint32x4_t a3 = vtrn2q_u32(r2, r3);
+    uint32x4_t w0 = vreinterpretq_u32_u64(vtrn1q_u64(
+                        vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
+    uint32x4_t w2 = vreinterpretq_u32_u64(vtrn2q_u64(
+                        vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
+    uint32x4_t w1 = vreinterpretq_u32_u64(vtrn1q_u64(
+                        vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
+    uint32x4_t w3 = vreinterpretq_u32_u64(vtrn2q_u64(
+                        vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
     v1 = PROLLY_XXH_ROUND_NEON(v1, w0, vp1, vp2);
     v2 = PROLLY_XXH_ROUND_NEON(v2, w1, vp1, vp2);
     v3 = PROLLY_XXH_ROUND_NEON(v3, w2, vp1, vp2);
     v4 = PROLLY_XXH_ROUND_NEON(v4, w3, vp1, vp2);
     off += 16;
   }
-  vst1q_u32(av1, v1); vst1q_u32(av2, v2);
-  vst1q_u32(av3, v3); vst1q_u32(av4, v4);
+  while( off < nMaxStripes ){
+    int endOff = off + 16;
+    const u8 *q0 = endOff <= n0 ? (p0 + off) : aZero16;
+    const u8 *q1 = endOff <= n1 ? (p1 + off) : aZero16;
+    const u8 *q2 = endOff <= n2 ? (p2 + off) : aZero16;
+    const u8 *q3 = endOff <= n3 ? (p3 + off) : aZero16;
+    uint32x4_t r0 = vreinterpretq_u32_u8(vld1q_u8(q0));
+    uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(q1));
+    uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(q2));
+    uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(q3));
+    uint32x4_t a0 = vtrn1q_u32(r0, r1);
+    uint32x4_t a1 = vtrn2q_u32(r0, r1);
+    uint32x4_t a2 = vtrn1q_u32(r2, r3);
+    uint32x4_t a3 = vtrn2q_u32(r2, r3);
+    uint32x4_t w0 = vreinterpretq_u32_u64(vtrn1q_u64(
+                        vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
+    uint32x4_t w2 = vreinterpretq_u32_u64(vtrn2q_u64(
+                        vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
+    uint32x4_t w1 = vreinterpretq_u32_u64(vtrn1q_u64(
+                        vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
+    uint32x4_t w3 = vreinterpretq_u32_u64(vtrn2q_u64(
+                        vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
+    uint32x4_t mask = vcgeq_u32(vLen, vdupq_n_u32((u32)endOff));
+    v1 = vbslq_u32(mask, PROLLY_XXH_ROUND_NEON(v1, w0, vp1, vp2), v1);
+    v2 = vbslq_u32(mask, PROLLY_XXH_ROUND_NEON(v2, w1, vp1, vp2), v2);
+    v3 = vbslq_u32(mask, PROLLY_XXH_ROUND_NEON(v3, w2, vp1, vp2), v3);
+    v4 = vbslq_u32(mask, PROLLY_XXH_ROUND_NEON(v4, w3, vp1, vp2), v4);
+    off = endOff;
+  }
+  h32 = vaddq_u32(
+          vaddq_u32(PROLLY_XXH_ROTL_NEON(v1, 1), PROLLY_XXH_ROTL_NEON(v2, 7)),
+          vaddq_u32(PROLLY_XXH_ROTL_NEON(v3, 12), PROLLY_XXH_ROTL_NEON(v4, 18)));
+  h32 = vaddq_u32(h32, vLen);
+  vst1q_u32(aH, h32);
   ap[0] = p0; ap[1] = p1; ap[2] = p2; ap[3] = p3;
   an[0] = n0; an[1] = n1; an[2] = n2; an[3] = n3;
   for(m = 0; m < 4; m++){
     const u8 *pm = ap[m];
-    int om = nStripes, nm = an[m];
-    u32 l1 = av1[m], l2 = av2[m], l3 = av3[m], l4 = av4[m];
-    u32 hm;
-    while( om + 16 <= nm ){
-      l1 = prollyXxhRound(l1, PROLLY_GET_U32(pm + om));
-      l2 = prollyXxhRound(l2, PROLLY_GET_U32(pm + om + 4));
-      l3 = prollyXxhRound(l3, PROLLY_GET_U32(pm + om + 8));
-      l4 = prollyXxhRound(l4, PROLLY_GET_U32(pm + om + 12));
-      om += 16;
-    }
-    hm = prollyXxhRotl32(l1, 1)  + prollyXxhRotl32(l2, 7)
-       + prollyXxhRotl32(l3, 12) + prollyXxhRotl32(l4, 18)
-       + (u32)nm;
+    int nm = an[m], om = nm & ~15;
+    u32 hm = aH[m];
     while( om + 4 <= nm ){
       hm += PROLLY_GET_U32(pm + om) * PROLLY_XXH_PRIME32_3;
       hm = prollyXxhRotl32(hm, 17) * PROLLY_XXH_PRIME32_4;
@@ -529,6 +558,7 @@ static SQLITE_INLINE void prollyXXH32x4Straddle16(
   const u8 *p2, int n2, const u8 *p3, int n3,
   u32 seed, u32 aOut[4]
 ){
+  static const u8 aZero16[16] = {0};
   __m128i vp1 = _mm_set1_epi32((int)PROLLY_XXH_PRIME32_1);
   __m128i vp2 = _mm_set1_epi32((int)PROLLY_XXH_PRIME32_2);
   __m128i vp3 = _mm_set1_epi32((int)PROLLY_XXH_PRIME32_3);
@@ -536,17 +566,22 @@ static SQLITE_INLINE void prollyXXH32x4Straddle16(
   __m128i v2 = _mm_set1_epi32((int)(seed + PROLLY_XXH_PRIME32_2));
   __m128i v3 = _mm_set1_epi32((int)seed);
   __m128i v4 = _mm_set1_epi32((int)(seed - PROLLY_XXH_PRIME32_1));
+  __m128i vLen = _mm_set_epi32(n3, n2, n1, n0);
   __m128i h32;
   int minN = n0 < n1 ? n0 : n1;
   int minN2 = n2 < n3 ? n2 : n3;
-  int nStripes, off = 0, m;
-  u32 av1[4], av2[4], av3[4], av4[4], aH[4];
+  int maxN = n0 > n1 ? n0 : n1;
+  int maxN2 = n2 > n3 ? n2 : n3;
+  int nCommon, nMaxStripes, off = 0, m;
+  u32 aH[4];
   const u8 *ap[4];
   int an[4];
 
   if( minN2 < minN ) minN = minN2;
-  nStripes = minN & ~15;
-  while( off < nStripes ){
+  if( maxN2 > maxN ) maxN = maxN2;
+  nCommon = minN & ~15;
+  nMaxStripes = maxN & ~15;
+  while( off < nCommon ){
     __m128i r0 = _mm_loadu_si128((const __m128i *)(p0 + off));
     __m128i r1 = _mm_loadu_si128((const __m128i *)(p1 + off));
     __m128i r2 = _mm_loadu_si128((const __m128i *)(p2 + off));
@@ -565,27 +600,42 @@ static SQLITE_INLINE void prollyXXH32x4Straddle16(
     v4 = PROLLY_XXH_ROUND_SSE2(v4, w3, vp1, vp2);
     off += 16;
   }
-  _mm_storeu_si128((__m128i *)av1, v1);
-  _mm_storeu_si128((__m128i *)av2, v2);
-  _mm_storeu_si128((__m128i *)av3, v3);
-  _mm_storeu_si128((__m128i *)av4, v4);
+  while( off < nMaxStripes ){
+    int endOff = off + 16;
+    const u8 *q0 = endOff <= n0 ? (p0 + off) : aZero16;
+    const u8 *q1 = endOff <= n1 ? (p1 + off) : aZero16;
+    const u8 *q2 = endOff <= n2 ? (p2 + off) : aZero16;
+    const u8 *q3 = endOff <= n3 ? (p3 + off) : aZero16;
+    __m128i r0 = _mm_loadu_si128((const __m128i *)q0);
+    __m128i r1 = _mm_loadu_si128((const __m128i *)q1);
+    __m128i r2 = _mm_loadu_si128((const __m128i *)q2);
+    __m128i r3 = _mm_loadu_si128((const __m128i *)q3);
+    __m128i t0 = _mm_unpacklo_epi32(r0, r1);
+    __m128i t1 = _mm_unpackhi_epi32(r0, r1);
+    __m128i t2 = _mm_unpacklo_epi32(r2, r3);
+    __m128i t3 = _mm_unpackhi_epi32(r2, r3);
+    __m128i w0 = _mm_unpacklo_epi64(t0, t2);
+    __m128i w1 = _mm_unpackhi_epi64(t0, t2);
+    __m128i w2 = _mm_unpacklo_epi64(t1, t3);
+    __m128i w3 = _mm_unpackhi_epi64(t1, t3);
+    __m128i mask = _mm_cmpgt_epi32(vLen, _mm_set1_epi32(endOff - 1));
+    v1 = _mm_blendv_epi8(v1, PROLLY_XXH_ROUND_SSE2(v1, w0, vp1, vp2), mask);
+    v2 = _mm_blendv_epi8(v2, PROLLY_XXH_ROUND_SSE2(v2, w1, vp1, vp2), mask);
+    v3 = _mm_blendv_epi8(v3, PROLLY_XXH_ROUND_SSE2(v3, w2, vp1, vp2), mask);
+    v4 = _mm_blendv_epi8(v4, PROLLY_XXH_ROUND_SSE2(v4, w3, vp1, vp2), mask);
+    off = endOff;
+  }
+  h32 = _mm_add_epi32(
+          _mm_add_epi32(PROLLY_XXH_ROTL_SSE2(v1, 1), PROLLY_XXH_ROTL_SSE2(v2, 7)),
+          _mm_add_epi32(PROLLY_XXH_ROTL_SSE2(v3, 12), PROLLY_XXH_ROTL_SSE2(v4, 18)));
+  h32 = _mm_add_epi32(h32, vLen);
+  _mm_storeu_si128((__m128i *)aH, h32);
   ap[0] = p0; ap[1] = p1; ap[2] = p2; ap[3] = p3;
   an[0] = n0; an[1] = n1; an[2] = n2; an[3] = n3;
   for(m = 0; m < 4; m++){
     const u8 *pm = ap[m];
-    int om = nStripes, nm = an[m];
-    u32 l1 = av1[m], l2 = av2[m], l3 = av3[m], l4 = av4[m];
-    u32 hm;
-    while( om + 16 <= nm ){
-      l1 = prollyXxhRound(l1, PROLLY_GET_U32(pm + om));
-      l2 = prollyXxhRound(l2, PROLLY_GET_U32(pm + om + 4));
-      l3 = prollyXxhRound(l3, PROLLY_GET_U32(pm + om + 8));
-      l4 = prollyXxhRound(l4, PROLLY_GET_U32(pm + om + 12));
-      om += 16;
-    }
-    hm = prollyXxhRotl32(l1, 1)  + prollyXxhRotl32(l2, 7)
-       + prollyXxhRotl32(l3, 12) + prollyXxhRotl32(l4, 18)
-       + (u32)nm;
+    int nm = an[m], om = nm & ~15;
+    u32 hm = aH[m];
     while( om + 4 <= nm ){
       hm += PROLLY_GET_U32(pm + om) * PROLLY_XXH_PRIME32_3;
       hm = prollyXxhRotl32(hm, 17) * PROLLY_XXH_PRIME32_4;
@@ -622,6 +672,17 @@ static SQLITE_INLINE void prollyXXH32x4SameLen(
 }
 
 static SQLITE_INLINE void prollyXXH32x4Mixed16(
+  const u8 *p0, int n0, const u8 *p1, int n1,
+  const u8 *p2, int n2, const u8 *p3, int n3,
+  u32 seed, u32 aOut[4]
+){
+  aOut[0] = prollyXXH32Inline(p0, n0, seed);
+  aOut[1] = prollyXXH32Inline(p1, n1, seed);
+  aOut[2] = prollyXXH32Inline(p2, n2, seed);
+  aOut[3] = prollyXXH32Inline(p3, n3, seed);
+}
+
+static SQLITE_INLINE void prollyXXH32x4Straddle16(
   const u8 *p0, int n0, const u8 *p1, int n1,
   const u8 *p2, int n2, const u8 *p3, int n3,
   u32 seed, u32 aOut[4]

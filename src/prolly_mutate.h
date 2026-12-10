@@ -62,6 +62,14 @@ static SQLITE_INLINE int prollyMutateAppendNodeEntry(
     : prollyNodeBuilderAddWithCount(pBuilder, pKey, nKey, pVal, nVal, subtreeCount);
 }
 
+typedef int (*ProllyDirectReserveFn)(void*, int, ChunkWriteSlot*);
+
+int prollyMutateTrySpliceZeroValLeafDirect(
+  ProllyMutator *pMut, const ProllyNode *pLeaf, ProllyMutMapIter *pIter,
+  int isLast, int *pOutItems, u8 **ppData, int *pnData, u64 *pDirty,
+  ProllyDirectReserveFn xReserve, void *pReserveCtx, ChunkWriteSlot *pOutSlot
+);
+
 int prollyMutateBuildPatchedInternal(
   ProllyMutator *pMut, const ProllyNode *pNode, ProllyCacheEntry *pEntry,
   int idx1, const ProllyHash *pHash1, int delta1,

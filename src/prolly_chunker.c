@@ -701,7 +701,8 @@ int prollyChunkerCommitPatchedL1(
   ProllyChunker *ch, ProllyCacheEntry *pL1Entry, u8 *pL1Data, u64 l1Dirty
 ){
   const ProllyNode *pL1 = &pL1Entry->node;
-  const u8 *pLastKey;
+  const u8 *pLastKey, *pCnt = pL1Data
+      ? (pL1Data + (pL1->pSubtreeCounts - pL1->pData)) : pL1->pSubtreeCounts;
   int nLastKey, k, rc = SQLITE_OK;
   u64 totalCount = 0;
   ProllyHash l1Hash = pL1Entry->hash;
@@ -724,7 +725,7 @@ int prollyChunkerCommitPatchedL1(
     memset(&l1Hash, 0, sizeof(l1Hash));
   }
   for(k=0; k<(int)pL1->nItems; k++){
-    totalCount += prollyNodeChildSubtreeCount(pL1, k);
+    totalCount += PROLLY_GET_U64(pCnt + (size_t)k * 8);
   }
   prollyNodeKey(pL1, (int)pL1->nItems - 1, &pLastKey, &nLastKey);
   return addToLevel(ch, 2, pLastKey, nLastKey, l1Hash.data, PROLLY_HASH_SIZE,
@@ -734,6 +735,8 @@ int prollyChunkerCommitPatchedL1(
 int prollyChunkerAbortPatchedL1(
   ProllyChunker *ch, const ProllyNode *pL1, u8 *pL1Data, int nDone
 ){
+  const u8 *pCnt = pL1Data
+      ? (pL1Data + (pL1->pSubtreeCounts - pL1->pData)) : pL1->pSubtreeCounts;
   int k, rc = SQLITE_OK;
   if( pL1Data && ch->nLeaf ){
     rc = resolveLeaves(ch, 0, 0, 0, 0, 0);
@@ -745,7 +748,7 @@ int prollyChunkerAbortPatchedL1(
     prollyNodeValue(pL1, k, &pV, &nV);
     if( pL1Data ) pV = pL1Data + (pV - pL1->pData);
     rc = addToLevel(ch, 1, pK, nK, pV, PROLLY_HASH_SIZE, 0,
-                    prollyNodeChildSubtreeCount(pL1, k));
+                    PROLLY_GET_U64(pCnt + (size_t)k * 8));
   }
   sqlite3_free(pL1Data);
   return rc;
@@ -799,11 +802,14 @@ static int addLeafRunFixedZeroVal(
         pLevel->nBytes += (i64)nRun * thisSize;
         pLevel->subtreeCount += (u64)nRun;
       }
+      j = end;
       if( hitBoundary ){
         rc = flushLevel(pCh, 0);
+        if( rc == SQLITE_OK && j < runEnd ){
+          rc = prollyChunkerSkipLeafShrinkRun(pLevel, pLeaf, &j, runEnd);
+        }
         if( rc != SQLITE_OK ) return rc;
       }
-      j = end;
     }
   }
   return SQLITE_OK;
@@ -857,11 +863,14 @@ static int addLeafRunVarZeroVal(
         pLevel->nBytes += (i64)(prevK - srcK0) + (i64)nRun * 8;
         pLevel->subtreeCount += (u64)nRun;
       }
+      j = end;
       if( hitBoundary ){
         rc = flushLevel(pCh, 0);
+        if( rc == SQLITE_OK && j < runEnd ){
+          rc = prollyChunkerSkipLeafShrinkRun(pLevel, pLeaf, &j, runEnd);
+        }
         if( rc != SQLITE_OK ) return rc;
       }
-      j = end;
     }
   }
   return SQLITE_OK;
@@ -872,7 +881,6 @@ int prollyChunkerAddLeafRun(
 ){
   const u8 *pKeyOff = pLeaf->pKeyOff, *pValOff = pLeaf->pValOff;
   const u8 *pKeyData = pLeaf->pKeyData, *pValData = pLeaf->pValData;
-  int bAligned = (j==0 && (pCh->nLevels==0 || pCh->aLevel[0].nItems==0));
   int rc;
 
   if( pCh->nLevels==0 ){
@@ -885,22 +893,9 @@ int prollyChunkerAddLeafRun(
     if( rc!=SQLITE_OK ) return rc;
     j++;
   }
-  if( bAligned && j<runEnd ){
-    int prefixEnd = runEnd<(int)pLeaf->nItems ? runEnd : (int)pLeaf->nItems - 1;
-    if( prefixEnd>j ){
-      i64 nPre = (i64)prollyNodeOffset(pKeyOff, prefixEnd)
-               + (i64)prollyNodeOffset(pValOff, prefixEnd)
-               + (i64)prefixEnd * 8;
-      if( prefixEnd==1 || nPre<PROLLY_CHUNK_MAX ){
-        ProllyChunkerLevel *pLevel = &pCh->aLevel[0];
-        rc = prollyNodeBuilderAddRun(&pLevel->builder, pLeaf, j, prefixEnd);
-        if( rc!=SQLITE_OK ) return rc;
-        pLevel->nItems = prefixEnd;
-        pLevel->nBytes = nPre;
-        pLevel->subtreeCount = (u64)prefixEnd;
-        j = prefixEnd;
-      }
-    }
+  if( j<runEnd ){
+    rc = prollyChunkerSkipLeafShrinkRun(&pCh->aLevel[0], pLeaf, &j, runEnd);
+    if( rc!=SQLITE_OK ) return rc;
   }
   if( j>=runEnd ) return SQLITE_OK;
   if( prollyNodeOffset(pValOff, pLeaf->nItems)==0 ){
@@ -970,11 +965,14 @@ int prollyChunkerAddLeafRun(
                         + (i64)nRun * 8;
         pLevel->subtreeCount += (u64)nRun;
       }
+      j = end;
       if( hitBoundary ){
         rc = flushLevel(pCh, 0);
+        if( rc==SQLITE_OK && j<runEnd ){
+          rc = prollyChunkerSkipLeafShrinkRun(pLevel, pLeaf, &j, runEnd);
+        }
         if( rc!=SQLITE_OK ) return rc;
       }
-      j = end;
     }
   }
   return SQLITE_OK;
