@@ -20,6 +20,7 @@ cd "$BUILD_DIR" || { echo "Build dir $BUILD_DIR not found"; exit 2; }
 
 COVERAGE_TESTS=(
   ancestor_test
+  sqlite_embed_api_test
   sql_transaction_test
   invariant_test
   three_way_diff_test

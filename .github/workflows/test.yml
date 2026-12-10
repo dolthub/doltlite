@@ -208,7 +208,7 @@ jobs:
       run: |
         tar -xzf coverage-cli.tar.gz
         mkdir -p "$RUNNER_TEMP/coverage-profiles"
-        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%8m%c.profraw" >> "$GITHUB_ENV"
+        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%8m.profraw" >> "$GITHUB_ENV"
 
     - name: Install Dolt
       run: bash .github/scripts/install-dolt-oracle.sh
@@ -289,7 +289,7 @@ jobs:
         # %p dumps one file per process. %8m flock-merges on every exit; this
         # job starts ~5000 instrumented processes and that merge was the
         # 15-minute timeout tail. A later step folds the raw dumps to one file.
-        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%p%c.profraw" >> "$GITHUB_ENV"
+        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%p.profraw" >> "$GITHUB_ENV"
 
     # Folding the raw dumps after each range keeps the runner's disk at one
     # range's worth of profiles.
@@ -384,7 +384,7 @@ jobs:
       run: |
         tar -xzf coverage-fixture.tar.gz
         mkdir -p "$RUNNER_TEMP/coverage-profiles"
-        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%8m%c.profraw" >> "$GITHUB_ENV"
+        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%8m.profraw" >> "$GITHUB_ENV"
         echo "FIXTURE_DIR=build-coverage" >> "$GITHUB_ENV"
 
     # These suites exceed the per-file budget under coverage instrumentation.
@@ -437,7 +437,7 @@ jobs:
     timeout-minutes: 30
     env:
       CC: clang
-      CFLAGS: -O1 -g -fprofile-instr-generate -fcoverage-mapping -fprofile-update=atomic -mllvm -runtime-counter-relocation
+      CFLAGS: -O1 -g -fprofile-instr-generate -fcoverage-mapping
       LDFLAGS: -fprofile-instr-generate
       DOLTLITE_REGRESSION_PREBUILT: 1
       DOLTLITE_BLAKE3_KAT_BIN: ${{ github.workspace }}/build-coverage/blake3_kat_test
@@ -463,9 +463,9 @@ jobs:
       run: |
         tar -xzf coverage-build.tar.gz
         mkdir -p "$RUNNER_TEMP/coverage-profiles"
-        profile_pattern=%8m%c.profraw
+        profile_pattern=%8m.profraw
         if [ "${{ matrix.suite }}" = "shell" ]; then
-          profile_pattern=%p%c.profraw
+          profile_pattern=%p.profraw
         fi
         echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/$profile_pattern" >> "$GITHUB_ENV"
 
@@ -491,6 +491,18 @@ jobs:
       run: |
         bash test/run_c_tests.sh build-coverage coverage
         ./build-coverage/oom_dolt_fault_test
+
+    - name: Replay the SQLite test corpora
+      if: matrix.suite == 'c'
+      run: |
+        cd build-coverage
+        ./fuzzcheck-doltlite --native-malloc ../test/fuzzdata*.db
+
+    - name: Run credential known-answer tests
+      if: matrix.suite == 'c'
+      run: |
+        bash test/creds_kat_test.sh
+        bash test/creds_verify_test.sh
 
     - name: Merge per-process coverage profiles
       if: always() && matrix.suite == 'shell'
@@ -526,7 +538,7 @@ jobs:
       run: |
         tar -xzf coverage-fixture.tar.gz
         mkdir -p "$RUNNER_TEMP/coverage-profiles"
-        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%8m%c.profraw" >> "$GITHUB_ENV"
+        echo "LLVM_PROFILE_FILE=$RUNNER_TEMP/coverage-profiles/%8m.profraw" >> "$GITHUB_ENV"
 
     - name: Credential, TLS, and HTTP remote tests
       env:
@@ -540,6 +552,7 @@ jobs:
         bash ../test/wasm_http_node_test.sh
         bash ../test/run_guarded_suite.sh ../test/http_remote_large_chunk_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_http_test.sh ./doltlite ./doltlite-remotesrv
+        bash ../test/remotesrv_db_cache_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_bind_warning_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_http_concurrency_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_stall_test.sh ./doltlite ./doltlite-remotesrv
@@ -599,7 +612,7 @@ jobs:
 
     - name: Generate source coverage report
       env:
-        DOLTLITE_COVERAGE_MIN_LINES: 94
+        DOLTLITE_COVERAGE_MIN_LINES: 95
         DOLTLITE_COVERAGE_MIN_FUNCTIONS: 95
         DOLTLITE_COVERAGE_MIN_BRANCHES: 80
       run: |
