@@ -496,10 +496,7 @@ static int deserializeCatalogEx(
      && (!bCanonicalV5
          || prollyHashCompare(&pBtree->loadedCatalogHash,
                               &pBtree->catalogCacheHash)!=0) ){
-      sqlite3_free(pBtree->pCatalogCache);
-      pBtree->pCatalogCache = 0;
-      pBtree->nCatalogCache = 0;
-      memset(&pBtree->catalogCacheHash, 0, sizeof(pBtree->catalogCacheHash));
+      btreeClearCatalogCache(pBtree);
     }
   }
   return SQLITE_OK;

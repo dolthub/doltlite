@@ -2,10 +2,13 @@
 
 #include "prolly_btree_int.h"
 
-static void btreeClearCatalogCache(Btree *p){
+void btreeClearCatalogCache(Btree *p){
   sqlite3_free(p->pCatalogCache);
   p->pCatalogCache = 0;
   p->nCatalogCache = 0;
+  sqlite3_free(p->pCatalogScratch);
+  p->pCatalogScratch = 0;
+  p->nCatalogScratchCap = 0;
   p->pCatalogPatchPrev = 0;
   p->pCatalogPatchNext = 0;
   p->nCatalogPatchBuf = 0;

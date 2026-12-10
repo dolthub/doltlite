@@ -4,7 +4,11 @@
 
 void btreeTakeCatalogCache(Btree *p, u8 **ppData, int nData,
                            const ProllyHash *pHash){
-  sqlite3_free(p->pCatalogCache);
+  if( p->pCatalogCache ){
+    if( p->pCatalogScratch ) sqlite3_free(p->pCatalogScratch);
+    p->pCatalogScratch = p->pCatalogCache;
+    p->nCatalogScratchCap = p->nCatalogCache;
+  }
   p->pCatalogCache = *ppData;
   *ppData = 0;
   p->nCatalogCache = nData;
@@ -776,7 +780,6 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   btreeTakeCatalogCache(p, &catData, nCatData, &catHash);
   assert( p->nCatalogCache==nCatData );
   assert( prollyHashCompare(&p->catalogCacheHash, &catHash)==0 );
-  sqlite3_free(catData);
   commitPhaseTwoReleaseGraph(p, pBt);
   return SQLITE_OK;
 }

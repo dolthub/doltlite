@@ -1561,10 +1561,22 @@ int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
    && pBtree->nCatalogCache>0
    && prollyHashCompare(&pBtree->catalogCacheHash,
                         &pBtree->committedCatalogHash)==0 ){
-    buf = sqlite3_malloc(pBtree->nCatalogCache);
-    if( !buf ) return SQLITE_NOMEM;
-    memcpy(buf, pBtree->pCatalogCache, pBtree->nCatalogCache);
-    nData = pBtree->nCatalogCache;
+    int nNeed = pBtree->nCatalogCache;
+    if( pBtree->pCatalogScratch && pBtree->nCatalogScratchCap>=nNeed ){
+      buf = pBtree->pCatalogScratch;
+      pBtree->pCatalogScratch = 0;
+      pBtree->nCatalogScratchCap = 0;
+    }else{
+      if( pBtree->pCatalogScratch ){
+        sqlite3_free(pBtree->pCatalogScratch);
+        pBtree->pCatalogScratch = 0;
+        pBtree->nCatalogScratchCap = 0;
+      }
+      buf = sqlite3_malloc(nNeed);
+      if( !buf ) return SQLITE_NOMEM;
+    }
+    memcpy(buf, pBtree->pCatalogCache, nNeed);
+    nData = nNeed;
     if( (pBtree->pCatalogCache==pBtree->pCatalogPatchNext
          || pBtree->pCatalogCache==pBtree->pCatalogPatchPrev)
      && nData==pBtree->nCatalogPatchBuf

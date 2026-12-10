@@ -10,7 +10,7 @@ binary=doltlite
 cflags='-Os -ffunction-sections -fdata-sections'
 cli_flags='-Wl,--gc-sections'
 case "$platform-$(uname -m)" in
-  Linux-x86_64)
+  Linux-x86_64|Linux-aarch64|Linux-arm64)
     cflags='-Oz -flto=auto'
     ;;
   Darwin-*)
