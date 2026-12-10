@@ -698,6 +698,27 @@ class BenchmarkCompareTest(unittest.TestCase):
         self.assertTrue(confirmed["failed"])
         self.assertEqual(confirmed["confirmed_failure_ids"], {gate})
 
+    def test_orders_suites_sysbench_then_speedtest1_then_vc(self):
+        results = [
+            benchmark_compare.Result("vc", "vc", "status", 100_000, 100_000),
+            benchmark_compare.Result("blobpk", "reads", "point", 100_000, 100_000),
+            benchmark_compare.Result("speedtest1", "memdb", "main", 2_000_000, 2_000_000),
+            benchmark_compare.Result("compositepk", "reads", "point", 100_000, 100_000),
+            benchmark_compare.Result("textpk", "reads", "point", 100_000, 100_000),
+            benchmark_compare.Result("int", "reads", "point", 100_000, 100_000),
+        ]
+        analysis = self.analyze(results)
+        report = benchmark_compare.render(
+            results, analysis, "base", "cand", 1.25, 1.15, 10000
+        )
+        expected = ["int", "textpk", "compositepk", "blobpk", "speedtest1", "vc"]
+        summary_positions = [report.index(f"| {name} |") for name in expected]
+        self.assertEqual(summary_positions, sorted(summary_positions))
+        detail_positions = [
+            report.index(f"<summary>{name} details</summary>") for name in expected
+        ]
+        self.assertEqual(detail_positions, sorted(detail_positions))
+
 
 if __name__ == "__main__":
     unittest.main()
