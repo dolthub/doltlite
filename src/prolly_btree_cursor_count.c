@@ -233,16 +233,34 @@ int sortKeyFromUnpackedForCount(
       pCur, pRec, nKeyField, ppBuf, pnAlloc, pnOut, 0, 0);
 }
 
-/* Exclusive end after a complete first field. Exact 9-byte numerics prefix
+int prollyMemIsExact9ByteSortKeyNum(const Mem *pMem){
+  if( pMem->flags & MEM_Real ) return 1;
+  if( pMem->flags & (MEM_Int|MEM_IntReal) ){
+    i64 v = pMem->u.i;
+    double d = (double)v;
+    return d>=-9223372036854775808.0
+        && d<9223372036854775808.0
+        && ((i64)d)==v;
+  }
+  return 0;
+}
+
+/* Exclusive end after a complete field prefix. Exact 9-byte numerics prefix
 ** an 18-byte neighbor; a raw successor would count that neighbor in. */
-static int blobFieldSuccessor(const u8 *pKey, int nKey, u8 **ppOut, int *pnOut){
-  if( nKey==9 && pKey[0]==SORTKEY_NUM ){
-    u8 *pOut = sqlite3_malloc(10);
+int prollyBlobFieldSuccessor(
+  const u8 *pKey,
+  int nKey,
+  int bLastExactNum,
+  u8 **ppOut,
+  int *pnOut
+){
+  if( bLastExactNum && nKey>=9 && pKey[nKey-9]==SORTKEY_NUM ){
+    u8 *pOut = sqlite3_malloc(nKey + 1);
     if( !pOut ) return SQLITE_NOMEM;
-    memcpy(pOut, pKey, 9);
-    pOut[9] = 0x80;
+    memcpy(pOut, pKey, (size_t)nKey);
+    pOut[nKey] = 0x80;
     *ppOut = pOut;
-    *pnOut = 10;
+    *pnOut = nKey + 1;
     return SQLITE_OK;
   }
   return sortKeyPrefixSuccessor(pKey, nKey, ppOut, pnOut);
@@ -345,7 +363,7 @@ int sqlite3BtreeProllyRangeRank(
     if( value > -9007199254740992LL && value < 9007199254740992LL ){
       rc = sortKeyPrefixSuccessor(key, nKey, &pNext, &nNext);
     }else{
-      rc = blobFieldSuccessor(key, nKey, &pNext, &nNext);
+      rc = prollyBlobFieldSuccessor(key, nKey, nKey==9, &pNext, &nNext);
     }
   }
   if( rc==SQLITE_OK ){
@@ -391,7 +409,12 @@ static int countTreeBlobPrefixRange(
   rc = sortKeyFromUnpackedForCount(
       pCur, pUpper, &pUpperKey, &nUpperAlloc, &nUpperKey);
   if( rc!=SQLITE_OK ) goto done;
-  rc = blobFieldSuccessor(pUpperKey, nUpperKey, &pUpperNext, &nUpperNext);
+  {
+    int bLastExactNum = pUpper->nField>0
+        && prollyMemIsExact9ByteSortKeyNum(&pUpper->aMem[pUpper->nField-1]);
+    rc = prollyBlobFieldSuccessor(pUpperKey, nUpperKey, bLastExactNum,
+                                  &pUpperNext, &nUpperNext);
+  }
   if( rc!=SQLITE_OK ) goto done;
 
   rc = countKeysBeforeOrUpTo(pCur->pBtree, &pTE->root, pTE->flags, 0,

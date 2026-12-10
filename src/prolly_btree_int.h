@@ -776,6 +776,14 @@ int prollyBtCursorCount(sqlite3*, BtCursor*, i64*);
 int prollyBtCursorCountRange(sqlite3*, BtCursor*, i64, i64, i64*);
 int prollyBtCursorCountIndexRange(sqlite3*, BtCursor*, UnpackedRecord*,
                                          UnpackedRecord*, i64*);
+int prollyMemIsExact9ByteSortKeyNum(const Mem *pMem);
+int prollyBlobFieldSuccessor(const u8 *pKey, int nKey, int bLastExactNum,
+                             u8 **ppOut, int *pnOut);
+int doltliteBtreeSumRange(sqlite3*, BtCursor*, int, i64, i64,
+                          UnpackedRecord*, UnpackedRecord*,
+                          int, int, int, i64*, i64*);
+int doltliteBtreeCountLike(sqlite3*, BtCursor*, int, const u8*, int, int,
+                           i64*, i64*);
 i64 prollyBtCursorRowCountEst(BtCursor*);
 void prollyBtCursorCursorPin(BtCursor*);
 void prollyBtCursorCursorUnpin(BtCursor*);

@@ -517,4 +517,223 @@ SELECT g, typeof(v), length(v), count(*) FROM cp_t GROUP BY g, v ORDER BY g;
 "
 
 
+echo "--- OP_SumRange, SIMD OP_CountLike, and TK_VECTOR OP_CountIndexRange ---"
+
+oracle "sum_range_intkey_edges" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v);
+INSERT INTO t VALUES
+  (-10, -100, -100),
+  (1, 0, 0),
+  (2, 1, 1),
+  (3, 127, 127),
+  (4, 32767, 32767),
+  (5, 8388607, 8388607),
+  (6, 2147483647, 2147483647),
+  (7, NULL, NULL),
+  (8, 10, '42'),
+  (9, 20, '1.5'),
+  (10, 30, 'abc'),
+  (11, 40, X'0102'),
+  (12, 50, 2.5);
+SELECT SUM(k) FROM t WHERE id BETWEEN -10 AND 7;
+SELECT TOTAL(k) FROM t WHERE id BETWEEN -10 AND 7;
+SELECT SUM(k) FROM t WHERE id BETWEEN 7 AND 7;
+SELECT TOTAL(k) FROM t WHERE id BETWEEN 7 AND 7;
+SELECT SUM(k) FROM t WHERE id BETWEEN 100 AND 200;
+SELECT TOTAL(k) FROM t WHERE id BETWEEN 100 AND 200;
+SELECT SUM(k) FROM t WHERE id BETWEEN 5 AND 1;
+SELECT TOTAL(k) FROM t WHERE id BETWEEN 5 AND 1;
+SELECT SUM(k) FROM t WHERE id BETWEEN NULL AND 5;
+SELECT TOTAL(k) FROM t WHERE id BETWEEN NULL AND 5;
+SELECT SUM(k) FROM t WHERE id BETWEEN 1 AND NULL;
+SELECT TOTAL(k) FROM t WHERE id BETWEEN 1 AND NULL;
+SELECT SUM(k) FROM t WHERE id > 1 AND id < 6;
+SELECT SUM(k) FROM t WHERE id >= 1 AND id < 6;
+SELECT SUM(k) FROM t WHERE id > 1 AND id <= 6;
+SELECT SUM(k) FROM t WHERE id >= 1.5 AND id <= 4.5;
+SELECT SUM(k) FROM t WHERE id >= -1e20 AND id <= 1e20;
+SELECT SUM(k) FROM t WHERE id >= '2' AND id <= '5';
+SELECT SUM(k) FROM t WHERE id >= 'zzz' AND id <= 'zzzz';
+SELECT SUM(id) FROM t WHERE id BETWEEN 1 AND 6;
+SELECT SUM(v) FROM t WHERE id BETWEEN 8 AND 12;
+SELECT TOTAL(v) FROM t WHERE id BETWEEN 8 AND 12;
+SELECT SUM(v) FROM t WHERE id BETWEEN 8 AND 8;
+SELECT SUM(v) FROM t WHERE id BETWEEN 9 AND 9;
+SELECT SUM(v) FROM t WHERE id BETWEEN 10 AND 10;
+SELECT SUM(v) FROM t WHERE id BETWEEN 11 AND 11;
+SELECT SUM(DISTINCT k) FROM t WHERE id BETWEEN 1 AND 12;
+"
+
+oracle_error "sum_range_int64_overflow" "integer overflow" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER);
+INSERT INTO t VALUES (1, 9223372036854775807), (2, 1);
+SELECT SUM(k) FROM t WHERE id BETWEEN 1 AND 2;
+"
+
+oracle "sum_range_overflow_total_and_mixed_real" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, k);
+INSERT INTO t VALUES (1, 9223372036854775807), (2, 1), (3, 0.5);
+SELECT TOTAL(k) FROM t WHERE id BETWEEN 1 AND 2;
+SELECT SUM(k) FROM t WHERE id BETWEEN 1 AND 3;
+SELECT TOTAL(k) FROM t WHERE id BETWEEN 1 AND 3;
+"
+
+oracle "sum_range_alter_default_and_real_aff_and_gen" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT);
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+ALTER TABLE t ADD COLUMN d INT DEFAULT 5;
+INSERT INTO t VALUES (4, 40, 100);
+SELECT SUM(d) FROM t WHERE id BETWEEN 1 AND 4;
+SELECT TOTAL(d) FROM t WHERE id BETWEEN 1 AND 4;
+SELECT SUM(d) FROM t WHERE id BETWEEN 1 AND 3;
+CREATE TABLE tr(id INTEGER PRIMARY KEY, r REAL);
+INSERT INTO tr VALUES (1, 5), (2, 10);
+SELECT typeof(SUM(r)), SUM(r) FROM tr WHERE id BETWEEN 1 AND 2;
+CREATE TABLE tg(id INTEGER PRIMARY KEY, x INT, gv INT GENERATED ALWAYS AS (x * 2) VIRTUAL);
+INSERT INTO tg(id, x) VALUES (1, 3), (2, 4), (3, 5);
+SELECT SUM(gv) FROM tg WHERE id BETWEEN 1 AND 3;
+"
+
+oracle "sum_range_uncommitted_tx_and_pk_shapes" "
+CREATE TABLE t_int(id INTEGER PRIMARY KEY, k INT);
+CREATE TABLE t_txt(id TEXT PRIMARY KEY, k INT);
+CREATE TABLE t_blob(id BLOB PRIMARY KEY, k INT);
+CREATE TABLE t_comp(a INT NOT NULL, b INT NOT NULL, k INT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+CREATE TABLE t_desc(id INTEGER PRIMARY KEY DESC, k INT) WITHOUT ROWID;
+INSERT INTO t_int VALUES (1, 10), (2, 20), (3, 30), (4, 40);
+INSERT INTO t_txt VALUES ('a', 10), ('b', 20), ('c', 30), ('d', 40);
+INSERT INTO t_blob VALUES (X'01', 10), (X'02', 20), (X'03', 30), (X'04', 40);
+INSERT INTO t_comp VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30), (2, 2, 40);
+INSERT INTO t_desc VALUES (1, 10), (2, 20), (3, 30), (4, 40);
+SELECT SUM(k) FROM t_txt WHERE id BETWEEN 'a' AND 'c';
+SELECT SUM(k) FROM t_txt WHERE id > 'a' AND id < 'd';
+SELECT SUM(k) FROM t_blob WHERE id BETWEEN X'01' AND X'03';
+SELECT SUM(k) FROM t_comp WHERE (a, b) BETWEEN (1, 2) AND (2, 1);
+SELECT TOTAL(k) FROM t_comp WHERE (a, b) BETWEEN (1, 2) AND (2, 1);
+SELECT SUM(k) FROM t_comp WHERE (a, b) > (1, 1) AND (a, b) < (2, 2);
+SELECT SUM(k) FROM t_comp WHERE (a, b) BETWEEN (1, NULL) AND (2, 2);
+SELECT SUM(k) FROM t_comp WHERE (a, b) BETWEEN (1, 1) AND (2, NULL);
+SELECT SUM(k) FROM t_comp WHERE (a, b) BETWEEN (NULL, 1) AND (2, 2);
+SELECT SUM(k) FROM t_desc WHERE id BETWEEN 2 AND 3;
+BEGIN;
+INSERT INTO t_int VALUES (5, 50);
+UPDATE t_int SET k = 200 WHERE id = 2;
+DELETE FROM t_int WHERE id = 3;
+SELECT SUM(k) FROM t_int WHERE id BETWEEN 1 AND 5;
+INSERT INTO t_comp VALUES (2, 3, 50);
+UPDATE t_comp SET k = 200 WHERE a = 1 AND b = 2;
+DELETE FROM t_comp WHERE a = 2 AND b = 1;
+SELECT SUM(k) FROM t_comp WHERE (a, b) BETWEEN (1, 1) AND (2, 3);
+ROLLBACK;
+SELECT SUM(k) FROM t_int WHERE id BETWEEN 1 AND 5;
+SELECT SUM(k) FROM t_comp WHERE (a, b) BETWEEN (1, 1) AND (2, 3);
+"
+
+oracle "count_like_simd_and_edges" "
+CREATE TABLE tl(id INTEGER PRIMARY KEY, c);
+INSERT INTO tl VALUES
+  (1, 'abc'),
+  (2, 'XXXABCYYY'),
+  (3, '0123456789abcdef_abc_0123456789'),
+  (4, '0123456789abcdeABC0123456789'),
+  (5, printf('%.*c', 57, 'z') || 'AbC'),
+  (6, printf('%.*c', 47, 'q') || 'aBc'),
+  (7, 'abc' || char(0) || 'xyz'),
+  (8, 'xyz' || char(0) || 'abc'),
+  (9, char(0) || 'abc'),
+  (10, ''),
+  (11, NULL),
+  (12, 12345),
+  (13, 12.5),
+  (14, X'616263'),
+  (15, 'café_日本語_test'),
+  (16, '100% real_match'),
+  (17, printf('%.*c', 64, 'm') || 'NEEDLE_1234567890_LONG_PATTERN_XYZ');
+SELECT count(*) FROM tl WHERE c LIKE '%abc%';
+SELECT count(c) FROM tl WHERE c LIKE '%abc%';
+SELECT count(*) FROM tl WHERE c LIKE '%xyz%';
+SELECT count(*) FROM tl WHERE c LIKE '%%';
+SELECT count(*) FROM tl WHERE c LIKE '%a%';
+SELECT count(*) FROM tl WHERE c LIKE '%ab%';
+SELECT count(*) FROM tl WHERE c LIKE '%23%';
+SELECT count(*) FROM tl WHERE c LIKE '%.5%';
+SELECT count(*) FROM tl WHERE c LIKE '%café%';
+SELECT count(*) FROM tl WHERE c LIKE '%日本語%';
+SELECT count(*) FROM tl WHERE c LIKE '%NEEDLE_1234567890_LONG_PATTERN_XYZ%';
+SELECT count(*) FROM tl WHERE c LIKE '%100!% real!_match%' ESCAPE '!';
+SELECT count(*) FROM tl WHERE c LIKE NULL;
+SELECT id FROM tl WHERE c LIKE '%abc%' ORDER BY id;
+PRAGMA case_sensitive_like = ON;
+SELECT count(*) FROM tl WHERE c LIKE '%abc%';
+SELECT count(*) FROM tl WHERE c LIKE '%ABC%';
+SELECT count(*) FROM tl WHERE c LIKE '%AbC%';
+SELECT id FROM tl WHERE c LIKE '%abc%' ORDER BY id;
+PRAGMA case_sensitive_like = OFF;
+SELECT count(*) FROM tl WHERE c LIKE '%abc%';
+"
+
+oracle "count_like_default_tx_and_without_rowid" "
+CREATE TABLE td(id INTEGER PRIMARY KEY, x INT);
+INSERT INTO td VALUES (1, 1), (2, 2), (3, 3);
+ALTER TABLE td ADD COLUMN c TEXT DEFAULT 'has_abc_default';
+INSERT INTO td VALUES (4, 4, 'no_match');
+SELECT count(*) FROM td WHERE c LIKE '%abc%';
+SELECT count(*) FROM td WHERE c LIKE '%no_match%';
+CREATE TABLE tw(a INT NOT NULL, b INT NOT NULL, c TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+INSERT INTO tw VALUES
+  (1, 1, 'hello_abc_world'),
+  (1, 2, 'nothing_here_at_all_padding_padding_padding_padding_padding'),
+  (2, 1, 'UPPER_ABC_MATCH_padding_padding_padding_padding_padding'),
+  (2, 2, NULL);
+SELECT count(*) FROM tw WHERE c LIKE '%abc%';
+BEGIN;
+INSERT INTO tw VALUES (3, 1, 'tx_inserted_abc');
+UPDATE tw SET c = 'cleared' WHERE a = 1 AND b = 1;
+DELETE FROM tw WHERE a = 2 AND b = 1;
+SELECT count(*) FROM tw WHERE c LIKE '%abc%';
+ROLLBACK;
+SELECT count(*) FROM tw WHERE c LIKE '%abc%';
+"
+
+oracle "vector_count_index_range_edges" "
+CREATE TABLE vc(a INT NOT NULL, b INT NOT NULL, k INT NOT NULL, PRIMARY KEY(a, b)) WITHOUT ROWID;
+INSERT INTO vc VALUES
+  (1, 1, 10), (1, 2, 20), (1, 3, 30),
+  (2, 1, 40), (2, 2, 50), (2, 3, 60),
+  (3, 1, 70), (3, 2, 80);
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (1, 2) AND (2, 2);
+SELECT count(k) FROM vc WHERE (a, b) BETWEEN (1, 2) AND (2, 2);
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (3, 1) AND (1, 1);
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (1, NULL) AND (3, 1);
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (1, 1) AND (3, NULL);
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (NULL, 1) AND (3, 1);
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (1, 1) AND (NULL, 1);
+BEGIN;
+INSERT INTO vc VALUES (2, 4, 99);
+DELETE FROM vc WHERE a = 1 AND b = 2;
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (1, 1) AND (2, 4);
+ROLLBACK;
+SELECT count(*) FROM vc WHERE (a, b) BETWEEN (1, 1) AND (2, 4);
+CREATE TABLE vn(a INT, b INT);
+CREATE INDEX vn_idx ON vn(a, b);
+INSERT INTO vn VALUES (1, 1), (1, NULL), (2, NULL), (2, 2), (3, 1);
+SELECT count(*) FROM vn WHERE (a, b) BETWEEN (1, 1) AND (2, 2);
+SELECT count(*) FROM vn WHERE (a, b) BETWEEN (1, NULL) AND (3, 3);
+SELECT count(*) FROM vn WHERE (a, b) BETWEEN (1, 1) AND (3, NULL);
+CREATE TABLE vd(a INT NOT NULL, b INT NOT NULL, PRIMARY KEY(a ASC, b DESC)) WITHOUT ROWID;
+INSERT INTO vd VALUES (1, 1), (1, 2), (2, 1), (2, 2);
+SELECT count(*) FROM vd WHERE (a, b) BETWEEN (1, 1) AND (2, 1);
+CREATE TABLE vnc(a TEXT NOT NULL COLLATE NOCASE, b TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(a, b)) WITHOUT ROWID;
+INSERT INTO vnc VALUES ('a', 'b'), ('A', 'C'), ('b', 'a'), ('B', 'z');
+SELECT count(*) FROM vnc WHERE (a, b) BETWEEN ('a', 'b') AND ('b', 'a');
+CREATE TABLE vbig(a INT NOT NULL, b INT NOT NULL, PRIMARY KEY(a, b)) WITHOUT ROWID;
+INSERT INTO vbig VALUES
+  (1, 9007199254740991),
+  (1, 9007199254740992),
+  (1, 9007199254740993),
+  (1, 9007199254740994);
+SELECT count(*) FROM vbig WHERE (a, b) BETWEEN (1, 9007199254740991) AND (1, 9007199254740992);
+SELECT count(*) FROM vbig WHERE (a, b) BETWEEN (1, 9007199254740992) AND (1, 9007199254740993);
+"
+
 stock_oracle_finish
