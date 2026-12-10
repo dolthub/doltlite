@@ -81,6 +81,7 @@ struct DoltliteStmtCache {
   u32 specialCheckSchemaHash;
   u8 specialCheckValid;
   u8 hasSpecialIdxOrStat4;
+  u8 hasVtab;
   DoltliteStmtCacheSlot aSlot[DL_SC_SLOTS];
   char zTmpTemplate[DL_SC_MAX_SQL + 32];
   DoltliteStmtParam aTmpParams[DL_SC_MAX_PARAMS];
@@ -90,6 +91,7 @@ struct DoltliteStmtCache {
 
 typedef struct ScCanonState ScCanonState;
 struct ScCanonState {
+  sqlite3 *db;
   DoltliteStmtCache *pCache;
   const char *zSql;
   const char *zEnd;
@@ -106,6 +108,8 @@ struct ScCanonState {
   u8 clause;
   u8 prevTok;
   u8 bAfterLike;
+  u8 bExpectTbl;
+  u8 bInFrom;
 };
 
 static void *stmtCacheMalloc(int n){
@@ -187,40 +191,58 @@ static int stmtCacheComputeSchemaHash(sqlite3 *db, u32 *pOut){
   return 1;
 }
 
-static int stmtCacheHasSpecialIdxOrStat4(
+static void stmtCacheScanSchemaFlags(
+  sqlite3 *db,
+  u8 *pHasSpecial,
+  u8 *pHasVtab
+){
+  int i;
+  u8 hasSpecial = 0;
+  u8 hasVtab = 0;
+  for(i=0; i<db->nDb; i++){
+    Schema *pSchema = db->aDb[i].pSchema;
+    HashElem *e;
+    if( !pSchema ) continue;
+    for(e=sqliteHashFirst(&pSchema->tblHash); e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      if( !pTab ) continue;
+      if( IsVirtual(pTab) ){
+        hasVtab = 1;
+      }
+      if( !hasSpecial && pTab->zName
+       && sqlite3StrICmp(pTab->zName, "sqlite_stat4")==0 ){
+        hasSpecial = 1;
+      }
+    }
+    if( !hasSpecial ){
+      for(e=sqliteHashFirst(&pSchema->idxHash); e; e=sqliteHashNext(e)){
+        Index *pIdx = (Index*)sqliteHashData(e);
+        if( pIdx && (pIdx->pPartIdxWhere!=0 || pIdx->aColExpr!=0) ){
+          hasSpecial = 1;
+          break;
+        }
+      }
+    }
+  }
+  *pHasSpecial = hasSpecial;
+  *pHasVtab = hasVtab;
+}
+
+static int stmtCacheSchemaBlocksParam(
   sqlite3 *db,
   DoltliteStmtCache *pCache,
   u32 schemaHash
 ){
-  int i;
-  u8 has = 0;
-  if( pCache->specialCheckValid
-   && pCache->specialCheckGen==db->iStmtCacheGen
-   && pCache->specialCheckSchemaHash==schemaHash
+  if( !pCache->specialCheckValid
+   || pCache->specialCheckGen!=db->iStmtCacheGen
+   || pCache->specialCheckSchemaHash!=schemaHash
   ){
-    return pCache->hasSpecialIdxOrStat4;
+    stmtCacheScanSchemaFlags(db, &pCache->hasSpecialIdxOrStat4, &pCache->hasVtab);
+    pCache->specialCheckValid = 1;
+    pCache->specialCheckGen = db->iStmtCacheGen;
+    pCache->specialCheckSchemaHash = schemaHash;
   }
-  for(i=0; i<db->nDb && !has; i++){
-    Schema *pSchema = db->aDb[i].pSchema;
-    HashElem *e;
-    if( !pSchema ) continue;
-    if( sqlite3HashFind(&pSchema->tblHash, "sqlite_stat4")!=0 ){
-      has = 1;
-      break;
-    }
-    for(e=sqliteHashFirst(&pSchema->idxHash); e; e=sqliteHashNext(e)){
-      Index *pIdx = (Index*)sqliteHashData(e);
-      if( pIdx && (pIdx->pPartIdxWhere!=0 || pIdx->aColExpr!=0) ){
-        has = 1;
-        break;
-      }
-    }
-  }
-  pCache->specialCheckValid = 1;
-  pCache->specialCheckGen = db->iStmtCacheGen;
-  pCache->specialCheckSchemaHash = schemaHash;
-  pCache->hasSpecialIdxOrStat4 = has;
-  return has;
+  return pCache->hasVtab || pCache->hasSpecialIdxOrStat4;
 }
 
 static void stmtCacheFreeIdleVdbe(sqlite3 *db, DoltliteStmtCacheSlot *pSlot){
@@ -404,6 +426,28 @@ static int scCanParamLiteral(
   return 0;
 }
 
+static int scNameIsVtabModule(sqlite3 *db, const char *zTok, int nTok){
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+  char zBuf[64];
+  if( nTok<=0 || nTok>=(int)sizeof(zBuf) ) return 0;
+  memcpy(zBuf, zTok, (size_t)nTok);
+  zBuf[nTok] = '\0';
+  return sqlite3HashFind(&db->aModule, zBuf)!=0;
+#else
+  (void)db; (void)zTok; (void)nTok;
+  return 0;
+#endif
+}
+
+static int scNextNonSpaceIsDot(const char *p, const char *zEnd){
+  while( !scAtEnd(p, zEnd) ){
+    unsigned char c = (unsigned char)*p;
+    if( !scIsSpace(c) ) return c=='.';
+    p++;
+  }
+  return 0;
+}
+
 static int scHandleQuotedIdent(ScCanonState *st){
   const char *qStart = st->p;
   char closeCh = (*st->p=='[') ? ']' : *st->p;
@@ -420,6 +464,15 @@ static int scHandleQuotedIdent(ScCanonState *st){
     st->p++;
   }
   if( st->p==qStart+1 || st->p[-1]!=closeCh ) return 0;
+  if( st->bExpectTbl ){
+    int nInner = (int)(st->p - qStart) - 2;
+    if( nInner>0 && scNameIsVtabModule(st->db, qStart+1, nInner) ){
+      return 0;
+    }
+    if( !scNextNonSpaceIsDot(st->p, st->zEnd) ){
+      st->bExpectTbl = 0;
+    }
+  }
   if( !scAppendOut(st, qStart, (int)(st->p - qStart)) ) return 0;
   st->prevTok = DL_PTOK_IDENT;
   return 1;
@@ -698,12 +751,33 @@ static int scHandleKeywordOrIdent(ScCanonState *st){
     if( scKwEq(zTok, nTok, "FROM", 4) || scKwEq(zTok, nTok, "ON", 2) ) return 0;
   }
 
+  if( st->bExpectTbl ){
+    int keepExpect = 0;
+    if( (st->stmtKind==DL_STMT_INSERT && st->clause==DL_CL_INS_HEAD)
+     || (st->stmtKind==DL_STMT_UPDATE && st->clause==DL_CL_UPD_HEAD) ){
+      if( scKwEq(zTok, nTok, "OR", 2) || scKwEq(zTok, nTok, "INTO", 4)
+       || scKwEq(zTok, nTok, "REPLACE", 7) || scKwEq(zTok, nTok, "IGNORE", 6)
+       || scKwEq(zTok, nTok, "ABORT", 5) || scKwEq(zTok, nTok, "FAIL", 4)
+       || scKwEq(zTok, nTok, "ROLLBACK", 8) ){
+        keepExpect = 1;
+      }
+    }
+    if( !keepExpect ){
+      if( scNameIsVtabModule(st->db, zTok, nTok) ) return 0;
+      if( !scNextNonSpaceIsDot(st->p, st->zEnd) ){
+        st->bExpectTbl = 0;
+      }
+    }
+  }
+
   if( st->parenDepth==0 ){
     if( scKwEq(zTok, nTok, "WHERE", 5)
      && (st->clause==DL_CL_SEL_HEAD || st->clause==DL_CL_UPD_SET
          || st->clause==DL_CL_DEL_HEAD)
     ){
       st->clause = DL_CL_WHERE;
+      st->bInFrom = 0;
+      st->bExpectTbl = 0;
       st->bAfterLike = 0;
       st->betweenMask = 0;
       st->prevTok = DL_PTOK_OTHER;
@@ -712,12 +786,14 @@ static int scHandleKeywordOrIdent(ScCanonState *st){
     if( st->stmtKind==DL_STMT_INSERT && st->clause==DL_CL_INS_HEAD
      && scKwEq(zTok, nTok, "VALUES", 6) ){
       st->clause = DL_CL_INS_VALUES;
+      st->bExpectTbl = 0;
       st->prevTok = DL_PTOK_OTHER;
       return 1;
     }
     if( st->stmtKind==DL_STMT_UPDATE && st->clause==DL_CL_UPD_HEAD
      && scKwEq(zTok, nTok, "SET", 3) ){
       st->clause = DL_CL_UPD_SET;
+      st->bExpectTbl = 0;
       st->prevTok = DL_PTOK_OTHER;
       return 1;
     }
@@ -725,11 +801,24 @@ static int scHandleKeywordOrIdent(ScCanonState *st){
      || scKwEq(zTok, nTok, "HAVING", 6) || scKwEq(zTok, nTok, "LIMIT", 5)
      || scKwEq(zTok, nTok, "OFFSET", 6) ){
       st->clause = DL_CL_NO_PARAM;
+      st->bInFrom = 0;
+      st->bExpectTbl = 0;
       st->bAfterLike = 0;
       st->betweenMask = 0;
       st->prevTok = DL_PTOK_OTHER;
       return 1;
     }
+  }
+
+  if( (st->clause==DL_CL_SEL_HEAD || st->clause==DL_CL_DEL_HEAD)
+   && (scKwEq(zTok, nTok, "FROM", 4) || scKwEq(zTok, nTok, "JOIN", 4)) ){
+    if( st->clause==DL_CL_SEL_HEAD && scKwEq(zTok, nTok, "FROM", 4)
+     && st->parenDepth==0 ){
+      st->bInFrom = 1;
+    }
+    st->bExpectTbl = 1;
+    st->prevTok = DL_PTOK_OTHER;
+    return 1;
   }
 
   if( scKwEq(zTok, nTok, "BETWEEN", 7) ){
@@ -744,6 +833,9 @@ static int scHandleKeywordOrIdent(ScCanonState *st){
       st->prevTok = DL_PTOK_OTHER;
     }
   }else if( scKwEq(zTok, nTok, "OR", 2) ){
+    /* Reject OR in WHERE so SQLite's whereOrTerm constant-simplification
+    ** (e.g. a>2 OR (a=2 AND b>2), a=1 OR a=2) retains identical plans. */
+    if( st->clause==DL_CL_WHERE ) return 0;
     if( st->parenDepth==0 ) st->bAfterLike = 0;
     st->prevTok = DL_PTOK_OTHER;
   }else if( scKwEq(zTok, nTok, "LIKE", 4) || scKwEq(zTok, nTok, "GLOB", 4)
@@ -770,6 +862,7 @@ static int stmtCacheCanonicalize(
   int nTok;
 
   memset(&st, 0, sizeof(st));
+  st.db = db;
   st.pCache = pCache;
   st.zSql = zSql;
   st.zEnd = nBytes>=0 ? (zSql + nBytes) : 0;
@@ -792,9 +885,11 @@ static int stmtCacheCanonicalize(
   }else if( scKwEq(zTok, nTok, "INSERT", 6) || scKwEq(zTok, nTok, "REPLACE", 7) ){
     st.stmtKind = DL_STMT_INSERT;
     st.clause = DL_CL_INS_HEAD;
+    st.bExpectTbl = 1;
   }else if( scKwEq(zTok, nTok, "UPDATE", 6) ){
     st.stmtKind = DL_STMT_UPDATE;
     st.clause = DL_CL_UPD_HEAD;
+    st.bExpectTbl = 1;
   }else if( scKwEq(zTok, nTok, "DELETE", 6) ){
     st.stmtKind = DL_STMT_DELETE;
     st.clause = DL_CL_DEL_HEAD;
@@ -852,6 +947,7 @@ static int stmtCacheCanonicalize(
       if( !scAppendOut(&st, ",", 1) ) return 0;
       st.p++;
       st.prevTok = DL_PTOK_DELIM;
+      if( st.bInFrom && st.parenDepth==0 ) st.bExpectTbl = 1;
     }else if( c=='=' || c=='<' || c=='>' || c=='!' ){
       const char *opStart = st.p;
       int opLen = 1;
@@ -883,7 +979,7 @@ static int stmtCacheCanonicalize(
     }
   }
 
-  if( st.parenDepth!=0 || st.nOut<=0 ) return 0;
+  if( st.parenDepth!=0 || st.nOut<=0 || st.nParams==0 ) return 0;
   st.zOut[st.nOut] = '\0';
   pOut->zTemplate = st.zOut;
   pOut->nTemplate = st.nOut;
@@ -978,6 +1074,26 @@ static int stmtCacheVdbeIsSafe(Vdbe *p, int nExpectedParams){
   return 1;
 }
 
+static int stmtCacheQuickMayHaveParam(const char *p, const char *zEnd){
+  const char *pStart = p;
+  int hasLit = 0;
+  unsigned char prev = 0;
+  while( !scAtEnd(p, zEnd) ){
+    unsigned char c = (unsigned char)*p;
+    if( (int)(p - pStart) > DL_SC_MAX_SQL ) return 0;
+    if( c==';' ) break;
+    if( c=='?' || c==':' || c=='@' || c=='$' || c=='#' ) return 0;
+    if( c=='-' && !scAtEnd(p+1, zEnd) && p[1]=='-' ) return 0;
+    if( c=='/' && !scAtEnd(p+1, zEnd) && p[1]=='*' ) return 0;
+    if( c=='\'' || (scIsDigit(c) && !scIsIdentCont(prev)) ){
+      hasLit = 1;
+    }
+    prev = c;
+    p++;
+  }
+  return hasLit;
+}
+
 int doltliteStmtCacheCheckout(
   sqlite3 *db,
   const char *zSql,
@@ -999,6 +1115,9 @@ int doltliteStmtCacheCheckout(
   assert( sqlite3_mutex_held(db->mutex) );
   if( zSql==0 || nBytes==0 ) return -1;
   if( ENC(db)!=SQLITE_UTF8 ) return -1;
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+  if( db->pVtabCtx!=0 || db->pDisconnect!=0 ) return -1;
+#endif
   if( db->pInternalRowidTable!=0 || db->bDoltliteHistoricalCheck ) return -1;
   if( (db->mDbFlags & ~(DBFLAG_PreferBuiltin|DBFLAG_SchemaKnownOk|DBFLAG_EncodingFixed))!=0 ){
     return -1;
@@ -1027,10 +1146,22 @@ int doltliteStmtCacheCheckout(
 
   pCache = db->pStmtCache;
   if( pCache==0 ){
+    u8 hasSpecial = 0;
+    u8 hasVtab = 0;
+    if( !stmtCacheQuickMayHaveParam(pLead, zEnd) ) return -1;
+    stmtCacheScanSchemaFlags(db, &hasSpecial, &hasVtab);
+    if( hasVtab || hasSpecial ) return -1;
     pCache = (DoltliteStmtCache*)stmtCacheMalloc(sizeof(DoltliteStmtCache));
     if( pCache==0 ) return -1;
     memset(pCache, 0, sizeof(DoltliteStmtCache));
+    pCache->specialCheckValid = 1;
+    pCache->specialCheckGen = db->iStmtCacheGen;
+    pCache->specialCheckSchemaHash = schemaHash;
+    pCache->hasSpecialIdxOrStat4 = hasSpecial;
+    pCache->hasVtab = hasVtab;
     db->pStmtCache = pCache;
+  }else if( stmtCacheSchemaBlocksParam(db, pCache, schemaHash) ){
+    return -1;
   }
 
   if( !stmtCacheCanonicalize(db, pCache, zSql, nBytes, pOut) ){
@@ -1038,9 +1169,6 @@ int doltliteStmtCacheCheckout(
   }
   if( pOut->nOrigSql > db->aLimit[SQLITE_LIMIT_SQL_LENGTH] ) return -1;
   if( (int)pOut->nParams > db->aLimit[SQLITE_LIMIT_VARIABLE_NUMBER] ) return -1;
-  if( pOut->nParams>0 && stmtCacheHasSpecialIdxOrStat4(db, pCache, schemaHash) ){
-    return -1;
-  }
 
   hookMask = stmtCacheHookMask(db);
   pOut->schemaHash = schemaHash;

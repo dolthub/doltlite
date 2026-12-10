@@ -251,6 +251,25 @@ static void test_semantic_edge_cases(void){
   rc = sqlite3_prepare_v2(db, "SELECT c FROM no_such_table WHERE id = 1", -1, &s, 0);
   check("missing_tbl_err", rc==SQLITE_ERROR && s==0);
 
+  /* WHERE with OR must keep SQLite's single-index OR simplification order
+  ** (regression test for rowvalue2-2.1 / 2.2). */
+  check("rv2_setup", dlExecSql(db,
+    "CREATE TABLE rv2(a INTEGER, b INTEGER, c INTEGER, d INTEGER);"
+    "CREATE INDEX rv2_idx ON rv2(a, b, c);"
+    "INSERT INTO rv2 VALUES(2,2,0,40),(2,3,0,44),(2,3,1,45),(3,0,0,48),(3,1,0,52);")==SQLITE_OK);
+  check("rv2_gt_first", strcmp(dlQueryScalarText(db,
+    "SELECT d FROM rv2 WHERE a>2 OR (a=2 AND b>2)"), "44")==0);
+  check("rv2_ge_first", strcmp(dlQueryScalarText(db,
+    "SELECT d FROM rv2 WHERE a>2 OR (a=2 AND b>=2)"), "40")==0);
+  check("rv2_tuple_gt", strcmp(dlQueryScalarText(db,
+    "SELECT d FROM rv2 WHERE (a, b) > (2, 2)"), "44")==0);
+  check("rv2_tuple_ge", strcmp(dlQueryScalarText(db,
+    "SELECT d FROM rv2 WHERE (a, b) >= (2, 2)"), "40")==0);
+
+  /* Eponymous virtual tables (e.g. pragma_table_info) bypass cleanly */
+  check("epo_vtab", strcmp(dlQueryScalarText(db,
+    "SELECT count(*) FROM pragma_table_info('rv2') WHERE cid >= 0"), "4")==0);
+
   check("close_edge", sqlite3_close(db)==SQLITE_OK);
 }
 

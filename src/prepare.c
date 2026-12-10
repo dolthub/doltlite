@@ -981,9 +981,11 @@ retry_after_nonlocal_sync:
       if( pTplStmt ){
         sqlite3VdbeFinalize((Vdbe*)pTplStmt);
       }
-      if( !db->mallocFailed ){
-        sqlite3ErrorClear(db);
+      if( db->mallocFailed || tplRc==SQLITE_NOMEM ){
+        rc = db->mallocFailed ? SQLITE_NOMEM_BKPT : tplRc;
+        goto lock_and_prepare_out;
       }
+      sqlite3ErrorClear(db);
     }
   }
 #endif
