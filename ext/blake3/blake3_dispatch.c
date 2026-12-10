@@ -515,7 +515,14 @@ void blake3_hash_full_chunks_simd(const uint8_t *const *inputs,
 #endif
 #if !defined(BLAKE3_NO_AVX2)
   if (features & AVX2) {
-    blake3_hash_full_chunks_avx2(inputs, counters, n, outs);
+    while (n > 0) {
+      size_t batch = (n < 8) ? n : 8;
+      blake3_hash_full_chunks_avx2(inputs, counters, batch, outs);
+      inputs += batch;
+      counters += batch;
+      outs += batch;
+      n -= batch;
+    }
     return;
   }
 #endif
