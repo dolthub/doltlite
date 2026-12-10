@@ -1071,4 +1071,24 @@ run_test "commit_clears_revert_replay_state_rows" \
   "1:reverted
 2:other" "$DB35"
 
+DB_MIG="$DLTEST_TMPDIR/test_dolt_migrate_commit.db"
+run_test "migrate_commit_takes_a_parent_list" \
+  "CREATE TABLE t(id INTEGER PRIMARY KEY); SELECT length(dolt_commit('-Am','c1')); INSERT INTO t VALUES(1); SELECT length(dolt_migrate_commit(dolt_hashof('HEAD'),'n','e@x',100,'one')); SELECT length(dolt_migrate_commit(dolt_hashof('HEAD')||','||dolt_hashof('HEAD'),'n','e@x',100,'two')); SELECT length(dolt_migrate_commit('','n','e@x',100,'root'));" \
+  "40
+40
+40
+40" "$DB_MIG"
+
+run_test_error_match "migrate_commit_rejects_short_parent" \
+  "SELECT dolt_migrate_commit('abc','n','e',1,'m');" \
+  "invalid parent list" "$DB_MIG"
+
+run_test_error_match "migrate_commit_rejects_non_hex_parent" \
+  "SELECT dolt_migrate_commit(replace(printf('%40s',''),' ','z'),'n','e',1,'m');" \
+  "invalid parent list" "$DB_MIG"
+
+run_test_error_match "migrate_commit_rejects_bad_separator" \
+  "SELECT dolt_migrate_commit(dolt_hashof('HEAD')||'x','n','e',1,'m');" \
+  "invalid parent list" "$DB_MIG"
+
 dltest_finish

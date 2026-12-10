@@ -135,7 +135,8 @@ static void testSumIntRangeEdges(void){
            dlQueryInt64(db, "SELECT sum(c135) FROM tw WHERE id BETWEEN 1 AND 2", -1),
            100);
 
-  /* 1b. Prior 2-byte varint (100B text) & 3-byte varint (9000B text) fields,
+  /* 1b. Prior 2-byte varint fields (100B and 900B text; a longer value is
+  **     stored as a reference and leaves the fast path),
   **     NULLs, 0, 1, 1B, 2B, 3B, 4B, 6B (+ and -), 8B integers.
   **     Include a non-NULL trailing column so SQLite emits serial type 0 for
   **     NULL v instead of truncating the record header. */
@@ -162,7 +163,7 @@ static void testSumIntRangeEdges(void){
     i64 wantSum = 0;
     int nRows = (int)(sizeof(aRows)/sizeof(aRows[0]));
     memset(aMed, 'm', 100); aMed[100] = '\0';
-    memset(aBig, 'b', 9000); aBig[9000] = '\0';
+    memset(aBig, 'b', 900); aBig[900] = '\0';
 
     check("sum_int: prepare tvar insert",
           sqlite3_prepare_v2(db, "INSERT INTO tvar VALUES(?, ?, ?, ?, 1)",
@@ -171,7 +172,7 @@ static void testSumIntRangeEdges(void){
       sqlite3_reset(pIns);
       sqlite3_bind_int(pIns, 1, i + 1);
       sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
-      sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+      sqlite3_bind_text(pIns, 3, aBig, 900, SQLITE_STATIC);
       if( aRows[i].isNull ){
         sqlite3_bind_null(pIns, 4);
       }else{
@@ -360,8 +361,7 @@ static void testCountLikeEdges(void){
   checkI64("like: wide count",
            dlQueryInt64(db, "SELECT count(*) FROM tw WHERE s LIKE '%needle%'", -1), 1);
 
-  /* 3c. Prior 2-byte varint & 3-byte varint fields, NULL target, 9000-byte
-  **     (3-byte varint) target text, case-sensitive, 1-char, empty literal,
+  /* 3c. Prior 2-byte varint fields, NULL target, 900-byte target text, case-sensitive, 1-char, empty literal,
   **     and non-text target value (fallback).
   **     Trailing non-NULL column ensures NULL s writes serial type 0. */
   check("like: create tl",
@@ -372,10 +372,10 @@ static void testCountLikeEdges(void){
     char aBig[9001];
     char aLongTarget[9010];
     memset(aMed, 'm', 100); aMed[100] = '\0';
-    memset(aBig, 'p', 9000); aBig[9000] = '\0';
-    memset(aLongTarget, 'x', 9000);
-    memcpy(aLongTarget + 8990, "NEEDLE_END", 10);
-    aLongTarget[9000] = '\0';
+    memset(aBig, 'p', 900); aBig[900] = '\0';
+    memset(aLongTarget, 'x', 900);
+    memcpy(aLongTarget + 890, "NEEDLE_END", 10);
+    aLongTarget[900] = '\0';
 
     check("like: prepare tl",
           sqlite3_prepare_v2(db, "INSERT INTO tl VALUES(?, ?, ?, ?, 1)", -1, &pIns, 0)==SQLITE_OK);
@@ -383,23 +383,23 @@ static void testCountLikeEdges(void){
     /* Row 1: NULL target */
     sqlite3_bind_int(pIns, 1, 1);
     sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
-    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 900, SQLITE_STATIC);
     sqlite3_bind_null(pIns, 4);
     check("like: ins 1", sqlite3_step(pIns)==SQLITE_DONE);
 
-    /* Row 2: 9000-byte target text (3-byte varint serial type) */
+    /* Row 2: 900-byte target text */
     sqlite3_reset(pIns);
     sqlite3_bind_int(pIns, 1, 2);
     sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
-    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
-    sqlite3_bind_text(pIns, 4, aLongTarget, 9000, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 900, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 4, aLongTarget, 900, SQLITE_STATIC);
     check("like: ins 2", sqlite3_step(pIns)==SQLITE_DONE);
 
     /* Row 3: short matching lowercase */
     sqlite3_reset(pIns);
     sqlite3_bind_int(pIns, 1, 3);
     sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
-    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 900, SQLITE_STATIC);
     sqlite3_bind_text(pIns, 4, "hello needle world", -1, SQLITE_STATIC);
     check("like: ins 3", sqlite3_step(pIns)==SQLITE_DONE);
 
@@ -407,7 +407,7 @@ static void testCountLikeEdges(void){
     sqlite3_reset(pIns);
     sqlite3_bind_int(pIns, 1, 4);
     sqlite3_bind_text(pIns, 2, aMed, 100, SQLITE_STATIC);
-    sqlite3_bind_text(pIns, 3, aBig, 9000, SQLITE_STATIC);
+    sqlite3_bind_text(pIns, 3, aBig, 900, SQLITE_STATIC);
     sqlite3_bind_text(pIns, 4, "before\0needle", 13, SQLITE_STATIC);
     check("like: ins 4", sqlite3_step(pIns)==SQLITE_DONE);
 

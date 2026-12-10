@@ -113,6 +113,19 @@ check "delete_drops_upstream" "" "$out"
 out=$("$DOLTLITE" "$A" "SELECT dolt_remote('remove','origin'); $UP" | tail -1)
 check "remote_remove_drops_upstreams" "feat>/ main>/ other>/" "$out"
 
+out=$("$DOLTLITE" "$C" "SELECT dolt_branch('--set-upstream-to','origin/feat','plain','extra');" 2>&1)
+check_match "set_upstream_too_many_arguments" "too many arguments" "$out"
+out=$("$DOLTLITE" "$C" "SELECT dolt_branch('--set-upstream-to','origin/feat','no_such_branch');" 2>&1)
+check_match "set_upstream_unknown_branch" "branch not found: no_such_branch" "$out"
+out=$("$DOLTLITE" "$C" "SELECT dolt_branch('--track','inherit','x');" 2>&1)
+check_match "branch_track_inherit_unsupported" "is not supported yet" "$out"
+out=$("$DOLTLITE" "$C" "SELECT dolt_branch('--track','x','origin/feat','extra');" 2>&1)
+check_match "branch_track_invalid_arguments" "invalid arguments" "$out"
+out=$("$DOLTLITE" "$C" "SELECT dolt_branch('--track','x','noslash');" 2>&1)
+check_match "branch_track_needs_remote_branch" "branch not found: noslash" "$out"
+out=$("$DOLTLITE" "$C" "SELECT dolt_branch('--track','x','origin/missing');" 2>&1)
+check_match "branch_track_unknown_remote_branch" "branch not found: origin/missing" "$out"
+
 echo
 echo "doltlite_upstream: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
