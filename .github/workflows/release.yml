@@ -1219,11 +1219,13 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      id-token: write
     steps:
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@v6
       with:
-        node-version: 20
+        node-version: 24
         registry-url: https://registry.npmjs.org
+        package-manager-cache: false
 
     - uses: actions/download-artifact@v4
       with:
@@ -1232,10 +1234,7 @@ jobs:
 
     - name: Publish the tested tarball to npm
       shell: bash
-      env:
-        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       run: |
-        : "${NODE_AUTH_TOKEN:?NPM_TOKEN is required to publish @dolthub/doltlite-wasm}"
         tarballs=(dist/npm/*.tgz)
         test "${#tarballs[@]}" -eq 1
         tarball="${tarballs[0]}"
