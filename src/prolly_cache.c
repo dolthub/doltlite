@@ -294,6 +294,10 @@ int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
   cache->evictGen = 1;
   cache->nUsed = 0;
 
+  while( nBucket<1024
+      && (i64)nBucket*2*(i64)sizeof(*cache->aBucket)<=cache->nMaxByte/128 ){
+    nBucket *= 2;
+  }
   cache->nBucket = nBucket;
 
   cache->aBucket = (ProllyCacheEntry **)sqlite3_malloc(
@@ -1463,7 +1467,8 @@ static ProllyCacheEntry *cacheInsert(
   if( pParsedNode && pParsedNode->pData ){
     cacheApplyParsedNode(&pEntry->node, pParsedNode, pData, nData);
   }else{
-    rc = prollyNodeParse(&pEntry->node, pData, nData);
+    rc = pBorrow ? prollyNodeParseBorrowed(&pEntry->node, pData, nData)
+                 : prollyNodeParse(&pEntry->node, pData, nData);
     if( rc!=SQLITE_OK ){
       if( pRc ) *pRc = rc;
       cacheEntryFree(pEntry);

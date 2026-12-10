@@ -146,38 +146,32 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
     pNode->pSubtreeCounts = pCur + totalKeyBytes + totalValBytes;
   }
 
-  for(i=0; i<=count; i++){
+  if( prollyNodeOffset(pNode->pKeyOff, 0)!=0
+   || prollyNodeOffset(pNode->pValOff, 0)!=0 ){
+    return SQLITE_CORRUPT;
+  }
+  for(i=1; i<=count; i++){
     u32 keyOff = prollyNodeOffset(pNode->pKeyOff, i);
     u32 valOff = prollyNodeOffset(pNode->pValOff, i);
-    if( keyOff > totalKeyBytes || valOff > totalValBytes ){
+    u32 keyLen;
+    if( keyOff < prevKeyOff || keyOff > totalKeyBytes
+     || valOff < prevValOff || valOff > totalValBytes ){
       return SQLITE_CORRUPT;
     }
-    /* Offset arrays must start at 0: readers also stride pKeyData (i*8 for
-    ** int keys); a nonzero first offset disagrees with that. */
-    if( i==0 ){
-      if( keyOff!=0 || valOff!=0 ){
-        return SQLITE_CORRUPT;
-      }
-    }else{
-      u32 keyLen;
-      if( keyOff < prevKeyOff || valOff < prevValOff ){
-        return SQLITE_CORRUPT;
-      }
-      keyLen = keyOff - prevKeyOff;
-      if( (pNode->flags & PROLLY_NODE_INTKEY) && keyLen != 8 ){
-        return SQLITE_CORRUPT;
-      }
-      if( pNode->level>0 && valOff - prevValOff != PROLLY_HASH_SIZE ){
-        return SQLITE_CORRUPT;
-      }
-      if( i==1 ){
-        fixedLen = keyLen;
-      }else if( keyLen != fixedLen ){
-        bFixedKey = 0;
-      }
-      if( keyLen < minKeyLen ){
-        minKeyLen = keyLen;
-      }
+    keyLen = keyOff - prevKeyOff;
+    if( (pNode->flags & PROLLY_NODE_INTKEY) && keyLen != 8 ){
+      return SQLITE_CORRUPT;
+    }
+    if( pNode->level>0 && valOff - prevValOff != PROLLY_HASH_SIZE ){
+      return SQLITE_CORRUPT;
+    }
+    if( i==1 ){
+      fixedLen = keyLen;
+    }else if( keyLen != fixedLen ){
+      bFixedKey = 0;
+    }
+    if( keyLen < minKeyLen ){
+      minKeyLen = keyLen;
     }
     prevKeyOff = keyOff;
     prevValOff = valOff;
@@ -206,59 +200,79 @@ int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData){
   return prollyNodeParseSparse(pNode, pData, nData, nData);
 }
 
-void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData){
-  u16 count = PROLLY_GET_U16(pData + PROLLY_COUNT_OFF);
+static SQLITE_INLINE int nodeInitTrustedCore(
+  ProllyNode *pNode, const u8 *pData, int nData, int bValidate
+){
+  u16 count;
+  u8 level, flags, keyFlag;
+  int hasCounts;
   const u8 *pCur;
   u32 totalKeyBytes, totalValBytes;
-  pNode->pData = pData;
-  pNode->nData = nData;
-  pNode->nDataPhys = nData;
-  pNode->nValuePrefix = 0;
-  pNode->level = pData[PROLLY_LEVEL_OFF];
-  pNode->nItems = count;
-  pNode->flags = pData[PROLLY_FLAGS_OFF];
-  pNode->fixedKeyLen = 0;
-  pNode->commonPrefixLen = 0;
-  pNode->minKeyLen = 0;
-  pNode->firstKeyByte = 0;
-  pNode->auxFlags = 0;
+  if( bValidate && (nData<PROLLY_HDR_SIZE
+   || PROLLY_GET_U32(pData + PROLLY_MAGIC_OFF)!=PROLLY_NODE_MAGIC) ){
+    return SQLITE_CORRUPT;
+  }
+  level = pData[PROLLY_LEVEL_OFF];
+  count = PROLLY_GET_U16(pData + PROLLY_COUNT_OFF);
+  flags = pData[PROLLY_FLAGS_OFF];
+  keyFlag = flags & (PROLLY_NODE_INTKEY | PROLLY_NODE_BLOBKEY);
+  hasCounts = (flags & PROLLY_NODE_SUBTREE_COUNTS) ? 1 : 0;
+  if( bValidate && (count>PROLLY_NODE_MAX_ITEMS
+   || (flags & (u8)~(PROLLY_NODE_INTKEY|PROLLY_NODE_BLOBKEY|PROLLY_NODE_SUBTREE_COUNTS))
+   || (keyFlag!=PROLLY_NODE_INTKEY && keyFlag!=PROLLY_NODE_BLOBKEY)
+   || (hasCounts && level==0)) ){
+    return SQLITE_CORRUPT;
+  }
+  pNode->pData = pData; pNode->nData = nData; pNode->nDataPhys = nData;
+  pNode->nValuePrefix = 0; pNode->level = level; pNode->nItems = count;
+  pNode->flags = flags; pNode->fixedKeyLen = 0; pNode->commonPrefixLen = 0;
+  pNode->minKeyLen = 0; pNode->firstKeyByte = 0; pNode->auxFlags = 0;
   pNode->pSubtreeCounts = 0;
   if( count==0 ){
+    if( bValidate && level>0 ) return SQLITE_CORRUPT;
     pNode->pKeyOff = 0; pNode->pValOff = 0;
     pNode->pKeyData = pData + PROLLY_HDR_SIZE;
     pNode->pValData = pData + PROLLY_HDR_SIZE;
-    return;
+    return SQLITE_OK;
   }
+  if( bValidate && nData < PROLLY_HDR_SIZE + (int)(count + 1) * 8 ) return SQLITE_CORRUPT;
   pCur = pData + PROLLY_HDR_SIZE;
   pNode->pKeyOff = pCur; pCur += (count + 1) * 4;
   pNode->pValOff = pCur; pCur += (count + 1) * 4;
   pNode->pKeyData = pCur;
   totalKeyBytes = prollyNodeOffset(pNode->pKeyOff, count);
   totalValBytes = prollyNodeOffset(pNode->pValOff, count);
+  if( bValidate && ((i64)PROLLY_HDR_SIZE + (i64)(count + 1) * 8
+        + (i64)totalKeyBytes + (i64)totalValBytes
+        + (hasCounts ? (i64)count * 8 : 0) != nData
+     || prollyNodeOffset(pNode->pKeyOff, 0)!=0
+     || prollyNodeOffset(pNode->pValOff, 0)!=0
+     || (level>0 && totalValBytes!=(u32)count * PROLLY_HASH_SIZE)) ){
+    return SQLITE_CORRUPT;
+  }
   pNode->pValData = pCur + totalKeyBytes;
   pNode->auxFlags = (totalValBytes == 0)
       ? PROLLY_NODE_AUX_ZERO_VALUES : PROLLY_NODE_AUX_NONZERO_VALS;
-  if( pNode->flags & PROLLY_NODE_SUBTREE_COUNTS ){
-    pNode->pSubtreeCounts = pNode->pValData + totalValBytes;
+  if( hasCounts ) pNode->pSubtreeCounts = pNode->pValData + totalValBytes;
+  if( keyFlag==PROLLY_NODE_INTKEY ){
+    if( bValidate && totalKeyBytes!=(u32)count * 8 ) return SQLITE_CORRUPT;
+    pNode->fixedKeyLen = 8; pNode->minKeyLen = 8;
+    return SQLITE_OK;
   }
-  if( pNode->flags & PROLLY_NODE_INTKEY ){
-    pNode->fixedKeyLen = 8;
-    pNode->minKeyLen = 8;
-  }else{
+  {
     u32 prev = prollyNodeOffset(pNode->pKeyOff, 1);
     u32 fixedLen = prev, minLen = prev;
     int bFixed = 1, i;
     for(i=2; i<=count; i++){
       u32 cur = prollyNodeOffset(pNode->pKeyOff, i);
-      u32 klen = cur - prev;
-      prev = cur;
+      u32 klen;
+      if( bValidate && cur < prev ) return SQLITE_CORRUPT;
+      klen = cur - prev; prev = cur;
       if( klen!=fixedLen ) bFixed = 0;
       if( klen<minLen ) minLen = klen;
     }
     pNode->minKeyLen = minLen > 0xffffU ? 0xffffU : (u16)minLen;
-    if( bFixed && fixedLen>0 && fixedLen<=0xffffU ){
-      pNode->fixedKeyLen = (u16)fixedLen;
-    }
+    if( bFixed && fixedLen>0 && fixedLen<=0xffffU ) pNode->fixedKeyLen = (u16)fixedLen;
     if( count>=2 && minLen>0 ){
       u32 lastOff = prollyNodeOffset(pNode->pKeyOff, count - 1);
       pNode->commonPrefixLen = computeCommonPrefix(
@@ -269,6 +283,14 @@ void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData){
       }
     }
   }
+  return SQLITE_OK;
+}
+int prollyNodeParseBorrowed(ProllyNode *pNode, const u8 *pData, int nData){
+  return nodeInitTrustedCore(pNode, pData, nData, 1);
+}
+void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData){
+  int rc = nodeInitTrustedCore(pNode, pData, nData, 0);
+  assert( rc==SQLITE_OK ); (void)rc;
 }
 
 void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey){
