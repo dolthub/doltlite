@@ -698,6 +698,9 @@ static int csCommitPrepareTail(
                       ? (i64)sizeof(aZeroTail) : (i64)maxSlice;
           i64 iZero = physFileSize>pendingStart ? physFileSize : pendingStart;
           i64 iZeroEnd = pendingStart + nTailBytes;
+          if( (iZeroEnd & ~(i64)4095) >= pendingStart + nNeed + 512*1024 ){
+            iZeroEnd &= ~(i64)4095;
+          }
           while( iZero<iZeroEnd && rc==SQLITE_OK ){
             int n = (int)MIN(iZeroEnd-iZero, maxZero);
             rc = sqlite3OsWrite(cs->file.pFile, aZeroTail, n, iZero);

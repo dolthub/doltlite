@@ -454,6 +454,8 @@ struct Btree {
   ProllyHash catalogCacheHash;
   u8 *pCatalogCache;
   int nCatalogCache;
+  u8 *pCatalogScratch;
+  int nCatalogScratchCap;
 #define BTREE_CATALOG_PATCH_MAX 16
   u8 *pCatalogPatchPrev;
   u8 *pCatalogPatchNext;
@@ -867,6 +869,7 @@ void freeSavepointTables(struct SavepointTableState*);
 void btreeDiscardAllSavepoints(Btree*);
 int snapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap**, int*);
 void undoSnapshotPendingForFlush(Btree*, Pgno, ProllyMutMap**, ProllyMutMap*);
+void btreeClearCatalogCache(Btree*);
 void btreeTakeCatalogCache(Btree*, u8**, int, const ProllyHash*);
 int btreeBranchDeletedByPeer(Btree*, BtShared*);
 void btreeUnpinSnapshot(BtShared*);
