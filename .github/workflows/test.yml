@@ -599,13 +599,20 @@ jobs:
 
     - name: Generate source coverage report
       env:
-        DOLTLITE_COVERAGE_MIN_LINES: 80
+        DOLTLITE_COVERAGE_MIN_LINES: 94
+        DOLTLITE_COVERAGE_MIN_FUNCTIONS: 95
+        DOLTLITE_COVERAGE_MIN_BRANCHES: 80
       run: |
+        status=0
         bash test/source_coverage_report.sh \
-          build-coverage coverage-profiles coverage-report
-        cat coverage-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+          build-coverage coverage-profiles coverage-report || status=$?
+        if [ -f coverage-report/summary.md ]; then
+          cat coverage-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$status"
 
     - name: Comment PR with source coverage
+      if: ${{ !cancelled() && hashFiles('coverage-report/summary.md') != '' }}
       continue-on-error: true
       uses: actions/github-script@v7
       with:
@@ -668,6 +675,7 @@ jobs:
           }
 
     - name: Upload source coverage report
+      if: ${{ !cancelled() && hashFiles('coverage-report/summary.md') != '' }}
       uses: actions/upload-artifact@v4
       with:
         name: doltlite-source-coverage

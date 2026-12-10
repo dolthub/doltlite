@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 import shutil
 import shlex
@@ -272,17 +273,46 @@ def coverage_report():
         result = run(command + ['line-map', *(str(p) for p in (amalgamation, offsets, src, staged, line_map))])
         assert result.returncode == 0, result
         assert line_map.read_text() == '2\t3\tengine.c\t1\n4\t4\tengine.c\t2\n'
-        native.write_text(f'SF:{source}\nDA:1,2\nDA:2,0\nDA:3,0\nLF:3\nLH:1\nend_of_record\n'
+        native.write_text(f'SF:{source}\nFN:1,engine.c:a\nFN:2,b\nFNDA:2,engine.c:a\nFNDA:0,b\nFNF:2\nFNH:1\n'
+                          'BRDA:1,0,0,0\nBRDA:1,0,1,3\nBRDA:2,0,0,-\nBRDA:2,0,1,-\n'
+                          'BRDA:2,1,2,-\nBRDA:2,1,3,-\nBRF:6\nBRH:1\n'
+                          'DA:1,2\nDA:2,0\nDA:3,0\nLF:3\nLH:1\nend_of_record\n'
                           f'SF:{zero}\nDA:1,0\nLF:1\nLH:0\nend_of_record\n')
         fixture.write_text(f'SF:{amalgamation}\nDA:1,1\nDA:2,3\nDA:3,2\nDA:4,5\nDA:5,1\n'
                            'LF:5\nLH:5\nend_of_record\n')
-        result = run(command + ['report', *(str(p) for p in (root, root, native, fixture, amalgamation, line_map)), '2'])
+        native_json, fixture_json = root / 'native.json', root / 'fixture.json'
+
+        def function(file, name, line, calls, column, yes, no):
+            return {'filenames': [str(file)], 'name': name, 'count': calls,
+                    'regions': [[line, 1, line, 4, calls, 0, 0, 0]],
+                    'branches': [[line, column, line, column + 1, yes, no, 0, 0, 4]]}
+
+        native_json.write_text(json.dumps({'data': [{'functions': [
+            function(source, 'engine.c:a', 1, 2, 1, 0, 3),
+            function(source, 'b', 2, 0, 1, 0, 0),
+        ]}]}))
+        fixture_json.write_text(json.dumps({'data': [{'functions': [
+            function(amalgamation, 'sqlite3.c:a', 2, 3, 1, 7, 0),
+            function(amalgamation, 'b', 3, 5, 1, 5, 0),
+            function(amalgamation, 'unrelated', 4, 5, 1, 5, 5),
+        ]}]}))
+        report = command + ['report', *(str(p) for p in (root, root, native, fixture, amalgamation, line_map,
+                                                         native_json, fixture_json)), '2']
+        result = run(report)
         assert result.returncode == 0, result
         assert (root / 'coverage.lcov').read_text() == (
-            f'SF:{source}\nDA:1,3\nDA:2,5\nDA:3,0\nLH:2\nLF:3\nend_of_record\n'
+            f'SF:{source}\nFN:1,engine.c:a\nFN:2,b\nFNDA:2,engine.c:a\nFNDA:5,b\nFNF:2\nFNH:2\n'
+            'BRDA:1,0,0,7\nBRDA:1,0,1,3\nBRDA:2,0,0,-\nBRDA:2,0,1,-\n'
+            'BRDA:2,1,2,-\nBRDA:2,1,3,-\nBRF:6\nBRH:2\n'
+            'DA:1,3\nDA:2,5\nDA:3,0\nLH:2\nLF:3\nend_of_record\n'
             f'SF:{zero}\nDA:1,0\nLH:0\nLF:1\nend_of_record\n'
         )
-        assert '| Lines | 2 | 4 | 50.00% |' in (root / 'summary.md').read_text()
+        summary = (root / 'summary.md').read_text()
+        assert '| Lines | 2 | 4 | 50.00% |' in summary
+        assert '| Branches | 2 | 6 | 33.33% |' in summary
+        assert '| Functions | 2 | 2 | 100.00% |' in summary
+        result = run(report, env={**os.environ, 'DOLTLITE_COVERAGE_MIN_BRANCHES': '34'})
+        assert result.returncode == 1 and 'branches coverage 33.33% is below 34%' in result.stdout
         checks += 1
 
 
