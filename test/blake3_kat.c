@@ -365,6 +365,113 @@ static int run_cv_rehash_test(const uint8_t *buf){
         }
       }
     }
+    /* 5e. Chained in-place out_cvs == old_cvs dirty rehash across chunk counts
+    ** 2..16 (including 2-chunk zero-fold path, odd/even chunk counts, length
+    ** growth/shrink, and lopsided 2/3/6/7/10/11-tail scalar/SIMD batches). */
+    {
+      static const int init_lens[] = {
+        1025, 1500, 2048, 2049, 3072, 4097, 5500, 7168, 8193, 12345, 16384
+      };
+      int n_init = (int)(sizeof(init_lens) / sizeof(init_lens[0]));
+      int step;
+      for(k=0; k<n_init; k++){
+        an[k] = init_lens[k];
+        memcpy(nodes[k], buf + k * 131, (size_t)an[k]);
+        n_old[k] = prollyHashComputeWithCVs(nodes[k], an[k], &refHash,
+                                            old_cvs[k], 16);
+      }
+      for(step=0; step<8; step++){
+        for(k=0; k<n_init; k++){
+          int nc = (an[k] + 1023) / 1024;
+          uint64_t mask = 0;
+          r = r * 1103515245u + 12345u;
+          if( step == 4 && nc >= 3 ){
+            /* Grow or shrink in-place while reusing old_cvs == out_cvs. */
+            int delta = (k & 1) ? 900 : -900;
+            int new_len = an[k] + delta;
+            int mod_ch = (nc > 2) ? 1 : 0;
+            if( new_len < 1025 ) new_len = 1025;
+            if( new_len > 16384 ) new_len = 16384;
+            for(i = mod_ch * 1024; i < new_len; i++){
+              nodes[k][i] = (uint8_t)((i * 19 + step * 7 + k) ^ 0x3a);
+            }
+            an[k] = new_len;
+            mask = (~0ULL << mod_ch);
+          }else{
+            int c0, nflip = 1 + (int)((r >> 20) % 3);
+            for(c0=0; c0<nflip; c0++){
+              int ch, off, clen;
+              r = r * 1103515245u + 12345u;
+              ch = (int)((r >> 16) % (uint32_t)nc);
+              mask |= (uint64_t)1 << ch;
+              off = ch * 1024;
+              clen = an[k] - off < 1024 ? an[k] - off : 1024;
+              nodes[k][off + ((int)(r >> 8) % clen)] ^= (uint8_t)(step * 23 + k + 1);
+            }
+          }
+          aDirty[k].pData = nodes[k];
+          aDirty[k].nData = an[k];
+          aDirty[k].aOldCVs = old_cvs[k];
+          aDirty[k].nOldCVs = n_old[k];
+          aDirty[k].dirtyMask = mask;
+          aDirty[k].pOutHash = &aHash[k];
+          aDirty[k].aOutCVs = old_cvs[k];
+          aDirty[k].maxOutCVs = 16;
+          aDirty[k].nOutCVs = 0;
+        }
+        prollyHashRehashDirtyMany(aDirty, n_init);
+        for(k=0; k<n_init; k++){
+          int ref_n = prollyHashComputeWithCVs(nodes[k], an[k], &refHash,
+                                               ref_cvs, 16);
+          if( memcmp(aHash[k].data, refHash.data, 20)
+           || aDirty[k].nOutCVs != ref_n
+           || memcmp(old_cvs[k], ref_cvs, (size_t)ref_n * 32) ){
+            printf("chained_inplace_dirty mismatch step=%d k=%d len=%d\n",
+                   step, k, an[k]);
+            return 1;
+          }
+          n_old[k] = aDirty[k].nOutCVs;
+        }
+      }
+      /* Lopsided tail remainders (n=2,3,6,7,10,11) covering scalar vs SIMD
+      ** break-even in doltlite_hash_tails. */
+      {
+        static const int lopsided_n[] = { 2, 3, 6, 7, 10, 11 };
+        int li;
+        for(li=0; li<(int)(sizeof(lopsided_n)/sizeof(lopsided_n[0])); li++){
+          int nb = lopsided_n[li];
+          for(k=0; k<nb; k++){
+            int L;
+            if( k == 0 ) L = 1024;
+            else if( k == 1 && (li & 1) ) L = 833;
+            else if( k == 1 ) L = 1;
+            else if( k == nb - 2 ) L = 512;
+            else if( k == nb - 1 ) L = (li & 1) ? 448 : 64;
+            else L = 64 * (1 + (k * 3) % 14);
+            an[k] = L;
+            memcpy(nodes[k], buf + ((k * 71 + li * 29) % 4096), (size_t)L);
+            aDirty[k].pData = nodes[k];
+            aDirty[k].nData = L;
+            aDirty[k].aOldCVs = NULL;
+            aDirty[k].nOldCVs = 0;
+            aDirty[k].dirtyMask = 0;
+            aDirty[k].pOutHash = &aHash[k];
+            aDirty[k].aOutCVs = NULL;
+            aDirty[k].maxOutCVs = 0;
+            aDirty[k].nOutCVs = 0;
+          }
+          prollyHashRehashDirtyMany(aDirty, nb);
+          for(k=0; k<nb; k++){
+            prollyHashCompute(nodes[k], an[k], &refHash);
+            if( memcmp(aHash[k].data, refHash.data, 20) ){
+              printf("lopsided_tails mismatch nb=%d k=%d len=%d\n",
+                     nb, k, an[k]);
+              return 1;
+            }
+          }
+        }
+      }
+    }
     /* Mixed-size packing: <=1KB tiny roots packed with multi-chunk dirty
     ** nodes (covering 1+1 scalar/SIMD break-even, 4-wide/8-wide batches,
     ** old_cvs==NULL + tiny_roots, and crossing DOLTLITE_TINY_GROUP=32). */
