@@ -535,7 +535,7 @@ int chunkStoreBorrow(
     e = cs->staging.aRecent[idx];
     found = 1;
   }else{
-    rc = csIndexLookup(cs, hash, &e, &found);
+    rc = csIndexLookupDirect(cs, hash, &e, &found);
     if( rc!=SQLITE_OK ) return rc;
   }
   if( !found

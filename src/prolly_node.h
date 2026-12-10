@@ -69,6 +69,7 @@ static SQLITE_INLINE u32 prollyNodeOffset(const u8 *pOff, int i){
 int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData);
 int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
                           int nDataPhys);
+int prollyNodeParseBorrowed(ProllyNode *pNode, const u8 *pData, int nData);
 void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData);
 
 void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey);

@@ -2517,6 +2517,111 @@ static void testBorrowedCacheWithCVsAndLifetime(void){
   check("borrow_cv zero leaks", sqlite3_memory_used()==nBefore);
 }
 
+static void testInitialBucketScalingAndIndexPrefixDir(void){
+  ProllyCache cache;
+  ChunkStore cs;
+  ProllyHash aPresent[2048];
+  int i, rc;
+  sqlite3_int64 nBefore = sqlite3_memory_used();
+
+  /* 1. Initial ProllyCache bucket scaling respects budget & caps at 1024. */
+  check("bucket_scale_4k", prollyCacheInit(&cache, 4096)==SQLITE_OK
+        && cache.nBucket==16 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_16k", prollyCacheInit(&cache, 16*1024)==SQLITE_OK
+        && cache.nBucket==16 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_64k", prollyCacheInit(&cache, 64*1024)==SQLITE_OK
+        && cache.nBucket==64 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_2m", prollyCacheInit(&cache, 2*1024*1024)==SQLITE_OK
+        && cache.nBucket==1024 && cache.nByte==cacheBytes(&cache));
+  prollyCacheSetBudget(&cache, 4096);
+  check("bucket_scale_shrink_4k", cache.nBucket<=32 && cache.nByte<=4096
+        && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+  check("bucket_scale_64m", prollyCacheInit(&cache, 64*1024*1024)==SQLITE_OK
+        && cache.nBucket==1024 && cache.nByte==cacheBytes(&cache));
+  prollyCacheFree(&cache);
+
+  /* 2. ChunkIndex 1024-entry prefix directory equivalence, merge rebuild & cleanup. */
+  memset(&cs, 0, sizeof(cs));
+  check("idx_dir_open", chunkStoreOpen(&cs, 0, ":memory:", SQLITE_OPEN_CREATE)==SQLITE_OK);
+  for(i=0; i<32; i++){
+    u8 buf[16];
+    memset(buf, (u8)i, sizeof(buf));
+    PROLLY_PUT_U32(buf, (u32)i);
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aPresent[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("idx_dir_commit_32", i==32 && chunkStoreCommit(&cs)==SQLITE_OK);
+  {
+    ChunkIndexEntry e;
+    int found = 0;
+    rc = csIndexLookupDirect(&cs, &aPresent[0], &e, &found);
+    check("idx_dir_small_no_dir", rc==SQLITE_OK && found==1 && cs.index.aDir==0);
+  }
+  for(i=32; i<2048; i++){
+    u8 buf[16];
+    memset(buf, (u8)(i ^ 0x5a), sizeof(buf));
+    PROLLY_PUT_U32(buf, (u32)i);
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aPresent[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("idx_dir_commit_2048", i==2048 && chunkStoreCommit(&cs)==SQLITE_OK);
+  for(i=0; i<2048; i++){
+    ChunkIndexEntry e1, e2;
+    int f1 = 0, f2 = 0;
+    int pos = csSearchIndex(cs.index.aIndex, cs.index.nIndex, &aPresent[i]);
+    rc = csIndexLookupDirect(&cs, &aPresent[i], &e1, &f1);
+    if( rc!=SQLITE_OK || !f1 || pos<0
+     || e1.offset!=cs.index.aIndex[pos].offset
+     || e1.size!=cs.index.aIndex[pos].size ){
+      break;
+    }
+    rc = csIndexLookup(&cs, &aPresent[i], &e2, &f2);
+    if( rc!=SQLITE_OK || !f2 || e2.offset!=e1.offset || e2.size!=e1.size ){
+      break;
+    }
+  }
+  check("idx_dir_all_2048_match", i==2048 && cs.index.aDir!=0
+        && cs.index.pDirFor==cs.index.aIndex && cs.index.nDirFor==cs.index.nIndex);
+
+  /* Absent hashes (including same 10-bit prefix as present hashes) must miss cleanly. */
+  for(i=0; i<256; i++){
+    ProllyHash hMiss = aPresent[i];
+    ChunkIndexEntry e;
+    int found = 1;
+    hMiss.data[PROLLY_HASH_SIZE - 1] ^= 0xff;
+    rc = csIndexLookupDirect(&cs, &hMiss, &e, &found);
+    if( rc!=SQLITE_OK || found!=0 ) break;
+  }
+  check("idx_dir_absent_same_prefix_miss", i==256);
+
+  /* Subsequent batch commit merges into cs.index, invalidating and rebuilding aDir. */
+  {
+    ProllyHash hExtra;
+    ChunkIndexEntry e;
+    int found = 0;
+    for(i=0; i<256; i++){
+      u8 extra[16];
+      memset(extra, (u8)(0xa0 + (i & 0x3f)), sizeof(extra));
+      PROLLY_PUT_U32(extra, (u32)(100000 + i));
+      rc = chunkStorePut(&cs, extra, (int)sizeof(extra), &hExtra);
+      if( rc!=SQLITE_OK ) break;
+    }
+    check("idx_dir_inc_put", i==256);
+    check("idx_dir_inc_commit", chunkStoreCommit(&cs)==SQLITE_OK);
+    check("idx_dir_inc_invalidated", cs.index.pDirFor==0 && cs.index.nIndex>=2048+256);
+    check("idx_dir_inc_lookup",
+          csIndexLookupDirect(&cs, &hExtra, &e, &found)==SQLITE_OK && found==1
+       && cs.index.pDirFor==cs.index.aIndex && cs.index.nDirFor==cs.index.nIndex);
+  }
+
+  chunkStoreClose(&cs);
+  check("idx_dir_zero_leaks", sqlite3_memory_used()==nBefore);
+}
+
 int main(void){
   char zPath[160];
   sqlite3 *db = 0;
@@ -2639,6 +2744,7 @@ int main(void){
   testChunkCVAndPutParsedOwned();
   testCVBudgetPressureAndDemote();
   testBorrowedCacheWithCVsAndLifetime();
+  testInitialBucketScalingAndIndexPrefixDir();
   {
     /* Steal-on-mutate (re-keying, refcount>1, error/OOM auto-free, dedup)
     ** and borrowed rebind + zero-growth ProllyCacheEntry check. */

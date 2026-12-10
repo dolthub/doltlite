@@ -15,6 +15,75 @@
 #define CS_INDEX_CACHE_WAYS 4
 #define CS_INDEX_BLOOM_MIN 64
 #define CS_INDEX_BLOOM_MAX_WORDS (1U << 22)
+#define CS_INDEX_DIR_BITS 10
+#define CS_INDEX_DIR_SIZE (1U << CS_INDEX_DIR_BITS)
+#define CS_INDEX_DIR_MIN 64
+
+static SQLITE_INLINE int csHashCmpTail(const ProllyHash *a, const ProllyHash *b){
+  u64 wa = PROLLY_GET_BE64(a->data + 8);
+  u64 wb = PROLLY_GET_BE64(b->data + 8);
+  if( wa != wb ) return wa < wb ? -1 : 1;
+  {
+    u32 ta = PROLLY_GET_BE32(a->data + 16);
+    u32 tb = PROLLY_GET_BE32(b->data + 16);
+    if( ta != tb ) return ta < tb ? -1 : 1;
+    return 0;
+  }
+}
+
+static SQLITE_INLINE int csHashCmpFast(const ProllyHash *a, const ProllyHash *b){
+  u64 wa = PROLLY_GET_BE64(a->data);
+  u64 wb = PROLLY_GET_BE64(b->data);
+  if( wa != wb ) return wa < wb ? -1 : 1;
+  return csHashCmpTail(a, b);
+}
+
+static SQLITE_INLINE u32 csIndexDirBucket(const ProllyHash *pHash){
+  return ((u32)pHash->data[0] << 2) | ((u32)pHash->data[1] >> 6);
+}
+
+static void csIndexDirFree(ChunkIndex *idx){
+  sqlite3_free(idx->aDir);
+  idx->aDir = 0;
+  idx->pDirFor = 0;
+  idx->nDirFor = 0;
+}
+
+static void csIndexDirInvalidate(ChunkIndex *idx){
+  idx->pDirFor = 0;
+  idx->nDirFor = 0;
+}
+
+static void csIndexDirRebuild(ChunkIndex *idx){
+  u32 *aDir;
+  int i, n = idx->nIndex;
+  u32 b;
+  if( n < CS_INDEX_DIR_MIN ){
+    csIndexDirFree(idx);
+    return;
+  }
+  aDir = idx->aDir;
+  if( !aDir ){
+    sqlite3BeginBenignMalloc();
+    aDir = (u32*)sqlite3_malloc64((u64)(CS_INDEX_DIR_SIZE + 1) * sizeof(u32));
+    sqlite3EndBenignMalloc();
+    if( !aDir ){
+      idx->pDirFor = idx->aIndex;
+      idx->nDirFor = n;
+      return;
+    }
+    idx->aDir = aDir;
+  }
+  memset(aDir, 0, (CS_INDEX_DIR_SIZE + 1) * sizeof(u32));
+  for(i=0; i<n; i++){
+    aDir[csIndexDirBucket(&idx->aIndex[i].hash) + 1]++;
+  }
+  for(b=1; b<=CS_INDEX_DIR_SIZE; b++){
+    aDir[b] += aDir[b - 1];
+  }
+  idx->pDirFor = idx->aIndex;
+  idx->nDirFor = n;
+}
 
 static SQLITE_INLINE u64 csBloomReadU64(const u8 *p){
   u64 v;
@@ -168,6 +237,7 @@ static void csIndexPageCacheFree(ChunkStore *cs){
 void csIndexCacheFree(ChunkStore *cs){
   csIndexPageCacheFree(cs);
   csIndexBloomFree(&cs->index);
+  csIndexDirFree(&cs->index);
 }
 
 i64 csIndexCacheSetBudget(ChunkStore *cs, i64 nByte){
@@ -338,6 +408,11 @@ void chunkIndexReplaceEntries(ChunkIndex *idx, ChunkIndexEntry *aNew, int nNew){
       csIndexBloomInvalidate(idx);
     }
   }
+  if( nNew < CS_INDEX_DIR_MIN ){
+    csIndexDirFree(idx);
+  }else{
+    csIndexDirInvalidate(idx);
+  }
 }
 
 static SQLITE_INLINE int csBSearchIndexRange(
@@ -346,17 +421,41 @@ static SQLITE_INLINE int csBSearchIndexRange(
   int hi,
   const ProllyHash *pHash
 ){
+  u64 k0 = PROLLY_GET_BE64(pHash->data);
   while( lo <= hi ){
-    int mid = lo + (hi - lo) / 2;
-    int cmp = prollyHashCompare(&aIdx[mid].hash, pHash);
-    if( cmp == 0 ) return mid;
-    if( cmp < 0 ){
+    int mid = lo + ((hi - lo) >> 1);
+    u64 m0 = PROLLY_GET_BE64(aIdx[mid].hash.data);
+    if( m0 < k0 ){
       lo = mid + 1;
-    }else{
+    }else if( m0 > k0 ){
       hi = mid - 1;
+    }else{
+      int cmp = csHashCmpTail(&aIdx[mid].hash, pHash);
+      if( cmp == 0 ) return mid;
+      if( cmp < 0 ) lo = mid + 1;
+      else hi = mid - 1;
     }
   }
   return -1;
+}
+
+static SQLITE_INLINE int csIndexSearchDir(
+  ChunkIndex *idx,
+  const ProllyHash *pHash
+){
+  if( idx->nIndex >= CS_INDEX_DIR_MIN ){
+    if( idx->pDirFor!=idx->aIndex || idx->nDirFor!=idx->nIndex ){
+      csIndexDirRebuild(idx);
+    }
+    if( idx->aDir ){
+      u32 b = csIndexDirBucket(pHash);
+      int lo = (int)idx->aDir[b];
+      int hi = (int)idx->aDir[b + 1] - 1;
+      if( lo > hi ) return -1;
+      return csBSearchIndexRange(idx->aIndex, lo, hi, pHash);
+    }
+  }
+  return csSearchIndex(idx->aIndex, idx->nIndex, pHash);
 }
 
 int csSearchIndex(
@@ -821,7 +920,7 @@ int csIndexLookup(
 
   *pFound = 0;
   if( cs->index.nIndex > 0 && csIndexBloomMayContain(&cs->index, pHash) ){
-    idx = csSearchIndex(cs->index.aIndex, cs->index.nIndex, pHash);
+    idx = csIndexSearchDir(&cs->index, pHash);
     if( idx>=0 ){
       *pEntry = cs->index.aIndex[idx];
       *pFound = 1;
@@ -834,6 +933,27 @@ int csIndexLookup(
   for(i=pLazy->nRun-1; i>=0; i--){
     int rc = csRunLookup(cs, &pLazy->aRun[i], pHash, pEntry, pFound);
     if( rc!=SQLITE_OK || *pFound ) return rc;
+  }
+  return SQLITE_OK;
+}
+
+int csIndexLookupDirect(
+  ChunkStore *cs,
+  const ProllyHash *pHash,
+  ChunkIndexEntry *pEntry,
+  int *pFound
+){
+  *pFound = 0;
+  if( cs->index.nIndex > 0 ){
+    int idx = csIndexSearchDir(&cs->index, pHash);
+    if( idx>=0 ){
+      *pEntry = cs->index.aIndex[idx];
+      *pFound = 1;
+      return SQLITE_OK;
+    }
+  }
+  if( cs->index.lazy.active ){
+    return csIndexLookup(cs, pHash, pEntry, pFound);
   }
   return SQLITE_OK;
 }
@@ -1117,9 +1237,11 @@ int csReadIndex(ChunkStore *cs){
 
   memset(&cs->index.lazy, 0, sizeof(cs->index.lazy));
   csIndexBloomInvalidate(&cs->index);
+  csIndexDirInvalidate(&cs->index);
   if( cs->index.nIndexSize == 0 ){
     cs->index.nIndex = 0;
     csIndexBloomFree(&cs->index);
+    csIndexDirFree(&cs->index);
     return SQLITE_OK;
   }
   if( cs->index.nChunks == 0 ){
@@ -1190,25 +1312,6 @@ int csReadIndex(ChunkStore *cs){
 
 #define CS_INDEX_RADIX_MIN 64
 #define CS_INDEX_INSERTION_MAX 48
-
-static SQLITE_INLINE int csHashCmpTail(const ProllyHash *a, const ProllyHash *b){
-  u64 wa = PROLLY_GET_BE64(a->data + 8);
-  u64 wb = PROLLY_GET_BE64(b->data + 8);
-  if( wa != wb ) return wa < wb ? -1 : 1;
-  {
-    u32 ta = PROLLY_GET_BE32(a->data + 16);
-    u32 tb = PROLLY_GET_BE32(b->data + 16);
-    if( ta != tb ) return ta < tb ? -1 : 1;
-    return 0;
-  }
-}
-
-static SQLITE_INLINE int csHashCmpFast(const ProllyHash *a, const ProllyHash *b){
-  u64 wa = PROLLY_GET_BE64(a->data);
-  u64 wb = PROLLY_GET_BE64(b->data);
-  if( wa != wb ) return wa < wb ? -1 : 1;
-  return csHashCmpTail(a, b);
-}
 
 int csIndexEntryCmp(const void *a, const void *b){
   const ChunkIndexEntry *ea = (const ChunkIndexEntry *)a;
@@ -1338,6 +1441,7 @@ int csMergeIndex(
     nPending = csDedupSortedEntries(aPendingSorted, nPending);
     if( cs->index.nIndex == 0 ){
       csIndexBloomOnMerge(&cs->index, aMerged, nPending, aMerged, nPending);
+      csIndexDirInvalidate(&cs->index);
       *ppMerged = aMerged;
       *pnMerged = nPending;
       return SQLITE_OK;
@@ -1386,6 +1490,7 @@ int csMergeIndex(
       outPos += nCopy;
     }
     csIndexBloomOnMerge(&cs->index, aBloomSrc, nBloomSrc, aMerged, outPos);
+    csIndexDirInvalidate(&cs->index);
     *ppMerged = aMerged;
     *pnMerged = outPos;
     return SQLITE_OK;
@@ -1422,6 +1527,7 @@ int csMergeIndex(
   }
 
   csIndexBloomOnMerge(&cs->index, aBloomSrc, nBloomSrc, aMerged, outPos);
+  csIndexDirInvalidate(&cs->index);
   *ppMerged = aMerged;
   *pnMerged = outPos;
   return SQLITE_OK;

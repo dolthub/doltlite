@@ -53,6 +53,16 @@ u32 prollyXXH32(const u8 *p, int n, u32 seed){
   return prollyXxhAvalanche(h32);
 }
 
+#if PROLLY_HAS_SIMD_XXH32
+static SQLITE_NOINLINE void scanXXH32x4Straddle16(
+  const u8 *p0, int n0, const u8 *p1, int n1,
+  const u8 *p2, int n2, const u8 *p3, int n3,
+  u32 aOut[4]
+){
+  prollyXXH32x4Straddle16(p0, n0, p1, n1, p2, n2, p3, n3, 0, aOut);
+}
+#endif
+
 int prollyScanFixedZeroValBoundary(
   const u8 *pKeyData, int nK, int k, int runEnd, i64 nCurBytes,
   int *pOutK
@@ -142,9 +152,14 @@ int prollyScanVarZeroValBoundary(
     if( n0==n1 && n0==n2 && n0==n3 && n0>0 ){
       prollyXXH32x4SameLen(pKeyData + prevK, pKeyData + o1,
                            pKeyData + o2, pKeyData + o3, n0, 0, aH);
-    }else if( n0>=16 && (n0>>4)==(n1>>4) && (n0>>4)==(n2>>4) && (n0>>4)==(n3>>4) ){
-      prollyXXH32x4Mixed16(pKeyData + prevK, n0, pKeyData + o1, n1,
-                           pKeyData + o2, n2, pKeyData + o3, n3, 0, aH);
+    }else if( n0>=16 && n1>=16 && n2>=16 && n3>=16 ){
+      if( (n0>>4)==(n1>>4) && (n0>>4)==(n2>>4) && (n0>>4)==(n3>>4) ){
+        prollyXXH32x4Mixed16(pKeyData + prevK, n0, pKeyData + o1, n1,
+                             pKeyData + o2, n2, pKeyData + o3, n3, 0, aH);
+      }else{
+        scanXXH32x4Straddle16(pKeyData + prevK, n0, pKeyData + o1, n1,
+                              pKeyData + o2, n2, pKeyData + o3, n3, aH);
+      }
     }else{
       aH[0] = prollyXXH32Inline(pKeyData + prevK, n0, 0);
       aH[1] = prollyXXH32Inline(pKeyData + o1, n1, 0);
@@ -263,10 +278,15 @@ int prollyScanEditsDirectChunk(
        && e0->nKey>0 ){
         prollyXXH32x4SameLen(e0->pKey, e1->pKey, e2->pKey, e3->pKey,
                              e0->nKey, 0, aH);
-      }else if( e0->nKey>=16 && (e0->nKey>>4)==(e1->nKey>>4)
-             && (e0->nKey>>4)==(e2->nKey>>4) && (e0->nKey>>4)==(e3->nKey>>4) ){
-        prollyXXH32x4Mixed16(e0->pKey, e0->nKey, e1->pKey, e1->nKey,
-                             e2->pKey, e2->nKey, e3->pKey, e3->nKey, 0, aH);
+      }else if( e0->nKey>=16 && e1->nKey>=16 && e2->nKey>=16 && e3->nKey>=16 ){
+        if( (e0->nKey>>4)==(e1->nKey>>4) && (e0->nKey>>4)==(e2->nKey>>4)
+         && (e0->nKey>>4)==(e3->nKey>>4) ){
+          prollyXXH32x4Mixed16(e0->pKey, e0->nKey, e1->pKey, e1->nKey,
+                               e2->pKey, e2->nKey, e3->pKey, e3->nKey, 0, aH);
+        }else{
+          scanXXH32x4Straddle16(e0->pKey, e0->nKey, e1->pKey, e1->nKey,
+                                e2->pKey, e2->nKey, e3->pKey, e3->nKey, aH);
+        }
       }else{
         aH[0] = prollyXXH32Inline(e0->pKey, e0->nKey, 0);
         aH[1] = prollyXXH32Inline(e1->pKey, e1->nKey, 0);
