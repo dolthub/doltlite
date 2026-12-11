@@ -2996,7 +2996,8 @@ static WhereLoop **whereLoopFindLesser(
        && p->rRun==pTemplate->rRun
        && p->nOut==pTemplate->nOut
        && ((p->wsFlags|pTemplate->wsFlags)&(WHERE_IDX_ONLY|WHERE_EXPRIDX))==0
-       && !whereLoopIsNoBetter(pTemplate, p)
+       && (p->wsFlags & WHERE_INDEXED)!=0
+       && (pTemplate->wsFlags & WHERE_INDEXED)!=0
        && doltliteTableOnProlly(pWC->pWInfo,
               pWC->pWInfo->pTabList->a[pTemplate->iTab].pSTab)
       ){
@@ -3008,7 +3009,16 @@ static WhereLoop **whereLoopFindLesser(
            || !sqlite3ExprCoveredByIndex(pExpr, iCur, pTemplate->u.btree.pIndex)
           ) break;
         }
-        if( i==pWC->nTerm ) break;
+        if( i==pWC->nTerm ){
+          if( !whereLoopIsNoBetter(pTemplate, p) ) break;
+          for(i=0; i<pWC->nTerm; i++){
+            Expr *pExpr = pWC->a[i].pExpr;
+            if( ExprHasProperty(pExpr, EP_Subquery)
+             || !sqlite3ExprCoveredByIndex(pExpr, iCur, p->u.btree.pIndex)
+            ) break;
+          }
+          if( i<pWC->nTerm ) break;
+        }
       }
 #endif
       return 0;  /* Discard pTemplate */
