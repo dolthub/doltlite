@@ -800,6 +800,12 @@ int sqlite3VdbeSorterWriteSingleField(const VdbeCursor *, u32, const u8 *, int);
 #ifndef OPFLAG_SORTER_DIRECT
 #define OPFLAG_SORTER_DIRECT 0x04
 #endif
+/* OP_Column P5 flag: output register is consumed exclusively by pure built-in
+** scalar functions before cursor movement or mutation, so inline BLOB values
+** may borrow pC->aRow as MEM_Blob|MEM_Ephem without copying. */
+#ifndef OPFLAG_EPHEM_OK
+#define OPFLAG_EPHEM_OK      0x08
+#endif
 #endif
 
 #endif /* !defined(SQLITE_VDBEINT_H) */

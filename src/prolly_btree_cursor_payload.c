@@ -881,7 +881,7 @@ static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchWithSizeSlow(
   *pSize = prollyBtCursorPayloadSizeSlow(pCur);
   return prollyBtCursorPayloadFetch(pCur, pAmt);
 }
-const void *sqlite3BtreePayloadFetchWithSize(
+SQLITE_OPT_INLINE const void *sqlite3BtreePayloadFetchWithSize(
   BtCursor *pCur, u32 *pAmt, u32 *pSize
 ){
   if( !pCur ) return 0;
