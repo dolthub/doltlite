@@ -807,7 +807,7 @@ extern const struct BtreeOps origBtreeVtOps;
 extern const struct BtCursorOps prollyCursorOps;
 extern const struct BtCursorOps origCursorVtOps;
 const void *origBtreePayloadFetchWithSize(void *pCur, u32 *pAmt, u32 *pSize);
-const void *sqlite3BtreePayloadFetchWithSize(BtCursor *pCur, u32 *pAmt, u32 *pSize);
+SQLITE_OPT_INLINE const void *sqlite3BtreePayloadFetchWithSize(BtCursor *pCur, u32 *pAmt, u32 *pSize);
 
 static inline int btreeIsProlly(Btree *p){
   return p && p->pOps==&prollyBtreeOps && p->pBt;

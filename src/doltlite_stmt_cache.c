@@ -16,6 +16,7 @@
 #define DL_SC_MAX_OPS         2000
 #define DL_SC_FAST_MAX_PARAMS 24
 #define DL_SC_MRU_SIZE        4
+#define DL_SC_ZERO_SEEN_SIZE  8
 #define DL_SC_INLINE_TPL      512
 #define DL_SC_INLINE_PARAMS   32
 
@@ -90,8 +91,10 @@ struct DoltliteStmtCache {
   u8 hasVtab;
   u8 nMru;
   u8 aMru[DL_SC_MRU_SIZE];
+  u8 iZeroSeen;
   u8 tmpFastMatchOk;
   u32 tmpArithMask;
+  u64 aZeroSeen[DL_SC_ZERO_SEEN_SIZE];
   u16 aTmpSegOff[DL_SC_FAST_MAX_PARAMS + 1];
   u16 aTmpSegLen[DL_SC_FAST_MAX_PARAMS + 1];
   DoltliteStmtCacheSlot aSlot[DL_SC_SLOTS];
@@ -1082,9 +1085,14 @@ static int stmtCacheCanonicalize(
     }
   }
 
-  if( st.parenDepth!=0 || st.nOut<=0 || st.nParams==0 ) return 0;
+  if( st.parenDepth!=0 || st.nOut<=0 ) return 0;
   pCache->pTmpTemplate[st.nOut] = '\0';
-  if( !st.bFastMatchBlocked && st.nParams<=DL_SC_FAST_MAX_PARAMS ){
+  if( st.nParams==0 ){
+    pCache->aTmpSegOff[0] = 0;
+    pCache->aTmpSegLen[0] = (u16)st.nOut;
+    pCache->tmpArithMask = 0;
+    pCache->tmpFastMatchOk = 1;
+  }else if( !st.bFastMatchBlocked && st.nParams<=DL_SC_FAST_MAX_PARAMS ){
     int lastOff = (int)pCache->aTmpSegOff[st.nParams];
     pCache->aTmpSegLen[st.nParams] = (u16)(st.nOut - lastOff);
     pCache->tmpArithMask = st.arithMask;
@@ -1462,30 +1470,37 @@ static int stmtCacheTryFastMru(
     if( pSlot->dbOptFlags!=db->dbOptFlags || pSlot->nDb!=(u8)db->nDb ) continue;
     if( pSlot->prepFlags!=prepFlags || pSlot->hookMask!=hookMask ) continue;
     nParams = (int)pSlot->nParams;
-    if( nParams>maxVar ) continue;
-    if( !stmtCacheEnsureParams(pCache, nParams) ) continue;
-    aSegOff = (const u16*)(pSlot->zTemplate + ((pSlot->nTemplate + 2) & ~1));
-    aSegLen = aSegOff + (nParams + 1);
-    if( !scMatchSeg(pLead, zEnd, pSlot->zTemplate, (int)aSegLen[0]) ){
-      continue;
-    }
+    if( nParams==0 ){
+      if( !scMatchSeg(pLead, zEnd, pSlot->zTemplate, pSlot->nTemplate) ){
+        continue;
+      }
+      p = pLead + pSlot->nTemplate;
+    }else{
+      if( nParams>maxVar ) continue;
+      if( !stmtCacheEnsureParams(pCache, nParams) ) continue;
+      aSegOff = (const u16*)(pSlot->zTemplate + ((pSlot->nTemplate + 2) & ~1));
+      aSegLen = aSegOff + (nParams + 1);
+      if( !scMatchSeg(pLead, zEnd, pSlot->zTemplate, (int)aSegLen[0]) ){
+        continue;
+      }
 
-    p = pLead + aSegLen[0];
-    nValBytes = 0;
-    for(i=0; i<nParams; i++){
-      int allowNonUnsigned = (pSlot->arithMask & (1U << i))==0;
-      if( !scFastParseParam(&p, zEnd, allowNonUnsigned, maxLen,
-                            pSlot, &nValBytes, &pCache->aTmpParams[i]) ){
-        break;
+      p = pLead + aSegLen[0];
+      nValBytes = 0;
+      for(i=0; i<nParams; i++){
+        int allowNonUnsigned = (pSlot->arithMask & (1U << i))==0;
+        if( !scFastParseParam(&p, zEnd, allowNonUnsigned, maxLen,
+                              pSlot, &nValBytes, &pCache->aTmpParams[i]) ){
+          break;
+        }
+        if( !scMatchSeg(p, zEnd,
+                        pSlot->zTemplate + aSegOff[i + 1],
+                        (int)aSegLen[i + 1]) ){
+          break;
+        }
+        p += aSegLen[i + 1];
       }
-      if( !scMatchSeg(p, zEnd,
-                      pSlot->zTemplate + aSegOff[i + 1],
-                      (int)aSegLen[i + 1]) ){
-        break;
-      }
-      p += aSegLen[i + 1];
+      if( i<nParams ) continue;
     }
-    if( i<nParams ) continue;
 
     if( !scAtEnd(p, zEnd) ){
       if( *p==';' ){
@@ -1623,6 +1638,25 @@ int doltliteStmtCacheCheckout(
                                    ppStmt, pzTail);
   }
 
+  /* Admit exact-SQL (0-param) statements on their second execution so
+  ** one-shot queries never pollute cache/MRU slots or trigger extra store
+  ** allocations during single-fault OOM tests (e.g. walvfs-3.2). */
+  if( pOut->nParams==0 ){
+    u64 h = pOut->hash ? pOut->hash : 1;
+    int k, seen = 0;
+    for(k=0; k<DL_SC_ZERO_SEEN_SIZE; k++){
+      if( pCache->aZeroSeen[k]==h ){
+        seen = 1;
+        break;
+      }
+    }
+    if( !seen ){
+      pCache->aZeroSeen[pCache->iZeroSeen & (DL_SC_ZERO_SEEN_SIZE - 1)] = h;
+      pCache->iZeroSeen++;
+      return -1;
+    }
+  }
+
   return 0;
 }
 
@@ -1662,10 +1696,11 @@ int doltliteStmtCacheStore(
 
   {
     int bFast = (pCache->tmpFastMatchOk && pCanon->nParams<=DL_SC_FAST_MAX_PARAMS);
+    int bNeedSegs = (bFast && pCanon->nParams>0);
     int segPad = (pCanon->nTemplate + 2) & ~1;
     int nSeg = (int)pCanon->nParams + 1;
-    int needTpl = bFast ? (segPad + 2 * nSeg * (int)sizeof(u16))
-                        : (pCanon->nTemplate + 1);
+    int needTpl = bNeedSegs ? (segPad + 2 * nSeg * (int)sizeof(u16))
+                            : (pCanon->nTemplate + 1);
     if( !stmtCacheEnsureBuf(&pVictim->zTemplate, &pVictim->capTemplate, needTpl)
      || !stmtCacheEnsureBuf(&pVictim->zOrigSql, &pVictim->capOrigSql,
                             pCanon->nOrigSql + 1)
@@ -1677,14 +1712,14 @@ int doltliteStmtCacheStore(
     }
     memcpy(pVictim->zTemplate, pCanon->zTemplate, (size_t)pCanon->nTemplate);
     pVictim->zTemplate[pCanon->nTemplate] = '\0';
-    if( bFast ){
+    if( bNeedSegs ){
       u16 *aDst = (u16*)(pVictim->zTemplate + segPad);
       memcpy(aDst, pCache->aTmpSegOff, (size_t)nSeg * sizeof(u16));
       memcpy(aDst + nSeg, pCache->aTmpSegLen, (size_t)nSeg * sizeof(u16));
       pVictim->arithMask = pCache->tmpArithMask;
       pVictim->bFastMatch = 1;
     }else{
-      pVictim->bFastMatch = 0;
+      pVictim->bFastMatch = bFast ? 1 : 0;
       pVictim->arithMask = 0;
     }
   }
@@ -1823,6 +1858,8 @@ void doltliteStmtCacheFlushIdle(sqlite3 *db){
   assert( sqlite3_mutex_held(db->mutex) );
   pCache->specialCheckValid = 0;
   pCache->nMru = 0;
+  pCache->iZeroSeen = 0;
+  memset(pCache->aZeroSeen, 0, sizeof(pCache->aZeroSeen));
   for(i=0; i<DL_SC_SLOTS; i++){
     DoltliteStmtCacheSlot *pSlot = &pCache->aSlot[i];
     if( pSlot->pVdbe && !pSlot->inUse ){

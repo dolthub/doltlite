@@ -14,12 +14,10 @@ typedef char prolly_cache_entry_size_check[
   (sizeof(void*)!=8 || sizeof(ProllyCacheEntry)==176) ? 1 : -1
 ];
 
-/* Wide leaves are cached only as their compacted rows: a blob is read from
-** disk each time it is needed, so full wide leaves never crowd out the
-** internal nodes and small rows every lookup reuses. A few recently released
-** ones stay whole so neighbouring rows of one leaf share a single read. */
+/* Wide leaves stay whole while total cache usage fits within the budget, and
+** are compacted to row prefixes first whenever the cache trims or evicts so
+** they never crowd out internal nodes and narrow leaves. */
 #define PROLLY_CACHE_WIDE_VALUE 2048
-#define PROLLY_CACHE_WIDE_WINDOW_DIV 16
 
 static SQLITE_NOINLINE void cacheTrim(ProllyCache*, i64);
 static void cacheGetLruLists(ProllyCache*, ProllyCacheEntry*[5],
@@ -1115,7 +1113,10 @@ static void cacheEvictUnlinkData(ProllyCache *cache, ProllyCacheEntry *pEntry){
 
 static SQLITE_NOINLINE ProllyCacheEntry *cacheEvictOne(ProllyCache *cache){
   ProllyCacheEntry *pEntry = 0;
-  if( !cache->nScanHold
+  if( cache->nWideFull>0 ){
+    pEntry = cacheOldestUnpinned(&cache->wideHead, &cache->wideTail);
+  }
+  if( !pEntry && !cache->nScanHold
    && cache->nInternal>cache->nMaxByte/PROLLY_CACHE_INTERNAL_DIV ){
     pEntry = cacheInternalCandidate(cache);
   }
@@ -1147,17 +1148,15 @@ static void cacheEvictEntry(ProllyCache *cache, ProllyCacheEntry *pEntry){
 }
 
 static SQLITE_NOINLINE void cacheDrainWide(
-  ProllyCache *cache, i64 nCap, i64 nMaxByte
+  ProllyCache *cache, i64 nMaxByte
 ){
   ProllyCacheEntry *pEntry = cache->wideTail.pLruPrev;
-  while( pEntry!=&cache->wideHead
-      && (cache->nWideFull>nCap || cache->nByte>nMaxByte) ){
+  while( pEntry!=&cache->wideHead && cache->nByte>nMaxByte ){
     ProllyCacheEntry *pPrev = pEntry->pLruPrev;
     if( pEntry->nRef==0 ){
       cacheWideForget(cache, pEntry);
-      if( !cacheKeepPrefixes(cache, pEntry) ){
-        lruRemove(pEntry);
-        lruInsertHead(cache, pEntry);
+      if( nMaxByte==0 || !cacheKeepPrefixes(cache, pEntry) ){
+        cacheEvictEntry(cache, pEntry);
       }
     }
     pEntry = pPrev;
@@ -1180,7 +1179,7 @@ static void cacheTrimList(ProllyCache *cache, ProllyCacheEntry *pHead,
 static SQLITE_NOINLINE void cacheTrim(ProllyCache *cache, i64 nMaxByte){
   int pass;
   if( cache->nByte>nMaxByte && cache->nWideFull>0 ){
-    cacheDrainWide(cache, 0, nMaxByte);
+    cacheDrainWide(cache, nMaxByte);
   }
   while( cache->nByte>nMaxByte && !cache->nScanHold
       && cache->nInternal>nMaxByte/PROLLY_CACHE_INTERNAL_DIV ){
@@ -1583,8 +1582,6 @@ void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry){
       cache->nWideFull += cacheEntryBytes(entry);
       lruInsertHead(cache, entry);
     }
-    cacheDrainWide(cache, cache->nMaxByte/PROLLY_CACHE_WIDE_WINDOW_DIV,
-                   cache->nMaxByte);
   }
   if( cache->nByte>cache->nMaxByte ){
     cacheTrim(cache, cache->nMaxByte);
