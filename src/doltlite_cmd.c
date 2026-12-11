@@ -1001,7 +1001,14 @@ int doltliteCreateShieldedModule(
   }
   if( pInner->iVersion>=3 ) m->xShadowName = pInner->xShadowName;
   if( pInner->iVersion>=4 && pInner->xIntegrity ) m->xIntegrity = smIntegrity;
-  return sqlite3_create_module_v2(db, zName, m, p, sqlite3_free);
+  sqlite3_mutex_enter(db->mutex);
+  if( sqlite3VtabCreateModule(db, zName, m, p, sqlite3_free)==0 ){
+    sqlite3_free(p);
+    sqlite3_mutex_leave(db->mutex);
+    return SQLITE_NOMEM;
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return SQLITE_OK;
 }
 
 static void cmdResultOptionError(
