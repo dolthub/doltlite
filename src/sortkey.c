@@ -1029,49 +1029,46 @@ int sortKeyUnpackedHasWideNumericDesc(
   return 0;
 }
 
-/* A record serial type of the field's class: enough for OP_IsType, which
-** only asks NULL / integer / real / text / blob of the header cache. */
-static u32 sortKeyFieldSerialClass(const SortKeyField *pField){
-  switch( pField->eType ){
-    case SORTKEY_NULL: return 0;
-    case SORTKEY_NUM:  return pField->isReal ? 7 : 6;
-    case SORTKEY_TEXT: return 13;
-    default:           return 12;
-  }
-}
-
-/* iField<0 selects the last field. SQLITE_NOTFOUND when the key holds no
-** such field. aSerial, when given, receives the serial class of every
-** field up to iField, which costs decoding the fields walked past. */
-int sortKeyFieldAt(
+/* iField<0 selects the last field. iStartField/iStartPos allow resuming from
+** a previously decoded field boundary on the same sortkey. */
+int sortKeyFieldAtFrom(
   const u8 *pSortKey, int nSortKey, const KeyInfo *pKeyInfo,
-  int iField, SortKeyField *pField, u32 *aSerial, ProllyStats *pStats
+  int iStartField, int iStartPos,
+  int iField, SortKeyField *pField, u32 *aSerial,
+  int *piNextPos, ProllyStats *pStats
 ){
   SortKeyField skipped;
   const u8 *aSortFlags = pKeyInfo ? pKeyInfo->aSortFlags : 0;
   int nAll = pKeyInfo ? (int)pKeyInfo->nAllField : 0;
   int hintLast = (iField<0 && nAll>0) ? (nAll - 1) : -1;
-  int pos = 0, nField = 0;
-  if( nSortKey<0 ) return SQLITE_CORRUPT;
+  int pos = iStartPos, nField = iStartField;
+  if( nSortKey<0 || pos<0 || nField<0 || pos>nSortKey ) return SQLITE_CORRUPT;
+  if( iField>=0 && nField>iField ){ nField = 0; pos = 0; }
   while( pos<nSortKey ){
     int start = pos;
     int desc = (aSortFlags && nField<nAll) ? ((aSortFlags[nField] & KEYINFO_ORDER_DESC)!=0) : 0;
     int isTarget = (nField==iField);
     int decodeNow = isTarget || nField==hintLast || aSerial!=0;
     SortKeyField *pDst;
-    if( !isTarget && nField!=hintLast ){
+    if( isTarget ){
+      int nextPos = sortKeyDecodeFastField(pSortKey, nSortKey, pos, desc, pField);
+      if( nextPos>0 ){
+        prollyStatAdd(pStats, nSortKeyParse, 1);
+        if( aSerial ) aSerial[nField] = sortKeyFieldSerialClass(pField);
+        if( piNextPos ) *piNextPos = nextPos;
+        return SQLITE_OK;
+      }
+    }else if( nField!=hintLast ){
       int nextPos = sortKeySkipFastNumericOrNull(pSortKey, nSortKey, pos, desc);
       if( nextPos>0 ){
         if( iField<0 && nextPos>=nSortKey ){
           pos = sortKeyFieldParse(pSortKey, nSortKey, start, desc, 1, pField, pStats);
           if( pos<0 ) return SQLITE_CORRUPT;
           if( aSerial ) aSerial[nField] = sortKeyFieldSerialClass(pField);
+          if( piNextPos ) *piNextPos = pos;
           return SQLITE_OK;
         }
-        if( aSerial ){
-          aSerial[nField] = (nextPos - start == 1)
-              ? 0 : sortKeyFastNumSerial(pSortKey + start + 1, desc);
-        }
+        if( aSerial ) aSerial[nField] = (nextPos - start == 1) ? 0 : sortKeyFastNumSerial(pSortKey + start + 1, desc);
         pos = nextPos; nField++; continue;
       }
     }
@@ -1079,15 +1076,20 @@ int sortKeyFieldAt(
     pos = sortKeyFieldParse(pSortKey, nSortKey, pos, desc, decodeNow, pDst, pStats);
     if( pos<0 ) return SQLITE_CORRUPT;
     if( aSerial ) aSerial[nField] = sortKeyFieldSerialClass(pDst);
-    if( isTarget ) return SQLITE_OK;
+    if( isTarget ){ if( piNextPos ) *piNextPos = pos; return SQLITE_OK; }
     if( iField<0 && pos>=nSortKey ){
       if( !decodeNow ) sortKeyFieldParse(pSortKey, nSortKey, start, desc, 1, pField, pStats);
       else if( pDst!=pField ) *pField = *pDst;
+      if( piNextPos ) *piNextPos = pos;
       return SQLITE_OK;
     }
     nField++;
   }
   return SQLITE_NOTFOUND;
+}
+int sortKeyFieldAt(const u8 *pSortKey, int nSortKey, const KeyInfo *pKeyInfo,
+                   int iField, SortKeyField *pField, u32 *aSerial, ProllyStats *pStats){
+  return sortKeyFieldAtFrom(pSortKey, nSortKey, pKeyInfo, 0, 0, iField, pField, aSerial, 0, pStats);
 }
 
 int sortKeyFieldOffset(
@@ -1115,11 +1117,18 @@ void sortKeyFieldCopy(const SortKeyField *pField, u8 *pOut){
   const u8 *p = pField->pEnc;
   const u8 *pEnd = p + pField->nEnc;
   const u8 zero = pField->desc ? 0xFF : 0x00;
-  if( !pField->desc ){
-    if( pField->nEnc==pField->nData ){
+  if( pField->nEnc==pField->nData ){
+    if( !pField->desc ){
       if( pField->nData>0 ) memcpy(pOut, p, (size_t)pField->nData);
       return;
     }
+    while( p + 8 <= pEnd ){
+      u64 w; memcpy(&w, p, 8); w = ~w; memcpy(pOut, &w, 8); p += 8; pOut += 8;
+    }
+    while( p < pEnd ) *pOut++ = (u8)~(*p++);
+    return;
+  }
+  if( !pField->desc ){
     while( p + 16 <= pEnd && memcmp(p, aSortKeyZeroEsc16, 16)==0 ){
       memset(pOut, 0, 8); p += 16; pOut += 8;
     }

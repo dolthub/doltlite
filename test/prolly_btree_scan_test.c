@@ -4,6 +4,7 @@
 #include "sqliteInt.h"
 #include "vdbeInt.h"
 #include "prolly_btree_int.h"
+#include "prolly_diff.h"
 #include "lib/c_test_sql.h"
 
 static sqlite3_mem_methods gRealMem;
@@ -2576,6 +2577,490 @@ static void testWave3bDdlAndSingleLeafAndEphemAgg(void){
   dlTestRemoveDb(zDb);
 }
 
+static int w4AbsentAlwaysNull(void *pCtx, int iCol){
+  (void)pCtx; (void)iCol;
+  return 1;
+}
+static int w4AbsentNeverNull(void *pCtx, int iCol){
+  (void)pCtx; (void)iCol;
+  return 0;
+}
+
+static void testWave4DiffRecordsFastPath(void){
+  int eq = 0, rc;
+  /* 1. Cross-width equal ints, +0.0 vs -0.0, int vs real, text vs blob. */
+  static const u8 rIntZeroShort[] = { 2, 8 };
+  static const u8 rIntZero1B[]    = { 2, 1, 0x00 };
+  static const u8 rIntOneShort[]  = { 2, 9 };
+  static const u8 rIntOne2B[]     = { 2, 2, 0x00, 0x01 };
+  static const u8 rIntTwo1B[]     = { 2, 1, 0x02 };
+  static const u8 rPosZero[]      = { 2, 7, 0,0,0,0,0,0,0,0 };
+  static const u8 rNegZero[]      = { 2, 7, 0x80,0,0,0,0,0,0,0 };
+  static const u8 rRealOne[]      = { 2, 7, 0x3f,0xf0,0,0,0,0,0,0 };
+  static const u8 rTxtAbc[]       = { 2, 19, 'a','b','c' };
+  static const u8 rBlobAbc[]      = { 2, 18, 'a','b','c' };
+  static const u8 rPrefDiffA[]    = { 4, 1, 1, 19, 10, 20, 'a','b','c' };
+  static const u8 rPrefDiffB[]    = { 4, 1, 2, 19, 10, 0, 21, 'x','y','z' };
+  static const u8 rPrefDiffC[]    = { 4, 1, 2, 19, 10, 0, 20, 'a','b','c' };
+  static const u8 rShort1[]       = { 2, 1, 7 };
+  static const u8 rLongNull[]     = { 3, 1, 0, 7 };
+  static const u8 rLongNonNull[]  = { 3, 1, 9, 7 };
+  static const u8 rBadSt10[]      = { 3, 1, 10, 7 };
+  static const u8 rBadSt11[]      = { 3, 1, 11, 7 };
+  static const u8 rBadTrunc[]     = { 3, 1, 19, 7, 'a' };
+  static const u8 rBadExtra[]     = { 3, 1, 15, 7, 'a', 'z' };
+  static const u8 rBadVarint[]    = { 2, 0x81 };
+
+  rc = prollyValuesEqual(rIntZeroShort, sizeof(rIntZeroShort),
+                         rIntZero1B, sizeof(rIntZero1B), &eq);
+  check("w4diff: int 0 cross-width eq", rc==SQLITE_OK && eq==1);
+  rc = prollyValuesEqual(rIntOneShort, sizeof(rIntOneShort),
+                         rIntOne2B, sizeof(rIntOne2B), &eq);
+  check("w4diff: int 1 cross-width eq", rc==SQLITE_OK && eq==1);
+  rc = prollyValuesEqual(rIntOne2B, sizeof(rIntOne2B),
+                         rIntTwo1B, sizeof(rIntTwo1B), &eq);
+  check("w4diff: int cross-width neq", rc==SQLITE_OK && eq==0);
+  rc = prollyValuesEqual(rPosZero, sizeof(rPosZero),
+                         rNegZero, sizeof(rNegZero), &eq);
+  check("w4diff: +0.0 vs -0.0 neq", rc==SQLITE_OK && eq==0);
+  rc = prollyValuesEqual(rIntOneShort, sizeof(rIntOneShort),
+                         rRealOne, sizeof(rRealOne), &eq);
+  check("w4diff: int 1 vs real 1.0 neq", rc==SQLITE_OK && eq==0);
+  rc = prollyValuesEqual(rTxtAbc, sizeof(rTxtAbc),
+                         rBlobAbc, sizeof(rBlobAbc), &eq);
+  check("w4diff: text vs blob neq", rc==SQLITE_OK && eq==0);
+  rc = prollyValuesEqual(rPrefDiffA, sizeof(rPrefDiffA),
+                         rPrefDiffB, sizeof(rPrefDiffB), &eq);
+  check("w4diff: diff prefix early break", rc==SQLITE_OK && eq==0);
+  rc = prollyValuesEqual(rPrefDiffA, sizeof(rPrefDiffA),
+                         rPrefDiffC, sizeof(rPrefDiffC), &eq);
+  check("w4diff: diff width equal vals", rc==SQLITE_OK && eq==1);
+
+  /* Trailing NULL / absent fields in both directions. */
+  rc = prollyValuesInterchangeable(rShort1, sizeof(rShort1),
+                                   rLongNull, sizeof(rLongNull),
+                                   0, w4AbsentAlwaysNull, 0, &eq);
+  check("w4diff: short->long trailing null ok", rc==SQLITE_OK && eq==1);
+  rc = prollyValuesInterchangeable(rLongNull, sizeof(rLongNull),
+                                   rShort1, sizeof(rShort1),
+                                   2, w4AbsentAlwaysNull, 0, &eq);
+  check("w4diff: long->short trailing null schema ok", rc==SQLITE_OK && eq==1);
+  rc = prollyValuesInterchangeable(rLongNonNull, sizeof(rLongNonNull),
+                                   rShort1, sizeof(rShort1),
+                                   2, w4AbsentAlwaysNull, 0, &eq);
+  check("w4diff: long->short trailing non-null neq", rc==SQLITE_OK && eq==0);
+  rc = prollyValuesInterchangeable(rShort1, sizeof(rShort1),
+                                   rLongNull, sizeof(rLongNull),
+                                   0, w4AbsentNeverNull, 0, &eq);
+  check("w4diff: absent never null neq", rc==SQLITE_OK && eq==0);
+  rc = prollyValuesInterchangeable(rShort1, sizeof(rShort1),
+                                   rLongNull, sizeof(rLongNull),
+                                   0, 0, 0, &eq);
+  check("w4diff: no callback different len neq", rc==SQLITE_OK && eq==0);
+
+  /* Corrupt record validation on both A and B, including after an early mismatch. */
+  check("w4diff: corrupt st10 A",
+        prollyValuesEqual(rBadSt10, sizeof(rBadSt10), rShort1, sizeof(rShort1), &eq)==SQLITE_CORRUPT);
+  check("w4diff: corrupt st11 B",
+        prollyValuesEqual(rShort1, sizeof(rShort1), rBadSt11, sizeof(rBadSt11), &eq)==SQLITE_CORRUPT);
+  check("w4diff: corrupt trunc B",
+        prollyValuesEqual(rPrefDiffA, sizeof(rPrefDiffA), rBadTrunc, sizeof(rBadTrunc), &eq)==SQLITE_CORRUPT);
+  check("w4diff: corrupt extra tail A after diff",
+        prollyValuesEqual(rBadExtra, sizeof(rBadExtra), rPrefDiffB, sizeof(rPrefDiffB), &eq)==SQLITE_CORRUPT);
+  check("w4diff: corrupt extra tail B after diff",
+        prollyValuesEqual(rPrefDiffB, sizeof(rPrefDiffB), rBadExtra, sizeof(rBadExtra), &eq)==SQLITE_CORRUPT);
+  check("w4diff: corrupt truncated varint",
+        prollyValuesEqual(rBadVarint, sizeof(rBadVarint), rShort1, sizeof(rShort1), &eq)==SQLITE_CORRUPT);
+
+  /* Multi-byte varint serial type inside a small (<128B) header (>64B text). */
+  {
+    u8 recA[260], recB[260];
+    int nA = 0, nB = 0;
+    /* hdrSize=4: [4, 1, varint(12 + 2*200 + 1 = 413 -> 0x83, 0x1d)] */
+    recA[nA++] = 4; recA[nA++] = 1; recA[nA++] = 0x83; recA[nA++] = 0x1d;
+    recA[nA++] = 42;
+    memset(recA + nA, 'A', 200); nA += 200;
+    recB[nB++] = 4; recB[nB++] = 2; recB[nB++] = 0x83; recB[nB++] = 0x1d;
+    recB[nB++] = 0; recB[nB++] = 42;
+    memset(recB + nB, 'A', 200); nB += 200;
+    rc = prollyValuesEqual(recA, nA, recB, nB, &eq);
+    check("w4diff: small hdr 2-byte varint equal", rc==SQLITE_OK && eq==1);
+    recB[nB - 1] = 'B';
+    rc = prollyValuesEqual(recA, nA, recB, nB, &eq);
+    check("w4diff: small hdr 2-byte varint neq", rc==SQLITE_OK && eq==0);
+  }
+
+  /* Large header (>=128B) and empty records exercising diffRecordsEqualSlow. */
+  {
+    u8 bigA[200], bigB[200];
+    int i;
+    /* hdrSize = 132 (2-byte varint: 0x81, 0x04), 130 NULL fields -> total 132B */
+    bigA[0] = 0x81; bigA[1] = 0x04;
+    for(i=2; i<132; i++) bigA[i] = 0;
+    memcpy(bigB, bigA, 132);
+    rc = prollyValuesEqual(bigA, 132, bigB, 132, &eq);
+    check("w4diff: slow path large hdr equal", rc==SQLITE_OK && eq==1);
+    bigB[131] = 8;
+    rc = prollyValuesEqual(bigA, 132, bigB, 132, &eq);
+    check("w4diff: slow path large hdr neq", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesInterchangeable(0, 0, rLongNull, sizeof(rLongNull),
+                                     0, w4AbsentAlwaysNull, 0, &eq);
+    check("w4diff: slow path empty vs non-null", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesInterchangeable(0, 0, 0, 0, 0, 0, 0, &eq);
+    check("w4diff: slow path empty vs empty", rc==SQLITE_OK && eq==1);
+  }
+}
+
+static void testWave4NodeSearchBlobAndInt(void){
+  /* Exercise searchBlobFixed, searchBlobVar, and prollyNodeSearchInt across
+  ** empty, 1, 2, 7, 8, 9, 24 items, exact/miss/boundary, ties, short & long. */
+  int nCounts[] = { 0, 1, 2, 7, 8, 9, 24 };
+  int ci, i;
+  ProllyStats stats;
+
+  /* 1. prollyNodeSearchInt */
+  for(ci=0; ci<(int)(sizeof(nCounts)/sizeof(nCounts[0])); ci++){
+    int n = nCounts[ci];
+    ProllyNodeBuilder b;
+    u8 *pData = 0;
+    int nData = 0;
+    ProllyNode node;
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    for(i=0; i<n; i++){
+      i64 k = (i64)i * 10 - 50;
+      u8 kb[8];
+      u8 v = (u8)i;
+      prollyEncodeIntKey(k, kb);
+      check("w4node: int add", prollyNodeBuilderAdd(&b, kb, 8, &v, 1)==SQLITE_OK);
+    }
+    check("w4node: int finish", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("w4node: int parse", prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+    memset(&stats, 0, sizeof(stats));
+    for(i=0; i<n; i++){
+      int res = 99;
+      int idx = prollyNodeSearchInt(&node, (i64)i * 10 - 50, &res, &stats);
+      check("w4node: int exact", idx==i && res==0);
+      idx = prollyNodeSearchInt(&node, (i64)i * 10 - 51, &res, &stats);
+      check("w4node: int before", idx==i && res==-1);
+    }
+    {
+      int res = 99;
+      int idx = prollyNodeSearchInt(&node, 999999, &res, &stats);
+      if( n==0 ) check("w4node: int empty", idx==0 && res==-1);
+      else check("w4node: int after-last", idx==n-1 && res==1);
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+
+  /* 2. Fixed-length blob keys: 6B (nMin<8), 10B (nCmp<=8), 18B (nCmp>8 w/ ties). */
+  {
+    int lens[] = { 6, 10, 18 };
+    int li;
+    for(li=0; li<3; li++){
+      int klen = lens[li];
+      ProllyNodeBuilder b;
+      u8 *pData = 0;
+      int nData = 0;
+      ProllyNode node;
+      u8 key[24];
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+      for(i=0; i<20; i++){
+        memset(key, 'p', (size_t)klen);
+        /* Force common prefix on first 2 bytes + ties on bytes 2..9 for 18B! */
+        key[0] = 0x15; key[1] = 0x40;
+        if( klen==18 ){
+          key[2] = (u8)('A' + (i / 4));
+          key[10] = (u8)('a' + (i % 4) * 2);
+          key[17] = (u8)i;
+        }else{
+          key[klen - 2] = (u8)('A' + i);
+          key[klen - 1] = (u8)(i * 3);
+        }
+        check("w4node: fix add", prollyNodeBuilderAdd(&b, key, klen, 0, 0)==SQLITE_OK);
+      }
+      check("w4node: fix finish", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      check("w4node: fix parse", prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+      for(i=0; i<20; i++){
+        const u8 *pK; int nK, res = 99, idx;
+        prollyNodeKey(&node, i, &pK, &nK);
+        idx = prollyNodeSearchBlob(&node, pK, nK, &res, &stats);
+        check("w4node: fix exact", idx==i && res==0);
+        /* Longer probe (ltThresh==1) */
+        memcpy(key, pK, (size_t)nK);
+        key[nK] = 0x01;
+        idx = prollyNodeSearchBlob(&node, key, nK + 1, &res, &stats);
+        if( i + 1 < 20 ) check("w4node: fix longer probe", idx==i+1 && res==-1);
+        else check("w4node: fix longer after-last", idx==19 && res==1);
+        /* Shorter probe (nKey < stride) */
+        idx = prollyNodeSearchBlob(&node, pK, nK - 1, &res, &stats);
+        check("w4node: fix shorter probe", res==-1 && idx>=0 && idx<=i);
+      }
+      /* Prefix mismatch before and after */
+      {
+        u8 lo[2] = { 0x05, 0x00 }, hi[2] = { 0x45, 0x00 };
+        int res = 99;
+        check("w4node: fix prefix lo", prollyNodeSearchBlob(&node, lo, 2, &res, &stats)==0 && res==-1);
+        check("w4node: fix prefix hi", prollyNodeSearchBlob(&node, hi, 2, &res, &stats)==19 && res==1);
+      }
+      sqlite3_free(pData);
+      prollyNodeBuilderFree(&b);
+    }
+  }
+
+  /* 3. Variable-length blob keys covering all 4 searchBlobVar branches. */
+  {
+    int mode;
+    for(mode=0; mode<2; mode++){
+      /* mode 0: minKeyLen >= 16 (hits 8B exact, masked <=8B, >8B w/ ties)
+      ** mode 1: minKeyLen = 3 (hits short general fallback with 1st-byte cmp) */
+      ProllyNodeBuilder b;
+      u8 *pData = 0;
+      int nData = 0;
+      ProllyNode node;
+      u8 key[32];
+      prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+      for(i=0; i<20; i++){
+        int klen = mode==0 ? (16 + (i % 7)) : (3 + (i % 14));
+        memset(key, 'x', (size_t)klen);
+        key[0] = 0x35;
+        if( mode==0 ){
+          key[1] = (u8)('A' + (i / 4));
+          key[9] = (u8)('a' + (i % 4) * 3);
+          key[klen - 1] = (u8)i;
+        }else{
+          key[1] = (u8)('A' + i);
+          key[2] = (u8)('0' + (i % 10));
+        }
+        check("w4node: var add", prollyNodeBuilderAdd(&b, key, klen, 0, 0)==SQLITE_OK);
+      }
+      check("w4node: var finish", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+      check("w4node: var parse", prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+      for(i=0; i<20; i++){
+        const u8 *pK; int nK, res = 99, idx;
+        prollyNodeKey(&node, i, &pK, &nK);
+        idx = prollyNodeSearchBlob(&node, pK, nK, &res, &stats);
+        check("w4node: var exact", idx==i && res==0);
+        if( mode==0 ){
+          /* Probe with nKeyTail <= 8 (masked path) and nKey == 9 (nKey >= 8 && minKeyLen >= nKey) */
+          u8 shortP[9];
+          memcpy(shortP, pK, 9);
+          idx = prollyNodeSearchBlob(&node, shortP, 9, &res, &stats);
+          check("w4node: var 9B prefix", res==-1 && idx>=0 && idx<=i);
+          idx = prollyNodeSearchBlob(&node, shortP, 5, &res, &stats);
+          check("w4node: var 5B masked prefix", res==-1 && idx>=0 && idx<=i);
+        }
+      }
+      {
+        u8 afterKey[24];
+        int res = 99;
+        memset(afterKey, 0xFE, sizeof(afterKey));
+        afterKey[0] = 0x35;
+        check("w4node: var after-last long",
+              prollyNodeSearchBlob(&node, afterKey, 20, &res, &stats)==19 && res==1);
+        check("w4node: var after-last 9B",
+              prollyNodeSearchBlob(&node, afterKey, 9, &res, &stats)==19 && res==1);
+        check("w4node: var after-last 5B",
+              prollyNodeSearchBlob(&node, afterKey, 5, &res, &stats)==19 && res==1);
+      }
+      sqlite3_free(pData);
+      prollyNodeBuilderFree(&b);
+    }
+  }
+}
+
+static void testWave4OrigBtreeSortKeyCacheAndAnalyze(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  char aBuf[256], bBuf[256];
+  int i;
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_w4_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("w4: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  /* 1. origBtree direct fast-path via ephemeral tables, autoindexes, CTEs,
+  **    forward + reverse (ORDER BY DESC), empty & single-row ephemeral scans. */
+  check("w4: orig table setup", dlExecSql(db,
+    "CREATE TABLE oi(id INTEGER PRIMARY KEY, a INT, b INT, s TEXT);"
+    "CREATE INDEX oi_a ON oi(a);"
+    "CREATE INDEX oi_b ON oi(b);"
+    "CREATE TEMP TABLE tmp_e(k INT PRIMARY KEY, v TEXT);")==SQLITE_OK);
+  for(i=1; i<=120; i++){
+    char sql[160];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO oi VALUES(%d, %d, %d, 'row_%04d_payload');",
+             i, i % 17, (i * 7) % 19, i);
+    check("w4: orig ins", dlExecSql(db, sql)==SQLITE_OK);
+  }
+  /* OR-index uses an ephemeral RowSet/autoindex + OP_Next/PayloadFetch. */
+  check("w4: orindex fwd",
+    w3bQueryRow(db, "SELECT count(*), sum(id) FROM oi WHERE a=3 OR b=5;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db, "SELECT count(*), sum(id) FROM oi NOT INDEXED WHERE a=3 OR b=5;", bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  check("w4: orindex rev",
+    w3bQueryRow(db,
+      "SELECT group_concat(id, ',') FROM (SELECT id FROM oi WHERE a=3 OR b=5 ORDER BY id DESC);",
+      aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT group_concat(id, ',') FROM (SELECT id FROM oi NOT INDEXED WHERE a=3 OR b=5 ORDER BY id DESC);",
+      bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  /* Empty, single-row, and multi-row TEMP table (origBtree) forward + reverse. */
+  checkI64("w4: temp empty", dlQueryInt64(db, "SELECT count(*) FROM tmp_e;", -1), 0);
+  check("w4: temp single", dlExecSql(db, "INSERT INTO tmp_e VALUES(42, 'solo');")==SQLITE_OK);
+  checkI64("w4: temp single fwd", dlQueryInt64(db, "SELECT k FROM tmp_e ORDER BY k ASC;", -1), 42);
+  checkI64("w4: temp single rev", dlQueryInt64(db, "SELECT k FROM tmp_e ORDER BY k DESC;", -1), 42);
+  check("w4: temp multi", dlExecSql(db,
+    "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<40) "
+    "INSERT OR IGNORE INTO tmp_e SELECT x, 'v_'||x FROM c;")==SQLITE_OK);
+  check("w4: temp fwd+rev+except",
+    w3bQueryRow(db,
+      "SELECT count(*), min(k), max(k) FROM ("
+      "  SELECT k FROM tmp_e EXCEPT SELECT k FROM tmp_e WHERE k%5=0"
+      ");", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "33|1|42")==0);
+  check("w4: temp desc scan",
+    w3bQueryRow(db, "SELECT k, v FROM tmp_e ORDER BY k DESC LIMIT 1;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "42|solo")==0);
+
+  /* Null-cursor safety on fast dispatch wrappers. */
+  {
+    int res = 0;
+    check("w4: null first", sqlite3BtreeFirst(0, &res)==SQLITE_OK);
+    check("w4: null last", sqlite3BtreeLast(0, &res)==SQLITE_OK);
+    check("w4: null next", sqlite3BtreeNext(0, 0)==SQLITE_DONE);
+    check("w4: null prev", sqlite3BtreePrevious(0, 0)==SQLITE_DONE);
+    check("w4: null eof", sqlite3BtreeEof(0)==1);
+    check("w4: null empty", sqlite3BtreeIsEmpty(0, &res)==SQLITE_OK && res==1);
+  }
+
+  /* 2. Sequential & non-sequential SortKey OP_Column offset cache:
+  **    NULL, exact INT, REAL, wide INT64_MAX/MIN, ASC & DESC long TEXT,
+  **    and BLOB with embedded 0x00 bytes (ASC and DESC). */
+  check("w4: sk table setup", dlExecSql(db,
+    "CREATE TABLE skm(id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4);"
+    "CREATE INDEX skm_asc  ON skm(c0, c1, c2, c3, c4);"
+    "CREATE INDEX skm_desc ON skm(c0 DESC, c1 DESC, c2 DESC, c3 DESC, c4 DESC);"
+    "CREATE INDEX skm_mix  ON skm(c2 DESC, c0 ASC, c3 DESC, c1 ASC);")==SQLITE_OK);
+  check("w4: sk insert edge rows", dlExecSql(db,
+    "INSERT INTO skm VALUES"
+    " (1, NULL, 3.25, 'alpha_long_text_string_0123456789', X'0001000200', 9223372036854775807),"
+    " (2, 10, -2.5, 'beta_long_text_string_abcdefghij', X'AABBCCDD', -9223372036854775808),"
+    " (3, 10, NULL, 'gamma_short', NULL, 0),"
+    " (4, -5, 0.0, 'delta_long_text_string_zyxwvutsrq', X'00000000000000000001', 42),"
+    " (5, 9223372036854775807, 1.5, 'epsilon_long_text_0123456789abcdef', X'FF00FF00', -1),"
+    " (6, 42, 42, '', X'', 1);")==SQLITE_OK);
+
+  /* ANALYZE scans every index sequentially col 0, 1, 2, 3, 4, rowid. */
+  check("w4: ANALYZE", dlExecSql(db, "ANALYZE;")==SQLITE_OK);
+  checkI64("w4: sqlite_stat1 populated",
+    dlQueryInt64(db, "SELECT count(*) FROM sqlite_stat1 WHERE tbl='skm';", -1), 3);
+
+  /* Sequential, non-sequential, skipped-column, and cursor-moved scans on all 3 indexes. */
+  {
+    const char *aQueries[] = {
+      "SELECT group_concat(coalesce(c0,'N')||':'||coalesce(c1,'N')||':'||coalesce(c2,'N')||':'||coalesce(hex(c3),'N')||':'||coalesce(c4,'N')||':'||id, '|') FROM (SELECT c0,c1,c2,c3,c4,id FROM skm INDEXED BY skm_asc ORDER BY c0,c1,c2,c3,c4,id);",
+      "SELECT group_concat(coalesce(c0,'N')||':'||coalesce(c1,'N')||':'||coalesce(c2,'N')||':'||coalesce(hex(c3),'N')||':'||coalesce(c4,'N')||':'||id, '|') FROM (SELECT c0,c1,c2,c3,c4,id FROM skm NOT INDEXED ORDER BY c0,c1,c2,c3,c4,id);",
+      "SELECT group_concat(coalesce(c4,'N')||':'||coalesce(c0,'N')||':'||coalesce(c2,'N')||':'||coalesce(hex(c3),'N')||':'||coalesce(c1,'N'), '|') FROM (SELECT c4,c0,c2,c3,c1 FROM skm INDEXED BY skm_desc ORDER BY c0 DESC,c1 DESC,c2 DESC,c3 DESC,c4 DESC);",
+      "SELECT group_concat(coalesce(c4,'N')||':'||coalesce(c0,'N')||':'||coalesce(c2,'N')||':'||coalesce(hex(c3),'N')||':'||coalesce(c1,'N'), '|') FROM (SELECT c4,c0,c2,c3,c1 FROM skm NOT INDEXED ORDER BY c0 DESC,c1 DESC,c2 DESC,c3 DESC,c4 DESC);",
+      "SELECT group_concat(coalesce(c2,'N')||':'||coalesce(hex(c3),'N')||':'||coalesce(c1,'N'), '|') FROM (SELECT c2,c3,c1 FROM skm INDEXED BY skm_mix ORDER BY c2 DESC,c0 ASC,c3 DESC,c1 ASC);",
+      "SELECT group_concat(coalesce(c2,'N')||':'||coalesce(hex(c3),'N')||':'||coalesce(c1,'N'), '|') FROM (SELECT c2,c3,c1 FROM skm NOT INDEXED ORDER BY c2 DESC,c0 ASC,c3 DESC,c1 ASC);"
+    };
+    for(i=0; i<6; i+=2){
+      check("w4: sk scan eq",
+        w3bQueryRow(db, aQueries[i], aBuf, sizeof(aBuf))==SQLITE_OK
+        && w3bQueryRow(db, aQueries[i+1], bBuf, sizeof(bBuf))==SQLITE_OK
+        && strcmp(aBuf, bBuf)==0);
+    }
+  }
+  /* Also exercise uncommitted pending edits in ProllyMutMap (including
+  ** zero-value sortkey-only entries with no REAL column) during index scan. */
+  check("w4: sk pending begin", dlExecSql(db,
+    "BEGIN;"
+    "INSERT INTO skm VALUES(7, 15, 7.5, 'zeta_pending_long_text_0123456789', X'010002', 99);"
+    "INSERT INTO skm VALUES(8, 25, 100, 'eta_pending_no_real_0123456789', X'0304', 88);"
+    "UPDATE skm SET c2='updated_long_text_string_9876543210' WHERE id=2;")==SQLITE_OK);
+  check("w4: sk pending scan desc",
+    w3bQueryRow(db,
+      "SELECT group_concat(c2||':'||coalesce(c1,'N')||':'||id, '|') "
+      "FROM (SELECT c2,c1,id FROM skm INDEXED BY skm_desc ORDER BY c0 DESC,c1 DESC,c2 DESC);",
+      aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT group_concat(c2||':'||coalesce(c1,'N')||':'||id, '|') "
+      "FROM (SELECT c2,c1,id FROM skm NOT INDEXED ORDER BY c0 DESC,c1 DESC,c2 DESC);",
+      bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  check("w4: sk pending commit", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* Direct sortKeyFieldAtFrom edge cases: resume, reset when iField<iStart,
+  ** iField<0 last field, out-of-range, invalid startPos/nSortKey. */
+  {
+    u8 aKey[40];
+    int n0 = 0, n1 = 0, n2 = 0, nextPos = 0;
+    SortKeyField f;
+    u32 aSer[3] = { 99, 99, 99 };
+    sortKeyFromInt64(11, aKey, &n0);
+    sortKeyFromInt64(22, aKey + n0, &n1);
+    sortKeyFromInt64(33, aKey + n0 + n1, &n2);
+    check("w4sk: from 0->0",
+          sortKeyFieldAtFrom(aKey, n0+n1+n2, 0, 0, 0, 0, &f, aSer, &nextPos, 0)==SQLITE_OK
+          && f.iVal==11 && nextPos==n0 && aSer[0]==6);
+    check("w4sk: resume 1->1",
+          sortKeyFieldAtFrom(aKey, n0+n1+n2, 0, 1, nextPos, 1, &f, aSer, &nextPos, 0)==SQLITE_OK
+          && f.iVal==22 && nextPos==n0+n1 && aSer[1]==6);
+    check("w4sk: resume 2->2",
+          sortKeyFieldAtFrom(aKey, n0+n1+n2, 0, 2, nextPos, 2, &f, aSer, &nextPos, 0)==SQLITE_OK
+          && f.iVal==33 && nextPos==n0+n1+n2 && aSer[2]==6);
+    check("w4sk: reset when iField<iStart",
+          sortKeyFieldAtFrom(aKey, n0+n1+n2, 0, 2, n0+n1, 0, &f, 0, &nextPos, 0)==SQLITE_OK
+          && f.iVal==11 && nextPos==n0);
+    check("w4sk: notfound past end",
+          sortKeyFieldAtFrom(aKey, n0+n1+n2, 0, 3, n0+n1+n2, 3, &f, 0, 0, 0)==SQLITE_NOTFOUND);
+    check("w4sk: corrupt bad start",
+          sortKeyFieldAtFrom(aKey, n0+n1+n2, 0, 0, -1, 0, &f, 0, 0, 0)==SQLITE_CORRUPT);
+    check("w4sk: corrupt start>len",
+          sortKeyFieldAtFrom(aKey, n0+n1+n2, 0, 0, n0+n1+n2+1, 0, &f, 0, 0, 0)==SQLITE_CORRUPT);
+    /* REAL fast-decode path in sortKeyDecodeFastField. */
+    {
+      u8 aRecR[12];
+      double dVal = 3.25;
+      u64 uVal = 0;
+      u8 *pSkR = 0;
+      int nSkR = 0, nextR = 0;
+      u32 serR = 0;
+      memcpy(&uVal, &dVal, 8);
+      aRecR[0] = 2; aRecR[1] = 7;
+      sortKeyStoreBE64(aRecR + 2, uVal);
+      check("w4sk: real encode",
+            sortKeyFromRecordPrefixColl(aRecR, 10, 0, 0, &pSkR, &nSkR)==SQLITE_OK);
+      check("w4sk: real fast decode",
+            sortKeyFieldAtFrom(pSkR, nSkR, 0, 0, 0, 0, &f, &serR, &nextR, 0)==SQLITE_OK
+            && f.eType==SORTKEY_NUM && f.isReal==1 && f.rVal==3.25
+            && serR==7 && nextR==nSkR);
+      sqlite3_free(pSkR);
+    }
+  }
+
+  /* 3. End-to-end UPDATE exercising diffRecordsEqualFieldwise fast path. */
+  check("w4: upd setup", dlExecSql(db,
+    "CREATE TABLE up(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);"
+    "INSERT INTO up VALUES(1, 10, 20, 'hello_world_unchanged'), (2, 100, 200, 'second_row');")==SQLITE_OK);
+  check("w4: upd noop", dlExecSql(db, "UPDATE up SET a=10, b=20 WHERE id=1;")==SQLITE_OK);
+  check("w4: upd widen int", dlExecSql(db, "UPDATE up SET b=50000 WHERE id=1;")==SQLITE_OK);
+  check("w4: upd text len", dlExecSql(db, "UPDATE up SET c='changed_longer_text_value' WHERE id=2;")==SQLITE_OK);
+  check("w4: upd verify",
+    w3bQueryRow(db, "SELECT id, a, b, c FROM up WHERE id=1;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "1|10|50000|hello_world_unchanged")==0
+    && w3bQueryRow(db, "SELECT id, a, b, c FROM up WHERE id=2;", bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(bBuf, "2|100|200|changed_longer_text_value")==0);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -2601,6 +3086,9 @@ int main(void){
   testRenderNumFastIntDouble();
   testSingleLeafIndexMovetoFast();
   testWave3bDdlAndSingleLeafAndEphemAgg();
+  testWave4DiffRecordsFastPath();
+  testWave4NodeSearchBlobAndInt();
+  testWave4OrigBtreeSortKeyCacheAndAnalyze();
 
   return dlTestSummary();
 }

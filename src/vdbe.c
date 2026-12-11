@@ -24,7 +24,10 @@
 #ifdef DOLTLITE_PROLLY
 #include "sortkey.h"
 SQLITE_OPT_INLINE const void *sqlite3BtreePayloadFetchWithSize(BtCursor*, u32*, u32*);
+SQLITE_OPT_INLINE int sqlite3BtreeNextFast(BtCursor*, int);
+SQLITE_OPT_INLINE int sqlite3BtreePreviousFast(BtCursor*, int);
 int sqlite3BtreeProllySortKeyField(BtCursor*, int, SortKeyField*, u32*);
+int sqlite3BtreeProllySortKeyFieldCached(BtCursor*, int, SortKeyField*, u32*, int);
 int doltliteSyntheticRowidFromRecord(const u8*, int, const KeyInfo*, i64*);
 int doltliteBtreeInsertWithRowid(BtCursor*, const BtreePayload*, int, int,
                                  int, i64*, int*);
@@ -1349,12 +1352,13 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
 ){
   sqlite3 *db = p->db;
   SortKeyField skf;
-  int rcSk = sqlite3BtreeProllySortKeyField(pC->uc.pCursor, (int)p2, &skf,
-                                            pC->aType);
+  u32 skCache = p->cacheCtr + 1;
+  int bSameRow = (skCache!=CACHE_STALE && pC->cacheStatus==skCache);
+  int rcSk = sqlite3BtreeProllySortKeyFieldCached(
+      pC->uc.pCursor, (int)p2, &skf, pC->aType, bSameRow);
   if( rcSk==SQLITE_OK ){
-    u32 skCache = p->cacheCtr + 1;
     Mem *pDest = &aMem[pOp->p3];
-    if( skCache!=CACHE_STALE && pC->cacheStatus==skCache ){
+    if( bSameRow ){
       if( pC->nHdrParsed<=p2 ) pC->nHdrParsed = (u16)(p2+1);
       pC->aOffset[0]++;
     }else{
@@ -8889,7 +8893,11 @@ case OP_Prev:          /* jump, ncycle */
   assert( pC->seekOp==OP_SeekLT || pC->seekOp==OP_SeekLE
        || pC->seekOp==OP_Last   || pC->seekOp==OP_IfNoHope
        || pC->seekOp==OP_NullRow);
+#ifdef DOLTLITE_PROLLY
+  rc = sqlite3BtreePreviousFast(pC->uc.pCursor, pOp->p3);
+#else
   rc = sqlite3BtreePrevious(pC->uc.pCursor, pOp->p3);
+#endif
   goto next_tail;
 
 case OP_Next:          /* jump, ncycle */
@@ -8905,7 +8913,11 @@ case OP_Next:          /* jump, ncycle */
        || pC->seekOp==OP_Rewind || pC->seekOp==OP_Found
        || pC->seekOp==OP_NullRow|| pC->seekOp==OP_SeekRowid
        || pC->seekOp==OP_IfNoHope);
+#ifdef DOLTLITE_PROLLY
+  rc = sqlite3BtreeNextFast(pC->uc.pCursor, pOp->p3);
+#else
   rc = sqlite3BtreeNext(pC->uc.pCursor, pOp->p3);
+#endif
 
 next_tail:
   pC->cacheStatus = CACHE_STALE;
