@@ -109,8 +109,55 @@ SELECT dolt_commit('-am','c'); SELECT dolt_tag('c_tip');
 SELECT dolt_checkout('main'); SELECT dolt_merge('b'); SELECT dolt_merge('c');
 SELECT dolt_checkout('b'); SELECT dolt_merge('c_tip'); SELECT dolt_merge('a');
 SELECT dolt_checkout('main'); UPDATE t SET a=0 WHERE id=2;
-SELECT dolt_commit('-am','undo b'); SELECT dolt_merge('b');
+SELECT dolt_commit('-am','undo b');
+SELECT concat('R|bases|',count(*)) FROM dolt_merge_bases('main','b');
+SELECT dolt_merge('b');
 SELECT concat('R|',id,'|',a) FROM t ORDER BY id;"
-check_virtual_base three_ancestors "$setup" $'R|1|1\nR|2|0\nR|3|3'
+check_virtual_base three_ancestors "$setup" $'R|bases|3\nR|1|1\nR|2|0\nR|3|3'
+
+for resolution in cat fish; do
+  setup="CREATE TABLE t(id INT PRIMARY KEY,a VARCHAR(10));
+INSERT INTO t VALUES(1,'cat'),(2,'left0'),(3,'right0');
+SELECT dolt_commit('-Am','base'); SELECT dolt_branch('side');
+UPDATE t SET a='dog' WHERE id=1; SELECT dolt_commit('-am','dog');
+SELECT dolt_tag('dog_tip'); SELECT dolt_checkout('side');
+UPDATE t SET a='fish' WHERE id=1; SELECT dolt_commit('-am','fish');
+SELECT dolt_checkout('main'); BEGIN;
+SELECT dolt_merge('side','--no-ff','-m','main fold');
+SELECT dolt_conflicts_resolve('--ours','t');
+UPDATE t SET a='cat' WHERE id=1;
+UPDATE t SET a='left' WHERE id=2;
+ALTER TABLE t ADD COLUMN extra INT;
+UPDATE t SET extra=7 WHERE id=2;
+SELECT dolt_commit('-am','main resolution'); COMMIT;
+SELECT dolt_checkout('side'); BEGIN;
+SELECT dolt_merge('dog_tip','--no-ff','-m','side fold');
+SELECT dolt_conflicts_resolve('--ours','t');
+UPDATE t SET a='$resolution' WHERE id=1;
+UPDATE t SET a='right' WHERE id=3;
+SELECT dolt_commit('-am','side resolution'); COMMIT;"
+  for dir in forward reverse; do
+    checkout=main target=side
+    if [ "$dir" = reverse ]; then checkout=side target=main; fi
+    script="$setup
+SELECT dolt_checkout('$checkout');
+BEGIN;
+SELECT dolt_merge('$target');
+SELECT concat('C|',count(*)) FROM dolt_conflicts;"
+    if [ "$resolution" = cat ]; then
+      script+="
+SELECT concat('R|',id,'|',a,'|',coalesce(extra,0)) FROM t ORDER BY id;"
+      check_virtual_base "schema_after_conflicted_base_$dir" "$script
+ROLLBACK;" $'C|0\nR|1|cat|0\nR|2|left|7\nR|3|right|0' 1
+    else
+      script+="
+SELECT concat('R|',base_a,'|',our_a,'|',their_a) FROM dolt_conflicts_t;"
+      expected=$'C|1\nR|cat|cat|fish'
+      if [ "$dir" = reverse ]; then expected=$'C|1\nR|cat|fish|cat'; fi
+      check_virtual_base "schema_after_conflicted_base_disagrees_$dir" "$script
+ROLLBACK;" "$expected" 1
+    fi
+  done
+done
 
 vc_oracle_finish

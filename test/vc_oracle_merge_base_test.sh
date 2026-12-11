@@ -207,6 +207,49 @@ oracle_in_set "criss_cross_c_d" "$CRISS_CROSS" "'C'" "'D'" "a1 b1"
 oracle_in_set "criss_cross_d_c" "$CRISS_CROSS" "'D'" "'C'" "a1 b1"
 oracle "criss_cross_c_c" "$CRISS_CROSS" "'C'" "'C'"
 
+echo "--- dolt_merge_bases ---"
+
+plural="$CRISS_CROSS
+SELECT concat('B|',message) FROM (
+  SELECT merge_base, row_number() OVER () AS rn FROM dolt_merge_bases('C','D')
+) b JOIN dolt_log l ON b.merge_base=l.commit_hash ORDER BY rn;
+SELECT concat('B|',message) FROM (
+  SELECT merge_base, row_number() OVER () AS rn FROM dolt_merge_bases('D','C')
+) b JOIN dolt_log l ON b.merge_base=l.commit_hash ORDER BY rn;
+SELECT concat('B|',count(*)) FROM dolt_merge_bases(dolt_hashof(upper('c')),dolt_hashof('D'));
+SELECT concat('B|',merge_base=dolt_hashof('C')) FROM dolt_merge_bases('HEAD','C');
+SELECT concat('B|',merge_base=dolt_hashof('A')) FROM dolt_merge_bases('C~1','D');
+SELECT concat('B|',count(*)) FROM dolt_merge_bases(NULL,'D');
+SELECT concat('B|',count(*)) FROM dolt_merge_bases('C',NULL);"
+plural_dir="$TMPROOT/plural"
+mkdir -p "$plural_dir/dt"
+vc_oracle_run_doltlite_script "$plural_dir/db" "$plural_dir/dl.out" \
+  "$plural_dir/dl.err" "$plural"
+plural_dl_rc=$?
+# Dolt tracks author and committer dates separately.
+plural_dolt=$(vc_oracle_translate_for_dolt "$plural" | sed 's/dolt_hashof(/hashof(/g' | awk -F"'" '
+  /CALL dolt_commit.*--date/ { printf "SET dolt_committer_date = \047%s\047;\n", $8 }
+  { print }
+')
+vc_oracle_run_dolt_script "$plural_dir/dt" "$plural_dir/dt.out" \
+  "$plural_dir/dt.err" "$plural_dolt" -r csv
+plural_dt_rc=$?
+vc_oracle_assert_match plural_execution "$plural_dl_rc/$plural_dt_rc" "0/0"
+plural_dl=$(tr -d '\r' < "$plural_dir/dl.out" | grep '^B|')
+plural_dt=$(tr -d '"\r' < "$plural_dir/dt.out" | grep '^B|')
+vc_oracle_assert_match plural_reference "$plural_dt" \
+  $'B|a1\nB|b1\nB|a1\nB|b1\nB|2\nB|1\nB|1\nB|0\nB|0'
+vc_oracle_assert_match plural_results "$plural_dl" "$plural_dt"
+
+vc_oracle_error plural_unknown_ref "$CRISS_CROSS
+SELECT * FROM dolt_merge_bases('C','nope');"
+vc_oracle_error plural_non_text "$CRISS_CROSS
+SELECT * FROM dolt_merge_bases(1,'D');"
+vc_oracle_error plural_one_arg "$CRISS_CROSS
+SELECT * FROM dolt_merge_bases('C');"
+vc_oracle_error plural_three_args "$CRISS_CROSS
+SELECT * FROM dolt_merge_bases('C','D','A');"
+
 CRISS_CROSS_REV="
 CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
 INSERT INTO t VALUES (1, 10);

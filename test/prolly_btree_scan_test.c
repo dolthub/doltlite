@@ -1986,6 +1986,288 @@ static void testSingleLeafIndexMovetoFast(void){
   dlTestRemoveDb(zDb);
 }
 
+/* -------------------------------------------------------------------------
+** 12. Repeated stationary SortKey OP_Column, ephemeral autoindex OR-index
+**     queries (including overflow keys), BtCursor cache-line-0 layout,
+**     sqlite3BtreeCursorHasMoved on Prolly/Orig/fake cursors, and
+**     sqlite3BtreePayloadFetchWithSize (both cold nSize==0 and warm nSize!=0).
+** ------------------------------------------------------------------------- */
+static void testOrIndexSortKeyAndCursorLayout(void){
+  char zDb[256];
+  char zStockDb[256];
+  sqlite3 *db = 0;
+  int i;
+
+  /* 12a. Verify BtCursor cache-line-0 layout invariants. */
+  check("layout: eState at offset 0", offsetof(BtCursor, eState)==0);
+  check("layout: pCurOps in cache line 0",
+        offsetof(BtCursor, pCurOps) + sizeof(void*) <= 64);
+  check("layout: pOrigCursor in cache line 0",
+        offsetof(BtCursor, pOrigCursor) + sizeof(void*) <= 64);
+  check("hasMoved: NULL returns 0", sqlite3BtreeCursorHasMoved(0)==0);
+  check("hasMoved: fake valid cursor returns 0",
+        sqlite3BtreeCursorHasMoved(sqlite3BtreeFakeValidCursor())==0);
+  {
+    u32 amt = 99, sz = 99;
+    check("fetchWithSize: NULL returns 0",
+          sqlite3BtreePayloadFetchWithSize(0, &amt, &sz)==0);
+  }
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_orindex_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  snprintf(zStockDb, sizeof(zStockDb), "%s/prolly_scan_stock_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  dlTestRemoveDb(zStockDb);
+  check("oridx: open", dlOpenDb(zDb, &db, 0)==SQLITE_OK);
+  if( !db ) return;
+
+  /* 12b. OR-index + ephemeral OpenAutoindex + stationary SortKey outer cursor. */
+  check("oridx: schema", dlExecSql(db,
+    "CREATE TABLE t1(a INT, b INT, c TEXT, d BLOB, e REAL);"
+    "CREATE INDEX t1ac ON t1(a, c);"
+    "CREATE INDEX t1ad ON t1(a DESC, b);"
+    "CREATE TABLE x1(p INT, q INT);"
+    "CREATE TABLE x2(u INT);"
+    "CREATE TABLE x3(v INT);"
+    "BEGIN;")==SQLITE_OK);
+  for(i=1; i<=80; i++){
+    char zSql[256];
+    snprintf(zSql, sizeof(zSql),
+      "INSERT INTO t1 VALUES(%d, %d, 's%03d', X'%04x', %d.5);"
+      "INSERT INTO x1 VALUES(%d, %d);",
+      i%20, i%10, i, i, i, i%20, i%10);
+    check("oridx: seed t1/x1", dlExecSql(db, zSql)==SQLITE_OK);
+  }
+  check("oridx: seed x2/x3", dlExecSql(db,
+    "INSERT INTO x2 VALUES(1),(3),(5),(7),(9);"
+    "INSERT INTO x3 VALUES(2),(3),(6),(7),(11);"
+    "INSERT INTO t1 VALUES(NULL, 1, NULL, NULL, NULL);"
+    "COMMIT;")==SQLITE_OK);
+
+  /* Query using ephemeral autoindex + stationary SortKey OP_Column repeated
+  ** across every inner iteration; compare against NOT INDEXED full scan. */
+  {
+    const char *zQIdx =
+      "SELECT count(*) FROM t1, x1, x2, x3 "
+      "WHERE t1.a=x1.p AND t1.b=x1.q "
+      "AND (t1.a=x2.u OR t1.a=x3.v);";
+    const char *zQScan =
+      "SELECT count(*) FROM t1 NOT INDEXED, x1 NOT INDEXED, x2, x3 "
+      "WHERE t1.a=x1.p AND t1.b=x1.q "
+      "AND (t1.a=x2.u OR t1.a=x3.v);";
+    i64 cIdx = dlQueryInt64(db, zQIdx, -1);
+    i64 cScan = dlQueryInt64(db, zQScan, -2);
+    checkI64("oridx: indexed == scan", cIdx, cScan);
+    check("oridx: non-zero count", cIdx > 0);
+  }
+
+  /* 12c. Multi-access stationary SortKey covering index: 1st (SortKey),
+  ** 2nd (reconstruct+cache), 3rd+ (cache hit), plus typeof() / OP_IsType. */
+  {
+    const char *zQ =
+      "SELECT sum(t1.a + t1.a + t1.a + length(t1.c) + (typeof(t1.a)='integer') "
+      "           + (typeof(t1.c)='text')) "
+      "FROM t1 INDEXED BY t1ac WHERE t1.a BETWEEN 1 AND 15;";
+    const char *zRef =
+      "SELECT sum(t1.a + t1.a + t1.a + length(t1.c) + (typeof(t1.a)='integer') "
+      "           + (typeof(t1.c)='text')) "
+      "FROM t1 NOT INDEXED WHERE t1.a BETWEEN 1 AND 15;";
+    checkI64("sortkey multi-col: indexed == ref",
+             dlQueryInt64(db, zQ, -1), dlQueryInt64(db, zRef, -2));
+    checkI64("sortkey desc multi-col",
+             dlQueryInt64(db,
+               "SELECT sum(a+b+a+b) FROM t1 INDEXED BY t1ad WHERE a>=5;", -1),
+             dlQueryInt64(db,
+               "SELECT sum(a+b+a+b) FROM t1 NOT INDEXED WHERE a>=5;", -2));
+  }
+
+  /* 12d. Large overflow keys (>4KB) on ephemeral autoindex (OP_IdxGT/GE/LT/LE
+  ** overflow helper doltliteVdbeIdxKeyCompareOverflow) AND Prolly index. */
+  check("ovf_idx: setup", dlExecSql(db,
+    "CREATE TABLE ovf_a(k TEXT, v INT);"
+    "CREATE TABLE ovf_b(k TEXT, w INT);"
+    "INSERT INTO ovf_a VALUES"
+    " (printf('k1_%05000d', 1), 10),"
+    " (printf('k2_%05000d', 2), 20),"
+    " (printf('k3_%05000d', 3), 30);"
+    "INSERT INTO ovf_b VALUES"
+    " (printf('k1_%05000d', 1), 100),"
+    " (printf('k2_%05000d', 2), 200),"
+    " (printf('k4_%05000d', 4), 400);")==SQLITE_OK);
+  {
+    const char *zOvfAuto =
+      "SELECT sum(ovf_a.v + ovf_b.w) FROM ovf_a JOIN ovf_b ON ovf_a.k=ovf_b.k;";
+    check("ovf_idx: uses OpenAutoindex",
+          explainHasOpcode(db, zOvfAuto, "OpenAutoindex")==1);
+    checkI64("ovf_idx: autoindex join sum", dlQueryInt64(db, zOvfAuto, -1), 330);
+    check("ovf_idx: create prolly idx",
+          dlExecSql(db, "CREATE INDEX ovf_ak ON ovf_a(k);")==SQLITE_OK);
+    checkI64("ovf_idx: prolly idx range",
+             dlQueryInt64(db,
+               "SELECT sum(v) FROM ovf_a INDEXED BY ovf_ak "
+               "WHERE k>=printf('k1_%05000d', 1) AND k<=printf('k2_%05000d', 2);", -1),
+             30);
+  }
+
+  /* 12e. TEMP table (origBtreeVtOps) exercises origCursor paths for
+  ** HasMoved, PayloadFetchWithSize (nSize==0 cold & nSize!=0 warm, plus
+  ** overflow row), IntegerKey, SqlRowid, PayloadSize, Payload, PayloadFetch. */
+  check("orig_cur: temp table", dlExecSql(db,
+    "CREATE TEMP TABLE tt(id INTEGER PRIMARY KEY, big TEXT);"
+    "INSERT INTO tt VALUES(1, 'hello'), (2, printf('%06000d', 2)), (3, 'world');"
+    "CREATE INDEX temp.tt_big ON tt(big);")==SQLITE_OK);
+  checkI64("orig_cur: temp idx query",
+           dlQueryInt64(db,
+             "SELECT sum(id) FROM temp.tt INDEXED BY tt_big WHERE big>='a';", -1),
+           4);
+
+  /* Direct BtCursor API probe on BOTH main (Prolly) and temp (Orig) btrees. */
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  {
+    int iDb;
+    for(iDb=0; iDb<2; iDb++){
+      Btree *pBt = db->aDb[iDb].pBt;
+      Table *pTab = sqlite3FindTable(db, iDb==0 ? "t1" : "tt",
+                                     iDb==0 ? "main" : "temp");
+      BtCursor *pC1 = 0, *pC2 = 0;
+      int res = 0, rc;
+      u32 amt1 = 0, sz1 = 0, amt2 = 0, sz2 = 0;
+      const void *p1 = 0, *p2 = 0;
+      u8 buf[32];
+      char tag[32];
+      sqlite3_snprintf(sizeof(tag), tag, iDb==0 ? "prolly" : "orig");
+      check(tag, pBt!=0 && pTab!=0);
+      if( !pBt || !pTab ) continue;
+      pC1 = sqlite3_malloc(sqlite3BtreeCursorSize());
+      pC2 = sqlite3_malloc(sqlite3BtreeCursorSize());
+      check(tag, pC1!=0 && pC2!=0);
+      if( !pC1 || !pC2 ){
+        sqlite3_free(pC1);
+        sqlite3_free(pC2);
+        continue;
+      }
+      rc = sqlite3BtreeBeginTrans(pBt, 1, 0);
+      check(tag, rc==SQLITE_OK);
+      sqlite3BtreeCursorZero(pC1);
+      sqlite3BtreeCursorZero(pC2);
+      rc = sqlite3BtreeCursor(pBt, pTab->tnum, BTREE_WRCSR, 0, pC1);
+      check(tag, rc==SQLITE_OK);
+      rc = sqlite3BtreeCursor(pBt, pTab->tnum, BTREE_WRCSR, 0, pC2);
+      check(tag, rc==SQLITE_OK);
+      /* Before positioning: HasMoved must be true (CURSOR_INVALID). */
+      check(tag, sqlite3BtreeCursorHasMoved(pC1)!=0);
+
+      rc = sqlite3BtreeFirst(pC1, &res);
+      check(tag, rc==SQLITE_OK && res==0);
+      check(tag, sqlite3BtreeCursorHasMoved(pC1)==0);
+      check(tag, sqlite3BtreeIntegerKey(pC1) >= 1);
+      check(tag, sqlite3BtreeSqlRowid(pC1) == sqlite3BtreeIntegerKey(pC1));
+
+      /* 1st PayloadFetchWithSize: cold (Prolly slow / Orig info.nSize==0). */
+      p1 = sqlite3BtreePayloadFetchWithSize(pC1, &amt1, &sz1);
+      check(tag, p1!=0 && sz1>0 && amt1>0 && amt1<=sz1);
+      /* 2nd PayloadFetchWithSize on same row: warm (Prolly cached / Orig nSize!=0). */
+      p2 = sqlite3BtreePayloadFetchWithSize(pC1, &amt2, &sz2);
+      check(tag, p2!=0 && sz2==sz1 && amt2==amt1);
+      check(tag, sqlite3BtreePayloadSize(pC1)==sz1);
+      {
+        u32 amt3 = 0;
+        const void *p3 = sqlite3BtreePayloadFetch(pC1, &amt3);
+        check(tag, p3!=0 && amt3==amt1);
+      }
+      memset(buf, 0, sizeof(buf));
+      check(tag, sqlite3BtreePayload(pC1, 0, amt1<sizeof(buf)?amt1:sizeof(buf), buf)==SQLITE_OK);
+      check(tag, memcmp(buf, p1, amt1<sizeof(buf)?amt1:sizeof(buf))==0);
+
+      /* Advance to row 2 (for temp.tt this is the 6000-byte overflow row!). */
+      rc = sqlite3BtreeNext(pC1, 0);
+      check(tag, rc==SQLITE_OK);
+      p1 = sqlite3BtreePayloadFetchWithSize(pC1, &amt1, &sz1);
+      check(tag, p1!=0 && sz1>0 && amt1>0 && amt1<=sz1);
+      if( iDb==1 ){
+        check("orig: overflow row amt < sz", amt1 < sz1 && sz1 > 5000);
+      }
+
+      /* Mutate via pC2 so pC1 moves (CURSOR_REQUIRESEEK) -> HasMoved != 0. */
+      rc = sqlite3BtreeFirst(pC2, &res);
+      check(tag, rc==SQLITE_OK && res==0);
+      rc = sqlite3BtreeDelete(pC2, 0);
+      check(tag, rc==SQLITE_OK);
+      check(tag, sqlite3BtreeCursorHasMoved(pC1)!=0);
+
+      sqlite3BtreeCloseCursor(pC2);
+      sqlite3BtreeCloseCursor(pC1);
+      sqlite3_free(pC2);
+      sqlite3_free(pC1);
+      sqlite3BtreeRollback(pBt, SQLITE_OK, 0);
+    }
+  }
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+
+  /* 12f. OOM during OP_IdxGT overflow comparison and stationary SortKey fallback. */
+  {
+    int failAt;
+    int hitOom = 0;
+    for(failAt=1; failAt<=40; failAt++){
+      int rc;
+      gFailNextAlloc = failAt;
+      rc = stepErrorCode(db,
+        "SELECT count(*) FROM ovf_a JOIN ovf_b ON ovf_a.k=ovf_b.k;");
+      gFailNextAlloc = 0;
+      if( rc==SQLITE_NOMEM ){
+        hitOom = 1;
+      }else if( rc==SQLITE_DONE ){
+        break;
+      }
+    }
+    check("oridx_oom: hit NOMEM and recovered", hitOom);
+    checkI64("oridx_oom: intact after OOM",
+             dlQueryInt64(db,
+               "SELECT sum(ovf_a.v + ovf_b.w) FROM ovf_a JOIN ovf_b ON ovf_a.k=ovf_b.k;",
+               -1),
+             330);
+  }
+
+  /* 12g. OP_IdxGT fallback to PayloadFetchWithSize under OOM (NOCASE + NUL
+  ** forces Prolly CachedIndexKeyCompare -> SQLITE_NOTFOUND, then OOM hits
+  ** pPay==0 -> SQLITE_NOMEM cleanly). */
+  check("idx_oom: setup", dlExecSql(db,
+    "CREATE TABLE tn(id INT PRIMARY KEY, s TEXT COLLATE NOCASE);"
+    "CREATE INDEX tns ON tn(s);"
+    "INSERT INTO tn VALUES(1, 'a'||char(0)||'b'), (2, 'a'||char(0)||'c'),"
+    " (3, 'b'||char(0)||'d');")==SQLITE_OK);
+  {
+    int failAt;
+    int hitOom = 0;
+    for(failAt=1; failAt<=30; failAt++){
+      int rc;
+      gFailNextAlloc = failAt;
+      rc = stepErrorCode(db,
+        "SELECT id FROM tn INDEXED BY tns "
+        "WHERE s>=('a'||char(0)||'a') AND s<=('b'||char(0)||'z');");
+      gFailNextAlloc = 0;
+      if( rc==SQLITE_NOMEM ){
+        hitOom = 1;
+      }else if( rc==SQLITE_DONE ){
+        break;
+      }
+    }
+    check("idx_oom: hit NOMEM and recovered", hitOom);
+    checkI64("idx_oom: exact rows after OOM",
+             dlQueryInt64(db,
+               "SELECT count(*) FROM tn INDEXED BY tns "
+               "WHERE s>=('a'||char(0)||'a') AND s<=('b'||char(0)||'z');", -1),
+             3);
+  }
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+  dlTestRemoveDb(zStockDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -2006,6 +2288,7 @@ int main(void){
   testFlushPendingForCountOom();
   testCountEqPrefixInLeaf();
   testSorterDirectAndZeroCopy();
+  testOrIndexSortKeyAndCursorLayout();
   testRealSorterRadix();
   testRenderNumFastIntDouble();
   testSingleLeafIndexMovetoFast();

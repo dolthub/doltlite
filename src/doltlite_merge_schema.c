@@ -1053,12 +1053,11 @@ int schemaUniqueSideChoice(
   return rc==SQLITE_NOMEM ? rc : SQLITE_OK;
 }
 
-static int schemaKeyIndexesSame(Table *pA, Table *pB, u8 idxType){
-  Index *pLeft, *pRight;
+int schemaPrimaryKeySame(Table *pA, Table *pB){
+  Index *pLeft = sqlite3PrimaryKeyIndex(pA);
+  Index *pRight = sqlite3PrimaryKeyIndex(pB);
   int i;
-  for(pLeft=pA->pIndex; pLeft && pLeft->idxType!=idxType; pLeft=pLeft->pNext);
-  for(pRight=pB->pIndex; pRight && pRight->idxType!=idxType;
-      pRight=pRight->pNext);
+  if( HasRowid(pA)!=HasRowid(pB) || pA->iPKey!=pB->iPKey ) return 0;
   if( !pLeft || !pRight ) return pLeft==pRight;
   if( pLeft->nKeyCol!=pRight->nKeyCol
    || pLeft->onError!=pRight->onError ) return 0;
@@ -1100,8 +1099,7 @@ static int schemaTablesSame(Table *pA, Table *pB){
       return 0;
     }
   }
-  return schemaKeyIndexesSame(pA, pB, SQLITE_IDXTYPE_PRIMARYKEY)
-      && schemaUniqueIndexesSame(pA, pB);
+  return schemaPrimaryKeySame(pA, pB) && schemaUniqueIndexesSame(pA, pB);
 }
 
 /* The same table can be spelled two ways: case, spacing, or a key declared
