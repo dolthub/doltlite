@@ -1380,6 +1380,16 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
       int len = skf.nData;
       pDest->n = len;
       pDest->enc = encoding;
+      if( (pOp->p5 & OPFLAG_EPHEM_OK)!=0
+       && !skf.desc && skf.nEnc==len && skf.pEnc!=0 ){
+        if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) return SQLITE_TOOBIG;
+        assert( skf.pEnc[len]==0 && skf.pEnc[len+1]==0 );
+        pDest->z = (char*)skf.pEnc;
+        pDest->flags = skf.eType==SORTKEY_TEXT
+                     ? (MEM_Str|MEM_Ephem|MEM_Term)
+                     : (MEM_Blob|MEM_Ephem);
+        return SQLITE_OK;
+      }
       if( pDest->szMalloc < len+2 ){
         if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) return SQLITE_TOOBIG;
         pDest->flags = MEM_Null;
@@ -4982,12 +4992,21 @@ op_column_restart:
             break;
           }
           if( (pOp->p5 & OPFLAG_EPHEM_OK)!=0
-           && pC->eCurType==CURTYPE_BTREE
-           && (t & 1)==0 ){
-            if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) goto too_big;
-            pDest->z = (char*)zData;
-            pDest->flags = MEM_Blob|MEM_Ephem;
-            break;
+           && pC->eCurType==CURTYPE_BTREE ){
+            if( (t & 1)==0 ){
+              if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) goto too_big;
+              pDest->z = (char*)zData;
+              pDest->flags = MEM_Blob|MEM_Ephem;
+              break;
+            }
+            if( pOp[1].opcode==OP_AggStep1 || pOp[1].opcode==OP_AggStep
+             || (pOp[1].opcode==OP_CollSeq
+                 && (pOp[2].opcode==OP_AggStep1 || pOp[2].opcode==OP_AggStep)) ){
+              if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) goto too_big;
+              pDest->z = (char*)zData;
+              pDest->flags = MEM_Str|MEM_Ephem;
+              break;
+            }
           }
           if( len>4000 && (t & 1)!=0
            && pC->eCurType==CURTYPE_BTREE && pC->pKeyInfo==0 ){
@@ -7050,7 +7069,7 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
   sqlite3_search_count++;
 #endif
 #ifdef DOLTLITE_PROLLY
-  if( !pC->isTable && !eqOnly && oc==OP_SeekGE && res>0 && r.eqSeen==0
+  if( !pC->isTable && !pC->isEphemeral && oc==OP_SeekGE && res>0
    && pOp[1].opcode==OP_IdxGT
    && pOp[1].p1==pOp->p1
    && pOp[1].p3==pOp->p3
@@ -7059,8 +7078,12 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
   ){
     VdbeBranchTaken(0, 2);
     pOp++;
-    VdbeBranchTaken(1, 2);
-    goto jump_to_p2;
+    if( r.eqSeen==0 ){
+      VdbeBranchTaken(1, 2);
+      goto jump_to_p2;
+    }
+    VdbeBranchTaken(0, 2);
+    break;
   }
 #endif
   if( oc>=OP_SeekGE ){  assert( oc==OP_SeekGE || oc==OP_SeekGT );

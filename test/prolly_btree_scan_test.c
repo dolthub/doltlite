@@ -2268,6 +2268,314 @@ static void testOrIndexSortKeyAndCursorLayout(void){
   dlTestRemoveDb(zStockDb);
 }
 
+static void udfAggStep(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  int *pSum = (int*)sqlite3_aggregate_context(ctx, (int)sizeof(int));
+  (void)argc;
+  if( pSum && sqlite3_value_type(argv[0])!=SQLITE_NULL ){
+    *pSum += sqlite3_value_bytes(argv[0]);
+  }
+}
+static void udfAggFinal(sqlite3_context *ctx){
+  int *pSum = (int*)sqlite3_aggregate_context(ctx, 0);
+  sqlite3_result_int(ctx, pSum ? *pSum : 0);
+}
+
+static int w3bQueryRow(sqlite3 *db, const char *zSql, char *zBuf, int nBuf){
+  sqlite3_stmt *pStmt = 0;
+  int rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
+  int pos = 0, i, nCol;
+  zBuf[0] = 0;
+  if( rc!=SQLITE_OK ) return rc;
+  rc = sqlite3_step(pStmt);
+  if( rc==SQLITE_ROW ){
+    nCol = sqlite3_column_count(pStmt);
+    for(i=0; i<nCol && pos<nBuf-1; i++){
+      const char *z = (const char*)sqlite3_column_text(pStmt, i);
+      if( i>0 && pos<nBuf-1 ) zBuf[pos++] = '|';
+      sqlite3_snprintf(nBuf - pos, zBuf + pos, "%s", z ? z : "<NULL>");
+      pos += (int)strlen(zBuf + pos);
+    }
+    rc = SQLITE_OK;
+  }else if( rc==SQLITE_DONE ){
+    rc = SQLITE_OK;
+  }
+  sqlite3_finalize(pStmt);
+  return rc;
+}
+
+static void testWave3bDdlAndSingleLeafAndEphemAgg(void){
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/test_prolly_wave3b.db";
+  sqlite3 *db = 0;
+  char aBuf[512], bBuf[512];
+
+  dlTestRemoveDb(zDb);
+  check("w3b: open", sqlite3_open(zDb, &db)==SQLITE_OK);
+
+  /* 1. In-place DDL tnum remap + unchanged schemaHash reuse + ALTER/DROP. */
+  check("w3b: ddl create t1..t3", dlExecSql(db,
+    "CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT, s TEXT);"
+    "CREATE INDEX t1_a ON t1(a, s);"
+    "INSERT INTO t1 VALUES(1, 10, 'alpha'), (2, 20, 'beta');"
+    "CREATE TABLE t2(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;"
+    "CREATE INDEX t2_v ON t2(v);"
+    "INSERT INTO t2 VALUES('k1', 100), ('k2', 200);"
+    "CREATE TABLE t3(id INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT);"
+    "INSERT INTO t3(x) VALUES('one'), ('two');"
+    "CREATE VIEW v1 AS SELECT a, s FROM t1 WHERE a>=10;"
+    "CREATE INDEX t1_s ON t1(s);")==SQLITE_OK);
+  checkI64("w3b: ddl t1 count", dlQueryInt64(db, "SELECT count(*) FROM t1 INDEXED BY t1_a WHERE a>=10;", -1), 2);
+  checkI64("w3b: ddl t2 sum", dlQueryInt64(db, "SELECT sum(v) FROM t2 INDEXED BY t2_v WHERE v>=100;", -1), 300);
+  checkI64("w3b: ddl t3 seq", dlQueryInt64(db, "SELECT seq FROM sqlite_sequence WHERE name='t3';", -1), 2);
+  checkI64("w3b: ddl v1 count", dlQueryInt64(db, "SELECT count(*) FROM v1;", -1), 2);
+
+  /* ALTER TABLE exercises schemaHash mismatch + re-canonicalization + remap,
+  ** including non-canonical whitespace SQL where addColOffset shifts or falls back. */
+  check("w3b: alter add col", dlExecSql(db,
+    "ALTER TABLE t1 ADD COLUMN z TEXT DEFAULT 'hi';"
+    "ALTER TABLE t1 RENAME TO t1r;")==SQLITE_OK);
+  check("w3b: alter data",
+    w3bQueryRow(db, "SELECT s||':'||z FROM t1r INDEXED BY t1_a WHERE a=20;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "beta:hi")==0);
+  check("w3b: noncanon addColOffset sync", dlExecSql(db,
+    "CREATE TABLE  t_nc1 ( a   INT ,  b   TEXT );"
+    "INSERT INTO t_nc1 VALUES(1, 'x');"
+    "ALTER TABLE t_nc1 ADD COLUMN c INT DEFAULT 7;"
+    "CREATE TABLE  t_nc2 ( k  INT  PRIMARY KEY )  WITHOUT  ROWID;"
+    "INSERT INTO t_nc2 VALUES(2);"
+    "ALTER TABLE t_nc2 ADD COLUMN v INT DEFAULT 9;"
+    "CREATE INDEX t_nc1_z ON t_nc1(b);"
+    "CREATE INDEX t_nc1_a ON t_nc1(a);")==SQLITE_OK);
+  check("w3b: noncanon alter values",
+    w3bQueryRow(db, "SELECT a,b,c FROM t_nc1;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "1|x|7")==0
+    && w3bQueryRow(db, "SELECT k,v FROM t_nc2;", bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(bBuf, "2|9")==0);
+  check("w3b: drop view/idx/tab", dlExecSql(db,
+    "DROP VIEW v1; DROP INDEX t1_s; DROP TABLE t3; DROP TABLE t_nc1; DROP TABLE t_nc2;")==SQLITE_OK);
+  check("w3b: integrity after ddl",
+    w3bQueryRow(db, "PRAGMA integrity_check;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "ok")==0);
+
+  /* Fallback paths for commitPhaseTwoRemapSchemaInPlace:
+  ** writable_schema, PRAGMA schema_version, virtual table, ATTACH (nDb>2). */
+  check("w3b: writable_schema fallback", dlExecSql(db,
+    "PRAGMA writable_schema=ON;"
+    "CREATE TABLE t_ws(id INT);"
+    "PRAGMA writable_schema=OFF;")==SQLITE_OK);
+  check("w3b: schema_version fallback", dlExecSql(db,
+    "PRAGMA schema_version=999;"
+    "CREATE TABLE t_sv(id INT);")==SQLITE_OK);
+  check("w3b: attach nDb>2 fallback", dlExecSql(db,
+    "ATTACH ':memory:' AS aux;"
+    "CREATE TABLE t_aux(id INT);"
+    "DETACH aux;")==SQLITE_OK);
+  check("w3b: vtab fallback", dlExecSql(db,
+    "CREATE VIRTUAL TABLE vt1 USING fts5(body);"
+    "INSERT INTO vt1 VALUES('hello world');"
+    "CREATE TABLE t_after_vt(id INT);"
+    "DROP TABLE vt1;")==SQLITE_OK);
+  check("w3b: integrity after fallbacks",
+    w3bQueryRow(db, "PRAGMA integrity_check;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "ok")==0);
+
+  /* 2. Direct tableMovetoSingleLeafInt probe (hit, miss <first, between, >last,
+  ** non-autocommit recordAppendSeekFloor, and pending-mutation fallback). */
+  check("w3b: single-leaf tbl setup", dlExecSql(db,
+    "CREATE TABLE sl_t(id INTEGER PRIMARY KEY, val TEXT);"
+    "INSERT INTO sl_t VALUES(10,'a'),(20,'b'),(30,'c'),(40,'d'),(50,'e');")==SQLITE_OK);
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  {
+    Btree *pBt = db->aDb[0].pBt;
+    Table *pTab = sqlite3FindTable(db, "sl_t", "main");
+    BtCursor *pCur = sqlite3_malloc(sqlite3BtreeCursorSize());
+    int res = 0;
+    check("w3b: sl_t lookup", pBt!=0 && pTab!=0 && pCur!=0);
+    if( pBt && pTab && pCur ){
+      sqlite3BtreeCursorZero(pCur);
+      check("w3b: sl_t begin", sqlite3BtreeBeginTrans(pBt, 0, 0)==SQLITE_OK);
+      check("w3b: sl_t open", sqlite3BtreeCursor(pBt, pTab->tnum, 0, 0, pCur)==SQLITE_OK);
+      /* Prime single leaf via First, then probe single-leaf fast path. */
+      check("w3b: sl_t first", sqlite3BtreeFirst(pCur, &res)==SQLITE_OK && res==0);
+      check("w3b: sl_t hit 10", sqlite3BtreeTableMoveto(pCur, 10, 0, &res)==SQLITE_OK && res==0 && sqlite3BtreeIntegerKey(pCur)==10);
+      check("w3b: sl_t hit 30", sqlite3BtreeTableMoveto(pCur, 30, 0, &res)==SQLITE_OK && res==0 && sqlite3BtreeIntegerKey(pCur)==30);
+      check("w3b: sl_t hit 50", sqlite3BtreeTableMoveto(pCur, 50, 0, &res)==SQLITE_OK && res==0 && sqlite3BtreeIntegerKey(pCur)==50);
+      check("w3b: sl_t miss <first", sqlite3BtreeTableMoveto(pCur, 5, 0, &res)==SQLITE_OK && res==1 && sqlite3BtreeIntegerKey(pCur)==10);
+      check("w3b: sl_t miss mid", sqlite3BtreeTableMoveto(pCur, 25, 0, &res)==SQLITE_OK && res==1 && sqlite3BtreeIntegerKey(pCur)==30);
+      check("w3b: sl_t miss >last", sqlite3BtreeTableMoveto(pCur, 60, 0, &res)==SQLITE_OK && res==-1 && sqlite3BtreeIntegerKey(pCur)==50);
+      sqlite3BtreeCloseCursor(pCur);
+      sqlite3BtreeCommit(pBt);
+    }
+    sqlite3_free(pCur);
+  }
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+  /* Non-autocommit >last miss (hits recordAppendSeekFloor) + pending fallback. */
+  check("w3b: sl_t txn miss+mut", dlExecSql(db,
+    "BEGIN;"
+    "SELECT count(*) FROM sl_t WHERE id IN (10, 60);"
+    "INSERT INTO sl_t VALUES(60, 'f');"
+    "COMMIT;")==SQLITE_OK);
+  checkI64("w3b: sl_t count after insert", dlQueryInt64(db, "SELECT count(*) FROM sl_t WHERE id=60;", -1), 1);
+
+  /* 3. Variable-length indexMovetoSingleLeafInt1, 9B SORTKEY_NUM compare,
+  ** iField==0||1 SortKey extraction, trailing-rowid IdxRowid, and mixed types. */
+  check("w3b: varlen+fp+star setup", dlExecSql(db,
+    "CREATE TABLE d1(beta INT, content TEXT, rate REAL, bin BLOB);"
+    "CREATE INDEX d1_bc ON d1(beta, content);"
+    "CREATE INDEX d1_bb ON d1(beta, bin);"
+    "CREATE INDEX d1_desc ON d1(beta, content DESC);"
+    "CREATE TABLE d2(beta INT, content TEXT, rate REAL, bin BLOB);"
+    "CREATE INDEX d2_b ON d2(beta);"
+    "INSERT INTO d1 VALUES"
+    " (1, 'c-01', 1.5, X'0102'),"
+    " (2, '', 2.25, X'0003'),"
+    " (2, 'c-02-z', 3.75, X'AABBCC'),"
+    " (3, NULL, 4.0, X''),"
+    " (4, 'nul'||char(0)||'mid', 5.5, X'FFEE'),"
+    " (9007199254740992, 'pow53', 6.0, X'11'),"
+    " (9007199254740993, 'pow53p1', 7.0, X'22');"
+    "INSERT INTO d2 VALUES"
+    " (1, 't-01', 10.5, X'1020'),"
+    " (2, 't-02-a', 20.25, X'0001'),"
+    " (2, 't-02-z', 30.75, X'CAFE'),"
+    " (3, NULL, 40.0, X''),"
+    " (4, 't-04', 50.5, X'BEEF');"
+    "CREATE TABLE fact(k1 INT, k2 INT);"
+    "INSERT INTO fact VALUES (0,0),(1,1),(2,2),(3,3),(4,4),(99,99),"
+    " (9007199254740992,1),(9007199254740993,1);"
+    "CREATE TABLE fp_t(a, b);"
+    "CREATE INDEX fp_ab ON fp_t(a, b);"
+    "INSERT INTO fp_t VALUES"
+    " (NULL, 1.0), (1, 10), (1.5, 2.5), (2.25, NULL), (3.5, 4.5),"
+    " ('str', 9.0), (X'AA', 10.0);")==SQLITE_OK);
+
+  /* Multi-aggregate join: exercises reused temp reg + OP_CollSeq + zero-copy
+  ** SortKey TEXT/BLOB + table row TEXT/BLOB + trailing-rowid OP_IdxRowid. */
+  {
+    const char *zStar =
+      "SELECT count(*), max(d1.content), min(d2.content), "
+      "       sum(d1.rate), avg(d2.rate), total(d1.rate), count(d1.content) "
+      "FROM fact, d1 INDEXED BY d1_bc, d2 INDEXED BY d2_b "
+      "WHERE fact.k1=d1.beta AND fact.k2=d2.beta;";
+    const char *zStarRef =
+      "SELECT count(*), max(d1.content), min(d2.content), "
+      "       sum(d1.rate), avg(d2.rate), total(d1.rate), count(d1.content) "
+      "FROM fact NOT INDEXED, d1 NOT INDEXED, d2 NOT INDEXED "
+      "WHERE fact.k1=d1.beta AND fact.k2=d2.beta;";
+    check("w3b: star agg indexed == ref",
+      w3bQueryRow(db, zStar, aBuf, sizeof(aBuf))==SQLITE_OK
+      && w3bQueryRow(db, zStarRef, bBuf, sizeof(bBuf))==SQLITE_OK
+      && strcmp(aBuf, bBuf)==0);
+  }
+  /* Covering BLOB aggregate + DESC index fallback. */
+  check("w3b: blob agg indexed == ref",
+    w3bQueryRow(db,
+      "SELECT hex(max(d1.bin)), hex(min(d2.bin)) "
+      "FROM fact, d1 INDEXED BY d1_bb, d2 INDEXED BY d2_b "
+      "WHERE fact.k1=d1.beta AND fact.k2=d2.beta;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT hex(max(d1.bin)), hex(min(d2.bin)) "
+      "FROM fact NOT INDEXED, d1 NOT INDEXED, d2 NOT INDEXED "
+      "WHERE fact.k1=d1.beta AND fact.k2=d2.beta;", bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  check("w3b: desc index max",
+    w3bQueryRow(db, "SELECT max(content) FROM d1 INDEXED BY d1_desc WHERE beta=2;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "c-02-z")==0);
+  /* Wide int 2^53 and 2^53+1 must not falsely match each other! */
+  check("w3b: wide int exact 2^53",
+    w3bQueryRow(db, "SELECT content FROM d1 INDEXED BY d1_bc WHERE beta=9007199254740992;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "pow53")==0);
+  check("w3b: wide int exact 2^53+1",
+    w3bQueryRow(db, "SELECT content FROM d1 INDEXED BY d1_bc WHERE beta=9007199254740993;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && strcmp(aBuf, "pow53p1")==0);
+
+  /* fp_t: 9B SORTKEY_NUM compare with mixed types (NULL < NUM < TEXT/BLOB),
+  ** mixed-type single-leaf indexMovetoSingleLeafInt1 (IN probes),
+  ** multi-agg same-reg OP_AggStep, and non-SEEKEQ SeekGE+IdxGT miss. */
+  check("w3b: fp between + istype",
+    w3bQueryRow(db,
+      "SELECT sum(a), sum(b), sum(typeof(a)='real'), sum(typeof(b)='real'), "
+      "       sum(b IS NULL) "
+      "FROM fp_t INDEXED BY fp_ab WHERE a BETWEEN 1 AND 3.5;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT sum(a), sum(b), sum(typeof(a)='real'), sum(typeof(b)='real'), "
+      "       sum(b IS NULL) "
+      "FROM fp_t NOT INDEXED WHERE a BETWEEN 1 AND 3.5;", bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  check("w3b: fp mixed-type single-leaf IN",
+    w3bQueryRow(db,
+      "SELECT count(*), sum(b) FROM fp_t INDEXED BY fp_ab WHERE a IN (0, 1, 2, 99);",
+      aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT count(*), sum(b) FROM fp_t NOT INDEXED WHERE a IN (0, 1, 2, 99);",
+      bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  /* Zero-value mixed-type single-leaf (NULL + INT + TEXT, no REAL) hits
+  ** indexMovetoSingleLeafInt1's generic mixed-first-byte binary search. */
+  check("w3b: mx_t mixed zero-val single-leaf", dlExecSql(db,
+    "CREATE TABLE mx_t(a, b);"
+    "CREATE INDEX mx_ab ON mx_t(a, b);"
+    "INSERT INTO mx_t VALUES (NULL, 1), (1, 10), (3, 30), ('z', 99);")==SQLITE_OK);
+  check("w3b: mx_t IN probes",
+    w3bQueryRow(db,
+      "SELECT count(*), sum(b) FROM mx_t INDEXED BY mx_ab WHERE a IN (0, 1, 2, 3, 99);",
+      aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT count(*), sum(b) FROM mx_t NOT INDEXED WHERE a IN (0, 1, 2, 3, 99);",
+      bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  /* DISTINCT/MIN omits OPFLAG_SEEKEQ so SeekGE+IdxGT fusion handles r.eqSeen==0. */
+  checkI64("w3b: non-seekeq distinct miss",
+    dlQueryInt64(db, "SELECT count(*) FROM (SELECT DISTINCT content FROM d1 INDEXED BY d1_bc WHERE beta=99);", -1), 0);
+  check("w3b: multi-agg same-col + non-seekeq miss",
+    w3bQueryRow(db,
+      "SELECT min(content), max(content), count(content) "
+      "FROM d1 INDEXED BY d1_bc WHERE beta BETWEEN 1 AND 4;", aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT min(content), max(content), count(content) "
+      "FROM d1 NOT INDEXED WHERE beta BETWEEN 1 AND 4;", bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+  {
+    sqlite3_stmt *pStmt = 0;
+    check("w3b: non-seekeq SeekGE+IdxGT prep",
+      sqlite3_prepare_v2(db,
+        "SELECT count(*) FROM d1 INDEXED BY d1_bc WHERE beta>=?1 AND beta<=?1;",
+        -1, &pStmt, 0)==SQLITE_OK && pStmt!=0);
+    if( pStmt ){
+      sqlite3_bind_int(pStmt, 1, 99);
+      check("w3b: non-seekeq miss", sqlite3_step(pStmt)==SQLITE_ROW && sqlite3_column_int(pStmt, 0)==0);
+      sqlite3_reset(pStmt);
+      sqlite3_bind_int(pStmt, 1, 2);
+      check("w3b: non-seekeq hit", sqlite3_step(pStmt)==SQLITE_ROW && sqlite3_column_int(pStmt, 0)==2);
+      sqlite3_finalize(pStmt);
+    }
+  }
+
+  /* Non-whitelisted UDF aggregate + window function (OP_AggInverse). */
+  check("w3b: register udf agg",
+        sqlite3_create_function(db, "my_agg", 1, SQLITE_UTF8, 0,
+                                0, udfAggStep, udfAggFinal)==SQLITE_OK);
+  checkI64("w3b: udf agg covering",
+           dlQueryInt64(db, "SELECT my_agg(content) FROM d1 INDEXED BY d1_bc WHERE beta BETWEEN 1 AND 4;", -1),
+           dlQueryInt64(db, "SELECT my_agg(content) FROM d1 NOT INDEXED WHERE beta BETWEEN 1 AND 4;", -2));
+  check("w3b: window agg inverse",
+    w3bQueryRow(db,
+      "SELECT group_concat(m, ',') FROM ("
+      "  SELECT max(content) OVER (ORDER BY beta, content ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m "
+      "  FROM d1 INDEXED BY d1_bc WHERE beta BETWEEN 1 AND 4"
+      ");", aBuf, sizeof(aBuf))==SQLITE_OK
+    && w3bQueryRow(db,
+      "SELECT group_concat(m, ',') FROM ("
+      "  SELECT max(content) OVER (ORDER BY beta, content ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m "
+      "  FROM d1 NOT INDEXED WHERE beta BETWEEN 1 AND 4"
+      ");", bBuf, sizeof(bBuf))==SQLITE_OK
+    && strcmp(aBuf, bBuf)==0);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -2292,6 +2600,7 @@ int main(void){
   testRealSorterRadix();
   testRenderNumFastIntDouble();
   testSingleLeafIndexMovetoFast();
+  testWave3bDdlAndSingleLeafAndEphemAgg();
 
   return dlTestSummary();
 }
