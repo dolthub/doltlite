@@ -567,7 +567,7 @@ def render_report(
         lines.extend(render_speedtest1(speedtest1))
     lines.extend(render_vc(by_name["vc"]))
     if remote is not None:
-        lines.extend(remote_perf.report(remote).replace(
+        lines.extend(remote_perf.report(remote, collapse_measurements=True).replace(
             "# File remote performance", "## File remote performance", 1
         ).splitlines())
         lines.append("")

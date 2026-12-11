@@ -38,7 +38,11 @@ class NightlyPerformanceReportTest(unittest.TestCase):
                                               [("regression", failure)]*3)
                 self.assertEqual(nightly_report.main(arguments + ["--remote-gates"]), 0)
                 self.assertIn("Nightly result: **FAIL**", output.read_text())
-                self.assertIn("Timing gate: FAIL after 3 attempt(s)", output.read_text())
+                summary = output.read_text().split(
+                    "<summary>Detailed file-remote measurements</summary>", 1
+                )[0]
+                self.assertIn("Timing gate: FAIL after 3 attempt(s)", summary)
+                self.assertIn("| clone_initial | 3000 | FAIL |", summary)
                 self.assertEqual(result.read_text(), "FAIL\n")
 
     def test_new_nightly_runs_cannot_use_ungated_measurements(self):
@@ -131,7 +135,12 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             report = output.read_text()
             self.assertIn("## File remote performance", report)
             self.assertIn("100,000,000 logical payload bytes", report)
-            self.assertIn("pull_fast_forward", report)
+            _, details = report.split(
+                "<details>\n<summary>Detailed file-remote measurements</summary>\n\n", 1
+            )
+            table, _ = details.split("\n\n</details>", 1)
+            self.assertTrue(table.startswith("| Operation | Binary | Median ms |"))
+            self.assertIn("| pull_fast_forward | candidate |", table)
             self.assertIn("No speed thresholds are enforced", report)
             self.assertIn("Nightly result: **PASS**", report)
             self.assertEqual(result.read_text(), "PASS\n")
