@@ -27922,7 +27922,7 @@ static void run_fast_open_lazy_register_vtabs(const char *zPath){
 }
 
 static void run_fast_open_lazy_register_probe(const char *zBase){
-  char zPath[512], zWal[528], zUri[640], zSql[640];
+  char zPath[544], zWal[560], zUri[640], zSql[640];
   sqlite3 *db = 0;
   FILE *fp;
   int rc;
@@ -28055,7 +28055,7 @@ static void run_fast_open_lazy_register_probe(const char *zBase){
   /* Hard-linked store opens read-only via csOpenLoadExistingStore; directory
   ** open fails CANTOPEN; unreadable file with doltlite_engine=sqlite stays non-empty. */
   {
-    char zLink[528], zDir[528], zUnr[528];
+    char zLink[544], zDir[544], zUnr[544];
     snprintf(zPath, sizeof(zPath), "%s_hlink.db", zBase);
     snprintf(zLink, sizeof(zLink), "%s_hlink2.db", zBase);
     snprintf(zDir, sizeof(zDir), "%s_dir", zBase);
