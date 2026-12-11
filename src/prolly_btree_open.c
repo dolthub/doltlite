@@ -976,13 +976,14 @@ static int prollyBtreeOpenImpl(
       chunkStoreGetDefaultBranch(pBt->pStore);
     ProllyHash branchCommit;
     if( !defBranch ) defBranch = "main";
-    p->zBranch = zResolvedBranch ? zResolvedBranch :
-      sqlite3_mprintf("%s", defBranch);
-    zResolvedBranch = 0;
-    if( p->zBranch==0 ){
-      rc = SQLITE_NOMEM;
-      goto open_err;
+    if( zResolvedBranch ){ p->zBranch = zResolvedBranch; zResolvedBranch = 0; }
+    else{
+      size_t nBr = strlen(defBranch);
+      if( (p->zBranch = (char*)sqlite3_malloc64((sqlite3_uint64)nBr + 1))!=0 ){
+        memcpy(p->zBranch, defBranch, nBr + 1);
+      }
     }
+    if( p->zBranch==0 ){ rc = SQLITE_NOMEM; goto open_err; }
 
     if( prollyHashIsEmpty(&p->headCommit)
      && chunkStoreFindBranch(pBt->pStore, defBranch, &branchCommit)==SQLITE_OK ){

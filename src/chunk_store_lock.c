@@ -850,6 +850,7 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
     return rc;
   }
   cs->lockDepth = 1;
+  csEofWinInvalidate(cs->file.pFile);
   if( cs->bLockHoldOnly ){
     if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
     return SQLITE_OK;
@@ -1084,6 +1085,7 @@ static int csDetectExternalChanges(
   }
   if( bMoved ){
     int bOurs = 0;
+    csEofWinInvalidate(cs->file.pFile);
     rc = csMovedFileIsOursAfterTail(cs, &bOurs);
     if( rc!=SQLITE_OK ) return rc;
     if( !bOurs ){
@@ -1133,6 +1135,7 @@ static int csDetectExternalChanges(
     }
 #endif
     if( !*pChanged && csDamageFingerDiffers(cs) ) *pChanged = 1;
+    if( *pChanged ) csEofWinInvalidate(cs->file.pFile);
     if( cs->lockDepth>0 && !*pChanged && fileSize>=cs->file.iFileSize
      && fileSize!=cs->iFailedTailEnd ){
       cs->bTailVerifiedUnderLock = 1;
@@ -1278,9 +1281,7 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
       int nMerged = 0;
       rc = csMergeIndex(cs, &aMerged, &nMerged);
       if( rc==SQLITE_OK ){
-        sqlite3_free(cs->index.aIndex);
-        cs->index.aIndex = aMerged;
-        cs->index.nIndex = nMerged;
+        csIndexReplaceFlatEntries(&cs->index, aMerged, nMerged);
         cs->staging.nRecent = 0;
         csRecentHTClear(cs);
       }
@@ -1465,24 +1466,20 @@ static int csReloadFromDisk(ChunkStore *cs){
 
   {
     int keepReadOnly = cs->readOnly;
+    csEofWinInvalidate(cs->file.pFile);
+    chunkIndexReplaceEntries(&cs->index, 0, 0);
     csCaptureReloadState(cs, &saved);
     csAdoptOpenedStoreState(cs, &tmp);
     cs->readOnly = keepReadOnly;
   }
-
   /* pFile->zPath aliases zFilename; keep each filename with its file. */
   zOldFilename = cs->file.zFilename;
-  cs->file.zFilename = tmp.file.zFilename;
-  tmp.file.zFilename = 0;
-
+  cs->file.zFilename = tmp.file.zFilename; tmp.file.zFilename = 0;
   csFreeReloadState(&saved);
   sqlite3_free(zOldFilename);
   chunkStoreClose(&tmp);
-  cs->reloadGen++;
-  cs->openPending = 0;
-  cs->bTailTrusted = 0;
-  cs->bTailVerifiedUnderLock = 0;
-  cs->nTailStreak = 0;
+  cs->reloadGen++; cs->openPending = 0; cs->bTailTrusted = 0;
+  cs->bTailVerifiedUnderLock = 0; cs->nTailStreak = 0;
 
   if( !cs->readOnly && !cs->corruptMidStream
    && cs->lockDepth>0 ){

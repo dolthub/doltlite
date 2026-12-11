@@ -12,6 +12,7 @@
 #include "sqlite3.h"
 #include "prolly_hash.h"
 #include "chunk_store.h"
+#include "chunk_store_int.h"
 #include "chunk_refs.h"
 #include "doltlite_commit.h"
 #include "prolly_chunk_walk.h"
@@ -28418,6 +28419,381 @@ static void run_wave3a_catalog_cookie_and_lazy_dir(const char *zPath){
   removeDbFiles(zPath);
 }
 
+#if SQLITE_OS_UNIX && !defined(_WIN32)
+typedef struct TailCacheThreadCtx TailCacheThreadCtx;
+struct TailCacheThreadCtx {
+  const char *zPath;
+  int nIter;
+  int nOk;
+};
+
+static void *st4TailCacheReaderThread(void *pArg){
+  TailCacheThreadCtx *p = (TailCacheThreadCtx*)pArg;
+  int i;
+  for(i=0; i<p->nIter; i++){
+    sqlite3 *db = 0;
+    if( sqlite3_open_v2(p->zPath, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ){
+      if( db ) sqlite3_close(db);
+      return 0;
+    }
+    if( queryInt64(db, "SELECT count(*) FROM u")==40 ){
+      p->nOk++;
+    }
+    sqlite3_close(db);
+  }
+  return 0;
+}
+
+static void st4TestCorruptEofWindowChunk(const char *zPath, int bCorruptRefs){
+  sqlite3 *dbMain = 0, *dbAux = 0, *dbBad = 0;
+  ChunkStore cs;
+  sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
+  ChunkIndexEntry entry;
+  ProllyHash wrongHash;
+  int found = 0, rc, i;
+  FILE *fp;
+  u8 b;
+
+  removeDbFiles(zPath);
+  check("st4_corrupt_open_main", sqlite3_open(zPath, &dbMain)==SQLITE_OK);
+  check("st4_corrupt_seed1", execSql(dbMain,
+      "CREATE TABLE s(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO s VALUES(1,'alpha-keep-payload-1'),(2,'beta-keep-payload-2');"
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);")==SQLITE_OK);
+  /* Commit #2 seals durableTo past commit #1 while leaving table s's leaf live. */
+  check("st4_corrupt_seed2", execSql(dbMain,
+      "INSERT INTO t VALUES(1,'gamma-seal-payload-3');")==SQLITE_OK);
+
+  /* Publish uncheckpointed tail cache + populate EOF read-ahead window via live peer. */
+  check("st4_corrupt_open_aux",
+      sqlite3_open_v2(zPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("st4_corrupt_aux_read", queryInt64(dbAux, "SELECT count(*) FROM s")==2);
+  check("st4_corrupt_close_aux", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  /* Locate either the live refs chunk or the live leaf chunk containing 'alpha-keep-payload-1'. */
+  memset(&cs, 0, sizeof(cs));
+  check("st4_corrupt_cs_open2",
+      chunkStoreOpen(&cs, pVfs, zPath, SQLITE_OPEN_READONLY|SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+  memset(&entry, 0, sizeof(entry));
+  for(i=0; i<cs.index.nIndex; i++){
+    if( bCorruptRefs ){
+      if( prollyHashCompare(&cs.index.aIndex[i].hash, &cs.refs.refsHash)==0 ){
+        entry = cs.index.aIndex[i]; found = 1; break;
+      }
+    }else{
+      u8 *pD = 0; int nD = 0;
+      if( chunkStoreGet(&cs, &cs.index.aIndex[i].hash, &pD, &nD)==SQLITE_OK && pD ){
+        int j;
+        for(j=0; j+10<=nD; j++){
+          if( memcmp(pD+j, "alpha-keep", 10)==0 ){ entry = cs.index.aIndex[i]; found = 1; break; }
+        }
+        sqlite3_free(pD);
+      }
+      if( found ) break;
+    }
+  }
+  check("st4_corrupt_found_chunk", found==1 && entry.size>0);
+
+  /* Direct #3408 verify-on-read check through an active EOF read-ahead window:
+  ** csReadChunk hits csEofWinRead and MUST still reject a 1-bit hash mismatch. */
+  {
+    u8 *pData = 0;
+    int nData = 0;
+    wrongHash = entry.hash;
+    wrongHash.data[0] ^= 0x01;
+    rc = csReadChunk(&cs, &entry, &wrongHash, &pData, &nData);
+    check("st4_eof_win_blake3_reject", rc==SQLITE_CORRUPT && pData==0 && nData==0);
+  }
+  chunkStoreClose(&cs);
+
+  /* Flip a single byte on disk inside the 32 KiB EOF window. */
+  fp = fopen(zPath, "r+b");
+  check("st4_corrupt_fopen", fp!=0);
+  if( fp && found ){
+    long off = (long)(entry.offset + 4 + entry.size / 2);
+    check("st4_corrupt_fseek1", fseek(fp, off, SEEK_SET)==0);
+    check("st4_corrupt_fread", fread(&b, 1, 1, fp)==1);
+    b ^= 0x55;
+    check("st4_corrupt_fseek2", fseek(fp, off, SEEK_SET)==0);
+    check("st4_corrupt_fwrite", fwrite(&b, 1, 1, fp)==1);
+    fclose(fp);
+  }else if( fp ){
+    fclose(fp);
+  }
+
+  rc = sqlite3_open_v2(zPath, &dbBad, SQLITE_OPEN_READWRITE, 0);
+  if( !bCorruptRefs ){
+    /* Sealed live leaf chunk corrupted -> MUST return SQLITE_CORRUPT on open or read. */
+    if( rc==SQLITE_OK ){
+      int rcS = execSqlSilent(dbBad, "SELECT sum(length(v)) FROM s;");
+      check("st4_corrupt_detected_on_read", rcS==SQLITE_CORRUPT);
+      sqlite3_close(dbBad);
+    }else{
+      check("st4_corrupt_detected_on_open", rc==SQLITE_CORRUPT);
+      if( dbBad ) sqlite3_close(dbBad);
+    }
+  }else{
+    /* Latest batch refs chunk corrupted -> either SQLITE_CORRUPT or torn-tail rollback (t=0). */
+    if( rc==SQLITE_OK ){
+      sqlite3_int64 cntT = queryInt64(dbBad, "SELECT count(*) FROM t;");
+      check("st4_corrupt_refs_not_served", cntT==0 || execSqlSilent(dbBad, "SELECT count(*) FROM t;")==SQLITE_CORRUPT);
+      sqlite3_close(dbBad);
+    }else{
+      check("st4_corrupt_refs_on_open", rc==SQLITE_CORRUPT);
+      if( dbBad ) sqlite3_close(dbBad);
+    }
+  }
+  check("st4_corrupt_close_main", sqlite3_close(dbMain)==SQLITE_OK);
+  removeDbFiles(zPath);
+}
+
+static void st4TestZeroTailAndLruEvict(const char *zBase){
+  char zZt[600];
+  u8 *aZero;
+  FILE *fp;
+  sqlite3 *dbZ1 = 0, *dbZ2 = 0, *dbZ3 = 0;
+  sqlite3 *aMain[9], *aPeer[9];
+  int i;
+
+  /* Uncheckpointed DB with trailing zero-tail exercises clean-tail check on publish & adopt. */
+  snprintf(zZt, sizeof(zZt), "%s.zt_unckpt", zBase);
+  removeDbFiles(zZt);
+  aZero = (u8*)sqlite3_malloc(4096);
+  check("st4_zt_alloc", aZero!=0);
+  if( aZero ) memset(aZero, 0, 4096);
+  check("st4_zt_open1", sqlite3_open(zZt, &dbZ1)==SQLITE_OK);
+  check("st4_zt_seed", execSql(dbZ1,
+      "CREATE TABLE z(id INTEGER PRIMARY KEY); INSERT INTO z VALUES(1),(2);")==SQLITE_OK);
+  check("st4_zt_close1", sqlite3_close(dbZ1)==SQLITE_OK);
+  fp = fopen(zZt, "ab");
+  check("st4_zt_fopen", fp!=0);
+  if( fp && aZero ){ check("st4_zt_fwrite", fwrite(aZero, 1, 4096, fp)==4096); }
+  if( fp ) fclose(fp);
+  sqlite3_free(aZero);
+  check("st4_zt_reopen1", sqlite3_open_v2(zZt, &dbZ1, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("st4_zt_reopen2", sqlite3_open_v2(zZt, &dbZ2, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("st4_zt_reopen3", sqlite3_open_v2(zZt, &dbZ3, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("st4_zt_cnt3", queryInt64(dbZ3, "SELECT count(*) FROM z")==2);
+  sqlite3_close(dbZ3); sqlite3_close(dbZ2); sqlite3_close(dbZ1);
+  removeDbFiles(zZt);
+
+  /* >8 distinct live-peer DBs exercise aTailCache LRU slot eviction cleanly. */
+  memset(aMain, 0, sizeof(aMain));
+  memset(aPeer, 0, sizeof(aPeer));
+  for(i=0; i<9; i++){
+    snprintf(zZt, sizeof(zZt), "%s.lru_%d", zBase, i);
+    removeDbFiles(zZt);
+    check("st4_lru_m", sqlite3_open(zZt, &aMain[i])==SQLITE_OK);
+    check("st4_lru_seed", execSql(aMain[i],
+        "CREATE TABLE l(x INTEGER PRIMARY KEY); INSERT INTO l VALUES(7);")==SQLITE_OK);
+    check("st4_lru_p", sqlite3_open_v2(zZt, &aPeer[i], SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+    check("st4_lru_cnt", queryInt64(aPeer[i], "SELECT count(*) FROM l")==1);
+  }
+  for(i=0; i<9; i++){
+    snprintf(zZt, sizeof(zZt), "%s.lru_%d", zBase, i);
+    sqlite3_close(aPeer[i]);
+    sqlite3_close(aMain[i]);
+    removeDbFiles(zZt);
+  }
+}
+#endif
+
+static void run_unckpt_tail_cache_cow_and_eof_window(void){
+  char zPath[512];
+  sqlite3 *dbMain = 0, *db2 = 0, *dbRo = 0;
+  ChunkStore cs1, cs2, cs3;
+  sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
+  int i, changed = 0;
+
+  printf("=== Uncheckpointed Tail Cache, COW Shared Index & EOF Read-Ahead Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "st4_unckpt_tail_cache");
+  removeDbFiles(zPath);
+
+  /* 1) Seed an uncheckpointed DB (< 2 MiB -> lazy.active == 0) and keep dbMain open. */
+  check("st4_open_main", sqlite3_open(zPath, &dbMain)==SQLITE_OK);
+  check("st4_schema", execSql(dbMain,
+      "CREATE TABLE u(id INTEGER PRIMARY KEY, k TEXT, v TEXT);"
+      "CREATE INDEX idx_u_k ON u(k);")==SQLITE_OK);
+  check("st4_begin", execSql(dbMain, "BEGIN")==SQLITE_OK);
+  for(i=1; i<=40; i++){
+    char zSql[160];
+    snprintf(zSql, sizeof(zSql),
+        "INSERT INTO u VALUES(%d, 'k%03d', 'payload-row-%03d-abcdef')", i, i, i);
+    check("st4_ins", execSql(dbMain, zSql)==SQLITE_OK);
+  }
+  check("st4_commit", execSql(dbMain, "COMMIT")==SQLITE_OK);
+
+  /* 2) Publish uncheckpointed tail cache (cs1) and adopt zero-copy shared aIndex (cs2, cs3). */
+  memset(&cs1, 0, sizeof(cs1));
+  memset(&cs2, 0, sizeof(cs2));
+  memset(&cs3, 0, sizeof(cs3));
+  check("st4_cs1_open",
+      chunkStoreOpen(&cs1, pVfs, zPath, SQLITE_OPEN_READWRITE|SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+  check("st4_cs1_unckpt", cs1.index.lazy.active==0 && cs1.index.nIndex>0);
+  check("st4_cs2_open",
+      chunkStoreOpen(&cs2, pVfs, zPath, SQLITE_OPEN_READWRITE|SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+  check("st4_cs3_open",
+      chunkStoreOpen(&cs3, pVfs, zPath, SQLITE_OPEN_READONLY|SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+#if SQLITE_OS_UNIX && !defined(_WIN32)
+  check("st4_shared_aindex_ptr",
+      cs2.index.aIndex!=0 && cs2.index.aIndex==cs3.index.aIndex
+      && cs2.index.nIndex==cs1.index.nIndex && cs2.index.lazy.active==0);
+#endif
+  /* Read chunks through cs2 & cs3 (hits EOF read-ahead window + BLAKE3 verify). */
+  {
+    u8 *pRef2 = 0, *pRef3 = 0;
+    int nRef2 = 0, nRef3 = 0;
+    check("st4_cs2_get_refs", chunkStoreGet(&cs2, &cs2.refs.refsHash, &pRef2, &nRef2)==SQLITE_OK);
+    check("st4_cs3_get_refs", chunkStoreGet(&cs3, &cs3.refs.refsHash, &pRef3, &nRef3)==SQLITE_OK);
+    check("st4_refs_match", nRef2>0 && nRef2==nRef3 && memcmp(pRef2, pRef3, (size_t)nRef2)==0);
+    sqlite3_free(pRef2);
+    sqlite3_free(pRef3);
+  }
+
+  /* 3) Exercise >8 simultaneous opens (EOF window LRU eviction + pool reuse). */
+  {
+    sqlite3 *aDb[10];
+    memset(aDb, 0, sizeof(aDb));
+    for(i=0; i<10; i++){
+      check("st4_multi_open",
+          sqlite3_open_v2(zPath, &aDb[i], SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+      check("st4_multi_cnt", queryInt64(aDb[i], "SELECT count(*) FROM u")==40);
+    }
+    for(i=0; i<10; i++){
+      check("st4_multi_close", sqlite3_close(aDb[i])==SQLITE_OK);
+    }
+  }
+
+#if SQLITE_OS_UNIX && !defined(_WIN32)
+  /* 4) Multi-threaded concurrent open/read/close stress on shared aIndex + EOF window. */
+  {
+    pthread_t aTid[4];
+    TailCacheThreadCtx aCtx[4];
+    for(i=0; i<4; i++){
+      aCtx[i].zPath = zPath;
+      aCtx[i].nIter = 25;
+      aCtx[i].nOk = 0;
+      check("st4_thr_create", pthread_create(&aTid[i], 0, st4TailCacheReaderThread, &aCtx[i])==0);
+    }
+    for(i=0; i<4; i++){
+      check("st4_thr_join", pthread_join(aTid[i], 0)==0);
+      check("st4_thr_ok", aCtx[i].nOk==25);
+    }
+  }
+#endif
+
+  /* 5) COW detach on mutation while cs3 still holds the old shared aIndex! */
+  check("st4_db2_open", sqlite3_open_v2(zPath, &db2, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("st4_db2_read_before", queryInt64(db2, "SELECT count(*) FROM u")==40);
+  check("st4_db2_insert",
+      execSql(db2, "INSERT INTO u VALUES(41, 'k041', 'cow-detached-write')")==SQLITE_OK);
+  check("st4_db2_cnt", queryInt64(db2, "SELECT count(*) FROM u")==41);
+  check("st4_main_sees_41", queryInt64(dbMain, "SELECT count(*) FROM u")==41);
+  /* cs3 must still safely read its prior snapshot from shared CsSharedIndexBuf! */
+  {
+    u8 *pRef3 = 0; int nRef3 = 0;
+    check("st4_cs3_still_valid",
+        chunkStoreGet(&cs3, &cs3.refs.refsHash, &pRef3, &nRef3)==SQLITE_OK && nRef3>0);
+    sqlite3_free(pRef3);
+  }
+  /* Refresh & full reload on cs2 must cleanly release shared aIndex before csCaptureReloadState. */
+  check("st4_cs2_refresh", chunkStoreRefreshIfChanged(&cs2, &changed)==SQLITE_OK && changed==1);
+  check("st4_cs2_lock_adopt",
+      chunkStoreLockAndRefresh(&cs2)==SQLITE_OK);
+  cs2.adoptReplacement = 1;
+  check("st4_cs2_force_reload", chunkStoreRefreshIfChanged(&cs2, &changed)==SQLITE_OK);
+  chunkStoreUnlock(&cs2);
+
+  /* 6) Read-only deferred open (csReadOpenBoundary) and read-only close (bSkipPeerClose). */
+  check("st4_ro_open_peer",
+      sqlite3_open_v2(zPath, &dbRo, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+  check("st4_ro_cnt_peer", queryInt64(dbRo, "SELECT count(*) FROM u")==41);
+  check("st4_ro_close_peer", sqlite3_close(dbRo)==SQLITE_OK);
+  dbRo = 0;
+
+  chunkStoreClose(&cs1);
+  chunkStoreClose(&cs2);
+  chunkStoreClose(&cs3);
+  check("st4_close_db2", sqlite3_close(db2)==SQLITE_OK);
+  db2 = 0;
+  check("st4_close_main", sqlite3_close(dbMain)==SQLITE_OK);
+  dbMain = 0;
+
+  /* Solo read-only open/close (no live peer). */
+  check("st4_ro_open_solo",
+      sqlite3_open_v2(zPath, &dbRo, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+  check("st4_ro_cnt_solo", queryInt64(dbRo, "SELECT count(*) FROM u")==41);
+  check("st4_ro_close_solo", sqlite3_close(dbRo)==SQLITE_OK);
+  dbRo = 0;
+  removeDbFiles(zPath);
+
+#if SQLITE_OS_UNIX && !defined(_WIN32)
+  {
+    char zCorrupt1[600], zCorrupt2[600], zCkpt[600];
+    /* 7) Corrupt-chunk detection (#3408) through EOF read-ahead window (data + refs). */
+    snprintf(zCorrupt1, sizeof(zCorrupt1), "%s.corrupt_data", zPath);
+    st4TestCorruptEofWindowChunk(zCorrupt1, 0);
+    snprintf(zCorrupt2, sizeof(zCorrupt2), "%s.corrupt_refs", zPath);
+    st4TestCorruptEofWindowChunk(zCorrupt2, 1);
+
+    /* 8) Checkpointed store (lazy.active == 1) also shares CsSharedIndexBuf + COW detaches. */
+    snprintf(zCkpt, sizeof(zCkpt), "%s.ckpt", zPath);
+    removeDbFiles(zCkpt);
+    check("st4_ckpt_open_main", sqlite3_open(zCkpt, &dbMain)==SQLITE_OK);
+    check("st4_ckpt_seed", execSql(dbMain,
+        "CREATE TABLE b(id INTEGER PRIMARY KEY, pad BLOB);"
+        "CREATE TABLE m(id INTEGER PRIMARY KEY, v TEXT);")==SQLITE_OK);
+    check("st4_ckpt_begin", execSql(dbMain, "BEGIN")==SQLITE_OK);
+    for(i=1; i<=300; i++){
+      char zSql[128];
+      snprintf(zSql, sizeof(zSql), "INSERT INTO b VALUES(%d, randomblob(8192))", i);
+      check("st4_ckpt_ins", execSql(dbMain, zSql)==SQLITE_OK);
+    }
+    check("st4_ckpt_commit", execSql(dbMain, "COMMIT")==SQLITE_OK);
+    check("st4_ckpt_tail1", execSql(dbMain, "INSERT INTO m VALUES(1,'t1'),(2,'t2')")==SQLITE_OK);
+    memset(&cs1, 0, sizeof(cs1));
+    memset(&cs2, 0, sizeof(cs2));
+    memset(&cs3, 0, sizeof(cs3));
+    check("st4_ckpt_cs1",
+        chunkStoreOpen(&cs1, pVfs, zCkpt, SQLITE_OPEN_READWRITE|SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+    check("st4_ckpt_cs1_lazy", cs1.index.lazy.active==1 && cs1.index.nIndex>0);
+    check("st4_ckpt_cs2",
+        chunkStoreOpen(&cs2, pVfs, zCkpt, SQLITE_OPEN_READWRITE|SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+    check("st4_ckpt_cs3",
+        chunkStoreOpen(&cs3, pVfs, zCkpt, SQLITE_OPEN_READONLY|SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+    check("st4_ckpt_shared_ptr",
+        cs2.index.aIndex!=0 && cs2.index.aIndex==cs3.index.aIndex
+        && cs2.index.lazy.active==1 && cs3.index.lazy.active==1);
+    /* Exercise pStamp!=0 adopt path and checkpoint-mismatch rejection in csTailCacheAdopt. */
+    {
+      DoltliteFileIdent id;
+      i64 iOff = 0, iEnd = 0;
+      u8 aTail[1 + CHUNK_MANIFEST_SIZE];
+      int bAd = 0;
+      check("st4_ckpt_ident", doltliteOsFileIdent(cs2.file.pFile, &id)==SQLITE_OK);
+      check("st4_ckpt_lookup", csTailCacheLookupOffset(&cs2, &id, &iOff, &iEnd)==1);
+      check("st4_ckpt_read_tail",
+          sqlite3OsRead(cs2.file.pFile, aTail, (int)sizeof(aTail), iOff)==SQLITE_OK);
+      check("st4_ckpt_adopt_pstamp",
+          csTailCacheAdopt(&cs3, &id, iOff, aTail, &cs2.wal, &bAd)==SQLITE_OK && bAd==1);
+      aTail[1 + CS_MANIFEST_CHECKPOINT_MAGIC_OFF] ^= 0xff;
+      bAd = 1;
+      check("st4_ckpt_adopt_mismatch",
+          csTailCacheAdopt(&cs3, &id, iOff, aTail, 0, &bAd)==SQLITE_OK && bAd==0);
+    }
+    chunkStoreClose(&cs1);
+    chunkStoreClose(&cs2);
+    chunkStoreClose(&cs3);
+    check("st4_ckpt_close_main", sqlite3_close(dbMain)==SQLITE_OK);
+    removeDbFiles(zCkpt);
+
+    st4TestZeroTailAndLruEvict(zPath);
+  }
+#endif
+  check("st4_zero_leaked_mem", sqlite3_memory_used()==0);
+}
+
 static void run_wal_open_presence_tail_cache(void){
   char zPath[512];
   printf("=== Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test ===\n\n");
@@ -28769,7 +29145,8 @@ static const RegressionCase aCases[] = {
   { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
   { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
   { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
-  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache }
+  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache },
+  { "unckpt_tail_cache_cow_and_eof_window", "Uncheckpointed Tail Cache, COW Shared Index & EOF Read-Ahead Test", run_unckpt_tail_cache_cow_and_eof_window }
 };
 
 static int run_case_by_name(const char *zName){

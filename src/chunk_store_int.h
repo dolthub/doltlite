@@ -147,6 +147,14 @@ int csStoreHasAnyBranchTipOrAncestor(ChunkStore *pSrc,
                                      const ProllyHash *pSrcRefsHash,
                                      ChunkStore *pCand,
                                      const BranchRef *aBr, int nBr, int *pHas);
+#define CS_EOF_READAHEAD_MAX (32*1024)
+void csIndexReplaceFlatEntries(ChunkIndex *idx, ChunkIndexEntry *aNew, int nNew);
+int csEofWinRead(sqlite3_file *pFile, void *pBuf, i64 nByte, i64 iOff);
+void csEofWinInvalidate(sqlite3_file *pFile);
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+u8 *csEofWinAllocBuf(int nNeed, int *pnCap);
+void csEofWinInstall(sqlite3_file *pFile, i64 iOff, u8 *pData, int nLen, int nCap);
+#endif
 int csTailCacheLookupOffset(const ChunkStore *cs,
                             const DoltliteFileIdent *pIdent,
                             i64 *piTailOff, i64 *piTailEnd);
