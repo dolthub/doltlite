@@ -459,6 +459,10 @@ int  prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level);
 void prollyMutMapReleaseSavepoint(ProllyMutMap *mm, int level);
 
 void prollyMutMapClear(ProllyMutMap *mm);
+void prollyMutMapResetForReuse(ProllyMutMap *mm);
+void prollyMutMapReleaseRetained(ProllyMutMap *mm);
+void prollyMutMapStealRetained(ProllyMutMap *pDst, ProllyMutMap *pSrc);
+i64  prollyMutMapRetainedBytes(const ProllyMutMap *mm);
 
 void prollyMutMapFree(ProllyMutMap *mm);
 

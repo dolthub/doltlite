@@ -490,18 +490,16 @@ static void testOverflowBounds(void){
   mm.nAlloc = 0;
   prollyMutMapFree(&mm);
 
-  /* 3. mutmapSortOrder: both non-radix (<128) and radix (>=128) paths */
+  /* 3. mutmapSortOrder: radix overflow (sized by nEntries, not nAlloc) */
   prollyMutMapInitMode(&mm, 1, 0);
   mm.appendSorted = 0;
   mm.orderDirty = 1;
-  mm.nEntries = 2;
-  mm.nAlloc = (int)((i64)0x7fffffff / 16) + 1;
-  rc = prollyMutMapEnsureOrder(&mm);
-  check("mutmapSortOrder rejects non-radix overflow", rc==SQLITE_NOMEM);
-  mm.nEntries = 128;
-  mm.nAlloc = (int)((i64)0x7fffffff / 32) + 1;
+  mm.nEntries = (int)((i64)0x7fffffff / 32) + 1;
+  mm.nAlloc = mm.nEntries;
   rc = prollyMutMapEnsureOrder(&mm);
   check("mutmapSortOrder rejects radix overflow", rc==SQLITE_NOMEM);
+  rc = prollyMutMapSortSubset(&mm, 0, (int)((i64)0x7fffffff / 32) + 1);
+  check("prollyMutMapSortSubset rejects radix overflow", rc==SQLITE_NOMEM);
   mm.nEntries = 0;
   mm.nAlloc = 0;
   prollyMutMapFree(&mm);
@@ -1997,6 +1995,355 @@ static void testSqlDeleteOnlySeekAndUniquePrefixHash(void){
   sqlite3_close(db);
 }
 
+static void testExactSortScratchAnd15xGrowth(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  u8 v[4] = {1, 2, 3, 4};
+  int aPhys[200];
+  int i;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+
+  /* 1. Exact sort scratch sizing: sized by nEntries, NOT nAlloc. */
+  prollyMutMapInitMode(&mm, 1, 0);
+  check("scratch reserve 4096", prollyMutMapReserve(&mm, 4096, 0)==SQLITE_OK && mm.nAlloc==4096);
+  for(i=0; i<10; i++){
+    check("scratch small ins", prollyMutMapInsert(&mm, 0, 0, 100 - i, v, 4)==SQLITE_OK);
+  }
+  check("scratch small sort", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  check("scratch small exact 10*16 bytes", mm.nSortScratchBytes==10 * 16);
+  /* Grow to 130 entries -> radix path allocates 130*32, NOT 4096*32! */
+  mm.orderDirty = 1; mm.preferSorted = 0;
+  for(i=10; i<130; i++){
+    check("scratch radix ins", prollyMutMapInsert(&mm, 0, 0, 1000 - i, v, 4)==SQLITE_OK);
+  }
+  check("scratch radix sort", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  check("scratch radix exact 130*32 bytes", mm.nSortScratchBytes==130 * 32);
+  /* SortSubset with 200 entries grows scratch cleanly via free+malloc. */
+  for(i=130; i<200; i++){
+    check("scratch subset ins", prollyMutMapInsert(&mm, 0, 0, 2000 - i, v, 4)==SQLITE_OK);
+  }
+  for(i=0; i<200; i++) aPhys[i] = i;
+  check("scratch subset sort", prollyMutMapSortSubset(&mm, aPhys, 200)==SQLITE_OK);
+  check("scratch subset exact 200*32 bytes", mm.nSortScratchBytes==200 * 32);
+  for(i=1; i<200; i++){
+    check("scratch subset sorted",
+          prollyMutMapEntryIntKey(&mm.aEntries[aPhys[i-1]])
+          < prollyMutMapEntryIntKey(&mm.aEntries[aPhys[i]]));
+  }
+  prollyMutMapFree(&mm);
+
+  /* 2. 1.5x growth above 16,384 (16384 -> 24576 -> 36864 -> 55296 -> 82944). */
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=1; i<=56000; i++){
+    if( prollyMutMapInsert(&mm, 0, 0, i, v, 4)!=SQLITE_OK ){
+      check("15x growth insert ok", 0);
+      break;
+    }
+    if( i==4 ) check("15x inline cap 4", mm.nAlloc==4 && mm.aEntries==mm.aInlineEntries);
+    else if( i==5 ) check("15x init heap cap 16", mm.nAlloc==16);
+    else if( i==16384 ) check("15x thresh cap 16384", mm.nAlloc==16384);
+    else if( i==16385 ) check("15x step 1 -> 24576", mm.nAlloc==24576);
+    else if( i==24577 ) check("15x step 2 -> 36864", mm.nAlloc==36864);
+    else if( i==36865 ) check("15x step 3 -> 55296", mm.nAlloc==55296);
+    else if( i==55297 ) check("15x step 4 -> 82944", mm.nAlloc==82944);
+  }
+  prollyMutMapFree(&mm);
+
+  /* 3. Non-monotonic inserts past 16,384: aEntries uses 1.5x, aHash stays pow2! */
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=0; i<25000; i++){
+    if( prollyMutMapInsert(&mm, 0, 0, (i64)(30000 - i), v, 4)!=SQLITE_OK ){
+      check("15x hashed insert ok", 0);
+      break;
+    }
+  }
+  check("15x hashed nAlloc==36864 and nHashAlloc==65536 (pow2)",
+        mm.nAlloc==36864 && mm.nHashAlloc==65536 && mm.aKeyHash!=0);
+  check("15x hashed find first",
+        prollyMutMapFindRc(&mm, 0, 0, 30000, &e)==SQLITE_OK && e!=0);
+  check("15x hashed find last",
+        prollyMutMapFindRc(&mm, 0, 0, 5001, &e)==SQLITE_OK && e!=0);
+  prollyMutMapFree(&mm);
+  check("exact scratch & 1.5x release all memory", sqlite3_memory_used()==nMemBefore);
+}
+
+static void testResetForReuseAndRetainedBudget(void){
+  typedef struct TestArenaHdr {
+    struct TestArenaHdr *pNext;
+    int nUsed;
+    int nSize;
+  } TestArenaHdr;
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  ProllyMutMapEntry *pSavedEntries;
+  void *pSavedArena;
+  void *pSavedScratch;
+  u8 kbuf[18], pbuf[9], vbuf[64];
+  u8 *huge;
+  int i, handled = 0;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+
+  check("retainedBytes null is 0", prollyMutMapRetainedBytes(0)==0);
+  huge = (u8*)sqlite3_malloc(270000);
+  check("reuse alloc huge", huge!=0);
+  if( !huge ) return;
+  memset(huge, 0x55, 270000);
+  huge[0] = SORTKEY_BLOB;
+  huge[269998] = 0x00;
+  huge[269999] = 0x00;
+  memset(vbuf, 0xaa, sizeof(vbuf));
+
+  /* 1. Retain within caps: aEntries, aHash, aKeyHash, aPrefixHash, aSortScratch,
+  **    1 head arena slab (nUsed==0, pNext==0), small aUndo; free pBigArena. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=0; i<2000; i++){
+    makeNumPairSortKey(kbuf, 5000 - i, i + 1);
+    check("reuse seed ins", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 64)==SQLITE_OK);
+  }
+  /* Add a big blob key (>MUTMAP_ARENA_MAX -> pBigArena) and savepoint undo (aUndo <= 64). */
+  check("reuse big key", prollyMutMapInsert(&mm, huge, 270000, 0, vbuf, 8)==SQLITE_OK);
+  sortKeyWriteExactInt64(4000, pbuf);
+  check("reuse build prefix hash",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK && handled && e!=0);
+  prollyMutMapPushSavepoint(&mm, 1);
+  makeNumPairSortKey(kbuf, 5000, 1);
+  check("reuse sp update", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 32)==SQLITE_OK);
+  prollyMutMapReleaseSavepoint(&mm, 1);
+  check("reuse ensureOrder", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  check("reuse has multi-buffers before reset",
+        mm.aEntries!=mm.aInlineEntries && mm.aHash!=0 && mm.aPrefixHash!=0
+        && mm.aSortScratch!=0 && mm.pArena!=0 && mm.pBigArena!=0 && mm.aUndo!=0);
+
+  pSavedEntries = mm.aEntries;
+  pSavedArena = mm.pArena;
+  pSavedScratch = mm.aSortScratch;
+  prollyMutMapResetForReuse(&mm);
+  check("reuse retains entries/arena/scratch/prefixHash and clears aHash",
+        mm.nEntries==0 && mm.aEntries==pSavedEntries && mm.pArena==pSavedArena
+        && mm.aSortScratch==pSavedScratch && mm.pBigArena==0
+        && mm.aHash==0 && mm.aKeyHash==0 && mm.nHashAlloc==0
+        && mm.aPrefixHash!=0 && mm.aUndo!=0 && prollyMutMapRetainedBytes(&mm)>0);
+  {
+    TestArenaHdr *b = (TestArenaHdr*)mm.pArena;
+    check("reuse resets retained arena head cleanly", b->pNext==0 && b->nUsed==0);
+  }
+  /* Steal retained buffers from mm into dst, then steal back! */
+  {
+    ProllyMutMap dst;
+    void *pSavedPfh = mm.aPrefixHash;
+    prollyMutMapInitMode(&dst, 0, 0);
+    prollyMutMapStealRetained(&dst, &mm);
+    check("steal moved entries/arena/scratch/prefixHash",
+          dst.aEntries==pSavedEntries && dst.pArena==pSavedArena
+          && dst.aSortScratch==pSavedScratch && dst.aPrefixHash==pSavedPfh
+          && mm.aEntries==mm.aInlineEntries && mm.nAlloc==MUTMAP_INLINE_ENTRIES
+          && mm.pArena==0 && mm.aSortScratch==0 && mm.aPrefixHash==0);
+    /* Steal back into mm (tests stealing into a map whose dst already has smaller scratch). */
+    prollyMutMapStealRetained(&mm, &dst);
+    check("steal back restored mm buffers",
+          mm.aEntries==pSavedEntries && mm.pArena==pSavedArena
+          && mm.aSortScratch==pSavedScratch && mm.aPrefixHash==pSavedPfh);
+    prollyMutMapFree(&dst);
+  }
+  /* Second transaction reuses retained aEntries and pArena head! */
+  for(i=0; i<100; i++){
+    makeNumPairSortKey(kbuf, 1000 - i, i + 1);
+    check("reuse round2 ins", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 32)==SQLITE_OK);
+  }
+  check("reuse round2 kept same pointers",
+        mm.aEntries==pSavedEntries && mm.pArena==pSavedArena);
+  makeNumPairSortKey(kbuf, 950, 51);
+  check("reuse round2 find",
+        prollyMutMapFindRc(&mm, kbuf, 18, 0, &e)==SQLITE_OK && e!=0 && e->nVal==32);
+
+  /* 2. Exceed all caps: >65536 entries, >2MiB sortScratch, >64 undo -> freed! */
+  prollyMutMapPushSavepoint(&mm, 1);
+  for(i=0; i<70; i++){
+    makeNumPairSortKey(kbuf, 1000 - i, i + 1);
+    check("reuse grow undo", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 16)==SQLITE_OK);
+  }
+  prollyMutMapReleaseSavepoint(&mm, 1);
+  check("reuse undo alloc >64", mm.nUndoAlloc > 64);
+  prollyMutMapResetForReuse(&mm);
+  check("reuse frees undo >64", mm.aUndo==0 && mm.nUndoAlloc==0);
+  prollyMutMapFree(&mm);
+
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=0; i<66000; i++){
+    if( prollyMutMapInsert(&mm, 0, 0, (i64)(70000 - i), vbuf, 8)!=SQLITE_OK ){
+      check("reuse >64k ins", 0);
+      break;
+    }
+  }
+  check("reuse >64k sort", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  check("reuse >64k allocs exceed caps",
+        mm.nAlloc==82944 && mm.nSortScratchBytes==66000 * 32);
+  prollyMutMapResetForReuse(&mm);
+  check("reuse frees >cap entries/hash/scratch",
+        mm.aEntries==mm.aInlineEntries && mm.nAlloc==MUTMAP_INLINE_ENTRIES
+        && mm.aHash==0 && mm.aKeyHash==0 && mm.nHashAlloc==0
+        && mm.aSortScratch==0 && mm.nSortScratchBytes==0 && mm.pArena!=0);
+  /* prollyMutMapReleaseRetained drops remaining arena & order dir to 0 bytes. */
+  prollyMutMapReleaseRetained(&mm);
+  check("releaseRetained drops to 0 bytes",
+        prollyMutMapRetainedBytes(&mm)==0 && mm.pArena==0 && mm.aOrder==0 && mm.aPos==0);
+  /* Reusable again after releaseRetained. */
+  check("post-releaseRetained insert", prollyMutMapInsert(&mm, 0, 0, 42, vbuf, 8)==SQLITE_OK);
+  check("post-releaseRetained find",
+        prollyMutMapFindRc(&mm, 0, 0, 42, &e)==SQLITE_OK && e!=0 && e->nVal==8);
+  prollyMutMapFree(&mm);
+
+  /* keepSorted over-cap reset + releaseRetained */
+  prollyMutMapInitMode(&mm, 1, 1);
+  mm.nAlloc = 70000;
+  mm.aEntries = (ProllyMutMapEntry*)sqlite3_malloc64(16);
+  prollyMutMapResetForReuse(&mm);
+  check("reuse keepSorted over-cap resets to NULL", mm.aEntries==0 && mm.nAlloc==0);
+  prollyMutMapReleaseRetained(&mm);
+  check("releaseRetained keepSorted keeps NULL", mm.aEntries==0 && mm.nAlloc==0);
+  prollyMutMapFree(&mm);
+
+  /* 3. SQL-level multi-table reuse, >16 table cap, soft/hard heap limit eviction,
+  **    and zero leaks after sqlite3_close(). */
+  {
+    sqlite3 *db = 0;
+    char sql[256];
+    int t, v = 0;
+    sqlite3_int64 nDbBase = sqlite3_memory_used();
+    check("reuse sql open", sqlite3_open(":memory:", &db)==SQLITE_OK && db!=0);
+    if( db ){
+      /* 18 tables exercises both <16 retain and >=16 tableEntryFreePending. */
+      for(t=0; t<18; t++){
+        sqlite3_snprintf((int)sizeof(sql), sql,
+            "CREATE TABLE rt%d(id INTEGER PRIMARY KEY, x INT, s TEXT);"
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200)"
+            " INSERT INTO rt%d SELECT i, (i*37)%%200, printf('val_%04d', i) FROM c;",
+            t, t, t);
+        check("reuse sql create+fill", testExecSql(db, sql)==SQLITE_OK);
+      }
+      /* Repeated updates on rt0..rt3 reuse retained maps across commits. */
+      for(i=0; i<3; i++){
+        check("reuse sql update round", testExecSql(db,
+            "BEGIN;"
+            "UPDATE rt0 SET x = x + 1, s = s || 'a';"
+            "UPDATE rt1 SET x = x + 2;"
+            "DELETE FROM rt2 WHERE id > 150;"
+            "INSERT INTO rt2 SELECT id + 500, id, 'new' FROM rt0 WHERE id <= 50;"
+            "COMMIT;")==SQLITE_OK);
+      }
+      /* Tight soft_heap_limit exercises nTight < nBudget and eviction of pO! */
+      sqlite3_soft_heap_limit64(sqlite3_memory_used() + 512 * 1024);
+      check("reuse sql soft-limit flush", testExecSql(db,
+          "BEGIN;"
+          "UPDATE rt3 SET x = x + 10;"
+          "COMMIT;")==SQLITE_OK);
+      /* Tight hard_heap_limit with memory_used >= nLim/2 exercises nBudget=0! */
+      {
+        sqlite3_int64 cur = sqlite3_memory_used();
+        sqlite3_hard_heap_limit64(cur + cur / 2);
+        check("reuse sql hard-limit flush", testExecSql(db,
+            "BEGIN;"
+            "UPDATE rt4 SET x = x + 10;"
+            "COMMIT;")==SQLITE_OK);
+        sqlite3_hard_heap_limit64(0);
+      }
+      sqlite3_soft_heap_limit64(0);
+      check("reuse sql rt0 count", testQueryInt(db, "SELECT count(*) FROM rt0;", &v)==SQLITE_OK && v==200);
+      check("reuse sql integrity", testQueryInt(db,
+          "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok';", &v)==SQLITE_OK && v==1);
+      sqlite3_close(db);
+    }
+    check("reuse sql zero leaks after close", sqlite3_memory_used()==nDbBase);
+  }
+
+  sqlite3_free(huge);
+  check("reuse test releases all memory", sqlite3_memory_used()==nMemBefore);
+}
+
+static void testSinglePassRadixEdgeCases(void){
+  ProllyMutMap mm;
+  ProllyMutMapIter it;
+  u8 kbuf[48], vbuf[4] = {1, 2, 3, 4};
+  int i, nPassCase;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+
+  /* 1. Varying 1, 2, 3, 4, and 8 bytes (tests all nPass specializations + odd/even pass copy). */
+  for(nPassCase=1; nPassCase<=5; nPassCase++){
+    int nKeys = nPassCase==1 ? 200 : 400;
+    prollyMutMapInitMode(&mm, 1, 0);
+    for(i=0; i<nKeys; i++){
+      u32 r = (u32)(i * 2654435761u);
+      u64 k;
+      if( nPassCase==1 ) k = 0x1122334455667700ULL | (u64)((nKeys - i) & 0xff);
+      else if( nPassCase==2 ) k = 0x1122334400550077ULL | ((u64)(r & 0xff) << 8) | ((u64)((r >> 8) & 0xff) << 24);
+      else if( nPassCase==3 ) k = 0x1100330055007788ULL | ((u64)(r & 0xff) << 16) | ((u64)((r >> 8) & 0xff) << 32) | ((u64)((r >> 16) & 0xff) << 48);
+      else if( nPassCase==4 ) k = 0x1100330055007700ULL | (u64)(r & 0xff) | ((u64)((r >> 8) & 0xff) << 16) | ((u64)((r >> 16) & 0xff) << 32) | ((u64)((r >> 24) & 0xff) << 48);
+      else k = ((u64)r << 32) ^ (u64)(r * 2246822519u);
+      check("radix pass-case ins", prollyMutMapInsert(&mm, 0, 0, (i64)k, vbuf, 4)==SQLITE_OK);
+    }
+    check("radix pass-case iterFirst", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+    {
+      i64 prev = SMALLEST_INT64;
+      int cnt = 0;
+      while( prollyMutMapIterValid(&it) ){
+        i64 cur = prollyMutMapEntryIntKey(prollyMutMapIterEntry(&it));
+        if( cnt>0 && cur<=prev ){ check("radix pass-case strictly ascending", 0); break; }
+        prev = cur; cnt++;
+        prollyMutMapIterNext(&it);
+      }
+      check("radix pass-case count", cnt==mm.nEntries);
+    }
+    prollyMutMapFree(&mm);
+  }
+
+  /* 2. Deep shared prefixes: 16B identical (top-level bDiff==0 + offset advance),
+  **    mixed tie groups (>=128 recursive bAllSame==1, <128 quicksort, >32B fallback),
+  **    plus savepoint undo + re-sort on reused map. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=0; i<200; i++){
+    memset(kbuf, 0x42, 40);
+    kbuf[16] = (u8)((200 - i) >> 8);
+    kbuf[17] = (u8)((200 - i) & 0xff);
+    check("radix deep16 ins", prollyMutMapInsert(&mm, kbuf, 24, 0, vbuf, 4)==SQLITE_OK);
+  }
+  check("radix deep16 sort", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  verifyBlockInvariants("radix deep16 invariants", &mm);
+
+  /* Reuse same map for mixed tie groups + >32B shared prefix + savepoint undo. */
+  prollyMutMapResetForReuse(&mm);
+  for(i=0; i<160; i++){
+    memset(kbuf, 0x31, 40);
+    kbuf[33] = (u8)(200 - i);
+    kbuf[34] = (u8)(i & 0xff);
+    check("radix >32B group A", prollyMutMapInsert(&mm, kbuf, 40, 0, vbuf, 4)==SQLITE_OK);
+  }
+  for(i=0; i<160; i++){
+    memset(kbuf, 0x32, 40);
+    kbuf[9] = (u8)(160 - i);
+    kbuf[20] = (u8)((i * 13) & 0xff);
+    check("radix recursive group B", prollyMutMapInsert(&mm, kbuf, 28, 0, vbuf, 4)==SQLITE_OK);
+  }
+  for(i=0; i<40; i++){
+    memset(kbuf, 0x33, 20);
+    kbuf[12] = (u8)(40 - i);
+    check("radix small-tie group C", prollyMutMapInsert(&mm, kbuf, 16, 0, vbuf, 4)==SQLITE_OK);
+  }
+  prollyMutMapPushSavepoint(&mm, 1);
+  for(i=0; i<50; i++){
+    memset(kbuf, 0x32, 40);
+    kbuf[9] = (u8)(200 + i);
+    check("radix sp1 ins", prollyMutMapInsert(&mm, kbuf, 28, 0, vbuf, 4)==SQLITE_OK);
+  }
+  check("radix pre-rb sort", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  verifyBlockInvariants("radix pre-rb invariants", &mm);
+  check("radix sp1 rollback", prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+  check("radix post-rb sort", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  check("radix post-rb count", mm.nEntries==360);
+  verifyBlockInvariants("radix post-rb invariants", &mm);
+  prollyMutMapFree(&mm);
+  check("radix edge cases release all memory", sqlite3_memory_used()==nMemBefore);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -2012,6 +2359,9 @@ int main(void){
   testIdentityOrderGapAndInlineStorage();
   testPrefixHashAndSortKeyPrefixLen();
   testHashFirstNonStickyAndClearRetain();
+  testExactSortScratchAnd15xGrowth();
+  testResetForReuseAndRetainedBudget();
+  testSinglePassRadixEdgeCases();
   testSqlDeleteOnlySeekAndUniquePrefixHash();
   testTwoLevelBlocksRandom50k(1);
   testTwoLevelBlocksRandom50k(0);

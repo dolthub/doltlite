@@ -84,6 +84,36 @@ int advanceTreeCursor(BtCursor *pCur, int dir){
   return dir>0 ? prollyCursorNext(&pCur->pCur) : prollyCursorPrev(&pCur->pCur);
 }
 
+#define MUTMAP_BTREE_RETAIN_MAPS 16
+#define MUTMAP_BTREE_RETAIN_BYTES ((i64)16 * 1024 * 1024)
+static void btreeRetainOrEvictPending(Btree *pBtree, struct TableEntry *pTE, ProllyMutMap *pMap){
+  i64 nBudget = MUTMAP_BTREE_RETAIN_BYTES, nMapBytes, nRetBytes;
+  i64 nHard = sqlite3_hard_heap_limit64(-1), nSoft = sqlite3_soft_heap_limit64(-1);
+  i64 nLim = (nHard > 0 && (nSoft <= 0 || nHard < nSoft)) ? nHard : nSoft;
+  int nRet = 0, k;
+  prollyMutMapResetForReuse(pMap);
+  if( nLim > 0 ){
+    i64 nTight = nLim / 16;
+    if( sqlite3_memory_used() >= nLim / 2 ) nBudget = 0;
+    else if( nTight < nBudget ) nBudget = nTight;
+  }
+  nMapBytes = prollyMutMapRetainedBytes(pMap);
+  if( nMapBytes > nBudget ){ prollyMutMapReleaseRetained(pMap); nMapBytes = 0; }
+  nRetBytes = nMapBytes;
+  for(k=0; k<pBtree->cat.n; k++){
+    ProllyMutMap *pO = (ProllyMutMap*)pBtree->cat.a[k].pPending;
+    if( pO && pO!=pMap && prollyMutMapIsEmpty(pO) ){ nRet++; nRetBytes += prollyMutMapRetainedBytes(pO); }
+  }
+  for(k=0; k<pBtree->cat.n && nRetBytes > nBudget; k++){
+    ProllyMutMap *pO = (ProllyMutMap*)pBtree->cat.a[k].pPending;
+    if( pO && pO!=pMap && prollyMutMapIsEmpty(pO) ){
+      i64 nO = prollyMutMapRetainedBytes(pO);
+      if( nO > 0 ){ prollyMutMapReleaseRetained(pO); nRetBytes -= nO; }
+    }
+  }
+  if( nRet >= MUTMAP_BTREE_RETAIN_MAPS ) tableEntryFreePending(pTE);
+}
+
 static int flushTablePendingCore(
   Btree *pBtree,
   BtShared *pBt,
@@ -123,17 +153,8 @@ static int flushTablePendingCore(
   if( pTE->pPending==pMap ){
     if( clearInPlace ){
       prollyMutMapClear(pMap);
-    }else if( pMap->aEntries==pMap->aInlineEntries
-           && !pMap->aHash && !pMap->aPrefixHash && !pMap->aOrder && !pMap->aPos
-           && !pMap->pArena && !pMap->pBigArena && !pMap->aUndo && !pMap->aSortScratch ){
-      int nRet = 0, k;
-      for(k=0; k<pBtree->cat.n && nRet<8; k++){
-        ProllyMutMap *pO = (ProllyMutMap*)pBtree->cat.a[k].pPending;
-        if( pO && pO!=pMap && prollyMutMapIsEmpty(pO) ) nRet++;
-      }
-      if( nRet<8 ) prollyMutMapClear(pMap); else tableEntryFreePending(pTE);
     }else{
-      tableEntryFreePending(pTE);
+      btreeRetainOrEvictPending(pBtree, pTE, pMap);
     }
   }
   /* Clearing or swapping leaves every cursor's mmIdx stale. */
@@ -223,23 +244,38 @@ void refreshCursorMutMapAliases(Btree *pBtree, BtShared *pBt,
   }
 }
 
+static void btreeStealRetainedInto(Btree *pBtree, ProllyMutMap *pDst){
+  ProllyMutMap *pBest = 0;
+  i64 nBest = 0;
+  int k;
+  for(k=0; k<pBtree->cat.n; k++){
+    ProllyMutMap *pO = (ProllyMutMap*)pBtree->cat.a[k].pPending;
+    if( pO && pO!=pDst && prollyMutMapIsEmpty(pO) && !pO->keepSorted ){
+      i64 nO = prollyMutMapRetainedBytes(pO);
+      if( nO > nBest ){ nBest = nO; pBest = pO; }
+    }
+  }
+  if( pBest ) prollyMutMapStealRetained(pDst, pBest);
+}
+
 static int ensureMutMap(BtCursor *pCur){
   int rc;
   struct TableEntry *pTE;
   ProllyMutMap *pMap;
 
-  assert( pCur!=0 && pCur->pBtree!=0 );
-  assert( pCur->curFlags & BTCF_WriteFlag );
+  assert( pCur!=0 && pCur->pBtree!=0 && (pCur->curFlags & BTCF_WriteFlag) );
   pTE = cursorTableEntry(pCur);
   if( !pTE ) return SQLITE_INTERNAL;
 
   if( pTE->pPending ){
     ProllyMutMap *pExisting = (ProllyMutMap*)pTE->pPending;
     /* Empty maps still track savepoint depth. */
-    if( pCur->pBtree
-     && prollyMutMapIsEmpty(pExisting)
-     && pExisting->currentSavepointLevel != pCur->pBtree->nSavepoint ){
+    if( pCur->pBtree && prollyMutMapIsEmpty(pExisting) ){
       pExisting->currentSavepointLevel = pCur->pBtree->nSavepoint;
+      if( pCur->pgnoRoot>1 && !pExisting->keepSorted
+       && pExisting->aEntries==pExisting->aInlineEntries && !pExisting->pArena ){
+        btreeStealRetainedInto(pCur->pBtree, pExisting);
+      }
     }
     if( pCur->pBt ) pExisting->pStats = &pCur->pBt->stats;
     pCur->pMutMap = pExisting;
@@ -250,12 +286,10 @@ static int ensureMutMap(BtCursor *pCur){
   pMap = sqlite3_malloc(sizeof(ProllyMutMap));
   if( !pMap ) return SQLITE_NOMEM;
   rc = prollyMutMapInitMode(pMap, pCur->curIntKey, 0);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(pMap);
-    return rc;
-  }
+  if( rc!=SQLITE_OK ){ sqlite3_free(pMap); return rc; }
   if( pCur->pBtree ){
     pMap->currentSavepointLevel = pCur->pBtree->nSavepoint;
+    if( pCur->pgnoRoot>1 ) btreeStealRetainedInto(pCur->pBtree, pMap);
   }
   if( pCur->pBt ) pMap->pStats = &pCur->pBt->stats;
   pTE->pPending = pMap;
