@@ -1008,7 +1008,10 @@ Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
      && (!p->bRequireSuffix || zName[p->nPrefix]) ){
       const sqlite3_module *pMod = p->pModule ? p->pModule : p->xModule();
       rc = atRegisterModule(db, p->zPrefix, zName + p->nPrefix, pMod);
-      if( rc!=SQLITE_OK ) return 0;
+      if( rc!=SQLITE_OK ){
+        if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ) sqlite3OomFault(db);
+        return 0;
+      }
       return (Module*)sqlite3HashFind(&db->aModule, zName);
     }
   }

@@ -67,7 +67,7 @@ static const DoltliteStaticModDesc aStaticModules[] = {
 
 Module *doltliteLazyModuleRegister(sqlite3 *db, const char *zName){
   int i, rc;
-  if( !db || !zName ) return 0;
+  if( !db || !zName || db->mallocFailed ) return 0;
   for(i=0; i<ArraySize(aStaticModules); i++){
     if( sqlite3StrICmp(zName, aStaticModules[i].zName)==0 ){
       rc = aStaticModules[i].xRegister(db);
