@@ -28113,7 +28113,10 @@ static void run_fast_open_lazy_register(void){
 
 static void run_wave3a_presence_refcount(const char *zPath){
   sqlite3 *db1 = 0, *db2 = 0, *db3 = 0;
-  int rc, i;
+  int i;
+#ifndef _WIN32
+  int rc;
+#endif
 
   removeDbFiles(zPath);
   /* Brand-new DB created by db1, committed while open, then joined by db2. */
@@ -28135,16 +28138,20 @@ static void run_wave3a_presence_refcount(const char *zPath){
   check("w3a_pres_co2_feat",
       execSql(db2, "SELECT dolt_checkout('feat')")==SQLITE_OK);
 
-  /* db3 on main cannot delete feat while db1 and db2 hold it. */
+  /* db3 on main cannot delete feat while db1 and db2 hold it (Unix presence). */
   check("w3a_pres_open3", sqlite3_open(zPath, &db3)==SQLITE_OK);
+#ifndef _WIN32
   rc = execSqlSilent(db3, "SELECT dolt_branch('-d','feat')");
   check("w3a_pres_del_refused_both", rc!=SQLITE_OK);
+#endif
 
   /* Close db1 (original OS lock holder): handoff keeps presence active for db2. */
   check("w3a_pres_close1", sqlite3_close(db1)==SQLITE_OK);
   db1 = 0;
+#ifndef _WIN32
   rc = execSqlSilent(db3, "SELECT dolt_branch('-d','feat')");
   check("w3a_pres_del_refused_after_handoff", rc!=SQLITE_OK);
+#endif
 
   /* Run >8 reads on db2 to exercise unixDoltliteStatFast lazy dirFd threshold. */
   for(i=0; i<12; i++){
