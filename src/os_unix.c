@@ -45,6 +45,9 @@
 */
 #include "sqliteInt.h"
 #if SQLITE_OS_UNIX              /* This file is used on unix only */
+#ifdef DOLTLITE_PROLLY
+#include "chunk_store.h"
+#endif
 
 /*
 ** There are various methods for file locking used for concurrency
@@ -308,6 +311,7 @@ struct unixFile {
   int nPresence;
   int dirFdPlusOne;                   /* Lazy parent dir fd + 1 for fstatat */
   unsigned char bDirFdTried;          /* Non-zero once dirFd open attempted */
+  unsigned char nStatFastCount;       /* Calls to unixDoltliteStatFast */
   const char *zBaseName;              /* Basename slice into zPath */
 #endif
 #ifdef SQLITE_TEST
@@ -1527,6 +1531,10 @@ static void releaseInodeInfo(unixFile *pFile){
       }
       sqlite3_mutex_free(pInode->pLockMutex);
 #ifdef DOLTLITE_PROLLY
+#if !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+      doltliteTailCacheEvictInode((u64)pInode->fileId.dev,
+                                  (u64)pInode->fileId.ino);
+#endif
       sqlite3_free(pInode->aPresence);
 #endif
       sqlite3_free(pInode);
@@ -4651,6 +4659,20 @@ static int unixDoltliteStatFast(unixFile *pFile, struct stat *pBuf){
   sqlite3_mutex_leave(pFile->pInode->pLockMutex);
 #endif
   if( !tried ){
+#if SQLITE_ATOMIC_INTRINSICS
+    unsigned char nStat = __atomic_load_n(&pFile->nStatFastCount,
+                                          __ATOMIC_RELAXED);
+    if( nStat < 8 ){
+      __atomic_store_n(&pFile->nStatFastCount, (unsigned char)(nStat + 1),
+                       __ATOMIC_RELAXED);
+      return osStat(pFile->zPath, pBuf);
+    }
+#else
+    if( pFile->nStatFastCount < 8 ){
+      pFile->nStatFastCount++;
+      return osStat(pFile->zPath, pBuf);
+    }
+#endif
     sqlite3_mutex_enter(pFile->pInode->pLockMutex);
     if( !pFile->bDirFdTried ){
       const char *zSlash = strrchr(pFile->zPath, '/');
@@ -4828,6 +4850,362 @@ int sqlite3OsDoltliteUnlockWithGuard(
   sqlite3_mutex_leave(pInode->pLockMutex);
   return SQLITE_OK;
 }
+
+#if !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+/*
+** Return inode identity, physical size, nanosecond mtime/ctime, current pid,
+** and whether another open unixFile handle in this process references the same
+** inode. Used by the live-peer verified post-checkpoint tail-index cache.
+*/
+int doltliteOsHasLivePeer(sqlite3_file *id){
+  unixFile *pFile;
+  int bPeer = 0;
+  if( id==0 || id->pMethods==0
+   || id->pMethods->xFileControl!=unixFileControl ){
+    return 0;
+  }
+  pFile = (unixFile*)id;
+  if( pFile->h<0 || pFile->pInode==0 ) return 0;
+  unixEnterMutex();
+  bPeer = (pFile->pInode->nRef >= 2);
+  unixLeaveMutex();
+  return bPeer;
+}
+
+#if defined(__APPLE__)
+int doltliteOsCanonicalizeOpenFile(sqlite3_file *id, char **pzOut){
+  unixFile *pFile;
+  char aPath[MAXPATHLEN];
+  struct stat st;
+  int n;
+  char *zDup;
+  *pzOut = 0;
+  if( id==0 || id->pMethods==0
+   || id->pMethods->xFileControl!=unixFileControl ){
+    return 0;
+  }
+  pFile = (unixFile*)id;
+  if( pFile->h<0 || (pFile->ctrlFlags & UNIXFILE_MULTILINK)!=0 ) return 0;
+  if( osFstat(pFile->h, &st)!=0 || !S_ISREG(st.st_mode) || st.st_nlink!=1 ){
+    return 0;
+  }
+  if( osFcntl(pFile->h, F_GETPATH, aPath)!=0 || aPath[0]!='/' ) return 0;
+  n = (int)strlen(aPath);
+  if( n<=0 || n>=MAX_PATHNAME ) return 0;
+  zDup = (char*)sqlite3_malloc(n + 2);
+  if( !zDup ) return 0;
+  memcpy(zDup, aPath, (size_t)n);
+  zDup[n] = '\0';
+  zDup[n + 1] = '\0';
+  pFile->zPath = zDup;
+  *pzOut = zDup;
+  return 1;
+}
+#endif
+
+int doltliteOsFileIdent(sqlite3_file *id, DoltliteFileIdent *pOut){
+  unixFile *pFile;
+  struct stat st;
+  if( id==0 || id->pMethods==0
+   || id->pMethods->xFileControl!=unixFileControl ){
+    return SQLITE_NOTFOUND;
+  }
+  pFile = (unixFile*)id;
+  if( pFile->h<0 || pFile->pInode==0 ) return SQLITE_NOTFOUND;
+  if( osFstat(pFile->h, &st)!=0 ) return SQLITE_IOERR_FSTAT;
+  pOut->dev = (u64)st.st_dev;
+  pOut->ino = (u64)st.st_ino;
+  pOut->fileSize = (i64)st.st_size;
+#if defined(__APPLE__)
+  pOut->mtimeSec = (i64)st.st_mtimespec.tv_sec;
+  pOut->mtimeNsec = (i64)st.st_mtimespec.tv_nsec;
+  pOut->ctimeSec = (i64)st.st_ctimespec.tv_sec;
+  pOut->ctimeNsec = (i64)st.st_ctimespec.tv_nsec;
+#elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) \
+   || defined(__linux__)
+  pOut->mtimeSec = (i64)st.st_mtim.tv_sec;
+  pOut->mtimeNsec = (i64)st.st_mtim.tv_nsec;
+  pOut->ctimeSec = (i64)st.st_ctim.tv_sec;
+  pOut->ctimeNsec = (i64)st.st_ctim.tv_nsec;
+#else
+  pOut->mtimeSec = (i64)st.st_mtime;
+  pOut->mtimeNsec = 0;
+  pOut->ctimeSec = (i64)st.st_ctime;
+  pOut->ctimeNsec = 0;
+#endif
+  pOut->pid = (int)osGetpid(0);
+  unixEnterMutex();
+  pOut->bHasLivePeer = (pFile->pInode!=0 && pFile->pInode->nRef>=2);
+  unixLeaveMutex();
+  return SQLITE_OK;
+}
+
+/*
+** Process-wide refcounted branch-presence table keyed by (pVfs, zPath,
+** zBranch). Avoids redundant .lock open/statfs/fcntl/close when another
+** connection in the same process already holds OS presence on the branch.
+** Guarded by SQLITE_MUTEX_STATIC_VFS3 and validated against getpid() so a
+** forked child never inherits parent state or locks.
+*/
+typedef struct UnixPresenceRef UnixPresenceRef;
+struct UnixPresenceRef {
+  sqlite3_vfs *pVfs;
+  char *zPath;
+  char *zBranch;
+  sqlite3_file *pHolderFile;
+  sqlite3_file *pOwnedFile;
+  char *zOwnedLock;
+  sqlite3_int64 iOffset;
+  int nRef;
+};
+
+static UnixPresenceRef *aUnixPresRef = 0;
+static int nUnixPresRef = 0;
+static int nUnixPresRefAlloc = 0;
+static int unixPresRefPid = 0;
+
+static void unixPresRefResetFork(int curPid){
+  if( unixPresRefPid!=curPid ){
+    /* After fork(), do not close parent fds or free parent-owned handles;
+    ** discard table state so the child acquires its own OS locks cleanly. */
+    aUnixPresRef = 0;
+    nUnixPresRef = 0;
+    nUnixPresRefAlloc = 0;
+    unixPresRefPid = curPid;
+  }
+}
+
+static int unixPresRefFind(
+  sqlite3_vfs *pVfs,
+  const char *zPath,
+  const char *zBranch
+){
+  int i;
+  for(i=0; i<nUnixPresRef; i++){
+    if( aUnixPresRef[i].pVfs==pVfs
+     && strcmp(aUnixPresRef[i].zPath, zPath)==0
+     && strcmp(aUnixPresRef[i].zBranch, zBranch)==0 ){
+      return i;
+    }
+  }
+  return -1;
+}
+
+static void unixPresRefRemoveAt(int idx){
+  sqlite3_free(aUnixPresRef[idx].zPath);
+  sqlite3_free(aUnixPresRef[idx].zBranch);
+  nUnixPresRef--;
+  if( idx<nUnixPresRef ){
+    aUnixPresRef[idx] = aUnixPresRef[nUnixPresRef];
+  }
+  if( nUnixPresRef==0 ){
+    sqlite3_free(aUnixPresRef);
+    aUnixPresRef = 0;
+    nUnixPresRefAlloc = 0;
+  }
+}
+
+static void unixPresRefCloseOwned(
+  sqlite3_file *pFile,
+  char *zLock,
+  sqlite3_int64 iOffset
+){
+  if( pFile ){
+    DoltliteBranchPresence x;
+    x.eOp = DOLTLITE_PRESENCE_RELEASE;
+    x.iOffset = iOffset;
+    x.bInUse = 0;
+    sqlite3OsFileControlHint(pFile, SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE, &x);
+    sqlite3OsCloseFree(pFile);
+  }
+  sqlite3_free(zLock);
+}
+
+int doltliteOsPresenceTryJoin(
+  sqlite3_vfs *pVfs,
+  const char *zPath,
+  const char *zBranch,
+  sqlite3_int64 *piOffset
+){
+  sqlite3_mutex *pMtx;
+  int idx, curPid, bJoined = 0;
+  if( !pVfs || !zPath || !zBranch ) return 0;
+  curPid = (int)osGetpid(0);
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
+  sqlite3_mutex_enter(pMtx);
+  unixPresRefResetFork(curPid);
+  idx = unixPresRefFind(pVfs, zPath, zBranch);
+  if( idx>=0 && (aUnixPresRef[idx].pHolderFile || aUnixPresRef[idx].pOwnedFile) ){
+    aUnixPresRef[idx].nRef++;
+    *piOffset = aUnixPresRef[idx].iOffset;
+    bJoined = 1;
+  }
+  sqlite3_mutex_leave(pMtx);
+  return bJoined;
+}
+
+int doltliteOsPresenceRegister(
+  sqlite3_vfs *pVfs,
+  const char *zPath,
+  const char *zBranch,
+  sqlite3_file *pHolderFile,
+  sqlite3_int64 iOffset
+){
+  sqlite3_mutex *pMtx;
+  int idx, curPid, bAlreadyHeld = 0;
+  if( !pVfs || !zPath || !zBranch || !pHolderFile ) return 0;
+  curPid = (int)osGetpid(0);
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
+  sqlite3_mutex_enter(pMtx);
+  unixPresRefResetFork(curPid);
+  idx = unixPresRefFind(pVfs, zPath, zBranch);
+  if( idx>=0 ){
+    if( aUnixPresRef[idx].pHolderFile || aUnixPresRef[idx].pOwnedFile ){ bAlreadyHeld = 1; }
+    else{ aUnixPresRef[idx].pHolderFile = pHolderFile; aUnixPresRef[idx].iOffset = iOffset; }
+    aUnixPresRef[idx].nRef++; sqlite3_mutex_leave(pMtx); return bAlreadyHeld;
+  }
+  if( nUnixPresRef>=nUnixPresRefAlloc ){
+    int nNew = nUnixPresRefAlloc ? nUnixPresRefAlloc * 2 : 8;
+    UnixPresenceRef *aNew = (UnixPresenceRef*)sqlite3_realloc64(
+        aUnixPresRef, (u64)nNew * sizeof(UnixPresenceRef));
+    if( !aNew ){
+      sqlite3_mutex_leave(pMtx);
+      return 0;
+    }
+    aUnixPresRef = aNew;
+    nUnixPresRefAlloc = nNew;
+  }
+  {
+    char *zPathCopy = sqlite3_mprintf("%s", zPath);
+    char *zBranchCopy = sqlite3_mprintf("%s", zBranch);
+    if( zPathCopy && zBranchCopy ){
+      UnixPresenceRef *e = &aUnixPresRef[nUnixPresRef++];
+      memset(e, 0, sizeof(*e));
+      e->pVfs = pVfs;
+      e->zPath = zPathCopy;
+      e->zBranch = zBranchCopy;
+      e->pHolderFile = pHolderFile;
+      e->iOffset = iOffset;
+      e->nRef = 1;
+    }else{
+      sqlite3_free(zPathCopy);
+      sqlite3_free(zBranchCopy);
+    }
+  }
+  sqlite3_mutex_leave(pMtx);
+  return 0;
+}
+
+void doltliteOsPresenceRelease(
+  sqlite3_vfs *pVfs,
+  const char *zPath,
+  const char *zBranch,
+  sqlite3_file *pHolderFile,
+  const char *zLockPath,
+  int *pbReleaseOs
+){
+  sqlite3_mutex *pMtx;
+  sqlite3_file *pOwnedToClose = 0, *pNewOwned = 0;
+  char *zOwnedToFree = 0, *zNewLock = 0;
+  sqlite3_int64 iOwnedOff = 0, iOff = 0;
+  int idx, curPid;
+  *pbReleaseOs = (pHolderFile!=0);
+  if( !pVfs || !zPath || !zBranch ) return;
+  curPid = (int)osGetpid(0);
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
+  sqlite3_mutex_enter(pMtx);
+  unixPresRefResetFork(curPid);
+  idx = unixPresRefFind(pVfs, zPath, zBranch);
+  if( idx<0 ){ sqlite3_mutex_leave(pMtx); return; }
+  if( pHolderFile && aUnixPresRef[idx].pHolderFile==pHolderFile
+   && aUnixPresRef[idx].nRef>1 && !aUnixPresRef[idx].pOwnedFile && zLockPath ){
+    /* Hand off OS F_RDLCK to a detached RO handle outside pMtx before release. */
+    int nL = (int)strlen(zLockPath), rc = SQLITE_NOMEM;
+    iOff = aUnixPresRef[idx].iOffset;
+    sqlite3_mutex_leave(pMtx);
+    zNewLock = (char*)sqlite3_malloc(nL + 2);
+    if( zNewLock ){
+      memcpy(zNewLock, zLockPath, (size_t)nL);
+      zNewLock[nL] = '\0'; zNewLock[nL + 1] = '\0';
+      rc = sqlite3OsOpenMalloc(pVfs, zNewLock, &pNewOwned,
+                               SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB, 0);
+      if( rc==SQLITE_OK && pNewOwned ){
+        DoltliteBranchPresence x;
+        x.eOp = DOLTLITE_PRESENCE_HOLD; x.iOffset = iOff; x.bInUse = 0;
+        rc = sqlite3OsFileControl(pNewOwned, SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE, &x);
+      }
+      if( rc!=SQLITE_OK ){
+        unixPresRefCloseOwned(pNewOwned, zNewLock, iOff);
+        pNewOwned = 0; zNewLock = 0;
+      }
+    }
+    sqlite3_mutex_enter(pMtx);
+    unixPresRefResetFork(curPid);
+    idx = unixPresRefFind(pVfs, zPath, zBranch);
+  }
+  if( idx>=0 ){
+    aUnixPresRef[idx].nRef--;
+    if( aUnixPresRef[idx].nRef<=0 ){
+      pOwnedToClose = aUnixPresRef[idx].pOwnedFile;
+      zOwnedToFree = aUnixPresRef[idx].zOwnedLock;
+      iOwnedOff = aUnixPresRef[idx].iOffset;
+      unixPresRefRemoveAt(idx);
+    }else if( pHolderFile && aUnixPresRef[idx].pHolderFile==pHolderFile ){
+      aUnixPresRef[idx].pHolderFile = 0;
+      if( !aUnixPresRef[idx].pOwnedFile && pNewOwned ){
+        aUnixPresRef[idx].pOwnedFile = pNewOwned;
+        aUnixPresRef[idx].zOwnedLock = zNewLock;
+        pNewOwned = 0; zNewLock = 0;
+      }
+    }
+  }
+  sqlite3_mutex_leave(pMtx);
+  if( pNewOwned || zNewLock ) unixPresRefCloseOwned(pNewOwned, zNewLock, iOff);
+  if( pOwnedToClose || zOwnedToFree ){
+    unixPresRefCloseOwned(pOwnedToClose, zOwnedToFree, iOwnedOff);
+  }
+}
+
+int doltliteOsPresenceCheckLocal(
+  sqlite3_vfs *pVfs,
+  const char *zPath,
+  const char *zBranch,
+  int bSelfHolds,
+  int *pbHandled,
+  int *pbInUse
+){
+  sqlite3_mutex *pMtx;
+  int idx, curPid, rc = SQLITE_OK;
+  *pbHandled = 0;
+  *pbInUse = 0;
+  if( !pVfs || !zPath || !zBranch ) return SQLITE_OK;
+  curPid = (int)osGetpid(0);
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
+  sqlite3_mutex_enter(pMtx);
+  unixPresRefResetFork(curPid);
+  idx = unixPresRefFind(pVfs, zPath, zBranch);
+  if( idx>=0 ){
+    if( aUnixPresRef[idx].nRef > (bSelfHolds ? 1 : 0) ){
+      *pbHandled = 1;
+      *pbInUse = 1;
+    }else if( bSelfHolds && aUnixPresRef[idx].nRef==1
+           && aUnixPresRef[idx].pOwnedFile!=0 ){
+      DoltliteBranchPresence x;
+      x.eOp = DOLTLITE_PRESENCE_PROBE;
+      x.iOffset = aUnixPresRef[idx].iOffset;
+      x.bInUse = 0;
+      rc = sqlite3OsFileControl(aUnixPresRef[idx].pOwnedFile,
+                                SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE, &x);
+      if( rc==SQLITE_OK ){
+        *pbHandled = 1;
+        *pbInUse = x.bInUse;
+      }
+    }
+  }
+  sqlite3_mutex_leave(pMtx);
+  return rc;
+}
+#endif
 #endif
 
 /*
@@ -6462,6 +6840,9 @@ static const sqlite3_io_methods *autolockIoFinderImpl(
     const char *zFilesystem;              /* Filesystem type name */
     const sqlite3_io_methods *pMethods;   /* Appropriate locking method */
   } aMap[] = {
+#ifdef DOLTLITE_PROLLY
+    { "apfs",   &posixIoMethods },
+#endif
     { "hfs",    &posixIoMethods },
     { "ufs",    &posixIoMethods },
     { "afpfs",  &afpIoMethods },
@@ -6478,7 +6859,11 @@ static const sqlite3_io_methods *autolockIoFinderImpl(
     ** that does not need to be locked. */
     return &nolockIoMethods;
   }
+#ifdef DOLTLITE_PROLLY
+  if( fstatfs(pNew->h, &fsInfo) != -1 ){
+#else
   if( statfs(filePath, &fsInfo) != -1 ){
+#endif
     if( fsInfo.f_flags & MNT_RDONLY ){
       return &nolockIoMethods;
     }

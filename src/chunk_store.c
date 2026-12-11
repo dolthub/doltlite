@@ -50,27 +50,18 @@ int chunkStoreValidateWorkingSetBlob(const u8 *data, int nData){
 }
 
 
-int csOpenFile(
-  sqlite3_vfs *pVfs,
-  const char *zPath,
-  sqlite3_file **ppFile,
-  int flags,
-  int *pOutFlags
-){
-  int rc;
-  int outFlags = 0;
-  rc = sqlite3OsOpenMalloc(pVfs, zPath, ppFile, flags, &outFlags);
+int csOpenFile(sqlite3_vfs *pVfs, const char *zPath, sqlite3_file **ppFile,
+               int flags, int *pOutFlags){
+  int outFlags = 0, rc = sqlite3OsOpenMalloc(pVfs, zPath, ppFile, flags, &outFlags);
   if( pOutFlags ) *pOutFlags = outFlags;
   return rc;
 }
 
 int csFileSizeByName(sqlite3_vfs *pVfs, const char *zPath, i64 *pSize){
   sqlite3_file *pFile = 0;
-  int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB;
   int rc;
-
   *pSize = 0;
-  rc = csOpenFile(pVfs, zPath, &pFile, flags, 0);
+  rc = csOpenFile(pVfs, zPath, &pFile, SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB, 0);
   if( rc!=SQLITE_OK ) return rc;
   rc = sqlite3OsFileSize(pFile, pSize);
   sqlite3OsCloseFree(pFile);
@@ -190,32 +181,22 @@ int chunkStoreDupFilenameDoubleNul(const char *z, char **pzOut){
 }
 
 int chunkStoreCanonicalFilename(
-  sqlite3_vfs *pVfs,
-  const char *zFilename,
-  char **pzOut,
-  int flags
+  sqlite3_vfs *pVfs, const char *zFilename, char **pzOut, int flags
 ){
-  int nPath;
-  int rc;
+  int nPath, rc;
   char *zFull;
-
   *pzOut = 0;
   assert( pVfs!=0 );
-
   nPath = pVfs->mxPathname + 1;
   zFull = (char*)sqlite3_malloc(nPath);
   if( !zFull ) return SQLITE_NOMEM;
-
   rc = sqlite3OsFullPathname(pVfs, zFilename, nPath, zFull);
 #if SQLITE_OS_WIN
   if( rc==SQLITE_OK || rc==SQLITE_OK_SYMLINK ){
     if( !(zFull[0]=='\\' && zFull[1]=='\\'
        && (zFull[2]=='?' || zFull[2]=='.') && zFull[3]=='\\') ){
       char *z = zFull;
-      while( *z ){
-        if( *z=='\\' ) *z = '/';
-        z++;
-      }
+      while( *z ){ if( *z=='\\' ) *z = '/'; z++; }
     }
   }
 #endif
@@ -229,27 +210,19 @@ int chunkStoreCanonicalFilename(
   }
   if( rc==SQLITE_OK ){
     rc = chunkStoreDupFilenameDoubleNul(zFull, pzOut);
-    sqlite3_free(zFull);
-    return rc;
   }
   sqlite3_free(zFull);
   return rc;
 }
 
 int chunkStorePathsAreSameFile(
-  sqlite3_vfs *pLocalVfs,
-  const char *zLocalPath,
-  sqlite3_vfs *pRemoteVfs,
-  const char *zRemotePath,
-  int *pbSame
+  sqlite3_vfs *pLocalVfs, const char *zLocalPath,
+  sqlite3_vfs *pRemoteVfs, const char *zRemotePath, int *pbSame
 ){
-  char *zLocalCanon = 0;
-  char *zRemoteCanon = 0;
+  char *zLocalCanon = 0, *zRemoteCanon = 0;
   int rc;
-
   *pbSame = 0;
-  if( !pLocalVfs || !pRemoteVfs
-   || !zLocalPath || !zLocalPath[0]
+  if( !pLocalVfs || !pRemoteVfs || !zLocalPath || !zLocalPath[0]
    || !zRemotePath || !zRemotePath[0] ){
     return SQLITE_OK;
   }
@@ -263,9 +236,7 @@ int chunkStorePathsAreSameFile(
 #else
     *pbSame = strcmp(zLocalCanon, zRemoteCanon)==0;
 #endif
-    if( !*pbSame ){
-      *pbSame = csHostPathsAreSameFile(zLocalCanon, zRemoteCanon);
-    }
+    if( !*pbSame ) *pbSame = csHostPathsAreSameFile(zLocalCanon, zRemoteCanon);
   }else if( rc!=SQLITE_NOMEM && rc!=SQLITE_IOERR_NOMEM ){
     rc = SQLITE_OK;
   }
@@ -274,11 +245,7 @@ int chunkStorePathsAreSameFile(
   return rc;
 }
 
-int chunkStorePathIsDirectory(
-  sqlite3_vfs *pVfs,
-  const char *zPath,
-  int *pIsDir
-){
+int chunkStorePathIsDirectory(sqlite3_vfs *pVfs, const char *zPath, int *pIsDir){
   *pIsDir = 0;
   if( sqlite3IsDoltliteSharedMemVfs(pVfs) ) return SQLITE_OK;
   return sqlite3OsDoltlitePathIsDirectory(zPath, pIsDir);
@@ -311,20 +278,51 @@ int chunkStoreProbeFile(
       return SQLITE_OK;
     }
   }
-  rc = chunkStorePathIsDirectory(pVfs, zFilename, &isDir);
-  if( rc!=SQLITE_OK || isDir ) return rc;
-  rc = chunkStoreCanonicalFilename(pVfs, zFilename, &zProbe,
-                                   pKeep ? vfsFlags : 0);
-  if( rc!=SQLITE_OK ) return rc;
-  /* zProbe must outlive close: unixClose logs pFile->zPath. */
-  rc = sqlite3OsOpenMalloc(pVfs, zProbe, &pFile, openFlags, &outFlags);
-  if( rc!=SQLITE_OK ){
-    if( pFile ) sqlite3OsCloseFree(pFile);
-    sqlite3_free(zProbe);
-    return rc;
+  if( wantRO ){
+    rc = chunkStorePathIsDirectory(pVfs, zFilename, &isDir);
+    if( rc!=SQLITE_OK || isDir ) return rc;
+  }
+#if defined(__APPLE__) && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  if( pKeep && bKnownExists && (vfsFlags & SQLITE_OPEN_NOFOLLOW)==0
+   && pVfs->zName && strcmp(pVfs->zName, "unix")==0 ){
+    size_t nFn = strlen(zFilename);
+    if( nFn < 512 ){
+      char aTmp[514];
+      memcpy(aTmp, zFilename, nFn);
+      aTmp[nFn] = '\0'; aTmp[nFn + 1] = '\0';
+      rc = sqlite3OsOpenMalloc(pVfs, aTmp, &pFile, openFlags, &outFlags);
+      if( rc!=SQLITE_OK ){
+        if( pFile ){ sqlite3OsCloseFree(pFile); pFile = 0; }
+        if( (rc & 0xff)!=SQLITE_CANTOPEN ) return rc;
+      }else if( !doltliteOsCanonicalizeOpenFile(pFile, &zProbe) ){
+        sqlite3OsCloseFree(pFile);
+        pFile = 0;
+      }
+    }
+  }
+#endif
+  if( !pFile ){
+    rc = chunkStoreCanonicalFilename(pVfs, zFilename, &zProbe, pKeep ? vfsFlags : 0);
+    if( rc!=SQLITE_OK ) return rc;
+    /* zProbe must outlive close: unixClose logs pFile->zPath. */
+    rc = sqlite3OsOpenMalloc(pVfs, zProbe, &pFile, openFlags, &outFlags);
+    if( rc!=SQLITE_OK ){
+      if( pFile ) sqlite3OsCloseFree(pFile);
+      sqlite3_free(zProbe);
+      return rc;
+    }
   }
   rc = sqlite3OsRead(pFile, aBuf, nBuf, 0);
-  if( rc==SQLITE_OK ) *pRead = 1;
+  if( rc==SQLITE_OK ){
+    *pRead = 1;
+    if( pKeep && nBuf>=CHUNK_MANIFEST_SIZE ){
+      memcpy(pKeep->aManifest, aBuf, CHUNK_MANIFEST_SIZE);
+      pKeep->bHaveManifest = 1;
+    }
+  }else if( rc==SQLITE_IOERR_SHORT_READ && nBuf>16 ){
+    i64 sz = 0;
+    if( sqlite3OsFileSize(pFile, &sz)==SQLITE_OK && sz>=16 ) *pRead = 1;
+  }
   if( (rc==SQLITE_OK || rc==SQLITE_IOERR_SHORT_READ) && pKeep ){
     pKeep->zCanonical = zProbe;
     pKeep->pFile = pFile;
@@ -340,14 +338,12 @@ int chunkStoreProbeFile(
 
 int chunkStoreReadFileHeader(sqlite3_vfs *pVfs, const char *zFilename,
                              u8 *aBuf, int nBuf, int *pRead){
-  return chunkStoreProbeFile(pVfs, zFilename, SQLITE_OPEN_READONLY, 0,
-                             aBuf, nBuf, pRead, 0);
+  return chunkStoreProbeFile(pVfs, zFilename, SQLITE_OPEN_READONLY, 0, aBuf, nBuf, pRead, 0);
 }
 
 int csSyncFile(ChunkStore *cs){
   if( cs->noSync ) return SQLITE_OK;
-  return sqlite3OsSync(cs->file.pFile,
-                       cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
+  return sqlite3OsSync(cs->file.pFile, cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
 }
 
 int csClampedSectorSize(sqlite3_file *pFile){
@@ -372,14 +368,8 @@ static int csZeroTailProbeSize(sqlite3_file *pFile){
 
 static int csBufHasNonZero(const u8 *p, int n){
   int i = 0;
-  for( ; i+8<=n; i+=8 ){
-    u64 w;
-    memcpy(&w, p + i, 8);
-    if( w!=0 ) return 1;
-  }
-  for( ; i<n; i++ ){
-    if( p[i]!=0 ) return 1;
-  }
+  for( ; i+8<=n; i+=8 ){ u64 w; memcpy(&w, p + i, 8); if( w!=0 ) return 1; }
+  for( ; i<n; i++ ){ if( p[i]!=0 ) return 1; }
   return 0;
 }
 
@@ -710,15 +700,19 @@ void csWalFormatRootRecord(
   csManifestSeal(aRoot + 1, iRootOff);
 }
 
-static int csReadManifest(ChunkStore *cs){
-  u8 aBuf[CHUNK_MANIFEST_SIZE];
+static int csReadManifest(ChunkStore *cs, const u8 *pPreRead){
+  u8 aStack[CHUNK_MANIFEST_SIZE];
+  const u8 *aBuf = pPreRead;
   u32 magic, version;
   int rc;
 
-  rc = sqlite3OsRead(cs->file.pFile, aBuf, CHUNK_MANIFEST_SIZE, 0);
-  /* Short/garbage open is SQLITE_NOTADB, not IOERR_SHORT_READ (misc5-4.1). */
-  if( rc==SQLITE_IOERR_SHORT_READ ) return SQLITE_NOTADB;
-  if( rc != SQLITE_OK ) return rc;
+  if( !aBuf ){
+    rc = sqlite3OsRead(cs->file.pFile, aStack, CHUNK_MANIFEST_SIZE, 0);
+    /* Short/garbage open is SQLITE_NOTADB, not IOERR_SHORT_READ (misc5-4.1). */
+    if( rc==SQLITE_IOERR_SHORT_READ ) return SQLITE_NOTADB;
+    if( rc != SQLITE_OK ) return rc;
+    aBuf = aStack;
+  }
 
   magic = CS_READ_U32(aBuf + CS_MANIFEST_MAGIC_OFF);
   version = CS_READ_U32(aBuf + CS_MANIFEST_VERSION_OFF);
@@ -880,15 +874,18 @@ static int csOpenLoadExistingStore(
   if( !cs->readOnly && sqlite3OsDoltliteHasMultipleLinks(cs->file.pFile) ){
     cs->readOnly = 1;
   }
-  /* Some VFSes report a 0-byte file as present. Stock opens it empty. */
-  rc = sqlite3OsFileSize(cs->file.pFile, &mainSize);
-  if( rc != SQLITE_OK ){ chunkStoreClose(cs); return rc; }
-  if( mainSize==0 ){
-    csCloseFile(cs->file.pFile);
-    cs->file.pFile = 0;
-    cs->readOnly = (flags & SQLITE_OPEN_READONLY)!=0;
-    *pbOpenedEmpty = 1;
-    return SQLITE_OK;
+  /* Some VFSes report a 0-byte file as present. Stock opens it empty.
+  ** A pre-read 168-byte manifest already proves the file is non-empty. */
+  if( !(pProbe && pProbe->bHaveManifest) ){
+    rc = sqlite3OsFileSize(cs->file.pFile, &mainSize);
+    if( rc != SQLITE_OK ){ chunkStoreClose(cs); return rc; }
+    if( mainSize==0 ){
+      csCloseFile(cs->file.pFile);
+      cs->file.pFile = 0;
+      cs->readOnly = (flags & SQLITE_OPEN_READONLY)!=0;
+      *pbOpenedEmpty = 1;
+      return SQLITE_OK;
+    }
   }
 
   if( !cs->isBuffer && !cs->noReadLock ){
@@ -908,6 +905,7 @@ static int csOpenLoadExistingStore(
       chunkStoreClose(cs);
       return rc;
     }
+    if( retry>0 && pProbe ) pProbe->bHaveManifest = 0;
   }
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
   {
@@ -916,6 +914,7 @@ static int csOpenLoadExistingStore(
     if( rc==SQLITE_OK && pending && deferBusy && !cs->readOnly ){
       rc = csReadUnlock(cs, pReadLock);
       if( rc==SQLITE_OK ) rc = csWasmRecoverReplacement(cs);
+      if( pProbe ) pProbe->bHaveManifest = 0;
       if( rc==SQLITE_OK ) rc = csReadLock(cs, pReadLock);
       if( rc==SQLITE_OK ) rc = csWasmReplacementPending(cs, &pending);
     }
@@ -929,7 +928,11 @@ static int csOpenLoadExistingStore(
     }
   }
 #endif
-  rc = csReadManifest(cs);
+  rc = csReadManifest(cs, (pProbe && pProbe->bHaveManifest) ? pProbe->aManifest : 0);
+  if( (rc==SQLITE_NOTADB || rc==SQLITE_CORRUPT) && pProbe && pProbe->bHaveManifest ){
+    pProbe->bHaveManifest = 0;
+    rc = csReadManifest(cs, 0);
+  }
   /* Stock defers NOTADB and damaged headers until first use; keep bytes. */
   if( rc==SQLITE_NOTADB || rc==SQLITE_CORRUPT ){
     if( rc==SQLITE_NOTADB ){
@@ -1398,12 +1401,25 @@ int chunkStoreClose(ChunkStore *cs){
     cs->pDeferredPubUnlock = 0;
   }
   chunkStoreSourceClose(cs);
-  /* Clean-close marker is optional; failures are silent, so malloc is benign. */
+  /* Clean-close marker is optional; failures are silent, so malloc is benign.
+  ** A non-writing handle closing while a live peer in this process holds the
+  ** inode open skips advisory close-marker I/O; the remaining peer handles it. */
   sqlite3BeginBenignMalloc();
   (void)csScrubFailedRoot(cs);
-  csAdoptPeerCloseMarker(cs);
-  csWriteCleanCloseMarker(cs);
-  csTrimZeroTail(cs);
+  {
+    int bSkipPeerClose = 0;
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+    if( cs->file.pFile && !CS_GRAPH_LOCK(cs) && !cs->bTailTrusted
+     && doltliteOsHasLivePeer(cs->file.pFile) ){
+      bSkipPeerClose = 1;
+    }
+#endif
+    if( !bSkipPeerClose ){
+      csAdoptPeerCloseMarker(cs);
+      csWriteCleanCloseMarker(cs);
+      csTrimZeroTail(cs);
+    }
+  }
   sqlite3EndBenignMalloc();
   chunkStoreUnlock(cs);
   csFileUnlock(CS_GRAPH_LOCK(cs), &cs->pGraphLockName);
@@ -1440,13 +1456,8 @@ int chunkStoreClose(ChunkStore *cs){
   return SQLITE_OK;
 }
 
-const char *chunkStoreGetDefaultBranch(ChunkStore *cs){
-  return cs->refs.zDefaultBranch ? cs->refs.zDefaultBranch : "main";
-}
-
-int chunkStoreIsEmpty(ChunkStore *cs){
-  return cs->refs.nBranches == 0 && prollyHashIsEmpty(&cs->refs.refsHash);
-}
+const char *chunkStoreGetDefaultBranch(ChunkStore *cs){ return cs->refs.zDefaultBranch ? cs->refs.zDefaultBranch : "main"; }
+int chunkStoreIsEmpty(ChunkStore *cs){ return cs->refs.nBranches == 0 && prollyHashIsEmpty(&cs->refs.refsHash); }
 
 void chunkStoreClearRefs(ChunkStore *cs){
   csFreeRefArrays(cs);
@@ -1456,23 +1467,16 @@ void chunkStoreClearRefs(ChunkStore *cs){
 
 int chunkStoreReloadRefs(ChunkStore *cs){
   u8 *refsData = 0;
-  int nRefsData = 0;
-  int rc;
-
+  int nRefsData = 0, rc;
   if( prollyHashIsEmpty(&cs->refs.refsHash) ) return SQLITE_OK;
-
   rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
-  if( rc==SQLITE_OK ){
-    rc = csReplaceRefsStateFromBlob(cs, refsData, nRefsData, 0);
-  }
+  if( rc==SQLITE_OK ) rc = csReplaceRefsStateFromBlob(cs, refsData, nRefsData, 0);
   sqlite3_free(refsData);
   cs->bRefsStale = rc!=SQLITE_OK;
   return rc;
 }
 
-const char *chunkStoreFilename(ChunkStore *cs){
-  return cs->file.zFilename;
-}
+const char *chunkStoreFilename(ChunkStore *cs){ return cs->file.zFilename; }
 
 int chunkStoreReserveBatchSlot(
   ChunkWriteBatch *pBatch, int nData, ChunkWriteSlot *pSlot
