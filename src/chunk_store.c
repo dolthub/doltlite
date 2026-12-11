@@ -905,6 +905,7 @@ static int csOpenLoadExistingStore(
       chunkStoreClose(cs);
       return rc;
     }
+    if( retry>0 && pProbe ) pProbe->bHaveManifest = 0;
   }
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
   {
@@ -913,6 +914,7 @@ static int csOpenLoadExistingStore(
     if( rc==SQLITE_OK && pending && deferBusy && !cs->readOnly ){
       rc = csReadUnlock(cs, pReadLock);
       if( rc==SQLITE_OK ) rc = csWasmRecoverReplacement(cs);
+      if( pProbe ) pProbe->bHaveManifest = 0;
       if( rc==SQLITE_OK ) rc = csReadLock(cs, pReadLock);
       if( rc==SQLITE_OK ) rc = csWasmReplacementPending(cs, &pending);
     }
@@ -927,6 +929,10 @@ static int csOpenLoadExistingStore(
   }
 #endif
   rc = csReadManifest(cs, (pProbe && pProbe->bHaveManifest) ? pProbe->aManifest : 0);
+  if( (rc==SQLITE_NOTADB || rc==SQLITE_CORRUPT) && pProbe && pProbe->bHaveManifest ){
+    pProbe->bHaveManifest = 0;
+    rc = csReadManifest(cs, 0);
+  }
   /* Stock defers NOTADB and damaged headers until first use; keep bytes. */
   if( rc==SQLITE_NOTADB || rc==SQLITE_CORRUPT ){
     if( rc==SQLITE_NOTADB ){
