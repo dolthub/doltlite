@@ -1171,9 +1171,10 @@ static void doltliteCherryPickFunc(
       "cherry-pick of %s failed", "cherry-pick failed", hexBuf);
 }
 
-int doltliteCherryPickRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_cherry_pick", -1,
-                                 doltliteCherryPickFunc);
+void doltliteCherryPickRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_cherry_pick", -1,
+                                     doltliteCherryPickFunc);
 }
 
 #endif

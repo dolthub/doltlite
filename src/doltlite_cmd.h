@@ -27,17 +27,25 @@ struct DoltliteCmdScope {
 int doltliteCommandScopeEnter(sqlite3_context*, DoltliteCmdScope*);
 void doltliteCommandScopeLeave(sqlite3_context*, DoltliteCmdScope*);
 
-int doltliteCreateCommandFunc(
-  sqlite3 *db,
+void doltliteRegisterBuiltinCommandFunc(
+  FuncDef *pDef,
   const char *zName,
   int nArg,
   void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
 );
-int doltliteCreateShieldedFunc(
-  sqlite3 *db,
+void doltliteRegisterBuiltinShieldedFunc(
+  FuncDef *pDef,
   const char *zName,
   int nArg,
   int eTextRep,
+  void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
+);
+void doltliteRegisterBuiltinScalarFunc(
+  FuncDef *pDef,
+  const char *zName,
+  int nArg,
+  int eTextRep,
+  u32 extraInternalFlags,
   void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
 );
 

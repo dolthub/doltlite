@@ -484,7 +484,7 @@ static void doltCredsFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }
 }
 
-int doltliteCredsSqlRegister(sqlite3 *db){
+void doltliteCredsSqlRegisterBuiltins(void){
   static const struct {
     const char *zName;
     void (*xFunc)(sqlite3_context*, int, sqlite3_value**);
@@ -497,15 +497,17 @@ int doltliteCredsSqlRegister(sqlite3 *db){
     { "dolt_creds_export", doltCredsExportFunc },
     { "dolt_creds_bind",   doltCredsBindFunc },
   };
-  int i, rc = SQLITE_OK;
-  for(i=0; i<ArraySize(aCmd) && rc==SQLITE_OK; i++){
-    rc = doltliteCreateCommandFunc(db, aCmd[i].zName, -1, aCmd[i].xFunc);
+  static FuncDef aDef[7];
+  int i;
+  for(i=0; i<ArraySize(aCmd); i++){
+    doltliteRegisterBuiltinCommandFunc(&aDef[i], aCmd[i].zName, -1,
+                                       aCmd[i].xFunc);
   }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedModule(db, "dolt_creds_ls",
+}
+
+int doltliteCredsSqlRegister(sqlite3 *db){
+  return doltliteCreateShieldedModule(db, "dolt_creds_ls",
                                       &credsModule, (void*)&credsSpec);
-  }
-  return rc;
 }
 
 #endif

@@ -1313,9 +1313,9 @@ merge_func_done:
 }
 
 
-int doltliteMergeCmdRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_merge", -1,
-                                 doltliteMergeFunc);
+void doltliteMergeCmdRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_merge", -1, doltliteMergeFunc);
 }
 
 #endif

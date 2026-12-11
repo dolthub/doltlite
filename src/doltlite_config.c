@@ -307,29 +307,22 @@ int doltliteMaybeSeedRepo(sqlite3 *db){
   }
 }
 
-int doltliteConfigRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_config", -1,
-                                 doltliteConfigFunc);
-  if( rc==SQLITE_OK ) rc = sqlite3_create_function(db, "dolt_version", 0,
-                                                   SQLITE_UTF8, 0,
-                                                   doltliteVersionFunc, 0, 0);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_default_branch", -1,
-                                 doltliteDefaultBranchFunc);
-  if( rc==SQLITE_OK ) rc = sqlite3_create_function(db,
-      "doltlite_internal_materialize_default_column",
-      3, DOLTLITE_COMMAND_FUNC_FLAGS, 0,
-      doltliteInternalMaterializeDefaultColumnFunc, 0, 0);
-  if( rc==SQLITE_OK ){
-    /* ALTER's codegen resolves this FuncDef directly; user SQL must not.
-    ** SQLITE_FUNC_INTERNAL is stock's mechanism for exactly that split:
-    ** name resolution reports no such function and PRAGMA function_list
-    ** hides it, same as stock's own internal helpers. */
-    FuncDef *pDef = sqlite3FindFunction(db,
-        "doltlite_internal_materialize_default_column", 3, SQLITE_UTF8, 0);
-    if( pDef ) pDef->funcFlags |= SQLITE_FUNC_INTERNAL;
-  }
-  return rc;
+void doltliteConfigRegisterBuiltins(void){
+  static FuncDef aDef[4];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_config", -1,
+                                     doltliteConfigFunc);
+  doltliteRegisterBuiltinScalarFunc(&aDef[1], "dolt_version", 0,
+      SQLITE_UTF8, 0, doltliteVersionFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[2], "dolt_default_branch", -1,
+                                     doltliteDefaultBranchFunc);
+  /* ALTER's codegen resolves this FuncDef directly; user SQL must not.
+  ** SQLITE_FUNC_INTERNAL is stock's mechanism for exactly that split:
+  ** name resolution reports no such function and PRAGMA function_list
+  ** hides it, same as stock's own internal helpers. */
+  doltliteRegisterBuiltinScalarFunc(&aDef[3],
+      "doltlite_internal_materialize_default_column", 3,
+      DOLTLITE_COMMAND_FUNC_FLAGS, SQLITE_FUNC_INTERNAL,
+      doltliteInternalMaterializeDefaultColumnFunc);
 }
 
 #endif

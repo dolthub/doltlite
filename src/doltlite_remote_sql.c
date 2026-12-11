@@ -1242,19 +1242,30 @@ static sqlite3_module remotesModule = {
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
-int doltliteRemoteSqlRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_remote", -1,
-                                 doltRemoteFunc);
-  if( rc==SQLITE_OK ) rc = doltliteRemoteSyncSqlRegister(db);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_clone", -1,
-                                 doltCloneFunc);
+void doltliteRemoteSqlRegisterBuiltins(void){
+  static FuncDef aDef[2];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_remote", -1,
+                                     doltRemoteFunc);
+  doltliteRemoteSyncSqlRegisterBuiltins();
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_clone", -1,
+                                     doltCloneFunc);
 #ifdef DOLTLITE_HAVE_AUTH
-  if( rc==SQLITE_OK ) rc = doltliteCredsSqlRegister(db);
+  doltliteCredsSqlRegisterBuiltins();
 #endif
-  if( rc==SQLITE_OK ) rc = doltliteCreateShieldedModule(db, "dolt_remotes",
-                                 &remotesModule, (void*)&remotesSpec);
-  return rc;
+}
+
+int doltliteRemotesModuleRegister(sqlite3 *db){
+  return doltliteCreateShieldedModule(db, "dolt_remotes",
+                                      &remotesModule, (void*)&remotesSpec);
+}
+
+int doltliteCredsModuleRegister(sqlite3 *db){
+#ifdef DOLTLITE_HAVE_AUTH
+  return doltliteCredsSqlRegister(db);
+#else
+  (void)db;
+  return SQLITE_OK;
+#endif
 }
 
 #else
@@ -1270,16 +1281,26 @@ static void doltliteRemotesDisabled(
       "DoltLite remotes are disabled in this build", -1);
 }
 
-int doltliteRemoteSqlRegister(sqlite3 *db){
+void doltliteRemoteSqlRegisterBuiltins(void){
   static const char *azName[] = {
     "dolt_remote", "dolt_push", "dolt_fetch", "dolt_pull", "dolt_clone"
   };
+  static FuncDef aDef[5];
   int i;
-  int rc = SQLITE_OK;
-  for(i=0; i<ArraySize(azName) && rc==SQLITE_OK; i++){
-    rc = doltliteCreateCommandFunc(db, azName[i], -1, doltliteRemotesDisabled);
+  for(i=0; i<ArraySize(azName); i++){
+    doltliteRegisterBuiltinCommandFunc(&aDef[i], azName[i], -1,
+                                       doltliteRemotesDisabled);
   }
-  return rc;
+}
+
+int doltliteRemotesModuleRegister(sqlite3 *db){
+  (void)db;
+  return SQLITE_OK;
+}
+
+int doltliteCredsModuleRegister(sqlite3 *db){
+  (void)db;
+  return SQLITE_OK;
 }
 
 #endif

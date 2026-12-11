@@ -690,10 +690,13 @@ static const sqlite3_module mergeBasesModule = {
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
+void doltliteAncestorRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinScalarFunc(&def, "dolt_merge_base", 2,
+      SQLITE_UTF8, 0, doltMergeBaseFunc);
+}
+
 int doltliteAncestorRegister(sqlite3 *db){
-  int rc = sqlite3_create_function(db, "dolt_merge_base", 2, SQLITE_UTF8, 0,
-                                  doltMergeBaseFunc, 0, 0);
-  if( rc!=SQLITE_OK ) return rc;
   return doltliteCreateShieldedModule(db, "dolt_merge_bases", &mergeBasesModule,
                                      (void*)&mergeBasesSpec);
 }

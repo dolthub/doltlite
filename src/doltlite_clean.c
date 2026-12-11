@@ -387,9 +387,9 @@ clean_done:
   doltliteCmdArgsClear(&args);
 }
 
-int doltliteCleanRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_clean", -1,
-                                 doltliteCleanFunc);
+void doltliteCleanRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_clean", -1, doltliteCleanFunc);
 }
 
 #endif

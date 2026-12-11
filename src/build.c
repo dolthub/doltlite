@@ -25,6 +25,7 @@
 #include "sqliteInt.h"
 #ifdef DOLTLITE_PROLLY
 #include "doltlite_stmt_cache.h"
+#include "doltlite_register.h"
 #endif
 
 #ifndef SQLITE_OMIT_SHARED_CACHE
@@ -441,33 +442,34 @@ Table *sqlite3LocateTable(
   }
 
 #ifdef DOLTLITE_PROLLY
-  if( (zDbase==0 || sqlite3StrICmp(zDbase, "main")==0)
-   && db->nDb>0 && db->aDb[0].pBt && sqlite3BtreeUsesOrig(db->aDb[0].pBt)
-   && (db->mDbFlags & DBFLAG_DoltliteDump)==0
-   && (sqlite3StrICmp(zName, "dolt_ignore")==0
-    || sqlite3StrICmp(zName, "dolt_docs")==0
-    || sqlite3StrICmp(zName, "dolt_tests")==0
-    || sqlite3StrICmp(zName, "dolt_nonlocal_tables")==0)
+  if( zName && (zName[0]=='d' || zName[0]=='D')
+   && sqlite3StrNICmp(zName, "dolt_", 5)==0
+   && (sqlite3StrICmp(zName+5, "ignore")==0
+    || sqlite3StrICmp(zName+5, "docs")==0
+    || sqlite3StrICmp(zName+5, "tests")==0
+    || sqlite3StrICmp(zName+5, "nonlocal_tables")==0)
   ){
-    p = sqlite3FindTable(db,zName,"main");
-    if( !p || !IsOrdinaryTable(p) ){
-      if( (flags & LOCATE_NOERR)==0 ){
-        sqlite3ErrorMsg(pParse,
-          "dolt version-control features are not available on stock SQLite databases");
+    if( (zDbase==0 || sqlite3StrICmp(zDbase, "main")==0)
+     && db->nDb>0 && db->aDb[0].pBt && sqlite3BtreeUsesOrig(db->aDb[0].pBt)
+     && (db->mDbFlags & DBFLAG_DoltliteDump)==0
+    ){
+      p = sqlite3FindTable(db,zName,"main");
+      if( !p || !IsOrdinaryTable(p) ){
+        if( (flags & LOCATE_NOERR)==0 ){
+          sqlite3ErrorMsg(pParse,
+            "dolt version-control features are not available on stock SQLite databases");
+        }
+        return 0;
       }
-      return 0;
+    }
+    if( zDbase==0 ){
+      zDbase = "main";
     }
   }
-  if( zDbase==0
-   && (sqlite3StrICmp(zName, "dolt_ignore")==0
-    || sqlite3StrICmp(zName, "dolt_docs")==0
-    || sqlite3StrICmp(zName, "dolt_tests")==0
-    || sqlite3StrICmp(zName, "dolt_nonlocal_tables")==0)
-  ){
-    zDbase = "main";
-  }
   p = 0;
-  if( !db->init.busy && !pParse->bLocalNames && doltliteNonlocalActive(db)
+  if( !db->init.busy && !pParse->bLocalNames
+   && (db->mDoltlitePending & DOLTLITE_PEND_NONLOCAL)!=0
+   && doltliteNonlocalActive(db)
    && (zDbase || sqlite3FindTable(db, zName, "temp")==0) ){
     const char *zNonlocal = zName;
     const char *zNonlocalDb = zDbase;
@@ -501,8 +503,9 @@ Table *sqlite3LocateTable(
     if( (pParse->prepFlags & SQLITE_PREPARE_NO_VTAB)==0 && db->init.busy==0 ){
       Module *pMod = (Module*)sqlite3HashFind(&db->aModule, zName);
 #ifdef DOLTLITE_PROLLY
-      if( pMod==0 ){
-        pMod = doltliteHistoricalModuleRegister(db, zName);
+      if( pMod==0 && zName && (zName[0]=='d' || zName[0]=='D')
+       && sqlite3StrNICmp(zName, "dolt_", 5)==0 ){
+        pMod = doltliteLazyModuleRegister(db, zName);
       }
 #endif
       if( pMod==0 && sqlite3_strnicmp(zName, "pragma_", 7)==0 ){

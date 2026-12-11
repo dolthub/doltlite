@@ -1794,14 +1794,12 @@ commit_all_done:
   sqlite3_free(all.a);
 }
 
-int doltliteCommitCmdRegister(sqlite3 *db){
-  int rc = doltliteCreateCommandFunc(db, "dolt_commit", -1,
+void doltliteCommitCmdRegisterBuiltins(void){
+  static FuncDef aDef[2];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_commit", -1,
                                      doltliteCommitFunc);
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateCommandFunc(db, "dolt_commit_all", -1,
-                                   doltliteCommitAllFunc);
-  }
-  return rc;
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_commit_all", -1,
+                                     doltliteCommitAllFunc);
 }
 
 #endif

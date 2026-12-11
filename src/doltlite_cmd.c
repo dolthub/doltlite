@@ -75,15 +75,46 @@ static void doltliteCommandFuncShield(
   doltliteInvokeShieldedFunc(ctx, argc, argv, db->pVcCommand==0);
 }
 
-int doltliteCreateShieldedFunc(
-  sqlite3 *db,
+void doltliteRegisterBuiltinScalarFunc(
+  FuncDef *pDef,
+  const char *zName,
+  int nArg,
+  int eTextRep,
+  u32 extraInternalFlags,
+  void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
+){
+  u32 extraFlags = (u32)(eTextRep & (SQLITE_DETERMINISTIC|SQLITE_DIRECTONLY|
+                                     SQLITE_SUBTYPE|SQLITE_INNOCUOUS|
+                                     SQLITE_RESULT_SUBTYPE|SQLITE_SELFORDER1));
+  extraFlags ^= SQLITE_FUNC_UNSAFE;
+  memset(pDef, 0, sizeof(*pDef));
+  pDef->nArg = (i16)nArg;
+  pDef->funcFlags = SQLITE_FUNC_BUILTIN | (u32)(eTextRep & SQLITE_FUNC_ENCMASK)
+                  | extraFlags | extraInternalFlags;
+  pDef->xSFunc = xFunc;
+  pDef->zName = zName;
+  sqlite3InsertBuiltinFuncs(pDef, 1);
+}
+
+void doltliteRegisterBuiltinShieldedFunc(
+  FuncDef *pDef,
   const char *zName,
   int nArg,
   int eTextRep,
   void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
 ){
-  return sqlite3_create_function(db, zName, nArg, eTextRep,
-                                 (void*)xFunc, doltliteCommandFuncShield, 0, 0);
+  u32 extraFlags = (u32)(eTextRep & (SQLITE_DETERMINISTIC|SQLITE_DIRECTONLY|
+                                     SQLITE_SUBTYPE|SQLITE_INNOCUOUS|
+                                     SQLITE_RESULT_SUBTYPE|SQLITE_SELFORDER1));
+  extraFlags ^= SQLITE_FUNC_UNSAFE;
+  memset(pDef, 0, sizeof(*pDef));
+  pDef->nArg = (i16)nArg;
+  pDef->funcFlags = SQLITE_FUNC_BUILTIN | (u32)(eTextRep & SQLITE_FUNC_ENCMASK)
+                  | extraFlags;
+  pDef->pUserData = (void*)xFunc;
+  pDef->xSFunc = doltliteCommandFuncShield;
+  pDef->zName = zName;
+  sqlite3InsertBuiltinFuncs(pDef, 1);
 }
 
 int doltliteVcInterruptDeferred(sqlite3 *db, Vdbe *p){
@@ -778,20 +809,26 @@ static int doltliteCommandScope(const char *zName){
   return DOLTLITE_CMD_SCOPED;
 }
 
-int doltliteCreateCommandFunc(
-  sqlite3 *db,
+void doltliteRegisterBuiltinCommandFunc(
+  FuncDef *pDef,
   const char *zName,
   int nArg,
   void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
 ){
   int eScope = doltliteCommandScope(zName);
-  int flags = DOLTLITE_COMMAND_FUNC_FLAGS;
+  u32 flags = SQLITE_FUNC_BUILTIN | SQLITE_UTF8 | SQLITE_DIRECTONLY
+            | SQLITE_FUNC_UNSAFE;
   if( sqlite3_stricmp(zName, "dolt_merge")==0 ) flags |= SQLITE_RESULT_SUBTYPE;
-  return sqlite3_create_function(db, zName, nArg, flags, (void*)xFunc,
-      eScope==DOLTLITE_CMD_UNSCOPED ? doltliteUnscopedCommandFunc
-      : eScope==DOLTLITE_CMD_NOWAIT ? doltliteNoWaitCommandFunc
-      : eScope==DOLTLITE_CMD_ATOMIC ? doltliteAtomicCommandFunc
-      : doltliteCommandFunc, 0, 0);
+  memset(pDef, 0, sizeof(*pDef));
+  pDef->nArg = (i16)nArg;
+  pDef->funcFlags = flags;
+  pDef->pUserData = (void*)xFunc;
+  pDef->xSFunc = eScope==DOLTLITE_CMD_UNSCOPED ? doltliteUnscopedCommandFunc
+               : eScope==DOLTLITE_CMD_NOWAIT ? doltliteNoWaitCommandFunc
+               : eScope==DOLTLITE_CMD_ATOMIC ? doltliteAtomicCommandFunc
+               : doltliteCommandFunc;
+  pDef->zName = zName;
+  sqlite3InsertBuiltinFuncs(pDef, 1);
 }
 
 /* Every method of a version-control virtual table runs internal SQL on the

@@ -284,52 +284,64 @@ int chunkStorePathIsDirectory(
   return sqlite3OsDoltlitePathIsDirectory(zPath, pIsDir);
 }
 
-int chunkStoreReadFileHeader(
-  sqlite3_vfs *pVfs,
-  const char *zFilename,
-  u8 *aBuf,
-  int nBuf,
-  int *pRead
+int chunkStoreProbeFile(
+  sqlite3_vfs *pVfs, const char *zFilename, int vfsFlags,
+  int bKnownExists, u8 *aBuf, int nBuf, int *pRead,
+  ChunkStoreProbedOpen *pKeep
 ){
   sqlite3_file *pFile = 0;
-  int exists = 0;
-  int isDir = 0;
-  int outFlags = 0;
+  int exists = bKnownExists ? 1 : 0, isDir = 0, outFlags = 0;
+  int wantRO = pKeep ? ((vfsFlags & SQLITE_OPEN_READONLY)!=0) : 1;
+  int openFlags = (wantRO ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE)
+                | SQLITE_OPEN_MAIN_DB | (vfsFlags & SQLITE_OPEN_NOFOLLOW);
   char *zProbe = 0;
   int rc;
 
   *pRead = 0;
-  if( !zFilename || zFilename[0]=='\0'
-   || strcmp(zFilename, ":memory:")==0 ){
+  if( !zFilename || zFilename[0]=='\0' || strcmp(zFilename, ":memory:")==0
+   || (pKeep && (vfsFlags & SQLITE_OPEN_MEMORY)!=0) ){
     return SQLITE_OK;
   }
-  if( !pVfs ){
-    pVfs = sqlite3_vfs_find(0);
-    if( !pVfs ) return SQLITE_OK;
+  if( !pVfs && !(pVfs = sqlite3_vfs_find(0)) ) return SQLITE_OK;
+  if( !bKnownExists ){
+    rc = sqlite3OsAccess(pVfs, zFilename, SQLITE_ACCESS_EXISTS, &exists);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !exists ){
+      if( pKeep ){ pKeep->bKnownExists = 1; pKeep->exists = 0; }
+      return SQLITE_OK;
+    }
   }
-  rc = sqlite3OsAccess(pVfs, zFilename, SQLITE_ACCESS_EXISTS, &exists);
-  if( rc!=SQLITE_OK ) return rc;
-  if( !exists ) return SQLITE_OK;
   rc = chunkStorePathIsDirectory(pVfs, zFilename, &isDir);
   if( rc!=SQLITE_OK || isDir ) return rc;
-
-  rc = chunkStoreCanonicalFilename(pVfs, zFilename, &zProbe, 0);
+  rc = chunkStoreCanonicalFilename(pVfs, zFilename, &zProbe,
+                                   pKeep ? vfsFlags : 0);
   if( rc!=SQLITE_OK ) return rc;
-
   /* zProbe must outlive close: unixClose logs pFile->zPath. */
-  rc = sqlite3OsOpenMalloc(pVfs, zProbe, &pFile,
-                           SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
-                           &outFlags);
+  rc = sqlite3OsOpenMalloc(pVfs, zProbe, &pFile, openFlags, &outFlags);
   if( rc!=SQLITE_OK ){
     if( pFile ) sqlite3OsCloseFree(pFile);
     sqlite3_free(zProbe);
     return rc;
   }
   rc = sqlite3OsRead(pFile, aBuf, nBuf, 0);
+  if( rc==SQLITE_OK ) *pRead = 1;
+  if( (rc==SQLITE_OK || rc==SQLITE_IOERR_SHORT_READ) && pKeep ){
+    pKeep->zCanonical = zProbe;
+    pKeep->pFile = pFile;
+    pKeep->bKnownExists = 1;
+    pKeep->exists = 1;
+    pKeep->bReadOnly = wantRO || (outFlags & SQLITE_OPEN_READONLY)!=0;
+    return SQLITE_OK;
+  }
   sqlite3OsCloseFree(pFile);
   sqlite3_free(zProbe);
-  if( rc==SQLITE_OK ) *pRead = 1;
   return rc==SQLITE_IOERR_SHORT_READ ? SQLITE_OK : rc;
+}
+
+int chunkStoreReadFileHeader(sqlite3_vfs *pVfs, const char *zFilename,
+                             u8 *aBuf, int nBuf, int *pRead){
+  return chunkStoreProbeFile(pVfs, zFilename, SQLITE_OPEN_READONLY, 0,
+                             aBuf, nBuf, pRead, 0);
 }
 
 int csSyncFile(ChunkStore *cs){
@@ -838,11 +850,6 @@ static int csOpenExistingFile(
   }else if( wantReadOnly || (outFlags & SQLITE_OPEN_READONLY) ){
     /* Caller asked, or the VFS silently opened read-only. */
     cs->readOnly = 1;
-  }else if( sqlite3OsDoltliteHasMultipleLinks(cs->file.pFile) ){
-    /* The graph lock is keyed by path and gc replaces the file by rename,
-    ** so writers through another hard link are neither serialized nor
-    ** kept on the same file. */
-    cs->readOnly = 1;
   }
   return SQLITE_OK;
 }
@@ -850,16 +857,28 @@ static int csOpenExistingFile(
 static int csOpenLoadExistingStore(
   ChunkStore *cs, sqlite3_vfs *pVfs, int flags, int deferBusy,
   CsReadLock *pReadLock, int *pRetryLocked, int *pbEarlyReturn,
-  int *pbOpenedEmpty
+  int *pbOpenedEmpty, ChunkStoreProbedOpen *pProbe
 ){
   i64 iSnapshotEnd = -1, mainSize = 0;
   ProllyHash snapshotRefs;
   int rc;
 
-  rc = csOpenExistingFile(cs, pVfs, flags);
-  if( rc != SQLITE_OK ){
-    chunkStoreClose(cs);
-    return rc;
+  if( pProbe && pProbe->pFile ){
+    cs->file.pFile = pProbe->pFile;
+    pProbe->pFile = 0;
+    cs->readOnly = pProbe->bReadOnly;
+  }else{
+    rc = csOpenExistingFile(cs, pVfs, flags);
+    if( rc != SQLITE_OK ){
+      chunkStoreClose(cs);
+      return rc;
+    }
+  }
+  /* The graph lock is keyed by path and gc replaces the file by rename,
+  ** so writers through another hard link are neither serialized nor
+  ** kept on the same file. */
+  if( !cs->readOnly && sqlite3OsDoltliteHasMultipleLinks(cs->file.pFile) ){
+    cs->readOnly = 1;
   }
   /* Some VFSes report a 0-byte file as present. Stock opens it empty. */
   rc = sqlite3OsFileSize(cs->file.pFile, &mainSize);
@@ -1052,25 +1071,15 @@ static int csOpenCheckNewFileParent(
 }
 
 static int csOpen(
-  ChunkStore *cs,
-  sqlite3_vfs *pVfs,
-  const char *zFilename,
-  int flags,
-  int deferBusy,
-  int noReadLock,
-  CsReadLock *pReadLock,
-  int *pRetryLocked
+  ChunkStore *cs, sqlite3_vfs *pVfs, const char *zFilename,
+  int flags, int deferBusy, int noReadLock,
+  CsReadLock *pReadLock, int *pRetryLocked, ChunkStoreProbedOpen *pProbe
 ){
-  int rc;
-  int exists = 0;
-  int emptyFile = 0;
+  int rc, exists = 0, emptyFile = 0;
 
   memset(cs, 0, sizeof(*cs));
   csIndexCacheSetBudget(cs, 200*1024);
-  if( !pVfs ){
-    pVfs = sqlite3_vfs_find(0);
-    if( !pVfs ) return SQLITE_CANTOPEN;
-  }
+  if( !pVfs && !(pVfs = sqlite3_vfs_find(0)) ) return SQLITE_CANTOPEN;
   cs->file.pVfs = pVfs;
   cs->isBuffer = sqlite3IsDoltliteMemdb(pVfs);
   cs->isSharedMemory = sqlite3IsDoltliteSharedMemVfs(pVfs);
@@ -1095,39 +1104,34 @@ static int csOpen(
     /* SQLITE_OPEN_READONLY applies to :memory: too. */
     cs->readOnly = (flags & SQLITE_OPEN_READONLY)!=0;
     cs->file.zFilename = sqlite3_mprintf(":memory:");
-    if( cs->file.zFilename==0 ){
-      chunkStoreClose(cs);
-      return SQLITE_NOMEM;
-    }
-    cs->index.nChunks = 0;
-    cs->index.iIndexOffset = 0;
-    cs->index.nIndexSize = 0;
+    if( cs->file.zFilename==0 ){ chunkStoreClose(cs); return SQLITE_NOMEM; }
     cs->wal.iWalOffset = CHUNK_MANIFEST_SIZE;
-    cs->file.pFile = 0;
     return SQLITE_OK;
   }
 
-  if( pVfs->xDelete==0 ){
-    chunkStoreClose(cs);
-    return SQLITE_CANTOPEN;
+  if( pVfs->xDelete==0 ){ chunkStoreClose(cs); return SQLITE_CANTOPEN; }
+
+  if( pProbe && pProbe->zCanonical ){
+    cs->file.zFilename = pProbe->zCanonical;
+    pProbe->zCanonical = 0;
+  }else{
+    rc = chunkStoreCanonicalFilename(pVfs, zFilename, &cs->file.zFilename, flags);
+    if( rc!=SQLITE_OK ){ chunkStoreClose(cs); return rc; }
   }
 
-  rc = chunkStoreCanonicalFilename(pVfs, zFilename, &cs->file.zFilename, flags);
-  if( rc!=SQLITE_OK ){
-    chunkStoreClose(cs);
-    return rc;
-  }
-
-  rc = sqlite3OsAccess(pVfs, cs->file.zFilename, SQLITE_ACCESS_EXISTS, &exists);
-  if( rc != SQLITE_OK ){
-    chunkStoreClose(cs);
-    return rc;
+  if( pProbe && pProbe->bKnownExists ){
+    exists = pProbe->exists;
+    pProbe->bKnownExists = 0;
+  }else{
+    rc = sqlite3OsAccess(pVfs, cs->file.zFilename, SQLITE_ACCESS_EXISTS, &exists);
+    if( rc != SQLITE_OK ){ chunkStoreClose(cs); return rc; }
   }
 
   if( exists ){
     int bEarlyReturn = 0, bOpenedEmpty = 0;
     rc = csOpenLoadExistingStore(cs, pVfs, flags, deferBusy, pReadLock,
-                                 pRetryLocked, &bEarlyReturn, &bOpenedEmpty);
+                                 pRetryLocked, &bEarlyReturn, &bOpenedEmpty,
+                                 pProbe);
     if( rc!=SQLITE_OK || bEarlyReturn ) return rc;
     if( bOpenedEmpty ){
       exists = 0;
@@ -1142,14 +1146,7 @@ static int csOpen(
 
   if( !exists ){
     rc = csOpenCheckNewFileParent(cs, pVfs, flags, emptyFile);
-    if( rc!=SQLITE_OK ){
-      chunkStoreClose(cs);
-      return rc;
-    }
-    cs->index.nChunks = 0;
-    cs->index.iIndexOffset = 0;
-    cs->index.nIndexSize = 0;
-
+    if( rc!=SQLITE_OK ){ chunkStoreClose(cs); return rc; }
     cs->wal.iWalOffset = CHUNK_MANIFEST_SIZE;
     cs->file.iFileSize = 0;
     cs->file.pFile = 0;
@@ -1214,12 +1211,8 @@ int csDamageFingerDiffers(ChunkStore *cs){
 }
 
 static int csOpenUnlocked(
-  ChunkStore *cs,
-  sqlite3_vfs *pVfs,
-  const char *zFilename,
-  int flags,
-  int deferBusy,
-  int noReadLock
+  ChunkStore *cs, sqlite3_vfs *pVfs, const char *zFilename,
+  int flags, int deferBusy, int noReadLock, ChunkStoreProbedOpen *pProbe
 ){
   CsReadLock readLock = {0, 0};
   int nTry = 0;
@@ -1232,11 +1225,11 @@ static int csOpenUnlocked(
     int *pRetry = deferBusy && (flags & SQLITE_OPEN_READONLY)!=0
                 ? &retryLocked : 0;
     rc = csOpen(cs, pVfs, zFilename, flags, deferBusy, noReadLock,
-                &readLock, pRetry);
+                &readLock, pRetry, pProbe);
     rc2 = csReadUnlock(cs, &readLock);
     if( retryLocked && rc2==SQLITE_OK ){
       rc = csOpen(cs, pVfs, zFilename, flags, deferBusy, noReadLock,
-                  &readLock, 0);
+                  &readLock, 0, 0);
       rc2 = csReadUnlock(cs, &readLock);
     }
   }while( rc==SQLITE_IOERR_SHORT_READ && ++nTry<CS_NOLOCK_READ_RETRIES
@@ -1252,17 +1245,16 @@ static int csOpenUnlocked(
 
 int csOpenWithOptions(ChunkStore *cs, sqlite3_vfs *pVfs,
                       const char *zFilename, int flags, int noReadLock){
-  return csOpenUnlocked(cs, pVfs, zFilename, flags, 0, noReadLock);
+  return csOpenUnlocked(cs, pVfs, zFilename, flags, 0, noReadLock, 0);
 }
-
 int chunkStoreOpen(ChunkStore *cs, sqlite3_vfs *pVfs,
                    const char *zFilename, int flags){
-  return csOpenUnlocked(cs, pVfs, zFilename, flags, 0, 0);
+  return csOpenUnlocked(cs, pVfs, zFilename, flags, 0, 0, 0);
 }
-
 int chunkStoreOpenDeferred(ChunkStore *cs, sqlite3_vfs *pVfs,
-                           const char *zFilename, int flags){
-  return csOpenUnlocked(cs, pVfs, zFilename, flags, 1, 0);
+                           const char *zFilename, int flags,
+                           ChunkStoreProbedOpen *pProbe){
+  return csOpenUnlocked(cs, pVfs, zFilename, flags, 1, 0, pProbe);
 }
 
 /* The last record this handle knows ends in a sealed root. A file put back

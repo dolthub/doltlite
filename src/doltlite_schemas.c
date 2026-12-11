@@ -731,13 +731,18 @@ static sqlite3_module doltliteSchemasHistoryModule = {
 };
 
 int doltliteSchemasRegister(sqlite3 *db){
-  int rc = doltliteCreateShieldedModule(db, "dolt_schemas",
-                                        &doltliteSchemasModule,
-                                        (void*)&schemasSpec);
+  int rc = SQLITE_OK;
   int i;
+  if( sqlite3HashFind(&db->aModule, "dolt_schemas")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_schemas",
+                                      &doltliteSchemasModule,
+                                      (void*)&schemasSpec);
+  }
   for(i=0; rc==SQLITE_OK && i<ArraySize(azShName); i++){
-    rc = doltliteCreateShieldedModule(db, azShName[i],
-            &doltliteSchemasHistoryModule, SQLITE_INT_TO_PTR(i));
+    if( sqlite3HashFind(&db->aModule, azShName[i])==0 ){
+      rc = doltliteCreateShieldedModule(db, azShName[i],
+              &doltliteSchemasHistoryModule, SQLITE_INT_TO_PTR(i));
+    }
   }
   return rc;
 }

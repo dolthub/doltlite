@@ -469,11 +469,31 @@ struct ChunkStore {
 void csManifestSeal(u8 *aBuf, i64 iOffset);
 int csManifestHashState(const u8 *aBuf, i64 iOffset);
 
+typedef struct ChunkStoreProbedOpen ChunkStoreProbedOpen;
+struct ChunkStoreProbedOpen {
+  char *zCanonical;
+  sqlite3_file *pFile;
+  int bKnownExists;
+  int exists;
+  int bReadOnly;
+};
+
+static SQLITE_INLINE void chunkStoreProbedOpenClear(ChunkStoreProbedOpen *p){
+  if( !p ) return;
+  if( p->pFile ){ sqlite3OsCloseFree(p->pFile); p->pFile = 0; }
+  sqlite3_free(p->zCanonical);
+  p->zCanonical = 0;
+  p->bKnownExists = 0;
+  p->exists = 0;
+  p->bReadOnly = 0;
+}
+
 int chunkStoreOpen(ChunkStore *cs, sqlite3_vfs *pVfs,
                    const char *zFilename, int flags);
 
 int chunkStoreOpenDeferred(ChunkStore *cs, sqlite3_vfs *pVfs,
-                           const char *zFilename, int flags);
+                           const char *zFilename, int flags,
+                           ChunkStoreProbedOpen *pProbe);
 
 int chunkStoreClose(ChunkStore *cs);
 
@@ -757,6 +777,9 @@ int chunkStoreGetLockFile(ChunkStore *cs, sqlite3_file **ppFile);
 /* *pRead is true only when all nBuf header bytes were read. */
 int chunkStoreReadFileHeader(sqlite3_vfs *pVfs, const char *zFilename,
                              u8 *aBuf, int nBuf, int *pRead);
+int chunkStoreProbeFile(sqlite3_vfs *pVfs, const char *zFilename, int vfsFlags,
+                        int bKnownExists, u8 *aBuf, int nBuf, int *pRead,
+                        ChunkStoreProbedOpen *pKeep);
 
 /* File-backed segmented write-buffer helpers (chunk_staging.c). */
 int csGrowWriteBufSeg(ChunkStore *cs, i64 nNeeded);
