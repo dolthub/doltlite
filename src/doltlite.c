@@ -68,6 +68,14 @@ static const DoltliteStaticModDesc aStaticModules[] = {
 Module *doltliteLazyModuleRegister(sqlite3 *db, const char *zName){
   int i, rc;
   if( !db || !zName || db->mallocFailed ) return 0;
+  if( db->mBuiltinExtLoaded!=0xff ){
+    rc = sqlite3DoltliteEnsureBuiltinExtForModule(db, zName);
+    if( rc!=SQLITE_OK ) return 0;
+    {
+      Module *pMod = (Module*)sqlite3HashFind(&db->aModule, zName);
+      if( pMod ) return pMod;
+    }
+  }
   for(i=0; i<ArraySize(aStaticModules); i++){
     if( sqlite3StrICmp(zName, aStaticModules[i].zName)==0 ){
       rc = aStaticModules[i].xRegister(db);
@@ -95,7 +103,7 @@ Module *doltliteLazyModuleRegister(sqlite3 *db, const char *zName){
 }
 
 int doltliteRegisterAllModules(sqlite3 *db){
-  int i, rc = SQLITE_OK;
+  int i, rc = sqlite3DoltliteEnsureAllBuiltinExt(db);
   for(i=0; rc==SQLITE_OK && i<ArraySize(aStaticModules); i++){
     if( sqlite3HashFind(&db->aModule, aStaticModules[i].zName)==0 ){
       rc = aStaticModules[i].xRegister(db);

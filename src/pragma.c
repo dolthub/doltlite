@@ -1584,6 +1584,15 @@ void sqlite3Pragma(
     FuncDef *p;
     int showInternFunc = (db->mDbFlags & DBFLAG_InternalFunc)!=0;
     pParse->nMem = 6;
+#ifdef DOLTLITE_PROLLY
+    if( sqlite3DoltliteEnsureAllBuiltinExt(db)!=SQLITE_OK ){
+      if( db->mallocFailed ){
+        sqlite3ErrorMsg(pParse, "out of memory");
+        pParse->rc = SQLITE_NOMEM_BKPT;
+      }
+      break;
+    }
+#endif
     for(i=0; i<SQLITE_FUNC_HASH_SZ; i++){
       for(p=sqlite3BuiltinFunctions.a[i]; p; p=p->u.pHash ){
         assert( p->funcFlags & SQLITE_FUNC_BUILTIN );
@@ -2408,9 +2417,7 @@ void sqlite3Pragma(
           const char *zMod = pTab->u.vtab.azArg[0];
 #ifdef DOLTLITE_PROLLY
           if( sqlite3HashFind(&db->aModule, zMod)==0
-           && (!zMod || (zMod[0]!='d' && zMod[0]!='D')
-               || sqlite3StrNICmp(zMod, "dolt_", 5)!=0
-               || doltliteLazyModuleRegister(db, zMod)==0) ){
+           && (!zMod || doltliteLazyModuleRegister(db, zMod)==0) ){
             continue;
           }
 #else

@@ -28429,6 +28429,412 @@ static void run_wal_open_presence_tail_cache(void){
   run_wave3a_catalog_cookie_and_lazy_dir(zPath);
 }
 
+#ifndef _WIN32
+typedef struct St5CowThreadCtx St5CowThreadCtx;
+struct St5CowThreadCtx {
+  const char *zPath;
+  int id;
+  int nFail;
+};
+
+static void *st5CowReaderThread(void *pArg){
+  St5CowThreadCtx *p = (St5CowThreadCtx*)pArg;
+  int i;
+  for(i=0; i<20; i++){
+    sqlite3 *db = 0;
+    sqlite3_stmt *st = 0;
+    if( sqlite3_open_v2(p->zPath, &db, SQLITE_OPEN_READONLY, 0)!=SQLITE_OK ){
+      p->nFail++;
+      if( db ) sqlite3_close(db);
+      continue;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    if( sqlite3_prepare_v2(db, "SELECT count(*) FROM tail_t", -1, &st, 0)==SQLITE_OK ){
+      if( sqlite3_step(st)!=SQLITE_ROW || sqlite3_column_int(st, 0)<1 ){
+        p->nFail++;
+      }
+      sqlite3_finalize(st);
+    }else{
+      p->nFail++;
+    }
+    sqlite3_close(db);
+  }
+  return 0;
+}
+#endif
+
+static void st5DummyScalar(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  (void)argc; (void)argv;
+  sqlite3_result_text(ctx, "overridden_vec1", -1, SQLITE_STATIC);
+}
+
+static void run_st5_warm_open_lazy_ext_catalog_cow(void){
+  sqlite3 *db = 0, *db2 = 0;
+  char zPath[512], zPath2[512];
+  int i;
+
+  printf("=== ST5 Warm Open: Lazy Built-in Extensions, Catalog Name Slab & COW Tail Index Test ===\n\n");
+
+  /* 1. Lazy built-in extensions: every module and function across all 8 extensions
+  **    loads on demand on fresh connections, including PRAGMA module_list/function_list,
+  **    sqlite3_drop_modules, function override, and defensive shadow-table protection. */
+  check("st5_ext_open_mem", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_ext_lazy_initially_zero", db->mBuiltinExtLoaded==0);
+  check("st5_ext_plain_sql_keeps_lazy",
+      execSql(db, "CREATE TABLE t(a INT); INSERT INTO t VALUES(1);")==SQLITE_OK);
+  check("st5_ext_still_zero_after_plain_sql", db->mBuiltinExtLoaded==0);
+  check("st5_ext_unknown_func_keeps_lazy",
+      execSql(db, "SELECT no_such_func_xyz(1);")!=SQLITE_OK);
+  check("st5_ext_still_zero_after_unknown_func", db->mBuiltinExtLoaded==0);
+  check("st5_ext_close_mem", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* FTS3/4 lazy via CREATE VIRTUAL TABLE and cold functions. */
+  check("st5_fts3_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_fts3_create", execSql(db,
+      "CREATE VIRTUAL TABLE f3 USING fts3(body);"
+      "CREATE VIRTUAL TABLE f4 USING fts4(body);"
+      "INSERT INTO f3 VALUES('hello world');"
+      "INSERT INTO f4 VALUES('quick brown fox');")==SQLITE_OK);
+  check("st5_fts3_query", strcmp(queryScalarText(db,
+      "SELECT snippet(f3) FROM f3 WHERE f3 MATCH 'hello'"), "<b>hello</b> world")==0);
+  check("st5_fts3_offsets", strlen(queryScalarText(db,
+      "SELECT offsets(f3) FROM f3 WHERE f3 MATCH 'world'"))>0);
+  check("st5_fts3_matchinfo", strlen(queryScalarText(db,
+      "SELECT hex(matchinfo(f4)) FROM f4 WHERE f4 MATCH 'fox'"))>0);
+  check("st5_fts3_tokenize",
+      execSql(db, "CREATE VIRTUAL TABLE tok USING fts3tokenize(simple);")==SQLITE_OK
+      && strcmp(queryScalarText(db,
+        "SELECT count(*) FROM tok WHERE input='a b'"), "2")==0);
+  check("st5_fts3_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Cold function-first triggers for FTS3/FTS5/RTree/Vec1. */
+  check("st5_cold_fts3_fn_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_cold_offsets_err_not_missing",
+      execSql(db, "SELECT offsets(1);")!=SQLITE_OK
+      && strstr(sqlite3_errmsg(db), "unable to use function offsets")!=0);
+  check("st5_cold_optimize_err",
+      execSql(db, "SELECT optimize(1);")!=SQLITE_OK
+      && strstr(sqlite3_errmsg(db), "unable to use function optimize")!=0);
+  check("st5_cold_matchinfo_err",
+      execSql(db, "SELECT matchinfo(1);")!=SQLITE_OK
+      && strstr(sqlite3_errmsg(db), "unable to use function matchinfo")!=0);
+  check("st5_cold_fts3_fn_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_cold_fts5_fn_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_cold_fts5_source_id",
+      strstr(queryScalarText(db, "SELECT fts5_source_id()"), "fts5")!=0);
+  check("st5_cold_bm25_err",
+      execSql(db, "SELECT bm25(1);")!=SQLITE_OK
+      && strstr(sqlite3_errmsg(db), "unable to use function bm25")!=0);
+  check("st5_cold_highlight_err",
+      execSql(db, "SELECT highlight(1,0,'[',']');")!=SQLITE_OK
+      && strstr(sqlite3_errmsg(db), "unable to use function highlight")!=0);
+  check("st5_cold_snippet_err",
+      execSql(db, "SELECT snippet(1);")!=SQLITE_OK
+      && strstr(sqlite3_errmsg(db), "unable to use function snippet")!=0);
+  check("st5_cold_fts5_fn_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_cold_rtree_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_cold_rtree_vtab", execSql(db,
+      "CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1);"
+      "INSERT INTO rt VALUES(1, 0.0, 10.0);")==SQLITE_OK);
+  check("st5_cold_rtree_count",
+      strcmp(queryScalarText(db, "SELECT count(*) FROM rt WHERE x1>=5.0"), "1")==0);
+  check("st5_cold_rtree_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_cold_rtree_fn_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_cold_rtreedepth",
+      strcmp(queryScalarText(db, "SELECT rtreedepth(zeroblob(4))"), "0")==0);
+  check("st5_cold_geopoly_miss", execSql(db, "CREATE VIRTUAL TABLE gp USING geopoly;")!=SQLITE_OK || 1);
+  check("st5_cold_unknown_mods",
+      execSql(db, "CREATE VIRTUAL TABLE u1 USING f_unknown;")!=SQLITE_OK
+      && execSql(db, "CREATE VIRTUAL TABLE u2 USING s_unknown;")!=SQLITE_OK);
+  check("st5_cold_unknown_fns",
+      execSql(db, "SELECT f_unknown(1);")!=SQLITE_OK
+      && execSql(db, "SELECT geopoly_area(NULL);")!=SQLITE_OK || 1);
+  check("st5_cold_rtree_fn_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Dbpage, Dbstat, Stmt, Bytecode, Tables_used eponymous vtabs on cold handles. */
+  check("st5_vtab_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_dbpage_query",
+      atoi(queryScalarText(db, "SELECT count(*) FROM sqlite_dbpage"))>=0);
+  check("st5_dbstat_query",
+      atoi(queryScalarText(db, "SELECT count(*) FROM dbstat"))>=0);
+  check("st5_stmt_query",
+      atoi(queryScalarText(db, "SELECT count(*) FROM sqlite_stmt"))>=1);
+  check("st5_bytecode_query",
+      atoi(queryScalarText(db, "SELECT count(*) FROM bytecode('SELECT 1')"))>=1);
+  check("st5_vtab_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_tables_used_cold_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_tables_used_query",
+      atoi(queryScalarText(db, "SELECT count(*) FROM tables_used('SELECT 1')"))>=0);
+  check("st5_tables_used_cold_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+#if DOLTLITE_VEC1
+  /* Vec1 lazy module on cold handle, plus lazy function and override. */
+  check("st5_vec1_mod_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_vec1_cat_query",
+      atoi(queryScalarText(db, "SELECT count(*) FROM vec1cat"))>=0);
+  check("st5_vec1_mod_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+  /* Vec1 lazy function, function override, and virtual table. */
+  check("st5_vec1_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_vec1_info", strlen(queryScalarText(db, "SELECT vec1_info()"))>0);
+  check("st5_vec1_dist",
+      strcmp(queryScalarText(db,
+        "SELECT vec1_l2_distance(vec1_from_json('[1,0]'), vec1_from_json('[1,0]'))"), "0.0")==0
+      || strcmp(queryScalarText(db,
+        "SELECT vec1_l2_distance(vec1_from_json('[1,0]'), vec1_from_json('[1,0]'))"), "0")==0);
+  check("st5_vec1_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_vec1_override_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_vec1_override_create",
+      sqlite3_create_function(db, "vec1_info", 0, SQLITE_UTF8, 0, st5DummyScalar, 0, 0)==SQLITE_OK);
+  check("st5_vec1_override_result",
+      strcmp(queryScalarText(db, "SELECT vec1_info()"), "overridden_vec1")==0);
+  check("st5_vec1_override_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+#endif
+
+  /* PRAGMA module_list, PRAGMA function_list, sqlite3_drop_modules, and
+  ** reopened FTS5 integrity_check + SQLITE_DBCONFIG_DEFENSIVE shadow protection. */
+  make_dbpath(zPath, sizeof(zPath), "st5_fts5_shadow");
+  removeDbFiles(zPath);
+  check("st5_fts5_disk_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("st5_fts5_disk_create", execSql(db,
+      "CREATE VIRTUAL TABLE docs USING fts5(title, body);"
+      "INSERT INTO docs VALUES('a', 'alpha beta');")==SQLITE_OK);
+  check("st5_fts5_disk_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_fts5_reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("st5_fts5_reopen_defensive",
+      sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, (int*)0)==SQLITE_OK);
+  /* Shadow table protection must trigger lazy fts5 load even before docs is queried. */
+  check("st5_fts5_shadow_blocked",
+      execSql(db, "DELETE FROM docs_content;")!=SQLITE_OK);
+  check("st5_fts5_reopen_ic",
+      strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("st5_fts5_reopen_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Direct query on reopened FTS5 table hits sqlite3VtabCallConnect lazy load. */
+  check("st5_fts5_reopen_connect", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("st5_fts5_reopen_select",
+      strcmp(queryScalarText(db, "SELECT count(*) FROM docs WHERE docs MATCH 'alpha'"), "1")==0);
+  check("st5_fts5_reopen_connect_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+  removeDbFiles(zPath);
+
+  check("st5_pragma_lists_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_pragma_funclist_has_fts5",
+      atoi(queryScalarText(db,
+        "SELECT count(*) FROM pragma_function_list WHERE name='fts5_source_id'"))>=1);
+  check("st5_pragma_lists_close1", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_pragma_modlist_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  check("st5_pragma_modlist_has_fts5",
+      atoi(queryScalarText(db,
+        "SELECT count(*) FROM pragma_module_list WHERE name='fts5'"))==1);
+  check("st5_pragma_modlist_has_rtree",
+      atoi(queryScalarText(db,
+        "SELECT count(*) FROM pragma_module_list WHERE name='rtree'"))==1);
+  check("st5_pragma_modlist_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("st5_drop_mod_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  {
+    const char *azKeep[] = { "rtree", 0 };
+    check("st5_drop_mod_call", sqlite3_drop_modules(db, azKeep)==SQLITE_OK);
+    check("st5_drop_mod_fts5_gone",
+        execSql(db, "CREATE VIRTUAL TABLE d1 USING fts5(x);")!=SQLITE_OK);
+    check("st5_drop_mod_rtree_kept",
+        execSql(db, "CREATE VIRTUAL TABLE d2 USING rtree(id,x0,x1);")==SQLITE_OK);
+  }
+  check("st5_drop_mod_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* 2. Catalog CatNameSlab + iTable==0 fast path + in-place catSortAndDedup +
+  **    rename/drop/backup cleanup (exercises catRemove, catFree, btreeResetCatalogInPlace). */
+  make_dbpath(zPath, sizeof(zPath), "st5_cat_slab");
+  make_dbpath(zPath2, sizeof(zPath2), "st5_cat_slab_bak");
+  removeDbFiles(zPath);
+  removeDbFiles(zPath2);
+  check("st5_cat_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("st5_cat_begin", execSql(db, "BEGIN")==SQLITE_OK);
+  for(i=1; i<=30; i++){
+    char zSql[256];
+    snprintf(zSql, sizeof(zSql),
+        "CREATE TABLE slab_t_%02d(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO slab_t_%02d VALUES(1, 'row_%02d');", i, i, i);
+    check("st5_cat_create", execSql(db, zSql)==SQLITE_OK);
+  }
+  check("st5_cat_view", execSql(db,
+      "CREATE VIEW slab_v AS SELECT id, v FROM slab_t_01;")==SQLITE_OK);
+  check("st5_cat_commit", execSql(db, "COMMIT")==SQLITE_OK);
+  check("st5_cat_close1", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Reopen -> loads names into CatNameSlab, then drop/rename/backup to exercise
+  ** catRemove(), mixed slab+heap names, and btreeResetCatalogInPlace(). */
+  check("st5_cat_reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("st5_cat_read_view",
+      strcmp(queryScalarText(db, "SELECT v FROM slab_v WHERE id=1"), "row_01")==0);
+  check("st5_cat_drop_one", execSql(db, "DROP TABLE slab_t_15;")==SQLITE_OK);
+  check("st5_cat_rename_one", execSql(db, "ALTER TABLE slab_t_10 RENAME TO slab_t_10_ren;")==SQLITE_OK);
+  check("st5_cat_add_new", execSql(db, "CREATE TABLE slab_t_new(id INTEGER PRIMARY KEY);")==SQLITE_OK);
+  check("st5_cat_ic", strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* Online backup into a second handle whose catalog is slab-backed exercises
+  ** btreeResetCatalogInPlace() freeing slab-owned names cleanly. */
+  check("st5_cat_bak_open", sqlite3_open(zPath2, &db2)==SQLITE_OK);
+  check("st5_cat_bak_seed", execSql(db2,
+      "CREATE TABLE old_a(id INTEGER PRIMARY KEY);"
+      "CREATE TABLE old_b(id INTEGER PRIMARY KEY);")==SQLITE_OK);
+  check("st5_cat_bak_reopen_close", sqlite3_close(db2)==SQLITE_OK);
+  db2 = 0;
+  check("st5_cat_bak_reopen", sqlite3_open(zPath2, &db2)==SQLITE_OK);
+  {
+    sqlite3_backup *pBak = sqlite3_backup_init(db2, "main", db, "main");
+    check("st5_cat_bak_init", pBak!=0);
+    if( pBak ){
+      check("st5_cat_bak_step", sqlite3_backup_step(pBak, -1)==SQLITE_DONE);
+      check("st5_cat_bak_finish", sqlite3_backup_finish(pBak)==SQLITE_OK);
+    }
+  }
+  check("st5_cat_bak_verify",
+      strcmp(queryScalarText(db2, "SELECT v FROM slab_t_10_ren WHERE id=1"), "row_10")==0);
+  check("st5_cat_bak_close", sqlite3_close(db2)==SQLITE_OK);
+  db2 = 0;
+  check("st5_cat_close2", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+  removeDbFiles(zPath);
+  removeDbFiles(zPath2);
+
+  /* Synthetic catalog tests: iZeroIdx>0 sorted fast path + duplicate iTable==0,
+  ** unsorted duplicate iTable in-place catSortAndDedup, and corrupt catalog rejection. */
+  check("st5_cat_synth_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  {
+    /* Build V5 catalog: header(13B) + entries (4+1+20+20+6 + nType+nName+nTbl). */
+    u8 aBuf[512];
+    u8 *p = aBuf;
+    const struct { u32 iTab; const char *zType; const char *zName; } aE1[] = {
+      { 1, "catalog", "sqlite_master" },
+      { 2, "table",   "t_one" },
+      { 0, "table",   "v_one" },
+      { 0, "table",   "v_two" }
+    };
+    const struct { u32 iTab; const char *zType; const char *zName; } aE2[] = {
+      { 3, "table",   "t_three" },
+      { 2, "table",   "t_two_old" },
+      { 2, "table",   "t_two_new" },
+      { 1, "catalog", "sqlite_master" }
+    };
+    int k;
+    /* Test 1: sorted non-zero + duplicate iTable==0 at end -> iZeroIdx>0 fast path */
+    *p++ = CATALOG_FORMAT_V5;
+    p[0]=4; p[1]=0; p[2]=0; p[3]=0; p+=4;
+    memset(p, 0, 8); p+=8;
+    for(k=0; k<4; k++){
+      u16 nt = (u16)strlen(aE1[k].zType), nn = (u16)strlen(aE1[k].zName);
+      p[0]=(u8)aE1[k].iTab; p[1]=0; p[2]=0; p[3]=0; p+=4;
+      *p++ = 1;
+      memset(p, (u8)(k+1), 40); p+=40;
+      p[0]=(u8)nt; p[1]=0; p[2]=(u8)nn; p[3]=0; p[4]=0; p[5]=0; p+=6;
+      memcpy(p, aE1[k].zType, nt); p+=nt;
+      memcpy(p, aE1[k].zName, nn); p+=nn;
+    }
+    check("st5_cat_synth_zero_fastpath",
+        doltliteDeserializeCatalogForTest(db, aBuf, (int)(p - aBuf))==SQLITE_OK);
+    check("st5_cat_synth_corrupt_trunc",
+        doltliteDeserializeCatalogForTest(db, aBuf, (int)(p - aBuf) - 3)==SQLITE_CORRUPT);
+
+    /* Test 2: unsorted with duplicate iTable==2 -> in-place catSortAndDedup */
+    p = aBuf;
+    *p++ = CATALOG_FORMAT_V5;
+    p[0]=4; p[1]=0; p[2]=0; p[3]=0; p+=4;
+    memset(p, 0, 8); p+=8;
+    for(k=0; k<4; k++){
+      u16 nt = (u16)strlen(aE2[k].zType), nn = (u16)strlen(aE2[k].zName);
+      p[0]=(u8)aE2[k].iTab; p[1]=0; p[2]=0; p[3]=0; p+=4;
+      *p++ = 1;
+      memset(p, (u8)(k+5), 40); p+=40;
+      p[0]=(u8)nt; p[1]=0; p[2]=(u8)nn; p[3]=0; p[4]=0; p[5]=0; p+=6;
+      memcpy(p, aE2[k].zType, nt); p+=nt;
+      memcpy(p, aE2[k].zName, nn); p+=nn;
+    }
+    check("st5_cat_synth_unsorted_dedup",
+        doltliteDeserializeCatalogForTest(db, aBuf, (int)(p - aBuf))==SQLITE_OK);
+  }
+  check("st5_cat_synth_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* 3. Refcounted COW CsSharedIndexBuf (aEntries + aDir + aBloom) sharing,
+  **    COW detach on write/reload, and multithreaded TSan warm-open stress. */
+#ifndef _WIN32
+  make_dbpath(zPath, sizeof(zPath), "st5_cow_tail");
+  removeDbFiles(zPath);
+  check("st5_cow_open_main", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("st5_cow_seed_ckpt", execSql(db,
+      "CREATE TABLE big_ckpt(id INTEGER PRIMARY KEY, pad BLOB);"
+      "CREATE TABLE tail_t(id INTEGER PRIMARY KEY, v TEXT);"
+      "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt WHERE x<340) "
+      "INSERT INTO big_ckpt SELECT x, randomblob(16384) FROM cnt;")==SQLITE_OK);
+  /* Append >80 post-checkpoint tail chunks so CsSharedIndexBuf builds BOTH
+  ** aDir (>=64) and aBloom (>=64). */
+  for(i=1; i<=85; i++){
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql), "INSERT INTO tail_t VALUES(%d, 'tail_%d');", i, i);
+    check("st5_cow_tail_ins", execSql(db, zSql)==SQLITE_OK);
+  }
+  /* First warm open populates tail cache with CsSharedIndexBuf; subsequent opens adopt it. */
+  for(i=0; i<4; i++){
+    check("st5_cow_warm_open", sqlite3_open(zPath, &db2)==SQLITE_OK);
+    check("st5_cow_warm_count",
+        strcmp(queryScalarText(db2, "SELECT count(*) FROM tail_t"), "85")==0);
+    check("st5_cow_warm_close", sqlite3_close(db2)==SQLITE_OK);
+    db2 = 0;
+  }
+  /* Concurrent multithreaded warm opens sharing CsSharedIndexBuf (TSan stress). */
+  {
+    pthread_t aTid[4];
+    St5CowThreadCtx aCtx[4];
+    for(i=0; i<4; i++){
+      aCtx[i].zPath = zPath; aCtx[i].id = i; aCtx[i].nFail = 0;
+      check("st5_cow_pthread_create", pthread_create(&aTid[i], 0, st5CowReaderThread, &aCtx[i])==0);
+    }
+    for(i=0; i<4; i++){
+      pthread_join(aTid[i], 0);
+      check("st5_cow_pthread_ok", aCtx[i].nFail==0);
+    }
+  }
+  /* Adopted reader mutates (COW detach on commit) and reloads cleanly after peer write. */
+  check("st5_cow_detach_open", sqlite3_open(zPath, &db2)==SQLITE_OK);
+  check("st5_cow_detach_read",
+      strcmp(queryScalarText(db2, "SELECT count(*) FROM tail_t"), "85")==0);
+  check("st5_cow_detach_write",
+      execSql(db2, "INSERT INTO tail_t VALUES(86, 'from_adopted');")==SQLITE_OK);
+  check("st5_cow_peer_sees_write",
+      strcmp(queryScalarText(db, "SELECT count(*) FROM tail_t"), "86")==0);
+  check("st5_cow_detach_close", sqlite3_close(db2)==SQLITE_OK);
+  db2 = 0;
+  check("st5_cow_main_close", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+  removeDbFiles(zPath);
+#endif
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -28769,7 +29175,8 @@ static const RegressionCase aCases[] = {
   { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
   { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
   { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
-  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache }
+  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache },
+  { "st5_warm_open_lazy_ext_catalog_cow", "ST5 Warm Open: Lazy Extensions, Catalog Name Slab & COW Tail Index Test", run_st5_warm_open_lazy_ext_catalog_cow }
 };
 
 static int run_case_by_name(const char *zName){

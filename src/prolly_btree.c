@@ -1532,12 +1532,69 @@ void doltliteBtreeBackupFinish(Btree *p){
   p->nBackup--;
 }
 
+typedef struct CatNameSlab CatNameSlab;
+struct CatNameSlab { CatNameSlab *pNext, *pPrev; char *pEnd; int nRef; };
+static CatNameSlab *gCatNameSlabs = 0;
+static int gCatNameSlabCount = 0;
+
+void *catNameSlabAlloc(u64 nBytes, char **ppBase, char **ppEnd){
+  CatNameSlab *p = (CatNameSlab*)sqlite3_malloc64(sizeof(CatNameSlab) + nBytes);
+  if( !p ) return 0;
+  p->pNext = p->pPrev = 0; p->nRef = 0;
+  *ppBase = (char*)(p + 1); *ppEnd = p->pEnd = (char*)(p + 1) + nBytes;
+  return p;
+}
+
+void catNameSlabFinish(void *pRaw, int nRef){
+  CatNameSlab *p = (CatNameSlab*)pRaw;
+  sqlite3_mutex *pMtx;
+  if( !p ) return;
+  if( nRef<=0 ){ sqlite3_free(p); return; }
+  p->nRef = nRef;
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  p->pPrev = 0; p->pNext = gCatNameSlabs;
+  if( gCatNameSlabs ) gCatNameSlabs->pPrev = p;
+  gCatNameSlabs = p; AtomicStore(&gCatNameSlabCount, gCatNameSlabCount + 1);
+  sqlite3_mutex_leave(pMtx);
+}
+
+void catFreeEntryNames(struct TableEntry *a, int n){
+  int k, nHeap = 0; sqlite3_mutex *pMtx; CatNameSlab *pHint = 0, *pToFree = 0;
+  if( !a || n<=0 ) return;
+  if( AtomicLoad(&gCatNameSlabCount)==0 ){
+    for(k=0; k<n; k++){ sqlite3_free(a[k].zName); a[k].zName = 0; }
+    return;
+  }
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  for(k=0; k<n; k++){
+    char *z = a[k].zName;
+    CatNameSlab *p = (pHint && z>=(char*)(pHint+1) && z<pHint->pEnd) ? pHint : 0;
+    if( !z ) continue;
+    if( !p ){ for(p=gCatNameSlabs; p && !(z>=(char*)(p+1) && z<p->pEnd); p=p->pNext){} if( p ) pHint = p; }
+    if( p ){
+      a[k].zName = 0;
+      if( --p->nRef==0 ){
+        if( pHint==p ) pHint = 0;
+        if( p->pPrev ) p->pPrev->pNext = p->pNext; else gCatNameSlabs = p->pNext;
+        if( p->pNext ) p->pNext->pPrev = p->pPrev;
+        AtomicStore(&gCatNameSlabCount, gCatNameSlabCount - 1);
+        p->pNext = pToFree; pToFree = p;
+      }
+    }else{ nHeap++; }
+  }
+  sqlite3_mutex_leave(pMtx);
+  while( pToFree ){ CatNameSlab *nx = pToFree->pNext; sqlite3_free(pToFree); pToFree = nx; }
+  for(k=0; nHeap>0 && k<n; k++){ if( a[k].zName ){ sqlite3_free(a[k].zName); a[k].zName = 0; } }
+}
+
 static void btreeResetCatalogInPlace(Btree *p){
   int k;
   if( !p || p->inTrans!=TRANS_NONE ) return;
   btreeDetachCatalogCursors(p);
+  catFreeEntryNames(p->cat.a, p->cat.n);
   for(k=0; k<p->cat.n; k++){
-    sqlite3_free(p->cat.a[k].zName);
     tableEntryFreePending(&p->cat.a[k]);
   }
   if( p->cat.a && p->cat.nAlloc>0 ){

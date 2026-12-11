@@ -1434,8 +1434,7 @@ int chunkStoreClose(ChunkStore *cs){
   }
   sqlite3_free(cs->file.zFilename);
   csIndexCacheFree(cs);
-  sqlite3_free(cs->index.aIndex);
-  cs->index.aIndex = 0;
+  chunkIndexReplaceEntries(&cs->index, 0, 0);
   sqlite3_free(cs->aStoredHit);
   cs->aStoredHit = 0;
   cs->nStoredHit = cs->nStoredHitAlloc = 0;

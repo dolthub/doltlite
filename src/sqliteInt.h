@@ -1907,6 +1907,8 @@ struct sqlite3 {
   DoltliteNoRules nonlocalNoRules;
   struct DoltliteStmtCache *pStmtCache;
   u32 iStmtCacheGen;
+  u8 mBuiltinExtLoaded;         /* Bitmask of lazily-loaded built-in extensions */
+  u8 bLoadingBuiltinExt;        /* Reentrancy guard for lazy built-in ext init */
 #endif
 };
 
@@ -5488,6 +5490,11 @@ Select *sqlite3SelectDup(sqlite3*,const Select*,int);
 FuncDef *sqlite3FunctionSearch(int,const char*);
 void sqlite3InsertBuiltinFuncs(FuncDef*,int);
 FuncDef *sqlite3FindFunction(sqlite3*,const char*,int,u8,u8);
+#ifdef DOLTLITE_PROLLY
+int sqlite3DoltliteEnsureBuiltinExtForModule(sqlite3*,const char*);
+int sqlite3DoltliteEnsureBuiltinExtForFunc(sqlite3*,const char*);
+int sqlite3DoltliteEnsureAllBuiltinExt(sqlite3*);
+#endif
 void sqlite3QuoteValue(StrAccum*,sqlite3_value*,int);
 int sqlite3AppendOneUtf8Character(char*, u32);
 void sqlite3RegisterBuiltinFunctions(void);

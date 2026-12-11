@@ -454,6 +454,23 @@ FuncDef *sqlite3FindFunction(
       p = p->pNext;
     }
   }
+#ifdef DOLTLITE_PROLLY
+  if( !createFlag && pBest==0 && !db->bLoadingBuiltinExt
+   && db->mBuiltinExtLoaded!=0xff && !db->mallocFailed ){
+    if( sqlite3DoltliteEnsureBuiltinExtForFunc(db, zName)==SQLITE_OK ){
+      bestScore = 0;
+      p = (FuncDef*)sqlite3HashFind(&db->aFunc, zName);
+      while( p ){
+        int score = matchQuality(p, nArg, enc);
+        if( score>bestScore ){
+          pBest = p;
+          bestScore = score;
+        }
+        p = p->pNext;
+      }
+    }
+  }
+#endif
 
   /* If the createFlag parameter is true and the search did not reveal an
   ** exact match for the name, number of arguments and encoding, then add a

@@ -503,9 +503,14 @@ Table *sqlite3LocateTable(
     if( (pParse->prepFlags & SQLITE_PREPARE_NO_VTAB)==0 && db->init.busy==0 ){
       Module *pMod = (Module*)sqlite3HashFind(&db->aModule, zName);
 #ifdef DOLTLITE_PROLLY
-      if( pMod==0 && zName && (zName[0]=='d' || zName[0]=='D')
-       && sqlite3StrNICmp(zName, "dolt_", 5)==0 ){
-        pMod = doltliteLazyModuleRegister(db, zName);
+      if( pMod==0 && zName ){
+        if( (zName[0]=='d' || zName[0]=='D')
+         && sqlite3StrNICmp(zName, "dolt_", 5)==0 ){
+          pMod = doltliteLazyModuleRegister(db, zName);
+        }else if( db->mBuiltinExtLoaded!=0xff ){
+          (void)sqlite3DoltliteEnsureBuiltinExtForModule(db, zName);
+          pMod = (Module*)sqlite3HashFind(&db->aModule, zName);
+        }
       }
 #endif
       if( pMod==0 && sqlite3_strnicmp(zName, "pragma_", 7)==0 ){
@@ -2838,6 +2843,12 @@ int sqlite3IsShadowTableOf(sqlite3 *db, Table *pTab, const char *zName){
   if( sqlite3_strnicmp(zName, pTab->zName, nName)!=0 ) return 0;
   if( zName[nName]!='_' ) return 0;
   pMod = (Module*)sqlite3HashFind(&db->aModule, pTab->u.vtab.azArg[0]);
+#ifdef DOLTLITE_PROLLY
+  if( pMod==0 && db->mBuiltinExtLoaded!=0xff ){
+    (void)sqlite3DoltliteEnsureBuiltinExtForModule(db, pTab->u.vtab.azArg[0]);
+    pMod = (Module*)sqlite3HashFind(&db->aModule, pTab->u.vtab.azArg[0]);
+  }
+#endif
   if( pMod==0 ) return 0;
   if( pMod->pModule->iVersion<3 ) return 0;
   if( pMod->pModule->xShadowName==0 ) return 0;
@@ -2859,6 +2870,12 @@ void sqlite3MarkAllShadowTablesOf(sqlite3 *db, Table *pTab){
 
   assert( IsVirtual(pTab) );
   pMod = (Module*)sqlite3HashFind(&db->aModule, pTab->u.vtab.azArg[0]);
+#ifdef DOLTLITE_PROLLY
+  if( pMod==0 && db->mBuiltinExtLoaded!=0xff ){
+    (void)sqlite3DoltliteEnsureBuiltinExtForModule(db, pTab->u.vtab.azArg[0]);
+    pMod = (Module*)sqlite3HashFind(&db->aModule, pTab->u.vtab.azArg[0]);
+  }
+#endif
   if( pMod==0 ) return;
   if( NEVER(pMod->pModule==0) ) return;
   if( pMod->pModule->iVersion<3 ) return;

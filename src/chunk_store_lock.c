@@ -1278,9 +1278,7 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
       int nMerged = 0;
       rc = csMergeIndex(cs, &aMerged, &nMerged);
       if( rc==SQLITE_OK ){
-        sqlite3_free(cs->index.aIndex);
-        cs->index.aIndex = aMerged;
-        cs->index.nIndex = nMerged;
+        csIndexReplaceEntriesKeepLazy(&cs->index, aMerged, nMerged);
         cs->staging.nRecent = 0;
         csRecentHTClear(cs);
       }
@@ -1465,6 +1463,7 @@ static int csReloadFromDisk(ChunkStore *cs){
 
   {
     int keepReadOnly = cs->readOnly;
+    chunkIndexReplaceEntries(&cs->index, 0, 0);
     csCaptureReloadState(cs, &saved);
     csAdoptOpenedStoreState(cs, &tmp);
     cs->readOnly = keepReadOnly;

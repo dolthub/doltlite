@@ -3,12 +3,16 @@
 #include "prolly_btree_int.h"
 #include "../ext/blake3/blake3.h"
 
+void *catNameSlabAlloc(u64 nBytes, char **ppBase, char **ppEnd);
+void catNameSlabFinish(void *pRaw, int nRef);
+void catFreeEntryNames(struct TableEntry *a, int n);
+
 void catRemove(Catalog *cat, Pgno iTable){
   int i;
   assert( cat!=0 );
   for(i=0; i<cat->n; i++){
     if( cat->a[i].iTable==iTable ){
-      sqlite3_free(cat->a[i].zName);
+      catFreeEntryNames(&cat->a[i], 1);
       tableEntryFreePending(&cat->a[i]);
       if( i<cat->n-1 ){
         memmove(&cat->a[i], &cat->a[i+1],
@@ -28,8 +32,8 @@ void catRemove(Catalog *cat, Pgno iTable){
 void catFree(Catalog *cat){
   int k;
   assert( cat!=0 );
+  catFreeEntryNames(cat->a, cat->n);
   for(k=0; k<cat->n; k++){
-    sqlite3_free(cat->a[k].zName);
     tableEntryFreePending(&cat->a[k]);
   }
   sqlite3_free(cat->a);
@@ -332,24 +336,16 @@ static void catCookieFeed(
   else{ memcpy(aBuf, pIn, (size_t)nIn); *pnBuf = nIn; }
 }
 
-static int catSetEntryName(struct TableEntry *pTE, const u8 *pName, int nName){
-  sqlite3_free(pTE->zName);
-  pTE->zName = sqlite3_malloc(nName + 1);
-  if( !pTE->zName ) return SQLITE_NOMEM;
-  memcpy(pTE->zName, pName, (size_t)nName);
-  pTE->zName[nName] = 0;
-  return SQLITE_OK;
-}
-
 static int catSortAndDedup(Catalog *pCat){
   static const int aGap[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
-  int n = pCat->n, g, i, j, out;
-  struct TableEntry *aSorted;
+  int n = pCat->n, g, i, j, out = 0, deadPos = pCat->n;
   u64 aStack[256], *aKey = aStack;
+  u32 aPermStack[256], *aPerm = aPermStack;
   if( n<=1 ) return SQLITE_OK;
   if( n>(int)ArraySize(aStack) ){
     aKey = (u64*)sqlite3_malloc64((u64)n * sizeof(u64));
-    if( !aKey ) return SQLITE_NOMEM;
+    aPerm = aKey ? (u32*)sqlite3_malloc64((u64)n * sizeof(u32)) : 0;
+    if( !aPerm ){ sqlite3_free(aKey); return SQLITE_NOMEM; }
   }
   for(i=0; i<n; i++) aKey[i] = ((u64)pCat->a[i].iTable << 32) | (u32)i;
   for(g=0; g<(int)ArraySize(aGap); g++){
@@ -360,26 +356,44 @@ static int catSortAndDedup(Catalog *pCat){
       aKey[j] = k;
     }
   }
-  aSorted = (struct TableEntry*)sqlite3_malloc64((u64)pCat->nAlloc * sizeof(struct TableEntry));
-  if( !aSorted ){
-    if( aKey!=aStack ) sqlite3_free(aKey);
-    return SQLITE_NOMEM;
-  }
-  out = 0;
   for(i=0; i<n; i++){
-    struct TableEntry *pSrc = &pCat->a[(int)(aKey[i] & 0xffffffffu)];
-    if( out>0 && aSorted[out-1].iTable==pSrc->iTable ){
-      /* Later entry wins for duplicate iTable (matches catAdd overwrite). */
-      sqlite3_free(aSorted[out-1].zName);
-      aSorted[out-1] = *pSrc;
-    }else{
-      aSorted[out++] = *pSrc;
+    u32 idx = (u32)(aKey[i] & 0xffffffffu);
+    if( i+1<n && (aKey[i]>>32)==(aKey[i+1]>>32) ){
+      catFreeEntryNames(&pCat->a[idx], 1);
+      aPerm[--deadPos] = idx;
+    }else{ aPerm[out++] = idx; }
+  }
+  for(i=0; i<n; i++){
+    int cur = i; struct TableEntry tmp;
+    if( aPerm[i] & 0x80000000u ) continue;
+    if( (int)aPerm[i]==i ){ aPerm[i] |= 0x80000000u; continue; }
+    tmp = pCat->a[i];
+    for(;;){
+      int nxt = (int)(aPerm[cur] & 0x7fffffffu);
+      aPerm[cur] |= 0x80000000u;
+      if( nxt==i ){ pCat->a[cur] = tmp; break; }
+      pCat->a[cur] = pCat->a[nxt]; cur = nxt;
     }
   }
-  if( aKey!=aStack ) sqlite3_free(aKey);
-  sqlite3_free(pCat->a);
-  pCat->a = aSorted;
   pCat->n = out;
+  if( aKey!=aStack ){ sqlite3_free(aKey); sqlite3_free(aPerm); }
+  return SQLITE_OK;
+}
+
+static int catPrescanNames(
+  const u8 *pScan, const u8 *pEnd, int iFormat, int nTables, u64 *pnNameBytes
+){
+  int i; u64 nBytes = 0;
+  for(i=0; i<nTables; i++){
+    CatalogRawEntry e;
+    if( !catalogReadEntry(&pScan, pEnd, iFormat, &e)
+     || (Pgno)e.iTable==(Pgno)0xffffffff ) return SQLITE_CORRUPT;
+    if( iFormat!=CATALOG_FORMAT_V3 ){
+      if( e.nType==5 && memcmp(e.pType, "table", 5)==0 ) nBytes += (u64)e.nName + 1;
+    }else if( e.nName>0 ){ nBytes += (u64)e.nName + 1; }
+  }
+  if( pScan!=pEnd ) return SQLITE_CORRUPT;
+  *pnNameBytes = nBytes;
   return SQLITE_OK;
 }
 
@@ -388,26 +402,27 @@ static int deserializeCatalogEx(
   int bRecordHash, const ProllyHash *pKnownHash
 ){
   const u8 *q = data;
-  int nTables, i, iFormat = 0, bCanonicalV5 = 0, bSorted = 1, iZeroIdx = -1;
+  int nTables, i, iFormat = 0, bCanonicalV5 = 0, bNonZeroSorted = 1, iZeroIdx = -1;
+  Pgno prevNonZero = 0;
   Catalog catNew;
+  void *pSlab = 0;
+  char *pSlabBase = 0, *pSlabEnd = 0, *pNameDst = 0;
+  int nSlabRef = 0, nCookieBuf = 0, bStreamCookie = 0, bHaveCookie = 0;
+  u64 nNameBytes = 0;
   u32 aMetaNew[16], cachedCookie = 0;
   blake3_hasher cookieHasher;
   u8 aCookieBuf[CAT_COOKIE_BUF_SZ];
-  int nCookieBuf = 0, bStreamCookie = 0, bHaveCookie = 0;
 
   assert( pBtree!=0 && (data!=0 || nData==0) );
-  {
-    const u8 *pEntries;
-    if( !catalogParseHeaderEx(data, nData, &iFormat, &nTables, &pEntries) ){
-      return SQLITE_CORRUPT;
-    }
-    q = pEntries;
+  if( !catalogParseHeaderEx(data, nData, &iFormat, &nTables, &q)
+   || nTables > nData / 40 + 1
+   || catPrescanNames(q, data+nData, iFormat, nTables, &nNameBytes)!=SQLITE_OK ){
+    return SQLITE_CORRUPT;
   }
 
   memset(&catNew, 0, sizeof(catNew));
   memset(aMetaNew, 0, sizeof(aMetaNew));
-  aMetaNew[BTREE_FILE_FORMAT] = 4;
-  aMetaNew[BTREE_TEXT_ENCODING] = SQLITE_UTF8;
+  aMetaNew[BTREE_FILE_FORMAT] = 4; aMetaNew[BTREE_TEXT_ENCODING] = SQLITE_UTF8;
   /* Keep session meta across reloads. V5 also persists user_version / app_id. */
   aMetaNew[BTREE_DEFAULT_CACHE_SIZE] = pBtree->aMeta[BTREE_DEFAULT_CACHE_SIZE];
   aMetaNew[BTREE_USER_VERSION] = pBtree->aMeta[BTREE_USER_VERSION];
@@ -417,22 +432,23 @@ static int deserializeCatalogEx(
     aMetaNew[BTREE_USER_VERSION] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3);
     aMetaNew[BTREE_APPLICATION_ID] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3 + 4);
   }
-  if( pKnownHash && catCookieCacheLookup(pKnownHash, &cachedCookie) ){
-    bHaveCookie = 1;
-  }else{
-    u8 aHdr[5];
-    aHdr[0] = (u8)iFormat;
-    putU32LE(aHdr + 1, (u32)nTables);
+  if( pKnownHash && catCookieCacheLookup(pKnownHash, &cachedCookie) ){ bHaveCookie = 1; }
+  else{
+    u8 aHdr[5]; aHdr[0] = (u8)iFormat; putU32LE(aHdr + 1, (u32)nTables);
     blake3_hasher_init(&cookieHasher);
     catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, aHdr, 5);
     bStreamCookie = 1;
   }
   if( nTables>0 ){
-    /* Minimum valid V3/V5 catalog entry is >= 45 bytes; reject corrupt counts. */
-    if( nTables > nData / 40 + 1 ) return SQLITE_CORRUPT;
     catNew.a = (struct TableEntry*)sqlite3_malloc64((u64)nTables * sizeof(struct TableEntry));
     if( !catNew.a ) return SQLITE_NOMEM;
     catNew.nAlloc = nTables;
+    /* Pack names in a slab for live Btree catalogs only (bRecordHash!=0). */
+    if( bRecordHash && nNameBytes>0 ){
+      pSlab = catNameSlabAlloc(nNameBytes, &pSlabBase, &pSlabEnd);
+      if( !pSlab ){ sqlite3_free(catNew.a); return SQLITE_NOMEM; }
+      pNameDst = pSlabBase;
+    }
   }
 
   bCanonicalV5 = (iFormat==CATALOG_FORMAT_V5 && nTables>=1);
@@ -440,11 +456,8 @@ static int deserializeCatalogEx(
     CatalogRawEntry e;
     struct TableEntry *pTE;
     const u8 *pEntryStart = q;
-    if( !catalogReadEntry(&q, data+nData, iFormat, &e)
-     || (Pgno)e.iTable==(Pgno)0xffffffff ){
-      catFree(&catNew);
-      return SQLITE_CORRUPT;
-    }
+    int bSetName = 0, ok = catalogReadEntry(&q, data+nData, iFormat, &e);
+    assert( ok ); (void)ok;
     if( bStreamCookie ){
       if( e.iTable<=1 ){
         catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, pEntryStart,
@@ -466,39 +479,43 @@ static int deserializeCatalogEx(
       }
     }
     if( e.iTable==0 && iZeroIdx>=0 ){
-      pTE = &catNew.a[iZeroIdx];
-      pTE->flags = e.flags;
+      pTE = &catNew.a[iZeroIdx]; pTE->flags = e.flags;
     }else{
       assert( catNew.n < catNew.nAlloc );
-      if( catNew.n>0 && catNew.a[catNew.n-1].iTable >= (Pgno)e.iTable ) bSorted = 0;
-      if( e.iTable==0 ) iZeroIdx = catNew.n;
+      if( e.iTable==0 ){ iZeroIdx = catNew.n; }
+      else{ if( prevNonZero >= (Pgno)e.iTable ) bNonZeroSorted = 0; prevNonZero = (Pgno)e.iTable; }
       pTE = &catNew.a[catNew.n++];
       memset(pTE, 0, sizeof(*pTE));
-      pTE->iTable = (Pgno)e.iTable;
-      pTE->flags = e.flags;
+      pTE->iTable = (Pgno)e.iTable; pTE->flags = e.flags;
     }
     memcpy(pTE->root.data, e.pRoot, PROLLY_HASH_SIZE);
     memcpy(pTE->schemaHash.data, e.pSchemaHash, PROLLY_HASH_SIZE);
     if( iFormat!=CATALOG_FORMAT_V3 ){
       pTE->tableRootKnown = 1;
-      if( e.nType==5 && memcmp(e.pType, "table", 5)==0 ){
-        pTE->isTableRoot = 1;
-        /* Views/triggers/vtables share table number 0; reuse its entry. */
-        if( catSetEntryName(pTE, e.pName, e.nName)!=SQLITE_OK ){
-          catFree(&catNew); return SQLITE_NOMEM;
-        }
+      if( e.nType==5 && memcmp(e.pType, "table", 5)==0 ){ pTE->isTableRoot = 1; bSetName = 1; }
+    }else if( e.nName>0 ){ bSetName = 1; }
+    if( bSetName ){
+      if( pSlab ){
+        assert( pNameDst + e.nName + 1 <= pSlabEnd );
+        if( pTE->zName ){ assert( pTE->zName>=pSlabBase && pTE->zName<pSlabEnd ); nSlabRef--; }
+        memcpy(pNameDst, e.pName, (size_t)e.nName); pNameDst[e.nName] = 0;
+        pTE->zName = pNameDst; pNameDst += e.nName + 1; nSlabRef++;
+      }else{
+        char *zCopy = (char*)sqlite3_malloc(e.nName + 1);
+        if( !zCopy ){ catFree(&catNew); return SQLITE_NOMEM; }
+        memcpy(zCopy, e.pName, (size_t)e.nName); zCopy[e.nName] = 0;
+        sqlite3_free(pTE->zName); pTE->zName = zCopy;
       }
-    }else if( e.nName>0 && catSetEntryName(pTE, e.pName, e.nName)!=SQLITE_OK ){
-      catFree(&catNew); return SQLITE_NOMEM;
     }
   }
-  if( q!=data+nData ){ catFree(&catNew); return SQLITE_CORRUPT; }
-  if( !bSorted && catSortAndDedup(&catNew)!=SQLITE_OK ){
-    catFree(&catNew); return SQLITE_NOMEM;
-  }
-  if( bHaveCookie ){
-    aMetaNew[BTREE_SCHEMA_VERSION] = cachedCookie;
-  }else{
+  catNameSlabFinish(pSlab, nSlabRef);
+  if( bNonZeroSorted && iZeroIdx>0 ){
+    struct TableEntry z = catNew.a[iZeroIdx];
+    memmove(&catNew.a[1], &catNew.a[0], (size_t)iZeroIdx * sizeof(struct TableEntry));
+    catNew.a[0] = z;
+  }else if( !bNonZeroSorted && catSortAndDedup(&catNew)!=SQLITE_OK ){ catFree(&catNew); return SQLITE_NOMEM; }
+  if( bHaveCookie ){ aMetaNew[BTREE_SCHEMA_VERSION] = cachedCookie; }
+  else{
     ProllyHash cookieHash;
     if( nCookieBuf > 0 ) blake3_hasher_update(&cookieHasher, aCookieBuf, (size_t)nCookieBuf);
     blake3_hasher_finalize(&cookieHasher, cookieHash.data, PROLLY_HASH_SIZE);
@@ -898,9 +915,8 @@ int doltliteLoadTableRootById(
 }
 
 void doltliteFreeCatalog(struct TableEntry *a, int n){
-  int i;
   if( !a ) return;
-  for(i=0; i<n; i++) sqlite3_free(a[i].zName);
+  catFreeEntryNames(a, n);
   sqlite3_free(a);
 }
 

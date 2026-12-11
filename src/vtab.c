@@ -97,7 +97,16 @@ static int createModule(
   int rc = SQLITE_OK;
 
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( !db->bLoadingBuiltinExt && db->mBuiltinExtLoaded!=0xff ){
+    rc = sqlite3DoltliteEnsureBuiltinExtForModule(db, zName);
+  }
+  if( rc==SQLITE_OK ){
+    (void)sqlite3VtabCreateModule(db, zName, pModule, pAux, xDestroy);
+  }
+#else
   (void)sqlite3VtabCreateModule(db, zName, pModule, pAux, xDestroy);
+#endif
   rc = sqlite3ApiExit(db, rc);
   if( rc!=SQLITE_OK && xDestroy ) xDestroy(pAux);
   sqlite3_mutex_leave(db->mutex);
@@ -146,6 +155,16 @@ int sqlite3_drop_modules(sqlite3 *db, const char** azNames){
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( db->mBuiltinExtLoaded!=0xff ){
+    int rcDrop = sqlite3DoltliteEnsureAllBuiltinExt(db);
+    if( rcDrop!=SQLITE_OK ){
+      rcDrop = sqlite3ApiExit(db, rcDrop);
+      sqlite3_mutex_leave(db->mutex);
+      return rcDrop;
+    }
+  }
+#endif
   for(pThis=sqliteHashFirst(&db->aModule); pThis; pThis=pNext){
     Module *pMod = (Module*)sqliteHashData(pThis);
     pNext = sqliteHashNext(pThis);
@@ -714,9 +733,18 @@ int sqlite3VtabCallConnect(Parse *pParse, Table *pTab){
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
 #ifdef DOLTLITE_PROLLY
-  if( pMod==0 && zMod && (zMod[0]=='d' || zMod[0]=='D')
-   && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
-    pMod = doltliteLazyModuleRegister(db, zMod);
+  if( pMod==0 && zMod ){
+    if( (zMod[0]=='d' || zMod[0]=='D')
+     && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
+      pMod = doltliteLazyModuleRegister(db, zMod);
+    }else if( db->mBuiltinExtLoaded!=0xff ){
+      (void)sqlite3DoltliteEnsureBuiltinExtForModule(db, zMod);
+      pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
+    }
+    if( !pMod && db->mallocFailed ){
+      pParse->rc = SQLITE_NOMEM_BKPT;
+      return SQLITE_NOMEM_BKPT;
+    }
   }
 #endif
 
@@ -792,9 +820,17 @@ int sqlite3VtabCallCreate(sqlite3 *db, int iDb, const char *zTab, char **pzErr){
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
 #ifdef DOLTLITE_PROLLY
-  if( pMod==0 && zMod && (zMod[0]=='d' || zMod[0]=='D')
-   && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
-    pMod = doltliteLazyModuleRegister(db, zMod);
+  if( pMod==0 && zMod ){
+    if( (zMod[0]=='d' || zMod[0]=='D')
+     && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
+      pMod = doltliteLazyModuleRegister(db, zMod);
+    }else if( db->mBuiltinExtLoaded!=0xff ){
+      (void)sqlite3DoltliteEnsureBuiltinExtForModule(db, zMod);
+      pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
+    }
+    if( !pMod && db->mallocFailed ){
+      return SQLITE_NOMEM_BKPT;
+    }
   }
 #endif
 

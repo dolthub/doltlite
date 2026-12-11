@@ -64,6 +64,19 @@ int sqlite3Vec1Init(sqlite3*);
 ** built-in extensions.
 */
 static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {
+#ifdef DOLTLITE_PROLLY
+  /* Under DOLTLITE_PROLLY, the 8 optional built-in extensions (FTS3/4, FTS5,
+  ** RTree, Dbpage, Dbstat, Stmt, Bytecode, Vec1) are initialized lazily on
+  ** first module lookup, function lookup, or PRAGMA module_list/function_list.
+  ** Keep ICU, TestExt (faultsim 500), and SQLITE_EXTRA_AUTOEXT eager here. */
+#if defined(SQLITE_ENABLE_ICU) || defined(SQLITE_ENABLE_ICU_COLLATIONS)
+  sqlite3IcuInit,
+#endif
+  sqlite3TestExtInit,
+#ifdef SQLITE_EXTRA_AUTOEXT
+  SQLITE_EXTRA_AUTOEXT,
+#endif
+#else
 #ifdef SQLITE_ENABLE_FTS3
   sqlite3Fts3Init,
 #endif
@@ -77,13 +90,7 @@ static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {
   sqlite3RtreeInit,
 #endif
 #ifdef SQLITE_ENABLE_DBPAGE_VTAB
-#ifdef DOLTLITE_PROLLY
-  /* doltlite ships its own sqlite_dbpage; register it here so it wins
-  ** without a process-global auto-extension that outlives sqlite3_close. */
-  doltliteDbpageRegister,
-#else
   sqlite3DbpageRegister,
-#endif
 #endif
 #ifdef SQLITE_ENABLE_DBSTAT_VTAB
   sqlite3DbstatRegister,
@@ -95,14 +102,193 @@ static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {
 #ifdef SQLITE_ENABLE_BYTECODE_VTAB
   sqlite3VdbeBytecodeVtabInit,
 #endif
-#if defined(DOLTLITE_PROLLY) && DOLTLITE_VEC1
-  sqlite3Vec1Init,
-#endif
 #ifdef SQLITE_EXTRA_AUTOEXT
   SQLITE_EXTRA_AUTOEXT,
 #endif
+#endif /* DOLTLITE_PROLLY */
 };
 
+#ifdef DOLTLITE_PROLLY
+#define DL_EXT_FTS3     0x01
+#define DL_EXT_FTS5     0x02
+#define DL_EXT_RTREE    0x04
+#define DL_EXT_DBPAGE   0x08
+#define DL_EXT_DBSTAT   0x10
+#define DL_EXT_STMT     0x20
+#define DL_EXT_BYTECODE 0x40
+#define DL_EXT_VEC1     0x80
+#define DL_EXT_ALL      0xff
+
+static int doltliteLoadBuiltinExtMask(sqlite3 *db, u8 mask){
+  int rc = SQLITE_OK;
+  int savedVdbeActive;
+  if( !db || db->bLoadingBuiltinExt ) return SQLITE_OK;
+  mask &= (u8)~db->mBuiltinExtLoaded;
+  if( mask==0 ) return SQLITE_OK;
+  if( db->mallocFailed ) return SQLITE_NOMEM_BKPT;
+  db->bLoadingBuiltinExt = 1;
+  /* Built-in extension init/cleanup may register or roll back its own
+  ** functions while OP_VCreate or a parent VDBE is active; those functions
+  ** cannot be in use yet, so suppress SQLITE_BUSY during internal setup. */
+  savedVdbeActive = db->nVdbeActive;
+  db->nVdbeActive = 0;
+#ifdef SQLITE_ENABLE_FTS3
+  if( rc==SQLITE_OK && (mask & DL_EXT_FTS3) ){
+    rc = sqlite3Fts3Init(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_FTS3;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_FTS3);
+#endif
+#ifdef SQLITE_ENABLE_FTS5
+  if( rc==SQLITE_OK && (mask & DL_EXT_FTS5) ){
+    rc = sqlite3Fts5Init(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_FTS5;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_FTS5);
+#endif
+#ifdef SQLITE_ENABLE_RTREE
+  if( rc==SQLITE_OK && (mask & DL_EXT_RTREE) ){
+    rc = sqlite3RtreeInit(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_RTREE;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_RTREE);
+#endif
+#ifdef SQLITE_ENABLE_DBPAGE_VTAB
+  if( rc==SQLITE_OK && (mask & DL_EXT_DBPAGE) ){
+    rc = doltliteDbpageRegister(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_DBPAGE;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_DBPAGE);
+#endif
+#ifdef SQLITE_ENABLE_DBSTAT_VTAB
+  if( rc==SQLITE_OK && (mask & DL_EXT_DBSTAT) ){
+    rc = sqlite3DbstatRegister(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_DBSTAT;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_DBSTAT);
+#endif
+#ifdef SQLITE_ENABLE_STMTVTAB
+  if( rc==SQLITE_OK && (mask & DL_EXT_STMT) ){
+    rc = sqlite3StmtVtabInit(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_STMT;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_STMT);
+#endif
+#ifdef SQLITE_ENABLE_BYTECODE_VTAB
+  if( rc==SQLITE_OK && (mask & DL_EXT_BYTECODE) ){
+    rc = sqlite3VdbeBytecodeVtabInit(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_BYTECODE;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_BYTECODE);
+#endif
+#if DOLTLITE_VEC1
+  if( rc==SQLITE_OK && (mask & DL_EXT_VEC1) ){
+    rc = sqlite3Vec1Init(db);
+    if( rc==SQLITE_OK ) db->mBuiltinExtLoaded |= DL_EXT_VEC1;
+  }
+#else
+  db->mBuiltinExtLoaded |= (u8)(mask & DL_EXT_VEC1);
+#endif
+  db->nVdbeActive = savedVdbeActive;
+  db->bLoadingBuiltinExt = 0;
+  if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+    sqlite3OomFault(db);
+  }
+  return rc;
+}
+
+static u8 doltliteBuiltinExtMaskForModule(const char *zName){
+  if( !zName ) return 0;
+  switch( zName[0] ){
+    case 'f': case 'F':
+      if( sqlite3StrNICmp(zName, "fts3", 4)==0
+       || sqlite3StrNICmp(zName, "fts4", 4)==0 ){
+        return DL_EXT_FTS3;
+      }
+      if( sqlite3StrNICmp(zName, "fts5", 4)==0 ){
+        return DL_EXT_FTS5;
+      }
+      return 0;
+    case 'r': case 'R':
+      return sqlite3StrNICmp(zName, "rtree", 5)==0 ? DL_EXT_RTREE : 0;
+    case 'g': case 'G':
+      return sqlite3StrICmp(zName, "geopoly")==0 ? DL_EXT_RTREE : 0;
+    case 's': case 'S':
+      if( sqlite3StrICmp(zName, "sqlite_dbpage")==0 ) return DL_EXT_DBPAGE;
+      if( sqlite3StrICmp(zName, "sqlite_stmt")==0 ) return DL_EXT_STMT;
+      return 0;
+    case 'd': case 'D':
+      return sqlite3StrICmp(zName, "dbstat")==0 ? DL_EXT_DBSTAT : 0;
+    case 'b': case 'B':
+      return sqlite3StrICmp(zName, "bytecode")==0 ? DL_EXT_BYTECODE : 0;
+    case 't': case 'T':
+      return sqlite3StrICmp(zName, "tables_used")==0 ? DL_EXT_BYTECODE : 0;
+    case 'v': case 'V':
+      return sqlite3StrNICmp(zName, "vec1", 4)==0 ? DL_EXT_VEC1 : 0;
+    default:
+      return 0;
+  }
+}
+
+static u8 doltliteBuiltinExtMaskForFunc(const char *zName){
+  if( !zName ) return 0;
+  switch( zName[0] ){
+    case 'f': case 'F':
+      if( sqlite3StrNICmp(zName, "fts3", 4)==0 ) return DL_EXT_FTS3;
+      if( sqlite3StrNICmp(zName, "fts5", 4)==0 ) return DL_EXT_FTS5;
+      return 0;
+    case 's': case 'S':
+      return sqlite3StrICmp(zName, "snippet")==0
+             ? (DL_EXT_FTS3 | DL_EXT_FTS5) : 0;
+    case 'o': case 'O':
+      return (sqlite3StrICmp(zName, "offsets")==0
+              || sqlite3StrICmp(zName, "optimize")==0)
+             ? DL_EXT_FTS3 : 0;
+    case 'm': case 'M':
+      return sqlite3StrICmp(zName, "matchinfo")==0
+             ? (DL_EXT_FTS3 | DL_EXT_FTS5) : 0;
+    case 'h': case 'H':
+      return sqlite3StrICmp(zName, "highlight")==0 ? DL_EXT_FTS5 : 0;
+    case 'b': case 'B':
+      return sqlite3StrICmp(zName, "bm25")==0 ? DL_EXT_FTS5 : 0;
+    case 'r': case 'R':
+      return sqlite3StrNICmp(zName, "rtree", 5)==0 ? DL_EXT_RTREE : 0;
+    case 'g': case 'G':
+      return sqlite3StrNICmp(zName, "geopoly_", 8)==0 ? DL_EXT_RTREE : 0;
+    case 'v': case 'V':
+      return sqlite3StrNICmp(zName, "vec1_", 5)==0 ? DL_EXT_VEC1 : 0;
+    default:
+      return 0;
+  }
+}
+
+int sqlite3DoltliteEnsureBuiltinExtForModule(sqlite3 *db, const char *zName){
+  u8 mask;
+  if( !db || !zName || db->mBuiltinExtLoaded==DL_EXT_ALL ) return SQLITE_OK;
+  mask = doltliteBuiltinExtMaskForModule(zName);
+  if( mask==0 ) return SQLITE_OK;
+  return doltliteLoadBuiltinExtMask(db, mask);
+}
+
+int sqlite3DoltliteEnsureBuiltinExtForFunc(sqlite3 *db, const char *zName){
+  u8 mask;
+  if( !db || !zName || db->mBuiltinExtLoaded==DL_EXT_ALL ) return SQLITE_OK;
+  mask = doltliteBuiltinExtMaskForFunc(zName);
+  if( mask==0 ) return SQLITE_OK;
+  return doltliteLoadBuiltinExtMask(db, mask);
+}
+
+int sqlite3DoltliteEnsureAllBuiltinExt(sqlite3 *db){
+  return doltliteLoadBuiltinExtMask(db, DL_EXT_ALL);
+}
+#endif /* DOLTLITE_PROLLY */
 #ifndef SQLITE_AMALGAMATION
 /* IMPLEMENTATION-OF: R-46656-45156 The sqlite3_version[] string constant
 ** contains the text of SQLITE_VERSION macro.
