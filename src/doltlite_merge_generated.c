@@ -240,9 +240,28 @@ int mergeRowPolicy(
     freeColumns(aOriginal, nOriginal);
     return SQLITE_NOMEM;
   }
+  /* A virtual-base marker keeps its row key and record slot through relayout. */
+  if( nAnc<=nSelected && nAnc<=pTab->nCol
+   && doltliteVirtualBaseMergeChecks(c->db, zName)
+   && (!HasRowid(pTab) || pTab->iPKey>=0 || sqlite3PrimaryKeyIndex(pTab)) ){
+    sqlite3 *pBaseDb = 0;
+    Table *pBase = 0;
+    for(i=0; i<nAnc; i++){
+      if( sqlite3_stricmp(aAnc[i].zName, pTab->aCol[i].zCnName)!=0
+       || sqlite3_stricmp(aAnc[i].zName, aSelected[i].zName)!=0
+       || !parsedColumnDefinitionsMatch(&aAnc[i], &aSelected[i]) ) break;
+    }
+    if( i==nAnc ){
+      rc = doltliteOpenScratchTable(c->db, pAnc->zSql, pAnc->zName, &pBaseDb, &pBase);
+      if( rc==SQLITE_OK ){
+        pPolicy->bPreservesBaseFields = schemaPrimaryKeySame(pBase, pTab);
+      }
+      sqlite3_close(pBaseDb);
+    }
+  }
   pPolicy->nInsertFields = pTab->nNVCol;
   memset(pPolicy->aInsertSides, 0, pPolicy->nInsertFields);
-  for(i=0; i<pTab->nCol; i++){
+  for(i=0; rc==SQLITE_OK && i<pTab->nCol; i++){
     const char *zCol = pTab->aCol[i].zCnName;
     int iAnc = parsedColumnIndexByName(aAnc, nAnc, zCol);
     int bDrop = 0;

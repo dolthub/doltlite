@@ -151,6 +151,26 @@ int origBtreePayload(void *pCur, u32 off, u32 amt, void *pBuf){
 const void *origBtreePayloadFetch(void *pCur, u32 *pAmt){
   return orig_sqlite3BtreePayloadFetch(C(pCur), pAmt);
 }
+const void *origBtreePayloadFetchWithSize(void *pCur, u32 *pAmt, u32 *pSize){
+  BtCursor *c = C(pCur);
+  int amt;
+  int nAvail;
+  assert( offsetof(BtCursor, eState)==0 );
+  assert( CURSOR_VALID==0 );
+  assert( c!=0 && c->iPage>=0 && c->pPage );
+  assert( c->eState==CURSOR_VALID );
+  assert( sqlite3_mutex_held(c->pBtree->db->mutex) );
+  if( c->info.nSize==0 ){
+    *pSize = orig_sqlite3BtreePayloadSize(c);
+  }else{
+    *pSize = c->info.nPayload;
+  }
+  amt = c->info.nLocal;
+  nAvail = (int)(c->pPage->aDataEnd - c->info.pPayload);
+  if( amt>nAvail ) amt = nAvail>0 ? nAvail : 0;
+  *pAmt = (u32)amt;
+  return (const void*)c->info.pPayload;
+}
 i64 origBtreeIntegerKey(void *pCur){ return orig_sqlite3BtreeIntegerKey(C(pCur)); }
 i64 origBtreeOffset(void *pCur){ return orig_sqlite3BtreeOffset(C(pCur)); }
 #ifndef SQLITE_OMIT_INCRBLOB

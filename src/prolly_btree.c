@@ -1103,12 +1103,12 @@ int sqlite3BtreeIncrblobCursorReseek(BtCursor *pCur){
 }
 
 int sqlite3BtreeCursorHasMoved(BtCursor *pCur){
+  const u8 *pState;
+  assert( offsetof(BtCursor, eState)==0 );
+  assert( CURSOR_VALID==0 );
   if( !pCur ) return 0;
-  if( pCur->pCurOps==&prollyCursorOps ){
-    return pCur->eState!=CURSOR_VALID;
-  }
-  if( !pCur->pCurOps ) return (pCur->eState!=CURSOR_VALID);
-  return pCur->pCurOps->xCursorHasMoved(pCur);
+  pState = pCur->pOrigCursor ? (const u8*)pCur->pOrigCursor : &pCur->eState;
+  return *pState!=CURSOR_VALID;
 }
 
 static int prollyBtCursorCursorRestore(BtCursor *pCur, int *pDifferentRow){
