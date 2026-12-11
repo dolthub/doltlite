@@ -1229,8 +1229,10 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
     Mem *pDest = &aMem[pOp->p3];
     if( skCache!=CACHE_STALE && pC->cacheStatus==skCache ){
       if( pC->nHdrParsed<=p2 ) pC->nHdrParsed = (u16)(p2+1);
+      pC->aOffset[0]++;
     }else{
       pC->nHdrParsed = (u16)(p2+1);
+      pC->aOffset[0] = 1;
       pC->cacheStatus = skCache;
     }
     memAboutToChange(p, pDest);
@@ -1265,6 +1267,36 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
     }
   }
   return rcSk;
+}
+
+static SQLITE_NOINLINE int doltliteVdbeIdxKeyCompareProlly(
+  BtCursor *pCur,
+  UnpackedRecord *pIdxKey,
+  u8 p5,
+  int *pRes
+){
+  if( p5 ){
+    sqlite3BtreeProllyClearCompareKey(pCur);
+  }
+  return sqlite3BtreeProllyCachedIndexKeyCompare(
+      pCur, pIdxKey, (p5 & BTREE_COMPARE_STORAGE_ORDER)!=0, pRes);
+}
+
+static SQLITE_NOINLINE int doltliteVdbeIdxKeyCompareOverflow(
+  sqlite3 *db,
+  BtCursor *pCur,
+  u32 nCellKey,
+  UnpackedRecord *pIdxKey,
+  int *pRes
+){
+  Mem m;
+  int rc;
+  sqlite3VdbeMemInit(&m, db, 0);
+  rc = sqlite3VdbeMemFromBtree(pCur, 0, nCellKey, &m);
+  if( rc ) return rc;
+  *pRes = sqlite3VdbeRecordCompareWithSkip(m.n, m.z, pIdxKey, 0);
+  sqlite3VdbeMemReleaseMalloc(&m);
+  return SQLITE_OK;
 }
 
 static SQLITE_NOINLINE int doltliteVdbeFoundComposite(
@@ -4508,9 +4540,13 @@ op_column_restart:
       assert( sqlite3BtreeCursorIsValid(pCrsr) );
 #ifdef DOLTLITE_PROLLY
       if( !pC->isTable && !pC->isEphemeral
-       && (pOp->p5 & OPFLAG_NO_SORTKEY)==0 ){
+       && (pOp->p5 & OPFLAG_NO_SORTKEY)==0
+       && (p->cacheCtr+1==CACHE_STALE || pC->cacheStatus!=p->cacheCtr+1
+           || aOffset[0]<8) ){
         /* An index entry whose record is its sortkey yields the column
-        ** without reconstructing the record. */
+        ** without reconstructing the record. After repeated reads on the same
+        ** stationary row (e.g. outer loop in a join), fall through once so
+        ** subsequent reads hit the standard record-header cache. */
         int rcSk = doltliteVdbeColumnSortKey(p, pC, pOp, p2, encoding, aMem);
         if( rcSk==SQLITE_OK ){
           pDest = &aMem[pOp->p3];
@@ -9212,22 +9248,29 @@ case OP_IdxGE:  {       /* jump, ncycle */
     pCur = pC->uc.pCursor;
     assert( sqlite3BtreeCursorIsValid(pCur) );
 #if defined(DOLTLITE_PROLLY)
-    /* p5: the bound registers are rewritten between executions with no
-    ** intervening seek (integrity_check reloads them from each row), so the
-    ** cached compare key would be stale. */
-    if( pOp->p5 ){
-      sqlite3BtreeProllyClearCompareKey(pCur);
-    }
-    rc = sqlite3BtreeProllyCachedIndexKeyCompare(
-        pCur, &r, (pOp->p5 & BTREE_COMPARE_STORAGE_ORDER)!=0, &res);
-    if( rc==SQLITE_NOTFOUND ){
+    (void)m;
+    if( !pC->isEphemeral ){
+      rc = doltliteVdbeIdxKeyCompareProlly(pCur, &r, pOp->p5, &res);
+      if( rc==SQLITE_OK ) goto idx_compare_done;
+      if( rc!=SQLITE_NOTFOUND ) goto abort_due_to_error;
       rc = SQLITE_OK;
-    }else if( rc ){
-      goto abort_due_to_error;
-    }else{
-      goto idx_compare_done;
     }
-#endif
+    {
+      u32 nAvail = 0, nSz = 0;
+      const void *pPay = sqlite3BtreePayloadFetchWithSize(pCur, &nAvail, &nSz);
+      nCellKey = (i64)nSz;
+      if( pPay==0 || nCellKey<=0 || nCellKey>0x7fffffff ){
+        rc = db->mallocFailed ? SQLITE_NOMEM : SQLITE_CORRUPT_BKPT;
+        goto abort_due_to_error;
+      }
+      if( nSz<=nAvail ){
+        res = sqlite3VdbeRecordCompareWithSkip((int)nSz, pPay, &r, 0);
+      }else{
+        rc = doltliteVdbeIdxKeyCompareOverflow(db, pCur, nSz, &r, &res);
+        if( rc ) goto abort_due_to_error;
+      }
+    }
+#else
     nCellKey = sqlite3BtreePayloadSize(pCur);
     /* nCellKey will always be between 0 and 0xffffffff because of the way
     ** that btreeParseCellPtr() and sqlite3GetVarint32() are implemented */
@@ -9240,6 +9283,7 @@ case OP_IdxGE:  {       /* jump, ncycle */
     if( rc ) goto abort_due_to_error;
     res = sqlite3VdbeRecordCompareWithSkip(m.n, m.z, &r, 0);
     sqlite3VdbeMemReleaseMalloc(&m);
+#endif
   }
 #if defined(DOLTLITE_PROLLY)
 idx_compare_done:

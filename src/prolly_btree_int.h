@@ -503,14 +503,17 @@ struct Btree {
 
 struct BtCursor {
   /* Zeroed by sqlite3BtreeCursorZero(): [0 .. pCur) and [pMutMap .. cachedCatIdx).
-  ** Keep hot cursor/payload fields co-located right around pCur, and place
-  ** uninitialized scratch arrays and guarded cache fields after cachedCatIdx. */
+  ** Keep hot cursor/payload fields co-located in cache line 0 and right around
+  ** pCur, and place uninitialized scratch arrays and guarded cache fields after
+  ** cachedCatIdx. */
   u8 eState;
   u8 curFlags;
   u8 curPagerFlags;
   u8 hints;
   int skipNext;
   Btree *pBtree;
+  const struct BtCursorOps *pCurOps;
+  void *pOrigCursor;
   BtShared *pBt;
   BtCursor *pNext;
   Pgno pgnoRoot;
@@ -578,14 +581,12 @@ struct BtCursor {
   i64 nKey;
   void *pKey;
   u64 nSeek;
-  void *pOrigCursor;
 
   /* === First field NOT zeroed by sqlite3BtreeCursorZero() ===
-  ** cachedCatIdx and pCurOps are initialized explicitly right after memset.
+  ** cachedCatIdx is initialized explicitly right after memset.
   ** All following fields are initialized on cursor open or guarded by flags
   ** above (e.g. pSeekSortKey, nCompareSortKey, mmExactMiss, cachedTabValid). */
   int cachedCatIdx;
-  const struct BtCursorOps *pCurOps;
   u8 aSeekSortKey[64];
   u8 aCompareSortKey[40];
   i64 mmMissIntKey;
@@ -805,6 +806,8 @@ extern const struct BtreeOps prollyBtreeOps;
 extern const struct BtreeOps origBtreeVtOps;
 extern const struct BtCursorOps prollyCursorOps;
 extern const struct BtCursorOps origCursorVtOps;
+const void *origBtreePayloadFetchWithSize(void *pCur, u32 *pAmt, u32 *pSize);
+const void *sqlite3BtreePayloadFetchWithSize(BtCursor *pCur, u32 *pAmt, u32 *pSize);
 
 static inline int btreeIsProlly(Btree *p){
   return p && p->pOps==&prollyBtreeOps && p->pBt;
