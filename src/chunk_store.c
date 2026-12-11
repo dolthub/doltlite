@@ -775,10 +775,11 @@ static int csOpenTryTailCache(
     return SQLITE_OK;
   }
   if( iCandEnd < pIdent->fileSize ){
-    int bHasRec = 1;
-    if( csTailHasRecordAt(cs, iCandEnd, pIdent->fileSize, &bHasRec)!=SQLITE_OK || bHasRec ){
-      return SQLITE_OK;
-    }
+    int bHasRec = 1, rcTail;
+    sqlite3BeginBenignMalloc();
+    rcTail = csTailHasRecordAt(cs, iCandEnd, pIdent->fileSize, &bHasRec);
+    sqlite3EndBenignMalloc();
+    if( rcTail!=SQLITE_OK || bHasRec ) return SQLITE_OK;
   }
   iWinEnd = iCandOff + nTail;
   iWinOff = iWinEnd - CS_EOF_READAHEAD_MAX;
@@ -786,7 +787,10 @@ static int csOpenTryTailCache(
   nWin = (int)(iWinEnd - iWinOff);
   pWin = csEofWinAllocBuf(nWin, &nCap);
   if( !pWin ) return SQLITE_OK;
-  if( sqlite3OsRead(cs->file.pFile, pWin, nWin, iWinOff)!=SQLITE_OK
+  sqlite3BeginBenignMalloc();
+  rc = sqlite3OsRead(cs->file.pFile, pWin, nWin, iWinOff);
+  sqlite3EndBenignMalloc();
+  if( rc!=SQLITE_OK
    || !csWalRootRecordValid(cs, pWin + (iCandOff - iWinOff), iCandOff, 0, 1) ){
     sqlite3_free(pWin); return SQLITE_OK;
   }
@@ -810,10 +814,11 @@ static void csOpenPublishUncheckpointedTailCache(
    || cs->file.iFileSize < cs->wal.iWalOffset + cs->wal.nWalData ){
     return;
   }
+  sqlite3BeginBenignMalloc();
   if( cs->file.iFileSize < pIdent->fileSize ){
     int bHasRec = 1;
     if( csTailHasRecordAt(cs, cs->file.iFileSize, pIdent->fileSize, &bHasRec)!=SQLITE_OK || bHasRec ){
-      return;
+      sqlite3EndBenignMalloc(); return;
     }
   }
   iTailOff = cs->wal.iWalOffset + cs->wal.nWalData - (i64)sizeof(aTail);
@@ -821,8 +826,9 @@ static void csOpenPublishUncheckpointedTailCache(
    || sqlite3OsRead(cs->file.pFile, aTail, (int)sizeof(aTail), iTailOff)!=SQLITE_OK
    || !csWalRootRecordValid(cs, aTail, iTailOff, 0, 1)
    || memcmp(aTail + 1 + CS_MANIFEST_REFS_HASH_OFF, cs->refs.refsHash.data, PROLLY_HASH_SIZE)!=0 ){
-    return;
+    sqlite3EndBenignMalloc(); return;
   }
+  sqlite3EndBenignMalloc();
   csTailCachePublish(cs, pIdent, iTailOff, aTail);
 }
 #endif
