@@ -896,7 +896,7 @@ static int indexMovetoExactTreeHit(
 
 /* Advance pCur->pCur in dir (+1/-1) past tombstones in a delete-only MutMap
 ** using O(1) hash lookups, without sorting the map. */
-static int seekSkipDeleteOnlyMutMap(BtCursor *pCur, int dir){
+int prollyCursorSkipDeleteOnlyTree(BtCursor *pCur, int dir){
   ProllyMutMap *pMap = pCur->pMutMap;
   int rc;
   assert( pMap!=0 && pMap->nInserts==0 );
@@ -930,7 +930,7 @@ static int seekMergedLowerBound(BtCursor *pCur, const u8 *pKey, int nKey){
   }
   if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
     if( pCur->pMutMap->nInserts==0 ){
-      rc = seekSkipDeleteOnlyMutMap(pCur, 1);
+      rc = prollyCursorSkipDeleteOnlyTree(pCur, 1);
       if( rc!=SQLITE_OK ) return rc;
       pCur->eState = prollyCursorIsValid(&pCur->pCur)
                    ? CURSOR_VALID : CURSOR_INVALID;
@@ -992,7 +992,7 @@ static int positionBeforeBound(
         *pEmpty = 1; pCur->eState = CURSOR_INVALID; return SQLITE_OK;
       }
       if( res>=0 && (rc = prollyCursorPrev(&pCur->pCur))!=SQLITE_OK ) return rc;
-      rc = seekSkipDeleteOnlyMutMap(pCur, -1);
+      rc = prollyCursorSkipDeleteOnlyTree(pCur, -1);
       if( rc!=SQLITE_OK ) return rc;
       if( prollyCursorIsValid(&pCur->pCur) ){
         pCur->eState = CURSOR_VALID; return SQLITE_OK;
@@ -1000,11 +1000,11 @@ static int positionBeforeBound(
       *pNoneBelow = 1;
       rc = prollyCursorFirst(&pCur->pCur, &res);
       if( rc!=SQLITE_OK ) return rc;
-      if( res==0 && (rc = seekSkipDeleteOnlyMutMap(pCur, 1))!=SQLITE_OK ) return rc;
+      if( res==0 && (rc = prollyCursorSkipDeleteOnlyTree(pCur, 1))!=SQLITE_OK ) return rc;
     }else{
       rc = prollyCursorLast(&pCur->pCur, &res);
       if( rc!=SQLITE_OK ) return rc;
-      if( res==0 && (rc = seekSkipDeleteOnlyMutMap(pCur, -1))!=SQLITE_OK ) return rc;
+      if( res==0 && (rc = prollyCursorSkipDeleteOnlyTree(pCur, -1))!=SQLITE_OK ) return rc;
     }
     if( res==0 && prollyCursorIsValid(&pCur->pCur) ) pCur->eState = CURSOR_VALID;
     else{ *pEmpty = 1; pCur->eState = CURSOR_INVALID; }
@@ -1299,7 +1299,7 @@ static int indexMovetoFallbackLast(BtCursor *pCur, int *pRes){
   if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
     if( pCur->pMutMap->nInserts==0 ){
       if( lastRes==0 ){
-        rc = seekSkipDeleteOnlyMutMap(pCur, -1);
+        rc = prollyCursorSkipDeleteOnlyTree(pCur, -1);
         if( rc!=SQLITE_OK ) return rc;
         if( !prollyCursorIsValid(&pCur->pCur) ) lastRes = 1;
       }

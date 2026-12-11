@@ -976,6 +976,7 @@ static SQLITE_INLINE int prollyCursorCheckInterrupt(BtCursor *pCur){
   return SQLITE_OK;
 }
 int advanceTreeCursor(BtCursor*, int);
+int prollyCursorSkipDeleteOnlyTree(BtCursor*, int);
 int orderedMutMapEntryAt(ProllyMutMap*, int, ProllyMutMapEntry**);
 int unpackedRecordCanUseIntSortKey(BtCursor*, UnpackedRecord*, int);
 int sortKeyFromIntRecordLocal(BtCursor*, const u8*, int, int, u8*, int, int*);

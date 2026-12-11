@@ -284,24 +284,6 @@ static int cursorCurrentIntKey(BtCursor *pCur, i64 *pKey, int *pFound){
   return SQLITE_OK;
 }
 
-static int cursorSkipDeleteOnlyTree(BtCursor *pCur, int dir){
-  ProllyMutMap *pMap = pCur->pMutMap;
-  int rc;
-  assert( pMap!=0 && pMap->nInserts==0 );
-  while( prollyCursorIsValid(&pCur->pCur) ){
-    const u8 *pK = 0; int nK = 0; ProllyMutMapEntry *e = 0;
-    rc = prollyCursorCheckInterrupt(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-    prollyCursorKey(&pCur->pCur, &pK, &nK);
-    rc = prollyMutMapFindScanRc(pMap, pK, nK, 0, &e);
-    if( rc!=SQLITE_OK ) return rc;
-    if( !e || e->op!=PROLLY_EDIT_DELETE ) break;
-    rc = advanceTreeCursor(pCur, dir);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  return SQLITE_OK;
-}
-
 int saveCursorPosition(BtCursor *pCur){
   assert( pCur!=0 );
   if( pCur->eState!=CURSOR_VALID && pCur->eState!=CURSOR_SKIPNEXT ){
@@ -433,7 +415,7 @@ int restoreCursorPosition(BtCursor *pCur, int *pDifferentRow){
           clearMergeCursorState(pCur); CLEAR_CACHED_PAYLOAD(pCur);
           rc = prollyCursorLast(&pCur->pCur, &empty);
           if( rc==SQLITE_OK && !empty ){
-            rc = cursorSkipDeleteOnlyTree(pCur, -1);
+            rc = prollyCursorSkipDeleteOnlyTree(pCur, -1);
           }
           if( rc==SQLITE_OK ){
             empty = !prollyCursorIsValid(&pCur->pCur);
@@ -1421,7 +1403,7 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
           /* Delete-only MutMap: step tree cursor past tombstones directly so
           ** OP_Next does not sort the MutMap or re-descend the Prolly tree. */
           rc = advanceTreeCursor(pCur, 1);
-          if( rc==SQLITE_OK ) rc = cursorSkipDeleteOnlyTree(pCur, 1);
+          if( rc==SQLITE_OK ) rc = prollyCursorSkipDeleteOnlyTree(pCur, 1);
           if( rc!=SQLITE_OK ) goto delete_cleanup;
           if( prollyCursorIsValid(&pCur->pCur) ){
             pCur->eState = CURSOR_SKIPNEXT;
@@ -1429,7 +1411,7 @@ int prollyBtCursorDelete(BtCursor *pCur, u8 flags){
           }else{
             int empty = 1;
             rc = prollyCursorLast(&pCur->pCur, &empty);
-            if( rc==SQLITE_OK && !empty ) rc = cursorSkipDeleteOnlyTree(pCur, -1);
+            if( rc==SQLITE_OK && !empty ) rc = prollyCursorSkipDeleteOnlyTree(pCur, -1);
             if( rc!=SQLITE_OK ) goto delete_cleanup;
             if( !empty && prollyCursorIsValid(&pCur->pCur) ){
               pCur->eState = CURSOR_SKIPNEXT;
