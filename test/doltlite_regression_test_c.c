@@ -28745,7 +28745,7 @@ static void run_unckpt_tail_cache_cow_and_eof_window(void){
         "CREATE TABLE b(id INTEGER PRIMARY KEY, pad BLOB);"
         "CREATE TABLE m(id INTEGER PRIMARY KEY, v TEXT);")==SQLITE_OK);
     check("st4_ckpt_begin", execSql(dbMain, "BEGIN")==SQLITE_OK);
-    for(i=1; i<=300; i++){
+    for(i=1; i<=560; i++){
       char zSql[128];
       snprintf(zSql, sizeof(zSql), "INSERT INTO b VALUES(%d, randomblob(8192))", i);
       check("st4_ckpt_ins", execSql(dbMain, zSql)==SQLITE_OK);
