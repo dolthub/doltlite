@@ -1193,8 +1193,10 @@ static int stmtCacheVdbeIsSafe(Vdbe *p, int nExpectedParams){
   return 1;
 }
 
-static int stmtCacheQuickEligible(const char *p, const char *zEnd){
+static int stmtCacheQuickMayHaveParam(const char *p, const char *zEnd){
   const char *pStart = p;
+  int hasLit = 0;
+  unsigned char prev = 0;
   while( !scAtEnd(p, zEnd) ){
     unsigned char c = (unsigned char)*p;
     if( (int)(p - pStart) > DL_SC_MAX_SQL ) return 0;
@@ -1202,9 +1204,13 @@ static int stmtCacheQuickEligible(const char *p, const char *zEnd){
     if( c=='?' || c==':' || c=='@' || c=='$' || c=='#' ) return 0;
     if( c=='-' && !scAtEnd(p+1, zEnd) && p[1]=='-' ) return 0;
     if( c=='/' && !scAtEnd(p+1, zEnd) && p[1]=='*' ) return 0;
+    if( c=='\'' || (scIsDigit(c) && !scIsIdentCont(prev)) ){
+      hasLit = 1;
+    }
+    prev = c;
     p++;
   }
-  return 1;
+  return hasLit;
 }
 
 static void stmtCacheTouchMru(DoltliteStmtCache *pCache, u8 slotIdx){
@@ -1566,7 +1572,7 @@ int doltliteStmtCacheCheckout(
   if( pCache==0 ){
     u8 hasSpecial = 0;
     u8 hasVtab = 0;
-    if( !stmtCacheQuickEligible(pLead, zEnd) ) return -1;
+    if( !stmtCacheQuickMayHaveParam(pLead, zEnd) ) return -1;
     stmtCacheScanSchemaFlags(db, &hasSpecial, &hasVtab);
     if( hasVtab || hasSpecial ) return -1;
     pCache = (DoltliteStmtCache*)stmtCacheMalloc(sizeof(DoltliteStmtCache));

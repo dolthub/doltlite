@@ -1227,7 +1227,7 @@ int sqlite3PrepareV2Locked(
       storeRc = doltliteStmtCacheCompileAndStore(
           db, SQLITE_PREPARE_SAVESQL, &sCanon, ppStmt, pzTail, &rc);
       sqlite3BtreeLeaveAll(db);
-      if( storeRc>0 ){
+      if( storeRc!=0 ){
         rc = sqlite3ApiExit(db, rc);
         assert( (rc&db->errMask)==rc );
         db->busyHandler.nBusy = 0;
