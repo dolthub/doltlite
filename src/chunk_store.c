@@ -816,8 +816,9 @@ static int csOpenExistingFile(
 
   rc = csOpenFile(pVfs, cs->file.zFilename, &cs->file.pFile, openFlags, &outFlags);
   if( rc != SQLITE_OK ){
-    /* Do not fall back to read-only after an OOM on the writable open. */
-    if( wantReadOnly || rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+    /* Do not fall back to read-only after an OOM or I/O error on the
+    ** writable open; only cantopen/permission failures retry read-only. */
+    if( wantReadOnly || rc==SQLITE_NOMEM || (rc & 0xff)==SQLITE_IOERR ){
       return rc;
     }
     openFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB
@@ -847,15 +848,11 @@ static int csOpenExistingFile(
 }
 
 static int csOpenLoadExistingStore(
-  ChunkStore *cs,
-  sqlite3_vfs *pVfs,
-  int flags,
-  int deferBusy,
-  CsReadLock *pReadLock,
-  int *pRetryLocked,
-  int *pbEarlyReturn
+  ChunkStore *cs, sqlite3_vfs *pVfs, int flags, int deferBusy,
+  CsReadLock *pReadLock, int *pRetryLocked, int *pbEarlyReturn,
+  int *pbOpenedEmpty
 ){
-  i64 iSnapshotEnd = -1;
+  i64 iSnapshotEnd = -1, mainSize = 0;
   ProllyHash snapshotRefs;
   int rc;
 
@@ -863,6 +860,16 @@ static int csOpenLoadExistingStore(
   if( rc != SQLITE_OK ){
     chunkStoreClose(cs);
     return rc;
+  }
+  /* Some VFSes report a 0-byte file as present. Stock opens it empty. */
+  rc = sqlite3OsFileSize(cs->file.pFile, &mainSize);
+  if( rc != SQLITE_OK ){ chunkStoreClose(cs); return rc; }
+  if( mainSize==0 ){
+    csCloseFile(cs->file.pFile);
+    cs->file.pFile = 0;
+    cs->readOnly = (flags & SQLITE_OPEN_READONLY)!=0;
+    *pbOpenedEmpty = 1;
+    return SQLITE_OK;
   }
 
   if( !cs->isBuffer && !cs->noReadLock ){
@@ -960,18 +967,20 @@ static int csOpenLoadExistingStore(
     goto fail_unlock;
   }
 
-  if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
-    u8 *refsData = 0;
-    int nRefsData = 0;
-    rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
-    if( rc==SQLITE_OK ){
-      rc = csDeserializeRefs(cs, refsData, nRefsData);
-      sqlite3_free(refsData);
+  if( !cs->refs.zDefaultBranch ){
+    if( !prollyHashIsEmpty(&cs->refs.refsHash) ){
+      u8 *refsData = 0;
+      int nRefsData = 0;
+      rc = chunkStoreGet(cs, &cs->refs.refsHash, &refsData, &nRefsData);
+      if( rc==SQLITE_OK ){
+        rc = csDeserializeRefs(cs, refsData, nRefsData);
+        sqlite3_free(refsData);
+      }
+      if( rc!=SQLITE_OK ) goto fail_unlock;
     }
+    rc = csEnsureDefaultBranch(cs);
     if( rc!=SQLITE_OK ) goto fail_unlock;
   }
-  rc = csEnsureDefaultBranch(cs);
-  if( rc!=SQLITE_OK ) goto fail_unlock;
   return SQLITE_OK;
 
 fail_unlock:
@@ -1116,17 +1125,13 @@ static int csOpen(
   }
 
   if( exists ){
-    i64 mainSize = 0;
-    rc = csFileSizeByName(pVfs, cs->file.zFilename, &mainSize);
-    if( rc!=SQLITE_OK ){
-      chunkStoreClose(cs);
-      return rc;
-    }
-    /* Some VFSes report a 0-byte file as present. Stock opens it empty. */
-    if( mainSize==0 ){
+    int bEarlyReturn = 0, bOpenedEmpty = 0;
+    rc = csOpenLoadExistingStore(cs, pVfs, flags, deferBusy, pReadLock,
+                                 pRetryLocked, &bEarlyReturn, &bOpenedEmpty);
+    if( rc!=SQLITE_OK || bEarlyReturn ) return rc;
+    if( bOpenedEmpty ){
       exists = 0;
       emptyFile = 1;
-      if( (flags & SQLITE_OPEN_READONLY)!=0 ) cs->readOnly = 1;
     }
   }else if( chunkStoreHostFileIsZero(cs->file.zFilename) ){
     /* unix and win xAccess treat a 0-byte regular file as absent. Stock
@@ -1135,12 +1140,7 @@ static int csOpen(
     if( (flags & SQLITE_OPEN_READONLY)!=0 ) cs->readOnly = 1;
   }
 
-  if( exists ){
-    int bEarlyReturn = 0;
-    rc = csOpenLoadExistingStore(cs, pVfs, flags, deferBusy, pReadLock,
-                                 pRetryLocked, &bEarlyReturn);
-    if( rc!=SQLITE_OK || bEarlyReturn ) return rc;
-  }else{
+  if( !exists ){
     rc = csOpenCheckNewFileParent(cs, pVfs, flags, emptyFile);
     if( rc!=SQLITE_OK ){
       chunkStoreClose(cs);

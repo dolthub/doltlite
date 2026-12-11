@@ -369,6 +369,44 @@ static int doltliteTornSqliteFile(
   return doltliteSqliteSidecar(pVfs, zFilename, pbSqlite);
 }
 
+/* Single-open file probe: identifies Stock SQLite, DoltLite chunk store,
+** empty file in SQLite creation, or torn SQLite page 1 with sidecar. */
+static int doltliteProbeSqliteFile(
+  sqlite3_vfs *pVfs,
+  const char *zFilename,
+  int bCheckTorn,
+  int *pbSqlite
+){
+  u8 aHdr[16];
+  int nRead = 0;
+  int rc;
+
+  *pbSqlite = 0;
+  if( !zFilename || zFilename[0]=='\0'
+   || strcmp(zFilename, ":memory:")==0 ){
+    return SQLITE_OK;
+  }
+  assert( pVfs!=0 );
+  rc = chunkStoreReadFileHeader(pVfs, zFilename, aHdr, sizeof(aHdr), &nRead);
+  if( rc!=SQLITE_OK ) return rc;
+  if( nRead ){
+    if( memcmp(aHdr, "SQLite format 3\000", 16)==0 ){
+      *pbSqlite = 1;
+      return SQLITE_OK;
+    }
+    if( CS_READ_U32(aHdr + CS_MANIFEST_MAGIC_OFF)==CHUNK_STORE_MAGIC ){
+      return SQLITE_OK;
+    }
+    if( bCheckTorn ){
+      return doltliteSqliteSidecar(pVfs, zFilename, pbSqlite);
+    }
+    return SQLITE_OK;
+  }
+  rc = doltliteEmptyFileInSqliteCreation(pVfs, zFilename, pbSqlite);
+  if( rc!=SQLITE_OK || *pbSqlite || !bCheckTorn ) return rc;
+  return doltliteTornSqliteFile(pVfs, zFilename, pbSqlite);
+}
+
 /* Version-control writes never pass OP_Transaction, so the connection's
 ** query_only flag has to be re-checked where the store persists. */
 static int prollyBtreeQueryOnlyWriteGate(void *pArg){
@@ -594,18 +632,8 @@ static int btreeResolveOpenTarget(
     pT->zOpenFilename = pT->zStoreFilename = zUri;
     pT->bStoreUri = 1;
   }
-  if( bProbeFile ){
-    rc = origBtreeIsSqliteFile(pT->pVfs, pT->zOpenFilename, &pT->useOrig);
-    if( rc==SQLITE_OK && !pT->useOrig && !pT->zStoreFilename ){
-      rc = doltliteEmptyFileInSqliteCreation(pT->pVfs, pT->zOpenFilename,
-                                             &pT->useOrig);
-    }
-    if( rc==SQLITE_OK && !pT->useOrig && !pT->zStoreFilename ){
-      rc = doltliteTornSqliteFile(pT->pVfs, pT->zOpenFilename, &pT->useOrig);
-    }
-    if( pT->useOrig && pT->zStoreFilename ){
-      pT->useOrig = 0;
-    }
+  if( bProbeFile && !pT->zStoreFilename ){
+    rc = doltliteProbeSqliteFile(pT->pVfs, pT->zOpenFilename, 1, &pT->useOrig);
     if( rc!=SQLITE_OK ) return rc;
   }
   return SQLITE_OK;
@@ -1104,12 +1132,8 @@ int doltliteBtreeCheckEmptyEngine(Btree *p){
   int rc;
   if( !p || !p->zPendingEngineFilename || p->pOrigBtree
    || p->inTrans!=TRANS_NONE || p->pBt->pStore->file.pFile ) return SQLITE_OK;
-  rc = origBtreeIsSqliteFile(p->pBt->pStore->file.pVfs,
-                              p->zPendingEngineFilename, &useOrig);
-  if( rc==SQLITE_OK && !useOrig ){
-    rc = doltliteEmptyFileInSqliteCreation(p->pBt->pStore->file.pVfs,
-                                            p->zPendingEngineFilename, &useOrig);
-  }
+  rc = doltliteProbeSqliteFile(p->pBt->pStore->file.pVfs,
+                               p->zPendingEngineFilename, 0, &useOrig);
   return rc==SQLITE_OK && useOrig ? SQLITE_SCHEMA : rc;
 }
 static int btreeAdoptSqliteEngine(Btree *p, int iDb){
@@ -1123,6 +1147,13 @@ static int btreeAdoptSqliteEngine(Btree *p, int iDb){
   schema = origBtreeSchema(inner,sizeof(Schema),sqlite3SchemaClear);
   origBtreeLeave(inner);
   if( !schema ){ origBtreeClose(inner); return SQLITE_NOMEM; }
+  if( schema->file_format==0 ){
+    sqlite3HashInit(&schema->tblHash);
+    sqlite3HashInit(&schema->idxHash);
+    sqlite3HashInit(&schema->trigHash);
+    sqlite3HashInit(&schema->fkeyHash);
+    schema->enc = SQLITE_UTF8;
+  }
   doltliteBtreeReleasePresence(p);
   if( p->pSchema ) sqlite3SchemaClear(p->pSchema);
   p->pOrigBtree = inner;

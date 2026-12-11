@@ -251,19 +251,6 @@ void origBtreeLeave(void *p){
 }
 void *origBtreePager(void *p){ return orig_sqlite3BtreePager(B(p)); }
 
-int origBtreeIsSqliteFile(sqlite3_vfs *pVfs, const char *zFilename,
-                          int *pIsSqliteFile){
-  u8 buf[16];
-  int nRead = 0;
-  int rc;
-
-  *pIsSqliteFile = 0;
-  rc = chunkStoreReadFileHeader(pVfs, zFilename, buf, sizeof(buf), &nRead);
-  if( rc!=SQLITE_OK ) return rc;
-  *pIsSqliteFile = nRead && memcmp(buf, "SQLite format 3\000", 16)==0;
-  return SQLITE_OK;
-}
-
 #ifndef SQLITE_OMIT_VACUUM
 int origBtreeCopyFile(void *pTo, void *pFrom){
   return orig_sqlite3BtreeCopyFile(B(pTo), B(pFrom));
