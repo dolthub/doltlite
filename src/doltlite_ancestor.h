@@ -20,6 +20,20 @@ int doltliteFindAncestors(
   int *pnAncestors
 );
 
+typedef struct DoltliteDatedAncestor DoltliteDatedAncestor;
+struct DoltliteDatedAncestor {
+  ProllyHash hash;
+  i64 timestamp;
+};
+
+int doltliteSortAncestorsByDate(
+  sqlite3 *db,
+  const ProllyHash *aAncestor,
+  int nAncestor,
+  int bNewestFirst,
+  DoltliteDatedAncestor **paDated
+);
+
 int doltliteCommitIsReachable(
   sqlite3 *db,
   const ProllyHash *pHead,
