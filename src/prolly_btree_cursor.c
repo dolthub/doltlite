@@ -912,7 +912,7 @@ static SQLITE_NOINLINE int prollyBtCursorNextSlow(BtCursor *pCur){
   return prollyBtCursorStepSlow(pCur, 1);
 }
 
-int prollyBtCursorNext(BtCursor *pCur, int flags){
+SQLITE_NOINLINE int prollyBtCursorNext(BtCursor *pCur, int flags){
   int rc;
   (void)flags;
   if( (pCur->curFlags & BTCF_WriteFlag)!=0 ){

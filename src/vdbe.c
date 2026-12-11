@@ -1406,6 +1406,19 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
   return rcSk;
 }
 
+static SQLITE_NOINLINE int doltliteVdbeIdxKeyCompareProlly(
+  BtCursor *pCur,
+  UnpackedRecord *pIdxKey,
+  u8 p5,
+  int *pRes
+){
+  if( p5 ){
+    sqlite3BtreeProllyClearCompareKey(pCur);
+  }
+  return sqlite3BtreeProllyCachedIndexKeyCompare(
+      pCur, pIdxKey, (p5 & BTREE_COMPARE_STORAGE_ORDER)!=0, pRes);
+}
+
 static SQLITE_NOINLINE int doltliteVdbeIdxKeyCompareOverflow(
   sqlite3 *db,
   BtCursor *pCur,
@@ -9415,11 +9428,7 @@ case OP_IdxGE:  {       /* jump, ncycle */
 #if defined(DOLTLITE_PROLLY)
     (void)m;
     if( !pC->isEphemeral ){
-      if( pOp->p5 ){
-        sqlite3BtreeProllyClearCompareKey(pCur);
-      }
-      rc = sqlite3BtreeProllyCachedIndexKeyCompare(
-          pCur, &r, (pOp->p5 & BTREE_COMPARE_STORAGE_ORDER)!=0, &res);
+      rc = doltliteVdbeIdxKeyCompareProlly(pCur, &r, pOp->p5, &res);
       if( rc==SQLITE_OK ) goto idx_compare_done;
       if( rc!=SQLITE_NOTFOUND ) goto abort_due_to_error;
       rc = SQLITE_OK;
