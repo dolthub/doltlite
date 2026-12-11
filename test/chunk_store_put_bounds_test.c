@@ -3817,6 +3817,207 @@ static void testPageAlignedZeroTail(void){
   unlink(zLock);
   check("zt_align_no_leak", sqlite3_memory_used()==memBefore);
 }
+
+/* Medium zero-tail (128..256 KiB -> 2 MiB refill), in-place streak recovery
+** after a >256 KiB commit, 4 MiB WAL checkpoint threshold, and same-lock
+** bTailVerifiedUnderLock / knownPhysSize reuse. */
+static void testMediumZeroTailCheckpointAndLockVerify(void){
+  char zPath[128], zLock[128], zCrash[128], zCrashLock[128];
+  ChunkStore cs, csCheck;
+  ProllyHash hSeed, hBig, hMed[6];
+  u8 *pMed = 0, *pBig = 0;
+  struct stat st1, st2, stClosed;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  const int nMed = 150 * 1024;
+  const int nBig = 280 * 1024;
+  int i, rc;
+
+  sqlite3_snprintf(sizeof(zPath), zPath, "test_zt_med_%d.db", (int)getpid());
+  sqlite3_snprintf(sizeof(zLock), zLock, ".test_zt_med_%d.db-lock", (int)getpid());
+  sqlite3_snprintf(sizeof(zCrash), zCrash, "test_zt_med_crash_%d.db", (int)getpid());
+  sqlite3_snprintf(sizeof(zCrashLock), zCrashLock, ".test_zt_med_crash_%d.db-lock", (int)getpid());
+  unlink(zPath); unlink(zLock); unlink(zCrash); unlink(zCrashLock);
+
+  pMed = (u8*)malloc((size_t)nMed);
+  pBig = (u8*)malloc((size_t)nBig);
+  check("zt_med_alloc", pMed!=0 && pBig!=0);
+  if( !pMed || !pBig ){
+    free(pMed); free(pBig);
+    return;
+  }
+  memset(pMed, 0x3a, (size_t)nMed);
+  memset(pBig, 0x5c, (size_t)nBig);
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("zt_med_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){
+    free(pMed); free(pBig);
+    return;
+  }
+
+  /* Seed commit creates the file; commit 2 sets nTailStreak=1 (small commit).
+  ** Unlocked chunkStoreCommit also exercises knownPhysSize from
+  ** bTailVerifiedUnderLock on commit 2+. */
+  rc = chunkStorePut(&cs, (const u8*)"seed_init", 9, &hSeed);
+  check("zt_med_seed_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_seed_commit", rc==SQLITE_OK);
+
+  rc = chunkStorePut(&cs, (const u8*)"streak_start", 12, &hSeed);
+  check("zt_med_streak_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_streak_commit", rc==SQLITE_OK);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_streak_armed", cs.nTailStreak==1);
+#endif
+
+  /* Medium commit (~150 KiB, in (128 KiB, 256 KiB]) triggers 2 MiB refill. */
+  pMed[0] = 1;
+  rc = chunkStorePut(&cs, pMed, nMed, &hMed[0]);
+  check("zt_med_put0", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_commit0", rc==SQLITE_OK);
+  check("zt_med_stat1", stat(zPath, &st1)==0);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_2mib_refill",
+        st1.st_size - cs.file.iFileSize > 1024*1024
+        && st1.st_size - cs.file.iFileSize <= CS_ZERO_TAIL_MEDIUM_BYTES);
+  check("zt_med_4k_aligned", (st1.st_size & 4095)==0);
+#endif
+
+  /* Next 3 medium commits fit in-place without growing st_size. */
+  for(i=1; i<=3; i++){
+    pMed[0] = (u8)(i + 1);
+    rc = chunkStorePut(&cs, pMed, nMed, &hMed[i]);
+    check("zt_med_put_inplace", rc==SQLITE_OK);
+    rc = chunkStoreCommit(&cs);
+    check("zt_med_commit_inplace", rc==SQLITE_OK);
+  }
+  check("zt_med_stat2", stat(zPath, &st2)==0);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_no_growth", st2.st_size==st1.st_size && cs.nTailStreak==1);
+#endif
+
+  /* Commit > CS_ZERO_TAIL_MAX_COMMIT (280 KiB) fits in remaining tail and
+  ** resets nTailStreak=0; an in-place medium commit restores nTailStreak=1. */
+  rc = chunkStorePut(&cs, pBig, nBig, &hBig);
+  check("zt_med_big_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_big_commit", rc==SQLITE_OK);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_big_resets_streak", cs.nTailStreak==0);
+#endif
+
+  pMed[0] = 5;
+  rc = chunkStorePut(&cs, pMed, nMed, &hMed[4]);
+  check("zt_med_restore_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_restore_commit", rc==SQLITE_OK);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_inplace_restores_streak", cs.nTailStreak==1);
+#endif
+
+  /* Two consecutive commits under the same held graph lock preserve
+  ** bTailVerifiedUnderLock across commits and clear it on unlock. */
+  rc = chunkStoreLockAndRefresh(&cs);
+  check("zt_med_lock_ok", rc==SQLITE_OK);
+  pMed[0] = 6;
+  rc = chunkStorePut(&cs, pMed, nMed, &hMed[5]);
+  check("zt_med_locked_put1", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_locked_commit1", rc==SQLITE_OK);
+  check("zt_med_verified_after_commit",
+        cs.bTailVerifiedUnderLock==1 && cs.iTailVerifiedSize>=cs.file.iFileSize);
+  rc = chunkStorePut(&cs, (const u8*)"same_lock_second", 16, &hSeed);
+  check("zt_med_locked_put2", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_locked_commit2", rc==SQLITE_OK);
+  check("zt_med_verified_after_commit2",
+        cs.bTailVerifiedUnderLock==1 && cs.iTailVerifiedSize>=cs.file.iFileSize);
+  chunkStoreUnlock(&cs);
+  check("zt_med_verified_cleared_unlock", cs.bTailVerifiedUnderLock==0);
+
+  /* Snapshot the open file with its unclosed 2 MiB zero tail to simulate a
+  ** crash and verify recovery opens and reads all committed chunks cleanly. */
+  {
+    FILE *in = fopen(zPath, "rb");
+    FILE *out = fopen(zCrash, "wb");
+    u8 buf[8192];
+    size_t nRead;
+    check("zt_med_crash_copy_open", in!=0 && out!=0);
+    if( in && out ){
+      while( (nRead = fread(buf, 1, sizeof(buf), in)) > 0 ){
+        fwrite(buf, 1, nRead, out);
+      }
+    }
+    if( in ) fclose(in);
+    if( out ) fclose(out);
+  }
+  memset(&csCheck, 0, sizeof(csCheck));
+  rc = chunkStoreOpen(&csCheck, 0, zCrash, SQLITE_OPEN_READWRITE);
+  check("zt_med_crash_reopen", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    u8 *pGot = 0;
+    int nGot = 0;
+    rc = chunkStoreGet(&csCheck, &hMed[5], &pGot, &nGot);
+    check("zt_med_crash_get_med5", rc==SQLITE_OK && nGot==nMed && pGot[0]==6);
+    sqlite3_free(pGot);
+    chunkStoreClose(&csCheck);
+  }
+
+  /* Verify 4 MiB WAL checkpoint threshold: with refsHash set, ~2.2 MiB does
+  ** not checkpoint, while crossing 4 MiB triggers a V3 WAL checkpoint. */
+  if( getenv("DOLTLITE_WAL_CHECKPOINT_THRESHOLD")==0
+   && getenv("DOLTLITE_WAL_CHECKPOINT_CHUNKS")==0 ){
+    sqlite3 *db = 0;
+    ChunkStore *pDbCs = 0;
+    char zCpDb[128], zCpLock[128];
+    sqlite3_snprintf(sizeof(zCpDb), zCpDb, "test_cp_4mib_%d.db", (int)getpid());
+    sqlite3_snprintf(sizeof(zCpLock), zCpLock, ".test_cp_4mib_%d.db-lock", (int)getpid());
+    unlink(zCpDb); unlink(zCpLock);
+    rc = sqlite3_open(zCpDb, &db);
+    check("cp_4mib_open", rc==SQLITE_OK && db!=0);
+    if( rc==SQLITE_OK ){
+      rc = sqlite3_exec(db,
+          "CREATE TABLE b(id INTEGER PRIMARY KEY, v BLOB);"
+          "INSERT INTO b VALUES(1, randomblob(2200000));", 0, 0, 0);
+      check("cp_4mib_insert1", rc==SQLITE_OK);
+      pDbCs = doltliteGetChunkStore(db);
+      check("cp_4mib_no_cp_at_2_2mb",
+            pDbCs!=0 && pDbCs->wal.checkpointMagic==0);
+      rc = sqlite3_exec(db,
+          "INSERT INTO b VALUES(2, randomblob(2200000));", 0, 0, 0);
+      check("cp_4mib_insert2", rc==SQLITE_OK);
+      check("cp_4mib_cp_at_4_4mb",
+            pDbCs!=0 && pDbCs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC_V3);
+      sqlite3_close(db);
+      db = 0;
+      rc = sqlite3_open(zCpDb, &db);
+      check("cp_4mib_reopen", rc==SQLITE_OK && db!=0);
+      if( rc==SQLITE_OK ){
+        sqlite3_stmt *pStmt = 0;
+        int nRows = 0;
+        if( sqlite3_prepare_v2(db, "SELECT count(*) FROM b;", -1, &pStmt, 0)==SQLITE_OK
+         && sqlite3_step(pStmt)==SQLITE_ROW ){
+          nRows = sqlite3_column_int(pStmt, 0);
+        }
+        sqlite3_finalize(pStmt);
+        check("cp_4mib_reopen_rows", nRows==2);
+        sqlite3_close(db);
+      }
+    }
+    unlink(zCpDb); unlink(zCpLock);
+  }
+  chunkStoreClose(&cs);
+  check("zt_med_stat_closed", stat(zPath, &stClosed)==0);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_trimmed_on_close", stClosed.st_size < st2.st_size);
+#endif
+  free(pMed); free(pBig);
+  unlink(zPath); unlink(zLock); unlink(zCrash); unlink(zCrashLock);
+  check("zt_med_no_leak", sqlite3_memory_used()==memBefore);
+}
 #endif
 
 int main(void){
@@ -3881,6 +4082,7 @@ int main(void){
   testWorkingSetSingleBranchFastPathVsMulti();
 #ifndef _WIN32
   testPageAlignedZeroTail();
+  testMediumZeroTailCheckpointAndLockVerify();
 #endif
 
   sqlite3_shutdown();
