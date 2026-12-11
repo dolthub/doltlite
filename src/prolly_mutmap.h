@@ -288,6 +288,12 @@ int prollyMutMapFindHintRc(
   u32 *pKeyHash, int *pHashSlot, u32 *pHashGen
 );
 
+int prollyMutMapFindDeleteOnlyRc(
+  ProllyMutMap *mm,
+  const u8 *pKey, int nKey, i64 intKey,
+  ProllyMutMapEntry **ppEntry
+);
+
 static SQLITE_INLINE u64 prollyMutMapLoadU64(const u8 *p){
   u64 v; memcpy(&v, p, 8); return v;
 }

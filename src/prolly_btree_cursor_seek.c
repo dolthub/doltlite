@@ -907,7 +907,7 @@ int prollyCursorSkipDeleteOnlyTree(BtCursor *pCur, int dir){
     rc = prollyCursorCheckInterrupt(pCur);
     if( rc!=SQLITE_OK ) return rc;
     prollyCursorKey(&pCur->pCur, &pK, &nK);
-    rc = prollyMutMapFindScanRc(pMap, pK, nK, 0, &e);
+    rc = prollyMutMapFindDeleteOnlyRc(pMap, pK, nK, 0, &e);
     if( rc!=SQLITE_OK ) return rc;
     if( !e || e->op!=PROLLY_EDIT_DELETE ) break;
     rc = advanceTreeCursor(pCur, dir);
@@ -1561,7 +1561,9 @@ static int prollyIndexMoveto(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes,
       if( treeEqSeen ) pIdxKey->eqSeen = 1;
       assert( pIdxKey->default_rc>=0 || treeCmp!=-1 || pIdxKey->eqSeen );
       if( !treeEqSeen && !pIdxKey->eqSeen
-       && (cursorHasHintInline(pCur, BTREE_SEEK_EQ) || pIdxKey->default_rc==0) ){
+       && (cursorHasHintInline(pCur, BTREE_SEEK_EQ)
+           || (pIdxKey->default_rc==0 && pCur->pKeyInfo
+               && pIdxKey->nField < pCur->pKeyInfo->nAllField)) ){
         pCur->eState = CURSOR_INVALID;
         return SQLITE_OK;
       }
@@ -1585,7 +1587,8 @@ static int prollyIndexMoveto(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes,
       return SQLITE_OK;
     }
   }
-  if( pIdxKey->default_rc==0 ){
+  if( pIdxKey->default_rc==0 && pCur->pKeyInfo
+   && pIdxKey->nField < pCur->pKeyInfo->nAllField ){
     pCur->eState = CURSOR_INVALID;
     *pRes = -1;
     return SQLITE_OK;

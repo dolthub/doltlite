@@ -1558,10 +1558,11 @@ static SQLITE_NOINLINE int mutMapFindSlow(
 
 static SQLITE_INLINE int mutMapFindInline(
   ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey,
-  ProllyMutMapEntry **ppEntry, u32 *pKeyHash, int *pHashSlot, u32 *pHashGen
+  ProllyMutMapEntry **ppEntry, u32 *pKeyHash, int *pHashSlot, u32 *pHashGen,
+  int bCountStat
 ){
   u64 keyPrefix;
-  prollyStatAdd(mm->pStats, nPendingLookup, 1);
+  if( bCountStat ) prollyStatAdd(mm->pStats, nPendingLookup, 1);
   *ppEntry = 0;
   if( pHashSlot ){ *pKeyHash = 0; *pHashSlot = -1; *pHashGen = 0; }
   if( mm->nEntries==0 ) return SQLITE_OK;
@@ -1584,15 +1585,21 @@ static SQLITE_INLINE int mutMapFindInline(
 }
 
 int prollyMutMapFindRc(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, ProllyMutMapEntry **ppEntry){
-  return mutMapFindInline(mm, pKey, nKey, intKey, ppEntry, 0, 0, 0);
+  return mutMapFindInline(mm, pKey, nKey, intKey, ppEntry, 0, 0, 0, 1);
 }
 int prollyMutMapFindHintRc(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, ProllyMutMapEntry **ppEntry, u32 *pKeyHash, int *pHashSlot, u32 *pHashGen){
-  return mutMapFindInline(mm, pKey, nKey, intKey, ppEntry, pKeyHash, pHashSlot, pHashGen);
+  return mutMapFindInline(mm, pKey, nKey, intKey, ppEntry, pKeyHash, pHashSlot, pHashGen, 1);
 }
-int prollyMutMapFindScanRc(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, ProllyMutMapEntry **ppEntry){
-  int rc = prollyMutMapFindRc(mm, pKey, nKey, intKey, ppEntry);
+static SQLITE_INLINE int mutMapFindScanCore(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, ProllyMutMapEntry **ppEntry, int bCountStat){
+  int rc = mutMapFindInline(mm, pKey, nKey, intKey, ppEntry, 0, 0, 0, bCountStat);
   if( rc==SQLITE_OK && *ppEntry && (*ppEntry)->op==PROLLY_EDIT_DELETE ) mm->nScanSkip++;
   return rc;
+}
+int prollyMutMapFindScanRc(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, ProllyMutMapEntry **ppEntry){
+  return mutMapFindScanCore(mm, pKey, nKey, intKey, ppEntry, 1);
+}
+int prollyMutMapFindDeleteOnlyRc(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, ProllyMutMapEntry **ppEntry){
+  return mutMapFindScanCore(mm, pKey, nKey, intKey, ppEntry, 0);
 }
 
 static SQLITE_INLINE int entryMatchesPrefix(
