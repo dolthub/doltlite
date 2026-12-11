@@ -7,8 +7,7 @@
 #define PROLLY_HASH_SIZE 20
 #define PROLLY_HASH_MAX_CVS 64
 #define PROLLY_WEIBULL_MAX 16384
-#define PROLLY_WEIBULL_HI (4294967295.0 * (1.0 + 1e-14))
-#define PROLLY_WEIBULL_LO (4294967295.0 * (1.0 - 1e-14))
+#define PROLLY_WEIBULL_PAST (~(u64)0)
 
 typedef struct ProllyHash ProllyHash;
 struct ProllyHash {
@@ -68,46 +67,32 @@ static SQLITE_INLINE u64 prollyHashDirtyRange(int off, int len){
        : ((((u64)1 << (c1 - c0 + 1)) - 1) << c0);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-extern double prollyWeibullTable[PROLLY_WEIBULL_MAX + 1];
-extern int prollyWeibullInitState;
-void prollyWeibullEnsureInit(void);
-int prollyWeibullCheckExact(double diff, double d, u32 hash);
-#else
-int prollyWeibullCheckSlow(i64 size, i64 thisSize, u32 hash);
-#endif
+int prollyWeibullCheckExact(u64 d, u32 hash);
+
+/* (size/4096)^4 in units of 2^-48, for size up to PROLLY_WEIBULL_MAX. */
+static SQLITE_INLINE u64 prollyWeibullPow4(i64 size){
+  u64 q = (u64)size * (u64)size;
+  return q * q;
+}
+
+/* Whether a chunk that grows from x0 to x1, both from prollyWeibullPow4(),
+** ends at the item hashing to hash. Integers only: a boundary has to land
+** on the same item whatever machine writes it. The chance of a boundary is
+** at most (x1-x0)/2^48, so a hash above that scaled to 32 bits never ends
+** the chunk and the table is left alone. An x0 of PROLLY_WEIBULL_PAST
+** always ends it. */
+static SQLITE_INLINE int prollyWeibullStep(u64 x0, u64 x1, u32 hash){
+  u64 d = x1 - x0;
+  if( (u64)hash > (d >> 16) ) return 0;
+  return prollyWeibullCheckExact(d, hash);
+}
 
 static SQLITE_INLINE int prollyWeibullCheck(i64 size, i64 thisSize, u32 hash){
   if( size > PROLLY_WEIBULL_MAX ) return 1;
   if( size <= 0 || thisSize <= 0 ) return 0;
   if( thisSize > size ) thisSize = size;
-#if defined(__GNUC__) || defined(__clang__)
-  {
-    double start, end, d, diff, lhs;
-#if !defined(__wasm__)
-    if( __builtin_expect(
-          __atomic_load_n(&prollyWeibullInitState, __ATOMIC_RELAXED)!=2, 0) ){
-      prollyWeibullEnsureInit();
-    }
-#else
-    if( __builtin_expect(
-          __atomic_load_n(&prollyWeibullInitState, __ATOMIC_ACQUIRE)!=2, 0) ){
-      prollyWeibullEnsureInit();
-    }
-#endif
-    start = prollyWeibullTable[size - thisSize];
-    end = prollyWeibullTable[size];
-    d = 1.0 - start;
-    if( d <= 0.0 ) return 1;
-    diff = end - start;
-    lhs = (double)hash * d;
-    if( __builtin_expect(lhs > diff * PROLLY_WEIBULL_HI, 1) ) return 0;
-    if( __builtin_expect(lhs < diff * PROLLY_WEIBULL_LO, 0) ) return 1;
-    return prollyWeibullCheckExact(diff, d, hash);
-  }
-#else
-  return prollyWeibullCheckSlow(size, thisSize, hash);
-#endif
+  return prollyWeibullStep(prollyWeibullPow4(size - thisSize),
+                           prollyWeibullPow4(size), hash);
 }
 
 #endif

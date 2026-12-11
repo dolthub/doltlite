@@ -70,17 +70,17 @@ int prollyScanFixedZeroValBoundary(
   i64 thisSize = (i64)nK + 8;
   const u8 *pKey = pKeyData + (size_t)k * (size_t)nK;
 #if defined(__GNUC__) || defined(__clang__)
-  double prevW = (nCurBytes <= PROLLY_WEIBULL_MAX)
-               ? prollyWeibullTable[nCurBytes] : 1.0;
+  u64 prevW = (nCurBytes <= PROLLY_WEIBULL_MAX)
+               ? prollyWeibullPow4(nCurBytes) : PROLLY_WEIBULL_PAST;
 #if PROLLY_HAS_SIMD_XXH32
   {
     i64 step4 = thisSize * 4;
     while( k + 4 <= runEnd && nCurBytes + step4 < PROLLY_CHUNK_MAX ){
       u32 aH[4];
-      double endW;
+      u64 endW;
       prollyXXH32x4SameLen(pKey, pKey + nK, pKey + nK * 2, pKey + nK * 3,
                            nK, 0, aH);
-      endW = prollyWeibullTable[nCurBytes + step4];
+      endW = prollyWeibullPow4(nCurBytes + step4);
       if( __builtin_expect(
             prollyChunkerWeibullSkip4(prevW, endW, prollyXXH32Min4(aH)), 1) ){
         k += 4; pKey += nK * 4; nCurBytes += step4;
@@ -90,10 +90,10 @@ int prollyScanFixedZeroValBoundary(
       {
         int m;
         for(m = 0; m < 4; m++, k++, pKey += nK){
-          double wM;
+          u64 wM;
           nCurBytes += thisSize;
-          wM = prollyWeibullTable[nCurBytes];
-          if( prollyChunkerWeibullStep(prevW, wM, aH[m]) ){
+          wM = prollyWeibullPow4(nCurBytes);
+          if( prollyWeibullStep(prevW, wM, aH[m]) ){
             *pOutK = k;
             return 1;
           }
@@ -104,11 +104,11 @@ int prollyScanFixedZeroValBoundary(
   }
 #endif
   for(; k < runEnd; k++, pKey += nK){
-    double endW;
+    u64 endW;
     nCurBytes += thisSize;
     if( nCurBytes >= PROLLY_CHUNK_MAX ){ *pOutK = k; return 1; }
-    endW = prollyWeibullTable[nCurBytes];
-    if( prollyChunkerWeibullStep(prevW, endW, prollyXXH32Inline(pKey, nK, 0)) ){
+    endW = prollyWeibullPow4(nCurBytes);
+    if( prollyWeibullStep(prevW, endW, prollyXXH32Inline(pKey, nK, 0)) ){
       *pOutK = k;
       return 1;
     }
@@ -135,8 +135,8 @@ int prollyScanVarZeroValBoundary(
 ){
   u32 prevK = *pPrevK;
 #if defined(__GNUC__) || defined(__clang__)
-  double prevW = (nCurBytes <= PROLLY_WEIBULL_MAX)
-               ? prollyWeibullTable[nCurBytes] : 1.0;
+  u64 prevW = (nCurBytes <= PROLLY_WEIBULL_MAX)
+               ? prollyWeibullPow4(nCurBytes) : PROLLY_WEIBULL_PAST;
 #if PROLLY_HAS_SIMD_XXH32
   while( k + 4 <= runEnd ){
     u32 o1 = prollyNodeOffset(pKeyOff, k + 1);
@@ -147,7 +147,7 @@ int prollyScanVarZeroValBoundary(
     int n2 = (int)(o3 - o2), n3 = (int)(o4 - o3);
     i64 step4 = (i64)(o4 - prevK) + 32;
     u32 aH[4];
-    double endW;
+    u64 endW;
     if( nCurBytes + step4 >= PROLLY_CHUNK_MAX ) break;
     if( n0==n1 && n0==n2 && n0==n3 && n0>0 ){
       prollyXXH32x4SameLen(pKeyData + prevK, pKeyData + o1,
@@ -166,7 +166,7 @@ int prollyScanVarZeroValBoundary(
       aH[2] = prollyXXH32Inline(pKeyData + o2, n2, 0);
       aH[3] = prollyXXH32Inline(pKeyData + o3, n3, 0);
     }
-    endW = prollyWeibullTable[nCurBytes + step4];
+    endW = prollyWeibullPow4(nCurBytes + step4);
     if( __builtin_expect(
           prollyChunkerWeibullSkip4(prevW, endW, prollyXXH32Min4(aH)), 1) ){
       k += 4; nCurBytes += step4; prevK = o4; prevW = endW;
@@ -177,11 +177,11 @@ int prollyScanVarZeroValBoundary(
       int m;
       aO[0] = o1; aO[1] = o2; aO[2] = o3; aO[3] = o4;
       for(m = 0; m < 4; m++, k++){
-        double wM;
+        u64 wM;
         nCurBytes += (i64)(aO[m] - prevK) + 8;
         prevK = aO[m];
-        wM = prollyWeibullTable[nCurBytes];
-        if( prollyChunkerWeibullStep(prevW, wM, aH[m]) ){
+        wM = prollyWeibullPow4(nCurBytes);
+        if( prollyWeibullStep(prevW, wM, aH[m]) ){
           *pPrevK = prevK; *pOutK = k;
           return 1;
         }
@@ -193,17 +193,17 @@ int prollyScanVarZeroValBoundary(
   for(; k < runEnd; k++){
     u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
     int nK = (int)(nextK - prevK);
-    double endW;
+    u64 endW;
     u32 h;
     nCurBytes += (i64)nK + 8;
     if( nCurBytes >= PROLLY_CHUNK_MAX ){
       *pPrevK = nextK; *pOutK = k;
       return 1;
     }
-    endW = prollyWeibullTable[nCurBytes];
+    endW = prollyWeibullPow4(nCurBytes);
     h = prollyXXH32Inline(pKeyData + prevK, nK, 0);
     prevK = nextK;
-    if( prollyChunkerWeibullStep(prevW, endW, h) ){
+    if( prollyWeibullStep(prevW, endW, h) ){
       *pPrevK = prevK; *pOutK = k;
       return 1;
     }
@@ -240,7 +240,7 @@ int prollyScanEditsDirectChunk(
   int i = i0, nItems = 0;
   i64 nKeyBytes = 0, nValBytes = 0, nBytes = 0;
 #if defined(__GNUC__) || defined(__clang__)
-  double prevW = 0.0;
+  u64 prevW = 0;
 #endif
 
   while( i < nE ){
@@ -254,14 +254,14 @@ int prollyScanEditsDirectChunk(
   }
 #if defined(__GNUC__) || defined(__clang__)
   if( i < nE ){
-    prevW = (nBytes <= PROLLY_WEIBULL_MAX) ? prollyWeibullTable[nBytes] : 1.0;
+    prevW = (nBytes <= PROLLY_WEIBULL_MAX) ? prollyWeibullPow4(nBytes) : PROLLY_WEIBULL_PAST;
 #if PROLLY_HAS_SIMD_XXH32
     while( i + 4 <= nE ){
       const ProllyMutMapEntry *e0 = &aE[i], *e1 = &aE[i + 1];
       const ProllyMutMapEntry *e2 = &aE[i + 2], *e3 = &aE[i + 3];
       i64 s0, s1, s2, s3, step4;
       u32 aH[4];
-      double endW;
+      u64 endW;
       if( e0->op!=PROLLY_EDIT_INSERT || e0->nZeroTail
        || e1->op!=PROLLY_EDIT_INSERT || e1->nZeroTail
        || e2->op!=PROLLY_EDIT_INSERT || e2->nZeroTail
@@ -293,7 +293,7 @@ int prollyScanEditsDirectChunk(
         aH[2] = prollyXXH32Inline(e2->pKey, e2->nKey, 0);
         aH[3] = prollyXXH32Inline(e3->pKey, e3->nKey, 0);
       }
-      endW = prollyWeibullTable[nBytes + step4];
+      endW = prollyWeibullPow4(nBytes + step4);
       if( __builtin_expect(
             prollyChunkerWeibullSkip4(prevW, endW, prollyXXH32Min4(aH)), 1) ){
         nItems += 4;
@@ -306,12 +306,12 @@ int prollyScanEditsDirectChunk(
         int m;
         for(m = 0; m < 4; m++){
           const ProllyMutMapEntry *em = &aE[i];
-          double wM;
+          u64 wM;
           nItems++; nKeyBytes += em->nKey; nValBytes += em->nVal;
           nBytes += (i64)em->nKey + (i64)em->nVal + 8;
           i++;
-          wM = prollyWeibullTable[nBytes];
-          if( prollyChunkerWeibullStep(prevW, wM, aH[m]) ){
+          wM = prollyWeibullPow4(nBytes);
+          if( prollyWeibullStep(prevW, wM, aH[m]) ){
             *pOutEnd = i;
             *pOutItems = nItems;
             *pOutKeyBytes = nKeyBytes;
@@ -325,14 +325,14 @@ int prollyScanEditsDirectChunk(
 #endif
     while( i < nE ){
       const ProllyMutMapEntry *e = &aE[i];
-      double endW;
+      u64 endW;
       if( e->op!=PROLLY_EDIT_INSERT || e->nZeroTail ) return 1;
       nItems++; nKeyBytes += e->nKey; nValBytes += e->nVal;
       nBytes += (i64)e->nKey + (i64)e->nVal + 8;
       i++;
       if( nBytes >= PROLLY_CHUNK_MAX ) break;
-      endW = prollyWeibullTable[nBytes];
-      if( prollyChunkerWeibullStep(prevW, endW,
+      endW = prollyWeibullPow4(nBytes);
+      if( prollyWeibullStep(prevW, endW,
                                    prollyXXH32Inline(e->pKey, e->nKey, 0)) ){
         break;
       }
@@ -393,11 +393,10 @@ int prollyLeafInsertKeepsShapeFast(
   if( requireFinalBoundary ){
     if( newTotal < PROLLY_CHUNK_MIN ) return 0;
 #if defined(__GNUC__) || defined(__clang__)
-    prollyChunkerEnsureWeibull();
     if( newTotal < PROLLY_CHUNK_MAX ){
-      if( !prollyChunkerWeibullStep(
-            prollyWeibullTable[newTotal - lastSize],
-            prollyWeibullTable[newTotal],
+      if( !prollyWeibullStep(
+            prollyWeibullPow4(newTotal - lastSize),
+            prollyWeibullPow4(newTotal),
             prollyXXH32Inline(pKeyData + lastK0, lastK, 0)) ){
         return 0;
       }
@@ -410,18 +409,15 @@ int prollyLeafInsertKeepsShapeFast(
     }
 #endif
   }else{
-#if defined(__GNUC__) || defined(__clang__)
-    prollyChunkerEnsureWeibull();
-#endif
   }
 
   /* Check the inserted item itself (strictly interior since insIdx < nItems). */
   nBytes += addSize;
   if( insIdx >= 1 && nBytes >= PROLLY_CHUNK_MIN ){
 #if defined(__GNUC__) || defined(__clang__)
-    if( prollyChunkerWeibullStep(
-          prollyWeibullTable[nBytes - addSize],
-          prollyWeibullTable[nBytes],
+    if( prollyWeibullStep(
+          prollyWeibullPow4(nBytes - addSize),
+          prollyWeibullPow4(nBytes),
           prollyXXH32Inline(pInsKey, nInsKey, 0)) ){
       return 0;
     }
@@ -480,15 +476,15 @@ int prollyLeafInsertKeepsShapeFast(
   }
 #if defined(__GNUC__) || defined(__clang__)
   if( i < lastEnd ){
-    double prevW = prollyWeibullTable[nBytes];
+    u64 prevW = prollyWeibullPow4(nBytes);
     for(; i < lastEnd; i++){
       u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
       u32 nextV = prollyNodeOffset(pValOff, i + 1);
       int nK = (int)(nextK - prevK);
-      double endW;
+      u64 endW;
       nBytes += (i64)nK + (i64)(nextV - prevV) + 8;
-      endW = prollyWeibullTable[nBytes];
-      if( prollyChunkerWeibullStep(prevW, endW,
+      endW = prollyWeibullPow4(nBytes);
+      if( prollyWeibullStep(prevW, endW,
                                    prollyXXH32Inline(pKeyData + prevK, nK, 0)) ){
         return 0;
       }
@@ -1021,9 +1017,6 @@ static int zeroValSpliceKeepsChunkShape(
 
   if( nOut>2 && newTotal - lastSize>=PROLLY_CHUNK_MAX ) return 0;
   if( firstEdit>1 && nBytes>=PROLLY_CHUNK_MAX ) return 0;
-#if defined(__GNUC__) || defined(__clang__)
-  prollyChunkerEnsureWeibull();
-#endif
   if( requireFinalBoundary ){
     if( nOut<=1 || newTotal<PROLLY_CHUNK_MIN ) return 0;
     if( newTotal<PROLLY_CHUNK_MAX

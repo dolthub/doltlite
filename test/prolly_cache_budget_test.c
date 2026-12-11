@@ -3,6 +3,7 @@
 #include "doltlite_remote.h"
 #include "doltlite_remotesrv.h"
 #include <limits.h>
+#include <math.h>
 #include <unistd.h>
 #include "lib/c_test_sql.h"
 
@@ -2132,18 +2133,16 @@ static void testPutOwnedFastPathsAndCorrupt(void){
   prollyCacheFree(&cache);
 }
 
-static int refWeibullExact(i64 size, i64 thisSize, u32 hash){
-  double start, end, d, p, target;
-  if( size > PROLLY_WEIBULL_MAX ) return 1;
-  if( size <= 0 || thisSize <= 0 ) return 0;
-  if( thisSize > size ) thisSize = size;
-  start = prollyWeibullTable[size - thisSize];
-  end = prollyWeibullTable[size];
-  d = 1.0 - start;
-  if( d <= 0.0 ) return 1;
-  p = (double)hash / 4294967295.0;
-  target = (end - start) / d;
-  return p < target;
+/* The lowest hash that does not end the chunk, found by bisection; 2^32
+** when every hash ends it. */
+static u64 weibullFirstNo(i64 size, i64 thisSize){
+  u64 lo = 0, hi = (u64)1 << 32;
+  while( lo<hi ){
+    u64 mid = lo + (hi - lo)/2;
+    if( prollyWeibullCheck(size, thisSize, (u32)mid) ) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 static void testHashAndWeibullExact(void){
@@ -2163,46 +2162,40 @@ static void testHashAndWeibullExact(void){
   }
   check("prollyHashIsEmpty detects every single nonzero bit", nBad==0);
 
-  /* Force table init, then verify exact bit-for-bit Weibull equivalence at
-  ** every boundary threshold across size in [1..16384] and d in [1..512]. */
-  (void)prollyWeibullCheck(1024, 64, 0);
+  /* The split calculation is one threshold per (size, step): every hash
+  ** below it ends the chunk and none at or above it does. It never falls as the
+  ** chunk grows, which the shrink-run skips rely on, and it stays within 1%
+  ** of the Weibull curve it is fitted to. */
   nBad = 0;
-  for(s=1; s<=PROLLY_WEIBULL_MAX; s += (s<1024 ? 1 : (s<8192 ? 3 : 17))){
-    int k;
-    for(k=0; k<(int)(sizeof(aStep)/sizeof(aStep[0])) + 1; k++){
-      i64 dsz = (k < (int)(sizeof(aStep)/sizeof(aStep[0]))) ? aStep[k] : s;
-      i64 clamped = dsz > s ? s : dsz;
-      double start = prollyWeibullTable[s - clamped];
-      double end = prollyWeibullTable[s];
-      double surv = 1.0 - start;
-      u32 aHashes[12];
-      int nH = 0, j;
-      aHashes[nH++] = 0u;
-      aHashes[nH++] = 1u;
-      aHashes[nH++] = 0x7fffffffu;
-      aHashes[nH++] = 0xfffffffeu;
-      aHashes[nH++] = 0xffffffffu;
-      if( surv > 0.0 ){
-        double thresh = ((end - start) / surv) * 4294967295.0;
-        if( thresh >= 0.0 && thresh <= 4294967295.0 ){
-          i64 base = (i64)thresh;
-          i64 off;
-          for(off=-3; off<=3; off++){
-            i64 cand = base + off;
-            if( cand>=0 && cand<=0xffffffffLL ){
-              aHashes[nH++] = (u32)cand;
-            }
-          }
+  {
+    int nBadMono = 0, nBadFit = 0, k;
+    for(k=0; k<(int)(sizeof(aStep)/sizeof(aStep[0])); k++){
+      u64 prev = 0;
+      for(s=aStep[k]; s<=PROLLY_WEIBULL_MAX; s += (s<1024 ? 1 : (s<8192 ? 3 : 17))){
+        u64 f = weibullFirstNo(s, aStep[k]);
+        double x0 = (double)(s - aStep[k])/4096.0, x1 = (double)s/4096.0;
+        double want = -expm1(-(x1*x1*x1*x1 - x0*x0*x0*x0))*4294967296.0;
+        u64 d = prollyWeibullPow4(s) - prollyWeibullPow4(s - aStep[k]);
+        u32 aProbe[5];
+        int j;
+        if( f<prev ) nBadMono++;
+        prev = f;
+        if( (double)f>want+2.0 || (double)f<want*0.99-2.0 ) nBadFit++;
+        aProbe[0] = 0u; aProbe[1] = 0xffffffffu;
+        aProbe[2] = f>0 ? (u32)(f-1) : 0u;
+        aProbe[3] = f<=0xffffffffu ? (u32)f : 0xffffffffu;
+        aProbe[4] = (d>>16)<0xffffffffu ? (u32)(d>>16) + 1 : 0xffffffffu;
+        for(j=0; j<5; j++){
+          int got = prollyWeibullCheck(s, aStep[k], aProbe[j]);
+          if( got!=((u64)aProbe[j]<f) ) nBad++;
+          if( got!=prollyWeibullCheckExact(d, aProbe[j]) ) nBad++;
         }
       }
-      for(j=0; j<nH; j++){
-        int got = prollyWeibullCheck(s, dsz, aHashes[j]);
-        int want = refWeibullExact(s, dsz, aHashes[j]);
-        if( got!=want ) nBad++;
-      }
     }
+    check("boundary threshold never falls as a chunk grows", nBadMono==0);
+    check("boundary threshold tracks the Weibull curve", nBadFit==0);
   }
-  check("inline prollyWeibullCheck matches exact IEEE-754 division", nBad==0);
+  check("inline prollyWeibullCheck matches the table calculation", nBad==0);
 }
 
 static void testChunkCVAndPutParsedOwned(void){

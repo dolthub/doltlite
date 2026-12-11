@@ -236,45 +236,11 @@ int prollyChunkerCommitLocalRechunk(
   ProllyHash *pOutParentHash
 );
 
-#if defined(__GNUC__) || defined(__clang__)
-static SQLITE_INLINE void prollyChunkerEnsureWeibull(void){
-#if !defined(__wasm__)
-  if( __builtin_expect(
-        __atomic_load_n(&prollyWeibullInitState, __ATOMIC_RELAXED)!=2, 0) ){
-    prollyWeibullEnsureInit();
-  }
-#else
-  if( __builtin_expect(
-        __atomic_load_n(&prollyWeibullInitState, __ATOMIC_ACQUIRE)!=2, 0) ){
-    prollyWeibullEnsureInit();
-  }
-#endif
+/* True when none of 4 keys spanning x0..x1 can end the chunk: each key's
+** chance is at most the whole span's bound, and hMin is their lowest hash. */
+static SQLITE_INLINE int prollyChunkerWeibullSkip4(u64 x0, u64 x1, u32 hMin){
+  return (u64)hMin > ((x1 - x0) >> 16);
 }
-
-static SQLITE_INLINE int prollyChunkerWeibullStep(
-  double startW, double endW, u32 hash
-){
-  double d = 1.0 - startW;
-  double diff, lhs;
-  if( d <= 0.0 ) return 1;
-  diff = endW - startW;
-  lhs = (double)hash * d;
-  if( __builtin_expect(lhs > diff * PROLLY_WEIBULL_HI, 1) ) return 0;
-  if( __builtin_expect(lhs < diff * PROLLY_WEIBULL_LO, 0) ) return 1;
-  return prollyWeibullCheckExact(diff, d, hash);
-}
-
-/* Conservative 4-key Weibull window test. When this returns 1, none of the 4
-** keys spanning [startW..endW] can trigger a boundary (100% bit-identical to
-** 4 individual prollyChunkerWeibullStep calls under IEEE-754 monotonicity). */
-static SQLITE_INLINE int prollyChunkerWeibullSkip4(
-  double startW, double endW, u32 hMin
-){
-  double dMin = 1.0 - endW;
-  return dMin > 0.0
-      && (double)hMin * dMin > (endW - startW) * PROLLY_WEIBULL_HI;
-}
-#endif
 
 /* Weibull monotonicity shrink-run skip: when pLevel->nBytes <= origBefore(j)
 ** and origCum(stop) <= 8192 (or exact match with origCum(stop) < CHUNK_MAX),

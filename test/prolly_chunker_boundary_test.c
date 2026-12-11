@@ -1,9 +1,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#if !defined(_WIN32)
-#include <pthread.h>
-#endif
 #include "sqliteInt.h"
 #include "prolly_hash.h"
 #include "prolly_xxhash.h"
@@ -70,7 +67,7 @@ static const struct { int key; u32 h; } aXxh[] = {
   {31, 0xf5b8a0e0u},
 };
 
-/* Weibull grid, float bit-for-bit. */
+/* Split grid, pinned: a different answer is a different format. */
 static const struct {
   u32 size;
   u32 thisSize;
@@ -780,31 +777,31 @@ static const struct {
   {12000u, 8u, 0x00000000u, 1},
   {12000u, 8u, 0x00000001u, 1},
   {12000u, 8u, 0x00000100u, 1},
-  {12000u, 8u, 0x7fffffffu, 1},
-  {12000u, 8u, 0x80000000u, 1},
-  {12000u, 8u, 0xffffffffu, 1},
+  {12000u, 8u, 0x7fffffffu, 0},
+  {12000u, 8u, 0x80000000u, 0},
+  {12000u, 8u, 0xffffffffu, 0},
   {12000u, 8u, 0x12345678u, 1},
-  {12000u, 8u, 0xabcdef01u, 1},
-  {12000u, 8u, 0x55aa55aau, 1},
+  {12000u, 8u, 0xabcdef01u, 0},
+  {12000u, 8u, 0x55aa55aau, 0},
   {12000u, 8u, 0x0f0f0f0fu, 1},
   {12000u, 16u, 0x00000000u, 1},
   {12000u, 16u, 0x00000001u, 1},
   {12000u, 16u, 0x00000100u, 1},
-  {12000u, 16u, 0x7fffffffu, 1},
-  {12000u, 16u, 0x80000000u, 1},
-  {12000u, 16u, 0xffffffffu, 1},
+  {12000u, 16u, 0x7fffffffu, 0},
+  {12000u, 16u, 0x80000000u, 0},
+  {12000u, 16u, 0xffffffffu, 0},
   {12000u, 16u, 0x12345678u, 1},
-  {12000u, 16u, 0xabcdef01u, 1},
-  {12000u, 16u, 0x55aa55aau, 1},
+  {12000u, 16u, 0xabcdef01u, 0},
+  {12000u, 16u, 0x55aa55aau, 0},
   {12000u, 16u, 0x0f0f0f0fu, 1},
   {12000u, 24u, 0x00000000u, 1},
   {12000u, 24u, 0x00000001u, 1},
   {12000u, 24u, 0x00000100u, 1},
-  {12000u, 24u, 0x7fffffffu, 1},
-  {12000u, 24u, 0x80000000u, 1},
-  {12000u, 24u, 0xffffffffu, 1},
+  {12000u, 24u, 0x7fffffffu, 0},
+  {12000u, 24u, 0x80000000u, 0},
+  {12000u, 24u, 0xffffffffu, 0},
   {12000u, 24u, 0x12345678u, 1},
-  {12000u, 24u, 0xabcdef01u, 1},
+  {12000u, 24u, 0xabcdef01u, 0},
   {12000u, 24u, 0x55aa55aau, 1},
   {12000u, 24u, 0x0f0f0f0fu, 1},
   {12000u, 32u, 0x00000000u, 1},
@@ -812,9 +809,9 @@ static const struct {
   {12000u, 32u, 0x00000100u, 1},
   {12000u, 32u, 0x7fffffffu, 1},
   {12000u, 32u, 0x80000000u, 1},
-  {12000u, 32u, 0xffffffffu, 1},
+  {12000u, 32u, 0xffffffffu, 0},
   {12000u, 32u, 0x12345678u, 1},
-  {12000u, 32u, 0xabcdef01u, 1},
+  {12000u, 32u, 0xabcdef01u, 0},
   {12000u, 32u, 0x55aa55aau, 1},
   {12000u, 32u, 0x0f0f0f0fu, 1},
   {12000u, 64u, 0x00000000u, 1},
@@ -822,7 +819,7 @@ static const struct {
   {12000u, 64u, 0x00000100u, 1},
   {12000u, 64u, 0x7fffffffu, 1},
   {12000u, 64u, 0x80000000u, 1},
-  {12000u, 64u, 0xffffffffu, 1},
+  {12000u, 64u, 0xffffffffu, 0},
   {12000u, 64u, 0x12345678u, 1},
   {12000u, 64u, 0xabcdef01u, 1},
   {12000u, 64u, 0x55aa55aau, 1},
@@ -832,7 +829,7 @@ static const struct {
   {12000u, 100u, 0x00000100u, 1},
   {12000u, 100u, 0x7fffffffu, 1},
   {12000u, 100u, 0x80000000u, 1},
-  {12000u, 100u, 0xffffffffu, 1},
+  {12000u, 100u, 0xffffffffu, 0},
   {12000u, 100u, 0x12345678u, 1},
   {12000u, 100u, 0xabcdef01u, 1},
   {12000u, 100u, 0x55aa55aau, 1},
@@ -842,7 +839,7 @@ static const struct {
   {12000u, 128u, 0x00000100u, 1},
   {12000u, 128u, 0x7fffffffu, 1},
   {12000u, 128u, 0x80000000u, 1},
-  {12000u, 128u, 0xffffffffu, 1},
+  {12000u, 128u, 0xffffffffu, 0},
   {12000u, 128u, 0x12345678u, 1},
   {12000u, 128u, 0xabcdef01u, 1},
   {12000u, 128u, 0x55aa55aau, 1},
@@ -852,7 +849,7 @@ static const struct {
   {12000u, 256u, 0x00000100u, 1},
   {12000u, 256u, 0x7fffffffu, 1},
   {12000u, 256u, 0x80000000u, 1},
-  {12000u, 256u, 0xffffffffu, 1},
+  {12000u, 256u, 0xffffffffu, 0},
   {12000u, 256u, 0x12345678u, 1},
   {12000u, 256u, 0xabcdef01u, 1},
   {12000u, 256u, 0x55aa55aau, 1},
@@ -862,7 +859,7 @@ static const struct {
   {12000u, 400u, 0x00000100u, 1},
   {12000u, 400u, 0x7fffffffu, 1},
   {12000u, 400u, 0x80000000u, 1},
-  {12000u, 400u, 0xffffffffu, 1},
+  {12000u, 400u, 0xffffffffu, 0},
   {12000u, 400u, 0x12345678u, 1},
   {12000u, 400u, 0xabcdef01u, 1},
   {12000u, 400u, 0x55aa55aau, 1},
@@ -872,7 +869,7 @@ static const struct {
   {12000u, 512u, 0x00000100u, 1},
   {12000u, 512u, 0x7fffffffu, 1},
   {12000u, 512u, 0x80000000u, 1},
-  {12000u, 512u, 0xffffffffu, 1},
+  {12000u, 512u, 0xffffffffu, 0},
   {12000u, 512u, 0x12345678u, 1},
   {12000u, 512u, 0xabcdef01u, 1},
   {12000u, 512u, 0x55aa55aau, 1},
@@ -880,11 +877,11 @@ static const struct {
   {16383u, 8u, 0x00000000u, 1},
   {16383u, 8u, 0x00000001u, 1},
   {16383u, 8u, 0x00000100u, 1},
-  {16383u, 8u, 0x7fffffffu, 1},
-  {16383u, 8u, 0x80000000u, 1},
-  {16383u, 8u, 0xffffffffu, 1},
+  {16383u, 8u, 0x7fffffffu, 0},
+  {16383u, 8u, 0x80000000u, 0},
+  {16383u, 8u, 0xffffffffu, 0},
   {16383u, 8u, 0x12345678u, 1},
-  {16383u, 8u, 0xabcdef01u, 1},
+  {16383u, 8u, 0xabcdef01u, 0},
   {16383u, 8u, 0x55aa55aau, 1},
   {16383u, 8u, 0x0f0f0f0fu, 1},
   {16383u, 16u, 0x00000000u, 1},
@@ -892,9 +889,9 @@ static const struct {
   {16383u, 16u, 0x00000100u, 1},
   {16383u, 16u, 0x7fffffffu, 1},
   {16383u, 16u, 0x80000000u, 1},
-  {16383u, 16u, 0xffffffffu, 1},
+  {16383u, 16u, 0xffffffffu, 0},
   {16383u, 16u, 0x12345678u, 1},
-  {16383u, 16u, 0xabcdef01u, 1},
+  {16383u, 16u, 0xabcdef01u, 0},
   {16383u, 16u, 0x55aa55aau, 1},
   {16383u, 16u, 0x0f0f0f0fu, 1},
   {16383u, 24u, 0x00000000u, 1},
@@ -902,7 +899,7 @@ static const struct {
   {16383u, 24u, 0x00000100u, 1},
   {16383u, 24u, 0x7fffffffu, 1},
   {16383u, 24u, 0x80000000u, 1},
-  {16383u, 24u, 0xffffffffu, 1},
+  {16383u, 24u, 0xffffffffu, 0},
   {16383u, 24u, 0x12345678u, 1},
   {16383u, 24u, 0xabcdef01u, 1},
   {16383u, 24u, 0x55aa55aau, 1},
@@ -912,7 +909,7 @@ static const struct {
   {16383u, 32u, 0x00000100u, 1},
   {16383u, 32u, 0x7fffffffu, 1},
   {16383u, 32u, 0x80000000u, 1},
-  {16383u, 32u, 0xffffffffu, 1},
+  {16383u, 32u, 0xffffffffu, 0},
   {16383u, 32u, 0x12345678u, 1},
   {16383u, 32u, 0xabcdef01u, 1},
   {16383u, 32u, 0x55aa55aau, 1},
@@ -922,7 +919,7 @@ static const struct {
   {16383u, 64u, 0x00000100u, 1},
   {16383u, 64u, 0x7fffffffu, 1},
   {16383u, 64u, 0x80000000u, 1},
-  {16383u, 64u, 0xffffffffu, 1},
+  {16383u, 64u, 0xffffffffu, 0},
   {16383u, 64u, 0x12345678u, 1},
   {16383u, 64u, 0xabcdef01u, 1},
   {16383u, 64u, 0x55aa55aau, 1},
@@ -932,7 +929,7 @@ static const struct {
   {16383u, 100u, 0x00000100u, 1},
   {16383u, 100u, 0x7fffffffu, 1},
   {16383u, 100u, 0x80000000u, 1},
-  {16383u, 100u, 0xffffffffu, 1},
+  {16383u, 100u, 0xffffffffu, 0},
   {16383u, 100u, 0x12345678u, 1},
   {16383u, 100u, 0xabcdef01u, 1},
   {16383u, 100u, 0x55aa55aau, 1},
@@ -942,7 +939,7 @@ static const struct {
   {16383u, 128u, 0x00000100u, 1},
   {16383u, 128u, 0x7fffffffu, 1},
   {16383u, 128u, 0x80000000u, 1},
-  {16383u, 128u, 0xffffffffu, 1},
+  {16383u, 128u, 0xffffffffu, 0},
   {16383u, 128u, 0x12345678u, 1},
   {16383u, 128u, 0xabcdef01u, 1},
   {16383u, 128u, 0x55aa55aau, 1},
@@ -952,7 +949,7 @@ static const struct {
   {16383u, 256u, 0x00000100u, 1},
   {16383u, 256u, 0x7fffffffu, 1},
   {16383u, 256u, 0x80000000u, 1},
-  {16383u, 256u, 0xffffffffu, 1},
+  {16383u, 256u, 0xffffffffu, 0},
   {16383u, 256u, 0x12345678u, 1},
   {16383u, 256u, 0xabcdef01u, 1},
   {16383u, 256u, 0x55aa55aau, 1},
@@ -980,11 +977,11 @@ static const struct {
   {16384u, 8u, 0x00000000u, 1},
   {16384u, 8u, 0x00000001u, 1},
   {16384u, 8u, 0x00000100u, 1},
-  {16384u, 8u, 0x7fffffffu, 1},
-  {16384u, 8u, 0x80000000u, 1},
-  {16384u, 8u, 0xffffffffu, 1},
+  {16384u, 8u, 0x7fffffffu, 0},
+  {16384u, 8u, 0x80000000u, 0},
+  {16384u, 8u, 0xffffffffu, 0},
   {16384u, 8u, 0x12345678u, 1},
-  {16384u, 8u, 0xabcdef01u, 1},
+  {16384u, 8u, 0xabcdef01u, 0},
   {16384u, 8u, 0x55aa55aau, 1},
   {16384u, 8u, 0x0f0f0f0fu, 1},
   {16384u, 16u, 0x00000000u, 1},
@@ -992,9 +989,9 @@ static const struct {
   {16384u, 16u, 0x00000100u, 1},
   {16384u, 16u, 0x7fffffffu, 1},
   {16384u, 16u, 0x80000000u, 1},
-  {16384u, 16u, 0xffffffffu, 1},
+  {16384u, 16u, 0xffffffffu, 0},
   {16384u, 16u, 0x12345678u, 1},
-  {16384u, 16u, 0xabcdef01u, 1},
+  {16384u, 16u, 0xabcdef01u, 0},
   {16384u, 16u, 0x55aa55aau, 1},
   {16384u, 16u, 0x0f0f0f0fu, 1},
   {16384u, 24u, 0x00000000u, 1},
@@ -1002,7 +999,7 @@ static const struct {
   {16384u, 24u, 0x00000100u, 1},
   {16384u, 24u, 0x7fffffffu, 1},
   {16384u, 24u, 0x80000000u, 1},
-  {16384u, 24u, 0xffffffffu, 1},
+  {16384u, 24u, 0xffffffffu, 0},
   {16384u, 24u, 0x12345678u, 1},
   {16384u, 24u, 0xabcdef01u, 1},
   {16384u, 24u, 0x55aa55aau, 1},
@@ -1012,7 +1009,7 @@ static const struct {
   {16384u, 32u, 0x00000100u, 1},
   {16384u, 32u, 0x7fffffffu, 1},
   {16384u, 32u, 0x80000000u, 1},
-  {16384u, 32u, 0xffffffffu, 1},
+  {16384u, 32u, 0xffffffffu, 0},
   {16384u, 32u, 0x12345678u, 1},
   {16384u, 32u, 0xabcdef01u, 1},
   {16384u, 32u, 0x55aa55aau, 1},
@@ -1022,7 +1019,7 @@ static const struct {
   {16384u, 64u, 0x00000100u, 1},
   {16384u, 64u, 0x7fffffffu, 1},
   {16384u, 64u, 0x80000000u, 1},
-  {16384u, 64u, 0xffffffffu, 1},
+  {16384u, 64u, 0xffffffffu, 0},
   {16384u, 64u, 0x12345678u, 1},
   {16384u, 64u, 0xabcdef01u, 1},
   {16384u, 64u, 0x55aa55aau, 1},
@@ -1032,7 +1029,7 @@ static const struct {
   {16384u, 100u, 0x00000100u, 1},
   {16384u, 100u, 0x7fffffffu, 1},
   {16384u, 100u, 0x80000000u, 1},
-  {16384u, 100u, 0xffffffffu, 1},
+  {16384u, 100u, 0xffffffffu, 0},
   {16384u, 100u, 0x12345678u, 1},
   {16384u, 100u, 0xabcdef01u, 1},
   {16384u, 100u, 0x55aa55aau, 1},
@@ -1042,7 +1039,7 @@ static const struct {
   {16384u, 128u, 0x00000100u, 1},
   {16384u, 128u, 0x7fffffffu, 1},
   {16384u, 128u, 0x80000000u, 1},
-  {16384u, 128u, 0xffffffffu, 1},
+  {16384u, 128u, 0xffffffffu, 0},
   {16384u, 128u, 0x12345678u, 1},
   {16384u, 128u, 0xabcdef01u, 1},
   {16384u, 128u, 0x55aa55aau, 1},
@@ -1052,7 +1049,7 @@ static const struct {
   {16384u, 256u, 0x00000100u, 1},
   {16384u, 256u, 0x7fffffffu, 1},
   {16384u, 256u, 0x80000000u, 1},
-  {16384u, 256u, 0xffffffffu, 1},
+  {16384u, 256u, 0xffffffffu, 0},
   {16384u, 256u, 0x12345678u, 1},
   {16384u, 256u, 0xabcdef01u, 1},
   {16384u, 256u, 0x55aa55aau, 1},
@@ -1077,6 +1074,38 @@ static const struct {
   {16384u, 512u, 0xabcdef01u, 1},
   {16384u, 512u, 0x55aa55aau, 1},
   {16384u, 512u, 0x0f0f0f0fu, 1},
+};
+
+/* The lowest hash that does not end a chunk, from an independent
+** implementation of the calculation; 4294967296 when every hash ends it. */
+static const struct {
+  u32 size;
+  u32 thisSize;
+  u64 firstNo;
+} aWeibullEdge[] = {
+  {512u, 8u, 63518u},
+  {512u, 512u, 1040426u},
+  {1000u, 1000u, 15140198u},
+  {1024u, 24u, 1506625u},
+  {2048u, 40u, 20206804u},
+  {3000u, 2047u, 1064502244u},
+  {4096u, 8u, 33196234u},
+  {4096u, 64u, 254324028u},
+  {4096u, 2048u, 2613033936u},
+  {5000u, 100u, 680044826u},
+  {6000u, 6000u, 4251979809u},
+  {6144u, 33u, 439227205u},
+  {8192u, 100u, 2300467799u},
+  {8192u, 17u, 532500854u},
+  {10080u, 8u, 471432324u},
+  {12000u, 50u, 3027160248u},
+  {12000u, 8u, 765243787u},
+  {14000u, 1u, 164113785u},
+  {16383u, 8u, 1688736540u},
+  {16384u, 8u, 1688976778u},
+  {16384u, 1u, 260195645u},
+  {16384u, 64u, 4214439189u},
+  {16384u, 512u, 4294967296u},
 };
 
 /* Chunker roots, N intkey rows. */
@@ -1125,6 +1154,16 @@ static void test_weibull_golden(void){
     sqlite3_snprintf(sizeof(zName), zName, "weibull %u/%u/0x%x",
                      aWeibull[i].size, aWeibull[i].thisSize, aWeibull[i].hash);
     check(zName, got==aWeibull[i].want);
+  }
+  for(i=0; i<(int)(sizeof(aWeibullEdge)/sizeof(aWeibullEdge[0])); i++){
+    u64 f = aWeibullEdge[i].firstNo;
+    u32 sz = aWeibullEdge[i].size, ts = aWeibullEdge[i].thisSize;
+    sqlite3_snprintf(sizeof(zName), zName, "weibull edge %u/%u", sz, ts);
+    check(zName,
+        (f==0 || prollyWeibullCheck(sz, ts, (u32)(f-1))==1)
+     && (f>0xffffffffu || prollyWeibullCheck(sz, ts, (u32)f)==0)
+     && prollyWeibullCheck(sz, ts, 0)==(f>0)
+     && prollyWeibullCheck(sz, ts, 0xffffffffu)==(f>0xffffffffu));
   }
 }
 
@@ -1551,96 +1590,6 @@ static void test_weibull_large_sizes(void){
   check("chunker_level_nbytes_64bit",
         sizeof(((ProllyChunkerLevel*)0)->nBytes) == sizeof(i64));
 }
-
-#if !defined(_WIN32)
-typedef struct WeibullThreadGate WeibullThreadGate;
-struct WeibullThreadGate {
-  pthread_mutex_t mu;
-  pthread_cond_t cv;
-  int nReady;
-  int nTotal;
-  int go;
-};
-
-typedef struct WeibullThreadArg WeibullThreadArg;
-struct WeibullThreadArg {
-  WeibullThreadGate *pGate;
-  int id;
-  int nMismatches;
-};
-
-static void *weibullConcurrentWorker(void *pArg){
-  WeibullThreadArg *p = (WeibullThreadArg*)pArg;
-  WeibullThreadGate *pGate = p->pGate;
-  int nVec = (int)(sizeof(aWeibull)/sizeof(aWeibull[0]));
-  int round, k;
-
-  pthread_mutex_lock(&pGate->mu);
-  pGate->nReady++;
-  if( pGate->nReady==pGate->nTotal ){
-    pthread_cond_broadcast(&pGate->cv);
-  }
-  while( !pGate->go ){
-    pthread_cond_wait(&pGate->cv, &pGate->mu);
-  }
-  pthread_mutex_unlock(&pGate->mu);
-
-  for(round=0; round<4; round++){
-    for(k=0; k<nVec; k++){
-      int idx = (k + p->id * 97) % nVec;
-      int got = prollyWeibullCheck(
-        aWeibull[idx].size, aWeibull[idx].thisSize, aWeibull[idx].hash
-      );
-      if( got!=aWeibull[idx].want ){
-        p->nMismatches++;
-      }
-    }
-  }
-  return 0;
-}
-
-static void test_weibull_concurrent_init(void){
-  enum { N_THREADS = 8 };
-  pthread_t aThread[N_THREADS];
-  WeibullThreadArg aArg[N_THREADS];
-  WeibullThreadGate gate;
-  int i, nCreated = 0, nMismatches = 0;
-
-  memset(&gate, 0, sizeof(gate));
-  pthread_mutex_init(&gate.mu, 0);
-  pthread_cond_init(&gate.cv, 0);
-  gate.nTotal = N_THREADS;
-
-  for(i=0; i<N_THREADS; i++){
-    aArg[i].pGate = &gate;
-    aArg[i].id = i;
-    aArg[i].nMismatches = 0;
-    if( pthread_create(&aThread[i], 0, weibullConcurrentWorker, &aArg[i])==0 ){
-      nCreated++;
-    }
-  }
-
-  pthread_mutex_lock(&gate.mu);
-  gate.nTotal = nCreated;
-  while( gate.nReady < nCreated ){
-    pthread_cond_wait(&gate.cv, &gate.mu);
-  }
-  gate.go = 1;
-  pthread_cond_broadcast(&gate.cv);
-  pthread_mutex_unlock(&gate.mu);
-
-  for(i=0; i<nCreated; i++){
-    pthread_join(aThread[i], 0);
-    nMismatches += aArg[i].nMismatches;
-  }
-
-  pthread_cond_destroy(&gate.cv);
-  pthread_mutex_destroy(&gate.mu);
-
-  check("weibull_concurrent_init_threads", nCreated==N_THREADS);
-  check("weibull_concurrent_init_deterministic", nMismatches==0);
-}
-#endif
 
 static int putRawNode(
   ChunkStore *pStore,
@@ -3127,24 +3076,22 @@ static void test_simd_xxh32_and_weibull_window4(void){
   }
   check("prollyXXH32x4Mixed16 matches scalar across all stripe buckets", nBadMixed==0);
 
-#if defined(__GNUC__) || defined(__clang__)
   /* Verify conservative 4-key Weibull window never skips any true boundary. */
-  prollyChunkerEnsureWeibull();
   {
     i64 s0;
     for(s0=512; s0<=PROLLY_CHUNK_MAX - 256; s0+=73){
       int sz = 24 + (int)(s0 % 40);
-      double w0 = prollyWeibullTable[s0];
-      double w4 = prollyWeibullTable[s0 + (i64)sz * 4];
-      double dMin = 1.0 - w4;
-      u32 aTest[6];
+      u64 x0 = prollyWeibullPow4(s0);
+      u64 x4 = prollyWeibullPow4(s0 + (i64)sz * 4);
+      u64 bound = (x4 - x0) >> 16;
+      u32 aTest[7];
       int t;
       aTest[0] = 0u; aTest[1] = 1u; aTest[2] = 0x10000000u;
       aTest[3] = 0x7fffffffu; aTest[4] = 0xffffffffu;
-      aTest[5] = (dMin > 0.0 && ((w4 - w0) / dMin) < 1.0)
-                 ? (u32)(((w4 - w0) / dMin) * 4294967295.0) : 0u;
-      for(t=0; t<6; t++){
-        if( prollyChunkerWeibullSkip4(w0, w4, aTest[t]) ){
+      aTest[5] = bound<0xffffffffu ? (u32)bound : 0u;
+      aTest[6] = bound<0xfffffffeu ? (u32)bound + 1 : 0u;
+      for(t=0; t<7; t++){
+        if( prollyChunkerWeibullSkip4(x0, x4, aTest[t]) ){
           int m;
           for(m=0; m<4; m++){
             if( prollyWeibullCheck(s0 + (i64)(m + 1) * sz, sz, aTest[t]) ){
@@ -3156,7 +3103,6 @@ static void test_simd_xxh32_and_weibull_window4(void){
     }
   }
   check("prollyChunkerWeibullSkip4 never skips a true boundary", nBadWin==0);
-#endif
 
   /* Verify prollyLeafInsertKeepsShapeFast matches prollyNodeHasSameChunkShape
   ** on valid fixed-key, mixed-key (blobpk), non-zero-val, and 1-item oversize leaves. */
@@ -3752,9 +3698,6 @@ int main(void){
   printf("Prolly chunker boundary golden tests\n");
   printf("====================================\n\n");
 
-#if !defined(_WIN32)
-  test_weibull_concurrent_init();
-#endif
   test_xxh32_golden();
   test_xxh32_inline_exact();
   test_weibull_golden();
