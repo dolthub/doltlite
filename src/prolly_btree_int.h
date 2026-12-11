@@ -338,6 +338,13 @@ struct Btree {
 #define BTREE_OPEN_CUR_SLOTS 64
   u32 aOpenCur[BTREE_OPEN_CUR_SLOTS];
 
+#define BTREE_TRUSTED_CLEAN_WORDS 4
+#define BTREE_TRUSTED_CLEAN_MAX   (BTREE_TRUSTED_CLEAN_WORDS * 64)
+  u64 aTrustedClean[BTREE_TRUSTED_CLEAN_WORDS];
+  u64 aTrustedIdxOk[BTREE_TRUSTED_CLEAN_WORDS];
+  int iTrustedSchemaCookie;
+  int iTrustedSchemaGen;
+
   u32 aMeta[16];
 
   void *pSchema;
@@ -637,10 +644,44 @@ static SQLITE_INLINE struct TableEntry *cursorTableEntry(BtCursor *pCur){
     return pTE;
   }
 }
+static SQLITE_INLINE void btreeClearTrustedClean(Btree *p){
+  memset(p->aTrustedClean, 0, sizeof(p->aTrustedClean));
+  memset(p->aTrustedIdxOk, 0, sizeof(p->aTrustedIdxOk));
+}
+static SQLITE_INLINE void btreeSetTrustedMaskBit(u64 *aMask, Pgno iTable){
+  if( iTable>=2 && iTable<BTREE_TRUSTED_CLEAN_MAX ){
+    aMask[iTable >> 6] |= ((u64)1 << (iTable & 63));
+  }
+}
+static SQLITE_INLINE int btreeTestTrustedMaskBit(const u64 *aMask, Pgno iTable){
+  return iTable>=2 && iTable<BTREE_TRUSTED_CLEAN_MAX
+      && (aMask[iTable >> 6] & ((u64)1 << (iTable & 63)))!=0;
+}
+static SQLITE_INLINE void btreeClearTableTrustedClean(Btree *p, Pgno iTable){
+  if( iTable>=2 && iTable<BTREE_TRUSTED_CLEAN_MAX ){
+    u64 bit = ~((u64)1 << (iTable & 63));
+    p->aTrustedClean[iTable >> 6] &= bit;
+    p->aTrustedIdxOk[iTable >> 6] &= bit;
+  }
+}
 static inline struct TableEntry *addTable(Btree *p, Pgno iTable, u8 flags){
-  return catAdd(&p->cat, iTable, flags);
+  int bWasEmpty = (p->cat.n==0);
+  struct TableEntry *pTE = catAdd(&p->cat, iTable, flags);
+  if( pTE ){
+    if( bWasEmpty ) btreeClearTrustedClean(p);
+    if( iTable>=2 && (flags & BTREE_BLOBKEY)!=0
+     && p->db && p->inTrans==TRANS_WRITE
+     && !p->bTxnCheckout && !p->bCommandTxn
+     && p->pBt && p->pBt->pStore && !p->pBt->pStore->notADatabase
+     && (((p->db->flags & SQLITE_WriteSchema)==0 && iTable < p->cat.iNextTable)
+         || (p->db->mDbFlags & DBFLAG_PreferBuiltin)!=0) ){
+      btreeSetTrustedMaskBit(p->aTrustedClean, iTable);
+    }
+  }
+  return pTE;
 }
 static inline void removeTable(Btree *p, Pgno iTable){
+  btreeClearTableTrustedClean(p, iTable);
   catRemove(&p->cat, iTable);
 }
 void clearMergeCursorState(BtCursor *pCur);
@@ -695,6 +736,7 @@ static inline void btreeDetachCatalogCursors(Btree *p){
 }
 
 static inline void btreeFreeCatalogTables(Btree *p){
+  btreeClearTrustedClean(p);
   btreeDetachCatalogCursors(p);
   catFree(&p->cat);
 }
@@ -958,6 +1000,133 @@ int prollyPrepareCursorWrite(BtCursor *pCur);
 int prollyFlushAndRebindAfterDelete(BtCursor *pCur);
 int prollyVerifyMutMapDeletes(BtShared *pBt, const ProllyHash *pRoot,
                               u8 flags, ProllyMutMap *pMap);
+int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p);
+
+static SQLITE_INLINE int btreeCleanIdxSchemaOk(sqlite3 *db, Btree *p, Pgno iTable){
+  Schema *pSchema;
+  HashElem *pElem;
+  if( !btreeTestTrustedMaskBit(p->aTrustedClean, iTable) ) return 0;
+  pSchema = (db && db->nDb>0 && db->aDb[0].pBt==p) ? db->aDb[0].pSchema : 0;
+  if( !pSchema ) return 0;
+  if( p->iTrustedSchemaCookie!=pSchema->schema_cookie
+   || p->iTrustedSchemaGen!=pSchema->iGeneration ){
+    memset(p->aTrustedIdxOk, 0, sizeof(p->aTrustedIdxOk));
+    p->iTrustedSchemaCookie = pSchema->schema_cookie;
+    p->iTrustedSchemaGen = pSchema->iGeneration;
+  }
+  if( btreeTestTrustedMaskBit(p->aTrustedIdxOk, iTable) ) return 1;
+  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
+    Index *pIdx = (Index*)sqliteHashData(pElem);
+    if( pIdx && pIdx->tnum==iTable ){
+      if( !pIdx->bHasExpr && pIdx->pTable
+       && (pIdx->pTable->tabFlags & TF_HasVirtual)==0 ){
+        btreeSetTrustedMaskBit(p->aTrustedIdxOk, iTable);
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
+static SQLITE_INLINE int btreeCanDeferCleanTxn(sqlite3 *db, Btree *p){
+  Vdbe *pV, *pRun = 0;
+  int i;
+  if( !db || !p || !p->pBt || !p->pBt->pStore
+   || db->nDb<=0 || db->aDb[0].pBt!=p
+   || db->autoCommit || db->pSavepoint || db->nSavepoint>0
+   || db->mallocFailed || db->nVdbeActive!=1 || db->nVdbeWrite!=1
+   || db->xUpdateCallback
+#ifdef SQLITE_ENABLE_PREUPDATE_HOOK
+   || db->xPreUpdateCallback
+#endif
+   || (db->flags & (SQLITE_WriteSchema|SQLITE_CorruptRdOnly|SQLITE_IgnoreChecks))!=0
+   || p->inTrans!=TRANS_WRITE || p->bCommandTxn || p->bJoinedPublish
+   || p->bTxnCheckout || p->bSchemaChangedTxn || p->bMasterRootChangedTxn
+   || !prollyHashIsEmpty(&p->vc.conflictsCatalogHash)
+   || p->pBt->pStore->bRefsStale || p->pBt->inCatalogSerialize
+   || p->pBt->pStore->notADatabase
+   || p->nSavepoint > db->nStatement ){
+    return 0;
+  }
+  for(i=0; i<p->nSavepoint; i++){
+    if( !p->aSavepointTables || !p->aSavepointTables[i].bStatement ) return 0;
+  }
+  for(pV=db->pVdbe; pV; pV=pV->pVNext){
+    if( pV->eVdbeState==VDBE_RUN_STATE ){ if( pRun ) return 0; pRun = pV; }
+  }
+  return pRun && !pRun->readOnly && pRun->bIsReader && pRun->rc==SQLITE_OK
+      && pRun->expired!=1 && pRun->nResColumn==0
+      && !pRun->nFkConstraint && !pRun->pProgram && !pRun->nFrame
+      && !pRun->hasVUpdate;
+}
+
+static SQLITE_INLINE int btreeCanDeferCleanIdxOp(
+  sqlite3 *db, Btree *p, Pgno iTable
+){
+  return p && btreeTestTrustedMaskBit(p->aTrustedClean, iTable)
+      && btreeCanDeferCleanTxn(db, p)
+      && btreeCleanIdxSchemaOk(db, p, iTable);
+}
+
+static SQLITE_INLINE int btreeCanDeferVerifyExplicit(sqlite3 *db, Btree *p){
+  int i, nNeed = 0;
+  if( !p || !p->pBt || p->pBt->pCursor || !btreeCanDeferCleanTxn(db, p) ) return 0;
+  for(i=0; i<p->cat.n; i++){
+    struct TableEntry *pTE = &p->cat.a[i];
+    ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
+    if( pMap && pMap->nNeedVerify>0 ){
+      if( !btreeCleanIdxSchemaOk(db, p, pTE->iTable) ) return 0;
+      nNeed++;
+    }
+  }
+  return nNeed>0;
+}
+
+static SQLITE_INLINE int btreeCommitKeepsTrustedClean(const Btree *p){
+  return p->db && p->db->nVdbeActive>0
+      && (p->db->flags & SQLITE_WriteSchema)==0
+      && !p->bTxnCheckout && !p->bCommandTxn && !p->bJoinedPublish;
+}
+
+static SQLITE_INLINE void btreeRemapTrustedCleanForReload(
+  Btree *p, Btree *pReload, u64 *aNewTrusted
+){
+  int i;
+  memset(aNewTrusted, 0, BTREE_TRUSTED_CLEAN_WORDS * sizeof(u64));
+  if( !btreeCommitKeepsTrustedClean(p) ) return;
+  for(i=0; i<p->cat.n; i++){
+    struct TableEntry *pOld = &p->cat.a[i];
+    if( btreeTestTrustedMaskBit(p->aTrustedClean, pOld->iTable)
+     && pOld->iCommitTable>=2 && findTable(pReload, pOld->iCommitTable)!=0 ){
+      btreeSetTrustedMaskBit(aNewTrusted, pOld->iCommitTable);
+    }
+  }
+}
+
+static SQLITE_INLINE int prollyEncodeIdxDeleteDescKey(
+  BtCursor *pCur, Mem *aKeyMem, int nField,
+  const u8 **ppKeyBuf, int *pnKey
+){
+  int i, rc;
+  for(i=0; i<nField; i++){
+    const CollSeq *pColl = pCur->pKeyInfo->aColl[i];
+    u16 f = aKeyMem[i].flags;
+    if( (pColl && !sqlite3IsBinary(pColl))
+     || (f & (MEM_Real|MEM_IntReal|MEM_Zero))!=0
+     || ((f & MEM_Int)!=0 && !sortKeyInt64FitsExact(aKeyMem[i].u.i))
+     || ((f & MEM_Str)!=0 && aKeyMem[i].enc!=pCur->pKeyInfo->enc) ){
+      return SQLITE_NOTFOUND;
+    }
+  }
+  pCur->nSeekSortKey = 0; pCur->nSeekKeyField = 0;
+  rc = sortKeyFromMemPrefixCollBuffer(aKeyMem, nField, nField, pCur->pKeyInfo,
+      &pCur->pSeekSortKey, &pCur->nSeekSortKeyAlloc, pnKey);
+  if( rc==SQLITE_NOMEM ) return btreeReadResult(pCur->pBtree, rc);
+  if( rc!=SQLITE_OK ) return SQLITE_NOTFOUND;
+  *ppKeyBuf = pCur->pSeekSortKey;
+  return SQLITE_OK;
+}
 void doltliteBtreeReleasePresence(Btree *p);
 int flushDeferredEdits(Btree*, BtShared*);
 int flushDeferredEditsBatch(Btree*, BtShared*);
