@@ -87,6 +87,7 @@ static SQLITE_INLINE void putU32LE(u8 *p, u32 v){
   (pCsr)->nCachedPayload = 0; \
   (pCsr)->cachedPayloadOwned = 0; \
   (pCsr)->eqSeekMatch = 0; \
+  (pCsr)->pSkCacheKey = 0; \
 }while(0)
 
 #define PROLLY_ASSERT_WRITE_TXN(p) \
@@ -581,12 +582,17 @@ struct BtCursor {
   i64 nKey;
   void *pKey;
   u64 nSeek;
+  const u8 *pSkCacheKey;
 
   /* === First field NOT zeroed by sqlite3BtreeCursorZero() ===
   ** cachedCatIdx is initialized explicitly right after memset.
   ** All following fields are initialized on cursor open or guarded by flags
   ** above (e.g. pSeekSortKey, nCompareSortKey, mmExactMiss, cachedTabValid). */
   int cachedCatIdx;
+  int nSkCacheKey;
+  int iSkCacheNextCol;
+  int iSkCacheNextOff;
+  const struct KeyInfo *pSkCacheKeyInfo;
   u8 aSeekSortKey[64];
   u8 aCompareSortKey[40];
   i64 mmMissIntKey;
@@ -808,6 +814,11 @@ extern const struct BtCursorOps prollyCursorOps;
 extern const struct BtCursorOps origCursorVtOps;
 const void *origBtreePayloadFetchWithSize(void *pCur, u32 *pAmt, u32 *pSize);
 SQLITE_OPT_INLINE const void *sqlite3BtreePayloadFetchWithSize(BtCursor *pCur, u32 *pAmt, u32 *pSize);
+SQLITE_OPT_INLINE int sqlite3BtreeNextFast(BtCursor *pCur, int flags);
+SQLITE_OPT_INLINE int sqlite3BtreePreviousFast(BtCursor *pCur, int flags);
+int sqlite3BtreeProllySortKeyFieldCached(
+  BtCursor *pCur, int iField, SortKeyField *pField, u32 *aSerial, int bSameRow
+);
 
 static inline int btreeIsProlly(Btree *p){
   return p && p->pOps==&prollyBtreeOps && p->pBt;
@@ -1509,6 +1520,70 @@ static SQLITE_INLINE int prollyKeyCmpFast(
   int c = prollyBytesCmpFast(pA, pB, n);
   if( c!=0 ) return c;
   return nA<nB ? -1 : (nA>nB ? 1 : 0);
+}
+
+static SQLITE_INLINE int prollyCursorSortKeyFieldCachedImpl(
+  BtCursor *pCur, int iField, SortKeyField *pField, u32 *aSerial, int bSameRow
+){
+  const u8 *pKey;
+  int nKey;
+  const KeyInfo *pKi;
+  ProllyStats *pStats;
+  int startField = 0, startPos = 0, nextPos = 0, rc;
+
+  if( pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey
+   || pCur->eState!=CURSOR_VALID || pCur->deferredMergedSeek
+   || (pCur->pCachedPayload && pCur->nCachedPayload>0) ){
+    return SQLITE_NOTFOUND;
+  }
+  if( pCur->mmActive
+   && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
+    ProllyMutMapEntry *e;
+    rc = currentMutMapEntry(pCur, &e);
+    if( rc!=SQLITE_OK ) return rc;
+    if( e==0 || (e->nVal>0 && e->pVal) ) return SQLITE_NOTFOUND;
+    pKey = e->pKey; nKey = e->nKey;
+  }else{
+    ProllyCursorLevel *pLevel;
+    ProllyNode *pNode;
+    if( pCur->pCur.eState!=PROLLY_CURSOR_VALID ) return SQLITE_NOTFOUND;
+    pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel];
+    pNode = &pLevel->pEntry->node;
+    if( !prollyNodeHasZeroValues(pNode) ){
+      const u8 *pVal; int nVal;
+      cursorCurrentTreeValue(pCur, &pVal, &nVal);
+      if( nVal>0 ) return SQLITE_NOTFOUND;
+    }
+    prollyBtreeNodeKeyInline(pNode, pLevel->idx, &pKey, &nKey);
+  }
+
+  pKi = pCur->pKeyInfo;
+  pStats = pCur->pBt ? &pCur->pBt->stats : 0;
+  if( bSameRow && pCur->pSkCacheKey==pKey && pCur->nSkCacheKey==nKey
+   && pCur->pSkCacheKeyInfo==pKi && iField>=pCur->iSkCacheNextCol ){
+    startField = pCur->iSkCacheNextCol;
+    startPos = pCur->iSkCacheNextOff;
+  }
+  if( iField==startField && startPos>=0 && startPos<nKey ){
+    int desc = (pKi && pKi->aSortFlags && iField<(int)pKi->nAllField)
+             ? ((pKi->aSortFlags[iField] & KEYINFO_ORDER_DESC)!=0) : 0;
+    nextPos = sortKeyDecodeFastField(pKey, nKey, startPos, desc, pField);
+    if( nextPos>0 ){
+      if( aSerial ) aSerial[iField] = sortKeyFieldSerialClass(pField);
+      pCur->pSkCacheKey = pKey; pCur->nSkCacheKey = nKey;
+      pCur->pSkCacheKeyInfo = pKi;
+      pCur->iSkCacheNextCol = iField + 1; pCur->iSkCacheNextOff = nextPos;
+      return SQLITE_OK;
+    }
+  }
+  rc = sortKeyFieldAtFrom(pKey, nKey, pKi, startField, startPos,
+                          iField, pField, aSerial, &nextPos, pStats);
+  if( rc==SQLITE_OK && iField>=0 ){
+    pCur->pSkCacheKey = pKey; pCur->nSkCacheKey = nKey;
+    pCur->pSkCacheKeyInfo = pKi;
+    pCur->iSkCacheNextCol = iField + 1; pCur->iSkCacheNextOff = nextPos;
+  }
+  return rc;
 }
 
 #endif /* PROLLY_BTREE_INT_H */
