@@ -1494,6 +1494,509 @@ static void testSavepointZeroCopyAndBytes(void){
   sqlite3_free(pBuf);
 }
 
+static void makeNumPairSortKey(u8 *out, i64 col0, i64 rowid){
+  sortKeyWriteExactInt64(col0, out);
+  sortKeyWriteExactInt64(rowid, out + 9);
+}
+
+static int testExecSql(sqlite3 *db, const char *sql){
+  char *zErr = 0;
+  int rc = sqlite3_exec(db, sql, 0, 0, &zErr);
+  if( zErr ){
+    if( rc!=SQLITE_CONSTRAINT ) fprintf(stderr, "SQL ERR (%d): %s\n", rc, zErr);
+    sqlite3_free(zErr);
+  }
+  return rc;
+}
+
+static int testQueryInt(sqlite3 *db, const char *sql, int *pOut){
+  sqlite3_stmt *st = 0;
+  int rc = sqlite3_prepare_v2(db, sql, -1, &st, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = sqlite3_step(st);
+  if( rc==SQLITE_ROW ){ *pOut = sqlite3_column_int(st, 0); rc = SQLITE_OK; }
+  else if( rc==SQLITE_DONE ){ *pOut = -999999; rc = SQLITE_DONE; }
+  sqlite3_finalize(st);
+  return rc;
+}
+
+static void testPrefixHashAndSortKeyPrefixLen(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  u8 kbuf[64], pbuf[32], vbuf[8] = {1,2,3,4,5,6,7,8};
+  int handled = 0, i;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+
+  /* 1. prollyMutMapSortKeyPrefixLen across all field types (ASC & DESC) and invalid inputs. */
+  check("skplen null input", prollyMutMapSortKeyPrefixLen(0, 0, 1)==-1);
+  check("skplen zero fields", prollyMutMapSortKeyPrefixLen(vbuf, 8, 0)==-1);
+  {
+    /* ASC NULL + 9B NUM + 18B wide NUM + TEXT w/ NUL + BLOB w/ NUL */
+    u8 sk[64];
+    int pos = 0;
+    sk[pos++] = SORTKEY_NULL;
+    sortKeyWriteExactInt64(42, sk + pos); pos += 9;
+    sortKeyWriteExactInt64(9007199254740992LL, sk + pos); pos += 9;
+    sk[pos++] = 0x80; memset(sk + pos, 0x11, 8); pos += 8;
+    sk[pos++] = SORTKEY_TEXT; sk[pos++] = 'a'; sk[pos++] = 0x00; sk[pos++] = 0x01;
+    sk[pos++] = 'b'; sk[pos++] = 0x00; sk[pos++] = 0x00;
+    sk[pos++] = SORTKEY_BLOB; sk[pos++] = 0x00; sk[pos++] = 0x01;
+    sk[pos++] = 0x00; sk[pos++] = 0x00;
+    check("skplen asc f1 NULL", prollyMutMapSortKeyPrefixLen(sk, pos, 1)==1);
+    check("skplen asc f2 9B NUM", prollyMutMapSortKeyPrefixLen(sk, pos, 2)==10);
+    check("skplen asc f3 18B NUM", prollyMutMapSortKeyPrefixLen(sk, pos, 3)==28);
+    check("skplen asc f4 TEXT", prollyMutMapSortKeyPrefixLen(sk, pos, 4)==35);
+    check("skplen asc f5 BLOB", prollyMutMapSortKeyPrefixLen(sk, pos, 5)==40);
+    check("skplen asc f6 past end", prollyMutMapSortKeyPrefixLen(sk, pos, 6)==-1);
+
+    /* Invert all bytes -> DESC encoding (adjust 9B NUM to 10B DESC NUM). */
+    pos = 0;
+    sk[pos++] = (u8)~SORTKEY_NULL;
+    sortKeyWriteExactInt64(42, sk + pos);
+    sk[pos + 9] = SORTKEY_NUM_DESC_END;
+    for(i=0; i<10; i++) sk[pos + i] = (u8)~sk[pos + i];
+    pos += 10;
+    sortKeyWriteExactInt64(9007199254740992LL, sk + pos);
+    sk[pos + 9] = 0x80; memset(sk + pos + 10, 0x22, 8);
+    for(i=0; i<18; i++) sk[pos + i] = (u8)~sk[pos + i];
+    pos += 18;
+    sk[pos++] = (u8)~SORTKEY_TEXT; sk[pos++] = (u8)~'z'; sk[pos++] = 0xFF; sk[pos++] = 0xFE;
+    sk[pos++] = 0xFF; sk[pos++] = 0xFF;
+    check("skplen desc f1 NULL", prollyMutMapSortKeyPrefixLen(sk, pos, 1)==1);
+    check("skplen desc f2 10B NUM", prollyMutMapSortKeyPrefixLen(sk, pos, 2)==11);
+    check("skplen desc f3 18B NUM", prollyMutMapSortKeyPrefixLen(sk, pos, 3)==29);
+    check("skplen desc f4 TEXT", prollyMutMapSortKeyPrefixLen(sk, pos, 4)==35);
+    /* Malformed tags, truncated NUM, bad escape, unterminated TEXT */
+    {
+      u8 badTag[2] = {0x77, 0x00};
+      u8 truncNum[4] = {SORTKEY_NUM, 1, 2, 3};
+      u8 badEsc[4] = {SORTKEY_TEXT, 0x00, 0x02, 0x00};
+      u8 unterm[3] = {SORTKEY_TEXT, 'a', 'b'};
+      u8 truncEnd[2] = {SORTKEY_TEXT, 0x00};
+      u8 asc10[10];
+      sortKeyWriteExactInt64(1, asc10); asc10[9] = SORTKEY_NUM_DESC_END;
+      check("skplen bad tag", prollyMutMapSortKeyPrefixLen(badTag, 2, 1)==-1);
+      check("skplen trunc num", prollyMutMapSortKeyPrefixLen(truncNum, 4, 1)==-1);
+      check("skplen bad esc", prollyMutMapSortKeyPrefixLen(badEsc, 4, 1)==-1);
+      check("skplen unterm", prollyMutMapSortKeyPrefixLen(unterm, 3, 1)==-1);
+      check("skplen trunc end", prollyMutMapSortKeyPrefixLen(truncEnd, 2, 1)==-1);
+      check("skplen asc 10B num", prollyMutMapSortKeyPrefixLen(asc10, 10, 1)==10);
+    }
+  }
+
+  /* 2. Guard checks: intKey / keepSorted / invalid args / delete-only map. */
+  prollyMutMapInitMode(&mm, 1, 0);
+  check("pfh intKey unhandled",
+        prollyMutMapFindPrefixRc(&mm, vbuf, 4, 1, &e, &handled)==SQLITE_OK && !handled);
+  prollyMutMapFree(&mm);
+
+  prollyMutMapInitMode(&mm, 0, 1);
+  check("pfh keepSorted unhandled",
+        prollyMutMapFindPrefixRc(&mm, vbuf, 4, 1, &e, &handled)==SQLITE_OK && !handled);
+  prollyMutMapFree(&mm);
+
+  prollyMutMapInitMode(&mm, 0, 0);
+  makeNumPairSortKey(kbuf, 10, 1);
+  check("pfh del-only seed", prollyMutMapDelete(&mm, kbuf, 18, 0)==SQLITE_OK);
+  check("pfh del-only handled miss",
+        prollyMutMapFindPrefixRc(&mm, kbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e==0 && mm.nPrefixHashField==0);
+  prollyMutMapClear(&mm);
+
+  /* 3. Small map (<=8) linear scan: multi-match picks smallest, rejects 18B wide int. */
+  makeNumPairSortKey(kbuf, 20, 50);
+  check("pfh small ins 1", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+  makeNumPairSortKey(kbuf, 20, 10);
+  check("pfh small ins 2", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+  sortKeyWriteExactInt64(20, pbuf);
+  check("pfh small multi-match smallest",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e!=0 && mm.nPrefixHashField==0);
+  if( e ){
+    i64 rid = 0;
+    check("pfh small picked rowid 10", sortKeyDecodeExactInt9(e->pKey + 10, &rid) && rid==10);
+  }
+  /* 18B wide int starting with same 9 bytes must NOT match 9B probe. */
+  sortKeyWriteExactInt64(9007199254740992LL, kbuf);
+  kbuf[9] = 0x80; memset(kbuf + 10, 0x33, 8);
+  sortKeyWriteExactInt64(1, kbuf + 18);
+  check("pfh small ins 18B", prollyMutMapInsert(&mm, kbuf, 26, 0, vbuf, 8)==SQLITE_OK);
+  sortKeyWriteExactInt64(9007199254740992LL, pbuf);
+  check("pfh small rejects 18B prefix",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e==0);
+  prollyMutMapFree(&mm);
+
+  /* 4. appendSorted fast path defers aPrefixHash while probing strictly above max. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=1; i<=30; i++){
+    sortKeyWriteExactInt64(i * 10, pbuf);
+    check("pfh asc probe miss",
+          prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+          && handled && e==0);
+    makeNumPairSortKey(kbuf, i * 10, i);
+    check("pfh asc ins", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+  }
+  check("pfh appendSorted deferred prefix hash", mm.nPrefixHashField==0 && mm.orderDirty==1);
+  /* Out-of-order probe lazily materializes aPrefixHash without sorting map! */
+  sortKeyWriteExactInt64(50, pbuf);
+  check("pfh lazy build hit",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e!=0 && mm.nPrefixHashField==1 && mm.orderDirty==1);
+  /* Probing with a different nPrefixField falls back cleanly (*pHandled==0). */
+  check("pfh mismatched field fallback",
+        prollyMutMapFindPrefixRc(&mm, kbuf, 18, 2, &e, &handled)==SQLITE_OK && !handled);
+  prollyMutMapFree(&mm);
+
+  /* 5. Prefix-miss absent fast path (no aHash allocated), growth, delete+reinsert,
+  **    backward-shift deletion, savepoint rollback, and collision disable. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=0; i<200; i++){
+    int k = ((i * 73) % 200) + 1;
+    sortKeyWriteExactInt64(k, pbuf);
+    check("pfh rand probe miss",
+          prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+          && handled && e==0);
+    makeNumPairSortKey(kbuf, k, i + 1);
+    check("pfh rand ins", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+  }
+  check("pfh rand kept orderDirty and avoided aHash",
+        mm.orderDirty==1 && mm.nPrefixHashField==1 && mm.nPrefixHashCount==200
+        && mm.nHashAlloc==0);
+  /* Verify all 200 keys hit via prefix hash. */
+  for(i=1; i<=200; i++){
+    sortKeyWriteExactInt64(i, pbuf);
+    check("pfh rand verify hit",
+          prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+          && handled && e!=0);
+  }
+  /* Delete every even key (tests Knuth backward-shift delete across whole table),
+  ** then verify even keys miss and odd keys still hit! */
+  for(i=0; i<200; i++){
+    int k = ((i * 73) % 200) + 1;
+    if( (k & 1)==0 ){
+      makeNumPairSortKey(kbuf, k, i + 1);
+      check("pfh del even", prollyMutMapDelete(&mm, kbuf, 18, 0)==SQLITE_OK);
+    }
+  }
+  check("pfh count after deletes", mm.nPrefixHashCount==100);
+  for(i=1; i<=200; i++){
+    sortKeyWriteExactInt64(i, pbuf);
+    check("pfh post-del check",
+          prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+          && handled && ((i & 1) ? (e!=0) : (e==0)));
+  }
+  /* Re-insert deleted key (DELETE -> INSERT via replaceExistingEntry) and
+  ** insert new key with same prefix as deleted key (REPLACE pattern). */
+  makeNumPairSortKey(kbuf, 2, 9999);
+  check("pfh replace-style new rowid", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+  sortKeyWriteExactInt64(2, pbuf);
+  check("pfh finds replaced key 2",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e!=0);
+  /* Re-insert exact deleted key (DELETE->INSERT). */
+  for(i=0; i<200; i++){
+    int k = ((i * 73) % 200) + 1;
+    if( k==4 ){
+      makeNumPairSortKey(kbuf, 4, i + 1);
+      check("pfh reinsert exact deleted key 4",
+            prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+      break;
+    }
+  }
+  sortKeyWriteExactInt64(4, pbuf);
+  check("pfh finds reinserted key 4",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e!=0);
+
+  /* Savepoint rollback invalidates & cleanly rebuilds aPrefixHash. */
+  prollyMutMapPushSavepoint(&mm, 1);
+  makeNumPairSortKey(kbuf, 5000, 1);
+  check("pfh sp1 ins 5000", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+  makeNumPairSortKey(kbuf, 2, 9999);
+  check("pfh sp1 del 2", prollyMutMapDelete(&mm, kbuf, 18, 0)==SQLITE_OK);
+  sortKeyWriteExactInt64(5000, pbuf);
+  check("pfh sp1 sees 5000",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK && handled && e!=0);
+  check("pfh sp1 rollback", prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+  check("pfh sp1 rollback invalidated prefix hash", mm.nPrefixHashField==0);
+  sortKeyWriteExactInt64(5000, pbuf);
+  check("pfh post-rb 5000 gone",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK && handled && e==0);
+  sortKeyWriteExactInt64(2, pbuf);
+  check("pfh post-rb 2 restored",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK && handled && e!=0);
+
+  /* Pathological 40 duplicate prefixes (like NULLs) disable prefix hash cleanly. */
+  for(i=1; i<=40; i++){
+    kbuf[0] = SORTKEY_NULL;
+    sortKeyWriteExactInt64(i, kbuf + 1);
+    check("pfh dup null ins", prollyMutMapInsert(&mm, kbuf, 10, 0, vbuf, 8)==SQLITE_OK);
+  }
+  check("pfh collision cap disables prefix hash",
+        mm.bPrefixHashDisabled==1 && mm.aPrefixHash==0 && mm.nPrefixHashField==0);
+  kbuf[0] = SORTKEY_NULL;
+  check("pfh disabled returns unhandled",
+        prollyMutMapFindPrefixRc(&mm, kbuf, 1, 1, &e, &handled)==SQLITE_OK && !handled);
+  prollyMutMapFree(&mm);
+
+  /* Malformed key during active prefix hash disables cleanly. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=1; i<=16; i++){
+    makeNumPairSortKey(kbuf, 100 - i, i);
+    check("pfh badkey seed", prollyMutMapInsert(&mm, kbuf, 18, 0, vbuf, 8)==SQLITE_OK);
+  }
+  sortKeyWriteExactInt64(90, pbuf);
+  check("pfh badkey activate",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK && handled && e!=0);
+  {
+    u8 badKey[3] = {0x77, 0x01, 0x02};
+    check("pfh badkey insert disables cleanly",
+          prollyMutMapInsert(&mm, badKey, 3, 0, vbuf, 8)==SQLITE_OK
+          && mm.bPrefixHashDisabled==1);
+  }
+  prollyMutMapFree(&mm);
+  check("pfh releases all memory", sqlite3_memory_used()==nMemBefore);
+}
+
+static void testHashFirstNonStickyAndClearRetain(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  u8 kbuf[18], pbuf[9], v1[4] = {1,2,3,4}, v2[4] = {9,8,7,6};
+  u32 rng = 0x51515151u, kh = 0, hg = 0;
+  int i, slot = -1, handled = 0;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+
+  /* 1. Large ordered map (>16 order blocks, >3500 entries) + random non-monotonic
+  ** writes without ensureOrder(): hash-first replace/delete works in O(1),
+  ** and preferSorted drops cleanly to orderDirty==1 with order blocks freed! */
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=0; i<4000; i++){
+    rng = rng * 1664525u + 1013904223u;
+    check("ns seed rand", prollyMutMapInsert(&mm, 0, 0, (i64)(rng & 0x3ffffu) * 2, v1, 4)==SQLITE_OK);
+  }
+  check("ns ensureOrder >16 blocks",
+        prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.nOrderBlocks>16
+        && mm.orderDirty==0 && mm.preferSorted==1 && mm.nHashAlloc>0);
+  /* Hash-first in-place replace and delete while !orderDirty && nHashAlloc>0 */
+  {
+    i64 existingKey = prollyMutMapEntryIntKey(&mm.aEntries[10]);
+    check("ns hash-first replace",
+          prollyMutMapInsertGetEntry(&mm, 0, 0, existingKey, v2, 4, &e)==SQLITE_OK
+          && e && e->pVal[0]==9);
+    check("ns hash-first absent-hint on existing key",
+          prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, existingKey, v1, 4, &e)==SQLITE_OK
+          && e && e->pVal[0]==1);
+    check("ns hash-first delete-absent-hint on existing key",
+          prollyMutMapDeleteAbsentEntry(&mm, 0, 0, existingKey, &e)==SQLITE_OK
+          && e && e->op==PROLLY_EDIT_DELETE);
+    /* Append-at-end fast path while !orderDirty */
+    check("ns append-end fast path",
+          prollyMutMapInsert(&mm, 0, 0, 99999999LL, v1, 4)==SQLITE_OK);
+  }
+  /* 40 random non-monotonic inserts without ensureOrder() must drop preferSorted! */
+  for(i=0; i<40; i++){
+    i64 rk = (i & 1) ? (i64)(i * 17 + 1) : (i64)(500000 - i * 19);
+    check("ns drop write", prollyMutMapInsert(&mm, 0, 0, rk, v1, 4)==SQLITE_OK);
+  }
+  check("ns preferSorted dropped cleanly on large map",
+        mm.preferSorted==0 && mm.orderDirty==1 && mm.nOrderBlocks==0);
+
+  /* 2. prollyMutMapClear retains aHash/aKeyHash up to 64K slots and frees >64K. */
+  check("clear-retain hash before clear <=64K", mm.nHashAlloc>256 && mm.nHashAlloc<=65536);
+  {
+    u32 *pSavedHash = mm.aHash;
+    int nSavedAlloc = mm.nHashAlloc;
+    prollyMutMapClear(&mm);
+    check("clear retains aHash <=64K",
+          mm.aHash==pSavedHash && mm.nHashAlloc==nSavedAlloc && mm.aKeyHash!=0);
+    /* Post-clear inserts/lookups reuse retained hash cleanly. */
+    for(i=1; i<=100; i++){
+      check("post-clear retained insert",
+            prollyMutMapInsert(&mm, 0, 0, i * 3, v2, 4)==SQLITE_OK);
+    }
+    check("post-clear retained find",
+          prollyMutMapFindHintRc(&mm, 0, 0, 99999, &e, &kh, &slot, &hg)==SQLITE_OK
+          && e==0 && slot>=0);
+    check("post-clear retained hint insert",
+          prollyMutMapInsertAbsentGetEntryHint(&mm, 0, 0, 99999, v2, 4, kh, slot, hg, &e)==SQLITE_OK
+          && e!=0);
+  }
+  /* Grow past 64K slots (33000 entries -> nHashAlloc == 131072 > 65536), then clear -> freed! */
+  for(i=0; i<33000; i++){
+    check("grow >64K insert", prollyMutMapInsert(&mm, 0, 0, (i64)(i * 5 + 1), v1, 4)==SQLITE_OK);
+  }
+  check("hash grew to 131072", mm.nHashAlloc==131072);
+  prollyMutMapClear(&mm);
+  check("clear frees aHash >64K", mm.aHash==0 && mm.aKeyHash==0 && mm.nHashAlloc==0);
+  prollyMutMapFree(&mm);
+
+  /* 3. Prefix hash retention <=64K and free >64K across prollyMutMapClear. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=0; i<500; i++){
+    makeNumPairSortKey(kbuf, 1000 - i, i + 1);
+    check("pfh-ret seed", prollyMutMapInsert(&mm, kbuf, 18, 0, v1, 4)==SQLITE_OK);
+  }
+  sortKeyWriteExactInt64(700, pbuf);
+  check("pfh-ret build",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e!=0 && mm.nPrefixHashAlloc>=1024 && mm.nPrefixHashAlloc<=65536);
+  {
+    u32 *pSavedPfh = mm.aPrefixHash;
+    int nSavedPfh = mm.nPrefixHashAlloc;
+    prollyMutMapClear(&mm);
+    check("clear retains aPrefixHash <=64K",
+          mm.aPrefixHash==pSavedPfh && mm.nPrefixHashAlloc==nSavedPfh && mm.nPrefixHashField==0);
+  }
+  /* Oversize prefix hash (>64K) is freed on clear. */
+  for(i=0; i<33000; i++){
+    makeNumPairSortKey(kbuf, 50000 - i, i + 1);
+    check("pfh-big seed", prollyMutMapInsert(&mm, kbuf, 18, 0, v1, 4)==SQLITE_OK);
+  }
+  sortKeyWriteExactInt64(30000, pbuf);
+  check("pfh-big build >64K",
+        prollyMutMapFindPrefixRc(&mm, pbuf, 9, 1, &e, &handled)==SQLITE_OK
+        && handled && e!=0 && mm.nPrefixHashAlloc==131072);
+  prollyMutMapClear(&mm);
+  check("clear frees aPrefixHash >64K", mm.aPrefixHash==0 && mm.nPrefixHashAlloc==0);
+  prollyMutMapFree(&mm);
+  check("hash-first and retain release all memory", sqlite3_memory_used()==nMemBefore);
+}
+
+static void testSqlDeleteOnlySeekAndUniquePrefixHash(void){
+  sqlite3 *db = 0;
+  int v = 0, i;
+  char sql[256];
+
+  check("sql open memdb", sqlite3_open(":memory:", &db)==SQLITE_OK && db!=0);
+  if( !db ) return;
+
+  /* 1. Delete-only MutMap seeks: forward/reverse, GE/GT/LE/LT/EQ, all-deleted
+  **    leaf, delete-last, delete-all, savepoint rollback + re-seek. */
+  check("sql del-only schema", testExecSql(db,
+      "CREATE TABLE t(a INTEGER UNIQUE, b INTEGER, c TEXT);"
+      "CREATE INDEX tb ON t(b);"
+      "CREATE UNIQUE INDEX tbu ON t(b, a);")==SQLITE_OK);
+  check("sql del-only begin seed", testExecSql(db, "BEGIN;")==SQLITE_OK);
+  for(i=1; i<=600; i++){
+    sqlite3_snprintf((int)sizeof(sql), sql,
+        "INSERT INTO t VALUES(%d, %d, 'row_%04d');", i, i * 10, i);
+    check("sql del-only seed row", testExecSql(db, sql)==SQLITE_OK);
+  }
+  check("sql del-only commit seed", testExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  check("sql del-only begin txn", testExecSql(db, "BEGIN;")==SQLITE_OK);
+  /* Delete first 50, middle 200 (full leaf), and last 50 rows! */
+  check("sql del-only first/mid/last", testExecSql(db,
+      "DELETE FROM t WHERE a BETWEEN 1 AND 50;"
+      "DELETE FROM t WHERE a BETWEEN 200 AND 400;"
+      "DELETE FROM t WHERE a BETWEEN 551 AND 600;")==SQLITE_OK);
+  /* Verify forward/reverse GE/GT/LE/LT/EQ on delete-only MutMap */
+  check("sql del-only min GE", testQueryInt(db, "SELECT a FROM t WHERE b>=10 ORDER BY b ASC LIMIT 1;", &v)==SQLITE_OK && v==51);
+  check("sql del-only max LE", testQueryInt(db, "SELECT a FROM t WHERE b<=6000 ORDER BY b DESC LIMIT 1;", &v)==SQLITE_OK && v==550);
+  check("sql del-only GT mid", testQueryInt(db, "SELECT a FROM t WHERE b>1990 ORDER BY b ASC LIMIT 1;", &v)==SQLITE_OK && v==401);
+  check("sql del-only LT mid", testQueryInt(db, "SELECT a FROM t WHERE b<4010 ORDER BY b DESC LIMIT 1;", &v)==SQLITE_OK && v==199);
+  check("sql del-only EQ hit", testQueryInt(db, "SELECT b FROM t WHERE a=100;", &v)==SQLITE_OK && v==1000);
+  check("sql del-only EQ miss deleted", testQueryInt(db, "SELECT b FROM t WHERE a=300;", &v)==SQLITE_DONE);
+  check("sql del-only EQ miss tail", testQueryInt(db, "SELECT b FROM t WHERE a=600;", &v)==SQLITE_DONE);
+  check("sql del-only LE noneBelow", testQueryInt(db, "SELECT a FROM t WHERE b<=500 ORDER BY b DESC LIMIT 1;", &v)==SQLITE_DONE);
+  check("sql del-only GE noneAbove", testQueryInt(db, "SELECT a FROM t WHERE b>=5510 ORDER BY b ASC LIMIT 1;", &v)==SQLITE_DONE);
+  check("sql del-only count", testQueryInt(db, "SELECT count(*) FROM t;", &v)==SQLITE_OK && v==299);
+  /* Individual DELETE WHERE a=? including already-deleted and tail rows */
+  check("sql del-only indiv existing", testExecSql(db, "DELETE FROM t WHERE a=550; DELETE FROM t WHERE a=51;")==SQLITE_OK);
+  check("sql del-only indiv already-del", testExecSql(db, "DELETE FROM t WHERE a=550; DELETE FROM t WHERE a=600;")==SQLITE_OK);
+  check("sql del-only after indiv", testQueryInt(db, "SELECT max(b) FROM t;", &v)==SQLITE_OK && v==5490);
+  /* Savepoint: delete ALL remaining rows, check empty, rollback, re-seek! */
+  check("sql del-only sp all", testExecSql(db, "SAVEPOINT sp_all; DELETE FROM t WHERE b>=0;")==SQLITE_OK);
+  check("sql del-only empty GE", testQueryInt(db, "SELECT a FROM t WHERE b>=0 ORDER BY b ASC LIMIT 1;", &v)==SQLITE_DONE);
+  check("sql del-only empty LE", testQueryInt(db, "SELECT a FROM t WHERE b<=9999 ORDER BY b DESC LIMIT 1;", &v)==SQLITE_DONE);
+  check("sql del-only empty count", testQueryInt(db, "SELECT count(*) FROM t;", &v)==SQLITE_OK && v==0);
+  check("sql del-only rb sp_all", testExecSql(db, "ROLLBACK TO sp_all; RELEASE sp_all;")==SQLITE_OK);
+  check("sql del-only post-rb count", testQueryInt(db, "SELECT count(*) FROM t;", &v)==SQLITE_OK && v==297);
+  check("sql del-only post-rb max", testQueryInt(db, "SELECT a FROM t WHERE b<=6000 ORDER BY b DESC LIMIT 1;", &v)==SQLITE_OK && v==549);
+  check("sql del-only commit", testExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* 2. Unique-prefix hash SQL semantics: REPLACE INTO, INSERT OR IGNORE,
+  **    DELETE+reinsert, savepoint rollback, NULLs, multi-col, NOCASE, RTRIM,
+  **    wide int64 vs double, -0.0, DESC, WITHOUT ROWID. */
+  check("sql uniq schema", testExecSql(db,
+      "CREATE TABLE u(id INTEGER PRIMARY KEY, k INT UNIQUE, s TEXT UNIQUE COLLATE NOCASE,"
+      " r TEXT UNIQUE COLLATE RTRIM, m1 INT, m2 TEXT, d INT UNIQUE,"
+      " UNIQUE(m1, m2));"
+      "CREATE UNIQUE INDEX ud_desc ON u(d DESC);"
+      "CREATE TABLE wr(a INT, b INT, v TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;")==SQLITE_OK);
+  check("sql uniq begin", testExecSql(db, "BEGIN;")==SQLITE_OK);
+  for(i=1; i<=30; i++){
+    sqlite3_snprintf((int)sizeof(sql), sql,
+        "INSERT INTO u VALUES(%d, %d, 'Key_%d', 'rt_%d ', %d, 'm_%d', %d);",
+        i, i, i, i, i % 5, i, i * 2);
+    check("sql uniq ins", testExecSql(db, sql)==SQLITE_OK);
+  }
+  /* NOCASE conflict in pending MutMap */
+  check("sql uniq nocase conflict",
+        testExecSql(db, "INSERT INTO u VALUES(101, 101, 'KEY_5', 'rt_101', 9, 'm101', 202);")==SQLITE_CONSTRAINT);
+  /* RTRIM conflict in pending MutMap */
+  check("sql uniq rtrim conflict",
+        testExecSql(db, "INSERT INTO u VALUES(102, 102, 'key_102', 'rt_7   ', 9, 'm102', 204);")==SQLITE_CONSTRAINT);
+  /* Multi-column UNIQUE(m1, m2) conflict & INSERT OR IGNORE */
+  check("sql uniq multi conflict",
+        testExecSql(db, "INSERT INTO u VALUES(103, 103, 'key_103', 'rt_103', 3, 'm_3', 206);")==SQLITE_CONSTRAINT);
+  check("sql uniq insert or ignore",
+        testExecSql(db, "INSERT OR IGNORE INTO u VALUES(103, 103, 'key_103', 'rt_103', 3, 'm_3', 206);")==SQLITE_OK);
+  /* DESC unique index conflict */
+  check("sql uniq desc conflict",
+        testExecSql(db, "INSERT INTO u VALUES(104, 104, 'key_104', 'rt_104', 9, 'm104', 20);")==SQLITE_CONSTRAINT);
+  /* REPLACE INTO replacing pending MutMap row, then again replacing the replacement! */
+  check("sql uniq replace pending 1",
+        testExecSql(db, "REPLACE INTO u VALUES(201, 5, 'key_201', 'rt_201', 9, 'm201', 402);")==SQLITE_OK);
+  check("sql uniq replace pending 2",
+        testExecSql(db, "REPLACE INTO u VALUES(202, 5, 'key_202', 'rt_202', 9, 'm202', 404);")==SQLITE_OK);
+  check("sql uniq replaced id is 202", testQueryInt(db, "SELECT id FROM u WHERE k=5;", &v)==SQLITE_OK && v==202);
+  /* Multiple NULLs allowed in UNIQUE columns (>40 to also exercise collision disable!) */
+  for(i=0; i<45; i++){
+    sqlite3_snprintf((int)sizeof(sql), sql,
+        "INSERT INTO u VALUES(%d, NULL, NULL, NULL, NULL, NULL, NULL);", 300 + i);
+    check("sql uniq multi-null ins", testExecSql(db, sql)==SQLITE_OK);
+  }
+  check("sql uniq multi-null count",
+        testQueryInt(db, "SELECT count(*) FROM u WHERE k IS NULL;", &v)==SQLITE_OK && v==45);
+  /* Wide int64 vs IEEE double & -0.0 vs 0 */
+  check("sql uniq wide int ins",
+        testExecSql(db, "INSERT INTO u(id, k) VALUES(400, 9007199254740992), (401, 9007199254740993), (402, 0);")==SQLITE_OK);
+  check("sql uniq wide double conflict 2^53",
+        testExecSql(db, "INSERT INTO u(id, k) VALUES(403, 9007199254740992.0);")==SQLITE_CONSTRAINT);
+  check("sql uniq negzero conflict 0",
+        testExecSql(db, "INSERT INTO u(id, k) VALUES(404, -0.0);")==SQLITE_CONSTRAINT);
+  /* Savepoint rollback on REPLACE + DELETE + reinsert */
+  check("sql uniq sp", testExecSql(db,
+      "SAVEPOINT sp_u;"
+      "DELETE FROM u WHERE k=10;"
+      "INSERT INTO u(id, k) VALUES(500, 10);"
+      "REPLACE INTO u(id, k) VALUES(501, 11);")==SQLITE_OK);
+  check("sql uniq sp sees 500", testQueryInt(db, "SELECT id FROM u WHERE k=10;", &v)==SQLITE_OK && v==500);
+  check("sql uniq sp rb", testExecSql(db, "ROLLBACK TO sp_u; RELEASE sp_u;")==SQLITE_OK);
+  check("sql uniq post-rb sees 10", testQueryInt(db, "SELECT id FROM u WHERE k=10;", &v)==SQLITE_OK && v==10);
+  check("sql uniq post-rb sees 11", testQueryInt(db, "SELECT id FROM u WHERE k=11;", &v)==SQLITE_OK && v==11);
+  /* WITHOUT ROWID partial-PK IN/Found */
+  for(i=1; i<=20; i++){
+    sqlite3_snprintf((int)sizeof(sql), sql, "INSERT INTO wr VALUES(%d, %d, 'v%d');", i, i * 2, i);
+    check("sql wr ins", testExecSql(db, sql)==SQLITE_OK);
+  }
+  check("sql wr partial-pk found",
+        testQueryInt(db, "SELECT count(*) FROM wr WHERE a IN (3, 7, 15, 99);", &v)==SQLITE_OK && v==3);
+  check("sql uniq commit", testExecSql(db, "COMMIT;")==SQLITE_OK);
+  /* Post-commit REPLACE INTO (tree conflict + pending conflict in same txn) */
+  check("sql uniq tree+pending replace", testExecSql(db,
+      "BEGIN;"
+      "REPLACE INTO u(id, k, s) VALUES(601, 1, 'key_601');"
+      "REPLACE INTO u(id, k, s) VALUES(602, 1, 'KEY_601');"
+      "COMMIT;")==SQLITE_OK);
+  check("sql uniq post-commit id 602", testQueryInt(db, "SELECT id FROM u WHERE k=1;", &v)==SQLITE_OK && v==602);
+  check("sql integrity_check", testQueryInt(db, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok';", &v)==SQLITE_OK && v==1);
+
+  sqlite3_close(db);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -1507,6 +2010,9 @@ int main(void){
   testSavepointZeroCopyAndBytes();
   testNInsertsAndLazyOrder();
   testIdentityOrderGapAndInlineStorage();
+  testPrefixHashAndSortKeyPrefixLen();
+  testHashFirstNonStickyAndClearRetain();
+  testSqlDeleteOnlySeekAndUniquePrefixHash();
   testTwoLevelBlocksRandom50k(1);
   testTwoLevelBlocksRandom50k(0);
   testTwoLevelBlocksOrderedAndKeepSorted();
