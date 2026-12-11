@@ -125,6 +125,9 @@ struct VdbeCursor {
     sqlite3_vtab_cursor *pVCur; /* CURTYPE_VTAB.              Vtab cursor */
     VdbeSorter *pSorter;        /* CURTYPE_SORTER.            Sorter object */
   } uc;
+#ifdef DOLTLITE_PROLLY
+  void *pOrigCur;         /* Direct pointer to inner orig_BtCursor, or 0 */
+#endif
   KeyInfo *pKeyInfo;      /* Info about index keys needed by index cursors */
   u32 iHdrOffset;         /* Offset to next unparsed byte of the header */
   Pgno pgnoRoot;          /* Root page of the open btree cursor */
@@ -806,6 +809,9 @@ int sqlite3VdbeSorterWriteSingleField(const VdbeCursor *, u32, const u8 *, int);
 #ifndef OPFLAG_EPHEM_OK
 #define OPFLAG_EPHEM_OK      0x08
 #endif
+void *sqlite3BtreeOrigHeadCursor(void*);
+SQLITE_OPT_INLINE int sqlite3BtreeOrigNextFast(void*, int);
+SQLITE_OPT_INLINE const void *sqlite3BtreeOrigPayloadFetchWithSize(void*, u32*, u32*);
 #endif
 
 #endif /* !defined(SQLITE_VDBEINT_H) */
