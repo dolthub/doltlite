@@ -11818,23 +11818,6 @@ SQLITE_OPT_INLINE int sqlite3BtreeOrigNextFast(void *pOrigCur, int flags){
   }
 }
 
-SQLITE_OPT_INLINE int sqlite3BtreeOrigPreviousFast(void *pOrigCur, int flags){
-  BtCursor *pCur = (BtCursor*)pOrigCur;
-  UNUSED_PARAMETER(flags);
-  assert( cursorOwnsBtShared(pCur) );
-  assert( flags==0 || flags==1 );
-  pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidOvfl|BTCF_ValidNKey);
-  pCur->info.nSize = 0;
-  if( pCur->eState!=CURSOR_VALID
-   || pCur->ix==0
-   || pCur->pPage->leaf==0
-  ){
-    return btreePrevious(pCur);
-  }
-  pCur->ix--;
-  return SQLITE_OK;
-}
-
 SQLITE_OPT_INLINE const void *sqlite3BtreeOrigPayloadFetchWithSize(
   void *pOrigCur, u32 *pAmt, u32 *pSize
 ){
