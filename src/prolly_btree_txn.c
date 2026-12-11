@@ -630,15 +630,6 @@ static int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
       TableEntry *pOld = findTable(p, pTab->tnum);
       pTab->tnum = pOld->iCommitTable;
       if( pOld->iRenameTable ) pTab->u.tab.addColOffset = (int)pOld->iRenameTable;
-      if( pTab->pIndex && pTab->pIndex->pNext ){
-        Index *pSorted = 0, *pCur = pTab->pIndex;
-        while( pCur ){
-          Index *pNext = pCur->pNext; Index **pp = &pSorted;
-          while( *pp && (*pp)->tnum > pCur->tnum ) pp = &(*pp)->pNext;
-          pCur->pNext = *pp; *pp = pCur; pCur = pNext;
-        }
-        pTab->pIndex = pSorted;
-      }
     }
   }
   pSchema->schema_cookie = (int)pReload->aMeta[BTREE_SCHEMA_VERSION];
