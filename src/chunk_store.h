@@ -110,7 +110,7 @@
 ** overridable at runtime: DOLTLITE_WAL_CHECKPOINT_THRESHOLD in bytes and
 ** DOLTLITE_WAL_CHECKPOINT_CHUNKS in records. */
 #ifndef CS_WAL_CHECKPOINT_BYTES
-# define CS_WAL_CHECKPOINT_BYTES  (2*1024*1024)
+# define CS_WAL_CHECKPOINT_BYTES  (4*1024*1024)
 #endif
 #ifndef CS_WAL_CHECKPOINT_CHUNKS
 # define CS_WAL_CHECKPOINT_CHUNKS 2048
@@ -119,10 +119,12 @@
 /* A run of small commits zero-fills CS_ZERO_TAIL_BYTES past the logical end,
 ** so the commits that follow overwrite written blocks instead of growing the
 ** file: syncing a file that grew costs a filesystem journal commit as well.
-** Refills stay capped at 1 MiB so medium autocommit bursts do not pay for a
-** 4 MiB zero-fill + fsync whose tail is mostly truncated on close; open and
-** recovery still recognize up to CS_ZERO_TAIL_MAX_BYTES (4 MiB) of zeros.
-** Larger batches gain nothing and append as before.
+** Small-commit refills stay capped at 1 MiB so medium autocommit bursts do
+** not pay for a larger zero-fill + fsync whose tail is mostly truncated on
+** close; medium-commit bursts (128 KiB..256 KiB, e.g. consecutive CREATE
+** INDEX commits) refill 2 MiB so a burst of ~1 MiB+ writes in-place without
+** stalling mid-burst. Open and recovery recognize up to CS_ZERO_TAIL_MAX_BYTES
+** (4 MiB) of zeros. Larger batches gain nothing and append as before.
 ** The inherited suites that testfixture runs measure the file and count
 ** its writes, so that build appends as stock expects. */
 #ifdef SQLITE_TEST
@@ -130,9 +132,11 @@
 #else
 # define CS_ZERO_TAIL_ENABLED   1
 #endif
-#define CS_ZERO_TAIL_BYTES      (1024*1024)
-#define CS_ZERO_TAIL_MAX_BYTES  (4*1024*1024)
-#define CS_ZERO_TAIL_MAX_COMMIT (128*1024)
+#define CS_ZERO_TAIL_BYTES        (1024*1024)
+#define CS_ZERO_TAIL_MEDIUM_BYTES (2*1024*1024)
+#define CS_ZERO_TAIL_MAX_BYTES    (4*1024*1024)
+#define CS_ZERO_TAIL_SMALL_COMMIT (128*1024)
+#define CS_ZERO_TAIL_MAX_COMMIT   (256*1024)
 /* Minimum zero-tail probe; larger sectors scale up to CS_MAX_SECTOR_SIZE. */
 #define CS_ZERO_TAIL_PROBE      4096
 #define CS_MIN_SECTOR_SIZE      512

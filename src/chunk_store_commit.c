@@ -623,16 +623,13 @@ static int csCommitAcquirePublishLock(
 }
 
 static int csCommitPrepareTail(
-  ChunkStore *cs,
-  i64 fileSize,
-  i64 pendingStart,
-  int sectorSize,
-  int crashWriteActive,
-  i64 knownPhysSize
+  ChunkStore *cs, i64 fileSize, i64 pendingStart, int sectorSize,
+  int crashWriteActive, i64 knownPhysSize, i64 *pPhysSizeOut
 ){
   i64 physFileSize = 0;
   int rc = SQLITE_OK;
 
+  if( pPhysSizeOut ) *pPhysSizeOut = -1;
   if( knownPhysSize>=0 ){
     physFileSize = knownPhysSize;
   }else{
@@ -683,7 +680,9 @@ static int csCommitPrepareTail(
       if( cs->nTailStreak==0 ){
         cs->nTailStreak = 1;
       }else{
-        i64 nTailBytes = (i64)CS_ZERO_TAIL_BYTES;
+        i64 nTailBytes = nNeed>CS_ZERO_TAIL_SMALL_COMMIT
+                       ? (i64)CS_ZERO_TAIL_MEDIUM_BYTES
+                       : (i64)CS_ZERO_TAIL_BYTES;
         if( pendingStart>LARGEST_INT64-nTailBytes
          || !csZeroFillWithinLimit(pendingStart + nTailBytes) ){
           cs->bTailFull = 1;
@@ -710,12 +709,18 @@ static int csCommitPrepareTail(
             /* The commit itself may still fit. */
             cs->bTailFull = 1;
             rc = sqlite3OsTruncate(cs->file.pFile, physFileSize);
+          }else if( rc==SQLITE_OK && iZero>physFileSize ){
+            physFileSize = iZero;
           }
           if( rc!=SQLITE_OK ) return rc;
         }
       }
+    }else if( cs->nTailStreak==0 ){
+      /* Keep streak alive on in-place tail commits so exhaustion refills. */
+      cs->nTailStreak = 1;
     }
   }
+  if( pPhysSizeOut ) *pPhysSizeOut = physFileSize;
   return SQLITE_OK;
 }
 
@@ -914,23 +919,13 @@ write_done:
 }
 
 static int csCommitToFile(
-  ChunkStore *cs,
-  int (*xBusy)(void*),
-  void *pBusyArg,
-  int retryBusy,
-  i64 knownPhysSize,
-  int bCoalesceUnlock
+  ChunkStore *cs, int (*xBusy)(void*), void *pBusyArg,
+  int retryBusy, i64 knownPhysSize, int bCoalesceUnlock
 ){
-  int rc;
-  i64 fileSize = 0;
-  i64 origFileSize = 0;
-  i64 rootOff = -1;
-  i64 writeOff = 0;
-  i64 durableTo = 0;
-  i64 batchStart = 0;
-  i64 pendingStart = 0;
-  i64 contentEnd = 0;
-  int sectorSize = 1;
+  int rc, sectorSize = 1, nMerged = 0, useRecent = 0, publicationLocked = 0;
+  i64 fileSize = 0, origFileSize = 0, rootOff = -1, writeOff = 0;
+  i64 durableTo = 0, batchStart = 0, pendingStart = 0, contentEnd = 0;
+  i64 physTailEnd = -1;
   CsFileLock lockFd = CS_FILE_LOCK_INIT;
   char *lockName = 0;
   int hadFile = (cs->file.pFile != 0);
@@ -940,10 +935,7 @@ static int csCommitToFile(
   ChunkIndexEntry aSmallCommittedPending[32];
   ChunkIndexEntry *aMergePending = 0;
   ChunkIndexEntry *aMerged = 0;
-  int nMerged = 0;
-  int useRecent = 0;
   int crashWriteActive = csCrashWriteInjectionActive();
-  int publicationLocked = 0;
   sqlite3_file *pPublicationFile = 0;
   sqlite3_file *pRetiredFile = 0;
 
@@ -981,7 +973,7 @@ static int csCommitToFile(
   }
 
   rc = csCommitPrepareTail(cs, fileSize, pendingStart, sectorSize,
-                           crashWriteActive, knownPhysSize);
+                           crashWriteActive, knownPhysSize, &physTailEnd);
   if( rc!=SQLITE_OK ) goto commit_done;
 
   rc = csCommitWritePayload(cs, fileSize, durableTo, batchStart, pendingStart,
@@ -993,7 +985,13 @@ static int csCommitToFile(
   cs->file.iFileSize = writeOff;
   cs->wal.nWalData = contentEnd - cs->wal.iWalOffset;
   cs->wal.cleanCloseMarker = 0;
-  cs->bTailVerifiedUnderLock = 0;
+  if( cs->lockDepth>0 && !cs->isBuffer && cs->bTailTrusted
+   && sectorSize==1 && !crashWriteActive && physTailEnd>=0 ){
+    cs->bTailVerifiedUnderLock = 1;
+    cs->iTailVerifiedSize = physTailEnd > writeOff ? physTailEnd : writeOff;
+  }else{
+    cs->bTailVerifiedUnderLock = 0;
+  }
 
   csCommitPublishStaging(cs, useRecent,
                          cs->staging.pSpillFile ? batchStart : 0,
@@ -1115,9 +1113,13 @@ static int csCommitWithBusyHandler(
       rc = chunkStoreLockAndRefresh(cs);
     }while( rc==SQLITE_BUSY && xBusy && xBusy(pBusyArg) );
     cs->pDetachedRefs = 0;
-    if( rc==SQLITE_OK && csFileStateNoFault(cs, &knownPhysSize) ){
-      chunkStoreUnlock(cs);
-      rc = cs->movedReadOnly ? SQLITE_READONLY : SQLITE_BUSY_SNAPSHOT;
+    if( rc==SQLITE_OK ){
+      if( cs->bTailVerifiedUnderLock && !cs->movedReadOnly && cs->file.pFile ){
+        knownPhysSize = cs->iTailVerifiedSize;
+      }else if( csFileStateNoFault(cs, &knownPhysSize) ){
+        chunkStoreUnlock(cs);
+        rc = cs->movedReadOnly ? SQLITE_READONLY : SQLITE_BUSY_SNAPSHOT;
+      }
     }
     if( rc!=SQLITE_OK ){
       if( preserveRefs ){
