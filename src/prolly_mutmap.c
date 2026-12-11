@@ -447,6 +447,11 @@ static void freeEntryData(ProllyMutMapEntry *e){
   e->keyPrefix = 0; e->nVal = 0; e->nValAlloc = 0; e->nZeroTail = 0;
 }
 
+static SQLITE_INLINE void mutMapSubBytes(ProllyMutMap *mm, i64 n){
+  assert( n>=0 && mm->nBytes>=n );
+  mm->nBytes = n>=mm->nBytes ? 0 : mm->nBytes - n;
+}
+
 static int copyEntryData(
   ProllyMutMap *mm, ProllyMutMapEntry *e,
   const u8 *pKey, int nKey, u64 keyPrefix, const u8 *pVal, int nVal
@@ -474,8 +479,14 @@ static int copyEntryData(
     e->nKey = keyLen;
   }
   if( valLen > 0 ){
-    e->pVal = arenaAlloc(mm, valLen);
-    if( !e->pVal ){ e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM; }
+    if( valLen > MUTMAP_ARENA_MAX/4 ){
+      e->pVal = (u8*)sqlite3_malloc64((u64)valLen);
+      if( !e->pVal ){ e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM; }
+      e->bValHeap = 1; mm->bHasValHeap = 1;
+    }else{
+      e->pVal = arenaAlloc(mm, valLen);
+      if( !e->pVal ){ e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM; }
+    }
     memcpy(e->pVal, pVal, (size_t)valLen);
     e->nVal = valLen; e->nValAlloc = valLen;
   }
@@ -484,19 +495,22 @@ static int copyEntryData(
 
 static int replaceEntryValue(ProllyMutMap *mm, ProllyMutMapEntry *e,
                              const u8 *pVal, int nVal){
+  int oldVal = e->nVal;
   if( !pVal || nVal<=0 ){
     if( e->bValHeap ) sqlite3_free(e->pVal);
     e->pVal = 0; e->nVal = 0; e->nValAlloc = 0; e->bValHeap = 0; e->nZeroTail = 0;
+    mutMapSubBytes(mm, oldVal);
     return SQLITE_OK;
   }
   if( e->nValAlloc < nVal ){
     u8 *pNew = (u8*)sqlite3_realloc64(e->bValHeap ? e->pVal : 0, (u64)nVal);
     if( !pNew ) return SQLITE_NOMEM;
-    mm->nBytes += nVal;
     e->pVal = pNew; e->nValAlloc = nVal; e->bValHeap = 1; mm->bHasValHeap = 1;
   }
-  memcpy(e->pVal, pVal, nVal);
+  memcpy(e->pVal, pVal, (size_t)nVal);
   e->nVal = nVal; e->nZeroTail = 0;
+  if( nVal >= oldVal ) mm->nBytes += (i64)(nVal - oldVal);
+  else mutMapSubBytes(mm, oldVal - nVal);
   return SQLITE_OK;
 }
 
@@ -976,7 +990,7 @@ static int appendEntry(
     rc = copyEntryData(mm, e, pKey, nKey, keyPrefix, pVal, nVal);
     if( rc!=SQLITE_OK ) return rc;
   }
-  mm->nBytes += (i64)nKey + nVal + (i64)sizeof(*e);
+  mm->nBytes += (i64)e->nKey + (i64)e->nVal + (i64)sizeof(*e);
   updateAppendSorted(mm, phys);
   if( bDropPreferSorted ) mm->preferSorted = 0;
   if( mm->keepSorted ){
@@ -1018,135 +1032,116 @@ static int appendEntry(
   return SQLITE_OK;
 }
 
-static int appendUndoRec(ProllyMutMap *mm, int idx){
+static int appendUndoRec(ProllyMutMap *mm, int idx, int *pbTransferred){
   ProllyMutMapEntry *e;
   ProllyMutMapUndoRec *rec;
+  if( pbTransferred ) *pbTransferred = 0;
   if( mm->nUndo >= mm->nUndoAlloc ){
     i64 nNew = mm->nUndoAlloc ? (i64)mm->nUndoAlloc * 2 : 8;
     ProllyMutMapUndoRec *aNew;
-    if( nNew > (i64)0x7fffffff / (i64)sizeof(ProllyMutMapUndoRec) ){
-      return SQLITE_NOMEM;
-    }
-    aNew = sqlite3_realloc64(mm->aUndo,
-        (u64)nNew * sizeof(ProllyMutMapUndoRec));
+    if( nNew > (i64)0x7fffffff / (i64)sizeof(ProllyMutMapUndoRec) ) return SQLITE_NOMEM;
+    aNew = sqlite3_realloc64(mm->aUndo, (u64)nNew * sizeof(ProllyMutMapUndoRec));
     if( !aNew ) return SQLITE_NOMEM;
-    mm->aUndo = aNew;
-    mm->nUndoAlloc = (int)nNew;
+    mm->aUndo = aNew; mm->nUndoAlloc = (int)nNew;
   }
-  e = &mm->aEntries[idx];
-  rec = &mm->aUndo[mm->nUndo];
-  rec->level = mm->currentSavepointLevel;
-  rec->entryIdx = idx;
-  rec->prevBornAt = decodeLevel(mm, e->bornAt);
-  rec->prevOp = e->op;
-  rec->nPrevVal = e->nVal;
-  rec->nPrevZeroTail = e->nZeroTail;
+  e = &mm->aEntries[idx]; rec = &mm->aUndo[mm->nUndo];
+  rec->level = mm->currentSavepointLevel; rec->entryIdx = idx;
+  rec->prevBornAt = decodeLevel(mm, e->bornAt); rec->prevOp = e->op;
+  rec->nPrevVal = e->nVal; rec->nPrevZeroTail = e->nZeroTail;
   if( e->nVal > 0 && e->pVal ){
-    rec->prevVal = (u8*)sqlite3_malloc64((u64)e->nVal);
-    if( !rec->prevVal ) return SQLITE_NOMEM;
-    mm->nBytes += e->nVal;
-    memcpy(rec->prevVal, e->pVal, e->nVal);
+    if( e->bValHeap ){
+      rec->prevVal = e->pVal;
+      e->pVal = 0; e->nVal = 0; e->nValAlloc = 0; e->bValHeap = 0;
+      if( pbTransferred ) *pbTransferred = 1;
+    }else{
+      rec->prevVal = (u8*)sqlite3_malloc64((u64)e->nVal);
+      if( !rec->prevVal ) return SQLITE_NOMEM;
+      mm->nBytes += e->nVal;
+      memcpy(rec->prevVal, e->pVal, (size_t)e->nVal);
+    }
   }else{
-    rec->prevVal = 0;
+    rec->prevVal = 0; rec->nPrevVal = 0;
   }
   mm->nUndo++;
   return SQLITE_OK;
 }
 
-static void popUndoRec(ProllyMutMap *mm){
+static void popUndoRec(ProllyMutMap *mm, int bRestoreEntry, int savedValAlloc){
   ProllyMutMapUndoRec *rec;
   assert( mm->nUndo > 0 );
-  mm->nUndo--;
-  rec = &mm->aUndo[mm->nUndo];
-  sqlite3_free(rec->prevVal);
-  rec->prevVal = 0;
+  rec = &mm->aUndo[--mm->nUndo];
+  if( bRestoreEntry ){
+    ProllyMutMapEntry *e = &mm->aEntries[rec->entryIdx];
+    e->pVal = rec->prevVal; e->nVal = rec->nPrevVal;
+    e->nValAlloc = savedValAlloc; e->bValHeap = 1; mm->bHasValHeap = 1;
+    rec->prevVal = 0;
+  }else if( rec->prevVal ){
+    mutMapSubBytes(mm, rec->nPrevVal);
+    sqlite3_free(rec->prevVal); rec->prevVal = 0;
+  }
 }
 
 static int replaceExistingEntry(
-  ProllyMutMap *mm,
-  int phys,
-  const u8 *pVal,
-  int nVal,
-  i64 nZeroTail
+  ProllyMutMap *mm, int phys, const u8 *pVal, int nVal, i64 nZeroTail
 ){
   ProllyMutMapEntry *e = &mm->aEntries[phys];
-  int pushedUndo = 0;
-  int rc;
-
+  int pushedUndo = 0, bTransferred = 0, savedValAlloc = e->nValAlloc, rc;
   if( mm->currentSavepointLevel > 0
    && decodeLevel(mm, e->bornAt) < mm->currentSavepointLevel ){
-    rc = appendUndoRec(mm, phys);
+    rc = appendUndoRec(mm, phys, &bTransferred);
     if( rc!=SQLITE_OK ) return rc;
     pushedUndo = 1;
   }
   rc = replaceEntryValue(mm, e, pVal, nVal);
   if( rc!=SQLITE_OK ){
-    if( pushedUndo ) popUndoRec(mm);
+    if( pushedUndo ) popUndoRec(mm, bTransferred, savedValAlloc);
     return rc;
   }
   if( e->op!=PROLLY_EDIT_INSERT ) mm->nInserts++;
-  e->op = PROLLY_EDIT_INSERT;
-  e->nZeroTail = (int)nZeroTail;
+  e->op = PROLLY_EDIT_INSERT; e->nZeroTail = (int)nZeroTail;
   e->bornAt = encodeLevel(mm, mm->currentSavepointLevel);
-  mm->seekMissKind = 0;
-  mm->probeMissKind = 0;
+  mm->seekMissKind = 0; mm->probeMissKind = 0;
   return SQLITE_OK;
 }
 
 static int mutMapFindForWrite(
-  ProllyMutMap *mm,
-  const u8 *pKey, int nKey, u64 keyPrefix,
-  int bTryAppendEnd,
-  int *pIdx, int *pPhys,
-  u32 *pKeyHash, int *pHasHash, int *pHashSlot
+  ProllyMutMap *mm, const u8 *pKey, int nKey, u64 keyPrefix, int bTryAppendEnd,
+  int *pIdx, int *pPhys, u32 *pKeyHash, int *pHasHash, int *pHashSlot
 ){
-  int found = 0;
-  int idx = 0;
-  int phys = -1;
-  *pHasHash = 0;
-  *pHashSlot = -1;
+  int found = 0, idx = 0, phys = -1;
+  *pHasHash = 0; *pHashSlot = -1;
   if( mm->keepSorted || !mm->orderDirty ){
     if( bTryAppendEnd ){
       idx = mm->nEntries;
-      if( idx>0 && compareEntryToKey(mm, lastOrderedEntry(mm),
-                                     pKey, nKey, keyPrefix)>=0 ){
+      if( idx>0 && compareEntryToKey(mm, lastOrderedEntry(mm), pKey, nKey, keyPrefix)>=0 ){
         idx = bsearch_key(mm, pKey, nKey, keyPrefix, &found);
       }
     }else{
       idx = bsearch_key(mm, pKey, nKey, keyPrefix, &found);
     }
-    if( found ){
-      phys = prollyMutMapOrderPhys(mm, idx);
-    }
+    if( found ) phys = prollyMutMapOrderPhys(mm, idx);
   }else{
-    int rc = findPhysLazy(mm, pKey, nKey, keyPrefix, &phys,
-                          pKeyHash, pHasHash, pHashSlot);
+    int rc = findPhysLazy(mm, pKey, nKey, keyPrefix, &phys, pKeyHash, pHasHash, pHashSlot);
     if( rc!=SQLITE_OK ) return rc;
   }
-  *pIdx = idx;
-  *pPhys = phys;
+  *pIdx = idx; *pPhys = phys;
   return SQLITE_OK;
 }
 
 static int deleteExistingEntry(ProllyMutMap *mm, int phys){
   ProllyMutMapEntry *e = &mm->aEntries[phys];
-  if( e->op!=PROLLY_EDIT_INSERT ){
-    mutMapTrackDelete(mm, phys);
-    return SQLITE_OK;
-  }
+  if( e->op!=PROLLY_EDIT_INSERT ){ mutMapTrackDelete(mm, phys); return SQLITE_OK; }
   if( mm->currentSavepointLevel > 0
    && decodeLevel(mm, e->bornAt) < mm->currentSavepointLevel ){
-    int rc = appendUndoRec(mm, phys);
+    int rc = appendUndoRec(mm, phys, 0);
     if( rc!=SQLITE_OK ) return rc;
   }
-  e->op = PROLLY_EDIT_DELETE;
-  mm->nInserts--;
-  assert( mm->nInserts >= 0 );
-  mm->bHasDelete = 1;
-  e->nVal = 0;
+  mutMapSubBytes(mm, e->nVal);
+  if( e->bValHeap ){ sqlite3_free(e->pVal); e->pVal = 0; e->nValAlloc = 0; e->bValHeap = 0; }
+  e->op = PROLLY_EDIT_DELETE; mm->nInserts--; assert( mm->nInserts >= 0 );
+  mm->bHasDelete = 1; e->nVal = 0; e->nZeroTail = 0;
   e->bornAt = encodeLevel(mm, mm->currentSavepointLevel);
-  mm->seekMissKind = 0;
-  mutMapTrackDelete(mm, phys);
+  mm->seekMissKind = 0; mutMapTrackDelete(mm, phys);
   return SQLITE_OK;
 }
 
@@ -1335,7 +1330,7 @@ int prollyMutMapAppendAbsentUnhashed(
     rc = copyEntryData(mm, e, pKey, nKey, keyPrefix, pVal, nVal);
     if( rc!=SQLITE_OK ) return rc;
   }
-  mm->nBytes += (i64)nKey + nVal + (i64)sizeof(*e);
+  mm->nBytes += (i64)e->nKey + (i64)e->nVal + (i64)sizeof(*e);
   updateAppendSorted(mm, phys);
   mm->iLastOrderIdx = phys + 1;
   mm->orderIdentity = 0;
@@ -1439,6 +1434,7 @@ int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
       e->op = rec->prevOp;
       if( e->op==PROLLY_EDIT_DELETE ) mm->bHasDelete = 1;
       e->bornAt = encodeLevel(mm, rec->prevBornAt);
+      mutMapSubBytes(mm, e->nVal);
       if( e->bValHeap ) sqlite3_free(e->pVal);
       if( rec->prevVal && rec->nPrevVal>0 ){
         e->pVal = rec->prevVal; e->nVal = rec->nPrevVal; e->nValAlloc = rec->nPrevVal;
@@ -1447,6 +1443,8 @@ int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
         e->pVal = 0; e->nVal = 0; e->nValAlloc = 0; e->bValHeap = 0;
       }
       e->nZeroTail = (int)rec->nPrevZeroTail;
+    }else if( rec->prevVal ){
+      mutMapSubBytes(mm, rec->nPrevVal);
     }
     sqlite3_free(rec->prevVal); rec->prevVal = 0; mm->nUndo--;
   }
@@ -1472,6 +1470,8 @@ int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
       if( decodeLevel(mm, mm->aEntries[i].bornAt) >= level ){
         if( mm->aEntries[i].op==PROLLY_EDIT_INSERT ) mm->nInserts--;
         if( mm->aEntries[i].bNeedVerify ) mm->nNeedVerify--;
+        mutMapSubBytes(mm, (i64)mm->aEntries[i].nKey + (i64)mm->aEntries[i].nVal
+                           + (i64)sizeof(ProllyMutMapEntry));
         freeEntryData(&mm->aEntries[i]);
         if( aMap ) aMap[i] = -1;
       }else{
@@ -1525,22 +1525,28 @@ int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
   return SQLITE_OK;
 }
 
+static void mutMapFreeUndo(ProllyMutMap *mm){
+  int i;
+  for(i=0; i<mm->nUndo; i++){
+    if( mm->aUndo[i].prevVal ){
+      mutMapSubBytes(mm, mm->aUndo[i].nPrevVal);
+      sqlite3_free(mm->aUndo[i].prevVal); mm->aUndo[i].prevVal = 0;
+    }
+  }
+  mm->nUndo = 0;
+}
+
 void prollyMutMapReleaseSavepoint(ProllyMutMap *mm, int level){
   int i, target;
   if( !mm ) return;
   target = level - 1;
   /* levelBase shortcut is only safe with no nested edits. */
   if( level==1 && target==0 && mm->currentSavepointLevel<=1 ){
-    for(i=0; i<mm->nUndo; i++){ sqlite3_free(mm->aUndo[i].prevVal); mm->aUndo[i].prevVal = 0; }
-    mm->nUndo = 0; mm->levelBase++; mm->currentSavepointLevel = 0;
+    mutMapFreeUndo(mm); mm->levelBase++; mm->currentSavepointLevel = 0;
     return;
   }
-  if( target == 0 ){
-    for(i=0; i<mm->nUndo; i++){ sqlite3_free(mm->aUndo[i].prevVal); mm->aUndo[i].prevVal = 0; }
-    mm->nUndo = 0;
-  }else{
-    for(i=0; i<mm->nUndo; i++) if( mm->aUndo[i].level >= level ) mm->aUndo[i].level = target;
-  }
+  if( target == 0 ) mutMapFreeUndo(mm);
+  else for(i=0; i<mm->nUndo; i++) if( mm->aUndo[i].level >= level ) mm->aUndo[i].level = target;
   for(i=0; i<mm->nEntries; i++){
     if( decodeLevel(mm, mm->aEntries[i].bornAt) >= level ){
       mm->aEntries[i].bornAt = encodeLevel(mm, target);
