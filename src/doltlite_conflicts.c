@@ -968,18 +968,22 @@ static sqlite3_module schemaConflictsModule = {
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
+void doltliteConflictsRegisterBuiltins(void){
+  doltliteConflictsResolveRegisterBuiltins();
+}
+
 int doltliteConflictsRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateShieldedModule(db, "dolt_conflicts", &conflictsModule,
-                                    (void*)&conflictsSpec);
-  if( rc==SQLITE_OK )
+  int rc = SQLITE_OK;
+  if( sqlite3HashFind(&db->aModule, "dolt_conflicts")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_conflicts", &conflictsModule,
+                                      (void*)&conflictsSpec);
+  }
+  if( rc==SQLITE_OK
+   && sqlite3HashFind(&db->aModule, "dolt_schema_conflicts")==0 ){
     rc = doltliteCreateShieldedModule(db, "dolt_schema_conflicts",
                                       &schemaConflictsModule,
                                       (void*)&schemaConflictsSpec);
-  if( rc==SQLITE_OK )
-    rc = doltliteConflictsResolveRegister(db);
-  if( rc==SQLITE_OK )
-    rc = doltliteRegisterConflictTables(db);
+  }
   return rc;
 }
 

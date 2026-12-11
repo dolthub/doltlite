@@ -1656,14 +1656,11 @@ static void doltPullFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   doltliteCmdArgsClear(&args);
 }
 
-int doltliteRemoteSyncSqlRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_push", -1, doltPushFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_fetch", -1,
-                                 doltFetchFunc);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_pull", -1,
-                                 doltPullFunc);
-  return rc;
+void doltliteRemoteSyncSqlRegisterBuiltins(void){
+  static FuncDef aDef[3];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_push", -1, doltPushFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_fetch", -1, doltFetchFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[2], "dolt_pull", -1, doltPullFunc);
 }
 
 #endif

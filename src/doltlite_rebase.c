@@ -1759,13 +1759,12 @@ static void doltliteRebaseCommitCheckFunc(
   sqlite3_free(zMsg);
 }
 
-int doltliteRebaseRegister(sqlite3 *db){
-  int rc = sqlite3_create_function(db, "dolt_rebase_commit_check", 1,
-      SQLITE_UTF8|SQLITE_INNOCUOUS, 0,
-      doltliteRebaseCommitCheckFunc, 0, 0);
-  if( rc!=SQLITE_OK ) return rc;
-  return doltliteCreateCommandFunc(db, "dolt_rebase", -1,
-                                 doltliteRebaseFunc);
+void doltliteRebaseRegisterBuiltins(void){
+  static FuncDef aDef[2];
+  doltliteRegisterBuiltinScalarFunc(&aDef[0], "dolt_rebase_commit_check", 1,
+      SQLITE_UTF8|SQLITE_INNOCUOUS, 0, doltliteRebaseCommitCheckFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_rebase", -1,
+                                     doltliteRebaseFunc);
 }
 
 #endif

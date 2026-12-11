@@ -370,15 +370,14 @@ static sqlite3_module tagModule = {
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
+void doltliteTagRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_tag", -1, doltTagFunc);
+}
+
 int doltliteTagRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_tag", -1,
-                                 doltTagFunc);
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedModule(db, "dolt_tags", &tagModule,
+  return doltliteCreateShieldedModule(db, "dolt_tags", &tagModule,
                                       (void*)&tagSpec);
-  }
-  return rc;
 }
 
 #endif

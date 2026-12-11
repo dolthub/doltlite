@@ -1696,9 +1696,9 @@ int doltliteComposeStageAll(
       pWorking, 0, pHead, pStaged, bOnPlan, pOut);
 }
 
-int doltliteAddRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_add", -1,
-                                 doltliteAddFunc);
+void doltliteAddRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_add", -1, doltliteAddFunc);
 }
 
 #endif

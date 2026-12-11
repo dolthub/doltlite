@@ -6,44 +6,125 @@
 #include "doltlite_constraint_violations.h"
 #include "doltlite_ignore.h"
 
+void doltliteRegisterBuiltinFunctions(void){
+  doltliteRegisterEngineBuiltin();
+  doltliteCommitCmdRegisterBuiltins();
+  doltliteAddRegisterBuiltins();
+  doltliteCleanRegisterBuiltins();
+  doltliteResetRegisterBuiltins();
+  doltliteMergeCmdRegisterBuiltins();
+  doltliteCherryPickRegisterBuiltins();
+  doltliteRevertRegisterBuiltins();
+  doltliteRebaseRegisterBuiltins();
+  doltliteConfigRegisterBuiltins();
+  doltliteBranchRegisterBuiltins();
+  doltliteTagRegisterBuiltins();
+  doltliteConflictsRegisterBuiltins();
+  doltliteGcRegisterBuiltins();
+  doltliteAncestorRegisterBuiltins();
+  doltliteDumpRegisterBuiltins();
+  doltliteRemoteSqlRegisterBuiltins();
+  doltliteHashofRegisterBuiltins();
+  doltliteVerifyConstraintsRegisterBuiltins();
+}
+
+typedef struct DoltliteStaticModDesc DoltliteStaticModDesc;
+struct DoltliteStaticModDesc {
+  const char *zName;
+  int (*xRegister)(sqlite3*);
+};
+
+static const DoltliteStaticModDesc aStaticModules[] = {
+  { "dolt_log",                  doltliteLogRegister },
+  { "dolt_commit_ancestors",     doltliteCommitAncestorsRegister },
+  { "dolt_status",               doltliteStatusRegister },
+  { "dolt_merge_status",         doltliteMergeStatusRegister },
+  { "dolt_diff",                 doltliteDiffRegister },
+  { "dolt_branches",             doltliteBranchesRegister },
+  { "dolt_remote_branches",      doltliteBranchesRegister },
+  { "dolt_tags",                 doltliteTagRegister },
+  { "dolt_conflicts",            doltliteConflictsRegister },
+  { "dolt_schema_conflicts",     doltliteConflictsRegister },
+  { "dolt_merge_bases",          doltliteAncestorRegister },
+  { "dolt_schema_diff",          doltliteSchemaDiffRegister },
+  { "dolt_patch",                doltlitePatchRegister },
+  { "dolt_schemas",              doltliteSchemasRegister },
+  { "dolt_history_dolt_schemas", doltliteSchemasRegister },
+  { "dolt_diff_dolt_schemas",    doltliteSchemasRegister },
+  { "dolt_blame_dolt_schemas",   doltliteSchemasRegister },
+  { "dolt_diff_stat",            doltliteDiffStatRegister },
+  { "dolt_diff_summary",         doltliteDiffStatRegister },
+  { "dolt_remotes",              doltliteRemotesModuleRegister },
+  { "dolt_creds_ls",             doltliteCredsModuleRegister },
+  { "dolt_constraint_violations",doltliteConstraintViolationsRegister },
+  { "dolt_docs",                 doltliteDocsRegister },
+  { "dolt_engine_stats",         doltliteEngineStatsRegister },
+  { "dolt_tests",                doltliteTestsRegister },
+  { "dolt_test_run",             doltliteTestsRegister },
+  { "dolt_ignore",               doltliteIgnoreRegister },
+  { "dolt_nonlocal_tables",      doltliteNonlocalRegister },
+};
+
+Module *doltliteLazyModuleRegister(sqlite3 *db, const char *zName){
+  int i, rc;
+  if( !db || !zName || db->mallocFailed ) return 0;
+  for(i=0; i<ArraySize(aStaticModules); i++){
+    if( sqlite3StrICmp(zName, aStaticModules[i].zName)==0 ){
+      rc = aStaticModules[i].xRegister(db);
+      if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+        sqlite3OomFault(db);
+        return 0;
+      }
+      if( rc!=SQLITE_OK ) return 0;
+      return (Module*)sqlite3HashFind(&db->aModule, zName);
+    }
+  }
+  if( db->nDb>0 && sqlite3BtreeIsDoltliteFormat(db->aDb[0].pBt) ){
+    if( sqlite3StrNICmp(zName, "dolt_conflicts_", 15)==0 && zName[15]!=0 ){
+      rc = doltliteRegisterMissingConflictTables(db);
+      if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+        sqlite3OomFault(db);
+        return 0;
+      }
+      if( rc!=SQLITE_OK ) return 0;
+      return (Module*)sqlite3HashFind(&db->aModule, zName);
+    }
+    return doltliteHistoricalModuleRegister(db, zName);
+  }
+  return 0;
+}
+
+int doltliteRegisterAllModules(sqlite3 *db){
+  int i, rc = SQLITE_OK;
+  for(i=0; rc==SQLITE_OK && i<ArraySize(aStaticModules); i++){
+    if( sqlite3HashFind(&db->aModule, aStaticModules[i].zName)==0 ){
+      rc = aStaticModules[i].xRegister(db);
+    }
+  }
+  if( rc==SQLITE_OK && db->nDb>0
+   && sqlite3BtreeIsDoltliteFormat(db->aDb[0].pBt) ){
+    rc = doltliteRegisterMissingConflictTables(db);
+    if( rc==SQLITE_OK ){
+      rc = doltliteForEachUserTableMissing(db, "dolt_workspace_",
+                                           doltliteWorkspaceTableModule());
+    }
+    if( rc==SQLITE_OK ){
+      rc = doltliteForEachUserTableMissing(db, "dolt_blame_",
+                                           doltliteBlameTableModule());
+    }
+    if( rc==SQLITE_OK ){
+      rc = doltliteForEachUserTableMissing(db, "dolt_constraint_violations_",
+                                     doltliteConstraintViolationTableModule());
+    }
+  }
+  if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+    sqlite3OomFault(db);
+  }
+  return rc;
+}
+
 int doltliteRegister(sqlite3 *db){
-  int rc;
-  if( (rc = doltliteCommitCmdRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteAddRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteCleanRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteResetRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteMergeCmdRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteCherryPickRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteRevertRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteRebaseRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteConfigRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteLogRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteCommitAncestorsRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteStatusRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteMergeStatusRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteDiffRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteBranchRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteTagRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteConflictsRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteGcRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteRegisterWorkspaceTables(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteAncestorRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteRegisterBlameTables(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteSchemaDiffRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltlitePatchRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteDumpRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteSchemasRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteDiffStatRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteRemoteSqlRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteHashofRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteConstraintViolationsRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteVerifyConstraintsRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteDocsRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteEngineStatsRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteTestsRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteIgnoreRegister(db))!=SQLITE_OK ) return rc;
-  if( (rc = doltliteNonlocalRegister(db))!=SQLITE_OK ) return rc;
-  rc = doltliteMaybeSeedRepo(db);
+  int rc = doltliteMaybeSeedRepo(db);
   if( rc==SQLITE_OK ) doltliteBtreeRegistrationDone(db);
   return rc;
 }

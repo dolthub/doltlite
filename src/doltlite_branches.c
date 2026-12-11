@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_branch_int.h"
+#include "doltlite_register.h"
 #include "doltlite_vtab_util.h"
 #include "doltlite_commit.h"
 #include "chunk_store.h"
@@ -336,10 +337,14 @@ static sqlite3_module doltliteRemoteBranchesModule = {
 };
 
 int doltliteBranchesRegister(sqlite3 *db){
-  int rc = doltliteCreateShieldedModule(db, "dolt_branches",
-                                        &doltliteBranchesModule,
-                                        (void*)&brSpec);
-  if( rc==SQLITE_OK ){
+  int rc = SQLITE_OK;
+  if( sqlite3HashFind(&db->aModule, "dolt_branches")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_branches",
+                                      &doltliteBranchesModule,
+                                      (void*)&brSpec);
+  }
+  if( rc==SQLITE_OK
+   && sqlite3HashFind(&db->aModule, "dolt_remote_branches")==0 ){
     rc = doltliteCreateShieldedModule(db, "dolt_remote_branches",
                                       &doltliteRemoteBranchesModule,
                                       (void*)&rbSpec);

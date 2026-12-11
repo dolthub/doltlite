@@ -1560,8 +1560,9 @@ static void dumpFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   doltliteCmdArgsClear(&args);
 }
 
-int doltliteDumpRegister(sqlite3 *db){
-  return sqlite3_create_function(db,"dolt_dump",-1,
-      SQLITE_UTF8|SQLITE_DIRECTONLY,0,dumpFunc,0,0);
+void doltliteDumpRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinScalarFunc(&def, "dolt_dump", -1,
+      SQLITE_UTF8|SQLITE_DIRECTONLY, 0, dumpFunc);
 }
 #endif

@@ -27711,6 +27711,406 @@ static void run_vdbesort_arena_radix(void){
   removeDbFiles(zPath);
 }
 
+static void custom_dolt_version_override(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  (void)argc; (void)argv;
+  sqlite3_result_text(ctx, "custom_override_ver", -1, SQLITE_STATIC);
+}
+
+static void run_fast_open_lazy_register_table_list(const char *zPath){
+  sqlite3 *db = 0;
+  int i;
+  char zSql[256];
+
+  removeDbFiles(zPath);
+  check("ptl_open_create", open_db(zPath, &db)==SQLITE_OK);
+  check("ptl_base_tbl", execSql(db,
+    "CREATE TABLE t_ok(id INTEGER PRIMARY KEY, val TEXT);"
+    "CREATE VIEW v_ok AS SELECT id, val FROM t_ok;")==SQLITE_OK);
+  /* Create 20 broken views (>16 stack buffer) referencing an unregistered fn. */
+  for(i=1; i<=20; i++){
+    snprintf(zSql, sizeof(zSql),
+      "CREATE VIEW v_bad_%02d AS SELECT missing_fn_%02d(val) FROM t_ok;", i, i);
+    check("ptl_create_bad_view", execSql(db, zSql)==SQLITE_OK);
+  }
+  sqlite3_close(db);
+  db = 0;
+
+  /* Reopen cold so every view starts with nCol==0. */
+  check("ptl_reopen", open_db(zPath, &db)==SQLITE_OK);
+  check("ptl_v_ok_ncol",
+        strcmp(queryScalarText(db,
+          "SELECT ncol FROM pragma_table_list WHERE name='v_ok'"), "2")==0);
+  check("ptl_bad_count",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_table_list "
+          "WHERE name LIKE 'v_bad_%' AND ncol=0"), "20")==0);
+  check("ptl_total_views",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_table_list WHERE type='view'"), "21")==0);
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+static void run_fast_open_lazy_register_vtabs(const char *zPath){
+  sqlite3 *db = 0;
+  sqlite3 *db2 = 0;
+  sqlite3_stmt *pStmt = 0;
+  char zUri[640];
+  int rc;
+
+  removeDbFiles(zPath);
+  check("lazy_open_1", open_db(zPath, &db)==SQLITE_OK);
+  /* All dolt_* SQL functions are builtins, keeping db->aFunc empty of them. */
+  check("lazy_builtin_fn_count",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_function_list "
+          "WHERE name LIKE 'dolt_%' AND builtin=0"), "0")==0);
+  check("lazy_builtin_fn_present",
+        atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_function_list "
+          "WHERE name LIKE 'dolt_%' AND builtin=1"))>=30);
+  check("lazy_engine_builtin",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "prolly")==0);
+  check("lazy_active_branch",
+        strcmp(queryScalarText(db, "SELECT active_branch()"), "main")==0);
+
+  /* User function override wins over builtin. */
+  rc = sqlite3_create_function(db, "dolt_version", 0, SQLITE_UTF8, 0,
+                               custom_dolt_version_override, 0, 0);
+  check("lazy_override_create", rc==SQLITE_OK);
+  check("lazy_override_call",
+        strcmp(queryScalarText(db, "SELECT dolt_version()"),
+               "custom_override_ver")==0);
+  /* Deleting a builtin hides it from resolution and PRAGMA function_list. */
+  rc = sqlite3_create_function_v2(db, "dolt_rebase_commit_check", 1,
+                                  SQLITE_UTF8, 0, 0, 0, 0, 0);
+  check("lazy_delete_builtin", rc==SQLITE_OK);
+  check("lazy_deleted_hidden_from_funclist",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_function_list "
+          "WHERE name='dolt_rebase_commit_check'"), "0")==0);
+  rc = sqlite3_prepare_v2(db, "SELECT dolt_rebase_commit_check('x')",
+                          -1, &pStmt, 0);
+  check("lazy_deleted_unresolvable", rc==SQLITE_ERROR);
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+
+  /* Create committed table t_cf and branches so fresh connections lazily
+  ** register dolt_conflicts_t_cf, dolt_workspace_t_cf, dolt_blame_t_cf, etc. */
+  check("lazy_cf_setup", execSql(db,
+    "CREATE TABLE t_cf(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO t_cf VALUES(1, 'base');"
+    "SELECT dolt_commit('-Am', 'base');"
+    "SELECT dolt_checkout('-b', 'other');"
+    "UPDATE t_cf SET v='theirs' WHERE id=1;"
+    "SELECT dolt_commit('-am', 'other');"
+    "SELECT dolt_checkout('main');"
+    "UPDATE t_cf SET v='ours' WHERE id=1;"
+    "SELECT dolt_commit('-am', 'ours');")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Fresh connection: direct queries on lazy dolt_* vtabs & dolt_conflicts_t_cf. */
+  check("lazy_open_2", open_db(zPath, &db2)==SQLITE_OK);
+  /* Verify lazy dolt_conflicts_t_cf works before any merge or module_list. */
+  check("lazy_dolt_conflicts_t_cf_empty",
+        strcmp(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_conflicts_t_cf"), "0")==0);
+  /* Trigger a conflict inside BEGIN and inspect dolt_conflicts_t_cf. */
+  check("lazy_merge_conflict_begin",
+        sqlite3_exec(db2, "BEGIN; SELECT dolt_merge('other');", 0, 0, 0)!=SQLITE_OK);
+  check("lazy_dolt_conflicts_t_cf_one",
+        strcmp(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_conflicts_t_cf"), "1")==0);
+  check("lazy_merge_conflict_rollback", execSql(db2, "ROLLBACK;")==SQLITE_OK);
+  rc = sqlite3_prepare_v2(db2, "SELECT * FROM dolt_conflicts_no_such_tbl",
+                          -1, &pStmt, 0);
+  check("lazy_dolt_conflicts_missing", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db2), "no such table")!=0);
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+  check("lazy_dolt_log",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_log"))>=2);
+  check("lazy_dolt_diff_t_cf",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_diff_t_cf"))>=1);
+  check("lazy_dolt_ignore",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_ignore"))>=0);
+  check("lazy_dolt_status",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_status"))>=0);
+  check("lazy_dolt_branches",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_branches"))>=2);
+  check("lazy_dolt_diff_stat",
+        atoi(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_diff_stat('HEAD~1','HEAD')"))>=1);
+  check("lazy_dolt_schemas",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_schemas"))>=0);
+  check("lazy_dolt_engine_stats",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_engine_stats"))>=1);
+  /* Join an active lazy vtab with pragma_module_list (must not clobber pEpoTab). */
+  check("lazy_join_module_list",
+        atoi(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_log JOIN pragma_module_list "
+          "WHERE pragma_module_list.name='dolt_conflicts_t_cf'"))>=1);
+  check("lazy_module_list_workspace",
+        strcmp(queryScalarText(db2,
+          "SELECT count(*) FROM pragma_module_list "
+          "WHERE name IN ('dolt_log','dolt_status','dolt_workspace_t_cf',"
+          "'dolt_blame_t_cf','dolt_conflicts_t_cf',"
+          "'dolt_constraint_violations_t_cf')"), "6")==0);
+  /* Eponymous-only dolt_log rejects CREATE VIRTUAL TABLE; creatable dolt_tags
+  ** succeeds and exercises vtab.c lazy lookup on create, connect, and integrity. */
+  check("lazy_create_vtab_epoonly_rejected",
+        sqlite3_exec(db2, "CREATE VIRTUAL TABLE vt_lazy_log USING dolt_log;",
+                     0, 0, 0)!=SQLITE_OK);
+  sqlite3_close(db2);
+  db2 = 0;
+
+  /* Fresh connection: CREATE VIRTUAL TABLE USING dolt_conflicts_t_cf (not yet in aModule),
+  ** then reopen fresh to exercise sqlite3VtabCallConnect + PRAGMA integrity_check. */
+  check("lazy_open_3", open_db(zPath, &db2)==SQLITE_OK);
+  check("lazy_create_vtab_dolt_cf",
+        execSql(db2, "CREATE VIRTUAL TABLE vt_lazy_cf USING dolt_conflicts_t_cf;")==SQLITE_OK);
+  sqlite3_close(db2);
+  db2 = 0;
+  /* Fresh connection 4: SELECT vt_lazy_cf FIRST (exercises vtab.c sqlite3VtabCallConnect). */
+  check("lazy_open_4", open_db(zPath, &db2)==SQLITE_OK);
+  check("lazy_reopen_vtab_select",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM vt_lazy_cf"))>=0);
+  sqlite3_close(db2);
+  db2 = 0;
+
+  /* Fresh connection 5: PRAGMA integrity_check FIRST (exercises pragma.c lazy lookup). */
+  check("lazy_open_5", open_db(zPath, &db2)==SQLITE_OK);
+  check("lazy_reopen_vtab_integrity",
+        strcmp(queryScalarText(db2, "PRAGMA integrity_check"), "ok")==0);
+  check("lazy_drop_vtab", execSql(db2, "DROP TABLE vt_lazy_cf;")==SQLITE_OK);
+  /* Exercise PRAGMA table_list with an active nonlocal rule. */
+  check("lazy_nonlocal_rule", execSql(db2,
+    "INSERT INTO dolt_nonlocal_tables VALUES('nl_cf','other','t_cf','immediate');")==SQLITE_OK);
+  check("lazy_nonlocal_ptl",
+        atoi(queryScalarText(db2,
+          "SELECT count(*) FROM pragma_table_list WHERE name='nl_cf'"))==1);
+  sqlite3_close(db2);
+  db2 = 0;
+
+  /* Stock SQLite file must reject VC vtabs but allow dolt_engine_stats. */
+  removeDbFiles(zPath);
+  snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+  rc = sqlite3_open_v2(zUri, &db,
+                       SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0);
+  check("lazy_stock_open", rc==SQLITE_OK);
+  check("lazy_stock_table", execSql(db,
+    "CREATE TABLE st(id INTEGER PRIMARY KEY); INSERT INTO st VALUES(7);")==SQLITE_OK);
+  rc = sqlite3_prepare_v2(db, "SELECT * FROM dolt_log", -1, &pStmt, 0);
+  check("lazy_stock_rejects_dolt_log", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db), "stock SQLite")!=0);
+  sqlite3_finalize(pStmt);
+  rc = sqlite3_prepare_v2(db, "SELECT * FROM dolt_ignore", -1, &pStmt, 0);
+  check("lazy_stock_rejects_dolt_ignore", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db), "stock SQLite")!=0);
+  sqlite3_finalize(pStmt);
+  rc = sqlite3_prepare_v2(db, "SELECT * FROM dolt_no_such_vtab", -1, &pStmt, 0);
+  check("lazy_stock_missing_dolt_vtab", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db), "no such table")!=0);
+  sqlite3_finalize(pStmt);
+  check("lazy_stock_allows_engine_stats",
+        atoi(queryScalarText(db, "SELECT count(*) FROM dolt_engine_stats"))>=1);
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+static void run_fast_open_lazy_register_probe(const char *zBase){
+  char zPath[544], zWal[560], zUri[640], zSql[640];
+  sqlite3 *db = 0;
+  FILE *fp;
+  int rc;
+
+  /* 1. Missing file without SQLITE_OPEN_CREATE fails with CANTOPEN. */
+  snprintf(zPath, sizeof(zPath), "%s_missing.db", zBase);
+  removeDbFiles(zPath);
+  rc = sqlite3_open_v2(zPath, &db, SQLITE_OPEN_READWRITE, 0);
+  check("probe_missing_nocreate", rc==SQLITE_CANTOPEN);
+  if( db ){ sqlite3_close(db); db = 0; }
+
+  /* 2. Empty 0-byte file opens cleanly as a fresh DoltLite store. */
+  snprintf(zPath, sizeof(zPath), "%s_empty.db", zBase);
+  removeDbFiles(zPath);
+  fp = fopen(zPath, "wb");
+  check("probe_empty_create", fp!=0);
+  if( fp ) fclose(fp);
+  check("probe_empty_open", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_empty_write", execSql(db,
+    "CREATE TABLE e(id INTEGER PRIMARY KEY); INSERT INTO e VALUES(1);")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  /* Reopen readonly + readwrite + attach second branch (shares pStoreOwner). */
+  check("probe_ro_open",
+        sqlite3_open_v2(zPath, &db, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+  check("probe_ro_read", strcmp(queryScalarText(db, "SELECT id FROM e"), "1")==0);
+  sqlite3_close(db);
+  db = 0;
+  check("probe_rw_reopen", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_branch_setup", execSql(db,
+    "SELECT dolt_commit('-Am', 'init'); SELECT dolt_branch('b2');")==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "ATTACH '%s/b2' AS br2;", zPath);
+  check("probe_attach_branch_shared_owner", execSql(db, zSql)==SQLITE_OK);
+  check("probe_attach_read", strcmp(queryScalarText(db, "SELECT id FROM br2.e"), "1")==0);
+  sqlite3_close(db);
+  db = 0;
+  removeDbFiles(zPath);
+
+  /* 3. Existing Stock SQLite file detected via fused probe. */
+  snprintf(zPath, sizeof(zPath), "%s_sqlite.db", zBase);
+  removeDbFiles(zPath);
+  snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+  check("probe_sq_create",
+        sqlite3_open_v2(zUri, &db,
+          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+  check("probe_sq_write", execSql(db,
+    "CREATE TABLE s(x INT); INSERT INTO s VALUES(42);")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  check("probe_sq_reopen", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_sq_engine",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "orig")==0);
+  check("probe_sq_val", strcmp(queryScalarText(db, "SELECT x FROM s"), "42")==0);
+  sqlite3_close(db);
+  db = 0;
+  removeDbFiles(zPath);
+
+  /* 4. Torn SQLite file (32 zero bytes + valid SQLite WAL magic sidecar) -> orig.
+  ** Create a real SQLite WAL DB (keep WAL via SQLITE_FCNTL_PERSIST_WAL), then
+  ** tear page 1's magic so the fused probe must detect the -wal sidecar. */
+  snprintf(zPath, sizeof(zPath), "%s_torn.db", zBase);
+  snprintf(zWal, sizeof(zWal), "%s-wal", zPath);
+  removeDbFiles(zPath);
+  remove(zWal);
+  snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+  check("probe_torn_create",
+        sqlite3_open_v2(zUri, &db,
+          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+  {
+    int persist = 1;
+    sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
+  }
+  check("probe_torn_wal_setup", execSql(db,
+    "PRAGMA journal_mode=WAL;"
+    "CREATE TABLE torn_t(x INT);"
+    "INSERT INTO torn_t VALUES(99);")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  {
+    unsigned char zeros[16];
+    memset(zeros, 0, sizeof(zeros));
+    fp = fopen(zPath, "r+b");
+    check("probe_torn_corrupt_hdr",
+          fp!=0 && fwrite(zeros, 1, sizeof(zeros), fp)==sizeof(zeros));
+    if( fp ) fclose(fp);
+  }
+  check("probe_torn_open", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_torn_routes_orig",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "orig")==0);
+  check("probe_torn_recovers_row",
+        strcmp(queryScalarText(db, "SELECT x FROM torn_t"), "99")==0);
+  sqlite3_close(db);
+  db = 0;
+  remove(zWal);
+  removeDbFiles(zPath);
+  /* 5. Shared-memory URI open + directory open + hard-link readonly open. */
+  check("probe_shared_mem_open",
+        sqlite3_open_v2("file:/fast_open_shared_mem?mode=memory&cache=shared", &db,
+          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+  check("probe_shared_mem_ok",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "prolly")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Empty readonly handle adopts Stock SQLite when peer writes SQLite file. */
+  snprintf(zPath, sizeof(zPath), "%s_empty_ro.db", zBase);
+  removeDbFiles(zPath);
+  fp = fopen(zPath, "wb");
+  check("probe_empty_ro_touch", fp!=0);
+  if( fp ) fclose(fp);
+  check("probe_empty_ro_open",
+        sqlite3_open_v2(zPath, &db, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+  {
+    sqlite3 *dbSq = 0;
+    snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+    check("probe_empty_ro_peer_sq",
+          sqlite3_open_v2(zUri, &dbSq,
+            SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+    check("probe_empty_ro_peer_write", execSql(dbSq,
+      "CREATE TABLE adopted(v INT); INSERT INTO adopted VALUES(55);")==SQLITE_OK);
+    sqlite3_close(dbSq);
+  }
+  check("probe_empty_ro_adopts",
+        strcmp(queryScalarText(db, "SELECT v FROM adopted"), "55")==0);
+  sqlite3_close(db);
+  db = 0;
+  removeDbFiles(zPath);
+
+#ifndef _WIN32
+  /* Hard-linked store opens read-only via csOpenLoadExistingStore; directory
+  ** open fails CANTOPEN; unreadable file with doltlite_engine=sqlite stays non-empty. */
+  {
+    char zLink[544], zDir[544], zUnr[544];
+    snprintf(zPath, sizeof(zPath), "%s_hlink.db", zBase);
+    snprintf(zLink, sizeof(zLink), "%s_hlink2.db", zBase);
+    snprintf(zDir, sizeof(zDir), "%s_dir", zBase);
+    snprintf(zUnr, sizeof(zUnr), "%s_unr.db", zBase);
+    removeDbFiles(zPath);
+    remove(zLink);
+    rmdir(zDir);
+    chmod(zUnr, 0600);
+    removeDbFiles(zUnr);
+    check("probe_hlink_create", open_db(zPath, &db)==SQLITE_OK);
+    check("probe_hlink_write", execSql(db,
+      "CREATE TABLE hl(id INT PRIMARY KEY); INSERT INTO hl VALUES(3);")==SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+    check("probe_hlink_link", link(zPath, zLink)==0);
+    check("probe_hlink_open", open_db(zPath, &db)==SQLITE_OK);
+    check("probe_hlink_readonly", sqlite3_db_readonly(db, "main")==1);
+    sqlite3_close(db);
+    db = 0;
+    remove(zLink);
+    removeDbFiles(zPath);
+
+    check("probe_dir_mkdir", mkdir(zDir, 0700)==0);
+    rc = sqlite3_open_v2(zDir, &db, SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE, 0);
+    check("probe_dir_cantopen", rc==SQLITE_CANTOPEN);
+    if( db ){ sqlite3_close(db); db = 0; }
+    rmdir(zDir);
+
+    fp = fopen(zUnr, "wb");
+    check("probe_unr_create", fp!=0);
+    if( fp ) fclose(fp);
+    if( chmod(zUnr, 0000)==0 && geteuid()!=0 ){
+      snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zUnr);
+      rc = sqlite3_open_v2(zUri, &db,
+            SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0);
+      check("probe_unr_sqlite_uri_cantopen", rc!=SQLITE_OK);
+      if( db ){ sqlite3_close(db); db = 0; }
+    }
+    chmod(zUnr, 0600);
+    removeDbFiles(zUnr);
+  }
+#endif
+}
+
+static void run_fast_open_lazy_register(void){
+  char zPath[512];
+  printf("=== Fast Cold Open, Lazy Registration & PRAGMA table_list Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "fast_open_ptl");
+  run_fast_open_lazy_register_table_list(zPath);
+  make_dbpath(zPath, sizeof(zPath), "fast_open_lazy");
+  run_fast_open_lazy_register_vtabs(zPath);
+  make_dbpath(zPath, sizeof(zPath), "fast_open_probe");
+  run_fast_open_lazy_register_probe(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -28049,7 +28449,8 @@ static const RegressionCase aCases[] = {
   { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve },
   { "fts5_nested_read_keeps_snapshot", "FTS5 Nested Read Keeps Snapshot Test", run_fts5_nested_read_keeps_snapshot },
   { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
-  { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix }
+  { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
+  { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register }
 };
 
 static int run_case_by_name(const char *zName){

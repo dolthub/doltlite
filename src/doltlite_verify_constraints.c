@@ -364,9 +364,10 @@ cleanup:
   doltliteCmdArgsClear(&args);
 }
 
-int doltliteVerifyConstraintsRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_verify_constraints", -1,
-                                 doltVerifyConstraintsFunc);
+void doltliteVerifyConstraintsRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_verify_constraints", -1,
+                                     doltVerifyConstraintsFunc);
 }
 
 #endif

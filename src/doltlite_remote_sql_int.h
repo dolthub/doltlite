@@ -70,9 +70,10 @@ int parseRemoteBranchNames(
   int *pnNames
 );
 int fetchSpecNamePresent(char **azNames, int nNames, const char *zBranch);
-int doltliteRemoteSyncSqlRegister(sqlite3 *db);
+void doltliteRemoteSyncSqlRegisterBuiltins(void);
 
 #ifdef DOLTLITE_HAVE_AUTH
+void doltliteCredsSqlRegisterBuiltins(void);
 int doltliteCredsSqlRegister(sqlite3 *db);
 #endif
 
