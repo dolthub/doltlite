@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <limits.h>
 
 #define CS_INDEX_WINDOW_MIN 4096
@@ -21,6 +22,129 @@
 #define CS_INDEX_DIR_MIN 64
 #define CS_INDEX_DIR_EAGER_MIN 1024
 #define CS_INDEX_DIR_WARMUP 4
+
+/* Immutable refcounted ChunkIndexEntry (+ optional Bloom + prefix Dir) buffer
+** shared across same-process peers via csTailCache (SQLITE_MUTEX_STATIC_APP2). */
+typedef struct CsSharedIndexBuf CsSharedIndexBuf;
+struct CsSharedIndexBuf {
+  CsSharedIndexBuf *pNext, *pPrev;
+  int nRef, nEntries;
+  u64 *aBloom;
+  u32 nBloomMask;
+  u64 bloomTag;
+  u32 *aDir;
+  ChunkIndexEntry aEntries[1];
+};
+
+static CsSharedIndexBuf *gSharedIndexBufHead = 0;
+static int gSharedIndexBufCount = 0;
+
+static SQLITE_INLINE int csSharedBufAnyLive(void){
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_load_n(&gSharedIndexBufCount, __ATOMIC_ACQUIRE) > 0;
+#else
+  return 1;
+#endif
+}
+
+static CsSharedIndexBuf *csSharedBufFindLocked(const ChunkIndexEntry *aIndex){
+  CsSharedIndexBuf *p;
+  if( !aIndex ) return 0;
+  for(p = gSharedIndexBufHead; p; p = p->pNext){
+    if( p->aEntries==aIndex ) return p;
+  }
+  return 0;
+}
+
+static void csSharedBufLinkLocked(CsSharedIndexBuf *pBuf){
+  pBuf->pPrev = 0; pBuf->pNext = gSharedIndexBufHead;
+  if( gSharedIndexBufHead ) gSharedIndexBufHead->pPrev = pBuf;
+  gSharedIndexBufHead = pBuf;
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(&gSharedIndexBufCount, gSharedIndexBufCount + 1, __ATOMIC_RELEASE);
+#else
+  gSharedIndexBufCount++;
+#endif
+}
+
+static void csSharedBufReleaseLocked(CsSharedIndexBuf *pBuf){
+  if( !pBuf ) return;
+  assert( pBuf->nRef > 0 );
+  if( --pBuf->nRef == 0 ){
+    if( pBuf->pPrev ) pBuf->pPrev->pNext = pBuf->pNext;
+    else gSharedIndexBufHead = pBuf->pNext;
+    if( pBuf->pNext ) pBuf->pNext->pPrev = pBuf->pPrev;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&gSharedIndexBufCount, gSharedIndexBufCount - 1, __ATOMIC_RELEASE);
+#else
+    gSharedIndexBufCount--;
+#endif
+    sqlite3_free(pBuf);
+  }
+}
+
+static int csIndexPtrIsShared(const ChunkIndexEntry *aIndex, const void *ptr){
+  sqlite3_mutex *pMtx;
+  CsSharedIndexBuf *pBuf;
+  int bShared;
+  if( !ptr || !aIndex || !csSharedBufAnyLive() ) return 0;
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  pBuf = csSharedBufFindLocked(aIndex);
+  bShared = (pBuf!=0 && (pBuf->aBloom==ptr || pBuf->aDir==ptr));
+  sqlite3_mutex_leave(pMtx);
+  return bShared;
+}
+
+static int csIndexAttachSharedAux(ChunkIndex *idx, int bBloom, int bDir){
+  sqlite3_mutex *pMtx;
+  CsSharedIndexBuf *pBuf;
+  int bAttached = 0;
+  if( !idx->aIndex || !csSharedBufAnyLive() ) return 0;
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  pBuf = csSharedBufFindLocked(idx->aIndex);
+  if( pBuf && pBuf->nEntries==idx->nIndex ){
+    if( bBloom && pBuf->aBloom ){
+      idx->aBloom = pBuf->aBloom; idx->nBloomMask = pBuf->nBloomMask;
+      idx->pBloomFor = pBuf->aEntries; idx->nBloomFor = pBuf->nEntries;
+      idx->bloomTag = pBuf->bloomTag; bAttached = 1;
+    }
+    if( bDir && pBuf->aDir ){
+      idx->aDir = pBuf->aDir; idx->pDirFor = pBuf->aEntries;
+      idx->nDirFor = pBuf->nEntries; bAttached = 1;
+    }
+  }
+  sqlite3_mutex_leave(pMtx);
+  return bAttached;
+}
+
+void csIndexReleaseShared(ChunkIndex *idx){
+  sqlite3_mutex *pMtx;
+  CsSharedIndexBuf *pBuf;
+  if( !idx->aIndex || !csSharedBufAnyLive() ) return;
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  pBuf = csSharedBufFindLocked(idx->aIndex);
+  if( pBuf ){
+    if( idx->aBloom==pBuf->aBloom ){
+      idx->aBloom = 0; idx->nBloomMask = 0; idx->pBloomFor = 0;
+      idx->nBloomFor = 0; idx->bloomTag = 0;
+    }
+    if( idx->aDir==pBuf->aDir ){
+      idx->aDir = 0; idx->pDirFor = 0; idx->nDirFor = 0;
+    }
+    csSharedBufReleaseLocked(pBuf);
+    idx->aIndex = 0; idx->nIndex = 0;
+  }
+  sqlite3_mutex_leave(pMtx);
+}
+
+static void csIndexFreeEntries(ChunkIndex *idx){
+  if( !idx->aIndex ) return;
+  csIndexReleaseShared(idx);
+  if( idx->aIndex ){ sqlite3_free(idx->aIndex); idx->aIndex = 0; idx->nIndex = 0; }
+}
 
 static SQLITE_INLINE int csHashCmpTail(const ProllyHash *a, const ProllyHash *b){
   u64 wa = PROLLY_GET_BE64(a->data + 8);
@@ -46,46 +170,31 @@ static SQLITE_INLINE u32 csIndexDirBucket(const ProllyHash *pHash){
 }
 
 static void csIndexDirFree(ChunkIndex *idx){
-  sqlite3_free(idx->aDir);
-  idx->aDir = 0;
-  idx->pDirFor = 0;
-  idx->nDirFor = 0;
+  if( idx->aDir && !csIndexPtrIsShared(idx->aIndex, idx->aDir) ) sqlite3_free(idx->aDir);
+  idx->aDir = 0; idx->pDirFor = 0; idx->nDirFor = 0;
 }
 
-static void csIndexDirInvalidate(ChunkIndex *idx){
-  idx->pDirFor = 0;
-  idx->nDirFor = 0;
-}
+static void csIndexDirInvalidate(ChunkIndex *idx){ idx->pDirFor = 0; idx->nDirFor = 0; }
 
 static void csIndexDirRebuild(ChunkIndex *idx){
   u32 *aDir;
   int i, n = idx->nIndex;
   u32 b;
-  if( n < CS_INDEX_DIR_MIN ){
-    csIndexDirFree(idx);
-    return;
-  }
+  if( n < CS_INDEX_DIR_MIN ){ csIndexDirFree(idx); return; }
+  if( idx->aDir && csIndexPtrIsShared(idx->aIndex, idx->aDir) ) idx->aDir = 0;
+  if( !idx->aDir && csIndexAttachSharedAux(idx, 0, 1) ) return;
   aDir = idx->aDir;
   if( !aDir ){
     sqlite3BeginBenignMalloc();
     aDir = (u32*)sqlite3_malloc64((u64)(CS_INDEX_DIR_SIZE + 1) * sizeof(u32));
     sqlite3EndBenignMalloc();
-    if( !aDir ){
-      idx->pDirFor = idx->aIndex;
-      idx->nDirFor = n;
-      return;
-    }
+    if( !aDir ){ idx->pDirFor = idx->aIndex; idx->nDirFor = n; return; }
     idx->aDir = aDir;
   }
   memset(aDir, 0, (CS_INDEX_DIR_SIZE + 1) * sizeof(u32));
-  for(i=0; i<n; i++){
-    aDir[csIndexDirBucket(&idx->aIndex[i].hash) + 1]++;
-  }
-  for(b=1; b<=CS_INDEX_DIR_SIZE; b++){
-    aDir[b] += aDir[b - 1];
-  }
-  idx->pDirFor = idx->aIndex;
-  idx->nDirFor = n;
+  for(i=0; i<n; i++) aDir[csIndexDirBucket(&idx->aIndex[i].hash) + 1]++;
+  for(b=1; b<=CS_INDEX_DIR_SIZE; b++) aDir[b] += aDir[b - 1];
+  idx->pDirFor = idx->aIndex; idx->nDirFor = n;
 }
 
 static SQLITE_INLINE u64 csBloomReadU64(const u8 *p){
@@ -132,28 +241,23 @@ static u32 csBloomWordsFor(int nIdx){
 }
 
 static void csIndexBloomFree(ChunkIndex *idx){
-  sqlite3_free(idx->aBloom);
-  idx->aBloom = 0;
-  idx->nBloomMask = 0;
-  idx->pBloomFor = 0;
-  idx->nBloomFor = 0;
-  idx->bloomTag = 0;
+  if( idx->aBloom && !csIndexPtrIsShared(idx->aIndex, idx->aBloom) ) sqlite3_free(idx->aBloom);
+  idx->aBloom = 0; idx->nBloomMask = 0; idx->pBloomFor = 0; idx->nBloomFor = 0; idx->bloomTag = 0;
 }
 
 static void csIndexBloomInvalidate(ChunkIndex *idx){
-  idx->pBloomFor = 0;
-  idx->nBloomFor = 0;
-  idx->bloomTag = 0;
+  idx->pBloomFor = 0; idx->nBloomFor = 0; idx->bloomTag = 0;
 }
 
 static void csIndexBloomRebuild(ChunkIndex *idx){
   u32 nWords = csBloomWordsFor(idx->nIndex);
   u64 *aBloom;
   int i;
-  if( nWords==0 ){
-    csIndexBloomFree(idx);
-    return;
+  if( nWords==0 ){ csIndexBloomFree(idx); return; }
+  if( idx->aBloom && csIndexPtrIsShared(idx->aIndex, idx->aBloom) ){
+    idx->aBloom = 0; idx->nBloomMask = 0;
   }
+  if( !idx->aBloom && csIndexAttachSharedAux(idx, 1, 0) ) return;
   if( idx->aBloom && idx->nBloomMask == nWords - 1 ){
     memset(idx->aBloom, 0, (size_t)nWords * sizeof(u64));
     aBloom = idx->aBloom;
@@ -163,31 +267,21 @@ static void csIndexBloomRebuild(ChunkIndex *idx){
     sqlite3EndBenignMalloc();
     if( !aBloom ){
       csIndexBloomFree(idx);
-      idx->pBloomFor = idx->aIndex;
-      idx->nBloomFor = idx->nIndex;
+      idx->pBloomFor = idx->aIndex; idx->nBloomFor = idx->nIndex;
       return;
     }
     sqlite3_free(idx->aBloom);
-    idx->aBloom = aBloom;
-    idx->nBloomMask = nWords - 1;
+    idx->aBloom = aBloom; idx->nBloomMask = nWords - 1;
   }
-  for(i=0; i<idx->nIndex; i++){
-    csIndexBloomAddHash(aBloom, idx->nBloomMask, &idx->aIndex[i].hash);
-  }
-  idx->pBloomFor = idx->aIndex;
-  idx->nBloomFor = idx->nIndex;
+  for(i=0; i<idx->nIndex; i++) csIndexBloomAddHash(aBloom, idx->nBloomMask, &idx->aIndex[i].hash);
+  idx->pBloomFor = idx->aIndex; idx->nBloomFor = idx->nIndex;
   idx->bloomTag = csIndexBloomTag(idx->aIndex, idx->nIndex);
 }
 
-static SQLITE_INLINE int csIndexBloomMayContain(
-  ChunkIndex *idx,
-  const ProllyHash *pHash
-){
+static SQLITE_INLINE int csIndexBloomMayContain(ChunkIndex *idx, const ProllyHash *pHash){
   u64 w0, w1, mask;
   if( idx->nIndex < CS_INDEX_BLOOM_MIN ) return 1;
-  if( idx->pBloomFor!=idx->aIndex || idx->nBloomFor!=idx->nIndex ){
-    csIndexBloomRebuild(idx);
-  }
+  if( idx->pBloomFor!=idx->aIndex || idx->nBloomFor!=idx->nIndex ) csIndexBloomRebuild(idx);
   if( !idx->aBloom ) return 1;
   w0 = csBloomReadU64(pHash->data);
   w1 = csBloomReadU64(pHash->data + 8);
@@ -196,34 +290,25 @@ static SQLITE_INLINE int csIndexBloomMayContain(
 }
 
 static void csIndexBloomOnMerge(
-  ChunkIndex *idx,
-  const ChunkIndexEntry *aPending,
-  int nPending,
-  const ChunkIndexEntry *aMerged,
-  int nMerged
+  ChunkIndex *idx, const ChunkIndexEntry *aPending, int nPending,
+  const ChunkIndexEntry *aMerged, int nMerged
 ){
   u32 nNeedWords;
   int i;
-  if( !idx->aBloom ){
-    csIndexBloomInvalidate(idx);
-    return;
+  if( !idx->aBloom ){ csIndexBloomInvalidate(idx); return; }
+  if( csIndexPtrIsShared(idx->aIndex, idx->aBloom) ){
+    idx->aBloom = 0; idx->nBloomMask = 0; csIndexBloomInvalidate(idx); return;
   }
-  if( idx->pBloomFor!=idx->aIndex
-   || idx->nBloomFor!=idx->nIndex
+  if( idx->pBloomFor!=idx->aIndex || idx->nBloomFor!=idx->nIndex
    || idx->bloomTag!=csIndexBloomTag(idx->aIndex, idx->nIndex) ){
-    csIndexBloomInvalidate(idx);
-    return;
+    csIndexBloomInvalidate(idx); return;
   }
   nNeedWords = csBloomWordsFor(nMerged);
   if( nNeedWords==0 || (u32)nMerged > (idx->nBloomMask + 1) * 5 ){
-    csIndexBloomInvalidate(idx);
-    return;
+    csIndexBloomInvalidate(idx); return;
   }
-  for(i=0; i<nPending; i++){
-    csIndexBloomAddHash(idx->aBloom, idx->nBloomMask, &aPending[i].hash);
-  }
-  idx->pBloomFor = aMerged;
-  idx->nBloomFor = nMerged;
+  for(i=0; i<nPending; i++) csIndexBloomAddHash(idx->aBloom, idx->nBloomMask, &aPending[i].hash);
+  idx->pBloomFor = aMerged; idx->nBloomFor = nMerged;
   idx->bloomTag = csIndexBloomTag(aMerged, nMerged);
 }
 
@@ -241,6 +326,9 @@ void csIndexCacheFree(ChunkStore *cs){
   csIndexPageCacheFree(cs);
   csIndexBloomFree(&cs->index);
   csIndexDirFree(&cs->index);
+  if( cs->file.pFile==0 ){
+    csIndexReleaseShared(&cs->index);
+  }
 }
 
 i64 csIndexCacheSetBudget(ChunkStore *cs, i64 nByte){
@@ -392,47 +480,47 @@ void chunkIndexSetMetadata(ChunkIndex *idx, int nChunks, i64 iOffset, i64 nSize)
 }
 
 void chunkIndexReplaceEntries(ChunkIndex *idx, ChunkIndexEntry *aNew, int nNew){
-  int bKeepBloom;
-  assert( idx!=0 );
-  assert( nNew>=0 );
-  assert( nNew==0 || aNew!=0 );
+  int bKeepBloom, bShBloom, bShDir;
+  assert( idx!=0 && nNew>=0 && (nNew==0 || aNew!=0) );
+  bShBloom = csIndexPtrIsShared(idx->aIndex, idx->aBloom);
+  bShDir = csIndexPtrIsShared(idx->aIndex, idx->aDir);
   bKeepBloom = (idx->aBloom!=0 && aNew!=0 && nNew>=CS_INDEX_BLOOM_MIN
-                && aNew!=idx->aIndex
+                && aNew!=idx->aIndex && !bShBloom
                 && idx->pBloomFor==aNew && idx->nBloomFor==nNew
                 && idx->bloomTag==csIndexBloomTag(aNew, nNew));
-  sqlite3_free(idx->aIndex);
-  idx->aIndex = aNew;
-  idx->nIndex = nNew;
-  memset(&idx->lazy, 0, sizeof(idx->lazy));
   if( !bKeepBloom ){
-    if( nNew < CS_INDEX_BLOOM_MIN ){
-      csIndexBloomFree(idx);
-    }else{
-      csIndexBloomInvalidate(idx);
-    }
+    if( nNew<CS_INDEX_BLOOM_MIN || bShBloom ) csIndexBloomFree(idx);
+    else csIndexBloomInvalidate(idx);
   }
-  if( nNew < CS_INDEX_DIR_MIN ){
-    csIndexDirFree(idx);
-  }else{
-    csIndexDirInvalidate(idx);
+  if( nNew<CS_INDEX_DIR_MIN || bShDir ) csIndexDirFree(idx);
+  else csIndexDirInvalidate(idx);
+  csIndexFreeEntries(idx);
+  idx->aIndex = aNew; idx->nIndex = nNew;
+  memset(&idx->lazy, 0, sizeof(idx->lazy));
+}
+
+void csIndexReplaceMergedEntries(ChunkIndex *idx, ChunkIndexEntry *aNew, int nNew){
+  assert( idx!=0 && nNew>=0 && (nNew==0 || aNew!=0) );
+  if( csIndexPtrIsShared(idx->aIndex, idx->aBloom) ){
+    idx->aBloom = 0; idx->nBloomMask = 0; csIndexBloomInvalidate(idx);
   }
+  if( csIndexPtrIsShared(idx->aIndex, idx->aDir) ){
+    idx->aDir = 0; csIndexDirInvalidate(idx);
+  }
+  csIndexFreeEntries(idx);
+  idx->aIndex = aNew; idx->nIndex = nNew;
 }
 
 static SQLITE_INLINE int csBSearchIndexRange(
-  const ChunkIndexEntry *aIdx,
-  int lo,
-  int hi,
-  const ProllyHash *pHash
+  const ChunkIndexEntry *aIdx, int lo, int hi, const ProllyHash *pHash
 ){
   u64 k0 = PROLLY_GET_BE64(pHash->data);
   while( lo <= hi ){
     int mid = lo + ((hi - lo) >> 1);
     u64 m0 = PROLLY_GET_BE64(aIdx[mid].hash.data);
-    if( m0 < k0 ){
-      lo = mid + 1;
-    }else if( m0 > k0 ){
-      hi = mid - 1;
-    }else{
+    if( m0 < k0 ) lo = mid + 1;
+    else if( m0 > k0 ) hi = mid - 1;
+    else{
       int cmp = csHashCmpTail(&aIdx[mid].hash, pHash);
       if( cmp == 0 ) return mid;
       if( cmp < 0 ) lo = mid + 1;
@@ -442,24 +530,18 @@ static SQLITE_INLINE int csBSearchIndexRange(
   return -1;
 }
 
-static SQLITE_INLINE int csIndexSearchDir(
-  ChunkIndex *idx,
-  const ProllyHash *pHash
-){
+static SQLITE_INLINE int csIndexSearchDir(ChunkIndex *idx, const ProllyHash *pHash){
   if( idx->nIndex >= CS_INDEX_DIR_MIN ){
     if( idx->pDirFor!=idx->aIndex || idx->nDirFor!=idx->nIndex ){
       if( idx->nIndex < CS_INDEX_DIR_EAGER_MIN && idx->pDirFor==0 ){
         idx->nDirFor--;
-        if( idx->nDirFor > -CS_INDEX_DIR_WARMUP ){
-          return csSearchIndex(idx->aIndex, idx->nIndex, pHash);
-        }
+        if( idx->nDirFor > -CS_INDEX_DIR_WARMUP ) return csSearchIndex(idx->aIndex, idx->nIndex, pHash);
       }
       csIndexDirRebuild(idx);
     }
     if( idx->aDir ){
       u32 b = csIndexDirBucket(pHash);
-      int lo = (int)idx->aDir[b];
-      int hi = (int)idx->aDir[b + 1] - 1;
+      int lo = (int)idx->aDir[b], hi = (int)idx->aDir[b + 1] - 1;
       if( lo > hi ) return -1;
       return csBSearchIndexRange(idx->aIndex, lo, hi, pHash);
     }
@@ -467,19 +549,9 @@ static SQLITE_INLINE int csIndexSearchDir(
   return csSearchIndex(idx->aIndex, idx->nIndex, pHash);
 }
 
-int csSearchIndex(
-  const ChunkIndexEntry *aIdx,
-  int nIdx,
-  const ProllyHash *pHash
-){
-  int lo = 0;
-  int hi = nIdx - 1;
-  int outerLo = 0;
-  int outerHi = nIdx - 1;
-  int idx;
-  assert( pHash!=0 );
-  assert( nIdx>=0 );
-  assert( nIdx==0 || aIdx!=0 );
+int csSearchIndex(const ChunkIndexEntry *aIdx, int nIdx, const ProllyHash *pHash){
+  int lo = 0, hi = nIdx - 1, outerLo = 0, outerHi = nIdx - 1, idx;
+  assert( pHash!=0 && nIdx>=0 && (nIdx==0 || aIdx!=0) );
   if( nIdx>=CS_INDEX_WINDOW_MIN ){
     int margin = nIdx/CS_INDEX_WINDOW_MARGIN_DIV + 1;
     int bucket = pHash->data[0];
@@ -487,8 +559,7 @@ int csSearchIndex(
     hi = (int)(((i64)(bucket + 1) * nIdx) >> 8) + margin;
     if( lo<0 ) lo = 0;
     if( hi>=nIdx ) hi = nIdx - 1;
-    outerLo = lo;
-    outerHi = hi;
+    outerLo = lo; outerHi = hi;
   }
   idx = csBSearchIndexRange(aIdx, lo, hi, pHash);
   if( idx>=0 || nIdx<CS_INDEX_WINDOW_MIN ) return idx;
@@ -634,45 +705,25 @@ void csIndexInstallFlat(ChunkIndex *p){
   p->lazy.nEntries = p->lazy.aRun[0].nEntries;
 }
 
-static int csLazyPageShape(
-  const u8 *aBody,
-  int nBody,
-  u32 *pMagic,
-  int *pnCell,
-  int *pnCellSize
-){
-  u32 magic;
-  u32 nCell;
+static int csLazyPageShape(const u8 *aBody, int nBody, u32 *pMagic, int *pnCell, int *pnCellSize){
+  u32 magic, nCell;
   int nCellSize;
   if( nBody<CS_INDEX_PAGE_HEADER_SIZE ) return SQLITE_CORRUPT;
   magic = CS_READ_U32(aBody);
   nCell = CS_READ_U32(aBody+4);
-  nCellSize = magic==CS_INDEX_PAGE_LEAF_MAGIC
-            ? CHUNK_INDEX_ENTRY_SIZE
+  nCellSize = magic==CS_INDEX_PAGE_LEAF_MAGIC ? CHUNK_INDEX_ENTRY_SIZE
             : magic==CS_INDEX_PAGE_INTERNAL_MAGIC ? CS_INDEX_CHILD_SIZE : 0;
   if( nCellSize==0 || nCell==0 || nCell>(u32)INT_MAX
    || (i64)CS_INDEX_PAGE_HEADER_SIZE+(i64)nCell*nCellSize!=nBody ){
     return SQLITE_CORRUPT;
   }
-  *pMagic = magic;
-  *pnCell = (int)nCell;
-  *pnCellSize = nCellSize;
+  *pMagic = magic; *pnCell = (int)nCell; *pnCellSize = nCellSize;
   return SQLITE_OK;
 }
 
-static int csLazyPageMaxHash(
-  const u8 *aBody,
-  u32 magic,
-  int nCell,
-  ProllyHash *pMax
-){
-  const u8 *p;
-  if( magic==CS_INDEX_PAGE_LEAF_MAGIC ){
-    p = aBody+CS_INDEX_PAGE_HEADER_SIZE
-      +(nCell-1)*CHUNK_INDEX_ENTRY_SIZE;
-  }else{
-    p = aBody+CS_INDEX_PAGE_HEADER_SIZE+(nCell-1)*CS_INDEX_CHILD_SIZE;
-  }
+static int csLazyPageMaxHash(const u8 *aBody, u32 magic, int nCell, ProllyHash *pMax){
+  const u8 *p = aBody + CS_INDEX_PAGE_HEADER_SIZE + (nCell-1)
+              * (magic==CS_INDEX_PAGE_LEAF_MAGIC ? CHUNK_INDEX_ENTRY_SIZE : CS_INDEX_CHILD_SIZE);
   memcpy(pMax->data, p, PROLLY_HASH_SIZE);
   return SQLITE_OK;
 }
@@ -917,24 +968,13 @@ static int csRunLookup(
   return SQLITE_CORRUPT;
 }
 
-int csIndexLookup(
-  ChunkStore *cs,
-  const ProllyHash *pHash,
-  ChunkIndexEntry *pEntry,
-  int *pFound
-){
+int csIndexLookup(ChunkStore *cs, const ProllyHash *pHash, ChunkIndexEntry *pEntry, int *pFound){
   ChunkIndexLazy *pLazy = &cs->index.lazy;
-  int idx;
-  int i;
-
+  int idx, i;
   *pFound = 0;
   if( cs->index.nIndex > 0 && csIndexBloomMayContain(&cs->index, pHash) ){
     idx = csIndexSearchDir(&cs->index, pHash);
-    if( idx>=0 ){
-      *pEntry = cs->index.aIndex[idx];
-      *pFound = 1;
-      return SQLITE_OK;
-    }
+    if( idx>=0 ){ *pEntry = cs->index.aIndex[idx]; *pFound = 1; return SQLITE_OK; }
   }
   if( !pLazy->active ) return SQLITE_OK;
   if( !cs->file.pFile ) return SQLITE_CANTOPEN;
@@ -946,50 +986,26 @@ int csIndexLookup(
   return SQLITE_OK;
 }
 
-int csIndexLookupDirect(
-  ChunkStore *cs,
-  const ProllyHash *pHash,
-  ChunkIndexEntry *pEntry,
-  int *pFound
-){
+int csIndexLookupDirect(ChunkStore *cs, const ProllyHash *pHash, ChunkIndexEntry *pEntry, int *pFound){
   *pFound = 0;
   if( cs->index.nIndex > 0 ){
     int idx = csIndexSearchDir(&cs->index, pHash);
-    if( idx>=0 ){
-      *pEntry = cs->index.aIndex[idx];
-      *pFound = 1;
-      return SQLITE_OK;
-    }
+    if( idx>=0 ){ *pEntry = cs->index.aIndex[idx]; *pFound = 1; return SQLITE_OK; }
   }
-  if( cs->index.lazy.active ){
-    return csIndexLookup(cs, pHash, pEntry, pFound);
-  }
+  if( cs->index.lazy.active ) return csIndexLookup(cs, pHash, pEntry, pFound);
   return SQLITE_OK;
 }
 
 static int csCollectLazyPage(
-  ChunkStore *cs,
-  const ChunkIndexRun *pRun,
-  i64 iOffset,
-  int nBody,
-  const ProllyHash *pHash,
-  i64 iLimit,
-  const ProllyHash *pExpectedMax,
-  ChunkIndexEntry *aOut,
-  int nOut,
-  int *pPos,
-  int depth,
-  ProllyHash *pLast,
-  CsIndexVisitor xVisit,
-  void *pCtx
+  ChunkStore *cs, const ChunkIndexRun *pRun, i64 iOffset, int nBody,
+  const ProllyHash *pHash, i64 iLimit, const ProllyHash *pExpectedMax,
+  ChunkIndexEntry *aOut, int nOut, int *pPos, int depth, ProllyHash *pLast,
+  CsIndexVisitor xVisit, void *pCtx
 ){
   u8 *aBody = 0;
   u32 magic;
-  int nCell;
-  int nCellSize;
+  int nCell, nCellSize, i, rc;
   ProllyHash pageMax;
-  int i;
-  int rc;
 
   if( depth>=32 ) return SQLITE_CORRUPT;
   rc = csReadLazyPage(cs, pRun, iOffset, nBody, pHash, iLimit, 0, &aBody);
@@ -998,50 +1014,35 @@ static int csCollectLazyPage(
   if( rc!=SQLITE_OK ) goto collect_done;
   csLazyPageMaxHash(aBody, magic, nCell, &pageMax);
   if( pExpectedMax && prollyHashCompare(&pageMax, pExpectedMax)!=0 ){
-    rc = SQLITE_CORRUPT;
-    goto collect_done;
+    rc = SQLITE_CORRUPT; goto collect_done;
   }
-
   if( magic==CS_INDEX_PAGE_LEAF_MAGIC ){
     for(i=0; i<nCell; i++){
       ChunkIndexEntry e;
-      const u8 *p = aBody+CS_INDEX_PAGE_HEADER_SIZE
-                  +i*CHUNK_INDEX_ENTRY_SIZE;
-      rc = csDeserializeIndexEntry(p, &e);
+      rc = csDeserializeIndexEntry(aBody+CS_INDEX_PAGE_HEADER_SIZE+i*CHUNK_INDEX_ENTRY_SIZE, &e);
       if( rc!=SQLITE_OK ) goto collect_done;
       if( !csIndexEntryInBounds(&e, CHUNK_MANIFEST_SIZE, pRun->iDataEnd)
-       || *pPos>=nOut
-       || (*pPos>0
-           && prollyHashCompare(pLast, &e.hash)>=0) ){
-        rc = SQLITE_CORRUPT;
-        goto collect_done;
+       || *pPos>=nOut || (*pPos>0 && prollyHashCompare(pLast, &e.hash)>=0) ){
+        rc = SQLITE_CORRUPT; goto collect_done;
       }
       *pLast = e.hash;
       if( aOut ) aOut[*pPos] = e;
       (*pPos)++;
-      if( xVisit ){
-        rc = xVisit(pCtx, &e);
-        if( rc!=SQLITE_OK ) goto collect_done;
-      }
+      if( xVisit ){ rc = xVisit(pCtx, &e); if( rc!=SQLITE_OK ) goto collect_done; }
     }
   }else{
     ProllyHash previousMax;
     for(i=0; i<nCell; i++){
       const u8 *p = aBody+CS_INDEX_PAGE_HEADER_SIZE+i*CS_INDEX_CHILD_SIZE;
-      ProllyHash childMax;
-      ProllyHash childHash;
+      ProllyHash childMax, childHash;
       i64 childOffset;
       int childSize;
-      memcpy(childMax.data, p, PROLLY_HASH_SIZE);
-      p += PROLLY_HASH_SIZE;
-      childOffset = CS_READ_I64(p);
-      p += 8;
-      childSize = (int)CS_READ_U32(p);
-      p += 4;
+      memcpy(childMax.data, p, PROLLY_HASH_SIZE); p += PROLLY_HASH_SIZE;
+      childOffset = CS_READ_I64(p); p += 8;
+      childSize = (int)CS_READ_U32(p); p += 4;
       memcpy(childHash.data, p, PROLLY_HASH_SIZE);
       if( i>0 && prollyHashCompare(&previousMax, &childMax)>=0 ){
-        rc = SQLITE_CORRUPT;
-        goto collect_done;
+        rc = SQLITE_CORRUPT; goto collect_done;
       }
       previousMax = childMax;
       rc = csCollectLazyPage(cs, pRun, childOffset, childSize, &childHash,
@@ -1050,27 +1051,21 @@ static int csCollectLazyPage(
       if( rc!=SQLITE_OK ) goto collect_done;
     }
   }
-
 collect_done:
   sqlite3_free(aBody);
   return rc;
 }
 
 static int csCollectRun(
-  ChunkStore *cs,
-  const ChunkIndexRun *pRun,
-  ChunkIndexEntry *aOut,
-  CsIndexVisitor xVisit,
-  void *pCtx
+  ChunkStore *cs, const ChunkIndexRun *pRun, ChunkIndexEntry *aOut,
+  CsIndexVisitor xVisit, void *pCtx
 ){
   ProllyHash last;
   int n = 0;
   int rc = csCollectLazyPage(cs, pRun, pRun->iRootOffset, pRun->nRootSize,
                              &pRun->rootHash,
-                             pRun->iRootOffset+CS_WAL_CHUNK_HDR_SIZE
-                               +pRun->nRootSize,
-                             0, aOut, pRun->nEntries, &n, 0, &last,
-                             xVisit, pCtx);
+                             pRun->iRootOffset+CS_WAL_CHUNK_HDR_SIZE+pRun->nRootSize,
+                             0, aOut, pRun->nEntries, &n, 0, &last, xVisit, pCtx);
   if( rc==SQLITE_OK && n!=pRun->nEntries ) rc = SQLITE_CORRUPT;
   return rc;
 }
@@ -1219,103 +1214,62 @@ int csMaterializeIndex(ChunkStore *cs){
   return SQLITE_OK;
 }
 
-static int csValidateIndexEntries(
-  const ChunkIndexEntry *aIndex,
-  int nIndex,
-  i64 iIndexOffset
-){
+static int csValidateIndexEntries(const ChunkIndexEntry *aIndex, int nIndex, i64 iIndexOffset){
   int i;
   for( i=0; i<nIndex; i++ ){
     const ChunkIndexEntry *e = &aIndex[i];
-    if( !csIndexEntryInBounds(e, CHUNK_MANIFEST_SIZE, iIndexOffset) ){
-      return SQLITE_CORRUPT;
-    }
-    if( i>0 && prollyHashCompare(&aIndex[i-1].hash, &e->hash) >= 0 ){
-      return SQLITE_CORRUPT;
-    }
+    if( !csIndexEntryInBounds(e, CHUNK_MANIFEST_SIZE, iIndexOffset) ) return SQLITE_CORRUPT;
+    if( i>0 && prollyHashCompare(&aIndex[i-1].hash, &e->hash) >= 0 ) return SQLITE_CORRUPT;
   }
   return SQLITE_OK;
 }
 
 int csReadIndex(ChunkStore *cs){
-  int rc;
-  i64 nEntries64;
-  int nEntries;
-  int i;
-  i64 fileSize = 0;
-
+  int rc, nEntries, i;
+  i64 nEntries64, fileSize = 0;
   memset(&cs->index.lazy, 0, sizeof(cs->index.lazy));
   csIndexBloomInvalidate(&cs->index);
   csIndexDirInvalidate(&cs->index);
   if( cs->index.nIndexSize == 0 ){
-    cs->index.nIndex = 0;
-    csIndexBloomFree(&cs->index);
-    csIndexDirFree(&cs->index);
+    cs->index.nIndex = 0; csIndexBloomFree(&cs->index); csIndexDirFree(&cs->index);
     return SQLITE_OK;
   }
-  if( cs->index.nChunks == 0 ){
-    return SQLITE_CORRUPT;
-  }
-
+  if( cs->index.nChunks == 0 ) return SQLITE_CORRUPT;
   nEntries64 = cs->index.nIndexSize / CHUNK_INDEX_ENTRY_SIZE;
-  if( nEntries64 * CHUNK_INDEX_ENTRY_SIZE != cs->index.nIndexSize ){
-    return SQLITE_CORRUPT;
-  }
-  if( nEntries64 > INT_MAX ){
-    return SQLITE_TOOBIG;
-  }
+  if( nEntries64 * CHUNK_INDEX_ENTRY_SIZE != cs->index.nIndexSize ) return SQLITE_CORRUPT;
+  if( nEntries64 > INT_MAX ) return SQLITE_TOOBIG;
   nEntries = (int)nEntries64;
-  /* nChunks includes WAL; index compacted. */
-  if( nEntries > cs->index.nChunks ){
-    return SQLITE_CORRUPT;
-  }
-
-  if( cs->index.iIndexOffset < 0 || cs->index.nIndexSize < 0 ){
-    return SQLITE_CORRUPT;
-  }
+  if( nEntries > cs->index.nChunks ) return SQLITE_CORRUPT;
+  if( cs->index.iIndexOffset < 0 || cs->index.nIndexSize < 0 ) return SQLITE_CORRUPT;
   if( cs->file.pFile==0 ) return SQLITE_IOERR;
   rc = sqlite3OsFileSize(cs->file.pFile, &fileSize);
   if( rc != SQLITE_OK ) return rc;
-  if( fileSize > 0
-   && (cs->index.iIndexOffset > fileSize
-       || cs->index.nIndexSize > fileSize - cs->index.iIndexOffset) ){
+  if( fileSize > 0 && (cs->index.iIndexOffset > fileSize
+      || cs->index.nIndexSize > fileSize - cs->index.iIndexOffset) ){
     return SQLITE_CORRUPT;
   }
-
   if( nEntries>8192 ){
     rc = csVisitFlat(cs, 0, 0);
     if( rc==SQLITE_OK ) csIndexInstallFlat(&cs->index);
     return rc;
   }
-
-  cs->index.aIndex = (ChunkIndexEntry *)sqlite3_malloc(
-    nEntries * (int)sizeof(ChunkIndexEntry)
-  );
+  cs->index.aIndex = (ChunkIndexEntry *)sqlite3_malloc(nEntries * (int)sizeof(ChunkIndexEntry));
   if( cs->index.aIndex == 0 ) return SQLITE_NOMEM;
   cs->index.nIndex = nEntries;
-
   assert( sizeof(ChunkIndexEntry)>=CHUNK_INDEX_ENTRY_SIZE );
-  rc = csReadSliced(cs, cs->index.aIndex, cs->index.nIndexSize,
-                   cs->index.iIndexOffset);
-  /* Decode backwards so padding cannot overwrite unread entries. */
+  rc = csReadSliced(cs, cs->index.aIndex, cs->index.nIndexSize, cs->index.iIndexOffset);
   for(i=nEntries-1; rc==SQLITE_OK && i>=0; i--){
     ChunkIndexEntry e;
-    rc = csDeserializeIndexEntry(
-        (u8*)cs->index.aIndex+(i64)i*CHUNK_INDEX_ENTRY_SIZE, &e);
+    rc = csDeserializeIndexEntry((u8*)cs->index.aIndex+(i64)i*CHUNK_INDEX_ENTRY_SIZE, &e);
     if( rc==SQLITE_OK ) cs->index.aIndex[i] = e;
   }
-
   if( rc==SQLITE_OK ){
-    rc = csValidateIndexEntries(cs->index.aIndex, nEntries,
-                               cs->index.iIndexOffset);
+    rc = csValidateIndexEntries(cs->index.aIndex, nEntries, cs->index.iIndexOffset);
   }
   if( rc!=SQLITE_OK ){
-    sqlite3_free(cs->index.aIndex);
-    cs->index.aIndex = 0;
-    cs->index.nIndex = 0;
+    sqlite3_free(cs->index.aIndex); cs->index.aIndex = 0; cs->index.nIndex = 0;
     return rc;
   }
-
   return SQLITE_OK;
 }
 
@@ -1349,35 +1303,18 @@ static void csSortEntriesInsertion(ChunkIndexEntry *a, int n){
 ** hashes distribute uniformly across all 256 buckets, leaving tiny buckets
 ** finished by register-hoisted insertion sort; oversized/adversarial buckets
 ** fall back to qsort for guaranteed O(N log N). */
-static void csSortPendingRadix(
-  const ChunkIndexEntry *aSrc,
-  ChunkIndexEntry *aDst,
-  int n
-){
-  int aCount[256];
-  int aPos[256];
-  int i, b, sum = 0;
-
+static void csSortPendingRadix(const ChunkIndexEntry *aSrc, ChunkIndexEntry *aDst, int n){
+  int aCount[256], aPos[256], i, b, sum = 0;
   memset(aCount, 0, sizeof(aCount));
-  for( i = 0; i < n; i++ ){
-    aCount[aSrc[i].hash.data[0]]++;
-  }
-  for( b = 0; b < 256; b++ ){
-    aPos[b] = sum;
-    sum += aCount[b];
-  }
-  for( i = 0; i < n; i++ ){
-    aDst[aPos[aSrc[i].hash.data[0]]++] = aSrc[i];
-  }
+  for( i = 0; i < n; i++ ) aCount[aSrc[i].hash.data[0]]++;
+  for( b = 0; b < 256; b++ ){ aPos[b] = sum; sum += aCount[b]; }
+  for( i = 0; i < n; i++ ) aDst[aPos[aSrc[i].hash.data[0]]++] = aSrc[i];
   sum = 0;
   for( b = 0; b < 256; b++ ){
     int cnt = aCount[b];
     if( cnt > 1 ){
-      if( cnt <= CS_INDEX_INSERTION_MAX ){
-        csSortEntriesInsertion(aDst + sum, cnt);
-      }else{
-        qsort(aDst + sum, (size_t)cnt, sizeof(ChunkIndexEntry), csIndexEntryCmp);
-      }
+      if( cnt <= CS_INDEX_INSERTION_MAX ) csSortEntriesInsertion(aDst + sum, cnt);
+      else qsort(aDst + sum, (size_t)cnt, sizeof(ChunkIndexEntry), csIndexEntryCmp);
     }
     sum += cnt;
   }
@@ -1387,63 +1324,37 @@ static int csDedupSortedEntries(ChunkIndexEntry *a, int n){
   int i, nUnique = 1;
   for( i = 1; i < n; i++ ){
     if( csHashCmpFast(&a[i].hash, &a[nUnique - 1].hash) == 0 ){
-      if( a[i].offset > a[nUnique - 1].offset ){
-        a[nUnique - 1] = a[i];
-      }
+      if( a[i].offset > a[nUnique - 1].offset ) a[nUnique - 1] = a[i];
     }else{
-      if( nUnique != i ){
-        a[nUnique] = a[i];
-      }
+      if( nUnique != i ) a[nUnique] = a[i];
       nUnique++;
     }
   }
   return nUnique;
 }
 
-static int csIndexLowerBound(
-  const ChunkIndexEntry *aIndex,
-  int nIndex,
-  int lo,
-  const ProllyHash *pHash
-){
+static int csIndexLowerBound(const ChunkIndexEntry *aIndex, int nIndex, int lo, const ProllyHash *pHash){
   int hi = nIndex;
   while( lo < hi ){
     int mid = lo + ((hi - lo) >> 1);
-    if( csHashCmpFast(&aIndex[mid].hash, pHash) < 0 ){
-      lo = mid + 1;
-    }else{
-      hi = mid;
-    }
+    if( csHashCmpFast(&aIndex[mid].hash, pHash) < 0 ) lo = mid + 1;
+    else hi = mid;
   }
   return lo;
 }
 
-int csMergeIndex(
-  ChunkStore *cs,
-  ChunkIndexEntry **ppMerged,
-  int *pnMerged
-){
+int csMergeIndex(ChunkStore *cs, ChunkIndexEntry **ppMerged, int *pnMerged){
   i64 nTotal64 = (i64)cs->index.nIndex + (i64)cs->staging.nPending;
-  int nTotal;
-  int nOrigPending = cs->staging.nPending;
-  int nPending = nOrigPending;
-  ChunkIndexEntry *aMerged;
-  ChunkIndexEntry *aPendingSorted;
+  int nTotal, nOrigPending = cs->staging.nPending, nPending = nOrigPending;
+  ChunkIndexEntry *aMerged, *aPendingSorted;
   const ChunkIndexEntry *aBloomSrc;
-  int nBloomSrc;
-  int idxPos, pendPos, outPos;
-
-  *ppMerged = 0;
-  *pnMerged = 0;
+  int nBloomSrc, idxPos, pendPos, outPos;
+  *ppMerged = 0; *pnMerged = 0;
   if( nTotal64 == 0 ) return SQLITE_OK;
   if( nTotal64 > INT_MAX/(int)sizeof(ChunkIndexEntry) ) return SQLITE_TOOBIG;
   nTotal = (int)nTotal64;
-
-  aMerged = (ChunkIndexEntry *)sqlite3_malloc64(
-    (sqlite3_uint64)nTotal * sizeof(ChunkIndexEntry)
-  );
+  aMerged = (ChunkIndexEntry *)sqlite3_malloc64((sqlite3_uint64)nTotal * sizeof(ChunkIndexEntry));
   if( aMerged == 0 ) return SQLITE_NOMEM;
-
   if( nPending >= CS_INDEX_RADIX_MIN ){
     aPendingSorted = aMerged + cs->index.nIndex;
     csSortPendingRadix(cs->staging.aPending, aPendingSorted, nPending);
@@ -1451,94 +1362,65 @@ int csMergeIndex(
     if( cs->index.nIndex == 0 ){
       csIndexBloomOnMerge(&cs->index, aMerged, nPending, aMerged, nPending);
       csIndexDirInvalidate(&cs->index);
-      *ppMerged = aMerged;
-      *pnMerged = nPending;
+      *ppMerged = aMerged; *pnMerged = nPending;
       return SQLITE_OK;
     }
-    aBloomSrc = cs->staging.aPending;
-    nBloomSrc = nOrigPending;
+    aBloomSrc = cs->staging.aPending; nBloomSrc = nOrigPending;
   }else{
     aPendingSorted = cs->staging.aPending;
     if( nPending > 1 ){
-      if( nPending <= CS_INDEX_INSERTION_MAX ){
-        csSortEntriesInsertion(aPendingSorted, nPending);
-      }else{
-        qsort(aPendingSorted, (size_t)nPending, sizeof(ChunkIndexEntry),
-              csIndexEntryCmp);
-      }
+      if( nPending <= CS_INDEX_INSERTION_MAX ) csSortEntriesInsertion(aPendingSorted, nPending);
+      else qsort(aPendingSorted, (size_t)nPending, sizeof(ChunkIndexEntry), csIndexEntryCmp);
       nPending = csDedupSortedEntries(aPendingSorted, nPending);
     }
-    aBloomSrc = aPendingSorted;
-    nBloomSrc = nPending;
+    aBloomSrc = aPendingSorted; nBloomSrc = nPending;
   }
-
   if( nPending > 0 && nPending <= 32 ){
-    idxPos = 0;
-    outPos = 0;
+    idxPos = 0; outPos = 0;
     for( pendPos = 0; pendPos < nPending; pendPos++ ){
       const ChunkIndexEntry *pPending = &aPendingSorted[pendPos];
-      int found;
-      int nCopy;
-      int pos = csIndexLowerBound(cs->index.aIndex, cs->index.nIndex, idxPos,
-                                  &pPending->hash);
-      nCopy = pos - idxPos;
+      int pos = csIndexLowerBound(cs->index.aIndex, cs->index.nIndex, idxPos, &pPending->hash);
+      int nCopy = pos - idxPos, found;
       if( nCopy > 0 ){
-        memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos],
-               (size_t)nCopy * sizeof(ChunkIndexEntry));
+        memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos], (size_t)nCopy * sizeof(ChunkIndexEntry));
         outPos += nCopy;
       }
-      found = pos < cs->index.nIndex
-           && csHashCmpFast(&cs->index.aIndex[pos].hash, &pPending->hash)==0;
+      found = pos < cs->index.nIndex && csHashCmpFast(&cs->index.aIndex[pos].hash, &pPending->hash)==0;
       aMerged[outPos++] = *pPending;
       idxPos = found ? pos + 1 : pos;
     }
     if( idxPos < cs->index.nIndex ){
       int nCopy = cs->index.nIndex - idxPos;
-      memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos],
-             (size_t)nCopy * sizeof(ChunkIndexEntry));
+      memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos], (size_t)nCopy * sizeof(ChunkIndexEntry));
       outPos += nCopy;
     }
     csIndexBloomOnMerge(&cs->index, aBloomSrc, nBloomSrc, aMerged, outPos);
     csIndexDirInvalidate(&cs->index);
-    *ppMerged = aMerged;
-    *pnMerged = outPos;
+    *ppMerged = aMerged; *pnMerged = outPos;
     return SQLITE_OK;
   }
-
-  idxPos = 0;
-  pendPos = 0;
-  outPos = 0;
+  idxPos = 0; pendPos = 0; outPos = 0;
   while( idxPos < cs->index.nIndex && pendPos < nPending ){
-    int cmp = csHashCmpFast(&cs->index.aIndex[idxPos].hash,
-                            &aPendingSorted[pendPos].hash);
-    if( cmp < 0 ){
-      aMerged[outPos++] = cs->index.aIndex[idxPos++];
-    }else if( cmp > 0 ){
-      aMerged[outPos++] = aPendingSorted[pendPos++];
-    }else{
-      aMerged[outPos++] = aPendingSorted[pendPos++];
-      idxPos++;
-    }
+    int cmp = csHashCmpFast(&cs->index.aIndex[idxPos].hash, &aPendingSorted[pendPos].hash);
+    if( cmp < 0 ) aMerged[outPos++] = cs->index.aIndex[idxPos++];
+    else if( cmp > 0 ) aMerged[outPos++] = aPendingSorted[pendPos++];
+    else{ aMerged[outPos++] = aPendingSorted[pendPos++]; idxPos++; }
   }
   if( idxPos < cs->index.nIndex ){
     int nCopy = cs->index.nIndex - idxPos;
-    memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos],
-           (size_t)nCopy * sizeof(ChunkIndexEntry));
+    memcpy(&aMerged[outPos], &cs->index.aIndex[idxPos], (size_t)nCopy * sizeof(ChunkIndexEntry));
     outPos += nCopy;
   }
   if( pendPos < nPending ){
     int nCopy = nPending - pendPos;
     if( &aMerged[outPos] != &aPendingSorted[pendPos] ){
-      memmove(&aMerged[outPos], &aPendingSorted[pendPos],
-              (size_t)nCopy * sizeof(ChunkIndexEntry));
+      memmove(&aMerged[outPos], &aPendingSorted[pendPos], (size_t)nCopy * sizeof(ChunkIndexEntry));
     }
     outPos += nCopy;
   }
-
   csIndexBloomOnMerge(&cs->index, aBloomSrc, nBloomSrc, aMerged, outPos);
   csIndexDirInvalidate(&cs->index);
-  *ppMerged = aMerged;
-  *pnMerged = outPos;
+  *ppMerged = aMerged; *pnMerged = outPos;
   return SQLITE_OK;
 }
 
@@ -1556,16 +1438,16 @@ int csMergeIndex(
 
 typedef struct CsTailCacheEntry CsTailCacheEntry;
 struct CsTailCacheEntry {
-  u8 inUse, tailCleanClose;
+  u8 inUse, tailCleanClose, lazyActive;
   u64 dev, ino;
   i64 fileSize, mtimeSec, mtimeNsec, ctimeSec, ctimeNsec;
   i64 iWalOffset, iCheckpointOffset, nCheckpointIndex, iCheckpointReplay, iCheckpointDataEnd;
   i64 iTailRootOff, tailEndBoundary, tailWalData;
-  int nCheckpointEntries, tailNChunks, nRun, nIndex;
+  int nCheckpointEntries, nLazyEntries, tailNChunks, nRun, nIndex;
   u32 checkpointMagic;
   ProllyHash checkpointHash, tailRootSelfHash, tailRefsHash;
   ChunkIndexRun aRun[CS_INDEX_MAX_RUNS];
-  ChunkIndexEntry *aIndex;
+  CsSharedIndexBuf *pBuf;
   u64 lastUse;
 };
 
@@ -1574,7 +1456,7 @@ static int gTailCachePid = 0;
 static u64 gTailCacheClock = 0;
 
 static void csTailCacheClearSlot(CsTailCacheEntry *e){
-  sqlite3_free(e->aIndex);
+  csSharedBufReleaseLocked(e->pBuf);
   memset(e, 0, sizeof(*e));
 }
 
@@ -1597,6 +1479,53 @@ static int csTailCacheIdentMatch(
       && e->mtimeSec==pIdent->mtimeSec && e->mtimeNsec==pIdent->mtimeNsec
       && e->ctimeSec==pIdent->ctimeSec && e->ctimeNsec==pIdent->ctimeNsec
       && e->iWalOffset==cs->wal.iWalOffset;
+}
+
+static CsSharedIndexBuf *csSharedBufAlloc(const ChunkIndex *pSrc){
+  int nIdx = pSrc->nIndex, i;
+  size_t offE = offsetof(CsSharedIndexBuf, aEntries);
+  size_t szE = (size_t)nIdx * sizeof(ChunkIndexEntry);
+  size_t offB = (offE + szE + 7) & ~(size_t)7;
+  u32 nBW = csBloomWordsFor(nIdx);
+  size_t szB = (size_t)nBW * sizeof(u64);
+  size_t offD = (offB + szB + 7) & ~(size_t)7;
+  size_t szD = nIdx>=CS_INDEX_DIR_MIN ? (size_t)(CS_INDEX_DIR_SIZE + 1)*sizeof(u32) : 0;
+  CsSharedIndexBuf *pBuf;
+
+  if( nIdx<=0 || !pSrc->aIndex ) return 0;
+  sqlite3BeginBenignMalloc();
+  pBuf = (CsSharedIndexBuf *)sqlite3_malloc64((u64)(offD + szD));
+  sqlite3EndBenignMalloc();
+  if( !pBuf ) return 0;
+  memset(pBuf, 0, offE);
+  pBuf->nRef = 1; pBuf->nEntries = nIdx;
+  memcpy(pBuf->aEntries, pSrc->aIndex, szE);
+  if( nBW > 0 ){
+    u64 *aB = (u64 *)((u8 *)pBuf + offB);
+    u32 nMask = nBW - 1;
+    pBuf->aBloom = aB; pBuf->nBloomMask = nMask;
+    if( pSrc->aBloom && pSrc->pBloomFor==pSrc->aIndex
+     && pSrc->nBloomFor==nIdx && pSrc->nBloomMask==nMask ){
+      memcpy(aB, pSrc->aBloom, szB); pBuf->bloomTag = pSrc->bloomTag;
+    }else{
+      memset(aB, 0, szB);
+      for(i=0; i<nIdx; i++) csIndexBloomAddHash(aB, nMask, &pBuf->aEntries[i].hash);
+      pBuf->bloomTag = csIndexBloomTag(pBuf->aEntries, nIdx);
+    }
+  }
+  if( szD > 0 ){
+    u32 *aD = (u32 *)((u8 *)pBuf + offD);
+    pBuf->aDir = aD;
+    if( pSrc->aDir && pSrc->pDirFor==pSrc->aIndex && pSrc->nDirFor==nIdx ){
+      memcpy(aD, pSrc->aDir, szD);
+    }else{
+      u32 b;
+      memset(aD, 0, szD);
+      for(i=0; i<nIdx; i++) aD[csIndexDirBucket(&pBuf->aEntries[i].hash) + 1]++;
+      for(b=1; b<=CS_INDEX_DIR_SIZE; b++) aD[b] += aD[b - 1];
+    }
+  }
+  return pBuf;
 }
 
 void doltliteTailCacheEvictInode(u64 dev, u64 ino){
@@ -1637,12 +1566,12 @@ int csTailCacheAdopt(
   const u8 *aTail, const WalState *pStamp, int *pbAdopted
 ){
   sqlite3_mutex *pMtx;
-  ChunkIndexEntry *aCopy = 0;
+  CsSharedIndexBuf *pBuf = 0;
   ChunkIndexRun aRun[CS_INDEX_MAX_RUNS];
   ProllyHash refsHash;
-  int nCopy = 0, nRun = 0, nChunks = 0, i, rc = SQLITE_OK;
+  int nRun = 0, nChunks = 0, nLazyEntries = 0, i;
   i64 endBoundary = 0, walData = 0;
-  u8 cleanClose = 0;
+  u8 cleanClose = 0, lazyActive = 0;
 
   *pbAdopted = 0;
   if( !pIdent || !pIdent->bHasLivePeer ) return SQLITE_OK;
@@ -1664,13 +1593,12 @@ int csTailCacheAdopt(
      || prollyHashCompare(&e->checkpointHash, &pStamp->checkpointHash)!=0 ){
       break;
     }
-    if( e->nIndex>0 ){
-      aCopy = (ChunkIndexEntry*)sqlite3_malloc64((u64)e->nIndex * sizeof(ChunkIndexEntry));
-      if( !aCopy ){ rc = SQLITE_NOMEM; break; }
-      memcpy(aCopy, e->aIndex, (size_t)e->nIndex * sizeof(ChunkIndexEntry));
-    }
-    nCopy = e->nIndex; nRun = e->nRun;
-    memcpy(aRun, e->aRun, (size_t)nRun * sizeof(ChunkIndexRun));
+    pBuf = e->pBuf;
+    if( pBuf ) pBuf->nRef++;
+    nRun = e->nRun;
+    lazyActive = e->lazyActive;
+    nLazyEntries = e->nLazyEntries;
+    if( nRun>0 ) memcpy(aRun, e->aRun, (size_t)nRun * sizeof(ChunkIndexRun));
     refsHash = e->tailRefsHash; nChunks = e->tailNChunks;
     endBoundary = e->tailEndBoundary; walData = e->tailWalData;
     cleanClose = e->tailCleanClose; e->lastUse = ++gTailCacheClock;
@@ -1678,14 +1606,27 @@ int csTailCacheAdopt(
     break;
   }
   sqlite3_mutex_leave(pMtx);
-  if( rc!=SQLITE_OK || !*pbAdopted ) return rc;
+  if( !*pbAdopted ) return SQLITE_OK;
 
-  chunkIndexReplaceEntries(&cs->index, aCopy, nCopy);
-  memcpy(cs->index.lazy.aRun, aRun, (size_t)nRun * sizeof(ChunkIndexRun));
-  cs->index.lazy.nRun = nRun;
-  cs->index.lazy.nEntries = pStamp->nCheckpointEntries;
-  cs->index.lazy.active = 1;
-  cs->index.nChunks = nChunks;
+  chunkIndexReplaceEntries(&cs->index, 0, 0);
+  if( pBuf ){
+    cs->index.aIndex = pBuf->aEntries; cs->index.nIndex = pBuf->nEntries;
+    if( pBuf->aBloom ){
+      cs->index.aBloom = pBuf->aBloom; cs->index.nBloomMask = pBuf->nBloomMask;
+      cs->index.pBloomFor = pBuf->aEntries; cs->index.nBloomFor = pBuf->nEntries;
+      cs->index.bloomTag = pBuf->bloomTag;
+    }
+    if( pBuf->aDir ){
+      cs->index.aDir = pBuf->aDir; cs->index.pDirFor = pBuf->aEntries;
+      cs->index.nDirFor = pBuf->nEntries;
+    }
+  }
+  if( nRun>0 ){
+    memcpy(cs->index.lazy.aRun, aRun, (size_t)nRun * sizeof(ChunkIndexRun));
+    memcpy(cs->wal.aCheckpointRun, aRun, (size_t)nRun * sizeof(ChunkIndexRun));
+  }
+  cs->index.lazy.nRun = nRun; cs->index.lazy.nEntries = nLazyEntries;
+  cs->index.lazy.active = lazyActive; cs->index.nChunks = nChunks;
   cs->refs.refsHash = refsHash;
   cs->wal.iCheckpointOffset = pStamp->iCheckpointOffset;
   cs->wal.nCheckpointIndex = pStamp->nCheckpointIndex;
@@ -1694,11 +1635,8 @@ int csTailCacheAdopt(
   cs->wal.nCheckpointEntries = pStamp->nCheckpointEntries;
   cs->wal.checkpointHash = pStamp->checkpointHash;
   cs->wal.checkpointMagic = pStamp->checkpointMagic;
-  cs->wal.nCheckpointRun = nRun;
-  memcpy(cs->wal.aCheckpointRun, aRun, (size_t)nRun * sizeof(ChunkIndexRun));
-  cs->wal.nWalData = walData;
-  cs->wal.cleanCloseMarker = cleanClose;
-  cs->file.iFileSize = endBoundary;
+  cs->wal.nCheckpointRun = nRun; cs->wal.nWalData = walData;
+  cs->wal.cleanCloseMarker = cleanClose; cs->file.iFileSize = endBoundary;
   return SQLITE_OK;
 }
 
@@ -1706,28 +1644,44 @@ void csTailCachePublish(
   const ChunkStore *cs, const DoltliteFileIdent *pIdent, i64 iTailOff, const u8 *aTail
 ){
   sqlite3_mutex *pMtx;
-  ChunkIndexEntry *aCopy = 0;
+  CsSharedIndexBuf *pBuf = 0;
+  int bReused = 0;
   int nIdx, i, iSlot = -1;
   u64 oldest = ~(u64)0;
 
   if( !pIdent || !pIdent->bHasLivePeer || cs->noReadLock
    || cs->corruptMidStream || cs->wal.recoveredMidStream || cs->notADatabase
-   || cs->index.lazy.active!=1 || cs->index.lazy.nRun<=0
-   || cs->index.lazy.nRun>CS_INDEX_MAX_RUNS
+   || (cs->index.lazy.active!=0 && cs->index.lazy.active!=1)
+   || (cs->index.lazy.active==1
+       && (cs->index.lazy.nRun<=0 || cs->index.lazy.nRun>CS_INDEX_MAX_RUNS))
+   || (cs->index.lazy.active==0 && cs->index.lazy.nRun!=0)
    || cs->index.nIndex<0 || cs->index.nIndex>CS_TAIL_CACHE_MAX_ENTRIES ){
     return;
   }
   nIdx = cs->index.nIndex;
-  if( nIdx>0 ){
-    sqlite3BeginBenignMalloc();
-    aCopy = (ChunkIndexEntry*)sqlite3_malloc64((u64)nIdx * sizeof(ChunkIndexEntry));
-    sqlite3EndBenignMalloc();
-    if( !aCopy ) return;
-    memcpy(aCopy, cs->index.aIndex, (size_t)nIdx * sizeof(ChunkIndexEntry));
-  }
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  if( nIdx>0 ){
+    if( csSharedBufAnyLive() ){
+      CsSharedIndexBuf *pExisting;
+      sqlite3_mutex_enter(pMtx);
+      pExisting = csSharedBufFindLocked(cs->index.aIndex);
+      if( pExisting && pExisting->nEntries==nIdx ){
+        pExisting->nRef++;
+        pBuf = pExisting;
+        bReused = 1;
+      }
+      sqlite3_mutex_leave(pMtx);
+    }
+    if( !pBuf ){
+      pBuf = csSharedBufAlloc(&cs->index);
+      if( !pBuf ) return;
+    }
+  }
   sqlite3_mutex_enter(pMtx);
   csTailCacheResetFork(pIdent->pid);
+  if( pBuf && !bReused ){
+    csSharedBufLinkLocked(pBuf);
+  }
   for(i=0; i<CS_TAIL_CACHE_SLOTS; i++){
     if( aTailCache[i].inUse && aTailCache[i].dev==pIdent->dev && aTailCache[i].ino==pIdent->ino ){
       iSlot = i; break;
@@ -1766,9 +1720,13 @@ void csTailCachePublish(
     e->tailEndBoundary = cs->file.iFileSize;
     e->tailWalData = cs->wal.nWalData;
     e->tailCleanClose = cs->wal.cleanCloseMarker;
+    e->lazyActive = cs->index.lazy.active;
+    e->nLazyEntries = cs->index.lazy.nEntries;
     e->nRun = cs->index.lazy.nRun;
-    memcpy(e->aRun, cs->index.lazy.aRun, (size_t)e->nRun * sizeof(ChunkIndexRun));
-    e->aIndex = aCopy; e->nIndex = nIdx;
+    if( e->nRun>0 ){
+      memcpy(e->aRun, cs->index.lazy.aRun, (size_t)e->nRun * sizeof(ChunkIndexRun));
+    }
+    e->pBuf = pBuf; e->nIndex = nIdx;
     e->lastUse = ++gTailCacheClock;
   }
   sqlite3_mutex_leave(pMtx);

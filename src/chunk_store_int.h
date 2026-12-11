@@ -155,5 +155,8 @@ int csTailCacheAdopt(ChunkStore *cs, const DoltliteFileIdent *pIdent,
                      const WalState *pStamp, int *pbAdopted);
 void csTailCachePublish(const ChunkStore *cs, const DoltliteFileIdent *pIdent,
                         i64 iTailOff, const u8 *aTail);
+void csIndexReleaseShared(ChunkIndex *idx);
+void csIndexReplaceMergedEntries(ChunkIndex *idx, ChunkIndexEntry *aNew,
+                                 int nNew);
 
 #endif /* CHUNK_STORE_INT_H */

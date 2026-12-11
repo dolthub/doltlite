@@ -283,7 +283,6 @@ static ProllyCacheEntry *cacheEntryNewOwned(
 
 int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
   ProllyCacheEntry *aHead[5], *aTail[5];
-  int nBucket = 16;
   int i;
 
   memset(cache, 0, sizeof(*cache));
@@ -291,21 +290,6 @@ int prollyCacheInit(ProllyCache *cache, i64 nMaxByte){
   cache->nPressureByte = prollyCachePressureLimit(cache->nMaxByte);
   cache->evictGen = 1;
   cache->nUsed = 0;
-
-  while( nBucket<1024
-      && (i64)nBucket*2*(i64)sizeof(*cache->aBucket)<=cache->nMaxByte/128 ){
-    nBucket *= 2;
-  }
-  cache->nBucket = nBucket;
-
-  cache->aBucket = (ProllyCacheEntry **)sqlite3_malloc(
-    sizeof(ProllyCacheEntry *) * nBucket
-  );
-  if( cache->aBucket==0 ){
-    return SQLITE_NOMEM;
-  }
-  memset(cache->aBucket, 0, sizeof(ProllyCacheEntry *) * nBucket);
-  cache->nByte = sqlite3_msize(cache->aBucket);
 
   cacheGetLruLists(cache, aHead, aTail);
   for(i=0; i<5; i++){
@@ -1268,16 +1252,18 @@ void prollyCacheSetBudget(ProllyCache *cache, i64 nMaxByte){
   int nBucket = cache->nBucket;
   cache->nMaxByte = MAX(nMaxByte, 4096);
   cache->nPressureByte = prollyCachePressureLimit(cache->nMaxByte);
-  while( nBucket>16
-      && (i64)nBucket*(i64)sizeof(*cache->aBucket)>cache->nMaxByte/16 ){
-    nBucket /= 2;
+  if( cache->aBucket ){
+    while( nBucket>16
+        && (i64)nBucket*(i64)sizeof(*cache->aBucket)>cache->nMaxByte/16 ){
+      nBucket /= 2;
+    }
+    if( nBucket!=cache->nBucket ){
+      cacheTrim(cache, cache->nMaxByte + sqlite3_msize(cache->aBucket)
+                      - (i64)nBucket*sizeof(*cache->aBucket));
+      cacheRehash(cache, nBucket);
+    }
+    cacheTrim(cache, cache->nMaxByte);
   }
-  if( nBucket!=cache->nBucket ){
-    cacheTrim(cache, cache->nMaxByte + sqlite3_msize(cache->aBucket)
-                    - (i64)nBucket*sizeof(*cache->aBucket));
-    cacheRehash(cache, nBucket);
-  }
-  cacheTrim(cache, cache->nMaxByte);
 }
 
 static SQLITE_NOINLINE void cacheReleasePrefixOld(
@@ -1425,6 +1411,23 @@ static ProllyCacheEntry *cacheInsert(
     if( pBorrow ) chunkStoreBorrowRelease(pBorrow);
     else sqlite3_free(pData);
     return pFound;
+  }
+
+  if( !cache->aBucket ){
+    int nInit = 32;
+    ProllyCacheEntry **aBucket = (ProllyCacheEntry **)sqlite3_malloc64(
+      (u64)nInit * sizeof(*aBucket)
+    );
+    if( aBucket==0 ){
+      if( pBorrow ) chunkStoreBorrowRelease(pBorrow);
+      else sqlite3_free(pData);
+      if( pRc ) *pRc = SQLITE_NOMEM;
+      return 0;
+    }
+    memset(aBucket, 0, (size_t)nInit * sizeof(*aBucket));
+    cache->aBucket = aBucket;
+    cache->nBucket = nInit;
+    cache->nByte += (i64)sqlite3_msize(aBucket);
   }
 
   pEntry = 0;
@@ -1732,7 +1735,10 @@ void prollyCacheFree(ProllyCache *cache){
   ProllyCacheEntry *aHead[5], *aTail[5];
   int i;
 
-  if( cache->aBucket==0 ) return;
+  if( cache->aBucket==0 ){
+    memset(cache, 0, sizeof(*cache));
+    return;
+  }
 
   cacheGetLruLists(cache, aHead, aTail);
   for(i=0; i<5; i++){

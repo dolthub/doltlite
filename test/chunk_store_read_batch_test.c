@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_remote.h"
+#include "chunk_store_int.h"
 #include "lib/c_test_common.h"
 
 static const sqlite3_io_methods *pMethods;
@@ -436,6 +437,237 @@ static void testStagingHTAndMemSlab(void){
   check("slab_no_leak", sqlite3_memory_used()==memBefore);
 }
 
+static int gTailProbeMaxRead = 0;
+static int gTailProbeReads = 0;
+static i64 gTailProbeOff = 0;
+static int gOverrideDevChar = 0;
+static int gDevCharVal = 0;
+static const sqlite3_io_methods *pTailOrigMethods = 0;
+
+static int tailProbeRead(sqlite3_file *pFile, void *pBuf, int n, i64 off){
+  if( off >= gTailProbeOff ){
+    gTailProbeReads++;
+    if( n > gTailProbeMaxRead ) gTailProbeMaxRead = n;
+  }
+  return pTailOrigMethods->xRead(pFile, pBuf, n, off);
+}
+
+static int tailProbeDevChar(sqlite3_file *pFile){
+  if( gOverrideDevChar ) return gDevCharVal;
+  return pTailOrigMethods->xDeviceCharacteristics(pFile);
+}
+
+static void testTailCacheSharedAndSlimProbe(void){
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_tail_cache_shared.db";
+  sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
+  ChunkStore cs1, cs2, cs3;
+  ProllyHash aHash[96], hExtra;
+  u8 buf[128];
+  u8 aTail[1 + CHUNK_MANIFEST_SIZE];
+  WalState stamp;
+  DoltliteFileIdent ident;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  int i, rc, bAdopted = 0, bFound = 0, changed = 0;
+  ChunkIndexEntry eOut;
+
+  dlTestRemoveDb(zPath);
+  memset(&cs1, 0, sizeof(cs1));
+  memset(&cs2, 0, sizeof(cs2));
+  memset(&cs3, 0, sizeof(cs3));
+
+  /* 1. Create an uncheckpointed WAL store with 80 chunks (>=64 so both
+  ** aBloom and aDir are built into CsSharedIndexBuf). */
+  rc = chunkStoreOpen(&cs1, pVfs, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("tc_open_1", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+  for(i=0; i<80; i++){
+    memset(buf, (u8)(i + 1), sizeof(buf));
+    buf[0] = (u8)i;
+    buf[1] = 0x55;
+    rc = chunkStorePut(&cs1, buf, (int)sizeof(buf), &aHash[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("tc_seed_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs1);
+  check("tc_seed_commit", rc==SQLITE_OK);
+  chunkStoreClose(&cs1);
+
+  /* Reopen cs1 (live peer), cs2, cs3 on the same inode. */
+  check("tc_reopen_1", chunkStoreOpen(&cs1, pVfs, zPath, SQLITE_OPEN_READWRITE)==SQLITE_OK);
+  check("tc_reopen_2", chunkStoreOpen(&cs2, pVfs, zPath, SQLITE_OPEN_READWRITE)==SQLITE_OK);
+  check("tc_reopen_3", chunkStoreOpen(&cs3, pVfs, zPath, SQLITE_OPEN_READWRITE)==SQLITE_OK);
+
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  check("tc_ident", doltliteOsFileIdent(cs1.file.pFile, &ident)==SQLITE_OK
+        && ident.bHasLivePeer);
+  check("tc_non_lazy_has_80", cs1.index.lazy.active==0 && cs1.index.nIndex>=80);
+
+  /* Build synthetic matching tail root bytes & stamp for csTailCachePublish/Adopt. */
+  memset(aTail, 0, sizeof(aTail));
+  aTail[0] = CS_WAL_TAG_ROOT;
+  memcpy(aTail + 1 + CS_MANIFEST_REFS_HASH_OFF, cs1.refs.refsHash.data, PROLLY_HASH_SIZE);
+  prollyHashCompute((const u8*)"synthetic-self-hash", 19,
+                    (ProllyHash*)(aTail + 1 + CS_MANIFEST_SELF_HASH_OFF));
+  stamp = cs1.wal;
+
+  /* Warm up cs1's Bloom and prefix Dir before publishing so csSharedBufAlloc
+  ** exercises both copy-existing-Bloom/Dir and build-from-scratch paths. */
+  csTailCachePublish(&cs1, &ident, cs1.wal.iWalOffset, aTail);
+  for(i=0; i<6; i++){
+    csIndexLookup(&cs1, &aHash[i], &eOut, &bFound);
+  }
+  check("tc_cs1_aux_built", cs1.index.aBloom!=0 && cs1.index.aDir!=0);
+  csTailCachePublish(&cs1, &ident, cs1.wal.iWalOffset, aTail);
+  {
+    i64 candOff = 0, candEnd = 0;
+    check("tc_lookup_hit",
+          csTailCacheLookupOffset(&cs2, &ident, &candOff, &candEnd)==1
+          && candOff==cs1.wal.iWalOffset && candEnd==cs1.file.iFileSize);
+  }
+  check("tc_adopt_2",
+        csTailCacheAdopt(&cs2, &ident, cs1.wal.iWalOffset, aTail, &stamp, &bAdopted)==SQLITE_OK
+        && bAdopted==1);
+  bAdopted = 0;
+  check("tc_adopt_3",
+        csTailCacheAdopt(&cs3, &ident, cs1.wal.iWalOffset, aTail, &stamp, &bAdopted)==SQLITE_OK
+        && bAdopted==1);
+  check("tc_zero_copy_shared_ptrs",
+        cs2.index.aIndex!=0 && cs2.index.aIndex==cs3.index.aIndex
+        && cs2.index.aBloom!=0 && cs2.index.aBloom==cs3.index.aBloom
+        && cs2.index.aDir!=0 && cs2.index.aDir==cs3.index.aDir
+        && cs2.index.lazy.active==0);
+
+  /* Re-publishing an already-shared index reuses the exact same CsSharedIndexBuf. */
+  csTailCachePublish(&cs2, &ident, cs1.wal.iWalOffset, aTail);
+  check("tc_lookup_all_80",
+        csIndexLookup(&cs2, &aHash[0], &eOut, &bFound)==SQLITE_OK && bFound==1
+        && csIndexLookup(&cs3, &aHash[79], &eOut, &bFound)==SQLITE_OK && bFound==1);
+
+  /* csIndexCacheFree while file is open detaches bloom/dir without freeing shared buf,
+  ** and next lookup reattaches shared bloom/dir directly. */
+  {
+    u64 *pOrigBloom = cs2.index.aBloom;
+    u32 *pOrigDir = cs2.index.aDir;
+    csIndexCacheFree(&cs2);
+    check("tc_cache_free_keeps_aIndex",
+          cs2.index.aIndex==cs3.index.aIndex
+          && cs2.index.aBloom==0 && cs2.index.aDir==0);
+    bFound = 0;
+    check("tc_reattach_shared_aux",
+          csIndexLookup(&cs2, &aHash[40], &eOut, &bFound)==SQLITE_OK && bFound==1
+          && cs2.index.aBloom==pOrigBloom);
+    /* Warm up dir or trigger rebuild and confirm reattach. */
+    for(i=0; i<6; i++){
+      csIndexLookup(&cs2, &aHash[i], &eOut, &bFound);
+    }
+    check("tc_reattach_shared_dir", cs2.index.aDir==pOrigDir);
+  }
+
+  /* Small commit stays on recent fast path without mutating shared CsSharedIndexBuf;
+  ** merging into aIndex detaches cs2 onto a fresh private copy while cs3 stays intact. */
+  memset(buf, 0xaa, sizeof(buf));
+  check("tc_cow_put", chunkStorePut(&cs2, buf, (int)sizeof(buf), &hExtra)==SQLITE_OK);
+  check("tc_cow_commit", chunkStoreCommit(&cs2)==SQLITE_OK);
+  {
+    int hasExtra = 0;
+    ChunkIndexEntry *aMerged = 0;
+    int nMerged = 0;
+    check("tc_cow_recent_keeps_shared",
+          chunkStoreHas(&cs2, &hExtra, &hasExtra)==SQLITE_OK && hasExtra==1
+          && csIndexLookup(&cs3, &aHash[79], &eOut, &bFound)==SQLITE_OK && bFound==1);
+    check("tc_cow_merge_alloc", csMergeIndex(&cs2, &aMerged, &nMerged)==SQLITE_OK && aMerged!=0);
+    /* Re-adopt shared buf on cs2 briefly to test csIndexReplaceMergedEntries
+    ** detaching an attached shared aBloom & aDir directly. */
+    {
+      ChunkIndexEntry *aCopy2 = (ChunkIndexEntry*)sqlite3_malloc64((u64)nMerged * sizeof(ChunkIndexEntry));
+      if( aCopy2 ){
+        memcpy(aCopy2, aMerged, (size_t)nMerged * sizeof(ChunkIndexEntry));
+        bAdopted = 0;
+        csTailCacheAdopt(&cs2, &ident, cs1.wal.iWalOffset, aTail, &stamp, &bAdopted);
+        csIndexReplaceMergedEntries(&cs2.index, aCopy2, nMerged);
+      }
+      sqlite3_free(aMerged);
+    }
+    check("tc_cow_private_detached",
+          cs2.index.aIndex!=cs3.index.aIndex
+          && csIndexLookup(&cs2, &aHash[0], &eOut, &bFound)==SQLITE_OK && bFound==1
+          && csIndexLookup(&cs3, &aHash[79], &eOut, &bFound)==SQLITE_OK && bFound==1);
+  }
+
+  /* Evict cache slot while cs3 still holds its ref; cs3 must remain valid until
+  ** csIndexReleaseShared detaches both shared aux pointers and drops its ref. */
+  doltliteTailCacheEvictInode(ident.dev, ident.ino);
+  bFound = 0;
+  check("tc_survives_slot_evict",
+        csIndexLookup(&cs3, &aHash[12], &eOut, &bFound)==SQLITE_OK && bFound==1);
+  csIndexReleaseShared(&cs3.index);
+  check("tc_release_shared_clears_all",
+        cs3.index.aIndex==0 && cs3.index.nIndex==0
+        && cs3.index.aBloom==0 && cs3.index.aDir==0);
+
+  /* 2. Slim 64-byte zero-tail probe when PSOW is enabled, fallback when disabled. */
+  {
+    sqlite3_io_methods methods;
+    i64 logicalEnd = cs2.file.iFileSize;
+    u8 zZero[4096];
+    memset(zZero, 0, sizeof(zZero));
+    /* Zero-extend file past logicalEnd so physSize > iFileSize. */
+    check("tc_extend_zero_tail",
+          sqlite3OsWrite(cs2.file.pFile, zZero, (int)sizeof(zZero), logicalEnd)==SQLITE_OK);
+    pTailOrigMethods = cs2.file.pFile->pMethods;
+    methods = *pTailOrigMethods;
+    methods.xRead = tailProbeRead;
+    methods.xDeviceCharacteristics = tailProbeDevChar;
+    cs2.file.pFile->pMethods = &methods;
+
+    gTailProbeOff = logicalEnd;
+    gTailProbeMaxRead = 0;
+    gTailProbeReads = 0;
+    gOverrideDevChar = 1;
+    gDevCharVal = SQLITE_IOCAP_POWERSAFE_OVERWRITE;
+    check("tc_slim_probe_unchanged",
+          chunkStoreSnapshotUnchangedFast(&cs2)==1
+          && gTailProbeReads==1 && gTailProbeMaxRead==64);
+
+    /* Non-PSOW fallback probes past 64 bytes up to sector boundary. */
+    gTailProbeMaxRead = 0;
+    gTailProbeReads = 0;
+    gDevCharVal = 0;
+    check("tc_non_psow_full_probe",
+          chunkStoreSnapshotUnchangedFast(&cs2)==1
+          && gTailProbeReads>=1 && gTailProbeMaxRead>64);
+
+    /* Restore PSOW and verify peer write at logicalEnd is detected immediately. */
+    gDevCharVal = SQLITE_IOCAP_POWERSAFE_OVERWRITE;
+    cs2.file.pFile->pMethods = pTailOrigMethods;
+    gOverrideDevChar = 0;
+
+    /* Peer cs1 refreshes and commits a new chunk into the zero tail. */
+    check("tc_peer_refresh", chunkStoreRefreshIfChanged(&cs1, &changed)==SQLITE_OK);
+    memset(buf, 0xbb, sizeof(buf));
+    check("tc_peer_put", chunkStorePut(&cs1, buf, (int)sizeof(buf), &hExtra)==SQLITE_OK);
+    check("tc_peer_commit", chunkStoreCommit(&cs1)==SQLITE_OK);
+
+    cs2.file.pFile->pMethods = &methods;
+    gOverrideDevChar = 1;
+    gDevCharVal = SQLITE_IOCAP_POWERSAFE_OVERWRITE;
+    gTailProbeMaxRead = 0;
+    gTailProbeReads = 0;
+    check("tc_slim_probe_detects_peer",
+          chunkStoreSnapshotUnchangedFast(&cs2)==0
+          && gTailProbeReads==1 && gTailProbeMaxRead==64);
+    cs2.file.pFile->pMethods = pTailOrigMethods;
+    gOverrideDevChar = 0;
+  }
+#endif
+
+  chunkStoreClose(&cs3);
+  chunkStoreClose(&cs2);
+  chunkStoreClose(&cs1);
+  dlTestRemoveDb(zPath);
+  check("tc_shared_zero_leaks", sqlite3_memory_used()==memBefore);
+}
+
 int main(void){
   sqlite3_mem_methods methods;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &allocator)!=SQLITE_OK ) return 1;
@@ -448,6 +680,7 @@ int main(void){
   testMemory();
   testDeferredOpenGet();
   testStagingHTAndMemSlab();
+  testTailCacheSharedAndSlimProbe();
   sqlite3_shutdown();
   return dlTestSummary();
 }

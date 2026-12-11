@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include "lib/c_test_sql.h"
 
+extern int doltliteDeserializeCatalogForTest(sqlite3 *db, const u8 *data, int nData);
+
 static sqlite3_mem_methods payloadAllocator;
 static int nPayloadAlloc;
 static int failPayloadAlloc;
@@ -99,6 +101,49 @@ static void testPayloadCopies(void){
   CLEAR_CACHED_PAYLOAD(pCur);
   sqlite3_free(pCur->pReconPayload);
   sqlite3_free(pCur);
+  /* Lazy ProllyCache aBucket initial allocation OOM frees pData and returns NOMEM. */
+  {
+    ProllyCache oomCache;
+    ProllyNodeBuilder b;
+    ProllyHash hOom;
+    ProllyCacheEntry *pE;
+    u8 *pNodeData = 0;
+    int nNodeData = 0, oomRc = SQLITE_OK;
+    u8 k[8], v[32];
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    prollyEncodeIntKey(1, k);
+    memset(v, 0x33, sizeof(v));
+    check("bucket_lazy_oom_build",
+          prollyNodeBuilderAdd(&b, k, 8, v, sizeof(v))==SQLITE_OK
+          && prollyNodeBuilderFinish(&b, &pNodeData, &nNodeData)==SQLITE_OK);
+    prollyNodeBuilderFree(&b);
+    prollyHashCompute(pNodeData, nNodeData, &hOom);
+    check("bucket_lazy_oom_init", prollyCacheInit(&oomCache, 64*1024)==SQLITE_OK);
+    failPayloadAlloc = 1;
+    pE = prollyCachePutOwned(&oomCache, &hOom, pNodeData, nNodeData, &oomRc);
+    failPayloadAlloc = 0;
+    check("bucket_lazy_oom_nomem",
+          pE==0 && oomRc==SQLITE_NOMEM
+          && oomCache.aBucket==0 && oomCache.nBucket==0 && oomCache.nByte==0);
+    prollyCacheFree(&oomCache);
+  }
+  /* >256-entry catalog deserialize heap aKey/aOff OOM returns SQLITE_NOMEM cleanly. */
+  {
+    sqlite3 *dbOom = 0;
+    u8 *pBig = (u8*)sqlite3_malloc(16384);
+    if( sqlite3_open(":memory:", &dbOom)==SQLITE_OK && pBig ){
+      u32 nEnt = 260;
+      memset(pBig, 0, 16384);
+      pBig[0] = CATALOG_FORMAT_V5;
+      memcpy(pBig + 1, &nEnt, 4);
+      failPayloadAlloc = 1;
+      rc = doltliteDeserializeCatalogForTest(dbOom, pBig, 16384);
+      failPayloadAlloc = 0;
+      check("cat2p: >256 heap aKey OOM returns NOMEM", rc==SQLITE_NOMEM);
+    }
+    sqlite3_free(pBig);
+    if( dbOom ) sqlite3_close(dbOom);
+  }
   check("payload copies release allocations", sqlite3_memory_used()==nBefore);
 payload_done:
   check("shutdown payload allocator", sqlite3_shutdown()==SQLITE_OK);
@@ -2597,25 +2642,41 @@ static void testInitialBucketScalingAndIndexPrefixDir(void){
   int i, rc;
   sqlite3_int64 nBefore = sqlite3_memory_used();
 
-  /* 1. Initial ProllyCache bucket scaling respects budget & caps at 1024. */
-  check("bucket_scale_4k", prollyCacheInit(&cache, 4096)==SQLITE_OK
-        && cache.nBucket==16 && cache.nByte==cacheBytes(&cache));
-  prollyCacheFree(&cache);
-  check("bucket_scale_16k", prollyCacheInit(&cache, 16*1024)==SQLITE_OK
-        && cache.nBucket==16 && cache.nByte==cacheBytes(&cache));
-  prollyCacheFree(&cache);
-  check("bucket_scale_64k", prollyCacheInit(&cache, 64*1024)==SQLITE_OK
-        && cache.nBucket==64 && cache.nByte==cacheBytes(&cache));
-  prollyCacheFree(&cache);
-  check("bucket_scale_2m", prollyCacheInit(&cache, 2*1024*1024)==SQLITE_OK
-        && cache.nBucket==1024 && cache.nByte==cacheBytes(&cache));
-  prollyCacheSetBudget(&cache, 4096);
-  check("bucket_scale_shrink_4k", cache.nBucket<=32 && cache.nByte<=4096
-        && cache.nByte==cacheBytes(&cache));
-  prollyCacheFree(&cache);
-  check("bucket_scale_64m", prollyCacheInit(&cache, 64*1024*1024)==SQLITE_OK
-        && cache.nBucket==1024 && cache.nByte==cacheBytes(&cache));
-  prollyCacheFree(&cache);
+  /* 1. Lazy ProllyCache bucket allocation: zero alloc on init, 32 on first put,
+  ** clean empty-cache ops, growth on rehash, and shrink on setBudget. */
+  {
+    ProllyHash hMiss;
+    ProllyCacheEntry *pE;
+    prollyHashCompute((const u8*)"lazy-miss", 9, &hMiss);
+    check("bucket_lazy_4k", prollyCacheInit(&cache, 4096)==SQLITE_OK
+          && cache.aBucket==0 && cache.nBucket==0 && cache.nByte==0
+          && cache.nByte==cacheBytes(&cache));
+    check("bucket_lazy_get_empty", prollyCacheGet(&cache, &hMiss)==0);
+    prollyCacheShrink(&cache);
+    prollyCacheSetBudget(&cache, 16*1024);
+    check("bucket_lazy_stays_null", cache.aBucket==0 && cache.nBucket==0 && cache.nByte==0);
+    prollyCacheFree(&cache);
+
+    check("bucket_lazy_2m", prollyCacheInit(&cache, 2*1024*1024)==SQLITE_OK
+          && cache.aBucket==0 && cache.nBucket==0 && cache.nByte==0);
+    pE = putNode(&cache, 1, 64);
+    check("bucket_lazy_first_put_32", pE!=0 && cache.aBucket!=0
+          && cache.nBucket==32 && cache.nByte==cacheBytes(&cache));
+    if( pE ) prollyCacheRelease(&cache, pE);
+    for(i=2; i<=40; i++){
+      pE = putNode(&cache, i, 64);
+      if( pE ) prollyCacheRelease(&cache, pE);
+    }
+    check("bucket_lazy_grows_64", cache.nBucket>=64 && cache.nByte==cacheBytes(&cache));
+    prollyCacheSetBudget(&cache, 4096);
+    check("bucket_scale_shrink_4k", cache.nBucket<=32 && cache.nByte<=4096
+          && cache.nByte==cacheBytes(&cache));
+    prollyCacheFree(&cache);
+
+    check("bucket_lazy_64m", prollyCacheInit(&cache, 64*1024*1024)==SQLITE_OK
+          && cache.aBucket==0 && cache.nBucket==0 && cache.nByte==0);
+    prollyCacheFree(&cache);
+  }
 
   /* 2. ChunkIndex 1024-entry prefix directory equivalence, merge rebuild & cleanup. */
   memset(&cs, 0, sizeof(cs));
@@ -2818,6 +2879,108 @@ int main(void){
   testCVBudgetPressureAndDemote();
   testBorrowedCacheWithCVsAndLifetime();
   testInitialBucketScalingAndIndexPrefixDir();
+  {
+    /* Verify two-pass sorted catalog deserialization:
+    ** - out-of-order V5 entries (sorted by type/name),
+    ** - multiple iTable==0 entries (view/trigger + table name retention),
+    ** - duplicate iTable>0 entries (later wins),
+    ** - >256 entries (heap fallback for aKey/aOff),
+    ** - corrupt trailing byte / invalid iTable rejection. */
+    sqlite3 *db = 0;
+    u8 *pCat = 0;
+    int cap = 64 * 1024;
+    int pos = 0, rc = SQLITE_OK, i;
+    Btree *pBt;
+    ProllyHash h1, h2;
+    sqlite3_int64 nMemBefore;
+
+    check("cat2p: open mem", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    nMemBefore = sqlite3_memory_used();
+    pCat = (u8*)sqlite3_malloc(cap);
+    check("cat2p: alloc buf", pCat!=0);
+    if( db && pCat ){
+      prollyHashCompute((const u8*)"root-a", 6, &h1);
+      prollyHashCompute((const u8*)"root-b", 6, &h2);
+      /* Build V5 catalog with 265 entries: out-of-order, dup iTable=5, 2x iTable=0. */
+      pos = 0;
+      pCat[pos++] = CATALOG_FORMAT_V5;
+      {
+        u32 nEnt = 265;
+        u32 uv = 42, appid = 99;
+        memcpy(pCat + pos, &nEnt, 4); pos += 4;
+        memcpy(pCat + pos, &uv, 4); pos += 4;
+        memcpy(pCat + pos, &appid, 4); pos += 4;
+      }
+      /* Helper macro to emit one V5 entry. */
+#define EMIT_CAT_V5(itbl, flg, pH, zTyp, zNam) do { \
+  u32 _t = (u32)(itbl); \
+  int _nt = (int)strlen(zTyp), _nn = (int)strlen(zNam); \
+  memcpy(pCat + pos, &_t, 4); pos += 4; \
+  pCat[pos++] = (u8)(flg); \
+  memcpy(pCat + pos, (pH)->data, PROLLY_HASH_SIZE); pos += PROLLY_HASH_SIZE; \
+  memcpy(pCat + pos, (pH)->data, PROLLY_HASH_SIZE); pos += PROLLY_HASH_SIZE; \
+  pCat[pos++] = (u8)(_nt & 0xff); pCat[pos++] = (u8)(_nt >> 8); \
+  pCat[pos++] = (u8)(_nn & 0xff); pCat[pos++] = (u8)(_nn >> 8); \
+  pCat[pos++] = 0; pCat[pos++] = 0; \
+  memcpy(pCat + pos, zTyp, _nt); pos += _nt; \
+  memcpy(pCat + pos, zNam, _nn); pos += _nn; \
+} while(0)
+      EMIT_CAT_V5(1, PROLLY_NODE_INTKEY, &h1, "catalog", "sqlite_master");
+      EMIT_CAT_V5(5, PROLLY_NODE_INTKEY, &h1, "table", "old_dup_5");
+      EMIT_CAT_V5(0, 0, &h1, "table", "vtab_zero");
+      EMIT_CAT_V5(0, 1, &h2, "view", "view_zero");
+      for(i=260; i>=2; i--){
+        char zName[32];
+        sqlite3_snprintf(sizeof(zName), zName, "tbl_%03d", i);
+        EMIT_CAT_V5(i, PROLLY_NODE_INTKEY, (i==5 ? &h2 : &h1), "table", zName);
+      }
+      EMIT_CAT_V5(261, PROLLY_NODE_INTKEY, &h1, "index", "idx_261");
+      EMIT_CAT_V5(262, PROLLY_NODE_INTKEY, &h1, "table", "tbl_262");
+#undef EMIT_CAT_V5
+      rc = doltliteDeserializeCatalogForTest(db, pCat, pos);
+      check("cat2p: deserialize 265 entries ok", rc==SQLITE_OK);
+      pBt = db->aDb[0].pBt;
+      check("cat2p: unique count 263", pBt->cat.n==263);
+      check("cat2p: strictly sorted",
+            pBt->cat.a[0].iTable==0 && pBt->cat.a[1].iTable==1
+            && pBt->cat.a[262].iTable==262);
+      check("cat2p: iTable=0 kept table name and updated root",
+            pBt->cat.a[0].isTableRoot==1
+            && pBt->cat.a[0].zName!=0
+            && strcmp(pBt->cat.a[0].zName, "vtab_zero")==0
+            && prollyHashCompare(&pBt->cat.a[0].root, &h2)==0);
+      check("cat2p: dup iTable=5 later entry won",
+            pBt->cat.a[5].iTable==5
+            && pBt->cat.a[5].zName!=0
+            && strcmp(pBt->cat.a[5].zName, "tbl_005")==0
+            && prollyHashCompare(&pBt->cat.a[5].root, &h2)==0);
+      check("cat2p: trailing byte rejected",
+            doltliteDeserializeCatalogForTest(db, pCat, pos - 1)==SQLITE_CORRUPT);
+
+      /* Exercise V3 named entry path. */
+      {
+        u8 v3[128];
+        int vp = 0;
+        u32 n1 = 1, t2 = 2;
+        v3[vp++] = CATALOG_FORMAT_V3;
+        memcpy(v3 + vp, &n1, 4); vp += 4;
+        memcpy(v3 + vp, &t2, 4); vp += 4;
+        v3[vp++] = PROLLY_NODE_INTKEY;
+        memcpy(v3 + vp, h1.data, PROLLY_HASH_SIZE); vp += PROLLY_HASH_SIZE;
+        memcpy(v3 + vp, h1.data, PROLLY_HASH_SIZE); vp += PROLLY_HASH_SIZE;
+        v3[vp++] = 4; v3[vp++] = 0;
+        memcpy(v3 + vp, "v3tb", 4); vp += 4;
+        check("cat2p: v3 named entry ok",
+              doltliteDeserializeCatalogForTest(db, v3, vp)==SQLITE_OK
+              && db->aDb[0].pBt->cat.n==1
+              && db->aDb[0].pBt->cat.a[0].zName!=0
+              && strcmp(db->aDb[0].pBt->cat.a[0].zName, "v3tb")==0);
+      }
+      sqlite3_free(pCat);
+    }
+    if( db ) sqlite3_close(db);
+    (void)nMemBefore;
+  }
   {
     /* Steal-on-mutate (re-keying, refcount>1, error/OOM auto-free, dedup)
     ** and borrowed rebind + zero-growth ProllyCacheEntry check. */

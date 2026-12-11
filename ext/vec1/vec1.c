@@ -13578,7 +13578,7 @@ int sqlite3Vec1InitAVX2(
 
 # if defined(_MSC_VER)
 #  include <intrin.h>
-static int vec1HasAvx2(void)
+static int vec1ProbeAvx2(void)
 {
   int regs[4];
   __cpuid(regs, 1);
@@ -13592,12 +13592,29 @@ static int vec1HasAvx2(void)
   return (ebx & (1 << 5)) != 0;      // AVX2
 }
 # else
-static int vec1HasAvx2(void){
+static int vec1ProbeAvx2(void){
   /* Clang/GCC */
   __builtin_cpu_init();
-  return __builtin_cpu_supports("avx2");
+  return __builtin_cpu_supports("avx2") ? 1 : 0;
 }
 # endif
+
+static int vec1HasAvx2(void){
+  static int cached = -1;
+# if defined(__GNUC__) || defined(__clang__)
+  int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if( v<0 ){
+    v = vec1ProbeAvx2();
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+  }
+  return v;
+# else
+  if( cached<0 ){
+    cached = vec1ProbeAvx2();
+  }
+  return cached;
+# endif
+}
 
 static int initMultiExtension(
   sqlite3 *db, 

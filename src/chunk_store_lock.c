@@ -501,15 +501,9 @@ int chunkStoreReplaceLockedFile(
 
 /* Backup changes database identity. The displaced refs and an installed
 ** commit in the graph-lock sidecar let stale peers follow that replacement. */
-static int csReadReplacementProof(
-  ChunkStore *cs,
-  ProllyHash *pFrom,
-  ProllyHash *pTo,
-  int *pValid
-){
+static int csReadReplacementProof(ChunkStore *cs, ProllyHash *pFrom, ProllyHash *pTo, int *pValid){
   u8 aBuf[CS_REPLACEMENT_PROOF_SIZE];
   int rc;
-
   *pValid = 0;
   memset(pFrom, 0, sizeof(*pFrom));
   memset(pTo, 0, sizeof(*pTo));
@@ -525,13 +519,8 @@ static int csReadReplacementProof(
   return SQLITE_OK;
 }
 
-static int csWriteReplacementProof(
-  ChunkStore *cs,
-  const ProllyHash *pFrom,
-  const ProllyHash *pTo
-){
+static int csWriteReplacementProof(ChunkStore *cs, const ProllyHash *pFrom, const ProllyHash *pTo){
   u8 aBuf[CS_REPLACEMENT_PROOF_SIZE];
-
   if( prollyHashIsEmpty(pFrom) || prollyHashIsEmpty(pTo) ) return SQLITE_OK;
   PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
   CS_WRITE_U32(aBuf, CS_REPLACEMENT_PROOF_MAGIC);
@@ -540,11 +529,7 @@ static int csWriteReplacementProof(
   return sqlite3OsWrite(CS_GRAPH_LOCK(cs)->pFile, aBuf, sizeof(aBuf), 0);
 }
 
-int chunkStorePublishPathReplacementProof(
-  ChunkStore *cs,
-  const ProllyHash *pFrom,
-  const ProllyHash *pTo
-){
+int chunkStorePublishPathReplacementProof(ChunkStore *cs, const ProllyHash *pFrom, const ProllyHash *pTo){
   PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
   return csWriteReplacementProof(cs, pFrom, pTo);
 }
@@ -688,6 +673,24 @@ int csReloadFromDiskPreservingLocalRefs(ChunkStore *cs){
 
 static int csMovedFileIsOursAfterTail(ChunkStore *cs, int *pIsOurs);
 
+/* Fast 64B zero-tail probe under PSOW/atomic VFS; full sector probe otherwise. */
+static int csTailHasRecordAtFast(ChunkStore *cs, i64 iOff, i64 physSize, int *pHas){
+  *pHas = 0;
+  if( physSize<=iOff ) return SQLITE_OK;
+  if( cs->file.pFile && (sqlite3OsDeviceCharacteristics(cs->file.pFile)
+      & (SQLITE_IOCAP_POWERSAFE_OVERWRITE|SQLITE_IOCAP_ATOMIC))!=0 ){
+    u8 a[64];
+    int n = (int)MIN(physSize - iOff, (i64)sizeof(a)), i = 0;
+    int rc = sqlite3OsRead(cs->file.pFile, a, n, iOff);
+    if( rc==SQLITE_IOERR_SHORT_READ ) rc = SQLITE_OK;
+    if( rc!=SQLITE_OK ) return rc;
+    for( ; i+8<=n; i+=8 ){ u64 w; memcpy(&w, a + i, 8); if( w ){ *pHas = 1; return SQLITE_OK; } }
+    for( ; i<n; i++ ){ if( a[i] ){ *pHas = 1; return SQLITE_OK; } }
+    return SQLITE_OK;
+  }
+  return csTailHasRecordAt(cs, iOff, physSize, pHas);
+}
+
 static int csAdoptMatchingCloseMarker(
   ChunkStore *cs,
   i64 fileSize,
@@ -719,7 +722,7 @@ static int csAdoptMatchingCloseMarker(
   if( fileSize!=iMarker+(i64)sizeof(aRoot) ){
     int bRecord = 1;
     if( iNext<iMarker+(i64)sizeof(aRoot) ) return SQLITE_OK;
-    rc = csTailHasRecordAt(cs, iNext, fileSize, &bRecord);
+    rc = csTailHasRecordAtFast(cs, iNext, fileSize, &bRecord);
     if( rc!=SQLITE_OK ) return rc;
     if( bRecord ) return SQLITE_OK;
     fileSize = iMarker+(i64)sizeof(aRoot);
@@ -892,29 +895,16 @@ void chunkStoreUnlock(ChunkStore *cs){
 }
 
 static int csMovedFileMatchesRefs(
-  ChunkStore *cs,
-  ChunkStore *pSrc,
-  const BranchRef *aBranches,
-  int nBranches,
-  const ProllyHash *pCommittedRefsHash,
-  int *pIsOurs
+  ChunkStore *cs, ChunkStore *pSrc, const BranchRef *aBranches, int nBranches,
+  const ProllyHash *pCommittedRefsHash, int *pIsOurs
 ){
   ChunkStore cand;
-  ProllyHash from;
-  ProllyHash to;
-  int acquired = 0;
-  int lockBusy = 0;
-  int lockUnavailable = 0;
-  int valid = 0;
-  int rc;
-
+  ProllyHash from, to;
+  int acquired = 0, lockBusy = 0, lockUnavailable = 0, valid = 0, rc;
   *pIsOurs = 0;
   if( cs->isMemory || cs->isBuffer || cs->file.pFile==0 ) return SQLITE_OK;
   if( cs->file.zFilename==0 || cs->file.zFilename[0]==0 ) return SQLITE_OK;
-  if( cs->file.iFileSize<=0 ){
-    *pIsOurs = 1;
-    return SQLITE_OK;
-  }
+  if( cs->file.iFileSize<=0 ){ *pIsOurs = 1; return SQLITE_OK; }
 
   rc = csLockForReplacementProof(cs, &acquired);
   /* A peer holding the lock or an unwritable lock sidecar/directory only
@@ -1112,7 +1102,7 @@ static int csDetectExternalChanges(
       if( pMovedAdopt ) *pMovedAdopt = 1;
     }else if( fileSize > cs->file.iFileSize && fileSize!=cs->iFailedTailEnd ){
       int bRecord = 0;
-      rc = csTailHasRecord(cs, fileSize, &bRecord);
+      rc = csTailHasRecordAtFast(cs, cs->file.iFileSize, fileSize, &bRecord);
       if( rc!=SQLITE_OK ) return rc;
       if( bRecord ){
         int adopted = 0;
@@ -1165,7 +1155,8 @@ static int csFileSnapshotUnchanged(ChunkStore *cs){
 #endif
   if( state.iFileSize>cs->file.iFileSize ){
     int bRecord = 1;
-    if( csTailHasRecord(cs, state.iFileSize, &bRecord)!=SQLITE_OK || bRecord ){
+    if( csTailHasRecordAtFast(cs, cs->file.iFileSize, state.iFileSize,
+                              &bRecord)!=SQLITE_OK || bRecord ){
       return 0;
     }
   }
@@ -1278,9 +1269,7 @@ static int csIncrementalTailRefresh(ChunkStore *cs){
       int nMerged = 0;
       rc = csMergeIndex(cs, &aMerged, &nMerged);
       if( rc==SQLITE_OK ){
-        sqlite3_free(cs->index.aIndex);
-        cs->index.aIndex = aMerged;
-        cs->index.nIndex = nMerged;
+        csIndexReplaceMergedEntries(&cs->index, aMerged, nMerged);
         cs->staging.nRecent = 0;
         csRecentHTClear(cs);
       }
@@ -1465,6 +1454,7 @@ static int csReloadFromDisk(ChunkStore *cs){
 
   {
     int keepReadOnly = cs->readOnly;
+    csIndexReleaseShared(&cs->index);
     csCaptureReloadState(cs, &saved);
     csAdoptOpenedStoreState(cs, &tmp);
     cs->readOnly = keepReadOnly;
