@@ -6,9 +6,7 @@ static SQLITE_INLINE int cursorSeekReadResult(Btree *p, int rc){
   return rc==SQLITE_NOTFOUND ? btreeReadResult(p, rc) : rc;
 }
 
-static SQLITE_INLINE int cursorHasHintInline(
-  const BtCursor *pCur, unsigned int mask
-){
+static SQLITE_INLINE int cursorHasHintInline(const BtCursor *pCur, unsigned int mask){
   return (pCur->hints & mask) != 0;
 }
 
@@ -41,10 +39,7 @@ static SQLITE_INLINE void cacheCurrentTreePayloadInline(BtCursor *pCur){
   }
 }
 
-int keyInfoHasUnsupportedCollation(
-  const KeyInfo *pKeyInfo,
-  int nField
-){
+int keyInfoHasUnsupportedCollation(const KeyInfo *pKeyInfo, int nField){
   int i;
   if( !pKeyInfo ) return 0;
   if( nField<=0 || nField>pKeyInfo->nAllField ){
@@ -62,10 +57,7 @@ int keyInfoHasUnsupportedCollation(
   return 0;
 }
 
-int unpackedRecordHasNocaseNul(
-  const KeyInfo *pKeyInfo,
-  const UnpackedRecord *pIdxKey
-){
+int unpackedRecordHasNocaseNul(const KeyInfo *pKeyInfo, const UnpackedRecord *pIdxKey){
   int i;
   int nField;
   if( !pKeyInfo || !pIdxKey ) return 0;
@@ -95,12 +87,7 @@ static void recordAppendSeekFloor(struct TableEntry *pTE, i64 intKey){
   pTE->appendSeekFloorValid = 1;
 }
 
-int prollyBtCursorTableMoveto(
-  BtCursor *pCur,
-  i64 intKey,
-  int bias,
-  int *pRes
-){
+int prollyBtCursorTableMoveto(BtCursor *pCur, i64 intKey, int bias, int *pRes){
   int rc;
   struct TableEntry *pTE;
   int rootIsEmpty;
@@ -222,12 +209,7 @@ table_moveto_deferred_miss:
   }
   return rc;
 }
-int sqlite3BtreeTableMoveto(
-  BtCursor *pCur,
-  i64 intKey,
-  int bias,
-  int *pRes
-){
+int sqlite3BtreeTableMoveto(BtCursor *pCur, i64 intKey, int bias, int *pRes){
   if( !pCur ) return SQLITE_OK;
   if( pCur->pCurOps==&prollyCursorOps ){
     return cursorSeekReadResult(pCur->pBtree,
@@ -237,12 +219,8 @@ int sqlite3BtreeTableMoveto(
       pCur->pCurOps->xTableMoveto(pCur, intKey, bias, pRes));
 }
 static int cursorCompareRecordOrSortKey(
-  KeyInfo *pKeyInfo,
-  const u8 *pKey, int nKey,
-  const u8 *pVal, int nVal,
-  UnpackedRecord *pIdxKey,
-  u8 **ppRecBuf, int *pnRecBufAlloc,
-  int *pCmp
+  KeyInfo *pKeyInfo, const u8 *pKey, int nKey, const u8 *pVal, int nVal,
+  UnpackedRecord *pIdxKey, u8 **ppRecBuf, int *pnRecBufAlloc, int *pCmp
 ){
   if( nVal==0 ){
     int rc = recordFromSortKeyBufferColl(pKey, nKey, pKeyInfo,
@@ -255,23 +233,15 @@ static int cursorCompareRecordOrSortKey(
   return SQLITE_OK;
 }
 
-static int cursorIsExactFullKey(
-  const BtCursor *pCur,
-  int nIdxField,
-  int exactMutMapKey
-){
+static int cursorIsExactFullKey(const BtCursor *pCur, int nIdxField, int exactMutMapKey){
   return pCur->pKeyInfo
       && (exactMutMapKey
           || (!pCur->isTableRoot && nIdxField >= pCur->pKeyInfo->nAllField));
 }
 
 static int cursorKeyDeletedInMaps(
-  BtCursor *pCur,
-  struct TableEntry *pTE,
-  const u8 *pKey,
-  int nKey,
-  int bAnyMap,
-  int *pDeleted
+  BtCursor *pCur, struct TableEntry *pTE, const u8 *pKey, int nKey,
+  int bAnyMap, int *pDeleted
 ){
   ProllyMutMap *pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
   ProllyMutMapEntry *pEntry = 0;
@@ -300,17 +270,10 @@ static int cursorKeyDeletedInMaps(
 }
 
 static int findMatchingMutMapEntry(
-  ProllyMutMap *pMap,
-  KeyInfo *pKeyInfo,
-  UnpackedRecord *pIdxKey,
-  const u8 *pSortKey,
-  int nSortKey,
-  int bExactKey,
-  const u8 *pTreeKey,
-  int nTreeKey,
-  ProllyMutMapEntry **ppMatch,
-  int *pCmp,
-  int *pEqSeen
+  ProllyMutMap *pMap, KeyInfo *pKeyInfo, UnpackedRecord *pIdxKey,
+  const u8 *pSortKey, int nSortKey, int bExactKey,
+  const u8 *pTreeKey, int nTreeKey,
+  ProllyMutMapEntry **ppMatch, int *pCmp, int *pEqSeen
 ){
   int rc = SQLITE_OK;
   int cmp = 0;
@@ -399,12 +362,8 @@ static int findMatchingMutMapEntry(
 }
 
 static int scanMutMapForCustomCollation(
-  BtCursor *pCur,
-  ProllyMutMap *pMap,
-  UnpackedRecord *pIdxKey,
-  int dir,
-  ProllyMutMapEntry **ppMatch,
-  int *pCmp
+  BtCursor *pCur, ProllyMutMap *pMap, UnpackedRecord *pIdxKey,
+  int dir, ProllyMutMapEntry **ppMatch, int *pCmp
 ){
   int i;
   int rc = SQLITE_OK;
@@ -448,11 +407,7 @@ static int scanMutMapForCustomCollation(
 }
 
 static int scanTreeForCustomCollation(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  int dir,
-  int *pFound,
-  int *pCmp
+  BtCursor *pCur, UnpackedRecord *pIdxKey, int dir, int *pFound, int *pCmp
 ){
   int rc;
   int res = 0;
@@ -508,12 +463,8 @@ static int scanTreeForCustomCollation(
 }
 
 static int indexMovetoBuildSeekKey(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  int *pnSeekKeyField,
-  int *pnSortKey,
-  u8 **ppSortKey,
-  int *pExactMutMapKey
+  BtCursor *pCur, UnpackedRecord *pIdxKey, int *pnSeekKeyField,
+  int *pnSortKey, u8 **ppSortKey, int *pExactMutMapKey
 ){
   int nSeekKeyField = 0, nSortKey = 0, nIntField, rc = SQLITE_NOTFOUND;
 
@@ -644,12 +595,8 @@ static int indexMovetoExactMutMap(
 /* Whether a full primary-key seek names a row deleted in this transaction.
 ** Only the whole key is exact: a prefix may still match a live row. */
 static int indexMovetoEqDeleted(
-  BtCursor *pCur,
-  struct TableEntry *pTE,
-  const u8 *pSortKey,
-  int nSortKey,
-  int nSeekKeyField,
-  int *pDeleted
+  BtCursor *pCur, struct TableEntry *pTE, const u8 *pSortKey, int nSortKey,
+  int nSeekKeyField, int *pDeleted
 ){
   if( *pDeleted ) return SQLITE_OK;
   if( !pCur->isTableRoot || !pCur->pKeyInfo
@@ -661,13 +608,8 @@ static int indexMovetoEqDeleted(
 }
 
 static int indexMovetoCustomCollation(
-  BtCursor *pCur,
-  struct TableEntry *pTE,
-  UnpackedRecord *pIdxKey,
-  int nSeekKeyField,
-  int exactMutMapKey,
-  int *pRes,
-  int *pDone
+  BtCursor *pCur, struct TableEntry *pTE, UnpackedRecord *pIdxKey,
+  int nSeekKeyField, int exactMutMapKey, int *pRes, int *pDone
 ){
   ProllyMutMap *pPending;
   ProllyMutMapEntry *pEntry = 0;
@@ -750,11 +692,7 @@ static int indexMovetoCustomCollation(
 }
 
 static int indexMovetoLeafValue(
-  BtCursor *pCur,
-  ProllyCacheEntry **ppLeaf,
-  int i,
-  const u8 **ppVal,
-  int *pnVal
+  BtCursor *pCur, ProllyCacheEntry **ppLeaf, int i, const u8 **ppVal, int *pnVal
 ){
   ProllyCacheEntry *pLeaf = *ppLeaf;
   if( pLeaf->node.nValuePrefix ){
@@ -771,11 +709,7 @@ static int indexMovetoLeafValue(
 }
 
 static int treeKeyMaskedInMutMap(
-  BtCursor *pCur,
-  const u8 *pSK,
-  int nSK,
-  int bSkipOverwritten,
-  int *pMasked
+  BtCursor *pCur, const u8 *pSK, int nSK, int bSkipOverwritten, int *pMasked
 ){
   ProllyMutMapEntry *mmE = 0;
   int rc;
@@ -792,14 +726,8 @@ static int treeKeyMaskedInMutMap(
 }
 
 static int indexMovetoScanTreeLeaf(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  const u8 *pSortKey,
-  int nSortKey,
-  int nSeekKeyField,
-  int *pTreeFound,
-  int *pTreeCmp,
-  int *pTreeEqSeen
+  BtCursor *pCur, UnpackedRecord *pIdxKey, const u8 *pSortKey, int nSortKey,
+  int nSeekKeyField, int *pTreeFound, int *pTreeCmp, int *pTreeEqSeen
 ){
   int rc = SQLITE_OK;
   int iLevel;
@@ -1034,11 +962,7 @@ int currentMergedKey(BtCursor *pCur, const u8 **ppKey, int *pnKey){
 ** pEmpty: no entries at all. pNoneBelow: every entry is at or above the
 ** bound; the cursor is left on the first one. */
 static int positionBeforeBound(
-  BtCursor *pCur,
-  const u8 *pBound,
-  int nBound,
-  int *pEmpty,
-  int *pNoneBelow
+  BtCursor *pCur, const u8 *pBound, int nBound, int *pEmpty, int *pNoneBelow
 ){
   int rc;
   int res = 0;
@@ -1072,12 +996,8 @@ static int positionBeforeBound(
 ** when the landing is one of those the bound moves to prefix+0x80, which
 ** every neighbour starts with and no field start does. */
 static int indexMovetoPrefixLast(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  const u8 *pSortKey,
-  int nSortKey,
-  int nSeekKeyField,
-  int *pRes
+  BtCursor *pCur, UnpackedRecord *pIdxKey, const u8 *pSortKey, int nSortKey,
+  int nSeekKeyField, int *pRes
 ){
   u8 *pBound = 0;
   int nBound = 0;
@@ -1170,11 +1090,7 @@ static struct TableEntry *syncCursorRootAndMutMap(BtCursor *pCur){
   return pTE;
 }
 
-static int indexMovetoPrepare(
-  BtCursor *pCur,
-  int bFlushScanDeletes,
-  struct TableEntry **ppTE
-){
+static int indexMovetoPrepare(BtCursor *pCur, int bFlushScanDeletes, struct TableEntry **ppTE){
   struct TableEntry *pTE;
   if( pCur->eState==CURSOR_FAULT && pCur->bCatalogGone ){
     return doltliteBtreeCursorFaultCode(pCur);
@@ -1197,19 +1113,9 @@ static int indexMovetoPrepare(
 }
 
 static int indexMovetoTryExactTree(
-  BtCursor *pCur,
-  struct TableEntry *pTE,
-  int nIdxField,
-  int defaultRc,
-  u8 *pEqSeen,
-  const u8 *pSortKey,
-  int nSortKey,
-  int exactMutMapKey,
-  int isDeleted,
-  int exactOnly,
-  int bCheckAboveRoot,
-  int *pRes,
-  int *pDone
+  BtCursor *pCur, struct TableEntry *pTE, int nIdxField, int defaultRc,
+  u8 *pEqSeen, const u8 *pSortKey, int nSortKey, int exactMutMapKey,
+  int isDeleted, int exactOnly, int bCheckAboveRoot, int *pRes, int *pDone
 ){
   int rc;
   *pDone = 0;
@@ -1240,12 +1146,8 @@ static int indexMovetoTryExactTree(
 ** zero-value payload caching. Leaves *pDone=0 on past-end or rare mid-field
 ** numeric prefix landings so the caller falls through to leaf scan. */
 static int indexMovetoCleanPrefixTree(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  const u8 *pSortKey,
-  int nSortKey,
-  int *pRes,
-  int *pDone
+  BtCursor *pCur, UnpackedRecord *pIdxKey, const u8 *pSortKey, int nSortKey,
+  int *pRes, int *pDone
 ){
   int seekRes = 0;
   int rc;
@@ -1297,21 +1199,11 @@ static int indexMovetoCleanPrefixTree(
 }
 
 static int indexMovetoFindMutCandidate(
-  BtCursor *pCur,
-  struct TableEntry *pTE,
-  UnpackedRecord *pIdxKey,
-  const u8 *pSortKey,
-  int nSortKey,
-  int exactMutMapKey,
-  int treeFound,
-  int treeCmp,
-  ProllyMutMapEntry **ppMutE,
-  const u8 **ppMutKey,
-  int *pnMutKey,
-  int *pMutCmp,
-  int *pMutEqSeen,
-  int *pMutFromCursorMap,
-  int *pMutFound
+  BtCursor *pCur, struct TableEntry *pTE, UnpackedRecord *pIdxKey,
+  const u8 *pSortKey, int nSortKey, int exactMutMapKey,
+  int treeFound, int treeCmp, ProllyMutMapEntry **ppMutE,
+  const u8 **ppMutKey, int *pnMutKey, int *pMutCmp,
+  int *pMutEqSeen, int *pMutFromCursorMap, int *pMutFound
 ){
   ProllyMutMap *pPending = pTE ? (ProllyMutMap*)pTE->pPending : 0;
   int savedEqSeen;
@@ -1397,17 +1289,127 @@ static int indexMovetoFallbackLast(BtCursor *pCur, int *pRes){
   return SQLITE_OK;
 }
 
-static int prollyIndexMoveto(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  int *pRes,
-  int exactOnly
-){
+/* Single-leaf clean-tree 1-col MEM_Int prefix seek fast path. */
+static int indexMovetoSingleLeafInt1(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes){
+  struct TableEntry *pTE;
+  ProllyCacheEntry *pLeaf;
+  const ProllyNode *pNode;
+  double d;
+  u64 targetU64;
+  int nItems, lo, hi, bMatch = 0, bSeekEq;
+
+  if( pCur->eState==CURSOR_FAULT || pCur->isTableRoot
+   || pIdxKey->nField!=1 || pIdxKey->default_rc<0
+   || !pCur->pKeyInfo || pCur->pKeyInfo->nAllField<=1
+   || pCur->pCachedKeyInfo!=pCur->pKeyInfo
+   || (pCur->keyInfoFlags & CUR_KI_ALL_BINARY_ASC)==0
+   || (pIdxKey->aMem[0].flags
+       & (MEM_Int|MEM_Null|MEM_Real|MEM_IntReal|MEM_Blob|MEM_Zero))!=MEM_Int
+   || !sortKeyInt64FitsExact(pIdxKey->aMem[0].u.i)
+   || pCur->pCur.iLevel!=0
+   || (pLeaf = pCur->pCur.aLevel[0].pEntry)==0
+   || pLeaf->node.level!=0 || pLeaf->node.nItems<=0
+   || !prollyNodeHasZeroValues(&pLeaf->node)
+   || !pCur->pSeekSortKey || pCur->nSeekSortKeyAlloc<9 ){
+    return 0;
+  }
+
+  PROLLY_ASSERT_CURSOR_OWNED(pCur);
+  pTE = cursorTableEntry(pCur);
+  if( !pTE || (pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
+   || (pTE->pPending && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending))
+   || prollyHashCompare(&pTE->root, &pLeaf->hash)!=0 ){
+    return 0;
+  }
+
+  d = (double)pIdxKey->aMem[0].u.i;
+  memcpy(&targetU64, &d, 8);
+  targetU64 = (targetU64 & ((u64)1 << 63)) ? ~targetU64 : (targetU64 ^ ((u64)1 << 63));
+  pNode = &pLeaf->node;
+  nItems = pNode->nItems;
+  lo = 0;
+  hi = nItems;
+
+  if( pNode->fixedKeyLen>=9
+   && (pNode->auxFlags & PROLLY_NODE_AUX_FIRST_BYTE)!=0
+   && pNode->firstKeyByte==SORTKEY_NUM ){
+    const u8 *pKeyData = pNode->pKeyData;
+    size_t fixedLen = (size_t)pNode->fixedKeyLen;
+    while( lo<hi ){
+      int mid = lo + ((hi - lo) >> 1);
+      if( prollyLoadBE64(pKeyData + (size_t)mid * fixedLen + 1)<targetU64 ) lo = mid + 1;
+      else hi = mid;
+    }
+  }else{
+    while( lo<hi ){
+      int mid = lo + ((hi - lo) >> 1);
+      const u8 *pSK;
+      int nSK;
+      prollyBtreeNodeKeyInline(pNode, mid, &pSK, &nSK);
+      if( nSK>=9 ){
+        if( pSK[0]<SORTKEY_NUM
+         || (pSK[0]==SORTKEY_NUM && prollyLoadBE64(pSK + 1)<targetU64) ){
+          lo = mid + 1;
+        }else{
+          hi = mid;
+        }
+      }else if( nSK==0 || pSK[0]<SORTKEY_NUM ){
+        lo = mid + 1;
+      }else{
+        hi = mid;
+      }
+    }
+  }
+
+  if( lo<nItems ){
+    const u8 *pSK;
+    int nSK;
+    prollyBtreeNodeKeyInline(pNode, lo, &pSK, &nSK);
+    bMatch = (nSK>=9 && pSK[0]==SORTKEY_NUM && prollyLoadBE64(pSK + 1)==targetU64);
+    if( bMatch && nSK>9 && !sortKeyByteStartsField(pSK[9]) ) return 0;
+  }
+
+  if( pCur->pBtree ) pCur->pBtree->nSeek++;
+  if( pCur->pBt ) prollyStatAdd(&pCur->pBt->stats, nSeek, 1);
+  cursorClearMergeStateInline(pCur);
+  if( pCur->cachedPayloadOwned ){ CLEAR_CACHED_PAYLOAD(pCur); }
+  else { pCur->pCachedPayload = 0; pCur->nCachedPayload = 0; }
+  pCur->nCompareSortKey = 0; pCur->nCompareKeyField = 0;
+  pCur->compareKeyInBuf = 0; pCur->eqSeekMatch = 0;
+  pCur->pCur.root = pTE->root;
+  pCur->pMutMap = (ProllyMutMap*)pTE->pPending;
+
+  pCur->pSeekSortKey[0] = SORTKEY_NUM;
+  sortKeyStoreBE64(pCur->pSeekSortKey + 1, targetU64);
+  pCur->nSeekSortKey = 9; pCur->nSeekKeyField = 1;
+  bSeekEq = cursorHasHintInline(pCur, BTREE_SEEK_EQ);
+  pCur->nEqProbeSortKey = bSeekEq ? 9 : 0;
+  pCur->nEqProbeKeyField = bSeekEq ? 1 : 0;
+
+  pCur->pCur.nAdvance = 0; pCur->pCur.bLargeScan = 0;
+  pCur->pCur.bDropScan = 0; pCur->pCur.bScanFromStart = 0;
+  pCur->pCur.nFarSeek = 0;
+  pCur->pCur.eState = PROLLY_CURSOR_VALID;
+  pCur->eState = CURSOR_VALID;
+
+  if( lo>=nItems ){
+    pCur->pCur.aLevel[0].idx = nItems - 1;
+    pIdxKey->eqSeen = 0; *pRes = -1;
+    return 1;
+  }
+  pCur->pCur.aLevel[0].idx = lo;
+  pIdxKey->eqSeen = (u8)bMatch;
+  *pRes = bMatch ? pIdxKey->default_rc : 1;
+  if( bSeekEq ) pCur->eqSeekMatch = (i8)(bMatch ? 1 : -1);
+  return 1;
+}
+
+static int prollyIndexMoveto(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes, int exactOnly){
   struct TableEntry *pTE = 0;
-  int rc;
-  int done = 0;
+  int rc, done = 0;
 
   assert( !pCur->curIntKey );
+  if( indexMovetoSingleLeafInt1(pCur, pIdxKey, pRes) ) return SQLITE_OK;
 
   rc = indexMovetoPrepare(pCur, 1, &pTE);
   if( rc!=SQLITE_OK ) return rc;
@@ -1627,22 +1629,14 @@ int prollyBtCursorIndexMoveto(
 ){
   return prollyIndexMoveto(pCur, pIdxKey, pRes, 0);
 }
-int sqlite3BtreeProllyIndexMovetoExact(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  int *pRes
-){
+int sqlite3BtreeProllyIndexMovetoExact(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes){
   if( pCur && pCur->pCurOps==&prollyCursorOps ){
     return cursorSeekReadResult(pCur->pBtree,
         prollyIndexMoveto(pCur, pIdxKey, pRes, 1));
   }
   return sqlite3BtreeIndexMoveto(pCur, pIdxKey, pRes);
 }
-int sqlite3BtreeIndexMoveto(
-  BtCursor *pCur,
-  UnpackedRecord *pIdxKey,
-  int *pRes
-){
+int sqlite3BtreeIndexMoveto(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes){
   if( !pCur ) return SQLITE_OK;
   if( pCur->pCurOps==&prollyCursorOps ){
     return cursorSeekReadResult(pCur->pBtree,
