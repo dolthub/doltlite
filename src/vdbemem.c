@@ -126,6 +126,29 @@ static void vdbeMemRenderNum(int sz, char *zBuf, Mem *p){
       p->n += 2;
     }
   }else{
+#ifdef DOLTLITE_PROLLY
+    double r = p->u.r;
+    int nDigit = p->db ? p->db->nFpDigit : 17;
+    if( nDigit>=15 && r>-1e15 && r<1e15 ){
+      i64 iv = (i64)r;
+      if( (double)iv==r ){
+        if( iv!=0 ){
+          p->n = sqlite3Int64ToText(iv, zBuf);
+          memcpy(zBuf+p->n, ".0", 3);
+          p->n += 2;
+          return;
+        }else{
+          u64 bits;
+          memcpy(&bits, &r, sizeof(bits));
+          if( bits==0 ){
+            memcpy(zBuf, "0.0", 4);
+            p->n = 3;
+            return;
+          }
+        }
+      }
+    }
+#endif
     sqlite3StrAccumInit(&acc, 0, zBuf, sz, 0);
     sqlite3_str_appendf(&acc, "%!.*g",
          (p->db ? p->db->nFpDigit : 17), p->u.r);

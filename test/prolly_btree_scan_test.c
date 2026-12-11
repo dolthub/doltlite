@@ -1537,6 +1537,455 @@ static void testSorterDirectAndZeroCopy(void){
   dlTestRemoveDb(zSpillDb);
 }
 
+static void checkRealSortMatches(
+  sqlite3 *db,
+  const char *zTag,
+  const char *zSql,
+  const char *zRefSql
+){
+  sqlite3_stmt *pA = 0;
+  sqlite3_stmt *pB = 0;
+  int rcA, rcB;
+  int row = 0;
+  int ok = 1;
+  if( sqlite3_prepare_v2(db, zSql, -1, &pA, 0)!=SQLITE_OK
+   || sqlite3_prepare_v2(db, zRefSql, -1, &pB, 0)!=SQLITE_OK ){
+    sqlite3_finalize(pA);
+    sqlite3_finalize(pB);
+    check(zTag, 0);
+    return;
+  }
+  for(;;){
+    rcA = sqlite3_step(pA);
+    rcB = sqlite3_step(pB);
+    if( rcA!=rcB ){ ok = 0; break; }
+    if( rcA!=SQLITE_ROW ) break;
+    {
+      int tA = sqlite3_column_type(pA, 0);
+      int tB = sqlite3_column_type(pB, 0);
+      if( tA!=tB ){ ok = 0; break; }
+      if( tA==SQLITE_INTEGER ){
+        if( sqlite3_column_int64(pA, 0)!=sqlite3_column_int64(pB, 0) ){
+          ok = 0; break;
+        }
+      }else if( tA==SQLITE_FLOAT ){
+        if( sqlite3_column_double(pA, 0)!=sqlite3_column_double(pB, 0) ){
+          ok = 0; break;
+        }
+      }else if( tA!=SQLITE_NULL ){
+        const char *sA = (const char*)sqlite3_column_text(pA, 0);
+        const char *sB = (const char*)sqlite3_column_text(pB, 0);
+        if( !sA || !sB || strcmp(sA, sB)!=0 ){ ok = 0; break; }
+      }
+      if( sqlite3_column_count(pA)>1
+       && sqlite3_column_int64(pA, 1)!=sqlite3_column_int64(pB, 1) ){
+        ok = 0; break;
+      }
+    }
+    row++;
+  }
+  sqlite3_finalize(pA);
+  sqlite3_finalize(pB);
+  if( rcA!=SQLITE_DONE ) ok = 0;
+  check(zTag, ok && row>0);
+}
+
+static void runRealSorterOnDb(sqlite3 *db, const char *zTag){
+  sqlite3_stmt *pIns = 0;
+  int i;
+  char label[128];
+  static const double aSpecial[] = {
+    -1e308, -1e15, -9007199254740992.0, -100.5, -1.0, -1e-308, -5e-324,
+    -0.0, 0.0, 5e-324, 1e-308, 0.5, 1.0, 1.5, 100.5, 9007199254740992.0,
+    9007199254740996.0, 1e15, 1e308
+  };
+  static const i64 aBigInts[] = {
+    -9223372036854775807LL - 1, -9223372036854775807LL,
+    -9007199254740996LL, -9007199254740995LL, -9007199254740993LL,
+    -9007199254740992LL, -1000000000000LL, -5000000000LL, -70000, -100,
+    -1, 0, 1, 42, 70000, 5000000000LL, 1000000000000LL,
+    9007199254740992LL, 9007199254740993LL, 9007199254740994LL,
+    9007199254740995LL, 9007199254740996LL,
+    9223372036854775806LL, 9223372036854775807LL
+  };
+  double posInf = 1e308 * 10.0;
+  double negInf = -posInf;
+
+  check("rsort: schema", dlExecSql(db,
+    "CREATE TABLE rf(id INTEGER PRIMARY KEY, v REAL, c2 INT);"
+    "CREATE TABLE rm(id INTEGER PRIMARY KEY, v, c2 INT);"
+    "CREATE TABLE rsmall(id INTEGER PRIMARY KEY, v REAL);"
+    "CREATE TABLE rmed(id INTEGER PRIMARY KEY, v REAL);"
+    "CREATE TABLE rconst(id INTEGER PRIMARY KEY, v REAL, c2 INT);"
+    "CREATE TABLE rnull(id INTEGER PRIMARY KEY, v, c2 INT);"
+    "CREATE TABLE rmix(id INTEGER PRIMARY KEY, v, c2 INT);"
+    "CREATE INDEX rf_ref ON rf(v, c2 DESC);"
+    "CREATE INDEX rm_ref ON rm(v, c2 DESC);"
+    "CREATE INDEX rm_v ON rm(v);"
+    "CREATE INDEX rnull_ref ON rnull(v, c2);"
+  )==SQLITE_OK);
+
+  /* Populate rf (> 128 rows for heap + MSD radix) with specials, +/-Inf, dups */
+  check("rsort: begin", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  check("rsort: prep rf",
+    sqlite3_prepare_v2(db, "INSERT INTO rf VALUES(?,?,?);", -1, &pIns, 0)==SQLITE_OK);
+  for(i=0; i<(int)(sizeof(aSpecial)/sizeof(aSpecial[0])); i++){
+    sqlite3_bind_int(pIns, 1, i+1);
+    sqlite3_bind_double(pIns, 2, aSpecial[i]);
+    sqlite3_bind_int(pIns, 3, (i*7)%19);
+    sqlite3_step(pIns); sqlite3_reset(pIns);
+  }
+  sqlite3_bind_int(pIns, 1, 100); sqlite3_bind_double(pIns, 2, negInf);
+  sqlite3_bind_int(pIns, 3, 5); sqlite3_step(pIns); sqlite3_reset(pIns);
+  sqlite3_bind_int(pIns, 1, 101); sqlite3_bind_double(pIns, 2, posInf);
+  sqlite3_bind_int(pIns, 3, 3); sqlite3_step(pIns); sqlite3_reset(pIns);
+  sqlite3_bind_int(pIns, 1, 102); sqlite3_bind_double(pIns, 2, negInf);
+  sqlite3_bind_int(pIns, 3, 1); sqlite3_step(pIns); sqlite3_reset(pIns);
+  sqlite3_bind_int(pIns, 1, 103); sqlite3_bind_double(pIns, 2, posInf);
+  sqlite3_bind_int(pIns, 3, 9); sqlite3_step(pIns); sqlite3_reset(pIns);
+  for(i=0; i<220; i++){
+    double val = ((i%3)==0) ? (double)((i*37)%11 - 5) : (((i*131)%997) - 500) * 0.125;
+    sqlite3_bind_int(pIns, 1, 200+i);
+    sqlite3_bind_double(pIns, 2, val);
+    sqlite3_bind_int(pIns, 3, 500 - i);
+    sqlite3_step(pIns); sqlite3_reset(pIns);
+  }
+  sqlite3_finalize(pIns);
+
+  /* Populate rm: mixed int (including >2^53 ties!) + real, >= 160 rows */
+  check("rsort: prep rm",
+    sqlite3_prepare_v2(db, "INSERT INTO rm VALUES(?,?,?);", -1, &pIns, 0)==SQLITE_OK);
+  for(i=0; i<(int)(sizeof(aBigInts)/sizeof(aBigInts[0])); i++){
+    sqlite3_bind_int(pIns, 1, i+1);
+    sqlite3_bind_int64(pIns, 2, aBigInts[i]);
+    sqlite3_bind_int(pIns, 3, 100 - i);
+    sqlite3_step(pIns); sqlite3_reset(pIns);
+  }
+  for(i=0; i<(int)(sizeof(aSpecial)/sizeof(aSpecial[0])); i++){
+    sqlite3_bind_int(pIns, 1, 100+i);
+    sqlite3_bind_double(pIns, 2, aSpecial[i]);
+    sqlite3_bind_int(pIns, 3, i);
+    sqlite3_step(pIns); sqlite3_reset(pIns);
+  }
+  for(i=0; i<140; i++){
+    sqlite3_bind_int(pIns, 1, 200+i);
+    if( i%2==0 ){
+      sqlite3_bind_int64(pIns, 2, 9007199254740992LL + (i%5));
+    }else{
+      sqlite3_bind_double(pIns, 2, 9007199254740992.0 + (double)((i%3)*2));
+    }
+    sqlite3_bind_int(pIns, 3, 300 - i);
+    sqlite3_step(pIns); sqlite3_reset(pIns);
+  }
+  sqlite3_finalize(pIns);
+
+  /* Small (<=24 insert), medium (25..48 merge), constant (diff==0), NULLs, mixed TEXT/BLOB */
+  for(i=0; i<15; i++){
+    char q[128];
+    sqlite3_snprintf(sizeof(q), q, "INSERT INTO rsmall VALUES(%d, %f);", i+1, (double)(15-i)*0.5 - 3.25);
+    dlExecSql(db, q);
+  }
+  for(i=0; i<36; i++){
+    char q[128];
+    sqlite3_snprintf(sizeof(q), q, "INSERT INTO rmed VALUES(%d, %f);", i+1, (double)((i*17)%36) - 10.5);
+    dlExecSql(db, q);
+  }
+  for(i=0; i<60; i++){
+    char q[128];
+    sqlite3_snprintf(sizeof(q), q, "INSERT INTO rconst VALUES(%d, 42.5, %d);", i+1, 60-i);
+    dlExecSql(db, q);
+  }
+  check("rsort: prep rnull",
+    sqlite3_prepare_v2(db, "INSERT INTO rnull VALUES(?,?,?);", -1, &pIns, 0)==SQLITE_OK);
+  for(i=0; i<90; i++){
+    sqlite3_bind_int(pIns, 1, i+1);
+    if( i%4==0 ) sqlite3_bind_null(pIns, 2);
+    else if( i%4==1 ) sqlite3_bind_int64(pIns, 2, 9007199254740992LL + (i%4));
+    else sqlite3_bind_double(pIns, 2, (double)(i%17) - 8.25);
+    sqlite3_bind_int(pIns, 3, 200 - i);
+    sqlite3_step(pIns); sqlite3_reset(pIns);
+  }
+  sqlite3_finalize(pIns);
+
+  check("rsort: rmix", dlExecSql(db,
+    "INSERT INTO rmix VALUES(1, 3.5, 1),(2, 'abc', 2),(3, X'0102', 3),"
+    "(4, NULL, 4),(5, -2.5, 5),(6, 10, 6);")==SQLITE_OK);
+  check("rsort: commit", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* Compare unsorted-table ORDER BY (forces sorter) against index scan order */
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rf asc 1col", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v FROM rf NOT INDEXED ORDER BY v ASC",
+    "SELECT v FROM rf INDEXED BY rf_ref ORDER BY v ASC");
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rf desc 1col", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v FROM rf NOT INDEXED ORDER BY v DESC",
+    "SELECT v FROM rf INDEXED BY rf_ref ORDER BY v DESC");
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rf multi asc/desc", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v, c2 FROM rf NOT INDEXED ORDER BY v ASC, c2 DESC",
+    "SELECT v, c2 FROM rf INDEXED BY rf_ref ORDER BY v ASC, c2 DESC");
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rf multi desc/asc", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v, c2 FROM rf NOT INDEXED ORDER BY v DESC, c2 ASC",
+    "SELECT v, c2 FROM rf INDEXED BY rf_ref ORDER BY v DESC, c2 ASC");
+
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rm int64>2^53 asc", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v, c2 FROM rm NOT INDEXED ORDER BY v ASC, c2 DESC",
+    "SELECT v, c2 FROM rm INDEXED BY rm_ref ORDER BY v ASC, c2 DESC");
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rm int64>2^53 desc", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v, c2 FROM rm NOT INDEXED ORDER BY v DESC, c2 ASC",
+    "SELECT v, c2 FROM rm INDEXED BY rm_ref ORDER BY v DESC, c2 ASC");
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rm 1col >2^53 asc", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v FROM rm NOT INDEXED ORDER BY v ASC",
+    "SELECT v FROM rm INDEXED BY rm_v ORDER BY v ASC");
+
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rnull asc nulls first", zTag);
+  checkRealSortMatches(db, label,
+    "SELECT v, c2 FROM rnull NOT INDEXED ORDER BY v ASC NULLS FIRST, c2 ASC",
+    "SELECT v, c2 FROM rnull INDEXED BY rnull_ref ORDER BY v ASC, c2 ASC");
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rnull asc nulls last", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT v, c2 FROM rnull NOT INDEXED ORDER BY v ASC NULLS LAST, c2 ASC);", -1), 90);
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rnull desc nulls first", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT v, c2 FROM rnull NOT INDEXED ORDER BY v DESC NULLS FIRST, c2 DESC);", -1), 90);
+  sqlite3_snprintf(sizeof(label), label, "rsort[%s]: rnull desc nulls last", zTag);
+  checkI64(label, dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT v, c2 FROM rnull NOT INDEXED ORDER BY v DESC NULLS LAST, c2 DESC);", -1), 90);
+  /* Verify NULL placement for NULLS LAST / NULLS FIRST */
+  check("rsort: asc nulls last ends null",
+    queryIsNull(db, "SELECT v FROM (SELECT v FROM rnull NOT INDEXED ORDER BY v ASC NULLS LAST LIMIT 1 OFFSET 89)")==1);
+  check("rsort: desc nulls first starts null",
+    queryIsNull(db, "SELECT v FROM (SELECT v FROM rnull NOT INDEXED ORDER BY v DESC NULLS FIRST LIMIT 1)")==1);
+
+  /* Small (insert), medium (merge), constant (diff==0), mixed fallback, CREATE INDEX */
+  checkI64("rsort: small", dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT v FROM rsmall ORDER BY v);", -1), 15);
+  checkI64("rsort: med", dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT v FROM rmed ORDER BY v DESC);", -1), 36);
+  checkI64("rsort: const", dlQueryInt64(db,
+    "SELECT c2 FROM rconst ORDER BY v, c2 LIMIT 1;", -1), 1);
+  checkI64("rsort: mix fallback", dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT v FROM rmix ORDER BY v);", -1), 6);
+  check("rsort: create index real",
+    dlExecSql(db, "CREATE INDEX rf_idx2 ON rf(v);")==SQLITE_OK);
+  check("rsort: integrity_check",
+    dlExecSql(db, "PRAGMA integrity_check;")==SQLITE_OK);
+
+  /* Multi-col INT tie-break (covers keyKind==0 bMultiCol path) */
+  checkI64("rsort: int multi tie", dlQueryInt64(db,
+    "SELECT count(*) FROM (SELECT c2, id FROM rf NOT INDEXED ORDER BY c2, id DESC);", -1), 243);
+}
+
+static void testRealSorterRadix(void){
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/test_scan_rsort.db";
+  const char *zSpillDb = DOLTLITE_TEST_TMPDIR "/test_scan_rsort_spill.db";
+  sqlite3 *db = 0;
+
+  check("rsort_mem: open", dlOpenDb(":memory:", &db, 0)==SQLITE_OK);
+  runRealSorterOnDb(db, "mem");
+  /* Exercise OOM fallback on aHeap alloc in vdbeSorterSortFast (>128 rows) */
+  {
+    int k;
+    for(k=1; k<=12; k++){
+      sqlite3_stmt *pQ = 0;
+      gFailNextAlloc = k;
+      if( sqlite3_prepare_v2(db, "SELECT v FROM rf NOT INDEXED ORDER BY v ASC;", -1, &pQ, 0)==SQLITE_OK ){
+        while( sqlite3_step(pQ)==SQLITE_ROW ){}
+        sqlite3_finalize(pQ);
+      }
+      gFailNextAlloc = 0;
+    }
+    checkI64("rsort_mem: post-oom ok", dlQueryInt64(db,
+      "SELECT count(*) FROM (SELECT v FROM rf NOT INDEXED ORDER BY v ASC);", -1), 243);
+  }
+  sqlite3_close(db);
+
+  dlTestRemoveDb(zDb);
+  check("rsort_file: open", dlOpenDb(zDb, &db, 5000)==SQLITE_OK);
+  runRealSorterOnDb(db, "file");
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+
+  /* PMA spill on real sorter (covers bUsePMA path in vdbeSorterSortFast) */
+  dlTestRemoveDb(zSpillDb);
+  check("rsort_spill: open", dlOpenDb(zSpillDb, &db, 5000)==SQLITE_OK);
+  check("rsort_spill: cache", dlExecSql(db, "PRAGMA temp_store=FILE; PRAGMA cache_size=2;")==SQLITE_OK);
+  runRealSorterOnDb(db, "spill");
+  check("rsort_spill: big table", dlExecSql(db,
+    "CREATE TABLE rsp(id INTEGER PRIMARY KEY, v REAL, pad TEXT);"
+    "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<600)"
+    " INSERT INTO rsp SELECT n, ((n*97)%503)*0.25 - 50.0, printf('%02500d', n) FROM c;")==SQLITE_OK);
+  check("rsort_spill: big create index",
+    dlExecSql(db, "CREATE INDEX rsp_idx ON rsp(v, pad);")==SQLITE_OK);
+  sqlite3_close(db);
+  dlTestRemoveDb(zSpillDb);
+}
+
+static void testRenderNumFastIntDouble(void){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  double posInf = 1e308 * 10.0;
+  double negInf = -posInf;
+  double zero = 0.0;
+  double negZero = -zero;
+  double aVals[30];
+  int aDigits[] = { 17, 15, 14, 6 };
+  int nVals = 0, dIdx, i;
+
+  aVals[nVals++] = 0.0;
+  aVals[nVals++] = negZero;
+  aVals[nVals++] = 1.0;
+  aVals[nVals++] = -1.0;
+  aVals[nVals++] = 10.0;
+  aVals[nVals++] = -10.0;
+  aVals[nVals++] = 123456.0;
+  aVals[nVals++] = -123456.0;
+  aVals[nVals++] = 1e6;
+  aVals[nVals++] = -1e6;
+  aVals[nVals++] = 1e13;
+  aVals[nVals++] = -1e13;
+  aVals[nVals++] = 99999999999999.0;
+  aVals[nVals++] = -99999999999999.0;
+  aVals[nVals++] = 1e14;
+  aVals[nVals++] = -1e14;
+  aVals[nVals++] = 999999999999999.0;
+  aVals[nVals++] = -999999999999999.0;
+  aVals[nVals++] = 1e15;
+  aVals[nVals++] = -1e15;
+  aVals[nVals++] = 9007199254740992.0;
+  aVals[nVals++] = -9007199254740992.0;
+  aVals[nVals++] = 1e16;
+  aVals[nVals++] = 1e20;
+  aVals[nVals++] = 0.5;
+  aVals[nVals++] = -0.25;
+  aVals[nVals++] = 1e-5;
+  aVals[nVals++] = 5e-324;
+  aVals[nVals++] = posInf;
+  aVals[nVals++] = negInf;
+
+  check("render: open", dlOpenDb(":memory:", &db, 0)==SQLITE_OK);
+  check("render: prep",
+    sqlite3_prepare_v2(db, "SELECT CAST(?1 AS TEXT);", -1, &pStmt, 0)==SQLITE_OK);
+
+  for(dIdx=0; dIdx<(int)(sizeof(aDigits)/sizeof(aDigits[0])); dIdx++){
+    int nDigit = aDigits[dIdx];
+    db->nFpDigit = (u8)nDigit;
+    for(i=0; i<nVals; i++){
+      char zRef[100];
+      StrAccum acc;
+      const char *zGot;
+      int nGot;
+      sqlite3StrAccumInit(&acc, 0, zRef, sizeof(zRef), 0);
+      sqlite3_str_appendf(&acc, "%!.*g", nDigit, aVals[i]);
+      zRef[acc.nChar] = 0;
+
+      sqlite3_bind_double(pStmt, 1, aVals[i]);
+      check("render: step", sqlite3_step(pStmt)==SQLITE_ROW);
+      zGot = (const char*)sqlite3_column_text(pStmt, 0);
+      nGot = sqlite3_column_bytes(pStmt, 0);
+      if( !zGot || nGot!=acc.nChar || memcmp(zGot, zRef, (size_t)acc.nChar)!=0 ){
+        fprintf(stderr, "FAIL render nDigit=%d i=%d got='%s' want='%s'\n",
+                nDigit, i, zGot ? zGot : "(null)", zRef);
+        check("render: match", 0);
+      }else{
+        nPass++;
+      }
+      sqlite3_reset(pStmt);
+    }
+  }
+  sqlite3_finalize(pStmt);
+  sqlite3_close(db);
+}
+
+static void testSingleLeafIndexMovetoFast(void){
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/test_scan_single_leaf.db";
+  sqlite3 *db = 0;
+  int i;
+
+  dlTestRemoveDb(zDb);
+  check("sl_seek: open", dlOpenDb(zDb, &db, 5000)==SQLITE_OK);
+  check("sl_seek: schema", dlExecSql(db,
+    "CREATE TABLE dfix(k INT, v INT);"
+    "CREATE INDEX ifix ON dfix(k);"
+    "CREATE TABLE dvar(k INT, s TEXT, v INT);"
+    "CREATE INDEX ivar ON dvar(k, s);"
+    "CREATE TABLE dmix(k, v INT);"
+    "CREATE INDEX imix ON dmix(k);"
+    "CREATE TABLE dmixv(k, s TEXT, v INT);"
+    "CREATE INDEX imixv ON dmixv(k, s);"
+    "CREATE TABLE dbig(k INT, v INT);"
+    "CREATE INDEX ibig ON dbig(k);"
+    "CREATE TABLE ddesc(k INT, v INT);"
+    "CREATE INDEX idesc ON ddesc(k DESC);"
+    "CREATE TABLE dwr(pk TEXT PRIMARY KEY, k, v INT) WITHOUT ROWID;"
+    "CREATE INDEX iwr ON dwr(k);"
+    "CREATE TABLE probes(p INT);"
+  )==SQLITE_OK);
+
+  check("sl_seek: populate", dlExecSql(db,
+    "INSERT INTO dfix VALUES(0,1),(0,2),(2,3),(2,4),(5,5),(10,6);"
+    "INSERT INTO dvar VALUES(0,'a',1),(0,'b',2),(2,'cc',3),(5,'ddd',4),(10,'e',5);"
+    "INSERT INTO dmix VALUES(NULL,1),(0,2),(2,3),(5,4),('text',5),(X'0102',6);"
+    "INSERT INTO dmixv VALUES(NULL,'n',1),(0,'a',2),(2,'b',3),('z','c',4),(X'01','d',5);"
+    "INSERT INTO dbig VALUES(-9007199254740993,1),(-9007199254740992,2),"
+      "(0,3),(9007199254740992,4),(9007199254740993,5),(9007199254740994,6);"
+    "INSERT INTO ddesc VALUES(0,1),(2,2),(5,3),(10,4);"
+    "INSERT INTO dwr VALUES('a',NULL,1),('b',NULL,1),('c',NULL,1),('d',NULL,1),"
+      "('e',0,2),('f',2,3),('g','x',4),('h','y',4),('i','z',4),('j',X'01',5);"
+    "INSERT INTO probes VALUES(-5),(0),(1),(2),(3),(5),(10),(99);"
+  )==SQLITE_OK);
+
+  /* Repeated seeks on fixed-key (all numeric, FIRST_BYTE set), var-key,
+  ** mixed NULL+INT+TEXT+BLOB (both fixed and var), past-end, after EOF, and DESC. */
+  checkI64("sl_seek: dfix join", dlQueryInt64(db,
+    "SELECT sum(v) FROM probes JOIN dfix INDEXED BY ifix ON dfix.k=probes.p;", -1), 21);
+  checkI64("sl_seek: dfix range >=", dlQueryInt64(db,
+    "SELECT sum((SELECT count(*) FROM dfix INDEXED BY ifix WHERE k>=p)) FROM probes;", -1), 25);
+  checkI64("sl_seek: dfix range <=", dlQueryInt64(db,
+    "SELECT sum((SELECT count(*) FROM dfix INDEXED BY ifix WHERE k<=p)) FROM probes;", -1), 29);
+  checkI64("sl_seek: dvar join", dlQueryInt64(db,
+    "SELECT sum(v) FROM probes JOIN dvar INDEXED BY ivar ON dvar.k=probes.p;", -1), 15);
+  checkI64("sl_seek: dmix join", dlQueryInt64(db,
+    "SELECT sum(v) FROM probes JOIN dmix INDEXED BY imix ON dmix.k=probes.p;", -1), 9);
+  checkI64("sl_seek: dmixv join", dlQueryInt64(db,
+    "SELECT sum(v) FROM probes JOIN dmixv INDEXED BY imixv ON dmixv.k=probes.p;", -1), 5);
+  checkI64("sl_seek: ddesc join", dlQueryInt64(db,
+    "SELECT sum(v) FROM probes JOIN ddesc INDEXED BY idesc ON ddesc.k=probes.p;", -1), 10);
+  checkI64("sl_seek: dwr short keys", dlQueryInt64(db,
+    "SELECT sum(v) FROM probes JOIN dwr INDEXED BY iwr ON dwr.k=probes.p;", -1), 5);
+
+  /* > 2^53 boundary: seeking 9007199254740992 and -9007199254740992 on a leaf
+  ** that also holds 9007199254740993 / -9007199254740993 exercises prefix guard. */
+  checkI64("sl_seek: dbig +2^53", dlQueryInt64(db,
+    "WITH q(p) AS (VALUES(9007199254740992),(-9007199254740992),(0))"
+    " SELECT sum(v) FROM q JOIN dbig INDEXED BY ibig ON dbig.k=q.p;", -1), 9);
+  checkI64("sl_seek: dbig +2^53+1", dlQueryInt64(db,
+    "WITH q(p) AS (VALUES(9007199254740993),(-9007199254740993))"
+    " SELECT sum(v) FROM q JOIN dbig INDEXED BY ibig ON dbig.k=q.p;", -1), 6);
+
+  /* Dirty pending mutmap fallback: uncommitted insert/delete visible during seeks */
+  check("sl_seek: begin dirty", dlExecSql(db,
+    "BEGIN; INSERT INTO dfix VALUES(3,100); DELETE FROM dfix WHERE k=10;")==SQLITE_OK);
+  checkI64("sl_seek: dirty join", dlQueryInt64(db,
+    "SELECT sum(v) FROM probes JOIN dfix INDEXED BY ifix ON dfix.k=probes.p;", -1), 115);
+  check("sl_seek: rollback dirty", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+
+  /* Seek after hitting EOF repeatedly */
+  for(i=0; i<3; i++){
+    checkI64("sl_seek: post-eof", dlQueryInt64(db,
+      "WITH q(p) AS (VALUES(99),(10),(99),(0),(99))"
+      " SELECT sum(v) FROM q JOIN dfix INDEXED BY ifix ON dfix.k=q.p;", -1), 9);
+  }
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
 /* -------------------------------------------------------------------------
 ** 12. Repeated stationary SortKey OP_Column, ephemeral autoindex OR-index
 **     queries (including overflow keys), BtCursor cache-line-0 layout,
@@ -1840,6 +2289,9 @@ int main(void){
   testCountEqPrefixInLeaf();
   testSorterDirectAndZeroCopy();
   testOrIndexSortKeyAndCursorLayout();
+  testRealSorterRadix();
+  testRenderNumFastIntDouble();
+  testSingleLeafIndexMovetoFast();
 
   return dlTestSummary();
 }
