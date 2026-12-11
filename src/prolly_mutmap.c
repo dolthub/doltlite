@@ -1473,7 +1473,8 @@ int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
         freeEntryData(&mm->aEntries[i]); if( aMap ) aMap[i] = -1;
       }else{
         if( newN != i ){ mm->aEntries[newN] = mm->aEntries[i]; if( mm->aKeyHash ) mm->aKeyHash[newN] = mm->aKeyHash[i]; }
-        if( aMap ) aMap[i] = newN; newN++;
+        if( aMap ) aMap[i] = newN;
+        newN++;
       }
     }
     if( aMap ){
