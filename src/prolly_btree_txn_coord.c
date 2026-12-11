@@ -455,6 +455,7 @@ static void joinedFinish(JoinedReload *a, int n){
   int i;
   for(i=0; i<n; i++){
     Btree *q = a[i].p;
+    btreeClearTrustedClean(q);
     q->committedCatalogHash = q->joinedCatHash;
     q->committedVc = q->vc;
     memcpy(q->committedAMeta, q->aMeta, sizeof(q->committedAMeta));
@@ -896,6 +897,7 @@ int doltliteInCommandTxn(sqlite3 *db){
 ** command did so far; the command's transaction and lock stay. */
 int btreeCommandRollback(Btree *p, BtShared *pBt, int tripCode){
   int rc;
+  btreeClearTrustedClean(p);
   detachBtreeCursors(p, pBt, tripCode ? tripCode : SQLITE_ABORT, 0, 1);
   rc = p->db ? doltliteNestedTxnRestore(p->db) : SQLITE_NOTFOUND;
   if( rc==SQLITE_NOTFOUND ){
@@ -922,21 +924,20 @@ int btreeCommandRollback(Btree *p, BtShared *pBt, int tripCode){
 }
 
 #define SYNC_MAX_TBL 6
-
-/* Defer autocommit verify into flushDeferredEditsBatch when sqlite3VdbeHalt
-** will commit immediately, fusing the check into prepareSyncSingleOrPair. */
-int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p);
+/* Defer verify into commit/flush: explicit-txn clean indexes or autocommit. */
 int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p){
   Vdbe *pV, *pRun = 0;
   int i, nCand = 0;
+  if( db && !db->autoCommit ) return btreeCanDeferVerifyExplicit(db, p);
   if( !db || !p || !p->pBt || !p->pBt->pStore || !db->autoCommit || db->pSavepoint
    || db->mallocFailed || db->nVdbeActive!=1 || db->nVdbeWrite!=1
    || db->xCommitCallback || db->nDeferredCons || db->nDeferredImmCons
    || (db->flags & SQLITE_CorruptRdOnly) || p->inTrans!=TRANS_WRITE
    || p->bCommandTxn || p->bJoinedPublish || p->nSavepoint>0
    || !prollyHashIsEmpty(&p->vc.conflictsCatalogHash)
-   || p->pBt->pStore->bRefsStale || p->pBt->pCursor
-   || p->pBt->inCatalogSerialize ) return 0;
+   || p->pBt->pStore->bRefsStale || p->pBt->pCursor || p->pBt->inCatalogSerialize ){
+    return 0;
+  }
 #ifndef SQLITE_OMIT_VIRTUALTABLE
   if( db->nVTrans!=0 ) return 0;
 #endif
@@ -948,9 +949,7 @@ int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p){
     if( pV->eVdbeState==VDBE_RUN_STATE ){ if( pRun ) return 0; pRun = pV; }
   }
   if( !pRun || pRun->readOnly || !pRun->bIsReader || pRun->rc!=SQLITE_OK
-   || pRun->nFkConstraint || pRun->pProgram || pRun->nFrame || pRun->hasVUpdate ){
-    return 0;
-  }
+   || pRun->nFkConstraint || pRun->pProgram || pRun->nFrame || pRun->hasVUpdate ) return 0;
   for(i=0; i<p->cat.n; i++){
     struct TableEntry *pTE = &p->cat.a[i];
     ProllyMutMap *pMap = (ProllyMutMap*)pTE->pPending;
@@ -993,6 +992,7 @@ int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
       }
       if( !bFuse ){
         rc = prollyVerifyMutMapDeletes(pBt, &pTE->root, pTE->flags, pMap);
+        if( rc==SQLITE_CORRUPT_INDEX ) btreeClearTrustedClean(pBtree);
         if( rc!=SQLITE_OK ) return rc;
       }
     }
@@ -1014,6 +1014,7 @@ int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
     if( !aDone[i] && pMap->nNeedVerify>0 ){
       rc = prollyVerifyMutMapDeletes(pBt, &pTE->root, pTE->flags, pMap);
       if( rc==SQLITE_CORRUPT_INDEX ){
+        btreeClearTrustedClean(pBtree);
         rc = sqlite3ReportError(SQLITE_CORRUPT_INDEX, __LINE__, "index corruption");
       }
       if( rc!=SQLITE_OK ) return rc;
@@ -1023,8 +1024,7 @@ int flushDeferredEditsBatch(Btree *pBtree, BtShared *pBt){
     struct TableEntry *pTE;
     ProllyMutMap *pMap;
     if( !aDone[i] ) continue;
-    pTE = aCand[i];
-    pMap = (ProllyMutMap*)pTE->pPending;
+    pTE = aCand[i]; pMap = (ProllyMutMap*)pTE->pPending;
     doltliteBtreeCarryNocaseNulMemo(pTE, pMap, &aMut[i].newRoot);
     doltliteBtreeCarryNumericDescMemo(pTE, pMap, &aMut[i].newRoot);
     pTE->root = aMut[i].newRoot;

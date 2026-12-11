@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include "sqlite3.h"
 #include "chunk_store.h"
+#include "prolly_btree_int.h"
 #include "lib/c_test_sql.h"
 
 #define MANIFEST_SIZE 168
@@ -2487,6 +2488,287 @@ static void test_wal_checkpoint_verified_root_replay(void){
   dlTestRemoveDb(work);
 }
 
+static Pgno dvFindIndexRoot(sqlite3 *db, const char *zName){
+  char zSql[256];
+  sqlite3_snprintf(sizeof(zSql), zSql,
+      "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='%s'",
+      zName);
+  return (Pgno)dlQueryInt64(db, zSql, 0);
+}
+
+static int dvPendingNeedVerify(sqlite3 *db, Pgno iRoot){
+  Btree *pBt = db->aDb[0].pBt;
+  struct TableEntry *pTE = findTable(pBt, iRoot);
+  ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+  return pMap ? pMap->nNeedVerify : 0;
+}
+
+static int dvCorruptIndexDropFirstKey(sqlite3 *db, Pgno iRoot){
+  Btree *pBt = db->aDb[0].pBt;
+  struct TableEntry *pTE;
+  ProllyCursor cur;
+  ProllyMutMap mm;
+  const u8 *pKey = 0;
+  int nKey = 0, res = 0, rc;
+  u8 *pCopy = 0;
+  rc = sqlite3BtreeBeginTrans(pBt, 1, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  pTE = findTable(pBt, iRoot);
+  if( !pTE ){
+    sqlite3BtreeRollback(pBt, SQLITE_ABORT, 0);
+    return SQLITE_ERROR;
+  }
+  prollyCursorInit(&cur, pBt->pBt->pStore, &pBt->pBt->cache,
+                   &pTE->root, pTE->flags);
+  rc = prollyCursorFirst(&cur, &res);
+  if( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&cur) ){
+    prollyCursorKey(&cur, &pKey, &nKey);
+    pCopy = sqlite3_malloc(nKey);
+    if( !pCopy ){
+      rc = SQLITE_NOMEM;
+    }else{
+      memcpy(pCopy, pKey, (size_t)nKey);
+      prollyCursorClose(&cur);
+      prollyMutMapInitMode(&mm, 0, 0);
+      rc = prollyMutMapDelete(&mm, pCopy, nKey, 0);
+      if( rc==SQLITE_OK ) rc = applyMutMapToTableRoot(pBt->pBt, pTE, &mm);
+      prollyMutMapFree(&mm);
+      sqlite3_free(pCopy);
+      if( rc==SQLITE_OK ){
+        pBt->bTxnWrote = 1;
+        return sqlite3BtreeCommit(pBt);
+      }
+      sqlite3BtreeRollback(pBt, rc, 0);
+      return rc;
+    }
+  }
+  prollyCursorClose(&cur);
+  sqlite3BtreeRollback(pBt, SQLITE_ABORT, 0);
+  return rc==SQLITE_OK ? SQLITE_ERROR : rc;
+}
+
+static void dvNoopUpdateHook(
+  void *pArg, int op, const char *zDb, const char *zTbl, sqlite3_int64 rowid
+){
+  int *pCnt = (int*)pArg;
+  (void)op; (void)zDb; (void)zTbl; (void)rowid;
+  if( pCnt ) (*pCnt)++;
+}
+
+static void test_explicit_txn_deferred_verify(void){
+  char path[256];
+  sqlite3 *db = 0, *db2 = 0;
+  Btree *pBt;
+  Pgno rB, rC, rDrop, rExpr;
+  int rc, hookCnt = 0;
+
+  printf("--- Test 33: Explicit-txn clean-index deferred verify & corruption guards ---\n");
+  snprintf(path, sizeof(path), "%s/dv_explicit.db", DOLTLITE_TEST_TMPDIR);
+  dlTestRemoveDb(path);
+
+  /* 1. Clean in-session ASC + DESC indexes survive VACUUM & ALTER TABLE and
+  **    defer delete verification across statements inside BEGIN..COMMIT. */
+  check("dv_open", sqlite3_open(path, &db)==SQLITE_OK);
+  check("dv_setup", dlExecSql(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, b INT, c TEXT);"
+    "CREATE UNIQUE INDEX idx_b ON t(b);"
+    "CREATE INDEX idx_c ON t(c DESC);"
+    "CREATE INDEX idx_drop ON t(b, c);"
+    "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<60) "
+    "INSERT INTO t SELECT i, i*10, printf('k%04d', i) FROM s;")==SQLITE_OK);
+  pBt = db->aDb[0].pBt;
+  rB = dvFindIndexRoot(db, "idx_b");
+  rC = dvFindIndexRoot(db, "idx_c");
+  rDrop = dvFindIndexRoot(db, "idx_drop");
+  check("dv_clean_initial_b", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_clean_initial_c", btreeTestTrustedMaskBit(pBt->aTrustedClean, rC));
+  check("dv_drop_idx", dlExecSql(db, "DROP INDEX idx_drop;")==SQLITE_OK);
+  check("dv_drop_clears", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rDrop));
+
+  check("dv_vacuum", dlExecSql(db, "VACUUM;")==SQLITE_OK);
+  check("dv_alter", dlExecSql(db, "ALTER TABLE t ADD COLUMN d INT DEFAULT 7;")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  rC = dvFindIndexRoot(db, "idx_c");
+  check("dv_clean_post_vac_alter_b", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_clean_post_vac_alter_c", btreeTestTrustedMaskBit(pBt->aTrustedClean, rC));
+
+  check("dv_txn_begin", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  check("dv_txn_del_range_1", dlExecSql(db, "DELETE FROM t WHERE b BETWEEN 10 AND 50;")==SQLITE_OK);
+  check("dv_txn_def_c_1", pBt->bHasDeferredVerify && dvPendingNeedVerify(db, rC)==5);
+  check("dv_txn_del_range_2", dlExecSql(db, "DELETE FROM t WHERE b BETWEEN 60 AND 100;")==SQLITE_OK);
+  check("dv_txn_def_c_2", dvPendingNeedVerify(db, rC)==10);
+  check("dv_txn_del_pk_1", dlExecSql(db, "DELETE FROM t WHERE id=11;")==SQLITE_OK);
+  check("dv_txn_del_pk_2", dlExecSql(db, "DELETE FROM t WHERE id=12;")==SQLITE_OK);
+  check("dv_txn_def_b_pk", dvPendingNeedVerify(db, rB)==2);
+  check("dv_txn_def_c_pk", dvPendingNeedVerify(db, rC)==12);
+  check("dv_txn_upd_1", dlExecSql(db, "UPDATE t SET b=b+1000, c=c||'_u' WHERE id=13;")==SQLITE_OK);
+  check("dv_txn_def_upd", dvPendingNeedVerify(db, rB)>=3 && dvPendingNeedVerify(db, rC)>=13);
+  check("dv_txn_rep_1", dlExecSql(db, "REPLACE INTO t(id,b,c,d) VALUES(14,1400,'r0014',9);")==SQLITE_OK);
+  /* Insert-then-delete same row in pending map exercises pFound delete path. */
+  check("dv_txn_ins_del_pending", dlExecSql(db,
+    "INSERT INTO t(id,b,c,d) VALUES(99,9900,'k0099',1); DELETE FROM t WHERE id=99;")==SQLITE_OK);
+  /* Read-only SELECT index scan inside BEGIN triggers cursor verify barrier cleanly. */
+  check("dv_txn_select_scan", dlQueryInt64(db, "SELECT id FROM t INDEXED BY idx_b WHERE b>=0 ORDER BY b LIMIT 1", -1)>0);
+  check("dv_txn_select_cnt", dlQueryInt64(db, "SELECT count(*) FROM t INDEXED BY idx_b WHERE b>0", -1)==48);
+  check("dv_txn_del_pk_3", dlExecSql(db, "DELETE FROM t WHERE id=15;")==SQLITE_OK);
+  check("dv_txn_commit", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+  check("dv_post_commit_bhasdef", !pBt->bHasDeferredVerify);
+  check("dv_post_commit_keeps_clean", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB)
+        && btreeTestTrustedMaskBit(pBt->aTrustedClean, rC));
+  check("dv_post_commit_ic", strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* 2. SAVEPOINT disables deferred verify while active & verifies prior deletes. */
+  check("dv_sp_begin", dlExecSql(db, "BEGIN; DELETE FROM t WHERE id=16;")==SQLITE_OK);
+  check("dv_sp_before_deferred", dvPendingNeedVerify(db, rB)==1 && dvPendingNeedVerify(db, rC)==1);
+  check("dv_sp_push_and_del", dlExecSql(db, "SAVEPOINT s1; DELETE FROM t WHERE id=17;")==SQLITE_OK);
+  check("dv_sp_verified_now", dvPendingNeedVerify(db, rB)==0 && dvPendingNeedVerify(db, rC)==0);
+  check("dv_sp_rb_rel", dlExecSql(db, "ROLLBACK TO s1; RELEASE s1; COMMIT;")==SQLITE_OK);
+  check("dv_sp_row16_gone", dlQueryInt64(db, "SELECT count(*) FROM t WHERE id=16", -1)==0);
+  check("dv_sp_row17_kept", dlQueryInt64(db, "SELECT count(*) FROM t WHERE id=17", -1)==1);
+
+  /* 3. PRAGMA writable_schema=ON / ignore_check_constraints / update_hook /
+  **    RETURNING / trigger / expression / NOCASE / RTRIM / DESC edge values. */
+  check("dv_ws_dyn", dlExecSql(db,
+    "BEGIN; PRAGMA writable_schema=ON; DELETE FROM t WHERE id=18;")==SQLITE_OK);
+  check("dv_ws_dyn_not_def", dvPendingNeedVerify(db, rB)==0 && dvPendingNeedVerify(db, rC)==0);
+  check("dv_ws_dyn_commit", dlExecSql(db, "COMMIT; PRAGMA writable_schema=OFF;")==SQLITE_OK);
+  check("dv_ws_commit_cleared", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+
+  /* Rebuild clean indexes for remaining guard checks. */
+  check("dv_recreate_clean", dlExecSql(db,
+    "DROP INDEX idx_b; DROP INDEX idx_c;"
+    "CREATE UNIQUE INDEX idx_b ON t(b);"
+    "CREATE INDEX idx_c ON t(c DESC);"
+    "CREATE INDEX idx_expr ON t(b+1);"
+    "CREATE INDEX idx_nc ON t(c COLLATE NOCASE);"
+    "CREATE INDEX idx_rt ON t(c COLLATE RTRIM);")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  rC = dvFindIndexRoot(db, "idx_c");
+  rExpr = dvFindIndexRoot(db, "idx_expr");
+  check("dv_recreate_is_clean", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB)
+        && btreeTestTrustedMaskBit(pBt->aTrustedClean, rC)
+        && btreeTestTrustedMaskBit(pBt->aTrustedClean, rExpr));
+  /* Expression index declines defer in btreeCleanIdxSchemaOk. */
+  check("dv_expr_declines", !btreeCleanIdxSchemaOk(db, pBt, rExpr));
+  check("dv_expr_nocase_rtrim_del", dlExecSql(db,
+    "BEGIN; DELETE FROM t WHERE id=24; COMMIT;")==SQLITE_OK);
+  /* DESC edge values (REAL, wide int64, zeroblob) fall back cleanly. */
+  check("dv_desc_edge_ins", dlExecSql(db,
+    "CREATE TABLE td(id INTEGER PRIMARY KEY, v);"
+    "CREATE INDEX td_v ON td(v DESC);"
+    "INSERT INTO td VALUES(1, 3.5),(2, 9007199254740995),(3, zeroblob(8)),(4, 'ok'),(5, NULL);")==SQLITE_OK);
+  check("dv_desc_edge_del", dlExecSql(db,
+    "BEGIN; DELETE FROM td WHERE id=1; DELETE FROM td WHERE id=2; "
+    "DELETE FROM td WHERE id=3; DELETE FROM td WHERE id=4; DELETE FROM td WHERE id=5; COMMIT;")==SQLITE_OK);
+  check("dv_desc_edge_ic", strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("dv_drop_extra_idx", dlExecSql(db, "DROP INDEX idx_expr; DROP INDEX idx_nc; DROP INDEX idx_rt;")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  rC = dvFindIndexRoot(db, "idx_c");
+
+  /* ignore_check_constraints=ON disables defer. */
+  check("dv_icc_begin", dlExecSql(db,
+    "PRAGMA ignore_check_constraints=ON; BEGIN; DELETE FROM t WHERE id=19;")==SQLITE_OK);
+  check("dv_icc_not_def", dvPendingNeedVerify(db, rB)==0 && dvPendingNeedVerify(db, rC)==0);
+  check("dv_icc_end", dlExecSql(db, "COMMIT; PRAGMA ignore_check_constraints=OFF;")==SQLITE_OK);
+
+  /* Update hook disables defer. */
+  sqlite3_update_hook(db, dvNoopUpdateHook, &hookCnt);
+  check("dv_hook_begin", dlExecSql(db, "BEGIN; DELETE FROM t WHERE id=20;")==SQLITE_OK);
+  check("dv_hook_not_def", hookCnt>0 && dvPendingNeedVerify(db, rB)==0);
+  check("dv_hook_end", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+  sqlite3_update_hook(db, 0, 0);
+
+  /* RETURNING disables defer. */
+  check("dv_ret_begin", dlExecSql(db, "BEGIN; DELETE FROM t WHERE id=21 RETURNING id;")==SQLITE_OK);
+  check("dv_ret_not_def", dvPendingNeedVerify(db, rB)==0);
+  check("dv_ret_end", dlExecSql(db, "COMMIT;")==SQLITE_OK);
+
+  /* Trigger disables defer. */
+  check("dv_trig_add", dlExecSql(db,
+    "CREATE TRIGGER tr_del AFTER DELETE ON t BEGIN SELECT 1; END;")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  check("dv_trig_del", dlExecSql(db, "BEGIN; DELETE FROM t WHERE id=22;")==SQLITE_OK);
+  check("dv_trig_not_def", dvPendingNeedVerify(db, rB)==0);
+  check("dv_trig_end", dlExecSql(db, "COMMIT; DROP TRIGGER tr_del;")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+
+  /* 4. ROLLBACK clears trusted-clean state. */
+  check("dv_rb_pre_clean", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_rb_txn", dlExecSql(db, "BEGIN; DELETE FROM t WHERE id=23; ROLLBACK;")==SQLITE_OK);
+  check("dv_rb_cleared", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_rb_post_del", dlExecSql(db, "BEGIN; DELETE FROM t WHERE id=25; COMMIT;")==SQLITE_OK);
+
+  /* 5. Peer refresh & dolt_checkout clear trusted-clean state. */
+  check("dv_peer_reidx", dlExecSql(db, "DROP INDEX idx_b; CREATE UNIQUE INDEX idx_b ON t(b);")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  check("dv_peer_pre_clean", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_peer_open2", sqlite3_open(path, &db2)==SQLITE_OK);
+  check("dv_peer_write2", dlExecSql(db2, "INSERT INTO t(id,b,c,d) VALUES(900,9000,'peer',1);")==SQLITE_OK);
+  sqlite3_close(db2);
+  db2 = 0;
+  check("dv_peer_read1", dlQueryInt64(db, "SELECT count(*) FROM t WHERE id=900", -1)==1);
+  check("dv_peer_cleared", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+
+  check("dv_vc_reidx", dlExecSql(db, "DROP INDEX idx_b; CREATE UNIQUE INDEX idx_b ON t(b);")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  check("dv_vc_pre_clean", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_vc_commit", dlExecSql(db, "SELECT dolt_add('-A'); SELECT dolt_commit('-m','init');")==SQLITE_OK);
+  check("dv_vc_checkout", dlExecSql(db, "SELECT dolt_checkout('-b','feat');")==SQLITE_OK);
+  check("dv_vc_cleared", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_vc_back_main", dlExecSql(db, "SELECT dolt_checkout('main');")==SQLITE_OK);
+
+  /* 6. Deferred corruption caught at COMMIT clears trusted-clean & rolls back. */
+  check("dv_commit_corr_reidx", dlExecSql(db, "DROP INDEX idx_b; CREATE UNIQUE INDEX idx_b ON t(b);")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  check("dv_commit_corr_begin", dlExecSql(db, "BEGIN; DELETE FROM t WHERE id=26;")==SQLITE_OK);
+  {
+    struct TableEntry *pTE = findTable(pBt, rB);
+    ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
+    ProllyMutMapEntry *pFake = 0;
+    u8 aFakeKey[10] = { 0x15, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x05 };
+    check("dv_commit_corr_has_map", pMap!=0 && pMap->nNeedVerify>0);
+    if( pMap ){
+      rc = prollyMutMapDeleteAbsentEntryHint(pMap, aFakeKey, (int)sizeof(aFakeKey), 0, 0, -1, 0, &pFake);
+      check("dv_commit_corr_inject", rc==SQLITE_OK && pFake!=0);
+      if( pFake ){ pFake->bNeedVerify = 1; pMap->nNeedVerify++; pBt->bHasDeferredVerify = 1; }
+    }
+  }
+  rc = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+  check("dv_commit_corr_rc", rc==SQLITE_CORRUPT_INDEX || (rc&0xff)==SQLITE_CORRUPT);
+  check("dv_commit_corr_extrc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("dv_commit_corr_cleared", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  (void)dlExecSqlQuiet(db, "ROLLBACK;");
+
+  /* 7. Direct Btree corruption clears trusted-clean immediately, AND pre-corrupted
+  **    index opened from disk fails immediately on DELETE inside BEGIN..ROLLBACK! */
+  check("dv_corr_reidx", dlExecSql(db, "DROP INDEX idx_b; CREATE UNIQUE INDEX idx_b ON t(b);")==SQLITE_OK);
+  rB = dvFindIndexRoot(db, "idx_b");
+  check("dv_corr_pre_clean", btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_corr_drop_key", dvCorruptIndexDropFirstKey(db, rB)==SQLITE_OK);
+  check("dv_corr_cleared_same_conn", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_corr_same_begin", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  rc = sqlite3_exec(db, "DELETE FROM t WHERE id > 0;", 0, 0, 0);
+  check("dv_corr_same_rc", rc==SQLITE_CORRUPT_INDEX || (rc&0xff)==SQLITE_CORRUPT);
+  check("dv_corr_same_extrc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("dv_corr_same_rb", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Reopen pre-corrupted DB from disk: MUST fail immediately on DELETE inside BEGIN..ROLLBACK. */
+  check("dv_corr_reopen", sqlite3_open(path, &db)==SQLITE_OK);
+  pBt = db->aDb[0].pBt;
+  rB = dvFindIndexRoot(db, "idx_b");
+  check("dv_corr_disk_not_clean", !btreeTestTrustedMaskBit(pBt->aTrustedClean, rB));
+  check("dv_corr_disk_begin", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  rc = sqlite3_exec(db, "DELETE FROM t WHERE id > 0;", 0, 0, 0);
+  check("dv_corr_disk_rc", rc==SQLITE_CORRUPT_INDEX || (rc&0xff)==SQLITE_CORRUPT);
+  check("dv_corr_disk_extrc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
+  check("dv_corr_disk_rb", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  dlTestRemoveDb(path);
+}
+
 int main(void){
   printf("=== DoltLite Corruption Detection Tests ===\n\n");
 
@@ -2529,6 +2811,7 @@ int main(void){
   test_unindexed_damaged_wal_start();
   test_zeroed_first_batch_with_later_commits();
   test_wal_checkpoint_verified_root_replay();
+  test_explicit_txn_deferred_verify();
 
   return dlTestSummary();
 }
