@@ -1,5 +1,6 @@
 #include <limits.h>
 #include "sortkey.h"
+#include "prolly_record.h"
 #include "prolly_stats.h"
 #include "vdbeInt.h"
 #include "lib/c_test_common.h"
@@ -1624,6 +1625,383 @@ static void testSwarVarlenAndFindZeroEdges(void){
   sqlite3_free(pKiDesc);
 }
 
+static KeyInfo *allocKeyInfoColl(int nField, const u8 *aFlags, CollSeq **aColl){
+  KeyInfo *p = allocKeyInfo(nField, aFlags);
+  int i;
+  if( !p ) return 0;
+  for(i = 0; i < nField; i++){
+    p->aColl[i] = aColl ? aColl[i] : 0;
+  }
+  return p;
+}
+
+static int buildSingleIntRec(u8 *aRec, i64 v){
+  u32 st = 0, len = 0;
+  int nHdr;
+  dlIpkSerialType(v, &st, &len);
+  nHdr = 1 + sqlite3VarintLen(st);
+  aRec[0] = (u8)nHdr;
+  sqlite3PutVarint(aRec + 1, st);
+  if( len > 0 ) dlIpkWriteBE(aRec + nHdr, v, (int)len);
+  return nHdr + (int)len;
+}
+
+static int buildSingleRealRec(u8 *aRec, u64 bits){
+  aRec[0] = 2;
+  aRec[1] = 7;
+  sortKeyStoreBE64(aRec + 2, bits);
+  return 10;
+}
+
+static void testWave6SortKeyEncodingEdges(void){
+  CollSeq collNocase, collRtrim;
+  CollSeq *aNocase[1];
+  CollSeq *aRtrim[1];
+  u8 aAsc[1] = { 0 };
+  u8 aDesc[1] = { KEYINFO_ORDER_DESC };
+  KeyInfo *apKi[6];
+  u8 *pHeap = 0;
+  int nHeapAlloc = 0;
+  int i, k;
+
+  memset(&collNocase, 0, sizeof(collNocase));
+  memset(&collRtrim, 0, sizeof(collRtrim));
+  collNocase.zName = "NOCASE";
+  collRtrim.zName = "RTRIM";
+  aNocase[0] = &collNocase;
+  aRtrim[0] = &collRtrim;
+
+  apKi[0] = 0;                                         /* BINARY ASC */
+  apKi[1] = allocKeyInfoColl(1, aDesc, 0);             /* BINARY DESC */
+  apKi[2] = allocKeyInfoColl(1, aAsc, aNocase);        /* NOCASE ASC */
+  apKi[3] = allocKeyInfoColl(1, aDesc, aNocase);       /* NOCASE DESC */
+  apKi[4] = allocKeyInfoColl(1, aAsc, aRtrim);         /* RTRIM ASC */
+  apKi[5] = allocKeyInfoColl(1, aDesc, aRtrim);        /* RTRIM DESC */
+
+  /* 1. NUL-byte memchr hit/miss across short & >=64B lengths, local & heap,
+  **    all 6 collation/direction combinations, Record vs Mem parity. */
+  {
+    static const int aLens[] = { 0, 1, 7, 8, 16, 63, 64, 65, 96, 128 };
+    u8 aData[136];
+    u8 aRec[160];
+    u8 aLocal16[16];
+    u8 aLocal256[256];
+    int li, mode, hasNul, useSmallLocal;
+    for(li = 0; li < (int)(sizeof(aLens)/sizeof(aLens[0])); li++){
+      int len = aLens[li];
+      for(hasNul = 0; hasNul <= 1; hasNul++){
+        if( hasNul && len == 0 ) continue;
+        for(i = 0; i < len; i++){
+          aData[i] = (u8)((i % 3 == 0) ? ('A' + (i % 26))
+                       : ((i % 3 == 1) ? ('a' + (i % 26)) : ' '));
+        }
+        if( hasNul ){
+          aData[len / 2] = 0x00;
+          if( len > 4 ) aData[len - 2] = 0x00;
+        }
+        {
+          u32 st = (u32)len * 2u + 13u; /* TEXT */
+          int nHdr = 1 + sqlite3VarintLen(st);
+          int nRec = nHdr + len;
+          aRec[0] = (u8)nHdr;
+          sqlite3PutVarint(aRec + 1, st);
+          if( len > 0 ) memcpy(aRec + nHdr, aData, (size_t)len);
+
+          for(mode = 0; mode < 6; mode++){
+            for(useSmallLocal = 0; useSmallLocal <= 1; useSmallLocal++){
+              const u8 *pSk = 0;
+              int nSk = 0;
+              int hasReal = 1;
+              u8 *pMemBuf = 0;
+              int nMemAlloc = 0, nMemSk = 0;
+              Mem m;
+              int rc = sortKeyFromRecordPrefixCollLocal(
+                  aRec, nRec, 0, apKi[mode],
+                  useSmallLocal ? aLocal16 : aLocal256,
+                  useSmallLocal ? (int)sizeof(aLocal16) : (int)sizeof(aLocal256),
+                  &pHeap, &nHeapAlloc, &pSk, &nSk, &hasReal);
+              check("w6_varlen_rec_ok", rc==SQLITE_OK && pSk!=0 && nSk>=3 && hasReal==0);
+
+              memset(&m, 0, sizeof(m));
+              m.flags = MEM_Str;
+              m.z = (char*)aData;
+              m.n = len;
+              rc = sortKeyFromMemPrefixCollBuffer(
+                  &m, 1, 0, apKi[mode], &pMemBuf, &nMemAlloc, &nMemSk);
+              check("w6_varlen_mem_parity",
+                    rc==SQLITE_OK && nMemSk==nSk && memcmp(pMemBuf, pSk, (size_t)nSk)==0);
+
+              if( mode <= 1 ){
+                u8 *pRt = 0;
+                int nRtAlloc = 0, nRt = 0;
+                rc = recordFromSortKeyBufferColl(
+                    pSk, nSk, apKi[mode], &pRt, &nRtAlloc, &nRt);
+                check("w6_varlen_binary_rt",
+                      rc==SQLITE_OK && nRt==nRec && memcmp(pRt, aRec, (size_t)nRec)==0);
+                sqlite3_free(pRt);
+              }
+              sqlite3_free(pMemBuf);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* 2. IEEE-754 double edge cases: -Inf, negative finite, negative subnormal,
+  **    -0.0 == +0.0, positive subnormal, positive finite, +Inf, +/-NaN. */
+  {
+    static const u64 aOrderedBits[] = {
+      0xfff0000000000000ULL, /* -Inf */
+      0xffefffffffffffffULL, /* -DBL_MAX */
+      0xbff8000000000000ULL, /* -1.5 */
+      0xbff0000000000000ULL, /* -1.0 */
+      0x8000000000000001ULL, /* -subnormal */
+      0x0000000000000000ULL, /* +0.0 */
+      0x0000000000000001ULL, /* +subnormal */
+      0x3ff0000000000000ULL, /* +1.0 */
+      0x3ff8000000000000ULL, /* +1.5 */
+      0x7fefffffffffffffULL, /* +DBL_MAX */
+      0x7ff0000000000000ULL, /* +Inf */
+    };
+    int nBits = (int)(sizeof(aOrderedBits)/sizeof(aOrderedBits[0]));
+    u8 aPrevAsc[16], aPrevDesc[16];
+    int nPrevAsc = 0, nPrevDesc = 0;
+
+    for(i = 0; i < nBits; i++){
+      u8 aRec[16];
+      u8 aLoc[32];
+      const u8 *pAsc = 0, *pDesc = 0;
+      int nAsc = 0, nDesc = 0, hasReal = 0;
+      Mem m;
+      u8 *pMemBuf = 0;
+      int nMemAlloc = 0, nMemSk = 0;
+      int nRec = buildSingleRealRec(aRec, aOrderedBits[i]);
+
+      check("w6_real_asc",
+            sortKeyFromRecordPrefixCollLocal(aRec, nRec, 0, 0, aLoc, sizeof(aLoc),
+                &pHeap, &nHeapAlloc, &pAsc, &nAsc, &hasReal)==SQLITE_OK
+            && nAsc==9 && hasReal==1);
+      if( i > 0 ){
+        check("w6_real_asc_order", memcmp(aPrevAsc, pAsc, 9) < 0);
+      }
+      memcpy(aPrevAsc, pAsc, 9);
+      nPrevAsc = nAsc;
+
+      hasReal = 0;
+      check("w6_real_desc",
+            sortKeyFromRecordPrefixCollLocal(aRec, nRec, 0, apKi[1], aLoc, sizeof(aLoc),
+                &pHeap, &nHeapAlloc, &pDesc, &nDesc, &hasReal)==SQLITE_OK
+            && nDesc==10 && hasReal==1);
+      if( i > 0 ){
+        check("w6_real_desc_order", memcmp(aPrevDesc, pDesc, 10) > 0);
+      }
+      memcpy(aPrevDesc, pDesc, 10);
+      nPrevDesc = nDesc;
+
+      /* Mem parity for REAL */
+      memset(&m, 0, sizeof(m));
+      m.flags = MEM_Real;
+      memcpy(&m.u.r, &aOrderedBits[i], 8);
+      check("w6_real_mem_asc",
+            sortKeyFromMemPrefixCollBuffer(&m, 1, 0, 0, &pMemBuf, &nMemAlloc, &nMemSk)==SQLITE_OK
+            && nMemSk==nPrevAsc && memcmp(pMemBuf, aPrevAsc, 9)==0);
+      check("w6_real_mem_desc",
+            sortKeyFromMemPrefixCollBuffer(&m, 1, 0, apKi[1], &pMemBuf, &nMemAlloc, &nMemSk)==SQLITE_OK
+            && nMemSk==nPrevDesc && memcmp(pMemBuf, aPrevDesc, 10)==0);
+      sqlite3_free(pMemBuf);
+    }
+
+    /* -0.0 must encode identically to +0.0 (both ASC and DESC, Record and Mem) */
+    {
+      u8 aRecPos[16], aRecNeg[16], aLoc1[16], aLoc2[16];
+      const u8 *pPos = 0, *pNeg = 0;
+      int nPos = 0, nNeg = 0;
+      buildSingleRealRec(aRecPos, 0x0000000000000000ULL);
+      buildSingleRealRec(aRecNeg, 0x8000000000000000ULL);
+      for(k = 0; k < 2; k++){
+        const KeyInfo *pKi = k==0 ? 0 : apKi[1];
+        check("w6_negzero_enc",
+              sortKeyFromRecordPrefixCollLocal(aRecPos, 10, 0, pKi, aLoc1, sizeof(aLoc1),
+                  &pHeap, &nHeapAlloc, &pPos, &nPos, 0)==SQLITE_OK
+              && sortKeyFromRecordPrefixCollLocal(aRecNeg, 10, 0, pKi, aLoc2, sizeof(aLoc2),
+                  &pHeap, &nHeapAlloc, &pNeg, &nNeg, 0)==SQLITE_OK
+              && nPos==nNeg && memcmp(pPos, pNeg, (size_t)nPos)==0);
+      }
+      /* +NaN and -NaN must encode without crashing */
+      buildSingleRealRec(aRecPos, 0x7ff8000000000000ULL);
+      buildSingleRealRec(aRecNeg, 0xfff8000000000000ULL);
+      check("w6_nan_enc",
+            sortKeyFromRecordPrefixCollLocal(aRecPos, 10, 0, 0, aLoc1, sizeof(aLoc1),
+                &pHeap, &nHeapAlloc, &pPos, &nPos, 0)==SQLITE_OK && nPos==9
+            && sortKeyFromRecordPrefixCollLocal(aRecNeg, 10, 0, apKi[1], aLoc2, sizeof(aLoc2),
+                &pHeap, &nHeapAlloc, &pNeg, &nNeg, 0)==SQLITE_OK && nNeg==10);
+    }
+  }
+
+  /* 3. serialType 1..5 & serialType 6 (8-byte int64) boundary values:
+  **    strict ASC & DESC order, round-trip, and Mem/Int64 parity. */
+  {
+    static const i64 aInts[] = {
+      LLONG_MIN,
+      LLONG_MIN + 1,
+      -(1LL << 54) - 1,
+      -(1LL << 54),
+      -(1LL << 53) - 1,
+      -(1LL << 53),
+      -(1LL << 47),
+      -2147483649LL,
+      -2147483648LL,
+      -8388609LL,
+      -8388608LL,
+      -32769LL,
+      -32768LL,
+      -129LL,
+      -128LL,
+      -1LL,
+      0LL,
+      1LL,
+      127LL,
+      128LL,
+      32767LL,
+      32768LL,
+      8388607LL,
+      8388608LL,
+      2147483647LL,
+      2147483648LL,
+      (1LL << 47) - 1,
+      (1LL << 53),
+      (1LL << 53) + 1,
+      (1LL << 54),
+      (1LL << 54) + 1,
+      LLONG_MAX - 1,
+      LLONG_MAX
+    };
+    int nInts = (int)(sizeof(aInts)/sizeof(aInts[0]));
+    u8 aPrevAsc[20], aPrevDesc[20];
+    int nPrevAsc = 0, nPrevDesc = 0;
+
+    for(i = 0; i < nInts; i++){
+      u8 aRec[16], aLoc[32], aI64[20];
+      const u8 *pAsc = 0, *pDesc = 0;
+      int nAsc = 0, nDesc = 0, nI64 = 0;
+      int nRec = buildSingleIntRec(aRec, aInts[i]);
+      u8 *pRt = 0, *pMemBuf = 0;
+      int nRtAlloc = 0, nRt = 0, nMemAlloc = 0, nMemSk = 0;
+      Mem m;
+
+      check("w6_int_asc_enc",
+            sortKeyFromRecordPrefixCollLocal(aRec, nRec, 0, 0, aLoc, sizeof(aLoc),
+                &pHeap, &nHeapAlloc, &pAsc, &nAsc, 0)==SQLITE_OK);
+      check("w6_int_fromi64",
+            sortKeyFromInt64(aInts[i], aI64, &nI64)==SQLITE_OK
+            && nI64==nAsc && memcmp(aI64, pAsc, (size_t)nAsc)==0);
+      if( i > 0 ){
+        int nMin = nPrevAsc < nAsc ? nPrevAsc : nAsc;
+        int c = memcmp(aPrevAsc, pAsc, (size_t)nMin);
+        if( c == 0 ) c = nPrevAsc - nAsc;
+        check("w6_int_asc_order", c < 0);
+      }
+      memcpy(aPrevAsc, pAsc, (size_t)nAsc);
+      nPrevAsc = nAsc;
+
+      check("w6_int_asc_rt",
+            recordFromSortKeyBuffer(pAsc, nAsc, &pRt, &nRtAlloc, &nRt)==SQLITE_OK
+            && nRt==nRec && memcmp(pRt, aRec, (size_t)nRec)==0);
+
+      check("w6_int_desc_enc",
+            sortKeyFromRecordPrefixCollLocal(aRec, nRec, 0, apKi[1], aLoc, sizeof(aLoc),
+                &pHeap, &nHeapAlloc, &pDesc, &nDesc, 0)==SQLITE_OK);
+      if( i > 0 ){
+        int nMin = nPrevDesc < nDesc ? nPrevDesc : nDesc;
+        int c = memcmp(aPrevDesc, pDesc, (size_t)nMin);
+        if( c == 0 ) c = nPrevDesc - nDesc;
+        check("w6_int_desc_order", c > 0);
+      }
+      memcpy(aPrevDesc, pDesc, (size_t)nDesc);
+      nPrevDesc = nDesc;
+
+      check("w6_int_desc_rt",
+            recordFromSortKeyBufferColl(pDesc, nDesc, apKi[1], &pRt, &nRtAlloc, &nRt)==SQLITE_OK
+            && nRt==nRec && memcmp(pRt, aRec, (size_t)nRec)==0);
+
+      memset(&m, 0, sizeof(m));
+      m.flags = MEM_Int;
+      m.u.i = aInts[i];
+      check("w6_int_mem_desc_parity",
+            sortKeyFromMemPrefixCollBuffer(&m, 1, 0, apKi[1], &pMemBuf, &nMemAlloc, &nMemSk)==SQLITE_OK
+            && nMemSk==nDesc && memcmp(pMemBuf, pDesc, (size_t)nDesc)==0);
+
+      sqlite3_free(pRt);
+      sqlite3_free(pMemBuf);
+    }
+  }
+
+  /* 4. Multi-field DESC/NOCASE/RTRIM mixed record (NULL, 0, 1, int, real, text, blob)
+  **    + corrupt record cleanup in sortKeyFromRecordPrefixColl + MemColl error paths. */
+  {
+    u8 aMultiFlags[4] = { KEYINFO_ORDER_DESC, 0, KEYINFO_ORDER_DESC, KEYINFO_ORDER_DESC };
+    CollSeq *aMultiColl[4] = { 0, &collNocase, &collRtrim, 0 };
+    KeyInfo *pMultiKi = allocKeyInfoColl(4, aMultiFlags, aMultiColl);
+    /* Record: [NULL, 'AbC', 'xy  ', 0] -> hdrSize=5, types=[0, 19, 21, 8], payload="AbCxy  " */
+    static const u8 aMultiRec[] = { 5, 0, 19, 21, 8, 'A', 'b', 'C', 'x', 'y', ' ', ' ' };
+    u8 aSmall[4];
+    const u8 *pSk = 0;
+    int nSk = 0, hasReal = 1;
+    check("w6_multi_coll_enc",
+          sortKeyFromRecordPrefixCollLocal(aMultiRec, (int)sizeof(aMultiRec), 0, pMultiKi,
+              aSmall, sizeof(aSmall), &pHeap, &nHeapAlloc, &pSk, &nSk, &hasReal)==SQLITE_OK
+          && pSk!=0 && nSk>0 && hasReal==0);
+    /* Prefix truncation (nKeyField=2) */
+    check("w6_multi_coll_prefix",
+          sortKeyFromRecordPrefixCollLocal(aMultiRec, (int)sizeof(aMultiRec), 2, pMultiKi,
+              aSmall, sizeof(aSmall), &pHeap, &nHeapAlloc, &pSk, &nSk, 0)==SQLITE_OK
+          && nSk == 1 + (1 + 3 + 2));
+
+    /* Corrupt record where field 0 is valid and field 1 is truncated: must free *ppOut */
+    {
+      static const u8 aCorrupt2[] = { 3, 8, 25 }; /* int 0 + 6B text, missing payload */
+      u8 *pOut = (u8*)1;
+      int nOut = -1;
+      check("w6_corrupt_cleans_out",
+            sortKeyFromRecordPrefixColl(aCorrupt2, (int)sizeof(aCorrupt2), 0, pMultiKi,
+                &pOut, &nOut)==SQLITE_CORRUPT && pOut==0);
+    }
+
+    /* MemColl error paths: MEM_Null, MEM_Undefined, negative n, MEM_Zero overflow */
+    {
+      Mem m;
+      u8 *pBuf = 0;
+      int nAlloc = 0, nOut = 0;
+      memset(&m, 0, sizeof(m));
+      m.flags = MEM_Null;
+      check("w6_mem_desc_null",
+            sortKeyFromMemPrefixCollBuffer(&m, 1, 0, apKi[1], &pBuf, &nAlloc, &nOut)==SQLITE_OK
+            && nOut==1 && pBuf[0]==(u8)~SORTKEY_NULL);
+      memset(&m, 0, sizeof(m));
+      m.flags = 0;
+      check("w6_mem_desc_undef",
+            sortKeyFromMemPrefixCollBuffer(&m, 1, 0, apKi[1], &pBuf, &nAlloc, &nOut)==SQLITE_NOTFOUND);
+      memset(&m, 0, sizeof(m));
+      m.flags = MEM_Blob;
+      m.n = -1;
+      check("w6_mem_desc_neglen",
+            sortKeyFromMemPrefixCollBuffer(&m, 1, 0, apKi[1], &pBuf, &nAlloc, &nOut)==SQLITE_CORRUPT);
+      memset(&m, 0, sizeof(m));
+      m.flags = MEM_Blob | MEM_Zero;
+      m.n = 1;
+      m.u.nZero = INT_MAX;
+      check("w6_mem_desc_zero_toobig",
+            sortKeyFromMemPrefixCollBuffer(&m, 1, 0, apKi[1], &pBuf, &nAlloc, &nOut)==SQLITE_TOOBIG);
+      sqlite3_free(pBuf);
+    }
+    sqlite3_free(pMultiKi);
+  }
+
+  sqlite3_free(pHeap);
+  for(i = 1; i < 6; i++) sqlite3_free(apKi[i]);
+}
+
 int main(void){
   check("install_oom_getmalloc",
         sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK);
@@ -1643,5 +2021,6 @@ int main(void){
   testFieldAtAndOffsetFastPaths();
   testRowidAndSeekSqlEdgeCases();
   testSwarVarlenAndFindZeroEdges();
+  testWave6SortKeyEncodingEdges();
   return dlTestSummary();
 }
