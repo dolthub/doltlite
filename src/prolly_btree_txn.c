@@ -1,7 +1,6 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_btree_int.h"
-
 void btreeTakeCatalogCache(Btree *p, u8 **ppData, int nData,
                            const ProllyHash *pHash){
   if( p->pCatalogCache ){
@@ -18,7 +17,6 @@ void btreeTakeCatalogCache(Btree *p, u8 **ppData, int nData,
     memset(&p->catalogCacheHash, 0, sizeof(p->catalogCacheHash));
   }
 }
-
 int btreeBranchDeletedByPeer(Btree *p, BtShared *pBt){
   const char *zBranchName;
   if( prollyHashIsEmpty(&p->headCommit)
@@ -29,7 +27,6 @@ int btreeBranchDeletedByPeer(Btree *p, BtShared *pBt){
   zBranchName = p->zBranch ? p->zBranch : "main";
   return chunkStoreFindBranch(pBt->pStore, zBranchName, 0)==SQLITE_NOTFOUND;
 }
-
 static int btreeStoreSiblingReadOnly(BtShared *pBt){
   sqlite3 *db = pBt->db;
   int bRead = 0;
@@ -42,7 +39,6 @@ static int btreeStoreSiblingReadOnly(BtShared *pBt){
   }
   return bRead;
 }
-
 /* The refresh that adopted a peer's refs spent the change signal the
 ** store's other views would have reloaded on. */
 static void btreeMarkStaleSiblings(BtShared *pBt){
@@ -62,11 +58,9 @@ static void btreeMarkStaleSiblings(BtShared *pBt){
     }
   }
 }
-
 static int btreeCheckReadUpgradeSnapshot(Btree *p, BtShared *pBt){
   int bChanged = 0;
   int rc;
-
   rc = chunkStoreHasExternalChanges(pBt->pStore, &bChanged);
   if( rc==SQLITE_OK && bChanged ){
     const char *zBranch = p->zBranch ? p->zBranch : "main";
@@ -105,7 +99,6 @@ static int btreeCheckReadUpgradeSnapshot(Btree *p, BtShared *pBt){
   }
   return SQLITE_OK;
 }
-
 static int btreeRefreshWriteWorkingState(
   Btree *p,
   BtShared *pBt,
@@ -118,7 +111,6 @@ static int btreeRefreshWriteWorkingState(
   ProllyHash loadedCatHash;
   ProllyHash branchTip;
   int rc;
-
   /* bStoreChanged is any refresh, including another branch. Only a peer
   ** write to this branch's working set changes the data version: a cached
   ** vtab index otherwise keeps the old cookie and writes into the new
@@ -164,28 +156,23 @@ static int btreeRefreshWriteWorkingState(
   btreeStoreCommittedFromCurrent(p, 0);
   return SQLITE_OK;
 }
-
 static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
   int bStoreChanged = 0;
   int nSavepointStart = p->nSavepoint;
   u32 oldReloadGen = pBt->pStore->reloadGen;
   int rc;
-
   if( p->isDetached || (pBt->btsFlags & BTS_READ_ONLY)
    || (p->db && (p->db->flags & SQLITE_QueryOnly)!=0) ){
     return SQLITE_READONLY;
   }
-
   do {
     rc = chunkStoreLockAndRefreshChanged(pBt->pStore, &bStoreChanged);
   }while( rc==SQLITE_BUSY && prollyInvokeBusyHandler(pBt) );
   if( rc!=SQLITE_OK ) return rc;
-
   if( p->inTrans==TRANS_READ ){
     rc = btreeCheckReadUpgradeSnapshot(p, pBt);
     if( rc!=SQLITE_OK ) return rc;
   }
-
   /* A sibling view reading this store pinned its snapshot, so the lock
   ** did not refresh. Committing from here would republish the pinned refs
   ** over a peer's root. This view has read nothing in the transaction, so
@@ -200,7 +187,6 @@ static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
     btreeMarkStaleSiblings(pBt);
     bStoreChanged = 1;
   }
-
   /* A refresh can adopt a peer tip and spend the change signal without
   ** reloading this session. The next version-control command then
   ** confirms the head it still holds. Pick up that tip before the
@@ -218,10 +204,8 @@ static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
       return rc;
     }
   }
-
   rc = btreeRefreshWriteWorkingState(p, pBt, bStoreChanged, oldReloadGen);
   if( rc!=SQLITE_OK ) return rc;
-
   /* Refuse writes onto a peer-deleted branch: persist would resurrect it.
   ** Last safe refusal point before phase two. Empty refs/head are seeding. */
   if( btreeBranchDeletedByPeer(p, pBt) ){
@@ -229,7 +213,6 @@ static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
     chunkStoreUnlock(pBt->pStore);
     return SQLITE_BUSY_SNAPSHOT;
   }
-
   /* Become a write before pushSavepoint, which asserts TRANS_WRITE. */
   {
     u8 inTransBefore = p->inTrans;
@@ -257,18 +240,15 @@ static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
   pBt->bOwnsGraphLock = 1;
   return SQLITE_OK;
 }
-
 int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   BtShared *pBt = p->pBt;
   int rc;
-
   doltliteBtreeSyncPresence(p);
   p->bBeginTransBranchMissing = 0;
   p->bReadBranchMissing = 0;
   if( pSchemaVersion ){
     *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
   }
-
   /* A restored byte does not change the file size. Reload before the
   ** not-a-database refusal so the repaired image is the one we judge. */
   if( pBt->pStore->bDamageFinger && p->inTrans==TRANS_NONE ){
@@ -278,10 +258,8 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
       *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
     }
   }
-
   /* Open succeeds on garbage (stock timing); first use is SQLITE_NOTADB. */
   if( pBt->pStore->notADatabase ) return SQLITE_NOTADB;
-
   if( p->bDeferredOpen ){
     rc = doltliteBtreeHydrateDeferred(p);
     if( rc!=SQLITE_OK ) return rc;
@@ -289,7 +267,6 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
       *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
     }
   }
-
   if( p->inTrans==TRANS_WRITE ){
     if( p->bCommandTxn && p->db && !p->db->autoCommit ){
       doltliteNestedTxnCapture(p->db);
@@ -311,15 +288,12 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
       return SQLITE_OK;
     }
   }
-
   if( p->inTrans==TRANS_READ
    && wrFlag
    && p->iLoadedWorkingStateVersion!=pBt->iWorkingStateVersion ){
     return SQLITE_BUSY_SNAPSHOT;
   }
-
   prollyBtreeRefreshIndexBudget(p);
-
   if( !wrFlag ){
     /* BUSY: a peer replaced the file and holds the lock the replacement
     ** proof needs. */
@@ -338,7 +312,6 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
     rc = btreeRefreshSharedWorkingState(p);
     if( rc!=SQLITE_OK ) return rc;
   }
-
   if( wrFlag ){
     rc = btreeBeginWriteTrans(p, pBt);
     if( rc!=SQLITE_OK ) return rc;
@@ -350,15 +323,12 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
       }
     }
   }
-
   if( pSchemaVersion ){
     *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
   }
   pBt->pStore->snapshotPinned = 1;
-
   return SQLITE_OK;
 }
-
 int sqlite3BtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   if( wrFlag && p && p->db && p->db->nDb>0 && p->db->aDb[0].pBt
    && p->db->aDb[0].pBt->isDetached ){
@@ -375,7 +345,6 @@ int sqlite3BtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   return btreeReadResult(p,
       p->pOps->xBeginTrans(p, wrFlag, pSchemaVersion));
 }
-
 /* Conflicts are in-txn only. Veto here (phase two already writes). Nested
 ** VdbeExec>1 is inner SQL inside dolt_* and must not be refused. */
 int prollyBtreeCommitPhaseOne(Btree *p, const char *zSuperJrnl){
@@ -395,7 +364,6 @@ int sqlite3BtreeCommitPhaseOne(Btree *p, const char *zSuperJrnl){
   if( !p ) return SQLITE_OK;
   return p->pOps->xCommitPhaseOne(p, zSuperJrnl);
 }
-
 int btreeStoreSiblingInTxn(BtShared *pBt){
   sqlite3 *db = pBt->db;
   int i;
@@ -408,19 +376,16 @@ int btreeStoreSiblingInTxn(BtShared *pBt){
   }
   return 0;
 }
-
 /* The pin is the store's; a sibling still in a transaction keeps it. */
 void btreeUnpinSnapshot(BtShared *pBt){
   if( !btreeStoreSiblingInTxn(pBt) ) pBt->pStore->snapshotPinned = 0;
 }
-
 void btreeReleaseTxnGraphLock(BtShared *pBt){
   if( pBt->bOwnsGraphLock ){
     pBt->bOwnsGraphLock = 0;
     chunkStoreUnlock(pBt->pStore);
   }
 }
-
 void commitPhaseTwoReleaseGraph(Btree *p, BtShared *pBt){
   btreeReleaseTxnGraphLock(pBt);
   if( p && p->inTrans!=TRANS_NONE ){
@@ -429,7 +394,6 @@ void commitPhaseTwoReleaseGraph(Btree *p, BtShared *pBt){
     btreeUnpinSnapshot(pBt);
   }
 }
-
 static void commitPhaseTwoAbort(
   Btree *p,
   BtShared *pBt,
@@ -450,7 +414,6 @@ static void commitPhaseTwoAbort(
   chunkStoreRollback(pBt->pStore);
   commitPhaseTwoReleaseGraph(p, pBt);
 }
-
 void faultBtreeCursor(
   BtCursor *pC,
   int faultRc,
@@ -465,7 +428,6 @@ void faultBtreeCursor(
   resetCursorTransientState(pC);
   prollyCursorReleaseAll(&pC->pCur);
 }
-
 void detachBtreeCursors(
   Btree *p,
   BtShared *pBt,
@@ -483,7 +445,6 @@ void detachBtreeCursors(
     }
   }
 }
-
 void dropCatalogAfterRestoreOom(Btree *p, BtShared *pBt, int faultRc){
   if( faultRc!=SQLITE_OK ){
     detachBtreeCursors(p, pBt, faultRc, 1, 1);
@@ -494,7 +455,6 @@ void dropCatalogAfterRestoreOom(Btree *p, BtShared *pBt, int faultRc){
   p->iLoadedWorkingStateVersion = pBt->iWorkingStateVersion - 1;
   resetConnectionSchema(p);
 }
-
 static void clearWriteTxnMeta(Btree *p){
   btreeDiscardAllSavepoints(p);
   p->bSchemaChangedTxn = 0;
@@ -504,7 +464,6 @@ static void clearWriteTxnMeta(Btree *p){
   sqlite3_free(p->zTxnLeftDirty);
   p->zTxnLeftDirty = 0;
 }
-
 int commitPhaseTwoStageCatalog(
   Btree *p,
   BtShared *pBt,
@@ -515,7 +474,6 @@ int commitPhaseTwoStageCatalog(
   BtreeBranchState ws;
   int rc;
   const char *zBr;
-
   pBt->inCatalogSerialize = 1;
   rc = serializeCatalogForCommit(p, ppCatData, pnCatData);
   pBt->inCatalogSerialize = 0;
@@ -523,14 +481,12 @@ int commitPhaseTwoStageCatalog(
     rc = chunkStorePut(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
   }
   if( rc!=SQLITE_OK ) return rc;
-
   zBr = p->zBranch ? p->zBranch : "main";
   btreeSessionWorkingSetState(p, pCatHash, &p->headCommit, &ws);
   rc = btreeStoreWorkingSetState(pBt->pStore, zBr, &ws);
   if( rc!=SQLITE_OK ) return rc;
   return chunkStoreSerializeRefs(pBt->pStore);
 }
-
 int commitPhaseTwoPrepSchemaReload(
   Btree *p,
   BtShared *pBt,
@@ -540,7 +496,6 @@ int commitPhaseTwoPrepSchemaReload(
 ){
   BtCursor *pC;
   int rc;
-
   memcpy(pReload->aMeta, p->aMeta, sizeof(pReload->aMeta));
   rc = deserializeCatalog(pReload, catData, nCatData);
   if( rc!=SQLITE_OK ){
@@ -561,12 +516,10 @@ int commitPhaseTwoPrepSchemaReload(
   }
   return SQLITE_OK;
 }
-
 static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
   BtCursor *pC;
   Vdbe *pV;
   int i;
-
   for(pV=p->db ? p->db->pVdbe : 0; pV; pV=pV->pVNext){
     if( pV->eVdbeState!=VDBE_RUN_STATE || pV->pc<0 ) continue;
     if( pV->readOnly ){
@@ -590,9 +543,7 @@ static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
        || pVC->uc.pCursor->pBtree!=p ) continue;
       pTE = findTable(p, pVC->pgnoRoot);
       if( pTE ) pVC->pgnoRoot = pTE->iCommitTable;
-      pVC->cacheStatus = CACHE_STALE;
-      pVC->aRow = 0;
-      pVC->idxRowidCacheValid = 0;
+      pVC->cacheStatus = CACHE_STALE; pVC->aRow = 0; pVC->idxRowidCacheValid = 0;
     }
   }
   for(pC=p->pBt->pCursor; pC; pC=pC->pNext){
@@ -606,15 +557,101 @@ static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
     }
   }
 }
-
-void commitPhaseTwoAdoptReloadedCatalog(
-  Btree *p,
-  Btree *pReload,
-  int *pbHaveReload
-){
+/* Remap main's in-memory Schema tnums in place across canonical DDL commits
+** instead of discarding and reparsing sqlite_master; fall back on any hazard. */
+static int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
+  sqlite3 *db = p->db;
+  Schema *pSchema;
+  HashElem *pElem;
+  u8 aSeen[256];
+  int nMatched = 0, nReloadRoots = 0, i;
+  if( !db || db->nDb!=2 || db->aDb[0].pBt!=p
+   || (pSchema = db->aDb[0].pSchema)==0
+   || db->nSchemaLock!=0 || db->bPendingSchemaReset!=0 || db->init.busy!=0
+   || db->pVcCommand!=0 || db->pDisconnect!=0 || p->bTxnCheckout
+   || p->bJoinedPublish || p->bCommandTxn
+   || (db->flags & (SQLITE_WriteSchema|SQLITE_ResetDatabase))!=0
+   || !DbHasProperty(db, 0, DB_SchemaLoaded)
+   || DbHasProperty(db, 0, DB_ResetWanted)
+   || pSchema->schema_cookie!=(int)p->aMeta[BTREE_SCHEMA_VERSION]
+   || pSchema->file_format!=(u8)pReload->aMeta[BTREE_FILE_FORMAT]
+   || pSchema->enc!=(u8)pReload->aMeta[BTREE_TEXT_ENCODING]
+   || pReload->cat.n>(int)sizeof(aSeen) ){
+    return 0;
+  }
+  memset(aSeen, 0, (size_t)pReload->cat.n);
+  for(i=0; i<pReload->cat.n; i++){
+    if( pReload->cat.a[i].iTable>=2 ) nReloadRoots++;
+  }
+  for(pElem=sqliteHashFirst(&pSchema->tblHash); pElem; pElem=sqliteHashNext(pElem)){
+    Table *pTab = (Table*)sqliteHashData(pElem);
+    TableEntry *pOld, *pNew;
+    Index *pIdx;
+    int idx;
+    if( IsVirtual(pTab) ) return 0;
+    if( IsView(pTab) ){ if( pTab->tnum!=0 ) return 0; continue; }
+    if( pTab->tnum==1 && sqlite3_stricmp(pTab->zName, "sqlite_master")==0 ) continue;
+    if( pTab->tnum<2 || (pOld = findTable(p, pTab->tnum))==0
+     || pOld->iCommitTable<2 || pOld->iRenameTable==(Pgno)0xffffffffU
+     || (pNew = findTable(pReload, pOld->iCommitTable))==0 ){
+      return 0;
+    }
+    idx = (int)(pNew - pReload->cat.a);
+    if( aSeen[idx] ) return 0;
+    aSeen[idx] = 1; nMatched++;
+    for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+      if( sqlite3HashFind(&pSchema->idxHash, pIdx->zName)!=pIdx ) return 0;
+    }
+  }
+  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
+    Index *pIdx = (Index*)sqliteHashData(pElem);
+    TableEntry *pOld, *pNew;
+    int idx;
+    if( pIdx->tnum<2 || (pOld = findTable(p, pIdx->tnum))==0
+     || pOld->iCommitTable<2 || (pNew = findTable(pReload, pOld->iCommitTable))==0 ){
+      return 0;
+    }
+    idx = (int)(pNew - pReload->cat.a);
+    if( pIdx->pTable && !HasRowid(pIdx->pTable) && IsPrimaryKeyIndex(pIdx) ){
+      if( pIdx->tnum!=pIdx->pTable->tnum || !aSeen[idx] ) return 0;
+    }else{
+      if( aSeen[idx] ) return 0;
+      aSeen[idx] = 1; nMatched++;
+    }
+  }
+  if( nMatched!=nReloadRoots ) return 0;
+  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
+    Index *pIdx = (Index*)sqliteHashData(pElem);
+    pIdx->tnum = findTable(p, pIdx->tnum)->iCommitTable;
+  }
+  for(pElem=sqliteHashFirst(&pSchema->tblHash); pElem; pElem=sqliteHashNext(pElem)){
+    Table *pTab = (Table*)sqliteHashData(pElem);
+    if( IsOrdinaryTable(pTab) && pTab->tnum>=2 ){
+      TableEntry *pOld = findTable(p, pTab->tnum);
+      pTab->tnum = pOld->iCommitTable;
+      if( pOld->iRenameTable ) pTab->u.tab.addColOffset = (int)pOld->iRenameTable;
+      if( pTab->pIndex && pTab->pIndex->pNext ){
+        Index *pSorted = 0, *pCur = pTab->pIndex;
+        while( pCur ){
+          Index *pNext = pCur->pNext; Index **pp = &pSorted;
+          while( *pp && (*pp)->tnum > pCur->tnum ) pp = &(*pp)->pNext;
+          pCur->pNext = *pp; *pp = pCur; pCur = pNext;
+        }
+        pTab->pIndex = pSorted;
+      }
+    }
+  }
+  pSchema->schema_cookie = (int)pReload->aMeta[BTREE_SCHEMA_VERSION];
+  pSchema->iGeneration++;
+  db->mDbFlags &= ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk);
+  return 1;
+}
+void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveReload){
+  int bRemappedSchema = 0;
   if( p->db ) sqlite3ExpirePreparedStatements(p->db, 1);
   if( *pbHaveReload ){
     commitPhaseTwoRemapReaders(p, pReload);
+    if( p->db ) bRemappedSchema = commitPhaseTwoRemapSchemaInPlace(p, pReload);
     btreeFreeCatalogTables(p);
     p->cat = pReload->cat;
     memcpy(p->aMeta, pReload->aMeta, sizeof(p->aMeta));
@@ -623,17 +660,18 @@ void commitPhaseTwoAdoptReloadedCatalog(
     *pbHaveReload = 0;
   }
   if( p->db ){
-    doltliteResetSchemasPreserveExpiry(p->db);
-    /* Next load is this commit's schema refresh, not a peer schema change. */
-    if( p->db->nSchemaLock==0 ){
-      p->bPreserveDeferFks = 1;
-      p->preserveDeferFkCatalog = p->committedCatalogHash;
+    if( !bRemappedSchema ){
+      doltliteResetSchemasPreserveExpiry(p->db);
+      /* Next load is this commit's schema refresh, not a peer schema change. */
+      if( p->db->nSchemaLock==0 ){
+        p->bPreserveDeferFks = 1;
+        p->preserveDeferFkCatalog = p->committedCatalogHash;
+      }
     }
   }else{
     invalidateSchema(p);
   }
 }
-
 void commitPhaseTwoEndWriteTxn(Btree *p){
   /* Nested VC SQL must release its snapshot for later steps to refresh,
   ** whereas nested virtual-table / trigger SQL (e.g. FTS5 shadow-table reads)
@@ -647,7 +685,6 @@ void commitPhaseTwoEndWriteTxn(Btree *p){
   p->inTransaction = p->inTrans;
   clearWriteTxnMeta(p);
 }
-
 int commitPhaseTwoFailRestore(
   Btree *p,
   BtShared *pBt,
@@ -657,7 +694,6 @@ int commitPhaseTwoFailRestore(
   int *pbHaveReload
 ){
   int rc2;
-
   if( *pbHaveReload ){
     catFree(&pReload->cat);
     *pbHaveReload = 0;
@@ -680,7 +716,6 @@ int commitPhaseTwoFailRestore(
   commitPhaseTwoReleaseGraph(p, pBt);
   return commitRc;
 }
-
 /* Publish staged chunks. The connection busy handler covers the
 ** publication lock, so a reader still holding the shared lock waits
 ** out inside the busy timeout. Sequences end with the batch. */
@@ -695,7 +730,6 @@ int commitChunkStore(BtShared *pBt, int retryBusy){
   if( !retryBusy || rc!=SQLITE_BUSY ) csDropTxnSequences(pBt->pStore);
   return rc;
 }
-
 static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   int rc = SQLITE_OK;
   u8 *catData = 0;
@@ -705,11 +739,9 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   int bReloadSchema = 0;
   int bHaveReloadCatalog = 0;
   memset(&reloadBtree, 0, sizeof(reloadBtree));
-
   if( p->bJoinedPublish ){
     return btreeCommitJoinedWrite(p, pBt);
   }
-
   PROLLY_ASSERT_GRAPH_LOCKED(pBt);
   /* A failed refs restore discarded the in-memory refs; publishing them
   ** would write an empty ref list. Reload under the lock or refuse. */
@@ -725,13 +757,11 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
     commitPhaseTwoAbort(p, pBt, 0, 0, 0, rc);
     return rc;
   }
-
   rc = commitPhaseTwoStageCatalog(p, pBt, &catData, &nCatData, &catHash);
   if( rc!=SQLITE_OK ){
     commitPhaseTwoAbort(p, pBt, &catData, 0, 0, rc);
     return rc;
   }
-
   /* Schema commits adopt the canonical catalog (live == persisted). */
   bReloadSchema = p->bSchemaChangedTxn;
   if( bReloadSchema ){
@@ -743,7 +773,6 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
     }
     bHaveReloadCatalog = 1;
   }
-
   /* Nested dolt_* statement commit: leave conflicted chunks pending. */
   if( !prollyHashIsEmpty(&p->vc.conflictsCatalogHash) ){
     if( bHaveReloadCatalog ){
@@ -755,7 +784,6 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
     commitPhaseTwoReleaseGraph(p, pBt);
     return SQLITE_OK;
   }
-
   if( pBt->bOwnsGraphLock && !bReloadSchema && pBt->pStore->lockDepth==1
    && !pBt->pStore->isMemory && !pBt->pStore->isBuffer ){
     pBt->pStore->bCoalesceUnlock = 1;
@@ -765,7 +793,6 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
     return commitPhaseTwoFailRestore(
         p, pBt, rc, &catData, &reloadBtree, &bHaveReloadCatalog);
   }
-
   doltliteVcCommandInstalled(p->db);
   p->committedCatalogHash = catHash;
   p->committedVc = p->vc;
@@ -776,25 +803,21 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
         p, &reloadBtree, &bHaveReloadCatalog);
   }
   commitPhaseTwoEndWriteTxn(p);
-
   btreeTakeCatalogCache(p, &catData, nCatData, &catHash);
   assert( p->nCatalogCache==nCatData );
   assert( prollyHashCompare(&p->catalogCacheHash, &catHash)==0 );
   commitPhaseTwoReleaseGraph(p, pBt);
   return SQLITE_OK;
 }
-
 int prollyBtreeCommitPhaseTwo(Btree *p, int bCleanup){
   BtShared *pBt = p->pBt;
   (void)bCleanup;
-
   /* Nested commit from catalog-serialize SELECT finalize: no-op. */
   if( pBt->inCatalogSerialize ) return SQLITE_OK;
   if( p->bCommandTxn && p->inTrans==TRANS_WRITE ){
     if( p->db ) doltliteNestedTxnDrop(p->db);
     return SQLITE_OK;
   }
-
   if( p->inTrans!=TRANS_WRITE ){
     if( p->nReadSnapshot>0 ) return SQLITE_OK;
     commitPhaseTwoEndWriteTxn(p);
@@ -803,12 +826,10 @@ int prollyBtreeCommitPhaseTwo(Btree *p, int bCleanup){
   }
   return commitPhaseTwoWrite(p, pBt);
 }
-
 int sqlite3BtreeCommitPhaseTwo(Btree *p, int bCleanup){
   if( !p ) return SQLITE_OK;
   return btreeReadResult(p, p->pOps->xCommitPhaseTwo(p, bCleanup));
 }
-
 int prollyBtreeCommit(Btree *p){
   int rc;
   rc = p->pOps->xCommitPhaseOne(p, 0);
@@ -821,7 +842,6 @@ int sqlite3BtreeCommit(Btree *p){
   if( !p ) return SQLITE_OK;
   return btreeReadResult(p, p->pOps->xCommit(p));
 }
-
 int restoreFromCommitted(Btree *p){
   assert( p!=0 && p->pBt!=0 );
   p->bHasDeferredVerify = 0;
@@ -909,7 +929,6 @@ int restoreFromCommitted(Btree *p){
   memcpy(p->aMeta, p->committedAMeta, sizeof(p->aMeta));
   return SQLITE_OK;
 }
-
 /* Clear TRANS_WRITE before unlocking; sqlite3RollbackAll discards rc. */
 static void rollbackAbandonWriteTxn(Btree *p, BtShared *pBt){
   p->inTrans = TRANS_NONE;
@@ -918,7 +937,6 @@ static void rollbackAbandonWriteTxn(Btree *p, BtShared *pBt){
   btreeReleaseTxnGraphLock(pBt);
   btreeUnpinSnapshot(pBt);
 }
-
 void rollbackResetSchema(Btree *p, int bImmediate){
   if( p->db ){
     Vdbe *pV;
@@ -936,7 +954,6 @@ void rollbackResetSchema(Btree *p, int bImmediate){
     invalidateSchema(p);
   }
 }
-
 static int stageRolledBackSessionState(
   Btree *p,
   BtShared *pBt,
@@ -951,10 +968,8 @@ static int stageRolledBackSessionState(
   u8 wsBuf[WS_TOTAL_SIZE];
   const char *zBr = p->zBranch ? p->zBranch : "main";
   int rc = SQLITE_OK;
-
   *pbDirty = 0;
   if( pBt->bOwnsGraphLock ) PROLLY_ASSERT_GRAPH_LOCKED(pBt);
-
   if( prollyHashIsEmpty(&catHash) ){
     pBt->inCatalogSerialize = 1;
     rc = serializeCatalog(p, &catData, &nCatData);
@@ -990,7 +1005,6 @@ static int stageRolledBackSessionState(
   *pbDirty = 1;
   return SQLITE_OK;
 }
-
 int persistRolledBackSessionState(Btree *p, BtShared *pBt, int bFaultSim){
   int bDirty = 0;
   int rc = (bFaultSim && sqlite3FaultSim(957))
@@ -1003,7 +1017,6 @@ int persistRolledBackSessionState(Btree *p, BtShared *pBt, int bFaultSim){
   }
   return rc;
 }
-
 int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
   BtShared *pBt = p->pBt;
   int rc = SQLITE_OK;
@@ -1013,14 +1026,11 @@ int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
       && p->db
       && p->db->autoCommit
       && p->db->mallocFailed;
-
   sqlite3BtreeClearSqlRowidCache(p, 0);
-
   if( pBt->inCatalogSerialize ) return SQLITE_OK;
   if( p->bCommandTxn && p->inTrans==TRANS_WRITE ){
     return btreeCommandRollback(p, pBt, tripCode);
   }
-
   if( p->inTrans==TRANS_WRITE ){
     /* A commit that aborted before publishing already released the lock;
     ** the rollback SQLite answers it with still has to undo the txn. */
@@ -1075,23 +1085,19 @@ int prollyBtreeRollback(Btree *p, int tripCode, int writeOnly){
       }
     }
   }
-
   commitPhaseTwoEndWriteTxn(p);
-
   btreeReleaseTxnGraphLock(pBt);
   if( p->inTrans==TRANS_READ ){
     pBt->pStore->snapshotPinned = 1;
   }else{
     btreeUnpinSnapshot(pBt);
   }
-
   return rc==SQLITE_OK ? cursorRc : rc;
 }
 int sqlite3BtreeRollback(Btree *p, int tripCode, int writeOnly){
   if( !p ) return SQLITE_OK;
   return btreeReadResult(p, p->pOps->xRollback(p, tripCode, writeOnly));
 }
-
 int doltliteBtreeIdxDeleteExact(
   BtCursor *pCur, Mem *aKeyMem, int nField, int bCanDefer, int *pRes
 ){
@@ -1102,7 +1108,6 @@ int doltliteBtreeIdxDeleteExact(
   struct TableEntry *pTE;
   ProllyMutMap *pMap;
   ProllyMutMapEntry *pFound = 0, *pDelEntry = 0;
-
   *pRes = 0;
   if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey || !pCur->pKeyInfo
    || nField!=(int)pCur->pKeyInfo->nAllField
@@ -1195,7 +1200,6 @@ finish_delete:
   *pRes = 0;
   return SQLITE_OK;
 }
-
 int doltliteBtreeVerifyIdxDeletes(Btree *p){
   int i, rc;
   if( !btreeIsProlly(p) || !p->bHasDeferredVerify ) return SQLITE_OK;
@@ -1210,7 +1214,6 @@ int doltliteBtreeVerifyIdxDeletes(Btree *p){
   p->bHasDeferredVerify = 0;
   return SQLITE_OK;
 }
-
 int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p);
 
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3 *db){
