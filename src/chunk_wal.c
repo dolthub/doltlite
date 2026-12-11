@@ -11,14 +11,11 @@
 
 
 static void walStateClearCheckpoint(WalState *w){
-  w->iCheckpointOffset = 0;
-  w->nCheckpointIndex = 0;
-  w->iCheckpointReplay = 0;
-  w->iCheckpointDataEnd = 0;
-  w->nCheckpointEntries = 0;
-  memset(&w->checkpointHash, 0, sizeof(w->checkpointHash));
+  w->iCheckpointOffset = w->nCheckpointIndex = 0;
+  w->iCheckpointReplay = w->iCheckpointDataEnd = 0;
+  w->nCheckpointEntries = w->nCheckpointRun = 0;
   w->checkpointMagic = 0;
-  w->nCheckpointRun = 0;
+  memset(&w->checkpointHash, 0, sizeof(w->checkpointHash));
 }
 
 static void walStateCopyCheckpoint(WalState *pDst, const WalState *pSrc){
@@ -30,27 +27,17 @@ static void walStateCopyCheckpoint(WalState *pDst, const WalState *pSrc){
   pDst->checkpointHash = pSrc->checkpointHash;
   pDst->checkpointMagic = pSrc->checkpointMagic;
   pDst->nCheckpointRun = pSrc->nCheckpointRun;
-  memcpy(pDst->aCheckpointRun, pSrc->aCheckpointRun,
-         sizeof(pDst->aCheckpointRun));
+  memcpy(pDst->aCheckpointRun, pSrc->aCheckpointRun, sizeof(pDst->aCheckpointRun));
 }
 
 void walStateSetOffset(WalState *w, i64 iOffset){
-  assert( w!=0 );
-  assert( iOffset>=0 );
+  assert( w!=0 && iOffset>=0 );
   w->iWalOffset = iOffset;
   walStateClearCheckpoint(w);
 }
 
-void walStateSetDataSize(WalState *w, i64 nData){
-  assert( w!=0 );
-  assert( nData>=0 );
-  w->nWalData = nData;
-}
-
-i64 walStateGetDataSize(const WalState *w){
-  assert( w!=0 );
-  return w->nWalData;
-}
+void walStateSetDataSize(WalState *w, i64 nData){ assert( w!=0 && nData>=0 ); w->nWalData = nData; }
+i64 walStateGetDataSize(const WalState *w){ assert( w!=0 ); return w->nWalData; }
 
 static int csReadCheckpointStamp(
   const u8 *aManifest, i64 iRootOffset, WalState *pWal
@@ -111,45 +98,30 @@ void csStampWalCheckpoint(const ChunkStore *cs, u8 *aManifest){
   if( cs->wal.iCheckpointOffset<=0 || cs->wal.nCheckpointIndex<=0
    || cs->wal.iCheckpointReplay<=0
    || (cs->wal.checkpointMagic!=CS_WAL_CHECKPOINT_MAGIC_V1
-       && !CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic)) ){
-    return;
-  }
+       && !CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic)) ) return;
   assert( cs->wal.nCheckpointIndex<=0xffffffffu );
-  CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_MAGIC_OFF,
-               cs->wal.checkpointMagic);
-  CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_OFFSET_OFF,
-               cs->wal.iCheckpointOffset);
-  CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_SIZE_OFF,
-               (u32)cs->wal.nCheckpointIndex);
-  CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_REPLAY_OFF,
-               cs->wal.iCheckpointReplay);
+  CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_MAGIC_OFF, cs->wal.checkpointMagic);
+  CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_OFFSET_OFF, cs->wal.iCheckpointOffset);
+  CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_SIZE_OFF, (u32)cs->wal.nCheckpointIndex);
+  CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_REPLAY_OFF, cs->wal.iCheckpointReplay);
   if( CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic) ){
-    CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_DATA_END_OFF,
-                 cs->wal.iCheckpointDataEnd);
-    memcpy(aManifest + CS_MANIFEST_CHECKPOINT_HASH_OFF,
-           cs->wal.checkpointHash.data, PROLLY_HASH_SIZE);
-    CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_COUNT_OFF,
-                 (u32)cs->wal.nCheckpointEntries);
+    CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_DATA_END_OFF, cs->wal.iCheckpointDataEnd);
+    memcpy(aManifest + CS_MANIFEST_CHECKPOINT_HASH_OFF, cs->wal.checkpointHash.data, PROLLY_HASH_SIZE);
+    CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_COUNT_OFF, (u32)cs->wal.nCheckpointEntries);
   }
 }
 
 static i64 csWalEnvLimit(const char *zName, i64 nDefault){
   const char *z = getenv(zName);
-  if( z && z[0] ){
-    i64 v = (i64)strtoll(z, 0, 10);
-    if( v>0 ) return v;
-  }
+  if( z && z[0] ){ i64 v = (i64)strtoll(z, 0, 10); if( v>0 ) return v; }
   return nDefault;
 }
 
 static i64 csWalCheckpointThreshold(void){
-  return csWalEnvLimit("DOLTLITE_WAL_CHECKPOINT_THRESHOLD",
-                       CS_WAL_CHECKPOINT_BYTES);
+  return csWalEnvLimit("DOLTLITE_WAL_CHECKPOINT_THRESHOLD", CS_WAL_CHECKPOINT_BYTES);
 }
-
 static i64 csWalCheckpointChunkLimit(void){
-  return csWalEnvLimit("DOLTLITE_WAL_CHECKPOINT_CHUNKS",
-                       CS_WAL_CHECKPOINT_CHUNKS);
+  return csWalEnvLimit("DOLTLITE_WAL_CHECKPOINT_CHUNKS", CS_WAL_CHECKPOINT_CHUNKS);
 }
 
 int csWalCheckpointDue(const ChunkStore *cs){
@@ -488,35 +460,25 @@ checkpoint_done:
 static void csCaptureReplayState(ChunkStore *cs, ChunkStoreReplayState *pSaved){
   assert( cs!=0 && pSaved!=0 );
   memset(pSaved, 0, sizeof(*pSaved));
-  pSaved->aIndex = cs->index.aIndex;
-  pSaved->nIndex = cs->index.nIndex;
-  pSaved->lazy = cs->index.lazy;
-  pSaved->refsHash = cs->refs.refsHash;
-  pSaved->nChunks = cs->index.nChunks;
-  pSaved->nRecent = cs->staging.nRecent;
-  pSaved->iFileSize = cs->file.iFileSize;
-  pSaved->wal = cs->wal;
-  /* Detach, do not alias: the finalize frees the live refs before
-  ** adopting the replayed ones, so an aliasing save would double-free
-  ** when replay runs on a store that already holds refs (tail refresh). */
+  pSaved->aIndex = cs->index.aIndex; pSaved->nIndex = cs->index.nIndex;
+  pSaved->lazy = cs->index.lazy; pSaved->refsHash = cs->refs.refsHash;
+  pSaved->nChunks = cs->index.nChunks; pSaved->nRecent = cs->staging.nRecent;
+  pSaved->iFileSize = cs->file.iFileSize; pSaved->wal = cs->wal;
+  /* Detach, do not alias: finalize frees live refs before adopting replayed ones. */
   csDetachSavedRefsState(cs, &pSaved->refs);
 }
 
 static void csRestoreReplayState(ChunkStore *cs, const ChunkStoreReplayState *pSaved){
-  cs->index.aIndex = pSaved->aIndex;
-  cs->index.nIndex = pSaved->nIndex;
-  cs->index.lazy = pSaved->lazy;
-  cs->refs.refsHash = pSaved->refsHash;
-  cs->index.nChunks = pSaved->nChunks;
-  cs->file.iFileSize = pSaved->iFileSize;
+  cs->index.aIndex = pSaved->aIndex; cs->index.nIndex = pSaved->nIndex;
+  cs->index.lazy = pSaved->lazy; cs->refs.refsHash = pSaved->refsHash;
+  cs->index.nChunks = pSaved->nChunks; cs->file.iFileSize = pSaved->iFileSize;
   cs->wal = pSaved->wal;
   csRestoreSavedRefsState(cs, &pSaved->refs);
 }
 
 void csCaptureReloadState(ChunkStore *cs, ChunkStoreReloadState *pSaved){
   memset(pSaved, 0, sizeof(*pSaved));
-  pSaved->pFile = cs->file.pFile;
-  pSaved->aIndex = cs->index.aIndex;
+  pSaved->pFile = cs->file.pFile; pSaved->aIndex = cs->index.aIndex;
   csCaptureSavedRefsState(cs, &pSaved->refs);
 }
 
@@ -526,39 +488,28 @@ static void csReleaseReplayState(ChunkStore *cs, ChunkStoreReplayState *pSaved){
   memset(pSaved, 0, sizeof(*pSaved));
 }
 
-static void csRollbackReplayState(
-  ChunkStore *cs, ChunkStoreReplayState *pSaved, int nPendingBefore
-){
+static void csRollbackReplayState(ChunkStore *cs, ChunkStoreReplayState *pSaved, int nPendingBefore){
   if( cs->index.aIndex!=pSaved->aIndex ) sqlite3_free(cs->index.aIndex);
   csRestoreReplayState(cs, pSaved);
-  cs->staging.nPending = nPendingBefore;
-  csPendHTClear(cs);
-  cs->staging.nRecent = pSaved->nRecent;
-  csRecentHTClear(cs);
+  cs->staging.nPending = nPendingBefore; csPendHTClear(cs);
+  cs->staging.nRecent = pSaved->nRecent; csRecentHTClear(cs);
 }
 
 void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   csIndexCacheFree(pDst);
   if( pDst->nIndexCacheSlot!=pSrc->nIndexCacheSlot ) csIndexCacheFree(pSrc);
-  pDst->pIndexCache = pSrc->pIndexCache;
-  pSrc->pIndexCache = 0;
+  pDst->pIndexCache = pSrc->pIndexCache; pSrc->pIndexCache = 0;
   sqlite3_free(pDst->staging.aRecent);
-  pDst->staging.aRecent = 0;
-  pDst->staging.nRecent = 0;
-  pDst->staging.nRecentAlloc = 0;
+  pDst->staging.aRecent = 0; pDst->staging.nRecent = pDst->staging.nRecentAlloc = 0;
   pDst->staging.nRecentUncommitted = 0;
-  pDst->staging.iUncommittedStart = 0;
-  pDst->staging.iUncommittedBatchStart = 0;
+  pDst->staging.iUncommittedStart = pDst->staging.iUncommittedBatchStart = 0;
   chunkStagingCloseSpill(&pDst->staging);
   csRecentHTClear(pDst);
-
-  pDst->file.pFile = pSrc->file.pFile;
-  pDst->file.iFileSize = pSrc->file.iFileSize;
+  pDst->file.pFile = pSrc->file.pFile; pDst->file.iFileSize = pSrc->file.iFileSize;
   pDst->readOnly = pSrc->readOnly;
   pDst->refs.refsHash = pSrc->refs.refsHash;
   pDst->refs.committedRefsHash = pSrc->refs.committedRefsHash;
-  pDst->index = pSrc->index;
-  pDst->wal = pSrc->wal;
+  pDst->index = pSrc->index; pDst->wal = pSrc->wal;
   pDst->corruptMidStream = pSrc->corruptMidStream;
   pDst->corruptHeader = pSrc->corruptHeader;
   pDst->bDamageFinger = pSrc->bDamageFinger;
@@ -566,7 +517,6 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   memcpy(pDst->aDamageFinger, pSrc->aDamageFinger, sizeof(pDst->aDamageFinger));
   pDst->notADatabase = pSrc->notADatabase;
   REFS_OWNED_COPY(pDst->refs, pSrc->refs);
-
   pSrc->file.pFile = 0;
   memset(&pSrc->index, 0, sizeof(pSrc->index));
   memset(&pSrc->wal, 0, sizeof(pSrc->wal));
@@ -574,10 +524,8 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
 }
 
 void csFreeReloadState(ChunkStoreReloadState *pSaved){
-  csCloseFile(pSaved->pFile);
-  sqlite3_free(pSaved->aIndex);
-  csFreeSavedRefsState(&pSaved->refs);
-  memset(pSaved, 0, sizeof(*pSaved));
+  csCloseFile(pSaved->pFile); sqlite3_free(pSaved->aIndex);
+  csFreeSavedRefsState(&pSaved->refs); memset(pSaved, 0, sizeof(*pSaved));
 }
 
 /* Zero-tail probe cap; writer gaps are sector-bounded. */
@@ -825,7 +773,8 @@ static int csWalReplayChunkRecord(
 
 static int csWalReplayRootRecord(
   ChunkStore *cs, i64 recPos, i64 walSize, i64 iLimit,
-  i64 iSkipStart, CsWalReadBuf *pR, CsWalReplayCursor *pCur, int *pbDamage
+  i64 iSkipStart, i64 iTrustedRootOff, CsWalReadBuf *pR,
+  CsWalReplayCursor *pCur, int *pbDamage
 ){
   const u8 *pRoot = 0, *m;
   i64 recAbs, durableTo, batchStart, nextOff;
@@ -843,30 +792,41 @@ static int csWalReplayRootRecord(
   rc = csWalBufSpan(pR, recPos, 1 + CHUNK_MANIFEST_SIZE, iLimit, &pRoot);
   if( rc != SQLITE_OK ) return rc;
   m = pRoot + 1;
-  /* Offsetless v12 seals are only safe at a sequential parse boundary.
-  ** LEGACY (all-zero self-hash) is a torn prefix, not a commit. */
-  if( !csWalRootRecordValid(cs, pRoot, cs->wal.iWalOffset + recPos, 1, 0) ){
-    sqlite3_log(SQLITE_NOTICE,
-      "doltlite: damaged WAL root manifest at offset %lld; "
-      "stopping replay at last commit boundary",
-      (long long)(cs->wal.iWalOffset + recPos));
-    *pbDamage = 1;
-    return SQLITE_OK;
-  }
-  if( csValidateWalRootManifest(
-        cs, m, cs->wal.iWalOffset+recPos)!=SQLITE_OK ){
-    sqlite3_log(SQLITE_CORRUPT,
-      "doltlite: invalid sealed WAL root manifest at offset %lld",
-      (long long)(cs->wal.iWalOffset + recPos));
-    cs->corruptMidStream = 1;
-    return SQLITE_CORRUPT;
+  recAbs = cs->wal.iWalOffset + recPos;
+  /* When replaying committed batches before a verified post-checkpoint tail
+  ** root, skip intermediate root BLAKE3 here (the tail root itself is still
+  ** BLAKE3-verified, and any framing/bounds mismatch retries strict replay). */
+  if( iTrustedRootOff > 0 && recAbs < iTrustedRootOff ){
+    if( pRoot[0]!=CS_WAL_TAG_ROOT
+     || CS_READ_U32(m + CS_MANIFEST_MAGIC_OFF)!=CHUNK_STORE_MAGIC
+     || csValidateWalRootManifest(cs, m, recAbs)!=SQLITE_OK ){
+      *pbDamage = 1;
+      return SQLITE_OK;
+    }
+  }else{
+    /* Offsetless v12 seals are only safe at a sequential parse boundary.
+    ** LEGACY (all-zero self-hash) is a torn prefix, not a commit. */
+    if( !csWalRootRecordValid(cs, pRoot, recAbs, 1, 0) ){
+      sqlite3_log(SQLITE_NOTICE,
+        "doltlite: damaged WAL root manifest at offset %lld; "
+        "stopping replay at last commit boundary",
+        (long long)recAbs);
+      *pbDamage = 1;
+      return SQLITE_OK;
+    }
+    if( csValidateWalRootManifest(cs, m, recAbs)!=SQLITE_OK ){
+      sqlite3_log(SQLITE_CORRUPT,
+        "doltlite: invalid sealed WAL root manifest at offset %lld",
+        (long long)recAbs);
+      cs->corruptMidStream = 1;
+      return SQLITE_CORRUPT;
+    }
   }
 
   cs->index.nChunks = (int)CS_READ_U32(m + CS_MANIFEST_CHUNK_COUNT_OFF);
   memcpy(cs->refs.refsHash.data, m + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
   pCur->pos = recPos + 1 + CHUNK_MANIFEST_SIZE;
   pCur->lastRootEnd = pCur->pos;
-  recAbs = cs->wal.iWalOffset + recPos;
   durableTo = CS_READ_I64(m + CS_MANIFEST_DURABLE_TO_OFF);
   batchStart = CS_READ_I64(m + CS_MANIFEST_BATCH_START_OFF);
   nextOff = CS_READ_I64(m + CS_MANIFEST_NEXT_OFF_OFF);
@@ -1054,7 +1014,8 @@ static int csReplayWalFrom(
         if( bDamage ) goto wal_damage;
       } else if( tag == CS_WAL_TAG_ROOT ){
         rc = csWalReplayRootRecord(cs, recPos, walSize, iLimit,
-                                   iSkipStart, &rb, &cur, &bDamage);
+                                   iSkipStart, iTrustedRootOff, &rb, &cur,
+                                   &bDamage);
         if( rc != SQLITE_OK ) goto replay_error;
         if( bDamage ) goto wal_damage;
         if( iTrustedRootOff > 0
@@ -1252,12 +1213,10 @@ tail_tmp_err:
   return rc;
 }
 
-int csReplayWalSkipping(ChunkStore *cs, i64 iSkipStart, i64 iSkipEnd,
-                        i64 iEnd){
+int csReplayWalSkipping(ChunkStore *cs, i64 iSkipStart, i64 iSkipEnd, i64 iEnd){
   walStateClearCheckpoint(&cs->wal);
   if( (iSkipStart==0)!=(iSkipEnd==0)
-   || (iSkipStart>0
-       && (iSkipStart<cs->wal.iWalOffset || iSkipEnd<=iSkipStart)) ){
+   || (iSkipStart>0 && (iSkipStart<cs->wal.iWalOffset || iSkipEnd<=iSkipStart)) ){
     return SQLITE_CORRUPT;
   }
   return csReplayWalFrom(cs, cs->wal.iWalOffset, iSkipStart, iSkipEnd, 0, iEnd, 0);
@@ -1269,87 +1228,130 @@ static int csCheckpointIndexInsert(
   int lo = 0, hi = nIndex;
   while( lo<hi ){
     int mid = lo + (hi-lo)/2;
-    int cmp = prollyHashCompare(&aIndex[mid].hash, &pEntry->hash);
-    if( cmp<0 ) lo = mid + 1;
+    if( prollyHashCompare(&aIndex[mid].hash, &pEntry->hash)<0 ) lo = mid + 1;
     else hi = mid;
   }
-  if( lo<nIndex && prollyHashCompare(&aIndex[lo].hash, &pEntry->hash)==0 ){
-    return nIndex;
-  }
+  if( lo<nIndex && prollyHashCompare(&aIndex[lo].hash, &pEntry->hash)==0 ) return nIndex;
   memmove(aIndex + lo + 1, aIndex + lo, (nIndex-lo) * sizeof(ChunkIndexEntry));
   aIndex[lo] = *pEntry;
   return nIndex + 1;
+}
+
+static int csBufAnyNonZero(const u8 *aBuf, int n){
+  int i = 0;
+  for( ; i+8<=n; i+=8 ){ u64 w; memcpy(&w, aBuf+i, 8); if( w ) return 1; }
+  for( ; i<n; i++ ){ if( aBuf[i] ) return 1; }
+  return 0;
+}
+
+static int csScanRootWindow(
+  ChunkStore *cs, const u8 *aBuf, int n, i64 iStart, i64 nFile, int bAtEof,
+  i64 *pnZeroRun, i64 *piLastNonZero, u8 *aRoot, i64 *pRootOffset,
+  WalState *pStamp, int *pStatus
+){
+  int i, rc = SQLITE_OK;
+  *pStatus = 0;
+  for(i=(bAtEof ? n-1 : n-5); i>=0; i--){
+    i64 iRoot;
+    WalState stamp;
+    if( aBuf[i]==0 ){
+      while( i>=8 ){
+        u64 w; memcpy(&w, aBuf+i-8, 8);
+        if( w!=0 ) break;
+        i -= 8; *pnZeroRun += 8;
+        if( *pnZeroRun>=CS_WAL_SCAN_MAX ){ *pStatus = 2; return SQLITE_OK; }
+      }
+      if( ++(*pnZeroRun)>=CS_WAL_SCAN_MAX ){ *pStatus = 2; return SQLITE_OK; }
+      continue;
+    }
+    *pnZeroRun = 0;
+    if( *piLastNonZero<0 ) *piLastNonZero = iStart+i;
+    if( i>n-5 || aBuf[i]!=CS_WAL_TAG_ROOT || CS_READ_U32(aBuf+i+1)!=CHUNK_STORE_MAGIC ) continue;
+    iRoot = iStart+i;
+    if( iRoot>nFile-(i64)(1+CHUNK_MANIFEST_SIZE) ) continue;
+    if( i+1+CHUNK_MANIFEST_SIZE<=n ){
+      memcpy(aRoot, aBuf+i, 1+CHUNK_MANIFEST_SIZE);
+    }else if( (rc = sqlite3OsRead(cs->file.pFile, aRoot, 1+CHUNK_MANIFEST_SIZE, iRoot))!=SQLITE_OK ){
+      return rc;
+    }
+    stamp = *pStamp;
+    if( csWalRootRecordValid(cs, aRoot, iRoot, 0, 1) ){
+      if( csReadCheckpointStamp(aRoot+1, iRoot, &stamp) ){
+        *pRootOffset = iRoot; *pStamp = stamp; *pStatus = 1; return SQLITE_OK;
+      }
+      /* Every subsequent valid root carries the active checkpoint stamp. */
+      *pStatus = 2; return SQLITE_OK;
+    }
+  }
+  return SQLITE_OK;
 }
 
 static int csFindLastCheckpointRoot(
   ChunkStore *cs, i64 nFile, u8 *aRoot, i64 *pRootOffset,
   WalState *pStamp, int *pFound, int *pbTailZero
 ){
-  u8 *aBuf;
+  u8 aFast[4096], *aBuf = 0;
   i64 iEnd = nFile, nZeroRun = 0, iLastNonZero = -1;
-  int rc = SQLITE_OK;
+  int bSkippedZero = 0, bAtEof = 1, bUseFast = 1, status = 0, rc = SQLITE_OK;
 
   *pFound = 0;
   *pbTailZero = 0;
-  aBuf = sqlite3_malloc(CS_ROOT_SCAN_WINDOW);
-  if( !aBuf ) return SQLITE_NOMEM;
   while( iEnd>cs->wal.iWalOffset ){
-    i64 iStart = iEnd-(i64)CS_ROOT_SCAN_WINDOW;
-    int n, i;
-    if( iStart<cs->wal.iWalOffset ) iStart = cs->wal.iWalOffset;
-    n = (int)(iEnd-iStart);
-    rc = csReadSliced(cs, aBuf, n, iStart);
-    if( rc!=SQLITE_OK ) goto root_scan_done;
-    for(i=(iEnd==nFile ? n-1 : n-5); i>=0; i--){
-      i64 iRoot;
-      WalState stamp;
-      if( aBuf[i]==0 ){
-        while( i>=8 ){
-          u64 w;
-          memcpy(&w, aBuf+i-8, 8);
-          if( w!=0 ) break;
-          i -= 8;
-          nZeroRun += 8;
-          if( nZeroRun>=CS_WAL_SCAN_MAX ) goto root_scan_done;
-        }
-        nZeroRun++;
-        if( nZeroRun>=CS_WAL_SCAN_MAX ) goto root_scan_done;
-        continue;
-      }
-      nZeroRun = 0;
-      if( iLastNonZero<0 ) iLastNonZero = iStart+i;
-      if( i>n-5 ) continue;
-      if( aBuf[i]!=CS_WAL_TAG_ROOT
-       || CS_READ_U32(aBuf+i+1)!=CHUNK_STORE_MAGIC ){
-        continue;
-      }
-      iRoot = iStart+i;
-      if( iRoot>nFile-(i64)(1+CHUNK_MANIFEST_SIZE) ) continue;
-      if( i+1+CHUNK_MANIFEST_SIZE<=n ){
-        memcpy(aRoot, aBuf+i, 1+CHUNK_MANIFEST_SIZE);
-      }else{
-        rc = sqlite3OsRead(cs->file.pFile, aRoot, 1+CHUNK_MANIFEST_SIZE, iRoot);
-        if( rc!=SQLITE_OK ) goto root_scan_done;
-      }
-      stamp = *pStamp;
-      if( csWalRootRecordValid(cs, aRoot, iRoot, 0, 1) ){
-        if( csReadCheckpointStamp(aRoot+1, iRoot, &stamp) ){
-          *pRootOffset = iRoot;
-          *pStamp = stamp;
-          *pFound = 1;
-          *pbTailZero = iLastNonZero < iRoot + 1 + CHUNK_MANIFEST_SIZE;
-          goto root_scan_done;
-        }
-        if( CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)==iRoot
-         && CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)==iRoot ){
-          goto root_scan_done;
-        }
-      }
+    i64 winSz = bUseFast ? (i64)sizeof(aFast) : (i64)CS_ROOT_SCAN_WINDOW;
+    i64 iStart = MAX(cs->wal.iWalOffset, iEnd - winSz);
+    int n = (int)(iEnd - iStart);
+    u8 *pWin = aFast;
+    if( !bUseFast ){
+      if( !aBuf && !(aBuf = sqlite3_malloc(CS_ROOT_SCAN_WINDOW)) ) return SQLITE_NOMEM;
+      pWin = aBuf;
     }
+    rc = bUseFast ? sqlite3OsRead(cs->file.pFile, pWin, n, iStart)
+                  : csReadSliced(cs, pWin, n, iStart);
+    if( rc!=SQLITE_OK ) goto root_scan_done;
+    rc = csScanRootWindow(cs, pWin, n, iStart, nFile, bAtEof, &nZeroRun,
+                          &iLastNonZero, aRoot, pRootOffset, pStamp, &status);
+    if( rc!=SQLITE_OK || status==2 ) goto root_scan_done;
+    if( status==1 ) goto found_root;
     if( iStart==cs->wal.iWalOffset ) break;
-    iEnd = iStart+4;
+    /* Exponential backward skip + binary search over preallocated zero tails. */
+    if( bUseFast && !bSkippedZero && iLastNonZero<0 ){
+      i64 iHi = iStart, iLo = iStart, step = 4096;
+      i64 iFloor = MAX(cs->wal.iWalOffset, nFile - CS_WAL_SCAN_MAX);
+      int bHitNz = 0;
+      while( iHi>iFloor ){
+        int nP; iLo = MAX(iFloor, iHi - step);
+        nP = (int)MIN((i64)sizeof(aFast), iHi - iLo);
+        if( (rc = sqlite3OsRead(cs->file.pFile, aFast, nP, iLo))!=SQLITE_OK ) goto root_scan_done;
+        if( csBufAnyNonZero(aFast, nP) ){ bHitNz = 1; break; }
+        iHi = iLo; if( step < 512*1024 ) step <<= 1;
+      }
+      if( !bHitNz ) goto root_scan_done;
+      while( iHi - iLo > (i64)sizeof(aFast) ){
+        i64 iMid = iLo + (((iHi - iLo) / 2) & ~(i64)4095);
+        int nP;
+        if( iMid<=iLo ) iMid = iLo + (i64)sizeof(aFast);
+        if( iMid>=iHi ) break;
+        nP = (int)MIN((i64)sizeof(aFast), iHi - iMid);
+        if( (rc = sqlite3OsRead(cs->file.pFile, aFast, nP, iMid))!=SQLITE_OK ) goto root_scan_done;
+        if( csBufAnyNonZero(aFast, nP) ) iLo = iMid; else iHi = iMid;
+      }
+      bSkippedZero = 1; bAtEof = 1; nZeroRun = 0; iEnd = iHi; continue;
+    }
+    bUseFast = 0; bAtEof = 0; iEnd = iStart + 4;
   }
+  goto root_scan_done;
 
+found_root:
+  *pFound = 1;
+  if( bSkippedZero ){
+    int bRec = 1;
+    i64 iAfter = *pRootOffset + 1 + CHUNK_MANIFEST_SIZE;
+    rc = csTailHasRecordAt(cs, iAfter, nFile, &bRec);
+    *pbTailZero = (rc==SQLITE_OK && !bRec
+                   && nFile - iAfter <= CS_ZERO_TAIL_MAX_BYTES + 65536);
+  }else{
+    *pbTailZero = iLastNonZero < *pRootOffset + 1 + CHUNK_MANIFEST_SIZE;
+  }
 root_scan_done:
   sqlite3_free(aBuf);
   return rc;
@@ -1374,20 +1376,15 @@ static int csReadCheckpointDir(
   i64 nTotal = 0;
   u32 nRun;
   *pnRun = 0;
-  if( nDir<8+CS_INDEX_DIR_RUN_SIZE || nDir>(int)sizeof(aDir) ){
-    return SQLITE_CORRUPT;
-  }
-  rc = sqlite3OsRead(cs->file.pFile, aDir, nDir,
-                     pStamp->iCheckpointOffset+CS_WAL_CHUNK_HDR_SIZE);
+  if( nDir<8+CS_INDEX_DIR_RUN_SIZE || nDir>(int)sizeof(aDir) ) return SQLITE_CORRUPT;
+  rc = sqlite3OsRead(cs->file.pFile, aDir, nDir, pStamp->iCheckpointOffset+CS_WAL_CHUNK_HDR_SIZE);
   if( rc!=SQLITE_OK ) return rc;
   prollyHashCompute(aDir, nDir, &bodyHash);
   nRun = CS_READ_U32(aDir+4);
   if( prollyHashCompare(&bodyHash, &pStamp->checkpointHash)!=0
    || CS_READ_U32(aDir)!=CS_INDEX_DIR_MAGIC
    || nRun==0 || nRun>CS_INDEX_MAX_RUNS
-   || (i64)8+(i64)nRun*CS_INDEX_DIR_RUN_SIZE!=nDir ){
-    return SQLITE_CORRUPT;
-  }
+   || (i64)8+(i64)nRun*CS_INDEX_DIR_RUN_SIZE!=nDir ) return SQLITE_CORRUPT;
   for(i=0; i<(int)nRun; i++){
     const u8 *p = aDir+8+i*CS_INDEX_DIR_RUN_SIZE;
     ChunkIndexRun *r = &aRun[i];
@@ -1396,27 +1393,17 @@ static int csReadCheckpointDir(
     memcpy(r->rootHash.data, p+12, PROLLY_HASH_SIZE);
     r->nEntries = (int)CS_READ_U32(p+12+PROLLY_HASH_SIZE);
     r->iDataEnd = CS_READ_I64(p+16+PROLLY_HASH_SIZE);
-    if( CS_READ_U32(p+12+PROLLY_HASH_SIZE)>(u32)INT_MAX
-     || r->nEntries<=0
-     || r->nRootSize<CS_INDEX_PAGE_HEADER_SIZE
-     || r->nRootSize>CS_INDEX_PAGE_SIZE
-     || r->iDataEnd<pStamp->iWalOffset
-     || (i>0 && r->iDataEnd<=aRun[i-1].iDataEnd)
-     || r->iRootOffset<r->iDataEnd ){
-      return SQLITE_CORRUPT;
-    }
+    if( CS_READ_U32(p+12+PROLLY_HASH_SIZE)>(u32)INT_MAX || r->nEntries<=0
+     || r->nRootSize<CS_INDEX_PAGE_HEADER_SIZE || r->nRootSize>CS_INDEX_PAGE_SIZE
+     || r->iDataEnd<pStamp->iWalOffset || (i>0 && r->iDataEnd<=aRun[i-1].iDataEnd)
+     || r->iRootOffset<r->iDataEnd ) return SQLITE_CORRUPT;
     nTotal += r->nEntries;
   }
   for(i=0; i<(int)nRun; i++){
-    i64 iBound = i+1<(int)nRun ? aRun[i+1].iDataEnd
-                                : pStamp->iCheckpointOffset;
-    if( aRun[i].iRootOffset
-          >iBound-CS_WAL_CHUNK_HDR_SIZE-aRun[i].nRootSize ){
-      return SQLITE_CORRUPT;
-    }
+    i64 iBound = i+1<(int)nRun ? aRun[i+1].iDataEnd : pStamp->iCheckpointOffset;
+    if( aRun[i].iRootOffset > iBound-CS_WAL_CHUNK_HDR_SIZE-aRun[i].nRootSize ) return SQLITE_CORRUPT;
   }
-  if( aRun[nRun-1].iDataEnd!=pStamp->iCheckpointDataEnd
-   || nTotal!=pStamp->nCheckpointEntries ){
+  if( aRun[nRun-1].iDataEnd!=pStamp->iCheckpointDataEnd || nTotal!=pStamp->nCheckpointEntries ){
     return SQLITE_CORRUPT;
   }
   *pnRun = (int)nRun;
@@ -1429,8 +1416,7 @@ static int csInstallWalCheckpointAndReplay(
 ){
   int rc;
   cs->index.nChunks = (int)CS_READ_U32(aRoot+1+CS_MANIFEST_CHUNK_COUNT_OFF);
-  memcpy(cs->refs.refsHash.data,
-         aRoot+1+CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
+  memcpy(cs->refs.refsHash.data, aRoot+1+CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
   walStateCopyCheckpoint(&cs->wal, pStamp);
   cs->wal.nWalData = iRoot + 1 + CHUNK_MANIFEST_SIZE - cs->wal.iWalOffset;
   rc = csReplayWalFrom(cs, pStamp->iCheckpointReplay, 0, 0, 0, iEnd, iTail);
@@ -1449,8 +1435,7 @@ static int csTryLoadTreeWalCheckpoint(
   WalState savedWal;
   i64 savedFileSize;
 
-  if( memcmp(aHeader+CS_WAL_CHUNK_HASH_OFF,
-             pStamp->checkpointHash.data, PROLLY_HASH_SIZE)!=0 ){
+  if( memcmp(aHeader+CS_WAL_CHUNK_HASH_OFF, pStamp->checkpointHash.data, PROLLY_HASH_SIZE)!=0 ){
     csCheckpointSkipRange(pStamp, pSkipStart, pSkipEnd);
     return SQLITE_OK;
   }
@@ -1460,8 +1445,7 @@ static int csTryLoadTreeWalCheckpoint(
     aRun[0].rootHash = pStamp->checkpointHash;
     aRun[0].nEntries = pStamp->nCheckpointEntries;
     aRun[0].iDataEnd = pStamp->iCheckpointDataEnd;
-    nRun = 1;
-    rc = SQLITE_OK;
+    nRun = 1; rc = SQLITE_OK;
   }else{
     rc = csReadCheckpointDir(cs, pStamp, aRun, &nRun);
   }
@@ -1473,11 +1457,8 @@ static int csTryLoadTreeWalCheckpoint(
     if( rc!=SQLITE_NOMEM ) csCheckpointSkipRange(pStamp, pSkipStart, pSkipEnd);
     return rc==SQLITE_NOMEM ? rc : SQLITE_OK;
   }
-
-  savedNChunks = cs->index.nChunks;
-  savedRefsHash = cs->refs.refsHash;
-  savedWal = cs->wal;
-  savedFileSize = cs->file.iFileSize;
+  savedNChunks = cs->index.nChunks; savedRefsHash = cs->refs.refsHash;
+  savedWal = cs->wal; savedFileSize = cs->file.iFileSize;
   savedCorruptMidStream = cs->corruptMidStream;
   chunkIndexReplaceEntries(&cs->index, 0, 0);
   memcpy(cs->index.lazy.aRun, aRun, nRun*sizeof(aRun[0]));
@@ -1486,15 +1467,12 @@ static int csTryLoadTreeWalCheckpoint(
   cs->index.lazy.active = 1;
   pStamp->nCheckpointRun = nRun;
   memcpy(pStamp->aCheckpointRun, aRun, nRun*sizeof(aRun[0]));
-  rc = csInstallWalCheckpointAndReplay(cs, aRoot, iRoot, iTail, pStamp, iEnd,
-                                       pLoaded);
+  rc = csInstallWalCheckpointAndReplay(cs, aRoot, iRoot, iTail, pStamp, iEnd, pLoaded);
   if( rc!=SQLITE_OK ){
     csIndexCacheFree(cs);
     memset(&cs->index.lazy, 0, sizeof(cs->index.lazy));
-    cs->index.nChunks = savedNChunks;
-    cs->refs.refsHash = savedRefsHash;
-    cs->wal = savedWal;
-    cs->file.iFileSize = savedFileSize;
+    cs->index.nChunks = savedNChunks; cs->refs.refsHash = savedRefsHash;
+    cs->wal = savedWal; cs->file.iFileSize = savedFileSize;
     cs->corruptMidStream = savedCorruptMidStream;
     if( rc!=SQLITE_NOMEM ) csCheckpointSkipRange(pStamp, pSkipStart, pSkipEnd);
     return rc==SQLITE_NOMEM ? rc : SQLITE_OK;
@@ -1506,37 +1484,61 @@ int csTryLoadWalCheckpoint(
   ChunkStore *cs, int *pLoaded, i64 *pSkipStart, i64 *pSkipEnd, i64 iEnd
 ){
   u8 aTail[1 + CHUNK_MANIFEST_SIZE], aRoot[1 + CHUNK_MANIFEST_SIZE];
-  u8 aHeader[CS_WAL_CHUNK_HDR_SIZE];
-  u8 *aBuf = 0;
-  i64 nFile = iEnd, iReplayEnd = iEnd, iTail, iRoot, iRead, nRemain;
+  u8 aHeader[CS_WAL_CHUNK_HDR_SIZE], *aBuf = 0;
+  i64 nFile = iEnd, iReplayEnd = iEnd, iTail = 0, iRoot, iRead, nRemain;
   WalState stamp, rootStamp;
   ChunkIndexEntry *aIndex = 0, snapshotEntry;
   ProllyHash bodyHash;
   blake3_hasher hasher;
   int nIndex, iEntry = 0, found = 0, bTailZero = 0, rc;
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  DoltliteFileIdent ident;
+  int bHaveIdent = 0;
+#endif
 
-  *pLoaded = 0;
-  *pSkipStart = 0;
-  *pSkipEnd = 0;
+  *pLoaded = 0; *pSkipStart = 0; *pSkipEnd = 0;
   if( cs->wal.iWalOffset<=0 || !cs->file.pFile ) return SQLITE_OK;
-  if( nFile<0 ){
-    rc = sqlite3OsFileSize(cs->file.pFile, &nFile);
-    if( rc!=SQLITE_OK ) return rc;
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  if( doltliteOsFileIdent(cs->file.pFile, &ident)==SQLITE_OK ){
+    bHaveIdent = 1; if( nFile<0 ) nFile = ident.fileSize;
   }
+#endif
+  if( nFile<0 && (rc = sqlite3OsFileSize(cs->file.pFile, &nFile))!=SQLITE_OK ) return rc;
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  if( bHaveIdent && ident.bHasLivePeer && (iEnd<0 || iEnd==ident.fileSize) ){
+    i64 iCandOff = 0, iCandEnd = 0;
+    if( csTailCacheLookupOffset(cs, &ident, &iCandOff, &iCandEnd)
+     && iCandOff>=cs->wal.iWalOffset && iCandOff+(i64)sizeof(aTail)<=nFile ){
+      int bClean = 1, bHasRec = 1;
+      if( iCandEnd<nFile
+       && (csTailHasRecordAt(cs, iCandEnd, nFile, &bHasRec)!=SQLITE_OK || bHasRec) ) bClean = 0;
+      stamp = cs->wal;
+      if( bClean && sqlite3OsRead(cs->file.pFile, aTail, (int)sizeof(aTail), iCandOff)==SQLITE_OK
+       && csWalRootRecordValid(cs, aTail, iCandOff, 0, 1)
+       && csReadCheckpointStamp(aTail+1, iCandOff, &stamp) ){
+        int bAdopted = 0, savedNChunks = cs->index.nChunks;
+        ProllyHash savedRefs = cs->refs.refsHash;
+        WalState savedWal = cs->wal;
+        i64 savedSz = cs->file.iFileSize;
+        if( (rc = csTailCacheAdopt(cs, &ident, iCandOff, aTail, &stamp, &bAdopted))!=SQLITE_OK ) return rc;
+        if( bAdopted ){
+          if( (rc = csWalReplayFinalizeRefs(cs, 0))==SQLITE_OK ){ *pLoaded = 1; return SQLITE_OK; }
+          chunkIndexReplaceEntries(&cs->index, 0, 0);
+          cs->index.nChunks = savedNChunks; cs->refs.refsHash = savedRefs;
+          cs->wal = savedWal; cs->file.iFileSize = savedSz;
+          if( rc==SQLITE_NOMEM ) return rc;
+        }
+      }
+    }
+  }
+#endif
   stamp = cs->wal;
-  rc = csFindLastCheckpointRoot(cs, nFile, aTail, &iTail, &stamp,
-                                &found, &bTailZero);
+  rc = csFindLastCheckpointRoot(cs, nFile, aTail, &iTail, &stamp, &found, &bTailZero);
   if( rc!=SQLITE_OK || !found ) return rc;
-
-  iRoot = stamp.iCheckpointOffset + CS_WAL_CHUNK_HDR_SIZE
-        + stamp.nCheckpointIndex;
+  iRoot = stamp.iCheckpointOffset + CS_WAL_CHUNK_HDR_SIZE + stamp.nCheckpointIndex;
   if( iRoot<0 || iRoot+(i64)sizeof(aRoot)>nFile ) return SQLITE_OK;
-  if( iRoot==iTail ){
-    memcpy(aRoot, aTail, sizeof(aRoot));
-  }else{
-    rc = sqlite3OsRead(cs->file.pFile, aRoot, sizeof(aRoot), iRoot);
-    if( rc!=SQLITE_OK ) return rc;
-  }
+  if( iRoot==iTail ) memcpy(aRoot, aTail, sizeof(aRoot));
+  else if( (rc = sqlite3OsRead(cs->file.pFile, aRoot, sizeof(aRoot), iRoot))!=SQLITE_OK ) return rc;
   rootStamp = cs->wal;
   if( !csWalRootRecordValid(cs, aRoot, iRoot, 0, 1)
    || !csReadCheckpointStamp(aRoot+1, iRoot, &rootStamp)
@@ -1547,37 +1549,36 @@ int csTryLoadWalCheckpoint(
    || (CS_CHECKPOINT_IS_TREE(stamp.checkpointMagic)
        && (rootStamp.iCheckpointDataEnd!=stamp.iCheckpointDataEnd
            || rootStamp.nCheckpointEntries!=stamp.nCheckpointEntries
-           || prollyHashCompare(&rootStamp.checkpointHash,
-                                &stamp.checkpointHash)!=0))
+           || prollyHashCompare(&rootStamp.checkpointHash, &stamp.checkpointHash)!=0))
    || (CS_CHECKPOINT_IS_TREE(stamp.checkpointMagic)
-       ? (CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)
-              !=stamp.iCheckpointDataEnd
-          || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)
-              !=stamp.iCheckpointDataEnd)
+       ? (CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)!=stamp.iCheckpointDataEnd
+          || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)!=stamp.iCheckpointDataEnd)
        : (CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)<iRoot
           || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)!=iRoot))
-   || CS_READ_I64(aRoot+1+CS_MANIFEST_NEXT_OFF_OFF)
-        !=stamp.iCheckpointReplay ){
+   || CS_READ_I64(aRoot+1+CS_MANIFEST_NEXT_OFF_OFF)!=stamp.iCheckpointReplay ){
     return SQLITE_OK;
   }
-
-  rc = sqlite3OsRead(cs->file.pFile, aHeader, sizeof(aHeader),
-                     stamp.iCheckpointOffset);
+  rc = sqlite3OsRead(cs->file.pFile, aHeader, sizeof(aHeader), stamp.iCheckpointOffset);
   if( rc!=SQLITE_OK ) return rc;
   if( aHeader[0]!=CS_WAL_TAG_CHUNK
-   || (i64)CS_READ_U32(aHeader+CS_WAL_CHUNK_LEN_OFF)
-        !=stamp.nCheckpointIndex ){
+   || (i64)CS_READ_U32(aHeader+CS_WAL_CHUNK_LEN_OFF)!=stamp.nCheckpointIndex ){
     csCheckpointSkipRange(&stamp, pSkipStart, pSkipEnd);
     return SQLITE_OK;
   }
   if( bTailZero ){
-    i64 iTailEnd = iTail + (i64)sizeof(aTail);
-    if( iTailEnd < stamp.iCheckpointReplay ) iTailEnd = stamp.iCheckpointReplay;
+    i64 iTailEnd = MAX(iTail + (i64)sizeof(aTail), stamp.iCheckpointReplay);
     if( iTailEnd <= nFile ) iReplayEnd = iTailEnd;
   }
   if( CS_CHECKPOINT_IS_TREE(stamp.checkpointMagic) ){
-    return csTryLoadTreeWalCheckpoint(cs, aHeader, aRoot, iRoot, iTail, &stamp,
-                                      iReplayEnd, pLoaded, pSkipStart, pSkipEnd);
+    rc = csTryLoadTreeWalCheckpoint(cs, aHeader, aRoot, iRoot, iTail, &stamp,
+                                    iReplayEnd, pLoaded, pSkipStart, pSkipEnd);
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+    if( rc==SQLITE_OK && *pLoaded && bHaveIdent && ident.bHasLivePeer
+     && (iEnd<0 || iEnd==ident.fileSize) ){
+      csTailCachePublish(cs, &ident, iTail, aTail);
+    }
+#endif
+    return rc;
   }
   nIndex = (int)(stamp.nCheckpointIndex / CHUNK_INDEX_ENTRY_SIZE);
   if( nIndex>=(INT_MAX/(int)sizeof(ChunkIndexEntry)) ) return SQLITE_TOOBIG;

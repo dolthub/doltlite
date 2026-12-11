@@ -28111,6 +28111,317 @@ static void run_fast_open_lazy_register(void){
   run_fast_open_lazy_register_probe(zPath);
 }
 
+static void run_wave3a_presence_refcount(const char *zPath){
+  sqlite3 *db1 = 0, *db2 = 0, *db3 = 0;
+  int rc, i;
+
+  removeDbFiles(zPath);
+  /* Brand-new DB created by db1, committed while open, then joined by db2. */
+  check("w3a_pres_open1", sqlite3_open(zPath, &db1)==SQLITE_OK);
+  check("w3a_pres_seed", execSql(db1,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(1,'a');")==SQLITE_OK);
+  check("w3a_pres_commit1",
+      strlen(queryScalarText(db1, "SELECT dolt_commit('-A','-m','init')"))==40);
+  check("w3a_pres_branch_feat",
+      execSql(db1, "SELECT dolt_branch('feat')")==SQLITE_OK);
+  check("w3a_pres_branch_feat2",
+      execSql(db1, "SELECT dolt_branch('feat2')")==SQLITE_OK);
+  check("w3a_pres_co1_feat",
+      execSql(db1, "SELECT dolt_checkout('feat')")==SQLITE_OK);
+
+  /* db2 joins feat (refcount 1 -> 2, zero extra .lock open). */
+  check("w3a_pres_open2", sqlite3_open(zPath, &db2)==SQLITE_OK);
+  check("w3a_pres_co2_feat",
+      execSql(db2, "SELECT dolt_checkout('feat')")==SQLITE_OK);
+
+  /* db3 on main cannot delete feat while db1 and db2 hold it. */
+  check("w3a_pres_open3", sqlite3_open(zPath, &db3)==SQLITE_OK);
+  rc = execSqlSilent(db3, "SELECT dolt_branch('-d','feat')");
+  check("w3a_pres_del_refused_both", rc!=SQLITE_OK);
+
+  /* Close db1 (original OS lock holder): handoff keeps presence active for db2. */
+  check("w3a_pres_close1", sqlite3_close(db1)==SQLITE_OK);
+  db1 = 0;
+  rc = execSqlSilent(db3, "SELECT dolt_branch('-d','feat')");
+  check("w3a_pres_del_refused_after_handoff", rc!=SQLITE_OK);
+
+  /* Run >8 reads on db2 to exercise unixDoltliteStatFast lazy dirFd threshold. */
+  for(i=0; i<12; i++){
+    check("w3a_pres_stat_reads",
+        strcmp(queryScalarText(db2, "SELECT v FROM t WHERE id=1"), "a")==0);
+  }
+
+  /* Switch db2 to main: releases handed-off feat lock, joins db3 on main. */
+  check("w3a_pres_co2_main",
+      execSql(db2, "SELECT dolt_checkout('main')")==SQLITE_OK);
+  check("w3a_pres_del_ok_after_release",
+      execSql(db3, "SELECT dolt_branch('-d','feat')")==SQLITE_OK);
+
+  /* Verify branch rename after handoff works cleanly. */
+  check("w3a_pres_co2_feat2",
+      execSql(db2, "SELECT dolt_checkout('feat2')")==SQLITE_OK);
+  check("w3a_pres_open1b", sqlite3_open(zPath, &db1)==SQLITE_OK);
+  check("w3a_pres_co1b_feat2",
+      execSql(db1, "SELECT dolt_checkout('feat2')")==SQLITE_OK);
+  check("w3a_pres_close2_handoff", sqlite3_close(db2)==SQLITE_OK);
+  db2 = 0;
+  check("w3a_pres_rename_feat2",
+      execSql(db1, "SELECT dolt_branch('-m','feat2','feat3')")==SQLITE_OK);
+  check("w3a_pres_renamed_active",
+      strcmp(queryScalarText(db1, "SELECT active_branch()"), "feat3")==0);
+
+  check("w3a_pres_close1b", sqlite3_close(db1)==SQLITE_OK);
+  check("w3a_pres_close3", sqlite3_close(db3)==SQLITE_OK);
+  removeDbFiles(zPath);
+}
+
+static void run_wave3a_tail_cache_and_zero_tail(const char *zPath){
+  sqlite3 *dbMain = 0, *dbAux = 0;
+  char zBranchPath[768];
+  char zMissingPath[768];
+  int i, rc;
+
+  removeDbFiles(zPath);
+  check("w3a_tc_open_main", sqlite3_open(zPath, &dbMain)==SQLITE_OK);
+  check("w3a_tc_schema", execSql(dbMain,
+      "CREATE TABLE b(id INTEGER PRIMARY KEY, pad BLOB);"
+      "CREATE TABLE m(id INTEGER PRIMARY KEY, v TEXT);")==SQLITE_OK);
+  /* Insert >2.4 MB so a V3 checkpoint is written, plus a post-checkpoint tail. */
+  check("w3a_tc_begin", execSql(dbMain, "BEGIN")==SQLITE_OK);
+  for(i=1; i<=320; i++){
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql),
+        "INSERT INTO b VALUES(%d, randomblob(8192))", i);
+    check("w3a_tc_ins_blob", execSql(dbMain, zSql)==SQLITE_OK);
+  }
+  check("w3a_tc_commit_blobs", execSql(dbMain, "COMMIT")==SQLITE_OK);
+  for(i=1; i<=12; i++){
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql), "INSERT INTO m VALUES(%d, 'v%d')", i, i);
+    check("w3a_tc_ins_tail", execSql(dbMain, zSql)==SQLITE_OK);
+  }
+
+  /* Open 1: direct-open (no CREATE), populates live-peer tail cache + cookie cache. */
+  check("w3a_tc_open_aux1",
+      sqlite3_open_v2(zPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_aux1_cnt",
+      strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "12")==0);
+  check("w3a_tc_aux1_ic",
+      strcmp(queryScalarText(dbAux, "PRAGMA integrity_check"), "ok")==0);
+  check("w3a_tc_close_aux1", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  /* Open 2: hits live-peer tail cache + schema cookie cache. */
+  check("w3a_tc_open_aux2",
+      sqlite3_open_v2(zPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_aux2_cnt",
+      strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "12")==0);
+  check("w3a_tc_close_aux2", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  /* Live writer appends a new row -> must invalidate tail cache cleanly. */
+  check("w3a_tc_main_append",
+      execSql(dbMain, "INSERT INTO m VALUES(13, 'v13')")==SQLITE_OK);
+  check("w3a_tc_open_aux3",
+      sqlite3_open_v2(zPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_aux3_sees_13",
+      strcmp(queryScalarText(dbAux, "SELECT v FROM m WHERE id=13"), "v13")==0);
+  check("w3a_tc_close_aux3", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  /* Direct-open fallback: zPath/main (branch suffix) and nonexistent path. */
+  snprintf(zBranchPath, sizeof(zBranchPath), "%s/main", zPath);
+  check("w3a_tc_branch_path_open",
+      sqlite3_open_v2(zBranchPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_branch_path_read",
+      strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "13")==0);
+  check("w3a_tc_branch_path_close", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  snprintf(zMissingPath, sizeof(zMissingPath), "%s.does_not_exist", zPath);
+  rc = sqlite3_open_v2(zMissingPath, &dbAux, SQLITE_OPEN_READWRITE, 0);
+  check("w3a_tc_missing_cantopen", rc==SQLITE_CANTOPEN);
+  if( dbAux ){ sqlite3_close(dbAux); dbAux = 0; }
+
+#if !defined(_WIN32)
+  /* Hardlink forces st_nlink > 1 fallback in doltliteOsCanonicalizeOpenFile. */
+  {
+    char zLink[768];
+    snprintf(zLink, sizeof(zLink), "%s.hlink", zPath);
+    unlink(zLink);
+    if( link(zPath, zLink)==0 ){
+      check("w3a_tc_hlink_open",
+          sqlite3_open_v2(zLink, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+      check("w3a_tc_hlink_read",
+          strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "13")==0);
+      check("w3a_tc_hlink_close", sqlite3_close(dbAux)==SQLITE_OK);
+      dbAux = 0;
+      unlink(zLink);
+    }
+  }
+#endif
+
+  /* Close dbMain: last peer closes and evicts inode from tail cache. */
+  check("w3a_tc_close_main", sqlite3_close(dbMain)==SQLITE_OK);
+  dbMain = 0;
+
+  /* Exponential zero-tail scan: append 1.5 MiB of NUL bytes after checkpointed DB. */
+  {
+    FILE *fp = fopen(zPath, "ab");
+    unsigned char *aZero = (unsigned char*)sqlite3_malloc(65536);
+    check("w3a_zt_alloc", aZero!=0);
+    if( aZero ) memset(aZero, 0, 65536);
+    check("w3a_zt_fopen", fp!=0);
+    if( fp && aZero ){
+      for(i=0; i<24; i++){
+        check("w3a_zt_fwrite", fwrite(aZero, 1, 65536, fp)==65536);
+      }
+      fclose(fp);
+    }else if( fp ){
+      fclose(fp);
+    }
+    sqlite3_free(aZero);
+    check("w3a_zt_reopen", sqlite3_open(zPath, &dbMain)==SQLITE_OK);
+    check("w3a_zt_count_m",
+        strcmp(queryScalarText(dbMain, "SELECT count(*) FROM m"), "13")==0);
+    check("w3a_zt_count_b",
+        strcmp(queryScalarText(dbMain, "SELECT count(*) FROM b"), "320")==0);
+    check("w3a_zt_ic",
+        strcmp(queryScalarText(dbMain, "PRAGMA integrity_check"), "ok")==0);
+    check("w3a_zt_close", sqlite3_close(dbMain)==SQLITE_OK);
+    dbMain = 0;
+  }
+
+  /* Uncheckpointed DB with 512 KiB zero tail exercises csScanRootWindow early exit. */
+  {
+    char zUnckpt[768];
+    FILE *fp;
+    unsigned char *aZero;
+    snprintf(zUnckpt, sizeof(zUnckpt), "%s.unckpt", zPath);
+    removeDbFiles(zUnckpt);
+    check("w3a_unckpt_open", sqlite3_open(zUnckpt, &dbMain)==SQLITE_OK);
+    check("w3a_unckpt_seed", execSql(dbMain,
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO u VALUES(1,'hello'),(2,'world');")==SQLITE_OK);
+    check("w3a_unckpt_close", sqlite3_close(dbMain)==SQLITE_OK);
+    dbMain = 0;
+    aZero = (unsigned char*)sqlite3_malloc(65536);
+    check("w3a_unckpt_alloc", aZero!=0);
+    if( aZero ) memset(aZero, 0, 65536);
+    fp = fopen(zUnckpt, "ab");
+    check("w3a_unckpt_fopen", fp!=0);
+    if( fp && aZero ){
+      for(i=0; i<8; i++){
+        check("w3a_unckpt_fwrite", fwrite(aZero, 1, 65536, fp)==65536);
+      }
+      fclose(fp);
+    }else if( fp ){
+      fclose(fp);
+    }
+    sqlite3_free(aZero);
+    check("w3a_unckpt_reopen", sqlite3_open(zUnckpt, &dbMain)==SQLITE_OK);
+    check("w3a_unckpt_read",
+        strcmp(queryScalarText(dbMain, "SELECT count(*) FROM u"), "2")==0);
+    check("w3a_unckpt_close2", sqlite3_close(dbMain)==SQLITE_OK);
+    dbMain = 0;
+    removeDbFiles(zUnckpt);
+  }
+  removeDbFiles(zPath);
+}
+
+static void run_wave3a_catalog_cookie_and_lazy_dir(const char *zPath){
+  sqlite3 *db = 0;
+  ChunkStore cs;
+  char v1[64], v2[64], v3[64];
+  int i;
+
+  removeDbFiles(zPath);
+  check("w3a_cat_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("w3a_cat_begin", execSql(db, "BEGIN")==SQLITE_OK);
+  /* >260 tables + indexes + views exceeds CAT_COOKIE_BUF_SZ (4096 B),
+  ** exercises iZeroIdx view reuse, and crosses catSortAndDedup aStack[256]. */
+  for(i=1; i<=140; i++){
+    char zSql[256];
+    snprintf(zSql, sizeof(zSql),
+        "CREATE TABLE cat_tbl_%03d(id INTEGER PRIMARY KEY, k TEXT, v INTEGER);"
+        "CREATE INDEX cat_idx_%03d ON cat_tbl_%03d(k);", i, i, i);
+    check("w3a_cat_ddl", execSql(db, zSql)==SQLITE_OK);
+  }
+  check("w3a_cat_views", execSql(db,
+      "CREATE VIEW cat_v1 AS SELECT 1;"
+      "CREATE VIEW cat_v2 AS SELECT 2;")==SQLITE_OK);
+  check("w3a_cat_commit", execSql(db, "COMMIT")==SQLITE_OK);
+  check("w3a_cat_close1", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Reopen 1: computes streaming cookie and stores in catCookieCache. */
+  check("w3a_cat_reopen1", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v1, sizeof(v1), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_v1_nonzero", strcmp(v1, "0")!=0);
+  check("w3a_cat_close2", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Reopen 2: hits catCookieCache, must return exact same schema_version. */
+  check("w3a_cat_reopen2", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v2, sizeof(v2), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_v2_matches_v1", strcmp(v1, v2)==0);
+
+  /* Data-only commit changes catalogHash (rootHash) but MUST keep identical schema_version. */
+  check("w3a_cat_data_only",
+      execSql(db, "INSERT INTO cat_tbl_001 VALUES(1,'x',42)")==SQLITE_OK);
+  check("w3a_cat_close3", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("w3a_cat_reopen3", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v2, sizeof(v2), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_data_keeps_cookie", strcmp(v1, v2)==0);
+
+  /* DDL commit MUST change schema_version. */
+  check("w3a_cat_ddl_extra",
+      execSql(db, "CREATE TABLE cat_extra(id INTEGER PRIMARY KEY)")==SQLITE_OK);
+  check("w3a_cat_close4", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("w3a_cat_reopen4", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v3, sizeof(v3), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_ddl_changes_cookie", strcmp(v1, v3)!=0);
+  check("w3a_cat_close5", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Exercise lazy csIndexDirRebuild & csIndexBloomRebuild across lookups 1..8. */
+  memset(&cs, 0, sizeof(cs));
+  check("w3a_idx_open",
+      chunkStoreOpen(&cs, sqlite3_vfs_find(0), zPath, SQLITE_OPEN_READONLY)==SQLITE_OK);
+  {
+    ProllyHash missing;
+    int has = 0;
+    memset(&missing, 0x5a, sizeof(missing));
+    for(i=0; i<8; i++){
+      has = 0;
+      check("w3a_idx_has_refs", chunkStoreHas(&cs, &cs.refs.refsHash, &has)==SQLITE_OK);
+      check("w3a_idx_has_refs_true", has==1);
+      has = 1;
+      missing.data[0] = (u8)i;
+      check("w3a_idx_has_miss", chunkStoreHas(&cs, &missing, &has)==SQLITE_OK);
+      check("w3a_idx_has_miss_false", has==0);
+    }
+  }
+  chunkStoreClose(&cs);
+  removeDbFiles(zPath);
+}
+
+static void run_wal_open_presence_tail_cache(void){
+  char zPath[512];
+  printf("=== Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "w3a_presence");
+  run_wave3a_presence_refcount(zPath);
+  make_dbpath(zPath, sizeof(zPath), "w3a_tail_cache");
+  run_wave3a_tail_cache_and_zero_tail(zPath);
+  make_dbpath(zPath, sizeof(zPath), "w3a_cat_cookie");
+  run_wave3a_catalog_cookie_and_lazy_dir(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -28450,7 +28761,8 @@ static const RegressionCase aCases[] = {
   { "fts5_nested_read_keeps_snapshot", "FTS5 Nested Read Keeps Snapshot Test", run_fts5_nested_read_keeps_snapshot },
   { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
   { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
-  { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register }
+  { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
+  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache }
 };
 
 static int run_case_by_name(const char *zName){

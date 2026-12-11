@@ -15,17 +15,18 @@ DoltliteNoRules *doltliteNonlocalNoRules(sqlite3 *db){
   return &db->aDb[0].pBt->nonlocalNoRules;
 }
 
+static int btreePresenceEligible(const ChunkStore *cs){
+  return cs && !cs->isMemory && !cs->isBuffer && !cs->noReadLock
+      && cs->file.pFile && !cs->notADatabase && cs->file.zFilename;
+}
+
 static int btreePresenceOpen(Btree *p){
   ChunkStore *cs = p->pBt->pStore;
   DoltliteBranchPresence x = {DOLTLITE_PRESENCE_PROBE,0x50000000,0};
   int rc;
   if( p->pPresenceFile ) return SQLITE_OK;
-  if( !cs || cs->isMemory || cs->isBuffer || cs->noReadLock
-   || !cs->file.pFile || cs->notADatabase ){
-    return SQLITE_NOTFOUND;
-  }
-  rc = sqlite3OsFileControl(cs->file.pFile,
-      SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE,&x);
+  if( !btreePresenceEligible(cs) ) return SQLITE_NOTFOUND;
+  rc = sqlite3OsFileControl(cs->file.pFile,SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE,&x);
   if( rc!=SQLITE_OK ) return rc;
   return chunkStoreGetLockFile(cs,&p->pPresenceFile);
 }
@@ -36,14 +37,12 @@ static int btreePresenceFind(Btree *p, int eOp, const char *zBranch, int *pbInUs
   sqlite3_file *file = p->pPresenceFile;
   sqlite3_int64 size, pos = 4+2*PROLLY_HASH_SIZE, freeSlot = -1;
   DoltliteBranchPresence x = {DOLTLITE_PRESENCE_PROBE,0,0};
-  int nName = sqlite3Strlen30(zBranch)+1;
+  int nName = sqlite3Strlen30(zBranch)+1, rc;
   char *zName = sqlite3_malloc(nName+4);
-  int rc;
   if( !zName ) return SQLITE_NOMEM;
   rc = sqlite3OsFileSize(file,&size);
   while( rc==SQLITE_OK && pos<size ){
-    u8 aSize[4];
-    u32 capacity;
+    u8 aSize[4]; u32 capacity;
     if( size-pos<4 ) break;
     rc = sqlite3OsRead(file,aSize,4,pos);
     if( rc!=SQLITE_OK ) break;
@@ -58,15 +57,9 @@ static int btreePresenceFind(Btree *p, int eOp, const char *zBranch, int *pbInUs
         rc = sqlite3OsFileControl(file,SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE,&x);
         if( rc!=SQLITE_OK ) break;
         if( eOp==DOLTLITE_PRESENCE_HOLD ){
-          p->iPresenceOffset = x.iOffset;
-          sqlite3_free(zName);
-          return SQLITE_OK;
+          p->iPresenceOffset = x.iOffset; sqlite3_free(zName); return SQLITE_OK;
         }
-        if( x.bInUse ){
-          *pbInUse = 1;
-          sqlite3_free(zName);
-          return SQLITE_OK;
-        }
+        if( x.bInUse ){ *pbInUse = 1; sqlite3_free(zName); return SQLITE_OK; }
       }else if( eOp==DOLTLITE_PRESENCE_HOLD && freeSlot<0 ){
         x.eOp = DOLTLITE_PRESENCE_PROBE;
         rc = sqlite3OsFileControl(file,SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE,&x);
@@ -86,8 +79,7 @@ static int btreePresenceFind(Btree *p, int eOp, const char *zBranch, int *pbInUs
       if( rc==SQLITE_OK ) rc = sqlite3OsWrite(file,zName,nName+4,pos);
     }
     if( rc==SQLITE_OK ){
-      x.eOp = DOLTLITE_PRESENCE_HOLD;
-      x.iOffset = 0x60000000 + pos;
+      x.eOp = DOLTLITE_PRESENCE_HOLD; x.iOffset = 0x60000000 + pos;
       rc = sqlite3OsFileControl(file,SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE,&x);
       if( rc==SQLITE_OK ) p->iPresenceOffset = x.iOffset;
     }
@@ -98,32 +90,25 @@ static int btreePresenceFind(Btree *p, int eOp, const char *zBranch, int *pbInUs
 
 static int btreePresenceOp(Btree *p, int eOp, const char *zBranch, int *pbInUse){
   DoltliteBranchPresence x;
-  int locked = 1, unlock = 0;
-  int rc, rc2, retries = 0;
+  int locked = 1, unlock = 0, rc, rc2, retries = 0;
   if( eOp==DOLTLITE_PRESENCE_RELEASE ){
     if( !p->pPresenceFile ) return SQLITE_OK;
-    x.eOp = eOp;
-    x.iOffset = p->iPresenceOffset;
-    x.bInUse = 0;
-    sqlite3OsFileControlHint(p->pPresenceFile,
-        SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE,&x);
+    x.eOp = eOp; x.iOffset = p->iPresenceOffset; x.bInUse = 0;
+    sqlite3OsFileControlHint(p->pPresenceFile,SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE,&x);
     return SQLITE_OK;
   }
   rc = btreePresenceOpen(p);
   if( rc!=SQLITE_OK ) return rc;
   do{
-    rc = sqlite3OsFileControl(p->pPresenceFile,
-        SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK,&locked);
+    rc = sqlite3OsFileControl(p->pPresenceFile,SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK,&locked);
     if( rc!=SQLITE_BUSY || retries++>=100 ) break;
     sqlite3_sleep(1);
   }while( rc==SQLITE_BUSY );
   if( rc!=SQLITE_OK ) return rc;
   rc = btreePresenceFind(p,eOp,zBranch,pbInUse);
-  rc2 = sqlite3OsFileControl(p->pPresenceFile,
-      SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK,&unlock);
+  rc2 = sqlite3OsFileControl(p->pPresenceFile,SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK,&unlock);
   if( rc2!=SQLITE_OK ){
-    sqlite3OsFileControlHint(p->pPresenceFile,
-        SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK,&unlock);
+    sqlite3OsFileControlHint(p->pPresenceFile,SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK,&unlock);
     if( rc==SQLITE_OK && eOp==DOLTLITE_PRESENCE_HOLD ){
       (void)btreePresenceOp(p,DOLTLITE_PRESENCE_RELEASE,zBranch,0);
     }
@@ -134,45 +119,66 @@ static int btreePresenceOp(Btree *p, int eOp, const char *zBranch, int *pbInUse)
 void doltliteBtreeReleasePresence(Btree *p){
   sqlite3BeginBenignMalloc();
   if( p->zPresenceBranch ){
-    (void)btreePresenceOp(p,DOLTLITE_PRESENCE_RELEASE,p->zPresenceBranch,0);
+    int bReleaseOs = (p->pPresenceFile!=0);
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+    if( p->iPresenceOffset!=0 && p->pBt && btreePresenceEligible(p->pBt->pStore) ){
+      ChunkStore *cs = p->pBt->pStore;
+      doltliteOsPresenceRelease(cs->file.pVfs, cs->file.zFilename,
+          p->zPresenceBranch, p->pPresenceFile, cs->pGraphLockName, &bReleaseOs);
+    }
+#endif
+    if( bReleaseOs ) (void)btreePresenceOp(p,DOLTLITE_PRESENCE_RELEASE,p->zPresenceBranch,0);
   }
-  p->pPresenceFile = 0;
+  p->pPresenceFile = 0; p->iPresenceOffset = 0;
   sqlite3EndBenignMalloc();
-  sqlite3_free(p->zPresenceBranch);
-  p->zPresenceBranch = 0;
+  sqlite3_free(p->zPresenceBranch); p->zPresenceBranch = 0;
 }
 
 /* The connection's own branch, as Dolt's "active in another session"
 ** sees it: only the main database's checked-out branch counts. */
 void doltliteBtreeSyncPresence(Btree *p){
   const char *zWant;
-  if( !btreeIsProlly(p) || !p->db || p->db->nDb<1 || p->db->aDb[0].pBt!=p ){
-    return;
-  }
+  ChunkStore *cs;
+  if( !btreeIsProlly(p) || !p->db || p->db->nDb<1 || p->db->aDb[0].pBt!=p ) return;
   zWant = p->isDetached ? 0 : (p->zBranch ? p->zBranch : "main");
-  if( zWant && p->zPresenceBranch && strcmp(zWant, p->zPresenceBranch)==0 ){
-    return;
-  }
+  if( zWant && p->zPresenceBranch && strcmp(zWant, p->zPresenceBranch)==0 ) return;
   if( !zWant && !p->zPresenceBranch ) return;
   doltliteBtreeReleasePresence(p);
   if( !zWant ) return;
+  cs = p->pBt->pStore;
+  /* A newly opened DB with no file yet cannot hold presence until first write. */
+  if( cs && !cs->isMemory && !cs->isBuffer && !cs->noReadLock
+   && !cs->notADatabase && !cs->file.pFile ) return;
   /* Presence is advisory: a connection that cannot advertise its branch
   ** only lets a peer's -d or -m through, as before presence existed. */
   sqlite3BeginBenignMalloc();
   p->zPresenceBranch = sqlite3_mprintf("%s", zWant);
   if( p->zPresenceBranch ){
-    int rc = btreePresenceOp(p, DOLTLITE_PRESENCE_HOLD, p->zPresenceBranch, 0);
-    if( rc!=SQLITE_OK ){
-      p->pPresenceFile = 0;
-      /* A store with no presence file (in-memory, buffer, nolock/immutable)
-      ** or a read-only/unwritable sidecar location cannot hold one: keeping
-      ** the name stops every transaction retrying. */
-      if( rc!=SQLITE_NOTFOUND
-       && (rc&0xff)!=SQLITE_READONLY
-       && (rc&0xff)!=SQLITE_PERM
-       && (rc&0xff)!=SQLITE_CANTOPEN ){
-        sqlite3_free(p->zPresenceBranch);
-        p->zPresenceBranch = 0;
+    int bJoined = 0;
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+    if( btreePresenceEligible(cs) ){
+      bJoined = doltliteOsPresenceTryJoin(cs->file.pVfs, cs->file.zFilename,
+                                          p->zPresenceBranch, &p->iPresenceOffset);
+    }
+#endif
+    if( !bJoined ){
+      int rc = btreePresenceOp(p, DOLTLITE_PRESENCE_HOLD, p->zPresenceBranch, 0);
+      if( rc==SQLITE_OK ){
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+        if( btreePresenceEligible(cs)
+         && doltliteOsPresenceRegister(cs->file.pVfs, cs->file.zFilename,
+                p->zPresenceBranch, p->pPresenceFile, p->iPresenceOffset) ){
+          (void)btreePresenceOp(p, DOLTLITE_PRESENCE_RELEASE, p->zPresenceBranch, 0);
+          p->pPresenceFile = 0;
+        }
+#endif
+      }else{
+        p->pPresenceFile = 0; p->iPresenceOffset = 0;
+        /* Keep the name on permanent incapability to stop per-txn retries. */
+        if( rc!=SQLITE_NOTFOUND && (rc&0xff)!=SQLITE_READONLY
+         && (rc&0xff)!=SQLITE_PERM && (rc&0xff)!=SQLITE_CANTOPEN ){
+          sqlite3_free(p->zPresenceBranch); p->zPresenceBranch = 0;
+        }
       }
     }
   }
@@ -181,13 +187,22 @@ void doltliteBtreeSyncPresence(Btree *p){
 
 /* Whether another connection has zBranch checked out. SQLITE_NOTFOUND
 ** when the VFS cannot tell. */
-int doltliteBranchInUseElsewhere(sqlite3 *db, const char *zBranch,
-                                 int *pbInUse){
+int doltliteBranchInUseElsewhere(sqlite3 *db, const char *zBranch, int *pbInUse){
   Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
   *pbInUse = 0;
   if( !btreeIsProlly(p) ) return SQLITE_NOTFOUND;
-  return btreePresenceOp(p, DOLTLITE_PRESENCE_PROBE, zBranch,
-                         pbInUse);
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  if( p->pBt && btreePresenceEligible(p->pBt->pStore) ){
+    ChunkStore *cs = p->pBt->pStore;
+    int bHandled = 0;
+    int bSelf = p->zPresenceBranch!=0 && p->iPresenceOffset!=0
+             && strcmp(p->zPresenceBranch, zBranch)==0;
+    int rc = doltliteOsPresenceCheckLocal(cs->file.pVfs, cs->file.zFilename,
+                                          zBranch, bSelf, &bHandled, pbInUse);
+    if( rc!=SQLITE_OK || bHandled ) return rc;
+  }
+#endif
+  return btreePresenceOp(p, DOLTLITE_PRESENCE_PROBE, zBranch, pbInUse);
 }
 
 const char *doltliteBtreeBranchName(Btree *p){
@@ -225,15 +240,13 @@ int doltliteBtreeTableLiveRoot(
   return SQLITE_OK;
 }
 
-int doltliteBtreeTableStamp(Btree *p, Pgno iTable, ProllyHash *pRoot,
-                            int *pbPending){
+int doltliteBtreeTableStamp(Btree *p, Pgno iTable, ProllyHash *pRoot, int *pbPending){
   struct TableEntry *pTE;
   if( !btreeIsProlly(p) ) return SQLITE_NOTFOUND;
   pTE = findTable(p, iTable);
   if( !pTE ) return SQLITE_NOTFOUND;
   *pRoot = pTE->root;
-  *pbPending = pTE->pPending
-      && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending);
+  *pbPending = pTE->pPending && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending);
   return SQLITE_OK;
 }
 
@@ -269,19 +282,14 @@ void doltliteEndStoreCommits(sqlite3 *db){
   for(i=0; i<db->nDb; i++){
     Btree *p = db->aDb[i].pBt;
     if( !btreeIsProlly(p) ) continue;
-    p->bJoinedPublish = 0;
-    commitJoinedForget(p);
+    p->bJoinedPublish = 0; commitJoinedForget(p);
   }
 }
 
 /* Another branch of the main database's store open in this connection:
 ** the one with uncommitted writes in the current transaction, else
 ** (zBranch set) the one on that branch. */
-const char *doltliteStoreSiblingBranch(
-  sqlite3 *db,
-  const char *zBranch,
-  int bSkipIdleNonlocal
-){
+const char *doltliteStoreSiblingBranch(sqlite3 *db, const char *zBranch, int bSkipIdleNonlocal){
   Btree *pMain = db->nDb>0 ? db->aDb[0].pBt : 0;
   int i;
   for(i=1; btreeIsProlly(pMain) && i<db->nDb; i++){
@@ -291,9 +299,7 @@ const char *doltliteStoreSiblingBranch(
     /* A nonlocal attachment the session leaves for its own branch is
     ** released before the next statement. */
     if( bSkipIdleNonlocal && doltliteNonlocalIsSchema(db->aDb[i].zDbSName)
-     && q->inTrans==TRANS_NONE ){
-      continue;
-    }
+     && q->inTrans==TRANS_NONE ) continue;
     zQ = q->zBranch ? q->zBranch : "main";
     if( zBranch ){
       if( strcmp(zQ, zBranch)==0 ) return zQ;
@@ -330,13 +336,8 @@ const char *doltliteBtreeMissingReadRef(Btree *p, int *pDetached){
   return p->zBranch ? p->zBranch : "main";
 }
 
-void doltliteBtreeNoteMissingWriteBranch(Btree *p){
-  if( p ) p->bBeginTransBranchMissing = 1;
-}
-
-void doltliteBtreeClearMissingWriteBranch(Btree *p){
-  if( p ) p->bBeginTransBranchMissing = 0;
-}
+void doltliteBtreeNoteMissingWriteBranch(Btree *p){ if( p ) p->bBeginTransBranchMissing = 1; }
+void doltliteBtreeClearMissingWriteBranch(Btree *p){ if( p ) p->bBeginTransBranchMissing = 0; }
 
 static void commitJoinedForget(Btree *p){
   sqlite3_free(p->pJoinedCat);

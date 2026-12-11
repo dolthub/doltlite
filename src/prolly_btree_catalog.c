@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_btree_int.h"
+#include "../ext/blake3/blake3.h"
 
 void catRemove(Catalog *cat, Pgno iTable){
   int i;
@@ -286,74 +287,115 @@ void initDefaultMeta(Btree *pBtree){
 
 }
 
-/* Exclude data roots so data-only commits retain the schema cookie. Keep
-** the root carrying sqlite_master. An invalid walk hashes the whole
-** blob, but OOM must fail so identical bytes always give one cookie. */
-static int catalogSchemaCookie(
-  const u8 *data, int nData,
-  int iFormat, int nTables, const u8 *pEntries,
-  u32 *pCookie
+/* Content-addressed (catalogHash -> schemaCookie) cache. Keyed by the full
+** 20-byte BLAKE3 hash already verified by csGet(); cookie is a pure function
+** of those bytes so entries never go stale and need no heap allocation. */
+#define CAT_COOKIE_CACHE_SZ 16
+static struct { u8 valid; ProllyHash hash; u32 cookie; } aCatCookieCache[CAT_COOKIE_CACHE_SZ];
+
+static int catCookieCacheLookup(const ProllyHash *pHash, u32 *pCookie){
+  sqlite3_mutex *pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  int idx = pHash->data[0] & (CAT_COOKIE_CACHE_SZ - 1), hit = 0;
+  sqlite3_mutex_enter(pMtx);
+  if( aCatCookieCache[idx].valid
+   && prollyHashCompare(&aCatCookieCache[idx].hash, pHash)==0 ){
+    *pCookie = aCatCookieCache[idx].cookie; hit = 1;
+  }
+  sqlite3_mutex_leave(pMtx);
+  return hit;
+}
+
+static void catCookieCacheStore(const ProllyHash *pHash, u32 cookie){
+  sqlite3_mutex *pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  int idx = pHash->data[0] & (CAT_COOKIE_CACHE_SZ - 1);
+  sqlite3_mutex_enter(pMtx);
+  aCatCookieCache[idx].valid = 1;
+  aCatCookieCache[idx].hash = *pHash;
+  aCatCookieCache[idx].cookie = cookie;
+  sqlite3_mutex_leave(pMtx);
+}
+
+/* Stream bytes into a 4 KiB stack buffer before feeding blake3_hasher so
+** schema-cookie hashing avoids heap allocation and engages SIMD BLAKE3. */
+#define CAT_COOKIE_BUF_SZ 4096
+static void catCookieFeed(
+  blake3_hasher *pH, u8 *aBuf, int *pnBuf, const u8 *pIn, int nIn
 ){
-  const u8 *q = pEntries;
-  const u8 *end = data + nData;
-  u8 *buf;
-  int n = 0;
-  int i;
-  ProllyHash h;
+  int nBuf = *pnBuf;
+  if( nBuf + nIn <= CAT_COOKIE_BUF_SZ ){
+    memcpy(aBuf + nBuf, pIn, (size_t)nIn);
+    *pnBuf = nBuf + nIn;
+    return;
+  }
+  if( nBuf > 0 ){ blake3_hasher_update(pH, aBuf, (size_t)nBuf); *pnBuf = 0; }
+  if( nIn >= CAT_COOKIE_BUF_SZ ){ blake3_hasher_update(pH, pIn, (size_t)nIn); }
+  else{ memcpy(aBuf, pIn, (size_t)nIn); *pnBuf = nIn; }
+}
 
-  if( nData<0 || nData>0x7ffffff0 ){
-    buf = 0;
-    goto whole_blob;
-  }
-  buf = sqlite3_malloc(nData+16);
-  if( !buf ) return SQLITE_NOMEM;
-  buf[n++] = (u8)iFormat;
-  putU32LE(buf + n, (u32)nTables);
-  n += 4;
-  for(i=0; i<nTables; i++){
-    CatalogRawEntry e;
-    const u8 *pEntryStart = q;
-    if( !catalogReadEntry(&q, end, iFormat, &e) ) goto walk_mismatch;
-    memcpy(buf+n, pEntryStart, 5);
-    n += 5;
-    if( e.iTable<=1 ){
-      memcpy(buf+n, e.pRoot, PROLLY_HASH_SIZE);
-      n += PROLLY_HASH_SIZE;
-    }
-    memcpy(buf+n, e.pSchemaHash, PROLLY_HASH_SIZE);
-    n += PROLLY_HASH_SIZE;
-    memcpy(buf+n, e.pStrSection, e.nStrSection);
-    n += e.nStrSection;
-  }
-  if( q!=end ) goto walk_mismatch;
-  prollyHashCompute(buf, n, &h);
-  sqlite3_free(buf);
-  *pCookie = prollyBtreeGetU32LE(h.data) | 1;
+static int catSetEntryName(struct TableEntry *pTE, const u8 *pName, int nName){
+  sqlite3_free(pTE->zName);
+  pTE->zName = sqlite3_malloc(nName + 1);
+  if( !pTE->zName ) return SQLITE_NOMEM;
+  memcpy(pTE->zName, pName, (size_t)nName);
+  pTE->zName[nName] = 0;
   return SQLITE_OK;
+}
 
-walk_mismatch:
-whole_blob:
-  sqlite3_free(buf);
-  prollyHashCompute(data, nData, &h);
-  *pCookie = prollyBtreeGetU32LE(h.data) | 1;
+static int catSortAndDedup(Catalog *pCat){
+  static const int aGap[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
+  int n = pCat->n, g, i, j, out;
+  struct TableEntry *aSorted;
+  u64 aStack[256], *aKey = aStack;
+  if( n<=1 ) return SQLITE_OK;
+  if( n>(int)ArraySize(aStack) ){
+    aKey = (u64*)sqlite3_malloc64((u64)n * sizeof(u64));
+    if( !aKey ) return SQLITE_NOMEM;
+  }
+  for(i=0; i<n; i++) aKey[i] = ((u64)pCat->a[i].iTable << 32) | (u32)i;
+  for(g=0; g<(int)ArraySize(aGap); g++){
+    int gap = aGap[g];
+    for(i=gap; i<n; i++){
+      u64 k = aKey[i];
+      for(j=i; j>=gap && aKey[j-gap]>k; j-=gap) aKey[j] = aKey[j-gap];
+      aKey[j] = k;
+    }
+  }
+  aSorted = (struct TableEntry*)sqlite3_malloc64((u64)pCat->nAlloc * sizeof(struct TableEntry));
+  if( !aSorted ){
+    if( aKey!=aStack ) sqlite3_free(aKey);
+    return SQLITE_NOMEM;
+  }
+  out = 0;
+  for(i=0; i<n; i++){
+    struct TableEntry *pSrc = &pCat->a[(int)(aKey[i] & 0xffffffffu)];
+    if( out>0 && aSorted[out-1].iTable==pSrc->iTable ){
+      /* Later entry wins for duplicate iTable (matches catAdd overwrite). */
+      sqlite3_free(aSorted[out-1].zName);
+      aSorted[out-1] = *pSrc;
+    }else{
+      aSorted[out++] = *pSrc;
+    }
+  }
+  if( aKey!=aStack ) sqlite3_free(aKey);
+  sqlite3_free(pCat->a);
+  pCat->a = aSorted;
+  pCat->n = out;
   return SQLITE_OK;
 }
 
 static int deserializeCatalogEx(
-  Btree *pBtree,
-  const u8 *data,
-  int nData,
-  int bRecordHash
+  Btree *pBtree, const u8 *data, int nData,
+  int bRecordHash, const ProllyHash *pKnownHash
 ){
   const u8 *q = data;
-  int nTables, i;
-  int iFormat = 0;
-  int bCanonicalV5 = 0;
+  int nTables, i, iFormat = 0, bCanonicalV5 = 0, bSorted = 1, iZeroIdx = -1;
   Catalog catNew;
-  u32 aMetaNew[16];
+  u32 aMetaNew[16], cachedCookie = 0;
+  blake3_hasher cookieHasher;
+  u8 aCookieBuf[CAT_COOKIE_BUF_SZ];
+  int nCookieBuf = 0, bStreamCookie = 0, bHaveCookie = 0;
 
-  assert( pBtree!=0 );
-  assert( data!=0 || nData==0 );
+  assert( pBtree!=0 && (data!=0 || nData==0) );
   {
     const u8 *pEntries;
     if( !catalogParseHeaderEx(data, nData, &iFormat, &nTables, &pEntries) ){
@@ -375,41 +417,65 @@ static int deserializeCatalogEx(
     aMetaNew[BTREE_USER_VERSION] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3);
     aMetaNew[BTREE_APPLICATION_ID] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3 + 4);
   }
-
-  {
-    u32 cookie = 0;
-    int rcCookie = catalogSchemaCookie(data, nData, iFormat, nTables, q,
-                                       &cookie);
-    if( rcCookie!=SQLITE_OK ) return rcCookie;
-    aMetaNew[BTREE_SCHEMA_VERSION] = cookie;
+  if( pKnownHash && catCookieCacheLookup(pKnownHash, &cachedCookie) ){
+    bHaveCookie = 1;
+  }else{
+    u8 aHdr[5];
+    aHdr[0] = (u8)iFormat;
+    putU32LE(aHdr + 1, (u32)nTables);
+    blake3_hasher_init(&cookieHasher);
+    catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, aHdr, 5);
+    bStreamCookie = 1;
+  }
+  if( nTables>0 ){
+    /* Minimum valid V3/V5 catalog entry is >= 45 bytes; reject corrupt counts. */
+    if( nTables > nData / 40 + 1 ) return SQLITE_CORRUPT;
+    catNew.a = (struct TableEntry*)sqlite3_malloc64((u64)nTables * sizeof(struct TableEntry));
+    if( !catNew.a ) return SQLITE_NOMEM;
+    catNew.nAlloc = nTables;
   }
 
   bCanonicalV5 = (iFormat==CATALOG_FORMAT_V5 && nTables>=1);
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     struct TableEntry *pTE;
+    const u8 *pEntryStart = q;
     if( !catalogReadEntry(&q, data+nData, iFormat, &e)
      || (Pgno)e.iTable==(Pgno)0xffffffff ){
       catFree(&catNew);
       return SQLITE_CORRUPT;
     }
+    if( bStreamCookie ){
+      if( e.iTable<=1 ){
+        catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, pEntryStart,
+                      5 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE + e.nStrSection);
+      }else{
+        catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, pEntryStart, 5);
+        catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, e.pSchemaHash,
+                      PROLLY_HASH_SIZE + e.nStrSection);
+      }
+    }
     if( bCanonicalV5 ){
       if( i==0 ){
-        if( e.iTable!=1
-         || e.nType!=7 || memcmp(e.pType, "catalog", 7)!=0
-         || e.nName!=13 || memcmp(e.pName, "sqlite_master", 13)!=0
-         || e.nTbl!=0 ){
+        if( e.iTable!=1 || e.nType!=7 || memcmp(e.pType, "catalog", 7)!=0
+         || e.nName!=13 || memcmp(e.pName, "sqlite_master", 13)!=0 || e.nTbl!=0 ){
           bCanonicalV5 = 0;
         }
-      }else if( e.iTable<=1
-             || (e.nType==7 && memcmp(e.pType, "unknown", 7)==0) ){
+      }else if( e.iTable<=1 || (e.nType==7 && memcmp(e.pType, "unknown", 7)==0) ){
         bCanonicalV5 = 0;
       }
     }
-    pTE = catAdd(&catNew, (Pgno)e.iTable, e.flags);
-    if( !pTE ){
-      catFree(&catNew);
-      return SQLITE_NOMEM;
+    if( e.iTable==0 && iZeroIdx>=0 ){
+      pTE = &catNew.a[iZeroIdx];
+      pTE->flags = e.flags;
+    }else{
+      assert( catNew.n < catNew.nAlloc );
+      if( catNew.n>0 && catNew.a[catNew.n-1].iTable >= (Pgno)e.iTable ) bSorted = 0;
+      if( e.iTable==0 ) iZeroIdx = catNew.n;
+      pTE = &catNew.a[catNew.n++];
+      memset(pTE, 0, sizeof(*pTE));
+      pTE->iTable = (Pgno)e.iTable;
+      pTE->flags = e.flags;
     }
     memcpy(pTE->root.data, e.pRoot, PROLLY_HASH_SIZE);
     memcpy(pTE->schemaHash.data, e.pSchemaHash, PROLLY_HASH_SIZE);
@@ -417,50 +483,38 @@ static int deserializeCatalogEx(
       pTE->tableRootKnown = 1;
       if( e.nType==5 && memcmp(e.pType, "table", 5)==0 ){
         pTE->isTableRoot = 1;
-        /* Views/triggers/vtables share table number 0; catAdd reuses the entry. */
-        sqlite3_free(pTE->zName);
-        pTE->zName = sqlite3_malloc(e.nName+1);
-        if( !pTE->zName ){
-          catFree(&catNew);
-          return SQLITE_NOMEM;
+        /* Views/triggers/vtables share table number 0; reuse its entry. */
+        if( catSetEntryName(pTE, e.pName, e.nName)!=SQLITE_OK ){
+          catFree(&catNew); return SQLITE_NOMEM;
         }
-        memcpy(pTE->zName, e.pName, e.nName);
-        pTE->zName[e.nName] = 0;
       }
-    }else if( e.nName>0 ){
-      sqlite3_free(pTE->zName);
-      pTE->zName = sqlite3_malloc(e.nName+1);
-      if( !pTE->zName ){
-        catFree(&catNew);
-        return SQLITE_NOMEM;
-      }
-      memcpy(pTE->zName, e.pName, e.nName);
-      pTE->zName[e.nName] = 0;
+    }else if( e.nName>0 && catSetEntryName(pTE, e.pName, e.nName)!=SQLITE_OK ){
+      catFree(&catNew); return SQLITE_NOMEM;
     }
   }
-
-  if( q!=data+nData ){
-    catFree(&catNew);
-    return SQLITE_CORRUPT;
+  if( q!=data+nData ){ catFree(&catNew); return SQLITE_CORRUPT; }
+  if( !bSorted && catSortAndDedup(&catNew)!=SQLITE_OK ){
+    catFree(&catNew); return SQLITE_NOMEM;
+  }
+  if( bHaveCookie ){
+    aMetaNew[BTREE_SCHEMA_VERSION] = cachedCookie;
+  }else{
+    ProllyHash cookieHash;
+    if( nCookieBuf > 0 ) blake3_hasher_update(&cookieHasher, aCookieBuf, (size_t)nCookieBuf);
+    blake3_hasher_finalize(&cookieHasher, cookieHash.data, PROLLY_HASH_SIZE);
+    aMetaNew[BTREE_SCHEMA_VERSION] = prollyBtreeGetU32LE(cookieHash.data) | 1;
+    if( pKnownHash ) catCookieCacheStore(pKnownHash, aMetaNew[BTREE_SCHEMA_VERSION]);
   }
   if( catNew.n!=nTables ) bCanonicalV5 = 0;
-
   {
-    Pgno maxCatalogTable = 0;
-    for(i=0; i<catNew.n; i++){
-      if( catNew.a[i].iTable > maxCatalogTable ){
-        maxCatalogTable = catNew.a[i].iTable;
-      }
-    }
+    Pgno maxCatalogTable = catNew.n>0 ? catNew.a[catNew.n-1].iTable : 0;
     aMetaNew[BTREE_LARGEST_ROOT_PAGE] = maxCatalogTable;
     catNew.iNextTable = maxCatalogTable >= 1 ? maxCatalogTable + 1 : 2;
   }
-
   if( pBtree->db ){
     int bExpired = 0;
     for(i=0; i<pBtree->cat.n && !bExpired; i++){
-      struct TableEntry *pOld = &pBtree->cat.a[i];
-      struct TableEntry *pNew;
+      struct TableEntry *pOld = &pBtree->cat.a[i], *pNew;
       if( pOld->nocaseNulState!=1 && !pOld->orderedPlanMask ) continue;
       pNew = catFind(&catNew, pOld->iTable);
       if( !pNew || prollyHashCompare(&pOld->root, &pNew->root)!=0
@@ -469,7 +523,6 @@ static int deserializeCatalogEx(
         bExpired = 1;
       }
     }
-    /* Plans that survive still need an offending insert to expire them. */
     for(i=0; i<pBtree->cat.n && !bExpired; i++){
       struct TableEntry *pNew = pBtree->cat.a[i].orderedPlanMask
           ? catFind(&catNew, pBtree->cat.a[i].iTable) : 0;
@@ -486,7 +539,8 @@ static int deserializeCatalogEx(
   memset(&pBtree->loadedCatalogHash, 0, sizeof(pBtree->loadedCatalogHash));
   if( bRecordHash ){
     if( bCanonicalV5 ){
-      prollyHashCompute(data, nData, &pBtree->loadedCatalogHash);
+      if( pKnownHash ) pBtree->loadedCatalogHash = *pKnownHash;
+      else prollyHashCompute(data, nData, &pBtree->loadedCatalogHash);
       pBtree->loadedCatalogN = catNew.n;
       pBtree->loadedUserVersion = aMetaNew[BTREE_USER_VERSION];
       pBtree->loadedAppId = aMetaNew[BTREE_APPLICATION_ID];
@@ -494,16 +548,21 @@ static int deserializeCatalogEx(
     }
     if( pBtree->pCatalogCache
      && (!bCanonicalV5
-         || prollyHashCompare(&pBtree->loadedCatalogHash,
-                              &pBtree->catalogCacheHash)!=0) ){
+         || prollyHashCompare(&pBtree->loadedCatalogHash, &pBtree->catalogCacheHash)!=0) ){
       btreeClearCatalogCache(pBtree);
     }
   }
   return SQLITE_OK;
 }
 
+int deserializeCatalogWithHash(
+  Btree *pBtree, const u8 *data, int nData, const ProllyHash *pHash
+){
+  return deserializeCatalogEx(pBtree, data, nData, 1, pHash);
+}
+
 int deserializeCatalog(Btree *pBtree, const u8 *data, int nData){
-  return deserializeCatalogEx(pBtree, data, nData, 1);
+  return deserializeCatalogEx(pBtree, data, nData, 1, 0);
 }
 
 static int btreeCatalogCacheMatchesCommitted(const Btree *pBtree){
@@ -707,28 +766,21 @@ int doltliteLoadCatalogFromStore(ChunkStore *cs, const ProllyHash *catHash,
                                  struct TableEntry **ppTables, int *pnTables,
                                  Pgno *piNextTable){
   u8 *data = 0;
-  int nData = 0;
-  int rc;
+  int nData = 0, rc;
   Btree temp;
-
   if( !cs ) return SQLITE_ERROR;
   if( prollyHashIsEmpty(catHash) ){
-    *ppTables = 0;
-    *pnTables = 0;
+    *ppTables = 0; *pnTables = 0;
     if( piNextTable ) *piNextTable = 2;
     return SQLITE_OK;
   }
-
   rc = chunkStoreGet(cs, catHash, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
-
   memset(&temp, 0, sizeof(temp));
-  rc = deserializeCatalogEx(&temp, data, nData, 0);
+  rc = deserializeCatalogEx(&temp, data, nData, 0, 0);
   sqlite3_free(data);
   if( rc!=SQLITE_OK ) return rc;
-
-  *ppTables = temp.cat.a;
-  *pnTables = temp.cat.n;
+  *ppTables = temp.cat.a; *pnTables = temp.cat.n;
   if( piNextTable ) *piNextTable = temp.cat.iNextTable;
   return SQLITE_OK;
 }
@@ -824,41 +876,25 @@ static int catalogLoadTableRoot(
 
 /* Table-name arguments resolve case-insensitively, matching Dolt. */
 int doltliteLoadTableRootByName(
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  const char *zTableName,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
+  sqlite3 *db, const ProllyHash *pCatHash, const char *zTableName,
+  ProllyHash *pRoot, u8 *pFlags, ProllyHash *pSchemaHash
 ){
-  return catalogLoadTableRoot(db, pCatHash, 0, zTableName, 0,
-                              pRoot, pFlags, pSchemaHash);
+  return catalogLoadTableRoot(db, pCatHash, 0, zTableName, 0, pRoot, pFlags, pSchemaHash);
 }
 
-/* For a filter on a table_name column, where the comparison the caller wrote
-** is an ordinary BINARY one and a case variant must not match. */
+/* Filter on table_name column uses BINARY; a case variant must not match. */
 int doltliteLoadTableRootByNameExact(
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  const char *zTableName,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
+  sqlite3 *db, const ProllyHash *pCatHash, const char *zTableName,
+  ProllyHash *pRoot, u8 *pFlags, ProllyHash *pSchemaHash
 ){
-  return catalogLoadTableRoot(db, pCatHash, 0, zTableName, 1,
-                              pRoot, pFlags, pSchemaHash);
+  return catalogLoadTableRoot(db, pCatHash, 0, zTableName, 1, pRoot, pFlags, pSchemaHash);
 }
 
 int doltliteLoadTableRootById(
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  Pgno iTable,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
+  sqlite3 *db, const ProllyHash *pCatHash, Pgno iTable,
+  ProllyHash *pRoot, u8 *pFlags, ProllyHash *pSchemaHash
 ){
-  return catalogLoadTableRoot(db, pCatHash, iTable, 0, 0,
-                              pRoot, pFlags, pSchemaHash);
+  return catalogLoadTableRoot(db, pCatHash, iTable, 0, 0, pRoot, pFlags, pSchemaHash);
 }
 
 void doltliteFreeCatalog(struct TableEntry *a, int n){
@@ -874,19 +910,14 @@ int doltliteGetWorkingTableState(sqlite3 *db, const char *zTable,
   Btree *pBtree;
   Pgno iTable;
   struct TableEntry *pEntry;
-
   if( pRoot ) memset(pRoot, 0, sizeof(ProllyHash));
   if( pFlags ) *pFlags = 0;
   if( pSchemaHash ) memset(pSchemaHash, 0, sizeof(ProllyHash));
-
   if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
   pBtree = db->aDb[0].pBt;
-  if( doltliteResolveTableName(db, zTable, &iTable)!=SQLITE_OK ){
-    return SQLITE_NOTFOUND;
-  }
+  if( doltliteResolveTableName(db, zTable, &iTable)!=SQLITE_OK ) return SQLITE_NOTFOUND;
   pEntry = findTable(pBtree, iTable);
   if( !pEntry ) return SQLITE_NOTFOUND;
-
   if( pRoot ) memcpy(pRoot, &pEntry->root, sizeof(ProllyHash));
   if( pFlags ) *pFlags = pEntry->flags;
   if( pSchemaHash ) memcpy(pSchemaHash, &pEntry->schemaHash, sizeof(ProllyHash));
@@ -931,13 +962,10 @@ char *doltliteResolveTableNumber(sqlite3 *db, Pgno iTable){
 int doltliteMaterializeEmptyCatalog(sqlite3 *db, ProllyHash *pCatHash){
   struct TableEntry master;
   u8 *pData = 0;
-  int nData = 0;
-  int rc;
-
+  int nData = 0, rc;
   if( !prollyHashIsEmpty(pCatHash) ) return SQLITE_OK;
   memset(&master, 0, sizeof(master));
-  master.iTable = 1;
-  master.flags = PROLLY_NODE_INTKEY;
+  master.iTable = 1; master.flags = PROLLY_NODE_INTKEY;
   rc = doltliteSerializeCatalogEntries(db, &master, 1, &pData, &nData);
   if( rc==SQLITE_OK ){
     rc = chunkStorePut(doltliteGetChunkStore(db), pData, nData, pCatHash);
@@ -951,17 +979,12 @@ int doltliteSwitchCatalog(sqlite3 *db, const ProllyHash *catHash){
   Btree *pBtree;
   ChunkStore *cs;
   u8 *data = 0;
-  int nData = 0;
-  int rc;
-
+  int nData = 0, rc;
   assert( catHash!=0 );
-  if( !pBt ) return SQLITE_ERROR;
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
+  if( !pBt || !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
   pBtree = db->aDb[0].pBt;
   cs = pBt->pStore;
-
   if( prollyHashIsEmpty(catHash) ) return SQLITE_OK;
-
   rc = doltliteVcScanSwapCheck(db, catHash);
   if( rc==SQLITE_DONE ) return SQLITE_OK;
   if( rc!=SQLITE_OK ) return rc;
@@ -981,7 +1004,7 @@ int doltliteSwitchCatalog(sqlite3 *db, const ProllyHash *catHash){
 
   invalidateCursorsFinished(db, pBt);
 
-  rc = deserializeCatalog(pBtree, data, nData);
+  rc = deserializeCatalogWithHash(pBtree, data, nData, catHash);
   sqlite3_free(data);
   if( rc!=SQLITE_OK ) return rc;
 
@@ -1082,7 +1105,7 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
       return rc;
     }
     invalidateCursorsFinished(db, pBt);
-    rc = deserializeCatalog(pBtree, data, nData);
+    rc = deserializeCatalogWithHash(pBtree, data, nData, catHash);
     sqlite3_free(data);
   }
   if( rc!=SQLITE_OK ){
@@ -1125,25 +1148,17 @@ static int hardReset(sqlite3 *db, const ProllyHash *catHash, int persist){
   return SQLITE_OK;
 }
 
-int doltliteHardReset(sqlite3 *db, const ProllyHash *catHash){
-  return hardReset(db, catHash, 1);
-}
-
-int doltliteApplyHardReset(sqlite3 *db, const ProllyHash *catHash){
-  return hardReset(db, catHash, 0);
-}
+int doltliteHardReset(sqlite3 *db, const ProllyHash *catHash){ return hardReset(db, catHash, 1); }
+int doltliteApplyHardReset(sqlite3 *db, const ProllyHash *catHash){ return hardReset(db, catHash, 0); }
 
 int doltliteUpdateBranchWorkingState(sqlite3 *db, const char *zBranch,
-                                     const ProllyHash *pCatHash,
-                                     const ProllyHash *pCommitHash){
+                                     const ProllyHash *pCatHash, const ProllyHash *pCommitHash){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  if( !cs ) return SQLITE_ERROR;
-  return btreeWriteWorkingState(cs, zBranch, pCatHash, pCommitHash);
+  return cs ? btreeWriteWorkingState(cs, zBranch, pCatHash, pCommitHash) : SQLITE_ERROR;
 }
 
 int doltliteWriteBranchCleanWorkingState(sqlite3 *db, const char *zBranch,
-                                         const ProllyHash *pCatHash,
-                                         const ProllyHash *pCommitHash){
+                                         const ProllyHash *pCatHash, const ProllyHash *pCommitHash){
   ChunkStore *cs = doltliteGetChunkStore(db);
   BtreeBranchState ws;
   if( !cs ) return SQLITE_ERROR;
@@ -1153,12 +1168,9 @@ int doltliteWriteBranchCleanWorkingState(sqlite3 *db, const char *zBranch,
   return btreeStoreWorkingSetState(cs, zBranch, &ws);
 }
 
-/*
-** SQLITE_DBCONFIG_RESET_DATABASE + VACUUM: drop every stored object on the
+/* SQLITE_DBCONFIG_RESET_DATABASE + VACUUM: drop every stored object on the
 ** current branch working catalog so sqlite_master is empty, and zero
-** user_version and application_id. HEAD commits and other branches are
-** unchanged; dolt_reset('--hard') restores this branch from HEAD.
-*/
+** user_version and application_id. HEAD commits and other branches stay. */
 int doltliteVacuumResetCurrentBranch(sqlite3 *db, int iDb, char **pzErrMsg){
   Btree *p;
   struct TableEntry *pMaster;
@@ -1175,17 +1187,10 @@ int doltliteVacuumResetCurrentBranch(sqlite3 *db, int iDb, char **pzErrMsg){
     sqlite3SetString(pzErrMsg, db, sqlite3ErrStr(SQLITE_READONLY));
     return SQLITE_READONLY;
   }
-
   sqlite3BtreeGetMeta(p, BTREE_DEFAULT_CACHE_SIZE, &cacheSize);
-
   rc = sqlite3BtreeBeginTrans(p, 2, 0);
-  if( rc!=SQLITE_OK ){
-    sqlite3SetString(pzErrMsg, db, sqlite3ErrStr(rc));
-    return rc;
-  }
-
+  if( rc!=SQLITE_OK ){ sqlite3SetString(pzErrMsg, db, sqlite3ErrStr(rc)); return rc; }
   invalidateCursors(p->pBt, 0, SQLITE_ABORT);
-
   nCat = p->cat.n;
   if( nCat>0 ){
     aDrop = sqlite3_malloc64(sizeof(Pgno)*(sqlite3_int64)nCat);
@@ -1194,15 +1199,9 @@ int doltliteVacuumResetCurrentBranch(sqlite3 *db, int iDb, char **pzErrMsg){
       sqlite3SetString(pzErrMsg, db, sqlite3ErrStr(SQLITE_NOMEM));
       return SQLITE_NOMEM;
     }
-    for(i=0; i<nCat; i++){
-      if( p->cat.a[i].iTable!=1 ){
-        aDrop[nDrop++] = p->cat.a[i].iTable;
-      }
-    }
+    for(i=0; i<nCat; i++) if( p->cat.a[i].iTable!=1 ) aDrop[nDrop++] = p->cat.a[i].iTable;
   }
-  for(i=0; i<nDrop && rc==SQLITE_OK; i++){
-    rc = sqlite3BtreeDropTable(p, (int)aDrop[i], &iMoved);
-  }
+  for(i=0; i<nDrop && rc==SQLITE_OK; i++) rc = sqlite3BtreeDropTable(p, (int)aDrop[i], &iMoved);
   sqlite3_free(aDrop);
   if( rc==SQLITE_OK ){
     pMaster = findTable(p, 1);
@@ -1212,9 +1211,7 @@ int doltliteVacuumResetCurrentBranch(sqlite3 *db, int iDb, char **pzErrMsg){
     }
     rc = sqlite3BtreeNewDb(p);
   }
-  if( rc==SQLITE_OK ){
-    rc = sqlite3BtreeUpdateMeta(p, BTREE_DEFAULT_CACHE_SIZE, cacheSize);
-  }
+  if( rc==SQLITE_OK ) rc = sqlite3BtreeUpdateMeta(p, BTREE_DEFAULT_CACHE_SIZE, cacheSize);
   if( rc==SQLITE_OK ){
     u32 schemaVersion = 0;
     sqlite3BtreeGetMeta(p, BTREE_SCHEMA_VERSION, &schemaVersion);
@@ -1225,16 +1222,11 @@ int doltliteVacuumResetCurrentBranch(sqlite3 *db, int iDb, char **pzErrMsg){
     sqlite3SetString(pzErrMsg, db, sqlite3ErrStr(rc));
     return rc;
   }
-
   rc = sqlite3BtreeCommit(p);
-  if( rc!=SQLITE_OK && p->inTrans==TRANS_WRITE ){
-    sqlite3BtreeRollback(p, rc, 1);
-  }
+  if( rc!=SQLITE_OK && p->inTrans==TRANS_WRITE ) sqlite3BtreeRollback(p, rc, 1);
   sqlite3ExpirePreparedStatements(db, 0);
   sqlite3ResetAllSchemasOfConnection(db);
-  if( rc!=SQLITE_OK ){
-    sqlite3SetString(pzErrMsg, db, sqlite3ErrStr(rc));
-  }
+  if( rc!=SQLITE_OK ) sqlite3SetString(pzErrMsg, db, sqlite3ErrStr(rc));
   return rc;
 }
 

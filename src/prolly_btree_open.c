@@ -3,6 +3,7 @@
 #include "prolly_btree_int.h"
 
 static int registerDoltiteFunctions(sqlite3 *db);
+int deserializeCatalogWithHash(Btree*, const u8*, int, const ProllyHash*);
 
 static int btreeApplyChunkSourceError(
   sqlite3 *db,
@@ -342,7 +343,7 @@ static int doltliteProbeSqliteFile(
   sqlite3_vfs *pVfs, const char *zFilename, int vfsFlags,
   int bCheckTorn, int bKnownExists, int *pbSqlite, ChunkStoreProbedOpen *pKeep
 ){
-  u8 aHdr[16];
+  u8 aHdr[CHUNK_MANIFEST_SIZE];
   int nRead = 0;
   int rc;
 
@@ -353,7 +354,7 @@ static int doltliteProbeSqliteFile(
   }
   assert( pVfs!=0 );
   rc = chunkStoreProbeFile(pVfs, zFilename, vfsFlags, bKnownExists,
-                           aHdr, sizeof(aHdr), &nRead, pKeep);
+                           aHdr, pKeep ? (int)sizeof(aHdr) : 16, &nRead, pKeep);
   if( rc!=SQLITE_OK ) return rc;
   if( nRead ){
     if( memcmp(aHdr, "SQLite format 3\000", 16)==0 ){
@@ -590,12 +591,32 @@ static int btreeResolveOpenTarget(
       pT->vfsFlags |= SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     }
   }else if( !pT->useOrig ){
-    rc = doltliteResolveOpenBranchPath(pT->pVfs, pT->zFilename,
-                                       &pT->zStoreFilename,
-                                       &pT->zBranchFromPath, &bWholeExists);
-    if( rc!=SQLITE_OK ) return rc;
-    if( pT->zStoreFilename ) pT->zOpenFilename = pT->zStoreFilename;
-    bProbeFile = 1;
+    int bDirectOk = 0;
+    /* On standard unix VFS without CREATE, probe/open the existing file
+    ** directly to avoid a separate xAccess in doltliteResolveOpenBranchPath;
+    ** fall back on CANTOPEN (missing file, directory, or store.db/branch). */
+    if( pT->pVfs && pT->pVfs->zName && strcmp(pT->pVfs->zName, "unix")==0
+     && (pT->vfsFlags & (SQLITE_OPEN_CREATE|SQLITE_OPEN_MEMORY))==0
+     && pT->zFilename && pT->zFilename[0]
+     && strcmp(pT->zFilename, ":memory:")!=0 ){
+      rc = doltliteProbeSqliteFile(pT->pVfs, pT->zOpenFilename, pT->vfsFlags,
+                                   1, 1, &pT->useOrig, &pT->probe);
+      if( rc==SQLITE_OK ){
+        bDirectOk = 1;
+      }else if( (rc & 0xff)!=SQLITE_CANTOPEN || rc==SQLITE_CANTOPEN_SYMLINK ){
+        return rc;
+      }else{
+        chunkStoreProbedOpenClear(&pT->probe);
+      }
+    }
+    if( !bDirectOk ){
+      rc = doltliteResolveOpenBranchPath(pT->pVfs, pT->zFilename,
+                                         &pT->zStoreFilename,
+                                         &pT->zBranchFromPath, &bWholeExists);
+      if( rc!=SQLITE_OK ) return rc;
+      if( pT->zStoreFilename ) pT->zOpenFilename = pT->zStoreFilename;
+      bProbeFile = 1;
+    }
   }
   if( !pT->useOrig && pT->zOpenFilename!=pT->zFilename
    && (pT->vfsFlags & SQLITE_OPEN_URI)!=0 ){
@@ -830,7 +851,7 @@ static int btreeOpenLoadInitialState(
     int nCatData = 0;
     rc = chunkStoreGet(pBt->pStore, &pState->catalog, &catData, &nCatData);
     if( rc==SQLITE_OK && catData ){
-      rc = deserializeCatalog(p, catData, nCatData);
+      rc = deserializeCatalogWithHash(p, catData, nCatData, &pState->catalog);
       sqlite3_free(catData);
       if( rc!=SQLITE_OK ) return rc;
     }else{

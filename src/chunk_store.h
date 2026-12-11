@@ -476,6 +476,8 @@ struct ChunkStoreProbedOpen {
   int bKnownExists;
   int exists;
   int bReadOnly;
+  int bHaveManifest;
+  u8 aManifest[CHUNK_MANIFEST_SIZE];
 };
 
 static SQLITE_INLINE void chunkStoreProbedOpenClear(ChunkStoreProbedOpen *p){
@@ -486,7 +488,41 @@ static SQLITE_INLINE void chunkStoreProbedOpenClear(ChunkStoreProbedOpen *p){
   p->bKnownExists = 0;
   p->exists = 0;
   p->bReadOnly = 0;
+  p->bHaveManifest = 0;
 }
+
+typedef struct DoltliteFileIdent DoltliteFileIdent;
+struct DoltliteFileIdent {
+  u64 dev;
+  u64 ino;
+  i64 fileSize;
+  i64 mtimeSec;
+  i64 mtimeNsec;
+  i64 ctimeSec;
+  i64 ctimeNsec;
+  int pid;
+  int bHasLivePeer;
+};
+
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+int doltliteOsFileIdent(sqlite3_file *id, DoltliteFileIdent *pOut);
+int doltliteOsHasLivePeer(sqlite3_file *id);
+#if defined(__APPLE__)
+int doltliteOsCanonicalizeOpenFile(sqlite3_file *id, char **pzOut);
+#endif
+int doltliteOsPresenceTryJoin(sqlite3_vfs *pVfs, const char *zPath,
+                              const char *zBranch, sqlite3_int64 *piOffset);
+int doltliteOsPresenceRegister(sqlite3_vfs *pVfs, const char *zPath,
+                               const char *zBranch, sqlite3_file *pHolderFile,
+                               sqlite3_int64 iOffset);
+void doltliteOsPresenceRelease(sqlite3_vfs *pVfs, const char *zPath,
+                               const char *zBranch, sqlite3_file *pHolderFile,
+                               const char *zLockPath, int *pbReleaseOs);
+int doltliteOsPresenceCheckLocal(sqlite3_vfs *pVfs, const char *zPath,
+                                 const char *zBranch, int bSelfHolds,
+                                 int *pbHandled, int *pbInUse);
+#endif
+void doltliteTailCacheEvictInode(u64 dev, u64 ino);
 
 int chunkStoreOpen(ChunkStore *cs, sqlite3_vfs *pVfs,
                    const char *zFilename, int flags);

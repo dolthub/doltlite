@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "chunk_store.h"
+#include "chunk_store_int.h"
 #include "chunk_index.h"
 #include "prolly_hash.h"
 #include "prolly_encoding.h"
@@ -18,6 +19,8 @@
 #define CS_INDEX_DIR_BITS 10
 #define CS_INDEX_DIR_SIZE (1U << CS_INDEX_DIR_BITS)
 #define CS_INDEX_DIR_MIN 64
+#define CS_INDEX_DIR_EAGER_MIN 1024
+#define CS_INDEX_DIR_WARMUP 4
 
 static SQLITE_INLINE int csHashCmpTail(const ProllyHash *a, const ProllyHash *b){
   u64 wa = PROLLY_GET_BE64(a->data + 8);
@@ -445,6 +448,12 @@ static SQLITE_INLINE int csIndexSearchDir(
 ){
   if( idx->nIndex >= CS_INDEX_DIR_MIN ){
     if( idx->pDirFor!=idx->aIndex || idx->nDirFor!=idx->nIndex ){
+      if( idx->nIndex < CS_INDEX_DIR_EAGER_MIN && idx->pDirFor==0 ){
+        idx->nDirFor--;
+        if( idx->nDirFor > -CS_INDEX_DIR_WARMUP ){
+          return csSearchIndex(idx->aIndex, idx->nIndex, pHash);
+        }
+      }
       csIndexDirRebuild(idx);
     }
     if( idx->aDir ){
@@ -1531,6 +1540,238 @@ int csMergeIndex(
   *ppMerged = aMerged;
   *pnMerged = outPos;
   return SQLITE_OK;
+}
+
+/*
+** Live-peer verified post-checkpoint tail-index cache.
+** Active ONLY while another open connection in the same process holds the
+** same (dev, ino) handle; evicted immediately when unixInodeInfo.nRef hits 0.
+** Every opening connection STILL reads and BLAKE3-verifies the offset-0
+** manifest AND the EOF aTail CS_WAL_TAG_ROOT record from disk, validates
+** exact (dev, ino, fileSize, mtime, ctime, checkpoint stamp, iTailRootOff,
+** tailRootSelfHash), and verifies every data chunk on read in csGet (#3408).
+*/
+#define CS_TAIL_CACHE_SLOTS       8
+#define CS_TAIL_CACHE_MAX_ENTRIES 16384
+
+typedef struct CsTailCacheEntry CsTailCacheEntry;
+struct CsTailCacheEntry {
+  u8 inUse, tailCleanClose;
+  u64 dev, ino;
+  i64 fileSize, mtimeSec, mtimeNsec, ctimeSec, ctimeNsec;
+  i64 iWalOffset, iCheckpointOffset, nCheckpointIndex, iCheckpointReplay, iCheckpointDataEnd;
+  i64 iTailRootOff, tailEndBoundary, tailWalData;
+  int nCheckpointEntries, tailNChunks, nRun, nIndex;
+  u32 checkpointMagic;
+  ProllyHash checkpointHash, tailRootSelfHash, tailRefsHash;
+  ChunkIndexRun aRun[CS_INDEX_MAX_RUNS];
+  ChunkIndexEntry *aIndex;
+  u64 lastUse;
+};
+
+static CsTailCacheEntry aTailCache[CS_TAIL_CACHE_SLOTS];
+static int gTailCachePid = 0;
+static u64 gTailCacheClock = 0;
+
+static void csTailCacheClearSlot(CsTailCacheEntry *e){
+  sqlite3_free(e->aIndex);
+  memset(e, 0, sizeof(*e));
+}
+
+static void csTailCacheResetFork(int curPid){
+  if( gTailCachePid!=curPid ){
+    int i;
+    for(i=0; i<CS_TAIL_CACHE_SLOTS; i++){
+      if( aTailCache[i].inUse ) csTailCacheClearSlot(&aTailCache[i]);
+    }
+    gTailCachePid = curPid;
+    gTailCacheClock = 0;
+  }
+}
+
+static int csTailCacheIdentMatch(
+  const CsTailCacheEntry *e, const ChunkStore *cs, const DoltliteFileIdent *pIdent
+){
+  return e->inUse && e->dev==pIdent->dev && e->ino==pIdent->ino
+      && e->fileSize==pIdent->fileSize
+      && e->mtimeSec==pIdent->mtimeSec && e->mtimeNsec==pIdent->mtimeNsec
+      && e->ctimeSec==pIdent->ctimeSec && e->ctimeNsec==pIdent->ctimeNsec
+      && e->iWalOffset==cs->wal.iWalOffset;
+}
+
+void doltliteTailCacheEvictInode(u64 dev, u64 ino){
+  sqlite3_mutex *pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  int i;
+  sqlite3_mutex_enter(pMtx);
+  for(i=0; i<CS_TAIL_CACHE_SLOTS; i++){
+    if( aTailCache[i].inUse && aTailCache[i].dev==dev && aTailCache[i].ino==ino ){
+      csTailCacheClearSlot(&aTailCache[i]);
+    }
+  }
+  sqlite3_mutex_leave(pMtx);
+}
+
+int csTailCacheLookupOffset(
+  const ChunkStore *cs, const DoltliteFileIdent *pIdent, i64 *piTailOff, i64 *piTailEnd
+){
+  sqlite3_mutex *pMtx;
+  int i, bFound = 0;
+  if( !pIdent || !pIdent->bHasLivePeer ) return 0;
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  csTailCacheResetFork(pIdent->pid);
+  for(i=0; i<CS_TAIL_CACHE_SLOTS; i++){
+    if( csTailCacheIdentMatch(&aTailCache[i], cs, pIdent) ){
+      *piTailOff = aTailCache[i].iTailRootOff;
+      *piTailEnd = aTailCache[i].tailEndBoundary;
+      bFound = 1;
+      break;
+    }
+  }
+  sqlite3_mutex_leave(pMtx);
+  return bFound;
+}
+
+int csTailCacheAdopt(
+  ChunkStore *cs, const DoltliteFileIdent *pIdent, i64 iTailOff,
+  const u8 *aTail, const WalState *pStamp, int *pbAdopted
+){
+  sqlite3_mutex *pMtx;
+  ChunkIndexEntry *aCopy = 0;
+  ChunkIndexRun aRun[CS_INDEX_MAX_RUNS];
+  ProllyHash refsHash;
+  int nCopy = 0, nRun = 0, nChunks = 0, i, rc = SQLITE_OK;
+  i64 endBoundary = 0, walData = 0;
+  u8 cleanClose = 0;
+
+  *pbAdopted = 0;
+  if( !pIdent || !pIdent->bHasLivePeer ) return SQLITE_OK;
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  csTailCacheResetFork(pIdent->pid);
+  for(i=0; i<CS_TAIL_CACHE_SLOTS; i++){
+    CsTailCacheEntry *e = &aTailCache[i];
+    if( !csTailCacheIdentMatch(e, cs, pIdent) ) continue;
+    if( e->iTailRootOff!=iTailOff
+     || memcmp(e->tailRootSelfHash.data, aTail + 1 + CS_MANIFEST_SELF_HASH_OFF, PROLLY_HASH_SIZE)!=0
+     || memcmp(e->tailRefsHash.data, aTail + 1 + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE)!=0
+     || e->iCheckpointOffset!=pStamp->iCheckpointOffset
+     || e->nCheckpointIndex!=pStamp->nCheckpointIndex
+     || e->iCheckpointReplay!=pStamp->iCheckpointReplay
+     || e->iCheckpointDataEnd!=pStamp->iCheckpointDataEnd
+     || e->nCheckpointEntries!=pStamp->nCheckpointEntries
+     || e->checkpointMagic!=pStamp->checkpointMagic
+     || prollyHashCompare(&e->checkpointHash, &pStamp->checkpointHash)!=0 ){
+      break;
+    }
+    if( e->nIndex>0 ){
+      aCopy = (ChunkIndexEntry*)sqlite3_malloc64((u64)e->nIndex * sizeof(ChunkIndexEntry));
+      if( !aCopy ){ rc = SQLITE_NOMEM; break; }
+      memcpy(aCopy, e->aIndex, (size_t)e->nIndex * sizeof(ChunkIndexEntry));
+    }
+    nCopy = e->nIndex; nRun = e->nRun;
+    memcpy(aRun, e->aRun, (size_t)nRun * sizeof(ChunkIndexRun));
+    refsHash = e->tailRefsHash; nChunks = e->tailNChunks;
+    endBoundary = e->tailEndBoundary; walData = e->tailWalData;
+    cleanClose = e->tailCleanClose; e->lastUse = ++gTailCacheClock;
+    *pbAdopted = 1;
+    break;
+  }
+  sqlite3_mutex_leave(pMtx);
+  if( rc!=SQLITE_OK || !*pbAdopted ) return rc;
+
+  chunkIndexReplaceEntries(&cs->index, aCopy, nCopy);
+  memcpy(cs->index.lazy.aRun, aRun, (size_t)nRun * sizeof(ChunkIndexRun));
+  cs->index.lazy.nRun = nRun;
+  cs->index.lazy.nEntries = pStamp->nCheckpointEntries;
+  cs->index.lazy.active = 1;
+  cs->index.nChunks = nChunks;
+  cs->refs.refsHash = refsHash;
+  cs->wal.iCheckpointOffset = pStamp->iCheckpointOffset;
+  cs->wal.nCheckpointIndex = pStamp->nCheckpointIndex;
+  cs->wal.iCheckpointReplay = pStamp->iCheckpointReplay;
+  cs->wal.iCheckpointDataEnd = pStamp->iCheckpointDataEnd;
+  cs->wal.nCheckpointEntries = pStamp->nCheckpointEntries;
+  cs->wal.checkpointHash = pStamp->checkpointHash;
+  cs->wal.checkpointMagic = pStamp->checkpointMagic;
+  cs->wal.nCheckpointRun = nRun;
+  memcpy(cs->wal.aCheckpointRun, aRun, (size_t)nRun * sizeof(ChunkIndexRun));
+  cs->wal.nWalData = walData;
+  cs->wal.cleanCloseMarker = cleanClose;
+  cs->file.iFileSize = endBoundary;
+  return SQLITE_OK;
+}
+
+void csTailCachePublish(
+  const ChunkStore *cs, const DoltliteFileIdent *pIdent, i64 iTailOff, const u8 *aTail
+){
+  sqlite3_mutex *pMtx;
+  ChunkIndexEntry *aCopy = 0;
+  int nIdx, i, iSlot = -1;
+  u64 oldest = ~(u64)0;
+
+  if( !pIdent || !pIdent->bHasLivePeer || cs->noReadLock
+   || cs->corruptMidStream || cs->wal.recoveredMidStream || cs->notADatabase
+   || cs->index.lazy.active!=1 || cs->index.lazy.nRun<=0
+   || cs->index.lazy.nRun>CS_INDEX_MAX_RUNS
+   || cs->index.nIndex<0 || cs->index.nIndex>CS_TAIL_CACHE_MAX_ENTRIES ){
+    return;
+  }
+  nIdx = cs->index.nIndex;
+  if( nIdx>0 ){
+    sqlite3BeginBenignMalloc();
+    aCopy = (ChunkIndexEntry*)sqlite3_malloc64((u64)nIdx * sizeof(ChunkIndexEntry));
+    sqlite3EndBenignMalloc();
+    if( !aCopy ) return;
+    memcpy(aCopy, cs->index.aIndex, (size_t)nIdx * sizeof(ChunkIndexEntry));
+  }
+  pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP2);
+  sqlite3_mutex_enter(pMtx);
+  csTailCacheResetFork(pIdent->pid);
+  for(i=0; i<CS_TAIL_CACHE_SLOTS; i++){
+    if( aTailCache[i].inUse && aTailCache[i].dev==pIdent->dev && aTailCache[i].ino==pIdent->ino ){
+      iSlot = i; break;
+    }
+    if( !aTailCache[i].inUse ){
+      if( iSlot<0 ) iSlot = i;
+    }else if( iSlot<0 && aTailCache[i].lastUse<oldest ){
+      oldest = aTailCache[i].lastUse;
+    }
+  }
+  if( iSlot<0 ){
+    for(i=0; i<CS_TAIL_CACHE_SLOTS; i++){
+      if( aTailCache[i].lastUse==oldest ){ iSlot = i; break; }
+    }
+    if( iSlot<0 ) iSlot = 0;
+  }
+  csTailCacheClearSlot(&aTailCache[iSlot]);
+  {
+    CsTailCacheEntry *e = &aTailCache[iSlot];
+    e->inUse = 1; e->dev = pIdent->dev; e->ino = pIdent->ino;
+    e->fileSize = pIdent->fileSize;
+    e->mtimeSec = pIdent->mtimeSec; e->mtimeNsec = pIdent->mtimeNsec;
+    e->ctimeSec = pIdent->ctimeSec; e->ctimeNsec = pIdent->ctimeNsec;
+    e->iWalOffset = cs->wal.iWalOffset;
+    e->iCheckpointOffset = cs->wal.iCheckpointOffset;
+    e->nCheckpointIndex = cs->wal.nCheckpointIndex;
+    e->iCheckpointReplay = cs->wal.iCheckpointReplay;
+    e->iCheckpointDataEnd = cs->wal.iCheckpointDataEnd;
+    e->nCheckpointEntries = cs->wal.nCheckpointEntries;
+    e->checkpointMagic = cs->wal.checkpointMagic;
+    e->checkpointHash = cs->wal.checkpointHash;
+    e->iTailRootOff = iTailOff;
+    memcpy(e->tailRootSelfHash.data, aTail + 1 + CS_MANIFEST_SELF_HASH_OFF, PROLLY_HASH_SIZE);
+    e->tailRefsHash = cs->refs.refsHash;
+    e->tailNChunks = cs->index.nChunks;
+    e->tailEndBoundary = cs->file.iFileSize;
+    e->tailWalData = cs->wal.nWalData;
+    e->tailCleanClose = cs->wal.cleanCloseMarker;
+    e->nRun = cs->index.lazy.nRun;
+    memcpy(e->aRun, cs->index.lazy.aRun, (size_t)e->nRun * sizeof(ChunkIndexRun));
+    e->aIndex = aCopy; e->nIndex = nIdx;
+    e->lastUse = ++gTailCacheClock;
+  }
+  sqlite3_mutex_leave(pMtx);
 }
 
 #endif
