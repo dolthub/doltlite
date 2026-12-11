@@ -1190,6 +1190,59 @@ static SQLITE_NOINLINE int doltliteColumnCacheLargeText(
   return rc;
 }
 
+static SQLITE_INLINE void doltliteVdbeAttachCursor(VdbeCursor *pCx, Btree *pBt){
+  void *pOrigBt = doltliteBtreeOrigPtr(pBt);
+  if( pOrigBt ){
+    void *pOrigCur = sqlite3BtreeOrigHeadCursor(pOrigBt);
+    pCx->pOrigCur = pOrigCur;
+    pCx->pCursorState = (const u8*)pOrigCur;
+  }else{
+    pCx->pOrigCur = 0;
+    pCx->pCursorState = (const u8*)pCx->uc.pCursor;
+  }
+}
+
+static SQLITE_INLINE int doltliteVdbeCursorHasMoved(VdbeCursor *pC){
+  const u8 *pState = pC->pCursorState;
+  if( likely(pState!=0) ){
+    int bMoved = (*pState != DOLTLITE_CURSOR_VALID);
+    assert( bMoved == sqlite3BtreeCursorHasMoved(pC->uc.pCursor) );
+    return bMoved;
+  }
+  return sqlite3BtreeCursorHasMoved(pC->uc.pCursor);
+}
+
+static SQLITE_NOINLINE int doltliteColumnSorterDirect(
+  Vdbe *p, Op *pOp, VdbeCursor *pC, u32 p2, u32 t
+){
+  sqlite3 *db = p->db;
+  u32 *aOffset = pC->aOffset;
+  int nData;
+  VdbeCursor *pSortCsr;
+  int rc;
+  if( pC->szRow<aOffset[p2+1]
+   || t==7 || t==10 || t==11
+   || (db->flags & SQLITE_StmtScanStatus)!=0
+   || (nData = (int)(aOffset[p2+1] - aOffset[p2]))
+        > db->aLimit[SQLITE_LIMIT_LENGTH] - 6
+  ){
+    return SQLITE_OK;
+  }
+  pSortCsr = p->apCsr[pOp[2].p1];
+  assert( pOp[1].opcode==OP_MakeRecord && pOp[1].p1==pOp->p3
+       && pOp[1].p2==1 && pOp[1].p4.z==0 && pOp[1].p5==0 );
+  assert( pOp[2].opcode==OP_SorterInsert && pOp[2].p2==pOp[1].p3 );
+  assert( pSortCsr!=0 && isSorter(pSortCsr) );
+  rc = sqlite3VdbeSorterWriteSingleField(
+      pSortCsr, t, pC->aRow + aOffset[p2], nData);
+  if( rc==SQLITE_OK ){
+    sqlite3VdbeIncrWriteCounter(p, pSortCsr);
+    return SQLITE_DONE;
+  }
+  if( rc==SQLITE_NOTFOUND ) return SQLITE_OK;
+  return rc;
+}
+
 /*
 ** Fast inline 1-field integer comparison for OP_IdxGT/GE/LT/LE when the index
 ** record has a 1-byte header and an integer serial type (1..6, 8, 9), the
@@ -4670,8 +4723,10 @@ op_column_restart:
         if( rc ) goto abort_due_to_error;
 #ifdef DOLTLITE_PROLLY
         if( pC->nullRow ) goto op_column_restart;
-#endif
+      }else if( unlikely(doltliteVdbeCursorHasMoved(pC)) ){
+#else
       }else if( sqlite3BtreeCursorHasMoved(pCrsr) ){
+#endif
         rc = sqlite3VdbeHandleMovedCursor(pC);
         if( rc ) goto abort_due_to_error;
         goto op_column_restart;
@@ -4680,7 +4735,7 @@ op_column_restart:
       assert( pCrsr );
       assert( sqlite3BtreeCursorIsValid(pCrsr) );
 #ifdef DOLTLITE_PROLLY
-      if( !pC->isTable && !pC->isEphemeral
+      if( !pC->isTable && !pC->isEphemeral && !pC->pOrigCur
        && (pOp->p5 & OPFLAG_NO_SORTKEY)==0
        && (p->cacheCtr+1==CACHE_STALE || pC->cacheStatus!=p->cacheCtr+1
            || aOffset[0]<8) ){
@@ -4701,8 +4756,11 @@ op_column_restart:
           goto abort_due_to_error;
         }
       }
-      pC->aRow = sqlite3BtreePayloadFetchWithSize(
-          pCrsr, &pC->szRow, &pC->payloadSize);
+      pC->aRow = pC->pOrigCur
+          ? sqlite3BtreeOrigPayloadFetchWithSize(
+              pC->pOrigCur, &pC->szRow, &pC->payloadSize)
+          : sqlite3BtreePayloadFetchWithSize(
+              pCrsr, &pC->szRow, &pC->payloadSize);
 #else
       pC->payloadSize = sqlite3BtreePayloadSize(pCrsr);
       pC->aRow = sqlite3BtreePayloadFetch(pCrsr, &pC->szRow);
@@ -4771,7 +4829,11 @@ op_column_restart:
       testcase( aOffset[0]==0 );
       goto op_column_read_header;
     }
+#ifdef DOLTLITE_PROLLY
+  }else if( unlikely(doltliteVdbeCursorHasMoved(pC)) ){
+#else
   }else if( sqlite3BtreeCursorHasMoved(pC->uc.pCursor) ){
+#endif
     rc = sqlite3VdbeHandleMovedCursor(pC);
     if( rc ) goto abort_due_to_error;
     goto op_column_restart;
@@ -4879,30 +4941,16 @@ op_column_restart:
   assert( p2<pC->nHdrParsed );
   assert( rc==SQLITE_OK );
 #ifdef DOLTLITE_PROLLY
-  if( unlikely((pOp->p5 & OPFLAG_SORTER_DIRECT)!=0)
-   && pC->szRow>=aOffset[p2+1]
-   && t!=7 && t!=10 && t!=11
-   && !(db->flags & SQLITE_StmtScanStatus)
-  ){
-    int nData = (int)(aOffset[p2+1] - aOffset[p2]);
-    if( nData <= db->aLimit[SQLITE_LIMIT_LENGTH] - 6 ){
-      VdbeCursor *pSortCsr = p->apCsr[pOp[2].p1];
-      assert( pOp[1].opcode==OP_MakeRecord && pOp[1].p1==pOp->p3
-           && pOp[1].p2==1 && pOp[1].p4.z==0 && pOp[1].p5==0 );
-      assert( pOp[2].opcode==OP_SorterInsert && pOp[2].p2==pOp[1].p3 );
-      assert( pSortCsr!=0 && isSorter(pSortCsr) );
-      rc = sqlite3VdbeSorterWriteSingleField(
-          pSortCsr, t, pC->aRow + aOffset[p2], nData);
-      if( rc==SQLITE_OK ){
-        sqlite3VdbeIncrWriteCounter(p, pSortCsr);
-        pOp += 2;
-        break;
-      }
-      if( rc!=SQLITE_NOTFOUND ){
-        if( rc==SQLITE_NOMEM ) goto no_mem;
-        goto abort_due_to_error;
-      }
+  if( unlikely((pOp->p5 & OPFLAG_SORTER_DIRECT)!=0) ){
+    rc = doltliteColumnSorterDirect(p, pOp, pC, p2, t);
+    if( rc==SQLITE_DONE ){
       rc = SQLITE_OK;
+      pOp += 2;
+      break;
+    }
+    if( rc!=SQLITE_OK ){
+      if( rc==SQLITE_NOMEM ) goto no_mem;
+      goto abort_due_to_error;
     }
   }
 #endif
@@ -6498,6 +6546,11 @@ case OP_OpenWrite:
   pCur->wrFlag = wrFlag;
 #endif
   rc = sqlite3BtreeCursor(pX, p2, wrFlag, pKeyInfo, pCur->uc.pCursor);
+#ifdef DOLTLITE_PROLLY
+  if( rc==SQLITE_OK ){
+    doltliteVdbeAttachCursor(pCur, pX);
+  }
+#endif
   pCur->pKeyInfo = pKeyInfo;
   /* Set the VdbeCursor.isTable variable. Previous versions of
   ** SQLite used to check if the root-page flags were sane at this point
@@ -6553,6 +6606,7 @@ case OP_OpenDup: {           /* ncycle */
   ** cursor (left zeroed by sqlite3BtreeCursorZero), which a later
   ** OP_NewRowid/OP_Last would dereference via the prolly cursor ops. */
   if( rc ) goto abort_due_to_error;
+  doltliteVdbeAttachCursor(pCx, pCx->ub.pBtx);
 #else
   /* The sqlite3BtreeCursor() routine can only fail for the first cursor
   ** opened for a database.  Since there is already an open cursor when this
@@ -6669,6 +6723,9 @@ case OP_OpenEphemeral: {     /* ncycle */
         p->apCsr[pOp->p1] = 0;  /* Not required; helps with static analysis */
       }else{
         assert( sqlite3BtreeClosesWithCursor(pCx->ub.pBtx, pCx->uc.pCursor) );
+#ifdef DOLTLITE_PROLLY
+        doltliteVdbeAttachCursor(pCx, pCx->ub.pBtx);
+#endif
         if( pOp->opcode==OP_OpenAutoindex ){
           sqlite3BtreeCursorHintFlags(pCx->uc.pCursor, BTREE_SEEK_EQ);
         }
@@ -6755,6 +6812,9 @@ case OP_OpenPseudo: {
   ** for pCx->eCurType==CURTYPE_BTREE inside of sqlite3VdbeCursorMoveto()
   ** which is a performance optimization */
   pCx->uc.pCursor = sqlite3BtreeFakeValidCursor();
+#ifdef DOLTLITE_PROLLY
+  pCx->pCursorState = (const u8*)pCx->uc.pCursor;
+#endif
   assert( pOp->p5==0 );
   break;
 }
@@ -8586,6 +8646,9 @@ case OP_NullRow: {
     pC->isTable = 1;
     pC->noReuse = 1;
     pC->uc.pCursor = sqlite3BtreeFakeValidCursor();
+#ifdef DOLTLITE_PROLLY
+    pC->pCursorState = (const u8*)pC->uc.pCursor;
+#endif
   }
   pC->nullRow = (pOp->p2==0);
   pC->cacheStatus = CACHE_STALE;
@@ -8894,7 +8957,9 @@ case OP_Prev:          /* jump, ncycle */
        || pC->seekOp==OP_Last   || pC->seekOp==OP_IfNoHope
        || pC->seekOp==OP_NullRow);
 #ifdef DOLTLITE_PROLLY
-  rc = sqlite3BtreePreviousFast(pC->uc.pCursor, pOp->p3);
+  rc = pC->pOrigCur
+      ? sqlite3BtreeOrigPreviousFast(pC->pOrigCur, pOp->p3)
+      : sqlite3BtreePreviousFast(pC->uc.pCursor, pOp->p3);
 #else
   rc = sqlite3BtreePrevious(pC->uc.pCursor, pOp->p3);
 #endif
@@ -8914,7 +8979,9 @@ case OP_Next:          /* jump, ncycle */
        || pC->seekOp==OP_NullRow|| pC->seekOp==OP_SeekRowid
        || pC->seekOp==OP_IfNoHope);
 #ifdef DOLTLITE_PROLLY
-  rc = sqlite3BtreeNextFast(pC->uc.pCursor, pOp->p3);
+  rc = pC->pOrigCur
+      ? sqlite3BtreeOrigNextFast(pC->pOrigCur, pOp->p3)
+      : sqlite3BtreeNextFast(pC->uc.pCursor, pOp->p3);
 #else
   rc = sqlite3BtreeNext(pC->uc.pCursor, pOp->p3);
 #endif
@@ -9439,7 +9506,7 @@ case OP_IdxGE:  {       /* jump, ncycle */
     assert( sqlite3BtreeCursorIsValid(pCur) );
 #if defined(DOLTLITE_PROLLY)
     (void)m;
-    if( !pC->isEphemeral ){
+    if( !pC->isEphemeral && !pC->pOrigCur ){
       rc = doltliteVdbeIdxKeyCompareProlly(pCur, &r, pOp->p5, &res);
       if( rc==SQLITE_OK ) goto idx_compare_done;
       if( rc!=SQLITE_NOTFOUND ) goto abort_due_to_error;
@@ -9447,8 +9514,9 @@ case OP_IdxGE:  {       /* jump, ncycle */
     }
     {
       u32 nAvail = 0, nSz = 0;
-      const u8 *pPay = (const u8*)sqlite3BtreePayloadFetchWithSize(
-          pCur, &nAvail, &nSz);
+      const u8 *pPay = (const u8*)(pC->pOrigCur
+          ? sqlite3BtreeOrigPayloadFetchWithSize(pC->pOrigCur, &nAvail, &nSz)
+          : sqlite3BtreePayloadFetchWithSize(pCur, &nAvail, &nSz));
       nCellKey = (i64)nSz;
       if( pPay==0 || nCellKey<=0 || nCellKey>0x7fffffff ){
         rc = db->mallocFailed ? SQLITE_NOMEM : SQLITE_CORRUPT_BKPT;

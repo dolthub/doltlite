@@ -114,6 +114,8 @@ struct VdbeCursor {
   i64 idxRowidCache;      /* Rowid decoded from the current index entry */
   u32 *aPkSeekMap;        /* Deferred seek by primary key: PK column slots
                           ** in the pAltCursor index record */
+  const u8 *pCursorState; /* Direct pointer to BtCursor/orig_BtCursor eState */
+  void *pOrigCur;         /* Direct pointer to inner orig_BtCursor, or 0 */
 #endif
 
   /* When a new VdbeCursor is allocated, only the fields above are zeroed.
@@ -806,6 +808,13 @@ int sqlite3VdbeSorterWriteSingleField(const VdbeCursor *, u32, const u8 *, int);
 #ifndef OPFLAG_EPHEM_OK
 #define OPFLAG_EPHEM_OK      0x08
 #endif
+#ifndef DOLTLITE_CURSOR_VALID
+#define DOLTLITE_CURSOR_VALID 0
+#endif
+void *sqlite3BtreeOrigHeadCursor(void*);
+SQLITE_OPT_INLINE int sqlite3BtreeOrigNextFast(void*, int);
+SQLITE_OPT_INLINE int sqlite3BtreeOrigPreviousFast(void*, int);
+SQLITE_OPT_INLINE const void *sqlite3BtreeOrigPayloadFetchWithSize(void*, u32*, u32*);
 #endif
 
 #endif /* !defined(SQLITE_VDBEINT_H) */

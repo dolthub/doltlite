@@ -11780,6 +11780,84 @@ int sqlite3BtreeConnectionCount(Btree *p){
 }
 #endif
 
+#ifdef DOLTLITE_PROLLY
+/*
+** Return the most recently opened cursor on a non-sharable orig Btree
+** (the head of BtShared.pCursor), or NULL if the Btree is sharable.
+** Used by VDBE immediately after sqlite3BtreeCursor() succeeds to cache
+** direct pointers to orig_BtCursor and its eState byte.
+*/
+void *sqlite3BtreeOrigHeadCursor(void *pOrigBt){
+  Btree *p = (Btree*)pOrigBt;
+  assert( offsetof(BtCursor, eState)==0 );
+  assert( CURSOR_VALID==0 );
+  if( p && !p->sharable && p->pBt ){
+    return (void*)p->pBt->pCursor;
+  }
+  return 0;
+}
+
+SQLITE_OPT_INLINE int sqlite3BtreeOrigNextFast(void *pOrigCur, int flags){
+  BtCursor *pCur = (BtCursor*)pOrigCur;
+  MemPage *pPage;
+  UNUSED_PARAMETER(flags);
+  assert( cursorOwnsBtShared(pCur) );
+  assert( flags==0 || flags==1 );
+  pCur->info.nSize = 0;
+  pCur->curFlags &= ~(BTCF_ValidNKey|BTCF_ValidOvfl);
+  if( pCur->eState!=CURSOR_VALID ) return btreeNext(pCur);
+  pPage = pCur->pPage;
+  if( (++pCur->ix)>=pPage->nCell ){
+    pCur->ix--;
+    return btreeNext(pCur);
+  }
+  if( pPage->leaf ){
+    return SQLITE_OK;
+  }else{
+    return moveToLeftmost(pCur);
+  }
+}
+
+SQLITE_OPT_INLINE int sqlite3BtreeOrigPreviousFast(void *pOrigCur, int flags){
+  BtCursor *pCur = (BtCursor*)pOrigCur;
+  UNUSED_PARAMETER(flags);
+  assert( cursorOwnsBtShared(pCur) );
+  assert( flags==0 || flags==1 );
+  pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidOvfl|BTCF_ValidNKey);
+  pCur->info.nSize = 0;
+  if( pCur->eState!=CURSOR_VALID
+   || pCur->ix==0
+   || pCur->pPage->leaf==0
+  ){
+    return btreePrevious(pCur);
+  }
+  pCur->ix--;
+  return SQLITE_OK;
+}
+
+SQLITE_OPT_INLINE const void *sqlite3BtreeOrigPayloadFetchWithSize(
+  void *pOrigCur, u32 *pAmt, u32 *pSize
+){
+  BtCursor *c = (BtCursor*)pOrigCur;
+  int amt;
+  int nAvail;
+  assert( offsetof(BtCursor, eState)==0 );
+  assert( CURSOR_VALID==0 );
+  assert( c!=0 && c->iPage>=0 && c->pPage );
+  assert( c->eState==CURSOR_VALID );
+  assert( sqlite3_mutex_held(c->pBtree->db->mutex) );
+  if( c->info.nSize==0 ){
+    getCellInfo(c);
+  }
+  *pSize = c->info.nPayload;
+  amt = c->info.nLocal;
+  nAvail = (int)(c->pPage->aDataEnd - c->info.pPayload);
+  if( amt>nAvail ) amt = nAvail>0 ? nAvail : 0;
+  *pAmt = (u32)amt;
+  return (const void*)c->info.pPayload;
+}
+#endif
+
 /* Re-enable GCC compiler warnings that were suppressed at the top
 ** of this source file to prevent annoying false-positives.
 */

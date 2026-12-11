@@ -3061,6 +3061,260 @@ static void testWave4OrigBtreeSortKeyCacheAndAnalyze(void){
   dlTestRemoveDb(zDb);
 }
 
+/* -------------------------------------------------------------------------
+** 20. ST1-Wave 5 PR-1: VDBE direct origBtree cursor dispatch, cached
+**     pCursorState fast HasMoved check, outlined OPFLAG_SORTER_DIRECT,
+**     OP_OpenDup / OP_OpenAutoindex / OP_OpenEphemeral / OP_OpenPseudo /
+**     OP_NullRow / shared-cache orig fallback, and mid-scan cursor moves.
+** ------------------------------------------------------------------------- */
+static void testWave5OrigMultiPageAndMoved(void){
+  sqlite3 *memDb = 0;
+  sqlite3 *shDb = 0;
+  sqlite3_stmt *pScan = 0;
+  sqlite3_stmt *pRev = 0;
+  i64 cnt = 0;
+  i64 sum = 0;
+  int rc;
+
+  /* Direct NULL safety check on sqlite3BtreeOrigHeadCursor. */
+  check("w5: head cursor null", sqlite3BtreeOrigHeadCursor(0)==0);
+
+  /* :memory: uses non-sharable origBtree -> pOrigCur != 0 & pCursorState != 0. */
+  check("w5: open :memory:", sqlite3_open(":memory:", &memDb)==SQLITE_OK);
+  if( !memDb ) return;
+  check("w5: mem setup", dlExecSql(memDb,
+    "PRAGMA page_size=1024;"
+    "CREATE TABLE tm(id INTEGER PRIMARY KEY, k INT, v TEXT, big BLOB);"
+    "CREATE INDEX tm_k ON tm(k, v);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<800) "
+    "INSERT INTO tm SELECT i, (i*37)%100, printf('val_%04d_%060d', i, i), "
+    "  CASE WHEN i%50=0 THEN zeroblob(9000) ELSE zeroblob(16) END FROM c;"
+  )==SQLITE_OK);
+
+  /* Forward + reverse index range scans crossing leaf & interior nodes
+  ** (exercises sqlite3BtreeOrigNextFast leaf/boundary/moveToLeftmost,
+  ** sqlite3BtreeOrigPreviousFast fast/slow, sqlite3BtreeOrigPayloadFetchWithSize
+  ** both nSize==0 and nSize!=0, and OP_IdxGT/OP_IdxLT/OP_IdxGE/OP_IdxLE). */
+  checkI64("w5: mem idx fwd",
+    dlQueryInt64(memDb, "SELECT count(*) FROM tm WHERE k>=10 AND k<=80;", -1), 568);
+  check("w5: mem idx interior next",
+    dlQueryInt64(memDb,
+      "SELECT sum(length(v)) FROM tm INDEXED BY tm_k WHERE k>=0 AND k<=99;", -1)>0);
+  checkI64("w5: mem idx rev",
+    dlQueryInt64(memDb,
+      "SELECT sum(k) FROM (SELECT k, v FROM tm WHERE k>=10 AND k<=80 ORDER BY k DESC, v DESC);", -1),
+    dlQueryInt64(memDb, "SELECT sum(k) FROM tm WHERE k>=10 AND k<=80;", -1));
+  /* Overflow payload read + OP_Column on :memory: orig table. */
+  checkI64("w5: mem overflow",
+    dlQueryInt64(memDb, "SELECT sum(length(big)) FROM tm WHERE id%50=0;", -1),
+    16 * 9000);
+
+  /* Mid-scan mutation on :memory: table: invalidates *pCursorState so
+  ** doltliteVdbeCursorHasMoved sees *pState != CURSOR_VALID and restores,
+  ** and sqlite3BtreeOrigNextFast / PreviousFast see eState != CURSOR_VALID. */
+  rc = sqlite3_prepare_v2(memDb, "SELECT id, k, v FROM tm ORDER BY id;", -1, &pScan, 0);
+  check("w5: mem moved prep", rc==SQLITE_OK);
+  if( pScan ){
+    cnt = 0;
+    while( sqlite3_step(pScan)==SQLITE_ROW ){
+      i64 id = sqlite3_column_int64(pScan, 0);
+      cnt++;
+      if( id==10 ){
+        /* Delete current + insert rows to force page split / cursor save. */
+        check("w5: mem moved mutate", dlExecSql(memDb,
+          "DELETE FROM tm WHERE id=10;"
+          "INSERT INTO tm VALUES(10001, 5, 'extra', zeroblob(4096));"
+        )==SQLITE_OK);
+      }
+    }
+    sqlite3_finalize(pScan);
+    check("w5: mem moved count", cnt>=799);
+  }
+
+  /* Mid-scan mutation during reverse scan (OP_Prev with moved cursor). */
+  rc = sqlite3_prepare_v2(memDb, "SELECT id, k FROM tm ORDER BY id DESC;", -1, &pRev, 0);
+  check("w5: mem rev moved prep", rc==SQLITE_OK);
+  if( pRev ){
+    cnt = 0;
+    while( sqlite3_step(pRev)==SQLITE_ROW ){
+      i64 id = sqlite3_column_int64(pRev, 0);
+      cnt++;
+      if( id==500 ){
+        check("w5: mem rev mutate", dlExecSql(memDb,
+          "DELETE FROM tm WHERE id=500;")==SQLITE_OK);
+      }
+    }
+    sqlite3_finalize(pRev);
+    check("w5: mem rev count", cnt>=798);
+  }
+
+  /* Shared-cache :memory: URI -> p->sharable != 0 -> sqlite3BtreeOrigHeadCursor
+  ** returns 0 -> exercises pCursorState==0 & pOrigCur==0 fallback paths! */
+  rc = sqlite3_open_v2(
+    "file:w5_shared_mem?mode=memory&cache=shared", &shDb,
+    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI
+      | SQLITE_OPEN_SHAREDCACHE, 0);
+  check("w5: open shared-cache mem", rc==SQLITE_OK && shDb!=0);
+  if( shDb ){
+    check("w5: shared setup", dlExecSql(shDb,
+      "CREATE TABLE ts(id INTEGER PRIMARY KEY, a INT, b TEXT);"
+      "CREATE INDEX ts_a ON ts(a);"
+      "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) "
+      "INSERT INTO ts SELECT i, i%25, printf('row_%d', i) FROM c;"
+    )==SQLITE_OK);
+    sum = dlQueryInt64(shDb,
+      "SELECT sum(length(b)) FROM ts WHERE a>=5 AND a<=15;", -1);
+    check("w5: shared fwd idx", sum>0);
+    sum = dlQueryInt64(shDb,
+      "SELECT count(*) FROM (SELECT a, b FROM ts WHERE a>=5 AND a<=15 ORDER BY a DESC);", -1);
+    checkI64("w5: shared rev idx", sum, 88);
+    sqlite3_close(shDb);
+  }
+
+  sqlite3_close(memDb);
+}
+
+static void testWave5VdbeEphemeralAndOpColumn(void){
+  char zDb[256];
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+  int oldLimit;
+  int oomHit = 0;
+  int i;
+
+  testWave5OrigMultiPageAndMoved();
+
+  snprintf(zDb, sizeof(zDb), "%s/prolly_scan_w5_vdbe_%d.db",
+           DOLTLITE_TEST_TMPDIR, (int)getpid());
+  dlTestRemoveDb(zDb);
+  check("w5: open prolly db", sqlite3_open(zDb, &db)==SQLITE_OK);
+  if( !db ) return;
+
+  check("w5: prolly setup", dlExecSql(db,
+    "CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT, b INT, r REAL, s TEXT);"
+    "CREATE INDEX t1_a ON t1(a);"
+    "CREATE INDEX t1_b ON t1(b);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<400) "
+    "INSERT INTO t1 SELECT i, (i*13)%60, (i*29)%60, i*1.25, printf('s_%04d', i) FROM c;"
+    "CREATE TABLE t2(x INT, y INT, z TEXT);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<120) "
+    "INSERT INTO t2 SELECT i%40, i, printf('t2_%03d', i) FROM c;"
+  )==SQLITE_OK);
+
+  /* 1. OP_OpenAutoindex + OP_IdxGT/OP_Column/OP_Next on OR-index & unindexed join. */
+  checkI64("w5: orindex count",
+    dlQueryInt64(db,
+      "SELECT count(*) FROM t1 WHERE (a BETWEEN 5 AND 20) OR (b BETWEEN 10 AND 25);", -1),
+    dlQueryInt64(db,
+      "SELECT count(*) FROM t1 WHERE +(a BETWEEN 5 AND 20) OR +(b BETWEEN 10 AND 25);", -1));
+  checkI64("w5: autoindex join",
+    dlQueryInt64(db,
+      "SELECT count(*) FROM t1 JOIN t2 ON t1.a = t2.x WHERE t1.id<=200;", -1),
+    dlQueryInt64(db,
+      "SELECT count(*) FROM t1 JOIN t2 ON +t1.a = +t2.x WHERE t1.id<=200;", -1));
+
+  /* 2. OP_OpenDup (materialized CTE self-join) + OP_NullRow (LEFT JOIN) +
+  **    OP_OpenEphemeral reuse (correlated IN subquery) + OP_OpenPseudo (ORDER BY). */
+  check("w5: opendup plan",
+    explainHasOpcode(db,
+      "WITH m AS MATERIALIZED (SELECT id, a, s FROM t1 WHERE id<=40) "
+      "SELECT count(*) FROM m m1 LEFT JOIN m m2 ON m1.a=m2.a+50;",
+      "OpenDup")>=0);
+  checkI64("w5: opendup + nullrow",
+    dlQueryInt64(db,
+      "WITH m AS MATERIALIZED (SELECT id, a, s FROM t1 WHERE id<=40) "
+      "SELECT count(*) FROM m m1 LEFT JOIN m m2 ON m1.a=m2.a+50;", -1),
+    40);
+  /* Force OP_NullRow creating a fresh null pseudo-cursor (pC==0 path). */
+  checkI64("w5: nullrow unopened",
+    dlQueryInt64(db,
+      "SELECT count(*) FROM t2 LEFT JOIN t1 ON 0 WHERE t1.s IS NULL;", -1),
+    120);
+  check("w5: nullrow empty agg",
+    queryIsNull(db, "SELECT s FROM (SELECT max(a), s FROM t1 WHERE 0);")==1);
+  checkI64("w5: ephem reuse",
+    dlQueryInt64(db,
+      "SELECT count(*) FROM t2 WHERE x IN (SELECT a FROM t1 WHERE b=t2.x%20);", -1),
+    dlQueryInt64(db,
+      "SELECT count(*) FROM t2 WHERE EXISTS (SELECT 1 FROM t1 WHERE a=t2.x AND b=t2.x%20);", -1));
+
+  /* 3. Prolly cursor mid-scan mutation: triggers *pCursorState != CURSOR_VALID
+  **    on a Prolly BtCursor! */
+  rc = sqlite3_prepare_v2(db, "SELECT id, a, s FROM t1 ORDER BY id;", -1, &pStmt, 0);
+  check("w5: prolly moved prep", rc==SQLITE_OK);
+  if( pStmt ){
+    i64 seen = 0;
+    while( sqlite3_step(pStmt)==SQLITE_ROW ){
+      i64 id = sqlite3_column_int64(pStmt, 0);
+      seen++;
+      if( id==25 ){
+        check("w5: prolly moved del",
+          dlExecSql(db, "DELETE FROM t1 WHERE id IN (25, 26);")==SQLITE_OK);
+      }
+    }
+    sqlite3_finalize(pStmt);
+    checkI64("w5: prolly moved seen", seen, 399);
+    /* Re-read remaining rows (398 left). */
+    checkI64("w5: prolly after del",
+      dlQueryInt64(db, "SELECT count(*) FROM t1;", -1), 398);
+  }
+
+  /* 4. Outlined doltliteColumnSorterDirect: hit (INT/TEXT) + fallbacks
+  **    (REAL t==7, small SQLITE_LIMIT_LENGTH, overflow, and OOM). */
+  checkI64("w5: sorter direct int",
+    dlQueryInt64(db, "SELECT count(*) FROM (SELECT a FROM t1 ORDER BY a);", -1), 398);
+  checkI64("w5: sorter direct text",
+    dlQueryInt64(db, "SELECT count(*) FROM (SELECT s FROM t1 ORDER BY s);", -1), 398);
+  checkI64("w5: sorter direct real fallback",
+    dlQueryInt64(db, "SELECT count(*) FROM (SELECT r FROM t1 ORDER BY r);", -1), 398);
+
+  /* Overflow + SQLITE_LIMIT_LENGTH fallback inside doltliteColumnSorterDirect. */
+  check("w5: big sorter table", dlExecSql(db,
+    "CREATE TEMP TABLE tbig(s TEXT);"
+    "INSERT INTO tbig VALUES(printf('%09000d', 1)), (printf('%09000d', 2));"
+    "CREATE TABLE tlim(s TEXT);"
+    "INSERT INTO tlim VALUES('abcdefghijkl'), ('mnopqrstuvwx');"
+  )==SQLITE_OK);
+  checkI64("w5: sorter direct overflow fallback",
+    dlQueryInt64(db, "SELECT count(*) FROM (SELECT s FROM tbig ORDER BY s);", -1), 2);
+
+  /* With limit=16 set after prepare, 16-6=10 < strlen(12) so doltliteColumnSorterDirect
+  ** falls back to normal OP_Column -> MakeRecord -> SorterInsert (record fits in 16B). */
+  rc = sqlite3_prepare_v2(db, "SELECT s FROM tlim ORDER BY s;", -1, &pStmt, 0);
+  check("w5: sorter direct limit prep", rc==SQLITE_OK && pStmt!=0);
+  if( pStmt ){
+    int nRow = 0;
+    oldLimit = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16);
+    while( sqlite3_step(pStmt)==SQLITE_ROW ) nRow++;
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, oldLimit);
+    sqlite3_finalize(pStmt);
+    check("w5: sorter direct limit fallback", nRow==2);
+  }
+
+  /* Trigger OOM inside doltliteColumnSorterDirect -> sqlite3VdbeSorterWriteSingleField
+  ** by preparing first, then failing allocations during step on a large sort. */
+  check("w5: big sort for oom", dlExecSql(db,
+    "CREATE TABLE tsoom(s TEXT);"
+    "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<2000) "
+    "INSERT INTO tsoom SELECT printf('oom_row_%04d_%0100d', i, i) FROM c;"
+  )==SQLITE_OK);
+  for(i=1; i<=60; i++){
+    sqlite3_stmt *pS = 0;
+    if( sqlite3_prepare_v2(db, "SELECT s FROM tsoom ORDER BY s;", -1, &pS, 0)==SQLITE_OK ){
+      gFailNextAlloc = i;
+      while( (rc = sqlite3_step(pS))==SQLITE_ROW ){}
+      gFailNextAlloc = 0;
+      if( rc==SQLITE_NOMEM ) oomHit = 1;
+      sqlite3_finalize(pS);
+    }
+  }
+  check("w5: sorter direct oom handled", oomHit==1);
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -3089,6 +3343,7 @@ int main(void){
   testWave4DiffRecordsFastPath();
   testWave4NodeSearchBlobAndInt();
   testWave4OrigBtreeSortKeyCacheAndAnalyze();
+  testWave5VdbeEphemeralAndOpColumn();
 
   return dlTestSummary();
 }
