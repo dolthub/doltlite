@@ -348,6 +348,66 @@ static void testReinsertDeleteOom(void){
     }
   }
 
+  /* Zero-copy heap-value undo OOM: transferring e->pVal to undo uses zero
+  ** allocations, so failing alloc #1 hits replaceEntryValue and popUndoRec
+  ** must restore e->pVal, nVal, nValAlloc, bValHeap, and mm->nBytes intact. */
+  {
+    u8 *pBig1 = (u8*)sqlite3_malloc(70000);
+    u8 *pBig2 = (u8*)sqlite3_malloc(72000);
+    check("alloc big payloads for undo oom", pBig1!=0 && pBig2!=0);
+    if( pBig1 && pBig2 ){
+      u8 *pOrigPtr;
+      i64 nBytesBefore;
+      memset(pBig1, 0x31, 70000);
+      memset(pBig2, 0x42, 72000);
+      prollyMutMapInitMode(&mm, 1, 0);
+      check("zcopy-oom seed key 1",
+            prollyMutMapInsert(&mm, 0, 0, 1, pBig1, 70000)==SQLITE_OK);
+      check("zcopy-oom seed key 2",
+            prollyMutMapInsert(&mm, 0, 0, 2, smallVal, sizeof(smallVal))==SQLITE_OK);
+      prollyMutMapPushSavepoint(&mm, 1);
+      /* Fail undo-array realloc before transfer touches entry 1. */
+      e = 0;
+      check("zcopy-oom find key 1",
+            prollyMutMapFindRc(&mm, 0, 0, 1, &e)==SQLITE_OK && e && e->bValHeap==1);
+      pOrigPtr = e->pVal;
+      nBytesBefore = prollyMutMapBytes(&mm);
+      oomFailCountdown = 1;
+      rc = prollyMutMapInsert(&mm, 0, 0, 1, pBig2, 72000);
+      oomFailCountdown = 0;
+      check("zcopy-oom undo-array grow NOMEM", rc==SQLITE_NOMEM);
+      check("zcopy-oom undo-array NOMEM preserves entry",
+            e->pVal==pOrigPtr && e->nVal==70000 && e->nValAlloc==70000
+            && e->bValHeap==1 && mm.nUndo==0
+            && prollyMutMapBytes(&mm)==nBytesBefore);
+      /* Warm undo array via key 2, then fail replaceEntryValue on key 1. */
+      check("zcopy-oom warm undo array",
+            prollyMutMapInsert(&mm, 0, 0, 2, otherVal, sizeof(otherVal))==SQLITE_OK);
+      undoBefore = mm.nUndo;
+      nBytesBefore = prollyMutMapBytes(&mm);
+      oomFailCountdown = 1;
+      rc = prollyMutMapInsertGetEntry(&mm, 0, 0, 1, pBig2, 72000, &out);
+      oomFailCountdown = 0;
+      check("zcopy-oom replace NOMEM", rc==SQLITE_NOMEM && out==0);
+      check("zcopy-oom replace NOMEM restores transferred heap buffer",
+            e->pVal==pOrigPtr && e->nVal==70000 && e->nValAlloc==70000
+            && e->bValHeap==1 && mm.nUndo==undoBefore
+            && prollyMutMapBytes(&mm)==nBytesBefore
+            && memcmp(e->pVal, pBig1, 70000)==0);
+      /* Fail copyEntryData large-value malloc on new key 3. */
+      nBytesBefore = prollyMutMapBytes(&mm);
+      oomFailCountdown = 1;
+      rc = prollyMutMapInsert(&mm, 0, 0, 3, pBig2, 72000);
+      oomFailCountdown = 0;
+      check("zcopy-oom copyEntryData large value NOMEM", rc==SQLITE_NOMEM);
+      check("zcopy-oom copyEntryData NOMEM preserves count and bytes",
+            mm.nEntries==2 && prollyMutMapBytes(&mm)==nBytesBefore);
+      prollyMutMapFree(&mm);
+    }
+    sqlite3_free(pBig1);
+    sqlite3_free(pBig2);
+  }
+
   check("oom test releases all allocations", sqlite3_memory_used()==nBefore);
   check("shutdown oom allocator", sqlite3_shutdown()==SQLITE_OK);
   check("restore oom allocator",
@@ -623,10 +683,12 @@ static void testArenaPoolingAndOversize(void){
   memset(huge, 0x7c, 70000);
 
   prollyMutMapInitMode(&mm, 1, 0);
-  /* First insert is oversized (> MUTMAP_ARENA_MAX/4): must not pin pArena. */
+  /* Oversized values (> MUTMAP_ARENA_MAX/4) go directly to heap so savepoint
+  ** undo can transfer ownership zero-copy and never pin pArena. */
   check("oversize first insert",
         prollyMutMapInsert(&mm, 0, 0, 1, huge, 70000)==SQLITE_OK);
-  check("oversize goes to pBigArena", mm.pBigArena!=0 && mm.pArena==0);
+  check("oversize value goes to heap without pinning pArena",
+        mm.bHasValHeap==1 && mm.pArena==0 && mm.pBigArena==0);
 
   /* Next 600 inserts of 1080B must pool into growing blocks up to 262144. */
   for(i=2; i<=601; i++){
@@ -650,6 +712,13 @@ static void testArenaPoolingAndOversize(void){
           prollyMutMapInsert(&mm, 0, 0, 602, huge, 70000)==SQLITE_OK);
     check("second oversize leaves pArena head intact", mm.pArena==pHeadBefore);
   }
+  prollyMutMapFree(&mm);
+
+  /* Oversized blob keys (> MUTMAP_ARENA_MAX/4) still use pBigArena. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  check("oversize blob key insert",
+        prollyMutMapInsert(&mm, huge, 70000, 0, row, 16)==SQLITE_OK);
+  check("oversize blob key goes to pBigArena", mm.pBigArena!=0 && mm.pArena==0);
   prollyMutMapFree(&mm);
   sqlite3_free(huge);
   check("arena pooling frees all memory", sqlite3_memory_used()==nMemBefore);
@@ -1258,6 +1327,173 @@ static void testDeleteVerifyTrackingAndO1Verify(void){
   chunkStoreClose(&cs);
 }
 
+static i64 mutmapExactBytes(const ProllyMutMap *mm){
+  i64 n = 0;
+  int i;
+  for(i=0; i<mm->nEntries; i++){
+    n += (i64)mm->aEntries[i].nKey + (i64)mm->aEntries[i].nVal
+       + (i64)sizeof(ProllyMutMapEntry);
+  }
+  for(i=0; i<mm->nUndo; i++){
+    if( mm->aUndo[i].prevVal ) n += (i64)mm->aUndo[i].nPrevVal;
+  }
+  return n;
+}
+
+static void testSavepointZeroCopyAndBytes(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  u8 *pBuf;
+  sqlite3_int64 nMemBase, nMemAfterFirst;
+  i64 nBytesAfterFirst;
+  int round, i;
+  const int nRows = 16;
+  const int nValSz = 70000;
+
+  pBuf = (u8*)sqlite3_malloc(nValSz + 4096);
+  check("zcopy alloc buf", pBuf!=0);
+  if( !pBuf ) return;
+  nMemBase = sqlite3_memory_used();
+
+  prollyMutMapInitMode(&mm, 1, 0);
+  prollyMutMapPushSavepoint(&mm, 1);
+  for(i=1; i<=nRows; i++){
+    memset(pBuf, (u8)i, (size_t)nValSz);
+    check("zcopy initial insert",
+          prollyMutMapInsert(&mm, 0, 0, i, pBuf, nValSz)==SQLITE_OK);
+  }
+  prollyMutMapReleaseSavepoint(&mm, 1);
+  nBytesAfterFirst = prollyMutMapBytes(&mm);
+  nMemAfterFirst = sqlite3_memory_used();
+  check("zcopy exact bytes after initial insert",
+        nBytesAfterFirst==mutmapExactBytes(&mm));
+
+  /* Repeated large-value UPDATEs inside savepoints must transfer e->pVal
+  ** zero-copy into undo and keep mm->nBytes and heap usage bounded. */
+  for(round=1; round<=10; round++){
+    int curSz = nValSz + (round % 3) * 1024;
+    prollyMutMapPushSavepoint(&mm, 1);
+    for(i=1; i<=nRows; i++){
+      u8 *pOldVal;
+      check("zcopy find row",
+            prollyMutMapFindRc(&mm, 0, 0, i, &e)==SQLITE_OK && e!=0);
+      pOldVal = e->pVal;
+      check("zcopy row is heap backed", e->bValHeap==1 && pOldVal!=0);
+      memset(pBuf, (u8)(round * 17 + i), (size_t)curSz);
+      check("zcopy update row",
+            prollyMutMapInsert(&mm, 0, 0, i, pBuf, curSz)==SQLITE_OK);
+      check("zcopy undo stole exact pointer",
+            mm.nUndo==i && mm.aUndo[i-1].prevVal==pOldVal
+            && e->pVal!=pOldVal && e->bValHeap==1);
+      check("zcopy exact bytes during update",
+            prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    }
+    prollyMutMapReleaseSavepoint(&mm, 1);
+    check("zcopy undo empty after release", mm.nUndo==0);
+    check("zcopy exact bytes after release",
+          prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy bytes bounded after release",
+          prollyMutMapBytes(&mm)<=nBytesAfterFirst + (i64)nRows * 2048);
+    check("zcopy memory bounded after release",
+          sqlite3_memory_used()<=nMemAfterFirst + (sqlite3_int64)nRows * 4096);
+  }
+
+  /* Savepoint rollback restores exact bytes and heap payloads. */
+  {
+    i64 nBytesBeforeSp = prollyMutMapBytes(&mm);
+    prollyMutMapPushSavepoint(&mm, 1);
+    for(i=1; i<=nRows; i++){
+      memset(pBuf, 0xee, (size_t)(nValSz + 2048));
+      check("zcopy rb update",
+            prollyMutMapInsert(&mm, 0, 0, i, pBuf, nValSz + 2048)==SQLITE_OK);
+    }
+    memset(pBuf, 0xdd, (size_t)nValSz);
+    check("zcopy rb insert new row",
+          prollyMutMapInsert(&mm, 0, 0, 999, pBuf, nValSz)==SQLITE_OK);
+    check("zcopy rb bytes before rollback",
+          prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy rollback sp1",
+          prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+    check("zcopy bytes restored exactly after rollback",
+          prollyMutMapBytes(&mm)==nBytesBeforeSp
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy row 1 content restored",
+          prollyMutMapFindRc(&mm, 0, 0, 1, &e)==SQLITE_OK
+          && e && e->bValHeap==1 && e->pVal[0]==(u8)(10 * 17 + 1));
+    check("zcopy new row removed",
+          prollyMutMapFindRc(&mm, 0, 0, 999, &e)==SQLITE_OK && e==0);
+  }
+
+  /* Delete of heap-backed entry inside and outside savepoints, shrinking
+  ** replace, empty replace, and nested savepoint release/rollback. */
+  {
+    u8 *pDelPtr;
+    i64 nBytesBeforeDel = prollyMutMapBytes(&mm);
+    prollyMutMapPushSavepoint(&mm, 1);
+    check("zcopy find row 2 for sp delete",
+          prollyMutMapFindRc(&mm, 0, 0, 2, &e)==SQLITE_OK && e && e->bValHeap==1);
+    pDelPtr = e->pVal;
+    check("zcopy sp delete transfers ptr",
+          prollyMutMapDelete(&mm, 0, 0, 2)==SQLITE_OK
+          && mm.nUndo==1 && mm.aUndo[0].prevVal==pDelPtr
+          && e->bValHeap==0 && e->nVal==0
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy rollback sp delete",
+          prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+    check("zcopy sp delete rollback restores bytes and val",
+          prollyMutMapBytes(&mm)==nBytesBeforeDel
+          && prollyMutMapFindRc(&mm, 0, 0, 2, &e)==SQLITE_OK
+          && e && e->op==PROLLY_EDIT_INSERT && e->bValHeap==1
+          && e->pVal==pDelPtr);
+
+    /* Nested savepoint: push 1 -> push 2 -> update -> release 1 directly
+    ** (exercises non-shortcut target==0 release) and push 1 -> push 2 ->
+    ** update -> release 2 -> rollback 1. */
+    prollyMutMapPushSavepoint(&mm, 1);
+    memset(pBuf, 0xaa, 100);
+    check("zcopy shrink replace in sp1",
+          prollyMutMapInsert(&mm, 0, 0, 3, pBuf, 100)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    prollyMutMapPushSavepoint(&mm, 2);
+    check("zcopy empty replace in sp2",
+          prollyMutMapInsert(&mm, 0, 0, 3, 0, 0)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    prollyMutMapReleaseSavepoint(&mm, 2);
+    check("zcopy bytes after nested release 2",
+          prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy rollback outer sp1",
+          prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+    check("zcopy bytes restored after nested rollback",
+          prollyMutMapBytes(&mm)==nBytesBeforeDel
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+
+    prollyMutMapPushSavepoint(&mm, 1);
+    prollyMutMapPushSavepoint(&mm, 2);
+    memset(pBuf, 0xbb, (size_t)nValSz);
+    check("zcopy update at sp2",
+          prollyMutMapInsert(&mm, 0, 0, 4, pBuf, nValSz)==SQLITE_OK);
+    prollyMutMapReleaseSavepoint(&mm, 1);
+    check("zcopy general target==0 release frees undo and adjusts bytes",
+          mm.nUndo==0 && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+
+    /* Delete outside savepoint frees heap buffer and adjusts nBytes. */
+    check("zcopy non-sp delete heap entry",
+          prollyMutMapDelete(&mm, 0, 0, 4)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy non-sp replace with empty value",
+          prollyMutMapInsert(&mm, 0, 0, 5, 0, 0)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    memset(pBuf, 0xcc, 32);
+    check("zcopy non-sp shrink heap value",
+          prollyMutMapInsert(&mm, 0, 0, 6, pBuf, 32)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+  }
+
+  prollyMutMapFree(&mm);
+  check("zcopy frees all memory", sqlite3_memory_used()==nMemBase);
+  sqlite3_free(pBuf);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -1268,6 +1504,7 @@ int main(void){
   testOverflowBounds();
   testLazyHashTransitionAndClear();
   testArenaPoolingAndOversize();
+  testSavepointZeroCopyAndBytes();
   testNInsertsAndLazyOrder();
   testIdentityOrderGapAndInlineStorage();
   testTwoLevelBlocksRandom50k(1);
