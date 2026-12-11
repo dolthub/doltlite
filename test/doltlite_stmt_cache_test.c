@@ -495,12 +495,216 @@ static void test_mru_fast_match_and_hex_lut(void){
   check("mru_close", sqlite3_close(db)==SQLITE_OK);
 }
 
+static int g_custom_fn_val = 100;
+
+static void testZeroParamFn(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  (void)argc; (void)argv;
+  sqlite3_result_int(ctx, g_custom_fn_val);
+}
+
+static void test_zero_param_and_prepare_paths(void){
+  sqlite3 *db = 0;
+  sqlite3_stmt *s1 = 0, *s2 = 0;
+  const char *zTail = 0;
+  char *zExp = 0;
+  char *zErr = 0;
+  int rc, i;
+
+  printf("--- Test 6: Exact-SQL (nParams==0) caching & single-checkout prepare paths ---\n");
+
+  /* Pure 0-literal connection: allocates cache via stmtCacheQuickEligible
+  ** even with zero digits or quotes in any statement. */
+  check("zp_open_pure", dlOpenDb(":memory:", &db, 0)==SQLITE_OK);
+  check("zp_create_pure", dlExecSql(db, "CREATE TABLE zt(a TEXT);")==SQLITE_OK);
+  check("zp_pure_1", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM zt"), "0")==0);
+  check("zp_pure_2", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM zt"), "0")==0);
+  check("zp_pure_3", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM zt"), "0")==0);
+  check("zp_pure_4", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM zt;"), "0")==0);
+  check("zp_close_pure", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("zp_open", dlOpenDb(":memory:", &db, 0)==SQLITE_OK);
+  check("zp_schema", dlExecSql(db,
+    "CREATE TABLE zt(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO zt VALUES(1,'one'),(2,'two');"
+    "CREATE TABLE zlog(n INTEGER);"
+    "CREATE TABLE ztrig(v TEXT);"
+    "CREATE TRIGGER zt_ai AFTER INSERT ON ztrig BEGIN INSERT INTO zlog VALUES(1); END;")==SQLITE_OK);
+
+  /* Warm 0-param numeric/real queries via sqlite3_exec (1st=seen, 2nd=store, 3rd+=MRU hit) */
+  for(i=0; i<5; i++){
+    check("zp_exec_int", sqlite3_exec(db, "SELECT 1, 12, 123, 1234", 0, 0, 0)==SQLITE_OK);
+    check("zp_exec_real", sqlite3_exec(db, "SELECT 1.0, 1.25, 2.5", 0, 0, 0)==SQLITE_OK);
+  }
+
+  /* Verify sqlite3_sql, sqlite3_expanded_sql, pzTail, bind count, column names on 0-param hit */
+  {
+    const char *zMulti = "SELECT 1, 12, 123, 1234; SELECT 9, 8, 7;";
+    check("zp_prep_multi", sqlite3_prepare_v2(db, zMulti, -1, &s1, &zTail)==SQLITE_OK && s1!=0);
+    check("zp_sql_exact", strcmp(sqlite3_sql(s1), "SELECT 1, 12, 123, 1234;")==0);
+    check("zp_tail_exact", zTail!=0 && strcmp(zTail, " SELECT 9, 8, 7;")==0);
+    zExp = sqlite3_expanded_sql(s1);
+    check("zp_exp_exact", zExp!=0 && strcmp(zExp, "SELECT 1, 12, 123, 1234;")==0);
+    sqlite3_free(zExp);
+    check("zp_param_cnt", sqlite3_bind_parameter_count(s1)==0);
+    check("zp_bind_range", sqlite3_bind_int(s1, 1, 7)==SQLITE_RANGE);
+    check("zp_step_ok", sqlite3_step(s1)==SQLITE_ROW
+          && sqlite3_column_int(s1, 0)==1
+          && sqlite3_column_int(s1, 3)==1234
+          && strcmp(sqlite3_column_name(s1, 2), "123")==0);
+    /* Concurrent identical 0-param checkout while s1 is inUse */
+    check("zp_conc_prep", sqlite3_prepare_v2(db, "   SELECT 1, 12, 123, 1234;", -1, &s2, 0)==SQLITE_OK);
+    check("zp_conc_sql", strcmp(sqlite3_sql(s2), "   SELECT 1, 12, 123, 1234;")==0);
+    check("zp_conc_step", sqlite3_step(s2)==SQLITE_ROW && sqlite3_column_int(s2, 1)==12);
+    check("zp_conc_fin", sqlite3_finalize(s2)==SQLITE_OK);
+    check("zp_multi_fin", sqlite3_finalize(s1)==SQLITE_OK);
+  }
+
+  /* Leading whitespace hit on MRU, prefix non-match, and bounded nBytes */
+  check("zp_lead_ws", sqlite3_prepare_v2(db, "  SELECT 1, 12, 123, 1234", -1, &s1, 0)==SQLITE_OK);
+  check("zp_lead_ws_sql", strcmp(sqlite3_sql(s1), "  SELECT 1, 12, 123, 1234")==0);
+  check("zp_lead_ws_step", sqlite3_step(s1)==SQLITE_ROW && sqlite3_column_int(s1, 2)==123);
+  sqlite3_finalize(s1);
+
+  check("zp_prefix_nomatch", strcmp(dlQueryScalarText(db, "SELECT 1, 12, 123, 12345"), "1")==0);
+  check("zp_nbytes_prep", sqlite3_prepare_v2(db, "SELECT 1, 12, 123, 1234GARBAGE", 23, &s1, &zTail)==SQLITE_OK);
+  check("zp_nbytes_sql", strcmp(sqlite3_sql(s1), "SELECT 1, 12, 123, 1234")==0);
+  check("zp_nbytes_tail", zTail!=0 && strcmp(zTail, "GARBAGE")==0);
+  check("zp_nbytes_step", sqlite3_step(s1)==SQLITE_ROW && sqlite3_column_int(s1, 3)==1234);
+  sqlite3_finalize(s1);
+
+  /* MRU eviction (>4 distinct 0-param queries) -> set-associative hit & re-promotion */
+  for(i=0; i<3; i++){
+    check("zp_mru_q1", strcmp(dlQueryScalarText(db, "SELECT 101"), "101")==0);
+    check("zp_mru_q2", strcmp(dlQueryScalarText(db, "SELECT 102"), "102")==0);
+    check("zp_mru_q3", strcmp(dlQueryScalarText(db, "SELECT 103"), "103")==0);
+    check("zp_mru_q4", strcmp(dlQueryScalarText(db, "SELECT 104"), "104")==0);
+    check("zp_mru_q5", strcmp(dlQueryScalarText(db, "SELECT 105"), "105")==0);
+    check("zp_mru_q6", strcmp(dlQueryScalarText(db, "SELECT 106"), "106")==0);
+  }
+  /* Hit q1 again (evicted from 4-entry MRU, hit in 64-slot set-associative cache) */
+  check("zp_set_hit_q1", strcmp(dlQueryScalarText(db, "SELECT 101"), "101")==0);
+  check("zp_mru_hit_q1", strcmp(dlQueryScalarText(db, "SELECT 101"), "101")==0);
+
+  /* Schema change invalidation on 0-param cached statement */
+  for(i=0; i<3; i++){
+    check("zp_tbl_warm", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM zt"), "2")==0);
+  }
+  check("zp_prep_reprep", sqlite3_prepare_v2(db, "SELECT * FROM zt", -1, &s1, 0)==SQLITE_OK);
+  check("zp_reprep_cols1", sqlite3_column_count(s1)==2);
+  sqlite3_finalize(s1);
+  check("zp_prep_reprep2", sqlite3_prepare_v2(db, "SELECT * FROM zt", -1, &s1, 0)==SQLITE_OK);
+  check("zp_prep_reprep3", sqlite3_prepare_v2(db, "SELECT * FROM zt", -1, &s2, 0)==SQLITE_OK);
+  sqlite3_finalize(s1);
+  check("zp_alter_tbl", dlExecSql(db, "ALTER TABLE zt ADD COLUMN extra TEXT DEFAULT 'def'")==SQLITE_OK);
+  /* s2 was checked out before ALTER TABLE; stepping triggers reprepare cleanly */
+  check("zp_step_after_alter", sqlite3_step(s2)==SQLITE_ROW);
+  check("zp_cols_after_alter", sqlite3_column_count(s2)==3);
+  sqlite3_finalize(s2);
+  /* Idle cache flushed by ALTER TABLE; fresh query sees 3 columns */
+  check("zp_prep_after_alter", sqlite3_prepare_v2(db, "SELECT * FROM zt", -1, &s1, 0)==SQLITE_OK);
+  check("zp_cols_fresh", sqlite3_column_count(s1)==3);
+  sqlite3_finalize(s1);
+
+  /* Custom SQL function redefinition invalidates 0-param cache */
+  g_custom_fn_val = 100;
+  check("zp_fn_reg1", sqlite3_create_function(db, "ztestfn", 0, SQLITE_UTF8, 0, testZeroParamFn, 0, 0)==SQLITE_OK);
+  for(i=0; i<3; i++){
+    check("zp_fn_100", strcmp(dlQueryScalarText(db, "SELECT ztestfn()"), "100")==0);
+  }
+  g_custom_fn_val = 200;
+  check("zp_fn_reg2", sqlite3_create_function(db, "ztestfn", 0, SQLITE_UTF8, 0, testZeroParamFn, 0, 0)==SQLITE_OK);
+  check("zp_fn_200", strcmp(dlQueryScalarText(db, "SELECT ztestfn()"), "200")==0);
+
+  /* stmtCacheVdbeIsSafe filtering on 0-param statements:
+  ** DELETE FROM zt (OP_Clear), triggers (OP_Program), PRAGMA, tx, EXPLAIN. */
+  for(i=0; i<3; i++){
+    check("zp_del_all_exec", sqlite3_exec(db, "DELETE FROM zt", 0, 0, 0)==SQLITE_OK);
+    check("zp_ins_readd", dlExecSql(db, "INSERT INTO zt(id,v) VALUES(1,'a')")==SQLITE_OK);
+  }
+  check("zp_del_all_prep", sqlite3_prepare_v2(db, "DELETE FROM zt", -1, &s1, 0)==SQLITE_OK);
+  check("zp_del_all_step", sqlite3_step(s1)==SQLITE_DONE);
+  sqlite3_finalize(s1);
+
+  for(i=0; i<3; i++){
+    check("zp_trig_ins", sqlite3_exec(db, "INSERT INTO ztrig VALUES(NULL)", 0, 0, 0)==SQLITE_OK);
+  }
+  check("zp_trig_fired_3", strcmp(dlQueryScalarText(db, "SELECT count(*) FROM zlog"), "3")==0);
+
+  /* Bypassed statements & compile error fallback via sqlite3_exec (single checkout!) */
+  check("zp_tx_exec", sqlite3_exec(db, "BEGIN; SAVEPOINT sp1; RELEASE sp1; COMMIT;", 0, 0, 0)==SQLITE_OK);
+  check("zp_pragma_exec", sqlite3_exec(db, "PRAGMA table_info(zt);", 0, 0, 0)==SQLITE_OK);
+  check("zp_explain_exec", sqlite3_exec(db, "EXPLAIN SELECT 1, 12;", 0, 0, 0)==SQLITE_OK);
+  zErr = 0;
+  rc = sqlite3_exec(db, "SELECT v FROM no_such_table_zp WHERE id = 1", 0, 0, &zErr);
+  check("zp_err_exec_param", rc==SQLITE_ERROR && zErr!=0);
+  sqlite3_free(zErr);
+  /* Trigger 0-param compile error on 2nd attempt (after seen-once) via sqlite3_exec */
+  for(i=0; i<2; i++){
+    zErr = 0;
+    rc = sqlite3_exec(db, "SELECT v FROM no_such_table_zp", 0, 0, &zErr);
+    check("zp_err_exec_0p", rc==SQLITE_ERROR && zErr!=0);
+    sqlite3_free(zErr);
+  }
+
+  /* sqlite3_prepare (legacy), sqlite3_prepare_v3 (PERSISTENT / NO_VTAB), sqlite3_prepare16_v2 */
+  check("zp_legacy_prep", sqlite3_prepare(db, "SELECT 1, 12, 123, 1234", -1, &s1, 0)==SQLITE_OK);
+  check("zp_legacy_step", sqlite3_step(s1)==SQLITE_ROW && sqlite3_column_int(s1, 0)==1);
+  sqlite3_finalize(s1);
+
+  for(i=0; i<3; i++){
+    check("zp_v3_pers", sqlite3_prepare_v3(db, "SELECT 1, 12, 123, 1234", -1,
+                                           SQLITE_PREPARE_PERSISTENT, &s1, 0)==SQLITE_OK);
+    check("zp_v3_pers_step", sqlite3_step(s1)==SQLITE_ROW && sqlite3_column_int(s1, 1)==12);
+    sqlite3_finalize(s1);
+  }
+  check("zp_v3_novtab", sqlite3_prepare_v3(db, "SELECT 1, 12, 123, 1234", -1,
+                                           SQLITE_PREPARE_NO_VTAB, &s1, 0)==SQLITE_OK);
+  check("zp_v3_novtab_step", sqlite3_step(s1)==SQLITE_ROW && sqlite3_column_int(s1, 2)==123);
+  sqlite3_finalize(s1);
+
+  /* sqlite3_stmt_status resets cleanly across reused 0-param statements */
+  check("zp_status_1", sqlite3_prepare_v2(db, "SELECT 1, 12, 123, 1234", -1, &s1, 0)==SQLITE_OK);
+  check("zp_status_1_init", sqlite3_stmt_status(s1, SQLITE_STMTSTATUS_VM_STEP, 0)==0);
+  check("zp_status_1_step", sqlite3_step(s1)==SQLITE_ROW);
+  check("zp_status_1_gt0", sqlite3_stmt_status(s1, SQLITE_STMTSTATUS_VM_STEP, 0)>0);
+  sqlite3_finalize(s1);
+  check("zp_status_2", sqlite3_prepare_v2(db, "SELECT 1, 12, 123, 1234", -1, &s1, 0)==SQLITE_OK);
+  check("zp_status_2_reset", sqlite3_stmt_status(s1, SQLITE_STMTSTATUS_VM_STEP, 0)==0);
+  sqlite3_finalize(s1);
+
+  /* sqlite3_prepare16_v2 */
+  {
+    unsigned short zSql16[] = {'S','E','L','E','C','T',' ','4','2',0};
+    const void *zTail16 = 0;
+    for(i=0; i<3; i++){
+      check("zp_prep16", sqlite3_prepare16_v2(db, zSql16, -1, &s1, &zTail16)==SQLITE_OK);
+      check("zp_prep16_step", sqlite3_step(s1)==SQLITE_ROW && sqlite3_column_int(s1, 0)==42);
+      sqlite3_finalize(s1);
+    }
+  }
+
+  /* Hard heap limit OOM during template compile propagates SQLITE_NOMEM cleanly */
+  {
+    sqlite3_int64 prevLim = sqlite3_hard_heap_limit64(1);
+    s1 = 0;
+    rc = sqlite3_prepare_v2(db, "SELECT v FROM zt WHERE id = 999999", -1, &s1, 0);
+    sqlite3_hard_heap_limit64(prevLim);
+    check("zp_oom_nomem", rc==SQLITE_NOMEM && s1==0);
+  }
+
+  check("zp_close", sqlite3_close(db)==SQLITE_OK);
+}
+
 int main(void){
   test_basic_dml_and_literals();
   test_api_fidelity_and_concurrency();
   test_semantic_edge_cases();
   test_vc_invalidation_and_eviction();
   test_mru_fast_match_and_hex_lut();
+  test_zero_param_and_prepare_paths();
   printf("stmt_cache_test: %d passed, %d failed\n", nPass, nFail);
   return nFail ? 1 : 0;
 }
