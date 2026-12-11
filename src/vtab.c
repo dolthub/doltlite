@@ -13,6 +13,9 @@
 */
 #ifndef SQLITE_OMIT_VIRTUALTABLE
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_register.h"
+#endif
 
 /*
 ** Before a virtual table xCreate() or xConnect() method is invoked, the
@@ -710,6 +713,12 @@ int sqlite3VtabCallConnect(Parse *pParse, Table *pTab){
   /* Locate the required virtual table module */
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
+#ifdef DOLTLITE_PROLLY
+  if( pMod==0 && zMod && (zMod[0]=='d' || zMod[0]=='D')
+   && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
+    pMod = doltliteLazyModuleRegister(db, zMod);
+  }
+#endif
 
   if( !pMod ){
     const char *zModule = pTab->u.vtab.azArg[0];
@@ -782,6 +791,12 @@ int sqlite3VtabCallCreate(sqlite3 *db, int iDb, const char *zTab, char **pzErr){
   /* Locate the required virtual table module */
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
+#ifdef DOLTLITE_PROLLY
+  if( pMod==0 && zMod && (zMod[0]=='d' || zMod[0]=='D')
+   && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
+    pMod = doltliteLazyModuleRegister(db, zMod);
+  }
+#endif
 
   /* If the module has been registered and includes a Create method,
   ** invoke it now. If the module has not been registered, return an

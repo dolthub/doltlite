@@ -147,5 +147,13 @@ int csStoreHasAnyBranchTipOrAncestor(ChunkStore *pSrc,
                                      const ProllyHash *pSrcRefsHash,
                                      ChunkStore *pCand,
                                      const BranchRef *aBr, int nBr, int *pHas);
+int csTailCacheLookupOffset(const ChunkStore *cs,
+                            const DoltliteFileIdent *pIdent,
+                            i64 *piTailOff, i64 *piTailEnd);
+int csTailCacheAdopt(ChunkStore *cs, const DoltliteFileIdent *pIdent,
+                     i64 iTailOff, const u8 *aTail,
+                     const WalState *pStamp, int *pbAdopted);
+void csTailCachePublish(const ChunkStore *cs, const DoltliteFileIdent *pIdent,
+                        i64 iTailOff, const u8 *aTail);
 
 #endif /* CHUNK_STORE_INT_H */

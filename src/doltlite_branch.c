@@ -850,17 +850,16 @@ static void doltBranchFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 }
 
 
-int doltliteBranchRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_branch", -1,
-                                 doltBranchFunc);
-  if(rc==SQLITE_OK) rc = doltliteCreateCommandFunc(db, "dolt_checkout", -1,
-                                 doltCheckoutFunc);
-  if(rc==SQLITE_OK) rc = sqlite3_create_function(db, "active_branch", 0, SQLITE_UTF8, 0, activeBranchFunc, 0, 0);
-  if(rc==SQLITE_OK) rc = doltliteCreateCommandFunc(db, "dolt_connect_branch", 1,
-                                 doltConnectBranchFunc);
-  if(rc==SQLITE_OK) rc = doltliteBranchesRegister(db);
-  return rc;
+void doltliteBranchRegisterBuiltins(void){
+  static FuncDef aDef[4];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_branch", -1,
+                                     doltBranchFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_checkout", -1,
+                                     doltCheckoutFunc);
+  doltliteRegisterBuiltinScalarFunc(&aDef[2], "active_branch", 0,
+      SQLITE_UTF8, 0, activeBranchFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[3], "dolt_connect_branch", 1,
+                                     doltConnectBranchFunc);
 }
 
 /* Copies, because a fetch or push may reallocate the refs arrays. */

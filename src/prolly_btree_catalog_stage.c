@@ -2,6 +2,35 @@
 
 #include "prolly_btree_int.h"
 
+int schemaNameIsInternalAutoindex(const char *zName){
+  return zName && strncmp(zName, "sqlite_autoindex_", 17)==0;
+}
+
+u8 *buildSchemaCatalogRecord(
+  const char *zType,
+  const char *zName,
+  const char *zTblName,
+  i64 iRootpage,
+  const char *zSql,
+  int *pnOut
+){
+  DoltliteSerialValue aMem[5];
+  memset(aMem, 0, sizeof(aMem));
+  *pnOut = 0;
+  aMem[0].eType = SQLITE_TEXT;    aMem[0].p = zType;    aMem[0].n = (int)strlen(zType);
+  aMem[1].eType = SQLITE_TEXT;    aMem[1].p = zName;    aMem[1].n = (int)strlen(zName);
+  aMem[2].eType = SQLITE_TEXT;    aMem[2].p = zTblName; aMem[2].n = (int)strlen(zTblName);
+  aMem[3].eType = SQLITE_INTEGER; aMem[3].i = iRootpage;
+  if( zSql ){
+    aMem[4].eType = SQLITE_TEXT;
+    aMem[4].p = zSql;
+    aMem[4].n = (int)strlen(zSql);
+  }else{
+    aMem[4].eType = SQLITE_NULL;
+  }
+  return doltliteBuildRecord(aMem, 5, pnOut);
+}
+
 int doltliteDisjoinCatalogEntries(
   sqlite3 *db,
   struct TableEntry *aWorking, int nWorking,

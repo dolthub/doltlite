@@ -1867,19 +1867,15 @@ static void doltliteMigrateCommitFunc(
   sqlite3_result_text(context, zHex, -1, SQLITE_TRANSIENT);
 }
 
-int doltliteCommitCmdRegister(sqlite3 *db){
-  int rc = doltliteCreateCommandFunc(db, "dolt_commit", -1,
+void doltliteCommitCmdRegisterBuiltins(void){
+  static FuncDef aDef[3];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_commit", -1,
                                      doltliteCommitFunc);
-  if( rc==SQLITE_OK ) rc = doltliteSignRegister(db);
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateCommandFunc(db, "dolt_migrate_commit", 5,
-                                   doltliteMigrateCommitFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateCommandFunc(db, "dolt_commit_all", -1,
-                                   doltliteCommitAllFunc);
-  }
-  return rc;
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_commit_all", -1,
+                                     doltliteCommitAllFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[2], "dolt_migrate_commit", 5,
+                                     doltliteMigrateCommitFunc);
+  doltliteSignRegisterBuiltins();
 }
 
 #endif

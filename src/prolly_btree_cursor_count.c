@@ -678,7 +678,21 @@ static SQLITE_INLINE int cachedSortKeyCompare(
   UnpackedRecord *pIdxKey,
   int *pRes
 ){
-  int n = nKey<nProbe ? nKey : nProbe;
+  int n;
+  if( nProbe==9 && pProbe[0]==SORTKEY_NUM && nKey>=9 ){
+    if( pKey[0]!=SORTKEY_NUM ){
+      *pRes = pKey[0]<SORTKEY_NUM ? -1 : 1;
+      return SQLITE_OK;
+    }
+    {
+      u64 a = prollyLoadBE64(pKey + 1), b = prollyLoadBE64(pProbe + 1);
+      if( a!=b ){ *pRes = a<b ? -1 : 1; return SQLITE_OK; }
+    }
+    if( nKey>9 && !sortKeyByteStartsField(pKey[9]) ) return SQLITE_NOTFOUND;
+    pIdxKey->eqSeen = 1; *pRes = pIdxKey->default_rc;
+    return SQLITE_OK;
+  }
+  n = nKey<nProbe ? nKey : nProbe;
   if( n>=8 ){
     int off = 0;
     do{

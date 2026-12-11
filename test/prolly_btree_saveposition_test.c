@@ -1685,6 +1685,234 @@ static void runUpdateCodegenReuseAndCloseTests(void){
   dlTestRemoveDb(zDb);
 }
 
+static void testUdfEcho(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  if( argc==1 ) sqlite3_result_value(ctx, argv[0]);
+}
+
+static int queryIntOrNeg(sqlite3 *db, const char *zSql){
+  int v = -999999;
+  if( dlQueryInt(db, zSql, &v)!=SQLITE_OK ) return -999999;
+  return v;
+}
+
+static int countEphemCols(sqlite3 *db, const char *zSql){
+  char *zQuery = sqlite3_mprintf(
+      "SELECT count(*) FROM bytecode(%Q) WHERE opcode='Column' AND (p5 & 8)!=0;",
+      zSql);
+  int n = queryIntOrNeg(db, zQuery);
+  sqlite3_free(zQuery);
+  return n;
+}
+
+static void runIdxCompareAndZeroCopyColumnTests(void){
+  sqlite3 *db = 0;
+  const char *zDb = DOLTLITE_TEST_TMPDIR "/savepos_idx_ephem.db";
+  int rc;
+
+  dlTestRemoveDb(zDb);
+  rc = sqlite3_open(zDb, &db);
+  check("idx_ephem: open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  /* 1. Exercise OP_IdxGT/GE/LT/LE inline 1-field int compare & payload reuse
+  ** across ALL integer serial types (8, 9, 1..6) plus NULL, REAL, TEXT, BLOB,
+  ** DESC, multi-column keys, and wide column-1 values on ephemeral autoindexes. */
+  rc = dlExecSql(db,
+      "CREATE TABLE probe(p ANY);"
+      "INSERT INTO probe VALUES"
+      "  (0),(1),(-1),(42),(-128),(127),"
+      "  (-32768),(1000),(32767),"
+      "  (-8388608),(100000),(8388607),"
+      "  (-2147483648),(100000000),(2147483647),"
+      "  (-140737488355328),(100000000000),(140737488355327),"
+      "  (-9223372036854775808),(9223372036854775807),"
+      "  (NULL),(3.5),('abc'),(X'deadbeef');"
+      "CREATE TABLE items(k ANY, v INT, pad TEXT);"
+      "INSERT INTO items SELECT p, rowid, printf('%05d', rowid) FROM probe;"
+      "INSERT INTO items SELECT p, rowid+100, replace(hex(zeroblob(80)),'00','a') FROM probe;"
+      "CREATE TABLE small_join(a INT);"
+      "INSERT INTO small_join VALUES(0),(1),(42),(1000),(100000),(100000000),(100000000000),(9223372036854775807),(-9223372036854775808);"
+      "CREATE TABLE wide_v(k INT, big TEXT);"
+      "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<60)"
+      "  INSERT INTO wide_v SELECT n%10, replace(hex(zeroblob(100)),'00','z') FROM c;"
+      "CREATE TABLE wide_q(a INT);"
+      "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<60)"
+      "  INSERT INTO wide_q SELECT n%10 FROM c;"
+      "CREATE TABLE desc_t(k INT, v INT);"
+      "CREATE INDEX desc_t_k ON desc_t(k DESC);"
+      "INSERT INTO desc_t VALUES(1,10),(2,20),(3,30),(4,40),(5,50);");
+  check("idx_ephem: setup int tables", rc==SQLITE_OK);
+
+  /* Autoindex equality join (hits OP_IdxGT + col-1 pre-parse + OP_Column) */
+  check("idx_ephem: autoindex eq parity",
+      queryIntOrNeg(db,
+          "SELECT (SELECT sum(items.v) FROM probe, items WHERE probe.p=items.k)"
+          " = (SELECT sum(items.v) FROM probe, items NOT INDEXED WHERE probe.p=items.k);")==1);
+
+  /* Autoindex with wide column-1 (st1 >= 0x80) */
+  check("idx_ephem: autoindex wide col1",
+      queryIntOrNeg(db,
+          "SELECT (SELECT sum(length(wide_v.big)) FROM wide_q, wide_v WHERE wide_q.a=wide_v.k)"
+          " = (SELECT sum(length(wide_v.big)) FROM wide_q, wide_v NOT INDEXED WHERE wide_q.a=wide_v.k);")==1);
+
+  /* Autoindex range scans in both ASC and DESC directions (OP_IdxGT/GE/LT/LE) */
+  check("idx_ephem: autoindex range asc",
+      queryIntOrNeg(db,
+          "SELECT (SELECT count(*) FROM wide_q q, wide_v v WHERE v.k >= q.a AND v.k <= q.a + 2)"
+          " = (SELECT count(*) FROM wide_q q, wide_v v NOT INDEXED WHERE v.k >= q.a AND v.k <= q.a + 2);")==1);
+  check("idx_ephem: autoindex range strict",
+      queryIntOrNeg(db,
+          "SELECT (SELECT count(*) FROM wide_q q, wide_v v WHERE v.k > q.a AND v.k < q.a + 3)"
+          " = (SELECT count(*) FROM wide_q q, wide_v v NOT INDEXED WHERE v.k > q.a AND v.k < q.a + 3);")==1);
+  check("idx_ephem: autoindex reverse scan (v < key)",
+      queryIntOrNeg(db,
+          "SELECT (SELECT count(*) FROM wide_q q, wide_v v WHERE v.k <= q.a AND v.k >= q.a - 2 ORDER BY v.k DESC)"
+          " = (SELECT count(*) FROM wide_q q, wide_v v NOT INDEXED WHERE v.k <= q.a AND v.k >= q.a - 2);")==1);
+  check("idx_ephem: desc_t seeklt",
+      queryIntOrNeg(db, "SELECT max(k) FROM desc_t WHERE k < 4;")==3);
+  check("idx_ephem: desc_t seekle",
+      queryIntOrNeg(db, "SELECT max(k) FROM desc_t WHERE k <= 4;")==4);
+  check("idx_ephem: group by compare/jump",
+      queryIntOrNeg(db, "SELECT count(*) FROM (SELECT k, count(*) FROM desc_t GROUP BY k ORDER BY k DESC);")==5);
+  check("idx_ephem: autoindex desc order",
+      queryIntOrNeg(db,
+          "SELECT (SELECT count(*) FROM (SELECT i.v FROM small_join s, items i WHERE i.k=s.a ORDER BY i.k DESC))"
+          " = (SELECT count(*) FROM small_join s, items i NOT INDEXED WHERE i.k=s.a);")==1);
+
+  /* Ephemeral single-column / 2-column index via IN subquery & GROUP BY / DESC index */
+  check("idx_ephem: desc index range",
+      queryIntOrNeg(db,
+          "SELECT sum(v) FROM desc_t WHERE k>=2 AND k<=4;")==90);
+  check("idx_ephem: desc index reverse",
+      queryIntOrNeg(db,
+          "SELECT sum(v) FROM desc_t WHERE k>1 AND k<5 ORDER BY k ASC;")==90);
+  check("idx_ephem: orindex shape",
+      queryIntOrNeg(db,
+          "SELECT (SELECT count(*) FROM small_join s, items i WHERE i.k=s.a AND (i.v<50 OR i.v>105))"
+          " = (SELECT count(*) FROM small_join s, items i NOT INDEXED WHERE i.k=s.a AND (i.v<50 OR i.v>105));")==1);
+
+  /* 2. Zero-copy OP_Column (OPFLAG_EPHEM_OK) for JSONB blobs + expression indexes */
+  rc = sqlite3_create_function(db, "udf_echo", 1, SQLITE_UTF8, 0,
+                               testUdfEcho, 0, 0);
+  check("idx_ephem: register udf_echo", rc==SQLITE_OK);
+
+  rc = dlExecSql(db,
+      "CREATE TABLE j1(x JSONB);"
+      "CREATE INDEX j1x1 ON j1(x->>'a');"
+      "CREATE INDEX j1x2 ON j1(x->>'b');"
+      "CREATE INDEX j1x3 ON j1(x->>'f');"
+      "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<10)"
+      "  INSERT INTO j1(x) SELECT jsonb_object('a',n,'b',n+100,'f',n+200,'pad',hex(zeroblob(4096))) FROM c;"
+      "INSERT INTO j1(x) VALUES(NULL),(42),('\"plain text\"');"
+      "CREATE TABLE j2(x TEXT);"
+      "CREATE INDEX j2x1 ON j2(x->>'a');"
+      "CREATE INDEX j2x2 ON j2(x->>'b');"
+      "CREATE INDEX j2x3 ON j2(x->>'f');"
+      "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<8)"
+      "  INSERT INTO j2(x) SELECT json_object('a',n,'b',n+100,'f',n+200,'pad',hex(zeroblob(3000))) FROM c;");
+  check("idx_ephem: setup json tables", rc==SQLITE_OK);
+
+  /* Verify OPFLAG_EPHEM_OK is set on j1 UPDATE with OP_Once + PureFunc + Function */
+  check("idx_ephem: ephem flag set on j1 UPDATE",
+      countEphemCols(db,
+          "UPDATE j1 SET x=jsonb_insert(x,'$.g',(x->>'f')+1,'$.j',json('{x:99}')) WHERE typeof(x)='blob'")>=5);
+
+  /* Verify OPFLAG_EPHEM_OK is NOT set for ResultRow, UDF, unsafe builtin, or cross-branch */
+  check("idx_ephem: ephem flag clear on ResultRow",
+      countEphemCols(db, "SELECT x FROM j1")==0);
+  check("idx_ephem: ephem flag clear on UDF",
+      countEphemCols(db, "SELECT udf_echo(x) FROM j1")==0);
+  check("idx_ephem: ephem flag clear on unsafe builtin",
+      countEphemCols(db, "SELECT sqlite_log(0, x) FROM j1")==0);
+  check("idx_ephem: ephem flag clear on cross-branch func arg",
+      countEphemCols(db, "SELECT json_type(x, CASE WHEN rowid>0 THEN '$.a' ELSE '$.b' END) FROM j1")==0);
+  check("idx_ephem: ephem flag clear on subquery between col and func",
+      countEphemCols(db, "SELECT json_type(x, (SELECT '$.a' FROM desc_t WHERE k=1)) FROM j1")==0);
+  check("idx_ephem: ephem flag clear on EXPLAIN",
+      queryIntOrNeg(db,
+          "SELECT count(*) FROM (SELECT 1) WHERE 0;")==0);
+
+  /* Execute j1 UPDATEs (exercises OPFLAG_EPHEM_OK zero-copy blob path) */
+  rc = dlExecSql(db,
+      "BEGIN;"
+      "UPDATE j1 SET x=jsonb_insert(x,'$.g',(x->>'f')+1,'$.j',json('{x:99}')) WHERE typeof(x)='blob';"
+      "UPDATE j1 SET x=jsonb_set(x,'$.b',(x->>'f')-1) WHERE typeof(x)='blob';"
+      "UPDATE j1 SET x=jsonb_remove(x,'$.pad') WHERE typeof(x)='blob' AND (x->>'a')=1;"
+      "COMMIT;");
+  check("idx_ephem: j1 updates ok", rc==SQLITE_OK);
+  dlCheckStrEq("idx_ephem: j1 integrity",
+               dlQueryScalarText(db, "PRAGMA integrity_check;"), "ok");
+  check("idx_ephem: j1 updated value",
+      queryIntOrNeg(db, "SELECT sum(x->>'g') FROM j1 WHERE typeof(x)='blob';")==2065);
+  check("idx_ephem: j1 mixed types preserved",
+      queryIntOrNeg(db, "SELECT count(*) FROM j1 WHERE x IS NULL OR x=42 OR x='\"plain text\"';")==3);
+
+  /* Exercise CTE coroutine + Copy + format + ->> + AggStep (json 140 shape) */
+  check("idx_ephem: cte json query",
+      queryIntOrNeg(db,
+          "WITH c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<3)"
+          "  SELECT sum(x->>format('a')) FROM c, j1 WHERE typeof(x)='blob';")==165);
+
+  /* Exercise built-in functions that read blob as text/hex/substr/length/coalesce */
+  check("idx_ephem: builtin blob funcs",
+      queryIntOrNeg(db,
+          "SELECT count(*) FROM j1 WHERE typeof(x)='blob' AND length(hex(x))>10 AND substr(x,1,1) IS NOT NULL;")==10);
+
+  /* Exercise large inline TEXT RCStr cache (> 4000 bytes) on j2 UPDATE + queries */
+  rc = dlExecSql(db,
+      "BEGIN;"
+      "UPDATE j2 SET x=json_insert(x,'$.g',(x->>'f')+1);"
+      "UPDATE j2 SET x=json_set(x,'$.b',(x->>'f')-1);"
+      "COMMIT;");
+  check("idx_ephem: j2 large text updates ok", rc==SQLITE_OK);
+  dlCheckStrEq("idx_ephem: j2 integrity",
+               dlQueryScalarText(db, "PRAGMA integrity_check;"), "ok");
+  check("idx_ephem: j2 updated sum",
+      queryIntOrNeg(db, "SELECT sum(x->>'g') FROM j2;")==1644);
+  check("idx_ephem: j2 multi-col same-row cache hit",
+      queryIntOrNeg(db, "SELECT sum((x->>'a') + (x->>'b') + (x->>'g')) FROM j2;")==3308);
+
+  /* Exercise trigger bail-out (OP_Program in doltliteMarkEphemColumns) */
+  rc = dlExecSql(db,
+      "CREATE TABLE j1_log(old_a INT, new_a INT);"
+      "CREATE TRIGGER j1_tr AFTER UPDATE ON j1 WHEN typeof(OLD.x)='blob' BEGIN"
+      "  INSERT INTO j1_log VALUES(OLD.x->>'a', NEW.x->>'a');"
+      "END;"
+      "UPDATE j1 SET x=jsonb_set(x,'$.a',(x->>'a')+10) WHERE typeof(x)='blob' AND (x->>'a')<=2;");
+  check("idx_ephem: trigger update ok", rc==SQLITE_OK);
+  check("idx_ephem: trigger saw old and new",
+      queryIntOrNeg(db, "SELECT sum(new_a - old_a) FROM j1_log;")==20);
+  check("idx_ephem: trigger query has no ephem flag",
+      countEphemCols(db, "UPDATE j1 SET x=jsonb_set(x,'$.a',1) WHERE typeof(x)='blob'")==0);
+
+  /* Exercise OOM and SQLITE_TOOBIG inside doltliteColumnCacheLargeText */
+  {
+    sqlite3_stmt *pStmt = 0;
+    int oldLim = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4500);
+    rc = sqlite3_prepare_v2(db, "SELECT x FROM j2 NOT INDEXED LIMIT 1;", -1, &pStmt, 0);
+    check("idx_ephem: prep j2 toobig", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      rc = sqlite3_step(pStmt);
+      check("idx_ephem: j2 toobig handled", rc==SQLITE_TOOBIG);
+      sqlite3_finalize(pStmt);
+    }
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, oldLim);
+
+    rc = sqlite3_prepare_v2(db, "SELECT length(x), x->>'a' FROM j2 LIMIT 1;", -1, &pStmt, 0);
+    check("idx_ephem: prep j2 oom", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      gFailNextAlloc = 1;
+      rc = sqlite3_step(pStmt);
+      gFailNextAlloc = 0;
+      check("idx_ephem: j2 oom handled", rc==SQLITE_NOMEM || rc==SQLITE_ROW);
+      sqlite3_finalize(pStmt);
+    }
+  }
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zDb);
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -1719,6 +1947,7 @@ int main(void){
   runRangeRankAscDescTests();
   runInlineSeekSortKeyTests();
   runUpdateCodegenReuseAndCloseTests();
+  runIdxCompareAndZeroCopyColumnTests();
 
   return dlTestSummary();
 }

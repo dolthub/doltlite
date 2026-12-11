@@ -1100,43 +1100,26 @@ static void doltliteHashofCatalogFunc(sqlite3_context *ctx, int argc, sqlite3_va
   sqlite3_result_text(ctx, hex, PROLLY_HASH_SIZE*2, SQLITE_TRANSIENT);
 }
 
-int doltliteHashofRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateShieldedFunc(db, "dolt_hashof", 1, SQLITE_UTF8,
-                                  doltliteHashofFunc);
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_table", 1, SQLITE_UTF8,
-                                 doltliteHashofTableFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_table", 2, SQLITE_UTF8,
-                                 doltliteHashofTableFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_db", 0, SQLITE_UTF8,
-                                 doltliteHashofDbFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_db", 1, SQLITE_UTF8,
-                                 doltliteHashofDbFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_catalog", 0, SQLITE_UTF8,
-                                 doltliteHashofCatalogFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_catalog", 1, SQLITE_UTF8,
-                                 doltliteHashofCatalogFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_index", 1, SQLITE_UTF8,
-                                 doltliteHashofIndexFunc);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateShieldedFunc(db, "dolt_hashof_index", 2, SQLITE_UTF8,
-                                 doltliteHashofIndexFunc);
-  }
-  return rc;
+void doltliteHashofRegisterBuiltins(void){
+  static FuncDef aDef[9];
+  doltliteRegisterBuiltinShieldedFunc(&aDef[0], "dolt_hashof", 1,
+      SQLITE_UTF8, doltliteHashofFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[1], "dolt_hashof_table", 1,
+      SQLITE_UTF8, doltliteHashofTableFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[2], "dolt_hashof_table", 2,
+      SQLITE_UTF8, doltliteHashofTableFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[3], "dolt_hashof_db", 0,
+      SQLITE_UTF8, doltliteHashofDbFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[4], "dolt_hashof_db", 1,
+      SQLITE_UTF8, doltliteHashofDbFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[5], "dolt_hashof_catalog", 0,
+      SQLITE_UTF8, doltliteHashofCatalogFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[6], "dolt_hashof_catalog", 1,
+      SQLITE_UTF8, doltliteHashofCatalogFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[7], "dolt_hashof_index", 1,
+      SQLITE_UTF8, doltliteHashofIndexFunc);
+  doltliteRegisterBuiltinShieldedFunc(&aDef[8], "dolt_hashof_index", 2,
+      SQLITE_UTF8, doltliteHashofIndexFunc);
 }
 
 #endif

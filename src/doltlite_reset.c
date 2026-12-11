@@ -1361,9 +1361,9 @@ reset_cleanup:
 }
 
 
-int doltliteResetRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_reset", -1,
-                                 doltliteResetFunc);
+void doltliteResetRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_reset", -1, doltliteResetFunc);
 }
 
 #endif

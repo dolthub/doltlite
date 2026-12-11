@@ -487,9 +487,10 @@ done:
 }
 
 
-int doltliteRevertRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_revert", -1,
-                                 doltliteRevertFunc);
+void doltliteRevertRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_revert", -1,
+                                     doltliteRevertFunc);
 }
 
 #endif

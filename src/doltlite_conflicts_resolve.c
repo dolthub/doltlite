@@ -1377,9 +1377,10 @@ static void conflictsResolveFunc(sqlite3_context *ctx, int argc, sqlite3_value *
   doltliteCmdArgsClear(&args);
 }
 
-int doltliteConflictsResolveRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_conflicts_resolve", -1,
-                                   conflictsResolveFunc);
+void doltliteConflictsResolveRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_conflicts_resolve", -1,
+                                     conflictsResolveFunc);
 }
 
 #endif

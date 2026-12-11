@@ -371,9 +371,10 @@ static const char *csWsBranch(const CsWsBranch *p){
 }
 
 static int csSetWsBranch(CsWsBranch *p, const char *zBranch){
-  size_t n = strlen(zBranch);
+  size_t n;
   char *zLong = 0;
   if( !p->bOom && strcmp(csWsBranch(p), zBranch)==0 ) return 1;
+  n = strlen(zBranch);
   if( n>=sizeof(p->a) ){
     zLong = sqlite3_mprintf("%s", zBranch);
   }
@@ -459,6 +460,22 @@ void chunkStoreClearWorkingSetReplacing(ChunkStore *cs){
 
 void chunkStoreNoteSelfPublishedWorkingSet(ChunkStore *cs){
   CsWsSession *w;
+  if( !cs->wsMain.pNext && cs->refs.nBranches==1 ){
+    const char *zSelf;
+    w = &cs->wsMain;
+    if( !w->bWsSelfWritten ) return;
+    zSelf = csWsBranch(&w->wsSelfBranch);
+    if( prollyHashCompare(&cs->refs.aBranches[0].workingSetHash,
+                          &w->wsSelfWritten)==0
+     && strcmp(cs->refs.aBranches[0].zName, zSelf)==0 ){
+      if( !w->bWsSelfPublished || w->wsSelfPublishedBranch.bOom
+       || strcmp(csWsBranch(&w->wsSelfPublishedBranch), zSelf)!=0 ){
+        w->bWsSelfPublished = csSetWsBranch(&w->wsSelfPublishedBranch, zSelf);
+      }
+      memcpy(&w->wsSelfPublished, &w->wsSelfWritten, sizeof(ProllyHash));
+    }
+    return;
+  }
   for(w=&cs->wsMain; w; w=w->pNext){
     int i;
     if( !w->bWsSelfWritten ) continue;
@@ -672,10 +689,39 @@ void chunkStoreSetWorkingSetBasis(
 }
 
 int chunkStoreSetBranchWorkingSet(ChunkStore *cs, const char *zBranch, const ProllyHash *pHash){
-  CsWsSession *pActive = csWsFor(cs, zBranch);
+  CsWsSession *pActive;
   CsWsSession *w;
-  int i = findBranchIdx(cs, zBranch);
+  int i;
   int bChanged;
+  if( !cs->wsMain.pNext && (!cs->pWs || cs->pWs==&cs->wsMain)
+   && cs->refs.nBranches==1 ){
+    BranchRef *pBr = &cs->refs.aBranches[0];
+    w = &cs->wsMain;
+    if( !zBranch || strcmp(pBr->zName, zBranch)!=0 ) return SQLITE_NOTFOUND;
+    bChanged = prollyHashCompare(&pBr->workingSetHash, pHash)!=0;
+    if( bChanged && csRefsEdit(cs, CS_REFS_BRANCH, 0) ) return SQLITE_NOMEM;
+    if( w->bWsBasis && strcmp(csWsBranch(&w->wsBasisBranch), zBranch)==0 ){
+      if( bChanged && !w->bWsReplacing ){
+        w->bWsReplacing = 1;
+        w->wsReplaced = pBr->workingSetHash;
+        w->wsReplacedBasis = w->wsBasis;
+      }
+      memcpy(&pBr->workingSetHash, pHash, sizeof(ProllyHash));
+      memcpy(&w->wsBasis, pHash, sizeof(ProllyHash));
+    }else{
+      memcpy(&pBr->workingSetHash, pHash, sizeof(ProllyHash));
+      if( !w->bWsBasis ) csSetWsBasis(w, zBranch, pHash);
+    }
+    if( !bChanged ) return SQLITE_OK;
+    if( !w->bWsSelfWritten || w->wsSelfBranch.bOom
+     || strcmp(csWsBranch(&w->wsSelfBranch), zBranch)!=0 ){
+      w->bWsSelfWritten = csSetWsBranch(&w->wsSelfBranch, zBranch);
+    }
+    memcpy(&w->wsSelfWritten, pHash, sizeof(ProllyHash));
+    return SQLITE_OK;
+  }
+  pActive = csWsFor(cs, zBranch);
+  i = findBranchIdx(cs, zBranch);
   if( i<0 ) return SQLITE_NOTFOUND;
   bChanged = prollyHashCompare(&cs->refs.aBranches[i].workingSetHash, pHash)!=0;
   if( bChanged && csRefsEdit(cs, CS_REFS_BRANCH, i) ) return SQLITE_NOMEM;
@@ -1228,7 +1274,6 @@ static int refsSerializeWhole(ChunkStore *cs){
   u8 *buf = 0;
   int sz = 0;
   ProllyHash refsHash;
-
   if( cs->refs.nBranches==1
    && cs->refs.nTags==0
    && cs->refs.nRemotes==0
@@ -1268,7 +1313,6 @@ static int refsSerializeWhole(ChunkStore *cs){
   if( rc==SQLITE_OK ) memcpy(&cs->refs.refsHash, &refsHash, sizeof(ProllyHash));
   return rc;
 }
-
 
 int chunkStoreLoadRefsFromBlob(ChunkStore *cs, const u8 *data, int nData){
   return csReplaceRefsStateFromBlob(cs, data, nData, 1);

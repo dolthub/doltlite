@@ -1458,9 +1458,9 @@ int doltliteGcCompactDbWithPhase(sqlite3 *db, int iDb, const char **pzPhase){
       db, doltliteBtreeChunkStore(db->aDb[iDb].pBt), pzPhase, 1);
 }
 
-int doltliteGcRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_gc", 0,
-                                 doltliteGcFunc);
+void doltliteGcRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_gc", 0, doltliteGcFunc);
 }
 
 #endif

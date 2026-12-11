@@ -557,6 +557,8 @@ int doltliteResolveCatalogHashForRef(sqlite3 *db, const char *zRef,
 
 int doltliteForEachUserTable(sqlite3 *db, const char *zPrefix,
                              const sqlite3_module *pModule);
+int doltliteForEachUserTableMissing(sqlite3 *db, const char *zPrefix,
+                                    const sqlite3_module *pModule);
 int doltliteForEachUserTableInCatalog(sqlite3 *db, const char *zPrefix,
                                     const sqlite3_module *pModule,
                                     const ProllyHash *pCatalog);

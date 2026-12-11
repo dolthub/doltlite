@@ -7,6 +7,7 @@
 #include "chunk_store.h"
 #include "doltlite_internal.h"
 #include "doltlite_register.h"
+#include "doltlite_vtab_util.h"
 #include "doltlite_cmd.h"
 #include <string.h>
 
@@ -411,6 +412,48 @@ done:
   return rc;
 }
 
+static int ancestorCompareOldest(const void *a, const void *b){
+  const DoltliteDatedAncestor *p = a, *q = b;
+  if( p->timestamp!=q->timestamp ) return p->timestamp<q->timestamp ? -1 : 1;
+  return prollyHashCompare(&p->hash, &q->hash);
+}
+
+static int ancestorCompareNewest(const void *a, const void *b){
+  const DoltliteDatedAncestor *p = a, *q = b;
+  if( p->timestamp!=q->timestamp ) return p->timestamp>q->timestamp ? -1 : 1;
+  return prollyHashCompare(&p->hash, &q->hash);
+}
+
+int doltliteSortAncestorsByDate(
+  sqlite3 *db,
+  const ProllyHash *aAncestor,
+  int nAncestor,
+  int bNewestFirst,
+  DoltliteDatedAncestor **paDated
+){
+  DoltliteDatedAncestor *aDated;
+  int i;
+  assert( nAncestor>1 );
+  *paDated = 0;
+  aDated = sqlite3_malloc64((sqlite3_uint64)nAncestor*sizeof(*aDated));
+  if( !aDated ) return SQLITE_NOMEM;
+  for(i=0; i<nAncestor; i++){
+    DoltliteCommit commit = {0};
+    int rc = doltliteLoadCommit(db, &aAncestor[i], &commit);
+    aDated[i].hash = aAncestor[i];
+    aDated[i].timestamp = commit.timestamp*1000 + commit.iMillis;
+    doltliteCommitClear(&commit);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(aDated);
+      return rc;
+    }
+  }
+  qsort(aDated, nAncestor, sizeof(*aDated),
+        bNewestFirst ? ancestorCompareNewest : ancestorCompareOldest);
+  *paDated = aDated;
+  return SQLITE_OK;
+}
+
 int doltliteFindAncestor(
   sqlite3 *db,
   const ProllyHash *pLeft,
@@ -545,9 +588,145 @@ static void doltMergeBaseFunc(
   }
 }
 
+typedef struct MergeBasesCursor MergeBasesCursor;
+struct MergeBasesCursor {
+  sqlite3_vtab_cursor base;
+  ProllyHash *aBase;
+  sqlite3_value *aRef[2];
+  int nBase;
+  int iBase;
+};
+
+static const DoltliteSimpleVtabSpec mergeBasesSpec = {
+  "CREATE TABLE x(merge_base TEXT, left_ref HIDDEN, right_ref HIDDEN)",
+  sizeof(MergeBasesCursor)
+};
+
+static void mergeBasesReset(MergeBasesCursor *pCur){
+  sqlite3_free(pCur->aBase);
+  sqlite3_value_free(pCur->aRef[0]);
+  sqlite3_value_free(pCur->aRef[1]);
+  pCur->aBase = 0;
+  pCur->aRef[0] = pCur->aRef[1] = 0;
+  pCur->nBase = pCur->iBase = 0;
+}
+
+static int mergeBasesClose(sqlite3_vtab_cursor *pCursor){
+  mergeBasesReset((MergeBasesCursor*)pCursor);
+  sqlite3_free(pCursor);
+  return SQLITE_OK;
+}
+
+static int mergeBasesBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
+  int rc = doltliteBestIndexRefs(pInfo, 1, 2, -1);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pInfo->idxNum!=3 ){
+    return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                             "dolt_merge_bases requires 2 arguments");
+  }
+  return SQLITE_OK;
+}
+
+static int mergeBasesFilter(
+  sqlite3_vtab_cursor *pCursor, int idxNum, const char *idxStr,
+  int argc, sqlite3_value **argv
+){
+  MergeBasesCursor *pCur = (MergeBasesCursor*)pCursor;
+  sqlite3_vtab *pVtab = pCursor->pVtab;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pVtab)->db;
+  ProllyHash aHash[2];
+  const char *azRef[2];
+  int i, rc;
+  (void)idxNum;
+  (void)idxStr;
+  assert( argc==2 );
+  (void)argc;
+  mergeBasesReset(pCur);
+  for(i=0; i<2; i++){
+    int type = sqlite3_value_type(argv[i]);
+    if( type==SQLITE_NULL ) return SQLITE_OK;
+    if( type!=SQLITE_TEXT ){
+      return doltliteVtabSetErr(pVtab, SQLITE_ERROR,
+                               "dolt_merge_bases requires text arguments");
+    }
+    rc = doltliteVtabArgText2(pVtab, argv[i], "dolt_merge_bases", 0, &azRef[i]);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( doltliteGetChunkStore(db) ){
+    rc = doltliteRefreshAutocommitWorkingState(db);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  for(i=0; i<2; i++){
+    rc = doltliteResolveRef(db, azRef[i], &aHash[i]);
+    if( rc==SQLITE_NOTFOUND ){
+      return doltliteVtabSetNotFoundError(pVtab, db, rc,
+                                         "could not resolve commit: %s", azRef[i]);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+    pCur->aRef[i] = sqlite3_value_dup(argv[i]);
+    if( !pCur->aRef[i] ) return SQLITE_NOMEM;
+  }
+  rc = doltliteFindAncestors(db, &aHash[0], &aHash[1], &pCur->aBase, &pCur->nBase);
+  if( rc==SQLITE_NOTFOUND ){
+    return doltliteVtabMapChunkSourceError(pVtab, db, rc, SQLITE_OK);
+  }
+  if( rc==SQLITE_OK && pCur->nBase>1 ){
+    DoltliteDatedAncestor *aDated;
+    rc = doltliteSortAncestorsByDate(db, pCur->aBase, pCur->nBase, 1, &aDated);
+    if( rc==SQLITE_OK ){
+      for(i=0; i<pCur->nBase; i++) pCur->aBase[i] = aDated[i].hash;
+      sqlite3_free(aDated);
+    }
+  }
+  return rc;
+}
+
+static int mergeBasesNext(sqlite3_vtab_cursor *pCursor){
+  ((MergeBasesCursor*)pCursor)->iBase++;
+  return SQLITE_OK;
+}
+
+static int mergeBasesEof(sqlite3_vtab_cursor *pCursor){
+  MergeBasesCursor *pCur = (MergeBasesCursor*)pCursor;
+  return pCur->iBase>=pCur->nBase;
+}
+
+static int mergeBasesColumn(
+  sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int iCol
+){
+  MergeBasesCursor *pCur = (MergeBasesCursor*)pCursor;
+  if( iCol==0 ){
+    char zHash[PROLLY_HASH_SIZE*2+1];
+    doltliteHashToHex(&pCur->aBase[pCur->iBase], zHash);
+    sqlite3_result_text(ctx, zHash, -1, SQLITE_TRANSIENT);
+  }else{
+    sqlite3_result_value(ctx, pCur->aRef[iCol-1]);
+  }
+  return SQLITE_OK;
+}
+
+static int mergeBasesRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
+  *pRowid = ((MergeBasesCursor*)pCursor)->iBase + 1;
+  return SQLITE_OK;
+}
+
+static const sqlite3_module mergeBasesModule = {
+  0, 0,
+  doltliteVtabConnectSpec, mergeBasesBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, mergeBasesClose, mergeBasesFilter, mergeBasesNext,
+  mergeBasesEof, mergeBasesColumn, mergeBasesRowid,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+void doltliteAncestorRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinScalarFunc(&def, "dolt_merge_base", 2,
+      SQLITE_UTF8, 0, doltMergeBaseFunc);
+}
+
 int doltliteAncestorRegister(sqlite3 *db){
-  return sqlite3_create_function(db, "dolt_merge_base", 2, SQLITE_UTF8, 0,
-                                 doltMergeBaseFunc, 0, 0);
+  return doltliteCreateShieldedModule(db, "dolt_merge_bases", &mergeBasesModule,
+                                     (void*)&mergeBasesSpec);
 }
 
 #endif

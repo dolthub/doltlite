@@ -297,10 +297,8 @@ void mergeVbConflictChange(
 }
 
 
-/* Conflicted cells are numbered in the base's layout, so a table whose
-** schema the merge changes cannot be checked against them. */
 int mergeVbBind(
-  sqlite3 *db, const char *zTable, int bSchemaChanged,
+  sqlite3 *db, const char *zTable, int bPreservesBaseFields,
   VbTable **ppCheck, VirtualBaseCells **ppCollect
 ){
   VirtualBaseMerge *pVb = (VirtualBaseMerge*)doltliteVirtualBaseMerge(db);
@@ -310,7 +308,7 @@ int mergeVbBind(
   *ppCollect = pVb->pCollect;
   *ppCheck = mergeVbFindTable(pVb->pCheck, zTable);
   if( !*ppCheck ) return SQLITE_OK;
-  if( bSchemaChanged ){
+  if( !bPreservesBaseFields ){
     pVb->bRefuse = 1;
     return SQLITE_ERROR;
   }
@@ -439,12 +437,6 @@ int mergeWalkSharedRows(
   return rc;
 }
 
-typedef struct VirtualBaseCandidate VirtualBaseCandidate;
-struct VirtualBaseCandidate {
-  ProllyHash hash;
-  i64 timestamp;
-};
-
 static int mergeRefFoldVirtualBase(
   sqlite3 *db, const ProllyHash *pLeft, const ProllyHash *pRight,
   int depth, ProllyHash *pOut, VirtualBaseCells **ppCells, char **pzErr
@@ -538,7 +530,7 @@ int mergeRefVirtualBase(
   int depth, ProllyHash *pBase, VirtualBaseCells **ppCells, char **pzErr
 ){
   ProllyHash *aBase = 0;
-  VirtualBaseCandidate *aCandidate = 0;
+  DoltliteDatedAncestor *aCandidate = 0;
   int nBase = 0, i, rc;
 
   *ppCells = 0;
@@ -552,28 +544,8 @@ int mergeRefVirtualBase(
     *pBase = aBase[0];
     goto done;
   }
-  aCandidate = sqlite3_malloc64((sqlite3_uint64)nBase*sizeof(*aCandidate));
-  if( !aCandidate ){ rc = SQLITE_NOMEM; goto done; }
-  for(i=0; i<nBase; i++){
-    DoltliteCommit commit;
-    VirtualBaseCandidate candidate;
-    int j;
-    memset(&commit, 0, sizeof(commit));
-    rc = doltliteLoadCommit(db, &aBase[i], &commit);
-    if( rc!=SQLITE_OK ) goto done;
-    candidate.hash = aBase[i];
-    candidate.timestamp = commit.timestamp*1000 + commit.iMillis;
-    doltliteCommitClear(&commit);
-    for(j=i; j>0; j--){
-      if( aCandidate[j-1].timestamp<candidate.timestamp
-       || (aCandidate[j-1].timestamp==candidate.timestamp
-           && prollyHashCompare(&aCandidate[j-1].hash, &candidate.hash)<0) ){
-        break;
-      }
-      aCandidate[j] = aCandidate[j-1];
-    }
-    aCandidate[j] = candidate;
-  }
+  rc = doltliteSortAncestorsByDate(db, aBase, nBase, 0, &aCandidate);
+  if( rc!=SQLITE_OK ) goto done;
   *pBase = aCandidate[0].hash;
   for(i=1; i<nBase && rc==SQLITE_OK; i++){
     ProllyHash merged;

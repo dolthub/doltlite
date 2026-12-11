@@ -23,7 +23,7 @@
 
 #ifdef DOLTLITE_PROLLY
 #include "sortkey.h"
-const void *sqlite3BtreePayloadFetchWithSize(BtCursor*, u32*, u32*);
+SQLITE_OPT_INLINE const void *sqlite3BtreePayloadFetchWithSize(BtCursor*, u32*, u32*);
 int sqlite3BtreeProllySortKeyField(BtCursor*, int, SortKeyField*, u32*);
 int doltliteSyntheticRowidFromRecord(const u8*, int, const KeyInfo*, i64*);
 int doltliteBtreeInsertWithRowid(BtCursor*, const BtreePayload*, int, int,
@@ -1132,6 +1132,133 @@ static SQLITE_NOINLINE int vdbeColumnFromOverflow(
   pDest->flags &= ~MEM_Ephem;
   return rc;
 }
+#ifdef DOLTLITE_PROLLY
+/*
+** Cache a large inline TEXT column (> 4000 bytes) in pC->pCache as an RCStr
+** so repeated OP_Column reads of the same row (e.g. UPDATE with expression
+** indexes or multiple JSON calls) share the same refcounted buffer and hit
+** json.c's RCStr parse cache without re-copying the payload.
+*/
+static SQLITE_NOINLINE int doltliteColumnCacheLargeText(
+  VdbeCursor *pC,
+  int iCol,
+  const u8 *zData,
+  int len,
+  u8 encoding,
+  u32 cacheStatus,
+  u32 colCacheCtr,
+  Mem *pDest
+){
+  sqlite3 *db = pDest->db;
+  VdbeTxtBlbCache *pCache;
+  char *pBuf;
+  int rc;
+  if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) return SQLITE_TOOBIG;
+  if( pC->colCache==0 ){
+    pC->pCache = sqlite3DbMallocZero(db, sizeof(VdbeTxtBlbCache));
+    if( pC->pCache==0 ) return SQLITE_NOMEM;
+    pC->colCache = 1;
+  }
+  pCache = pC->pCache;
+  if( pCache->pCValue==0
+   || pCache->iCol!=iCol
+   || pCache->cacheStatus!=cacheStatus
+   || pCache->colCacheCtr!=colCacheCtr
+   || pCache->iOffset!=(i64)(uintptr_t)zData
+  ){
+    if( pCache->pCValue ) sqlite3RCStrUnref(pCache->pCValue);
+    pBuf = pCache->pCValue = sqlite3RCStrNew((u64)len + 3);
+    if( pBuf==0 ) return SQLITE_NOMEM;
+    memcpy(pBuf, zData, (size_t)len);
+    pBuf[len] = 0;
+    pBuf[len+1] = 0;
+    pBuf[len+2] = 0;
+    pCache->iCol = iCol;
+    pCache->cacheStatus = cacheStatus;
+    pCache->colCacheCtr = colCacheCtr;
+    pCache->iOffset = (i64)(uintptr_t)zData;
+  }else{
+    pBuf = pCache->pCValue;
+  }
+  sqlite3RCStrRef(pBuf);
+  rc = sqlite3VdbeMemSetStr(pDest, pBuf, len, encoding|ENC_KEEPBOM,
+                            sqlite3RCStrUnref);
+  pDest->flags |= MEM_Term;
+  return rc;
+}
+
+/*
+** Fast inline 1-field integer comparison for OP_IdxGT/GE/LT/LE when the index
+** record has a 1-byte header and an integer serial type (1..6, 8, 9), the
+** search key is pure MEM_Int, and the first sort column is ASC.
+** Returns 1 on fast-path hit (setting *pSt, *pValBytes, *pRes), 0 to fall back
+** to sqlite3VdbeRecordCompareWithSkip().
+*/
+static SQLITE_INLINE int doltliteIdxCompareOneInt(
+  const u8 *pPay,
+  u32 hdrSz,
+  u32 nSz,
+  i64 key,
+  i8 defaultRc,
+  u32 *pSt,
+  u32 *pValBytes,
+  int *pRes
+){
+  u32 st = pPay[1];
+  const u8 *z = pPay + hdrSz;
+  i64 v;
+  u32 nVal;
+  switch( st ){
+    case 1:
+      nVal = 1;
+      if( hdrSz + 1 > nSz ) return 0;
+      v = ONE_BYTE_INT(z);
+      break;
+    case 2:
+      nVal = 2;
+      if( hdrSz + 2 > nSz ) return 0;
+      v = TWO_BYTE_INT(z);
+      break;
+    case 3:
+      nVal = 3;
+      if( hdrSz + 3 > nSz ) return 0;
+      v = THREE_BYTE_INT(z);
+      break;
+    case 4:
+      nVal = 4;
+      if( hdrSz + 4 > nSz ) return 0;
+      v = FOUR_BYTE_INT(z);
+      break;
+    case 5:
+      nVal = 6;
+      if( hdrSz + 6 > nSz ) return 0;
+      v = SIX_BYTE_INT(z);
+      break;
+    case 6:
+      nVal = 8;
+      if( hdrSz + 8 > nSz ) return 0;
+      v = (i64)sqlite3Get8byte(z);
+      break;
+    case 8:
+    case 9:
+      nVal = 0;
+      v = (i64)(st - 8);
+      break;
+    default:
+      return 0;
+  }
+  *pSt = st;
+  *pValBytes = nVal;
+  if( v < key ){
+    *pRes = -1;
+  }else if( v > key ){
+    *pRes = 1;
+  }else{
+    *pRes = defaultRc;
+  }
+  return 1;
+}
+#endif
 
 /*
 ** Memory cell pMem may contain a blob or a NULL value. Cursor pCsr is
@@ -1229,8 +1356,10 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
     Mem *pDest = &aMem[pOp->p3];
     if( skCache!=CACHE_STALE && pC->cacheStatus==skCache ){
       if( pC->nHdrParsed<=p2 ) pC->nHdrParsed = (u16)(p2+1);
+      pC->aOffset[0]++;
     }else{
       pC->nHdrParsed = (u16)(p2+1);
+      pC->aOffset[0] = 1;
       pC->cacheStatus = skCache;
     }
     memAboutToChange(p, pDest);
@@ -1251,6 +1380,16 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
       int len = skf.nData;
       pDest->n = len;
       pDest->enc = encoding;
+      if( (pOp->p5 & OPFLAG_EPHEM_OK)!=0
+       && !skf.desc && skf.nEnc==len && skf.pEnc!=0 ){
+        if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) return SQLITE_TOOBIG;
+        assert( skf.pEnc[len]==0 && skf.pEnc[len+1]==0 );
+        pDest->z = (char*)skf.pEnc;
+        pDest->flags = skf.eType==SORTKEY_TEXT
+                     ? (MEM_Str|MEM_Ephem|MEM_Term)
+                     : (MEM_Blob|MEM_Ephem);
+        return SQLITE_OK;
+      }
       if( pDest->szMalloc < len+2 ){
         if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) return SQLITE_TOOBIG;
         pDest->flags = MEM_Null;
@@ -1265,6 +1404,36 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
     }
   }
   return rcSk;
+}
+
+static SQLITE_NOINLINE int doltliteVdbeIdxKeyCompareProlly(
+  BtCursor *pCur,
+  UnpackedRecord *pIdxKey,
+  u8 p5,
+  int *pRes
+){
+  if( p5 ){
+    sqlite3BtreeProllyClearCompareKey(pCur);
+  }
+  return sqlite3BtreeProllyCachedIndexKeyCompare(
+      pCur, pIdxKey, (p5 & BTREE_COMPARE_STORAGE_ORDER)!=0, pRes);
+}
+
+static SQLITE_NOINLINE int doltliteVdbeIdxKeyCompareOverflow(
+  sqlite3 *db,
+  BtCursor *pCur,
+  u32 nCellKey,
+  UnpackedRecord *pIdxKey,
+  int *pRes
+){
+  Mem m;
+  int rc;
+  sqlite3VdbeMemInit(&m, db, 0);
+  rc = sqlite3VdbeMemFromBtree(pCur, 0, nCellKey, &m);
+  if( rc ) return rc;
+  *pRes = sqlite3VdbeRecordCompareWithSkip(m.n, m.z, pIdxKey, 0);
+  sqlite3VdbeMemReleaseMalloc(&m);
+  return SQLITE_OK;
 }
 
 static SQLITE_NOINLINE int doltliteVdbeFoundComposite(
@@ -4508,9 +4677,13 @@ op_column_restart:
       assert( sqlite3BtreeCursorIsValid(pCrsr) );
 #ifdef DOLTLITE_PROLLY
       if( !pC->isTable && !pC->isEphemeral
-       && (pOp->p5 & OPFLAG_NO_SORTKEY)==0 ){
+       && (pOp->p5 & OPFLAG_NO_SORTKEY)==0
+       && (p->cacheCtr+1==CACHE_STALE || pC->cacheStatus!=p->cacheCtr+1
+           || aOffset[0]<8) ){
         /* An index entry whose record is its sortkey yields the column
-        ** without reconstructing the record. */
+        ** without reconstructing the record. After repeated reads on the same
+        ** stationary row (e.g. outer loop in a join), fall through once so
+        ** subsequent reads hit the standard record-header cache. */
         int rcSk = doltliteVdbeColumnSortKey(p, pC, pOp, p2, encoding, aMem);
         if( rcSk==SQLITE_OK ){
           pDest = &aMem[pOp->p3];
@@ -4545,6 +4718,9 @@ op_column_restart:
 #endif
     }
     pC->cacheStatus = p->cacheCtr;
+#ifdef DOLTLITE_PROLLY
+    if( pC->colCache ) pC->pCache->cacheStatus = CACHE_STALE;
+#endif
     if( (aOffset[0] = pC->aRow[0])<0x80 ){
       pC->iHdrOffset = 1;
     }else{
@@ -4698,6 +4874,34 @@ op_column_restart:
   */
   assert( p2<pC->nHdrParsed );
   assert( rc==SQLITE_OK );
+#ifdef DOLTLITE_PROLLY
+  if( unlikely((pOp->p5 & OPFLAG_SORTER_DIRECT)!=0)
+   && pC->szRow>=aOffset[p2+1]
+   && t!=7 && t!=10 && t!=11
+   && !(db->flags & SQLITE_StmtScanStatus)
+  ){
+    int nData = (int)(aOffset[p2+1] - aOffset[p2]);
+    if( nData <= db->aLimit[SQLITE_LIMIT_LENGTH] - 6 ){
+      VdbeCursor *pSortCsr = p->apCsr[pOp[2].p1];
+      assert( pOp[1].opcode==OP_MakeRecord && pOp[1].p1==pOp->p3
+           && pOp[1].p2==1 && pOp[1].p4.z==0 && pOp[1].p5==0 );
+      assert( pOp[2].opcode==OP_SorterInsert && pOp[2].p2==pOp[1].p3 );
+      assert( pSortCsr!=0 && isSorter(pSortCsr) );
+      rc = sqlite3VdbeSorterWriteSingleField(
+          pSortCsr, t, pC->aRow + aOffset[p2], nData);
+      if( rc==SQLITE_OK ){
+        sqlite3VdbeIncrWriteCounter(p, pSortCsr);
+        pOp += 2;
+        break;
+      }
+      if( rc!=SQLITE_NOTFOUND ){
+        if( rc==SQLITE_NOMEM ) goto no_mem;
+        goto abort_due_to_error;
+      }
+      rc = SQLITE_OK;
+    }
+  }
+#endif
   pDest = &aMem[pOp->p3];
   memAboutToChange(p, pDest);
   assert( sqlite3VdbeCheckMemInvariants(pDest) );
@@ -4785,6 +4989,44 @@ op_column_restart:
           if( p5 && (p5==OPFLAG_TYPEOFARG || (t&1)==0
                      || p5==OPFLAG_BYTELENARG) ){
             sqlite3VdbeSerialGet((u8*)sqlite3CtypeMap, t, pDest);
+            break;
+          }
+          if( (pOp->p5 & OPFLAG_EPHEM_OK)!=0
+           && pC->eCurType==CURTYPE_BTREE ){
+            if( (t & 1)==0 ){
+              if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) goto too_big;
+              pDest->z = (char*)zData;
+              pDest->flags = MEM_Blob|MEM_Ephem;
+              break;
+            }
+            if( pOp[1].opcode==OP_AggStep1 || pOp[1].opcode==OP_AggStep
+             || (pOp[1].opcode==OP_CollSeq
+                 && (pOp[2].opcode==OP_AggStep1 || pOp[2].opcode==OP_AggStep)) ){
+              if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) goto too_big;
+              pDest->z = (char*)zData;
+              pDest->flags = MEM_Str|MEM_Ephem;
+              break;
+            }
+          }
+          if( len>4000 && (t & 1)!=0
+           && pC->eCurType==CURTYPE_BTREE && pC->pKeyInfo==0 ){
+            rc = doltliteColumnCacheLargeText(pC, p2, zData, len, encoding,
+                                              p->cacheCtr, colCacheCtr, pDest);
+            if( rc ){
+              if( rc==SQLITE_NOMEM ) goto no_mem;
+              if( rc==SQLITE_TOOBIG ) goto too_big;
+              goto abort_due_to_error;
+            }
+            break;
+          }
+          if( pC->eCurType==CURTYPE_PSEUDO && pC->sorterPinned
+           && pOp[1].opcode==OP_Compare ){
+            static const u16 aEphemFlag[] = {
+              MEM_Blob|MEM_Ephem, MEM_Str|MEM_Ephem
+            };
+            if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) goto too_big;
+            pDest->z = (char*)zData;
+            pDest->flags = aEphemFlag[t&1];
             break;
           }
         }
@@ -6826,6 +7068,24 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
 #ifdef SQLITE_TEST
   sqlite3_search_count++;
 #endif
+#ifdef DOLTLITE_PROLLY
+  if( !pC->isTable && !pC->isEphemeral && oc==OP_SeekGE && res>0
+   && pOp[1].opcode==OP_IdxGT
+   && pOp[1].p1==pOp->p1
+   && pOp[1].p3==pOp->p3
+   && pOp[1].p4.i==pOp->p4.i
+   && pOp[1].p5==0
+  ){
+    VdbeBranchTaken(0, 2);
+    pOp++;
+    if( r.eqSeen==0 ){
+      VdbeBranchTaken(1, 2);
+      goto jump_to_p2;
+    }
+    VdbeBranchTaken(0, 2);
+    break;
+  }
+#endif
   if( oc>=OP_SeekGE ){  assert( oc==OP_SeekGE || oc==OP_SeekGT );
     if( res<0 || (res==0 && oc==OP_SeekGT) ){
       res = 0;
@@ -6877,6 +7137,86 @@ seek_not_found:
     goto jump_to_p2;
   }else if( eqOnly ){
     assert( pOp[1].opcode==OP_IdxLT || pOp[1].opcode==OP_IdxGT );
+#ifdef DOLTLITE_PROLLY
+    if( oc==OP_SeekGE
+     && pOp[1].opcode==OP_IdxGT
+     && pOp[1].p1==pOp->p1
+     && pOp[1].p2==pOp->p2
+     && pOp[1].p3==pOp->p3
+     && pOp[1].p4.i==pOp->p4.i
+     && pOp[1].p5==0
+     && pOp[2].opcode==OP_AggStep1
+     && pOp[2].p1==0
+     && pOp[2].p4type==P4_FUNCCTX
+     && *(const u8*)(pOp[2].p4.pCtx->pOut + 1)==1
+     && pOp[3].opcode==OP_Next
+     && pOp[3].p1==pOp->p1
+     && pOp[3].p2==(int)(&pOp[1] - aOp)
+     && pOp->p2==(int)(&pOp[4] - aOp)
+     && !(db->flags & SQLITE_StmtScanStatus)
+    ){
+      Mem *pAcc = &aMem[pOp[2].p3];
+      if( pAcc->flags==MEM_Int || pAcc->flags==MEM_Null ){
+        i64 nAdded = 0;
+        int bDone = 0;
+        int rcEq = SQLITE_OK;
+        for(;;){
+          i64 nLeaf = 0;
+          rcEq = sqlite3BtreeProllyCountEqPrefixInLeaf(
+              pC->uc.pCursor, &nLeaf, &bDone);
+          if( rcEq!=SQLITE_OK ) break;
+          nAdded += nLeaf;
+          if( bDone ) break;
+          if( AtomicLoad(&db->u1.isInterrupted) ){
+            rc = SQLITE_INTERRUPT;
+            goto abort_due_to_error;
+          }
+          rcEq = sqlite3BtreeNext(pC->uc.pCursor, 0);
+          if( rcEq==SQLITE_DONE ){
+            rcEq = SQLITE_OK;
+            bDone = 1;
+            break;
+          }
+          if( rcEq!=SQLITE_OK ) break;
+        }
+        if( rcEq==SQLITE_OK && bDone ){
+          if( nAdded>0 ){
+            if( pAcc->flags==MEM_Null ){
+              pAcc->flags = MEM_Int;
+              pAcc->u.i = nAdded;
+            }else{
+              pAcc->u.i += nAdded;
+            }
+#ifdef SQLITE_DEBUG
+            pAcc->uTemp = 0x1122e0e3;
+#endif
+          }
+          pC->cacheStatus = CACHE_STALE;
+          pC->idxRowidCacheValid = 0;
+          pOp += 3;
+          break;
+        }
+        if( rcEq!=SQLITE_NOTFOUND ){
+          rc = rcEq;
+          goto abort_due_to_error;
+        }
+        if( nAdded>0 ){
+          if( pAcc->flags==MEM_Null ){
+            pAcc->flags = MEM_Int;
+            pAcc->u.i = nAdded;
+          }else{
+            pAcc->u.i += nAdded;
+          }
+#ifdef SQLITE_DEBUG
+          pAcc->uTemp = 0x1122e0e3;
+#endif
+          pC->cacheStatus = CACHE_STALE;
+          pC->idxRowidCacheValid = 0;
+          break;
+        }
+      }
+    }
+#endif
     pOp++; /* Skip the OP_IdxLt or OP_IdxGT that follows */
   }
   break;
@@ -8029,6 +8369,11 @@ case OP_SorterData: {       /* ncycle */
   assert( pOp->p1>=0 && pOp->p1<p->nCursor );
   if( rc ) goto abort_due_to_error;
   p->apCsr[pOp->p3]->cacheStatus = CACHE_STALE;
+#ifdef DOLTLITE_PROLLY
+  if( p->apCsr[pOp->p3]->eCurType==CURTYPE_PSEUDO ){
+    p->apCsr[pOp->p3]->sorterPinned = (u8)((pOut->flags & MEM_Ephem)!=0);
+  }
+#endif
   break;
 }
 
@@ -8242,6 +8587,7 @@ case OP_NullRow: {
   pC->cacheStatus = CACHE_STALE;
 #ifdef DOLTLITE_PROLLY
   pC->idxRowidCacheValid = 0;
+  pC->sorterPinned = 0;
 #endif
   if( pC->eCurType==CURTYPE_BTREE ){
     assert( pC->uc.pCursor!=0 );
@@ -9035,6 +9381,12 @@ case OP_IdxGE:  {       /* jump, ncycle */
   VdbeCursor *pC;
   int res;
   UnpackedRecord r;
+#if defined(DOLTLITE_PROLLY)
+  const u8 *pCachePay = 0;
+  u32 nCacheSz = 0;
+  u32 hdrSz = 0, st0 = 0, nVal0 = 0;
+  int fastInt = 0;
+#endif
 
   assert( pOp->p1>=0 && pOp->p1<p->nCursor );
   pC = p->apCsr[pOp->p1];
@@ -9074,22 +9426,43 @@ case OP_IdxGE:  {       /* jump, ncycle */
     pCur = pC->uc.pCursor;
     assert( sqlite3BtreeCursorIsValid(pCur) );
 #if defined(DOLTLITE_PROLLY)
-    /* p5: the bound registers are rewritten between executions with no
-    ** intervening seek (integrity_check reloads them from each row), so the
-    ** cached compare key would be stale. */
-    if( pOp->p5 ){
-      sqlite3BtreeProllyClearCompareKey(pCur);
-    }
-    rc = sqlite3BtreeProllyCachedIndexKeyCompare(
-        pCur, &r, (pOp->p5 & BTREE_COMPARE_STORAGE_ORDER)!=0, &res);
-    if( rc==SQLITE_NOTFOUND ){
+    (void)m;
+    if( !pC->isEphemeral ){
+      rc = doltliteVdbeIdxKeyCompareProlly(pCur, &r, pOp->p5, &res);
+      if( rc==SQLITE_OK ) goto idx_compare_done;
+      if( rc!=SQLITE_NOTFOUND ) goto abort_due_to_error;
       rc = SQLITE_OK;
-    }else if( rc ){
-      goto abort_due_to_error;
-    }else{
-      goto idx_compare_done;
     }
-#endif
+    {
+      u32 nAvail = 0, nSz = 0;
+      const u8 *pPay = (const u8*)sqlite3BtreePayloadFetchWithSize(
+          pCur, &nAvail, &nSz);
+      nCellKey = (i64)nSz;
+      if( pPay==0 || nCellKey<=0 || nCellKey>0x7fffffff ){
+        rc = db->mallocFailed ? SQLITE_NOMEM : SQLITE_CORRUPT_BKPT;
+        goto abort_due_to_error;
+      }
+      if( nSz<=nAvail ){
+        pCachePay = pPay;
+        nCacheSz = nSz;
+        if( r.nField==1
+         && (r.aMem[0].flags & MEM_AffMask)==MEM_Int
+         && r.pKeyInfo->aSortFlags[0]==0
+         && nSz>=2
+         && (hdrSz = pPay[0])<0x80 && hdrSz>=2 && hdrSz<=nSz
+         && doltliteIdxCompareOneInt(pPay, hdrSz, nSz, r.aMem[0].u.i,
+                                     r.default_rc, &st0, &nVal0, &res)
+        ){
+          fastInt = 1;
+        }else{
+          res = sqlite3VdbeRecordCompareWithSkip((int)nSz, pPay, &r, 0);
+        }
+      }else{
+        rc = doltliteVdbeIdxKeyCompareOverflow(db, pCur, nSz, &r, &res);
+        if( rc ) goto abort_due_to_error;
+      }
+    }
+#else
     nCellKey = sqlite3BtreePayloadSize(pCur);
     /* nCellKey will always be between 0 and 0xffffffff because of the way
     ** that btreeParseCellPtr() and sqlite3GetVarint32() are implemented */
@@ -9102,6 +9475,7 @@ case OP_IdxGE:  {       /* jump, ncycle */
     if( rc ) goto abort_due_to_error;
     res = sqlite3VdbeRecordCompareWithSkip(m.n, m.z, &r, 0);
     sqlite3VdbeMemReleaseMalloc(&m);
+#endif
   }
 #if defined(DOLTLITE_PROLLY)
 idx_compare_done:
@@ -9119,6 +9493,49 @@ idx_compare_done:
   VdbeBranchTaken(res>0,2);
   assert( rc==SQLITE_OK );
   if( res>0 ) goto jump_to_p2;
+#if defined(DOLTLITE_PROLLY)
+  if( pCachePay && !pC->nullRow ){
+    if( fastInt ){
+      pC->aRow = pCachePay;
+      pC->szRow = nCacheSz;
+      pC->payloadSize = nCacheSz;
+      pC->aOffset[0] = hdrSz;
+      if( pC->nField>=1 && (hdrSz>2 || hdrSz+nVal0==nCacheSz) ){
+        u32 off1 = hdrSz + nVal0;
+        pC->aType[0] = st0;
+        pC->aOffset[1] = off1;
+        if( hdrSz>=3 && pC->nField>=2 ){
+          u32 st1 = pCachePay[2];
+          if( st1<0x80 ){
+            u32 off2 = off1 + sqlite3VdbeOneByteSerialTypeLen(st1);
+            if( off2<=nCacheSz && (hdrSz>3 || off2==nCacheSz) ){
+              pC->aType[1] = st1;
+              pC->aOffset[2] = off2;
+              pC->iHdrOffset = 3;
+              pC->nHdrParsed = 2;
+              pC->cacheStatus = p->cacheCtr;
+              break;
+            }
+          }
+        }
+        pC->iHdrOffset = 2;
+        pC->nHdrParsed = 1;
+      }else{
+        pC->iHdrOffset = 1;
+        pC->nHdrParsed = 0;
+      }
+      pC->cacheStatus = p->cacheCtr;
+    }else if( pCachePay[0]<0x80 && pCachePay[0]>=1 && pCachePay[0]<=nCacheSz ){
+      pC->aRow = pCachePay;
+      pC->szRow = nCacheSz;
+      pC->payloadSize = nCacheSz;
+      pC->aOffset[0] = pCachePay[0];
+      pC->iHdrOffset = 1;
+      pC->nHdrParsed = 0;
+      pC->cacheStatus = p->cacheCtr;
+    }
+  }
+#endif
   break;
 }
 

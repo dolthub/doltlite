@@ -12,6 +12,9 @@
 ** This file contains code used to implement the PRAGMA command.
 */
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_register.h"
+#endif
 
 #if !defined(SQLITE_ENABLE_LOCKING_STYLE)
 #  if defined(__APPLE__)
@@ -1325,6 +1328,64 @@ void sqlite3Pragma(
       ** for a table, that can potentially disrupt the hash table, so restart
       ** the initialization scan.
       */
+#ifdef DOLTLITE_PROLLY
+      {
+        Table *aTriedBuf[16];
+        Table **aTried = aTriedBuf;
+        int nTried = 0;
+        int nTriedAlloc = ArraySize(aTriedBuf);
+        pHash = &db->aDb[ii].pSchema->tblHash;
+        initNCol = sqliteHashCount(pHash);
+        while( initNCol-- ){
+          for(k=sqliteHashFirst(pHash); 1; k=sqliteHashNext(k) ){
+            Table *pTab;
+            int jj;
+            if( k==0 ){ initNCol = 0; break; }
+            pTab = sqliteHashData(k);
+            if( pTab->nCol==0 ){
+              int bSeen = 0;
+              for(jj=0; jj<nTried; jj++){
+                if( aTried[jj]==pTab ){ bSeen = 1; break; }
+              }
+              if( bSeen ) continue;
+              if( nTried>=nTriedAlloc ){
+                int nNew = nTriedAlloc * 2;
+                Table **aNew = sqlite3DbMallocRawNN(db, sizeof(Table*)*nNew);
+                if( aNew ){
+                  memcpy(aNew, aTried, sizeof(Table*)*nTried);
+                  if( aTried!=aTriedBuf ) sqlite3DbFree(db, aTried);
+                  aTried = aNew;
+                  nTriedAlloc = nNew;
+                }else{
+                  sqlite3ErrorMsg(db->pParse, "out of memory");
+                  db->pParse->rc = SQLITE_NOMEM_BKPT;
+                  initNCol = 0;
+                  break;
+                }
+              }
+              aTried[nTried++] = pTab;
+              {
+                char *zSql = sqlite3MPrintf(db, "SELECT*FROM\"%w\"", pTab->zName);
+                if( zSql ){
+                  sqlite3_stmt *pDummy = 0;
+                  (void)sqlite3_prepare_v3(db, zSql, -1, SQLITE_PREPARE_DONT_LOG,
+                                           &pDummy, 0);
+                  (void)sqlite3_finalize(pDummy);
+                  sqlite3DbFree(db, zSql);
+                }
+                if( db->mallocFailed ){
+                  sqlite3ErrorMsg(db->pParse, "out of memory");
+                  db->pParse->rc = SQLITE_NOMEM_BKPT;
+                }
+              }
+              pHash = &db->aDb[ii].pSchema->tblHash;
+              break;
+            }
+          }
+        }
+        if( aTried!=aTriedBuf ) sqlite3DbFree(db, aTried);
+      }
+#else
       pHash = &db->aDb[ii].pSchema->tblHash;
       initNCol = sqliteHashCount(pHash);
       while( initNCol-- ){
@@ -1350,6 +1411,7 @@ void sqlite3Pragma(
           }
         }
       }
+#endif
 
       for(k=sqliteHashFirst(pHash); k; k=sqliteHashNext(k) ){
         Table *pTab = sqliteHashData(k);
@@ -1374,7 +1436,9 @@ void sqlite3Pragma(
         );
       }
 #ifdef DOLTLITE_PROLLY
-      if( ii==0 ) doltliteNonlocalTableList(pParse, zRight);
+      if( ii==0 && (db->mDoltlitePending & DOLTLITE_PEND_NONLOCAL)!=0 ){
+        doltliteNonlocalTableList(pParse, zRight);
+      }
 #endif
     }
   }
@@ -1523,6 +1587,32 @@ void sqlite3Pragma(
     for(i=0; i<SQLITE_FUNC_HASH_SZ; i++){
       for(p=sqlite3BuiltinFunctions.a[i]; p; p=p->u.pHash ){
         assert( p->funcFlags & SQLITE_FUNC_BUILTIN );
+#ifdef DOLTLITE_PROLLY
+        if( db->aFunc.count>0 ){
+          FuncDef *pApp = (FuncDef*)sqlite3HashFind(&db->aFunc, p->zName);
+          if( pApp ){
+            FuncDef *pSub;
+            for(pSub=p; pSub; pSub=pSub->pNext){
+              FuncDef *pDel;
+              int bDeleted = 0;
+              for(pDel=pApp; pDel; pDel=pDel->pNext){
+                if( pDel->xSFunc==0 && pDel->nArg==pSub->nArg
+                 && (pDel->funcFlags & SQLITE_FUNC_ENCMASK)
+                    ==(pSub->funcFlags & SQLITE_FUNC_ENCMASK) ){
+                  bDeleted = 1;
+                  break;
+                }
+              }
+              if( !bDeleted ){
+                FuncDef one = *pSub;
+                one.pNext = 0;
+                pragmaFunclistLine(v, &one, 1, showInternFunc);
+              }
+            }
+            continue;
+          }
+        }
+#endif
         pragmaFunclistLine(v, p, 1, showInternFunc);
       }
     }
@@ -1538,6 +1628,15 @@ void sqlite3Pragma(
   case PragTyp_MODULE_LIST: {
     HashElem *j;
     pParse->nMem = 1;
+#ifdef DOLTLITE_PROLLY
+    if( doltliteRegisterAllModules(db)!=SQLITE_OK ){
+      if( db->mallocFailed ){
+        sqlite3ErrorMsg(pParse, "out of memory");
+        pParse->rc = SQLITE_NOMEM_BKPT;
+      }
+      break;
+    }
+#endif
     for(j=sqliteHashFirst(&db->aModule); j; j=sqliteHashNext(j)){
       Module *pMod = (Module*)sqliteHashData(j);
       sqlite3VdbeMultiLoad(v, 1, "s", pMod->zName);
@@ -2307,7 +2406,16 @@ void sqlite3Pragma(
         if( !IsVirtual(pTab) ) continue;
         if( pTab->nCol<=0 ){
           const char *zMod = pTab->u.vtab.azArg[0];
+#ifdef DOLTLITE_PROLLY
+          if( sqlite3HashFind(&db->aModule, zMod)==0
+           && (!zMod || (zMod[0]!='d' && zMod[0]!='D')
+               || sqlite3StrNICmp(zMod, "dolt_", 5)!=0
+               || doltliteLazyModuleRegister(db, zMod)==0) ){
+            continue;
+          }
+#else
           if( sqlite3HashFind(&db->aModule, zMod)==0 ) continue;
+#endif
         }
         sqlite3ViewGetColumnNames(pParse, pTab);
         if( pTab->u.vtab.p==0 ) continue;

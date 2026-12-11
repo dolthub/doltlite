@@ -648,6 +648,77 @@ class BenchmarkCompareTest(unittest.TestCase):
         self.assertIn("revision provenance", output)
         self.assertIn("| Baseline | `candidate-sha` | `baseline-sha` |", output)
 
+    def test_renders_speedtest1_summary_table_and_details(self):
+        results = [
+            benchmark_compare.Result("int", "reads", "point", 100_000, 100_000),
+            benchmark_compare.Result("speedtest1", "memdb", "main", 2_000_000, 1_900_000),
+            benchmark_compare.Result("speedtest1", "memdb", "orm", 100_000, 100_000),
+            benchmark_compare.Result("speedtest1", "wal", "main", 2_500_000, 2_400_000),
+            benchmark_compare.Result("speedtest1", "wal", "orm", 120_000, 114_000),
+        ]
+        analysis = self.analyze(results)
+        report = benchmark_compare.render(
+            results, analysis, "base", "cand", 1.25, 1.15, 10000
+        )
+        self.assertIn("| speedtest1 | 4 | 0.965x | PASS |", report)
+        self.assertIn("### SQLite speedtest1", report)
+        self.assertIn(
+            "| `main` | 2,000 | 1,900 | 0.950x | 2,500 | 2,400 | 0.960x |",
+            report,
+        )
+        self.assertIn(
+            "| **TOTAL** | **2,100** | **2,000** | **0.952x** | **2,620** | **2,514** | **0.960x** |",
+            report,
+        )
+        self.assertLess(
+            report.index("| speedtest1 | 4 |"),
+            report.index("### SQLite speedtest1"),
+        )
+        self.assertLess(
+            report.index("### SQLite speedtest1"),
+            report.index("<details>"),
+        )
+        self.assertIn("<summary>speedtest1 details</summary>", report)
+
+    def test_speedtest1_regression_gates_and_confirmation(self):
+        results = [
+            benchmark_compare.Result("speedtest1", "memdb", "main", 2_000_000, 2_600_000),
+            benchmark_compare.Result("speedtest1", "memdb", "orm", 100_000, 100_000),
+        ]
+        raw = self.analyze(results)
+        self.assertTrue(raw["failed"])
+        gate = ("individual", "speedtest1", "memdb", "main")
+        self.assertIn(("speedtest1", "memdb", "main"), raw["individual_failures"])
+        confirmed = benchmark_compare.apply_retry_confirmation(
+            results,
+            raw,
+            {"speedtest1": attempt_history("speedtest1", [{gate}, {gate}, {gate}])},
+            result_metadata("speedtest1"),
+        )
+        self.assertTrue(confirmed["failed"])
+        self.assertEqual(confirmed["confirmed_failure_ids"], {gate})
+
+    def test_orders_suites_sysbench_then_speedtest1_then_vc(self):
+        results = [
+            benchmark_compare.Result("vc", "vc", "status", 100_000, 100_000),
+            benchmark_compare.Result("blobpk", "reads", "point", 100_000, 100_000),
+            benchmark_compare.Result("speedtest1", "memdb", "main", 2_000_000, 2_000_000),
+            benchmark_compare.Result("compositepk", "reads", "point", 100_000, 100_000),
+            benchmark_compare.Result("textpk", "reads", "point", 100_000, 100_000),
+            benchmark_compare.Result("int", "reads", "point", 100_000, 100_000),
+        ]
+        analysis = self.analyze(results)
+        report = benchmark_compare.render(
+            results, analysis, "base", "cand", 1.25, 1.15, 10000
+        )
+        expected = ["int", "textpk", "compositepk", "blobpk", "speedtest1", "vc"]
+        summary_positions = [report.index(f"| {name} |") for name in expected]
+        self.assertEqual(summary_positions, sorted(summary_positions))
+        detail_positions = [
+            report.index(f"<summary>{name} details</summary>") for name in expected
+        ]
+        self.assertEqual(detail_positions, sorted(detail_positions))
+
 
 if __name__ == "__main__":
     unittest.main()

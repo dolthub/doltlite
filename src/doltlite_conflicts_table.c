@@ -938,13 +938,15 @@ static sqlite3_module cfRowModule = {
   0,0,0,0,0,0,0,0,0,0,0
 };
 
-int doltliteRegisterConflictTables(sqlite3 *db){
+static int registerConflictTablesImpl(sqlite3 *db, int bSkipExisting){
   ProllyHash hash;
   ChunkStore *cs;
   ConflictTableInfo *aTables = 0;
   int nTables = 0, i, rc;
 
-  rc = doltliteForEachUserTable(db, "dolt_conflicts_", &cfRowModule);
+  rc = bSkipExisting
+     ? doltliteForEachUserTableMissing(db, "dolt_conflicts_", &cfRowModule)
+     : doltliteForEachUserTable(db, "dolt_conflicts_", &cfRowModule);
   if( rc!=SQLITE_OK ) return rc;
   memset(&hash, 0, sizeof(hash));
   doltliteGetSessionMergeState(db, 0, 0, &hash);
@@ -961,13 +963,23 @@ int doltliteRegisterConflictTables(sqlite3 *db){
       if( !zMod ){
         rc = SQLITE_NOMEM;
       }else{
-        rc = doltliteCreateShieldedModule(db, zMod, &cfRowModule, 0);
+        if( !bSkipExisting || sqlite3HashFind(&db->aModule, zMod)==0 ){
+          rc = doltliteCreateShieldedModule(db, zMod, &cfRowModule, 0);
+        }
         sqlite3_free(zMod);
       }
     }
   }
   doltliteConflictsFreeTables(aTables, nTables);
   return rc;
+}
+
+int doltliteRegisterConflictTables(sqlite3 *db){
+  return registerConflictTablesImpl(db, 0);
+}
+
+int doltliteRegisterMissingConflictTables(sqlite3 *db){
+  return registerConflictTablesImpl(db, 1);
 }
 
 #endif

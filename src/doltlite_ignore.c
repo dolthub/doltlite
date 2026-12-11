@@ -499,20 +499,33 @@ static int doltliteIgnoreSetCheck(
   return rc;
 }
 
+int doltliteCheckIgnoreAt(
+  sqlite3 *db,
+  const char *zName,
+  int *pIgnored,
+  const ProllyHash *pCatalog,
+  DoltliteIgnoreSet **ppSet,
+  char **pzErr
+){
+  DoltliteIgnoreSet *pOwn = 0;
+  int rc = SQLITE_OK;
+  *pIgnored = 0;
+  if( !ppSet ) ppSet = &pOwn;
+  if( !*ppSet ) rc = doltliteIgnoreSetLoad(db, pCatalog, ppSet, pzErr);
+  if( rc==SQLITE_OK ){
+    rc = doltliteIgnoreSetCheck(*ppSet, zName, pIgnored, pzErr);
+  }
+  doltliteIgnoreSetFree(pOwn);
+  return rc;
+}
+
 int doltliteCheckIgnore(
   sqlite3 *db,
   const char *zTable,
   int *pIgnored,
   char **pzErr
 ){
-  DoltliteIgnoreSet *pSet = 0;
-  int rc;
-  *pIgnored = 0;
-  rc = doltliteIgnoreSetLoad(db, 0, &pSet, pzErr);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = doltliteIgnoreSetCheck(pSet, zTable, pIgnored, pzErr);
-  doltliteIgnoreSetFree(pSet);
-  return rc;
+  return doltliteCheckIgnoreAt(db, zTable, pIgnored, 0, 0, pzErr);
 }
 
 typedef struct DoltliteLazyVtab DoltliteLazyVtab;
@@ -743,16 +756,8 @@ int doltliteCheckIgnoreContextAt(
   const ProllyHash *pCatalog,
   DoltliteIgnoreSet **ppSet
 ){
-  DoltliteIgnoreSet *pOwn = 0;
   char *zIgnErr = 0;
-  int rc = SQLITE_OK;
-  *pIgnored = 0;
-  if( !ppSet ) ppSet = &pOwn;
-  if( !*ppSet ) rc = doltliteIgnoreSetLoad(db, pCatalog, ppSet, &zIgnErr);
-  if( rc==SQLITE_OK ){
-    rc = doltliteIgnoreSetCheck(*ppSet, zName, pIgnored, &zIgnErr);
-  }
-  doltliteIgnoreSetFree(pOwn);
+  int rc = doltliteCheckIgnoreAt(db, zName, pIgnored, pCatalog, ppSet, &zIgnErr);
   if( rc==SQLITE_CONSTRAINT ){
     if( zIgnErr ){
       sqlite3_result_error(context, zIgnErr, -1);

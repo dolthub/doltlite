@@ -1388,8 +1388,51 @@ static void testWideValuesStayOnDisk(sqlite3 *db){
       "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<1024)"
       " INSERT INTO wide_blob SELECT i, i*3, CAST(printf('%08192d',i) AS BLOB)"
       " FROM c;"
-      "PRAGMA cache_size=-4096");
+      "CREATE TABLE wide_inline(id INTEGER PRIMARY KEY, v INT, b BLOB);"
+      "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<2048)"
+      " INSERT INTO wide_inline SELECT i, i*3, CAST(printf('%02036d',i) AS BLOB)"
+      " FROM c;"
+      "CREATE TABLE narrow_hot(id INTEGER PRIMARY KEY, v TEXT);"
+      "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<2048)"
+      " INSERT INTO narrow_hot SELECT i, printf('%0100d',i) FROM c;");
+
+  pReadMethods = pStore->file.pFile->pMethods;
+  methods = *pReadMethods;
+  methods.xRead = countedRead;
+  pStore->file.pFile->pMethods = &methods;
+  iReadContentEnd = pStore->file.iFileSize;
+
+  /* Under budget: full wide leaves stay resident and repeat scans avoid disk
+  ** I/O. A leaf holds rows up to 2048 bytes in place. */
+  execSql(db, "PRAGMA cache_size=-16384");
   clearNodes(pCache);
+  check("prepare under-budget wide scan", sqlite3_prepare_v2(db,
+      "SELECT sum(length(b)), sum(v), sum(unicode(substr(CAST(b AS TEXT),-1,1)))"
+      " FROM wide_inline", -1, &p, 0)==SQLITE_OK);
+  check("under-budget wide scan result", sqlite3_step(p)==SQLITE_ROW
+      && sqlite3_column_int64(p, 0)==4169728
+      && sqlite3_column_int64(p, 1)==6294528
+      && sqlite3_column_int64(p, 2)>0);
+  check("finish under-budget wide scan", sqlite3_finalize(p)==SQLITE_OK);
+  check("under-budget wide leaves stay full in cache",
+      fullWideLeafBytes(pCache)>2*1024*1024);
+  check("under-budget wide leaf accounting", cacheBytes(pCache)==pCache->nByte
+      && budgetMatches(db, 16384*1024));
+  nReadBytes = 0;
+  check("prepare under-budget wide rescan", sqlite3_prepare_v2(db,
+      "SELECT sum(b=CAST(printf('%02036d',id) AS BLOB)) FROM wide_inline",
+      -1, &p, 0)==SQLITE_OK);
+  check("under-budget wide rescan result", sqlite3_step(p)==SQLITE_ROW
+      && sqlite3_column_int(p, 0)==2048);
+  check("finish under-budget wide rescan", sqlite3_finalize(p)==SQLITE_OK);
+  check("under-budget wide rescan hits cache with zero disk reads",
+      nReadBytes==0);
+
+  /* Over budget: wide leaves compact/evict first, staying within budget while
+  ** preserving small columns and a hot narrow table. */
+  execSql(db, "PRAGMA cache_size=-4096");
+  clearNodes(pCache);
+  execSql(db, "SELECT count(*), sum(length(v)) FROM narrow_hot");
   check("prepare wide blob scan", sqlite3_prepare_v2(db,
       "SELECT sum(length(b)), sum(v), sum(unicode(substr(CAST(b AS TEXT),-1,1)))"
       " FROM wide_blob", -1, &p, 0)==SQLITE_OK);
@@ -1398,14 +1441,11 @@ static void testWideValuesStayOnDisk(sqlite3 *db){
       && sqlite3_column_int64(p, 1)==1574400
       && sqlite3_column_int64(p, 2)>0);
   check("finish wide blob scan", sqlite3_finalize(p)==SQLITE_OK);
-  check("released wide leaves stay compacted beyond the window",
-      fullWideLeafBytes(pCache)<=pCache->nMaxByte/16+16384);
   check("wide leaf accounting", cacheBytes(pCache)==pCache->nByte
       && budgetMatches(db, 4096*1024));
-  pReadMethods = pStore->file.pFile->pMethods;
-  methods = *pReadMethods;
-  methods.xRead = countedRead;
-  pStore->file.pFile->pMethods = &methods;
+  nRead = 0;
+  execSql(db, "SELECT count(*), sum(length(v)) FROM narrow_hot");
+  check("over-budget wide scan preserves hot narrow table", nRead==0);
   nReadBytes = 0;
   execSql(db, "SELECT sum(v) FROM wide_blob");
   check("small columns of wide rows come from cache", nReadBytes<256*1024);
@@ -1416,9 +1456,10 @@ static void testWideValuesStayOnDisk(sqlite3 *db){
   check("wide blobs reload intact", sqlite3_step(p)==SQLITE_ROW
       && sqlite3_column_int(p, 0)==1024);
   check("finish wide blob reload", sqlite3_finalize(p)==SQLITE_OK);
-  check("reading wide blobs goes to disk", nReadBytes>4*1024*1024);
+  check("reading wide blobs beyond budget goes to disk", nReadBytes>4*1024*1024);
   pStore->file.pFile->pMethods = pReadMethods;
-  execSql(db, "DROP TABLE wide_blob; PRAGMA cache_size=-65536");
+  iReadContentEnd = LARGEST_INT64;
+  execSql(db, "DROP TABLE narrow_hot; DROP TABLE wide_blob; DROP TABLE wide_inline; PRAGMA cache_size=-65536");
 }
 
 static ProllyHash nodeHash(int id){
@@ -1766,11 +1807,48 @@ static void testWideReleaseScanAccounting(void){
   check("release-scan keeps wide-full accounting intact",
       cache.nWideFull>0 && cache.nByte==cacheBytes(&cache));
 
-  for(i=2; i<50; i++){
+  for(i=2; i<=12; i++){
     p = putNode(&cache, i, 8192);
+    if( p ){
+      p->bAllowPrefix = 1;
+      prollyCacheRelease(&cache, p);
+    }
+  }
+  check("wide leaves stay whole under budget beyond nMaxByte/16",
+      cache.nWideFull > cache.nMaxByte/4 && cache.nByte<=cache.nMaxByte
+      && cache.nByte==cacheBytes(&cache));
+
+  /* Insert narrow leaves until cache exceeds budget: wide leaves must compact
+  ** first while keeping narrow leaves resident. */
+  {
+    ProllyHash narrowHash = nodeHash(100);
+    p = putNode(&cache, 100, 64);
+    check("insert narrow leaf", p!=0);
+    if( p ) prollyCacheRelease(&cache, p);
+    for(i=101; i<160; i++){
+      p = putNode(&cache, i, 4096);
+      if( p ){
+        p->bAllowPrefix = 1;
+        prollyCacheRelease(&cache, p);
+      }
+    }
+    p = prollyCacheGet(&cache, &narrowHash);
+    check("wide-first eviction preserves narrow leaf", p!=0);
     if( p ) prollyCacheRelease(&cache, p);
   }
   check("wide-full accounting survives compaction and eviction pressure",
+      cache.nByte<=cache.nMaxByte && cache.nByte==cacheBytes(&cache));
+
+  /* Uncompactable wide leaf (bAllowPrefix cleared after wide tracking) is
+  ** evicted cleanly when budget shrinks below nByte. */
+  p = putNode(&cache, 200, 8192);
+  if( p ){
+    p->bAllowPrefix = 1;
+    prollyCacheRelease(&cache, p);
+    p->bAllowPrefix = 0;
+  }
+  prollyCacheSetBudget(&cache, 16*1024);
+  check("uncompactable wide leaf evicted on trim",
       cache.nByte<=cache.nMaxByte && cache.nByte==cacheBytes(&cache));
 
   prollyCacheShrink(&cache);

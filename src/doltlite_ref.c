@@ -496,11 +496,12 @@ int doltliteLoadCommit(sqlite3 *db, const ProllyHash *pHash,
   return rc;
 }
 
-int doltliteForEachUserTableInCatalog(
+static int forEachUserTableInCatalog(
   sqlite3 *db,
   const char *zPrefix,
   const sqlite3_module *pModule,
-  const ProllyHash *pCatalog
+  const ProllyHash *pCatalog,
+  int bSkipExisting
 ){
   struct TableEntry *aTables = 0;
   int nTables = 0, i, rc;
@@ -515,7 +516,9 @@ int doltliteForEachUserTableInCatalog(
         doltliteFreeCatalog(aTables, nTables);
         return SQLITE_NOMEM;
       }
-      rc = doltliteCreateShieldedModule(db, zMod, pModule, 0);
+      if( !bSkipExisting || sqlite3HashFind(&db->aModule, zMod)==0 ){
+        rc = doltliteCreateShieldedModule(db, zMod, pModule, 0);
+      }
       sqlite3_free(zMod);
       if( rc!=SQLITE_OK ){
         doltliteFreeCatalog(aTables, nTables);
@@ -525,6 +528,15 @@ int doltliteForEachUserTableInCatalog(
   }
   doltliteFreeCatalog(aTables, nTables);
   return SQLITE_OK;
+}
+
+int doltliteForEachUserTableInCatalog(
+  sqlite3 *db,
+  const char *zPrefix,
+  const sqlite3_module *pModule,
+  const ProllyHash *pCatalog
+){
+  return forEachUserTableInCatalog(db, zPrefix, pModule, pCatalog, 0);
 }
 
 int doltliteForEachUserTable(
@@ -538,7 +550,21 @@ int doltliteForEachUserTable(
   if( prollyHashIsEmpty(&headCommit) ) return SQLITE_OK;
   rc = doltliteCommitCatalogHash(db, &headCommit, &headCat);
   if( rc!=SQLITE_OK ) return rc;
-  return doltliteForEachUserTableInCatalog(db, zPrefix, pModule, &headCat);
+  return forEachUserTableInCatalog(db, zPrefix, pModule, &headCat, 0);
+}
+
+int doltliteForEachUserTableMissing(
+  sqlite3 *db,
+  const char *zPrefix,
+  const sqlite3_module *pModule
+){
+  ProllyHash headCommit, headCat;
+  int rc;
+  doltliteGetSessionHead(db, &headCommit);
+  if( prollyHashIsEmpty(&headCommit) ) return SQLITE_OK;
+  rc = doltliteCommitCatalogHash(db, &headCommit, &headCat);
+  if( rc!=SQLITE_OK ) return rc;
+  return forEachUserTableInCatalog(db, zPrefix, pModule, &headCat, 1);
 }
 
 #endif

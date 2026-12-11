@@ -7,6 +7,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
 #include "doltlite_register.h"
+#include "doltlite_cmd.h"
 
 #include <string.h>
 
@@ -219,9 +220,10 @@ static void doltliteSignatureFunc(
   doltliteCommitClear(&commit);
 }
 
-int doltliteSignRegister(sqlite3 *db){
-  return sqlite3_create_function(db, "dolt_signature", 1, SQLITE_UTF8, 0,
-                                 doltliteSignatureFunc, 0, 0);
+void doltliteSignRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinScalarFunc(&def, "dolt_signature", 1, SQLITE_UTF8, 0,
+                                    doltliteSignatureFunc);
 }
 
 #endif

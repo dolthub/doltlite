@@ -129,10 +129,9 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   int idx;
   if( pCur->eState!=CURSOR_VALID
    || pProllyCur->eState!=PROLLY_CURSOR_VALID
-   || !pCur->curIntKey
    || pCur->pgnoRoot==1
    || pCur->mmActive
-   || pCur->pMutMap!=0
+   || (pCur->pMutMap!=0 && pCur->pMutMap->nEntries!=0)
    || pCur->cachedPayloadOwned
    || pCur->pCachedFrom!=0 ){
     return SQLITE_NOTFOUND;
@@ -175,9 +174,8 @@ static SQLITE_INLINE int prollyBtCursorNextFastBlobLeaf(BtCursor *pCur){
   int idx;
   if( pCur->eState!=CURSOR_VALID
    || pProllyCur->eState!=PROLLY_CURSOR_VALID
-   || pCur->curIntKey
    || pCur->mmActive
-   || pCur->pMutMap!=0
+   || (pCur->pMutMap!=0 && pCur->pMutMap->nEntries!=0)
    || pCur->cachedPayloadOwned
    || pCur->pCachedFrom!=0 ){
     return SQLITE_NOTFOUND;
@@ -900,24 +898,8 @@ static int prollyBtCursorStepSlow(BtCursor *pCur, int dir){
   return rc;
 }
 
-int prollyBtCursorNext(BtCursor *pCur, int flags){
+static SQLITE_NOINLINE int prollyBtCursorNextSlow(BtCursor *pCur){
   int rc, immediate;
-  (void)flags;
-  if( pCur->curFlags & BTCF_WriteFlag ){
-    pCur->pCur.bWriteScan = 1;
-    if( pCur->nWriteStep<0xffffffff ) pCur->nWriteStep++;
-  }else if( pCur->pCur.bWriteScan ){
-    pCur->pCur.bWriteScan = 0;
-  }
-
-  if( pCur->curIntKey ){
-    rc = prollyBtCursorNextFastIntLeaf(pCur);
-    if( rc!=SQLITE_NOTFOUND ) return rc;
-  }else{
-    rc = prollyBtCursorNextFastBlobLeaf(pCur);
-    if( rc!=SQLITE_NOTFOUND ) return rc;
-  }
-
   rc = prollyBtCursorNextFastMergedLeaf(pCur);
   if( rc!=SQLITE_NOTFOUND ) return rc;
 
@@ -938,6 +920,21 @@ int prollyBtCursorNext(BtCursor *pCur, int flags){
   }
 
   return prollyBtCursorStepSlow(pCur, 1);
+}
+
+SQLITE_NOINLINE int prollyBtCursorNext(BtCursor *pCur, int flags){
+  int rc;
+  (void)flags;
+  if( (pCur->curFlags & BTCF_WriteFlag)!=0 ){
+    pCur->pCur.bWriteScan = 1;
+    if( pCur->nWriteStep<0xffffffff ) pCur->nWriteStep++;
+  }
+
+  rc = pCur->curIntKey
+       ? prollyBtCursorNextFastIntLeaf(pCur)
+       : prollyBtCursorNextFastBlobLeaf(pCur);
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+  return prollyBtCursorNextSlow(pCur);
 }
 int sqlite3BtreeNext(BtCursor *pCur, int flags){
   if( !pCur ) return SQLITE_DONE;
@@ -1081,6 +1078,19 @@ int sqlite3BtreeProllyIndexRowid(BtCursor *pCur, i64 *pRowid){
         }
         return SQLITE_CORRUPT_BKPT;
       }
+    }else if( nKey>=11 && pKey[nKey - 11]==0x00 && pKey[nKey - 10]==0x00
+           && pKey[nKey - 9]==SORTKEY_NUM ){
+      i64 iv = 0;
+      if( sortKeyDecodeExactInt9(pKey + nKey - 8, &iv) ){
+#ifdef SQLITE_DEBUG
+        SortKeyField chk;
+        assert( sortKeyFieldAt(pKey, nKey, pCur->pKeyInfo, -1, &chk, 0, 0)==SQLITE_OK );
+        assert( chk.eType==SORTKEY_NUM && !chk.isReal && chk.iVal==iv );
+#endif
+        *pRowid = iv;
+        return SQLITE_OK;
+      }
+      return SQLITE_CORRUPT_BKPT;
     }
   }
 

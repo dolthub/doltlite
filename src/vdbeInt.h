@@ -110,6 +110,7 @@ struct VdbeCursor {
   ** For CURTYPE_PSEUDO, seekResult is the register holding the record */
 #ifdef DOLTLITE_PROLLY
   u8 idxRowidCacheValid;  /* True if idxRowidCache is valid */
+  u8 sorterPinned;        /* Pseudo-cursor backed by pinned in-memory sorter */
   i64 idxRowidCache;      /* Rowid decoded from the current index entry */
   u32 *aPkSeekMap;        /* Deferred seek by primary key: PK column slots
                           ** in the pAltCursor index record */
@@ -790,9 +791,21 @@ int sqlite3VdbeCheckFkDeferred(Vdbe*);
   #define ExpandBlob(P) SQLITE_OK
 #endif
 #ifdef DOLTLITE_PROLLY
+int sqlite3VdbeSorterWriteSingleField(const VdbeCursor *, u32, const u8 *, int);
 /* OP_Column P5 flag: skip the sortkey-only shortcut so aType[] and aOffset[]
 ** are populated from the reconstructed SQLite record header. */
-#define OPFLAG_NO_SORTKEY 0x02
+#define OPFLAG_NO_SORTKEY    0x02
+/* OP_Column P5 flag: fused OP_Column -> OP_MakeRecord(1 col) -> OP_SorterInsert
+** where both intermediate registers are dead after OP_SorterInsert. */
+#ifndef OPFLAG_SORTER_DIRECT
+#define OPFLAG_SORTER_DIRECT 0x04
+#endif
+/* OP_Column P5 flag: output register is consumed exclusively by pure built-in
+** scalar functions before cursor movement or mutation, so inline BLOB values
+** may borrow pC->aRow as MEM_Blob|MEM_Ephem without copying. */
+#ifndef OPFLAG_EPHEM_OK
+#define OPFLAG_EPHEM_OK      0x08
+#endif
 #endif
 
 #endif /* !defined(SQLITE_VDBEINT_H) */

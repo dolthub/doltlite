@@ -38,8 +38,6 @@ int doltliteVcSealRefMutationTxn(
   int bHookApproved
 );
 
-int doltliteBranchesRegister(sqlite3 *db);
-
 int doltliteRestoreSessionFields(
   sqlite3 *db,
   const DoltliteTxnState *p,

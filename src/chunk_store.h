@@ -115,19 +115,21 @@
 ** overridable at runtime: DOLTLITE_WAL_CHECKPOINT_THRESHOLD in bytes and
 ** DOLTLITE_WAL_CHECKPOINT_CHUNKS in records. */
 #ifndef CS_WAL_CHECKPOINT_BYTES
-# define CS_WAL_CHECKPOINT_BYTES  (8*1024*1024)
+# define CS_WAL_CHECKPOINT_BYTES  (4*1024*1024)
 #endif
 #ifndef CS_WAL_CHECKPOINT_CHUNKS
-# define CS_WAL_CHECKPOINT_CHUNKS 4096
+# define CS_WAL_CHECKPOINT_CHUNKS 2048
 #endif
 
 /* A run of small commits zero-fills CS_ZERO_TAIL_BYTES past the logical end,
 ** so the commits that follow overwrite written blocks instead of growing the
 ** file: syncing a file that grew costs a filesystem journal commit as well.
-** Refills stay capped at 1 MiB so medium autocommit bursts do not pay for a
-** 4 MiB zero-fill + fsync whose tail is mostly truncated on close; open and
-** recovery still recognize up to CS_ZERO_TAIL_MAX_BYTES (4 MiB) of zeros.
-** Larger batches gain nothing and append as before.
+** Small-commit refills stay capped at 1 MiB so medium autocommit bursts do
+** not pay for a larger zero-fill + fsync whose tail is mostly truncated on
+** close; medium-commit bursts (128 KiB..256 KiB, e.g. consecutive CREATE
+** INDEX commits) refill 2 MiB so a burst of ~1 MiB+ writes in-place without
+** stalling mid-burst. Open and recovery recognize up to CS_ZERO_TAIL_MAX_BYTES
+** (4 MiB) of zeros. Larger batches gain nothing and append as before.
 ** The inherited suites that testfixture runs measure the file and count
 ** its writes, so that build appends as stock expects. */
 #ifdef SQLITE_TEST
@@ -135,9 +137,11 @@
 #else
 # define CS_ZERO_TAIL_ENABLED   1
 #endif
-#define CS_ZERO_TAIL_BYTES      (1024*1024)
-#define CS_ZERO_TAIL_MAX_BYTES  (4*1024*1024)
-#define CS_ZERO_TAIL_MAX_COMMIT (128*1024)
+#define CS_ZERO_TAIL_BYTES        (1024*1024)
+#define CS_ZERO_TAIL_MEDIUM_BYTES (2*1024*1024)
+#define CS_ZERO_TAIL_MAX_BYTES    (4*1024*1024)
+#define CS_ZERO_TAIL_SMALL_COMMIT (128*1024)
+#define CS_ZERO_TAIL_MAX_COMMIT   (256*1024)
 /* Minimum zero-tail probe; larger sectors scale up to CS_MAX_SECTOR_SIZE. */
 #define CS_ZERO_TAIL_PROBE      4096
 #define CS_MIN_SECTOR_SIZE      512
@@ -452,11 +456,67 @@ struct ChunkStore {
 void csManifestSeal(u8 *aBuf, i64 iOffset);
 int csManifestHashState(const u8 *aBuf, i64 iOffset);
 
+typedef struct ChunkStoreProbedOpen ChunkStoreProbedOpen;
+struct ChunkStoreProbedOpen {
+  char *zCanonical;
+  sqlite3_file *pFile;
+  int bKnownExists;
+  int exists;
+  int bReadOnly;
+  int bHaveManifest;
+  u8 aManifest[CHUNK_MANIFEST_SIZE];
+};
+
+static SQLITE_INLINE void chunkStoreProbedOpenClear(ChunkStoreProbedOpen *p){
+  if( !p ) return;
+  if( p->pFile ){ sqlite3OsCloseFree(p->pFile); p->pFile = 0; }
+  sqlite3_free(p->zCanonical);
+  p->zCanonical = 0;
+  p->bKnownExists = 0;
+  p->exists = 0;
+  p->bReadOnly = 0;
+  p->bHaveManifest = 0;
+}
+
+typedef struct DoltliteFileIdent DoltliteFileIdent;
+struct DoltliteFileIdent {
+  u64 dev;
+  u64 ino;
+  i64 fileSize;
+  i64 mtimeSec;
+  i64 mtimeNsec;
+  i64 ctimeSec;
+  i64 ctimeNsec;
+  int pid;
+  int bHasLivePeer;
+};
+
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+int doltliteOsFileIdent(sqlite3_file *id, DoltliteFileIdent *pOut);
+int doltliteOsHasLivePeer(sqlite3_file *id);
+#if defined(__APPLE__)
+int doltliteOsCanonicalizeOpenFile(sqlite3_file *id, char **pzOut);
+#endif
+int doltliteOsPresenceTryJoin(sqlite3_vfs *pVfs, const char *zPath,
+                              const char *zBranch, sqlite3_int64 *piOffset);
+int doltliteOsPresenceRegister(sqlite3_vfs *pVfs, const char *zPath,
+                               const char *zBranch, sqlite3_file *pHolderFile,
+                               sqlite3_int64 iOffset);
+void doltliteOsPresenceRelease(sqlite3_vfs *pVfs, const char *zPath,
+                               const char *zBranch, sqlite3_file *pHolderFile,
+                               const char *zLockPath, int *pbReleaseOs);
+int doltliteOsPresenceCheckLocal(sqlite3_vfs *pVfs, const char *zPath,
+                                 const char *zBranch, int bSelfHolds,
+                                 int *pbHandled, int *pbInUse);
+#endif
+void doltliteTailCacheEvictInode(u64 dev, u64 ino);
+
 int chunkStoreOpen(ChunkStore *cs, sqlite3_vfs *pVfs,
                    const char *zFilename, int flags);
 
 int chunkStoreOpenDeferred(ChunkStore *cs, sqlite3_vfs *pVfs,
-                           const char *zFilename, int flags);
+                           const char *zFilename, int flags,
+                           ChunkStoreProbedOpen *pProbe);
 
 int chunkStoreClose(ChunkStore *cs);
 
@@ -781,6 +841,9 @@ int chunkStoreGetLockFile(ChunkStore *cs, sqlite3_file **ppFile);
 /* *pRead is true only when all nBuf header bytes were read. */
 int chunkStoreReadFileHeader(sqlite3_vfs *pVfs, const char *zFilename,
                              u8 *aBuf, int nBuf, int *pRead);
+int chunkStoreProbeFile(sqlite3_vfs *pVfs, const char *zFilename, int vfsFlags,
+                        int bKnownExists, u8 *aBuf, int nBuf, int *pRead,
+                        ChunkStoreProbedOpen *pKeep);
 
 /* File-backed segmented write-buffer helpers (chunk_staging.c). */
 int csGrowWriteBufSeg(ChunkStore *cs, i64 nNeeded);

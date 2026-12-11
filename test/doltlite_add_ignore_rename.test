@@ -120,26 +120,23 @@ foreach stage {dot all commit force} {
     INSERT INTO dolt_ignore VALUES('a*',1),('*b',0);
     ALTER TABLE ab RENAME TO kept;
   }
+  set ref STAGED
+  set result 0
   switch $stage {
     dot {set sql {SELECT dolt_add('.')}}
     all {set sql {SELECT dolt_add('-A')}}
-    commit {set sql {SELECT dolt_commit('-Am','rename')}}
+    commit {
+      set sql {SELECT length(dolt_commit('-Am','rename'))}
+      set result 40
+      set ref HEAD
+    }
     force {set sql {SELECT dolt_add('-A','-f')}}
   }
-  if {$stage eq "force"} {
-    do_execsql_test add-ignore-rename-source-conflict-force $sql {0}
-    do_execsql_test add-ignore-rename-source-conflict-force-staged {
-      SELECT * FROM dolt_at_kept('STAGED');
-    } {1}
-  } else {
-    do_test add-ignore-rename-source-conflict-$stage {
-      set rc [catch {execsql $sql} msg]
-      list $rc [string match {*conflicting patterns*dolt_ignore*} $msg]
-    } {1 1}
-    do_execsql_test add-ignore-rename-source-conflict-$stage-unchanged {
-      SELECT * FROM dolt_at_ab('STAGED');
-    } {1}
-  }
+  do_execsql_test add-ignore-rename-source-conflict-$stage $sql $result
+  do_execsql_test add-ignore-rename-source-conflict-$stage-destination \
+    "SELECT id FROM dolt_at_kept('$ref');" {1}
+  do_catchsql_test add-ignore-rename-source-conflict-$stage-source-removed \
+    "SELECT id FROM dolt_at_ab('$ref');" [list 1 "table not found: ab at $ref"]
 }
 
 foreach key {INTEGER INT} {

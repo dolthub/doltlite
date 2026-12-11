@@ -1,5 +1,7 @@
 #include "prolly_mutmap.h"
 #include "prolly_node.h"
+#include "prolly_btree_int.h"
+#include "prolly_chunker.h"
 #include "lib/c_test_common.h"
 
 typedef struct TestKey {
@@ -321,8 +323,8 @@ static void testReinsertDeleteOom(void){
 
   prollyMutMapFree(&mm);
 
-  /* OOM during identity-order materialization (aOrder and aPos) must propagate
-  ** SQLITE_NOMEM cleanly and leave the map intact for retry. */
+  /* OOM during identity-order materialization (aOrder dir and block 0)
+  ** must propagate SQLITE_NOMEM cleanly and leave the map intact for retry. */
   {
     int failStep;
     for(failStep = 1; failStep <= 2; failStep++){
@@ -344,6 +346,66 @@ static void testReinsertDeleteOom(void){
             mm.nEntries==3 && mm.orderIdentity==0 && mm.orderDirty==0);
       prollyMutMapFree(&mm);
     }
+  }
+
+  /* Zero-copy heap-value undo OOM: transferring e->pVal to undo uses zero
+  ** allocations, so failing alloc #1 hits replaceEntryValue and popUndoRec
+  ** must restore e->pVal, nVal, nValAlloc, bValHeap, and mm->nBytes intact. */
+  {
+    u8 *pBig1 = (u8*)sqlite3_malloc(70000);
+    u8 *pBig2 = (u8*)sqlite3_malloc(72000);
+    check("alloc big payloads for undo oom", pBig1!=0 && pBig2!=0);
+    if( pBig1 && pBig2 ){
+      u8 *pOrigPtr;
+      i64 nBytesBefore;
+      memset(pBig1, 0x31, 70000);
+      memset(pBig2, 0x42, 72000);
+      prollyMutMapInitMode(&mm, 1, 0);
+      check("zcopy-oom seed key 1",
+            prollyMutMapInsert(&mm, 0, 0, 1, pBig1, 70000)==SQLITE_OK);
+      check("zcopy-oom seed key 2",
+            prollyMutMapInsert(&mm, 0, 0, 2, smallVal, sizeof(smallVal))==SQLITE_OK);
+      prollyMutMapPushSavepoint(&mm, 1);
+      /* Fail undo-array realloc before transfer touches entry 1. */
+      e = 0;
+      check("zcopy-oom find key 1",
+            prollyMutMapFindRc(&mm, 0, 0, 1, &e)==SQLITE_OK && e && e->bValHeap==1);
+      pOrigPtr = e->pVal;
+      nBytesBefore = prollyMutMapBytes(&mm);
+      oomFailCountdown = 1;
+      rc = prollyMutMapInsert(&mm, 0, 0, 1, pBig2, 72000);
+      oomFailCountdown = 0;
+      check("zcopy-oom undo-array grow NOMEM", rc==SQLITE_NOMEM);
+      check("zcopy-oom undo-array NOMEM preserves entry",
+            e->pVal==pOrigPtr && e->nVal==70000 && e->nValAlloc==70000
+            && e->bValHeap==1 && mm.nUndo==0
+            && prollyMutMapBytes(&mm)==nBytesBefore);
+      /* Warm undo array via key 2, then fail replaceEntryValue on key 1. */
+      check("zcopy-oom warm undo array",
+            prollyMutMapInsert(&mm, 0, 0, 2, otherVal, sizeof(otherVal))==SQLITE_OK);
+      undoBefore = mm.nUndo;
+      nBytesBefore = prollyMutMapBytes(&mm);
+      oomFailCountdown = 1;
+      rc = prollyMutMapInsertGetEntry(&mm, 0, 0, 1, pBig2, 72000, &out);
+      oomFailCountdown = 0;
+      check("zcopy-oom replace NOMEM", rc==SQLITE_NOMEM && out==0);
+      check("zcopy-oom replace NOMEM restores transferred heap buffer",
+            e->pVal==pOrigPtr && e->nVal==70000 && e->nValAlloc==70000
+            && e->bValHeap==1 && mm.nUndo==undoBefore
+            && prollyMutMapBytes(&mm)==nBytesBefore
+            && memcmp(e->pVal, pBig1, 70000)==0);
+      /* Fail copyEntryData large-value malloc on new key 3. */
+      nBytesBefore = prollyMutMapBytes(&mm);
+      oomFailCountdown = 1;
+      rc = prollyMutMapInsert(&mm, 0, 0, 3, pBig2, 72000);
+      oomFailCountdown = 0;
+      check("zcopy-oom copyEntryData large value NOMEM", rc==SQLITE_NOMEM);
+      check("zcopy-oom copyEntryData NOMEM preserves count and bytes",
+            mm.nEntries==2 && prollyMutMapBytes(&mm)==nBytesBefore);
+      prollyMutMapFree(&mm);
+    }
+    sqlite3_free(pBig1);
+    sqlite3_free(pBig2);
   }
 
   check("oom test releases all allocations", sqlite3_memory_used()==nBefore);
@@ -621,10 +683,12 @@ static void testArenaPoolingAndOversize(void){
   memset(huge, 0x7c, 70000);
 
   prollyMutMapInitMode(&mm, 1, 0);
-  /* First insert is oversized (> MUTMAP_ARENA_MAX/4): must not pin pArena. */
+  /* Oversized values (> MUTMAP_ARENA_MAX/4) go directly to heap so savepoint
+  ** undo can transfer ownership zero-copy and never pin pArena. */
   check("oversize first insert",
         prollyMutMapInsert(&mm, 0, 0, 1, huge, 70000)==SQLITE_OK);
-  check("oversize goes to pBigArena", mm.pBigArena!=0 && mm.pArena==0);
+  check("oversize value goes to heap without pinning pArena",
+        mm.bHasValHeap==1 && mm.pArena==0 && mm.pBigArena==0);
 
   /* Next 600 inserts of 1080B must pool into growing blocks up to 262144. */
   for(i=2; i<=601; i++){
@@ -648,6 +712,13 @@ static void testArenaPoolingAndOversize(void){
           prollyMutMapInsert(&mm, 0, 0, 602, huge, 70000)==SQLITE_OK);
     check("second oversize leaves pArena head intact", mm.pArena==pHeadBefore);
   }
+  prollyMutMapFree(&mm);
+
+  /* Oversized blob keys (> MUTMAP_ARENA_MAX/4) still use pBigArena. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  check("oversize blob key insert",
+        prollyMutMapInsert(&mm, huge, 70000, 0, row, 16)==SQLITE_OK);
+  check("oversize blob key goes to pBigArena", mm.pBigArena!=0 && mm.pArena==0);
   prollyMutMapFree(&mm);
   sqlite3_free(huge);
   check("arena pooling frees all memory", sqlite3_memory_used()==nMemBefore);
@@ -675,11 +746,11 @@ static void testNInsertsAndLazyOrder(void){
     }
     check("nInserts exact during build", mm.nInserts==countLiveInserts(&mm));
   }
-  check("aOrder/aPos deferred while appendSorted",
-        mm.aOrder==0 && mm.aPos==0 && mm.nOrderAlloc==0);
-  check("ensureOrder uses orderIdentity without allocating aOrder",
+  check("order blocks deferred while appendSorted",
+        mm.aOrder==0 && mm.nOrderBlocks==0 && mm.nOrderBlockAlloc==0);
+  check("ensureOrder uses orderIdentity without allocating blocks",
         prollyMutMapEnsureOrder(&mm)==SQLITE_OK
-        && mm.orderIdentity==1 && mm.aOrder==0 && mm.aPos==0);
+        && mm.orderIdentity==1 && mm.aOrder==0 && mm.nOrderBlocks==0);
   check("identity iter first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
   for(i=1; i<=64; i++){
     check("identity iter valid", prollyMutMapIterValid(&it));
@@ -708,7 +779,7 @@ static void testNInsertsAndLazyOrder(void){
   check("append new delete in sp1",
         prollyMutMapDelete(&mm, 0, 0, 66)==SQLITE_OK);
   check("nInserts after sp1 appends", mm.nInserts==33);
-  check("still no aOrder/aPos allocated", mm.aOrder==0 && mm.aPos==0);
+  check("still no order blocks allocated", mm.aOrder==0 && mm.nOrderBlocks==0);
 
   /* Nested sp2 rollback with aPos==NULL. */
   prollyMutMapPushSavepoint(&mm, 2);
@@ -729,12 +800,12 @@ static void testNInsertsAndLazyOrder(void){
         mm.nEntries==64 && mm.nInserts==32
         && mm.nInserts==countLiveInserts(&mm));
 
-  /* Unsorted insert materializes aOrder/aPos lazily on ensureOrder. */
+  /* Unsorted insert materializes order blocks lazily on ensureOrder. */
   check("unsorted insert",
         prollyMutMapInsert(&mm, 0, 0, -5, v1, 4)==SQLITE_OK);
-  check("ensureOrder materializes aOrder/aPos when unsorted",
+  check("ensureOrder materializes blocks when unsorted",
         prollyMutMapEnsureOrder(&mm)==SQLITE_OK
-        && mm.orderIdentity==0 && mm.aOrder!=0 && mm.aPos!=0);
+        && mm.orderIdentity==0 && mm.aOrder!=0 && mm.nOrderBlocks>=1);
   check("unsorted nInserts exact", mm.nInserts==33);
 
   /* Clear resets nInserts and returns to lazy orderDirty state. */
@@ -821,17 +892,625 @@ static void testIdentityOrderGapAndInlineStorage(void){
   check("interleaved map releases all memory", sqlite3_memory_used()==nMemBefore);
 }
 
+static void verifyBlockInvariants(const char *tag, const ProllyMutMap *mm){
+  int b, expectStart = 0;
+  if( mm->orderDirty || mm->orderIdentity ) return;
+  if( mm->nEntries==0 ){
+    check(tag, mm->nOrderBlocks==0);
+    return;
+  }
+  check(tag, mm->nOrderBlocks>=1 && mm->aOrder!=0);
+  for(b = 0; b < mm->nOrderBlocks; b++){
+    const ProllyMutMapOrderBlock *pB = &mm->aOrder[b];
+    int k;
+    if( pB->iStart!=expectStart || pB->nCount<=0
+     || pB->nCount>MUTMAP_ORDER_BLOCK_CAP || pB->aPhys==0
+     || pB->firstPrefix!=mm->aEntries[pB->aPhys[0]].keyPrefix ){
+      check(tag, 0);
+      return;
+    }
+    for(k = 1; k < pB->nCount; k++){
+      const ProllyMutMapEntry *a = &mm->aEntries[pB->aPhys[k-1]];
+      const ProllyMutMapEntry *c = &mm->aEntries[pB->aPhys[k]];
+      if( prollyKeyCmp(a->pKey, a->nKey, c->pKey, c->nKey)>=0 ){
+        check(tag, 0);
+        return;
+      }
+    }
+    if( b>0 ){
+      const ProllyMutMapOrderBlock *pPrev = &mm->aOrder[b-1];
+      const ProllyMutMapEntry *a = &mm->aEntries[pPrev->aPhys[pPrev->nCount-1]];
+      const ProllyMutMapEntry *c = &mm->aEntries[pB->aPhys[0]];
+      if( prollyKeyCmp(a->pKey, a->nKey, c->pKey, c->nKey)>=0 ){
+        check(tag, 0);
+        return;
+      }
+    }
+    expectStart += pB->nCount;
+  }
+  check(tag, expectStart==mm->nEntries);
+}
+
+static void testTwoLevelBlocksRandom50k(int isIntKey){
+  enum { N = 50000 };
+  ProllyMutMap mm;
+  ProllyMutMapIter it;
+  ProllyMutMapEntry *e = 0;
+  int *order;
+  u8 kbuf[16], vbuf[8];
+  u32 rng = isIntKey ? 0x12345678u : 0x87654321u;
+  int i, idx, found;
+
+  order = (int*)sqlite3_malloc64((u64)N * sizeof(int));
+  check("alloc 50k order", order!=0);
+  if( !order ) return;
+  for(i=0; i<N; i++) order[i] = i;
+  for(i=N-1; i>0; i--){
+    int j, tmp;
+    rng = rng * 1664525u + 1013904223u;
+    j = (int)(rng % (u32)(i + 1));
+    tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+  }
+
+  prollyMutMapInitMode(&mm, (u8)isIntKey, 0);
+  for(i=0; i<N; i++){
+    int k = order[i] * 2 + 10;
+    int rc;
+    memcpy(vbuf, &k, 4);
+    memcpy(vbuf + 4, &i, 4);
+    if( isIntKey ){
+      rc = prollyMutMapResolveSortedPos(&mm, 0, 0, k, &idx, &found);
+      if( rc!=SQLITE_OK || found!=0 ){ check("50k int resolve miss", 0); break; }
+      rc = prollyMutMapInsert(&mm, 0, 0, k, vbuf, 8);
+    }else{
+      memset(kbuf, 0, sizeof(kbuf));
+      kbuf[0] = (u8)((k >> 24) & 0xff); kbuf[1] = (u8)((k >> 16) & 0xff);
+      kbuf[2] = (u8)((k >> 8) & 0xff);  kbuf[3] = (u8)(k & 0xff);
+      kbuf[8] = (u8)(k & 0x7f);         kbuf[11] = (u8)((k >> 7) & 0xff);
+      rc = prollyMutMapResolveSortedPos(&mm, kbuf, 12, 0, &idx, &found);
+      if( rc!=SQLITE_OK || found!=0 ){ check("50k blob resolve miss", 0); break; }
+      rc = prollyMutMapInsert(&mm, kbuf, 12, 0, vbuf, 8);
+    }
+    if( rc!=SQLITE_OK ){ check("50k insert ok", 0); break; }
+  }
+  check("50k count exact", mm.nEntries==N && mm.orderDirty==0 && mm.orderIdentity==0);
+  check("50k split into many blocks", mm.nOrderBlocks>=150);
+  verifyBlockInvariants("50k block invariants", &mm);
+
+  /* Duplicate updates + deletes on random entries */
+  for(i=0; i<200; i++){
+    int k = (i * 251 % N) * 2 + 10;
+    int nv = k + 777;
+    if( isIntKey ){
+      check("50k dup update", prollyMutMapInsert(&mm, 0, 0, k, (u8*)&nv, 4)==SQLITE_OK);
+      if( i%2==0 ) check("50k del", prollyMutMapDelete(&mm, 0, 0, k)==SQLITE_OK);
+    }else{
+      memset(kbuf, 0, sizeof(kbuf));
+      kbuf[0] = (u8)((k >> 24) & 0xff); kbuf[1] = (u8)((k >> 16) & 0xff);
+      kbuf[2] = (u8)((k >> 8) & 0xff);  kbuf[3] = (u8)(k & 0xff);
+      kbuf[8] = (u8)(k & 0x7f);         kbuf[11] = (u8)((k >> 7) & 0xff);
+      check("50k blob dup update", prollyMutMapInsert(&mm, kbuf, 12, 0, (u8*)&nv, 4)==SQLITE_OK);
+      if( i%2==0 ) check("50k blob del", prollyMutMapDelete(&mm, kbuf, 12, 0)==SQLITE_OK);
+    }
+  }
+  check("50k count unchanged after updates/deletes", mm.nEntries==N);
+
+  /* Forward iteration check across all 50,000 entries */
+  check("50k iter first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+  for(i=0; i<N; i++){
+    int want = i * 2 + 10;
+    int got;
+    if( !prollyMutMapIterValid(&it) ){ check("50k iter valid", 0); break; }
+    e = prollyMutMapIterEntry(&it);
+    if( isIntKey ){
+      got = (int)prollyMutMapEntryIntKey(e);
+    }else{
+      got = ((int)e->pKey[0] << 24) | ((int)e->pKey[1] << 16)
+          | ((int)e->pKey[2] << 8)  | (int)e->pKey[3];
+    }
+    if( got!=want ){ check("50k iter sorted exact", 0); break; }
+    prollyMutMapIterNext(&it);
+  }
+  check("50k iter finished", i==N && !prollyMutMapIterValid(&it));
+
+  /* Backward walk + IterLast + EntryAt + OrderIndexFromEntry + IterSeek */
+  check("50k iter last", prollyMutMapIterLast(&it, &mm)==SQLITE_OK && prollyMutMapIterValid(&it));
+  check("50k last idx", it.idx==N-1);
+  for(i=0; i<100; i++){
+    int pos = (i * 503) % N;
+    int want = pos * 2 + 10;
+    int got;
+    check("50k entryAt", prollyMutMapEntryAt(&mm, pos, &e)==SQLITE_OK && e!=0);
+    check("50k orderIdxFromEntry", prollyMutMapOrderIndexFromEntry(&mm, e)==pos);
+    if( isIntKey ){
+      got = (int)prollyMutMapEntryIntKey(e);
+      check("50k seek exact", prollyMutMapIterSeek(&it, &mm, 0, 0, want)==SQLITE_OK
+            && it.idx==pos && prollyMutMapIterEntry(&it)==e);
+      check("50k seek upper", prollyMutMapIterSeek(&it, &mm, 0, 0, want+1)==SQLITE_OK
+            && it.idx==pos+1);
+    }else{
+      got = ((int)e->pKey[0] << 24) | ((int)e->pKey[1] << 16)
+          | ((int)e->pKey[2] << 8)  | (int)e->pKey[3];
+      check("50k blob seek exact", prollyMutMapIterSeek(&it, &mm, e->pKey, e->nKey, 0)==SQLITE_OK
+            && it.idx==pos && prollyMutMapIterEntry(&it)==e);
+    }
+    if( got!=want ){ check("50k entryAt value", 0); break; }
+  }
+  /* Seek before first and after last */
+  if( isIntKey ){
+    check("50k seek before first", prollyMutMapIterSeek(&it, &mm, 0, 0, 1)==SQLITE_OK
+          && it.idx==0 && prollyMutMapEntryIntKey(prollyMutMapIterEntry(&it))==10);
+    check("50k seek after last", prollyMutMapIterSeek(&it, &mm, 0, 0, N*2+100)==SQLITE_OK
+          && !prollyMutMapIterValid(&it));
+  }
+
+  /* Seek at exact block boundaries (first and last of each block) */
+  if( isIntKey ){
+    int b;
+    for(b=0; b<mm.nOrderBlocks; b++){
+      const ProllyMutMapOrderBlock *pB = &mm.aOrder[b];
+      i64 kFirst = prollyMutMapEntryIntKey(&mm.aEntries[pB->aPhys[0]]);
+      i64 kLast = prollyMutMapEntryIntKey(&mm.aEntries[pB->aPhys[pB->nCount-1]]);
+      check("50k seek blk first", prollyMutMapIterSeek(&it, &mm, 0, 0, kFirst)==SQLITE_OK
+            && it.idx==pB->iStart && prollyMutMapEntryIntKey(prollyMutMapIterEntry(&it))==kFirst);
+      check("50k seek blk after last", prollyMutMapIterSeek(&it, &mm, 0, 0, kLast+1)==SQLITE_OK
+            && it.idx==pB->iStart + pB->nCount);
+    }
+  }
+
+  prollyMutMapFree(&mm);
+  sqlite3_free(order);
+}
+
+static void testTwoLevelBlocksOrderedAndKeepSorted(void){
+  ProllyMutMap mm;
+  ProllyMutMapIter it;
+  ProllyMutMapEntry *e = 0;
+  u8 v[8] = {1,2,3,4,5,6,7,8};
+  int i, outIdx;
+
+  /* 1. keepSorted=1 sequential right-edge appends across 4 full blocks (1030 entries) */
+  prollyMutMapInitMode(&mm, 1, 1);
+  for(i=0; i<1030; i++){
+    check("ks seq append", prollyMutMapInsert(&mm, 0, 0, (i64)i * 10, v, 8)==SQLITE_OK);
+  }
+  check("ks right-edge block count", mm.nOrderBlocks==5);
+  verifyBlockInvariants("ks seq invariants", &mm);
+
+  /* 2. Insert into beginning, middle, and right-half of full blocks to hit all split paths */
+  check("ks split pos==0", prollyMutMapInsert(&mm, 0, 0, -100, v, 8)==SQLITE_OK);
+  check("ks split left half", prollyMutMapInsert(&mm, 0, 0, 55, v, 8)==SQLITE_OK);
+  check("ks split right half", prollyMutMapInsert(&mm, 0, 0, 2600 + 2005, v, 8)==SQLITE_OK);
+  check("ks split mid-block", prollyMutMapInsert(&mm, 0, 0, 5120 + 1285, v, 8)==SQLITE_OK);
+  verifyBlockInvariants("ks split invariants", &mm);
+
+  /* 3. prollyMutMapInsertAtOrderIdx on multi-block map */
+  check("ks insertAtOrderIdx hit",
+        prollyMutMapInsertAtOrderIdx(&mm, 0, 0, 0, -200, v, 8, &e, &outIdx)==SQLITE_OK
+        && outIdx==0 && e!=0);
+  check("ks insertAtOrderIdx miss fallback",
+        prollyMutMapInsertAtOrderIdx(&mm, 0, 0, 0, 999999, v, 8, &e, &outIdx)==SQLITE_OK
+        && e!=0);
+  verifyBlockInvariants("ks insertAtOrderIdx invariants", &mm);
+
+  /* 4. Direct it.idx mutation fallback in prollyMutMapIterEntry */
+  check("ks iter first", prollyMutMapIterFirst(&it, &mm)==SQLITE_OK);
+  it.idx = 500;
+  e = prollyMutMapIterEntry(&it);
+  check("ks iter direct idx mutation matches orderPhys",
+        e==&mm.aEntries[prollyMutMapOrderPhys(&mm, 500)]);
+
+  /* 5. Savepoint push/rollback on keepSorted=1 freeing empty blocks + partial blocks */
+  prollyMutMapPushSavepoint(&mm, 1);
+  for(i=0; i<600; i++){
+    check("ks sp1 insert", prollyMutMapInsert(&mm, 0, 0, 2000000 + i, v, 8)==SQLITE_OK);
+  }
+  check("ks sp1 grew blocks", mm.nOrderBlocks>=7);
+  check("ks sp1 rollback", prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+  check("ks sp1 rollback count", mm.nEntries==1036);
+  verifyBlockInvariants("ks sp1 rollback invariants", &mm);
+  prollyMutMapFree(&mm);
+
+  /* 6. keepSorted=0: identity -> multi-block materialize (>256 entries) -> rollback -> clear */
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=1; i<=600; i++){
+    check("id multi append", prollyMutMapInsert(&mm, 0, 0, i*2, v, 8)==SQLITE_OK);
+  }
+  check("id multi ensureOrder identity",
+        prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.orderIdentity==1 && mm.nOrderBlocks==0);
+  /* Out-of-order insert materializes 601 entries into multiple blocks */
+  check("id multi materialize", prollyMutMapInsert(&mm, 0, 0, 1, v, 8)==SQLITE_OK);
+  check("id multi materialized blocks", mm.orderIdentity==0 && mm.nOrderBlocks>=3);
+  verifyBlockInvariants("id multi materialize invariants", &mm);
+
+  /* Empty and 1-entry sortOrder when appendSorted==0 */
+  prollyMutMapPushSavepoint(&mm, 1);
+  prollyMutMapClear(&mm);
+  mm.appendSorted = 0; mm.orderDirty = 1;
+  check("sortOrder 0 entries", prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.nOrderBlocks==0);
+  check("insert 1", prollyMutMapInsert(&mm, 0, 0, 42, v, 8)==SQLITE_OK);
+  mm.appendSorted = 0; mm.orderDirty = 1;
+  check("sortOrder 1 entry", prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.nOrderBlocks==1);
+  verifyBlockInvariants("sortOrder 1 entry invariants", &mm);
+
+  /* IterLast on empty map */
+  prollyMutMapClear(&mm);
+  check("iterLast empty", prollyMutMapIterLast(&it, &mm)==SQLITE_OK && !prollyMutMapIterValid(&it));
+  prollyMutMapFree(&mm);
+}
+
+static void testTwoLevelBlocksOom(void){
+  sqlite3_mem_methods methods;
+  sqlite3_int64 nBefore;
+  ProllyMutMap mm;
+  u8 v[4] = {1,2,3,4};
+  int i, rc;
+
+  check("blk-oom get malloc", sqlite3_config(SQLITE_CONFIG_GETMALLOC, &oomOrigAlloc)==SQLITE_OK);
+  methods = oomOrigAlloc;
+  methods.xMalloc = oomMalloc;
+  methods.xRealloc = oomRealloc;
+  check("blk-oom set malloc", sqlite3_config(SQLITE_CONFIG_MALLOC, &methods)==SQLITE_OK);
+  check("blk-oom init", sqlite3_initialize()==SQLITE_OK);
+  nBefore = sqlite3_memory_used();
+
+  /* 1. Multi-block orderBlocksPrepareCount partial OOM + cleanup */
+  prollyMutMapInitMode(&mm, 1, 0);
+  for(i=500; i>=1; i--){
+    check("blk-oom seed desc", prollyMutMapInsert(&mm, 0, 0, i, v, 4)==SQLITE_OK);
+  }
+  /* ensureOrder allocates: 1=sortScratch, 2=dir, 3=blk0, 4=blk1, 5=blk2 */
+  oomFailCountdown = 4;
+  rc = prollyMutMapEnsureOrder(&mm);
+  oomFailCountdown = 0;
+  check("blk-oom prepareCount partial fail", rc==SQLITE_NOMEM && mm.orderDirty==1);
+  check("blk-oom ensureOrder retry succeeds", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+  verifyBlockInvariants("blk-oom post-retry invariants", &mm);
+  prollyMutMapFree(&mm);
+
+  /* 2. keepSorted split OOM (dir realloc & spare block malloc) + spare reuse */
+  prollyMutMapInitMode(&mm, 1, 1);
+  for(i=0; i<256; i++){
+    check("blk-oom fill blk0", prollyMutMapInsert(&mm, 0, 0, i*2, v, 4)==SQLITE_OK);
+  }
+  /* Next insert needs spare block (dir already has cap 4, entries has cap 256 -> growCapacity is #1, spare block is #2) */
+  oomFailCountdown = 2;
+  rc = prollyMutMapInsert(&mm, 0, 0, 1, v, 4);
+  oomFailCountdown = 0;
+  check("blk-oom split spare malloc fail", rc==SQLITE_NOMEM && mm.nEntries==256);
+  check("blk-oom split retry succeeds", prollyMutMapInsert(&mm, 0, 0, 1, v, 4)==SQLITE_OK);
+  verifyBlockInvariants("blk-oom split retry invariants", &mm);
+
+  /* 3. keepSorted rollback aMap OOM */
+  prollyMutMapPushSavepoint(&mm, 1);
+  check("blk-oom sp1 insert", prollyMutMapInsert(&mm, 0, 0, 9999, v, 4)==SQLITE_OK);
+  oomFailCountdown = 1;
+  rc = prollyMutMapRollbackToSavepoint(&mm, 1);
+  oomFailCountdown = 0;
+  check("blk-oom rollback aMap fail", rc==SQLITE_NOMEM);
+  check("blk-oom rollback retry ok", prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+  verifyBlockInvariants("blk-oom rollback invariants", &mm);
+  prollyMutMapFree(&mm);
+
+  check("blk-oom zero leaks", sqlite3_memory_used()==nBefore);
+  check("blk-oom shutdown", sqlite3_shutdown()==SQLITE_OK);
+  check("blk-oom restore malloc", sqlite3_config(SQLITE_CONFIG_MALLOC, &oomOrigAlloc)==SQLITE_OK);
+}
+
+static void makeBlobKey(u8 *buf, int k){
+  buf[0] = (u8)((k >> 24) & 0xff);
+  buf[1] = (u8)((k >> 16) & 0xff);
+  buf[2] = (u8)((k >> 8) & 0xff);
+  buf[3] = (u8)(k & 0xff);
+  buf[4] = 0x55; buf[5] = 0xaa; buf[6] = (u8)(k & 0xff); buf[7] = (u8)((k >> 8) & 0xff);
+}
+
+static void testDeleteVerifyTrackingAndO1Verify(void){
+  ChunkStore cs;
+  BtShared bt;
+  ProllyChunker ch;
+  ProllyHash root, emptyRoot;
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  u8 kbuf[8], vbuf[4] = {1,2,3,4};
+  int i;
+
+  memset(&cs, 0, sizeof(cs));
+  memset(&bt, 0, sizeof(bt));
+  memset(&emptyRoot, 0, sizeof(emptyRoot));
+  check("verify-test open mem cs", chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", 0)==SQLITE_OK);
+  bt.pStore = &cs;
+  check("verify-test cache init", prollyCacheInit(&bt.cache, 64)==SQLITE_OK);
+
+  /* Build a prolly blob-key tree with keys 0..1999 */
+  check("verify-test chunker init", prollyChunkerInitWithCache(&ch, &cs, &bt.cache, PROLLY_NODE_BLOBKEY)==SQLITE_OK);
+  for(i=0; i<2000; i++){
+    makeBlobKey(kbuf, i);
+    check("verify-test chunker add", prollyChunkerAddStored(&ch, kbuf, 8, vbuf, 4, 0)==SQLITE_OK);
+  }
+  check("verify-test chunker finish", prollyChunkerFinish(&ch)==SQLITE_OK);
+  prollyChunkerGetRoot(&ch, &root);
+  prollyChunkerFree(&ch);
+
+  /* 1. Seed 1500 inserts, then 20 non-verified deletes (tests compaction in mutMapTrackDelete),
+  ** then 5 verified deletes -> O(1) fast path! */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i=0; i<1500; i++){
+    makeBlobKey(kbuf, 10000 + i);
+    check("verify-test seed ins", prollyMutMapInsert(&mm, kbuf, 8, 0, vbuf, 4)==SQLITE_OK);
+  }
+  for(i=0; i<20; i++){
+    makeBlobKey(kbuf, i);
+    check("verify-test non-verify del", prollyMutMapDelete(&mm, kbuf, 8, 0)==SQLITE_OK);
+  }
+  check("non-verify deletes compacted without overflow", mm.bRecentDelOverflow==0);
+  for(i=100; i<105; i++){
+    makeBlobKey(kbuf, i);
+    check("verify-test add del", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK && e!=0);
+    e->bNeedVerify = 1; mm.nNeedVerify++;
+  }
+  /* Duplicate delete on same key must not overflow or duplicate */
+  makeBlobKey(kbuf, 100);
+  check("verify-test dup del", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK);
+  check("verify-test tracked <=16", mm.bRecentDelOverflow==0 && mm.nNeedVerify==5);
+  check("verify-test O(1) fast path ok",
+        prollyVerifyMutMapDeletes(&bt, &root, PROLLY_NODE_BLOBKEY, &mm)==SQLITE_OK);
+  check("verify-test cleared state",
+        mm.nNeedVerify==0 && mm.nRecentDel==0 && mm.bRecentDelOverflow==0 && mm.iFirstDel==-1);
+
+  /* 2. REPLACE-style interleaved loop (50 rounds of 1 delete + verify) */
+  for(i=200; i<250; i++){
+    makeBlobKey(kbuf, i);
+    check("verify-test replace del",
+          prollyMutMapAppendAbsentUnhashed(&mm, kbuf, 8, 0, 0, 0, PROLLY_EDIT_DELETE, &e)==SQLITE_OK && e!=0);
+    e->bNeedVerify = 1; mm.nNeedVerify++;
+    check("verify-test replace tracked", mm.nRecentDel==1 && mm.bRecentDelOverflow==0);
+    check("verify-test replace verify",
+          prollyVerifyMutMapDeletes(&bt, &root, PROLLY_NODE_BLOBKEY, &mm)==SQLITE_OK);
+    check("verify-test replace cleared", mm.nNeedVerify==0 && mm.nRecentDel==0);
+  }
+
+  /* 3. >16 verified deletes -> overflow + bulk sorted-leaf-walk (unsorted order) */
+  for(i=30; i>=0; i--){
+    makeBlobKey(kbuf, 500 + i * 7);
+    check("verify-test bulk del", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK && e!=0);
+    e->bNeedVerify = 1; mm.nNeedVerify++;
+  }
+  check("verify-test overflow set", mm.bRecentDelOverflow==1 && mm.nNeedVerify==31);
+  check("verify-test bulk verify ok",
+        prollyVerifyMutMapDeletes(&bt, &root, PROLLY_NODE_BLOBKEY, &mm)==SQLITE_OK);
+  check("verify-test bulk cleared",
+        mm.nNeedVerify==0 && mm.nRecentDel==0 && mm.bRecentDelOverflow==0 && mm.iFirstDel==-1);
+
+  /* 4. Manual bNeedVerify before iFirstDel triggers wrap-around fallback cleanly */
+  makeBlobKey(kbuf, 900);
+  check("verify-test early entry", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK && e!=0);
+  {
+    ProllyMutMapEntry *eEarly = e;
+    makeBlobKey(kbuf, 901);
+    check("verify-test later entry", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK && e!=0);
+    mm.nRecentDel = 0; mm.bRecentDelOverflow = 1;
+    mm.iFirstDel = (int)(e - mm.aEntries);
+    eEarly->bNeedVerify = 1; e->bNeedVerify = 1; mm.nNeedVerify = 2;
+    check("verify-test wrap-around <=16 ok",
+          prollyVerifyMutMapDeletes(&bt, &root, PROLLY_NODE_BLOBKEY, &mm)==SQLITE_OK);
+    check("verify-test wrap-around cleared", mm.nNeedVerify==0 && mm.bRecentDelOverflow==0);
+  }
+
+  /* 5. Savepoint rollback with pending verified deletes */
+  prollyMutMapPushSavepoint(&mm, 1);
+  makeBlobKey(kbuf, 1000);
+  check("verify-test sp del 1", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK && e!=0);
+  e->bNeedVerify = 1; mm.nNeedVerify++;
+  prollyMutMapPushSavepoint(&mm, 2);
+  makeBlobKey(kbuf, 1001);
+  check("verify-test sp del 2", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK && e!=0);
+  e->bNeedVerify = 1; mm.nNeedVerify++;
+  check("verify-test sp2 rollback", prollyMutMapRollbackToSavepoint(&mm, 2)==SQLITE_OK);
+  check("verify-test post-sp2 nNeedVerify==1", mm.nNeedVerify==1 && mm.bRecentDelOverflow==1);
+  check("verify-test post-sp2 verify ok",
+        prollyVerifyMutMapDeletes(&bt, &root, PROLLY_NODE_BLOBKEY, &mm)==SQLITE_OK);
+  prollyMutMapReleaseSavepoint(&mm, 1);
+
+  /* 6. Missing key returns SQLITE_CORRUPT_INDEX (both non-empty and empty root) */
+  makeBlobKey(kbuf, 999999);
+  check("verify-test corrupt del", prollyMutMapDeleteGetEntry(&mm, kbuf, 8, 0, &e)==SQLITE_OK && e!=0);
+  e->bNeedVerify = 1; mm.nNeedVerify++;
+  check("verify-test empty root corrupt",
+        prollyVerifyMutMapDeletes(&bt, &emptyRoot, PROLLY_NODE_BLOBKEY, &mm)==SQLITE_CORRUPT_INDEX);
+  check("verify-test missing key corrupt",
+        prollyVerifyMutMapDeletes(&bt, &root, PROLLY_NODE_BLOBKEY, &mm)==SQLITE_CORRUPT_INDEX);
+  check("verify-test corrupt leaves nNeedVerify>0", mm.nNeedVerify==1);
+
+  prollyMutMapFree(&mm);
+  prollyCacheFree(&bt.cache);
+  chunkStoreClose(&cs);
+}
+
+static i64 mutmapExactBytes(const ProllyMutMap *mm){
+  i64 n = 0;
+  int i;
+  for(i=0; i<mm->nEntries; i++){
+    n += (i64)mm->aEntries[i].nKey + (i64)mm->aEntries[i].nVal
+       + (i64)sizeof(ProllyMutMapEntry);
+  }
+  for(i=0; i<mm->nUndo; i++){
+    if( mm->aUndo[i].prevVal ) n += (i64)mm->aUndo[i].nPrevVal;
+  }
+  return n;
+}
+
+static void testSavepointZeroCopyAndBytes(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  u8 *pBuf;
+  sqlite3_int64 nMemBase, nMemAfterFirst;
+  i64 nBytesAfterFirst;
+  int round, i;
+  const int nRows = 16;
+  const int nValSz = 70000;
+
+  pBuf = (u8*)sqlite3_malloc(nValSz + 4096);
+  check("zcopy alloc buf", pBuf!=0);
+  if( !pBuf ) return;
+  nMemBase = sqlite3_memory_used();
+
+  prollyMutMapInitMode(&mm, 1, 0);
+  prollyMutMapPushSavepoint(&mm, 1);
+  for(i=1; i<=nRows; i++){
+    memset(pBuf, (u8)i, (size_t)nValSz);
+    check("zcopy initial insert",
+          prollyMutMapInsert(&mm, 0, 0, i, pBuf, nValSz)==SQLITE_OK);
+  }
+  prollyMutMapReleaseSavepoint(&mm, 1);
+  nBytesAfterFirst = prollyMutMapBytes(&mm);
+  nMemAfterFirst = sqlite3_memory_used();
+  check("zcopy exact bytes after initial insert",
+        nBytesAfterFirst==mutmapExactBytes(&mm));
+
+  /* Repeated large-value UPDATEs inside savepoints must transfer e->pVal
+  ** zero-copy into undo and keep mm->nBytes and heap usage bounded. */
+  for(round=1; round<=10; round++){
+    int curSz = nValSz + (round % 3) * 1024;
+    prollyMutMapPushSavepoint(&mm, 1);
+    for(i=1; i<=nRows; i++){
+      u8 *pOldVal;
+      check("zcopy find row",
+            prollyMutMapFindRc(&mm, 0, 0, i, &e)==SQLITE_OK && e!=0);
+      pOldVal = e->pVal;
+      check("zcopy row is heap backed", e->bValHeap==1 && pOldVal!=0);
+      memset(pBuf, (u8)(round * 17 + i), (size_t)curSz);
+      check("zcopy update row",
+            prollyMutMapInsert(&mm, 0, 0, i, pBuf, curSz)==SQLITE_OK);
+      check("zcopy undo stole exact pointer",
+            mm.nUndo==i && mm.aUndo[i-1].prevVal==pOldVal
+            && e->pVal!=pOldVal && e->bValHeap==1);
+      check("zcopy exact bytes during update",
+            prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    }
+    prollyMutMapReleaseSavepoint(&mm, 1);
+    check("zcopy undo empty after release", mm.nUndo==0);
+    check("zcopy exact bytes after release",
+          prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy bytes bounded after release",
+          prollyMutMapBytes(&mm)<=nBytesAfterFirst + (i64)nRows * 2048);
+    check("zcopy memory bounded after release",
+          sqlite3_memory_used()<=nMemAfterFirst + (sqlite3_int64)nRows * 4096);
+  }
+
+  /* Savepoint rollback restores exact bytes and heap payloads. */
+  {
+    i64 nBytesBeforeSp = prollyMutMapBytes(&mm);
+    prollyMutMapPushSavepoint(&mm, 1);
+    for(i=1; i<=nRows; i++){
+      memset(pBuf, 0xee, (size_t)(nValSz + 2048));
+      check("zcopy rb update",
+            prollyMutMapInsert(&mm, 0, 0, i, pBuf, nValSz + 2048)==SQLITE_OK);
+    }
+    memset(pBuf, 0xdd, (size_t)nValSz);
+    check("zcopy rb insert new row",
+          prollyMutMapInsert(&mm, 0, 0, 999, pBuf, nValSz)==SQLITE_OK);
+    check("zcopy rb bytes before rollback",
+          prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy rollback sp1",
+          prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+    check("zcopy bytes restored exactly after rollback",
+          prollyMutMapBytes(&mm)==nBytesBeforeSp
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy row 1 content restored",
+          prollyMutMapFindRc(&mm, 0, 0, 1, &e)==SQLITE_OK
+          && e && e->bValHeap==1 && e->pVal[0]==(u8)(10 * 17 + 1));
+    check("zcopy new row removed",
+          prollyMutMapFindRc(&mm, 0, 0, 999, &e)==SQLITE_OK && e==0);
+  }
+
+  /* Delete of heap-backed entry inside and outside savepoints, shrinking
+  ** replace, empty replace, and nested savepoint release/rollback. */
+  {
+    u8 *pDelPtr;
+    i64 nBytesBeforeDel = prollyMutMapBytes(&mm);
+    prollyMutMapPushSavepoint(&mm, 1);
+    check("zcopy find row 2 for sp delete",
+          prollyMutMapFindRc(&mm, 0, 0, 2, &e)==SQLITE_OK && e && e->bValHeap==1);
+    pDelPtr = e->pVal;
+    check("zcopy sp delete transfers ptr",
+          prollyMutMapDelete(&mm, 0, 0, 2)==SQLITE_OK
+          && mm.nUndo==1 && mm.aUndo[0].prevVal==pDelPtr
+          && e->bValHeap==0 && e->nVal==0
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy rollback sp delete",
+          prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+    check("zcopy sp delete rollback restores bytes and val",
+          prollyMutMapBytes(&mm)==nBytesBeforeDel
+          && prollyMutMapFindRc(&mm, 0, 0, 2, &e)==SQLITE_OK
+          && e && e->op==PROLLY_EDIT_INSERT && e->bValHeap==1
+          && e->pVal==pDelPtr);
+
+    /* Nested savepoint: push 1 -> push 2 -> update -> release 1 directly
+    ** (exercises non-shortcut target==0 release) and push 1 -> push 2 ->
+    ** update -> release 2 -> rollback 1. */
+    prollyMutMapPushSavepoint(&mm, 1);
+    memset(pBuf, 0xaa, 100);
+    check("zcopy shrink replace in sp1",
+          prollyMutMapInsert(&mm, 0, 0, 3, pBuf, 100)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    prollyMutMapPushSavepoint(&mm, 2);
+    check("zcopy empty replace in sp2",
+          prollyMutMapInsert(&mm, 0, 0, 3, 0, 0)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    prollyMutMapReleaseSavepoint(&mm, 2);
+    check("zcopy bytes after nested release 2",
+          prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy rollback outer sp1",
+          prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
+    check("zcopy bytes restored after nested rollback",
+          prollyMutMapBytes(&mm)==nBytesBeforeDel
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+
+    prollyMutMapPushSavepoint(&mm, 1);
+    prollyMutMapPushSavepoint(&mm, 2);
+    memset(pBuf, 0xbb, (size_t)nValSz);
+    check("zcopy update at sp2",
+          prollyMutMapInsert(&mm, 0, 0, 4, pBuf, nValSz)==SQLITE_OK);
+    prollyMutMapReleaseSavepoint(&mm, 1);
+    check("zcopy general target==0 release frees undo and adjusts bytes",
+          mm.nUndo==0 && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+
+    /* Delete outside savepoint frees heap buffer and adjusts nBytes. */
+    check("zcopy non-sp delete heap entry",
+          prollyMutMapDelete(&mm, 0, 0, 4)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    check("zcopy non-sp replace with empty value",
+          prollyMutMapInsert(&mm, 0, 0, 5, 0, 0)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+    memset(pBuf, 0xcc, 32);
+    check("zcopy non-sp shrink heap value",
+          prollyMutMapInsert(&mm, 0, 0, 6, pBuf, 32)==SQLITE_OK
+          && prollyMutMapBytes(&mm)==mutmapExactBytes(&mm));
+  }
+
+  prollyMutMapFree(&mm);
+  check("zcopy frees all memory", sqlite3_memory_used()==nMemBase);
+  sqlite3_free(pBuf);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
   testReinsertDeleteOom();
+  testTwoLevelBlocksOom();
   sqlite3_initialize();
   testHashGrowthThresholds();
   testOverflowBounds();
   testLazyHashTransitionAndClear();
   testArenaPoolingAndOversize();
+  testSavepointZeroCopyAndBytes();
   testNInsertsAndLazyOrder();
   testIdentityOrderGapAndInlineStorage();
+  testTwoLevelBlocksRandom50k(1);
+  testTwoLevelBlocksRandom50k(0);
+  testTwoLevelBlocksOrderedAndKeepSorted();
+  testDeleteVerifyTrackingAndO1Verify();
   testWritePhases(0);
   testWritePhases(1);
   check("empty keys compare equal", prollyKeyCmp(0, 0, 0, 0)==0);

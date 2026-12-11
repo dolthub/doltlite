@@ -802,10 +802,14 @@ static sqlite3_module doltliteTestRunModule = {
 };
 
 int doltliteTestsRegister(sqlite3 *db){
-  int rc = doltliteCreateShieldedModule(db, "dolt_tests",
-                                        doltliteLazyTableModule(),
-                                        (void*)&testsLazySpec);
-  if( rc==SQLITE_OK ){
+  int rc = SQLITE_OK;
+  if( sqlite3HashFind(&db->aModule, "dolt_tests")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_tests",
+                                      doltliteLazyTableModule(),
+                                      (void*)&testsLazySpec);
+  }
+  if( rc==SQLITE_OK
+   && sqlite3HashFind(&db->aModule, "dolt_test_run")==0 ){
     rc = sqlite3_create_module(db, "dolt_test_run",
         &doltliteTestRunModule, 0);
   }

@@ -229,16 +229,14 @@ int doltliteMaybeSeedRepo(sqlite3 *db){
   }
 }
 
-int doltliteConfigRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_config", -1,
-                                 doltliteConfigFunc);
-  if( rc==SQLITE_OK ) rc = sqlite3_create_function(db, "dolt_version", 0,
-                                                   SQLITE_UTF8, 0,
-                                                   doltliteVersionFunc, 0, 0);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_default_branch", -1,
-                                 doltliteDefaultBranchFunc);
-  return rc;
+void doltliteConfigRegisterBuiltins(void){
+  static FuncDef aDef[3];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_config", -1,
+                                     doltliteConfigFunc);
+  doltliteRegisterBuiltinScalarFunc(&aDef[1], "dolt_version", 0,
+      SQLITE_UTF8, 0, doltliteVersionFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[2], "dolt_default_branch", -1,
+                                     doltliteDefaultBranchFunc);
 }
 
 #endif

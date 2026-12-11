@@ -63,6 +63,6 @@ int doltliteConflictsSchemaObjectType(
 );
 
 /* Defined in doltlite_conflicts_resolve.c */
-int doltliteConflictsResolveRegister(sqlite3 *db);
+void doltliteConflictsResolveRegisterBuiltins(void);
 
 #endif

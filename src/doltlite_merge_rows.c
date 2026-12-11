@@ -1673,7 +1673,9 @@ int mergeTableRows(
   ctx.db = db;
   ctx.pTable = pTab;
   if( pTab ){
-    rc = mergeVbBind(db, pTab->zName, pPolicy!=0,
+    rc = mergeVbBind(db, pTab->zName,
+                     !pPolicy || (pPolicy->bPreservesBaseFields
+                                  && pPolicy->nDropFields==0),
                      &ctx.pVbCheck, &ctx.pVbCollect);
     if( rc!=SQLITE_OK ) return rc;
   }

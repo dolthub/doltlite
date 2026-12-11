@@ -39,6 +39,10 @@ typedef struct SchemaEntry SchemaEntry;
 struct TableEntry {
   Pgno iTable;
   Pgno iCommitTable;
+  /* Set while a schema commit serializes: the table's addColOffset in its
+  ** canonical SQL, or 0xffffffff when the in-place schema remap must not
+  ** be used. Zero when canonicalizing changed nothing. */
+  Pgno iCanonAddColOffset;
   /* Given when the table is created, from its name then, and kept when it
   ** is renamed. Zero on an index, and on a table not yet written. */
   u64 iIdent;

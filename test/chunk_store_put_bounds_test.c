@@ -3451,6 +3451,575 @@ static void testSpoolRadixSortDedupAndEdgeCases(void){
   check("spool_radix_no_leak", sqlite3_memory_used()==memBefore);
 }
 
+/* Exercises double-buffered pCatalogScratch reuse across repeated autocommits,
+** capacity growth when new tables are added, shrink on DROP TABLE, OOM on
+** scratch growth, rollback/reset cache invalidation, and leak-free close. */
+static void testCatalogScratchReuseGrowAndRollback(void){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  int rc, i, val = 0;
+
+  rc = sqlite3_open(":memory:", &db);
+  check("catscratch_open", rc==SQLITE_OK && db!=0);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = sqlite3_exec(db,
+      "CREATE TABLE t1(id INTEGER PRIMARY KEY AUTOINCREMENT, v INT);"
+      "INSERT INTO t1(v) VALUES(10);"
+      "SELECT dolt_commit('-Am', 'init');", 0, 0, 0);
+  check("catscratch_init", rc==SQLITE_OK);
+
+  /* Repeated autocommits ping-pong pCatalogCache <-> pCatalogScratch. */
+  for(i=0; rc==SQLITE_OK && i<12; i++){
+    rc = sqlite3_exec(db, "UPDATE t1 SET v = v + 1 WHERE id = 1;", 0, 0, 0);
+  }
+  check("catscratch_reuse_updates", rc==SQLITE_OK);
+
+  /* Grow catalog size by adding tables so scratch buffer must grow. */
+  rc = sqlite3_exec(db,
+      "CREATE TABLE t2(id INTEGER PRIMARY KEY, a TEXT, b INT);"
+      "CREATE TABLE t3(id INTEGER PRIMARY KEY, x INT);"
+      "CREATE TABLE t4(id INTEGER PRIMARY KEY, y INT);"
+      "INSERT INTO t2 VALUES(1, 'hello', 5);"
+      "INSERT INTO t3 VALUES(1, 20);"
+      "INSERT INTO t4 VALUES(1, 30);", 0, 0, 0);
+  check("catscratch_grow_schema", rc==SQLITE_OK);
+
+  for(i=0; rc==SQLITE_OK && i<10; i++){
+    rc = sqlite3_exec(db,
+        "UPDATE t1 SET v = v + 2 WHERE id = 1;"
+        "UPDATE t3 SET x = x + 1 WHERE id = 1;", 0, 0, 0);
+  }
+  check("catscratch_grown_reuse", rc==SQLITE_OK);
+
+  /* Explicit rollback and dolt_reset('--hard') invalidate catalog cache + scratch. */
+  rc = sqlite3_exec(db,
+      "BEGIN; UPDATE t1 SET v = 9999 WHERE id = 1; ROLLBACK;"
+      "SELECT dolt_commit('-Am', 'grown');"
+      "UPDATE t1 SET v = 7777 WHERE id = 1;"
+      "SELECT dolt_reset('--hard', 'HEAD');", 0, 0, 0);
+  check("catscratch_rollback_and_reset", rc==SQLITE_OK);
+
+  /* Shrink catalog via DROP TABLE and reuse larger scratch buffer cleanly. */
+  rc = sqlite3_exec(db, "DROP TABLE t4;", 0, 0, 0);
+  for(i=0; rc==SQLITE_OK && i<6; i++){
+    rc = sqlite3_exec(db, "UPDATE t1 SET v = v + 1 WHERE id = 1;", 0, 0, 0);
+  }
+  check("catscratch_shrink_reuse", rc==SQLITE_OK);
+
+  /* t1.v: 10 + 12 + 20 + 6 = 48; t3.x: 20 + 10 = 30 => sum 78 */
+  rc = sqlite3_prepare_v2(db,
+      "SELECT (SELECT v FROM t1 WHERE id=1)+(SELECT x FROM t3 WHERE id=1);",
+      -1, &pStmt, 0);
+  if( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ){
+    val = sqlite3_column_int(pStmt, 0);
+  }
+  sqlite3_finalize(pStmt);
+  check("catscratch_values_exact", val==78);
+
+  rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &pStmt, 0);
+  check("catscratch_integrity", rc==SQLITE_OK
+        && sqlite3_step(pStmt)==SQLITE_ROW
+        && strcmp((const char*)sqlite3_column_text(pStmt, 0), "ok")==0);
+  sqlite3_finalize(pStmt);
+
+  sqlite3_close(db);
+  check("catscratch_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+/* Verifies byte-for-byte identity and round-trip fidelity of the stack
+** fast-path (nSequences 0..4 within 256 B) vs heap fallback (>256 B or >=5
+** sequences) in chunkStoreSerializeRefs. */
+static void testRefsSerializeStackFastPathAndFallback(void){
+  ChunkStore cs;
+  ProllyHash hCommit, hWs;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  int rc, i;
+
+  memset(&cs, 0, sizeof(cs));
+  memset(&hCommit, 0x11, sizeof(hCommit));
+  memset(&hWs, 0x22, sizeof(hWs));
+
+  rc = chunkStoreOpen(&cs, 0, ":memory:", SQLITE_OPEN_CREATE);
+  check("refs_fast_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = chunkStoreAddBranch(&cs, "main", &hCommit);
+  check("refs_fast_add_main", rc==SQLITE_OK);
+  rc = chunkStoreSetBranchWorkingSet(&cs, "main", &hWs);
+  check("refs_fast_set_ws", rc==SQLITE_OK);
+
+  /* Cases: 0, 1, 2, 4 short sequences (stack path), 5 sequences (heap fallback),
+  ** and 4 sequences with a long name exceeding 256 B (stack overflow fallback). */
+  for(i=0; i<6; i++){
+    u8 *pActual = 0, *pExpect = 0;
+    int nActual = 0, nExpect = 0;
+    ChunkStore csCheck;
+    int expectSeq = 0;
+
+    csFreeSequences(&cs);
+    if( i==0 ){
+      expectSeq = 0;
+    }else if( i==1 ){
+      expectSeq = 1;
+      rc = chunkStoreSetSequence(&cs, "sbtest1", 10001);
+    }else if( i==2 ){
+      expectSeq = 2;
+      rc = chunkStoreSetSequence(&cs, "t_a", 42);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "t_b", 9999999999LL);
+    }else if( i==3 ){
+      expectSeq = 4;
+      rc = chunkStoreSetSequence(&cs, "seq_one", 1);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "seq_two", 2);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "seq_three", 3);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "seq_four", 4);
+    }else if( i==4 ){
+      expectSeq = 5;
+      rc = chunkStoreSetSequence(&cs, "s1", 10);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "s2", 20);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "s3", 30);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "s4", 40);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "s5", 50);
+    }else{
+      char zLong[200];
+      memset(zLong, 'x', sizeof(zLong)-1);
+      zLong[sizeof(zLong)-1] = 0;
+      expectSeq = 2;
+      rc = chunkStoreSetSequence(&cs, "short", 7);
+      if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, zLong, 888);
+    }
+    check("refs_fast_setup_seq", rc==SQLITE_OK);
+
+    rc = chunkStoreSerializeRefs(&cs);
+    check("refs_fast_serialize", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      rc = chunkStoreGetRefsBlob(&cs, &cs.refs.refsHash, &pActual, &nActual);
+      check("refs_fast_get_actual", rc==SQLITE_OK && pActual!=0);
+      rc = chunkStoreSerializeRefsToBlob(&cs, &pExpect, &nExpect);
+      check("refs_fast_get_expect", rc==SQLITE_OK && pExpect!=0);
+      check("refs_fast_byte_identical",
+            nActual==nExpect && pActual && pExpect
+            && memcmp(pActual, pExpect, (size_t)nActual)==0);
+
+      memset(&csCheck, 0, sizeof(csCheck));
+      rc = chunkStoreOpen(&csCheck, 0, ":memory:", SQLITE_OPEN_CREATE);
+      if( rc==SQLITE_OK && pActual ){
+        rc = chunkStoreLoadRefsFromBlob(&csCheck, pActual, nActual);
+        check("refs_fast_roundtrip",
+              rc==SQLITE_OK && csCheck.refs.nBranches==1
+              && csCheck.refs.nSequences==expectSeq);
+        if( i==1 ){
+          check("refs_fast_seq1_val",
+                chunkStoreGetSequenceValue(&csCheck, "sbtest1")==10001);
+        }else if( i==3 ){
+          check("refs_fast_seq4_val",
+                chunkStoreGetSequenceValue(&csCheck, "seq_four")==4);
+        }else if( i==4 ){
+          check("refs_fast_seq5_val",
+                chunkStoreGetSequenceValue(&csCheck, "s5")==50);
+        }
+      }
+      chunkStoreClose(&csCheck);
+    }
+    sqlite3_free(pActual);
+    sqlite3_free(pExpect);
+  }
+
+  /* Verify OOM on heap fallback path (>4 sequences) returns SQLITE_NOMEM cleanly. */
+  csFreeSequences(&cs);
+  rc = chunkStoreSetSequence(&cs, "o1", 1);
+  if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "o2", 2);
+  if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "o3", 3);
+  if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "o4", 4);
+  if( rc==SQLITE_OK ) rc = chunkStoreSetSequence(&cs, "o5", 5);
+  check("refs_fast_oom_setup", rc==SQLITE_OK);
+  gFailMallocCountdown = 1;
+  rc = chunkStoreSerializeRefs(&cs);
+  gFailMallocCountdown = 0;
+  check("refs_fast_oom_fallback", rc==SQLITE_NOMEM);
+
+  chunkStoreClose(&cs);
+  check("refs_fast_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+/* Exercises single-session single-branch fast path vs multi-branch and
+** multi-session paths in chunkStoreSetBranchWorkingSet and
+** chunkStoreNoteSelfPublishedWorkingSet. */
+static void testWorkingSetSingleBranchFastPathVsMulti(void){
+  ChunkStore cs;
+  CsWsSession extraSess;
+  ProllyHash hC, h1, h2, h3, h4, hGot;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  int rc;
+
+  memset(&cs, 0, sizeof(cs));
+  memset(&hC, 0x01, sizeof(hC));
+  memset(&h1, 0x10, sizeof(h1));
+  memset(&h2, 0x20, sizeof(h2));
+  memset(&h3, 0x30, sizeof(h3));
+  memset(&h4, 0x40, sizeof(h4));
+
+  rc = chunkStoreOpen(&cs, 0, ":memory:", SQLITE_OPEN_CREATE);
+  check("ws_fast_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  rc = chunkStoreAddBranch(&cs, "main", &hC);
+  check("ws_fast_add_main", rc==SQLITE_OK);
+
+  /* Missing branch returns SQLITE_NOTFOUND. */
+  check("ws_fast_missing",
+        chunkStoreSetBranchWorkingSet(&cs, "nope", &h1)==SQLITE_NOTFOUND);
+
+  /* First write on single session + single branch (!bWsBasis). */
+  rc = chunkStoreSetBranchWorkingSet(&cs, "main", &h1);
+  check("ws_fast_first_set", rc==SQLITE_OK && cs.wsMain.bWsBasis==1
+        && cs.wsMain.bWsReplacing==0 && cs.wsMain.bWsSelfWritten==1);
+  chunkStoreNoteSelfPublishedWorkingSet(&cs);
+  check("ws_fast_self_pub_h1",
+        chunkStoreWorkingSetSelfPublished(&cs, "main", &h1)==1);
+
+  /* Rewriting identical hash does not set bWsReplacing or change basis. */
+  rc = chunkStoreSetBranchWorkingSet(&cs, "main", &h1);
+  check("ws_fast_same_noop", rc==SQLITE_OK && cs.wsMain.bWsReplacing==0);
+
+  /* Second write with new hash sets bWsReplacing and advances basis/self. */
+  rc = chunkStoreSetBranchWorkingSet(&cs, "main", &h2);
+  check("ws_fast_second_set", rc==SQLITE_OK && cs.wsMain.bWsReplacing==1
+        && prollyHashCompare(&cs.wsMain.wsReplaced, &h1)==0
+        && prollyHashCompare(&cs.wsMain.wsReplacedBasis, &h1)==0
+        && prollyHashCompare(&cs.wsMain.wsBasis, &h2)==0
+        && prollyHashCompare(&cs.wsMain.wsSelfWritten, &h2)==0);
+  chunkStoreNoteSelfPublishedWorkingSet(&cs);
+  check("ws_fast_self_pub_h2",
+        chunkStoreWorkingSetSelfPublished(&cs, "main", &h2)==1);
+  chunkStoreClearWorkingSetReplacing(&cs);
+
+  /* Basis tracking a different branch must NOT be overwritten when main is set. */
+  chunkStoreSetWorkingSetBasis(&cs, "other_branch", &h1);
+  rc = chunkStoreSetBranchWorkingSet(&cs, "main", &h3);
+  check("ws_fast_other_basis_preserved", rc==SQLITE_OK
+        && cs.wsMain.bWsReplacing==0
+        && prollyHashCompare(&cs.wsMain.wsBasis, &h1)==0
+        && prollyHashCompare(&cs.refs.aBranches[0].workingSetHash, &h3)==0);
+  chunkStoreNoteSelfPublishedWorkingSet(&cs);
+  check("ws_fast_self_pub_h3",
+        chunkStoreWorkingSetSelfPublished(&cs, "main", &h3)==1);
+
+  /* Multi-branch + multi-session path exercises generic loops. */
+  rc = chunkStoreAddBranch(&cs, "dev", &hC);
+  check("ws_fast_add_dev", rc==SQLITE_OK);
+  chunkStoreAttachWsSession(&cs, &extraSess);
+  chunkStoreSetWorkingSetBasis(&cs, "main", &h3);
+  chunkStoreSetWorkingSetBasis(&cs, "dev", &h1);
+  rc = chunkStoreSetBranchWorkingSet(&cs, "dev", &h4);
+  check("ws_multi_set_dev", rc==SQLITE_OK);
+  chunkStoreNoteSelfPublishedWorkingSet(&cs);
+  check("ws_multi_self_pub_dev",
+        chunkStoreWorkingSetSelfPublished(&cs, "dev", &h4)==1);
+  rc = chunkStoreGetBranchWorkingSet(&cs, "dev", &hGot);
+  check("ws_multi_get_dev", rc==SQLITE_OK && prollyHashCompare(&hGot, &h4)==0);
+  chunkStoreDetachWsSession(&cs, &extraSess);
+
+  chunkStoreClose(&cs);
+  check("ws_fast_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+#ifndef _WIN32
+/* Verifies that csCommitPrepareTail page-aligns the 1 MiB zero-tail end to
+** 4 KiB while preserving the [512 KiB, 1 MiB] tail contract and clean close. */
+static void testPageAlignedZeroTail(void){
+  char zPath[256];
+  char zLock[280];
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  struct stat stBase, stOpen1, stOpen2, stClosed;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  int rc, i;
+
+  sqlite3_snprintf(sizeof(zPath), zPath, "test_zt_align_%d.db", (int)getpid());
+  sqlite3_snprintf(sizeof(zLock), zLock, ".test_zt_align_%d.db-lock", (int)getpid());
+  unlink(zPath);
+  unlink(zLock);
+
+  rc = sqlite3_open(zPath, &db);
+  check("zt_align_open_seed", rc==SQLITE_OK && db!=0);
+  if( rc!=SQLITE_OK ) return;
+  rc = sqlite3_exec(db,
+      "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(0, 'seed');"
+      "SELECT dolt_commit('-Am', 'seed');", 0, 0, 0);
+  check("zt_align_seed", rc==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  check("zt_align_stat_base", stat(zPath, &stBase)==0);
+
+  rc = sqlite3_open(zPath, &db);
+  check("zt_align_reopen", rc==SQLITE_OK && db!=0);
+  if( rc==SQLITE_OK ){
+    char zSql[128];
+    /* First burst of small autocommits triggers initial zero-tail fill. */
+    for(i=1; rc==SQLITE_OK && i<=10; i++){
+      sqlite3_snprintf(sizeof(zSql), zSql,
+          "INSERT INTO t VALUES(%d, 'row_%d');", i, i);
+      rc = sqlite3_exec(db, zSql, 0, 0, 0);
+    }
+    check("zt_align_burst1", rc==SQLITE_OK);
+    check("zt_align_stat_open1", stat(zPath, &stOpen1)==0);
+#if CS_ZERO_TAIL_ENABLED
+    check("zt_align_tail_present1",
+          stOpen1.st_size >= stBase.st_size + 524288);
+    check("zt_align_4k_aligned1", (stOpen1.st_size & 4095)==0);
+#endif
+
+    /* Second burst of ~24 KB rows crosses 1 MiB and triggers a 2nd refill. */
+    for(i=11; rc==SQLITE_OK && i<=70; i++){
+      sqlite3_snprintf(sizeof(zSql), zSql,
+          "INSERT INTO t VALUES(%d, hex(randomblob(12000)));", i);
+      rc = sqlite3_exec(db, zSql, 0, 0, 0);
+    }
+    check("zt_align_burst2", rc==SQLITE_OK);
+    check("zt_align_stat_open2", stat(zPath, &stOpen2)==0);
+#if CS_ZERO_TAIL_ENABLED
+    check("zt_align_grew_past_open1", stOpen2.st_size > stOpen1.st_size);
+    check("zt_align_4k_aligned2", (stOpen2.st_size & 4095)==0);
+#endif
+    sqlite3_close(db);
+    db = 0;
+
+    check("zt_align_stat_closed", stat(zPath, &stClosed)==0);
+#if CS_ZERO_TAIL_ENABLED
+    check("zt_align_trimmed_1mib",
+          stOpen2.st_size - stClosed.st_size >= 1
+          && stOpen2.st_size - stClosed.st_size <= 1048576);
+#endif
+
+    rc = sqlite3_open(zPath, &db);
+    if( rc==SQLITE_OK ){
+      int nRows = 0;
+      rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM t;", -1, &pStmt, 0);
+      if( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ){
+        nRows = sqlite3_column_int(pStmt, 0);
+      }
+      sqlite3_finalize(pStmt);
+      check("zt_align_row_count", nRows==71);
+      rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &pStmt, 0);
+      check("zt_align_integrity", rc==SQLITE_OK
+            && sqlite3_step(pStmt)==SQLITE_ROW
+            && strcmp((const char*)sqlite3_column_text(pStmt, 0), "ok")==0);
+      sqlite3_finalize(pStmt);
+      sqlite3_close(db);
+    }
+  }
+
+  unlink(zPath);
+  unlink(zLock);
+  check("zt_align_no_leak", sqlite3_memory_used()==memBefore);
+}
+
+/* Medium zero-tail (128..256 KiB -> 2 MiB refill), in-place streak recovery
+** after a >256 KiB commit, 4 MiB WAL checkpoint threshold, and same-lock
+** bTailVerifiedUnderLock / knownPhysSize reuse. */
+static void testMediumZeroTailCheckpointAndLockVerify(void){
+  char zPath[128], zLock[128], zCrash[128], zCrashLock[128];
+  ChunkStore cs, csCheck;
+  ProllyHash hSeed, hBig, hMed[6];
+  u8 *pMed = 0, *pBig = 0;
+  struct stat st1, st2, stClosed;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  const int nMed = 150 * 1024;
+  const int nBig = 280 * 1024;
+  int i, rc;
+
+  sqlite3_snprintf(sizeof(zPath), zPath, "test_zt_med_%d.db", (int)getpid());
+  sqlite3_snprintf(sizeof(zLock), zLock, ".test_zt_med_%d.db-lock", (int)getpid());
+  sqlite3_snprintf(sizeof(zCrash), zCrash, "test_zt_med_crash_%d.db", (int)getpid());
+  sqlite3_snprintf(sizeof(zCrashLock), zCrashLock, ".test_zt_med_crash_%d.db-lock", (int)getpid());
+  unlink(zPath); unlink(zLock); unlink(zCrash); unlink(zCrashLock);
+
+  pMed = (u8*)malloc((size_t)nMed);
+  pBig = (u8*)malloc((size_t)nBig);
+  check("zt_med_alloc", pMed!=0 && pBig!=0);
+  if( !pMed || !pBig ){
+    free(pMed); free(pBig);
+    return;
+  }
+  memset(pMed, 0x3a, (size_t)nMed);
+  memset(pBig, 0x5c, (size_t)nBig);
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("zt_med_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){
+    free(pMed); free(pBig);
+    return;
+  }
+
+  /* Seed commit creates the file; commit 2 sets nTailStreak=1 (small commit).
+  ** Unlocked chunkStoreCommit also exercises knownPhysSize from
+  ** bTailVerifiedUnderLock on commit 2+. */
+  rc = chunkStorePut(&cs, (const u8*)"seed_init", 9, &hSeed);
+  check("zt_med_seed_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_seed_commit", rc==SQLITE_OK);
+
+  rc = chunkStorePut(&cs, (const u8*)"streak_start", 12, &hSeed);
+  check("zt_med_streak_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_streak_commit", rc==SQLITE_OK);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_streak_armed", cs.nTailStreak==1);
+#endif
+
+  /* Medium commit (~150 KiB, in (128 KiB, 256 KiB]) triggers 2 MiB refill. */
+  pMed[0] = 1;
+  rc = chunkStorePut(&cs, pMed, nMed, &hMed[0]);
+  check("zt_med_put0", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_commit0", rc==SQLITE_OK);
+  check("zt_med_stat1", stat(zPath, &st1)==0);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_2mib_refill",
+        st1.st_size - cs.file.iFileSize > 1024*1024
+        && st1.st_size - cs.file.iFileSize <= CS_ZERO_TAIL_MEDIUM_BYTES);
+  check("zt_med_4k_aligned", (st1.st_size & 4095)==0);
+#endif
+
+  /* Next 3 medium commits fit in-place without growing st_size. */
+  for(i=1; i<=3; i++){
+    pMed[0] = (u8)(i + 1);
+    rc = chunkStorePut(&cs, pMed, nMed, &hMed[i]);
+    check("zt_med_put_inplace", rc==SQLITE_OK);
+    rc = chunkStoreCommit(&cs);
+    check("zt_med_commit_inplace", rc==SQLITE_OK);
+  }
+  check("zt_med_stat2", stat(zPath, &st2)==0);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_no_growth", st2.st_size==st1.st_size && cs.nTailStreak==1);
+#endif
+
+  /* Commit > CS_ZERO_TAIL_MAX_COMMIT (280 KiB) fits in remaining tail and
+  ** resets nTailStreak=0; an in-place medium commit restores nTailStreak=1. */
+  rc = chunkStorePut(&cs, pBig, nBig, &hBig);
+  check("zt_med_big_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_big_commit", rc==SQLITE_OK);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_big_resets_streak", cs.nTailStreak==0);
+#endif
+
+  pMed[0] = 5;
+  rc = chunkStorePut(&cs, pMed, nMed, &hMed[4]);
+  check("zt_med_restore_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_restore_commit", rc==SQLITE_OK);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_inplace_restores_streak", cs.nTailStreak==1);
+#endif
+
+  /* Two consecutive commits under the same held graph lock preserve
+  ** bTailVerifiedUnderLock across commits and clear it on unlock. */
+  rc = chunkStoreLockAndRefresh(&cs);
+  check("zt_med_lock_ok", rc==SQLITE_OK);
+  pMed[0] = 6;
+  rc = chunkStorePut(&cs, pMed, nMed, &hMed[5]);
+  check("zt_med_locked_put1", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_locked_commit1", rc==SQLITE_OK);
+  check("zt_med_verified_after_commit",
+        cs.bTailVerifiedUnderLock==1 && cs.iTailVerifiedSize>=cs.file.iFileSize);
+  rc = chunkStorePut(&cs, (const u8*)"same_lock_second", 16, &hSeed);
+  check("zt_med_locked_put2", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("zt_med_locked_commit2", rc==SQLITE_OK);
+  check("zt_med_verified_after_commit2",
+        cs.bTailVerifiedUnderLock==1 && cs.iTailVerifiedSize>=cs.file.iFileSize);
+  chunkStoreUnlock(&cs);
+  check("zt_med_verified_cleared_unlock", cs.bTailVerifiedUnderLock==0);
+
+  /* Snapshot the open file with its unclosed 2 MiB zero tail to simulate a
+  ** crash and verify recovery opens and reads all committed chunks cleanly. */
+  {
+    FILE *in = fopen(zPath, "rb");
+    FILE *out = fopen(zCrash, "wb");
+    u8 buf[8192];
+    size_t nRead;
+    check("zt_med_crash_copy_open", in!=0 && out!=0);
+    if( in && out ){
+      while( (nRead = fread(buf, 1, sizeof(buf), in)) > 0 ){
+        fwrite(buf, 1, nRead, out);
+      }
+    }
+    if( in ) fclose(in);
+    if( out ) fclose(out);
+  }
+  memset(&csCheck, 0, sizeof(csCheck));
+  rc = chunkStoreOpen(&csCheck, 0, zCrash, SQLITE_OPEN_READWRITE);
+  check("zt_med_crash_reopen", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    u8 *pGot = 0;
+    int nGot = 0;
+    rc = chunkStoreGet(&csCheck, &hMed[5], &pGot, &nGot);
+    check("zt_med_crash_get_med5", rc==SQLITE_OK && nGot==nMed && pGot[0]==6);
+    sqlite3_free(pGot);
+    chunkStoreClose(&csCheck);
+  }
+
+  /* Verify 4 MiB WAL checkpoint threshold: with refsHash set, ~2.2 MiB does
+  ** not checkpoint, while crossing 4 MiB triggers a V3 WAL checkpoint. */
+  if( getenv("DOLTLITE_WAL_CHECKPOINT_THRESHOLD")==0
+   && getenv("DOLTLITE_WAL_CHECKPOINT_CHUNKS")==0 ){
+    sqlite3 *db = 0;
+    ChunkStore *pDbCs = 0;
+    char zCpDb[128], zCpLock[128];
+    sqlite3_snprintf(sizeof(zCpDb), zCpDb, "test_cp_4mib_%d.db", (int)getpid());
+    sqlite3_snprintf(sizeof(zCpLock), zCpLock, ".test_cp_4mib_%d.db-lock", (int)getpid());
+    unlink(zCpDb); unlink(zCpLock);
+    rc = sqlite3_open(zCpDb, &db);
+    check("cp_4mib_open", rc==SQLITE_OK && db!=0);
+    if( rc==SQLITE_OK ){
+      rc = sqlite3_exec(db,
+          "CREATE TABLE b(id INTEGER PRIMARY KEY, v BLOB);"
+          "INSERT INTO b VALUES(1, randomblob(2200000));", 0, 0, 0);
+      check("cp_4mib_insert1", rc==SQLITE_OK);
+      pDbCs = doltliteGetChunkStore(db);
+      check("cp_4mib_no_cp_at_2_2mb",
+            pDbCs!=0 && pDbCs->wal.checkpointMagic==0);
+      rc = sqlite3_exec(db,
+          "INSERT INTO b VALUES(2, randomblob(2200000));", 0, 0, 0);
+      check("cp_4mib_insert2", rc==SQLITE_OK);
+      check("cp_4mib_cp_at_4_4mb",
+            pDbCs!=0 && pDbCs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC_V3);
+      sqlite3_close(db);
+      db = 0;
+      rc = sqlite3_open(zCpDb, &db);
+      check("cp_4mib_reopen", rc==SQLITE_OK && db!=0);
+      if( rc==SQLITE_OK ){
+        sqlite3_stmt *pStmt = 0;
+        int nRows = 0;
+        if( sqlite3_prepare_v2(db, "SELECT count(*) FROM b;", -1, &pStmt, 0)==SQLITE_OK
+         && sqlite3_step(pStmt)==SQLITE_ROW ){
+          nRows = sqlite3_column_int(pStmt, 0);
+        }
+        sqlite3_finalize(pStmt);
+        check("cp_4mib_reopen_rows", nRows==2);
+        sqlite3_close(db);
+      }
+    }
+    unlink(zCpDb); unlink(zCpLock);
+  }
+  chunkStoreClose(&cs);
+  check("zt_med_stat_closed", stat(zPath, &stClosed)==0);
+#if CS_ZERO_TAIL_ENABLED
+  check("zt_med_trimmed_on_close", stClosed.st_size < st2.st_size);
+#endif
+  free(pMed); free(pBig);
+  unlink(zPath); unlink(zLock); unlink(zCrash); unlink(zCrashLock);
+  check("zt_med_no_leak", sqlite3_memory_used()==memBefore);
+}
+#endif
+
 int main(void){
   int rc;
 
@@ -3508,6 +4077,13 @@ int main(void){
   testInRamCheckpointSpoolMerge();
   testFastCatIdxAndCatalogPatchCache();
   testSpoolRadixSortDedupAndEdgeCases();
+  testCatalogScratchReuseGrowAndRollback();
+  testRefsSerializeStackFastPathAndFallback();
+  testWorkingSetSingleBranchFastPathVsMulti();
+#ifndef _WIN32
+  testPageAlignedZeroTail();
+  testMediumZeroTailCheckpointAndLockVerify();
+#endif
 
   sqlite3_shutdown();
   return dlTestSummary();

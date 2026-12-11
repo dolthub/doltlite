@@ -21,6 +21,7 @@
 #endif
 #include "vdbeInt.h"
 #ifdef DOLTLITE_PROLLY
+#include "doltlite_register.h"
 # if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)
 #  include <arm_neon.h>
 #  define DL_FUNC_LIKE_SIMD_NEON 1
@@ -3882,6 +3883,9 @@ void sqlite3RegisterBuiltinFunctions(void){
   sqlite3WindowFunctions();
   sqlite3RegisterDateTimeFunctions();
   sqlite3RegisterJsonFunctions();
+#ifdef DOLTLITE_PROLLY
+  doltliteRegisterBuiltinFunctions();
+#endif
   sqlite3InsertBuiltinFuncs(aBuiltinFunc, ArraySize(aBuiltinFunc));
 
 #if 0  /* Enable to print out how the built-in functions are hashed */

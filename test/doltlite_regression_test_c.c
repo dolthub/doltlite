@@ -27749,6 +27749,724 @@ static void run_vdbesort_arena_radix(void){
   removeDbFiles(zPath);
 }
 
+static void custom_dolt_version_override(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  (void)argc; (void)argv;
+  sqlite3_result_text(ctx, "custom_override_ver", -1, SQLITE_STATIC);
+}
+
+static void run_fast_open_lazy_register_table_list(const char *zPath){
+  sqlite3 *db = 0;
+  int i;
+  char zSql[256];
+
+  removeDbFiles(zPath);
+  check("ptl_open_create", open_db(zPath, &db)==SQLITE_OK);
+  check("ptl_base_tbl", execSql(db,
+    "CREATE TABLE t_ok(id INTEGER PRIMARY KEY, val TEXT);"
+    "CREATE VIEW v_ok AS SELECT id, val FROM t_ok;")==SQLITE_OK);
+  /* Create 20 broken views (>16 stack buffer) referencing an unregistered fn. */
+  for(i=1; i<=20; i++){
+    snprintf(zSql, sizeof(zSql),
+      "CREATE VIEW v_bad_%02d AS SELECT missing_fn_%02d(val) FROM t_ok;", i, i);
+    check("ptl_create_bad_view", execSql(db, zSql)==SQLITE_OK);
+  }
+  sqlite3_close(db);
+  db = 0;
+
+  /* Reopen cold so every view starts with nCol==0. */
+  check("ptl_reopen", open_db(zPath, &db)==SQLITE_OK);
+  check("ptl_v_ok_ncol",
+        strcmp(queryScalarText(db,
+          "SELECT ncol FROM pragma_table_list WHERE name='v_ok'"), "2")==0);
+  check("ptl_bad_count",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_table_list "
+          "WHERE name LIKE 'v_bad_%' AND ncol=0"), "20")==0);
+  check("ptl_total_views",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_table_list WHERE type='view'"), "21")==0);
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+static void run_fast_open_lazy_register_vtabs(const char *zPath){
+  sqlite3 *db = 0;
+  sqlite3 *db2 = 0;
+  sqlite3_stmt *pStmt = 0;
+  char zUri[640];
+  int rc;
+
+  removeDbFiles(zPath);
+  check("lazy_open_1", open_db(zPath, &db)==SQLITE_OK);
+  /* All dolt_* SQL functions are builtins, keeping db->aFunc empty of them. */
+  check("lazy_builtin_fn_count",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_function_list "
+          "WHERE name LIKE 'dolt_%' AND builtin=0"), "0")==0);
+  check("lazy_builtin_fn_present",
+        atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_function_list "
+          "WHERE name LIKE 'dolt_%' AND builtin=1"))>=30);
+  check("lazy_engine_builtin",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "prolly")==0);
+  check("lazy_active_branch",
+        strcmp(queryScalarText(db, "SELECT active_branch()"), "main")==0);
+
+  /* User function override wins over builtin. */
+  rc = sqlite3_create_function(db, "dolt_version", 0, SQLITE_UTF8, 0,
+                               custom_dolt_version_override, 0, 0);
+  check("lazy_override_create", rc==SQLITE_OK);
+  check("lazy_override_call",
+        strcmp(queryScalarText(db, "SELECT dolt_version()"),
+               "custom_override_ver")==0);
+  /* Deleting a builtin hides it from resolution and PRAGMA function_list. */
+  rc = sqlite3_create_function_v2(db, "dolt_rebase_commit_check", 1,
+                                  SQLITE_UTF8, 0, 0, 0, 0, 0);
+  check("lazy_delete_builtin", rc==SQLITE_OK);
+  check("lazy_deleted_hidden_from_funclist",
+        strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_function_list "
+          "WHERE name='dolt_rebase_commit_check'"), "0")==0);
+  rc = sqlite3_prepare_v2(db, "SELECT dolt_rebase_commit_check('x')",
+                          -1, &pStmt, 0);
+  check("lazy_deleted_unresolvable", rc==SQLITE_ERROR);
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+
+  /* Create committed table t_cf and branches so fresh connections lazily
+  ** register dolt_conflicts_t_cf, dolt_workspace_t_cf, dolt_blame_t_cf, etc. */
+  check("lazy_cf_setup", execSql(db,
+    "CREATE TABLE t_cf(id INTEGER PRIMARY KEY, v TEXT);"
+    "INSERT INTO t_cf VALUES(1, 'base');"
+    "SELECT dolt_commit('-Am', 'base');"
+    "SELECT dolt_checkout('-b', 'other');"
+    "UPDATE t_cf SET v='theirs' WHERE id=1;"
+    "SELECT dolt_commit('-am', 'other');"
+    "SELECT dolt_checkout('main');"
+    "UPDATE t_cf SET v='ours' WHERE id=1;"
+    "SELECT dolt_commit('-am', 'ours');")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Fresh connection: direct queries on lazy dolt_* vtabs & dolt_conflicts_t_cf. */
+  check("lazy_open_2", open_db(zPath, &db2)==SQLITE_OK);
+  /* Verify lazy dolt_conflicts_t_cf works before any merge or module_list. */
+  check("lazy_dolt_conflicts_t_cf_empty",
+        strcmp(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_conflicts_t_cf"), "0")==0);
+  /* Trigger a conflict inside BEGIN and inspect dolt_conflicts_t_cf. */
+  check("lazy_merge_conflict_begin",
+        sqlite3_exec(db2, "BEGIN; SELECT dolt_merge('other');", 0, 0, 0)!=SQLITE_OK);
+  check("lazy_dolt_conflicts_t_cf_one",
+        strcmp(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_conflicts_t_cf"), "1")==0);
+  check("lazy_merge_conflict_rollback", execSql(db2, "ROLLBACK;")==SQLITE_OK);
+  rc = sqlite3_prepare_v2(db2, "SELECT * FROM dolt_conflicts_no_such_tbl",
+                          -1, &pStmt, 0);
+  check("lazy_dolt_conflicts_missing", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db2), "no such table")!=0);
+  sqlite3_finalize(pStmt);
+  pStmt = 0;
+  check("lazy_dolt_log",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_log"))>=2);
+  check("lazy_dolt_diff_t_cf",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_diff_t_cf"))>=1);
+  check("lazy_dolt_ignore",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_ignore"))>=0);
+  check("lazy_dolt_status",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_status"))>=0);
+  check("lazy_dolt_branches",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_branches"))>=2);
+  check("lazy_dolt_diff_stat",
+        atoi(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_diff_stat('HEAD~1','HEAD')"))>=1);
+  check("lazy_dolt_schemas",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_schemas"))>=0);
+  check("lazy_dolt_engine_stats",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM dolt_engine_stats"))>=1);
+  /* Join an active lazy vtab with pragma_module_list (must not clobber pEpoTab). */
+  check("lazy_join_module_list",
+        atoi(queryScalarText(db2,
+          "SELECT count(*) FROM dolt_log JOIN pragma_module_list "
+          "WHERE pragma_module_list.name='dolt_conflicts_t_cf'"))>=1);
+  check("lazy_module_list_workspace",
+        strcmp(queryScalarText(db2,
+          "SELECT count(*) FROM pragma_module_list "
+          "WHERE name IN ('dolt_log','dolt_status','dolt_workspace_t_cf',"
+          "'dolt_blame_t_cf','dolt_conflicts_t_cf',"
+          "'dolt_constraint_violations_t_cf')"), "6")==0);
+  /* Eponymous-only dolt_log rejects CREATE VIRTUAL TABLE; creatable dolt_tags
+  ** succeeds and exercises vtab.c lazy lookup on create, connect, and integrity. */
+  check("lazy_create_vtab_epoonly_rejected",
+        sqlite3_exec(db2, "CREATE VIRTUAL TABLE vt_lazy_log USING dolt_log;",
+                     0, 0, 0)!=SQLITE_OK);
+  sqlite3_close(db2);
+  db2 = 0;
+
+  /* Fresh connection: CREATE VIRTUAL TABLE USING dolt_conflicts_t_cf (not yet in aModule),
+  ** then reopen fresh to exercise sqlite3VtabCallConnect + PRAGMA integrity_check. */
+  check("lazy_open_3", open_db(zPath, &db2)==SQLITE_OK);
+  check("lazy_create_vtab_dolt_cf",
+        execSql(db2, "CREATE VIRTUAL TABLE vt_lazy_cf USING dolt_conflicts_t_cf;")==SQLITE_OK);
+  sqlite3_close(db2);
+  db2 = 0;
+  /* Fresh connection 4: SELECT vt_lazy_cf FIRST (exercises vtab.c sqlite3VtabCallConnect). */
+  check("lazy_open_4", open_db(zPath, &db2)==SQLITE_OK);
+  check("lazy_reopen_vtab_select",
+        atoi(queryScalarText(db2, "SELECT count(*) FROM vt_lazy_cf"))>=0);
+  sqlite3_close(db2);
+  db2 = 0;
+
+  /* Fresh connection 5: PRAGMA integrity_check FIRST (exercises pragma.c lazy lookup). */
+  check("lazy_open_5", open_db(zPath, &db2)==SQLITE_OK);
+  check("lazy_reopen_vtab_integrity",
+        strcmp(queryScalarText(db2, "PRAGMA integrity_check"), "ok")==0);
+  check("lazy_drop_vtab", execSql(db2, "DROP TABLE vt_lazy_cf;")==SQLITE_OK);
+  /* Exercise PRAGMA table_list with an active nonlocal rule. */
+  check("lazy_nonlocal_rule", execSql(db2,
+    "INSERT INTO dolt_nonlocal_tables VALUES('nl_cf','other','t_cf','immediate');")==SQLITE_OK);
+  check("lazy_nonlocal_ptl",
+        atoi(queryScalarText(db2,
+          "SELECT count(*) FROM pragma_table_list WHERE name='nl_cf'"))==1);
+  sqlite3_close(db2);
+  db2 = 0;
+
+  /* Stock SQLite file must reject VC vtabs but allow dolt_engine_stats. */
+  removeDbFiles(zPath);
+  snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+  rc = sqlite3_open_v2(zUri, &db,
+                       SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0);
+  check("lazy_stock_open", rc==SQLITE_OK);
+  check("lazy_stock_table", execSql(db,
+    "CREATE TABLE st(id INTEGER PRIMARY KEY); INSERT INTO st VALUES(7);")==SQLITE_OK);
+  rc = sqlite3_prepare_v2(db, "SELECT * FROM dolt_log", -1, &pStmt, 0);
+  check("lazy_stock_rejects_dolt_log", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db), "stock SQLite")!=0);
+  sqlite3_finalize(pStmt);
+  rc = sqlite3_prepare_v2(db, "SELECT * FROM dolt_ignore", -1, &pStmt, 0);
+  check("lazy_stock_rejects_dolt_ignore", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db), "stock SQLite")!=0);
+  sqlite3_finalize(pStmt);
+  rc = sqlite3_prepare_v2(db, "SELECT * FROM dolt_no_such_vtab", -1, &pStmt, 0);
+  check("lazy_stock_missing_dolt_vtab", rc==SQLITE_ERROR
+        && strstr(sqlite3_errmsg(db), "no such table")!=0);
+  sqlite3_finalize(pStmt);
+  check("lazy_stock_allows_engine_stats",
+        atoi(queryScalarText(db, "SELECT count(*) FROM dolt_engine_stats"))>=1);
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+static void run_fast_open_lazy_register_probe(const char *zBase){
+  char zPath[544], zWal[560], zUri[640], zSql[640];
+  sqlite3 *db = 0;
+  FILE *fp;
+  int rc;
+
+  /* 1. Missing file without SQLITE_OPEN_CREATE fails with CANTOPEN. */
+  snprintf(zPath, sizeof(zPath), "%s_missing.db", zBase);
+  removeDbFiles(zPath);
+  rc = sqlite3_open_v2(zPath, &db, SQLITE_OPEN_READWRITE, 0);
+  check("probe_missing_nocreate", rc==SQLITE_CANTOPEN);
+  if( db ){ sqlite3_close(db); db = 0; }
+
+  /* 2. Empty 0-byte file opens cleanly as a fresh DoltLite store. */
+  snprintf(zPath, sizeof(zPath), "%s_empty.db", zBase);
+  removeDbFiles(zPath);
+  fp = fopen(zPath, "wb");
+  check("probe_empty_create", fp!=0);
+  if( fp ) fclose(fp);
+  check("probe_empty_open", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_empty_write", execSql(db,
+    "CREATE TABLE e(id INTEGER PRIMARY KEY); INSERT INTO e VALUES(1);")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  /* Reopen readonly + readwrite + attach second branch (shares pStoreOwner). */
+  check("probe_ro_open",
+        sqlite3_open_v2(zPath, &db, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+  check("probe_ro_read", strcmp(queryScalarText(db, "SELECT id FROM e"), "1")==0);
+  sqlite3_close(db);
+  db = 0;
+  check("probe_rw_reopen", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_branch_setup", execSql(db,
+    "SELECT dolt_commit('-Am', 'init'); SELECT dolt_branch('b2');")==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql), "ATTACH '%s/b2' AS br2;", zPath);
+  check("probe_attach_branch_shared_owner", execSql(db, zSql)==SQLITE_OK);
+  check("probe_attach_read", strcmp(queryScalarText(db, "SELECT id FROM br2.e"), "1")==0);
+  sqlite3_close(db);
+  db = 0;
+  removeDbFiles(zPath);
+
+  /* 3. Existing Stock SQLite file detected via fused probe. */
+  snprintf(zPath, sizeof(zPath), "%s_sqlite.db", zBase);
+  removeDbFiles(zPath);
+  snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+  check("probe_sq_create",
+        sqlite3_open_v2(zUri, &db,
+          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+  check("probe_sq_write", execSql(db,
+    "CREATE TABLE s(x INT); INSERT INTO s VALUES(42);")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  check("probe_sq_reopen", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_sq_engine",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "orig")==0);
+  check("probe_sq_val", strcmp(queryScalarText(db, "SELECT x FROM s"), "42")==0);
+  sqlite3_close(db);
+  db = 0;
+  removeDbFiles(zPath);
+
+  /* 4. Torn SQLite file (32 zero bytes + valid SQLite WAL magic sidecar) -> orig.
+  ** Create a real SQLite WAL DB (keep WAL via SQLITE_FCNTL_PERSIST_WAL), then
+  ** tear page 1's magic so the fused probe must detect the -wal sidecar. */
+  snprintf(zPath, sizeof(zPath), "%s_torn.db", zBase);
+  snprintf(zWal, sizeof(zWal), "%s-wal", zPath);
+  removeDbFiles(zPath);
+  remove(zWal);
+  snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+  check("probe_torn_create",
+        sqlite3_open_v2(zUri, &db,
+          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+  {
+    int persist = 1;
+    sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
+  }
+  check("probe_torn_wal_setup", execSql(db,
+    "PRAGMA journal_mode=WAL;"
+    "CREATE TABLE torn_t(x INT);"
+    "INSERT INTO torn_t VALUES(99);")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  {
+    unsigned char zeros[16];
+    memset(zeros, 0, sizeof(zeros));
+    fp = fopen(zPath, "r+b");
+    check("probe_torn_corrupt_hdr",
+          fp!=0 && fwrite(zeros, 1, sizeof(zeros), fp)==sizeof(zeros));
+    if( fp ) fclose(fp);
+  }
+  check("probe_torn_open", open_db(zPath, &db)==SQLITE_OK);
+  check("probe_torn_routes_orig",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "orig")==0);
+  check("probe_torn_recovers_row",
+        strcmp(queryScalarText(db, "SELECT x FROM torn_t"), "99")==0);
+  sqlite3_close(db);
+  db = 0;
+  remove(zWal);
+  removeDbFiles(zPath);
+  /* 5. Shared-memory URI open + directory open + hard-link readonly open. */
+  check("probe_shared_mem_open",
+        sqlite3_open_v2("file:/fast_open_shared_mem?mode=memory&cache=shared", &db,
+          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+  check("probe_shared_mem_ok",
+        strcmp(queryScalarText(db, "SELECT doltlite_engine()"), "prolly")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Empty readonly handle adopts Stock SQLite when peer writes SQLite file. */
+  snprintf(zPath, sizeof(zPath), "%s_empty_ro.db", zBase);
+  removeDbFiles(zPath);
+  fp = fopen(zPath, "wb");
+  check("probe_empty_ro_touch", fp!=0);
+  if( fp ) fclose(fp);
+  check("probe_empty_ro_open",
+        sqlite3_open_v2(zPath, &db, SQLITE_OPEN_READONLY, 0)==SQLITE_OK);
+  {
+    sqlite3 *dbSq = 0;
+    snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+    check("probe_empty_ro_peer_sq",
+          sqlite3_open_v2(zUri, &dbSq,
+            SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+    check("probe_empty_ro_peer_write", execSql(dbSq,
+      "CREATE TABLE adopted(v INT); INSERT INTO adopted VALUES(55);")==SQLITE_OK);
+    sqlite3_close(dbSq);
+  }
+  check("probe_empty_ro_adopts",
+        strcmp(queryScalarText(db, "SELECT v FROM adopted"), "55")==0);
+  sqlite3_close(db);
+  db = 0;
+  removeDbFiles(zPath);
+
+#ifndef _WIN32
+  /* Hard-linked store opens read-only via csOpenLoadExistingStore; directory
+  ** open fails CANTOPEN; unreadable file with doltlite_engine=sqlite stays non-empty. */
+  {
+    char zLink[544], zDir[544], zUnr[544];
+    snprintf(zPath, sizeof(zPath), "%s_hlink.db", zBase);
+    snprintf(zLink, sizeof(zLink), "%s_hlink2.db", zBase);
+    snprintf(zDir, sizeof(zDir), "%s_dir", zBase);
+    snprintf(zUnr, sizeof(zUnr), "%s_unr.db", zBase);
+    removeDbFiles(zPath);
+    remove(zLink);
+    rmdir(zDir);
+    chmod(zUnr, 0600);
+    removeDbFiles(zUnr);
+    check("probe_hlink_create", open_db(zPath, &db)==SQLITE_OK);
+    check("probe_hlink_write", execSql(db,
+      "CREATE TABLE hl(id INT PRIMARY KEY); INSERT INTO hl VALUES(3);")==SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+    check("probe_hlink_link", link(zPath, zLink)==0);
+    check("probe_hlink_open", open_db(zPath, &db)==SQLITE_OK);
+    check("probe_hlink_readonly", sqlite3_db_readonly(db, "main")==1);
+    sqlite3_close(db);
+    db = 0;
+    remove(zLink);
+    removeDbFiles(zPath);
+
+    check("probe_dir_mkdir", mkdir(zDir, 0700)==0);
+    rc = sqlite3_open_v2(zDir, &db, SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE, 0);
+    check("probe_dir_cantopen", rc==SQLITE_CANTOPEN);
+    if( db ){ sqlite3_close(db); db = 0; }
+    rmdir(zDir);
+
+    fp = fopen(zUnr, "wb");
+    check("probe_unr_create", fp!=0);
+    if( fp ) fclose(fp);
+    if( chmod(zUnr, 0000)==0 && geteuid()!=0 ){
+      snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zUnr);
+      rc = sqlite3_open_v2(zUri, &db,
+            SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0);
+      check("probe_unr_sqlite_uri_cantopen", rc!=SQLITE_OK);
+      if( db ){ sqlite3_close(db); db = 0; }
+    }
+    chmod(zUnr, 0600);
+    removeDbFiles(zUnr);
+  }
+#endif
+}
+
+static void run_fast_open_lazy_register(void){
+  char zPath[512];
+  printf("=== Fast Cold Open, Lazy Registration & PRAGMA table_list Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "fast_open_ptl");
+  run_fast_open_lazy_register_table_list(zPath);
+  make_dbpath(zPath, sizeof(zPath), "fast_open_lazy");
+  run_fast_open_lazy_register_vtabs(zPath);
+  make_dbpath(zPath, sizeof(zPath), "fast_open_probe");
+  run_fast_open_lazy_register_probe(zPath);
+}
+
+static void run_wave3a_presence_refcount(const char *zPath){
+  sqlite3 *db1 = 0, *db2 = 0, *db3 = 0;
+  int i;
+#ifndef _WIN32
+  int rc;
+#endif
+
+  removeDbFiles(zPath);
+  /* Brand-new DB created by db1, committed while open, then joined by db2. */
+  check("w3a_pres_open1", sqlite3_open(zPath, &db1)==SQLITE_OK);
+  check("w3a_pres_seed", execSql(db1,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO t VALUES(1,'a');")==SQLITE_OK);
+  check("w3a_pres_commit1",
+      strlen(queryScalarText(db1, "SELECT dolt_commit('-A','-m','init')"))==40);
+  check("w3a_pres_branch_feat",
+      execSql(db1, "SELECT dolt_branch('feat')")==SQLITE_OK);
+  check("w3a_pres_branch_feat2",
+      execSql(db1, "SELECT dolt_branch('feat2')")==SQLITE_OK);
+  check("w3a_pres_co1_feat",
+      execSql(db1, "SELECT dolt_checkout('feat')")==SQLITE_OK);
+
+  /* db2 joins feat (refcount 1 -> 2, zero extra .lock open). */
+  check("w3a_pres_open2", sqlite3_open(zPath, &db2)==SQLITE_OK);
+  check("w3a_pres_co2_feat",
+      execSql(db2, "SELECT dolt_checkout('feat')")==SQLITE_OK);
+
+  /* db3 on main cannot delete feat while db1 and db2 hold it (Unix presence). */
+  check("w3a_pres_open3", sqlite3_open(zPath, &db3)==SQLITE_OK);
+#ifndef _WIN32
+  rc = execSqlSilent(db3, "SELECT dolt_branch('-d','feat')");
+  check("w3a_pres_del_refused_both", rc!=SQLITE_OK);
+#endif
+
+  /* Close db1 (original OS lock holder): handoff keeps presence active for db2. */
+  check("w3a_pres_close1", sqlite3_close(db1)==SQLITE_OK);
+  db1 = 0;
+#ifndef _WIN32
+  rc = execSqlSilent(db3, "SELECT dolt_branch('-d','feat')");
+  check("w3a_pres_del_refused_after_handoff", rc!=SQLITE_OK);
+#endif
+
+  /* Run >8 reads on db2 to exercise unixDoltliteStatFast lazy dirFd threshold. */
+  for(i=0; i<12; i++){
+    check("w3a_pres_stat_reads",
+        strcmp(queryScalarText(db2, "SELECT v FROM t WHERE id=1"), "a")==0);
+  }
+
+  /* Switch db2 to main: releases handed-off feat lock, joins db3 on main. */
+  check("w3a_pres_co2_main",
+      execSql(db2, "SELECT dolt_checkout('main')")==SQLITE_OK);
+  check("w3a_pres_del_ok_after_release",
+      execSql(db3, "SELECT dolt_branch('-d','feat')")==SQLITE_OK);
+
+  /* Verify branch rename after handoff works cleanly. */
+  check("w3a_pres_co2_feat2",
+      execSql(db2, "SELECT dolt_checkout('feat2')")==SQLITE_OK);
+  check("w3a_pres_open1b", sqlite3_open(zPath, &db1)==SQLITE_OK);
+  check("w3a_pres_co1b_feat2",
+      execSql(db1, "SELECT dolt_checkout('feat2')")==SQLITE_OK);
+  check("w3a_pres_close2_handoff", sqlite3_close(db2)==SQLITE_OK);
+  db2 = 0;
+  check("w3a_pres_rename_feat2",
+      execSql(db1, "SELECT dolt_branch('-m','feat2','feat3')")==SQLITE_OK);
+  check("w3a_pres_renamed_active",
+      strcmp(queryScalarText(db1, "SELECT active_branch()"), "feat3")==0);
+
+  check("w3a_pres_close1b", sqlite3_close(db1)==SQLITE_OK);
+  check("w3a_pres_close3", sqlite3_close(db3)==SQLITE_OK);
+  removeDbFiles(zPath);
+}
+
+static void run_wave3a_tail_cache_and_zero_tail(const char *zPath){
+  sqlite3 *dbMain = 0, *dbAux = 0;
+  char zBranchPath[768];
+  char zMissingPath[768];
+  int i, rc;
+
+  removeDbFiles(zPath);
+  check("w3a_tc_open_main", sqlite3_open(zPath, &dbMain)==SQLITE_OK);
+  check("w3a_tc_schema", execSql(dbMain,
+      "CREATE TABLE b(id INTEGER PRIMARY KEY, pad BLOB);"
+      "CREATE TABLE m(id INTEGER PRIMARY KEY, v TEXT);")==SQLITE_OK);
+  /* Insert >2.4 MB so a V3 checkpoint is written, plus a post-checkpoint tail. */
+  check("w3a_tc_begin", execSql(dbMain, "BEGIN")==SQLITE_OK);
+  for(i=1; i<=320; i++){
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql),
+        "INSERT INTO b VALUES(%d, randomblob(8192))", i);
+    check("w3a_tc_ins_blob", execSql(dbMain, zSql)==SQLITE_OK);
+  }
+  check("w3a_tc_commit_blobs", execSql(dbMain, "COMMIT")==SQLITE_OK);
+  for(i=1; i<=12; i++){
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql), "INSERT INTO m VALUES(%d, 'v%d')", i, i);
+    check("w3a_tc_ins_tail", execSql(dbMain, zSql)==SQLITE_OK);
+  }
+
+  /* Open 1: direct-open (no CREATE), populates live-peer tail cache + cookie cache. */
+  check("w3a_tc_open_aux1",
+      sqlite3_open_v2(zPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_aux1_cnt",
+      strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "12")==0);
+  check("w3a_tc_aux1_ic",
+      strcmp(queryScalarText(dbAux, "PRAGMA integrity_check"), "ok")==0);
+  check("w3a_tc_close_aux1", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  /* Open 2: hits live-peer tail cache + schema cookie cache. */
+  check("w3a_tc_open_aux2",
+      sqlite3_open_v2(zPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_aux2_cnt",
+      strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "12")==0);
+  check("w3a_tc_close_aux2", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  /* Live writer appends a new row -> must invalidate tail cache cleanly. */
+  check("w3a_tc_main_append",
+      execSql(dbMain, "INSERT INTO m VALUES(13, 'v13')")==SQLITE_OK);
+  check("w3a_tc_open_aux3",
+      sqlite3_open_v2(zPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_aux3_sees_13",
+      strcmp(queryScalarText(dbAux, "SELECT v FROM m WHERE id=13"), "v13")==0);
+  check("w3a_tc_close_aux3", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  /* Direct-open fallback: zPath/main (branch suffix) and nonexistent path. */
+  snprintf(zBranchPath, sizeof(zBranchPath), "%s/main", zPath);
+  check("w3a_tc_branch_path_open",
+      sqlite3_open_v2(zBranchPath, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+  check("w3a_tc_branch_path_read",
+      strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "13")==0);
+  check("w3a_tc_branch_path_close", sqlite3_close(dbAux)==SQLITE_OK);
+  dbAux = 0;
+
+  snprintf(zMissingPath, sizeof(zMissingPath), "%s.does_not_exist", zPath);
+  rc = sqlite3_open_v2(zMissingPath, &dbAux, SQLITE_OPEN_READWRITE, 0);
+  check("w3a_tc_missing_cantopen", rc==SQLITE_CANTOPEN);
+  if( dbAux ){ sqlite3_close(dbAux); dbAux = 0; }
+
+#if !defined(_WIN32)
+  /* Hardlink forces st_nlink > 1 fallback in doltliteOsCanonicalizeOpenFile. */
+  {
+    char zLink[768];
+    snprintf(zLink, sizeof(zLink), "%s.hlink", zPath);
+    unlink(zLink);
+    if( link(zPath, zLink)==0 ){
+      check("w3a_tc_hlink_open",
+          sqlite3_open_v2(zLink, &dbAux, SQLITE_OPEN_READWRITE, 0)==SQLITE_OK);
+      check("w3a_tc_hlink_read",
+          strcmp(queryScalarText(dbAux, "SELECT count(*) FROM m"), "13")==0);
+      check("w3a_tc_hlink_close", sqlite3_close(dbAux)==SQLITE_OK);
+      dbAux = 0;
+      unlink(zLink);
+    }
+  }
+#endif
+
+  /* Close dbMain: last peer closes and evicts inode from tail cache. */
+  check("w3a_tc_close_main", sqlite3_close(dbMain)==SQLITE_OK);
+  dbMain = 0;
+
+  /* Exponential zero-tail scan: append 1.5 MiB of NUL bytes after checkpointed DB. */
+  {
+    FILE *fp = fopen(zPath, "ab");
+    unsigned char *aZero = (unsigned char*)sqlite3_malloc(65536);
+    check("w3a_zt_alloc", aZero!=0);
+    if( aZero ) memset(aZero, 0, 65536);
+    check("w3a_zt_fopen", fp!=0);
+    if( fp && aZero ){
+      for(i=0; i<24; i++){
+        check("w3a_zt_fwrite", fwrite(aZero, 1, 65536, fp)==65536);
+      }
+      fclose(fp);
+    }else if( fp ){
+      fclose(fp);
+    }
+    sqlite3_free(aZero);
+    check("w3a_zt_reopen", sqlite3_open(zPath, &dbMain)==SQLITE_OK);
+    check("w3a_zt_count_m",
+        strcmp(queryScalarText(dbMain, "SELECT count(*) FROM m"), "13")==0);
+    check("w3a_zt_count_b",
+        strcmp(queryScalarText(dbMain, "SELECT count(*) FROM b"), "320")==0);
+    check("w3a_zt_ic",
+        strcmp(queryScalarText(dbMain, "PRAGMA integrity_check"), "ok")==0);
+    check("w3a_zt_close", sqlite3_close(dbMain)==SQLITE_OK);
+    dbMain = 0;
+  }
+
+  /* Uncheckpointed DB with 512 KiB zero tail exercises csScanRootWindow early exit. */
+  {
+    char zUnckpt[768];
+    FILE *fp;
+    unsigned char *aZero;
+    snprintf(zUnckpt, sizeof(zUnckpt), "%s.unckpt", zPath);
+    removeDbFiles(zUnckpt);
+    check("w3a_unckpt_open", sqlite3_open(zUnckpt, &dbMain)==SQLITE_OK);
+    check("w3a_unckpt_seed", execSql(dbMain,
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO u VALUES(1,'hello'),(2,'world');")==SQLITE_OK);
+    check("w3a_unckpt_close", sqlite3_close(dbMain)==SQLITE_OK);
+    dbMain = 0;
+    aZero = (unsigned char*)sqlite3_malloc(65536);
+    check("w3a_unckpt_alloc", aZero!=0);
+    if( aZero ) memset(aZero, 0, 65536);
+    fp = fopen(zUnckpt, "ab");
+    check("w3a_unckpt_fopen", fp!=0);
+    if( fp && aZero ){
+      for(i=0; i<8; i++){
+        check("w3a_unckpt_fwrite", fwrite(aZero, 1, 65536, fp)==65536);
+      }
+      fclose(fp);
+    }else if( fp ){
+      fclose(fp);
+    }
+    sqlite3_free(aZero);
+    check("w3a_unckpt_reopen", sqlite3_open(zUnckpt, &dbMain)==SQLITE_OK);
+    check("w3a_unckpt_read",
+        strcmp(queryScalarText(dbMain, "SELECT count(*) FROM u"), "2")==0);
+    check("w3a_unckpt_close2", sqlite3_close(dbMain)==SQLITE_OK);
+    dbMain = 0;
+    removeDbFiles(zUnckpt);
+  }
+  removeDbFiles(zPath);
+}
+
+static void run_wave3a_catalog_cookie_and_lazy_dir(const char *zPath){
+  sqlite3 *db = 0;
+  ChunkStore cs;
+  char v1[64], v2[64], v3[64];
+  int i;
+
+  removeDbFiles(zPath);
+  check("w3a_cat_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("w3a_cat_begin", execSql(db, "BEGIN")==SQLITE_OK);
+  /* >260 tables + indexes + views exceeds CAT_COOKIE_BUF_SZ (4096 B),
+  ** exercises iZeroIdx view reuse, and crosses catSortAndDedup aStack[256]. */
+  for(i=1; i<=140; i++){
+    char zSql[256];
+    snprintf(zSql, sizeof(zSql),
+        "CREATE TABLE cat_tbl_%03d(id INTEGER PRIMARY KEY, k TEXT, v INTEGER);"
+        "CREATE INDEX cat_idx_%03d ON cat_tbl_%03d(k);", i, i, i);
+    check("w3a_cat_ddl", execSql(db, zSql)==SQLITE_OK);
+  }
+  check("w3a_cat_views", execSql(db,
+      "CREATE VIEW cat_v1 AS SELECT 1;"
+      "CREATE VIEW cat_v2 AS SELECT 2;")==SQLITE_OK);
+  check("w3a_cat_commit", execSql(db, "COMMIT")==SQLITE_OK);
+  check("w3a_cat_close1", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Reopen 1: computes streaming cookie and stores in catCookieCache. */
+  check("w3a_cat_reopen1", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v1, sizeof(v1), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_v1_nonzero", strcmp(v1, "0")!=0);
+  check("w3a_cat_close2", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Reopen 2: hits catCookieCache, must return exact same schema_version. */
+  check("w3a_cat_reopen2", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v2, sizeof(v2), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_v2_matches_v1", strcmp(v1, v2)==0);
+
+  /* Data-only commit changes catalogHash (rootHash) but MUST keep identical schema_version. */
+  check("w3a_cat_data_only",
+      execSql(db, "INSERT INTO cat_tbl_001 VALUES(1,'x',42)")==SQLITE_OK);
+  check("w3a_cat_close3", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("w3a_cat_reopen3", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v2, sizeof(v2), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_data_keeps_cookie", strcmp(v1, v2)==0);
+
+  /* DDL commit MUST change schema_version. */
+  check("w3a_cat_ddl_extra",
+      execSql(db, "CREATE TABLE cat_extra(id INTEGER PRIMARY KEY)")==SQLITE_OK);
+  check("w3a_cat_close4", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  check("w3a_cat_reopen4", sqlite3_open(zPath, &db)==SQLITE_OK);
+  snprintf(v3, sizeof(v3), "%s", queryScalarText(db, "PRAGMA schema_version"));
+  check("w3a_cat_ddl_changes_cookie", strcmp(v1, v3)!=0);
+  check("w3a_cat_close5", sqlite3_close(db)==SQLITE_OK);
+  db = 0;
+
+  /* Exercise lazy csIndexDirRebuild & csIndexBloomRebuild across lookups 1..8. */
+  memset(&cs, 0, sizeof(cs));
+  check("w3a_idx_open",
+      chunkStoreOpen(&cs, sqlite3_vfs_find(0), zPath, SQLITE_OPEN_READONLY)==SQLITE_OK);
+  {
+    ProllyHash missing;
+    int has = 0;
+    memset(&missing, 0x5a, sizeof(missing));
+    for(i=0; i<8; i++){
+      has = 0;
+      check("w3a_idx_has_refs", chunkStoreHas(&cs, &cs.refs.refsHash, &has)==SQLITE_OK);
+      check("w3a_idx_has_refs_true", has==1);
+      has = 1;
+      missing.data[0] = (u8)i;
+      check("w3a_idx_has_miss", chunkStoreHas(&cs, &missing, &has)==SQLITE_OK);
+      check("w3a_idx_has_miss_false", has==0);
+    }
+  }
+  chunkStoreClose(&cs);
+  removeDbFiles(zPath);
+}
+
+static void run_wal_open_presence_tail_cache(void){
+  char zPath[512];
+  printf("=== Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "w3a_presence");
+  run_wave3a_presence_refcount(zPath);
+  make_dbpath(zPath, sizeof(zPath), "w3a_tail_cache");
+  run_wave3a_tail_cache_and_zero_tail(zPath);
+  make_dbpath(zPath, sizeof(zPath), "w3a_cat_cookie");
+  run_wave3a_catalog_cookie_and_lazy_dir(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v13", "Storage Format Version 13 Test", run_storage_format_v13 },
@@ -28087,7 +28805,9 @@ static const RegressionCase aCases[] = {
   { "synced_index_unhashed_append_and_mutmap_reserve", "Synced Secondary-Index Unhashed Append & MutMap Reserve Test", run_synced_index_unhashed_append_and_mutmap_reserve },
   { "fts5_nested_read_keeps_snapshot", "FTS5 Nested Read Keeps Snapshot Test", run_fts5_nested_read_keeps_snapshot },
   { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
-  { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix }
+  { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
+  { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
+  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache }
 };
 
 static int run_case_by_name(const char *zName){

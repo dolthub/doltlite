@@ -1663,9 +1663,13 @@ static sqlite3_module diffSummaryModule = {
 };
 
 int doltliteDiffStatRegister(sqlite3 *db){
-  int rc = doltliteCreateShieldedModule(db, "dolt_diff_stat",
-                                        &diffStatModule, (void*)&dstSpec);
-  if( rc==SQLITE_OK ){
+  int rc = SQLITE_OK;
+  if( sqlite3HashFind(&db->aModule, "dolt_diff_stat")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_diff_stat",
+                                      &diffStatModule, (void*)&dstSpec);
+  }
+  if( rc==SQLITE_OK
+   && sqlite3HashFind(&db->aModule, "dolt_diff_summary")==0 ){
     rc = doltliteCreateShieldedModule(db, "dolt_diff_summary",
                                       &diffSummaryModule, (void*)&dssSpec);
   }

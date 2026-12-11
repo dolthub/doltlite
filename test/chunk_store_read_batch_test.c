@@ -308,7 +308,7 @@ static void testDeferredOpenGet(void){
   if( rc==SQLITE_OK ) rc = sqlite3OsLock(writer.file.pFile, SQLITE_LOCK_EXCLUSIVE);
   check("deferred get writer exclusive lock", rc==SQLITE_OK);
 
-  rc = chunkStoreOpenDeferred(&reader, pVfs, zPath, SQLITE_OPEN_READWRITE);
+  rc = chunkStoreOpenDeferred(&reader, pVfs, zPath, SQLITE_OPEN_READWRITE, 0);
   check("deferred get reader open", rc==SQLITE_OK);
   check("deferred get openPending with open file",
         reader.openPending!=0 && reader.file.pFile!=0);

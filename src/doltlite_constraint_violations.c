@@ -860,13 +860,8 @@ int doltliteRefreshConstraintViolationTables(sqlite3 *db){
 }
 
 int doltliteConstraintViolationsRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateShieldedModule(db, "dolt_constraint_violations",
-                                    &cvSummaryModule, (void*)&cvSummarySpec);
-  if( rc==SQLITE_OK ){
-    rc = doltliteRefreshConstraintViolationTables(db);
-  }
-  return rc;
+  return doltliteCreateShieldedModule(db, "dolt_constraint_violations",
+                                      &cvSummaryModule, (void*)&cvSummarySpec);
 }
 
 #endif
