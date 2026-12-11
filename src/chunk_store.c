@@ -816,8 +816,9 @@ static int csOpenExistingFile(
 
   rc = csOpenFile(pVfs, cs->file.zFilename, &cs->file.pFile, openFlags, &outFlags);
   if( rc != SQLITE_OK ){
-    /* Do not fall back to read-only after an OOM on the writable open. */
-    if( wantReadOnly || rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+    /* Do not fall back to read-only after an OOM or I/O error on the
+    ** writable open; only cantopen/permission failures retry read-only. */
+    if( wantReadOnly || rc==SQLITE_NOMEM || (rc & 0xff)==SQLITE_IOERR ){
       return rc;
     }
     openFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB
