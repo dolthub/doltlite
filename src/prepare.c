@@ -901,6 +901,54 @@ end_prepare:
   sqlite3ParseObjectReset(&sParse);
   return rc;
 }
+#ifdef DOLTLITE_PROLLY
+#define DL_PREPARE_SKIP_CACHE 0x10000U
+
+/*
+** Compile a canonicalized statement template and install it in the cache.
+** Caller must hold db->mutex and btree locks.
+** Returns:
+**   1 : Compiled and stored; *ppStmt and *pzTail are set, *pRc = SQLITE_OK.
+**  -1 : OOM; *pRc is set to the NOMEM error code.
+**   0 : Not stored; caller should fall back to compiling original SQL.
+*/
+static int doltliteStmtCacheCompileAndStore(
+  sqlite3 *db,
+  u32 prepFlags,
+  const DoltliteStmtCanon *pCanon,
+  sqlite3_stmt **ppStmt,
+  const char **pzTail,
+  int *pRc
+){
+  sqlite3_stmt *pTplStmt = 0;
+  const char *zTplTail = 0;
+  int tplRc = sqlite3Prepare(db, pCanon->zTemplate, pCanon->nTemplate,
+      prepFlags | SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_DONT_LOG,
+      0, &pTplStmt, &zTplTail);
+  if( tplRc==SQLITE_OK && pTplStmt!=0
+   && !db->mallocFailed && !db->bPendingSchemaReset
+   && !DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db))
+   && !(db->mDoltlitePending
+        & (DOLTLITE_PEND_CHUNK_SRC_ERR|DOLTLITE_PEND_MISSING_CHUNK_ERR))
+  ){
+    if( doltliteStmtCacheStore(db, (Vdbe*)pTplStmt, pCanon) ){
+      *ppStmt = pTplStmt;
+      if( pzTail ) *pzTail = pCanon->zOrigTail;
+      *pRc = SQLITE_OK;
+      return 1;
+    }
+  }
+  if( pTplStmt ){
+    sqlite3VdbeFinalize((Vdbe*)pTplStmt);
+  }
+  if( db->mallocFailed || tplRc==SQLITE_NOMEM ){
+    *pRc = db->mallocFailed ? SQLITE_NOMEM_BKPT : tplRc;
+    return -1;
+  }
+  sqlite3ErrorClear(db);
+  return 0;
+}
+#endif
 static int sqlite3LockAndPrepare(
   sqlite3 *db,              /* Database handle. */
   const char *zSql,         /* UTF-8 encoded SQL statement. */
@@ -915,6 +963,7 @@ static int sqlite3LockAndPrepare(
 #ifdef DOLTLITE_PROLLY
   int bTopLevel;
   int bNonlocalRetried = 0;
+  int bSkipCache = (prepFlags & DL_PREPARE_SKIP_CACHE)!=0;
 #endif
 
 #ifdef SQLITE_ENABLE_API_ARMOR
@@ -927,6 +976,7 @@ static int sqlite3LockAndPrepare(
   sqlite3_mutex_enter(db->mutex);
   sqlite3BtreeEnterAll(db);
 #ifdef DOLTLITE_PROLLY
+  prepFlags &= ~DL_PREPARE_SKIP_CACHE;
   bTopLevel = db->pParse==0;
   if( DOLTLITE_UNLIKELY(db->mDoltlitePending) ){
     if( bTopLevel ){
@@ -947,8 +997,9 @@ static int sqlite3LockAndPrepare(
     (void)doltliteNonlocalSync(db);
   }
 retry_after_nonlocal_sync:
-  if( bTopLevel && pOld==0 && db->init.busy==0 && !db->mallocFailed
-   && !db->bPendingSchemaReset && db->xAuth==0
+  if( bTopLevel && !bSkipCache && !bNonlocalRetried && pOld==0
+   && db->init.busy==0 && !db->mallocFailed && !db->bPendingSchemaReset
+   && db->xAuth==0
    && (prepFlags & SQLITE_PREPARE_SAVESQL)!=0
    && (prepFlags & ~(SQLITE_PREPARE_SAVESQL|SQLITE_PREPARE_PERSISTENT))==0
   ){
@@ -960,32 +1011,11 @@ retry_after_nonlocal_sync:
       goto lock_and_prepare_out;
     }
     if( iCacheRc==0 ){
-      sqlite3_stmt *pTplStmt = 0;
-      const char *zTplTail = 0;
-      int tplRc = sqlite3Prepare(db, sCanon.zTemplate, sCanon.nTemplate,
-          prepFlags | SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_DONT_LOG,
-          0, &pTplStmt, &zTplTail);
-      if( tplRc==SQLITE_OK && pTplStmt!=0
-       && !db->mallocFailed && !db->bPendingSchemaReset
-       && !DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db))
-       && !(db->mDoltlitePending
-            & (DOLTLITE_PEND_CHUNK_SRC_ERR|DOLTLITE_PEND_MISSING_CHUNK_ERR))
-      ){
-        if( doltliteStmtCacheStore(db, (Vdbe*)pTplStmt, &sCanon) ){
-          *ppStmt = pTplStmt;
-          if( pzTail ) *pzTail = sCanon.zOrigTail;
-          rc = SQLITE_OK;
-          goto lock_and_prepare_out;
-        }
-      }
-      if( pTplStmt ){
-        sqlite3VdbeFinalize((Vdbe*)pTplStmt);
-      }
-      if( db->mallocFailed || tplRc==SQLITE_NOMEM ){
-        rc = db->mallocFailed ? SQLITE_NOMEM_BKPT : tplRc;
+      int storeRc = doltliteStmtCacheCompileAndStore(
+          db, prepFlags, &sCanon, ppStmt, pzTail, &rc);
+      if( storeRc!=0 ){
         goto lock_and_prepare_out;
       }
-      sqlite3ErrorClear(db);
     }
   }
 #endif
@@ -1175,6 +1205,7 @@ int sqlite3PrepareV2Locked(
   sqlite3_stmt **ppStmt,
   const char **pzTail
 ){
+  u32 prepFlags = SQLITE_PREPARE_SAVESQL;
   assert( sqlite3_mutex_held(db->mutex) );
   *ppStmt = 0;
   if( db->pParse==0 && db->init.busy==0 && !db->mallocFailed
@@ -1183,13 +1214,29 @@ int sqlite3PrepareV2Locked(
    && !DOLTLITE_UNLIKELY(doltliteNeedsNonlocalSync(db))
   ){
     DoltliteStmtCanon sCanon;
-    if( doltliteStmtCacheCheckout(db, zSql, nBytes, SQLITE_PREPARE_SAVESQL,
-                                  ppStmt, pzTail, &sCanon)==1 ){
+    int iCacheRc = doltliteStmtCacheCheckout(
+        db, zSql, nBytes, SQLITE_PREPARE_SAVESQL, ppStmt, pzTail, &sCanon);
+    if( iCacheRc==1 ){
       db->busyHandler.nBusy = 0;
       return SQLITE_OK;
     }
+    if( iCacheRc==0 ){
+      int rc = SQLITE_OK;
+      int storeRc;
+      sqlite3BtreeEnterAll(db);
+      storeRc = doltliteStmtCacheCompileAndStore(
+          db, SQLITE_PREPARE_SAVESQL, &sCanon, ppStmt, pzTail, &rc);
+      sqlite3BtreeLeaveAll(db);
+      if( storeRc>0 ){
+        rc = sqlite3ApiExit(db, rc);
+        assert( (rc&db->errMask)==rc );
+        db->busyHandler.nBusy = 0;
+        return rc;
+      }
+    }
+    prepFlags |= DL_PREPARE_SKIP_CACHE;
   }
-  return sqlite3LockAndPrepare(db, zSql, nBytes, SQLITE_PREPARE_SAVESQL, 0,
+  return sqlite3LockAndPrepare(db, zSql, nBytes, prepFlags, 0,
                                ppStmt, pzTail);
 }
 #endif
