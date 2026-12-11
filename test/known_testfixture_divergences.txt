@@ -93,8 +93,6 @@ table table-1.1 class=intentional issue=1852  # canonical adoption: canonicalize
 table table-3.1 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 table table-8.1.1 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 table table-8.10 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
-tkt3810 tkt3810-3 class=intentional  # isolation model: peer connection's committed DROP is visible immediately; no orphaned trigger survives
-tkt3810 tkt3810-4 class=intentional  # isolation model: peer connection's committed DROP is visible immediately; no orphaned trigger survives
 trigger1 trigger1-6.1 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 trigger1 trigger1-6.2 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 trigger1 trigger1-6.5 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit

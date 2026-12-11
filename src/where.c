@@ -3011,13 +3011,15 @@ static WhereLoop **whereLoopFindLesser(
         }
         if( i==pWC->nTerm ){
           if( !whereLoopIsNoBetter(pTemplate, p) ) break;
-          for(i=0; i<pWC->nTerm; i++){
-            Expr *pExpr = pWC->a[i].pExpr;
-            if( ExprHasProperty(pExpr, EP_Subquery)
-             || !sqlite3ExprCoveredByIndex(pExpr, iCur, p->u.btree.pIndex)
-            ) break;
+          if( !whereLoopIsNoBetter(p, pTemplate) ){
+            for(i=0; i<pWC->nTerm; i++){
+              Expr *pExpr = pWC->a[i].pExpr;
+              if( ExprHasProperty(pExpr, EP_Subquery)
+               || !sqlite3ExprCoveredByIndex(pExpr, iCur, p->u.btree.pIndex)
+              ) break;
+            }
+            if( i<pWC->nTerm ) break;
           }
-          if( i<pWC->nTerm ) break;
         }
       }
 #endif
