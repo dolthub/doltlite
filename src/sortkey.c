@@ -1053,7 +1053,6 @@ int sortKeyFieldAtFrom(
     if( isTarget ){
       int nextPos = sortKeyDecodeFastField(pSortKey, nSortKey, pos, desc, pField);
       if( nextPos>0 ){
-        prollyStatAdd(pStats, nSortKeyParse, 1);
         if( aSerial ) aSerial[nField] = sortKeyFieldSerialClass(pField);
         if( piNextPos ) *piNextPos = nextPos;
         return SQLITE_OK;

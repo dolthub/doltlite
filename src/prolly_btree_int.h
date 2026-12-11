@@ -1569,7 +1569,6 @@ static SQLITE_INLINE int prollyCursorSortKeyFieldCachedImpl(
              ? ((pKi->aSortFlags[iField] & KEYINFO_ORDER_DESC)!=0) : 0;
     nextPos = sortKeyDecodeFastField(pKey, nKey, startPos, desc, pField);
     if( nextPos>0 ){
-      prollyStatAdd(pStats, nSortKeyParse, 1);
       if( aSerial ) aSerial[iField] = sortKeyFieldSerialClass(pField);
       pCur->pSkCacheKey = pKey; pCur->nSkCacheKey = nKey;
       pCur->pSkCacheKeyInfo = pKi;
