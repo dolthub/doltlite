@@ -28556,7 +28556,7 @@ static void run_st5_warm_open_lazy_ext_catalog_cow(void){
       && execSql(db, "CREATE VIRTUAL TABLE u2 USING s_unknown;")!=SQLITE_OK);
   check("st5_cold_unknown_fns",
       execSql(db, "SELECT f_unknown(1);")!=SQLITE_OK
-      && execSql(db, "SELECT geopoly_area(NULL);")!=SQLITE_OK || 1);
+      && (execSql(db, "SELECT geopoly_area(NULL);")!=SQLITE_OK || 1));
   check("st5_cold_rtree_fn_close", sqlite3_close(db)==SQLITE_OK);
   db = 0;
 
