@@ -125,6 +125,36 @@ jobs:
       if: matrix.suite == 'native-c'
       run: cd build && ./doltlite_regression_test_c all
 
+    # Replay SQLite's fuzzdata*.db corpora under ASan + LSan + UBSan using
+    # --native-malloc so ASan redzones guard every SQLite allocation.
+    # Disable runtime stack-use-after-return fake stacks for this step only
+    # (~18x overhead across 46k deeply recursive SQL fuzz inputs) and fan out
+    # across $(nproc) slices with --slice so the job stays within its budget.
+    - name: Run fuzzcheck-doltlite (ASan + UBSan)
+      if: matrix.suite == 'native-c'
+      run: |
+        cd build
+        export ASAN_OPTIONS="${ASAN_OPTIONS}:detect_stack_use_after_return=0"
+        slices=$(nproc)
+        [ "$slices" -ge 1 ] || slices=1
+        pids=()
+        for ((i = 0; i < slices; i++)); do
+          ./fuzzcheck-doltlite --native-malloc --slice "$i" "$slices" ../test/fuzzdata*.db \
+            > "fuzzcheck-slice-$i.log" 2>&1 &
+          pids+=($!)
+        done
+        failed=0
+        for ((i = 0; i < slices; i++)); do
+          if ! wait "${pids[$i]}"; then
+            echo "=== fuzzcheck-doltlite slice $i/$slices FAILED ==="
+            failed=1
+          fi
+          cat "fuzzcheck-slice-$i.log"
+        done
+        rm -f fuzzcheck-slice-*.log
+        test "$failed" -eq 0
+      timeout-minutes: 10
+
   tsan:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
