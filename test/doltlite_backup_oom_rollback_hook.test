@@ -1,0 +1,280 @@
+# Regression tests for #6503 Wave 5F:
+#   1. sqlite3_backup pre-replace and replacement-proof SQLITE_IOERR propagation
+#      (no silent swallow in csOpenCheckNewFileParent, backupCloseTmpStore, or
+#      chunkStorePublishPathReplacementProof).
+#   2. sqlite3_backup SQLITE_IOERR_NOMEM -> SQLITE_NOMEM normalization under
+#      persistent OOM (pagerfault-14a / 14c).
+#   3. sqlite3OsFileControl exempting GRAPH_LOCK unlock and BRANCH_PRESENCE
+#      release from DO_OS_MALLOC_TEST under wrapper VFSes (pagerfault-12b).
+#   4. sqlite3_rollback_hook invocation when COMMIT fails inside
+#      commitPhaseTwoFailRestore (malloc3 rollback_hook_count).
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+source $testdir/malloc_common.tcl
+set testprefix doltlite_backup_oom_rollback_hook
+
+# ----------------------------------------------------------------------------
+# 1. Backup pre-replace and replacement-proof IOERR propagation
+# ----------------------------------------------------------------------------
+do_test 1.0 {
+  db close
+  forcedelete src.db dst.db
+  sqlite3 sdb src.db
+  sqlite3 ddb dst.db
+  sdb eval {
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT);
+    INSERT INTO t1 VALUES(1, 'alpha'), (2, 'beta'), (3, 'gamma');
+  }
+  ddb eval {
+    CREATE TABLE old_t(x);
+    INSERT INTO old_t VALUES(99);
+  }
+  list
+} {}
+
+# Fault xWrite on the destination lock sidecar (replacement proof) and verify
+# sqlite3_backup_step and sqlite3_backup_finish report SQLITE_IOERR.
+do_test 1.1 {
+  sdb close
+  ddb close
+  testvfs io_vfs -default 1
+  set ::fault_target ""
+  set ::fault_file ""
+  set ::fault_rc SQLITE_OK
+  set ::fault_fired 0
+  proc io_cb {method file args} {
+    if {$::fault_target ne "" && $method eq $::fault_target} {
+      set tail [file tail $file]
+      if {$::fault_file eq "" || [string match $::fault_file $tail]} {
+        set ::fault_fired 1
+        return $::fault_rc
+      }
+    }
+    return SQLITE_OK
+  }
+  io_vfs script io_cb
+
+  sqlite3 sdb src.db
+  sqlite3 ddb dst.db
+  sqlite3_backup B ddb main sdb main
+  set ::fault_target xWrite
+  set ::fault_file ".dst.db-lock"
+  set ::fault_rc SQLITE_IOERR
+  set ::fault_fired 0
+  set rc_step [B step 100]
+  set err_before [list [sqlite3_errcode ddb] [sqlite3_errmsg ddb]]
+  set rc_fin [B finish]
+  set err_after [list [sqlite3_errcode ddb] [sqlite3_errmsg ddb]]
+  set ::fault_target ""
+  sdb close
+  ddb close
+  io_vfs delete
+  list $::fault_fired $rc_step $err_before $rc_fin $err_after
+} {1 SQLITE_IOERR {SQLITE_OK {not an error}} SQLITE_IOERR {SQLITE_IOERR {disk I/O error}}}
+
+# Fault xWrite on the backup temp file (pre-replace error path) so
+# backupCloseTmpStore runs on the on_disk_done error path too, and verify
+# SQLITE_IOERR is returned and destination stays intact.
+do_test 1.2 {
+  forcedelete dst.db
+  testvfs io_vfs -default 1
+  set ::fault_target ""
+  set ::fault_file ""
+  set ::fault_rc SQLITE_OK
+  set ::fault_fired 0
+  io_vfs script io_cb
+
+  sqlite3 sdb src.db
+  sqlite3 ddb dst.db
+  ddb eval { CREATE TABLE old_t(x); INSERT INTO old_t VALUES(42); }
+  sqlite3_backup B ddb main sdb main
+  set ::fault_target xWrite
+  set ::fault_file "*backup-tmp"
+  set ::fault_rc SQLITE_IOERR
+  set ::fault_fired 0
+  set rc_step [B step 100]
+  set rc_fin [B finish]
+  set ::fault_target ""
+  set intact [ddb eval {SELECT x FROM old_t}]
+  sdb close
+  ddb close
+  io_vfs delete
+  list $::fault_fired $rc_step $rc_fin $intact
+} {1 SQLITE_IOERR SQLITE_IOERR 42}
+
+# Verify a clean backup succeeds and copies all rows (and exercises
+# csOpenCheckNewFileParent's emptyFile fast path and backupCloseTmpStore).
+do_test 1.3 {
+  sqlite3 sdb src.db
+  sqlite3 ddb dst.db
+  sqlite3_backup B ddb main sdb main
+  set rc_step [B step -1]
+  set rc_fin [B finish]
+  set rows [ddb eval {SELECT a, b FROM t1 ORDER BY a}]
+  set ic [ddb eval {PRAGMA integrity_check}]
+  sdb close
+  ddb close
+  list $rc_step $rc_fin $rows $ic
+} {SQLITE_DONE SQLITE_OK {1 alpha 2 beta 3 gamma} ok}
+
+# ----------------------------------------------------------------------------
+# 2. sqlite3_rollback_hook fires when COMMIT fails in commitPhaseTwoFailRestore
+# ----------------------------------------------------------------------------
+do_test 2.1 {
+  forcedelete rbh.db
+  testvfs io_vfs -default 1
+  set ::fault_target ""
+  set ::fault_file ""
+  set ::fault_rc SQLITE_OK
+  set ::fault_fired 0
+  io_vfs script io_cb
+
+  sqlite3 rdb rbh.db
+  rdb eval { CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); }
+  set ::rb_count 0
+  rdb rollback_hook [list incr ::rb_count]
+
+  rdb eval {
+    BEGIN;
+    INSERT INTO t VALUES(1, 'one'), (2, 'two');
+  }
+  set ::fault_target xWrite
+  set ::fault_file "rbh.db"
+  set ::fault_rc SQLITE_IOERR
+  set ::fault_fired 0
+  set err [catch { rdb eval COMMIT } msg]
+  set ::fault_target ""
+  set ac [sqlite3_get_autocommit [sqlite3_connection_pointer rdb]]
+  set cnt [rdb eval {SELECT count(*) FROM t}]
+  rdb close
+  io_vfs delete
+  list $::fault_fired $err $ac $::rb_count $cnt
+} {1 1 1 1 0}
+
+# ----------------------------------------------------------------------------
+# 3. OOM faultsim regressions (pagerfault-12b, pagerfault-14a/14c, malloc3)
+# ----------------------------------------------------------------------------
+
+# 3.1: Nested SELECT + UPDATE over testvfs under persistent OOM must not
+# leak GRAPH_LOCK and cause SQLITE_BUSY on subsequent queries.
+do_test 3.1 {
+  forcedelete pf12b.db
+  testvfs ss_vfs -default 1
+  ss_vfs sectorsize 4096
+  sqlite3 p12 pf12b.db
+  p12 eval {
+    CREATE TABLE t1(x TEXT, y TEXT UNIQUE);
+    CREATE TABLE t2(x TEXT, y TEXT);
+  }
+  p12 eval BEGIN
+  for {set k 1} {$k <= 20} {incr k} {
+    set s1 [string repeat "a$k." 80]
+    set s2 [string repeat "b$k." 80]
+    p12 eval {INSERT INTO t1 VALUES($s1, $s2)}
+    if {$k <= 10} {
+      p12 eval {INSERT INTO t2 VALUES($s1, $s2)}
+    }
+  }
+  p12 eval COMMIT
+  p12 close
+
+  set busy_errs 0
+  for {set iFail 1} {$iFail <= 250} {incr iFail} {
+    sqlite3 p12 pf12b.db
+    p12 eval {SELECT * FROM t1}
+    sqlite3_memdebug_fail $iFail -repeat 100000
+    catch {
+      p12 eval {SELECT rowid FROM t1 LIMIT 2} {
+        if {$rowid == 1} {
+          p12 eval {UPDATE t2 SET x = 'updated_t2'}
+        } else {
+          p12 eval {UPDATE t1 SET x = 'updated_t1' WHERE rowid = 5}
+        }
+      }
+    }
+    set nfail [sqlite3_memdebug_fail -1]
+    set ic_err [catch { p12 eval {PRAGMA integrity_check} } ic_msg]
+    p12 close
+    if {$ic_err} {
+      incr busy_errs
+      break
+    }
+    if {$nfail == 0} break
+  }
+  ss_vfs delete
+  set busy_errs
+} {0}
+
+# 3.2: Persistent OOM during sqlite3_backup normalizes SQLITE_IOERR_NOMEM to
+# SQLITE_NOMEM and never reports disk I/O error.
+do_test 3.2 {
+  set bad_rc ""
+  set saw_nomem 0
+  for {set iFail 1} {$iFail <= 200} {incr iFail} {
+    forcedelete dst_oom.db
+    sqlite3 sdb src.db
+    sqlite3 ddb dst_oom.db
+    ddb eval { CREATE TABLE xx(a); }
+    sqlite3_memdebug_fail $iFail -repeat 100000
+    set init_err [catch { sqlite3_backup B ddb main sdb main } init_msg]
+    if {!$init_err} {
+      set rc_s [B step 200]
+      set rc_f [B finish]
+      set em [sqlite3_errmsg ddb]
+      if {$rc_s eq "SQLITE_NOMEM" && $rc_f eq "SQLITE_NOMEM" && $em eq "out of memory"} {
+        set saw_nomem 1
+      }
+      if {[string match SQLITE_IOERR* $rc_s] || [string match SQLITE_IOERR* $rc_f]
+       || $em eq "disk I/O error"} {
+        set bad_rc "iFail=$iFail step=$rc_s fin=$rc_f msg=$em"
+        sqlite3_memdebug_fail -1
+        sdb close
+        ddb close
+        break
+      }
+    }
+    set nfail [sqlite3_memdebug_fail -1]
+    sdb close
+    ddb close
+    if {$nfail == 0} break
+  }
+  list $bad_rc $saw_nomem
+} {{} 1}
+
+# 3.3: OOM during explicit COMMIT always invokes sqlite3_rollback_hook when
+# the transaction auto-rolls back to autocommit mode.
+do_test 3.3 {
+  forcedelete m3.db
+  sqlite3 mdb m3.db
+  mdb eval { CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); }
+  mdb rollback_hook [list incr ::m3_rb]
+  set missing_hook 0
+  for {set iFail 1} {$iFail <= 120} {incr iFail} {
+    mdb eval {
+      BEGIN;
+      INSERT INTO t VALUES(1, 'v1'), (2, 'v2'), (3, 'v3');
+    }
+    set ::m3_rb 0
+    set ac0 [sqlite3_get_autocommit [sqlite3_connection_pointer mdb]]
+    sqlite3_memdebug_fail $iFail -repeat 0
+    set rc [catch { mdb eval COMMIT } msg]
+    set nfail [sqlite3_memdebug_fail -1]
+    set ac1 [sqlite3_get_autocommit [sqlite3_connection_pointer mdb]]
+    if {$rc != 0 && $ac0 == 0 && $ac1 == 1 && $::m3_rb != 1} {
+      set missing_hook $iFail
+      break
+    }
+    if {$rc == 0} {
+      mdb eval { DELETE FROM t }
+    } elseif {$ac1 == 0} {
+      mdb eval ROLLBACK
+    }
+    if {$nfail == 0} break
+  }
+  mdb close
+  set missing_hook
+} {0}
+
+forcedelete src.db dst.db dst_oom.db rbh.db pf12b.db m3.db
+finish_test
