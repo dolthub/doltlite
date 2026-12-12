@@ -53,12 +53,6 @@ int sqlite3StmtVtabInit(sqlite3*);
 #ifdef SQLITE_EXTRA_AUTOEXT
 int SQLITE_EXTRA_AUTOEXT(sqlite3*);
 #endif
-#if defined(DOLTLITE_PROLLY) && defined(SQLITE_ENABLE_DBPAGE_VTAB)
-int doltliteDbpageRegister(sqlite3*);
-#endif
-#if defined(DOLTLITE_PROLLY) && DOLTLITE_VEC1
-int sqlite3Vec1Init(sqlite3*);
-#endif
 /*
 ** An array of pointers to extension initializer functions for
 ** built-in extensions.
@@ -73,30 +67,25 @@ static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {
 #if defined(SQLITE_ENABLE_ICU) || defined(SQLITE_ENABLE_ICU_COLLATIONS)
   sqlite3IcuInit,
 #endif
+#ifndef DOLTLITE_PROLLY
 #ifdef SQLITE_ENABLE_RTREE
   sqlite3RtreeInit,
 #endif
 #ifdef SQLITE_ENABLE_DBPAGE_VTAB
-#ifdef DOLTLITE_PROLLY
-  /* doltlite ships its own sqlite_dbpage; register it here so it wins
-  ** without a process-global auto-extension that outlives sqlite3_close. */
-  doltliteDbpageRegister,
-#else
   sqlite3DbpageRegister,
-#endif
 #endif
 #ifdef SQLITE_ENABLE_DBSTAT_VTAB
   sqlite3DbstatRegister,
 #endif
+#endif
   sqlite3TestExtInit,
+#ifndef DOLTLITE_PROLLY
 #ifdef SQLITE_ENABLE_STMTVTAB
   sqlite3StmtVtabInit,
 #endif
 #ifdef SQLITE_ENABLE_BYTECODE_VTAB
   sqlite3VdbeBytecodeVtabInit,
 #endif
-#if defined(DOLTLITE_PROLLY) && DOLTLITE_VEC1
-  sqlite3Vec1Init,
 #endif
 #ifdef SQLITE_EXTRA_AUTOEXT
   SQLITE_EXTRA_AUTOEXT,
