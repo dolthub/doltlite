@@ -254,16 +254,16 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         autocommit = nightly_report.Result(
             "ac_writes", "insert_ac", 100, 600
         )
-        self.assertEqual(nightly_report.individual_limit(ordinary), 1.4)
-        self.assertEqual(nightly_report.individual_limit(autocommit), 2.5)
-        self.assertEqual(nightly_report.average_limit("mem_reads"), 0.8)
-        self.assertEqual(nightly_report.average_limit("ac_writes"), 1.8)
+        self.assertEqual(nightly_report.individual_limit(ordinary), 1.25)
+        self.assertEqual(nightly_report.individual_limit(autocommit), 2.35)
+        self.assertEqual(nightly_report.average_limit("mem_reads"), 0.75)
+        self.assertEqual(nightly_report.average_limit("ac_writes"), 1.65)
 
         limits = {
-            "BENCH_MAX_MULTIPLIER": "1.4",
-            "BENCH_AVG_MAX_MULTIPLIER": "0.8",
-            "BENCH_AC_WRITE_MAX_MULTIPLIER": "2.5",
-            "BENCH_AC_WRITE_AVG_MAX_MULTIPLIER": "1.8",
+            "BENCH_MAX_MULTIPLIER": "1.25",
+            "BENCH_AVG_MAX_MULTIPLIER": "0.75",
+            "BENCH_AC_WRITE_MAX_MULTIPLIER": "2.35",
+            "BENCH_AC_WRITE_AVG_MAX_MULTIPLIER": "1.65",
         }
 
         repository = pathlib.Path(__file__).parent.parent
@@ -310,18 +310,20 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         self.assertTrue(all(nightly_report.result_passes(suite, r) for r in results))
         self.assertTrue(nightly_report.section_passes((suite,), "ac_writes"))
 
-    def test_rejects_over_limit_autocommit_workload(self):
-        result = nightly_report.Result("ac_writes", "insert_ac", 100, 251)
-        suite = nightly_report.Suite(
-            "int", (result,),
-            {("ac_writes", "insert_ac"): (nightly_report.Sample(1, 100, 251),)},
-            0, 0,
-        )
-        self.assertFalse(nightly_report.result_passes(suite, result))
+    def test_rejects_over_limit_workloads(self):
+        for section, candidate in (("mem_reads", 126), ("ac_writes", 236)):
+            with self.subTest(section=section):
+                result = nightly_report.Result(section, "workload", 100, candidate)
+                suite = nightly_report.Suite(
+                    "int", (result,),
+                    {(section, "workload"): (nightly_report.Sample(1, 100, candidate),)},
+                    0, 0,
+                )
+                self.assertFalse(nightly_report.result_passes(suite, result))
 
     def test_rejects_over_limit_section_means(self):
-        for section, candidates in (("mem_writes", (65, 97)),
-                                    ("ac_writes", (160, 202))):
+        for section, candidates in (("mem_writes", (65, 87)),
+                                    ("ac_writes", (160, 172))):
             with self.subTest(section=section):
                 results = tuple(
                     nightly_report.Result(section, str(i), 100, candidate)
@@ -386,11 +388,11 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             report,
         )
         self.assertIn(
-            "The absolute ceiling is 1.4× per ordinary workload and 0.8× for a section average.",
+            "The absolute ceiling is 1.25× per ordinary workload and 0.75× for a section average.",
             report,
         )
         self.assertIn(
-            "Durable autocommit writes use 2.5× and 1.8× ceilings",
+            "Durable autocommit writes use 2.35× and 1.65× ceilings",
             report,
         )
         self.assertIn("Paired-ratio noise", report)
