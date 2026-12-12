@@ -160,14 +160,15 @@ int csFileLockOutput(sqlite3_file *pFile){
 }
 
 static int csFileRelockEx(
-  CsFileLock pLock, int bCreate, sqlite3_file *pDbFile, int bFastFstat,
+  CsFileLock pLock, int bCreate, int bWait, sqlite3_file *pDbFile, int bFastFstat,
   DoltliteFileState *pOutState, int *pHaveOutState
 ){
   int rc, bModeChecked = 0;
   if( pHaveOutState ) *pHaveOutState = 0;
   if( !pLock ) return SQLITE_ERROR;
   rc = sqlite3OsFileControl(pLock->pFile,
-                            SQLITE_FCNTL_DOLTLITE_FAST_LOCK, pLock->pFile);
+      bWait ? SQLITE_FCNTL_DOLTLITE_FAST_LOCK_WAIT
+            : SQLITE_FCNTL_DOLTLITE_FAST_LOCK, pLock->pFile);
   if( rc==SQLITE_NOTFOUND ){
     rc = sqlite3OsLock(pLock->pFile, SQLITE_LOCK_SHARED);
     if( rc==SQLITE_OK ) rc = csFileLockPromote(pLock->pFile);
@@ -385,7 +386,7 @@ int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,
                CsFileLock *ppFile, char **pzName){
   int rc = csFileLockOpen(pVfs,path,openFlags,ppFile,pzName);
   if( rc==SQLITE_OK ){
-    rc = csFileRelockEx(*ppFile,(openFlags & SQLITE_OPEN_CREATE)!=0,0,0,0,0);
+    rc = csFileRelockEx(*ppFile,(openFlags & SQLITE_OPEN_CREATE)!=0,0,0,0,0,0);
     if( rc!=SQLITE_OK ){
       csFileUnlock(*ppFile,pzName);
       *ppFile = 0;
@@ -554,8 +555,9 @@ static int csAcquireGraphFileLockEx(
 ){
   if( pHaveOutState ) *pHaveOutState = 0;
   if( csFileLockHeld(CS_GRAPH_LOCK(cs)) ){
-    return csFileRelockEx(CS_GRAPH_LOCK(cs), 0, cs->file.pFile,
-                          !cs->movedReadOnly, pOutState, pHaveOutState);
+    return csFileRelockEx(CS_GRAPH_LOCK(cs), 0, cs->bLockWaitOnBusy,
+                          cs->file.pFile, !cs->movedReadOnly,
+                          pOutState, pHaveOutState);
   }
   return csFileLock(cs->file.pVfs, cs->file.zFilename,
                     (cs->file.pFile ? 0 : SQLITE_OPEN_CREATE)

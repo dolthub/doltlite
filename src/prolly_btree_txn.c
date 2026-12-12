@@ -165,9 +165,12 @@ static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
    || (p->db && (p->db->flags & SQLITE_QueryOnly)!=0) ){
     return SQLITE_READONLY;
   }
+  pBt->pStore->bLockWaitOnBusy = 0;
   do {
     rc = chunkStoreLockAndRefreshChanged(pBt->pStore, &bStoreChanged);
+    pBt->pStore->bLockWaitOnBusy = 1;
   }while( rc==SQLITE_BUSY && prollyInvokeBusyHandler(pBt) );
+  pBt->pStore->bLockWaitOnBusy = 0;
   if( rc!=SQLITE_OK ) return rc;
   if( p->inTrans==TRANS_READ ){
     rc = btreeCheckReadUpgradeSnapshot(p, pBt);
