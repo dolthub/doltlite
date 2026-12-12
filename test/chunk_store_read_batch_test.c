@@ -3,6 +3,7 @@
 #include "doltlite_remote.h"
 #include "prolly_btree_int.h"
 #include "lib/c_test_common.h"
+#include "lib/c_test_sql.h"
 
 static const sqlite3_io_methods *pMethods;
 static i64 iFirst, iLast, iFault = -1;
@@ -437,16 +438,6 @@ static void testStagingHTAndMemSlab(void){
   check("slab_no_leak", sqlite3_memory_used()==memBefore);
 }
 
-static int execSql(sqlite3 *db, const char *zSql){
-  char *zErr = 0;
-  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
-  if( zErr ){
-    fprintf(stderr, "SQL error (%d): %s\n  %s\n", rc, zErr, zSql);
-    sqlite3_free(zErr);
-  }
-  return rc;
-}
-
 static i64 queryI64(sqlite3 *db, const char *zSql){
   sqlite3_stmt *pStmt = 0;
   i64 v = -1;
@@ -602,7 +593,7 @@ static void testPendingSeqAndSharedSeqCache(void){
   check("seq_clean_flush", doltliteBtreeFlushPendingSequences(pBt)==SQLITE_OK);
 
   check("seq_create_tables",
-        execSql(db,
+        dlExecSql(db,
           "CREATE TABLE t1(a INT, b TEXT);"
           "CREATE TABLE t2(a INT, b TEXT);"
           "CREATE TABLE t3(a INT, b TEXT);"
@@ -612,7 +603,7 @@ static void testPendingSeqAndSharedSeqCache(void){
 
   /* Repeated inserts into t1 populate & hit BtreeSharedSeqCache. */
   check("seq_cache_populate_and_hit",
-        execSql(db,
+        dlExecSql(db,
           "BEGIN;"
           "INSERT INTO t1 VALUES(3,'c');"
           "INSERT INTO t1 VALUES(4,'d');"
@@ -622,21 +613,21 @@ static void testPendingSeqAndSharedSeqCache(void){
 
   /* Bulk REPLACE INTO ... SELECT hits cache repeatedly on a single cursor. */
   check("seq_bulk_replace_begin",
-        execSql(db, "BEGIN; REPLACE INTO t3 SELECT a, b FROM t1;")==SQLITE_OK);
+        dlExecSql(db, "BEGIN; REPLACE INTO t3 SELECT a, b FROM t1;")==SQLITE_OK);
   check("seq_t3_cache_populated", pBt->sharedSeqCache.iTable!=0);
-  check("seq_bulk_replace_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+  check("seq_bulk_replace_commit", dlExecSql(db, "COMMIT;")==SQLITE_OK);
   check("seq_t3_cache_invalidated_on_commit", pBt->sharedSeqCache.iTable==0);
   check("seq_t3_max_rowid", queryI64(db, "SELECT max(rowid) FROM t3")==5);
 
   /* Delete all rows from t1: shared high-water must prevent rowid reuse. */
-  check("seq_delete_t1", execSql(db, "DELETE FROM t1;")==SQLITE_OK);
+  check("seq_delete_t1", dlExecSql(db, "DELETE FROM t1;")==SQLITE_OK);
   check("seq_after_delete_no_reuse",
-        execSql(db, "INSERT INTO t1 VALUES(6,'f');")==SQLITE_OK);
+        dlExecSql(db, "INSERT INTO t1 VALUES(6,'f');")==SQLITE_OK);
   check("seq_t1_rowid_gt_5", queryI64(db, "SELECT rowid FROM t1")==6);
 
   /* Named ClearPendingSequence clears one table while keeping another pending. */
   check("seq_begin_two",
-        execSql(db,
+        dlExecSql(db,
           "BEGIN;"
           "INSERT INTO t1 VALUES(7,'g');"
           "INSERT INTO t2 VALUES(20,'y');")==SQLITE_OK);
@@ -645,11 +636,11 @@ static void testPendingSeqAndSharedSeqCache(void){
   check("seq_partial_clear_keeps_flag", pBt->bHasPendingSeq==1);
   doltliteBtreeClearPendingSequence(pBt, "t2");
   check("seq_full_clear_resets_flag", pBt->bHasPendingSeq==0);
-  check("seq_rollback_two", execSql(db, "ROLLBACK;")==SQLITE_OK);
+  check("seq_rollback_two", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
 
   /* Savepoint rollback invalidates sequence cache and restores high-water. */
   check("seq_savepoint_rb",
-        execSql(db,
+        dlExecSql(db,
           "BEGIN;"
           "SAVEPOINT sp1;"
           "INSERT INTO t1 VALUES(8,'h'),(9,'i');"
@@ -657,33 +648,33 @@ static void testPendingSeqAndSharedSeqCache(void){
           "RELEASE sp1;"
           "COMMIT;")==SQLITE_OK);
   check("seq_after_sp_rb_insert",
-        execSql(db, "INSERT INTO t1 VALUES(10,'j');")==SQLITE_OK);
+        dlExecSql(db, "INSERT INTO t1 VALUES(10,'j');")==SQLITE_OK);
   check("seq_t1_rowid_after_sp_rb", queryI64(db, "SELECT max(rowid) FROM t1")==7);
 
   /* ALTER TABLE RENAME invalidates cache via schema cookie & flush. */
   check("seq_rename",
-        execSql(db, "ALTER TABLE t1 RENAME TO t1_ren;")==SQLITE_OK);
+        dlExecSql(db, "ALTER TABLE t1 RENAME TO t1_ren;")==SQLITE_OK);
   check("seq_after_rename_insert",
-        execSql(db, "INSERT INTO t1_ren VALUES(11,'k');")==SQLITE_OK);
+        dlExecSql(db, "INSERT INTO t1_ren VALUES(11,'k');")==SQLITE_OK);
   check("seq_t1_ren_rowid", queryI64(db, "SELECT max(rowid) FROM t1_ren")==8);
 
   /* Branch switch invalidates cache and preserves shared sequence across branches. */
   check("seq_dolt_commit",
-        execSql(db, "SELECT dolt_commit('-Am', 'base');")==SQLITE_OK);
+        dlExecSql(db, "SELECT dolt_commit('-Am', 'base');")==SQLITE_OK);
   check("seq_dolt_checkout_b",
-        execSql(db, "SELECT dolt_checkout('-b', 'feat');")==SQLITE_OK);
+        dlExecSql(db, "SELECT dolt_checkout('-b', 'feat');")==SQLITE_OK);
   check("seq_feat_insert",
-        execSql(db, "INSERT INTO t1_ren VALUES(12,'l');")==SQLITE_OK);
+        dlExecSql(db, "INSERT INTO t1_ren VALUES(12,'l');")==SQLITE_OK);
   check("seq_feat_rowid", queryI64(db, "SELECT max(rowid) FROM t1_ren")==9);
   check("seq_checkout_main",
-        execSql(db, "SELECT dolt_checkout('main');")==SQLITE_OK);
+        dlExecSql(db, "SELECT dolt_checkout('main');")==SQLITE_OK);
   check("seq_main_insert_after_feat",
-        execSql(db, "INSERT INTO t1_ren VALUES(13,'m');")==SQLITE_OK);
+        dlExecSql(db, "INSERT INTO t1_ren VALUES(13,'m');")==SQLITE_OK);
   check("seq_main_rowid_advances", queryI64(db, "SELECT max(rowid) FROM t1_ren")==10);
 
   /* Temp table & sqlite_stat1 exercise the -2 / non-tracked sequence cache path. */
   check("seq_temp_and_analyze",
-        execSql(db,
+        dlExecSql(db,
           "CREATE TEMP TABLE tmp_seq(x INT);"
           "INSERT INTO tmp_seq VALUES(1),(2);"
           "ANALYZE;"
@@ -691,7 +682,7 @@ static void testPendingSeqAndSharedSeqCache(void){
 
   /* Trigger interleaving two tables on one cursor hits cachedTabValid on cache miss. */
   check("seq_trigger_interleave",
-        execSql(db,
+        dlExecSql(db,
           "CREATE TABLE t_uk(id INT UNIQUE, v TEXT);"
           "INSERT INTO t_uk VALUES(1,'a');"
           "CREATE TRIGGER tr_uk_ins AFTER INSERT ON t_uk BEGIN "
@@ -705,10 +696,10 @@ static void testPendingSeqAndSharedSeqCache(void){
   /* Attached sibling branch exercises the multi-db shared sequence scan. */
   {
     char *zAttach = sqlite3_mprintf("ATTACH '%s/feat' AS aux;", zPath);
-    check("seq_attach_uri", zAttach!=0 && execSql(db, zAttach)==SQLITE_OK);
+    check("seq_attach_uri", zAttach!=0 && dlExecSql(db, zAttach)==SQLITE_OK);
     sqlite3_free(zAttach);
     check("seq_attach_cross_branch_insert",
-          execSql(db,
+          dlExecSql(db,
             "BEGIN;"
             "INSERT INTO aux.t1_ren VALUES(14,'n');"
             "INSERT INTO main.t1_ren VALUES(15,'o');"
@@ -716,7 +707,7 @@ static void testPendingSeqAndSharedSeqCache(void){
     check("seq_attach_rowid_monotonic",
           queryI64(db, "SELECT max(rowid) FROM main.t1_ren")
           > queryI64(db, "SELECT max(rowid) FROM aux.t1_ren"));
-    check("seq_detach_aux", execSql(db, "DETACH aux;")==SQLITE_OK);
+    check("seq_detach_aux", dlExecSql(db, "DETACH aux;")==SQLITE_OK);
   }
 
   sqlite3_close(db);
