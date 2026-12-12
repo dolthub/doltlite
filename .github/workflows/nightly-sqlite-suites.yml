@@ -4,11 +4,7 @@ name: Nightly SQLite Suites
 # expensive for every pull request (tracking issue #6503):
 #   1. permutations: SQLite's test/permutations.test across key runtime
 #      permutations (no_optimization, prepare, nolookaside, memsys5, utf16,
-#      fullmutex, sorterref) via test/run_testfixture_permutation.sh.
-#      Note: no_mutex_try is supported by run_testfixture_permutation.sh for
-#      manual runs, but omitted from the default nightly matrix until
-#      src/chunk_store_lock.c has a fallback when sqlite3_mutex_try() always
-#      returns SQLITE_BUSY (#6503).
+#      no_mutex_try, fullmutex, sorterref) via test/run_testfixture_permutation.sh.
 #   2. debug-memdebug: SQLITE_DEBUG=1 + SQLITE_MEMDEBUG=1 (memsys2 redzones,
 #      0x55/0xaa poison fill, and leak checks) running fuzzcheck-doltlite
 #      without --native-malloc, native C suites, and core TCL buckets via
@@ -16,6 +12,9 @@ name: Nightly SQLite Suites
 #   3. alt-configs: Alternate SQLite compile-time configurations from
 #      testrunner_data.tcl (UPDATE/DELETE LIMIT, SECURE_DELETE, UNLOCK_NOTIFY,
 #      DEFAULT_LOOKASIDE=0,0).
+#   4. tcl-extended: Unbucketed multi-threading, VFS crash-injection, and
+#      bounded OOM fault-sweep TCL suites (thread001..004, thread1..3,
+#      writecrash, pagerfault2) via test/run_nightly_tcl_extended.sh.
 #
 # Silent when green; on failure uploads logs and opens/updates a sticky
 # per-target GitHub issue via report-failure-issue.
@@ -38,6 +37,7 @@ on:
           - permutations
           - debug-memdebug
           - alt-configs
+          - tcl-extended
       permutation:
         description: Specific permutation to run (only when job is all or permutations)
         type: choice
@@ -50,6 +50,7 @@ on:
           - nolookaside
           - memsys5
           - utf16
+          - no_mutex_try
           - fullmutex
           - sorterref
 
@@ -67,7 +68,8 @@ jobs:
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.job == 'all' ||
-      inputs.job == 'permutations'
+      inputs.job == 'permutations' ||
+      inputs.job == 'tcl-extended'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
@@ -83,7 +85,7 @@ jobs:
         if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_PERM" ] && [ "$INPUT_PERM" != "all" ]; then
           echo "permutations=[\"$INPUT_PERM\"]" >> "$GITHUB_OUTPUT"
         else
-          echo 'permutations=["no_optimization","prepare","nolookaside","memsys5","utf16","fullmutex","sorterref"]' >> "$GITHUB_OUTPUT"
+          echo 'permutations=["no_optimization","prepare","nolookaside","memsys5","utf16","no_mutex_try","fullmutex","sorterref"]' >> "$GITHUB_OUTPUT"
         fi
 
     - uses: actions/checkout@v4
@@ -448,11 +450,108 @@ jobs:
         echo "::error::nightly SQLite alt-config failure in ${{ matrix.config.name }}"
         exit 1
 
+  tcl-extended:
+    name: Extended TCL suites (threads / crash / OOM)
+    needs: permutations-build
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.job == 'all' ||
+      inputs.job == 'tcl-extended'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh tcl-dev zlib1g-dev
+
+    - name: Download testfixture build
+      uses: actions/download-artifact@v4
+      with:
+        name: nightly-sqlite-perm-build
+
+    - name: Extract testfixture build
+      run: tar -xzf nightly-sqlite-perm-build.tar.gz
+
+    - name: Run extended TCL suites
+      id: ext
+      run: |
+        set -uo pipefail
+        WS="$GITHUB_WORKSPACE"
+        outdir="$WS/suite-artifacts/tcl-extended"
+        mkdir -p "$outdir"
+        log="$outdir/run.log"
+        if TCL_EXTENDED_JOBS="$(nproc)" \
+           bash "$WS/test/run_nightly_tcl_extended.sh" \
+             "$WS/build-perm/testfixture" \
+             2>&1 | tee "$log"; then
+          echo "failed=" >> "$GITHUB_OUTPUT"
+        else
+          echo "failed=1" >> "$GITHUB_OUTPUT"
+        fi
+        grep -E '^(=== Nightly TCL Extended Suites|  suites run:|  passing tests:|  known/architectural divergences|  unexpected)' "$log" \
+          >> "$GITHUB_STEP_SUMMARY" || true
+
+    - name: Compose failure report
+      if: steps.ext.outputs.failed == '1'
+      run: |
+        set -euo pipefail
+        WS="$GITHUB_WORKSPACE"
+        BODY="$RUNNER_TEMP/tcl-extended-body.md"
+        {
+          echo "Nightly SQLite **extended TCL suites** (threads / crash / OOM) failed."
+          echo ""
+          echo "Full log is attached as the \`nightly-sqlite-tcl-extended\` artifact on the run."
+          echo ""
+          echo "Reproduce locally:"
+          echo '```bash'
+          echo "mkdir -p build-perm && cd build-perm"
+          echo "../configure --enable-memsys5"
+          echo "make -j\$(nproc) DOLTLITE_SPLIT_TEST_COMPILE=1 testfixture"
+          echo "cd .."
+          echo "TCL_EXTENDED_JOBS=\$(nproc) bash test/run_nightly_tcl_extended.sh build-perm/testfixture"
+          echo '```'
+          echo ""
+          echo "Last 80 lines of the log:"
+          echo ""
+          echo '```'
+          tail -n 80 "$WS/suite-artifacts/tcl-extended/run.log" 2>/dev/null || echo "(no log)"
+          echo '```'
+        } > "$BODY"
+        cat "$BODY"
+
+    - name: Upload extended TCL log
+      if: steps.ext.outputs.failed == '1'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-sqlite-tcl-extended
+        path: suite-artifacts/tcl-extended/
+        if-no-files-found: warn
+        retention-days: 14
+
+    - name: Report failure as GitHub issue
+      if: steps.ext.outputs.failed == '1'
+      uses: ./.github/actions/report-failure-issue
+      with:
+        label: nightly-sqlite-tcl-extended
+        title: "Nightly SQLite extended TCL suite failure"
+        body-file: ${{ runner.temp }}/tcl-extended-body.md
+        token: ${{ secrets.GITHUB_TOKEN }}
+        label-description: Nightly SQLite extended TCL suite failure
+
+    - name: Fail the job if extended TCL suites failed
+      if: steps.ext.outputs.failed == '1'
+      run: |
+        echo "::error::nightly SQLite extended TCL suite failed"
+        exit 1
+
   # A red or cancelled night must never be silent. Specific failures above
   # cut their own issues; this catches setup/build failures before a reporter
   # arms, or cancelled jobs while the run survives.
   watchdog:
-    needs: [permutations-build, permutations, debug-memdebug, alt-configs]
+    needs: [permutations-build, permutations, debug-memdebug, alt-configs, tcl-extended]
     if: failure() || cancelled()
     runs-on: ubuntu-24.04
     steps:

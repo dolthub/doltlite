@@ -30,26 +30,11 @@ JOBS="${DEBUG_MEMDEBUG_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/nul
 TCL_BUCKETS="${DEBUG_MEMDEBUG_TCL_BUCKETS:-core-sql ddl-schema ported storage}"
 TCL_TIMEOUT="${DEBUG_MEMDEBUG_TCL_TIMEOUT:-300}"
 
-# Pre-existing SQLITE_DEBUG=1 white-box C unit tests that invoke SQLite
-# internal routines directly from main() without entering db->mutex, tripping
-# assert(sqlite3_mutex_held(db->mutex)). Tracked under #6503.
-is_skipped_debug_c_test() {
-  case "$1" in
-    integrity_check_counts_test|record_info_stack_test|prolly_btree_saveposition_test)
-      return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-# Pre-existing SQLITE_DEBUG=1 / SQLITE_MEMDEBUG=1 TCL suite blockers (tracked
-# under #6503 so nightly runs stay green while regressions fail immediately):
+# SQLITE_DEBUG=1 / SQLITE_MEMDEBUG=1 TCL suite exclusions:
 #   - sqllimits1: 1GB allocations exceed 300s under memsys2 poison-fill
-#   - autoanalyze1: SQLITE_DEBUG-only PRAGMA stats test fails autoanalyze1-221
-#   - doltlite_dump_fault, doltlite_dump_schema: assert(0) in sqlite3WalkSelectFrom
-#   - corrupt, intck2: assert(pCur->curIntKey) in prollyBtCursorIntegerKey
 is_skipped_debug_tcl_suite() {
   case "$1" in
-    sqllimits1|autoanalyze1|doltlite_dump_fault|doltlite_dump_schema|corrupt|intck2)
+    sqllimits1)
       return 0 ;;
     doltlite_log_symmetric)
       if ! command -v git >/dev/null 2>&1; then
@@ -144,11 +129,6 @@ if [ "${DEBUG_MEMDEBUG_SKIP_C:-0}" != "1" ]; then
 
   while IFS= read -r test_name; do
     [ -z "$test_name" ] && continue
-    if is_skipped_debug_c_test "$test_name"; then
-      echo "SKIP (known SQLITE_DEBUG mutex assert, #6503): $test_name"
-      c_skipped=$((c_skipped + 1))
-      continue
-    fi
     exe="$BUILD_DIR/$test_name"
     if [ ! -x "$exe" ]; then
       echo "ERROR: C test binary not built: $exe"
