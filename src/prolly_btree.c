@@ -1502,7 +1502,8 @@ int doltliteBtreeDeserialize(
     openFlags |= SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
   }
   rc = sqlite3BtreeOpen(pVfs, "x\0", db, ppBt, 0, openFlags);
-  if( rc==SQLITE_OK && !sqlite3BtreeIsDoltliteFormat(*ppBt) ){
+  pStore = rc==SQLITE_OK ? doltliteBtreeChunkStore(*ppBt) : 0;
+  if( rc==SQLITE_OK && !pStore ){
     sqlite3BtreeClose(*ppBt);
     *ppBt = 0;
     rc = SQLITE_NOTADB;
@@ -1520,8 +1521,7 @@ int doltliteBtreeDeserialize(
     sqlite3MemdbDestroyPrivateVfs(pVfs);
     return rc;
   }
-  pStore = doltliteBtreeChunkStore(*ppBt);
-  assert( pStore && pStore->isBuffer && pStore->pOwnedVfs==0 );
+  assert( pStore->isBuffer && pStore->pOwnedVfs==0 );
   pStore->pOwnedVfs = pVfs;
   return SQLITE_OK;
 }

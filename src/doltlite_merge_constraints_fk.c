@@ -748,6 +748,7 @@ static int fkWalkTable(
 
     if( curId != id ){
       curId = id;
+      sqlite3_free(zParent);
       zParent = sqlite3_mprintf("%s", zParentRaw ? zParentRaw : "");
       if( !zParent ){ rc = SQLITE_NOMEM; break; }
     }

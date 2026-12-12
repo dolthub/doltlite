@@ -91,6 +91,7 @@ DoltliteRemote *openRemoteByUrl(
   int bWrite
 ){
   DoltliteRemote *pRemote = 0;
+  if( !zUrl ) return 0;
   if( strncmp(zUrl, "file://", 7)==0 ){
     pRemote = bWrite ? doltliteFsRemoteOpen(pVfs, zUrl + 7)
                     : doltliteRemoteOpenReadOnly(pVfs, zUrl);
@@ -107,6 +108,7 @@ DoltliteRemote *openRemoteByUrl(
 }
 
 static int remoteSqlOpenErrorCode(const char *zUrl){
+  if( !zUrl ) return SQLITE_ERROR;
   return strncmp(zUrl, "file://", 7)==0
       || sqlite3_strnicmp(zUrl, "http://", 7)==0
       || sqlite3_strnicmp(zUrl, "https://", 8)==0 ? SQLITE_CANTOPEN : SQLITE_ERROR;
@@ -867,7 +869,7 @@ static void cloneFinalizeLazy(
   savedDeferredOpen = pBtree->bDeferredOpen;
   bSavedDeferred = 1;
   pBtree->bDeferredOpen = 1;
-  if( db ) db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
+  db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
   if( pOpts->zRevision ){
     rc = remoteSqlSelectLazyRevision(db, pBtree, cs, pOpts->zRevision);
   }else{
@@ -920,7 +922,7 @@ static void cloneFinalizeLazy(
 lazy_fail:
   if( bSavedDeferred ){
     pBtree->bDeferredOpen = savedDeferredOpen;
-    if( savedDeferredOpen && db ){
+    if( savedDeferredOpen ){
       db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
     }
   }

@@ -282,6 +282,7 @@ static int applyStageCleanTables(
       addRemoveIndexEntriesOfTable(mergedCs.aCat, &mergedCs.nCat,
                                    mergedCs.aSchema, mergedCs.nSchema, zName);
       pMergedEntry = doltliteFindTableByName(mergedCs.aCat, mergedCs.nCat, zName);
+      if( !pMergedEntry ) continue;
       j = (int)(pMergedEntry - mergedCs.aCat);
       sqlite3_free(pMergedEntry->zName);
       mergedCs.nCat--;
@@ -310,20 +311,20 @@ static int applyStageCleanTables(
       rc = SQLITE_NOMEM;
       goto stage_done;
     }
-  }
-  for(i=0; i<mergedCs.nCat; i++){
-    if( mergedCs.aCat[i].iTable<=1 || !mergedCs.aCat[i].zName ) continue;
-    if( applyNameInList(names.az, names.n, mergedCs.aCat[i].zName) ) continue;
-    if( sqlite3_stricmp(mergedCs.aCat[i].zName, "dolt_rebase")==0 ) continue;
-    azTouched[nTouched++] = mergedCs.aCat[i].zName;
-  }
-  for(s=0; s<2; s++){
-    SchemaEntry *aSch = s==0 ? mergedCs.aSchema : baseCs.aSchema;
-    int nSch = s==0 ? mergedCs.nSchema : baseCs.nSchema;
-    for(i=0; i<nSch; i++){
-      if( !doltliteSchemaEntryIsVtab(&aSch[i]) ) continue;
-      if( applyVtabConflicted(db, &aSch[i], names.az, names.n) ) continue;
-      azTouched[nTouched++] = aSch[i].zName;
+    for(i=0; i<mergedCs.nCat; i++){
+      if( mergedCs.aCat[i].iTable<=1 || !mergedCs.aCat[i].zName ) continue;
+      if( applyNameInList(names.az, names.n, mergedCs.aCat[i].zName) ) continue;
+      if( sqlite3_stricmp(mergedCs.aCat[i].zName, "dolt_rebase")==0 ) continue;
+      azTouched[nTouched++] = mergedCs.aCat[i].zName;
+    }
+    for(s=0; s<2; s++){
+      SchemaEntry *aSch = s==0 ? mergedCs.aSchema : baseCs.aSchema;
+      int nSch = s==0 ? mergedCs.nSchema : baseCs.nSchema;
+      for(i=0; i<nSch; i++){
+        if( !doltliteSchemaEntryIsVtab(&aSch[i]) ) continue;
+        if( applyVtabConflicted(db, &aSch[i], names.az, names.n) ) continue;
+        azTouched[nTouched++] = aSch[i].zName;
+      }
     }
   }
 
