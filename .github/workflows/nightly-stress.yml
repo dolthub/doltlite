@@ -15,6 +15,19 @@ on:
     - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
+      suite:
+        description: Which stress suite to run (all, or a single suite)
+        required: false
+        type: choice
+        default: "all"
+        options:
+          - all
+          - vc-fuzzer
+          - concurrent
+          - multi-process
+          - vc-model
+          - threadtest3
+          - mptester
       vc_seconds:
         description: Seconds for the stateful VC fuzzer soak
         required: false
@@ -35,6 +48,22 @@ on:
         description: Seconds for the multi-process VC model stress
         required: false
         default: "7200"
+      threadtest3_seconds:
+        description: Wall-clock seconds for threadtest3 multi-threaded soak
+        required: false
+        default: "7200"
+      mptester_seconds:
+        description: Wall-clock seconds for mptester multi-process crash/VC soak
+        required: false
+        default: "7200"
+      mptester_crash_repeat:
+        description: Per-round --repeat count for mptest/crash01.test
+        required: false
+        default: "20"
+      mptester_vc_repeat:
+        description: Per-round --repeat count for doltlite_mp_vc.test
+        required: false
+        default: "10"
 
 permissions:
   contents: read
@@ -48,9 +77,30 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      suites: ${{ steps.suites.outputs.matrix }}
 
     steps:
     - uses: actions/checkout@v4
+
+    - name: Resolve stress suites
+      id: suites
+      run: |
+        set -euo pipefail
+        selected="${{ github.event.inputs.suite || 'all' }}"
+        case "$selected" in
+          all)
+            echo 'matrix=["vc-fuzzer","concurrent","multi-process","vc-model","threadtest3","mptester"]' >> "$GITHUB_OUTPUT"
+            ;;
+          vc-fuzzer|concurrent|multi-process|vc-model|threadtest3|mptester)
+            echo "matrix=[\"$selected\"]" >> "$GITHUB_OUTPUT"
+            ;;
+          *)
+            echo "::error::unknown suite input: $selected"
+            exit 1
+            ;;
+        esac
+        echo "Selected suites: $selected"
 
     - name: Install dependencies
       run: |
@@ -76,6 +126,8 @@ jobs:
           make -j2 DOLTLITE_PROLLY_CHECK=1 \
             doltlite doltlite-lib
           make DOLTLITE_PROLLY_CHECK=1 doltlite-c-tests-build
+          make -j2 DOLTLITE_PROLLY_CHECK=1 \
+            threadtest3-doltlite mptester-doltlite
         } 2>&1 | tee build.log
         if grep -E "warning:" build.log; then
           echo "::error::compiler warnings in nightly stress build"
@@ -102,11 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite:
-          - vc-fuzzer
-          - concurrent
-          - multi-process
-          - vc-model
+        suite: ${{ fromJSON(needs.build.outputs.suites) }}
 
     steps:
     - uses: actions/checkout@v4
@@ -136,12 +184,20 @@ jobs:
         multiproc="${{ github.event.inputs.multiproc_seconds || '7200' }}"
         mp_ops="${{ github.event.inputs.multiproc_commit_ops || '2000' }}"
         vc_model="${{ github.event.inputs.vc_model_seconds || '7200' }}"
+        threadtest3="${{ github.event.inputs.threadtest3_seconds || '7200' }}"
+        mptester="${{ github.event.inputs.mptester_seconds || '7200' }}"
+        mptester_crash_repeat="${{ github.event.inputs.mptester_crash_repeat || '20' }}"
+        mptester_vc_repeat="${{ github.event.inputs.mptester_vc_repeat || '10' }}"
         echo "vc_model_seconds=$vc_model" >> "$GITHUB_OUTPUT"
         echo "vc_seconds=$vc" >> "$GITHUB_OUTPUT"
         echo "concurrent_seconds=$concurrent" >> "$GITHUB_OUTPUT"
         echo "multiproc_seconds=$multiproc" >> "$GITHUB_OUTPUT"
         echo "multiproc_commit_ops=$mp_ops" >> "$GITHUB_OUTPUT"
-        echo "Budgets: vc=${vc}s concurrent=${concurrent}s multiproc=${multiproc}s mp_ops=${mp_ops}"
+        echo "threadtest3_seconds=$threadtest3" >> "$GITHUB_OUTPUT"
+        echo "mptester_seconds=$mptester" >> "$GITHUB_OUTPUT"
+        echo "mptester_crash_repeat=$mptester_crash_repeat" >> "$GITHUB_OUTPUT"
+        echo "mptester_vc_repeat=$mptester_vc_repeat" >> "$GITHUB_OUTPUT"
+        echo "Budgets: vc=${vc}s concurrent=${concurrent}s multiproc=${multiproc}s mp_ops=${mp_ops} vc_model=${vc_model}s threadtest3=${threadtest3}s mptester=${mptester}s (crash_repeat=${mptester_crash_repeat}, vc_repeat=${mptester_vc_repeat})"
 
     - name: Run ${{ matrix.suite }} soak
       id: soak
@@ -152,6 +208,10 @@ jobs:
         MULTIPROC_SECONDS: ${{ steps.budget.outputs.multiproc_seconds }}
         MULTIPROC_COMMIT_OPS: ${{ steps.budget.outputs.multiproc_commit_ops }}
         VC_MODEL_SECONDS: ${{ steps.budget.outputs.vc_model_seconds }}
+        THREADTEST3_SECONDS: ${{ steps.budget.outputs.threadtest3_seconds }}
+        MPTESTER_SECONDS: ${{ steps.budget.outputs.mptester_seconds }}
+        MPTESTER_CRASH_REPEAT: ${{ steps.budget.outputs.mptester_crash_repeat }}
+        MPTESTER_VC_REPEAT: ${{ steps.budget.outputs.mptester_vc_repeat }}
       run: |
         set -uo pipefail
         WS="$GITHUB_WORKSPACE"
@@ -312,6 +372,35 @@ jobs:
             fi
             ;;
 
+          threadtest3)
+            # PR CI runs a single smoke pass of the 8 curated scenarios;
+            # nightly loops them under DOLTLITE_PROLLY_CHECK=1 for hours to
+            # surface rare multi-threaded locking, shared-cache, and index races.
+            echo "=== threadtest3 multi-threaded soak (${THREADTEST3_SECONDS}s) ===" | tee "$log"
+            if ! bash ../test/run_threadtest3.sh ./threadtest3-doltlite \
+                 --soak-seconds "$THREADTEST3_SECONDS" \
+                 --jobs 3 \
+                 --timeout 120 \
+                 >>"$log" 2>&1; then
+              rc=1
+            fi
+            ;;
+
+          mptester)
+            # PR CI runs a short smoke pass (crash01 x5, doltlite_mp_vc x3);
+            # nightly loops higher-repeat rounds of crash01 + multi-process VC
+            # commits under DOLTLITE_PROLLY_CHECK=1 for hours.
+            echo "=== mptester multi-process soak (${MPTESTER_SECONDS}s, crash_repeat=${MPTESTER_CRASH_REPEAT}, vc_repeat=${MPTESTER_VC_REPEAT}) ===" | tee "$log"
+            if ! bash ../test/run_mptester.sh ./mptester-doltlite ../mptest \
+                 --soak-seconds "$MPTESTER_SECONDS" \
+                 --crash-repeat "$MPTESTER_CRASH_REPEAT" \
+                 --vc-repeat "$MPTESTER_VC_REPEAT" \
+                 --wall-timeout 600 \
+                 >>"$log" 2>&1; then
+              rc=1
+            fi
+            ;;
+
           *)
             echo "::error::unknown suite: $SUITE" | tee "$log"
             rc=1
@@ -366,6 +455,20 @@ jobs:
               echo "DOLTLITE_MP_COMMIT_OPS=2000 ./multi_process_test"
               echo "./multi_process_gc_test"
               echo "./multi_process_merge_rebase_test"
+              echo '```'
+              ;;
+            threadtest3)
+              echo '```bash'
+              echo "cd build"
+              echo "make DOLTLITE_PROLLY_CHECK=1 threadtest3-doltlite"
+              echo "bash ../test/run_threadtest3.sh ./threadtest3-doltlite --soak-seconds 600"
+              echo '```'
+              ;;
+            mptester)
+              echo '```bash'
+              echo "cd build"
+              echo "make DOLTLITE_PROLLY_CHECK=1 mptester-doltlite"
+              echo "bash ../test/run_mptester.sh ./mptester-doltlite ../mptest --soak-seconds 600 --crash-repeat 20 --vc-repeat 10"
               echo '```'
               ;;
           esac
