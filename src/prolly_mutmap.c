@@ -544,7 +544,9 @@ static int replaceEntryValue(ProllyMutMap *mm, ProllyMutMapEntry *e, const u8 *p
     if( !pNew ) return SQLITE_NOMEM;
     e->pVal = pNew; e->nValAlloc = nVal; e->bValHeap = 1; mm->bHasValHeap = 1;
   }
-  memcpy(e->pVal, pVal, (size_t)nVal);
+  if( e->pVal != pVal ){
+    memmove(e->pVal, pVal, (size_t)nVal);
+  }
   e->nVal = nVal; e->nZeroTail = 0;
   if( nVal >= oldVal ) mm->nBytes += (i64)(nVal - oldVal); else mutMapSubBytes(mm, oldVal - nVal);
   return SQLITE_OK;

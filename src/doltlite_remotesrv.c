@@ -885,7 +885,9 @@ static void serverLoop(DoltliteServer *pSrv){
       }
       if( remove ){
         nPending--;
-        aPending[i] = aPending[nPending];
+        if( i < nPending ){
+          aPending[i] = aPending[nPending];
+        }
       }
     }
   }
