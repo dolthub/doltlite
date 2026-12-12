@@ -3822,10 +3822,10 @@ static void testPageAlignedZeroTail(void){
   check("zt_align_no_leak", sqlite3_memory_used()==memBefore);
 }
 
-/* Medium zero-tail (128..256 KiB -> 1.5 MiB post-payload refill), in-place
-** streak recovery after a >256 KiB commit, 8 MiB WAL checkpoint threshold,
-** zero-tail SQLITE_FULL fallback truncation, and same-lock
-** bTailVerifiedUnderLock / knownPhysSize reuse. */
+/* Medium zero-tail (128..192 KiB -> 1 MiB post-payload refill), in-place
+** streak recovery after a >192 KiB commit, 8 MiB WAL checkpoint threshold,
+** zero-tail SQLITE_FULL fallback truncation, retryBusy unlock coalescing, and
+** same-lock bTailVerifiedUnderLock / knownPhysSize reuse. */
 static void testMediumZeroTailCheckpointAndLockVerify(void){
   char zPath[128], zLock[128], zCrash[128], zCrashLock[128];
   ChunkStore cs, csCheck;
@@ -3834,7 +3834,7 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
   struct stat st1, st2, stClosed;
   sqlite3_int64 memBefore = sqlite3_memory_used();
   const int nMed = 150 * 1024;
-  const int nBig = 280 * 1024;
+  const int nBig = 210 * 1024;
   int i, rc;
 
   sqlite3_snprintf(sizeof(zPath), zPath, "test_zt_med_%d.db", (int)getpid());
@@ -3877,8 +3877,8 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
   check("zt_med_streak_armed", cs.nTailStreak==1);
 #endif
 
-  /* Medium commit (~150 KiB, in (128 KiB, 256 KiB]) triggers 1.5 MiB
-  ** post-payload refill (no overlap with commit payload). */
+  /* Medium commit (~150 KiB, in (128 KiB, 192 KiB]) triggers 1 MiB
+  ** post-payload refill (single pwrite, no overlap with commit payload). */
   pMed[0] = 1;
   rc = chunkStorePut(&cs, pMed, nMed, &hMed[0]);
   check("zt_med_put0", rc==SQLITE_OK);
@@ -3886,8 +3886,8 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
   check("zt_med_commit0", rc==SQLITE_OK);
   check("zt_med_stat1", stat(zPath, &st1)==0);
 #if CS_ZERO_TAIL_ENABLED
-  check("zt_med_1_5mib_refill",
-        st1.st_size - cs.file.iFileSize > 1024*1024
+  check("zt_med_1mib_refill",
+        st1.st_size - cs.file.iFileSize >= CS_ZERO_TAIL_MEDIUM_BYTES - 4096
         && st1.st_size - cs.file.iFileSize <= CS_ZERO_TAIL_MEDIUM_BYTES);
   check("zt_med_4k_aligned", (st1.st_size & 4095)==0);
   /* Verify every byte in [cs.file.iFileSize, st1.st_size) is zero on disk. */
@@ -3929,7 +3929,7 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
   check("zt_med_no_growth", st2.st_size==st1.st_size && cs.nTailStreak==1);
 #endif
 
-  /* Commit > CS_ZERO_TAIL_MAX_COMMIT (280 KiB) fits in remaining tail and
+  /* Commit > CS_ZERO_TAIL_MAX_COMMIT (210 KiB) fits in remaining tail and
   ** resets nTailStreak=0; an in-place medium commit restores nTailStreak=1. */
   rc = chunkStorePut(&cs, pBig, nBig, &hBig);
   check("zt_med_big_put", rc==SQLITE_OK);
@@ -3949,7 +3949,9 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
 #endif
 
   /* Two consecutive commits under the same held graph lock preserve
-  ** bTailVerifiedUnderLock across commits and clear it on unlock. */
+  ** bTailVerifiedUnderLock across commits and clear it on unlock;
+  ** chunkStoreCommitRetryable coalesces publish+guard unlock even when
+  ** bCoalesceUnlock is unset (schema DDL commits). */
   rc = chunkStoreLockAndRefresh(&cs);
   check("zt_med_lock_ok", rc==SQLITE_OK);
   pMed[0] = 6;
@@ -3961,12 +3963,16 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
         cs.bTailVerifiedUnderLock==1 && cs.iTailVerifiedSize>=cs.file.iFileSize);
   rc = chunkStorePut(&cs, (const u8*)"same_lock_second", 16, &hSeed);
   check("zt_med_locked_put2", rc==SQLITE_OK);
-  rc = chunkStoreCommit(&cs);
+  cs.bCoalesceUnlock = 0;
+  rc = chunkStoreCommitRetryable(&cs, 0, 0);
   check("zt_med_locked_commit2", rc==SQLITE_OK);
+  check("zt_med_retryable_coalesced_unlock",
+        cs.pDeferredPubUnlock==cs.file.pFile);
   check("zt_med_verified_after_commit2",
         cs.bTailVerifiedUnderLock==1 && cs.iTailVerifiedSize>=cs.file.iFileSize);
   chunkStoreUnlock(&cs);
-  check("zt_med_verified_cleared_unlock", cs.bTailVerifiedUnderLock==0);
+  check("zt_med_verified_cleared_unlock",
+        cs.bTailVerifiedUnderLock==0 && cs.pDeferredPubUnlock==0);
 
   /* Snapshot the open file with its unclosed 2 MiB zero tail to simulate a
   ** crash and verify recovery opens and reads all committed chunks cleanly. */

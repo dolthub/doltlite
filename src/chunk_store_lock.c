@@ -740,31 +740,33 @@ void csAdoptPeerCloseMarker(ChunkStore *cs){
   CsFileLock lockFd = CS_FILE_LOCK_INIT;
   char *lockName = 0;
   i64 physSize = 0;
-  int adopted = 0;
-  int lockHeld = cs->lockDepth>0;
+  int adopted = 0, lockHeld = cs->lockDepth>0, reusedLock = 0;
   if( cs->isMemory || cs->isBuffer || cs->isSharedMemory || cs->readOnly
    || cs->movedReadOnly || cs->corruptMidStream || !cs->file.pFile
    || !cs->file.zFilename || cs->wal.iWalOffset<=0 || cs->wal.nWalData<=0
-   || cs->wal.cleanCloseMarker
-   || cs->staging.nPending>0 || cs->staging.nRecentUncommitted>0
+   || cs->wal.cleanCloseMarker || cs->staging.nPending>0
+   || cs->staging.nRecentUncommitted>0
    || prollyHashCompare(&cs->refs.refsHash, &cs->refs.committedRefsHash)!=0 ){
     return;
   }
   /* Nothing past the logical end: no lock, and no lock file, to find out. */
   if( sqlite3OsFileSize(cs->file.pFile, &physSize)!=SQLITE_OK
-   || physSize<=cs->file.iFileSize ){
-    return;
-  }
-  if( !lockHeld
-   && csFileLock(cs->file.pVfs, cs->file.zFilename, 0, &lockFd, &lockName)
-        !=SQLITE_OK ){
-    return;
+   || physSize<=cs->file.iFileSize ) return;
+  if( !lockHeld ){
+    if( csFileLockHeld(CS_GRAPH_LOCK(cs)) ){
+      if( csAcquireGraphFileLockEx(cs, 0, 0)!=SQLITE_OK ) return;
+      reusedLock = 1;
+    }else if( csFileLock(cs->file.pVfs, cs->file.zFilename, 0,
+                         &lockFd, &lockName)!=SQLITE_OK ){
+      return;
+    }
   }
   if( sqlite3OsFileSize(cs->file.pFile, &physSize)==SQLITE_OK
    && physSize>cs->file.iFileSize ){
     (void)csAdoptMatchingCloseMarker(cs, physSize, &adopted);
   }
-  if( !lockHeld ) csFileUnlock(lockFd, &lockName);
+  if( reusedLock ) csFileUnlockKeepOpen(CS_GRAPH_LOCK(cs), 0);
+  else if( !lockHeld ) csFileUnlock(lockFd, &lockName);
 }
 
 /* The replaced-file guard must hold at every write-intent moment, not
