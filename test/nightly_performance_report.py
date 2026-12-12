@@ -12,6 +12,10 @@ import speedtest1_compare
 
 SYSBENCH_SUITES = ("int", "textpk", "blobpk", "compositepk")
 ALL_SUITES = SYSBENCH_SUITES + ("vc",)
+SYSBENCH_INDIVIDUAL_LIMIT = 1.4
+SYSBENCH_AVERAGE_LIMIT = 0.8
+SYSBENCH_AC_WRITE_INDIVIDUAL_LIMIT = 2.5
+SYSBENCH_AC_WRITE_AVERAGE_LIMIT = 1.8
 SQL_SUMMARY_GROUPS = (
     ("In-memory", (("Reads", "mem_reads"), ("Writes", "mem_writes"))),
     (
@@ -261,11 +265,15 @@ def escape_markdown(value):
 
 
 def individual_limit(result):
-    return 3.6 if result.section == "ac_writes" else 2.3
+    if result.section == "ac_writes":
+        return SYSBENCH_AC_WRITE_INDIVIDUAL_LIMIT
+    return SYSBENCH_INDIVIDUAL_LIMIT
 
 
 def average_limit(section):
-    return 2.6 if section == "ac_writes" else 1.8
+    if section == "ac_writes":
+        return SYSBENCH_AC_WRITE_AVERAGE_LIMIT
+    return SYSBENCH_AVERAGE_LIMIT
 
 
 def section_results(suites, section):
@@ -555,9 +563,10 @@ def render_report(
     lines.extend(render_sql_summary(sysbench_suites))
     lines.extend(
         [
-            "The absolute ceiling is 2.3× per ordinary workload and 1.8× "
-            "for a section average. Durable autocommit writes use 3.6× "
-            "and 2.6× ceilings respectively. A breach counts only when the "
+            f"The absolute ceiling is {SYSBENCH_INDIVIDUAL_LIMIT:g}× per ordinary workload "
+            f"and {SYSBENCH_AVERAGE_LIMIT:g}× for a section average. Durable autocommit writes "
+            f"use {SYSBENCH_AC_WRITE_INDIVIDUAL_LIMIT:g}× and {SYSBENCH_AC_WRITE_AVERAGE_LIMIT:g}× "
+            "ceilings respectively. A breach counts only when the "
             "median of the paired ratios exceeds the same ceiling.",
             "",
         ]
