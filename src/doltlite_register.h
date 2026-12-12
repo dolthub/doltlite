@@ -34,6 +34,7 @@ int doltliteMergeStatusRegister(sqlite3 *db);
 int doltliteDiffRegister(sqlite3 *db);
 int doltliteSchemasRegister(sqlite3 *db);
 int doltliteDiffStatRegister(sqlite3 *db);
+int doltliteJsonDiffRegister(sqlite3 *db);
 int doltliteBranchesRegister(sqlite3 *db);
 int doltliteConflictsRegister(sqlite3 *db);
 int doltliteTagRegister(sqlite3 *db);

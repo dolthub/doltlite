@@ -104,6 +104,7 @@ static const DoltliteStaticModDesc aStaticModules[] = {
   { "dolt_blame_dolt_schemas",   doltliteSchemasRegister },
   { "dolt_diff_stat",            doltliteDiffStatRegister },
   { "dolt_diff_summary",         doltliteDiffStatRegister },
+  { "dolt_json_diff",            doltliteJsonDiffRegister },
   { "dolt_remotes",              doltliteRemotesModuleRegister },
   { "dolt_creds_ls",             doltliteCredsModuleRegister },
   { "dolt_constraint_violations",doltliteConstraintViolationsRegister },

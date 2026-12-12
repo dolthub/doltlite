@@ -1748,6 +1748,18 @@ doltlite_schemas.o:	$(TOP)/src/doltlite_schemas.c $(TOP)/src/doltlite_register.h
 doltlite_diff_stat.o:	$(TOP)/src/doltlite_diff_stat.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff_stat.c
 
+doltlite_json.o:	$(TOP)/src/doltlite_json.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json.c
+
+doltlite_json_emit.o:	$(TOP)/src/doltlite_json_emit.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_emit.c
+
+doltlite_json_diff.o:	$(TOP)/src/doltlite_json_diff.c $(TOP)/src/doltlite_json.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_vtab_util.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_diff.c
+
+doltlite_json_merge.o:	$(TOP)/src/doltlite_json_merge.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_merge.c
+
 doltlite_dbpage.o:	$(TOP)/src/doltlite_dbpage.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_dbpage.c
 
@@ -1804,7 +1816,7 @@ doltlite_merge_predetect.o:	$(TOP)/src/doltlite_merge_predetect.c $(TOP)/src/dol
 doltlite_merge_rebuild.o:	$(TOP)/src/doltlite_merge_rebuild.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rebuild.c
 
-doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rows.c
 
 doltlite_merge_vbase.o:	$(TOP)/src/doltlite_merge_vbase.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)

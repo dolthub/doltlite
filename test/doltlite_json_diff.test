@@ -1,0 +1,156 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+reset_db
+
+do_execsql_test json-diff-1.1 {
+  SELECT name FROM pragma_module_list WHERE name = 'dolt_json_diff';
+} {dolt_json_diff}
+
+do_execsql_test json-diff-1.2 {
+  SELECT * FROM dolt_json_diff(NULL, NULL);
+} {}
+
+do_execsql_test json-diff-1.3 {
+  SELECT * FROM dolt_json_diff(NULL, 'null');
+} {}
+
+do_execsql_test json-diff-1.4 {
+  SELECT diff_type, path, from_value, to_value FROM dolt_json_diff(NULL, '{"a":1}');
+} {modified $ null {{"a":1}}}
+
+do_execsql_test json-diff-1.5 {
+  SELECT diff_type, path, from_value, to_value FROM dolt_json_diff('{"a":1}', NULL);
+} {modified $ {{"a":1}} null}
+
+do_execsql_test json-diff-1.6 {
+  SELECT * FROM dolt_json_diff('{"z":1,"a":2}', '{"a":2,"z":1}');
+} {}
+
+do_execsql_test json-diff-1.7 {
+  SELECT * FROM dolt_json_diff('{"a":1,"b":0}', '{"a":1.0,"b":-0.0}');
+} {}
+
+do_execsql_test json-diff-1.8 {
+  SELECT diff_type, path, coalesce(from_value, '<NULL>'), coalesce(to_value, '<NULL>')
+  FROM dolt_json_diff(
+    '{"b":{"x":1,"y":2},"a":1,"c":3}',
+    '{"a":1,"b":{"x":1,"y":9,"z":10},"d":4}'
+  );
+} {modified $.b.y 2 9 added $.b.z <NULL> 10 removed $.c 3 <NULL> added $.d <NULL> 4}
+
+do_execsql_test json-diff-1.9 {
+  SELECT diff_type, path, coalesce(from_value, '<NULL>'), coalesce(to_value, '<NULL>')
+  FROM dolt_json_diff('[1,{"a":2},3]', '[1,{"a":9,"b":10}]');
+} {modified {$[1].a} 2 9 added {$[1].b} <NULL> 10 removed {$[2]} 3 <NULL>}
+
+do_execsql_test json-diff-1.10 {
+  SELECT diff_type, path, coalesce(from_value, '<NULL>'), coalesce(to_value, '<NULL>')
+  FROM dolt_json_diff('[1]', '[1,2,3]');
+} {added {$[1]} <NULL> 2 added {$[2]} <NULL> 3}
+
+do_execsql_test json-diff-1.11 {
+  SELECT diff_type, path, from_value, to_value
+  FROM dolt_json_diff('{"a":[1,2]}', '{"a":{"x":1}}');
+} {modified $.a {[1,2]} {{"x":1}}}
+
+do_execsql_test json-diff-1.12 {
+  SELECT diff_type, path, from_value, to_value
+  FROM dolt_json_diff('{"a":null,"b":1}', '{"a":1,"b":null}');
+} {modified $.a null 1 modified $.b 1 null}
+
+do_execsql_test json-diff-1.13 {
+  SELECT * FROM dolt_json_diff('{"a":1,"a":2}', '{"a":2}');
+} {}
+
+do_execsql_test json-diff-1.14 {
+  SELECT diff_type, path, from_value, to_value
+  FROM dolt_json_diff('{"a":1,"a":2}', '{"a":1}');
+} {modified $.a 2 1}
+
+# JSONB + mixed TEXT vs JSONB + fast identical-JSONB skip
+do_execsql_test json-diff-2.1 {
+  SELECT * FROM dolt_json_diff(
+    jsonb('{"a":1,"b":{"c":[1,2,3]}}'),
+    jsonb('{"a":1,"b":{"c":[1,2,3]}}')
+  );
+} {}
+
+do_execsql_test json-diff-2.2 {
+  SELECT diff_type, path, coalesce(from_value, '<NULL>'), coalesce(to_value, '<NULL>')
+  FROM dolt_json_diff(
+    jsonb('{"keep":{"big":[1,2,3,4]},"x":1}'),
+    jsonb('{"keep":{"big":[1,2,3,4]},"x":2,"y":true}')
+  );
+} {modified $.x 1 2 added $.y <NULL> true}
+
+do_execsql_test json-diff-2.3 {
+  SELECT diff_type, path, from_value, to_value
+  FROM dolt_json_diff('{"a":1,"b":"hi"}', jsonb('{"a":1.0,"b":"bye"}'));
+} {modified $.b {"hi"} {"bye"}}
+
+# Escapes, surrogate pairs, control chars, special keys, integer/float args
+do_execsql_test json-diff-3.1 {
+  SELECT * FROM dolt_json_diff('{"s":"\u0041\n\t\"\\"}', '{"s":"A\n\t\"\\"}');
+} {}
+
+do_execsql_test json-diff-3.2 {
+  SELECT diff_type, path, hex(from_value), to_value
+  FROM dolt_json_diff('{"e":"\uD83D\uDE00"}', '{"e":"x"}');
+} {modified $.e 22F09F988022 {"x"}}
+
+do_execsql_test json-diff-3.3 {
+  SELECT diff_type, path, from_value, to_value
+  FROM dolt_json_diff(1, 2.5);
+} {modified $ 1 2.5}
+
+do_execsql_test json-diff-3.4 {
+  SELECT diff_type, path, from_value, to_value
+  FROM dolt_json_diff('{"a":9007199254740993}', '{"a":9007199254740992.0}');
+} {modified $.a 9007199254740993 9007199254740992}
+
+# Error handling: malformed JSON text, malformed JSONB blob, missing args, depth limit
+do_catchsql_test json-diff-4.1 {
+  SELECT * FROM dolt_json_diff(char(123) || 'bad', '{}');
+} {1 {malformed JSON}}
+
+do_catchsql_test json-diff-4.2 {
+  SELECT * FROM dolt_json_diff(X'ff00', X'ff00');
+} {1 {malformed JSON}}
+
+do_catchsql_test json-diff-4.3 {
+  SELECT * FROM dolt_json_diff('{"a":1}');
+} {1 {dolt_json_diff requires 2 arguments}}
+
+do_catchsql_test json-diff-4.4 {
+  WITH RECURSIVE r(n, s) AS (
+    SELECT 0, '1' UNION ALL SELECT n+1, '['||s||']' FROM r WHERE n < 1005
+  )
+  SELECT * FROM dolt_json_diff((SELECT s FROM r WHERE n=1005), '1');
+} {1 {malformed JSON}}
+
+# Correlated join with dolt_diff_<table>
+db eval {
+  CREATE TABLE docs(id INTEGER PRIMARY KEY, doc JSON);
+  INSERT INTO docs VALUES
+    (1, '{"title":"v1","tags":["a"],"meta":{"views":1}}'),
+    (2, '{"title":"same"}');
+  SELECT dolt_commit('-Am', 'v1');
+  UPDATE docs SET doc = '{"title":"v2","tags":["a","b"],"meta":{"views":2,"featured":true}}' WHERE id = 1;
+  INSERT INTO docs VALUES (3, '{"title":"new"}');
+  SELECT dolt_commit('-am', 'v2');
+}
+do_execsql_test json-diff-5.1 {
+  SELECT d.to_id, j.diff_type, j.path, coalesce(j.from_value, '<NULL>'), coalesce(j.to_value, '<NULL>')
+  FROM dolt_diff_docs d, dolt_json_diff(d.from_doc, d.to_doc) j
+  WHERE d.diff_type = 'modified'
+  ORDER BY d.to_id, j.path;
+} {1 added $.meta.featured <NULL> true 1 modified $.meta.views 1 2 1 added {$.tags[1]} <NULL> {"b"} 1 modified $.title {"v1"} {"v2"}}
+
+# Hidden column projection
+do_execsql_test json-diff-5.2 {
+  SELECT diff_type, path, from_doc, to_doc
+  FROM dolt_json_diff('{"a":1}', '{"a":2}');
+} {modified $.a {{"a":1}} {{"a":2}}}
+
+finish_test
