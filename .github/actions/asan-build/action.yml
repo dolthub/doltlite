@@ -50,9 +50,13 @@ runs:
         source ../.github/scripts/use-macos-compiler-cache.sh
         make_jobs=(-j"$(sysctl -n hw.logicalcpu)")
       fi
+      targets=(doltlite libdoltlite.a doltlite-c-tests-build)
+      if [ "${{ inputs.platform }}" = "ubuntu" ]; then
+        targets+=(fuzzcheck-doltlite)
+      fi
       {
         make "${make_jobs[@]}" CFLAGS="$ASAN_CFLAGS" LDFLAGS="$ASAN_LDFLAGS" \
-          doltlite libdoltlite.a doltlite-c-tests-build
+          "${targets[@]}"
         make DOLTLITE_PROLLY=0 sqlite3
         cc $ASAN_CFLAGS -I. -I../src \
           -o doltlite_regression_test_c \
@@ -75,12 +79,17 @@ runs:
     run: |
       shopt -s nullglob
       extra=(build/*_test)
+      pkg_files=(
+        build/doltlite build/sqlite3 build/doltlite_regression_test_c
+        build/libdoltlite.a build/sqlite3.h build/build.log
+      )
       ext=gz
-      if [ "${{ inputs.platform }}" = ubuntu ]; then ext=zst; fi
+      if [ "${{ inputs.platform }}" = ubuntu ]; then
+        pkg_files+=(build/fuzzcheck-doltlite)
+        ext=zst
+      fi
       bash .github/scripts/package-ci-build.sh "asan-ubsan-${{ inputs.platform }}.tar.$ext" \
-        build/doltlite build/sqlite3 build/doltlite_regression_test_c \
-        build/libdoltlite.a build/sqlite3.h build/build.log \
-        "${extra[@]}"
+        "${pkg_files[@]}" "${extra[@]}"
     shell: bash -e {0}
   - name: Upload
     uses: actions/upload-artifact@v4
