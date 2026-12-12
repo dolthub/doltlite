@@ -53,6 +53,12 @@ jobs:
           --buildonly --jobs 4 \
           --config ${{ matrix.configuration }} mdevtest
 
+    - name: Run SQLite sourcetest (srcck1)
+      if: matrix.configuration == 'All-O0'
+      run: |
+        cd build
+        make sourcetest
+
     - name: Cancel the rest of the run
       if: failure() && github.event_name == 'pull_request'
       shell: bash
