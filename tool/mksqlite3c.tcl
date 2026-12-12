@@ -293,7 +293,7 @@ if {$doltlite} {
     doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_diff_vtab.h doltlite_export_int.h doltlite_framed.h doltlite_gc_int.h doltlite_ignore.h doltlite_internal.h doltlite_register.h doltlite_test_hooks.h
     doltlite_branch_int.h doltlite_merge_api.h doltlite_merge_int.h doltlite_merge_ddl_int.h doltlite_merge_constraints_int.h
     doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h doltlite_stmt_cache.h
-    doltlite_record.h doltlite_remote.h doltlite_remote_int.h doltlite_remote_sql_int.h doltlite_http_wire.h doltlite_vtab_util.h
+    doltlite_record.h doltlite_json.h doltlite_remote.h doltlite_remote_int.h doltlite_remote_sql_int.h doltlite_http_wire.h doltlite_vtab_util.h
     doltlite_creds.h doltlite_mbedtls_config.h doltlite_net.h doltlite_tls.h
   } {
     set available_hdr($hdr) 1
@@ -1045,7 +1045,7 @@ proc emit_doltlite_engine_block {} {
     doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_schema.c doltlite_merge_ddl_parse.c doltlite_merge_ddl_compose.c
     doltlite_framed.c doltlite_vtab_util.c doltlite_conflicts.c doltlite_conflicts_table.c doltlite_conflicts_resolve.c doltlite_gc.c doltlite_vacuum_into.c doltlite_chunk_walk.c
     doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch_schema.c doltlite_patch.c doltlite_dump.c
-    doltlite_schemas.c doltlite_diff_stat.c doltlite_record.c doltlite_ignore.c
+    doltlite_schemas.c doltlite_diff_stat.c doltlite_json.c doltlite_json_emit.c doltlite_json_diff.c doltlite_json_merge.c doltlite_record.c doltlite_ignore.c
     doltlite_docs.c
     doltlite_nonlocal.c
     doltlite_engine_stats.c

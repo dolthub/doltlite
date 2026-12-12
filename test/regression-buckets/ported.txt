@@ -342,3 +342,5 @@ doltlite_vtab_reset_guards
 doltlite_vtab_lifecycle
 doltlite_vtab_add_checkout_commit
 doltlite_seam_e_vtab_hashof
+doltlite_json_diff
+doltlite_json_merge

@@ -28699,6 +28699,370 @@ static void run_wal_open_presence_tail_cache(void){
   run_wave3a_catalog_cookie_and_lazy_dir(zPath);
 }
 
+static void run_json_diff_and_merge(void){
+  sqlite3 *db = 0;
+  char zPath[512];
+  char zBigA[70000];
+  char zBigB[70000];
+  sqlite3_stmt *pStmt = 0;
+  int i, rc;
+
+  printf("=== JSON Diff & Key-Level 3-Way JSON Merge Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "json_diff_merge");
+  removeDbFiles(zPath);
+  check("json_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+
+  /* Lazy module registration visible in PRAGMA module_list */
+  check("json_mod_list",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='dolt_json_diff'"), "1")==0);
+
+  /* Basic TEXT diff, NULL handling, key ordering, numeric equality, escapes */
+  check("json_diff_nulls",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(NULL, NULL)"), "0")==0);
+  check("json_diff_null_vs_lit",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(NULL, 'null')"), "0")==0);
+  check("json_diff_null_to_obj",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff(NULL, '{\"a\":1}')"),
+          "modified|$|null|{\"a\":1}")==0);
+  check("json_diff_obj_to_null",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff('{\"a\":1}', NULL)"),
+          "modified|$|{\"a\":1}|null")==0);
+  check("json_diff_reorder_eq",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"z\":1,\"a\":2,\"f\":1.0,\"neg\":-0.0}',"
+          "'{\"a\":2,\"f\":1,\"neg\":0,\"z\":1}')"), "0")==0);
+  check("json_diff_dup_keys",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff('{\"a\":1,\"a\":2}', '{\"a\":3}')"),
+          "modified|$.a|2|3")==0);
+  check("json_diff_escapes_and_ctrl",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff("
+          "'{\"s\":\"a\\b\\f\\n\\r\\t\\\"\\\\\\/\\u0001\\u00e9\\uD83D\\uDE00\"}',"
+          "'{\"s\":\"z\"}')"),
+          "modified|$.s|\"a\\b\\f\\n\\r\\t\\\"\\\\/\\u0001\xc3\xa9\xf0\x9f\x98\x80\"|\"z\"")==0);
+  check("json_diff_int_float_boundary",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"big\":9007199254740993,\"huge\":1e400,\"nhuge\":-1e400}',"
+          "'{\"big\":9007199254740992.0,\"huge\":1e400,\"nhuge\":-1e400}')"), "1")==0);
+  check("json_diff_int_float_args",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff(42, 42.5)"),
+          "modified|42|42.5")==0);
+  check("json_diff_nested_and_array",
+      strcmp(queryScalarText(db,
+          "SELECT group_concat(diff_type||':'||path||':'||coalesce(from_value,'N')||':'||coalesce(to_value,'N'), ';') "
+          "FROM dolt_json_diff("
+          "'{\"b\":[1,{\"x\":2},3],\"c\":true,\"d\":false}',"
+          "'{\"a\":null,\"b\":[1,{\"x\":9,\"y\":10}],\"c\":false,\"d\":false}')"),
+          "added:$.a:N:null;modified:$.b[1].x:2:9;added:$.b[1].y:N:10;removed:$.b[2]:3:N;modified:$.c:true:false")==0);
+  check("json_diff_hidden_cols",
+      strcmp(queryScalarText(db,
+          "SELECT from_doc||'|'||to_doc FROM dolt_json_diff('{\"a\":1}','{\"a\":2}')"),
+          "{\"a\":1}|{\"a\":2}")==0);
+
+  /* JSONB: identical fast-skip, subtree skip, JSON5 wire types (INT5/FLOAT5/TEXT5/TEXTJ/TEXTRAW) */
+  check("json_diff_jsonb_same",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb('{\"a\":1,\"b\":[1,2,3]}'), jsonb('{\"a\":1,\"b\":[1,2,3]}'))"), "0")==0);
+  check("json_diff_jsonb_json5",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff("
+          "jsonb('{a:0x10,b:-0x10,c:.5,d:1.,e:\"\\x41\\v\\0\\''\\n\",f:0x10000000000000000}'),"
+          "jsonb('{\"a\":16,\"b\":-16,\"c\":0.5,\"d\":1,\"e\":\"A\\u000b\\u0000''\\n\",\"f\":2}'))"),
+          "modified|$.f|1.84467440737096e+19|2")==0);
+  check("json_diff_jsonb_textraw",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb_object('k', 'a\"b\\c' || char(10)), "
+          "'{\"k\":\"a\\\"b\\\\c\\n\"}')"), "0")==0);
+
+  /* Large (>65535 byte) JSONB 5-byte header + medium (>255 byte) 3-byte header round-trip */
+  {
+    int posA = 0, posB = 0;
+    posA += snprintf(zBigA + posA, sizeof(zBigA) - posA, "{\"pad\":\"");
+    posB += snprintf(zBigB + posB, sizeof(zBigB) - posB, "{\"pad\":\"");
+    for(i=0; i<66000; i++){
+      zBigA[posA++] = 'x';
+      zBigB[posB++] = 'x';
+    }
+    posA += snprintf(zBigA + posA, sizeof(zBigA) - posA, "\",\"k\":1}");
+    posB += snprintf(zBigB + posB, sizeof(zBigB) - posB, "\",\"k\":2}");
+    rc = sqlite3_prepare_v2(db,
+        "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+        "FROM dolt_json_diff(jsonb(?1), jsonb(?2))", -1, &pStmt, 0);
+    check("json_big_prep", rc==SQLITE_OK);
+    sqlite3_bind_text(pStmt, 1, zBigA, posA, SQLITE_STATIC);
+    sqlite3_bind_text(pStmt, 2, zBigB, posB, SQLITE_STATIC);
+    check("json_big_step", sqlite3_step(pStmt)==SQLITE_ROW);
+    check("json_big_val",
+        strcmp((const char*)sqlite3_column_text(pStmt, 0), "modified|$.k|1|2")==0);
+    sqlite3_finalize(pStmt);
+    pStmt = 0;
+  }
+
+  /* Error cases: malformed text, malformed JSONB (bad header, bad int, bad float, bad text, bad obj, trailing bytes, depth) */
+  check("json_err_missing_args",
+      execSql(db, "SELECT * FROM dolt_json_diff('{\"a\":1}')")!=SQLITE_OK);
+  check("json_err_bad_text",
+      execSql(db, "SELECT * FROM dolt_json_diff('{bad', '{}')")!=SQLITE_OK);
+  check("json_err_trailing",
+      execSql(db, "SELECT * FROM dolt_json_diff('1 2', '1')")!=SQLITE_OK);
+  check("json_err_bad_num",
+      execSql(db, "SELECT * FROM dolt_json_diff('01', '1')")!=SQLITE_OK);
+  check("json_err_bad_esc",
+      execSql(db, "SELECT * FROM dolt_json_diff('\"\\q\"', '\"a\"')")!=SQLITE_OK);
+  check("json_err_bad_uhex",
+      execSql(db, "SELECT * FROM dolt_json_diff('\"\\u123g\"', '\"a\"')")!=SQLITE_OK);
+  check("json_err_ctrl_in_str",
+      execSql(db, "SELECT * FROM dolt_json_diff('\"a' || char(1) || '\"', '\"a\"')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_same",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'ff', X'ff')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_trunc",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'c7', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_null_pay",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'1041', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_int",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'233031', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_float",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'253132', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_obj_odd",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'2c1761', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_obj_key",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'2c0000', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_trail",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'0000', '{}')")!=SQLITE_OK);
+  check("json_err_depth",
+      execSql(db,
+          "WITH RECURSIVE r(n,s) AS (SELECT 0,'1' UNION ALL SELECT n+1,'['||s||']' FROM r WHERE n<1005) "
+          "SELECT * FROM dolt_json_diff((SELECT s FROM r WHERE n=1005), '1')")!=SQLITE_OK);
+
+  /* Key-level JSON & JSONB 3-way merge + expression indexes + correlated diff + cherry-pick + criss-cross */
+  check("json_merge_setup",
+      execSql(db,
+          "CREATE TABLE jm("
+          "  id INTEGER PRIMARY KEY,"
+          "  j JSON,"
+          "  jb JSONB,"
+          "  raw TEXT"
+          ");"
+          "CREATE INDEX idx_jm_a ON jm(json_extract(j, '$.a'));"
+          "CREATE INDEX idx_jm_b ON jm(json_extract(j, '$.b'));"
+          "INSERT INTO jm VALUES("
+          "  1,"
+          "  '{\"a\":1,\"b\":2,\"nested\":{\"x\":1,\"y\":2}}',"
+          "  jsonb('{\"a\":1,\"b\":2,\"s\":\"hi\\n\\\"q\"}'),"
+          "  'same'"
+          ");"
+          "SELECT dolt_commit('-Am', 'base');"
+          "SELECT dolt_checkout('-b', 'feat');"
+          "UPDATE jm SET "
+          "  j='{\"a\":1,\"b\":20,\"nested\":{\"x\":1,\"y\":20,\"z\":3}}',"
+          "  jb=jsonb('{\"a\":1,\"b\":20,\"c\":[1,true,null,1.5],\"s\":\"hi\\n\\\"q\"}') "
+          "WHERE id=1;"
+          "SELECT dolt_commit('-am', 'feat');"
+          "SELECT dolt_checkout('main');"
+          "UPDATE jm SET "
+          "  j='{\"a\":10,\"b\":2,\"nested\":{\"x\":10,\"y\":2}}',"
+          "  jb=jsonb('{\"a\":10,\"b\":2,\"s\":\"hi\\n\\\"q\"}') "
+          "WHERE id=1;"
+          "SELECT dolt_commit('-am', 'main');"
+          "SELECT dolt_merge('feat');")==SQLITE_OK);
+
+  check("json_merge_text_res",
+      strcmp(queryScalarText(db, "SELECT j FROM jm WHERE id=1"),
+          "{\"a\":10,\"b\":20,\"nested\":{\"x\":10,\"y\":20,\"z\":3}}")==0);
+  check("json_merge_jsonb_type",
+      strcmp(queryScalarText(db, "SELECT typeof(jb)||'|'||json_valid(jb,4) FROM jm WHERE id=1"),
+          "blob|1")==0);
+  check("json_merge_jsonb_val",
+      strcmp(queryScalarText(db, "SELECT json(jb) FROM jm WHERE id=1"),
+          "{\"a\":10,\"b\":20,\"c\":[1,true,null,1.5],\"s\":\"hi\\n\\\"q\"}")==0);
+  check("json_merge_expr_idx_a",
+      strcmp(queryScalarText(db, "SELECT id FROM jm WHERE json_extract(j,'$.a')=10"), "1")==0);
+  check("json_merge_expr_idx_b",
+      strcmp(queryScalarText(db, "SELECT id FROM jm WHERE json_extract(j,'$.b')=20"), "1")==0);
+  check("json_merge_integrity",
+      strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* Correlated join with dolt_diff_jm (4 modified edges: 2 + 3 + 3 + 2 = 10 JSON diffs) */
+  check("json_diff_correlated",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_diff_jm d, dolt_json_diff(d.from_j, d.to_j) j "
+          "WHERE d.diff_type='modified'"), "10")==0);
+
+  /* Large (>65535 byte) JSONB 3-way merge preserving 5-byte JSONB header */
+  {
+    int pos0 = 0, pos1 = 0, pos2 = 0;
+    char zBigC[70000];
+    pos0 += snprintf(zBigA + pos0, sizeof(zBigA) - pos0, "{\"a\":1,\"b\":2,\"pad\":\"");
+    pos1 += snprintf(zBigB + pos1, sizeof(zBigB) - pos1, "{\"a\":10,\"b\":2,\"pad\":\"");
+    pos2 += snprintf(zBigC + pos2, sizeof(zBigC) - pos2, "{\"a\":1,\"b\":20,\"pad\":\"");
+    for(i=0; i<66000; i++){
+      zBigA[pos0++] = 'p';
+      zBigB[pos1++] = 'p';
+      zBigC[pos2++] = 'p';
+    }
+    pos0 += snprintf(zBigA + pos0, sizeof(zBigA) - pos0, "\"}");
+    pos1 += snprintf(zBigB + pos1, sizeof(zBigB) - pos1, "\"}");
+    pos2 += snprintf(zBigC + pos2, sizeof(zBigC) - pos2, "\"}");
+    check("json_big_jb_tbl",
+        execSql(db, "CREATE TABLE jb_big(id INTEGER PRIMARY KEY, jb JSONB)")==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "INSERT INTO jb_big VALUES(1, jsonb(?1))", -1, &pStmt, 0);
+    check("json_big_jb_ins_prep", rc==SQLITE_OK);
+    sqlite3_bind_text(pStmt, 1, zBigA, pos0, SQLITE_STATIC);
+    check("json_big_jb_ins", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_finalize(pStmt);
+    check("json_big_jb_c0", execSql(db, "SELECT dolt_commit('-Am','jb0'); SELECT dolt_checkout('-b','jb_feat')")==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "UPDATE jb_big SET jb=jsonb(?1) WHERE id=1", -1, &pStmt, 0);
+    sqlite3_bind_text(pStmt, 1, zBigC, pos2, SQLITE_STATIC);
+    check("json_big_jb_u1", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_finalize(pStmt);
+    check("json_big_jb_c1", execSql(db, "SELECT dolt_commit('-am','jb1'); SELECT dolt_checkout('main')")==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "UPDATE jb_big SET jb=jsonb(?1) WHERE id=1", -1, &pStmt, 0);
+    sqlite3_bind_text(pStmt, 1, zBigB, pos1, SQLITE_STATIC);
+    check("json_big_jb_u2", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_finalize(pStmt);
+    check("json_big_jb_merge",
+        execSql(db, "SELECT dolt_commit('-am','jb2'); SELECT dolt_merge('jb_feat')")==SQLITE_OK);
+    check("json_big_jb_valid",
+        strcmp(queryScalarText(db,
+            "SELECT json_valid(jb,4)||'|'||json_extract(jb,'$.a')||'|'||json_extract(jb,'$.b')||'|'||length(json_extract(jb,'$.pad')) "
+            "FROM jb_big WHERE id=1"), "1|10|20|66000")==0);
+  }
+
+  /* Convergent non-object JSON edit + WITHOUT ROWID + cherry-pick + criss-cross VBase */
+  check("json_merge_extra",
+      execSql(db,
+          "CREATE TABLE wr(k TEXT PRIMARY KEY, j JSON) WITHOUT ROWID;"
+          "INSERT INTO wr VALUES('k1','[1,2]'),('k2','{\"a\":1,\"b\":2}');"
+          "SELECT dolt_commit('-Am','wr0');"
+          "SELECT dolt_checkout('-b','wr_f');"
+          "UPDATE wr SET j='[1, 2, 3]' WHERE k='k1';"
+          "UPDATE wr SET j='{\"a\":1,\"b\":20}' WHERE k='k2';"
+          "SELECT dolt_commit('-am','wr_f');"
+          "SELECT dolt_checkout('main');"
+          "UPDATE wr SET j='[1,2,3.0]' WHERE k='k1';"
+          "UPDATE wr SET j='{\"a\":10,\"b\":2}' WHERE k='k2';"
+          "SELECT dolt_commit('-am','wr_m');"
+          "SELECT dolt_cherry_pick('wr_f');")==SQLITE_OK);
+  check("json_wr_res",
+      strcmp(queryScalarText(db, "SELECT j FROM wr WHERE k='k2'"), "{\"a\":10,\"b\":20}")==0);
+  check("json_wr_integrity",
+      strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* Additional parser / emitter / diff / merge edge coverage (empty containers,
+  ** 3-byte UTF-8, JSON5 line continuations, >128-char float, JSONB 2/3/9-byte
+  ** headers, TEXTRAW, float exponents, Inf emit, rowid, object remove, array add,
+  ** merge conflicts, invalid JSON in column, non-JSON types, two-sided PK insert) */
+  check("json_cov_empty_and_utf8_3b",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff('{\"e\":{},\"a\":[],\"u\":\"\\u20AC\",\"inf\":1e400}',"
+          "'{\"e\":{},\"a\":[],\"u\":\"x\",\"inf\":1}') ORDER BY rowid LIMIT 1"),
+          "modified|$.inf|9e999|1")==0);
+  check("json_cov_rowid_rem_arr_add",
+      strcmp(queryScalarText(db,
+          "SELECT group_concat(rowid||':'||diff_type||':'||path||':'||coalesce(from_value,'N')||':'||coalesce(to_value,'N'), ';') "
+          "FROM dolt_json_diff('{\"a\":[1],\"b\":2,\"c\":[1,2]}','{\"a\":[1,2],\"c\":9}')"),
+          "1:added:$.a[1]:N:2;2:removed:$.b:2:N;3:modified:$.c:[1,2]:9")==0);
+  check("json_cov_heapsort_and_long_num",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"k9\":1,\"k1\":2,\"k5\":3,\"k3\":4,\"k8\":5,\"k2\":6,\"k7\":7,\"k4\":8,\"k6\":9,"
+          "\"n\":1.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005}',"
+          "'{\"k1\":2,\"k2\":6,\"k3\":4,\"k4\":8,\"k5\":3,\"k6\":9,\"k7\":7,\"k8\":5,\"k9\":1,\"n\":1.0}')"),
+          "0")==0);
+  check("json_cov_jsonb_wire_variants",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb('{\"f1\":-1.5e+2,\"f2\":1.5e-2,\"h\":0x100000000000000000,\"s\":\"a\\' || char(10) || 'b\\' || char(13) || char(10) || 'c\"}'),"
+          "jsonb('{\"f1\":-150,\"f2\":0.015,\"h\":0x100000000000000000,\"s\":\"abc\"}'))"),
+          "0")==0);
+  check("json_cov_jsonb_9byte_and_textraw",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(X'f7000000000000000141', '\"A\"')"), "0")==0);
+  check("json_cov_jsonb_textraw_direct",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(X'2a0102', '\"\\u0001\\u0002\"')"), "0")==0);
+  check("json_cov_jsonb_3byte_hdr",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb('{\"s\":\"' || replace(hex(zeroblob(300)),'00','a') || '\"}'),"
+          "jsonb('{\"s\":\"' || replace(hex(zeroblob(300)),'00','a') || '\"}'))"), "0")==0);
+  check("json_cov_equal_diff_nested",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"a\":[[1,2],[3,4]],\"b\":{\"x\":{\"k\":1}},\"c\":{\"x\":1,\"y\":2}}',"
+          "'{\"a\":[[1,2],[3,5]],\"b\":{\"x\":{\"k\":2}},\"c\":{\"x\":1,\"y\":2}}')"), "2")==0);
+  check("json_cov_malformed_extra",
+      execSql(db, "SELECT * FROM dolt_json_diff('1.', '1')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('1e+', '1')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('{\"a\" 1}', '{}')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('{\"a\":1 2}', '{}')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('[1 2]', '[]')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'0d')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'253031')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'263031')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'3531652b')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'252d31')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'35316578')")!=SQLITE_OK);
+
+  /* Merge coverage: ours-first key, nested JSONB emit with 2/3-byte headers,
+  ** conflicts, invalid JSON in JSON column, integer in JSON column, two-sided PK insert */
+  check("json_cov_merge_edges",
+      execSql(db,
+          "CREATE TABLE jcov(id INTEGER PRIMARY KEY, j JSON, jb JSONB);"
+          "INSERT INTO jcov VALUES"
+          "  (1, '{\"z\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', jsonb('{\"z\":1,\"med\":\"' || replace(hex(zeroblob(20)),'00','a') || '\",\"big\":\"' || replace(hex(zeroblob(300)),'00','b') || '\"}')),"
+          "  (2, '{\"a\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', NULL),"
+          "  (3, 'not-json', NULL),"
+          "  (4, 123, NULL);"
+          "SELECT dolt_commit('-Am','jc0');"
+          "SELECT dolt_checkout('-b','jc_f');"
+          "UPDATE jcov SET j='{\"m\":2,\"z\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', jb=jsonb('{\"m\":{\"sub\":1},\"z\":1,\"med\":\"' || replace(hex(zeroblob(20)),'00','a') || '\",\"big\":\"' || replace(hex(zeroblob(300)),'00','b') || '\"}') WHERE id=1;"
+          "UPDATE jcov SET j='{\"a\":2,\"ar\":[1,9],\"ob\":{\"k\":2}}' WHERE id=2;"
+          "UPDATE jcov SET j='{\"x\":1}' WHERE id=3;"
+          "UPDATE jcov SET j=456 WHERE id=4;"
+          "INSERT INTO jcov VALUES(5, '{\"a\":1.0,\"b\":2}', NULL);"
+          "INSERT INTO jcov VALUES(6, 'bad-a', NULL);"
+          "SELECT dolt_commit('-am','jc_f');"
+          "SELECT dolt_checkout('main');"
+          "UPDATE jcov SET j='{\"a\":3,\"z\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', jb=jsonb('{\"a\":{\"k\":9},\"z\":1,\"med\":\"' || replace(hex(zeroblob(20)),'00','a') || '\",\"big\":\"' || replace(hex(zeroblob(300)),'00','b') || '\"}') WHERE id=1;"
+          "UPDATE jcov SET j='{\"a\":3,\"ar\":[1,8],\"ob\":{\"k\":3}}' WHERE id=2;"
+          "UPDATE jcov SET j='{\"y\":2}' WHERE id=3;"
+          "UPDATE jcov SET j=789 WHERE id=4;"
+          "INSERT INTO jcov VALUES(5, '{\"b\":2,\"a\":1}', NULL);"
+          "INSERT INTO jcov VALUES(6, 'bad-b', NULL);"
+          "SELECT dolt_commit('-am','jc_m');"
+          "BEGIN;")==SQLITE_OK);
+  check("json_cov_merge_conflicts_run",
+      execSql(db, "SELECT dolt_merge('jc_f')")!=SQLITE_OK);
+  check("json_cov_merge_row1",
+      strcmp(queryScalarText(db, "SELECT j||'|'||json_valid(jb,4) FROM jcov WHERE id=1"),
+          "{\"a\":3,\"ar\":[1,2],\"m\":2,\"ob\":{\"k\":1},\"z\":1}|1")==0);
+  check("json_cov_merge_row5_conv",
+      strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_conflicts_jcov WHERE base_id IN (2,3,4) OR our_id=6"), "4")==0);
+  check("json_cov_merge_rb", execSql(db, "ROLLBACK")==SQLITE_OK);
+
+  check("json_close", sqlite3_close(db)==SQLITE_OK);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -29039,7 +29403,8 @@ static const RegressionCase aCases[] = {
   { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
   { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
   { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
-  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache }
+  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache },
+  { "json_diff_and_merge", "JSON Diff & Key-Level 3-Way JSON Merge Test", run_json_diff_and_merge }
 };
 
 static int run_case_by_name(const char *zName){
